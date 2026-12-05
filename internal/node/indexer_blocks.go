@@ -206,9 +206,9 @@ func (b *Backfill) build(blk models.Block, out *decodedBlock) {
 	if len(out.txs) == 0 {
 		return
 	}
-	out.offsets, out.offsetsErr = b.computeBlockOffsets(
-		blk.Slot, blk.Hash, blk.Cbor, out.parsed,
-	)
+	out.offsets, out.offsetsErr = database.NewBlockIndexer(
+		blk.Slot, blk.Hash,
+	).ComputeOffsets(blk.Cbor, out.parsed)
 	if out.offsetsErr != nil || b.db == nil {
 		return
 	}
@@ -272,11 +272,7 @@ func (b *Backfill) decodeBlocks(
 	blocks []models.Block,
 	budget int,
 ) *blockDecoder {
-	workers := b.decodeWorkers
-	if workers <= 0 {
-		workers = max(runtime.GOMAXPROCS(0)/2, 1)
-	}
-	workers = min(workers, 8, len(blocks))
+	workers := min(max(runtime.GOMAXPROCS(0)/2, 1), 8, len(blocks))
 	d := &blockDecoder{
 		blocks: blocks,
 		out:    make([]decodedBlock, len(blocks)),

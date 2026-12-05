@@ -143,7 +143,7 @@ func TestRecoverAfterLocalRollbackSkipsReplayWhileNetworkIngestHeld(t *testing.T
 func TestRecoverAfterLocalRollbackSkipsMarkedConnectionAfterRelease(t *testing.T) {
 	t.Parallel()
 	f := newBlockfetchRollbackFixture(t)
-	tracker := chainsync.NewState(nil, nil)
+	tracker := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	require.True(t, tracker.AddClientConnId(f.connId))
 	f.ls.config.NetworkIngestHoldTracker = tracker
 	header := holdHeaderEvent(f, holdNextBlock(f)).Data.(ChainsyncEvent)
@@ -316,7 +316,7 @@ func TestHoldNetworkIngestIgnoresChainSwitch(t *testing.T) {
 func TestHoldReleaseDropsHeldConnections(t *testing.T) {
 	t.Parallel()
 	f := newBlockfetchRollbackFixture(t)
-	tracker := chainsync.NewState(nil, nil)
+	tracker := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	require.True(t, tracker.AddClientConnId(f.connId))
 	f.ls.config.NetworkIngestHoldTracker = tracker
 	next := holdNextBlock(f)

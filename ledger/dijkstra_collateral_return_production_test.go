@@ -437,7 +437,7 @@ func newDijkstraTestMempool(
 	ls *LedgerState,
 ) *dingomempool.Mempool {
 	t.Helper()
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -450,5 +450,5 @@ func newDijkstraTestMempool(
 		defer cancel()
 		require.NoError(t, pool.Stop(ctx))
 	})
-	return pool
+	return pool.Mempool
 }

@@ -42,11 +42,9 @@ import (
 func TestGetProtocolParameters(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -78,11 +76,9 @@ func TestGetProtocolParameters(t *testing.T) {
 func TestDecodeAddress(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -146,11 +142,9 @@ func TestDecodeAddress(t *testing.T) {
 func TestCalculateMinUtxo(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clTr, srvTr := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

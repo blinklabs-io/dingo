@@ -16,11 +16,21 @@ package database
 
 import "github.com/blinklabs-io/dingo/database/plugin/blob"
 
-// SetImmutablePromoteFault installs fn on db's ImmutableDB, which calls it at
-// the "append", "sync", "commit" and "state" steps of every promotion batch. A
-// non-nil result aborts the batch at that step.
-func SetImmutablePromoteFault(db *Database, fn func(step string) error) {
-	db.immutable.fault = fn
+// WrapImmutablePromotionBlobForTest wraps the provider beneath the marker
+// resolver so a fixture can interrupt a real promotion transaction's commit.
+func WrapImmutablePromotionBlobForTest(
+	db *Database,
+	wrap func(blob.BlobStore) blob.BlobStore,
+) {
+	store := *db.Blob().(*immutableBlobStore)
+	store.BlobStore = wrap(store.BlobStore)
+	db.SetBlobStore(&store)
+}
+
+// SetImmutableStateViewForTest seeds the in-memory view independently from
+// the state persisted with the markers.
+func SetImmutableStateViewForTest(db *Database, state ImmutableState) {
+	db.immutable.setState(state)
 }
 
 // ImmutableStoreOpen reports whether db holds an open chunk writer.

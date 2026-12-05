@@ -266,17 +266,16 @@ func TestDRepPowerFollowsAnEpochWipe(t *testing.T) {
 	requirePower(t, s, 0x0a, 0, 1)
 }
 
-// A batch whose plan fits the budget the chunker was given but whose real
-// writes, with the power rows, exceed Badger's limit is split by the chunk
-// retry, and the totals stay exact across the chunks and through a rollback of
-// them all. At this budget and size the retry runs once; the same batch
-// without the power rows needs none.
-const retryBudget int64 = 40_000
+// The old output bodies recorded by a spend's undo journal can exceed the
+// transaction budget. DRep power stays exact when the spend is retried in
+// smaller transactions and when the outputs are restored by a rollback.
 
 func TestDRepPowerSurvivesTheTxnTooBigRetry(t *testing.T) {
 	t.Parallel()
 	s, err := badgerutxo.Open(t.TempDir(),
-		badgerutxo.WithAggregator(benchAgg),
+		badgerutxo.WithAggregator(func(cbor []byte) ([]byte, uint64, bool) {
+			return benchAgg(cbor[:min(len(cbor), 8)])
+		}),
 		badgerutxo.WithStakeKeyCodec(benchCodec),
 		badgerutxo.WithMemTableSize(8<<20),
 	)
@@ -290,13 +289,9 @@ func TestDRepPowerSurvivesTheTxnTooBigRetry(t *testing.T) {
 		func(func(k, v []byte) error) error { return nil },
 	))
 	require.NoError(t, s.EnsureDRepPower())
-	// The plan believes everything fits one transaction.
-	s.SetBudgetForTest(retryBudget, 1<<30)
-
-	const n = 6000
+	const n, perPoint = 180, 30
 	var puts []badgerutxo.AccountPut
 	var changes []badgerutxo.Change
-	tip := point(10, 0x10)
 	for i := range n {
 		puts = append(puts, badgerutxo.AccountPut{Slot: 2, Row: badgerutxo.AccountRow{
 			Key: append(benchCred(i), make([]byte, 24)...)[:28], Active: true,
@@ -304,28 +299,41 @@ func TestDRepPowerSurvivesTheTxnTooBigRetry(t *testing.T) {
 		}})
 		o := benchOutput(i, 0, 100)
 		o.Ref = benchRef(i)
-		// Twenty outputs to a block, so the batch is many journal points.
-		if i%20 == 0 {
-			slot := uint64(3 + i/20) //nolint:gosec // a test index
+		if i%perPoint == 0 {
+			slot := uint64(3 + i/perPoint) //nolint:gosec // a test index
 			changes = append(changes, badgerutxo.Change{Point: point(slot, byte(slot))})
 		}
 		changes[len(changes)-1].Added = append(changes[len(changes)-1].Added, o)
 	}
-	tip = changes[len(changes)-1].Point
+	removals := largeOutputs(changes)
+	tip := changes[len(changes)-1].Point
 	first := point(2, 0x02)
 	_, err = s.ApplyLedgerBatch(&first, badgerutxo.LedgerBatch{Accounts: puts})
 	require.NoError(t, err)
 	_, err = s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{Changes: changes})
 	require.NoError(t, err)
-	require.NoError(t, s.AuditDRepPower())
-	var total uint64
-	for d := range 7 {
-		p, _, ok, err := s.DRepPower(0, []byte{byte(d), 1})
-		require.NoError(t, err)
-		require.True(t, ok)
-		total += p
+	requireTotal := func(want uint64) {
+		t.Helper()
+		require.NoError(t, s.AuditDRepPower())
+		var total uint64
+		for d := range 7 {
+			p, _, ok, err := s.DRepPower(0, []byte{byte(d), 1})
+			require.NoError(t, err)
+			require.True(t, ok)
+			total += p
+		}
+		require.Equal(t, want, total)
 	}
-	require.Equal(t, uint64(n*103), total)
+	requireTotal(n * 103)
+
+	spent := removals[len(removals)-1].Point
+	_, err = s.ApplyLedgerBatch(&spent, badgerutxo.LedgerBatch{Changes: removals})
+	require.NoError(t, err)
+	requireTotal(n * 3)
+
+	_, err = s.Rollback(tip)
+	require.NoError(t, err)
+	requireTotal(n * 103)
 
 	_, err = s.Rollback(point(1, 0x01))
 	require.NoError(t, err)

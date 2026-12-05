@@ -15,25 +15,16 @@
 package node
 
 import (
-	"context"
-	"errors"
-	"io"
-	"log/slog"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/config"
-	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
-func TestLoadWithDBSelectsDijkstraBlsProofDomain(t *testing.T) {
-	// Not t.Parallel: replaces the package-level newLedgerStateForLoad seam.
-	stop := errors.New("ledger config captured")
-	prior := newLedgerStateForLoad
-	t.Cleanup(func() { newLedgerStateForLoad = prior })
-	var captured ledger.LedgerStateConfig
-	newLedgerStateForLoad = func(c ledger.LedgerStateConfig) (*ledger.LedgerState, error) { captured = c; return nil, stop }
+func TestLoadLedgerStateConfigSelectsDijkstraBlsProofDomain(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		network     string
 		proofDomain lcommon.DijkstraBlsProofDomain
@@ -60,35 +51,36 @@ func TestLoadWithDBSelectsDijkstraBlsProofDomain(t *testing.T) {
 		},
 	} {
 		t.Run(tc.network, func(t *testing.T) {
-			// LoadWithDB drops deferred indexes before it reaches the seam, so
-			// each network gets its own database.
-			db := newTestDB(t)
-			err := LoadWithDB(
-				context.Background(),
-				&config.Config{Network: tc.network},
-				slog.New(slog.NewTextHandler(io.Discard, nil)),
-				"unused",
-				db,
+			t.Parallel()
+			cfg := &config.Config{Network: tc.network}
+			nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
+			require.NoError(t, err)
+			ledgerCfg := loadLedgerStateConfig(
+				cfg,
+				nodeCfg,
+				nil,
+				nil,
+				nil,
+				nil,
 			)
-			require.ErrorIs(t, err, stop)
 			require.Equal(
 				t,
 				tc.proofDomain,
-				captured.DijkstraBlsProofDomain,
+				ledgerCfg.DijkstraBlsProofDomain,
 			)
 			require.Equal(
 				t,
 				tc.keyEncoding,
-				captured.DijkstraBlsKeyEncoding,
+				ledgerCfg.DijkstraBlsKeyEncoding,
 			)
 			require.Equal(
 				t,
 				tc.headerHash,
-				captured.DijkstraHeaderHashEncoding,
+				ledgerCfg.DijkstraHeaderHashEncoding,
 			)
 			require.True(
 				t,
-				captured.EnableDijkstra,
+				ledgerCfg.EnableDijkstra,
 				"load must know the same implemented eras as serve",
 			)
 		})

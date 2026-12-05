@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/topology"
-	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -182,12 +181,6 @@ const (
 )
 
 type PeerGovernor struct {
-	// afterFunc, when set, replaces time.AfterFunc for scheduled peer
-	// state changes and returns the timer's Stop. Tests set it.
-	afterFunc func(d time.Duration, f func()) func() bool
-	// connCloser, when set, replaces the connection manager lookup in
-	// connCloserLocked. Tests set it.
-	connCloser func(id ouroboros.ConnectionId) io.Closer
 	// demotionReleases holds each peer's pending demotion release.
 	demotionReleases        map[*Peer]*demotionRelease
 	metrics                 *peerGovernorMetrics
@@ -630,7 +623,7 @@ func (p *PeerGovernor) Start(ctx context.Context) error {
 	}(publicRootChurnTicker, stopCh)
 
 	// Emergency ledger-peer discovery loop. When the node is critically short
-	// of connected upstreams, discoverLedgerPeers replenishes on the emergency
+	// of connected upstreams, ledger discovery replenishes on the emergency
 	// cadence (see ledgerPeersUrgent). This ticker checks far more often than
 	// the 5-minute reconcile so a collapsed peer pool recovers in seconds. It
 	// is a no-op while the node has enough upstreams.

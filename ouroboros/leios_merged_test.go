@@ -261,6 +261,20 @@ func testLeiosEndorserBlockRawWithRefs(
 	return ocommon.NewPoint(uint64(idx), hash.Bytes()), cbor.RawMessage(raw)
 }
 
+// ReleaseLeiosServeWaiters drains waits when a package fixture cleans up a
+// connection without an owner.
+func (o *Ouroboros) ReleaseLeiosServeWaiters(
+	connId gouroboros.ConnectionId,
+) {
+	o.leiosServeWaitersMu.Lock()
+	waiters := o.leiosServeWaiters[connId]
+	delete(o.leiosServeWaiters, connId)
+	o.leiosServeWaitersMu.Unlock()
+	for _, waiter := range waiters {
+		close(waiter.ch)
+	}
+}
+
 func TestRetryableLeiosEndorserBlocksPreferNewestOccurrence(t *testing.T) {
 	t.Parallel()
 

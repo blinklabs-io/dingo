@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
@@ -201,12 +202,34 @@ func TestPendingRewardCreditTotalsReadTheCoveringIndex(t *testing.T) {
 	}
 }
 
+type liveStakeQueryGuard struct {
+	groupedReads   int
+	beforePoolRead func() error
+}
+
+func (g *liveStakeQueryGuard) CheckStatement(query string) error {
+	if strings.HasPrefix(strings.TrimSpace(query),
+		"SELECT credential_tag, staking_key, amount\nFROM reward_account_output") {
+		g.groupedReads++
+	}
+	if g.beforePoolRead == nil || !strings.Contains(query,
+		"\nFROM reward_live_stake rls\nWHERE rls.pool_key_hash IN (") {
+		return nil
+	}
+	if g.groupedReads != 1 {
+		return fmt.Errorf("pool stake read after %d pending credit scans", g.groupedReads)
+	}
+	beforePoolRead := g.beforePoolRead
+	g.beforePoolRead = nil
+	return beforePoolRead()
+}
+
 // newLiveStakeSnapshotTestStore opens a file-backed database with separate
 // read and write pools. It needs WAL rather than the MEMORY journal other
 // file-backed tests use: only WAL lets a write commit while a read
 // transaction holds its snapshot, and the shared-cache in-memory stores lock
 // tables instead.
-func newLiveStakeSnapshotTestStore(t *testing.T) *Store {
+func newLiveStakeSnapshotTestStore(t *testing.T, guard *liveStakeQueryGuard) *Store {
 	t.Helper()
 	dsn := "file:" + filepath.Join(t.TempDir(), "live_stake.db") +
 		"?_pragma=synchronous(OFF)&_pragma=journal_mode(WAL)" +
@@ -214,7 +237,7 @@ func newLiveStakeSnapshotTestStore(t *testing.T) *Store {
 	writeDB, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	writeDB.SetMaxOpenConns(1)
-	readDB, err := sql.Open("sqlite", dsn)
+	readDB, err := OpenGuardedDB("sqlite", dsn, "sqlite", false, guard)
 	require.NoError(t, err)
 	readDB.SetMaxOpenConns(2)
 	registry, err := migrations.SQLiteRegistry()
@@ -272,24 +295,32 @@ INSERT INTO reward_live_stake (
 // delegator's stake is 1025 whichever side of the fold the snapshot falls on.
 func TestGetLiveStakeInputsForPoolsReadsOneSnapshotWithoutTxn(t *testing.T) {
 	t.Parallel()
-	store := newLiveStakeSnapshotTestStore(t)
+	guard := &liveStakeQueryGuard{}
+	store := newLiveStakeSnapshotTestStore(t, guard)
 	pools := seedLiveStakePools(t, store, liveStakeGroupedPendingMinPools)
-	folds := 0
-	store.liveStakePendingTotalsRead = func() {
-		folds++
-		_, err := store.writeDB.Exec(
-			`UPDATE reward_account_output SET folded = TRUE`,
+	// The pending credit rows have been consumed when the next query reaches
+	// the driver. Commit the fold on the separate writer before the pool read.
+	guard.beforePoolRead = func() error {
+		return store.withWriteTransactionContext(t.Context(), nil,
+			func(db queryer, ctx context.Context) error {
+				_, err := db.ExecContext(ctx,
+					`UPDATE reward_account_output SET folded = TRUE`,
+				)
+				if err != nil {
+					return err
+				}
+				_, err = db.ExecContext(ctx,
+					`UPDATE reward_live_stake SET total_stake = '1025'`,
+				)
+				return err
+			},
 		)
-		require.NoError(t, err)
-		_, err = store.writeDB.Exec(
-			`UPDATE reward_live_stake SET total_stake = '1025'`,
-		)
-		require.NoError(t, err)
 	}
 
 	inputs, err := store.GetLiveStakeInputsForPools(pools, 0, nil)
 	require.NoError(t, err)
-	require.Equal(t, 1, folds, "the grouped totals pass must have run")
+	require.Equal(t, 1, guard.groupedReads)
+	require.Nil(t, guard.beforePoolRead, "the fold must have committed")
 	require.Len(t, inputs, len(pools))
 	for _, input := range inputs {
 		require.EqualValues(t, 1025, input.Stake,
@@ -304,16 +335,15 @@ func TestGetLiveStakeInputsForPoolsReadsOneSnapshotWithoutTxn(t *testing.T) {
 // only its own delegators' outputs. Both paths return the same stake.
 func TestGetLiveStakeInputsForPoolsSmallReadSkipsGroupedTotals(t *testing.T) {
 	t.Parallel()
-	store := newManagementTestStore(t)
+	guard := &liveStakeQueryGuard{}
+	store := newLiveStakeSnapshotTestStore(t, guard)
 	pools := seedLiveStakePools(t, store, liveStakeGroupedPendingMinPools)
-	grouped := 0
-	store.liveStakePendingTotalsRead = func() { grouped++ }
 
 	small, err := store.GetLiveStakeInputsForPools(
 		pools[:liveStakeGroupedPendingMinPools-1], 0, nil,
 	)
 	require.NoError(t, err)
-	require.Zero(t, grouped, "a small read must not total every credential")
+	require.Zero(t, guard.groupedReads, "a small read must not total every credential")
 	require.Len(t, small, liveStakeGroupedPendingMinPools-1)
 	for _, input := range small {
 		require.EqualValues(t, 1025, input.Stake)
@@ -321,7 +351,7 @@ func TestGetLiveStakeInputsForPoolsSmallReadSkipsGroupedTotals(t *testing.T) {
 
 	full, err := store.GetLiveStakeInputsForPools(pools, 0, nil)
 	require.NoError(t, err)
-	require.Equal(t, 1, grouped)
+	require.Equal(t, 1, guard.groupedReads)
 	require.Len(t, full, liveStakeGroupedPendingMinPools)
 	for _, input := range full {
 		require.EqualValues(t, 1025, input.Stake)

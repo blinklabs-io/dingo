@@ -581,10 +581,11 @@ FROM address_transaction WHERE `+predicate),
 	return int(count), nil
 }
 
-// exactAddressTouchedTransactions lists the transactions whose loaded
-// outputs, collateral return, inputs, collateral or reference inputs (the sets
-// hydrateTransactionSlice reads) include an output stored at the bound
-// rendered address. It binds that address five times.
+// exactAddressTouchedTransactions lists the transactions whose outputs,
+// collateral return, inputs or collateral include an output stored at the
+// bound rendered address. A transaction that only references such an output
+// is not one: db-sync's address history leaves reference inputs out. It
+// binds that address four times.
 const exactAddressTouchedTransactions = `
 SELECT utxo.tx_id FROM utxo_address
 JOIN utxo ON utxo.id = utxo_address.utxo_id
@@ -601,10 +602,7 @@ UNION
 SELECT edge.tx_id FROM utxo_address
 JOIN utxo_collateral_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
 WHERE utxo_address.address = ?
-UNION
-SELECT edge.tx_id FROM utxo_address
-JOIN utxo_reference_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
-WHERE utxo_address.address = ?`
+`
 
 // exactAddressTransactionCountQuery counts the address_transaction
 // candidates for the credential predicate that are applied and that touch an
@@ -634,7 +632,7 @@ WHERE ` + predicate
   )
   AND transaction_id IN (` + exactAddressTouchedTransactions + `
 )`
-	for range 5 {
+	for range 4 {
 		args = append(args, address)
 	}
 	return query, args

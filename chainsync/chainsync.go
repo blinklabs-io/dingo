@@ -401,15 +401,6 @@ const (
 	maxObservedHeaderBytesTotal   = 128 << 20
 )
 
-// NewState creates a new chainsync State with the given
-// event bus and chain provider using default configuration.
-func NewState(
-	eventBus *event.EventBus,
-	chainProvider ChainProvider,
-) *State {
-	return NewStateWithConfig(eventBus, chainProvider, DefaultConfig())
-}
-
 // NewStateWithConfig creates a new chainsync State with the
 // given event bus, chain provider, and configuration.
 func NewStateWithConfig(

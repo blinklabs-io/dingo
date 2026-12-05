@@ -19,7 +19,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
@@ -34,9 +37,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	"github.com/blinklabs-io/gouroboros/protocol"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -64,7 +65,7 @@ func newHoldFixture(t *testing.T) *holdFixture {
 	f.o.config.ChainsyncIngressEligible = func(ouroboros.ConnectionId) bool {
 		return true
 	}
-	f.o.chainsyncState = dchainsync.NewState(bus, nil)
+	f.o.chainsyncState = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6020", "10.0.0.50:3001")
 	require.True(t, f.o.chainsyncState.AddClientConnId(conn))
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
@@ -314,7 +315,7 @@ func newHoldResyncFixture(t *testing.T) *holdResyncFixture {
 	observer := newChainsyncResyncTestConnection(t, "10.0.0.53:3001")
 	t.Cleanup(func() { _ = observer.Close(context.Background()) })
 	require.True(t, cm.AddConnection(observer, true, "10.0.0.53:3001"))
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(conn.Id()))
 	require.True(t, state.TryAddObservedClientConnId(observer.Id()))
 	// The admitted cursor stays where it was when the hold was taken, behind
@@ -480,58 +481,6 @@ func TestHoldTakenDuringWaitDropsHeader(t *testing.T) {
 	}
 }
 
-// heldChainsyncPeer is the peer side of a real chainsync client over a muxer,
-// serving an endless chain whose tip the test moves.
-type heldChainsyncPeer struct {
-	peer   *muxerServerPeer
-	client *ochainsync.Client
-}
-
-func newHeldChainsyncPeer(
-	t *testing.T,
-	f *holdFixture,
-	pipelineLimit int,
-) *heldChainsyncPeer {
-	t.Helper()
-	opts, peer := newMuxerServerPeer(t)
-	opts.Mode = protocol.ProtocolModeNodeToNode
-	opts.Role = protocol.ProtocolRoleClient
-	opts.ConnectionId = f.conn
-	cfg := ochainsync.NewConfig(
-		ochainsync.WithPipelineLimit(pipelineLimit),
-		ochainsync.WithRollForwardRawFunc(f.o.chainsyncClientRollForwardRaw),
-		ochainsync.WithRollBackwardFunc(f.o.chainsyncClientRollBackward),
-		ochainsync.WithAwaitReplyFunc(f.o.chainsyncClientAwaitReply),
-	)
-	client := ochainsync.NewClient(opts, &cfg)
-	client.Start()
-	peer.muxer.Start()
-	t.Cleanup(func() { _ = client.Stop(context.Background()) })
-	return &heldChainsyncPeer{peer: peer, client: client}
-}
-
-// next reads the client's next message and returns its type and, for a
-// FindIntersect, its points.
-func (p *heldChainsyncPeer) next(t *testing.T) (uint, []ocommon.Point) {
-	t.Helper()
-	_, raw := p.peer.readMessage(t, 10*time.Second)
-	var fields []cbor.RawMessage
-	_, err := cbor.Decode(raw, &fields)
-	require.NoError(t, err)
-	require.NotEmpty(t, fields)
-	var msgType uint
-	_, err = cbor.Decode(fields[0], &msgType)
-	require.NoError(t, err)
-	if msgType != ochainsync.MessageTypeFindIntersect {
-		return msgType, nil
-	}
-	msg, err := ochainsync.NewMsgFromCborNtN(msgType, raw)
-	require.NoError(t, err)
-	find, ok := msg.(*ochainsync.MsgFindIntersect)
-	require.True(t, ok)
-	return msgType, find.Points
-}
-
 func heldTestTip(slot uint64) ochainsync.Tip {
 	return ochainsync.Tip{
 		Point:       ocommon.NewPoint(slot, bytes.Repeat([]byte{byte(slot)}, 32)),
@@ -539,72 +488,115 @@ func heldTestTip(slot uint64) ochainsync.Tip {
 	}
 }
 
-// A held client stops requesting headers once it has reported a tip, so a
-// peer with a long chain sees a bounded number of RequestNext rather than the
-// whole gap, and the peer's moving tip still reaches PeerTipSlot through the
-// refresher's tip-only FindIntersect within one refresh interval.
+// A held client stops requesting headers once it has reported a tip. When
+// the peer tip moves, the refresher asks for it with a tip-only FindIntersect
+// over the held connection.
 func TestHoldStopsRequestingHeaders(t *testing.T) {
 	t.Parallel()
 	f := newHoldFixture(t)
-	const pipelineLimit = 10
-	p := newHeldChainsyncPeer(t, f, pipelineLimit)
-	f.o.heldTips.interval = 20 * time.Millisecond
-	f.o.heldTips.clientFor = func(ouroboros.ConnectionId) heldTipClient {
-		return p.client
-	}
-	release := testLedgerState(t, f.o).HoldNetworkIngest()
-	defer release()
-
-	go func() { _ = p.client.Sync([]ocommon.Point{ocommon.NewPointOrigin()}) }()
-	msgType, _ := p.next(t)
-	require.Equal(t, uint(ochainsync.MessageTypeFindIntersect), msgType)
-	tip := heldTestTip(5000)
-	sendChainsyncResponse(t, p.peer,
-		ochainsync.NewMsgIntersectFound(ocommon.NewPointOrigin(), tip))
-
-	requestNext := 0
-	refreshes := 0
-	for refreshes < 3 {
-		msgType, points := p.next(t)
-		switch msgType {
-		case ochainsync.MessageTypeRequestNext:
-			requestNext++
-			require.LessOrEqual(
-				t,
-				requestNext,
-				1+pipelineLimit,
-				"a held client must not keep requesting headers",
+	synctest.Test(t, func(t *testing.T) {
+		const pipelineLimit = 10
+		const initialSlot = 5000
+		origin := ocommon.NewPointOrigin()
+		var requestNext atomic.Int32
+		var peerSlot atomic.Uint64
+		peerSlot.Store(initialSlot)
+		intersections := make(chan []ocommon.Point, 4)
+		serverConfig := ochainsync.NewConfig(
+			ochainsync.WithFindIntersectFunc(func(
+				_ ochainsync.CallbackContext, points []ocommon.Point,
+			) (ocommon.Point, ochainsync.Tip, error) {
+				intersections <- points
+				tip := heldTestTip(peerSlot.Load())
+				if len(points) == 0 {
+					return ocommon.Point{}, tip, ochainsync.ErrIntersectNotFound
+				}
+				return origin, tip, nil
+			}),
+			ochainsync.WithRequestNextFunc(func(cb ochainsync.CallbackContext) error {
+				tip := heldTestTip(peerSlot.Load())
+				count := requestNext.Add(1)
+				if count == 1 {
+					return cb.Server.RollBackward(origin, tip)
+				}
+				if count > 1+pipelineLimit {
+					return cb.Server.AwaitReply()
+				}
+				return cb.Server.RollForward(
+					gledger.BlockHeaderTypeBabbage, []byte{0x82, 0x01, 0x02}, tip,
+				)
+			}),
+		)
+		logger := slog.New(slog.DiscardHandler)
+		serverPipe, clientPipe := net.Pipe()
+		t.Cleanup(func() { _ = serverPipe.Close(); _ = clientPipe.Close() })
+		serverReady := make(chan error, 1)
+		var server *ouroboros.Connection
+		go func() {
+			var err error
+			server, err = ouroboros.New(
+				ouroboros.WithConnection(serverPipe),
+				ouroboros.WithServer(true),
+				ouroboros.WithNodeToNode(true),
+				ouroboros.WithNetworkMagic(42),
+				ouroboros.WithDelayProtocolStart(true),
+				ouroboros.WithLogger(logger),
+				ouroboros.WithChainSyncConfig(serverConfig),
 			)
-			if requestNext == 1 {
-				sendChainsyncResponse(t, p.peer, ochainsync.NewMsgRollBackward(
-					ocommon.NewPointOrigin(),
-					tip,
-				))
-				continue
-			}
-			rollForward, err := ochainsync.NewMsgRollForwardNtN(
-				gledger.BlockHeaderTypeBabbage,
-				0,
-				[]byte{0x82, 0x01, 0x02},
-				tip,
-			)
-			require.NoError(t, err)
-			sendChainsyncResponse(t, p.peer, rollForward)
-		case ochainsync.MessageTypeFindIntersect:
-			require.Empty(t, points, "a refresh asks only for the tip")
-			refreshes++
-			tip = heldTestTip(tip.Point.Slot + 100)
-			sendChainsyncResponse(t, p.peer,
-				ochainsync.NewMsgIntersectNotFound(tip))
-			want := tip.Point.Slot
-			testutil.WaitForCondition(t, func() bool {
-				slot, ok := f.o.chainsyncState.PeerTipSlot()
-				return ok && slot == want
-			}, 2*time.Second, "PeerTipSlot must follow the refreshed tip")
-		default:
-			t.Fatalf("unexpected chainsync message type %d", msgType)
+			serverReady <- err
+		}()
+		clientConfig := ochainsync.NewConfig(
+			ochainsync.WithPipelineLimit(pipelineLimit),
+			ochainsync.WithRollForwardRawFunc(f.o.chainsyncClientRollForwardRaw),
+			ochainsync.WithRollBackwardFunc(f.o.chainsyncClientRollBackward),
+			ochainsync.WithAwaitReplyFunc(f.o.chainsyncClientAwaitReply),
+		)
+		client, err := ouroboros.New(
+			ouroboros.WithConnection(clientPipe),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithNetworkMagic(42),
+			ouroboros.WithDelayProtocolStart(true),
+			ouroboros.WithLogger(logger),
+			ouroboros.WithChainSyncConfig(clientConfig),
+		)
+		require.NoError(t, err)
+		require.NoError(t, testutil.RequireReceive(t, serverReady, time.Second, "server handshake"))
+		f.o.connManager = connmanager.NewConnectionManager(
+			connmanager.ConnectionManagerConfig{EventBus: f.o.eventBus, Logger: logger},
+		)
+		t.Cleanup(func() {
+			_ = client.Close(context.Background())
+			_ = server.Close(context.Background())
+			_ = f.o.connManager.Stop(context.Background())
+		})
+		require.True(t, f.o.connManager.AddConnection(client, false, "127.0.0.1:3001"))
+		require.True(t, f.o.chainsyncState.AddClientConnId(client.Id()))
+		server.ChainSync().Server.Start()
+		client.ChainSync().Client.Start()
+
+		release := testLedgerState(t, f.o).HoldNetworkIngest()
+		defer release()
+		defer f.o.stopHeldTipRefresher()
+		require.NoError(t, client.ChainSync().Client.Sync([]ocommon.Point{origin}))
+		require.Equal(t, []ocommon.Point{origin}, testutil.RequireReceive(
+			t, intersections, time.Second, "initial ChainSync intersection",
+		))
+		synctest.Wait()
+		require.EqualValues(t, 1, requestNext.Load(),
+			"a client held from the start sends only its first RequestNext")
+
+		for range 3 {
+			want := peerSlot.Add(100)
+			time.Sleep(HeldPeerTipRefreshInterval)
+			synctest.Wait()
+			require.Empty(t, testutil.RequireReceive(
+				t, intersections, time.Second, "held ChainSync refresh",
+			), "a refresh asks only for the tip")
+			slot, ok := f.o.chainsyncState.PeerTipSlot()
+			require.True(t, ok)
+			require.Equal(t, want, slot, "PeerTipSlot must follow the refreshed tip")
+			require.EqualValues(t, 1, requestNext.Load(),
+				"a refresher must only request the peer's tip")
 		}
-	}
-	assert.Equal(t, 1, requestNext,
-		"a client held from the start sends only its first RequestNext")
+	})
 }

@@ -217,9 +217,13 @@ func TestVerifyAggregateSignatureNoKeys(t *testing.T) {
 // dedicated proof-of-possession domain.
 func testLeiosKey(t *testing.T, scalar byte) *lcommon.LeiosKey {
 	t.Helper()
-	key := testSigningKey(t, scalar)
+	return registeredVoteKey(t, testSigningKey(t, scalar))
+}
+
+func registeredVoteKey(t *testing.T, key *VoteSigningKey) *lcommon.LeiosKey {
+	t.Helper()
 	pub := key.PublicKeyBytes()
-	proof, err := signWithDST(key, pub, LeiosPoPDST)
+	proof, err := SignLeiosKeyProofOfPossession(key)
 	require.NoError(t, err)
 	return &lcommon.LeiosKey{PublicKey: pub, PossessionProof: proof}
 }

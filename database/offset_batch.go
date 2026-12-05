@@ -39,14 +39,10 @@ import (
 // truth for which transactions exist, and a re-apply of the same transactions
 // rewrites identical values. The offsets must point at a blob already
 // committed. Reads of the written keys through txn use a fresh snapshot.
-//
-// afterBatch, when non-nil, runs after each batch commits; an error from it
-// stops the write. It is the seam for a crash between batches.
 func (d *Database) PersistTransactionOffsets(
 	txn *Txn,
 	txs []lcommon.Transaction,
 	offsets *BlockIngestionResult,
-	afterBatch func() error,
 ) error {
 	if txn == nil {
 		return types.ErrNilTxn
@@ -69,17 +65,6 @@ func (d *Database) PersistTransactionOffsets(
 	writer := newBlockInventoryIndexWriter(store, txn.Blob())
 	defer writer.abort()
 	var staged [][]byte
-	commit := func() error {
-		if err := writer.flush(); err != nil {
-			return err
-		}
-		txn.markOffsetsCommittedSeparately(staged)
-		staged = staged[:0]
-		if afterBatch != nil {
-			return afterBatch()
-		}
-		return nil
-	}
 	// stage writes one entry, committing the batch it would overflow first.
 	// Keys are marked as soon as their batch commits, before any caller can
 	// read them.
@@ -93,11 +78,6 @@ func (d *Database) PersistTransactionOffsets(
 			// txnFor committed the full batch and opened a new one.
 			txn.markOffsetsCommittedSeparately(staged)
 			staged = staged[:0]
-			if afterBatch != nil {
-				if err := afterBatch(); err != nil {
-					return err
-				}
-			}
 		}
 		if err := write(wtxn); err != nil {
 			return err
@@ -168,5 +148,9 @@ func (d *Database) PersistTransactionOffsets(
 	if !writer.batched() {
 		return nil
 	}
-	return commit()
+	if err := writer.flush(); err != nil {
+		return err
+	}
+	txn.markOffsetsCommittedSeparately(staged)
+	return nil
 }

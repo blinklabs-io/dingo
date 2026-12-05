@@ -66,28 +66,6 @@ func SyntheticV2CostModelClearedEpoch(
 	return epoch, true, nil
 }
 
-// SetSyntheticV2CostModelClearedEpoch durably records that real PlutusV2
-// cost-model data was confirmed written as of epoch. Callers pair this with
-// setting SyntheticV2CostModelSyncKey to "false" in the same transaction --
-// see ledger.LedgerState's persistSyntheticV2CostModel caller.
-func SetSyntheticV2CostModelClearedEpoch(
-	d *Database,
-	txn *Txn,
-	epoch uint64,
-) error {
-	if err := d.SetSyncState(
-		SyntheticV2CostModelClearedEpochSyncKey,
-		strconv.FormatUint(epoch, 10),
-		txn,
-	); err != nil {
-		return fmt.Errorf(
-			"persist synthetic PlutusV2 cost model cleared-epoch marker: %w",
-			err,
-		)
-	}
-	return nil
-}
-
 // RecomputeSyntheticV2CostModelMarkerAfterTruncate clears both
 // SyntheticV2CostModelSyncKey and SyntheticV2CostModelClearedEpochSyncKey
 // when a rollback or truncate to rollbackSlot crosses back before the epoch

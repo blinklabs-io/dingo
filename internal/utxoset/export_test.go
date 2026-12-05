@@ -19,20 +19,9 @@ import (
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
-// SetAvailableDiskForTest replaces the free-space probe of checkpoint writes.
-func (s *Set) SetAvailableDiskForTest(fn func(path string) (uint64, error)) {
-	s.availableDisk = fn
-}
-
 // PruneJournalForTest prunes the rollback journal below slot now.
 func (s *Set) PruneJournalForTest(slot uint64) error {
 	return s.store.PruneJournal(slot)
-}
-
-// SetAfterSwapCheckpointForTest runs fn after a re-import has written the
-// imported set's checkpoint and before it restores it.
-func (s *Set) SetAfterSwapCheckpointForTest(fn func()) {
-	s.afterSwapCheckpoint = fn
 }
 
 // CheckpointWriteBusyForTest reports whether a checkpoint write of this set is

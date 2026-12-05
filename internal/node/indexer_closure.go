@@ -119,7 +119,7 @@ func (b *Backfill) indexClosure(
 		levels = append(levels, dledger.TransactionLevelsForApply(txs[idx])...)
 	}
 	if err := b.db.PersistTransactionOffsets(
-		txn, levels, offsets, nil,
+		txn, levels, offsets,
 	); err != nil {
 		return fmt.Errorf("store endorser block offsets: %w", err)
 	}

@@ -83,7 +83,7 @@ func TestCheckSurfacesPersistedFailWhenNothingNeedsRechecking(t *testing.T) {
 	t.Parallel()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -119,7 +119,7 @@ func TestCheckSurfacesPersistedErrorWhenNothingNeedsRechecking(t *testing.T) {
 	t.Parallel()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -164,7 +164,7 @@ func TestCheckReselectsPoolOnlyEpochMissingAccountCoverage(t *testing.T) {
 	t.Parallel()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -280,7 +280,7 @@ func TestCheckScopesPersistedOutcomeToFromThroughEpoch(t *testing.T) {
 	t.Parallel()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -327,7 +327,7 @@ func TestCheckAllReturnsZeroEpochsCheckedForUnfetchedEpoch(t *testing.T) {
 	t.Parallel()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -452,7 +452,7 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -561,7 +561,7 @@ func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -646,7 +646,7 @@ func TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -735,7 +735,7 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -805,7 +805,7 @@ func TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -911,7 +911,7 @@ func TestCheckAccountsEndToEndExactMatchAndMismatch(t *testing.T) {
 	require.NoError(t, err)
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1016,7 +1016,7 @@ func TestCompareEpochAccountsSkipsWithheldAndAggregatesSharedAccounts(t *testing
 		require.NoError(t, gdb.Create(row).Error)
 	}
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1164,7 +1164,7 @@ func seedPoolPresenceFixture(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath = filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1232,7 +1232,7 @@ func TestCheckIgnoresParamEpochOnlyPoolForPresence(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1268,7 +1268,7 @@ func TestCheckFlagsStakeEpochPoolMissingFromKoios(t *testing.T) {
 	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1305,7 +1305,7 @@ func TestCheckUnpublishedKoiosPoolHistoryIsReferenceLag(t *testing.T) {
 		t, network, koiosEpoch, true, secondPool,
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	fetchedAt := time.Now().Add(-time.Hour).UTC()
 	require.NoError(t, cache.CommitEpochData(
@@ -1337,7 +1337,7 @@ func TestCheckUnpublishedKoiosPoolHistoryIsReferenceLag(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.FailEpochs)
 
-	cache, err = openTestCache(cachePath, nil)
+	cache, err = OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1391,7 +1391,7 @@ func TestCheckDepartedPoolDoesNotErrorEpoch(t *testing.T) {
 	)
 	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1509,7 +1509,7 @@ func seedDepartureFixtureWithCount(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath = filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	fetchedAt := time.Now().Add(-time.Hour).UTC()
 	require.NoError(t, cache.CommitEpochData(
@@ -1580,7 +1580,7 @@ func TestCheckDegradedActivePoolStillErrors(t *testing.T) {
 			"missing input, not a departure",
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1656,7 +1656,7 @@ func TestCheckIncompleteParamEpochPoolSetStillErrors(t *testing.T) {
 		"an incomplete K+1 pool set must not let absence read as departure",
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1702,7 +1702,7 @@ func TestCheckDepartedPoolSurvivesSnapshotRetentionPrune(t *testing.T) {
 	)
 	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1736,7 +1736,7 @@ func TestCheckIncompleteRewardInputSetStillErrorsAfterPrune(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, result.ErrorEpochs, koiosEpoch)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2088,7 +2088,7 @@ func TestCheckAccountRewardsPendingWiring(t *testing.T) {
 		require.NoError(t, err)
 
 		cachePath := filepath.Join(t.TempDir(), "cache.db")
-		cache, err := openTestCache(cachePath, nil)
+		cache, err := OpenCache(cachePath, nil)
 		require.NoError(t, err)
 		defer cache.Close() //nolint:errcheck
 
@@ -2208,7 +2208,7 @@ func TestCheckUncreditedDingoRowStillFailsAgainstKoios(t *testing.T) {
 	require.NoError(t, err)
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -2311,7 +2311,7 @@ func TestCheckAccountDecodeErrorReachesOutput(t *testing.T) {
 			require.NoError(t, sqlDB.Close())
 
 			cachePath := filepath.Join(t.TempDir(), "cache.db")
-			cache, err := openTestCache(cachePath, nil)
+			cache, err := OpenCache(cachePath, nil)
 			require.NoError(t, err)
 			defer cache.Close() //nolint:errcheck
 
@@ -2395,7 +2395,7 @@ func TestCheckAccountPoolDecodeErrorIsNotAnAddressError(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -2539,7 +2539,7 @@ func TestCheckRetiredPoolIsDepartedWithoutAnyPoolSetEvidence(t *testing.T) {
 	)
 	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2586,7 +2586,7 @@ func TestCheckRetiredPoolStaysDepartedInLaterEpochs(t *testing.T) {
 		"a pool that left several epochs ago is still departed",
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2635,7 +2635,7 @@ func TestCheckReregisteredPoolStillErrors(t *testing.T) {
 		"a re-registration cancels the retirement, so the pool is back",
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2688,7 +2688,7 @@ func TestCheckEpochSkipsEpochBeforeEarliestAvailableEpoch(t *testing.T) {
 	}
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -2778,7 +2778,7 @@ func TestCheckEpochResultNamesOnlyThePhasesItRan(t *testing.T) {
 	require.NoError(t, err)
 	seedDingoBabbageProtocolParams(t, sqlDB, koiosEpoch)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)

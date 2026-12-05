@@ -42,8 +42,8 @@ func TestUncorroboratedIngressWaitsForEagernessAfterObservation(t *testing.T) {
 			f := newPatienceRollForwardFixture(t, true)
 			_, ledgerCh := f.o.eventBus.Subscribe(ledger.ChainsyncEventType)
 			var order []string
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-			f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+			testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 				order = append(order, "authenticate")
 				return 42, nil
 			}
@@ -167,8 +167,8 @@ func TestEagernessExcludesObserverAndRejectedHeader(t *testing.T) {
 				calls.Add(1)
 				return nil
 			}
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-			f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+			testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 				switch mode {
 				case "bad crypto":
 					return 0, errors.New("bad VRF signature")
@@ -200,7 +200,7 @@ func TestUncorroboratedEagernessPreservesOverlapUntilSlowerPeerCatchesUp(t *test
 		// Neither of these two candidates can authorize ledger ingress alone.
 		MinCorroboratingPeers: 2,
 	})
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	a := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	b := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
 	require.True(t, state.AddClientConnId(a))
@@ -222,8 +222,8 @@ func TestUncorroboratedEagernessPreservesOverlapUntilSlowerPeerCatchesUp(t *test
 	})
 	o.chainsyncState = state
 	o.corroborationHoldTimeout = time.Millisecond
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) { return 42, nil }
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) { return 42, nil }
 	headers := newLinkedTestHeaders(6)
 	tip := ochainsync.Tip{Point: ocommon.NewPoint(1000000, []byte("advertised")), BlockNumber: 50000}
 	connectionDone := make(chan any)

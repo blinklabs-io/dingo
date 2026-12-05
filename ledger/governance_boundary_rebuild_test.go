@@ -68,42 +68,6 @@ func (f *treasuryRolloverFixture) boundaryRow(
 	return f.ls.GovernanceBoundarySnapshotAtSlot(epoch.StartSlot)
 }
 
-// memBoundarySnapshots keeps the boundary snapshots of a fixture in place of
-// the live UTxO set's rows, so a scenario can drop them to model a database
-// that holds none.
-type memBoundarySnapshots struct {
-	mu   sync.Mutex
-	rows map[uint64]models.GovernanceBoundarySnapshot
-}
-
-func (m *memBoundarySnapshots) GovernanceBoundarySnapshotAt(
-	epoch uint64,
-	_ *uint64,
-) (*models.GovernanceBoundarySnapshot, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	row, ok := m.rows[epoch]
-	if !ok {
-		return nil, false, nil
-	}
-	return &row, true, nil
-}
-
-func (m *memBoundarySnapshots) save(s *models.GovernanceBoundarySnapshot) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.rows == nil {
-		m.rows = map[uint64]models.GovernanceBoundarySnapshot{}
-	}
-	m.rows[s.Epoch] = *s
-}
-
-func (m *memBoundarySnapshots) clear() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.rows = nil
-}
-
 // rebuildScenario is two live boundaries that ratify and then enact a
 // treasury withdrawal, with their rows stored by the live rollover.
 type rebuildScenario struct {
@@ -149,8 +113,14 @@ func newRebuildScenarioWith(
 	t.Helper()
 	const ada = uint64(1_000_000)
 	f := newTreasuryRolloverFixture(t, 100*ada)
-	rows := &memBoundarySnapshots{}
-	f.ls.boundarySnapshotSeam = rows
+	var rows sync.Map
+	set, permitBoundaryWrites := WithholdBoundaryWritesForTest(
+		f.ls.config.UtxoSet,
+		func(snapshot models.GovernanceBoundarySnapshot) {
+			rows.Store(snapshot.Epoch, &snapshot)
+		},
+	)
+	f.ls.config.UtxoSet = set
 	if opts.protocolMajor != 0 {
 		f.currentPParams.ProtocolVersion.Major = opts.protocolMajor
 	}
@@ -225,9 +195,9 @@ func newRebuildScenarioWith(
 		prev:       []models.Epoch{f.currentEpoch, first.NewCurrentEpoch},
 	}
 	for i, epoch := range sc.epochs {
-		row, err := f.boundaryRow(t, epoch)
-		require.NoError(t, err)
-		require.NotNil(t, row)
+		captured, ok := rows.Load(epoch.EpochId)
+		require.True(t, ok, "rollover did not stage a boundary snapshot")
+		row := captured.(*models.GovernanceBoundarySnapshot)
 		require.Equal(t, epoch.EpochId, row.Epoch)
 		sc.rows = append(sc.rows, row)
 		require.NoError(t, f.db.BlockCreate(models.Block{
@@ -241,7 +211,7 @@ func newRebuildScenarioWith(
 	}
 	require.NotEmpty(t, sc.rows[0].Ratified, "the first boundary ratifies")
 	require.NotEmpty(t, sc.rows[0].DRepDistribution)
-	rows.clear()
+	permitBoundaryWrites()
 	for _, epoch := range sc.epochs {
 		_, err := f.boundaryRow(t, epoch)
 		require.ErrorIs(
@@ -269,7 +239,7 @@ func (sc *rebuildScenario) rebuild(i int) error {
 	)
 }
 
-// TestRebuildGovernanceBoundarySnapshotsMatchesLive deletes the rows of two
+// TestRebuildGovernanceBoundarySnapshotsMatchesLive withholds the rows of two
 // live boundaries and checks that the rebuilt rows equal the stored ones, that
 // the live ledger state stays as it was, and that a second pass changes
 // nothing.

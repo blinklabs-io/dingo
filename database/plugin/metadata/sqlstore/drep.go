@@ -1476,11 +1476,16 @@ func (s *Store) GetDrepsPage(
 	}
 	if page.OrderByAmount {
 		cast := s.pendingCreditCastType()
-		pending := s.pendingRewardCreditSubquery(
-			"account_power_source.credential_tag",
-			"account_power_source.staking_key",
-		)
+		// Pending credits are totalled once per credential and joined:
+		// pendingRewardCreditSubquery per account probes each delegator's
+		// whole reward history, and the list reads every delegator.
 		ctes += `,
+pending_credit AS (
+    SELECT credential_tag, staking_key,
+           SUM(CAST(amount AS ` + cast + `)) amount
+    FROM (` + s.pendingRewardCreditRowsSQL() + `) pending_rows
+    GROUP BY credential_tag, staking_key
+),
 account_power AS (
     SELECT account_power_source.drep credential,
            account_power_source.drep_type credential_tag,
@@ -1493,12 +1498,15 @@ account_power AS (
                             AND ` + liveUtxoOf("fallback_utxo.id") + `)
                END
                + COALESCE(CAST(account_power_source.reward AS ` + cast + `), 0)
-               + ` + pending + `) amount
+               + COALESCE(pending_credit.amount, 0)) amount
     FROM account account_power_source
     LEFT JOIN reward_live_stake
       ON reward_live_stake.credential_tag = account_power_source.credential_tag
      AND reward_live_stake.staking_key = account_power_source.staking_key
      AND reward_live_stake.calculation_version = ?
+    LEFT JOIN pending_credit
+      ON pending_credit.credential_tag = account_power_source.credential_tag
+     AND pending_credit.staking_key = account_power_source.staking_key
     WHERE account_power_source.active = TRUE
       AND ((account_power_source.drep_type IN (0, 1)
             AND account_power_source.drep IS NOT NULL)
@@ -1532,15 +1540,19 @@ power_adjustments AS (
 		ctes += `),
 ranked AS (
     SELECT classified.*,
-           COALESCE(account_power.amount, 0)
+           COALESCE(account_power.amount, predefined_power.amount, 0)
              + COALESCE(SUM(power_adjustments.amount), 0) amount
     FROM classified
+    -- Two equality joins rather than one OR join: an OR of the two
+    -- shapes cannot be answered from an index, so every DRep would
+    -- scan every account_power row.
     LEFT JOIN account_power
-      ON (classified.predefined IS NULL
-          AND account_power.credential = classified.credential
-          AND account_power.credential_tag = classified.credential_tag)
-      OR (classified.predefined IS NOT NULL
-          AND account_power.credential_tag = classified.predefined)
+      ON classified.predefined IS NULL
+     AND account_power.credential = classified.credential
+     AND account_power.credential_tag = classified.credential_tag
+    LEFT JOIN account_power predefined_power
+      ON classified.predefined IS NOT NULL
+     AND predefined_power.credential_tag = classified.predefined
     LEFT JOIN power_adjustments
       ON (classified.predefined IS NULL
           AND power_adjustments.predefined IS NULL
@@ -1555,7 +1567,7 @@ ranked AS (
              classified.first_seen_slot, classified.last_registration_slot,
              classified.registration_epoch, classified.predefined,
              classified.retired, classified.expired,
-             account_power.amount
+             account_power.amount, predefined_power.amount
 ) `
 		amountSelect = ", amount"
 		order = " ORDER BY amount, first_seen_slot, id, predefined"

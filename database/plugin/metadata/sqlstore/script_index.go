@@ -76,6 +76,14 @@ func (s *Store) CountScripts(txn types.Txn) (int, error) {
 	return count, nil
 }
 
+// unattributedRedeemerTags are the redeemer purposes db-sync stores with no
+// script hash, so Blockfrost never lists them under the script they ran.
+// redeemer_script still records them: the script did execute.
+var unattributedRedeemerTags = [2]uint8{
+	uint8(lcommon.RedeemerTagVoting),
+	uint8(lcommon.RedeemerTagProposing),
+}
+
 // GetScriptRedeemers implements metadata.MetadataStore.
 func (s *Store) GetScriptRedeemers(
 	hash lcommon.ScriptHash,
@@ -94,9 +102,9 @@ func (s *Store) GetScriptRedeemers(
 		`SELECT t.hash, rs.slot, rs.tx_index, rs.`+index+`, rs.tag
 FROM redeemer_script AS rs
 JOIN "transaction" AS t ON t.id = rs.transaction_id
-WHERE rs.script_hash = ?
+WHERE rs.script_hash = ? AND rs.tag NOT IN (?, ?)
 ORDER BY rs.slot `+dir+`, rs.tx_index `+dir+`, rs.tag `+dir+`, rs.`+index+` `+dir,
-		[]any{hash[:]},
+		[]any{hash[:], unattributedRedeemerTags[0], unattributedRedeemerTags[1]},
 		limit,
 		offset,
 	)
@@ -154,9 +162,10 @@ func (s *Store) CountScriptRedeemers(
 	if err := db.QueryRowContext(
 		ctx,
 		s.dialect.Rebind(
-			`SELECT COUNT(*) FROM redeemer_script WHERE script_hash = ?`,
+			`SELECT COUNT(*) FROM redeemer_script
+WHERE script_hash = ? AND tag NOT IN (?, ?)`,
 		),
-		hash[:],
+		hash[:], unattributedRedeemerTags[0], unattributedRedeemerTags[1],
 	).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count script redeemers: %w", err)
 	}

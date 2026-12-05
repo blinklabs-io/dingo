@@ -2896,7 +2896,7 @@ func TestPrecomputedStakeRewardsFinalEligibilityDoesNotMergeCredentialTags(
 	// reserves (100_000_000) yield an incentives-derived reward pot of 1_000_000,
 	// from which this pool's reward re-derives to 6666; the reuse pool-reward and
 	// amount checks both require that value. With cost 0, margin 0, and the member
-	// holding the entire 1000 delegated stake, MemberReward = TotalReward = 6666.
+	// holding the entire 1000 delegated stake, the member earns all 6666.
 	// The account is inactive, so that reward is unspendable and flows to the
 	// treasury without merging into the shared credential's active tag-0 account.
 	require.NoError(t, seedDB(t, db).DeleteRewardInputsForEpoch(
@@ -3956,23 +3956,9 @@ func TestPrecomputedRewardAccountAmountsMatchInputs(t *testing.T) {
 		stakeB       = uint64(100)
 		leaderReward = uint64(100)
 	)
-	zeroMargin := new(big.Rat)
-	wantA, err := rewards.MemberReward(
-		poolReward,
-		cost,
-		zeroMargin,
-		stakeA,
-		delegated,
-	)
-	require.NoError(t, err)
-	wantB, err := rewards.MemberReward(
-		poolReward,
-		cost,
-		zeroMargin,
-		stakeB,
-		delegated,
-	)
-	require.NoError(t, err)
+	// These fixtures use zero cost and margin.
+	wantA := (poolReward - cost) * stakeA / delegated
+	wantB := (poolReward - cost) * stakeB / delegated
 	// A non-uniform split is what makes a within-pool redistribution detectable;
 	// if the shares were equal, swapping them would be invisible.
 	require.NotEqual(t, wantA, wantB)
@@ -4072,14 +4058,10 @@ func TestPrecomputedRewardAccountAmountsMatchInputs(t *testing.T) {
 	// amounts, not amounts derived from its raw registration margin.
 	poolInputs[0].Margin = &types.Rat{Rat: big.NewRat(1, 100)}
 	minPoolMargin := big.NewRat(1, 20)
-	wantFloorA, err := rewards.MemberReward(
-		poolReward, cost, minPoolMargin, stakeA, delegated,
-	)
-	require.NoError(t, err)
-	wantFloorB, err := rewards.MemberReward(
-		poolReward, cost, minPoolMargin, stakeB, delegated,
-	)
-	require.NoError(t, err)
+	// A 5% effective margin leaves 19/20 of the variable rewards for the
+	// owners and members to split by stake.
+	wantFloorA := (poolReward - cost) * 19 * stakeA / (20 * delegated)
+	wantFloorB := (poolReward - cost) * 19 * stakeB / (20 * delegated)
 	floorOutputs := []*models.RewardAccountOutput{
 		leaderOut(leaderReward),
 		memberOut(memberA, wantFloorA),
@@ -4242,14 +4224,8 @@ func TestPrecomputedStakeRewardsRejectPoolRewardMismatch(t *testing.T) {
 	// internally consistent with the inflated total (member re-derived from the
 	// inflated total, leader assigned the remainder so nothing is undistributed).
 	const tamperedTotal = uint64(166_666)
-	memberAmt, err := rewards.MemberReward(
-		tamperedTotal,
-		1_000,
-		big.NewRat(1, 10),
-		500,
-		1_000,
-	)
-	require.NoError(t, err)
+	// The member holds half the stake and the registered margin is 1/10.
+	memberAmt := (tamperedTotal - 1_000) * 9 / 20
 	require.Less(t, memberAmt, tamperedTotal)
 	tamperedLeader := tamperedTotal - memberAmt
 
@@ -6796,7 +6772,15 @@ func newRewardCalculationTestLedger(
 	t testing.TB,
 ) (*LedgerState, *database.Database) {
 	t.Helper()
-	cfg := newRewardCalculationTestNodeConfig(t)
+	return newRewardCalculationTestLedgerWithSupply(t, 100_010_000)
+}
+
+func newRewardCalculationTestLedgerWithSupply(
+	t testing.TB,
+	maxSupply uint64,
+) (*LedgerState, *database.Database) {
+	t.Helper()
+	cfg := newRewardCalculationTestNodeConfigWithSupply(t, maxSupply)
 	db, err := dbtest.NewDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
@@ -6934,6 +6918,14 @@ func newRewardCalculationTestNodeConfig(
 	t testing.TB,
 ) *cardano.CardanoNodeConfig {
 	t.Helper()
+	return newRewardCalculationTestNodeConfigWithSupply(t, 100_010_000)
+}
+
+func newRewardCalculationTestNodeConfigWithSupply(
+	t testing.TB,
+	maxSupply uint64,
+) *cardano.CardanoNodeConfig {
+	t.Helper()
 	cfg := &cardano.CardanoNodeConfig{
 		ShelleyGenesisHash: strings.Repeat("11", 32),
 	}
@@ -6941,7 +6933,7 @@ func newRewardCalculationTestNodeConfig(
 		completeTestShelleyGenesisJSON(t, map[string]any{
 			"activeSlotsCoeff":  0.1,
 			"epochLength":       100,
-			"maxLovelaceSupply": 100010000,
+			"maxLovelaceSupply": maxSupply,
 			"securityParam":     10,
 			"slotLength":        1,
 			"systemStart":       "2022-10-25T00:00:00Z",
@@ -7317,14 +7309,11 @@ func TestPrecomputedRewardPoolRewardsMatchInputsFullPot(t *testing.T) {
 	require.Greater(t, scaled[0], baseA)
 	require.Greater(t, scaled[1], baseB)
 
-	leaderA, err := rewards.LeaderReward(
-		scaled[0], 1_000, big.NewRat(1, 10), 100, 600,
-	)
-	require.NoError(t, err)
-	leaderB, err := rewards.LeaderReward(
-		scaled[1], 1_000, big.NewRat(1, 10), 50, 400,
-	)
-	require.NoError(t, err)
+	// After the fixed cost, the leader receives 1/10 plus its share of
+	// the remaining 9/10. Owner shares 100/600 and 50/400 make the
+	// leader fractions 1/4 and 17/80.
+	leaderA := 1_000 + (scaled[0]-1_000)/4
+	leaderB := 1_000 + (scaled[1]-1_000)*17/80
 
 	check := func(p rewards.Parameters, outs []*models.RewardPoolOutput) bool {
 		ok, err := epochengine.PrecomputedRewardPoolRewardsMatchInputs(
@@ -8148,6 +8137,58 @@ type epochBoundaryBenchPool struct {
 // rows, the model writers' per-row bookkeeping would dominate setup.
 func (f *epochBoundaryBenchFixture) seedBulk(tb testing.TB) {
 	tb.Helper()
+	shape := f.shape
+	pools := make([]epochBoundaryBenchPool, shape.pools)
+	for p := range pools {
+		pool := &pools[p]
+		pool.key = epochBoundaryBenchHash(0x10, uint64(p)+1)
+		pool.rewardAccount = epochBoundaryBenchHash(0x20, uint64(p)+1)
+		// Margins span the reference's rounding extremes: 0, 1 and
+		// ordinary fractions.
+		switch p % 7 {
+		case 0:
+			pool.margin = "0/1"
+		case 1:
+			pool.margin = "1/1"
+		default:
+			pool.margin = fmt.Sprintf("%d/1000", 5+(p%40))
+		}
+		pool.cost = 170_000_000 + uint64(p%5)*85_000_000
+		pool.pledge = 1_000_000_000 * (1 + uint64(p%50))
+	}
+	ctx := tb.Context()
+	require.NoError(tb, f.db.MetadataTxn(ctx, true).Do(func(txn *database.Txn) error {
+		for p := range pools {
+			pool := &pools[p]
+			vrf := epochBoundaryBenchVRFHash(uint64(p) + 1)
+			margin, ok := new(big.Rat).SetString(pool.margin)
+			if !ok {
+				return fmt.Errorf("fixture pool %d has invalid margin %q", p, pool.margin)
+			}
+			if err := f.db.ImportPool(ctx, txn, &models.Pool{
+				PoolKeyHash:   pool.key,
+				VrfKeyHash:    vrf,
+				RewardAccount: pool.rewardAccount,
+				Margin:        &types.Rat{Rat: margin},
+				Pledge:        types.Uint64(pool.pledge),
+				Cost:          types.Uint64(pool.cost),
+			}, &models.PoolRegistration{
+				PoolKeyHash:   pool.key,
+				VrfKeyHash:    vrf,
+				RewardAccount: pool.rewardAccount,
+				Margin:        &types.Rat{Rat: margin},
+				Pledge:        types.Uint64(pool.pledge),
+				Cost:          types.Uint64(pool.cost),
+				AddedSlot:     1,
+				DepositAmount: 500_000_000,
+				Owners:        []models.PoolRegistrationOwner{{KeyHash: pool.rewardAccount}},
+			}); err != nil {
+				return fmt.Errorf("import fixture pool %d: %w", p, err)
+			}
+		}
+		return nil
+	}))
+
 	raw, err := dbtest.RawSQLiteMetadata(tb, f.db)
 	require.NoError(tb, err)
 	defer raw.Close()
@@ -8159,18 +8200,6 @@ func (f *epochBoundaryBenchFixture) seedBulk(tb testing.TB) {
 		require.NoError(tb, err)
 		return stmt
 	}
-	poolStmt := prepare(`
-INSERT INTO pool (id, pool_key_hash, vrf_key_hash, reward_account,
-    reward_account_credential_tag, margin, pledge, cost)
-VALUES (?, ?, ?, ?, 0, ?, ?, ?)`)
-	poolRegStmt := prepare(`
-INSERT INTO pool_registration (id, pool_id, pool_key_hash, vrf_key_hash,
-    reward_account, reward_account_credential_tag, margin, pledge, cost,
-    added_slot, deposit_amount, deposit_held)
-VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 1, '500000000', '500000000')`)
-	ownerStmt := prepare(`
-INSERT INTO pool_registration_owner (key_hash, pool_registration_id, pool_id)
-VALUES (?, ?, ?)`)
 	accountStmt := prepare(`
 INSERT INTO account (staking_key, credential_tag, pool, drep, drep_type,
     added_slot, created_slot, reward, active, expiration_epoch)
@@ -8202,25 +8231,6 @@ VALUES (?, 'mark', ?, ?, ?, ?, ?)`)
 INSERT INTO pool_opcert_sequence (pool_key_hash, slot, sequence)
 VALUES (?, ?, ?)`)
 
-	shape := f.shape
-	pools := make([]epochBoundaryBenchPool, shape.pools)
-	for p := range pools {
-		pool := &pools[p]
-		pool.key = epochBoundaryBenchHash(0x10, uint64(p)+1)
-		pool.rewardAccount = epochBoundaryBenchHash(0x20, uint64(p)+1)
-		// Margins span the reference's rounding extremes: 0, 1 and
-		// ordinary fractions.
-		switch p % 7 {
-		case 0:
-			pool.margin = "0/1"
-		case 1:
-			pool.margin = "1/1"
-		default:
-			pool.margin = fmt.Sprintf("%d/1000", 5+(p%40))
-		}
-		pool.cost = 170_000_000 + uint64(p%5)*85_000_000
-		pool.pledge = 1_000_000_000 * (1 + uint64(p%50))
-	}
 	// Every pool's own reward account delegates its pledge to the pool, so
 	// the pledge check passes and owners are exercised.
 	calcVersion := models.RewardStakeCalculationVersion
@@ -8294,23 +8304,6 @@ VALUES (?, ?, ?)`)
 	}
 	for p := range pools {
 		pool := &pools[p]
-		vrfKeyHash := epochBoundaryBenchVRFHash(uint64(p) + 1)
-		_, err := poolStmt.Exec(
-			p+1, pool.key, vrfKeyHash,
-			pool.rewardAccount, pool.margin,
-			strconv.FormatUint(pool.pledge, 10),
-			strconv.FormatUint(pool.cost, 10),
-		)
-		require.NoError(tb, err)
-		_, err = poolRegStmt.Exec(
-			p+1, p+1, pool.key, vrfKeyHash,
-			pool.rewardAccount, pool.margin,
-			strconv.FormatUint(pool.pledge, 10),
-			strconv.FormatUint(pool.cost, 10),
-		)
-		require.NoError(tb, err)
-		_, err = ownerStmt.Exec(pool.rewardAccount, p+1, p+1)
-		require.NoError(tb, err)
 		if p == shape.pools-1 {
 			// The zero-stake pool: registered, no delegators, not even its
 			// owner.
@@ -8423,7 +8416,6 @@ VALUES (?, ?, ?, ?, '0', ?)`,
 		epochBoundaryBenchStart(epochBoundaryBenchEndedEpoch),
 	)
 	require.NoError(tb, err)
-	dbtest.RefreshPoolCurrentState(tb, tx)
 	require.NoError(tb, tx.Commit())
 	require.NoError(tb, f.db.SetTip(ochainsync.Tip{
 		Point: ocommon.NewPoint(

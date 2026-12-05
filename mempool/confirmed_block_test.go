@@ -93,7 +93,7 @@ func blockCarryingTxs(
 func TestChainUpdateRestoresRolledBackTransactionsInLedgerOrder(t *testing.T) {
 	t.Parallel()
 	validator := newMockValidator()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.Default(),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -138,7 +138,7 @@ func TestChainUpdateRestoresRolledBackTransactionsInLedgerOrder(t *testing.T) {
 func TestCoalescedRollbacksRestoreTransactionsInLedgerOrder(t *testing.T) {
 	t.Parallel()
 	validator := newMockValidator()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.Default(),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -199,7 +199,7 @@ func newConfirmedBlockMempool(
 	t.Helper()
 	logs := &lockedBuffer{}
 	v := newMockValidator()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.New(slog.NewTextHandler(logs, nil)),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -355,7 +355,7 @@ func TestChainUpdateEvictsConfirmedTransactionWhileRebuildRetryPending(
 	t.Parallel()
 	logs := &lockedBuffer{}
 	v := &changingSessionValidator{}
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger: slog.New(slog.NewTextHandler(
 			logs, &slog.HandlerOptions{Level: slog.LevelDebug},
 		)),

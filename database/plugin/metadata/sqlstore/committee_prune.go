@@ -270,9 +270,6 @@ func (s *Store) pruneCommitteeHotAuthorizations(
 	if !ok {
 		return 0, nil
 	}
-	if s.committeeAuthPruneLocked != nil {
-		s.committeeAuthPruneLocked()
-	}
 	ids, err := func() (ids []int64, err error) {
 		rows, err := db.QueryContext(ctx, committeeHotAuthSupersededIDsQuery,
 			coldCredentialTag,

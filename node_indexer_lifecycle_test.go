@@ -342,16 +342,16 @@ func TestLiveSnapshotWithIndexerDBCarriesTheIndexerDB(t *testing.T) {
 	manifest, err := n.Snapshot(t.Context(), dir, "", "")
 	require.NoError(t, err)
 
-	payload, err := dblifecycle.ReadIndexerPayload(dir)
+	stored, err := lifecycle.ReadManifest(dir)
 	require.NoError(t, err)
 
-	require.Equal(t, captured.Slot, payload.TipSlot)
-	require.LessOrEqual(t, payload.TipSlot, manifest.TipSlot,
+	require.Equal(t, captured.Slot, stored.IndexerTipSlot)
+	require.LessOrEqual(t, stored.IndexerTipSlot, manifest.TipSlot,
 		"the IndexerDB is captured at or behind the ledger")
 	info, err := os.Stat(filepath.Join(dir, IndexerPayloadFileName))
 	require.NoError(t, err)
-	require.Equal(t, info.Size(), payload.Bytes)
-	require.NotEmpty(t, payload.SHA256)
+	require.Equal(t, info.Size(), stored.IndexerBytes)
+	require.NotEmpty(t, stored.IndexerSHA256)
 	entries, err := os.ReadDir(n.config.dataDir)
 	require.NoError(t, err)
 	for _, e := range entries {
@@ -504,16 +504,17 @@ func TestOpenIndexerWriterReleasesTheWriterStillRunning(t *testing.T) {
 }
 
 // A crash between the IndexerDB rollback and the ledger truncate leaves the
-// IndexerDB at the target and the ledger untouched. The test stops the
-// operation at that boundary with the node's hook, which resumes the node on
-// the disk state a restart would find, and then runs the truncate again as an
-// operator would.
+// IndexerDB at the target and the ledger untouched. The indexer provider
+// returns an error after committing the first rollback. The node resumes on
+// the disk state a restart would find, then retries the truncate.
 func TestLiveTruncateWithIndexerDBCrashBetweenTheStepsKeepsTheIndexerBehindTheLedger(
 	t *testing.T,
 ) {
 	t.Parallel()
 	const numBlocks = 12
 	const target = 5
+	crash := errors.New("indexer interrupted after committing its rollback")
+	var failedAfterCommit atomic.Bool
 	var points []ocommon.Point
 	n, pts, writers := newIndexerLifecycleTestNode(
 		t, numBlocks,
@@ -526,7 +527,13 @@ func TestLiveTruncateWithIndexerDBCrashBetweenTheStepsKeepsTheIndexerBehindTheLe
 			if err := store.SetTip(to, txn); err != nil {
 				return err
 			}
-			return txn.Commit()
+			if err := txn.Commit(); err != nil {
+				return err
+			}
+			if failedAfterCommit.CompareAndSwap(false, true) {
+				return crash
+			}
+			return nil
 		},
 	)
 	points = pts
@@ -537,10 +544,6 @@ func TestLiveTruncateWithIndexerDBCrashBetweenTheStepsKeepsTheIndexerBehindTheLe
 		Hash:        points[target].Hash,
 	}
 
-	crash := errors.New("crash between the truncate steps")
-	n.afterIndexerRollback = func() error {
-		return errors.Join(lifecycle.ErrTruncateNotStarted, crash)
-	}
 	targetSlot := points[target].Slot
 	_, err := n.Truncate(
 		t.Context(), dblifecycle.TruncateTarget{Slot: &targetSlot},
@@ -560,7 +563,6 @@ func TestLiveTruncateWithIndexerDBCrashBetweenTheStepsKeepsTheIndexerBehindTheLe
 	require.True(t, all[len(all)-1].started.Load(),
 		"the node resumes with a running writer")
 
-	n.afterIndexerRollback = nil
 	removed, err := n.Truncate(
 		t.Context(), dblifecycle.TruncateTarget{Slot: &targetSlot},
 	)

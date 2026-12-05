@@ -85,29 +85,6 @@ var provenanceFieldPaths = func() []string {
 	return append(ret, "BlockPipelineEnabled")
 }()
 
-// GatedFieldPaths returns the dotted Config field paths that gate
-// provenance tracks. The returned slice is a defensive copy.
-func GatedFieldPaths() []string {
-	out := make([]string, len(gatedFieldPaths))
-	copy(out, gatedFieldPaths)
-	return out
-}
-
-// FieldExists reports whether path resolves to a field on cfg, so that a
-// future rename of a gated field cannot silently disable its gate. It
-// wraps the unexported fieldByPath walk flag registration already uses
-// (flags.go), rather than duplicating it.
-func FieldExists(cfg *Config, path string) bool {
-	v := reflect.ValueOf(cfg).Elem()
-	for p := range strings.SplitSeq(path, ".") {
-		if !v.IsValid() {
-			return false
-		}
-		v = v.FieldByName(p)
-	}
-	return v.IsValid()
-}
-
 // Provenance returns a copy of the provenance recorded for c's tracked
 // fields so far. A tracked field never recorded is simply absent from the
 // result (equivalent to SourceDefault via IsExplicit).
@@ -149,16 +126,6 @@ func isProvenanceField(path string) bool {
 func (c *Config) SetBlockPipelineEnabled(enabled bool) {
 	c.BlockPipelineEnabled = enabled
 	c.recordProvenance("BlockPipelineEnabled", SourceFlag)
-}
-
-// SetProvenanceForTest directly sets a tracked field's recorded provenance,
-// bypassing CLI/env/YAML detection entirely.
-//
-// Test-only: production code must only ever populate provenance through
-// ApplyFlags' and RecordSourceProvenance's own detection, and must only
-// ever observe it through Provenance/IsExplicit.
-func (c *Config) SetProvenanceForTest(field string, source Source) {
-	c.recordProvenance(field, source)
 }
 
 // RecordSourceProvenance records, for tracked fields only, whether c's

@@ -102,6 +102,20 @@ func (p *GovernanceProposal) RecordedEnactedEpoch() *uint64 {
 	return p.EnactedEpoch
 }
 
+// LedgerExpiredEpoch returns the epoch the proposal expired in, or nil when it
+// did not expire. ExpiredEpoch also marks a proposal the ledger removed
+// without its expiring: a sibling or descendant of an enacted action, or a
+// descendant of an expired one, all removed while their own lifetime still
+// ran. cardano-ledger reports only actions whose lifetime lapsed unratified
+// (RatifyState rsExpired), which RATIFY marks at the first boundary after
+// ExpiresEpoch, so a mark at or before ExpiresEpoch is such a removal.
+func (p *GovernanceProposal) LedgerExpiredEpoch() *uint64 {
+	if p.ExpiredEpoch == nil || *p.ExpiredEpoch <= p.ExpiresEpoch {
+		return nil
+	}
+	return p.ExpiredEpoch
+}
+
 // GovernanceVote represents a vote cast by a Constitutional Committee member,
 // DRep, or Stake Pool Operator on a governance proposal.
 type GovernanceVote struct {

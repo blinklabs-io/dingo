@@ -2255,7 +2255,7 @@ func TestLedgerViewConstitutionUnreadableFailsClosed(t *testing.T) {
 // local-state-query GetDRepVotingPower path (LedgerView.GetDRepVotingPower,
 // which currently has no wired caller but is exported for a future
 // GetDRepState handler) reports the same CIP-1694 deposit-inclusive voting
-// power ledger/governance.LoadDRepVotingState uses for real ratification and
+// power ledger/governance uses for ratification and
 // the Blockfrost adapter's DRep reads, not the
 // plain UTxO+reward figure GetDRepVotingPower alone returns.
 func TestLedgerViewGetDRepVotingPowerIncludesActiveProposalDeposit(t *testing.T) {
@@ -3865,51 +3865,90 @@ func TestTxValidationSessionCarriesContextThroughPendingState(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+// publicationGate pauses the block apply loop after the chain-density read
+// has returned from storage. This read follows the durable block commit and
+// precedes the ledger write lock and snapshot publication.
+type publicationGate struct {
+	ledgerdb.LedgerDB
+	reached chan struct{}
+	release <-chan struct{}
+}
+
+func (g publicationGate) BlockByIndex(
+	index uint64, txn ledgerdb.Txn,
+) (models.Block, error) {
+	block, err := g.LedgerDB.BlockByIndex(index, txn)
+	close(g.reached)
+	<-g.release
+	return block, err
+}
+
 func TestTxValidationCommitRejectsDurableTransitionBeforePublication(
 	t *testing.T,
 ) {
 	t.Parallel()
-	// The fixture's ledger stands at the last Byron block, so the block it
-	// applies next is the first Shelley one.
-	ls, _, next := newByronShelleyBoundaryLedger(t)
+	h := newExternalIngestHarness(t, true)
+	blocks, _ := rowBatchingScenario(t)
+	next := blocks[0]
+	require.NoError(t, h.cm.PrimaryChain().AddBlock(t.Context(), next, nil))
+	ls := h.ls
+	before, _ := ls.loadStateSnapshots()
 
-	durableCommit := make(chan struct{})
+	publicationPending := make(chan struct{})
 	releasePublication := make(chan struct{})
-	ls.afterBlockApplyCommit = func() {
-		close(durableCommit)
-		<-releasePublication
+	ls.ldb = publicationGate{
+		LedgerDB: ls.ledgerDB(),
+		reached:  publicationPending,
+		release:  releasePublication,
 	}
 	results := make(chan readChainResult, 1)
 	results <- readChainResult{blocks: []gledger.Block{next}}
 	close(results)
-	applyDone := make(chan error, 1)
+	applyDone := make(chan struct{})
+	var applyErr error
 
-	err := ls.WithTxValidationSession(context.Background(), func(
+	err := ls.WithTxValidationSession(t.Context(), func(
 		_ func(lcommon.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
 	) error {
+		require.True(t, stillCurrent())
 		go func() {
-			applyDone <- ls.ledgerProcessBlocksFromSource(
-				context.Background(), results,
-			)
+			defer close(applyDone)
+			applyErr = ls.ledgerProcessBlocksFromSource(t.Context(), results)
 		}()
-		<-durableCommit
+		t.Cleanup(func() { <-applyDone })
 		defer close(releasePublication)
-		require.False(t, stillCurrent())
+		select {
+		case <-publicationPending:
+		case <-applyDone:
+			require.NoError(t, applyErr)
+			t.Fatal("block apply finished before reaching the publication gate")
+		}
+
+		durableTip, err := h.db.GetTip(nil)
+		require.NoError(t, err)
+		require.Equal(t, blockPoint(next), durableTip.Point)
+		current, _ := ls.loadStateSnapshots()
+		require.Equal(t, before.generation, current.generation)
+
+		assert.False(t, stillCurrent())
 		called := false
 		committed, commitErr := commitIfCurrent(func() error {
 			called = true
 			return nil
 		})
 		require.NoError(t, commitErr)
-		require.False(t, committed)
-		require.False(t, called)
+		assert.False(t, committed)
+		assert.False(t, called)
 		return nil
 	})
 	require.NoError(t, err)
-	require.NoError(t, <-applyDone)
-	require.Equal(t, next.SlotNumber(), ls.currentTip.Point.Slot)
+	<-applyDone
+	require.NoError(t, applyErr)
+	after, tip := ls.loadStateSnapshots()
+	require.Greater(t, after.generation, before.generation)
+	require.Equal(t, blockPoint(next), tip.currentTip.Point)
 }
 
 func TestTxValidationCommitDoesNotWaitForLedgerWriteLock(t *testing.T) {
@@ -5831,103 +5870,6 @@ func TestCostModels_NilPParams(t *testing.T) {
 	require.NotNil(t, result,
 		"should return empty map, not nil")
 	require.Empty(t, result)
-}
-
-func TestIsCommitteeThresholdMet(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name                 string
-		yesVotes             int
-		totalActiveMembers   int
-		thresholdNumerator   uint64
-		thresholdDenominator uint64
-		expected             bool
-	}{
-		{
-			name:                 "no committee - threshold trivially met",
-			yesVotes:             0,
-			totalActiveMembers:   0,
-			thresholdNumerator:   2,
-			thresholdDenominator: 3,
-			expected:             true,
-		},
-		{
-			name:                 "zero threshold - always met",
-			yesVotes:             0,
-			totalActiveMembers:   5,
-			thresholdNumerator:   0,
-			thresholdDenominator: 1,
-			expected:             true,
-		},
-		{
-			name:                 "zero denominator - not met",
-			yesVotes:             5,
-			totalActiveMembers:   5,
-			thresholdNumerator:   1,
-			thresholdDenominator: 0,
-			expected:             false,
-		},
-		{
-			name:                 "2/3 threshold met exactly",
-			yesVotes:             4,
-			totalActiveMembers:   6,
-			thresholdNumerator:   2,
-			thresholdDenominator: 3,
-			expected:             true,
-		},
-		{
-			name:                 "2/3 threshold not met",
-			yesVotes:             3,
-			totalActiveMembers:   6,
-			thresholdNumerator:   2,
-			thresholdDenominator: 3,
-			expected:             false,
-		},
-		{
-			name:                 "simple majority met",
-			yesVotes:             3,
-			totalActiveMembers:   5,
-			thresholdNumerator:   1,
-			thresholdDenominator: 2,
-			expected:             true,
-		},
-		{
-			name:                 "simple majority not met",
-			yesVotes:             2,
-			totalActiveMembers:   5,
-			thresholdNumerator:   1,
-			thresholdDenominator: 2,
-			expected:             false,
-		},
-		{
-			name:                 "unanimous met",
-			yesVotes:             5,
-			totalActiveMembers:   5,
-			thresholdNumerator:   1,
-			thresholdDenominator: 1,
-			expected:             true,
-		},
-		{
-			name:                 "unanimous not met",
-			yesVotes:             4,
-			totalActiveMembers:   5,
-			thresholdNumerator:   1,
-			thresholdDenominator: 1,
-			expected:             false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			result := IsCommitteeThresholdMet(
-				tc.yesVotes,
-				tc.totalActiveMembers,
-				tc.thresholdNumerator,
-				tc.thresholdDenominator,
-			)
-			assert.Equal(t, tc.expected, result)
-		})
-	}
 }
 
 // A member seated by an UpdateCommittee enactment keeps only the committee

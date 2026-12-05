@@ -103,11 +103,10 @@ func TestGetGovernanceState(t *testing.T) {
 	`, drepCred, constHash)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -169,11 +168,9 @@ func TestGetGovernanceState(t *testing.T) {
 	)
 
 	// 4. Nil DB
-	serverNil := mcp.NewServer(
-		&mcp.Implementation{Name: "nil-server", Version: "1.0"},
-		nil,
+	serverNil := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(serverNil, nil, nil, nil, "preview", 5*time.Second)
 	ctNil, stNil := mcp.NewInMemoryTransports()
 	_, _ = serverNil.Connect(ctx, stNil, nil)
 	csNil, _ := client.Connect(ctx, ctNil, nil)

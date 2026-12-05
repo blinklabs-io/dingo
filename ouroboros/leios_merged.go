@@ -53,14 +53,7 @@ const (
 	// 20-slot certify-by deadline at the 1s Musashi slot length, so it is not
 	// shorter than the documented healthy closure-delivery path.
 	defaultLeiosClosureWaitTimeout = 20 * time.Second
-)
 
-// leiosEndorserBlockCacheMaxEntryBytes and leiosEndorserBlockCacheMaxBytes are
-// declared as vars, not consts, solely so tests can lower them temporarily
-// (save, override, t.Cleanup restore) to exercise byte-budget rejection and
-// eviction without allocating hundreds of megabytes of test data. Production
-// code only reads them.
-var (
 	// leiosEndorserBlockCacheMaxEntryBytes bounds the retained size (manifest
 	// plus every transaction body held, complete or partial) of a single
 	// cached endorser block. It bounds one oversized or malicious entry
@@ -192,10 +185,8 @@ func (o *Ouroboros) registerLeiosServeWaiter(
 	return ch, cancel
 }
 
-// releaseLeiosServeWaiter deregisters one waiter channel and closes it, both
-// under the lock so it cannot double-close against a concurrent
-// ReleaseLeiosServeWaiters: whichever runs first removes the channel, and the
-// other no longer finds it.
+// releaseLeiosServeWaiter removes and closes one waiter under the same lock
+// used to close an owner's waits. A concurrent close can only remove it once.
 func (o *Ouroboros) releaseLeiosServeWaiter(
 	connId ouroboros.ConnectionId,
 	ch chan struct{},
@@ -212,21 +203,6 @@ func (o *Ouroboros) releaseLeiosServeWaiter(
 			close(ch)
 			return
 		}
-	}
-}
-
-// ReleaseLeiosServeWaiters wakes every serving wait pending on connId and
-// clears them. It is retained for tests and whole-instance cleanup; live
-// connection-close handling uses the owner-scoped variant below.
-func (o *Ouroboros) ReleaseLeiosServeWaiters(
-	connId ouroboros.ConnectionId,
-) {
-	o.leiosServeWaitersMu.Lock()
-	waiters := o.leiosServeWaiters[connId]
-	delete(o.leiosServeWaiters, connId)
-	o.leiosServeWaitersMu.Unlock()
-	for _, waiter := range waiters {
-		close(waiter.ch)
 	}
 }
 
@@ -258,23 +234,6 @@ func (o *Ouroboros) ReleaseLeiosServeWaitersOwner(
 		o.leiosServeWaiters[connId] = remaining
 	}
 	o.leiosServeWaitersMu.Unlock()
-}
-
-// RegisterLeiosServeWaiterForTesting exposes registerLeiosServeWaiter so the
-// root package can prove its connection-closed callback actually releases a
-// parked NtC serving wait. The release wiring spans two packages, so the
-// assertion cannot be made from inside either one alone.
-func (o *Ouroboros) RegisterLeiosServeWaiterForTesting(
-	connId ouroboros.ConnectionId,
-) (done <-chan struct{}, cancel func()) {
-	var owner *ochainsync.Server
-	if o.connManager != nil {
-		if conn := o.connManager.GetConnectionById(connId); conn != nil &&
-			conn.ChainSync() != nil {
-			owner = conn.ChainSync().Server
-		}
-	}
-	return o.registerLeiosServeWaiter(connId, owner)
 }
 
 // leiosClosureWaitTimeout returns how long the NtC serving path waits for a
@@ -1676,13 +1635,6 @@ func (o *Ouroboros) updateLeiosEndorserBlockValidation(
 	o.leiosMu.Unlock()
 	close(done)
 	return &updated
-}
-
-// LeiosValidationRetryRequestsForTesting returns how many endorser-block
-// validation retries have been requested, so the root package can prove the
-// ledger's at-tip notification reaches this retry path.
-func (o *Ouroboros) LeiosValidationRetryRequestsForTesting() uint64 {
-	return o.leiosValidationRetryGen.Load()
 }
 
 // RetryLeiosEndorserBlockValidations schedules background validation of every

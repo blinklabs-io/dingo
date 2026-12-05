@@ -24,6 +24,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func openTestKeyRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	return root
+}
+
 func TestInstallLocalTestKeysRestrictsExistingPaths(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "keys")
 	require.NoError(t, os.Mkdir(dir, 0o700))
@@ -44,7 +52,8 @@ func TestInstallLocalTestKeysRestrictsExistingPaths(t *testing.T) {
 	hardlink := filepath.Join(t.TempDir(), "vrf.skey")
 	require.NoError(t, os.Link(filepath.Join(dir, "vrf.skey"), hardlink))
 
-	require.NoError(t, InstallLocalTestKeys(dir))
+	root := openTestKeyRoot(t, filepath.Dir(dir))
+	require.NoError(t, InstallLocalTestKeysInRoot(root, "keys"))
 
 	dirInfo, err := os.Stat(dir)
 	require.NoError(t, err)
@@ -76,7 +85,8 @@ func TestInstallLocalTestKeysReplacesSymlinkWithoutChangingTarget(t *testing.T) 
 	require.NoError(t, os.WriteFile(target, []byte("unchanged"), 0o600))
 	require.NoError(t, os.Symlink(target, filepath.Join(dir, "vrf.skey")))
 
-	require.NoError(t, InstallLocalTestKeys(dir))
+	root := openTestKeyRoot(t, filepath.Dir(dir))
+	require.NoError(t, InstallLocalTestKeysInRoot(root, "keys"))
 
 	targetData, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -97,7 +107,8 @@ func TestInstallLocalTestKeysRejectsSymlinkDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "keys")
 	require.NoError(t, os.Symlink(target, dir))
 
-	err := InstallLocalTestKeys(dir)
+	root := openTestKeyRoot(t, filepath.Dir(dir))
+	err := InstallLocalTestKeysInRoot(root, "keys")
 	require.ErrorContains(t, err, "is not a directory")
 	entries, readErr := os.ReadDir(target)
 	require.NoError(t, readErr)
@@ -109,7 +120,8 @@ func TestInstallLocalTestKeysCleansTemporaryFileOnRenameError(t *testing.T) {
 	require.NoError(t, os.Mkdir(dir, 0o700))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "vrf.skey"), 0o700))
 
-	err := InstallLocalTestKeys(dir)
+	root := openTestKeyRoot(t, filepath.Dir(dir))
+	err := InstallLocalTestKeysInRoot(root, "keys")
 	require.ErrorContains(t, err, `installing local DevNet key "vrf.skey"`)
 	entries, readErr := os.ReadDir(dir)
 	require.NoError(t, readErr)
@@ -126,7 +138,8 @@ func TestOpenVerifiedLocalTestKeyRootRejectsDirectoryReplacement(t *testing.T) {
 	require.NoError(t, os.Rename(dir, dir+".moved"))
 	require.NoError(t, os.Mkdir(dir, 0o700))
 
-	root, err := openVerifiedLocalTestKeyRoot(dir, expected)
+	parent := openTestKeyRoot(t, filepath.Dir(dir))
+	root, err := openVerifiedLocalTestKeyRoot(parent, "keys", expected)
 	require.ErrorContains(t, err, "changed while it was opened")
 	require.Nil(t, root)
 }
@@ -140,7 +153,8 @@ func TestLocalTestKeyRootStaysBoundAfterPathReplacement(t *testing.T) {
 	require.NoError(t, os.Mkdir(target, 0o700))
 	expected, err := os.Lstat(dir)
 	require.NoError(t, err)
-	root, err := openVerifiedLocalTestKeyRoot(dir, expected)
+	parent := openTestKeyRoot(t, base)
+	root, err := openVerifiedLocalTestKeyRoot(parent, "keys", expected)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = root.Close() })
 

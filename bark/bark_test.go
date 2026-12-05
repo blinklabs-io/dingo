@@ -17,10 +17,14 @@ package bark
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,19 +501,32 @@ func TestStopDoesNotDeadlockWithInFlightAcquire(t *testing.T) {
 	)
 }
 
-// holdFirstPreflight installs a beforePreflight hook that parks the first
-// Start in startServer until release is called.
-func holdFirstPreflight(b *Bark) (entered <-chan struct{}, release func()) {
-	enteredCh := make(chan struct{})
-	releaseCh := make(chan struct{})
-	var first, once sync.Once
-	b.beforePreflight = func() {
-		first.Do(func() {
-			close(enteredCh)
-			<-releaseCh
-		})
+type listenerStartBarrier struct {
+	slog.Handler
+	first   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *listenerStartBarrier) Handle(ctx context.Context, rec slog.Record) error {
+	if strings.HasPrefix(rec.Message, "starting bark gRPC ") &&
+		h.first.CompareAndSwap(false, true) {
+		close(h.entered)
+		<-h.release
 	}
-	return enteredCh, func() { once.Do(func() { close(releaseCh) }) }
+	return h.Handler.Handle(ctx, rec)
+}
+
+// holdFirstPreflight parks the first Start at its listener announcement,
+// while it holds the lifecycle lock and before preflight opens a socket.
+func holdFirstPreflight(b *Bark) (entered <-chan struct{}, release func()) {
+	barrier := &listenerStartBarrier{
+		Handler: slog.NewTextHandler(io.Discard, nil),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	b.config.Logger = slog.New(barrier)
+	return barrier.entered, sync.OnceFunc(func() { close(barrier.release) })
 }
 
 // goCall runs fn in a goroutine and returns its result channel plus a
@@ -618,10 +635,11 @@ func TestStartPreflightFailureDoesNotPublishServer(t *testing.T) {
 		5*time.Second,
 		"Start never reached preflight",
 	)
-	secondRes, secondDone := goCall(
+	secondRes, _ := goCall(
 		func() error { return b.Start(context.Background()) },
 	)
-	settle(secondDone)
+	testutil.RequireNoReceive(t, secondRes, 200*time.Millisecond,
+		"another Start must wait for the first preflight")
 	release()
 
 	for _, ch := range []<-chan error{firstRes, secondRes} {

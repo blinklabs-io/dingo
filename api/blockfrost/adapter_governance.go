@@ -375,7 +375,7 @@ func (a *NodeAdapter) GovernanceProposal(
 		RatifiedEpoch:          proposal.RatifiedEpoch,
 		EnactedEpoch:           proposal.EnactedEpoch,
 		DroppedEpoch:           proposal.DroppedEpoch,
-		ExpiredEpoch:           proposal.ExpiredEpoch,
+		ExpiredEpoch:           proposal.LedgerExpiredEpoch(),
 		// db-sync, which Blockfrost reads, records the ledger's
 		// gasExpiresAfter plus one.
 		Expiration: proposal.ExpiresEpoch + 1,
@@ -551,9 +551,6 @@ func (a *NodeAdapter) loadSlotBlock(
 	ctx context.Context,
 	slot uint64,
 ) (*slotBlock, error) {
-	if a.slotBlocks != nil {
-		return a.slotBlocks(ctx, slot)
-	}
 	stored, err := database.BlockBySlot(ctx, a.db(), slot)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {

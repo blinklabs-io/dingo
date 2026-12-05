@@ -134,36 +134,28 @@ func TestPublishBackupFileCleansUpDestinationOnLateFailure(t *testing.T) {
 	)
 }
 
-// TestPublishBackupFileFailsWhenPublishedDestinationVanishes guards a real
-// gap: the verification lstat right after os.Link used to be consulted
-// only to decide whether the deferred cleanup should run, not treated as
-// a failure of the publish itself -- so if dstPath disappeared (or became
-// unreadable) in the instant after a successful Link, this function could
-// still reach the end of its happy path and return nil, reporting success
-// with no durable backup file actually in place.
-func TestPublishBackupFileFailsWhenPublishedDestinationVanishes(t *testing.T) {
-	original := lstatFile
-	t.Cleanup(func() { lstatFile = original })
-	lstatFile = func(string) (os.FileInfo, error) {
-		return nil, errors.New("simulated lstat failure right after publish")
-	}
+func TestBackupPublicationCleansUpAfterVerificationFailure(t *testing.T) {
+	t.Parallel()
 
-	dst := filepath.Join(t.TempDir(), "backup.bin")
-	err := PublishBackupFile(dst, func(stagedPath string) error {
-		return os.WriteFile(stagedPath, []byte("hello"), 0o600)
-	})
-	require.Error(
-		t, err,
-		"a failed post-publish verification must fail PublishBackupFile, "+
-			"not be silently swallowed while the function still reports success",
-	)
-	_, statErr := os.Stat(dst)
-	require.True(
-		t, errors.Is(statErr, fs.ErrNotExist),
-		"a failed post-publish verification must still attempt the same "+
-			"cleanup every other late failure does (falling back to the "+
-			"still-staged file's identity, since there is no publishedInfo "+
-			"to compare against), not strand dstPath with no cleanup "+
-			"attempt at all",
-	)
+	dstDir := t.TempDir()
+	tmpDir := filepath.Join(dstDir, "staging")
+	require.NoError(t, os.Mkdir(tmpDir, 0o700))
+	dstPath := filepath.Join(dstDir, "backup.bin")
+	stagedPath := filepath.Join(tmpDir, "backup.bin")
+	write := func(path string) error {
+		return os.WriteFile(path, []byte("backup content"), 0o600)
+	}
+	require.NoError(t, write(stagedPath))
+	require.NoError(t, os.Link(stagedPath, dstPath))
+
+	// A failed lookup can leave no published FileInfo. The cleanup must
+	// still identify the link by its staged inode so a retry can succeed.
+	verificationErr := &os.PathError{Op: "lstat", Path: dstPath, Err: fs.ErrPermission}
+	require.ErrorIs(t, finishBackupPublication(dstPath, stagedPath, nil, verificationErr), verificationErr)
+	_, err := os.Stat(dstPath)
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.NoError(t, PublishBackupFile(dstPath, write))
+	data, err := os.ReadFile(dstPath)
+	require.NoError(t, err)
+	require.Equal(t, []byte("backup content"), data)
 }

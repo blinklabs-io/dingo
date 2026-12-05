@@ -188,7 +188,6 @@ func TestLeiosAdaptiveCaughtUpFollowsSyncInPraosMode(t *testing.T) {
 	cfg := n.buildChainSelectorConfig(10, genesisMode, 0)
 	cfg.DisableEventSubscriptions = true
 	cfg.MaxCaughtUpAge = 50 * time.Millisecond
-	cfg.RandomBonus = func(time.Duration) time.Duration { return 0 }
 	cfg.SlotTime = func(slot uint64) (time.Time, error) {
 		return start.Add(time.Duration(slot) * time.Second), nil
 	}

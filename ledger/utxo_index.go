@@ -334,11 +334,6 @@ func (ls *LedgerState) UtxosByAddressBoundedPage(
 	if q.FilterByAsset && len(q.AssetPolicyID) == 0 {
 		return page, models.ErrEmptyAssetPolicyID
 	}
-	for _, a := range q.AnyAsset {
-		if len(a.PolicyID) == 0 {
-			return page, models.ErrEmptyAssetPolicyID
-		}
-	}
 	page.Next = q.After
 	if err := ctx.Err(); err != nil {
 		return page, err
@@ -484,14 +479,22 @@ func outputHoldsAnyAsset(
 		return false
 	}
 	for _, p := range patterns {
-		var policy lcommon.Blake2b224
-		if len(p.PolicyID) != len(policy) {
-			continue
+		var policies []lcommon.Blake2b224
+		if len(p.PolicyID) > 0 {
+			var policy lcommon.Blake2b224
+			if len(p.PolicyID) != len(policy) {
+				continue
+			}
+			copy(policy[:], p.PolicyID)
+			policies = []lcommon.Blake2b224{policy}
+		} else {
+			policies = assets.Policies()
 		}
-		copy(policy[:], p.PolicyID)
-		for _, name := range assets.Assets(policy) {
-			if p.Name == nil || bytes.Equal(name, p.Name) {
-				return true
+		for _, policy := range policies {
+			for _, name := range assets.Assets(policy) {
+				if p.Name == nil || bytes.Equal(name, p.Name) {
+					return true
+				}
 			}
 		}
 	}

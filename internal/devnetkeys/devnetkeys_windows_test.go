@@ -37,7 +37,10 @@ func TestInstallLocalTestKeysRestrictsAndReplacesFiles(t *testing.T) {
 		))
 	}
 
-	require.NoError(t, InstallLocalTestKeys(dir))
+	root, err := os.OpenRoot(filepath.Dir(dir))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	require.NoError(t, InstallLocalTestKeysInRoot(root, "keys"))
 	dirFile, err := os.Open(dir)
 	require.NoError(t, err)
 	require.NoError(t, keystore.CheckOpenFilePermissions(dirFile))

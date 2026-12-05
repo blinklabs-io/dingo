@@ -683,10 +683,10 @@ func (s *queryServiceServer) SearchUtxos(
 		switch {
 		case assetPattern == nil:
 		case len(assetPattern.GetPolicyId()) == 0:
-			// The asset index is keyed by policy, so a pattern without one
-			// is checked on each output the address fields select.
-			outputFilter = func(out gledger.TransactionOutput) bool {
-				return s.utxorpc.txOutputHasAssetPattern(out, assetPattern)
+			// A name alone, or no field, matches under every policy; the
+			// holdings of the matching identities still bound the read.
+			anyAsset = []models.UtxoAssetPattern{
+				utxoAssetPattern(assetPattern),
 			}
 		default:
 			filterByAsset = true

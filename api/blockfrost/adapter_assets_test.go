@@ -19,13 +19,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -241,17 +244,27 @@ func TestNodeAdapterAssetHistory(t *testing.T) {
 	require.ErrorIs(t, err, ErrAssetNotFound)
 }
 
-// testSlotTime maps slot n to n seconds after the Unix epoch.
-func testSlotTime(slot uint64) (time.Time, error) {
-	return time.Unix(int64(slot), 0), nil // #nosec G115 -- test slots are small
-}
-
+// newSlotTimeDBBackedAdapter uses a one-second slot clock starting at Unix time zero.
 func newSlotTimeDBBackedAdapter(
 	t *testing.T,
 ) (*NodeAdapter, *sql.DB, *database.Database) {
 	t.Helper()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	return newSlotTimeDBBackedAdapterWithIndexer(t, dbtest.IndexerOptions{})
+}
+
+func newSlotTimeDBBackedAdapterWithIndexer(
+	t *testing.T,
+	opts dbtest.IndexerOptions,
+) (*NodeAdapter, *sql.DB, *database.Database) {
+	t.Helper()
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	cfg.ShelleyGenesis().SystemStart = time.Unix(0, 0).UTC()
+	adapter, raw, db := newDBBackedAdapterWithIndexer(t, opts, cfg)
+	seedEpochs(t, adapter, raw, 0, 1)
 	return adapter, raw, db
 }
 
@@ -534,6 +547,159 @@ func TestNodeAdapterAssetUTXOs(t *testing.T) {
 	require.Empty(t, rows)
 
 	_, _, err = adapter.AssetUTXOs(ctx, policyHex, []byte("other"), params)
+	require.ErrorIs(t, err, ErrAssetNotFound)
+}
+
+func TestNodeAdapterAssetSwapUTXOs(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
+	policy := bytes.Repeat([]byte{0xe3}, lcommon.AddressHashSize)
+	policyHex := hex.EncodeToString(policy)
+	addr, _, _ := testKeyAddress(t, 0xe4, 0)
+	held := []models.Asset{{PolicyId: policy, Name: []byte("B"), Amount: 1}}
+
+	// swapDatum builds a constructor of exactly fields fields in the
+	// cardano-swaps layout: the price is the ninth, and a two-way datum
+	// carries further fields after it.
+	swapDatum := func(fields int, price data.PlutusData) data.PlutusData {
+		items := make([]data.PlutusData, 0, fields)
+		for i := range fields {
+			if i == 8 {
+				items = append(items, price)
+				continue
+			}
+			items = append(items, data.NewByteString([]byte{0x01}))
+		}
+		return data.NewConstr(0, items...)
+	}
+	ratio := func(num, den int64) data.PlutusData {
+		return data.NewConstr(
+			0,
+			data.NewInteger(big.NewInt(num)),
+			data.NewInteger(big.NewInt(den)),
+		)
+	}
+	outputs := []struct {
+		name  string
+		datum data.PlutusData
+	}{
+		{"three halves", swapDatum(10, ratio(3, 2))},
+		{"plain", nil},
+		{"one half", swapDatum(11, ratio(1, 2))},
+		{"too few fields", swapDatum(8, nil)},
+		{"zero denominator", swapDatum(10, ratio(1, 0))},
+		{"integer price", swapDatum(10, data.NewInteger(big.NewInt(1)))},
+		{"two quarters", swapDatum(10, ratio(2, 4))},
+		{"tenth", swapDatum(10, ratio(1, 10))},
+	}
+	hashes := make(map[string]string, len(outputs))
+	for i, out := range outputs {
+		height := uint64(i + 1)
+		tx := seedAssetTransaction(
+			t, raw, adapter, fill32(byte(0x10+i)), height, height*10, 0,
+		)
+		insertAdapterUtxo(t, raw, &models.Utxo{
+			TransactionID: &tx.ID,
+			TxId:          tx.Hash,
+			PaymentKey:    addr.PaymentKeyHash().Bytes(),
+			AddedSlot:     tx.Slot,
+			Amount:        types.Uint64(2_000_000),
+			Assets:        held,
+		})
+		hashes[hex.EncodeToString(tx.Hash)] = out.name
+		if out.datum == nil {
+			storePointerOutputCbor(t, db, tx.Hash, 0, addr, 2_000_000)
+			continue
+		}
+		datumCbor, err := cbor.Encode(&lcommon.Datum{Data: out.datum})
+		require.NoError(t, err)
+		output := decodeBabbageOutputAt(
+			t, addr, 2_000_000,
+			[]any{1, cbor.Tag{Number: 24, Content: datumCbor}},
+		)
+		require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
+			return db.Blob().SetUtxo(txn.Blob(), tx.Hash, 0, output.Cbor())
+		}))
+	}
+	setIndexerTip(t, adapter, ochainsync.Tip{
+		Point:       ocommon.NewPoint(80, fill32(0xd8)),
+		BlockNumber: 8,
+	})
+
+	ctx := context.Background()
+	names := func(rows []AssetUTXOInfo) []string {
+		ret := make([]string, 0, len(rows))
+		for _, row := range rows {
+			ret = append(ret, hashes[row.TxHash])
+		}
+		return ret
+	}
+	page := func(count, page int, order string) TransactionRangeParams {
+		return TransactionRangeParams{Pagination: PaginationParams{
+			Count: count, Page: page, Order: order,
+		}}
+	}
+	all, _, err := adapter.AssetUTXOs(
+		ctx, policyHex, []byte("B"), page(10, 1, PaginationOrderAsc),
+	)
+	require.NoError(t, err)
+	amounts := make(map[string][]AddressAmountInfo, len(all))
+	for _, row := range all {
+		amounts[row.TxHash] = row.Amount
+	}
+
+	// Batches smaller than the candidate set make the scan resume from its
+	// cursor; every size must give the single-batch result.
+	for _, batch := range []int{1, 3, assetSwapScanBatch} {
+		t.Run(fmt.Sprintf("batch %d", batch), func(t *testing.T) {
+			read := func(params TransactionRangeParams) ([]string, int) {
+				t.Helper()
+				rows, total, err := adapter.assetSwapUTXOs(
+					ctx, policyHex, []byte("B"), params, batch,
+				)
+				require.NoError(t, err)
+				for _, row := range rows {
+					require.Len(t, row.Amount, 2)
+					require.Equal(t, amounts[row.TxHash], row.Amount)
+				}
+				return names(rows), total
+			}
+
+			// Equal prices keep producing order whichever way the price runs.
+			got, total := read(page(10, 1, PaginationOrderAsc))
+			require.Equal(t, 4, total)
+			require.Equal(
+				t,
+				[]string{"tenth", "one half", "two quarters", "three halves"},
+				got,
+			)
+			got, total = read(page(10, 1, PaginationOrderDesc))
+			require.Equal(t, 4, total)
+			require.Equal(
+				t,
+				[]string{"three halves", "one half", "two quarters", "tenth"},
+				got,
+			)
+			got, total = read(page(2, 2, PaginationOrderAsc))
+			require.Equal(t, 4, total)
+			require.Equal(t, []string{"two quarters", "three halves"}, got)
+
+			ranged := page(10, 1, PaginationOrderAsc)
+			ranged.From = &BlockRangePosition{Block: 2}
+			ranged.To = &BlockRangePosition{Block: 7}
+			got, total = read(ranged)
+			require.Equal(t, 2, total)
+			require.Equal(t, []string{"one half", "two quarters"}, got)
+
+			got, total = read(page(1, 9, PaginationOrderAsc))
+			require.Equal(t, 4, total)
+			require.Empty(t, got)
+		})
+	}
+
+	_, _, err = adapter.AssetSwapUTXOs(
+		ctx, policyHex, []byte("other"), page(10, 1, PaginationOrderAsc),
+	)
 	require.ErrorIs(t, err, ErrAssetNotFound)
 }
 

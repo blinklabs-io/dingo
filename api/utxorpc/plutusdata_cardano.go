@@ -97,25 +97,17 @@ func plutusDataToCardanoChecked(
 				return nil, err
 			}
 		}
-		var tag uint32
-		var anyAlt uint64
+		var index uint64
 		if v.Tag != nil {
-			constructorTag := v.Tag.Uint64()
-			if constructorTag > 127 {
-				tag = 0
-				anyAlt = constructorTag
-			} else {
-				tag = uint32(constructorTag)
-			}
+			index = v.Tag.Uint64()
 		}
+		constr, err := utxorpcConstr(index)
+		if err != nil {
+			return nil, err
+		}
+		constr.Fields = fields
 		return &cardano.PlutusData{
-			PlutusData: &cardano.PlutusData_Constr{
-				Constr: &cardano.Constr{
-					Tag:            tag,
-					AnyConstructor: anyAlt,
-					Fields:         fields,
-				},
-			},
+			PlutusData: &cardano.PlutusData_Constr{Constr: constr},
 		}, nil
 	case *pdata.Map:
 		if v == nil {
@@ -183,6 +175,24 @@ func plutusDataToCardanoChecked(
 	default:
 		return nil, nil
 	}
+}
+
+// utxorpcConstr returns the Constr tag and AnyConstructor for a constructor
+// index in the CBOR tag form (121-127, 1280-1400, or 102 with the index).
+// It converts a fieldless constructor with gouroboros' converter so the rule
+// stays the one ReadUtxos, SearchUtxos, FetchBlock and the watch methods use;
+// a different rule here would make the same datum decode differently by
+// method.
+func utxorpcConstr(index uint64) (*cardano.Constr, error) {
+	converted, err := lcommon.PlutusDataToUtxorpc(pdata.NewConstr(index))
+	if err != nil {
+		return nil, err
+	}
+	constr := converted.GetConstr()
+	if constr == nil {
+		return nil, fmt.Errorf("constructor %d did not map to a Constr", index)
+	}
+	return constr, nil
 }
 
 func bigIntToCardano(i *big.Int) *cardano.BigInt {

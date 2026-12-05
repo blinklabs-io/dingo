@@ -1967,16 +1967,26 @@ func TestElectionParentCancellationWaitsForGeneration(t *testing.T) {
 	}
 }
 
-// gatedElectionContext signals when Start evaluates its cancellation select.
+// gatedElectionContext signals when Start waits on the current generation.
+// It cancels when Start next checks for cancellation after the wait.
 type gatedElectionContext struct {
 	context.Context
 	entered chan struct{}
-	once    sync.Once
+	cancel  context.CancelFunc
 }
 
 func (c *gatedElectionContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.entered) })
+	close(c.entered)
 	return c.Context.Done()
+}
+
+func (c *gatedElectionContext) Err() error {
+	select {
+	case <-c.entered:
+		c.cancel()
+	default:
+	}
+	return c.Context.Err()
 }
 
 func TestElectionCanceledWaiterAfterReplacement(t *testing.T) {
@@ -1987,25 +1997,26 @@ func TestElectionCanceledWaiterAfterReplacement(t *testing.T) {
 	e := &Election{lifecycleCtx: oldCtx, lifecycleDone: oldDone}
 	waitCtx, cancelWait := context.WithCancel(t.Context())
 	defer cancelWait()
-	ctx := &gatedElectionContext{Context: waitCtx, entered: make(chan struct{})}
-	afterWait := func() {
-		// This waiter selected generation completion before cancellation. A
-		// second caller installs a healthy replacement before it reacquires mu.
-		e.mu.Lock()
-		e.running = true
-		e.lifecycleCtx = t.Context()
-		e.lifecycleDone = make(chan struct{})
-		cancelWait()
-		e.mu.Unlock()
+	ctx := &gatedElectionContext{
+		Context: waitCtx,
+		entered: make(chan struct{}),
+		cancel:  cancelWait,
 	}
 	result := make(chan error, 1)
-	go func() { result <- e.start(ctx, afterWait) }()
+	go func() { result <- e.Start(ctx) }()
 	select {
 	case <-ctx.entered:
 	case <-time.After(testutil.AsyncWait):
 		t.Fatal("Start did not wait for generation completion")
 	}
+	// Publish a healthy replacement before the waiter can reevaluate the
+	// lifecycle. Its cancellation becomes observable on that next check.
+	e.mu.Lock()
+	e.running = true
+	e.lifecycleCtx = t.Context()
+	e.lifecycleDone = make(chan struct{})
 	close(oldDone)
+	e.mu.Unlock()
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, context.Canceled)
