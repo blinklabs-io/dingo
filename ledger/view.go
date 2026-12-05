@@ -1211,7 +1211,13 @@ func poolRegistrationCertificate(
 			port := uint32(relay.Port) // #nosec G115
 			r.Port = &port
 		}
-		if relay.Hostname != "" {
+		// A name relay always carries its hostname, which the ledger allows
+		// to be empty; a row without the relay type infers a name relay
+		// from a non-empty hostname.
+		nameRelay := relay.Type != nil &&
+			(*relay.Type == lcommon.PoolRelayTypeSingleHostName ||
+				*relay.Type == lcommon.PoolRelayTypeMultiHostName)
+		if nameRelay || relay.Hostname != "" {
 			if relay.Type == nil {
 				r.Type = lcommon.PoolRelayTypeSingleHostName
 				if relay.Port == 0 {
@@ -1227,7 +1233,10 @@ func poolRegistrationCertificate(
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
-	if reg.MetadataUrl != "" {
+	// The ledger allows an empty metadata URL, so a stored hash marks the
+	// metadata present too. Metadata with an empty URL and an empty hash
+	// still reads back as absent: the row keeps no presence flag.
+	if reg.MetadataUrl != "" || len(reg.MetadataHash) > 0 {
 		cert.PoolMetadata = &lcommon.PoolMetadata{
 			Url:  reg.MetadataUrl,
 			Hash: lcommon.PoolMetadataHash(reg.MetadataHash),
