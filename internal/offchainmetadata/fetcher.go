@@ -338,9 +338,8 @@ func (f *Fetcher) fetchOne(
 		return nil
 	}
 	defer resp.Body.Close()
-	// db-sync accepts only 200, so any other success code is recorded as
-	// the HTTP response error it would report.
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode < http.StatusOK ||
+		resp.StatusCode >= http.StatusMultipleChoices {
 		f.markFailure(
 			doc,
 			uint(resp.StatusCode),
@@ -362,39 +361,52 @@ func (f *Fetcher) fetchOne(
 		)
 		return nil
 	}
-	// The content type is checked before the size and the hash, in db-sync's
-	// order, so a redirect to an HTML landing page reports the content type
+	tooLarge := int64(len(body)) > maxBytes
+	hashMatches := false
+	if !tooLarge {
+		sum := blake2b.Sum256(body)
+		doc.BodyHash = append(doc.BodyHash[:0], sum[:]...)
+		hashMatches = bytes.Equal(sum[:], doc.Hash)
+	}
+	// The anchor hash alone authenticates a document, so one that matches is
+	// kept whatever its status code or Content-Type. db-sync rejects those
+	// first, in this order, so a document that does not match reports the
+	// failure db-sync would: an HTML landing page reports its content type
 	// rather than a hash mismatch.
-	if contentType := resp.Header.Get(
-		"Content-Type",
-	); !acceptableContentType(contentType, body) {
-		f.markFailure(
-			doc,
-			uint(resp.StatusCode),
-			errors.New(models.OffchainFetchErrBadContentTypePrefix+contentType),
-		)
-		return nil
-	}
-	if int64(len(body)) > maxBytes {
-		f.markFailure(
-			doc,
-			uint(resp.StatusCode),
-			fmt.Errorf(
-				"%s %d bytes",
-				models.OffchainFetchErrBodyTooLargePrefix,
-				maxBytes,
-			),
-		)
-		return nil
-	}
-	sum := blake2b.Sum256(body)
-	doc.BodyHash = append(doc.BodyHash[:0], sum[:]...)
-	if !bytes.Equal(sum[:], doc.Hash) {
-		f.markFailure(
-			doc,
-			uint(resp.StatusCode),
-			errors.New(models.OffchainFetchErrHashMismatch),
-		)
+	if !hashMatches {
+		contentType := resp.Header.Get("Content-Type")
+		switch {
+		case resp.StatusCode != http.StatusOK:
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				fmt.Errorf("unexpected HTTP status %d", resp.StatusCode),
+			)
+		case !acceptableContentType(contentType, body):
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				errors.New(
+					models.OffchainFetchErrBadContentTypePrefix+contentType,
+				),
+			)
+		case tooLarge:
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				fmt.Errorf(
+					"%s %d bytes",
+					models.OffchainFetchErrBodyTooLargePrefix,
+					maxBytes,
+				),
+			)
+		default:
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				errors.New(models.OffchainFetchErrHashMismatch),
+			)
+		}
 		return nil
 	}
 	if doc.SourceType == models.OffchainMetadataSourcePool {

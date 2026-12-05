@@ -6475,13 +6475,16 @@ documents. Rows fetched before this validation existed and left as `status =
 already-cached invalid documents stop being served as valid, but does not mutate
 the row.
 
-Fetching follows db-sync's checks in db-sync's order: only HTTP 200 is accepted,
-then the `Content-Type` header (absent, or containing `application/json`,
-`application/ld+json`, `text/plain`, `binary/octet-stream`,
-`application/octet-stream` or `application/binary`; `text/html` only when the
-body starts with `{`), then the size limit, then the hash. A rejected content
-type is recorded with `last_error` set to `unexpected content type: ` followed
-by the header, which the Blockfrost API reports as `HTTP_RESPONSE_ERROR`.
+A 2xx response whose body is within the size limit and matches the anchor hash
+is fetched, whatever its status code or `Content-Type`: the hash authenticates
+it. A response that fails is recorded with db-sync's error, checked in
+db-sync's order: a status other than 200, then the `Content-Type` header
+(absent, or containing `application/json`, `application/ld+json`,
+`text/plain`, `binary/octet-stream`, `application/octet-stream` or
+`application/binary`, matched case-sensitively; `text/html` only when the body
+starts with `{`), then the size limit, then the hash. A rejected content type
+is recorded with `last_error` set to `unexpected content type: ` followed by
+the header, which the Blockfrost API reports as `HTTP_RESPONSE_ERROR`.
 Redirects are followed, so a shortened URL that lands on an HTML page fails on
 its content type rather than on the hash.
 
@@ -9993,8 +9996,9 @@ page's rows with `GetUtxosByRefs` in the same read transaction.
 The script endpoints read the API script indexes. `ListScriptHashes` lists
 `script` by `id` and `CountScripts` counts its rows. `GetScriptRedeemers` reads
 `redeemer_script` for one `script_hash` in `(slot, tx_index, tag, index)` order,
-leaving out vote and propose redeemers, to which db-sync attributes no script,
-and `CountScriptRedeemers` counts the same rows; the adapter resolves each
+vote and propose redeemers included, though db-sync attributes no script to
+them and Blockfrost leaves them out, and `CountScriptRedeemers` counts the same
+rows; the adapter resolves each
 reference through the transaction's stored redeemers for the execution units,
 fee and datum hash. `GetScriptReferenceUtxos` selects live `utxo` rows whose
 `id` is in `utxo_reference_script` for the hash, ordered by `utxo.id`, and
