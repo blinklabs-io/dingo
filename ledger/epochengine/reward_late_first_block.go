@@ -193,9 +193,12 @@ func (e *Engine) applyReplayedStakeRewardRound(
 		if err != nil {
 			return err
 		}
-		if !ok || app == nil {
+		if !ok {
 			return nil
 		}
+	}
+	if app == nil {
+		return nil
 	}
 	baselineCopy := *baseline
 	app.ReplayBaseline = &baselineCopy
