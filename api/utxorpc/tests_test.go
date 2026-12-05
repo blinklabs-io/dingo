@@ -2307,11 +2307,12 @@ func seedBetaReadStatePool(
 		Snapshots: []ledger.SnapshotChange{{
 			Kind: ledger.SnapshotSave,
 			Snapshot: &models.PoolStakeSnapshot{
-				Epoch:        snapshotEpoch,
-				SnapshotType: "mark",
-				PoolKeyHash:  pkh.Bytes(),
-				TotalStake:   dbtypes.Uint64(stake),
-				CapturedSlot: 1,
+				Epoch:          snapshotEpoch,
+				SnapshotType:   "mark",
+				PoolKeyHash:    pkh.Bytes(),
+				TotalStake:     dbtypes.Uint64(stake),
+				DelegatorCount: 1,
+				CapturedSlot:   1,
 			},
 		}},
 	}))

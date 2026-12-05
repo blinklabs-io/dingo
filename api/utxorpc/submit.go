@@ -925,7 +925,8 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 				"length", len(b),
 			)
 			sawUnevaluable = true
-		} else if !bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
+		} else if !addressHasPaymentPart(addr) ||
+			!bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
@@ -936,7 +937,8 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 				"length", len(b),
 			)
 			sawUnevaluable = true
-		} else if !bytes.Equal(addr.StakeKeyHash().Bytes(), b) {
+		} else if !addressHasDelegationPart(addr) ||
+			!bytes.Equal(addr.StakeKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
@@ -944,6 +946,21 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 		return predUnevaluable
 	}
 	return predMatch
+}
+
+// addressHasPaymentPart reports whether a payment-part pattern can match addr.
+// CIP-19 gives a Byron address no payment part, but gOuroboros reports its
+// root as the payment key hash, so the root must not be compared.
+func addressHasPaymentPart(addr lcommon.Address) bool {
+	return addr.Type() != lcommon.AddressTypeByron
+}
+
+// addressHasDelegationPart reports whether a delegation-part pattern can match
+// addr. An address with no stake credential (Byron, enterprise, pointer)
+// reports zeros as its stake key hash, which must not be compared.
+func addressHasDelegationPart(addr lcommon.Address) bool {
+	_, ok := addr.StakeCredential()
+	return ok
 }
 
 // txOutputHasAssetPattern reports whether the output holds an asset matching

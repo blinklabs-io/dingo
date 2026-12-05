@@ -104,7 +104,7 @@ func TestPoolStakeDistribution_AsOfSlot_ReadsHistoricalEpochSnapshot(
 		fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
 			Epoch: 3, SnapshotType: snapshotTypeMark,
 			PoolKeyHash: pkh.Bytes(), TotalStake: dbtypes.Uint64(1_000_000),
-			CapturedSlot: 1,
+			CapturedSlot: 1, DelegatorCount: 1,
 		}),
 	)
 	// Epoch 6's mark snapshot (praos.StakeSnapshotEpoch(6) == 5) -- live.
@@ -113,7 +113,7 @@ func TestPoolStakeDistribution_AsOfSlot_ReadsHistoricalEpochSnapshot(
 		fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
 			Epoch: 5, SnapshotType: snapshotTypeMark,
 			PoolKeyHash: pkh.Bytes(), TotalStake: dbtypes.Uint64(9_000_000),
-			CapturedSlot: 1,
+			CapturedSlot: 1, DelegatorCount: 1,
 		}),
 	)
 
