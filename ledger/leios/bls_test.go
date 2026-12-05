@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -227,10 +228,80 @@ func registeredVoteKey(t *testing.T, key *VoteSigningKey) *lcommon.LeiosKey {
 	return &lcommon.LeiosKey{PublicKey: pub, PossessionProof: proof}
 }
 
+func testUncompressedLeiosKey(
+	t *testing.T,
+	scalar byte,
+) *lcommon.LeiosKey {
+	t.Helper()
+	key := testSigningKey(t, scalar)
+	compressed := key.PublicKeyBytes()
+	compressedProof, err := signWithDST(key, compressed, LeiosPoPDST)
+	require.NoError(t, err)
+	var proof bls12381.G1Affine
+	n, err := proof.SetBytes(compressedProof)
+	require.NoError(t, err)
+	require.Equal(t, len(compressedProof), n)
+	publicKey := key.PublicKey().RawBytes()
+	possessionProof := proof.RawBytes()
+	return &lcommon.LeiosKey{
+		PublicKey:       publicKey[:],
+		PossessionProof: possessionProof[:],
+	}
+}
+
 func TestVerifyLeiosKeyProofOfPossession(t *testing.T) {
 	t.Parallel()
 
 	require.NoError(t, VerifyLeiosKeyProofOfPossession(testLeiosKey(t, 7)))
+	if err := VerifyLeiosKeyProofOfPossession(
+		testUncompressedLeiosKey(t, 8),
+	); err != nil {
+		t.Fatalf("uncompressed Leios key was rejected: %v", err)
+	}
+}
+
+func TestVerifyLeiosKeyProofOfPossessionRejectsTrailingBytes(t *testing.T) {
+	t.Parallel()
+
+	compressed := testLeiosKey(t, 7)
+	uncompressed := testUncompressedLeiosKey(t, 7)
+	t.Run("public key", func(t *testing.T) {
+		padded := &lcommon.LeiosKey{
+			PublicKey: make(
+				[]byte,
+				lcommon.LeiosBlsUncompressedPublicKeySize,
+			),
+			PossessionProof: uncompressed.PossessionProof,
+		}
+		copy(padded.PublicKey, compressed.PublicKey)
+		err := VerifyLeiosKeyProofOfPossession(padded)
+		if err == nil {
+			t.Fatal("padded compressed public key was accepted")
+		}
+		if !strings.Contains(err.Error(), "public key has 96 trailing bytes") {
+			t.Fatalf("unexpected public-key rejection: %v", err)
+		}
+	})
+	t.Run("proof", func(t *testing.T) {
+		padded := &lcommon.LeiosKey{
+			PublicKey: uncompressed.PublicKey,
+			PossessionProof: make(
+				[]byte,
+				lcommon.LeiosBlsUncompressedPossessionProofSize,
+			),
+		}
+		copy(padded.PossessionProof, compressed.PossessionProof)
+		err := VerifyLeiosKeyProofOfPossession(padded)
+		if err == nil {
+			t.Fatal("padded compressed possession proof was accepted")
+		}
+		if !strings.Contains(
+			err.Error(),
+			"proof of possession has 48 trailing bytes",
+		) {
+			t.Fatalf("unexpected proof rejection: %v", err)
+		}
+	})
 }
 
 func TestVerifyLeiosKeyProofOfPossessionNil(t *testing.T) {
