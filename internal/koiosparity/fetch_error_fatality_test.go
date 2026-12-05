@@ -24,7 +24,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -81,6 +80,7 @@ func TestStrictFetchErrorFatalityFollowsProvenance(t *testing.T) {
 		{name: "aggregate/koios unavailable", failPaths: []string{"/pool_list", "/pool_updates", "/epoch_info", "/totals", "/epoch_params"}},
 		{name: "aggregate/cache write", failTable: "koios_epoch_info", fatal: true},
 		{name: "aggregate/koios permanent", epoch: 6, fatal: true},
+		{name: "aggregate/koios 408 budget exhausted", failPaths: []string{"/pool_list"}, failStatus: http.StatusRequestTimeout},
 		{name: "aggregate/koios daily quota", failPaths: []string{"/pool_list"}, failStatus: http.StatusTooManyRequests, failBody: "Exceeded Tier Limit"},
 		{name: "accounts/koios unavailable", accounts: true, failPaths: []string{"/account_list"}},
 		{name: "accounts/cache write", accounts: true, failTable: "koios_account_universe_state", fatal: true},
@@ -125,6 +125,9 @@ func TestStrictFetchErrorFatalityFollowsProvenance(t *testing.T) {
 					status: tc.failStatus,
 					body:   tc.failBody,
 				}
+				o.koios.koios408MaxRetries = 1
+				o.koios.koios408InitialBackoff = time.Millisecond
+				o.koios.koios408MaxBackoff = time.Millisecond
 			}
 			if tc.failTable != "" {
 				_, err := o.cache.db.Exec(
@@ -160,47 +163,6 @@ func TestStrictFetchErrorFatalityFollowsProvenance(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestStrictKoiosTimeoutBudgetRetriesEpoch(t *testing.T) {
-	t.Parallel()
-	// This test exercises the fetch failure with an unpruned source. Keep
-	// the source database's maintenance goroutines on the real clock.
-	source := struct{ RewardParitySource }{newSharedSource(t)}
-	synctest.Test(t, func(t *testing.T) {
-		const epoch = 5
-		o, err := NewObserver(ObserverConfig{
-			Network:            "preview",
-			CachePath:          filepath.Join(t.TempDir(), "cache.db"),
-			Source:             source,
-			BaseURL:            "https://koios.example",
-			Strict:             true,
-			FetchRetryAttempts: 1,
-			ErrorRetryDelay:    time.Hour,
-			Logger:             slog.New(slog.DiscardHandler),
-			FatalFunc:          func(err error) { t.Errorf("observer stopped: %v", err) },
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, o.Stop(context.Background())) })
-
-		var attempts int
-		o.koios.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			require.Equal(t, "/pool_list", req.URL.Path)
-			attempts++
-			return &http.Response{
-				StatusCode: http.StatusRequestTimeout,
-				Body:       io.NopCloser(strings.NewReader("408 Request Time-out")),
-			}, nil
-		})
-
-		o.processEpoch(t.Context(), epoch)
-
-		require.Equal(t, 16, attempts)
-		retrying, err := o.cache.GetEpochsNeedingRetry("preview", false)
-		require.NoError(t, err)
-		require.Equal(t, []uint64{epoch}, retrying)
-		require.False(t, o.stopping())
-	})
 }
 
 // An unavailable Koios is non-fatal only because the epoch's retry is durable.

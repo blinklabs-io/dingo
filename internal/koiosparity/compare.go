@@ -71,7 +71,7 @@ const (
 	// into CategoryValueMismatch.
 	CategoryAcctDuplicate = "acct_duplicate"
 	// CategoryAcctCoverageIncomplete marks an epoch whose Koios account-reward
-	// fetch (fetchAccountRewardsForEpoch) never completed successfully across
+	// fetch (FetchAccountRewardsForEpoch) never completed successfully across
 	// every chunk of the requested address universe — see
 	// KoiosAccountCoverage. Treated as ERROR (see DetermineStatus), never as
 	// "nothing to compare": an incomplete reference set must never let an
@@ -496,7 +496,7 @@ func CompareEpochTotals(
 //     unverified; adding them unverified is the failure mode this exclusion
 //     list exists to avoid.
 //
-// All three are classified in koiosCoverageMatrix so a report never implies
+// All three are documented as unsupported so a report never implies
 // they were checked. Cost models ARE compared; see compareCostModels.
 //
 // epochEndTime is the actual epoch close time (KoiosEpochInfo.EpochEndTime);
@@ -1252,7 +1252,7 @@ func CompareMemberRewards(
 }
 
 // rewardTypeLeader is the operator's reward row; rewardTypeMember is declared
-// in reward_data.go.
+// beside DatabaseSource.
 //
 // rewardTypeProposalRefund is the Koios /account_reward_history type for a
 // governance proposal deposit returned to its return account. It is also the
