@@ -163,9 +163,10 @@ SELECT ?, id, 1700, 476468, 0, ? FROM "transaction" WHERE hash = ?`,
 }
 
 // Blockfrost lists a transaction's redeemers by index, ties in db-sync's
-// insertion order (tag), and reports no script for a vote redeemer because
-// db-sync stores none for it.
-func TestNodeAdapterTransactionRedeemersOrderAndVoteScriptHash(
+// insertion order (tag), and reports no script for a vote or propose
+// redeemer because db-sync stores none for them, even when the proposal
+// names a guardrail script.
+func TestNodeAdapterTransactionRedeemersOrderAndGovernanceScriptHash(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -191,6 +192,22 @@ func TestNodeAdapterTransactionRedeemersOrderAndVoteScriptHash(
 			&lcommon.GovActionId{TransactionId: [32]byte{0x09}}: {Vote: 1},
 		},
 	}
+	rewardAccount, err := lcommon.NewAddressFromBytes(
+		append([]byte{0xe1}, bytes.Repeat([]byte{0xc7}, lcommon.AddressHashSize)...),
+	)
+	require.NoError(t, err)
+	tx.Body.TxProposalProcedures = []conway.ConwayProposalProcedure{{
+		PPDeposit:       1,
+		PPRewardAccount: rewardAccount,
+		PPGovAction: conway.ConwayGovAction{
+			Type: uint(lcommon.GovActionTypeTreasuryWithdrawal),
+			Action: &lcommon.TreasuryWithdrawalGovAction{
+				Type:        uint(lcommon.GovActionTypeTreasuryWithdrawal),
+				Withdrawals: map[*lcommon.Address]uint64{&rewardAccount: 1},
+				PolicyHash:  bytes.Repeat([]byte{0xc9}, lcommon.AddressHashSize),
+			},
+		},
+	}}
 	block, err := mockfixtures.NewBlockBuilder(
 		gledger.GetEraById(uint8(conway.EraIdConway)),
 	).
@@ -208,6 +225,7 @@ func TestNodeAdapterTransactionRedeemersOrderAndVoteScriptHash(
 	))
 	for _, key := range []lcommon.RedeemerKey{
 		{Tag: lcommon.RedeemerTagMint, Index: 1},
+		{Tag: lcommon.RedeemerTagProposing, Index: 0},
 		{Tag: lcommon.RedeemerTagVoting, Index: 0},
 		{Tag: lcommon.RedeemerTagMint, Index: 0},
 	} {
@@ -235,6 +253,7 @@ SELECT ?, id, 1700, 476468, ?, ? FROM "transaction" WHERE hash = ?`,
 	require.Equal(t, []row{
 		{"mint", 0, hex.EncodeToString(policies[0])},
 		{"vote", 0, ""},
+		{"propose", 0, ""},
 		{"mint", 1, hex.EncodeToString(policies[1])},
 	}, rows)
 }
