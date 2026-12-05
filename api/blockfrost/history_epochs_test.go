@@ -733,10 +733,11 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	stakes, total, err := fx.adapter.EpochStakes(ctx, 1, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
 	assert.Equal(t, 3, total, "the unregistered credential is not part of the distribution")
+	// db-sync's order: one slice of script then key credentials, reversed.
 	assert.Equal(t, []EpochStakeInfo{
+		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 		{StakeAddress: address(0, 0x01), PoolID: poolA, Amount: "700"},
 		{StakeAddress: address(1, 0x02), PoolID: poolA, Amount: "200"},
-		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 	}, stakes)
 	assert.Contains(t, address(1, 0x02), "stake_test17", "script credentials use the script stake address header")
 
@@ -744,7 +745,7 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)
 	require.Len(t, stakes, 1)
-	assert.Equal(t, "100", stakes[0].Amount)
+	assert.Equal(t, "200", stakes[0].Amount)
 
 	poolStakes, total, err := fx.adapter.EpochPoolStakes(ctx, 1, poolA, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
