@@ -10610,8 +10610,8 @@ THEN 1 ELSE 0 END;
 ```
 
 Blockfrost serves such a credential as registered, unexpired and holding no
-voting power,
-with null `active_epoch` and `last_active_epoch`.
+voting power, with null `active_epoch` and `last_active_epoch`. It reports
+`active_epoch` only for a registered DRep: a retired one has null there.
 
 `GetDrepLastRegistrationDeposit` is the read side of DRep deregistration
 refund validation. The live `drep` row has no `deposit_amount` column --
