@@ -99,6 +99,115 @@ func TestSuiteRepetitionsRequireIndependentMeasuredPopulations(t *testing.T) {
 	}
 }
 
+func TestSuiteGeneratorEvidenceBindsExactCompletionAndPartitions(t *testing.T) {
+	t.Parallel()
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	completion := experiment.GeneratorCompletion{
+		Interrupted: true,
+		OfferIDs:    []string{hash(1), hash(2)},
+		Pulls:       2,
+		Prepared:    2,
+	}
+	if err := validateSuiteGeneratorCompletion(completion); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := suiteGeneratorCompletionEvidence(
+		completion,
+		time.Unix(100, 0).UTC(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence.ActualOffers != 2 || evidence.OfferIDsSHA256 == "" ||
+		!evidence.Interrupted {
+		t.Fatalf("incomplete generator completion evidence: %+v", evidence)
+	}
+	rows := []experiment.TransactionOutcome{
+		{
+			Hash:  hash(1),
+			State: "confirmed",
+			Admissions: []experiment.AdmissionFact{{
+				Outcome: "admitted",
+			}},
+			Inclusions: []experiment.InclusionFact{{
+				Stable: true, Applied: true, DeclaredValid: true,
+			}},
+		},
+		{Hash: hash(2), State: "outstanding"},
+	}
+	partition, err := suiteActualGeneratorPartition(
+		rows,
+		completion.OfferIDs,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SuiteOutcomePartition{
+		Population:     "actual-generator-offers",
+		Confirmed:      1,
+		ConfirmedValid: 1,
+		Outstanding:    1,
+	}
+	if partition != want {
+		t.Fatalf("got %+v, want %+v", partition, want)
+	}
+
+	badCompletion := completion
+	badCompletion.OfferIDs = []string{hash(2), hash(1)}
+	if err = validateSuiteGeneratorCompletion(badCompletion); err == nil {
+		t.Fatal("unsorted completion population accepted")
+	}
+	if _, err = suiteActualGeneratorPartition(
+		rows[:1],
+		completion.OfferIDs,
+		nil,
+	); err == nil {
+		t.Fatal("incomplete node partition accepted")
+	}
+	if _, err = suiteActualGeneratorPartition(
+		rows,
+		completion.OfferIDs,
+		[]experiment.AdmissionFact{{Outcome: "admitted"}},
+	); err == nil {
+		t.Fatal("unattributed admission accepted")
+	}
+}
+
+func TestSuiteGeneratorEvidenceJSONIsAdditive(t *testing.T) {
+	t.Parallel()
+	raw, err := json.Marshal(SuiteTrialEvidence{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"generator"`)) {
+		t.Fatalf("non-generator result acquired generator evidence: %s", raw)
+	}
+	raw, err = json.Marshal(SuiteTrialEvidence{
+		OfferedTransactions: 1,
+		Generator: &SuiteGeneratorEvidence{
+			DeclaredOffers: 2,
+			Completion: SuiteGeneratorCompletionEvidence{
+				Interrupted:  true,
+				ActualOffers: 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range [][]byte{
+		[]byte(`"offered_transactions":1`),
+		[]byte(`"generator"`),
+		[]byte(`"declared_offers":2`),
+		[]byte(`"actual_offers":1`),
+	} {
+		if !bytes.Contains(raw, field) {
+			t.Fatalf("suite result lacks %s: %s", field, raw)
+		}
+	}
+}
+
 func TestSuiteAcceptanceWithoutEvidenceRetainsEveryRequiredGap(t *testing.T) {
 	result, err := ReadSuiteAcceptance(nil, nil)
 	if err != nil {

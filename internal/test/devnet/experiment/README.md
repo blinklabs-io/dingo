@@ -962,6 +962,13 @@ Suite acceptance describes the declared Go experiment suite. Its namespace
 coverage counts eligible reference observations; derived-family coverage
 combines qualified native and reference measurements. Results retain source
 stage identities, capture provenance, measurement populations and uncertainty.
+Generator trials also retain a compact replayed lifecycle. The suite reader
+reconstructs the generator completion from its sealed stdout, binds the sorted
+offer population by count and digest, and recomputes every eligible node's
+`actual-generator-offers` partition from its outcome rows. Prelaunch results
+retain the declared system start, measurement start, and setup occurrence and
+collection boundaries. Realized cohorts and partitions remain trial evidence;
+they do not change the declared comparison-profile identity.
 Comparison with stock IO workbench reports additionally requires a matching
 profile, analysis population and metric mapping.
 `benchci.DecodeIOAnalysisReport` consumes the pinned locli analysis JSON CDF

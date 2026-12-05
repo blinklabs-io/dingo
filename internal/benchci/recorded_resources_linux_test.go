@@ -305,6 +305,38 @@ func TestValidatePreparedChainSyncMeasurementBindsExactPointAndWindow(
 	}
 }
 
+func TestResourceGeneratorPrelaunchRetainsGenesisBaseline(t *testing.T) {
+	t.Parallel()
+	path := "/inputs/shelley-genesis.json"
+	digest := strings.Repeat("a", 64)
+	plan := resourcePlan{
+		Generator: &experiment.GeneratorPlan{},
+		GeneratorPrelaunch: &resourceGeneratorPrelaunchPlan{
+			SystemStart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		GeneratedGenesisBaseline: &resourceGeneratedGenesisBaselinePlan{
+			Path: path, SHA256: digest, UTxOEntries: 10,
+		},
+		MinimumInitialUTxOEntries: 10,
+		Nodes: []resourceNodePlan{{
+			Mode: "managed",
+			Process: experiment.ProcessSpec{
+				InputFiles: map[string]string{path: digest},
+			},
+		}},
+	}
+	require.NoError(t, validateResourceGeneratorPrelaunchPlan(plan))
+
+	withoutBaseline := plan
+	withoutBaseline.GeneratedGenesisBaseline = nil
+	require.Error(t, validateResourceGeneratorPrelaunchPlan(withoutBaseline))
+
+	unbound := plan
+	unbound.Nodes = slices.Clone(plan.Nodes)
+	unbound.Nodes[0].Process.InputFiles = map[string]string{}
+	require.Error(t, validateResourceGeneratorPrelaunchPlan(unbound))
+}
+
 func resourceRecordingFixture(
 	t *testing.T,
 	native bool,
@@ -389,6 +421,13 @@ func resourceRecordingFixtureAt(
 		resourceAnchor{
 			ControllerNS: 100_000_000, PeriodNS: int64(time.Second), ToleranceNS: int64(100 * time.Millisecond),
 		},
+	)
+	add(
+		"controller",
+		"trial.ready",
+		0,
+		base.Add(125*time.Millisecond),
+		[]map[string]any{{"node": "node"}},
 	)
 	add(
 		"controller",
@@ -1302,7 +1341,7 @@ func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
 						})
 					case "generic generator prelaunch":
 						mutatePlan(func(plan *resourcePlan) {
-							plan.GeneratorPrelaunch = &struct{}{}
+							plan.GeneratorPrelaunch = &resourceGeneratorPrelaunchPlan{}
 						})
 					case "generic action":
 						mutatePlan(func(plan *resourcePlan) {
@@ -1310,7 +1349,7 @@ func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
 						})
 					case "generic genesis baseline":
 						mutatePlan(func(plan *resourcePlan) {
-							plan.GeneratedGenesisBaseline = &struct{}{}
+							plan.GeneratedGenesisBaseline = &resourceGeneratedGenesisBaselinePlan{}
 						})
 					case "generic IO analysis":
 						mutatePlan(func(plan *resourcePlan) {
@@ -2253,6 +2292,94 @@ func TestResourceRecordingReducesNativeAndReferenceCounters(t *testing.T) {
 	}
 }
 
+func TestGenericResourceRecordingRequiresReadinessBeforeMeasurement(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		mutate func(*testing.T, []experiment.Record) []experiment.Record
+		want   string
+	}{
+		{
+			name: "missing",
+			mutate: func(_ *testing.T, rows []experiment.Record) []experiment.Record {
+				return slices.DeleteFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.ready"
+				})
+			},
+			want: "measurement precedes readiness",
+		},
+		{
+			name: "duplicate",
+			mutate: func(t *testing.T, rows []experiment.Record) []experiment.Record {
+				index := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.ready"
+				})
+				require.NotEqual(t, -1, index)
+				rows = slices.Insert(rows, index+1, rows[index])
+				return rows
+			},
+			want: "duplicate generic resource trial readiness",
+		},
+		{
+			name: "after measurement start",
+			mutate: func(t *testing.T, rows []experiment.Record) []experiment.Record {
+				ready := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.ready"
+				})
+				start := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.measurement.start"
+				})
+				require.NotEqual(t, -1, ready)
+				require.NotEqual(t, -1, start)
+				rows[ready], rows[start] = rows[start], rows[ready]
+				return rows
+			},
+			want: "measurement precedes readiness",
+		},
+		{
+			name: "wrong source",
+			mutate: func(t *testing.T, rows []experiment.Record) []experiment.Record {
+				index := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.ready"
+				})
+				require.NotEqual(t, -1, index)
+				rows[index].Source = "node"
+				return rows
+			},
+			want: "invalid or reordered resource trial readiness",
+		},
+		{
+			name: "wrong session",
+			mutate: func(t *testing.T, rows []experiment.Record) []experiment.Record {
+				index := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.ready"
+				})
+				require.NotEqual(t, -1, index)
+				rows[index].Session = 1
+				return rows
+			},
+			want: "invalid or reordered resource trial readiness",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			result, err := ReadResourceRecording(
+				resourceRecordingFixture(
+					t,
+					false,
+					func(rows []experiment.Record) []experiment.Record {
+						return test.mutate(t, rows)
+					},
+				),
+			)
+			require.ErrorContains(t, err, test.want)
+			require.Nil(t, result)
+		})
+	}
+}
+
 func TestResourceRecordingRejectsMissingQualityAndPopulationEvidence(
 	t *testing.T,
 ) {
@@ -2270,6 +2397,10 @@ func TestResourceRecordingRejectsMissingQualityAndPopulationEvidence(
 							row.Kind == "process.start" ||
 						failure == "missing declaration" &&
 							row.Kind == "trial.preparation" {
+						continue
+					}
+					if row.Kind == "trial.ready" {
+						result = append(result, row)
 						continue
 					}
 					var fields map[string]json.RawMessage

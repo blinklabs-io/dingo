@@ -256,6 +256,212 @@ type generatorInterruption struct {
 	stopped    chan error
 }
 
+type verifiedGeneratorPlan struct {
+	sessions         uint64
+	setupMessage     string
+	setupOccurrences uint64
+}
+
+// GeneratorReplay retains the setup occurrence and verified transaction
+// population reconstructed from a raw generator JSON stream.
+type GeneratorReplay struct {
+	Setup      GeneratorEvent      `json:"setup"`
+	Completion GeneratorCompletion `json:"completion"`
+}
+
+func generatorScriptInput(p GeneratorPlan) (string, error) {
+	if len(p.Process.Arguments) < 2 ||
+		(p.Process.Arguments[0] != "json" &&
+			p.Process.Arguments[0] != "json_highlevel") ||
+		p.Target == "" || p.DeclaredOffers == 0 || p.MinimumPulls == 0 {
+		return "", errors.New(
+			"reference generator requires a finite checked script and declared positive NtN populations",
+		)
+	}
+	input := p.Process.Arguments[1]
+	if !filepath.IsAbs(input) || p.Process.InputFiles[input] == "" {
+		return "", errors.New(
+			"reference generator script is not a declared checksummed input",
+		)
+	}
+	return input, nil
+}
+
+func verifyGeneratorPlan(
+	p GeneratorPlan,
+	raw []byte,
+) (verifiedGeneratorPlan, error) {
+	var result verifiedGeneratorPlan
+	input, err := generatorScriptInput(p)
+	if err != nil {
+		return result, err
+	}
+	want := p.Process.InputFiles[input]
+	if fmt.Sprintf("%x", sha256.Sum256(raw)) != want {
+		return result, errors.New(
+			"reference generator script digest differs from its process input",
+		)
+	}
+	primaryDestination := false
+	for _, destination := range p.Destinations {
+		if destination.Target == p.Target && destination.Endpoint == p.Endpoint {
+			primaryDestination = true
+			break
+		}
+	}
+	if !primaryDestination {
+		return result, errors.New(
+			"reference generator target is not one of its exact destinations",
+		)
+	}
+	if p.ValueWorkload != nil && p.PlutusWorkload != nil {
+		return result, errors.New(
+			"reference generator cannot declare multiple managed workload contracts",
+		)
+	}
+	if p.ValueWorkload == nil && p.PlutusWorkload == nil {
+		if p.Process.Arguments[0] != "json" {
+			return result, errors.New(
+				"unmanaged workload requires the low-level generator interface",
+			)
+		}
+		result.sessions, err = verifyGeneratorScriptTargets(raw, p.Destinations)
+		result.setupMessage = ValueWorkloadSetupCompleteMessage
+		result.setupOccurrences = 1
+	}
+	if p.ValueWorkload != nil {
+		if p.Process.Arguments[0] != "json" {
+			return result, errors.New(
+				"value workload requires the low-level generator interface",
+			)
+		}
+		result.sessions, err = verifyGeneratorScriptTargets(raw, p.Destinations)
+		if err == nil {
+			err = VerifyValueWorkloadScript(raw, *p.ValueWorkload)
+		}
+		if err == nil && want != p.ValueWorkload.GeneratorScriptSHA256 {
+			err = errors.New(
+				"value workload script digest differs from its process input",
+			)
+		}
+		result.setupMessage = ValueWorkloadSetupCompleteMessage
+		result.setupOccurrences = 1
+	}
+	if p.PlutusWorkload != nil {
+		if p.Process.Arguments[0] != "json_highlevel" {
+			return result, errors.New(
+				"plutus workload requires the high-level generator interface",
+			)
+		}
+		if err = p.PlutusWorkload.validate(); err == nil &&
+			want != p.PlutusWorkload.GeneratorScriptSHA256 {
+			err = errors.New(
+				"plutus workload script digest differs from its process input",
+			)
+		}
+		if err == nil &&
+			p.Process.InputFiles[p.PlutusWorkload.SourceGeneratorPath] !=
+				p.PlutusWorkload.SourceGeneratorSHA256 {
+			err = errors.New(
+				"plutus source generator is not a declared checksummed input",
+			)
+		}
+		if err == nil && p.Process.InputFiles[p.PlutusWorkload.RedeemerPath] == "" {
+			err = errors.New(
+				"plutus workload redeemer is not a declared checksummed input",
+			)
+		}
+		if err == nil {
+			result.sessions, err = VerifyPlutusWorkloadConfig(
+				raw,
+				*p.PlutusWorkload,
+				p.Destinations,
+			)
+		}
+		result.setupMessage = PlutusWorkloadSetupCompleteMessage
+		result.setupOccurrences = p.PlutusWorkload.SetupSteps
+	}
+	if err != nil {
+		return verifiedGeneratorPlan{}, err
+	}
+	if err = validateGeneratorTracerArguments(p); err != nil {
+		return verifiedGeneratorPlan{}, err
+	}
+	return result, nil
+}
+
+// ReplayGenerator streams captured generator JSON values through the same
+// plan, setup, session and population validation used by live execution.
+func ReplayGenerator(
+	p GeneratorPlan,
+	script []byte,
+	frames io.Reader,
+	interrupted bool,
+) (GeneratorReplay, error) {
+	var result GeneratorReplay
+	if frames == nil {
+		return result, errors.New(
+			"reference generator replay requires a JSON frame stream",
+		)
+	}
+	validated, err := verifyGeneratorPlan(p, script)
+	if err != nil {
+		return result, err
+	}
+	var capture GeneratorCapture
+	if err = capture.configureSetup(
+		validated.setupMessage,
+		validated.setupOccurrences,
+	); err != nil {
+		return result, err
+	}
+	decoder := json.NewDecoder(frames)
+	for {
+		var raw json.RawMessage
+		if err = decoder.Decode(&raw); errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return GeneratorReplay{}, err
+		}
+		event, observeErr := capture.Observe(raw)
+		if observeErr != nil {
+			return GeneratorReplay{}, observeErr
+		}
+		if event != nil && event.Kind == "TraceBenchTxSubDebug" {
+			result.Setup = *event
+		}
+	}
+	if interrupted {
+		result.Completion, err = capture.interruptedCompletion(
+			p.DeclaredOffers,
+			validated.sessions,
+			p.PlutusWorkload != nil,
+		)
+	} else {
+		result.Completion, err = capture.fullCompletion(
+			p.DeclaredOffers,
+			p.MinimumPulls,
+			p.ExpectedUnavailable,
+			validated.sessions,
+			nil,
+		)
+	}
+	if err != nil {
+		return GeneratorReplay{}, err
+	}
+	if p.PlutusWorkload != nil {
+		err = capture.validatePlutusWorkload(
+			p.PlutusWorkload.Workload,
+			p.PlutusWorkload.Budget,
+		)
+	}
+	if err != nil {
+		return GeneratorReplay{}, err
+	}
+	return result, nil
+}
+
 // StartGenerator starts the real NtN generator after network readiness. A
 // successful exit without the declared offers, pulls and summary cannot pass.
 func StartGenerator(
@@ -265,129 +471,26 @@ func StartGenerator(
 	j *Journal,
 	observe func(GeneratorEvent) error,
 ) (*ReferenceGenerator, error) {
-	if len(p.Process.Arguments) < 2 ||
-		(p.Process.Arguments[0] != "json" && p.Process.Arguments[0] != "json_highlevel") ||
-		p.Target == "" ||
-		p.DeclaredOffers == 0 ||
-		p.MinimumPulls == 0 {
-		return nil, errors.New(
-			"reference generator requires a finite checked script and declared positive NtN populations",
-		)
-	}
-	input := p.Process.Arguments[1]
-	if !filepath.IsAbs(input) || p.Process.InputFiles[input] == "" {
-		return nil, errors.New(
-			"reference generator script is not a declared checksummed input",
-		)
+	input, err := generatorScriptInput(p)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := os.ReadFile(input)
 	if err != nil {
 		return nil, err
 	}
-	primaryDestination := false
-	for _, destination := range p.Destinations {
-		if destination.Target == p.Target &&
-			destination.Endpoint == p.Endpoint {
-			primaryDestination = true
-			break
-		}
-	}
-	if !primaryDestination {
-		return nil, errors.New(
-			"reference generator target is not one of its exact destinations",
-		)
-	}
-	if p.ValueWorkload != nil && p.PlutusWorkload != nil {
-		return nil, errors.New(
-			"reference generator cannot declare multiple managed workload contracts",
-		)
-	}
-	var sessions uint64
-	var setupMessage string
-	var setupOccurrences uint64
-	if p.ValueWorkload == nil && p.PlutusWorkload == nil {
-		if p.Process.Arguments[0] != "json" {
-			return nil, errors.New(
-				"unmanaged workload requires the low-level generator interface",
-			)
-		}
-		sessions, err = verifyGeneratorScriptTargets(raw, p.Destinations)
-		if err != nil {
-			return nil, err
-		}
-		setupMessage = ValueWorkloadSetupCompleteMessage
-		setupOccurrences = 1
-	}
-	if p.ValueWorkload != nil {
-		if p.Process.Arguments[0] != "json" {
-			return nil, errors.New(
-				"value workload requires the low-level generator interface",
-			)
-		}
-		sessions, err = verifyGeneratorScriptTargets(raw, p.Destinations)
-		if err != nil {
-			return nil, err
-		}
-		if err = VerifyValueWorkloadScript(raw, *p.ValueWorkload); err != nil {
-			return nil, err
-		}
-		if p.Process.InputFiles[input] !=
-			p.ValueWorkload.GeneratorScriptSHA256 {
-			return nil, errors.New(
-				"value workload script digest differs from its process input",
-			)
-		}
-		setupMessage = ValueWorkloadSetupCompleteMessage
-		setupOccurrences = 1
-	}
-	if p.PlutusWorkload != nil {
-		if p.Process.Arguments[0] != "json_highlevel" {
-			return nil, errors.New(
-				"plutus workload requires the high-level generator interface",
-			)
-		}
-		if err = p.PlutusWorkload.validate(); err != nil {
-			return nil, err
-		}
-		if p.Process.InputFiles[input] !=
-			p.PlutusWorkload.GeneratorScriptSHA256 {
-			return nil, errors.New(
-				"plutus workload script digest differs from its process input",
-			)
-		}
-		if p.Process.InputFiles[p.PlutusWorkload.SourceGeneratorPath] !=
-			p.PlutusWorkload.SourceGeneratorSHA256 {
-			return nil, errors.New(
-				"plutus source generator is not a declared checksummed input",
-			)
-		}
-		if p.Process.InputFiles[p.PlutusWorkload.RedeemerPath] == "" {
-			return nil, errors.New(
-				"plutus workload redeemer is not a declared checksummed input",
-			)
-		}
-		sessions, err = VerifyPlutusWorkloadConfig(
-			raw,
-			*p.PlutusWorkload,
-			p.Destinations,
-		)
-		if err != nil {
-			return nil, err
-		}
-		setupMessage = PlutusWorkloadSetupCompleteMessage
-		setupOccurrences = p.PlutusWorkload.SetupSteps
-	}
-	if err = validateGeneratorTracerArguments(p); err != nil {
+	validated, err := verifyGeneratorPlan(p, raw)
+	if err != nil {
 		return nil, err
 	}
 	g := &ReferenceGenerator{
-		plan: p, sessions: sessions,
+		plan: p, sessions: validated.sessions,
 		setup: make(chan GeneratorEvent, 1),
 		done:  make(chan struct{}),
 	}
 	if err = g.capture.configureSetup(
-		setupMessage,
-		setupOccurrences,
+		validated.setupMessage,
+		validated.setupOccurrences,
 	); err != nil {
 		return nil, err
 	}

@@ -356,7 +356,9 @@ func classifyActualGeneratorOutcomes(
 	offerIDs []string,
 	unattributed []experiment.AdmissionFact,
 ) (OutcomeExpectation, error) {
-	var result OutcomeExpectation
+	result := OutcomeExpectation{
+		Population: OutcomePopulationActualGeneratorOffers,
+	}
 	if len(offerIDs) == 0 {
 		return result, errors.New(
 			"actual generator outcome cohort has no announced identities",

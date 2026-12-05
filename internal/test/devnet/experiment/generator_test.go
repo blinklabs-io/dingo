@@ -17,6 +17,7 @@
 package experiment
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -130,6 +131,194 @@ func generatorDebugTrace(t *testing.T, message string) []byte {
 	})
 	require.NoError(t, err)
 	return raw
+}
+
+func generatorReplayFixture(
+	t *testing.T,
+) (GeneratorPlan, []byte, string) {
+	t.Helper()
+	const input = "/inputs/generator.json"
+	script := []byte(
+		`[{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"WaitBenchmark":[]}]`,
+	)
+	digest := fmt.Sprintf("%x", sha256.Sum256(script))
+	return GeneratorPlan{
+		Process: ProcessSpec{
+			Arguments:  []string{"json", input},
+			InputFiles: map[string]string{input: digest},
+		},
+		Target:         "node-0",
+		Endpoint:       "127.0.0.1:5101",
+		Destinations:   []GeneratorDestination{{Target: "node-0", Endpoint: "127.0.0.1:5101"}},
+		DeclaredOffers: 1,
+		MinimumPulls:   1,
+	}, script, fmt.Sprintf("%064x", 1)
+}
+
+func generatorReplayFrames(records ...[]byte) io.Reader {
+	readers := make([]io.Reader, 0, len(records)*2)
+	for _, record := range records {
+		readers = append(readers, bytes.NewReader(record), strings.NewReader("\n"))
+	}
+	return io.MultiReader(readers...)
+}
+
+func generatorReplayPopulation(
+	t *testing.T,
+	id string,
+	withSummary bool,
+) [][]byte {
+	t.Helper()
+	records := [][]byte{
+		generatorDebugTrace(t, ValueWorkloadSetupCompleteMessage),
+		generatorTrace(t, "SubmissionClientReplyTxIds", "worker", []string{id}, nil),
+		generatorTrace(t, "SubmissionClientUnAcked", "worker", []string{id}, nil),
+		generatorTrace(t, "TraceBenchTxSubServReq", "worker", []string{id}, nil),
+	}
+	if withSummary {
+		records = append(records, generatorTrace(
+			t,
+			"TraceBenchTxSubSummary",
+			"control",
+			nil,
+			map[string]any{
+				"ssTxSent":        1,
+				"ssTxUnavailable": 0,
+				"ssElapsed":       1,
+				"ssThreadwiseTps": []float64{1},
+				"ssFailures":      []string{},
+			},
+		))
+	}
+	return records
+}
+
+func TestReplayGeneratorVerifiesNaturalCompletionAndSetup(t *testing.T) {
+	t.Parallel()
+	plan, script, id := generatorReplayFixture(t)
+	replay, err := ReplayGenerator(
+		plan,
+		script,
+		generatorReplayFrames(generatorReplayPopulation(t, id, true)...),
+		false,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "TraceBenchTxSubDebug", replay.Setup.Kind)
+	require.Equal(t, "control", replay.Setup.Thread)
+	require.False(t, replay.Setup.At.IsZero())
+	require.Equal(t, []string{id}, replay.Completion.OfferIDs)
+	require.EqualValues(t, 1, replay.Completion.Pulls)
+	require.EqualValues(t, 1, replay.Completion.Prepared)
+	require.Zero(t, replay.Completion.Unavailable)
+	require.False(t, replay.Completion.Interrupted)
+	require.NotNil(t, replay.Completion.SummaryAt)
+}
+
+func TestReplayGeneratorVerifiesInterruptedPrefix(t *testing.T) {
+	t.Parallel()
+	plan, script, id := generatorReplayFixture(t)
+	records := generatorReplayPopulation(t, id, false)
+	replay, err := ReplayGenerator(
+		plan,
+		script,
+		generatorReplayFrames(records...),
+		true,
+	)
+	require.NoError(t, err)
+	require.True(t, replay.Completion.Interrupted)
+	require.Equal(t, []string{id}, replay.Completion.OfferIDs)
+	require.Nil(t, replay.Completion.SummaryAt)
+
+	_, err = ReplayGenerator(
+		plan,
+		script,
+		generatorReplayFrames(records...),
+		false,
+	)
+	require.ErrorContains(t, err, "summary")
+
+	_, err = ReplayGenerator(
+		plan,
+		script,
+		generatorReplayFrames(generatorReplayPopulation(t, id, true)...),
+		true,
+	)
+	require.ErrorContains(t, err, "completed summary")
+}
+
+func TestReplayGeneratorFailsClosedOnUnboundOrIncompleteEvidence(
+	t *testing.T,
+) {
+	t.Parallel()
+	plan, script, id := generatorReplayFixture(t)
+	complete := generatorReplayPopulation(t, id, true)
+
+	for name, test := range map[string]struct {
+		script  []byte
+		records [][]byte
+		want    string
+	}{
+		"script digest": {
+			script:  append(append([]byte(nil), script...), '\n'),
+			records: complete,
+			want:    "digest differs",
+		},
+		"truncated frame": {
+			script: script,
+			records: [][]byte{
+				generatorDebugTrace(t, ValueWorkloadSetupCompleteMessage),
+				[]byte(`{"at":`),
+			},
+			want: "unexpected EOF",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ReplayGenerator(
+				plan,
+				test.script,
+				generatorReplayFrames(test.records...),
+				false,
+			)
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+	replay, err := ReplayGenerator(
+		plan,
+		script,
+		generatorReplayFrames(complete[1:]...),
+		false,
+	)
+	require.NoError(t, err)
+	require.True(t, replay.Setup.At.IsZero())
+
+	twoSessionScript := []byte(strings.Replace(
+		string(script),
+		`{"addr":"127.0.0.1","port":5101}`,
+		`{"addr":"127.0.0.1","port":5101},{"addr":"127.0.0.1","port":5102}`,
+		1,
+	))
+	twoSessionPlan := plan
+	twoSessionPlan.Destinations = append(
+		slices.Clone(plan.Destinations),
+		GeneratorDestination{Target: "node-1", Endpoint: "127.0.0.1:5102"},
+	)
+	twoSessionPlan.Process.InputFiles = map[string]string{
+		plan.Process.Arguments[1]: fmt.Sprintf(
+			"%x",
+			sha256.Sum256(twoSessionScript),
+		),
+	}
+	_, err = ReplayGenerator(
+		twoSessionPlan,
+		twoSessionScript,
+		generatorReplayFrames(complete...),
+		false,
+	)
+	require.ErrorContains(t, err, "session population")
+
+	_, err = ReplayGenerator(plan, script, nil, false)
+	require.ErrorContains(t, err, "JSON frame stream")
 }
 
 func plutusBudgetFixture() map[string]any {

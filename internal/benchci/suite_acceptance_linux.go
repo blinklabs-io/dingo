@@ -22,10 +22,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -61,11 +65,53 @@ type SuiteTrialEvidence struct {
 	Catalogue           []string                   `json:"catalogue"`
 	MeasurementNS       int64                      `json:"measurement_ns"`
 	OfferedTransactions uint64                     `json:"offered_transactions"`
+	Generator           *SuiteGeneratorEvidence    `json:"generator,omitempty"`
 	ObservationEnabled  bool                       `json:"observation_enabled"`
 	CollectorCPU        *WholeNodeCPUWindow        `json:"collector_cpu"`
 	DeclaredPlan        json.RawMessage            `json:"declared_plan"`
 	InitialStates       map[string]json.RawMessage `json:"initial_states"`
 	UTC                 UTCWindow                  `json:"utc"`
+}
+
+// SuiteGeneratorEvidence retains the replayed generator lifecycle without
+// copying its transaction identities out of the sealed source recording.
+type SuiteGeneratorEvidence struct {
+	DeclaredOffers   uint64                           `json:"declared_offers"`
+	Prelaunch        *SuiteGeneratorPrelaunchEvidence `json:"prelaunch,omitempty"`
+	Completion       SuiteGeneratorCompletionEvidence `json:"completion"`
+	ActualPartitions map[string]SuiteOutcomePartition `json:"actual_partitions,omitempty"`
+}
+
+// SuiteGeneratorCompletionEvidence binds the compact result to the exact
+// sorted offer population reconstructed from the generator's raw stream.
+type SuiteGeneratorCompletionEvidence struct {
+	Interrupted    bool       `json:"interrupted"`
+	ActualOffers   uint64     `json:"actual_offers"`
+	OfferIDsSHA256 string     `json:"offer_ids_sha256"`
+	Pulls          uint64     `json:"pulls"`
+	Prepared       uint64     `json:"prepared"`
+	Unavailable    uint64     `json:"unavailable"`
+	SummaryAt      *time.Time `json:"summary_at,omitempty"`
+	CollectedAt    time.Time  `json:"collected_at"`
+}
+
+// SuiteGeneratorPrelaunchEvidence retains the boundaries proving that setup
+// completed before the declared system-start measurement boundary.
+type SuiteGeneratorPrelaunchEvidence struct {
+	SystemStart      time.Time `json:"system_start"`
+	MeasurementStart time.Time `json:"measurement_start"`
+	SetupOccurrence  time.Time `json:"setup_occurrence"`
+	SetupCollectedAt time.Time `json:"setup_collected_at"`
+}
+
+// SuiteOutcomePartition is the replayed stable state of one exact generator
+// offer population at an eligible node.
+type SuiteOutcomePartition struct {
+	Population     string `json:"population"`
+	Confirmed      uint64 `json:"confirmed"`
+	ConfirmedValid uint64 `json:"confirmed_valid"`
+	Rejected       uint64 `json:"rejected"`
+	Outstanding    uint64 `json:"outstanding"`
 }
 
 // SuiteAcceptance is fail-closed: missing coverage and insufficient independent
@@ -313,6 +359,231 @@ func verifySuiteRepetitions(trials []SuiteTrialEvidence) error {
 	return nil
 }
 
+func validateSuiteGeneratorCompletion(
+	completion experiment.GeneratorCompletion,
+) error {
+	if len(completion.OfferIDs) == 0 || completion.Pulls == 0 ||
+		completion.Prepared == 0 ||
+		completion.Prepared > completion.Pulls ||
+		completion.Unavailable > completion.Pulls-completion.Prepared {
+		return errors.New("generator completion has invalid population totals")
+	}
+	for index, id := range completion.OfferIDs {
+		raw, err := hex.DecodeString(id)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != id {
+			return errors.New(
+				"generator completion contains a noncanonical offer identity",
+			)
+		}
+		if index > 0 && completion.OfferIDs[index-1] >= id {
+			return errors.New(
+				"generator completion offer identities are not sorted and unique",
+			)
+		}
+	}
+	if completion.Interrupted && completion.SummaryAt != nil {
+		return errors.New(
+			"interrupted generator completion contains a full-run summary",
+		)
+	}
+	if !completion.Interrupted && completion.SummaryAt == nil {
+		return errors.New(
+			"natural generator completion lacks its full-run summary",
+		)
+	}
+	return nil
+}
+
+func suiteGeneratorCompletionEvidence(
+	completion experiment.GeneratorCompletion,
+	collectedAt time.Time,
+) (SuiteGeneratorCompletionEvidence, error) {
+	if collectedAt.IsZero() {
+		return SuiteGeneratorCompletionEvidence{}, errors.New(
+			"generator completion lacks its collection time",
+		)
+	}
+	raw, err := json.Marshal(completion.OfferIDs)
+	if err != nil {
+		return SuiteGeneratorCompletionEvidence{}, err
+	}
+	digest := sha256.Sum256(raw)
+	return SuiteGeneratorCompletionEvidence{
+		Interrupted:    completion.Interrupted,
+		ActualOffers:   uint64(len(completion.OfferIDs)),
+		OfferIDsSHA256: hex.EncodeToString(digest[:]),
+		Pulls:          completion.Pulls,
+		Prepared:       completion.Prepared,
+		Unavailable:    completion.Unavailable,
+		SummaryAt:      completion.SummaryAt,
+		CollectedAt:    collectedAt,
+	}, nil
+}
+
+func suiteActualGeneratorPartition(
+	rows []experiment.TransactionOutcome,
+	offerIDs []string,
+	unattributed []experiment.AdmissionFact,
+) (SuiteOutcomePartition, error) {
+	result := SuiteOutcomePartition{Population: "actual-generator-offers"}
+	if len(offerIDs) == 0 {
+		return result, errors.New("actual generator population has no offers")
+	}
+	if len(unattributed) != 0 {
+		return result, errors.New(
+			"actual generator population contains unattributed admissions",
+		)
+	}
+	expected := make(map[string]bool, len(offerIDs))
+	for _, id := range offerIDs {
+		expected[id] = true
+	}
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if !expected[row.Hash] {
+			return result, errors.New(
+				"actual generator outcomes contain an undeclared identity",
+			)
+		}
+		if seen[row.Hash] {
+			return result, errors.New(
+				"actual generator outcomes contain a duplicate identity",
+			)
+		}
+		seen[row.Hash] = true
+		for _, admission := range row.Admissions {
+			switch admission.Outcome {
+			case "admitted", "duplicate", "already_applied":
+			case "invalid", "capacity", "rejected", "transient",
+				"infrastructure", "cancelled":
+				return result, fmt.Errorf(
+					"actual generator outcome %s has terminal admission failure %s",
+					row.Hash,
+					admission.Outcome,
+				)
+			default:
+				return result, fmt.Errorf(
+					"actual generator outcome %s has unknown admission outcome %q",
+					row.Hash,
+					admission.Outcome,
+				)
+			}
+		}
+		switch row.State {
+		case "confirmed":
+			valid := false
+			for _, inclusion := range row.Inclusions {
+				if inclusion.Stable && inclusion.Applied &&
+					inclusion.DeclaredValid {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return result, errors.New(
+					"actual generator confirmed outcome lacks a stable applied valid inclusion",
+				)
+			}
+			result.Confirmed++
+			result.ConfirmedValid++
+		case "rejected":
+			result.Rejected++
+		case "outstanding":
+			result.Outstanding++
+		default:
+			return result, errors.New("unknown actual generator outcome")
+		}
+	}
+	if len(seen) != len(expected) {
+		return result, errors.New(
+			"actual generator outcomes do not cover every announced identity",
+		)
+	}
+	if result.Rejected != 0 {
+		return result, errors.New(
+			"actual generator outcomes contain rejected transactions",
+		)
+	}
+	return result, nil
+}
+
+func suiteGeneratorScriptPath(
+	plan experiment.GeneratorPlan,
+	inputRoot string,
+) (string, error) {
+	if len(plan.Process.Arguments) < 2 ||
+		!filepath.IsAbs(plan.Process.Arguments[1]) {
+		return "", errors.New("suite generator lacks an absolute script input")
+	}
+	path := filepath.Clean(plan.Process.Arguments[1])
+	if inputRoot == "" {
+		return path, nil
+	}
+	root := filepath.Clean(plan.Process.Directory)
+	relative, err := filepath.Rel(root, path)
+	if err != nil || relative == "." || relative == ".." ||
+		filepath.IsAbs(relative) ||
+		strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
+		return "", errors.New(
+			"suite generator script escapes its declared input root",
+		)
+	}
+	return filepath.Join(inputRoot, relative), nil
+}
+
+func replaySuiteGenerator(
+	directory string,
+	inputRoot string,
+	plan experiment.GeneratorPlan,
+	interrupted bool,
+) (experiment.GeneratorReplay, error) {
+	var zero experiment.GeneratorReplay
+	scriptPath, err := suiteGeneratorScriptPath(plan, inputRoot)
+	if err != nil {
+		return zero, err
+	}
+	script, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return zero, err
+	}
+	reader, writer := io.Pipe()
+	type replayResult struct {
+		replay experiment.GeneratorReplay
+		err    error
+	}
+	done := make(chan replayResult, 1)
+	go func() {
+		replay, replayErr := experiment.ReplayGenerator(
+			plan,
+			script,
+			reader,
+			interrupted,
+		)
+		_ = reader.CloseWithError(replayErr)
+		done <- replayResult{replay: replay, err: replayErr}
+	}()
+	streamErr := experiment.ReadCompletedStreams(
+		directory,
+		func(row experiment.Record, frame *experiment.JSONRecord) error {
+			if frame == nil || row.Source != plan.Process.Name+".stdout" ||
+				row.Session != plan.Process.Generation {
+				return nil
+			}
+			if _, writeErr := writer.Write(frame.Raw); writeErr != nil {
+				return writeErr
+			}
+			_, writeErr := writer.Write([]byte{'\n'})
+			return writeErr
+		},
+	)
+	closeErr := writer.CloseWithError(streamErr)
+	replayed := <-done
+	if err = errors.Join(streamErr, closeErr, replayed.err); err != nil {
+		return zero, err
+	}
+	return replayed.replay, nil
+}
+
 func readSuiteTrial(
 	directory string,
 	inputRoot string,
@@ -356,13 +627,17 @@ func readSuiteTrial(
 			Eligible          bool                          `json:"eligible"`
 			MempoolSampling   *experiment.MempoolSampling   `json:"mempool_sampling"`
 			GoRuntimeSampling *experiment.GoRuntimeSampling `json:"go_runtime_sampling"`
+			Outcomes          *SuiteOutcomePartition        `json:"expected_outcomes"`
 			Endpoint          struct {
 				Role        string `json:"Role"`
 				IsDingo     bool   `json:"IsDingo"`
 				IsReference bool   `json:"IsReference"`
 			} `json:"endpoint"`
 		} `json:"nodes"`
-		Generator   *experiment.GeneratorPlan       `json:"generator"`
+		Generator          *experiment.GeneratorPlan `json:"generator"`
+		GeneratorPrelaunch *struct {
+			SystemStart time.Time `json:"system_start"`
+		} `json:"generator_prelaunch"`
 		Peer        *experiment.PeerPlan            `json:"peer"`
 		IOProfile   *experiment.IOProfileResolution `json:"io_profile"`
 		Termination *experiment.ChainTermination    `json:"termination"`
@@ -437,6 +712,21 @@ func readSuiteTrial(
 	eras := map[string]uint64{}
 	offered := map[string]bool{}
 	outcomes := map[string][]experiment.TransactionOutcome{}
+	outcomeSequences := map[string]uint64{}
+	outcomePartitions := map[string]SuiteOutcomePartition{}
+	outcomeUnattributed := map[string][]experiment.AdmissionFact{}
+	actualOutcomeNodes := map[string]bool{}
+	for _, node := range plan.Nodes {
+		if node.Eligible && node.Outcomes != nil &&
+			node.Outcomes.Population == "actual-generator-offers" {
+			actualOutcomeNodes[node.Process.Name] = true
+		}
+	}
+	var generatorCompletion *experiment.GeneratorCompletion
+	var generatorCompletionRow *experiment.Record
+	var generatorSetupRow *experiment.Record
+	var measurementStart time.Time
+	var workersCompleteSequence uint64
 	actionStarts := map[string]runtimeAction{}
 	actionQueues := map[string]uint32{}
 	actionDone := map[string]bool{}
@@ -447,6 +737,50 @@ func readSuiteTrial(
 		directory,
 		func(row experiment.Record) error {
 			switch row.Kind {
+			case "trial.measurement.start":
+				var boundary experiment.MeasurementBoundary
+				if e := json.Unmarshal(row.Data, &boundary); e != nil {
+					return e
+				}
+				if !measurementStart.IsZero() || boundary.Scheduled.IsZero() {
+					return errors.New("duplicate or invalid suite measurement start")
+				}
+				measurementStart = boundary.Scheduled
+			case "trial.workers.complete":
+				if workersCompleteSequence != 0 {
+					return errors.New("duplicate suite worker completion")
+				}
+				workersCompleteSequence = row.Sequence
+			case "generator.complete":
+				if plan.Generator == nil || generatorCompletion != nil ||
+					row.Source != plan.Generator.Process.Name ||
+					row.Session != plan.Generator.Process.Generation {
+					return errors.New("invalid or duplicate generator completion")
+				}
+				var completion experiment.GeneratorCompletion
+				if e := json.Unmarshal(row.Data, &completion); e != nil {
+					return e
+				}
+				if e := exactDecodedResourceValue(row.Data, completion); e != nil {
+					return e
+				}
+				generatorCompletion = &completion
+				copy := row
+				generatorCompletionRow = &copy
+			case "TraceBenchTxSubDebug":
+				if plan.GeneratorPrelaunch == nil {
+					break
+				}
+				prefix := plan.Generator.Process.Name + ".generator."
+				if !strings.HasPrefix(row.Source, prefix) ||
+					row.Session != plan.Generator.Process.Generation {
+					break
+				}
+				if generatorSetupRow != nil {
+					return errors.New("duplicate generator prelaunch setup boundary")
+				}
+				copy := row
+				generatorSetupRow = &copy
 			case "ledger.initial_state":
 				var d struct {
 					Entries  uint64  `json:"entries"`
@@ -477,16 +811,40 @@ func readSuiteTrial(
 				finalEpochs[row.Source] = d.Epoch
 			case "transactions.outcomes":
 				var d struct {
-					Rows []experiment.TransactionOutcome `json:"rows"`
+					Rows               []experiment.TransactionOutcome `json:"rows"`
+					UnattributedNative []experiment.AdmissionFact      `json:"unattributed_native"`
+					ActualPartition    json.RawMessage                 `json:"actual_partition"`
 				}
 				if e := json.Unmarshal(row.Data, &d); e != nil {
 					return e
 				}
+				if _, exists := outcomes[row.Source]; exists {
+					return errors.New("duplicate transaction outcome population")
+				}
 				outcomes[row.Source] = d.Rows
-				for _, v := range d.Rows {
-					for _, offer := range v.Cohort {
+				outcomeSequences[row.Source] = row.Sequence
+				outcomeUnattributed[row.Source] = d.UnattributedNative
+				for _, outcome := range d.Rows {
+					for _, offer := range outcome.Cohort {
 						offered[offer.Offer.Hash] = true
 					}
+				}
+				if len(d.ActualPartition) != 0 &&
+					!slices.Equal(d.ActualPartition, []byte("null")) {
+					if !actualOutcomeNodes[row.Source] {
+						return errors.New("actual outcome partition lacks its declared population")
+					}
+					var partition SuiteOutcomePartition
+					if e := json.Unmarshal(d.ActualPartition, &partition); e != nil {
+						return e
+					}
+					if e := exactDecodedResourceValue(
+						d.ActualPartition,
+						partition,
+					); e != nil {
+						return e
+					}
+					outcomePartitions[row.Source] = partition
 				}
 			case "action.start":
 				var d struct {
@@ -539,6 +897,122 @@ func readSuiteTrial(
 	if err != nil {
 		return trial, err
 	}
+	if plan.Generator == nil {
+		if len(actualOutcomeNodes) != 0 || len(outcomePartitions) != 0 {
+			return trial, errors.New(
+				"actual generator outcomes lack a declared generator",
+			)
+		}
+		if len(offered) != 0 {
+			trial.OfferedTransactions = uint64(len(offered))
+		}
+	} else {
+		if generatorCompletion == nil || generatorCompletionRow == nil {
+			return trial, errors.New("generator trial lacks its completion evidence")
+		}
+		if workersCompleteSequence == 0 ||
+			generatorCompletionRow.Sequence >= workersCompleteSequence {
+			return trial, errors.New(
+				"generator completion does not precede worker completion",
+			)
+		}
+		if err = validateSuiteGeneratorCompletion(*generatorCompletion); err != nil {
+			return trial, err
+		}
+		replayPlan := *plan.Generator
+		if len(replayPlan.Destinations) == 0 {
+			replayPlan.Destinations = []experiment.GeneratorDestination{{
+				Target: replayPlan.Target, Endpoint: replayPlan.Endpoint,
+			}}
+		}
+		replayed, replayErr := replaySuiteGenerator(
+			directory,
+			inputRoot,
+			replayPlan,
+			generatorCompletion.Interrupted,
+		)
+		if replayErr != nil {
+			return trial, fmt.Errorf("generator stream replay: %w", replayErr)
+		}
+		if !reflect.DeepEqual(replayed.Completion, *generatorCompletion) {
+			return trial, errors.New(
+				"recorded generator completion differs from its raw stream",
+			)
+		}
+		partitions := make(map[string]SuiteOutcomePartition, len(actualOutcomeNodes))
+		for node := range actualOutcomeNodes {
+			rows, ok := outcomes[node]
+			if !ok || outcomeSequences[node] <= workersCompleteSequence {
+				return trial, fmt.Errorf(
+					"actual generator outcomes for %s are missing or reordered",
+					node,
+				)
+			}
+			recorded, ok := outcomePartitions[node]
+			if !ok {
+				return trial, fmt.Errorf(
+					"actual generator outcomes for %s lack their partition",
+					node,
+				)
+			}
+			got, partitionErr := suiteActualGeneratorPartition(
+				rows,
+				replayed.Completion.OfferIDs,
+				outcomeUnattributed[node],
+			)
+			if partitionErr != nil {
+				return trial, fmt.Errorf(
+					"actual generator outcomes for %s: %w",
+					node,
+					partitionErr,
+				)
+			}
+			if !reflect.DeepEqual(recorded, got) {
+				return trial, fmt.Errorf(
+					"actual generator partition for %s differs from its rows",
+					node,
+				)
+			}
+			partitions[node] = got
+		}
+		if len(actualOutcomeNodes) != 0 && !generatorCompletion.Interrupted {
+			return trial, errors.New(
+				"actual generator outcome trial lacks an interrupted completion",
+			)
+		}
+		completionEvidence, completionErr := suiteGeneratorCompletionEvidence(
+			replayed.Completion,
+			generatorCompletionRow.At,
+		)
+		if completionErr != nil {
+			return trial, completionErr
+		}
+		generatorEvidence := &SuiteGeneratorEvidence{
+			DeclaredOffers:   plan.Generator.DeclaredOffers,
+			Completion:       completionEvidence,
+			ActualPartitions: partitions,
+		}
+		if plan.GeneratorPrelaunch != nil {
+			if generatorSetupRow == nil || measurementStart.IsZero() ||
+				plan.GeneratorPrelaunch.SystemStart.IsZero() ||
+				!measurementStart.Equal(plan.GeneratorPrelaunch.SystemStart) ||
+				!generatorSetupRow.Occurrence.Equal(replayed.Setup.At) ||
+				!generatorSetupRow.Occurrence.Before(measurementStart) ||
+				!generatorSetupRow.At.Before(measurementStart) {
+				return trial, errors.New(
+					"generator prelaunch setup does not precede its system-start boundary",
+				)
+			}
+			generatorEvidence.Prelaunch = &SuiteGeneratorPrelaunchEvidence{
+				SystemStart:      plan.GeneratorPrelaunch.SystemStart,
+				MeasurementStart: measurementStart,
+				SetupOccurrence:  generatorSetupRow.Occurrence,
+				SetupCollectedAt: generatorSetupRow.At,
+			}
+		}
+		trial.Generator = generatorEvidence
+		trial.OfferedTransactions = uint64(len(replayed.Completion.OfferIDs))
+	}
 	if plan.Peer != nil {
 		err = experiment.ReadCompletedStreams(
 			directory,
@@ -562,9 +1036,6 @@ func readSuiteTrial(
 		}
 	}
 
-	if len(offered) > 0 {
-		trial.OfferedTransactions = uint64(len(offered))
-	}
 	profile["initial_entries"] = initial
 	if plan.Generator != nil {
 		profile["generator_binary"] = plan.Generator.Process.SHA256

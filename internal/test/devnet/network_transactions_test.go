@@ -208,7 +208,8 @@ func TestClassifyActualGeneratorOutcomesUsesExactAnnouncedCohort(
 	)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeExpectation{
-		Confirmed: 1, ConfirmedValid: 1, Rejected: 1, Outstanding: 1,
+		Population: OutcomePopulationActualGeneratorOffers,
+		Confirmed:  1, ConfirmedValid: 1, Rejected: 1, Outstanding: 1,
 	}, got)
 }
 
@@ -401,7 +402,8 @@ func TestClassifyActualGeneratorOutcomesAcceptsSuccessfulAdmissions(
 	)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeExpectation{
-		Confirmed: 3, ConfirmedValid: 3,
+		Population: OutcomePopulationActualGeneratorOffers,
+		Confirmed:  3, ConfirmedValid: 3,
 	}, got)
 }
 

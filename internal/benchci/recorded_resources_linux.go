@@ -204,37 +204,47 @@ type resourceChainSyncPreparedPlan struct {
 	Explorer      string `json:"explorer"`
 }
 
+type resourceGeneratorPrelaunchPlan struct {
+	SystemStart time.Time `json:"system_start"`
+}
+
+type resourceGeneratedGenesisBaselinePlan struct {
+	Path        string `json:"path"`
+	SHA256      string `json:"sha256"`
+	UTxOEntries uint64 `json:"utxo_entries"`
+}
+
 type resourcePlan struct {
-	Actions                   []runtimeAction                    `json:"actions"`
-	ArtifactDirectory         string                             `json:"artifact_directory"`
-	Version                   int                                `json:"version"`
-	ID                        string                             `json:"id"`
-	NetworkMagic              uint32                             `json:"network_magic"`
-	MeasurementNS             int64                              `json:"measurement_ns"`
-	ReadinessNS               int64                              `json:"readiness_ns"`
-	DrainNS                   int64                              `json:"drain_ns"`
-	HostCachePolicy           string                             `json:"host_cache_policy"`
-	RequireUTC                bool                               `json:"require_utc"`
-	ClockUncertaintyNS        int64                              `json:"clock_uncertainty_ns"`
-	StabilityBlocks           uint64                             `json:"stability_blocks"`
-	BodyQueueCapacity         int                                `json:"body_queue_capacity"`
-	Nodes                     []resourceNodePlan                 `json:"nodes"`
-	Peer                      *experiment.PeerPlan               `json:"peer"`
-	Workload                  string                             `json:"workload"`
-	Generator                 *experiment.GeneratorPlan          `json:"generator"`
-	GeneratorPrelaunch        *struct{}                          `json:"generator_prelaunch"`
-	GeneratedGenesisBaseline  *struct{}                          `json:"generated_genesis_baseline"`
-	MinimumInitialUTxOEntries uint64                             `json:"minimum_initial_utxo_entries"`
-	GeneratedStakeDelegators  uint64                             `json:"generated_stake_delegators"`
-	MinimumNewBlocks          uint64                             `json:"minimum_new_blocks"`
-	MinimumEpochTransitions   uint64                             `json:"minimum_epoch_transitions"`
-	Termination               *experiment.ChainTermination       `json:"termination"`
-	Plutus                    []json.RawMessage                  `json:"plutus"`
-	BodyArchive               []experiment.BlockArtifact         `json:"body_archive"`
-	IOProfile                 *experiment.IOProfileResolution    `json:"io_profile"`
-	IOAnalysis                *experiment.IOAnalysisPlan         `json:"io_analysis"`
-	ChainSyncPrepared         *resourceChainSyncPreparedPlan     `json:"chainsync_prepared"`
-	ChainSyncReference        *experiment.ChainSyncReferencePlan `json:"chainsync_reference"`
+	Actions                   []runtimeAction                       `json:"actions"`
+	ArtifactDirectory         string                                `json:"artifact_directory"`
+	Version                   int                                   `json:"version"`
+	ID                        string                                `json:"id"`
+	NetworkMagic              uint32                                `json:"network_magic"`
+	MeasurementNS             int64                                 `json:"measurement_ns"`
+	ReadinessNS               int64                                 `json:"readiness_ns"`
+	DrainNS                   int64                                 `json:"drain_ns"`
+	HostCachePolicy           string                                `json:"host_cache_policy"`
+	RequireUTC                bool                                  `json:"require_utc"`
+	ClockUncertaintyNS        int64                                 `json:"clock_uncertainty_ns"`
+	StabilityBlocks           uint64                                `json:"stability_blocks"`
+	BodyQueueCapacity         int                                   `json:"body_queue_capacity"`
+	Nodes                     []resourceNodePlan                    `json:"nodes"`
+	Peer                      *experiment.PeerPlan                  `json:"peer"`
+	Workload                  string                                `json:"workload"`
+	Generator                 *experiment.GeneratorPlan             `json:"generator"`
+	GeneratorPrelaunch        *resourceGeneratorPrelaunchPlan       `json:"generator_prelaunch"`
+	GeneratedGenesisBaseline  *resourceGeneratedGenesisBaselinePlan `json:"generated_genesis_baseline"`
+	MinimumInitialUTxOEntries uint64                                `json:"minimum_initial_utxo_entries"`
+	GeneratedStakeDelegators  uint64                                `json:"generated_stake_delegators"`
+	MinimumNewBlocks          uint64                                `json:"minimum_new_blocks"`
+	MinimumEpochTransitions   uint64                                `json:"minimum_epoch_transitions"`
+	Termination               *experiment.ChainTermination          `json:"termination"`
+	Plutus                    []json.RawMessage                     `json:"plutus"`
+	BodyArchive               []experiment.BlockArtifact            `json:"body_archive"`
+	IOProfile                 *experiment.IOProfileResolution       `json:"io_profile"`
+	IOAnalysis                *experiment.IOAnalysisPlan            `json:"io_analysis"`
+	ChainSyncPrepared         *resourceChainSyncPreparedPlan        `json:"chainsync_prepared"`
+	ChainSyncReference        *experiment.ChainSyncReferencePlan    `json:"chainsync_reference"`
 }
 
 type resourceTermination struct {
@@ -936,6 +946,31 @@ func validateResourceProcessDeclarations(plan *resourcePlan) error {
 	return nil
 }
 
+func validateResourceGeneratorPrelaunchPlan(plan resourcePlan) error {
+	if plan.GeneratorPrelaunch == nil && plan.GeneratedGenesisBaseline == nil {
+		return nil
+	}
+	prelaunch := plan.GeneratorPrelaunch
+	baseline := plan.GeneratedGenesisBaseline
+	if prelaunch == nil || baseline == nil || plan.Generator == nil ||
+		prelaunch.SystemStart.IsZero() || !filepath.IsAbs(baseline.Path) ||
+		!referenceHash(baseline.SHA256) || baseline.UTxOEntries == 0 ||
+		baseline.UTxOEntries != plan.MinimumInitialUTxOEntries {
+		return errors.New(
+			"resource generator prelaunch lacks its exact generated-genesis baseline",
+		)
+	}
+	for _, node := range plan.Nodes {
+		if node.Mode != "managed" ||
+			node.Process.InputFiles[baseline.Path] != baseline.SHA256 {
+			return errors.New(
+				"resource generator prelaunch baseline is not bound to every managed node",
+			)
+		}
+	}
+	return nil
+}
+
 func verifiedResourceInputs(
 	processes []*experiment.ProcessSpec,
 	inputRoot string,
@@ -1103,6 +1138,7 @@ func readResourceRecording(
 	var termination *resourceTermination
 	var chainSyncMeasurement *preparedChainSyncMeasurement
 	var chainSyncPrepared, chainSyncReady *preparedChainSyncRoles
+	var genericReady bool
 	var referenceReady *experiment.ChainSyncReferenceReadiness
 	var referenceMeasurement *experiment.ChainSyncReferenceMeasurement
 	var referenceMeasurementSequence uint64
@@ -1298,7 +1334,7 @@ func readResourceRecording(
 				}
 				chainSyncMeasurement = &observed
 				return nil
-			case "trial.prepared", "trial.ready":
+			case "trial.prepared":
 				if result.Plan == nil || plan.ChainSyncPrepared == nil ||
 					row.Source != "controller" || row.Session != 0 ||
 					start != nil || end != nil {
@@ -1320,39 +1356,75 @@ func readResourceRecording(
 				if err := exactDecodedResourceValue(row.Data, roles); err != nil {
 					return err
 				}
-				if row.Kind == "trial.prepared" {
-					if chainSyncPrepared != nil || chainSyncReady != nil {
-						return errors.New(
-							"duplicate or reordered prepared ChainSync declaration",
-						)
-					}
-					for _, declared := range plan.Nodes {
-						node := nodes[declared.Process.Name]
-						if node == nil || node.result.Identity.PID != 0 ||
-							len(node.result.Samples) != 0 {
-							return errors.New(
-								"prepared ChainSync declaration followed process startup",
-							)
-						}
-					}
-					chainSyncPrepared = &roles
-					return nil
-				}
-				if chainSyncPrepared == nil || chainSyncReady != nil {
+				if chainSyncPrepared != nil || chainSyncReady != nil {
 					return errors.New(
-						"duplicate or reordered prepared ChainSync readiness",
+						"duplicate or reordered prepared ChainSync declaration",
 					)
 				}
 				for _, declared := range plan.Nodes {
 					node := nodes[declared.Process.Name]
-					if node == nil || node.result.Identity.PID == 0 ||
-						node.anchor == nil || len(node.result.Samples) == 0 {
+					if node == nil || node.result.Identity.PID != 0 ||
+						len(node.result.Samples) != 0 {
 						return errors.New(
-							"prepared ChainSync readiness lacks process baselines",
+							"prepared ChainSync declaration followed process startup",
 						)
 					}
 				}
-				chainSyncReady = &roles
+				chainSyncPrepared = &roles
+				return nil
+			case "trial.ready":
+				if result.Plan == nil || row.Source != "controller" ||
+					row.Session != 0 || start != nil || end != nil {
+					return errors.New(
+						"invalid or reordered resource trial readiness",
+					)
+				}
+				if plan.ChainSyncReference != nil {
+					return errors.New(
+						"reference ChainSync readiness used a generic lifecycle declaration",
+					)
+				}
+				if plan.ChainSyncPrepared != nil {
+					if chainSyncPrepared == nil || chainSyncReady != nil {
+						return errors.New(
+							"duplicate or reordered prepared ChainSync readiness",
+						)
+					}
+					if err := exactResourceFields(
+						row.Data,
+						"chaindb_server",
+						"explorer",
+					); err != nil {
+						return err
+					}
+					var roles preparedChainSyncRoles
+					if err := json.Unmarshal(row.Data, &roles); err != nil {
+						return err
+					}
+					if err := exactDecodedResourceValue(
+						row.Data,
+						roles,
+					); err != nil {
+						return err
+					}
+					for _, declared := range plan.Nodes {
+						node := nodes[declared.Process.Name]
+						if node == nil || node.result.Identity.PID == 0 ||
+							node.anchor == nil || len(node.result.Samples) == 0 {
+							return errors.New(
+								"prepared ChainSync readiness lacks process baselines",
+							)
+						}
+					}
+					chainSyncReady = &roles
+					return nil
+				}
+				if genericReady {
+					return errors.New(
+						"duplicate generic resource trial readiness",
+					)
+				}
+				genericReady = true
 				return nil
 			case "trial.preparation":
 				if result.Plan != nil || row.Source != "controller" ||
@@ -1373,6 +1445,9 @@ func readResourceRecording(
 					)
 				}
 				if err := validateResourceProcessDeclarations(&plan); err != nil {
+					return err
+				}
+				if err := validateResourceGeneratorPrelaunchPlan(plan); err != nil {
 					return err
 				}
 				if err := validatePreparedChainSyncPlan(plan); err != nil {
@@ -1479,6 +1554,12 @@ func readResourceRecording(
 					if plan.ChainSyncReference != nil && referenceReady == nil {
 						return errors.New(
 							"reference ChainSync measurement precedes readiness",
+						)
+					}
+					if plan.ChainSyncPrepared == nil &&
+						plan.ChainSyncReference == nil && !genericReady {
+						return errors.New(
+							"generic resource trial measurement precedes readiness",
 						)
 					}
 					start = &b
