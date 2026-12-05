@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -741,4 +742,63 @@ func TestNodeAdapterPoolsExtendedFollowsPoolListOrder(t *testing.T) {
 			Count: 100, Page: 1, Order: PaginationOrderDesc,
 		}),
 	)
+}
+
+// /network circulating is Blockfrost's live UTxOs plus unwithdrawn rewards,
+// script-locked outputs included: total less the treasury, the deposits held,
+// the fee pots of the current and previous epochs and the current epoch's
+// pending donations.
+func TestNodeAdapterNetworkCirculatingSupply(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	const (
+		reserves   = uint64(10_000_000_000_000_000)
+		treasury   = uint64(1_000_000_000_000)
+		keyDeposit = uint64(2_000_000)
+		poolDep    = uint64(500_000_000)
+		drepDep    = uint64(500_000_000)
+		govDep     = uint64(100_000_000_000)
+		// Epoch 2 is current: fees of epochs 1 and 2 are 10+20+5 and 7.
+		fees     = uint64(42)
+		donation = uint64(3)
+	)
+	require.NoError(t, meta.SetNetworkState(treasury, reserves, 172800, nil))
+
+	fx.addAccount(t, 0x01)
+	_, err := fx.raw.Exec(
+		`INSERT INTO registration (staking_key, credential_tag, certificate_id, added_slot, deposit_amount) VALUES (?, 0, 0, 10, ?)`,
+		bytes32of(28, 0x01), keyDeposit,
+	)
+	require.NoError(t, err)
+	fx.addPool(t, fx.poolA, nil)
+	_, err = fx.raw.Exec(
+		`UPDATE pool_registration SET deposit_held = ? WHERE pool_key_hash = ?`,
+		poolDep, fx.poolA,
+	)
+	require.NoError(t, err)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: true, AddedSlot: 100,
+	}))
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, drepDep)
+	require.NoError(t, meta.SetGovernanceProposal(&models.GovernanceProposal{
+		TxHash:        fill32(0x9a),
+		ActionType:    6,
+		ExpiresEpoch:  10,
+		Deposit:       govDep,
+		AnchorHash:    fill32(0x9b),
+		ReturnAddress: append([]byte{0xe0}, bytes32of(28, 0x01)...),
+		GovActionCbor: []byte{0x81, 0x06},
+		AddedSlot:     100,
+	}, nil))
+	require.NoError(t, meta.AddNetworkDonation(172850, 2, donation, nil))
+
+	network, err := fx.adapter.Network(ctx)
+	require.NoError(t, err)
+	total := uint64(45_000_000_000_000_000) - reserves
+	assert.Equal(t, strconv.FormatUint(total, 10), network.Supply.Total)
+	want := total - treasury - keyDeposit - poolDep - drepDep - govDep -
+		fees - donation
+	assert.Equal(t, strconv.FormatUint(want, 10), network.Supply.Circulating)
 }

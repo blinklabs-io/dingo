@@ -2698,6 +2698,50 @@ func (s *Store) GetStakeByPools(
 
 // GetActivePoolStakeTotal returns the total delegated UTxO stake across
 // every active pool, summed over their pool_live_stake rows.
+// GetActiveAccountDepositTotal implements
+// metadata.MetadataStore.GetActiveAccountDepositTotal.
+func (s *Store) GetActiveAccountDepositTotal(txn types.Txn) (uint64, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, err
+	}
+	// Two registrations of one account in one slot need a deregistration
+	// between them, and each charges the same key deposit, so ranking the
+	// newest by slot and then row id picks the deposit held either way.
+	total, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
+WITH registrations AS (
+    SELECT staking_key, credential_tag, added_slot, id, deposit_amount
+    FROM stake_registration
+    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
+           deposit_amount FROM registration
+    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
+           deposit_amount FROM stake_registration_delegation
+    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
+           deposit_amount FROM vote_registration_delegation
+    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
+           deposit_amount FROM stake_vote_registration_delegation
+),
+latest AS (
+    SELECT staking_key, credential_tag, deposit_amount,
+           ROW_NUMBER() OVER (
+               PARTITION BY staking_key, credential_tag
+               ORDER BY added_slot DESC, id DESC
+           ) AS rn
+    FROM registrations
+)
+SELECT latest.deposit_amount
+FROM account
+JOIN latest
+  ON latest.staking_key = account.staking_key
+ AND latest.credential_tag = account.credential_tag
+ AND latest.rn = 1
+WHERE account.active = TRUE`))
+	if err != nil {
+		return 0, fmt.Errorf("sum active account deposits: %w", err)
+	}
+	return total, nil
+}
+
 func (s *Store) GetActivePoolStakeTotal(txn types.Txn) (uint64, error) {
 	return s.poolLiveStakeTotals(txn, "pls.utxo_stake")
 }

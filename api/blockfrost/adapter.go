@@ -922,6 +922,111 @@ func (a *NodeAdapter) EpochProtocolParams(
 	return info, nil
 }
 
+// circulatingSupply is Blockfrost's circulating supply, the live UTxOs plus
+// the unwithdrawn rewards, script-locked outputs included. Summing the UTxO
+// set per request would scan all of it, so it is the rest of total: every
+// lovelace outside the reserves is in the treasury, a UTxO, a reward balance,
+// a deposit, the fee pots or the current epoch's pending donations. The fee
+// pots hold the current epoch's fees and the previous epoch's, which the
+// reward update paid at the next boundary distributes.
+func (a *NodeAdapter) circulatingSupply(
+	txn *database.Txn,
+	total uint64,
+	treasury uint64,
+) (uint64, error) {
+	meta := a.db().Metadata()
+	held := treasury
+	add := func(name string, amount uint64) error {
+		if amount > math.MaxUint64-held {
+			return fmt.Errorf("%s overflows the held supply", name)
+		}
+		held += amount
+		return nil
+	}
+
+	accountDeposits, err := meta.GetActiveAccountDepositTotal(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get account deposits: %w", err)
+	}
+	if err := add("account deposits", accountDeposits); err != nil {
+		return 0, err
+	}
+	poolHashes, err := meta.GetActivePoolKeyHashes(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get active pools: %w", err)
+	}
+	pools := make([]lcommon.PoolKeyHash, len(poolHashes))
+	for i, hash := range poolHashes {
+		pools[i] = lcommon.NewBlake2b224(hash)
+	}
+	poolDeposits, err := meta.GetPoolDepositsHeld(pools, txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get pool deposits: %w", err)
+	}
+	for _, deposit := range poolDeposits {
+		if err := add("pool deposits", deposit); err != nil {
+			return 0, err
+		}
+	}
+	drepDeposits, err := meta.GetDrepLastRegistrationDeposits(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get DRep deposits: %w", err)
+	}
+	for _, deposit := range drepDeposits {
+		if err := add("DRep deposits", deposit); err != nil {
+			return 0, err
+		}
+	}
+	proposals, err := meta.GetGovernanceProposalSet(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get governance proposals: %w", err)
+	}
+	for _, proposal := range proposals {
+		if err := add("proposal deposits", proposal.Deposit); err != nil {
+			return 0, err
+		}
+	}
+
+	current, err := meta.GetLatestEpoch(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get latest epoch: %w", err)
+	}
+	if current != nil {
+		feesFrom := current.StartSlot
+		if current.EpochId > 0 {
+			previous, err := meta.GetEpoch(current.EpochId-1, txn.Metadata())
+			if err != nil {
+				return 0, fmt.Errorf("get previous epoch: %w", err)
+			}
+			if previous != nil {
+				feesFrom = previous.StartSlot
+			}
+		}
+		fees, err := meta.SumTransactionFeesInSlotRange(
+			feesFrom, math.MaxInt64, txn.Metadata(),
+		)
+		if err != nil {
+			return 0, fmt.Errorf("sum fee pots: %w", err)
+		}
+		if err := add("fee pots", fees); err != nil {
+			return 0, err
+		}
+		donations, err := meta.SumNetworkDonationsForEpoch(
+			current.EpochId, txn.Metadata(),
+		)
+		if err != nil {
+			return 0, fmt.Errorf("sum pending donations: %w", err)
+		}
+		if err := add("pending donations", donations); err != nil {
+			return 0, err
+		}
+	}
+	if held > total {
+		return 0, nil
+	}
+	return total - held, nil
+}
+
 // Network returns current network supply and stake information.
 func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	nodeCfg := a.ledgerState.CardanoNodeConfig()
@@ -946,7 +1051,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 		reserves = uint64(state.Reserves)
 	}
 	// Script-locked supply: lovelace held in live UTxOs whose payment
-	// credential is a script. Subtracted from circulating supply below.
+	// credential is a script.
 	locked, err := meta.GetScriptLockedSupply(txn.Metadata())
 	if err != nil {
 		return NetworkInfo{}, fmt.Errorf(
@@ -958,9 +1063,9 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	if reserves <= maxSupply {
 		total = maxSupply - reserves
 	}
-	circulating := uint64(0)
-	if treasury+locked <= total {
-		circulating = total - treasury - locked
+	circulating, err := a.circulatingSupply(txn, total, treasury)
+	if err != nil {
+		return NetworkInfo{}, err
 	}
 
 	activeStakeEpoch := activeStakeLabel(a.ledgerState.CurrentEpoch())
