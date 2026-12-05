@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -120,20 +119,43 @@ func (s *Store) EnsureOffchainMetadataPointers(
 		if err != nil {
 			return created, err
 		}
-		n, lastID, read, err := s.discoverOffchainPointerPage(
-			ctx, db, q, source, highWater, math.MaxInt64, now,
-		)
-		created += n
-		if err != nil {
-			return created, err
+		// Drain the appended rows that exist when the pass starts, one page
+		// at a time: a single page per pass falls behind any table that
+		// grows by more than a page per fetch interval, and then appended
+		// anchors wait for months. Paging keeps memory bounded, and the
+		// cursor is saved after every page so an interrupted pass resumes.
+		var newest int64
+		if err := db.QueryRowContext(
+			ctx,
+			"SELECT COALESCE(MAX(id), 0) FROM "+source.table,
+		).Scan(&newest); err != nil {
+			return created, fmt.Errorf(
+				"query newest off-chain metadata pointer row in %s: %w",
+				source.table,
+				err,
+			)
 		}
-		if read > 0 {
+		for highWater < newest {
+			if err := ctx.Err(); err != nil {
+				return created, err
+			}
+			n, lastID, read, err := s.discoverOffchainPointerPage(
+				ctx, db, q, source, highWater, newest, now,
+			)
+			created += n
+			if err != nil {
+				return created, err
+			}
+			if read == 0 {
+				break
+			}
 			highWater = lastID
-		}
-		if err := saveOffchainDiscoveryCursor(
-			ctx, q, highWaterKey, rawHighWater, highWater, source,
-		); err != nil {
-			return created, err
+			if err := saveOffchainDiscoveryCursor(
+				ctx, q, highWaterKey, rawHighWater, highWater, source,
+			); err != nil {
+				return created, err
+			}
+			rawHighWater = strconv.FormatInt(highWater, 10)
 		}
 
 		rescanKey := offchainPointerDiscoveryCursorKey + source.sourceType
@@ -143,7 +165,7 @@ func (s *Store) EnsureOffchainMetadataPointers(
 		if err != nil {
 			return created, err
 		}
-		n, lastID, read, err = s.discoverOffchainPointerPage(
+		n, lastID, read, err := s.discoverOffchainPointerPage(
 			ctx, db, q, source, rescan, highWater, now,
 		)
 		created += n
