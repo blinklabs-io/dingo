@@ -725,7 +725,7 @@ func (a *NodeAdapter) assetUTXOInfos(
 			}
 			info.BlockHeight = height
 		}
-		blockTime, err := a.slotToTime(utxo.TxSlot)
+		blockTime, err := a.ledgerState.SlotToTime(utxo.TxSlot)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"convert slot %d to block time: %w",

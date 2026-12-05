@@ -364,10 +364,7 @@ func TestRebuildRestoredDeferredIndexesTolerateNilLogger(t *testing.T) {
 }
 
 // newRestoreInternalTestDB and newRestoreInternalTestHost duplicate the
-// small fixtures restore_deferred_index_internal_test.go build (newTestDB,
-// newTestStorageHost) rather than sharing them: those live in the
-// external lifecycle_test package, which this white-box test file (needed
-// to reach the unexported syncDir var below) cannot see.
+// small database and host fixtures in the external lifecycle_test package.
 func newRestoreInternalTestDB(t *testing.T) *database.Database {
 	t.Helper()
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
@@ -396,149 +393,106 @@ func newRestoreInternalTestBlock() models.Block {
 	}
 }
 
-// TestSyncDirTreeSyncsEveryDirectory verifies syncDirTree calls syncDir
-// for every directory in a nested tree, including the root itself, and
-// does not call it for regular files.
-// Not t.Parallel: this and the two tests below swap the package-level
-// syncDir seam, which every concurrent Restore in this package would
-// otherwise observe.
+// TestSyncDirTreeSyncsEveryDirectory exercises the restore durability walk
+// over a nested tree with both directories and regular files.
 func TestSyncDirTreeSyncsEveryDirectory(t *testing.T) {
+	t.Parallel()
+
 	root := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "b"), 0o755))
-	require.NoError(t, os.WriteFile(
-		filepath.Join(root, "a", "b", "f"), []byte("x"), 0o644,
-	))
+	a := filepath.Join(root, "a")
+	b := filepath.Join(a, "b")
+	require.NoError(t, os.MkdirAll(b, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(b, "f"), []byte("x"), 0o600))
 
-	var synced []string
-	orig := syncDir
-	syncDir = func(path string) error {
-		synced = append(synced, path)
-		return nil
+	var dirs []string
+	for path, err := range restoreDirectories(root) {
+		require.NoError(t, err)
+		dirs = append(dirs, path)
 	}
-	t.Cleanup(func() { syncDir = orig })
-
+	require.Equal(t, []string{root, a, b}, dirs)
 	require.NoError(t, syncDirTree(root))
-	require.Contains(t, synced, root)
-	require.Contains(t, synced, filepath.Join(root, "a"))
-	require.Contains(t, synced, filepath.Join(root, "a", "b"))
-	require.NotContains(
-		t, synced, filepath.Join(root, "a", "b", "f"),
-		"syncDirTree must only fsync directories, not files",
-	)
 }
 
-// TestRestoreValidatedFailsClosedWhenStagingSyncFails guards the crash-
-// durability gap this closes: if the pre-activation directory sync fails,
-// RestoreValidated must not proceed to rename the staging directory into
-// place -- targetDataDir must be left exactly as untouched as any other
-// failure earlier in the pipeline leaves it, not silently activated
-// anyway despite durability being unconfirmed.
+// The missing staging directory makes the pre-activation durability step
+// fail. Activation must leave the existing destination untouched.
 func TestRestoreValidatedFailsClosedWhenStagingSyncFails(t *testing.T) {
-	snapshotDir := snapshotTestDir(t, "snap")
-	snapshotForTrustTest(t, snapshotDir)
+	t.Parallel()
 
-	injectedErr := errors.New("injected staging sync failure")
-	orig := syncDir
-	syncDir = func(string) error { return injectedErr }
-	t.Cleanup(func() { syncDir = orig })
+	parent := t.TempDir()
+	targetName := "restored"
+	targetDir := filepath.Join(parent, targetName)
+	require.NoError(t, os.Mkdir(targetDir, 0o755))
+	missingStaging := &restoreDir{path: filepath.Join(parent, "missing")}
+	activated, err := syncAndActivateRestoreDirs(
+		missingStaging, nil, parent, targetName, targetDir,
+	)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "before activating it")
+	require.False(t, activated)
+	require.DirExists(t, targetDir)
+	entries, err := os.ReadDir(targetDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// Once activation has renamed the staging directory, failure to sync the
+// original parent path must still surface as a durability error.
+func TestRestoreValidatedSurfacesPostRenameSyncFailure(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	parent := filepath.Join(base, "parent")
+	staging := filepath.Join(parent, "staged")
+	target := filepath.Join(parent, "restored")
+	require.NoError(t, os.MkdirAll(staging, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, "data"), []byte("valid"), 0o600))
+	require.NoError(t, os.Rename(staging, target))
+	replacedParent := filepath.Join(base, "moved")
+	require.NoError(t, os.Rename(parent, replacedParent))
+
+	err := syncActivatedRestoreParent(target)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "after activating restore")
+	require.FileExists(t, filepath.Join(replacedParent, "restored", "data"))
+}
+
+func TestRestoreAdoptsLegacyAPIBeforeActivation(t *testing.T) {
+	t.Parallel()
+	source, err := dbtest.NewReleasedDatabase(t, &database.Config{
+		DataDir: t.TempDir(), StorageMode: "api",
+	})
+	require.NoError(t, err)
+	require.NoError(t, source.BlockCreate(newRestoreInternalTestBlock(), nil))
+	snapshotDir := snapshotTestDir(t, "legacy-api")
+	manifest, err := Snapshot(
+		t.Context(), source, snapshotDir, TriggerManual, "test", "badger", "sqlite",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "api", manifest.StorageMode)
+	require.Empty(t, manifest.IndexerSHA256)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err := Restore(
-		context.Background(),
-		newRestoreInternalTestHost(t),
-		nil,
-		snapshotDir,
-		targetDir,
-		RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
-	)
-	require.Error(t, err)
-	require.ErrorIs(t, err, injectedErr)
-
-	_, statErr := os.Stat(targetDir)
-	require.True(
-		t, os.IsNotExist(statErr),
-		"targetDataDir must not be activated when the pre-rename sync fails",
-	)
-}
-
-// TestRestoreValidatedSurfacesPostRenameSyncFailure verifies that a
-// failure syncing the parent directory after the activating rename is
-// still surfaced as an error -- even though targetDataDir was already
-// renamed into place and is perfectly usable, "restore succeeded" must
-// not be reported when this durability guarantee could not be confirmed.
-func TestRestoreValidatedSurfacesPostRenameSyncFailure(t *testing.T) {
-	snapshotDir := snapshotTestDir(t, "snap")
-	snapshotForTrustTest(t, snapshotDir)
-
-	parentDir := t.TempDir()
-	targetDir := filepath.Join(parentDir, "restored")
-
-	injectedErr := errors.New("injected parent sync failure")
-	orig := syncDir
-	syncDir = func(path string) error {
-		if path == parentDir {
-			return injectedErr
-		}
-		return orig(path)
-	}
-	t.Cleanup(func() { syncDir = orig })
-
-	_, err := Restore(
-		context.Background(),
-		newRestoreInternalTestHost(t),
-		nil,
-		snapshotDir,
-		targetDir,
-		RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
-	)
-	require.Error(t, err)
-	require.ErrorIs(t, err, injectedErr)
-
-	// The rename already happened before the parent sync ran -- the
-	// restored data directory is real and usable even though this
-	// particular durability guarantee could not be confirmed.
-	_, statErr := os.Stat(targetDir)
-	require.NoError(t, statErr)
-}
-
-// TestRestoreValidatedWithStagedInstallsBeforeTheTargetExists verifies the
-// staged step runs while the target is still absent and that its failure
-// leaves the target absent, so what it installs can never be missing from a
-// data directory that exists.
-func TestRestoreValidatedWithStagedInstallsBeforeTheTargetExists(
-	t *testing.T,
-) {
-	t.Parallel()
-	snapshotDir := snapshotTestDir(t, "snap")
-	snapshotForTrustTest(t, snapshotDir)
-	parent := t.TempDir()
-	targetDir := filepath.Join(parent, "restored")
 	cfg := RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()}
 
-	injected := errors.New("injected staged failure")
-	_, err := RestoreValidatedWithStaged(
-		context.Background(),
-		newRestoreInternalTestHost(t),
+	injected := errors.New("injected legacy adoption failure")
+	cfg.AdoptLegacyAPI = func(context.Context, string) error { return injected }
+	_, err = RestoreValidated(
+		t.Context(), newRestoreInternalTestHost(t),
 		nil, snapshotDir, targetDir, nil, cfg,
-		func(string) error { return injected },
 	)
 	require.ErrorIs(t, err, injected)
 	require.NoDirExists(t, targetDir)
 
-	var sawStaging string
-	_, err = RestoreValidatedWithStaged(
-		context.Background(),
-		newRestoreInternalTestHost(t),
+	cfg.AdoptLegacyAPI = func(_ context.Context, stagingDir string) error {
+		require.NoDirExists(t, targetDir, "adoption must precede activation")
+		require.FileExists(t, filepath.Join(stagingDir, "metadata.sqlite"))
+		return os.Mkdir(filepath.Join(stagingDir, "adopted"), 0o750)
+	}
+	_, err = RestoreValidated(
+		t.Context(), newRestoreInternalTestHost(t),
 		nil, snapshotDir, targetDir, nil, cfg,
-		func(stagingDir string) error {
-			require.NoDirExists(t, targetDir,
-				"the target does not exist while the step runs")
-			sawStaging = stagingDir
-			return os.Mkdir(filepath.Join(stagingDir, "extra"), 0o750)
-		},
 	)
 	require.NoError(t, err)
-	require.NotEmpty(t, sawStaging)
-	require.DirExists(t, filepath.Join(targetDir, "extra"),
-		"what the step installed is part of the activated directory")
+	require.DirExists(t, filepath.Join(targetDir, "adopted"),
+		"the adopted contents must activate with the restored stores")
 }

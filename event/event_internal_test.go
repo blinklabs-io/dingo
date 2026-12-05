@@ -19,10 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -256,50 +256,45 @@ func TestCloseRaceWithBlockedDelivers(t *testing.T) {
 // subscriber stops draining. Backpressure is normal under load, so the warning
 // is emitted only after a delivery has been parked for a full interval, and it
 // repeats at most once per interval rather than once per event.
-// Not t.Parallel: this and the other tests here swap the package-level
-// deliveryStallWarnInterval / channelDeliveryTimeout tunables, which every
-// concurrently running event-bus test in this package would observe.
 func TestDeliverStallWarning(t *testing.T) {
-	origInterval := deliveryStallWarnInterval
-	deliveryStallWarnInterval = 20 * time.Millisecond
-	t.Cleanup(func() { deliveryStallWarnInterval = origInterval })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var buf lockedBuffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+		sub := newChannelSubscriber("test", 1, logger, SubscriberBackpressureBlock)
+		defer sub.Close()
+		require.NoError(t, sub.Deliver(NewEvent("test.stalled", "fill")))
 
-	var buf lockedBuffer
-	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
-		Level: slog.LevelWarn,
-	}))
-	sub := newChannelSubscriber("test", 1, logger)
-	require.NoError(t, sub.Deliver(NewEvent("test.stalled", "fill")))
+		done := make(chan error, 1)
+		go func() {
+			done <- sub.Deliver(NewEvent("test.stalled", "blocked"))
+		}()
 
-	done := make(chan error, 1)
-	go func() {
-		done <- sub.Deliver(NewEvent("test.stalled", "blocked"))
-	}()
+		synctest.Wait()
+		<-time.After(deliveryStallWarnInterval)
+		synctest.Wait()
+		require.Contains(t, buf.String(), "event delivery stalled",
+			"a stalled delivery should be reported")
+		require.Contains(t, buf.String(), "test.stalled", "warning names the type")
 
-	require.Eventually(t, func() bool {
-		return strings.Contains(buf.String(), "event delivery stalled")
-	}, 2*time.Second, 5*time.Millisecond,
-		"a stalled delivery should be reported",
-	)
-	require.Contains(t, buf.String(), "test.stalled", "warning names the type")
-
-	// The delivery still completes once capacity appears.
-	<-sub.ch
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("stalled Deliver did not complete after capacity was freed")
-	}
-	require.Equal(t, "blocked", (<-sub.ch).Data)
+		// The delivery still completes once capacity appears.
+		<-sub.ch
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled Deliver did not complete after capacity was freed")
+		}
+		require.Equal(t, "blocked", (<-sub.ch).Data)
+	})
 }
 
 // TestDeliverDoesNotWarnWhenCapacityIsAvailable guards against reintroducing
 // per-event log spam.
 func TestDeliverDoesNotWarnWhenCapacityIsAvailable(t *testing.T) {
-	origInterval := deliveryStallWarnInterval
-	deliveryStallWarnInterval = 20 * time.Millisecond
-	t.Cleanup(func() { deliveryStallWarnInterval = origInterval })
+	t.Parallel()
 
 	var buf lockedBuffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
@@ -339,68 +334,70 @@ func TestDeliverAfterCloseReturnsClosed(t *testing.T) {
 func TestPublishDetachesStalledSubscriberWithoutReorderingHealthyDelivery(
 	t *testing.T,
 ) {
-	t.Cleanup(SetChannelDeliveryTimeoutForTesting(20 * time.Millisecond))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const eventType EventType = "test.stalled.detach"
+		eb := NewEventBus(nil, nil)
+		t.Cleanup(eb.Close)
 
-	const eventType EventType = "test.stalled.detach"
-	eb := NewEventBus(nil, nil)
-	t.Cleanup(eb.Stop)
+		_, stalled := eb.SubscribeWithBuffer(eventType, 1)
+		_, healthy := eb.SubscribeWithBuffer(eventType, 2)
 
-	_, stalled := eb.SubscribeWithBuffer(eventType, 1)
-	_, healthy := eb.SubscribeWithBuffer(eventType, 2)
+		eb.Publish(eventType, NewEvent(eventType, 0))
+		require.Equal(t, 0, (<-healthy).Data)
 
-	eb.Publish(eventType, NewEvent(eventType, 0))
-	require.Equal(t, 0, (<-healthy).Data)
+		published := make(chan struct{})
+		go func() {
+			defer close(published)
+			eb.Publish(eventType, NewEvent(eventType, 1))
+		}()
 
-	published := make(chan struct{})
-	go func() {
-		defer close(published)
-		eb.Publish(eventType, NewEvent(eventType, 1))
-	}()
+		select {
+		case <-published:
+		case <-time.After(RemoteDeliverTimeout + time.Second):
+			t.Fatal("stalled subscriber was not detached within the delivery bound")
+		}
+		require.Equal(t, 1, (<-healthy).Data)
 
-	select {
-	case <-published:
-	case <-time.After(time.Second):
-		t.Fatal("stalled subscriber was not detached within the delivery bound")
-	}
-	require.Equal(t, 1, (<-healthy).Data)
-
-	// The stalled channel keeps only work accepted before detachment, then
-	// closes. The second event was never accepted by that subscriber.
-	require.Equal(t, 0, (<-stalled).Data)
-	_, open := <-stalled
-	require.False(t, open, "stalled subscriber should be detached and closed")
+		// The stalled channel keeps only work accepted before detachment, then
+		// closes. The second event was never accepted by that subscriber.
+		require.Equal(t, 0, (<-stalled).Data)
+		_, open := <-stalled
+		require.False(t, open, "stalled subscriber should be detached and closed")
+	})
 }
 
 // TestPublishBlockingReportsStalledSubscriber verifies the synchronous API
 // exposes the lifecycle boundary instead of silently treating a detached
 // subscriber as a successful delivery.
 func TestPublishBlockingReportsStalledSubscriber(t *testing.T) {
-	t.Cleanup(SetChannelDeliveryTimeoutForTesting(20 * time.Millisecond))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const eventType EventType = "test.stalled.blocking"
+		eb := NewEventBus(nil, nil)
+		t.Cleanup(eb.Close)
 
-	const eventType EventType = "test.stalled.blocking"
-	eb := NewEventBus(nil, nil)
-	t.Cleanup(eb.Stop)
+		_, stalled := eb.SubscribeWithBuffer(eventType, 1)
+		eb.Publish(eventType, NewEvent(eventType, "first"))
 
-	_, stalled := eb.SubscribeWithBuffer(eventType, 1)
-	eb.Publish(eventType, NewEvent(eventType, "first"))
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- eb.PublishBlocking(eventType, NewEvent(eventType, "second"))
+		}()
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- eb.PublishBlocking(eventType, NewEvent(eventType, "second"))
-	}()
+		select {
+		case err := <-errCh:
+			require.ErrorIs(t, err, ErrEventSubscriberStalled)
+		case <-time.After(RemoteDeliverTimeout + time.Second):
+			t.Fatal(
+				"PublishBlocking did not return after stalled-subscriber timeout",
+			)
+		}
 
-	select {
-	case err := <-errCh:
-		require.ErrorIs(t, err, ErrEventSubscriberStalled)
-	case <-time.After(time.Second):
-		t.Fatal(
-			"PublishBlocking did not return after stalled-subscriber timeout",
-		)
-	}
-
-	require.Equal(t, "first", (<-stalled).Data)
-	_, open := <-stalled
-	require.False(t, open, "stalled subscriber should be closed")
+		require.Equal(t, "first", (<-stalled).Data)
+		_, open := <-stalled
+		require.False(t, open, "stalled subscriber should be closed")
+	})
 }
 
 // TestLosslessSubscribeFuncDoesNotDetach verifies the policy used by
@@ -408,52 +405,55 @@ func TestPublishBlockingReportsStalledSubscriber(t *testing.T) {
 // backpressure until the handler drains it, rather than silently removing the
 // subscriber after the ordinary delivery timeout.
 func TestLosslessSubscribeFuncDoesNotDetach(t *testing.T) {
-	t.Cleanup(SetChannelDeliveryTimeoutForTesting(20 * time.Millisecond))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const eventType EventType = "test.lossless.callback"
+		eb := NewEventBus(nil, nil)
+		t.Cleanup(eb.Close)
 
-	const eventType EventType = "test.lossless.callback"
-	eb := NewEventBus(nil, nil)
-	t.Cleanup(eb.Stop)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		releaseCallback := sync.OnceFunc(func() { close(release) })
+		defer releaseCallback()
+		var once sync.Once
+		eb.SubscribeFuncWithBufferPolicy(
+			eventType,
+			1,
+			SubscriberBackpressureBlock,
+			func(evt Event) {
+				if evt.Data == "first" {
+					once.Do(func() { close(started) })
+					<-release
+				}
+			},
+		)
 
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	eb.SubscribeFuncWithBufferPolicy(
-		eventType,
-		1,
-		SubscriberBackpressureBlock,
-		func(evt Event) {
-			if evt.Data == "first" {
-				once.Do(func() { close(started) })
-				<-release
-			}
-		},
-	)
+		eb.Publish(eventType, NewEvent(eventType, "first"))
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("lossless callback did not begin")
+		}
+		eb.Publish(eventType, NewEvent(eventType, "second"))
 
-	eb.Publish(eventType, NewEvent(eventType, "first"))
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("lossless callback did not begin")
-	}
-	eb.Publish(eventType, NewEvent(eventType, "second"))
+		published := make(chan error, 1)
+		go func() {
+			published <- eb.PublishBlocking(eventType, NewEvent(eventType, "third"))
+		}()
+		select {
+		case err := <-published:
+			t.Fatalf("lossless callback detached while full: %v", err)
+		case <-time.After(RemoteDeliverTimeout + time.Millisecond):
+		}
 
-	published := make(chan error, 1)
-	go func() {
-		published <- eb.PublishBlocking(eventType, NewEvent(eventType, "third"))
-	}()
-	select {
-	case err := <-published:
-		t.Fatalf("lossless callback detached while full: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	close(release)
-	select {
-	case err := <-published:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("lossless callback did not resume after draining")
-	}
+		releaseCallback()
+		select {
+		case err := <-published:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("lossless callback did not resume after draining")
+		}
+	})
 }
 
 // TestStalledSubscriberDetachmentReportsWarningAndMetric makes the bounded
@@ -461,33 +461,34 @@ func TestLosslessSubscribeFuncDoesNotDetach(t *testing.T) {
 // increments the delivery-timeout metric even though the periodic stall warning
 // interval is longer than the normal delivery timeout.
 func TestStalledSubscriberDetachmentReportsWarningAndMetric(t *testing.T) {
-	t.Cleanup(SetChannelDeliveryTimeoutForTesting(20 * time.Millisecond))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const eventType EventType = "test.stalled.observability"
+		var buf lockedBuffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+		registry := prometheus.NewRegistry()
+		eb := NewEventBus(registry, logger)
+		t.Cleanup(eb.Close)
 
-	const eventType EventType = "test.stalled.observability"
-	var buf lockedBuffer
-	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
-		Level: slog.LevelWarn,
-	}))
-	registry := prometheus.NewRegistry()
-	eb := NewEventBus(registry, logger)
-	t.Cleanup(eb.Stop)
+		_, _ = eb.SubscribeWithBuffer(eventType, 1)
+		eb.Publish(eventType, NewEvent(eventType, "first"))
+		eb.Publish(eventType, NewEvent(eventType, "second"))
 
-	_, _ = eb.SubscribeWithBuffer(eventType, 1)
-	eb.Publish(eventType, NewEvent(eventType, "first"))
-	eb.Publish(eventType, NewEvent(eventType, "second"))
-
-	require.Contains(
-		t,
-		buf.String(),
-		"event subscriber detached after delivery timeout",
-	)
-	require.Equal(
-		t,
-		float64(1),
-		promtestutil.ToFloat64(
-			eb.metrics.deliveryTimeouts.WithLabelValues(string(eventType)),
-		),
-	)
+		require.Contains(
+			t,
+			buf.String(),
+			"event subscriber detached after delivery timeout",
+		)
+		require.Equal(
+			t,
+			float64(1),
+			promtestutil.ToFloat64(
+				eb.metrics.deliveryTimeouts.WithLabelValues(string(eventType)),
+			),
+		)
+	})
 }
 
 // TestConcurrentPublishBlockingReportsStalledSubscriber preserves the cause
@@ -495,33 +496,35 @@ func TestStalledSubscriberDetachmentReportsWarningAndMetric(t *testing.T) {
 // detaches it. Returning nil to the later publishers would falsely report an
 // accepted delivery that never reached their subscriber.
 func TestConcurrentPublishBlockingReportsStalledSubscriber(t *testing.T) {
-	t.Cleanup(SetChannelDeliveryTimeoutForTesting(20 * time.Millisecond))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const eventType EventType = "test.stalled.concurrent"
+		const publishers = 8
+		eb := NewEventBus(nil, nil)
+		t.Cleanup(eb.Close)
 
-	const eventType EventType = "test.stalled.concurrent"
-	const publishers = 8
-	eb := NewEventBus(nil, nil)
-	t.Cleanup(eb.Stop)
+		_, _ = eb.SubscribeWithBuffer(eventType, 1)
+		eb.Publish(eventType, NewEvent(eventType, "first"))
 
-	_, _ = eb.SubscribeWithBuffer(eventType, 1)
-	eb.Publish(eventType, NewEvent(eventType, "first"))
-
-	results := make(chan error, publishers)
-	for range publishers {
-		go func() {
-			results <- eb.PublishBlocking(
-				eventType,
-				NewEvent(eventType, "blocked"),
-			)
-		}()
-	}
-	for range publishers {
-		select {
-		case err := <-results:
-			require.ErrorIs(t, err, ErrEventSubscriberStalled)
-		case <-time.After(time.Second):
-			t.Fatal("blocked publisher did not receive the detachment cause")
+		results := make(chan error, publishers)
+		for range publishers {
+			go func() {
+				results <- eb.PublishBlocking(
+					eventType,
+					NewEvent(eventType, "blocked"),
+				)
+			}()
 		}
-	}
+		synctest.Wait()
+		for range publishers {
+			select {
+			case err := <-results:
+				require.ErrorIs(t, err, ErrEventSubscriberStalled)
+			case <-time.After(RemoteDeliverTimeout + time.Second):
+				t.Fatal("blocked publisher did not receive the detachment cause")
+			}
+		}
+	})
 }
 
 type lockedBuffer struct {
@@ -991,42 +994,38 @@ func TestSubscribeFuncDoneVisibleBeforeSubIdPublished(t *testing.T) {
 // and the report must say how many publishers are parked on it -- that count
 // is what distinguishes ordinary backpressure from a wedged subscriber.
 func TestDeliverStallWarningReportsBlockedPublishers(t *testing.T) {
-	origInterval := deliveryStallWarnInterval
-	deliveryStallWarnInterval = 20 * time.Millisecond
-	t.Cleanup(func() { deliveryStallWarnInterval = origInterval })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var buf lockedBuffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+		sub := newChannelSubscriber("test", 1, logger, SubscriberBackpressureBlock)
+		defer sub.Close()
+		require.NoError(t, sub.Deliver(NewEvent("test.stalled", "fill")))
 
-	var buf lockedBuffer
-	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
-		Level: slog.LevelWarn,
-	}))
-	sub := newChannelSubscriber("test", 1, logger)
-	require.NoError(t, sub.Deliver(NewEvent("test.stalled", "fill")))
+		const blockedPublishers = 3
+		var wg sync.WaitGroup
+		for i := range blockedPublishers {
+			wg.Go(func() {
+				_ = sub.Deliver(NewEvent("test.stalled", i))
+			})
+		}
 
-	const blockedPublishers = 3
-	var wg sync.WaitGroup
-	for i := range blockedPublishers {
-		wg.Go(func() {
-			_ = sub.Deliver(NewEvent("test.stalled", i))
-		})
-	}
+		// Every warning carries the field, so asserting the key is present
+		// proves nothing about the number. Wait for all publishers to park, then
+		// require the reported count to be the number actually parked.
+		synctest.Wait()
+		require.Equal(t, int64(blockedPublishers), sub.stallWaiters.Load())
+		<-time.After(deliveryStallWarnInterval)
+		synctest.Wait()
+		want := fmt.Sprintf("blocked_publishers=%d", blockedPublishers)
+		require.Contains(t, buf.String(), want,
+			"the warning should report the number of publishers actually parked")
 
-	// Every warning carries the field, so asserting the key is present
-	// proves nothing about the number. Wait for all publishers to park, then
-	// require the reported count to be the number actually parked.
-	require.Eventually(t, func() bool {
-		return sub.stallWaiters.Load() == blockedPublishers
-	}, 2*time.Second, time.Millisecond,
-		"every publisher should park on the stalled subscriber",
-	)
-	want := fmt.Sprintf("blocked_publishers=%d", blockedPublishers)
-	require.Eventually(t, func() bool {
-		return strings.Contains(buf.String(), want)
-	}, 2*time.Second, 5*time.Millisecond,
-		"the warning should report the number of publishers actually parked",
-	)
-
-	sub.Close()
-	requirePublishersUnpark(t, &wg)
+		sub.Close()
+		requirePublishersUnpark(t, &wg)
+	})
 }
 
 // requirePublishersUnpark fails unless every parked publisher returns, using

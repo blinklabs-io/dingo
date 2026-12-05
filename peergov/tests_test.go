@@ -16,7 +16,6 @@ package peergov
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -26,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -33,6 +33,7 @@ import (
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func FuzzNormalizeAddress(f *testing.F) {
@@ -326,11 +327,7 @@ func TestResolveDialAddress_MalformedAddressUnchanged(t *testing.T) {
 // TestResolveDialAddress_SingleIPHostname verifies that a hostname resolving
 // to exactly one record always yields that record's IP:port.
 func TestResolveDialAddress_SingleIPHostname(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("198.51.100.7")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t, net.ParseIP("198.51.100.7"))
 
 	pg := newDialSpreadGovernor()
 	for range 20 {
@@ -366,14 +363,7 @@ func TestResolveDialAddress_MultiIPRotates(t *testing.T) {
 		valid[net.JoinHostPort(ip.String(), "3001")] = struct{}{}
 	}
 
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		// Return a fresh copy so callers cannot mutate the fixture.
-		out := make([]net.IP, len(resolved))
-		copy(out, resolved)
-		return out, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t, resolved...)
 
 	pg := newDialSpreadGovernor()
 	seen := make(map[string]struct{})
@@ -403,77 +393,49 @@ func TestResolveDialAddress_MultiIPRotates(t *testing.T) {
 	)
 }
 
-// setLocalAddrFamilies injects a deterministic local-family detection result
-// for the duration of a test so filtering does not depend on the real host's
-// interfaces, and restores the previous detector on cleanup.
-func setLocalAddrFamilies(t *testing.T, hasV4, hasV6 bool) {
-	t.Helper()
-	old := localAddrFamilies
-	localAddrFamilies = func() (bool, bool) { return hasV4, hasV6 }
-	t.Cleanup(func() { localAddrFamilies = old })
+// cacheDialFamilies sets the result of a recent interface scan. This lets
+// address selection tests run with the same local families on every host.
+func cacheDialFamilies(pg *PeerGovernor, hasV4, hasV6 bool) {
+	pg.dialFamilyMu.Lock()
+	defer pg.dialFamilyMu.Unlock()
+	pg.dialFamilyHasV4 = hasV4
+	pg.dialFamilyHasV6 = hasV6
+	pg.dialFamilyCheckedAt = time.Now()
 }
 
 func TestSupportedDialFamilies_UsesCachedResultWithinTTL(t *testing.T) {
-	old := localAddrFamilies
-	calls := 0
-	localAddrFamilies = func() (bool, bool) {
-		calls++
-		if calls == 1 {
-			return true, false
-		}
-		return false, true
-	}
-	t.Cleanup(func() { localAddrFamilies = old })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		pg := newDialSpreadGovernor()
+		localV4, localV6 := detectLocalAddrFamilies()
+		cacheDialFamilies(pg, !localV4, !localV6)
+		cachedAt := time.Now()
 
-	pg := newDialSpreadGovernor()
-	hasV4, hasV6 := pg.supportedDialFamilies()
-	assert.True(t, hasV4)
-	assert.False(t, hasV6)
+		time.Sleep(dialFamilyCacheTTL - time.Nanosecond)
+		hasV4, hasV6 := pg.supportedDialFamilies()
 
-	hasV4, hasV6 = pg.supportedDialFamilies()
-	assert.True(t, hasV4)
-	assert.False(t, hasV6)
-	assert.Equal(t, 1, calls)
+		assert.Equal(t, !localV4, hasV4)
+		assert.Equal(t, !localV6, hasV6)
+		assert.Equal(t, cachedAt, pg.dialFamilyCheckedAt,
+			"reading a fresh result must not refresh its timestamp")
+	})
 }
 
 func TestSupportedDialFamilies_RefreshesAfterTTL(t *testing.T) {
-	old := localAddrFamilies
-	calls := 0
-	localAddrFamilies = func() (bool, bool) {
-		calls++
-		if calls == 1 {
-			return true, false
-		}
-		return false, true
-	}
-	t.Cleanup(func() { localAddrFamilies = old })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		pg := newDialSpreadGovernor()
+		localV4, localV6 := detectLocalAddrFamilies()
+		cacheDialFamilies(pg, !localV4, !localV6)
 
-	pg := newDialSpreadGovernor()
-	hasV4, hasV6 := pg.supportedDialFamilies()
-	require.True(t, hasV4)
-	require.False(t, hasV6)
+		time.Sleep(dialFamilyCacheTTL)
+		hasV4, hasV6 := pg.supportedDialFamilies()
 
-	pg.dialFamilyMu.Lock()
-	pg.dialFamilyCheckedAt = time.Now().Add(-dialFamilyCacheTTL - time.Second)
-	pg.dialFamilyMu.Unlock()
-
-	hasV4, hasV6 = pg.supportedDialFamilies()
-	assert.False(t, hasV4)
-	assert.True(t, hasV6)
-	assert.Equal(t, 2, calls)
-}
-
-// mixedFamilyResolver installs a lookupIPAddr returning the given IPs (fresh
-// copy each call) and restores the previous resolver on cleanup.
-func mixedFamilyResolver(t *testing.T, ips []net.IP) {
-	t.Helper()
-	old := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		out := make([]net.IP, len(ips))
-		copy(out, ips)
-		return out, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = old })
+		assert.Equal(t, localV4, hasV4)
+		assert.Equal(t, localV6, hasV6)
+		assert.Equal(t, time.Now(), pg.dialFamilyCheckedAt,
+			"an expired result must record a new scan")
+	})
 }
 
 // dialTargetIsV4 parses a resolveDialAddress result and reports whether the
@@ -499,10 +461,10 @@ var mixedV4V6Records = []net.IP{
 // the IPv6 records are filtered out so no dial is wasted on an unreachable
 // family; every selected target is IPv4.
 func TestResolveDialAddress_V4OnlyHostFiltersV6(t *testing.T) {
-	mixedFamilyResolver(t, mixedV4V6Records)
-	setLocalAddrFamilies(t, true, false)
+	usePeerDNS(t, mixedV4V6Records...)
 
 	pg := newDialSpreadGovernor()
+	cacheDialFamilies(pg, true, false)
 	for range 100 {
 		got := pg.resolveDialAddress(
 			context.Background(),
@@ -520,10 +482,10 @@ func TestResolveDialAddress_V4OnlyHostFiltersV6(t *testing.T) {
 // TestResolveDialAddress_V6OnlyHostFiltersV4 verifies the symmetric case: on a
 // v6-only host every selected target is IPv6.
 func TestResolveDialAddress_V6OnlyHostFiltersV4(t *testing.T) {
-	mixedFamilyResolver(t, mixedV4V6Records)
-	setLocalAddrFamilies(t, false, true)
+	usePeerDNS(t, mixedV4V6Records...)
 
 	pg := newDialSpreadGovernor()
+	cacheDialFamilies(pg, false, true)
 	for range 100 {
 		got := pg.resolveDialAddress(
 			context.Background(),
@@ -542,10 +504,10 @@ func TestResolveDialAddress_V6OnlyHostFiltersV4(t *testing.T) {
 // no family is filtered: both IPv4 and IPv6 targets are reachable across
 // repeated attempts.
 func TestResolveDialAddress_DualStackKeepsBoth(t *testing.T) {
-	mixedFamilyResolver(t, mixedV4V6Records)
-	setLocalAddrFamilies(t, true, true)
+	usePeerDNS(t, mixedV4V6Records...)
 
 	pg := newDialSpreadGovernor()
+	cacheDialFamilies(pg, true, true)
 	sawV4, sawV6 := false, false
 	for range 300 {
 		got := pg.resolveDialAddress(
@@ -579,14 +541,14 @@ func TestResolveDialAddress_EmptyAfterFilterFallsBackToAll(t *testing.T) {
 		net.ParseIP("192.0.2.10"),
 		net.ParseIP("192.0.2.11"),
 	}
-	mixedFamilyResolver(t, v4Only)
-	setLocalAddrFamilies(t, false, true) // host claims v6-only
+	usePeerDNS(t, v4Only...)
 
 	valid := map[string]struct{}{
 		"192.0.2.10:3001": {},
 		"192.0.2.11:3001": {},
 	}
 	pg := newDialSpreadGovernor()
+	cacheDialFamilies(pg, false, true)
 	for range 50 {
 		got := pg.resolveDialAddress(
 			context.Background(),
@@ -601,10 +563,10 @@ func TestResolveDialAddress_EmptyAfterFilterFallsBackToAll(t *testing.T) {
 // family detection is inconclusive (neither family detected) no filtering is
 // applied: both families remain reachable across repeated attempts.
 func TestResolveDialAddress_DetectionInconclusiveFallsBackToAll(t *testing.T) {
-	mixedFamilyResolver(t, mixedV4V6Records)
-	setLocalAddrFamilies(t, false, false) // inconclusive
+	usePeerDNS(t, mixedV4V6Records...)
 
 	pg := newDialSpreadGovernor()
+	cacheDialFamilies(pg, false, false)
 	sawV4, sawV6 := false, false
 	for range 300 {
 		got := pg.resolveDialAddress(
@@ -626,41 +588,29 @@ func TestResolveDialAddress_DetectionInconclusiveFallsBackToAll(t *testing.T) {
 // resolver returns the context error and resolveDialAddress falls back to the
 // original hostname:port instead of stranding the peer.
 func TestResolveDialAddress_CanceledContextFallsBack(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(ctx context.Context, _ string) ([]net.IP, error) {
-		// Mirror net.Resolver: honor the context and surface its error.
-		return nil, ctx.Err()
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		blockPeerDNS(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	pg := newDialSpreadGovernor()
-	const addr = "relay.example.com:3001"
-	assert.Equal(t, addr, pg.resolveDialAddress(ctx, addr))
+		pg := newDialSpreadGovernor()
+		const addr = "relay.example.com:3001"
+		start := time.Now()
+		assert.Equal(t, addr, pg.resolveDialAddress(ctx, addr))
+		assert.Equal(t, start, time.Now(), "cancelled lookup must return immediately")
+	})
 }
 
-// TestResolveDialAddress_BoundsLookupWithDeadline verifies the core review
-// fix: the resolver is always invoked with a deadline-bounded context so a
-// hung or slow resolver cannot block the outbound-dial loop.
+// TestResolveDialAddress_BoundsLookupWithDeadline verifies that an
+// unresponsive resolver cannot block the outbound dial loop.
 func TestResolveDialAddress_BoundsLookupWithDeadline(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	var sawDeadline bool
-	lookupIPAddr = func(ctx context.Context, _ string) ([]net.IP, error) {
-		_, sawDeadline = ctx.Deadline()
-		return []net.IP{net.ParseIP("198.51.100.7")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
-
-	pg := newDialSpreadGovernor()
-	got := pg.resolveDialAddress(context.Background(), "relay.example.com:3001")
-	assert.Equal(t, "198.51.100.7:3001", got)
-	assert.True(
-		t,
-		sawDeadline,
-		"resolver must receive a deadline-bounded context",
-	)
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		pg := newDialSpreadGovernor()
+		const address = "relay.example.com:3001"
+		requirePeerDNSDeadline(t, func() string {
+			return pg.resolveDialAddress(context.Background(), address)
+		}, address)
+	})
 }
 
 func urgentDiscoveryGovernor(target int) *PeerGovernor {
@@ -723,7 +673,7 @@ func TestDiscoverLedgerPeers_EmergencyBackoffThrottlesRepeatRounds(
 	pg := urgentDiscoveryGovernor(5)
 
 	// Round one runs at the base emergency cadence.
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	first := countPeersBySource(pg, PeerSourceP2PLedger)
 	require.Positive(t, first, "urgent node must replenish on the first round")
 	require.Equal(t, uint32(1), pg.emergencyRefreshRounds.Load())
@@ -732,7 +682,7 @@ func TestDiscoverLedgerPeers_EmergencyBackoffThrottlesRepeatRounds(
 	pg.lastLedgerPeerRefresh.Store(
 		time.Now().Add(-40 * time.Second).UnixNano(),
 	)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Equal(t, first, countPeersBySource(pg, PeerSourceP2PLedger),
 		"a round inside the escalated interval must be suppressed")
 	assert.Equal(t, uint32(1), pg.emergencyRefreshRounds.Load(),
@@ -742,7 +692,7 @@ func TestDiscoverLedgerPeers_EmergencyBackoffThrottlesRepeatRounds(
 	pg.lastLedgerPeerRefresh.Store(
 		time.Now().Add(-90 * time.Second).UnixNano(),
 	)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Greater(t, countPeersBySource(pg, PeerSourceP2PLedger), first,
 		"a round past the escalated interval must replenish")
 	assert.Equal(t, uint32(2), pg.emergencyRefreshRounds.Load())
@@ -760,7 +710,7 @@ func TestDiscoverLedgerPeers_EmergencyBackoffResetsWhenNotUrgent(
 	addEligibleUpstreamPeers(pg, pg.config.MinHotPeers)
 
 	require.False(t, pg.ledgerPeersUrgent())
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	assert.Equal(t, uint32(0), pg.emergencyRefreshRounds.Load(),
 		"a recovered node must return to the base emergency cadence")
@@ -907,7 +857,7 @@ func TestDiscoverLedgerPeers_EmergencyBypassesRefreshInterval(t *testing.T) {
 	// block) but past the 30s emergency interval.
 	pg.lastLedgerPeerRefresh.Store(time.Now().Add(-1 * time.Minute).UnixNano())
 	// No upstreams -> urgent -> emergency cadence bypasses the hourly gate.
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	assert.Equal(t, 5, countPeersBySource(pg, PeerSourceP2PLedger),
 		"urgent node must replenish ledger peers despite a recent refresh")
@@ -951,7 +901,7 @@ func TestDiscoverLedgerPeers_EmergencyBypassesSatisfiedTarget(t *testing.T) {
 	// emergency interval, so only the urgent path may proceed.
 	pg.lastLedgerPeerRefresh.Store(time.Now().Add(-1 * time.Minute).UnixNano())
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	assert.Greater(
 		t,
@@ -985,7 +935,7 @@ func TestDiscoverLedgerPeers_NoBypassWhenNotUrgent(t *testing.T) {
 	// must not discover (no emergency bypass applies).
 	pg.lastLedgerPeerRefresh.Store(time.Now().Add(-1 * time.Minute).UnixNano())
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	assert.Equal(
 		t,
@@ -1018,7 +968,7 @@ func TestDiscoverLedgerPeers_SlowProviderRemainsSingleFlight(t *testing.T) {
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
-		pg.discoverLedgerPeers()
+		pg.discoverLedgerPeersContext(t.Context())
 	}()
 	defer func() {
 		testutil.RequireReceive(t, firstDone, time.Second,
@@ -1031,7 +981,7 @@ func TestDiscoverLedgerPeers_SlowProviderRemainsSingleFlight(t *testing.T) {
 	secondDone := make(chan struct{})
 	go func() {
 		defer close(secondDone)
-		pg.discoverLedgerPeers()
+		pg.discoverLedgerPeersContext(t.Context())
 	}()
 	testutil.RequireReceive(t, secondDone, time.Second,
 		"a later emergency tick must return while discovery is in flight")
@@ -1063,7 +1013,7 @@ func TestDiscoverLedgerPeers_CanceledRefreshReleasesClaimAndDelay(
 	require.Zero(t, pg.ledgerDiscoveryInFlight.Load())
 	require.Equal(t, lastRefresh, pg.lastLedgerPeerRefresh.Load())
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Equal(t, int32(1), provider.calls.Load(),
 		"the next discovery must retry immediately after cancellation")
 }
@@ -1111,7 +1061,7 @@ func TestDiscoverLedgerPeers_CanceledSlowProviderReleasesClaimAndDelay(
 	require.Zero(t, pg.ledgerDiscoveryInFlight.Load())
 	require.Equal(t, lastRefresh, pg.lastLedgerPeerRefresh.Load())
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Equal(t, int32(2), provider.calls.Load(),
 		"the next discovery must retry immediately after cancellation")
 }
@@ -1138,13 +1088,13 @@ func TestDiscoverLedgerPeers_PanickingProviderReleasesClaimAndDelay(
 		defer func() {
 			require.Equal(t, "ledger provider panic", recover())
 		}()
-		pg.discoverLedgerPeers()
+		pg.discoverLedgerPeersContext(t.Context())
 	}()
 	require.Zero(t, pg.ledgerDiscoveryInFlight.Load())
 	require.Equal(t, lastRefresh, pg.lastLedgerPeerRefresh.Load())
 
 	provider.panicOnCall.Store(false)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Equal(t, int32(2), provider.calls.Load(),
 		"the next discovery must retry immediately after a provider panic")
 }
@@ -1620,11 +1570,7 @@ func TestIsRoutableIPUnmapsV4(t *testing.T) {
 }
 
 func TestResolveDialAddress_LiteralUnchanged(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("203.0.113.99")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	dns := usePeerDNS(t)
 
 	pg := newDialSpreadGovernor()
 	for _, addr := range []string{
@@ -1633,32 +1579,21 @@ func TestResolveDialAddress_LiteralUnchanged(t *testing.T) {
 	} {
 		assert.Equal(t, addr, pg.resolveDialAddress(context.Background(), addr))
 	}
+	assert.Zero(t, dns.count(dnsmessage.TypeA)+dns.count(dnsmessage.TypeAAAA))
 }
 
 func TestResolveDialAddress_UnusableResolutionFallsBack(t *testing.T) {
-	const addr = "relay.example.com:3001"
-	for name, resolve := range map[string]func(
-		context.Context,
-		string,
-	) ([]net.IP, error){
-		"failure": func(context.Context, string) ([]net.IP, error) {
-			return nil, errors.New("lookup failed")
-		},
-		"empty": func(context.Context, string) ([]net.IP, error) {
-			return []net.IP{}, nil
-		},
+	const host = "relay.example.com"
+	const address = host + ":3001"
+	for name, records := range map[string][]net.IP{
+		"missing name":   nil,
+		"empty response": {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			oldLookupIPAddr := lookupIPAddr
-			lookupIPAddr = resolve
-			t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
-
+			usePeerDNS(t).setAddresses(host, records...)
 			pg := newDialSpreadGovernor()
-			assert.Equal(
-				t,
-				addr,
-				pg.resolveDialAddress(context.Background(), addr),
-			)
+			assert.Equal(t, address, pg.resolveDialAddress(t.Context(), address))
 		})
 	}
+
 }

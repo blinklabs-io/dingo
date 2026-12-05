@@ -160,9 +160,9 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 		}),
 		WithBindAddr("127.0.0.1"),
 		WithNetwork("preview"),
-		WithUtxorpcPort(utxorpcPort),
-		WithBlockfrostPort(blockfrostPort),
-		WithMeshPort(meshPort),
+		withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, utxorpcPort),
+		withBuiltinAPIPort(plugin.CapabilityAPIBlockfrost, blockfrostPort),
+		withBuiltinAPIPort(plugin.CapabilityAPIMesh, meshPort),
 		WithShutdownTimeout(5*time.Second),
 	))
 	require.NoError(t, err)
@@ -303,9 +303,9 @@ func startIndexerNode(
 		WithPrometheusRegistry(prometheus.NewRegistry()),
 		WithStorageMode(StorageModeAPI),
 		WithAPIListenerFactory(apiListen),
-		WithUtxorpcPort(apiPorts[0]),
-		WithBlockfrostPort(apiPorts[1]),
-		WithMeshPort(apiPorts[2]),
+		withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, apiPorts[0]),
+		withBuiltinAPIPort(plugin.CapabilityAPIBlockfrost, apiPorts[1]),
+		withBuiltinAPIPort(plugin.CapabilityAPIMesh, apiPorts[2]),
 		WithIndexerWriterFactory(
 			func(IndexerWriterDeps) (IndexerWriter, error) {
 				return writer, nil

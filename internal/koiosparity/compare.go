@@ -71,7 +71,7 @@ const (
 	// into CategoryValueMismatch.
 	CategoryAcctDuplicate = "acct_duplicate"
 	// CategoryAcctCoverageIncomplete marks an epoch whose Koios account-reward
-	// fetch (FetchAccountRewardsForEpoch) never completed successfully across
+	// fetch (fetchAccountRewardsForEpoch) never completed successfully across
 	// every chunk of the requested address universe — see
 	// KoiosAccountCoverage. Treated as ERROR (see DetermineStatus), never as
 	// "nothing to compare": an incomplete reference set must never let an
@@ -1252,7 +1252,7 @@ func CompareMemberRewards(
 }
 
 // rewardTypeLeader is the operator's reward row; rewardTypeMember is declared
-// beside DingoDB.
+// in reward_data.go.
 //
 // rewardTypeProposalRefund is the Koios /account_reward_history type for a
 // governance proposal deposit returned to its return account. It is also the

@@ -1626,35 +1626,16 @@ const (
 	rewardStatePruneMaxFactor   = 20
 )
 
-// rewardStatePruneBatch describes one committed prune batch for the test
-// hook.
-type rewardStatePruneBatch struct {
-	table     string
-	requested int
-	deleted   int
-	hold      time.Duration
-}
-
-func (s *Store) rewardStatePruneInitial() int {
-	if s.rewardStatePruneInitialRows > 0 {
-		return s.rewardStatePruneInitialRows
-	}
-	return rewardStatePruneInitialRows
-}
-
 // rewardStatePruneBatchRows returns the batch size to start table's prune
 // with: the size the previous prune of that table settled on, else the
-// initial size. A fixed size disables adaptation.
+// initial size.
 func (s *Store) rewardStatePruneBatchRows(table string) int {
-	if s.rewardStateDeleteBatchSize > 0 {
-		return s.rewardStateDeleteBatchSize
-	}
 	s.rewardStatePruneMu.Lock()
 	defer s.rewardStatePruneMu.Unlock()
 	if rows, ok := s.rewardStatePruneRows[table]; ok {
 		return rows
 	}
-	return s.rewardStatePruneInitial()
+	return rewardStatePruneInitialRows
 }
 
 func (s *Store) rememberRewardStatePruneBatchRows(table string, rows int) {
@@ -1668,13 +1649,10 @@ func (s *Store) rememberRewardStatePruneBatchRows(table string, rows int) {
 
 // nextRewardStatePruneBatchRows sizes the batch after one of rows rows held
 // the connection for hold, aiming the next hold at the target.
-func (s *Store) nextRewardStatePruneBatchRows(
-	rows int,
+func nextRewardStatePruneBatchRows(
+	initial, rows int,
 	hold time.Duration,
 ) int {
-	if s.rewardStateDeleteBatchSize > 0 {
-		return s.rewardStateDeleteBatchSize
-	}
 	next := rows * 2
 	if hold > 0 {
 		scaled := float64(rows) * float64(rewardStatePruneTargetHold) /
@@ -1684,17 +1662,9 @@ func (s *Store) nextRewardStatePruneBatchRows(
 		}
 	}
 	next = max(next, rows/2)
-	initial := s.rewardStatePruneInitial()
 	next = max(next, max(1, initial/rewardStatePruneMinFraction))
 	next = min(next, initial*rewardStatePruneMaxFactor)
 	return next
-}
-
-func (s *Store) rewardStatePruneClock() time.Time {
-	if s.rewardStatePruneNow != nil {
-		return s.rewardStatePruneNow()
-	}
-	return time.Now()
 }
 
 // rewardAccountOutputPrunePredicate selects the reward outputs before epoch
@@ -1850,7 +1820,7 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 		if err != nil {
 			return err
 		}
-		started := s.rewardStatePruneClock()
+		started := time.Now()
 		state := &sqlTxn{
 			owner: s,
 			tx:    sqlTransaction,
@@ -1869,7 +1839,7 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 		if err := state.Commit(); err != nil {
 			return err
 		}
-		hold := s.rewardStatePruneClock().Sub(started)
+		hold := time.Since(started)
 		deleted := len(ids)
 		if deleted > 0 {
 			afterID = ids[deleted-1]
@@ -1878,18 +1848,10 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 		// A short batch ends the prune and its hold reflects fewer rows than
 		// were asked for, so only a full batch measures the size.
 		if deleted == requested {
-			rows = s.nextRewardStatePruneBatchRows(rows, hold)
+			rows = nextRewardStatePruneBatchRows(
+				rewardStatePruneInitialRows, rows, hold,
+			)
 			s.rememberRewardStatePruneBatchRows(table, rows)
-		}
-		if s.rewardStateDeleteBatchDone != nil {
-			if err := s.rewardStateDeleteBatchDone(rewardStatePruneBatch{
-				table:     table,
-				requested: requested,
-				deleted:   deleted,
-				hold:      hold,
-			}); err != nil {
-				return err
-			}
 		}
 		if deleted < requested {
 			return nil

@@ -180,8 +180,9 @@ func TestSnapshotAndRestoreRoundTripTheUtxoSet(t *testing.T) {
 	applyBlocks(t, store, 5, 6)
 
 	restored := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(), newTestStorageHost(t), nil, dir, restored,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 		lifecycle.WithManifestKey(key),
 	)
@@ -238,8 +239,9 @@ func TestSnapshotOfTheUtxoSetIsConsistentUnderConcurrentCommits(t *testing.T) {
 	require.NoError(t, err)
 
 	restored := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(), newTestStorageHost(t), nil, dir, restored,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)
@@ -277,8 +279,8 @@ func TestRestoreOfTheUtxoSetPayload(t *testing.T) {
 			filepath.Join(dir, lifecycle.UtxoSetBackupFileName),
 		)
 		restored := filepath.Join(t.TempDir(), "restored")
-		_, err = lifecycle.Restore(
-			context.Background(), host, nil, dir, restored, cfg,
+		_, err = lifecycle.RestoreValidated(
+			context.Background(), host, nil, dir, restored, nil, cfg,
 		)
 		require.NoError(t, err)
 		require.NoDirExists(t, badgerutxo.DirFor(restored))
@@ -301,8 +303,8 @@ func TestRestoreOfTheUtxoSetPayload(t *testing.T) {
 		payload[len(payload)/2] ^= 0xff
 		require.NoError(t, os.WriteFile(path, payload, 0o600))
 		restored := filepath.Join(t.TempDir(), "restored")
-		_, err = lifecycle.Restore(
-			context.Background(), host, nil, dir, restored, cfg,
+		_, err = lifecycle.RestoreValidated(
+			context.Background(), host, nil, dir, restored, nil, cfg,
 		)
 		require.ErrorIs(t, err, lifecycle.ErrSnapshotPayloadMismatch)
 		require.NoDirExists(t, restored)

@@ -53,6 +53,7 @@ func (r *statementRecorder) snapshot() []string {
 type recordingConnector struct {
 	dsn      string
 	recorder *statementRecorder
+	wrap     func(*recordingConn) driver.Conn
 }
 
 func (c recordingConnector) Connect(context.Context) (driver.Conn, error) {
@@ -60,7 +61,11 @@ func (c recordingConnector) Connect(context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &recordingConn{Conn: conn, recorder: c.recorder}, nil
+	recorded := &recordingConn{Conn: conn, recorder: c.recorder}
+	if c.wrap != nil {
+		return c.wrap(recorded), nil
+	}
+	return recorded, nil
 }
 
 func (c recordingConnector) Driver() driver.Driver { return &sqlite.Driver{} }
@@ -107,6 +112,14 @@ func (c *recordingConn) BeginTx(
 
 func newRecordingSQLiteStore(t *testing.T) (*Store, *statementRecorder) {
 	t.Helper()
+	return newRecordingSQLiteStoreWithConn(t, nil)
+}
+
+func newRecordingSQLiteStoreWithConn(
+	t *testing.T,
+	wrap func(*recordingConn) driver.Conn,
+) (*Store, *statementRecorder) {
+	t.Helper()
 	recorder := &statementRecorder{}
 	dsn := fmt.Sprintf(
 		"file:sqlstore_%d?mode=memory&cache=shared",
@@ -116,6 +129,7 @@ func newRecordingSQLiteStore(t *testing.T) (*Store, *statementRecorder) {
 	db := sql.OpenDB(recordingConnector{
 		dsn:      dsn,
 		recorder: recorder,
+		wrap:     wrap,
 	})
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)

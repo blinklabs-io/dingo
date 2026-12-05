@@ -190,16 +190,7 @@ func verifySignatureWithDST(
 // checks only field lengths (LeiosKey.validate), not the proof itself --
 // callers must not treat an on-chain leios_key as usable until this passes.
 func VerifyLeiosKeyProofOfPossession(key *lcommon.LeiosKey) error {
-	return VerifyLeiosKeyProofForDomain(key, lcommon.DijkstraBlsProofDomainPop)
-}
-
-// VerifyLeiosKeyProofForDomain verifies key's proof under exactly the given
-// domain; the other domain is never tried.
-func VerifyLeiosKeyProofForDomain(
-	key *lcommon.LeiosKey,
-	domain lcommon.DijkstraBlsProofDomain,
-) error {
-	_, err := verifiedLeiosKey(key, domain)
+	_, err := verifiedLeiosKey(key, lcommon.DijkstraBlsProofDomainPop)
 	return err
 }
 
@@ -378,9 +369,8 @@ func parallelFor(n int, fn func(int)) {
 // SECURITY: summing public keys over a shared message is forgeable via
 // rogue-key attacks (an attacker choosing pk_evil = g2^x - sum(pk_honest)
 // can forge the aggregate alone) unless every public key carries a
-// verified proof of possession. Callers must only pass keys whose
-// possession is established; today that holds because keys come
-// exclusively from the operator-configured VoterRegistry.
+// verified proof of possession. Callers must establish possession before
+// passing keys. The vote manager verifies on-chain proofs when resolving keys.
 func VerifyAggregateSignature(
 	pubs []*bls12381.G2Affine,
 	msg []byte,

@@ -810,16 +810,21 @@ func TestLocalTxSubmissionServerSubmitTx_CancelsOnConnectionClose(
 ) {
 	t.Parallel()
 
-	o := newOuroboros(OuroborosConfig{})
+	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, cm.Stop(ctx))
+	})
+	conn := newNtCTestClientConn(t)
+	require.True(t, cm.AddConnection(conn, false, conn.Id().RemoteAddr.String()))
+	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	pool := newBlockingLocalTxMempool()
 	setTestMempool(t, o, pool)
-	connDone := make(chan struct{})
-	o.localTxSubmissionConnDoneFunc = func(
-		connection.ConnectionId,
-	) <-chan struct{} {
-		return connDone
-	}
-	cb := localTxSubmissionTestCtx()
+	t.Cleanup(func() { close(pool.release) })
+	// Supply no bearer context so this test exercises the manager's
+	// teardown notification independently of the unregistered-bearer path.
+	cb := olocaltxsubmission.CallbackContext{ConnectionId: conn.Id()}
 	result := make(chan error, 1)
 	go func() {
 		result <- o.localtxsubmissionServerSubmitTx(
@@ -831,7 +836,7 @@ func TestLocalTxSubmissionServerSubmitTx_CancelsOnConnectionClose(
 	)
 	require.NoError(t, valCtx.Err())
 
-	close(connDone)
+	require.NoError(t, conn.Close(t.Context()))
 
 	select {
 	case <-valCtx.Done():

@@ -540,13 +540,20 @@ func liveKoiosClient(
 	t *testing.T, network string,
 ) (*koiosparity.KoiosClient, error) {
 	t.Helper()
-	key, keySet := os.LookupEnv(liveEnvKoiosAPIKey)
+	apiKey, keySet := os.LookupEnv(liveEnvKoiosAPIKey)
 	file, fileSet := os.LookupEnv(liveEnvKoiosAPIKeyFile)
-	apiKey, err := secretfile.Resolve(
-		key, keySet, file, fileSet, liveEnvKoiosAPIKey, liveEnvKoiosAPIKeyFile,
-	)
-	if err != nil {
-		return nil, err
+	if keySet && fileSet {
+		return nil, fmt.Errorf(
+			"%s and %s are both set; set only one",
+			liveEnvKoiosAPIKey, liveEnvKoiosAPIKeyFile,
+		)
+	}
+	if file != "" {
+		contents, err := secretfile.Read(file)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", liveEnvKoiosAPIKeyFile, err)
+		}
+		apiKey = contents
 	}
 	koios, err := NewKoiosClient(
 		network,

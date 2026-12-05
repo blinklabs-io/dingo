@@ -1377,9 +1377,8 @@ func TestValidateTxPlutusConwayMissingScriptWitnessFails(t *testing.T) {
 		},
 	)
 
-	err = ValidateTxPlutusConway(
+	err = validateConwayPlutusFixture(
 		tx,
-		0,
 		ls,
 		&conway.ConwayProtocolParameters{},
 	)
@@ -1440,9 +1439,8 @@ func TestValidateTxPlutusConwayMissingScriptWitnessWithoutRedeemerFails(
 				inputs: []lcommon.TransactionInput{spendInput},
 			}
 
-			err := ValidateTxPlutusConway(
+			err := validateConwayPlutusFixture(
 				tx,
-				0,
 				ls,
 				&conway.ConwayProtocolParameters{},
 			)
@@ -1525,9 +1523,8 @@ func TestValidateTxPlutusConwayWithdrawalRedeemerUsesStakeCredential(
 			},
 			withdrawals: withdrawals,
 		}
-		return ValidateTxPlutusConway(
+		return validateConwayPlutusFixture(
 			tx,
-			0,
 			newMockLedgerState(),
 			&conway.ConwayProtocolParameters{},
 		)
@@ -1626,9 +1623,8 @@ func TestValidateTxPlutusConwayNativeScriptWitnessWithoutRedeemerPasses(
 		},
 	)
 
-	require.NoError(t, ValidateTxPlutusConway(
+	require.NoError(t, validateConwayPlutusFixture(
 		tx,
-		0,
 		ls,
 		&conway.ConwayProtocolParameters{},
 	))
@@ -1684,9 +1680,8 @@ func TestValidateTxPlutusConwayMissingRedeemerForScriptRefFails(t *testing.T) {
 				inputs: []lcommon.TransactionInput{spendInput},
 			}
 
-			err := ValidateTxPlutusConway(
+			err := validateConwayPlutusFixture(
 				tx,
-				0,
 				ls,
 				&conway.ConwayProtocolParameters{},
 			)
@@ -1726,9 +1721,8 @@ func TestValidateTxPlutusConwayRegistrationCertificateMissingRedeemerFails(
 		},
 	}
 
-	err := ValidateTxPlutusConway(
+	err := validateConwayPlutusFixture(
 		tx,
-		0,
 		newMockLedgerState(),
 		&conway.ConwayProtocolParameters{},
 	)
@@ -1832,9 +1826,8 @@ func TestValidateTxPlutusConwayNonSpendMissingScriptWitnessFails(t *testing.T) {
 				witnesses: &mockWitnessSet{},
 			}
 
-			err := ValidateTxPlutusConway(
+			err := validateConwayPlutusFixture(
 				tt.tx,
-				0,
 				newMockLedgerState(),
 				&conway.ConwayProtocolParameters{},
 			)
@@ -1879,9 +1872,8 @@ func TestValidateTxPlutusConwayUnusedReferenceScriptWithoutRedeemerPasses(
 		},
 	)
 
-	require.NoError(t, ValidateTxPlutusConway(
+	require.NoError(t, validateConwayPlutusFixture(
 		tx,
-		0,
 		ls,
 		&conway.ConwayProtocolParameters{},
 	))
@@ -2820,13 +2812,20 @@ func TestValidateTxSize(t *testing.T) {
 	}
 }
 
-func TestValidateTxExUnits(t *testing.T) {
+func TestConwayExecutionUnitsLimit(t *testing.T) {
+	rules := retainProductionRules(
+		t,
+		conwayUtxoValidationRules,
+		conway.UtxoValidationRuleDescriptors(),
+		lcommon.UtxoValidationRuleExUnitsTooBig,
+	)
+	require.Len(t, rules, 1)
+	validate := rules[0].validationFunc
 	tests := []struct {
 		name      string
 		total     lcommon.ExUnits
 		max       lcommon.ExUnits
 		expectErr bool
-		errMsg    string
 	}{
 		{
 			name: "within both limits",
@@ -2863,7 +2862,6 @@ func TestValidateTxExUnits(t *testing.T) {
 				Steps:  2000,
 			},
 			expectErr: true,
-			errMsg:    "memory",
 		},
 		{
 			name: "steps exceeds limit",
@@ -2876,10 +2874,9 @@ func TestValidateTxExUnits(t *testing.T) {
 				Steps:  2000,
 			},
 			expectErr: true,
-			errMsg:    "steps",
 		},
 		{
-			name: "both exceed limits returns memory error first",
+			name: "both exceed limits",
 			total: lcommon.ExUnits{
 				Memory: 1001,
 				Steps:  2001,
@@ -2889,7 +2886,6 @@ func TestValidateTxExUnits(t *testing.T) {
 				Steps:  2000,
 			},
 			expectErr: true,
-			errMsg:    "memory",
 		},
 		{
 			name: "zero usage",
@@ -2906,14 +2902,17 @@ func TestValidateTxExUnits(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateTxExUnits(tc.total, tc.max)
+			tx := &conway.ConwayTransaction{TxIsValid: true}
+			tx.WitnessSet.WsRedeemers.Redeemers = map[lcommon.RedeemerKey]lcommon.RedeemerValue{
+				{Tag: lcommon.RedeemerTagSpend, Index: 0}: {ExUnits: tc.total},
+			}
+			pp := &conway.ConwayProtocolParameters{MaxTxExUnits: tc.max}
+			err := validate(tx, 0, newMockLedgerState(), pp)
 			if tc.expectErr {
-				require.Error(t, err)
-				assert.Contains(
-					t,
-					err.Error(),
-					tc.errMsg,
-				)
+				var limitErr alonzo.ExUnitsTooBigUtxoError
+				require.ErrorAs(t, err, &limitErr)
+				assert.Equal(t, tc.total, limitErr.TotalExUnits)
+				assert.Equal(t, tc.max, limitErr.MaxTxExUnits)
 			} else {
 				require.NoError(t, err)
 			}
@@ -4473,11 +4472,6 @@ func TestConwayPlutusRejectsNilPparams(t *testing.T) {
 	ls := newMockLedgerState()
 	var nilPparams *conway.ConwayProtocolParameters
 
-	assert.Equal(
-		t,
-		ErrIncompatibleProtocolParams,
-		ValidateTxPlutusConway(tx, 0, ls, nilPparams),
-	)
 	assert.ErrorIs(
 		t,
 		ValidateTxConway(tx, 0, ls, nilPparams),

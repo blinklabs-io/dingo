@@ -19,13 +19,51 @@ package mysql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	name := filepath.Base(os.Args[0])
+	if name == "mysqldump" || name == "mysqldump.exe" {
+		if err := writeFixtureMySQLDump(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func writeFixtureMySQLDump(args []string) error {
+	if record := os.Getenv("DINGO_MYSQL_FIXTURE_ARGS"); record != "" {
+		if err := os.WriteFile(record, []byte(strings.Join(args, "\n")), 0o600); err != nil {
+			return err
+		}
+	}
+	if len(args) == 0 || !strings.HasPrefix(args[len(args)-1], "--result-file=") {
+		return fmt.Errorf("missing result file in %v", args)
+	}
+	staged := strings.TrimPrefix(args[len(args)-1], "--result-file=")
+	if dst := os.Getenv("DINGO_MYSQL_FIXTURE_CONCURRENT_DEST"); dst != "" {
+		if err := os.WriteFile(staged, []byte("partial"), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, []byte("concurrent"), 0o600); err != nil {
+			return err
+		}
+		return errors.New("simulated mysqldump failure")
+	}
+	return os.WriteFile(staged, []byte("dump"), 0o600)
+}
 
 // TestConnArgsParsesDSN validates that a mysql DSN is correctly decomposed
 // into the --host/--port/--user CLI flags mysqldump/mysql expect and a
@@ -190,23 +228,19 @@ func TestConnArgsRejectsCustomNamedTLSConfig(t *testing.T) {
 // TestBackupMySQLFailureDoesNotTouchDestination mirrors sqlite's
 // TestBackupFailureDoesNotTouchDestination: a failed mysqldump must not
 // leave a partial or clobbered file at dstPath, even if something else
-// creates a file there concurrently. Uses the runMysqldump seam so this
-// needs no real mysql server.
+// creates a file there concurrently.
 func TestBackupMySQLFailureDoesNotTouchDestination(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "backup.sql")
-	original := runMysqldump
-	t.Cleanup(func() { runMysqldump = original })
-	runMysqldump = func(_ context.Context, _ []string, _ []string, staged string) error {
-		require.NoError(t, os.WriteFile(staged, []byte("partial"), 0o600))
-		require.NoError(t, os.WriteFile(dst, []byte("concurrent"), 0o600))
-		return errors.New("simulated mysqldump failure")
-	}
+	testutil.InstallTestExecutable(t, "mysqldump")
+	t.Setenv("DINGO_MYSQL_FIXTURE_CONCURRENT_DEST", dst)
 	err := backupMySQL(
 		context.Background(),
 		"alice@tcp(db.internal:3306)/mydb",
 		dst,
 	)
-	require.Error(t, err)
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.ErrorContains(t, err, "simulated mysqldump failure")
 	data, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, []byte("concurrent"), data)
@@ -218,45 +252,37 @@ func TestBackupMySQLFailureDoesNotTouchDestination(t *testing.T) {
 func TestBackupMySQLRejectsExistingDestination(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "backup.sql")
 	require.NoError(t, os.WriteFile(dst, []byte("existing"), 0o600))
-	called := false
-	original := runMysqldump
-	t.Cleanup(func() { runMysqldump = original })
-	runMysqldump = func(_ context.Context, _ []string, _ []string, staged string) error {
-		called = true
-		return os.WriteFile(staged, []byte("new"), 0o600)
-	}
+	testutil.InstallTestExecutable(t, "mysqldump")
+	record := filepath.Join(t.TempDir(), "args")
+	t.Setenv("DINGO_MYSQL_FIXTURE_ARGS", record)
 	err := backupMySQL(
 		context.Background(),
 		"alice@tcp(db.internal:3306)/mydb",
 		dst,
 	)
-	require.Error(t, err)
-	require.False(
-		t,
-		called,
-		"mysqldump must not run against an already-existing destination",
-	)
+	require.ErrorContains(t, err, "already exists")
+	require.NoFileExists(t, record)
 }
 
-// Not t.Parallel: this test replaces the process-wide mysqldump function.
 // Omitting CREATE DATABASE/USE lets restore target another database.
 func TestBackupMySQLDumpArguments(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "backup.sql")
-	var gotArgs []string
-	original := runMysqldump
-	t.Cleanup(func() { runMysqldump = original })
-	runMysqldump = func(_ context.Context, _ []string, args []string, staged string) error {
-		gotArgs = args
-		return os.WriteFile(staged, []byte("dump"), 0o600)
-	}
+	testutil.InstallTestExecutable(t, "mysqldump")
+	record := filepath.Join(t.TempDir(), "args")
+	t.Setenv("DINGO_MYSQL_FIXTURE_ARGS", record)
 	require.NoError(t, backupMySQL(
 		context.Background(),
 		"alice@tcp(db.internal:3306)/mydb",
 		dst,
 	))
+	recorded, err := os.ReadFile(record)
+	require.NoError(t, err)
+	gotArgs := strings.Split(string(recorded), "\n")
+	require.GreaterOrEqual(t, len(gotArgs), 2)
 	require.Contains(t, gotArgs, "--single-transaction")
 	require.NotContains(t, gotArgs, "--databases")
-	require.Equal(t, "mydb", gotArgs[len(gotArgs)-1])
+	require.Equal(t, "mydb", gotArgs[len(gotArgs)-2])
+	require.True(t, strings.HasPrefix(gotArgs[len(gotArgs)-1], "--result-file="))
 }
 
 // TestBackupMySQLRequiresConfiguredDatabase validates that BackupTo

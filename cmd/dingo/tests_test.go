@@ -22,7 +22,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/mithril"
 	"github.com/spf13/cobra"
@@ -249,42 +248,6 @@ func TestIsInformationalCommand(t *testing.T) {
 			)
 		})
 	}
-}
-
-// internal/config cannot import chainsync or mithril without pulling
-// node subsystems into the config package, so the accepted-value sets
-// it validates against (config.AcceptedChainsyncStrategies and
-// config.AcceptedMithrilBackends) are duplicated from those downstream
-// parsers. These parity tests live in cmd/dingo, which can import all
-// three. The canonical sets are not hand-maintained: they come from
-// the parser packages' exported accepted-value lists
-// (chainsync.AcceptedHeaderSyncStrategyNames, mithril.AcceptedBackends),
-// which the parsers themselves derive from, so a value added to a
-// parser fails these tests until config's duplicated list is updated.
-// The tests guard drift in both directions:
-//
-//   - forward: every value config accepts must be accepted by the real
-//     parser, so a config never passes Validate() only to fail at
-//     startup;
-//   - reverse: config's accepted set must match the parser's contract
-//     exactly, so a value added to the parser without updating config
-//     (which would spuriously reject a valid config) is caught too.
-
-// TestChainsyncStrategyWhitelistParity checks config.AcceptedChainsyncStrategies
-// against chainsync.ParseHeaderSyncStrategy.
-func TestChainsyncStrategyWhitelistParity(t *testing.T) {
-	t.Parallel()
-
-	assertWhitelistParity(
-		t,
-		"chainsync.strategy",
-		config.AcceptedChainsyncStrategies,
-		chainsync.AcceptedHeaderSyncStrategyNames(),
-		func(v string) error {
-			_, err := chainsync.ParseHeaderSyncStrategy(v)
-			return err
-		},
-	)
 }
 
 // TestMithrilBackendWhitelistParity checks config.AcceptedMithrilBackends

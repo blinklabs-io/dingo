@@ -2844,29 +2844,25 @@ func TestCalculateFullPotComposesWithMinPoolMargin(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.PoolRewards, len(snap.Pools))
 
-	for i := range result.PoolRewards {
-		pr := result.PoolRewards[i]
-		pool := snap.Pools[i] // Calculate sorts by pool ID; snapshot is already in that order
-		floored, err := LeaderRewardWithParameters(
-			pr.PoolReward, pool.Cost, pool.Margin,
-			pool.OwnerStake, pool.DelegatedStake, params,
-		)
-		require.NoError(t, err)
-		unfloored, err := LeaderReward(
-			pr.PoolReward, pool.Cost, pool.Margin,
-			pool.OwnerStake, pool.DelegatedStake,
-		)
-		require.NoError(t, err)
-		// The credited leader reward uses the floored (effective) margin.
+	// The two owners hold 100/600 and 50/400 of their pools. A leader gets
+	// cost plus the variable reward times margin + (1 - margin) * owner share.
+	// At the 20% floor that gives 1/3 and 3/10. At 10% it gives 1/4 and 17/80.
+	factors := []struct {
+		floorNumerator, floorDivisor           uint64
+		registeredNumerator, registeredDivisor uint64
+	}{
+		{1, 3, 1, 4},
+		{3, 10, 17, 80},
+	}
+	for i, pr := range result.PoolRewards {
+		pool := snap.Pools[i]
+		variable := pr.PoolReward - pool.Cost
+		factor := factors[i]
+		floored := pool.Cost + variable*factor.floorNumerator/factor.floorDivisor
+		unfloored := pool.Cost + variable*factor.registeredNumerator/factor.registeredDivisor
 		require.Equal(t, floored, pr.LeaderReward,
 			"pool %d scaled leader must use the CIP-23 effective margin", i)
-		// And the floor actually shifts the split (leader gets more than at 1/10).
-		require.Greater(
-			t,
-			floored,
-			unfloored,
-			"pool %d floor must raise the leader share above the registered margin",
-			i,
-		)
+		require.Greater(t, pr.LeaderReward, unfloored,
+			"pool %d floor must raise the leader share above the registered margin", i)
 	}
 }

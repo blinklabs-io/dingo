@@ -41,8 +41,11 @@ func TestChainsyncBlockZeroWaitsAtOrigin(t *testing.T) {
 			t.Cleanup(func() {
 				require.NoError(t, testLedgerState(t, f.o).Close())
 			})
-			f.o.chainsyncLocalTipBlock = func() (uint64, uint64) { return f.o.ledgerTip().BlockNumber, 400 }
-			f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) { return 1, nil }
+			baseLedger := f.o.chainLedger
+			setTestLocalTipBlock(f.o, func() (uint64, uint64) {
+				return baseLedger.Tip().BlockNumber, 400
+			})
+			testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) { return 1, nil }
 			var eligible atomic.Bool
 			f.o.config.ChainsyncApplyEligible = func(ouroboros.ConnectionId) bool { return eligible.Load() }
 			entered := make(chan struct{}, 1)

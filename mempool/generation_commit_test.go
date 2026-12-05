@@ -172,7 +172,7 @@ func TestRevalidationLogsOnlyCommittedDrops(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer
 	validator := &generationCommitRaceValidator{}
-	pool, err := NewMempool(MempoolConfig{
+	pool, err := NewFIFO(MempoolConfig{
 		Logger:          slog.New(slog.NewJSONHandler(&logs, nil)),
 		PromRegistry:    prometheus.NewRegistry(),
 		Validator:       validator,
@@ -211,7 +211,7 @@ func TestRevalidationLogsDecodeDropOnlyAfterCommit(t *testing.T) {
 	t.Parallel()
 	var logs bytes.Buffer
 	validator := &generationCommitRaceValidator{}
-	pool, err := NewMempool(MempoolConfig{
+	pool, err := NewFIFO(MempoolConfig{
 		Logger:          slog.New(slog.NewJSONHandler(&logs, nil)),
 		PromRegistry:    prometheus.NewRegistry(),
 		Validator:       validator,

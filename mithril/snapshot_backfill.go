@@ -185,13 +185,6 @@ type SnapshotConfig struct {
 	DataDir    string
 	Logger     *slog.Logger
 	OnProgress SyncProgressFunc
-
-	// firstWrite, when set, runs inside the transaction of the restore's
-	// first write, after its writes; an error aborts that transaction.
-	firstWrite func(*database.Txn) error
-	// afterProbes, when set, runs once the probes are done and before the
-	// first write.
-	afterProbes func()
 }
 
 func (cfg SnapshotConfig) emit(p SyncProgress) {
@@ -487,10 +480,6 @@ func RunSnapshotBackfill(
 		"first_immutable", start,
 		"target_immutable", target,
 	)
-	if cfg.afterProbes != nil {
-		cfg.afterProbes()
-	}
-
 	// Everything above is read-only. The first write records, in one
 	// transaction, the artifact to resume against, that the restore is the
 	// node's own, and that a sync is in progress, so no interruption leaves
@@ -520,9 +509,6 @@ func RunSnapshotBackfill(
 				"sync_status", syncStatusInProgress, txn,
 			); err != nil {
 				return fmt.Errorf("marking sync in-progress: %w", err)
-			}
-			if cfg.firstWrite != nil {
-				return cfg.firstWrite(txn)
 			}
 			return nil
 		}); err != nil {

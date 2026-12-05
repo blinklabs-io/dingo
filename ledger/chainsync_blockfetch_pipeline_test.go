@@ -51,7 +51,9 @@ func buildDeepCatchupChain(
 	headerCount int,
 ) (*chain.Chain, []lcommon.Blake2b256) {
 	t.Helper()
-	testChain := &chain.Chain{}
+	manager, err := chain.NewManager(t.Context(), nil, nil)
+	require.NoError(t, err)
+	testChain := manager.PrimaryChain()
 	prevHash := lcommon.NewBlake2b256(nil)
 	hashes := make([]lcommon.Blake2b256, 0, headerCount)
 	for i := range headerCount {
@@ -810,7 +812,7 @@ func buildPartiallyAppliedCatchupChain(
 	firstSlot, lastSlot int,
 ) (*chain.Chain, map[int]lcommon.Blake2b256) {
 	t.Helper()
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	hashes := make(map[int]lcommon.Blake2b256, lastSlot)
 	prevHash := lcommon.NewBlake2b256(nil)
 	for i := 1; i <= lastSlot; i++ {

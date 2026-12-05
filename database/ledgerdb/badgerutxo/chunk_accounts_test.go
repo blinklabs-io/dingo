@@ -16,7 +16,6 @@ package badgerutxo_test
 
 import (
 	"encoding/binary"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -102,22 +101,11 @@ func TestAccountChunksStoppedBetweenTransactionsAreUndoneByTheMark(t *testing.T)
 		Accounts: manyAccounts(mid.Slot, 30, 7),
 	})
 	require.NoError(t, err)
-	var chunks int
-	stop := errors.New("stopped between chunks")
-	s.SetAfterChunkForTest(func(done int) error {
-		chunks = done
-		if done == 3 {
-			return stop
-		}
-		return nil
-	})
-	_, err = s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
+	require.NoError(t, s.Close())
+	crashChunkBatch(t, dir, rollbackMemtable, 3, &tip, badgerutxo.LedgerBatch{
 		Accounts:      manyAccounts(tip.Slot, 400, 9),
 		RewardRecords: manyRewardRecords(tip.Slot, 100),
 	})
-	require.ErrorIs(t, err, stop)
-	require.Equal(t, 3, chunks)
-	require.NoError(t, s.Close())
 
 	s = open(t, dir)
 	defer s.Close()
@@ -126,7 +114,7 @@ func TestAccountChunksStoppedBetweenTransactionsAreUndoneByTheMark(t *testing.T)
 	require.NoError(t, err)
 	require.True(t, failed)
 	require.Equal(t, tip.Slot, slot)
-	require.Greater(t, countAccounts(t, s), 30, "chunks landed")
+	require.Equal(t, 3*rollbackRowsPerTransaction, countAccounts(t, s), "three account chunks landed")
 
 	_, err = s.Rollback(mid)
 	require.NoError(t, err)
