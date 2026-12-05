@@ -736,6 +736,15 @@ func TestNodeAdapterDRepUpdatesDelegatorsAndMetadata(t *testing.T) {
 	assert.Equal(t, "HASH_MISMATCH", info.Error.Code)
 	assert.Nil(t, info.Bytes)
 	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, "https://example.com/drep.json",
+		models.OffchainMetadataStatusFailed, models.OffchainFetchErrBadContentTypePrefix+"text/html; charset=utf-8", nil)
+	info, err = fx.adapter.DRepMetadata(ctx, credential)
+	require.NoError(t, err)
+	require.NotNil(t, info.Error)
+	assert.Equal(t, "HTTP_RESPONSE_ERROR", info.Error.Code)
+	assert.Equal(t,
+		`Error Offchain Voting Anchor: HTTP Response error from https://example.com/drep.json: expected JSON, but got : "text/html; charset=utf-8"`,
+		info.Error.Message)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, "https://example.com/drep.json",
 		models.OffchainMetadataStatusFetched, "", []byte(`{"a":1}`))
 	info, err = fx.adapter.DRepMetadata(ctx, credential)
 	require.NoError(t, err)

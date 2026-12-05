@@ -2064,8 +2064,23 @@ func offchainFetchError(
 				url,
 			),
 		}
-	case doc.LastHTTPStatus > 0 &&
-		(doc.LastHTTPStatus < 200 || doc.LastHTTPStatus >= 300):
+	case strings.HasPrefix(
+		doc.LastError, models.OffchainFetchErrBadContentTypePrefix,
+	):
+		return &OffchainFetchErrorInfo{
+			Code: "HTTP_RESPONSE_ERROR",
+			Message: fmt.Sprintf(
+				"Error Offchain %s: HTTP Response error from %s: "+
+					"expected JSON, but got : %q",
+				sourceLabel,
+				url,
+				strings.TrimPrefix(
+					doc.LastError,
+					models.OffchainFetchErrBadContentTypePrefix,
+				),
+			),
+		}
+	case doc.LastHTTPStatus > 0 && doc.LastHTTPStatus != http.StatusOK:
 		statusText := http.StatusText(int(doc.LastHTTPStatus))
 		return &OffchainFetchErrorInfo{
 			Code: "HTTP_RESPONSE_ERROR",
@@ -2950,17 +2965,15 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockfrostRewardTypes is the allow-list of reward_account_output.reward_type
-// values (ledger/rewards.RewardType: RewardTypeLeader "leader", RewardTypeMember
-// "member") that dingo produces today, plus "pool_deposit_refund", which
-// dingo does not yet produce but the Blockfrost account_reward_content "type"
-// enum already defines. It is a package-level var, built once rather than
-// per-request.
+// blockfrostRewardTypes is the allow-list of reward types dingo produces:
+// reward_account_output.reward_type values (ledger/rewards.RewardType:
+// RewardTypeLeader "leader", RewardTypeMember "member") and the
+// "pool_deposit_refund" Blockfrost names db-sync's "refund"
+// (models.RewardTypePoolDepositRefund) rows. It is a package-level var,
+// built once rather than per-request.
 //
-// Membership, not translation, is the point: every recognized value already
-// matches its lowercased form verbatim, so this is not a mapping table. Its
-// job is to catch the day dingo starts producing a reward_type outside this
-// closed set — which would silently make the Blockfrost response
+// Its job is to catch the day dingo starts producing a reward_type outside
+// this closed set — which would silently make the Blockfrost response
 // schema-invalid otherwise. AccountRewardHistory logs a warning when a row's
 // type is not in this set and still passes the lowercased value through
 // rather than dropping the row.
@@ -3041,11 +3054,17 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 		// cannot underflow: row.Epoch is a uint64 and this is addition, so a
 		// stored epoch of 0 (or any value) yields a valid earned epoch.
 		earnedEpoch := row.Epoch + 1
+		rewardType := strings.ToLower(row.RewardType)
+		// db-sync records a pool deposit refund as earned and spendable in
+		// the retirement epoch, which is the refund row's Epoch.
+		if row.RewardType == models.RewardTypePoolDepositRefund {
+			earnedEpoch = row.Epoch
+			rewardType = "pool_deposit_refund"
+		}
 		epoch, err := uint64ToInt32(earnedEpoch, "reward epoch")
 		if err != nil {
 			return nil, 0, err
 		}
-		rewardType := strings.ToLower(row.RewardType)
 		if _, ok := blockfrostRewardTypes[rewardType]; !ok {
 			slog.Warn(
 				"account reward history: reward_type outside the Blockfrost account_reward_content enum",

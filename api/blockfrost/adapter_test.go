@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -1806,6 +1807,97 @@ func TestAccountRewardHistoryExcludesNonSpendableReward(t *testing.T) {
 	require.Equal(t, 1, total)
 	require.Len(t, rows, 1)
 	require.Equal(t, "1000000", rows[0].Amount)
+}
+
+// POOLREAP credits a retired pool's deposit to its reward account without a
+// reward calculation row. db-sync records it as a "refund" reward earned in
+// the retirement epoch, which Blockfrost lists as pool_deposit_refund; other
+// post-snapshot credits, such as governance deposit refunds, it does not list.
+// Rows earned in one epoch follow db-sync's rewardtype enum order (leader,
+// member, refund) in both directions, as Blockfrost's "r.type ASC" does.
+func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
+	t.Parallel()
+
+	adapter, _, db := newDBBackedAdapter(t)
+	meta := db.Metadata()
+	stakingKey := bytes.Repeat([]byte{0x09}, 28)
+	rewardPool := bytes.Repeat([]byte{0xfd}, 28)
+	retiredPool := bytes.Repeat([]byte{0xfc}, 28)
+	// Below retiredPool and rewardPool, so a pool-ordered tie-break would
+	// misplace every row earned in the refund's epoch.
+	otherPool := bytes.Repeat([]byte{0xfa}, 28)
+	require.NoError(
+		t,
+		db.CreateAccount(context.Background(), nil, &models.Account{
+			CredentialTag: 0,
+			StakingKey:    stakingKey,
+			Active:        true,
+		}),
+	)
+	for epoch := range uint64(6) {
+		require.NoError(t, meta.SetEpoch(
+			epoch*100, epoch, nil, nil, nil, nil, 6, 1000, 100, nil,
+		))
+	}
+	require.NoError(t, meta.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{
+			{
+				Epoch: 1, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "member", Amount: 10, Spendable: true,
+			},
+			{
+				Epoch: 2, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "leader", Amount: 20, Spendable: true,
+			},
+			{
+				Epoch: 2, StakingKey: stakingKey, PoolKeyHash: otherPool,
+				RewardType: "member", Amount: 21, Spendable: true,
+			},
+			{
+				Epoch: 3, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "leader", Amount: 30, Spendable: true,
+			},
+		}, nil,
+	))
+	// The retired pool's deposit, refunded at the first slot of epoch 3.
+	require.NoError(t, meta.AddPostSnapshotAccountRewardByCredential(
+		0, stakingKey, 500, 300, retiredPool, nil,
+	))
+	require.NoError(t, meta.AddPostSnapshotAccountRewardByCredential(
+		0, stakingKey, 700, 400, bytes.Repeat([]byte{0xfb}, 32), nil,
+	))
+
+	address := newRewardHistoryStakeAddress(t, stakingKey)
+	history := func(order string, count, page int) []string {
+		rows, total, err := adapter.AccountRewardHistory(
+			context.Background(), address,
+			PaginationParams{Count: count, Page: page, Order: order},
+		)
+		require.NoError(t, err)
+		require.Equal(t, 5, total)
+		ret := make([]string, 0, len(rows))
+		for _, row := range rows {
+			ret = append(ret, fmt.Sprintf(
+				"%d %s %s %s", row.Epoch, row.Type, row.Amount, row.PoolID,
+			))
+		}
+		return ret
+	}
+	poolID := func(hash []byte) string {
+		return lcommon.PoolId(lcommon.NewBlake2b224(hash)).String()
+	}
+	member := "2 member 10 " + poolID(rewardPool)
+	sameLeader := "3 leader 20 " + poolID(rewardPool)
+	sameMember := "3 member 21 " + poolID(otherPool)
+	refund := "3 pool_deposit_refund 500 " + poolID(retiredPool)
+	leader := "4 leader 30 " + poolID(rewardPool)
+	require.Equal(t, []string{
+		member, sameLeader, sameMember, refund, leader,
+	}, history("asc", 100, 1))
+	require.Equal(t, []string{
+		leader, sameLeader, sameMember, refund, member,
+	}, history("desc", 100, 1))
+	require.Equal(t, []string{sameMember, refund}, history("asc", 2, 2))
 }
 
 func TestAccountRewardHistoryExcludesGuardedReward(t *testing.T) {

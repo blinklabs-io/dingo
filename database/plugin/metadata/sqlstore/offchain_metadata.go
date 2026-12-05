@@ -327,7 +327,6 @@ func (s *Store) GetOffchainMetadataFetchBatch(
 		return nil, err
 	}
 	q := s.operationalQueries(db)
-	claimUntil := now.Add(offchainFetchClaimLease)
 	ret := make([]models.OffchainMetadata, 0, limit)
 	for len(ret) < limit {
 		rows, err := q.GetOffchainMetadataFetchCandidates(
@@ -351,6 +350,16 @@ func (s *Store) GetOffchainMetadataFetchBatch(
 			// normalize the claim token before writing and retaining it so the
 			// ownership predicate compares the exact persisted value.
 			claimedAt := time.Now().UTC().Truncate(time.Microsecond)
+			// The lease runs from the claim, not from the caller's due
+			// cutoff: a fetcher draining a backlog for longer than the lease
+			// would otherwise claim rows with an already-expired lease. It
+			// never ends before the cutoff, so a claimed row stays out of
+			// every later batch requested with the same cutoff.
+			claimUntil := now
+			if claimedAt.After(claimUntil) {
+				claimUntil = claimedAt
+			}
+			claimUntil = claimUntil.Add(offchainFetchClaimLease)
 			affected, err := q.ClaimOffchainMetadataFetch(
 				ctx,
 				sqlitequery.ClaimOffchainMetadataFetchParams{
