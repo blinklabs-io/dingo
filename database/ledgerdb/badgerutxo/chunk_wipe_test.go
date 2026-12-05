@@ -16,7 +16,6 @@ package badgerutxo_test
 
 import (
 	"encoding/binary"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -111,7 +110,8 @@ func TestRewardEpochWipeBeyondOneTransactionCommits(t *testing.T) {
 // follow it.
 func TestRewardEpochWipeStoppedBetweenTransactionsIsFinishedByTheReplay(t *testing.T) {
 	t.Parallel()
-	s := smallTxnStore(t)
+	dir := t.TempDir()
+	s := openFamilyStore(t, dir)
 	bootstrap(t, s, point(1, 0x01))
 	slot := seedRewardEpoch(t, s, 5, wipeOutputs, 2)
 	puts := rewardRef(5, 0x77, "leader")
@@ -120,26 +120,20 @@ func TestRewardEpochWipeStoppedBetweenTransactionsIsFinishedByTheReplay(t *testi
 			Rows: append([]badgerutxo.RowPut{wipeRow(5)}, rewardPuts(slot, puts)...),
 		}
 	}
-	stop := errors.New("stopped between transactions")
+	require.NoError(t, s.Close())
 	// The first transaction holds only the batch's rollback, so the stop
 	// comes after the second, the first that deletes rows.
-	s.SetAfterChunkForTest(func(done int) error {
-		if done >= 2 {
-			return stop
-		}
-		return nil
-	})
 	tip := point(slot, byte(slot))
-	_, err := s.ApplyLedgerBatch(&tip, batch())
-	require.ErrorIs(t, err, stop)
+	crashChunkBatch(t, dir, familyMemtable, 2, &tip, batch())
+	s = openFamilyStore(t, dir)
+	defer s.Close()
 	partial, partialIndex := countRewardRows(t, s, 5)
 	require.Positive(t, partial)
 	require.Less(t, partial, wipeOutputs, "part of the wipe committed")
 	require.Equal(t, partial, partialIndex)
 
-	s.SetAfterChunkForTest(nil)
 	require.NoError(t, s.ClearFailed())
-	_, err = s.ApplyLedgerBatch(&tip, batch())
+	_, err := s.ApplyLedgerBatch(&tip, batch())
 	require.NoError(t, err)
 	primary, index := countRewardRows(t, s, 5)
 	require.Equal(t, 1, primary, "only the batch's own put is left")

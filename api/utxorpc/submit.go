@@ -356,11 +356,14 @@ func (s *submitServiceServer) EvalTx(
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
-	// A redeemer failure does not hide the redeemers that did evaluate.
+	// A redeemer failure does not hide the redeemers that did evaluate, nor
+	// the fee and total units cardano-node reports beside the errors.
 	type redeemerError = *eras.RedeemerEvaluationError
 	redeemerFailure, isRedeemerFailure := errors.AsType[redeemerError](err)
 	if isRedeemerFailure {
 		redeemerExUnits = redeemerFailure.Evaluated
+		fee = redeemerFailure.Fee
+		totalExUnits = redeemerFailure.ExUnits
 	}
 	// Populate response
 	redeemerData := redeemerDataByKey(tx)
@@ -409,16 +412,15 @@ func (s *submitServiceServer) EvalTx(
 		tmpRedeemers = append(tmpRedeemers, r)
 	}
 	var txEval *cardano.TxEval
-	if isRedeemerFailure {
+	switch {
+	case isRedeemerFailure:
 		evalErrors, evalErr := s.redeemerEvalErrors(redeemerFailure)
 		if evalErr != nil {
 			return nil, evalErr
 		}
-		txEval = &cardano.TxEval{
-			Errors:    evalErrors,
-			Redeemers: tmpRedeemers,
-		}
-	} else if err != nil {
+		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
+		txEval.Errors = evalErrors
+	case err != nil:
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
 				{
@@ -426,31 +428,8 @@ func (s *submitServiceServer) EvalTx(
 				},
 			},
 		}
-	} else {
-		var feeBigInt *cardano.BigInt
-		if fee <= math.MaxInt64 {
-			feeBigInt = &cardano.BigInt{
-				BigInt: &cardano.BigInt_Int{
-					Int: int64(fee),
-				},
-			}
-		} else {
-			buf := make([]byte, 8)
-			binary.BigEndian.PutUint64(buf, fee)
-			feeBigInt = &cardano.BigInt{
-				BigInt: &cardano.BigInt_BigUInt{
-					BigUInt: buf,
-				},
-			}
-		}
-		txEval = &cardano.TxEval{
-			Fee: feeBigInt,
-			ExUnits: &cardano.ExUnits{
-				Steps:  uint64(totalExUnits.Steps),  // nolint:gosec
-				Memory: uint64(totalExUnits.Memory), // nolint:gosec
-			},
-			Redeemers: tmpRedeemers,
-		}
+	default:
+		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
 	}
 	resp.Report = &submit.AnyChainEval{
 		Chain: &submit.AnyChainEval_Cardano{
@@ -458,6 +437,39 @@ func (s *submitServiceServer) EvalTx(
 		},
 	}
 	return connect.NewResponse(resp), nil
+}
+
+// evaluatedTxEval is the report of an evaluation that reached every
+// redeemer, with its minimum fee and the succeeded redeemers' total units.
+func evaluatedTxEval(
+	fee uint64,
+	totalExUnits lcommon.ExUnits,
+	redeemers []*cardano.Redeemer,
+) *cardano.TxEval {
+	var feeBigInt *cardano.BigInt
+	if fee <= math.MaxInt64 {
+		feeBigInt = &cardano.BigInt{
+			BigInt: &cardano.BigInt_Int{
+				Int: int64(fee),
+			},
+		}
+	} else {
+		buf := make([]byte, 8)
+		binary.BigEndian.PutUint64(buf, fee)
+		feeBigInt = &cardano.BigInt{
+			BigInt: &cardano.BigInt_BigUInt{
+				BigUInt: buf,
+			},
+		}
+	}
+	return &cardano.TxEval{
+		Fee: feeBigInt,
+		ExUnits: &cardano.ExUnits{
+			Steps:  uint64(totalExUnits.Steps),  // nolint:gosec
+			Memory: uint64(totalExUnits.Memory), // nolint:gosec
+		},
+		Redeemers: redeemers,
+	}
 }
 
 // redeemerEvalErrors lists one EvalError per failed redeemer. The v1alpha

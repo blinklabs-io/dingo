@@ -108,8 +108,8 @@ func (cs *ChainSelector) judgementBecomesCaughtUp() bool {
 	}
 	cs.judgement = caughtUpJudgement{
 		caughtUp:     true,
-		minStayUntil: cs.now().Add(cs.maxCaughtUpAge()),
-		bonus:        cs.drawBonus(),
+		minStayUntil: time.Now().Add(cs.maxCaughtUpAge()),
+		bonus:        randomCaughtUpBonus(),
 	}
 	cs.config.Logger.Info(
 		"caught up",
@@ -125,7 +125,7 @@ func (cs *ChainSelector) judgementBecomesCaughtUp() bool {
 // that is already past the age limit, is too old at once without the bonus.
 func (cs *ChainSelector) judgementStaysCaughtUp() bool {
 	cs.mutex.RLock()
-	now := cs.now()
+	now := time.Now()
 	tip, known := cs.appliedLocalTipLocked()
 	state := cs.judgement
 	cs.mutex.RUnlock()

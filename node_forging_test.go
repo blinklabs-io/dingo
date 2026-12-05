@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"log/slog"
 	"os"
@@ -41,7 +40,9 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -129,12 +130,18 @@ const (
 	sigmaDenomSummaryTotal = uint64(5_000_000)
 )
 
-// newSigmaDenominatorLedger builds a real LedgerState over a real database,
-// so the assertions below run against the production forging adapter rather
-// than a reimplementation of it.
+// newSigmaDenominatorLedger builds a real LedgerState over a real database.
 func newSigmaDenominatorLedger(
 	t *testing.T,
 ) (*ledger.LedgerState, *database.Database) {
+	t.Helper()
+	config := sigmaDenominatorLedgerConfig(t)
+	ledgerState, err := ledger.NewLedgerState(config)
+	require.NoError(t, err)
+	return ledgerState, config.Database
+}
+
+func sigmaDenominatorLedgerConfig(t *testing.T) ledger.LedgerStateConfig {
 	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
@@ -142,14 +149,12 @@ func newSigmaDenominatorLedger(
 	t.Cleanup(func() { dbtest.CloseDatabase(db) })
 	chainManager, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
-	ledgerState, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
+	return ledger.LedgerStateConfig{
 		Database:     db,
 		UtxoSet:      livesettest.OpenLedgerDB(t, db),
 		ChainManager: chainManager,
 		Logger:       logger,
-	})
-	require.NoError(t, err)
-	return ledgerState, db
+	}
 }
 
 func sigmaDenomPoolKeyHash(fill byte) []byte {
@@ -261,25 +266,10 @@ func TestStakeDistributionAdapterResolvesDenominatorThroughVerifyAccessor(
 		"the numerator must remain the pool's mark-snapshot stake")
 }
 
-// TestStakeDistributionAdapterSigmaPairSurvivesRecapture checks that each
-// adapter read yields a self-consistent sigma across a snapshot re-capture.
-//
-// Scope, stated plainly: this drives a re-capture between two SEPARATE
-// adapter calls, not between the two halves of a single call. It therefore
-// does NOT by itself prove the atomicity property -- a write
-// landing inside one call is not reachable from outside the adapter without
-// a seam that does not exist. What it does prove is that both halves of a
-// given read move together to the new generation rather than one of them
-// lagging, and it would catch a fix that made only one half transactional.
-//
-// The atomicity property itself is pinned two ways instead:
-// TestStakeDistributionProviderForbidsTornSigmaRead below makes the split
-// read unexpressible in the provider interface, and
-// TestComputeScheduleReadsSigmaPairInOneProviderCall in ledger/leader
-// asserts the real schedule computation performs exactly one paired read.
-//
-// The two generations are chosen with DIFFERENT absolute values but the SAME
-// sigma, so a torn pair is detectable as a sigma matching neither.
+// TestStakeDistributionAdapterSigmaPairSurvivesRecapture checks that two
+// successive views each read a complete generation of the stake snapshot.
+// TestStakeDistributionAdapterKeepsSigmaConsistentAcrossRecapture covers a
+// recapture during a single view.
 func TestStakeDistributionAdapterSigmaPairSurvivesRecapture(t *testing.T) {
 	t.Parallel()
 
@@ -351,136 +341,93 @@ func TestStakeDistributionAdapterSigmaPairSurvivesRecapture(t *testing.T) {
 		"the second read must observe the re-captured summary")
 }
 
-func replaceSigmaSnapshotAtomically(
-	t *testing.T,
-	ledgerState *ledger.LedgerState,
-	poolKeyHash []byte,
-	poolStake, totalStake uint64,
-	capturedSlot uint64,
-) {
-	t.Helper()
-	txn := ledgerState.LedgerDB().Begin(context.Background(), true)
-	defer func() { require.NoError(t, txn.Rollback()) }()
-
-	require.NoError(t, ledgerState.LedgerDB().SavePoolStakeSnapshots(
-		[]*models.PoolStakeSnapshot{{
-			Epoch:          sigmaDenomEpoch,
-			SnapshotType:   models.PoolStakeSnapshotTypeMark,
-			PoolKeyHash:    poolKeyHash,
-			TotalStake:     dbtypes.Uint64(poolStake),
-			DelegatorCount: 1,
-			CapturedSlot:   capturedSlot,
-		}},
-		txn,
-	))
-	require.NoError(t, ledgerState.LedgerDB().SaveEpochSummary(
-		&models.EpochSummary{
-			Epoch:            sigmaDenomEpoch,
-			TotalActiveStake: dbtypes.Uint64(totalStake),
-			TotalPoolCount:   2,
-			TotalDelegators:  2,
-			BoundarySlot:     capturedSlot,
-			SnapshotReady:    true,
-		},
-		txn,
-	))
-	require.NoError(t, txn.Commit())
+type sigmaRecaptureSet struct {
+	*utxoset.Set
+	afterStakeRead func() error
 }
 
-// TestStakeDistributionAdapterKeepsSigmaConsistentAcrossRecapture proves the
-// reader's transaction is the consistency boundary for the sigma pair.
-//
-// The hook releases an atomic recapture after the numerator query has fixed the
-// read transaction's snapshot but before the denominator query. A reader that
-// opens one transaction per half can combine generation one and generation two;
-// the paired accessor must return generation one in full.
+func (s *sigmaRecaptureSet) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
+	view, release, err := s.Set.SnapshotUtxoSet()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &sigmaRecaptureSet{
+		Set:            view.(*utxoset.Set),
+		afterStakeRead: s.afterStakeRead,
+	}, release, nil
+}
+
+func (s *sigmaRecaptureSet) PoolStakeSnapshots(
+	epoch uint64,
+	snapshotType string,
+	limit int,
+) ([]*models.PoolStakeSnapshot, error) {
+	rows, err := s.Set.PoolStakeSnapshots(epoch, snapshotType, limit)
+	if err != nil || s.afterStakeRead == nil ||
+		epoch != sigmaDenomEpoch || snapshotType != models.PoolStakeSnapshotTypeMark {
+		return rows, err
+	}
+	return rows, s.afterStakeRead()
+}
+
+// TestStakeDistributionAdapterKeepsSigmaConsistentAcrossRecapture commits a
+// new generation between the numerator and denominator queries. The first
+// call must read both values from its pinned generation.
 func TestStakeDistributionAdapterKeepsSigmaConsistentAcrossRecapture(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	ledgerState, _ := newSigmaDenominatorLedger(t)
+	config := sigmaDenominatorLedgerConfig(t)
+	store := &sigmaRecaptureSet{Set: config.UtxoSet.(*utxoset.Set)}
+	config.UtxoSet = store
+	ledgerState, err := ledger.NewLedgerState(config)
+	require.NoError(t, err)
 	poolA := sigmaDenomPoolKeyHash(0x41)
 	poolB := sigmaDenomPoolKeyHash(0x42)
-	replaceSigmaSnapshotAtomically(
-		t, ledgerState, poolA,
-		sigmaDenomPoolAStake, sigmaDenomSummaryTotal, 1,
-	)
-	require.NoError(t, ledgerState.LedgerDB().SavePoolStakeSnapshots(
-		[]*models.PoolStakeSnapshot{{
-			Epoch:          sigmaDenomEpoch,
-			SnapshotType:   models.PoolStakeSnapshotTypeMark,
-			PoolKeyHash:    poolB,
-			TotalStake:     dbtypes.Uint64(sigmaDenomPoolBStake),
-			DelegatorCount: 1,
-			CapturedSlot:   1,
-		}},
-		nil,
-	))
+	seedSigmaDenominatorSnapshot(t, ledgerState, poolA, poolB)
 
-	readStarted := make(chan struct{})
-	releaseRead := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseRead) }) }
-	defer release()
-	result := make(chan struct {
-		poolStake  uint64
-		totalStake uint64
-		err        error
-	}, 1)
-	adapter := &stakeDistributionAdapter{
-		ledgerState: ledgerState,
-		afterPoolStakeReadFn: func() {
-			close(readStarted)
-			<-releaseRead
-		},
-	}
-	go func() {
-		poolStake, totalStake, err := adapter.GetPoolAndTotalActiveStake(
-			sigmaDenomEpoch,
-			poolA,
-		)
-		result <- struct {
-			poolStake  uint64
-			totalStake uint64
-			err        error
-		}{poolStake, totalStake, err}
-	}()
+	// The first snapshot read has returned its old rows from Badger.
+	// The ledger still holds its apply read lock, so publish both
+	// replacement rows atomically through the live set underneath it.
+	store.afterStakeRead = sync.OnceValue(func() error {
+		return store.Set.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+			Snapshots: []ledger.SnapshotChange{{
+				Kind: ledger.SnapshotSave,
+				Snapshot: &models.PoolStakeSnapshot{
+					Epoch:          sigmaDenomEpoch,
+					SnapshotType:   models.PoolStakeSnapshotTypeMark,
+					PoolKeyHash:    poolA,
+					TotalStake:     dbtypes.Uint64(sigmaDenomPoolAStake * 2),
+					DelegatorCount: 1,
+					CapturedSlot:   2,
+				},
+			}},
+			Summaries: []models.EpochSummary{{
+				Epoch:            sigmaDenomEpoch,
+				TotalActiveStake: dbtypes.Uint64(sigmaDenomSummaryTotal * 2),
+				TotalPoolCount:   2,
+				TotalDelegators:  2,
+				BoundarySlot:     2,
+				SnapshotReady:    true,
+			}},
+		})
+	})
 
-	select {
-	case <-readStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("sigma reader did not reach the coordinated recapture point")
-	}
-	// Generation two changes both halves while the reader is paused between
-	// its two reads. The write is one transaction, matching the
-	// snapshot publication path in ledger/snapshot/rotation.go.
-	replaceSigmaSnapshotAtomically(
-		t, ledgerState, poolA,
-		sigmaDenomPoolAStake*2, sigmaDenomSummaryTotal*2, 2,
-	)
-	release()
-
-	var got struct {
-		poolStake  uint64
-		totalStake uint64
-		err        error
-	}
-	select {
-	case got = <-result:
-	case <-time.After(5 * time.Second):
-		t.Fatal("sigma reader did not finish after recapture")
-	}
-	require.NoError(t, got.err)
-	require.Equal(t, sigmaDenomPoolAStake, got.poolStake,
+	adapter := &stakeDistributionAdapter{ledgerState: ledgerState}
+	pool, total, err := adapter.GetPoolAndTotalActiveStake(sigmaDenomEpoch, poolA)
+	require.NoError(t, err)
+	require.Equal(t, sigmaDenomPoolAStake, pool,
 		"the numerator must remain from the reader's snapshot generation")
-	require.Equal(t, sigmaDenomSummaryTotal, got.totalStake,
-		"the denominator must not come from the recaptured generation")
-	require.Equal(t,
-		got.poolStake*sigmaDenomSummaryTotal,
-		got.totalStake*sigmaDenomPoolAStake,
-		"a sigma read must use one committed snapshot generation",
-	)
+	require.Equal(t, sigmaDenomSummaryTotal, total,
+		"the denominator must come from the same snapshot")
+	require.Equal(t, pool*sigmaDenomSummaryTotal, total*sigmaDenomPoolAStake,
+		"a sigma read must use one committed snapshot generation")
+
+	pool, total, err = adapter.GetPoolAndTotalActiveStake(sigmaDenomEpoch, poolA)
+	require.NoError(t, err)
+	require.Equal(t, sigmaDenomPoolAStake*2, pool)
+	require.Equal(t, sigmaDenomSummaryTotal*2, total)
 }
 
 // opCertFixtureWithCounter writes an operational certificate carrying
@@ -900,7 +847,7 @@ func newTestNodeForBP(
 		shelleyOperationalCertificate: opcert,
 		cardanoNodeConfig:             cardanoCfg,
 	}
-	return &Node{config: cfg}
+	return &Node{config: cfg, ctx: t.Context()}
 }
 
 func TestValidateBlockProducerStartup_HappyPath(t *testing.T) {

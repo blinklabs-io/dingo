@@ -29,10 +29,9 @@ type allowAllGuard struct{}
 
 func (allowAllGuard) CheckStatement(string) error { return nil }
 
-// A traced or guarded connection hides the driver's restore interface, so
-// the template seed cannot restore into it. Such an in-memory store must
-// still open and reach the migrated schema by running every migration
-// itself, which the upgrade check reports as starting from version 0.
+// A fresh in-memory store opened with tracing or a statement guard must
+// reach the migrated schema. The upgrade check reports starting from zero
+// before the store runs its own migrations.
 func TestWrappedInMemoryStoreMigratesItself(t *testing.T) {
 	t.Parallel()
 	registry, err := migrations.SQLiteRegistry()

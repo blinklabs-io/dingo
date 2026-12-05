@@ -29,15 +29,6 @@ import (
 	"modernc.org/sqlite"
 )
 
-// Running every schema migration dominates the cost of an in-memory test
-// store, especially under the race detector. The schema is migrated once per
-// storage mode per test binary and each in-memory store starts from a restore
-// of it. Tests that exercise the migrations themselves open file-backed
-// stores or their own databases, which this hook does not touch.
-func init() {
-	BeforeOpenMemoryDB = seedMigratedMemory
-}
-
 type migratedMemoryTemplate struct {
 	once sync.Once
 	// db is deliberately never closed: closing the last connection to a
@@ -95,8 +86,7 @@ func buildMigratedMemoryTemplate(
 
 // restoreInto copies the database named src into db. A backup restore goes
 // through SQLite's page cache, so every connection of a shared-cache db sees
-// the copy. It returns errNoRestore when db's driver connection cannot
-// restore.
+// the copy.
 func restoreInto(db *sql.DB, src string) error {
 	conn, err := db.Conn(context.Background())
 	if err != nil {
@@ -107,7 +97,7 @@ func restoreInto(db *sql.DB, src string) error {
 			NewRestore(string) (*sqlite.Backup, error)
 		})
 		if !ok {
-			return errNoRestore
+			return errors.New("sqlite driver connection cannot restore")
 		}
 		backup, err := r.NewRestore(src)
 		if err != nil {
@@ -119,8 +109,8 @@ func restoreInto(db *sql.DB, src string) error {
 	return errors.Join(rawErr, conn.Close())
 }
 
-var errNoRestore = errors.New("sqlite driver connection cannot restore")
-
+// seedMigratedMemory copies a schema migrated once per storage mode into
+// a fixture's writer before starting the store.
 func seedMigratedMemory(db *sql.DB, storageMode string) error {
 	value, _ := migratedMemoryTemplates.LoadOrStore(
 		storageMode, &migratedMemoryTemplate{},
@@ -132,11 +122,5 @@ func seedMigratedMemory(db *sql.DB, storageMode string) error {
 	if tpl.err != nil {
 		return tpl.err
 	}
-	err := restoreInto(db, tpl.uri)
-	if errors.Is(err, errNoRestore) {
-		// A wrapping driver (statement guard, tracing) hides the restore
-		// interface; that store simply runs its own migrations.
-		return nil
-	}
-	return err
+	return restoreInto(db, tpl.uri)
 }

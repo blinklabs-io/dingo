@@ -551,9 +551,6 @@ func (a *NodeAdapter) loadSlotBlock(
 	ctx context.Context,
 	slot uint64,
 ) (*slotBlock, error) {
-	if a.slotBlocks != nil {
-		return a.slotBlocks(ctx, slot)
-	}
 	stored, err := database.BlockBySlot(ctx, a.db(), slot)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {

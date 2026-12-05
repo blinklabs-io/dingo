@@ -94,40 +94,6 @@ type PeerChainTip struct {
 	// accepted. It is separate from observedTipHistory because legacy rollback
 	// and recovery observations are not proof of ledger admission.
 	admittedTipHistory []ocommon.Point
-	// nowFn is the owning ChainSelector's clock, so LastUpdated and IsStale
-	// share one time source with the selector. Nil for a PeerChainTip built
-	// by NewPeerChainTip, which then uses time.Now.
-	nowFn func() time.Time
-}
-
-// now returns nowFn(), or time.Now when nowFn is unset.
-func (p *PeerChainTip) now() time.Time {
-	if p.nowFn != nil {
-		return p.nowFn()
-	}
-	return time.Now()
-}
-
-// NewPeerChainTip creates a new PeerChainTip with the given connection ID,
-// tip, and VRF output.
-func NewPeerChainTip(
-	connId ouroboros.ConnectionId,
-	tip ochainsync.Tip,
-	vrfOutput []byte,
-) *PeerChainTip {
-	return &PeerChainTip{
-		ConnectionId:   connId,
-		Tip:            tip,
-		ObservedTip:    tip,
-		observedTipSet: true,
-		VRFOutput:      vrfOutput,
-		PraosView: PraosTiebreakerViewFromTip(
-			tip,
-			vrfOutput,
-			PraosTiebreakerConfigUnknown(),
-		),
-		LastUpdated: time.Now(),
-	}
 }
 
 // newPeerChainTipFromRollback creates the tracked tip for a peer that reported
@@ -219,7 +185,7 @@ func (p *PeerChainTip) UpdateTipWithObservedPraosView(
 	p.idling = false
 	p.VRFOutput = vrfOutput
 	p.PraosView = praosView
-	p.LastUpdated = p.now()
+	p.LastUpdated = time.Now()
 }
 
 // ApplyRollback trims observed history at the rollback point and refreshes the
@@ -266,7 +232,7 @@ func (p *PeerChainTip) ApplyRollback(
 	}
 	p.VRFOutput = nil
 	p.PraosView = PraosTiebreakerView{}
-	p.LastUpdated = p.now()
+	p.LastUpdated = time.Now()
 	if point.Slot == 0 && len(point.Hash) == 0 {
 		p.resetObservedFrontier()
 		return
@@ -763,11 +729,11 @@ func (p *PeerChainTip) AwaitingFirstHeader() bool {
 
 // Touch marks the peer as recently active without changing its advertised tip.
 func (p *PeerChainTip) Touch() {
-	p.LastUpdated = p.now()
+	p.LastUpdated = time.Now()
 }
 
 // IsStale returns true if the peer's tip hasn't been updated within the given
 // duration.
 func (p *PeerChainTip) IsStale(threshold time.Duration) bool {
-	return p.now().Sub(p.LastUpdated) > threshold
+	return time.Since(p.LastUpdated) > threshold
 }

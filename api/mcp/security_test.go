@@ -32,7 +32,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func TestSecurityMiddlewareRateLimiting(t *testing.T) {
+func TestMCPMiddlewareRateLimiting(t *testing.T) {
 	t.Parallel()
 
 	nextHandler := http.HandlerFunc(
@@ -42,7 +42,8 @@ func TestSecurityMiddlewareRateLimiting(t *testing.T) {
 	)
 
 	// Rate limit: 1 rps, burst: 2
-	limited := SecurityMiddleware(1.0, 2, nil, nextHandler)
+	limited := newSecurityMiddleware(1.0, 2, nil, nextHandler)
+	t.Cleanup(limited.Close)
 
 	// First 2 requests (within burst) should succeed
 	for range 2 {
@@ -62,7 +63,7 @@ func TestSecurityMiddlewareRateLimiting(t *testing.T) {
 	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
 }
 
-func TestSecurityMiddlewareCORS(t *testing.T) {
+func TestMCPMiddlewareCORS(t *testing.T) {
 	t.Parallel()
 
 	nextHandler := http.HandlerFunc(
@@ -71,7 +72,7 @@ func TestSecurityMiddlewareCORS(t *testing.T) {
 		},
 	)
 
-	handler := SecurityMiddleware(
+	handler := newSecurityMiddleware(
 		0,
 		0,
 		[]string{"http://localhost:5173"},
@@ -93,14 +94,14 @@ func TestSecurityMiddlewareCORS(t *testing.T) {
 	assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), "POST")
 }
 
-func TestSecurityMiddlewareBrowserOrigins(t *testing.T) {
+func TestMCPMiddlewareBrowserOrigins(t *testing.T) {
 	t.Parallel()
 	for _, allowed := range [][]string{nil, {"*"}, {"http://trusted.example"}} {
 		for _, path := range []string{"/", "/mcp", "/mcp/", "/sse", "/sse/", "/healthz"} {
 			for _, method := range []string{"GET", "POST", "OPTIONS"} {
 				for _, origin := range []string{"https://evil.example", "null", "", "http://trusted.example/", "http://trusted.example https://evil.example"} {
 					invoked := false
-					handler := SecurityMiddleware(
+					handler := newSecurityMiddleware(
 						0,
 						0,
 						allowed,
@@ -135,7 +136,7 @@ func TestSecurityMiddlewareBrowserOrigins(t *testing.T) {
 		}
 	}
 	for _, origin := range []string{"", "http://localhost:8088", "http://trusted.example"} {
-		handler := SecurityMiddleware(
+		handler := newSecurityMiddleware(
 			0,
 			0,
 			[]string{"http://trusted.example"},

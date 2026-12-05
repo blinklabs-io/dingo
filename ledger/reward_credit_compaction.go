@@ -148,9 +148,6 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		return true, nil
 	}
 	defer release()
-	if ls.rewardCreditCompactionHook != nil {
-		ls.rewardCreditCompactionHook()
-	}
 	// This job runs at start and after each credited round, so it opens a
 	// write transaction only when a round is due.
 	due, err := ls.rewardCreditRoundDue(ctx)

@@ -56,11 +56,11 @@ func TestChainExtendedSourceNamesOurBlockOnly(t *testing.T) {
 			ls, _, firstShelley := newByronShelleyBoundaryLedger(t)
 			var logs syncSafeBuffer
 			ls.config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-			ls.config.ForgedBlockChecker = &mockForgedBlockChecker{
+			ls.SetForgedBlockChecker(&mockForgedBlockChecker{
 				forgedSlots: map[uint64][]byte{
 					firstShelley.SlotNumber(): tc.ourHash(firstShelley),
 				},
-			}
+			})
 
 			results := make(chan readChainResult, 1)
 			results <- readChainResult{blocks: []gledger.Block{firstShelley}}

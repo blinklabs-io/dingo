@@ -171,9 +171,6 @@ func (ls *LedgerState) runRatificationJob(ctx context.Context,
 		)
 		return
 	}
-	if ls.ratificationApplyHook != nil {
-		ls.ratificationApplyHook(job.record.Epoch)
-	}
 	ls.applyRatificationJob(ctx, job)
 }
 
@@ -385,23 +382,6 @@ func (ls *LedgerState) EpochBoundaryJobPending() bool {
 	default:
 		return true
 	}
-}
-
-// HoldEpochBoundaryJobForTesting publishes an epoch boundary job for epoch
-// that stays pending until release runs, for tests of readers that wait on
-// one. The job has no pending-ratification record in the database.
-func (ls *LedgerState) HoldEpochBoundaryJobForTesting(
-	epoch uint64,
-) (release func()) {
-	job := &ratificationJob{
-		record:  pendingRatificationRecord{Epoch: epoch},
-		decided: make(chan struct{}),
-		settled: make(chan struct{}),
-	}
-	ls.ratificationMu.Lock()
-	ls.ratificationJob = job
-	ls.ratificationMu.Unlock()
-	return job.settle
 }
 
 // discardPendingRatificationAfterSlot drops, once the rollback transaction

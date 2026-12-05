@@ -17,8 +17,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,13 +133,115 @@ func TestSQLiteVacuumRunsThroughWritePool(t *testing.T) {
 	require.Equal(t, 2, pragmaInt(t, readDB, "auto_vacuum"))
 }
 
+type vacuumTestConnector struct {
+	driver       driver.Driver
+	dsn          string
+	observeChunk func(context.Context)
+}
+
+func (c vacuumTestConnector) Driver() driver.Driver { return c.driver }
+
+func (c vacuumTestConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return vacuumTestConnection{
+		Conn:           conn,
+		QueryerContext: conn.(driver.QueryerContext),
+		exec:           conn.(driver.ExecerContext),
+		observeChunk:   c.observeChunk,
+	}, nil
+}
+
+type vacuumTestConnection struct {
+	driver.Conn
+	driver.QueryerContext
+	exec         driver.ExecerContext
+	observeChunk func(context.Context)
+}
+
+func (c vacuumTestConnection) ExecContext(
+	ctx context.Context,
+	query string,
+	args []driver.NamedValue,
+) (driver.Result, error) {
+	result, err := c.exec.ExecContext(ctx, query, args)
+	if err == nil && strings.HasPrefix(query, "PRAGMA incremental_vacuum(") {
+		c.observeChunk(ctx)
+	}
+	return result, err
+}
+
+// observeVacuumWriter pauses successful incremental vacuums in the actual
+// SQLite connection, while database/sql still holds that connection.
+func observeVacuumWriter(
+	t *testing.T,
+	writeDB *sql.DB,
+	dataDir string,
+	pauses int64,
+) (*sql.DB, <-chan chan struct{}, *atomic.Int64) {
+	t.Helper()
+	var chunks atomic.Int64
+	reached := make(chan chan struct{}, pauses)
+	db := sql.OpenDB(vacuumTestConnector{
+		driver: writeDB.Driver(),
+		dsn: sqliteFileURI(filepath.Join(dataDir, "metadata.sqlite")) +
+			"?_txlock=immediate" + sqliteCommonPragmas + sqliteWritePragmas,
+		observeChunk: func(ctx context.Context) {
+			if chunks.Add(1) > pauses {
+				return
+			}
+			resume := make(chan struct{})
+			reached <- resume
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		},
+	})
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	return db, reached, &chunks
+}
+
+// queueBetweenVacuumSteps waits until the pool has queued the writer behind
+// the vacuum's connection. Releasing that connection must admit the writer
+// before the next incremental chunk runs.
+func queueBetweenVacuumSteps(
+	t *testing.T,
+	db *sql.DB,
+	resume chan struct{},
+	write func(context.Context, *sql.Conn) error,
+) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	before := db.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		done <- write(ctx, conn)
+	}()
+	require.Eventually(t, func() bool {
+		return db.Stats().WaitCount > before
+	}, testutil.AsyncWait, time.Millisecond, "writer must queue behind the vacuum")
+	close(resume)
+	require.NoError(t, testutil.RequireReceive(t, done, testutil.AsyncWait, "queued SQLite writer"))
+}
+
 // Between incremental steps the write connection is back in the pool, so a
 // queued ledger write completes before the reclaim does.
 func TestSQLiteVacuumYieldsWritePoolBetweenChunks(t *testing.T) {
 	t.Parallel()
-	_, writeDB, readDB := newVacuumFixture(t)
+	dataDir, writeDB, readDB := newVacuumFixture(t)
 	// Convert first so the loop under test is the incremental one.
-	require.NoError(t, vacuumWith(t.Context(), writeDB, 1<<20, nil))
+	require.NoError(t, vacuumWith(t.Context(), writeDB, 1<<20))
 	_, err := writeDB.ExecContext(
 		t.Context(),
 		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
@@ -145,34 +250,28 @@ INSERT INTO vacuum_writes SELECT zeroblob(8192) FROM n`,
 	require.NoError(t, err)
 	_, err = writeDB.ExecContext(t.Context(), "DELETE FROM vacuum_writes")
 	require.NoError(t, err)
-	free := pragmaInt(t, readDB, "freelist_count")
+	require.Positive(t, pragmaInt(t, readDB, "freelist_count"))
 
-	var chunks int
-	err = vacuumWith(t.Context(), writeDB, 16, func() {
-		chunks++
-		if chunks > 3 {
-			return
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		_, err := writeDB.ExecContext(
-			ctx,
-			"INSERT INTO vacuum_writes VALUES (?)",
-			chunks,
-		)
-		require.NoError(t, err, "write between chunks must not wait")
-	})
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, free, 1)
-	require.Greater(t, chunks, 3, "reclaim must proceed in several steps")
+	const writers = 3
+	observed, reached, chunks := observeVacuumWriter(t, writeDB, dataDir, writers)
+	done := make(chan error, 1)
+	go func() { done <- vacuumWith(t.Context(), observed, 16) }()
+	for i := range writers {
+		resume := testutil.RequireReceive(t, reached, testutil.AsyncWait, "incremental vacuum")
+		queueBetweenVacuumSteps(t, observed, resume, func(ctx context.Context, conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, "INSERT INTO vacuum_writes VALUES (?)", i+1)
+			return err
+		})
+	}
+	require.NoError(t, testutil.RequireReceive(t, done, testutil.AsyncWait, "finished vacuum"))
+	require.Greater(t, chunks.Load(), int64(writers), "reclaim must proceed in several steps")
 	require.Zero(t, pragmaInt(t, readDB, "freelist_count"))
 }
 
 func TestSQLiteVacuumStopsWhenWritesReplenishFreelist(t *testing.T) {
 	t.Parallel()
-	_, writeDB, readDB := newVacuumFixture(t)
-	// Convert once so the test exercises only the incremental loop.
-	require.NoError(t, vacuumWith(t.Context(), writeDB, 1<<20, nil))
+	dataDir, writeDB, readDB := newVacuumFixture(t)
+	require.NoError(t, vacuumWith(t.Context(), writeDB, 1<<20))
 	for _, statement := range []string{
 		"CREATE TABLE vacuum_replenish (payload BLOB)",
 		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
@@ -185,24 +284,26 @@ INSERT INTO vacuum_replenish SELECT zeroblob(8192) FROM n`,
 	free := pragmaInt(t, readDB, "freelist_count")
 	require.Positive(t, free)
 
-	chunks := 0
-	err := vacuumWith(t.Context(), writeDB, free, func() {
-		if chunks > 0 {
-			return
-		}
-		chunks++
-		_, err := writeDB.ExecContext(
-			t.Context(),
+	observed, reached, chunks := observeVacuumWriter(t, writeDB, dataDir, 1)
+	done := make(chan error, 1)
+	go func() { done <- vacuumWith(t.Context(), observed, free) }()
+	resume := testutil.RequireReceive(t, reached, testutil.AsyncWait, "incremental vacuum")
+	queueBetweenVacuumSteps(t, observed, resume, func(ctx context.Context, conn *sql.Conn) error {
+		_, err := conn.ExecContext(
+			ctx,
 			fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d)
 INSERT INTO vacuum_replenish SELECT zeroblob(8192) FROM n`, free+1),
 		)
-		require.NoError(t, err)
-		_, err = writeDB.ExecContext(t.Context(), "DELETE FROM vacuum_replenish")
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, pragmaInt(t, readDB, "freelist_count"), free)
+		if err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, "DELETE FROM vacuum_replenish")
+		return err
 	})
+	err := testutil.RequireReceive(t, done, testutil.AsyncWait, "stalled vacuum")
 	require.ErrorContains(t, err, "incremental vacuum made no progress")
-	require.Equal(t, 1, chunks)
+	require.GreaterOrEqual(t, pragmaInt(t, readDB, "freelist_count"), free)
+	require.EqualValues(t, 1, chunks.Load())
 }
 
 // TestSQLiteWriterAllowsSorterThreads checks the effective threads pragma on a

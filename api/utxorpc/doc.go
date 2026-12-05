@@ -36,6 +36,33 @@
 // output encoding, never a re-encoding. Because a v1beta response carries
 // stored bytes twice, MaxResponseBytes charges them twice for v1beta.
 //
+// # Plutus data
+//
+// Every method that returns parsed Plutus data (datums, redeemer payloads)
+// encodes a constructor in the CBOR tag form: Constr.Tag is 121-127 for
+// constructors 0-6 and 1280-1400 for 7-127, and a larger constructor is Tag
+// 102 with the index in AnyConstructor. ReadData and EvalTx use the same
+// converter as ReadUtxos, so one datum has one encoding in every method.
+//
+// # EvalTx
+//
+// EvalTx evaluates every redeemer, as cardano-node does, and a failure is
+// reported against the redeemer that failed: the v1beta EvalError carries its
+// purpose and index, and the v1alpha message names it. A redeemer that points
+// to no script purpose fails on its own, and a redeemer whose script context
+// cannot be built fails with that translation error and no execution units;
+// the other redeemers still evaluate and keep their units. That includes the
+// PlutusV1 and PlutusV2 rules SubmitTx applies to the whole transaction: a
+// PlutusV1 context cannot carry an inline datum on any input, reference input
+// or output, and neither language can carry a treasury donation, the current
+// treasury value, votes, proposals or Conway-only certificates. When any redeemer
+// fails the report still carries a fee and total execution units, as
+// cardano-node's does: the total sums the succeeded redeemers, and the fee is
+// the minimum fee of the transaction with each succeeded redeemer's evaluated
+// units written into it and each failed redeemer keeping the units it was
+// submitted with. A failure no redeemer caused, such as an unresolvable input,
+// is one error with no purpose, fee or execution units.
+//
 // # Field masks
 //
 // A request's field_mask prunes the response with standard FieldMask

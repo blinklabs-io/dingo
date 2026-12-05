@@ -58,8 +58,8 @@ func TestDatabaseOwnTransactionsHonorCancelledContext(t *testing.T) {
 			_, err := BlockBeforeSlot(ctx, db, 2)
 			return err
 		},
-		"ResolveBlockNumberBound": func() error {
-			_, err := ResolveBlockNumberBound(ctx, db)
+		"ResolveBlockNumberBoundBudgeted": func() error {
+			_, err := ResolveBlockNumberBoundBudgeted(ctx, db, nil)
 			return err
 		},
 		"GetActiveDreps": func() error {

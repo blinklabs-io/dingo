@@ -422,9 +422,6 @@ func (d *LedgerDelta) applyWithDonationRecording(
 			return nil
 		}
 		txn.AfterCommit(func() {
-			if ls.beforeTransactionApplyPublish != nil {
-				ls.beforeTransactionApplyPublish()
-			}
 			for _, evt := range applyEvents {
 				ls.publishTransactionEvent(ctx, evt)
 			}

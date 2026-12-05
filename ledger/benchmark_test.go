@@ -2746,14 +2746,15 @@ func benchmarkVerifyBlockHeader(b *testing.B) {
 		b.ResetTimer()
 
 		for i := 0; b.Loop(); i++ {
-			// verifyBlockHeaderStatelessCrypto isolates the cryptographic
+			// verifyBlockHeaderStatelessCryptoWithCache isolates the cryptographic
 			// path this benchmark measures. Keep epoch cache advancement
 			// disabled because it also requires ls.db, which this literal
 			// LedgerState intentionally does not provide. Likewise,
-			// verifyBlockHeaderCrypto runs verifyBlockHeaderState, which
+			// verifyBlockHeaderCryptoWithEpochAdvance runs the stateful checks, which
 			// looks up the pool's registered VRF key and stake snapshot
 			// through ls.db.
-			if _, err := ledgerState.verifyBlockHeaderStatelessCrypto(
+			if _, _, err := ledgerState.verifyBlockHeaderStatelessCryptoWithCache(
+				b.Context(),
 				testBlocks[i%len(testBlocks)].block,
 				false,
 			); err != nil {

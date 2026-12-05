@@ -289,9 +289,6 @@ func (ls *LedgerState) verifyPeerForkTargetEpochAncestors(
 			connID, headers, index, epoch.EpochId, epochNonce,
 			snapshot.contextGeneration, selectAncestorState,
 			func() error {
-				if ls.onPeerForkAncestorStateCheck != nil {
-					ls.onPeerForkAncestorStateCheck(header.SlotNumber())
-				}
 				return chainSelectionHeaderStateError(
 					ls.verifySelectedBlockHeaderStateWithCache(
 						ctx,

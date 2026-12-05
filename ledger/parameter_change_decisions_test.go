@@ -238,7 +238,7 @@ func (fx *parameterChangeFixture) proposalStored(t *testing.T) bool {
 
 func (fx *parameterChangeFixture) admitToMempool(t *testing.T) error {
 	t.Helper()
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       fx.ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),

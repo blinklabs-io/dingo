@@ -688,7 +688,9 @@ func TestStreamCatchUpDownloadDirUnderDataDir(t *testing.T) {
 	// The sweep recognises exactly the names real feeds get.
 	for _, dir := range feedDirs {
 		assert.Regexp(t, chunkFeedDirPattern, filepath.Base(dir))
+		assert.NoDirExists(t, dir)
 	}
+	assert.DirExists(t, filepath.Join(dataDir, streamDownloadSubdir))
 
 	cfg.DataDir = ""
 	_, err = RunStreamCatchUp(t.Context(), cfg)

@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -44,7 +43,7 @@ type Config struct {
 }
 
 type blockConfig struct {
-	cfg           Config
+	complete      bool
 	ratioBound    uint64
 	all           bool
 	pools         map[[28]byte]struct{}
@@ -68,13 +67,9 @@ const forcedSetSize = 4096
 // and StartTx return non-recording spans without touching the tracer.
 func Configure(cfg Config) {
 	bc := &blockConfig{
-		cfg: Config{
-			Complete:          cfg.Complete,
-			SampleRatio:       cfg.SampleRatio,
-			AlwaysSamplePools: slices.Clone(cfg.AlwaysSamplePools),
-		},
-		all:   cfg.Complete || cfg.SampleRatio >= 1,
-		pools: make(map[[28]byte]struct{}, len(cfg.AlwaysSamplePools)),
+		complete: cfg.Complete,
+		all:      cfg.Complete || cfg.SampleRatio >= 1,
+		pools:    make(map[[28]byte]struct{}, len(cfg.AlwaysSamplePools)),
 	}
 	if cfg.SampleRatio > 0 && !bc.all {
 		bc.ratioBound = uint64(cfg.SampleRatio * (1 << 63))
@@ -95,7 +90,7 @@ func Enabled() bool {
 // Complete reports whether unsampled lifecycle observations are enabled.
 func Complete() bool {
 	bc := state.Load()
-	return bc != nil && bc.cfg.Complete
+	return bc != nil && bc.complete
 }
 
 // Disable turns block tracing off again; StartBlock and StartTx return
@@ -103,21 +98,6 @@ func Complete() bool {
 func Disable() {
 	state.Store(nil)
 	forced.reset()
-}
-
-// CurrentConfig returns the configuration block tracing was last configured
-// with, or the zero Config while it is disabled. Tests use it to restore the
-// state they found.
-func CurrentConfig() Config {
-	bc := state.Load()
-	if bc == nil {
-		return Config{}
-	}
-	return Config{
-		Complete:          bc.cfg.Complete,
-		SampleRatio:       bc.cfg.SampleRatio,
-		AlwaysSamplePools: slices.Clone(bc.cfg.AlwaysSamplePools),
-	}
 }
 
 // Stage identifies a step in a block's life on one node.
@@ -165,18 +145,6 @@ func blockRootSpanID(hash []byte) trace.SpanID {
 	return id
 }
 
-// BlockSampled reports whether the block with the given hash is traced.
-// issuerKeyHash may be nil when the caller does not know the issuer, as for
-// a rollback or a Byron block; a pool-forced decision made earlier for the
-// same hash is then still honored.
-func BlockSampled(hash []byte, issuerKeyHash []byte) bool {
-	bc := state.Load()
-	if bc == nil {
-		return false
-	}
-	return bc.sampled(hash, issuerKeyHash)
-}
-
 func (bc *blockConfig) sampled(hash, issuerKeyHash []byte) bool {
 	if bc.ratioSampled(BlockTraceID(hash)) {
 		return true
@@ -215,7 +183,7 @@ func StartBlock(
 	opts ...trace.SpanStartOption,
 ) (context.Context, trace.Span) {
 	bc := state.Load()
-	if bc == nil || (!bc.cfg.Complete && !stage.core() && !NearTipFor(ctx)) ||
+	if bc == nil || (!bc.complete && !stage.core() && !NearTipFor(ctx)) ||
 		!bc.sampled(hash, issuerKeyHash) {
 		return ctx, trace.SpanFromContext(context.Background())
 	}
@@ -234,7 +202,7 @@ func StartHeader(
 	opts ...trace.SpanStartOption,
 ) (context.Context, trace.Span) {
 	bc := state.Load()
-	if bc == nil || (!bc.cfg.Complete && !stage.core() && !NearTipFor(ctx)) {
+	if bc == nil || (!bc.complete && !stage.core() && !NearTipFor(ctx)) {
 		return ctx, trace.SpanFromContext(context.Background())
 	}
 	hash := h.Hash().Bytes()

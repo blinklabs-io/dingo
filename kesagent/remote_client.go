@@ -337,13 +337,6 @@ func parseSPKIPin(s string) ([]byte, error) {
 	return pin, nil
 }
 
-// SPKIFingerprint is the hex SHA-256 of a certificate's
-// SubjectPublicKeyInfo, the form ServerSPKISHA256 takes.
-func SPKIFingerprint(rawSubjectPublicKeyInfo []byte) string {
-	sum := sha256.Sum256(rawSubjectPublicKeyInfo)
-	return hex.EncodeToString(sum[:])
-}
-
 func (c *RemoteClient) verifyServerPin(cs tls.ConnectionState) error {
 	if cs.Version != tls.VersionTLS13 {
 		return errors.New("kesagent: remote agent did not negotiate TLS 1.3")

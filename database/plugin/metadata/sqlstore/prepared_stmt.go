@@ -678,14 +678,6 @@ func (s *Store) stmtForQueryer(
 	}
 }
 
-// txScopedStmtAfterDerive, when non-nil, runs synchronously inside
-// txScopedStmt immediately after tx.StmtContext returns and before the
-// derived statement is (re-)inserted into s.txStmts. Production code never
-// sets this -- it exists only so a test can force the eviction race window
-// between derivation and insertion deterministically instead of relying on
-// scheduler timing (see TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction).
-var txScopedStmtAfterDerive func()
-
 // txScopedStmt returns the *sql.Stmt tx should use for cached, deriving it
 // with (*sql.Tx).StmtContext only on the first call for this (tx, cached)
 // pair within the transaction's lifetime and returning the same derived
@@ -730,10 +722,10 @@ var txScopedStmtAfterDerive func()
 // run releaseConnection/evictTxStmts in that window and have this call's own
 // insert below recreate the now-evicted entry afterward, retaining a *sql.Stmt
 // tied to an already-finished transaction for the Store's lifetime
-// (TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction reproduces this
-// directly, by calling txScopedStmt and evictTxStmts concurrently against one
-// tx). dingo's real write path never creates that window: withWriteTransaction
-// and database.Txn.Do both run the caller's callback to completion,
+// (TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction reproduces this by
+// deriving a statement while another goroutine commits and evicts its
+// transaction). Dingo's real write path never creates that window:
+// withWriteTransaction and database.Txn.Do both run the caller's callback to completion,
 // synchronously, in the same goroutine that then calls Commit/Rollback, and
 // the one place in the ledger that fans a single logical read out across
 // goroutines against a shared *database.Txn -- queryShelleyUtxoWhole's
@@ -761,9 +753,6 @@ func (s *Store) txScopedStmt(
 	// discards the loser rather than leaking it, so the map never disagrees
 	// with which one is "the" cached derivative even under that race.
 	derived := tx.StmtContext(ctx, cached)
-	if txScopedStmtAfterDerive != nil {
-		txScopedStmtAfterDerive()
-	}
 
 	s.txStmtMu.Lock()
 	defer s.txStmtMu.Unlock()
@@ -791,9 +780,14 @@ func (s *Store) txScopedStmt(
 // this.
 func (s *Store) evictTxStmts(tx *sql.Tx) {
 	s.txStmtMu.Lock()
+	s.evictTxStmtsLocked(tx)
+	s.txStmtMu.Unlock()
+}
+
+// evictTxStmtsLocked requires txStmtMu to be held.
+func (s *Store) evictTxStmtsLocked(tx *sql.Tx) {
 	delete(s.txStmts, tx)
 	delete(s.lazyTxStmts, tx)
-	s.txStmtMu.Unlock()
 }
 
 // isClosedStmtErr reports database/sql's "statement is closed" error, which
