@@ -115,6 +115,7 @@ func TestEnvironmentPrefixesUnchangedForBuiltIns(t *testing.T) {
 		CapabilityAPIMesh:          "DINGO_PLUGINS_API_MESH_",
 		CapabilityAPIUtxorpc:       "DINGO_PLUGINS_API_UTXORPC_",
 		CapabilityAPIMcp:           "DINGO_PLUGINS_API_MCP_",
+		CapabilityAPIOgmios:        "DINGO_PLUGINS_API_OGMIOS_",
 	}
 	require.Len(t, want, len(AllCapabilities()))
 	for _, capability := range AllCapabilities() {

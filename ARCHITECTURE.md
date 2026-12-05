@@ -636,7 +636,10 @@ other nodes' event streams: Bark republishes their events on the local
 EventBus under a distinct type that its own event stream does not serve, so
 a followed event is never sent back out. MCP, Midnight and DMQ
 have dedicated adapters and lifecycle ownership. Off-chain metadata enriches
-API results without becoming consensus input.
+API results without becoming consensus input. The Ogmios transport gives
+each WebSocket connection its own protocol session and each HTTP POST a
+fresh session. Disconnecting or stopping the listener cancels in-flight
+requests and releases the session.
 
 ### API restrictions
 

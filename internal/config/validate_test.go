@@ -514,6 +514,16 @@ func TestValidate(t *testing.T) {
 			wantErr: "is assigned to both",
 		},
 		{
+			name:    "Ogmios port range in core mode",
+			modify:  func(c *Config) { setPluginPort(&c.Plugins.API.Ogmios, 65536) },
+			wantErr: "invalid plugins.api.ogmios.config.port",
+		},
+		{
+			name:    "Ogmios inherits node bind address",
+			modify:  func(c *Config) { setPluginPort(&c.Plugins.API.Ogmios, c.RelayPort) },
+			wantErr: "is assigned to both",
+		},
+		{
 			name: "MCP empty host inherits node bind address",
 			modify: func(c *Config) {
 				c.BindAddr = "127.0.0.2"
