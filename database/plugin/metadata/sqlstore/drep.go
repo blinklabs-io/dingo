@@ -533,7 +533,7 @@ func latestDrepEvent(
 ) (drepRestoreEvent, bool, error) {
 	anchorColumns := "'' AS anchor_url, NULL AS anchor_hash"
 	if hasAnchor {
-		anchorColumns = "event.anchor_url, event.anchor_hash"
+		anchorColumns = "COALESCE(event.anchor_url, ''), event.anchor_hash"
 	}
 	var event drepRestoreEvent
 	err := db.QueryRowContext(ctx, `
@@ -1251,6 +1251,49 @@ func (s *Store) GetDrepLastRegistrationDeposit(
 		return nil, err
 	}
 	return &deposit, nil
+}
+
+// GetDrepLastCertificateAnchor implements
+// metadata.MetadataStore.GetDrepLastCertificateAnchor.
+func (s *Store) GetDrepLastCertificateAnchor(
+	credentialTag uint8,
+	credential []byte,
+	txn types.Txn,
+) (string, []byte, bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return "", nil, false, err
+	}
+	// latestDrepEvent binds the slot as a signed integer, so MaxInt64 is the
+	// largest bound every dialect accepts.
+	registration, hasRegistration, err := latestDrepEvent(
+		ctx, db, "registration_drep", "drep_credential",
+		credentialTag, credential, math.MaxInt64, true,
+	)
+	if err != nil {
+		return "", nil, false, fmt.Errorf(
+			"get drep last registration anchor: %w", err,
+		)
+	}
+	update, hasUpdate, err := latestDrepEvent(
+		ctx, db, "update_drep", "credential",
+		credentialTag, credential, math.MaxInt64, true,
+	)
+	if err != nil {
+		return "", nil, false, fmt.Errorf(
+			"get drep last update anchor: %w", err,
+		)
+	}
+	switch {
+	case hasUpdate && (!hasRegistration || compareCertificatePosition(
+		update.position, registration.position,
+	) > 0):
+		return update.anchorURL, update.anchorHash, true, nil
+	case hasRegistration:
+		return registration.anchorURL, registration.anchorHash, true, nil
+	default:
+		return "", nil, false, nil
+	}
 }
 
 func (s *Store) GetDreps(

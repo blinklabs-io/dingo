@@ -6420,6 +6420,17 @@ mirrors also persist their manifest sequence and archive digest.
 `gov_proposal`, `gov_vote`, `constitution`, and `committee_resign`. `status`
 values are `pending`, `fetched`, and `failed`.
 
+The DRep sources (`drep`, `drep_registration`, `drep_update`) queue the same
+anchor once per table that holds it, so one document can be cached under any
+of them. The Blockfrost DRep reads look an anchor up under all three, take a
+`fetched` row first and otherwise prefer the order above; the anchor hash
+authenticates the document, so every fetched copy is the same.
+`GetDrepLastCertificateAnchor` returns the anchor of a DRep's latest
+`registration_drep` or `update_drep` row by chain position (`added_slot`,
+block index, `cert_index`). The ledger clears a retired DRep's `drep` anchor;
+these reads show that certificate anchor for a retired DRep instead. A
+re-registration without an anchor yields an empty anchor, as in the ledger.
+
 `token_registry_entry` is reached through three `MetadataStore` methods.
 `UpsertTokenRegistryEntries` writes a batch, stamping every row with the
 timestamp of the snapshot being applied; it is the only writer, called by

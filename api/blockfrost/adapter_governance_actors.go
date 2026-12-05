@@ -99,8 +99,9 @@ func (a *NodeAdapter) DRepDelegators(
 	return ret, total, nil
 }
 
-// DRepMetadata returns the off-chain document behind a DRep's current
-// anchor. A DRep with no anchor reports ErrDRepNotFound.
+// DRepMetadata returns the off-chain document behind a DRep's anchor: the
+// current one, or for a retired DRep the anchor in force when it retired.
+// A DRep with no such anchor reports ErrDRepNotFound.
 func (a *NodeAdapter) DRepMetadata(
 	ctx context.Context,
 	credential DRepCredential,
@@ -109,7 +110,26 @@ func (a *NodeAdapter) DRepMetadata(
 	if err != nil {
 		return DRepAnchorInfo{}, err
 	}
-	if drep == nil || drep.AnchorURL == "" {
+	if drep == nil {
+		return DRepAnchorInfo{}, fmt.Errorf(
+			"drep %s has no anchor: %w", credential.ID, ErrDRepNotFound,
+		)
+	}
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	anchorURL, anchorHash := drep.AnchorURL, drep.AnchorHash
+	if !drep.Active && anchorURL == "" {
+		// The ledger drops a retired DRep's anchor; its certificates keep it.
+		anchorURL, anchorHash, _, err = db.Metadata().
+			GetDrepLastCertificateAnchor(tag, credential.Hash, txn.Metadata())
+		if err != nil {
+			return DRepAnchorInfo{}, fmt.Errorf(
+				"get drep last anchor: %w", err,
+			)
+		}
+	}
+	if anchorURL == "" {
 		return DRepAnchorInfo{}, fmt.Errorf(
 			"drep %s has no anchor: %w", credential.ID, ErrDRepNotFound,
 		)
@@ -123,16 +143,10 @@ func (a *NodeAdapter) DRepMetadata(
 	ret := DRepAnchorInfo{
 		DRepID: credential.ID,
 		Hex:    hexID,
-		URL:    drep.AnchorURL,
-		Hash:   hex.EncodeToString(drep.AnchorHash),
+		URL:    anchorURL,
+		Hash:   hex.EncodeToString(anchorHash),
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
-	doc, err := db.Metadata().GetOffchainMetadata(
-		models.OffchainMetadataSourceDrep,
-		drep.AnchorURL, drep.AnchorHash, txn.Metadata(),
-	)
+	doc, err := a.drepAnchorDoc(anchorURL, anchorHash, txn.Metadata())
 	if err != nil {
 		return DRepAnchorInfo{}, fmt.Errorf("get drep metadata: %w", err)
 	}
@@ -142,7 +156,7 @@ func (a *NodeAdapter) DRepMetadata(
 		// db-sync fetches every governance anchor, a DRep's included,
 		// as a voting anchor and labels its errors that way.
 		ret.Error = offchainFetchError(
-			"Voting Anchor", drep.AnchorURL, drep.AnchorHash, doc,
+			"Voting Anchor", anchorURL, anchorHash, doc,
 		)
 	case doc.Status == models.OffchainMetadataStatusFetched:
 		encoded := "\\x" + hex.EncodeToString(doc.Content)

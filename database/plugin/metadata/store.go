@@ -731,6 +731,18 @@ type GovernanceStore interface {
 		types.Txn,
 	) (map[string]uint64, error)
 
+	// GetDrepLastCertificateAnchor returns the anchor carried by a DRep's
+	// most recent registration or update certificate, ordered by chain
+	// position. Unlike the drep row, whose anchor is the ledger's and is
+	// empty once the DRep retires, this keeps the anchor in force when the
+	// DRep retired. found is false when the DRep has neither certificate;
+	// a certificate that carried no anchor returns found with an empty URL.
+	GetDrepLastCertificateAnchor(
+		credentialTag uint8,
+		credential []byte,
+		txn types.Txn,
+	) (url string, hash []byte, found bool, err error)
+
 	// CreateDrep inserts a Drep row directly. Used by callers (e.g.
 	// fixture seeding from outside the plugin packages) that already
 	// have a fully-populated model and want a single-row insert without
