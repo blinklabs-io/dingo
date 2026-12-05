@@ -190,3 +190,30 @@ func TestSearchUtxosPaymentPartSkipsByronOutputs(t *testing.T) {
 	require.Equal(t, outputs,
 		betaSearch(&betacardano.AddressPattern{ExactAddress: raw}))
 }
+
+// An address without a stake credential reports 28 zero bytes as its stake
+// key hash, so a delegation part of zeros must not match it: Byron,
+// enterprise and pointer addresses carry no delegation credential.
+func TestAddressPatternDelegationPartNeedsStakeCredential(t *testing.T) {
+	t.Parallel()
+	byron, _, _ := byronTestAddr(t)
+	payment := bytes.Repeat([]byte{0x11}, common.AddressHashSize)
+	enterprise, err := common.NewAddressFromParts(
+		common.AddressTypeKeyNone,
+		common.AddressNetworkTestnet,
+		payment,
+		nil,
+	)
+	require.NoError(t, err)
+	zero := make([]byte, common.AddressHashSize)
+	u := txPatternTestUtxorpc(t)
+	for name, addr := range map[string]common.Address{
+		"byron":      byron,
+		"enterprise": enterprise,
+	} {
+		out := &txPatternTestOutput{addr: addr}
+		require.Equal(t, predNoMatch, u.addressPatternMatchesOutput(
+			out, &cardano.AddressPattern{DelegationPart: zero},
+		), name)
+	}
+}
