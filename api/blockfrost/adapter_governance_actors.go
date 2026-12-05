@@ -139,8 +139,10 @@ func (a *NodeAdapter) DRepMetadata(
 	switch {
 	case doc == nil || doc.Status == models.OffchainMetadataStatusPending:
 	case doc.Status == models.OffchainMetadataStatusFailed:
+		// db-sync fetches every governance anchor, a DRep's included,
+		// as a voting anchor and labels its errors that way.
 		ret.Error = offchainFetchError(
-			"Drep", drep.AnchorURL, drep.AnchorHash, doc,
+			"Voting Anchor", drep.AnchorURL, drep.AnchorHash, doc,
 		)
 	case doc.Status == models.OffchainMetadataStatusFetched:
 		encoded := "\\x" + hex.EncodeToString(doc.Content)

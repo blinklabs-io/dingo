@@ -1259,8 +1259,9 @@ type TransactionStore interface {
 	// CountTransactionsByExactAddress returns the number of applied
 	// transactions with an address_transaction row for the credential pair,
 	// optionally within an inclusive (slot, block index) range, that produce,
-	// spend, return as collateral, consume as collateral or reference an
-	// output whose utxo_address row holds the rendered address. It reads only
+	// spend, return as collateral or consume as collateral an output whose
+	// utxo_address row holds the rendered address; a reference input does
+	// not count. It reads only
 	// utxo_address, so it is complete only in API storage mode once the
 	// UTxO address backfill has finished.
 	CountTransactionsByExactAddress(
@@ -3423,6 +3424,12 @@ type MetadataStore interface {
 	// Either excluded state records a reward that never reached the account:
 	// deregistration routes non-spendable value to the unspendable total,
 	// while CIP-0163 expiry leaves guarded value undistributed.
+	//
+	// The history also holds the pool deposit refunds POOLREAP credited to
+	// the account, as RewardTypePoolDepositRefund rows whose PoolKeyHash is
+	// the retired pool and whose Epoch is its retirement epoch. Rows are
+	// ordered by earned epoch (a calculated reward's Epoch plus one, a
+	// refund's Epoch), then leader, member, refund, then pool.
 	GetRewardAccountOutputsByCredential(
 		uint8, // credentialTag
 		[]byte, // stakingKey
@@ -3435,7 +3442,7 @@ type MetadataStore interface {
 	// CountRewardAccountOutputsByCredential retrieves the total count of
 	// reward account output rows for a stake credential tag/hash pair.
 	//
-	// Counts only spendable, unguarded rows, matching
+	// Counts only spendable, unguarded rows and pool deposit refunds, matching
 	// GetRewardAccountOutputsByCredential's filter. The two must agree, or
 	// pagination advertises pages of rewards that were never paid.
 	CountRewardAccountOutputsByCredential(
