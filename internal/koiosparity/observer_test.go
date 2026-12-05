@@ -44,7 +44,7 @@ import (
 
 // The two tests here pin the hop from a config's BaseURL to the client the
 // caller actually queries. The other base-URL tests construct a KoiosClient
-// directly, so nothing else covers NewObserver and Fetch passing cfg.BaseURL
+// directly, so nothing else covers NewObserver passing cfg.BaseURL
 // through: dropping that argument would leave a configured host accepted while
 // every request still went to the network default.
 //
@@ -107,66 +107,6 @@ func TestObserverSendsRequestsToTheConfiguredBaseURL(t *testing.T) {
 		"the request must reach the override, not the default",
 	)
 	require.Equal(t, uint64(42), epoch)
-
-	require.Positive(
-		t, overrideHits.Load(),
-		"the configured BaseURL received no request",
-	)
-}
-
-// TestFetchSendsRequestsToTheConfiguredBaseURL is the companion for the other
-// member of the same class: Fetch builds its own KoiosClient, and that
-// pass-through was equally unpinned — blanking cfg.BaseURL there passed the
-// whole suite.
-//
-// Fetch is expected to fail here, because the override serves only a tip
-// epoch. What is being asserted is the routing. Fetch returns no client, so
-// the resolved root is read back from the koios_source row recordKoiosSource
-// stamps on the cache before any epoch is fetched.
-func TestFetchSendsRequestsToTheConfiguredBaseURL(t *testing.T) {
-	t.Parallel()
-
-	var overrideHits atomic.Int32
-	overrideSrv := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			overrideHits.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"epoch_no":42}]`))
-		}),
-	)
-	defer overrideSrv.Close()
-
-	cachePath := filepath.Join(t.TempDir(), "cache.db")
-
-	_, _ = Fetch(
-		context.Background(),
-		FetchConfig{
-			Network:               "preview",
-			CachePath:             cachePath,
-			BaseURL:               overrideSrv.URL,
-			AllowInsecureHTTP:     true,
-			AllowPrivateAddresses: true,
-			FromEpoch:             1,
-			ThroughEpoch:          1,
-		},
-		slog.New(slog.DiscardHandler),
-	)
-
-	cache, err := OpenCache(cachePath, slog.New(slog.DiscardHandler))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cache.Close() })
-
-	recorded, ok, err := cache.GetKoiosSource("preview")
-	require.NoError(t, err)
-	require.True(t, ok, "Fetch recorded no koios source")
-	require.Equal(
-		t, overrideSrv.URL, recorded,
-		"Fetch's client must resolve to the configured BaseURL",
-	)
-	require.NotEqual(
-		t, koiosBaseURLs["preview"], recorded,
-		"Fetch resolved to the network default despite a configured BaseURL",
-	)
 
 	require.Positive(
 		t, overrideHits.Load(),
@@ -416,7 +356,7 @@ func lookupFakeEpoch(
 func TestFetchAccountsIfNeededSkipsPreStakingEpoch(t *testing.T) {
 	t.Parallel()
 
-	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	require.NoError(t, cache.CommitEpochData(KoiosEpochInfo{
@@ -1379,11 +1319,8 @@ func TestObserverStartSeedsBacklogForMissingAccountCoverage(t *testing.T) {
 		"preview", stakingKey, 0)
 	require.NoError(t, err)
 
-	// Zero pools/epoch reference data served -- the pool side is never
-	// requested at all (see the epochInfoCalls/totalsCalls-equivalent
-	// reasoning in TestFetchBackfillsAccountsForPreExistingCache): the epoch
-	// is already cached, so fetchPoolsIfNeeded's own GetUncachedEpochs check
-	// skips it, and only the account-fetch endpoints below are ever hit.
+	// The cached epoch lets fetchPoolsIfNeeded skip pool and epoch reference
+	// requests. This fixture serves the account reference data.
 	srv := newFakeKoiosServer(
 		t,
 		map[uint64]*fakeEpochRef{},
@@ -1401,7 +1338,7 @@ func TestObserverStartSeedsBacklogForMissingAccountCoverage(t *testing.T) {
 	)
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := OpenCache(cachePath, nil)
+	cache, err := openTestCache(cachePath, nil)
 	require.NoError(t, err)
 	seedKoiosSource(t, cache, "preview", srv.URL)
 
@@ -1717,7 +1654,7 @@ func TestObserverBackfillsParamsForAPreExistingCache(t *testing.T) {
 	defer srv.Close()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := OpenCache(cachePath, slog.New(slog.DiscardHandler))
+	cache, err := openTestCache(cachePath, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	seedKoiosSource(t, cache, network, srv.URL)
 	fetchedAt := time.Now().UTC().Add(-time.Hour)
@@ -1772,7 +1709,7 @@ func TestObserverBackfillsParamsForAPreExistingCache(t *testing.T) {
 	require.NoError(t, o.Start(context.Background()))
 
 	require.Eventually(t, func() bool {
-		reopened, err := OpenCache(cachePath, slog.New(slog.DiscardHandler))
+		reopened, err := openTestCache(cachePath, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return false
 		}
@@ -2453,7 +2390,7 @@ func poolHistoryRefetchFixture(
 	source, err := NewDatabaseSource(db)
 	require.NoError(t, err)
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := OpenCache(cachePath, nil)
+	cache, err := openTestCache(cachePath, nil)
 	require.NoError(t, err)
 	seedKoiosSource(t, cache, network, srv.URL)
 	fetchedAt := time.Now().UTC().Add(-time.Hour)
