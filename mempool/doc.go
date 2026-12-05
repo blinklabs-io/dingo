@@ -40,13 +40,13 @@
 // burst of queued updates sharing one rebuild, and drop transactions that are
 // confirmed, spend consumed inputs, or have left their validity interval. The
 // chain announces a block before the ledger applies it, so that revalidation
-// can overlap the application and find its snapshot superseded. It is then
-// retried as soon as the ledger publishes the new state, through
-// TxValidationSettledProvider, unless further updates are queued to rebuild,
-// rather than after the failure cooldown, so a transaction an update
-// invalidates leaves the pool (with a remove event) before the next block.
-// Other revalidation failures wait out the cooldown, during which chain updates
-// do not rebuild.
+// can overlap the application and find its snapshot superseded. When the
+// validator implements TxValidationSettledProvider, as LedgerState does, the
+// rebuild is retried as soon as the ledger publishes the new state, unless
+// further updates are queued to rebuild, so a transaction the update
+// invalidates leaves the pool (with a remove event) without waiting for the
+// failure cooldown. A validator without it, and any other revalidation
+// failure, waits out the cooldown, during which chain updates do not rebuild.
 //
 // # Eviction and watermarks
 //

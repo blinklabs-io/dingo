@@ -39,8 +39,12 @@ type transitionValidator struct {
 	*mockValidator
 	inTransition atomic.Bool
 	sessions     atomic.Int64
-	settledMu    sync.Mutex
-	settled      chan struct{}
+	// staleSessions counts sessions that finished after seeing the
+	// transition, so a test can tell a rejected attempt from one still
+	// running.
+	staleSessions atomic.Int64
+	settledMu     sync.Mutex
+	settled       chan struct{}
 }
 
 func newTransitionValidator() *transitionValidator {
@@ -78,8 +82,15 @@ func (v *transitionValidator) WithTxValidationSession(
 	) error,
 ) error {
 	v.sessions.Add(1)
-	stillCurrent := func() bool { return !v.inTransition.Load() }
-	return fn(
+	var sawStale atomic.Bool
+	stillCurrent := func() bool {
+		if v.inTransition.Load() {
+			sawStale.Store(true)
+			return false
+		}
+		return true
+	}
+	err := fn(
 		v.ValidateTxWithOverlay,
 		stillCurrent,
 		func(commit func() error) (bool, error) {
@@ -89,6 +100,10 @@ func (v *transitionValidator) WithTxValidationSession(
 			return true, commit()
 		},
 	)
+	if sawStale.Load() {
+		v.staleSessions.Add(1)
+	}
+	return err
 }
 
 // A chain update is announced before the ledger applies its block, so its
@@ -125,11 +140,14 @@ func TestChainUpdateRebuildRetriesWhenLedgerSettles(t *testing.T) {
 	v.failHashes[hash] = true
 	v.mu.Unlock()
 	v.inTransition.Store(true)
-	before := v.sessions.Load()
+	before := v.staleSessions.Load()
 	m.eventBus.Publish(chain.ChainUpdateEventType, event.Event{})
+	// The rebuild tries twice; both attempts must have finished stale before
+	// the transition ends, or a late attempt could commit and hide whether
+	// the worker retries.
 	testutil.WaitForCondition(t, func() bool {
-		return v.sessions.Load() >= before+2
-	}, 2*time.Second, "chain-update rebuild runs during the transition")
+		return v.staleSessions.Load() >= before+2
+	}, 2*time.Second, "chain-update rebuild is superseded during the transition")
 	require.Len(t, m.Transactions(), 1,
 		"no rebuild commits while the ledger is in transition")
 
