@@ -1056,7 +1056,12 @@ func (lv *LedgerView) PoolPendingParameters(
 	if latest.AddedSlot == effective[0].AddedSlot {
 		// Registrations in one slot cannot be ordered by slot, and the epoch
 		// query's row carries no certificate order. The latest row is pending
-		// only when it is not the row in force.
+		// only when it is not the row in force. Rows are not treated as one
+		// when either one's presence is unknown: a content comparison cannot
+		// tell them apart then, as with a snapshot's current and staged rows
+		// at one slot, and a known pending row must be the one compared. A
+		// single row of unknown presence fails closed whichever branch it
+		// takes.
 		inForce, err := poolRegistrationCertificate(
 			&models.Pool{PoolKeyHash: pkh.Bytes()}, &effective[0],
 		)
@@ -1078,9 +1083,10 @@ func (lv *LedgerView) PoolPendingParameters(
 				errors.Join(pendingErr, inForceErr),
 			)
 		}
-		if bytes.Equal(pendingCbor, inForceCbor) {
+		if bytes.Equal(pendingCbor, inForceCbor) &&
+			latest.PresenceKnown() && effective[0].PresenceKnown() {
 			// The rule compares the certificate with the current parameters.
-			return nil, effectivePresenceError(pkh, &effective[0])
+			return nil, nil
 		}
 	}
 	if !latest.PresenceKnown() {

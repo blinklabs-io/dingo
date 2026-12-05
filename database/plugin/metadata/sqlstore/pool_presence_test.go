@@ -210,3 +210,82 @@ func TestPoolRegistrationReadsLegacyRowsWithoutPresence(t *testing.T) {
 	require.Empty(t, certs[0].PoolMetadata.Url)
 	require.Equal(t, []byte{0x01}, []byte(certs[0].PoolMetadata.Hash))
 }
+
+// TestPoolRegistrationReplayRecordsPresenceOnLegacyRow pins that writing a
+// registration again, by import or by certificate replay, over a row written
+// before the presence migration records the now-known metadata presence on
+// it, as the relays are rewritten with theirs, and that it never changes a
+// presence already recorded.
+func TestPoolRegistrationReplayRecordsPresenceOnLegacyRow(t *testing.T) {
+	t.Parallel()
+	hostname := "relay.example"
+	for _, path := range []string{"certificate", "import"} {
+		for _, stored := range []string{"NULL", "0"} {
+			t.Run(fmt.Sprintf("%s/stored=%s", path, stored), func(t *testing.T) {
+				t.Parallel()
+				store := newManagementTestStore(t)
+				pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(
+					bytes.Repeat([]byte{0x71}, 28),
+				))
+				cert := &lcommon.PoolRegistrationCertificate{
+					CertType: uint(lcommon.CertificateTypePoolRegistration),
+					Operator: pkh,
+					VrfKeyHash: lcommon.VrfKeyHash(lcommon.NewBlake2b256(
+						bytes.Repeat([]byte{0x72}, 32),
+					)),
+					Pledge: 1,
+					Cost:   2,
+					Margin: cbor.Rat{Rat: big.NewRat(1, 2)},
+					RewardAccount: lcommon.AddrKeyHash(lcommon.NewBlake2b224(
+						bytes.Repeat([]byte{0x73}, 28),
+					)),
+					Relays: []lcommon.PoolRelay{{
+						Type:     lcommon.PoolRelayTypeSingleHostName,
+						Hostname: &hostname,
+					}},
+					PoolMetadata: &lcommon.PoolMetadata{
+						Hash: lcommon.PoolMetadataHash{},
+					},
+				}
+				_, err := store.writeDB.Exec(
+					`INSERT INTO pool (id,pool_key_hash) VALUES (1,?)`, pkh.Bytes(),
+				)
+				require.NoError(t, err)
+				_, err = store.writeDB.Exec(
+					`INSERT INTO pool_registration (id,pool_id,pool_key_hash,certificate_id,added_slot,registration_index,vrf_key_hash,reward_account,margin,metadata_url,metadata_hash,metadata_present) VALUES (1,1,?,0,10,0,?,?,'1/2','',X'',`+stored+`)`,
+					pkh.Bytes(), cert.VrfKeyHash[:], cert.RewardAccount[:],
+				)
+				require.NoError(t, err)
+				switch path {
+				case "certificate":
+					_, err := applyPoolRegistrationCertificate(
+						context.Background(), store.writeDB, cert, 0,
+						poolCertPosition{slot: 10}, nil,
+					)
+					require.NoError(t, err)
+				case "import":
+					reg, err := models.PoolRegistrationFromCertificate(cert, 10)
+					require.NoError(t, err)
+					require.NoError(t, store.ImportPool(
+						&models.Pool{
+							PoolKeyHash: pkh[:],
+							VrfKeyHash:  cert.VrfKeyHash[:],
+						},
+						&reg, nil,
+					))
+				}
+				pool, err := store.GetPool(pkh, true, nil)
+				require.NoError(t, err)
+				require.NotNil(t, pool)
+				require.Len(t, pool.Registration, 1)
+				reg := pool.Registration[0]
+				require.Equal(t, uint(1), reg.ID, "the existing row is reused")
+				require.NotNil(t, reg.MetadataPresent)
+				require.Equal(t, stored == "NULL", *reg.MetadataPresent,
+					"a NULL flag takes the replayed presence; a recorded one stays")
+				require.Len(t, reg.Relays, 1)
+				require.NotNil(t, reg.Relays[0].PortPresent)
+			})
+		}
+	}
+}
