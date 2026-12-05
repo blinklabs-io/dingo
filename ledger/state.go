@@ -1880,27 +1880,6 @@ type LedgerState struct {
 	// recycle that request only once without issuing a duplicate batch.
 	blockfetchRequestGeneration        uint64
 	blockfetchPrimaryRequestGeneration uint64
-	// blockfetchRollbackGeneration counts rollbacks that abandon the chain
-	// segment an in-flight blockfetch batch was requested for, without also
-	// superseding that batch. It is published before the truncation, so any
-	// batch that observed an older value was requested against a chain
-	// segment the rollback has since discarded and its blocks must not be
-	// applied.
-	//
-	// Only the locally forged sibling adoption bumps it. The chainsync
-	// rollback paths (handleEventChainsyncRollback, finishForkCandidate)
-	// re-queue the winning fork's headers and restart blockfetch or insert the
-	// validated fork's bodies under chainsyncBlockfetchMutex, which supersedes
-	// the in-flight batch by itself; AdoptLocalForgedSibling does neither -- it
-	// rolls back and adopts from the forge loop, holding only chainsyncMutex.
-	//
-	// Atomic because the bump happens under chainsyncMutex while the read
-	// happens under chainsyncBlockfetchMutex.
-	blockfetchRollbackGeneration atomic.Uint64
-	// blockfetchBatchRollbackGeneration is blockfetchRollbackGeneration as
-	// observed when the current batch was requested. Guarded by
-	// chainsyncBlockfetchMutex, like the rest of the per-batch state.
-	blockfetchBatchRollbackGeneration uint64
 	// blockfetchRequestsInFlight tracks, per connection key (connIdKey), every
 	// dispatched request whose terminal event has not yet been handled. A
 	// slice rather than a single channel: pipelining can leave two requests
@@ -2226,7 +2205,7 @@ type LedgerState struct {
 	// gather-then-submit sequence (collecting raw blocks via iter.Next(),
 	// then handing them to decodeReadChainBatch, which -- when blockPipeline
 	// is non-nil -- Submits every one of them and drains their Results()
-	// before returning) against rollbackChainAndStateDeferred's out-of-band
+	// before returning) against rollbackChainAndStateDeferredDepthIf's out-of-band
 	// rollback path.
 	//
 	// drainBlockPipelineBeforeRollback alone is not enough for that path:
@@ -2237,13 +2216,13 @@ type LedgerState struct {
 	// WaitForDrain observes an empty pipeline and returns immediately, and
 	// the reader can then Submit and apply those raw blocks, from the very
 	// fork chain-selection just decided to abandon, after the rollback
-	// already believed it was safe to proceed. rollbackChainAndStateDeferred
+	// already believed it was safe to proceed. rollbackChainAndStateDeferredDepthIf
 	// (reached from chainsync per-connection handling, never from
 	// ledgerProcessBlocks) has no other way to learn the reader is
 	// mid-gather.
 	//
 	// The reader holds the read lock for exactly the gather-plus-submit
-	// span (see ledgerReadChainIterator); rollbackChainAndStateDeferred holds the
+	// span (see ledgerReadChainIterator); rollbackChainAndStateDeferredDepthIf holds the
 	// write lock from before it calls drainBlockPipelineBeforeRollback
 	// through ls.chain.Rollback, so no gather-then-submit cycle can start,
 	// and none already in flight can reach Submit, while a rollback is
@@ -2267,7 +2246,7 @@ type LedgerState struct {
 	// Undo publication, and primary-chain truncation. Without it, a rollback
 	// can observe a newly committed block before its AfterCommit callback has
 	// reached the ordered lane, publishing Undo before Apply. See
-	// submitBlockApplyDBTxn and rollbackChainAndStateDeferred.
+	// submitBlockApplyDBTxn and rollbackChainAndStateDeferredDepthIf.
 	transactionEventMutex sync.Mutex
 	// untickedClosure holds unpublished Apply events until its certifying RB
 	// commits. Guarded by the LedgerState lock.
@@ -3490,7 +3469,7 @@ const (
 	CloseResultReplayTimeout       = 10 * time.Second
 	// BlockPipelineRollbackDrainTimeout bounds how long an asynchronous
 	// rollback (chainsync fork resolution or a peer-reported rollback --
-	// see rollbackChainAndStateDeferred) waits for ls.blockPipeline to drain
+	// see rollbackChainAndStateDeferredDepthIf) waits for ls.blockPipeline to drain
 	// in-flight decode/validate work before proceeding. See
 	// drainBlockPipelineBeforeRollback's doc comment for what this
 	// protects against and, just as importantly, what it does not.
@@ -4438,8 +4417,8 @@ func (ls *LedgerState) withDestructiveDatabaseTransition(
 // resolveRollbackTarget returns the point a rollback will actually truncate to,
 // applying the same-slot competitor redirect whose rationale is set out at its
 // call site in LedgerState.rollback. Both
-// LedgerState.rollback and rollbackChainAndStateDeferred resolve the target before
-// deciding whether it is legal: rollbackChainAndStateDeferred truncates the primary
+// LedgerState.rollback and rollbackChainAndStateDeferredDepthIf resolve the target before
+// deciding whether it is legal: rollbackChainAndStateDeferredDepthIf truncates the primary
 // chain before it calls rollback, so checking the unresolved point there would
 // let a redirect below a boundary surface only after the chain had already
 // moved.
@@ -4672,7 +4651,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 			tracing.Unsigned("rollback.requested.slot", point.Slot),
 			tracing.Unsigned(
 				"ledger.rollback_generation",
-				ls.blockfetchRollbackGeneration.Load(),
+				ls.chainRollbackGeneration.Load(),
 			),
 		)
 		defer func() {
@@ -5361,7 +5340,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 //
 // Why this matters: ledgerReadChainIterator -- the
 // pipeline's only submitter -- runs on its own goroutine, entirely
-// decoupled from the goroutine that decides a rollback. rollbackChainAndStateDeferred
+// decoupled from the goroutine that decides a rollback. rollbackChainAndStateDeferredDepthIf
 // in particular is reached from chainsync per-connection handling
 // (handleEventChainsyncRollback), the validated fork switch
 // (finishForkCandidate) and local forged-sibling adoption, never from
@@ -5395,7 +5374,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 // cancellable context (e.g. processChainIteratorRollback, driven by
 // ledgerProcessBlocksFromSource's attempt context) does not block a
 // shutdown or restart on the fixed timeout. Callers with no context of
-// their own (rollbackChainAndStateDeferred, reached from chainsync event handling
+// their own (rollbackChainAndStateDeferredDepthIf, reached from chainsync event handling
 // with no ctx threaded through) pass context.Background(), matching
 // decodeReadChainBatch's identical, already-established choice for the
 // same reason.
@@ -5439,30 +5418,7 @@ func (ls *LedgerState) drainBlockPipelineBeforeRollback(
 	)
 }
 
-// rollbackChainAndStateDeferred rewinds the primary chain and ledger state,
-// deferring the chain.update events the rewind produces rather than letting the
-// chain publish them inline. This method is reached from chainsync event
-// handling (handleEventChainsyncRollback), the validated fork switch
-// (finishForkCandidate) and local forged-sibling adoption while chainsyncMutex
-// is held; an inline, back-pressured chain.update publish under that mutex is
-// the drain deadlock (see pendingPublishes). RollbackDeferredWithPreflight
-// enqueues those events on the chain's shared sequencer under c.mutex, so they
-// are ordered against concurrent blockfetch adds in true chain-mutation order
-// (the rollback-before-add guarantee is now chain-wide, not merely within this
-// handler's queue); registering the chain on pubs.chainDrains drains that
-// sequencer after the mutex is released. A nil pubs drains immediately
-// (unlocked / test path).
-func (ls *LedgerState) rollbackChainAndStateDeferred(ctx context.Context,
-	point ocommon.Point,
-	pubs *pendingPublishes,
-) error {
-	_, err := ls.rollbackChainAndStateDeferredDepthIf(
-		ctx, point, pubs, nil,
-	)
-	return err
-}
-
-// rollbackChainAndStateDeferredDepth is rollbackChainAndStateDeferred that also
+// rollbackChainAndStateDeferredDepth rewinds the chain and ledger and
 // returns the number of blocks the chain rollback removed. The count is taken
 // from the blocks chain.RollbackDeferredWithPreflight removed under the chain's
 // own mutex, so a concurrent blockfetch add cannot skew it the way a
@@ -5475,7 +5431,7 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepth(ctx context.Context,
 	return ls.rollbackChainAndStateDeferredDepthIf(ctx, point, pubs, nil)
 }
 
-// rollbackChainAndStateDeferredIf is rollbackChainAndStateDeferred with a
+// rollbackChainAndStateDeferredIf rewinds the chain and ledger with a
 // preflight run under the chain's mutation barrier immediately before the undo
 // emit and truncation, so no concurrent chain change can land between them.
 // Any previous intent is settled before the requested rollback's preflight.
@@ -5491,6 +5447,19 @@ func (ls *LedgerState) rollbackChainAndStateDeferredIf(
 	return err
 }
 
+// rollbackChainAndStateDeferredDepthIf rewinds the primary chain and ledger state,
+// deferring the chain.update events the rewind produces rather than letting the
+// chain publish them inline. This method is reached from chainsync event
+// handling (handleEventChainsyncRollback), the validated fork switch
+// (finishForkCandidate) and local forged-sibling adoption while chainsyncMutex
+// is held; an inline, back-pressured chain.update publish under that mutex is
+// the drain deadlock (see pendingPublishes). RollbackDeferredWithPreflight
+// enqueues those events on the chain's shared sequencer under c.mutex, so they
+// are ordered against concurrent blockfetch adds in true chain-mutation order
+// (the rollback-before-add guarantee is now chain-wide, not merely within this
+// handler's queue); registering the chain on pubs.chainDrains drains that
+// sequencer after the mutex is released. A nil pubs drains immediately
+// (unlocked / test path).
 func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	ctx context.Context,
 	point ocommon.Point,
@@ -5736,7 +5705,7 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 }
 
 // reportFailedLedgerRollbackAfterTruncation handles the one rollback failure
-// that cannot leave the node where it found it. rollbackChainAndStateDeferred
+// that cannot leave the node where it found it. rollbackChainAndStateDeferredDepthIf
 // applies the two halves of a rollback in sequence, and by the time ls.rollback
 // runs the chain truncation is already durable: chain.rollbackLocked deleted
 // the abandoned blocks through their own committed transactions. There is
@@ -5851,7 +5820,7 @@ func (ls *LedgerState) reportFailedLedgerRollbackAfterTruncation(
 // its doc comment), so nothing from *this* attempt is still in flight
 // here. The call is kept anyway as a defensive invariant guard -- the actual
 // cross-goroutine race with the pipeline backlog is closed in
-// rollbackChainAndStateDeferred instead, which is reached from chainsync handling
+// rollbackChainAndStateDeferredDepthIf instead, which is reached from chainsync handling
 // on a different goroutine and has no equivalent synchronous guarantee.
 func (ls *LedgerState) processChainIteratorRollback(
 	ctx context.Context,
@@ -11250,7 +11219,7 @@ func (ls *LedgerState) reconstructTransitionInfo() {
 		// Shelley block on chain is what establishes the real boundary.
 		//
 		// This is not redundant with the currentPParams == nil check below.
-		// rollbackChainAndStateDeferred calls this immediately after setting
+		// rollbackChainAndStateDeferredDepthIf calls this immediately after setting
 		// currentEra, and until ppComputed replaced the old nil test there a
 		// rollback into Byron left currentPParams holding its Shelley value
 		// under a Byron era -- exactly the shape this guard rejects. The guard
@@ -13417,6 +13386,26 @@ func (ls *LedgerState) latestLedgerPrimaryChainAncestor(
 	return ocommon.Point{}, false, nil
 }
 
+// StartupAppliedPrimaryPoint returns the applied point that survives on the
+// selected chain before startup reconciliation and replay. An interrupted
+// rollback can leave the durable ledger tip on the removed chain.
+func (ls *LedgerState) StartupAppliedPrimaryPoint(
+	ctx context.Context,
+) (ocommon.Point, error) {
+	tip, err := ls.ledgerDB().GetTip(nil)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	onPrimary, err := ls.primaryChainContainsPoint(ctx, tip.Point)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	point, _, err := ls.latestLedgerPrimaryChainAncestor(
+		ctx, tip.Point, onPrimary, true,
+	)
+	return point, err
+}
+
 func (ls *LedgerState) GetBlock(point ocommon.Point) (models.Block, error) {
 	return ls.GetBlockContext(context.Background(), point)
 }
@@ -13683,7 +13672,7 @@ func (ls *LedgerState) authoritativeRecentChainPoints(
 			return nil, err
 		}
 		// Tolerating the missing row must not mean offering nothing.
-		// rollbackChainAndStateDeferred rewinds ls.chain (which removes
+		// rollbackChainAndStateDeferredDepthIf rewinds ls.chain (which removes
 		// the rolled-away block rows) before ls.rollback runs, and
 		// ls.rollback only assigns ls.currentTip once its metadata
 		// truncation has committed. For the whole truncation -- tens of

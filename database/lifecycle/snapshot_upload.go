@@ -34,7 +34,7 @@ const snapshotUploadWorkers = 8
 
 // forEachSnapshotUploadFile calls fn on each file's verified handle in
 // publication order, except that each run of consecutive deferred chunk files
-// is processed by at most workers concurrent goroutines, each holding one open
+// is processed by at most snapshotUploadWorkers goroutines, each holding one open
 // file. The run completes before the next file starts, so the manifest, which
 // is last, is only handled after every chunk. The first error cancels the
 // context passed to the other calls and is returned after they finish.
@@ -42,7 +42,6 @@ func forEachSnapshotUploadFile(
 	ctx context.Context,
 	root *os.Root,
 	files []snapshotUploadFile,
-	workers int,
 	fn func(context.Context, snapshotUploadFile, *os.File) error,
 ) error {
 	for i := 0; i < len(files); {
@@ -58,7 +57,7 @@ func forEachSnapshotUploadFile(
 			j++
 		}
 		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(workers)
+		g.SetLimit(snapshotUploadWorkers)
 		for _, f := range files[i:j] {
 			if gctx.Err() != nil {
 				break
@@ -380,7 +379,7 @@ func uploadStagedSnapshot(
 		)
 	}
 	if err := forEachSnapshotUploadFile(
-		ctx, root, files, snapshotUploadWorkers,
+		ctx, root, files,
 		func(ctx context.Context, file snapshotUploadFile, src *os.File) error {
 			return copySnapshotUploadFile(
 				ctx, filepath.Join(stagedDir, file.name), src,
