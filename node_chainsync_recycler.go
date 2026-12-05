@@ -90,24 +90,20 @@ func (n *Node) chainsyncResolvePeerTip(
 	n.chainSelector.RejectPeerTipAdmission(e)
 }
 
-// chainsyncObservePeerRollback synchronously applies a peer rollback into chain
-// selection when Genesis selection is active. This keeps the density frontier
-// ordered before a later AwaitReply and ensures the ChainsyncApplyEligible
-// check immediately following a roll-backward sees the post-rollback state. It
-// returns true when handled synchronously, so the ouroboros layer skips the
-// async PeerRollbackEvent publish to avoid a double update. Unlike
-// chainsyncObservePeerTip there is no peergov touch: only the chain selector
-// subscribes to PeerRollbackEvent.
-//
-// Outside Genesis selection the async path is used unchanged (returns false).
+// chainsyncObservePeerRollback applies a peer rollback to chain selection on
+// the chain-sync callback goroutine, in every selection mode. The roll-forwards
+// that follow are staged on that goroutine too, so a rollback handed to another
+// goroutine could land after them, delete their candidates and set the peer's
+// frontier back to the rollback point. Applying it here also keeps the Genesis
+// density frontier ordered before a later AwaitReply and lets the
+// ChainsyncApplyEligible check that follows see the post-rollback state. It
+// returns true when it handled the rollback, so the ouroboros layer skips the
+// PeerRollbackEvent publish. Unlike chainsyncObservePeerTip there is no peergov
+// touch: only the chain selector consumes PeerRollbackEvent.
 func (n *Node) chainsyncObservePeerRollback(
 	e chainselection.PeerRollbackEvent,
 ) bool {
 	if n.chainSelector == nil {
-		return false
-	}
-	genesisActive, _ := n.chainSelector.GenesisSelectionState()
-	if !genesisActive {
 		return false
 	}
 	n.chainSelector.HandlePeerRollbackEvent(
