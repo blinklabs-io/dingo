@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -722,6 +723,256 @@ func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {
 	require.ErrorContains(t, err, "after its summary")
 }
 
+func TestReferenceGeneratorInterruptedCompletionPinsCapturedPrefix(
+	t *testing.T,
+) {
+	t.Parallel()
+	a, b, c, d := fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2),
+		fmt.Sprintf("%064x", 3), fmt.Sprintf("%064x", 4)
+	capture := interruptedGeneratorCapture(t, a, b, c, d, true)
+	completion, err := capture.interruptedCompletion(4, 2, false)
+	require.NoError(t, err)
+	require.Equal(t, GeneratorCompletion{
+		Interrupted: true,
+		OfferIDs:    []string{a, b, c, d},
+		Pulls:       4,
+		Prepared:    3,
+		Unavailable: 1,
+	}, completion)
+	completion.OfferIDs[0] = d
+	again, err := capture.interruptedCompletion(4, 2, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{a, b, c, d}, again.OfferIDs)
+
+	_, err = capture.interruptedCompletion(3, 2, false)
+	require.ErrorContains(t, err, "bounded offer/pull/prepared population")
+	_, err = capture.interruptedCompletion(4, 1, false)
+	require.ErrorContains(t, err, "session population")
+	_, err = capture.interruptedCompletion(4, 2, true)
+	require.ErrorContains(t, err, "omitted its Plutus calibration")
+}
+
+func TestReferenceGeneratorInterruptedCompletionFailsClosed(t *testing.T) {
+	t.Parallel()
+	a, b, c, d := fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2),
+		fmt.Sprintf("%064x", 3), fmt.Sprintf("%064x", 4)
+
+	empty := &GeneratorCapture{}
+	_, err := empty.interruptedCompletion(4, 2, false)
+	require.ErrorContains(t, err, "positive bounded")
+
+	unfinished := interruptedGeneratorCapture(t, a, b, c, d, false)
+	_, err = unfinished.interruptedCompletion(4, 2, false)
+	require.ErrorContains(t, err, "unavailable-ID trace tail")
+
+	zeroPrepared := &GeneratorCapture{}
+	for _, record := range [][]byte{
+		generatorTrace(t, "SubmissionClientReplyTxIds", "worker", []string{a}, nil),
+		generatorTrace(t, "SubmissionClientUnAcked", "worker", []string{}, nil),
+		generatorTrace(t, "TraceBenchTxSubServReq", "worker", []string{a}, nil),
+		generatorTrace(t, "TraceBenchTxSubServUnav", "worker", []string{a}, nil),
+	} {
+		_, err = zeroPrepared.Observe(record)
+		require.NoError(t, err)
+	}
+	_, err = zeroPrepared.interruptedCompletion(1, 1, false)
+	require.ErrorContains(t, err, "positive bounded")
+
+	completed := interruptedGeneratorCapture(t, a, b, c, d, true)
+	_, err = completed.Observe(generatorTrace(
+		t,
+		"TraceBenchTxSubSummary",
+		"control",
+		nil,
+		map[string]any{
+			"ssTxSent": 3, "ssTxUnavailable": 1, "ssElapsed": 1,
+			"ssThreadwiseTps": []float64{1, 1}, "ssFailures": []string{},
+		},
+	))
+	require.NoError(t, err)
+	_, err = completed.interruptedCompletion(4, 2, false)
+	require.ErrorContains(t, err, "completed summary")
+
+	corrupt := &GeneratorCapture{}
+	_, err = corrupt.Observe(generatorTrace(
+		t,
+		"SubmissionClientReplyTxIds",
+		"worker",
+		[]string{"not-a-hash"},
+		nil,
+	))
+	require.Error(t, err)
+	_, err = corrupt.interruptedCompletion(1, 1, false)
+	require.Error(t, err)
+}
+
+func TestReferenceGeneratorInterruptClassifiesOnlyItsOwnedStop(t *testing.T) {
+	id := fmt.Sprintf("%064x", 1)
+	start := func(t *testing.T) (*ReferenceGenerator, context.Context) {
+		t.Helper()
+		directory := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		t.Cleanup(cancel)
+		process, err := StartCommand(
+			ctx,
+			fixtureSpec(t),
+			directory,
+			NewJournal(io.Discard),
+			nil,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop, cancel := context.WithTimeout(
+				context.WithoutCancel(t.Context()),
+				5*time.Second,
+			)
+			defer cancel()
+			_ = process.Stop(stop)
+		})
+		return &ReferenceGenerator{
+			Process: process,
+			plan: GeneratorPlan{
+				Process:        process.Spec,
+				DeclaredOffers: 1,
+				MinimumPulls:   1,
+			},
+			sessions: 1,
+			capture: GeneratorCapture{
+				offers:          map[string]uint64{id: 1},
+				pulls:           1,
+				pullIDs:         map[string]uint64{id: 1},
+				prepared:        1,
+				expectedMissing: map[string][]string{},
+				sessionThreads:  map[string]bool{"worker": true},
+			},
+			done: make(chan struct{}),
+		}, ctx
+	}
+
+	owned, ownedCtx := start(t)
+	windowEnd := time.Now().Add(5 * time.Second)
+	type finishResult struct {
+		completion GeneratorCompletion
+		err        error
+	}
+	finished := make(chan finishResult, 1)
+	go func() {
+		completion, err := owned.Finish(ownedCtx, windowEnd)
+		finished <- finishResult{completion: completion, err: err}
+	}()
+	stop, cancelStop := context.WithTimeout(
+		context.WithoutCancel(t.Context()),
+		5*time.Second,
+	)
+	require.NoError(t, owned.Interrupt(stop, time.Now()))
+	cancelStop()
+	result := <-finished
+	require.NoError(t, result.err)
+	require.True(t, result.completion.Interrupted)
+	require.Equal(t, []string{id}, result.completion.OfferIDs)
+	require.True(t, owned.Process.OwnerStopInitiated())
+
+	completed, completedCtx := start(t)
+	completed.capture.summary = &GeneratorSummary{
+		Sent:          1,
+		Unavailable:   0,
+		Elapsed:       1,
+		ThreadwiseTPS: []float64{1},
+		Failures:      []string{},
+	}
+	completed.capture.summaryAt = time.Now().Add(-time.Second)
+	completedEnd := time.Now().Add(5 * time.Second)
+	completedFinished := make(chan finishResult, 1)
+	go func() {
+		completion, err := completed.Finish(completedCtx, completedEnd)
+		completedFinished <- finishResult{completion: completion, err: err}
+	}()
+	completedStop, cancelCompletedStop := context.WithTimeout(
+		context.WithoutCancel(t.Context()),
+		5*time.Second,
+	)
+	require.NoError(t, completed.Interrupt(completedStop, time.Now()))
+	cancelCompletedStop()
+	completedResult := <-completedFinished
+	require.NoError(t, completedResult.err)
+	require.False(t, completedResult.completion.Interrupted)
+	require.Equal(t, []string{id}, completedResult.completion.OfferIDs)
+	require.True(t, completed.Process.OwnerStopInitiated())
+
+	late, lateCtx := start(t)
+	late.capture.summary = &GeneratorSummary{
+		Sent:          1,
+		Unavailable:   0,
+		Elapsed:       1,
+		ThreadwiseTPS: []float64{1},
+		Failures:      []string{},
+	}
+	late.capture.summaryAt = time.Now().Add(time.Minute)
+	lateEnd := time.Now().Add(5 * time.Second)
+	lateFinished := make(chan finishResult, 1)
+	go func() {
+		completion, err := late.Finish(lateCtx, lateEnd)
+		lateFinished <- finishResult{completion: completion, err: err}
+	}()
+	lateStop, cancelLateStop := context.WithTimeout(
+		context.WithoutCancel(t.Context()),
+		5*time.Second,
+	)
+	require.NoError(t, late.Interrupt(lateStop, time.Now()))
+	cancelLateStop()
+	lateResult := <-lateFinished
+	require.ErrorContains(t, lateResult.err, "completed summary")
+	require.True(t, late.Process.OwnerStopInitiated())
+
+	direct, directCtx := start(t)
+	directEnd := time.Now().Add(5 * time.Second)
+	directFinished := make(chan finishResult, 1)
+	go func() {
+		completion, err := direct.Finish(directCtx, directEnd)
+		directFinished <- finishResult{completion: completion, err: err}
+	}()
+	directStop, cancelDirectStop := context.WithTimeout(
+		context.WithoutCancel(t.Context()),
+		5*time.Second,
+	)
+	require.NoError(t, direct.Process.Stop(directStop))
+	cancelDirectStop()
+	directResult := <-directFinished
+	require.Error(t, directResult.err)
+	require.False(t, directResult.completion.Interrupted)
+}
+
+func interruptedGeneratorCapture(
+	t *testing.T,
+	a, b, c, d string,
+	finishUnavailable bool,
+) *GeneratorCapture {
+	t.Helper()
+	capture := &GeneratorCapture{}
+	records := [][]byte{
+		generatorTrace(t, "SubmissionClientReplyTxIds", "worker-a", []string{b, a}, nil),
+		generatorTrace(t, "SubmissionClientReplyTxIds", "worker-b", []string{d, c}, nil),
+		generatorTrace(t, "SubmissionClientUnAcked", "worker-a", []string{a, b}, nil),
+		generatorTrace(t, "SubmissionClientUnAcked", "worker-b", []string{c}, nil),
+		generatorTrace(t, "TraceBenchTxSubServReq", "worker-a", []string{a, b}, nil),
+		generatorTrace(t, "TraceBenchTxSubServReq", "worker-b", []string{c, d}, nil),
+	}
+	if finishUnavailable {
+		records = append(records, generatorTrace(
+			t,
+			"TraceBenchTxSubServUnav",
+			"worker-b",
+			[]string{d},
+			nil,
+		))
+	}
+	for _, record := range records {
+		_, err := capture.Observe(record)
+		require.NoError(t, err)
+	}
+	return capture
+}
+
 func TestReferenceGeneratorCapturesOnlyUniqueSetupBoundary(t *testing.T) {
 	t.Parallel()
 	var capture GeneratorCapture
@@ -960,14 +1211,14 @@ func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 		empty.Verify(1, 1, 0, 1),
 		"a clean exit with no real workload cannot establish successful setup",
 	)
-	var legacy GeneratorCapture
-	_, err := legacy.Observe(
+	var inactive GeneratorCapture
+	_, err := inactive.Observe(
 		generatorTrace(t, "TraceBenchTxSubStart", "worker", []string{id}, nil),
 	)
 	require.NoError(t, err)
 	require.Error(
 		t,
-		legacy.Verify(1, 1, 0, 1),
-		"unused legacy stages cannot replace active announcements",
+		inactive.Verify(1, 1, 0, 1),
+		"inactive stages cannot replace active announcements",
 	)
 }

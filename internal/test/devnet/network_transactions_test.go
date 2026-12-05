@@ -185,6 +185,226 @@ func TestValidWorkloadCannotPassWithOnlyServingOrCollateralInclusion(
 	)
 }
 
+func TestClassifyActualGeneratorOutcomesUsesExactAnnouncedCohort(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	rows := []experiment.TransactionOutcome{
+		{
+			Hash:  hash(1),
+			State: "confirmed",
+			Inclusions: []experiment.InclusionFact{{
+				Stable: true, Applied: true, DeclaredValid: true,
+			}},
+		},
+		{Hash: hash(2), State: "rejected"},
+		{Hash: hash(3), State: "outstanding"},
+	}
+	got, err := classifyActualGeneratorOutcomes(
+		rows,
+		[]string{hash(1), hash(2), hash(3)},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeExpectation{
+		Confirmed: 1, ConfirmedValid: 1, Rejected: 1, Outstanding: 1,
+	}, got)
+}
+
+func TestClassifyActualGeneratorOutcomesFailsClosed(t *testing.T) {
+	t.Parallel()
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	validRows := func() []experiment.TransactionOutcome {
+		return []experiment.TransactionOutcome{
+			{
+				Hash:  hash(1),
+				State: "confirmed",
+				Inclusions: []experiment.InclusionFact{{
+					Stable: true, Applied: true, DeclaredValid: true,
+				}},
+			},
+			{Hash: hash(2), State: "outstanding"},
+		}
+	}
+	tests := map[string]struct {
+		rows         func() []experiment.TransactionOutcome
+		offers       []string
+		unattributed []experiment.AdmissionFact
+		want         string
+	}{
+		"empty cohort": {
+			rows: validRows, want: "no announced identities",
+		},
+		"noncanonical cohort identity": {
+			rows: validRows, offers: []string{"not-a-hash"},
+			want: "noncanonical identity",
+		},
+		"unsorted cohort": {
+			rows: validRows, offers: []string{hash(2), hash(1)},
+			want: "not sorted and unique",
+		},
+		"duplicate cohort identity": {
+			rows: validRows, offers: []string{hash(1), hash(1)},
+			want: "not sorted and unique",
+		},
+		"unattributed admission": {
+			rows: validRows, offers: []string{hash(1), hash(2)},
+			unattributed: []experiment.AdmissionFact{{
+				Source: "node", Submission: 1, Outcome: "rejected",
+			}},
+			want: "unattributed admissions",
+		},
+		"noncanonical row identity": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[0].Hash = "not-a-hash"
+				return rows
+			},
+			offers: []string{hash(1), hash(2)}, want: "noncanonical identity",
+		},
+		"duplicate outcome identity": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[1].Hash = rows[0].Hash
+				return rows
+			},
+			offers: []string{hash(1), hash(2)}, want: "duplicate identity",
+		},
+		"undeclared outcome identity": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[1].Hash = hash(3)
+				return rows
+			},
+			offers: []string{hash(1), hash(2)}, want: "undeclared identity",
+		},
+		"missing outcome identity": {
+			rows: func() []experiment.TransactionOutcome {
+				return validRows()[:1]
+			},
+			offers: []string{hash(1), hash(2)}, want: "cover every announced identity",
+		},
+		"unknown outcome": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[1].State = "lost"
+				return rows
+			},
+			offers: []string{hash(1), hash(2)}, want: "unknown actual generator outcome",
+		},
+		"confirmed without stable inclusion": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[0].Inclusions[0].Stable = false
+				return rows
+			},
+			offers: []string{hash(1), hash(2)},
+			want:   "lacks a stable applied valid inclusion",
+		},
+		"confirmed without applied inclusion": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[0].Inclusions[0].Applied = false
+				return rows
+			},
+			offers: []string{hash(1), hash(2)},
+			want:   "lacks a stable applied valid inclusion",
+		},
+		"confirmed without declared-valid inclusion": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[0].Inclusions[0].DeclaredValid = false
+				return rows
+			},
+			offers: []string{hash(1), hash(2)},
+			want:   "lacks a stable applied valid inclusion",
+		},
+		"unknown admission outcome": {
+			rows: func() []experiment.TransactionOutcome {
+				rows := validRows()
+				rows[1].Admissions = []experiment.AdmissionFact{{
+					Source: "node", Submission: 1, Outcome: "unknown",
+				}}
+				return rows
+			},
+			offers: []string{hash(1), hash(2)},
+			want:   "unknown admission outcome",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := classifyActualGeneratorOutcomes(
+				test.rows(),
+				test.offers,
+				test.unattributed,
+			)
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+}
+
+func TestClassifyActualGeneratorOutcomesRejectsTerminalAdmissionFailures(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := fmt.Sprintf("%064x", 1)
+	for _, outcome := range []string{
+		"invalid",
+		"capacity",
+		"rejected",
+		"transient",
+		"infrastructure",
+		"cancelled",
+	} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			_, err := classifyActualGeneratorOutcomes(
+				[]experiment.TransactionOutcome{{
+					Hash:  hash,
+					State: "outstanding",
+					Admissions: []experiment.AdmissionFact{{
+						Source: "node", Submission: 1, Outcome: outcome,
+					}},
+				}},
+				[]string{hash},
+				nil,
+			)
+			require.ErrorContains(t, err, "terminal admission failure "+outcome)
+		})
+	}
+}
+
+func TestClassifyActualGeneratorOutcomesAcceptsSuccessfulAdmissions(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	rows := make([]experiment.TransactionOutcome, 3)
+	for i, outcome := range []string{"admitted", "duplicate", "already_applied"} {
+		rows[i] = experiment.TransactionOutcome{
+			Hash:  hash(i + 1),
+			State: "confirmed",
+			Admissions: []experiment.AdmissionFact{{
+				Source: "node", Submission: uint64(i + 1), Outcome: outcome,
+			}},
+			Inclusions: []experiment.InclusionFact{{
+				Stable: true, Applied: true, DeclaredValid: true,
+			}},
+		}
+	}
+	got, err := classifyActualGeneratorOutcomes(
+		rows,
+		[]string{hash(1), hash(2), hash(3)},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeExpectation{
+		Confirmed: 3, ConfirmedValid: 3,
+	}, got)
+}
+
 func TestReferenceAdmissionsReplaySealedManagedSourceIntoOutcomes(
 	t *testing.T,
 ) {

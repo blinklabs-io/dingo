@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -245,6 +246,14 @@ type ReferenceGenerator struct {
 	capture  GeneratorCapture
 	setup    chan GeneratorEvent
 	done     chan struct{}
+
+	interruptMu sync.Mutex
+	interrupt   *generatorInterruption
+}
+
+type generatorInterruption struct {
+	observedAt time.Time
+	stopped    chan error
 }
 
 // StartGenerator starts the real NtN generator after network readiness. A
@@ -1338,23 +1347,152 @@ func verifyGeneratorScriptTargets(
 	return uint64(len(targets)), nil
 }
 
-// Finish checks the source barrier after all submission workers, complete pipe
-// capture and a clean process exit. Reference stdout rendering/write failures
-// are reported on stderr even when the generator continues; they invalidate
-// this recording independently of the final submission statistics.
+// Interrupt stops the exact owned generator after a selected-chain target is
+// observed. Finish classifies the result as interrupted only when Stop actually
+// delivers SIGTERM through the owned pidfd.
+func (g *ReferenceGenerator) Interrupt(
+	ctx context.Context,
+	observedAt time.Time,
+) error {
+	if g.Process == nil || observedAt.IsZero() {
+		return errors.New(
+			"reference generator interruption lacks its owned process or observation time",
+		)
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		return errors.New(
+			"reference generator interruption requires a shutdown deadline",
+		)
+	}
+	g.interruptMu.Lock()
+	if g.interrupt != nil {
+		g.interruptMu.Unlock()
+		return errors.New("reference generator interruption is already requested")
+	}
+	request := &generatorInterruption{
+		observedAt: observedAt,
+		stopped:    make(chan error, 1),
+	}
+	g.interrupt = request
+	g.interruptMu.Unlock()
+	err := g.Process.Stop(ctx)
+	request.stopped <- err
+	close(request.stopped)
+	return err
+}
+
+// Finish checks the source barrier after all submission workers and complete
+// pipe capture. Natural completion retains the full fixed-window population
+// and summary contract; an owned interruption verifies the captured prefix.
 func (g *ReferenceGenerator) Finish(
 	ctx context.Context,
 	windowEnd time.Time,
-) error {
+) (GeneratorCompletion, error) {
 	defer close(g.done)
-	if err := g.Process.Wait(ctx); err != nil {
-		return err
+	waitErr := g.Process.Wait(ctx)
+	g.interruptMu.Lock()
+	interruption := g.interrupt
+	g.interruptMu.Unlock()
+	if interruption == nil {
+		return g.finishComplete(waitErr, windowEnd)
+	}
+	stopErr := <-interruption.stopped
+	if !g.Process.OwnerStopInitiated() {
+		return g.finishComplete(waitErr, windowEnd)
+	}
+	if stopErr != nil {
+		return GeneratorCompletion{}, stopErr
 	}
 	if !g.Process.CompletedBefore(windowEnd) {
-		return errors.New(
+		return GeneratorCompletion{}, errors.New(
+			"interrupted reference generator did not finish execution and capture inside its fixed offer window",
+		)
+	}
+	if err := g.verifyStderrIntegrity(); err != nil {
+		return GeneratorCompletion{}, err
+	}
+	completion, fullErr := g.capture.fullCompletion(
+		g.plan.DeclaredOffers,
+		g.plan.MinimumPulls,
+		g.plan.ExpectedUnavailable,
+		g.sessions,
+		nil,
+	)
+	if fullErr == nil && completion.SummaryAt != nil &&
+		completion.SummaryAt.Before(interruption.observedAt) {
+		if g.plan.PlutusWorkload != nil {
+			if err := g.capture.validatePlutusWorkload(
+				g.plan.PlutusWorkload.Workload,
+				g.plan.PlutusWorkload.Budget,
+			); err != nil {
+				return GeneratorCompletion{}, err
+			}
+		}
+		return completion, nil
+	}
+	if !interruption.observedAt.Before(windowEnd) {
+		return GeneratorCompletion{}, errors.New(
+			"reference generator interruption was not observed inside its fixed offer window",
+		)
+	}
+	completion, err := g.capture.interruptedCompletion(
+		g.plan.DeclaredOffers,
+		g.sessions,
+		g.plan.PlutusWorkload != nil,
+	)
+	if err != nil {
+		return GeneratorCompletion{}, err
+	}
+	if g.plan.PlutusWorkload != nil {
+		if err = g.capture.validatePlutusWorkload(
+			g.plan.PlutusWorkload.Workload,
+			g.plan.PlutusWorkload.Budget,
+		); err != nil {
+			return GeneratorCompletion{}, err
+		}
+	}
+	return completion, nil
+}
+
+func (g *ReferenceGenerator) finishComplete(
+	waitErr error,
+	windowEnd time.Time,
+) (GeneratorCompletion, error) {
+	if waitErr != nil {
+		return GeneratorCompletion{}, waitErr
+	}
+	if !g.Process.CompletedBefore(windowEnd) {
+		return GeneratorCompletion{}, errors.New(
 			"reference generator did not finish execution and capture inside its fixed offer window",
 		)
 	}
+	if err := g.verifyStderrIntegrity(); err != nil {
+		return GeneratorCompletion{}, err
+	}
+	completion, err := g.capture.fullCompletion(
+		g.plan.DeclaredOffers,
+		g.plan.MinimumPulls,
+		g.plan.ExpectedUnavailable,
+		g.sessions,
+		nil,
+	)
+	if err != nil {
+		return GeneratorCompletion{}, err
+	}
+	if g.plan.PlutusWorkload != nil {
+		if err = g.capture.validatePlutusWorkload(
+			g.plan.PlutusWorkload.Workload,
+			g.plan.PlutusWorkload.Budget,
+		); err != nil {
+			return GeneratorCompletion{}, err
+		}
+	}
+	return completion, nil
+}
+
+// Reference stdout rendering/write failures are reported on stderr even when
+// the generator continues, so they independently invalidate the recording.
+func (g *ReferenceGenerator) verifyStderrIntegrity() error {
 	path := filepath.Join(
 		g.Process.directory,
 		fmt.Sprintf(
@@ -1388,21 +1526,6 @@ func (g *ReferenceGenerator) Finish(
 		if readErr != nil {
 			return readErr
 		}
-	}
-	if err = g.capture.VerifyPlutus(
-		g.plan.DeclaredOffers,
-		g.plan.MinimumPulls,
-		g.plan.ExpectedUnavailable,
-		g.sessions,
-		nil,
-	); err != nil {
-		return err
-	}
-	if g.plan.PlutusWorkload != nil {
-		return g.capture.validatePlutusWorkload(
-			g.plan.PlutusWorkload.Workload,
-			g.plan.PlutusWorkload.Budget,
-		)
 	}
 	return nil
 }

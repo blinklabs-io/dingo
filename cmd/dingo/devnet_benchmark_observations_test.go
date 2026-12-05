@@ -240,6 +240,37 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 	)
 }
 
+func TestLiveBlockTargetUsesActualGeneratorOutcomePopulation(t *testing.T) {
+	t.Parallel()
+	target := uint64(8)
+	p := liveDevnetBenchmark{
+		TransactionCount:      3,
+		TransactionsPerSecond: 2.5,
+		MinimumUTxOLovelace:   1_000_000,
+		Termination: &experiment.ChainTermination{
+			BlockSynced: &target,
+		},
+	}
+	names := []string{"dingo", "reference"}
+	_, outcomes, err := p.valueWorkloadParameters(names)
+	require.NoError(t, err)
+	require.Equal(t, map[string]devnet.OutcomeExpectation{
+		"dingo": {
+			Population: devnet.OutcomePopulationActualGeneratorOffers,
+		},
+		"reference": {
+			Population: devnet.OutcomePopulationActualGeneratorOffers,
+		},
+	}, outcomes)
+
+	p.ExpectedOutcomes = map[string]devnet.OutcomeExpectation{
+		"dingo":     {Confirmed: 3, ConfirmedValid: 3},
+		"reference": {Confirmed: 3, ConfirmedValid: 3},
+	}
+	_, _, err = p.valueWorkloadParameters(names)
+	require.ErrorContains(t, err, "cannot declare static outcome counts")
+}
+
 func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 	t.Parallel()
 	workload := experiment.ValueWorkloadEvidence{

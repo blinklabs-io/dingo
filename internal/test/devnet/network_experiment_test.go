@@ -146,6 +146,55 @@ func TestNetworkExperimentValidatesSelectedChainTermination(t *testing.T) {
 	require.ErrorContains(t, plan.Validate(), "exactly one")
 }
 
+func TestNetworkExperimentBindsBlockTerminationToActualGeneratorOutcomes(
+	t *testing.T,
+) {
+	t.Parallel()
+	target := uint64(1)
+	plan := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("reference", 5102, false, false),
+	)
+	plan.Workload = "reference"
+	plan.MinimumNewBlocks = 1
+	plan.IOProfile = &experiment.IOProfileResolution{}
+	plan.Termination = &experiment.ChainTermination{BlockSynced: &target}
+	plan.Generator = &experiment.GeneratorPlan{Target: "dingo"}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"requires actual generator outcomes for every eligible node",
+	)
+
+	plan.Nodes[0].Outcomes = &OutcomeExpectation{
+		Population: OutcomePopulationActualGeneratorOffers,
+		Confirmed:  1,
+	}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"require zero static counts",
+	)
+
+	plan.Nodes[0].Outcomes = &OutcomeExpectation{Population: "unknown"}
+	require.ErrorContains(t, plan.Validate(), "unknown workload outcome population")
+
+	plan.Nodes[0].Outcomes = &OutcomeExpectation{
+		Population: OutcomePopulationActualGeneratorOffers,
+	}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"requires generator prelaunch",
+	)
+	plan.Termination = &experiment.ChainTermination{SlotSynced: &target}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"require zero static counts and an owned block-target generator",
+	)
+}
+
 func TestGeneratorPrelaunchTimingMatchesWorkbench(t *testing.T) {
 	t.Parallel()
 	start := time.Now().UTC().Round(0).Add(time.Minute)
@@ -222,6 +271,12 @@ func TestGeneratorPrelaunchRejectsUnsupportedContracts(t *testing.T) {
 	plutusGenerator.PlutusWorkload = &experiment.PlutusWorkloadEvidence{}
 	plutus.Generator = &plutusGenerator
 	require.NoError(t, validateGeneratorPrelaunch(plutus))
+	block := base
+	blockTarget := uint64(1)
+	block.Termination = &experiment.ChainTermination{
+		BlockSynced: &blockTarget,
+	}
+	require.NoError(t, validateGeneratorPrelaunch(block))
 	require.NoError(t, validateGeneratorPrelaunch(NetworkExperiment{}))
 	for name, change := range map[string]func(*NetworkExperiment){
 		"zero system start": func(p *NetworkExperiment) {
@@ -243,9 +298,6 @@ func TestGeneratorPrelaunchRejectsUnsupportedContracts(t *testing.T) {
 		},
 		"epoch query baseline": func(p *NetworkExperiment) {
 			p.MinimumEpochTransitions = 1
-		},
-		"block termination": func(p *NetworkExperiment) {
-			p.Termination = &experiment.ChainTermination{BlockSynced: &slot}
 		},
 		"zero future offset": func(p *NetworkExperiment) {
 			p.IOProfile.Genesis.FutureOffsetNS = 0

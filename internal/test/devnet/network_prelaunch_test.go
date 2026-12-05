@@ -224,13 +224,20 @@ func TestPrelaunchBoundaryRequiresSamplerCoverageAndReadiness(t *testing.T) {
 	}
 	measurement := beginPrelaunchMeasurement(plan)
 	start := measurement.Start
+	armed := false
 	err := measurement.record(
 		context.Background(),
 		journal,
 		plan,
 		readiness,
+		func() error {
+			armed = true
+			require.False(t, time.Now().Before(boundary))
+			return nil
+		},
 	)
 	require.NoError(t, err)
+	require.True(t, armed)
 	require.True(t, start.Equal(boundary))
 	require.False(t, time.Now().Before(boundary))
 
@@ -241,8 +248,21 @@ func TestPrelaunchBoundaryRequiresSamplerCoverageAndReadiness(t *testing.T) {
 		experiment.NewJournal(&bytes.Buffer{}),
 		plan,
 		late,
+		func() error {
+			require.Fail(t, "termination armed with invalid readiness")
+			return nil
+		},
 	)
 	require.ErrorContains(t, err, "before system start")
+
+	err = measurement.record(
+		context.Background(),
+		experiment.NewJournal(&bytes.Buffer{}),
+		plan,
+		readiness,
+		nil,
+	)
+	require.ErrorContains(t, err, "lacks selected-chain termination arming")
 
 	first := make(chan time.Time, 1)
 	second := make(chan time.Time, 1)

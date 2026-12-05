@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/devnet"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,48 @@ func TestPrepareLiveDevnetExecutesPinnedPlutusProfile(t *testing.T) {
 	require.Equal(t, external, trial.ReferenceTracer.ProfileInputs)
 	for path, digest := range external {
 		require.Equal(t, digest, trial.ReferenceTracer.Process.InputFiles[path])
+	}
+}
+
+func TestPrepareLiveDevnetBindsBlockTargetGeneratorCohort(t *testing.T) {
+	plan := livePlutusPreparationPlan(t)
+	block := uint64(1)
+	plan.IOProfile.Lifecycle.ShutdownOnBlockSynced = &block
+
+	resolvedInput := plan.IOProfile.Inputs["resolved-profile"]
+	resolvedRaw, err := os.ReadFile(resolvedInput.Path)
+	require.NoError(t, err)
+	var resolved map[string]any
+	require.NoError(t, json.Unmarshal(resolvedRaw, &resolved))
+	resolved["node"].(map[string]any)["shutdown_on_block_synced"] = block
+	resolvedRaw, err = json.Marshal(resolved)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(resolvedInput.Path, resolvedRaw, 0o600))
+	resolvedInput.SHA256, err = experiment.FileSHA256(resolvedInput.Path)
+	require.NoError(t, err)
+	plan.IOProfile.Inputs["resolved-profile"] = resolvedInput
+
+	trial, err := prepareLiveDevnet(context.Background(), plan)
+	require.NoError(t, err)
+	defer releasePreparedTracerLease(t, trial)
+	require.NoError(t, trial.Validate())
+	require.NotNil(t, trial.Termination)
+	require.Equal(t, block, *trial.Termination.BlockSynced)
+	require.NotNil(t, trial.GeneratorPrelaunch)
+	require.NotNil(t, trial.GeneratedGenesisBaseline)
+	require.NotNil(t, trial.Generator)
+	for _, node := range trial.Nodes {
+		if !node.Eligible {
+			continue
+		}
+		require.NotNil(t, node.Outcomes)
+		require.Equal(
+			t,
+			devnet.OutcomeExpectation{
+				Population: devnet.OutcomePopulationActualGeneratorOffers,
+			},
+			*node.Outcomes,
+		)
 	}
 }
 

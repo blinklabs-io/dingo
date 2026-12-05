@@ -2062,13 +2062,26 @@ func (p liveDevnetBenchmark) valueWorkloadParameters(
 		)
 	}
 	workload.InitialFundingOutputs = actualFunding
+	actualGeneratorOutcomes := p.Termination != nil &&
+		p.Termination.BlockSynced != nil
 	outcomes := p.ExpectedOutcomes
+	if actualGeneratorOutcomes && outcomes != nil {
+		return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+			"block-target IO workload cannot declare static outcome counts",
+		)
+	}
 	if outcomes == nil {
 		outcomes = make(map[string]devnet.OutcomeExpectation, len(names))
 		for _, name := range names {
-			outcomes[name] = devnet.OutcomeExpectation{
-				Confirmed:      p.TransactionCount,
-				ConfirmedValid: p.TransactionCount,
+			if actualGeneratorOutcomes {
+				outcomes[name] = devnet.OutcomeExpectation{
+					Population: devnet.OutcomePopulationActualGeneratorOffers,
+				}
+			} else {
+				outcomes[name] = devnet.OutcomeExpectation{
+					Confirmed:      p.TransactionCount,
+					ConfirmedValid: p.TransactionCount,
+				}
 			}
 		}
 	}
@@ -2082,6 +2095,22 @@ func (p liveDevnetBenchmark) valueWorkloadParameters(
 		if !ok || outcome.ConfirmedValid > outcome.Confirmed {
 			return experiment.ValueWorkloadEvidence{}, nil, errors.New(
 				"live workload has missing or inconsistent node outcomes",
+			)
+		}
+		if actualGeneratorOutcomes {
+			if outcome.Population !=
+				devnet.OutcomePopulationActualGeneratorOffers ||
+				outcome.Confirmed != 0 || outcome.ConfirmedValid != 0 ||
+				outcome.Rejected != 0 || outcome.Outstanding != 0 {
+				return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+					"block-target IO workload outcomes must use the actual generator cohort",
+				)
+			}
+			continue
+		}
+		if outcome.Population != "" {
+			return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+				"fixed-window IO workload cannot use a runtime outcome population",
 			)
 		}
 		remaining := p.TransactionCount
@@ -2834,9 +2863,12 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		return p, err
 	}
 	if termination != nil && termination.BlockSynced != nil {
-		return p, errors.New(
-			"IO profile block shutdown requires an interruption-aware generator and outcome contract",
-		)
+		if profile.Genesis.FutureOffsetNS <= 0 {
+			return p, errors.New(
+				"IO profile block shutdown requires a positive generator prelaunch interval",
+			)
+		}
+		p.PrelaunchGenerator = true
 	}
 	if termination != nil && termination.SlotSynced != nil &&
 		profile.Lifecycle.ShutdownTimeNS != nil &&

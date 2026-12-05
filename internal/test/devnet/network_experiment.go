@@ -110,6 +110,17 @@ type NetworkExperiment struct {
 	referenceTracerPortLease *ManagedReferenceTracerPortLease
 }
 
+type generatorRunResult struct {
+	completion experiment.GeneratorCompletion
+	err        error
+}
+
+type selectedTerminationResult struct {
+	snapshots  []ChainSnapshot
+	observedAt time.Time
+	err        error
+}
+
 // BindManagedReferenceTracerPortLease retains a prepared tracer reservation
 // through execution. RunNetworkExperiment owns and releases a bound lease.
 func BindManagedReferenceTracerPortLease(
@@ -233,6 +244,7 @@ func (p NetworkExperiment) Validate() error {
 	addresses := make(map[string]bool)
 	eligible := 0
 	references := 0
+	actualGeneratorOutcomes := 0
 	for _, n := range p.Nodes {
 		if n.Process.Name == "benchmark-collector" {
 			return errors.New(
@@ -301,6 +313,23 @@ func (p NetworkExperiment) Validate() error {
 					"eligible node lacks explicit workload outcome expectations",
 				)
 			}
+			switch n.Outcomes.Population {
+			case "":
+			case OutcomePopulationActualGeneratorOffers:
+				if n.Outcomes.Confirmed != 0 ||
+					n.Outcomes.ConfirmedValid != 0 ||
+					n.Outcomes.Rejected != 0 ||
+					n.Outcomes.Outstanding != 0 ||
+					p.Generator == nil || p.Termination == nil ||
+					p.Termination.BlockSynced == nil {
+					return errors.New(
+						"actual generator outcomes require zero static counts and an owned block-target generator",
+					)
+				}
+				actualGeneratorOutcomes++
+			default:
+				return errors.New("unknown workload outcome population")
+			}
 			if p.Workload == "corpus" && n.RequiredPoint == nil {
 				return errors.New(
 					"corpus replay requires an explicit final full point for each eligible node",
@@ -364,6 +393,19 @@ func (p NetworkExperiment) Validate() error {
 	if eligible == 0 {
 		return errors.New(
 			"network measurement requires at least one explicitly eligible node",
+		)
+	}
+	requiresActualGeneratorOutcomes := p.IOProfile != nil &&
+		p.Generator != nil && p.Termination != nil &&
+		p.Termination.BlockSynced != nil
+	if requiresActualGeneratorOutcomes && actualGeneratorOutcomes != eligible {
+		return errors.New(
+			"block-target IO workload requires actual generator outcomes for every eligible node",
+		)
+	}
+	if requiresActualGeneratorOutcomes && p.GeneratorPrelaunch == nil {
+		return errors.New(
+			"block-target IO workload requires generator prelaunch",
 		)
 	}
 	switch p.Workload {
@@ -862,18 +904,23 @@ func validateGeneratorPrelaunch(p NetworkExperiment) error {
 	hasManagedWorkload := p.Generator != nil &&
 		(p.Generator.ValueWorkload != nil) !=
 			(p.Generator.PlutusWorkload != nil)
+	slotTermination := p.Termination != nil &&
+		p.Termination.SlotSynced != nil &&
+		p.Termination.BlockSynced == nil &&
+		p.IOProfile != nil &&
+		p.IOProfile.Lifecycle.ShutdownTimeNS != nil &&
+		*p.IOProfile.Lifecycle.ShutdownTimeNS ==
+			p.IOProfile.Lifecycle.GeneratorDurationNS
+	blockTermination := p.Termination != nil &&
+		p.Termination.BlockSynced != nil &&
+		p.Termination.SlotSynced == nil
 	if prelaunch.SystemStart.IsZero() || p.Workload != "reference" ||
 		!hasManagedWorkload || len(p.Plutus) != 0 ||
-		p.IOProfile == nil || p.Termination == nil ||
-		p.Termination.SlotSynced == nil ||
-		p.Termination.BlockSynced != nil ||
+		p.IOProfile == nil || (!slotTermination && !blockTermination) ||
 		p.IOProfile.Genesis.FutureOffsetNS <= 0 ||
-		p.MinimumEpochTransitions != 0 ||
-		p.IOProfile.Lifecycle.ShutdownTimeNS == nil ||
-		*p.IOProfile.Lifecycle.ShutdownTimeNS !=
-			p.IOProfile.Lifecycle.GeneratorDurationNS {
+		p.MinimumEpochTransitions != 0 {
 		return errors.New(
-			"generator prelaunch requires an equal-duration managed IO workload with slot termination and a positive future offset",
+			"generator prelaunch requires a managed IO workload with supported selected-chain termination and a positive future offset",
 		)
 	}
 	if p.GeneratedGenesisBaseline == nil {
@@ -1174,7 +1221,9 @@ func RunNetworkExperiment(
 	var peer *experiment.ExternalPeer
 	var peerResult <-chan error
 	var generator *experiment.ReferenceGenerator
-	var generatorResult <-chan error
+	var generatorResult <-chan generatorRunResult
+	var generatorCompletion *experiment.GeneratorCompletion
+	var selectedTermination <-chan selectedTerminationResult
 	var referenceTracer *managedReferenceTracer
 	var cancelReferenceTracerMonitor context.CancelFunc
 	var samplerResults []<-chan error
@@ -1639,6 +1688,51 @@ func RunNetworkExperiment(
 			}
 		}
 	}
+	startSelectedTermination := func(deadline time.Time) error {
+		if selectedTermination != nil {
+			return errors.New("selected-chain termination is already armed")
+		}
+		if p.Termination == nil || selectedObservers == nil {
+			return errors.New(
+				"selected-chain termination lacks an observer group",
+			)
+		}
+		terminationCtx, cancel := context.WithDeadline(ctx, deadline)
+		result := make(chan selectedTerminationResult, 1)
+		selectedTermination = result
+		target := *p.Termination
+		ownedGenerator := generator
+		go func() {
+			defer cancel()
+			snapshots, terminationErr := awaitExperimentTermination(
+				terminationCtx,
+				selectedObservers.Group(),
+				target,
+			)
+			observedAt := time.Time{}
+			if terminationErr == nil {
+				observedAt = time.Now()
+			}
+			if terminationErr == nil && target.BlockSynced != nil &&
+				ownedGenerator != nil {
+				stop, cancelStop := context.WithTimeout(
+					context.WithoutCancel(ctx),
+					time.Duration(p.DrainNS),
+				)
+				terminationErr = ownedGenerator.Interrupt(stop, observedAt)
+				cancelStop()
+			}
+			if terminationErr != nil {
+				failRun(terminationErr)
+			}
+			result <- selectedTerminationResult{
+				snapshots:  snapshots,
+				observedAt: observedAt,
+				err:        terminationErr,
+			}
+		}()
+		return nil
+	}
 	endpointsVerified := false
 	if p.GeneratorPrelaunch != nil {
 		if err = verifyNodeEndpoints(); err != nil {
@@ -1681,8 +1775,12 @@ func RunNetworkExperiment(
 			return samplerErr
 		}
 		generatorPlan := *p.Generator
-		prelaunchEnd := timing.terminationDeadline(p)
-		offers, cancel := context.WithDeadline(ctx, prelaunchEnd)
+		prelaunchEnd := timing.end(p)
+		generatorDeadline := prelaunchEnd
+		if p.Termination != nil && p.Termination.BlockSynced != nil {
+			generatorDeadline = timing.terminationDeadline(p)
+		}
+		offers, cancel := context.WithDeadline(ctx, generatorDeadline)
 		generator, err = experiment.StartGenerator(
 			offers,
 			generatorPlan,
@@ -1694,15 +1792,18 @@ func RunNetworkExperiment(
 			cancel()
 			return err
 		}
-		done := make(chan error, 1)
+		done := make(chan generatorRunResult, 1)
 		generatorResult = done
 		go func() {
 			defer cancel()
-			finishErr := generator.Finish(offers, prelaunchEnd)
+			completion, finishErr := generator.Finish(offers, prelaunchEnd)
 			if finishErr != nil {
 				failRun(finishErr)
 			}
-			done <- finishErr
+			done <- generatorRunResult{
+				completion: completion,
+				err:        finishErr,
+			}
 		}()
 		setupCtx, cancelSetup := context.WithDeadline(ctx, start)
 		setup, setupErr := generator.WaitSetup(setupCtx, start)
@@ -1741,7 +1842,15 @@ func RunNetworkExperiment(
 			return err
 		}
 		trialReady = true
-		if err = timing.record(ctx, j, p, readiness); err != nil {
+		if err = timing.record(
+			ctx,
+			j,
+			p,
+			readiness,
+			func() error {
+				return startSelectedTermination(timing.terminationDeadline(p))
+			},
+		); err != nil {
 			return err
 		}
 		if b, ok := tb.(*testing.B); ok {
@@ -1870,7 +1979,12 @@ func RunNetworkExperiment(
 				Target: generatorPlan.Target, Endpoint: generatorPlan.Endpoint,
 			}}
 		}
-		offers, cancel := context.WithDeadline(ctx, end)
+		windowEnd := end
+		generatorDeadline := windowEnd
+		if p.Termination != nil && p.Termination.BlockSynced != nil {
+			generatorDeadline = selectedTerminationDeadline(start, p)
+		}
+		offers, cancel := context.WithDeadline(ctx, generatorDeadline)
 		generator, err = experiment.StartGenerator(
 			offers,
 			generatorPlan,
@@ -1882,16 +1996,19 @@ func RunNetworkExperiment(
 			cancel()
 			return err
 		}
-		done := make(chan error, 1)
+		done := make(chan generatorRunResult, 1)
 		generatorResult = done
-		go func() {
+		go func(windowEnd time.Time) {
 			defer cancel()
-			err := generator.Finish(offers, end)
-			if err != nil {
-				failRun(err)
+			completion, finishErr := generator.Finish(offers, windowEnd)
+			if finishErr != nil {
+				failRun(finishErr)
 			}
-			done <- err
-		}()
+			done <- generatorRunResult{
+				completion: completion,
+				err:        finishErr,
+			}
+		}(windowEnd)
 	}
 	if len(p.Actions) > 0 {
 		done := make(chan error, 1)
@@ -1927,27 +2044,18 @@ func RunNetworkExperiment(
 			return err
 		}
 	} else {
-		if selectedObservers == nil {
-			return errors.New(
-				"selected-chain termination lacks an observer group",
-			)
+		if selectedTermination == nil {
+			if err = startSelectedTermination(
+				selectedTerminationDeadline(start, p),
+			); err != nil {
+				return err
+			}
 		}
-		terminationDeadline := selectedTerminationDeadline(start, p)
-		if prelaunchTiming != nil {
-			terminationDeadline = prelaunchTiming.terminationDeadline(p)
+		termination := <-selectedTermination
+		if termination.err != nil {
+			return termination.err
 		}
-		terminationCtx, cancel := context.WithDeadline(ctx, terminationDeadline)
-		var snapshots []ChainSnapshot
-		snapshots, err = awaitExperimentTermination(
-			terminationCtx,
-			selectedObservers.Group(),
-			*p.Termination,
-		)
-		cancel()
-		if err != nil {
-			return err
-		}
-		end = time.Now()
+		end = termination.observedAt
 		if err = j.Append(
 			"controller",
 			0,
@@ -1955,7 +2063,7 @@ func RunNetworkExperiment(
 			end,
 			map[string]any{
 				"target":    p.Termination,
-				"snapshots": snapshots,
+				"snapshots": termination.snapshots,
 			},
 		); err != nil {
 			return err
@@ -1976,16 +2084,30 @@ func RunNetworkExperiment(
 		}
 	}
 	if generatorResult != nil {
-		if err = <-generatorResult; err != nil {
-			return err
+		result := <-generatorResult
+		if result.err != nil {
+			return result.err
 		}
 		if generator == nil {
 			return errors.New("generator result lacks its owned process")
 		}
-		if p.Termination != nil && !generator.Process.CompletedBefore(end) {
+		if p.Termination != nil && !result.completion.Interrupted &&
+			(result.completion.SummaryAt == nil ||
+				!result.completion.SummaryAt.Before(end)) {
 			return errors.New(
-				"reference generator did not finish before selected-chain termination",
+				"reference generator summary did not precede selected-chain termination",
 			)
+		}
+		completion := result.completion
+		generatorCompletion = &completion
+		if err = j.Append(
+			generator.Process.Spec.Name,
+			generator.Process.Spec.Generation,
+			"generator.complete",
+			time.Now(),
+			completion,
+		); err != nil {
+			return err
 		}
 	}
 	if err = j.Append("controller", 0, "trial.workers.complete", time.Now(), nil); err != nil {
@@ -2235,7 +2357,39 @@ func RunNetworkExperiment(
 		if outcomeErr != nil {
 			return outcomeErr
 		}
-		if err = j.Append(n.Process.Name, n.Process.Generation, "transactions.outcomes", time.Now(), map[string]any{"point": ChainPoint{Slot: agreed.Slot, Hash: agreed.Hash}, "rows": rows, "unattributed_native": transactions.state.Unattributed(n.Process.Name)}); err != nil {
+		unattributed := transactions.state.Unattributed(n.Process.Name)
+		outcomePayload := map[string]any{
+			"point": ChainPoint{Slot: agreed.Slot, Hash: agreed.Hash},
+			"rows":  rows, "unattributed_native": unattributed,
+		}
+		if n.Outcomes.Population == OutcomePopulationActualGeneratorOffers {
+			if generatorCompletion == nil {
+				return errors.New(
+					"actual generator outcomes lack verified generator completion",
+				)
+			}
+			partition, partitionErr := classifyActualGeneratorOutcomes(
+				rows,
+				generatorCompletion.OfferIDs,
+				unattributed,
+			)
+			if partitionErr != nil {
+				return fmt.Errorf(
+					"%s actual generator outcomes: %w",
+					n.Process.Name,
+					partitionErr,
+				)
+			}
+			if partition.Rejected != 0 {
+				return fmt.Errorf(
+					"%s actual generator outcomes contain %d rejected transactions",
+					n.Process.Name,
+					partition.Rejected,
+				)
+			}
+			outcomePayload["actual_partition"] = partition
+		}
+		if err = j.Append(n.Process.Name, n.Process.Generation, "transactions.outcomes", time.Now(), outcomePayload); err != nil {
 			return err
 		}
 		if n.RequiredPoint != nil {
@@ -2243,7 +2397,10 @@ func RunNetworkExperiment(
 				return err
 			}
 		}
-		if err = verifyExpectedOutcomes(rows, *n.Outcomes); err != nil {
+		if n.Outcomes.Population == "" {
+			err = verifyExpectedOutcomes(rows, *n.Outcomes)
+		}
+		if err != nil {
 			return fmt.Errorf("%s workload outcomes: %w", n.Process.Name, err)
 		}
 	}

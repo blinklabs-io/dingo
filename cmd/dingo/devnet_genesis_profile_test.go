@@ -920,9 +920,9 @@ func TestLiveIOProfilePrelaunchesEqualSlotTermination(
 	)
 }
 
-func TestLiveIOProfileRejectsBlockTermination(t *testing.T) {
+func TestLiveIOProfileAcceptsOwnedBlockTermination(t *testing.T) {
 	t.Parallel()
-	block := uint64(8)
+	block := uint64(1)
 	profile := &experiment.IOProfileResolution{
 		Generator:     liveIOProfileGenerator(),
 		ReferenceNode: liveIOProfileReferenceNode(),
@@ -932,6 +932,7 @@ func TestLiveIOProfileRejectsBlockTermination(t *testing.T) {
 			ActiveSlotsCoefficient: "1/20",
 			SecurityParameter:      3,
 			StakeDelegators:        1,
+			FutureOffsetNS:         int64(40 * time.Second),
 		},
 		Lifecycle: experiment.IOProfileLifecycle{
 			GeneratorEpochs:       1,
@@ -939,12 +940,15 @@ func TestLiveIOProfileRejectsBlockTermination(t *testing.T) {
 			ShutdownOnBlockSynced: &block,
 		},
 	}
-	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
-	require.EqualError(
-		t,
-		err,
-		"IO profile block shutdown requires an interruption-aware generator and outcome contract",
-	)
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.NotNil(t, plan.Termination)
+	require.Equal(t, block, *plan.Termination.BlockSynced)
+	require.True(t, plan.PrelaunchGenerator)
+
+	profile.Genesis.FutureOffsetNS = 0
+	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "requires a positive generator prelaunch interval")
 }
 
 func TestLiveIOProfileRejectsContradictoryTermination(t *testing.T) {

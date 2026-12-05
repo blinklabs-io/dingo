@@ -157,10 +157,11 @@ validation retains all ten pool identities on its one host, and Dingo binds
 their generated credentials through its multi-pool producer configuration. The
 pinned reference service path still accepts one credential triplet and rejects
 this dense shape before launch. Dingo reproduces the resolved genesis economics,
-but the profile's block-target lifecycle still needs an interrupted-generator
-contract. Its nine-observer minimum-adoption filter is also unsatisfiable for
-the pinned one-process topology. Preparation rejects impossible adoption
-thresholds, and runtime analysis retains the same fail-closed rule.
+owns generator interruption at the profile's block target and verifies the
+exact announced transaction cohort after drain. Its nine-observer
+minimum-adoption filter is unsatisfiable for the pinned one-process topology.
+Preparation rejects impossible adoption thresholds, and runtime analysis
+retains the same fail-closed rule.
 Explorer, remote-region and torus artifacts are validated without being claimed
 as locally executable.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
@@ -343,9 +344,11 @@ before `Benchmark`; both its source timestamp and controller receipt must preced
 the runner waits for the first real block. Its single monotonic instant also
 drives the generator deadline, window end and selected-chain watchdog. The
 process is not restarted, and its normal offer, pull, summary and outcome
-reconciliation remains required. Profiles
-with block-triggered node shutdown are rejected because the fixed-offer
-generator and full-population outcome contract are not interruption-aware.
+reconciliation remains required. Block-triggered profiles use the same
+prelaunch boundary. After every eligible node reaches the selected-chain
+target, the controller stops its generator process, verifies the complete
+captured prefix, and reconciles outcomes for the exact announced transaction
+cohort.
 
 The reference CLI generates a new network from the embedded Shelley timing
 specification. Generated genesis files remain immutable. Resolved IO profiles
@@ -872,14 +875,14 @@ positive, a managed daemon selects another genesis, generated genesis or live
 node system-start evidence disagrees, a
 configured sampler is not active, the setup marker is missing, duplicated or
 late, or the process does not finish cleanly before actual selected-chain
-termination. Prelaunch also rejects an epoch-query baseline because it cannot be
-captured before setup without crossing `systemStart`. Targeted profiles also fail
-closed when the target is already reached at readiness, their slot-derived
-shutdown time is inconsistent, or they are combined with fixed-offset actions or
-an external peer. A
-`shutdown_on_block_synced` target is rejected before preparation because the
-fixed-offer generator and full-population outcome contract are not
-interruption-aware.
+termination. Block-triggered prelaunch additionally requires a positive future
+offset, controller-owned generator interruption, a bounded positive captured
+prefix, and an exact outcome row for every announced identity. Prelaunch also
+rejects an epoch-query baseline because it cannot be captured before setup
+without crossing `systemStart`. Targeted profiles also fail closed when the
+target is already reached at readiness, their slot-derived shutdown time is
+inconsistent, or they are combined with fixed-offset actions or an external
+peer.
 
 The catalog-pinned scenario and the checksummed resolved scenario must match
 before the scenario determines which lifecycle fields apply.

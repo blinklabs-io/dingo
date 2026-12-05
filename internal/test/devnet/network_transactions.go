@@ -299,9 +299,14 @@ func recordLedgerSnapshot(s *nodeparity.Snapshot) (json.RawMessage, error) {
 	return json.Marshal(out)
 }
 
+// OutcomePopulationActualGeneratorOffers selects the exact verified generator
+// announcement cohort instead of a statically declared transaction count.
+const OutcomePopulationActualGeneratorOffers = "actual-generator-offers"
+
 // OutcomeExpectation partitions the distinct workload cohort at each node.
 // ConfirmedValid counts successful effects, excluding collateral-only inclusion.
 type OutcomeExpectation struct {
+	Population     string `json:"population,omitempty"`
 	Confirmed      uint64 `json:"confirmed"`
 	ConfirmedValid uint64 `json:"confirmed_valid"`
 	Rejected       uint64 `json:"rejected"`
@@ -340,6 +345,111 @@ func verifyExpectedOutcomes(
 		)
 	}
 	return nil
+}
+
+// classifyActualGeneratorOutcomes joins the generator's exact announced
+// identities to one node's stable outcome rows. Terminal submission failures
+// invalidate the cohort; the runner separately decides which stable ledger
+// partition states are allowed.
+func classifyActualGeneratorOutcomes(
+	rows []experiment.TransactionOutcome,
+	offerIDs []string,
+	unattributed []experiment.AdmissionFact,
+) (OutcomeExpectation, error) {
+	var result OutcomeExpectation
+	if len(offerIDs) == 0 {
+		return result, errors.New(
+			"actual generator outcome cohort has no announced identities",
+		)
+	}
+	expected := make(map[string]bool, len(offerIDs))
+	for i, id := range offerIDs {
+		if raw, err := hex.DecodeString(id); err != nil || len(raw) != 32 ||
+			hex.EncodeToString(raw) != id {
+			return result, errors.New(
+				"actual generator outcome cohort has a noncanonical identity",
+			)
+		}
+		if i > 0 && offerIDs[i-1] >= id {
+			return result, errors.New(
+				"actual generator outcome cohort is not sorted and unique",
+			)
+		}
+		expected[id] = true
+	}
+	if len(unattributed) != 0 {
+		return result, errors.New(
+			"actual generator outcomes contain unattributed admissions",
+		)
+	}
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if raw, err := hex.DecodeString(row.Hash); err != nil || len(raw) != 32 ||
+			hex.EncodeToString(raw) != row.Hash {
+			return result, errors.New(
+				"actual generator outcome row has a noncanonical identity",
+			)
+		}
+		if seen[row.Hash] {
+			return result, errors.New(
+				"actual generator outcomes contain a duplicate identity",
+			)
+		}
+		seen[row.Hash] = true
+		if !expected[row.Hash] {
+			return result, errors.New(
+				"actual generator outcomes contain an undeclared identity",
+			)
+		}
+		for _, admission := range row.Admissions {
+			switch admission.Outcome {
+			case "admitted", "duplicate", "already_applied":
+			case "invalid", "capacity", "rejected", "transient",
+				"infrastructure", "cancelled":
+				return result, fmt.Errorf(
+					"actual generator outcome %s has terminal admission failure %s",
+					row.Hash,
+					admission.Outcome,
+				)
+			default:
+				return result, fmt.Errorf(
+					"actual generator outcome %s has unknown admission outcome %q",
+					row.Hash,
+					admission.Outcome,
+				)
+			}
+		}
+		switch row.State {
+		case "confirmed":
+			valid := false
+			for _, inclusion := range row.Inclusions {
+				if inclusion.Stable && inclusion.Applied &&
+					inclusion.DeclaredValid {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return result, errors.New(
+					"actual generator confirmed outcome lacks a stable applied valid inclusion",
+				)
+			}
+			result.Confirmed++
+			result.ConfirmedValid++
+		case "rejected":
+			result.Rejected++
+		case "outstanding":
+			result.Outstanding++
+		default:
+			return result, errors.New("unknown actual generator outcome")
+		}
+	}
+	if len(seen) != len(expected) {
+		return result, errors.New(
+			"actual generator outcomes do not cover every announced identity",
+		)
+	}
+	return result, nil
 }
 
 type admissionArtifactHash struct {

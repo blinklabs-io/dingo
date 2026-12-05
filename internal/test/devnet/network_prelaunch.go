@@ -623,7 +623,13 @@ func (m prelaunchMeasurement) record(
 	j *experiment.Journal,
 	p NetworkExperiment,
 	readiness prelaunchReadiness,
+	armTermination func() error,
 ) error {
+	if armTermination == nil {
+		return errors.New(
+			"generator prelaunch measurement lacks selected-chain termination arming",
+		)
+	}
 	if err := readiness.validate(m.Start); err != nil {
 		return err
 	}
@@ -637,7 +643,7 @@ func (m prelaunchMeasurement) record(
 	); err != nil {
 		return err
 	}
-	return nil
+	return armTermination()
 }
 
 func requiresLiveInitialState(p NetworkExperiment) bool {

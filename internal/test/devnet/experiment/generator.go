@@ -331,8 +331,19 @@ type GeneratorEvent struct {
 	Frame        Frame
 }
 
+// GeneratorCompletion is a detached generator population snapshot retained
+// after complete capture verification. OfferIDs contains sorted distinct hashes.
+type GeneratorCompletion struct {
+	Interrupted bool       `json:"interrupted"`
+	OfferIDs    []string   `json:"offer_ids"`
+	Pulls       uint64     `json:"pulls"`
+	Prepared    uint64     `json:"prepared"`
+	Unavailable uint64     `json:"unavailable"`
+	SummaryAt   *time.Time `json:"summary_at,omitempty"`
+}
+
 // GeneratorCapture reconciles detailed reference generator records. Defined
-// but unused legacy SubStart/SubRecv constructors do not substitute for active
+// but inactive SubStart/SubRecv constructors do not substitute for active
 // SubmissionClientReplyTxIds announcements.
 type GeneratorCapture struct {
 	mu              sync.Mutex
@@ -345,6 +356,7 @@ type GeneratorCapture struct {
 	outstanding     map[string][]string
 	expectedMissing map[string][]string
 	summary         *GeneratorSummary
+	summaryAt       time.Time
 	plutusBudget    *PlutusBudgetSummary
 	sessionThreads  map[string]bool
 	setupComplete   *GeneratorEvent
@@ -489,6 +501,7 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 		summary.ThreadwiseTPS = slices.Clone(e.Summary.ThreadwiseTPS)
 		summary.Failures = slices.Clone(e.Summary.Failures)
 		c.summary = &summary
+		c.summaryAt = e.At
 		return e, nil
 	}
 	if kind == "TraceBenchPlutusBudgetSummary" {
@@ -598,51 +611,156 @@ func (c *GeneratorCapture) VerifyPlutus(
 ) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_, err := c.verifyFullLocked(
+		offers,
+		minPulls,
+		unavailable,
+		sessions,
+		expected,
+	)
+	return err
+}
+
+func (c *GeneratorCapture) fullCompletion(
+	offers, minPulls, unavailable, sessions uint64,
+	expected *PlutusBudgetSummary,
+) (GeneratorCompletion, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.verifyFullLocked(
+		offers,
+		minPulls,
+		unavailable,
+		sessions,
+		expected,
+	)
+}
+
+func (c *GeneratorCapture) verifyFullLocked(
+	offers, minPulls, unavailable, sessions uint64,
+	expected *PlutusBudgetSummary,
+) (GeneratorCompletion, error) {
 	if c.err != nil {
-		return c.err
+		return GeneratorCompletion{}, c.err
 	}
 	if offers == 0 || minPulls == 0 || sessions == 0 ||
 		uint64(len(c.offers)) != offers ||
 		c.pulls < minPulls ||
 		c.prepared == 0 ||
 		c.summary == nil {
-		return errors.New(
+		return GeneratorCompletion{}, errors.New(
 			"reference generator did not deliver the declared offer/pull population and summary",
 		)
 	}
 	if uint64(len(c.sessionThreads)) != sessions ||
 		uint64(len(c.summary.ThreadwiseTPS)) != sessions {
-		return errors.New(
+		return GeneratorCompletion{}, errors.New(
 			"reference generator session population differs from its script destinations",
 		)
 	}
 	for id := range c.pullIDs {
 		if c.offers[id] == 0 {
-			return errors.New(
+			return GeneratorCompletion{}, errors.New(
 				"reference generator body request lacks an announced offer identity",
 			)
 		}
 	}
 	for _, missing := range c.expectedMissing {
 		if len(missing) != 0 {
-			return errors.New(
+			return GeneratorCompletion{}, errors.New(
 				"reference generator lost unavailable-ID trace tail",
 			)
 		}
 	}
 	if c.summary.Sent != c.prepared || c.summary.Unavailable != c.missing ||
 		c.missing != unavailable {
-		return errors.New(
+		return GeneratorCompletion{}, errors.New(
 			"reference generator source populations do not reconcile",
 		)
 	}
 	if expected != nil && (c.plutusBudget == nil ||
 		!c.plutusBudget.equal(*expected)) {
-		return errors.New(
+		return GeneratorCompletion{}, errors.New(
 			"reference generator Plutus budget differs from the declared calibration",
 		)
 	}
-	return nil
+	return c.completionLocked(false), nil
+}
+
+func (c *GeneratorCapture) interruptedCompletion(
+	maximumOffers, sessions uint64,
+	requirePlutus bool,
+) (GeneratorCompletion, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return GeneratorCompletion{}, c.err
+	}
+	if maximumOffers == 0 || sessions == 0 || len(c.offers) == 0 ||
+		uint64(len(c.offers)) > maximumOffers || c.pulls == 0 ||
+		c.prepared == 0 {
+		return GeneratorCompletion{}, errors.New(
+			"interrupted reference generator lacks a positive bounded offer/pull/prepared population",
+		)
+	}
+	if c.summary != nil {
+		return GeneratorCompletion{}, errors.New(
+			"interrupted reference generator emitted a completed summary",
+		)
+	}
+	if uint64(len(c.sessionThreads)) != sessions {
+		return GeneratorCompletion{}, errors.New(
+			"interrupted reference generator session population differs from its script destinations",
+		)
+	}
+	for id := range c.pullIDs {
+		if c.offers[id] == 0 {
+			return GeneratorCompletion{}, errors.New(
+				"reference generator body request lacks an announced offer identity",
+			)
+		}
+	}
+	for _, missing := range c.expectedMissing {
+		if len(missing) != 0 {
+			return GeneratorCompletion{}, errors.New(
+				"interrupted reference generator lost unavailable-ID trace tail",
+			)
+		}
+	}
+	if c.prepared > math.MaxUint64-c.missing ||
+		c.prepared+c.missing != c.pulls {
+		return GeneratorCompletion{}, errors.New(
+			"interrupted reference generator pull population does not reconcile",
+		)
+	}
+	if requirePlutus && c.plutusBudget == nil {
+		return GeneratorCompletion{}, errors.New(
+			"interrupted reference generator omitted its Plutus calibration budget",
+		)
+	}
+	return c.completionLocked(true), nil
+}
+
+func (c *GeneratorCapture) completionLocked(
+	interrupted bool,
+) GeneratorCompletion {
+	offers := make([]string, 0, len(c.offers))
+	for id := range c.offers {
+		offers = append(offers, id)
+	}
+	slices.Sort(offers)
+	completion := GeneratorCompletion{
+		Interrupted: interrupted,
+		OfferIDs:    offers,
+		Pulls:       c.pulls,
+		Prepared:    c.prepared,
+		Unavailable: c.missing,
+	}
+	if !c.summaryAt.IsZero() {
+		summaryAt := c.summaryAt
+		completion.SummaryAt = &summaryAt
+	}
+	return completion
 }
 
 func (c *GeneratorCapture) validatePlutusWorkload(
