@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -248,14 +249,12 @@ func (s *Store) blockHashesInSlotRange(
 	return ret, total, nil
 }
 
-// The epoch-wide count and page are served by
-// idx_reward_stake_input_epoch_registered_id, whose key leads with their
-// equality terms and ends in the page order, so the count reads only matching
-// index entries and a page needs no sort. That order is the primary key, not
-// the credential, because MySQL keys the blob columns by prefix and could not
-// order by them. A single pool's rows are bounded by its delegators, so that
-// route keeps the credential order and is served by the unique
-// (epoch, pool_key_hash, credential_tag, staking_key) index.
+// The epoch-wide count is served by
+// idx_reward_stake_input_epoch_registered_id, whose key leads with its
+// equality terms, so it reads only matching index entries. A single pool's
+// count is served by the unique (epoch, pool_key_hash, credential_tag,
+// staking_key) index. Pages rank the whole epoch (see epochStakeOrderedPage),
+// so they sort every row of it.
 const epochStakesFrom = " FROM reward_stake_input" +
 	" WHERE epoch = ? AND registered = TRUE"
 
@@ -271,12 +270,7 @@ func epochStakesCountQuery(withPool bool) string {
 }
 
 func epochStakesPageQuery(withPool bool) string {
-	order := " ORDER BY id ASC"
-	if withPool {
-		order = " ORDER BY credential_tag ASC, staking_key ASC"
-	}
-	return "SELECT pool_key_hash, credential_tag, staking_key, stake" +
-		epochStakesWhere(withPool) + order
+	return epochStakeOrderedPage(epochStakesFrom, withPool)
 }
 
 func (s *Store) GetEpochStakes(
@@ -307,8 +301,7 @@ func (s *Store) GetEpochStakes(
 	countQuery, pageQuery := epochStakesCountQuery(withPool),
 		epochStakesPageQuery(withPool)
 	if delta {
-		// The delta set of an epoch is the spans covering it, paged in the
-		// order full rows are saved, so the row order matches.
+		// The delta set of an epoch is the spans covering it.
 		args = []any{sqlEpoch, sqlEpoch}
 		if withPool {
 			args = append(args, poolKeyHash)
@@ -368,7 +361,34 @@ func epochStakeDeltaCountQuery(withPool bool) string {
 }
 
 func epochStakeDeltaPageQuery(withPool bool) string {
-	return "SELECT pool_key_hash, credential_tag, staking_key, stake" +
-		epochStakeDeltaWhere(withPool) +
-		" ORDER BY pool_key_hash ASC, credential_tag ASC, staking_key ASC"
+	return epochStakeOrderedPage(epochStakeDeltaFrom, withPool)
+}
+
+// epochStakeSliceSize is db-sync's minimum epoch_stake slice. db-sync grows a
+// slice to 1 + 5*N/(10*k) for N delegations once that exceeds this (N above
+// 1.728M on Preview, 8.64M on mainnet), which this order does not model.
+const epochStakeSliceSize = 2000
+
+// epochStakeOrderedPage selects an epoch's stake rows, optionally one pool's,
+// in db-sync's epoch_stake insertion order, which Blockfrost pages by id.
+// db-sync walks the ledger's active stake map in credential order (script
+// credentials before key hashes, then hash bytes ascending) in slices of
+// epochStakeSliceSize, inserts slices in that order, and inserts each slice
+// reversed because it folds the slice onto a list. The rank is taken over the
+// whole epoch before the pool filter, since slice boundaries are epoch-wide.
+// The unique key admits one credential under several pools, so pool_key_hash
+// breaks that tie to keep pages stable.
+// from must not filter by pool, or the slices would be ranked per pool.
+func epochStakeOrderedPage(from string, withPool bool) string {
+	query := "SELECT pool_key_hash, credential_tag, staking_key, stake" +
+		" FROM (SELECT pool_key_hash, credential_tag, staking_key, stake," +
+		" ROW_NUMBER() OVER (" +
+		"ORDER BY credential_tag DESC, staking_key ASC, pool_key_hash ASC)" +
+		" - 1 AS pos" +
+		from + ") ranked"
+	if withPool {
+		query += " WHERE pool_key_hash = ?"
+	}
+	return query + " ORDER BY pos - pos % " +
+		strconv.Itoa(epochStakeSliceSize) + " ASC, pos DESC"
 }
