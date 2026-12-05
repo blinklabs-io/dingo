@@ -9919,7 +9919,8 @@ ranged count and page are cut in SQL as well.
 
 The script endpoints read the API script indexes. `ListScriptHashes` lists
 `script` by `id` and `CountScripts` counts its rows. `GetScriptRedeemers` reads
-`redeemer_script` for one `script_hash` in `(slot, tx_index, tag, index)` order
+`redeemer_script` for one `script_hash` in `(slot, tx_index, tag, index)` order,
+leaving out vote and propose redeemers, to which db-sync attributes no script,
 and `CountScriptRedeemers` counts the same rows; the adapter resolves each
 reference through the transaction's stored redeemers for the execution units,
 fee and datum hash. `GetScriptReferenceUtxos` selects live `utxo` rows whose

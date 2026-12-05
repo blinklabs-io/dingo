@@ -5790,12 +5790,15 @@ func (a *NodeAdapter) TransactionRedeemers(
 		return nil, err
 	}
 
+	// db-sync inserts a transaction's redeemers in witness map order (tag,
+	// then index) and Blockfrost sorts them by index alone, so ties on index
+	// fall back to tag.
 	redeemers := slices.Clone(tx.Redeemers)
 	slices.SortFunc(redeemers, func(a, b models.Redeemer) int {
-		if c := cmp.Compare(a.Tag, b.Tag); c != 0 {
+		if c := cmp.Compare(a.Index, b.Index); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Index, b.Index)
+		return cmp.Compare(a.Tag, b.Tag)
 	})
 	if len(redeemers) == 0 {
 		return []TransactionRedeemerInfo{}, nil
@@ -6174,6 +6177,15 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 		key := lcommon.RedeemerKey{
 			Tag:   lcommon.RedeemerTag(redeemer.Tag),
 			Index: redeemer.Index,
+		}
+		// db-sync never attributes a script to a vote or propose redeemer
+		// (its Conway toAlonzoPurpose yields no purpose for them), so
+		// Blockfrost reports their script_hash as empty and never lists them
+		// under the script.
+		if key.Tag == lcommon.RedeemerTagVoting ||
+			key.Tag == lcommon.RedeemerTagProposing {
+			ret[key] = transactionRedeemerMetadata{}
+			continue
 		}
 		if key.Tag == lcommon.RedeemerTagGuarding {
 			scriptHash, err := guardingRedeemerScriptHash(decodedTx, key.Index)
