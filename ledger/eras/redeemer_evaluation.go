@@ -277,6 +277,23 @@ func evaluationRedeemers(
 	return ret
 }
 
+// redeemerScript returns the script a redeemer's purpose runs, or nil when
+// scripts holds none for hash or holds a native script. A native script runs
+// without a redeemer, and cardano-node looks for the redeemer's script among
+// Plutus scripts alone, so it reports a redeemer whose purpose a native script
+// governs as missing its script rather than failing the whole evaluation.
+func redeemerScript(
+	scripts map[lcommon.ScriptHash]lcommon.Script,
+	hash lcommon.ScriptHash,
+) lcommon.Script {
+	switch s := scripts[hash].(type) {
+	case lcommon.NativeScript, *lcommon.NativeScript:
+		return nil
+	default:
+		return s
+	}
+}
+
 // addUnmatched records a redeemer that points to no script purpose.
 func (f *redeemerFailures) addUnmatched(r script.Redeemer) {
 	f.add(r.Tag, r.Index, script.UnmatchedRedeemerError{

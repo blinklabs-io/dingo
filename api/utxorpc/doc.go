@@ -49,8 +49,10 @@
 // EvalTx evaluates every redeemer, as cardano-node does, and a failure is
 // reported against the redeemer that failed: the v1beta EvalError carries its
 // purpose and index, and the v1alpha message names it. A redeemer that points
-// to no script purpose fails on its own, and a redeemer whose script context
-// cannot be built fails with that translation error and no execution units;
+// to no script purpose fails on its own, as does one whose purpose a native
+// script governs, which has no Plutus script to run. A redeemer whose script
+// context cannot be built fails with that translation error and no execution
+// units;
 // the other redeemers still evaluate and keep their units. That includes the
 // PlutusV1 and PlutusV2 rules SubmitTx applies to the whole transaction: a
 // PlutusV1 context cannot carry an inline datum on any input, reference input
