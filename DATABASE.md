@@ -10564,8 +10564,11 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id;
 
 `GetDrepsPage` also lists a credential that appears in `first_seen` but has
 no `drep` row (delegated to, never registered) with `unregistered = TRUE`:
-Blockfrost lists every DRep credential seen on chain as registered,
-unexpired, never active, and with no voting power. A retired row's
+Blockfrost lists every DRep credential seen on chain as registered:
+`active` is true, it is unexpired, `active_epoch` and `last_active_epoch` are
+null because it never acted, and it holds no voting power. Unregistered rows
+share `id = 0` and a NULL `predefined`, so every ordering ends with
+`credential_tag, credential` to keep pages from repeating or skipping one. A retired row's
 `retirement_epoch` is the epoch of its `added_slot`, the deregistration
 certificate, which Blockfrost counts as activity. `expired` is last activity
 (falling back to the registration epoch) plus `drep_activity` before the

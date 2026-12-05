@@ -1792,8 +1792,8 @@ func (a *NodeAdapter) DReps(
 		registrationEpoch := drep.RegistrationEpoch
 		if drep.Unregistered {
 			// Blockfrost lists a credential that was only delegated to
-			// as registered, unexpired, never active, and without voting
-			// power.
+			// as registered and active, unexpired, never acted, and
+			// without voting power.
 			entries = append(entries, entry{
 				credential:   drep.Credential,
 				tag:          drep.CredentialTag,

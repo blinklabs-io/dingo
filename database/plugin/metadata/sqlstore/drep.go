@@ -1495,9 +1495,12 @@ func (s *Store) GetDrepsPage(
 	countCTEs := ctes
 	amountSelect := ", 0 amount"
 	var amountArgs, adjustmentArgs []any
-	order := " ORDER BY first_seen_slot, id, predefined"
+	// Unregistered rows share id 0 and a NULL predefined, so the credential
+	// breaks their ties; without it pages may repeat or skip a credential.
+	order := " ORDER BY first_seen_slot, id, predefined, credential_tag, credential"
 	if page.Descending {
-		order = " ORDER BY first_seen_slot DESC, id DESC, predefined DESC"
+		order = " ORDER BY first_seen_slot DESC, id DESC, predefined DESC," +
+			" credential_tag DESC, credential DESC"
 	}
 	if page.OrderByAmount {
 		cast := s.pendingCreditCastType()
@@ -1599,9 +1602,11 @@ ranked AS (
              account_power.amount, predefined_power.amount
 ) `
 		amountSelect = ", amount"
-		order = " ORDER BY amount, first_seen_slot, id, predefined"
+		order = " ORDER BY amount, first_seen_slot, id, predefined," +
+			" credential_tag, credential"
 		if page.Descending {
-			order = " ORDER BY amount DESC, first_seen_slot, id, predefined"
+			order = " ORDER BY amount DESC, first_seen_slot, id, predefined," +
+				" credential_tag, credential"
 		}
 	}
 

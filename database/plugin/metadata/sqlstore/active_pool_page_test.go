@@ -186,6 +186,57 @@ func TestGetDrepsPageKeepsPredefinedDrepsUnexpired(t *testing.T) {
 	)
 }
 
+func TestGetDrepsPagePagesUnregisteredCredentialsFirstSeenTogether(
+	t *testing.T,
+) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	low := bytes.Repeat([]byte{0x11}, 28)
+	high := bytes.Repeat([]byte{0x22}, 28)
+	for _, credential := range [][]byte{high, low} {
+		_, err := store.writeDB.Exec(`
+INSERT INTO vote_delegation (drep, drep_type, added_slot) VALUES (?, 0, 5)`,
+			credential)
+		require.NoError(t, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		query    models.DrepListPageQuery
+		expected [][]byte
+	}{
+		{"ascending", models.DrepListPageQuery{}, [][]byte{low, high}},
+		{
+			"descending",
+			models.DrepListPageQuery{Descending: true},
+			[][]byte{high, low},
+		},
+		{
+			"amount ascending",
+			models.DrepListPageQuery{OrderByAmount: true},
+			[][]byte{low, high},
+		},
+		{
+			"amount descending",
+			models.DrepListPageQuery{OrderByAmount: true, Descending: true},
+			[][]byte{low, high},
+		},
+	} {
+		var got [][]byte
+		for offset := range tc.expected {
+			query := tc.query
+			query.Limit = 1
+			query.Offset = offset
+			page, total, err := store.GetDrepsPage(query, nil)
+			require.NoError(t, err, tc.name)
+			require.Equal(t, 2, total, tc.name)
+			require.Len(t, page, 1, tc.name)
+			require.True(t, page[0].Unregistered, tc.name)
+			got = append(got, page[0].Credential)
+		}
+		require.Equal(t, tc.expected, got, tc.name)
+	}
+}
+
 func TestGetDrepsPageOrdersByVotingPowerBeforePaging(t *testing.T) {
 	t.Parallel()
 	store := newDepositHeldStore(t)
