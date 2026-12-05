@@ -10061,7 +10061,9 @@ otherwise, and reads `idx_utxo_created_position` in order. A page then stops at
 its limit, and a cursor seeks the index through a leading slot bound, instead
 of reading every live holder or every live output and sorting them before the
 first row; holders are a large share of the live set, so few probes fill a
-page. A selective filter keeps driving from its own index and sorts, since
+page; a page with fewer matches than its limit still reads to the end of the
+live set. With no address bound a selective filter keeps driving from its own
+index and sorts, since
 walking the creation order would visit every live output before a rare match.
 UTxO RPC `SearchUtxos` sets `AnyAsset` for a lone asset pattern without a
 policy id and for a composite predicate bounded by asset patterns (an `all_of`

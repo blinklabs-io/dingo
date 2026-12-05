@@ -100,8 +100,8 @@
 // asset. On a node with an IndexerDB such a pattern still bounds the read: a
 // name alone reads the holdings of the assets with that name under any
 // policy, and an empty pattern reads live outputs in ledger order and stops
-// once the page is full, so a page never waits on every holder. A core node's live UTxO set has no asset index and checks
-// each output it reads. A predicate with
+// once the page is full, so a full page does not wait on every holder. A core
+// node's live UTxO set has no asset index and checks each output it reads. A predicate with
 // not, all_of or any_of reads the outputs of the addresses it can match, held
 // to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
