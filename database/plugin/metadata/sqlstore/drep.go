@@ -1353,6 +1353,13 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 // epoch is the newest epoch starting at or before the registration, read by
 // seeking idx_epoch_start_slot: MAX(epoch_id) over the same range walks the
 // epoch table once per DRep, and the list builds every DRep before LIMIT.
+//
+// A credential that was delegated to but never registered is listed too,
+// flagged unregistered: Blockfrost lists every DRep credential seen on chain.
+// Expiry is last activity plus drep_activity, as Blockfrost computes it, not
+// the ledger's expiry_epoch, which dormant epochs push later; that is read only
+// for a row with no activity epoch, as a Mithril import writes. A retired DRep's
+// added_slot is its retirement, which Blockfrost counts as activity.
 const drepPageCTEs = `
 WITH first_seen AS (
     SELECT cred, tag, MIN(slot) AS slot FROM (
@@ -1405,6 +1412,13 @@ listed AS (
                      WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)
                      ORDER BY start_slot DESC, epoch_id DESC LIMIT 1), 0)
                registration_epoch,
+           CASE WHEN drep.active THEN 0
+                ELSE COALESCE((SELECT epoch_id FROM epoch
+                               WHERE start_slot <= drep.added_slot
+                               ORDER BY start_slot DESC, epoch_id DESC
+                               LIMIT 1), 0)
+           END retirement_epoch,
+           FALSE unregistered,
            NULL predefined
     FROM drep
     LEFT JOIN first_seen
@@ -1414,16 +1428,27 @@ listed AS (
       ON last_reg.cred = drep.credential
      AND last_reg.tag = drep.credential_tag
     UNION ALL
+    SELECT '', first_seen.cred, NULL, 0, first_seen.slot, first_seen.tag,
+           0, 0, TRUE, first_seen.slot, 0, 0, 0, TRUE, NULL
+    FROM first_seen
+    WHERE NOT EXISTS (
+        SELECT 1 FROM drep
+        WHERE drep.credential = first_seen.cred
+          AND drep.credential_tag = first_seen.tag
+    )
+    UNION ALL
     SELECT '', NULL, NULL, 0, 0, 0, 0, 0, TRUE,
-           slot, 0, 0, drep_type
+           slot, 0, 0, 0, FALSE, drep_type
     FROM special_seen
 ),
 classified AS (
     SELECT *, NOT active retired,
            CASE
              WHEN predefined IS NOT NULL THEN FALSE
+             WHEN unregistered THEN FALSE
              WHEN NOT active THEN FALSE
-             WHEN expiry_epoch > 0 THEN expiry_epoch < ?
+             WHEN last_activity_epoch = 0 AND expiry_epoch > 0
+               THEN expiry_epoch < ?
              WHEN ? THEN COALESCE(NULLIF(last_activity_epoch, 0), registration_epoch) + ? < ?
              ELSE FALSE
            END expired
@@ -1470,9 +1495,12 @@ func (s *Store) GetDrepsPage(
 	countCTEs := ctes
 	amountSelect := ", 0 amount"
 	var amountArgs, adjustmentArgs []any
-	order := " ORDER BY first_seen_slot, id, predefined"
+	// Unregistered rows share id 0 and a NULL predefined, so the credential
+	// breaks their ties; without it pages may repeat or skip a credential.
+	order := " ORDER BY first_seen_slot, id, predefined, credential_tag, credential"
 	if page.Descending {
-		order = " ORDER BY first_seen_slot DESC, id DESC, predefined DESC"
+		order = " ORDER BY first_seen_slot DESC, id DESC, predefined DESC," +
+			" credential_tag DESC, credential DESC"
 	}
 	if page.OrderByAmount {
 		cast := s.pendingCreditCastType()
@@ -1540,8 +1568,10 @@ power_adjustments AS (
 		ctes += `),
 ranked AS (
     SELECT classified.*,
-           COALESCE(account_power.amount, predefined_power.amount, 0)
-             + COALESCE(SUM(power_adjustments.amount), 0) amount
+           CASE WHEN classified.unregistered THEN 0
+                ELSE COALESCE(account_power.amount, predefined_power.amount, 0)
+                       + COALESCE(SUM(power_adjustments.amount), 0)
+           END amount
     FROM classified
     -- Two equality joins rather than one OR join: an OR of the two
     -- shapes cannot be answered from an index, so every DRep would
@@ -1565,14 +1595,18 @@ ranked AS (
              classified.credential_tag, classified.last_activity_epoch,
              classified.expiry_epoch, classified.active,
              classified.first_seen_slot, classified.last_registration_slot,
-             classified.registration_epoch, classified.predefined,
+             classified.registration_epoch,
+             classified.retirement_epoch, classified.unregistered,
+             classified.predefined,
              classified.retired, classified.expired,
              account_power.amount, predefined_power.amount
 ) `
 		amountSelect = ", amount"
-		order = " ORDER BY amount, first_seen_slot, id, predefined"
+		order = " ORDER BY amount, first_seen_slot, id, predefined," +
+			" credential_tag, credential"
 		if page.Descending {
-			order = " ORDER BY amount DESC, first_seen_slot, id, predefined"
+			order = " ORDER BY amount DESC, first_seen_slot, id, predefined," +
+				" credential_tag, credential"
 		}
 	}
 
@@ -1591,7 +1625,7 @@ ranked AS (
 SELECT anchor_url, credential, anchor_hash, id, added_slot,
        credential_tag, last_activity_epoch, expiry_epoch, active,
        first_seen_slot, last_registration_slot, registration_epoch,
-       predefined`+amountSelect+`, COUNT(*) OVER () total_count
+       retirement_epoch, unregistered, predefined`+amountSelect+`, COUNT(*) OVER () total_count
 FROM `+from+where+order+" LIMIT ? OFFSET ?"),
 		pageArgs...,
 	)
@@ -1620,6 +1654,8 @@ FROM `+from+where+order+" LIMIT ? OFFSET ?"),
 			&row.FirstSeenSlot,
 			&row.LastRegistrationSlot,
 			&row.RegistrationEpoch,
+			&row.RetirementEpoch,
+			&row.Unregistered,
 			&predefined,
 			&amount,
 			&total,
@@ -1691,6 +1727,42 @@ SELECT drep_type, MIN(slot) AS slot FROM (
 		ret[uint64(drepType)] = uint64(slot)
 	}
 	return ret, rows.Err()
+}
+
+// IsDrepDelegationTarget reports whether any vote-delegation certificate
+// names the credential as its DRep. Each probe seeks the table's drep index.
+func (s *Store) IsDrepDelegationTarget(
+	credentialTag uint8,
+	credential []byte,
+	txn types.Txn,
+) (bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	const query = `
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM vote_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM stake_vote_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM vote_registration_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM stake_vote_registration_delegation
+            WHERE drep = ? AND drep_type = ?)
+THEN 1 ELSE 0 END`
+	var found int
+	if err := db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(query),
+		credential, credentialTag,
+		credential, credentialTag,
+		credential, credentialTag,
+		credential, credentialTag,
+	).Scan(&found); err != nil {
+		return false, fmt.Errorf("check drep delegation target: %w", err)
+	}
+	return found == 1, nil
 }
 
 func (s *Store) DeactivateDreps(

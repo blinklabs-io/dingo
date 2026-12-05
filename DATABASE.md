@@ -10576,6 +10576,30 @@ LEFT JOIN last_reg
 ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id;
 ```
 
+`GetDrepsPage` also lists a credential that appears in `first_seen` but has
+no `drep` row (delegated to, never registered) with `unregistered = TRUE`:
+Blockfrost lists every DRep credential seen on chain as registered:
+`active` is true, it is unexpired, `active_epoch` and `last_active_epoch` are
+null because it never acted, and it holds no voting power. Unregistered rows
+share `id = 0` and a NULL `predefined`, so every ordering ends with
+`credential_tag, credential` to keep pages from repeating or skipping one. A retired row's
+`retirement_epoch` is the epoch of its `added_slot`, the deregistration
+certificate, which Blockfrost counts as activity. `expired` is last activity
+(falling back to the registration epoch) plus `drep_activity` before the
+current epoch, as Blockfrost computes it, not the ledger `expiry_epoch`,
+which dormant epochs extend; `expiry_epoch` is read only for a row with
+`last_activity_epoch = 0`, as a Mithril import writes.
+
+`GetDRepDelegatorStakes` lists an AlwaysAbstain or AlwaysNoConfidence
+delegator in the chain order (`added_slot`, `block_index`, `cert_index`) of its
+newest vote-delegation certificate to that DRep across the four
+vote-delegation tables, which is Blockfrost's `delegation_vote.id` order.
+Neither `account.added_slot`, which moves with any later certificate on the
+account, nor `certificate_id`, which is assigned at ingestion, is that order.
+The page must rank every delegator of the DRep, so the four tables are read
+in full: no index on `drep_type` exists, and driving the lookup from the
+account index probes each delegator four times, which measured slower.
+
 `last_registration_slot` feeds the Blockfrost `active_epoch` field: the
 mutable `drep.added_slot` is overwritten by update and deregistration
 certificates, so the most recent registration certificate is the correct
@@ -10588,6 +10612,27 @@ FROM registration_drep
 WHERE credential_tag = $1 AND drep_credential = decode($2, 'hex')
   AND certificate_id IS NOT NULL AND certificate_id != 0;
 ```
+
+A credential the list reports as `unregistered` has no `drep` row, so the
+DRep detail endpoints fall back to `IsDrepDelegationTarget`, which reports
+whether any vote-delegation certificate names the credential. Each probe
+seeks that table's `drep` index:
+
+```sql
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM vote_delegation WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM stake_vote_delegation
+            WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM vote_registration_delegation
+            WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM stake_vote_registration_delegation
+            WHERE drep = $1 AND drep_type = $2)
+THEN 1 ELSE 0 END;
+```
+
+Blockfrost serves such a credential as registered, unexpired and holding no
+voting power, with null `active_epoch` and `last_active_epoch`. It reports
+`active_epoch` only for a registered DRep: a retired one has null there.
 
 `GetDrepLastRegistrationDeposit` is the read side of DRep deregistration
 refund validation. The live `drep` row has no `deposit_amount` column --

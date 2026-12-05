@@ -24,13 +24,49 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// resolveDRep finds the tag of a DRep credential the node holds. A legacy
+// drepTags lists the credential tags an identifier may name. A legacy
 // hash-only identifier may name either a key or a script DRep, and the key
 // form is tried first.
+func drepTags(credential DRepCredential) []uint8 {
+	if !credential.CredentialTagKnown {
+		return []uint8{0, 1}
+	}
+	if credential.HasScript {
+		return []uint8{1}
+	}
+	return []uint8{0}
+}
+
+// delegatedDRepTag finds the tag under which a credential with no DRep row
+// was delegated to. Blockfrost serves such a credential as a registered DRep
+// that never acted, so it is known even though it never registered.
+func (a *NodeAdapter) delegatedDRepTag(
+	credential DRepCredential,
+	txn dbtypes.Txn,
+) (uint8, bool, error) {
+	meta := a.db().Metadata()
+	for _, tag := range drepTags(credential) {
+		found, err := meta.IsDrepDelegationTarget(tag, credential.Hash, txn)
+		if err != nil {
+			return 0, false, fmt.Errorf(
+				"check drep %x delegation: %w", credential.Hash, err,
+			)
+		}
+		if found {
+			return tag, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// resolveDRep finds the tag of a DRep credential the node holds. The DRep
+// row is nil for a predefined DRep and for a credential that was only
+// delegated to.
 func (a *NodeAdapter) resolveDRep(
 	ctx context.Context,
 	credential DRepCredential,
@@ -38,15 +74,8 @@ func (a *NodeAdapter) resolveDRep(
 	if credential.Predefined != nil {
 		return 0, nil, nil
 	}
-	tags := []uint8{0, 1}
-	if credential.CredentialTagKnown {
-		tags = []uint8{0}
-		if credential.HasScript {
-			tags = []uint8{1}
-		}
-	}
 	db := a.db()
-	for _, tag := range tags {
+	for _, tag := range drepTags(credential) {
 		drep, err := db.GetDrepByCredential(
 			ctx, tag, credential.Hash, true, nil,
 		)
@@ -56,6 +85,15 @@ func (a *NodeAdapter) resolveDRep(
 		if err != nil && !errors.Is(err, models.ErrDrepNotFound) {
 			return 0, nil, fmt.Errorf("get drep %x: %w", credential.Hash, err)
 		}
+	}
+	txn := db.TransactionContext(ctx, false)
+	defer txn.Release()
+	tag, found, err := a.delegatedDRepTag(credential, txn.Metadata())
+	if err != nil {
+		return 0, nil, err
+	}
+	if found {
+		return tag, nil, nil
 	}
 	return 0, nil, fmt.Errorf("drep %x: %w", credential.Hash, ErrDRepNotFound)
 }
@@ -114,15 +152,9 @@ func (a *NodeAdapter) DRepMetadata(
 			"drep %s has no anchor: %w", credential.ID, ErrDRepNotFound,
 		)
 	}
-	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CIP129 {
-		hexID = hex.EncodeToString(
-			append([]byte{cip129DRepHeader(tag == 1)}, credential.Hash...),
-		)
-	}
 	ret := DRepAnchorInfo{
 		DRepID: credential.ID,
-		Hex:    hexID,
+		Hex:    drepHexID(credential, tag == 1),
 		URL:    drep.AnchorURL,
 		Hash:   hex.EncodeToString(drep.AnchorHash),
 	}

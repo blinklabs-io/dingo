@@ -385,18 +385,62 @@ func (s *Store) GetDRepDelegatorStakes(
 	if err != nil {
 		return nil, 0, err
 	}
-	var from string
-	var args []any
+	var from, pageFrom string
+	var args, pageArgs []any
 	var orderBy string
 	switch {
 	case predefined != nil:
-		from = ` FROM account a
-LEFT JOIN reward_live_stake rls ON rls.credential_tag = a.credential_tag
- AND rls.staking_key = a.staking_key AND rls.registered = TRUE
+		where := `
 WHERE a.drep_type = ? AND (a.drep IS NULL OR LENGTH(a.drep) = 0)
  AND a.active = TRUE`
+		stake := `
+LEFT JOIN reward_live_stake rls ON rls.credential_tag = a.credential_tag
+ AND rls.staking_key = a.staking_key AND rls.registered = TRUE`
+		from = " FROM account a" + stake + where
 		args = []any{*predefined}
-		orderBy = "a.added_slot %s, a.credential_tag %[1]s, a.staking_key %[1]s"
+		// Delegators are listed in the chain order of the vote delegation
+		// that put them on this DRep, as Blockfrost orders by
+		// delegation_vote.id, not by account.added_slot, which any later
+		// certificate on the account moves, nor by certificate_id, which
+		// is assigned at ingestion. The account's current delegation is to
+		// this DRep, so its newest certificate delegating here is that
+		// delegation. An account restored from a ledger snapshot has no
+		// certificate rows and sorts first.
+		var delegations []string
+		for _, table := range []string{
+			"vote_delegation",
+			"stake_vote_delegation",
+			"vote_registration_delegation",
+			"stake_vote_registration_delegation",
+		} {
+			delegations = append(delegations, `
+  SELECT d.credential_tag, d.staking_key, d.added_slot,
+   COALESCE(t.block_index, 0) block_index,
+   COALESCE(c.cert_index, 0) cert_index
+  FROM `+table+` d
+  LEFT JOIN certs c ON c.id = d.certificate_id
+  LEFT JOIN applied_transaction t ON t.tx_id = c.transaction_id
+  WHERE d.drep_type = ?`)
+		}
+		pageFrom = ` FROM account a
+LEFT JOIN (
+ SELECT credential_tag, staking_key, added_slot, block_index, cert_index,
+  ROW_NUMBER() OVER (
+   PARTITION BY credential_tag, staking_key
+   ORDER BY added_slot DESC, block_index DESC, cert_index DESC
+  ) newest
+ FROM (` + strings.Join(delegations, `
+  UNION ALL`) + `
+ ) delegations
+) latest ON latest.credential_tag = a.credential_tag
+ AND latest.staking_key = a.staking_key AND latest.newest = 1` + stake + where
+		pageArgs = []any{
+			*predefined, *predefined, *predefined, *predefined, *predefined,
+		}
+		orderBy = "COALESCE(latest.added_slot, 0) %s," +
+			" COALESCE(latest.block_index, 0) %[1]s," +
+			" COALESCE(latest.cert_index, 0) %[1]s, a.added_slot %[1]s," +
+			" a.credential_tag %[1]s, a.staking_key %[1]s"
 	case len(credential) > 0:
 		from = ` FROM drep_delegator d
 JOIN account a ON a.credential_tag = d.stake_credential_tag
@@ -406,6 +450,7 @@ LEFT JOIN reward_live_stake rls ON rls.credential_tag = a.credential_tag
 WHERE d.drep_credential_tag = ? AND d.drep_credential = ?
  AND d.removed_slot IS NULL`
 		args = []any{credentialTag, credential}
+		pageFrom, pageArgs = from, args
 		orderBy = "d.added_slot %s, d.id %[1]s"
 	default:
 		return ret, 0, nil
@@ -420,9 +465,9 @@ WHERE d.drep_credential_tag = ? AND d.drep_credential = ?
 		return ret, 0, nil
 	}
 	query, queryArgs := addLimitOffset(
-		"SELECT a.credential_tag, a.staking_key, rls.total_stake"+from+
+		"SELECT a.credential_tag, a.staking_key, rls.total_stake"+pageFrom+
 			" ORDER BY "+fmt.Sprintf(orderBy, orderDirectionFromString(order)),
-		args, limit, offset,
+		pageArgs, limit, offset,
 	)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {

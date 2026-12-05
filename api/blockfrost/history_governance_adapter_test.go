@@ -1470,3 +1470,108 @@ FROM governance_vote WHERE id = ?`, voteID)
 		})
 	}
 }
+
+// A credential that was delegated to but never registered has no drep row,
+// yet Blockfrost serves it as a registered DRep that never acted, under the
+// credential type the delegation named.
+func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	hash := bytes32of(28, 0xd5)
+	_, err := fx.raw.Exec(
+		`INSERT INTO stake_vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 1, 100)`,
+		bytes32of(28, 0x01), hash,
+	)
+	require.NoError(t, err)
+
+	legacy := DRepCredential{ID: "drep1legacy", Hash: hash}
+	info, err := fx.adapter.DRep(ctx, legacy)
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1legacy", Hex: hexOf(hash), Amount: "0",
+		Active: true, HasScript: true,
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1cip129", Hash: hash, CIP129: true,
+		CredentialTagKnown: true, HasScript: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "23"+hexOf(hash), info.Hex)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: hash, CredentialTagKnown: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the key DRep with this hash was never named")
+
+	updates, total, err := fx.adapter.DRepUpdates(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, updates)
+	votes, total, err := fx.adapter.DRepVotes(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, votes)
+	_, err = fx.adapter.DRepMetadata(ctx, legacy)
+	assert.ErrorIs(t, err, ErrDRepNotFound)
+	delegators, total, err := fx.adapter.DRepDelegators(
+		ctx, legacy, asc,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, delegators)
+
+	keyHash := bytes32of(28, 0xd6)
+	_, err = fx.raw.Exec(
+		`INSERT INTO vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 0, 100)`,
+		bytes32of(28, 0x02), keyHash,
+	)
+	require.NoError(t, err)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{ID: "drep1key", Hash: keyHash})
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1key", Hex: hexOf(keyHash), Amount: "0", Active: true,
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1keycip129", Hash: keyHash, CIP129: true,
+		CredentialTagKnown: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "22"+hexOf(keyHash), info.Hex)
+	assert.False(t, info.HasScript)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: keyHash, CredentialTagKnown: true, HasScript: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the script DRep with this hash was never named")
+}
+
+// Blockfrost reports active_epoch, the latest registration's epoch, only for
+// a registered DRep; a retired one reports null.
+func TestNodeAdapterDRepActiveEpochOnlyWhileRegistered(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: true, AddedSlot: 100,
+	}))
+	credential := DRepCredential{ID: "drep1test", Hash: bytes32of(28, 0xd1)}
+	info, err := fx.adapter.DRep(ctx, credential)
+	require.NoError(t, err)
+	require.NotNil(t, info.ActiveEpoch)
+	assert.Equal(t, uint64(0), *info.ActiveEpoch)
+
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 90000, "500000000")
+	_, err = fx.raw.Exec(
+		`UPDATE drep SET active = FALSE, added_slot = 90000 WHERE credential = ?`,
+		bytes32of(28, 0xd1),
+	)
+	require.NoError(t, err)
+	info, err = fx.adapter.DRep(ctx, credential)
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	assert.False(t, info.Active)
+	assert.Nil(t, info.ActiveEpoch)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, uint64(1), *info.LastActiveEpoch, "the retirement is activity")
+}

@@ -692,6 +692,16 @@ type GovernanceStore interface {
 	// AlwaysNoConfidence). Types never delegated to are absent.
 	GetPredefinedDrepFirstSeenSlots(types.Txn) (map[uint64]uint64, error)
 
+	// IsDrepDelegationTarget reports whether any vote-delegation
+	// certificate names the key (tag 0) or script (tag 1) DRep credential.
+	// A credential that was delegated to but never registered has no drep
+	// row, yet Blockfrost still serves it as a DRep.
+	IsDrepDelegationTarget(
+		uint8, // credentialTag
+		[]byte, // credential
+		types.Txn,
+	) (bool, error)
+
 	// GetDrepLastRegistrationSlot returns the added_slot of the most
 	// recent registration certificate for the DRep credential, or 0
 	// when no registration certificate history exists. Blockfrost's
