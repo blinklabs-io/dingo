@@ -1869,23 +1869,6 @@ func (ls *LedgerState) markStakeByPool(
 	return stakeByPoolSnapshots(snapshots), nil
 }
 
-func (ls *LedgerState) markStakeByPoolBounded(
-	epoch uint64,
-	maxRows int,
-	txn ledgerdb.Txn,
-) (map[string]uint64, error) {
-	snapshots, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpochBounded(
-		epoch,
-		snapshotTypeMark,
-		maxRows,
-		txn,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return stakeByPoolSnapshots(snapshots), nil
-}
-
 func stakeByPoolSnapshots(
 	snapshots []*models.PoolStakeSnapshot,
 ) map[string]uint64 {

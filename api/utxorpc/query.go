@@ -680,6 +680,20 @@ func (s *queryServiceServer) SearchUtxos(
 		if err != nil {
 			return nil, err
 		}
+		needPayment := len(addressPattern.GetPaymentPart()) > 0
+		needDelegation := len(addressPattern.GetDelegationPart()) > 0
+		if needPayment || needDelegation {
+			// The payment index keys a Byron output by its root, which
+			// exact-address reads rely on, and an output with no stake
+			// credential reports a zero stake key hash, so the read returns
+			// candidates a credential part must not match. Filtering them
+			// per candidate keeps pages full and cursors advancing.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				addr := out.Address()
+				return (!needPayment || addressHasPaymentPart(addr)) &&
+					(!needDelegation || addressHasDelegationPart(addr))
+			}
+		}
 		switch {
 		case assetPattern == nil:
 		case len(assetPattern.GetPolicyId()) == 0:

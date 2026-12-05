@@ -584,7 +584,7 @@ func EvaluateTxBabbage(
 			continue
 		}
 		// Lookup script from redeemer purpose
-		tmpScript := scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scripts, purpose.ScriptHash())
 		if tmpScript == nil {
 			failures.add(
 				redeemer.Tag,
