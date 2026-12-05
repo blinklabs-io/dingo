@@ -98,6 +98,18 @@ func validateBlockReferenceScripts(
 			return errors.New("pparams are not expected type")
 		}
 		return conway.ValidateRefScriptSizePerBlock(b, pp, state)
+	case interface {
+		UnderlyingConwayBlock() *conway.ConwayBlock
+	}:
+		conwayPParams, ok := pp.(*conway.ConwayProtocolParameters)
+		if !ok || conwayPParams == nil || b.UnderlyingConwayBlock() == nil {
+			return errors.New("pparams are not expected type")
+		}
+		return conway.ValidateRefScriptSizePerBlock(
+			b.UnderlyingConwayBlock(),
+			pp,
+			state,
+		)
 	case *dijkstra.DijkstraBlock:
 		// The upstream rule accepts both parameter shapes, but dereferences
 		// either pointer. Reject typed nils before delegating.

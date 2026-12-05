@@ -26,19 +26,63 @@ import (
 func TestLoadLedgerStateConfigSelectsDijkstraBlsProofDomain(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		network string
-		want    lcommon.DijkstraBlsProofDomain
+		network     string
+		proofDomain lcommon.DijkstraBlsProofDomain
+		keyEncoding lcommon.DijkstraBlsKeyEncoding
+		headerHash  lcommon.DijkstraHeaderHashEncoding
 	}{
-		{"dijkstra", lcommon.DijkstraBlsProofDomainLegacySig}, {"musashi", lcommon.DijkstraBlsProofDomainPop}, {"preview", lcommon.DijkstraBlsProofDomainPop},
+		{
+			"dijkstra",
+			lcommon.DijkstraBlsProofDomainLegacySig,
+			lcommon.DijkstraBlsKeyEncodingCompressed,
+			lcommon.DijkstraHeaderHashFullCbor,
+		},
+		{
+			"musashi",
+			lcommon.DijkstraBlsProofDomainPop,
+			lcommon.DijkstraBlsKeyEncodingUncompressed,
+			lcommon.DijkstraHeaderHashBodyAndSignature,
+		},
+		{
+			"preview",
+			lcommon.DijkstraBlsProofDomainPop,
+			lcommon.DijkstraBlsKeyEncodingUncompressed,
+			lcommon.DijkstraHeaderHashBodyAndSignature,
+		},
 	} {
 		t.Run(tc.network, func(t *testing.T) {
 			t.Parallel()
 			cfg := &config.Config{Network: tc.network}
 			nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 			require.NoError(t, err)
-			ledgerCfg := loadLedgerStateConfig(cfg, nodeCfg, nil, nil, nil, nil)
-			require.Equal(t, tc.want, ledgerCfg.DijkstraBlsProofDomain)
-			require.True(t, ledgerCfg.EnableDijkstra, "load must know the same implemented eras as serve")
+			ledgerCfg := loadLedgerStateConfig(
+				cfg,
+				nodeCfg,
+				nil,
+				nil,
+				nil,
+				nil,
+			)
+			require.Equal(
+				t,
+				tc.proofDomain,
+				ledgerCfg.DijkstraBlsProofDomain,
+			)
+			require.Equal(
+				t,
+				tc.keyEncoding,
+				ledgerCfg.DijkstraBlsKeyEncoding,
+			)
+			require.Equal(
+				t,
+				tc.headerHash,
+				ledgerCfg.DijkstraHeaderHashEncoding,
+			)
+			require.True(
+				t,
+				ledgerCfg.EnableDijkstra,
+				"load must know the same implemented eras as serve",
+			)
 		})
 	}
 }

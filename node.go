@@ -1313,6 +1313,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			BlockDownloadAllowedHosts:          n.config.barkBlockDownloadHosts,
 			BlockDownloadAllowPrivateAddresses: n.config.barkBlockDownloadAllowPrivateAddresses,
 			MaxBlockSize:                       state.MaxBlockSize,
+			HeaderHashEncoding:                 state.DijkstraHeaderHashEncoding,
 			HTTPClient: &http.Client{
 				Timeout: 30 * time.Second,
 			},

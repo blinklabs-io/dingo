@@ -51,10 +51,21 @@ func TestLedgerStateConfigSelectsDijkstraBlsProofDomain(t *testing.T) {
 				},
 			}
 			want := lcommon.DijkstraBlsProofDomainPop
+			wantKeyEncoding := lcommon.DijkstraBlsKeyEncodingUncompressed
+			wantHeaderHash := lcommon.DijkstraHeaderHashBodyAndSignature
 			if tc.legacy {
 				want = lcommon.DijkstraBlsProofDomainLegacySig
+				wantKeyEncoding = lcommon.DijkstraBlsKeyEncodingCompressed
+				wantHeaderHash = lcommon.DijkstraHeaderHashFullCbor
 			}
-			require.Equal(t, want, n.ledgerStateConfig().DijkstraBlsProofDomain)
+			cfg := n.ledgerStateConfig()
+			require.Equal(t, want, cfg.DijkstraBlsProofDomain)
+			require.Equal(t, wantKeyEncoding, cfg.DijkstraBlsKeyEncoding)
+			require.Equal(
+				t,
+				wantHeaderHash,
+				cfg.DijkstraHeaderHashEncoding,
+			)
 		})
 	}
 }
