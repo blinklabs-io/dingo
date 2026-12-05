@@ -327,7 +327,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// back to a direct Stop would drop out of it.
 	deadline, _ := ctx.Deadline()
 	historyExpiryDrainConfirmed := true
-	for _, cs := range n.quiesceComponentStops() {
+	for _, cs := range n.quiesceComponentStops() { //nolint:contextcheck // each stop is bounded by stopWithDeadline, not this call's context
 		if cs.name == "block producer credentials" &&
 			errors.Is(err, errStorageDrainUnconfirmed) {
 			continue
