@@ -119,6 +119,22 @@ type IndexAborter interface {
 	AbortIndexing()
 }
 
+// BoundaryDonationRecorder is an optional BlockIndexer capability: recording,
+// before the writer derives the boundary block opens, the treasury donations
+// the ledger applies ahead of that boundary. The ledger applies the Leios
+// closure an epoch-opening block certifies to the parent's ledger, before the
+// boundary, so the closure's donations belong to the ending epoch and that
+// boundary moves them into the treasury. Recorded after the boundary is
+// derived, they would be credited by no boundary.
+type BoundaryDonationRecorder interface {
+	RecordBoundaryDonations(
+		ctx context.Context,
+		txn *database.Txn,
+		block models.Block,
+		endingEpoch uint64,
+	) error
+}
+
 // WithdrawalCreditFolder folds the credits needed by a transaction before
 // its withdrawals debit the account balances in the same transaction.
 type WithdrawalCreditFolder func(
@@ -1011,6 +1027,15 @@ func (w *Writer) deriveAndIndex(
 			}
 			rest = rest[n:]
 			continue
+		}
+		if rec, ok := w.idx.(BoundaryDonationRecorder); ok {
+			if ending, ok := w.derive.CurrentEpoch(); ok {
+				if err := rec.RecordBoundaryDonations(
+					ctx, txn, rest[0], ending,
+				); err != nil {
+					return fmt.Errorf("record boundary donations: %w", err)
+				}
+			}
 		}
 		err = withRegion(ctx, tracing.RegionIndexerCopyFacts, func() error {
 			return w.derive.Cross(ctx, txn, rest[0])

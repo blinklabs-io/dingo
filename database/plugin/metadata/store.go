@@ -2564,6 +2564,17 @@ type MetadataStore interface {
 	// delegators.
 	GetActivePoolStakeTotal(types.Txn) (uint64, error)
 
+	// GetActiveAccountDepositTotal returns the deposits the registered
+	// stake accounts hold: for each active account, the deposit of its most
+	// recent registration, a certificate in one of the five registering
+	// tables or its active import or genesis baseline. unknown counts the
+	// active accounts whose held deposit is not recorded (no registration,
+	// or a NULL deposit), which total leaves out rather than counting as
+	// zero.
+	GetActiveAccountDepositTotal(
+		types.Txn,
+	) (total uint64, unknown uint64, err error)
+
 	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
 	// reward balances of the active accounts delegated to that pool: the
 	// unwithdrawn rewards GetStakeByPools leaves out. A reward balance is
