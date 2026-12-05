@@ -1471,9 +1471,9 @@ FROM governance_vote WHERE id = ?`, voteID)
 	}
 }
 
-// A credential that was delegated to but never registered has no drep row,
-// yet Blockfrost serves it as a registered DRep that never acted, under the
-// credential type the delegation named.
+// A credential that was delegated to but never registered has no drep row.
+// It is served, as Blockfrost serves it, under the credential type the
+// delegation named, but not as active: the ledger never registered it.
 func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
 	t.Parallel()
 	fx := newEpochFixture(t)
@@ -1490,7 +1490,7 @@ func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, DRepInfo{
 		DRepID: "drep1legacy", Hex: hexOf(hash), Amount: "0",
-		Active: true, HasScript: true,
+		HasScript: true,
 	}, info)
 	info, err = fx.adapter.DRep(ctx, DRepCredential{
 		ID: "drep1cip129", Hash: hash, CIP129: true,
@@ -1529,7 +1529,7 @@ func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
 	info, err = fx.adapter.DRep(ctx, DRepCredential{ID: "drep1key", Hash: keyHash})
 	require.NoError(t, err)
 	assert.Equal(t, DRepInfo{
-		DRepID: "drep1key", Hex: hexOf(keyHash), Amount: "0", Active: true,
+		DRepID: "drep1key", Hex: hexOf(keyHash), Amount: "0",
 	}, info)
 	info, err = fx.adapter.DRep(ctx, DRepCredential{
 		ID: "drep1keycip129", Hash: keyHash, CIP129: true,

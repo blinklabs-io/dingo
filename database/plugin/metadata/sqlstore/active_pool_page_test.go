@@ -345,18 +345,18 @@ INSERT INTO account (
 	require.Zero(t, page[0].Amount)
 }
 
-func TestGetDrepsPageExpiresFromLastActivityNotLedgerExpiry(t *testing.T) {
+func TestGetDrepsPageExpiresAtLedgerExpiry(t *testing.T) {
 	t.Parallel()
 	store := newDepositHeldStore(t)
 	credential := bytes.Repeat([]byte{0x55}, 28)
-	// Dormant epochs moved the ledger expiry to 20; Blockfrost still
-	// expires the DRep once drep_activity epochs pass its last activity.
+	// Dormant epochs moved the ledger expiry to 20, past last activity plus
+	// drep_activity (7): the ledger still counts the DRep's stake at epoch 10.
 	_, err := store.writeDB.Exec(`
 INSERT INTO drep (
     credential, added_slot, last_activity_epoch, expiry_epoch, active
 ) VALUES (?, 100, 5, 20, TRUE)`, credential)
 	require.NoError(t, err)
-	expired := true
+	expired := false
 	page, total, err := store.GetDrepsPage(models.DrepListPageQuery{
 		CurrentEpoch:     10,
 		InactivityPeriod: 2,

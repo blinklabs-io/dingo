@@ -1356,10 +1356,9 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 //
 // A credential that was delegated to but never registered is listed too,
 // flagged unregistered: Blockfrost lists every DRep credential seen on chain.
-// Expiry is last activity plus drep_activity, as Blockfrost computes it, not
-// the ledger's expiry_epoch, which dormant epochs push later; that is read only
-// for a row with no activity epoch, as a Mithril import writes. A retired DRep's
-// added_slot is its retirement, which Blockfrost counts as activity.
+// Expiry is the ledger's expiry_epoch, which dormant epochs extend; only a row
+// without one derives it from last activity plus drep_activity. A retired
+// DRep's added_slot is its retirement, which Blockfrost counts as activity.
 const drepPageCTEs = `
 WITH first_seen AS (
     SELECT cred, tag, MIN(slot) AS slot FROM (
@@ -1447,8 +1446,7 @@ classified AS (
              WHEN predefined IS NOT NULL THEN FALSE
              WHEN unregistered THEN FALSE
              WHEN NOT active THEN FALSE
-             WHEN last_activity_epoch = 0 AND expiry_epoch > 0
-               THEN expiry_epoch < ?
+             WHEN expiry_epoch > 0 THEN expiry_epoch < ?
              WHEN ? THEN COALESCE(NULLIF(last_activity_epoch, 0), registration_epoch) + ? < ?
              ELSE FALSE
            END expired

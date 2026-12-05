@@ -1414,16 +1414,15 @@ func (a *NodeAdapter) DRep(
 			"drep %x: %w", credential.Hash, ErrDRepNotFound,
 		)
 	}
-	// db-sync creates a drep_hash for a delegation target, and with no
-	// deregistration Blockfrost counts it registered: active, unexpired, and
-	// with no registration or activity epoch. It holds no voting power, as
-	// the ledger distributes stake only to registered DReps.
+	// A delegation target that never registered is not a DRep to the ledger:
+	// it holds no voting power and, from protocol version 10, cannot be
+	// delegated to. Blockfrost reports it active because db-sync creates a
+	// drep_hash for it; reporting that would steer delegators to it.
 	hasScript := tag == 1
 	return DRepInfo{
 		DRepID:    credential.ID,
 		Hex:       drepHexID(credential, hasScript),
 		Amount:    "0",
-		Active:    true,
 		HasScript: hasScript,
 	}, nil
 }
@@ -1486,12 +1485,11 @@ func (a *NodeAdapter) drepInactivityPeriod() (uint64, bool) {
 
 // drepStatus derives the Blockfrost retirement/expiry view of a DRep
 // row. A DRep with no recorded activity falls back to its registration
-// epoch, and a retired DRep's retirement counts as activity. Expiry is
-// last activity plus drep_activity, as Blockfrost computes it: the
-// ledger's own expiry epoch also counts dormant epochs, so it can keep a
-// DRep active that Blockfrost already reports expired. The ledger expiry is
-// used only for a row with an expiry but no activity epoch, which is what a
-// Mithril import writes: there it is the only activity evidence.
+// epoch, and a retired DRep's retirement counts as activity. Expiry is the
+// ledger's expiry epoch, which dormant epochs extend; Blockfrost's last
+// activity plus drep_activity ignores them and reports expired a DRep whose
+// stake the ledger still counts. Only a row with no stored expiry derives one
+// from drep_activity.
 func drepStatus(
 	active bool,
 	lastActivityEpoch uint64,
@@ -1516,7 +1514,7 @@ func drepStatus(
 	// DRep expires the epoch after it last acted.
 	switch {
 	case retired:
-	case lastActivityEpoch == 0 && expiryEpoch > 0:
+	case expiryEpoch > 0:
 		expired = expiryEpoch < currentEpoch
 	case inactivityKnown:
 		expired = lastActive+inactivityPeriod < currentEpoch
@@ -1785,9 +1783,9 @@ func (a *NodeAdapter) DReps(
 		// source; storage has already resolved its epoch for this page.
 		registrationEpoch := drep.RegistrationEpoch
 		if drep.Unregistered {
-			// Blockfrost lists a credential that was only delegated to
-			// as registered and active, unexpired, never acted, and
-			// without voting power.
+			// A credential that was only delegated to is listed, as
+			// Blockfrost lists it, but it never registered: not retired,
+			// not expired, never acted, and without voting power.
 			entries = append(entries, entry{
 				credential:   drep.Credential,
 				tag:          drep.CredentialTag,

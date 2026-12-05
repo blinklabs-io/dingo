@@ -1790,11 +1790,15 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 		assert.Equal(t, lastActivity+3, lastActive)
 	})
 
-	t.Run("dormant-extended ledger expiry is ignored", func(t *testing.T) {
+	t.Run("dormant-extended ledger expiry keeps a DRep unexpired", func(t *testing.T) {
 		_, expired, _ := drepStatus(
 			true, lastActivity, currentEpoch+5, 5, 0, currentEpoch, 1, true,
 		)
-		assert.True(t, expired)
+		assert.False(t, expired)
+		_, expired, _ = drepStatus(
+			true, lastActivity, currentEpoch-1, 5, 0, currentEpoch, 20, true,
+		)
+		assert.True(t, expired, "the ledger expiry passed though drep_activity has not")
 	})
 
 	t.Run("imported expiry without activity is used", func(t *testing.T) {

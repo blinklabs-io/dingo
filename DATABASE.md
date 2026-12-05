@@ -10564,17 +10564,18 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id;
 
 `GetDrepsPage` also lists a credential that appears in `first_seen` but has
 no `drep` row (delegated to, never registered) with `unregistered = TRUE`:
-Blockfrost lists every DRep credential seen on chain as registered:
-`active` is true, it is unexpired, `active_epoch` and `last_active_epoch` are
-null because it never acted, and it holds no voting power. Unregistered rows
+Blockfrost lists every DRep credential seen on chain. It never registered, so
+it is neither retired nor expired, the detail endpoint reports `active` false
+(Blockfrost reports true), `active_epoch` and `last_active_epoch` are null
+because it never acted, and it holds no voting power. Unregistered rows
 share `id = 0` and a NULL `predefined`, so every ordering ends with
 `credential_tag, credential` to keep pages from repeating or skipping one. A retired row's
 `retirement_epoch` is the epoch of its `added_slot`, the deregistration
-certificate, which Blockfrost counts as activity. `expired` is last activity
-(falling back to the registration epoch) plus `drep_activity` before the
-current epoch, as Blockfrost computes it, not the ledger `expiry_epoch`,
-which dormant epochs extend; `expiry_epoch` is read only for a row with
-`last_activity_epoch = 0`, as a Mithril import writes.
+certificate, which Blockfrost counts as activity. `expired` is the ledger
+`expiry_epoch` before the current epoch. Dormant epochs extend that expiry,
+so a DRep can stay unexpired after Blockfrost, which adds `drep_activity` to
+the last activity epoch, reports it expired. A row with no `expiry_epoch`
+falls back to last activity (or the registration epoch) plus `drep_activity`.
 
 `GetDRepDelegatorStakes` lists an AlwaysAbstain or AlwaysNoConfidence
 delegator in the chain order (`added_slot`, `block_index`, `cert_index`) of its
