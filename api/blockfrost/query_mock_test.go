@@ -58,6 +58,7 @@ type queryMock struct {
 	assetUTXOs      []AssetUTXOInfo
 	assetTotal      int
 	assetListErr    error
+	lastAssetSwap   bool
 	lastAssetRange  TransactionRangeParams
 	lastAssetParams PaginationParams
 	lastPolicyID    string
@@ -263,6 +264,21 @@ func (m *queryMock) AssetUTXOs(
 	m.lastAssetPolicy = policyID
 	m.lastAssetName = assetName
 	m.lastAssetRange = params
+	return m.assetUTXOs, m.assetTotal, m.assetListErr
+}
+
+func (m *queryMock) AssetSwapUTXOs(
+	_ context.Context,
+	policyID string,
+	assetName []byte,
+	params TransactionRangeParams,
+) ([]AssetUTXOInfo, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastAssetPolicy = policyID
+	m.lastAssetName = assetName
+	m.lastAssetRange = params
+	m.lastAssetSwap = true
 	return m.assetUTXOs, m.assetTotal, m.assetListErr
 }
 

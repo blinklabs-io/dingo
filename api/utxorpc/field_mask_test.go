@@ -374,7 +374,7 @@ func TestFieldMaskDumpHistoryKeepsNextToken(t *testing.T) {
 		&betasync.AnyChainBlock{NativeBytes: maskTestNativeBytes(t, env.blocks[0])},
 		resp.Msg.GetBlock()[0],
 	), "%v", resp.Msg.GetBlock()[0])
-	require.Equal(t, env.blocks[0].Hash, resp.Msg.GetNextToken().GetHash())
+	require.Equal(t, env.blocks[1].Hash, resp.Msg.GetNextToken().GetHash())
 }
 
 // ReadTx returns one transaction, so its mask is relative to the response.

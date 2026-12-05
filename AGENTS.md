@@ -66,14 +66,11 @@ make govulncheck  # reachable Go vulnerabilities; needs network
   `api/{blockfrost,kupo,mesh}`, `connmanager`, `cmd/dingo`, `config/cardano` and
   the root package. A new test there should too.
 - Keep a test sequential — with a `// Not t.Parallel: ...` comment saying why —
-  when it reaches process-global state. The classes seen here: swapping a
-  package-level seam (`syncDir`,
-  `deliveryStallWarnInterval`, `afterDeferredMarkerDeleteHook`,
-  `leiosPersistShutdownDrainTimeout`); swapping another package's variable
-  (`ledger.Close*Timeout`); replacing a process-global (`slog.SetDefault`,
+  when it reaches process-global state. The classes seen here: replacing a
+  process-global (`slog.SetDefault`,
   `config.PublishConfig`, which `settingsresolve.Apply` ends in); asserting a
-  delta of a process-wide counter (`BlobOrphanCount`, whose before/after window
-  a concurrent `recordBlobOrphans` lands in); and process-wide measurement
+  delta of a process-wide counter (another test can increment the blob orphan
+  metric during the measurement window); and process-wide measurement
   (`testing.AllocsPerRun`, `runtime.NumGoroutine`, `testing.Benchmark`,
   `goleak.VerifyNone`).
 - Sequential tests finish, cleanups included, before any parallel test in the

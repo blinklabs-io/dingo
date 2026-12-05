@@ -1410,7 +1410,7 @@ func (m *storageFeatureBackfill) datumTransactions(
 		offsets, err := database.NewBlockIndexer(
 			block.Slot,
 			block.Hash,
-		).WithExtendedOffsets().ComputeOffsets(block.Cbor, decoded)
+		).ComputeOffsets(block.Cbor, decoded)
 		return decoded.Transactions(), offsets, err
 	}
 	if len(decoded.Transactions()) != 0 {

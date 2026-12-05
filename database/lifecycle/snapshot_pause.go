@@ -15,7 +15,6 @@
 package lifecycle
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -45,15 +44,7 @@ func WithMaxCommitPause(limit time.Duration) ManifestOption {
 	return func(cfg *manifestConfig) { cfg.maxPause = limit }
 }
 
-func commitPauseConfig(
-	opts []ManifestOption,
-) (
-	time.Duration,
-	func() time.Time,
-	func(context.Context) context.Context,
-	func(context.Context, time.Duration) (context.Context, context.CancelFunc),
-	error,
-) {
+func commitPauseConfig(opts []ManifestOption) (time.Duration, error) {
 	cfg := manifestConfig{}
 	for _, opt := range opts {
 		if opt != nil {
@@ -61,15 +52,9 @@ func commitPauseConfig(
 		}
 	}
 	if cfg.maxPause < 0 {
-		return 0, nil, nil, nil, errors.New("maximum commit pause must be >= 0")
+		return 0, errors.New("maximum commit pause must be >= 0")
 	}
-	if cfg.pauseNow == nil {
-		cfg.pauseNow = time.Now
-	}
-	if cfg.pauseDeadline == nil {
-		cfg.pauseDeadline = context.WithTimeout
-	}
-	return cfg.maxPause, cfg.pauseNow, cfg.pauseContext, cfg.pauseDeadline, nil
+	return cfg.maxPause, nil
 }
 
 // Snapshot outcomes recorded in the commit-pause histogram's result label.

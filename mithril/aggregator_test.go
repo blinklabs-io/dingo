@@ -264,8 +264,10 @@ func (f *aggregatorFixture) verifyChain(
 	certHash string,
 ) *CertificateChainVerificationResult {
 	f.t.Helper()
-	result, err := VerifyCertificateChainWithMode(
+	result, err := verifyCertificateChainAnchored(
 		context.Background(), f.client, certHash, VerificationModeSTM,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(f.t, err)
 	require.NoError(f.t, VerifyGenesisCertificateSignature(

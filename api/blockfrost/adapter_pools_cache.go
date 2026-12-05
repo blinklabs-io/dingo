@@ -48,11 +48,6 @@ type tipCache[T any] struct {
 	key     tipCacheKey
 	value   T
 	loading chan struct{}
-	// onWait is a test hook, nil in production. It is called, without mu
-	// held, just before a caller parks on an in-flight load, so a test can
-	// observe the parked waiter instead of inferring it from goroutine
-	// stacks.
-	onWait func()
 }
 
 // get returns the value for key, calling load when no value for key is
@@ -74,11 +69,7 @@ func (c *tipCache[T]) get(
 			return value, nil
 		}
 		if wait := c.loading; wait != nil {
-			onWait := c.onWait
 			c.mu.Unlock()
-			if onWait != nil {
-				onWait()
-			}
 			select {
 			case <-wait:
 				continue

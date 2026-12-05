@@ -132,8 +132,6 @@ type Node struct {
 	releasingBlocks        atomic.Bool
 	indexerWriter          IndexerWriter
 	indexerWakeSub         event.EventSubscriberId
-	afterIndexerRollback   func() error             // test hook; see Truncate
-	afterTruncate          func(*database.Database) // test hook; see Truncate
 	ledgerState            *ledger.LedgerState
 	snapshotMgr            *snapshot.Manager
 	utxoSet                *utxoset.Set
@@ -157,9 +155,11 @@ type Node struct {
 	durableCloseProgress time.Duration
 	// finishLedgerReimport completes a re-import whose live set swap
 	// finished, recording its Mithril anchor and clearing its marks.
-	finishLedgerReimport    func(ctx context.Context, point ocommon.Point) error
-	dbLifecycleMgr          *dblifecycle.Manager
-	indexerPlannerStatsMgr  *plannerstats.Manager
+	finishLedgerReimport func(ctx context.Context, point ocommon.Point) error
+	dbLifecycleMgr       *dblifecycle.Manager
+	// indexerPlannerStatsMgr is read by the IndexerDB writer's progress hook
+	// while startup sets it.
+	indexerPlannerStatsMgr  atomic.Pointer[plannerstats.Manager]
 	leiosVoteManager        *leios.VoteManager
 	leiosPipelineManager    *leios.PipelineManager
 	leiosAdaptiveEb         *leios.AdaptiveEbController
@@ -344,10 +344,6 @@ type Node struct {
 	peerDisconnectOrder      []string
 	peerDisconnectWake       chan struct{}
 	peerDisconnectWorkerDone chan struct{}
-	// closePeerConnOverride, when set, replaces looking a disconnected peer's
-	// connection up and closing it, so a test can stand in a connection whose
-	// Close waits for one of its callbacks.
-	closePeerConnOverride func(ouroboros.ConnectionId, string)
 
 	// snapshotMu serializes Snapshot calls against each other and against
 	// a concurrent Restore/Truncate (which closes n.db out from under an
@@ -414,7 +410,20 @@ func New(cfg Config) (*Node, error) {
 			requests: make(chan ShutdownRequest, 1),
 		},
 	}
+	// A started external plugin that exits or stops answering ends the node
+	// through the same fatal path as any other component failure, so Run
+	// returns the plugin's error and shutdown stops providers in reverse
+	// order.
+	pluginHost.SetFailureHandler(func(f plugin.Failure) {
+		n.cancelForFatal(fmt.Errorf(
+			"plugin %s/%s failed: %w",
+			f.Capability.Name(), f.Provider, f.Err,
+		))
+	})
 	for capability, selection := range cfg.pluginSelections {
+		if capability == plugin.CapabilityStorageImmutable {
+			selection = n.storageSelections().ImmutableSelection()
+		}
 		// API capabilities are validated against their *merged* config
 		// (shared api.tls defaults folded in) so an invalid
 		// effective TLS policy -- e.g. a partial certificate/key
@@ -1736,7 +1745,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("failed to construct ouroboros: %w", err)
 	}
 	closeOuroboros := func() error {
-		closeErr := closeOuroborosInstance(ouro)
+		closeErr := ouro.Close()
 		if errors.Is(closeErr, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
 			leiosPersistenceDrainConfirmed = false
 		}
@@ -2239,9 +2248,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 		started = append(started, func() {
-			if n.indexerPlannerStatsMgr != nil {
-				_ = n.indexerPlannerStatsMgr.Stop()
-			}
+			_ = n.indexerPlannerStatsMgr.Load().Stop()
 		})
 	}
 

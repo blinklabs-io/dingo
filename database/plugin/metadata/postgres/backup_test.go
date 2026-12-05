@@ -19,15 +19,66 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	var err error
+	switch filepath.Base(os.Args[0]) {
+	case "pg_dump", "pg_dump.exe":
+		err = writeFixturePgDump(os.Args[1:])
+	case "pg_restore", "pg_restore.exe":
+		args := os.Args[1:]
+		if len(args) != 2 || args[0] != "--list" {
+			err = fmt.Errorf("unexpected pg_restore arguments %v", args)
+		} else if _, readErr := os.ReadFile(args[1]); readErr != nil {
+			err = readErr
+		} else {
+			err = errors.New("simulated corrupt archive")
+		}
+	default:
+		os.Exit(m.Run())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func writeFixturePgDump(args []string) error {
+	if record := os.Getenv("DINGO_PG_FIXTURE_ARGS"); record != "" {
+		if err := os.WriteFile(record, []byte(strings.Join(args, "\n")), 0o600); err != nil {
+			return err
+		}
+	}
+	for _, arg := range args {
+		staged, found := strings.CutPrefix(arg, "--file=")
+		if !found {
+			continue
+		}
+		if dst := os.Getenv("DINGO_PG_FIXTURE_CONCURRENT_DEST"); dst != "" {
+			if err := os.WriteFile(staged, []byte("partial"), 0o600); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst, []byte("concurrent"), 0o600); err != nil {
+				return err
+			}
+			return errors.New("simulated pg_dump failure")
+		}
+		return os.WriteFile(staged, []byte("new"), 0o600)
+	}
+	return fmt.Errorf("missing file argument in %v", args)
+}
 
 func TestDefaultScopeExcludesCoreAndIndexerProfileSchemas(t *testing.T) {
 	t.Parallel()
@@ -211,24 +262,20 @@ func TestConnEnvInheritsParentEnvironment(t *testing.T) {
 // TestBackupPostgresFailureDoesNotTouchDestination mirrors sqlite's
 // TestBackupFailureDoesNotTouchDestination: a failed pg_dump must not leave
 // a partial or clobbered file at dstPath, even if something else creates a
-// file there concurrently. Uses the runPgDump seam so this needs no real
-// postgres server.
+// file there concurrently.
 func TestBackupPostgresFailureDoesNotTouchDestination(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "backup.dump")
-	original := runPgDump
-	t.Cleanup(func() { runPgDump = original })
-	runPgDump = func(_ context.Context, _ []string, staged string, _ []string) error {
-		require.NoError(t, os.WriteFile(staged, []byte("partial"), 0o600))
-		require.NoError(t, os.WriteFile(dst, []byte("concurrent"), 0o600))
-		return errors.New("simulated pg_dump failure")
-	}
+	testutil.InstallTestExecutable(t, "pg_dump")
+	t.Setenv("DINGO_PG_FIXTURE_CONCURRENT_DEST", dst)
 	err := backupPostgres(
 		context.Background(),
 		"postgres://alice@db.internal:5432/mydb",
 		dst,
 		pgScope{},
 	)
-	require.Error(t, err)
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.ErrorContains(t, err, "simulated pg_dump failure")
 	data, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, []byte("concurrent"), data)
@@ -236,16 +283,15 @@ func TestBackupPostgresFailureDoesNotTouchDestination(t *testing.T) {
 
 // TestValidatePostgresBackupPropagatesFailure validates that
 // validatePostgresBackup surfaces a failing "pg_restore --list" (a
-// corrupt, truncated, or otherwise invalid archive) as an error, using the
-// runPgRestoreList seam so this needs no real archive or postgres server.
+// corrupt, truncated, or otherwise invalid archive) as an error.
 func TestValidatePostgresBackupPropagatesFailure(t *testing.T) {
-	original := runPgRestoreList
-	t.Cleanup(func() { runPgRestoreList = original })
-	runPgRestoreList = func(context.Context, string) error {
-		return errors.New("simulated corrupt archive")
-	}
-	err := validatePostgresBackup(context.Background(), "/tmp/backup.dump")
-	require.Error(t, err)
+	testutil.InstallTestExecutable(t, "pg_restore")
+	src := filepath.Join(t.TempDir(), "backup.dump")
+	require.NoError(t, os.WriteFile(src, []byte("corrupt"), 0o600))
+	err := validatePostgresBackup(context.Background(), src)
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.ErrorContains(t, err, "simulated corrupt archive")
 }
 
 // TestPgRestoreArgsIncludesExplicitDatabase guards a real bug found via a
@@ -253,10 +299,7 @@ func TestValidatePostgresBackupPropagatesFailure(t *testing.T) {
 // PGDATABASE alone to pick a connection target -- omitting -d/--dbname
 // made every restore fail with "one of -d/--dbname and -f/--file must be
 // specified" even though every other connection parameter was correctly
-// set via env. This is exactly the kind of bug a seam-injected unit test
-// (which replaces the whole runPgRestore body) cannot catch, since it
-// never exercises the real argv construction -- pgRestoreArgs is factored
-// out specifically so this can be checked without running pg_restore.
+// set via env.
 func TestPgRestoreArgsIncludesExplicitDatabase(t *testing.T) {
 	args := pgRestoreArgs("mydb", "/tmp/backup.dump")
 	require.Contains(t, args, "--dbname=mydb")
@@ -269,23 +312,15 @@ func TestPgRestoreArgsIncludesExplicitDatabase(t *testing.T) {
 func TestBackupPostgresRejectsExistingDestination(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "backup.dump")
 	require.NoError(t, os.WriteFile(dst, []byte("existing"), 0o600))
-	called := false
-	original := runPgDump
-	t.Cleanup(func() { runPgDump = original })
-	runPgDump = func(_ context.Context, _ []string, staged string, _ []string) error {
-		called = true
-		return os.WriteFile(staged, []byte("new"), 0o600)
-	}
+	testutil.InstallTestExecutable(t, "pg_dump")
+	record := filepath.Join(t.TempDir(), "args")
+	t.Setenv("DINGO_PG_FIXTURE_ARGS", record)
 	err := backupPostgres(
 		context.Background(),
 		"postgres://alice@db.internal:5432/mydb",
 		dst,
 		pgScope{},
 	)
-	require.Error(t, err)
-	require.False(
-		t,
-		called,
-		"pg_dump must not run against an already-existing destination",
-	)
+	require.ErrorContains(t, err, "already exists")
+	require.NoFileExists(t, record)
 }

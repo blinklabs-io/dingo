@@ -34,9 +34,9 @@ func TestNodeAdapterNetworkErasIncludesDijkstra(t *testing.T) {
 	fx := newAdapterFixtureWithLedgerConfig(
 		t,
 		dbtest.IndexerOptions{},
-		func(cfg *ledger.LedgerStateConfig) {
-			cfg.CardanoNodeConfig = nodeConfig
-			cfg.EnableDijkstra = true
+		ledger.LedgerStateConfig{
+			CardanoNodeConfig: nodeConfig,
+			EnableDijkstra:    true,
 		},
 	)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 0, 2, eras.ConwayEraDesc.Id)
@@ -86,9 +86,7 @@ func TestNodeAdapterNetworkErasPreviewSummaries(t *testing.T) {
 	fx := newAdapterFixtureWithLedgerConfig(
 		t,
 		dbtest.IndexerOptions{},
-		func(cfg *ledger.LedgerStateConfig) {
-			cfg.CardanoNodeConfig = nodeConfig
-		},
+		ledger.LedgerStateConfig{CardanoNodeConfig: nodeConfig},
 	)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 0, 3, eras.AlonzoEraDesc.Id)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 3, 5, eras.BabbageEraDesc.Id)

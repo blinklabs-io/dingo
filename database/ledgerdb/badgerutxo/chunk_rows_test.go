@@ -17,7 +17,6 @@ package badgerutxo_test
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -69,26 +68,12 @@ func TestChunkedRowsSpanTransactionsBeforeTheTip(t *testing.T) {
 	start := point(0, 0)
 	bootstrap(t, s, start)
 	tip := point(20, 0x14)
-	var chunks int
-	s.SetAfterChunkForTest(func(done int) error {
-		m, err := s.MidBatchStateForTest()
-		require.NoError(t, err)
-		require.Equal(
-			t,
-			start.Slot,
-			m.Tip.Slot,
-			"the tip moves with the last chunk",
-		)
-		require.True(t, m.Failed)
-		require.Equal(t, tip.Slot, m.FailedAt)
-		chunks = done
-		return nil
-	})
+	before := s.DurableVersionForTest()
 	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
 		Rows: bulkRows(tip.Slot, 7, 200, 1),
 	})
 	require.NoError(t, err)
-	require.Greater(t, chunks, 1, "the rows should span transactions")
+	requireBatchCommittedLast(t, s, before, tip.Slot, 0)
 	requireTip(t, s, tip)
 	require.Equal(t, 200, countRows(t, s, []byte{'Z', 7}))
 	_, failed, err := s.Failed()
@@ -111,13 +96,10 @@ func TestChunkedRowsStoppedBetweenChunksAreReplacedByTheReplay(t *testing.T) {
 	start := point(0, 0)
 	bootstrap(t, s, start)
 	tip := point(20, 0x14)
-	stop := errors.New("stopped between chunks")
-	s.SetAfterChunkForTest(func(int) error { return stop })
-	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
+	require.NoError(t, s.Close())
+	crashChunkBatch(t, dir, chunkMemtable, 1, &tip, badgerutxo.LedgerBatch{
 		Rows: bulkRows(tip.Slot, 7, 200, 1),
 	})
-	require.ErrorIs(t, err, stop)
-	require.NoError(t, s.Close())
 
 	s = chunkedStore(t, dir)
 	defer s.Close()

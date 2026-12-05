@@ -235,9 +235,6 @@ func newLocalTxSubmissionRejectReason(
 func (o *Ouroboros) localTxSubmissionConnDone(
 	connId ouroboros.ConnectionId,
 ) <-chan struct{} {
-	if o.localTxSubmissionConnDoneFunc != nil {
-		return o.localTxSubmissionConnDoneFunc(connId)
-	}
 	if o.connManager == nil {
 		return nil
 	}

@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -187,7 +188,7 @@ func TestFetchAccountRewardsForEpochResumesOnlyUndoneChunksAfterRestart(
 		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -290,7 +291,7 @@ func TestFetchAccountRewardsForEpochInvalidatesOnlyChangedChunksOnUniverseChange
 		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -400,7 +401,7 @@ func TestFetchAccountRewardsForEpochDoesNotTrustEmptyCheckpointWithinGraceWindow
 		http:    &http.Client{Timeout: 2 * time.Second},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -508,7 +509,7 @@ func TestFetchAccountRewardsForEpochRequiresEveryChunkCurrentBeforeComplete(
 		http:    &http.Client{Timeout: 2 * time.Second},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -527,7 +528,7 @@ func TestFetchAccountRewardsForEpochRequiresEveryChunkCurrentBeforeComplete(
 	// real rows and the other stays empty within the same call.
 	_, err = FetchEpochAccountsWithAddrs(
 		t.Context(), k, cache, "preview", 800, nil,
-		[]string{hasDataAddr, noDataAddr}, 24, 1, 0, false, nil,
+		[]string{hasDataAddr, noDataAddr}, 24, 1, 0, nil,
 	)
 	require.NoError(t, err)
 
@@ -577,7 +578,7 @@ func TestFetchAccountRewardsForEpochEmptyUniverseInvalidatesPriorCheckpointData(
 		http:    &http.Client{Timeout: 2 * time.Second},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -620,15 +621,9 @@ func TestFetchAccountRewardsForEpochEmptyUniverseInvalidatesPriorCheckpointData(
 	require.Empty(t, zeroReward)
 }
 
-// TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints
-// proves --force-refresh (forceRefresh=true) actually goes back to Koios
-// instead of silently reusing retained checkpoint state: rerunning with an
-// unchanged address universe and forceRefresh=false must not re-request any
-// already-done chunk (the existing resume behavior), but the same rerun with
-// forceRefresh=true must re-request every chunk, since an operator running
-// --force-refresh is explicitly trying to repair suspected stale/corrupt
-// cached data.
-func TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints(
+// A completed epoch can reuse every retained checkpoint when the address
+// universe is unchanged.
+func TestFetchAccountRewardsForEpochReusesRetainedCheckpoints(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -649,7 +644,7 @@ func TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints(
 		http:    &http.Client{Timeout: 2 * time.Second},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -657,38 +652,22 @@ func TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints(
 
 	_, err = fetchAccountRewardsForEpoch(
 		t.Context(), k, cache, "preview", 950, addrs, time.Time{}, 0,
-		1, 0, false, nil, // chunkSize 1 -> 3 chunks, 3 requests
+		1, 0, nil, // chunkSize 1 -> 3 chunks, 3 requests
 	)
 	require.NoError(t, err)
 	afterFirstRun := requestCount.Load()
 	require.EqualValues(t, 3, afterFirstRun)
 
-	// Rerun, unchanged universe, forceRefresh=false: every chunk is already
-	// checkpointed "done", so no new requests are made.
 	_, err = fetchAccountRewardsForEpoch(
 		t.Context(), k, cache, "preview", 950, addrs, time.Time{}, 0,
-		1, 0, false, nil,
+		1, 0, nil,
 	)
 	require.NoError(t, err)
 	require.EqualValues(
 		t,
 		afterFirstRun,
 		requestCount.Load(),
-		"an unchanged universe without forceRefresh must reuse every checkpointed chunk",
-	)
-
-	// Rerun again, unchanged universe, forceRefresh=true: every chunk must be
-	// re-requested despite matching the retained checkpoints exactly.
-	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 950, addrs, time.Time{}, 0,
-		1, 0, true, nil,
-	)
-	require.NoError(t, err)
-	require.EqualValues(
-		t,
-		afterFirstRun+3,
-		requestCount.Load(),
-		"forceRefresh=true must re-request every chunk even when the universe is unchanged",
+		"an unchanged universe must reuse every retained checkpoint",
 	)
 
 	cov, err := cache.GetAccountCoverage("preview", 950)
@@ -698,281 +677,71 @@ func TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints(
 	require.Equal(t, len(addrs), cov.RequestedCount)
 }
 
-// TestFetchAccountRewardsForEpochFailedForceRefreshPreservesUntouchedCheckpoints
-// proves the fix for a real data-loss hazard: an earlier version of
-// forceRefresh invalidated (deleted) every existing chunk's checkpoint data
-// up front, before dispatch, so an interrupted/partially-failing
-// --force-refresh attempt could leave koios_account_checked/
-// koios_account_fetch_staged_rows wiped or partial. forceRefresh must instead
-// leave a chunk's existing checkpoint alone until that specific chunk's own
-// re-fetch actually succeeds — proved below by failAddr's untouched
-// checkpoint surviving. Separately, since a partial force-refresh failure
-// still leaves koios_account_checked holding a mix of freshly-refreshed and
-// untouched pre-refresh chunks (two snapshots that were never valid
-// together), the pre-existing complete=true coverage row from before this
-// attempt must be downgraded to complete=false (Cache.MarkAccountCoverageIncomplete)
-// rather than left as-is — otherwise compareEpochAccounts/
-// accountLifecycleMismatches would trust that mixed state as a genuinely
-// complete epoch.
-func TestFetchAccountRewardsForEpochFailedForceRefreshPreservesUntouchedCheckpoints(
+func TestFetchAccountRewardsForEpochCommitFailurePreservesReferenceAndCheckpoints(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	const goodAddr = "stake1addrGOOD"
-	const failAddr = "stake1addrFAIL"
-
-	var refreshing atomic.Bool
-
-	srv := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			addrs, _ := decodeAccountRewardHistoryRequest(t, r)
-			if slices.Contains(addrs, failAddr) && refreshing.Load() {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte("unavailable"))
-				return
-			}
-			writeAccountRewardHistoryRows(w, addrs)
-		}),
-	)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		addrs, _ := decodeAccountRewardHistoryRequest(t, r)
+		writeAccountRewardHistoryRows(w, addrs)
+	}))
 	defer srv.Close()
-
-	k := &KoiosClient{
-		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 100 * time.Millisecond},
-		limiter: newBurstLimiter(0, koiosBurstWindow),
-	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	k := newTestKoiosClient(srv.URL)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
-	addrs := []string{goodAddr, failAddr}
-
-	// First, normal run: both chunks succeed and commit a complete epoch.
-	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 960, addrs, time.Time{}, 0,
-		1, 0, false, nil,
-	)
-	require.NoError(t, err)
-	covBefore, err := cache.GetAccountCoverage("preview", 960)
-	require.NoError(t, err)
-	require.NotNil(t, covBefore)
-	require.True(t, covBefore.Complete)
-	doneBefore, err := cache.GetDoneAccountChunkHashes("preview", 960)
-	require.NoError(t, err)
-	require.Len(t, doneBefore, 2, "test setup sanity check")
-
-	// Force-refresh: goodAddr's chunk re-fetches successfully, failAddr's
-	// chunk fails outright. (goodAddr genuinely being re-requested is already
-	// covered by TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints's
-	// request-count assertions — not repeated here via a response-value
-	// check, since both chunks dispatch concurrently and there is no
-	// ordering guarantee between goodAddr's checkpoint save and failAddr's
-	// cancellation.)
-	refreshing.Store(true)
-	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 960, addrs, time.Time{}, 0,
-		1, 0, true, nil,
-	)
-	require.Error(t, err, "failAddr's chunk must surface as a real failure")
-
-	// The epoch's coverage row must be downgraded to complete=false — the
-	// mixed post-refresh checkpoint state (goodAddr refreshed, failAddr
-	// untouched) is never a valid snapshot to trust, even though
-	// CommitAccountRewardsForEpoch itself was never reached on this partial
-	// failure. RequestedCount is otherwise unchanged (MarkAccountCoverageIncomplete
-	// only ever flips the complete flag).
-	covAfter, err := cache.GetAccountCoverage("preview", 960)
-	require.NoError(t, err)
-	require.NotNil(t, covAfter)
-	require.False(
-		t,
-		covAfter.Complete,
-		"a partial force-refresh failure must downgrade coverage to incomplete",
-	)
-	require.Equal(t, covBefore.RequestedCount, covAfter.RequestedCount)
-
-	// failAddr's chunk never re-succeeded, so its prior, still-valid
-	// checkpoint must survive untouched rather than being deleted up front.
-	doneAfter, err := cache.GetDoneAccountChunkHashes("preview", 960)
-	require.NoError(t, err)
-	require.Len(
-		t,
-		doneAfter,
-		2,
-		"failAddr's untouched-by-the-refresh chunk checkpoint must still be present",
-	)
-}
-
-// TestFetchAccountRewardsForEpochIncompleteCoverageAfterForceRefreshSelfHeals
-// proves the other half of Cache.MarkAccountCoverageIncomplete's contract:
-// once a partial --force-refresh failure downgrades an epoch's coverage to
-// complete=false, a subsequent plain (non-force-refresh) call restores
-// complete=true on its own — because failAddr's chunk from before the
-// refresh was left untouched (never deleted), it's still checkpointed with
-// real rows, so the normal doneHashes/hashesWithRows resume logic already
-// trusts it without needing to re-contact Koios for it at all. This is
-// exactly why forceRefresh never pre-invalidates existing checkpoint data:
-// doing so would have made this self-heal impossible without another
-// explicit --force-refresh, since failAddr's old, still-valid data would
-// have been destroyed rather than preserved.
-func TestFetchAccountRewardsForEpochIncompleteCoverageAfterForceRefreshSelfHeals(
-	t *testing.T,
-) {
-	t.Parallel()
-
-	const goodAddr = "stake1addrGOOD2"
-	const failAddr = "stake1addrFAIL2"
-
-	var failAddrRequests atomic.Int32
-	var failNextFailAddrRequest atomic.Bool
-
-	srv := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			addrs, _ := decodeAccountRewardHistoryRequest(t, r)
-			if slices.Contains(addrs, failAddr) {
-				failAddrRequests.Add(1)
-				if failNextFailAddrRequest.Load() {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					_, _ = w.Write([]byte("unavailable"))
-					return
-				}
-			}
-			writeAccountRewardHistoryRows(w, addrs)
-		}),
-	)
-	defer srv.Close()
-
-	k := &KoiosClient{
-		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 100 * time.Millisecond},
-		limiter: newBurstLimiter(0, koiosBurstWindow),
-	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
-	require.NoError(t, err)
-	defer cache.Close() //nolint:errcheck
-
-	addrs := []string{goodAddr, failAddr}
-
-	// First, normal run: both chunks succeed and commit a complete epoch.
-	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 970, addrs, time.Time{}, 0,
-		1, 0, false, nil,
-	)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, failAddrRequests.Load())
-
-	// Force-refresh: failAddr's chunk fails (post()'s own internal retries on
-	// a 5xx mean this bumps the counter by more than one), downgrading
-	// coverage.
-	failNextFailAddrRequest.Store(true)
-	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 970, addrs, time.Time{}, 0,
-		1, 0, true, nil,
-	)
-	require.Error(t, err)
-	afterForceRefresh := failAddrRequests.Load()
-	require.Greater(t, afterForceRefresh, int32(1))
-	cov, err := cache.GetAccountCoverage("preview", 970)
-	require.NoError(t, err)
-	require.False(t, cov.Complete, "test setup sanity check")
-
-	// A subsequent plain (non-force-refresh) call must self-heal — restoring
-	// complete=true — without ever re-requesting failAddr's chunk, since its
-	// pre-refresh checkpoint was preserved, not deleted.
-	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 970, addrs, time.Time{}, 0,
-		1, 0, false, nil,
-	)
-	require.NoError(t, err)
-	require.EqualValues(
-		t,
-		afterForceRefresh,
-		failAddrRequests.Load(),
-		"the self-heal must trust failAddr's preserved checkpoint, not re-request it",
-	)
-
-	covHealed, err := cache.GetAccountCoverage("preview", 970)
-	require.NoError(t, err)
-	require.True(
-		t,
-		covHealed.Complete,
-		"a subsequent normal fetch must self-heal the incomplete coverage "+
-			"left behind by a failed force-refresh",
-	)
-}
-
-// TestFetchAccountRewardsForEpochForceRefreshDowngradesCoverageOnPostDispatchFailure
-// proves the coverage downgrade (wrapForceRefreshFailure) isn't limited to a
-// chunk-dispatch failure: every chunk can succeed during dispatch (so
-// koios_account_checked/koios_account_fetch_staged_rows are already fully
-// refreshed) and the failure can instead happen afterward — reading staged
-// rows back, the final hash re-check, or CommitAccountRewardsForEpoch itself.
-// Simulated here by breaking koios_account_rewards (dropped) so
-// CommitAccountRewardsForEpoch's own DELETE fails and its transaction rolls
-// back, while koios_account_coverage stays intact and queryable — isolating
-// a failure specifically at the commit step, after a fully successful
-// dispatch, from the chunk-dispatch failure the other tests already cover.
-func TestFetchAccountRewardsForEpochForceRefreshDowngradesCoverageOnPostDispatchFailure(
-	t *testing.T,
-) {
-	t.Parallel()
-
-	srv := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			addrs, _ := decodeAccountRewardHistoryRequest(t, r)
-			writeAccountRewardHistoryRows(w, addrs)
-		}),
-	)
-	defer srv.Close()
-
-	k := &KoiosClient{
-		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
-		limiter: newBurstLimiter(0, koiosBurstWindow),
-	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
-	require.NoError(t, err)
-	defer cache.Close() //nolint:errcheck
-
+	const epoch = 980
 	addrs := []string{"stake1addrPD0", "stake1addrPD1"}
-
-	// First, normal run: succeeds and commits a complete epoch.
 	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 980, addrs, time.Time{}, 0,
-		1, 0, false, nil,
+		t.Context(), k, cache, "preview", epoch, addrs, time.Time{}, 0, 1, 0, nil,
 	)
 	require.NoError(t, err)
-	covBefore, err := cache.GetAccountCoverage("preview", 980)
+	before, rowsBefore, err := cache.GetAccountReference("preview", epoch)
 	require.NoError(t, err)
-	require.True(t, covBefore.Complete, "test setup sanity check")
+	require.True(t, before.Complete)
+	require.Len(t, rowsBefore, 2)
+	require.EqualValues(t, 2, requests.Load())
 
-	// Break the commit step specifically: every chunk will still dispatch
-	// and succeed, but CommitAccountRewardsForEpoch's DELETE FROM
-	// koios_account_rewards now fails, rolling back the whole commit —
-	// koios_account_coverage itself is untouched by this and stays readable.
-	_, err = cache.db.Exec("DROP TABLE koios_account_rewards")
+	// Fail after the final commit has replaced the reward rows but before
+	// it can finish writing the matching coverage record.
+	_, err = cache.db.Exec(`CREATE TRIGGER refuse_account_coverage
+		BEFORE INSERT ON koios_account_coverage BEGIN
+		SELECT RAISE(ABORT, 'coverage insert refused');
+		END`)
 	require.NoError(t, err)
 
+	addrs = append(addrs, "stake1addrPD2")
 	_, err = fetchAccountRewardsForEpoch(
-		t.Context(), k, cache, "preview", 980, addrs, time.Time{}, 0,
-		1, 0, true, nil,
-	)
-	require.Error(
-		t,
-		err,
-		"the broken commit step must surface as a real failure",
+		t.Context(), k, cache, "preview", epoch, addrs, time.Time{}, 0, 1, 0, nil,
 	)
 	require.ErrorContains(t, err, "commit account rewards")
+	require.ErrorContains(t, err, "coverage insert refused")
+	require.EqualValues(t, 3, requests.Load())
 
-	covAfter, err := cache.GetAccountCoverage("preview", 980)
+	after, rowsAfter, err := cache.GetAccountReference("preview", epoch)
 	require.NoError(t, err)
-	require.False(
-		t,
-		covAfter.Complete,
-		"a post-dispatch commit failure must still downgrade coverage to "+
-			"incomplete, even though every chunk dispatched successfully",
+	require.Equal(t, before, after)
+	require.Equal(t, rowsBefore, rowsAfter)
+	done, err := cache.GetDoneAccountChunkHashes("preview", epoch)
+	require.NoError(t, err)
+	require.Len(t, done, len(addrs))
+
+	_, err = cache.db.Exec("DROP TRIGGER refuse_account_coverage")
+	require.NoError(t, err)
+	_, err = fetchAccountRewardsForEpoch(
+		t.Context(), k, cache, "preview", epoch, addrs, time.Time{}, 0, 1, 0, nil,
 	)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, requests.Load(), "retry reuses all staged chunks")
+	after, rowsAfter, err = cache.GetAccountReference("preview", epoch)
+	require.NoError(t, err)
+	require.True(t, after.Complete)
+	require.Equal(t, len(addrs), after.RequestedCount)
+	require.Len(t, rowsAfter, len(addrs))
 }
 
 // TestFetchAccountRewardsForEpochMegaScenario is the combined exercise the
@@ -993,7 +762,7 @@ func TestFetchAccountRewardsForEpochForceRefreshDowngradesCoverageOnPostDispatch
 func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1127,7 +896,6 @@ func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 		0,
 		10,
 		0,
-		false,
 		nil,
 	)
 	require.Error(
@@ -1173,7 +941,6 @@ func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 		0,
 		10,
 		0,
-		false,
 		nil,
 	)
 	require.NoError(t, err)
@@ -1266,7 +1033,7 @@ func TestFetchAccountRewardsForEpochRequestBodyNeverExceedsConfiguredMaxBytes(
 		http:    &http.Client{Timeout: 2 * time.Second},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1277,7 +1044,7 @@ func TestFetchAccountRewardsForEpochRequestBodyNeverExceedsConfiguredMaxBytes(
 
 	_, err = FetchEpochAccountsWithAddrs(
 		t.Context(), k, cache, "preview", 900, nil, addrs, 0,
-		1_000_000, chunkMaxBytes, false, nil,
+		1_000_000, chunkMaxBytes, nil,
 	)
 	require.NoError(t, err)
 	mu.Lock()
@@ -1393,7 +1160,7 @@ func TestFetchAccountRewardsForEpochChunksAndCommits(t *testing.T) {
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1435,7 +1202,7 @@ func TestFetchAccountRewardsForEpochChunksAndCommits(t *testing.T) {
 func TestFetchAccountRewardsForEpochEmptyUniverseCommitsComplete(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1477,7 +1244,7 @@ func TestFetchAccountRewardsForEpochTransientChunkFailureCommitsNothing(
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1516,7 +1283,7 @@ func TestFetchAccountRewardsForEpochPermanentErrorAbortsImmediately(
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1557,7 +1324,7 @@ func TestFetchAccountRewardsForEpochZeroRowsWithinGraceLeavesIncomplete(
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1602,7 +1369,7 @@ func TestFetchAccountRewardsForEpochZeroRowsPastGraceMarksComplete(
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1647,7 +1414,7 @@ func TestFetchAccountRewardsForEpochZeroRowsGraceDisabledMarksComplete(
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1686,7 +1453,7 @@ func TestFetchEpochAccountsWithAddrsLooksUpEpochEndTimeFromCache(t *testing.T) {
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1711,7 +1478,6 @@ func TestFetchEpochAccountsWithAddrsLooksUpEpochEndTimeFromCache(t *testing.T) {
 		24, // graceHours
 		0,  // chunkSize (default)
 		0,  // chunkMaxBytes (default)
-		false,
 		nil,
 	)
 	require.NoError(t, err)
@@ -1783,182 +1549,80 @@ func TestBuildAccountAddressUniverseNilSourceIsKoiosOnly(t *testing.T) {
 	require.Len(t, universe, 2)
 }
 
-// TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError guards
-// against the dispatcher race: `select { case
-// <-fetchCtx.Done(): ...; case sem <- struct{}{}: }` can nondeterministically
-// choose the semaphore branch even after a concurrently-running chunk's
-// error has already called cancel(), because Done() and a buffered
-// sem<-struct{} can both be simultaneously ready — Go's select does not
-// prioritize between ready cases. Without a recheck after acquiring the
-// semaphore, the dispatch loop could launch one or more further chunk
-// workers after the epoch's reference set is already known to be doomed.
-//
-// This exercises the real dispatch loop under genuine concurrent execution
-// (a real *KoiosClient against a real httptest.Server, real goroutines,
-// real channel operations) rather than a hand-rolled reimplementation of the
-// same select/semaphore shape, so it validates the actual production code
-// path, not a model of it:
-//
-//   - The erroring chunk is identified by *content* (poisonAddr, placed in
-//     the very first koiosAccountChunkSize addresses so it is always part of
-//     chunk 0, always dispatched in the initial accountFetchConcurrency-sized
-//     batch) rather than "whichever request happens to reach the server
-//     first" — with arrival-order identification, *any* of the 30 chunks
-//     could win the race to fail, so the count measured could include any
-//     number of otherwise-successful chunks that legitimately cascaded
-//     through before the unlucky one happened to run, with or without the
-//     fix — not a useful signal either way.
-//   - Every other chunk's response is held behind a test-controlled gate
-//     that only this test ever closes, and only once the production
-//     dispatch loop's own test seam (afterChunkCancelForTest) has reported —
-//     via a channel close, not a fixed sleep margin — that cancel() has
-//     actually already been called for the poison chunk's error. This
-//     bounds every possible source of a freed semaphore slot (the poison
-//     chunk's own release, and every other chunk's release once the gate
-//     opens) to strictly after cancellation, so requestCount
-//     — checked only once FetchAccountRewardsForEpoch has fully returned —
-//     can never legitimately exceed accountFetchConcurrency; anything more
-//     means a chunk was dispatched using a slot that only became available
-//     post-cancellation. It can legitimately be *less*, since an
-//     already-dispatched chunk still waiting on the rate limiter or
-//     http.Client.Do for one of the gated chunks aborts immediately once
-//     fetchCtx is cancelled, without ever completing its request.
-//
-// The exact nanosecond-scale race between a `close(fetchCtx.Done())` and an
-// immediately-following semaphore release in the same goroutine did not
-// reproduce empirically against this Go runtime even under sustained -race
-// stress testing during this test's development (a mutex-guarded
-// context.Context's Err() appears, in practice, to make the specific
-// same-goroutine sequencing safe well before the release notification can
-// reach a parked select) — but the recheck is correct, necessary per Go's
-// documented select semantics for the general case, and costs nothing; this
-// test's job is to confirm the dispatcher never violates the invariant under
-// real adversarial concurrent execution, not to force that one specific
-// interleaving to occur.
-// Not t.Parallel: swaps the package-level afterChunkCancelForTest hook,
-// which every concurrent chunked fetch in this package would observe.
+// An unrecoverable chunk failure cancels the other in-flight requests.
+// It must not dispatch another chunk using the capacity they free.
 func TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError(
 	t *testing.T,
 ) {
-	const totalChunks = 30
-	// "stake0poison" sorts before every "stake1addrN" address (as
-	// fetchAccountRewardsForEpoch sorts the address universe before chunking
-	// for content-addressed chunk-hash determinism — see its doc comment),
-	// guaranteeing this still lands in the first-dispatched chunk the way
-	// addrs[0] = poisonAddr used to under the old, order-preserving chunker.
-	const poisonAddr = "stake0poison"
-
-	// cancelled is closed exactly once, synchronously, from
-	// afterChunkCancelForTest — the production dispatch loop's own
-	// cancel()-path test seam (see fetch_accounts.go) — so this test can
-	// wait for the real cancellation to have happened deterministically
-	// instead of inferring it from a fixed sleep margin, which would be
-	// timing-dependent and could flake under load (per CLAUDE.md's no
-	// time.Sleep-for-synchronization rule).
-	cancelled := make(chan struct{})
-	var cancelledOnce sync.Once
-	afterChunkCancelForTest = func() {
-		cancelledOnce.Do(func() { close(cancelled) })
-	}
-	t.Cleanup(func() { afterChunkCancelForTest = nil })
-
-	var requestCount atomic.Int32
-	poisonSeen := make(chan struct{})
-	gate := make(chan struct{})
-
-	srv := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requestCount.Add(1)
-			body, _ := io.ReadAll(r.Body)
-			if strings.Contains(string(body), poisonAddr) {
-				// 401 is a permanent, non-retried failure (see
-				// koios_client.go's get()/post(): only 429 bursts and 5xx
-				// are retried internally) — a retryable status here (e.g.
-				// 503) would make the client itself resend this very same
-				// chunk's request rather than surfacing an error once.
-				close(poisonSeen)
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte("invalid API key"))
-				return
-			}
-			// Every other request — including any chunk that should never
-			// have been dispatched — blocks here until the test explicitly
-			// opens the gate, well after cancel() is guaranteed to have
-			// already fired. Nothing about reaching this point depends on
-			// dispatch order or timing beyond "this request is not the
-			// poison one."
-			<-gate
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`[]`))
-		}),
-	)
-	defer srv.Close()
-
-	k := newTestKoiosClient(srv.URL)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
-	require.NoError(t, err)
-	defer cache.Close() //nolint:errcheck
-
-	addrs := make([]string, totalChunks*koiosAccountChunkSize)
-	for i := range addrs {
-		addrs[i] = fmt.Sprintf("stake1addr%d", i)
-	}
-	addrs[0] = poisonAddr // guarantees poisonAddr is part of chunk 0
-
-	fetchDone := make(chan error, 1)
-	go func() {
-		_, fetchErr := FetchAccountRewardsForEpoch(
-			context.Background(),
-			k,
-			cache,
-			"preview",
-			100,
-			addrs,
-			time.Time{},
-			0,
-			nil,
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			totalChunks = 30
+			poisonAddr  = "stake0poison" // sorts into the first chunk
 		)
-		fetchDone <- fetchErr
-	}()
 
-	select {
-	case <-poisonSeen:
-	case <-time.After(10 * time.Second):
-		t.Fatal("poison chunk was never dispatched")
-	}
-	select {
-	case <-cancelled:
-	case <-time.After(10 * time.Second):
-		t.Fatal("fetchCtx was never cancelled after the poison chunk's error")
-	}
-	close(gate)
+		started := make(chan struct{}, totalChunks)
+		failPoison := make(chan struct{})
+		var requests, cancelled atomic.Int32
+		k := newTestKoiosClient("http://unused.invalid")
+		k.http = &http.Client{Transport: roundTripFunc(
+			func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				requests.Add(1)
+				started <- struct{}{}
+				if strings.Contains(string(body), poisonAddr) {
+					select {
+					case <-failPoison:
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Body:       io.NopCloser(strings.NewReader("invalid API key")),
+						}, nil
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}
 
-	var fetchErr error
-	select {
-	case fetchErr = <-fetchDone:
-	case <-time.After(10 * time.Second):
-		t.Fatal(
-			"FetchAccountRewardsForEpoch never returned after the gate opened",
-		)
-	}
-	require.Error(t, fetchErr)
-	require.ErrorIs(t, fetchErr, ErrKoiosPermanent)
+				<-req.Context().Done()
+				cancelled.Add(1)
+				return nil, req.Context().Err()
+			},
+		)}
 
-	// requestCount can legitimately be *less* than accountFetchConcurrency:
-	// once fetchCtx is cancelled, an already-dispatched chunk still waiting
-	// on koios.limiter.wait/http.Client.Do for one of the other, gated
-	// chunks aborts immediately without ever completing its request, so not
-	// every one of the initial batch is guaranteed to reach the server. It
-	// must never be *more*: every request beyond the poison chunk's own
-	// initial batch would have to have used a slot that only ever became
-	// available after fetchCtx was already cancelled — see the doc comment
-	// for why this holds for requests arriving both before and after the
-	// gate opens.
-	require.LessOrEqual(
-		t,
-		requestCount.Load(),
-		int32(accountFetchConcurrency),
-		"no chunk may ever be dispatched using a semaphore slot freed after "+
-			"fetchCtx was already cancelled",
-	)
+		cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+		require.NoError(t, err)
+		defer cache.Close() //nolint:errcheck
+
+		addrs := make([]string, totalChunks*koiosAccountChunkSize)
+		for i := range addrs {
+			addrs[i] = fmt.Sprintf("stake1addr%d", i)
+		}
+		addrs[0] = poisonAddr
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		finished := make(chan error, 1)
+		go func() {
+			_, err := FetchAccountRewardsForEpoch(
+				ctx, k, cache, "preview", 100, addrs, time.Time{}, 0, nil,
+			)
+			finished <- err
+		}()
+
+		synctest.Wait()
+		require.Len(t, started, accountFetchConcurrency, "initial requests")
+		close(failPoison)
+		synctest.Wait()
+
+		require.Equal(t, int32(accountFetchConcurrency-1), cancelled.Load(),
+			"the other in-flight requests must be cancelled")
+		require.Len(t, finished, 1, "fetch returns after cancellation")
+		require.ErrorIs(t, <-finished, ErrKoiosPermanent)
+		require.NoError(t, ctx.Err(), "the caller's context stays live")
+		require.Equal(t, int32(accountFetchConcurrency), requests.Load(),
+			"no request starts after the initial batch is cancelled")
+	})
 }

@@ -262,14 +262,8 @@ func requireMatchesChain(t *testing.T, store *indexerdb.Store, c *fakeChain) {
 
 func TestCatchUpIndexesCanonicalChainInBatches(t *testing.T) {
 	t.Parallel()
-	store := newTestStore(t)
 	chain := newFakeChain(10, "a")
-	idx := &syncRowIndexer{}
-	w := NewWriter(store, chain, idx, nil, 3)
-	batches := 0
-	w.afterBatch = func(indexerdb.Tip) { batches++ }
-	require.NoError(t, w.CatchUp(t.Context()))
-	requireMatchesChain(t, store, chain)
+	batches, _ := catchUpBatches(t, chain, &syncRowIndexer{}, 3, false)
 	require.Equal(t, 4, batches)
 }
 
@@ -683,6 +677,22 @@ func (c *fakeChain) withContent(size int) *fakeChain {
 	return c
 }
 
+func observeCommittedIndexerTips(t *testing.T, w *Writer, observe func(indexerdb.Tip)) {
+	t.Helper()
+	var lastTip indexerdb.Tip
+	w.WithProgress(func(tip indexerdb.Tip, _ ochainsync.Tip) {
+		// The final no-work pass reports the same tip as the last commit.
+		if bytes.Equal(lastTip.Hash, tip.Hash) {
+			return
+		}
+		committedTip, err := w.store.Tip(nil)
+		require.NoError(t, err)
+		require.Equal(t, tip, committedTip)
+		lastTip = committedTip
+		observe(committedTip)
+	})
+}
+
 // catchUpBatches indexes the chain and returns the committed batch count.
 func catchUpBatches(
 	t *testing.T, chain *fakeChain, idx BlockIndexer, batch int, sparse bool,
@@ -695,7 +705,7 @@ func catchUpBatches(
 		w.sparseBytes = 1000
 	}
 	batches := 0
-	w.afterBatch = func(indexerdb.Tip) { batches++ }
+	observeCommittedIndexerTips(t, w, func(indexerdb.Tip) { batches++ })
 	require.NoError(t, w.CatchUp(t.Context()))
 	requireMatchesChain(t, store, chain)
 	return batches, store
@@ -855,13 +865,14 @@ func TestReadAheadPastALedgerRollbackIsReadAgain(t *testing.T) {
 	chain := newFakeChain(20, "a")
 	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 5)
 	var tips []uint64
-	w.afterBatch = func(tip indexerdb.Tip) {
+	observeCommittedIndexerTips(t, w, func(tip indexerdb.Tip) {
 		tips = append(tips, tip.BlockNumber)
 		if len(tips) == 1 {
+			require.NotNil(t, w.ahead)
 			<-w.ahead.done
 			chain.extend(7, 0, "a")
 		}
-	}
+	})
 	require.NoError(t, w.CatchUp(t.Context()))
 	require.Equal(t, []uint64{4, 6}, tips)
 	requireMatchesChain(t, store, chain)

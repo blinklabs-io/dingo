@@ -19,8 +19,8 @@ import (
 	"fmt"
 )
 
-// defaultRewardCreditFoldBatchSize bounds the credits folded per transaction.
-const defaultRewardCreditFoldBatchSize = 2000
+// rewardCreditFoldBatchSize bounds the credits folded per transaction.
+const rewardCreditFoldBatchSize = 2000
 
 // foldImportedRewardCredits covers credentials absent from the imported account
 // set as well: their old credits have already been withdrawn or forfeited. The
@@ -34,10 +34,6 @@ func foldImportedRewardCredits(
 	if err != nil {
 		return fmt.Errorf("reading covered reward rounds: %w", err)
 	}
-	batchSize := cfg.rewardCreditFoldBatchSize
-	if batchSize <= 0 {
-		batchSize = defaultRewardCreditFoldBatchSize
-	}
 	for _, round := range rounds {
 		if round.BoundarySlot > slot {
 			continue
@@ -50,7 +46,7 @@ func foldImportedRewardCredits(
 				tx := cfg.LedgerDB.Begin(ctx, true)
 				defer tx.Release()
 				outputs, err := cfg.LedgerDB.
-					ClaimUnfoldedRewardCredits(round.SnapshotEpoch, batchSize, tx)
+					ClaimUnfoldedRewardCredits(round.SnapshotEpoch, rewardCreditFoldBatchSize, tx)
 				if err != nil {
 					return false, err
 				}

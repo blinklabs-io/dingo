@@ -17,7 +17,6 @@ package badgerutxo_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -111,25 +110,56 @@ func TestIndexBuildResumesAfterAStop(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	plain := open(t, dir)
-	const total = 1300
+	const (
+		total      = 1300
+		firstBatch = 500
+	)
 	outs := make([]badgerutxo.Output, 0, total)
+	wantRefs := make([]badgerutxo.Ref, 0, total)
 	for i := range total {
-		outs = append(outs, out(0xAA, uint32(i))) //nolint:gosec // small test value
+		o := out(0xAA, uint32(i)) //nolint:gosec // small test value
+		outs = append(outs, o)
+		wantRefs = append(wantRefs, o.Ref)
 	}
 	bootstrap(t, plain, point(1, 0x01), outs...)
 	require.NoError(t, plain.Close())
 
-	stop := errors.New("stopped")
-	_, err := openIndexed(t, dir, badgerutxo.StopIndexBuildAfterForTest(1, stop))
-	require.ErrorIs(t, err, stop)
+	// Stage an alternate index row in the second transaction, then make
+	// Badger reject the next key. Both writes in that batch should abort.
+	attempted := 0
+	_, err := openIndexed(t, dir, badgerutxo.WithIndexer(func(cbor []byte) [][]byte {
+		attempted++
+		switch attempted {
+		case firstBatch + 1:
+			return [][]byte{{'t', 0xBB}}
+		case firstBatch + 2:
+			return [][]byte{make([]byte, 64<<10)}
+		default:
+			return byFirstByte(cbor)
+		}
+	}))
+	require.ErrorContains(t, err, "badgerutxo: index outputs: Key with size")
+	require.Equal(t, firstBatch+2, attempted)
 
-	s, err := openIndexed(t, dir)
+	plain = open(t, dir)
+	ok, statusErr := plain.AddressIndexed()
+	require.NoError(t, plain.Close())
+	require.NoError(t, statusErr)
+	require.False(t, ok, "partial index published as complete")
+
+	resumed := 0
+	s, err := openIndexed(t, dir, badgerutxo.WithIndexer(func(cbor []byte) [][]byte {
+		resumed++
+		return byFirstByte(cbor)
+	}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	ok, err := s.AddressIndexed()
+	require.Equal(t, total-firstBatch, resumed, "resume must skip the committed rows")
+	ok, err = s.AddressIndexed()
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Len(t, indexed(t, s, 0xAA, nil), total)
+	require.Equal(t, wantRefs, indexed(t, s, 0xAA, nil))
+	require.Empty(t, indexed(t, s, 0xBB, nil), "aborted index row survived retry")
 }
 
 func TestIndexReadRefusedWithoutAnIndexer(t *testing.T) {

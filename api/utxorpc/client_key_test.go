@@ -88,9 +88,7 @@ func TestReplayLimiterSharesSlotsAcrossIPv6Prefix(t *testing.T) {
 func TestReplayLimiterSharesBudgetAcrossIPv6Prefix(t *testing.T) {
 	t.Parallel()
 
-	l := newReplayLimiter(10, 1, 1000, 2, time.Hour)
-	now := time.Unix(1_700_000_000, 0)
-	l.now = func() time.Time { return now }
+	l := newReplayLimiter(10, 1, 0, 2, time.Hour)
 	ctx := context.Background()
 
 	require.NoError(t, l.charge(ctx, "[2001:db8:1:2::1]:1000"))

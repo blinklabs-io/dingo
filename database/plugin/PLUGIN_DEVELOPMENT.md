@@ -176,9 +176,8 @@ go test -tags dingo_extra_plugins ./...
 
 ## Conformance tests
 
-`internal/test/storagetest` is a shared conformance suite that checks every
-storage plugin against the same behavioral contract instead of each plugin
-inventing its own CRUD test shape -- CRUD and large-payload round-trips,
+`internal/test/storagetest` provides a shared behavioral contract for storage
+plugins, including CRUD and large-payload round-trips,
 transaction/rollback/iteration semantics, concurrent access, an
 operation-timeout bound, and (as standalone per-plugin tests alongside it)
 unreachable-endpoint, bad-credential, and resource-cleanup checks. See
@@ -193,7 +192,7 @@ named for the implementation file it exercises:
 ```go
 func TestBlobStoreConformance(t *testing.T) {
     storagetest.RunBlobStoreConformance(t, func(t *testing.T) blob.BlobStore {
-        store, err := New(WithBucket(bucket))
+        store, err := New(/* the plugin's own constructor and options */)
         require.NoError(t, err)
         require.NoError(t, store.Start())
         t.Cleanup(func() { require.NoError(t, store.Stop()) })
@@ -212,3 +211,55 @@ already uses for cloud credentials and CI database services.
 concern -- migrating data between two different plugins, not just each
 plugin in isolation -- by writing a small dataset through one backend's
 typed API and replaying the exact retrieved values into a second backend.
+
+## Out-of-process providers
+
+`plugin.RegisterExternal[S, D]` registers a provider that runs as a separate
+executable and serves its capability over gRPC. Its `bind` function turns the
+connection into the capability's service type (typically a generated client),
+so `Resolve[S, D]` returns the same typed value a compiled-in provider does;
+the provider ignores `D`. Its typed configuration is `plugin.ExternalConfig`:
+`command`, `args`, `env`, `runtimeDir` and the start, stop and keepalive
+timeouts. The plugin's environment is exactly `env`; the host's is not
+inherited. Plugin authors serve with `sdk/plugin.Serve(manifest, impls...)`
+from a module that imports only the SDK.
+
+Launch builds the process through a `plugin.CommandFunc` (`WithCommand`), the
+one place that owns the command line and environment. The host creates a
+private runtime directory and a random one-time token, starts the process and
+writes one JSON line to its standard input: control protocol version, socket
+path, token. Standard input stays open; a plugin that sees it close exits, so
+a dead host leaves no orphan. The plugin serves its capability services and
+the `dingo.plugin.v0.Control` service on that socket and rejects any call
+other than `Negotiate` without the token. The socket path may be at most 100
+bytes, for the `sun_path` limit.
+
+`Negotiate` carries the control protocol version, the requested capability and
+a nonce, and is the one call sent without the token. The plugin answers with
+its protocol version, the capabilities it implements and an HMAC of the nonce
+keyed by the token, which the host verifies before any call carries the token.
+A different protocol version, or a capability with the same name at another
+version, is a startup error naming both. A process that exits before
+negotiating fails `Resolve` at once with its exit status and the tail of its
+standard error. A failed start stops the process and removes the runtime
+directory. A process that fails verification never receives the token, so it
+is stopped with signals only.
+
+After start the host pings the plugin every `keepaliveInterval` and watches the
+process. An exit or a failed ping is logged with the capability, provider and
+cause, then passed to the handler set by `Host.SetFailureHandler`. `Node.New`
+installs a handler that records the failure as the node's fatal error, so
+`Run` returns an error naming the plugin. Stopping a plugin first ends the
+keepalive and exit watch, so an orderly stop is never reported as a failure,
+then sends `Control.Stop` and SIGTERM, each bounded by `stopTimeout` and the
+stop context, and finally SIGKILL. Because of that bound, `RegisterExternal`
+rejects a descriptor with `DurableClose`. A relative `runtimeDir` is made
+absolute before the socket path is built.
+
+The control protocol is `sdk/plugin/proto/plugin.proto`. `make proto`
+generates it into `sdk/plugin/internal/pluginrpc` and into `plugin/pluginrpc`,
+because the node module does not import the SDK module. External plugins need
+Unix sockets and signals; their tests skip on Windows. A thin launcher is used
+instead of hashicorp/go-plugin (MPL-2.0): the handshake, token check and
+process control are small, and the SDK module stays free of a copyleft
+dependency.

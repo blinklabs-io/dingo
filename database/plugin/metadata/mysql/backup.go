@@ -34,10 +34,8 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
-// runMysqldump invokes mysqldump, indirected through a variable so a test
-// can inject a failure at this exact point deterministically, mirroring
-// sqlite's runVacuumInto seam.
-var runMysqldump = func(
+// runMysqldump writes the dump to the staging path.
+func runMysqldump(
 	ctx context.Context,
 	env []string,
 	args []string,
@@ -58,8 +56,8 @@ var runMysqldump = func(
 }
 
 // runMysqlRestore pipes srcPath into the mysql client against an
-// already-empty target database, indirected the same way runMysqldump is.
-var runMysqlRestore = func(
+// already-empty target database.
+func runMysqlRestore(
 	ctx context.Context,
 	env []string,
 	args []string,

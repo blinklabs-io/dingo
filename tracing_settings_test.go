@@ -93,7 +93,7 @@ func TestMultiNodeTracingResourceDoesNotClaimOneNetwork(t *testing.T) {
 func TestPeerShutdownKeepsProcessTracingEnabled(t *testing.T) {
 	tracing.Configure(tracing.Config{SampleRatio: 1})
 	t.Cleanup(tracing.Disable)
-	n := &Node{config: NewConfig(WithProcessTracingOwner(false))}
+	n := &Node{config: NewConfig(WithProcessTracing(nil, false))}
 	n.shutdownTelemetry()
 	require.True(t, tracing.Enabled())
 }
@@ -124,13 +124,13 @@ func TestBlockApplyUnaffectedByStalledExporter(t *testing.T) {
 	previous := otel.GetTracerProvider()
 	otel.SetTracerProvider(provider)
 	tracing.Configure(tracing.Config{SampleRatio: 1})
-	tracing.SetNearTip(true)
+	tracing.SetNearTipFor(context.Background(), true)
 	t.Cleanup(func() {
 		close(exporter.release)
 		_ = provider.Shutdown(context.Background())
 		otel.SetTracerProvider(previous)
 		tracing.Disable()
-		tracing.SetNearTip(false)
+		tracing.SetNearTipFor(context.Background(), false)
 	})
 
 	hash := make([]byte, 32)

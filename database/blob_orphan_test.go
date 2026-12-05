@@ -22,9 +22,22 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func blobOrphanCounter(t *testing.T) func() float64 {
+	t.Helper()
+	const name = "dingo_database_blob_orphans_total"
+	reg := prometheus.NewRegistry()
+	require.NoError(t, RegisterBlobOrphanMetrics(reg))
+	return func() float64 {
+		counters := gatherCounters(t, reg)
+		require.Contains(t, counters, name)
+		return counters[name]
+	}
+}
 
 func newBlobOrphanTestDB(store *mockBlobStore) *Database {
 	return &Database{
@@ -47,7 +60,7 @@ func newBlobOrphanTestDB(store *mockBlobStore) *Database {
 // leaves the object to accumulate silently, so the failure has to reach the
 // caller and be counted.
 // Not t.Parallel: this and the other tests below assert on a delta of the
-// process-wide blobOrphans counter (BlobOrphanCount before and after), so a
+// process-wide blobOrphans counter before and after each operation, so a
 // concurrent test's recordBlobOrphans lands inside the window. Running just
 // these with -count=3 and t.Parallel reproduces it every time.
 func TestDeleteUtxoBlobsReportsUnreachableObjects(t *testing.T) {
@@ -57,7 +70,8 @@ func TestDeleteUtxoBlobsReportsUnreachableObjects(t *testing.T) {
 		},
 	}
 	db := newBlobOrphanTestDB(store)
-	before := BlobOrphanCount()
+	countOrphans := blobOrphanCounter(t)
+	before := countOrphans()
 
 	err := deleteUtxoBlobs(db, []models.Utxo{
 		{TxId: []byte{0x01}, OutputIdx: 0},
@@ -66,7 +80,7 @@ func TestDeleteUtxoBlobsReportsUnreachableObjects(t *testing.T) {
 
 	require.Error(t, err, "a failed blob delete must reach the caller")
 	assert.ErrorIs(t, err, ErrBlobDeleteIncomplete)
-	assert.Equal(t, uint64(1), BlobOrphanCount()-before,
+	assert.Equal(t, float64(1), countOrphans()-before,
 		"the unreachable object must be counted for operators")
 }
 
@@ -76,14 +90,15 @@ func TestDeleteUtxoBlobsReportsUnreachableObjects(t *testing.T) {
 func TestDeleteUtxoBlobsCountsNoOrphansOnSuccess(t *testing.T) {
 	store := &mockBlobStore{}
 	db := newBlobOrphanTestDB(store)
-	before := BlobOrphanCount()
+	countOrphans := blobOrphanCounter(t)
+	before := countOrphans()
 
 	err := deleteUtxoBlobs(db, []models.Utxo{
 		{TxId: []byte{0x03}, OutputIdx: 0},
 	}, nil)
 
 	require.NoError(t, err)
-	assert.Zero(t, BlobOrphanCount()-before)
+	assert.Zero(t, countOrphans()-before)
 }
 
 // TestDeleteTxBlobsReportsUnreachableObjects is the transaction-blob half of
@@ -95,23 +110,25 @@ func TestDeleteTxBlobsReportsUnreachableObjects(t *testing.T) {
 		},
 	}
 	db := newBlobOrphanTestDB(store)
-	before := BlobOrphanCount()
+	countOrphans := blobOrphanCounter(t)
+	before := countOrphans()
 
 	err := deleteTxBlobs(db, [][]byte{{0xAA}, {0xBB}}, nil)
 
 	require.Error(t, err, "a failed blob delete must reach the caller")
 	assert.ErrorIs(t, err, ErrBlobDeleteIncomplete)
-	assert.Equal(t, uint64(1), BlobOrphanCount()-before)
+	assert.Equal(t, float64(1), countOrphans()-before)
 }
 
 // TestDeleteTxBlobsCountsNoOrphansOnSuccess is the negative case for tx blobs.
 func TestDeleteTxBlobsCountsNoOrphansOnSuccess(t *testing.T) {
 	store := &mockBlobStore{}
 	db := newBlobOrphanTestDB(store)
-	before := BlobOrphanCount()
+	countOrphans := blobOrphanCounter(t)
+	before := countOrphans()
 
 	require.NoError(t, deleteTxBlobs(db, [][]byte{{0xCC}}, nil))
-	assert.Zero(t, BlobOrphanCount()-before)
+	assert.Zero(t, countOrphans()-before)
 }
 
 // TestDeleteUtxoBlobsWithoutBlobStoreIsReported covers a nil blob store. This
@@ -144,18 +161,19 @@ func TestBlobOrphansAreNotCountedUntilMetadataCommits(t *testing.T) {
 		},
 	})
 	txn := db.Transaction(context.Background(), true)
-	before := BlobOrphanCount()
+	countOrphans := blobOrphanCounter(t)
+	before := countOrphans()
 
 	err := deleteUtxoBlobs(db, []models.Utxo{
 		{TxId: []byte{0x05}, OutputIdx: 0},
 	}, txn)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrBlobDeleteIncomplete)
-	assert.Zero(t, BlobOrphanCount()-before,
+	assert.Zero(t, countOrphans()-before,
 		"nothing is stranded until the metadata naming it is gone")
 
 	require.NoError(t, txn.Commit())
-	assert.Equal(t, uint64(1), BlobOrphanCount()-before,
+	assert.Equal(t, float64(1), countOrphans()-before,
 		"the commit is what strands the object")
 }
 
@@ -170,13 +188,14 @@ func TestBlobOrphansAreNotCountedOnRollback(t *testing.T) {
 		},
 	})
 	txn := db.Transaction(context.Background(), true)
-	before := BlobOrphanCount()
+	countOrphans := blobOrphanCounter(t)
+	before := countOrphans()
 
 	err := deleteTxBlobs(db, [][]byte{{0xDD}}, txn)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrBlobDeleteIncomplete)
 
 	require.NoError(t, txn.Rollback())
-	assert.Zero(t, BlobOrphanCount()-before,
+	assert.Zero(t, countOrphans()-before,
 		"a rollback leaves the row, so nothing was orphaned")
 }

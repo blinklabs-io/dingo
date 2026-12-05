@@ -359,7 +359,7 @@ func (d *gcsDestination) listSnapshots(
 				// A sub-path with no manifest.json object at all
 				// (ErrCloudSnapshotNotFound) is a snapshot still being
 				// written — skip it silently, same as the local
-				// lifecycle.ListSnapshots convention. Any other fetch/parse
+				// lifecycle.ListSnapshotsContext convention. Any other fetch/parse
 				// failure (corrupted manifest, checksum mismatch, a real
 				// storage error) is not that expected case and must not be
 				// swallowed the same way: it's accumulated and returned via

@@ -30,7 +30,7 @@ import (
 func TestChainSelectorConnectionEligibleFollowsIngressAdmission(t *testing.T) {
 	t.Parallel()
 	n := &Node{}
-	n.publishChainsyncState(chainsync.NewState(nil, nil))
+	n.publishChainsyncState(chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig()))
 	hook := n.buildChainSelectorConfig(2, true, 0).ConnectionEligible
 	require.NotNil(t, hook,
 		"the node must wire the selector's ConnectionEligible hook")
@@ -65,13 +65,13 @@ func TestChainsyncIngressAdmittedWithoutChainsyncState(t *testing.T) {
 func TestChainsyncIngressAdmittedDuringStateRepublish(t *testing.T) {
 	t.Parallel()
 	n := &Node{}
-	n.publishChainsyncState(chainsync.NewState(nil, nil))
+	n.publishChainsyncState(chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig()))
 	conn := newNodeTestConnId(9204)
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 200 {
 			n.publishChainsyncState(nil)
-			n.publishChainsyncState(chainsync.NewState(nil, nil))
+			n.publishChainsyncState(chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig()))
 		}
 	})
 	for range 200 {

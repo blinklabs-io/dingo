@@ -120,7 +120,7 @@ func TestDeferredHeaderHeldByChainIsNotCountedAsParked(t *testing.T) {
 
 	var parentHash, heldHash gledger.Blake2b256
 	parentHash[0], heldHash[0] = 0x01, 0x02
-	f := newDeferredHeaderFixture(t, heldHash)
+	f := newDeferredHeaderFixtureAt(t, testChainTip(86400, 10, heldHash))
 	reg := prometheus.NewRegistry()
 	f.o.registerer = newTrackingRegisterer(reg)
 	f.o.initChainsyncMetrics()

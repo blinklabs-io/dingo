@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
 	immplugin "github.com/blinklabs-io/dingo/database/plugin/immutable"
+	"github.com/blinklabs-io/dingo/database/plugin/immutable/chunkfile"
 	datatypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/node"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
@@ -513,8 +515,9 @@ type SyncConfig struct {
 // Mithril bootstrap. Empty provider names select Badger blob storage and
 // SQLite metadata storage.
 type StoragePlugins struct {
-	Blob     plugin.Selection
-	Metadata plugin.Selection
+	Blob      plugin.Selection
+	Immutable plugin.Selection
+	Metadata  plugin.Selection
 }
 
 // SyncResult summarises a completed bootstrap.
@@ -914,16 +917,40 @@ func Sync(
 	// Adopting the chunk files is not pipelined: it moves each chunk out of
 	// the extracted tree, so it runs once the whole tree is verified.
 	keepChunks := cfg.keepsChunks(catchUp)
+	if keepChunks && resumePin.Digest != "" {
+		// Adoption retires the source files before ledger import. If the
+		// full range is already retired, fetch the certified tail again
+		// so the bootstrap can still establish the artifact's tip.
+		catchUpStart = min(catchUpStart, resumePin.ImmutableFileNumber)
+	}
 	chunkHook := onChunkContiguous
 	if catchUp || cfg.VerifyCertChain || keepChunks {
 		chunkHook = nil
+	}
+
+	var retainArchives func(uint64) bool
+	if keepChunks &&
+		immplugin.ProviderNameForBlob(cfg.StoragePlugins.Blob.Provider) ==
+			chunkfile.ProviderName &&
+		cfg.StoragePlugins.Immutable.Config["compression"] ==
+			chunkfile.CompressionMithril {
+		retainArchives = func(num uint64) bool {
+			_, err := os.Lstat(
+				filepath.Join(
+					db.ImmutableDir(),
+					immutable.ChunkName(num)+".chunk",
+				),
+			)
+			return errors.Is(err, os.ErrNotExist)
+		}
 	}
 
 	cfg.emit(SyncProgress{Phase: PhaseBootstrap, Active: true})
 	bootstrapResult, err := Bootstrap(
 		ctx,
 		BootstrapConfig{
-			OnChunkContiguous: chunkHook,
+			OnChunkContiguous:       chunkHook,
+			retainImmutableArchives: retainArchives,
 			OnArtifactSelected: func(sel SelectedArtifact) error {
 				if resumeArtifactIdentityValidationEnabled(resumePin) {
 					if (resumePin.Backend != "" &&
@@ -1654,6 +1681,7 @@ func openDatabase(
 		},
 		internalplugins.StorageSelections{
 			Blob:      storagePlugins.Blob,
+			Immutable: storagePlugins.Immutable,
 			Metadata:  storagePlugins.Metadata,
 			IndexerDB: cfg.IndexerLayout == "split" || cfg.ServerCoreNamespace,
 		},

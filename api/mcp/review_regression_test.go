@@ -54,7 +54,7 @@ func reviewSession(t *testing.T, server *mcp.Server) *mcp.ClientSession {
 
 func TestReviewRequestsAreLimited(t *testing.T) {
 	t.Parallel()
-	handler := SecurityMiddleware(
+	handler := newSecurityMiddleware(
 		0.001,
 		1,
 		nil,
@@ -62,6 +62,7 @@ func TestReviewRequestsAreLimited(t *testing.T) {
 			func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) },
 		),
 	)
+	t.Cleanup(handler.Close)
 	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/mcp", nil))
@@ -118,11 +119,10 @@ func TestReviewStatusAndQuotedSchema(t *testing.T) {
 		`CREATE TABLE block_identity(id INTEGER PRIMARY KEY, hash BLOB); INSERT INTO block_identity VALUES (1,x'bb'); CREATE TABLE applied_transaction(slot INTEGER, hash BLOB, block_id INTEGER); INSERT INTO applied_transaction VALUES (42,x'aa',1); CREATE TABLE "catalog's probe"("quoted col" TEXT);`,
 	)
 	require.NoError(t, err)
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterResources(server, db, nil, "preview")
 	cs := reviewSession(t, server)
 	result, err := cs.ReadResource(
 		t.Context(),
@@ -706,27 +706,17 @@ func TestTableEnumerationKeepsLongerQueryTimeout(t *testing.T) {
  CREATE TABLE applied_transaction(tx_id INTEGER PRIMARY KEY, slot INTEGER, block_hash BLOB)`,
 	)
 	require.NoError(t, err)
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "review", Version: "1"},
-		nil,
-	)
-	registerResources(
-		context.Background(),
-		server,
-		db,
-		nil,
-		"preview",
-		5*time.Second,
-		10*time.Millisecond,
-		slog.Default(),
-	)
+	cfg := DefaultProviderConfig()
+	cfg.QueryTimeout = tableEnumerationTimeout + 10*time.Second
+	newTestMCPServer(t, cfg, ProviderDependencies{SQLDB: db})
 	remaining := testutil.RequireReceive(
 		t,
 		deadlines,
 		testutil.AsyncWait,
 		"table enumeration query did not start",
 	)
-	require.Greater(t, remaining, 4*time.Second)
+	require.Greater(t, remaining, tableEnumerationTimeout)
+	require.LessOrEqual(t, remaining, cfg.QueryTimeout)
 }
 
 type deadlineRecordingConnector struct {

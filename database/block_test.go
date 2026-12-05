@@ -92,6 +92,32 @@ func resetBlockByHashStats() {
 	blockByHashIndexMisses.Store(0)
 }
 
+func gatherCounters(t *testing.T, reg *prometheus.Registry) map[string]float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	values := make(map[string]float64, len(families))
+	for _, family := range families {
+		metric := family.GetMetric()
+		require.Len(t, metric, 1)
+		require.NotNil(t, metric[0].GetCounter())
+		values[family.GetName()] = metric[0].GetCounter().GetValue()
+	}
+	return values
+}
+
+func blockByHashMetricCounts(t *testing.T) (hits, misses float64) {
+	t.Helper()
+	const hitName = "dingo_database_block_hash_index_hits_total"
+	const missName = "dingo_database_block_hash_index_misses_total"
+	reg := prometheus.NewRegistry()
+	require.NoError(t, RegisterBlockByHashMetrics(reg))
+	counters := gatherCounters(t, reg)
+	require.Contains(t, counters, hitName)
+	require.Contains(t, counters, missName)
+	return counters[hitName], counters[missName]
+}
+
 // checkUnknownHashRecordsMissAndNotFound verifies that an
 // unknown hash increments the miss counter (so operators can track the
 // index miss rate) and returns ErrBlockNotFound directly on
@@ -114,16 +140,16 @@ func checkUnknownHashRecordsMissAndNotFound(t *testing.T) {
 		"unknown hash must surface as ErrBlockNotFound so fork-resolution can rotate peers",
 	)
 
-	hits, misses := BlockByHashStats()
+	hits, misses := blockByHashMetricCounts(t)
 	assert.Equal(
 		t,
-		uint64(0),
+		float64(0),
 		hits,
 		"no hash-index hit expected for unknown hash",
 	)
 	assert.Equal(
 		t,
-		uint64(1),
+		float64(1),
 		misses,
 		"miss counter must record the false-fallback so operators can track the back-fill rate (#2105)",
 	)
@@ -144,9 +170,9 @@ func checkKnownHashStillResolves(t *testing.T) {
 	assert.Equal(t, uint64(42), got.Slot)
 	assert.Equal(t, hash, got.Hash)
 
-	hits, misses := BlockByHashStats()
-	assert.Equal(t, uint64(1), hits, "indexed lookup must take the fast path")
-	assert.Equal(t, uint64(0), misses)
+	hits, misses := blockByHashMetricCounts(t)
+	assert.Equal(t, float64(1), hits, "indexed lookup must take the fast path")
+	assert.Zero(t, misses)
 }
 
 // checkEmptyIndexEntryIsCorruption asserts that a hash-
@@ -172,9 +198,9 @@ func checkEmptyIndexEntryIsCorruption(t *testing.T) {
 		strings.Contains(err.Error(), "empty block hash index entry"),
 		"error should identify corruption: got %v", err)
 
-	hits, misses := BlockByHashStats()
-	assert.Equal(t, uint64(0), hits)
-	assert.Equal(t, uint64(0), misses,
+	hits, misses := blockByHashMetricCounts(t)
+	assert.Zero(t, hits)
+	assert.Zero(t, misses,
 		"corruption must not be folded into the miss counter")
 }
 
@@ -191,14 +217,7 @@ func checkRegisterMetricsPerRegistry(t *testing.T) {
 		// reuse must not error or duplicate
 		require.NoError(t, RegisterBlockByHashMetrics(reg))
 
-		families, err := reg.Gather()
-		require.NoError(t, err)
-		found := map[string]float64{}
-		for _, mf := range families {
-			for _, m := range mf.GetMetric() {
-				found[mf.GetName()] = m.GetCounter().GetValue()
-			}
-		}
+		found := gatherCounters(t, reg)
 		assert.Contains(t, found,
 			"dingo_database_block_hash_index_hits_total",
 			"registry %d must expose the hit counter", i)
@@ -659,7 +678,7 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 
 	db := newTestDB(t)
 
-	empty, err := ResolveBlockNumberBound(context.Background(), db)
+	empty, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.False(t, empty.Resolved, "an empty chain bounds nothing")
 
@@ -670,7 +689,7 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 		blocks = append(blocks, block)
 	}
 
-	bound, err := ResolveBlockNumberBound(context.Background(), db)
+	bound, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Equal(t, blocks[4].ID, bound.HighestID)
@@ -678,11 +697,11 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 
 	// One bound answers every number in the chain.
 	for _, want := range blocks {
-		got, err := BlockByNumberBounded(
+		got, err := BlockByNumberBoundedBudgeted(
 			context.Background(),
 			db,
 			want.Number,
-			bound,
+			bound, nil,
 		)
 		require.NoError(t, err)
 		require.Equal(t, want.ID, got.ID)
@@ -690,11 +709,11 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 		require.True(t, bytes.Equal(want.Hash, got.Hash))
 	}
 
-	_, err = BlockByNumberBounded(
+	_, err = BlockByNumberBoundedBudgeted(
 		context.Background(),
 		db,
 		blocks[4].Number+1,
-		bound,
+		bound, nil,
 	)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
@@ -740,7 +759,7 @@ func TestBlockByNumberResolvesCompactBlockMetadata(t *testing.T) {
 		"expected compact block metadata for run mode serve and storage mode core",
 	)
 
-	bound, err := ResolveBlockNumberBound(context.Background(), db)
+	bound, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Equal(t, blocks[4].ID, bound.HighestID)
@@ -768,11 +787,11 @@ func TestBlockByNumberBoundedRejectsUnresolvedBound(t *testing.T) {
 		require.NoError(t, db.BlockCreate(block, nil))
 	}
 
-	_, err := BlockByNumberBounded(
+	_, err := BlockByNumberBoundedBudgeted(
 		context.Background(),
 		db,
 		1,
-		BlockNumberBound{},
+		BlockNumberBound{}, nil,
 	)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
@@ -1099,7 +1118,7 @@ func TestResolveBlockNumberBoundCountsStaleTailRestarts(t *testing.T) {
 		blocks = append(blocks, block)
 	}
 
-	bound, err := ResolveBlockNumberBound(context.Background(), db)
+	bound, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Zero(t, bound.StaleTailRestarts, "a live tail needs no restart")
@@ -1115,7 +1134,7 @@ func TestResolveBlockNumberBoundCountsStaleTailRestarts(t *testing.T) {
 	}
 	require.NoError(t, txn.Commit())
 
-	bound, err = ResolveBlockNumberBound(context.Background(), db)
+	bound, err = ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Equal(t, blocks[2].Number, bound.HighestNumber)

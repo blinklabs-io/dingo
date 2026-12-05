@@ -89,18 +89,27 @@ func newWithholdFixture(
 	require.NoError(t, server.err)
 	t.Cleanup(func() { _ = server.conn.Close(context.Background()) })
 
+	return newWithholdFixtureForConnection(t, source, server.conn)
+}
+
+func newWithholdFixtureForConnection(
+	t *testing.T,
+	source PeerSource,
+	conn *ouroboros.Connection,
+) *withholdFixture {
+	t.Helper()
 	connMgr := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
 	)
 	require.True(t, connMgr.AddConnection(
-		server.conn,
+		conn,
 		true,
-		server.conn.Id().RemoteAddr.String(),
+		conn.Id().RemoteAddr.String(),
 	))
 	eventBus := event.NewEventBus(nil, nil)
-	t.Cleanup(eventBus.Stop)
+	t.Cleanup(eventBus.Close)
 	_, eventCh := eventBus.Subscribe(PeerEligibilityChangedEventType)
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:                    slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -112,9 +121,9 @@ func newWithholdFixture(
 		MinHotPeers:               1,
 		TargetNumberOfActivePeers: 1,
 	})
-	remote := server.conn.Id().RemoteAddr.String()
+	remote := conn.Id().RemoteAddr.String()
 	seedTopologyPeer(pg, remote, remote, "group-0", source)
-	id := server.conn.Id()
+	id := conn.Id()
 	return &withholdFixture{
 		pg:      pg,
 		eventCh: eventCh,

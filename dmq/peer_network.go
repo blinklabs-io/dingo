@@ -99,8 +99,6 @@ type PeerConfig struct {
 	// Tests replace these.
 	dialPlain   func(ctx context.Context, address string) (net.Conn, error)
 	dialGuarded func(ctx context.Context, address string) (net.Conn, error)
-	now         func() time.Time
-	ledgerRetry time.Duration
 	listen      func(ctx context.Context, network, address string) (net.Listener, error)
 }
 
@@ -170,12 +168,6 @@ func (c *PeerConfig) applyDefaults() {
 	}
 	if c.BackoffMax <= 0 {
 		c.BackoffMax = 15 * time.Minute
-	}
-	if c.now == nil {
-		c.now = time.Now
-	}
-	if c.ledgerRetry <= 0 {
-		c.ledgerRetry = ledgerRetry
 	}
 }
 

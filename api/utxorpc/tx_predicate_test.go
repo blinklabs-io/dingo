@@ -15,19 +15,27 @@
 package utxorpc
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	watch "github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
@@ -40,7 +48,8 @@ type predicateLookupLedgerStub struct {
 	lookups int
 }
 
-func (s *predicateLookupLedgerStub) UtxoByRef(
+func (s *predicateLookupLedgerStub) UtxoByRefIncludingSpent(
+	context.Context,
 	[]byte,
 	uint32,
 ) (*models.Utxo, error) {
@@ -333,7 +342,11 @@ func TestMatchTxPredicateNode_Not_nonCardanoInner(t *testing.T) {
 			{Match: &submit.AnyChainTxPattern{}},
 		},
 	}
-	require.False(t, u.matchTxPredicateNode(nil, txPredicateFromSubmit(pred)))
+	require.False(t, u.matchTxPredicateNode(
+		nil,
+		txPredicateFromSubmit(pred),
+		u.newTxInputSource(t.Context(), nil),
+	))
 }
 
 // Regression: not(address-less Cardano pattern) must not match every tx.
@@ -348,7 +361,11 @@ func TestMatchTxPredicateNode_Not_addresslessCardanoLeaf(t *testing.T) {
 	pred := &submit.TxPredicate{
 		Not: []*submit.TxPredicate{matchSubmit(emptyAddr)},
 	}
-	require.False(t, u.matchTxPredicateNode(nil, txPredicateFromSubmit(pred)))
+	require.False(t, u.matchTxPredicateNode(
+		nil,
+		txPredicateFromSubmit(pred),
+		u.newTxInputSource(t.Context(), nil),
+	))
 }
 
 func TestEvalTxPredicate_MaxDepthExceeded(t *testing.T) {
@@ -426,7 +443,11 @@ func TestMatchTxPredicateNode_CachesRepeatedInputLookups(t *testing.T) {
 			require.Equal(
 				t,
 				test.wantMatch,
-				u.matchTxPredicateNode(tx, txPredicateFromSubmit(predicate)),
+				u.matchTxPredicateNode(
+					tx,
+					txPredicateFromSubmit(predicate),
+					u.newTxInputSource(t.Context(), nil),
+				),
 			)
 			if test.ledger.lookups != 1 {
 				t.Fatalf(
@@ -436,4 +457,394 @@ func TestMatchTxPredicateNode_CachesRepeatedInputLookups(t *testing.T) {
 			}
 		})
 	}
+}
+
+// spentInputLedgerStub models a ledger whose live set no longer holds the
+// outputs a transaction spends, while their producers are still on chain.
+type spentInputLedgerStub struct {
+	UtxorpcLedgerState
+	spent map[spentOutputRef][]byte
+}
+
+func (s *spentInputLedgerStub) UtxoByRefIncludingSpent(
+	_ context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	ref := spentOutputRef{id: lcommon.NewBlake2b256(txId), index: outputIdx}
+	if c, ok := s.spent[ref]; ok {
+		return &models.Utxo{TxId: txId, OutputIdx: outputIdx, Cbor: c}, nil
+	}
+	return nil, database.ErrUtxoNotFound
+}
+
+func spentInputTestOutput(
+	t *testing.T,
+	address lcommon.Address,
+	policy lcommon.Blake2b224,
+) []byte {
+	t.Helper()
+	assets := lcommon.NewMultiAsset(
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput{
+			policy: {cbor.NewByteString([]byte("tok")): big.NewInt(1)},
+		},
+	)
+	out, err := cbor.Encode(&mary.MaryTransactionOutput{
+		OutputAddress: address,
+		OutputAmount: mary.MaryTransactionOutputValue{
+			Amount: 2_000_000,
+			Assets: &assets,
+		},
+	})
+	require.NoError(t, err)
+	return out
+}
+
+// Replaying history evaluates transactions whose inputs a later block has
+// already spent; input-side patterns must still see those inputs.
+func TestMatchesTxPattern_ResolvesAlreadySpentInputs(t *testing.T) {
+	t.Parallel()
+
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	addrB := txPatternMustAddr(t, txPatternAddrB)
+	var policy lcommon.Blake2b224
+	copy(policy[:], "spent-input-policy-0123456789")
+	input := &txPatternTestInput{id: lcommon.Blake2b256{0x51}, idx: 1}
+	ledgerState := &spentInputLedgerStub{spent: map[spentOutputRef][]byte{
+		{id: input.id, index: input.idx}: spentInputTestOutput(
+			t,
+			addrA,
+			policy,
+		),
+	}}
+	tx := &txPatternTestTx{
+		inputs:   []lcommon.TransactionInput{input},
+		consumed: []lcommon.TransactionInput{input},
+		outs: []lcommon.TransactionOutput{
+			&txPatternTestOutput{addr: addrB},
+		},
+	}
+	tests := map[string]*cardano.TxPattern{
+		"consumes": {
+			Consumes: &cardano.TxOutputPattern{
+				Address: &cardano.AddressPattern{
+					ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+				},
+			},
+		},
+		"has_address": {
+			HasAddress: &cardano.AddressPattern{
+				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			},
+		},
+		"moves_asset": {
+			MovesAsset: &cardano.AssetPattern{PolicyId: policy.Bytes()},
+		},
+	}
+	for name, pattern := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			u := txPatternTestUtxorpc(t)
+			u.config.LedgerState = ledgerState
+			require.Equal(t, predMatch, u.matchesTxPattern(tx, pattern))
+		})
+	}
+}
+
+// spentQueryDB is a query database holding spent outputs that the ledger
+// has no producer for.
+type spentQueryDB struct {
+	QueryDatabase
+	spent   map[spentOutputRef][]byte
+	lookups int
+}
+
+func (d *spentQueryDB) UtxoByRefIncludingSpent(
+	_ context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	d.lookups++
+	ref := spentOutputRef{id: lcommon.NewBlake2b256(txId), index: outputIdx}
+	if c, ok := d.spent[ref]; ok {
+		return &models.Utxo{TxId: txId, OutputIdx: outputIdx, Cbor: c}, nil
+	}
+	return nil, database.ErrUtxoNotFound
+}
+
+// A node bootstrapped from a Mithril snapshot has no ledger record of a
+// transaction from before the snapshot, so a spent output it produced is
+// rebuilt from nothing there. The IndexerDB, which replays history from
+// genesis, still holds the output, and input-side patterns resolve it from
+// there, once per input of a transaction.
+func TestMatchesTxPattern_ResolvesPreSnapshotSpentInputs(t *testing.T) {
+	t.Parallel()
+
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	addrB := txPatternMustAddr(t, txPatternAddrB)
+	var policy lcommon.Blake2b224
+	copy(policy[:], "pre-snapshot-policy-012345678")
+	input := &txPatternTestInput{id: lcommon.Blake2b256{0x52}, idx: 0}
+	spent := map[spentOutputRef][]byte{
+		{id: input.id, index: input.idx}: spentInputTestOutput(t, addrA, policy),
+	}
+	tx := &txPatternTestTx{
+		inputs:   []lcommon.TransactionInput{input},
+		consumed: []lcommon.TransactionInput{input},
+		outs: []lcommon.TransactionOutput{
+			&txPatternTestOutput{addr: addrB},
+		},
+	}
+	consumes := &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{
+				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			},
+		},
+	}
+	tests := map[string]struct {
+		pred *submit.TxPredicate
+		want bool
+	}{
+		"consumes": {pred: matchSubmit(consumes), want: true},
+		"not consumes": {
+			pred: &submit.TxPredicate{
+				Not: []*submit.TxPredicate{matchSubmit(consumes)},
+			},
+		},
+		"consumes twice": {
+			pred: &submit.TxPredicate{AllOf: []*submit.TxPredicate{
+				matchSubmit(consumes), matchSubmit(consumes),
+			}},
+			want: true,
+		},
+		"has_address": {
+			pred: matchSubmit(&cardano.TxPattern{
+				HasAddress: &cardano.AddressPattern{
+					ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+				},
+			}),
+			want: true,
+		},
+		"moves_asset": {
+			pred: matchSubmit(&cardano.TxPattern{
+				MovesAsset: &cardano.AssetPattern{PolicyId: policy.Bytes()},
+			}),
+			want: true,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			queryDB := &spentQueryDB{spent: spent}
+			u := txPatternTestUtxorpc(t)
+			u.config.LedgerState = &spentInputLedgerStub{}
+			u.config.QueryDatabase = queryDB
+			require.Equal(
+				t,
+				test.want,
+				u.matchTxPredicateNode(
+					tx,
+					txPredicateFromSubmit(test.pred),
+					u.newTxInputSource(t.Context(), nil),
+				),
+			)
+			require.Equal(t, 1, queryDB.lookups)
+		})
+	}
+}
+
+// The IndexerDB keeps the row of a spent output, so an input the ledger
+// cannot resolve resolves from it.
+func TestTxInputSourceResolvesSpentOutputsFromIndexerDB(t *testing.T) {
+	t.Parallel()
+
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{numBlocks: 20})
+	history := func(status models.UtxoHistoryStatus) []models.UtxoWithHistory {
+		rows, err := h.IndexerDB.UtxosWithHistory(&models.UtxoHistoryQuery{
+			MatchAllAddresses: true, Status: status, Limit: 1,
+		}, nil)
+		require.NoError(t, err)
+		return rows
+	}
+	live := history(models.UtxoHistoryStatusUnspent)
+	require.NotEmpty(t, live)
+	require.NoError(t, h.IndexerDB.MarkUtxosDeletedAtSlot(
+		t.Context(), nil,
+		[]types.UtxoKey{{TxId: live[0].TxId, OutputIdx: live[0].OutputIdx}},
+		h.LS.Tip().Point.Slot,
+	))
+	spent := history(models.UtxoHistoryStatusSpent)
+	require.Len(t, spent, 1)
+	out, err := spent[0].Decode()
+	require.NoError(t, err)
+	addr, err := out.Address().Bytes()
+	require.NoError(t, err)
+
+	input := &txPatternTestInput{
+		id:  lcommon.NewBlake2b256(spent[0].TxId),
+		idx: spent[0].OutputIdx,
+	}
+	tx := &txPatternTestTx{
+		inputs:   []lcommon.TransactionInput{input},
+		consumed: []lcommon.TransactionInput{input},
+	}
+	u := txPatternTestUtxorpc(t)
+	u.config.LedgerState = &spentInputLedgerStub{}
+	u.config.QueryDatabase = NewIndexerQueryDatabase(h.IndexerDB, nil, nil)
+	require.Equal(t, predMatch, u.matchesTxPattern(tx, &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{ExactAddress: addr},
+		},
+	}))
+}
+
+// A transaction spending an output of an earlier transaction in the same
+// block matches on that output even when the ledger has not applied the block.
+func TestWatchTxFilter_ResolvesSameBlockParent(t *testing.T) {
+	t.Parallel()
+
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	parentOut := &txPatternTestOutput{addr: addrA}
+	parentHash := lcommon.Blake2b256{0x61}
+	parent := &txPatternTestTx{
+		hash: parentHash,
+		outs: []lcommon.TransactionOutput{parentOut},
+		produced: []lcommon.Utxo{{
+			Id:     &txPatternTestInput{id: parentHash, idx: 0},
+			Output: parentOut,
+		}},
+	}
+	childIn := &txPatternTestInput{id: parentHash, idx: 0}
+	child := &txPatternTestTx{
+		hash:     lcommon.Blake2b256{0x62},
+		inputs:   []lcommon.TransactionInput{childIn},
+		consumed: []lcommon.TransactionInput{childIn},
+	}
+	u := txPatternTestUtxorpc(t)
+	u.config.LedgerState = &spentInputLedgerStub{}
+	pattern := &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{
+				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			},
+		},
+	}
+	filter := u.watchTxFilterFor(
+		t.Context(),
+		txPredicateFromWatch(matchWatch(pattern)),
+	)
+	shouldSend := filter([]gledger.Transaction{parent, child})
+	require.False(t, shouldSend(parent))
+	require.True(t, shouldSend(child))
+}
+
+// rolledBackRangeLedger serves a rollback undo walk over blocks the ledger
+// has already rolled back: the blocks still resolve by hash, but no output
+// they produced resolves through the ledger.
+type rolledBackRangeLedger struct {
+	spentInputLedgerStub
+	byHash map[string]models.Block
+	txs    map[string][]gledger.Transaction
+}
+
+func (l *rolledBackRangeLedger) SecurityParam() int { return 10 }
+
+func (l *rolledBackRangeLedger) SlotToTime(uint64) (time.Time, error) {
+	return time.Unix(1, 0), nil
+}
+
+func (l *rolledBackRangeLedger) BlockByHashIncludingRolledBack(
+	_ context.Context,
+	hash []byte,
+) (models.Block, error) {
+	blk, ok := l.byHash[string(hash)]
+	if !ok {
+		return models.Block{}, models.ErrBlockNotFound
+	}
+	return blk, nil
+}
+
+func (l *rolledBackRangeLedger) BlockTransactions(
+	_ context.Context,
+	block models.Block,
+) ([]gledger.Transaction, error) {
+	return l.txs[string(block.Hash)], nil
+}
+
+// Undoing two blocks, where a transaction in the newer one spends an output
+// of a transaction in the older one, must undo the spender: it matched a
+// consumes predicate on apply, and the rolled-back ledger no longer holds
+// the parent output.
+func TestWatchTxRollbackUndo_ResolvesParentInEarlierUndoneBlock(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	parentOut := &txPatternTestOutput{addr: addrA}
+	parentHash := lcommon.Blake2b256{0x71}
+	parent := &txPatternTestTx{
+		hash: parentHash,
+		outs: []lcommon.TransactionOutput{parentOut},
+		produced: []lcommon.Utxo{{
+			Id:     &txPatternTestInput{id: parentHash, idx: 0},
+			Output: parentOut,
+		}},
+	}
+	childIn := &txPatternTestInput{id: parentHash, idx: 0}
+	child := &txPatternTestTx{
+		hash:     lcommon.Blake2b256{0x72},
+		inputs:   []lcommon.TransactionInput{childIn},
+		consumed: []lcommon.TransactionInput{childIn},
+	}
+	rollbackPoint := models.Block{Slot: 10, Hash: bytes.Repeat([]byte{0x10}, 32)}
+	blockA := models.Block{
+		Slot: 20, Number: 2, Hash: bytes.Repeat([]byte{0x20}, 32),
+		PrevHash: rollbackPoint.Hash,
+	}
+	blockB := models.Block{
+		Slot: 30, Number: 3, Hash: bytes.Repeat([]byte{0x30}, 32),
+		PrevHash: blockA.Hash,
+	}
+	ls := &rolledBackRangeLedger{
+		byHash: map[string]models.Block{
+			string(rollbackPoint.Hash): rollbackPoint,
+			string(blockA.Hash):        blockA,
+			string(blockB.Hash):        blockB,
+		},
+		txs: map[string][]gledger.Transaction{
+			string(blockA.Hash): {parent},
+			string(blockB.Hash): {child},
+		},
+	}
+	u := txPatternTestUtxorpc(t)
+	u.config.LedgerState = ls
+	s := &watchServiceServer{utxorpc: u}
+	pattern := &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{
+				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			},
+		},
+	}
+
+	msgs, err := s.watchTxFetchRollbackUndoFromBlocks(
+		t.Context(),
+		blockB.Hash,
+		ocommon.NewPoint(rollbackPoint.Slot, rollbackPoint.Hash),
+		txPredicateFromWatch(matchWatch(pattern)),
+	)
+
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	undo := msgs[0].GetUndo()
+	require.NotNil(t, undo)
+	// The stub transactions carry no hash on the wire; the child is the only
+	// transaction of block B.
+	require.Equal(
+		t,
+		blockB.Hash,
+		undo.GetBlock().GetCardano().GetHeader().GetHash(),
+	)
 }

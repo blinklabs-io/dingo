@@ -184,7 +184,7 @@ func TestGetPoolEpochDataMapRejectsAnUnusableStartSlot(t *testing.T) {
 // openTestDingoDB opens a fresh, schema-migrated Dingo metadata sqlite file
 // and returns a read-write *DingoDB the test can seed directly, matching
 // check_test.go's newTestDingoDataDir pattern but exposing the writable
-// handle (dingo_db.go's own OpenDingoDB is read-only, which a seeding test
+// handle (the SQL fixture's OpenDingoDB is read-only, which a seeding test
 // cannot use).
 func openTestDingoDB(t *testing.T) (*DingoDB, *testDB) {
 	t.Helper()

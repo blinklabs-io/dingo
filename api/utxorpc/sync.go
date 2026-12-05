@@ -215,8 +215,9 @@ func (s *syncServiceServer) DumpHistory(
 	defer release()
 	resp := &sync.DumpHistoryResponse{}
 
+	// start_token names the first block of the page, and next_token the first
+	// block of the following one.
 	var startPoint ocommon.Point
-	inclusive := true
 	if startToken != nil {
 		if err := blockRefHashError(
 			startToken.GetSlot(), startToken.GetHash(), true,
@@ -227,13 +228,12 @@ func (s *syncServiceServer) DumpHistory(
 			startToken.GetSlot(),
 			startToken.GetHash(),
 		)
-		inclusive = false
 	}
 
 	chainIter, err := s.utxorpc.config.LedgerState.GetChainFromPointContext(
 		ctx,
 		startPoint,
-		inclusive,
+		true,
 	)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
@@ -246,7 +246,7 @@ func (s *syncServiceServer) DumpHistory(
 	}
 	defer chainIter.Cancel()
 
-	blocks, lastModel, hasMore, err := collectDumpHistoryPage(
+	blocks, next, err := collectDumpHistoryPage(
 		s.version,
 		ctx,
 		chainIter,
@@ -260,8 +260,8 @@ func (s *syncServiceServer) DumpHistory(
 	}
 	resp.Block = blocks
 
-	if hasMore && lastModel != nil {
-		resp.NextToken, err = s.utxorpc.syncBlockRefFromModel(*lastModel)
+	if next != nil {
+		resp.NextToken, err = s.utxorpc.syncBlockRefFromModel(*next)
 		if err != nil {
 			return nil, err
 		}

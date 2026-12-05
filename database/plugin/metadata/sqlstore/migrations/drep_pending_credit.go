@@ -67,17 +67,6 @@ func DRepPendingCreditRebuildSQL(dialect string, epochCount int) []string {
 	return []string{deleteSQL, insert}
 }
 
-// DRepPendingCreditSumSQL returns the query that sums every row of
-// drep_pending_credit from account and reward_account_output: epoch,
-// drep_type, drep, amount.
-func DRepPendingCreditSumSQL(dialect string) string {
-	d := drepPowerDialects[dialect]
-	if d == nil {
-		return ""
-	}
-	return d.pendingSum("")
-}
-
 func (d *drepPowerDialect) pendingSum(where string) string {
 	return fmt.Sprintf(`SELECT o.epoch, a.drep_type, %s, SUM(CAST(o.amount AS %s))
 FROM reward_account_output o

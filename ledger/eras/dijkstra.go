@@ -34,8 +34,6 @@ import (
 	"github.com/blinklabs-io/plutigo/lang"
 )
 
-var pooledDijkstraEvalContext = lcommon.PooledEvalContext
-
 var DijkstraEraDesc = EraDesc{
 	Id:                      gdijkstra.EraIdDijkstra,
 	Name:                    gdijkstra.EraNameDijkstra,
@@ -553,7 +551,7 @@ func ValidateTxDijkstra(
 			return nil
 		}
 	}
-	phase2Err := validateDijkstraPhase2(
+	phase2Err := gdijkstra.UtxoValidatePlutusScripts(
 		phase2Tx,
 		slot,
 		ls,
@@ -581,11 +579,6 @@ func dijkstraTransactionHasRedeemers(tx lcommon.Transaction) bool {
 			transactionWitnessSetHasRedeemers,
 		)
 }
-
-// validateDijkstraPhase2 is a test seam: production always resolves to
-// gdijkstra.UtxoValidatePlutusScripts. Tests substitute a counting wrapper
-// to prove the phase-2 result cache skips repeated evaluations.
-var validateDijkstraPhase2 = gdijkstra.UtxoValidatePlutusScripts
 
 // dijkstraLevelBodies returns the body of every ledger-effect level of tx:
 // each sub-transaction before the enclosing transaction.
@@ -739,7 +732,7 @@ func validateDijkstraEvalContexts(
 		if !ok || len(model) == 0 {
 			continue
 		}
-		if _, err := pooledDijkstraEvalContext(
+		if _, err := lcommon.PooledEvalContext(
 			version.language,
 			pp.ProtocolVersion.Major,
 			model,
@@ -1140,19 +1133,26 @@ func EvaluateTxDijkstra(
 			redeemers[result.Key] = result.ExUnits
 		}
 	}
-	fee, err := dijkstraEvaluationFee(tx, ls, tmpPparams, total)
+	fee, err := dijkstraEvaluationFee(
+		tx,
+		evaluatedDijkstraTxSizeForFee(dijkstraTx, results),
+		ls,
+		tmpPparams,
+		total,
+	)
 	if err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	return fee, total, redeemers, nil
 }
 
-// dijkstraEvaluationFee is the Dijkstra minimum fee for tx with exUnits as
-// its execution units. As in the Dijkstra minimum-fee rule, the reference
-// scripts of the top-level transaction and of every sub-transaction are
-// charged, at the protocol's tiered stride and multiplier.
+// dijkstraEvaluationFee is the Dijkstra minimum fee for tx, sized as txSize,
+// with exUnits as its execution units. As in the Dijkstra minimum-fee rule,
+// the reference scripts of the top-level transaction and of every
+// sub-transaction are charged, at the protocol's tiered stride and multiplier.
 func dijkstraEvaluationFee(
 	tx lcommon.Transaction,
+	txSize uint64,
 	ls lcommon.LedgerState,
 	pp *gdijkstra.DijkstraProtocolParameters,
 	exUnits lcommon.ExUnits,
@@ -1170,7 +1170,7 @@ func dijkstraEvaluationFee(
 	}
 	stride, multiplier := dijkstraRefScriptTiers(pp)
 	return saturatedAddUint64(
-		evaluationMinFee(tx, &pp.ConwayProtocolParameters, exUnits),
+		evaluationMinFee(txSize, &pp.ConwayProtocolParameters, exUnits),
 		calculateTieredRefScriptFee(
 			refScriptSize,
 			refScriptCostPerByteRat(&pp.ConwayProtocolParameters),

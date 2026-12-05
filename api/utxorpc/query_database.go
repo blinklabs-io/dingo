@@ -50,6 +50,14 @@ type QueryDatabase interface {
 		maxCandidates int,
 		maxBytes int64,
 	) (models.UtxoAddressPage, error)
+	// UtxoByRefIncludingSpent returns the output txId#outputIdx whether or
+	// not it has been spent, or database.ErrUtxoNotFound when the store holds
+	// no row for it.
+	UtxoByRefIncludingSpent(
+		ctx context.Context,
+		txId []byte,
+		outputIdx uint32,
+	) (*models.Utxo, error)
 	// Tip is the chain position the stored rows cover.
 	Tip() (ochainsync.Tip, error)
 	// Ready reports whether endpoints of kind may answer.
@@ -121,6 +129,25 @@ func (q *indexerQueryDatabase) UtxosByAddressBoundedPage(
 	maxBytes int64,
 ) (models.UtxoAddressPage, error) {
 	return q.db.UtxosByAddressBoundedPage(ctx, query, maxCandidates, maxBytes)
+}
+
+// UtxoByRefIncludingSpent reads the IndexerDB's output row, which a spend
+// does not remove. The IndexerDB replays history from genesis, so it holds
+// outputs the ledger never applied, such as those created before a Mithril
+// snapshot.
+func (q *indexerQueryDatabase) UtxoByRefIncludingSpent(
+	ctx context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	utxo, err := q.db.UtxoByRefIncludingSpent(ctx, txId, outputIdx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if utxo == nil {
+		return nil, database.ErrUtxoNotFound
+	}
+	return utxo, nil
 }
 
 func (q *indexerQueryDatabase) Tip() (ochainsync.Tip, error) {
@@ -347,6 +374,16 @@ func (q *ledgerQueryDatabase) UtxosByAddressBoundedPage(
 	return q.ledger.UtxosByAddressBoundedPage(
 		ctx, query, maxCandidates, maxBytes,
 	)
+}
+
+// UtxoByRefIncludingSpent is refused: the live UTxO set keeps no spent
+// outputs.
+func (q *ledgerQueryDatabase) UtxoByRefIncludingSpent(
+	context.Context,
+	[]byte,
+	uint32,
+) (*models.Utxo, error) {
+	return nil, needsAPIStorage()
 }
 
 func (q *ledgerQueryDatabase) Tip() (ochainsync.Tip, error) {

@@ -332,6 +332,12 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	for _, h := range retirementTxHashes {
 		retirement = append(retirement, hex.EncodeToString(h))
 	}
+	calidusKey, err := a.poolCalidusKey(ctx, db, txn, poolKeyHash)
+	if err != nil {
+		return PoolDetailInfo{}, fmt.Errorf(
+			"get calidus key for pool %x: %w", poolKeyHash, err,
+		)
+	}
 
 	return PoolDetailInfo{
 		PoolID: lcommon.PoolId(
@@ -355,7 +361,7 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		Owners:         owners,
 		Registration:   registration,
 		Retirement:     retirement,
-		CalidusKey:     nil,
+		CalidusKey:     calidusKey,
 	}, nil
 }
 

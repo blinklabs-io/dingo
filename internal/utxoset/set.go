@@ -103,12 +103,6 @@ type Set struct {
 	ckptDir   string
 	ckptKeep  int
 	ckptWrite sync.Mutex
-	// availableDisk reports the free bytes of the filesystem holding a path;
-	// nil means AvailableDiskBytes. Only tests replace it.
-	availableDisk func(path string) (uint64, error)
-	// afterSwapCheckpoint runs once a re-import's checkpoint is written and
-	// before it is restored. Only tests set it.
-	afterSwapCheckpoint func()
 	// ckptBarrier holds off ledger commits while a checkpoint fixes its
 	// version; see SetCheckpointBarrier.
 	ckptBarrier atomic.Pointer[CheckpointBarrier]
@@ -123,9 +117,6 @@ type Set struct {
 	// poolMemo keeps decoded pool history rows; see poolHistoryMemo. A
 	// snapshot view shares its set's. Nil keeps none.
 	poolMemo *poolHistoryMemo
-	// pruneJournal trims the rollback journal; a field so a test can fail
-	// it, which a healthy store never does right after a commit.
-	pruneJournal func(beforeSlot uint64) error
 	// holdMu guards holds and closing; holdIdle is signalled when holds
 	// reaches zero. See HoldOpen.
 	holdMu   sync.Mutex
@@ -281,14 +272,13 @@ func Open(cfg Config) (*Set, error) {
 	}
 	m, unregister := newMetrics(cfg.Registerer)
 	set := &Set{
-		store:        store,
-		dir:          cfg.Dir,
-		logger:       logger.With("component", "utxoset"),
-		m:            m,
-		unregister:   unregister,
-		history:      cfg.HistorySlots,
-		pruneJournal: store.PruneJournal,
-		poolMemo:     newPoolHistoryMemo(),
+		store:      store,
+		dir:        cfg.Dir,
+		logger:     logger.With("component", "utxoset"),
+		m:          m,
+		unregister: unregister,
+		history:    cfg.HistorySlots,
+		poolMemo:   newPoolHistoryMemo(),
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil
@@ -527,7 +517,7 @@ func (s *Set) ApplyLedgerChanges(
 		if s.commits%pruneEvery == 0 && s.anchored() {
 			// The batch and tip are already committed, so a failure here
 			// is not a failed commit: the next prune retries it.
-			if err := s.pruneJournal(tip.Slot - s.history); err != nil {
+			if err := s.store.PruneJournal(tip.Slot - s.history); err != nil {
 				s.logger.Warn(
 					"pruning the UTxO rollback journal failed",
 					"slot", tip.Slot,

@@ -34,6 +34,7 @@ type fakeIndexerWriter struct {
 	wakes   chan struct{}
 	started atomic.Bool
 	stopped atomic.Bool
+	stopErr error
 }
 
 func (f *fakeIndexerWriter) Start(context.Context) error {
@@ -54,7 +55,7 @@ func (f *fakeIndexerWriter) Wake() {
 
 func (f *fakeIndexerWriter) Stop(context.Context) error {
 	f.stopped.Store(true)
-	return nil
+	return f.stopErr
 }
 
 func TestIndexerWriterIsWokenByLedgerTipEventsUntilStopped(t *testing.T) {

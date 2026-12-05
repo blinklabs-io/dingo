@@ -46,7 +46,6 @@ func admissionCostFixture(
 			ObservedTip:        tip,
 			observedTipSet:     true,
 			observedTipHistory: history,
-			nowFn:              cs.nowFn,
 		}
 		update := PeerTipUpdateEvent{
 			ConnectionId: connID,

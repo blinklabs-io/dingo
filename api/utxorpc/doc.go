@@ -36,6 +36,33 @@
 // output encoding, never a re-encoding. Because a v1beta response carries
 // stored bytes twice, MaxResponseBytes charges them twice for v1beta.
 //
+// # Plutus data
+//
+// Every method that returns parsed Plutus data (datums, redeemer payloads)
+// encodes a constructor in the CBOR tag form: Constr.Tag is 121-127 for
+// constructors 0-6 and 1280-1400 for 7-127, and a larger constructor is Tag
+// 102 with the index in AnyConstructor. ReadData and EvalTx use the same
+// converter as ReadUtxos, so one datum has one encoding in every method.
+//
+// # EvalTx
+//
+// EvalTx evaluates every redeemer, as cardano-node does, and a failure is
+// reported against the redeemer that failed: the v1beta EvalError carries its
+// purpose and index, and the v1alpha message names it. A redeemer that points
+// to no script purpose fails on its own, and a redeemer whose script context
+// cannot be built fails with that translation error and no execution units;
+// the other redeemers still evaluate and keep their units. That includes the
+// PlutusV1 and PlutusV2 rules SubmitTx applies to the whole transaction: a
+// PlutusV1 context cannot carry an inline datum on any input, reference input
+// or output, and neither language can carry a treasury donation, the current
+// treasury value, votes, proposals or Conway-only certificates. When any redeemer
+// fails the report still carries a fee and total execution units, as
+// cardano-node's does: the total sums the succeeded redeemers, and the fee is
+// the minimum fee of the transaction with each succeeded redeemer's evaluated
+// units written into it and each failed redeemer keeping the units it was
+// submitted with. A failure no redeemer caused, such as an unresolvable input,
+// is one error with no purpose, fee or execution units.
+//
 // # Field masks
 //
 // A request's field_mask prunes the response with standard FieldMask
@@ -66,15 +93,51 @@
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
 // are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
-// lone match becomes the query's address and asset fields. A predicate with
-// not, all_of or any_of scans the outputs of the addresses it can match, or
+// lone match becomes the query's address and asset fields. In any
+// AssetPattern an empty policy id matches every policy and an empty asset
+// name every name, so an empty pattern matches any native asset; it never
+// matches an output or transaction that holds, moves or mints no native
+// asset. On a node with an IndexerDB such a pattern still bounds the read: a
+// name alone reads the holdings of the assets with that name under any
+// policy, and an empty pattern the holdings of every native asset, never
+// every live output. A core node's live UTxO set has no asset index and checks
+// each output it reads. A predicate with
+// not, all_of or any_of reads the outputs of the addresses it can match, held
+// to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
-// whole predicate on each one with the TxPredicate rules below.
+// whole predicate on each one with the TxPredicate rules below. An all_of
+// child bounds the whole predicate. An any_of is bounded by address only when
+// every branch that can match is bounded by address, and by asset only when
+// every such branch is bounded by asset, so an any_of mixing an address-only
+// branch with an asset-only branch reads every live output. A not bounds
+// nothing; an asset pattern bounds by asset whether or not it names a policy.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,
 // produces, …). That path is stricter: evalTxPredicateOutcome returns
 // predNoMatch for a nil converted TxPredicate node.
+//
+// Input-side patterns (consumes, and the inputs has_address and moves_asset
+// read) resolve each input whether or not it has been spent: from outputs of
+// the same block (WatchTx), then outputs of mempool transactions, then the
+// ledger, which rebuilds a spent output from its producing transaction, then
+// the IndexerDB, which keeps spent outputs. So WatchTx replay and chained
+// transactions see their inputs. A ledger bootstrapped from a Mithril
+// snapshot has no producing transaction from before the snapshot, so such an
+// output resolves only on a node with an IndexerDB that has reached it. When
+// WatchTx rebuilds the Undo messages of a rollback from the rolled-back blocks, the
+// outputs of every earlier block in that range also resolve, because the
+// rolled-back ledger no longer holds them. An input none of
+// them resolves, such as one whose producing block body has expired, cannot
+// match: the pattern still matches through another input or output, and is
+// unevaluable only when nothing else matches it.
+//
+// has_address reads every output a transaction touches: its outputs and
+// collateral return, and the outputs its regular, reference and collateral
+// inputs resolve to. moves_asset and consumes read only what the transaction
+// spends, and moves_asset also what it creates: the regular inputs and outputs
+// of a valid transaction, the collateral inputs and collateral return of a
+// phase-2 invalid one. An asset held only by a reference input is not moved.
 //
 // # Authentication
 //

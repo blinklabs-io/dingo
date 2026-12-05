@@ -78,6 +78,15 @@ func ExactUtxoAddressPattern(addr ledger.Address) (UtxoAddressPattern, error) {
 	return UtxoAddressPattern{ExactAddress: addrBytes}, nil
 }
 
+// UtxoAssetPattern names the native assets an output may hold. An empty
+// PolicyID matches every policy and a nil Name every name, so a pattern with
+// neither matches any native asset; a non-nil empty Name matches only the
+// empty asset name.
+type UtxoAssetPattern struct {
+	PolicyID []byte
+	Name     []byte
+}
+
 // RequiresExactAddressFilter reports whether candidate rows must be checked
 // against decoded output CBOR after the coarse SQL credential predicate.
 func RequiresExactAddressFilter(patterns []UtxoAddressPattern) bool {
@@ -487,6 +496,10 @@ type UtxoAddressPage struct {
 // FilterByAsset: when true, AssetPolicyID is required; AssetName nil matches any name under
 // the policy (same semantics as GetUtxosByAssets).
 //
+// AnyAsset: when non-empty, a UTxO matches only if it also holds an asset
+// matching at least one of the patterns. It is ANDed with FilterByAsset and,
+// like it, read from the asset holdings rather than decoded from each output.
+//
 // CreatedFrom / CreatedTo: inclusive bounds on the producing transaction
 // position (slot, block index), the same position the ordering uses. Nil
 // leaves that side open. Both GetUtxosByAddressWithOrdering and
@@ -514,6 +527,7 @@ type UtxoWithOrderingQuery struct {
 	FilterByAsset       bool
 	AssetPolicyID       []byte
 	AssetName           []byte
+	AnyAsset            []UtxoAssetPattern
 	CreatedFrom         *AddressTransactionPosition
 	CreatedTo           *AddressTransactionPosition
 	OutputFilter        func(ledger.TransactionOutput) bool

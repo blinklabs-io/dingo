@@ -16,13 +16,14 @@ package utxoset
 
 import (
 	"bytes"
-	"errors"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,21 +32,37 @@ import (
 // following a set whose commit reports an error.
 func TestApplyUtxoChangesSucceedsWhenPruningFails(t *testing.T) {
 	t.Parallel()
-	set, err := Open(Config{Dir: t.TempDir(), HistorySlots: 10})
+	dir := t.TempDir()
+	// Put an invalid journal floor in a real store. Advancing the tip
+	// does not read the floor, but pruning must decode it before deleting.
+	db, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))
+	require.NoError(t, err)
+	writeErr := db.Update(func(txn *badger.Txn) error {
+		return txn.Set([]byte("mjfloor"), []byte{1})
+	})
+	closeErr := db.Close()
+	require.NoError(t, writeErr)
+	require.NoError(t, closeErr)
+
+	var logs bytes.Buffer
+	cfg := Config{
+		Dir:          dir,
+		HistorySlots: 10,
+		Logger:       slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	set, err := Open(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = set.Close() })
 	set.UpdateAnchor(ocommon.NewPoint(1, bytes.Repeat([]byte{1}, 32)))
-	pruned := 0
-	set.pruneJournal = func(uint64) error {
-		pruned++
-		return errors.New("prune failed")
-	}
-	for slot := uint64(1); slot <= pruneEvery; slot++ {
-		tip := ocommon.NewPoint(slot+10, bytes.Repeat([]byte{1}, 32))
-		require.NoError(t, set.ApplyUtxoChanges(&tip, nil))
-	}
-	require.NotZero(t, pruned, "the prune was never attempted")
-	tip, ok, err := set.Tip()
+	require.NoError(t, applyCommits(set, pruneEvery))
+	require.NoError(t, set.Close())
+	require.Contains(t, logs.String(), "pruning the UTxO rollback journal failed")
+	require.Contains(t, logs.String(), "malformed journal floor")
+
+	reopened, err := Open(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	tip, ok, err := reopened.Tip()
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(pruneEvery+10), tip.Slot)
@@ -73,13 +90,12 @@ func TestPruneWaitsForAnAnchor(t *testing.T) {
 	set, err := Open(Config{Dir: t.TempDir(), HistorySlots: 10})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = set.Close() })
-	pruned := 0
-	set.pruneJournal = func(uint64) error {
-		pruned++
-		return nil
-	}
 	require.NoError(t, applyCommits(set, pruneEvery))
-	require.Zero(t, pruned)
+	reachable, err := set.JournalReaches(
+		ocommon.NewPoint(11, bytes.Repeat([]byte{1}, 32)),
+	)
+	require.NoError(t, err)
+	require.True(t, reachable, "the first commit must still be reachable")
 }
 
 // TestCommitPathNeedsNoLedgerLock stands a write lock in for the ledger's
@@ -93,30 +109,28 @@ func TestCommitPathNeedsNoLedgerLock(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = set.Close() })
 	set.UpdateAnchor(ocommon.NewPoint(15, bytes.Repeat([]byte{1}, 32)))
-	pruned := make(chan struct{}, 1)
-	set.pruneJournal = func(uint64) error {
-		select {
-		case pruned <- struct{}{}:
-		default:
-		}
-		return nil
-	}
 	var ledgerMu sync.RWMutex
-	ledgerMu.Lock()
 	updaterDone := make(chan struct{})
-	go func() {
-		defer close(updaterDone)
-		ledgerMu.RLock()
-		defer ledgerMu.RUnlock()
-		set.UpdateAnchor(ocommon.NewPoint(20, bytes.Repeat([]byte{1}, 32)))
+	func() {
+		ledgerMu.Lock()
+		defer ledgerMu.Unlock()
+		go func() {
+			defer close(updaterDone)
+			ledgerMu.RLock()
+			defer ledgerMu.RUnlock()
+			set.UpdateAnchor(ocommon.NewPoint(20, bytes.Repeat([]byte{1}, 32)))
+		}()
+		committed := make(chan error, 1)
+		go func() { committed <- applyCommits(set, pruneEvery) }()
+		require.NoError(t, testutil.RequireReceive(
+			t, committed, 20*time.Second, "commits blocked",
+		))
+		reachable, err := set.JournalReaches(
+			ocommon.NewPoint(11, bytes.Repeat([]byte{1}, 32)),
+		)
+		require.NoError(t, err)
+		require.False(t, reachable, "the prune must run while the updater waits")
 	}()
-	committed := make(chan error, 1)
-	go func() { committed <- applyCommits(set, pruneEvery) }()
-	require.NoError(t, testutil.RequireReceive(
-		t, committed, 20*time.Second, "commits blocked",
-	))
-	testutil.RequireReceive(t, pruned, time.Second, "no prune ran")
-	ledgerMu.Unlock()
 	testutil.RequireReceive(t, updaterDone, 5*time.Second, "updater stuck")
 }
 
