@@ -31,9 +31,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/nodeparity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"gopkg.in/yaml.v3"
 )
 
 // ExperimentNode declares eligibility independently of the collector clients.
@@ -599,6 +601,7 @@ func (p NetworkExperiment) Validate() error {
 				if err := validateIOPlutusWorkload(
 					*p.IOProfile,
 					*p.Generator,
+					p.Nodes,
 				); err != nil {
 					return err
 				}
@@ -856,9 +859,11 @@ func validateGeneratorPrelaunch(p NetworkExperiment) error {
 		return nil
 	}
 	prelaunch := p.GeneratorPrelaunch
+	hasManagedWorkload := p.Generator != nil &&
+		(p.Generator.ValueWorkload != nil) !=
+			(p.Generator.PlutusWorkload != nil)
 	if prelaunch.SystemStart.IsZero() || p.Workload != "reference" ||
-		p.Generator == nil || p.Generator.ValueWorkload == nil ||
-		p.Generator.PlutusWorkload != nil || len(p.Plutus) != 0 ||
+		!hasManagedWorkload || len(p.Plutus) != 0 ||
 		p.IOProfile == nil || p.Termination == nil ||
 		p.Termination.SlotSynced == nil ||
 		p.Termination.BlockSynced != nil ||
@@ -868,7 +873,7 @@ func validateGeneratorPrelaunch(p NetworkExperiment) error {
 		*p.IOProfile.Lifecycle.ShutdownTimeNS !=
 			p.IOProfile.Lifecycle.GeneratorDurationNS {
 		return errors.New(
-			"generator prelaunch requires an equal-duration IO value workload with slot termination and a positive future offset",
+			"generator prelaunch requires an equal-duration managed IO workload with slot termination and a positive future offset",
 		)
 	}
 	if p.GeneratedGenesisBaseline == nil {
@@ -899,6 +904,7 @@ func validateIOProfileProcessSettings(
 func validateIOPlutusWorkload(
 	profile experiment.IOProfileResolution,
 	generator experiment.GeneratorPlan,
+	nodes []ExperimentNode,
 ) error {
 	evidence := generator.PlutusWorkload
 	if evidence == nil {
@@ -917,24 +923,174 @@ func validateIOPlutusWorkload(
 			profile.Plutus.InputsPerTx,
 		)
 	}
-	if err := profile.Plutus.ValidateBudget(evidence.Budget); err != nil {
+	if evidence.Workload.Type != profile.Plutus.Type ||
+		evidence.Workload.Script != profile.Plutus.Script ||
+		!bytes.Equal(evidence.Workload.Redeemer, profile.Plutus.Redeemer) ||
+		evidence.Workload.TransactionsPerSecond !=
+			profile.Plutus.TransactionsPerSecond ||
+		evidence.Workload.TransactionCount != profile.Plutus.TransactionCount ||
+		evidence.Workload.InputsPerTx != profile.Plutus.InputsPerTx ||
+		evidence.Workload.OutputsPerTx != profile.Plutus.OutputsPerTx ||
+		evidence.Workload.FeeLovelace != profile.Plutus.FeeLovelace {
+		return errors.New(
+			"generator Plutus workload differs from its resolved IO profile",
+		)
+	}
+	protocol, err := experiment.ResolveIOProfilePlutusProtocol(profile)
+	if err != nil {
 		return err
 	}
-	if len(generator.Process.Arguments) < 2 {
+	if !evidence.Budget.Equal(protocol.Expectation) {
 		return errors.New(
-			"IO Plutus workload lacks its generator script argument",
+			"IO Plutus budget differs from its resolved protocol parameters",
+		)
+	}
+	genesisInputs := map[string]string{
+		evidence.ShelleyGenesisPath: evidence.ShelleyGenesisSHA256,
+		evidence.AlonzoGenesisPath:  evidence.AlonzoGenesisSHA256,
+	}
+	for path, digest := range genesisInputs {
+		if generator.Process.InputFiles[path] != digest {
+			return errors.New(
+				"IO Plutus generated genesis is not bound to the generator process",
+			)
+		}
+		got, hashErr := experiment.FileSHA256(path)
+		if hashErr != nil {
+			return hashErr
+		}
+		if got != digest {
+			return errors.New("IO Plutus generated genesis checksum mismatch")
+		}
+	}
+	if err := experiment.ValidatePlutusProtocolGenesis(
+		evidence.ShelleyGenesisPath,
+		evidence.AlonzoGenesisPath,
+		protocol,
+	); err != nil {
+		return err
+	}
+	if len(nodes) == 0 {
+		return errors.New("IO Plutus workload lacks a generated node process")
+	}
+	for _, node := range nodes {
+		for path, digest := range genesisInputs {
+			if node.Process.InputFiles[path] != digest {
+				return fmt.Errorf(
+					"IO Plutus generated genesis is not bound to node %s",
+					node.Process.Name,
+				)
+			}
+		}
+		configPath, configErr := plutusNodeCardanoConfig(node)
+		if configErr != nil {
+			return configErr
+		}
+		configDigest, ok := node.Process.InputFiles[configPath]
+		if !ok {
+			return fmt.Errorf(
+				"IO Plutus node %s lacks its cardano configuration input",
+				node.Process.Name,
+			)
+		}
+		got, hashErr := experiment.FileSHA256(configPath)
+		if hashErr != nil {
+			return hashErr
+		}
+		if got != configDigest {
+			return fmt.Errorf(
+				"IO Plutus node %s cardano configuration checksum mismatch",
+				node.Process.Name,
+			)
+		}
+		config, configErr := cardano.NewCardanoNodeConfigFromFile(configPath)
+		if configErr != nil {
+			return configErr
+		}
+		resolve := func(path string) string {
+			if filepath.IsAbs(path) {
+				return filepath.Clean(path)
+			}
+			return filepath.Join(filepath.Dir(configPath), path)
+		}
+		if resolve(config.ShelleyGenesisFile) !=
+			filepath.Clean(evidence.ShelleyGenesisPath) ||
+			resolve(config.AlonzoGenesisFile) !=
+				filepath.Clean(evidence.AlonzoGenesisPath) {
+			return fmt.Errorf(
+				"IO Plutus node %s consumes different genesis files",
+				node.Process.Name,
+			)
+		}
+	}
+	if len(generator.Process.Arguments) < 2 ||
+		generator.Process.Arguments[0] != "json_highlevel" {
+		return errors.New(
+			"IO Plutus workload lacks its high-level generator script argument",
 		)
 	}
 	path := generator.Process.Arguments[1]
 	input := profile.Inputs["generator"]
-	if input.Disposition != "artifact" || input.Path != path ||
-		input.SHA256 != evidence.GeneratorScriptSHA256 ||
+	if input.Disposition != "artifact" ||
+		input.Path != evidence.SourceGeneratorPath ||
+		input.SHA256 != evidence.SourceGeneratorSHA256 ||
+		generator.Process.InputFiles[input.Path] !=
+			evidence.SourceGeneratorSHA256 || path == input.Path ||
 		generator.Process.InputFiles[path] != evidence.GeneratorScriptSHA256 {
 		return errors.New(
 			"IO Plutus workload is not bound to the resolved generator artifact",
 		)
 	}
+	redeemerBound := false
+	for _, input := range profile.Inputs {
+		if input.Disposition == "artifact" &&
+			input.Path == evidence.RedeemerPath &&
+			generator.Process.InputFiles[input.Path] == input.SHA256 {
+			redeemerBound = true
+			break
+		}
+	}
+	if !redeemerBound {
+		return errors.New(
+			"IO Plutus redeemer is not bound to a resolved checksummed input",
+		)
+	}
 	return nil
+}
+
+func plutusNodeCardanoConfig(node ExperimentNode) (string, error) {
+	configPath := ""
+	for i := 0; i+1 < len(node.Process.Arguments); i++ {
+		if node.Process.Arguments[i] == "--config" {
+			configPath = node.Process.Arguments[i+1]
+			break
+		}
+	}
+	if configPath == "" {
+		return "", fmt.Errorf(
+			"IO Plutus node %s lacks a configuration argument",
+			node.Process.Name,
+		)
+	}
+	if !node.Endpoint.IsDingo {
+		return configPath, nil
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return "", err
+	}
+	var config struct {
+		CardanoConfig string `yaml:"cardanoConfig"`
+	}
+	if err = yaml.Unmarshal(raw, &config); err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(config.CardanoConfig) {
+		return "", errors.New(
+			"IO Plutus Dingo cardano configuration is not absolute",
+		)
+	}
+	return config.CardanoConfig, nil
 }
 
 func (p NetworkExperiment) referenceTracerPortLeaseForRun() (

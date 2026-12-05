@@ -39,11 +39,11 @@ func TestLiveGenesisCoefficientPreservesOriginalAndOnlyChangesDeclaredField(
 		"devnet/shelley-genesis.json",
 	)
 	require.NoError(t, err)
-	unchanged, err := liveShelleyGenesisSpecification(nil, nil)
+	unchanged, err := liveShelleyGenesisSpecification(nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, original, unchanged)
 	coefficient := 0.8
-	changed, err := liveShelleyGenesisSpecification(&coefficient, nil)
+	changed, err := liveShelleyGenesisSpecification(&coefficient, nil, nil)
 	require.NoError(t, err)
 	var before, after map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(original, &before))
@@ -69,18 +69,18 @@ func TestLiveGenesisCoefficientPreservesOriginalAndOnlyChangesDeclaredField(
 func TestLiveGenesisCoefficientRejectsInvalidElectionProbability(t *testing.T) {
 	t.Parallel()
 	for _, value := range []float64{0, -0.2, 1.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
-		_, err := liveShelleyGenesisSpecification(&value, nil)
+		_, err := liveShelleyGenesisSpecification(&value, nil, nil)
 		require.Error(t, err)
 	}
 	coefficient := 1.0
-	_, err := liveShelleyGenesisSpecification(&coefficient, nil)
+	_, err := liveShelleyGenesisSpecification(&coefficient, nil, nil)
 	require.NoError(t, err)
 }
 
 func TestLiveGenesisCoefficientUsesTheNodeEpochSafetyValidation(t *testing.T) {
 	t.Parallel()
 	for _, coefficient := range []float64{0.2, 0.8} {
-		raw, err := liveShelleyGenesisSpecification(&coefficient, nil)
+		raw, err := liveShelleyGenesisSpecification(&coefficient, nil, nil)
 		require.NoError(t, err)
 		directory := t.TempDir()
 		genesis := filepath.Join(directory, "shelley.json")
@@ -101,6 +101,33 @@ func TestLiveGenesisCoefficientUsesTheNodeEpochSafetyValidation(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
+}
+
+func TestLiveShelleyGenesisAppliesPlutusProtocolVersion(t *testing.T) {
+	t.Parallel()
+	coefficient := 0.05
+	raw, err := liveShelleyGenesisSpecification(
+		&coefficient,
+		nil,
+		&experiment.PlutusProtocolConfiguration{
+			Expectation: experiment.PlutusBudgetExpectation{
+				ProtocolVersionMajor: 10,
+				ProtocolVersionMinor: 2,
+			},
+		},
+	)
+	require.NoError(t, err)
+	var genesis struct {
+		ProtocolParams struct {
+			ProtocolVersion struct {
+				Major uint64 `json:"major"`
+				Minor uint64 `json:"minor"`
+			} `json:"protocolVersion"`
+		} `json:"protocolParams"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &genesis))
+	require.EqualValues(t, 10, genesis.ProtocolParams.ProtocolVersion.Major)
+	require.EqualValues(t, 2, genesis.ProtocolParams.ProtocolVersion.Minor)
 }
 
 func liveIOProfileGenerator() experiment.IOProfileGenerator {
@@ -234,6 +261,7 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	raw, err := liveShelleyGenesisSpecification(
 		plan.ActiveSlotsCoefficient,
 		profile,
+		nil,
 	)
 	require.NoError(t, err)
 	var fields map[string]json.RawMessage
@@ -591,10 +619,30 @@ func TestLiveIOProfileRejectsUnsupportedValueGeneratorWorkloads(t *testing.T) {
 		}
 	}
 
+	for _, plutusType := range []string{
+		"LimitSaturationLoop",
+		"LimitTxPerBlock_8",
+		"LimitTxPerBlock_4",
+	} {
+		profile := base()
+		profile.Generator.InputsPerTx = 1
+		profile.Plutus = &experiment.IOProfilePlutus{
+			Type: plutusType, Script: "Loop",
+			Redeemer:              json.RawMessage(`{"int":1000000}`),
+			TransactionsPerSecond: profile.Generator.TransactionsPerSecond,
+			TransactionCount:      profile.Generator.TransactionCount,
+			InputsPerTx:           profile.Generator.InputsPerTx,
+			OutputsPerTx:          profile.Generator.OutputsPerTx,
+			FeeLovelace:           profile.Generator.FeeLovelace,
+		}
+		_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+		require.NoError(t, err)
+	}
+
 	profile := base()
-	profile.Plutus = &experiment.IOProfilePlutus{Type: "LimitSaturationLoop"}
+	profile.Plutus = &experiment.IOProfilePlutus{Type: "BenchCustomCall"}
 	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
-	require.ErrorContains(t, err, "Plutus profile is unsupported")
+	require.ErrorContains(t, err, "unsupported high-level generator shape")
 
 	profile = base()
 	profile.Generator.TransactionsPerSecond = "1/3"
@@ -606,6 +654,38 @@ func TestLiveIOProfileRejectsUnsupportedValueGeneratorWorkloads(t *testing.T) {
 	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
 	require.ErrorContains(t, err, "workload cannot be executed")
 
+}
+
+func TestLivePlutusRedeemerUsesResolvedChecksummedInput(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	redeemerPath := filepath.Join(directory, "redeemer.json")
+	require.NoError(t, os.WriteFile(
+		redeemerPath,
+		[]byte(`{"constructor":0,"fields":[{"int":1000000}]}`),
+		0o600,
+	))
+	profile := &experiment.IOProfileResolution{
+		Plutus: &experiment.IOProfilePlutus{Redeemer: json.RawMessage(
+			`{"constructor":0,"fields":[{"int":1000000}]}`,
+		)},
+		Inputs: map[string]experiment.IOProfileInput{
+			"generator": {
+				Disposition: "artifact",
+				Path:        filepath.Join(directory, "generator.json"),
+			},
+			"plutus-redeemer": {
+				Disposition: "artifact", Path: redeemerPath,
+			},
+		},
+	}
+	got, err := livePlutusRedeemerInput(profile)
+	require.NoError(t, err)
+	require.Equal(t, redeemerPath, got)
+
+	require.NoError(t, os.WriteFile(redeemerPath, []byte(`{"int":1}`), 0o600))
+	_, err = livePlutusRedeemerInput(profile)
+	require.ErrorContains(t, err, "differs from the resolved profile")
 }
 
 func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {

@@ -216,6 +216,12 @@ func TestGeneratorPrelaunchRejectsUnsupportedContracts(t *testing.T) {
 		},
 	}
 	require.NoError(t, validateGeneratorPrelaunch(base))
+	plutus := base
+	plutusGenerator := *base.Generator
+	plutusGenerator.ValueWorkload = nil
+	plutusGenerator.PlutusWorkload = &experiment.PlutusWorkloadEvidence{}
+	plutus.Generator = &plutusGenerator
+	require.NoError(t, validateGeneratorPrelaunch(plutus))
 	require.NoError(t, validateGeneratorPrelaunch(NetworkExperiment{}))
 	for name, change := range map[string]func(*NetworkExperiment){
 		"zero system start": func(p *NetworkExperiment) {
@@ -441,94 +447,239 @@ func TestIOGeneratorDestinationsCoverEveryMeasuredProducer(t *testing.T) {
 
 func TestIOPlutusWorkloadBindsResolvedGeneratorArtifact(t *testing.T) {
 	t.Parallel()
-	const digest = "generator-digest"
-	messageStrategy := "maxing out loops for tx budget was indicated"
+	directory := t.TempDir()
+	writeInput := func(name string, raw []byte) experiment.IOProfileInput {
+		t.Helper()
+		path := filepath.Join(directory, name)
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		digest := sha256.Sum256(raw)
+		return experiment.IOProfileInput{
+			Disposition: "artifact",
+			Path:        path,
+			SHA256:      fmt.Sprintf("%x", digest),
+		}
+	}
+	costModel := make([]int64, 166)
+	for i := range costModel {
+		costModel[i] = int64(i + 1)
+	}
+	resolvedRaw, err := json.Marshal(map[string]any{
+		"name": "plutuscall-loop",
+		"genesis": map[string]any{
+			"shelley": map[string]any{"protocolParams": map[string]any{
+				"protocolVersion": map[string]uint64{"major": 10, "minor": 0},
+			}},
+			"alonzo": map[string]any{
+				"maxBlockExUnits": map[string]uint64{
+					"exUnitsMem":   62_000_000,
+					"exUnitsSteps": 20_000_000_000,
+				},
+				"maxTxExUnits": map[string]uint64{
+					"exUnitsMem":   14_000_000,
+					"exUnitsSteps": 10_000_000_000,
+				},
+				"costModels": map[string]any{"PlutusV1": costModel},
+			},
+		},
+		"generator": map[string]any{
+			"tps": 0.4, "tx_count": 900, "inputs_per_tx": 1, "outputs_per_tx": 1,
+			"tx_fee": 1_415_000, "add_tx_size": 100,
+			"plutus": map[string]any{
+				"type":     "LimitSaturationLoop",
+				"script":   "Loop",
+				"redeemer": map[string]int{"int": 1_000_000},
+			},
+		},
+	})
+	require.NoError(t, err)
+	resolvedInput := writeInput("resolved-profile.json", resolvedRaw)
+	protocolRaw, err := json.Marshal(map[string]any{
+		"protocolVersion": map[string]uint64{"major": 10, "minor": 0},
+		"costModels":      map[string]any{"PlutusV1": costModel},
+		"maxBlockExecutionUnits": map[string]uint64{
+			"memory": 62_000_000,
+			"steps":  20_000_000_000,
+		},
+		"maxTxExecutionUnits": map[string]uint64{
+			"memory": 14_000_000,
+			"steps":  10_000_000_000,
+		},
+	})
+	require.NoError(t, err)
+	protocolInput := writeInput("protocol-parameters.json", protocolRaw)
+	generatorInput := writeInput("run-script.json", []byte(`{}`))
+	redeemerInput := writeInput(
+		"plutus-redeemer.json",
+		[]byte(`{"int":1000000}`),
+	)
+	derivedInput := writeInput("generator-live.json", []byte(`{}`))
 	profile := experiment.IOProfileResolution{
 		SourceRevision: experiment.IOProfileSourceRevision,
 		Name:           "plutuscall-loop",
 		Plutus: &experiment.IOProfilePlutus{
-			Type:        "LimitSaturationLoop",
-			Script:      "Loop",
-			Redeemer:    json.RawMessage(`{"int":1000000}`),
-			InputsPerTx: 1,
+			Type:                  "LimitSaturationLoop",
+			Script:                "Loop",
+			Redeemer:              json.RawMessage(`{"int":1000000}`),
+			TransactionsPerSecond: "2/5",
+			TransactionCount:      900,
+			InputsPerTx:           1,
+			OutputsPerTx:          1,
+			FeeLovelace:           1_415_000,
 		},
 		Inputs: map[string]experiment.IOProfileInput{
-			"generator": {
-				Disposition: "artifact", Path: "/trial/generator.json",
-				SHA256: digest,
-			},
+			"resolved-profile":    resolvedInput,
+			"protocol-parameters": protocolInput,
+			"generator":           generatorInput,
+			"plutus-redeemer":     redeemerInput,
 		},
 	}
+	budget, err := experiment.ResolveIOProfilePlutusBudget(profile)
+	require.NoError(t, err)
+	protocol, err := experiment.ResolveIOProfilePlutusProtocol(profile)
+	require.NoError(t, err)
+	shelleyPath := filepath.Join(directory, "shelley-genesis.json")
+	shelleyRaw, err := os.ReadFile(filepath.Join(
+		"..", "..", "..", "config", "cardano", "devnet", "shelley-genesis.json",
+	))
+	require.NoError(t, err)
+	var shelleyDocument map[string]any
+	require.NoError(t, json.Unmarshal(shelleyRaw, &shelleyDocument))
+	shelleyDocument["protocolParams"].(map[string]any)["protocolVersion"] =
+		map[string]uint64{"major": 10, "minor": 0}
+	shelleyRaw, err = json.Marshal(shelleyDocument)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(shelleyPath, shelleyRaw, 0o600))
+	alonzoPath := filepath.Join(directory, "alonzo-genesis.json")
+	alonzoRaw, err := json.Marshal(map[string]any{
+		"lovelacePerUTxOWord": 34482, "maxValueSize": 5000,
+		"collateralPercentage": 150, "maxCollateralInputs": 3,
+		"executionPrices": map[string]any{
+			"priceSteps": map[string]uint64{
+				"numerator":   721,
+				"denominator": 10_000_000,
+			},
+			"priceMemory": map[string]uint64{
+				"numerator":   577,
+				"denominator": 10_000,
+			},
+		},
+		"maxTxExUnits": map[string]uint64{
+			"exUnitsMem":   10_000_000,
+			"exUnitsSteps": 10_000_000_000,
+		},
+		"maxBlockExUnits": map[string]uint64{
+			"exUnitsMem":   50_000_000,
+			"exUnitsSteps": 40_000_000_000,
+		},
+		"costModels": map[string]any{"PlutusV1": make([]int64, 166)},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(alonzoPath, alonzoRaw, 0o600))
+	require.NoError(t, experiment.ApplyPlutusProtocolGenesis(
+		shelleyPath, alonzoPath, protocol,
+	))
+	shelleyDigest, err := experiment.FileSHA256(shelleyPath)
+	require.NoError(t, err)
+	alonzoDigest, err := experiment.FileSHA256(alonzoPath)
+	require.NoError(t, err)
+	configPath := filepath.Join(directory, "reference-config.json")
+	configRaw, err := json.Marshal(map[string]any{
+		"Protocol": "Cardano", "ShelleyGenesisFile": filepath.Base(shelleyPath),
+		"AlonzoGenesisFile": filepath.Base(alonzoPath),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(configPath, configRaw, 0o600))
+	configDigest, err := experiment.FileSHA256(configPath)
+	require.NoError(t, err)
+	dingoYAMLPath := filepath.Join(directory, "dingo.yaml")
+	dingoYAML := []byte("cardanoConfig: " + configPath + "\n")
+	require.NoError(t, os.WriteFile(dingoYAMLPath, dingoYAML, 0o600))
+	dingoYAMLDigest, err := experiment.FileSHA256(dingoYAMLPath)
+	require.NoError(t, err)
+	processInputs := map[string]string{
+		generatorInput.Path: generatorInput.SHA256,
+		derivedInput.Path:   derivedInput.SHA256,
+		redeemerInput.Path:  redeemerInput.SHA256,
+		shelleyPath:         shelleyDigest,
+		alonzoPath:          alonzoDigest,
+		configPath:          configDigest,
+		dingoYAMLPath:       dingoYAMLDigest,
+	}
+	nodeInputs := make(map[string]string, len(processInputs))
+	for path, digest := range processInputs {
+		nodeInputs[path] = digest
+	}
+	nodes := []ExperimentNode{{
+		Process: experiment.ProcessSpec{
+			Name: "reference", Arguments: []string{"run", "--config", configPath},
+			InputFiles: nodeInputs,
+		},
+		Endpoint: NodeEndpoint{Name: "reference", IsReference: true},
+	}, {
+		Process: experiment.ProcessSpec{
+			Name: "dingo", Arguments: []string{"--config", dingoYAMLPath},
+			InputFiles: nodeInputs,
+		},
+		Endpoint: NodeEndpoint{Name: "dingo", IsDingo: true},
+	}}
 	generator := experiment.GeneratorPlan{
 		Process: experiment.ProcessSpec{
-			Arguments:  []string{"json", "/trial/generator.json"},
-			InputFiles: map[string]string{"/trial/generator.json": digest},
+			Arguments:  []string{"json_highlevel", derivedInput.Path},
+			InputFiles: processInputs,
 		},
 		PlutusWorkload: &experiment.PlutusWorkloadEvidence{
 			SourceRevision:        experiment.IOProfileSourceRevision,
 			ProfileName:           "plutuscall-loop",
-			GeneratorScriptSHA256: digest,
-			Budget: experiment.PlutusBudgetSummary{
-				BudgetPerBlock: experiment.PlutusExecutionUnits{
-					Memory: 62,
-					Steps:  200,
-				},
-				BudgetPerTx: experiment.PlutusExecutionUnits{
-					Memory: 14,
-					Steps:  100,
-				},
-				BudgetPerTxInput: experiment.PlutusExecutionUnits{
-					Memory: 14,
-					Steps:  100,
-				},
-				BudgetStrategy: json.RawMessage(
-					`{"tag":"TargetTxExpenditure"}`,
-				),
-				BudgetTarget: experiment.PlutusExecutionUnits{
-					Memory: 14,
-					Steps:  100,
-				},
-				ScriptID:       "fallback: Loop.plutus",
-				ScriptArgDatum: json.RawMessage(`{"int":0}`),
-				ScriptArgRedeemer: json.RawMessage(
-					`{"int":1003777}`,
-				),
-				LoopCounter:     3777,
-				MessageID:       "txbudget",
-				MessageStrategy: &messageStrategy,
-			},
+			SourceGeneratorPath:   generatorInput.Path,
+			SourceGeneratorSHA256: generatorInput.SHA256,
+			GeneratorScriptSHA256: derivedInput.SHA256,
+			Workload:              *profile.Plutus,
+			RedeemerPath:          redeemerInput.Path,
+			ShelleyGenesisPath:    shelleyPath,
+			ShelleyGenesisSHA256:  shelleyDigest,
+			AlonzoGenesisPath:     alonzoPath,
+			AlonzoGenesisSHA256:   alonzoDigest,
+			Budget:                budget,
 		},
 	}
-	require.NoError(t, validateIOPlutusWorkload(profile, generator))
+	require.NoError(t, validateIOPlutusWorkload(profile, generator, nodes))
 
-	generator.PlutusWorkload.Budget.ScriptID = "fallback: EcdsaSecp256k1Loop.plutus"
+	delete(nodes[0].Process.InputFiles, alonzoPath)
 	require.ErrorContains(
 		t,
-		validateIOPlutusWorkload(profile, generator),
-		"budget script differs",
+		validateIOPlutusWorkload(profile, generator, nodes),
+		"not bound to node reference",
 	)
-	generator.PlutusWorkload.Budget.ScriptID = "fallback: Loop.plutus"
+	nodes[0].Process.InputFiles[alonzoPath] = alonzoDigest
+
+	generator.PlutusWorkload.Budget.BudgetPerBlock.Memory++
+	require.ErrorContains(
+		t,
+		validateIOPlutusWorkload(profile, generator, nodes),
+		"budget differs",
+	)
+	generator.PlutusWorkload.Budget = budget
 
 	generator.PlutusWorkload.ProfileName = "plutuscall-secp-ecdsa"
 	require.ErrorContains(
 		t,
-		validateIOPlutusWorkload(profile, generator),
+		validateIOPlutusWorkload(profile, generator, nodes),
 		"differs from its resolved IO profile",
 	)
 	generator.PlutusWorkload.ProfileName = profile.Name
 	profile.Plutus.InputsPerTx = 2
 	require.ErrorContains(
 		t,
-		validateIOPlutusWorkload(profile, generator),
+		validateIOPlutusWorkload(profile, generator, nodes),
 		"requires one script input per transaction",
 	)
 	profile.Plutus.InputsPerTx = 1
 	profile.Inputs["generator"] = experiment.IOProfileInput{
-		Disposition: "artifact", Path: "/trial/other.json", SHA256: digest,
+		Disposition: "artifact", Path: "/trial/other.json", SHA256: generatorInput.SHA256,
 	}
 	require.ErrorContains(
 		t,
-		validateIOPlutusWorkload(profile, generator),
+		validateIOPlutusWorkload(profile, generator, nodes),
 		"not bound to the resolved generator artifact",
 	)
 }

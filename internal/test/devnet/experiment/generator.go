@@ -36,6 +36,55 @@ type PlutusExecutionUnits struct {
 	Steps  uint64 `json:"steps"`
 }
 
+// PlutusBudgetExpectation is the profile-bound calibration envelope derived
+// before launch from the exact resolved profile and protocol parameters.
+type PlutusBudgetExpectation struct {
+	ProtocolParametersSHA256 string               `json:"protocol_parameters_sha256"`
+	ProtocolVersionMajor     uint64               `json:"protocol_version_major"`
+	ProtocolVersionMinor     uint64               `json:"protocol_version_minor"`
+	CostModelLanguage        string               `json:"cost_model_language"`
+	CostModelSHA256          string               `json:"cost_model_sha256"`
+	BudgetPerBlock           PlutusExecutionUnits `json:"budget_per_block"`
+	BudgetPerTx              PlutusExecutionUnits `json:"budget_per_tx"`
+	BudgetPerTxInput         PlutusExecutionUnits `json:"budget_per_tx_input"`
+	BudgetTarget             PlutusExecutionUnits `json:"budget_target"`
+	BudgetStrategy           json.RawMessage      `json:"budget_strategy"`
+}
+
+func (e PlutusBudgetExpectation) validate() error {
+	if len(e.ProtocolParametersSHA256) != 64 ||
+		e.ProtocolVersionMajor == 0 ||
+		!slices.Contains(
+			[]string{"PlutusV1", "PlutusV2", "PlutusV3"},
+			e.CostModelLanguage,
+		) || len(e.CostModelSHA256) != 64 ||
+		e.BudgetPerBlock.Memory == 0 || e.BudgetPerBlock.Steps == 0 ||
+		e.BudgetPerTx.Memory == 0 || e.BudgetPerTx.Steps == 0 ||
+		e.BudgetPerTxInput != e.BudgetPerTx ||
+		e.BudgetTarget.Memory == 0 || e.BudgetTarget.Steps == 0 {
+		return errors.New("plutus budget expectation is incomplete")
+	}
+	strategy, err := normalizeJSON(e.BudgetStrategy)
+	if err != nil || !bytes.Equal(strategy, e.BudgetStrategy) {
+		return errors.New("plutus budget expectation strategy is invalid")
+	}
+	return nil
+}
+
+// Equal reports exact equality between independently derived expectations.
+func (e PlutusBudgetExpectation) Equal(other PlutusBudgetExpectation) bool {
+	return e.ProtocolParametersSHA256 == other.ProtocolParametersSHA256 &&
+		e.ProtocolVersionMajor == other.ProtocolVersionMajor &&
+		e.ProtocolVersionMinor == other.ProtocolVersionMinor &&
+		e.CostModelLanguage == other.CostModelLanguage &&
+		e.CostModelSHA256 == other.CostModelSHA256 &&
+		e.BudgetPerBlock == other.BudgetPerBlock &&
+		e.BudgetPerTx == other.BudgetPerTx &&
+		e.BudgetPerTxInput == other.BudgetPerTxInput &&
+		e.BudgetTarget == other.BudgetTarget &&
+		bytes.Equal(e.BudgetStrategy, other.BudgetStrategy)
+}
+
 // PlutusBudgetSummary is the reference tx-generator's complete calibrated
 // projection for the selected script, redeemer and protocol parameters.
 type PlutusBudgetSummary struct {
@@ -299,7 +348,23 @@ type GeneratorCapture struct {
 	plutusBudget    *PlutusBudgetSummary
 	sessionThreads  map[string]bool
 	setupComplete   *GeneratorEvent
+	setupMessage    string
+	setupRemaining  uint64
 	err             error
+}
+
+func (c *GeneratorCapture) configureSetup(
+	message string,
+	occurrences uint64,
+) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if message == "" || occurrences == 0 || c.setupMessage != "" {
+		return errors.New("reference generator has an invalid setup boundary")
+	}
+	c.setupMessage = message
+	c.setupRemaining = occurrences
+	return nil
 }
 
 // Observe parses the real machine formatter's at/thread/data envelope. Records
@@ -319,6 +384,10 @@ func (c *GeneratorCapture) Observe(raw []byte) (*GeneratorEvent, error) {
 }
 
 func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
+	if c.setupMessage == "" {
+		c.setupMessage = ValueWorkloadSetupCompleteMessage
+		c.setupRemaining = 1
+	}
 	var row struct {
 		At     time.Time `json:"at"`
 		Thread string    `json:"thread"`
@@ -334,7 +403,7 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 	}
 	kind := row.Data.Kind
 	if kind == "TraceBenchTxSubDebug" {
-		if row.Data.Message != ValueWorkloadSetupCompleteMessage {
+		if row.Data.Message != c.setupMessage {
 			return nil, nil
 		}
 		if row.At.IsZero() || row.Thread == "" {
@@ -342,7 +411,7 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 				"reference generator setup marker lacks source occurrence or thread identity",
 			)
 		}
-		if c.setupComplete != nil {
+		if c.setupComplete != nil || c.setupRemaining == 0 {
 			return nil, errors.New(
 				"reference generator emitted duplicate setup-complete markers",
 			)
@@ -351,6 +420,10 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 			return nil, errors.New(
 				"reference generator emitted its setup-complete marker after benchmark offers",
 			)
+		}
+		c.setupRemaining--
+		if c.setupRemaining != 0 {
+			return nil, nil
 		}
 		e := &GeneratorEvent{At: row.At, Thread: row.Thread, Kind: kind}
 		copy := *e
@@ -570,4 +643,21 @@ func (c *GeneratorCapture) VerifyPlutus(
 		)
 	}
 	return nil
+}
+
+func (c *GeneratorCapture) validatePlutusWorkload(
+	workload IOProfilePlutus,
+	expected PlutusBudgetExpectation,
+) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	if c.plutusBudget == nil {
+		return errors.New(
+			"reference generator omitted its Plutus calibration budget",
+		)
+	}
+	return workload.ValidateExpectedBudget(*c.plutusBudget, expected)
 }

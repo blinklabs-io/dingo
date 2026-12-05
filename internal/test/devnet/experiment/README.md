@@ -301,9 +301,15 @@ live-plan values must agree with the profile.
 Both generated Dingo and reference node configurations use the bound
 `EnableP2P` value and verify that field before their bytes become process
 inputs.
-Profiles that select a Plutus workload are rejected because the live value
-generator does not compile their script, redeemer, collateral and execution
-budget path.
+Profiles that select one of the pinned loop-calibration shapes execute their
+exact checksummed Workbench `json_highlevel` semantics and redeemer input. The
+checked source retains Workbench's relative paths and ports; the preparer
+renders a separate checksummed live config with the trial's absolute socket,
+node configuration, signing key, redeemer and ordered producer endpoints. The
+profile records the redeemer as `plutus-redeemer`. Script, rate, count,
+input/output counts, fee, minimum UTxO, padding and cooldown remain unchanged.
+Unsupported calibration shapes, endpoint submission, custom execution limits
+and divergent source or derived artifacts fail closed.
 The live value generator reproduces Workbench's complete producer destination
 list. The pinned generator shares one rate throttle and transaction stream
 across those destinations, so the resolved TPS and transaction count remain
@@ -428,14 +434,25 @@ before the measurement window. Early failure still invalidates the recording.
 
 A reference generator may additionally declare `plutus_workload`. Its pinned
 source revision and profile name must match the resolved `io_profile`, and its
-script must be the profile's exact checksummed generator artifact. The runner
-requires the real generator's complete `TraceBenchPlutusBudgetSummary` to match
-the declared calibration, including script and redeemer, block/transaction
-execution budgets, fitted per-input use, limiting factors, projected block
-population, transaction size and fee. The budget remainders must reconcile
-exactly. That source does not identify collateral inputs or refill events, so it
-does not certify those populations; they require separate signed-transaction
-evidence.
+source config, derived live config and redeemer must be exact checksummed
+inputs. Before launch, the runner derives the required budget strategy and
+block, transaction and per-input targets from the resolved profile and its
+checksummed protocol parameters. The runtime then
+requires the real generator's complete `TraceBenchPlutusBudgetSummary` and
+validates its script, calibrated redeemer, fitting strategy,
+block/transaction execution budgets, fitted per-input use, limiting factors,
+projected block population, transaction size and fee against the resolved
+profile and mandatory prelaunch budget.
+Preparation also applies that checked contract to the generated network:
+Shelley carries the exact protocol version, and Alonzo carries the exact block
+and transaction execution ceilings plus the profile's complete relevant
+Plutus cost model. The plan checksums both generated genesis files into every
+node and generator process, then reopens them before launch and compares the
+protocol version and deterministic cost-model identity with the independently
+resolved profile.
+The budget remainders must reconcile exactly. That source does not identify
+collateral inputs or refill events, so it does not certify those populations;
+they require separate signed-transaction evidence.
 
 Every eligible node has `expected_outcomes`: exact `confirmed`,
 `confirmed_valid`, `rejected` and `outstanding` distinct transaction counts.
@@ -841,7 +858,7 @@ duration remains the benchmark offer duration. Profiles without a selected-chain
 target retain their exact fixed measurement window. Selected-chain termination
 uses the pinned Workbench watchdog tolerance of 40 seconds after the resolved
 shutdown time; readiness, drain and ordinary fixed windows do not inherit that
-tolerance. Equal-duration value workloads use the generator prelaunch contract
+tolerance. Equal-duration managed generator workloads use the generator prelaunch contract
 above and fail closed when `systemStart` has elapsed, the future offset is not
 positive, a managed daemon selects another genesis, generated genesis or live
 node system-start evidence disagrees, a

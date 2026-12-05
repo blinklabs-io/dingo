@@ -27,6 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2790,13 +2793,59 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 
 func TestIOProfilePlutusBindsCalibratedBudget(t *testing.T) {
 	t.Parallel()
+	budget := decodedPlutusBudgetFixture(t)
+	for _, test := range []struct {
+		plutusType string
+		strategy   string
+		target     PlutusExecutionUnits
+		messageID  string
+		message    string
+	}{
+		{
+			plutusType: "LimitSaturationLoop",
+			strategy:   `{"tag":"TargetTxExpenditure"}`,
+			target:     budget.BudgetPerTx,
+			messageID:  "txbudget",
+			message:    "maxing out loops for tx budget was indicated",
+		},
+		{
+			plutusType: "LimitTxPerBlock_8",
+			strategy:   `{"contents":8,"tag":"TargetTxsPerBlock"}`,
+			target: PlutusExecutionUnits{
+				Memory: 7_750_000, Steps: 2_500_000_000,
+			},
+			messageID: "txperblock_8",
+			message:   "a fixed 8 txs per block was specified",
+		},
+		{
+			plutusType: "LimitTxPerBlock_4",
+			strategy:   `{"contents":4,"tag":"TargetTxsPerBlock"}`,
+			target: PlutusExecutionUnits{
+				Memory: 14_000_000, Steps: 5_000_000_000,
+			},
+			messageID: "txperblock_4",
+			message:   "a fixed 4 txs per block was specified",
+		},
+	} {
+		test := test
+		t.Run(test.plutusType, func(t *testing.T) {
+			t.Parallel()
+			profile := IOProfilePlutus{
+				Type: test.plutusType, Script: "Loop",
+				Redeemer: json.RawMessage(`{"int":1000000}`),
+			}
+			candidate := budget.clone()
+			candidate.BudgetStrategy = json.RawMessage(test.strategy)
+			candidate.BudgetTarget = test.target
+			candidate.MessageID = test.messageID
+			candidate.MessageStrategy = &test.message
+			require.NoError(t, profile.ValidateBudget(candidate))
+		})
+	}
 	profile := IOProfilePlutus{
-		Type:     "LimitSaturationLoop",
-		Script:   "Loop",
+		Type: "LimitSaturationLoop", Script: "Loop",
 		Redeemer: json.RawMessage(`{"int":1000000}`),
 	}
-	budget := decodedPlutusBudgetFixture(t)
-	require.NoError(t, profile.ValidateBudget(budget))
 
 	changed := budget.clone()
 	changed.ScriptID = "fallback: EcdsaSecp256k1Loop.plutus"
@@ -2819,6 +2868,650 @@ func TestIOProfilePlutusBindsCalibratedBudget(t *testing.T) {
 		profile.ValidateBudget(changed),
 		"strategy differs",
 	)
+}
+
+func TestResolveIOProfilePlutusBudgetPinsAllProfiles(t *testing.T) {
+	t.Parallel()
+	type budgetCase struct {
+		name       string
+		plutusType string
+		script     string
+		language   string
+		protocol   uint64
+		block      PlutusExecutionUnits
+		tx         PlutusExecutionUnits
+		target     PlutusExecutionUnits
+	}
+	standardBlock := PlutusExecutionUnits{
+		Memory: 62_000_000,
+		Steps:  20_000_000_000,
+	}
+	standardTx := PlutusExecutionUnits{
+		Memory: 14_000_000,
+		Steps:  10_000_000_000,
+	}
+	standardEight := PlutusExecutionUnits{
+		Memory: 7_750_000,
+		Steps:  2_500_000_000,
+	}
+	stepEight := PlutusExecutionUnits{Memory: 7_750_000, Steps: 5_000_000_000}
+	pv11Block := PlutusExecutionUnits{Memory: 72_000_000, Steps: 20_000_000_000}
+	pv11Tx := PlutusExecutionUnits{Memory: 16_500_000, Steps: 10_000_000_000}
+	pv11Four := PlutusExecutionUnits{Memory: 16_500_000, Steps: 5_000_000_000}
+	tests := []budgetCase{
+		{
+			"plutuscall-loop",
+			"LimitSaturationLoop",
+			"Loop",
+			"PlutusV1",
+			10,
+			standardBlock,
+			standardTx,
+			standardTx,
+		},
+		{
+			"plutuscall-loop-memx2", "LimitSaturationLoop", "Loop", "PlutusV1", 10,
+			PlutusExecutionUnits{Memory: 124_000_000, Steps: 27_500_804_996},
+			PlutusExecutionUnits{Memory: 31_000_000, Steps: 10_000_000_000},
+			PlutusExecutionUnits{Memory: 31_000_000, Steps: 10_000_000_000},
+		},
+		{
+			"plutuscall-secp-ecdsa",
+			"LimitTxPerBlock_8",
+			"EcdsaSecp256k1Loop",
+			"PlutusV2",
+			10,
+			standardBlock,
+			standardTx,
+			standardEight,
+		},
+		{
+			"plutuscall-secp-ecdsa-stepx2", "LimitTxPerBlock_8", "EcdsaSecp256k1Loop", "PlutusV2", 10,
+			PlutusExecutionUnits{
+				Memory: 62_000_000,
+				Steps:  40_000_000_000,
+			}, standardTx, stepEight,
+		},
+		{
+			"plutuscall-secp-schnorr",
+			"LimitTxPerBlock_8",
+			"SchnorrSecp256k1Loop",
+			"PlutusV2",
+			10,
+			standardBlock,
+			standardTx,
+			standardEight,
+		},
+		{
+			"plutuscall-secp-schnorr-stepx2", "LimitTxPerBlock_8", "SchnorrSecp256k1Loop", "PlutusV2", 10,
+			PlutusExecutionUnits{
+				Memory: 62_000_000,
+				Steps:  40_000_000_000,
+			}, standardTx, stepEight,
+		},
+		{
+			"plutuscall-volt-loop",
+			"LimitSaturationLoop",
+			"Loop",
+			"PlutusV1",
+			10,
+			standardBlock,
+			standardTx,
+			standardTx,
+		},
+		{
+			"plutuscall-volt-blst",
+			"LimitTxPerBlock_8",
+			"HashOntoG2AndAdd",
+			"PlutusV3",
+			10,
+			standardBlock,
+			standardTx,
+			standardEight,
+		},
+		{
+			"plutuscall-volt-ripemd",
+			"LimitTxPerBlock_8",
+			"Ripemd160",
+			"PlutusV3",
+			10,
+			standardBlock,
+			standardTx,
+			standardEight,
+		},
+		{
+			"plutuscall-voltv11-ripemd",
+			"LimitTxPerBlock_4",
+			"Ripemd160",
+			"PlutusV3",
+			11,
+			pv11Block,
+			pv11Tx,
+			pv11Four,
+		},
+		{
+			"plutuscall-voltv11-schnorrv3",
+			"LimitTxPerBlock_4",
+			"SchnorrSecp256k1LoopV3",
+			"PlutusV3",
+			11,
+			pv11Block,
+			pv11Tx,
+			pv11Four,
+		},
+		{
+			"plutuscall-voltv11-mscalmul",
+			"LimitTxPerBlock_4",
+			"MultiScalarMulG1",
+			"PlutusV3",
+			11,
+			pv11Block,
+			pv11Tx,
+			pv11Four,
+		},
+		{
+			"plutuscall-voltv11-expmod",
+			"LimitTxPerBlock_4",
+			"ExpModInteger",
+			"PlutusV3",
+			11,
+			pv11Block,
+			pv11Tx,
+			pv11Four,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			write := func(name string, value any) IOProfileInput {
+				t.Helper()
+				raw, err := json.Marshal(value)
+				require.NoError(t, err)
+				path := filepath.Join(directory, name)
+				require.NoError(t, os.WriteFile(path, raw, 0o600))
+				digest, err := FileSHA256(path)
+				require.NoError(t, err)
+				return IOProfileInput{
+					Disposition: "artifact", Path: path, SHA256: digest,
+				}
+			}
+			units := func(value PlutusExecutionUnits) map[string]uint64 {
+				return map[string]uint64{
+					"exUnitsMem": value.Memory, "exUnitsSteps": value.Steps,
+				}
+			}
+			makeModel := func(length int, offset int64) []int64 {
+				values := make([]int64, length)
+				for i := range values {
+					values[i] = int64(i) + offset
+				}
+				return values
+			}
+			v1Base := makeModel(166, 100)
+			v2Length, v3Length := 175, 297
+			if test.protocol == 11 {
+				v2Length, v3Length = 332, 350
+			}
+			v2 := makeModel(v2Length, 200)
+			v3 := makeModel(v3Length, 300)
+			v1Map := make(map[string]int64, len(v1Base))
+			v1Names := lang.GetParamNamesForVersion(lang.LanguageVersionV1)
+			require.GreaterOrEqual(t, len(v1Names), len(v1Base))
+			for i, value := range v1Base {
+				v1Map[v1Names[i]] = value
+			}
+			extraModels := map[string][]int64{
+				"PlutusV2": v2, "PlutusV3": v3,
+			}
+			protocolModels := map[string][]int64{
+				"PlutusV1": v1Base, "PlutusV2": v2, "PlutusV3": v3,
+			}
+			if test.protocol == 11 {
+				v1PV11 := makeModel(332, 400)
+				extraModels["PlutusV1"] = v1PV11
+				protocolModels["PlutusV1"] = v1PV11
+			}
+			resolved := write("resolved-profile.json", map[string]any{
+				"name": test.name,
+				"genesis": map[string]any{
+					"shelley": map[string]any{"protocolParams": map[string]any{
+						"protocolVersion": map[string]uint64{
+							"major": test.protocol,
+							"minor": 0,
+						},
+					}},
+					"alonzo": map[string]any{
+						"maxBlockExUnits": units(test.block),
+						"maxTxExUnits":    units(test.tx),
+						"costModels":      map[string]any{"PlutusV1": v1Map},
+						"extraConfig": map[string]any{
+							"costModels": extraModels,
+						},
+					},
+					"conway": map[string]any{"plutusV3CostModel": v3[:251]},
+				},
+				"generator": map[string]any{
+					"tps": 0.4, "tx_count": 900,
+					"inputs_per_tx": 1, "outputs_per_tx": 1,
+					"tx_fee": 1_415_000, "add_tx_size": 100,
+					"plutus": map[string]any{
+						"type": test.plutusType, "script": test.script,
+						"redeemer": map[string]any{"int": 1_000_000},
+					},
+				},
+			})
+			protocol := write("protocol-parameters.json", map[string]any{
+				"protocolVersion": map[string]uint64{
+					"major": test.protocol,
+					"minor": 0,
+				},
+				"costModels": protocolModels,
+				"maxBlockExecutionUnits": map[string]uint64{
+					"memory": test.block.Memory, "steps": test.block.Steps,
+				},
+				"maxTxExecutionUnits": map[string]uint64{
+					"memory": test.tx.Memory, "steps": test.tx.Steps,
+				},
+			})
+			plutus := &IOProfilePlutus{
+				Type: test.plutusType, Script: test.script,
+				Redeemer:              json.RawMessage(`{"int":1000000}`),
+				TransactionsPerSecond: "2/5", TransactionCount: 900,
+				InputsPerTx: 1, OutputsPerTx: 1, FeeLovelace: 1_415_000,
+			}
+			profile := IOProfileResolution{
+				SourceRevision: IOProfileSourceRevision,
+				Name:           test.name,
+				Plutus:         plutus,
+				Inputs: map[string]IOProfileInput{
+					"resolved-profile":    resolved,
+					"protocol-parameters": protocol,
+				},
+			}
+			got, err := ResolveIOProfilePlutusBudget(profile)
+			require.NoError(t, err)
+			require.Equal(t, test.block, got.BudgetPerBlock)
+			require.Equal(t, test.tx, got.BudgetPerTx)
+			require.Equal(t, test.tx, got.BudgetPerTxInput)
+			require.Equal(t, test.target, got.BudgetTarget)
+			require.Equal(t, protocol.SHA256, got.ProtocolParametersSHA256)
+			require.Equal(t, test.protocol, got.ProtocolVersionMajor)
+			require.Zero(t, got.ProtocolVersionMinor)
+			require.Equal(t, test.language, got.CostModelLanguage)
+			modelDigest, err := plutusCostModelSHA256(
+				protocolModels[test.language],
+			)
+			require.NoError(t, err)
+			require.Equal(t, modelDigest, got.CostModelSHA256)
+			if test.plutusType == "LimitSaturationLoop" {
+				require.JSONEq(
+					t,
+					`{"tag":"TargetTxExpenditure"}`,
+					string(got.BudgetStrategy),
+				)
+			} else {
+				contents := 8
+				if test.plutusType == "LimitTxPerBlock_4" {
+					contents = 4
+				}
+				require.JSONEq(t, `{"tag":"TargetTxsPerBlock","contents":`+strconv.Itoa(contents)+`}`, string(got.BudgetStrategy))
+			}
+
+			mismatchedProtocol := write(
+				"protocol-parameters-mismatch.json",
+				map[string]any{
+					"protocolVersion": map[string]uint64{
+						"major": test.protocol,
+						"minor": 0,
+					},
+					"costModels": protocolModels,
+					"maxBlockExecutionUnits": map[string]uint64{
+						"memory": test.block.Memory + 1, "steps": test.block.Steps,
+					},
+					"maxTxExecutionUnits": map[string]uint64{
+						"memory": test.tx.Memory, "steps": test.tx.Steps,
+					},
+				},
+			)
+			profile.Inputs["protocol-parameters"] = mismatchedProtocol
+			_, err = ResolveIOProfilePlutusBudget(profile)
+			require.ErrorContains(t, err, "differ from the resolved profile")
+
+			versionMismatch := write(
+				"protocol-version-mismatch.json",
+				map[string]any{
+					"protocolVersion": map[string]uint64{
+						"major": test.protocol + 1,
+						"minor": 0,
+					},
+					"costModels": protocolModels,
+					"maxBlockExecutionUnits": map[string]uint64{
+						"memory": test.block.Memory,
+						"steps":  test.block.Steps,
+					},
+					"maxTxExecutionUnits": map[string]uint64{
+						"memory": test.tx.Memory,
+						"steps":  test.tx.Steps,
+					},
+				},
+			)
+			profile.Inputs["protocol-parameters"] = versionMismatch
+			_, err = ResolveIOProfilePlutusBudget(profile)
+			require.ErrorContains(t, err, "protocol version differs")
+
+			mutatedModels := make(map[string][]int64, len(protocolModels))
+			for language, model := range protocolModels {
+				mutatedModels[language] = slices.Clone(model)
+			}
+			mutatedModels[test.language][0]++
+			costModelMismatch := write(
+				"protocol-cost-model-mismatch.json",
+				map[string]any{
+					"protocolVersion": map[string]uint64{
+						"major": test.protocol,
+						"minor": 0,
+					},
+					"costModels": mutatedModels,
+					"maxBlockExecutionUnits": map[string]uint64{
+						"memory": test.block.Memory,
+						"steps":  test.block.Steps,
+					},
+					"maxTxExecutionUnits": map[string]uint64{
+						"memory": test.tx.Memory,
+						"steps":  test.tx.Steps,
+					},
+				},
+			)
+			profile.Inputs["protocol-parameters"] = costModelMismatch
+			_, err = ResolveIOProfilePlutusBudget(profile)
+			require.ErrorContains(t, err, "cost model differs")
+
+			profile.Inputs["protocol-parameters"] = IOProfileInput{}
+			_, err = ResolveIOProfilePlutusBudget(profile)
+			require.ErrorContains(t, err, "checked protocol parameters")
+
+			profile.Inputs["protocol-parameters"] = protocol
+			profile.Plutus = &IOProfilePlutus{Type: "LimitSaturationLoop"}
+			_, err = ResolveIOProfilePlutusBudget(profile)
+			require.ErrorContains(t, err, "differs from its resolved workload")
+		})
+	}
+}
+
+func TestApplyPlutusProtocolGenesisPinsAllProfiles(t *testing.T) {
+	t.Parallel()
+	type protocolCase struct {
+		name        string
+		language    string
+		major       uint64
+		modelSize   int
+		block       PlutusExecutionUnits
+		transaction PlutusExecutionUnits
+	}
+	standardBlock := PlutusExecutionUnits{
+		Memory: 62_000_000,
+		Steps:  20_000_000_000,
+	}
+	standardTx := PlutusExecutionUnits{
+		Memory: 14_000_000,
+		Steps:  10_000_000_000,
+	}
+	pv11Block := PlutusExecutionUnits{Memory: 72_000_000, Steps: 20_000_000_000}
+	pv11Tx := PlutusExecutionUnits{Memory: 16_500_000, Steps: 10_000_000_000}
+	tests := []protocolCase{
+		{"plutuscall-loop", "PlutusV1", 10, 166, standardBlock, standardTx},
+		{
+			"plutuscall-loop-memx2",
+			"PlutusV1",
+			10,
+			166,
+			PlutusExecutionUnits{Memory: 124_000_000, Steps: 27_500_804_996},
+			PlutusExecutionUnits{Memory: 31_000_000, Steps: 10_000_000_000},
+		},
+		{
+			"plutuscall-secp-ecdsa",
+			"PlutusV2",
+			10,
+			175,
+			standardBlock,
+			standardTx,
+		},
+		{
+			"plutuscall-secp-ecdsa-stepx2",
+			"PlutusV2",
+			10,
+			175,
+			PlutusExecutionUnits{Memory: 62_000_000, Steps: 40_000_000_000},
+			standardTx,
+		},
+		{
+			"plutuscall-secp-schnorr",
+			"PlutusV2",
+			10,
+			175,
+			standardBlock,
+			standardTx,
+		},
+		{
+			"plutuscall-secp-schnorr-stepx2",
+			"PlutusV2",
+			10,
+			175,
+			PlutusExecutionUnits{Memory: 62_000_000, Steps: 40_000_000_000},
+			standardTx,
+		},
+		{
+			"plutuscall-volt-loop",
+			"PlutusV1",
+			10,
+			166,
+			standardBlock,
+			standardTx,
+		},
+		{
+			"plutuscall-volt-blst",
+			"PlutusV3",
+			10,
+			297,
+			standardBlock,
+			standardTx,
+		},
+		{
+			"plutuscall-volt-ripemd",
+			"PlutusV3",
+			10,
+			297,
+			standardBlock,
+			standardTx,
+		},
+		{"plutuscall-voltv11-ripemd", "PlutusV3", 11, 350, pv11Block, pv11Tx},
+		{
+			"plutuscall-voltv11-schnorrv3",
+			"PlutusV3",
+			11,
+			350,
+			pv11Block,
+			pv11Tx,
+		},
+		{"plutuscall-voltv11-mscalmul", "PlutusV3", 11, 350, pv11Block, pv11Tx},
+		{"plutuscall-voltv11-expmod", "PlutusV3", 11, 350, pv11Block, pv11Tx},
+	}
+	fixtureDir := filepath.Join(
+		"..",
+		"..",
+		"..",
+		"..",
+		"config",
+		"cardano",
+		"devnet",
+	)
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			shelleyPath := filepath.Join(directory, "shelley-genesis.json")
+			alonzoPath := filepath.Join(directory, "alonzo-genesis.json")
+			shelleyRaw, err := os.ReadFile(
+				filepath.Join(fixtureDir, "shelley-genesis.json"),
+			)
+			require.NoError(t, err)
+			var shelleyDocument map[string]any
+			require.NoError(t, json.Unmarshal(shelleyRaw, &shelleyDocument))
+			shelleyDocument["protocolParams"].(map[string]any)["protocolVersion"] = map[string]uint64{
+				"major": test.major,
+				"minor": 0,
+			}
+			shelleyRaw, err = json.MarshalIndent(shelleyDocument, "", "  ")
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(shelleyPath, shelleyRaw, 0o600))
+			model := make([]int64, test.modelSize)
+			for i := range model {
+				model[i] = int64(i + 1)
+			}
+			baseModel := make([]int64, 166)
+			alonzoRaw, err := json.Marshal(map[string]any{
+				"lovelacePerUTxOWord":  34482,
+				"maxValueSize":         5000,
+				"collateralPercentage": 150,
+				"maxCollateralInputs":  3,
+				"executionPrices": map[string]any{
+					"priceSteps": map[string]uint64{
+						"numerator":   721,
+						"denominator": 10_000_000,
+					},
+					"priceMemory": map[string]uint64{
+						"numerator":   577,
+						"denominator": 10_000,
+					},
+				},
+				"maxTxExUnits": map[string]uint64{
+					"exUnitsMem":   10_000_000,
+					"exUnitsSteps": 10_000_000_000,
+				},
+				"maxBlockExUnits": map[string]uint64{
+					"exUnitsMem":   50_000_000,
+					"exUnitsSteps": 40_000_000_000,
+				},
+				"costModels": map[string]any{"PlutusV1": baseModel},
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(alonzoPath, alonzoRaw, 0o600))
+			digest, err := plutusCostModelSHA256(model)
+			require.NoError(t, err)
+			protocol := PlutusProtocolConfiguration{
+				CostModel: model,
+				Expectation: PlutusBudgetExpectation{
+					ProtocolParametersSHA256: strings.Repeat("a", 64),
+					ProtocolVersionMajor:     test.major,
+					CostModelLanguage:        test.language,
+					CostModelSHA256:          digest,
+					BudgetPerBlock:           test.block,
+					BudgetPerTx:              test.transaction,
+					BudgetPerTxInput:         test.transaction,
+					BudgetTarget:             test.transaction,
+					BudgetStrategy: json.RawMessage(
+						`{"tag":"TargetTxExpenditure"}`,
+					),
+				},
+			}
+			require.NoError(
+				t,
+				ApplyPlutusProtocolGenesis(shelleyPath, alonzoPath, protocol),
+			)
+			generatedShelley, err := shelley.NewShelleyGenesisFromFile(
+				shelleyPath,
+			)
+			require.NoError(t, err)
+			require.Equal(
+				t,
+				test.major,
+				uint64(
+					generatedShelley.ProtocolParameters.ProtocolVersion.Major,
+				),
+			)
+			generatedAlonzo, err := alonzo.NewAlonzoGenesisFromFile(alonzoPath)
+			require.NoError(t, err)
+			require.Equal(
+				t,
+				test.block.Memory,
+				generatedAlonzo.MaxBlockExUnits.Mem,
+			)
+			require.Equal(
+				t,
+				test.block.Steps,
+				generatedAlonzo.MaxBlockExUnits.Steps,
+			)
+			require.Equal(
+				t,
+				test.transaction.Memory,
+				generatedAlonzo.MaxTxExUnits.Mem,
+			)
+			require.Equal(
+				t,
+				test.transaction.Steps,
+				generatedAlonzo.MaxTxExUnits.Steps,
+			)
+			require.Equal(
+				t,
+				model,
+				generatedAlonzo.ExtraConfig.CostModels[test.language],
+			)
+
+			protocolParams := shelleyDocument["protocolParams"].(map[string]any)
+			protocolParams["protocolVersion"] = map[string]uint64{
+				"major": test.major + 1, "minor": 0,
+			}
+			mutatedShelley, err := json.Marshal(shelleyDocument)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(shelleyPath, mutatedShelley, 0o600))
+			require.ErrorContains(
+				t,
+				ValidatePlutusProtocolGenesis(
+					shelleyPath,
+					alonzoPath,
+					protocol,
+				),
+				"protocol version differs",
+			)
+			protocolParams["protocolVersion"] = map[string]uint64{
+				"major": test.major, "minor": 0,
+			}
+			mutatedShelley, err = json.Marshal(shelleyDocument)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(shelleyPath, mutatedShelley, 0o600))
+			appliedAlonzo, err := os.ReadFile(alonzoPath)
+			require.NoError(t, err)
+			var alonzoDocument map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(appliedAlonzo, &alonzoDocument))
+			var extra map[string]json.RawMessage
+			require.NoError(
+				t,
+				json.Unmarshal(alonzoDocument["extraConfig"], &extra),
+			)
+			var models map[string][]int64
+			require.NoError(t, json.Unmarshal(extra["costModels"], &models))
+			models[test.language][0]++
+			extra["costModels"], err = json.Marshal(models)
+			require.NoError(t, err)
+			alonzoDocument["extraConfig"], err = json.Marshal(extra)
+			require.NoError(t, err)
+			mutatedAlonzo, err := json.Marshal(alonzoDocument)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(alonzoPath, mutatedAlonzo, 0o600))
+			require.ErrorContains(
+				t,
+				ValidatePlutusProtocolGenesis(
+					shelleyPath,
+					alonzoPath,
+					protocol,
+				),
+				"cost model differs",
+			)
+		})
+	}
 }
 
 func TestCalibratedPlutusRedeemerUsesIndependentTraversals(t *testing.T) {

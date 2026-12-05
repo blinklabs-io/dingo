@@ -18,6 +18,7 @@ package experiment
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -38,6 +40,11 @@ import (
 // ValueWorkloadSetupCompleteMessage is the verifier-pinned boundary emitted
 // after the final local-socket split cooldown and before Benchmark starts.
 const ValueWorkloadSetupCompleteMessage = "IO value workload setup complete"
+
+// PlutusWorkloadSetupCompleteMessage is emitted by the pinned high-level
+// compiler after each split submission and its cooldown. The final expected
+// occurrence is the Plutus benchmark's setup boundary.
+const PlutusWorkloadSetupCompleteMessage = "Splitting step: Done"
 
 // GeneratorPlan selects an existing finite reference tx-generator script. Its
 // config and every referenced artifact are supplied as checksummed inputs.
@@ -64,20 +71,60 @@ type GeneratorDestination struct {
 }
 
 // PlutusWorkloadEvidence binds the selected pinned IO profile and exact
-// generator script to the calibrated budget summary emitted by that process.
+// high-level generator inputs to the calibrated budget emitted by that process.
 type PlutusWorkloadEvidence struct {
-	SourceRevision        string              `json:"source_revision"`
-	ProfileName           string              `json:"profile_name"`
-	GeneratorScriptSHA256 string              `json:"generator_script_sha256"`
-	Budget                PlutusBudgetSummary `json:"budget"`
+	SourceRevision        string                  `json:"source_revision"`
+	ProfileName           string                  `json:"profile_name"`
+	SourceGeneratorPath   string                  `json:"source_generator_path"`
+	SourceGeneratorSHA256 string                  `json:"source_generator_sha256"`
+	GeneratorScriptSHA256 string                  `json:"generator_script_sha256"`
+	Workload              IOProfilePlutus         `json:"workload"`
+	MinimumUTxOLovelace   uint64                  `json:"minimum_utxo_lovelace"`
+	AddTxSize             uint64                  `json:"add_tx_size"`
+	InitCooldownSeconds   float64                 `json:"init_cooldown_seconds"`
+	LocalNodeSocketPath   string                  `json:"local_node_socket_path"`
+	NodeConfigFile        string                  `json:"node_config_file"`
+	SigningKey            string                  `json:"signing_key"`
+	RedeemerPath          string                  `json:"redeemer_path"`
+	ShelleyGenesisPath    string                  `json:"shelley_genesis_path"`
+	ShelleyGenesisSHA256  string                  `json:"shelley_genesis_sha256"`
+	AlonzoGenesisPath     string                  `json:"alonzo_genesis_path"`
+	AlonzoGenesisSHA256   string                  `json:"alonzo_genesis_sha256"`
+	SetupSteps            uint64                  `json:"setup_steps"`
+	Budget                PlutusBudgetExpectation `json:"budget"`
 }
 
 func (p PlutusWorkloadEvidence) validate() error {
 	if p.SourceRevision != IOProfileSourceRevision || p.ProfileName == "" ||
-		p.GeneratorScriptSHA256 == "" {
+		!filepath.IsAbs(p.SourceGeneratorPath) ||
+		len(p.SourceGeneratorSHA256) != 64 ||
+		len(p.GeneratorScriptSHA256) != 64 || p.Workload.Type == "" ||
+		!slices.Contains([]string{
+			"LimitSaturationLoop",
+			"LimitTxPerBlock_8",
+			"LimitTxPerBlock_4",
+		}, p.Workload.Type) ||
+		p.Workload.Script == "" || len(p.Workload.Redeemer) == 0 ||
+		p.Workload.TransactionCount == 0 || p.Workload.InputsPerTx != 1 ||
+		p.Workload.OutputsPerTx == 0 || p.Workload.FeeLovelace == 0 ||
+		p.MinimumUTxOLovelace == 0 || p.AddTxSize > math.MaxInt ||
+		math.IsNaN(p.InitCooldownSeconds) ||
+		math.IsInf(p.InitCooldownSeconds, 0) ||
+		p.InitCooldownSeconds < 0 || !filepath.IsAbs(p.LocalNodeSocketPath) ||
+		!filepath.IsAbs(p.NodeConfigFile) || !filepath.IsAbs(p.SigningKey) ||
+		!filepath.IsAbs(p.RedeemerPath) ||
+		!filepath.IsAbs(p.ShelleyGenesisPath) ||
+		len(p.ShelleyGenesisSHA256) != 64 ||
+		!filepath.IsAbs(p.AlonzoGenesisPath) ||
+		len(p.AlonzoGenesisSHA256) != 64 || p.SetupSteps == 0 {
 		return errors.New(
-			"plutus workload lacks a pinned profile and generator",
+			"plutus workload lacks a complete pinned high-level generator contract",
 		)
+	}
+	if rate, ok := new(big.Rat).SetString(
+		p.Workload.TransactionsPerSecond,
+	); !ok || rate.Sign() <= 0 {
+		return errors.New("plutus workload has an invalid canonical rate")
 	}
 	return p.Budget.validate()
 }
@@ -230,7 +277,8 @@ func StartGenerator(
 	}
 	primaryDestination := false
 	for _, destination := range p.Destinations {
-		if destination.Target == p.Target && destination.Endpoint == p.Endpoint {
+		if destination.Target == p.Target &&
+			destination.Endpoint == p.Endpoint {
 			primaryDestination = true
 			break
 		}
@@ -240,11 +288,37 @@ func StartGenerator(
 			"reference generator target is not one of its exact destinations",
 		)
 	}
-	sessions, err := verifyGeneratorScriptTargets(raw, p.Destinations)
-	if err != nil {
-		return nil, err
+	if p.ValueWorkload != nil && p.PlutusWorkload != nil {
+		return nil, errors.New(
+			"reference generator cannot declare multiple managed workload contracts",
+		)
+	}
+	var sessions uint64
+	var setupMessage string
+	var setupOccurrences uint64
+	if p.ValueWorkload == nil && p.PlutusWorkload == nil {
+		if p.Process.Arguments[0] != "json" {
+			return nil, errors.New(
+				"unmanaged workload requires the low-level generator interface",
+			)
+		}
+		sessions, err = verifyGeneratorScriptTargets(raw, p.Destinations)
+		if err != nil {
+			return nil, err
+		}
+		setupMessage = ValueWorkloadSetupCompleteMessage
+		setupOccurrences = 1
 	}
 	if p.ValueWorkload != nil {
+		if p.Process.Arguments[0] != "json" {
+			return nil, errors.New(
+				"value workload requires the low-level generator interface",
+			)
+		}
+		sessions, err = verifyGeneratorScriptTargets(raw, p.Destinations)
+		if err != nil {
+			return nil, err
+		}
 		if err = VerifyValueWorkloadScript(raw, *p.ValueWorkload); err != nil {
 			return nil, err
 		}
@@ -254,8 +328,15 @@ func StartGenerator(
 				"value workload script digest differs from its process input",
 			)
 		}
+		setupMessage = ValueWorkloadSetupCompleteMessage
+		setupOccurrences = 1
 	}
 	if p.PlutusWorkload != nil {
+		if p.Process.Arguments[0] != "json_highlevel" {
+			return nil, errors.New(
+				"plutus workload requires the high-level generator interface",
+			)
+		}
 		if err = p.PlutusWorkload.validate(); err != nil {
 			return nil, err
 		}
@@ -265,6 +346,27 @@ func StartGenerator(
 				"plutus workload script digest differs from its process input",
 			)
 		}
+		if p.Process.InputFiles[p.PlutusWorkload.SourceGeneratorPath] !=
+			p.PlutusWorkload.SourceGeneratorSHA256 {
+			return nil, errors.New(
+				"plutus source generator is not a declared checksummed input",
+			)
+		}
+		if p.Process.InputFiles[p.PlutusWorkload.RedeemerPath] == "" {
+			return nil, errors.New(
+				"plutus workload redeemer is not a declared checksummed input",
+			)
+		}
+		sessions, err = VerifyPlutusWorkloadConfig(
+			raw,
+			*p.PlutusWorkload,
+			p.Destinations,
+		)
+		if err != nil {
+			return nil, err
+		}
+		setupMessage = PlutusWorkloadSetupCompleteMessage
+		setupOccurrences = p.PlutusWorkload.SetupSteps
 	}
 	if err = validateGeneratorTracerArguments(p); err != nil {
 		return nil, err
@@ -273,6 +375,12 @@ func StartGenerator(
 		plan: p, sessions: sessions,
 		setup: make(chan GeneratorEvent, 1),
 		done:  make(chan struct{}),
+	}
+	if err = g.capture.configureSetup(
+		setupMessage,
+		setupOccurrences,
+	); err != nil {
+		return nil, err
 	}
 	proc, err := StartCommand(
 		ctx,
@@ -613,6 +721,314 @@ func VerifyValueWorkloadScript(
 	return nil
 }
 
+// PlutusWorkloadSetupSteps returns the number of split submissions emitted by
+// the pinned high-level compiler for an independent benchmark input cohort.
+func PlutusWorkloadSetupSteps(transactions, inputs uint64) (uint64, error) {
+	if transactions == 0 || inputs == 0 ||
+		transactions > ^uint64(0)/inputs {
+		return 0, errors.New("plutus workload input population is invalid")
+	}
+	remaining := transactions * inputs
+	steps := uint64(1)
+	for remaining >= 30 {
+		remaining = remaining/30 + boolToUint64(remaining%30 != 0)
+		steps++
+	}
+	return steps, nil
+}
+
+func boolToUint64(value bool) uint64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+type plutusGeneratorTarget struct {
+	Name    string `json:"name"`
+	Address string `json:"addr"`
+	Port    uint16 `json:"port"`
+}
+
+type plutusHighLevelConfig struct {
+	DebugMode             bool                    `json:"debugMode"`
+	TransactionCount      uint64                  `json:"tx_count"`
+	TransactionsPerSecond json.Number             `json:"tps"`
+	InputsPerTx           uint64                  `json:"inputs_per_tx"`
+	OutputsPerTx          uint64                  `json:"outputs_per_tx"`
+	FeeLovelace           uint64                  `json:"tx_fee"`
+	MinimumUTxOLovelace   uint64                  `json:"min_utxo_value"`
+	AddTxSize             uint64                  `json:"add_tx_size"`
+	InitCooldownSeconds   float64                 `json:"init_cooldown"`
+	Era                   string                  `json:"era"`
+	NodeConfigFile        string                  `json:"nodeConfigFile"`
+	SigningKey            string                  `json:"sigKey"`
+	LocalNodeSocketPath   string                  `json:"localNodeSocketPath"`
+	SubmissionProtocol    json.RawMessage         `json:"submissionEndpointProtocol"`
+	SubmissionURI         json.RawMessage         `json:"submissionEndpointURI"`
+	TargetNodes           []plutusGeneratorTarget `json:"targetNodes"`
+	Plutus                struct {
+		Type   string `json:"type"`
+		Script struct {
+			Left string `json:"Left"`
+		} `json:"script"`
+		Datum               json.RawMessage `json:"datum"`
+		Redeemer            string          `json:"redeemer"`
+		LimitExecutionMem   json.RawMessage `json:"limitExecutionMem"`
+		LimitExecutionSteps json.RawMessage `json:"limitExecutionSteps"`
+	} `json:"plutus"`
+}
+
+func decodePlutusHighLevelConfig(raw []byte) (plutusHighLevelConfig, error) {
+	var config plutusHighLevelConfig
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return config, err
+	}
+	required := []string{
+		"debugMode", "tx_count", "tps", "inputs_per_tx",
+		"outputs_per_tx", "tx_fee", "min_utxo_value", "add_tx_size",
+		"init_cooldown", "era", "plutus", "nodeConfigFile", "sigKey",
+		"localNodeSocketPath", "targetNodes",
+		"submissionEndpointProtocol", "submissionEndpointURI",
+	}
+	if len(fields) != len(required) {
+		return config, errors.New(
+			"plutus workload high-level config differs from the pinned schema",
+		)
+	}
+	for _, name := range required {
+		if _, ok := fields[name]; !ok {
+			return config, errors.New(
+				"plutus workload high-level config lacks a pinned field",
+			)
+		}
+	}
+	var plutusFields map[string]json.RawMessage
+	if err := json.Unmarshal(fields["plutus"], &plutusFields); err != nil ||
+		len(plutusFields) != 6 {
+		return config, errors.New(
+			"plutus workload declaration differs from the pinned schema",
+		)
+	}
+	for _, name := range []string{
+		"type", "script", "datum", "redeemer",
+		"limitExecutionMem", "limitExecutionSteps",
+	} {
+		if _, ok := plutusFields[name]; !ok {
+			return config, errors.New(
+				"plutus workload declaration lacks a pinned field",
+			)
+		}
+	}
+	var scriptFields map[string]json.RawMessage
+	if err := json.Unmarshal(
+		plutusFields["script"],
+		&scriptFields,
+	); err != nil || len(scriptFields) != 1 || scriptFields["Left"] == nil {
+		return config, errors.New(
+			"plutus workload script has an unsupported source shape",
+		)
+	}
+	var targetFields []map[string]json.RawMessage
+	if err := json.Unmarshal(fields["targetNodes"], &targetFields); err != nil {
+		return config, err
+	}
+	for _, target := range targetFields {
+		if len(target) != 3 || target["name"] == nil ||
+			target["addr"] == nil || target["port"] == nil {
+			return config, errors.New(
+				"plutus workload target differs from the pinned schema",
+			)
+		}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&config); err != nil {
+		return config, err
+	}
+	return config, nil
+}
+
+func validatePlutusConfigSemantics(
+	config plutusHighLevelConfig,
+	w PlutusWorkloadEvidence,
+) error {
+	rate, ok := new(big.Rat).SetString(config.TransactionsPerSecond.String())
+	wantRate, wantOK := new(big.Rat).SetString(
+		w.Workload.TransactionsPerSecond,
+	)
+	if !ok || !wantOK || rate.Cmp(wantRate) != 0 || config.DebugMode ||
+		config.TransactionCount != w.Workload.TransactionCount ||
+		config.InputsPerTx != w.Workload.InputsPerTx ||
+		config.OutputsPerTx != w.Workload.OutputsPerTx ||
+		config.FeeLovelace != w.Workload.FeeLovelace ||
+		config.MinimumUTxOLovelace != w.MinimumUTxOLovelace ||
+		config.AddTxSize != w.AddTxSize ||
+		config.InitCooldownSeconds != w.InitCooldownSeconds ||
+		config.Era != "Conway" || config.Plutus.Type != w.Workload.Type ||
+		config.Plutus.Script.Left != w.Workload.Script {
+		return errors.New(
+			"plutus workload config differs from its resolved semantics",
+		)
+	}
+	for _, optional := range []json.RawMessage{
+		config.SubmissionProtocol,
+		config.SubmissionURI,
+		config.Plutus.Datum,
+		config.Plutus.LimitExecutionMem,
+		config.Plutus.LimitExecutionSteps,
+	} {
+		if string(optional) != "null" {
+			return errors.New(
+				"plutus workload enables an unsupported high-level option",
+			)
+		}
+	}
+	return nil
+}
+
+// RenderPlutusWorkloadConfig verifies the immutable pinned Workbench artifact
+// and derives a separate live config with only environment-owned paths and
+// endpoints replaced.
+func RenderPlutusWorkloadConfig(
+	raw []byte,
+	w PlutusWorkloadEvidence,
+	destinations []GeneratorDestination,
+) ([]byte, error) {
+	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if digest != w.SourceGeneratorSHA256 {
+		return nil, errors.New("plutus source generator config digest mismatch")
+	}
+	config, err := decodePlutusHighLevelConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err = validatePlutusConfigSemantics(config, w); err != nil {
+		return nil, err
+	}
+	if config.NodeConfigFile != "../node-0/config.json" ||
+		config.LocalNodeSocketPath != "../node-0/node.socket" ||
+		config.SigningKey != "../genesis/utxo-keys/utxo1/utxo.skey" ||
+		config.Plutus.Redeemer != "plutus-redeemer.json" {
+		return nil, errors.New(
+			"plutus source generator paths differ from pinned Workbench layout",
+		)
+	}
+	if len(config.TargetNodes) != len(destinations) || len(destinations) == 0 {
+		return nil, errors.New(
+			"plutus source destinations differ from the live topology",
+		)
+	}
+	for i, target := range config.TargetNodes {
+		name := destinations[i].ProfileName
+		if name == "" {
+			name = destinations[i].Target
+		}
+		if target.Name != name || target.Address == "" || target.Port == 0 {
+			return nil, errors.New(
+				"plutus source destinations differ from pinned Workbench order",
+			)
+		}
+	}
+	config.NodeConfigFile = w.NodeConfigFile
+	config.LocalNodeSocketPath = w.LocalNodeSocketPath
+	config.SigningKey = w.SigningKey
+	config.Plutus.Redeemer = w.RedeemerPath
+	config.TargetNodes = make([]plutusGeneratorTarget, len(destinations))
+	for i, destination := range destinations {
+		host, port, splitErr := net.SplitHostPort(destination.Endpoint)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		number, parseErr := strconv.ParseUint(port, 10, 16)
+		if parseErr != nil || number == 0 {
+			return nil, errors.New("invalid live Plutus destination port")
+		}
+		name := destination.ProfileName
+		if name == "" {
+			name = destination.Target
+		}
+		config.TargetNodes[i] = plutusGeneratorTarget{
+			Name: name, Address: host, Port: uint16(number),
+		}
+	}
+	derived, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(derived, '\n'), nil
+}
+
+// VerifyPlutusWorkloadConfig binds an exact json_highlevel artifact to the
+// resolved profile, managed live paths, and ordered Workbench destinations.
+func VerifyPlutusWorkloadConfig(
+	raw []byte,
+	w PlutusWorkloadEvidence,
+	destinations []GeneratorDestination,
+) (uint64, error) {
+	if err := w.validate(); err != nil {
+		return 0, err
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if digest != w.GeneratorScriptSHA256 {
+		return 0, errors.New("plutus workload generator config digest mismatch")
+	}
+	config, err := decodePlutusHighLevelConfig(raw)
+	if err != nil {
+		return 0, err
+	}
+	if err = validatePlutusConfigSemantics(config, w); err != nil {
+		return 0, err
+	}
+	if config.NodeConfigFile != w.NodeConfigFile ||
+		config.SigningKey != w.SigningKey ||
+		config.LocalNodeSocketPath != w.LocalNodeSocketPath ||
+		config.Plutus.Redeemer != w.RedeemerPath {
+		return 0, errors.New(
+			"plutus workload script or redeemer differs from its resolved profile",
+		)
+	}
+	if len(config.TargetNodes) != len(destinations) || len(destinations) == 0 {
+		return 0, errors.New(
+			"plutus workload destinations differ from their declared targets",
+		)
+	}
+	for i, target := range config.TargetNodes {
+		endpoint := net.JoinHostPort(
+			target.Address,
+			strconv.FormatUint(uint64(target.Port), 10),
+		)
+		name := destinations[i].ProfileName
+		if name == "" {
+			name = destinations[i].Target
+		}
+		if target.Name != name || endpoint != destinations[i].Endpoint {
+			return 0, errors.New(
+				"plutus workload destinations differ from their declared targets",
+			)
+		}
+	}
+	redeemerRaw, err := os.ReadFile(w.RedeemerPath)
+	if err != nil {
+		return 0, err
+	}
+	redeemer, err := normalizeJSON(redeemerRaw)
+	if err != nil || !bytes.Equal(redeemer, w.Workload.Redeemer) {
+		return 0, errors.New(
+			"plutus workload redeemer input differs from its resolved profile",
+		)
+	}
+	steps, err := PlutusWorkloadSetupSteps(
+		w.Workload.TransactionCount,
+		w.Workload.InputsPerTx,
+	)
+	if err != nil || steps != w.SetupSteps {
+		return 0, errors.New("plutus workload setup boundary is invalid")
+	}
+	return uint64(len(destinations)), nil
+}
+
 func verifyValueWorkloadFundingSubmit(
 	arguments []json.RawMessage,
 	source string,
@@ -824,7 +1240,9 @@ func verifyGeneratorScriptTargets(
 			return 0, errors.New("generator has duplicate destination targets")
 		}
 		if _, ok := uniqueEndpoints[destination.Endpoint]; ok {
-			return 0, errors.New("generator has duplicate destination endpoints")
+			return 0, errors.New(
+				"generator has duplicate destination endpoints",
+			)
 		}
 		uniqueTargets[destination.Target] = struct{}{}
 		uniqueEndpoints[destination.Endpoint] = struct{}{}
@@ -834,7 +1252,8 @@ func verifyGeneratorScriptTargets(
 	}
 	if hasProfileNames {
 		for i, name := range profileNames {
-			if name == "" || i > 0 && strings.Compare(profileNames[i-1], name) >= 0 {
+			if name == "" ||
+				i > 0 && strings.Compare(profileNames[i-1], name) >= 0 {
 				return 0, errors.New(
 					"generator destinations differ from pinned Workbench profile order",
 				)
@@ -905,7 +1324,9 @@ func verifyGeneratorScriptTargets(
 	unique := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
 		if _, ok := unique[target]; ok {
-			return 0, errors.New("generator Benchmark has duplicate target endpoints")
+			return 0, errors.New(
+				"generator Benchmark has duplicate target endpoints",
+			)
 		}
 		unique[target] = struct{}{}
 	}
@@ -968,15 +1389,20 @@ func (g *ReferenceGenerator) Finish(
 			return readErr
 		}
 	}
-	var expected *PlutusBudgetSummary
-	if g.plan.PlutusWorkload != nil {
-		expected = &g.plan.PlutusWorkload.Budget
-	}
-	return g.capture.VerifyPlutus(
+	if err = g.capture.VerifyPlutus(
 		g.plan.DeclaredOffers,
 		g.plan.MinimumPulls,
 		g.plan.ExpectedUnavailable,
 		g.sessions,
-		expected,
-	)
+		nil,
+	); err != nil {
+		return err
+	}
+	if g.plan.PlutusWorkload != nil {
+		return g.capture.validatePlutusWorkload(
+			g.plan.PlutusWorkload.Workload,
+			g.plan.PlutusWorkload.Budget,
+		)
+	}
+	return nil
 }

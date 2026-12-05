@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -237,14 +238,25 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 	_, err = verifyGeneratorScriptTargets(
 		[]byte(reversed),
 		[]GeneratorDestination{
-			{Target: "node-1", Endpoint: "127.0.0.1:5102", ProfileName: "node-1"},
-			{Target: "node-0", Endpoint: "127.0.0.1:5101", ProfileName: "node-0"},
+			{
+				Target:      "node-1",
+				Endpoint:    "127.0.0.1:5102",
+				ProfileName: "node-1",
+			},
+			{
+				Target:      "node-0",
+				Endpoint:    "127.0.0.1:5101",
+				ProfileName: "node-0",
+			},
 		},
 	)
 	require.ErrorContains(t, err, "pinned Workbench profile order")
 	_, err = verifyGeneratorScriptTargets(
 		[]byte(multiple),
-		[]GeneratorDestination{multipleDestinations[1], multipleDestinations[0]},
+		[]GeneratorDestination{
+			multipleDestinations[1],
+			multipleDestinations[0],
+		},
 	)
 	require.ErrorContains(t, err, "destinations differ")
 	duplicate := strings.Replace(
@@ -432,6 +444,196 @@ func TestCompileValueWorkloadSplitsMatchesReferenceCompiler(t *testing.T) {
 	require.Error(t, err)
 	_, _, err = CompileValueWorkloadSplits(30, ^uint64(0), 2)
 	require.ErrorContains(t, err, "overflows")
+}
+
+func TestPlutusHighLevelConfigBindsPinnedProfileShapes(t *testing.T) {
+	t.Parallel()
+	tests := map[string]json.RawMessage{
+		"LimitSaturationLoop": json.RawMessage(`{"int":1000000}`),
+		"LimitTxPerBlock_8": json.RawMessage(
+			`{"constructor":0,"fields":[{"int":1000000},{"list":[{"bytes":"00"}]}]}`,
+		),
+		"LimitTxPerBlock_4": json.RawMessage(
+			`{"constructor":0,"fields":[{"int":0},{"int":1000000}]}`,
+		),
+	}
+	for plutusType, redeemer := range tests {
+		plutusType, redeemer := plutusType, redeemer
+		t.Run(plutusType, func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			redeemerPath := filepath.Join(directory, "redeemer.json")
+			require.NoError(t, os.WriteFile(redeemerPath, redeemer, 0o600))
+			config := map[string]any{
+				"debugMode": false, "tx_count": 900, "tps": 0.4,
+				"inputs_per_tx": 1, "outputs_per_tx": 1,
+				"tx_fee": 1_415_000, "min_utxo_value": 10_000_000,
+				"add_tx_size": 100, "init_cooldown": 5,
+				"era":                 "Conway",
+				"nodeConfigFile":      "../node-0/config.json",
+				"sigKey":              "../genesis/utxo-keys/utxo1/utxo.skey",
+				"localNodeSocketPath": "../node-0/node.socket",
+				"targetNodes": []any{
+					map[string]any{
+						"name": "node-0",
+						"addr": "127.0.0.1",
+						"port": 3001,
+					},
+					map[string]any{
+						"name": "node-1",
+						"addr": "127.0.0.1",
+						"port": 3002,
+					},
+				},
+				"submissionEndpointProtocol": nil,
+				"submissionEndpointURI":      nil,
+				"plutus": map[string]any{
+					"type": plutusType, "script": map[string]any{"Left": "Loop"},
+					"datum": nil, "redeemer": "plutus-redeemer.json",
+					"limitExecutionMem": nil, "limitExecutionSteps": nil,
+				},
+			}
+			raw, err := json.Marshal(config)
+			require.NoError(t, err)
+			digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+			evidence := PlutusWorkloadEvidence{
+				SourceRevision: IOProfileSourceRevision,
+				ProfileName:    "plutuscall-loop",
+				SourceGeneratorPath: filepath.Join(
+					directory,
+					"run-script.json",
+				),
+				SourceGeneratorSHA256: digest,
+				Workload: IOProfilePlutus{
+					Type: plutusType, Script: "Loop", Redeemer: redeemer,
+					TransactionsPerSecond: "2/5", TransactionCount: 900,
+					InputsPerTx: 1, OutputsPerTx: 1, FeeLovelace: 1_415_000,
+				},
+				MinimumUTxOLovelace: 10_000_000,
+				AddTxSize:           100, InitCooldownSeconds: 5,
+				LocalNodeSocketPath: filepath.Join(directory, "node.socket"),
+				NodeConfigFile:      filepath.Join(directory, "config.json"),
+				SigningKey:          filepath.Join(directory, "utxo.skey"),
+				RedeemerPath:        redeemerPath,
+				ShelleyGenesisPath: filepath.Join(
+					directory,
+					"shelley-genesis.json",
+				),
+				ShelleyGenesisSHA256: strings.Repeat("b", 64),
+				AlonzoGenesisPath: filepath.Join(
+					directory,
+					"alonzo-genesis.json",
+				),
+				AlonzoGenesisSHA256: strings.Repeat("c", 64),
+				SetupSteps:          3,
+				Budget: PlutusBudgetExpectation{
+					ProtocolParametersSHA256: strings.Repeat("a", 64),
+					ProtocolVersionMajor:     10,
+					CostModelLanguage:        "PlutusV1",
+					CostModelSHA256:          strings.Repeat("d", 64),
+					BudgetPerBlock: PlutusExecutionUnits{
+						Memory: 62_000_000, Steps: 20_000_000_000,
+					},
+					BudgetPerTx: PlutusExecutionUnits{
+						Memory: 14_000_000, Steps: 10_000_000_000,
+					},
+					BudgetPerTxInput: PlutusExecutionUnits{
+						Memory: 14_000_000, Steps: 10_000_000_000,
+					},
+					BudgetTarget: PlutusExecutionUnits{
+						Memory: 14_000_000, Steps: 10_000_000_000,
+					},
+					BudgetStrategy: json.RawMessage(
+						`{"tag":"TargetTxExpenditure"}`,
+					),
+				},
+			}
+			destinations := []GeneratorDestination{
+				{
+					Target:      "dingo",
+					Endpoint:    "127.0.0.1:3001",
+					ProfileName: "node-0",
+				},
+				{
+					Target:      "reference",
+					Endpoint:    "127.0.0.1:3002",
+					ProfileName: "node-1",
+				},
+			}
+			derived, err := RenderPlutusWorkloadConfig(
+				raw,
+				evidence,
+				destinations,
+			)
+			require.NoError(t, err)
+			evidence.GeneratorScriptSHA256 = fmt.Sprintf(
+				"%x",
+				sha256.Sum256(derived),
+			)
+			sessions, err := VerifyPlutusWorkloadConfig(
+				derived,
+				evidence,
+				destinations,
+			)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, sessions)
+			require.Contains(
+				t,
+				string(raw),
+				`"nodeConfigFile":"../node-0/config.json"`,
+			)
+			require.NotContains(t, string(raw), evidence.NodeConfigFile)
+			require.Contains(t, string(derived), evidence.NodeConfigFile)
+
+			config["plutus"].(map[string]any)["type"] = "other"
+			changed, err := json.Marshal(config)
+			require.NoError(t, err)
+			evidence.SourceGeneratorSHA256 = fmt.Sprintf(
+				"%x",
+				sha256.Sum256(changed),
+			)
+			_, err = RenderPlutusWorkloadConfig(changed, evidence, destinations)
+			require.ErrorContains(t, err, "resolved semantics")
+			config["plutus"].(map[string]any)["type"] = plutusType
+
+			config["submissionEndpointURI"] = "ws://127.0.0.1:1337"
+			changed, err = json.Marshal(config)
+			require.NoError(t, err)
+			evidence.SourceGeneratorSHA256 = fmt.Sprintf(
+				"%x",
+				sha256.Sum256(changed),
+			)
+			_, err = RenderPlutusWorkloadConfig(changed, evidence, destinations)
+			require.ErrorContains(t, err, "unsupported high-level option")
+		})
+	}
+}
+
+func TestPlutusSetupBoundaryUsesFinalPinnedSplit(t *testing.T) {
+	t.Parallel()
+	steps, err := PlutusWorkloadSetupSteps(900, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, steps)
+
+	var capture GeneratorCapture
+	require.NoError(t, capture.configureSetup(
+		PlutusWorkloadSetupCompleteMessage,
+		steps,
+	))
+	for i := uint64(1); i < steps; i++ {
+		event, err := capture.Observe(generatorDebugTrace(
+			t,
+			PlutusWorkloadSetupCompleteMessage,
+		))
+		require.NoError(t, err)
+		require.Nil(t, event)
+	}
+	event, err := capture.Observe(generatorDebugTrace(
+		t,
+		PlutusWorkloadSetupCompleteMessage,
+	))
+	require.NoError(t, err)
+	require.NotNil(t, event)
 }
 
 func TestValueWorkloadMinimumInputMatchesReferenceCompiler(t *testing.T) {

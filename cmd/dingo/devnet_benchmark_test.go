@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -785,6 +786,16 @@ func prepareLiveDevnet(
 			return trial, errors.New("live executable checksum mismatch")
 		}
 	}
+	var plutusProtocol *experiment.PlutusProtocolConfiguration
+	if p.IOProfile != nil && p.IOProfile.Plutus != nil {
+		resolved, resolveErr := experiment.ResolveIOProfilePlutusProtocol(
+			*p.IOProfile,
+		)
+		if resolveErr != nil {
+			return trial, resolveErr
+		}
+		plutusProtocol = &resolved
+	}
 	if err := os.Mkdir(p.Directory, 0o700); err != nil {
 		return trial, err
 	}
@@ -799,6 +810,7 @@ func prepareLiveDevnet(
 		producer,
 		start,
 		stakeDelegators,
+		plutusProtocol,
 	)
 	cancelGeneration()
 	if err := generationErr; err != nil {
@@ -1074,6 +1086,9 @@ func prepareLiveDevnet(
 		return trial, err
 	}
 	var scriptPath string
+	var generatorMode string
+	var valueEvidence *experiment.ValueWorkloadEvidence
+	var plutusEvidence *experiment.PlutusWorkloadEvidence
 	if !idleProfile {
 		address, readErr := os.ReadFile(
 			filepath.Join(p.Directory, "faucet.addr"),
@@ -1084,11 +1099,7 @@ func prepareLiveDevnet(
 		var input string
 		var amount string
 		for _, u := range utxos {
-			if u.Output.Address().
-				String() ==
-				strings.TrimSpace(
-					string(address),
-				) {
+			if u.Output.Address().String() == strings.TrimSpace(string(address)) {
 				input = fmt.Sprintf("%s#%d", u.Id.Id().String(), u.Id.Index())
 				amount = u.Output.Amount().String()
 			}
@@ -1096,27 +1107,134 @@ func prepareLiveDevnet(
 		if input == "" {
 			return trial, errors.New("generated benchmark faucet is not funded")
 		}
-		var lovelace json.Number = json.Number(amount)
-		valueWorkload.FundingInput = input
-		valueWorkload.FundingLovelace = amount
-		valueWorkload.FundingWallet = "funds"
-		valueWorkload.BenchmarkWallet = "benchmark-inputs"
-		valueWorkload.DestinationWallet = "done"
-		script, scriptErr := liveGeneratorScript(
-			target,
-			destinations,
-			artifact,
-			cardanoDir,
-			input,
-			lovelace,
-			valueWorkload,
-		)
-		if scriptErr != nil {
-			return trial, scriptErr
-		}
 		scriptPath = filepath.Join(p.Directory, "generator.json")
-		if err = writeJSON(scriptPath, script); err != nil {
-			return trial, err
+		generatorMode = "json"
+		if p.IOProfile == nil || p.IOProfile.Plutus == nil {
+			var lovelace json.Number = json.Number(amount)
+			valueWorkload.FundingInput = input
+			valueWorkload.FundingLovelace = amount
+			valueWorkload.FundingWallet = "funds"
+			valueWorkload.BenchmarkWallet = "benchmark-inputs"
+			valueWorkload.DestinationWallet = "done"
+			script, scriptErr := liveGeneratorScript(
+				target,
+				destinations,
+				artifact,
+				cardanoDir,
+				input,
+				lovelace,
+				valueWorkload,
+			)
+			if scriptErr != nil {
+				return trial, scriptErr
+			}
+			if err = writeJSON(scriptPath, script); err != nil {
+				return trial, err
+			}
+			valueEvidence = &valueWorkload
+		} else {
+			generatorInput := p.IOProfile.Inputs["generator"]
+			if generatorInput.Disposition != "artifact" {
+				return trial, errors.New(
+					"IO Plutus profile lacks a checksummed generator artifact",
+				)
+			}
+			sourceScriptPath := generatorInput.Path
+			scriptPath = filepath.Join(p.Directory, "generator-live.json")
+			generatorMode = "json_highlevel"
+			redeemerPath, redeemerErr := livePlutusRedeemerInput(p.IOProfile)
+			if redeemerErr != nil {
+				return trial, redeemerErr
+			}
+			setupSteps, setupErr := experiment.PlutusWorkloadSetupSteps(
+				p.IOProfile.Plutus.TransactionCount,
+				p.IOProfile.Plutus.InputsPerTx,
+			)
+			if setupErr != nil {
+				return trial, setupErr
+			}
+			budget, budgetErr := experiment.ResolveIOProfilePlutusBudget(
+				*p.IOProfile,
+			)
+			if budgetErr != nil {
+				return trial, budgetErr
+			}
+			nodeConfig := filepath.Join(
+				cardanoDir,
+				target.Implementation+"-config.json",
+			)
+			if traceForwarding && target.Implementation == "reference" {
+				nodeConfig = filepath.Join(
+					cardanoDir,
+					target.Name+"-reference-config.json",
+				)
+			}
+			plutusEvidence = &experiment.PlutusWorkloadEvidence{
+				SourceRevision:        p.IOProfile.SourceRevision,
+				ProfileName:           p.IOProfile.Name,
+				SourceGeneratorPath:   sourceScriptPath,
+				SourceGeneratorSHA256: generatorInput.SHA256,
+				Workload:              *p.IOProfile.Plutus,
+				MinimumUTxOLovelace:   p.IOProfile.Generator.MinimumUTxOLovelace,
+				AddTxSize:             p.IOProfile.Generator.AddTxSize,
+				InitCooldownSeconds:   *p.InitCooldownSeconds,
+				LocalNodeSocketPath: filepath.Join(
+					artifact,
+					target.Name+".socket",
+				),
+				NodeConfigFile: nodeConfig,
+				SigningKey: filepath.Join(
+					cardanoDir,
+					"utxo-keys",
+					"utxo1",
+					"utxo.skey",
+				),
+				RedeemerPath: redeemerPath,
+				ShelleyGenesisPath: filepath.Join(
+					cardanoDir,
+					"shelley-genesis.json",
+				),
+				AlonzoGenesisPath: filepath.Join(
+					cardanoDir,
+					"alonzo-genesis.json",
+				),
+				SetupSteps: setupSteps,
+				Budget:     budget,
+			}
+			sourceRaw, readErr := os.ReadFile(sourceScriptPath)
+			if readErr != nil {
+				return trial, readErr
+			}
+			derived, renderErr := experiment.RenderPlutusWorkloadConfig(
+				sourceRaw,
+				*plutusEvidence,
+				func() []experiment.GeneratorDestination {
+					result := make(
+						[]experiment.GeneratorDestination,
+						len(destinations),
+					)
+					for i, destination := range destinations {
+						result[i] = experiment.GeneratorDestination{
+							Target: destination.Name,
+							Endpoint: "127.0.0.1:" + strconv.Itoa(
+								destination.Port,
+							),
+							ProfileName: destination.ProfileName,
+						}
+					}
+					return result
+				}(),
+			)
+			if renderErr != nil {
+				return trial, renderErr
+			}
+			if err = os.WriteFile(scriptPath, derived, 0o600); err != nil {
+				return trial, err
+			}
+			plutusEvidence.GeneratorScriptSHA256 = fmt.Sprintf(
+				"%x",
+				sha256.Sum256(derived),
+			)
 		}
 	}
 	inputs := make(map[string]string)
@@ -1140,16 +1258,24 @@ func prepareLiveDevnet(
 		return trial, err
 	}
 	if !idleProfile {
-		valueWorkload.GeneratorScriptSHA256 = inputs[scriptPath]
 		scriptRaw, readErr := os.ReadFile(scriptPath)
 		if readErr != nil {
 			return trial, readErr
 		}
-		if err = experiment.VerifyValueWorkloadScript(
-			scriptRaw,
-			valueWorkload,
-		); err != nil {
-			return trial, err
+		if valueEvidence != nil {
+			valueEvidence.GeneratorScriptSHA256 = inputs[scriptPath]
+			if err = experiment.VerifyValueWorkloadScript(
+				scriptRaw,
+				*valueEvidence,
+			); err != nil {
+				return trial, err
+			}
+		}
+		if plutusEvidence != nil {
+			plutusEvidence.ShelleyGenesisSHA256 =
+				inputs[plutusEvidence.ShelleyGenesisPath]
+			plutusEvidence.AlonzoGenesisSHA256 =
+				inputs[plutusEvidence.AlonzoGenesisPath]
 		}
 	}
 	process := func(name string, binary liveBenchmarkBinary, args []string, state string) experiment.ProcessSpec {
@@ -1174,7 +1300,7 @@ func prepareLiveDevnet(
 		generatorProcess := process(
 			"tx-generator",
 			p.Generator,
-			[]string{"json", scriptPath},
+			[]string{generatorMode, scriptPath},
 			cardanoDir,
 		)
 		if traceForwarding {
@@ -1206,7 +1332,8 @@ func prepareLiveDevnet(
 			}(),
 			DeclaredOffers: p.TransactionCount,
 			MinimumPulls:   p.TransactionCount,
-			ValueWorkload:  &valueWorkload,
+			ValueWorkload:  valueEvidence,
+			PlutusWorkload: plutusEvidence,
 			TracerSocket:   tracerSocket,
 		}
 	}
@@ -1762,6 +1889,41 @@ func liveGeneratorScript(
 	return script, nil
 }
 
+func livePlutusRedeemerInput(
+	profile *experiment.IOProfileResolution,
+) (string, error) {
+	if profile == nil || profile.Plutus == nil {
+		return "", errors.New("live Plutus workload lacks a resolved profile")
+	}
+	input, ok := profile.Inputs["plutus-redeemer"]
+	if !ok || input.Disposition != "artifact" {
+		return "", errors.New(
+			"IO Plutus profile lacks its checksummed redeemer input",
+		)
+	}
+	raw, err := os.ReadFile(input.Path)
+	if err != nil {
+		return "", err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err = decoder.Decode(&value); err != nil {
+		return "", errors.New("IO Plutus redeemer input is invalid")
+	}
+	var trailing any
+	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return "", errors.New("IO Plutus redeemer input has trailing data")
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil || !bytes.Equal(canonical, profile.Plutus.Redeemer) {
+		return "", errors.New(
+			"IO Plutus redeemer input differs from the resolved profile",
+		)
+	}
+	return input.Path, nil
+}
+
 func (p liveDevnetBenchmark) valueWorkloadParameters(
 	names []string,
 ) (experiment.ValueWorkloadEvidence, map[string]devnet.OutcomeExpectation, error) {
@@ -1986,10 +2148,12 @@ func generateReferenceDevnet(
 	producer liveProducerProfile,
 	start time.Time,
 	stakeDelegators uint64,
+	plutusProtocol *experiment.PlutusProtocolConfiguration,
 ) (resultErr error) {
 	specification, err := liveShelleyGenesisSpecification(
 		p.ActiveSlotsCoefficient,
 		p.IOProfile,
+		plutusProtocol,
 	)
 	if err != nil {
 		return err
@@ -2066,6 +2230,16 @@ func generateReferenceDevnet(
 		map[string]string{specPath: digest},
 	); err != nil {
 		return err
+	}
+	if plutusProtocol != nil {
+		cardanoDir := filepath.Join(p.Directory, "cardano")
+		if err = experiment.ApplyPlutusProtocolGenesis(
+			filepath.Join(cardanoDir, "shelley-genesis.json"),
+			filepath.Join(cardanoDir, "alonzo-genesis.json"),
+			*plutusProtocol,
+		); err != nil {
+			return err
+		}
 	}
 	key := filepath.Join(
 		p.Directory,
@@ -2282,6 +2456,7 @@ func verifyLiveGenesisPopulations(
 func liveShelleyGenesisSpecification(
 	coefficient *float64,
 	profile *experiment.IOProfileResolution,
+	plutusProtocol *experiment.PlutusProtocolConfiguration,
 ) ([]byte, error) {
 	specification, err := cardano.EmbeddedConfigFS.ReadFile(
 		"devnet/shelley-genesis.json",
@@ -2289,7 +2464,7 @@ func liveShelleyGenesisSpecification(
 	if err != nil {
 		return nil, err
 	}
-	if coefficient == nil && profile == nil {
+	if coefficient == nil && profile == nil && plutusProtocol == nil {
 		return specification, nil
 	}
 	if coefficient == nil || math.IsNaN(*coefficient) ||
@@ -2321,6 +2496,24 @@ func liveShelleyGenesisSpecification(
 			strconv.FormatUint(geometry.SecurityParameter, 10),
 		)
 	}
+	if plutusProtocol != nil {
+		var protocolParams map[string]json.RawMessage
+		if err := json.Unmarshal(fields["protocolParams"], &protocolParams); err != nil {
+			return nil, err
+		}
+		version, err := json.Marshal(map[string]uint64{
+			"major": plutusProtocol.Expectation.ProtocolVersionMajor,
+			"minor": plutusProtocol.Expectation.ProtocolVersionMinor,
+		})
+		if err != nil {
+			return nil, err
+		}
+		protocolParams["protocolVersion"] = version
+		fields["protocolParams"], err = json.Marshal(protocolParams)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return json.MarshalIndent(fields, "", "  ")
 }
 
@@ -2338,9 +2531,17 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		return p, err
 	}
 	if profile.Plutus != nil {
-		return p, errors.New(
-			"IO Plutus profile is unsupported by the live value generator",
-		)
+		if !slices.Contains([]string{
+			"LimitSaturationLoop",
+			"LimitTxPerBlock_8",
+			"LimitTxPerBlock_4",
+		}, profile.Plutus.Type) || profile.Plutus.Script == "" ||
+			len(profile.Plutus.Redeemer) == 0 ||
+			profile.Plutus.InputsPerTx != 1 {
+			return p, errors.New(
+				"IO Plutus profile has an unsupported high-level generator shape",
+			)
+		}
 	}
 	usesGenerator := profile.Scenario != "idle"
 	if profile.Scenario != "" && profile.Scenario != "fixed-loaded" &&
@@ -2365,7 +2566,8 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 	generator := profile.Generator
 	if usesGenerator && (generator.TransactionCount == 0 ||
 		generator.TransactionCount > math.MaxInt ||
-		generator.InputsPerTx == 0 || generator.InputsPerTx > math.MaxInt ||
+		generator.InputsPerTx == 0 ||
+		generator.InputsPerTx > math.MaxInt ||
 		generator.OutputsPerTx == 0 ||
 		generator.OutputsPerTx > math.MaxInt ||
 		generator.FeeLovelace == 0 ||
@@ -2373,7 +2575,7 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		generator.AddTxSize > math.MaxInt ||
 		generator.TTL == 0) {
 		return p, errors.New(
-			"IO profile generator workload cannot be executed by the live value generator",
+			"IO profile generator workload cannot be executed by the managed generator",
 		)
 	}
 	if usesGenerator {

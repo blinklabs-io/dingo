@@ -34,6 +34,8 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
 
 const IOProfileSourceRevision = "a50e4069858cdd53c5dee0d56e3c443943c0390d"
@@ -1754,6 +1756,25 @@ type ioResolvedProfile struct {
 		SecurityParameter json.Number `json:"parameter_k"`
 		UTxO              json.Number `json:"utxo"`
 		DReps             json.Number `json:"dreps"`
+		Shelley           struct {
+			ProtocolParams struct {
+				ProtocolVersion struct {
+					Major json.Number `json:"major"`
+					Minor json.Number `json:"minor"`
+				} `json:"protocolVersion"`
+			} `json:"protocolParams"`
+		} `json:"shelley"`
+		Alonzo struct {
+			MaxBlockExUnits ioResolvedExecutionUnits `json:"maxBlockExUnits"`
+			MaxTxExUnits    ioResolvedExecutionUnits `json:"maxTxExUnits"`
+			CostModels      json.RawMessage          `json:"costModels"`
+			ExtraConfig     struct {
+				CostModels json.RawMessage `json:"costModels"`
+			} `json:"extraConfig"`
+		} `json:"alonzo"`
+		Conway struct {
+			PlutusV3CostModel json.RawMessage `json:"plutusV3CostModel"`
+		} `json:"conway"`
 	} `json:"genesis"`
 	Generator struct {
 		Epochs       json.Number  `json:"epochs"`
@@ -1779,6 +1800,11 @@ type ioResolvedProfile struct {
 		GeneratorDuration json.Number  `json:"generator_duration"`
 		ShutdownTime      *json.Number `json:"shutdown_time"`
 	} `json:"derived"`
+}
+
+type ioResolvedExecutionUnits struct {
+	Memory json.Number `json:"exUnitsMem"`
+	Steps  json.Number `json:"exUnitsSteps"`
 }
 
 type ioResolvedTracer struct {
@@ -2687,6 +2713,543 @@ func (p *IOProfilePlutus) ValidateBudget(summary PlutusBudgetSummary) error {
 		)
 	}
 	return nil
+}
+
+// ValidateExpectedBudget requires the runtime calibration to match the budget
+// envelope derived before launch, then validates its script/redeemer fitting
+// details against the resolved Plutus workload.
+func (p *IOProfilePlutus) ValidateExpectedBudget(
+	summary PlutusBudgetSummary,
+	expected PlutusBudgetExpectation,
+) error {
+	if err := expected.validate(); err != nil {
+		return err
+	}
+	if summary.BudgetPerBlock != expected.BudgetPerBlock ||
+		summary.BudgetPerTx != expected.BudgetPerTx ||
+		summary.BudgetPerTxInput != expected.BudgetPerTxInput ||
+		summary.BudgetTarget != expected.BudgetTarget ||
+		!bytes.Equal(summary.BudgetStrategy, expected.BudgetStrategy) {
+		return errors.New(
+			"IO Plutus runtime budget differs from its predeclared calibration",
+		)
+	}
+	return p.ValidateBudget(summary)
+}
+
+// PlutusProtocolConfiguration is the checked protocol state that must be
+// applied to the generated network before a pinned Plutus workload starts.
+type PlutusProtocolConfiguration struct {
+	Expectation PlutusBudgetExpectation
+	CostModel   []int64
+}
+
+// ResolveIOProfilePlutusProtocol derives the exact prelaunch protocol and
+// calibration contract independently from the resolved profile and the
+// checksummed protocol-parameters artifact.
+func ResolveIOProfilePlutusProtocol(
+	profile IOProfileResolution,
+) (PlutusProtocolConfiguration, error) {
+	var result PlutusProtocolConfiguration
+	if profile.Plutus == nil ||
+		profile.SourceRevision != IOProfileSourceRevision {
+		return result, errors.New(
+			"plutus protocol requires a pinned resolved IO profile",
+		)
+	}
+	resolved, err := loadIOResolvedProfile(profile.Inputs["resolved-profile"])
+	if err != nil {
+		return result, err
+	}
+	generator, err := resolved.generatorWorkload()
+	if err != nil {
+		return result, err
+	}
+	plutus, err := resolved.plutusWorkload(generator)
+	if err != nil {
+		return result, err
+	}
+	if resolved.Name != profile.Name || !profile.Plutus.equal(plutus) {
+		return result, errors.New(
+			"plutus budget profile differs from its resolved workload",
+		)
+	}
+	block, err := resolved.Genesis.Alonzo.MaxBlockExUnits.executionUnits(
+		"block",
+	)
+	if err != nil {
+		return result, err
+	}
+	tx, err := resolved.Genesis.Alonzo.MaxTxExUnits.executionUnits(
+		"transaction",
+	)
+	if err != nil {
+		return result, err
+	}
+	major, err := ioUint64(
+		"resolved protocol major version",
+		resolved.Genesis.Shelley.ProtocolParams.ProtocolVersion.Major,
+	)
+	if err != nil {
+		return result, err
+	}
+	minor, err := ioUint64(
+		"resolved protocol minor version",
+		resolved.Genesis.Shelley.ProtocolParams.ProtocolVersion.Minor,
+	)
+	if err != nil || major == 0 {
+		if err == nil {
+			err = errors.New("resolved protocol major version is zero")
+		}
+		return result, err
+	}
+	language, err := plutusCostModelLanguage(profile.Plutus.Script)
+	if err != nil {
+		return result, err
+	}
+	resolvedModel, err := resolved.plutusCostModel(language)
+	if err != nil {
+		return result, err
+	}
+	protocol, err := loadIOProtocolParameters(
+		profile.Inputs["protocol-parameters"],
+		language,
+	)
+	if err != nil {
+		return result, err
+	}
+	if protocol.Block != block || protocol.Tx != tx {
+		return result, errors.New(
+			"IO protocol-parameter budgets differ from the resolved profile",
+		)
+	}
+	if protocol.ProtocolVersionMajor != major ||
+		protocol.ProtocolVersionMinor != minor {
+		return result, errors.New(
+			"IO protocol version differs from the resolved profile",
+		)
+	}
+	if !slices.Equal(protocol.CostModel, resolvedModel) {
+		return result, errors.New(
+			"IO Plutus cost model differs from the resolved profile",
+		)
+	}
+	modelDigest, err := plutusCostModelSHA256(protocol.CostModel)
+	if err != nil {
+		return result, err
+	}
+	strategy, target, err := profile.Plutus.budgetStrategy(block, tx)
+	if err != nil {
+		return result, err
+	}
+	result = PlutusProtocolConfiguration{
+		CostModel: slices.Clone(protocol.CostModel),
+		Expectation: PlutusBudgetExpectation{
+			ProtocolParametersSHA256: protocol.Digest,
+			ProtocolVersionMajor:     major,
+			ProtocolVersionMinor:     minor,
+			CostModelLanguage:        language,
+			CostModelSHA256:          modelDigest,
+			BudgetPerBlock:           block,
+			BudgetPerTx:              tx,
+			BudgetPerTxInput:         tx,
+			BudgetTarget:             target,
+			BudgetStrategy:           strategy,
+		},
+	}
+	return result, result.Expectation.validate()
+}
+
+// ResolveIOProfilePlutusBudget returns the protocol-bound calibration
+// evidence used by the generator plan.
+func ResolveIOProfilePlutusBudget(
+	profile IOProfileResolution,
+) (PlutusBudgetExpectation, error) {
+	protocol, err := ResolveIOProfilePlutusProtocol(profile)
+	return protocol.Expectation, err
+}
+
+func plutusCostModelLanguage(script string) (string, error) {
+	switch script {
+	case "Loop":
+		return "PlutusV1", nil
+	case "EcdsaSecp256k1Loop", "SchnorrSecp256k1Loop":
+		return "PlutusV2", nil
+	case "HashOntoG2AndAdd", "Ripemd160", "SchnorrSecp256k1LoopV3",
+		"MultiScalarMulG1", "ExpModInteger":
+		return "PlutusV3", nil
+	default:
+		return "", errors.New("unsupported resolved IO Plutus script language")
+	}
+}
+
+func decodePlutusCostModels(
+	raw json.RawMessage,
+) (alonzo.AlonzoGenesisCostModels, error) {
+	if len(bytes.TrimSpace(raw)) == 0 ||
+		bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, nil
+	}
+	var models alonzo.AlonzoGenesisCostModels
+	if err := json.Unmarshal(raw, &models); err != nil {
+		return nil, fmt.Errorf("decoding IO Plutus cost models: %w", err)
+	}
+	return models, nil
+}
+
+func (p ioResolvedProfile) plutusCostModel(
+	language string,
+) ([]int64, error) {
+	base, err := decodePlutusCostModels(p.Genesis.Alonzo.CostModels)
+	if err != nil {
+		return nil, err
+	}
+	extra, err := decodePlutusCostModels(
+		p.Genesis.Alonzo.ExtraConfig.CostModels,
+	)
+	if err != nil {
+		return nil, err
+	}
+	model := extra[language]
+	if len(model) == 0 {
+		model = base[language]
+	}
+	if len(model) == 0 {
+		return nil, errors.New(
+			"resolved IO profile lacks the relevant Plutus cost model",
+		)
+	}
+	if language == "PlutusV3" {
+		var conwayModel []int64
+		if err := json.Unmarshal(p.Genesis.Conway.PlutusV3CostModel, &conwayModel); err != nil ||
+			len(conwayModel) == 0 ||
+			len(conwayModel) > len(model) ||
+			!slices.Equal(conwayModel, model[:len(conwayModel)]) {
+			return nil, errors.New(
+				"resolved Conway PlutusV3 model differs from its full Alonzo override",
+			)
+		}
+	}
+	return slices.Clone(model), nil
+}
+
+func plutusCostModelSHA256(model []int64) (string, error) {
+	if len(model) == 0 {
+		return "", errors.New("plutus cost model is empty")
+	}
+	raw, err := json.Marshal(model)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(raw)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+// ValidatePlutusProtocolGenesis verifies that generated node genesis files
+// carry the independently resolved Plutus protocol contract.
+func ValidatePlutusProtocolGenesis(
+	shelleyPath string,
+	alonzoPath string,
+	protocol PlutusProtocolConfiguration,
+) error {
+	if err := protocol.Expectation.validate(); err != nil {
+		return err
+	}
+	shelleyGenesis, err := shelley.NewShelleyGenesisFromFile(shelleyPath)
+	if err != nil {
+		return fmt.Errorf("reading generated Shelley genesis: %w", err)
+	}
+	version := shelleyGenesis.ProtocolParameters.ProtocolVersion
+	if uint64(version.Major) != protocol.Expectation.ProtocolVersionMajor ||
+		uint64(version.Minor) != protocol.Expectation.ProtocolVersionMinor {
+		return errors.New(
+			"generated Shelley protocol version differs from the resolved profile",
+		)
+	}
+	alonzoGenesis, err := alonzo.NewAlonzoGenesisFromFile(alonzoPath)
+	if err != nil {
+		return fmt.Errorf("reading generated Alonzo genesis: %w", err)
+	}
+	block := PlutusExecutionUnits{
+		Memory: alonzoGenesis.MaxBlockExUnits.Mem,
+		Steps:  alonzoGenesis.MaxBlockExUnits.Steps,
+	}
+	tx := PlutusExecutionUnits{
+		Memory: alonzoGenesis.MaxTxExUnits.Mem,
+		Steps:  alonzoGenesis.MaxTxExUnits.Steps,
+	}
+	if block != protocol.Expectation.BudgetPerBlock ||
+		tx != protocol.Expectation.BudgetPerTx {
+		return errors.New(
+			"generated Alonzo execution budgets differ from the resolved profile",
+		)
+	}
+	if alonzoGenesis.ExtraConfig == nil {
+		return errors.New(
+			"generated Alonzo genesis lacks Plutus cost-model overrides",
+		)
+	}
+	model := alonzoGenesis.ExtraConfig.CostModels[protocol.Expectation.CostModelLanguage]
+	if !slices.Equal(model, protocol.CostModel) {
+		return errors.New(
+			"generated Alonzo Plutus cost model differs from the resolved profile",
+		)
+	}
+	digest, err := plutusCostModelSHA256(model)
+	if err != nil {
+		return err
+	}
+	if digest != protocol.Expectation.CostModelSHA256 {
+		return errors.New("generated Alonzo Plutus cost-model identity differs")
+	}
+	return nil
+}
+
+// ApplyPlutusProtocolGenesis writes the checked Plutus execution contract to
+// the generated Alonzo genesis and validates both generated genesis files.
+func ApplyPlutusProtocolGenesis(
+	shelleyPath string,
+	alonzoPath string,
+	protocol PlutusProtocolConfiguration,
+) error {
+	if err := protocol.Expectation.validate(); err != nil {
+		return err
+	}
+	modelDigest, err := plutusCostModelSHA256(protocol.CostModel)
+	if err != nil {
+		return err
+	}
+	if modelDigest != protocol.Expectation.CostModelSHA256 {
+		return errors.New("plutus protocol cost-model identity differs")
+	}
+	_, err = alonzo.NewAlonzoGenesisFromFile(alonzoPath)
+	if err != nil {
+		return fmt.Errorf("reading generated Alonzo genesis: %w", err)
+	}
+	raw, err := os.ReadFile(alonzoPath)
+	if err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	block, err := json.Marshal(alonzo.AlonzoGenesisExUnits{
+		Mem:   protocol.Expectation.BudgetPerBlock.Memory,
+		Steps: protocol.Expectation.BudgetPerBlock.Steps,
+	})
+	if err != nil {
+		return err
+	}
+	tx, err := json.Marshal(alonzo.AlonzoGenesisExUnits{
+		Mem:   protocol.Expectation.BudgetPerTx.Memory,
+		Steps: protocol.Expectation.BudgetPerTx.Steps,
+	})
+	if err != nil {
+		return err
+	}
+	fields["maxBlockExUnits"] = block
+	fields["maxTxExUnits"] = tx
+	var extra map[string]json.RawMessage
+	if len(fields["extraConfig"]) != 0 {
+		if err = json.Unmarshal(fields["extraConfig"], &extra); err != nil {
+			return err
+		}
+	}
+	if extra == nil {
+		extra = make(map[string]json.RawMessage)
+	}
+	var models map[string]json.RawMessage
+	if len(extra["costModels"]) != 0 {
+		if err = json.Unmarshal(extra["costModels"], &models); err != nil {
+			return err
+		}
+	}
+	if models == nil {
+		models = make(map[string]json.RawMessage)
+	}
+	model, err := json.Marshal(protocol.CostModel)
+	if err != nil {
+		return err
+	}
+	models[protocol.Expectation.CostModelLanguage] = model
+	extra["costModels"], err = json.Marshal(models)
+	if err != nil {
+		return err
+	}
+	fields["extraConfig"], err = json.Marshal(extra)
+	if err != nil {
+		return err
+	}
+	raw, err = json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(alonzoPath, append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	return ValidatePlutusProtocolGenesis(shelleyPath, alonzoPath, protocol)
+}
+
+func (u ioResolvedExecutionUnits) executionUnits(
+	name string,
+) (PlutusExecutionUnits, error) {
+	memory, err := ioUint64(name+" execution memory", u.Memory)
+	if err != nil {
+		return PlutusExecutionUnits{}, err
+	}
+	steps, err := ioUint64(name+" execution steps", u.Steps)
+	if err != nil {
+		return PlutusExecutionUnits{}, err
+	}
+	if memory == 0 || steps == 0 {
+		return PlutusExecutionUnits{}, errors.New(
+			"resolved IO execution budget is zero",
+		)
+	}
+	return PlutusExecutionUnits{Memory: memory, Steps: steps}, nil
+}
+
+func (p *IOProfilePlutus) budgetStrategy(
+	block, tx PlutusExecutionUnits,
+) (json.RawMessage, PlutusExecutionUnits, error) {
+	var targetPerBlock uint64
+	strategy := map[string]any{"tag": "TargetTxExpenditure"}
+	switch p.Type {
+	case "LimitSaturationLoop":
+	case "LimitTxPerBlock_8":
+		targetPerBlock = 8
+	case "LimitTxPerBlock_4":
+		targetPerBlock = 4
+	default:
+		return nil, PlutusExecutionUnits{}, errors.New(
+			"unsupported resolved IO Plutus calibration type",
+		)
+	}
+	target := tx
+	if targetPerBlock != 0 {
+		strategy = map[string]any{
+			"tag": "TargetTxsPerBlock", "contents": targetPerBlock,
+		}
+		target = PlutusExecutionUnits{
+			Memory: min(block.Memory/targetPerBlock, tx.Memory),
+			Steps:  min(block.Steps/targetPerBlock, tx.Steps),
+		}
+	}
+	raw, err := json.Marshal(strategy)
+	if err != nil {
+		return nil, PlutusExecutionUnits{}, err
+	}
+	raw, err = normalizeJSON(raw)
+	return raw, target, err
+}
+
+type ioProtocolParameters struct {
+	Block                PlutusExecutionUnits
+	Tx                   PlutusExecutionUnits
+	ProtocolVersionMajor uint64
+	ProtocolVersionMinor uint64
+	CostModel            []int64
+	Digest               string
+}
+
+func loadIOProtocolParameters(
+	input IOProfileInput,
+	language string,
+) (ioProtocolParameters, error) {
+	var result ioProtocolParameters
+	if input.Disposition != "artifact" || input.SHA256 == "" {
+		return result, errors.New(
+			"IO Plutus workload lacks checked protocol parameters",
+		)
+	}
+	raw, err := os.ReadFile(input.Path)
+	if err != nil {
+		return result, err
+	}
+	digest := sha256.Sum256(raw)
+	digestText := hex.EncodeToString(digest[:])
+	if digestText != input.SHA256 {
+		return result, errors.New(
+			"IO protocol parameters changed after input validation",
+		)
+	}
+	var document struct {
+		MaxBlockExecutionUnits struct {
+			Memory json.Number `json:"memory"`
+			Steps  json.Number `json:"steps"`
+		} `json:"maxBlockExecutionUnits"`
+		MaxTxExecutionUnits struct {
+			Memory json.Number `json:"memory"`
+			Steps  json.Number `json:"steps"`
+		} `json:"maxTxExecutionUnits"`
+		ProtocolVersion struct {
+			Major json.Number `json:"major"`
+			Minor json.Number `json:"minor"`
+		} `json:"protocolVersion"`
+		CostModels json.RawMessage `json:"costModels"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err = decoder.Decode(&document); err != nil {
+		return result, err
+	}
+	var trailing any
+	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return result, errors.New(
+			"IO protocol parameters have trailing data",
+		)
+	}
+	blockRaw := ioResolvedExecutionUnits{
+		Memory: document.MaxBlockExecutionUnits.Memory,
+		Steps:  document.MaxBlockExecutionUnits.Steps,
+	}
+	txRaw := ioResolvedExecutionUnits{
+		Memory: document.MaxTxExecutionUnits.Memory,
+		Steps:  document.MaxTxExecutionUnits.Steps,
+	}
+	block, err := blockRaw.executionUnits("protocol block")
+	if err != nil {
+		return result, err
+	}
+	tx, err := txRaw.executionUnits("protocol transaction")
+	if err != nil {
+		return result, err
+	}
+	major, err := ioUint64(
+		"protocol major version",
+		document.ProtocolVersion.Major,
+	)
+	if err != nil || major == 0 {
+		if err == nil {
+			err = errors.New("protocol major version is zero")
+		}
+		return result, err
+	}
+	minor, err := ioUint64(
+		"protocol minor version",
+		document.ProtocolVersion.Minor,
+	)
+	if err != nil {
+		return result, err
+	}
+	models, err := decodePlutusCostModels(document.CostModels)
+	if err != nil {
+		return result, err
+	}
+	model := models[language]
+	if len(model) == 0 {
+		return result, errors.New(
+			"checked protocol parameters lack the relevant Plutus cost model",
+		)
+	}
+	return ioProtocolParameters{
+		Block: block, Tx: tx,
+		ProtocolVersionMajor: major,
+		ProtocolVersionMinor: minor,
+		CostModel:            slices.Clone(model),
+		Digest:               digestText,
+	}, nil
 }
 
 func calibratedPlutusRedeemer(
