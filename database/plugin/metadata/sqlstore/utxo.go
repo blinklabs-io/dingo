@@ -2089,22 +2089,8 @@ func utxoOrderingClauses(
 		args = append(args, assetArgs...)
 	}
 	if len(query.AnyAsset) > 0 {
-		identities := make([]string, 0, len(query.AnyAsset))
-		for _, asset := range query.AnyAsset {
-			if len(asset.PolicyID) == 0 {
-				return "", "", nil, models.ErrEmptyAssetPolicyID
-			}
-			if asset.Name == nil {
-				identities = append(identities, "i.policy_id = ?")
-				args = append(args, asset.PolicyID)
-				continue
-			}
-			identities = append(identities, "(i.policy_id = ? AND i.name = ?)")
-			args = append(args, asset.PolicyID, asset.Name)
-		}
-		predicate += utxoHoldsAssetPredicate(
-			"("+strings.Join(identities, " OR ")+")",
-			query.MatchAllAddresses,
+		predicate, args = appendUtxoAnyAssetPredicate(
+			predicate, args, query.AnyAsset, query.MatchAllAddresses,
 		)
 	}
 	if utxoOrderingRanged(query) && len(query.IndexedExactAddress) == 0 {
@@ -2123,6 +2109,53 @@ func utxoOrderingClauses(
 		args = append(args, to.Slot, to.Slot, to.TxIndex)
 	}
 	return from, predicate, args, nil
+}
+
+// appendUtxoAnyAssetPredicate restricts utxo to outputs holding an asset
+// that one of patterns admits. A pattern with neither a policy nor a name
+// admits every asset, so the holdings alone decide.
+func appendUtxoAnyAssetPredicate(
+	predicate string,
+	args []any,
+	patterns []models.UtxoAssetPattern,
+	matchAll bool,
+) (string, []any) {
+	identities := make([]string, 0, len(patterns))
+	identityArgs := make([]any, 0, 2*len(patterns))
+	for _, asset := range patterns {
+		var conds []string
+		if len(asset.PolicyID) > 0 {
+			conds = append(conds, "i.policy_id = ?")
+			identityArgs = append(identityArgs, asset.PolicyID)
+		}
+		if asset.Name != nil {
+			// A name without a policy is served by idx_asset_identity_name.
+			conds = append(conds, "i.name = ?")
+			identityArgs = append(identityArgs, asset.Name)
+		}
+		if len(conds) == 0 {
+			return predicate + utxoHoldsAnyAssetPredicate(matchAll), args
+		}
+		identities = append(identities, "("+strings.Join(conds, " AND ")+")")
+	}
+	predicate += utxoHoldsAssetPredicate(
+		"("+strings.Join(identities, " OR ")+")", matchAll,
+	)
+	return predicate, append(args, identityArgs...)
+}
+
+// utxoHoldsAnyAssetPredicate restricts utxo to outputs holding any native
+// asset.
+func utxoHoldsAnyAssetPredicate(matchAll bool) string {
+	if matchAll {
+		// As in utxoHoldsAssetPredicate: with nothing else narrowing the live
+		// set, read the live holdings and look the UTxOs up by primary key,
+		// so outputs holding no asset are never visited.
+		return " AND utxo.id IN (SELECT h.utxo_id FROM asset_holding h" +
+			" WHERE " + liveUtxoOf("h.utxo_id") + ")"
+	}
+	return " AND EXISTS (SELECT 1 FROM asset_holding h " +
+		"WHERE h.utxo_id = utxo.id)"
 }
 
 // utxoHoldsAssetPredicate restricts utxo to outputs holding an asset_identity
