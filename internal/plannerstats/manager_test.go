@@ -383,3 +383,50 @@ func TestNoRunWithoutStartupOrEpochTrigger(t *testing.T) {
 		)
 	})
 }
+
+// A catch-up request runs a catch-up pass, and requests closer together than
+// CatchUpRequestInterval are dropped rather than queued.
+func TestRequestCatchUpRunsAtMostOncePerInterval(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		u := &countingUpdater{}
+		bus := event.NewEventBus(nil, nil)
+		defer bus.Close()
+		m := NewManager(
+			u,
+			bus,
+			slog.New(slog.NewTextHandler(io.Discard, nil)),
+		)
+		require.NoError(t, m.Start(t.Context()))
+		defer func() { require.NoError(t, m.Stop()) }()
+
+		m.RequestCatchUp()
+		synctest.Wait()
+		require.Equal(t, []string{types.PlannerStatsTriggerCatchUp}, u.seen())
+
+		time.Sleep(CatchUpRequestInterval - time.Second)
+		for range 10 {
+			m.RequestCatchUp()
+		}
+		synctest.Wait()
+		require.Len(t, u.seen(), 1, "a request within the interval must be dropped")
+
+		time.Sleep(time.Second)
+		m.RequestCatchUp()
+		synctest.Wait()
+		require.Equal(
+			t,
+			[]string{
+				types.PlannerStatsTriggerCatchUp,
+				types.PlannerStatsTriggerCatchUp,
+			},
+			u.seen(),
+		)
+	})
+}
+
+func TestRequestCatchUpOnNilManagerDoesNothing(t *testing.T) {
+	t.Parallel()
+	var m *Manager
+	require.NotPanics(t, m.RequestCatchUp)
+}

@@ -122,20 +122,18 @@ type Node struct {
 	chainMempool           sdkchain.Mempool
 	// chainManagerMu guards chainManager against the lifecycle teardown
 	// and rebuild that run while the chain selector's callbacks read it.
-	chainManagerMu       sync.RWMutex
-	chainManager         *chain.ChainManager
-	db                   *database.Database
-	indexerDB            *database.Database
-	indexerStore         *indexerdb.Store
-	releasingBlocks      atomic.Bool
-	indexerWriter        IndexerWriter
-	indexerWakeSub       event.EventSubscriberId
-	afterIndexerRollback func() error             // test hook; see Truncate
-	afterTruncate        func(*database.Database) // test hook; see Truncate
-	ledgerState          *ledger.LedgerState
-	snapshotMgr          *snapshot.Manager
-	utxoSet              *utxoset.Set
-	utxoSetTempDir       string
+	chainManagerMu  sync.RWMutex
+	chainManager    *chain.ChainManager
+	db              *database.Database
+	indexerDB       *database.Database
+	indexerStore    *indexerdb.Store
+	releasingBlocks atomic.Bool
+	indexerWriter   IndexerWriter
+	indexerWakeSub  event.EventSubscriberId
+	ledgerState     *ledger.LedgerState
+	snapshotMgr     *snapshot.Manager
+	utxoSet         *utxoset.Set
+	utxoSetTempDir  string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -155,9 +153,11 @@ type Node struct {
 	durableCloseProgress time.Duration
 	// finishLedgerReimport completes a re-import whose live set swap
 	// finished, recording its Mithril anchor and clearing its marks.
-	finishLedgerReimport    func(ctx context.Context, point ocommon.Point) error
-	dbLifecycleMgr          *dblifecycle.Manager
-	indexerPlannerStatsMgr  *plannerstats.Manager
+	finishLedgerReimport func(ctx context.Context, point ocommon.Point) error
+	dbLifecycleMgr       *dblifecycle.Manager
+	// indexerPlannerStatsMgr is read by the IndexerDB writer's progress hook
+	// while startup sets it.
+	indexerPlannerStatsMgr  atomic.Pointer[plannerstats.Manager]
 	leiosVoteManager        *leios.VoteManager
 	leiosPipelineManager    *leios.PipelineManager
 	leiosAdaptiveEb         *leios.AdaptiveEbController
@@ -342,10 +342,6 @@ type Node struct {
 	peerDisconnectOrder      []string
 	peerDisconnectWake       chan struct{}
 	peerDisconnectWorkerDone chan struct{}
-	// closePeerConnOverride, when set, replaces looking a disconnected peer's
-	// connection up and closing it, so a test can stand in a connection whose
-	// Close waits for one of its callbacks.
-	closePeerConnOverride func(ouroboros.ConnectionId, string)
 
 	// snapshotMu serializes Snapshot calls against each other and against
 	// a concurrent Restore/Truncate (which closes n.db out from under an
@@ -428,6 +424,9 @@ func New(cfg Config) (*Node, error) {
 		))
 	})
 	for capability, selection := range cfg.pluginSelections {
+		if capability == plugin.CapabilityStorageImmutable {
+			selection = n.storageSelections().ImmutableSelection()
+		}
 		// API capabilities are validated against their *merged* config
 		// (shared api.tls defaults folded in) so an invalid
 		// effective TLS policy -- e.g. a partial certificate/key
@@ -1722,7 +1721,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("failed to construct ouroboros: %w", err)
 	}
 	closeOuroboros := func() error {
-		closeErr := closeOuroborosInstance(ouro)
+		closeErr := ouro.Close()
 		if errors.Is(closeErr, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
 			leiosPersistenceDrainConfirmed = false
 		}
@@ -2225,9 +2224,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 		started = append(started, func() {
-			if n.indexerPlannerStatsMgr != nil {
-				_ = n.indexerPlannerStatsMgr.Stop()
-			}
+			_ = n.indexerPlannerStatsMgr.Load().Stop()
 		})
 	}
 

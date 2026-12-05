@@ -187,11 +187,62 @@ func watchTxBuildRollbackMessages(
 	return out, found
 }
 
+// watchTxFilter returns the predicate filter for the transactions of one
+// block.
+type watchTxFilter func(
+	blockTxs []ledger.Transaction,
+) func(ledger.Transaction) bool
+
+// watchTxFilterFor returns the WatchTx filter for predTree; a nil predTree
+// accepts every transaction. Each block gets its own input source, so a
+// transaction can spend an output of an earlier one in the same block.
+func (u *Utxorpc) watchTxFilterFor(
+	ctx context.Context,
+	predTree *txPredicateNode,
+) watchTxFilter {
+	return func(blockTxs []ledger.Transaction) func(ledger.Transaction) bool {
+		if predTree == nil {
+			return func(ledger.Transaction) bool { return true }
+		}
+		inputs := u.newTxInputSource(ctx, blockTxs)
+		return func(tx ledger.Transaction) bool {
+			return u.matchTxPredicateNode(tx, predTree, inputs)
+		}
+	}
+}
+
+// watchTxRangeFilterFor returns a filter for consecutive blocks passed to it
+// oldest first, whose input source also resolves the outputs of every block
+// passed before. Rolling back the ledger removes the outputs of every undone
+// block, so an undone transaction spending an output of an earlier undone
+// block can resolve that input only from the range itself. The source keeps
+// every block it is given, so it is only for the bounded rollback undo walk;
+// the forward stream uses watchTxFilterFor, one source per block.
+func (u *Utxorpc) watchTxRangeFilterFor(
+	ctx context.Context,
+	predTree *txPredicateNode,
+) watchTxFilter {
+	if predTree == nil {
+		return u.watchTxFilterFor(ctx, nil)
+	}
+	inputs := u.newTxInputSource(ctx, nil)
+	return func(blockTxs []ledger.Transaction) func(ledger.Transaction) bool {
+		inputs.addBlock(blockTxs)
+		return func(tx ledger.Transaction) bool {
+			return u.matchTxPredicateNode(tx, predTree, inputs)
+		}
+	}
+}
+
+// watchTxFetchRollbackUndoFromBlocks builds the Undo messages for the blocks
+// from startHash back to rollbackPoint, newest block first. Transactions are
+// matched against predTree with the blocks evaluated oldest first, so an
+// input produced by an earlier undone block resolves as it did on apply.
 func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 	ctx context.Context,
 	startHash []byte,
 	rollbackPoint ocommon.Point,
-	shouldSendTx func(ledger.Transaction) bool,
+	predTree *txPredicateNode,
 ) (msgs []*watch.WatchTxResponse, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -204,8 +255,52 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 		}
 	}()
 
-	hash := append([]byte(nil), startHash...)
+	blocks, err := s.watchTxRollbackBlocks(ctx, startHash, rollbackPoint)
+	if err != nil {
+		return nil, err
+	}
+	filter := s.utxorpc.watchTxRangeFilterFor(ctx, predTree)
+	undone := make([][]*watch.AnyChainTx, len(blocks))
+	for i, block := range slices.Backward(blocks) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(ctx, block)
+		if err != nil {
+			return nil, s.utxorpc.historyExpiredError(err)
+		}
+		appliedTxs, _, err := watchTxBuildForwardMessagesForTransactions(
+			s.version,
+			transactions, block.Slot, block.Number, block.Type, block.Hash,
+			block.Cbor, filter(transactions), s.utxorpc.pointTimestamp,
+		)
+		if err != nil {
+			return nil, err
+		}
+		undone[i] = appliedTxs
+	}
 	out := make([]*watch.WatchTxResponse, 0, 64)
+	for _, appliedTxs := range undone {
+		for _, appliedTx := range slices.Backward(appliedTxs) {
+			out = append(out, &watch.WatchTxResponse{
+				Action: &watch.WatchTxResponse_Undo{
+					Undo: appliedTx,
+				},
+			})
+		}
+	}
+	return out, nil
+}
+
+// watchTxRollbackBlocks returns the blocks from startHash back to, and not
+// including, rollbackPoint, newest first.
+func (s *watchServiceServer) watchTxRollbackBlocks(
+	ctx context.Context,
+	startHash []byte,
+	rollbackPoint ocommon.Point,
+) ([]models.Block, error) {
+	hash := append([]byte(nil), startHash...)
+	var blocks []models.Block
 	// A rollback is at most k blocks deep, so the point sits at depth <= k:
 	// k+1 blocks are read counting the tip, and none beyond that.
 	maxWalkBlocks := max(s.utxorpc.config.LedgerState.SecurityParam(), 0) + 1
@@ -214,7 +309,7 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 			return nil, ctx.Err()
 		}
 		if len(hash) == 0 {
-			return out, nil
+			return blocks, nil
 		}
 		// The blocks being undone were just rolled back, so they are no
 		// longer in the database; the lookup also reads the chain
@@ -241,7 +336,7 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 			ocommon.NewPoint(block.Slot, block.Hash),
 			rollbackPoint,
 		) {
-			return out, nil
+			return blocks, nil
 		}
 		// We walk strictly backward via PrevHash. Once we're at-or-before
 		// rollback slot without exact point match, the rollback point cannot
@@ -249,30 +344,12 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 		if block.Slot < rollbackPoint.Slot ||
 			(block.Slot == rollbackPoint.Slot &&
 				!bytes.Equal(block.Hash, rollbackPoint.Hash)) {
-			return out, nil
+			return blocks, nil
 		}
-		transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(ctx, block)
-		if err != nil {
-			return nil, s.utxorpc.historyExpiredError(err)
-		}
-		appliedTxs, _, err := watchTxBuildForwardMessagesForTransactions(
-			s.version,
-			transactions, block.Slot, block.Number, block.Type, block.Hash,
-			block.Cbor, shouldSendTx, s.utxorpc.pointTimestamp,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for _, appliedTx := range slices.Backward(appliedTxs) {
-			out = append(out, &watch.WatchTxResponse{
-				Action: &watch.WatchTxResponse_Undo{
-					Undo: appliedTx,
-				},
-			})
-		}
+		blocks = append(blocks, block)
 		hash = append([]byte(nil), block.PrevHash...)
 	}
-	return out, fmt.Errorf("rollback fetch exceeded %d blocks", maxWalkBlocks)
+	return nil, fmt.Errorf("rollback fetch exceeded %d blocks", maxWalkBlocks)
 }
 
 // watchServiceServer implements the WatchService API
@@ -389,12 +466,7 @@ func (s *watchServiceServer) WatchTx(
 
 	defer chainIter.Cancel()
 
-	shouldSend := func(tx ledger.Transaction) bool {
-		if predicate == nil {
-			return true
-		}
-		return s.utxorpc.matchTxPredicateNode(tx, predTree)
-	}
+	filter := s.utxorpc.watchTxFilterFor(ctx, predTree)
 	history := make([]watchTxHistoryEntry, 0, 256)
 	historyBytes := newWatchTxHistoryTracker(
 		s.utxorpc.watchHistory,
@@ -450,7 +522,7 @@ func (s *watchServiceServer) WatchTx(
 					ctx,
 					startHash,
 					next.Point,
-					shouldSend,
+					predTree,
 				)
 				if err != nil {
 					s.utxorpc.config.Logger.Error(
@@ -500,7 +572,8 @@ func (s *watchServiceServer) WatchTx(
 			appliedTxs, forwardMsgs, err := watchTxBuildForwardMessagesForTransactions(
 				s.version,
 				transactions, next.Block.Slot, next.Block.Number,
-				next.Block.Type, next.Block.Hash, next.Block.Cbor, shouldSend,
+				next.Block.Type, next.Block.Hash, next.Block.Cbor,
+				filter(transactions),
 				s.utxorpc.pointTimestamp,
 			)
 			if err != nil {

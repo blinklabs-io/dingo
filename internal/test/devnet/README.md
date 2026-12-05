@@ -685,11 +685,10 @@ needs beyond those used elsewhere in this harness. Their implementations live
 in `ledger/queries_stakedistribution.go` and `ledger/queries_utxowhole.go`; this
 scenario exercises both against the reference node at the same acquired point.
 
-Dingo's LocalStateQuery server (`ouroboros/localstatequery.go`) answers every
-query in a session from a ledger snapshot opened at `Acquire`, and
-`Acquire(point)` reads at that block for every query this scenario issues
-(protocol parameters, stake distribution, whole UTxO set, account state and
-stake snapshots). Each `TestLedgerStateConsensus` sample therefore acquires the
+Dingo's LocalStateQuery server (`ouroboros/localstatequery.go`) opens a ledger
+snapshot for a specific-point `Acquire`. This scenario reads protocol
+parameters, stake distribution, the whole UTxO set, account state, and stake
+snapshots at that point. Each `TestLedgerStateConsensus` sample acquires the
 trailing node's tip as a specific point on both producers, so both answers
 describe the same block however far either node advances during the queries.
 If the two nodes have forked, the leading node's `Acquire` fails with

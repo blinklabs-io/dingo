@@ -447,6 +447,9 @@ func liveUtxoMatchesFields(
 			return false, nil, nil
 		}
 	}
+	if len(q.AnyAsset) > 0 && !outputHoldsAnyAsset(out, q.AnyAsset) {
+		return false, nil, nil
+	}
 	if !q.FilterByAsset {
 		return true, out, nil
 	}
@@ -465,6 +468,37 @@ func liveUtxoMatchesFields(
 		}
 	}
 	return false, nil, nil
+}
+
+func outputHoldsAnyAsset(
+	out lcommon.TransactionOutput,
+	patterns []models.UtxoAssetPattern,
+) bool {
+	assets := out.Assets()
+	if assets == nil {
+		return false
+	}
+	for _, p := range patterns {
+		var policies []lcommon.Blake2b224
+		if len(p.PolicyID) > 0 {
+			var policy lcommon.Blake2b224
+			if len(p.PolicyID) != len(policy) {
+				continue
+			}
+			copy(policy[:], p.PolicyID)
+			policies = []lcommon.Blake2b224{policy}
+		} else {
+			policies = assets.Policies()
+		}
+		for _, policy := range policies {
+			for _, name := range assets.Assets(policy) {
+				if p.Name == nil || bytes.Equal(name, p.Name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // InlineDatums returns the inline datums of live outputs, one per hash and

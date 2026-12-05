@@ -51,7 +51,7 @@ func TestNewRefusesEnabledAPIProviderAboveStorageTier(t *testing.T) {
 
 	n, err := New(storageRequirementsTestConfig(
 		WithStorageMode(StorageModeCore),
-		WithBlockfrostPort(13000),
+		withBuiltinAPIPort(plugin.CapabilityAPIBlockfrost, 13000),
 	))
 	require.Nil(t, n)
 	require.ErrorContains(t, err, `api.blockfrost/builtin requires "api"`)

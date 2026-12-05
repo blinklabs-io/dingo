@@ -255,7 +255,7 @@ func (o *Ouroboros) stopOutboundChainsync(
 	if cs := conn.ChainSync(); cs != nil && cs.Client != nil {
 		drainCtx, cancel := context.WithTimeout(
 			ctx,
-			o.chainsyncDemotionTimeout(),
+			defaultChainsyncDemotionTimeout,
 		)
 		err := cs.Client.StopAfterDrain(drainCtx)
 		cancel()
@@ -273,9 +273,6 @@ func (o *Ouroboros) stopOutboundChainsync(
 			o.chainsyncState.RemoveClientConnId(connId)
 			o.releaseChainsyncPeerState(connId)
 			o.csjForget(connId) //nolint:contextcheck // A dynamo rotation outlives this stop.
-			if hook := o.chainsyncClientStoppedHook; hook != nil {
-				hook(connId)
-			}
 			_ = connmanager.CloseOuroborosConn(ctx, conn)
 			return
 		}
@@ -283,9 +280,6 @@ func (o *Ouroboros) stopOutboundChainsync(
 	o.chainsyncState.RemoveClientConnId(connId)
 	o.releaseChainsyncPeerState(connId)
 	o.csjForget(connId) //nolint:contextcheck // A dynamo rotation outlives this stop.
-	if hook := o.chainsyncClientStoppedHook; hook != nil {
-		hook(connId)
-	}
 	o.config.Logger.Debug(
 		"stopped chainsync client",
 		"component", "network",
@@ -293,16 +287,9 @@ func (o *Ouroboros) stopOutboundChainsync(
 	)
 }
 
-// chainsyncDemotionTimeout bounds how long a peer may take to hand ChainSync
-// agency back when its client is stopped. It stays under the ChainSync
-// MustReply/CanAwait timers, which a quiet tip can legitimately approach.
-func (o *Ouroboros) chainsyncDemotionTimeout() time.Duration {
-	if o.demotionTimeout > 0 {
-		return o.demotionTimeout
-	}
-	return defaultChainsyncDemotionTimeout
-}
-
+// defaultChainsyncDemotionTimeout bounds how long a peer may take to hand
+// ChainSync agency back. It stays below the protocol's MustReply/CanAwait
+// timers.
 const defaultChainsyncDemotionTimeout = 75 * time.Second
 
 // releaseChainsyncPeerState drops the per-connection ChainSync bookkeeping

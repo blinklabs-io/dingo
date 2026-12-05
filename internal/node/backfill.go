@@ -82,16 +82,6 @@ type Backfill struct {
 	// batchTxnEstimatedBytes includes encoded blocks and rows already flushed
 	// from the accumulator into the still-open SQL transaction.
 	batchTxnEstimatedBytes int64
-	// decodeWorkers overrides the number of goroutines IndexBlocks decodes
-	// blocks on. Zero sizes it from GOMAXPROCS; tests set it to observe the
-	// workers independently of the host.
-	decodeWorkers  int
-	computeOffsets func(
-		uint64,
-		[]byte,
-		[]byte,
-		gledger.Block,
-	) (*database.BlockIngestionResult, error)
 
 	// Running state tracked across blocks.
 	currentPParams lcommon.ProtocolParameters
@@ -706,20 +696,6 @@ func (b *Backfill) processBlockGovernanceLevel(
 		return fmt.Errorf("governance transaction effects: %w", err)
 	}
 	return nil
-}
-
-func (b *Backfill) computeBlockOffsets(
-	slot uint64,
-	hash, blockCbor []byte,
-	block gledger.Block,
-) (*database.BlockIngestionResult, error) {
-	if b.computeOffsets != nil {
-		return b.computeOffsets(slot, hash, blockCbor, block)
-	}
-	return database.NewBlockIndexer(slot, hash).ComputeOffsets(
-		blockCbor,
-		block,
-	)
 }
 
 // storedTransaction is a transaction of a block with the bodies it applies,

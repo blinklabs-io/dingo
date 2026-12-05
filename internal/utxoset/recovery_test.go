@@ -56,7 +56,9 @@ func openRecoverySet(
 	cfg utxoset.Config,
 ) *utxoset.Set {
 	t.Helper()
-	cfg.Dir = t.TempDir()
+	if cfg.Dir == "" {
+		cfg.Dir = t.TempDir()
+	}
 	set, err := utxoset.Open(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = set.Close() })

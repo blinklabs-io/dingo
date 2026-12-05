@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -30,6 +32,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type migrationFixtureFault uint8
+
+const (
+	noMigrationFault migrationFixtureFault = iota
+	failReadingLiveRows
+	loseBootstrapWriteResponse
+	failWritingMigratedMark
+	failDeletingProgress
+)
+
+var errMigrationInterrupted = errors.New("migration interrupted")
+
 // sqlFixture is a metadata store holding a UTxO set in its utxo rows.
 type sqlFixture struct {
 	ledgerdb.LedgerDB
@@ -38,6 +52,7 @@ type sqlFixture struct {
 	rows   []*models.Utxo
 	sync   map[string]string
 	marked bool
+	fault  migrationFixtureFault
 	// flaky makes every scan after the first return different CBOR.
 	flaky bool
 	scans int
@@ -66,6 +81,7 @@ func (f *sqlFixture) IterateLiveUtxos(
 	rows := append([]*models.Utxo(nil), f.rows...)
 	f.scans++
 	flaky := f.flaky && f.scans > 1
+	failedRead := f.fault == failReadingLiveRows && f.scans == 1
 	f.mu.Unlock()
 	for _, r := range rows {
 		u := *r
@@ -75,6 +91,9 @@ func (f *sqlFixture) IterateLiveUtxos(
 		if err := fn(&u); err != nil {
 			return err
 		}
+	}
+	if failedRead {
+		return errMigrationInterrupted
 	}
 	return nil
 }
@@ -93,12 +112,19 @@ func (f sqlStore) SetSyncState(_ context.Context, k, v string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sync[k] = v
+	// The bootstrap record can survive even if the caller lost the response.
+	if f.fault == loseBootstrapWriteResponse && strings.HasPrefix(v, "bootstrapped:") {
+		return errMigrationInterrupted
+	}
 	return nil
 }
 
 func (f sqlStore) DeleteSyncState(_ context.Context, k string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.fault == failDeletingProgress {
+		return errMigrationInterrupted
+	}
 	delete(f.sync, k)
 	return nil
 }
@@ -124,12 +150,15 @@ func newSQLFixture(outputs int) *sqlFixture {
 	return f
 }
 
-func (f *sqlFixture) env(hook func(string) error) utxoset.MigrationEnv {
+func (f *sqlFixture) env() utxoset.MigrationEnv {
 	return utxoset.MigrationEnv{
 		Store: sqlStore{f},
 		Mark: func(context.Context) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			if f.fault == failWritingMigratedMark {
+				return errMigrationInterrupted
+			}
 			f.marked = true
 			return nil
 		},
@@ -138,7 +167,6 @@ func (f *sqlFixture) env(hook func(string) error) utxoset.MigrationEnv {
 			defer f.mu.Unlock()
 			return f.marked, nil
 		},
-		Hook: hook,
 	}
 }
 
@@ -177,7 +205,7 @@ func TestMigrateFromSQLMovesTheUtxoSet(t *testing.T) {
 	f := newSQLFixture(outputs)
 	set := openMigrationSet(t, t.TempDir())
 	t.Cleanup(func() { _ = set.Close() })
-	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)))
+	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env()))
 	requireMigrated(t, set, f, outputs)
 }
 
@@ -186,60 +214,60 @@ func TestMigrateFromSQLMovesTheUtxoSet(t *testing.T) {
 func TestMigrateFromSQLFinishesAMigrationStoppedBeforeTheMark(t *testing.T) {
 	t.Parallel()
 	const outputs = 25
-	errCrash := errors.New("crash")
 	f := newSQLFixture(outputs)
 	set := openMigrationSet(t, t.TempDir())
 	t.Cleanup(func() { _ = set.Close() })
-	require.ErrorIs(t, set.MigrateFromSQL(t.Context(), f, f.env(
-		func(step string) error {
-			if step == "marked" {
-				return errCrash
-			}
-			return nil
-		},
-	)), errCrash)
+	f.fault = failWritingMigratedMark
+	require.ErrorIs(t, set.MigrateFromSQL(t.Context(), f, f.env()), errMigrationInterrupted)
+	f.fault = noMigrationFault
 
-	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)))
+	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env()))
 	requireMigrated(t, set, f, outputs)
-	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)), "finished")
+	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env()), "finished")
 }
 
-// A stop between any two steps, as a crash would cause, leaves the metadata
-// store intact, and the next run finishes the migration.
-func TestMigrateFromSQLResumesAfterACrashAtEveryStep(t *testing.T) {
+// A storage error leaves the source rows intact and the next run
+// finishes the migration from the recorded progress.
+func TestMigrateFromSQLResumesAfterStorageFaults(t *testing.T) {
 	t.Parallel()
 	const outputs = 25
-	errCrash := errors.New("crash")
-	for _, step := range []string{
-		"scanned", "bootstrapped", "verified", "committed", "marked",
+	for _, tc := range []struct {
+		name  string
+		fault migrationFixtureFault
+	}{
+		{name: "scanned", fault: failReadingLiveRows},
+		{name: "bootstrapped", fault: loseBootstrapWriteResponse},
+		{name: "committed", fault: failWritingMigratedMark},
+		{name: "marked", fault: failDeletingProgress},
 	} {
-		t.Run(step, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newSQLFixture(outputs)
+			f.fault = tc.fault
 			dir := t.TempDir()
 			set := openMigrationSet(t, dir)
-			err := set.MigrateFromSQL(t.Context(), f, f.env(
-				func(s string) error {
-					if s == step {
-						return errCrash
-					}
-					return nil
-				},
-			))
-			require.ErrorIs(t, err, errCrash)
-			switch step {
-			case "scanned", "bootstrapped", "verified", "committed":
-				require.False(t, f.marked, "marked before the crash point")
-				require.Equal(t, outputs, f.remaining())
+			t.Cleanup(func() { _ = set.Close() })
+			err := set.MigrateFromSQL(t.Context(), f, f.env())
+			require.ErrorIs(t, err, errMigrationInterrupted)
+			require.Equal(t, tc.fault == failDeletingProgress, f.marked)
+			require.Equal(t, outputs, f.remaining())
+			progress, err := sqlStore{f}.GetSyncState(t.Context(), utxoset.MigrationSyncKey)
+			require.NoError(t, err)
+			switch tc.fault {
+			case failReadingLiveRows:
+				require.Empty(t, progress)
+			case loseBootstrapWriteResponse:
+				require.Equal(t, fmt.Sprintf("bootstrapped:%d:%x", f.tip.Slot, f.tip.Hash), progress)
 			default:
-				require.Equal(t, outputs, f.remaining())
+				require.Equal(t, "committed", progress)
 			}
 			require.NoError(t, set.Close())
 
-			set = openMigrationSet(t, dir)
-			t.Cleanup(func() { _ = set.Close() })
-			require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)))
-			requireMigrated(t, set, f, outputs)
+			f.fault = noMigrationFault
+			reopened := openMigrationSet(t, dir)
+			t.Cleanup(func() { _ = reopened.Close() })
+			require.NoError(t, reopened.MigrateFromSQL(t.Context(), f, f.env()))
+			requireMigrated(t, reopened, f, outputs)
 		})
 	}
 }
@@ -249,18 +277,12 @@ func TestMigrateFromSQLResumesAfterACrashAtEveryStep(t *testing.T) {
 func TestMigrateFromSQLRebuildsAKeptSetThatDiffers(t *testing.T) {
 	t.Parallel()
 	const outputs = 12
-	errCrash := errors.New("crash")
 	f := newSQLFixture(outputs)
 	dir := t.TempDir()
 	set := openMigrationSet(t, dir)
-	require.ErrorIs(t, set.MigrateFromSQL(t.Context(), f, f.env(
-		func(s string) error {
-			if s == "bootstrapped" {
-				return errCrash
-			}
-			return nil
-		},
-	)), errCrash)
+	f.fault = loseBootstrapWriteResponse
+	require.ErrorIs(t, set.MigrateFromSQL(t.Context(), f, f.env()), errMigrationInterrupted)
+	f.fault = noMigrationFault
 	// An extra output at the same tip: the kept set no longer matches.
 	tip := slotPoint(50)
 	require.NoError(t, set.ApplyUtxoChanges(&tip, []ledger.UtxoEvent{{
@@ -273,7 +295,7 @@ func TestMigrateFromSQLRebuildsAKeptSetThatDiffers(t *testing.T) {
 	require.NoError(t, set.Close())
 	set = openMigrationSet(t, dir)
 	t.Cleanup(func() { _ = set.Close() })
-	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)))
+	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env()))
 	requireMigrated(t, set, f, outputs)
 }
 
@@ -285,7 +307,7 @@ func TestMigrateFromSQLRefusesToMarkAMismatch(t *testing.T) {
 	f.flaky = true
 	set := openMigrationSet(t, t.TempDir())
 	t.Cleanup(func() { _ = set.Close() })
-	err := set.MigrateFromSQL(t.Context(), f, f.env(nil))
+	err := set.MigrateFromSQL(t.Context(), f, f.env())
 	require.ErrorContains(t, err, "does not match")
 	require.False(t, f.marked)
 	require.Equal(t, 8, f.remaining())
@@ -299,7 +321,7 @@ func TestMigrateFromSQLChecksFreeSpace(t *testing.T) {
 	f := newSQLFixture(8)
 	set := openMigrationSet(t, t.TempDir())
 	t.Cleanup(func() { _ = set.Close() })
-	env := f.env(nil)
+	env := f.env()
 	env.FreeBytes = func() (uint64, error) { return 1, nil }
 	err := set.MigrateFromSQL(t.Context(), f, env)
 	require.ErrorIs(t, err, utxoset.ErrMigrationInsufficientSpace)
@@ -337,7 +359,7 @@ func TestMigrateFromSQLKeepsAMatchingSetAndItsJournal(t *testing.T) {
 	set := openMigrationSet(t, t.TempDir())
 	t.Cleanup(func() { _ = set.Close() })
 	applyFixtureRows(t, set, f)
-	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)))
+	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env()))
 	requireMigrated(t, set, f, outputs)
 	_, err := set.Rollback(slotPoint(f.tip.Slot - 2))
 	require.NoError(t, err, "the migration dropped the set's rollback journal")
@@ -368,7 +390,7 @@ func TestMigrateFromSQLCountsTheBuiltSetInItsSpaceCheck(t *testing.T) {
 	require.NoError(t, set.Close())
 	set = openMigrationSet(t, dir)
 	t.Cleanup(func() { _ = set.Close() })
-	env := f.env(nil)
+	env := f.env()
 	env.FreeBytes = func() (uint64, error) { return 0, nil }
 	err := set.MigrateFromSQL(t.Context(), f, env)
 	require.NotErrorIs(t, err, utxoset.ErrMigrationInsufficientSpace)
@@ -381,18 +403,12 @@ func TestMigrateFromSQLCountsTheBuiltSetInItsSpaceCheck(t *testing.T) {
 func TestMigrateFromSQLChecksAgainWhenResumedFromCommitBeforeTheMark(t *testing.T) {
 	t.Parallel()
 	const outputs = 12
-	errCrash := errors.New("crash")
 	f := newSQLFixture(outputs)
 	dir := t.TempDir()
 	set := openMigrationSet(t, dir)
-	require.ErrorIs(t, set.MigrateFromSQL(t.Context(), f, f.env(
-		func(s string) error {
-			if s == "committed" {
-				return errCrash
-			}
-			return nil
-		},
-	)), errCrash)
+	f.fault = failWritingMigratedMark
+	require.ErrorIs(t, set.MigrateFromSQL(t.Context(), f, f.env()), errMigrationInterrupted)
+	f.fault = noMigrationFault
 	require.False(t, f.marked)
 	tip := slotPoint(50)
 	require.NoError(t, set.ApplyUtxoChanges(&tip, []ledger.UtxoEvent{{
@@ -406,6 +422,6 @@ func TestMigrateFromSQLChecksAgainWhenResumedFromCommitBeforeTheMark(t *testing.
 
 	set = openMigrationSet(t, dir)
 	t.Cleanup(func() { _ = set.Close() })
-	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env(nil)))
+	require.NoError(t, set.MigrateFromSQL(t.Context(), f, f.env()))
 	requireMigrated(t, set, f, outputs)
 }

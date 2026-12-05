@@ -45,7 +45,9 @@ func TestHeaderStateResolvesRegisteredPoolVrfKey(t *testing.T) {
 	t.Parallel()
 	block := createTestBlock(t, [32]byte{72}, 0, tamperNone)
 	ls, db := newPoolVrfHeaderLedger(t, block)
-	require.NoError(t, ls.verifyBlockHeaderState(block.block, 5, false))
+	require.NoError(t, ls.verifyBlockHeaderStateWithCache(
+		t.Context(), block.block, 5, ls.epochCacheSnapshot(), false,
+	))
 	_, err := seedDB(t, db).GetPoolVrfState(
 		context.Background(),
 		lcommon.PoolKeyHash{0xff},
@@ -61,7 +63,9 @@ func TestPoolVrfReadFailuresRemainLocalStateErrors(t *testing.T) {
 			t.Parallel()
 			block := createTestBlock(t, [32]byte{73}, 0, tamperNone)
 			ls, _ := newPoolVrfHeaderLedger(t, block)
-			require.NoError(t, ls.verifyBlockHeaderState(block.block, 5, false))
+			require.NoError(t, ls.verifyBlockHeaderStateWithCache(
+				t.Context(), block.block, 5, ls.epochCacheSnapshot(), false,
+			))
 			key := block.block.IssuerVkey().Hash()
 			faults := fxFaultedLedger(t, ls, SetFaultsForTest{})
 			switch fault {
@@ -79,7 +83,9 @@ func TestPoolVrfReadFailuresRemainLocalStateErrors(t *testing.T) {
 			case "storage failure":
 				faults.Pool = errInjectedStorage
 			}
-			err := ls.verifyBlockHeaderState(block.block, 5, false)
+			err := ls.verifyBlockHeaderStateWithCache(
+				t.Context(), block.block, 5, ls.epochCacheSnapshot(), false,
+			)
 			require.ErrorIs(t, err, errHeaderStateLookupFailed)
 			require.False(t, headerFailureBlamesPeer(err))
 			if faults.Pool != nil {

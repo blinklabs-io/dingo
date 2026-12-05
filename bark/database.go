@@ -865,7 +865,7 @@ func (h *databaseServiceHandler) snapshotCatalogPage(
 			return nil, "", connect.NewError(connect.CodeAborted, err)
 		}
 		// entries == nil distinguishes a total failure (the catalog root
-		// itself is unreadable) from lifecycle.ListSnapshots' own
+		// itself is unreadable) from lifecycle.ListSnapshotsContext's own
 		// per-entry-problem case, where it still returns every
 		// successfully-read entry alongside an errors.Join of whatever
 		// individual manifests it couldn't read (see its doc comment). One
@@ -1416,7 +1416,7 @@ func (h *databaseServiceHandler) DeleteSnapshot(
 
 // verifySnapshotIntegrity performs a full restore of the snapshot at
 // snapshotDir into a throwaway directory under workParent, reusing
-// lifecycle.Restore's existing validation (manifest checksum, both
+// lifecycle.RestoreValidated's existing validation (manifest checksum, both
 // stores' restore, database.New's startup consistency checks, and a tip
 // comparison) as the actual integrity check, rather than duplicating any
 // of that logic. The throwaway directory is always removed before
@@ -1426,7 +1426,7 @@ func (h *databaseServiceHandler) DeleteSnapshot(
 // snapshot directory rather than the system temp directory. The restore
 // target is a child of the throwaway directory so that its staging, payload
 // and rollback siblings are removed with it; the throwaway directory holds
-// no manifest, so lifecycle.ListSnapshots never reports it.
+// no manifest, so lifecycle.ListSnapshotsContext never reports it.
 func verifySnapshotIntegrity(
 	ctx context.Context,
 	registry *lifecycle.DestinationRegistry,
@@ -1447,7 +1447,7 @@ func verifySnapshotIntegrity(
 	}
 	defer os.RemoveAll(tempDir)
 	// A fresh, single-use plugin host built just for this verification
-	// restore, per lifecycle.Restore's doc comment on why database/lifecycle
+	// restore, per lifecycle.RestoreValidated's doc comment on why database/lifecycle
 	// never builds one itself.
 	host, err := internalplugins.NewHost()
 	if err != nil {
@@ -1535,7 +1535,7 @@ func (h *databaseServiceHandler) VerifySnapshot(
 // one exists, otherwise the cloud copy — so a snapshot
 // ListAvailableSnapshots surfaced as cloud-only can actually be restored
 // through bark, not just the offline `dingo database restore <cloud-uri>`
-// CLI. lifecycle.Restore already knows how to download a cloud URI
+// CLI. lifecycle.RestoreValidated already knows how to download a cloud URI
 // source itself, so this needs no further change once the source is
 // resolved.
 //

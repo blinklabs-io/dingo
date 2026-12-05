@@ -255,7 +255,7 @@ Cardano domains:
 | **Pool Performance** | *"Inspect recent performance, pledge, and rewards for pool 003A75D8..."* | `get_pool_performance` | `{"pool_id": "003A75D8...", "limit": 10}` | Reads recorded epoch reward and stake snapshots; `limit` defaults to 10 and is capped at 50 epochs. Stake and pledge amounts are lovelace. |
 | **Delegator Status** | *"What account fields are indexed for this stake key?"* | `get_account` | `{"stake_address_or_credential": "stake_test1..."}` | Decodes the Bech32 stake credential and returns its stored account row. |
 | **Epoch Randomness** | *"What are the active epoch randomness nonces for slot leader checks?"* | `get_epoch_summary` | `{}` | Returns epoch boundary summary, active epoch number, and the epoch's block count: from the IndexerDB on an API node, from the ledger's retained window on a core node. |
-| **OpCert Sequences** | *"Verify pool operational certificate counter sequence numbers."* | `sqlite_query` | `{"query": "SELECT pool_key_hash, latest_op_cert_sequence FROM pool LIMIT 5"}` | Reads the IndexerDB's pool rows for each pool's latest operational certificate counter. |
+| **OpCert Sequences** | *"Inspect stored pool operational certificate counters."* | `sqlite_query` | `{"query": "SELECT pool_key_hash, latest_op_cert_sequence FROM pool LIMIT 5"}` | Returns the signed SQLite encoding of each pool's latest counter. The IndexerDB flips the sign bit to preserve ledger ordering. |
 | **Node Identity** | *"How does Dingo identify itself and comply with Minor 69?"* | `get_node_info` | `{"topic": "identity"}` | Returns official markdown guide detailing pure-Go block header minting and identity. |
 
 ### 3. Decentralized Exchange & Liquidity
@@ -740,17 +740,15 @@ Retrieves current active protocol parameters governing ledger consensus, fee
 computation, and Plutus execution. Explicit `epoch` requests return an
 unsupported error; the tool does not forecast or label current values as
 historical parameters:
-- **Linear Fee Formula**: Base linear parameters $a$ (`min_fee_a`) and $b$
-  (`min_fee_b`) for calculating minimum transaction fee ($\text{fee} = a \times
-  \text{size}(tx) + b$).
+- **Linear Fee Formula**. The linear fee component uses $a$ (`min_fee_a`)
+  and $b$ (`min_fee_b`) as $a \times \text{size}(tx) + b$.
 - **Min UTxO Value**: Shelley/Allegra/Mary report `min_utxo_value` in Lovelace;
   Alonzo reports `coins_per_utxo_word` in Lovelace per 8-byte word;
   Babbage/Conway/Dijkstra report `coins_per_utxo_byte` in Lovelace per byte.
 - **Plutus Execution Unit Prices**: Step price per CPU unit and memory unit
   fractions for Plutus script validation.
-- **Execution Budget Caps**: Maximum ExUnits allowable per individual
-  transaction and per block (`max_tx_ex_mem`, `max_tx_ex_steps`,
-  `max_block_ex_mem`, `max_block_ex_steps`).
+- **Execution Budget Caps** for a single transaction (`max_tx_ex_mem` and
+  `max_tx_ex_steps`).
 - **Collateral & Security Constraints**: Minimum collateral percentage (e.g.
   150%) and maximum collateral inputs (`max_collateral_inputs`).
 - **Voltaire Governance Deposits**: Minimum DRep registration deposit
@@ -784,20 +782,19 @@ without relying on average asset sizes.
 Inspects Dingo's live in-memory transaction buffer (mempool) awaiting inclusion
 in upcoming forged blocks:
 - **Global Mempool Health (when called with `{}`)**:
-  - `pending_tx_count`: Total number of validated transactions currently queued
+  - **Pending Transactions** counts validated transactions currently queued
     in memory.
-  - `mempool_bytes`: Bytes retained by buffered transactions (CBOR plus decoded
-    outputs), the figure capacity and admission are measured against.
-  - `max_mempool_bytes`: Maximum memory pool capacity currently in force
+  - **Buffered Volume** reports the bytes retained by transactions, including
+    CBOR and decoded outputs.
+  - **Mempool Capacity** reports the current capacity
     (default 1 MiB in standard modes; 25 MiB in Leios while the epoch's
     committee can reach its quorum, 1 MiB until then).
-  - `saturation_pct`: Real-time percentage saturation of the node's mempool
-    buffer.
-  - `transactions`: The first `limit` pending transactions (default 10, at
+  - **Saturation** reports buffered volume as a percentage of capacity.
+  - The table lists the first `limit` pending transactions (default 10, at
     most 50) in queue order, with hash, size in bytes, type, and age.
 - **Single Transaction Inspection (when called with `{"tx_hash": "..."}`)**:
-  - Verifies whether an emitted transaction has been admitted into the local
-    mempool, its queued slot, fee, and byte size.
+  - Reports whether the transaction is currently in the local mempool. A
+    present transaction includes its type, CBOR byte size, and timestamp.
 
 ### Cryptographic Address Inspection
 

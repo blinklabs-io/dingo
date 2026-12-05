@@ -741,13 +741,6 @@ func (s *Store) RebuildRewardLiveStake(
 // total work stays linear in the key count.
 const rewardLiveStakeRebuildBatch = 20_000
 
-func (s *Store) rewardLiveStakeBatch() int {
-	if s.rewardLiveStakeBatchSize > 0 {
-		return s.rewardLiveStakeBatchSize
-	}
-	return rewardLiveStakeRebuildBatch
-}
-
 // rewardLiveStakeProgressInterval throttles the rebuild's Info progress log.
 const rewardLiveStakeProgressInterval = 10 * time.Second
 
@@ -1033,7 +1026,7 @@ func (s *Store) rebuildRewardLiveStakeRows(
 			return err
 		}
 		hi, err := nextRewardLiveStakeBatchEnd(
-			ctx, db, lo, s.rewardLiveStakeBatch(),
+			ctx, db, lo, rewardLiveStakeRebuildBatch,
 		)
 		if err != nil {
 			return err
@@ -1138,7 +1131,7 @@ func (s *Store) rebuildRewardLiveStakeRange(
 	credentials := make(
 		[]rewardLiveStakeCredential,
 		0,
-		s.rewardLiveStakeBatch(),
+		rewardLiveStakeRebuildBatch,
 	)
 	for rows.Next() {
 		var credential rewardLiveStakeCredential
@@ -1321,7 +1314,7 @@ SELECT EXISTS (
 				tag: tag, key: bytes.Clone(key),
 			})
 			stakes[rewardLiveStakeKey(tag, key)] = lovelace
-			if len(pending) >= s.rewardLiveStakeBatch() {
+			if len(pending) >= rewardLiveStakeRebuildBatch {
 				return flush()
 			}
 			return nil
@@ -1801,9 +1794,6 @@ func (s *Store) GetLiveStakeInputsForPools(
 		pending, err = s.pendingRewardCreditTotals(ctx, db)
 		if err != nil {
 			return nil, fmt.Errorf("GetLiveStakeInputsForPools: %w", err)
-		}
-		if s.liveStakePendingTotalsRead != nil {
-			s.liveStakePendingTotalsRead()
 		}
 	}
 	chunkSize := s.dialect.ParameterLimit()

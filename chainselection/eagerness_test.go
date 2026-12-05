@@ -20,6 +20,7 @@ import (
 	"iter"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -495,12 +496,6 @@ func TestAwaitEagernessLimitRejectsHeaderWhenSenderIsRemoved(t *testing.T) {
 	}
 }
 
-type atomicClock struct{ nanos atomic.Int64 }
-
-func (c *atomicClock) Now() time.Time { return time.Unix(0, c.nanos.Load()) }
-
-func (c *atomicClock) Advance(d time.Duration) { c.nanos.Add(int64(d)) }
-
 func pausedWaiters(cs *ChainSelector, connId ouroboros.ConnectionId) int {
 	cs.mutex.RLock()
 	defer cs.mutex.RUnlock()
@@ -523,57 +518,51 @@ func (cs *ChainSelector) withinEagernessLimit(
 // both are released with no new evidence.
 func TestAwaitEagernessLimitPauseDoesNotAgePeersStale(t *testing.T) {
 	t.Parallel()
-	clock := &atomicClock{}
-	clock.nanos.Store(time.Now().UnixNano())
-	cs := NewChainSelector(ChainSelectorConfig{
-		GenesisMode:       true,
-		SecurityParam:     loeTestK,
-		StaleTipThreshold: time.Second,
-	})
-	installFakeClock2(cs, clock.Now)
-	a := newTestConnectionId(1)
-	b := newTestConnectionId(2)
-	feedLoEChain(cs, a, "c", 1, 10)
-	feedLoEChain(cs, b, "c", 1, 10)
-	feedLoEChain(cs, a, "a", 11, 16)
-	feedLoEChain(cs, b, "b", 11, 16)
-	cs.SetLocalTip(loeTip("c", 10))
-	require.Equal(t, uint64(10+loeTestK), cs.EagernessLimit().BlockNumber)
 
-	for i, connId := range []ouroboros.ConnectionId{a, b} {
-		prefix := "a"
-		if connId == b {
-			prefix = "b"
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			GenesisMode:       true,
+			SecurityParam:     loeTestK,
+			StaleTipThreshold: time.Second,
+		})
+		a := newTestConnectionId(1)
+		b := newTestConnectionId(2)
+		feedLoEChain(cs, a, "c", 1, 10)
+		feedLoEChain(cs, b, "c", 1, 10)
+		feedLoEChain(cs, a, "a", 11, 16)
+		feedLoEChain(cs, b, "b", 11, 16)
+		cs.SetLocalTip(loeTip("c", 10))
+		require.Equal(t, uint64(10+loeTestK), cs.EagernessLimit().BlockNumber)
+
+		for i, connId := range []ouroboros.ConnectionId{a, b} {
+			prefix := "a"
+			if connId == b {
+				prefix = "b"
+			}
+			tip := loeTip(prefix, 17)
+			require.True(t, cs.PreparePeerTipAdmission(PeerTipUpdateEvent{
+				ConnectionId: connId,
+				AdmissionID:  uint64(i + 1),
+				Tip:          tip,
+				ObservedTip:  tip,
+			}))
 		}
-		tip := loeTip(prefix, 17)
-		require.True(t, cs.PreparePeerTipAdmission(PeerTipUpdateEvent{
-			ConnectionId: connId,
-			AdmissionID:  uint64(i + 1),
-			Tip:          tip,
-			ObservedTip:  tip,
-		}))
-	}
 
-	doneA := awaitAsync(t.Context(), cs, a, 16)
-	doneB := awaitAsync(t.Context(), cs, b, 16)
-	require.Eventually(t, func() bool {
-		return pausedWaiters(cs, a) == 1 && pausedWaiters(cs, b) == 1
-	}, 10*time.Second, time.Millisecond)
+		doneA := awaitAsync(t.Context(), cs, a, 16)
+		doneB := awaitAsync(t.Context(), cs, b, 16)
+		synctest.Wait()
+		require.Equal(t, 1, pausedWaiters(cs, a))
+		require.Equal(t, 1, pausedWaiters(cs, b))
 
-	clock.Advance(10 * time.Second)
-	cs.cleanupStalePeers()
-	assert.Equal(t, 2, cs.PeerCount(),
-		"a paused peer was removed as very stale")
-	assert.False(t, cs.withinEagernessLimit(a, 16, nil))
-	assert.False(t, cs.withinEagernessLimit(b, 16, nil))
-	requireStillBlocked(t, doneA)
-	requireStillBlocked(t, doneB)
-}
-
-func installFakeClock2(cs *ChainSelector, now func() time.Time) {
-	cs.mutex.Lock()
-	cs.nowFn = now
-	cs.mutex.Unlock()
+		time.Sleep(10 * time.Second)
+		cs.cleanupStalePeers()
+		assert.Equal(t, 2, cs.PeerCount(),
+			"a paused peer was removed as very stale")
+		assert.False(t, cs.withinEagernessLimit(a, 16, nil))
+		assert.False(t, cs.withinEagernessLimit(b, 16, nil))
+		requireStillBlocked(t, doneA)
+		requireStillBlocked(t, doneB)
+	})
 }
 
 // A requester that the selection view excludes still counts for its own

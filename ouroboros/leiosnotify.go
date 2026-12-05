@@ -1456,7 +1456,7 @@ func (o *Ouroboros) startLeiosTxFetchAttempt(
 ) {
 	candidate.attemptCtx, candidate.attemptDone = context.WithTimeout(
 		candidate.ctx,
-		o.leiosTxFetchAttemptTimeout(),
+		leiosBackfillPerAttemptTimeout,
 	)
 	go func() {
 		<-candidate.attemptCtx.Done()
@@ -1476,9 +1476,6 @@ func (o *Ouroboros) launchLeiosTxFetchOwner(
 	key string,
 	candidate *leiosTxFetchCandidate,
 ) {
-	if o.leiosTxFetchBeforeLaunch != nil {
-		o.leiosTxFetchBeforeLaunch()
-	}
 	if candidate.canceled() {
 		o.finishLeiosTxFetch(key, candidate, false)
 		candidate.cancel()
@@ -1519,14 +1516,6 @@ func (o *Ouroboros) leiosTxFetchOwnerActive(
 	claim := o.leiosTxFetchClaims[key]
 	return claim != nil && claim.owner == candidate &&
 		candidate.attemptCtx.Err() == nil
-}
-
-func (o *Ouroboros) leiosTxFetchAttemptTimeout() time.Duration {
-	if timeout := o.leiosTxFetchAttemptTimeoutOverride; timeout > 0 &&
-		timeout < leiosBackfillPerAttemptTimeout {
-		return timeout
-	}
-	return leiosBackfillPerAttemptTimeout
 }
 
 func (o *Ouroboros) finishLeiosTxFetch(
@@ -1965,9 +1954,7 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 		// Reject an offer that already declares more than the cache's
 		// per-entry byte budget instead of spending a fetch on a body
 		// storeLeiosEndorserBlock would reject anyway.
-		// leiosEndorserBlockCacheMaxEntryBytes is a non-negative byte budget
-		// (16 MiB default; only tests lower it, always to a positive value).
-		if declaredSize > uint64(leiosEndorserBlockCacheMaxEntryBytes) { // #nosec G115
+		if declaredSize > leiosEndorserBlockCacheMaxEntryBytes {
 			o.config.Logger.Debug(
 				"rejecting leios EB offer exceeding max entry size",
 				"component", "network",
@@ -2001,9 +1988,6 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 		); loaded {
 			o.releaseLeiosFetch(guard)
 			return nil
-		}
-		if o.leiosFetchClaimPublished != nil {
-			o.leiosFetchClaimPublished()
 		}
 		o.dispatchLeiosFetchReserved(guard, func() {
 			defer o.finishLeiosManifestFetch(manifestKey, claim)

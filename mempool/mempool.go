@@ -155,6 +155,13 @@ type Service interface {
 	// transactions, the figure capacity and admission limits are measured
 	// against. It reads a maintained counter and does not walk the pool.
 	SizeBytes() int64
+	// PendingOutput returns an output produced by a pool transaction, or by
+	// a confirmed one whose block the ledger has not applied yet, whether or
+	// not another pool transaction spends it.
+	PendingOutput(
+		txId lcommon.Blake2b256,
+		index uint32,
+	) (lcommon.TransactionOutput, bool)
 }
 
 // TxValidator defines the interface for transaction validation needed by mempool.
@@ -982,10 +989,6 @@ func (e *MempoolFullError) Error() string {
 		e.TxSize,
 		e.Capacity,
 	)
-}
-
-func NewMempool(config MempoolConfig) (*Mempool, error) {
-	return newMempool(config, ImplementationFIFO)
 }
 
 func newMempool(
@@ -2996,6 +2999,25 @@ func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 		return MempoolTransaction{}, false
 	}
 	return *cloneMempoolTransaction(ret), true
+}
+
+// PendingOutput returns the output txId#index produced by a pool
+// transaction, or by a confirmed one whose block the ledger has not applied
+// yet. The output is returned even when another pool transaction spends it.
+func (m *Mempool) PendingOutput(
+	txId lcommon.Blake2b256,
+	index uint32,
+) (lcommon.TransactionOutput, bool) {
+	m.RLock()
+	defer m.RUnlock()
+	if m.overlay == nil {
+		return nil, false
+	}
+	utxo, ok := m.overlay.created[utxoref.Key{TxId: txId, Index: index}]
+	if !ok || utxo.Output == nil {
+		return nil, false
+	}
+	return utxo.Output, true
 }
 
 func (m *Mempool) Transactions() []MempoolTransaction {

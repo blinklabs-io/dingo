@@ -500,6 +500,9 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 		{0xa1, 10, 2, 0, 1},
 		{0xa1, 10, 2, 0, 0},
 		{0xa2, 10, 3, 0, 0},
+		// Vote and propose redeemers are recorded but never listed.
+		{0xa1, 10, 2, 4, 0},
+		{0xa4, 20, 0, 5, 0},
 	} {
 		res, err := testutil.ExecTransactionInsert(db,
 			`INSERT INTO "transaction" (hash, block_hash, slot, block_index, valid, fee) VALUES (?, ?, ?, ?, 1, '0') ON CONFLICT (hash) DO NOTHING`,
@@ -551,8 +554,11 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 	require.Equal(t, []string{"2/0/0", "1/1/0"}, order(refs))
 	require.Equal(t, uint64(10), refs[0].Slot)
 	require.Equal(t, uint32(3), refs[0].TxIndex)
+	total, err := store.CountScriptRedeemers(hash, nil)
+	require.NoError(t, err)
+	require.Equal(t, 5, total)
 	other := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x82}, 28))
-	total, err := store.CountScriptRedeemers(other, nil)
+	total, err = store.CountScriptRedeemers(other, nil)
 	require.NoError(t, err)
 	require.Zero(t, total)
 	_ = types.StorageModeAPI

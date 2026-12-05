@@ -179,6 +179,10 @@ func (b *Blockfrost) handleProposalThreeSegments(
 		b.writeProposalNotFound(w, r, part)
 		return
 	}
+	if part == "metadata" {
+		b.serveProposalMetadata(w, r, ref, false)
+		return
+	}
 	b.serveProposalPart(w, r, ref, part)
 }
 
@@ -249,13 +253,44 @@ func (b *Blockfrost) serveProposalPart(
 			"failed to retrieve proposal votes",
 		)
 	case "metadata":
-		info, err := b.node.GovernanceProposalMetadata(r.Context(), ref)
-		if err != nil {
-			b.writeHistoryError(w, err, "failed to retrieve proposal metadata")
-			return
-		}
-		writeJSON(w, http.StatusOK, GovernanceProposalMetadataResponse(info))
+		b.serveProposalMetadata(w, r, ref, true)
 	}
+}
+
+// serveProposalMetadata serves a proposal's off-chain document. Only the
+// governance action identifier route reports a failed fetch, as 200 with
+// null content and the error object (proposal_metadata_v2). The transaction
+// hash route's proposal_metadata requires the bytes, so there a failed
+// fetch is not found, as Blockfrost answers it.
+func (b *Blockfrost) serveProposalMetadata(
+	w http.ResponseWriter,
+	r *http.Request,
+	ref GovActionRef,
+	reportFetchError bool,
+) {
+	info, err := b.node.GovernanceProposalMetadata(r.Context(), ref)
+	if err != nil {
+		b.writeHistoryError(w, err, "failed to retrieve proposal metadata")
+		return
+	}
+	if info.Error != nil && !reportFetchError {
+		b.writeProposalNotFound(w, r, "metadata")
+		return
+	}
+	resp := GovernanceProposalMetadataResponse{
+		ID:           info.ID,
+		TxHash:       info.TxHash,
+		CertIndex:    info.CertIndex,
+		URL:          info.URL,
+		Hash:         info.Hash,
+		JSONMetadata: info.JSONMetadata,
+		Bytes:        info.Bytes,
+	}
+	if info.Error != nil {
+		respErr := OffchainFetchErrorResponse(*info.Error)
+		resp.Error = &respErr
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleProposals handles GET /api/v0/governance/proposals.

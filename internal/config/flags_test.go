@@ -128,6 +128,8 @@ func TestRegisterFlags_CoversAllExportedConfigFields(t *testing.T) {
 		"MetricsAuthToken":                     {},
 		"KoiosParity.APIKey":                   {},
 		"Plugins.Storage.Backup.Config":        {},
+		"Plugins.Storage.Immutable.Config":     {},
+		"Plugins.Storage.Immutable.Provider":   {},
 		"Plugins.Storage.Blob.Config":          {},
 		"Plugins.Storage.Metadata.Config":      {},
 		"Plugins.Consensus.Config":             {},

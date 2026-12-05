@@ -641,18 +641,21 @@ func (s *queryServiceServer) SearchUtxos(
 		filterByAsset     bool
 		assetPolicy       []byte
 		assetName         []byte
+		anyAsset          []models.UtxoAssetPattern
 		outputFilter      func(gledger.TransactionOutput) bool
 	)
 	if node := utxoPredicateFromProto(predicate); node != nil &&
 		!node.plainMatch() {
-		// not, all_of and any_of have no query form: scan a superset of the
-		// outputs the predicate can match and evaluate it on each one.
+		// not, all_of and any_of have no query form: read a superset of the
+		// outputs the predicate can match through the query's address and
+		// asset fields, and evaluate the predicate on each one.
 		candidates, err := utxoPredicateCandidates(node, 0)
 		if err != nil {
 			return nil, err
 		}
 		matchAllAddresses = candidates.all
 		addressPatterns = candidates.patterns
+		anyAsset = candidates.assets
 		if !candidates.none() {
 			outputFilter = func(out gledger.TransactionOutput) bool {
 				return s.utxorpc.evalUtxoPredicate(out, node, 0) == predMatch
@@ -680,10 +683,10 @@ func (s *queryServiceServer) SearchUtxos(
 		switch {
 		case assetPattern == nil:
 		case len(assetPattern.GetPolicyId()) == 0:
-			// The asset index is keyed by policy, so a pattern without one
-			// is checked on each output the address fields select.
-			outputFilter = func(out gledger.TransactionOutput) bool {
-				return s.utxorpc.txOutputHasAssetPattern(out, assetPattern)
+			// A name alone, or no field, matches under every policy; the
+			// holdings of the matching identities still bound the read.
+			anyAsset = []models.UtxoAssetPattern{
+				utxoAssetPattern(assetPattern),
 			}
 		default:
 			filterByAsset = true
@@ -732,6 +735,7 @@ func (s *queryServiceServer) SearchUtxos(
 		FilterByAsset:     filterByAsset,
 		AssetPolicyID:     assetPolicy,
 		AssetName:         assetName,
+		AnyAsset:          anyAsset,
 		OutputFilter:      outputFilter,
 	}
 

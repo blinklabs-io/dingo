@@ -190,9 +190,8 @@ go test -tags dingo_extra_plugins ./...
 
 ## Conformance tests
 
-`internal/test/storagetest` is a shared conformance suite that checks every
-storage plugin against the same behavioral contract instead of each plugin
-inventing its own CRUD test shape -- CRUD and large-payload round-trips,
+`internal/test/storagetest` provides a shared behavioral contract for storage
+plugins, including CRUD and large-payload round-trips,
 transaction/rollback/iteration semantics, concurrent access, an
 operation-timeout bound, and (as standalone per-plugin tests alongside it)
 unreachable-endpoint, bad-credential, and resource-cleanup checks. See
@@ -207,7 +206,7 @@ named for the implementation file it exercises:
 ```go
 func TestBlobStoreConformance(t *testing.T) {
     storagetest.RunBlobStoreConformance(t, func(t *testing.T) blob.BlobStore {
-        store, err := New(WithBucket(bucket))
+        store, err := New(/* the plugin's own constructor and options */)
         require.NoError(t, err)
         require.NoError(t, store.Start())
         t.Cleanup(func() { require.NoError(t, store.Stop()) })

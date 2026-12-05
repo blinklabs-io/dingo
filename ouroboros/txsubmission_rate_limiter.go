@@ -105,10 +105,9 @@ func (tb *tokenBucket) waitDuration(
 // the TxSubmission mini-protocol. Uses sync.Map for lock-free
 // reads on the hot path (existing peers).
 type txSubmissionRateLimiter struct {
-	peers   sync.Map // map[string]*tokenBucket keyed by connIdKey
-	rate    float64  // tokens per second per peer
-	burst   float64  // max burst per peer
-	nowFunc func() time.Time
+	peers sync.Map // map[string]*tokenBucket keyed by connIdKey
+	rate  float64  // tokens per second per peer
+	burst float64  // max burst per peer
 }
 
 // newTxSubmissionRateLimiter creates a new per-peer rate limiter.
@@ -120,9 +119,8 @@ func newTxSubmissionRateLimiter(
 	burst float64,
 ) *txSubmissionRateLimiter {
 	return &txSubmissionRateLimiter{
-		rate:    rate,
-		burst:   burst,
-		nowFunc: time.Now,
+		rate:  rate,
+		burst: burst,
 	}
 }
 
@@ -136,10 +134,10 @@ func (rl *txSubmissionRateLimiter) Allow(
 	key := connIdKey(connId)
 	val, ok := rl.peers.Load(key)
 	if !ok {
-		bucket := newTokenBucket(rl.rate, rl.burst, rl.nowFunc())
+		bucket := newTokenBucket(rl.rate, rl.burst, time.Now())
 		val, _ = rl.peers.LoadOrStore(key, bucket)
 	}
-	return val.(*tokenBucket).allow(float64(n), rl.nowFunc())
+	return val.(*tokenBucket).allow(float64(n), time.Now())
 }
 
 // WaitDuration returns how long to wait before n transactions from
@@ -153,7 +151,7 @@ func (rl *txSubmissionRateLimiter) WaitDuration(
 	if !ok {
 		return 0
 	}
-	return val.(*tokenBucket).waitDuration(float64(n), rl.nowFunc())
+	return val.(*tokenBucket).waitDuration(float64(n), time.Now())
 }
 
 // RemovePeer removes rate limiting state for the given connection.

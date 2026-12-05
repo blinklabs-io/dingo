@@ -87,7 +87,7 @@ type TallyContext struct {
 	// gate (ledger LedgerStateConfig.DelegatorInactivityEnabled) into the
 	// lazy tallyDRepVotes fallback path (used when DRepState is nil, i.e.
 	// standalone/test callers). ProcessEpoch always uses the precomputed
-	// DRepState instead, loaded via LoadDRepVotingState with this same gate.
+	// DRepState instead, loaded with this same gate.
 	DelegatorInactivityOn bool
 }
 
@@ -353,26 +353,6 @@ func loadDRepStakeDistribution(
 	return ret, nil
 }
 
-// LoadDRepVotingState computes the DRep voting denominators for the
-// given epoch. It is the single heavy query (active DReps + batched
-// voting power) hoisted out of the per-proposal tally path.
-// delegatorInactivityOn mirrors the CIP-0163 reward-account inactivity gate
-// (ledger LedgerStateConfig.DelegatorInactivityEnabled): when true, the
-// voting-power queries exclude reward accounts whose expiration_epoch is
-// nonzero and stale relative to currentEpoch; when false the queries are
-// byte-identical to the pre-CIP behavior (no account is excluded).
-func LoadDRepVotingState(
-	ctx context.Context,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-	currentEpoch uint64,
-	delegatorInactivityOn bool,
-) (*DRepVotingState, error) {
-	return loadDRepVotingState(ctx,
-		db, txn, currentEpoch, currentEpoch, delegatorInactivityOn,
-	)
-}
-
 func loadDRepVotingState(
 	ctx context.Context,
 	db ledgerdb.LedgerDB,
@@ -387,8 +367,9 @@ func loadDRepVotingState(
 	)
 }
 
-// loadDRepVotingStateWithExpiries is loadDRepVotingState with stored DRep
-// expiries replaced by expiryOverride where it holds the DRep.
+// loadDRepVotingStateWithExpiries computes the proposal-independent DRep
+// voting view, using expiryOverride for DReps whose expiry changes at the
+// boundary. The delegator inactivity gate filters both voting power queries.
 func loadDRepVotingStateWithExpiries(
 	ctx context.Context,
 	db ledgerdb.LedgerDB,

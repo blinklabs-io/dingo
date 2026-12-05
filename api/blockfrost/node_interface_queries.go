@@ -164,6 +164,17 @@ type AssetQueryNode interface {
 		assetName []byte,
 		params TransactionRangeParams,
 	) ([]AssetUTXOInfo, int, error)
+
+	// AssetSwapUTXOs returns the paginated current UTxOs holding the asset
+	// whose inline datum carries a swap price, ordered by that price in the
+	// pagination order, optionally restricted to an inclusive from/to
+	// block-range position of the producing transaction.
+	AssetSwapUTXOs(
+		ctx context.Context,
+		policyID string,
+		assetName []byte,
+		params TransactionRangeParams,
+	) ([]AssetUTXOInfo, int, error)
 }
 
 // ScriptQueryNode is the script and datum surface of BlockfrostNode.
@@ -280,7 +291,7 @@ type AssetListItemInfo struct {
 }
 
 // AssetHistoryItemInfo is one mint or burn event of an asset. Action is
-// "minted" or "burned" and Amount is the unsigned quantity.
+// "minted" or "burned" and Amount is the signed quantity, negative for a burn.
 type AssetHistoryItemInfo struct {
 	TxHash string
 	Action string

@@ -1797,16 +1797,17 @@ func (p *PluginsConfig) UnmarshalYAML(node *yaml.Node) error {
 // builtinPluginSelectionPaths are the plugins.* paths that have a struct
 // field, keyed by capability name.
 var builtinPluginSelectionPaths = map[string]struct{}{
-	"storage.blob":     {},
-	"storage.metadata": {},
-	"storage.backup":   {},
-	"consensus":        {},
-	"mempool":          {},
-	"api.blockfrost":   {},
-	"api.kupo":         {},
-	"api.mesh":         {},
-	"api.utxorpc":      {},
-	"api.mcp":          {},
+	"storage.blob":      {},
+	"storage.immutable": {},
+	"storage.metadata":  {},
+	"storage.backup":    {},
+	"consensus":         {},
+	"mempool":           {},
+	"api.blockfrost":    {},
+	"api.kupo":          {},
+	"api.mesh":          {},
+	"api.utxorpc":       {},
+	"api.mcp":           {},
 }
 
 func resolvePluginsAlias(node *yaml.Node) *yaml.Node {
@@ -2057,9 +2058,11 @@ func validatePluginSelectionName(name string) error {
 }
 
 type StoragePluginsConfig struct {
-	Backup   hostplugin.Selection `yaml:"backup"`
-	Blob     hostplugin.Selection `yaml:"blob"`
-	Metadata hostplugin.Selection `yaml:"metadata"`
+	// Immutable configures the provider selected by the blob provider.
+	Immutable hostplugin.Selection `yaml:"immutable"`
+	Backup    hostplugin.Selection `yaml:"backup"`
+	Blob      hostplugin.Selection `yaml:"blob"`
+	Metadata  hostplugin.Selection `yaml:"metadata"`
 }
 
 type APIPluginsConfig struct {
@@ -2758,6 +2761,9 @@ func cloneConfig(cfg *Config) *Config {
 	clone.Plugins.Storage.Blob = clonePluginSelection(
 		cfg.Plugins.Storage.Blob,
 	)
+	clone.Plugins.Storage.Immutable = clonePluginSelection(
+		cfg.Plugins.Storage.Immutable,
+	)
 	clone.Plugins.Storage.Metadata = clonePluginSelection(
 		cfg.Plugins.Storage.Metadata,
 	)
@@ -2976,6 +2982,7 @@ func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
 		selection  *hostplugin.Selection
 	}{
 		{hostplugin.CapabilityStorageBlob, &cfg.Plugins.Storage.Blob},
+		{hostplugin.CapabilityStorageImmutable, &cfg.Plugins.Storage.Immutable},
 		{hostplugin.CapabilityStorageMetadata, &cfg.Plugins.Storage.Metadata},
 		{hostplugin.CapabilityStorageBackup, &cfg.Plugins.Storage.Backup},
 		{hostplugin.CapabilityConsensus, &cfg.Plugins.Consensus},

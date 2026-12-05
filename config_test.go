@@ -38,6 +38,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func withBuiltinAPIPort(capability plugin.Capability, port uint) ConfigOptionFunc {
+	return WithPluginSelection(capability, plugin.Selection{
+		Provider: "builtin",
+		Config:   map[string]any{"port": port},
+	})
+}
+
 // TestForgeStalenessBoundsAreOperatorTunable covers the config plumbing for
 // the three opt-in forge staleness bounds.
 //
@@ -413,7 +420,7 @@ func TestNewConfigMempoolCapacityDefaultsOnMusashi(t *testing.T) {
 			name: "musashi explicit capacity wins",
 			opts: []ConfigOptionFunc{
 				WithNetwork(ouroboros.NetworkCardanoMusashi.Name),
-				WithMempoolCapacity(5242880),
+				withConfiguredMempoolCapacity(5242880),
 			},
 			expected: 5242880,
 		},
@@ -421,7 +428,7 @@ func TestNewConfigMempoolCapacityDefaultsOnMusashi(t *testing.T) {
 			name: "musashi explicit praos-sized capacity is kept",
 			opts: []ConfigOptionFunc{
 				WithNetwork(ouroboros.NetworkCardanoMusashi.Name),
-				WithMempoolCapacity(praos),
+				withConfiguredMempoolCapacity(praos),
 			},
 			expected: praos,
 		},
@@ -443,7 +450,7 @@ func TestNewConfigMempoolCapacityDefaultsOnMusashi(t *testing.T) {
 			name: "musashi plugin selection without capacity takes leios default",
 			opts: []ConfigOptionFunc{
 				WithNetwork(ouroboros.NetworkCardanoMusashi.Name),
-				WithMempoolCapacity(praos),
+				withConfiguredMempoolCapacity(praos),
 				WithPluginSelection(
 					hostplugin.CapabilityMempool,
 					hostplugin.Selection{Provider: "fifo"},

@@ -113,12 +113,13 @@ func TestRestoreResolvesBlobStoreWithLoadRunMode(t *testing.T) {
 	t.Cleanup(func() { _ = host.Stop(context.Background()) })
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		host,
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		// The capturing badger provider registered above takes struct{}
 		// as its config type and already hardcodes the bounded test
 		// sizes itself, so a non-empty storageConfig.Blob here would
@@ -1510,9 +1511,8 @@ const restoreStorageConfigAllowBareMarker = "restoreconfig:zero-value-required"
 // Restore holds the store open; enough concurrent test restores exhaust a CI
 // runner's disk. testutil.BadgerBlobConfig and dbtest.NewDatabase already
 // guard every other on-disk test store in this repository against exactly
-// this; this test extends that guard to lifecycle.Restore's own callers.
+// this; this test extends that guard to lifecycle.RestoreValidated's callers.
 var restoreFuncNames = map[string]bool{
-	"Restore":            true,
 	"RestoreValidated":   true,
 	"RestoreRecoverable": true,
 }
@@ -1542,12 +1542,13 @@ func TestSnapshotRestoreRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	restoreMan, err := lifecycle.Restore(
+	restoreMan, err := lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)
@@ -1591,12 +1592,13 @@ func TestRestoreRebuildsDeferredIndexes(t *testing.T) {
 	require.NoError(t, err)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)
@@ -1613,7 +1615,7 @@ func TestRestoreRebuildsDeferredIndexes(t *testing.T) {
 	}
 }
 
-// TestRestoreRefusesNonEmptyTargetDirectory verifies that Restore errors
+// TestRestoreRefusesNonEmptyTargetDirectory verifies that RestoreValidated errors
 // when the target directory already contains a file.
 func TestRestoreRefusesNonEmptyTargetDirectory(t *testing.T) {
 	t.Parallel()
@@ -1626,12 +1628,13 @@ func TestRestoreRefusesNonEmptyTargetDirectory(t *testing.T) {
 		filepath.Join(targetDir, "existing.txt"), []byte("data"), 0o644,
 	))
 
-	_, err := lifecycle.Restore(
+	_, err := lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.Error(t, err)
@@ -1657,12 +1660,13 @@ func TestRestoreRejectsConfiguredDataDirOverrideWithoutTouchingTarget(
 	snapshotDir := copyOneBlockSnapshot(t)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err := lifecycle.Restore(
+	_, err := lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{
 			Blob: map[string]any{"dataDir": "/some/other/configured/path"},
 		},
@@ -1683,12 +1687,13 @@ func TestRestoreRejectsNonStringDataDirOverride(t *testing.T) {
 	snapshotDir := copyOneBlockSnapshot(t)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err := lifecycle.Restore(
+	_, err := lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{
 			Blob:     testutil.BadgerBlobConfig(),
 			Metadata: map[string]any{"dataDir": 42},
@@ -1703,11 +1708,8 @@ func TestRestoreRejectsNonStringDataDirOverride(t *testing.T) {
 // internal/dblifecycle.Service.Restore passes a validate func (calling
 // CheckPluginMatch/CheckCompatibility) into lifecycle.RestoreValidated,
 // which — per RestoreValidated's own doc comment — must run that check
-// before targetDataDir is touched in any way, "not even the empty/absent
-// check". Unlike the old, misleadingly-named version of this test (which
-// called Manifest.CheckPluginMatch directly and never invoked Restore or
-// RestoreValidated at all), this proves the mismatch actually aborts a
-// restore attempt, and that it does so before creating targetDir.
+// before targetDataDir is examined or modified. The test checks that the
+// plugin mismatch aborts the restore before targetDir is created.
 func TestRestoreValidatedRejectsPluginMismatchWithoutTouchingTarget(
 	t *testing.T,
 ) {
@@ -1755,12 +1757,13 @@ func TestRestoreRejectsMismatchedTipBlockNumber(t *testing.T) {
 	require.NoError(t, lifecycle.WriteManifest(snapshotDir, m))
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.Error(t, err)
@@ -2010,12 +2013,13 @@ func TestCloudRestorePublishesImmutableChunks(t *testing.T) {
 				true,
 			)
 			restoredDir := filepath.Join(t.TempDir(), "restored")
-			_, err = lifecycle.Restore(
+			_, err = lifecycle.RestoreValidated(
 				ctx,
 				host,
 				nil,
 				snapshotDir,
 				restoredDir,
+				nil,
 				lifecycle.RestoreStorageConfig{}, // restoreconfig:zero-value-required
 			)
 			require.NoError(t, err)

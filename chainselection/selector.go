@@ -316,9 +316,6 @@ type ChainSelectorConfig struct {
 	// old for an honest caught-up peer. Zero selects
 	// DefaultHistoricityCutoff for the Genesis window.
 	HistoricityCutoff time.Duration
-	// RandomBonus draws the extra re-entry delay, in [0, max], once per Praos
-	// period. Nil selects a uniform random draw; tests inject a fixed value.
-	RandomBonus func(max time.Duration) time.Duration
 	// OnHistoricityDisconnect is called, outside the selector lock, once per
 	// peer found idle at a historic tip. The composition layer disconnects it.
 	OnHistoricityDisconnect func(HistoricityDisconnect)
@@ -428,8 +425,6 @@ type ChainSelector struct {
 	// rollbacks never reset it, while post-rollback advancement does.
 	localTipProgressBlock uint64
 	localTipProgressAt    time.Time
-	// nowFn is injectable for deterministic tests; defaults to time.Now.
-	nowFn func() time.Time
 
 	// generationStableWait overrides headerCryptoGenerationStableWait when
 	// positive, so tests need not wait out the production bound.
@@ -794,7 +789,6 @@ func NewChainSelector(cfg ChainSelectorConfig) *ChainSelector {
 		eligible:                  make(map[ouroboros.ConnectionId]bool),
 		priority:                  make(map[ouroboros.ConnectionId]int),
 		evaluationTrigger:         make(chan struct{}, 1),
-		nowFn:                     time.Now,
 		switchBackCooldown:        cfg.SwitchBackCooldown,
 		recentlyLeft:              make(map[ouroboros.ConnectionId]time.Time),
 		awaiting:                  make(map[ouroboros.ConnectionId]ocommon.Point),
@@ -1124,8 +1118,7 @@ func (cs *ChainSelector) updatePeerTipObservedLinkedDisposition(
 				observedTipSet: true,
 				VRFOutput:      vrfOutput,
 				PraosView:      praosView,
-				nowFn:          cs.nowFn,
-				LastUpdated:    cs.now(),
+				LastUpdated:    time.Now(),
 			}
 			peerTip.recordObservedLinkedPoint(
 				observedTip.Point,
@@ -1504,7 +1497,7 @@ func (cs *ChainSelector) rebuildPeerTipAdmissionFrontierLocked(
 	if committed := cs.peerTips[connId]; committed != nil {
 		frontier = cs.clonePeerTipAdmissionFrontier(committed)
 	} else {
-		frontier = &PeerChainTip{ConnectionId: connId, nowFn: cs.nowFn}
+		frontier = &PeerChainTip{ConnectionId: connId}
 	}
 	for _, candidate := range pending {
 		if !candidate.plausible {
@@ -1530,7 +1523,6 @@ func (cs *ChainSelector) appendPeerTipAdmissionFrontierLocked(
 		if frontier == nil {
 			frontier = &PeerChainTip{
 				ConnectionId: update.ConnectionId,
-				nowFn:        cs.nowFn,
 			}
 		}
 	}
@@ -1617,7 +1609,6 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 			} else {
 				frontier = &PeerChainTip{
 					ConnectionId: update.ConnectionId,
-					nowFn:        cs.nowFn,
 				}
 			}
 		}
@@ -1945,7 +1936,6 @@ func (cs *ChainSelector) commitPeerTipAdmission(
 				}
 				peerTip = &PeerChainTip{
 					ConnectionId: update.ConnectionId,
-					nowFn:        cs.nowFn,
 				}
 			}
 			cs.applyPeerTipAdmissionUpdateLocked(peerTip, candidate.update)
@@ -3003,7 +2993,7 @@ func (cs *ChainSelector) farTipRunForIdentityLocked(
 		}
 		return continuity.base, true
 	}
-	if cs.now().Sub(continuity.updatedAt) > cs.config.StaleTipThreshold*2 {
+	if time.Since(continuity.updatedAt) > cs.config.StaleTipThreshold*2 {
 		delete(cs.farTipRunsByIdentity, identity)
 		return farTipClaim{}, false
 	}
@@ -3084,7 +3074,7 @@ func (cs *ChainSelector) syncFarTipRunContinuityLocked(
 		}
 		delete(cs.farTipRunsByIdentity, oldestIdentity)
 	}
-	updatedAt := cs.now()
+	updatedAt := time.Now()
 	// Re-reporting the same point must not keep an old run alive indefinitely.
 	if previous, exists := cs.farTipRunsByIdentity[identity]; exists &&
 		previous.block == claim.block && previous.slot == claim.slot &&
@@ -3351,7 +3341,7 @@ func (cs *ChainSelector) SetLocalChainTip(tip sdkchain.Tip) {
 		cs.mutex.Lock()
 		defer cs.mutex.Unlock()
 		if cardanoTip.BlockNumber > cs.localTipProgressBlock {
-			cs.localTipProgressAt = cs.now()
+			cs.localTipProgressAt = time.Now()
 		}
 		cs.localTipProgressBlock = cardanoTip.BlockNumber
 		cs.localTip = cardanoTip
@@ -3405,16 +3395,6 @@ func (cs *ChainSelector) peerTipBeyondCatchUpCeilingLocked(
 		cs.localTip.BlockNumber,
 		safeAddUint64(cs.securityParam, cs.securityParam),
 	)
-}
-
-// now returns the current time via the injectable clock. Must be called with
-// the mutex held (it reads cs.nowFn). Defaults to time.Now when nowFn is unset
-// (e.g. for selectors constructed without NewChainSelector in tests).
-func (cs *ChainSelector) now() time.Time {
-	if cs.nowFn != nil {
-		return cs.nowFn()
-	}
-	return time.Now()
 }
 
 // SetSecurityParam updates the security parameter (k) dynamically.
@@ -4465,7 +4445,7 @@ func (cs *ChainSelector) observeLocalProgressLocked() {
 	if tip, ok := cs.configuredAppliedTip(); ok {
 		applied = tip.BlockNumber
 		if applied > cs.localTipProgressBlock {
-			cs.localTipProgressAt = cs.now()
+			cs.localTipProgressAt = time.Now()
 		}
 		cs.localTipProgressBlock = applied
 	}
@@ -4475,7 +4455,7 @@ func (cs *ChainSelector) observeLocalProgressLocked() {
 		return
 	}
 	if !cs.deliveredFrontierPastLocked(applied) {
-		cs.localTipProgressAt = cs.now()
+		cs.localTipProgressAt = time.Now()
 	}
 }
 
@@ -4505,7 +4485,7 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 	if cs.localTipProgressAt.IsZero() {
 		return false
 	}
-	return cs.now().Sub(cs.localTipProgressAt) >= catchUpPinStallTimeout
+	return time.Since(cs.localTipProgressAt) >= catchUpPinStallTimeout
 }
 
 // pinIncumbentDuringCatchUpLocked decides whether to KEEP the incumbent active
@@ -4640,7 +4620,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 			)
 			return true
 		}
-		cs.lastDiscretionarySwitchAt = cs.now()
+		cs.lastDiscretionarySwitchAt = time.Now()
 		return false
 	}
 	// Otherwise this is a head micro-fork / same-height sibling: pin the
@@ -4682,7 +4662,7 @@ func (cs *ChainSelector) switchBackDebouncedLocked(
 	if !ok {
 		return false
 	}
-	return cs.now().Sub(leftAt) < cs.switchBackCooldown
+	return time.Since(leftAt) < cs.switchBackCooldown
 }
 
 // switchBackRateLimitedLocked reports whether a discretionary release
@@ -4700,7 +4680,7 @@ func (cs *ChainSelector) switchBackRateLimitedLocked() bool {
 	if cs.lastDiscretionarySwitchAt.IsZero() {
 		return false
 	}
-	return cs.now().Sub(cs.lastDiscretionarySwitchAt) < cs.switchBackCooldown
+	return time.Since(cs.lastDiscretionarySwitchAt) < cs.switchBackCooldown
 }
 
 // recordSwitchAwayLocked notes that the active connection just moved away
@@ -4714,7 +4694,7 @@ func (cs *ChainSelector) recordSwitchAwayLocked(
 	if cs.recentlyLeft == nil {
 		cs.recentlyLeft = make(map[ouroboros.ConnectionId]time.Time)
 	}
-	cs.recentlyLeft[left] = cs.now()
+	cs.recentlyLeft[left] = time.Now()
 	delete(cs.recentlyLeft, adopted)
 }
 
@@ -5216,8 +5196,6 @@ func (cs *ChainSelector) registerPeerFromRollbackLocked(
 		e.Point,
 		e.Tip,
 	)
-	newPeer.nowFn = cs.nowFn
-	newPeer.LastUpdated = cs.now()
 	cs.peerTips[e.ConnectionId] = newPeer
 	cs.config.Logger.Info(
 		"registered peer from chainsync rollback",

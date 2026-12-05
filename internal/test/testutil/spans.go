@@ -40,30 +40,27 @@ func RecordSpans(t *testing.T) *tracetest.SpanRecorder {
 }
 
 // InstallUnsampledTracing installs an SDK tracer provider that samples
-// nothing and enables block tracing at a zero ratio, restoring both when tb
-// ends. Benchmarks use it to measure the cost tracing adds to a path whose
-// spans are all dropped.
+// nothing and enables block tracing at a zero ratio for a sequential benchmark.
+// Block tracing must be disabled on entry. Benchmarks use it to measure the
+// cost tracing adds to a path whose spans are all dropped.
 func InstallUnsampledTracing(tb testing.TB) {
 	tb.Helper()
+	if tracing.Enabled() {
+		tb.Fatal("unsampled benchmark must start with block tracing disabled")
+	}
 	previous := otel.GetTracerProvider()
 	provider := sdktrace.NewTracerProvider(
 		sdktrace.WithSampler(sdktrace.NeverSample()),
 	)
 	otel.SetTracerProvider(provider)
-	wasEnabled := tracing.Enabled()
-	wasNearTip := tracing.NearTip()
-	prior := tracing.CurrentConfig()
+	wasNearTip := tracing.NearTipFor(context.Background())
 	// Block tracing on with a zero ratio, near the tip: every stage takes
 	// the sampling decision and drops the block.
 	tracing.Configure(tracing.Config{SampleRatio: 0})
-	tracing.SetNearTip(true)
+	tracing.SetNearTipFor(context.Background(), true)
 	tb.Cleanup(func() {
-		if wasEnabled {
-			tracing.Configure(prior)
-		} else {
-			tracing.Disable()
-		}
-		tracing.SetNearTip(wasNearTip)
+		tracing.Disable()
+		tracing.SetNearTipFor(context.Background(), wasNearTip)
 		otel.SetTracerProvider(previous)
 		_ = provider.Shutdown(context.Background())
 	})
@@ -74,9 +71,9 @@ func InstallUnsampledTracing(tb testing.TB) {
 func ConfigureBlockTracing(t testing.TB, cfg tracing.Config) {
 	t.Helper()
 	tracing.Configure(cfg)
-	tracing.SetNearTip(true)
+	tracing.SetNearTipFor(context.Background(), true)
 	t.Cleanup(func() {
 		tracing.Disable()
-		tracing.SetNearTip(false)
+		tracing.SetNearTipFor(context.Background(), false)
 	})
 }

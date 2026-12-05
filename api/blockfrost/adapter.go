@@ -165,14 +165,6 @@ type NodeAdapter struct {
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
 	evaluator transactionEvaluator
-	// slotBlocks overrides how a vote's block is loaded. Tests set it to
-	// serve transactions that carry voting procedures without building a
-	// body-hash-valid block; nil reads the block from the chain.
-	slotBlocks func(ctx context.Context, slot uint64) (*slotBlock, error)
-	// slotTime overrides the ledger's slot-to-time conversion. It is nil in
-	// production. The ledger converter needs the epoch cache a running node
-	// builds, which a store-backed test adapter has no way to populate.
-	slotTime func(slot uint64) (time.Time, error)
 	// mempool serves the mempool read endpoints. It is nil when the
 	// submitter does not expose the pool, which those endpoints report as
 	// ErrMempoolUnavailable.
@@ -903,6 +895,18 @@ func (a *NodeAdapter) EpochProtocolParams(
 			ErrEpochNotFound,
 		)
 	}
+	if a.ledgerState != nil {
+		pparams, err = a.ledgerState.EpochPParamsForReporting(
+			context.Background(), db, txn, epoch, pparams,
+		)
+		if err != nil {
+			return ProtocolParamsInfo{}, fmt.Errorf(
+				"get protocol parameters for epoch %d: %w",
+				epoch,
+				err,
+			)
+		}
+	}
 	info, err := protocolParamsInfoFromNative(
 		pparams,
 		epoch,
@@ -1228,11 +1232,25 @@ func (a *NodeAdapter) Asset(
 		Fingerprint: lcommon.NewAssetFingerprint(
 			policyIDBytes, assetName,
 		).String(),
-		Quantity:        strconv.FormatUint(quantity, 10),
+		Quantity:        quantity.String(),
 		MintOrBurnCount: mintOrBurnCount,
+	}
+	cip68, err := a.populateAssetCIP68Metadata(
+		ctx,
+		txn,
+		&info,
+		policyIDBytes,
+		assetName,
+	)
+	if err != nil {
+		return AssetInfo{}, err
 	}
 	if len(initialMintTxHash) > 0 {
 		info.InitialMintTxHash = hex.EncodeToString(initialMintTxHash)
+	}
+	// Blockfrost reads CIP-25 metadata only for an asset without valid
+	// CIP-68 metadata.
+	if len(initialMintTxHash) > 0 && !cip68 {
 		if err := a.populateAssetOnchainMetadata(
 			ctx,
 			txn,
@@ -1355,7 +1373,7 @@ func (a *NodeAdapter) AssetAddresses(
 	for i := range rows {
 		holders[i] = AssetHolderInfo{
 			Address:  string(rows[i].Address),
-			Quantity: strconv.FormatUint(rows[i].Quantity, 10),
+			Quantity: rows[i].Quantity.String(),
 		}
 	}
 	return holders, total, nil
@@ -1554,7 +1572,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	currentEpoch := a.ledgerState.CurrentEpoch()
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// ledger/governance.LoadDRepVotingState uses for ratification (CIP-1694).
+	// ledger/governance uses for ratification (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		ctx,
 		dbadapter.New(db),
@@ -1819,7 +1837,7 @@ func (a *NodeAdapter) DReps(
 		// Fold in any active governance proposal's deposit escrowed to a
 		// return account delegating to a listed DRep (or AlwaysNoConfidence),
 		// matching the deposit-inclusive tally
-		// ledger/governance.LoadDRepVotingState uses for ratification
+		// ledger/governance uses for ratification
 		// (CIP-1694). AlwaysAbstain never gains
 		// deposit power, so typePowers' AlwaysAbstain entry is untouched.
 		depositRefPower, depositNoConfidencePower, depositErr := governance.
@@ -2002,18 +2020,9 @@ func addCoin(a, b uint64) (uint64, error) {
 
 // offchainFetchError maps a failed off-chain metadata cache row to
 // Blockfrost's error object, matching the hosted API's codes and
-// message formats. sourceLabel is the capitalized source name used in
-// the message ("Pool", "Drep").
-//
-// Every current caller passes "Pool" because pool metadata is the only
-// off-chain source whose fetch errors are surfaced through a Blockfrost
-// response so far. The parameter is kept rather than hardcoded because
-// models.OffchainMetadataSource* defines seven other sources (drep,
-// drep_registration, drep_update, gov_proposal, gov_vote, constitution,
-// committee_resign) that share this cache and this error classification,
-// and whose messages differ only by this label.
-//
-//nolint:unparam // sourceLabel is "Pool" for every caller today; see above.
+// message formats. sourceLabel names the source in the message ("Pool",
+// "Drep", "Voting Anchor"); the sources share this cache and this error
+// classification, and their messages differ only by this label.
 func offchainFetchError(
 	sourceLabel string,
 	url string,
@@ -2059,8 +2068,23 @@ func offchainFetchError(
 				url,
 			),
 		}
-	case doc.LastHTTPStatus > 0 &&
-		(doc.LastHTTPStatus < 200 || doc.LastHTTPStatus >= 300):
+	case strings.HasPrefix(
+		doc.LastError, models.OffchainFetchErrBadContentTypePrefix,
+	):
+		return &OffchainFetchErrorInfo{
+			Code: "HTTP_RESPONSE_ERROR",
+			Message: fmt.Sprintf(
+				"Error Offchain %s: HTTP Response error from %s: "+
+					"expected JSON, but got : %q",
+				sourceLabel,
+				url,
+				strings.TrimPrefix(
+					doc.LastError,
+					models.OffchainFetchErrBadContentTypePrefix,
+				),
+			),
+		}
+	case doc.LastHTTPStatus > 0 && doc.LastHTTPStatus != http.StatusOK:
 		statusText := http.StatusText(int(doc.LastHTTPStatus))
 		return &OffchainFetchErrorInfo{
 			Code: "HTTP_RESPONSE_ERROR",
@@ -2491,11 +2515,10 @@ func (a *NodeAdapter) Account(
 	var lastRegistration []models.AccountRegistrationHistoryRow
 	if err := readTxn.Do(func(txn *database.Txn) error {
 		var err error
-		account, err = db.GetAccountByCredential(
+		account, err = a.accountByCredential(
 			ctx,
 			credentialTag,
 			stakeKey,
-			true,
 			txn,
 		)
 		if err != nil {
@@ -2530,7 +2553,10 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, err
 	}
 	if account == nil {
-		return AccountInfo{}, models.ErrAccountNotFound
+		// A stake address seen on chain but never registered: Blockfrost
+		// reports its UTxO stake with no registration, delegation or
+		// rewards.
+		account = &models.Account{}
 	}
 	// Per Blockfrost OpenAPI (>=0.1.85), `active` is the delegation
 	// state (the account is registered and currently delegated to a
@@ -2667,14 +2693,12 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	total, err := a.db().
@@ -2744,14 +2768,12 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2870,14 +2892,12 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2949,17 +2969,15 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockfrostRewardTypes is the allow-list of reward_account_output.reward_type
-// values (ledger/rewards.RewardType: RewardTypeLeader "leader", RewardTypeMember
-// "member") that dingo produces today, plus "pool_deposit_refund", which
-// dingo does not yet produce but the Blockfrost account_reward_content "type"
-// enum already defines. It is a package-level var, built once rather than
-// per-request.
+// blockfrostRewardTypes is the allow-list of reward types dingo produces:
+// reward_account_output.reward_type values (ledger/rewards.RewardType:
+// RewardTypeLeader "leader", RewardTypeMember "member") and the
+// "pool_deposit_refund" Blockfrost names db-sync's "refund"
+// (models.RewardTypePoolDepositRefund) rows. It is a package-level var,
+// built once rather than per-request.
 //
-// Membership, not translation, is the point: every recognized value already
-// matches its lowercased form verbatim, so this is not a mapping table. Its
-// job is to catch the day dingo starts producing a reward_type outside this
-// closed set — which would silently make the Blockfrost response
+// Its job is to catch the day dingo starts producing a reward_type outside
+// this closed set — which would silently make the Blockfrost response
 // schema-invalid otherwise. AccountRewardHistory logs a warning when a row's
 // type is not in this set and still passes the lowercased value through
 // rather than dropping the row.
@@ -2983,11 +3001,10 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := db.GetAccountByCredential(
+	if _, err := a.accountByCredential(
 		ctx,
 		credentialTag,
 		stakeKey,
-		true,
 		txn,
 	); err != nil {
 		return nil, 0, err
@@ -3041,11 +3058,17 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 		// cannot underflow: row.Epoch is a uint64 and this is addition, so a
 		// stored epoch of 0 (or any value) yields a valid earned epoch.
 		earnedEpoch := row.Epoch + 1
+		rewardType := strings.ToLower(row.RewardType)
+		// db-sync records a pool deposit refund as earned and spendable in
+		// the retirement epoch, which is the refund row's Epoch.
+		if row.RewardType == models.RewardTypePoolDepositRefund {
+			earnedEpoch = row.Epoch
+			rewardType = "pool_deposit_refund"
+		}
 		epoch, err := uint64ToInt32(earnedEpoch, "reward epoch")
 		if err != nil {
 			return nil, 0, err
 		}
-		rewardType := strings.ToLower(row.RewardType)
 		if _, ok := blockfrostRewardTypes[rewardType]; !ok {
 			slog.Warn(
 				"account reward history: reward_type outside the Blockfrost account_reward_content enum",
@@ -4458,23 +4481,11 @@ func (a *NodeAdapter) AddressTransactions(
 	address string,
 	params TransactionRangeParams,
 ) ([]AddressTransactionInfo, int, error) {
-	addr, err := lcommon.NewAddress(address)
+	// A bare payment credential lists the transactions of every address
+	// carrying it, as Blockfrost's paymentCred does.
+	addr, isPaymentCred, err := a.parseQueryAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"parse address %q: %w: %w",
-			address,
-			ErrInvalidAddress,
-			err,
-		)
-	}
-	// The match is on the exact address, so a foreign-network address would
-	// list nothing rather than being rejected as Blockfrost does.
-	if addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
-			"address %q network mismatch: %w",
-			address,
-			ErrInvalidAddress,
-		)
+		return nil, 0, err
 	}
 
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
@@ -4500,6 +4511,10 @@ func (a *NodeAdapter) AddressTransactions(
 	}
 	if !toSatisfiable {
 		return []AddressTransactionInfo{}, 0, nil
+	}
+
+	if isPaymentCred {
+		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
 	}
 
 	total, err := a.db().CountTransactionsByAddress(
@@ -4535,6 +4550,57 @@ func (a *NodeAdapter) AddressTransactions(
 		)
 	}
 
+	ret, err := a.transactionPositionInfos(ctx, txs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return ret, total, nil
+}
+
+// paymentCredTransactions pages the transactions of a bare payment
+// credential. Count and page share one read transaction so they agree.
+func (a *NodeAdapter) paymentCredTransactions(
+	ctx context.Context,
+	addr lcommon.Address,
+	params PaginationParams,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) ([]AddressTransactionInfo, int, error) {
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	paymentKey := addr.PaymentKeyHash().Bytes()
+	total, err := db.CountTransactionsByPaymentKey(
+		ctx, paymentKey, from, to, txn,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"count payment credential transactions %x: %w",
+			paymentKey,
+			err,
+		)
+	}
+	offset, ok := paginationOffset(params)
+	if !ok || offset >= total {
+		return []AddressTransactionInfo{}, total, nil
+	}
+	txs, err := db.GetTransactionsByPaymentKey(
+		ctx,
+		paymentKey,
+		params.Count,
+		offset,
+		params.Order,
+		from,
+		to,
+		txn,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get payment credential transactions %x: %w",
+			paymentKey,
+			err,
+		)
+	}
 	ret, err := a.transactionPositionInfos(ctx, txs)
 	if err != nil {
 		return nil, 0, err
@@ -5747,12 +5813,15 @@ func (a *NodeAdapter) TransactionRedeemers(
 		return nil, err
 	}
 
+	// db-sync inserts a transaction's redeemers in witness map order (tag,
+	// then index) and Blockfrost sorts them by index alone, so ties on index
+	// fall back to tag.
 	redeemers := slices.Clone(tx.Redeemers)
 	slices.SortFunc(redeemers, func(a, b models.Redeemer) int {
-		if c := cmp.Compare(a.Tag, b.Tag); c != 0 {
+		if c := cmp.Compare(a.Index, b.Index); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Index, b.Index)
+		return cmp.Compare(a.Tag, b.Tag)
 	})
 	if len(redeemers) == 0 {
 		return []TransactionRedeemerInfo{}, nil
@@ -6131,6 +6200,15 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 		key := lcommon.RedeemerKey{
 			Tag:   lcommon.RedeemerTag(redeemer.Tag),
 			Index: redeemer.Index,
+		}
+		// db-sync never attributes a script to a vote or propose redeemer
+		// (its Conway toAlonzoPurpose yields no purpose for them), so
+		// Blockfrost reports their script_hash as empty and never lists them
+		// under the script.
+		if key.Tag == lcommon.RedeemerTagVoting ||
+			key.Tag == lcommon.RedeemerTagProposing {
+			ret[key] = transactionRedeemerMetadata{}
+			continue
 		}
 		if key.Tag == lcommon.RedeemerTagGuarding {
 			scriptHash, err := guardingRedeemerScriptHash(decodedTx, key.Index)
@@ -6818,17 +6896,10 @@ func (a *NodeAdapter) protocolParamsForSlotFrom(
 	return pparams, nil
 }
 
-func (a *NodeAdapter) slotToTime(slot uint64) (time.Time, error) {
-	if a.slotTime != nil {
-		return a.slotTime(slot)
-	}
-	return a.ledgerState.SlotToTime(slot)
-}
-
 func (a *NodeAdapter) transactionBlockTime(
 	tx models.Transaction,
 ) (int64, error) {
-	blockTime, err := a.slotToTime(tx.Slot)
+	blockTime, err := a.ledgerState.SlotToTime(tx.Slot)
 	if err != nil {
 		return 0, fmt.Errorf(
 			"convert slot %d to block time for transaction %x: %w",

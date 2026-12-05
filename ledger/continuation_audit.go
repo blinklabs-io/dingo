@@ -545,17 +545,6 @@ func (ls *LedgerState) disarmContinuationAuditUnverified(
 	)
 }
 
-// continuationAuditOnPrimaryChain is the primary-chain membership read every
-// audit decision about a producer rests on. See primaryChainContainsPoint.
-func (ls *LedgerState) continuationAuditOnPrimaryChain(ctx context.Context,
-	point ocommon.Point,
-) (bool, error) {
-	if ls.continuationAuditContainsPoint != nil {
-		return ls.continuationAuditContainsPoint(point)
-	}
-	return ls.primaryChainContainsPoint(ctx, point)
-}
-
 // carryForwardWindow moves what prior knows about blocks this rollback did not
 // truncate into next, and carries nothing when prior's fork point is no longer
 // on the primary chain. See armContinuationAudit for why those two conditions
@@ -592,7 +581,7 @@ func (ls *LedgerState) carryForwardWindow(ctx context.Context,
 	next *continuationAuditWindow,
 	point ocommon.Point,
 ) error {
-	onChain, err := ls.continuationAuditOnPrimaryChain(ctx, prior.forkPoint)
+	onChain, err := ls.primaryChainContainsPoint(ctx, prior.forkPoint)
 	if err != nil {
 		return err
 	}
@@ -807,7 +796,7 @@ func (ls *LedgerState) recordLateProducers(
 	window *continuationAuditWindow,
 	e BlockfetchEvent,
 ) {
-	onChain, err := ls.continuationAuditOnPrimaryChain(ls.lifecycleContext(), e.Point)
+	onChain, err := ls.primaryChainContainsPoint(ls.lifecycleContext(), e.Point)
 	if err != nil {
 		ls.continuationAuditMutex.Lock()
 		defer ls.continuationAuditMutex.Unlock()
@@ -878,7 +867,7 @@ func (ls *LedgerState) commitContinuationAuditBody(
 		return false
 	}
 	if published != window {
-		onChain, err := ls.continuationAuditOnPrimaryChain(ls.lifecycleContext(), e.Point)
+		onChain, err := ls.primaryChainContainsPoint(ls.lifecycleContext(), e.Point)
 		switch {
 		case err != nil:
 			ls.disarmContinuationAuditUnverified(e.Point, err)

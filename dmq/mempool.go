@@ -88,9 +88,6 @@ type Config struct {
 	// ConstLabels are attached to those collectors, so that the pools of two
 	// topics can share one registry.
 	ConstLabels prometheus.Labels
-	// Now, when non-nil, replaces time.Now for expiry checks. Tests use
-	// this for deterministic TTL behavior.
-	Now func() time.Time
 }
 
 // entry is one message held in the pool, tagged with its arrival sequence.
@@ -124,7 +121,6 @@ type MessageMempool struct {
 	maxMessages     int
 	cleanupInterval time.Duration
 	eventBus        *event.EventBus
-	now             func() time.Time
 
 	// added is closed and replaced each time a message is admitted, waking
 	// everything blocked on AddedSignal. Guarded by mu.
@@ -137,14 +133,6 @@ type MessageMempool struct {
 	startOnce sync.Once
 	stopOnce  sync.Once
 	wg        sync.WaitGroup
-
-	// testBeforeLock, when non-nil, runs in Add immediately before the
-	// write-lock section that performs the final admission checks and
-	// insert. It exists only so tests can deterministically simulate a
-	// message expiring (or being concurrently admitted) in the window
-	// between Add's early checks and the write lock -- a race otherwise
-	// too narrow to hit reliably.
-	testBeforeLock func()
 }
 
 // NewMessageMempool constructs a MessageMempool. Call Start to begin the
@@ -154,10 +142,6 @@ func NewMessageMempool(cfg Config) *MessageMempool {
 	if interval <= 0 {
 		interval = DefaultCleanupInterval
 	}
-	now := cfg.Now
-	if now == nil {
-		now = time.Now
-	}
 	p := &MessageMempool{
 		added:           make(chan struct{}),
 		byID:            make(map[[32]byte]*entry),
@@ -166,7 +150,6 @@ func NewMessageMempool(cfg Config) *MessageMempool {
 		maxMessages:     cfg.MaxMessages,
 		cleanupInterval: interval,
 		eventBus:        cfg.EventBus,
-		now:             now,
 		done:            make(chan struct{}),
 	}
 	// promauto.With(nil) builds collectors without registering them, so the
@@ -271,7 +254,7 @@ func (p *MessageMempool) Add(msg ocommon.DmqMessage) (bool, error) {
 	var key [32]byte
 	copy(key[:], computedID)
 
-	if !msg.IsValidAt(p.now()) {
+	if !msg.IsValidAt(time.Now()) {
 		return false, ErrExpired
 	}
 
@@ -292,15 +275,11 @@ func (p *MessageMempool) Add(msg ocommon.DmqMessage) (bool, error) {
 	size := int64(len(encoded))
 	stored := cloneDmqMessage(msg)
 
-	if p.testBeforeLock != nil {
-		p.testBeforeLock()
-	}
-
 	p.mu.Lock()
 	// Re-check expiry: enough time may have passed since the check above
 	// (CBOR encode, lock contention) for the message to have expired in the
 	// interim.
-	if !stored.IsValidAt(p.now()) {
+	if !stored.IsValidAt(time.Now()) {
 		p.mu.Unlock()
 		return false, ErrExpired
 	}
@@ -448,7 +427,7 @@ func (p *MessageMempool) SizeBytes() int64 {
 // passed, removing them and compacting the retained order. Event
 // publication happens after the lock is released.
 func (p *MessageMempool) removeExpired() {
-	now := p.now()
+	now := time.Now()
 
 	p.mu.Lock()
 	var removedIDs [][32]byte

@@ -57,6 +57,12 @@ var LiveSetOfForTest func(db *database.Database) (UtxoSetWriter, bool)
 // summed from the delegators instead of answered from the maintained totals.
 var DRepSumForbiddenForTest func(UtxoSetWriter) UtxoSetWriter
 
+// WithholdBoundaryWritesForTest observes live rollover snapshots while
+// leaving their rows absent in the otherwise up-to-date ledger store.
+var WithholdBoundaryWritesForTest func(
+	UtxoSetWriter, func(models.GovernanceBoundarySnapshot),
+) (UtxoSetWriter, func())
+
 // seedLedgerOf returns a ledger over db's LedgerDB set to seed state
 // through, opening the set first if no fixture has yet.
 func seedLedgerOf(t testing.TB, db *database.Database) *LedgerState {

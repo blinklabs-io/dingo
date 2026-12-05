@@ -759,7 +759,7 @@ VALUES (?, ?, 0, '2000000')`), 70, rewardBatchKey(0xf1, 9))
 // precompute ran.
 func TestBoundaryRewardApplicationMatchesEagerPathAcrossBackends(t *testing.T) {
 	t.Parallel()
-	const pools, delegators = 9, 6
+	const pools, delegators = rewardTestPoolLimit + 1, 6
 	deregistered := []uint64{2, 17, 41}
 	run := func(
 		t *testing.T,
@@ -771,7 +771,7 @@ func TestBoundaryRewardApplicationMatchesEagerPathAcrossBackends(t *testing.T) {
 			db:         db,
 			currentEra: eras.ShelleyEraDesc,
 			config: LedgerStateConfig{
-				CardanoNodeConfig: newRewardCalculationTestNodeConfig(t),
+				CardanoNodeConfig: newRewardCalculationTestNodeConfigWithSupply(t, 100_250_000),
 				Logger: slog.New(
 					slog.NewTextHandler(io.Discard, nil),
 				),
@@ -780,7 +780,6 @@ func TestBoundaryRewardApplicationMatchesEagerPathAcrossBackends(t *testing.T) {
 		attachTestLiveSet(t, ls)
 		seedMultiPoolRewardInputs(t, db, pools, delegators, 7)
 		if perPool {
-			ls.rewardPrecomputeChunkPoolsOverride = 2
 			require.NoError(
 				t,
 				ls.runChunkedStakeRewardPrecompute(4, 200, 1_200),
@@ -1008,24 +1007,29 @@ func testRewardPrecomputeWriteRacesRollback(
 	fxJournalChain(t, ls)
 
 	rollbackDone := make(chan error, 1)
-	var hookCalls atomic.Int32
-	ls.rewardPrecomputeBeforeSaveHook = func() {
-		if hookCalls.Add(1) > 1 {
-			return
-		}
-		go func() {
-			rollbackDone <- ls.rollbackWithBlocks(
-				context.Background(),
-				ocommon.NewPoint(ancestor.Slot, ancestor.Hash), nil, false,
-			)
-		}()
-		// The guard has passed and the outputs are not written yet. A
-		// rollback that finished now would have truncated before this
-		// write's rows exist.
-		assert.Never(t, func() bool { return len(rollbackDone) > 0 },
-			300*time.Millisecond, 10*time.Millisecond,
-			"a rollback completed inside a precompute write that passed "+
-				"its guard")
+	var writing atomic.Bool
+	ls.ldb = &rewardPrecomputeDB{
+		LedgerDB: ls.ledgerDB(),
+		beforePoolOutputs: func(outputs []*models.RewardPoolOutput) {
+			if !writing.CompareAndSwap(false, true) {
+				return
+			}
+			require.NotEmpty(t, outputs)
+			generation := ls.rewardInputGeneration.Load()
+			go func() {
+				rollbackDone <- ls.rollbackWithBlocks(
+					context.Background(),
+					ocommon.NewPoint(ancestor.Slot, ancestor.Hash), nil, false,
+				)
+			}()
+			// The precompute has passed its guard. A rollback may only
+			// publish a new generation after this transaction commits.
+			assert.Never(t, func() bool {
+				return ls.rewardInputGeneration.Load() != generation ||
+					len(rollbackDone) > 0
+			}, 300*time.Millisecond, 10*time.Millisecond,
+				"a rollback advanced while precompute was writing its outputs")
+		},
 	}
 	require.NoError(t, ls.precomputeStakeRewardsAfterEpochTransition(
 		event.EpochTransitionEvent{
@@ -1034,8 +1038,7 @@ func testRewardPrecomputeWriteRacesRollback(
 			EpochNonce:   nonce,
 		},
 	))
-	require.Equal(t, int32(1), hookCalls.Load(),
-		"the abandoned-chain write reached the seam")
+	require.True(t, writing.Load(), "the abandoned chain attempted to save its pool outputs")
 	require.NoError(t, testutil.RequireReceive(
 		t, rollbackDone, 30*time.Second, "rollback did not finish",
 	))

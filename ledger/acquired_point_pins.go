@@ -120,14 +120,3 @@ func (ls *LedgerState) announcedPoolSnapshotPruneFloor() uint64 {
 	defer p.mu.Unlock()
 	return p.poolSnapshotFloorEpoch
 }
-
-// AcquiredPointPinCountForTesting reports how many acquired-point pins are
-// live, so a test outside this package can prove every path that clears an
-// acquired point also releases its pin. A leaked pin is otherwise invisible
-// until it has held pruning back for days.
-func (ls *LedgerState) AcquiredPointPinCountForTesting() int {
-	p := &ls.acquiredPins
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.pins)
-}

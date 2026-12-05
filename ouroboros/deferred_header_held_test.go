@@ -31,7 +31,7 @@ func TestDeferredHeaderRecoveryKeepsPeerWhenChainAlreadyHoldsHeader(
 
 	var parentHash, heldHash gledger.Blake2b256
 	parentHash[0], heldHash[0] = 0x01, 0x02
-	f := newDeferredHeaderFixture(t, heldHash)
+	f := newDeferredHeaderFixtureAt(t, testChainTip(86400, 10, heldHash))
 
 	held := nonByronTestHeader{&testBlockHeader{
 		hash:        heldHash,
@@ -109,9 +109,9 @@ func TestDeferredHeaderRecoveryHeldTipKeepsNewerWithheldHeader(t *testing.T) {
 
 	// The older header's block is now the chain's tip when its late
 	// rejection arrives.
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-		return heldHash.Bytes(), heldHash.Bytes()
-	}
+	appendTestChainTip(
+		t, f.o.ledgerState.Chain(), testChainTip(86400, 10, heldHash),
+	)
 	heldPoint := ocommon.NewPoint(86400, heldHash.Bytes())
 	f.o.markDeferredHeaderRecovery(
 		f.conn,
@@ -141,7 +141,7 @@ func TestDeferredHeaderRecoveryHeldTipKeepsSameSlotForkHeader(t *testing.T) {
 
 	var heldHash, forkHash gledger.Blake2b256
 	heldHash[0], forkHash[0] = 0x02, 0x06
-	f := newDeferredHeaderFixture(t, heldHash)
+	f := newDeferredHeaderFixtureAt(t, testChainTip(86400, 10, heldHash))
 
 	forkPoint := ocommon.NewPoint(86400, forkHash.Bytes())
 	f.o.deferredHeaderRecoveryMu.Lock()
@@ -181,7 +181,7 @@ func TestDeferredHeaderRecoveryHeldTipLateRejectionDoesNotAdmitAfterRollback(
 
 	var heldHash, olderHash gledger.Blake2b256
 	heldHash[0], olderHash[0] = 0x02, 0x07
-	f := newDeferredHeaderFixture(t, heldHash)
+	f := newDeferredHeaderFixtureAt(t, testChainTip(86400, 10, heldHash))
 
 	olderPoint := ocommon.NewPoint(86380, olderHash.Bytes())
 	f.o.deferredHeaderRecoveryMu.Lock()

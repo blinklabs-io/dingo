@@ -34,7 +34,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/internal/koiosparity"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1144,16 +1143,15 @@ func parseKoiosCoverageTable(doc string) (koiosCoverageTable, error) {
 // mismatch against every field that carries it.
 func koiosCoverageClasses() map[string]bool {
 	return map[string]bool{
-		string(koiosparity.CoverageExactMatch):                true,
-		string(koiosparity.CoverageDerivedMatch):              true,
-		string(koiosparity.CoverageIntentionallyIncomparable): true,
-		string(koiosparity.CoverageUnsupported):               true,
+		string(CoverageExactMatch):                true,
+		string(CoverageDerivedMatch):              true,
+		string(CoverageIntentionallyIncomparable): true,
+		string(CoverageUnsupported):               true,
 	}
 }
 
 // TestDocumentationMatchesKoiosCoverageMatrix checks the Koios coverage table
-// against koiosparity.KoiosCoverageMatrix, which is the contract the parity
-// checker actually applies.
+// against the coverage contract in koios_coverage_test.go.
 //
 // The classification is the load-bearing part: a PASS covers only the
 // exact-match and derived-match fields, so a table that classifies a field
@@ -1190,9 +1188,9 @@ func TestDocumentationMatchesKoiosCoverageMatrix(t *testing.T) {
 		}
 	}
 
-	matrix := koiosparity.KoiosCoverageMatrix()
+	matrix := koiosCoverageMatrix
 	if len(matrix) == 0 {
-		t.Fatal("koiosparity.KoiosCoverageMatrix is empty")
+		t.Fatal("Koios coverage matrix is empty")
 	}
 
 	usedWildcard := make(map[koiosFieldKey]bool)

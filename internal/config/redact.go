@@ -135,6 +135,7 @@ var logProviderConfigFields = []string{
 	"Plugins.Mempool.Config",
 	"Plugins.Storage.Blob.Config",
 	"Plugins.Storage.Backup.Config",
+	"Plugins.Storage.Immutable.Config",
 	"Plugins.Storage.Metadata.Config",
 }
 
@@ -350,6 +351,7 @@ var logPlainConfigFields = []string{
 	"Plugins.Mempool.Provider",
 	"Plugins.Storage.Blob.Provider",
 	"Plugins.Storage.Backup.Provider",
+	"Plugins.Storage.Immutable.Provider",
 	"Plugins.Storage.Metadata.Provider",
 	"PlannerStatsRefreshEnabled",
 	"PrivateBindAddr",
@@ -459,6 +461,8 @@ var providerConfigPlainKeys = []string{
 	"blockcachesize", "indexcachesize", "valuelogfilesize",
 	"memtablesize", "valuethreshold", "gc", "compression",
 	"compressionlevel", "gcinterval", "gcdiscardratio",
+	// database/plugin/immutable/chunkfile
+	"archivecachemb",
 	// mempool
 	"capacity", "evictionwatermark", "rejectionwatermark",
 	"revalidationdeltacap",

@@ -25,6 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (ls *LedgerState) acquiredPointPinCount() int {
+	p := &ls.acquiredPins
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.pins)
+}
+
 // TestPinAcquiredPoint_ReleaseIsIdempotent matters because more than one
 // clear path can reach the same pin -- a Release followed by the connection
 // closing -- and a double release must not underflow or panic.
@@ -32,10 +39,10 @@ func TestPinAcquiredPoint_ReleaseIsIdempotent(t *testing.T) {
 	t.Parallel()
 	var ls LedgerState
 	release := ls.PinAcquiredPoint(4_200)
-	require.Equal(t, 1, ls.AcquiredPointPinCountForTesting())
+	require.Equal(t, 1, ls.acquiredPointPinCount())
 	release()
 	release()
-	require.Equal(t, 0, ls.AcquiredPointPinCountForTesting())
+	require.Equal(t, 0, ls.acquiredPointPinCount())
 }
 
 // TestCapPoolSnapshotPruneBefore_PinLowersBoundary is the pool-snapshot half

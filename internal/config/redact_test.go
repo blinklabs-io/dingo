@@ -662,6 +662,19 @@ func TestProviderConfigUnknownKeyIsRedacted(t *testing.T) {
 	}
 }
 
+// TestProviderConfigRendersImmutableArchiveCache pins that the ImmutableDB
+// archive cache size, which holds no secret, reaches startup logs.
+func TestProviderConfigRendersImmutableArchiveCache(t *testing.T) {
+	t.Parallel()
+
+	rendered := providerConfigValue(
+		reflect.ValueOf(map[string]any{"archiveCacheMb": 64}),
+	).String()
+	if !strings.Contains(rendered, "64") {
+		t.Errorf("provider config hides archiveCacheMb: %s", rendered)
+	}
+}
+
 // credentialKeyNameSpellings is the table that stops the next round of
 // missed spellings. Every entry is one way an operator, a provider, or a
 // cloud SDK spells the same handful of credential terms; the classifier

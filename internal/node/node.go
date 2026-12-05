@@ -911,6 +911,10 @@ func buildDingoConfig(
 			cfg.Plugins.Storage.Blob,
 		),
 		dingo.WithPluginSelection(
+			plugin.CapabilityStorageImmutable,
+			cfg.Plugins.Storage.Immutable,
+		),
+		dingo.WithPluginSelection(
 			plugin.CapabilityStorageMetadata,
 			cfg.Plugins.Storage.Metadata,
 		),

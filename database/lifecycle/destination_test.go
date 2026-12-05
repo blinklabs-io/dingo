@@ -144,15 +144,15 @@ func (d *fakeCloudDestination) DownloadFiles(
 	return nil
 }
 
-// ListSnapshots delegates straight to the real lifecycle.ListSnapshots:
-// the fake's "cloud" storage is just an ordinary local directory, so
+// ListSnapshots passes the caller's context to the local snapshot catalog.
+// The fake's cloud storage is an ordinary local directory, so
 // scanning it for per-snapshot subdirectories with a valid manifest.json
 // is exactly the same operation as the local catalog uses.
 func (d *fakeCloudDestination) ListSnapshots(
-	_ context.Context,
+	ctx context.Context,
 	opts ...lifecycle.ManifestOption,
 ) ([]lifecycle.SnapshotEntry, error) {
-	return lifecycle.ListSnapshots(d.dir, opts...)
+	return lifecycle.ListSnapshotsContext(ctx, d.dir, opts...)
 }
 
 func (d *fakeCloudDestination) ListSnapshotCatalog(
@@ -459,10 +459,11 @@ func TestSnapshotToCloud(t *testing.T) {
 			lifecycle.WithManifestKey(testTrustKey),
 		)
 		require.NoError(t, err)
-		m, err := lifecycle.Restore(
+		m, err := lifecycle.RestoreValidated(
 			context.Background(), newTestStorageHost(t), testDestinationRegistry,
 			"faketest://bucket/prefix/snap-src",
 			filepath.Join(t.TempDir(), "restored"),
+			nil,
 			lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 			lifecycle.WithManifestKey(testTrustKey),
 		)

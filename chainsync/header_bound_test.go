@@ -130,7 +130,7 @@ func TestUpdateClientRollbackRefreshesActivityAndOwnsHashes(t *testing.T) {
 		RemoteAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 3001},
 	}
 	oldActivity := time.Unix(1, 0)
-	state := NewState(nil, nil)
+	state := NewStateWithConfig(nil, nil, DefaultConfig())
 	state.trackedClients[connID] = &TrackedClient{
 		ConnId:       connID,
 		LastActivity: oldActivity,

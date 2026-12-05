@@ -181,6 +181,34 @@ func TestLeiosManifestOfferReleasesClaimWhenDispatchIsFull(t *testing.T) {
 	)
 }
 
+// holdLeiosOfferBeforeAdmission keeps the first handler at the real
+// per-connection reservation, while a healthy connection can continue.
+func holdLeiosOfferBeforeAdmission(
+	t *testing.T,
+	guard *leiosFetchGuard,
+	notify func() error,
+) func() {
+	t.Helper()
+	guard.pendingMu.Lock()
+	var once sync.Once
+	unlock := func() { once.Do(guard.pendingMu.Unlock) }
+	t.Cleanup(unlock)
+	result := make(chan error, 1)
+	go func() { result <- notify() }()
+	testutil.WaitForCondition(t, func() bool {
+		return testutil.GoroutineParkedIn(
+			"[sync.Mutex.Lock]", ".reserveLeiosFetch", t.Name(),
+		)
+	}, 5*time.Second, "offer did not reach the blocked reservation")
+	return func() {
+		t.Helper()
+		unlock()
+		require.NoError(t, testutil.RequireReceive(
+			t, result, 5*time.Second, "full-peer offer did not finish",
+		))
+	}
+}
+
 func TestLeiosManifestOfferDoesNotClaimBeforeAdmission(t *testing.T) {
 	t.Parallel()
 	o, first, second := newHeldManifestOfferPeers(t)
@@ -192,65 +220,19 @@ func TestLeiosManifestOfferDoesNotClaimBeforeAdmission(t *testing.T) {
 	offer := oleiosnotify.NewMsgBlockOffer(point, uint64(len(raw)))
 	o.leiosPeerAnnouncedForTest(first.Id(), nil, point)
 	o.leiosPeerAnnouncedForTest(second.Id(), nil, point)
-	claimReached := make(chan struct{})
-	releaseClaim := make(chan struct{})
-	var claimOnce sync.Once
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseClaim) }) }
-	t.Cleanup(release)
-	o.leiosFetchClaimPublished = func() {
-		claimOnce.Do(func() { close(claimReached) })
-		<-releaseClaim
-	}
-	firstDone := make(chan struct{})
-	firstErr := make(chan error, 1)
-	go func() {
-		defer close(firstDone)
-		firstErr <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{ConnectionId: first.Id()}, offer,
-		)
-	}()
-	select {
-	case <-claimReached:
-		// This is the pre-fix ordering: the full peer published the shared
-		// claim before dispatch could reject its offer. A healthy peer must
-		// still be admitted while that claim is held.
-	case <-firstDone:
-		// Fixed ordering: the full peer is rejected before it can publish a
-		// claim, so its handler returns without reaching the seam.
-	case <-time.After(5 * time.Second):
-		t.Fatal("manifest offer admission did not complete")
-	}
-	secondDone := make(chan struct{})
-	secondErr := make(chan error, 1)
-	go func() {
-		defer close(secondDone)
-		secondErr <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{ConnectionId: second.Id()}, offer,
-		)
-	}()
-	testutil.WaitForCondition(t, func() bool {
-		return o.leiosFetchGuardFor(second.Id()).inflight.Load() == 1
-	}, 5*time.Second, "healthy peer offer was not admitted")
-	require.Equal(
-		t,
-		int32(1),
-		o.leiosFetchGuardFor(second.Id()).inflight.Load(),
-		"a full peer's transient claim must not suppress a healthy peer",
+	finish := holdLeiosOfferBeforeAdmission(
+		t, o.leiosFetchGuardFor(first.Id()), func() error {
+			return o.leiosnotifyClientNotification(
+				oleiosnotify.CallbackContext{ConnectionId: first.Id()}, offer,
+			)
+		},
 	)
-	release()
-	select {
-	case <-firstDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("full-peer manifest offer did not finish")
-	}
-	require.NoError(t, <-firstErr)
-	select {
-	case <-secondDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("healthy-peer manifest offer did not finish")
-	}
-	require.NoError(t, <-secondErr)
+	require.NoError(t, o.leiosnotifyClientNotification(
+		oleiosnotify.CallbackContext{ConnectionId: second.Id()}, offer,
+	))
+	require.Equal(t, int32(1), o.leiosFetchGuardFor(second.Id()).inflight.Load(),
+		"a full peer's transient claim must not suppress a healthy peer")
+	finish()
 }
 
 func TestLeiosTxsOfferDoesNotClaimBeforeAdmission(t *testing.T) {
@@ -264,60 +246,26 @@ func TestLeiosTxsOfferDoesNotClaimBeforeAdmission(t *testing.T) {
 	offer := oleiosnotify.NewMsgBlockTxsOffer(point)
 	o.leiosPeerAnnouncedForTest(first.Id(), nil, point)
 	o.leiosPeerAnnouncedForTest(second.Id(), nil, point)
-	claimReached := make(chan struct{})
-	releaseClaim := make(chan struct{})
-	var claimOnce sync.Once
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseClaim) }) }
-	t.Cleanup(release)
-	o.leiosFetchClaimPublished = func() {
-		claimOnce.Do(func() { close(claimReached) })
-		<-releaseClaim
-	}
-	firstDone := make(chan struct{})
-	firstErr := make(chan error, 1)
-	go func() {
-		defer close(firstDone)
-		firstErr <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{ConnectionId: first.Id()}, offer,
-		)
-	}()
-	select {
-	case <-claimReached:
-	case <-firstDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("transaction offer admission did not complete")
-	}
-	secondDone := make(chan struct{})
-	secondErr := make(chan error, 1)
-	go func() {
-		defer close(secondDone)
-		secondErr <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{ConnectionId: second.Id()}, offer,
-		)
-	}()
-	testutil.WaitForCondition(t, func() bool {
-		return o.leiosFetchGuardFor(second.Id()).inflight.Load() == 1
-	}, 5*time.Second, "healthy peer transaction offer was not admitted")
-	require.Equal(
-		t,
-		int32(1),
-		o.leiosFetchGuardFor(second.Id()).inflight.Load(),
-		"a full peer's transient transaction claim must not suppress a healthy peer",
+	firstGuard := o.leiosFetchGuardFor(first.Id())
+	finish := holdLeiosOfferBeforeAdmission(
+		t, firstGuard, func() error {
+			return o.leiosnotifyClientNotification(
+				oleiosnotify.CallbackContext{ConnectionId: first.Id()}, offer,
+			)
+		},
 	)
-	release()
-	select {
-	case <-firstDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("full-peer transaction offer did not finish")
-	}
-	require.NoError(t, <-firstErr)
-	select {
-	case <-secondDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("healthy-peer transaction offer did not finish")
-	}
-	require.NoError(t, <-secondErr)
+	require.NoError(t, o.leiosnotifyClientNotification(
+		oleiosnotify.CallbackContext{ConnectionId: second.Id()}, offer,
+	))
+	require.Equal(t, int32(1), o.leiosFetchGuardFor(second.Id()).inflight.Load(),
+		"a full peer's transient claim must not suppress a healthy peer")
+	requireLeiosTxFetchClaim(t, o, point, second.Id())
+	finish()
+	requireLeiosTxFetchClaim(t, o, point, second.Id())
+	firstGuard.pendingMu.Lock()
+	_, deferred := firstGuard.pending[leiosBlockKey(point.Slot, point.Hash)]
+	firstGuard.pendingMu.Unlock()
+	require.True(t, deferred, "a full peer's offer must wait for admission")
 }
 
 func TestLeiosTxsOfferRetriesAfterAdmissionReleases(t *testing.T) {
@@ -696,38 +644,40 @@ func testLeiosTxOfferDeadlineFixture(
 
 func TestLeiosTxsOfferDeadlineHandsDribblingOwnerToHealthyWaiter(t *testing.T) {
 	t.Parallel()
-	o, point, txs := testLeiosTxOfferDeadlineFixture(t, 465)
-	// The budget applies to each owner in turn, so the owner's first batch
-	// and the waiter's whole resumed fetch must each finish inside it even
-	// on a starved race-instrumented runner. The owner stalls until its
-	// attempt context ends, so a larger budget costs wall time, not flakiness.
-	o.leiosTxFetchAttemptTimeoutOverride = 3 * time.Second
-	owner := &leiosTxOfferTestRequester{
-		txs: txs, perRound: time.Hour, immediateFirst: true,
-	}
-	healthy := &leiosTxOfferTestRequester{txs: txs}
-	ownerGuard := &leiosFetchGuard{}
-	waiterGuard := &leiosFetchGuard{}
-	ownerGuard.inflight.Store(1)
-	waiterGuard.inflight.Store(1)
-	o.dispatchLeiosTxOfferFetch(
-		ownerGuard, owner, namedConnId("dribble-owner"),
-		"dribble-owner", point, nil,
-	)
-	o.dispatchLeiosTxOfferFetch(
-		waiterGuard, healthy, namedConnId("healthy-waiter"),
-		"healthy-waiter", point, nil,
-	)
-	testutil.WaitForCondition(t, func() bool {
+	synctest.Test(t, func(t *testing.T) {
+		o, point, txs := testLeiosTxOfferDeadlineFixture(t, 465)
+		owner := &leiosTxOfferTestRequester{
+			txs: txs, perRound: time.Hour, immediateFirst: true,
+		}
+		healthy := &leiosTxOfferTestRequester{txs: txs}
+		ownerGuard, waiterGuard := &leiosFetchGuard{}, &leiosFetchGuard{}
+		ownerGuard.inflight.Store(1)
+		waiterGuard.inflight.Store(1)
+		o.dispatchLeiosTxOfferFetch(
+			ownerGuard, owner, namedConnId("dribble-owner"),
+			"dribble-owner", point, nil,
+		)
+		o.dispatchLeiosTxOfferFetch(
+			waiterGuard, healthy, namedConnId("healthy-waiter"),
+			"healthy-waiter", point, nil,
+		)
+		time.Sleep(leiosBackfillPerAttemptTimeout - time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(1), ownerGuard.inflight.Load(),
+			"the owner must retain its reservation until the deadline")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
-		return ok && data.completeTxCache() &&
-			ownerGuard.inflight.Load() == 0 && waiterGuard.inflight.Load() == 0
-	}, testutil.AsyncWait, "deadline did not hand off to the healthy waiter")
-	require.Positive(t, owner.requests)
-	require.Less(t, owner.requests, len(txs))
-	require.Equal(t, 1, healthy.requests)
-	require.Less(t, healthy.lastNeed, len(txs),
-		"the waiter must resume the partial cache instead of starting over")
+		require.True(t, ok && data.completeTxCache(),
+			"deadline did not hand off to the healthy waiter")
+		require.Zero(t, ownerGuard.inflight.Load())
+		require.Zero(t, waiterGuard.inflight.Load())
+		require.Positive(t, owner.requests)
+		require.Less(t, owner.requests, len(txs))
+		require.Equal(t, 1, healthy.requests)
+		require.Less(t, healthy.lastNeed, len(txs),
+			"the waiter must resume the partial cache instead of starting over")
+	})
 }
 
 func TestLeiosTxsOfferDeadlineWithoutWaiterReleasesClaim(t *testing.T) {
@@ -737,9 +687,8 @@ func TestLeiosTxsOfferDeadlineWithoutWaiterReleasesClaim(t *testing.T) {
 	// clock only once every goroutine is blocked.
 	synctest.Test(t, func(t *testing.T) {
 		o, point, txs := testLeiosTxOfferDeadlineFixture(t, 466)
-		o.leiosTxFetchAttemptTimeoutOverride = 40 * time.Millisecond
 		owner := &leiosTxOfferTestRequester{
-			txs: txs, perRound: time.Second, immediateFirst: true,
+			txs: txs, perRound: time.Hour, immediateFirst: true,
 		}
 		guard := &leiosFetchGuard{}
 		guard.inflight.Store(1)
@@ -748,11 +697,13 @@ func TestLeiosTxsOfferDeadlineWithoutWaiterReleasesClaim(t *testing.T) {
 			"lone-dribble-owner", point, nil,
 		)
 		key := leiosBlockKey(point.Slot, point.Hash)
-		testutil.WaitForCondition(t, func() bool {
-			o.leiosTxFetchClaimsMu.Lock()
-			defer o.leiosTxFetchClaimsMu.Unlock()
-			return guard.inflight.Load() == 0 && o.leiosTxFetchClaims[key] == nil
-		}, 5*time.Second, "deadline without a waiter retained the global claim")
+		time.Sleep(leiosBackfillPerAttemptTimeout)
+		synctest.Wait()
+		o.leiosTxFetchClaimsMu.Lock()
+		claim := o.leiosTxFetchClaims[key]
+		o.leiosTxFetchClaimsMu.Unlock()
+		require.Nil(t, claim, "deadline without a waiter retained the global claim")
+		require.Zero(t, guard.inflight.Load())
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		require.True(t, ok)
 		require.False(t, data.completeTxCache())
@@ -854,7 +805,16 @@ func TestLeiosTxsOfferHandsOffAcrossMultipleFailingPeers(t *testing.T) {
 	}, 5*time.Second, "healthy third peer did not complete the transaction cache")
 }
 
-func TestLeiosTxsOfferCancellationBeforeWorkerLaunch(t *testing.T) {
+func holdLeiosFetchWorker(t *testing.T, guard *leiosFetchGuard) func() {
+	t.Helper()
+	guard.mu.Lock()
+	var once sync.Once
+	unlock := func() { once.Do(guard.mu.Unlock) }
+	t.Cleanup(unlock)
+	return unlock
+}
+
+func TestLeiosTxsOfferCancellationBeforeWorkerRuns(t *testing.T) {
 	t.Parallel()
 	conn, _ := newLeiosFetchConversation(t, leiosFetchHandshake())
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
@@ -864,36 +824,31 @@ func TestLeiosTxsOfferCancellationBeforeWorkerLaunch(t *testing.T) {
 		ConnManager: cm, EnableLeios: true, EnableLeiosTxFetch: true,
 	})
 	t.Cleanup(func() { require.NoError(t, o.Close()) })
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	o.leiosTxFetchBeforeLaunch = func() {
-		close(entered)
-		<-release
-	}
+	guard := o.leiosFetchGuardFor(conn.Id())
+	unlock := holdLeiosFetchWorker(t, guard)
 	point := ocommon.NewPoint(462, bytes.Repeat([]byte{0x46}, 32))
 	o.observeLeiosElectionForTest(point)
 	done := make(chan any)
 	o.leiosPeerAnnouncedForTest(conn.Id(), done, point)
-	result := make(chan error, 1)
-	go func() {
-		result <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{
-				ConnectionId: conn.Id(), ConnectionDoneChan: done,
-			},
-			oleiosnotify.NewMsgBlockTxsOffer(point),
-		)
-	}()
-	<-entered
+	require.NoError(t, o.leiosnotifyClientNotification(
+		oleiosnotify.CallbackContext{
+			ConnectionId: conn.Id(), ConnectionDoneChan: done,
+		},
+		oleiosnotify.NewMsgBlockTxsOffer(point),
+	))
+	requireLeiosTxFetchClaim(t, o, point, conn.Id())
 	close(done)
-	close(release)
-	require.NoError(t, <-result)
-	guard := o.leiosFetchGuardFor(conn.Id())
 	testutil.WaitForCondition(t, func() bool {
 		o.leiosTxFetchClaimsMu.Lock()
 		defer o.leiosTxFetchClaimsMu.Unlock()
-		return guard.inflight.Load() == 0 &&
-			o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)] == nil
-	}, 5*time.Second, "canceled owner launched or retained its fetch claim")
+		return o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)] == nil
+	}, 5*time.Second, "canceled owner retained its claim behind the guard")
+	require.Equal(t, int32(1), guard.inflight.Load(),
+		"the admitted worker still owns its reservation until it drains")
+	unlock()
+	testutil.WaitForCondition(t, func() bool {
+		return guard.inflight.Load() == 0
+	}, 5*time.Second, "canceled owner did not return its reservation")
 }
 
 func TestLeiosTxFetchLaunchChecksConnectionBeforeDispatch(t *testing.T) {
@@ -969,31 +924,21 @@ func TestLeiosTxsOfferOwnerDisconnectHandsOffToWaiter(t *testing.T) {
 	require.NoError(t, o.storeLeiosEndorserBlock(
 		point, manifestRaw, nil, leiosStoreAuthoritative,
 	))
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	o.leiosTxFetchBeforeLaunch = func() {
-		once.Do(func() {
-			close(entered)
-			<-release
-		})
-	}
+	ownerGuard := o.leiosFetchGuardFor(owner.Id())
+	unlockOwner := holdLeiosFetchWorker(t, ownerGuard)
+	unlockHealthy := holdLeiosFetchWorker(t, o.leiosFetchGuardFor(healthy.Id()))
 	ownerDone := make(chan any)
 	o.leiosPeerAnnouncedForTest(owner.Id(), ownerDone, point)
 	o.leiosPeerAnnouncedForTest(healthy.Id(), nil, point)
-	result := make(chan error, 1)
-	go func() {
-		result <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{
-				ConnectionId: owner.Id(), ConnectionDoneChan: ownerDone,
-			},
-			oleiosnotify.NewMsgBlockTxsOffer(point),
-		)
-	}()
-	<-entered
+	offer := oleiosnotify.NewMsgBlockTxsOffer(point)
 	require.NoError(t, o.leiosnotifyClientNotification(
-		oleiosnotify.CallbackContext{ConnectionId: healthy.Id()},
-		oleiosnotify.NewMsgBlockTxsOffer(point),
+		oleiosnotify.CallbackContext{
+			ConnectionId: owner.Id(), ConnectionDoneChan: ownerDone,
+		},
+		offer,
+	))
+	require.NoError(t, o.leiosnotifyClientNotification(
+		oleiosnotify.CallbackContext{ConnectionId: healthy.Id()}, offer,
 	))
 	requireLeiosTxFetchClaim(t, o, point, owner.Id(), healthy.Id())
 	close(ownerDone)
@@ -1002,14 +947,17 @@ func TestLeiosTxsOfferOwnerDisconnectHandsOffToWaiter(t *testing.T) {
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		claim := o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)]
 		return claim != nil && claim.owner.connId == healthy.Id()
-	}, 5*time.Second, "owner disconnect did not promote the healthy waiter")
-	close(release)
-	require.NoError(t, <-result)
+	}, 5*time.Second, "disconnected owner did not promote the waiter")
+	unlockHealthy()
 	testutil.WaitForCondition(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.completeTxCache()
 	}, 5*time.Second, "owner disconnect did not hand off to the healthy waiter")
 	requireLeiosFetchConversationDone(t, healthyDone)
+	unlockOwner()
+	testutil.WaitForCondition(t, func() bool {
+		return ownerGuard.inflight.Load() == 0
+	}, 5*time.Second, "disconnected owner did not return its reservation")
 }
 
 func TestLeiosTxsOfferQueuedOwnerDisconnectPromotesWaiterImmediately(t *testing.T) {
@@ -1044,112 +992,82 @@ func TestLeiosTxsOfferQueuedOwnerDisconnectPromotesWaiterImmediately(t *testing.
 
 func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		o, point, txs := testLeiosTxOfferDeadlineFixture(t, 468)
-		o.leiosTxFetchAttemptTimeoutOverride = 40 * time.Millisecond
-		ownerGuard, waiterGuard := &leiosFetchGuard{}, &leiosFetchGuard{}
-		ownerGuard.inflight.Store(1)
-		waiterGuard.inflight.Store(1)
-		ownerQueued := make(chan struct{})
-		waiterPromoted := make(chan struct{})
-		releaseLaunch := make(chan struct{})
-		defer close(releaseLaunch)
-		var launches atomic.Uint32
-		o.leiosTxFetchBeforeLaunch = func() {
-			switch launches.Add(1) {
-			case 1:
-				close(ownerQueued)
-			case 2:
-				close(waiterPromoted)
-			}
-			<-releaseLaunch
-		}
-		go o.dispatchLeiosTxOfferFetch(
-			ownerGuard,
-			&leiosTxOfferTestRequester{txs: txs},
-			namedConnId("deadline-owner"),
-			"deadline-owner",
-			point,
-			nil,
-		)
-		testutil.RequireReceive(
-			t,
-			ownerQueued,
-			testutil.AsyncWait,
-			"owner did not reach the activation gate",
-		)
-		key := leiosBlockKey(point.Slot, point.Hash)
+	o, point, txs := testLeiosTxOfferDeadlineFixture(t, 468)
+	// A goroutine blocked on a real sync.Mutex cannot advance synctest time.
+	// Let the production deadline expire while both connection locks are held.
+	ownerGuard, waiterGuard := &leiosFetchGuard{}, &leiosFetchGuard{}
+	ownerGuard.inflight.Store(1)
+	waiterGuard.inflight.Store(1)
+	unlockOwner := holdLeiosFetchWorker(t, ownerGuard)
+	unlockWaiter := holdLeiosFetchWorker(t, waiterGuard)
+	o.dispatchLeiosTxOfferFetch(
+		ownerGuard,
+		&leiosTxOfferTestRequester{txs: txs},
+		namedConnId("deadline-owner"),
+		"deadline-owner",
+		point,
+		nil,
+	)
+	key := leiosBlockKey(point.Slot, point.Hash)
+	o.leiosTxFetchClaimsMu.Lock()
+	claim := o.leiosTxFetchClaims[key]
+	var originalCtx context.Context
+	if claim != nil {
+		originalCtx = claim.owner.attemptCtx
+	}
+	o.leiosTxFetchClaimsMu.Unlock()
+	require.NotNil(t, originalCtx, "the queued owner must have an attempt context")
+	deadline, hasDeadline := originalCtx.Deadline()
+	require.True(t, hasDeadline, "the budget must start before activation")
+	o.dispatchLeiosTxOfferFetch(
+		waiterGuard,
+		&leiosTxOfferTestRequester{txs: txs},
+		namedConnId("deadline-waiter"),
+		"deadline-waiter",
+		point,
+		nil,
+	)
+	o.leiosTxFetchClaimsMu.Lock()
+	var waiter *leiosTxFetchCandidate
+	if len(claim.waiters) == 1 {
+		waiter = claim.waiters[0]
+	}
+	o.leiosTxFetchClaimsMu.Unlock()
+	require.NotNil(t, waiter, "the second offer must queue behind the owner")
+	testutil.RequireReceive(
+		t, originalCtx.Done(), leiosBackfillPerAttemptTimeout+time.Second,
+		"queued time did not consume the owner's fixed attempt budget",
+	)
+	require.ErrorIs(t, originalCtx.Err(), context.DeadlineExceeded)
+	var waiterCtx context.Context
+	testutil.WaitForCondition(t, func() bool {
 		o.leiosTxFetchClaimsMu.Lock()
-		claim := o.leiosTxFetchClaims[key]
-		var originalCtx context.Context
-		if claim != nil {
-			originalCtx = claim.owner.attemptCtx
+		defer o.leiosTxFetchClaimsMu.Unlock()
+		if claim.owner != waiter {
+			return false
 		}
-		o.leiosTxFetchClaimsMu.Unlock()
-		require.NotNil(
-			t,
-			originalCtx,
-			"the queued owner must already have its attempt context",
-		)
-		deadline, hasDeadline := originalCtx.Deadline()
-		require.True(t, hasDeadline, "the budget must start before activation")
-		o.dispatchLeiosTxOfferFetch(
-			waiterGuard,
-			&leiosTxOfferTestRequester{txs: txs},
-			namedConnId("deadline-waiter"),
-			"deadline-waiter",
-			point,
-			nil,
-		)
+		waiterCtx = waiter.attemptCtx
+		return waiterCtx != nil
+	}, 5*time.Second, "expired queued owner did not promote its waiter")
+	nextDeadline, hasDeadline := waiterCtx.Deadline()
+	require.True(t, hasDeadline)
+	require.True(t, nextDeadline.After(deadline),
+		"the waiter must receive its own fresh attempt budget")
+	testutil.RequireReceive(
+		t, waiterCtx.Done(), leiosBackfillPerAttemptTimeout+time.Second,
+		"queued waiter never expired",
+	)
+	require.ErrorIs(t, waiterCtx.Err(), context.DeadlineExceeded)
+	testutil.WaitForCondition(t, func() bool {
 		o.leiosTxFetchClaimsMu.Lock()
-		var waiter *leiosTxFetchCandidate
-		if len(claim.waiters) == 1 {
-			waiter = claim.waiters[0]
-		}
-		o.leiosTxFetchClaimsMu.Unlock()
-		require.NotNil(
-			t,
-			waiter,
-			"waiter must queue before the virtual clock advances",
-		)
-		// Let both virtual attempt budgets expire before observing the handoff.
-		// A launch latch survives expiry; polling current ownership would miss it.
-		time.Sleep(100 * time.Millisecond)
-		synctest.Wait()
-		testutil.RequireReceive(
-			t,
-			originalCtx.Done(),
-			testutil.AsyncWait,
-			"queued time did not consume the owner's fixed attempt budget",
-		)
-		require.ErrorIs(t, originalCtx.Err(), context.DeadlineExceeded)
-		testutil.RequireReceive(
-			t,
-			waiterPromoted,
-			testutil.AsyncWait,
-			"expired queued owner did not promote its waiter",
-		)
-		o.leiosTxFetchClaimsMu.Lock()
-		promotedOwner := claim.owner
-		waiterCtx := waiter.attemptCtx
-		currentClaim := o.leiosTxFetchClaims[key]
-		o.leiosTxFetchClaimsMu.Unlock()
-		require.Same(t, waiter, promotedOwner)
-		require.Nil(
-			t,
-			currentClaim,
-			"both expired attempts must release the claim",
-		)
-		require.NotNil(t, waiterCtx)
-		require.ErrorIs(t, waiterCtx.Err(), context.DeadlineExceeded)
-		nextDeadline, hasDeadline := waiterCtx.Deadline()
-		require.True(t, hasDeadline)
-		require.True(
-			t,
-			nextDeadline.After(deadline),
-			"the waiter must receive its own fresh attempt budget",
-		)
-	})
+		defer o.leiosTxFetchClaimsMu.Unlock()
+		return o.leiosTxFetchClaims[key] == nil
+	}, 5*time.Second, "both expired attempts must release the claim")
+	unlockOwner()
+	unlockWaiter()
+	testutil.WaitForCondition(t, func() bool {
+		return ownerGuard.inflight.Load() == 0 && waiterGuard.inflight.Load() == 0
+	}, 5*time.Second, "both expired attempts must return their reservations")
 }
 
 func TestLeiosTxsOfferTransferredOwnerCannotFetchWhenDequeued(t *testing.T) {
@@ -1526,36 +1444,26 @@ func TestLeiosTxsOfferDisconnectedWaiterIsRemoved(t *testing.T) {
 		ConnManager: cm, EnableLeios: true, EnableLeiosTxFetch: true,
 	})
 	t.Cleanup(func() { require.NoError(t, o.Close()) })
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	o.leiosTxFetchBeforeLaunch = func() {
-		once.Do(func() {
-			close(entered)
-			<-release
-		})
-	}
+	firstGuard := o.leiosFetchGuardFor(first.Id())
+	unlockFirst := holdLeiosFetchWorker(t, firstGuard)
 	point := ocommon.NewPoint(463, bytes.Repeat([]byte{0x47}, 32))
 	o.observeLeiosElectionForTest(point)
 	firstDone := make(chan any)
 	secondDone := make(chan any)
 	o.leiosPeerAnnouncedForTest(first.Id(), firstDone, point)
 	o.leiosPeerAnnouncedForTest(second.Id(), secondDone, point)
-	result := make(chan error, 1)
-	go func() {
-		result <- o.leiosnotifyClientNotification(
-			oleiosnotify.CallbackContext{
-				ConnectionId: first.Id(), ConnectionDoneChan: firstDone,
-			},
-			oleiosnotify.NewMsgBlockTxsOffer(point),
-		)
-	}()
-	<-entered
+	offer := oleiosnotify.NewMsgBlockTxsOffer(point)
+	require.NoError(t, o.leiosnotifyClientNotification(
+		oleiosnotify.CallbackContext{
+			ConnectionId: first.Id(), ConnectionDoneChan: firstDone,
+		},
+		offer,
+	))
 	require.NoError(t, o.leiosnotifyClientNotification(
 		oleiosnotify.CallbackContext{
 			ConnectionId: second.Id(), ConnectionDoneChan: secondDone,
 		},
-		oleiosnotify.NewMsgBlockTxsOffer(point),
+		offer,
 	))
 	requireLeiosTxFetchClaim(t, o, point, first.Id(), second.Id())
 	close(secondDone)
@@ -1567,8 +1475,13 @@ func TestLeiosTxsOfferDisconnectedWaiterIsRemoved(t *testing.T) {
 			o.leiosFetchGuardFor(second.Id()).inflight.Load() == 0
 	}, 5*time.Second, "disconnected waiter remained eligible for handoff")
 	close(firstDone)
-	close(release)
-	require.NoError(t, <-result)
+	unlockFirst()
+	testutil.WaitForCondition(t, func() bool {
+		o.leiosTxFetchClaimsMu.Lock()
+		defer o.leiosTxFetchClaimsMu.Unlock()
+		return firstGuard.inflight.Load() == 0 &&
+			o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)] == nil
+	}, 5*time.Second, "disconnected owner did not release the remaining claim")
 }
 
 func TestLeiosManifestOfferClaimContentionReleasesAdmission(t *testing.T) {

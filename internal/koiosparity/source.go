@@ -33,10 +33,7 @@ import (
 // RewardParitySource is the read-only view of Dingo's committed reward state
 // that the parity checker needs, independent of how that view is obtained.
 //
-// DingoDB (dingo_db.go) implements this by opening its own read-only SQL
-// connection to a separate metadata.sqlite/postgres/mysql instance.
-// DatabaseSource (this file)
-// implements it by reading directly from a live, in-process
+// DatabaseSource implements it by reading directly from a live, in-process
 // *database.Database via its existing typed MetadataStore accessors — the
 // in-process observer's narrow "reward-parity source" adapter,
 // built entirely from already-committed reward-calculation state
@@ -45,8 +42,8 @@ import (
 // second Dingo sync, and no new permanent parity-only table.
 //
 // checkEpoch/CheckEpoch operate purely against this interface, so the
-// comparison logic in check.go/compare.go is identical regardless of which
-// implementation backs a given run.
+// comparison logic in check.go/compare.go is shared by the live observer and
+// the independent SQL test fixture.
 //
 // GetRewardAccountOutputs is included even though today's comparisons
 // (compare.go) are pool-level only — the per-account exact-parity comparison
@@ -66,9 +63,8 @@ type RewardParitySource interface {
 	// it.
 	GetEpochData(ctx context.Context, epoch uint64) (*DingoEpochData, error)
 	// GetPoolEpochDataMap returns per-pool reward data assembled for Koios
-	// reporting epoch koiosEpoch — see DingoDB.GetPoolEpochDataMap's doc
-	// comment for the stakeEpoch/paramEpoch derivation every implementation
-	// must honor identically.
+	// reporting epoch koiosEpoch, using the stakeEpoch and paramEpoch derived
+	// by koiosStakeEpoch and koiosParamEpoch.
 	GetPoolEpochDataMap(
 		ctx context.Context,
 		stakeEpoch, paramEpoch uint64,
@@ -125,8 +121,8 @@ type RewardParitySource interface {
 	// GetProtocolParams returns the protocol parameters in force for epoch,
 	// resolved from the `pparams` row that actually applies to it and
 	// decoded as the era the `epoch` table records for that epoch — see
-	// DingoDB.GetProtocolParams for why neither the epoch nor the era can be
-	// matched naively. Returns nil, nil when no row resolves, which the
+	// DatabaseSource.GetProtocolParams for the epoch and era selection rules.
+	// Returns nil, nil when no row resolves, which the
 	// comparison reports rather than treating as nothing to compare.
 	GetProtocolParams(
 		ctx context.Context,
@@ -179,10 +175,7 @@ type RewardParitySource interface {
 	) (epoch uint64, ok bool, err error)
 }
 
-var (
-	_ RewardParitySource = (*DingoDB)(nil)
-	_ RewardParitySource = (*DatabaseSource)(nil)
-)
+var _ RewardParitySource = (*DatabaseSource)(nil)
 
 // DatabaseSource is the in-process reward-parity source: it reads
 // Dingo's committed reward-calculation state directly from a live, running
@@ -530,7 +523,7 @@ func (s *DatabaseSource) GetEpochData(
 	if summary == nil || !summary.SnapshotReady {
 		// SnapshotReady == false: a partial/placeholder row Dingo will
 		// repair later — treat identically to "not yet ready", matching
-		// DingoDB.GetEpochData.
+		// The independent SQL fixture applies the same readiness check.
 		return nil, nil
 	}
 
@@ -557,9 +550,6 @@ func (s *DatabaseSource) GetEpochData(
 	return data, nil
 }
 
-// GetPoolEpochDataMap returns per-pool reward data assembled for Koios
-// reporting epoch koiosEpoch — see DingoDB.GetPoolEpochDataMap's doc comment
-// for the stakeEpoch/paramEpoch derivation this mirrors exactly.
 // GetPoolStakeSnapshotMembers implements RewardParitySource by reading the
 // mark pool_stake_snapshot rows for epoch.
 // snapshotTypeMark is the pool_stake_snapshot/reward_snapshot type the parity
@@ -784,10 +774,9 @@ func (s *DatabaseSource) GetPoolEpochDataMap(
 		data.RewardsPending = tipKnown && tipSlot < out.BoundarySlot
 	}
 
-	// The comparable member-reward quantity, formed the same way DingoDB
-	// forms it — see DingoDB.addSpendableMemberRewards for why
-	// reward_pool_output.member_reward_total is not it, and why presence is
-	// established epoch-wide rather than per pool.
+	// Compare spendable member rewards from the committed account outputs.
+	// An output for any account establishes that these rows are available for
+	// the epoch, even when a specific pool has no spendable rewards.
 	accountOutputs, err := s.rewards.GetRewardAccountOutputs(
 		stakeEpoch,
 		txn,
@@ -839,7 +828,7 @@ func (s *DatabaseSource) GetPoolEpochDataMap(
 }
 
 // GetProtocolParams implements RewardParitySource against the live,
-// in-process metadata store. It mirrors DingoDB.GetProtocolParams exactly:
+// in-process metadata store:
 // resolve the epoch's era from the `epoch` row first, then let
 // MetadataStore.GetPParams pick the latest parameter row at or before the
 // epoch within that era (its query is already `epoch <= ? AND era_id = ?`
@@ -885,7 +874,7 @@ func (s *DatabaseSource) GetProtocolParams(
 	// the durable cleared-epoch marker is the same one
 	// ledger.queryShelleyCurrentProtocolParams reads for its own historical
 	// path, read here directly via the database package rather than
-	// DingoDB's duplicated raw-SQL copy since this source already holds a
+	// the independent SQL fixture's query since this source already holds a
 	// live *database.Database.
 	syncTxn := s.db.Transaction(ctx, false)
 	defer syncTxn.Release()

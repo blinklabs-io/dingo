@@ -910,7 +910,7 @@ func newUtxorpcConnectHarness(
 		_ = ls.Close()
 	})
 
-	mp, err := mempool.NewMempool(mempool.MempoolConfig{
+	mp, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Validator:       noopTxValidator{},
 		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:        apiBus,
@@ -950,7 +950,7 @@ func newUtxorpcConnectHarness(
 		DB:              db,
 		IndexerDB:       indexerDB,
 		LS:              ls,
-		MP:              mp,
+		MP:              mp.Mempool,
 		U:               u,
 		Server:          srv,
 		Client:          newConnectH2CClient(),

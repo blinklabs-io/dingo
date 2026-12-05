@@ -469,20 +469,16 @@ func ValidateMithrilPublicBaseURL(value string) error {
 	return nil
 }
 
-// AcceptedChainsyncStrategies mirrors
-// chainsync.AcceptedHeaderSyncStrategyNames (the accepted-name list
-// chainsync.ParseHeaderSyncStrategy is derived from). internal/config
-// cannot import chainsync without pulling node subsystems into the
-// config package, so the two lists are kept in sync by a parity test in
-// cmd/dingo (which can import both).
+// AcceptedChainsyncStrategies mirrors the names accepted by
+// chainsync.ParseHeaderSyncStrategy. The chainsync tests check parity
+// in both directions.
 var AcceptedChainsyncStrategies = []string{
 	"", "primary", "parallel", "round-robin", "roundrobin", "round_robin",
 }
 
 // AcceptedMithrilBackends mirrors mithril.AcceptedBackends plus the
 // empty string (which selects the default v2), matching cmd/dingo's
-// resolveMithrilBackend. Kept in sync by the same parity test in
-// cmd/dingo as AcceptedChainsyncStrategies.
+// resolveMithrilBackend. A parity test in cmd/dingo checks both lists.
 var AcceptedMithrilBackends = []string{"", "v2"}
 
 // FullPotRewardsStandardNetwork reports whether network/networkMagic identifies

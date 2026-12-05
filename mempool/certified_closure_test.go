@@ -67,7 +67,7 @@ func newCertifiedClosureMempool(
 		mockValidator: newMockValidator(),
 		closures:      make(map[uint64][]lcommon.Transaction),
 	}
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.New(slog.NewTextHandler(logs, nil)),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),

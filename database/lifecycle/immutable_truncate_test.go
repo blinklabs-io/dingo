@@ -139,8 +139,9 @@ func TestSnapshotRestoresPromotedDatabase(t *testing.T) {
 	require.NoError(t, err)
 
 	restoredDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(), newTestStorageHost(t), nil, dir, restoredDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)
@@ -223,12 +224,13 @@ func TestRestoreRejectsTamperedChunkFile(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, tc.mutate(data), 0o600))
 
 			target := filepath.Join(t.TempDir(), "restored")
-			_, err = lifecycle.Restore(
+			_, err = lifecycle.RestoreValidated(
 				context.Background(),
 				newTestStorageHost(t),
 				nil,
 				dir,
 				target,
+				nil,
 				lifecycle.RestoreStorageConfig{
 					Blob: testutil.BadgerBlobConfig(),
 				},

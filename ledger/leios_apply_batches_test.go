@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -97,9 +98,7 @@ func newLeiosApplyDenseLedger(
 	attachTestLiveSet(t, ls)
 	initializeLeiosApplyTestState(ls)
 
-	budget, ok := db.Blob().(interface {
-		RemainingTxnEntries(types.Txn, int) (int, bool)
-	})
+	budget, ok := db.Blob().(blob.TxnBudget)
 	require.True(t, ok, "badger must report its transaction budget")
 	probe := db.BlobTxn(true)
 	remaining, ok := budget.RemainingTxnEntries(
@@ -283,6 +282,147 @@ func TestApplyEndorserBlockDenseOffsetsSpentWithinBlock(t *testing.T) {
 	requireLeiosDenseOutputsResolve(t, db, append(txs, spendTx))
 }
 
+// leiosOffsetCommitFault delegates batching to Badger's real transaction
+// budget and fails the second transaction that stages offsets at Commit.
+type leiosOffsetCommitFault struct {
+	blob.BlobStore
+	budget         blob.TxnBudget
+	err            error
+	beforeFirst    func()
+	commitAttempts int
+	committed      int
+}
+
+func installLeiosOffsetCommitFault(
+	t *testing.T,
+	db *database.Database,
+	beforeFirst func(),
+) *leiosOffsetCommitFault {
+	t.Helper()
+	base := db.Blob()
+	budget, ok := base.(blob.TxnBudget)
+	require.True(t, ok, "badger must report its transaction budget")
+	store := &leiosOffsetCommitFault{
+		BlobStore:   base,
+		budget:      budget,
+		err:         errors.New("injected crash between offset batches"),
+		beforeFirst: beforeFirst,
+	}
+	db.SetBlobStore(store)
+	return store
+}
+
+func (s *leiosOffsetCommitFault) NewTransaction(write bool) types.Txn {
+	txn := s.BlobStore.NewTransaction(write)
+	if !write {
+		return txn
+	}
+	return &leiosOffsetFaultTxn{Txn: txn, store: s}
+}
+
+func (s *leiosOffsetCommitFault) RemainingTxnEntries(
+	txn types.Txn,
+	entryBytes int,
+) (int, bool) {
+	return s.budget.RemainingTxnEntries(unwrapLeiosOffsetFaultTxn(txn), entryBytes)
+}
+
+func (s *leiosOffsetCommitFault) Get(
+	txn types.Txn,
+	key []byte,
+) ([]byte, error) {
+	return s.BlobStore.Get(unwrapLeiosOffsetFaultTxn(txn), key)
+}
+
+func (s *leiosOffsetCommitFault) Set(txn types.Txn, key, value []byte) error {
+	return s.BlobStore.Set(unwrapLeiosOffsetFaultTxn(txn), key, value)
+}
+
+func (s *leiosOffsetCommitFault) SetTx(txn types.Txn, hash, data []byte) error {
+	wrapped := txn.(*leiosOffsetFaultTxn)
+	if err := s.BlobStore.SetTx(wrapped.Txn, hash, data); err != nil {
+		return err
+	}
+	wrapped.stagedOffsets = true
+	return nil
+}
+
+func (s *leiosOffsetCommitFault) SetUtxo(
+	txn types.Txn,
+	txID []byte,
+	index uint32,
+	data []byte,
+) error {
+	wrapped := txn.(*leiosOffsetFaultTxn)
+	if err := s.BlobStore.SetUtxo(wrapped.Txn, txID, index, data); err != nil {
+		return err
+	}
+	wrapped.stagedOffsets = true
+	return nil
+}
+
+type leiosOffsetFaultTxn struct {
+	types.Txn
+	store         *leiosOffsetCommitFault
+	stagedOffsets bool
+}
+
+func (t *leiosOffsetFaultTxn) Commit() error {
+	if !t.stagedOffsets {
+		return t.Txn.Commit()
+	}
+	t.store.commitAttempts++
+	if t.store.committed != 0 {
+		return t.store.err
+	}
+	if t.store.beforeFirst != nil {
+		t.store.beforeFirst()
+	}
+	if err := t.Txn.Commit(); err != nil {
+		return err
+	}
+	t.store.committed++
+	return nil
+}
+
+func unwrapLeiosOffsetFaultTxn(txn types.Txn) types.Txn {
+	if wrapped, ok := txn.(*leiosOffsetFaultTxn); ok {
+		return wrapped.Txn
+	}
+	return txn
+}
+
+func requireLeiosDenseOffsetProgress(
+	t *testing.T,
+	store *leiosOffsetCommitFault,
+	txs []lcommon.Transaction,
+	ref leiosdb.Ref,
+) {
+	t.Helper()
+	require.Equal(t, 2, store.commitAttempts)
+	require.Equal(t, 1, store.committed, "the first offset batch must commit")
+	read := store.NewTransaction(false)
+	defer func() { require.NoError(t, read.Rollback()) }()
+	firstHash := txs[0].Hash().Bytes()
+	data, err := store.GetTx(read, firstHash)
+	require.NoError(t, err)
+	txOffset, err := database.DecodeTxOffset(data)
+	require.NoError(t, err)
+	require.Equal(t, ref.Slot, txOffset.BlockSlot)
+	require.Equal(t, ref.Hash, txOffset.BlockHash[:])
+	data, err = store.GetUtxo(read, firstHash, 0)
+	require.NoError(t, err)
+	utxoOffset, err := database.DecodeUtxoOffset(data)
+	require.NoError(t, err)
+	require.Equal(t, ref.Slot, utxoOffset.BlockSlot)
+	require.Equal(t, ref.Hash, utxoOffset.BlockHash[:])
+	lastHash := txs[len(txs)-1].Hash().Bytes()
+	_, err = store.GetTx(read, lastHash)
+	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+	_, err = store.GetUtxo(read, lastHash, 0)
+	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+}
+
 // A failure between offset batches leaves the committed batches unreferenced:
 // the aborted transaction recorded no transaction, and a fresh apply of the
 // same endorser block records every transaction and resolves every output.
@@ -292,21 +432,18 @@ func TestApplyEndorserBlockDenseOffsetsCrashBetweenBatches(t *testing.T) {
 	ls, db, count := newLeiosApplyDenseLedger(t)
 	raws, txs := leiosApplyDenseBlock(t, count)
 	rbPoint := leiosApplyTestRankingPoint(0x57)
-	ebHash := leiosApplyTestEbHash(0x58)
+	ref := leiosdb.Ref{Slot: 720, Hash: leiosApplyTestEbHash(0x58)}
 
-	injected := errors.New("injected crash between offset batches")
-	batches := 0
-	ls.afterEndorserOffsetBatch = func() error {
-		batches++
-		return injected
-	}
-	err := applyLeiosDenseBlock(ls, db, rbPoint, 720, ebHash, raws)
-	require.ErrorIs(t, err, injected)
-	require.Equal(t, 1, batches, "the crash must follow the first committed batch")
+	fault := installLeiosOffsetCommitFault(t, db, nil)
+	err := applyLeiosDenseBlock(ls, db, rbPoint, ref.Slot, ref.Hash, raws)
+	require.ErrorIs(t, err, fault.err)
+	requireLeiosDenseOffsetProgress(t, fault, txs, ref)
 	requireLeiosApplyTestTxCount(t, ls, 0)
 
-	ls.afterEndorserOffsetBatch = nil
-	require.NoError(t, applyLeiosDenseBlock(ls, db, rbPoint, 720, ebHash, raws))
+	db.SetBlobStore(fault.BlobStore)
+	require.NoError(t, applyLeiosDenseBlock(
+		ls, db, rbPoint, ref.Slot, ref.Hash, raws,
+	))
 	requireLeiosApplyTestTxCount(t, ls, count)
 	requireLeiosDenseOutputsResolve(t, db, txs)
 }
@@ -325,23 +462,24 @@ func TestApplyEndorserBlockClosureCommitsBeforeOffsets(t *testing.T) {
 	require.NoError(t, err)
 	ref := leiosdb.Ref{Slot: 740, Hash: ebHash}
 
-	injected := errors.New("injected crash between offset batches")
-	closureAtCrash := -1
-	ls.afterEndorserOffsetBatch = func() error {
-		if closure, err := store.GetClosure(ref); err == nil {
-			closureAtCrash = len(closure)
-		}
-		return injected
-	}
-	err = applyLeiosDenseBlock(ls, db, rbPoint, 740, ebHash, raws)
-	require.ErrorIs(t, err, injected)
-	require.Positive(t, closureAtCrash, "closure was not committed before the first offset batch")
+	var closureBeforeOffsets []byte
+	var closureErr error
+	fault := installLeiosOffsetCommitFault(t, db, func() {
+		closureBeforeOffsets, closureErr = store.GetClosure(ref)
+	})
+	err = applyLeiosDenseBlock(ls, db, rbPoint, ref.Slot, ref.Hash, raws)
+	require.ErrorIs(t, err, fault.err)
+	requireLeiosDenseOffsetProgress(t, fault, txs, ref)
+	require.NoError(t, closureErr, "closure must commit before offsets")
+	require.NotEmpty(t, closureBeforeOffsets)
 
-	ls.afterEndorserOffsetBatch = nil
-	require.NoError(t, applyLeiosDenseBlock(ls, db, rbPoint, 740, ebHash, raws))
+	db.SetBlobStore(fault.BlobStore)
+	require.NoError(t, applyLeiosDenseBlock(
+		ls, db, rbPoint, ref.Slot, ref.Hash, raws,
+	))
 	closure, err := store.GetClosure(ref)
 	require.NoError(t, err)
-	require.Equal(t, closureAtCrash, len(closure))
+	require.Equal(t, closureBeforeOffsets, closure)
 	requireLeiosDenseOutputsResolve(t, db, txs)
 }
 

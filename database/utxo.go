@@ -206,46 +206,11 @@ func deleteUtxoBlobs(d *Database, utxos []models.Utxo, txn *Txn) error {
 
 func loadCbor(u *models.Utxo, txn *Txn) error {
 	db := txn.DB()
-	// Use tiered cache if available
-	if db.cborCache != nil {
-		// Pass the transaction so we can see uncommitted writes
-		// (important for intra-batch UTxO lookups during validation).
-		// The transaction, not its bare blob handle: the cold path has to
-		// run against the store that handle was opened on.
-		cbor, err := db.cborCache.ResolveUtxoCbor(u.TxId, u.OutputIdx, txn)
-		if err != nil {
-			if errors.Is(err, types.ErrBlobKeyNotFound) {
-				recoveredCbor, recoverErr := recoverUtxoCbor(
-					db,
-					txn,
-					u.TxId,
-					u.OutputIdx,
-				)
-				if recoverErr == nil {
-					u.Cbor = recoveredCbor
-					return nil
-				}
-				return recoverErr
-			}
-			return fmt.Errorf(
-				"resolve UTxO cbor tx=%x idx=%d: %w",
-				u.TxId[:8],
-				u.OutputIdx,
-				err,
-			)
-		}
-		u.Cbor = cbor
-		return nil
-	}
-
-	// Fallback: direct blob access (for tests without cache)
-	blob := txn.BlobStore()
-	if blob == nil {
-		return types.ErrBlobStoreUnavailable
-	}
-	readTxn, releaseRead := txn.utxoBlobHandle(u.TxId, u.OutputIdx)
-	defer releaseRead()
-	val, err := blob.GetUtxo(readTxn, u.TxId, u.OutputIdx)
+	// Pass the transaction so we can see uncommitted writes
+	// (important for intra-batch UTxO lookups during validation).
+	// The transaction, not its bare blob handle: the cold path has to
+	// run against the store that handle was opened on.
+	cbor, err := db.cborCache.ResolveUtxoCbor(u.TxId, u.OutputIdx, txn)
 	if err != nil {
 		if errors.Is(err, types.ErrBlobKeyNotFound) {
 			recoveredCbor, recoverErr := recoverUtxoCbor(
@@ -267,41 +232,7 @@ func loadCbor(u *models.Utxo, txn *Txn) error {
 			err,
 		)
 	}
-
-	// Check if this is offset-based storage
-	if IsUtxoOffsetStorage(val) {
-		// Decode the offset reference
-		offset, err := DecodeUtxoOffset(val)
-		if err != nil {
-			return fmt.Errorf("decode utxo offset: %w", err)
-		}
-
-		// Get the block CBOR from blob store
-		blockCbor, _, err := blob.GetBlock(
-			txn.Blob(),
-			offset.BlockSlot,
-			offset.BlockHash[:],
-		)
-		if err != nil {
-			return fmt.Errorf("get block for utxo extraction: %w", err)
-		}
-
-		// Extract the UTxO CBOR from the block
-		end := uint64(offset.ByteOffset) + uint64(offset.ByteLength)
-		if end > uint64(len(blockCbor)) {
-			return fmt.Errorf(
-				"utxo offset out of bounds: offset=%d, length=%d, block_size=%d",
-				offset.ByteOffset,
-				offset.ByteLength,
-				len(blockCbor),
-			)
-		}
-		u.Cbor = blockCbor[offset.ByteOffset:end]
-		return nil
-	}
-
-	// Legacy format: raw CBOR data
-	u.Cbor = val
+	u.Cbor = cbor
 	return nil
 }
 
@@ -1048,6 +979,37 @@ func (d *Database) loadAndFilterHistoricalUtxos(
 	}
 	return filterUtxoViews(context.Background(), utxos, patterns, "historical UTxO",
 		func(item *models.UtxoWithHistory) *models.Utxo { return &item.Utxo })
+}
+
+// HasUtxoByCredential reports whether any retained output, live or spent,
+// carries the given stake credential. It resolves no output CBOR.
+func (d *Database) HasUtxoByCredential(
+	ctx context.Context,
+	credentialTag uint8,
+	stakingKey []byte,
+	txn *Txn,
+) (bool, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("HasUtxoByCredential"); err != nil {
+		return false, err
+	}
+	found, err := d.utxoStore().HasUtxoByCredential(
+		credentialTag,
+		stakingKey,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return false, fmt.Errorf(
+			"find utxo by credential tag=%d key=%x: %w",
+			credentialTag,
+			stakingKey,
+			err,
+		)
+	}
+	return found, nil
 }
 
 // GetControlledAmountByCredential returns the sum of live UTxO amounts
