@@ -42,7 +42,20 @@ type StorageSelections struct {
 	// and selects the provider-owned consensus namespace beside it.
 	IndexerDB bool
 	Blob      plugin.Selection
+	Immutable plugin.Selection
 	Metadata  plugin.Selection
+}
+
+// ImmutableSelection returns the effective provider and its configuration.
+// Cloud providers share their blob provider's configuration and dependencies.
+func (s StorageSelections) ImmutableSelection() plugin.Selection {
+	selection := plugin.Selection{
+		Provider: immplugin.ProviderNameForBlob(s.Blob.Provider),
+	}
+	if selection.Provider == immplugin.ChunkFileProviderName {
+		selection.Config = s.Immutable.Config
+	}
+	return selection
 }
 
 // ConfiguredStorageSelections returns the storage selections of cfg. Every
@@ -53,6 +66,7 @@ func ConfiguredStorageSelections(cfg *config.Config) StorageSelections {
 	return StorageSelections{
 		IndexerDB: cfg.HasIndexerDB() || cfg.ServerCoreNamespace,
 		Blob:      cfg.Plugins.Storage.Blob,
+		Immutable: cfg.Plugins.Storage.Immutable,
 		Metadata:  cfg.Plugins.Storage.Metadata,
 	}
 }
@@ -114,10 +128,10 @@ func ResolveStorage(
 	if err != nil {
 		return database.Stores{}, fmt.Errorf("resolve blob storage: %w", err)
 	}
-	immutableProvider := immplugin.ProviderNameForBlob(selections.Blob.Provider)
+	immutableSelection := selections.ImmutableSelection()
 	var immutableObjects blob.ImmutableObjects
-	if immutableProvider == immplugin.S3ProviderName ||
-		immutableProvider == immplugin.GCSProviderName {
+	if immutableSelection.Provider == immplugin.S3ProviderName ||
+		immutableSelection.Provider == immplugin.GCSProviderName {
 		var ok bool
 		immutableObjects, ok = blobStore.(blob.ImmutableObjects)
 		if !ok {
@@ -131,8 +145,8 @@ func ResolveStorage(
 		ctx,
 		host,
 		plugin.CapabilityStorageImmutable,
-		immutableProvider,
-		nil,
+		immutableSelection.Provider,
+		immutableSelection.Config,
 		immplugin.ProviderDependencies{
 			DataDir:     deps.DataDir,
 			Logger:      deps.Logger,

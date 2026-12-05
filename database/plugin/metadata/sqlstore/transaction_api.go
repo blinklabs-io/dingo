@@ -466,17 +466,13 @@ func producedAddresses(produced []models.Utxo) addressSet {
 }
 
 // addressInputRefs is every distinct output a transaction names as an
-// input, collateral or reference input.
+// input or collateral. A reference input only reads an output, and db-sync's
+// address history (tx_in and tx_out) leaves it out, so it adds no address.
 func addressInputRefs(transaction lcommon.Transaction) []models.UtxoId {
 	inputs := transaction.Inputs()
 	collateral := transaction.Collateral()
-	references := transaction.ReferenceInputs()
-	refs := make(
-		[]models.UtxoId, 0, len(inputs)+len(collateral)+len(references),
-	)
-	for _, set := range [][]lcommon.TransactionInput{
-		inputs, collateral, references,
-	} {
+	refs := make([]models.UtxoId, 0, len(inputs)+len(collateral))
+	for _, set := range [][]lcommon.TransactionInput{inputs, collateral} {
 		for _, input := range set {
 			refs = append(refs, models.UtxoId{
 				Hash: input.Id().Bytes(),

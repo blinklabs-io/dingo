@@ -32,7 +32,9 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
+	immplugin "github.com/blinklabs-io/dingo/database/plugin/immutable"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger"
@@ -208,6 +210,62 @@ func TestInMemoryNodeDatabaseServesPromotedBlocks(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, block.Cbor, got.Cbor)
+}
+
+func TestNodeComposesBlobDerivedImmutableStorage(t *testing.T) {
+	t.Parallel()
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%t", compress), func(t *testing.T) {
+			cardanoCfg := newNodeTestCardanoNodeCfg(t)
+			dir := t.TempDir()
+			opts := []ConfigOptionFunc{
+				WithCardanoNodeConfig(cardanoCfg),
+				WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+				WithPrometheusRegistry(prometheus.NewRegistry()),
+				WithDatabasePath(dir),
+				WithListeners(ListenerConfig{
+					ListenNetwork: "tcp",
+					ListenAddress: "127.0.0.1:0",
+				}),
+			}
+			if compress {
+				opts = append(opts, WithPluginSelection(
+					hostplugin.CapabilityStorageImmutable,
+					hostplugin.Selection{Config: map[string]any{
+						"compression": "mithril",
+					}},
+				))
+			}
+			n, err := New(NewConfig(opts...))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = n.pluginHost.Stop(context.Background()) })
+			deps, err := n.storageDependencies(dir)
+			require.NoError(t, err)
+			stores, err := internalplugins.ResolveStorage(
+				t.Context(), n.pluginHost, n.storageSelections(), deps,
+			)
+			require.NoError(t, err)
+			chunkDir := stores.Immutable.Dir()
+			require.NoError(t, os.MkdirAll(chunkDir, 0o750))
+			for num := range uint64(2) {
+				for _, ext := range []string{".chunk", ".primary", ".secondary"} {
+					name := immutable.ChunkName(num) + ext
+					require.NoError(t, os.WriteFile(
+						filepath.Join(chunkDir, name), nil, 0o600,
+					))
+				}
+			}
+			archiver, ok := stores.Immutable.(immplugin.ChunkArchiver)
+			require.True(t, ok)
+			require.NoError(t, archiver.ArchiveChunk(0))
+			archive := filepath.Join(chunkDir, immutable.ArchiveName(0))
+			if compress {
+				require.FileExists(t, archive)
+			} else {
+				require.NoFileExists(t, archive)
+			}
+		})
+	}
 }
 
 // An in-memory node gets past storage, ledger and promoter startup.

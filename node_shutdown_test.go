@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -606,42 +607,46 @@ func TestNodeStopClosesLiveUtxoSet(t *testing.T) {
 func TestNodeStopWaitsForLiveUtxoSetCloseAfterDeadline(t *testing.T) {
 	t.Parallel()
 
-	set, err := utxoset.Open(utxoset.Config{Dir: t.TempDir()})
-	require.NoError(t, err)
-	logs := &shutdownLogBuffer{}
-	n := &Node{utxoSet: set, durableCloseProgress: 20 * time.Millisecond}
-	n.config = NewConfig(WithShutdownTimeout(50 * time.Millisecond))
-	n.config.logger = slog.New(slog.NewTextHandler(logs, nil))
+	// Fake time: on a starved runner the real deadline can pass before the
+	// close starts, and shutdown then skips the close this test waits for.
+	synctest.Test(t, func(t *testing.T) {
+		set, err := utxoset.Open(utxoset.Config{Dir: t.TempDir()})
+		require.NoError(t, err)
+		logs := &shutdownLogBuffer{}
+		n := &Node{utxoSet: set, durableCloseProgress: 20 * time.Millisecond}
+		n.config = NewConfig(WithShutdownTimeout(50 * time.Millisecond))
+		n.config.logger = slog.New(slog.NewTextHandler(logs, nil))
 
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseWriter := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseWriter()
-	var writerDone atomic.Bool
-	n.utxoCkptWG.Go(func() {
-		<-release
-		writerDone.Store(true)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseWriter := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseWriter()
+		var writerDone atomic.Bool
+		n.utxoCkptWG.Go(func() {
+			<-release
+			writerDone.Store(true)
+		})
+
+		done := make(chan error, 1)
+		go func() { done <- n.Stop() }()
+
+		select {
+		case stopErr := <-done:
+			t.Fatalf("Node.Stop abandoned the live UTxO set close at the deadline: %v", stopErr)
+		case <-time.After(300 * time.Millisecond):
+		}
+		require.False(t, writerDone.Load())
+
+		releaseWriter()
+		stopErr := testutil.RequireReceive(t, done, 5*time.Second,
+			"Node.Stop did not return after the live UTxO set close finished")
+		require.NoError(t, stopErr)
+		require.True(t, writerDone.Load())
+		assert.Nil(t, n.utxoSet)
+		out := logs.String()
+		assert.Contains(t, out, "durable store close still in progress")
+		assert.Contains(t, out, "live UTxO set close finished after the shutdown deadline")
 	})
-
-	done := make(chan error, 1)
-	go func() { done <- n.Stop() }()
-
-	select {
-	case stopErr := <-done:
-		t.Fatalf("Node.Stop abandoned the live UTxO set close at the deadline: %v", stopErr)
-	case <-time.After(300 * time.Millisecond):
-	}
-	require.False(t, writerDone.Load())
-
-	releaseWriter()
-	stopErr := testutil.RequireReceive(t, done, 5*time.Second,
-		"Node.Stop did not return after the live UTxO set close finished")
-	require.NoError(t, stopErr)
-	require.True(t, writerDone.Load())
-	assert.Nil(t, n.utxoSet)
-	out := logs.String()
-	assert.Contains(t, out, "durable store close still in progress")
-	assert.Contains(t, out, "live UTxO set close finished after the shutdown deadline")
 }
 
 // TestNodeStopClosesDatabaseToCompletion requires shutdown to close the
@@ -730,61 +735,65 @@ func (b *shutdownLogBuffer) String() string {
 func TestNodeStopWaitsForDurableStorageCloseAfterDeadline(t *testing.T) {
 	t.Parallel()
 
-	host := plugin.NewHost()
-	closeStarted := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseClose := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseClose()
-	var closeFinished atomic.Bool
-	require.NoError(t, plugin.Register(
-		host,
-		plugin.Descriptor{
-			Capability:   plugin.CapabilityStorageBlob,
-			Name:         "slow-test-store",
-			DurableClose: true,
-		},
-		func() struct{} { return struct{}{} },
-		func(context.Context, struct{}, struct{}) (string, plugin.Instance, error) {
-			return "store", plugin.Lifecycle{
-				StopFunc: func(context.Context) error {
-					close(closeStarted)
-					<-release
-					closeFinished.Store(true)
-					return nil
-				},
-			}, nil
-		},
-	))
-	_, err := plugin.Resolve[string](
-		context.Background(), host, plugin.CapabilityStorageBlob,
-		"slow-test-store", nil, struct{}{},
-	)
-	require.NoError(t, err)
+	// Fake time: on a starved runner the real deadline can pass before the
+	// close starts, and shutdown then skips the close this test waits for.
+	synctest.Test(t, func(t *testing.T) {
+		host := plugin.NewHost()
+		closeStarted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseClose := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseClose()
+		var closeFinished atomic.Bool
+		require.NoError(t, plugin.Register(
+			host,
+			plugin.Descriptor{
+				Capability:   plugin.CapabilityStorageBlob,
+				Name:         "slow-test-store",
+				DurableClose: true,
+			},
+			func() struct{} { return struct{}{} },
+			func(context.Context, struct{}, struct{}) (string, plugin.Instance, error) {
+				return "store", plugin.Lifecycle{
+					StopFunc: func(context.Context) error {
+						close(closeStarted)
+						<-release
+						closeFinished.Store(true)
+						return nil
+					},
+				}, nil
+			},
+		))
+		_, err := plugin.Resolve[string](
+			context.Background(), host, plugin.CapabilityStorageBlob,
+			"slow-test-store", nil, struct{}{},
+		)
+		require.NoError(t, err)
 
-	logs := &shutdownLogBuffer{}
-	n := &Node{pluginHost: host}
-	n.config = NewConfig(WithShutdownTimeout(50 * time.Millisecond))
-	n.config.logger = slog.New(slog.NewTextHandler(logs, nil))
+		logs := &shutdownLogBuffer{}
+		n := &Node{pluginHost: host}
+		n.config = NewConfig(WithShutdownTimeout(50 * time.Millisecond))
+		n.config.logger = slog.New(slog.NewTextHandler(logs, nil))
 
-	done := make(chan error, 1)
-	go func() { done <- n.Stop() }()
-	testutil.RequireReceive(t, closeStarted, 5*time.Second, "storage close never started")
+		done := make(chan error, 1)
+		go func() { done <- n.Stop() }()
+		testutil.RequireReceive(t, closeStarted, 5*time.Second, "storage close never started")
 
-	// Wait past the shutdown deadline, then check Stop is still waiting.
-	select {
-	case stopErr := <-done:
-		t.Fatalf("Node.Stop abandoned the storage close at the deadline: %v", stopErr)
-	case <-time.After(300 * time.Millisecond):
-	}
-	require.False(t, closeFinished.Load())
+		// Wait past the shutdown deadline, then check Stop is still waiting.
+		select {
+		case stopErr := <-done:
+			t.Fatalf("Node.Stop abandoned the storage close at the deadline: %v", stopErr)
+		case <-time.After(300 * time.Millisecond):
+		}
+		require.False(t, closeFinished.Load())
 
-	releaseClose()
-	stopErr := testutil.RequireReceive(t, done, 5*time.Second, "Node.Stop did not return after the storage close finished")
-	require.NoError(t, stopErr)
-	require.True(t, closeFinished.Load())
-	require.Contains(t, logs.String(), "level=WARN")
-	require.Contains(t, logs.String(), "storage close finished after the shutdown deadline")
+		releaseClose()
+		stopErr := testutil.RequireReceive(t, done, 5*time.Second, "Node.Stop did not return after the storage close finished")
+		require.NoError(t, stopErr)
+		require.True(t, closeFinished.Load())
+		require.Contains(t, logs.String(), "level=WARN")
+		require.Contains(t, logs.String(), "storage close finished after the shutdown deadline")
+	})
 }
 
 // TestNodeStopWarnsOnDeadlineOverrunWhenStorageCloseFails pins that the
@@ -792,53 +801,57 @@ func TestNodeStopWaitsForDurableStorageCloseAfterDeadline(t *testing.T) {
 func TestNodeStopWarnsOnDeadlineOverrunWhenStorageCloseFails(t *testing.T) {
 	t.Parallel()
 
-	host := plugin.NewHost()
-	closeStarted := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseClose := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseClose()
-	errClose := errors.New("close failed")
-	require.NoError(t, plugin.Register(
-		host,
-		plugin.Descriptor{
-			Capability:   plugin.CapabilityStorageBlob,
-			Name:         "failing-test-store",
-			DurableClose: true,
-		},
-		func() struct{} { return struct{}{} },
-		func(context.Context, struct{}, struct{}) (string, plugin.Instance, error) {
-			return "store", plugin.Lifecycle{
-				StopFunc: func(context.Context) error {
-					close(closeStarted)
-					<-release
-					return errClose
-				},
-			}, nil
-		},
-	))
-	_, err := plugin.Resolve[string](
-		context.Background(), host, plugin.CapabilityStorageBlob,
-		"failing-test-store", nil, struct{}{},
-	)
-	require.NoError(t, err)
+	// Fake time: on a starved runner the real deadline can pass before the
+	// close starts, and shutdown then skips the close this test waits for.
+	synctest.Test(t, func(t *testing.T) {
+		host := plugin.NewHost()
+		closeStarted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseClose := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseClose()
+		errClose := errors.New("close failed")
+		require.NoError(t, plugin.Register(
+			host,
+			plugin.Descriptor{
+				Capability:   plugin.CapabilityStorageBlob,
+				Name:         "failing-test-store",
+				DurableClose: true,
+			},
+			func() struct{} { return struct{}{} },
+			func(context.Context, struct{}, struct{}) (string, plugin.Instance, error) {
+				return "store", plugin.Lifecycle{
+					StopFunc: func(context.Context) error {
+						close(closeStarted)
+						<-release
+						return errClose
+					},
+				}, nil
+			},
+		))
+		_, err := plugin.Resolve[string](
+			context.Background(), host, plugin.CapabilityStorageBlob,
+			"failing-test-store", nil, struct{}{},
+		)
+		require.NoError(t, err)
 
-	logs := &shutdownLogBuffer{}
-	n := &Node{pluginHost: host}
-	n.config = NewConfig(WithShutdownTimeout(50 * time.Millisecond))
-	n.config.logger = slog.New(slog.NewTextHandler(logs, nil))
+		logs := &shutdownLogBuffer{}
+		n := &Node{pluginHost: host}
+		n.config = NewConfig(WithShutdownTimeout(50 * time.Millisecond))
+		n.config.logger = slog.New(slog.NewTextHandler(logs, nil))
 
-	done := make(chan error, 1)
-	go func() { done <- n.Stop() }()
-	testutil.RequireReceive(t, closeStarted, 5*time.Second, "storage close never started")
-	select {
-	case stopErr := <-done:
-		t.Fatalf("Node.Stop abandoned the storage close at the deadline: %v", stopErr)
-	case <-time.After(300 * time.Millisecond):
-	}
-	releaseClose()
-	stopErr := testutil.RequireReceive(t, done, 5*time.Second, "Node.Stop did not return")
-	require.ErrorIs(t, stopErr, errClose)
-	require.NotErrorIs(t, stopErr, context.DeadlineExceeded)
-	require.Contains(t, logs.String(), "storage close finished after the shutdown deadline")
+		done := make(chan error, 1)
+		go func() { done <- n.Stop() }()
+		testutil.RequireReceive(t, closeStarted, 5*time.Second, "storage close never started")
+		select {
+		case stopErr := <-done:
+			t.Fatalf("Node.Stop abandoned the storage close at the deadline: %v", stopErr)
+		case <-time.After(300 * time.Millisecond):
+		}
+		releaseClose()
+		stopErr := testutil.RequireReceive(t, done, 5*time.Second, "Node.Stop did not return")
+		require.ErrorIs(t, stopErr, errClose)
+		require.NotErrorIs(t, stopErr, context.DeadlineExceeded)
+		require.Contains(t, logs.String(), "storage close finished after the shutdown deadline")
+	})
 }

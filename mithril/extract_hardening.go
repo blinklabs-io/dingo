@@ -145,6 +145,7 @@ type extractConfig struct {
 	maxZstdMemory     uint64
 	decoders          *decoderMemoryBudget
 	limits            archiveLimits
+	verifyImmutable   *int64 // verify regular members and return their total size without writing them
 	publishedIdentity *os.FileInfo
 	releasePublished  func(*bootstrapDir) error
 	createStaging     func(string, string) (string, *bootstrapDir, error)
