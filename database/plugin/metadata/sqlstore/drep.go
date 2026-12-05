@@ -1349,10 +1349,10 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 
 // drepPageCTEs lists every DRep and classifies it as retired or expired; its
 // four arguments are the current epoch, whether the inactivity period is
-// known, the period, and the current epoch again. Each row's registration epoch is the newest epoch
-// starting at or before the registration, read by seeking
-// idx_epoch_start_slot: MAX(epoch_id) over the same range walks the epoch
-// table once per DRep, and the list builds every DRep before LIMIT.
+// known, the period, and the current epoch again. Each row's registration
+// epoch is the newest epoch starting at or before the registration, read by
+// seeking idx_epoch_start_slot: MAX(epoch_id) over the same range walks the
+// epoch table once per DRep, and the list builds every DRep before LIMIT.
 //
 // A credential that was delegated to but never registered is listed too,
 // flagged unregistered: Blockfrost lists every DRep credential seen on chain.
@@ -1722,6 +1722,42 @@ SELECT drep_type, MIN(slot) AS slot FROM (
 		ret[uint64(drepType)] = uint64(slot)
 	}
 	return ret, rows.Err()
+}
+
+// IsDrepDelegationTarget reports whether any vote-delegation certificate
+// names the credential as its DRep. Each probe seeks the table's drep index.
+func (s *Store) IsDrepDelegationTarget(
+	credentialTag uint8,
+	credential []byte,
+	txn types.Txn,
+) (bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	const query = `
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM vote_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM stake_vote_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM vote_registration_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM stake_vote_registration_delegation
+            WHERE drep = ? AND drep_type = ?)
+THEN 1 ELSE 0 END`
+	var found int
+	if err := db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(query),
+		credential, credentialTag,
+		credential, credentialTag,
+		credential, credentialTag,
+		credential, credentialTag,
+	).Scan(&found); err != nil {
+		return false, fmt.Errorf("check drep delegation target: %w", err)
+	}
+	return found == 1, nil
 }
 
 func (s *Store) DeactivateDreps(

@@ -1447,3 +1447,47 @@ FROM governance_vote WHERE id = ?`, voteID)
 		})
 	}
 }
+
+// A credential that was delegated to but never registered has no drep row,
+// yet Blockfrost serves it as a registered DRep that never acted, under the
+// credential type the delegation named.
+func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	hash := bytes32of(28, 0xd5)
+	_, err := fx.raw.Exec(
+		`INSERT INTO stake_vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 1, 100)`,
+		bytes32of(28, 0x01), hash,
+	)
+	require.NoError(t, err)
+
+	legacy := DRepCredential{ID: "drep1legacy", Hash: hash}
+	info, err := fx.adapter.DRep(ctx, legacy)
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1legacy", Hex: hexOf(hash), Amount: "0",
+		Active: true, HasScript: true,
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1cip129", Hash: hash, CIP129: true,
+		CredentialTagKnown: true, HasScript: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "23"+hexOf(hash), info.Hex)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: hash, CredentialTagKnown: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the key DRep with this hash was never named")
+
+	updates, total, err := fx.adapter.DRepUpdates(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, updates)
+	votes, total, err := fx.adapter.DRepVotes(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, votes)
+	_, err = fx.adapter.DRepMetadata(ctx, legacy)
+	assert.ErrorIs(t, err, ErrDRepNotFound)
+}

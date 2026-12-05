@@ -1407,22 +1407,33 @@ func (a *NodeAdapter) DRep(
 	if credential.Predefined != nil {
 		return a.predefinedDRep(ctx, credential, txn)
 	}
-	if credential.CredentialTagKnown {
-		var credentialTag uint8
-		if credential.HasScript {
-			credentialTag = 1
+	for _, tag := range drepTags(credential) {
+		info, err := a.drepByCredentialTag(ctx, credential, tag, txn)
+		if !errors.Is(err, ErrDRepNotFound) {
+			return info, err
 		}
-		return a.drepByCredentialTag(ctx, credential, credentialTag, txn)
 	}
-
-	info, err := a.drepByCredentialTag(ctx, credential, 0, txn)
-	if err == nil {
-		return info, nil
-	}
-	if !errors.Is(err, ErrDRepNotFound) {
+	tag, found, err := a.delegatedDRepTag(credential, txn.Metadata())
+	if err != nil {
 		return DRepInfo{}, err
 	}
-	return a.drepByCredentialTag(ctx, credential, 1, txn)
+	if !found {
+		return DRepInfo{}, fmt.Errorf(
+			"drep %x: %w", credential.Hash, ErrDRepNotFound,
+		)
+	}
+	// db-sync creates a drep_hash for a delegation target, and with no
+	// deregistration Blockfrost counts it registered: active, unexpired, and
+	// with no registration or activity epoch. It holds no voting power, as
+	// the ledger distributes stake only to registered DReps.
+	hasScript := tag == 1
+	return DRepInfo{
+		DRepID:    credential.ID,
+		Hex:       drepHexID(credential, hasScript),
+		Amount:    "0",
+		Active:    true,
+		HasScript: hasScript,
+	}, nil
 }
 
 // predefinedDRep returns the special always-abstain /
@@ -1641,23 +1652,10 @@ func (a *NodeAdapter) drepByCredentialTag(
 		inactivityKnown,
 	)
 
-	// Echo the identifier form the caller used: CIP-129 inputs carry
-	// the credential-type prefix byte in hex, legacy inputs the bare
-	// 28-byte hash.
-	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CIP129 {
-		hexID = hex.EncodeToString(
-			append(
-				[]byte{cip129DRepHeader(hasScript)},
-				credential.Hash...,
-			),
-		)
-	}
-
 	regEpoch := registrationEpoch.EpochId
 	return DRepInfo{
 		DRepID:          credential.ID,
-		Hex:             hexID,
+		Hex:             drepHexID(credential, hasScript),
 		Amount:          strconv.FormatUint(power, 10),
 		Active:          !retired,
 		ActiveEpoch:     &regEpoch,
@@ -1666,6 +1664,17 @@ func (a *NodeAdapter) drepByCredentialTag(
 		Expired:         expired,
 		LastActiveEpoch: &lastActive,
 	}, nil
+}
+
+// drepHexID echoes the identifier form the caller used: CIP-129 inputs carry
+// the credential-type prefix byte in hex, legacy inputs the bare 28-byte hash.
+func drepHexID(credential DRepCredential, hasScript bool) string {
+	if !credential.CIP129 {
+		return hex.EncodeToString(credential.Hash)
+	}
+	return hex.EncodeToString(
+		append([]byte{cip129DRepHeader(hasScript)}, credential.Hash...),
+	)
 }
 
 // cip129DRepHeader returns the CIP-129 governance-credential header

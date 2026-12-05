@@ -10592,6 +10592,27 @@ WHERE credential_tag = $1 AND drep_credential = decode($2, 'hex')
   AND certificate_id IS NOT NULL AND certificate_id != 0;
 ```
 
+A credential the list reports as `unregistered` has no `drep` row, so the
+DRep detail endpoints fall back to `IsDrepDelegationTarget`, which reports
+whether any vote-delegation certificate names the credential. Each probe
+seeks that table's `drep` index:
+
+```sql
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM vote_delegation WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM stake_vote_delegation
+            WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM vote_registration_delegation
+            WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM stake_vote_registration_delegation
+            WHERE drep = $1 AND drep_type = $2)
+THEN 1 ELSE 0 END;
+```
+
+Blockfrost serves such a credential as registered, unexpired and holding no
+voting power,
+with null `active_epoch` and `last_active_epoch`.
+
 `GetDrepLastRegistrationDeposit` is the read side of DRep deregistration
 refund validation. The live `drep` row has no `deposit_amount` column --
 only the `registration_drep`/`deregistration_drep` history tables record
