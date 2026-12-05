@@ -657,40 +657,6 @@ func TestRunOnceDrainsRealStoreOnce(t *testing.T) {
 	}
 }
 
-// TestFetchOneRejectsUpperCaseContentType pins db-sync's case-sensitive
-// content-type match: an upper-case JSON header fails the fetch.
-func TestFetchOneRejectsUpperCaseContentType(t *testing.T) {
-	t.Parallel()
-
-	body := []byte(`{"name":"Test Pool"}`)
-	hash := blake2b.Sum256(body)
-	server := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "APPLICATION/JSON")
-			_, _ = w.Write(body)
-		},
-	))
-	t.Cleanup(server.Close)
-
-	fetcher, err := New(Config{
-		Store:                 fakeStore{},
-		HTTPClient:            server.Client(),
-		AllowPrivateAddresses: true,
-	})
-	require.NoError(t, err)
-
-	doc := models.OffchainMetadata{URL: server.URL, Hash: hash[:]}
-	require.NoError(t, fetcher.fetchOne(t.Context(), &doc))
-
-	require.Equal(t, models.OffchainMetadataStatusFailed, doc.Status)
-	require.Equal(
-		t,
-		models.OffchainFetchErrBadContentTypePrefix+"APPLICATION/JSON",
-		doc.LastError,
-	)
-	require.Empty(t, doc.Content)
-}
-
 // TestFetchOneRejectsHTMLBeforeHash covers an anchor URL that redirects to
 // an HTML page: like db-sync, the fetch fails on the content type, not on
 // the hash the page cannot match.
@@ -730,6 +696,81 @@ func TestFetchOneRejectsHTMLBeforeHash(t *testing.T) {
 	)
 	require.Equal(t, uint(http.StatusOK), doc.LastHTTPStatus)
 	require.Empty(t, doc.Content)
+}
+
+// A document whose hash matches its anchor is kept whatever Content-Type or
+// 2xx status the server answers with: the hash authenticates it.
+func TestFetchOneKeepsHashMatchedDocumentOfAnyTypeAndStatus(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"body":{"givenName":"x"}}`)
+	expected := blake2b.Sum256(body)
+	for _, test := range []struct {
+		name        string
+		contentType string
+		status      int
+	}{
+		{"xml content type", "application/xml", http.StatusOK},
+		{"upper-case content type", "APPLICATION/JSON", http.StatusOK},
+		{"non-200 success", "application/json", http.StatusNonAuthoritativeInfo},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", test.contentType)
+					w.WriteHeader(test.status)
+					_, _ = w.Write(body)
+				},
+			))
+			t.Cleanup(server.Close)
+			fetcher, err := New(Config{
+				Store:                 fakeStore{},
+				HTTPClient:            server.Client(),
+				AllowPrivateAddresses: true,
+			})
+			require.NoError(t, err)
+
+			doc := models.OffchainMetadata{
+				URL:        server.URL + "/doc.json",
+				Hash:       expected[:],
+				SourceType: models.OffchainMetadataSourceDrep,
+			}
+			require.NoError(t, fetcher.fetchOne(t.Context(), &doc))
+
+			require.Equal(t, models.OffchainMetadataStatusFetched, doc.Status)
+			require.Equal(t, body, doc.Content)
+			require.Empty(t, doc.LastError)
+		})
+	}
+}
+
+// A document that fails its hash and arrives with a non-200 success status
+// reports that status, as db-sync does, rather than a hash mismatch.
+func TestFetchOneReportsNon200BeforeHashMismatch(t *testing.T) {
+	t.Parallel()
+
+	expected := blake2b.Sum256([]byte("expected"))
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNonAuthoritativeInfo)
+			_, _ = w.Write([]byte(`{}`))
+		},
+	))
+	t.Cleanup(server.Close)
+	fetcher, err := New(Config{
+		Store:                 fakeStore{},
+		HTTPClient:            server.Client(),
+		AllowPrivateAddresses: true,
+	})
+	require.NoError(t, err)
+
+	doc := models.OffchainMetadata{URL: server.URL, Hash: expected[:]}
+	require.NoError(t, fetcher.fetchOne(t.Context(), &doc))
+
+	require.Equal(t, models.OffchainMetadataStatusFailed, doc.Status)
+	require.Equal(t, "unexpected HTTP status 203", doc.LastError)
 }
 
 func TestRunOnceSkipsStoreWhenCanceled(t *testing.T) {

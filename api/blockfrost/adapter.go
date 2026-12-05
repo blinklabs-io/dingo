@@ -5259,12 +5259,8 @@ func (a *NodeAdapter) TransactionUTXOs(
 				decodedOutput,
 			)
 		}
-		// Blockfrost reports no consumer for a collateral output, even one a
-		// later transaction spent.
-		var consumedByTx *string
-		if !isCollateralReturn {
-			consumedByTx = optionalHexString(output.SpentAtTxHash)
-		}
+		// A phase-2 invalid transaction's collateral return is the one UTxO
+		// it creates, so it is listed as a regular output with its spender.
 		outputs = append(outputs, TransactionOutputInfo{
 			Address:             address,
 			Amount:              addressAmountsFromUtxo(output),
@@ -5272,8 +5268,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 			DataHash:            optionalHexString(output.DatumHash),
 			InlineDatum:         inlineDatum,
 			ReferenceScriptHash: referenceScriptHash,
-			ConsumedByTx:        consumedByTx,
-			Collateral:          isCollateralReturn,
+			ConsumedByTx:        optionalHexString(output.SpentAtTxHash),
 		})
 	}
 	// db-sync records a collateral return of a valid transaction too, and
@@ -6307,15 +6302,6 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 		key := lcommon.RedeemerKey{
 			Tag:   lcommon.RedeemerTag(redeemer.Tag),
 			Index: redeemer.Index,
-		}
-		// db-sync never attributes a script to a vote or propose redeemer
-		// (its Conway toAlonzoPurpose yields no purpose for them), so
-		// Blockfrost reports their script_hash as empty and never lists them
-		// under the script.
-		if key.Tag == lcommon.RedeemerTagVoting ||
-			key.Tag == lcommon.RedeemerTagProposing {
-			ret[key] = transactionRedeemerMetadata{}
-			continue
 		}
 		if key.Tag == lcommon.RedeemerTagGuarding {
 			scriptHash, err := guardingRedeemerScriptHash(decodedTx, key.Index)
