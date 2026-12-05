@@ -243,12 +243,13 @@ func ioChainSyncProfileFixture(
 			"slot_duration": 1, "epoch_length": 432_000,
 			"active_slots_coeff": 0.05, "parameter_k": 2_160,
 			"utxo_keys": 1, "per_pool_balance": 0, "pool_coin": 0,
-			"funds_balance": 10_000_000_000_000,
+			"funds_balance": int64(10_000_000_000_000),
 			"utxo":          0, "dreps": 0,
 		},
 		"derived": map[string]any{
 			"delegators_effective": 0, "utxo_stuffed": 0,
-			"supply_delegated": 0, "supply_total": 10_000_000_000_000,
+			"supply_delegated":      0,
+			"supply_total":          int64(10_000_000_000_000),
 			"genesis_future_offset": 40,
 			"shutdown_time":         reference.ShutdownOnSlotSynced,
 		},
@@ -1256,8 +1257,8 @@ func idleIOProfileFixture(
 			derived := document["derived"].(map[string]any)
 			derived["delegators_effective"] = 6
 			derived["utxo_stuffed"] = 0
-			derived["supply_delegated"] = 6_000_000_000_000_000
-			derived["supply_total"] = 6_010_000_000_000_000
+			derived["supply_delegated"] = int64(6_000_000_000_000_000)
+			derived["supply_total"] = int64(6_010_000_000_000_000)
 			derived["genesis_future_offset"] = test.futureOffsetNS / int64(
 				time.Second,
 			)
@@ -1420,8 +1421,8 @@ func cloudIOProfileFixture(
 			derived := document["derived"].(map[string]any)
 			derived["delegators_effective"] = 52
 			derived["utxo_stuffed"] = 0
-			derived["supply_delegated"] = 52_000_000_000_000_000
-			derived["supply_total"] = 52_010_000_000_000_000
+			derived["supply_delegated"] = int64(52_000_000_000_000_000)
+			derived["supply_total"] = int64(52_010_000_000_000_000)
 			derived["genesis_future_offset"] = 40
 			derived["generator_duration"] = 600
 			derived["shutdown_time"] = nil
@@ -2859,7 +2860,6 @@ func TestIOProfilePlutusBindsCalibratedBudget(t *testing.T) {
 			message:   "a fixed 4 txs per block was specified",
 		},
 	} {
-		test := test
 		t.Run(test.plutusType, func(t *testing.T) {
 			t.Parallel()
 			profile := IOProfilePlutus{
@@ -3053,7 +3053,6 @@ func TestResolveIOProfilePlutusBudgetPinsAllProfiles(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			directory := t.TempDir()
@@ -3380,7 +3379,6 @@ func TestApplyPlutusProtocolGenesisPinsAllProfiles(t *testing.T) {
 		"devnet",
 	)
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			directory := t.TempDir()

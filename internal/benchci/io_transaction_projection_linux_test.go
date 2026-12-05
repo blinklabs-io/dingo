@@ -402,10 +402,11 @@ func ioProfileResourceRecordingFixture(
 		"genesis": map[string]any{
 			"slot_duration": 1, "epoch_length": 600,
 			"active_slots_coeff": 0.05, "parameter_k": 3,
-			"utxo_keys": 1, "per_pool_balance": 1_000_000_000_000_000,
-			"pool_coin":     1_000_000_000_000_000,
-			"funds_balance": 10_000_000_000_000,
-			"utxo":          0, "dreps": 0,
+			"utxo_keys":        1,
+			"per_pool_balance": int64(1_000_000_000_000_000),
+			"pool_coin":        int64(1_000_000_000_000_000),
+			"funds_balance":    int64(10_000_000_000_000),
+			"utxo":             0, "dreps": 0,
 		},
 		"generator": map[string]any{
 			"epochs": 1, "init_cooldown": 0, "tps": 15,
@@ -426,8 +427,8 @@ func ioProfileResourceRecordingFixture(
 		},
 		"derived": map[string]any{
 			"delegators_effective": 1, "utxo_stuffed": 0,
-			"supply_delegated":      1_000_000_000_000_000,
-			"supply_total":          1_010_000_000_000_000,
+			"supply_delegated":      int64(1_000_000_000_000_000),
+			"supply_total":          int64(1_010_000_000_000_000),
 			"genesis_future_offset": 0, "generator_duration": 3,
 			"shutdown_time": nil,
 		},

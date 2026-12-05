@@ -459,7 +459,6 @@ func TestPlutusHighLevelConfigBindsPinnedProfileShapes(t *testing.T) {
 		),
 	}
 	for plutusType, redeemer := range tests {
-		plutusType, redeemer := plutusType, redeemer
 		t.Run(plutusType, func(t *testing.T) {
 			t.Parallel()
 			directory := t.TempDir()

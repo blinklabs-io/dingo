@@ -17,6 +17,7 @@
 package sqlite
 
 import (
+	"bufio"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -182,7 +183,9 @@ func currentProcessRSSKiB() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
+	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+	for scanner.Scan() {
+		line := scanner.Text()
 		if !strings.HasPrefix(line, "VmRSS:") {
 			continue
 		}
@@ -191,6 +194,9 @@ func currentProcessRSSKiB() (int64, error) {
 			return 0, fmt.Errorf("invalid VmRSS status line %q", line)
 		}
 		return strconv.ParseInt(fields[1], 10, 64)
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, fmt.Errorf("scan process status: %w", err)
 	}
 	return 0, errors.New("process status lacks VmRSS")
 }
