@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -73,14 +75,36 @@ VALUES (?, ?, ?, ?, 'fp', ?, '1', 0)`,
 		require.NoError(t, err)
 	}
 
-	registry[index].BatchSize = 2
+	// Rows 3 and 4 fall in the first batch, so the keeper's duplicate is
+	// also one of the batch's own events.
+	registry[index].BatchSize = 3
+	var logged bytes.Buffer
 	runner := migrations.Runner{
 		DB:       db,
 		Dialect:  "sqlite",
 		Registry: registry,
 		Locker:   migrations.NewFileLocker(path + ".migrate.lock"),
+		Logger:   slog.New(slog.NewJSONHandler(&logged, nil)),
 	}
 	require.NoError(t, runner.Run(ctx))
+
+	var batches int
+	var changed int64
+	decoder := json.NewDecoder(&logged)
+	for decoder.More() {
+		var record struct {
+			Msg  string `json:"msg"`
+			Rows int64  `json:"rows"`
+		}
+		require.NoError(t, decoder.Decode(&record))
+		if record.Msg == "metadata migration backfill batch" {
+			batches++
+			changed += record.Rows
+		}
+	}
+	require.Equal(t, 3, batches)
+	// Rows 4, 6 and 8 are deleted and rows 1, 3, 5 and 9 are renamed.
+	require.EqualValues(t, 7, changed)
 
 	rows, err := db.QueryContext(ctx,
 		`SELECT id, name IS NULL FROM asset_mint_burn ORDER BY id`)

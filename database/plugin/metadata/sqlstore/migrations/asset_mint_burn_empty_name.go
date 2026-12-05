@@ -85,7 +85,13 @@ WHERE id > ? AND name IS NULL ORDER BY id LIMIT ?`), last, batch.Limit)
 	}
 	empty := []byte{}
 	var stale, repaired []int64
+	// A NULL duplicate in this batch is deleted as a duplicate of its
+	// event's keeper, so it is not examined again as an event of its own.
+	deleted := make(map[int64]struct{})
 	for _, e := range events {
+		if _, ok := deleted[e.id]; ok {
+			continue
+		}
 		// A NULL tx_hash or policy_id matches nothing here, not even the
 		// row itself; such a row cannot collide with the key either.
 		keeper := e.id
@@ -122,6 +128,9 @@ ORDER BY id`), e.txHash, e.policyID, empty)
 		if keeper != e.id {
 			stale = append(stale, e.id)
 			continue
+		}
+		for _, id := range duplicates {
+			deleted[id] = struct{}{}
 		}
 		stale = append(stale, duplicates...)
 		repaired = append(repaired, e.id)
