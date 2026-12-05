@@ -92,7 +92,10 @@
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
-// are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
+// are credential-scoped. A Byron address has neither part (CIP-19), so only
+// its exact address matches it, in every method, although the IndexerDB's
+// payment index keys a Byron output by its address root. A nil SearchUtxos
+// predicate scans all addresses. A
 // lone match becomes the query's address and asset fields. In any
 // AssetPattern an empty policy id matches every policy and an empty asset
 // name every name, so an empty pattern matches any native asset; it never

@@ -925,7 +925,8 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 				"length", len(b),
 			)
 			sawUnevaluable = true
-		} else if !bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
+		} else if !addressHasPaymentPart(addr) ||
+			!bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
@@ -944,6 +945,13 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 		return predUnevaluable
 	}
 	return predMatch
+}
+
+// addressHasPaymentPart reports whether a payment-part pattern can match addr.
+// CIP-19 gives a Byron address no payment part, but gOuroboros reports its
+// root as the payment key hash, so the root must not be compared.
+func addressHasPaymentPart(addr lcommon.Address) bool {
+	return addr.Type() != lcommon.AddressTypeByron
 }
 
 // txOutputHasAssetPattern reports whether the output holds an asset matching

@@ -680,6 +680,15 @@ func (s *queryServiceServer) SearchUtxos(
 		if err != nil {
 			return nil, err
 		}
+		if len(addressPattern.GetPaymentPart()) > 0 {
+			// The payment index keys a Byron output by its root, which
+			// exact-address reads rely on, so the read returns Byron
+			// candidates that a payment part must not match. Filtering
+			// them per candidate keeps pages full and cursors advancing.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return addressHasPaymentPart(out.Address())
+			}
+		}
 		switch {
 		case assetPattern == nil:
 		case len(assetPattern.GetPolicyId()) == 0:
