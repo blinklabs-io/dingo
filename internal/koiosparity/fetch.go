@@ -33,7 +33,7 @@ import (
 // subsequent epoch and is worth stopping the whole batch for immediately),
 // a transient failure — most often a brief Koios backend blip on one request
 // among many thousands — has no reason to affect any other epoch, so the
-// dispatcher in Fetch skips just this epoch instead of cancelling every
+// caller skips just this epoch instead of cancelling every
 // other in-flight epoch in the batch.
 type transientEpochFetchErr struct {
 	err error
@@ -47,9 +47,9 @@ func transientErr(err error) error {
 }
 
 // classifyFetchErr wraps a Koios client error as either permanent (returned
-// as-is, which the caller then propagates as a hard Fetch error that aborts
+// as-is, which the caller then propagates as a hard fetch error that aborts
 // the whole run) or transient (wrapped in transientEpochFetchErr, isolated to
-// this one epoch and retried on a future Fetch run), based on whether err
+// this one epoch and retried on a future fetch attempt), based on whether err
 // wraps the ErrKoiosPermanent sentinel — daily-quota exhaustion, auth
 // failures, and other hard 4xx the client already identifies as non-retryable.
 func classifyFetchErr(err error) error {
@@ -59,15 +59,9 @@ func classifyFetchErr(err error) error {
 	return transientErr(err)
 }
 
-// recordKoiosSource stamps the resolved Koios API root on the cache and logs
-// it once, for the two entry points that write Koios rows (Fetch and
-// NewObserver).
-//
-// The log line is the other half of the guard: the node's startup config dump
-// names the configured value only for the in-process observer, and says
-// nothing on the fetch/run/watch paths, so without this an operator has no
-// record of which oracle a run actually queried. An override that failed to
-// apply is otherwise invisible.
+// recordKoiosSource records the resolved Koios API root after checking that
+// a changed endpoint is reachable. The log identifies the reference the
+// observer actually uses.
 func recordKoiosSource(
 	ctx context.Context,
 	cache *Cache,
@@ -130,6 +124,36 @@ func recordKoiosSource(
 		"base_url", resolvedBaseURL,
 	)
 	return nil
+}
+
+// FetchEpochWithPools fetches one epoch with the pool universe
+// (poolIDs/firstActiveEpochs) already resolved by the caller — see
+// resolvePoolUniverse. Intended for a caller that fetches the same epoch
+// across multiple attempts (a retry loop) or fetches several epochs in one
+// batch: resolving the pool universe once, up front, and passing it to every
+// call avoids repeating /pool_list and /pool_updates's full scans on every
+// attempt/epoch, which matters for rate-limit budget on wide backfills or
+// long retry sequences near Koios's daily quota.
+func FetchEpochWithPools(
+	ctx context.Context,
+	koios *KoiosClient,
+	cache *Cache,
+	network string,
+	epoch uint64,
+	poolIDs []string,
+	firstActiveEpochs map[string]uint64,
+	logger *slog.Logger,
+) (int, error) {
+	return fetchEpoch(
+		ctx,
+		koios,
+		cache,
+		network,
+		epoch,
+		poolIDs,
+		firstActiveEpochs,
+		logger,
+	)
 }
 
 // poolHistoryFetchState retains completed pool-history requests while a caller
@@ -197,7 +221,8 @@ func (s *poolHistoryFetchState) rows(
 // pool's true first-active epoch — the two requests every fetchEpoch call
 // needs beyond the target epoch's own history. Factored out so callers that
 // fetch more than one epoch (or retry the same epoch) can resolve it once
-// and reuse it when retrying a fetch for the same epoch.
+// and reuse it via FetchEpochWithPools, instead of paying for both full
+// Koios scans again on every call when the caller resolves it per call.
 func resolvePoolUniverse(
 	ctx context.Context,
 	koios *KoiosClient,
@@ -211,6 +236,35 @@ func resolvePoolUniverse(
 		return nil, nil, fmt.Errorf("get pool first-active epochs: %w", err)
 	}
 	return poolIDs, firstActiveEpochs, nil
+}
+
+// fetchEpoch fetches and caches one epoch's worth of Koios data.
+//
+// Pool rows are written before epoch info so the resume cursor
+// (koios_epoch_info presence) is never advanced for a partially-cached epoch.
+// Pool history errors are propagated rather than silently skipped so incomplete
+// cache rows are never treated as valid reference data.
+func fetchEpoch(
+	ctx context.Context,
+	koios *KoiosClient,
+	cache *Cache,
+	network string,
+	epoch uint64,
+	poolIDs []string,
+	firstActiveEpochs map[string]uint64,
+	logger *slog.Logger,
+) (int, error) {
+	return fetchEpochWithPoolState(
+		ctx,
+		koios,
+		cache,
+		network,
+		epoch,
+		poolIDs,
+		firstActiveEpochs,
+		logger,
+		newPoolHistoryFetchState(),
+	)
 }
 
 func fetchEpochWithPoolState(
@@ -257,7 +311,7 @@ func fetchEpochWithPoolState(
 	// Treating that as permanent pre-staking would silently and permanently
 	// stop comparing a real epoch, so it is rejected as a retryable error
 	// instead of being cached.
-	if info.ActiveStake == nil && IsPreStakingEpoch(network, epoch) {
+	if info.ActiveStake == nil && epoch <= preStakingThroughEpoch(network) {
 		if err := cache.CommitEpochData(KoiosEpochInfo{
 			Network:        network,
 			Epoch:          epoch,
@@ -365,7 +419,7 @@ func fetchEpochWithPoolState(
 
 	// 2. Fetch per-pool epoch history rows in parallel.
 	// Pool rows are accumulated in memory and written atomically at the end so
-	// that a partial failure cannot leave a mixed old+new set
+	// that a force-refresh or partial failure cannot leave a mixed old+new set
 	// in the cache for this epoch.
 	poolSem := make(chan struct{}, 5)
 	var poolWg sync.WaitGroup
@@ -384,7 +438,7 @@ func fetchEpochWithPoolState(
 	// poolCtx is cancelled the moment any pool request hits a permanent
 	// (non-retryable) error, so a quota/auth failure stops the loop below from
 	// scheduling every remaining pool as a doomed request. Deriving from ctx
-	// means an outer Fetch-level cancellation (a permanent error in another
+	// means an outer cancellation (a permanent error in another
 	// epoch) also stops this loop, while the ctx.Err() check after
 	// poolWg.Wait() below still inspects the original ctx so a locally
 	// triggered poolCancel is never confused with real caller cancellation.

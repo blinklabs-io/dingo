@@ -64,8 +64,8 @@ const (
 	koiosBurstLimitSafe = 80
 	koiosBurstCooldown  = 60 * time.Second
 
-	// koios408MaxRetries/koios408InitialBackoff/
-	// koios408MaxBackoff give HTTP 408 ("Request Time-out") its own,
+	// koios408MaxRetriesDefault/koios408InitialBackoffDefault/
+	// koios408MaxBackoffDefault give HTTP 408 ("Request Time-out") its own,
 	// much longer retry budget than koiosMaxRetries/koiosRetryBackoff5xx.
 	// 408 means the upstream (or an intermediate gateway --
 	// the observed incident's body was the literal
@@ -101,9 +101,14 @@ const (
 	// it like an exhausted 5xx budget: the epoch is retried later, and
 	// FatalFunc fires only once the check reaches
 	// ObserverConfig.UnavailableRetryLimit consecutive unavailable attempts.
-	koios408MaxRetries     = 16
-	koios408InitialBackoff = 20 * time.Second
-	koios408MaxBackoff     = 5 * time.Minute
+	//
+	// Exposed as KoiosClient fields (koios408MaxRetries/
+	// koios408InitialBackoff/koios408MaxBackoff) defaulted from these
+	// constants in NewKoiosClient, so tests can shrink the budget instead of
+	// paying the real wall-clock cost.
+	koios408MaxRetriesDefault     = 16
+	koios408InitialBackoffDefault = 20 * time.Second
+	koios408MaxBackoffDefault     = 5 * time.Minute
 
 	// koiosAccountChunkSize bounds how many stake addresses go into a single
 	// /account_reward_history POST request. Koios does not document a hard
@@ -179,8 +184,8 @@ const (
 	//
 	// Applies to every KoiosClient, not only node-parity's live
 	// per-epoch checking that this investigation was run against:
-	// observer.go's in-process Observer and fetch.go's Fetch
-	// both construct their client through this same NewKoiosClient, and
+	// observer.go's in-process Observer and fetch.go's FetchEpochWithPools
+	// callers both construct their client through this same NewKoiosClient, and
 	// each one makes is still a single bounded, page-sized Koios API call
 	// (koiosPageSize) -- a long-running bulk fetch is many such calls over
 	// time, not one call carrying a larger payload, so it has no distinct
@@ -204,8 +209,15 @@ const (
 
 // koiosRetryBackoff5xx is the step of the linear backoff between retries of a
 // request that failed with a transport error, a 5xx status or an unreadable
-// body.
-const koiosRetryBackoff5xx = 2 * time.Second
+// body. It is a variable only so test binaries can shorten it before any
+// client runs; see SetRetryBackoff5xxForTesting.
+var koiosRetryBackoff5xx = 2 * time.Second
+
+// SetRetryBackoff5xxForTesting changes the retry backoff step. It is not safe
+// for concurrent use with running clients, so call it only from TestMain.
+func SetRetryBackoff5xxForTesting(d time.Duration) {
+	koiosRetryBackoff5xx = d
+}
 
 // koiosBaseURLs maps network name to Koios v1 base URL.
 var koiosBaseURLs = map[string]string{
@@ -281,7 +293,7 @@ type KoiosPoolHistoryItem struct {
 // Deliberately not modeled: the Conway governance parameters
 // (pvt_*/dvt_*/committee_*/gov_action_*/drep_*/min_fee_ref_script_cost_per_byte),
 // and nonce/block_hash/extra_entropy. Both are classified explicitly in
-// koiosCoverageMatrix; see CompareEpochProtocolParams for why each is left to
+// the Koios parity reference; see CompareEpochProtocolParams for why each is left to
 // follow-up work rather than compared unverified.
 type KoiosEpochParamsResp struct {
 	EpochNo uint64 `json:"epoch_no"`
@@ -439,6 +451,15 @@ type KoiosClient struct {
 	accountListHTTP *http.Client
 	limiter         *burstLimiter
 
+	// koios408MaxRetries/koios408InitialBackoff/koios408MaxBackoff configure
+	// the extended 408 retry budget -- see the koios408*Default constants'
+	// doc comment for the reasoning. NewKoiosClient defaults these to the
+	// package constants; tests override them directly to avoid paying the
+	// real wall-clock budget.
+	koios408MaxRetries     int
+	koios408InitialBackoff time.Duration
+	koios408MaxBackoff     time.Duration
+
 	// txInfoBatchSize and txInfoConcurrency are SetTxInfoLimits' values;
 	// zero means the package default.
 	txInfoBatchSize   int
@@ -459,8 +480,8 @@ func validateKoiosClientNetwork(network string) error {
 }
 
 // validateKoiosNetwork rejects any network the reward/account comparison
-// doesn't support. Called by Fetch (the live-fetch path) and by
-// Check/CheckEpoch (the cache-only path, which never constructs a KoiosClient
+// doesn't support. Called by the live-fetch path (NewKoiosClient) and by
+// CheckEpoch (the cache-only path, which never constructs a KoiosClient
 // and so would otherwise let an unsupported network reach
 // compareEpochAccounts/StakeAddressFromCredential unvalidated, deriving stake
 // addresses with the wrong network ID instead of erroring). Every network
@@ -559,7 +580,10 @@ func NewKoiosClient(
 		// Public and Free tiers share the 100/10s burst cap; Pro/Premium are
 		// higher, but we don't learn the tier from the key alone, so stay at
 		// the Free-safe ceiling for every client on the public host.
-		limiter: newBurstLimiter(burstLimit, koiosBurstWindow),
+		limiter:                newBurstLimiter(burstLimit, koiosBurstWindow),
+		koios408MaxRetries:     koios408MaxRetriesDefault,
+		koios408InitialBackoff: koios408InitialBackoffDefault,
+		koios408MaxBackoff:     koios408MaxBackoffDefault,
 	}, nil
 }
 
@@ -924,11 +948,28 @@ func waitCtx(ctx context.Context, d time.Duration) error {
 }
 
 // koios408BackoffDelay returns the wait before the 408 retry that follows
-// attempt (0-based). It doubles from koios408InitialBackoff and caps at
-// koios408MaxBackoff. See koios408MaxRetries for why 408 gets this shape
+// attempt (0-based). It doubles from initial and caps at maxDelay -- see
+// koios408MaxRetriesDefault's doc comment for why 408 gets this shape
 // instead of koiosRetryBackoff5xx's flat multiply-by-attempt.
-func koios408BackoffDelay(attempt int) time.Duration {
-	return min(koios408InitialBackoff<<uint(attempt), koios408MaxBackoff)
+func koios408BackoffDelay(
+	attempt int,
+	initial, maxDelay time.Duration,
+) time.Duration {
+	if attempt <= 0 {
+		if initial > maxDelay {
+			return maxDelay
+		}
+		return initial
+	}
+	// attempt is bounded by koios408MaxRetries, a small caller-controlled
+	// constant (16 by default), so this shift cannot overflow even from an
+	// initial in the tens-of-seconds range; delay <= 0 defends against it
+	// anyway rather than relying on that bound alone.
+	delay := initial << uint(attempt)
+	if delay <= 0 || delay > maxDelay {
+		return maxDelay
+	}
+	return delay
 }
 
 // koiosResponse is a fully-drained Koios HTTP response: the body is read out
@@ -981,7 +1022,7 @@ func readBodyLimited(r io.Reader) ([]byte, error) {
 // get executes a GET request against the Koios API with optional Range header,
 // retrying transport errors, 5xx responses, burst 429s, body-read failures,
 // and 408 request timeouts (the last via its own, much longer backoff budget
-// -- see koios408MaxRetries's doc comment). rangeStart/rangeEnd < 0
+// -- see koios408MaxRetriesDefault's doc comment). rangeStart/rangeEnd < 0
 // means no Range header.
 //
 // The body is read to completion inside the retry loop (not left to the
@@ -1034,11 +1075,11 @@ func (k *KoiosClient) getAttempts(
 	// after about a minute -- collapsing the 408 budget this fix exists to
 	// provide. otherAttempt is the transport/5xx/429/body-read counter that
 	// retryOrFail bounds at koiosMaxRetries; timeoutAttempt is the 408
-	// counter bounded at koios408MaxRetries. The loop bound is their sum,
+	// counter bounded at k.koios408MaxRetries. The loop bound is their sum,
 	// so exhausting both in one call still cannot fall out of the loop.
 	otherAttempt := 0
 	timeoutAttempt := 0
-	maxAttempts := koiosMaxRetries + koios408MaxRetries
+	maxAttempts := koiosMaxRetries + k.koios408MaxRetries
 
 	for range maxAttempts {
 		if err := k.limiter.wait(ctx); err != nil {
@@ -1145,8 +1186,12 @@ func (k *KoiosClient) getAttempts(
 			// 400/404/422/401/403 class below -- give it its own, much
 			// longer capped-exponential budget instead of failing fast.
 			bodyStr := strings.TrimSpace(string(body))
-			if timeoutAttempt < koios408MaxRetries-1 {
-				delay := koios408BackoffDelay(timeoutAttempt)
+			if timeoutAttempt < k.koios408MaxRetries-1 {
+				delay := koios408BackoffDelay(
+					timeoutAttempt,
+					k.koios408InitialBackoff,
+					k.koios408MaxBackoff,
+				)
 				// Logged through the package-level default rather than
 				// an injected logger: one KoiosClient serves the
 				// concurrent chunk fetchers, so it deliberately holds no
@@ -1157,7 +1202,7 @@ func (k *KoiosClient) getAttempts(
 					"koiosparity: koios request timed out (408), retrying",
 					"path", path,
 					"attempt", timeoutAttempt+1,
-					"max_retries", koios408MaxRetries,
+					"max_retries", k.koios408MaxRetries,
 					"backoff", delay,
 				)
 				if err := waitCtx(ctx, delay); err != nil {
@@ -1171,7 +1216,7 @@ func (k *KoiosClient) getAttempts(
 					"%w: koios GET %s: status 408 request timeout after %d retries: body: %s",
 					ErrKoiosPermanent,
 					path,
-					koios408MaxRetries,
+					k.koios408MaxRetries,
 					bodyStr,
 				),
 				errKoiosUnavailable,
@@ -1250,7 +1295,7 @@ func (k *KoiosClient) postAttempts(
 	// own attempts and why the loop bound is their sum.
 	otherAttempt := 0
 	timeoutAttempt := 0
-	maxAttempts := koiosMaxRetries + koios408MaxRetries
+	maxAttempts := koiosMaxRetries + k.koios408MaxRetries
 
 	for range maxAttempts {
 		if err := k.limiter.wait(ctx); err != nil {
@@ -1349,15 +1394,19 @@ func (k *KoiosClient) postAttempts(
 		if resp.StatusCode == http.StatusRequestTimeout {
 			// See get()'s identical branch for the classification rationale.
 			bodyStr := strings.TrimSpace(string(body))
-			if timeoutAttempt < koios408MaxRetries-1 {
-				delay := koios408BackoffDelay(timeoutAttempt)
+			if timeoutAttempt < k.koios408MaxRetries-1 {
+				delay := koios408BackoffDelay(
+					timeoutAttempt,
+					k.koios408InitialBackoff,
+					k.koios408MaxBackoff,
+				)
 				// See get()'s identical branch for why this logs through
 				// the package-level default.
 				slog.Warn(
 					"koiosparity: koios request timed out (408), retrying",
 					"path", path,
 					"attempt", timeoutAttempt+1,
-					"max_retries", koios408MaxRetries,
+					"max_retries", k.koios408MaxRetries,
 					"backoff", delay,
 				)
 				if err := waitCtx(ctx, delay); err != nil {
@@ -1371,7 +1420,7 @@ func (k *KoiosClient) postAttempts(
 					"%w: koios POST %s: status 408 request timeout after %d retries: body: %s",
 					ErrKoiosPermanent,
 					path,
-					koios408MaxRetries,
+					k.koios408MaxRetries,
 					bodyStr,
 				),
 				errKoiosUnavailable,
@@ -1780,7 +1829,7 @@ type accountListPosition struct {
 // pools.
 //
 // This alone is not sufficient to build a correct per-epoch address universe
-// — see fetchAccountRewardsForEpoch, which unions this with Dingo's own
+// — see FetchAccountRewardsForEpoch, which unions this with Dingo's own
 // committed reward_account_output addresses so a Koios-only-known account
 // Dingo never recorded a reward for still gets checked (and a Dingo-only
 // account not yet visible to /account_list still gets checked too).
@@ -1914,19 +1963,19 @@ type KoiosAccountRewardHistoryItem struct {
 // GetAccountRewardHistory fetches Koios reward-history rows for the given
 // stake addresses filtered to epoch, via a single POST to
 // /account_reward_history. epoch is assumed to filter by the row's
-// earned_epoch — consistent with fetchAccountRewardsForEpoch always storing
+// earned_epoch — consistent with FetchAccountRewardsForEpoch always storing
 // the response under the koiosStakeEpoch-derived Koios reporting epoch it
 // requested (see check.go's koiosStakeEpoch/README.md's Epoch
 // alignment section), the same way /pool_history's _epoch_no filter already
 // behaves for GetPoolEpochHistory. This assumption could not be verified
 // against a live Koios instance in this environment (no network access);
 // EarnedEpoch is preserved on every returned item precisely so a future
-// caller with live access can cross-check it, and fetchAccountRewardsForEpoch
+// caller with live access can cross-check it, and FetchAccountRewardsForEpoch
 // stores whatever Koios reports without silently overwriting EarnedEpoch
 // with the requested epoch.
 //
 // stakeAddresses must not exceed koiosAccountChunkSize — chunking is the
-// caller's responsibility (fetchAccountRewardsForEpoch), matching this
+// caller's responsibility (FetchAccountRewardsForEpoch), matching this
 // package's convention of keeping the low-level client method a single
 // request and putting chunking/concurrency in the fetch orchestration layer.
 // Returns nil, nil for an empty stakeAddresses slice without making a
