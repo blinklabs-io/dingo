@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -107,7 +108,7 @@ type liveBenchmarkNode struct {
 	ProfileName    string
 	Implementation string
 	Role           string
-	Pool           string
+	Pools          []string
 	Port           int
 	Eligible       bool
 	ProfilePeers   []int
@@ -343,9 +344,15 @@ func resolveLiveIOProfileNodes(
 	}
 	for i, profileNode := range profileNodes {
 		profileIndex[profileNode.Name] = i
-		if len(profileNode.Pools) != 1 {
+		if len(profileNode.Pools) == 0 {
 			return nil, fmt.Errorf(
-				"IO profile node %s requires %d pool credential sets; the benchmark preparer provisions exactly one",
+				"IO profile node %s has no pool credential sets",
+				profileNode.Name,
+			)
+		}
+		if cluster.Implementation == "reference" && len(profileNode.Pools) != 1 {
+			return nil, fmt.Errorf(
+				"IO profile node %s requires %d pool credential sets; the reference benchmark process accepts exactly one",
 				profileNode.Name,
 				len(profileNode.Pools),
 			)
@@ -357,7 +364,8 @@ func resolveLiveIOProfileNodes(
 		nodes = append(nodes, liveBenchmarkNode{
 			Name: name, ProfileName: profileNode.Name,
 			Implementation: cluster.Implementation, Role: "producer",
-			Pool: profileNode.Pools[0], Port: 5101 + i, Eligible: true,
+			Pools: slices.Clone(profileNode.Pools),
+			Port:  5101 + i, Eligible: true,
 		})
 	}
 	for i, profileNode := range profileNodes {
@@ -389,12 +397,14 @@ func resolveLiveBenchmarkNodes(
 	if cluster == nil {
 		return []liveBenchmarkNode{
 			{
-				Name: "dingo", Implementation: "dingo", Role: liveRole(producer.DingoPool),
-				Pool: producer.DingoPool, Port: 5101, Eligible: true,
+				Name: "dingo", Implementation: "dingo",
+				Role:  liveRole(livePools(producer.DingoPool)),
+				Pools: livePools(producer.DingoPool), Port: 5101, Eligible: true,
 			},
 			{
-				Name: "reference", Implementation: "reference", Role: liveRole(producer.ReferencePool),
-				Pool: producer.ReferencePool, Port: 5102, Eligible: true,
+				Name: "reference", Implementation: "reference",
+				Role:  liveRole(livePools(producer.ReferencePool)),
+				Pools: livePools(producer.ReferencePool), Port: 5102, Eligible: true,
 			},
 		}, nil
 	}
@@ -426,13 +436,13 @@ func resolveLiveBenchmarkNodes(
 		if i > 0 {
 			name += "-" + strconv.Itoa(i+1)
 		}
-		nodePool := ""
+		var nodePools []string
 		if i == 0 {
-			nodePool = pool
+			nodePools = []string{pool}
 		}
 		nodes = append(nodes, liveBenchmarkNode{
 			Name: name, Implementation: cluster.Implementation,
-			Role: liveRole(nodePool), Pool: nodePool,
+			Role: liveRole(nodePools), Pools: nodePools,
 			Port: 5101 + i, Eligible: true,
 		})
 	}
@@ -478,7 +488,7 @@ func validateLiveIOProfileTopology(
 			wantPeers[j] = ports[peer]
 		}
 		if node.ProfileName != profileNode.Name || node.Role != "producer" ||
-			len(profileNode.Pools) != 1 || node.Pool != profileNode.Pools[0] ||
+			!slices.Equal(node.Pools, profileNode.Pools) ||
 			!slices.Equal(node.ProfilePeers, wantPeers) {
 			return errors.New(
 				"live measured cluster differs from the resolved IO profile topology",
@@ -488,11 +498,56 @@ func validateLiveIOProfileTopology(
 	return nil
 }
 
-func liveRole(pool string) string {
-	if pool != "" {
+func livePools(pool string) []string {
+	if pool == "" {
+		return nil
+	}
+	return []string{pool}
+}
+
+func liveRole(pools []string) string {
+	if len(pools) != 0 {
 		return "producer"
 	}
 	return "relay"
+}
+
+func livePoolKeyConfiguration(
+	cardanoDirectory string,
+	pool string,
+) map[string]any {
+	poolDirectory := filepath.Join(cardanoDirectory, "pools-keys", pool)
+	return map[string]any{
+		"shelleyVrfKey": filepath.Join(poolDirectory, "vrf.skey"),
+		"shelleyKesKey": filepath.Join(poolDirectory, "kes.skey"),
+		"shelleyOperationalCertificate": filepath.Join(
+			poolDirectory,
+			"opcert.cert",
+		),
+	}
+}
+
+func configureLiveDingoPools(
+	config map[string]any,
+	cardanoDirectory string,
+	pools []string,
+) {
+	if len(pools) == 0 {
+		return
+	}
+	config["blockProducer"] = true
+	if len(pools) == 1 {
+		maps.Copy(
+			config,
+			livePoolKeyConfiguration(cardanoDirectory, pools[0]),
+		)
+		return
+	}
+	configured := make([]map[string]any, len(pools))
+	for i, pool := range pools {
+		configured[i] = livePoolKeyConfiguration(cardanoDirectory, pool)
+	}
+	config["blockProducerPools"] = configured
 }
 
 type liveReferenceSnapshotPolicy struct {
@@ -1022,27 +1077,7 @@ func prepareLiveDevnet(
 		); err != nil {
 			return trial, err
 		}
-		if node.Pool != "" {
-			config["blockProducer"] = true
-			config["shelleyVrfKey"] = filepath.Join(
-				cardanoDir,
-				"pools-keys",
-				node.Pool,
-				"vrf.skey",
-			)
-			config["shelleyKesKey"] = filepath.Join(
-				cardanoDir,
-				"pools-keys",
-				node.Pool,
-				"kes.skey",
-			)
-			config["shelleyOperationalCertificate"] = filepath.Join(
-				cardanoDir,
-				"pools-keys",
-				node.Pool,
-				"opcert.cert",
-			)
-		}
+		configureLiveDingoPools(config, cardanoDir, node.Pools)
 		configBytes, marshalErr := yaml.Marshal(config)
 		if marshalErr != nil {
 			return trial, marshalErr
@@ -1407,11 +1442,12 @@ func prepareLiveDevnet(
 				"--host-addr", "127.0.0.1", "--port", strconv.Itoa(node.Port),
 				"+RTS", "-N" + strconv.Itoa(p.Workers), "-T", "-lg", "-ol" + eventLog, "-RTS",
 			}
-			if node.Pool != "" {
+			if len(node.Pools) != 0 {
+				pool := node.Pools[0]
 				args = append(args,
-					"--shelley-kes-key", filepath.Join(cardanoDir, "pools-keys", node.Pool, "kes.skey"),
-					"--shelley-vrf-key", filepath.Join(cardanoDir, "pools-keys", node.Pool, "vrf.skey"),
-					"--shelley-operational-certificate", filepath.Join(cardanoDir, "pools-keys", node.Pool, "opcert.cert"),
+					"--shelley-kes-key", filepath.Join(cardanoDir, "pools-keys", pool, "kes.skey"),
+					"--shelley-vrf-key", filepath.Join(cardanoDir, "pools-keys", pool, "vrf.skey"),
+					"--shelley-operational-certificate", filepath.Join(cardanoDir, "pools-keys", pool, "opcert.cert"),
 				)
 			}
 			if traceForwarding {

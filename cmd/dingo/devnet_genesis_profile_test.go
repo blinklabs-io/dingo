@@ -396,12 +396,55 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 	denseProducer, err := liveProducerConfiguration("dingo")
 	require.NoError(t, err)
 	denseProducer.Pools = 10
-	_, err = resolveLiveIOProfileNodes(
+	denseMeasured, err := resolveLiveIOProfileNodes(
 		&liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
 		denseProducer,
 		denseNodes,
 	)
-	require.ErrorContains(t, err, "requires 10 pool credential sets")
+	require.NoError(t, err)
+	require.NoError(t, validateLiveIOProfileTopology(
+		denseProfile,
+		denseMeasured,
+		denseProducer,
+		denseNodes,
+	))
+	require.Equal(t, denseNodes[0].Pools, denseMeasured[0].Pools)
+	for name, pools := range map[string][]string{
+		"missing":   denseMeasured[0].Pools[:9],
+		"reordered": append([]string{"pool2", "pool1"}, denseMeasured[0].Pools[2:]...),
+		"duplicated": append(
+			[]string{"pool1", "pool1"},
+			denseMeasured[0].Pools[2:]...,
+		),
+	} {
+		changed := append([]liveBenchmarkNode(nil), denseMeasured...)
+		changed[0].Pools = pools
+		require.ErrorContains(
+			t,
+			validateLiveIOProfileTopology(
+				denseProfile,
+				changed,
+				denseProducer,
+				denseNodes,
+			),
+			"differs from the resolved IO profile topology",
+			name,
+		)
+	}
+
+	referenceDense, err := liveProducerConfiguration("reference")
+	require.NoError(t, err)
+	referenceDense.Pools = 10
+	_, err = resolveLiveIOProfileNodes(
+		&liveMeasuredCluster{Implementation: "reference", Nodes: 1},
+		referenceDense,
+		denseNodes,
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"reference benchmark process accepts exactly one",
+	)
 
 	badGraph := artifact
 	badGraph.CoreNodes = append(
@@ -488,6 +531,41 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 	}
 	_, err = loadLiveIOProfileTopology(profile)
 	require.ErrorContains(t, err, "digest mismatch")
+}
+
+func TestLiveDingoDensePoolConfigurationBindsEveryCredential(t *testing.T) {
+	t.Parallel()
+	cardanoDirectory := filepath.Join("trial", "cardano")
+	singleton := map[string]any{"blockProducer": false}
+	configureLiveDingoPools(singleton, cardanoDirectory, []string{"pool1"})
+	require.Equal(t, true, singleton["blockProducer"])
+	require.Equal(
+		t,
+		livePoolKeyConfiguration(cardanoDirectory, "pool1"),
+		map[string]any{
+			"shelleyVrfKey":                 singleton["shelleyVrfKey"],
+			"shelleyKesKey":                 singleton["shelleyKesKey"],
+			"shelleyOperationalCertificate": singleton["shelleyOperationalCertificate"],
+		},
+	)
+	require.NotContains(t, singleton, "blockProducerPools")
+
+	config := map[string]any{"blockProducer": false}
+	pools := []string{
+		"pool1", "pool2", "pool3", "pool4", "pool5",
+		"pool6", "pool7", "pool8", "pool9", "pool10",
+	}
+	configureLiveDingoPools(config, cardanoDirectory, pools)
+
+	require.Equal(t, true, config["blockProducer"])
+	require.NotContains(t, config, "shelleyVrfKey")
+	require.NotContains(t, config, "shelleyKesKey")
+	require.NotContains(t, config, "shelleyOperationalCertificate")
+	want := make([]map[string]any, len(pools))
+	for i, pool := range pools {
+		want[i] = livePoolKeyConfiguration(cardanoDirectory, pool)
+	}
+	require.Equal(t, want, config["blockProducerPools"])
 }
 
 func liveIOProfileArtifactNode(

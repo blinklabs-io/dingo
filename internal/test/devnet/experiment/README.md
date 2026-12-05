@@ -145,17 +145,20 @@ The catalog retains the registry's distinct constructor families, including
 `profilesScalingCloud`. Applicability and `IOProfileResolution` input-contract
 coverage are pinned separately per profile. Represented inputs mean only that
 the resolution can faithfully bind the required inputs. The live preparer
-executes homogeneous loopback line and unidirectional-circle profiles when
-every measured host owns exactly one pool. It verifies the checksummed topology
+executes homogeneous loopback line and unidirectional-circle profiles. It
+verifies the checksummed topology
 artifact's exact identities, roles, regions, pool densities and links after
 normalizing region-grouped nodes by node ID. It assigns each pool host distinct
 generated credentials and projects each artifact producer as its own P2P
 local-root group. The independent reference verifier remains outside that
 measured graph. The pinned registry contains no BFT or proxy profile. Its sole
 multi-pool-host profile, `ci-test-dense10`, remains in scope: topology
-validation retains all ten pool identities on its one host. Dingo supports
-multi-pool forging, but the benchmark preparer currently provisions one
-generated credential set per process, so it rejects that profile before launch.
+validation retains all ten pool identities on its one host, and Dingo binds
+their generated credentials through its multi-pool producer configuration. The
+pinned reference service path still accepts one credential triplet and rejects
+this dense shape before launch. Dense credential provisioning alone does not
+make the profile executable: its genesis supply and observer-adoption contract
+must also be reproduced exactly.
 Explorer, remote-region and torus artifacts are validated without being claimed
 as locally executable.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
