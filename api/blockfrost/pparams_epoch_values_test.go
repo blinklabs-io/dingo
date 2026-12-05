@@ -292,6 +292,9 @@ VALUES (?, ?, ?, ?)`,
 	}
 	sizes(transitioned)
 	insertPParams(3, babbage.EraIdBabbage, transitioned)
+	// A row at epoch 4 that no enactment wrote, as a snapshot import or
+	// backfill leaves, makes reporting judge the epoch-3 proposal by quorum.
+	insertPParams(4, babbage.EraIdBabbage, transitioned)
 	insertPParams(9, babbage.EraIdBabbage, transitioned)
 
 	// Key 18 is a protocol parameter update's cost models.
@@ -319,6 +322,7 @@ VALUES (?, ?, ?, ?)`,
 	for epoch, want := range map[uint64]map[string][]int64{
 		3:  {"PlutusV1": v1},
 		4:  {"PlutusV1": v1},
+		5:  {"PlutusV1": v1},
 		8:  {"PlutusV1": v1},
 		9:  {"PlutusV1": v1, "PlutusV2": eras.DefaultPlutusV2CostModel},
 		10: {"PlutusV1": v1, "PlutusV2": eras.DefaultPlutusV2CostModel},

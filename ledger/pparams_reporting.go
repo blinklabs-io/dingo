@@ -108,7 +108,9 @@ func syntheticV2CostModelAt(
 	if _, hadV2 := extractRawCostModels(alonzo)[1]; hadV2 {
 		return false, nil
 	}
-	enactEpochs, err := pparamsRowEpochs(db, txn, babbageStart, epoch)
+	enactEpochs, err := pparamsRowEpochs(
+		db, txn, babbageRows, babbageStart, epoch,
+	)
 	if err != nil {
 		return false, err
 	}
@@ -128,15 +130,21 @@ func syntheticV2CostModelAt(
 
 // pparamsRowEpochs returns, ascending and without duplicates, the epochs in
 // [from, to] with a persisted protocol parameter row of Babbage or a later
-// era.
+// era. babbageRows are the Babbage rows the caller already listed.
 func pparamsRowEpochs(
 	db *database.Database,
 	txn *database.Txn,
+	babbageRows []models.PParams,
 	from, to uint64,
 ) ([]uint64, error) {
 	var ret []uint64
+	for _, row := range babbageRows {
+		if row.Epoch >= from && row.Epoch <= to {
+			ret = append(ret, row.Epoch)
+		}
+	}
 	for _, era := range eras.ErasWithDijkstra {
-		if era.Id < eras.BabbageEraDesc.Id {
+		if era.Id <= eras.BabbageEraDesc.Id {
 			continue
 		}
 		rows, err := db.ListPParamsForEra(era.Id, txn)
