@@ -1882,26 +1882,51 @@ func (a *NodeAdapter) DReps(
 		}
 	}
 
-	anchorURLs := make([]string, 0, len(page))
+	retiredRefs := make([]models.StakeCredentialRef, 0, len(page))
+	for i := range page {
+		item := &page[i]
+		if item.predefined == nil && item.retired && item.anchorURL == "" {
+			retiredRefs = append(
+				retiredRefs,
+				models.NewStakeCredentialRef(item.tag, item.credential),
+			)
+		}
+	}
+	lastAnchors, err := meta.GetDrepLastCertificateAnchors(
+		retiredRefs, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("get drep last anchors: %w", err)
+	}
+	anchors := make([]models.OffchainMetadataPointer, 0, len(page))
 	for i := range page {
 		item := &page[i]
 		if item.predefined != nil {
 			continue
 		}
 		if item.retired && item.anchorURL == "" {
-			url, hash, _, err := meta.GetDrepLastCertificateAnchor(
-				item.tag, item.credential, txn.Metadata(),
-			)
-			if err != nil {
-				return nil, 0, fmt.Errorf(
-					"get drep %x last anchor: %w", item.credential, err,
-				)
-			}
-			item.anchorURL, item.anchorHash = url, hash
+			anchor := lastAnchors[models.NewStakeCredentialRef(
+				item.tag, item.credential,
+			).MapKey()]
+			item.anchorURL, item.anchorHash = anchor.URL, anchor.Hash
 		}
-		anchorURLs = append(anchorURLs, item.anchorURL)
+		if item.anchorURL != "" {
+			anchors = append(anchors, models.OffchainMetadataPointer{
+				URL: item.anchorURL, Hash: item.anchorHash,
+			})
+		}
 	}
-	anchorDocs := a.drepAnchorDocs(anchorURLs, txn.Metadata())
+	anchorDocs, err := a.drepAnchorDocs(anchors, txn.Metadata())
+	if err != nil {
+		// Metadata is best-effort in a listing: serve the DReps without it
+		// rather than fail the page, but log so a broken cache is visible.
+		slog.Debug(
+			"drep anchor metadata lookup failed",
+			"component", "blockfrost",
+			"error", err,
+		)
+		anchorDocs = nil
+	}
 
 	ret := make([]DRepListItemInfo, 0, len(page))
 	for i := range page {
@@ -1976,38 +2001,37 @@ func preferDrepAnchorDoc(current, candidate *models.OffchainMetadata) bool {
 		current.Status != models.OffchainMetadataStatusFetched
 }
 
-// drepAnchorDocs loads the cached documents behind urls from every DRep
-// anchor source, keyed by drepAnchorKey and resolved with
-// preferDrepAnchorDoc. Lookup failures degrade to a partial map rather
-// than failing the listing, but are logged so a broken cache is not
-// silently invisible.
+// drepAnchorDocs loads the cached documents behind anchors from every DRep
+// anchor source in one query, keyed by drepAnchorKey and resolved with
+// preferDrepAnchorDoc.
 func (a *NodeAdapter) drepAnchorDocs(
-	urls []string,
+	anchors []models.OffchainMetadataPointer,
 	txn dbtypes.Txn,
-) map[string]*models.OffchainMetadata {
-	ret := make(map[string]*models.OffchainMetadata)
-	for _, source := range drepAnchorSources {
-		docs, err := a.db().Metadata().GetOffchainMetadataBatch(
-			source, urls, txn,
-		)
-		if err != nil {
-			slog.Debug(
-				"drep anchor metadata lookup failed",
-				"component", "blockfrost",
-				"source", source,
-				"error", err,
-			)
-			continue
-		}
-		for i := range docs {
-			doc := &docs[i]
-			key := drepAnchorKey(doc.URL, doc.Hash)
-			if preferDrepAnchorDoc(ret[key], doc) {
-				ret[key] = doc
-			}
+) (map[string]*models.OffchainMetadata, error) {
+	docs, err := a.db().Metadata().GetOffchainMetadataByPointers(
+		drepAnchorSources, anchors, txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	rank := make(map[string]int, len(drepAnchorSources))
+	for i, source := range drepAnchorSources {
+		rank[source] = i
+	}
+	// Visit the sources in preference order, so preferDrepAnchorDoc's
+	// tie on status falls to the earlier source.
+	slices.SortStableFunc(docs, func(x, y models.OffchainMetadata) int {
+		return rank[x.SourceType] - rank[y.SourceType]
+	})
+	ret := make(map[string]*models.OffchainMetadata, len(docs))
+	for i := range docs {
+		doc := &docs[i]
+		key := drepAnchorKey(doc.URL, doc.Hash)
+		if preferDrepAnchorDoc(ret[key], doc) {
+			ret[key] = doc
 		}
 	}
-	return ret
+	return ret, nil
 }
 
 // drepAnchorDoc returns the cached document behind one DRep anchor,
@@ -2017,19 +2041,13 @@ func (a *NodeAdapter) drepAnchorDoc(
 	hash []byte,
 	txn dbtypes.Txn,
 ) (*models.OffchainMetadata, error) {
-	var ret *models.OffchainMetadata
-	for _, source := range drepAnchorSources {
-		doc, err := a.db().Metadata().GetOffchainMetadata(
-			source, strings.TrimSpace(url), hash, txn,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if doc != nil && preferDrepAnchorDoc(ret, doc) {
-			ret = doc
-		}
+	docs, err := a.drepAnchorDocs(
+		[]models.OffchainMetadataPointer{{URL: url, Hash: hash}}, txn,
+	)
+	if err != nil {
+		return nil, err
 	}
-	return ret, nil
+	return docs[drepAnchorKey(url, hash)], nil
 }
 
 // drepAnchorMetadata builds a DRep list item's metadata from docs. It

@@ -121,13 +121,17 @@ func (a *NodeAdapter) DRepMetadata(
 	anchorURL, anchorHash := drep.AnchorURL, drep.AnchorHash
 	if !drep.Active && anchorURL == "" {
 		// The ledger drops a retired DRep's anchor; its certificates keep it.
-		anchorURL, anchorHash, _, err = db.Metadata().
-			GetDrepLastCertificateAnchor(tag, credential.Hash, txn.Metadata())
+		ref := models.NewStakeCredentialRef(tag, credential.Hash)
+		anchors, err := db.Metadata().GetDrepLastCertificateAnchors(
+			[]models.StakeCredentialRef{ref}, txn.Metadata(),
+		)
 		if err != nil {
 			return DRepAnchorInfo{}, fmt.Errorf(
 				"get drep last anchor: %w", err,
 			)
 		}
+		anchor := anchors[ref.MapKey()]
+		anchorURL, anchorHash = anchor.URL, anchor.Hash
 	}
 	if anchorURL == "" {
 		return DRepAnchorInfo{}, fmt.Errorf(

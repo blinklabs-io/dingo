@@ -591,6 +591,113 @@ WHERE source_type = ? AND url IN (`+
 	return ret, nil
 }
 
+// GetOffchainMetadataByPointers implements
+// metadata.MetadataStore.GetOffchainMetadataByPointers.
+func (s *Store) GetOffchainMetadataByPointers(
+	sourceTypes []string,
+	pointers []models.OffchainMetadataPointer,
+	txn types.Txn,
+) ([]models.OffchainMetadata, error) {
+	if len(sourceTypes) == 0 || len(pointers) == 0 {
+		return nil, nil
+	}
+	type pointerKey struct{ url, hash string }
+	wanted := make(map[pointerKey]struct{}, len(pointers))
+	unique := make([]models.OffchainMetadataPointer, 0, len(pointers))
+	for _, pointer := range pointers {
+		url := strings.TrimSpace(pointer.URL)
+		if url == "" {
+			continue
+		}
+		key := pointerKey{url, string(pointer.Hash)}
+		if _, ok := wanted[key]; ok {
+			continue
+		}
+		wanted[key] = struct{}{}
+		unique = append(
+			unique,
+			models.OffchainMetadataPointer{URL: url, Hash: pointer.Hash},
+		)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	// Each pointer binds its URL and its hash.
+	chunkSize := max(1, (s.dialect.ParameterLimit()-len(sourceTypes))/2)
+	ret := make([]models.OffchainMetadata, 0, len(unique))
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, 0, len(sourceTypes)+2*len(chunk))
+		for _, sourceType := range sourceTypes {
+			args = append(args, sourceType)
+		}
+		for _, pointer := range chunk {
+			args = append(args, pointer.Hash)
+		}
+		for _, pointer := range chunk {
+			args = append(args, pointer.URL)
+		}
+		// hash IN bounds the read to the requested versions; the exact
+		// (url, hash) pairing is checked below, since a hash list crossed
+		// with a URL list can also match an unrequested pair.
+		rows, err := db.QueryContext(
+			ctx,
+			s.dialect.Rebind(`
+SELECT fetched_at, next_fetch_after, created_at, updated_at, url,
+       source_type, status, content_type, last_error, hash, body_hash,
+       content, id, fetch_attempts, last_http_status
+FROM offchain_metadata
+WHERE source_type IN (`+bindPlaceholders(len(sourceTypes))+`)
+  AND hash IN (`+bindPlaceholders(len(chunk))+`)
+  AND url IN (`+bindPlaceholders(len(chunk))+`)`),
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get off-chain metadata by pointers: %w", err,
+			)
+		}
+		for rows.Next() {
+			var row sqlitequery.OffchainMetadatum
+			if err := rows.Scan(
+				&row.FetchedAt,
+				&row.NextFetchAfter,
+				&row.CreatedAt,
+				&row.UpdatedAt,
+				&row.Url,
+				&row.SourceType,
+				&row.Status,
+				&row.ContentType,
+				&row.LastError,
+				&row.Hash,
+				&row.BodyHash,
+				&row.Content,
+				&row.ID,
+				&row.FetchAttempts,
+				&row.LastHttpStatus,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, ok := wanted[pointerKey{row.Url, string(row.Hash)}]; !ok {
+				continue
+			}
+			ret = append(ret, offchainMetadataFromSQLite(row))
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ret, nil
+}
+
 func offchainMetadataFromSQLite(
 	row sqlitequery.OffchainMetadatum,
 ) models.OffchainMetadata {

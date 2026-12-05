@@ -1253,47 +1253,112 @@ func (s *Store) GetDrepLastRegistrationDeposit(
 	return &deposit, nil
 }
 
-// GetDrepLastCertificateAnchor implements
-// metadata.MetadataStore.GetDrepLastCertificateAnchor.
-func (s *Store) GetDrepLastCertificateAnchor(
-	credentialTag uint8,
-	credential []byte,
+// GetDrepLastCertificateAnchors implements
+// metadata.MetadataStore.GetDrepLastCertificateAnchors.
+func (s *Store) GetDrepLastCertificateAnchors(
+	credentials []models.StakeCredentialRef,
 	txn types.Txn,
-) (string, []byte, bool, error) {
+) (map[string]models.DrepCertificateAnchor, error) {
+	ret := make(map[string]models.DrepCertificateAnchor, len(credentials))
+	if len(credentials) == 0 {
+		return ret, nil
+	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
-		return "", nil, false, err
+		return nil, err
 	}
-	// latestDrepEvent binds the slot as a signed integer, so MaxInt64 is the
-	// largest bound every dialect accepts.
-	registration, hasRegistration, err := latestDrepEvent(
-		ctx, db, "registration_drep", "drep_credential",
-		credentialTag, credential, math.MaxInt64, true,
-	)
-	if err != nil {
-		return "", nil, false, fmt.Errorf(
-			"get drep last registration anchor: %w", err,
-		)
+	wanted := make(map[string]struct{}, len(credentials))
+	unique := make([][]byte, 0, len(credentials))
+	seen := make(map[string]struct{}, len(credentials))
+	for _, ref := range credentials {
+		wanted[ref.MapKey()] = struct{}{}
+		if _, ok := seen[string(ref.Key)]; ok {
+			continue
+		}
+		seen[string(ref.Key)] = struct{}{}
+		unique = append(unique, ref.Key)
 	}
-	update, hasUpdate, err := latestDrepEvent(
-		ctx, db, "update_drep", "credential",
-		credentialTag, credential, math.MaxInt64, true,
-	)
-	if err != nil {
-		return "", nil, false, fmt.Errorf(
-			"get drep last update anchor: %w", err,
-		)
+	// Each credential is bound once per certificate table.
+	chunkSize := max(1, s.dialect.ParameterLimit()/2)
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, 0, 2*len(chunk))
+		for _, credential := range chunk {
+			args = append(args, credential)
+		}
+		for _, credential := range chunk {
+			args = append(args, credential)
+		}
+		placeholders := bindPlaceholders(len(chunk))
+		// The order matches latestDrepEvent's, and on an equal chain
+		// position a registration wins over an update, as in
+		// deriveDrepStateAtSlot.
+		rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+WITH events AS (
+    SELECT event.credential_tag, event.drep_credential AS credential,
+           COALESCE(event.anchor_url, '') AS anchor_url, event.anchor_hash,
+           event.added_slot, COALESCE(tx.block_index, 0) AS block_index,
+           COALESCE(certs.cert_index, 0) AS cert_index, 0 AS kind,
+           event.id AS event_id
+    FROM registration_drep event
+    LEFT JOIN certs ON certs.id = event.certificate_id
+    LEFT JOIN applied_transaction tx ON tx.tx_id = certs.transaction_id
+    WHERE event.drep_credential IN (`+placeholders+`)
+    UNION ALL
+    SELECT event.credential_tag, event.credential,
+           COALESCE(event.anchor_url, ''), event.anchor_hash,
+           event.added_slot, COALESCE(tx.block_index, 0),
+           COALESCE(certs.cert_index, 0), 1, event.id
+    FROM update_drep event
+    LEFT JOIN certs ON certs.id = event.certificate_id
+    LEFT JOIN applied_transaction tx ON tx.tx_id = certs.transaction_id
+    WHERE event.credential IN (`+placeholders+`)
+),
+ranked AS (
+    SELECT credential_tag, credential, anchor_url, anchor_hash,
+           ROW_NUMBER() OVER (
+               PARTITION BY credential_tag, credential
+               ORDER BY added_slot DESC, block_index DESC, cert_index DESC,
+                        kind ASC, event_id DESC
+           ) AS rn
+    FROM events
+)
+SELECT credential_tag, credential, anchor_url, anchor_hash
+FROM ranked WHERE rn = 1`), args...)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get drep last certificate anchors: %w", err,
+			)
+		}
+		for rows.Next() {
+			var (
+				tag    int64
+				cred   []byte
+				anchor models.DrepCertificateAnchor
+			)
+			if err := rows.Scan(
+				&tag, &cred, &anchor.URL, &anchor.Hash,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if tag < 0 || tag > math.MaxUint8 {
+				rows.Close()
+				return nil, fmt.Errorf("invalid drep credential tag %d", tag)
+			}
+			key := models.NewStakeCredentialRef(uint8(tag), cred).MapKey()
+			if _, ok := wanted[key]; ok {
+				ret[key] = anchor
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	switch {
-	case hasUpdate && (!hasRegistration || compareCertificatePosition(
-		update.position, registration.position,
-	) > 0):
-		return update.anchorURL, update.anchorHash, true, nil
-	case hasRegistration:
-		return registration.anchorURL, registration.anchorHash, true, nil
-	default:
-		return "", nil, false, nil
-	}
+	return ret, nil
 }
 
 func (s *Store) GetDreps(

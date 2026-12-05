@@ -124,3 +124,10 @@ type UpdateDrep struct {
 	CredentialTag uint8
 	AddedSlot     uint64
 }
+
+// DrepCertificateAnchor is the anchor a DRep registration or update
+// certificate carried; URL is empty when the certificate carried none.
+type DrepCertificateAnchor struct {
+	URL  string
+	Hash []byte
+}

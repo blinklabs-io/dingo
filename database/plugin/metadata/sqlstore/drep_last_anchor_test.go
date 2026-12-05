@@ -18,10 +18,11 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetDrepLastCertificateAnchor(t *testing.T) {
+func TestGetDrepLastCertificateAnchors(t *testing.T) {
 	t.Parallel()
 
 	store := newMigratedTestStore(t)
@@ -54,20 +55,24 @@ func TestGetDrepLastCertificateAnchor(t *testing.T) {
 		_, err = store.writeDB.Exec(query, args...)
 		require.NoError(t, err)
 	}
+	ref := models.NewStakeCredentialRef(0, credential)
+	// The same hash as a script credential is a different DRep.
+	scriptRef := models.NewStakeCredentialRef(1, credential)
+	refs := []models.StakeCredentialRef{ref, scriptRef}
 	requireAnchor := func(wantURL string, wantHash []byte) {
 		t.Helper()
-		url, anchorHash, found, err := store.GetDrepLastCertificateAnchor(
-			0, credential, nil,
-		)
+		anchors, err := store.GetDrepLastCertificateAnchors(refs, nil)
 		require.NoError(t, err)
-		require.True(t, found)
-		require.Equal(t, wantURL, url)
-		require.Equal(t, wantHash, anchorHash)
+		anchor, ok := anchors[ref.MapKey()]
+		require.True(t, ok)
+		require.Equal(t, wantURL, anchor.URL)
+		require.Equal(t, wantHash, anchor.Hash)
+		require.NotContains(t, anchors, scriptRef.MapKey())
 	}
 
-	_, _, found, err := store.GetDrepLastCertificateAnchor(0, credential, nil)
+	anchors, err := store.GetDrepLastCertificateAnchors(refs, nil)
 	require.NoError(t, err)
-	require.False(t, found, "a DRep with no certificate has no anchor")
+	require.Empty(t, anchors, "a DRep with no certificate has no anchor")
 
 	addCert("registration_drep", "drep_credential", 100, 0, "https://a", hash(1))
 	requireAnchor("https://a", hash(1))
@@ -88,4 +93,49 @@ func TestGetDrepLastCertificateAnchor(t *testing.T) {
 	addCert("registration_drep", "drep_credential", 600, 0, "https://c", hash(3))
 	addCert("update_drep", "credential", 600, 1, "https://d", hash(4))
 	requireAnchor("https://d", hash(4))
+}
+
+func TestGetOffchainMetadataByPointersReadsOnlyRequestedVersions(t *testing.T) {
+	t.Parallel()
+
+	store := newMigratedTestStore(t)
+	hash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+	insert := func(source, url string, anchorHash []byte) {
+		t.Helper()
+		_, err := store.writeDB.Exec(
+			`INSERT INTO offchain_metadata (source_type, url, hash, status, content)
+			 VALUES (?, ?, ?, 'fetched', ?)`,
+			source, url, anchorHash, []byte(url+string(anchorHash[:1])),
+		)
+		require.NoError(t, err)
+	}
+	// Two versions republished at one URL, a second URL, and a source the
+	// caller does not ask for.
+	insert(models.OffchainMetadataSourceDrep, "https://a", hash(1))
+	insert(models.OffchainMetadataSourceDrep, "https://a", hash(2))
+	insert(models.OffchainMetadataSourceDrepUpdate, "https://b", hash(3))
+	insert(models.OffchainMetadataSourcePool, "https://a", hash(1))
+
+	docs, err := store.GetOffchainMetadataByPointers(
+		[]string{
+			models.OffchainMetadataSourceDrep,
+			models.OffchainMetadataSourceDrepUpdate,
+		},
+		[]models.OffchainMetadataPointer{
+			{URL: " https://a ", Hash: hash(1)},
+			{URL: "https://b", Hash: hash(3)},
+			// Crosses the requested URLs and hashes without being requested.
+			{URL: "https://c", Hash: hash(2)},
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	got := map[string]string{}
+	for _, doc := range docs {
+		got[doc.SourceType+" "+doc.URL] = string(doc.Hash[:1])
+	}
+	require.Equal(t, map[string]string{
+		models.OffchainMetadataSourceDrep + " https://a":       string(hash(1)[:1]),
+		models.OffchainMetadataSourceDrepUpdate + " https://b": string(hash(3)[:1]),
+	}, got)
 }
