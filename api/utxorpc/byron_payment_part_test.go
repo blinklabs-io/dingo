@@ -101,21 +101,86 @@ func TestSearchUtxosPaymentPartSkipsByronOutputs(t *testing.T) {
 	defer cancel()
 
 	addr, raw, root := byronTestAddr(t)
+	const outputs = 2 * (maxHistoryItems + 1)
+	rows := indexSearchTestOutputs(ctx, t, core, addr, 0x30, outputs)
+	for _, row := range rows {
+		require.Equal(t, root, row.PaymentKey,
+			"the premise: the index keys the output by its root")
+	}
+
+	require.Zero(t, alphaSearchCount(ctx, t, core,
+		&cardano.AddressPattern{PaymentPart: root}))
+	require.Equal(t, outputs, alphaSearchCount(ctx, t, core,
+		&cardano.AddressPattern{ExactAddress: raw}))
+	require.Zero(t, betaSearchCount(ctx, t, core,
+		&betacardano.AddressPattern{PaymentPart: root}))
+	require.Equal(t, outputs, betaSearchCount(ctx, t, core,
+		&betacardano.AddressPattern{ExactAddress: raw}))
+}
+
+// A SearchUtxos delegation part of zeros returns no Byron or enterprise
+// output on either API version, though both report zeros as their stake key
+// hash: neither carries a stake credential.
+func TestSearchUtxosDelegationPartSkipsOutputsWithoutStakeCredential(
+	t *testing.T,
+) {
+	t.Parallel()
+	core := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks:       20,
+		maxHistoryItems: 3,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	byron, _, _ := byronTestAddr(t)
+	enterprise, err := common.NewAddressFromParts(
+		common.AddressTypeKeyNone,
+		common.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x11}, common.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	enterpriseRaw, err := enterprise.Bytes()
+	require.NoError(t, err)
+	const outputs = 3
+	indexSearchTestOutputs(ctx, t, core, byron, 0x31, outputs)
+	indexSearchTestOutputs(ctx, t, core, enterprise, 0x32, outputs)
+
+	zero := make([]byte, common.AddressHashSize)
+	require.Zero(t, alphaSearchCount(ctx, t, core,
+		&cardano.AddressPattern{DelegationPart: zero}))
+	require.Zero(t, betaSearchCount(ctx, t, core,
+		&betacardano.AddressPattern{DelegationPart: zero}))
+	require.Equal(t, outputs, alphaSearchCount(ctx, t, core,
+		&cardano.AddressPattern{ExactAddress: enterpriseRaw}))
+	require.Equal(t, outputs, betaSearchCount(ctx, t, core,
+		&betacardano.AddressPattern{ExactAddress: enterpriseRaw}))
+}
+
+// indexSearchTestOutputs stores n outputs at addr in the IndexerDB, under a
+// transaction id filled with txFill, and returns their rows.
+func indexSearchTestOutputs(
+	ctx context.Context,
+	t *testing.T,
+	core *utxorpcConnectHarness,
+	addr common.Address,
+	txFill byte,
+	n int,
+) []models.Utxo {
+	t.Helper()
 	outCbor := predicateTestOutput(t, addr)
 	out, err := gledger.NewTransactionOutputFromCbor(outCbor)
 	require.NoError(t, err)
-	const outputs = 2 * (maxHistoryItems + 1)
-	for i := range outputs {
+	rows := make([]models.Utxo, 0, n)
+	for i := range n {
 		row, err := models.UtxoLedgerToModel(common.Utxo{
 			Id: &txPatternTestInput{
-				id:  common.NewBlake2b256(bytes.Repeat([]byte{0x30}, 32)),
+				id:  common.NewBlake2b256(bytes.Repeat([]byte{txFill}, 32)),
 				idx: uint32(i), //nolint:gosec // small test value
 			},
 			Output: out,
 		}, 1)
 		require.NoError(t, err)
-		require.Equal(t, root, row.PaymentKey,
-			"the premise: the index keys the output by its root")
 		require.NoError(t, core.IndexerDB.Transaction(ctx, true).Do(
 			func(txn *database.Txn) error {
 				if err := core.IndexerDB.CreateUtxo(ctx, txn, &row); err != nil {
@@ -126,69 +191,78 @@ func TestSearchUtxosPaymentPartSkipsByronOutputs(t *testing.T) {
 				)
 			},
 		))
+		rows = append(rows, row)
 	}
+	return rows
+}
 
-	alpha := queryconnect.NewQueryServiceClient(
+// alphaSearchCount pages a v1alpha SearchUtxos address search two items at
+// a time and returns how many outputs it found.
+func alphaSearchCount(
+	ctx context.Context,
+	t *testing.T,
+	core *utxorpcConnectHarness,
+	p *cardano.AddressPattern,
+) int {
+	t.Helper()
+	client := queryconnect.NewQueryServiceClient(
 		core.Client, core.Server.URL, connect.WithGRPC(),
 	)
-	alphaSearch := func(p *cardano.AddressPattern) int {
-		n := 0
-		token := ""
-		for pages := 0; ; pages++ {
-			require.Less(t, pages, 50, "paging did not end")
-			res, err := alpha.SearchUtxos(ctx, connect.NewRequest(
-				&query.SearchUtxosRequest{
-					Predicate: addressPredicate(p), MaxItems: 2,
-					StartToken: token,
-				},
-			))
-			require.NoError(t, err)
-			n += len(res.Msg.GetItems())
-			token = res.Msg.GetNextToken()
-			if token == "" {
-				return n
-			}
+	n := 0
+	token := ""
+	for pages := 0; ; pages++ {
+		require.Less(t, pages, 50, "paging did not end")
+		res, err := client.SearchUtxos(ctx, connect.NewRequest(
+			&query.SearchUtxosRequest{
+				Predicate: addressPredicate(p), MaxItems: 2,
+				StartToken: token,
+			},
+		))
+		require.NoError(t, err)
+		n += len(res.Msg.GetItems())
+		token = res.Msg.GetNextToken()
+		if token == "" {
+			return n
 		}
 	}
-	require.Zero(t, alphaSearch(&cardano.AddressPattern{PaymentPart: root}))
-	require.Equal(t, outputs,
-		alphaSearch(&cardano.AddressPattern{ExactAddress: raw}))
+}
 
-	beta := betaqueryconnect.NewQueryServiceClient(
+// betaSearchCount is alphaSearchCount for v1beta.
+func betaSearchCount(
+	ctx context.Context,
+	t *testing.T,
+	core *utxorpcConnectHarness,
+	p *betacardano.AddressPattern,
+) int {
+	t.Helper()
+	client := betaqueryconnect.NewQueryServiceClient(
 		core.Client, core.Server.URL, connect.WithGRPC(),
 	)
-	betaSearch := func(p *betacardano.AddressPattern) int {
-		n := 0
-		token := ""
-		for pages := 0; ; pages++ {
-			require.Less(t, pages, 50, "paging did not end")
-			req := &betaquery.SearchUtxosRequest{
-				Predicate: &betaquery.UtxoPredicate{
-					Match: &betaquery.AnyUtxoPattern{
-						UtxoPattern: &betaquery.AnyUtxoPattern_Cardano{
-							Cardano: &betacardano.TxOutputPattern{
-								Address: p,
-							},
-						},
+	n := 0
+	token := ""
+	for pages := 0; ; pages++ {
+		require.Less(t, pages, 50, "paging did not end")
+		req := &betaquery.SearchUtxosRequest{
+			Predicate: &betaquery.UtxoPredicate{
+				Match: &betaquery.AnyUtxoPattern{
+					UtxoPattern: &betaquery.AnyUtxoPattern_Cardano{
+						Cardano: &betacardano.TxOutputPattern{Address: p},
 					},
 				},
-				MaxItems: proto.Int32(2),
-			}
-			if token != "" {
-				req.StartToken = new(token)
-			}
-			res, err := beta.SearchUtxos(ctx, connect.NewRequest(req))
-			require.NoError(t, err)
-			n += len(res.Msg.GetItems())
-			token = res.Msg.GetNextToken()
-			if token == "" {
-				return n
-			}
+			},
+			MaxItems: proto.Int32(2),
+		}
+		if token != "" {
+			req.StartToken = new(token)
+		}
+		res, err := client.SearchUtxos(ctx, connect.NewRequest(req))
+		require.NoError(t, err)
+		n += len(res.Msg.GetItems())
+		token = res.Msg.GetNextToken()
+		if token == "" {
+			return n
 		}
 	}
-	require.Zero(t, betaSearch(&betacardano.AddressPattern{PaymentPart: root}))
-	require.Equal(t, outputs,
-		betaSearch(&betacardano.AddressPattern{ExactAddress: raw}))
 }
 
 // An address without a stake credential reports 28 zero bytes as its stake
