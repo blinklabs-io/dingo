@@ -42,30 +42,25 @@ provides pluggable storage and client interfaces.
 
 ## Network sync and runtime usage
 
-Mithril times: Core v0.90.5, API v0.91.0 (API includes backfill). Genesis
-times use v0.92.0 to first Ready. CPU/RAM are maximum observed from Ready to
-2026-11-08 17:30 UTC; runtime version and sample duration are listed per row.
-Disk is on-disk database size, excluding the Mithril cache.
+v0.94.2 runs used 8-core, 32-GiB Linux hosts. Mithril rows use `dingo mithril
+sync` followed by `serve`. CPU and RAM are peaks in the runtime sample shown.
+Disk is the database plus retained Mithril cache; † marks filesystem growth.
+Sync times end at Ready except Mainnet Core, which is timed to bootstrap
+completion.
 
-| Network | Mode / sync | Runtime version · sample | CPU | RAM | DB disk | Sync time |
+| Network | Mode / sync | Dingo version · runtime sample | CPU | RAM | Disk | Sync time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Preview | Core / Mithril | v0.90.5 · ~44h | ~0.71 cores | ~1.3 GiB | ~22.6 GiB | ~12m 38s |
-| Preview | API / Mithril | v0.91.0 · ~16h | ~0.83 cores | ~3.3 GiB | ~57.1 GiB | ~4h 41m |
-| Preprod | Core / Mithril | v0.90.5 · ~29h | ~0.23 cores | ~1.1 GiB | ~25.4 GiB | ~15m 57s |
-| Preprod | API / Mithril | v0.91.0 · ~2h | ~0.21 cores | ~1.4 GiB | ~62.4 GiB | ~3h 43m |
-| Dijkstra | Core / Genesis | v0.92.0 · ~23h | ~0.08 cores | ~0.65 GiB | ~0.15 GiB | ~11m 11s |
-| Dijkstra | API / Genesis | v0.92.0 · ~19h | ~0.16 cores | ~0.88 GiB | ~0.12 GiB | ~11m 05s |
-| Musashi | Core / Genesis | v0.92.0 · ~7h | ~1.1 cores | ~16.4 GiB | ~75 GiB | ~17h 22m |
-
-At Dijkstra block 92,988, Core used 150 MiB (128 MiB blob, 22.2 MiB
-SQLite); API used 123 MiB (88 MiB blob, 34.4 MiB SQLite). The smaller API
-total comes from its smaller blob data at this early chain height.
+| Preview | Core / Mithril sync + serve | v0.94.2 · 78s after Ready | 2.31 cores | 1.84 GiB | ~33 GiB | 23m to Ready |
+| Preview | API / Mithril sync + serve | v0.94.2 · 10m after Ready | 2.26 cores | 2.42 GiB | ~69 GiB | 4h 39m to Ready |
+| Preprod | Core / Mithril sync + serve | v0.94.2 · 10m after Ready | 0.15 cores | 1.96 GiB | ~44 GiB | ~29m to Ready |
+| Preprod | API / Mithril sync + serve | v0.94.2 · 10m after Ready | 0.035 cores | 2.42 GiB | ~84 GiB† | 4h 31m to Ready |
+| Mainnet | Core / Mithril sync + serve | v0.94.2 · 10m after bootstrap | 1.17 cores | 4.14 GiB | ~238 GiB† | 2h 44m bootstrap |
+| Dijkstra | Core / Genesis | v0.92.0 · ~23h | 0.08 cores | 0.65 GiB | 0.15 GiB | 11m 11s |
+| Dijkstra | API / Genesis | v0.92.0 · ~19h | 0.16 cores | 0.88 GiB | 0.12 GiB | 11m 05s |
+| Musashi | Core / Genesis | v0.92.0 · ~7h | 1.1 cores | 16.4 GiB | ~75 GiB | 17h 22m |
 
 Mainnet API database (2026-11-08): metadata ~752 GiB; blob ~188 GiB; total
-~941 GiB. Treat this measurement as a lower bound: provision at least 1 TiB
-for the database, plus separate capacity for the Mithril cache and subsequent
-chain growth. If IndexerDB replay stops because the disk fills, add capacity
-and restart Dingo; replay resumes from its last committed batch.
+~941 GiB lower bound.
 
 ## Codebase
 
