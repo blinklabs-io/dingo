@@ -376,12 +376,15 @@ const epochStakeSliceSize = 2000
 // epochStakeSliceSize, inserts slices in that order, and inserts each slice
 // reversed because it folds the slice onto a list. The rank is taken over the
 // whole epoch before the pool filter, since slice boundaries are epoch-wide.
+// The unique key admits one credential under several pools, so pool_key_hash
+// breaks that tie to keep pages stable.
 // from must not filter by pool, or the slices would be ranked per pool.
 func epochStakeOrderedPage(from string, withPool bool) string {
 	query := "SELECT pool_key_hash, credential_tag, staking_key, stake" +
 		" FROM (SELECT pool_key_hash, credential_tag, staking_key, stake," +
 		" ROW_NUMBER() OVER (" +
-		"ORDER BY credential_tag DESC, staking_key ASC) - 1 AS pos" +
+		"ORDER BY credential_tag DESC, staking_key ASC, pool_key_hash ASC)" +
+		" - 1 AS pos" +
 		from + ") ranked"
 	if withPool {
 		query += " WHERE pool_key_hash = ?"
