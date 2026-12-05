@@ -1513,6 +1513,35 @@ func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
 	assert.Empty(t, votes)
 	_, err = fx.adapter.DRepMetadata(ctx, legacy)
 	assert.ErrorIs(t, err, ErrDRepNotFound)
+	delegators, total, err := fx.adapter.DRepDelegators(
+		ctx, legacy, asc,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, delegators)
+
+	keyHash := bytes32of(28, 0xd6)
+	_, err = fx.raw.Exec(
+		`INSERT INTO vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 0, 100)`,
+		bytes32of(28, 0x02), keyHash,
+	)
+	require.NoError(t, err)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{ID: "drep1key", Hash: keyHash})
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1key", Hex: hexOf(keyHash), Amount: "0", Active: true,
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1keycip129", Hash: keyHash, CIP129: true,
+		CredentialTagKnown: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "22"+hexOf(keyHash), info.Hex)
+	assert.False(t, info.HasScript)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: keyHash, CredentialTagKnown: true, HasScript: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the script DRep with this hash was never named")
 }
 
 // Blockfrost reports active_epoch, the latest registration's epoch, only for

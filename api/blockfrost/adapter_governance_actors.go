@@ -86,7 +86,9 @@ func (a *NodeAdapter) resolveDRep(
 			return 0, nil, fmt.Errorf("get drep %x: %w", credential.Hash, err)
 		}
 	}
-	tag, found, err := a.delegatedDRepTag(credential, nil)
+	txn := db.TransactionContext(ctx, false)
+	defer txn.Release()
+	tag, found, err := a.delegatedDRepTag(credential, txn.Metadata())
 	if err != nil {
 		return 0, nil, err
 	}

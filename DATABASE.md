@@ -10574,10 +10574,14 @@ which dormant epochs extend; `expiry_epoch` is read only for a row with
 `last_activity_epoch = 0`, as a Mithril import writes.
 
 `GetDRepDelegatorStakes` lists an AlwaysAbstain or AlwaysNoConfidence
-delegator in the order of its newest vote-delegation certificate to that DRep
-(`MAX(certificate_id)` across the four vote-delegation tables), which is
-Blockfrost's `delegation_vote.id` order; `account.added_slot` moves with any
-later certificate on the account.
+delegator in the chain order (`added_slot`, `block_index`, `cert_index`) of its
+newest vote-delegation certificate to that DRep across the four
+vote-delegation tables, which is Blockfrost's `delegation_vote.id` order.
+Neither `account.added_slot`, which moves with any later certificate on the
+account, nor `certificate_id`, which is assigned at ingestion, is that order.
+The page must rank every delegator of the DRep, so the four tables are read
+in full: no index on `drep_type` exists, and driving the lookup from the
+account index probes each delegator four times, which measured slower.
 
 `last_registration_slot` feeds the Blockfrost `active_epoch` field: the
 mutable `drep.added_slot` is overwritten by update and deregistration

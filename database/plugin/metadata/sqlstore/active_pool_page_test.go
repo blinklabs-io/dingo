@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -400,6 +401,64 @@ INSERT INTO vote_delegation (
 		)
 		require.NoError(t, err)
 		require.Equal(t, 2, total)
+		got := make([][]byte, 0, len(rows))
+		for _, row := range rows {
+			got = append(got, row.StakingKey)
+		}
+		require.Equal(t, test.want, got, test.order)
+	}
+}
+
+func TestGetDRepDelegatorStakesOrdersPredefinedByChainPosition(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	first := bytes.Repeat([]byte{0x01}, 28)
+	second := bytes.Repeat([]byte{0x02}, 28)
+	third := bytes.Repeat([]byte{0x03}, 28)
+	// Certificate ids run against chain order: second is ingested before
+	// first, and third precedes second in the same slot only by block
+	// index, against staking-key order.
+	for _, row := range []struct {
+		key        []byte
+		certID     int
+		slot       int
+		blockIndex int
+	}{{third, 2, 200, 0}, {second, 1, 200, 1}, {first, 3, 100, 0}} {
+		txResult, err := testutil.ExecTransactionInsert(store.writeDB,
+			`INSERT INTO "transaction" (slot, block_index) VALUES (?, ?)`,
+			row.slot, row.blockIndex,
+		)
+		require.NoError(t, err)
+		txID, err := txResult.LastInsertId()
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO certs (id, transaction_id, slot, cert_index) VALUES (?, ?, ?, 0)`,
+			row.certID, txID, row.slot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO account (staking_key, credential_tag, drep_type, active, added_slot)
+VALUES (?, 0, ?, TRUE, ?)`, row.key, models.DrepTypeAlwaysNoConfidence, row.slot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO vote_delegation (
+    staking_key, credential_tag, drep_type, certificate_id, added_slot
+) VALUES (?, 0, ?, ?, ?)`, row.key, models.DrepTypeAlwaysNoConfidence,
+			row.certID, row.slot)
+		require.NoError(t, err)
+	}
+	predefined := uint64(models.DrepTypeAlwaysNoConfidence)
+	for _, test := range []struct {
+		order string
+		want  [][]byte
+	}{
+		{"asc", [][]byte{first, third, second}},
+		{"desc", [][]byte{second, third, first}},
+	} {
+		rows, total, err := store.GetDRepDelegatorStakes(
+			0, nil, &predefined, 10, 0, test.order, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 3, total)
 		got := make([][]byte, 0, len(rows))
 		for _, row := range rows {
 			got = append(got, row.StakingKey)
