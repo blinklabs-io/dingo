@@ -17,6 +17,7 @@ package utxorpc
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database"
@@ -29,8 +30,9 @@ import (
 
 // QueryDatabase is the store the QueryService reads UTxOs, datums and
 // transaction records from. An API-tier node uses the IndexerDB; a core-tier
-// node uses the ledger's live UTxO set (NewLedgerQueryDatabase). Sync, watch,
-// submit and evaluation stay on the ledger.
+// node uses the ledger's live UTxO set, with optional plugin SDK datum and
+// transaction-history indexes. Sync, watch, submit and evaluation stay on the
+// ledger.
 type QueryDatabase interface {
 	Datums(ctx context.Context, hashes [][]byte) ([]*models.Datum, error)
 	TransactionByHash(
@@ -60,6 +62,24 @@ type QueryDatabase interface {
 	Tip() (ochainsync.Tip, error)
 	// Ready reports whether endpoints of kind may answer.
 	Ready(kind indexerdb.Kind) (bool, error)
+}
+
+// ReadinessKind identifies the independently populated data an endpoint
+// needs. API storage maps both historical kinds to its history readiness;
+// core storage can populate the datum and transaction indexes separately.
+type ReadinessKind uint8
+
+const (
+	ReadinessCurrent ReadinessKind = iota
+	ReadinessDatumIndex
+	ReadinessTxHistory
+)
+
+// QueryFeatureReadiness optionally reports readiness for datum and transaction
+// history independently. QueryDatabase implementations that do not implement
+// this extension retain the shared indexerdb.KindHistory readiness gate.
+type QueryFeatureReadiness interface {
+	ReadyFeature(kind ReadinessKind) (bool, error)
 }
 
 // indexerQueryDatabase reads UTxOs, datums and transactions from the
@@ -148,6 +168,12 @@ func (q *indexerQueryDatabase) Ready(kind indexerdb.Kind) (bool, error) {
 	return q.ready(kind)
 }
 
+func (q *indexerQueryDatabase) ReadyFeature(
+	kind ReadinessKind,
+) (bool, error) {
+	return q.Ready(indexerReadinessKind(kind))
+}
+
 func (u *Utxorpc) queryDB() QueryDatabase {
 	return u.config.QueryDatabase
 }
@@ -155,8 +181,15 @@ func (u *Utxorpc) queryDB() QueryDatabase {
 // requireReady refuses a query the IndexerDB cannot yet answer. A store whose
 // tip cannot be read is refused too: answering from rows the tip does not
 // cover could report a position the data does not match.
-func (s *queryServiceServer) requireReady(kind indexerdb.Kind) error {
-	ok, err := s.utxorpc.queryDB().Ready(kind)
+func (s *queryServiceServer) requireReady(kind ReadinessKind) error {
+	db := s.utxorpc.queryDB()
+	var ok bool
+	var err error
+	if featureDB, supportsFeatures := db.(QueryFeatureReadiness); supportsFeatures {
+		ok, err = featureDB.ReadyFeature(kind)
+	} else {
+		ok, err = db.Ready(indexerReadinessKind(kind))
+	}
 	if err != nil || !ok {
 		return connect.NewError(
 			connect.CodeUnavailable,
@@ -164,6 +197,13 @@ func (s *queryServiceServer) requireReady(kind indexerdb.Kind) error {
 		)
 	}
 	return nil
+}
+
+func indexerReadinessKind(kind ReadinessKind) indexerdb.Kind {
+	if kind == ReadinessCurrent {
+		return indexerdb.KindCurrent
+	}
+	return indexerdb.KindHistory
 }
 
 // queryTip is the chain point query responses report.
@@ -208,7 +248,11 @@ var ErrQueryNeedsAPIStorage = errors.New(
 
 // ledgerQueryDatabase serves a core-tier node's QueryService from the ledger.
 type ledgerQueryDatabase struct {
-	ledger QueryLedger
+	ledger       QueryLedger
+	datumDB      *database.Database
+	datumEnabled bool
+	txEnabled    bool
+	ready        func(ReadinessKind) (bool, error)
 }
 
 // NewLedgerQueryDatabase returns the QueryDatabase of a node without an
@@ -219,6 +263,26 @@ type ledgerQueryDatabase struct {
 // refused with ErrQueryNeedsAPIStorage.
 func NewLedgerQueryDatabase(ledger QueryLedger) QueryDatabase {
 	return &ledgerQueryDatabase{ledger: ledger}
+}
+
+// NewFeatureLedgerQueryDatabase returns the core QueryService database with
+// independently gated datum and transaction-history indexes. Disabled
+// features retain the ordinary core behavior even when stale rows remain on
+// disk from an earlier run.
+func NewFeatureLedgerQueryDatabase(
+	ledger QueryLedger,
+	datumDB *database.Database,
+	datumEnabled bool,
+	txEnabled bool,
+	ready func(ReadinessKind) (bool, error),
+) QueryDatabase {
+	return &ledgerQueryDatabase{
+		ledger:       ledger,
+		datumDB:      datumDB,
+		datumEnabled: datumEnabled,
+		txEnabled:    txEnabled,
+		ready:        ready,
+	}
 }
 
 func needsAPIStorage() error {
@@ -232,13 +296,64 @@ func (q *ledgerQueryDatabase) Datums(
 	ctx context.Context,
 	hashes [][]byte,
 ) ([]*models.Datum, error) {
+	if q.datumEnabled {
+		if q.datumDB == nil {
+			return nil, errors.New("datum index is unavailable")
+		}
+		indexed, err := q.datumDB.GetDatums(ctx, hashes)
+		if err != nil {
+			return nil, err
+		}
+		if len(indexed) != len(hashes) {
+			return nil, fmt.Errorf(
+				"datum index returned %d results for %d hashes",
+				len(indexed),
+				len(hashes),
+			)
+		}
+		var missing [][]byte
+		var missingIndexes []int
+		for i, datum := range indexed {
+			if datum == nil {
+				missing = append(missing, hashes[i])
+				missingIndexes = append(missingIndexes, i)
+			}
+		}
+		if len(missing) == 0 {
+			return indexed, nil
+		}
+		live, err := q.ledger.InlineDatums(ctx, missing)
+		if err != nil {
+			return nil, err
+		}
+		if len(live) != len(missingIndexes) {
+			return nil, fmt.Errorf(
+				"inline datum lookup returned %d results for %d hashes",
+				len(live),
+				len(missingIndexes),
+			)
+		}
+		for i, datum := range live {
+			indexed[missingIndexes[i]] = datum
+		}
+		return indexed, nil
+	}
 	return q.ledger.InlineDatums(ctx, hashes)
 }
 
 func (q *ledgerQueryDatabase) TransactionByHash(
-	context.Context,
-	[]byte,
+	ctx context.Context,
+	hash []byte,
 ) (*models.Transaction, error) {
+	if q.txEnabled {
+		ledger, ok := q.ledger.(interface {
+			TransactionByHash(context.Context, []byte) (*models.Transaction, error)
+		})
+		if !ok {
+			return nil, errors.New("ledger transaction index is unavailable")
+		}
+		return ledger.TransactionByHash(ctx, hash)
+	}
 	return nil, needsAPIStorage()
 }
 
@@ -275,6 +390,22 @@ func (q *ledgerQueryDatabase) Tip() (ochainsync.Tip, error) {
 	return q.ledger.Tip(), nil
 }
 
-func (q *ledgerQueryDatabase) Ready(indexerdb.Kind) (bool, error) {
-	return true, nil
+func (q *ledgerQueryDatabase) Ready(kind indexerdb.Kind) (bool, error) {
+	if kind == indexerdb.KindCurrent || q.ready == nil {
+		return true, nil
+	}
+	datumReady, err := q.ReadyFeature(ReadinessDatumIndex)
+	if err != nil || !datumReady {
+		return datumReady, err
+	}
+	return q.ReadyFeature(ReadinessTxHistory)
+}
+
+func (q *ledgerQueryDatabase) ReadyFeature(
+	kind ReadinessKind,
+) (bool, error) {
+	if q.ready == nil {
+		return true, nil
+	}
+	return q.ready(kind)
 }

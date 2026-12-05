@@ -39,6 +39,24 @@ func coreDSN(dsn string) (string, string, error) {
 	return parsed.FormatDSN(), parsed.DBName, nil
 }
 
+func indexerProfileDSN(dsn, profile string) (string, string, error) {
+	parsed, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		return "", "", fmt.Errorf("parse MySQL DSN: %w", err)
+	}
+	if parsed.DBName == "" {
+		return "", "", errors.New(
+			"the configured MySQL DSN must name its database before an IndexerDB profile database can be selected",
+		)
+	}
+	parsed.DBName = metadata.IndexerProfileNamespaceName(
+		parsed.DBName,
+		"",
+		profile,
+	)
+	return parsed.FormatDSN(), parsed.DBName, nil
+}
+
 // configuredUser returns the user cfg connects as, for privilege errors.
 func configuredUser(cfg Config) string {
 	dsn := cfg.DSN
@@ -67,12 +85,14 @@ func describeCorePrivilegeError(err error, user, database string) error {
 			if refused.Number == 1045 {
 				return fmt.Errorf(
 					"authenticate MySQL user %q: check the configured credentials: %w",
-					user, err,
+					user,
+					err,
 				)
 			}
 			return fmt.Errorf(
 				"prepare the MySQL consensus database %q: user %q lacks a privilege on it; run GRANT ALL PRIVILEGES ON %s.* TO %s and restart, the API database is unchanged: %w",
-				database, user,
+				database,
+				user,
 				"`"+strings.ReplaceAll(database, "`", "``")+"`",
 				quoteMySQLUser(user),
 				err,

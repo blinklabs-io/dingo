@@ -194,6 +194,10 @@
       # provider: "builtin"
       # config:
         # port: 9090
+        # Persist a datum-only IndexerDB profile for ReadData. In core mode,
+        # false keeps datum reads on the live UTxO set and opens no profile
+        # database; API mode reads the full IndexerDB either way.
+        # datumIndex: false
     # mcp:
       # Built-in Model Context Protocol (MCP) server for AI agent integration.
       # SQL tools require plugins.storage.metadata.provider: "sqlite".
@@ -415,7 +419,8 @@
 # Storage mode controls how much data is persisted.
 # - "core": Only consensus data (UTxOs, certs, pools, pparams). Suitable for
 #   block producers and relay nodes. In core mode MCP and UTxO RPC serve API
-#   requests; UTxO RPC reads the live UTxO set and refuses transaction reads.
+#   requests; UTxO RPC reads the live UTxO set and serves transaction reads
+#   from the transaction history once its backfill is ready.
 # - "api": Core data plus full transaction metadata (witnesses, scripts, datums,
 #   redeemers). APIs with nonzero configured ports start; MCP is opt-in.
 #

@@ -403,6 +403,9 @@ func (d *Database) copyReleasedNodeSettings(
 func (d *Database) currentEpochSlot(
 	ctx context.Context,
 ) (epoch uint64, slot uint64) {
+	if d.config.IndexerProfile != "" {
+		return 0, 0
+	}
 	txn := d.MetadataTxn(ctx, false)
 	defer txn.Release()
 	tip, err := d.GetTip(txn)
@@ -422,6 +425,9 @@ func (d *Database) currentEpochSlot(
 
 // currentEpochSlotNonEmpty reports whether the database has a chain tip.
 func (d *Database) currentEpochSlotNonEmpty(ctx context.Context) bool {
+	if d.config.IndexerProfile != "" {
+		return false
+	}
 	txn := d.MetadataTxn(ctx, false)
 	defer txn.Release()
 	tip, err := d.GetTip(txn)
