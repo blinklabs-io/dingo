@@ -67,6 +67,7 @@ type SuiteTrialEvidence struct {
 	OfferedTransactions uint64                     `json:"offered_transactions"`
 	Generator           *SuiteGeneratorEvidence    `json:"generator,omitempty"`
 	ObservationEnabled  bool                       `json:"observation_enabled"`
+	DingoNativeObserved bool                       `json:"dingo_native_observed"`
 	CollectorCPU        *WholeNodeCPUWindow        `json:"collector_cpu"`
 	DeclaredPlan        json.RawMessage            `json:"declared_plan"`
 	InitialStates       map[string]json.RawMessage `json:"initial_states"`
@@ -121,6 +122,7 @@ type SuiteAcceptance struct {
 	Accepted           bool                 `json:"accepted"`
 	Trials             []SuiteTrialEvidence `json:"trials"`
 	ObservableTrials   map[string][]string  `json:"observable_trials"`
+	DingoNativeTrials  []string             `json:"dingo_native_trials"`
 	DistributionTrials map[string][]string  `json:"distribution_trials"`
 	FamilyTrials       map[int][]string     `json:"family_trials"`
 	CatalogueTrials    map[string][]string  `json:"catalogue_trials"`
@@ -222,6 +224,12 @@ func ReadSuiteAcceptance(
 		journals[trial.JournalSHA256] = directory
 		byDirectory[directory] = trial
 		result.Trials = append(result.Trials, trial)
+		if trial.DingoNativeObserved {
+			result.DingoNativeTrials = append(
+				result.DingoNativeTrials,
+				trial.JournalSHA256,
+			)
+		}
 		for name, count := range trial.Observables {
 			if count > 0 {
 				result.ObservableTrials[name] = append(
@@ -651,6 +659,7 @@ func readSuiteTrial(
 		)
 	}
 	profileNodes := []any{}
+	declaredDingoNative := map[string]bool{}
 	for _, node := range plan.Nodes {
 		if node.Mode != "managed" || node.StatePolicy != "fresh" {
 			return trial, errors.New("suite trials require fresh managed state")
@@ -659,6 +668,11 @@ func readSuiteTrial(
 		maps.Copy(trial.InputSHA256, node.Process.InputFiles)
 		trial.ObservationEnabled = trial.ObservationEnabled ||
 			node.RequireNative
+		if node.Eligible {
+			declaredDingoNative[node.Process.Name] =
+				node.Endpoint.IsDingo && !node.Endpoint.IsReference &&
+					node.RequireNative
+		}
 		profileNodes = append(
 			profileNodes,
 			map[string]any{
@@ -681,6 +695,10 @@ func readSuiteTrial(
 			},
 		)
 	}
+	trial.DingoNativeObserved = suiteDingoNativePopulation(
+		recording.Nodes,
+		declaredDingoNative,
+	)
 	if plan.Generator != nil {
 		trial.BuildSHA256["generator"] = plan.Generator.Process.SHA256
 		maps.Copy(trial.InputSHA256, plan.Generator.Process.InputFiles)
@@ -1490,7 +1508,37 @@ func suiteScalarPopulation(samples any) uint64 {
 	return count
 }
 
+// suiteDingoNativePopulation requires the complete eligible recording to match
+// declarations that require native capture from Dingo.
+func suiteDingoNativePopulation(
+	recorded []NodeResources,
+	declared map[string]bool,
+) bool {
+	remaining := maps.Clone(declared)
+	if len(remaining) == 0 {
+		return false
+	}
+	for _, native := range remaining {
+		if !native {
+			return false
+		}
+	}
+	for _, node := range recorded {
+		if !node.Eligible {
+			continue
+		}
+		if node.Implementation != "dingo" || !remaining[node.Name] {
+			return false
+		}
+		delete(remaining, node.Name)
+	}
+	return len(remaining) == 0
+}
+
 func suiteCoverageGaps(result *SuiteAcceptance) {
+	if len(result.DingoNativeTrials) == 0 {
+		result.Missing = append(result.Missing, "observation:dingo_native")
+	}
 	for _, name := range suiteObservableNames {
 		if len(result.ObservableTrials[name]) == 0 {
 			result.Missing = append(result.Missing, "observable:"+name)

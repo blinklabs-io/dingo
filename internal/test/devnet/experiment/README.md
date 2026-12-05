@@ -959,9 +959,12 @@ observations. This result describes one recording; complete-suite acceptance
 separately checks the required observables, derived families and catalogue.
 
 Suite acceptance describes the declared Go experiment suite. Its namespace
-coverage counts eligible reference observations; derived-family coverage
-combines qualified native and reference measurements. Results retain source
-stage identities, capture provenance, measurement populations and uncertainty.
+coverage counts eligible reference observations, and cannot replace a complete
+native observation capture from a homogeneous eligible Dingo population. Every
+eligible Dingo node in that credited trial must require native capture.
+Derived-family coverage combines qualified native and reference measurements.
+Results retain source stage identities, capture provenance, measurement
+populations and uncertainty.
 Generator trials also retain a compact replayed lifecycle. The suite reader
 reconstructs the generator completion from its sealed stdout, binds the sorted
 offer population by count and digest, and recomputes every eligible node's
@@ -1202,8 +1205,10 @@ named `configurations` and their independent recording `directories`, and
 `controls` with `kind` and `directory` for rejected loss/overload sources. Each
 compared configuration supplies `input_directories`, mapping its recording paths
 to relocated original input roots; their original input checksums must match.
-The check requires every observable, derived family, scalar distribution and
-catalogue case, ten independent trials per compared configuration, and measured
-collector overhead. It writes the evidence result exclusively and fails on any
-missing coverage. Workload families remain separate comparison populations;
-matching era context does not claim an era transition.
+The check requires a trial whose complete eligible population is Dingo and has
+native capture required for every eligible node, every reference observable,
+derived family, scalar distribution and catalogue case, ten independent trials
+per compared configuration, and measured collector overhead. It writes the
+evidence result exclusively and fails on any missing coverage. Workload families
+remain separate comparison populations; matching era context does not claim an
+era transition.

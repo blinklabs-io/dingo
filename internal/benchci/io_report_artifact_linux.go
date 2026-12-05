@@ -17,6 +17,8 @@
 package benchci
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -80,6 +82,26 @@ func buildIOAnalysisArtifact(
 	raw, err := os.ReadFile(analysis.ReferenceReport)
 	if err != nil {
 		return nil, err
+	}
+	return buildIOAnalysisArtifactFromReference(analysis, raw, recording)
+}
+
+func buildIOAnalysisArtifactFromReference(
+	analysis experiment.IOAnalysisPlan,
+	raw []byte,
+	recording *ResourceRecording,
+) (*IOAnalysisArtifact, error) {
+	if recording == nil {
+		return nil, errors.New("IO analysis lacks a resource recording")
+	}
+	if analysis.SourceRevision != experiment.IOProfileSourceRevision ||
+		!filepath.IsAbs(analysis.ReferenceReport) ||
+		analysis.ReferenceReportSHA256 == "" {
+		return nil, errors.New("IO analysis lacks a pinned reference report")
+	}
+	digest := sha256.Sum256(raw)
+	if hex.EncodeToString(digest[:]) != analysis.ReferenceReportSHA256 {
+		return nil, errors.New("IO analysis report digest mismatch")
 	}
 	reference, err := DecodeIOStockAnalysisReport(raw)
 	if err != nil {

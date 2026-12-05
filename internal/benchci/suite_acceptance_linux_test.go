@@ -216,6 +216,9 @@ func TestSuiteAcceptanceWithoutEvidenceRetainsEveryRequiredGap(t *testing.T) {
 	if result.Accepted {
 		t.Fatal("empty suite accepted")
 	}
+	if !slices.Contains(result.Missing, "observation:dingo_native") {
+		t.Fatal("missing Dingo native observation waived")
+	}
 	for _, name := range suiteObservableNames {
 		if !slices.Contains(result.Missing, "observable:"+name) {
 			t.Fatalf("missing namespace %s waived", name)
@@ -233,6 +236,68 @@ func TestSuiteAcceptanceWithoutEvidenceRetainsEveryRequiredGap(t *testing.T) {
 		if !slices.Contains(result.Missing, "catalogue:"+name) {
 			t.Fatalf("catalogue %s waived", name)
 		}
+	}
+}
+
+func TestSuiteReferenceNamespacesDoNotReplaceDingoNativeObservation(
+	t *testing.T,
+) {
+	t.Parallel()
+	result := &SuiteAcceptance{
+		ObservableTrials:   map[string][]string{},
+		FamilyTrials:       map[int][]string{},
+		DistributionTrials: map[string][]string{},
+		CatalogueTrials:    map[string][]string{},
+	}
+	for _, name := range suiteObservableNames {
+		result.ObservableTrials[name] = []string{"reference-journal"}
+	}
+	suiteCoverageGaps(result)
+	if !slices.Contains(result.Missing, "observation:dingo_native") {
+		t.Fatal("reference namespace coverage replaced Dingo native observation")
+	}
+	for _, name := range suiteObservableNames {
+		if slices.Contains(result.Missing, "observable:"+name) {
+			t.Fatalf("reference namespace %s lost", name)
+		}
+	}
+
+	result.Missing = nil
+	result.DingoNativeTrials = []string{"dingo-journal"}
+	suiteCoverageGaps(result)
+	if slices.Contains(result.Missing, "observation:dingo_native") {
+		t.Fatal("eligible Dingo native observation was not credited")
+	}
+}
+
+func TestSuiteDingoNativeCoverageRequiresHomogeneousEligibleRecording(
+	t *testing.T,
+) {
+	t.Parallel()
+	declared := map[string]bool{
+		"dingo":     true,
+		"reference": false,
+	}
+	recorded := []NodeResources{
+		{Name: "dingo", Eligible: true, Implementation: "dingo"},
+		{Name: "reference", Eligible: true, Implementation: "reference"},
+	}
+	if suiteDingoNativePopulation(recorded, declared) {
+		t.Fatal("mixed eligible population contributed Dingo native coverage")
+	}
+
+	declared["reference"] = true
+	if suiteDingoNativePopulation(recorded, declared) {
+		t.Fatal("recorded reference implementation contributed native coverage")
+	}
+	recorded[1].Implementation = "dingo"
+	if !suiteDingoNativePopulation(recorded, declared) {
+		t.Fatal("homogeneous eligible Dingo population lost native coverage")
+	}
+
+	declared["reference"] = false
+	if suiteDingoNativePopulation(recorded, declared) {
+		t.Fatal("partially captured Dingo population contributed native coverage")
 	}
 }
 
@@ -399,6 +464,7 @@ func TestSuiteCoverageRejectsEachRemovedScalarOutput(t *testing.T) {
 	complete := func() *SuiteAcceptance {
 		r := &SuiteAcceptance{
 			ObservableTrials:   map[string][]string{},
+			DingoNativeTrials:  []string{"dingo-source"},
 			FamilyTrials:       map[int][]string{},
 			CatalogueTrials:    map[string][]string{},
 			DistributionTrials: map[string][]string{},
