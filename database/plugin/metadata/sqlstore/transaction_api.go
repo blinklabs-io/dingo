@@ -82,7 +82,7 @@ func (s *Store) applyTransactionAssetMintBurn(
 			assetMintBurnShape,
 			asset.TxHash,
 			asset.PolicyId,
-			asset.Name,
+			nonNilName(asset.Name),
 			asset.Fingerprint,
 			asset.Slot,
 			asset.Quantity,

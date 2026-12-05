@@ -132,6 +132,7 @@ const (
 	poolExpiringStakeSchemaRelease                      = "pool-expiring-stake"
 	mintedAssetSummarySchemaRelease                     = "minted-asset-summary"
 	addressTransactionReferenceOnlySchemaRelease        = "address-transaction-reference-only"
+	assetMintBurnEmptyNameSchemaRelease                 = "asset-mint-burn-empty-name"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -719,6 +720,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = addressTransactionReferenceOnlyBackfill
 			migration.BatchSize = addressTransactionReferenceOnlyBatchSize
+		}
+		if version.Name == assetMintBurnEmptyNameSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetMintBurnEmptyNameBackfill
+			migration.BatchSize = assetMintBurnEmptyNameBatchSize
 		}
 		ret = append(ret, migration)
 	}

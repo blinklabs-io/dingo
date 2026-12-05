@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -1107,6 +1109,46 @@ func TestRowBatchFlushAssetMintBurnKeepsUniqueEvents(t *testing.T) {
 		`SELECT quantity FROM asset_mint_burn WHERE name = ?`, []byte("second"),
 	).Scan(&quantity))
 	require.Equal(t, "-2", quantity)
+}
+
+// An asset with an empty name, such as Preview's CIP-25 v2 policy
+// 1b6ed7ba…, must be stored under a zero-length name: a NULL name escapes the
+// unique key on replay and matches no asset read, which then reports no
+// initial mint transaction and no on-chain metadata.
+func TestBatchedMintOfEmptyAssetNameIsReadable(t *testing.T) {
+	t.Parallel()
+	store := newAPIModeSQLiteStore(t, nil)
+	txn := store.Transaction(context.Background())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
+	defer acc.Reset()
+
+	policy := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x1b}, 28))
+	txID := bytes.Repeat([]byte{0x61}, 32)
+	mint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+			policy: {cbor.NewByteString(nil): big.NewInt(1)},
+		},
+	)
+	for range 2 {
+		tx := mockledger.NewTransactionBuilder()
+		tx.WithId(txID)
+		tx.WithMint(&mint)
+		tx.WithValid(true)
+		require.NoError(t, store.SetTransactionBatchedHistorical(
+			tx, ocommon.Point{Slot: 500, Hash: txID}, 0, nil, true, true,
+			acc, txn, 0,
+		))
+	}
+	require.NoError(t, store.FlushBatch(acc, txn))
+
+	for _, name := range [][]byte{nil, {}} {
+		initial, count, err := store.GetAssetMintBurnInfo(policy, name, txn)
+		require.NoError(t, err)
+		require.Equal(t, txID, initial)
+		require.Equal(t, 1, count)
+	}
 }
 
 type recordingQueryer struct {

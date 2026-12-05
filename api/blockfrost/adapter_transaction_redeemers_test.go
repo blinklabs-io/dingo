@@ -161,3 +161,99 @@ SELECT ?, id, 1700, 476468, 0, ? FROM "transaction" WHERE hash = ?`,
 	require.Equal(t, want, got[0].DatumHash,
 		"datum_hash is the redeemer data hash, not the spent output's")
 }
+
+// Blockfrost lists a transaction's redeemers by index, ties in db-sync's
+// insertion order (tag), and reports no script for a vote or propose
+// redeemer because db-sync stores none for them, even when the proposal
+// names a guardrail script.
+func TestNodeAdapterTransactionRedeemersOrderAndGovernanceScriptHash(
+	t *testing.T,
+) {
+	t.Parallel()
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
+	policies := [][]byte{
+		bytes.Repeat([]byte{0xc1}, lcommon.AddressHashSize),
+		bytes.Repeat([]byte{0xc3}, lcommon.AddressHashSize),
+	}
+	assets := map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{}
+	for _, policy := range policies {
+		assets[lcommon.NewBlake2b224(policy)] = map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+			cbor.NewByteString([]byte("R")): big.NewInt(1),
+		}
+	}
+	mint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](assets)
+	tx := depositTestConwayTx(1, nil).(*conway.ConwayTransaction)
+	tx.Body.TxMint = &mint
+	tx.Body.TxVotingProcedures = lcommon.VotingProcedures{
+		&lcommon.Voter{
+			Type: lcommon.VoterTypeDRepScriptHash,
+			Hash: [28]byte(bytes.Repeat([]byte{0xc5}, lcommon.AddressHashSize)),
+		}: {
+			&lcommon.GovActionId{TransactionId: [32]byte{0x09}}: {Vote: 1},
+		},
+	}
+	rewardAccount, err := lcommon.NewAddressFromBytes(
+		append([]byte{0xe1}, bytes.Repeat([]byte{0xc7}, lcommon.AddressHashSize)...),
+	)
+	require.NoError(t, err)
+	tx.Body.TxProposalProcedures = []conway.ConwayProposalProcedure{{
+		PPDeposit:       1,
+		PPRewardAccount: rewardAccount,
+		PPGovAction: conway.ConwayGovAction{
+			Type: uint(lcommon.GovActionTypeTreasuryWithdrawal),
+			Action: &lcommon.TreasuryWithdrawalGovAction{
+				Type:        uint(lcommon.GovActionTypeTreasuryWithdrawal),
+				Withdrawals: map[*lcommon.Address]uint64{&rewardAccount: 1},
+				PolicyHash:  bytes.Repeat([]byte{0xc9}, lcommon.AddressHashSize),
+			},
+		},
+	}}
+	block, err := mockfixtures.NewBlockBuilder(
+		gledger.GetEraById(uint8(conway.EraIdConway)),
+	).
+		WithBlockNumber(1).
+		WithSlot(100).
+		WithTransactions(tx).
+		Build()
+	require.NoError(t, err)
+	hash := indexDepositTestBlock(t, adapter, db, raw, block, conway.EraIdConway)
+	pparams := mockledger.NewMockConwayProtocolParams()
+	ppCbor, err := cbor.Encode(&pparams)
+	require.NoError(t, err)
+	require.NoError(t, db.SetPParams(
+		ppCbor, block.SlotNumber(), 1, conway.EraIdConway, nil,
+	))
+	for _, key := range []lcommon.RedeemerKey{
+		{Tag: lcommon.RedeemerTagMint, Index: 1},
+		{Tag: lcommon.RedeemerTagProposing, Index: 0},
+		{Tag: lcommon.RedeemerTagVoting, Index: 0},
+		{Tag: lcommon.RedeemerTagMint, Index: 0},
+	} {
+		_, err = raw.Exec(`
+INSERT INTO redeemer (
+    data, transaction_id, ex_units_memory, ex_units_cpu, "index", tag
+)
+SELECT ?, id, 1700, 476468, ?, ? FROM "transaction" WHERE hash = ?`,
+			[]byte{0x18, 0x2a}, key.Index, uint8(key.Tag), hash,
+		)
+		require.NoError(t, err)
+	}
+
+	got, err := adapter.TransactionRedeemers(context.Background(), hash)
+	require.NoError(t, err)
+	type row struct {
+		purpose    string
+		index      int
+		scriptHash string
+	}
+	rows := make([]row, 0, len(got))
+	for _, r := range got {
+		rows = append(rows, row{r.Purpose, r.TxIndex, r.ScriptHash})
+	}
+	require.Equal(t, []row{
+		{"mint", 0, hex.EncodeToString(policies[0])},
+		{"vote", 0, ""},
+		{"propose", 0, ""},
+		{"mint", 1, hex.EncodeToString(policies[1])},
+	}, rows)
+}
