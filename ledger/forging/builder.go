@@ -735,9 +735,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// a stable snapshot inside the slot, so the block is built from
 		// the current tip with no transactions rather than not at all.
 	case blockCtx != nil:
-		// Alternative blocks use the rival's predecessor while transaction
-		// validation sees the rival's applied state. Until validators can
-		// read the predecessor state, keep the alternative transaction-free.
+		// Application can move from the shared parent to the rival during
+		// construction. Keep siblings transaction-free until selection
+		// can stay pinned to the shared parent across that transition.
 	case leiosCert != nil:
 		// A prototype CertRB carries the Leios certificate and no Dijkstra
 		// transactions; node-to-client later inlines the certified EB txs.
@@ -1672,6 +1672,13 @@ func (b *DefaultBlockBuilder) checkAppliedTipRelation(
 			parentDepth != 1 {
 			return errors.New(
 				"alternative forge parent is not the direct chain-tip predecessor",
+			)
+		}
+		if !pointsEqual(appliedTip.Point, parentPoint) &&
+			!tipsEqual(appliedTip, currentTip) {
+			return fmt.Errorf(
+				"%w: ledger tip is neither the alternative's parent nor its rival",
+				errParentChangedDuringBuild,
 			)
 		}
 		return nil

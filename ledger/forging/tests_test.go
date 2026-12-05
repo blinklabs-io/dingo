@@ -498,6 +498,109 @@ func newAlternativeTestForger(
 	return forger
 }
 
+func TestForgeContestsAnUnappliedRivalOnTheAppliedParent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		change    func(*forgerTestSlotClock, *forgerTestChainContext, *fenceTestStore)
+		wantBuild bool
+		wantSkip  float64
+	}{
+		{name: "shared parent is applied", wantBuild: true},
+		{
+			name: "the selected block changed at the same slot",
+			change: func(_ *forgerTestSlotClock, c *forgerTestChainContext, _ *fenceTestStore) {
+				c.tip.Point.Hash = testHash32(0xa1)
+			},
+			wantSkip: 1,
+		},
+		{
+			name: "the ledger has not applied the shared parent",
+			change: func(c *forgerTestSlotClock, _ *forgerTestChainContext, _ *fenceTestStore) {
+				c.chainTipSlot--
+				c.chainTipBlockNumber--
+				c.chainTipHash = testHash32(0xa2)
+			},
+			wantSkip: 1,
+		},
+		{
+			name: "a restart retains the fence",
+			change: func(_ *forgerTestSlotClock, c *forgerTestChainContext, f *fenceTestStore) {
+				f.slot = c.tip.Point.Slot
+				f.present = true
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const slot = uint64(10)
+			chainContext := newAltTestChainContext(slot)
+			clock := forgerTestSlotClock{
+				currentSlot:           slot,
+				chainTipSlot:          chainContext.parent.Slot,
+				chainTipHash:          chainContext.parent.Hash,
+				chainTipBlockNumber:   chainContext.tip.BlockNumber - 1,
+				primaryTipSlot:        slot,
+				primaryTipHash:        chainContext.tip.Point.Hash,
+				primaryTipBlockNumber: chainContext.tip.BlockNumber,
+				slotsPerKESPeriod:     100,
+			}
+			fence := &fenceTestStore{}
+			if tc.change != nil {
+				tc.change(&clock, chainContext, fence)
+			}
+			builder := &forgerTestBuilder{
+				block: newForgerTestBlock(slot, altTestRivalBlockNumber),
+				cbor:  []byte{0x01},
+			}
+			broadcaster := &forgerTestBroadcaster{}
+			adopter := &forgerTestSiblingAdopter{adopted: true}
+			forger := newAlternativeTestForger(
+				t, clock, forgerTestLeader{}, builder, broadcaster,
+				fence, chainContext, adopter,
+			)
+
+			require.NoError(t, forger.checkAndForgeProduction(t.Context()))
+
+			require.Zero(
+				t,
+				broadcaster.calls,
+				"no live-tip publication during a slot battle",
+			)
+			require.Zero(t, builder.calls)
+			require.Zero(t, builder.leiosCalls)
+			require.Equal(
+				t,
+				tc.wantSkip,
+				testutil.ToFloat64(
+					forger.metrics.forgeStaleTipSkipUnappliedRival,
+				),
+			)
+			if !tc.wantBuild {
+				require.Zero(t, builder.contextCalls)
+				require.Zero(t, adopter.calls)
+				require.Empty(t, fence.stored)
+				return
+			}
+			require.Equal(
+				t,
+				1,
+				builder.contextCalls,
+				"the unapplied rival may be contested on the applied shared parent",
+			)
+			require.Equal(t, chainContext.parent, builder.blockCtx.Parent)
+			require.Equal(t, chainContext.tip, builder.blockCtx.Rival)
+			require.Equal(
+				t,
+				chainContext.tip.BlockNumber,
+				builder.blockCtx.BlockNumber,
+			)
+			require.True(t, builder.leiosData.empty())
+			require.Equal(t, 1, adopter.calls)
+			require.Equal(t, []uint64{slot}, fence.stored)
+		})
+	}
+}
+
 // TestEqualSlotAlternativeLosingChainSelectionIsNotPublished pins the losing
 // half of a slot battle. Chain selection kept the block already at the tip, so
 // our block was never adopted and must not be diffused, must not clear its

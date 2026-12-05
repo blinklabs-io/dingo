@@ -78,6 +78,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (ls *LedgerState) rollbackChainAndStateDeferred(ctx context.Context,
+	point ocommon.Point,
+	pubs *pendingPublishes,
+) error {
+	return ls.rollbackChainAndStateDeferredIf(ctx, point, pubs, nil)
+}
+
 // TestCloseStopsForgingScheduler verifies that Close stops ls.Scheduler,
 // not just ls.slotClock/ls.dbWorkerPool. initForge registers the
 // dev-mode block-forging task (ls.forgeBlock) on this scheduler as a

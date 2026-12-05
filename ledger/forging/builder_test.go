@@ -84,6 +84,8 @@ func newBlockContextTestBuilder(
 type alternativeRelationChainTip struct {
 	tip         ochainsync.Tip
 	predecessor ocommon.Point
+	// grandparent, when set, is the predecessor's own parent.
+	grandparent *ocommon.Point
 }
 
 func (m *alternativeRelationChainTip) Tip() ochainsync.Tip {
@@ -98,6 +100,8 @@ func (m *alternativeRelationChainTip) TipRelation(
 		return m.tip, 0, true, nil
 	case pointsEqual(point, m.predecessor):
 		return m.tip, 1, true, nil
+	case m.grandparent != nil && pointsEqual(point, *m.grandparent):
+		return m.tip, 2, true, nil
 	default:
 		return m.tip, 0, false, nil
 	}
@@ -149,11 +153,72 @@ func TestBuildBlockOnContextForgesAnAlternativeToTheTip(t *testing.T) {
 		Point:       ocommon.Point{Slot: contestedSlot, Hash: rivalHash},
 		BlockNumber: rivalBlockNumbr,
 	}
-	builder := newBlockContextTestBuilder(t, rival)
 	parent := ocommon.Point{Slot: parentSlot, Hash: parentHash}
-	configureAlternativeTipRelation(builder, rival, parent)
+	for _, tc := range []struct {
+		name string
+		tip  ochainsync.Tip
+	}{
+		{
+			name: "the parent is applied",
+			tip: ochainsync.Tip{
+				Point: parent, BlockNumber: rivalBlockNumbr - 1,
+			},
+		},
+		{"the rival is applied", rival},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := newBlockContextTestBuilder(t, rival)
+			configureAlternativeTipRelation(builder, rival, parent)
+			builder.txValidator.(*alternativeAppliedTipValidator).tip = tc.tip
 
-	block, blockCbor, err := builder.BuildBlockOnContext(context.Background(),
+			block, blockCbor, err := builder.BuildBlockOnContext(
+				t.Context(),
+				contestedSlot,
+				0,
+				LeiosBlockData{},
+				BlockContext{
+					Parent:      parent,
+					BlockNumber: rivalBlockNumbr,
+					Rival:       rival,
+				},
+			)
+			require.NoError(t, err)
+			require.NotNil(t, block)
+			assert.NotEmpty(t, blockCbor)
+
+			assert.Equal(t, contestedSlot, block.SlotNumber())
+			assert.Equal(t, rivalBlockNumbr, block.BlockNumber())
+			assert.Equal(t, parentHash, block.PrevHash().Bytes())
+			assert.NotEqual(t, rivalHash, block.PrevHash().Bytes())
+			assert.Empty(t, block.Transactions())
+		})
+	}
+}
+
+// The applied ledger tip must be the alternative's parent or its rival: a
+// tip further back means the parent is not applied, so signing on it would
+// forge on state the ledger has not reached.
+func TestBuildBlockOnContextRejectsAnAppliedTipBehindTheParent(t *testing.T) {
+	const (
+		contestedSlot   = uint64(1000)
+		rivalBlockNumbr = uint64(100)
+	)
+	rival := ochainsync.Tip{
+		Point:       ocommon.Point{Slot: contestedSlot, Hash: testHash32(0xAA)},
+		BlockNumber: rivalBlockNumbr,
+	}
+	parent := ocommon.Point{Slot: 999, Hash: testHash32(0xBB)}
+	builder := newBlockContextTestBuilder(t, rival)
+	configureAlternativeTipRelation(builder, rival, parent)
+	grandparent := ocommon.Point{Slot: 998, Hash: testHash32(0xCC)}
+	builder.chainTip.(*alternativeRelationChainTip).grandparent = &grandparent
+	builder.txValidator.(*alternativeAppliedTipValidator).tip = ochainsync.Tip{
+		Point:       grandparent,
+		BlockNumber: rivalBlockNumbr - 2,
+	}
+
+	block, blockCbor, err := builder.BuildBlockOnContext(
+		t.Context(),
 		contestedSlot,
 		0,
 		LeiosBlockData{},
@@ -163,26 +228,9 @@ func TestBuildBlockOnContextForgesAnAlternativeToTheTip(t *testing.T) {
 			Rival:       rival,
 		},
 	)
-	require.NoError(t, err)
-	require.NotNil(t, block)
-	assert.NotEmpty(t, blockCbor)
-
-	assert.Equal(t, contestedSlot, block.SlotNumber())
-	// Same block number as the rival, not the rival's plus one: the
-	// alternative competes with it, it does not extend it.
-	assert.Equal(t, rivalBlockNumbr, block.BlockNumber())
-	assert.Equal(
-		t,
-		parentHash,
-		block.PrevHash().Bytes(),
-		"alternative must name the rival's predecessor as parent",
-	)
-	assert.NotEqual(
-		t,
-		rivalHash,
-		block.PrevHash().Bytes(),
-		"alternative must not name the rival itself as parent",
-	)
+	require.ErrorIs(t, err, errParentChangedDuringBuild)
+	assert.Nil(t, block)
+	assert.Nil(t, blockCbor)
 }
 
 func TestBuildBlockOnContextRejectsNonPredecessorParent(t *testing.T) {
