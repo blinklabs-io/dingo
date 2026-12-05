@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net"
 	"reflect"
 	"slices"
 	"sync"
@@ -1038,8 +1039,15 @@ func (lv *LedgerView) PoolPendingParameters(
 		return nil, nil
 	}
 	latest, _, _, ok := latestPoolRegistration(pool)
+	// Registrations the set serves carry no row ID, and sameRegistrationRow
+	// then compares content without the relays: a pool registered and
+	// re-registered with other relays in one block has two rows it cannot
+	// tell apart. The relays are compared too, so a pending relay change is
+	// reported; rows equal in every compared parameter give the witness
+	// rule the same verdict whichever one it reads.
 	if !ok ||
-		sameRegistrationRow(latest, &effective[0]) ||
+		(sameRegistrationRow(latest, &effective[0]) &&
+			samePoolRelays(latest.Relays, effective[0].Relays)) ||
 		latest.AddedSlot < lv.epochStartSlot {
 		return nil, nil
 	}
@@ -1052,6 +1060,26 @@ func (lv *LedgerView) PoolPendingParameters(
 		)
 	}
 	return pending, nil
+}
+
+// samePoolRelays reports whether a and b list the same relays in the same
+// order, as the ledger's relay sequence compares them.
+func samePoolRelays(a, b []models.PoolRegistrationRelay) bool {
+	return slices.EqualFunc(a, b, func(x, y models.PoolRegistrationRelay) bool {
+		return ((x.Type == nil && y.Type == nil) ||
+			(x.Type != nil && y.Type != nil && *x.Type == *y.Type)) &&
+			x.Port == y.Port &&
+			x.Hostname == y.Hostname &&
+			sameRelayIP(x.Ipv4, y.Ipv4) &&
+			sameRelayIP(x.Ipv6, y.Ipv6)
+	})
+}
+
+func sameRelayIP(a, b *net.IP) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }
 
 // latestPoolRegistration selects the pool's most recent registration row,

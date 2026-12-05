@@ -126,13 +126,13 @@ func applyPoolRegistrationTx(
 	fxApplyTx(t, db, tx, point, 0, map[int]uint64{0: 500_000_000})
 }
 
-// poolRegistrationTx is a Dijkstra transaction carrying cert, in a block at
-// slot.
+// poolRegistrationTx is a Dijkstra transaction carrying certs, in order, in a
+// block at slot.
 func poolRegistrationTx(
 	t *testing.T,
 	slot uint64,
 	txIDSeed byte,
-	cert *lcommon.PoolRegistrationCertificate,
+	certs ...*lcommon.PoolRegistrationCertificate,
 ) (lcommon.Transaction, ocommon.Point) {
 	t.Helper()
 	input, err := mockledger.NewSimpleTransactionInput(
@@ -151,7 +151,9 @@ func poolRegistrationTx(
 	txBuilder.WithValid(true)
 	txBuilder.WithInputs(input)
 	txBuilder.WithOutputs(output)
-	txBuilder.WithCertificates(cert)
+	for _, cert := range certs {
+		txBuilder.WithCertificates(cert)
+	}
 	tx, err := txBuilder.Build()
 	require.NoError(t, err)
 	point := ocommon.Point{
@@ -334,4 +336,44 @@ func TestDijkstraBlsOnlyPoolReregistrationInStagedBlock(t *testing.T) {
 	assert.Equal(t, uint64(2_000_000_000), pending.Pledge)
 	var missing lcommon.MissingRequiredVKeyWitnessForSignerError
 	require.ErrorAs(t, validateErr, &missing)
+}
+
+// TestDijkstraPoolPendingParametersSameSlotRelayChange registers a pool and,
+// later in the same transaction, re-registers it with another relay port. The
+// two stored registrations share a slot and carry no row ID, so they differ
+// only in their relays. The re-registration is the pending parameters, as the
+// POOL rule's psFutureStakePoolParams insert makes it, and a BLS-only
+// certificate restoring the first relay differs from it, so the owner must
+// witness it.
+func TestDijkstraPoolPendingParametersSameSlotRelayChange(t *testing.T) {
+	t.Parallel()
+	lv, db := newPoolPendingTestView(t)
+	registered := blsOnlyPoolRegistration(t, 1_000_000_000)
+	moved := blsOnlyPoolRegistration(t, 1_000_000_000)
+	movedPort := uint32(3011)
+	moved.Relays[0].Port = &movedPort
+	regTx, point := poolRegistrationTx(t, 50, 0x01, registered, moved)
+	fxApplyTx(t, db, regTx, point, 0, map[int]uint64{0: 500_000_000})
+	lv.epochStartSlot = 30
+
+	current, _, err := lv.PoolCurrentState(registered.Operator)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	require.Len(t, current.Relays, 1)
+	require.NotNil(t, current.Relays[0].Port)
+	assert.Equal(t, uint32(3010), *current.Relays[0].Port)
+
+	pending := poolPendingParameters(t, lv, registered.Operator)
+	require.NotNil(t, pending, "the same-slot re-registration is pending")
+	require.Len(t, pending.Relays, 1)
+	require.NotNil(t, pending.Relays[0].Port)
+	assert.Equal(t, movedPort, *pending.Relays[0].Port)
+
+	tx := decodeBlsOnlyPoolReregistrationTx(t)
+	err = gdijkstra.UtxoValidateRequiredVKeyWitnesses(
+		tx, blsOnlyPoolReregistrationSlot, lv, nil,
+	)
+	var missing lcommon.MissingRequiredVKeyWitnessForSignerError
+	require.ErrorAs(t, err, &missing)
+	assert.Equal(t, registered.PoolOwners[0], lcommon.AddrKeyHash(missing.Signer))
 }
