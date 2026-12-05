@@ -1544,7 +1544,8 @@ func (m *Mempool) processChainEvents(
 			return m.rebuildAfterChainUpdate(ctx)
 		},
 		func(err error) {
-			if errors.Is(err, errValidationSnapshotChanged) {
+			if errors.Is(err, errValidationSnapshotChanged) ||
+				errors.Is(err, ErrPendingStateMoved) {
 				m.logger.Debug(
 					"mempool overlay rebuild deferred after ledger update",
 					"component", "mempool",
@@ -1826,6 +1827,12 @@ func runChainUpdateWorker(
 			retryTimer = nil
 			retryTimerChan = nil
 		case <-settledChan:
+			// A queued chain update rebuilds once the queue drains, so
+			// a retry now would only repeat that work.
+			if len(chainUpdateChan) > 0 {
+				settledChan = nil
+				continue
+			}
 		case <-done:
 			return
 		case <-ctx.Done():
@@ -1844,8 +1851,10 @@ func runChainUpdateWorker(
 			// update is not a fault: it is retried when the ledger settles,
 			// so the update's verdicts (an expired validity interval, say)
 			// are not held back by the failure cooldown, during which every
-			// later chain update would also be skipped. Each retry needs a
-			// further publication, so a busy ledger cannot make it spin.
+			// later chain update would also be skipped. Each retry waits for
+			// a further publication and gives way to queued chain updates,
+			// so retries run no more often than the ledger publishes and no
+			// more often than chain updates would rebuild.
 			if settle != nil &&
 				(errors.Is(err, errValidationSnapshotChanged) ||
 					errors.Is(err, ErrPendingStateMoved)) {

@@ -36,15 +36,17 @@
 //
 // # Revalidation
 //
-// Every chain update revalidates the whole pool against one ledger snapshot,
-// dropping transactions that are confirmed, spend consumed inputs, or have
-// left their validity interval. The chain announces a block before the ledger
-// applies it, so that revalidation can overlap the application and find its
-// snapshot superseded. It is then retried as soon as the ledger publishes the
-// new state, through TxValidationSettledProvider, rather than after the
-// failure cooldown, so a transaction an update invalidates leaves the pool
-// (with a remove event) before the next block. Other revalidation failures
-// wait out the cooldown, during which chain updates do not rebuild.
+// Chain updates revalidate the whole pool against one ledger snapshot, a
+// burst of queued updates sharing one rebuild, and drop transactions that are
+// confirmed, spend consumed inputs, or have left their validity interval. The
+// chain announces a block before the ledger applies it, so that revalidation
+// can overlap the application and find its snapshot superseded. It is then
+// retried as soon as the ledger publishes the new state, through
+// TxValidationSettledProvider, unless further updates are queued to rebuild,
+// rather than after the failure cooldown, so a transaction an update
+// invalidates leaves the pool (with a remove event) before the next block.
+// Other revalidation failures wait out the cooldown, during which chain updates
+// do not rebuild.
 //
 // # Eviction and watermarks
 //

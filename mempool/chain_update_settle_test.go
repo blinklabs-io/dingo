@@ -175,3 +175,101 @@ func TestChainUpdateWorkerSettleRetryOnlyForSupersededRebuild(t *testing.T) {
 	testutil.RequireNoReceive(t, attempts, 100*time.Millisecond,
 		"a failed rebuild is not retried on ledger publication")
 }
+
+// Either way the ledger can supersede a rebuild retries it when the ledger
+// settles.
+func TestChainUpdateWorkerRetriesSupersededRebuildOnSettle(t *testing.T) {
+	t.Parallel()
+	for name, superseded := range map[string]error{
+		"snapshot changed":    errValidationSnapshotChanged,
+		"pending state moved": ErrPendingStateMoved,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			updates := make(chan event.Event, 1)
+			attempts := make(chan struct{}, 4)
+			settled := make(chan struct{})
+			var calls atomic.Int64
+			workerDone := make(chan struct{})
+			go func() {
+				defer close(workerDone)
+				runChainUpdateWorker(
+					ctx,
+					nil,
+					updates,
+					time.Hour,
+					func() <-chan struct{} { return settled },
+					nil,
+					func() error {
+						attempts <- struct{}{}
+						if calls.Add(1) == 1 {
+							return superseded
+						}
+						return nil
+					},
+					func(error) {},
+				)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-workerDone
+			})
+			updates <- event.Event{}
+			testutil.RequireReceive(t, attempts, 2*time.Second,
+				"first rebuild")
+			close(settled)
+			testutil.RequireReceive(t, attempts, 2*time.Second,
+				"superseded rebuild retried on ledger publication")
+		})
+	}
+}
+
+// A settle retry gives way to queued chain updates, as a chain update does:
+// the last of them rebuilds, so the retry would only repeat its work.
+func TestChainUpdateWorkerSettleRetryYieldsToQueuedUpdates(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	updates := make(chan event.Event, 2)
+	attempts := make(chan struct{}, 8)
+	settled := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int64
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		runChainUpdateWorker(
+			ctx,
+			nil,
+			updates,
+			time.Hour,
+			func() <-chan struct{} { return settled },
+			nil,
+			func() error {
+				attempts <- struct{}{}
+				if calls.Add(1) == 1 {
+					<-release
+					return errValidationSnapshotChanged
+				}
+				return nil
+			},
+			func(error) {},
+		)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-workerDone
+	})
+	updates <- event.Event{}
+	testutil.RequireReceive(t, attempts, 2*time.Second, "first rebuild")
+	// While the first rebuild runs, the ledger publishes and two more
+	// updates queue behind it.
+	updates <- event.Event{}
+	updates <- event.Event{}
+	close(settled)
+	close(release)
+	testutil.RequireReceive(t, attempts, 2*time.Second,
+		"the last queued update rebuilds")
+	testutil.RequireNoReceive(t, attempts, 200*time.Millisecond,
+		"no extra rebuild from the settle retry")
+}
