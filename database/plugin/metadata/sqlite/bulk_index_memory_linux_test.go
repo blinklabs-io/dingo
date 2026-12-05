@@ -18,12 +18,18 @@ package sqlite
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
@@ -36,7 +42,21 @@ const (
 	bulkIndexTestDir   = "DINGO_TEST_SQLITE_BULK_INDEX_DIR"
 	bulkIndexTestPhase = "DINGO_TEST_SQLITE_BULK_INDEX_PHASE"
 	bulkIndexRows      = 400_000
+	bulkIndexRSSBudget = int64(192 * 1024)
+	bulkIndexRSSPoll   = time.Millisecond
 )
+
+type processRSSSample struct {
+	peak int64
+	err  error
+}
+
+type processRSSSampler struct {
+	stop   chan struct{}
+	done   chan processRSSSample
+	once   sync.Once
+	result processRSSSample
+}
 
 // Each bulk operation gets a fresh process so RSS includes SQLite's mapped and
 // native pages and excludes fixture creation and the other operation's peak.
@@ -60,6 +80,119 @@ func TestSQLiteBulkIndexMemoryBudget(t *testing.T) {
 		require.NoError(t, err, "%s: %s", phase, output)
 		t.Logf("%s", output)
 	}
+}
+
+func TestSQLiteBulkIndexRSSMeasurementIgnoresPriorHighWater(t *testing.T) {
+	mapping, err := unix.Mmap(
+		-1,
+		0,
+		int(bulkIndexRSSBudget+1024)*1024,
+		unix.PROT_READ|unix.PROT_WRITE,
+		unix.MAP_PRIVATE|unix.MAP_ANON,
+	)
+	require.NoError(t, err)
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			require.NoError(t, unix.Munmap(mapping))
+		}
+	})
+	highSampler := startProcessRSSSampler(bulkIndexRSSPoll)
+	t.Cleanup(func() {
+		_, stopErr := highSampler.Stop()
+		require.NoError(t, stopErr)
+	})
+	pageSize := os.Getpagesize()
+	for offset := 0; offset < len(mapping); offset += pageSize {
+		mapping[offset] = 1
+	}
+	mapping[len(mapping)-1] = 1
+	time.Sleep(5 * bulkIndexRSSPoll)
+	require.NoError(t, unix.Munmap(mapping))
+	released = true
+	highPeakRSSKiB, err := highSampler.Stop()
+	require.NoError(t, err)
+	require.Greater(t, highPeakRSSKiB, bulkIndexRSSBudget)
+
+	var usage unix.Rusage
+	require.NoError(t, unix.Getrusage(unix.RUSAGE_SELF, &usage))
+	require.Greater(t, int64(usage.Maxrss), bulkIndexRSSBudget)
+
+	sampler := startProcessRSSSampler(bulkIndexRSSPoll)
+	time.Sleep(5 * bulkIndexRSSPoll)
+	peakRSSKiB, err := sampler.Stop()
+	require.NoError(t, err)
+	require.Less(
+		t,
+		peakRSSKiB,
+		bulkIndexRSSBudget,
+		"current RSS measurement retained an earlier high-water value",
+	)
+}
+
+func startProcessRSSSampler(interval time.Duration) *processRSSSampler {
+	sampler := &processRSSSampler{
+		stop: make(chan struct{}),
+		done: make(chan processRSSSample, 1),
+	}
+	initial, err := currentProcessRSSKiB()
+	go func() {
+		result := processRSSSample{peak: initial, err: err}
+		if result.err != nil {
+			sampler.done <- result
+			return
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				current, sampleErr := currentProcessRSSKiB()
+				if sampleErr != nil {
+					result.err = sampleErr
+					sampler.done <- result
+					return
+				}
+				result.peak = max(result.peak, current)
+			case <-sampler.stop:
+				current, sampleErr := currentProcessRSSKiB()
+				if sampleErr != nil {
+					result.err = sampleErr
+				} else {
+					result.peak = max(result.peak, current)
+				}
+				sampler.done <- result
+				return
+			}
+		}
+	}()
+	return sampler
+}
+
+func (s *processRSSSampler) Stop() (int64, error) {
+	s.once.Do(func() {
+		close(s.stop)
+		s.result = <-s.done
+	})
+	return s.result.peak, s.result.err
+}
+
+func currentProcessRSSKiB() (int64, error) {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "VmRSS:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[0] != "VmRSS:" || fields[2] != "kB" {
+			return 0, fmt.Errorf("invalid VmRSS status line %q", line)
+		}
+		return strconv.ParseInt(fields[1], 10, 64)
+	}
+	return 0, errors.New("process status lacks VmRSS")
 }
 
 func seedSQLiteBulkIndexUpgrade(t *testing.T, path string) {
@@ -120,6 +253,14 @@ func seedSQLiteBulkIndexUpgrade(t *testing.T, path string) {
 
 func testSQLiteBulkIndexMemory(t *testing.T, dir, phase string) {
 	t.Helper()
+	// SQLite retains its sorter and mapped index footprint across repeated
+	// samples. Poll current RSS so an inherited lifetime high-water value does
+	// not become part of the operation's budget.
+	sampler := startProcessRSSSampler(bulkIndexRSSPoll)
+	defer func() {
+		_, stopErr := sampler.Stop()
+		require.NoError(t, stopErr)
+	}()
 	ctx := t.Context()
 	store, writeDB, _, err := openSQLStore(
 		Config{DataDir: dir},
@@ -132,17 +273,20 @@ func testSQLiteBulkIndexMemory(t *testing.T, dir, phase string) {
 	defer func() { require.NoError(t, store.Close()) }()
 	require.NoError(t, store.Start(ctx))
 
-	if phase == "rebuild" {
+	switch phase {
+	case "upgrade":
+	case "rebuild":
 		require.NoError(t, store.DropDeferredIndexesContext(ctx))
 		require.NoError(t, store.BuildDeferredIndexesContext(ctx))
+	default:
+		require.FailNow(t, "unknown SQLite bulk index memory phase", phase)
 	}
-	var usage unix.Rusage
-	require.NoError(t, unix.Getrusage(unix.RUSAGE_SELF, &usage))
-	peakRSSKiB := int64(usage.Maxrss)
-	t.Logf("%s peak RSS: %d KiB", phase, peakRSSKiB)
+	peakRSSKiB, err := sampler.Stop()
+	require.NoError(t, err)
+	t.Logf("%s sampled peak RSS: %d KiB", phase, peakRSSKiB)
 	require.Less(
-		t, peakRSSKiB, int64(192*1024),
-		"SQLite %s memory budget (KiB)", phase,
+		t, peakRSSKiB, bulkIndexRSSBudget,
+		"SQLite %s sampled memory budget (KiB)", phase,
 	)
 
 	var indexRows int
