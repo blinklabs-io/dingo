@@ -1948,6 +1948,7 @@ func parsePoolMetadata(
 	}
 	pool.MetadataUrl = url
 	pool.MetadataHash = hash
+	pool.MetadataPresent = true
 	return nil
 }
 

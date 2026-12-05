@@ -549,3 +549,78 @@ func TestDijkstraPoolParametersKeepEmptyMetadataURL(t *testing.T) {
 		})
 	}
 }
+
+// TestDijkstraPoolParametersKeepRelayPortZero pins that the current and
+// pending parameters keep a relay's port 0 apart from an absent port. The
+// ledger's port is uint .le 65535 inside port / nil, so 0 is a valid port
+// distinct from nil, and gouroboros compares the port pointers: an unchanged
+// re-registration needs no owner witness, and one that switches between 0 and
+// absent does.
+func TestDijkstraPoolParametersKeepRelayPortZero(t *testing.T) {
+	t.Parallel()
+	zero := uint32(0)
+	ports := map[string]*uint32{"zero": &zero, "absent": nil}
+	for name, port := range ports {
+		for _, pending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pending=%t", name, pending), func(t *testing.T) {
+				t.Parallel()
+				lv, db := newPoolPendingTestView(t)
+				cert := blsOnlyPoolRegistration(t, 1_000_000_000)
+				cert.Relays[0].Port = port
+				applyCurrentOrPending(t, db, pending, cert)
+				lv.epochStartSlot = 30
+
+				assert.False(t, lcommon.PoolOwnersWitnessRequired(
+					lv, blsOnlyPoolReregistrationSlot, cert,
+				), "an unchanged re-registration needs no owner witness")
+				switched := blsOnlyPoolRegistration(t, 1_000_000_000)
+				switched.Relays[0].Port = &zero
+				if port != nil {
+					switched.Relays[0].Port = nil
+				}
+				assert.True(t, lcommon.PoolOwnersWitnessRequired(
+					lv, blsOnlyPoolReregistrationSlot, switched,
+				), "switching between port 0 and no port needs the owner witness")
+			})
+		}
+	}
+}
+
+// TestDijkstraPoolParametersKeepEmptyMetadata pins that the current and
+// pending parameters keep metadata with an empty URL and an empty hash apart
+// from absent metadata. The ledger's pool_metadata is [url, bytes] with url
+// text .size (0 .. 128) and spsMetadata a StrictMaybe, so present-but-empty
+// metadata is distinct from none, and gouroboros compares their nil-ness.
+func TestDijkstraPoolParametersKeepEmptyMetadata(t *testing.T) {
+	t.Parallel()
+	metadata := map[string]*lcommon.PoolMetadata{
+		"empty":  {Url: "", Hash: lcommon.PoolMetadataHash{}},
+		"absent": nil,
+	}
+	for name, meta := range metadata {
+		for _, pending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pending=%t", name, pending), func(t *testing.T) {
+				t.Parallel()
+				lv, db := newPoolPendingTestView(t)
+				cert := blsOnlyPoolRegistration(t, 1_000_000_000)
+				cert.PoolMetadata = meta
+				applyCurrentOrPending(t, db, pending, cert)
+				lv.epochStartSlot = 30
+
+				assert.False(t, lcommon.PoolOwnersWitnessRequired(
+					lv, blsOnlyPoolReregistrationSlot, cert,
+				), "an unchanged re-registration needs no owner witness")
+				switched := blsOnlyPoolRegistration(t, 1_000_000_000)
+				switched.PoolMetadata = &lcommon.PoolMetadata{
+					Hash: lcommon.PoolMetadataHash{},
+				}
+				if meta != nil {
+					switched.PoolMetadata = nil
+				}
+				assert.True(t, lcommon.PoolOwnersWitnessRequired(
+					lv, blsOnlyPoolReregistrationSlot, switched,
+				), "switching between empty and no metadata needs the owner witness")
+			})
+		}
+	}
+}

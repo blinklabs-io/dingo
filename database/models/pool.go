@@ -113,9 +113,13 @@ type PoolRegistration struct {
 	RewardAccount              []byte
 	RewardAccountCredentialTag uint8
 	MetadataHash               []byte
-	LeiosKeyPublic             []byte
-	LeiosKeyPossessionProof    []byte
-	LeiosKeyRegistrationEpoch  *uint64
+	// MetadataPresent records whether the certificate carried pool metadata,
+	// which may have an empty URL and an empty hash. It is nil for rows
+	// written before the presence migration, where HasMetadata infers it.
+	MetadataPresent           *bool
+	LeiosKeyPublic            []byte
+	LeiosKeyPossessionProof   []byte
+	LeiosKeyRegistrationEpoch *uint64
 	// LeiosKeyRegistrationAgeUnknown marks imported pool parameters whose
 	// original registration slot is unavailable. AddedSlot is the import slot
 	// for those rows and must not restart the voting-key TTL.
@@ -148,8 +152,12 @@ type PoolRegistrationRelay struct {
 	Ipv6 *net.IP
 	// Type preserves the relay constructor. It is nil for legacy rows written
 	// before the relay-type migration, where callers infer it from the fields.
-	Type     *int
-	Hostname string
+	Type *int
+	// PortPresent records whether the relay carried a port, which may be 0.
+	// It is nil for rows written before the presence migration, where
+	// HasPort infers it.
+	PortPresent *bool
+	Hostname    string
 	// PoolKeyHash is the owning pool's key hash. It is filled by
 	// GetActivePoolRelays and is not stored on the relay row.
 	PoolKeyHash        []byte `gorm:"-"`
@@ -157,6 +165,24 @@ type PoolRegistrationRelay struct {
 	PoolRegistrationID uint
 	PoolID             uint
 	Port               uint
+}
+
+// HasMetadata reports whether the registration carried pool metadata. Rows
+// written before the presence migration count metadata with a URL or a hash.
+func (r *PoolRegistration) HasMetadata() bool {
+	if r.MetadataPresent != nil {
+		return *r.MetadataPresent
+	}
+	return r.MetadataUrl != "" || len(r.MetadataHash) > 0
+}
+
+// HasPort reports whether the relay carried a port. Rows written before the
+// presence migration count a non-zero port.
+func (r *PoolRegistrationRelay) HasPort() bool {
+	if r.PortPresent != nil {
+		return *r.PortPresent
+	}
+	return r.Port != 0
 }
 
 // PoolRetiringRow is one pending-retirement entry returned by

@@ -1095,6 +1095,7 @@ func samePoolRelays(a, b []models.PoolRegistrationRelay) bool {
 		return ((x.Type == nil && y.Type == nil) ||
 			(x.Type != nil && y.Type != nil && *x.Type == *y.Type)) &&
 			x.Port == y.Port &&
+			x.HasPort() == y.HasPort() &&
 			x.Hostname == y.Hostname &&
 			sameRelayIP(x.Ipv4, y.Ipv4) &&
 			sameRelayIP(x.Ipv6, y.Ipv6)
@@ -1207,7 +1208,9 @@ func poolRegistrationCertificate(
 		if relay.Type != nil {
 			r.Type = *relay.Type
 		}
-		if relay.Port != 0 {
+		// The ledger's port may be 0, so the stored presence flag, not the
+		// value, tells a port 0 from none.
+		if relay.HasPort() {
 			port := uint32(relay.Port) // #nosec G115
 			r.Port = &port
 		}
@@ -1220,7 +1223,7 @@ func poolRegistrationCertificate(
 		if nameRelay || relay.Hostname != "" {
 			if relay.Type == nil {
 				r.Type = lcommon.PoolRelayTypeSingleHostName
-				if relay.Port == 0 {
+				if !relay.HasPort() {
 					r.Type = lcommon.PoolRelayTypeMultiHostName
 				}
 			}
@@ -1233,10 +1236,9 @@ func poolRegistrationCertificate(
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
-	// The ledger allows an empty metadata URL, so a stored hash marks the
-	// metadata present too. Metadata with an empty URL and an empty hash
-	// still reads back as absent: the row keeps no presence flag.
-	if reg.MetadataUrl != "" || len(reg.MetadataHash) > 0 {
+	// The ledger allows metadata with an empty URL and an empty hash, so
+	// the stored presence flag, not the values, tells it from none.
+	if reg.HasMetadata() {
 		cert.PoolMetadata = &lcommon.PoolMetadata{
 			Url:  reg.MetadataUrl,
 			Hash: lcommon.PoolMetadataHash(reg.MetadataHash),

@@ -127,7 +127,9 @@ func PoolRegistrationFromCertificate(
 		Cost:                       types.Uint64(cert.Cost),
 		AddedSlot:                  slot,
 	}
-	if cert.PoolMetadata != nil {
+	metadataPresent := cert.PoolMetadata != nil
+	reg.MetadataPresent = &metadataPresent
+	if metadataPresent {
 		reg.MetadataUrl = cert.PoolMetadata.Url
 		reg.MetadataHash = cert.PoolMetadata.Hash[:]
 	}
@@ -142,8 +144,9 @@ func PoolRegistrationFromCertificate(
 	}
 	for _, relay := range cert.Relays {
 		relayType := relay.Type
-		r := PoolRegistrationRelay{Type: &relayType}
-		if relay.Port != nil {
+		portPresent := relay.Port != nil
+		r := PoolRegistrationRelay{Type: &relayType, PortPresent: &portPresent}
+		if portPresent {
 			r.Port = uint(*relay.Port)
 		}
 		if relay.Hostname != nil {
