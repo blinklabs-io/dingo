@@ -1572,3 +1572,47 @@ func TestNodeAdapterDRepRetiredKeepsRegistrationEpoch(t *testing.T) {
 	require.NotNil(t, info.LastActiveEpoch)
 	assert.Equal(t, retirement.EpochId, *info.LastActiveEpoch)
 }
+
+// A DRep made inactive without a deregistration certificate, as Mithril
+// catch-up reconciliation does, has no retirement epoch: its drep row's
+// added_slot is its last registration or update, not a retirement.
+func TestNodeAdapterDRepDeactivatedWithoutCertificate(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	// Registered in epoch 0 (slot 100), updated in epoch 1 (slot 100000),
+	// then deactivated with no deregistration certificate.
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	fx.addDRepCert(t, "update_drep", "credential", 0xe2, 100000, nil)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 100000,
+	}))
+	registration, err := fx.adapter.ledgerState.SlotToEpoch(100)
+	require.NoError(t, err)
+	update, err := fx.adapter.ledgerState.SlotToEpoch(100000)
+	require.NoError(t, err)
+	require.Less(t, registration.EpochId, update.EpochId)
+
+	info, err := fx.adapter.DRep(ctx, DRepCredential{ID: "drep1inactive", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, registration.EpochId, *info.LastActiveEpoch,
+		"the update slot is not a retirement")
+
+	items, _, err := fx.adapter.DReps(ctx, DRepListParams{
+		Pagination: PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	})
+	require.NoError(t, err)
+	var found bool
+	for _, item := range items {
+		if item.Hex != hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd1)...)) {
+			continue
+		}
+		found = true
+		require.NotNil(t, item.LastActiveEpoch)
+		assert.Equal(t, registration.EpochId, *item.LastActiveEpoch)
+	}
+	assert.True(t, found)
+}

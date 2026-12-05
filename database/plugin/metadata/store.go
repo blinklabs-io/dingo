@@ -702,6 +702,17 @@ type GovernanceStore interface {
 		types.Txn,
 	) (bool, error)
 
+	// GetDrepRetirementSlot returns the slot of the deregistration
+	// certificate that retired a DRep: its latest deregistration, when that
+	// follows its latest registration by chain position. found is false when
+	// no deregistration certificate retired it, including a DRep whose drep
+	// row was made inactive without one (Mithril catch-up reconciliation).
+	GetDrepRetirementSlot(
+		credentialTag uint8,
+		credential []byte,
+		txn types.Txn,
+	) (slot uint64, found bool, err error)
+
 	// GetDrepLastRegistrationSlot returns the added_slot of the most
 	// recent registration certificate for the DRep credential, or 0
 	// when no registration certificate history exists. Blockfrost's

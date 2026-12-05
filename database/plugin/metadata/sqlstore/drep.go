@@ -533,7 +533,7 @@ func latestDrepEvent(
 ) (drepRestoreEvent, bool, error) {
 	anchorColumns := "'' AS anchor_url, NULL AS anchor_hash"
 	if hasAnchor {
-		anchorColumns = "event.anchor_url, event.anchor_hash"
+		anchorColumns = "COALESCE(event.anchor_url, ''), event.anchor_hash"
 	}
 	var event drepRestoreEvent
 	err := db.QueryRowContext(ctx, `
@@ -1197,6 +1197,41 @@ func (s *Store) GetExpiredDReps(
 	return ret, nil
 }
 
+// GetDrepRetirementSlot implements
+// metadata.MetadataStore.GetDrepRetirementSlot.
+func (s *Store) GetDrepRetirementSlot(
+	credentialTag uint8,
+	credential []byte,
+	txn types.Txn,
+) (uint64, bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, false, err
+	}
+	// latestDrepEvent binds the slot as a signed integer, so MaxInt64 is the
+	// largest bound every dialect accepts.
+	deregistration, found, err := latestDrepEvent(
+		ctx, db, "deregistration_drep", "drep_credential",
+		credentialTag, credential, math.MaxInt64, false,
+	)
+	if err != nil || !found {
+		return 0, false, err
+	}
+	registration, registered, err := latestDrepEvent(
+		ctx, db, "registration_drep", "drep_credential",
+		credentialTag, credential, math.MaxInt64, true,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	if registered && compareCertificatePosition(
+		deregistration.position, registration.position,
+	) <= 0 {
+		return 0, false, nil
+	}
+	return deregistration.position.slot, true, nil
+}
+
 func (s *Store) GetDrepLastRegistrationSlot(
 	credentialTag uint8,
 	credential []byte,
@@ -1387,6 +1422,12 @@ last_reg AS (
     WHERE certificate_id IS NOT NULL AND certificate_id != 0
     GROUP BY drep_credential, credential_tag
 ),
+last_dereg AS (
+    SELECT drep_credential AS cred, credential_tag AS tag,
+           MAX(added_slot) AS slot
+    FROM deregistration_drep
+    GROUP BY drep_credential, credential_tag
+),
 special_seen AS (
     SELECT drep_type, MIN(slot) AS slot FROM (
         SELECT drep_type, MIN(added_slot) AS slot
@@ -1411,9 +1452,13 @@ listed AS (
                      WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)
                      ORDER BY start_slot DESC, epoch_id DESC LIMIT 1), 0)
                registration_epoch,
-           CASE WHEN drep.active THEN 0
+           -- Only a deregistration certificate that follows the last
+           -- registration retired the DRep; a row made inactive without
+           -- one (catch-up reconciliation) has no retirement epoch.
+           CASE WHEN drep.active OR last_dereg.slot IS NULL
+                     OR last_dereg.slot < COALESCE(last_reg.slot, 0) THEN 0
                 ELSE COALESCE((SELECT epoch_id FROM epoch
-                               WHERE start_slot <= drep.added_slot
+                               WHERE start_slot <= last_dereg.slot
                                ORDER BY start_slot DESC, epoch_id DESC
                                LIMIT 1), 0)
            END retirement_epoch,
@@ -1426,6 +1471,9 @@ listed AS (
     LEFT JOIN last_reg
       ON last_reg.cred = drep.credential
      AND last_reg.tag = drep.credential_tag
+    LEFT JOIN last_dereg
+      ON last_dereg.cred = drep.credential
+     AND last_dereg.tag = drep.credential_tag
     UNION ALL
     SELECT '', first_seen.cred, NULL, 0, first_seen.slot, first_seen.tag,
            0, 0, TRUE, first_seen.slot, 0, 0, 0, TRUE, NULL

@@ -383,6 +383,18 @@ INSERT INTO drep (
     credential, added_slot, last_activity_epoch, expiry_epoch, active
 ) VALUES (?, 250, 1, 0, FALSE)`, retiredCredential)
 	require.NoError(t, err)
+	_, err = store.writeDB.Exec(`
+INSERT INTO deregistration_drep (drep_credential, credential_tag, added_slot)
+VALUES (?, 0, 250)`, retiredCredential)
+	require.NoError(t, err)
+	// Made inactive without a deregistration certificate: its added_slot is
+	// its last update, not a retirement.
+	deactivatedCredential := bytes.Repeat([]byte{0x33}, 28)
+	_, err = store.writeDB.Exec(`
+INSERT INTO drep (
+    credential, added_slot, last_activity_epoch, expiry_epoch, active
+) VALUES (?, 260, 1, 0, FALSE)`, deactivatedCredential)
+	require.NoError(t, err)
 	delegatedOnly := bytes.Repeat([]byte{0x22}, 28)
 	_, err = store.writeDB.Exec(`
 INSERT INTO vote_delegation (drep, drep_type, added_slot)
@@ -396,13 +408,15 @@ VALUES (?, 0, 150)`, delegatedOnly)
 		Limit:            10,
 	}, nil)
 	require.NoError(t, err)
-	require.Equal(t, 2, total)
-	require.Len(t, page, 2)
+	require.Equal(t, 3, total)
+	require.Len(t, page, 3)
 	require.Equal(t, delegatedOnly, page[0].Credential)
 	require.True(t, page[0].Unregistered)
 	require.Equal(t, retiredCredential, page[1].Credential)
 	require.False(t, page[1].Unregistered)
 	require.Equal(t, uint64(2), page[1].RetirementEpoch)
+	require.Equal(t, deactivatedCredential, page[2].Credential)
+	require.Zero(t, page[2].RetirementEpoch)
 
 	retired, expired := false, false
 	page, total, err = store.GetDrepsPage(models.DrepListPageQuery{

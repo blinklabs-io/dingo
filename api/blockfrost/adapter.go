@@ -1628,18 +1628,31 @@ func (a *NodeAdapter) drepByCredentialTag(
 		)
 	}
 
-	// A retired DRep's added_slot is its retirement certificate.
+	// Only a deregistration certificate gives a retirement epoch: a DRep
+	// made inactive without one keeps its last activity as last_active.
 	var retirementEpoch uint64
 	if !drep.Active {
-		retirement, err := a.ledgerState.SlotToEpoch(drep.AddedSlot)
+		retirementSlot, found, err := db.Metadata().GetDrepRetirementSlot(
+			credentialTag, credential.Hash, txn.Metadata(),
+		)
 		if err != nil {
 			return DRepInfo{}, fmt.Errorf(
-				"get DRep retirement epoch for slot %d: %w",
-				drep.AddedSlot,
+				"get drep retirement slot %x: %w",
+				credential.Hash,
 				err,
 			)
 		}
-		retirementEpoch = retirement.EpochId
+		if found {
+			retirement, err := a.ledgerState.SlotToEpoch(retirementSlot)
+			if err != nil {
+				return DRepInfo{}, fmt.Errorf(
+					"get DRep retirement epoch for slot %d: %w",
+					retirementSlot,
+					err,
+				)
+			}
+			retirementEpoch = retirement.EpochId
+		}
 	}
 
 	inactivityPeriod, inactivityKnown := a.drepInactivityPeriod()

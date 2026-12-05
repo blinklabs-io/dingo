@@ -10636,8 +10636,13 @@ it is neither retired nor expired, the detail endpoint reports `active` false
 because it never acted, and it holds no voting power. Unregistered rows
 share `id = 0` and a NULL `predefined`, so every ordering ends with
 `credential_tag, credential` to keep pages from repeating or skipping one. A retired row's
-`retirement_epoch` is the epoch of its `added_slot`, the deregistration
-certificate, which Blockfrost counts as activity. `expired` is the ledger
+`retirement_epoch` is the epoch of its latest `deregistration_drep` row, which
+Blockfrost counts as activity, when that follows its latest registration
+(`last_dereg`). A row made inactive without a deregistration certificate
+(Mithril catch-up reconciliation's `DeactivateDreps`) keeps the `added_slot`
+of its last registration or update, so it gets no retirement epoch.
+`GetDrepRetirementSlot` is the single-credential variant used by the DRep
+detail endpoint; it compares the two certificates by chain position. `expired` is the ledger
 `expiry_epoch` before the current epoch. Dormant epochs extend that expiry,
 so a DRep can stay unexpired after Blockfrost, which adds `drep_activity` to
 the last activity epoch, reports it expired. A row with no `expiry_epoch`
