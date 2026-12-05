@@ -38,9 +38,8 @@ var ErrPeerListFull = errors.New("peer list at capacity")
 
 // lookupIPAddr resolves a hostname to its IP records while honoring the
 // provided context, so a hung or slow resolver cannot block the caller past
-// the context deadline or a governor shutdown. It is a package var so tests
-// can inject a deterministic, host-independent resolver.
-var lookupIPAddr = func(ctx context.Context, host string) ([]net.IP, error) {
+// the context deadline or a governor shutdown.
+func lookupIPAddr(ctx context.Context, host string) ([]net.IP, error) {
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
@@ -53,9 +52,7 @@ var lookupIPAddr = func(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 // lookupSRV resolves the SRV records published at exactly the given name.
-// Like lookupIPAddr it honors the context and is a package var so tests can
-// inject a deterministic resolver.
-var lookupSRV = func(ctx context.Context, name string) ([]*net.SRV, error) {
+func lookupSRV(ctx context.Context, name string) ([]*net.SRV, error) {
 	// An empty service and protocol query the name verbatim; the caller
 	// supplies any _service._proto labels.
 	_, records, err := net.DefaultResolver.LookupSRV(ctx, "", "", name)
@@ -73,13 +70,12 @@ const maxSRVTargets = 3
 // resolveMultiHost resolves a MultiHostName relay: SRV first, taking the
 // target and port from the first record whose target resolves, then A/AAAA
 // with the default port. When nothing resolves it returns the lowercased
-// hostname with the default port and resolved=false. lookup resolves a
-// target's address records; filter narrows them to the dialable families.
+// hostname with the default port and resolved=false. When filter is true,
+// only routable addresses in the dialable families are considered.
 // It must NOT be called while holding p.mu.
 func (p *PeerGovernor) resolveMultiHost(
 	ctx context.Context,
 	host string,
-	lookup func(context.Context, string) ([]net.IP, error),
 	filter bool,
 ) (string, bool) {
 	pickIP := func(ips []net.IP) net.IP {
@@ -117,7 +113,7 @@ func (p *PeerGovernor) resolveMultiHost(
 			if target == "" || target == "." {
 				continue
 			}
-			ips, err := lookup(ctx, target)
+			ips, err := lookupIPAddr(ctx, target)
 			if err != nil || len(ips) == 0 {
 				continue
 			}
@@ -131,7 +127,7 @@ func (p *PeerGovernor) resolveMultiHost(
 			), true
 		}
 	}
-	ips, err := lookup(ctx, host)
+	ips, err := lookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return net.JoinHostPort(
 			strings.ToLower(host),
@@ -493,7 +489,6 @@ func (p *PeerGovernor) resolveAddress(address string) string {
 		resolved, ok := p.resolveMultiHost(
 			ctx,
 			host,
-			lookupIPAddr,
 			false,
 		)
 		if !ok {
@@ -590,7 +585,6 @@ func (p *PeerGovernor) resolveLedgerDiscoveryAddresses(
 		resolved, ok := p.resolveMultiHost(
 			lookupCtx,
 			host,
-			lookupIPAddr,
 			true,
 		)
 		if !ok && ctx.Err() == nil {
@@ -718,7 +712,7 @@ func (p *PeerGovernor) resolveDialAddress(
 	if port == multiHostPort {
 		resolveCtx, cancel := context.WithTimeout(ctx, dialDNSResolveTimeout)
 		defer cancel()
-		target, _ := p.resolveMultiHost(resolveCtx, host, lookupIPAddr, false)
+		target, _ := p.resolveMultiHost(resolveCtx, host, false)
 		return target
 	}
 	// Bound the fresh resolution so a hung or slow resolver cannot wedge the
@@ -754,8 +748,8 @@ func (p *PeerGovernor) resolveDialAddress(
 // Ledger relay hostnames are supplied by pool operators via on-chain stake
 // pool registration — input outside the node's control. If the routability
 // check performed when the relay was discovered (isRoutableAddr, via
-// resolveAddress in addLedgerPeer) and the actual dial each triggered their
-// own DNS lookup, a malicious or compromised authoritative DNS server could
+// address resolution during ledger discovery) and the actual dial each
+// triggered their own DNS lookup, an authoritative DNS server could
 // answer the discovery-time lookup with a public IP (passing the check) and
 // a later lookup with an internal address (the one actually dialed) — a DNS
 // rebind that would cause the node to TCP-probe internal addresses.
@@ -796,7 +790,6 @@ func (p *PeerGovernor) resolveLedgerDialTarget(
 		resolved, ok = p.resolveMultiHost(
 			lookupCtx,
 			originalHost,
-			lookupIPAddr,
 			true,
 		)
 		if !ok {
@@ -846,11 +839,6 @@ func (p *PeerGovernor) resolveLedgerDialTarget(
 
 	return resolved, nil
 }
-
-// localAddrFamilies detects which IP families the local host can route to.
-// It is a package var so tests can inject a deterministic result independent
-// of the host's real network interfaces.
-var localAddrFamilies = detectLocalAddrFamilies
 
 // detectLocalAddrFamilies reports whether the local host has at least one
 // non-loopback, non-link-local global-unicast IPv4 and/or IPv6 address, i.e.
@@ -910,7 +898,7 @@ func (p *PeerGovernor) supportedDialFamilies() (hasV4, hasV6 bool) {
 		now.Sub(p.dialFamilyCheckedAt) < dialFamilyCacheTTL {
 		return p.dialFamilyHasV4, p.dialFamilyHasV6
 	}
-	p.dialFamilyHasV4, p.dialFamilyHasV6 = localAddrFamilies()
+	p.dialFamilyHasV4, p.dialFamilyHasV6 = detectLocalAddrFamilies()
 	p.dialFamilyCheckedAt = now
 	return p.dialFamilyHasV4, p.dialFamilyHasV6
 }
@@ -1261,37 +1249,28 @@ func chainsyncDemoted(peer *Peer, now time.Time) bool {
 	return now.Before(peer.ChainsyncDemotedUntil)
 }
 
-// after runs f once d has elapsed and returns a func that cancels it.
-func (p *PeerGovernor) after(d time.Duration, f func()) func() bool {
-	if p.afterFunc != nil {
-		return p.afterFunc(d, f)
-	}
-	return time.AfterFunc(d, f).Stop
-}
-
 // demotionRelease is a pending end of one peer's chainsync demotion.
 type demotionRelease struct {
-	stop func() bool
+	timer *time.Timer
 }
 
 // scheduleDemotionReleaseLocked releases peer's withheld connection once its
 // demotion ends, d from now; the periodic reconcile would do it minutes
 // later. It replaces any release already pending for peer. Must be called
-// with p.mu held, which also keeps the callback from running before stop is
-// set.
+// with p.mu held so the callback cannot run before the timer is set.
 func (p *PeerGovernor) scheduleDemotionReleaseLocked(
 	peer *Peer,
 	d time.Duration,
 ) {
 	if pending := p.demotionReleases[peer]; pending != nil {
-		pending.stop()
+		pending.timer.Stop()
 	}
 	if p.demotionReleases == nil {
 		p.demotionReleases = make(map[*Peer]*demotionRelease)
 	}
 	release := &demotionRelease{}
 	p.demotionReleases[peer] = release
-	release.stop = p.after(d, func() {
+	release.timer = time.AfterFunc(d, func() {
 		p.endChainsyncDemotion(peer, release)
 	})
 }
@@ -1318,7 +1297,7 @@ func (p *PeerGovernor) endChainsyncDemotion(
 // called with p.mu held.
 func (p *PeerGovernor) stopDemotionReleasesLocked() {
 	for _, release := range p.demotionReleases {
-		release.stop()
+		release.timer.Stop()
 	}
 	p.demotionReleases = nil
 }

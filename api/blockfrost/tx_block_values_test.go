@@ -113,8 +113,7 @@ func TestBlockResponseWithoutTransactionsHasNullTotals(t *testing.T) {
 
 func TestNodeAdapterTransactionReportsLedgerSize(t *testing.T) {
 	t.Parallel()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 	root, err := mockfixtures.ExtractEmbeddedFixtures(t.TempDir())
 	require.NoError(t, err)
 	block := goldenBlock(t, root, "Block_Conway")

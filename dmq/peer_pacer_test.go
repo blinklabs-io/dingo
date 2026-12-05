@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -37,11 +38,9 @@ func poolMessage(t *testing.T, body string, pool byte) ocommon.DmqMessage {
 func newPacedPeer(
 	t *testing.T,
 	interval time.Duration,
-	now *time.Time,
 ) (*PeerConn, *Stack) {
 	t.Helper()
-	s, _ := newTestStack(t, StackConfig{
-		Now:                    func() time.Time { return *now },
+	s, _ := newUnstartedTestStack(t, StackConfig{
 		MinPoolMessageInterval: interval,
 	})
 	p := &PeerConn{
@@ -68,110 +67,115 @@ func announcedBodies(t *testing.T, s *Stack, ids []ocommon.MessageIDAndSize) []s
 
 func TestPeerHoldsASecondMessageOfOnePoolUntilTheIntervalPasses(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	for _, m := range []ocommon.DmqMessage{
-		poolMessage(t, "a1", 1),
-		poolMessage(t, "a2", 1),
-	} {
-		_, err := s.pool.Add(m)
-		require.NoError(t, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		for _, m := range []ocommon.DmqMessage{
+			poolMessage(t, "a1", 1),
+			poolMessage(t, "a2", 1),
+		} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
 
-	require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
-	wait, held := p.pace.nextRelease(now)
-	require.True(t, held)
-	require.Equal(t, time.Minute+poolPaceSlack, wait)
+		require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		wait, held := p.pace.nextRelease(time.Now())
+		require.True(t, held)
+		require.Equal(t, time.Minute+poolPaceSlack, wait)
 
-	now = now.Add(time.Minute)
-	require.Empty(
-		t, p.nextMessageIDs(10),
-		"the interval alone is not enough: the slack is part of the hold",
-	)
+		time.Sleep(time.Minute)
+		require.Empty(
+			t, p.nextMessageIDs(10),
+			"the interval alone is not enough: the slack is part of the hold",
+		)
 
-	now = now.Add(poolPaceSlack)
-	require.Equal(t, []string{"a2"}, announcedBodies(t, s, p.nextMessageIDs(10)))
-	_, held = p.pace.nextRelease(now)
-	require.False(t, held)
+		time.Sleep(poolPaceSlack)
+		require.Equal(t, []string{"a2"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		_, held = p.pace.nextRelease(time.Now())
+		require.False(t, held)
+	})
 }
 
 func TestPeerAnnouncesOtherPoolsPastAHeldMessage(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	for _, m := range []ocommon.DmqMessage{
-		poolMessage(t, "a1", 1),
-		poolMessage(t, "a2", 1),
-		poolMessage(t, "b1", 2),
-	} {
-		_, err := s.pool.Add(m)
-		require.NoError(t, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		for _, m := range []ocommon.DmqMessage{
+			poolMessage(t, "a1", 1),
+			poolMessage(t, "a2", 1),
+			poolMessage(t, "b1", 2),
+		} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
 
-	require.Equal(
-		t,
-		[]string{"a1", "b1"},
-		announcedBodies(t, s, p.nextMessageIDs(10)),
-	)
+		require.Equal(
+			t,
+			[]string{"a1", "b1"},
+			announcedBodies(t, s, p.nextMessageIDs(10)),
+		)
+	})
 }
 
 func TestPeerReleasesHeldMessagesOfOnePoolOnePerInterval(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	for _, m := range []ocommon.DmqMessage{
-		poolMessage(t, "a1", 1),
-		poolMessage(t, "a2", 1),
-		poolMessage(t, "a3", 1),
-	} {
-		_, err := s.pool.Add(m)
-		require.NoError(t, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		for _, m := range []ocommon.DmqMessage{
+			poolMessage(t, "a1", 1),
+			poolMessage(t, "a2", 1),
+			poolMessage(t, "a3", 1),
+		} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
 
-	require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
-	now = now.Add(time.Minute + poolPaceSlack)
-	require.Equal(t, []string{"a2"}, announcedBodies(t, s, p.nextMessageIDs(10)))
-	now = now.Add(time.Minute + poolPaceSlack)
-	require.Equal(t, []string{"a3"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		time.Sleep(time.Minute + poolPaceSlack)
+		require.Equal(t, []string{"a2"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		time.Sleep(time.Minute + poolPaceSlack)
+		require.Equal(t, []string{"a3"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+	})
 }
 
 func TestPeerKeepsAHeldMessageThatDoesNotFitTheRequest(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	for _, m := range []ocommon.DmqMessage{
-		poolMessage(t, "a1", 1),
-		poolMessage(t, "a2", 1),
-		poolMessage(t, "b1", 2),
-		poolMessage(t, "b2", 2),
-	} {
-		_, err := s.pool.Add(m)
-		require.NoError(t, err)
-	}
-	require.Equal(
-		t, []string{"a1", "b1"}, announcedBodies(t, s, p.nextMessageIDs(10)),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		for _, m := range []ocommon.DmqMessage{
+			poolMessage(t, "a1", 1),
+			poolMessage(t, "a2", 1),
+			poolMessage(t, "b1", 2),
+			poolMessage(t, "b2", 2),
+		} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
+		require.Equal(
+			t, []string{"a1", "b1"}, announcedBodies(t, s, p.nextMessageIDs(10)),
+		)
 
-	now = now.Add(time.Minute + poolPaceSlack)
-	require.Equal(t, []string{"a2"}, announcedBodies(t, s, p.nextMessageIDs(1)))
-	require.Equal(t, []string{"b2"}, announcedBodies(t, s, p.nextMessageIDs(1)))
+		time.Sleep(time.Minute + poolPaceSlack)
+		require.Equal(t, []string{"a2"}, announcedBodies(t, s, p.nextMessageIDs(1)))
+		require.Equal(t, []string{"b2"}, announcedBodies(t, s, p.nextMessageIDs(1)))
+	})
 }
 
 func TestPeerDoesNotSpaceMessagesWhenPacingIsOff(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, -1, &now)
-	for _, m := range []ocommon.DmqMessage{
-		poolMessage(t, "a1", 1),
-		poolMessage(t, "a2", 1),
-	} {
-		_, err := s.pool.Add(m)
-		require.NoError(t, err)
-	}
-	require.Nil(t, p.pace)
-	require.Equal(
-		t, []string{"a1", "a2"}, announcedBodies(t, s, p.nextMessageIDs(10)),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, -1)
+		for _, m := range []ocommon.DmqMessage{
+			poolMessage(t, "a1", 1),
+			poolMessage(t, "a2", 1),
+		} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
+		require.Nil(t, p.pace)
+		require.Equal(
+			t, []string{"a1", "a2"}, announcedBodies(t, s, p.nextMessageIDs(10)),
+		)
+	})
 }
 
 func TestStackPacesByDefault(t *testing.T) {
@@ -214,38 +218,40 @@ func TestPeerAnnouncesAHeldMessageOnABlockingRequestWhenItFallsDue(t *testing.T)
 // An expired held message is dropped without spending its pool's interval.
 func TestPeerDropsAnExpiredHeldMessageWithoutDelayingItsPool(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	// #nosec G115 -- test fixture timestamp
-	soon := uint32(now.Add(90 * time.Second).Unix())
-	first := poolMessage(t, "a1", 1)
-	short := newTestMessage(testBody("a2"), soon)
-	short.ColdVerificationKey = bytes.Repeat([]byte{1}, 32)
-	last := poolMessage(t, "a3", 1)
-	for _, m := range []ocommon.DmqMessage{first, short, last} {
-		_, err := s.pool.Add(m)
-		require.NoError(t, err)
-	}
-	require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		// #nosec G115 -- test fixture timestamp
+		soon := uint32(time.Now().Add(90 * time.Second).Unix())
+		first := poolMessage(t, "a1", 1)
+		short := newTestMessage(testBody("a2"), soon)
+		short.ColdVerificationKey = bytes.Repeat([]byte{1}, 32)
+		last := poolMessage(t, "a3", 1)
+		for _, m := range []ocommon.DmqMessage{first, short, last} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
+		require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
 
-	// a2 expires while held. Dropping it must not spend the pool's interval,
-	// or a3 would wait another minute.
-	now = now.Add(95 * time.Second)
-	require.Equal(t, []string{"a3"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		// a2 expires while held. Dropping it must not spend the pool's interval,
+		// or a3 would wait another minute.
+		time.Sleep(95 * time.Second)
+		require.Equal(t, []string{"a3"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+	})
 }
 
 // One pool's backlog is not copied into a connection without bound.
 func TestPeerStopsReadingAheadWhenTooManyMessagesAreHeld(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	for i := range maxHeldMessages + 50 {
-		_, err := s.pool.Add(poolMessage(t, fmt.Sprintf("a%d", i), 1))
-		require.NoError(t, err)
-	}
-	require.Len(t, p.nextMessageIDs(10), 1)
-	require.True(t, p.pace.full())
-	require.Len(t, p.pace.held, maxHeldMessages)
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		for i := range maxHeldMessages + 50 {
+			_, err := s.pool.Add(poolMessage(t, fmt.Sprintf("a%d", i), 1))
+			require.NoError(t, err)
+		}
+		require.Len(t, p.nextMessageIDs(10), 1)
+		require.True(t, p.pace.full())
+		require.Len(t, p.pace.held, maxHeldMessages)
+	})
 }
 
 // A held message the peer announced in the meantime is dropped without using
@@ -253,31 +259,32 @@ func TestPeerStopsReadingAheadWhenTooManyMessagesAreHeld(t *testing.T) {
 // as the hold on the first has passed.
 func TestPeerDropsAHeldMessageThePeerAnnouncedWithoutDelayingItsPool(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	p, s := newPacedPeer(t, time.Minute, &now)
-	second := poolMessage(t, "a2", 1)
-	for _, m := range []ocommon.DmqMessage{
-		poolMessage(t, "a1", 1),
-		second,
-	} {
-		_, err := s.pool.Add(m)
+	synctest.Test(t, func(t *testing.T) {
+		p, s := newPacedPeer(t, time.Minute)
+		second := poolMessage(t, "a2", 1)
+		for _, m := range []ocommon.DmqMessage{
+			poolMessage(t, "a1", 1),
+			second,
+		} {
+			_, err := s.pool.Add(m)
+			require.NoError(t, err)
+		}
+		require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+
+		// a2 is held. The peer announces it itself, then a3 of the same pool
+		// reaches the pool.
+		p.known.add(second.ID())
+		last := poolMessage(t, "a3", 1)
+		_, err := s.pool.Add(last)
 		require.NoError(t, err)
-	}
-	require.Equal(t, []string{"a1"}, announcedBodies(t, s, p.nextMessageIDs(10)))
 
-	// a2 is held. The peer announces it itself, then a3 of the same pool
-	// reaches the pool.
-	p.known.add(second.ID())
-	last := poolMessage(t, "a3", 1)
-	_, err := s.pool.Add(last)
-	require.NoError(t, err)
-
-	// The cursor is already past a3's predecessors, so a3 is held behind a1's
-	// interval too. When the hold passes, a2 must be dropped and a3 announced
-	// in the same call, not left waiting for a further interval.
-	require.Empty(t, p.nextMessageIDs(10))
-	now = now.Add(time.Minute + poolPaceSlack)
-	require.Equal(t, []string{"a3"}, announcedBodies(t, s, p.nextMessageIDs(10)))
-	_, held := p.pace.nextRelease(now)
-	require.False(t, held)
+		// The cursor is already past a3's predecessors, so a3 is held behind a1's
+		// interval too. When the hold passes, a2 must be dropped and a3 announced
+		// in the same call, not left waiting for a further interval.
+		require.Empty(t, p.nextMessageIDs(10))
+		time.Sleep(time.Minute + poolPaceSlack)
+		require.Equal(t, []string{"a3"}, announcedBodies(t, s, p.nextMessageIDs(10)))
+		_, held := p.pace.nextRelease(time.Now())
+		require.False(t, held)
+	})
 }

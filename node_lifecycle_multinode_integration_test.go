@@ -27,10 +27,9 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
-	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
+	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/blinklabs-io/dingo/topology"
-	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -201,6 +200,34 @@ func newLoopbackListener(t *testing.T) net.Listener {
 	return ln
 }
 
+type devnetProducerListener struct {
+	net.Listener
+	mu     sync.Mutex
+	resume chan struct{}
+}
+
+func (l *devnetProducerListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	resume := l.resume
+	l.mu.Unlock()
+	if resume != nil {
+		<-resume
+	}
+	return conn, nil
+}
+
+func (l *devnetProducerListener) pauseNewPeers() func() {
+	resume := make(chan struct{})
+	l.mu.Lock()
+	l.resume = resume
+	l.mu.Unlock()
+	return sync.OnceFunc(func() { close(resume) })
+}
+
 // newDevnetForgerNode builds a real production-mode block-producer Node
 // using the devnet genesis delegate's real VRF/KES/OpCert credentials, and
 // accepts inbound connections on ln. It has no bootstrap peers configured —
@@ -224,7 +251,7 @@ func newDevnetForgerNode(
 		WithShutdownTimeout(5*time.Second),
 		// UTxO RPC starts on core nodes at a fixed default port, which the
 		// two nodes in this process would both claim.
-		WithUtxorpcPort(0),
+		withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, 0),
 		WithBlockProducer(true),
 		WithShelleyVRFKey(vrfPath),
 		WithShelleyKESKey(kesPath),
@@ -267,7 +294,7 @@ func newDevnetSyncNode(
 			},
 		}),
 		WithShutdownTimeout(5*time.Second),
-		WithUtxorpcPort(0),
+		withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, 0),
 	)
 	n, err := New(cfg)
 	require.NoError(t, err)
@@ -318,15 +345,15 @@ func runNodeInBackground(t *testing.T, n *Node) {
 // reuse the object).
 func startTwoNodeDevnet(
 	t *testing.T,
-) (forger, syncer *Node, syncerLn net.Listener) {
+) (syncer *Node, syncerLn net.Listener, producerLn *devnetProducerListener) {
 	t.Helper()
 	cardanoCfg := devnetCardanoConfig(t)
-	ln := newLoopbackListener(t)
-	forgerAddr, ok := ln.Addr().(*net.TCPAddr)
+	producerLn = &devnetProducerListener{Listener: newLoopbackListener(t)}
+	forgerAddr, ok := producerLn.Addr().(*net.TCPAddr)
 	require.True(t, ok)
 
 	forgerLogger, forgerDBReady := newDBReadyLogger(nodeLogTail(t, "forger"))
-	forger = newDevnetForgerNode(t, cardanoCfg, forgerLogger, ln)
+	forger := newDevnetForgerNode(t, cardanoCfg, forgerLogger, producerLn)
 	runNodeInBackground(t, forger)
 
 	select {
@@ -352,7 +379,7 @@ func startTwoNodeDevnet(
 		t.Fatal("timed out waiting for syncer node's database to initialize")
 	}
 
-	return forger, syncer, syncerLn
+	return syncer, syncerLn, producerLn
 }
 
 // waitForTipSlotAtLeast polls n's persisted tip (direct field access —
@@ -425,7 +452,7 @@ func requireInboundListenerAcceptsConnections(t *testing.T, ln net.Listener) {
 func TestLiveTruncateUnderRealForgingAndNetworking(t *testing.T) {
 	t.Parallel()
 
-	_, syncer, syncerLn := startTwoNodeDevnet(t)
+	syncer, syncerLn, producerLn := startTwoNodeDevnet(t)
 	waitForTipSlotAtLeast(t, syncer, 10)
 
 	// Capture an actually-observed early tip to use as the truncate
@@ -445,18 +472,10 @@ func TestLiveTruncateUnderRealForgingAndNetworking(t *testing.T) {
 	syncer.liveLifecycleMu.Unlock()
 	require.NoError(t, err)
 
-	// The tip is read before sync resumes: the forger still serves the
-	// removed blocks, so the resumed syncer can fetch them back before a
-	// read after Truncate returns.
-	var tipAfterTruncate ochainsync.Tip
-	var tipAfterTruncateErr error
-	var tipAfterTruncateRead bool
-	syncer.liveLifecycleMu.Lock()
-	syncer.afterTruncate = func(db *database.Database) {
-		tipAfterTruncateRead = true
-		tipAfterTruncate, tipAfterTruncateErr = db.GetTip(nil)
-	}
-	syncer.liveLifecycleMu.Unlock()
+	// Truncate disconnects the old peer. Hold its reconnection until the
+	// truncate's persisted tip can be read through the reopened store.
+	resumePeers := producerLn.pauseNewPeers()
+	defer resumePeers()
 
 	targetSlot := earlyTip.Point.Slot
 	blocksRemoved, err := syncer.Truncate(
@@ -468,10 +487,13 @@ func TestLiveTruncateUnderRealForgingAndNetworking(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, blocksRemoved)
 	requireInboundListenerAcceptsConnections(t, syncerLn)
-	require.True(t, tipAfterTruncateRead, "afterTruncate did not run")
-	require.NoError(t, tipAfterTruncateErr)
+	syncer.liveLifecycleMu.Lock()
+	tipAfterTruncate, err := syncer.db.GetTip(nil)
+	syncer.liveLifecycleMu.Unlock()
+	require.NoError(t, err)
 	require.NotZero(t, tipAfterTruncate.Point.Slot)
 	require.LessOrEqual(t, tipAfterTruncate.Point.Slot, targetSlot)
+	resumePeers()
 
 	// The forger keeps producing blocks throughout; the syncer must pick
 	// back up and advance past its pre-truncate tip, proving the

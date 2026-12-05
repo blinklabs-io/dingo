@@ -18,10 +18,71 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+// TestCoreCopyPlanCarriesCoreModeTables verifies that the real copy planner
+// preserves the SQL state needed for consensus and ledger adoption.
+func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	ctx := t.Context()
+	copied, err := store.coreCopyTables(ctx)
+	require.NoError(t, err)
+	for _, table := range []string{
+		"certs", "pool_stake_snapshot", "leios_transaction_context",
+		"transaction", "applied_transaction",
+		"move_instantaneous_rewards", "move_instantaneous_rewards_reward",
+		"node_settings", "node_settings_gate", "sync_state", "tip",
+		"commit_timestamp", "utxo", "account", "pool",
+	} {
+		require.Contains(t, copied, table)
+	}
+	for _, table := range []string{
+		"address_transaction", "redeemer_script",
+		"asset_identity", "asset_holding", "minted_asset",
+	} {
+		require.NotContains(t, copied, table)
+	}
+	var copiedWhole []string
+	for _, table := range copied {
+		key, err := store.primaryKey(ctx, table)
+		require.NoError(t, err)
+		if key == "" {
+			copiedWhole = append(copiedWhole, table)
+		}
+	}
+	if os.Getenv("DINGO_PRINT_CORE_COPY_PLAN") != "" {
+		all, err := store.schemaTables(ctx)
+		require.NoError(t, err)
+		var droppedByForeignKey []string
+		for _, table := range all {
+			if !slices.Contains(coreCopyFixedExclusions, table) &&
+				!slices.Contains(coreCopyAPITables, table) &&
+				!slices.Contains(copied, table) {
+				droppedByForeignKey = append(droppedByForeignKey, table)
+			}
+		}
+		t.Logf("copied: %v", copied)
+		t.Logf("dropped by foreign keys: %v", droppedByForeignKey)
+		t.Logf("copied whole: %v", copiedWhole)
+	}
+	// A table without a single-column key has no resumable cursor and
+	// is copied in one transaction.
+	require.Equal(t, []string{
+		"account_drep_clear", "account_import_baseline",
+		"account_inactivity_activation", "drep_expiring_pending_credit",
+		"drep_expiring_power", "drep_pending_credit", "drep_voting_power",
+		"imported_pool_block_count",
+		"pool_current_event", "pool_expiring_stake", "reward_seed_failure",
+		"reward_stake_dirty",
+		"utxo_collateral_edge", "utxo_reference_edge",
+	}, copiedWhole)
+}
 
 func TestConsensusCopyCarriesCoreModeState(t *testing.T) {
 	t.Parallel()

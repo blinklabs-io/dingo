@@ -26,20 +26,20 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/immutable"
-	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
-	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -49,7 +49,6 @@ import (
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	fxcbor "github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/assert"
@@ -344,15 +343,17 @@ func TestDecodeImmutableBlockBatchReportsRealDecodeError(t *testing.T) {
 	t.Parallel()
 
 	blocks := immutableDecodeBenchmarkBlocks(t)
-	blocks[len(blocks)/2].Cbor = []byte{0xff}
+	badBlock := &blocks[len(blocks)/2]
+	badBlock.Cbor = []byte{0xff}
+	cfg := lcommon.VerifyConfig{SkipBodyHashValidation: true}
+	_, wantErr := models.DecodeBlockCbor(badBlock.Type, badBlock.Cbor, cfg)
+	require.Error(t, wantErr)
 
-	_, err := decodeImmutableBlockBatch(
-		context.Background(),
-		blocks,
-		lcommon.VerifyConfig{SkipBodyHashValidation: true},
-		1,
-	)
-	require.Error(t, err)
+	for _, workers := range []int{1, 8} {
+		got, err := decodeImmutableBlockBatch(t.Context(), blocks, cfg, workers)
+		require.EqualError(t, err, wantErr.Error())
+		require.Nil(t, got)
+	}
 }
 
 func TestDecodeImmutableBlockBatchCancellation(t *testing.T) {
@@ -369,60 +370,46 @@ func TestDecodeImmutableBlockBatchCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestDecodeImmutableBlockBatchDecodeErrorCancelsWorkers(t *testing.T) {
+func TestCollectImmutableDecodeResultsCancelsBeforeDraining(t *testing.T) {
 	t.Parallel()
-	blocks := immutableDecodeBenchmarkBlocks(t)
-	decodeErr := errors.New("decode failed")
-	cancelObserved := make(chan struct{})
-	var cancelOnce sync.Once
-	const workerCount = 8
-	// The first job fails only once the other workers are parked in the
-	// decoder, so the failure always has a live observer. Counting parked
-	// workers rather than handing tokens to job 0 keeps the barrier lossless:
-	// workers released by the cancellation pick up further jobs and re-enter
-	// the decoder, and those late arrivals must neither block nor be dropped.
-	var parked atomic.Int64
-	allParked := make(chan struct{})
-	decoder := func(
-		ctx context.Context,
-		index int,
-		_ immutable.Block,
-		_ lcommon.VerifyConfig,
-	) (gledger.Block, error) {
-		if index == 0 {
-			<-allParked
-			return nil, decodeErr
-		}
-		if parked.Add(1) == workerCount-1 {
-			close(allParked)
-		}
-		<-ctx.Done()
-		cancelOnce.Do(func() { close(cancelObserved) })
-		return nil, ctx.Err()
-	}
-	resultCh := make(chan error, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		_, err := decodeImmutableBlockBatchWithDecoder(
-			ctx,
-			blocks,
-			lcommon.VerifyConfig{SkipBodyHashValidation: true},
-			workerCount,
-			decoder,
+	synctest.Test(t, func(t *testing.T) {
+		_, decodeErr := models.DecodeBlockCbor(
+			gledger.BlockTypeConway, []byte{0xff},
 		)
-		resultCh <- err
-	}()
-	select {
-	case <-cancelObserved:
-	// Failsafe only: a cancellation that never reaches the workers would
-	// otherwise hang until the package test timeout with no goroutine dump.
-	case <-time.After(30 * time.Second):
-		cancel()
-		require.Fail(t, "worker cancellation was not observed")
-	}
-	err := <-resultCh
-	require.ErrorIs(t, err, decodeErr)
+		require.Error(t, decodeErr)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		results := make(chan immutableDecodeResult)
+		closeResults := sync.OnceFunc(func() { close(results) })
+		defer closeResults()
+
+		stopped := make(chan struct{})
+		go func() {
+			<-ctx.Done()
+			close(stopped)
+		}()
+		done := make(chan error, 1)
+		go func() {
+			_, err := collectImmutableDecodeResults(
+				t.Context(), cancel, 2, results,
+			)
+			done <- err
+		}()
+
+		results <- immutableDecodeResult{index: 0, err: decodeErr}
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("workers were not canceled before the results closed")
+		}
+		require.Zero(t, len(done), "collector must wait for workers to exit")
+
+		results <- immutableDecodeResult{index: 1, err: context.Canceled}
+		closeResults()
+		require.ErrorIs(t, <-done, decodeErr)
+	})
 }
 
 func BenchmarkDecodeImmutableBlockBatch(b *testing.B) {
@@ -939,67 +926,75 @@ func TestCopyBlocksRawWithCallback_BackfillsWhenChainTipPastImmutableTip(
 	assert.Greater(t, offsetsStored, 0)
 }
 
-func TestLoadWithDBWiresEpochBoundarySnapshotHook(t *testing.T) {
-	db := newTestDB(t)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	stopAfterHook := errors.New("stop after snapshot hook capture")
-	var captured ledger.LedgerStateConfig
-	var capturedHook func(ledgerdb.Txn, event.EpochTransitionEvent) error
-	oldNewLedgerStateForLoad := newLedgerStateForLoad
-	oldInstallHook := installEpochBoundarySnapshotHookForLoad
-	newLedgerStateForLoad = func(
-		cfg ledger.LedgerStateConfig,
-	) (*ledger.LedgerState, error) {
-		captured = cfg
-		state, err := ledger.NewLedgerState(cfg)
-		if state != nil {
-			t.Cleanup(func() {
-				require.NoError(t, state.Close())
-			})
-		}
-		return state, err
-	}
-	installEpochBoundarySnapshotHookForLoad = func(
-		_ *ledger.LedgerState,
-		fn func(ledgerdb.Txn, event.EpochTransitionEvent) error,
-	) error {
-		capturedHook = fn
-		return stopAfterHook
-	}
-	t.Cleanup(func() {
-		newLedgerStateForLoad = oldNewLedgerStateForLoad
-		installEpochBoundarySnapshotHookForLoad = oldInstallHook
-	})
-
-	err := LoadWithDB(
-		context.Background(),
-		&config.Config{Network: "preview"},
-		logger,
-		"unused",
-		db,
-	)
-	require.ErrorIs(t, err, stopAfterHook)
-	require.Same(t, db, captured.Database)
-	require.NotNil(t, captured.UtxoSet, "load replays into a live UTxO set")
-	require.NotNil(t, captured.ChainManager)
-	require.NotNil(t, capturedHook)
-	require.True(t, captured.TrustedReplay)
-	require.NotNil(t, captured.ValidateLeiosCertificate)
-	require.True(t, captured.ManualBlockProcessing)
+func TestLoadLedgerStateConfigUsesReplayPolicy(t *testing.T) {
+	t.Parallel()
+	db := &database.Database{}
+	set := &utxoset.Set{}
+	cm := &chain.ChainManager{}
+	logger := slog.New(slog.DiscardHandler)
+	nodeCfg := previewNodeConfig(t)
+	cfg := loadLedgerStateConfig(&config.Config{Network: "preview"}, nodeCfg, db, set, cm, logger)
+	require.Same(t, db, cfg.Database)
+	require.Same(t, set, cfg.UtxoSet, "load replays into the supplied live UTxO set")
+	require.Same(t, cm, cfg.ChainManager)
+	require.Same(t, nodeCfg, cfg.CardanoNodeConfig)
+	require.Same(t, logger, cfg.Logger)
+	require.True(t, cfg.TrustedReplay)
+	require.True(t, cfg.VerifyReplayHeaders)
+	require.NotNil(t, cfg.ValidateLeiosCertificate)
+	require.True(t, cfg.ManualBlockProcessing)
 }
 
-func TestLoadWithDBConfiguresRawChainSecurityParamBeforeHooks(t *testing.T) {
-	stopAfterRollbackValidation := errors.New(
-		"stop after load rollback validation",
-	)
+func TestLoadWithDBWiresEpochBoundarySnapshotHook(t *testing.T) {
+	t.Parallel()
+	db := newFileTestDB(t)
+	logger := slog.New(slog.DiscardHandler)
+	// Replay through the first boundary with real headers and ledger writes.
+	// A successful load there must leave the mark in its live UTxO set.
+	immutableDir := copyImmutableChunkPrefix(t, legacyParityChunks)
+	require.NoError(t, LoadWithDB(
+		t.Context(),
+		&config.Config{
+			Network:                                "preview",
+			FullPotRewardsEnabled:                  true,
+			UnsafeFullPotRewardsOnStandardNetworks: true,
+		},
+		logger,
+		immutableDir,
+		db,
+	))
+	tip, err := db.GetTip(nil)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, tip.Point.Slot, uint64(previewEpochLength))
+	set, err := utxoset.Open(utxoset.Config{Dir: utxoset.DirFor(db.DataDir())})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, set.Close()) })
+	mark, err := set.RewardSnapshotRow(1, "mark", nil)
+	require.NoError(t, err)
+	require.NotNil(t, mark, "load must persist the first epoch boundary mark snapshot")
+}
 
+type loadLedgerTipReadProbe struct {
+	blob.BlobStore
+	beforeTipRead func() error
+}
+
+func (s loadLedgerTipReadProbe) Get(txn types.Txn, key []byte) ([]byte, error) {
+	if bytes.Equal(key, []byte(types.ChainStateKeyPrefix+database.LedgerTipKey)) {
+		if err := s.beforeTipRead(); err != nil {
+			return nil, err
+		}
+	}
+	return s.BlobStore.Get(txn, key)
+}
+
+func TestPrepareLoadLedgerConfiguresRawChainSecurityParamBeforeReconcile(t *testing.T) {
+	t.Parallel()
+	stopAtReconcile := errors.New("stop at the ledger tip read during reconciliation")
 	for _, test := range []struct {
 		name              string
 		mutate            func(*cardano.CardanoNodeConfig)
 		wantErr           string
-		wantHook          bool
-		wantRollbackOkay  bool
 		wantSecurityParam int
 	}{
 		{
@@ -1012,8 +1007,6 @@ func TestLoadWithDBConfiguresRawChainSecurityParamBeforeHooks(t *testing.T) {
 				nodeCfg.ByronGenesis().ProtocolConsts.K = 2160
 				nodeCfg.ShelleyGenesis().SecurityParam = 432
 			},
-			wantHook:          true,
-			wantRollbackOkay:  true,
 			wantSecurityParam: 432,
 		},
 		{
@@ -1026,8 +1019,6 @@ func TestLoadWithDBConfiguresRawChainSecurityParamBeforeHooks(t *testing.T) {
 				nodeCfg.ByronGenesis().ProtocolConsts.K = 0
 				nodeCfg.ShelleyGenesis().SecurityParam = 432
 			},
-			wantHook:          true,
-			wantRollbackOkay:  true,
 			wantSecurityParam: 432,
 		},
 		{
@@ -1048,233 +1039,162 @@ func TestLoadWithDBConfiguresRawChainSecurityParamBeforeHooks(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
 			db := newTestDB(t)
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			var loadConfig ledger.LedgerStateConfig
-			var rollbackErr error
+			logger := slog.New(slog.DiscardHandler)
+			cfg := &config.Config{Network: "preview"}
+			nodeCfg := previewNodeConfig(t)
+			set, _, closeSet, err := openLoadUtxoSet(cfg, logger, db, nodeCfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, closeSet()) })
+			cm, err := chain.NewManager(ctx, db, nil)
+			require.NoError(t, err)
+			ledgerCfg := loadLedgerStateConfig(cfg, nodeCfg, db, set, cm, logger)
+			ls, err := ledger.NewLedgerState(ledgerCfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ls.Close()) })
+			// Exercise raw K selection after construction and before the
+			// live set's first reconciliation read.
+			test.mutate(nodeCfg)
 			var selectedSecurityParam int
-			hookCalled := false
-			oldNewLedgerStateForLoad := newLedgerStateForLoad
-			oldInstallHook := installEpochBoundarySnapshotHookForLoad
-			newLedgerStateForLoad = func(
-				cfg ledger.LedgerStateConfig,
-			) (*ledger.LedgerState, error) {
-				loadConfig = cfg
-				state, err := ledger.NewLedgerState(cfg)
-				if state != nil {
-					t.Cleanup(func() {
-						require.NoError(t, state.Close())
-					})
-				}
-				if err == nil && test.mutate != nil {
-					test.mutate(cfg.CardanoNodeConfig)
-				}
-				if err == nil {
-					selectedSecurityParam, _ = loadSecurityParamForConfig(
-						cfg.CardanoNodeConfig,
-					)
-				}
-				return state, err
-			}
-			installEpochBoundarySnapshotHookForLoad = func(
-				_ *ledger.LedgerState,
-				_ func(ledgerdb.Txn, event.EpochTransitionEvent) error,
-			) error {
-				hookCalled = true
-				rollbackErr = loadConfig.ChainManager.PrimaryChain().
-					ValidateRollback(
-						context.Background(),
-						ocommon.NewPoint(0, nil),
-					)
-				return stopAfterRollbackValidation
-			}
-			t.Cleanup(func() {
-				newLedgerStateForLoad = oldNewLedgerStateForLoad
-				installEpochBoundarySnapshotHookForLoad = oldInstallHook
+			tipRead := false
+			db.SetBlobStore(loadLedgerTipReadProbe{
+				BlobStore: db.Blob(),
+				beforeTipRead: func() error {
+					tipRead = true
+					selectedSecurityParam = cm.SecurityParam()
+					return stopAtReconcile
+				},
 			})
 
-			err := LoadWithDB(
-				context.Background(),
-				&config.Config{Network: "preview"},
-				logger,
-				"unused",
-				db,
-			)
+			_, err = prepareLoadLedger(ctx, ls, ledgerCfg, set, &loadCaptureFailureTracker{})
 			if test.wantErr != "" {
 				require.ErrorIs(t, err, chain.ErrInvalidSecurityParam)
 				require.ErrorContains(t, err, test.wantErr)
-				require.False(t, hookCalled, "invalid K reached load hooks")
+				require.False(t, tipRead, "invalid K reached live set reconciliation")
 				return
 			}
-			require.ErrorIs(t, err, stopAfterRollbackValidation)
-			require.Equal(t, test.wantHook, hookCalled)
-			require.Equal(
-				t,
-				test.wantSecurityParam,
-				selectedSecurityParam,
+			require.ErrorIs(t, err, stopAtReconcile)
+			require.ErrorContains(t, err, "failed to prepare the live UTxO set")
+			require.True(t, tipRead)
+			require.Equal(t, test.wantSecurityParam, selectedSecurityParam)
+			require.NoError(t, cm.PrimaryChain().ValidateRollback(
+				ctx, ocommon.NewPoint(0, nil),
+			),
+				"load must configure K before replay can validate a rollback",
 			)
-			if test.wantRollbackOkay {
-				require.False(
-					t,
-					errors.Is(rollbackErr, chain.ErrSecurityParamNotConfigured),
-					"load replay reached rollback validation without configuring K: %v",
-					rollbackErr,
-				)
-				require.NoError(t, rollbackErr)
-			}
 		})
 	}
 }
 
-// Not t.Parallel: this test swaps processTrustedBlockBatchesForLoad.
+// loadReplayTipFault pauses a real block-apply transaction before writing
+// the selected ledger tip, then refuses the store write.
+type loadReplayTipFault struct {
+	blob.BlobStore
+	rejectedHash string
+	reject       func() error
+}
+
+func (s loadReplayTipFault) Set(txn types.Txn, key, value []byte) error {
+	if bytes.Equal(key, []byte(types.ChainStateKeyPrefix+database.LedgerTipKey)) &&
+		bytes.HasSuffix(value, []byte(":"+s.rejectedHash)) {
+		return s.reject()
+	}
+	return s.BlobStore.Set(txn, key, value)
+}
+
 func TestLoadWithDBRewindsBlocksRejectedDuringReplay(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	db := newTestDB(t)
-	rejected := errors.New("reject trusted replay batch")
-	noBatch := errors.New("trusted replay ended without a batch")
-	replayStarted := make(chan struct{})
-	firstBatchReceived := make(chan struct{})
-	rejectReplay := make(chan struct{})
+	t.Parallel()
+	logger := slog.New(slog.DiscardHandler)
+	db := newFileTestDB(t)
+	cfg := &config.Config{Network: "preview"}
+	dir := copyImmutableChunkPrefix(t, slowFixtureChunks)
+	blocks := readImmutableFixtureBlocks(t, mustOpenImmutable(t, dir))
+	const rejected = 2 * loadBlockBatchSize
+	const later = 3 * loadBlockBatchSize
+	require.GreaterOrEqual(t, len(blocks), later)
 
-	var firstCopiedTip ochainsync.Tip
-	var rejectedCopiedTip ochainsync.Tip
-	var appliedTip ochainsync.Tip
-	var replayState *ledger.LedgerState
-	oldProcess := processTrustedBlockBatchesForLoad
-	processTrustedBlockBatchesForLoad = func(
-		ls *ledger.LedgerState,
-		ctx context.Context,
-		batches <-chan []gledger.Block,
-	) error {
-		close(replayStarted)
-		select {
-		case _, ok := <-batches:
-			if !ok {
-				return noBatch
-			}
-			replayState = ls
-			firstCopiedTip = ls.PrimaryChainTip()
-			close(firstBatchReceived)
-			select {
-			case <-rejectReplay:
-				rejectedCopiedTip = ls.PrimaryChainTip()
-				appliedTip = ls.Tip()
-				return rejected
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	t.Cleanup(func() {
-		processTrustedBlockBatchesForLoad = oldProcess
-	})
-
-	immutableDir := copyImmutableChunkPrefix(t, slowFixtureChunks)
-	loadErr := make(chan error, 1)
-	go func() {
-		loadErr <- LoadWithDB(
-			t.Context(),
-			&config.Config{Network: "preview"},
-			logger,
-			immutableDir,
-			db,
-		)
-	}()
-	// Each wait also watches loadErr: a load that fails early reports its
-	// error at once rather than at the deadline with no cause.
-	waitWhileLoading := func(msg string, reached func() bool) {
-		t.Helper()
-		deadline := time.After(testutil.AsyncWait)
-		tick := time.NewTicker(10 * time.Millisecond)
-		defer tick.Stop()
-		for !reached() {
-			select {
-			case err := <-loadErr:
-				t.Fatalf("LoadWithDB returned before %s: %v", msg, err)
-			case <-deadline:
-				t.Fatalf("timeout waiting for %s", msg)
-			case <-tick.C:
-			}
-		}
-	}
-	closed := func(ch <-chan struct{}) func() bool {
-		return func() bool {
-			select {
-			case <-ch:
-				return true
-			default:
-				return false
-			}
-		}
-	}
-	// Wait for LoadWithDB to reach replay before timing the first batch:
-	// the setup before it is not the step under test, and is what stalls
-	// on a loaded host.
-	waitWhileLoading("trusted replay started", closed(replayStarted))
-	waitWhileLoading("first replay batch", closed(firstBatchReceived))
-	waitWhileLoading(
-		"the copier must persist a later batch before replay rejects the first",
-		func() bool {
-			return replayState.PrimaryChainTip().BlockNumber >
-				firstCopiedTip.BlockNumber
+	rejectedWrite := errors.New("reject the second replay batch's ledger tip")
+	started := make(chan struct{})
+	signal := sync.OnceFunc(func() { close(started) })
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	base := db.Blob()
+	db.SetBlobStore(loadReplayTipFault{
+		BlobStore:    base,
+		rejectedHash: hex.EncodeToString(blocks[rejected-1].Hash),
+		reject: func() error {
+			signal()
+			<-resume
+			return rejectedWrite
 		},
-	)
-	close(rejectReplay)
-	err := testutil.RequireReceive(
-		t, loadErr, testutil.AsyncWait, "load failure after replay rejection",
-	)
-	require.ErrorIs(t, err, rejected)
-	require.Greater(
-		t,
-		rejectedCopiedTip.BlockNumber,
-		firstCopiedTip.BlockNumber,
-	)
-	require.NotEqual(t, appliedTip.Point, rejectedCopiedTip.Point)
+	})
+	loadErr := make(chan error, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		release()
+		testutil.RequireReceive(t, finished, testutil.AsyncWait, "load cleanup")
+	})
+	go func() {
+		defer close(finished)
+		loadErr <- LoadWithDB(t.Context(), cfg, logger, dir, db)
+	}()
+	select {
+	case <-started:
+	case err := <-loadErr:
+		t.Fatalf("load returned before the second replay tip write: %v", err)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("load did not reach the second replay tip write")
+	}
+
+	appliedTip, err := db.GetTip(nil)
+	require.NoError(t, err)
+	prefix := slices.IndexFunc(blocks[:rejected-1], func(block immutable.Block) bool {
+		return block.Slot == appliedTip.Point.Slot && bytes.Equal(block.Hash, appliedTip.Point.Hash)
+	}) + 1
+	require.GreaterOrEqual(t, prefix, loadBlockBatchSize,
+		"the ledger must commit the first batch before the injected failure")
+	testutil.WaitForCondition(t, func() bool {
+		point, err := db.BlockPointByIndex(later, nil)
+		return err == nil && point.Slot == blocks[later-1].Slot &&
+			bytes.Equal(point.Hash, blocks[later-1].Hash)
+	}, testutil.AsyncWait, "the copier must commit a later batch before rejection")
+	release()
+	require.ErrorIs(t, testutil.RequireReceive(
+		t, loadErr, testutil.AsyncWait, "load failure after the tip write fails",
+	), rejectedWrite)
 
 	cm, err := chain.NewManager(t.Context(), db, nil)
 	require.NoError(t, err)
 	require.Equal(t, appliedTip, cm.PrimaryChain().Tip())
+	durableTip, err := db.GetTip(nil)
+	require.NoError(t, err)
+	require.Equal(t, appliedTip, durableTip)
+	_, err = db.BlockByIndex(uint64(prefix+1), nil) //nolint:gosec // prefix is positive
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+	requireLoadedReplayPrefix(t, db, blocks[:prefix])
+
+	_, drain := db.SetBlobStore(base)
+	drain()
+	require.NoError(t, LoadWithDB(t.Context(), cfg, logger, dir, db))
+	requireLoadedReplayPrefix(t, db, blocks)
 }
 
-// TestLoadWithDBPropagatesFullPotRewards verifies that the CIP-0163 full-pot
+// TestLoadLedgerStateConfigPropagatesFullPotRewards verifies that the CIP-0163 full-pot
 // feature gate flows from the loaded config into the load-mode ledger config,
 // so `dingo load` computes the same reward state as an enabled serve node
 // instead of the legacy residual-to-reserves behavior.
-// Not t.Parallel: this and the other TestLoadWithDB* tests swap the
-// package-level newLedgerStateForLoad / installEpochBoundarySnapshotHookForLoad
-// seams.
-func TestLoadWithDBPropagatesFullPotRewards(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stopAfterCapture := errors.New("stop after ledger config capture")
-
+func TestLoadLedgerStateConfigPropagatesFullPotRewards(t *testing.T) {
+	t.Parallel()
+	nodeCfg := previewNodeConfig(t)
 	run := func(enabled bool) ledger.LedgerStateConfig {
-		db := newTestDB(t)
-		var captured ledger.LedgerStateConfig
-		oldNewLedgerStateForLoad := newLedgerStateForLoad
-		newLedgerStateForLoad = func(
-			cfg ledger.LedgerStateConfig,
-		) (*ledger.LedgerState, error) {
-			captured = cfg
-			return nil, stopAfterCapture
+		cfg := &config.Config{
+			Network:                                "preview",
+			FullPotRewardsEnabled:                  enabled,
+			UnsafeFullPotRewardsOnStandardNetworks: enabled,
 		}
-		t.Cleanup(func() {
-			newLedgerStateForLoad = oldNewLedgerStateForLoad
-		})
-		err := LoadWithDB(
-			context.Background(),
-			&config.Config{
-				Network:                                "preview",
-				FullPotRewardsEnabled:                  enabled,
-				UnsafeFullPotRewardsOnStandardNetworks: enabled,
-			},
-			logger,
-			"unused",
-			db,
-		)
-		require.ErrorIs(t, err, stopAfterCapture)
-		return captured
+		return loadLedgerStateConfig(cfg, nodeCfg, nil, nil, nil, nil)
 	}
 
 	require.True(t, run(true).FullPotRewardsEnabled)
@@ -1340,35 +1260,20 @@ func TestLoadWithDBRejectsFullPotRewardsFromCardanoConfigNetwork(t *testing.T) {
 	}
 }
 
-// TestLoadWithDBPropagatesDelegatorInactivity verifies that load mode
+// TestLoadLedgerStateConfigPropagatesDelegatorInactivity verifies that load mode
 // (`dingo load`) sets LedgerStateConfig.DelegatorInactivityEnabled /
 // DelegatorInactivity from the operator config, matching serve mode, since a
 // mismatch between load and serve would diverge consensus on replay.
-func TestLoadWithDBPropagatesDelegatorInactivity(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stop := errors.New("stop after ledger config capture")
+func TestLoadLedgerStateConfigPropagatesDelegatorInactivity(t *testing.T) {
+	t.Parallel()
+	nodeCfg := previewNodeConfig(t)
 	run := func(enabled bool, epochs uint64) ledger.LedgerStateConfig {
-		db := newTestDB(t)
-		var captured ledger.LedgerStateConfig
-		old := newLedgerStateForLoad
-		newLedgerStateForLoad = func(cfg ledger.LedgerStateConfig) (*ledger.LedgerState, error) {
-			captured = cfg
-			return nil, stop
+		cfg := &config.Config{
+			Network:                    "preview",
+			DelegatorInactivityEnabled: enabled,
+			DelegatorInactivity:        epochs,
 		}
-		t.Cleanup(func() { newLedgerStateForLoad = old })
-		err := LoadWithDB(
-			context.Background(),
-			&config.Config{
-				Network:                    "preview",
-				DelegatorInactivityEnabled: enabled,
-				DelegatorInactivity:        epochs,
-			},
-			logger,
-			"unused",
-			db,
-		)
-		require.ErrorIs(t, err, stop)
-		return captured
+		return loadLedgerStateConfig(cfg, nodeCfg, nil, nil, nil, nil)
 	}
 	on := run(true, 90)
 	require.True(t, on.DelegatorInactivityEnabled)
@@ -1479,43 +1384,24 @@ func TestCaptureLoadGenesisSnapshot_RelayWarnsAndContinues(t *testing.T) {
 func TestLoadWithDBCapturesGenesisMarkSnapshotForShelleyGenesisStaking(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps processTrustedBlockBatchesForLoad.
-	immutableDir := copyImmutableChunkPrefix(t, slowFixtureChunks)
+	t.Parallel()
+	// An absent source stops the actual load before applying a block. The
+	// genesis capture must already be committed when source opening fails.
+	immutableDir := filepath.Join(t.TempDir(), "missing-immutable")
 
 	// File-backed: the snapshot lands in the live UTxO set, which is read
 	// back from the data directory once the load has closed it.
 	db := newFileTestDB(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// The fixture's blocks belong to preview and the genesis under test to
-	// devnet, so the replay discards them: the snapshot is captured from the
-	// genesis state alone, before any block is applied.
-	oldProcess := processTrustedBlockBatchesForLoad
-	processTrustedBlockBatchesForLoad = func(
-		_ *ledger.LedgerState,
-		ctx context.Context,
-		batches <-chan []gledger.Block,
-	) error {
-		for {
-			select {
-			case _, ok := <-batches:
-				if !ok {
-					return nil
-				}
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-	}
-	t.Cleanup(func() { processTrustedBlockBatchesForLoad = oldProcess })
-
 	cfg := &config.Config{
 		Network:       "devnet",
 		CardanoConfig: "devnet/config.json",
 	}
 
-	err := LoadWithDB(context.Background(), cfg, logger, immutableDir, db)
-	require.NoError(t, err)
+	err := LoadWithDB(t.Context(), cfg, logger, immutableDir, db)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "failed to read immutable DB")
 
 	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
 		cfg.CardanoConfig,

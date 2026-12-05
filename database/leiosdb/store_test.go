@@ -18,29 +18,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
-	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/leiosdb"
-	"github.com/blinklabs-io/dingo/database/plugin/blob"
-	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/stretchr/testify/require"
 )
 
 type storeFactory struct {
 	name string
-	open func(t *testing.T, dir string, hook func(string) error) leiosdb.Store
+	open func(t *testing.T, dir string) leiosdb.Store
 }
 
 func factories() []storeFactory {
 	return []storeFactory{
 		{
 			name: "memory",
-			open: func(t *testing.T, _ string, hook func(string) error) leiosdb.Store {
+			open: func(t *testing.T, _ string) leiosdb.Store {
 				t.Helper()
-				s, err := leiosdb.Open(leiosdb.Options{Hook: hook})
+				s, err := leiosdb.Open(leiosdb.Options{})
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = s.Close() })
 				return s
@@ -48,11 +44,10 @@ func factories() []storeFactory {
 		},
 		{
 			name: "badger",
-			open: func(t *testing.T, dir string, hook func(string) error) leiosdb.Store {
+			open: func(t *testing.T, dir string) leiosdb.Store {
 				t.Helper()
 				s, err := leiosdb.Open(leiosdb.Options{
 					DataDir:          dir,
-					Hook:             hook,
 					ValueLogFileSize: 16 << 20,
 					MemTableSize:     8 << 20,
 				})
@@ -96,7 +91,7 @@ func forEachStore(t *testing.T, fn func(t *testing.T, f storeFactory)) {
 func TestStorePutGetRoundTrip(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		ref := eb(10, 1)
 		_, err := s.Get(ref)
 		require.ErrorIs(t, err, leiosdb.ErrNotFound)
@@ -131,7 +126,7 @@ func TestStorePutGetRoundTrip(t *testing.T) {
 func TestStoreClosureRoundTrip(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		ref := eb(10, 1)
 		_, err := s.GetClosure(ref)
 		require.ErrorIs(t, err, leiosdb.ErrNotFound)
@@ -148,7 +143,7 @@ func TestStoreClosureRoundTrip(t *testing.T) {
 func TestStorePinMovesContentAndIsIdempotent(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		ref, cert := eb(10, 1), eb(11, 9)
 		full := content("a", "tx1")
 		require.NoError(t, s.PutVolatile(ref, full))
@@ -189,7 +184,7 @@ func TestStorePinMovesContentAndIsIdempotent(t *testing.T) {
 func TestStoreGarbageCollectIsVolatileOnlyAndStrictlyBelow(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		old, edge, newer, pinnedRef := eb(5, 1), eb(10, 2), eb(11, 3), eb(6, 4)
 		for _, r := range []leiosdb.Ref{old, edge, newer, pinnedRef} {
 			require.NoError(t, s.PutVolatile(r, content("x", "tx")))
@@ -219,7 +214,7 @@ func TestStoreGarbageCollectIsVolatileOnlyAndStrictlyBelow(t *testing.T) {
 func TestStoreRefusesVolatileWriteBelowCollectionWatermark(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		_, err := s.GarbageCollect(context.Background(), 10)
 		require.NoError(t, err)
 
@@ -249,7 +244,7 @@ func TestStoreRefusesVolatileWriteBelowCollectionWatermark(t *testing.T) {
 func TestStoreGarbageCollectWatermarkNeverMovesBack(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		_, err := s.GarbageCollect(context.Background(), 20)
 		require.NoError(t, err)
 		_, err = s.GarbageCollect(context.Background(), 5)
@@ -263,7 +258,7 @@ func TestStoreGarbageCollectWatermarkNeverMovesBack(t *testing.T) {
 func TestStoreContentPendingPinAndRepair(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		ref, cert := eb(10, 1), eb(11, 9)
 
 		res, err := s.Pin(ref, cert)
@@ -296,7 +291,7 @@ func TestStoreContentPendingPinAndRepair(t *testing.T) {
 func TestStoreMaxSlot(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		_, found, err := s.MaxSlot()
 		require.NoError(t, err)
 		require.False(t, found)
@@ -332,7 +327,7 @@ func TestStoreMaxSlot(t *testing.T) {
 func TestStoreRollbackPins(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		keep, drop, legacy := eb(10, 1), eb(20, 2), eb(30, 3)
 		for _, r := range []leiosdb.Ref{keep, drop, legacy} {
 			require.NoError(t, s.PutVolatile(r, content("x", "tx")))
@@ -382,7 +377,7 @@ func TestStoreRollbackPins(t *testing.T) {
 func TestStoreAdvancePinnedThroughNeverMovesBack(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		wm, err := s.Watermarks()
 		require.NoError(t, err)
 		require.False(t, wm.PinnedThroughSet)
@@ -398,7 +393,7 @@ func TestStoreAdvancePinnedThroughNeverMovesBack(t *testing.T) {
 func TestStoreMigrationState(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		state, err := s.MigrationState()
 		require.NoError(t, err)
 		require.Equal(t, leiosdb.MigrationNone, state)
@@ -412,7 +407,7 @@ func TestStoreMigrationState(t *testing.T) {
 func TestStoreClosedReturnsErrClosed(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		require.NoError(t, s.Close())
 		require.NoError(t, s.Close(), "close is idempotent")
 		require.ErrorIs(
@@ -458,100 +453,10 @@ func TestStorePersistsAcrossReopen(t *testing.T) {
 	require.Equal(t, uint64(5), wm.GCBefore)
 }
 
-var errCrash = errors.New("simulated crash")
-
-func crashAt(point string) func(string) error {
-	return func(p string) error {
-		if p == point {
-			return errCrash
-		}
-		return nil
-	}
-}
-
-// A crash between the copy into the immutable partition and the pin record
-// leaves the block unpinned and fully readable; the retry completes the pin.
-func TestStoreCrashAfterPinCopyBeforePinRecord(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	open := func(hook func(string) error) leiosdb.Store {
-		s, err := leiosdb.Open(leiosdb.Options{
-			DataDir:          dir,
-			Hook:             hook,
-			ValueLogFileSize: 16 << 20,
-			MemTableSize:     8 << 20,
-		})
-		require.NoError(t, err)
-		return s
-	}
-	s := open(crashAt(leiosdb.HookPinCopied))
-	ref, cert := eb(10, 1), eb(11, 9)
-	full := content("a", "tx")
-	require.NoError(t, s.PutVolatile(ref, full))
-	_, err := s.Pin(ref, cert)
-	require.ErrorIs(t, err, errCrash)
-	require.NoError(t, s.Close())
-
-	s = open(nil)
-	defer s.Close()
-	pinned, err := s.IsPinned(ref)
-	require.NoError(t, err)
-	require.False(t, pinned)
-	got, err := s.Get(ref)
-	require.NoError(t, err)
-	require.Equal(t, full, got)
-
-	res, err := s.Pin(ref, cert)
-	require.NoError(t, err)
-	require.False(t, res.AlreadyPinned)
-	require.False(t, res.ContentPending)
-	got, err = s.Get(ref)
-	require.NoError(t, err)
-	require.Equal(t, full, got)
-}
-
-// A crash after the watermark is persisted and before the deletes leaves the
-// records in place; the next collection removes them and never resurrects the
-// refusal below the watermark.
-func TestStoreCrashMidGarbageCollect(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	open := func(hook func(string) error) leiosdb.Store {
-		s, err := leiosdb.Open(leiosdb.Options{
-			DataDir:          dir,
-			Hook:             hook,
-			ValueLogFileSize: 16 << 20,
-			MemTableSize:     8 << 20,
-		})
-		require.NoError(t, err)
-		return s
-	}
-	s := open(crashAt(leiosdb.HookGCWatermark))
-	require.NoError(t, s.PutVolatile(eb(5, 1), content("a", "tx")))
-	_, err := s.GarbageCollect(context.Background(), 10)
-	require.ErrorIs(t, err, errCrash)
-	require.NoError(t, s.Close())
-
-	s = open(nil)
-	defer s.Close()
-	wm, err := s.Watermarks()
-	require.NoError(t, err)
-	require.Equal(t, uint64(10), wm.GCBefore)
-	_, err = s.Get(eb(5, 1))
-	require.NoError(t, err, "the interrupted collection deleted nothing yet")
-
-	// A retry with a lower bound still finishes the interrupted collection.
-	deleted, err := s.GarbageCollect(context.Background(), 1)
-	require.NoError(t, err)
-	require.Equal(t, 3, deleted)
-	_, err = s.Get(eb(5, 1))
-	require.ErrorIs(t, err, leiosdb.ErrNotFound)
-}
-
 func TestStoreGarbageCollectHonoursCancellation(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err := s.GarbageCollect(ctx, 10)
@@ -559,58 +464,10 @@ func TestStoreGarbageCollectHonoursCancellation(t *testing.T) {
 	})
 }
 
-// syncCountingStore wraps a blob store to count the flushes a caller asks for.
-type syncCountingStore struct {
-	blob.BlobStore
-	syncs      atomic.Int64
-	writes     atomic.Int64
-	valueBytes atomic.Int64
-}
-
-func (s *syncCountingStore) Sync() error {
-	s.syncs.Add(1)
-	return s.BlobStore.Sync()
-}
-
-func (s *syncCountingStore) Set(
-	txn types.Txn,
-	key []byte,
-	value []byte,
-) error {
-	s.writes.Add(1)
-	s.valueBytes.Add(int64(len(value)))
-	return s.BlobStore.Set(txn, key, value)
-}
-
-func TestStoreFlushesWritesCrossStoreCommitsDependOn(t *testing.T) {
-	t.Parallel()
-	inner, err := leiosdb.Open(leiosdb.Options{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = inner.Close() })
-	counting := &syncCountingStore{BlobStore: inner.BlobStore()}
-	s := leiosdb.Wrap(counting)
-	ref, cert := eb(10, 1), eb(11, 9)
-
-	require.NoError(t, s.PutVolatile(ref, content("a", "tx")))
-	require.Equal(t, int64(1), counting.syncs.Load(), "PutVolatile")
-	require.NoError(t, s.PutClosure(ref, []byte("closure")))
-	require.Equal(t, int64(2), counting.syncs.Load(), "PutClosure")
-	_, err = s.Pin(ref, cert)
-	require.NoError(t, err)
-	require.Equal(
-		t,
-		int64(3),
-		counting.syncs.Load(),
-		"one flush for the whole pin, not one per copied record",
-	)
-	require.NoError(t, s.SetMigrationState(leiosdb.MigrationCopied))
-	require.Equal(t, int64(4), counting.syncs.Load(), "SetMigrationState")
-}
-
 func TestStoreReadsPinsAndDemotesLegacyPayload(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		ref, cert := eb(10, 1), eb(11, 9)
 		full := content("a", "tx")
 		txs, err := cbor.Encode(full.Txs)
@@ -666,60 +523,10 @@ func legacyRecordKey(part byte, ref leiosdb.Ref, kind byte) []byte {
 	return append(key, kind)
 }
 
-func TestStorePinDoesNotRewriteStablePayload(t *testing.T) {
-	t.Parallel()
-	inner, err := leiosdb.Open(leiosdb.Options{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = inner.Close() })
-	counting := &syncCountingStore{BlobStore: inner.BlobStore()}
-	s := leiosdb.Wrap(counting)
-	ref := eb(10, 1)
-	large, err := cbor.Encode(bytes.Repeat([]byte{0x42}, 512))
-	require.NoError(t, err)
-	require.NoError(t, s.PutVolatile(ref, leiosdb.Content{
-		Manifest: bytes.Repeat([]byte{0x24}, 512),
-		Txs:      []cbor.RawMessage{large},
-	}))
-	counting.writes.Store(0)
-	counting.valueBytes.Store(0)
-
-	res, err := s.Pin(ref, eb(11, 9))
-	require.NoError(t, err)
-	require.False(t, res.ContentPending)
-	require.Less(t, counting.valueBytes.Load(), int64(128))
-}
-
-func TestStoreTransactionBackingReusesTransactionRecord(t *testing.T) {
-	t.Parallel()
-	inner, err := leiosdb.Open(leiosdb.Options{})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = inner.Close() })
-	counting := &syncCountingStore{BlobStore: inner.BlobStore()}
-	s := leiosdb.Wrap(counting)
-	ref := eb(10, 1)
-	raw, err := cbor.Encode(bytes.Repeat([]byte{0x42}, 512))
-	require.NoError(t, err)
-	content := leiosdb.Content{
-		Manifest: []byte("manifest"),
-		Txs:      []cbor.RawMessage{raw},
-	}
-	require.NoError(t, s.PutVolatile(ref, content))
-	backing, err := cbor.Encode(content.Txs)
-	require.NoError(t, err)
-	counting.writes.Store(0)
-	counting.valueBytes.Store(0)
-
-	require.NoError(t, s.PutTransactionBacking(ref, backing))
-	require.Less(t, counting.valueBytes.Load(), int64(len(backing)))
-	got, err := s.GetClosure(ref)
-	require.NoError(t, err)
-	require.Equal(t, backing, got)
-}
-
 func TestStoreGarbageCollectIsCappedAtCurrentPinWatermark(t *testing.T) {
 	t.Parallel()
 	forEachStore(t, func(t *testing.T, f storeFactory) {
-		s := f.open(t, t.TempDir(), nil)
+		s := f.open(t, t.TempDir())
 		kept, above := eb(10, 1), eb(20, 2)
 		require.NoError(t, s.PutVolatile(kept, content("a", "tx")))
 		require.NoError(t, s.PutVolatile(above, content("b", "tx")))

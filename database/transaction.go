@@ -1685,9 +1685,10 @@ func transactionContainsExactAddress(
 	exactAddress []byte,
 	txn *Txn,
 ) (bool, error) {
+	// Reference inputs only read an output; db-sync's address history
+	// leaves them out.
 	utxos := make([]*models.Utxo, 0,
-		len(tx.Inputs)+len(tx.Outputs)+len(tx.Collateral)+
-			len(tx.ReferenceInputs)+1,
+		len(tx.Inputs)+len(tx.Outputs)+len(tx.Collateral)+1,
 	)
 	for i := range tx.Inputs {
 		utxos = append(utxos, &tx.Inputs[i])
@@ -1697,9 +1698,6 @@ func transactionContainsExactAddress(
 	}
 	for i := range tx.Collateral {
 		utxos = append(utxos, &tx.Collateral[i])
-	}
-	for i := range tx.ReferenceInputs {
-		utxos = append(utxos, &tx.ReferenceInputs[i])
 	}
 	if tx.CollateralReturn != nil {
 		utxos = append(utxos, tx.CollateralReturn)

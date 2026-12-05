@@ -15,8 +15,10 @@
 package ouroboros
 
 import (
+	"context"
 	"encoding/hex"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -45,7 +47,7 @@ import (
 func TestCompleteBlockfetchClientCorrelatesRepeatedRanges(t *testing.T) {
 	recorder := testutil.RecordSpans(t)
 	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
-	tracing.SetNearTip(false)
+	tracing.SetNearTipFor(context.Background(), false)
 	writes, err := muxer.NewWriteRecorder(8)
 	require.NoError(t, err)
 	receives, err := blockfetch.NewReceiveRecorder(8)
@@ -185,21 +187,22 @@ func TestCompleteBlockfetchClientCorrelatesRepeatedRanges(t *testing.T) {
 func TestCompleteHeaderDecodeStartsAtRawArrival(t *testing.T) {
 	recorder := testutil.RecordSpans(t)
 	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
-	o := newTracingTestOuroboros(t)
-	arrival := time.Unix(1000, 0)
-	o.chainsyncArrivalNow = func() time.Time { return arrival }
-	err := o.chainsyncClientRollForwardRaw(
-		ochainsync.CallbackContext{},
-		gledger.BlockTypeConway,
-		[]byte{0xff},
-		ochainsync.Tip{},
-	)
-	require.Error(t, err)
-	spans := observationSpans(recorder, "block.header.decode")
-	require.Len(t, spans, 1)
-	require.Equal(t, arrival, spans[0].StartTime())
-	require.Equal(t, arrival, spans[0].Events()[0].Time)
-	require.Equal(t, codes.Error, spans[0].Status().Code)
+	synctest.Test(t, func(t *testing.T) {
+		o := newTracingTestOuroboros(t)
+		arrival := time.Now()
+		err := o.chainsyncClientRollForwardRaw(
+			ochainsync.CallbackContext{},
+			gledger.BlockTypeConway,
+			[]byte{0xff},
+			ochainsync.Tip{},
+		)
+		require.Error(t, err)
+		spans := observationSpans(recorder, "block.header.decode")
+		require.Len(t, spans, 1)
+		require.Equal(t, arrival, spans[0].StartTime())
+		require.Equal(t, arrival, spans[0].Events()[0].Time)
+		require.Equal(t, codes.Error, spans[0].Status().Code)
+	})
 }
 
 // Not t.Parallel: installs the process-wide tracing provider and configuration.
@@ -277,10 +280,7 @@ func TestCompleteChainsyncSendPointsIncludeAwaitedReplies(t *testing.T) {
 		)
 	}
 	point := func(i int) ocommon.Point { return ocommon.NewPoint(blocks[i].SlotNumber(), blocks[i].Hash().Bytes()) }
-	testLedgerState(
-		t,
-		f.o,
-	).SetTipForTesting(ochainsync.Tip{Point: point(2), BlockNumber: blocks[2].BlockNumber()})
+	publishTestAppliedTip(t, testLedgerState(t, f.o), ochainsync.Tip{Point: point(2), BlockNumber: blocks[2].BlockNumber()})
 	f.drainInitialRollback(t, ocommon.NewPointOrigin())
 	for range 3 {
 		require.NoError(t, f.h.RequestNext())
@@ -292,10 +292,7 @@ func TestCompleteChainsyncSendPointsIncludeAwaitedReplies(t *testing.T) {
 		t,
 		f.o.ledgerState.Chain().AddBlock(t.Context(), blocks[3], nil),
 	)
-	testLedgerState(
-		t,
-		f.o,
-	).SetTipForTesting(ochainsync.Tip{Point: point(3), BlockNumber: blocks[3].BlockNumber()})
+	publishTestAppliedTip(t, testLedgerState(t, f.o), ochainsync.Tip{Point: point(3), BlockNumber: blocks[3].BlockNumber()})
 	require.True(t, f.observe(t).IsRollForward())
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsAwaitReply())

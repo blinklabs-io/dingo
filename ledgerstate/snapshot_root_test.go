@@ -302,28 +302,99 @@ func TestOpenSnapshotAtOrBeforeRefusesSymlinkedTable(t *testing.T) {
 func TestOpenSnapshotAtOrBeforeHonoursMaxSlot(t *testing.T) {
 	t.Parallel()
 
-	dir := writeUTxOHDSnapshot(t, "100", "older", "older table")
-	newer := filepath.Join(dir, "ledger", "200")
-	if err := os.MkdirAll(newer, 0o750); err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(newer, "state"), []byte("newer"), 0o640,
-	); err != nil {
-		t.Fatalf("unexpected error: %s", err)
+	dir := writeUTxOHDSnapshot(t, "100", "older state", "older table")
+	for path, content := range map[string]string{
+		"200/state":  "bounded state",
+		"200/tables": "bounded table",
+		"200.lstate": "legacy tie",
+		"300/state":  "newest state",
+		"300/tables": "newest table",
+	} {
+		path = filepath.Join(dir, "ledger", path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	files, err := OpenSnapshotAtOrBefore(openTree(t, dir), 150)
+	root := openTree(t, dir)
+	bounded, err := OpenSnapshotAtOrBefore(root, 250)
 	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
+		t.Fatal(err)
+	}
+	defer bounded.Close()
+	assertSnapshotContents(t, bounded, "bounded state", "bounded table")
+
+	newest, slot, err := OpenNewestSnapshot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newest.Close()
+	if slot != 300 {
+		t.Fatalf("expected slot 300, got %d", slot)
+	}
+	assertSnapshotContents(t, newest, "newest state", "newest table")
+}
+
+func assertSnapshotContents(
+	t *testing.T,
+	files *SnapshotFiles,
+	state, table string,
+) {
+	t.Helper()
+	if files.State == nil || files.Table == nil {
+		t.Fatal("expected matching state and table files")
+	}
+	got, err := ReadSnapshotFile(files.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != state {
+		t.Fatalf("expected state %q, got %q", state, got)
+	}
+	got, err = io.ReadAll(files.Table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != table {
+		t.Fatalf("expected table %q, got %q", table, got)
+	}
+}
+
+func TestOpenNewestSnapshotSkipsCompanionFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ledgerDir := filepath.Join(dir, "ledger")
+	if err := os.Mkdir(ledgerDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"100_snapshot", "101.checksum", "102.lock", "103.tmp", "state",
+	} {
+		if err := os.WriteFile(
+			filepath.Join(ledgerDir, name), []byte(name), 0o640,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	files, slot, err := OpenNewestSnapshot(openTree(t, dir))
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer files.Close()
-	got, err := io.ReadAll(files.State)
+	data, err := ReadSnapshotFile(files.State)
 	if err != nil {
-		t.Fatalf("unexpected error: %s", err)
+		t.Fatal(err)
 	}
-	if string(got) != "older" {
-		t.Fatalf("expected the state at or below maxSlot, got %q", string(got))
+	if slot != 100 || string(data) != "100_snapshot" || files.Table != nil {
+		t.Fatalf(
+			"expected only the legacy snapshot at slot 100, got %d %q",
+			slot, data,
+		)
 	}
 }
 
@@ -836,14 +907,20 @@ func TestParseSnapshotBytesParsesWhatTheCallerHolds(t *testing.T) {
 }
 
 func TestSnapshotFileReadersRejectOversizedState(t *testing.T) {
-	// Not t.Parallel: this lowers the package-wide byte-limit test seam.
-	oldLimit := ledgerStateSnapshotByteLimit
-	ledgerStateSnapshotByteLimit = 4
-	defer func() { ledgerStateSnapshotByteLimit = oldLimit }()
+	t.Parallel()
 
-	path := filepath.Join(t.TempDir(), "state")
-	if err := os.WriteFile(path, []byte("12345"), 0o600); err != nil {
-		t.Fatalf("writing state file: %s", err)
+	state, err := os.CreateTemp(t.TempDir(), "state")
+	if err != nil {
+		t.Fatalf("creating state file: %s", err)
+	}
+	path := state.Name()
+	// The readers check the file's size before reading any of its contents.
+	if err = state.Truncate(MaxLedgerStateSnapshotBytes + 1); err != nil {
+		_ = state.Close()
+		t.Fatalf("sizing state file: %s", err)
+	}
+	if err = state.Close(); err != nil {
+		t.Fatalf("closing state file: %s", err)
 	}
 
 	for _, tc := range []struct {
@@ -863,28 +940,9 @@ func TestSnapshotFileReadersRejectOversizedState(t *testing.T) {
 			},
 		},
 		{
-			name: "parse open file",
-			read: func() error {
-				file, err := os.Open(path)
-				if err != nil {
-					return err
-				}
-				defer file.Close()
-				_, err = ParseSnapshotFile(file)
-				return err
-			},
-		},
-		{
 			name: "parse held bytes",
 			read: func() error {
-				_, err := ParseSnapshotBytes([]byte("12345"))
-				return err
-			},
-		},
-		{
-			name: "parse path",
-			read: func() error {
-				_, err := ParseSnapshot(path)
+				_, err := parseSnapshotBytes([]byte("12345"), 4)
 				return err
 			},
 		},

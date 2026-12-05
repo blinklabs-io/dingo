@@ -148,8 +148,7 @@ func (c utxoCandidates) intersect(other utxoCandidates) utxoCandidates {
 	if other.narrower(c) {
 		out.all, out.patterns = other.all, other.patterns
 	}
-	if len(other.assets) > 0 &&
-		(len(c.assets) == 0 || len(other.assets) < len(c.assets)) {
+	if assetsNarrower(other.assets, c.assets) {
 		out.assets = other.assets
 	}
 	return out
@@ -251,22 +250,17 @@ func validateUtxoPredicateChildren(n *utxoPredicateNode, depth int) error {
 	return nil
 }
 
-// outputPatternCandidates bounds a TxOutputPattern by its address and by an
-// asset pattern that names a policy. An empty pattern bounds nothing; an
-// address pattern with no field set is unevaluable and matches no output.
+// outputPatternCandidates bounds a TxOutputPattern by its address and by its
+// asset pattern, which bounds the outputs to those holding a native asset
+// even when it names neither a policy nor an asset name. A pattern with
+// neither an address nor an asset bounds nothing; an address pattern with no
+// field set is unevaluable and matches no output.
 func outputPatternCandidates(
 	pat *utxorpcCardano.TxOutputPattern,
 ) (utxoCandidates, error) {
 	var assets []models.UtxoAssetPattern
-	if asset := pat.GetAsset(); len(asset.GetPolicyId()) > 0 {
-		// An empty name matches every name under the policy.
-		var name []byte
-		if len(asset.GetAssetName()) > 0 {
-			name = asset.GetAssetName()
-		}
-		assets = []models.UtxoAssetPattern{
-			{PolicyID: asset.GetPolicyId(), Name: name},
-		}
+	if asset := pat.GetAsset(); asset != nil {
+		assets = []models.UtxoAssetPattern{utxoAssetPattern(asset)}
 	}
 	addr := pat.GetAddress()
 	if addr == nil {
@@ -277,4 +271,44 @@ func outputPatternCandidates(
 		return utxoCandidates{}, err
 	}
 	return utxoCandidates{patterns: patterns, assets: assets}, nil
+}
+
+// utxoAssetPattern is the asset holding query form of an AssetPattern. An
+// empty policy id or asset name matches every value, as
+// assetPatternFieldMatches describes.
+func utxoAssetPattern(asset *utxorpcCardano.AssetPattern) models.UtxoAssetPattern {
+	var p models.UtxoAssetPattern
+	if len(asset.GetPolicyId()) > 0 {
+		p.PolicyID = asset.GetPolicyId()
+	}
+	if len(asset.GetAssetName()) > 0 {
+		p.Name = asset.GetAssetName()
+	}
+	return p
+}
+
+// assetsNarrower reports whether the asset bound a admits fewer outputs than
+// b is likely to. An empty bound admits every output, and a bound with a
+// pattern that admits any native asset admits every output holding one.
+func assetsNarrower(a, b []models.UtxoAssetPattern) bool {
+	if len(a) == 0 {
+		return false
+	}
+	if len(b) == 0 {
+		return true
+	}
+	aAny, bAny := holdsAnyAssetPattern(a), holdsAnyAssetPattern(b)
+	if aAny != bAny {
+		return bAny
+	}
+	return len(a) < len(b)
+}
+
+func holdsAnyAssetPattern(patterns []models.UtxoAssetPattern) bool {
+	for _, p := range patterns {
+		if len(p.PolicyID) == 0 && p.Name == nil {
+			return true
+		}
+	}
+	return false
 }

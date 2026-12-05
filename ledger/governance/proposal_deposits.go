@@ -102,7 +102,7 @@ func proposalDepositAccountActive(
 // (internal/test/conformance/state_manager.go,
 // activeProposalDeposits/credentialVotingStake) implements the same rule
 // locally for NoConfidence/UpdateCommittee ratification; this is the production
-// counterpart that LoadDRepVotingState folds into every DRep-gated action's
+// counterpart that DRep tallying folds into every DRep-gated action's
 // tally.
 //
 // The return account's own active/CIP-0163 expiry gates are applied the

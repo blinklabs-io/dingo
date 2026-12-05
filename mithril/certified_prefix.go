@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
@@ -110,6 +111,40 @@ func ResolveCertifiedImmutablePrefix(
 			lastImmutable, artifact.Beacon.ImmutableFileNumber,
 		)
 	}
+	if bcfg.DownloadDir != "" {
+		if err := os.MkdirAll(bcfg.DownloadDir, extractDirMode); err != nil {
+			return nil, fmt.Errorf(
+				"creating certified prefix download directory: %w", err,
+			)
+		}
+	}
+	downloadRoot, owned, err := createBootstrapDir(
+		bcfg.DownloadDir,
+		"dingo-mithril-certified-prefix-"+truncateDigest(artifact.Hash)+"-*",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("creating certified prefix directory: %w", err)
+	}
+	defer func() {
+		if cleanupErr := owned.cleanup(); cleanupErr != nil {
+			retPrefix = nil
+			retErr = errors.Join(retErr, cleanupErr)
+		}
+	}()
+	bcfg.DownloadDir = downloadRoot
+	dcfg, closeDigestClient, err := withOneShotDownloadClient(
+		bcfg, url, downloadRoot, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	digests, err := fetchVerifiedDigests(
+		ctx, client, dcfg, artifact, downloadRoot,
+	)
+	closeDigestClient()
+	if err != nil {
+		return nil, err
+	}
 
 	feedCfg := ChunkFeedConfig{
 		Bootstrap:      bcfg,
@@ -119,7 +154,7 @@ func ResolveCertifiedImmutablePrefix(
 		RawBlocks:      true,
 	}
 	feed, err := newVerifiedChunkFeed(
-		ctx, feedCfg, bcfg, client, artifact, nil,
+		ctx, feedCfg, bcfg, client, artifact, digests,
 	)
 	if err != nil {
 		return nil, err
@@ -132,7 +167,7 @@ func ResolveCertifiedImmutablePrefix(
 	}()
 
 	prefixDigests, err := certifiedPrefixDigests(
-		feed.digests, lastImmutable,
+		digests, lastImmutable,
 	)
 	if err != nil {
 		return nil, err

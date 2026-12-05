@@ -152,7 +152,7 @@ type extractConfig struct {
 	cleanupStaging    func(*bootstrapDir) error
 }
 
-// ExtractOption configures how ExtractArchive treats its destination.
+// ExtractOption configures the destination policy for archive extraction.
 type ExtractOption func(*extractConfig)
 
 // WithMergeIntoDestination extracts directly into the destination, adding to
@@ -180,9 +180,9 @@ func WithReplaceDestination() ExtractOption {
 	return func(c *extractConfig) { c.replace = true }
 }
 
-// WithZstdLimits overrides the decoder resource limits for an extraction.
-// Both values must be positive; zero keeps the safe defaults.
-func WithZstdLimits(maxWindow, maxMemory uint64) ExtractOption {
+// withZstdLimits overrides the decoder resource limits for an extraction.
+// A zero value keeps the safe default.
+func withZstdLimits(maxWindow, maxMemory uint64) ExtractOption {
 	return func(c *extractConfig) {
 		if maxWindow > 0 {
 			c.maxZstdWindowSize = maxWindow

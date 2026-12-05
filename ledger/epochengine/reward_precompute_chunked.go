@@ -34,7 +34,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/rewards"
 )
 
-// rewardPrecomputeChunkPools is the default number of pools processed, with
+// rewardPrecomputeChunkPools is the maximum number of pools processed, with
 // their delegators, per chunk transaction. A mainnet pool set (roughly 2,700
 // pools) splits into on the order of dozens of chunks at this size; each
 // chunk's own delegator count then bounds that chunk's cost, rather than the
@@ -70,13 +70,8 @@ func RewardPrecomputeChunkEnd(
 	return end
 }
 
-// RewardPrecomputeChunkSize returns the configured chunk size, or the
-// default. Tests set rewardPrecomputeChunkPoolsOverride to force many small
-// chunks over a small fixture pool set.
+// RewardPrecomputeChunkSize returns the maximum number of pools in a chunk.
 func (e *Engine) RewardPrecomputeChunkSize() int {
-	if override := e.host.PrecomputeChunkPools(); override > 0 {
-		return override
-	}
 	return rewardPrecomputeChunkPools
 }
 
@@ -646,7 +641,6 @@ func (e *Engine) StakeRewardPrecomputeChunksInTxn(ctx context.Context,
 		if err := saveRewardPrecomputeCursor(ldb, txn, cursor); err != nil {
 			return false, err
 		}
-		e.host.RewardPrecomputeChunkDone(startIndex, len(round.PoolInputs))
 	}
 	return false, nil
 }
@@ -873,7 +867,6 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 			*total -= amount
 		}
 	}
-	e.host.RewardPrecomputeBeforeSave()
 	if err := ldb.SaveRewardPoolOutputs(poolOutputs, txn); err != nil {
 		return 0, fmt.Errorf("save reward pool output chunk: %w", err)
 	}

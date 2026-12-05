@@ -1182,7 +1182,7 @@ func downloadDigestsArchive(
 		filepath.Base("digests-"+truncateDigest(artifact.Hash)),
 	)
 	var published os.FileInfo
-	if _, err := extractArchiveFile(
+	if err := extractArchiveFile(
 		ctx,
 		archiveFile,
 		archivePath,
@@ -1279,7 +1279,7 @@ func downloadImmutables(
 	// the-bare-path step would itself be a TOCTOU window: a symlink
 	// swapped in for it between this function returning and the first
 	// download would be followed by whatever opens it next. Instead,
-	// DownloadSnapshot (called once per archive) creates and verifies its
+	// downloadSnapshot (called once per archive) creates and verifies its
 	// own DestDir through a handle on its parent every time it runs,
 	// closing that window at the point it actually matters.
 	archiveDir := filepath.Join(
@@ -1605,7 +1605,7 @@ func newImmutableProgressWithContext(
 // archive, then removes the archive file to bound disk usage.
 //
 // The download, the extraction, and the removal are all anchored to the
-// same directory handle DownloadSnapshot's internal directory verification
+// same directory handle downloadSnapshot's internal directory verification
 // opens on archiveDir, rather than each re-resolving archiveDir by name.
 // archiveDir is shared by every archive this pool downloads and is deleted
 // out from under the process on every success (see the comment below), so a
@@ -1686,7 +1686,7 @@ func fetchImmutableArchive(
 			),
 		)
 	}
-	if _, err := extractArchiveFile(
+	if err := extractArchiveFile(
 		ctx, file, archivePath, extractDir, extractLogger,
 		extractOpts...,
 	); err != nil {
@@ -1746,14 +1746,14 @@ func verifyRetainedImmutableArchive(
 	}
 	limits.maxTotalBytes = 3 * immutable.ChunkArchiveMaxEntry
 	var size int64
-	_, err = extractArchiveFile(
+	err = extractArchiveFile(
 		ctx,
 		file,
 		file.Name(),
 		"",
 		slog.New(slog.DiscardHandler),
 		withDecoderBudget(cfg.decoderBudget),
-		WithZstdLimits(immutable.ChunkArchiveMaxWindow, 0),
+		withZstdLimits(immutable.ChunkArchiveMaxWindow, 0),
 		withArchiveLimits(
 			withBootstrapExtractionBudget(limits, cfg.extractionBudget),
 		),
@@ -1831,7 +1831,7 @@ func fetchRetainedImmutableArchive(
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return 0, false, err
 		}
-		_, err := extractArchiveFile(ctx, file, stage, extractDir, logger,
+		err := extractArchiveFile(ctx, file, stage, extractDir, logger,
 			WithMergeIntoDestination(),
 			withDecoderBudget(cfg.decoderBudget),
 			withArchiveLimits(withBootstrapExtractionBudget(
@@ -1911,7 +1911,7 @@ func extractRetainedImmutableArchive(
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return 0, false, err
 	}
-	_, err := extractArchiveFile(ctx, file, name, extractDir, logger,
+	err := extractArchiveFile(ctx, file, name, extractDir, logger,
 		WithMergeIntoDestination(),
 		withDecoderBudget(cfg.decoderBudget),
 		withArchiveLimits(withBootstrapExtractionBudget(
@@ -1997,8 +1997,8 @@ func checkImmutableTrio(
 // can be repointed once the download is under way.
 func openImmutableRoot(extractDir string) (string, *os.Root, error) {
 	cleanDir := filepath.Clean(extractDir)
-	// The same check ExtractArchive applies to its own destination. This runs
-	// first, so without it the accumulation root would be created through a
+	// Apply the extraction directory check before creating the accumulation
+	// root. Otherwise it would be created through a
 	// symlinked extraction directory and only the later extraction would
 	// notice — after the fact, and after creating a directory in whatever the
 	// link pointed at.
@@ -2220,7 +2220,7 @@ func downloadAncillaryV2(
 	}
 	if err != nil {
 		// The destination path, not the (empty) return of a failed download:
-		// DownloadSnapshot resumes, so a failed attempt leaves a partial file
+		// downloadSnapshot resumes, so a failed attempt leaves a partial file
 		// there for Cleanup to remove.
 		//
 		// Asked of the downloader rather than assembled here, so the two
@@ -2265,7 +2265,7 @@ func downloadAncillaryV2(
 	// Replace: the resume path above may have removed an unverified
 	// extraction, but an interrupted run can still leave one behind.
 	var published os.FileInfo
-	if _, extractErr := extractArchiveFile(
+	if extractErr := extractArchiveFile(
 		ctx,
 		archiveFile,
 		ancillaryPath,

@@ -212,7 +212,7 @@ func TestDiscoverLedgerPeers_NotSharableBeforeConnection(t *testing.T) {
 			currentSlot: 1000,
 		},
 	})
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	peers := pg.GetPeers()
 	require.Len(t, peers, 1)
 	require.Equal(t, PeerSource(PeerSourceP2PLedger), peers[0].Source)

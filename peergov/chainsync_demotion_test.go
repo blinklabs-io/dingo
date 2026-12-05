@@ -19,8 +19,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -194,10 +194,14 @@ func TestHandleConnectionClosedEvent_ChainsyncDemotionDialsColdAlternate(
 
 func newDemotionTestGovernor(t *testing.T) (*PeerGovernor, *Peer) {
 	t.Helper()
+	bus := newMockEventBus()
+	t.Cleanup(bus.Close)
 	pg := NewPeerGovernor(PeerGovernorConfig{
-		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		EventBus: newMockEventBus(),
+		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus:        bus,
+		DisableOutbound: true,
 	})
+	t.Cleanup(func() { _ = pg.Stop(context.Background()) })
 	seedTopologyPeer(
 		pg,
 		"44.0.0.1:3001",
@@ -235,9 +239,6 @@ func publishInboundFrom(pg *PeerGovernor, addr string) {
 func TestInboundArrivalKeepsChainsyncDemotionBackoff(t *testing.T) {
 	t.Parallel()
 	pg, peer := newDemotionTestGovernor(t)
-	pg.afterFunc = func(time.Duration, func()) func() bool {
-		return func() bool { return true }
-	}
 	closePeerWithReason(
 		pg,
 		peer,
@@ -257,45 +258,45 @@ func TestInboundArrivalKeepsChainsyncDemotionBackoff(t *testing.T) {
 // otherwise its first fork header pins the Limit on Eagerness again.
 func TestChainsyncDemotionWithholdsUpstreamUntilItEnds(t *testing.T) {
 	t.Parallel()
-	pg, peer := newDemotionTestGovernor(t)
-	var release func()
-	var releaseAfter time.Duration
-	pg.afterFunc = func(d time.Duration, f func()) func() bool {
-		releaseAfter, release = d, f
-		return func() bool { return true }
-	}
-	closePeerWithReason(
-		pg,
-		peer,
-		CloseReasonPatienceExhausted,
-	)
-	require.NotNil(t, release, "the end of the demotion must be scheduled")
+	synctest.Test(t, func(t *testing.T) {
+		pg, peer := newDemotionTestGovernor(t)
+		closePeerWithReason(pg, peer, CloseReasonPatienceExhausted)
 
-	pg.mu.Lock()
-	assert.Equal(t, peer.ReconnectDelay, releaseAfter)
-	peer.Connection = &PeerConnection{
-		Id:       outboundTestConnId(),
-		IsClient: true,
-	}
-	pg.withholdDeniedUpstreamLocked(peer)
-	assert.True(t, peer.Connection.UpstreamWithheld)
-	assert.False(t, chainSelectionEligible(
-		peer.Source,
-		pg.selectionConnLocked(peer),
-	))
-	// The demotion has ended by the time the timer fires.
-	peer.ChainsyncDemotedUntil = time.Now().Add(-time.Second)
-	pg.mu.Unlock()
+		pg.mu.Lock()
+		delay := peer.ReconnectDelay
+		deadline := peer.ChainsyncDemotedUntil
+		peer.Connection = &PeerConnection{
+			Id:       outboundTestConnId(),
+			IsClient: true,
+		}
+		pg.withholdDeniedUpstreamLocked(peer)
+		assert.True(t, peer.Connection.UpstreamWithheld)
+		assert.False(t, chainSelectionEligible(
+			peer.Source,
+			pg.selectionConnLocked(peer),
+		))
+		pg.mu.Unlock()
+		require.Positive(t, delay)
+		require.Equal(t, delay, time.Until(deadline))
 
-	release()
+		time.Sleep(delay - time.Nanosecond)
+		synctest.Wait()
+		pg.mu.Lock()
+		assert.True(t, peer.Connection.UpstreamWithheld)
+		assert.NotNil(t, pg.demotionReleases[peer],
+			"the timer must still be pending before the deadline")
+		pg.mu.Unlock()
 
-	pg.mu.Lock()
-	defer pg.mu.Unlock()
-	assert.False(t, peer.Connection.UpstreamWithheld)
-	assert.True(t, chainSelectionEligible(
-		peer.Source,
-		pg.selectionConnLocked(peer),
-	))
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		assert.False(t, peer.Connection.UpstreamWithheld)
+		assert.True(t, chainSelectionEligible(
+			peer.Source,
+			pg.selectionConnLocked(peer),
+		))
+	})
 }
 
 // The connection manager records the local reason before teardown, so a
@@ -303,9 +304,6 @@ func TestChainsyncDemotionWithholdsUpstreamUntilItEnds(t *testing.T) {
 func TestChainsyncDemotionSurvivesTransportError(t *testing.T) {
 	t.Parallel()
 	pg, peer := newDemotionTestGovernor(t)
-	pg.afterFunc = func(time.Duration, func()) func() bool {
-		return func() bool { return true }
-	}
 	closePeerWithReasonAndError(
 		pg,
 		peer,
@@ -324,32 +322,33 @@ func TestChainsyncDemotionSurvivesTransportError(t *testing.T) {
 // does nothing once the governor has stopped.
 func TestStopCancelsChainsyncDemotionRelease(t *testing.T) {
 	t.Parallel()
-	pg, peer := newDemotionTestGovernor(t)
-	var release func()
-	stopped := false
-	pg.afterFunc = func(_ time.Duration, f func()) func() bool {
-		release = f
-		return func() bool { stopped = true; return true }
-	}
-	closePeerWithReason(pg, peer, CloseReasonPatienceExhausted)
-	require.NotNil(t, release)
-	pg.mu.Lock()
-	peer.Connection = &PeerConnection{
-		Id:               outboundTestConnId(),
-		IsClient:         true,
-		UpstreamWithheld: true,
-	}
-	peer.ChainsyncDemotedUntil = time.Now().Add(-time.Second)
-	pg.mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		pg, peer := newDemotionTestGovernor(t)
+		closePeerWithReason(pg, peer, CloseReasonPatienceExhausted)
+		pg.mu.Lock()
+		release := pg.demotionReleases[peer]
+		deadline := peer.ChainsyncDemotedUntil
+		peer.Connection = &PeerConnection{
+			Id:               outboundTestConnId(),
+			IsClient:         true,
+			UpstreamWithheld: true,
+		}
+		pg.mu.Unlock()
+		require.NotNil(t, release)
 
-	require.NoError(t, pg.Stop(context.Background()))
-	release()
+		require.NoError(t, pg.Stop(context.Background()))
+		require.False(t, release.timer.Stop(), "Stop must cancel the timer")
 
-	assert.True(t, stopped, "Stop must cancel the release timer")
-	pg.mu.Lock()
-	defer pg.mu.Unlock()
-	assert.True(t, peer.Connection.UpstreamWithheld,
-		"a release after Stop must not change the stopped governor")
+		time.Sleep(time.Until(deadline))
+		// Exercise the callback with the retired release as if it had
+		// already started when Stop canceled the timer.
+		pg.endChainsyncDemotion(peer, release)
+
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		assert.True(t, peer.Connection.UpstreamWithheld,
+			"a release after Stop must not change the stopped governor")
+	})
 }
 
 // Recovery redials skip a demoted peer, so its slot goes to an alternate.
@@ -436,33 +435,33 @@ func TestOutboundConnectionDuringDemotionIsWithheld(t *testing.T) {
 // open but is not a chain selection source until the demotion ends.
 func TestRealInboundArrivalDuringChainsyncDemotionIsWithheld(t *testing.T) {
 	t.Parallel()
-	f := newWithholdFixture(t, PeerSourceTopologyLocalRoot)
-	var release func()
-	f.pg.afterFunc = func(_ time.Duration, fn func()) func() bool {
-		release = fn
-		return func() bool { return true }
-	}
-	f.pg.mu.Lock()
-	peer := f.pg.peers[0]
-	peer.Reconnecting = true
-	f.pg.mu.Unlock()
-	closePeerWithReason(f.pg, peer, CloseReasonEagernessStandoffLost)
-	require.NotNil(t, release)
+	synctest.Test(t, func(t *testing.T) {
+		conn, _ := newGovernorTestConnectionPair(t, closeLockConnId(0))
+		f := newWithholdFixtureForConnection(t, PeerSourceTopologyLocalRoot, conn)
+		t.Cleanup(func() { _ = f.pg.Stop(context.Background()) })
+		f.pg.mu.Lock()
+		peer := f.pg.peers[0]
+		peer.Reconnecting = true
+		f.pg.mu.Unlock()
+		closePeerWithReason(f.pg, peer, CloseReasonEagernessStandoffLost)
 
-	f.pg.handleInboundConnectionEvent(f.arrival)
+		f.pg.handleInboundConnectionEvent(f.arrival)
 
-	require.NotNil(t, f.pg.GetPeers()[0].Connection,
-		"the connection stays open for downstream use")
-	assert.False(t, f.pg.IsChainSelectionEligible(f.connId))
-	assert.False(t, nextEligibilityOf(t, f).Eligible)
+		require.NotNil(t, f.pg.GetPeers()[0].Connection,
+			"the connection stays open for downstream use")
+		assert.False(t, f.pg.IsChainSelectionEligible(f.connId))
+		assert.False(t, nextEligibilityOf(t, f).Eligible)
 
-	f.pg.mu.Lock()
-	peer.ChainsyncDemotedUntil = time.Now().Add(-time.Second)
-	f.pg.mu.Unlock()
-	release()
+		f.pg.mu.Lock()
+		remaining := time.Until(peer.ChainsyncDemotedUntil)
+		f.pg.mu.Unlock()
+		require.Positive(t, remaining)
+		time.Sleep(remaining)
+		synctest.Wait()
 
-	assert.True(t, f.pg.IsChainSelectionEligible(f.connId))
-	assert.True(t, nextEligibilityOf(t, f).Eligible)
+		assert.True(t, f.pg.IsChainSelectionEligible(f.connId))
+		assert.True(t, nextEligibilityOf(t, f).Eligible)
+	})
 }
 
 // nextEligibilityOf skips events for connections other than the fixture's,
@@ -484,24 +483,32 @@ func nextEligibilityOf(
 // scheduled again: Stop cancelled the first one.
 func TestStartReschedulesActiveDemotionRelease(t *testing.T) {
 	t.Parallel()
-	pg, peer := newDemotionTestGovernor(t)
-	var mu sync.Mutex
-	var scheduled []time.Duration
-	pg.afterFunc = func(d time.Duration, _ func()) func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		scheduled = append(scheduled, d)
-		return func() bool { return true }
-	}
-	closePeerWithReason(pg, peer, CloseReasonPatienceExhausted)
-	require.NoError(t, pg.Stop(context.Background()))
+	synctest.Test(t, func(t *testing.T) {
+		pg, peer := newDemotionTestGovernor(t)
+		closePeerWithReason(pg, peer, CloseReasonPatienceExhausted)
+		pg.mu.Lock()
+		deadline := peer.ChainsyncDemotedUntil
+		peer.Connection = &PeerConnection{
+			Id:               outboundTestConnId(),
+			IsClient:         true,
+			UpstreamWithheld: true,
+		}
+		pg.mu.Unlock()
+		time.Sleep(time.Until(deadline) / 2)
+		require.NoError(t, pg.Stop(context.Background()))
+		require.NoError(t, pg.Start(t.Context()))
 
-	require.NoError(t, pg.Start(t.Context()))
-	t.Cleanup(func() { _ = pg.Stop(context.Background()) })
+		time.Sleep(time.Until(deadline) - time.Nanosecond)
+		synctest.Wait()
+		pg.mu.Lock()
+		assert.True(t, peer.Connection.UpstreamWithheld)
+		assert.NotNil(t, pg.demotionReleases[peer])
+		pg.mu.Unlock()
 
-	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, scheduled, 2)
-	assert.Positive(t, scheduled[1])
-	assert.LessOrEqual(t, scheduled[1], scheduled[0])
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		assert.False(t, peer.Connection.UpstreamWithheld)
+	})
 }

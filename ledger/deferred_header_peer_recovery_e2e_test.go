@@ -105,7 +105,7 @@ func TestDeferredHeaderFailureDeniesOnlySupplyingPeerAndKeepsHonestPeerEligible(
 	peerGov := peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 		Logger: logger,
 	})
-	harnessMempool, err := mempool.NewMempool(mempool.MempoolConfig{
+	harnessMempool, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger:          logger,
 		PromRegistry:    prometheus.NewRegistry(),
 		Validator:       fixture.Ledger,
@@ -120,8 +120,8 @@ func TestDeferredHeaderFailureDeniesOnlySupplyingPeerAndKeepsHonestPeerEligible(
 		LedgerState:    fixture.Ledger,
 		ChainLedger:    chainLedger,
 		NetworkMagic:   ouroboros_mock.MockNetworkMagic,
-		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
-		ChainsyncState: chainsync.NewState(bus, fixture.Ledger),
+		Mempool:        harnessMempool,
+		ChainsyncState: chainsync.NewStateWithConfig(bus, fixture.Ledger, chainsync.DefaultConfig()),
 		ConnManager:    connManager,
 		PeerGov:        peerGov,
 	})

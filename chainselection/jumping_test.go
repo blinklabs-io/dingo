@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -131,24 +132,25 @@ func TestChainSyncJumpingCorroboratesDynamoWithoutJumperStreams(t *testing.T) {
 // jumper's live connection, not header traffic, shows it is still there.
 func TestChainSyncJumpingRecordOutlivesStaleTipThreshold(t *testing.T) {
 	t.Parallel()
-	dynamo := corrConn(1)
-	jumperA := corrConn(2)
-	jumperB := corrConn(3)
-	cs := newJumpingSelector(true, dynamo)
-	now := time.Unix(1_700_000_000, 0)
-	cs.nowFn = func() time.Time { return now }
-	feedLoEChainFrom(cs, dynamo, "c", 1, 12)
-	require.True(t, jumpTo(cs, jumperA, dynamo, 10))
-	require.True(t, jumpTo(cs, jumperB, dynamo, 10))
-	require.True(t, cs.ShouldApplyIngress(dynamo))
 
-	now = now.Add(cs.config.StaleTipThreshold + time.Second)
-	feedLoEChainFrom(cs, dynamo, "c", 13, 13)
-	require.True(
-		t,
-		cs.ShouldApplyIngress(dynamo),
-		"jump records past the stale-tip threshold must still vouch",
-	)
+	synctest.Test(t, func(t *testing.T) {
+		dynamo := corrConn(1)
+		jumperA := corrConn(2)
+		jumperB := corrConn(3)
+		cs := newJumpingSelector(true, dynamo)
+		feedLoEChainFrom(cs, dynamo, "c", 1, 12)
+		require.True(t, jumpTo(cs, jumperA, dynamo, 10))
+		require.True(t, jumpTo(cs, jumperB, dynamo, 10))
+		require.True(t, cs.ShouldApplyIngress(dynamo))
+
+		time.Sleep(cs.config.StaleTipThreshold + time.Second)
+		feedLoEChainFrom(cs, dynamo, "c", 13, 13)
+		require.True(
+			t,
+			cs.ShouldApplyIngress(dynamo),
+			"jump records past the stale-tip threshold must still vouch",
+		)
+	})
 }
 
 // An agreement that raced its connection's removal can store a record after

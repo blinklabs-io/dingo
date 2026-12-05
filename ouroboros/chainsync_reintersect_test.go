@@ -16,7 +16,6 @@ package ouroboros
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -45,6 +44,7 @@ type reintersectFixture struct {
 	connId    ouroboros.ConnectionId
 	intersect ocommon.Point
 	logger    *slog.Logger
+	results   chan string
 
 	findIntersects atomic.Int32
 	rollForwards   atomic.Int32
@@ -62,12 +62,44 @@ type reintersectFixture struct {
 	// AwaitReply and has not yet answered with a block; see answerParked.
 	parked []*ochainsync.Server
 
-	mu           sync.Mutex
-	offered      [][]ocommon.Point
-	needRollback bool
+	mu                  sync.Mutex
+	offered             [][]ocommon.Point
+	needRollback        bool
+	observeIntersection func()
 	// ledgerEvents records the rollback and session-reopen events reaching
 	// the ledger's chainsync stream, in order: "rollback" or "reopened".
 	ledgerEvents []string
+}
+
+type reintersectResultHandler struct {
+	results chan<- string
+}
+
+func (h reintersectResultHandler) Enabled(context.Context, slog.Level) bool {
+	return true
+}
+
+func (h reintersectResultHandler) WithAttrs([]slog.Attr) slog.Handler {
+	return h
+}
+
+func (h reintersectResultHandler) WithGroup(string) slog.Handler {
+	return h
+}
+
+func (h reintersectResultHandler) Handle(
+	_ context.Context,
+	record slog.Record,
+) error {
+	switch record.Message {
+	case "re-intersected chainsync in place",
+		"chainsync re-intersect failed on a closed connection":
+		select {
+		case h.results <- record.Message:
+		default:
+		}
+	}
+	return nil
 }
 
 func newReintersectFixture(
@@ -75,7 +107,8 @@ func newReintersectFixture(
 	timeout time.Duration,
 ) *reintersectFixture {
 	t.Helper()
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	results := make(chan string, 32)
+	logger := slog.New(reintersectResultHandler{results: results})
 	bus := event.NewEventBus(nil, logger)
 	t.Cleanup(bus.Close)
 	cm := connmanager.NewConnectionManager(
@@ -96,6 +129,7 @@ func newReintersectFixture(
 		cm:        cm,
 		intersect: ls.PrimaryChainTip().Point,
 		logger:    logger,
+		results:   results,
 	}
 	f.o = newOuroboros(OuroborosConfig{EventBus: bus, Logger: logger})
 	f.o.eventBus = bus
@@ -119,7 +153,7 @@ func newReintersectFixture(
 
 	client := f.dial(t)
 	f.connId = client.Id()
-	f.state = dchainsync.NewState(bus, nil)
+	f.state = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, f.state.AddClientConnId(f.connId))
 	f.o.chainsyncState = f.state
 	f.o.SubscribeChainsyncResync(t.Context())
@@ -186,7 +220,23 @@ func (f *reintersectFixture) dial(t *testing.T) *ouroboros.Connection {
 	}()
 	clientConfig := ochainsync.NewConfig(
 		ochainsync.WithPipelineLimit(4),
-		ochainsync.WithIntersectFoundFunc(f.o.chainsyncClientIntersectFound),
+		ochainsync.WithIntersectFoundFunc(func(
+			cb ochainsync.CallbackContext,
+			point ocommon.Point,
+			tip ochainsync.Tip,
+		) error {
+			if err := f.o.chainsyncClientIntersectFound(cb, point, tip); err != nil {
+				return err
+			}
+			f.mu.Lock()
+			observe := f.observeIntersection
+			f.observeIntersection = nil
+			f.mu.Unlock()
+			if observe != nil {
+				observe()
+			}
+			return nil
+		}),
 		ochainsync.WithRollForwardRawFunc(func(
 			ochainsync.CallbackContext,
 			uint,
@@ -234,6 +284,25 @@ func (f *reintersectFixture) dial(t *testing.T) *ouroboros.Connection {
 	require.True(t, f.cm.AddConnection(client, false, "127.0.0.1:3001"))
 	serverConn.ChainSync().Server.Start()
 	return client
+}
+
+// holdNextIntersection pauses the real client callback after Dingo has
+// processed the intersection and before the client can request new headers.
+func (f *reintersectFixture) holdNextIntersection(
+	t *testing.T,
+) (<-chan struct{}, func()) {
+	t.Helper()
+	found := make(chan struct{})
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(resume)
+	f.mu.Lock()
+	f.observeIntersection = func() {
+		close(found)
+		<-release
+	}
+	f.mu.Unlock()
+	return found, resume
 }
 
 // startSync starts client's sync at the fixture's intersection and waits for
@@ -443,40 +512,27 @@ func TestChainsyncResyncReintersectSettlesStateBeforeSyncResumes(
 		cancel: func() {},
 	}
 	f.o.futureHeaderResyncMu.Unlock()
-	returned := make(chan struct{})
-	release := make(chan struct{})
-	f.o.chainsyncReintersectReturnedHook = func() {
-		close(returned)
-		<-release
-	}
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
+	found, resume := f.holdNextIntersection(t)
 
 	f.publish(event.ChainsyncResyncReasonFutureHeaderAdmissionRecovery)
-	testutil.RequireReceive(
-		t, returned, 5*time.Second, "Reintersect must return",
-	)
-	forwardsAtReturn := f.rollForwards.Load()
-	testutil.WaitForCondition(
-		t,
-		func() bool {
-			return f.rollBackwards.Load() >= 1 &&
-				f.rollForwards.Load() > forwardsAtReturn
-		},
-		5*time.Second,
-		"the re-intersected sync must stream on",
-	)
+	testutil.RequireReceive(t, found, 5*time.Second, "intersection found")
 	require.False(t, f.o.futureHeaderResyncPending(f.connId),
 		"the new cursor's headers must not be withheld")
 	_, _, ok := f.state.LookupObservedHeader(f.connId, above.Hash().Bytes())
 	require.False(t, ok,
 		"history above the intersection must be gone before the new cursor")
-	close(release)
+	forwardsBeforeResume := f.rollForwards.Load()
+	rollbacksBeforeResume := f.rollBackwards.Load()
+	resume()
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			return f.rollBackwards.Load() > rollbacksBeforeResume &&
+				f.rollForwards.Load() > forwardsBeforeResume
+		},
+		5*time.Second,
+		"the re-intersected sync must stream on",
+	)
 }
 
 // The watchdog bounds building the intersect points as well as Reintersect: a
@@ -508,42 +564,32 @@ func TestChainsyncResyncReintersectWatchdogBoundsPointBuild(t *testing.T) {
 func TestChainsyncResyncAfterIntersectFoundReintersectsAgain(t *testing.T) {
 	t.Parallel()
 	f := newReintersectFixture(t, 10*time.Second)
-	var returns atomic.Int32
-	first := make(chan struct{})
-	release := make(chan struct{})
-	f.o.chainsyncReintersectReturnedHook = func() {
-		if returns.Add(1) == 1 {
-			close(first)
-			<-release
-		}
+	found, resume := f.holdNextIntersection(t)
+
+	f.publish(event.ChainsyncResyncReasonIngressPromotion)
+	testutil.RequireReceive(t, found, 5*time.Second, "first intersection found")
+	f.o.chainsyncReintersectMu.Lock()
+	first := f.o.chainsyncReintersecting[f.connId]
+	f.o.chainsyncReintersectMu.Unlock()
+	require.NotNil(t, first)
+	f.publish(event.ChainsyncResyncReasonIngressPromotion)
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			f.o.chainsyncReintersectMu.Lock()
+			defer f.o.chainsyncReintersectMu.Unlock()
+			next := f.o.chainsyncReintersecting[f.connId]
+			return next != nil && next != first
+		},
+		5*time.Second,
+		"a resync after IntersectFound must start a new run",
+	)
+	resume()
+	for range 2 {
+		require.Equal(t, "re-intersected chainsync in place",
+			testutil.RequireReceive(t, f.results, 5*time.Second, "re-intersect outcome"))
 	}
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
-
-	f.publish(event.ChainsyncResyncReasonIngressPromotion)
-	testutil.RequireReceive(
-		t, first, 5*time.Second, "the first re-intersect must return",
-	)
-	f.publish(event.ChainsyncResyncReasonIngressPromotion)
-
-	testutil.WaitForCondition(
-		t,
-		func() bool { return f.findIntersects.Load() == 3 },
-		5*time.Second,
-		"a resync after IntersectFound must re-intersect again",
-	)
-	close(release)
-	testutil.WaitForCondition(
-		t,
-		func() bool { return returns.Load() == 2 },
-		5*time.Second,
-		"both re-intersects must return",
-	)
+	require.EqualValues(t, 3, f.findIntersects.Load())
 	require.True(t, f.connected())
 }
 
@@ -570,8 +616,6 @@ func TestChainsyncResyncReintersectIgnoresReplacedConnection(t *testing.T) {
 		}
 		return false
 	}
-	var returns atomic.Int32
-	f.o.chainsyncReintersectReturnedHook = func() { returns.Add(1) }
 
 	f.publish(event.ChainsyncResyncReasonIngressPromotion)
 	testutil.RequireReceive(
@@ -598,24 +642,11 @@ func TestChainsyncResyncReintersectIgnoresReplacedConnection(t *testing.T) {
 		5*time.Second,
 		"the replacement's resync must re-intersect it",
 	)
+	require.Equal(t, "re-intersected chainsync in place",
+		testutil.RequireReceive(t, f.results, 5*time.Second, "replacement re-intersect"))
 	close(release)
-	testutil.WaitForCondition(
-		t,
-		func() bool { return returns.Load() == 2 },
-		5*time.Second,
-		"both re-intersects must return",
-	)
-	// The close fallback runs after the returned hook.
-	testutil.WaitForCondition(
-		t,
-		func() bool {
-			f.o.chainsyncReintersectMu.Lock()
-			defer f.o.chainsyncReintersectMu.Unlock()
-			return len(f.o.chainsyncReintersecting) == 0
-		},
-		5*time.Second,
-		"both re-intersects must finish",
-	)
+	require.Equal(t, "chainsync re-intersect failed on a closed connection",
+		testutil.RequireReceive(t, f.results, 5*time.Second, "old re-intersect outcome"))
 	require.Same(t, replacement, f.cm.GetConnectionById(f.connId),
 		"the stale re-intersect must not close the replacement")
 }
@@ -895,13 +926,10 @@ func TestChainsyncResyncRollbackNotFoundReintersectsInPlace(t *testing.T) {
 func TestChainsyncResyncRepeatedRollbackNotFoundCloses(t *testing.T) {
 	t.Parallel()
 	f := newReintersectFixture(t, 10*time.Second)
-	returned := make(chan struct{}, 1)
-	f.o.chainsyncReintersectReturnedHook = func() { returned <- struct{}{} }
 
 	f.publish(event.ChainsyncResyncReasonRollbackNotFound)
-	testutil.RequireReceive(
-		t, returned, 5*time.Second, "the first re-intersect must return",
-	)
+	require.Equal(t, "re-intersected chainsync in place",
+		testutil.RequireReceive(t, f.results, 5*time.Second, "first re-intersect outcome"))
 	require.True(t, f.connected())
 	f.publish(event.ChainsyncResyncReasonRollbackNotFound)
 

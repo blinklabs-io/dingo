@@ -29,7 +29,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blinklabs-io/dingo/chain"
-	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
@@ -261,9 +260,9 @@ func TestResolveErrorKeepsOtherConnectionMismatchCount(t *testing.T) {
 		connIdKey(otherConn): 7,
 	}
 	ancestorLookupErr := errors.New("ancestor lookup failed")
-	fixture.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
-		return models.Block{}, ancestorLookupErr
-	}
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
+		return ancestorLookupErr
+	})
 
 	header := mockHeader{
 		hash: lcommon.NewBlake2b256(testHashBytes("resolve-err-fork")),

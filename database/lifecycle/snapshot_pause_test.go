@@ -21,6 +21,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -165,38 +166,6 @@ func snapshotAt(
 		ctx, db, dir, lifecycle.TriggerManual, "test-version",
 		"badger", "sqlite", opts...,
 	)
-}
-
-type barrierWaitContext struct {
-	context.Context
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (c *barrierWaitContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
-}
-
-type snapshotPauseClock struct {
-	sync.Mutex
-	now time.Time
-}
-
-func newSnapshotPauseClock() *snapshotPauseClock {
-	return &snapshotPauseClock{now: time.Unix(1, 0)}
-}
-
-func (c *snapshotPauseClock) Now() time.Time {
-	c.Lock()
-	defer c.Unlock()
-	return c.now
-}
-
-func (c *snapshotPauseClock) Advance(d time.Duration) {
-	c.Lock()
-	defer c.Unlock()
-	c.now = c.now.Add(d)
 }
 
 // requireBarrierReleased fails unless a read-write transaction can start,
@@ -451,87 +420,54 @@ func TestSnapshotMaxCommitPauseExcludesBarrierWait(t *testing.T) {
 	const (
 		barrierWait = 10 * time.Minute
 		backupHold  = time.Second
+		maxPause    = 2 * time.Second
 		waitTimeout = 5 * time.Second
 	)
-	clock := newSnapshotPauseClock()
-
 	reg := prometheus.NewRegistry()
-	backupStarted := make(chan struct{})
-	finishBackup := make(chan struct{})
-	db := newHookedDB(t, reg, &backupHooks{
-		blob: func(_ context.Context, w io.Writer) error {
-			close(backupStarted)
-			<-finishBackup
-			_, err := io.WriteString(w, "blob")
-			return err
-		},
+	hooks := &backupHooks{
 		set: func(_ context.Context, w io.Writer) error {
 			_, err := io.WriteString(w, "set")
 			return err
 		},
-	})
-	writer := database.NewTxn(t.Context(), db, true)
-	rolledBack := false
-	defer func() {
-		if !rolledBack {
-			_ = writer.Rollback()
-		}
-	}()
-
-	barrierWaiting := make(chan struct{})
-	deadlineCreated := make(chan time.Duration, 1)
-	result := make(chan error, 1)
-	dir := snapshotTestDir(t, "snapshot")
-	go func() {
-		_, err := snapshotAt(
-			t.Context(), db, dir,
-			lifecycle.WithMaxCommitPause(2*time.Second),
-			lifecycle.WithSnapshotPauseClockForTest(clock.Now, func(
-				ctx context.Context,
-			) context.Context {
-				return &barrierWaitContext{
-					Context: ctx,
-					waiting: barrierWaiting,
-				}
-			}),
-			lifecycle.WithSnapshotPauseDeadlineForTest(func(
-				parent context.Context,
-				limit time.Duration,
-			) (context.Context, context.CancelFunc) {
-				deadlineCreated <- limit
-				return context.WithCancel(parent)
-			}),
-		)
-		result <- err
-	}()
-
-	testutil.RequireReceive(
-		t, barrierWaiting, waitTimeout,
-		"snapshot must wait on the held commit barrier",
-	)
-	select {
-	case limit := <-deadlineCreated:
-		t.Fatalf("pause deadline started before barrier acquisition: %s", limit)
-	default:
 	}
-	clock.Advance(barrierWait)
-	require.NoError(t, writer.Rollback())
-	rolledBack = true
-	require.Equal(
-		t, 2*time.Second,
-		testutil.RequireReceive(
-			t, deadlineCreated, waitTimeout, "snapshot pause deadline creation",
-		),
-	)
-	testutil.RequireReceive(
-		t, backupStarted, waitTimeout,
-		"snapshot backup must start after the barrier is acquired",
-	)
-	clock.Advance(backupHold)
-	close(finishBackup)
-	require.NoError(
-		t, testutil.RequireReceive(t, result, waitTimeout, "snapshot completion"),
-	)
+	db := newHookedDB(t, reg, hooks)
+	dir := snapshotTestDir(t, "snapshot")
+	synctest.Test(t, func(t *testing.T) {
+		backupDeadline := make(chan time.Time, 1)
+		hooks.blob = func(ctx context.Context, w io.Writer) error {
+			deadline, _ := ctx.Deadline()
+			backupDeadline <- deadline
+			time.Sleep(backupHold)
+			_, err := io.WriteString(w, "blob")
+			return err
+		}
+
+		writer := database.NewTxn(t.Context(), db, true)
+		defer writer.Release()
+		result := make(chan error, 1)
+		go func() {
+			_, err := snapshotAt(
+				t.Context(), db, dir, lifecycle.WithMaxCommitPause(maxPause),
+			)
+			result <- err
+		}()
+
+		// Keep the real commit barrier held past the whole pause budget.
+		synctest.Wait()
+		time.Sleep(barrierWait)
+		synctest.Wait()
+		require.Empty(t, result, "snapshot must wait on the held commit barrier")
+		require.Empty(t, backupDeadline, "backups must wait for barrier acquisition")
+		releasedAt := time.Now()
+		require.NoError(t, writer.Rollback())
+
+		require.Equal(t, releasedAt.Add(maxPause), testutil.RequireReceive(
+			t, backupDeadline, waitTimeout, "snapshot backup deadline",
+		))
+		require.NoError(t, testutil.RequireReceive(
+			t, result, waitTimeout, "snapshot completion",
+		))
+	})
 
 	pause := gatherFamily(t, reg, "dingo_snapshot_commit_pause_seconds")
 	require.NotNil(t, pause)
@@ -777,66 +713,40 @@ func TestSnapshotRejectsSuccessfulBackupAfterPauseDeadline(t *testing.T) {
 }
 
 func TestSnapshotBoundsBlockedStateRead(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{})
-	finished := make(chan struct{})
-	deadlineCreated := make(chan time.Duration, 1)
-	var expireDeadline context.CancelFunc
 	hooks := &backupHooks{}
 	db := newHookedDB(t, nil, hooks)
-	// Database setup must finish before the snapshot operation deadline starts.
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	hooks.stateRead = func() error {
-		close(started)
-		defer close(finished)
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 	dir := snapshotTestDir(t, "snapshot")
-	result := make(chan error, 1)
-	go func() {
-		_, err := snapshotAt(
-			ctx, db, dir,
-			lifecycle.WithMaxCommitPause(30*time.Millisecond),
-			lifecycle.WithSnapshotPauseDeadlineForTest(func(
-				parent context.Context,
-				limit time.Duration,
-			) (context.Context, context.CancelFunc) {
-				deadlineCtx, cancelDeadline := context.WithCancel(parent)
-				expireDeadline = cancelDeadline
-				deadlineCreated <- limit
-				return deadlineCtx, cancelDeadline
-			}),
+	synctest.Test(t, func(t *testing.T) {
+		const maxPause = 30 * time.Millisecond
+		release := make(chan struct{})
+		started := make(chan struct{})
+		finished := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseRead := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseRead()
+		hooks.stateRead = func() error {
+			close(started)
+			<-release
+			close(finished)
+			return nil
+		}
+
+		result := make(chan error, 1)
+		go func() {
+			_, err := snapshotAt(t.Context(), db, dir, lifecycle.WithMaxCommitPause(maxPause))
+			result <- err
+		}()
+		testutil.RequireReceive(t, started, time.Second, "snapshot state reader")
+		synctest.Wait()
+		require.Empty(t, result, "snapshot returned before the state read deadline")
+
+		err := testutil.RequireReceive(
+			t, result, time.Second, "snapshot must bound the blocked state read",
 		)
-		result <- err
-	}()
-	require.Equal(
-		t, 30*time.Millisecond,
-		testutil.RequireReceive(t, deadlineCreated, 5*time.Second, "snapshot deadline creation"),
-	)
-	select {
-	case <-started:
-	case err := <-result:
-		t.Fatalf("snapshot returned before the state reader started: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("snapshot state reader did not start")
-	}
-	expireDeadline()
-	err := testutil.RequireReceive(
-		t, result, 5*time.Second,
-		"snapshot must bound the blocked state read",
-	)
-	close(release)
-	testutil.RequireReceive(
-		t, finished, 5*time.Second,
-		"snapshot state reader must exit after release",
-	)
-	require.ErrorIs(t, err, lifecycle.ErrCommitPauseExceeded)
-	require.NoDirExists(t, dir)
-	requireBarrierReleased(t, db)
+		require.ErrorIs(t, err, lifecycle.ErrCommitPauseExceeded)
+		releaseRead()
+		testutil.RequireReceive(t, finished, time.Second, "snapshot state reader exit")
+		require.NoDirExists(t, dir)
+		requireBarrierReleased(t, db)
+	})
 }

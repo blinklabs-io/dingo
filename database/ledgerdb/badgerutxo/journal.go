@@ -657,7 +657,6 @@ func (s *Store) rollback(point ocommon.Point, marked bool) (RollbackResult, erro
 	}); err != nil {
 		return RollbackResult{}, err
 	}
-	hook := s.newStepHook()
 	// cur is where the state journal scan resumes between transactions.
 	var cur rowsCursor
 	if marked || len(prefixes) > 0 || heavy {
@@ -675,13 +674,10 @@ func (s *Store) rollback(point ocommon.Point, marked bool) (RollbackResult, erro
 		if err := s.deletePrefixes(prefixes); err != nil {
 			return RollbackResult{}, err
 		}
-		if err := hook(); err != nil {
-			return RollbackResult{}, err
-		}
 		s.gate.Lock()
 		defer s.gate.Unlock()
 		if heavy {
-			last, err := s.drainRows(point.Slot, entries, maxBytes, hook)
+			last, err := s.drainRows(point.Slot, entries, maxBytes)
 			if err != nil {
 				return RollbackResult{}, err
 			}
@@ -839,11 +835,6 @@ func (s *Store) rollback(point ocommon.Point, marked bool) (RollbackResult, erro
 		undone = deleted
 		if cur.undone != nil {
 			cur.below = cur.undone
-		}
-		if marked {
-			if err := hook(); err != nil {
-				return RollbackResult{}, err
-			}
 		}
 	}
 	var res RollbackResult
@@ -1174,12 +1165,11 @@ func (a *AsOf) Each(fn func(Output) error) error {
 var ErrRollbackPending = errors.New("badgerutxo: a rollback is pending")
 
 // drainRows undoes the state journal entries after slot in transactions of
-// their own, newest first, calling step after each. A transaction that
-// proves too big for the plan is retried with half of it.
+// their own, newest first. A transaction that proves too big for the plan
+// is retried with half of it.
 func (s *Store) drainRows(
 	slot uint64,
 	entries, maxBytes int64,
-	step func() error,
 ) ([]byte, error) {
 	// undone is the last state journal entry a committed transaction undid.
 	var undone []byte
@@ -1216,26 +1206,9 @@ func (s *Store) drainRows(
 		if last != nil {
 			undone = last
 		}
-		if err := step(); err != nil {
-			return nil, err
-		}
 		if !more {
 			return undone, nil
 		}
-	}
-}
-
-// newStepHook returns the function a rollback calls between its transactions,
-// which numbers the steps for the test seam.
-func (s *Store) newStepHook() func() error {
-	step := 0
-	return func() error {
-		if s.afterRollbackStep == nil {
-			return nil
-		}
-		err := s.afterRollbackStep(step)
-		step++
-		return err
 	}
 }
 
@@ -1281,17 +1254,13 @@ func (s *Store) beginBatchRollback(slot uint64) (*priorMark, error) {
 	}); err != nil {
 		return nil, err
 	}
-	hook := s.newStepHook()
 	if err := s.deletePrefixes(prefixes); err != nil {
-		return nil, err
-	}
-	if err := hook(); err != nil {
 		return nil, err
 	}
 	if heavy {
 		s.gate.Lock()
 		defer s.gate.Unlock()
-		if _, err := s.drainRows(slot, entries, maxBytes, hook); err != nil {
+		if _, err := s.drainRows(slot, entries, maxBytes); err != nil {
 			return nil, err
 		}
 	}

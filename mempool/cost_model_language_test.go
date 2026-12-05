@@ -75,7 +75,7 @@ func TestAddTransactionRejectsOverwideCostModelLanguageIDs(t *testing.T) {
 		for _, languageID := range []uint{255, 256} {
 			t.Run(fmt.Sprintf("%s/language-%d", name, languageID), func(t *testing.T) {
 				t.Parallel()
-				pool, err := NewMempool(MempoolConfig{
+				pool, err := newTestFIFOMempool(MempoolConfig{
 					Validator:       newMockValidator(),
 					Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 					PromRegistry:    prometheus.NewRegistry(),

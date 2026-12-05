@@ -12,18 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package koiosparity
+package chainsync
 
 import (
-	"os"
+	"maps"
+	"slices"
 	"testing"
-	"time"
+
+	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/stretchr/testify/require"
 )
 
-// TestMain shortens the 5xx retry backoff for every test in the package. It is
-// set before any test starts, so no test races a write; tests assert on how
-// many attempts a failing server sees, never on the delay between them.
-func TestMain(m *testing.M) {
-	koiosRetryBackoff5xx = time.Millisecond
-	os.Exit(m.Run())
+func TestChainsyncStrategyWhitelistParity(t *testing.T) {
+	t.Parallel()
+
+	// Check the config list against the parser table in both directions,
+	// including aliases.
+	require.ElementsMatch(
+		t,
+		slices.Collect(maps.Keys(headerSyncStrategyNames)),
+		config.AcceptedChainsyncStrategies,
+	)
+	for _, name := range config.AcceptedChainsyncStrategies {
+		_, err := ParseHeaderSyncStrategy(name)
+		require.NoError(t, err, "configuration accepts %q", name)
+	}
 }

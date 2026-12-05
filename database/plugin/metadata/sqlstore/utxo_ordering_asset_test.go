@@ -114,6 +114,60 @@ func TestUtxoOrderingAnyAssetFilterDrivesFromAsset(t *testing.T) {
 	require.NotContains(t, plan, "SCAN i", plan)
 }
 
+// A name searched under every policy resolves to its identities through
+// idx_asset_identity_name and drives from their holdings, and a search for any
+// native asset drives from the live holdings: neither reads every live UTxO.
+func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
+	skipPlanTestUnderRace(t)
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	seedStakeRefLookupUtxos(t, store, 2_000, 256)
+	seedOrderingAssets(t, store)
+
+	for name, test := range map[string]struct {
+		patterns []models.UtxoAssetPattern
+		want     []string
+	}{
+		"name": {
+			patterns: []models.UtxoAssetPattern{{Name: []byte("one")}},
+			want: []string{
+				"SEARCH i USING COVERING INDEX idx_asset_identity_name",
+				"SEARCH h USING",
+			},
+		},
+		"name or policy": {
+			patterns: []models.UtxoAssetPattern{
+				{Name: []byte("two")}, {PolicyID: []byte{0xbb}},
+			},
+			want: []string{"idx_asset_identity_name", "SEARCH h USING"},
+		},
+		"any asset": {
+			patterns: []models.UtxoAssetPattern{{}},
+			want:     []string{"h"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			query := &models.UtxoWithOrderingQuery{
+				MatchAllAddresses: true,
+				AnyAsset:          test.patterns,
+			}
+			statement, args, err := countUtxosOrderingStatement(
+				query, utxoOrderingCrossJoin("sqlite", query),
+			)
+			require.NoError(t, err)
+			plan := queryPlan(t, store.writeDB, statement, args...)
+			for _, step := range test.want {
+				require.Contains(t, plan, step, plan)
+			}
+			require.NotContains(t, plan, "SCAN utxo", plan)
+			require.NotContains(t, plan, "SCAN i", plan)
+			require.Contains(
+				t, plan, "SEARCH utxo USING INTEGER PRIMARY KEY", plan,
+			)
+		})
+	}
+}
+
 // testUtxoOrderingAssetFilter checks the asset-only filter's results on
 // store's backend: a UTxO holding several names of the policy counts once, a
 // spent UTxO never matches, and a name narrows the match.
@@ -215,6 +269,46 @@ func testUtxoOrderingAssetFilter(t *testing.T, store *Store) {
 			want: []int{},
 		},
 		{
+			name: "name under any policy",
+			any:  []models.UtxoAssetPattern{{Name: []byte("one")}},
+			want: []int{1, 2, 4},
+		},
+		{
+			name: "other name under any policy",
+			any:  []models.UtxoAssetPattern{{Name: []byte("two")}},
+			want: []int{1},
+		},
+		{
+			name: "absent name under any policy",
+			any:  []models.UtxoAssetPattern{{Name: []byte("three")}},
+			want: []int{},
+		},
+		{
+			name: "any asset",
+			any:  []models.UtxoAssetPattern{{}},
+			want: []int{1, 2, 4},
+		},
+		{
+			name: "any asset or a name",
+			any: []models.UtxoAssetPattern{
+				{Name: []byte("two")}, {},
+			},
+			want: []int{1, 2, 4},
+		},
+		{
+			name: "name or policy",
+			any: []models.UtxoAssetPattern{
+				{Name: []byte("two")}, {PolicyID: policy(0xbb).Bytes()},
+			},
+			want: []int{1, 4},
+		},
+		{
+			name:   "policy and any asset",
+			policy: 0xbb,
+			any:    []models.UtxoAssetPattern{{}},
+			want:   []int{4},
+		},
+		{
 			name:   "policy and any of",
 			policy: 0xaa,
 			any:    anyOf(holding{0xaa, "two"}, holding{0xbb, ""}),
@@ -246,6 +340,30 @@ func testUtxoOrderingAssetFilter(t *testing.T, store *Store) {
 				}
 			}
 			require.ElementsMatch(t, test.want, got)
+
+			// Pages of one item resume from the cursor and visit each
+			// match once.
+			paged := []int{}
+			query.Limit = 1
+			for pages := 0; ; pages++ {
+				require.Less(t, pages, len(outputs)+1, "paging did not end")
+				rows, err := store.GetUtxosByAddressWithOrdering(query, nil)
+				require.NoError(t, err)
+				if len(rows) == 0 {
+					break
+				}
+				row := rows[0]
+				for i := range outputs {
+					if bytes.Equal(row.TxId, mustDecodeHex(t, txHash(i+1))) {
+						paged = append(paged, i+1)
+					}
+				}
+				query.After = &models.UtxoOrderingCursor{
+					Slot: row.TxSlot, BlockIndex: row.TxBlockIndex,
+					OutputIdx: row.OutputIdx, TxId: row.TxId,
+				}
+			}
+			require.ElementsMatch(t, test.want, paged)
 		})
 	}
 }
@@ -278,11 +396,13 @@ func TestUtxoOrderingAddressAndAssetFilterResults(t *testing.T) {
 		return models.UtxoAddressPattern{DelegationPart: key}
 	}
 	for _, test := range []struct {
-		name   string
-		cred   int
-		policy byte
-		anyOf  bool
-		want   []int
+		name     string
+		cred     int
+		policy   byte
+		anyOf    bool
+		asset    string
+		anyAsset bool
+		want     []int
 	}{
 		{name: "address holds asset", cred: 4, policy: 0xaa, want: []int{5}},
 		{name: "address lacks asset", cred: 4, policy: 0xbb, want: []int{}},
@@ -290,6 +410,10 @@ func TestUtxoOrderingAddressAndAssetFilterResults(t *testing.T) {
 		{name: "address holds any asset", cred: 4, anyOf: true, want: []int{5}},
 		{name: "other address holds any asset", cred: 199, anyOf: true, want: []int{200}},
 		{name: "address holds no asset", cred: 5, anyOf: true, want: []int{}},
+		{name: "address holds a name", cred: 4, asset: "two", want: []int{5}},
+		{name: "address lacks a name", cred: 6, asset: "two", want: []int{}},
+		{name: "address holds any asset at all", cred: 6, anyAsset: true, want: []int{7}},
+		{name: "address holds no asset at all", cred: 5, anyAsset: true, want: []int{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			query := &models.UtxoWithOrderingQuery{
@@ -297,11 +421,18 @@ func TestUtxoOrderingAddressAndAssetFilterResults(t *testing.T) {
 					delegation(test.cred),
 				},
 			}
-			if test.anyOf {
+			switch {
+			case test.anyOf:
 				query.AnyAsset = []models.UtxoAssetPattern{
 					{PolicyID: []byte{0xaa}}, {PolicyID: []byte{0xbb}},
 				}
-			} else {
+			case test.asset != "":
+				query.AnyAsset = []models.UtxoAssetPattern{
+					{Name: []byte(test.asset)},
+				}
+			case test.anyAsset:
+				query.AnyAsset = []models.UtxoAssetPattern{{}}
+			default:
 				query.FilterByAsset = true
 				query.AssetPolicyID = []byte{test.policy}
 			}

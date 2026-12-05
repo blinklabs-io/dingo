@@ -313,7 +313,7 @@ func runMemberRewardsScenario(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -548,7 +548,7 @@ func TestCompareEpochAccountsReferenceReadErrorsWithholdRows(t *testing.T) {
 
 	t.Run("closed cache", func(t *testing.T) {
 		t.Parallel()
-		cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+		cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 		require.NoError(t, err)
 		require.NoError(t, cache.Close())
 		ms, loaded := run(t, cache)
@@ -560,7 +560,7 @@ func TestCompareEpochAccountsReferenceReadErrorsWithholdRows(t *testing.T) {
 
 	t.Run("rows unreadable", func(t *testing.T) {
 		t.Parallel()
-		cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+		cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 		require.NoError(t, err)
 		defer cache.Close() //nolint:errcheck
 		require.NoError(t, cache.CommitAccountRewardsForEpoch(
@@ -577,10 +577,8 @@ func TestCompareEpochAccountsReferenceReadErrorsWithholdRows(t *testing.T) {
 }
 
 // downgradingSource reports memberTotal as every pool's spendable member
-// total and, when downgrade is set, marks the epoch's account coverage
-// incomplete once the per-account comparison has read the Koios reference,
-// standing in for an account fetch that refreshes the cache while a check
-// runs.
+// total and can replace the cached account reference after the per-account
+// phase reads it.
 type downgradingSource struct {
 	RewardParitySource
 	cache       *Cache
@@ -606,7 +604,7 @@ func (s downgradingSource) GetProposalDepositRefunds(
 	epoch uint64,
 ) (ProposalDepositRefunds, error) {
 	if s.downgrade {
-		if err := s.cache.MarkAccountCoverageIncomplete("preview", 10); err != nil {
+		if err := s.cache.CommitAccountRewardsForEpoch("preview", 10, nil, 2, false, time.Now()); err != nil {
 			return ProposalDepositRefunds{}, err
 		}
 	}
@@ -628,7 +626,7 @@ func TestCheckMemberRewardsUsesTheAccountPhaseReference(t *testing.T) {
 		downgrade bool
 	}{
 		{name: "steady cache"},
-		{name: "coverage downgraded mid-check", downgrade: true},
+		{name: "incomplete reference committed mid-check", downgrade: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -20,6 +20,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -100,27 +101,27 @@ func TestTokenBucket_RefillCap(t *testing.T) {
 func TestTxSubmissionRateLimiter_RemovePeer(t *testing.T) {
 	t.Parallel()
 
-	rl := newTxSubmissionRateLimiter(10, 20)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.nowFunc = func() time.Time { return now }
+	synctest.Test(t, func(t *testing.T) {
+		rl := newTxSubmissionRateLimiter(10, 20)
 
-	peer := testConnIdWithPort(4001)
+		peer := testConnIdWithPort(4001)
 
-	// Exhaust the bucket
-	assert.True(t, rl.Allow(peer, 20), "burst allowed")
-	assert.False(
-		t,
-		rl.Allow(peer, 1),
-		"should be rate limited",
-	)
+		// Exhaust the bucket
+		assert.True(t, rl.Allow(peer, 20), "burst allowed")
+		assert.False(
+			t,
+			rl.Allow(peer, 1),
+			"should be rate limited",
+		)
 
-	// Remove peer and verify a new bucket is created
-	rl.RemovePeer(peer)
-	assert.True(
-		t,
-		rl.Allow(peer, 20),
-		"should have fresh bucket after removal",
-	)
+		// Remove peer and verify a new bucket is created
+		rl.RemovePeer(peer)
+		assert.True(
+			t,
+			rl.Allow(peer, 20),
+			"should have fresh bucket after removal",
+		)
+	})
 }
 
 func TestTxSubmissionRateLimiter_ConcurrentAccess(t *testing.T) {
@@ -261,29 +262,29 @@ func TestTokenBucket_WaitDuration(t *testing.T) {
 func TestTxSubmissionRateLimiter_WaitDuration(t *testing.T) {
 	t.Parallel()
 
-	rl := newTxSubmissionRateLimiter(10, 20)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.nowFunc = func() time.Time { return now }
+	synctest.Test(t, func(t *testing.T) {
+		rl := newTxSubmissionRateLimiter(10, 20)
 
-	peer := testConnIdWithPort(4001)
+		peer := testConnIdWithPort(4001)
 
-	// Unknown peer returns zero wait
-	assert.Equal(
-		t,
-		time.Duration(0),
-		rl.WaitDuration(peer, 10),
-		"unknown peer should return zero wait",
-	)
+		// Unknown peer returns zero wait
+		assert.Equal(
+			t,
+			time.Duration(0),
+			rl.WaitDuration(peer, 10),
+			"unknown peer should return zero wait",
+		)
 
-	// Create peer and exhaust tokens
-	assert.True(t, rl.Allow(peer, 20), "consume all tokens")
+		// Create peer and exhaust tokens
+		assert.True(t, rl.Allow(peer, 20), "consume all tokens")
 
-	// Should report wait duration
-	assert.True(
-		t,
-		rl.WaitDuration(peer, 10) > 0,
-		"should report positive wait when exhausted",
-	)
+		// Should report wait duration
+		assert.True(
+			t,
+			rl.WaitDuration(peer, 10) > 0,
+			"should report positive wait when exhausted",
+		)
+	})
 }
 
 func TestTxSubmissionRateLimiter_SyncMapConcurrency(t *testing.T) {
@@ -331,45 +332,38 @@ func TestTxSubmissionRateLimiter_MultiplePeersIndependent(
 ) {
 	t.Parallel()
 
-	rl := newTxSubmissionRateLimiter(10, 20)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	mu := sync.Mutex{}
-	rl.nowFunc = func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
+	synctest.Test(t, func(t *testing.T) {
+		rl := newTxSubmissionRateLimiter(10, 20)
 
-	// Create 5 peers
-	peers := make([]ouroboros_conn.ConnectionId, 5)
-	for i := range peers {
-		peers[i] = testConnIdWithPort(5000 + i)
-	}
+		// Create 5 peers
+		peers := make([]ouroboros_conn.ConnectionId, 5)
+		for i := range peers {
+			peers[i] = testConnIdWithPort(5000 + i)
+		}
 
-	// Each peer should have their own independent bucket
-	for i, peer := range peers {
-		assert.True(
-			t,
-			rl.Allow(peer, 20),
-			"peer %d should have full burst", i,
-		)
-		assert.False(
-			t,
-			rl.Allow(peer, 1),
-			"peer %d should be rate limited", i,
-		)
-	}
+		// Each peer should have their own independent bucket
+		for i, peer := range peers {
+			assert.True(
+				t,
+				rl.Allow(peer, 20),
+				"peer %d should have full burst", i,
+			)
+			assert.False(
+				t,
+				rl.Allow(peer, 1),
+				"peer %d should be rate limited", i,
+			)
+		}
 
-	// Advance time and verify all peers recover independently
-	mu.Lock()
-	now = now.Add(1 * time.Second) // +10 tokens for each peer
-	mu.Unlock()
+		// Advance time and verify all peers recover independently
+		time.Sleep(time.Second) // +10 tokens for each peer
 
-	for i, peer := range peers {
-		assert.True(
-			t,
-			rl.Allow(peer, 10),
-			"peer %d should recover after refill", i,
-		)
-	}
+		for i, peer := range peers {
+			assert.True(
+				t,
+				rl.Allow(peer, 10),
+				"peer %d should recover after refill", i,
+			)
+		}
+	})
 }

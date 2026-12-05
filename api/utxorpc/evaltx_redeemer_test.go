@@ -344,3 +344,62 @@ func TestEvalTxNonRedeemerErrorIsUnspecified(t *testing.T) {
 	)
 	require.Empty(t, beta.GetRedeemers())
 }
+
+// cardano-node reports the fee and the succeeded redeemers' total units of a
+// transaction whose redeemers do not all succeed, alongside the errors.
+func TestEvalTxReportsFeeWhenRedeemersFail(t *testing.T) {
+	t.Parallel()
+	spend := func(i uint32) lcommon.RedeemerKey {
+		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: i}
+	}
+	alpha, beta := evalTxWithError(t, &eras.RedeemerEvaluationError{
+		Failures: []eras.RedeemerFailure{
+			{
+				Key: spend(0),
+				Err: errors.New("script context: redeemer points to nothing"),
+			},
+			{
+				Key: spend(5),
+				Err: errors.New("redeemer points to nothing"),
+			},
+		},
+		Fee: 170035,
+	})
+	require.Len(t, alpha.GetErrors(), 2)
+	require.Equal(t, int64(170035), alpha.GetFee().GetInt())
+	require.NotNil(t, alpha.GetExUnits())
+	require.Zero(t, alpha.GetExUnits().GetSteps())
+	require.Len(t, beta.GetErrors(), 2)
+	require.Equal(t, int64(170035), beta.GetFee().GetInt())
+	require.NotNil(t, beta.GetExUnits())
+
+	alpha, beta = evalTxWithError(t, &eras.RedeemerEvaluationError{
+		Failures: []eras.RedeemerFailure{{
+			Key: spend(1),
+			Err: errors.New("execute script: error explicitly called"),
+		}},
+		Evaluated: map[lcommon.RedeemerKey]lcommon.ExUnits{
+			spend(0): {Memory: 500, Steps: 64100},
+		},
+		Fee:     180000,
+		ExUnits: lcommon.ExUnits{Memory: 500, Steps: 64100},
+	})
+	require.Equal(t, int64(180000), alpha.GetFee().GetInt())
+	require.Equal(t, uint64(64100), alpha.GetExUnits().GetSteps())
+	require.Equal(t, uint64(500), alpha.GetExUnits().GetMemory())
+	require.Len(t, alpha.GetRedeemers(), 1)
+	require.Equal(t, int64(180000), beta.GetFee().GetInt())
+	require.Equal(t, uint64(64100), beta.GetExUnits().GetSteps())
+	require.Equal(t, uint64(500), beta.GetExUnits().GetMemory())
+	require.Len(t, beta.GetRedeemers(), 1)
+}
+
+// A failure no redeemer caused leaves nothing to price.
+func TestEvalTxNonRedeemerErrorHasNoFee(t *testing.T) {
+	t.Parallel()
+	alpha, beta := evalTxWithError(t, errors.New("input not found"))
+	require.Nil(t, alpha.GetFee())
+	require.Nil(t, alpha.GetExUnits())
+	require.Nil(t, beta.GetFee())
+	require.Nil(t, beta.GetExUnits())
+}

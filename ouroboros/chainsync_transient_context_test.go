@@ -44,17 +44,16 @@ func TestChainsyncClientRollForwardRetriesTransientLocalExtension(t *testing.T,
 	transientErr := transientContextErr(t)
 	settle := newSettleSignal()
 	f.o.config.ChainsyncHeaderVerificationSettled = settle.current
-	header := newTestBlockHeader(400, 1, 0xb7)
+	header := newTestBlockHeader(400, 2, 0xb7)
 	header.(*testBlockHeader).prevHash[0] = 0xb0
-	parent := header.PrevHash().Bytes()
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) { return []byte{0xa0}, parent }
+	installTestQueuedChainParent(t, f.o, header.PrevHash())
 	var verified atomic.Bool
 	f.o.config.ChainsyncApplyEligible = func(ouroboros.ConnectionId) bool {
 		return verified.Load()
 	}
 	var attempts atomic.Int32
 	attempted := make(chan struct{}, 1)
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -95,7 +94,7 @@ func TestChainsyncClientRollForwardRetriesTransientLocalExtension(t *testing.T,
 	require.EqualValues(t, 42, parentEvent.HeaderCryptoVerificationGeneration)
 	require.Equal(t, header.Hash().Bytes(), parentEvent.Point.Hash)
 
-	child := newTestBlockHeader(401, 2, 0xb8)
+	child := newTestBlockHeader(401, 3, 0xb8)
 	copy(child.(*testBlockHeader).prevHash[:], header.Hash().Bytes())
 	f.rollForward(t, child)
 	delivered = testutil.RequireReceive(t, f.ledgerCh, testutil.AsyncWait, "linked child admission")
@@ -108,14 +107,13 @@ func TestChainsyncClientRollForwardParksTransientLocalExtensionAtBound(t *testin
 	t.Parallel()
 
 	f := newForecastHorizonFixture(t, "10.0.0.47:3001")
-	installTestLedger(f.o, newTestLedgerState(t))
 	transientErr := transientContextErr(t)
 	f.o.catchUpBandWaitTimeout = 25 * time.Millisecond
 	f.o.config.ChainsyncHeaderVerificationSettled = newSettleSignal().current
-	header := newTestBlockHeader(400, 1, 0xb9)
-	parent := header.PrevHash().Bytes()
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) { return []byte{0xa0}, parent }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	header := newTestBlockHeader(400, 2, 0xb9)
+	header.(*testBlockHeader).prevHash[0] = 0xb0
+	installTestQueuedChainParent(t, f.o, header.PrevHash())
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -140,11 +138,11 @@ func TestChainsyncClientRollForwardRejectsInvalidExtensionAfterContextRetry(t *t
 	transientErr := transientContextErr(t)
 	settle := newSettleSignal()
 	f.o.config.ChainsyncHeaderVerificationSettled = settle.current
-	header := newTestBlockHeader(400, 1, 0xba)
-	parent := header.PrevHash().Bytes()
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) { return []byte{0xa0}, parent }
+	header := newTestBlockHeader(400, 2, 0xba)
+	header.(*testBlockHeader).prevHash[0] = 0xb0
+	installTestQueuedChainParent(t, f.o, header.PrevHash())
 	var attempts atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {

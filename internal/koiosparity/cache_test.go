@@ -18,7 +18,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -48,7 +47,7 @@ import (
 func TestSaveAccountFetchChunkProgressConcurrentWritersDoNotHitSQLiteBusy(
 	t *testing.T,
 ) {
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -123,7 +122,7 @@ func TestSaveAccountFetchChunkProgressConcurrentWritersDoNotHitSQLiteBusy(
 // one place rather than by accident in two.
 func TestOpenCacheLegacyColumnMigrationDoesNotDeadlock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 
 	// Recreate an older cache file: the three columns createCacheSchema
@@ -144,7 +143,7 @@ func TestOpenCacheLegacyColumnMigrationDoesNotDeadlock(t *testing.T) {
 	reopened := make(chan *Cache, 1)
 	reopenErr := make(chan error, 1)
 	go func() {
-		c, err := openTestCache(path, nil)
+		c, err := OpenCache(path, nil)
 		if err != nil {
 			reopenErr <- err
 			return
@@ -299,7 +298,7 @@ func TestCacheWritesNeverUpgradeAReadSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cache.db")
 
-			writer, err := openTestCache(path, nil)
+			writer, err := OpenCache(path, nil)
 			require.NoError(t, err)
 			defer writer.Close() //nolint:errcheck
 			_, err = writer.RecordKoiosSource(network, sourceURL, now)
@@ -309,7 +308,7 @@ func TestCacheWritesNeverUpgradeAReadSnapshot(t *testing.T) {
 			// so the WAL keeps advancing under the writer's transactions. It
 			// writes another network, so nothing it does can legitimately
 			// trip the claimed-source gate.
-			other, err := openTestCache(path, nil)
+			other, err := OpenCache(path, nil)
 			require.NoError(t, err)
 			defer other.Close() //nolint:errcheck
 			stop := make(chan struct{})
@@ -360,18 +359,12 @@ func recordSnapshotBusy(t *testing.T, err error) {
 	}
 }
 
-// openTestCache opens a cache whose durability is relaxed. Test caches are
-// discarded with the test, so the per-commit flush is pure cost.
-func openTestCache(path string, logger *slog.Logger) (*Cache, error) {
-	return OpenCache(path, logger, WithRelaxedDurability())
-}
-
 func TestGetEpochsNeedingCheckDoesNotRequeueCheckedPreStakingEpoch(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -406,7 +399,7 @@ func TestGetEpochsNeedingCheckDoesNotRequeueCheckedPreStakingEpoch(
 func TestCommitAccountRewardsForEpoch(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -486,7 +479,7 @@ func TestCommitAccountRewardsForEpoch(t *testing.T) {
 // eviction so an old epoch still compares correctly after its resumability
 // state ages out.
 func TestPruneAccountCoverageBoundsCheckpointRows(t *testing.T) {
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -554,7 +547,7 @@ func TestPruneAccountCoverageBoundsCheckpointRows(t *testing.T) {
 // lifecycle reporting retains its exact count and capped sample after the
 // per-address rows are evicted.
 func TestAccountCoveragePreservesBoundedZeroRewardSummary(t *testing.T) {
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -613,7 +606,7 @@ func TestAccountCoverageSummaryMigrationBackfillsLegacyRows(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	summary, err := cache.GetZeroRewardSummary("preview", 100)
@@ -637,7 +630,7 @@ func TestAccountCoverageSummaryMigrationBackfillsLegacyRows(t *testing.T) {
 func TestCommitAccountRewardsForEpochAllowsLiteralDuplicateKey(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -715,7 +708,7 @@ func TestAccountRewardsAdditiveColumnMigration(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Opening through the real path must migrate forward without error.
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -761,7 +754,7 @@ func TestAccountRewardsAdditiveColumnMigration(t *testing.T) {
 func TestCommitEpochMismatchesRollsBackOnFailedInsert(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -860,7 +853,7 @@ func TestCheckEpochStatusPhasesClearIndependently(t *testing.T) {
 	const network = "preview"
 	const epoch = uint64(42)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -959,7 +952,7 @@ func TestUpsertCheckEpochStatusDefaultsToAggregatePhase(t *testing.T) {
 	const network = "preview"
 	const epoch = uint64(7)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1002,7 +995,7 @@ func TestCommitEpochMismatchesReplacesOnlyNamedScopes(t *testing.T) {
 	const network = "preview"
 	const epoch = uint64(12)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1054,7 +1047,7 @@ func TestCommitEpochMismatchesDefaultsScopeToAggregate(t *testing.T) {
 	const network = "preview"
 	const epoch = uint64(13)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1123,7 +1116,7 @@ func TestCheckPhaseColumnMigration(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1152,7 +1145,7 @@ func TestCheckPhaseColumnMigration(t *testing.T) {
 func TestTxInfoCacheRoundTripsAndScopesByNetwork(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 

@@ -39,7 +39,8 @@ import (
 
 func admissionSourceFixture(t *testing.T) ([]byte, []experiment.NativeObservation) {
 	t.Helper()
-	previous, wasEnabled, cfg := otel.GetTracerProvider(), tracing.Enabled(), tracing.CurrentConfig()
+	require.False(t, tracing.Enabled(), "admission fixture must start with block tracing disabled")
+	previous := otel.GetTracerProvider()
 	var output bytes.Buffer
 	exporter, err := stdouttrace.New(stdouttrace.WithWriter(&output), stdouttrace.WithPrettyPrint())
 	require.NoError(t, err)
@@ -47,14 +48,11 @@ func admissionSourceFixture(t *testing.T) ([]byte, []experiment.NativeObservatio
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(completion))
 	otel.SetTracerProvider(provider)
 	tracing.Configure(tracing.Config{Complete: true})
-	t.Cleanup(func() {
+	defer func() {
 		tracing.Disable()
-		if wasEnabled {
-			tracing.Configure(cfg)
-		}
 		otel.SetTracerProvider(previous)
 		_ = provider.Shutdown(t.Context())
-	})
+	}()
 	hash, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	pool := tracing.NextOperation()
 	emitMutation := func(sequence uint64, cause string, count, cbor, retained int) {
