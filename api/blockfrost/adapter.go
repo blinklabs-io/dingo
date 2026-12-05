@@ -903,6 +903,18 @@ func (a *NodeAdapter) EpochProtocolParams(
 			ErrEpochNotFound,
 		)
 	}
+	if a.ledgerState != nil {
+		pparams, err = a.ledgerState.EpochPParamsForReporting(
+			context.Background(), db, txn, epoch, pparams,
+		)
+		if err != nil {
+			return ProtocolParamsInfo{}, fmt.Errorf(
+				"get protocol parameters for epoch %d: %w",
+				epoch,
+				err,
+			)
+		}
+	}
 	info, err := protocolParamsInfoFromNative(
 		pparams,
 		epoch,

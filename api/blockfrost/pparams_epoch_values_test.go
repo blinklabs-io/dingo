@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
@@ -206,4 +208,105 @@ func TestCurrentProtocolParamsReportsEpochNonce(t *testing.T) {
 
 	assert.Equal(t, hex.EncodeToString(nonce), info.Nonce)
 	assert.Equal(t, "4310", info.MinUtxo)
+}
+
+// TestEpochProtocolParamsReportsEnactedPlutusV2CostModel follows Preview's
+// history: the Babbage transition at epoch 3 fabricates a PlutusV2 cost model,
+// a proposal carrying one in epoch 3 misses the update quorum, and one in
+// epoch 8 reaches it. Only epochs from 9 report PlutusV2, although the
+// enacted model is value-identical to the fabricated one.
+func TestEpochProtocolParamsReportsEnactedPlutusV2CostModel(t *testing.T) {
+	t.Parallel()
+
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	quorum := nodeConfig.ShelleyGenesis().UpdateQuorum
+	adapter, store, _ := newDBBackedAdapter(t, nodeConfig)
+
+	for epoch := uint64(2); epoch <= 10; epoch++ {
+		era := babbage.EraIdBabbage
+		if epoch == 2 {
+			era = alonzo.EraIdAlonzo
+		}
+		_, err := store.Exec(`
+INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id, nonce)
+VALUES (?, ?, ?, ?, ?, ?)`,
+			epoch, epoch*86400, 86400, 1000, era,
+			bytes.Repeat([]byte{byte(epoch)}, 32),
+		)
+		require.NoError(t, err)
+	}
+	v1 := []int64{205665, 812, 1, 1}
+	sizes := func(pp *babbage.BabbageProtocolParameters) {
+		pp.MaxBlockBodySize = 65536
+		pp.MaxTxSize = 16384
+		pp.MaxBlockHeaderSize = 1100
+		pp.ProtocolMajor = 7
+	}
+	insertPParams := func(epoch uint64, era uint, pp any) {
+		t.Helper()
+		pparamsCbor, err := cbor.Encode(pp)
+		require.NoError(t, err)
+		_, err = store.Exec(`
+INSERT INTO pparams (cbor, added_slot, epoch, era_id)
+VALUES (?, ?, ?, ?)`,
+			pparamsCbor, epoch*86400, epoch, era,
+		)
+		require.NoError(t, err)
+	}
+	alonzoPParams := &alonzo.AlonzoProtocolParameters{
+		MaxBlockBodySize:   65536,
+		MaxTxSize:          16384,
+		MaxBlockHeaderSize: 1100,
+		ProtocolMajor:      7,
+		CostModels:         map[uint][]int64{0: v1},
+	}
+	insertPParams(3, alonzo.EraIdAlonzo, alonzoPParams)
+	transitioned := &babbage.BabbageProtocolParameters{
+		CostModels: map[uint][]int64{
+			0: v1,
+			1: eras.DefaultPlutusV2CostModel,
+		},
+	}
+	sizes(transitioned)
+	insertPParams(3, babbage.EraIdBabbage, transitioned)
+	insertPParams(9, babbage.EraIdBabbage, transitioned)
+
+	// Key 18 is a protocol parameter update's cost models.
+	proposal, err := cbor.Encode(map[uint]any{
+		18: map[uint][]int64{1: eras.DefaultPlutusV2CostModel},
+	})
+	require.NoError(t, err)
+	propose := func(epoch uint64, proposers int) {
+		t.Helper()
+		for i := range proposers {
+			_, err := store.Exec(`
+INSERT INTO pparam_update (genesis_hash, cbor, added_slot, epoch)
+VALUES (?, ?, ?, ?)`,
+				bytes.Repeat([]byte{byte(i + 1)}, 28),
+				payloadColumn(t, store, proposal),
+				epoch*86400+100,
+				epoch,
+			)
+			require.NoError(t, err)
+		}
+	}
+	propose(3, quorum-1)
+	propose(8, quorum)
+
+	for epoch, want := range map[uint64]map[string][]int64{
+		3:  {"PlutusV1": v1},
+		4:  {"PlutusV1": v1},
+		8:  {"PlutusV1": v1},
+		9:  {"PlutusV1": v1, "PlutusV2": eras.DefaultPlutusV2CostModel},
+		10: {"PlutusV1": v1, "PlutusV2": eras.DefaultPlutusV2CostModel},
+	} {
+		info, err := adapter.EpochProtocolParams(epoch)
+		require.NoError(t, err)
+		require.NotNil(t, info.CostModelsRaw)
+		assert.Equal(t, want, *info.CostModelsRaw, "epoch %d", epoch)
+	}
 }
