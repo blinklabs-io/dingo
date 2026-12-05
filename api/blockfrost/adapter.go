@@ -926,9 +926,8 @@ func (a *NodeAdapter) EpochProtocolParams(
 // the unwithdrawn rewards, script-locked outputs included. Summing the UTxO
 // set per request would scan all of it, so it is the rest of total: every
 // lovelace outside the reserves is in the treasury, a UTxO, a reward balance,
-// a deposit, the fee pots or the current epoch's pending donations. The fee
-// pots hold the current epoch's fees and the previous epoch's, which the
-// reward update paid at the next boundary distributes.
+// a deposit, the fee pots (see feePots) or the current epoch's pending
+// donations.
 func (a *NodeAdapter) circulatingSupply(
 	txn *database.Txn,
 	total uint64,
@@ -944,9 +943,20 @@ func (a *NodeAdapter) circulatingSupply(
 		return nil
 	}
 
-	accountDeposits, err := meta.GetActiveAccountDepositTotal(txn.Metadata())
+	accountDeposits, unknownDeposits, err := meta.GetActiveAccountDepositTotal(
+		txn.Metadata(),
+	)
 	if err != nil {
 		return 0, fmt.Errorf("get account deposits: %w", err)
+	}
+	if unknownDeposits > 0 {
+		// An import baseline written before deposits were preserved records
+		// none; the figure then includes those deposits.
+		slog.Warn(
+			"circulating supply includes account deposits that are not recorded",
+			"component", "blockfrost",
+			"accounts", unknownDeposits,
+		)
 	}
 	if err := add("account deposits", accountDeposits); err != nil {
 		return 0, err
@@ -992,21 +1002,9 @@ func (a *NodeAdapter) circulatingSupply(
 		return 0, fmt.Errorf("get latest epoch: %w", err)
 	}
 	if current != nil {
-		feesFrom := current.StartSlot
-		if current.EpochId > 0 {
-			previous, err := meta.GetEpoch(current.EpochId-1, txn.Metadata())
-			if err != nil {
-				return 0, fmt.Errorf("get previous epoch: %w", err)
-			}
-			if previous != nil {
-				feesFrom = previous.StartSlot
-			}
-		}
-		fees, err := meta.SumTransactionFeesInSlotRange(
-			feesFrom, math.MaxInt64, txn.Metadata(),
-		)
+		fees, err := a.feePots(txn, *current)
 		if err != nil {
-			return 0, fmt.Errorf("sum fee pots: %w", err)
+			return 0, err
 		}
 		if err := add("fee pots", fees); err != nil {
 			return 0, err
@@ -1025,6 +1023,49 @@ func (a *NodeAdapter) circulatingSupply(
 		return 0, nil
 	}
 	return total - held, nil
+}
+
+// feePots is the fees held outside circulation during current: the fee pot
+// the boundary into current retained for the reward round it pays at the next
+// boundary, as stored in current's ADA pots row (fees carried through a
+// replayed round included), and the fees current has collected so far. Without
+// a pots row, the previous epoch's collected fees stand in for the retained
+// pot.
+func (a *NodeAdapter) feePots(
+	txn *database.Txn,
+	current models.Epoch,
+) (uint64, error) {
+	meta := a.db().Metadata()
+	ldb := dbadapter.New(a.db())
+	ltxn := dbadapter.Txn(txn)
+	pots, err := meta.GetRewardAdaPots(current.EpochId, txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get ADA pots of epoch %d: %w", current.EpochId, err)
+	}
+	var retained uint64
+	switch {
+	case pots != nil:
+		retained = uint64(pots.Fees)
+	case current.EpochId > 0:
+		previous, err := meta.GetEpoch(current.EpochId-1, txn.Metadata())
+		if err != nil {
+			return 0, fmt.Errorf("get previous epoch: %w", err)
+		}
+		if previous != nil {
+			retained, err = epochengine.RewardEpochFees(ldb, ltxn, *previous)
+			if err != nil {
+				return 0, fmt.Errorf("sum previous epoch fees: %w", err)
+			}
+		}
+	}
+	collected, err := epochengine.RewardEpochFees(ldb, ltxn, current)
+	if err != nil {
+		return 0, fmt.Errorf("sum current epoch fees: %w", err)
+	}
+	if collected > math.MaxUint64-retained {
+		return 0, errors.New("fee pots overflow")
+	}
+	return retained + collected, nil
 }
 
 // Network returns current network supply and stake information.

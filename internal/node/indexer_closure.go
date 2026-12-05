@@ -21,6 +21,7 @@ import (
 	"math"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
 	dledger "github.com/blinklabs-io/dingo/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -215,6 +216,45 @@ func (b *Backfill) indexClosure(
 	// The ledger records an applied closure's donation at the certifying
 	// block, in the epoch it applies the closure in.
 	return b.recordDonation(selected, point.Slot, epochId, txn)
+}
+
+// RecordBoundaryDonations implements indexer.BoundaryDonationRecorder: when
+// block certifies a Leios closure, it records the donations of the closure's
+// transactions to apply at block's slot in endingEpoch, before the writer
+// derives the boundary block opens. indexClosure records the same row again
+// when it indexes the closure; the row is keyed by slot, so that is a no-op.
+func (b *Backfill) RecordBoundaryDonations(
+	ctx context.Context,
+	txn *database.Txn,
+	block models.Block,
+	endingEpoch uint64,
+) error {
+	parsed, err := models.DecodeBlockCbor(
+		block.Type, block.Cbor,
+		lcommon.VerifyConfig{SkipBodyHashValidation: true},
+	)
+	if err != nil {
+		return fmt.Errorf("decoding block at slot %d: %w", block.Slot, err)
+	}
+	closure, err := dledger.LoadCertifiedClosure(
+		ctx, b.closureSource(), parsed,
+	)
+	if err != nil || closure == nil || len(closure.RawTransactions()) == 0 {
+		return err
+	}
+	txs, err := closure.Decode()
+	if err != nil {
+		return err
+	}
+	keep, err := b.closureTransactionsToApply(ctx, txn, txs)
+	if err != nil {
+		return err
+	}
+	selected := make([]lcommon.Transaction, len(keep))
+	for i, idx := range keep {
+		selected[i] = txs[idx]
+	}
+	return b.recordDonation(selected, block.Slot, endingEpoch, txn)
 }
 
 // closureTransactionsToApply returns the indexes of the closure's

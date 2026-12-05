@@ -2696,52 +2696,98 @@ func (s *Store) GetStakeByPools(
 	return s.getStakeByPoolsDirect(poolKeyHashes, txn)
 }
 
-// GetActivePoolStakeTotal returns the total delegated UTxO stake across
-// every active pool, summed over their pool_live_stake rows.
 // GetActiveAccountDepositTotal implements
 // metadata.MetadataStore.GetActiveAccountDepositTotal.
-func (s *Store) GetActiveAccountDepositTotal(txn types.Txn) (uint64, error) {
+func (s *Store) GetActiveAccountDepositTotal(
+	txn types.Txn,
+) (uint64, uint64, error) {
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	// Two registrations of one account in one slot need a deregistration
-	// between them, and each charges the same key deposit, so ranking the
-	// newest by slot and then row id picks the deposit held either way.
-	total, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
-WITH registrations AS (
-    SELECT staking_key, credential_tag, added_slot, id, deposit_amount
-    FROM stake_registration
-    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
-           deposit_amount FROM registration
-    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
-           deposit_amount FROM stake_registration_delegation
-    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
-           deposit_amount FROM vote_registration_delegation
-    UNION ALL SELECT staking_key, credential_tag, added_slot, id,
-           deposit_amount FROM stake_vote_registration_delegation
+	registrations := make([]string, 0, 5)
+	for _, table := range []string{
+		"stake_registration",
+		"registration",
+		"stake_registration_delegation",
+		"vote_registration_delegation",
+		"stake_vote_registration_delegation",
+	} {
+		registrations = append(registrations, `
+    SELECT r.credential_tag, r.staking_key, r.added_slot, 1 AS kind, r.id,
+           r.deposit_amount
+    FROM `+table+` r
+    JOIN active a
+      ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key`)
+	}
+	// Only the active accounts' certificates are ranked, so the cost follows
+	// the live accounts rather than the whole registration history. An import
+	// or genesis baseline is a registration at its added_slot; a certificate
+	// in the same slot wins the tie. Two registrations of one account in one
+	// slot need a deregistration between them and charge the same key
+	// deposit, so the row id breaks the remaining ties either way.
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+WITH active AS (
+    SELECT credential_tag, staking_key FROM account WHERE active = TRUE
+),
+registrations AS (`+strings.Join(registrations, "\n    UNION ALL")+`
+    UNION ALL
+    SELECT b.credential_tag, b.staking_key, b.added_slot, 0, 0,
+           b.deposit_amount
+    FROM account_import_baseline b
+    JOIN active a
+      ON a.credential_tag = b.credential_tag AND a.staking_key = b.staking_key
+    WHERE b.active = TRUE
 ),
 latest AS (
-    SELECT staking_key, credential_tag, deposit_amount,
+    SELECT credential_tag, staking_key, deposit_amount,
            ROW_NUMBER() OVER (
-               PARTITION BY staking_key, credential_tag
-               ORDER BY added_slot DESC, id DESC
+               PARTITION BY credential_tag, staking_key
+               ORDER BY added_slot DESC, kind DESC, id DESC
            ) AS rn
     FROM registrations
 )
 SELECT latest.deposit_amount
-FROM account
-JOIN latest
-  ON latest.staking_key = account.staking_key
- AND latest.credential_tag = account.credential_tag
- AND latest.rn = 1
-WHERE account.active = TRUE`))
+FROM active
+LEFT JOIN latest
+  ON latest.credential_tag = active.credential_tag
+ AND latest.staking_key = active.staking_key
+ AND latest.rn = 1`))
 	if err != nil {
-		return 0, fmt.Errorf("sum active account deposits: %w", err)
+		return 0, 0, fmt.Errorf("sum active account deposits: %w", err)
 	}
-	return total, nil
+	defer rows.Close()
+	var total, unknown uint64
+	for rows.Next() {
+		var raw any
+		if err := rows.Scan(&raw); err != nil {
+			return 0, 0, err
+		}
+		text, err := decimalAmountText(raw)
+		if err != nil {
+			return 0, 0, err
+		}
+		if text == "" {
+			unknown++
+			continue
+		}
+		deposit, err := parseUint64("account deposit", text)
+		if err != nil {
+			return 0, 0, err
+		}
+		if deposit > math.MaxUint64-total {
+			return 0, 0, errors.New("account deposit sum overflow")
+		}
+		total += deposit
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	return total, unknown, nil
 }
 
+// GetActivePoolStakeTotal returns the total delegated UTxO stake across
+// every active pool, summed over their pool_live_stake rows.
 func (s *Store) GetActivePoolStakeTotal(txn types.Txn) (uint64, error) {
 	return s.poolLiveStakeTotals(txn, "pls.utxo_stake")
 }

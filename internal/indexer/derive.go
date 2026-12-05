@@ -205,6 +205,15 @@ func (d *Deriver) Split(txn *database.Txn, blocks []models.Block) (int, error) {
 	return len(blocks), nil
 }
 
+// CurrentEpoch returns the epoch Split last held, the one a following Cross
+// ends, and false when the IndexerDB holds no epoch yet.
+func (d *Deriver) CurrentEpoch() (uint64, bool) {
+	if d.cur == nil {
+		return 0, false
+	}
+	return d.cur.EpochId, true
+}
+
 // Cross derives the facts of the boundary block opens: the first epoch when
 // the IndexerDB holds none, otherwise the epoch containing block's slot. It
 // runs before block is indexed, as the ledger's rollover runs before the

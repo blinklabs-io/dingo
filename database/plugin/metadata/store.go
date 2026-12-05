@@ -2566,10 +2566,14 @@ type MetadataStore interface {
 
 	// GetActiveAccountDepositTotal returns the deposits the registered
 	// stake accounts hold: for each active account, the deposit of its most
-	// recent registration certificate across the five registering
-	// certificate tables. An active account with no registration row adds
-	// nothing.
-	GetActiveAccountDepositTotal(types.Txn) (uint64, error)
+	// recent registration, a certificate in one of the five registering
+	// tables or its active import or genesis baseline. unknown counts the
+	// active accounts whose held deposit is not recorded (no registration,
+	// or a NULL deposit), which total leaves out rather than counting as
+	// zero.
+	GetActiveAccountDepositTotal(
+		types.Txn,
+	) (total uint64, unknown uint64, err error)
 
 	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
 	// reward balances of the active accounts delegated to that pool: the
