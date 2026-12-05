@@ -1543,3 +1543,32 @@ func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrDRepNotFound, "the script DRep with this hash was never named")
 }
+
+// A DRep that registered and later retired keeps its registration epoch as
+// active_epoch, while last_active_epoch is the epoch it retired in.
+func TestNodeAdapterDRepRetiredKeepsRegistrationEpoch(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	// Registered in epoch 0 (slot 100), retired in epoch 1 (slot 100000).
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 100000, "500000000")
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 100000,
+	}))
+	registration, err := fx.adapter.ledgerState.SlotToEpoch(100)
+	require.NoError(t, err)
+	retirement, err := fx.adapter.ledgerState.SlotToEpoch(100000)
+	require.NoError(t, err)
+	require.Less(t, registration.EpochId, retirement.EpochId)
+
+	info, err := fx.adapter.DRep(ctx, DRepCredential{ID: "drep1retired", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	assert.False(t, info.Active)
+	require.NotNil(t, info.ActiveEpoch)
+	assert.Equal(t, registration.EpochId, *info.ActiveEpoch)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, retirement.EpochId, *info.LastActiveEpoch)
+}
