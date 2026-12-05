@@ -56,6 +56,31 @@ func DecodeBlockCbor(
 	)
 }
 
+// VerifyConfigForHeaderHash returns a decode config that carries only the
+// chain's Dijkstra header identity, for callers that hold no ledger state but
+// compare a decoded block's hash with a stored or requested hash. Decoding
+// without it uses the current body-and-signature identity, which differs from
+// the full-CBOR identity of historical prototype chains.
+func VerifyConfigForHeaderHash(
+	encoding common.DijkstraHeaderHashEncoding,
+) common.VerifyConfig {
+	return common.VerifyConfig{
+		LedgerState: headerHashIdentity{encoding: encoding},
+	}
+}
+
+// headerHashIdentity answers only the header-identity capability query. The
+// embedded nil interface makes any other ledger-state call fail loudly rather
+// than return a plausible default.
+type headerHashIdentity struct {
+	common.LedgerState
+	encoding common.DijkstraHeaderHashEncoding
+}
+
+func (h headerHashIdentity) DijkstraHeaderHashEncoding() common.DijkstraHeaderHashEncoding {
+	return h.encoding
+}
+
 type blockDecoder func(
 	uint,
 	[]byte,

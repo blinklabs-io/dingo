@@ -761,6 +761,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 			BlockDownloadAllowedHosts:          n.config.barkBlockDownloadHosts,
 			BlockDownloadAllowPrivateAddresses: n.config.barkBlockDownloadAllowPrivateAddresses,
 			MaxBlockSize:                       state.MaxBlockSize,
+			HeaderHashEncoding:                 state.DijkstraHeaderHashEncoding,
 			HTTPClient: &http.Client{
 				Timeout: 30 * time.Second,
 			},
