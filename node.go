@@ -399,6 +399,11 @@ func New(cfg Config) (*Node, error) {
 	// comment.
 	destinationRegistry := lifecycle.NewDestinationRegistry()
 	lifecycle.RegisterBuiltinDestinations(destinationRegistry)
+	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
+		if err := lifecycle.RegisterExternalDestination(pluginHost, backupSelection.Provider); err != nil {
+			return nil, fmt.Errorf("register backup destination: %w", err)
+		}
+	}
 	n := &Node{
 		config:              cfg,
 		pluginHost:          pluginHost,
@@ -1086,6 +1091,11 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 	})
+	if err := n.destinationRegistry.ResolveExternal(
+		n.ctx, n.pluginHost, n.config.pluginSelections[plugin.CapabilityStorageBackup],
+	); err != nil {
+		return fmt.Errorf("resolve backup destination: %w", err)
+	}
 	consensusSelection := n.config.consensusPluginSelection()
 	provider, err := plugin.Resolve[nodeconsensus.Provider](
 		n.ctx,

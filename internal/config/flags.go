@@ -59,6 +59,12 @@ var flagSpecs = []flagSpec{
 		"m",
 		"metadata store provider",
 	),
+	stringFlag(
+		"Plugins.Storage.Backup.Provider",
+		"backup-provider",
+		"",
+		"external snapshot backup provider and destination URI scheme",
+	),
 	stringFlag("Plugins.Mempool.Provider", "mempool", "", "mempool provider"),
 	stringFlag(
 		"Plugins.Consensus.Provider",

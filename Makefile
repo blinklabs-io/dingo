@@ -74,7 +74,7 @@ NILAWAY_FLAGS ?= -include-pkgs=github.com/blinklabs-io
 # Generated sqlc and protobuf packages are validated by their generators;
 # run modernize only against hand-written packages to avoid generator drift.
 MODERNIZE_FLAGS ?=
-MODERNIZE_PACKAGES=$(shell go list $(GO_TAG_FLAGS) -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -Ev '/database/plugin/(blob/(aws|gcs)|metadata/(mysql|postgres)|metadata/sqlstore/internal/query/(mysql|postgres|sqlite))$$|/midnight$$|/plugin/pluginrpc$$')
+MODERNIZE_PACKAGES=$(shell go list $(GO_TAG_FLAGS) -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -Ev '/database/plugin/(blob/(aws|gcs)|metadata/(mysql|postgres)|metadata/sqlstore/internal/query/(mysql|postgres|sqlite))$$|/midnight$$|/plugin/(pluginrpc|backuprpc)$$')
 
 .PHONY: all build help install uninstall mod-tidy clean format golines lint nilaway modernize import-boundaries docs-parity config-parity proto sql sql-check govulncheck test test-live-lifecycle bench bench-storage-scale bench-ci bench-gate bench-leios-db bench-mempool bench-mempool-normal bench-mempool-degenerate bench-mempool-revalidation test-load test-load-log test-load-profile test-devnet
 
@@ -177,6 +177,24 @@ proto: $(PROTOC) ## Generate Go code from protobuf definitions
 		--go-grpc_opt=module=$(GOMODULE)/sdk \
 		--go-grpc_opt=Msdk/plugin/proto/plugin.proto=$(GOMODULE)/sdk/plugin/internal/pluginrpc \
 		$(ROOT_DIR)/sdk/plugin/proto/plugin.proto
+	PATH="$(TOOLS_BIN):$$PATH" $(PROTOC) \
+		-I $(ROOT_DIR) \
+		--go_out=$(ROOT_DIR) \
+		--go_opt=module=$(GOMODULE) \
+		--go_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/plugin/backuprpc \
+		--go-grpc_out=$(ROOT_DIR) \
+		--go-grpc_opt=module=$(GOMODULE) \
+		--go-grpc_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/plugin/backuprpc \
+		$(ROOT_DIR)/sdk/plugin/proto/backup.proto
+	PATH="$(TOOLS_BIN):$$PATH" $(PROTOC) \
+		-I $(ROOT_DIR) \
+		--go_out=$(ROOT_DIR)/sdk \
+		--go_opt=module=$(GOMODULE)/sdk \
+		--go_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/sdk/storage/backup \
+		--go-grpc_out=$(ROOT_DIR)/sdk \
+		--go-grpc_opt=module=$(GOMODULE)/sdk \
+		--go-grpc_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/sdk/storage/backup \
+		$(ROOT_DIR)/sdk/plugin/proto/backup.proto
 
 sql: ## Generate typed database/sql queries with pinned sqlc
 	$(call VERIFY_GO_MODULE,$(SQLC_MODULE),$(SQLC_VERSION),$(SQLC_SUM))
