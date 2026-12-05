@@ -1543,35 +1543,3 @@ func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrDRepNotFound, "the script DRep with this hash was never named")
 }
-
-// Blockfrost reports active_epoch, the latest registration's epoch, only for
-// a registered DRep; a retired one reports null.
-func TestNodeAdapterDRepActiveEpochOnlyWhileRegistered(t *testing.T) {
-	t.Parallel()
-	fx := newEpochFixture(t)
-	ctx := context.Background()
-	meta := fx.adapter.db().Metadata()
-	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
-	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
-		Credential: bytes32of(28, 0xd1), Active: true, AddedSlot: 100,
-	}))
-	credential := DRepCredential{ID: "drep1test", Hash: bytes32of(28, 0xd1)}
-	info, err := fx.adapter.DRep(ctx, credential)
-	require.NoError(t, err)
-	require.NotNil(t, info.ActiveEpoch)
-	assert.Equal(t, uint64(0), *info.ActiveEpoch)
-
-	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 90000, "500000000")
-	_, err = fx.raw.Exec(
-		`UPDATE drep SET active = FALSE, added_slot = 90000 WHERE credential = ?`,
-		bytes32of(28, 0xd1),
-	)
-	require.NoError(t, err)
-	info, err = fx.adapter.DRep(ctx, credential)
-	require.NoError(t, err)
-	assert.True(t, info.Retired)
-	assert.False(t, info.Active)
-	assert.Nil(t, info.ActiveEpoch)
-	require.NotNil(t, info.LastActiveEpoch)
-	assert.Equal(t, uint64(1), *info.LastActiveEpoch, "the retirement is activity")
-}

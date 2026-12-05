@@ -1644,19 +1644,13 @@ func (a *NodeAdapter) drepByCredentialTag(
 		inactivityKnown,
 	)
 
-	// Blockfrost reports active_epoch, the latest registration's epoch,
-	// only while the DRep is registered.
-	var activeEpoch *uint64
-	if !retired {
-		regEpoch := registrationEpoch.EpochId
-		activeEpoch = &regEpoch
-	}
+	regEpoch := registrationEpoch.EpochId
 	return DRepInfo{
 		DRepID:          credential.ID,
 		Hex:             drepHexID(credential, hasScript),
 		Amount:          strconv.FormatUint(power, 10),
 		Active:          !retired,
-		ActiveEpoch:     activeEpoch,
+		ActiveEpoch:     &regEpoch,
 		HasScript:       hasScript,
 		Retired:         retired,
 		Expired:         expired,
