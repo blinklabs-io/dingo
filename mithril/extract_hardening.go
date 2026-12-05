@@ -145,6 +145,7 @@ type extractConfig struct {
 	maxZstdMemory     uint64
 	decoders          *decoderMemoryBudget
 	limits            archiveLimits
+	verifyImmutable   *int64 // verify regular members and return their total size without writing them
 	publishedIdentity *os.FileInfo
 	releasePublished  func(*bootstrapDir) error
 	createStaging     func(string, string) (string, *bootstrapDir, error)
@@ -176,6 +177,19 @@ func WithMergeIntoDestination() ExtractOption {
 // rather than merged with or written through.
 func WithReplaceDestination() ExtractOption {
 	return func(c *extractConfig) { c.replace = true }
+}
+
+// withZstdLimits overrides the decoder resource limits for an extraction.
+// A zero value keeps the safe default.
+func withZstdLimits(maxWindow, maxMemory uint64) ExtractOption {
+	return func(c *extractConfig) {
+		if maxWindow > 0 {
+			c.maxZstdWindowSize = maxWindow
+		}
+		if maxMemory > 0 {
+			c.maxZstdMemory = maxMemory
+		}
+	}
 }
 
 // withDecoderBudget makes the extraction reserve its decoder's worst-case

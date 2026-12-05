@@ -31,83 +31,68 @@ import (
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
-// healTruncateGapBlockNonces reconstructs the current tip's block_nonce when
-// a disaster-recovery truncate (database/lifecycle.Truncate, CIP-0135) landed
-// on a target whose own block_nonce row had already been pruned by routine
-// 3-epoch retention (cleanupBlockNoncesBefore /
-// DeleteBlockNoncesBeforeSlotWithoutCheckpoints).
-//
-// database.TruncateAfterSlot allows such a truncate to proceed -- rather
-// than rejecting it outright -- as long as a checkpoint row (is_checkpoint,
-// retained forever regardless of the 3-epoch window; written once per epoch,
-// see ledgerProcessBlocks's "First block we persist in the current epoch
-// becomes the checkpoint") survives at or before the target's own slot. This
-// heal performs the reconstruction that decision defers: it folds the
-// evolving nonce forward from that checkpoint through every intervening
-// block's still-present CBOR up to the tip and persists a correct nonce for
-// each. Truncate's own DeleteBlocksAfter only removes blocks strictly AFTER
-// its target -- resuming sync from the target requires everything at or
-// below it to remain -- so that block history is guaranteed present; what is
-// missing is only the computed block_nonce cache pruning already discarded.
-//
-// This shares its core per-block fold (foldBlockEtaV) with
-// healMithrilGapBlockNonces so the two nonce-repair paths can never compute a
-// block's evolving-nonce contribution differently, but differs in anchor
-// selection (the nearest checkpoint at or before the tip, not the highest
-// valid nonce below a recorded Mithril trust boundary) and needs no separate
-// completion marker: the tip's own valid nonce IS the completion signal this
-// heal checks on entry, so a crash mid-heal simply leaves it empty and the
-// heal harmlessly redoes the whole fold on the next start (a pure function of
-// already-stored chain data, like the Mithril heal).
-//
-// It must run after loadTip (and after healMithrilGapBlockNonces, so a
-// Mithril-healed tip nonce is already reflected) and before any epoch nonce
-// is computed by header verification -- the same ordering constraint as the
-// Mithril heal, and for the same reason: an epoch nonce folded from a wrong
-// or empty evolving nonce fails VRF verification for every header in that
-// epoch from every honest peer, with no error at truncate time to explain
-// why.
-//
-// When no reconstructable checkpoint exists, this HARD-FAILS (returns an
-// error, which both call sites treat as fatal) rather than warning and
-// leaving state as-is. This deliberately does NOT mirror
-// healMithrilGapBlockNonces's own no-anchor case: database.TruncateAfterSlot's
-// own guard is a coarse, chain-topology-blind check (it verifies a
-// checkpoint row exists at or before the target slot, not that it sits on
-// the current primary chain -- see its doc comment), so by the time this
-// heal runs with an empty tip nonce and Byron already excluded,
-// TruncateAfterSlot has already promised a checkpoint exists. If this
-// heal's own primary-chain-aware search still can't find one, that promise
-// was not actually kept -- most plausibly because the only checkpoint row
-// at or before the target belongs to a since-abandoned fork that survived
-// whatever rollback should have pruned it -- and continuing with an empty
-// nonce would reproduce exactly the corruption this whole mechanism exists
-// to prevent, just discovered one layer later. A tip with an empty nonce
-// and truly no checkpoint below it at all (e.g. a test harness that seeds
-// the primary chain index directly without ever computing nonces) is
-// equally not repairable, so it fails the same way.
+// healTruncateGapBlockNonces repairs the loaded tip before startup makes the
+// ledger available. Run it after the Mithril nonce repair so a healed tip
+// already carries its nonce.
 func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 	ls.RLock()
 	tipPoint := ls.currentTip.Point
-	tipNonce := bytes.Clone(ls.currentTipBlockNonce)
+	tipNonce := ls.currentTipBlockNonce
 	ls.RUnlock()
 
+	repaired, err := ls.reconstructTruncateGapBlockNonces(
+		ctx,
+		tipPoint,
+		tipNonce,
+	)
+	if err != nil || repaired == nil {
+		return err
+	}
+	ls.Lock()
+	if pointMatches(ls.currentTip.Point, tipPoint) {
+		ls.currentTipBlockNonce = repaired
+	}
+	clear(ls.epochNonceHexCache)
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+	return nil
+}
+
+// reconstructTruncateGapBlockNonces repairs a post-Byron tip whose nonce was
+// pruned by routine retention. TruncateAfterSlot allows this when a checkpoint
+// survives at or below the target. The repair finds a checkpoint on the
+// primary chain and folds its nonce through the retained block bodies up to the
+// target, persisting each recovered row. It returns the reconstructed tip
+// nonce after persistence, leaving snapshot publication to the caller.
+//
+// A valid tip nonce is the completion signal. If a crash interrupts the repair
+// before persisting that row, startup can repeat the fold. A missing canonical
+// checkpoint is fatal because resuming with an empty nonce would invalidate
+// the next epoch's VRF checks.
+//
+// The nil result covers a tip that needs no repair: origin, Byron, or an
+// existing valid nonce.
+func (ls *LedgerState) reconstructTruncateGapBlockNonces(
+	ctx context.Context,
+	tipPoint ocommon.Point,
+	tipNonce []byte,
+) ([]byte, error) {
 	// Origin has no block and no nonce to reconstruct. A block at slot 0
 	// is a real tip and is handled below.
 	if tipPoint.Slot == 0 && len(tipPoint.Hash) == 0 {
-		return nil
+		return nil, nil
 	}
 	// A valid tip nonce means either there was never a gap, or a previous
 	// run of this heal (or healMithrilGapBlockNonces) already repaired it.
 	// This is what makes re-entry after a crash safe: the fold below is
 	// only ever attempted while this is false.
 	if len(tipNonce) == lcommon.Blake2b256Size {
-		return nil
+		return nil, nil
 	}
 
 	tipBlock, err := database.BlockByPoint(ctx, ls.db, tipPoint)
 	if err != nil {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"load tip block for truncate gap nonce heal: %w",
 			err,
 		)
@@ -117,7 +102,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 		// Byron blocks carry no Praos VRF nonce; an empty tip nonce here is
 		// correct, not a gap. Mirrors TruncateAfterSlot's own Byron
 		// exemption.
-		return nil
+		return nil, nil
 	}
 
 	// Seed: the nearest checkpoint at or before the tip. Malformed rows
@@ -126,7 +111,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 	rows, err := ls.ledgerDB().
 		GetBlockNoncesInSlotRange(0, tipPoint.Slot+1, nil)
 	if err != nil {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"query checkpoint block nonces for truncate gap heal: %w",
 			err,
 		)
@@ -161,7 +146,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 				ocommon.Point{Slot: candidate.Slot, Hash: candidate.Hash},
 			)
 			if cErr != nil {
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"check truncate-gap checkpoint on primary chain: %w",
 					cErr,
 				)
@@ -178,7 +163,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 				if errors.Is(iErr, models.ErrBlockNotFound) {
 					continue
 				}
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"create primary-chain iterator from truncate-gap checkpoint: %w",
 					iErr,
 				)
@@ -195,7 +180,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 			// not kept. Continuing with an empty tip nonce here would
 			// reproduce the exact silent VRF corruption this mechanism
 			// exists to prevent -- fail loudly instead.
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"truncate gap nonce heal found no block_nonce checkpoint "+
 					"at or before tip slot %d that is actually on the "+
 					"primary chain: database.TruncateAfterSlot's own guard "+
@@ -220,7 +205,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 		// (e.g. a test harness that seeds the chain index directly) -- not a
 		// repairable gap, so fail the same way rather than silently leaving
 		// the tip nonce empty.
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"truncate gap nonce heal found no block_nonce checkpoint row "+
 				"at or before tip slot %d: resuming with an empty nonce "+
 				"would corrupt VRF verification for the whole following "+
@@ -240,7 +225,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 		// loaded as ls.currentTipBlockNonce by loadTip, so this is
 		// unreachable in practice; guard anyway rather than run a
 		// zero-or-negative-length fold that could look like success.
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"truncate gap nonce heal found checkpoint at slot %d, at or "+
 				"after tip slot %d, but the tip's own block_nonce row is "+
 				"missing or invalid",
@@ -258,7 +243,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 		nil,
 	)
 	if err != nil {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"query existing post-checkpoint block nonces: %w",
 			err,
 		)
@@ -382,7 +367,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 
 	if ls.chain != nil {
 		if anchorIter == nil {
-			return errors.New(
+			return nil, errors.New(
 				"missing primary-chain iterator for truncate gap nonce reconstruction",
 			)
 		}
@@ -393,13 +378,13 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 				if errors.Is(err, chain.ErrIteratorChainTip) {
 					break
 				}
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"iterate primary chain for truncate gap nonce reconstruction: %w",
 					err,
 				)
 			}
 			if res.Rollback {
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"unexpected rollback at slot %d while reconstructing truncate gap nonces",
 					res.Point.Slot,
 				)
@@ -408,7 +393,7 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 				break
 			}
 			if err := handleBlock(res.Block); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	} else {
@@ -419,18 +404,18 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 			tipPoint.Slot+1,
 			handleBlock,
 		); err != nil {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"re-fold truncate gap block nonces: %w",
 				err,
 			)
 		}
 	}
 	if err := flush(); err != nil {
-		return err
+		return nil, err
 	}
 
 	if lastFoldedSlt != tipPoint.Slot {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"truncate gap nonce reconstruction did not reach tip slot %d "+
 				"(last folded slot %d); the tip block itself may be "+
 				"missing from local storage",
@@ -438,15 +423,6 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 			lastFoldedSlt,
 		)
 	}
-
-	ls.Lock()
-	if ls.currentTip.Point.Slot == tipPoint.Slot &&
-		bytes.Equal(ls.currentTip.Point.Hash, tipPoint.Hash) {
-		ls.currentTipBlockNonce = cloneNonce(evolvingNonce)
-	}
-	clear(ls.epochNonceHexCache)
-	ls.publishSnapshotsLocked()
-	ls.Unlock()
 
 	ls.config.Logger.Warn(
 		"reconstructed truncate gap block nonces",
@@ -457,5 +433,5 @@ func (ls *LedgerState) healTruncateGapBlockNonces(ctx context.Context) error {
 		"final_evolving_nonce", hex.EncodeToString(evolvingNonce),
 		"component", "ledger",
 	)
-	return nil
+	return evolvingNonce, nil
 }

@@ -1673,11 +1673,11 @@ func TestContinuationAuditIgnoresAbandonedFetchedBodies(t *testing.T) {
 				[]lcommon.TransactionInput{missing}),
 		},
 	}
-	ls.pendingBlockfetchEvents = []BlockfetchEvent{{
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(BlockfetchEvent{
 		ConnectionId: fixture.connId,
 		Block:        stale,
 		Point:        ocommon.NewPoint(stale.slot, stale.hash.Bytes()),
-	}}
+	})
 
 	require.NoError(t, ls.flushPendingBlockfetchBlocksDeferred(nil))
 	window := ls.continuationAudit.Load()

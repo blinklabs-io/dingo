@@ -1205,8 +1205,9 @@ func (c *Config) syncCompatFields() {
 	c.cacheBlockLRUEntries, c.cacheHotUtxoEntries, c.cacheHotTxEntries, c.cacheHotTxMaxBytes = c.cfg.Cache.BlockLRUEntries, c.cfg.Cache.HotUtxoEntries, c.cfg.Cache.HotTxEntries, c.cfg.Cache.HotTxMaxBytes
 	c.pluginSelections = map[hostplugin.Capability]hostplugin.Selection{
 		hostplugin.CapabilityStorageBlob: c.cfg.Plugins.Storage.Blob, hostplugin.CapabilityStorageMetadata: c.cfg.Plugins.Storage.Metadata,
-		hostplugin.CapabilityConsensus: c.cfg.Plugins.Consensus,
-		hostplugin.CapabilityMempool:   c.cfg.Plugins.Mempool, hostplugin.CapabilityAPIBlockfrost: c.cfg.Plugins.API.Blockfrost,
+		hostplugin.CapabilityStorageImmutable: c.cfg.Plugins.Storage.Immutable,
+		hostplugin.CapabilityConsensus:        c.cfg.Plugins.Consensus,
+		hostplugin.CapabilityMempool:          c.cfg.Plugins.Mempool, hostplugin.CapabilityAPIBlockfrost: c.cfg.Plugins.API.Blockfrost,
 		hostplugin.CapabilityAPIKupo: c.cfg.Plugins.API.Kupo,
 		hostplugin.CapabilityAPIMesh: c.cfg.Plugins.API.Mesh, hostplugin.CapabilityAPIUtxorpc: c.cfg.Plugins.API.Utxorpc,
 		hostplugin.CapabilityAPIMcp: c.cfg.Plugins.API.Mcp,
@@ -1278,9 +1279,7 @@ func WithPluginSelection(
 		case hostplugin.CapabilityStorageMetadata.Name():
 			c.cfg.Plugins.Storage.Metadata = selection
 		case hostplugin.CapabilityStorageImmutable.Name():
-			// The ImmutableDB has a single built-in provider and no
-			// selection.
-			return
+			c.cfg.Plugins.Storage.Immutable = selection
 		case hostplugin.CapabilityConsensus.Name():
 			c.cfg.Plugins.Consensus = selection
 		case hostplugin.CapabilityMempool.Name():

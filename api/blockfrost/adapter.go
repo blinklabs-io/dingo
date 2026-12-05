@@ -1220,11 +1220,25 @@ func (a *NodeAdapter) Asset(
 		Fingerprint: lcommon.NewAssetFingerprint(
 			policyIDBytes, assetName,
 		).String(),
-		Quantity:        strconv.FormatUint(quantity, 10),
+		Quantity:        quantity.String(),
 		MintOrBurnCount: mintOrBurnCount,
+	}
+	cip68, err := a.populateAssetCIP68Metadata(
+		ctx,
+		txn,
+		&info,
+		policyIDBytes,
+		assetName,
+	)
+	if err != nil {
+		return AssetInfo{}, err
 	}
 	if len(initialMintTxHash) > 0 {
 		info.InitialMintTxHash = hex.EncodeToString(initialMintTxHash)
+	}
+	// Blockfrost reads CIP-25 metadata only for an asset without valid
+	// CIP-68 metadata.
+	if len(initialMintTxHash) > 0 && !cip68 {
 		if err := a.populateAssetOnchainMetadata(
 			ctx,
 			txn,
@@ -1347,7 +1361,7 @@ func (a *NodeAdapter) AssetAddresses(
 	for i := range rows {
 		holders[i] = AssetHolderInfo{
 			Address:  string(rows[i].Address),
-			Quantity: strconv.FormatUint(rows[i].Quantity, 10),
+			Quantity: rows[i].Quantity.String(),
 		}
 	}
 	return holders, total, nil
@@ -1994,18 +2008,9 @@ func addCoin(a, b uint64) (uint64, error) {
 
 // offchainFetchError maps a failed off-chain metadata cache row to
 // Blockfrost's error object, matching the hosted API's codes and
-// message formats. sourceLabel is the capitalized source name used in
-// the message ("Pool", "Drep").
-//
-// Every current caller passes "Pool" because pool metadata is the only
-// off-chain source whose fetch errors are surfaced through a Blockfrost
-// response so far. The parameter is kept rather than hardcoded because
-// models.OffchainMetadataSource* defines seven other sources (drep,
-// drep_registration, drep_update, gov_proposal, gov_vote, constitution,
-// committee_resign) that share this cache and this error classification,
-// and whose messages differ only by this label.
-//
-//nolint:unparam // sourceLabel is "Pool" for every caller today; see above.
+// message formats. sourceLabel names the source in the message ("Pool",
+// "Drep", "Voting Anchor"); the sources share this cache and this error
+// classification, and their messages differ only by this label.
 func offchainFetchError(
 	sourceLabel string,
 	url string,
@@ -2483,11 +2488,10 @@ func (a *NodeAdapter) Account(
 	var lastRegistration []models.AccountRegistrationHistoryRow
 	if err := readTxn.Do(func(txn *database.Txn) error {
 		var err error
-		account, err = db.GetAccountByCredential(
+		account, err = a.accountByCredential(
 			ctx,
 			credentialTag,
 			stakeKey,
-			true,
 			txn,
 		)
 		if err != nil {
@@ -2522,7 +2526,10 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, err
 	}
 	if account == nil {
-		return AccountInfo{}, models.ErrAccountNotFound
+		// A stake address seen on chain but never registered: Blockfrost
+		// reports its UTxO stake with no registration, delegation or
+		// rewards.
+		account = &models.Account{}
 	}
 	// Per Blockfrost OpenAPI (>=0.1.85), `active` is the delegation
 	// state (the account is registered and currently delegated to a
@@ -2659,14 +2666,12 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	total, err := a.db().
@@ -2736,14 +2741,12 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2862,14 +2865,12 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2975,11 +2976,10 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := db.GetAccountByCredential(
+	if _, err := a.accountByCredential(
 		ctx,
 		credentialTag,
 		stakeKey,
-		true,
 		txn,
 	); err != nil {
 		return nil, 0, err
@@ -4450,23 +4450,11 @@ func (a *NodeAdapter) AddressTransactions(
 	address string,
 	params TransactionRangeParams,
 ) ([]AddressTransactionInfo, int, error) {
-	addr, err := lcommon.NewAddress(address)
+	// A bare payment credential lists the transactions of every address
+	// carrying it, as Blockfrost's paymentCred does.
+	addr, isPaymentCred, err := a.parseQueryAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"parse address %q: %w: %w",
-			address,
-			ErrInvalidAddress,
-			err,
-		)
-	}
-	// The match is on the exact address, so a foreign-network address would
-	// list nothing rather than being rejected as Blockfrost does.
-	if addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
-			"address %q network mismatch: %w",
-			address,
-			ErrInvalidAddress,
-		)
+		return nil, 0, err
 	}
 
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
@@ -4492,6 +4480,10 @@ func (a *NodeAdapter) AddressTransactions(
 	}
 	if !toSatisfiable {
 		return []AddressTransactionInfo{}, 0, nil
+	}
+
+	if isPaymentCred {
+		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
 	}
 
 	total, err := a.db().CountTransactionsByAddress(
@@ -4527,6 +4519,57 @@ func (a *NodeAdapter) AddressTransactions(
 		)
 	}
 
+	ret, err := a.transactionPositionInfos(ctx, txs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return ret, total, nil
+}
+
+// paymentCredTransactions pages the transactions of a bare payment
+// credential. Count and page share one read transaction so they agree.
+func (a *NodeAdapter) paymentCredTransactions(
+	ctx context.Context,
+	addr lcommon.Address,
+	params PaginationParams,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) ([]AddressTransactionInfo, int, error) {
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	paymentKey := addr.PaymentKeyHash().Bytes()
+	total, err := db.CountTransactionsByPaymentKey(
+		ctx, paymentKey, from, to, txn,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"count payment credential transactions %x: %w",
+			paymentKey,
+			err,
+		)
+	}
+	offset, ok := paginationOffset(params)
+	if !ok || offset >= total {
+		return []AddressTransactionInfo{}, total, nil
+	}
+	txs, err := db.GetTransactionsByPaymentKey(
+		ctx,
+		paymentKey,
+		params.Count,
+		offset,
+		params.Order,
+		from,
+		to,
+		txn,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get payment credential transactions %x: %w",
+			paymentKey,
+			err,
+		)
+	}
 	ret, err := a.transactionPositionInfos(ctx, txs)
 	if err != nil {
 		return nil, 0, err

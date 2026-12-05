@@ -280,7 +280,7 @@ type AssetListItemInfo struct {
 }
 
 // AssetHistoryItemInfo is one mint or burn event of an asset. Action is
-// "minted" or "burned" and Amount is the unsigned quantity.
+// "minted" or "burned" and Amount is the signed quantity, negative for a burn.
 type AssetHistoryItemInfo struct {
 	TxHash string
 	Action string

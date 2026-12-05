@@ -256,6 +256,15 @@ type Store struct {
 	// planner-statistics pass completed, nil before any has. Protected by
 	// plannerStatsMu.
 	plannerStatsSizes map[string]int64
+	// plannerStatsScaledSizes is each table's highest rowid when the last
+	// pass, full or catch-up, recorded statistics for it. Guarded by
+	// plannerStatsMu.
+	plannerStatsScaledSizes map[string]int64
+	// plannerStatsReloadDue is set once a catch-up pass has committed
+	// rescaled or re-analyzed statistics, even if the pass then failed, and
+	// cleared once every connection has loaded them.
+	// Guarded by plannerStatsMu.
+	plannerStatsReloadDue bool
 
 	closeOnce sync.Once
 	closeDone chan struct{}
@@ -1110,6 +1119,14 @@ func (s *Store) withWriteTransactionContext(
 	if err != nil {
 		return err
 	}
+	return s.runWriteTransaction(ctx, sqlTransaction, fn)
+}
+
+func (s *Store) runWriteTransaction(
+	ctx context.Context,
+	sqlTransaction *sql.Tx,
+	fn func(queryer, context.Context) error,
+) error {
 	sqlTxnState := &sqlTxn{
 		owner: s,
 		tx:    sqlTransaction,

@@ -15,6 +15,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1340,6 +1341,116 @@ func TestAdoptImmutableChunksArchivesAcrossGroups(t *testing.T) {
 		_, err := os.Stat(filepath.Join(immDir, immutable.ArchiveName(n)))
 		require.NoError(t, err, "chunk %d archive", n)
 	}
-	_, err = os.Stat(filepath.Join(immDir, immutable.ChunkName(chunks-1)+".chunk"))
+	_, err = os.Stat(
+		filepath.Join(immDir, immutable.ChunkName(chunks-1)+".chunk"),
+	)
 	require.NoError(t, err)
+}
+
+func TestAdoptImmutableChunksResumesWithRetainedArchive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir, digests := adoptSource(t, 2)
+	blocks := fixtureBlocks(t, dir)
+	var archive bytes.Buffer
+	require.NoError(t, immutable.WriteChunkArchive(&archive, dir, 0))
+	removeChunkFiles(dir, 0)
+	name := immutable.ArchiveName(0)
+	archivePath := filepath.Join(dir, name)
+	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
+		Config: &database.Config{
+			DataDir:     t.TempDir(),
+			Logger:      slog.New(slog.DiscardHandler),
+			StorageMode: datatypes.StorageModeCore,
+			Immutable:   adoptGeometry(t),
+		},
+		ImmutableConfig: map[string]any{"compression": "mithril"},
+	})
+	require.NoError(t, err)
+	// A damaged compressed source must not become the staged copy that
+	// every later retry would otherwise reopen.
+	require.NoError(
+		t,
+		os.WriteFile(archivePath, []byte("incomplete archive"), 0o640),
+	)
+	_, err = adopt(t, ctx, db, dir, digests, nil)
+	require.ErrorIs(t, err, immutable.ErrStoreCorrupt)
+	require.NoFileExists(t, filepath.Join(db.ImmutableDir(), name))
+	require.NoError(t, os.WriteFile(archivePath, archive.Bytes(), 0o640))
+
+	interrupted := errors.New("interrupted before committing archive markers")
+	stop := observeAdoptTipWrites(db, func(num uint64) error {
+		assert.Zero(t, num)
+		assert.FileExists(t, filepath.Join(db.ImmutableDir(), name))
+		assert.NoFileExists(
+			t,
+			filepath.Join(db.ImmutableDir(), "00000.chunk"),
+		)
+		return interrupted
+	})
+	_, err = adopt(t, ctx, db, dir, digests, nil)
+	stop()
+	require.ErrorIs(t, err, interrupted)
+	_, pending, err := db.ImmutableAdoptPending()
+	require.NoError(t, err)
+	require.True(t, pending)
+	require.NoFileExists(t, filepath.Join(dir, name))
+
+	_, err = adopt(t, ctx, db, dir, digests, nil)
+	require.NoError(t, err)
+	_, pending, err = db.ImmutableAdoptPending()
+	require.NoError(t, err)
+	require.False(t, pending)
+	got, err := os.ReadFile(filepath.Join(db.ImmutableDir(), name))
+	require.NoError(t, err)
+	require.Equal(t, archive.Bytes(), got)
+	for _, block := range blocks {
+		got, err := database.BlockByPoint(
+			ctx,
+			db,
+			ocommon.NewPoint(block.Slot, block.Hash),
+		)
+		require.NoError(t, err)
+		require.Equal(t, block.Cbor, got.Cbor)
+	}
+}
+
+func TestAdoptImmutableChunksUnpacksARetainedHighestArchive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const chunks = 2
+	dir, digests := adoptSource(t, chunks)
+	for n := range uint64(chunks) {
+		var archive bytes.Buffer
+		require.NoError(t, immutable.WriteChunkArchive(&archive, dir, n))
+		removeChunkFiles(dir, n)
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, immutable.ArchiveName(n)),
+			archive.Bytes(), 0o640,
+		))
+	}
+	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
+		Config: &database.Config{
+			DataDir:     t.TempDir(),
+			Logger:      slog.New(slog.DiscardHandler),
+			StorageMode: datatypes.StorageModeCore,
+			Immutable:   adoptGeometry(t),
+		},
+		ImmutableConfig: map[string]any{"compression": "mithril"},
+	})
+	require.NoError(t, err)
+	_, err = adopt(t, ctx, db, dir, digests, nil)
+	require.NoError(t, err)
+
+	immDir := db.ImmutableDir()
+	require.FileExists(t, filepath.Join(immDir, immutable.ArchiveName(0)))
+	// The highest chunk is appended to, so it must not stay compressed.
+	require.NoFileExists(
+		t, filepath.Join(immDir, immutable.ArchiveName(chunks-1)),
+	)
+	for _, ext := range []string{".chunk", ".primary", ".secondary"} {
+		require.FileExists(
+			t, filepath.Join(immDir, immutable.ChunkName(chunks-1)+ext),
+		)
+	}
 }

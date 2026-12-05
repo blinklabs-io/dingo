@@ -71,10 +71,10 @@ func newSlotBattleHarness(t *testing.T) *slotBattleHarness {
 // deliver hands a block to the chain the way blockfetch does.
 func (h *slotBattleHarness) deliver(t *testing.T, block gledger.Block) {
 	t.Helper()
-	h.f.ls.pendingBlockfetchEvents = []BlockfetchEvent{{
+	h.f.ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(BlockfetchEvent{
 		Block: block,
 		Point: ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()),
-	}}
+	})
 	require.NoError(t, h.f.ls.flushPendingBlockfetchBlocksDeferred(nil))
 	if string(h.f.ls.chain.Tip().Point.Hash) == string(block.Hash().Bytes()) {
 		h.chainUpdate(block)

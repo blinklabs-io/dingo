@@ -2589,11 +2589,11 @@ func BenchmarkBlockfetchNearTipFlushOnlyPredecoded(b *testing.B) {
 		}
 		ledgerState.pendingBlockfetchEvents = append(
 			ledgerState.pendingBlockfetchEvents[:0],
-			BlockfetchEvent{
+			pendingBlockfetchEvent{BlockfetchEvent: BlockfetchEvent{
 				Block: blocks[blockIdx],
 				Point: points[blockIdx],
 				Type:  uint(blocks[blockIdx].Type()),
-			},
+			}},
 		)
 		blockIdx++
 

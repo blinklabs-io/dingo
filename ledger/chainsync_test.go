@@ -3540,6 +3540,14 @@ func handleEventBlockfetchBlockDeferred(
 	return ls.handleEventBlockfetchBlockDeferredInternal(e, pubs, false)
 }
 
+func pendingBlockfetchBatchForTest(events ...BlockfetchEvent) []pendingBlockfetchEvent {
+	pending := make([]pendingBlockfetchEvent, 0, len(events))
+	for _, e := range events {
+		pending = append(pending, pendingBlockfetchEvent{BlockfetchEvent: e})
+	}
+	return pending
+}
+
 func newTestLedgerStateWithBuffer() (*LedgerState, *bytes.Buffer) {
 	var logBuf bytes.Buffer
 	ls := &LedgerState{
@@ -7806,7 +7814,7 @@ func TestFlushPendingBlockfetchNonExtendingFloodRecyclesConnection(
 			Point:        ocommon.NewPoint(block.slot, hash),
 		})
 	}
-	ls.pendingBlockfetchEvents = events
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(events...)
 
 	err := ls.flushPendingBlockfetchBlocksDeferred(nil)
 	require.NoError(
@@ -7883,7 +7891,7 @@ func TestFlushPendingBlockfetchNonExtendingHandfulNotRecycled(t *testing.T) {
 			Point:        ocommon.NewPoint(block.slot, hash),
 		})
 	}
-	ls.pendingBlockfetchEvents = events
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(events...)
 
 	require.NoError(t, ls.flushPendingBlockfetchBlocksDeferred(nil))
 
@@ -8368,11 +8376,8 @@ func TestForkCandidateValidationDoesNotConsumeDeferredHeaderMarker(
 	t.Parallel()
 
 	point := ocommon.NewPoint(42, testHashBytes("deferred-fork-candidate"))
-	ls := &LedgerState{
-		deferredHeaderValidation: map[string]ouroboros.ConnectionId{
-			headerValidationPointKey(point): {},
-		},
-	}
+	ls := &LedgerState{}
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 	required, _, err := ls.deferredHeaderValidationRequiredWithMode(
 		point, false,
 	)
@@ -8477,9 +8482,9 @@ func TestHandleEventChainsyncRollbackRejectsBelowMithrilBoundary(
 	fixture.ls.shadowBlockfetchConnId = fixture.connId
 	fixture.ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 	fixture.ls.chainsyncBlockfetchTimeoutTimer = timer
-	fixture.ls.pendingBlockfetchEvents = []BlockfetchEvent{
-		{Point: fixture.currentTip.Point},
-	}
+	fixture.ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(
+		BlockfetchEvent{Point: fixture.currentTip.Point},
+	)
 
 	resyncCh := make(chan event.ChainsyncResyncEvent, 1)
 	subId := bus.SubscribeFunc(
@@ -12794,13 +12799,13 @@ func TestDetectConnectionSwitchHandsOffQueuedHeadersToNewActiveConnection(
 		activeBlockfetchConnId:       connId1,
 		headerPipelineConnId:         connId1,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
-		pendingBlockfetchEvents: []BlockfetchEvent{
-			{
+		pendingBlockfetchEvents: pendingBlockfetchBatchForTest(
+			BlockfetchEvent{
 				ConnectionId: connId1,
 				Block:        &mockBabbageBlock{slot: 2},
 				Point:        ocommon.Point{Slot: 2, Hash: []byte("block-2")},
 			},
-		},
+		),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
@@ -17771,15 +17776,15 @@ func TestBlockfetchDrainDefersChainUpdatePastLedgerMutex(t *testing.T) {
 	blocks, err := testfixtures.GenerateConwayChain(1)
 	require.NoError(t, err)
 	require.Len(t, blocks, 1)
-	ls.pendingBlockfetchEvents = []BlockfetchEvent{
-		{
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(
+		BlockfetchEvent{
 			Block: blocks[0],
 			Point: ocommon.Point{
 				Slot: blocks[0].SlotNumber(),
 				Hash: blocks[0].Hash().Bytes(),
 			},
 		},
-	}
+	)
 
 	// THE FIX. flushPendingBlockfetchBlocksDeferred runs on the mutex-holding
 	// drain path. It must add the block and return promptly, queueing the

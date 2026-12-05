@@ -217,10 +217,10 @@ func (n *Node) quiesceComponentStops() []namedStop {
 			stop: n.dbLifecycleMgr.Stop,
 		})
 	}
-	if n.indexerPlannerStatsMgr != nil {
+	if mgr := n.indexerPlannerStatsMgr.Load(); mgr != nil {
 		stops = append(stops, namedStop{
 			name: "IndexerDB planner statistics manager",
-			stop: n.indexerPlannerStatsMgr.Stop,
+			stop: mgr.Stop,
 		})
 	}
 	return stops
@@ -1367,8 +1367,9 @@ func (n *Node) reinitializeBlockProducer() (retErr error) {
 // own one-time resolution.
 func (n *Node) storageSelections() internalplugins.StorageSelections {
 	return internalplugins.StorageSelections{
-		Blob:     n.config.pluginSelections[plugin.CapabilityStorageBlob],
-		Metadata: n.config.pluginSelections[plugin.CapabilityStorageMetadata],
+		Blob:      n.config.pluginSelections[plugin.CapabilityStorageBlob],
+		Immutable: n.config.pluginSelections[plugin.CapabilityStorageImmutable],
+		Metadata:  n.config.pluginSelections[plugin.CapabilityStorageMetadata],
 		IndexerDB: n.hasIndexerDB() ||
 			(n.config.cfg != nil && n.config.cfg.ServerCoreNamespace),
 	}
@@ -2106,6 +2107,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			cfg.NetworkMagic = n.config.networkMagic
 			cfg.StartEra = n.config.startEra
 			cfg.Plugins.Storage.Blob = n.config.pluginSelections[plugin.CapabilityStorageBlob]
+			cfg.Plugins.Storage.Immutable = n.config.pluginSelections[plugin.CapabilityStorageImmutable]
 			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
 			return storageadopt.AdoptStagedAPI(
 				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,

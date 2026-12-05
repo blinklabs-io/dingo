@@ -1940,7 +1940,7 @@ type LedgerState struct {
 	blockfetchContinuationWG      sync.WaitGroup
 	forkCandidate                 *forkCandidate
 	headerPipelineConnId          ouroboros.ConnectionId // connection that currently owns the queued header/blockfetch pipeline
-	pendingBlockfetchEvents       []BlockfetchEvent
+	pendingBlockfetchEvents       []pendingBlockfetchEvent
 	activeBlockfetchStart         time.Time           // when RequestRange was issued (for latency measurement)
 	firstBlockReceived            bool                // true after latency sample recorded for this batch
 	shadowBlockReceivedHashes     map[string]struct{} // blocks delivered this batch (dedup shadow vs primary)
@@ -2030,10 +2030,17 @@ type LedgerState struct {
 	// takeDeferredHeaderValidation, so holding it across that write inverts the
 	// lock order and deadlocks the node. The eviction+floor read is
 	// atomic; a header admitted after the lock is released is handled by the next
-	// cleanup pass (the floor is a lower-watermark recomputed each pass). Each
-	// value is the connection that supplied the block, or the zero value when
-	// unknown (markers restored after a restart carry none).
-	deferredHeaderValidation map[string]ouroboros.ConnectionId
+	// cleanup pass (the floor is a lower-watermark recomputed each pass). A
+	// point remains tracked while any fetched copy or restored marker owns it,
+	// until block apply consumes the whole entry
+	// (takeDeferredHeaderValidation), claims still held by other in-flight
+	// copies included.
+	deferredHeaderValidation map[string]deferredHeaderEntry
+	// Serializes marker writes made by admission and last-claim cleanup. It is
+	// held across the blob write and acquired before
+	// deferredHeaderValidationMu, which those paths take while holding it. The
+	// eviction path (deletePersistedDeferredMarkers) does not take it.
+	deferredHeaderMarkerWriteMu sync.Mutex
 	// deferredHeaderValidationFloor is the highest slot below which a block
 	// needs full header verification at apply even without a marker, because
 	// its marker may have been evicted to bound the set. Guarded by
@@ -4500,9 +4507,9 @@ func (ls *LedgerState) withRollbackBoundary(
 	return fn()
 }
 
-// rollbackCommittedError reports an error found after the metadata rollback
-// transaction and in-memory tip update have committed. Callers that publish
-// side effects separately must not treat this as an all-or-nothing failure.
+// rollbackCommittedError reports an error after the rollback transaction
+// committed. Callers may still need to deliver undo events even if publishing
+// the restored ledger state failed.
 type rollbackCommittedError struct {
 	err error
 }
@@ -4891,7 +4898,12 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// when the transaction commits, so the expirations, cost-model markers
 	// and live stake need no work here.
 	finishValidationTransition := ls.beginTxValidationTransition()
-	defer finishValidationTransition()
+	keepValidationTransition := false
+	defer func() {
+		if !keepValidationTransition {
+			finishValidationTransition()
+		}
+	}()
 	err = ls.SubmitAsyncDBTxn(ctx, func(txn ledgerdb.Txn) error {
 		var err error
 		newTip, newNonce, err = ls.truncateLedgerStateInTxn(
@@ -5104,6 +5116,29 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 			}
 		}
 	}
+	// A deep Genesis-mode rollback can land outside nonce retention. Repair
+	// the target's nonce while the validation transition is still open, so
+	// readers receive the restored tip and the matching nonce together.
+	repairedNonce, healErr := ls.reconstructTruncateGapBlockNonces(
+		context.WithoutCancel(ctx), newTip.Point, newNonce,
+	)
+	if healErr != nil {
+		// The rollback already changed durable state. Leave validation fenced
+		// until restart because the published snapshot no longer matches it.
+		keepValidationTransition = true
+		ls.rewardPrecomputeMu.Lock()
+		if snapshot := ls.rewardPrecomputeRollback; snapshot != nil {
+			snapshot.reloadFailed = true
+		}
+		ls.rewardPrecomputeMu.Unlock()
+		if ls.config.FatalErrorFunc != nil {
+			ls.config.FatalErrorFunc(healErr)
+		}
+		return &rollbackCommittedError{err: healErr}
+	}
+	if repairedNonce != nil {
+		newNonce = repairedNonce
+	}
 	newTipDensity := ls.chainFragmentDensity(
 		ctx,
 		newTip,
@@ -5201,6 +5236,9 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// Always update nonce - clear it on genesis rollback, set
 	// it otherwise
 	ls.currentTipBlockNonce = newNonce
+	if repairedNonce != nil {
+		clear(ls.epochNonceHexCache)
+	}
 	// Allow the nonce-ready event to be emitted again if replay crosses
 	// the cutoff on a different fork after rollback.
 	ls.resetNextEpochNonceReady()
@@ -5212,27 +5250,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	ls.electingVrfMemo.clear()
 	ls.Unlock()
 	finishValidationTransition()
-	// Reconstruct the new tip's block_nonce if TruncateAfterSlot above
-	// allowed this rollback to proceed with an empty nonce: its own row was
-	// pruned by routine 3-epoch retention, but a checkpoint survives below
-	// it (see database.TruncateAfterSlot's checkpoint check). An ordinary,
-	// Praos-security-parameter-bounded rollback target never falls outside
-	// that retention window, so this is reachable only for a Genesis-mode
-	// rollback -- Ouroboros Genesis has no k-bound and can roll back
-	// arbitrarily deep to resolve a dense competing chain. Must run before
-	// publishLocalLedgerRollback below, whose resync event can otherwise
-	// let another component observe the still-empty nonce, and before any
-	// further block application seeds runningNonce from it (see
-	// healTruncateGapBlockNonces's doc comment for the corruption this
-	// prevents).
-	if healErr := ls.healTruncateGapBlockNonces(context.WithoutCancel(ctx)); healErr != nil {
-		if ls.config.FatalErrorFunc != nil {
-			ls.config.FatalErrorFunc(healErr)
-		}
-		return &rollbackCommittedError{err: healErr}
-	}
-	// Production schedule recomputation must observe the replacement snapshot,
-	// including a block nonce healed after a deep rollback.
+	// Production schedule recomputation must observe the restored snapshot.
 	if ls.config.ConsensusStateRestoredFunc != nil {
 		ls.config.ConsensusStateRestoredFunc()
 	}
@@ -15382,6 +15400,25 @@ func (ls *LedgerState) UtxoByRef(
 	outputIdx uint32,
 ) (*models.Utxo, error) {
 	return ls.utxoByRefForValidation(txId, outputIdx, nil)
+}
+
+// UtxoByRefIncludingSpent returns the output txId#outputIdx whether or not it
+// has been spent. A spent output is rebuilt from the body of the transaction
+// that produced it, so it is unavailable once that block's body has expired.
+// An output the ledger has never applied reports database.ErrUtxoNotFound.
+func (ls *LedgerState) UtxoByRefIncludingSpent(
+	ctx context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	utxo, err := ls.utxoIncludingSpent(ctx, nil, txId, outputIdx)
+	if err != nil {
+		return nil, err
+	}
+	if utxo == nil {
+		return nil, database.ErrUtxoNotFound
+	}
+	return utxo, nil
 }
 
 // UtxosByRefs returns the live UTxOs matching the given references in a

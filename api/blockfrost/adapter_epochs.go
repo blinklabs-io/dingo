@@ -20,12 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -164,6 +166,16 @@ func (a *NodeAdapter) epochInfoFor(
 			err,
 		)
 	}
+	if epoch.StartSlot == 0 {
+		genesisCount, genesisOutput, err := a.genesisTransactionTotals(
+			ctx, txn,
+		)
+		if err != nil {
+			return EpochInfo{}, err
+		}
+		txCount -= genesisCount
+		output.Sub(output, genesisOutput)
+	}
 	var activeStake *string
 	if label, ok := epochStakeLabel(epoch.EpochId); ok {
 		summary, err := meta.GetEpochSummary(label, txn.Metadata())
@@ -191,6 +203,37 @@ func (a *NodeAdapter) epochInfoFor(
 		Fees:           strconv.FormatUint(fees, 10),
 		ActiveStake:    activeStake,
 	}, nil
+}
+
+// genesisTransactionTotals returns the number and output of the genesis
+// transactions: the genesis UTxO entries, which Dingo stores as transactions
+// at slot 0 of a synthetic block keyed by the Byron genesis hash. db-sync
+// records them in a genesis block that belongs to no epoch, so epoch 0's
+// transaction count and output leave them out. Without a Byron genesis hash
+// no genesis transactions were written.
+func (a *NodeAdapter) genesisTransactionTotals(
+	ctx context.Context,
+	txn *database.Txn,
+) (int, *big.Int, error) {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesisHash == "" {
+		return 0, new(big.Int), nil
+	}
+	hash, err := ledger.GenesisBlockHash(cfg)
+	if err != nil {
+		return 0, nil, err
+	}
+	totals, err := a.db().GetBlockTransactionTotals(ctx, hash[:], txn)
+	if err != nil {
+		return 0, nil, fmt.Errorf("get genesis transaction totals: %w", err)
+	}
+	output, ok := new(big.Int).SetString(totals.Output, 10)
+	if !ok {
+		return 0, nil, fmt.Errorf(
+			"decode genesis transaction output %q", totals.Output,
+		)
+	}
+	return totals.TxCount, output, nil
 }
 
 // reachedEpoch loads an epoch row and reports ErrEpochNotFound for an epoch

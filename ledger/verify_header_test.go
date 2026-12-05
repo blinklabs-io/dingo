@@ -3291,7 +3291,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Resolving the epoch-11 header releases the pin up to the next-oldest
 	// required snapshot epoch, StakeSnapshotEpoch(14) == 13.
-	ls.clearDeferredHeaderValidation(
+	ls.takeDeferredHeaderValidation(
 		ocommon.Point{Slot: 1_150, Hash: []byte{0x11}},
 	)
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
@@ -3319,7 +3319,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Once the unmappable slot is dropped, the floor returns to the real
 	// minimum over the remaining mappable headers.
-	ls.clearDeferredHeaderValidation(
+	ls.takeDeferredHeaderValidation(
 		ocommon.Point{Slot: 9_999_999, Hash: []byte{0xFF}},
 	)
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
