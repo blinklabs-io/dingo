@@ -4294,7 +4294,7 @@ Readers outside the ledger's LedgerDB:
 | `internal/koiosparity` | `DatabaseSource` reads current ledger state through the ledger's LedgerDB, and the reward tables and transaction sample from the IndexerDB when the node has one. |
 | `api/blockfrost` | Reads the IndexerDB, and protocol parameters through `Database.GetPParamRows`. |
 | `api/mesh` | Reads blocks, address UTxOs and transaction history from the IndexerDB through `mesh.MeshDatabase`, which the node builds over it. |
-| `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB. On a core node, `utxorpc.NewLedgerQueryDatabase` reads UTxOs by reference and address and inline datums from the live UTxO set, and refuses a transaction lookup with `ErrQueryNeedsAPIStorage`. |
+| `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB. On a core node, `utxorpc.NewLedgerQueryDatabase` reads UTxOs by reference and address and inline datums from the live UTxO set, and refuses a transaction lookup with `ErrQueryNeedsAPIStorage`. Transaction predicates (`WatchTx`, `WatchMempool`) resolve an input the ledger cannot rebuild, such as a spent output whose producer predates a Mithril snapshot, through `QueryDatabase.UtxoByRefIncludingSpent`, which reads the IndexerDB's retained `utxo` row; a core node has none to read. |
 
 #### Epoch-boundary stake capture from changed credentials
 
@@ -5899,7 +5899,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `utxo_reference_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_edge_tx_id` (`tx_id`) | Authoritative many-to-many reference-input relationship, same shape as the collateral edge table. |
 | `utxo_pointer` | `utxo_id`, `ptr_slot`, `ptr_tx_index`, `ptr_cert_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_pointer_target` (`ptr_slot`, `ptr_tx_index`, `ptr_cert_index`) | One row per output at a pointer address (address types 4 and 5). Such an address names the position of a stake registration certificate -- `(slot, transaction index in block, certificate index in transaction)` -- instead of carrying a stake credential, so the `utxo` row has no `staking_key` and the position is recorded here. The credential is resolved when stake is computed, not at write time, because it is a function of the certificate history at the slot being evaluated: a pointer may name a position no certificate occupies yet, de-registration removes the reference permanently, and Conway stops counting pointer stake altogether. The cascade is how rollback reaches these rows. Nothing validates an address's pointer payload, so a component above `int64` is dropped rather than stored or raised: no certificate can occupy such a position, and failing the write would stall ingestion of a block the network accepted. |
 | `utxo_reference_script` | `utxo_id`, `script_hash` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_script_hash` (`script_hash`) | API-mode index of the script an output carries as a reference script, written when the output is created from its decoded `script_ref`, and when it is imported from a ledger-state snapshot, recovered as a consumed input, or created through `CreateUtxo`. The script is a property of the output, so re-applying it overwrites the row. Spent outputs keep their row; listings keep the outputs with no `utxo_spend` row. The cascade is how rollback reaches these rows. Outputs created before migration `v45` have no row. |
-| `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)` | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
+| `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)`; index `idx_asset_identity_name` (`name`) | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
 | `asset_holding` | `utxo_id`, `asset_id`, `amount` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_id` (`asset_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; a holding is live while its output has no `utxo_spend` row, which a live read tests by the holding's `utxo_id` without reading `utxo`. `idx_asset_holding_asset_id` serves live holders, quantities and UTxO lookups by asset and full-history reads; it is a critical deferred index. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
 | `asset_mint_burn` | `id`, `tx_hash`, `policy_id`, `name`, `fingerprint`, `slot`, `quantity`, `tx_index` | PK `id`; unique `(tx_hash, policy_id, name)` (`idx_asset_mint_burn_unique`); composite `(policy_id, name, slot)` (`idx_asset_mint_burn_lookup`); indexes `fingerprint`, `slot` | API-mode-only mint/burn history: one row per `(transaction, asset)` for every tx that mints or burns the asset. Populated from `tx.AssetMint()` during indexing; `quantity` is a signed decimal string (negative for burns). Unlike `asset_holding` (holdings of retained outputs), this preserves full history so Blockfrost `/assets/{asset}` can derive `initial_mint_tx_hash` (earliest event by `(slot, tx_index, id)`) and `mint_or_burn_count` (row count). The unique key makes re-applying a transaction after a rollback idempotent. The lookup and slot indexes are deferred during bulk import and restored before API or rollback traffic; the fingerprint index is rebuilt by background maintenance. Rows with `slot > rollback_slot` are deleted alongside `transaction` on rollback. |
 | `minted_asset` | `policy_id`, `name`, `first_slot`, `first_tx_index` | PK `(policy_id, name)` (`WITHOUT ROWID` on SQLite); indexes `idx_minted_asset_first` (`first_slot`, `first_tx_index`, `policy_id`, `name`) and `idx_minted_asset_policy_first` (`policy_id`, `first_slot`, `first_tx_index`, `name`) | API-mode summary of `asset_mint_burn`: one row per distinct minted asset with the position of its first event, read by the Blockfrost asset listings and their counts. All four columns are `NOT NULL`; the empty asset name is a zero-length value. Maintained by the row writer alongside `asset_mint_burn` and by rollback (`first_slot > rollback_slot` rows are deleted); backfilled by the `minted-asset-summary` migration. |
@@ -7023,6 +7023,15 @@ backfill; the translated SQLite SQL runs on every engine, and MySQL indexes the
 `payment_key` prefix. The deferred-index manifest names the new index. While a
 bulk load's `metadata_indexes_pending` marker is set the index may be absent
 until the rebuild, as the one it replaces was.
+
+Migration `asset-identity-name-index` (identifier derived from its name, after
+`address-transaction-reference-only`, declared in `migration-manifests/`) adds
+`idx_asset_identity_name` (`asset_identity(name)`; on MySQL the translated
+`name(255)` prefix). The unique key leads with `policy_id`, so a search for an
+asset name under every policy otherwise reads every identity. The SQL is the
+translated SQLite form on every engine, with no backfill; the index is not
+deferred during bulk loads, since identities are written once per distinct
+asset. `TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset` pins the plan.
 
 #### Spend rows
 
@@ -10039,15 +10048,20 @@ ever held the asset; the spend table's primary key keeps the cost at one probe
 per holding. With an address filter the asset filter
 remains a per-row `EXISTS` over the already narrowed set.
 `UtxoWithOrderingQuery.AnyAsset` admits a UTxO holding any of several
-`(policy, optional name)` patterns, ANDed with `FilterByAsset`, and takes the
-same two forms with the identity conditions ORed. UTxO RPC `SearchUtxos` sets
-it for a composite predicate bounded by asset patterns that name a policy (an
-`all_of` child, or every matchable `any_of` branch). With no address bound
-the holdings drive, so such a predicate reads the asset's holdings instead of
-every live output; with an address bound the asset patterns are a per-row
-`EXISTS` over that address's outputs. The live UTxO set
-(`LedgerState.UtxosByAddressBoundedPage`) has no asset index and checks it
-against each decoded output.
+`(optional policy, optional name)` patterns, ANDed with `FilterByAsset`, and
+takes the same two forms with the identity conditions ORed. A name without a
+policy resolves through `idx_asset_identity_name`. A pattern with neither
+admits any native asset and drops the identity lookup: with no address bound
+the live holdings drive (`asset_holding` filtered by the spend table, then
+`utxo` by primary key), so outputs holding no asset are never read; with an
+address bound it is a per-row `EXISTS` on the holdings' primary key. UTxO RPC
+`SearchUtxos` sets it for a lone asset pattern without a policy id and for a
+composite predicate bounded by asset patterns (an `all_of` child, or every
+matchable `any_of` branch). With no address bound the holdings drive, so such
+a predicate reads the matching holdings instead of every live output; with an
+address bound the asset patterns are a per-row `EXISTS` over that address's
+outputs. The live UTxO set (`LedgerState.UtxosByAddressBoundedPage`) has no
+asset index and checks it against each decoded output.
 
 `AddressUTXOs` (exact address) pages through the API-mode `utxo_address`
 index once its startup backfill has completed: `UtxoRefsByIndexedAddressPage`

@@ -28,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -548,6 +549,154 @@ func TestMatchesTxPattern_ResolvesAlreadySpentInputs(t *testing.T) {
 			require.Equal(t, predMatch, u.matchesTxPattern(tx, pattern))
 		})
 	}
+}
+
+// spentQueryDB is a query database holding spent outputs that the ledger
+// has no producer for.
+type spentQueryDB struct {
+	QueryDatabase
+	spent   map[spentOutputRef][]byte
+	lookups int
+}
+
+func (d *spentQueryDB) UtxoByRefIncludingSpent(
+	_ context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	d.lookups++
+	ref := spentOutputRef{id: lcommon.NewBlake2b256(txId), index: outputIdx}
+	if c, ok := d.spent[ref]; ok {
+		return &models.Utxo{TxId: txId, OutputIdx: outputIdx, Cbor: c}, nil
+	}
+	return nil, database.ErrUtxoNotFound
+}
+
+// A node bootstrapped from a Mithril snapshot has no ledger record of a
+// transaction from before the snapshot, so a spent output it produced is
+// rebuilt from nothing there. The IndexerDB, which replays history from
+// genesis, still holds the output, and input-side patterns resolve it from
+// there, once per input of a transaction.
+func TestMatchesTxPattern_ResolvesPreSnapshotSpentInputs(t *testing.T) {
+	t.Parallel()
+
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	addrB := txPatternMustAddr(t, txPatternAddrB)
+	var policy lcommon.Blake2b224
+	copy(policy[:], "pre-snapshot-policy-012345678")
+	input := &txPatternTestInput{id: lcommon.Blake2b256{0x52}, idx: 0}
+	spent := map[spentOutputRef][]byte{
+		{id: input.id, index: input.idx}: spentInputTestOutput(t, addrA, policy),
+	}
+	tx := &txPatternTestTx{
+		inputs:   []lcommon.TransactionInput{input},
+		consumed: []lcommon.TransactionInput{input},
+		outs: []lcommon.TransactionOutput{
+			&txPatternTestOutput{addr: addrB},
+		},
+	}
+	consumes := &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{
+				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			},
+		},
+	}
+	tests := map[string]struct {
+		pred *submit.TxPredicate
+		want bool
+	}{
+		"consumes": {pred: matchSubmit(consumes), want: true},
+		"not consumes": {
+			pred: &submit.TxPredicate{
+				Not: []*submit.TxPredicate{matchSubmit(consumes)},
+			},
+		},
+		"consumes twice": {
+			pred: &submit.TxPredicate{AllOf: []*submit.TxPredicate{
+				matchSubmit(consumes), matchSubmit(consumes),
+			}},
+			want: true,
+		},
+		"has_address": {
+			pred: matchSubmit(&cardano.TxPattern{
+				HasAddress: &cardano.AddressPattern{
+					ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+				},
+			}),
+			want: true,
+		},
+		"moves_asset": {
+			pred: matchSubmit(&cardano.TxPattern{
+				MovesAsset: &cardano.AssetPattern{PolicyId: policy.Bytes()},
+			}),
+			want: true,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			queryDB := &spentQueryDB{spent: spent}
+			u := txPatternTestUtxorpc(t)
+			u.config.LedgerState = &spentInputLedgerStub{}
+			u.config.QueryDatabase = queryDB
+			require.Equal(
+				t,
+				test.want,
+				u.matchTxPredicateNode(
+					tx,
+					txPredicateFromSubmit(test.pred),
+					u.newTxInputSource(t.Context(), nil),
+				),
+			)
+			require.Equal(t, 1, queryDB.lookups)
+		})
+	}
+}
+
+// The IndexerDB keeps the row of a spent output, so an input the ledger
+// cannot resolve resolves from it.
+func TestTxInputSourceResolvesSpentOutputsFromIndexerDB(t *testing.T) {
+	t.Parallel()
+
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{numBlocks: 20})
+	history := func(status models.UtxoHistoryStatus) []models.UtxoWithHistory {
+		rows, err := h.IndexerDB.UtxosWithHistory(&models.UtxoHistoryQuery{
+			MatchAllAddresses: true, Status: status, Limit: 1,
+		}, nil)
+		require.NoError(t, err)
+		return rows
+	}
+	live := history(models.UtxoHistoryStatusUnspent)
+	require.NotEmpty(t, live)
+	require.NoError(t, h.IndexerDB.MarkUtxosDeletedAtSlot(
+		t.Context(), nil,
+		[]types.UtxoKey{{TxId: live[0].TxId, OutputIdx: live[0].OutputIdx}},
+		h.LS.Tip().Point.Slot,
+	))
+	spent := history(models.UtxoHistoryStatusSpent)
+	require.Len(t, spent, 1)
+	out, err := spent[0].Decode()
+	require.NoError(t, err)
+	addr, err := out.Address().Bytes()
+	require.NoError(t, err)
+
+	input := &txPatternTestInput{
+		id:  lcommon.NewBlake2b256(spent[0].TxId),
+		idx: spent[0].OutputIdx,
+	}
+	tx := &txPatternTestTx{
+		inputs:   []lcommon.TransactionInput{input},
+		consumed: []lcommon.TransactionInput{input},
+	}
+	u := txPatternTestUtxorpc(t)
+	u.config.LedgerState = &spentInputLedgerStub{}
+	u.config.QueryDatabase = NewIndexerQueryDatabase(h.IndexerDB, nil, nil)
+	require.Equal(t, predMatch, u.matchesTxPattern(tx, &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{ExactAddress: addr},
+		},
+	}))
 }
 
 // A transaction spending an output of an earlier transaction in the same
