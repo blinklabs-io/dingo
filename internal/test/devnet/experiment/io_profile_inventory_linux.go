@@ -42,6 +42,27 @@ const (
 	IOProfileResolutionInputsRepresented = "inputs-represented"
 	IOProfileResolutionMissingContract   = "missing-contract"
 	IOProfileResolutionNotApplicable     = "not-applicable"
+
+	// IOProfileAnalysisRequired marks profiles that require stock report
+	// analysis for compatibility acceptance.
+	IOProfileAnalysisRequired = "required"
+	// IOProfileAnalysisNotApplicable marks profiles and scenarios for which the
+	// standard stock reports cannot establish Dingo compatibility.
+	IOProfileAnalysisNotApplicable = "not-applicable"
+
+	// IOProfileAnalysisModeStandard identifies workbench standard analysis.
+	IOProfileAnalysisModeStandard = "standard"
+	// IOProfileAnalysisModePerformance identifies workbench performance-only
+	// analysis.
+	IOProfileAnalysisModePerformance = "performance"
+	// IOProfileAnalysisModeOff identifies profiles that explicitly disable
+	// workbench analysis.
+	IOProfileAnalysisModeOff = "off"
+
+	// IOProfileAnalysisClusterPerformance identifies locli's ClusterPerf report.
+	IOProfileAnalysisClusterPerformance = "cluster_performance"
+	// IOProfileAnalysisBlockPropagation identifies locli's BlockProp report.
+	IOProfileAnalysisBlockPropagation = "block_propagation"
 )
 
 // IOProfileApplicability records whether a pinned profile belongs in the
@@ -62,6 +83,20 @@ type IOProfileResolutionInputContract struct {
 	RequiresDeployment bool   `json:"requires_deployment"`
 }
 
+// IOProfileAnalysisContract records the stock reports and resolved profile
+// input decisions required to establish analysis compatibility for one
+// profile. RequiredInputs names complete resolved-profile declarations, each
+// of which still retains its own artifact or non-applicability disposition. A
+// profile can remain in execution scope while generic IO analysis is not
+// applicable to its scenario.
+type IOProfileAnalysisContract struct {
+	Disposition    string   `json:"disposition"`
+	Mode           string   `json:"mode,omitempty"`
+	ReportKinds    []string `json:"report_kinds"`
+	RequiredInputs []string `json:"required_inputs"`
+	Reason         string   `json:"reason"`
+}
+
 // IOProfileCatalogEntry is one statically registered profile at
 // IOProfileSourceRevision. Source names the defining module under
 // bench/cardano-profile/src/Cardano/Benchmarking/Profile.
@@ -73,6 +108,7 @@ type IOProfileCatalogEntry struct {
 	Source                  string                           `json:"source"`
 	Applicability           IOProfileApplicability           `json:"applicability"`
 	ResolutionInputContract IOProfileResolutionInputContract `json:"resolution_input_contract"`
+	Analysis                IOProfileAnalysisContract        `json:"analysis"`
 	ChainSyncReference      *IOProfileChainSyncReference     `json:"chainsync_reference,omitempty"`
 }
 
@@ -93,6 +129,30 @@ const (
 )
 
 var (
+	standardProfileAnalysis = IOProfileAnalysisContract{
+		Disposition: IOProfileAnalysisRequired,
+		Mode:        IOProfileAnalysisModeStandard,
+		ReportKinds: []string{
+			IOProfileAnalysisClusterPerformance,
+			IOProfileAnalysisBlockPropagation,
+		},
+		RequiredInputs: slices.Clone(ioProfileRequiredInputs),
+		Reason:         "standard IO analysis requires ClusterPerf and BlockProp reports",
+	}
+	chainSyncProfileAnalysis = IOProfileAnalysisContract{
+		Disposition: IOProfileAnalysisRequired,
+		Mode:        IOProfileAnalysisModePerformance,
+		ReportKinds: []string{
+			IOProfileAnalysisClusterPerformance,
+		},
+		RequiredInputs: slices.Clone(ioProfileRequiredInputs),
+		Reason:         "ChainSync analysisPerformance requires a ClusterPerf report",
+	}
+	offProfileAnalysis = IOProfileAnalysisContract{
+		Disposition: IOProfileAnalysisNotApplicable,
+		Mode:        IOProfileAnalysisModeOff,
+		Reason:      "profile explicitly disables IO analysis",
+	}
 	requiredProfileApplicability = IOProfileApplicability{
 		Disposition: IOProfileApplicabilityInScope,
 		Reason:      "required IO benchmark profile",
@@ -589,6 +649,9 @@ var ioProfileCatalogByName = func() map[string]IOProfileCatalogEntry {
 func IOProfileCatalog() []IOProfileCatalogEntry {
 	ret := slices.Clone(ioProfileCatalog)
 	for index := range ret {
+		ret[index].Analysis = cloneIOProfileAnalysisContract(
+			ret[index].Analysis,
+		)
 		if ret[index].ChainSyncReference != nil {
 			reference := *ret[index].ChainSyncReference
 			ret[index].ChainSyncReference = &reference
@@ -646,6 +709,13 @@ func (i IOProfileInventory) Validate() error {
 				err,
 			)
 		}
+		if err := entry.Analysis.validate(entry); err != nil {
+			return fmt.Errorf(
+				"IO profile catalog analysis contract for %s: %w",
+				entry.Name,
+				err,
+			)
+		}
 		if entry.Scenario == "chainsync" {
 			reference, ok := ioProfileChainSyncReferences[entry.Name]
 			if !ok || !reference.equal(entry.ChainSyncReference) {
@@ -690,6 +760,205 @@ func PinnedIOProfileInventory() IOProfileInventory {
 		SourceRevision: IOProfileSourceRevision,
 		Profiles:       profiles,
 	}
+}
+
+// IOProfileAnalysisInventory binds the workbench analysis mode and report
+// disposition to every pinned profile. It is separate from execution
+// applicability because an in-scope profile can select performance-only or
+// explicitly disabled analysis.
+type IOProfileAnalysisInventory struct {
+	SourceRevision string                               `json:"source_revision"`
+	Profiles       map[string]IOProfileAnalysisContract `json:"profiles"`
+}
+
+// Validate requires the exact pinned analysis contract for every registered
+// profile and rejects partial or extended inventories.
+func (i IOProfileAnalysisInventory) Validate() error {
+	if i.SourceRevision != IOProfileSourceRevision {
+		return errors.New("unknown or unpinned IO profile analysis inventory")
+	}
+	for _, entry := range ioProfileCatalog {
+		contract, ok := i.Profiles[entry.Name]
+		if !ok {
+			return fmt.Errorf(
+				"IO profile analysis inventory lacks %s",
+				entry.Name,
+			)
+		}
+		if err := contract.validate(entry); err != nil {
+			return fmt.Errorf(
+				"IO profile analysis contract for %s: %w",
+				entry.Name,
+				err,
+			)
+		}
+		if !contract.equal(entry.Analysis) {
+			return fmt.Errorf(
+				"IO profile analysis contract for %s differs from the pinned catalog decision",
+				entry.Name,
+			)
+		}
+	}
+	for name := range i.Profiles {
+		if _, ok := ioProfileCatalogByName[name]; !ok {
+			return fmt.Errorf(
+				"IO profile analysis inventory contains unknown profile %s",
+				name,
+			)
+		}
+	}
+	return nil
+}
+
+// PinnedIOProfileAnalysisInventory returns the exact standard-report
+// applicability contract for every profile in the pinned registry.
+func PinnedIOProfileAnalysisInventory() IOProfileAnalysisInventory {
+	profiles := make(
+		map[string]IOProfileAnalysisContract,
+		len(ioProfileCatalog),
+	)
+	for _, entry := range ioProfileCatalog {
+		profiles[entry.Name] = cloneIOProfileAnalysisContract(entry.Analysis)
+	}
+	return IOProfileAnalysisInventory{
+		SourceRevision: IOProfileSourceRevision,
+		Profiles:       profiles,
+	}
+}
+
+func (c IOProfileAnalysisContract) validate(
+	entry IOProfileCatalogEntry,
+) error {
+	if strings.TrimSpace(c.Reason) == "" {
+		return errors.New("missing reason")
+	}
+	switch c.Disposition {
+	case IOProfileAnalysisRequired:
+		if entry.Applicability.Disposition != IOProfileApplicabilityInScope {
+			return errors.New("out-of-scope profile requires IO analysis")
+		}
+		switch c.Mode {
+		case IOProfileAnalysisModeStandard:
+			if entry.Scenario != "fixed-loaded" && entry.Name != "idle" {
+				return errors.New(
+					"standard analysis mode does not match the pinned profile",
+				)
+			}
+		case IOProfileAnalysisModePerformance:
+			if entry.Scenario != "chainsync" {
+				return errors.New(
+					"performance analysis mode requires a ChainSync profile",
+				)
+			}
+		default:
+			return errors.New("required analysis has an unknown mode")
+		}
+		if err := validateIOProfileAnalysisReports(
+			c.Mode,
+			c.ReportKinds,
+		); err != nil {
+			return err
+		}
+		if err := validateIOProfileAnalysisInputs(c.RequiredInputs); err != nil {
+			return err
+		}
+	case IOProfileAnalysisNotApplicable:
+		if len(c.ReportKinds) != 0 || len(c.RequiredInputs) != 0 {
+			return errors.New(
+				"non-applicable analysis retains reports or required inputs",
+			)
+		}
+		if entry.Applicability.Disposition == IOProfileApplicabilityInScope {
+			if entry.Name != "devops" || c.Mode != IOProfileAnalysisModeOff {
+				return errors.New(
+					"in-scope profile lacks its pinned analysis mode",
+				)
+			}
+		} else if c.Mode != "" {
+			return errors.New(
+				"out-of-scope profile retains an analysis mode",
+			)
+		}
+	default:
+		return errors.New("unknown disposition")
+	}
+	return nil
+}
+
+func validateIOProfileAnalysisReports(mode string, kinds []string) error {
+	want := map[string]bool{}
+	switch mode {
+	case IOProfileAnalysisModeStandard:
+		want[IOProfileAnalysisClusterPerformance] = true
+		want[IOProfileAnalysisBlockPropagation] = true
+	case IOProfileAnalysisModePerformance:
+		want[IOProfileAnalysisClusterPerformance] = true
+	default:
+		return errors.New("unknown analysis mode")
+	}
+	if len(kinds) != len(want) {
+		return fmt.Errorf(
+			"%s analysis requires its complete report set",
+			mode,
+		)
+	}
+	seen := make(map[string]bool, len(kinds))
+	for _, kind := range kinds {
+		switch kind {
+		case IOProfileAnalysisClusterPerformance,
+			IOProfileAnalysisBlockPropagation:
+		default:
+			return fmt.Errorf("unknown report kind %s", kind)
+		}
+		if seen[kind] {
+			return fmt.Errorf("duplicate report kind %s", kind)
+		}
+		seen[kind] = true
+	}
+	for kind := range want {
+		if !seen[kind] {
+			return fmt.Errorf("%s analysis lacks report kind %s", mode, kind)
+		}
+	}
+	return nil
+}
+
+func validateIOProfileAnalysisInputs(inputs []string) error {
+	if len(inputs) != len(ioProfileRequiredInputs) {
+		return errors.New(
+			"required analysis lacks complete resolved profile inputs",
+		)
+	}
+	wanted := make(map[string]bool, len(ioProfileRequiredInputs))
+	for _, name := range ioProfileRequiredInputs {
+		wanted[name] = true
+	}
+	seen := make(map[string]bool, len(inputs))
+	for _, name := range inputs {
+		if !wanted[name] {
+			return fmt.Errorf("unknown required profile input %s", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("duplicate required profile input %s", name)
+		}
+		seen[name] = true
+	}
+	for name := range wanted {
+		if !seen[name] {
+			return fmt.Errorf("required analysis lacks profile input %s", name)
+		}
+	}
+	return nil
+}
+
+func (c IOProfileAnalysisContract) equal(
+	other IOProfileAnalysisContract,
+) bool {
+	return c.Disposition == other.Disposition &&
+		c.Mode == other.Mode &&
+		c.Reason == other.Reason &&
+		slices.Equal(c.ReportKinds, other.ReportKinds) &&
+		slices.Equal(c.RequiredInputs, other.RequiredInputs)
 }
 
 func (a IOProfileApplicability) validate() error {
@@ -780,9 +1049,37 @@ func profileNamesForScenario(
 			Source:                  source,
 			Applicability:           applicability,
 			ResolutionInputContract: resolution,
+			Analysis:                profileAnalysisContract(name, applicability),
 		})
 	}
 	return ret
+}
+
+func profileAnalysisContract(
+	name string,
+	applicability IOProfileApplicability,
+) IOProfileAnalysisContract {
+	if applicability.Disposition != IOProfileApplicabilityInScope {
+		return IOProfileAnalysisContract{
+			Disposition: IOProfileAnalysisNotApplicable,
+			Reason:      "profile is outside Dingo scope: " + applicability.Reason,
+		}
+	}
+	if name == "devops" {
+		return cloneIOProfileAnalysisContract(offProfileAnalysis)
+	}
+	if _, ok := ioProfileChainSyncReferences[name]; ok {
+		return cloneIOProfileAnalysisContract(chainSyncProfileAnalysis)
+	}
+	return cloneIOProfileAnalysisContract(standardProfileAnalysis)
+}
+
+func cloneIOProfileAnalysisContract(
+	contract IOProfileAnalysisContract,
+) IOProfileAnalysisContract {
+	contract.ReportKinds = slices.Clone(contract.ReportKinds)
+	contract.RequiredInputs = slices.Clone(contract.RequiredInputs)
+	return contract
 }
 
 func chainSyncProfileNames(

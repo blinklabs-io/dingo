@@ -66,12 +66,23 @@ type SuiteTrialEvidence struct {
 	MeasurementNS       int64                      `json:"measurement_ns"`
 	OfferedTransactions uint64                     `json:"offered_transactions"`
 	Generator           *SuiteGeneratorEvidence    `json:"generator,omitempty"`
+	IOAnalysis          *SuiteIOAnalysisEvidence   `json:"io_analysis,omitempty"`
 	ObservationEnabled  bool                       `json:"observation_enabled"`
 	DingoNativeObserved bool                       `json:"dingo_native_observed"`
 	CollectorCPU        *WholeNodeCPUWindow        `json:"collector_cpu"`
 	DeclaredPlan        json.RawMessage            `json:"declared_plan"`
 	InitialStates       map[string]json.RawMessage `json:"initial_states"`
 	UTC                 UTCWindow                  `json:"utc"`
+}
+
+// SuiteIOAnalysisEvidence retains the independently rebuilt differential and
+// its pinned stock-report identity without copying both normalized reports into
+// the suite result.
+type SuiteIOAnalysisEvidence struct {
+	SourceRevision string              `json:"source_revision"`
+	ReportKind     IOReportKind        `json:"report_kind"`
+	ReferenceInput IOAnalysisReference `json:"reference_input"`
+	Comparison     IOReportComparison  `json:"comparison"`
 }
 
 // SuiteGeneratorEvidence retains the replayed generator lifecycle without
@@ -224,6 +235,9 @@ func ReadSuiteAcceptance(
 		journals[trial.JournalSHA256] = directory
 		byDirectory[directory] = trial
 		result.Trials = append(result.Trials, trial)
+		if missing := suiteIOAnalysisMissing(trial); missing != "" {
+			result.Missing = append(result.Missing, missing)
+		}
 		if trial.DingoNativeObserved {
 			result.DingoNativeTrials = append(
 				result.DingoNativeTrials,
@@ -651,6 +665,14 @@ func readSuiteTrial(
 		Termination *experiment.ChainTermination    `json:"termination"`
 	}
 	if err = json.Unmarshal(recording.Plan, &plan); err != nil {
+		return trial, err
+	}
+	trial.IOAnalysis, err = readSuiteIOAnalysis(
+		directory,
+		inputRoot,
+		recording,
+	)
+	if err != nil {
 		return trial, err
 	}
 	if plan.HostCachePolicy != "uncontrolled" || len(plan.Nodes) < 2 {
@@ -1408,6 +1430,57 @@ func readSuiteTrial(
 	slices.Sort(trial.Catalogue)
 	slices.Sort(trial.ProcessLifetimes)
 	return trial, nil
+}
+
+func readSuiteIOAnalysis(
+	directory string,
+	inputRoot string,
+	recording *ResourceRecording,
+) (*SuiteIOAnalysisEvidence, error) {
+	var plan resourcePlan
+	if err := json.Unmarshal(recording.Plan, &plan); err != nil {
+		return nil, err
+	}
+	if plan.IOAnalysis == nil {
+		return nil, nil
+	}
+	_, relocate, err := verifiedResourceInputs(
+		resourcePlanProcesses(&plan),
+		inputRoot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	reference, err := relocate(plan.IOAnalysis.ReferenceReport)
+	if err != nil {
+		return nil, err
+	}
+	artifact, err := ReadIOAnalysisArtifact(
+		directory,
+		*plan.IOAnalysis,
+		reference,
+		recording,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &SuiteIOAnalysisEvidence{
+		SourceRevision: artifact.SourceRevision,
+		ReportKind:     artifact.ReportKind,
+		ReferenceInput: artifact.ReferenceInput,
+		Comparison:     artifact.Comparison,
+	}, nil
+}
+
+func suiteIOAnalysisMissing(trial SuiteTrialEvidence) string {
+	if trial.IOAnalysis == nil || trial.IOAnalysis.Comparison.Compatible {
+		return ""
+	}
+	return fmt.Sprintf(
+		"io_analysis:%s/%s:incompatible",
+		trial.IOAnalysis.ReportKind,
+		trial.JournalSHA256,
+	)
 }
 
 func suiteIOProjectionEvidence(

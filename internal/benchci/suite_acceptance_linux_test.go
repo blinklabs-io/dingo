@@ -208,6 +208,129 @@ func TestSuiteGeneratorEvidenceJSONIsAdditive(t *testing.T) {
 	}
 }
 
+func TestSuiteIOAnalysisConsumesOnlyDeclaredVerifiedArtifact(t *testing.T) {
+	t.Parallel()
+	directory, _, recording := ioAnalysisArtifactReaderFixture(t)
+
+	evidence, err := readSuiteIOAnalysis(directory, "", recording)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence == nil || evidence.Comparison.Compatible ||
+		evidence.SourceRevision != experiment.IOProfileSourceRevision ||
+		evidence.ReferenceInput.SHA256 == "" {
+		t.Fatalf("incomplete incompatible IO analysis evidence: %+v", evidence)
+	}
+	trial := SuiteTrialEvidence{
+		JournalSHA256: "journal",
+		IOAnalysis:    evidence,
+	}
+	if got, want := suiteIOAnalysisMissing(trial),
+		"io_analysis:cluster_performance/journal:incompatible"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	mutateIOAnalysisRecordingPlan(t, recording, func(plan *resourcePlan) {
+		plan.IOAnalysis = nil
+	})
+	undeclared, err := readSuiteIOAnalysis(directory, "", recording)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if undeclared != nil {
+		t.Fatalf("undeclared artifact contributed suite evidence: %+v", undeclared)
+	}
+}
+
+func TestSuiteIOAnalysisFailsClosedOnMissingOrTamperedArtifact(t *testing.T) {
+	t.Parallel()
+	t.Run("missing", func(t *testing.T) {
+		directory, _, recording := ioAnalysisArtifactReaderFixture(t)
+		if err := os.Remove(
+			filepath.Join(directory, ioAnalysisArtifactName),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readSuiteIOAnalysis(
+			directory,
+			"",
+			recording,
+		); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing declared artifact did not fail closed: %v", err)
+		}
+	})
+	t.Run("tampered", func(t *testing.T) {
+		directory, _, recording := ioAnalysisArtifactReaderFixture(t)
+		artifact := readIOAnalysisArtifact(t, directory)
+		artifact.Comparison.Compatible = true
+		artifact.Comparison.Differences = nil
+		rewriteIOAnalysisArtifact(t, directory, artifact)
+		if _, err := readSuiteIOAnalysis(
+			directory,
+			"",
+			recording,
+		); err == nil || !strings.Contains(err.Error(), "comparison mismatch") {
+			t.Fatalf("tampered declared artifact did not fail closed: %v", err)
+		}
+	})
+}
+
+func TestSuiteIOAnalysisUsesRelocatedDeclaredInput(t *testing.T) {
+	t.Parallel()
+	directory, analysis, recording := ioAnalysisArtifactReaderFixture(t)
+	original, err := os.ReadFile(analysis.ReferenceReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalRoot := filepath.Dir(analysis.ReferenceReport)
+	mutateIOAnalysisRecordingPlan(t, recording, func(plan *resourcePlan) {
+		for _, process := range resourcePlanProcesses(plan) {
+			if _, ok := process.InputFiles[analysis.ReferenceReport]; !ok {
+				continue
+			}
+			process.Directory = originalRoot
+		}
+	})
+	relocatedRoot := t.TempDir()
+	relocated := filepath.Join(
+		relocatedRoot,
+		filepath.Base(analysis.ReferenceReport),
+	)
+	if err = os.WriteFile(relocated, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(analysis.ReferenceReport); err != nil {
+		t.Fatal(err)
+	}
+
+	evidence, err := readSuiteIOAnalysis(
+		directory,
+		relocatedRoot,
+		recording,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence == nil ||
+		evidence.ReferenceInput.SHA256 != analysis.ReferenceReportSHA256 {
+		t.Fatalf("relocated analysis evidence lost: %+v", evidence)
+	}
+}
+
+func TestSuiteIOAnalysisCompatibleEvidenceHasNoGap(t *testing.T) {
+	t.Parallel()
+	trial := SuiteTrialEvidence{
+		JournalSHA256: "journal",
+		IOAnalysis: &SuiteIOAnalysisEvidence{
+			ReportKind: IOReportKindClusterPerformance,
+			Comparison: IOReportComparison{Compatible: true},
+		},
+	}
+	if got := suiteIOAnalysisMissing(trial); got != "" {
+		t.Fatalf("compatible IO analysis retained a gap: %q", got)
+	}
+}
+
 func TestSuiteAcceptanceWithoutEvidenceRetainsEveryRequiredGap(t *testing.T) {
 	result, err := ReadSuiteAcceptance(nil, nil)
 	if err != nil {

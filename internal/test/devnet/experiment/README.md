@@ -974,6 +974,15 @@ collection boundaries. Realized cohorts and partitions remain trial evidence;
 they do not change the declared comparison-profile identity.
 Comparison with stock IO workbench reports additionally requires a matching
 profile, analysis population and metric mapping.
+The pinned analysis inventory records each profile's actual Workbench mode.
+Standard analysis requires both ClusterPerf and BlockProp reports, performance
+analysis requires ClusterPerf, and an explicitly disabled or out-of-scope
+analysis retains its reason instead of inventing a report requirement.
+Suite replay accepts `io-analysis.json` only when the sealed trial declares the
+same pinned report as a process input and the relocated bytes, normalized
+projection and complete comparison rebuild exactly. A verified incompatibility
+remains evidence and fails suite acceptance; an undeclared artifact contributes
+nothing, while a missing or altered declared artifact invalidates its source.
 `benchci.DecodeIOAnalysisReport` consumes the pinned locli analysis JSON CDF
 shape, including nested cross-host CDFs. It rejects duplicate keys, partial CDF
 objects, invalid centile order and trailing values, and normalizes every JSON

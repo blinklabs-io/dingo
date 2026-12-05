@@ -284,6 +284,299 @@ func TestIOProfileInventoryRejectsDecisionDrift(t *testing.T) {
 	)
 }
 
+func TestIOProfileAnalysisInventoryPinsEveryStandardReport(t *testing.T) {
+	t.Parallel()
+	inventory := PinnedIOProfileAnalysisInventory()
+	require.NoError(t, inventory.Validate())
+	require.Len(t, inventory.Profiles, 144)
+
+	standard := 0
+	performance := 0
+	off := 0
+	outOfScope := 0
+	for _, entry := range IOProfileCatalog() {
+		contract := inventory.Profiles[entry.Name]
+		switch contract.Disposition {
+		case IOProfileAnalysisRequired:
+			switch contract.Mode {
+			case IOProfileAnalysisModeStandard:
+				standard++
+				require.ElementsMatch(t, []string{
+					IOProfileAnalysisClusterPerformance,
+					IOProfileAnalysisBlockPropagation,
+				}, contract.ReportKinds, entry.Name)
+			case IOProfileAnalysisModePerformance:
+				performance++
+				require.Equal(t, []string{
+					IOProfileAnalysisClusterPerformance,
+				}, contract.ReportKinds, entry.Name)
+			default:
+				t.Fatalf(
+					"profile %s has unknown required analysis mode %s",
+					entry.Name,
+					contract.Mode,
+				)
+			}
+			require.Equal(
+				t,
+				ioProfileRequiredInputs,
+				contract.RequiredInputs,
+				entry.Name,
+			)
+		case IOProfileAnalysisNotApplicable:
+			require.Empty(t, contract.ReportKinds, entry.Name)
+			require.Empty(t, contract.RequiredInputs, entry.Name)
+			if entry.Name == "devops" {
+				off++
+				require.Equal(
+					t,
+					IOProfileAnalysisModeOff,
+					contract.Mode,
+				)
+			} else {
+				outOfScope++
+				require.Empty(t, contract.Mode, entry.Name)
+				require.Equal(
+					t,
+					IOProfileApplicabilityNotApplicable,
+					entry.Applicability.Disposition,
+					entry.Name,
+				)
+			}
+		default:
+			t.Fatalf(
+				"profile %s has unknown analysis disposition %s",
+				entry.Name,
+				contract.Disposition,
+			)
+		}
+	}
+	require.Equal(t, 126, standard)
+	require.Equal(t, 4, performance)
+	require.Equal(t, 1, off)
+	require.Equal(t, 13, outOfScope)
+}
+
+func TestIOProfileAnalysisInventoryReturnsIndependentContracts(t *testing.T) {
+	t.Parallel()
+	inventory := PinnedIOProfileAnalysisInventory()
+	contract := inventory.Profiles["fast-solo"]
+	contract.ReportKinds[0] = "changed"
+	contract.RequiredInputs[0] = "changed"
+	inventory.Profiles["fast-solo"] = contract
+
+	fresh := PinnedIOProfileAnalysisInventory()
+	require.Equal(
+		t,
+		IOProfileAnalysisClusterPerformance,
+		fresh.Profiles["fast-solo"].ReportKinds[0],
+	)
+	require.Equal(
+		t,
+		ioProfileRequiredInputs[0],
+		fresh.Profiles["fast-solo"].RequiredInputs[0],
+	)
+
+	catalog := IOProfileCatalog()
+	catalog[0].Analysis.ReportKinds[0] = "changed"
+	require.Equal(
+		t,
+		IOProfileAnalysisClusterPerformance,
+		IOProfileCatalog()[0].Analysis.ReportKinds[0],
+	)
+}
+
+func TestIOProfileAnalysisInventoryPinsProfileOverrides(t *testing.T) {
+	t.Parallel()
+	t.Run("devops analysisOff", func(t *testing.T) {
+		inventory := PinnedIOProfileAnalysisInventory()
+		devops := inventory.Profiles["devops"]
+		require.Equal(t, IOProfileAnalysisNotApplicable, devops.Disposition)
+		require.Equal(t, IOProfileAnalysisModeOff, devops.Mode)
+		require.Empty(t, devops.ReportKinds)
+		require.Empty(t, devops.RequiredInputs)
+		require.Equal(
+			t,
+			"profile explicitly disables IO analysis",
+			devops.Reason,
+		)
+
+		inventory.Profiles["devops"] = cloneIOProfileAnalysisContract(
+			standardProfileAnalysis,
+		)
+		require.ErrorContains(
+			t,
+			inventory.Validate(),
+			"standard analysis mode does not match the pinned profile",
+		)
+	})
+	t.Run("idle analysisStandard", func(t *testing.T) {
+		idle := PinnedIOProfileAnalysisInventory().Profiles["idle"]
+		require.Equal(t, IOProfileAnalysisRequired, idle.Disposition)
+		require.Equal(t, IOProfileAnalysisModeStandard, idle.Mode)
+		require.ElementsMatch(t, []string{
+			IOProfileAnalysisClusterPerformance,
+			IOProfileAnalysisBlockPropagation,
+		}, idle.ReportKinds)
+	})
+
+	chainSyncProfiles := []string{
+		"chainsync-early-byron",
+		"chainsync-early-byron-notracer",
+		"chainsync-early-alonzo",
+		"chainsync-early-alonzo-notracer",
+	}
+	for _, name := range chainSyncProfiles {
+		t.Run(name+" analysisPerformance", func(t *testing.T) {
+			inventory := PinnedIOProfileAnalysisInventory()
+			contract := inventory.Profiles[name]
+			require.Equal(
+				t,
+				IOProfileAnalysisRequired,
+				contract.Disposition,
+			)
+			require.Equal(
+				t,
+				IOProfileAnalysisModePerformance,
+				contract.Mode,
+			)
+			require.Equal(t, []string{
+				IOProfileAnalysisClusterPerformance,
+			}, contract.ReportKinds)
+			require.Equal(
+				t,
+				ioProfileRequiredInputs,
+				contract.RequiredInputs,
+			)
+			require.Equal(
+				t,
+				"ChainSync analysisPerformance requires a ClusterPerf report",
+				contract.Reason,
+			)
+
+			contract.ReportKinds = append(
+				contract.ReportKinds,
+				IOProfileAnalysisBlockPropagation,
+			)
+			inventory.Profiles[name] = contract
+			require.ErrorContains(
+				t,
+				inventory.Validate(),
+				"performance analysis requires its complete report set",
+			)
+		})
+	}
+}
+
+func TestIOProfileAnalysisInventoryRejectsIncompleteContracts(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		mutate func(*IOProfileAnalysisInventory)
+		want   string
+	}{
+		"source revision": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				inventory.SourceRevision = "changed"
+			},
+			want: "unknown or unpinned",
+		},
+		"missing profile": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				delete(inventory.Profiles, "fast-solo")
+			},
+			want: "lacks fast-solo",
+		},
+		"unknown profile": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				inventory.Profiles["invented"] = standardProfileAnalysis
+			},
+			want: "unknown profile invented",
+		},
+		"missing reason": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.Reason = ""
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "fast-solo: missing reason",
+		},
+		"changed reason": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.Reason = "different non-empty reason"
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "differs from the pinned catalog decision",
+		},
+		"missing report kind": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.ReportKinds = contract.ReportKinds[:1]
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "standard analysis requires its complete report set",
+		},
+		"duplicate report kind": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.ReportKinds[1] = contract.ReportKinds[0]
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "duplicate report kind",
+		},
+		"invalid report kind": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.ReportKinds[0] = "invented"
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "unknown report kind invented",
+		},
+		"missing required input": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.RequiredInputs = contract.RequiredInputs[:len(contract.RequiredInputs)-1]
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "lacks complete resolved profile inputs",
+		},
+		"duplicate required input": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["fast-solo"]
+				contract.RequiredInputs[len(contract.RequiredInputs)-1] =
+					contract.RequiredInputs[0]
+				inventory.Profiles["fast-solo"] = contract
+			},
+			want: "duplicate required profile input",
+		},
+		"standard analysis on ChainSync": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				inventory.Profiles["chainsync-early-byron"] =
+					cloneIOProfileAnalysisContract(standardProfileAnalysis)
+			},
+			want: "standard analysis mode does not match the pinned profile",
+		},
+		"reports on non-applicable profile": {
+			mutate: func(inventory *IOProfileAnalysisInventory) {
+				contract := inventory.Profiles["tracer-only"]
+				contract.ReportKinds = []string{
+					IOProfileAnalysisClusterPerformance,
+				}
+				inventory.Profiles["tracer-only"] = contract
+			},
+			want: "retains reports or required inputs",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			inventory := PinnedIOProfileAnalysisInventory()
+			test.mutate(&inventory)
+			require.ErrorContains(t, inventory.Validate(), test.want)
+		})
+	}
+}
+
 func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
