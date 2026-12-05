@@ -17,6 +17,7 @@ package blockfrost
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -45,17 +46,23 @@ type calidusTestRegistration struct {
 	valid    bool
 }
 
+func calidusTestSigner(seedByte byte) ed25519.PrivateKey {
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = seedByte
+	return ed25519.NewKeyFromSeed(seed)
+}
+
 // signedCalidusRegistration builds transaction metadata holding a label 867
 // registration of pubKey for poolKeyHash at nonce, with a CIP-0008 witness
 // that verifies.
 func signedCalidusRegistration(
 	t *testing.T,
+	signer ed25519.PrivateKey,
 	poolKeyHash []byte,
 	pubKey []byte,
 	nonce uint64,
 ) []byte {
 	t.Helper()
-	signer := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	signerPub := signer.Public().(ed25519.PublicKey)
 	payload, err := cbor.Encode(map[uint64]any{
 		1: []any{uint64(1), poolKeyHash},
@@ -94,19 +101,17 @@ func signedCalidusRegistration(
 	return metadata
 }
 
-// calidusKeyForRegistrations stores regs in order, one block each, for the
-// preview pool above and returns the Calidus key /pools/{pool_id} reports.
+// calidusKeyForRegistrations stores regs in order, one block each, and returns
+// the Calidus key /pools/{pool_id} reports for poolKeyHash.
 func calidusKeyForRegistrations(
 	t *testing.T,
+	poolKeyHash []byte,
 	regs []calidusTestRegistration,
 ) *PoolCalidusKeyInfo {
 	t.Helper()
 	fx := newEpochFixture(t)
 	startConwayLedgerAtTip(t, fx.adapter, 172900, 5)
-	poolID := fx.addPool(t, mustDecodeHex(t, calidusTestPoolKeyHash), nil)
-	require.Equal(
-		t, "pool1k4rdvvuhy7h927psyew9syupwddy77t4j8lc74hpgzpvv7yklwg", poolID,
-	)
+	poolID := fx.addPool(t, poolKeyHash, nil)
 	for i, reg := range regs {
 		height := uint64(10 + i)
 		slot := uint64(100100 + 100*i)
@@ -147,6 +152,7 @@ func TestNodeAdapterPoolDetailCalidusKey(t *testing.T) {
 	latestHash := "c9085248a4233713e50134eb43d7e3b00e5956f2e6311d4c1923df96c033a9a1"
 	early := mustDecodeHex(t, calidusRegistrationNonce74901934)
 	latest := mustDecodeHex(t, calidusRegistrationNonce85764115)
+	previewPoolKeyHash := mustDecodeHex(t, calidusTestPoolKeyHash)
 
 	// A later copy whose nonce was raised without re-signing fails the
 	// CIP-0008 witness and is ignored.
@@ -156,7 +162,7 @@ func TestNodeAdapterPoolDetailCalidusKey(t *testing.T) {
 			calidusRegistrationNonce85764115, "041a051ca813", "041a051ca814", 1,
 		)
 		require.NotEqual(t, calidusRegistrationNonce85764115, forged)
-		key := calidusKeyForRegistrations(t, []calidusTestRegistration{
+		key := calidusKeyForRegistrations(t, previewPoolKeyHash, []calidusTestRegistration{
 			{earlyHash, early, true},
 			{latestHash, latest, true},
 			{
@@ -182,7 +188,7 @@ func TestNodeAdapterPoolDetailCalidusKey(t *testing.T) {
 	// Blockfrost, however high its nonce.
 	t.Run("phase-2 invalid registration ignored", func(t *testing.T) {
 		t.Parallel()
-		key := calidusKeyForRegistrations(t, []calidusTestRegistration{
+		key := calidusKeyForRegistrations(t, previewPoolKeyHash, []calidusTestRegistration{
 			{earlyHash, early, true},
 			{latestHash, latest, false},
 		})
@@ -200,14 +206,21 @@ func TestNodeAdapterPoolDetailCalidusKey(t *testing.T) {
 	// pool's key instead of falling back to the earlier registration.
 	t.Run("all-zero key revokes", func(t *testing.T) {
 		t.Parallel()
-		revocation := signedCalidusRegistration(
-			t,
-			mustDecodeHex(t, calidusTestPoolKeyHash),
-			make([]byte, ed25519.PublicKeySize),
-			80000000,
+		coldSigner := calidusTestSigner(0)
+		poolKeyHash := lcommon.Blake2b224Hash(
+			coldSigner.Public().(ed25519.PublicKey),
+		).Bytes()
+		initialKey := calidusTestSigner(1).Public().(ed25519.PublicKey)
+		initial := signedCalidusRegistration(
+			t, coldSigner, poolKeyHash, initialKey, 1,
 		)
-		key := calidusKeyForRegistrations(t, []calidusTestRegistration{
-			{earlyHash, early, true},
+		revocation := signedCalidusRegistration(
+			t, coldSigner, poolKeyHash,
+			make([]byte, ed25519.PublicKeySize),
+			2,
+		)
+		key := calidusKeyForRegistrations(t, poolKeyHash, []calidusTestRegistration{
+			{earlyHash, initial, true},
 			{
 				"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
 				revocation,
@@ -215,5 +228,53 @@ func TestNodeAdapterPoolDetailCalidusKey(t *testing.T) {
 			},
 		})
 		require.Nil(t, key)
+	})
+
+	t.Run("registration from unrelated signer ignored", func(t *testing.T) {
+		t.Parallel()
+		coldSigner := calidusTestSigner(2)
+		otherSigner := calidusTestSigner(3)
+		poolKeyHash := lcommon.Blake2b224Hash(
+			coldSigner.Public().(ed25519.PublicKey),
+		).Bytes()
+		initialKey := calidusTestSigner(4).Public().(ed25519.PublicKey)
+		otherKey := calidusTestSigner(5).Public().(ed25519.PublicKey)
+		initial := signedCalidusRegistration(
+			t, coldSigner, poolKeyHash, initialKey, 1,
+		)
+		replacement := signedCalidusRegistration(
+			t, otherSigner, poolKeyHash, otherKey, 2,
+		)
+		key := calidusKeyForRegistrations(t, poolKeyHash, []calidusTestRegistration{
+			{earlyHash, initial, true},
+			{latestHash, replacement, true},
+		})
+		require.NotNil(t, key)
+		require.Equal(t, uint64(1), key.Nonce)
+		require.Equal(t, earlyHash, key.TxHash)
+		require.Equal(t, hex.EncodeToString(initialKey), key.PubKey)
+	})
+
+	t.Run("equal nonce does not replace", func(t *testing.T) {
+		t.Parallel()
+		coldSigner := calidusTestSigner(6)
+		poolKeyHash := lcommon.Blake2b224Hash(
+			coldSigner.Public().(ed25519.PublicKey),
+		).Bytes()
+		initialKey := calidusTestSigner(7).Public().(ed25519.PublicKey)
+		replacementKey := calidusTestSigner(8).Public().(ed25519.PublicKey)
+		initial := signedCalidusRegistration(
+			t, coldSigner, poolKeyHash, initialKey, 1,
+		)
+		replacement := signedCalidusRegistration(
+			t, coldSigner, poolKeyHash, replacementKey, 1,
+		)
+		key := calidusKeyForRegistrations(t, poolKeyHash, []calidusTestRegistration{
+			{earlyHash, initial, true},
+			{latestHash, replacement, true},
+		})
+		require.NotNil(t, key)
+		require.Equal(t, earlyHash, key.TxHash)
+		require.Equal(t, hex.EncodeToString(initialKey), key.PubKey)
 	})
 }
