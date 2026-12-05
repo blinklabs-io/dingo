@@ -110,6 +110,18 @@ func newEventFixtureOn(
 	}
 }
 
+// withoutResponseCompression makes the fixture's client decline gzip, so the
+// server sends frames as they are. Compressing megabytes of random data is
+// uninterruptible work whose duration scales with CPU starvation, and a write
+// deadline cannot cut it short.
+func (f *eventFixture) withoutResponseCompression() {
+	f.client = eventconnect.NewEventServiceClient(
+		f.srv.Client(),
+		f.srv.URL,
+		connect.WithAcceptCompression("gzip", nil, nil),
+	)
+}
+
 func (f *eventFixture) publishChurn(addr string) {
 	f.bus.Publish(
 		peergov.PeerChurnEventType,
@@ -392,6 +404,7 @@ func TestEventSubscribeDetachesClientThatStopsReading(t *testing.T) {
 	t.Parallel()
 
 	f := newEventFixture(t, func(c *BarkConfig) { c.EventBufferSize = 64 }, false)
+	f.withoutResponseCompression()
 	stream := openSubscribe(t, f, eventtype.PeerChurn)
 	appendBlockingBatch(f)
 	// The call returns with the first message, so the handler has read the
@@ -421,6 +434,7 @@ func TestEventSubscribeHubCloseEndsBlockedSend(t *testing.T) {
 	t.Parallel()
 
 	f := newEventFixture(t, func(c *BarkConfig) { c.EventBufferSize = 64 }, false)
+	f.withoutResponseCompression()
 	stream := openSubscribe(t, f, eventtype.PeerChurn)
 	appendBlockingBatch(f)
 	stream.wait(t)
@@ -434,6 +448,7 @@ func TestEventAckHubCloseEndsBlockedSend(t *testing.T) {
 	t.Parallel()
 
 	f := newEventFixture(t, func(c *BarkConfig) { c.EventBufferSize = 64 }, false)
+	f.withoutResponseCompression()
 	a := openAck(t, f, "stuck", 0)
 	waitActive(t, f, 1)
 	appendBlockingBatch(f)
@@ -450,6 +465,7 @@ func TestEventAckDetachesClientThatStopsReading(t *testing.T) {
 	t.Parallel()
 
 	f := newEventFixture(t, func(c *BarkConfig) { c.EventBufferSize = 64 }, false)
+	f.withoutResponseCompression()
 	a := openAck(t, f, "stuck", 0)
 	waitActive(t, f, 1)
 	appendBlockingBatch(f)
@@ -630,8 +646,8 @@ func (c *blockedWriteConn) Close() error {
 // remaining 63 MiB, so Send blocks before the handler can return to its lag
 // check.
 func appendBlockingBatch(f *eventFixture) {
-	// Random bytes: the stream is gzip-compressed, so zeros would shrink to
-	// nothing and never fill the window.
+	// The fixture's client must decline compression for the batch to be
+	// sent as it is, which is what lets it fill the flow-control window.
 	blob := make([]byte, 1<<20)
 	_, _ = cryptorand.Read(blob)
 	payload := &anypb.Any{TypeUrl: "type.test/blob", Value: blob}
