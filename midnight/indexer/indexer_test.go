@@ -15,6 +15,7 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -33,7 +34,10 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
+	dingoLedger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -462,6 +466,112 @@ func TestCNightCreate_HappyPath(t *testing.T) {
 	_, ok := idx.cNightUTxOs[utxoKey{TxHash: txHash, Index: 0}]
 	idx.mu.RUnlock()
 	assert.True(t, ok, "cNIGHT UTxO must be tracked in-memory after create")
+}
+
+func TestCNightIndexWaitsForLedgerCommit(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	idx := setupIndexer(t, store)
+	// Wake the indexer with a ledger tip event, independently of the timer.
+	idx.config.retryInterval = time.Hour
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	idx.config.EventBus = bus
+	t.Cleanup(func() { require.NoError(t, idx.Stop(context.Background())) })
+	rejected := testBlock(1, 100, 0xaa)
+	replacement := testBlock(1, 100, 0xbb)
+	var committedHash []byte
+	idx.config.ResolveCommittedBlock = func(block models.Block) (*models.Block, error) {
+		if !bytes.Equal(block.Hash, committedHash) {
+			return nil, nil
+		}
+		return &block, nil
+	}
+	makeTx := func(block models.Block) lcommon.Transaction {
+		return buildTx(
+			t,
+			hex.EncodeToString(block.Hash),
+			[]lcommon.TransactionInput{buildInput(t, pad32("c0"), 0)},
+			[]lcommon.TransactionOutput{
+				buildCNightOutput(t, testPolicyID, testAssetNameHex, 500),
+			},
+		)
+	}
+	txs := map[byte]lcommon.Transaction{
+		rejected.Hash[0]:    makeTx(rejected),
+		replacement.Hash[0]: makeTx(replacement),
+	}
+	idx.config.BlockTransactions = func(
+		_ context.Context,
+		block models.Block,
+	) ([]lcommon.Transaction, error) {
+		return []lcommon.Transaction{txs[block.Hash[0]]}, nil
+	}
+	idx.Subscribe()
+	send := func(action dingoLedger.BlockAction, block models.Block) {
+		idx.handleBlockEvent(event.Event{Data: dingoLedger.BlockEvent{
+			Action: action, Block: block,
+		}})
+	}
+
+	send(dingoLedger.BlockActionApply, rejected)
+	require.Empty(t, allAssetCreates(t, store))
+	send(dingoLedger.BlockActionUndo, rejected)
+	send(dingoLedger.BlockActionApply, replacement)
+	require.Empty(t, allAssetCreates(t, store))
+
+	committedHash = replacement.Hash
+	require.NoError(t, bus.PublishBlocking(
+		dingoLedger.TipEventType,
+		event.NewEvent(dingoLedger.TipEventType, dingoLedger.TipEvent{}),
+	))
+	dingotestutil.WaitForCondition(t, func() bool {
+		return len(allAssetCreates(t, store)) > 0
+	}, 5*time.Second, "the committed block did not reach the asset index")
+	creates := allAssetCreates(t, store)
+	require.Len(t, creates, 1)
+	require.Equal(t, replacement.Hash, creates[0].TxHash)
+}
+
+func TestCNightUndoRemovesRowsFromBeforeCommitGating(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	legacy := setupIndexer(t, store)
+	block := testBlock(1, 100, 0xaa)
+	tx := buildTx(
+		t, pad32("aa"),
+		[]lcommon.TransactionInput{buildInput(t, pad32("c0"), 0)},
+		[]lcommon.TransactionOutput{
+			buildCNightOutput(t, testPolicyID, testAssetNameHex, 500),
+		},
+	)
+	require.NoError(t, legacy.processBlock(block, []lcommon.Transaction{tx}, 100))
+	require.NoError(t, legacy.updateCheckpoint(block.Slot))
+
+	cfg := legacy.config
+	cfg.EventBus = event.NewEventBus(nil, nil)
+	t.Cleanup(cfg.EventBus.Close)
+	cfg.retryInterval = time.Hour
+	cfg.BlockIterator = func(uint64, uint64, func(models.Block) error) error {
+		return nil
+	}
+	cfg.ResolveCommittedBlock = func(models.Block) (*models.Block, error) {
+		return nil, nil
+	}
+	cfg.BlockTransactions = func(context.Context, models.Block) ([]lcommon.Transaction, error) {
+		return []lcommon.Transaction{tx}, nil
+	}
+	idx, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, idx.Stop(context.Background())) })
+	for _, action := range []dingoLedger.BlockAction{
+		dingoLedger.BlockActionApply, dingoLedger.BlockActionUndo,
+	} {
+		idx.handleBlockEvent(event.Event{Data: dingoLedger.BlockEvent{
+			Action: action, Block: block,
+		}})
+	}
+	require.Empty(t, allAssetCreates(t, store))
 }
 
 // TestCheckedCnightQuantity_Boundary verifies checkedCnightQuantity accepts
@@ -2709,4 +2819,79 @@ func TestRollbackColdStartEpochAfterRestart(t *testing.T) {
 		epochCandidateSnapshots(t, store),
 		"a replacement first block must not snapshot a removed branch's epoch",
 	)
+}
+
+// updateCheckpoint persists a checkpoint without indexing a block, to seed
+// state a test wants to start from.
+func (idx *Indexer) updateCheckpoint(slot uint64) error {
+	cp := &models.BackfillCheckpoint{
+		Phase:    midnightCheckpointPhase,
+		LastSlot: slot,
+	}
+	if err := idx.config.Metadata.SetBackfillCheckpoint(cp, nil); err != nil {
+		return err
+	}
+	idx.checkpointSlot = slot
+	idx.metrics.setCheckpoint(slot)
+	return nil
+}
+
+// checkpointFailStore fails every checkpoint write.
+type checkpointFailStore struct {
+	*testStore
+}
+
+func (checkpointFailStore) SetBackfillCheckpoint(
+	*models.BackfillCheckpoint,
+	types.Txn,
+) error {
+	return errors.New("checkpoint write failed")
+}
+
+// A block's rows and its checkpoint commit together. If the checkpoint cannot
+// be written, no row may remain above the persisted checkpoint, or a rollback
+// of that block after a restart would be discarded as having nothing to undo.
+func TestApplyCommitsRowsAndCheckpointTogether(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	block := testBlock(1, 100, 0xaa)
+	tx := buildTx(
+		t, pad32("aa"),
+		[]lcommon.TransactionInput{buildInput(t, pad32("c0"), 0)},
+		[]lcommon.TransactionOutput{
+			buildCNightOutput(t, testPolicyID, testAssetNameHex, 500),
+		},
+	)
+	build := func(md metadata.MetadataStore) *Indexer {
+		t.Helper()
+		cfg := setupIndexer(t, store).config
+		cfg.Metadata = md
+		cfg.BlockIterator = func(uint64, uint64, func(models.Block) error) error {
+			return nil
+		}
+		cfg.ResolveCommittedBlock = func(b models.Block) (*models.Block, error) {
+			return &b, nil
+		}
+		cfg.BlockTransactions = func(context.Context, models.Block) ([]lcommon.Transaction, error) {
+			return []lcommon.Transaction{tx}, nil
+		}
+		cfg.FatalErrorFunc = func(error) {}
+		idx, err := New(cfg)
+		require.NoError(t, err)
+		return idx
+	}
+
+	failing := build(checkpointFailStore{store})
+	require.True(t, failing.indexApply(block))
+	require.Empty(t, allAssetCreates(t, store), "rows committed without their checkpoint")
+	require.Zero(t, failing.checkpointSlot)
+
+	ok := build(store)
+	require.True(t, ok.indexApply(block))
+	require.Len(t, allAssetCreates(t, store), 1)
+	cp, err := store.GetBackfillCheckpoint(midnightCheckpointPhase, nil)
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	require.Equal(t, block.Slot, cp.LastSlot)
+	require.Equal(t, block.Slot, ok.checkpointSlot)
 }

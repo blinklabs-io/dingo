@@ -19,7 +19,10 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
+	midnightindexer "github.com/blinklabs-io/dingo/midnight/indexer"
 	"github.com/blinklabs-io/dingo/plugin"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,6 +49,27 @@ func setMidnightIndexerEnabled(n *Node, enabled bool) {
 	} else {
 		n.config.storageFeatures = nil
 	}
+}
+
+func TestMidnightBackfillUsesAppliedAncestorAfterInterruptedRollback(t *testing.T) {
+	t.Parallel()
+	n, points, _ := newIndexerLifecycleTestNodeAtBlock(t, 4, nil, 0)
+	applied := points[len(points)-1]
+	// The chain's removed point no longer has a primary index entry, but
+	// the interrupted rollback has not moved the durable ledger tip yet.
+	orphan := ocommon.NewPoint(applied.Slot+10, make([]byte, 32))
+	require.NoError(t, n.db.SetTip(ochainsync.Tip{
+		Point: orphan, BlockNumber: uint64(len(points) + 1),
+	}, nil))
+	idx, err := midnightindexer.New(n.midnightIndexerConfig())
+	require.NoError(t, err)
+	require.NoError(t, idx.Start())
+	t.Cleanup(func() {
+		require.NoError(t, idx.Stop(context.Background()))
+	})
+	slot, ok := midnightCheckpointSlot(t, n)
+	require.True(t, ok, "the surviving prefix must be backfilled")
+	require.Equal(t, applied.Slot, slot)
 }
 
 // TestLiveTruncateReinitializesMidnightIndexerByEnableGate drives a real live

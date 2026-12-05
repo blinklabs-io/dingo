@@ -13401,6 +13401,26 @@ func (ls *LedgerState) latestLedgerPrimaryChainAncestor(
 	return ocommon.Point{}, false, nil
 }
 
+// StartupAppliedPrimaryPoint returns the applied point that survives on the
+// selected chain before startup reconciliation and replay. An interrupted
+// rollback can leave the durable ledger tip on the removed chain.
+func (ls *LedgerState) StartupAppliedPrimaryPoint(
+	ctx context.Context,
+) (ocommon.Point, error) {
+	tip, err := ls.ledgerDB().GetTip(nil)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	onPrimary, err := ls.primaryChainContainsPoint(ctx, tip.Point)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	point, _, err := ls.latestLedgerPrimaryChainAncestor(
+		ctx, tip.Point, onPrimary, true,
+	)
+	return point, err
+}
+
 func (ls *LedgerState) GetBlock(point ocommon.Point) (models.Block, error) {
 	return ls.GetBlockContext(context.Background(), point)
 }

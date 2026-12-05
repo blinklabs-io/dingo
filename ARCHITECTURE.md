@@ -635,8 +635,11 @@ must not hold the internal ledger's event consumers. A node can also follow
 other nodes' event streams: Bark republishes their events on the local
 EventBus under a distinct type that its own event stream does not serve, so
 a followed event is never sent back out. MCP, Midnight and DMQ
-have dedicated adapters and lifecycle ownership. Off-chain metadata enriches
-API results without becoming consensus input.
+have dedicated adapters and lifecycle ownership. Midnight indexes
+primary-chain blocks after the durable ledger tip confirms their lineage.
+It queues blocks awaiting commit and processes rollback on the chain-update
+stream. Off-chain metadata enriches API results without becoming consensus
+input.
 
 ### API restrictions
 
