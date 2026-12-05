@@ -25,8 +25,8 @@ import (
 // into newEpoch will apply, from the state of the epoch being closed, so a
 // host can compute its chunks while the epoch's blocks are indexed. It
 // reports false for a round the boundary does not take from the per-pool
-// precompute: a Byron epoch, a replayed round, the first Shelley round and
-// every round the precompute declines.
+// precompute: a Byron epoch, a replayed round, a round whose basis reaches
+// into Byron and every round the precompute declines.
 //
 // The round's outputs are stamped with boundarySlot as their captured slot,
 // the slot the boundary computes them at, so a rollback below the boundary
@@ -48,8 +48,8 @@ func (e *Engine) ResolveInEpochRewardRound(
 	if err != nil || replay {
 		return nil, false, err
 	}
-	byronPerformance, err := e.rewardPerformanceEpochIsByron(txn, newEpoch)
-	if err != nil || byronPerformance {
+	_, byronBasis, err := e.byronBasisStakeRewardApplication(txn, newEpoch)
+	if err != nil || byronBasis {
 		return nil, false, err
 	}
 	return e.ResolveStakeRewardPrecomputeRoundInTxn(

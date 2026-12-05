@@ -92,3 +92,74 @@ func TestApplyStakeRewardsAppliesFirstShelleyRoundOnByronStart(t *testing.T) {
 	require.Equal(t, treasuryShare, uint64(state.Treasury))
 	require.Equal(t, reserves-treasuryShare, uint64(state.Reserves))
 }
+
+// The round after the first Shelley one reads its stake snapshot from the
+// last Byron epoch, which never captures one. cardano-ledger opens Shelley
+// with empty snapshots (translateToShelleyLedgerState), so the round runs on
+// an empty Go snapshot: with d >= 0.8 reserves still pay out and the treasury
+// takes its share, and nothing is distributed to pools.
+func TestApplyStakeRewardsAppliesByronSnapshotRoundOnByronStart(t *testing.T) {
+	t.Parallel()
+
+	const (
+		byronEpochs  = 4
+		firstShelley = uint64(byronEpochs)
+		potsEpoch    = firstShelley + 1
+		newEpoch     = firstShelley + 2
+		reserves     = uint64(100_000_000)
+		epochLength  = 21_600
+		// floor(1/5 * floor(3/1000 * reserves))
+		treasuryShare = uint64(60_000)
+	)
+
+	ls, db := newRewardCalculationTestLedger(t)
+
+	for epoch := range uint64(byronEpochs) {
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			epoch*epochLength, epoch, nil, nil, nil, nil,
+			eras.ByronEraDesc.Id, 1, epochLength, nil,
+		))
+	}
+	pparamsCbor, err := cbor.Encode(&shelley.ShelleyProtocolParameters{
+		NOpt:             10,
+		A0:               rewardCalcRat(1, 2),
+		Rho:              rewardCalcRat(3, 1000),
+		Tau:              rewardCalcRat(1, 5),
+		Decentralization: rewardCalcRat(1, 1),
+		ProtocolMajor:    2,
+	})
+	require.NoError(t, err)
+	for _, epoch := range []uint64{firstShelley, potsEpoch} {
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			epoch*epochLength, epoch, nil, nil, nil, nil,
+			eras.ShelleyEraDesc.Id, 1, epochLength, nil,
+		))
+		require.NoError(t, seedDB(t, db).SetPParams(
+			pparamsCbor, epoch*epochLength, epoch,
+			eras.ShelleyEraDesc.Id, nil,
+		))
+	}
+	require.NoError(t, seedDB(t, db).SetNetworkState(
+		0, reserves, potsEpoch*epochLength, nil,
+	))
+	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
+		Epoch:        potsEpoch,
+		Reserves:     types.Uint64(reserves),
+		CapturedSlot: potsEpoch * epochLength,
+	}, nil))
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return ls.engine().ApplyStakeRewards(
+			context.Background(), txn, newEpoch,
+			newEpoch*epochLength,
+			false,
+		)
+	}))
+	settleRewardCredits(t, ls)
+
+	state, err := seedDB(t, db).GetNetworkState(nil)
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	require.Equal(t, treasuryShare, uint64(state.Treasury))
+	require.Equal(t, reserves-treasuryShare, uint64(state.Reserves))
+}
