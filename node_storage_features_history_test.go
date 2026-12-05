@@ -65,6 +65,7 @@ func newFeatureChain(t *testing.T, count int) *featureChain {
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
@@ -89,7 +90,7 @@ func newFeatureChain(t *testing.T, count int) *featureChain {
 		stored = append(stored, got)
 	}
 	last := stored[len(stored)-1]
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.Slot, last.Hash),
 		BlockNumber: last.Number,
 	})
@@ -226,10 +227,11 @@ func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point: ocommon.NewPoint(tail.Slot, tail.Hash), BlockNumber: tail.Number,
 	})
 	n := &Node{db: db, utxoSet: set, ledgerState: ls}
@@ -374,7 +376,7 @@ func TestStorageFeatureReadinessToleratesTipLag(t *testing.T) {
 	c.worker.wake()
 	require.True(t, c.worker.datumReady.Load(), "a new block must not clear readiness")
 	for _, block := range c.blocks[2:] {
-		c.node.ledgerState.SetTipForTesting(ochainsync.Tip{
+		setLedgerTipForTest(t, c.node.ledgerState, ochainsync.Tip{
 			Point:       ocommon.NewPoint(block.Slot, block.Hash),
 			BlockNumber: block.Number,
 		})
@@ -405,7 +407,7 @@ func TestStorageFeatureReadinessTracksRollbackLineage(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready, "the applied tip has left the canonical chain")
 
-	c.node.ledgerState.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, c.node.ledgerState, ochainsync.Tip{
 		Point:       ocommon.NewPoint(common.Slot, common.Hash),
 		BlockNumber: common.Number,
 	})

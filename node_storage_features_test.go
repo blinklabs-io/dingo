@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/api/utxorpc"
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -150,6 +151,7 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
@@ -172,7 +174,7 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	}
 	require.NotEmpty(t, hashes)
 	last := blocks[len(blocks)-1]
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
 	})
@@ -232,14 +234,14 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	ready, err := worker.readiness(utxorpc.ReadinessTxHistory)
 	require.NoError(t, err)
 	require.True(t, ready)
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber()+1, last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber() + 1,
 	})
 	ready, err = worker.readiness(utxorpc.ReadinessTxHistory)
 	require.NoError(t, err)
 	require.False(t, ready, "a newer ledger tip is unavailable until indexed")
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
 	})
@@ -280,6 +282,7 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
@@ -312,7 +315,7 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 		nil,
 	))
 	last := blocks[len(blocks)-1]
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
 	})
@@ -362,6 +365,7 @@ func TestTransactionHistoryBackfillSkipsRepeatedLeiosClosureTransactions(
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
@@ -384,7 +388,7 @@ func TestTransactionHistoryBackfillSkipsRepeatedLeiosClosureTransactions(
 		scenario.Certifying.SlotNumber(),
 		scenario.Certifying.Hash().Bytes(),
 	)
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       certifyingPoint,
 		BlockNumber: scenario.Certifying.BlockNumber(),
 	})
@@ -461,6 +465,7 @@ func TestDatumBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
@@ -487,7 +492,7 @@ func TestDatumBackfillStartsAfterExpiredBlocks(t *testing.T) {
 		nil,
 	))
 	last := blocks[len(blocks)-1]
-	ls.SetTipForTesting(ochainsync.Tip{
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
 	})
@@ -743,4 +748,25 @@ func TestOpenStorageFeatureStoresReleasesPreviousStore(t *testing.T) {
 	require.Error(t, n.openStorageFeatureStores(t.Context()))
 	require.Nil(t, n.datumIndexDB, "previous store left open")
 	require.Nil(t, n.storageFeatureBackfill.Load(), "previous worker left running")
+}
+
+// setLedgerTipForTest persists tip as the applied tip and reloads the
+// ledger's in-memory view of it. The ledger must not have been started.
+func setLedgerTipForTest(
+	t *testing.T,
+	ls *ledger.LedgerState,
+	tip ochainsync.Tip,
+) {
+	t.Helper()
+	require.NoError(t, ls.Database().SetTip(tip, nil))
+	require.NoError(t, ls.PrepareEpochCacheForStartup(t.Context()))
+}
+
+func devnetNodeConfigForTest(t *testing.T) *cardano.CardanoNodeConfig {
+	t.Helper()
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("devnet"),
+	)
+	require.NoError(t, err)
+	return cfg
 }

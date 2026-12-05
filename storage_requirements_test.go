@@ -22,6 +22,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func withUtxorpcConfigKey(key string, value any) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.Plugins.API.Utxorpc.Config[key] = value
+	}
+}
+
 func storageRequirementsTestConfig(opts ...ConfigOptionFunc) Config {
 	return NewConfig(append([]ConfigOptionFunc{
 		WithPrometheusRegistry(prometheus.NewRegistry()),
@@ -77,7 +83,7 @@ func TestUtxorpcDatumIndexRequiresExplicitOptIn(t *testing.T) {
 
 	n, err := New(storageRequirementsTestConfig(
 		WithStorageMode(StorageModeCore),
-		WithUtxorpcDatumIndex(true),
+		withUtxorpcConfigKey("datumIndex", true),
 	))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, n.Stop()) })
@@ -93,7 +99,7 @@ func TestDisabledUtxorpcDoesNotEnableItsStorageFeatures(t *testing.T) {
 
 	n, err := New(storageRequirementsTestConfig(
 		WithStorageMode(StorageModeCore),
-		WithUtxorpcPort(0),
+		withUtxorpcConfigKey("port", uint(0)),
 	))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, n.Stop()) })
