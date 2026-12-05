@@ -139,7 +139,7 @@ func TestIndexerProfileProviderCreatesIsolatedSchema(t *testing.T) {
 			},
 		)
 		require.NoError(t, err)
-		_, err = store.GetTip(nil)
+		_, err = store.GetSyncState("storage_feature/datum_index/v1/floor", nil)
 		require.NoError(t, err)
 		require.NoError(t, host.Stop(ctx))
 	}
