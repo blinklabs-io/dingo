@@ -8373,6 +8373,14 @@ as undecodable. `models.DecodeBlockCbor` converts panics from every era-specific
 decoder to `safedecode.ErrDecodePanic`, so malformed remote objects fail as
 undecodable instead of terminating the process.
 
+Bark's archive verification hashes the decoded block under the chain's Dijkstra
+header identity, which the node supplies from the ledger state, because a
+chain that identifies blocks by the full-CBOR header hash would otherwise
+decode its Conway-tagged Leios blocks to a hash the archive never requested.
+`blockverify.Hash` has no chain context and uses the current
+body-and-signature identity, so the S3 and GCS blob stores do not accept the
+historical full-CBOR identity.
+
 `blockverify.Hash`, like bark's `GetBlock` (`bark/blob.go`), does not
 independently re-derive the type recorded in `bp..._metadata` from the decoded
 header. An earlier version did: for Shelley and later eras the block hash covers
