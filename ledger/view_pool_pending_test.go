@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -456,4 +457,95 @@ func TestDijkstraPoolParametersKeepScriptRewardCredential(t *testing.T) {
 		)
 		requireOwnerWitness(t, lv)
 	})
+}
+
+// applyCurrentOrPending stores cert as the pool's current parameters, or as
+// pending parameters over blsOnlyPoolRegistration when pending is set.
+func applyCurrentOrPending(
+	t *testing.T,
+	db *database.Database,
+	pending bool,
+	cert *lcommon.PoolRegistrationCertificate,
+) {
+	t.Helper()
+	if !pending {
+		applyPoolRegistrationTx(t, db, 10, 0x01, cert)
+		return
+	}
+	applyPoolRegistrationTx(
+		t, db, 10, 0x01, blsOnlyPoolRegistration(t, 1_000_000_000),
+	)
+	applyPoolRegistrationTx(t, db, 50, 0x02, cert)
+}
+
+// TestDijkstraPoolParametersKeepEmptyRelayHostname pins that the current and
+// pending parameters keep a name relay's empty hostname, which the ledger's
+// dns_name allows, instead of dropping it: gouroboros compares the hostname
+// pointers, so an unchanged re-registration would otherwise need the owners.
+func TestDijkstraPoolParametersKeepEmptyRelayHostname(t *testing.T) {
+	t.Parallel()
+	relays := map[string]func(*lcommon.PoolRelay){
+		"single-host-name": func(*lcommon.PoolRelay) {},
+		"multi-host-name": func(r *lcommon.PoolRelay) {
+			r.Type = lcommon.PoolRelayTypeMultiHostName
+			r.Port = nil
+		},
+	}
+	for relayName, setRelay := range relays {
+		for _, pending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pending=%t", relayName, pending), func(t *testing.T) {
+				t.Parallel()
+				lv, db := newPoolPendingTestView(t)
+				cert := blsOnlyPoolRegistration(t, 1_000_000_000)
+				empty := ""
+				cert.Relays[0].Hostname = &empty
+				setRelay(&cert.Relays[0])
+				applyCurrentOrPending(t, db, pending, cert)
+				lv.epochStartSlot = 30
+
+				assert.False(t, lcommon.PoolOwnersWitnessRequired(
+					lv, blsOnlyPoolReregistrationSlot, cert,
+				), "an unchanged re-registration needs no owner witness")
+				current, _, err := lv.PoolCurrentState(cert.Operator)
+				require.NoError(t, err)
+				require.NotNil(t, current)
+				params := current
+				if pending {
+					params = poolPendingParameters(t, lv, cert.Operator)
+					require.NotNil(t, params)
+				}
+				require.Len(t, params.Relays, 1)
+				assert.Equal(t, cert.Relays[0].Type, params.Relays[0].Type)
+				require.NotNil(t, params.Relays[0].Hostname)
+				assert.Empty(t, *params.Relays[0].Hostname)
+			})
+		}
+	}
+}
+
+// TestDijkstraPoolParametersKeepEmptyMetadataURL pins that the current and
+// pending parameters keep metadata whose URL is empty, which the ledger's url
+// allows, as its hash is stored: a re-registration removing that metadata
+// differs from them and needs the owners, and an unchanged one does not.
+func TestDijkstraPoolParametersKeepEmptyMetadataURL(t *testing.T) {
+	t.Parallel()
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
+			t.Parallel()
+			lv, db := newPoolPendingTestView(t)
+			cert := blsOnlyPoolRegistration(t, 1_000_000_000)
+			cert.PoolMetadata.Url = ""
+			applyCurrentOrPending(t, db, pending, cert)
+			lv.epochStartSlot = 30
+
+			assert.False(t, lcommon.PoolOwnersWitnessRequired(
+				lv, blsOnlyPoolReregistrationSlot, cert,
+			), "an unchanged re-registration needs no owner witness")
+			removed := blsOnlyPoolRegistration(t, 1_000_000_000)
+			removed.PoolMetadata = nil
+			assert.True(t, lcommon.PoolOwnersWitnessRequired(
+				lv, blsOnlyPoolReregistrationSlot, removed,
+			), "removing the metadata needs the owner witness")
+		})
+	}
 }
