@@ -6535,6 +6535,97 @@ func TestAdvanceEpochCachePreservesWithinEraForecast(t *testing.T) {
 	require.Equal(t, forecast, got)
 }
 
+// epochForecastComputedHook runs once after the nonce inputs have been read
+// and before the forecast attempts to publish the new cache row.
+type epochForecastComputedHook struct {
+	slog.Handler
+	onComputed func()
+	computed   atomic.Bool
+}
+
+func (h *epochForecastComputedHook) Handle(
+	ctx context.Context,
+	r slog.Record,
+) error {
+	if strings.HasPrefix(r.Message, "computed epoch nonce for cache advance") &&
+		h.computed.CompareAndSwap(false, true) {
+		h.onComputed()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func TestAdvanceEpochCacheDiscardsNonceAfterSameEpochRollback(t *testing.T) {
+	t.Parallel()
+
+	const epochID, epochLength = 3, 432_000
+	parentHash := testHashBytes("ancestor-parent")
+	ancestorHash := testHashBytes("ancestor-block")
+	fixture := newChainsyncRollbackFixtureWithBlocks(
+		t, newTestDB(t),
+		chain.RawBlock{
+			Slot: 10, Hash: ancestorHash, BlockNumber: 1,
+			Type: 1, PrevHash: parentHash, Cbor: chainsyncFixtureBlockCbor,
+		},
+		chain.RawBlock{
+			Slot: 20, Hash: testHashBytes("current-block"), BlockNumber: 2,
+			Type: 1, PrevHash: ancestorHash, Cbor: chainsyncFixtureBlockCbor,
+		}, nil,
+	)
+	ls := fixture.ls
+	ls.config.CardanoNodeConfig.ShelleyGenesisHash = strings.Repeat("01", 32)
+	require.NoError(t, seedDB(t, ls.db).SetEpoch(
+		0, epochID, testHashBytes("source-epoch"),
+		nil, nil, nil, eras.ConwayEraDesc.Id, 1_000, epochLength, nil,
+	))
+	epoch, err := seedDB(t, ls.db).GetEpoch(epochID, nil)
+	require.NoError(t, err)
+	ls.currentEpoch = *epoch
+	ls.currentEra = eras.ConwayEraDesc
+	ls.epochCache = []models.Epoch{*epoch}
+	ls.publishSnapshotsLocked()
+
+	staleNonce, _, _, _, err := ls.computeEpochNonceForSlot(
+		t.Context(), epochLength, *epoch,
+	)
+	require.NoError(t, err)
+	require.Equal(t, fixture.currentNonce, staleNonce)
+
+	rollbackRan := false
+	ls.config.Logger = slog.New(&epochForecastComputedHook{
+		Handler: slog.NewTextHandler(
+			io.Discard,
+			&slog.HandlerOptions{Level: slog.LevelDebug},
+		),
+		onComputed: func() {
+			require.NoError(t, ls.rollbackChainAndStateDeferred(
+				t.Context(), fixture.ancestorTip.Point, nil,
+			))
+			require.Equal(t, fixture.ancestorTip, ls.Tip())
+			require.Equal(
+				t,
+				[]models.Epoch{*epoch},
+				ls.loadConsensusSnapshot().epochCache,
+			)
+			rollbackRan = true
+		},
+	})
+
+	_, err = ls.ensureEpochForSlot(t.Context(), epochLength)
+	require.True(t, rollbackRan, "rollback must land after computing the nonce")
+	_, staleErr := ls.epochForSlot(epochLength)
+	require.Error(
+		t,
+		staleErr,
+		"forecast must discard the abandoned chain's nonce",
+	)
+	require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+
+	fresh, err := ls.ensureEpochForSlot(t.Context(), epochLength)
+	require.NoError(t, err)
+	require.Equal(t, fixture.ancestorNonce, fresh.Nonce)
+	require.NotEqual(t, staleNonce, fresh.Nonce)
+}
+
 func TestEnsureEpochForSlotJumpsEmptyEpochsOnce(t *testing.T) {
 	t.Parallel()
 

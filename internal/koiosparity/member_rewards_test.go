@@ -266,8 +266,8 @@ type memberRewardsScenario struct {
 	source func(*Cache, RewardParitySource) RewardParitySource
 }
 
-// runMemberRewardsScenario drives the real Check entry point with accounts
-// enabled over a Dingo database and Koios cache built from sc, and returns the
+// runMemberRewardsScenario drives CheckEpoch with accounts enabled over a
+// DatabaseSource and Koios cache built from sc, and returns the
 // stored mismatches.
 func runMemberRewardsScenario(
 	t *testing.T,
@@ -282,7 +282,7 @@ func runMemberRewardsScenario(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	dingoDir, gdb := newTestDingoDB(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -313,7 +313,7 @@ func runMemberRewardsScenario(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := OpenCache(cachePath, nil)
+	cache, err := openTestCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -354,24 +354,15 @@ func runMemberRewardsScenario(
 		fetchedAt,
 	))
 
-	if sc.source == nil {
-		_, err = Check(context.Background(), CheckConfig{
-			Network:         network,
-			DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
-			CachePath:       cachePath,
-			AccountsEnabled: true,
-		}, slog.New(slog.DiscardHandler))
-		require.NoError(t, err)
-	} else {
-		dingo, err := OpenDingoDB(DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir})
-		require.NoError(t, err)
-		defer dingo.Close() //nolint:errcheck
-		_, err = CheckEpoch(
-			context.Background(), cache, sc.source(cache, dingo), network,
-			koiosEpoch, 0, true, slog.New(slog.DiscardHandler),
-		)
-		require.NoError(t, err)
+	checkSource := RewardParitySource(dingoDir)
+	if sc.source != nil {
+		checkSource = sc.source(cache, checkSource)
 	}
+	_, err = CheckEpoch(
+		context.Background(), cache, checkSource, network, koiosEpoch, 0,
+		true, slog.New(slog.DiscardHandler),
+	)
+	require.NoError(t, err)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -410,7 +401,7 @@ func accountScope(ms []CheckMismatch) []CheckMismatch {
 }
 
 // TestCheckMemberRewardsEpoch302Shape runs the forfeited-reward shape through
-// Check: the account phase passes with one informational row, and the
+// CheckEpoch: the account phase passes with one informational row, and the
 // aggregate phase carries no member_rewards row.
 func TestCheckMemberRewardsEpoch302Shape(t *testing.T) {
 	t.Parallel()
@@ -548,7 +539,7 @@ func TestCompareEpochAccountsReferenceReadErrorsWithholdRows(t *testing.T) {
 
 	t.Run("closed cache", func(t *testing.T) {
 		t.Parallel()
-		cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+		cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 		require.NoError(t, err)
 		require.NoError(t, cache.Close())
 		ms, loaded := run(t, cache)
@@ -560,7 +551,7 @@ func TestCompareEpochAccountsReferenceReadErrorsWithholdRows(t *testing.T) {
 
 	t.Run("rows unreadable", func(t *testing.T) {
 		t.Parallel()
-		cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+		cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 		require.NoError(t, err)
 		defer cache.Close() //nolint:errcheck
 		require.NoError(t, cache.CommitAccountRewardsForEpoch(
@@ -577,8 +568,10 @@ func TestCompareEpochAccountsReferenceReadErrorsWithholdRows(t *testing.T) {
 }
 
 // downgradingSource reports memberTotal as every pool's spendable member
-// total and can replace the cached account reference after the per-account
-// phase reads it.
+// total and, when downgrade is set, marks the epoch's account coverage
+// incomplete once the per-account comparison has read the Koios reference,
+// standing in for an account fetch that refreshes the cache while a check
+// runs.
 type downgradingSource struct {
 	RewardParitySource
 	cache       *Cache
@@ -604,7 +597,7 @@ func (s downgradingSource) GetProposalDepositRefunds(
 	epoch uint64,
 ) (ProposalDepositRefunds, error) {
 	if s.downgrade {
-		if err := s.cache.CommitAccountRewardsForEpoch("preview", 10, nil, 2, false, time.Now()); err != nil {
+		if err := s.cache.MarkAccountCoverageIncomplete("preview", 10); err != nil {
 			return ProposalDepositRefunds{}, err
 		}
 	}
@@ -626,7 +619,7 @@ func TestCheckMemberRewardsUsesTheAccountPhaseReference(t *testing.T) {
 		downgrade bool
 	}{
 		{name: "steady cache"},
-		{name: "incomplete reference committed mid-check", downgrade: true},
+		{name: "coverage downgraded mid-check", downgrade: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

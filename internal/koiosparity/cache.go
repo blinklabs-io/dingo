@@ -212,9 +212,9 @@ type KoiosAccountRewards struct {
 }
 
 // KoiosAccountCoverage records whether a per-epoch Koios account-reward fetch
-// (fetchAccountRewardsForEpoch) completed successfully across every chunk of
+// (FetchAccountRewardsForEpoch) completed successfully across every chunk of
 // the requested address universe. Complete must only ever be set true when
-// every chunk succeeded — see fetchAccountRewardsForEpoch and
+// every chunk succeeded — see FetchAccountRewardsForEpoch and
 // CommitAccountRewardsForEpoch. checkEpoch's per-account comparison phase
 // consults this before ever treating koios_account_rewards as a complete
 // reference set for the epoch (mirroring how a missing koios_totals row
@@ -228,7 +228,7 @@ type KoiosAccountCoverage struct {
 	Epoch   uint64
 	// RequestedCount is the size of the address universe requested for this
 	// fetch (Dingo's own known addresses unioned with Koios's full
-	// historical account list — see fetchAccountRewardsForEpoch).
+	// historical account list — see FetchAccountRewardsForEpoch).
 	RequestedCount int
 	// FetchedCount is the number of Koios account-reward rows actually
 	// stored (can differ from RequestedCount: most requested addresses have
@@ -365,9 +365,9 @@ type Cache struct {
 	//
 	// Written only by RecordKoiosSource, PinRecordedSource and PinKoiosSource,
 	// which every caller runs before starting the goroutines that read it
-	// (Fetch before its epoch fetchers, Observer.Start before its run
-	// goroutine, Check before its workers, the live parity tests before their
-	// run). Claiming on a handle already in concurrent use would need a lock
+	// (FetchEpochWithPools callers before their epoch fetchers, Observer.Start
+	// before its run goroutine, CheckEpoch callers before their workers, the live parity tests before
+	// their run). Claiming on a handle already in concurrent use would need a lock
 	// added here.
 	claimedSources map[string]string
 }
@@ -380,25 +380,51 @@ type Cache struct {
 //
 // busy_timeout is the one difference. It stays at 5s because the concurrency
 // tests in cache_test.go are built around that bound.
-func cacheDSN(path string) string {
+func cacheDSN(path, synchronous string) string {
 	return path + "?_pragma=journal_mode(WAL)" +
 		"&_pragma=busy_timeout(5000)" +
-		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=synchronous(" + synchronous + ")" +
 		"&_pragma=wal_autocheckpoint(10000)" +
 		"&_pragma=cache_size(-50000)" +
 		"&_pragma=foreign_keys(1)" +
 		"&_pragma=mmap_size(268435456)"
 }
 
+// CacheOption adjusts how OpenCache opens the database.
+type CacheOption func(*cacheOptions)
+
+type cacheOptions struct {
+	relaxedDurability bool
+}
+
+// WithRelaxedDurability opens the cache with synchronous=OFF, so commits are
+// never flushed to disk. A machine crash can then corrupt the file, so it is
+// only for caches that are discarded with the process, such as tests'.
+func WithRelaxedDurability() CacheOption {
+	return func(o *cacheOptions) { o.relaxedDurability = true }
+}
+
 // OpenCache opens (or creates) the SQLite cache at path, running migrations.
-func OpenCache(path string, logger *slog.Logger) (*Cache, error) {
+func OpenCache(
+	path string,
+	logger *slog.Logger,
+	opts ...CacheOption,
+) (*Cache, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", cacheDSN(path))
+	var options cacheOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	synchronous := "NORMAL"
+	if options.relaxedDurability {
+		synchronous = "OFF"
+	}
+	db, err := sql.Open("sqlite", cacheDSN(path, synchronous))
 	if err != nil {
 		return nil, fmt.Errorf("open cache db: %w", err)
 	}
@@ -420,8 +446,7 @@ func OpenCache(path string, logger *slog.Logger) (*Cache, error) {
 	// serializes the cache's own reads behind any in-flight write — the
 	// cache is a process-local comparison scratch file, not a
 	// high-throughput read service, so that tradeoff is preferred over a
-	// second unbounded connection. It has no effect on dingo_db.go's
-	// separate *sql.DB against Dingo's own node database.
+	// second unbounded connection.
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -947,7 +972,7 @@ func (c *Cache) UpsertTxInfos(
 // uses for pool rows, so a partial account fetch (a crash or cancellation
 // mid-commit) can never leave a half-written epoch that GetAccountCoverage
 // would report as complete. requestedCount is the size of the address
-// universe fetchAccountRewardsForEpoch actually requested Koios reference
+// universe FetchAccountRewardsForEpoch actually requested Koios reference
 // data for; complete must be true only when every chunk of that fetch
 // succeeded — passing complete=false records the attempt (for
 // observability) without ever letting the epoch read as a valid reference
@@ -1134,8 +1159,10 @@ func (e *accountRowsReadError) Unwrap() error {
 // GetAccountReference reads the coverage record for (network, epoch) and,
 // only when that record is complete, the Koios account-reward rows it covers,
 // in one read transaction. Every comparison of an epoch's account scope must
-// use the same snapshot. A concurrent CommitAccountRewardsForEpoch can
-// replace both the coverage and the rows.
+// take its reference from one such read: separate reads can straddle
+// CommitAccountRewardsForEpoch or MarkAccountCoverageIncomplete, pairing a
+// complete coverage record with another fetch's rows, or letting one
+// comparison run while another sees incomplete coverage and forms no verdict.
 //
 // A missing coverage record returns sql.ErrNoRows unwrapped, as
 // GetAccountCoverage does; an incomplete one returns the record and nil rows.
@@ -1164,9 +1191,41 @@ func (c *Cache) GetAccountReference(
 	return coverage, rows, nil
 }
 
+// MarkAccountCoverageIncomplete downgrades an existing koios_account_coverage
+// row for (network, epoch) to complete = false, touching nothing else —
+// not koios_account_rewards, not koios_account_checked/
+// koios_account_fetch_staged_rows. Called when a --force-refresh attempt
+// (fetchAccountRewardsForEpoch's forceRefresh path) fails partway through:
+// because forceRefresh re-dispatches every chunk without pre-invalidating
+// existing checkpoint data (deleting it up front would risk losing valid
+// data before its replacement is confirmed fetched — see that function's
+// doc comment), a partial failure can leave koios_account_checked holding a
+// mix of freshly-refreshed chunks and untouched pre-refresh chunks: two
+// different Koios snapshots that were never actually valid together. The
+// stale complete = true row from the last successful (pre-refresh) commit
+// would otherwise still make compareEpochAccounts trust that mixed state —
+// its coverage.Complete gate is exactly what stops CompareAccountEpoch/
+// accountLifecycleMismatches from reading it once this flips to false, and
+// GetEpochsMissingAccountCoverage's `a.complete = 0` filter picks the epoch
+// back up for a normal (non-force-refresh) fetch attempt to resume and
+// eventually re-commit a fresh, fully consistent complete = true row —
+// no further explicit --force-refresh required. A no-op, not an error, if
+// no coverage row exists yet for this (network, epoch).
+func (c *Cache) MarkAccountCoverageIncomplete(
+	network string,
+	epoch uint64,
+) error {
+	_, err := c.db.Exec(
+		`UPDATE koios_account_coverage SET complete = 0 WHERE network = ? AND epoch = ?`,
+		network,
+		epoch,
+	)
+	return err
+}
+
 // SaveAccountFetchChunkProgress durably records one successfully-fetched
 // chunk's rows and per-address "checked" markers for (network, epoch),
-// atomically — the resumable checkpoint: fetchAccountRewardsForEpoch
+// atomically — the resumable checkpoint: FetchAccountRewardsForEpoch
 // calls this once per chunk as it completes, instead of only accumulating
 // rows in memory, so a killed/restarted process resumes from whichever
 // chunks already committed here rather than redoing the whole epoch.
@@ -1262,7 +1321,7 @@ func (c *Cache) SaveAccountFetchChunkProgress(
 }
 
 // GetDoneAccountChunkHashes returns the set of chunk hashes already
-// checkpointed for (network, epoch) — fetchAccountRewardsForEpoch skips
+// checkpointed for (network, epoch) — FetchAccountRewardsForEpoch skips
 // dispatching a chunk whose hash is present here on resume.
 func (c *Cache) GetDoneAccountChunkHashes(
 	network string,
@@ -1491,8 +1550,8 @@ func (c *Cache) GetZeroRewardSummary(
 // the zero-reward count/sample remain available for historical checks.
 //
 // Callers must invoke this only after all account fetches for the run have
-// joined (Fetch does so after its worker group, and Observer does so after its
-// sequential epoch check). An evicted incomplete epoch is correct to restart
+// joined (a FetchEpochWithPools caller does so after its worker group, and Observer
+// does so after its sequential epoch check). An evicted incomplete epoch is correct to restart
 // from scratch; retaining it indefinitely would let repeated failed backfills
 // defeat the bound.
 func (c *Cache) PruneAccountCoverage(
@@ -1574,27 +1633,6 @@ func (c *Cache) GetFetchedEpochRange(
 	return min, max, err
 }
 
-// GetAllFetchedEpochs returns all fetched epoch numbers for a network in order.
-func (c *Cache) GetAllFetchedEpochs(network string) ([]uint64, error) {
-	rows, err := c.db.Query(
-		"SELECT epoch FROM koios_epoch_info WHERE network = ? ORDER BY epoch ASC",
-		network,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var epochs []uint64
-	for rows.Next() {
-		var e uint64
-		if err := rows.Scan(&e); err != nil {
-			return nil, err
-		}
-		epochs = append(epochs, e)
-	}
-	return epochs, rows.Err()
-}
-
 // GetEpochsNeedingCheck returns epochs that have Koios reference data but
 // either have no check result yet, OR whose Koios data was refreshed
 // (fetched_at updated) after the last check, OR — when accountsEnabled is
@@ -1608,13 +1646,8 @@ func (c *Cache) GetAllFetchedEpochs(network string) ([]uint64, error) {
 //
 // The accountsEnabled parameter exists because koios_account_coverage
 // freshness is only ever a meaningful recheck trigger when the caller
-// actually runs the per-account comparison phase (ObserverConfig.AccountsEnabled) — passing false reproduces the exact
-// pre-account-parity query (pool/aggregate staleness only), so a caller that
-// never enables accounts sees no behavior change and never has an epoch queued
-// for recheck purely because its account coverage happens to be absent (which
-// is simply expected in that mode, not a discrepancy worth flagging). See
-// README.md's "Per-account exact parity" section
-// for the full epoch-selection design this is part of.
+// runs the per-account comparison phase. A caller that disables accounts
+// queues rechecks based on aggregate and pool freshness alone.
 func (c *Cache) GetEpochsNeedingCheck(
 	network string,
 	accountsEnabled bool,
@@ -1667,7 +1700,7 @@ func (c *Cache) GetEpochsNeedingCheck(
 // accountsEnabled branch: GetUncachedEpochs alone (keyed purely off
 // koios_epoch_info presence) can never re-select an epoch whose pool-level
 // data was fetched before AccountsEnabled existed or was turned on — it would
-// look "already fetched" forever and never get a per-account backfill. Fetch
+// look "already fetched" forever and never get a per-account backfill. The fetch
 // unions this into its epoch list only when cfg.AccountsEnabled, and skips
 // the redundant pool-history re-fetch for any epoch this returns that
 // GetUncachedEpochs did not also return (see fetchEpoch's caller in fetch.go).
@@ -1841,7 +1874,7 @@ func (c *Cache) EpochAwaitingPoolHistory(
 }
 
 // GetUncachedEpochs returns epoch numbers in [from, through] (inclusive) that
-// are NOT yet complete in the cache for the given network. This is used by Fetch
+// are NOT yet complete in the cache for the given network. This is used by the fetch
 // to fill holes left by prior failed or interrupted runs rather than naively
 // resuming from max(fetched) + 1.
 func (c *Cache) GetUncachedEpochs(
@@ -2156,27 +2189,6 @@ func (c *Cache) GetMismatches(
 			return nil, err
 		}
 		ret = append(ret, m)
-	}
-	return ret, rows.Err()
-}
-
-// GetStatusSummary returns all check epoch statuses for a network in epoch order.
-func (c *Cache) GetStatusSummary(network string) ([]CheckEpochStatus, error) {
-	rows, err := c.db.Query(
-		`SELECT network, epoch, last_checked_at, status, mismatch_count, dingo_pool_count, koios_pool_count, only_dingo_pools, only_koios_pools, aggregate_status, aggregate_mismatch_count, account_status, account_mismatch_count, significant_mismatch_count, aggregate_significant_mismatch_count, account_significant_mismatch_count FROM check_epoch_status WHERE network = ? ORDER BY epoch ASC`,
-		network,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ret []CheckEpochStatus
-	for rows.Next() {
-		var s CheckEpochStatus
-		if err := rows.Scan(&s.Network, &s.Epoch, &s.LastCheckedAt, &s.Status, &s.MismatchCount, &s.DingoPoolCount, &s.KoiosPoolCount, &s.OnlyDingoPools, &s.OnlyKoiosPools, &s.AggregateStatus, &s.AggregateMismatchCount, &s.AccountStatus, &s.AccountMismatchCount, &s.SignificantMismatchCount, &s.AggregateSignificantMismatchCount, &s.AccountSignificantMismatchCount); err != nil {
-			return nil, err
-		}
-		ret = append(ret, s)
 	}
 	return ret, rows.Err()
 }
@@ -2570,7 +2582,7 @@ func (c *Cache) PendingKoiosSourceChange(
 // to, without recording or discarding anything.
 //
 // It is for a run that writes verdicts derived from the cache but has no Koios
-// client of its own to name a source — Check. Pinning at the start makes its
+// client of its own to name a source — CheckEpoch. Pinning at the start makes its
 // writes fail if another process re-points the cache mid-run, rather than
 // letting it repopulate check evidence that RecordKoiosSource just discarded,
 // now stamped with a source the verdicts were never computed against.
@@ -2877,7 +2889,7 @@ func createCacheSchema(db *sql.DB) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_kac_net_epoch ON koios_account_coverage(network, epoch)`,
 
 		// Durable per-chunk checkpoint staging so a killed/restarted
-		// fetchAccountRewardsForEpoch resumes from already-committed chunks
+		// FetchAccountRewardsForEpoch resumes from already-committed chunks
 		// instead of redoing the whole epoch (see fetch_accounts.go). Purely
 		// additive alongside the koios_account_rewards/koios_account_coverage
 		// — CommitAccountRewardsForEpoch's contract and existing tests are

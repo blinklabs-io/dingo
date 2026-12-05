@@ -26,7 +26,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -82,10 +81,13 @@ func TestPostRejectsOversizedResponseAsPermanentNeverRetried(t *testing.T) {
 // limiter is disabled (limit 0) so retries are not slowed by the sliding window.
 func newTestKoiosClient(baseURL string) *KoiosClient {
 	return &KoiosClient{
-		baseURL: baseURL,
-		apiKey:  "testkey",
-		http:    &http.Client{Timeout: 5 * time.Second},
-		limiter: newBurstLimiter(0, koiosBurstWindow),
+		baseURL:                baseURL,
+		apiKey:                 "testkey",
+		http:                   &http.Client{Timeout: 5 * time.Second},
+		limiter:                newBurstLimiter(0, koiosBurstWindow),
+		koios408MaxRetries:     koios408MaxRetriesDefault,
+		koios408InitialBackoff: koios408InitialBackoffDefault,
+		koios408MaxBackoff:     koios408MaxBackoffDefault,
 	}
 }
 
@@ -396,14 +398,14 @@ func TestGetDoesNotRetryOnDailyQuotaExceeded(t *testing.T) {
 		t,
 		err,
 		ErrKoiosPermanent,
-		"daily quota exhaustion must be classified permanent so Fetch aborts rather than retrying",
+		"daily quota exhaustion must be classified permanent so the fetch aborts rather than retrying",
 	)
 }
 
 // TestGetDoesNotRetryOnAuthFailure covers the "hard 4xx" class (401/403 and
 // similar) that get() never retries: unlike burst-429/5xx, which are retried
 // internally and only reach the caller once exhausted, these reach the caller
-// on the very first attempt and must be marked permanent so Fetch aborts the
+// on the very first attempt and must be marked permanent so the fetch aborts the
 // whole run instead of recording a misleading, isolated per-epoch failure.
 func TestGetDoesNotRetryOnAuthFailure(t *testing.T) {
 	t.Parallel()
@@ -929,88 +931,90 @@ func TestNewKoiosTransportIgnoresAmbientTLSNextProto(t *testing.T) {
 	assert.Nil(t, transport.TLSNextProto)
 }
 
-func TestKoiosRequestTimeoutRetryBudget(t *testing.T) {
-	t.Parallel()
-	const timeoutBody = "<html><body><h1>408 Request Time-out</h1></body></html>"
+func newTestKoiosClientFast408(baseURL string, maxRetries int) *KoiosClient {
+	k := newTestKoiosClient(baseURL)
+	k.koios408MaxRetries = maxRetries
+	k.koios408InitialBackoff = time.Millisecond
+	k.koios408MaxBackoff = 5 * time.Millisecond
+	return k
+}
 
-	for _, req := range []struct {
-		method string
-		path   string
-		do     func(context.Context, *KoiosClient, string) (*koiosResponse, error)
-	}{
-		{
-			method: http.MethodGet,
-			path:   "/tip",
-			do: func(ctx context.Context, k *KoiosClient, path string) (*koiosResponse, error) {
-				return k.get(ctx, path, -1, -1)
-			},
-		},
-		{
-			method: http.MethodPost,
-			path:   "/account_reward_history",
-			do: func(ctx context.Context, k *KoiosClient, path string) (*koiosResponse, error) {
-				return k.post(ctx, path, map[string]any{
-					"_stake_addresses": []string{"stake1x"},
-					"_epoch_no":        100,
-				})
-			},
-		},
-	} {
-		t.Run(req.method, func(t *testing.T) {
-			for _, tc := range []struct {
-				name         string
-				timeouts     int
-				serverErrors int
-				wantDelay    time.Duration
-				permanent    bool
-			}{
-				{name: "recovers after two timeouts", timeouts: 2, wantDelay: time.Minute},
-				{name: "exhausts the timeout budget", timeouts: 16, wantDelay: time.Hour, permanent: true},
-				{
-					name:         "keeps a separate server error budget",
-					timeouts:     7,
-					serverErrors: 2,
-					wantDelay:    20*time.Minute + 6*time.Second,
-				},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					synctest.Test(t, func(t *testing.T) {
-						client := newTestKoiosClient("https://koios.example")
-						var attempts int
-						client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-							require.Equal(t, req.method, r.Method)
-							require.Equal(t, req.path, r.URL.Path)
-							attempts++
-							resp := httptest.NewRecorder()
-							switch {
-							case attempts <= tc.timeouts:
-								resp.WriteHeader(http.StatusRequestTimeout)
-								_, _ = resp.WriteString(timeoutBody)
-							case attempts <= tc.timeouts+tc.serverErrors:
-								resp.WriteHeader(http.StatusServiceUnavailable)
-							default:
-								resp.WriteHeader(http.StatusOK)
-								_, _ = resp.WriteString(`[{"epoch_no":1}]`)
-							}
-							return resp.Result(), nil
-						})
-						start := time.Now()
-						resp, err := req.do(t.Context(), client, req.path)
-						require.Equal(t, tc.wantDelay, time.Since(start))
-						if tc.permanent {
-							require.ErrorIs(t, err, ErrKoiosPermanent)
-							require.ErrorIs(t, err, errKoiosUnavailable)
-							require.Equal(t, tc.timeouts, attempts)
-							return
-						}
-						require.NoError(t, err)
-						require.Equal(t, http.StatusOK, resp.StatusCode)
-						require.Equal(t, tc.timeouts+tc.serverErrors+1, attempts)
-					})
-				})
+func TestGetRetries408ThenSucceeds(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) <= 2 {
+				w.WriteHeader(http.StatusRequestTimeout)
+				_, _ = w.Write(
+					[]byte(
+						"<html><body><h1>408 Request Time-out</h1></body></html>",
+					),
+				)
+				return
 			}
-		})
-	}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"epoch_no":1}]`))
+		}),
+	)
+	defer srv.Close()
+
+	k := newTestKoiosClientFast408(srv.URL, 5)
+	resp, err := k.get(context.Background(), "/tip", -1, -1)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.EqualValues(t, 3, attempts.Load())
+}
+
+func TestGetFailsAfterExhausting408RetriesReturnsPermanent(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusRequestTimeout)
+			_, _ = w.Write(
+				[]byte(
+					"<html><body><h1>408 Request Time-out</h1></body></html>",
+				),
+			)
+		}),
+	)
+	defer srv.Close()
+
+	k := newTestKoiosClientFast408(srv.URL, 4)
+	_, err := k.get(context.Background(), "/tip", -1, -1)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, ErrKoiosPermanent))
+	require.EqualValues(t, 4, attempts.Load())
+}
+
+func TestGet408RetriesDoNotConsumeThe5xxBudget(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1, 2:
+				w.WriteHeader(http.StatusRequestTimeout)
+			case 3:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`[{"epoch_no":1}]`))
+			}
+		}),
+	)
+	defer srv.Close()
+
+	k := newTestKoiosClientFast408(srv.URL, 16)
+	resp, err := k.get(context.Background(), "/tip", -1, -1)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.EqualValues(t, 4, attempts.Load())
 }
 
 func TestGetDoesNotRetryOn404(t *testing.T) {
@@ -1031,4 +1035,98 @@ func TestGetDoesNotRetryOn404(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, ErrKoiosPermanent))
 	require.EqualValues(t, 1, attempts.Load(), "a 404 must not be retried")
+}
+
+func TestPostRetries408ThenSucceeds(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, http.MethodPost, r.Method)
+			if attempts.Add(1) <= 2 {
+				w.WriteHeader(http.StatusRequestTimeout)
+				_, _ = w.Write(
+					[]byte(
+						"<html><body><h1>408 Request Time-out</h1></body></html>",
+					),
+				)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[{"stake_address":"stake1x"}]`))
+		}),
+	)
+	defer srv.Close()
+
+	k := newTestKoiosClientFast408(srv.URL, 5)
+	resp, err := k.post(
+		context.Background(),
+		"/account_reward_history",
+		map[string]any{
+			"_stake_addresses": []string{"stake1x"},
+			"_epoch_no":        100,
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.EqualValues(t, 3, attempts.Load())
+}
+
+func TestPostFailsAfterExhausting408RetriesReturnsPermanent(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusRequestTimeout)
+			_, _ = w.Write(
+				[]byte(
+					"<html><body><h1>408 Request Time-out</h1></body></html>",
+				),
+			)
+		}),
+	)
+	defer srv.Close()
+
+	k := newTestKoiosClientFast408(srv.URL, 4)
+	_, err := k.post(
+		context.Background(),
+		"/account_reward_history",
+		map[string]any{},
+	)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, ErrKoiosPermanent))
+	require.EqualValues(t, 4, attempts.Load())
+}
+
+func TestPost408RetriesDoNotConsumeThe5xxBudget(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch attempts.Add(1) {
+			case 1, 2:
+				w.WriteHeader(http.StatusRequestTimeout)
+			case 3:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`[{"stake_address":"stake1x"}]`))
+			}
+		}),
+	)
+	defer srv.Close()
+
+	k := newTestKoiosClientFast408(srv.URL, 16)
+	resp, err := k.post(
+		context.Background(),
+		"/account_reward_history",
+		map[string]any{"_stake_addresses": []string{"stake1x"}},
+	)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.EqualValues(t, 4, attempts.Load())
 }

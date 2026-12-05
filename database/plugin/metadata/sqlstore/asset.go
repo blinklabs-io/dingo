@@ -352,13 +352,14 @@ func (s *Store) GetAssetMintBurnInfo(
 		return nil, 0, err
 	}
 	q := s.operationalQueries(db)
+	name := nonNilName(assetName)
 	row, err := q.GetAssetMintBurnInfo(
 		ctx,
 		sqlitequery.GetAssetMintBurnInfoParams{
 			PolicyID:   policyID[:],
-			Name:       assetName,
+			Name:       name,
 			PolicyID_2: policyID[:],
-			Name_2:     assetName,
+			Name_2:     name,
 		},
 	)
 	if err != nil {

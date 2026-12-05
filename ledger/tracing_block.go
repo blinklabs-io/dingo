@@ -66,17 +66,18 @@ func (ls *LedgerState) tracePublishedView(
 	span.SetAttributes(tipObservationAttrs("ledger.old_tip", oldTip)...)
 	span.SetAttributes(tipObservationAttrs("ledger.new_tip", ls.currentTip)...)
 	span.SetAttributes(ls.diagnosticAttrsLocked(committed)...)
+	rollbackGeneration := ls.chainRollbackGeneration.Load()
 	span.SetAttributes(
 		tracing.Unsigned("ledger.previous_generation", previousGeneration),
 		tracing.Unsigned("ledger.snapshot_generation", ls.snapshotGeneration),
 		tracing.Unsigned("ledger.context_generation", contextGeneration),
 		tracing.Unsigned(
 			"ledger.rollback_generation",
-			ls.blockfetchRollbackGeneration.Load(),
+			rollbackGeneration,
 		),
 		tracing.Unsigned(
 			"ledger.chain_generation",
-			ls.chainRollbackGeneration.Load(),
+			rollbackGeneration,
 		),
 		attribute.Bool(
 			"ledger.tip_changed",
@@ -153,7 +154,7 @@ func (ls *LedgerState) beginForkObservation(
 			tracing.Unsigned("fork.header_generation", candidate.generation),
 			tracing.Unsigned(
 				"ledger.rollback_generation",
-				ls.blockfetchRollbackGeneration.Load(),
+				ls.chainRollbackGeneration.Load(),
 			),
 			attribute.Int("fork.blocks", len(candidate.blocks)),
 		))
@@ -169,16 +170,17 @@ func (ls *LedgerState) traceForkInstalled(
 ) {
 	at := time.Now()
 	newTip := ls.chain.Tip()
+	rollbackGeneration := ls.chainRollbackGeneration.Load()
 	attrs := tipObservationAttrs("fork.new_tip", newTip)
 	attrs = append(
 		attrs,
 		tracing.Unsigned(
 			"ledger.rollback_generation",
-			ls.blockfetchRollbackGeneration.Load(),
+			rollbackGeneration,
 		),
 		tracing.Unsigned(
 			"ledger.chain_generation",
-			ls.chainRollbackGeneration.Load(),
+			rollbackGeneration,
 		),
 	)
 	observation.AddEvent(

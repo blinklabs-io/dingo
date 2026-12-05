@@ -2030,6 +2030,10 @@ func utxoOrderingClauses(
 	predicate := liveJoined
 	args := []any{}
 	slotExpr, blockIndexExpr := utxoOrderingSlotExpr, utxoOrderingBlockIndexExpr
+	stored := utxoOrderingStored(query)
+	if stored {
+		slotExpr, blockIndexExpr = utxoStoredSlotExpr, utxoStoredBlockIndexExpr
+	}
 	if len(query.IndexedExactAddress) > 0 {
 		if query.MatchAllAddresses || len(query.AddressPatterns) != 0 {
 			return "", "", nil, errors.New(
@@ -2089,25 +2093,12 @@ func utxoOrderingClauses(
 		args = append(args, assetArgs...)
 	}
 	if len(query.AnyAsset) > 0 {
-		identities := make([]string, 0, len(query.AnyAsset))
-		for _, asset := range query.AnyAsset {
-			if len(asset.PolicyID) == 0 {
-				return "", "", nil, models.ErrEmptyAssetPolicyID
-			}
-			if asset.Name == nil {
-				identities = append(identities, "i.policy_id = ?")
-				args = append(args, asset.PolicyID)
-				continue
-			}
-			identities = append(identities, "(i.policy_id = ? AND i.name = ?)")
-			args = append(args, asset.PolicyID, asset.Name)
-		}
-		predicate += utxoHoldsAssetPredicate(
-			"("+strings.Join(identities, " OR ")+")",
-			query.MatchAllAddresses,
+		predicate, args = appendUtxoAnyAssetPredicate(
+			predicate, args, query.AnyAsset, query.MatchAllAddresses,
 		)
 	}
-	if utxoOrderingRanged(query) && len(query.IndexedExactAddress) == 0 {
+	if utxoOrderingRanged(query) && len(query.IndexedExactAddress) == 0 &&
+		!stored {
 		from += utxoProducerJoin
 	}
 	if from := query.CreatedFrom; from != nil {
@@ -2124,6 +2115,47 @@ func utxoOrderingClauses(
 	}
 	return from, predicate, args, nil
 }
+
+// appendUtxoAnyAssetPredicate restricts utxo to outputs holding an asset
+// that one of patterns admits. A pattern with neither a policy nor a name
+// admits every asset, so the holdings alone decide.
+func appendUtxoAnyAssetPredicate(
+	predicate string,
+	args []any,
+	patterns []models.UtxoAssetPattern,
+	matchAll bool,
+) (string, []any) {
+	identities := make([]string, 0, len(patterns))
+	identityArgs := make([]any, 0, 2*len(patterns))
+	for _, asset := range patterns {
+		var conds []string
+		if len(asset.PolicyID) > 0 {
+			conds = append(conds, "i.policy_id = ?")
+			identityArgs = append(identityArgs, asset.PolicyID)
+		}
+		if asset.Name != nil {
+			// A name without a policy is served by idx_asset_identity_name.
+			conds = append(conds, "i.name = ?")
+			identityArgs = append(identityArgs, asset.Name)
+		}
+		if len(conds) == 0 {
+			return predicate + utxoHoldsAnyAssetPredicate, args
+		}
+		identities = append(identities, "("+strings.Join(conds, " AND ")+")")
+	}
+	predicate += utxoHoldsAssetPredicate(
+		"("+strings.Join(identities, " OR ")+")", matchAll,
+	)
+	return predicate, append(args, identityArgs...)
+}
+
+// utxoHoldsAnyAssetPredicate restricts utxo to outputs holding any native
+// asset. It stays a per-row probe even with nothing else narrowing the live
+// set: holders are a large share of it, so a page that reads the creation
+// order (utxoOrderingStored) meets its limit after a few probes, while driving
+// from the holdings reads every one of them before the first row.
+const utxoHoldsAnyAssetPredicate = " AND EXISTS (SELECT 1 FROM asset_holding h " +
+	"WHERE h.utxo_id = utxo.id)"
 
 // utxoHoldsAssetPredicate restricts utxo to outputs holding an asset_identity
 // row that identityFilter, a condition on alias i, admits.
@@ -2142,6 +2174,26 @@ func utxoHoldsAssetPredicate(identityFilter string, matchAll bool) string {
 	return " AND EXISTS (SELECT 1 FROM asset_holding h " +
 		"JOIN asset_identity i ON i.id = h.asset_id " +
 		"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
+}
+
+// utxoOrderingStored reports whether a page without an exact address orders
+// by the creation position stored on utxo (utxoStoredSlotExpr) rather than
+// recomputing it from the producer. The two are equal, so the order and the
+// cursor are the same; the stored one is read in order from
+// idx_utxo_created_position, so a page stops at its limit. That suits only a
+// page with nothing selective, every live output or every one holding any
+// native asset: a selective filter is cheaper driven from its own index and
+// sorted, while walking the creation order would visit every live output
+// before a rare match.
+func utxoOrderingStored(query *models.UtxoWithOrderingQuery) bool {
+	if len(query.IndexedExactAddress) > 0 || !query.MatchAllAddresses ||
+		query.FilterByAsset {
+		return false
+	}
+	return len(query.AnyAsset) == 0 ||
+		slices.ContainsFunc(query.AnyAsset, func(p models.UtxoAssetPattern) bool {
+			return len(p.PolicyID) == 0 && p.Name == nil
+		})
 }
 
 // utxoOrderingRanged reports whether the query bounds the producing
@@ -2165,6 +2217,10 @@ const (
 	// (utxoAddressOrderSet), which equals the expressions above.
 	utxoAddressSlotExpr       = `utxo_address.slot`
 	utxoAddressBlockIndexExpr = `utxo_address.block_index`
+	// The stored creation position equals the expressions above (see
+	// utxoOrderingStored).
+	utxoStoredSlotExpr       = `utxo.created_slot`
+	utxoStoredBlockIndexExpr = `utxo.created_block_index`
 )
 
 // utxoOrderingCrossJoin reports whether the statement fixes the loop order of
@@ -2210,15 +2266,21 @@ func utxoOrderingStatement(
 		blockIndexExpr = utxoAddressBlockIndexExpr
 		outputIdxExpr = "utxo_address.output_idx"
 		txIDExpr = "utxo_address.tx_id"
+	} else if utxoOrderingStored(query) {
+		slotExpr = utxoStoredSlotExpr
+		blockIndexExpr = utxoStoredBlockIndexExpr
 	} else if !utxoOrderingRanged(query) {
 		from += utxoProducerJoin
 	}
 	if query.After != nil {
-		comparison := ">"
+		comparison, bound := ">", ">="
 		if query.Descending {
-			comparison = "<"
+			comparison, bound = "<", "<="
 		}
+		// The leading slot bound repeats the first term of the keyset
+		// comparison as a plain range, which an ordered index can seek.
 		predicate += `
+ AND ` + slotExpr + ` ` + bound + ` ?
  AND (
      ` + slotExpr + ` ` + comparison + ` ?
      OR (` + slotExpr + ` = ? AND ` + blockIndexExpr + ` ` + comparison + ` ?)
@@ -2229,6 +2291,7 @@ func utxoOrderingStatement(
  )`
 		args = append(
 			args,
+			query.After.Slot,
 			query.After.Slot,
 			query.After.Slot,
 			query.After.BlockIndex,

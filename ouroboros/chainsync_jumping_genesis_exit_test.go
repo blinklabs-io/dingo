@@ -195,6 +195,7 @@ func TestChainsyncJumpingRefreshLeavesDisengagedUnidentifiedPeer(t *testing.T) {
 		h.promote(other)
 		other.requireJump(t, "unidentified jumper")
 		h.requireAgreement(other.connId, dynamo.connId, csjPoint(10))
+		h.awaitJumps()
 		// From now on the peer answers every jump with IntersectNotFound.
 		other.tipBlock.Store(0)
 		h.fragment.Store(20)

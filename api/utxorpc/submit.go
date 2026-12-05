@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger"
@@ -923,7 +925,8 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 				"length", len(b),
 			)
 			sawUnevaluable = true
-		} else if !bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
+		} else if !addressHasPaymentPart(addr) ||
+			!bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
@@ -934,7 +937,8 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 				"length", len(b),
 			)
 			sawUnevaluable = true
-		} else if !bytes.Equal(addr.StakeKeyHash().Bytes(), b) {
+		} else if !addressHasDelegationPart(addr) ||
+			!bytes.Equal(addr.StakeKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
@@ -942,6 +946,21 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 		return predUnevaluable
 	}
 	return predMatch
+}
+
+// addressHasPaymentPart reports whether a payment-part pattern can match addr.
+// CIP-19 gives a Byron address no payment part, but gOuroboros reports its
+// root as the payment key hash, so the root must not be compared.
+func addressHasPaymentPart(addr lcommon.Address) bool {
+	return addr.Type() != lcommon.AddressTypeByron
+}
+
+// addressHasDelegationPart reports whether a delegation-part pattern can match
+// addr. An address with no stake credential (Byron, enterprise, pointer)
+// reports zeros as its stake key hash, which must not be compared.
+func addressHasDelegationPart(addr lcommon.Address) bool {
+	_, ok := addr.StakeCredential()
+	return ok
 }
 
 // txOutputHasAssetPattern reports whether the output holds an asset matching
@@ -981,10 +1000,14 @@ func assetPatternFieldMatches(want, got []byte) bool {
 
 // txInputSource resolves the output each transaction input spends, whatever
 // its spent state. It looks in the transactions of the blocks added to it,
-// then the mempool, then the ledger: a parent produced earlier in the same
-// block, or one only the mempool holds, is not in the ledger yet, an input of
-// a replayed transaction is usually spent already, and a parent in a
-// rolled-back block is no longer in the ledger.
+// then the mempool, then the ledger, then the query database: a parent
+// produced earlier in the same block, or one only the mempool holds, is not
+// in the ledger yet, an input of a replayed transaction is usually spent
+// already, and a parent in a rolled-back block is no longer in the ledger. A
+// ledger bootstrapped from a Mithril snapshot has no record of a transaction
+// from before the snapshot, so it cannot rebuild a spent output that
+// transaction produced; the IndexerDB replays history from genesis and keeps
+// spent output rows.
 type txInputSource struct {
 	u   *Utxorpc
 	ctx context.Context
@@ -1027,18 +1050,23 @@ func (s *txInputSource) lookup(
 		}
 	}
 	out, err := s.u.ledgerOutput(s.ctx, ref)
-	if err != nil {
-		// An unresolvable input makes its pattern unevaluable, which the
-		// predicate result already reflects. Replaying history can hit this
-		// for every transaction, so it is not worth more than a debug line.
-		s.u.config.Logger.Debug(
-			"transaction input not resolvable for predicate",
-			"input", fmt.Sprintf("%s#%d", ref.id.String(), ref.index),
-			"error", err,
-		)
-		return nil, err
+	if err == nil {
+		return out, nil
 	}
-	return out, nil
+	out, queryErr := s.u.queryDBOutput(s.ctx, ref)
+	if queryErr == nil {
+		return out, nil
+	}
+	// An unresolvable input makes its pattern unevaluable, which the
+	// predicate result already reflects. Replaying history can hit this for
+	// every transaction, so it is not worth more than a debug line.
+	s.u.config.Logger.Debug(
+		"transaction input not resolvable for predicate",
+		"input", fmt.Sprintf("%s#%d", ref.id.String(), ref.index),
+		"error", err,
+		"query_database_error", queryErr,
+	)
+	return nil, err
 }
 
 func (s *txInputSource) blockOutput(
@@ -1083,6 +1111,28 @@ func (u *Utxorpc) ledgerOutput(
 	)
 	if err != nil {
 		return nil, err
+	}
+	return decodeInputRecord(rec)
+}
+
+func (u *Utxorpc) queryDBOutput(
+	ctx context.Context,
+	ref spentOutputRef,
+) (gledger.TransactionOutput, error) {
+	db := u.queryDB()
+	if db == nil {
+		return nil, errors.New("query database not available")
+	}
+	rec, err := db.UtxoByRefIncludingSpent(ctx, ref.id.Bytes(), ref.index)
+	if err != nil {
+		return nil, err
+	}
+	return decodeInputRecord(rec)
+}
+
+func decodeInputRecord(rec *models.Utxo) (gledger.TransactionOutput, error) {
+	if rec == nil {
+		return nil, database.ErrUtxoNotFound
 	}
 	out, err := rec.Decode()
 	if err != nil {

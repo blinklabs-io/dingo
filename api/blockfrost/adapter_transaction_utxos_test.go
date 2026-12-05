@@ -158,9 +158,10 @@ func TestNodeAdapterTransactionUTXOsConsumedByTx(t *testing.T) {
 	require.Nil(t, got.Outputs[1].ConsumedByTx)
 }
 
-// A phase-2 invalid transaction's collateral return reports no consumer even
-// when a later transaction spent it.
-func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
+// A phase-2 invalid transaction's collateral return is the one output it
+// creates: it is listed as a regular output with the transaction that spent
+// it, as live Blockfrost lists Preview 842a18e8...85cc output 1.
+func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTx(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -193,8 +194,10 @@ func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
 	got, err := adapter.TransactionUTXOs(context.Background(), stored.Hash)
 	require.NoError(t, err)
 	require.Len(t, got.Outputs, 1)
-	require.True(t, got.Outputs[0].Collateral)
-	require.Nil(t, got.Outputs[0].ConsumedByTx)
+	require.False(t, got.Outputs[0].Collateral)
+	require.Equal(t, uint32(1), got.Outputs[0].OutputIndex)
+	require.NotNil(t, got.Outputs[0].ConsumedByTx)
+	require.Equal(t, hex.EncodeToString(spender), *got.Outputs[0].ConsumedByTx)
 }
 
 // Preview transaction 5d438cce...a71b: Blockfrost lists its reference

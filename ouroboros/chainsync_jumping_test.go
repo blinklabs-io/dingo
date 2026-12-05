@@ -505,6 +505,10 @@ func (h *csjHarness) startDynamoAndJumpers(
 		require.True(t, observer, "a jumper holds no ingress slot")
 		jumpers = append(jumpers, jumper)
 	}
+	// The agreement callback runs before a jump clears its jumper's jumping
+	// flag, and a round skips a jumper that is still jumping, so a test that
+	// delivers next must not start until the first jumps have finished.
+	h.awaitJumps()
 	return dynamo, jumpers
 }
 

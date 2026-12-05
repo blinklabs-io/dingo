@@ -1806,7 +1806,7 @@ func evaluateTxConway(
 			continue
 		}
 		// Lookup script from redeemer purpose
-		tmpScript := scriptInputs.scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scriptInputs.scripts, purpose.ScriptHash())
 		if tmpScript == nil {
 			failures.add(
 				redeemer.Tag,

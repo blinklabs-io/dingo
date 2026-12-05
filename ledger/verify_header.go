@@ -993,6 +993,9 @@ func (ls *LedgerState) headerVerificationEpoch(
 		// compute the next epoch(s) so verification can proceed.
 		epoch, err = ls.ensureEpochForSlot(ctx, blockSlot)
 		if err != nil {
+			if IsHeaderVerificationContextTransient(err) {
+				return models.Epoch{}, err
+			}
 			if errors.Is(err, errEpochCacheForecastBoundary) {
 				return models.Epoch{}, fmt.Errorf(
 					"%w: block header verification deferred at hard-fork "+
@@ -3752,8 +3755,17 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 	ctx context.Context,
 	targetSlot uint64,
 ) error {
-	// Read last epoch from the lock-free consensus snapshot
+	// A rollback may drain the block pipeline while holding rollbackMutex.
+	// Defer this forecast if the boundary is busy instead of waiting for it.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextUnavailable
+	}
+	ls.RLock()
 	snapshot := ls.loadConsensusSnapshot()
+	rollbackSeq := ls.lastLocalRollbackSeq
+	withdrawal := ls.chain.WithdrawalGeneration()
+	ls.RUnlock()
+	ls.rollbackMutex.Unlock()
 	if snapshot == nil {
 		return errors.New("epoch cache snapshot not yet published")
 	}
@@ -3785,16 +3797,34 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 	newStartSlot := targetEpoch.StartSlot
 
 	// Compute epoch nonce (requires DB access, done outside lock)
-	nonce, evolvingNonce, candidateNonce, labNonce, err := ls.computeEpochNonceForSlot(
+	nonce, evolvingNonce, candidateNonce, labNonce, nonceErr := ls.computeEpochNonceForSlot(
 		ctx,
 		newStartSlot,
 		lastEpoch,
 	)
-	if err != nil {
+	// The rollback boundary covers both raw-chain and ledger rewinds,
+	// including the gap between their commits. Recheck both generations
+	// while holding that boundary through publication: a same-epoch rollback
+	// can change nonce inputs while leaving every cache-tail field unchanged.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextChanged
+	}
+	ls.Lock()
+	unlock := func() {
+		ls.Unlock()
+		ls.rollbackMutex.Unlock()
+	}
+	if ls.lastLocalRollbackSeq != rollbackSeq ||
+		ls.chain.WithdrawalGeneration() != withdrawal {
+		unlock()
+		return errHeaderVerificationContextChanged
+	}
+	if nonceErr != nil {
+		unlock()
 		return fmt.Errorf(
 			"compute epoch nonce for epoch %d: %w",
 			targetEpoch.EpochId,
-			err,
+			nonceErr,
 		)
 	}
 
@@ -3810,27 +3840,23 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		LastEpochBlockNonce: labNonce,
 	}
 
-	// Update cache under write lock, checking for concurrent advance
-	// or rollback that may have changed the cache since we read it.
-	ls.Lock()
 	if len(ls.epochCache) == 0 {
-		ls.Unlock()
+		unlock()
 		return nil
 	}
 	lastCached := ls.epochCache[len(ls.epochCache)-1]
 	if lastCached.EpochId >= newEpoch.EpochId {
 		// Another goroutine or ledger processing already advanced
-		ls.Unlock()
+		unlock()
 		return nil
 	}
 	// Verify the base epoch we used for computation is still the cache
-	// tail. A concurrent rollback could have pruned the cache, making
-	// our computed newEpoch stale (e.g. after a hard fork or rollback).
+	// tail. An epoch rollover could have replaced it during computation.
 	if lastCached.EpochId != lastEpoch.EpochId ||
 		lastCached.StartSlot != lastEpoch.StartSlot ||
 		lastCached.LengthInSlots != lastEpoch.LengthInSlots ||
 		!bytes.Equal(lastCached.Nonce, lastEpoch.Nonce) {
-		ls.Unlock()
+		unlock()
 		return nil
 	}
 	// TransitionInfo can become known without changing the cache tail while
@@ -3843,14 +3869,14 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		ls.currentEra.Id,
 		ls.transitionInfo,
 	); err != nil {
-		ls.Unlock()
+		unlock()
 		return err
 	}
 	newCache := make([]models.Epoch, len(ls.epochCache), len(ls.epochCache)+1)
 	copy(newCache, ls.epochCache)
 	ls.epochCache = append(newCache, newEpoch)
 	ls.publishSnapshotsLocked()
-	ls.Unlock()
+	unlock()
 
 	ls.config.Logger.Debug(
 		"eagerly advanced epoch cache for header verification",

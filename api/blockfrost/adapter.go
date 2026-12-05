@@ -895,6 +895,18 @@ func (a *NodeAdapter) EpochProtocolParams(
 			ErrEpochNotFound,
 		)
 	}
+	if a.ledgerState != nil {
+		pparams, err = a.ledgerState.EpochPParamsForReporting(
+			context.Background(), db, txn, epoch, pparams,
+		)
+		if err != nil {
+			return ProtocolParamsInfo{}, fmt.Errorf(
+				"get protocol parameters for epoch %d: %w",
+				epoch,
+				err,
+			)
+		}
+	}
 	info, err := protocolParamsInfoFromNative(
 		pparams,
 		epoch,
@@ -5184,12 +5196,8 @@ func (a *NodeAdapter) TransactionUTXOs(
 				decodedOutput,
 			)
 		}
-		// Blockfrost reports no consumer for a collateral output, even one a
-		// later transaction spent.
-		var consumedByTx *string
-		if !isCollateralReturn {
-			consumedByTx = optionalHexString(output.SpentAtTxHash)
-		}
+		// A phase-2 invalid transaction's collateral return is the one UTxO
+		// it creates, so it is listed as a regular output with its spender.
 		outputs = append(outputs, TransactionOutputInfo{
 			Address:             address,
 			Amount:              addressAmountsFromUtxo(output),
@@ -5197,8 +5205,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 			DataHash:            optionalHexString(output.DatumHash),
 			InlineDatum:         inlineDatum,
 			ReferenceScriptHash: referenceScriptHash,
-			ConsumedByTx:        consumedByTx,
-			Collateral:          isCollateralReturn,
+			ConsumedByTx:        optionalHexString(output.SpentAtTxHash),
 		})
 	}
 	// db-sync records a collateral return of a valid transaction too, and
@@ -5845,12 +5852,15 @@ func (a *NodeAdapter) TransactionRedeemers(
 		return nil, err
 	}
 
+	// db-sync inserts a transaction's redeemers in witness map order (tag,
+	// then index) and Blockfrost sorts them by index alone, so ties on index
+	// fall back to tag.
 	redeemers := slices.Clone(tx.Redeemers)
 	slices.SortFunc(redeemers, func(a, b models.Redeemer) int {
-		if c := cmp.Compare(a.Tag, b.Tag); c != 0 {
+		if c := cmp.Compare(a.Index, b.Index); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Index, b.Index)
+		return cmp.Compare(a.Tag, b.Tag)
 	})
 	if len(redeemers) == 0 {
 		return []TransactionRedeemerInfo{}, nil
