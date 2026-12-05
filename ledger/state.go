@@ -2787,6 +2787,14 @@ func (ls *LedgerState) HeaderVerificationSettledChan() <-chan struct{} {
 	return ls.txValidationSettledChan()
 }
 
+// TxValidationSettledChan returns a channel closed by the next snapshot
+// publication or finished validation transition, the events that can make a
+// superseded mempool revalidation current again. Callers obtain it before the
+// attempt, so a publication during the attempt still wakes them.
+func (ls *LedgerState) TxValidationSettledChan() <-chan struct{} {
+	return ls.txValidationSettledChan()
+}
+
 // notifyTxValidationSettled wakes every txValidationSettledChan waiter. It
 // must run after the state change it reports is visible.
 func (ls *LedgerState) notifyTxValidationSettled() {
