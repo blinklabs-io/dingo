@@ -58,10 +58,14 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   action.
 - Optional `expected_outcomes`: complete per-measured-node partitions of the
   distinct workload IDs into confirmed, rejected and outstanding, with
-  confirmed-valid no greater than confirmed. Omission requires every ID to be
-  confirmed valid at every measured node. A rejection workload declares
-  per-node results explicitly; a relay that never receives the invalid
-  transaction remains outstanding rather than acquiring an invented refusal.
+  confirmed-valid no greater than confirmed. Omission normally requires every
+  configured workload ID to be confirmed valid at every measured node. A
+  block-target IO profile instead selects `actual-generator-offers`: the
+  sorted, unique IDs announced before the owned generator is interrupted form
+  the runtime cohort, and its classified counts are retained in
+  `actual_partition`. A rejection workload declares per-node results explicitly;
+  a relay that never receives the invalid transaction remains outstanding
+  rather than acquiring an invented refusal.
 - Optional `dingo_native_observation`: omission or true enables complete Dingo
   native tracing. False disables the existing Dingo tracing/export switches and
   its native-capture requirement for matched observation-cost trials. Independent
@@ -465,12 +469,14 @@ The budget remainders must reconcile exactly. That source does not identify
 collateral inputs or refill events, so it does not certify those populations;
 they require separate signed-transaction evidence.
 
-Every eligible node has `expected_outcomes`: exact `confirmed`,
-`confirmed_valid`, `rejected` and `outstanding` distinct transaction counts.
-All nodes reconcile the global offered cohort. A relay's confirmation does not
-invent direct offers or pulls. Confirmation requires canonical body membership,
-ledger application and the declared descendant depth. Losing inclusions remain
-recorded, and a collateral-only inclusion does not count as a valid confirmation.
+Every eligible node has an outcome contract. Ordinary workloads declare exact
+`confirmed`, `confirmed_valid`, `rejected` and `outstanding` distinct transaction
+counts. Block-target IO workloads declare the `actual-generator-offers` runtime
+population and record the classified counts in `actual_partition`. All nodes
+reconcile the global offered cohort. A relay's confirmation does not invent
+direct offers or pulls. Confirmation requires canonical body membership, ledger
+application and the declared descendant depth. Losing inclusions remain recorded,
+and a collateral-only inclusion does not count as a valid confirmation.
 
 An optional `body_archive` lists checksummed full CBOR blocks retained by the
 corpus, with explicit path, SHA256, full header hash and block type. If a measured
