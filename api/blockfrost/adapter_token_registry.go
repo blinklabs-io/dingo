@@ -35,38 +35,36 @@ func tokenRegistrySubjectFor(policyID string, assetName []byte) string {
 // tokenRegistryMetadataValue converts a stored registry entry into the object
 // Blockfrost serves in the `metadata` field of GET /assets/{asset}.
 //
-// Absent properties are omitted rather than emitted as empty strings, so a
-// consumer can tell "the registry declares no ticker" from "the registry
-// declares an empty ticker". An entry with nothing to report yields nil, which
-// serializes as a null field rather than as an empty object that would read as
-// "the registry knows this asset but says nothing about it".
+// Blockfrost serves an absent ticker, url, logo or decimals as null and leaves
+// an absent name or description out. An entry with nothing to report yields
+// nil, which serializes as a null field rather than as an object that would
+// read as "the registry knows this asset but says nothing about it".
 func tokenRegistryMetadataValue(entry *models.TokenRegistryEntry) *any {
 	if entry == nil || entry.IsEmpty() {
 		return nil
 	}
-	metadata := make(map[string]any, 6)
+	optional := func(v string) any {
+		if v == "" {
+			return nil
+		}
+		return v
+	}
+	metadata := map[string]any{
+		"ticker": optional(entry.Ticker),
+		"url":    optional(entry.URL),
+		"logo":   optional(entry.Logo),
+		// Decimals 0 is a real declaration, so this keys off the pointer
+		// rather than off a zero check the way the string properties do.
+		"decimals": nil,
+	}
+	if entry.Decimals != nil {
+		metadata["decimals"] = *entry.Decimals
+	}
 	if entry.Name != "" {
 		metadata["name"] = entry.Name
 	}
 	if entry.Description != "" {
 		metadata["description"] = entry.Description
-	}
-	if entry.Ticker != "" {
-		metadata["ticker"] = entry.Ticker
-	}
-	if entry.URL != "" {
-		metadata["url"] = entry.URL
-	}
-	if entry.Logo != "" {
-		metadata["logo"] = entry.Logo
-	}
-	// Decimals 0 is a real declaration, so this keys off the pointer rather
-	// than off a zero check the way the string properties do.
-	if entry.Decimals != nil {
-		metadata["decimals"] = *entry.Decimals
-	}
-	if len(metadata) == 0 {
-		return nil
 	}
 	var value any = metadata
 	return &value
