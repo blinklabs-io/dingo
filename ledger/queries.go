@@ -1315,12 +1315,87 @@ func picosecondsToDuration(p *big.Int) time.Duration {
 	return time.Duration(ns.Int64())
 }
 
+// queryShelley answers an era-specific query as the reference node's
+// QueryIfCurrent does: only in the era of the ledger state at at, with the
+// era mismatch for any other Shelley-based era, and with an error, which
+// ends the connection, for an era index that has no Shelley-based query.
 func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery.ShelleyQuery,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 	protocolVersion uint16,
 ) (any, error) {
+	queryEra := eras.GetEraById(query.Era)
+	if queryEra == nil || queryEra.Id == eras.ByronEraDesc.Id {
+		// The reference node has no Shelley-based query to decode at this
+		// era index, so it fails the decode and closes the connection
+		// rather than answer.
+		return nil, fmt.Errorf(
+			"shelley-based query for era index %d, which has none",
+			query.Era,
+		)
+	}
+	ledgerEra, err := ls.queryLedgerEra(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	if queryEra.Id != ledgerEra.Id {
+		return eraMismatchResult(queryEra, ledgerEra), nil
+	}
 	return ls.queryShelleyLeaf(ctx, query.Query, at, txn, protocolVersion)
+}
+
+// queryLedgerEra is the era of the ledger state a query at at reads, the
+// era GetCurrentEra reports for it.
+func (ls *LedgerState) queryLedgerEra(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (*eras.EraDesc, error) {
+	// GetCurrentEra falls back to the published consensus state when no
+	// epoch record covers the tip; a ledger that has published none, which
+	// only a bare test ledger lacks, has no era to report.
+	if !at.pinned() && ls.loadConsensusSnapshot() == nil {
+		row, err := ls.snapshotEpoch(txn, at)
+		if err != nil {
+			return nil, err
+		}
+		if row == nil {
+			return nil, errors.New("ledger era unavailable: no state published")
+		}
+	}
+	current, err := ls.queryHardForkWithTransition(
+		ctx,
+		&olocalstatequery.HardForkQuery{
+			Query: &olocalstatequery.HardForkCurrentEraQuery{},
+		},
+		at,
+		txn,
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, ok := current.(uint)
+	if !ok {
+		return nil, fmt.Errorf("current era has unexpected type %T", current)
+	}
+	era := eras.GetEraById(id)
+	if era == nil {
+		return nil, fmt.Errorf("current era %d is unknown", id)
+	}
+	return era, nil
+}
+
+// eraMismatchResult is the reference node's reply to an era-specific query
+// whose era is not the ledger's: the Left of QueryIfCurrent's EitherMismatch,
+// a two-element array of the query's era and the ledger's, each as
+// [era index, era name]. An answer is the one-element Right instead, so a
+// client tells the two apart by length.
+func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
+	return []any{
+		[]any{queryEra.Id, queryEra.Name},
+		[]any{ledgerEra.Id, ledgerEra.Name},
+	}
 }
 
 // queryShelleyLeaf dispatches a decoded Shelley block-query leaf and returns

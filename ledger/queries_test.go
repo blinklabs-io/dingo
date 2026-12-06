@@ -61,7 +61,8 @@ func seedEpochs(
 	t.Helper()
 	for startSlot, epoch := range startSlotByEpoch {
 		require.NoError(t, seedDB(t, ls.db).SetEpoch(
-			startSlot, epoch, nil, nil, nil, nil, 0, 1, 100, nil,
+			startSlot, epoch, nil, nil, nil, nil,
+			eras.ConwayEraDesc.Id, 1, 100, nil,
 		))
 	}
 }
@@ -1085,6 +1086,7 @@ func TestQuery_PinnedPointOnChain_Succeeds(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 
 	hash := bytes.Repeat([]byte{0xAB}, 32)
 	seedBlockAtSlot(t, ls, 100, hash)
@@ -1204,6 +1206,7 @@ func TestQuery_SlotZeroWithHashIsPinned_Rejected(t *testing.T) {
 func epochNoQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyEpochNoQuery{},
 		},
 	}
@@ -1481,6 +1484,7 @@ func TestQuery_UtxoByTxIn_WiredThroughDispatch(t *testing.T) {
 
 	db := fxOpenDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 
 	addr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
@@ -1511,6 +1515,7 @@ func TestQuery_UtxoByTxIn_WiredThroughDispatch(t *testing.T) {
 	txIn := ledger.MustNewShelleyTransactionInput(hex.EncodeToString(txId), 0)
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyUtxoByTxinQuery{
 				TxIns: []ledger.ShelleyTransactionInput{txIn},
 			},
@@ -1579,7 +1584,11 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 	require.NoError(t, err)
 	genesis := cfg.ShelleyGenesis()
 	require.NotNil(t, genesis.ExtraConfig)
-	ls := &LedgerState{config: LedgerStateConfig{CardanoNodeConfig: cfg}}
+	ls := &LedgerState{
+		currentEra: eras.ConwayEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
+	}
+	ls.publishSnapshotsLocked()
 	legacyResult, err := ls.queryShelleyGenesisConfig(t.Context(), 20+protocol.ProtocolVersionNtCOffset)
 	require.NoError(t, err)
 	legacyValues, ok := legacyResult.([]any)
@@ -1603,6 +1612,7 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 	// treated as a regression (ouroboros-consensus #2251, #2258).
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyGenesisConfigQuery{},
 		},
 	}
@@ -3681,6 +3691,7 @@ func TestQueryChainBlockNoAtFirstBlock(t *testing.T) {
 func protocolParamsQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyCurrentProtocolParamsQuery{},
 		},
 	}

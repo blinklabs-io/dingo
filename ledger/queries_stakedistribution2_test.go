@@ -38,6 +38,7 @@ import (
 func stakeDistribution2Query() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyStakeDistribution2Query{},
 		},
 	}
@@ -142,6 +143,7 @@ func TestQueryShelleyStakeDistribution2_ViaGetCBOR(t *testing.T) {
 
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyStakeDistribution2Query{},
 			},

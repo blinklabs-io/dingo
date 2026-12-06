@@ -42,6 +42,7 @@ import (
 func chainDepStateQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyDebugChainDepStateQuery{},
 		},
 	}
@@ -59,7 +60,8 @@ func newChainDepStateLedger(
 ) *LedgerState {
 	t.Helper()
 	ls := &LedgerState{
-		db: db,
+		db:         db,
+		currentEra: eras.ConwayEraDesc,
 		config: LedgerStateConfig{
 			CardanoNodeConfig: newConwayBootstrapStabilityCfg(t),
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1060,7 +1062,7 @@ func TestQueryShelleyDebugChainDepState_PreviousEpochNonceAcrossSparseRows(
 		nonce       []byte
 	}{{0, 0, previousNonce}, {5000, 5, currentNonce}} {
 		require.NoError(t, seedDB(t, db).SetEpoch(
-			row.slot, row.epoch, row.nonce, nil, nil, nil, 0, 1, 1000, nil,
+			row.slot, row.epoch, row.nonce, nil, nil, nil, testQueryEra, 1, 1000, nil,
 		))
 	}
 	require.NoError(t, db.SetTip(
@@ -1175,7 +1177,7 @@ func TestQueryShelleyDebugChainDepState_CountersOutliveRegistration(
 		nil,
 	))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 
 	// A cold key the chain has accepted a certificate for, with no pool row
@@ -1223,7 +1225,7 @@ func TestQueryShelleyDebugChainDepState_HighestCounterPerPool(t *testing.T) {
 		nil,
 	))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 
 	poolKeyHash := make([]byte, 28)

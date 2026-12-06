@@ -148,6 +148,7 @@ func TestQueryLedgerPeerSnapshotWeighsByPoolDistribution(t *testing.T) {
 	} {
 		result, err := ls.Query(t.Context(), &olocalstatequery.BlockQuery{
 			Query: &olocalstatequery.ShelleyQuery{
+				Era: testQueryEra,
 				Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 					Type:     olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
 					PeerKind: kind,

@@ -9621,6 +9621,8 @@ func TestApplyStakeRewardsEpochZeroGenesisPerformance(t *testing.T) {
 		require.NoError(t, db.SetTip(ochainsync.Tip{
 			Point: ocommon.NewPoint(boundary, hash),
 		}, nil))
+		// The query is answered in the era the published state names.
+		ls.publishSnapshotsLocked()
 		result, err := ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
 		require.NoError(t, err)
 		dist := decodeStakeDistributionResult(t, result)
@@ -10945,6 +10947,8 @@ func TestApplyStakeRewardsConwayGenesisPerformance(t *testing.T) {
 		require.NoError(t, db.SetTip(ochainsync.Tip{
 			Point: ocommon.NewPoint(boundary, hash),
 		}, nil))
+		// The query is answered in the era the published state names.
+		ls.publishSnapshotsLocked()
 		result, err := ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
 		require.NoError(t, err)
 		dist := decodeStakeDistributionResult(t, result)

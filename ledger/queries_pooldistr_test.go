@@ -34,6 +34,7 @@ func poolDistrQuery(pools ...lcommon.PoolKeyHash) *localstatequery.BlockQuery {
 		sets = []cbor.SetType[lcommon.PoolId]{cbor.NewSetType(ids, false)}
 	}
 	return &localstatequery.BlockQuery{Query: &localstatequery.ShelleyQuery{
+		Era: testQueryEra,
 		Query: &localstatequery.ShelleyPoolDistrQuery{
 			Type:  localstatequery.QueryTypeShelleyPoolDistr,
 			Pools: sets,
@@ -129,6 +130,7 @@ func TestQueryShelleyPoolDistr_ViaGetCBOR(t *testing.T) {
 	query := func(pools ...lcommon.PoolKeyHash) *localstatequery.BlockQuery {
 		inner := poolDistrQuery(pools...).Query.(*localstatequery.ShelleyQuery).Query
 		return &localstatequery.BlockQuery{Query: &localstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &localstatequery.ShelleyCborQuery{Query: inner},
 		}}
 	}

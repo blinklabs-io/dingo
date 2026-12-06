@@ -245,7 +245,15 @@ func TestQueryViewPinsLiveUtxoReads(t *testing.T) {
 	live, err := ls.Query(t.Context(), query, QueryPoint{})
 	require.NoError(t, err)
 	require.Zero(t, utxoMapLen(t, live))
-	pinned, err := view.Query(t.Context(), query, 0)
+	// Dispatched below the era check, which reads an epoch record this
+	// UTxO-only set does not serve.
+	pinned, err := ls.queryShelleyLeaf(
+		t.Context(),
+		query.Query.(*olocalstatequery.ShelleyQuery).Query,
+		QueryPoint{},
+		view.txn,
+		0,
+	)
 	require.NoError(t, err)
 	require.Equal(t, 1, utxoMapLen(t, pinned))
 	asOf, err := ls.queryShelleyUtxoByTxIn(

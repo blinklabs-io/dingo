@@ -145,7 +145,13 @@ func praos2QueryBytes(
 	at QueryPoint,
 ) []byte {
 	t.Helper()
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), at)
+	// Asked in the ledger's era: these cases cover the layout per era, not
+	// the era check.
+	era, err := ls.queryLedgerEra(t.Context(), at, nil)
+	require.NoError(t, err)
+	query := chainDepStateQuery()
+	query.Query.(*olocalstatequery.ShelleyQuery).Era = era.Id
+	result, err := ls.Query(t.Context(), query, at)
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)
