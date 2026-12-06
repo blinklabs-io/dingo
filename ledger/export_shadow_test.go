@@ -1547,7 +1547,7 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			defer txn.Release()
 			require.NoError(
 				t,
-				h.ls.foldRewardCreditsForWithdrawals(t.Context(), tx, txn),
+				h.ls.foldRewardCreditsForWithdrawals(t.Context(), tx, 0, txn),
 			)
 			require.NoError(t, txn.Commit())
 		},

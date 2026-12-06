@@ -3677,9 +3677,12 @@ wipes the epoch's rows, `ClaimPendingRewardCreditsForCredential` and
 puts the round and `AddPostSnapshotAccountRewardByCredential` puts the credit.
 Rollback follows the metadata store's rules through the `k` journal: a put is
 journaled at the output's captured slot (the store deletes outputs captured
-after the target), a fold at the output's boundary slot, where its account
-credit is journaled (the store unfolds the outputs of rounds whose boundary is
-after the target), a round at its boundary slot and a credit at its slot; a wipe
+after the target), a compaction fold at the output's boundary slot, where its
+account credit is journaled (the store unfolds the outputs of rounds whose
+boundary is after the target), a withdrawal fold at the slot of the block that
+folds it, with its account credit and reward record, so a rollback past that
+block restores the output and takes the credit back together, a round at its
+boundary slot and a credit at its slot; a wipe
 is not journaled, as the store's delete is not undone. A write larger than a
 store transaction holds is applied in chunks of 10,000 rows. A set without the
 `mrewardout` marker loads the unfolded eligible outputs
@@ -6595,7 +6598,7 @@ interval.
 | `reward_ada_pots` | `id`, `epoch`, `treasury`, `reserves`, `fees`, `rewards`, `captured_slot`, `imported_epoch_fees` | PK `id`; unique `epoch`; index `captured_slot` | Reward ADA pots captured at an epoch boundary, except epoch 0's, which is seeded from the slot-0 genesis baseline because epoch 0 has no rollover. Reward application reads the row for its pots epoch and skips the epoch when it is absent. `imported_epoch_fees` (nullable, migration `v24`) stores fees accumulated in a Mithril anchor's epoch up to and including the anchor block (`UTxOState.utxosFees` minus `SnapShots.ssFee`). For an imported row whose anchor lies within its epoch, `epochengine.RewardEpochFees` adds this value to locally stored fees after the anchor; it leaves the full-epoch local sum unchanged for live rows. Migrations `v24` and `v25` mark legacy Mithril databases for repair when the anchor has no imported fee basis, including databases whose older import path left no anchor reward-pot row. Before serving, Dingo automatically reconciles core- and API-mode databases in place from the latest certified Mithril v2 state after verifying chain ancestry; this does not clear the database. Repair imports roll back slot-scoped metadata after the selected ledger state. When the artifact trails the local tip, repair retains only the canonical block tail after that state for normal replay and removes other volatile blocks above that state. API mode also rebuilds historical metadata through the certified ledger anchor. If the selected state predates the recorded stable ledger point, startup waits and retries every five minutes with the database intact; cancelling startup leaves the repair marker pending. Retained for the life of the database (see the retention note below). |
 | `reward_snapshot` | `id`, `epoch`, `snapshot_type`, `total_active_stake`, `total_pool_count`, `total_delegators`, `captured_slot`, `boundary_slot`, `epoch_nonce`, `protocol_version`, `authoritative`, `calculation_version`, `excluded_active_stake` | PK `id`; unique `(epoch, snapshot_type)`; indexes `captured_slot`, `boundary_slot` | Reward snapshot metadata recorded by the epoch rotation path. `authoritative` is `true` for a snapshot captured inside the ledger epoch-rollover write transaction (`CaptureEpochBoundarySnapshot`), which is the only capture of an epoch boundary: a capture that fails fails the rollover, and nothing captures that boundary afterwards. The rows `CaptureGenesisSnapshot` seeds at startup are `true` as well. It is `false` for a provisional row reconstructed from a Mithril-imported snapshot, which the capture of the same `(epoch, snapshot_type)` overwrites. `protocol_version` is the protocol major version the snapshot's new epoch runs at, taken from the post-enactment protocol parameters, so it matches the `EpochTransitionEvent` published for the same boundary; a boundary that crosses two eras in one block captures the snapshot after both hard-fork transitions so the recorded major is the final era's, not the source era's. Seeded and Mithril-imported rows leave it zero. `total_active_stake` is the reward calculation's sigma_a denominator: every registered, non-expired credential holding a delegation at the snapshot slot, counted independently of the stake-pool set, matching cardano-ledger's `ssTotalActiveStake`. It therefore covers both a credential whose pool was excluded from `reward_pool_input` for missing or malformed registration data and one whose pool has left the active pool set entirely (retired or de-registered), which earns nothing but still counts in the denominator. Enumerating it from the active pool set instead understated it by the second group, uniformly under-crediting every reward on the node. `total_pool_count` and `total_delegators` describe the `reward_pool_input` rows actually written. `excluded_active_stake` (nullable) is the exact portion of `total_active_stake` contributed by pools with no `reward_pool_input` row, of either kind; when set, reward calculation requires the `reward_pool_input` rows' delegated stake to sum to precisely `total_active_stake` minus this value, and a `NULL` row (captured before this column existed) falls back to the older, weaker check that the rows sum to no more than `total_active_stake`. `calculation_version` ties authoritative Mark metadata to the stake algorithm that produced its pool rows; version 2 carries that full denominator, while a version 1 row understates it for any epoch that excluded a pool. Retained for the life of the database. Guard claim/release require the same non-nil metadata transaction. |
 | `reward_seed_failure` | `epoch`, `snapshot_type`, `failure_reason`, `captured_slot` | PK `(epoch, snapshot_type)` | Durable provenance for an imported reward basis that failed reconciliation or lacked historical protocol parameters. Ledgerstate writes or replaces it in the import transaction, the reward boundary includes the reason when the corresponding `reward_snapshot` is absent, and successful seeding clears it. Rollback removes markers above the rollback slot. |
-| `imported_pool_block_count` | `epoch`, `pool_key_hash`, `blocks_produced`, `captured_slot` | PK `(epoch, pool_key_hash)` | Per-pool blocks minted during an epoch, taken from a bootstrap snapshot's `NewEpochState` `nesBprev` and `nesBcur` rather than counted from applied blocks. `nesBprev` fills the epoch before the snapshot's, which ended entirely below the anchor, and `nesBcur` the pre-anchor part of the snapshot's own epoch; those are exactly the performance epochs of the first two reward rounds a bootstrapped node crosses. A ledger-state import writes them to the LedgerDB set (`ledgerstate.importBlocksMade`, `ReplaceImportedBlockCounts`), replacing the epoch's rows so a catch-up import does not leave one epoch holding counts taken at two anchors; the IndexerDB derives counts from its full replayed block history instead of using these imported rows. In the ledger database, `database.MergeImportedPoolBlockCounts` adds the imported counts to observed counts above the anchor, for `epochengine.Engine.RewardBlockCounts`, for the `reward_pool_input` capture at the epoch boundary (which leaves `blocks_produced` and `total_blocks_in_epoch` NULL for an epoch the anchor covers but the snapshot did not, rather than recording the post-anchor tail), and for the Blockfrost pool detail `blocks_epoch` (an error for such an epoch); Blockfrost `blocks_minted` adds the anchor epoch's and the preceding epoch's counts through `database.CountPoolBlocksLifetime`, and remains a lower bound for older epochs the node never held. The ledger keeps these imported counts in its LedgerDB set; the IndexerDB replays blocks from chain origin and derives its own full-chain counts. The observed and imported counts are disjoint in the ledger database because a bootstrap applies no block at or below its anchor and `CountPoolBlocksInSlotRange` raises its start slot past the recorded `mithril_ledger_slot`. Presence and the epoch total live in `imported_epoch_block_total`, not here, because a `BlocksMade` map with no entries writes no rows at all. Rollback removes rows above the rollback slot. Retained for the life of the database (see the retention note below). Logical join to `pool.pool_key_hash`. |
+| `imported_pool_block_count` | `epoch`, `pool_key_hash`, `blocks_produced`, `captured_slot` | PK `(epoch, pool_key_hash)` | Per-pool blocks minted during an epoch, taken from a bootstrap snapshot's `NewEpochState` `nesBprev` and `nesBcur` rather than counted from applied blocks. `nesBprev` fills the epoch before the snapshot's, which ended entirely below the anchor, and `nesBcur` the pre-anchor part of the snapshot's own epoch; those are exactly the performance epochs of the first two reward rounds a bootstrapped node crosses. A ledger-state import writes them to the LedgerDB set (`ledgerstate.importBlocksMade`, `ReplaceImportedBlockCounts`), replacing the epoch's rows so a catch-up import does not leave one epoch holding counts taken at two anchors; the IndexerDB derives counts from its full replayed block history instead of using these imported rows, and for a reward round it leaves out the blocks in TPraos overlay slots of an epoch whose persisted d is positive, as the reference's `incrBlocks` does, because the round's total is the denominator of every pool's apparent performance once d falls below 4/5. In the ledger database, `database.MergeImportedPoolBlockCounts` adds the imported counts to observed counts above the anchor, for `epochengine.Engine.RewardBlockCounts`, for the `reward_pool_input` capture at the epoch boundary (which leaves `blocks_produced` and `total_blocks_in_epoch` NULL for an epoch the anchor covers but the snapshot did not, rather than recording the post-anchor tail), and for the Blockfrost pool detail `blocks_epoch` (an error for such an epoch); Blockfrost `blocks_minted` adds the anchor epoch's and the preceding epoch's counts through `database.CountPoolBlocksLifetime`, and remains a lower bound for older epochs the node never held. The ledger keeps these imported counts in its LedgerDB set; the IndexerDB replays blocks from chain origin and derives its own full-chain counts. The observed and imported counts are disjoint in the ledger database because a bootstrap applies no block at or below its anchor and `CountPoolBlocksInSlotRange` raises its start slot past the recorded `mithril_ledger_slot`. Presence and the epoch total live in `imported_epoch_block_total`, not here, because a `BlocksMade` map with no entries writes no rows at all. Rollback removes rows above the rollback slot. Retained for the life of the database (see the retention note below). Logical join to `pool.pool_key_hash`. |
 | `imported_epoch_block_total` | `epoch`, `total_blocks`, `captured_slot` | PK `epoch` | One row per epoch whose block counts came from a bootstrap snapshot, holding the total its `imported_pool_block_count` rows sum to (the reference's `Map.foldr (+) 0` over `BlocksMade`). Written to the LedgerDB set by `ledgerstate.importBlocksMade` unconditionally, including for a map with no entries: an epoch in which no pool minted a block is a state the certified snapshot asserts, and the per-pool rows alone cannot express it. The row's presence is what `epochengine.Engine.RewardBlockCounts` reads as "these counts are known"; its absence for an epoch the anchor covers means the counts are unknown, and the reward round is declined rather than distributed at zero performance. The total is checked against the per-pool rows on every read, so a set truncated by a partial write is an error rather than a smaller self-consistent epoch that would raise every surviving pool's share of the blocks. Rollback removes rows above the rollback slot. Retained for the life of the database (see the retention note below). |
 | `reward_pool_input` | `id`, `epoch`, `pool_key_hash`, `reward_account`, `reward_account_credential_tag`, `pledge`, `delegated_stake`, `owner_stake`, `cost`, `margin`, `delegator_count`, `blocks_produced`, `total_blocks_in_epoch`, `captured_slot`, `boundary_slot` | PK `id`; unique `(epoch, pool_key_hash)`; indexes `captured_slot`, `boundary_slot` | Per-pool metadata captured by epoch rotation. Stake totals are aggregated from the captured `reward_stake_input` credentials, independently of leader-election Mark totals; pool parameters are selected as effective during the ended epoch. Owner stake counts captured key credentials named by the effective pool registration. Block counts are stored on the row at capture time. Pools with missing or invalid registration data are excluded from reward inputs without changing `pool_stake_snapshot` or `epoch_summary`. Retained for the life of the database (see the retention note below), so it is the durable per-pool reward basis for any closed epoch. Logical join to `pool.pool_key_hash`. |
 | `reward_stake_input` | `id`, `epoch`, `pool_key_hash`, `credential_tag`, `staking_key`, `stake`, `owner`, `registered`, `captured_slot`, `boundary_slot` | PK `id`; unique `(epoch, pool_key_hash, credential_tag, staking_key)`; indexes `captured_slot`, `boundary_slot`, `(credential_tag, staking_key, epoch)` (migration v47, for per-account stake history), `idx_reward_stake_input_epoch_registered_id` `(epoch, registered, id)` (migration v64, for the epoch-wide stakes count: it reads only registered entries of the epoch; the key holds no blob column because MySQL keys those by a 255-byte prefix that cannot serve an `ORDER BY`; a single pool's count is served by the unique `(epoch, pool_key_hash, credential_tag, staking_key)` index; `GetEpochStakes` skips the page query when the offset is at or past the count) | Per-credential positive stake frozen by the reward snapshot capture in the epoch-rollover transaction or the startup seed of `CaptureGenesisSnapshot`, or reconstructed provisionally from a Mithril-imported snapshot. The capture copies from `reward_live_stake` for both gate states, applying the live account-expiration filter inside the exact SNAP-point transaction; with no usable SNAP-point read it reconstructs historical stake at the snapshot slot in that same transaction. Check the matching `reward_snapshot.authoritative` value to distinguish a captured or seeded row from an imported one. `owner` records whether the effective pool registration names the key credential as an owner. Capture defensively deduplicates by `(credential_tag, staking_key)` before deriving `reward_pool_input.delegated_stake` and `delegator_count`, so a corrupted credential cannot contribute to multiple pools and the persisted pool totals remain equal to the sum of their stake-input rows. **Delta sets.** The authoritative boundary capture goes through `SaveRewardStakeInputSet`, which writes only the credentials whose pool, stake, `owner` or `registered` differ from the set it replaces, so a capture costs the changed credentials rather than every delegator (see `reward_stake_input_span`). An epoch's inputs live either here or as a delta set, never both; every reader (`GetRewardStakeInputs`, its pool-range form, `GetEpochStakes`, `GetAccountStakeHistory`, `GetEarliestRewardStakeInputEpoch`) asks `reward_stake_input_epoch` first. A full-row write that names a delta epoch (`SaveRewardStakeInputs`: a repair, a Mithril import, a deferred save) first converts that epoch to full rows. `GetEpochStakes` pages both forms in db-sync's `epoch_stake` insertion order, which Blockfrost pages by: the epoch's rows ranked by credential (script credentials first, then hash bytes ascending), cut into slices of 2000, each slice listed in reverse; a pool's page keeps the epoch-wide slices. db-sync grows its slices to 1 + 5*N/(10*k) for N delegations once that exceeds 2000 (N above 1.728M on Preview, 8.64M on mainnet); this order does not model that, so it matches db-sync only below those sizes. The rank sorts every row of the epoch for each page. |
@@ -8346,10 +8349,13 @@ blob-store lifetime release.
 Persistent `Chain.HoldsPoint` reads that metadata ID and its active `bi` point
 from one blob-only snapshot. Both slot and hash must match, and the ID must
 fall within the chain's current index range. It fetches neither block content
-nor a SQL transaction. A chain-mutation generation captured before the reads
-must still match afterward; a raced mutation makes the result false. Reads
-remain outside the chain lock. An uncommitted append cannot prove its new
-point from the old store snapshot, while its committed prefix remains held.
+nor a SQL transaction. A block-withdrawal generation captured before the reads
+must still match afterward; a raced rollback or failed-add restore leaves the
+membership unknown. An append that races the read of a point already held
+leaves the answer settled, while an append that races a read that found nothing
+does not. Reads remain outside the chain lock. An uncommitted append cannot
+prove its new point from the old store snapshot, while its committed prefix
+remains held.
 Pruning content preserves membership when the exact metadata/index pair stays
 canonical. Ephemeral and in-memory chains retain their own index checks.
 
@@ -10727,6 +10733,36 @@ LEFT JOIN last_reg
 ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id;
 ```
 
+`GetDrepsPage` also lists a credential that appears in `first_seen` but has
+no `drep` row (delegated to, never registered) with `unregistered = TRUE`:
+Blockfrost lists every DRep credential seen on chain. It never registered, so
+it is neither retired nor expired, the detail endpoint reports `active` false
+(Blockfrost reports true), `active_epoch` and `last_active_epoch` are null
+because it never acted, and it holds no voting power. Unregistered rows
+share `id = 0` and a NULL `predefined`, so every ordering ends with
+`credential_tag, credential` to keep pages from repeating or skipping one. A retired row's
+`retirement_epoch` is the epoch of its latest `deregistration_drep` row, which
+Blockfrost counts as activity, when that follows its latest registration
+(`last_dereg`). A row made inactive without a deregistration certificate
+(Mithril catch-up reconciliation's `DeactivateDreps`) keeps the `added_slot`
+of its last registration or update, so it gets no retirement epoch.
+`GetDrepRetirementSlot` is the single-credential variant used by the DRep
+detail endpoint; it compares the two certificates by chain position. `expired` is the ledger
+`expiry_epoch` before the current epoch. Dormant epochs extend that expiry,
+so a DRep can stay unexpired after Blockfrost, which adds `drep_activity` to
+the last activity epoch, reports it expired. A row with no `expiry_epoch`
+falls back to last activity (or the registration epoch) plus `drep_activity`.
+
+`GetDRepDelegatorStakes` lists an AlwaysAbstain or AlwaysNoConfidence
+delegator in the chain order (`added_slot`, `block_index`, `cert_index`) of its
+newest vote-delegation certificate to that DRep across the four
+vote-delegation tables, which is Blockfrost's `delegation_vote.id` order.
+Neither `account.added_slot`, which moves with any later certificate on the
+account, nor `certificate_id`, which is assigned at ingestion, is that order.
+The page must rank every delegator of the DRep, so the four tables are read
+in full: no index on `drep_type` exists, and driving the lookup from the
+account index probes each delegator four times, which measured slower.
+
 `last_registration_slot` feeds the Blockfrost `active_epoch` field: the
 mutable `drep.added_slot` is overwritten by update and deregistration
 certificates, so the most recent registration certificate is the correct
@@ -10739,6 +10775,27 @@ FROM registration_drep
 WHERE credential_tag = $1 AND drep_credential = decode($2, 'hex')
   AND certificate_id IS NOT NULL AND certificate_id != 0;
 ```
+
+A credential the list reports as `unregistered` has no `drep` row, so the
+DRep detail endpoints fall back to `IsDrepDelegationTarget`, which reports
+whether any vote-delegation certificate names the credential. Each probe
+seeks that table's `drep` index:
+
+```sql
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM vote_delegation WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM stake_vote_delegation
+            WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM vote_registration_delegation
+            WHERE drep = $1 AND drep_type = $2)
+ OR EXISTS (SELECT 1 FROM stake_vote_registration_delegation
+            WHERE drep = $1 AND drep_type = $2)
+THEN 1 ELSE 0 END;
+```
+
+Blockfrost serves such a credential as registered, unexpired and holding no
+voting power,
+with null `active_epoch` and `last_active_epoch`.
 
 `GetDrepLastRegistrationDeposit` is the read side of DRep deregistration
 refund validation. The live `drep` row has no `deposit_amount` column --

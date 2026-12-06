@@ -39,11 +39,9 @@ import (
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/consensus"
 	"github.com/blinklabs-io/gouroboros/ledger"
-	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
-	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	utxorpc "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -1686,7 +1684,7 @@ func (ls *LedgerState) genesisOverlayDelegationForSlotWithParamsAndEpochCache(
 		)
 	}
 
-	decentralization := decentralizationParamRat(pparams)
+	decentralization := epochengine.DecentralizationParam(pparams)
 	overlayIndex, status := classifyGenesisOverlaySlot(
 		slot-epoch.StartSlot,
 		decentralization,
@@ -2286,30 +2284,6 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForFutureEpoch(
 		return snapshot.currentPParams
 	}
 	return ls.ProtocolParamsForSlot(slot)
-}
-
-func decentralizationParamRat(
-	pparams lcommon.ProtocolParameters,
-) *big.Rat {
-	switch pp := pparams.(type) {
-	case *shelley.ShelleyProtocolParameters:
-		if pp.Decentralization == nil {
-			return nil
-		}
-		return pp.Decentralization.Rat
-	case *mary.MaryProtocolParameters:
-		if pp.Decentralization == nil {
-			return nil
-		}
-		return pp.Decentralization.Rat
-	case *alonzo.AlonzoProtocolParameters:
-		if pp.Decentralization == nil {
-			return nil
-		}
-		return pp.Decentralization.Rat
-	default:
-		return nil
-	}
 }
 
 func (ls *LedgerState) ledgerTipBehindSlot(slot uint64) bool {

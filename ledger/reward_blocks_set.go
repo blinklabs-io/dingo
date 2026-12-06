@@ -29,7 +29,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
-	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -320,7 +319,7 @@ func (ls *LedgerState) stageBlockMinted(
 		pparams = snapshot.currentPParams
 	}
 	if pparams != nil {
-		d := decentralizationParamRat(pparams)
+		d := epochengine.DecentralizationParam(pparams)
 		overlay = d != nil &&
 			epochengine.RewardIsOverlaySlot(epoch.StartSlot, d, slot)
 	}
@@ -532,7 +531,7 @@ func rewardEpochBlocksFromStore(
 	var row RewardEpochBlocks
 	start := epoch.StartSlot
 	end := start + uint64(epoch.LengthInSlots) - 1
-	d, err := persistedDecentralization(ldb, epoch, txn)
+	d, err := epochengine.PersistedDecentralization(ldb, epoch, txn)
 	if err != nil {
 		return row, err
 	}
@@ -612,26 +611,4 @@ func rewardEpochBlocksFromStore(
 	}
 	row.FeesKnown, row.Fees = true, fees
 	return row, nil
-}
-
-// persistedDecentralization is the decentralization parameter the epoch's
-// persisted protocol parameters carry: the one block counting keeps for a
-// performance epoch. An epoch with no persisted parameters or an era that
-// has no such parameter has none.
-func persistedDecentralization(
-	ldb ledgerdb.LedgerDB,
-	epoch models.Epoch,
-	txn ledgerdb.Txn,
-) (*big.Rat, error) {
-	era := eras.GetEraById(epoch.EraId)
-	if era == nil || era.DecodePParamsFunc == nil {
-		return nil, nil
-	}
-	pparams, err := ldb.GetPParams(
-		epoch.EpochId, era.Id, era.DecodePParamsFunc, txn,
-	)
-	if err != nil || pparams == nil {
-		return nil, err
-	}
-	return decentralizationParamRat(pparams), nil
 }

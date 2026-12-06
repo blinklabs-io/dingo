@@ -122,7 +122,7 @@ func TestRewardCreditCompactionFoldsDueRoundsExactly(t *testing.T) {
 	txn := f.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		for _, key := range keys[:len(keys)/5] {
-			if err := f.ls.foldRewardCreditFor(context.Background(), txn, 0, []byte(key)); err != nil {
+			if err := f.ls.foldRewardCreditFor(context.Background(), txn, 0, []byte(key), 0); err != nil {
 				return err
 			}
 		}
