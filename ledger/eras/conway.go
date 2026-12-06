@@ -234,7 +234,7 @@ func ValidateTxConway(
 				semanticRuleValidationErrorFor(fmt.Errorf(
 					"conway utxo validation rule %d: %w",
 					validationRule.index,
-					err,
+					conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
 				)),
 			)
 		}
