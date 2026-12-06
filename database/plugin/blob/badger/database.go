@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -686,14 +687,14 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 				d.closeErr = db.Close()
 				if d.closeErr == nil && d.dataDir != "" {
 					lockDir := filepath.Join(d.dataDir, d.storeSubdir())
-					if !waitForDirLockRelease(
-						lockDir, dirLockReleaseTimeout,
+					if !dirlock.WaitRelease(
+						lockDir, dirlock.ReleaseTimeout,
 					) {
 						d.logger.Warn(
 							"badger directory lock still held after close",
 							"component", "database",
 							"dir", lockDir,
-							"waited", dirLockReleaseTimeout,
+							"waited", dirlock.ReleaseTimeout,
 						)
 					}
 				}
@@ -712,8 +713,8 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 
 // Closed returns a channel that is closed once CloseContext's background
 // cleanup has actually finished -- GC has drained, the underlying
-// badger.DB.Close() call has returned, and waitForDirLockRelease has seen the
-// on-disk directory lock free or given up after dirLockReleaseTimeout, logging
+// badger.DB.Close() call has returned, and dirlock.WaitRelease has seen the
+// on-disk directory lock free or given up after dirlock.ReleaseTimeout, logging
 // a warning. CloseContext itself may return earlier,
 // when its context's deadline expires before that cleanup completes (see its
 // doc comment); a caller that needs to know the close is actually done, for

@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package badger
+package dirlock
 
 import (
 	"os"
@@ -25,9 +25,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestWaitForDirLockReleaseReportsTimeout pins that the bounded wait reports a
+// TestWaitReleaseReportsTimeout pins that the bounded wait reports a
 // lock held past its timeout instead of claiming the directory is free.
-func TestWaitForDirLockReleaseReportsTimeout(t *testing.T) {
+func TestWaitReleaseReportsTimeout(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	holder, err := os.Open(dir)
 	require.NoError(t, err)
@@ -35,8 +36,8 @@ func TestWaitForDirLockReleaseReportsTimeout(t *testing.T) {
 	fd := int(holder.Fd()) //nolint:gosec // descriptor values fit in int
 	require.NoError(t, unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB))
 
-	require.False(t, waitForDirLockRelease(dir, 20*time.Millisecond))
+	require.False(t, WaitRelease(dir, 20*time.Millisecond))
 
 	require.NoError(t, unix.Flock(fd, unix.LOCK_UN))
-	require.True(t, waitForDirLockRelease(dir, time.Second))
+	require.True(t, WaitRelease(dir, time.Second))
 }

@@ -1,5 +1,3 @@
-//go:build windows
-
 // Copyright 2026 Blink Labs Software
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package badger
+// Package dirlock waits for the directory lock a closed Badger database held.
+package dirlock
 
 import "time"
 
-const dirLockReleaseTimeout = 5 * time.Second
-
-// waitForDirLockRelease is a no-op on Windows: os/exec passes a child only the
-// handles it lists explicitly, so no child can inherit Badger's lock handle.
-func waitForDirLockRelease(string, time.Duration) bool { return true }
+// ReleaseTimeout bounds the wait after Close. A lock still held after an
+// exec's worth of time most likely belongs to another process.
+const ReleaseTimeout = 5 * time.Second

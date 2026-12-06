@@ -19,6 +19,7 @@ package badgermem
 import (
 	"strings"
 
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	badger "github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/ristretto/v2/z"
 )
@@ -39,6 +40,9 @@ func Open(opts badger.Options) (db *badger.DB, retried bool, err error) {
 	if err == nil || !emptyMemtable(err) {
 		return db, false, err
 	}
+	// The failed attempt released its directory lock by closing the
+	// descriptor, which a concurrently forked child may still hold.
+	dirlock.WaitRelease(opts.Dir, dirlock.ReleaseTimeout)
 	db, err = badger.Open(opts)
 	return db, true, err
 }

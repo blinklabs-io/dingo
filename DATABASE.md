@@ -7570,14 +7570,17 @@ blob provider's `memTableSize` setting overrides the selected default.
 
 ### Badger Close and the Directory Lock
 
-Badger holds an exclusive `flock` on its `blob` directory and releases it only
-by closing the descriptor. A child process forked while that descriptor is open
+Badger holds an exclusive `flock` on its directory and releases it only by
+closing the descriptor. A child process forked while that descriptor is open
 holds a copy until its exec completes, so on Unix a concurrent `os/exec` call
 can keep the directory locked briefly after `badger.DB.Close` returns. Restore,
-truncate, and startup preflight reopen the same directory in process, so
-`BlobStoreBadger.CloseContext` does not signal completion until
-`waitForDirLockRelease` (`dirlock_unix.go`) has either acquired and explicitly
-unlocked the directory or reached its five-second bound. Completion therefore
+truncate, and startup preflight reopen the `blob` directory in process, and
+restore reopens the UTxO set directory, so neither
+`BlobStoreBadger.CloseContext` nor `badgerutxo.Store.Close` signals completion
+until `dirlock.WaitRelease` (`database/internal/dirlock`) has either acquired
+and explicitly unlocked the directory or reached its five-second bound.
+`badgerutxo.Open` waits the same way after closing a store it failed to open,
+and `badgermem.Open` before retrying an empty memtable. Completion therefore
 does not guarantee a free lock: one held past the bound most likely belongs to
 another process, so `Close` logs a warning and returns, and the next open
 reports the lock. Windows children do not inherit the handle,
