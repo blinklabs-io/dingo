@@ -126,10 +126,7 @@ func TestHandleTransactionEvaluateAcceptsEncodedPayloads(t *testing.T) {
 		"base16 upper": strings.ToUpper(
 			hex.EncodeToString(rawEvaluateTxCbor),
 		),
-		"base64": base64.StdEncoding.EncodeToString(rawEvaluateTxCbor),
-		"base64 raw": base64.RawStdEncoding.EncodeToString(
-			rawEvaluateTxCbor,
-		),
+		"base64":   base64.StdEncoding.EncodeToString(rawEvaluateTxCbor),
 		"raw cbor": string(rawEvaluateTxCbor),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -184,6 +181,45 @@ func TestHandleTransactionEvaluateInvalidTransactionIsClientFault(
 				"serialised transaction. CBOR failed with error: ",
 		), got.Fault.String)
 		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+	}
+}
+
+// TestHandleTransactionEvaluateUndecodablePayloadIsClientFault covers a body
+// that is text but neither base16 nor base64, here an odd-length hex string.
+// Ogmios refuses it before reading any CBOR, with its own fault message.
+func TestHandleTransactionEvaluateUndecodablePayloadIsClientFault(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct{ target, contentType, body string }{
+		{
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			hex.EncodeToString(rawEvaluateTxCbor)[1:],
+		},
+		{
+			"/api/v0/utils/txs/evaluate/utxos",
+			"application/json",
+			`{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor)[1:] + `"}`,
+		},
+	} {
+		node := evaluateTestNode()
+		w := postEvaluate(t, node, tc.target, tc.contentType, tc.body)
+
+		assert.Equal(t, http.StatusOK, w.Code, tc.target)
+		var got ogmiosFault
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+		assert.Equal(t, "jsonwsp/fault", got.Type, tc.target)
+		assert.Equal(t, "client", got.Fault.Code, tc.target)
+		assert.Equal(
+			t,
+			"Invalid request: failed to decode payload from base64 or base16.",
+			got.Fault.String,
+			tc.target,
+		)
+		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+		assert.Nil(t, node.transactionEvaluateCbor, tc.target)
 	}
 }
 
@@ -455,6 +491,18 @@ func TestDecodeTransactionPayload(t *testing.T) {
 		},
 		"empty": {
 			payload: []byte("   "),
+			wantErr: true,
+		},
+		// Ogmios decodes base16 or padded standard base64 and nothing else,
+		// so an odd-length hex string is not read as unpadded base64.
+		"odd-length base16": {
+			payload: []byte(hex.EncodeToString(rawEvaluateTxCbor)[1:]),
+			wantErr: true,
+		},
+		"unpadded base64": {
+			payload: []byte(
+				base64.RawStdEncoding.EncodeToString(rawEvaluateTxCbor),
+			),
 			wantErr: true,
 		},
 	} {
