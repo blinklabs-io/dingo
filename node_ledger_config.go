@@ -248,14 +248,14 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			if voteManager == nil {
 				return errors.New("leios vote manager is unavailable")
 			}
-			message := leios.PrototypeVoteMessageBytes(
+			messages := leios.PrototypeCertificateMessages(
 				lcommon.Blake2b256(announcingBlockHash),
 			)
 			err := voteManager.ValidateDijkstraCertificate(
 				epoch,
 				signers,
 				aggregatedSignature,
-				message,
+				messages...,
 			)
 			if errors.Is(err, leios.ErrInvalidCertificate) {
 				return fmt.Errorf(
