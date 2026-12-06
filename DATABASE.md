@@ -9643,10 +9643,33 @@ WHERE <key pair condition> [AND (slot, tx_index) range]
           WHERE ua.address = $address);
 ```
 
+`GetTransactionsByExactAddress` pages the same set, under the same
+precondition, for `Database.GetTransactionsByAddressWithOrder` and
+`HasTransactionsByAddress`. It cuts the page from the distinct ordered
+`(slot, tx_index, transaction_id)` of those candidates before joining
+`transaction`, so only the page's transactions are hydrated; a deep page costs
+the candidate walk to its offset, not a load of every earlier transaction:
+
+```sql
+SELECT <transaction columns> FROM (
+  SELECT DISTINCT slot, tx_index, transaction_id
+  FROM address_transaction WHERE <candidate condition above>
+  ORDER BY slot DESC, tx_index DESC, transaction_id DESC
+  LIMIT $limit OFFSET $offset) p
+JOIN "transaction" t ON t.id = p.transaction_id
+JOIN applied_transaction a ON a.tx_id = t.id
+ORDER BY p.slot DESC, p.tx_index DESC, p.transaction_id DESC;
+```
+
+On a Preprod IndexerDB, the deepest page of a script address with 99,997
+transactions takes about 0.4 s this way; matching decoded outputs instead
+hydrated 128 candidates per 0.4 s, about five minutes of SQL alone.
+
 In core mode, or before the backfill finishes, `utxo_address` may be missing
-rows, so the count instead loads each candidate and decodes its outputs and
-inputs until one has the exact address bytes, which reads the CBOR of the key
-pair's whole history. The transaction page itself still uses that match.
+rows, so the count and the page instead load each candidate and decode its
+outputs and inputs until one has the exact address bytes, which reads the CBOR
+of the key pair's history up to the page. That scan checks the caller's
+context between candidates, since blob reads take none.
 
 The `address-transaction-reference-only` migration removes the
 `address_transaction` rows earlier indexers wrote for an address a

@@ -604,17 +604,17 @@ JOIN utxo_collateral_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
 WHERE utxo_address.address = ?
 `
 
-// exactAddressTransactionCountQuery counts the address_transaction
-// candidates for the credential predicate that are applied and that touch an
-// output stored at address.
-func exactAddressTransactionCountQuery(
+// exactAddressTransactionRows selects the address_transaction candidates for
+// the credential predicate that are applied and that touch an output stored at
+// address, within the inclusive (slot, tx_index) range.
+func exactAddressTransactionRows(
 	predicate string,
 	keyArgs []any,
 	address []byte,
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
 ) (string, []any) {
-	query := `SELECT COUNT(DISTINCT transaction_id) FROM address_transaction
+	query := `address_transaction
 WHERE ` + predicate
 	args := append([]any{}, keyArgs...)
 	if from != nil {
@@ -636,6 +636,20 @@ WHERE ` + predicate
 		args = append(args, address)
 	}
 	return query, args
+}
+
+// exactAddressTransactionCountQuery counts the exact-address candidates.
+func exactAddressTransactionCountQuery(
+	predicate string,
+	keyArgs []any,
+	address []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) (string, []any) {
+	rows, args := exactAddressTransactionRows(
+		predicate, keyArgs, address, from, to,
+	)
+	return `SELECT COUNT(DISTINCT transaction_id) FROM ` + rows, args
 }
 
 func (s *Store) CountTransactionsByExactAddress(
@@ -669,6 +683,47 @@ func (s *Store) CountTransactionsByExactAddress(
 		return 0, fmt.Errorf("count txs by exact address: %w", err)
 	}
 	return int(count), nil
+}
+
+// GetTransactionsByExactAddress pages the transactions that
+// CountTransactionsByExactAddress counts. The page is cut from the ordered
+// candidate positions before any transaction is read, so a deep page costs an
+// index walk to its offset rather than hydrating every earlier transaction.
+func (s *Store) GetTransactionsByExactAddress(
+	address []byte,
+	paymentKey []byte,
+	credentialTag uint8,
+	stakingKey []byte,
+	limit int,
+	offset int,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn types.Txn,
+) ([]models.Transaction, error) {
+	predicate, keyArgs := addressTransactionPredicate(
+		paymentKey,
+		credentialTag,
+		stakingKey,
+	)
+	if predicate == "" || len(address) == 0 {
+		return []models.Transaction{}, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	rows, args := exactAddressTransactionRows(
+		predicate, keyArgs, address, from, to,
+	)
+	query, args := pagedTransactionPositionsQuery(
+		rows, args, order, limit, offset,
+	)
+	ret, err := s.queryTransactions(ctx, db, query, args)
+	if err != nil {
+		return nil, fmt.Errorf("get txs by exact address: %w", err)
+	}
+	return ret, nil
 }
 
 func (s *Store) GetTransactionsByAddress(
@@ -770,17 +825,36 @@ func (s *Store) CountTransactionsByPaymentKey(
 	return int(count), nil
 }
 
-// paymentKeyPageQuery pages the distinct (slot, tx_index, transaction_id) of
-// the rows in index order before joining the transactions, so a page reads
-// the index up to its offset plus limit and sorts nothing. A transaction with
+// pagedTransactionPositionsQuery pages the distinct
+// (slot, tx_index, transaction_id) of the address_transaction rows selected
+// by rows in index order before joining the transactions, so a page reads the
+// index up to its offset plus limit and sorts nothing. A transaction with
 // several rows (one per address form or input) has the same position in each,
-// so DISTINCT over the ordered key lists it once.
-func paymentKeyPageQuery(rows string, direction string) string {
-	return `SELECT ` + sqliteTransactionColumns + `
+// so DISTINCT over the ordered key lists it once. order is "asc" or anything
+// else for descending.
+func pagedTransactionPositionsQuery(
+	rows string,
+	args []any,
+	order string,
+	limit int,
+	offset int,
+) (string, []any) {
+	direction := "DESC"
+	if strings.EqualFold(order, "asc") {
+		direction = "ASC"
+	}
+	query, args := addLimitOffset(`SELECT `+sqliteTransactionColumns+`
 FROM (
-    SELECT DISTINCT slot, tx_index, transaction_id FROM ` + rows + `
-    ORDER BY slot ` + direction + `, tx_index ` + direction + `,
-             transaction_id ` + direction
+    SELECT DISTINCT slot, tx_index, transaction_id FROM `+rows+`
+    ORDER BY slot `+direction+`, tx_index `+direction+`,
+             transaction_id `+direction, args, limit, offset)
+	query += `
+) AS p
+JOIN "transaction" AS t ON t.id = p.transaction_id
+JOIN applied_transaction AS a ON a.tx_id = t.id
+ORDER BY p.slot ` + direction + `, p.tx_index ` + direction + `,
+         p.transaction_id ` + direction
+	return query, args
 }
 
 func (s *Store) GetTransactionsByPaymentKey(
@@ -799,20 +873,10 @@ func (s *Store) GetTransactionsByPaymentKey(
 	if err != nil {
 		return nil, err
 	}
-	direction := "DESC"
-	if strings.EqualFold(order, "asc") {
-		direction = "ASC"
-	}
 	rows, args := paymentKeyTransactionRows(paymentKey, from, to)
-	query, args := addLimitOffset(
-		paymentKeyPageQuery(rows, direction), args, limit, offset,
+	query, args := pagedTransactionPositionsQuery(
+		rows, args, order, limit, offset,
 	)
-	query += `
-) AS p
-JOIN "transaction" AS t ON t.id = p.transaction_id
-JOIN applied_transaction AS a ON a.tx_id = t.id
-ORDER BY p.slot ` + direction + `, p.tx_index ` + direction + `,
-         p.transaction_id ` + direction
 	ret, err := s.queryTransactions(ctx, db, query, args)
 	if err != nil {
 		return nil, fmt.Errorf("get txs by payment key: %w", err)

@@ -70,4 +70,31 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 	)
 	require.NoError(t, err)
 	require.Equal(t, 10, got)
+
+	// A page reaches the candidates through the same indexes, whichever side
+	// the planner drives from, and cuts the page before reading any
+	// transaction.
+	for _, order := range []string{"desc", "asc"} {
+		rows, rowArgs := exactAddressTransactionRows(
+			predicate, keyArgs, []byte{0x01}, nil, nil,
+		)
+		pageQuery, pageArgs := pagedTransactionPositionsQuery(
+			rows, rowArgs, order, 3, 8,
+		)
+		plan := explainQueryPlan(t, s, pageQuery, pageArgs...)
+		for _, table := range []string{
+			"address_transaction", "utxo", "utxo_address", "applied_transaction",
+		} {
+			require.NotRegexp(t, `SCAN `+table+`\b`, plan, order)
+		}
+	}
+	page, err := s.GetTransactionsByExactAddress(
+		[]byte{0x01}, []byte{0xaa}, 0, nil, 3, 8, "desc", nil, nil, nil,
+	)
+	require.NoError(t, err)
+	slots := make([]uint64, 0, len(page))
+	for _, tx := range page {
+		slots = append(slots, tx.Slot)
+	}
+	require.Equal(t, []uint64{4000, 2000}, slots)
 }

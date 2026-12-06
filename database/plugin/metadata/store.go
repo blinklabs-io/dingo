@@ -1308,6 +1308,22 @@ type TransactionStore interface {
 		types.Txn,
 	) (int, error)
 
+	// GetTransactionsByExactAddress pages, in (slot, block index) order, the
+	// transactions CountTransactionsByExactAddress counts. It has the same
+	// utxo_address precondition.
+	GetTransactionsByExactAddress(
+		[]byte, // rendered address (Address.String())
+		[]byte, // paymentKey
+		uint8, // credentialTag
+		[]byte, // stakingKey
+		int, // limit
+		int, // offset
+		string, // order (asc|desc)
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) ([]models.Transaction, error)
+
 	// CountTransactionsByPaymentCred returns the total number of
 	// transactions involving the provided payment credential across every
 	// address that carries it, regardless of staking part. paymentScript
