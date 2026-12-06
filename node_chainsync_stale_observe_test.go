@@ -99,8 +99,9 @@ func TestChainsyncObservePeerRollbackSyncWhenStaleRuleActive(t *testing.T) {
 		"a wall-clock-stale peer's rollback passes the apply gate")
 }
 
-// Outside Genesis mode nothing orders observation, so the throughput-friendly
-// asynchronous path is kept.
+// Outside Genesis mode an unadmitted tip observation stays asynchronous, but a
+// rollback is still applied on the callback goroutine: the roll-forwards after
+// it are staged there, and a rollback handled later would undo them.
 func TestChainsyncObservePeerTipAsyncOutsideGenesis(t *testing.T) {
 	t.Parallel()
 	n := newStaleObserveNode(false, 50000)
@@ -111,5 +112,5 @@ func TestChainsyncObservePeerTipAsyncOutsideGenesis(t *testing.T) {
 	handled := n.chainsyncObservePeerRollback(chainselection.PeerRollbackEvent{
 		ConnectionId: staleObserveConnId(),
 	})
-	assert.False(t, handled)
+	assert.True(t, handled)
 }
