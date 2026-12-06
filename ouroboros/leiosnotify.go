@@ -25,6 +25,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -157,6 +158,9 @@ type leiosDeferredAnnouncement struct {
 	raw    []byte
 	source string
 	done   <-chan any
+	// receivedAt is when the header first reached this node. A retry
+	// reports this time, not the retry time, once verification succeeds.
+	receivedAt time.Time
 }
 
 const leiosMaxDeferredAnnouncements = 128
@@ -178,6 +182,12 @@ const (
 
 var errLeiosAnnouncementValidationBudget = errors.New(
 	"leios announcement validation budget exhausted",
+)
+
+// errLeiosAnnouncementInFlight reports that another copy of the same header is
+// still being validated or recorded. It is not a fault of the announcement.
+var errLeiosAnnouncementInFlight = errors.New(
+	"leios announcement is already being validated",
 )
 
 var errLeiosAnnouncementLocalState = errors.New(
@@ -292,19 +302,24 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 	headerRaw []byte,
 ) (bool, func(), error) {
 	o.leiosAnnouncementsMu.Lock()
+	_, inFlight := o.leiosAnnouncementInFlight[key]
 	if previous, exists := o.leiosAnnouncements[key]; exists {
 		o.leiosAnnouncementsMu.Unlock()
 		if previous.ebHash == ebHash && previous.ebSize == ebSize &&
 			bytes.Equal(previous.headerRaw, headerRaw) {
+			if inFlight {
+				// Recorded, but its arrival is not reported yet.
+				return true, nil, errLeiosAnnouncementInFlight
+			}
 			return true, nil, nil
 		}
 		return false, nil, errors.New(
 			"announcement is inconsistent with a previously observed ranking block",
 		)
 	}
-	if _, exists := o.leiosAnnouncementInFlight[key]; exists {
+	if inFlight {
 		o.leiosAnnouncementsMu.Unlock()
-		return true, nil, nil
+		return true, nil, errLeiosAnnouncementInFlight
 	}
 	if len(
 		o.leiosAnnouncementInFlight,
@@ -3012,6 +3027,26 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	deferVerification bool,
 	done <-chan any,
 ) error {
+	err := o.acceptLeiosAnnouncementAt(
+		raw, source, deferVerification, done, time.Now(),
+	)
+	if errors.Is(err, errLeiosAnnouncementInFlight) {
+		return nil
+	}
+	return err
+}
+
+// acceptLeiosAnnouncementAt is acceptLeiosAnnouncementInternal with the time
+// the header reached this node. receivedAt is reported to the vote manager
+// only after the header's cryptography verifies; a deferred header carries
+// its first reception time through every retry.
+func (o *Ouroboros) acceptLeiosAnnouncementAt(
+	raw []byte,
+	source string,
+	deferVerification bool,
+	done <-chan any,
+	receivedAt time.Time,
+) error {
 	if isNilInterface(o.leiosAnnouncementLedger) {
 		return fmt.Errorf(
 			"%w: cannot accept leios announcement without announcement ledger",
@@ -3081,7 +3116,8 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 		headerRaw,
 	)
 	if err != nil {
-		if errors.Is(err, errLeiosAnnouncementValidationBudget) {
+		if alreadyKnown ||
+			errors.Is(err, errLeiosAnnouncementValidationBudget) {
 			announced()
 		}
 		return err
@@ -3155,7 +3191,9 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 		if ledger.IsHeaderVerificationDeferred(err) {
 			announced()
 			if deferVerification {
-				o.deferLeiosAnnouncement(header, raw, source, done)
+				o.deferLeiosAnnouncement(
+					header, raw, source, done, receivedAt,
+				)
 			}
 		}
 		return fmt.Errorf("validate ranking-block header: %w", err)
@@ -3209,8 +3247,37 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	}
 	if err == nil {
 		announced()
+		o.observeLeiosAnnouncementArrival(
+			header,
+			ebHash,
+			o.earliestDeferredLeiosReception(header, receivedAt),
+		)
 	}
 	return err
+}
+
+// observeLeiosAnnouncementArrival tells the vote manager when an accepted
+// announcement's ranking-block header reached this node, so the CIP-164
+// L_hdr check is timed from that arrival rather than from the later chainsync
+// admission of the same header. It must only be called once
+// ValidateLeiosAnnouncementHeader has verified the header's cryptography and
+// classified its op-cert counter as fresh: that is the same authentication
+// the chain requires before a header can arm a vote (chain.AddBlockHeader).
+// The vote manager never arms a vote from this call.
+func (o *Ouroboros) observeLeiosAnnouncementArrival(
+	header *gdijkstra.DijkstraBlockHeader,
+	ebHash lcommon.Blake2b256,
+	receivedAt time.Time,
+) {
+	if o.leiosVotes == nil {
+		return
+	}
+	o.leiosVotes.ObserveAnnouncementArrival(
+		header.SlotNumber(),
+		lcommon.NewBlake2b256(header.Hash().Bytes()),
+		ebHash,
+		receivedAt,
+	)
 }
 
 func (o *Ouroboros) deferLeiosAnnouncement(
@@ -3218,6 +3285,7 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 	raw []byte,
 	source string,
 	done <-chan any,
+	receivedAt time.Time,
 ) {
 	key := fmt.Sprintf("%s:%x", source, header.Hash().Bytes())
 	o.leiosDeferredMu.Lock()
@@ -3248,7 +3316,29 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 	}
 	o.leiosDeferredAnnouncements[key] = leiosDeferredAnnouncement{
 		raw: append([]byte(nil), raw...), source: source, done: done,
+		receivedAt: receivedAt,
 	}
+}
+
+// earliestDeferredLeiosReception returns the earliest time this header was
+// received: receivedAt, or the stamp of any still-deferred copy of the same
+// header (same hash, so the same bytes). It is called only once the header
+// has verified, so an unverified copy's stamp is never reported on its own.
+func (o *Ouroboros) earliestDeferredLeiosReception(
+	header *gdijkstra.DijkstraBlockHeader,
+	receivedAt time.Time,
+) time.Time {
+	suffix := fmt.Sprintf(":%x", header.Hash().Bytes())
+	o.leiosDeferredMu.Lock()
+	defer o.leiosDeferredMu.Unlock()
+	for key, entry := range o.leiosDeferredAnnouncements {
+		if strings.HasSuffix(key, suffix) &&
+			!entry.receivedAt.IsZero() &&
+			entry.receivedAt.Before(receivedAt) {
+			receivedAt = entry.receivedAt
+		}
+	}
+	return receivedAt
 }
 
 func leiosAnnouncementSourceClosed(done <-chan any) bool {
@@ -3291,12 +3381,19 @@ func (o *Ouroboros) retryDeferredLeiosAnnouncements() {
 			o.dropDeferredLeiosAnnouncements(announcement.source)
 			continue
 		}
-		err := o.acceptLeiosAnnouncementInternal(
+		err := o.acceptLeiosAnnouncementAt(
 			announcement.raw,
 			announcement.source,
 			false,
 			announcement.done,
+			announcement.receivedAt,
 		)
+		if errors.Is(err, errLeiosAnnouncementInFlight) {
+			// Another copy of this header is being validated. It reports the
+			// earliest deferred stamp when it verifies, and this entry must
+			// be retried if it does not.
+			continue
+		}
 		if err == nil || !ledger.IsHeaderVerificationDeferred(err) {
 			o.leiosDeferredMu.Lock()
 			if current, ok := o.leiosDeferredAnnouncements[key]; ok &&
