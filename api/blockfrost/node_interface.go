@@ -1225,9 +1225,10 @@ type AccountDelegationHistoryInfo struct {
 // AccountRegistrationHistoryInfo holds a stake-account
 // registration history row.
 type AccountRegistrationHistoryInfo struct {
-	TxHash      string
-	Action      string
-	Deposit     string
+	TxHash string
+	Action string
+	// Deposit is nil for a deregistration.
+	Deposit     *string
 	TxSlot      int64
 	BlockTime   int64
 	BlockHeight int64

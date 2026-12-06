@@ -631,11 +631,12 @@ func TestCompatAccountRegistrationHistoryResponse(
 ) {
 	t.Parallel()
 
+	deposit := "2000000"
 	ours := []AccountRegistrationHistoryResponse{
 		{
 			TxHash:      "abc123",
 			Action:      "registered",
-			Deposit:     "2000000",
+			Deposit:     &deposit,
 			TxSlot:      123456,
 			BlockTime:   1700000000,
 			BlockHeight: 9876,
@@ -643,7 +644,6 @@ func TestCompatAccountRegistrationHistoryResponse(
 		{
 			TxHash:      "def456",
 			Action:      "deregistered",
-			Deposit:     "2000000",
 			TxSlot:      223456,
 			BlockTime:   1700000100,
 			BlockHeight: 9999,
@@ -674,8 +674,8 @@ func TestCompatAccountRegistrationHistoryResponse(
 	var rawItems []map[string]any
 	require.NoError(t, json.Unmarshal(data, &rawItems))
 	require.Len(t, rawItems, 2)
-	assert.Equal(t, ours[0].Deposit, rawItems[0]["deposit"])
-	assert.Equal(t, ours[1].Deposit, rawItems[1]["deposit"])
+	assert.Equal(t, deposit, rawItems[0]["deposit"])
+	assert.Nil(t, rawItems[1]["deposit"])
 }
 
 // TestCompatAccountRewardHistoryResponse verifies that

@@ -700,12 +700,12 @@ type AccountDelegationHistoryResponse struct {
 // AccountRegistrationHistoryResponse represents a
 // stake-account registration history row.
 type AccountRegistrationHistoryResponse struct {
-	TxHash      string `json:"tx_hash"`
-	Action      string `json:"action"`
-	Deposit     string `json:"deposit"`
-	TxSlot      int64  `json:"tx_slot"`
-	BlockTime   int64  `json:"block_time"`
-	BlockHeight int64  `json:"block_height"`
+	TxHash      string  `json:"tx_hash"`
+	Action      string  `json:"action"`
+	Deposit     *string `json:"deposit"`
+	TxSlot      int64   `json:"tx_slot"`
+	BlockTime   int64   `json:"block_time"`
+	BlockHeight int64   `json:"block_height"`
 }
 
 // AccountRewardHistoryResponse represents a stake-account
