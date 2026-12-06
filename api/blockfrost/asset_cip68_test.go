@@ -138,6 +138,18 @@ func TestCIP68MetadataRules(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "fffe", got["name"])
 	})
+	// Preprod 7badd4d4...726f737423303139's reference datum keys the text
+	// "deadbeef" and then the bytes 0xdeadbeef, which render alike; the later
+	// one wins, as it does when Blockfrost assigns them to one object.
+	t.Run("keys rendering alike keep the later value", func(t *testing.T) {
+		got, _, _, ok := cip68Metadata(constr(metadata(
+			name, image,
+			[2]any{[]byte("deadbeef"), []byte("ano")},
+			[2]any{[]byte{0xde, 0xad, 0xbe, 0xef}, []byte("ne")},
+		), encode(2)), "nft")
+		require.True(t, ok)
+		assert.Equal(t, "426e65", got["deadbeef"])
+	})
 	for label, tc := range map[string]struct {
 		datum    []byte
 		standard string

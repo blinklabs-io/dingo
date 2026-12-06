@@ -235,14 +235,19 @@ func cip68Metadata(
 	}
 	scheme := cip68Fields[standard]
 	metadata = make(map[string]any, len(pairs))
+	// Blockfrost looks a key's value up by the key, which yields the first
+	// value of a repeated key, then assigns it to the rendered key, so of two
+	// distinct keys rendering alike (text "ab" and bytes 0xab) the later wins.
+	seen := make(map[string]struct{}, len(pairs))
 	for _, pair := range pairs {
 		key, err := cip68Key(pair[0])
 		if err != nil {
 			return nil, "", nil, false
 		}
-		if _, dup := metadata[key]; dup {
+		if _, dup := seen[string(pair[0])]; dup {
 			continue
 		}
+		seen[string(pair[0])] = struct{}{}
 		field, known := scheme[key]
 		value, converted := any(nil), false
 		if known {
