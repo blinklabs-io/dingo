@@ -1412,15 +1412,30 @@ func proposalsAt(
 	return ret
 }
 
-func TestQueryShelleyGetProposals_PinnedPointAnswersAtThatPoint(
+// TestQueryShelleyGetProposals_PinnedPointAnswersAsItsEpochBegan pins that a
+// pinned point is answered with the proposals and votes as they stood when
+// the point's epoch began, the copy the DRep pulser took at that boundary.
+func TestQueryShelleyGetProposals_PinnedPointAnswersAsItsEpochBegan(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
-	enacted := seedProposalAt(t, db, 0x71, 100)
-	dropped := seedProposalAt(t, db, 0x81, 100)
+	// Epoch e begins at slot 100*e.
+	for epoch := range uint64(7) {
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			epoch*100, epoch, nil, nil, nil, nil,
+			eras.ConwayEraDesc.Id, 1, 100, nil,
+		))
+	}
+	ls.currentEpoch = models.Epoch{EpochId: 6, StartSlot: 600}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(650, repeatedBytes(32, 0x0E)),
+	}, nil))
+	enacted := seedProposalAt(t, db, 0x71, 50)
+	dropped := seedProposalAt(t, db, 0x81, 50)
 	seedProposalAt(t, db, 0x91, 300)
 	voter := repeatedBytes(28, 0x75)
 	require.NoError(t, seedDB(t, db).SetGovernanceVote(t.Context(), &models.GovernanceVote{
@@ -1467,28 +1482,28 @@ func TestQueryShelleyGetProposals_PinnedPointAnswersAtThatPoint(
 		want map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote
 	}{
 		{
-			name: "before any vote",
-			at:   QueryPoint{Slot: 120},
+			name: "vote cast within the epoch",
+			at:   QueryPoint{Slot: 180},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: none, 0x81: none,
 			},
 		},
 		{
 			name: "first vote",
-			at:   QueryPoint{Slot: 200},
+			at:   QueryPoint{Slot: 250},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: yes, 0x81: none,
 			},
 		},
 		{
-			name: "replaced vote, third proposal, expired not dropped",
+			name: "vote replaced and proposal submitted within the epoch",
 			at:   QueryPoint{Slot: 380},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
-				0x71: no, 0x81: none, 0x91: none,
+				0x71: yes, 0x81: none,
 			},
 		},
 		{
-			name: "dropped",
+			name: "dropped at the boundary",
 			at:   QueryPoint{Slot: 450},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: no, 0x91: none,
@@ -1776,6 +1791,9 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 		Amount: 500_000_000,
 	}, 500, 5, 500_000_000)
 	seedProposalAt(t, db, 0xA1, 500)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 1000, nil,
+	))
 	hash := repeatedBytes(32, 0x59)
 	seedBlockAtSlot(t, ls, 300, hash)
 	require.NoError(t, db.SetTip(ochainsync.Tip{

@@ -2569,6 +2569,8 @@ func TestQueryShelleyGetProposalsReturnsDepositProcedure(t *testing.T) {
 	}, nil))
 	ls := &LedgerState{db: db}
 	fxAttachLedgerDB(t, ls)
+	// The proposal and vote precede the boundary that opened the epoch.
+	ls.currentEpoch = models.Epoch{EpochId: 1, StartSlot: 200}
 	ls.publishSnapshotsLocked()
 
 	result, err := ls.queryShelleyGetProposals(context.Background(), nil, QueryPoint{}, nil)
