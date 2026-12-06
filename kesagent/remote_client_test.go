@@ -481,6 +481,82 @@ func TestRemoteClientOffersRotatedOpCertToKeySelectingAgent(t *testing.T) {
 	require.Empty(t, got[1])
 }
 
+// An agent serving several profiles selects one by the request's KES vkey or
+// by name, as bursa's does, and refuses a request carrying neither. After a
+// rotation the node's key selects nothing, so only the profile name still
+// identifies its pool: with Profile set the retry is answered with the
+// rotated opcert, and with it unset the node reports that Profile is needed.
+func TestRemoteClientRotationOnMultiProfileAgent(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	local, err := bursa.DecodeOpCert(opCert)
+	require.NoError(t, err)
+	newVKey := bytes.Repeat([]byte{7}, ed25519.PublicKeySize)
+	newer, err := cbor.Encode([]any{
+		[]any{newVKey, local.IssueNumber + 1, local.KESPeriod, local.ColdSig},
+		local.ColdVKey,
+	})
+	require.NoError(t, err)
+	for _, profile := range []string{"pool-a", ""} {
+		a := startFakeRemoteAgentOn(
+			t, fakePlainTCP, testCert{}, skeyData, vkey, opCert,
+		)
+		a.admitFix = func(r *attestationResponse) {
+			sent := a.admittedKESVKeys()
+			names := a.admittedProfiles()
+			key, name := sent[len(sent)-1], names[len(names)-1]
+			refuse := ""
+			switch {
+			case len(key) != 0 && !bytes.Equal(key, newVKey):
+				refuse = "kesagent: unknown profile: no active key matches"
+			case len(key) == 0 && name == "":
+				refuse = "kesagent: request does not select a profile"
+			case len(key) == 0 && name != "pool-a":
+				refuse = "kesagent: unknown profile"
+			}
+			if refuse != "" {
+				*r = attestationResponse{
+					Type:     "attestation_response",
+					Protocol: AttestedProtocolID,
+					Nonce:    r.Nonce,
+					Provider: r.Provider,
+					Error:    refuse,
+				}
+				return
+			}
+			r.KESVKey = newVKey
+			r.OpCert = newer
+		}
+		offers := make(chan []byte, 2)
+		c, err := NewRemoteClient(RemoteConfig{
+			Address:       a.addr,
+			Plaintext:     true,
+			Profile:       profile,
+			KESVKey:       vkey,
+			OpCert:        opCert,
+			SignTimeout:   2 * time.Second,
+			OnNewerOpCert: func(b []byte) { offers <- b },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		err = c.Prepare()
+		require.ErrorIs(t, err, ErrRemoteAdmission)
+		require.Equal(t, []string{profile, profile}, a.admittedProfiles())
+		if profile == "" {
+			require.ErrorIs(t, err, ErrRemoteProfileUnset)
+			require.Empty(t, offers)
+			continue
+		}
+		require.NotErrorIs(t, err, ErrRemoteProfileUnset)
+		select {
+		case got := <-offers:
+			require.Equal(t, newer, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("rotated opcert was never offered")
+		}
+	}
+}
+
 // A retry without the KES vkey that fails on its own keeps the refusal that
 // caused it: the error still reports the agent's reason and ErrRemoteAdmission.
 func TestRemoteClientAdmissionRetryKeepsTheRefusal(t *testing.T) {

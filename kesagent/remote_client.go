@@ -74,6 +74,16 @@ var ErrServerPinMismatch = errors.New(
 // does not admit the session.
 var ErrRemoteAdmission = errors.New("kesagent: remote agent admission failed")
 
+// ErrRemoteProfileUnset joins an admission failure when the agent also
+// refused the retry without the KES vkey and no Profile is set. An agent
+// serving several profiles cannot tell which one a rotated node belongs to
+// without its name, so it cannot report the rotated operational certificate.
+var ErrRemoteProfileUnset = errors.New(
+	"kesagent: the remote agent refused a request with no KES key and no " +
+		"profile; an agent serving several profiles needs Profile set to " +
+		"report a rotated operational certificate",
+)
+
 // RemoteConfig configures a RemoteClient.
 type RemoteConfig struct {
 	// Address is the agent's remote sign listener, host:port.
@@ -98,8 +108,12 @@ type RemoteConfig struct {
 	Plaintext bool
 	// Profile names the agent profile this node signs for, sent in the
 	// admission request. An agent that serves several pools on one listener
-	// binds the session to it; empty sends none, for an agent with one
-	// profile.
+	// binds the session to it. The agent also selects a profile by the
+	// request's KES vkey, but after a rotation that key selects nothing and
+	// the name is the only selector left, so a node signing through an agent
+	// with several profiles needs Profile set to pick up a rotated
+	// operational certificate. Empty sends none, which suffices for an agent
+	// with one profile.
 	Profile string
 	// Provider is the attestation provider the agent must report. Only
 	// ProviderNone is supported; empty means ProviderNone.
@@ -615,10 +629,16 @@ func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
 		// current operational certificate, which checkAdmission offers to
 		// OnNewerOpCert. checkAdmission still compares the agent's key and
 		// certificate locally, so the retry admits nothing new.
-		retry, _, retryErr := c.admitOnce(ctx, false)
+		retry, retryRefused, retryErr := c.admitOnce(ctx, false)
 		if retryErr != nil {
 			// Keep the refusal: it carries ErrRemoteAdmission and the
 			// agent's reason, which a retry failing on its own would hide.
+			if retryRefused && c.cfg.Profile == "" {
+				// With neither selector an agent serving several
+				// profiles cannot pick this node's, so say what
+				// would let it.
+				return nil, errors.Join(err, retryErr, ErrRemoteProfileUnset)
+			}
 			return nil, errors.Join(err, retryErr)
 		}
 		return retry, nil
