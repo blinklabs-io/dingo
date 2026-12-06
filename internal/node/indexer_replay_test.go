@@ -26,7 +26,10 @@ import (
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	mockfixtures "github.com/blinklabs-io/ouroboros-mock/fixtures"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,4 +183,57 @@ func TestIndexBlocksWritesBlockNonces(t *testing.T) {
 		got = append(got, row.Slot)
 	}
 	require.Equal(t, []uint64{0, 1, 2}, got)
+}
+
+// Byron blocks carry no evolving nonce, but they still get a block_nonce row:
+// the row is the block's entry in the IndexerDB's block index, which the
+// Blockfrost epoch block counts and lists read, Byron epochs included.
+func TestIndexBlocksWritesByronBlockRows(t *testing.T) {
+	t.Parallel()
+	nodeCfg := &cardano.CardanoNodeConfig{
+		ShelleyGenesisHash: strings.Repeat("ab", 32),
+	}
+	db := newIndexerTestDB(t)
+	require.NoError(t, db.SetEpoch(
+		0, 0, nil, nil, nil, nil,
+		eras.ByronEraDesc.Id, 20000, byron.ByronSlotsPerEpoch, nil,
+	))
+	ebb, err := mockfixtures.NewBlockBuilder(byron.EraByron).
+		WithSlot(0).
+		Build()
+	require.NoError(t, err)
+	main, err := mockfixtures.NewBlockBuilder(byron.EraByron).
+		WithByronMainBlock().
+		WithSlot(2).
+		WithBlockNumber(1).
+		WithPreviousHash(ebb.Hash()).
+		Build()
+	require.NoError(t, err)
+	var blocks []models.Block
+	for _, block := range []gledger.Block{ebb, main} {
+		blocks = append(blocks, models.Block{
+			Slot:     block.SlotNumber(),
+			Hash:     block.Hash().Bytes(),
+			PrevHash: block.PrevHash().Bytes(),
+			Number:   block.BlockNumber(),
+			Cbor:     block.Cbor(),
+			Type:     uint(block.Type()),
+		})
+	}
+	bf := NewBackfill(
+		db, nodeCfg, slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	bf.SetDelegatorInactivityEnabled(false)
+	require.NoError(t, indexDecodeTestBlocks(t.Context(), db, bf, blocks))
+
+	rows, err := db.Metadata().GetBlockNoncesInSlotRange(0, 100, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	for i, row := range rows {
+		require.Equal(t, blocks[i].Hash, row.Hash)
+		require.Equal(t, blocks[i].Slot, row.Slot)
+		require.Empty(t, row.Nonce)
+	}
+	require.True(t, rows[0].IsCheckpoint)
+	require.False(t, rows[1].IsCheckpoint)
 }
