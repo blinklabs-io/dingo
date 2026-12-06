@@ -75,6 +75,23 @@ func PrototypeVoteMessageBytes(announcingRbHash lcommon.Blake2b256) []byte {
 	return append(msg, announcingRbHash.Bytes()...)
 }
 
+// PrototypeCertificateMessages returns the messages a prototype certificate's
+// aggregate signature may cover for the ranking block that announced the
+// endorser block: the CBOR byte-string encoding that PrototypeVoteMessageBytes
+// returns, then the bare 32-byte hash. The Musashi chain's early epochs
+// certify the bare hash, while the CBOR encoding is the reference's
+// SignableRepresentation for RbHash, so a node replaying the chain from
+// genesis must accept both. Either way the signature covers the same ranking
+// block hash.
+func PrototypeCertificateMessages(
+	announcingRbHash lcommon.Blake2b256,
+) [][]byte {
+	return [][]byte{
+		PrototypeVoteMessageBytes(announcingRbHash),
+		announcingRbHash.Bytes(),
+	}
+}
+
 // VoteMessageBytes returns the signed message of a vote in the earlier
 // CIP-0164 draft shape, [slot, eb_hash, voter_id, signature], which
 // LeiosNotify offers may still carry: the big-endian slot followed by the

@@ -1455,12 +1455,16 @@ func (m *VoteManager) KeyProofDomain() lcommon.DijkstraBlsProofDomain {
 // block admission is strict: every selected signer must have a verified key.
 // A verdict on the certificate wraps ErrInvalidCertificate; an error that does
 // not means the committee, its keys, or its threshold could not be resolved.
+// The signature is valid when it covers any one of messages.
 func (m *VoteManager) ValidateDijkstraCertificate(
 	epoch uint64,
 	signers []byte,
 	aggregatedSignature []byte,
-	message []byte,
+	messages ...[]byte,
 ) error {
+	if len(messages) == 0 {
+		return errors.New("no certificate message to verify against")
+	}
 	entry, err := m.committeeAndParamsForEpoch(epoch)
 	if err != nil {
 		return fmt.Errorf("resolve Leios committee for epoch %d: %w", epoch, err)
@@ -1508,14 +1512,22 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 	if !quorumMet {
 		return fmt.Errorf("%w: %w", ErrInvalidCertificate, ErrQuorumNotMet)
 	}
-	if err := VerifyAggregateSignature(signerPubs, message, aggregatedSignature); err != nil {
-		return fmt.Errorf(
-			"%w: verify aggregate signature: %w",
-			ErrInvalidCertificate,
-			err,
+	var verifyErr error
+	for _, message := range messages {
+		verifyErr = VerifyAggregateSignature(
+			signerPubs,
+			message,
+			aggregatedSignature,
 		)
+		if verifyErr == nil {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf(
+		"%w: verify aggregate signature: %w",
+		ErrInvalidCertificate,
+		verifyErr,
+	)
 }
 
 // committeeAndParamsForEpoch returns the memoized epochEntry (committee,
