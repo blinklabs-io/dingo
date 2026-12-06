@@ -276,3 +276,11 @@ func TestDecodeChainsyncHeaderAcceptsMusashiTenFieldConwayHeader(t *testing.T) {
 	require.Equal(t, block.Hash().String(), header.Hash().String())
 	require.Equal(t, uint64(42), header.SlotNumber())
 }
+
+func TestHasLeiosExtendedConwayHeaderBodyRejectsTrailingBytes(t *testing.T) {
+	t.Parallel()
+	raw, err := cbor.Encode([]any{make([]any, 12), []byte{1}})
+	require.NoError(t, err)
+	require.True(t, hasLeiosExtendedConwayHeaderBody(raw))
+	require.False(t, hasLeiosExtendedConwayHeaderBody(append(raw, 0x00)))
+}

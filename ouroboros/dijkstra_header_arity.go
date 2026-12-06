@@ -32,8 +32,8 @@ var errDijkstraHeaderWithoutLeios = errors.New(
 // (cardano-node 11.2.0 on DijkstraNet) or those plus leios_certified and
 // leios_announcement. Musashi runs the Leios prototype, whose Dijkstra-tagged
 // headers always carry the two Leios fields, so on Musashi dingo rejects the
-// ten-field form there. Its Conway-tagged headers are standard ten-field
-// Conway headers and are not subject to this rule.
+// ten-field form there. Its Conway-tagged headers accept the ten-field body
+// as well as the twelve-field body, and this rule does not apply to them.
 func (o *Ouroboros) requiresLeiosDijkstraHeader() bool {
 	return o.config.NetworkMagic == ouroboros.NetworkCardanoMusashi.NetworkMagic
 }
@@ -52,7 +52,8 @@ func requireLeiosHeaderExtension(header gledger.BlockHeader) error {
 // the twelve-field body of a Conway-tagged header carrying the Leios fields.
 func hasLeiosExtendedConwayHeaderBody(raw []byte) bool {
 	var parts []cbor.RawMessage
-	if _, err := cbor.Decode(raw, &parts); err != nil || len(parts) != 2 {
+	n, err := cbor.Decode(raw, &parts)
+	if err != nil || n != len(raw) || len(parts) != 2 {
 		return false
 	}
 	var body []cbor.RawMessage
