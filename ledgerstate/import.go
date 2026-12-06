@@ -1616,7 +1616,9 @@ func poolImportModels(
 
 	relays := make([]models.PoolRegistrationRelay, 0, len(pool.Relays))
 	for _, r := range pool.Relays {
+		relayType := int(r.Type)
 		relay := models.PoolRegistrationRelay{
+			Type:     &relayType,
 			Port:     uint(r.Port),
 			Hostname: r.Hostname,
 		}
