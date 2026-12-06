@@ -173,12 +173,13 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 			),
 			Stake:      stakes[string(relay.PoolKeyHash)],
 			StakeKnown: known && err == nil,
-			// The relay row stores no relay type, so a hostname with no port
-			// is treated as MultiHostName. A SingleHostName registered with
-			// a null port matches too; its SRV lookup finds nothing and it
-			// falls back to the default port it would have dialed anyway.
+			// A hostname with no port is treated as MultiHostName. A
+			// SingleHostName registered with a null port matches too; its
+			// SRV lookup finds nothing and it falls back to the default
+			// port it would have dialed anyway. The ledger allows port 0,
+			// so the stored presence, not the value, tells it from none.
 			IsMultiHost: relay.Hostname != "" &&
-				relay.Port == 0 &&
+				!relay.HasPort() &&
 				relay.Ipv4 == nil &&
 				relay.Ipv6 == nil,
 		}

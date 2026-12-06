@@ -24,15 +24,18 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
 // TestPoolRegistrationKeepsRelayPortAndMetadataPresence pins that a stored
 // registration keeps a relay port 0 apart from an absent port, and metadata
 // with an empty URL and an empty hash apart from absent metadata, through the
-// certificate and the import write paths and both registration loaders. The
-// ledger allows both (conway.cddl port = uint .le 65535 inside port / nil;
-// pool_metadata = [url, bytes] with url text .size (0 .. 128)).
+// certificate and the import write paths, both registration loaders and the
+// active-relay reader. The ledger allows both (conway.cddl port = uint .le
+// 65535 inside port / nil; pool_metadata = [url, bytes] with url
+// text .size (0 .. 128)).
 func TestPoolRegistrationKeepsRelayPortAndMetadataPresence(t *testing.T) {
 	t.Parallel()
 	zero := uint32(0)
@@ -123,6 +126,20 @@ func TestPoolRegistrationKeepsRelayPortAndMetadataPresence(t *testing.T) {
 						require.Empty(t, certs[0].PoolMetadata.Url)
 						require.Empty(t, certs[0].PoolMetadata.Hash)
 					}
+					// GetActivePoolRelays feeds ledger peer discovery, which
+					// classes a relay with no port as MultiHostName, so it
+					// has to carry the port presence too.
+					require.NoError(t, store.SetEpoch(
+						0, 0, nil, nil, nil, nil, 6, 1, 1000, nil,
+					))
+					require.NoError(t, store.SetTip(ochainsync.Tip{
+						Point: ocommon.NewPoint(20, make([]byte, 32)),
+					}, nil))
+					active, err := store.GetActivePoolRelays(nil)
+					require.NoError(t, err)
+					require.Len(t, active, 1)
+					require.NotNil(t, active[0].PortPresent)
+					require.Equal(t, port != nil, active[0].HasPort())
 				})
 			}
 		}
