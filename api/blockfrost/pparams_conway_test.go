@@ -320,10 +320,16 @@ func TestProtocolParamsResponseShelleyGovernanceNull(t *testing.T) {
 		"committee_min_size",
 		"gov_action_deposit",
 		"min_fee_ref_script_cost_per_byte",
-		"cost_models_raw",
 	} {
 		value, present := decoded[key]
 		require.Truef(t, present, "expected key %q in response", key)
 		assert.Nilf(t, value, "expected key %q to be null", key)
 	}
+	// Blockfrost leaves cost_models_raw out of an epoch without cost models
+	// rather than reporting it as null, unlike cost_models.
+	_, present := decoded["cost_models_raw"]
+	assert.False(t, present, "cost_models_raw must be absent before Alonzo")
+	value, present := decoded["cost_models"]
+	require.True(t, present, "cost_models must stay present")
+	assert.Nil(t, value)
 }
