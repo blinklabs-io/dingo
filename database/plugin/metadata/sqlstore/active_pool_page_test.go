@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -185,6 +186,57 @@ func TestGetDrepsPageKeepsPredefinedDrepsUnexpired(t *testing.T) {
 	)
 }
 
+func TestGetDrepsPagePagesUnregisteredCredentialsFirstSeenTogether(
+	t *testing.T,
+) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	low := bytes.Repeat([]byte{0x11}, 28)
+	high := bytes.Repeat([]byte{0x22}, 28)
+	for _, credential := range [][]byte{high, low} {
+		_, err := store.writeDB.Exec(`
+INSERT INTO vote_delegation (drep, drep_type, added_slot) VALUES (?, 0, 5)`,
+			credential)
+		require.NoError(t, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		query    models.DrepListPageQuery
+		expected [][]byte
+	}{
+		{"ascending", models.DrepListPageQuery{}, [][]byte{low, high}},
+		{
+			"descending",
+			models.DrepListPageQuery{Descending: true},
+			[][]byte{high, low},
+		},
+		{
+			"amount ascending",
+			models.DrepListPageQuery{OrderByAmount: true},
+			[][]byte{low, high},
+		},
+		{
+			"amount descending",
+			models.DrepListPageQuery{OrderByAmount: true, Descending: true},
+			[][]byte{low, high},
+		},
+	} {
+		var got [][]byte
+		for offset := range tc.expected {
+			query := tc.query
+			query.Limit = 1
+			query.Offset = offset
+			page, total, err := store.GetDrepsPage(query, nil)
+			require.NoError(t, err, tc.name)
+			require.Equal(t, 2, total, tc.name)
+			require.Len(t, page, 1, tc.name)
+			require.True(t, page[0].Unregistered, tc.name)
+			got = append(got, page[0].Credential)
+		}
+		require.Equal(t, tc.expected, got, tc.name)
+	}
+}
+
 func TestGetDrepsPageOrdersByVotingPowerBeforePaging(t *testing.T) {
 	t.Parallel()
 	store := newDepositHeldStore(t)
@@ -291,4 +343,191 @@ INSERT INTO account (
 	require.Len(t, page, 1)
 	require.Equal(t, credential, page[0].Credential)
 	require.Zero(t, page[0].Amount)
+}
+
+func TestGetDrepsPageExpiresAtLedgerExpiry(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	credential := bytes.Repeat([]byte{0x55}, 28)
+	// Dormant epochs moved the ledger expiry to 20, past last activity plus
+	// drep_activity (7): the ledger still counts the DRep's stake at epoch 10.
+	_, err := store.writeDB.Exec(`
+INSERT INTO drep (
+    credential, added_slot, last_activity_epoch, expiry_epoch, active
+) VALUES (?, 100, 5, 20, TRUE)`, credential)
+	require.NoError(t, err)
+	expired := false
+	page, total, err := store.GetDrepsPage(models.DrepListPageQuery{
+		CurrentEpoch:     10,
+		InactivityPeriod: 2,
+		InactivityKnown:  true,
+		Expired:          &expired,
+		Limit:            10,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, page, 1)
+	require.Equal(t, credential, page[0].Credential)
+}
+
+func TestGetDrepsPageListsRetirementAndUnregisteredDreps(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	_, err := store.writeDB.Exec(`
+INSERT INTO epoch (epoch_id, start_slot, length_in_slots)
+VALUES (0, 0, 100), (1, 100, 100), (2, 200, 100)`)
+	require.NoError(t, err)
+	retiredCredential := bytes.Repeat([]byte{0x11}, 28)
+	_, err = store.writeDB.Exec(`
+INSERT INTO drep (
+    credential, added_slot, last_activity_epoch, expiry_epoch, active
+) VALUES (?, 250, 1, 0, FALSE)`, retiredCredential)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(`
+INSERT INTO deregistration_drep (drep_credential, credential_tag, added_slot)
+VALUES (?, 0, 250)`, retiredCredential)
+	require.NoError(t, err)
+	// Made inactive without a deregistration certificate: its added_slot is
+	// its last update, not a retirement.
+	deactivatedCredential := bytes.Repeat([]byte{0x33}, 28)
+	_, err = store.writeDB.Exec(`
+INSERT INTO drep (
+    credential, added_slot, last_activity_epoch, expiry_epoch, active
+) VALUES (?, 260, 1, 0, FALSE)`, deactivatedCredential)
+	require.NoError(t, err)
+	delegatedOnly := bytes.Repeat([]byte{0x22}, 28)
+	_, err = store.writeDB.Exec(`
+INSERT INTO vote_delegation (drep, drep_type, added_slot)
+VALUES (?, 0, 150)`, delegatedOnly)
+	require.NoError(t, err)
+
+	page, total, err := store.GetDrepsPage(models.DrepListPageQuery{
+		CurrentEpoch:     50,
+		InactivityPeriod: 2,
+		InactivityKnown:  true,
+		Limit:            10,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 3, total)
+	require.Len(t, page, 3)
+	require.Equal(t, delegatedOnly, page[0].Credential)
+	require.True(t, page[0].Unregistered)
+	require.Equal(t, retiredCredential, page[1].Credential)
+	require.False(t, page[1].Unregistered)
+	require.Equal(t, uint64(2), page[1].RetirementEpoch)
+	require.Equal(t, deactivatedCredential, page[2].Credential)
+	require.Zero(t, page[2].RetirementEpoch)
+
+	retired, expired := false, false
+	page, total, err = store.GetDrepsPage(models.DrepListPageQuery{
+		CurrentEpoch:     50,
+		InactivityPeriod: 2,
+		InactivityKnown:  true,
+		Retired:          &retired,
+		Expired:          &expired,
+		Limit:            10,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, page, 1)
+	require.Equal(t, delegatedOnly, page[0].Credential)
+}
+
+func TestGetDRepDelegatorStakesOrdersPredefinedByDelegation(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	early := bytes.Repeat([]byte{0x01}, 28)
+	late := bytes.Repeat([]byte{0x02}, 28)
+	// early delegated first, then a pool delegation at slot 300 moved its
+	// account's added_slot past late's.
+	for _, row := range []struct {
+		key         []byte
+		addedSlot   int
+		certificate int
+	}{{early, 300, 10}, {late, 200, 20}} {
+		_, err := store.writeDB.Exec(`
+INSERT INTO account (staking_key, credential_tag, drep_type, active, added_slot)
+VALUES (?, 0, ?, TRUE, ?)`, row.key, models.DrepTypeAlwaysAbstain, row.addedSlot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO vote_delegation (
+    staking_key, credential_tag, drep_type, certificate_id, added_slot
+) VALUES (?, 0, ?, ?, ?)`, row.key, models.DrepTypeAlwaysAbstain,
+			row.certificate, row.certificate*10)
+		require.NoError(t, err)
+	}
+	predefined := uint64(models.DrepTypeAlwaysAbstain)
+	for _, test := range []struct {
+		order string
+		want  [][]byte
+	}{{"asc", [][]byte{early, late}}, {"desc", [][]byte{late, early}}} {
+		rows, total, err := store.GetDRepDelegatorStakes(
+			0, nil, &predefined, 10, 0, test.order, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 2, total)
+		got := make([][]byte, 0, len(rows))
+		for _, row := range rows {
+			got = append(got, row.StakingKey)
+		}
+		require.Equal(t, test.want, got, test.order)
+	}
+}
+
+func TestGetDRepDelegatorStakesOrdersPredefinedByChainPosition(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	first := bytes.Repeat([]byte{0x01}, 28)
+	second := bytes.Repeat([]byte{0x02}, 28)
+	third := bytes.Repeat([]byte{0x03}, 28)
+	// Certificate ids run against chain order: second is ingested before
+	// first, and third precedes second in the same slot only by block
+	// index, against staking-key order.
+	for _, row := range []struct {
+		key        []byte
+		certID     int
+		slot       int
+		blockIndex int
+	}{{third, 2, 200, 0}, {second, 1, 200, 1}, {first, 3, 100, 0}} {
+		txResult, err := testutil.ExecTransactionInsert(store.writeDB,
+			`INSERT INTO "transaction" (slot, block_index) VALUES (?, ?)`,
+			row.slot, row.blockIndex,
+		)
+		require.NoError(t, err)
+		txID, err := txResult.LastInsertId()
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO certs (id, transaction_id, slot, cert_index) VALUES (?, ?, ?, 0)`,
+			row.certID, txID, row.slot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO account (staking_key, credential_tag, drep_type, active, added_slot)
+VALUES (?, 0, ?, TRUE, ?)`, row.key, models.DrepTypeAlwaysNoConfidence, row.slot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO vote_delegation (
+    staking_key, credential_tag, drep_type, certificate_id, added_slot
+) VALUES (?, 0, ?, ?, ?)`, row.key, models.DrepTypeAlwaysNoConfidence,
+			row.certID, row.slot)
+		require.NoError(t, err)
+	}
+	predefined := uint64(models.DrepTypeAlwaysNoConfidence)
+	for _, test := range []struct {
+		order string
+		want  [][]byte
+	}{
+		{"asc", [][]byte{first, third, second}},
+		{"desc", [][]byte{second, third, first}},
+	} {
+		rows, total, err := store.GetDRepDelegatorStakes(
+			0, nil, &predefined, 10, 0, test.order, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 3, total)
+		got := make([][]byte, 0, len(rows))
+		for _, row := range rows {
+			got = append(got, row.StakingKey)
+		}
+		require.Equal(t, test.want, got, test.order)
+	}
 }
