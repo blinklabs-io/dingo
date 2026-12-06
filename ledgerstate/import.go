@@ -316,7 +316,12 @@ type ParsedPool struct {
 	Relays                     []ParsedRelay
 	MetadataUrl                string
 	MetadataHash               []byte // 32 bytes
-	Deposit                    uint64
+	// MetadataPresent reports whether the pool params carry metadata, which
+	// the ledger allows with an empty URL and an empty hash. It is nil when
+	// the source shape has no metadata field, as the compact PoolDistr and
+	// UTxO-HD snapshot shapes do not, so the presence is not known.
+	MetadataPresent *bool
+	Deposit         uint64
 	// RetiringEpoch is the epoch this pool is scheduled to retire at, from
 	// the PState `retiring` map, or nil when no retirement is pending. The
 	// pool is still live: it keeps its deposit, earns rewards and leads
@@ -341,8 +346,9 @@ type ParsedPool struct {
 // ParsedRelay represents a pool relay from the stake pool
 // registration certificate.
 type ParsedRelay struct {
-	Type     uint8  // 0=SingleHostAddr, 1=SingleHostName, 2=MultiHostName
-	Port     uint16 // 0 if not specified
+	Type uint8 // 0=SingleHostAddr, 1=SingleHostName, 2=MultiHostName
+	// Port is nil when the relay carries no port. The ledger allows 0.
+	Port     *uint16
 	IPv4     []byte // 4 bytes, nil if not specified
 	IPv6     []byte // 16 bytes, nil if not specified
 	Hostname string // for SingleHostName and MultiHostName
@@ -1614,11 +1620,22 @@ func poolImportModels(
 		)
 	}
 
+	var metadataPresent *bool
+	if pool.MetadataPresent != nil {
+		present := *pool.MetadataPresent
+		metadataPresent = &present
+	}
 	relays := make([]models.PoolRegistrationRelay, 0, len(pool.Relays))
 	for _, r := range pool.Relays {
+		relayType := int(r.Type)
+		portPresent := r.Port != nil
 		relay := models.PoolRegistrationRelay{
-			Port:     uint(r.Port),
-			Hostname: r.Hostname,
+			Type:        &relayType,
+			PortPresent: &portPresent,
+			Hostname:    r.Hostname,
+		}
+		if portPresent {
+			relay.Port = uint(*r.Port)
 		}
 		if r.IPv4 != nil {
 			ip := net.IP(r.IPv4)
@@ -1651,6 +1668,7 @@ func poolImportModels(
 		Relays:                    relays,
 		MetadataUrl:               pool.MetadataUrl,
 		MetadataHash:              pool.MetadataHash,
+		MetadataPresent:           metadataPresent,
 	}
 
 	return model, reg

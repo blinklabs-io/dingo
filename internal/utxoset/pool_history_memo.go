@@ -113,6 +113,10 @@ func clonePoolRegistration(
 		epoch := *r.LeiosKeyRegistrationEpoch
 		c.LeiosKeyRegistrationEpoch = &epoch
 	}
+	if r.MetadataPresent != nil {
+		present := *r.MetadataPresent
+		c.MetadataPresent = &present
+	}
 	if r.Owners != nil {
 		c.Owners = make([]models.PoolRegistrationOwner, len(r.Owners))
 		for i, o := range r.Owners {
@@ -128,6 +132,10 @@ func clonePoolRegistration(
 			if rl.Type != nil {
 				t := *rl.Type
 				rl.Type = &t
+			}
+			if rl.PortPresent != nil {
+				present := *rl.PortPresent
+				rl.PortPresent = &present
 			}
 			rl.PoolKeyHash = bytes.Clone(rl.PoolKeyHash)
 			c.Relays[i] = rl

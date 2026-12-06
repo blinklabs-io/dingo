@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -661,4 +662,59 @@ func TestCopyPoolRelaysCopiesStakeAndMultiHost(t *testing.T) {
 	require.Equal(t, original, result)
 	result[0].PoolKeyHash[0] = 0xbb
 	require.Equal(t, byte(0xaa), original[0].PoolKeyHash[0])
+}
+
+// TestPoolRelayProviderPortZeroHostnameIsNotMultiHost pins that a hostname
+// relay registered with port 0 is not classed as a MultiHostName relay. The
+// ledger allows port 0 (conway.cddl port = uint .le 65535 inside port / nil),
+// so only a relay with no port at all is resolved through SRV.
+func TestPoolRelayProviderPortZeroHostnameIsNotMultiHost(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	pool := bytes.Repeat([]byte{0xa7}, 28)
+	vrf := bytes.Repeat([]byte{0xa8}, 32)
+	reward := bytes.Repeat([]byte{0xa9}, 28)
+	single := int(lcommon.PoolRelayTypeSingleHostName)
+	multi := int(lcommon.PoolRelayTypeMultiHostName)
+	present, absent := true, false
+	require.NoError(t, fxImportPool(t, db,
+		t.Context(),
+		nil,
+		&models.Pool{PoolKeyHash: pool, VrfKeyHash: vrf, RewardAccount: reward},
+		&models.PoolRegistration{
+			PoolKeyHash: pool, VrfKeyHash: vrf, RewardAccount: reward,
+			AddedSlot: 10,
+			Relays: []models.PoolRegistrationRelay{
+				{
+					Hostname: "zero.example.com", Type: &single,
+					PortPresent: &present,
+				},
+				{
+					Hostname: "multi.example.com", Type: &multi,
+					PortPresent: &absent,
+				},
+			},
+		},
+	))
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		2, 0, nil, nil, nil, nil, 0, 1, 100, nil,
+	))
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point:       ocommon.Point{Slot: 25, Hash: []byte("tip")},
+		BlockNumber: 1,
+	}, nil))
+	adapter := newTestAdapter(t, db, nil, time.Minute)
+
+	relays, err := adapter.GetPoolRelays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, relays, 2)
+	multiHost := map[string]bool{}
+	for _, r := range relays {
+		require.Zero(t, r.Port)
+		multiHost[r.Hostname] = r.IsMultiHost
+	}
+	require.Equal(t, map[string]bool{
+		"zero.example.com":  false,
+		"multi.example.com": true,
+	}, multiHost)
 }

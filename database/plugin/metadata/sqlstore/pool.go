@@ -63,8 +63,9 @@ INSERT INTO pool_registration (
     certificate_id, registration_index, pool_id, added_slot,
     deposit_amount, deposit_held,
     leios_key_public, leios_key_possession_proof,
-    leios_key_registration_age_unknown, leios_key_registration_epoch
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    leios_key_registration_age_unknown, leios_key_registration_epoch,
+    metadata_present
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (pool_id, added_slot, certificate_id, registration_index) DO NOTHING
 RETURNING id`
 
@@ -73,7 +74,10 @@ RETURNING id`
 // the unique (pool, slot, certificate, registration index) key; a duplicate
 // returns the existing row ID. Synthetic imports use certificate zero and
 // stable indexes for current and staged parameters, so replay resolves each
-// row separately.
+// row separately. The one exception is metadata_present: a duplicate whose
+// metadataPresent is known records it on an existing row written before the
+// presence migration, whose flag is NULL, as both callers rewrite the row's
+// relays with their port presence. A known stored flag is never changed.
 func insertPoolRegistration(
 	ctx context.Context,
 	db queryer,
@@ -82,14 +86,26 @@ func insertPoolRegistration(
 	slot uint64,
 	certificateID uint,
 	registrationIndex uint,
+	metadataPresent *bool,
 ) (int64, error) {
 	id, err := queryReturnedID(ctx, db, poolRegistrationInsertSQL, values...)
-	if errors.Is(err, sql.ErrNoRows) {
-		return poolRegistrationID(
-			ctx, db, poolID, slot, certificateID, registrationIndex,
-		)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return id, err
 	}
-	return id, err
+	id, err = poolRegistrationID(
+		ctx, db, poolID, slot, certificateID, registrationIndex,
+	)
+	if err != nil || metadataPresent == nil {
+		return id, err
+	}
+	if _, err := db.ExecContext(ctx, `-- name: SetPoolRegistrationMetadataPresent :exec
+UPDATE pool_registration SET metadata_present = ?
+WHERE id = ? AND metadata_present IS NULL`,
+		*metadataPresent, id,
+	); err != nil {
+		return 0, fmt.Errorf("record pool registration metadata presence: %w", err)
+	}
+	return id, nil
 }
 
 // poolCertPosition is a pool certificate's position on the chain: the slot it
@@ -457,8 +473,10 @@ RETURNING id`,
 				nullBytes(registration.LeiosKeyPossessionProof),
 				registration.LeiosKeyRegistrationAgeUnknown,
 				registration.LeiosKeyRegistrationEpoch,
+				registration.MetadataPresent,
 			}, int64(registration.PoolID), registration.AddedSlot,
-				registration.CertificateID, registration.RegistrationIndex)
+				registration.CertificateID, registration.RegistrationIndex,
+				registration.MetadataPresent)
 			if err != nil {
 				return fmt.Errorf("import pool registration: %w", err)
 			}
@@ -503,8 +521,9 @@ INSERT INTO pool_registration_owner (
 				relay.PoolRegistrationID = registration.ID
 				relayID, err := queryReturnedID(ctx, db, `
 INSERT INTO pool_registration_relay (
-    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port
-) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port,
+    port_present
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 					netIPValue(relay.Ipv4),
 					netIPValue(relay.Ipv6),
 					relay.Type,
@@ -512,6 +531,7 @@ INSERT INTO pool_registration_relay (
 					relay.PoolRegistrationID,
 					relay.PoolID,
 					relay.Port,
+					relay.PortPresent,
 				)
 				if err != nil {
 					return err
@@ -3051,7 +3071,8 @@ SELECT pr.margin, pr.metadata_url, pr.vrf_key_hash, pr.pool_key_hash,
        pr.leios_key_possession_proof,
        pr.leios_key_registration_age_unknown,
        pr.leios_key_registration_epoch,
-       pr.registration_index
+       pr.registration_index,
+       pr.metadata_present
 FROM ranked r
 JOIN pool_registration pr ON pr.id = r.id
 WHERE r.rn = 1`,
@@ -3305,7 +3326,8 @@ SELECT p.margin, p.metadata_url, p.vrf_key_hash, p.pool_key_hash, p.reward_accou
        p.leios_key_public, p.leios_key_possession_proof,
        p.leios_key_registration_age_unknown,
        p.leios_key_registration_epoch,
-       p.registration_index
+       p.registration_index,
+       p.metadata_present
 FROM pool_registration p
 WHERE p.id IN (`+bindPlaceholders(len(args))+`)`,
 			args...,
@@ -3345,7 +3367,8 @@ const poolRegistrationsSQL = `
 	       p.leios_key_public, p.leios_key_possession_proof,
 	       p.leios_key_registration_age_unknown,
 	       p.leios_key_registration_epoch,
-	       p.registration_index
+	       p.registration_index,
+	       p.metadata_present
 FROM pool_registration p
 LEFT JOIN certs c ON c.id = p.certificate_id
 LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
@@ -3458,7 +3481,9 @@ func (s *Store) GetPoolRegistrations(
 			}
 			certificate.Relays = append(certificate.Relays, converted)
 		}
-		if registration.MetadataUrl != "" {
+		// The ledger allows metadata with an empty URL and an empty hash, so
+		// the stored presence flag, not the values, tells it from none.
+		if registration.HasMetadata() {
 			certificate.PoolMetadata = &lcommon.PoolMetadata{
 				Url:  registration.MetadataUrl,
 				Hash: lcommon.PoolMetadataHash(registration.MetadataHash),
@@ -3525,7 +3550,7 @@ latest_ret AS (
 )
 SELECT relay.ipv4, relay.ipv6, relay.relay_type, relay.hostname, relay.id,
        relay.pool_registration_id, relay.pool_id, relay.port,
-       pool.pool_key_hash
+       relay.port_present, pool.pool_key_hash
 FROM latest_reg reg
 LEFT JOIN latest_ret ret ON ret.pool_id = reg.pool_id AND ret.rn = 1
 JOIN pool_registration_relay relay ON relay.pool_registration_id = reg.id
@@ -3562,6 +3587,7 @@ ORDER BY relay.id`,
 			&relay.PoolRegistrationID,
 			&relay.PoolID,
 			&relay.Port,
+			&relay.PortPresent,
 			&relay.PoolKeyHash,
 		); err != nil {
 			return nil, err
@@ -4034,7 +4060,12 @@ func ledgerPoolRelay(
 	relay models.PoolRegistrationRelay,
 ) (lcommon.PoolRelay, error) {
 	ret := lcommon.PoolRelay{}
-	if relay.Port != 0 {
+	if relay.Type != nil {
+		ret.Type = *relay.Type
+	}
+	// The ledger's port may be 0, so the stored presence flag, not the
+	// value, tells a port 0 from none.
+	if relay.HasPort() {
 		if relay.Port > math.MaxUint32 {
 			return ret, fmt.Errorf(
 				"pool relay port out of range: %d",
@@ -4043,25 +4074,29 @@ func ledgerPoolRelay(
 		}
 		port := uint32(relay.Port)
 		ret.Port = &port
-		if relay.Hostname != "" {
-			hostname := relay.Hostname
-			ret.Type = lcommon.PoolRelayTypeSingleHostName
-			ret.Hostname = &hostname
-		} else {
-			ret.Type = lcommon.PoolRelayTypeSingleHostAddress
-			ret.Ipv4 = relay.Ipv4
-			ret.Ipv6 = relay.Ipv6
-		}
-		return ret, nil
 	}
-	if relay.Ipv4 != nil || relay.Ipv6 != nil {
+	// A name relay always carries its hostname, which the ledger allows to
+	// be empty. A row written before the relay-type migration has no type
+	// and infers a name relay from a non-empty hostname: SingleHostName with
+	// a port, else MultiHostName, which never carries one (multi_host_name
+	// = (2, dns_name)). A SingleHostName with a null port (port / nil) wrote
+	// the same untyped row, so PortPresenceKnown reports that row as unknown.
+	nameRelay := relay.Type != nil &&
+		(*relay.Type == lcommon.PoolRelayTypeSingleHostName ||
+			*relay.Type == lcommon.PoolRelayTypeMultiHostName)
+	if nameRelay || relay.Hostname != "" {
+		if relay.Type == nil {
+			ret.Type = lcommon.PoolRelayTypeSingleHostName
+			if !relay.HasPort() {
+				ret.Type = lcommon.PoolRelayTypeMultiHostName
+			}
+		}
+		hostname := relay.Hostname
+		ret.Hostname = &hostname
+	} else if relay.Ipv4 != nil || relay.Ipv6 != nil {
 		ret.Type = lcommon.PoolRelayTypeSingleHostAddress
 		ret.Ipv4 = relay.Ipv4
 		ret.Ipv6 = relay.Ipv6
-	} else if relay.Hostname != "" {
-		hostname := relay.Hostname
-		ret.Type = lcommon.PoolRelayTypeMultiHostName
-		ret.Hostname = &hostname
 	}
 	return ret, nil
 }
@@ -4164,7 +4199,8 @@ SELECT p.margin, p.metadata_url, p.vrf_key_hash, p.pool_key_hash, p.reward_accou
        p.leios_key_public, p.leios_key_possession_proof,
        p.leios_key_registration_age_unknown,
        p.leios_key_registration_epoch,
-       p.registration_index
+       p.registration_index,
+       p.metadata_present
 FROM pool_registration p
 LEFT JOIN certs c ON c.id = p.certificate_id
 LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
@@ -4283,7 +4319,8 @@ SELECT p.margin, p.metadata_url, p.vrf_key_hash, p.pool_key_hash, p.reward_accou
        p.leios_key_public, p.leios_key_possession_proof,
        p.leios_key_registration_age_unknown,
        p.leios_key_registration_epoch,
-       p.registration_index
+       p.registration_index,
+       p.metadata_present
 FROM pool_registration p
 LEFT JOIN certs c ON c.id = p.certificate_id
 LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
@@ -4528,6 +4565,7 @@ func scanPoolRegistration(
 		&registration.LeiosKeyRegistrationAgeUnknown,
 		&registration.LeiosKeyRegistrationEpoch,
 		&registration.RegistrationIndex,
+		&registration.MetadataPresent,
 	)
 	if err != nil {
 		return nil, err
@@ -4597,7 +4635,8 @@ WHERE pool_registration_id = ?`,
 		return err
 	}
 	rows, err = db.QueryContext(ctx, `-- name: GetPoolRegistrationRelays :many
-SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port
+SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port,
+       port_present
 FROM pool_registration_relay
 WHERE pool_registration_id = ?`,
 		registration.ID,
@@ -4618,6 +4657,7 @@ WHERE pool_registration_id = ?`,
 			&relay.PoolRegistrationID,
 			&relay.PoolID,
 			&relay.Port,
+			&relay.PortPresent,
 		); err != nil {
 			rows.Close()
 			return err
@@ -4680,7 +4720,8 @@ ORDER BY id`, ids[start:end]...)
 			return err
 		}
 		rows, err = db.QueryContext(ctx, `
-SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port
+SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port,
+       port_present
 FROM pool_registration_relay
 WHERE pool_registration_id IN (`+bindPlaceholders(end-start)+`)
 ORDER BY id`, ids[start:end]...)
@@ -4690,7 +4731,7 @@ ORDER BY id`, ids[start:end]...)
 		for rows.Next() {
 			var relay models.PoolRegistrationRelay
 			var ipv4, ipv6 []byte
-			if err := rows.Scan(&ipv4, &ipv6, &relay.Type, &relay.Hostname, &relay.ID, &relay.PoolRegistrationID, &relay.PoolID, &relay.Port); err != nil {
+			if err := rows.Scan(&ipv4, &ipv6, &relay.Type, &relay.Hostname, &relay.ID, &relay.PoolRegistrationID, &relay.PoolID, &relay.Port, &relay.PortPresent); err != nil {
 				rows.Close()
 				return err
 			}
