@@ -455,6 +455,14 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 				fmt.Errorf("mcp API shutdown: %w", stopErr),
 			)
 		}
+		if stopErr := n.pluginHost.StopCapability(
+			ctx, plugin.CapabilityAPIOgmios,
+		); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("ogmios API shutdown: %w", stopErr),
+			)
+		}
 	}
 	if n.offchainMetadataFetcher != nil {
 		if stopErr := n.offchainMetadataFetcher.Stop(ctx); stopErr != nil {
@@ -1084,8 +1092,8 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 }
 
 // reinitializeAPIServers rebuilds the optional, storage-mode/config-gated API
-// servers (utxorpc, midnightServer, blockfrostAPI, kupoAPI, meshAPI,
-// offchainMetadataFetcher), matching Run()'s gating exactly. The Bark blob-
+// servers (UTxO RPC, Midnight, Blockfrost, Kupo, Mesh, MCP, Ogmios, and
+// the off-chain metadata fetcher), matching Run()'s gating exactly. The Bark blob-
 // store client (n.config.barkBaseUrl) is handled in reinitializeCoreStorage
 // since it wires directly onto n.db, not a separate server object.
 //
@@ -1276,6 +1284,9 @@ func (n *Node) reinitializeAPIServers() error {
 		if err != nil {
 			return fmt.Errorf("recreate mcp API server: %w", err)
 		}
+	}
+	if _, err := n.startOgmiosAPI(); err != nil {
+		return err
 	}
 
 	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {

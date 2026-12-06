@@ -610,6 +610,7 @@ var apiProviderConfigPath = map[plugin.Capability]string{
 	plugin.CapabilityAPIMesh:       "plugins.api.mesh.config",
 	plugin.CapabilityAPIUtxorpc:    "plugins.api.utxorpc.config",
 	plugin.CapabilityAPIMcp:        "plugins.api.mcp.config",
+	plugin.CapabilityAPIOgmios:     "plugins.api.ogmios.config",
 }
 
 // validateAPIProviderSecurityPolicy resolves and validates the merged
@@ -2166,6 +2167,14 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		started = append(
 			started,
 			stopPluginCapability(plugin.CapabilityAPIMcp),
+		)
+	}
+	if enabled, err := n.startOgmiosAPI(); err != nil {
+		return err
+	} else if enabled {
+		started = append(
+			started,
+			stopPluginCapability(plugin.CapabilityAPIOgmios),
 		)
 	}
 

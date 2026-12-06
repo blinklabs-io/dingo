@@ -644,7 +644,9 @@ have dedicated adapters and lifecycle ownership. Midnight indexes
 primary-chain blocks after the durable ledger tip confirms their lineage.
 It queues blocks awaiting commit and processes rollback on the chain-update
 stream. Off-chain metadata enriches API results without becoming consensus
-input.
+input. The Ogmios transport gives each WebSocket connection its own protocol
+session and each HTTP POST a fresh session. Disconnecting or stopping the
+listener cancels in-flight requests and releases the session.
 
 ### API restrictions
 
