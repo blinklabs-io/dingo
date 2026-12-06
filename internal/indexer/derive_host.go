@@ -70,6 +70,11 @@ func (deriveHost) IncSkippedStakeRewardRounds() {}
 
 // RewardBlockCounts counts the blocks the IndexerDB indexed for epoch. The
 // IndexerDB holds every block of the chain, so no epoch's counts are unknown.
+//
+// Blocks in overlay slots are excluded, as cardano-ledger's incrBlocks
+// excludes them from BlocksMade. While 0 < d < 4/5 the total is the
+// denominator of every pool's apparent performance, so counting the overlay
+// blocks would scale each pool's reward down by the overlay share.
 func (h deriveHost) RewardBlockCounts(
 	txn ledgerdb.Txn,
 	epoch uint64,
@@ -83,8 +88,41 @@ func (h deriveHost) RewardBlockCounts(
 		return nil, 0, true, nil
 	}
 	end := ep.StartSlot + uint64(ep.LengthInSlots) - 1
-	return h.d.adapter.CountEpochPoolBlocks(
-		epoch, poolKeys, ep.StartSlot, end, txn,
+	d, err := epochengine.PersistedDecentralization(h.d.ldb, *ep, txn)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf(
+			"get decentralization for epoch %d: %w", epoch, err,
+		)
+	}
+	if d == nil || d.Sign() <= 0 {
+		return h.d.adapter.CountEpochPoolBlocks(
+			epoch, poolKeys, ep.StartSlot, end, txn,
+		)
+	}
+	issuers, err := h.d.ldb.GetPoolBlockIssuersInSlotRange(
+		ep.StartSlot, end, txn,
+	)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf(
+			"get block issuers for epoch %d: %w", epoch, err,
+		)
+	}
+	counts := make(map[string]uint64, len(poolKeys))
+	for _, k := range poolKeys {
+		counts[string(k.Bytes())] = 0
+	}
+	var total uint64
+	for _, issuer := range issuers {
+		if epochengine.RewardIsOverlaySlot(ep.StartSlot, d, issuer.Slot) {
+			continue
+		}
+		total++
+		if n, ok := counts[string(issuer.PoolKeyHash)]; ok {
+			counts[string(issuer.PoolKeyHash)] = n + 1
+		}
+	}
+	return h.d.adapter.MergeImportedPoolBlockCounts(
+		epoch, ep.StartSlot, counts, total, txn,
 	)
 }
 

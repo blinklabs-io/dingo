@@ -2945,7 +2945,7 @@ func TestGenesisOverlayBoundaryBlockUsesBodyEraPParams(t *testing.T) {
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	assert.Equal(t, big.NewRat(1, 1), decentralizationParamRat(pparams))
+	assert.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
 		block, false, ls.epochCacheSnapshot(),
 	)
@@ -3012,7 +3012,7 @@ func TestGenesisOverlayBoundaryBlockUsesBoundaryEpochPredecessorPParams(
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	require.Equal(t, big.NewRat(1, 1), decentralizationParamRat(pparams))
+	require.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 }
 
 func TestVerifyBlockHeaderState_GenesisDelegateInactiveOverlaySlotFails(
@@ -9767,7 +9767,7 @@ func TestGenesisOverlayForecastsNextEpochInEraUpdate(t *testing.T) {
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	require.Equal(t, big.NewRat(0, 1), decentralizationParamRat(pparams))
+	require.Equal(t, big.NewRat(0, 1), epochengine.DecentralizationParam(pparams))
 	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
 		block,
 		genesisCfg.ShelleyGenesis(),
@@ -9842,7 +9842,7 @@ func TestGenesisOverlayKeepsFrozenParametersAfterEmptyEpoch(t *testing.T) {
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	require.Equal(t, big.NewRat(1, 1), decentralizationParamRat(pparams))
+	require.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 }
 
 func TestValidatePeerChainSelectionHeaderCryptoUsesCandidateOpCertState(
