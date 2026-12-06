@@ -204,7 +204,7 @@ func TestPendingRewardRoundWithdrawalCreditsOnce(t *testing.T) {
 	}
 	txn := f.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
-		if err := f.ls.foldRewardCreditsForWithdrawals(context.Background(), tx, txn); err != nil {
+		if err := f.ls.foldRewardCreditsForWithdrawals(context.Background(), tx, 0, txn); err != nil {
 			return err
 		}
 		return f.ls.stageAccountTransaction(
@@ -262,7 +262,7 @@ func TestPendingRewardRoundRollbackBelowBoundary(t *testing.T) {
 			}
 			folded++
 			if err := f.ls.foldRewardCreditFor(
-				context.Background(), txn, 0, []byte(key),
+				context.Background(), txn, 0, []byte(key), boundary+1,
 			); err != nil {
 				return err
 			}
@@ -351,7 +351,7 @@ func TestPrecomputeLeavesCreditedRoundAlone(t *testing.T) {
 	txn := f.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		for _, key := range keys[:len(keys)/4] {
-			if err := f.ls.foldRewardCreditFor(context.Background(), txn, 0, []byte(key)); err != nil {
+			if err := f.ls.foldRewardCreditFor(context.Background(), txn, 0, []byte(key), 0); err != nil {
 				return err
 			}
 		}
@@ -460,7 +460,7 @@ func TestPendingRewardRoundAggregateReadsCountEachCreditOnce(t *testing.T) {
 	txn := f.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		for _, key := range keys[:len(keys)/3] {
-			if err := f.ls.foldRewardCreditFor(context.Background(), txn, 0, []byte(key)); err != nil {
+			if err := f.ls.foldRewardCreditFor(context.Background(), txn, 0, []byte(key), 0); err != nil {
 				return err
 			}
 		}
@@ -535,4 +535,59 @@ func TestPendingRewardRoundPinnedQuery(t *testing.T) {
 		require.Equal(t, stored[key]+credits[key], live[cred])
 		require.Equal(t, stored[key], before[cred])
 	}
+}
+
+// TestPendingRewardRoundRollbackAboveBoundaryKeepsBalances pins a rollback
+// that stays above the crediting boundary: a block after it changes an
+// account, as a delegation does, then folds its credit, as a withdrawal
+// does, and a rollback to the block before restores each credential's
+// balance from before the block.
+func TestPendingRewardRoundRollbackAboveBoundaryKeepsBalances(t *testing.T) {
+	t.Parallel()
+	f, _ := journaledRewardRound(t)
+	credits := rewardedCredentials(t, f)
+	boundary := epochBoundaryBenchStart(epochBoundaryBenchEndedEpoch + 1)
+	before := fxPoint(boundary + 1)
+	fxTip(t, f.ls, before)
+	balances := func() map[string]uint64 {
+		stored := accountRewards(t, f, credits)
+		for key := range credits {
+			pending, err := f.ls.PendingRewardCredit(nil, 0, []byte(key))
+			require.NoError(t, err)
+			stored[key] += pending
+		}
+		return stored
+	}
+	want := balances()
+	folded := 0
+	fxBlock(t, f.ls, fxPoint(boundary+2), func(
+		_ ledgerdb.LedgerDB, txn ledgerdb.Txn,
+	) error {
+		r := f.ls.accountReader(txn)
+		for key := range credits {
+			if folded == 5 {
+				break
+			}
+			folded++
+			account, err := f.ls.accountView(r, txn, 0, []byte(key))
+			if err != nil {
+				return err
+			}
+			changed := *account
+			changed.AddedSlot = boundary + 2
+			f.ls.stageLedgerChanges(txn, LedgerChanges{
+				Accounts: []AccountChange{{Slot: boundary + 2, Account: changed}},
+			})
+			if err := f.ls.foldRewardCreditFor(
+				context.Background(), txn, 0, []byte(key), boundary+2,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	require.Equal(t, want, balances(), "control: a fold moves no balance")
+	fxRollback(t, f.ls, before)
+	require.Equal(t, want, balances(),
+		"a rollback above the boundary must keep every balance")
 }

@@ -612,20 +612,25 @@ func cloneRewardOutput(o *models.RewardAccountOutput) models.RewardAccountOutput
 	return c
 }
 
-// stageRewardFolds stages the removal of outputs the metadata store folded
-// into their accounts, each restored at its round's boundary slot, where its
-// account credit is journaled.
+// stageRewardFolds stages the removal of outputs folded into their accounts,
+// journaled at slot, where their account credits are journaled. A slot of 0
+// journals each at its round's boundary slot.
 func (ls *LedgerState) stageRewardFolds(
 	txn ledgerdb.Txn,
 	outputs []*models.RewardAccountOutput,
+	slot uint64,
 ) {
 	changes := make([]RewardOutputChange, 0, len(outputs))
 	for _, o := range outputs {
 		if o == nil {
 			continue
 		}
+		at := slot
+		if at == 0 {
+			at = o.BoundarySlot
+		}
 		changes = append(changes, RewardOutputChange{
-			Kind: RewardOutputDelete, Slot: o.BoundarySlot,
+			Kind: RewardOutputDelete, Slot: at,
 			Output: cloneRewardOutput(o),
 		})
 	}
