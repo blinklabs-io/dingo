@@ -360,16 +360,15 @@ func TestQueryShelleyStakeDistribution2_ReadsLiveStakeNotMarkSnapshot(
 			entry.StakeFraction.Rat)
 	}
 	_, ok := distr.Pools[lcommon.PoolId(pkhD)]
-	assert.False(t, ok, "a pool with no delegated stake is not reported")
+	assert.False(t, ok, "a pool with no delegators is not reported")
 	assert.Equal(t, uint64(6_000_000), distr.TotalActiveStake)
 }
 
-// TestQueryShelleyStakeDistribution_OmitsPoolWithNoDelegatedStake pins that
+// TestQueryShelleyStakeDistribution_OmitsPoolWithNoDelegators pins that
 // GetStakeDistribution, like GetStakeDistribution2, leaves out a registered
-// pool holding no delegated stake. calculatePoolDistr keeps only pools with
-// at least one delegator in the snapshot's active stake, and active stake
-// holds only non-zero balances.
-func TestQueryShelleyStakeDistribution_OmitsPoolWithNoDelegatedStake(
+// pool nobody delegates to. The reference node builds the distribution from
+// aggregated delegations intersected with pool parameters.
+func TestQueryShelleyStakeDistribution_OmitsPoolWithNoDelegators(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -387,5 +386,77 @@ func TestQueryShelleyStakeDistribution_OmitsPoolWithNoDelegatedStake(
 		assert.True(t, ok, "pool %x missing", pkh.Bytes())
 	}
 	_, ok := dist.Results[lcommon.PoolId(pkhD)]
-	assert.False(t, ok, "a pool with no delegated stake is not reported")
+	assert.False(t, ok, "a pool with no delegators is not reported")
+}
+
+// seedZeroStakeDelegatedPool registers a pool whose one delegator holds no
+// lovelace: a registered account delegated to it with no UTxO and no reward.
+func seedZeroStakeDelegatedPool(
+	t *testing.T,
+	db *database.Database,
+	id, vrf []byte,
+) lcommon.PoolKeyHash {
+	t.Helper()
+	pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(id))
+	require.NoError(t, fxImportPool(t, db,
+		t.Context(),
+		nil,
+		&models.Pool{PoolKeyHash: pkh.Bytes(), VrfKeyHash: vrf},
+		&models.PoolRegistration{
+			PoolKeyHash: pkh.Bytes(),
+			VrfKeyHash:  vrf,
+			AddedSlot:   1,
+			Pledge:      dbtypes.Uint64(1),
+			Cost:        dbtypes.Uint64(1),
+		},
+	))
+	require.NoError(t, seedCreateAccount(t, db, t.Context(), nil, &models.Account{
+		StakingKey: bytes.Clone(id),
+		Pool:       pkh.Bytes(),
+		AddedSlot:  1,
+		Active:     true,
+	}))
+	return pkh
+}
+
+// TestQueryShelleyStakeDistributions_KeepPoolWhoseDelegatorsHoldNoStake pins
+// both live distributions to the reference node's pool set: a pool with a
+// delegator is reported even when that delegator holds no lovelace, at zero
+// stake, while a pool nobody delegates to stays out.
+func TestQueryShelleyStakeDistributions_KeepPoolWhoseDelegatorsHoldNoStake(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls, pkhA, pkhB, pkhC, pkhD := newLiveVersusMarkLedger(t, db)
+	pkhE := seedZeroStakeDelegatedPool(
+		t, db, repeatedBytes(28, 0xE5), repeatedBytes(32, 0x05),
+	)
+
+	result, err := ls.Query(t.Context(), stakeDistribution2Query(), QueryPoint{})
+	require.NoError(t, err)
+	distr := decodePoolDistr2Result(t, result)
+	require.Len(t, distr.Pools, 4)
+	for _, pkh := range []lcommon.PoolKeyHash{pkhA, pkhB, pkhC, pkhE} {
+		_, ok := distr.Pools[lcommon.PoolId(pkh)]
+		assert.True(t, ok, "GetStakeDistribution2: pool %x missing", pkh.Bytes())
+	}
+	entryE := distr.Pools[lcommon.PoolId(pkhE)]
+	assert.Zero(t, entryE.TotalPoolStake)
+	require.NotNil(t, entryE.StakeFraction)
+	assert.Zero(t, entryE.StakeFraction.Sign())
+	assert.Equal(t, repeatedBytes(32, 0x05), entryE.VrfHash[:])
+	_, ok := distr.Pools[lcommon.PoolId(pkhD)]
+	assert.False(t, ok, "GetStakeDistribution2: an undelegated pool is not reported")
+	assert.Equal(t, uint64(6_000_000), distr.TotalActiveStake)
+
+	result, err = ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
+	require.NoError(t, err)
+	dist := decodeStakeDistributionResult(t, result)
+	require.Len(t, dist.Results, 4)
+	_, ok = dist.Results[lcommon.PoolId(pkhE)]
+	assert.True(t, ok, "GetStakeDistribution: pool whose delegator holds no stake missing")
+	_, ok = dist.Results[lcommon.PoolId(pkhD)]
+	assert.False(t, ok, "GetStakeDistribution: an undelegated pool is not reported")
 }
