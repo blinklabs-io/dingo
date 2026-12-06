@@ -615,7 +615,13 @@ func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
 		// current operational certificate, which checkAdmission offers to
 		// OnNewerOpCert. checkAdmission still compares the agent's key and
 		// certificate locally, so the retry admits nothing new.
-		conn, _, err = c.admitOnce(ctx, false)
+		retry, _, retryErr := c.admitOnce(ctx, false)
+		if retryErr != nil {
+			// Keep the refusal: it carries ErrRemoteAdmission and the
+			// agent's reason, which a retry failing on its own would hide.
+			return nil, errors.Join(err, retryErr)
+		}
+		return retry, nil
 	}
 	return conn, err
 }
@@ -656,11 +662,17 @@ func (c *RemoteClient) admitOnce(
 		deadline = d
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, false, fmt.Errorf("kesagent: set admission deadline: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: set admission deadline: %w",
+			err,
+		)
 	}
 	var hello Hello
 	if err := readFrame(conn, MaxSignFrameLen, &hello); err != nil {
-		return nil, false, fmt.Errorf("kesagent: read remote agent hello: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: read remote agent hello: %w",
+			err,
+		)
 	}
 	if hello.Protocol != AttestedProtocolID {
 		return nil, false, fmt.Errorf("%w: got %q, want %q",
@@ -685,17 +697,26 @@ func (c *RemoteClient) admitOnce(
 		KESVKey:  kesVKey,
 		Profile:  c.cfg.Profile,
 	}); err != nil {
-		return nil, false, fmt.Errorf("kesagent: send attestation request: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: send attestation request: %w",
+			err,
+		)
 	}
 	var resp attestationResponse
 	if err := readFrame(conn, maxAttestationFrameLen, &resp); err != nil {
-		return nil, false, fmt.Errorf("kesagent: read attestation response: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: read attestation response: %w",
+			err,
+		)
 	}
 	if err := c.checkAdmission(nonce, resp); err != nil {
 		return nil, resp.Error != "", err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, false, fmt.Errorf("kesagent: clear admission deadline: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: clear admission deadline: %w",
+			err,
+		)
 	}
 	ok = true
 	return conn, false, nil

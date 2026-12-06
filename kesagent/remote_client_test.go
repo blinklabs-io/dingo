@@ -106,6 +106,9 @@ type fakeRemoteAgent struct {
 	accepts  atomic.Int32
 	signs    atomic.Int32
 	admitFix func(*attestationResponse)
+	// dropAdmission, when set and true for a request, closes the
+	// connection without answering that admission request.
+	dropAdmission func(attestationRequest) bool
 	// beforeSign, when set, runs after a sign request is read and before it
 	// is answered.
 	beforeSign func()
@@ -252,6 +255,9 @@ func (a *fakeRemoteAgent) serve(conn net.Conn, skeyData, vkey, opCert []byte) {
 	a.profiles = append(a.profiles, req.Profile)
 	a.kesVKeys = append(a.kesVKeys, req.KESVKey)
 	a.mu.Unlock()
+	if a.dropAdmission != nil && a.dropAdmission(req) {
+		return
+	}
 	resp := attestationResponse{
 		Type:     "attestation_response",
 		Protocol: AttestedProtocolID,
@@ -469,6 +475,36 @@ func TestRemoteClientOffersRotatedOpCertToKeySelectingAgent(t *testing.T) {
 		t.Fatal("rotated opcert was never offered")
 	}
 	// The key-selected request came first, the retry carried no key.
+	got := a.admittedKESVKeys()
+	require.Len(t, got, 2)
+	require.Equal(t, vkey, got[0])
+	require.Empty(t, got[1])
+}
+
+// A retry without the KES vkey that fails on its own keeps the refusal that
+// caused it: the error still reports the agent's reason and ErrRemoteAdmission.
+func TestRemoteClientAdmissionRetryKeepsTheRefusal(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	client := newTestCert(t, "node")
+	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	a.admitFix = func(r *attestationResponse) {
+		*r = attestationResponse{
+			Type:     "attestation_response",
+			Protocol: AttestedProtocolID,
+			Nonce:    r.Nonce,
+			Provider: r.Provider,
+			Error:    "kesagent: no profile serves the requested KES key",
+		}
+	}
+	a.dropAdmission = func(req attestationRequest) bool {
+		return len(req.KESVKey) == 0
+	}
+	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	err := c.Prepare()
+	require.ErrorIs(t, err, ErrRemoteAdmission)
+	require.ErrorContains(t, err, "no profile serves the requested KES key")
+	require.ErrorContains(t, err, "read attestation response")
 	got := a.admittedKESVKeys()
 	require.Len(t, got, 2)
 	require.Equal(t, vkey, got[0])
