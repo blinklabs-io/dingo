@@ -436,6 +436,41 @@ func (ls *LedgerState) govStatePulsingState(
 	if err != nil {
 		return nil, fmt.Errorf("encode pulsing snapshot: %w", err)
 	}
+	enactState, err := encodeEnactState(
+		committeeRaw, constitution, currentPParams, prevPParams, roots,
+	)
+	if err != nil {
+		return nil, err
+	}
+	ratifyState, err := cbor.Encode([]any{
+		enactState,
+		[]olocalstatequery.GovActionState{},
+		cbor.Set{},
+		false,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode ratify state: %w", err)
+	}
+	pulsing, err := cbor.Encode([]any{
+		cbor.RawMessage(snapshot),
+		cbor.RawMessage(ratifyState),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode DRep pulsing state: %w", err)
+	}
+	return pulsing, nil
+}
+
+// encodeEnactState encodes the enact state a ratification pass that
+// ratifies nothing leaves: the given committee, constitution, protocol
+// parameters and roots, a zero treasury and no withdrawals.
+func encodeEnactState(
+	committeeRaw cbor.RawMessage,
+	constitution olocalstatequery.ConstitutionResult,
+	currentPParams cbor.RawMessage,
+	prevPParams cbor.RawMessage,
+	roots olocalstatequery.PrevGovActionIds,
+) (cbor.RawMessage, error) {
 	rootsRaw, err := roots.MarshalCBOR()
 	if err != nil {
 		return nil, fmt.Errorf("encode governance roots: %w", err)
@@ -456,23 +491,7 @@ func (ls *LedgerState) govStatePulsingState(
 	if err != nil {
 		return nil, fmt.Errorf("encode enact state: %w", err)
 	}
-	ratifyState, err := cbor.Encode([]any{
-		cbor.RawMessage(enactState),
-		[]olocalstatequery.GovActionState{},
-		cbor.Set{},
-		false,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode ratify state: %w", err)
-	}
-	pulsing, err := cbor.Encode([]any{
-		cbor.RawMessage(snapshot),
-		cbor.RawMessage(ratifyState),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode DRep pulsing state: %w", err)
-	}
-	return pulsing, nil
+	return enactState, nil
 }
 
 // encodeConstitution encodes a constitution as the ledger does: the anchor and

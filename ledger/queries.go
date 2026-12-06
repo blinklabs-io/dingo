@@ -1330,7 +1330,11 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // their delegators as GetAccountsByCredentialAtSlot reads accounts), and
 // ShelleyGetProposalsQuery (the proposals and votes as at's epoch began, from
 // the lifecycle and vote slots, a vote changed since read through the state
-// journal), and
+// journal), ShelleyDRepStakeDistrQuery, ShelleySPOStakeDistrQuery and
+// ShelleyFuturePParamsQuery (read from the governance boundary snapshot of
+// at's epoch as the chain stood at at.Slot), ShelleyStakePoolDefaultVoteQuery
+// (the pool registration effective at at and the reward account as
+// GetAccountsByCredentialAtSlot reads it), and
 // ShelleyLeiosCommitteeQuery (queryShelleyLeiosCommittee: the committees of
 // at's epoch and the next, each built from persisted per-epoch snapshots),
 // ShelleyDebugChainDepStateQuery (queryShelleyDebugChainDepState: the epoch
@@ -1368,7 +1372,9 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // state. They answer at the acquired point when that history is complete and
 // fail with ErrQueryNotAnswered when it is not.
 //
-// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState). A pinned
+// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
+// ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery and, when it lists
+// every registered account, ShelleyDRepDelegationsQuery. A pinned
 // point is answered when it is the current tip, which is what a reopened view
 // names while the chain has not advanced, and any other point is refused with
 // ErrHistoricalStateUnavailable: the committee, constitution and roots are read
@@ -1379,10 +1385,19 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
 // the whole epoch state in the ledger's encoding; and ShelleyGovStateQuery,
 // but only while a governance action exists, now or in the epoch-start
-// snapshot, because the reply does not encode the ratification outcome. Also
+// snapshot, because the reply does not encode the ratification outcome;
+// ShelleyGetRatifyStateQuery and ShelleyFuturePParamsQuery when the boundary
+// ratified an action the recorded state does not follow through (outside the
+// epoch a snapshot import began in); ShelleySPOStakeDistrQuery while a
+// proposal was pending at the boundary, because the proposal deposits its
+// pools' delegators held then are not recorded; and the queries reading the
+// governance boundary snapshot when the live UTxO set does not hold it. Also
 // not answered, with an unsupported-query error: ShelleyStakePoolStateQuery on
 // every network but the Leios prototype's
 // (LedgerStateConfig.StakePoolStateQuery).
+//
+// Not implemented, with an unsupported-query error:
+// ShelleyCommitteeMembersStateQuery.
 //
 // Not applicable: ShelleyCborQuery (a combinator, not a leaf query --
 // forwards at to whatever it wraps).
@@ -1479,6 +1494,22 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		return ls.queryShelleyNonMyopicMemberRewards(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
 		return ls.queryShelleyRewardInfoPools(ctx, at, txn)
+	case *olocalstatequery.ShelleyConstitutionQuery:
+		return ls.queryShelleyConstitution(ctx, at, txn)
+	case *olocalstatequery.ShelleyDRepStakeDistrQuery:
+		return ls.queryShelleyDRepStakeDistr(ctx, q.DReps.Items(), at, txn)
+	case *olocalstatequery.ShelleySPOStakeDistrQuery:
+		return ls.queryShelleySPOStakeDistr(ctx, q.PoolIds.Items(), at, txn)
+	case *olocalstatequery.ShelleyGetRatifyStateQuery:
+		return ls.queryShelleyRatifyState(ctx, at, txn)
+	case *olocalstatequery.ShelleyFuturePParamsQuery:
+		return ls.queryShelleyFuturePParams(ctx, at, txn)
+	case *olocalstatequery.ShelleyStakePoolDefaultVoteQuery:
+		return ls.queryShelleyStakePoolDefaultVote(ctx, q.PoolId, at, txn)
+	case *olocalstatequery.ShelleyMaxMajorProtocolVersionQuery:
+		return ls.queryShelleyMaxMajorProtocolVersion()
+	case *olocalstatequery.ShelleyDRepDelegationsQuery:
+		return ls.queryShelleyDRepDelegations(ctx, q.DReps.Items(), at, txn)
 	case *olocalstatequery.ShelleyDebugEpochStateQuery:
 		return nil, queryNotAnswered("DebugEpochState", missingEpochState)
 	case *olocalstatequery.ShelleyDebugNewEpochStateQuery:
