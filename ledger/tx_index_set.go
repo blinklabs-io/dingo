@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 
@@ -42,6 +43,37 @@ type TxIndexEntry struct {
 	Valid      bool
 }
 
+// TxIndexBackfillLineage identifies the last canonical block committed by a
+// transaction-index backfill.
+type TxIndexBackfillLineage struct {
+	Index uint64
+	Slot  uint64
+	Hash  []byte
+}
+
+// TxIndexBackfillProgress is the durable transaction-index backfill state.
+// Cursor is the next canonical block index to seek. Floor is the earliest
+// covered slot. Complete becomes visible atomically with the final entries.
+type TxIndexBackfillProgress struct {
+	Cursor   uint64
+	Floor    uint64
+	Complete bool
+	Lineage  *TxIndexBackfillLineage
+}
+
+// TxIndexBackfillWriter merges historical transaction locations into the
+// LedgerDB without replacing rows written by live ledger application.
+type TxIndexBackfillWriter interface {
+	TxIndexBackfillProgress() (*TxIndexBackfillProgress, error)
+	MergeTxIndexBackfill(
+		entries []TxIndexEntry,
+		progress TxIndexBackfillProgress,
+	) error
+	// ResetTxIndexBackfill clears progress, then removes only rows owned by the
+	// historical worker. An interrupted reset remains unavailable and resumable.
+	ResetTxIndexBackfill() error
+}
+
 // TxIndexReader serves the transaction index from the LedgerDB.
 type TxIndexReader interface {
 	TxIndexLoaded() (bool, error)
@@ -54,6 +86,53 @@ type TxIndexReader interface {
 // slot, as far back as its rollback journal reaches.
 type txIndexChanges interface {
 	TxHashesAfterSlot(txn types.Txn, slot uint64) ([][]byte, error)
+}
+
+// TxIndexEntriesForBlock returns the transaction locations normal ledger
+// application would persist for a canonical block, including Dijkstra child
+// levels before their enclosing transaction.
+func TxIndexEntriesForBlock(
+	point ocommon.Point,
+	txs []lcommon.Transaction,
+) ([]TxIndexEntry, error) {
+	entries := make([]TxIndexEntry, 0, len(txs))
+	var expandedIndexOffset uint64
+	for txIndex, tx := range txs {
+		levels, base, nextOffset, err := expandedTransactionLevelsForApply(
+			tx,
+			txIndex,
+			expandedIndexOffset,
+		)
+		if err != nil {
+			return nil, err
+		}
+		expandedIndexOffset = nextOffset
+		for levelIndex, level := range levels {
+			index := base + uint64(levelIndex)
+			if index > math.MaxUint32 {
+				return nil, fmt.Errorf(
+					"expanded transaction index out of range: %d",
+					index,
+				)
+			}
+			txType := level.Type()
+			if txType < 0 || txType > math.MaxUint8 {
+				return nil, fmt.Errorf(
+					"transaction era out of range: %d",
+					txType,
+				)
+			}
+			entries = append(entries, TxIndexEntry{
+				Hash:       bytes.Clone(level.Hash().Bytes()),
+				BlockHash:  bytes.Clone(point.Hash),
+				Slot:       point.Slot,
+				BlockIndex: uint32(index),
+				Type:       uint8(txType),
+				Valid:      level.IsValid(),
+			})
+		}
+	}
+	return entries, nil
 }
 
 // errTxIndexUnavailable is the error of a transaction lookup the LedgerDB

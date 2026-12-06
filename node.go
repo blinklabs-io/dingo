@@ -122,18 +122,20 @@ type Node struct {
 	chainMempool           sdkchain.Mempool
 	// chainManagerMu guards chainManager against the lifecycle teardown
 	// and rebuild that run while the chain selector's callbacks read it.
-	chainManagerMu  sync.RWMutex
-	chainManager    *chain.ChainManager
-	db              *database.Database
-	indexerDB       *database.Database
-	indexerStore    *indexerdb.Store
-	releasingBlocks atomic.Bool
-	indexerWriter   IndexerWriter
-	indexerWakeSub  event.EventSubscriberId
-	ledgerState     *ledger.LedgerState
-	snapshotMgr     *snapshot.Manager
-	utxoSet         *utxoset.Set
-	utxoSetTempDir  string
+	chainManagerMu         sync.RWMutex
+	chainManager           *chain.ChainManager
+	db                     *database.Database
+	indexerDB              *database.Database
+	datumIndexDB           *database.Database
+	indexerStore           *indexerdb.Store
+	storageFeatureBackfill atomic.Pointer[storageFeatureBackfill]
+	releasingBlocks        atomic.Bool
+	indexerWriter          IndexerWriter
+	indexerWakeSub         event.EventSubscriberId
+	ledgerState            *ledger.LedgerState
+	snapshotMgr            *snapshot.Manager
+	utxoSet                *utxoset.Set
+	utxoSetTempDir         string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -1339,18 +1341,23 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			n.config.logger.Error("indexer database close failed", "error", err)
 		}
 	})
-
-	if n.config.historyExpiry.Enabled {
-		n.historyExpiry = n.newHistoryExpiryPruner()
-
-		if err := n.historyExpiry.Start(n.ctx); err != nil {
-			return fmt.Errorf("failed to start history expiry: %w", err)
-		}
-
-		started = append(started, func() {
-			_ = n.historyExpiry.Stop(context.Background())
-		})
+	if err := n.openStorageFeatureStores(ctx); err != nil {
+		return err
 	}
+	started = append(started, func() {
+		if !ledgerStateDrainConfirmed {
+			n.config.logger.Error(
+				"skipping storage feature database close during startup-failure cleanup because its worker drain was not confirmed",
+			)
+			return
+		}
+		if err := n.closeStorageFeatureStores(); err != nil {
+			n.config.logger.Error(
+				"storage feature database close failed",
+				"error", err,
+			)
+		}
+	})
 
 	// Unconditional and independent of history expiry: the committee
 	// hot-key authorization pruner in the metadata store always runs and
@@ -1492,6 +1499,33 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("failed to start ledger: %w", err)
 	}
 	n.publishStartedLedgerState()
+	if err := n.startStorageFeatureBackfill(n.ctx); err != nil {
+		return fmt.Errorf("start storage feature backfill: %w", err)
+	}
+	started = append(started, func() {
+		stopCtx, cancel := context.WithTimeout(
+			context.Background(), n.configuredShutdownTimeout(),
+		)
+		defer cancel()
+		if err := n.stopStorageFeatureBackfill(stopCtx); err != nil {
+			ledgerStateDrainConfirmed = false
+			runErr = errors.Join(runErr, errStorageDrainUnconfirmed, err)
+			n.config.logger.Error(
+				"storage feature backfill startup rollback did not drain; preserving storage",
+				"error",
+				err,
+			)
+		}
+	})
+	if n.config.historyExpiry.Enabled {
+		n.historyExpiry = n.newHistoryExpiryPruner()
+		if err := n.historyExpiry.Start(n.ctx); err != nil {
+			return fmt.Errorf("failed to start history expiry: %w", err)
+		}
+		started = append(started, func() {
+			_ = n.historyExpiry.Stop(context.Background())
+		})
+	}
 	// The promoter reads the started ledger's immutable point, so it starts
 	// after the ledger has prepared its epoch cache.
 	if n.immutableEnabled() {

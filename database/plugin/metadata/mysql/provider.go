@@ -104,8 +104,13 @@ func RegisterProvider(host *plugin.Host) error {
 			return store, plugin.Lifecycle{
 				StartFunc: func(ctx context.Context) error {
 					err := store.Start(ctx)
-					if namespace := store.Namespace(); err != nil && namespace != "" {
-						return describeCorePrivilegeError(err, configuredUser(cfg), namespace)
+					if namespace := store.Namespace(); err != nil &&
+						namespace != "" {
+						return describeCorePrivilegeError(
+							err,
+							configuredUser(cfg),
+							namespace,
+						)
 					}
 					return err
 				},
@@ -212,6 +217,12 @@ func openStore(
 	cfg Config,
 	deps metadata.ProviderDependencies,
 ) (*sqlstore.Store, error) {
+	profile := metadata.IndexerProfile(ctx)
+	if deps.CoreNamespace && profile != "" {
+		return nil, errors.New(
+			"MySQL metadata store cannot select both core and IndexerDB profile namespaces",
+		)
+	}
 	if cfg.PoolMaxOpenConns < 0 ||
 		cfg.PoolMaxIdleConns < 0 ||
 		cfg.PoolConnMaxLifetime < 0 {
@@ -232,6 +243,15 @@ func openStore(
 	if deps.CoreNamespace {
 		var err error
 		dsn, cfg.Database, err = coreDSN(dsn)
+		if err != nil {
+			return nil, err
+		}
+	} else if profile != "" {
+		var err error
+		dsn, cfg.Database, err = indexerProfileDSN(
+			dsn,
+			profile,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -260,11 +280,18 @@ func openStore(
 					err, configuredUser(cfg), cfg.Database,
 				)
 			}
+			if profile != "" {
+				return nil, fmt.Errorf(
+					"prepare the MySQL IndexerDB profile database %q: %w",
+					cfg.Database,
+					err,
+				)
+			}
 			return nil, err
 		}
 	}
 	namespace := ""
-	if deps.CoreNamespace {
+	if deps.CoreNamespace || profile != "" {
 		namespace = cfg.Database
 	}
 	db, err := sqlstore.OpenGuardedDB(
@@ -296,6 +323,9 @@ func openStore(
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(connMaxLifetime)
 	registry, err := migrations.MySQLRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(profile, "mysql")
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -308,6 +338,7 @@ func openStore(
 		Dialect:             sqlstore.MySQLDialect(),
 		Logger:              deps.Logger,
 		StorageMode:         deps.StorageMode,
+		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
 		MigrationLocker: migrations.NewAdvisoryLocker(

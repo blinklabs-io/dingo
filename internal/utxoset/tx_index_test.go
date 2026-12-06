@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -217,6 +218,260 @@ INSERT INTO "transaction" (
 			loaded, err := set.TxIndexLoaded()
 			require.NoError(t, err)
 			require.False(t, loaded)
+		})
+	}
+}
+
+func txIndexBackfillProgress(
+	cursor, floor, index, slot uint64,
+	hash []byte,
+	complete bool,
+) ledger.TxIndexBackfillProgress {
+	return ledger.TxIndexBackfillProgress{
+		Cursor:   cursor,
+		Floor:    floor,
+		Complete: complete,
+		Lineage: &ledger.TxIndexBackfillLineage{
+			Index: index,
+			Slot:  slot,
+			Hash:  hash,
+		},
+	}
+}
+
+// Historical rows and their next-block cursor commit together, survive a
+// reopen, and do not enter the live rollback journal.
+func TestTxIndexBackfillPersistsRowsAndProgressWithoutJournal(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	set, err := utxoset.Open(utxoset.Config{Dir: dir})
+	require.NoError(t, err)
+
+	first := ledger.TxIndexEntry{
+		Hash: txIndexHash(0xd1), BlockHash: txIndexHash(0xf1), Slot: 40,
+		BlockIndex: 3, Type: 6, Valid: true,
+	}
+	progress := txIndexBackfillProgress(
+		12, 10, 11, 40, first.BlockHash, false,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(
+		[]ledger.TxIndexEntry{first},
+		progress,
+	))
+	changed, err := set.TxHashesAfterSlot(nil, 0)
+	require.NoError(t, err)
+	require.Empty(
+		t,
+		changed,
+		"historical rows entered the live rollback journal",
+	)
+
+	require.NoError(t, set.Close())
+	set, err = utxoset.Open(utxoset.Config{Dir: dir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = set.Close() })
+
+	got, err := set.TxIndexEntry(first.Hash)
+	require.NoError(t, err)
+	require.Equal(t, &first, got)
+	gotProgress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Equal(t, &progress, gotProgress)
+	require.Positive(t, set.DataBytes())
+
+	progress.Complete = true
+	require.NoError(t, set.MergeTxIndexBackfill(nil, progress))
+	gotProgress, err = set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.True(t, gotProgress.Complete)
+}
+
+// A live row with the same location is preserved, while a conflicting row
+// aborts the entire batch: neither its earlier rows nor its cursor commit.
+func TestTxIndexBackfillPreservesLiveRowsAndRejectsConflictsAtomically(
+	t *testing.T,
+) {
+	t.Parallel()
+	set := openRecoverySet(t, utxoset.Config{})
+	liveHash := txIndexHash(0xe1)
+	livePoint := slotPoint(80)
+	live := ledger.TxIndexEntry{
+		Hash: liveHash, BlockHash: livePoint.Hash, Slot: livePoint.Slot,
+		BlockIndex: 2, Type: 7, Valid: true,
+	}
+	require.NoError(t, set.ApplyLedgerChanges(
+		&livePoint,
+		ledger.LedgerChanges{TxIndex: []ledger.TxIndexEntry{live}},
+	))
+
+	firstProgress := txIndexBackfillProgress(
+		5, 10, 4, 30, txIndexHash(0xf4), false,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(
+		[]ledger.TxIndexEntry{live},
+		firstProgress,
+	))
+	gotLive, err := set.TxIndexEntry(liveHash)
+	require.NoError(t, err)
+	require.Equal(t, &live, gotLive)
+
+	newHash := txIndexHash(0xe2)
+	conflict := live
+	conflict.Slot++
+	nextProgress := txIndexBackfillProgress(
+		6, 10, 5, 40, txIndexHash(0xf5), false,
+	)
+	err = set.MergeTxIndexBackfill([]ledger.TxIndexEntry{
+		{
+			Hash: newHash, BlockHash: txIndexHash(0xf5), Slot: 40,
+			Type: 7, Valid: true,
+		},
+		conflict,
+	}, nextProgress)
+	require.ErrorIs(t, err, badgerutxo.ErrTxIndexBackfillConflict)
+
+	notCommitted, err := set.TxIndexEntry(newHash)
+	require.NoError(t, err)
+	require.Nil(t, notCommitted, "a row before the conflict committed")
+	gotProgress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Equal(t, &firstProgress, gotProgress)
+	gotLive, err = set.TxIndexEntry(liveHash)
+	require.NoError(t, err)
+	require.Equal(t, &live, gotLive)
+}
+
+// A lineage reset clears historical rows and progress while preserving an
+// identical row that live ledger application already owned.
+func TestTxIndexBackfillResetPreservesLiveRows(t *testing.T) {
+	t.Parallel()
+	set := openRecoverySet(t, utxoset.Config{})
+	livePoint := slotPoint(20)
+	live := ledger.TxIndexEntry{
+		Hash: txIndexHash(
+			0xe4,
+		), BlockHash: livePoint.Hash, Slot: livePoint.Slot,
+		Type: 7, Valid: true,
+	}
+	require.NoError(t, set.ApplyLedgerChanges(
+		&livePoint,
+		ledger.LedgerChanges{TxIndex: []ledger.TxIndexEntry{live}},
+	))
+	entry := ledger.TxIndexEntry{
+		Hash: txIndexHash(0xe3), BlockHash: txIndexHash(0xf3), Slot: 30,
+		Type: 7, Valid: true,
+	}
+	progress := txIndexBackfillProgress(
+		4, 10, 3, 30, entry.BlockHash, true,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(
+		[]ledger.TxIndexEntry{entry, live},
+		progress,
+	))
+
+	require.NoError(t, set.ResetTxIndexBackfill())
+	got, err := set.TxIndexEntry(entry.Hash)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	gotLive, err := set.TxIndexEntry(live.Hash)
+	require.NoError(t, err)
+	require.Equal(t, &live, gotLive)
+	gotProgress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Nil(t, gotProgress)
+}
+
+// When a normal ledger commit reaches a row historical backfill inserted, it
+// takes ownership so a later lineage reset cannot remove live state.
+func TestLiveTxIndexWriteTakesOwnershipFromBackfill(t *testing.T) {
+	t.Parallel()
+	set := openRecoverySet(t, utxoset.Config{})
+	point := slotPoint(30)
+	entry := ledger.TxIndexEntry{
+		Hash: txIndexHash(0xe5), BlockHash: point.Hash, Slot: point.Slot,
+		Type: 7, Valid: true,
+	}
+	progress := txIndexBackfillProgress(
+		4, 10, 3, 30, point.Hash, false,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(
+		[]ledger.TxIndexEntry{entry},
+		progress,
+	))
+	require.NoError(t, set.ApplyLedgerChanges(
+		&point,
+		ledger.LedgerChanges{TxIndex: []ledger.TxIndexEntry{entry}},
+	))
+
+	require.NoError(t, set.ResetTxIndexBackfill())
+	got, err := set.TxIndexEntry(entry.Hash)
+	require.NoError(t, err)
+	require.Equal(t, &entry, got)
+	gotProgress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Nil(t, gotProgress)
+}
+
+// Taking a backfilled row into live ownership is itself journaled. Rolling
+// that live block back restores the ownership marker, so a later lineage reset
+// removes the historical row instead of leaving an orphan behind.
+func TestLiveTxIndexOwnershipRollsBackToBackfill(t *testing.T) {
+	t.Parallel()
+	set := openRecoverySet(t, utxoset.Config{})
+	rollbackPoint := slotPoint(20)
+	require.NoError(t, set.ApplyLedgerChanges(
+		&rollbackPoint,
+		ledger.LedgerChanges{},
+	))
+	point := slotPoint(30)
+	entry := ledger.TxIndexEntry{
+		Hash: txIndexHash(0xe6), BlockHash: point.Hash, Slot: point.Slot,
+		Type: 7, Valid: true,
+	}
+	progress := txIndexBackfillProgress(
+		4, 10, 3, 30, point.Hash, false,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(
+		[]ledger.TxIndexEntry{entry},
+		progress,
+	))
+	require.NoError(t, set.ApplyLedgerChanges(
+		&point,
+		ledger.LedgerChanges{TxIndex: []ledger.TxIndexEntry{entry}},
+	))
+
+	_, err := set.Rollback(rollbackPoint)
+	require.NoError(t, err)
+	require.NoError(t, set.ResetTxIndexBackfill())
+	got, err := set.TxIndexEntry(entry.Hash)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
+// Durable progress is monotonic and tied to one retained-history floor and
+// lineage. A stale worker cannot move it backwards or rewrite its floor.
+func TestTxIndexBackfillRejectsStaleProgress(t *testing.T) {
+	t.Parallel()
+	set := openRecoverySet(t, utxoset.Config{})
+	progress := txIndexBackfillProgress(
+		5, 10, 4, 30, txIndexHash(0xf4), false,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(nil, progress))
+
+	for name, stale := range map[string]ledger.TxIndexBackfillProgress{
+		"cursor moved backwards": txIndexBackfillProgress(
+			4, 10, 3, 20, txIndexHash(0xf3), false,
+		),
+		"floor changed": txIndexBackfillProgress(
+			6, 11, 5, 40, txIndexHash(0xf5), false,
+		),
+		"lineage changed at cursor": txIndexBackfillProgress(
+			5, 10, 4, 30, txIndexHash(0xee), false,
+		),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Error(t, set.MergeTxIndexBackfill(nil, stale))
 		})
 	}
 }
