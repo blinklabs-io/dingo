@@ -728,6 +728,91 @@ func TestTransactionEvaluateScriptFailureStaysAnEvaluationFailure(
 	assert.ErrorIs(t, err, evalErr)
 }
 
+// noRedeemerTxHex is a signed Preprod transaction with a key witness and no
+// redeemers, whose only input was spent long ago.
+const noRedeemerTxHex = "84a30081825820389bc06c9b8eda712cadc1270a514ab09509" +
+	"67b111762607d997ae028710842100018182581d6046d780de12fec8eeca251b2fa4aab9" +
+	"e6fef7f1ef99852634bf5f53681a10191482021a000296fda100818258205262608aaba5" +
+	"3fba74f6d4e49e6b2556a1d2f6f74942d6f58034001a4dd4c9e058401708716e93b0a17e" +
+	"d269c3170d43e42a1953bd2498626505538da6bc317a77db1f1486f261776cb69d2d089b" +
+	"43a0267b1a66506d835f09122a37eb67a42f290ef5f6"
+
+func inputResolutionFailure(t *testing.T) error {
+	t.Helper()
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		0,
+	)
+	require.NoError(t, err)
+	return fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		lcommon.InputResolutionError{
+			Input: input,
+			Err:   database.ErrUtxoNotFound,
+		},
+	)
+}
+
+// TestTransactionEvaluateWithoutRedeemersIgnoresUnknownInputs pins Ogmios'
+// answer for a transaction with nothing to evaluate: an empty result, even
+// when its inputs are unknown, since only a redeemer's script reads them.
+func TestTransactionEvaluateWithoutRedeemersIgnoresUnknownInputs(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: inputResolutionFailure(t)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	result, err := adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, TransactionEvaluationResponse{}, result)
+}
+
+// TestTransactionEvaluateWithRedeemersReportsUnknownInputs is the control:
+// a redeemer's input that cannot be resolved still fails the evaluation.
+func TestTransactionEvaluateWithRedeemersReportsUnknownInputs(t *testing.T) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: inputResolutionFailure(t)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrTransactionEvaluation)
+}
+
+// TestTransactionEvaluateWithoutRedeemersKeepsStorageFailures keeps the
+// empty answer from hiding a node that cannot read its own UTxO set.
+func TestTransactionEvaluateWithoutRedeemersKeepsStorageFailures(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		database.ErrUtxoCborUnavailable,
+	)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrLedgerUnavailable)
+}
+
 // TestTransactionEvaluateReturnsExecutionUnits pins that the classification
 // does not swallow the success path, and that the evaluator seam is the one
 // the execution units come from.

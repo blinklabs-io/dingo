@@ -5187,6 +5187,12 @@ func (a *NodeAdapter) TransactionEvaluate(
 				err,
 			)
 		}
+		// Only a redeemer's script reads the resolved inputs, so Ogmios
+		// answers a transaction without redeemers with an empty result
+		// whether or not its inputs still exist.
+		if !hasRedeemers(tx) && isInputResolutionFailure(err) {
+			return TransactionEvaluationResponse{}, nil
+		}
 		return nil, fmt.Errorf(
 			"%w: %w",
 			ErrTransactionEvaluation,
@@ -5209,6 +5215,22 @@ func (a *NodeAdapter) TransactionEvaluate(
 		}
 	}
 	return result, nil
+}
+
+func hasRedeemers(tx lcommon.Transaction) bool {
+	witnesses := tx.Witnesses()
+	if witnesses == nil || witnesses.Redeemers() == nil {
+		return false
+	}
+	for range witnesses.Redeemers().Iter() {
+		return true
+	}
+	return false
+}
+
+func isInputResolutionFailure(err error) bool {
+	return errors.Is(err, lcommon.ErrInputResolution) ||
+		errors.Is(err, lcommon.ErrReferenceInputResolution)
 }
 
 // TransactionCBOR returns raw signed transaction CBOR bytes for the requested
