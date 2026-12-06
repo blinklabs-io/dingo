@@ -60,7 +60,7 @@ func (c *Chain) batchSnapshotLocked() chainBatchSnapshot {
 }
 
 func (c *Chain) restoreBatchBlocksLocked(snapshot chainBatchSnapshot) {
-	finishWithdrawal := c.beginWithdrawalLocked()
+	finishWithdrawal := c.beginBlockWithdrawalLocked()
 	defer finishWithdrawal()
 	c.currentTip = snapshot.tip
 	c.tipBlockIndex = snapshot.blockIndex

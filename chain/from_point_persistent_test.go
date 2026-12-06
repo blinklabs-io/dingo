@@ -466,3 +466,99 @@ func TestChainHoldsPointSettledCancelledReadIsUnsettled(t *testing.T) {
 	require.False(t, held)
 	require.False(t, settled, "cancellation during the read proves nothing")
 }
+
+// A block append that overlaps the read cannot remove a held point, so the
+// answer stays settled. Only a withdrawal makes a held point's membership
+// unknown.
+func TestChainHoldsPointSettledSurvivesOverlappingAppend(t *testing.T) {
+	t.Parallel()
+	db, store := newLocalProbeDB(t, nil)
+	cm, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+	mustSetLedger(t, cm, 100)
+	c := cm.PrimaryChain()
+	n := len(testBlocks)
+	for _, block := range testBlocks[:n-1] {
+		require.NoError(t, c.AddBlock(t.Context(), block, nil))
+	}
+	held := blockPoint(testBlocks[n-3])
+	var appended atomic.Bool
+	hook := func() {
+		require.NoError(t, c.AddBlock(t.Context(), testBlocks[n-1], nil))
+		appended.Store(true)
+	}
+	store.indexKey = dbtypes.BlockBlobIndexKey(uint64(n - 2))
+	db.SetBlobStore(store)
+	store.afterIndexGet.Store(&hook)
+	isHeld, settled := c.HoldsPointSettled(t.Context(), held)
+	require.True(t, appended.Load(), "force the append/read interleaving")
+	require.True(t, isHeld)
+	require.True(t, settled,
+		"an append cannot remove a held point, so the read is settled")
+}
+
+// An append that discards the queued headers withdraws no block, so a read of
+// a held point that it overlaps stays settled.
+func TestChainHoldsPointSettledSurvivesHeaderClearingAppend(t *testing.T) {
+	t.Parallel()
+	db, store := newLocalProbeDB(t, nil)
+	cm, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+	mustSetLedger(t, cm, 100)
+	c := cm.PrimaryChain()
+	n := len(testBlocks)
+	for _, block := range testBlocks[:n-2] {
+		require.NoError(t, c.AddBlock(t.Context(), block, nil))
+	}
+	require.NoError(t, c.AddBlockHeader(t.Context(), testBlocks[n-2]))
+	held := blockPoint(testBlocks[n-4])
+	var appended atomic.Bool
+	hook := func() {
+		require.NoError(t, c.AddLocalBlock(t.Context(), testBlocks[n-2]))
+		appended.Store(true)
+	}
+	store.indexKey = dbtypes.BlockBlobIndexKey(uint64(n - 3))
+	db.SetBlobStore(store)
+	store.afterIndexGet.Store(&hook)
+	isHeld, settled := c.HoldsPointSettled(t.Context(), held)
+	require.True(t, appended.Load(), "force the append/read interleaving")
+	require.True(t, isHeld)
+	require.True(t, settled,
+		"discarding queued headers removes no block")
+}
+
+// A failed add restores the mutation generation, so a read of an absent point
+// that overlapped the add and its restore must still be unsettled: the point
+// was part of the chain while the add was open.
+func TestChainHoldsPointSettledAbsentPointOverlappingFailedAddIsUnsettled(
+	t *testing.T,
+) {
+	t.Parallel()
+	db, store := newLocalProbeDB(t, nil)
+	cm, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+	mustSetLedger(t, cm, 100)
+	c := cm.PrimaryChain()
+	n := len(testBlocks)
+	for _, block := range testBlocks[:n-1] {
+		require.NoError(t, c.AddBlock(t.Context(), block, nil))
+	}
+	absent := blockPoint(testBlocks[n-1])
+	var restored atomic.Bool
+	hook := func() {
+		txn := db.BlockBlobTxn()
+		require.NoError(t, c.AddBlock(t.Context(), testBlocks[n-1], txn))
+		require.NoError(t, txn.Rollback())
+		restored.Store(true)
+	}
+	store.indexKey = dbtypes.BlockBlobMetadataKey(
+		dbtypes.BlockBlobKey(absent.Slot, absent.Hash),
+	)
+	db.SetBlobStore(store)
+	store.afterIndexGet.Store(&hook)
+	isHeld, settled := c.HoldsPointSettled(t.Context(), absent)
+	require.True(t, restored.Load(), "force the add/restore interleaving")
+	require.False(t, isHeld)
+	require.False(t, settled,
+		"an add and restore that overlap the read leave membership unknown")
+}
