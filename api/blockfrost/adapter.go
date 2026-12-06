@@ -5827,6 +5827,15 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		if !ok {
 			continue
 		}
+		pool, err := db.GetPool(ctx, c.Operator, true, txn)
+		if err != nil && !errors.Is(err, models.ErrPoolNotFound) {
+			return nil, fmt.Errorf(
+				"get pool for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
+		}
 		metadata, err := transactionPoolMetadata(db, txn, c.PoolMetadata)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -5871,7 +5880,9 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		}
 
 		ret = append(ret, TransactionPoolUpdateInfo{
-			ActiveEpoch:   epoch.EpochId + 2,
+			ActiveEpoch: poolRegistrationActiveEpoch(
+				pool, tx.Slot, epoch.EpochId,
+			),
 			CertIndex:     cert.Index,
 			FixedCost:     strconv.FormatUint(c.Cost, 10),
 			MarginCost:    ratToFloat64(&c.Margin),
@@ -5885,6 +5896,46 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		})
 	}
 	return ret, nil
+}
+
+// poolRegistrationActiveEpoch is the epoch db-sync, and so Blockfrost,
+// reports a pool registration in a transaction at slot, in epoch, as taking
+// effect: two epochs on when the pool is not registered at that point, and
+// three for an update of a registered pool. The ledger applies a first
+// registration at once but defers a re-registration to the next epoch
+// boundary, and both then wait for the stake snapshot.
+//
+// The pool is registered when an earlier registration exists and no
+// retirement filed after the latest one has taken effect by epoch; a
+// re-registration cancels a pending retirement. Certificates are compared by
+// slot only, so a second registration of the pool in the same block counts as
+// a first one.
+func poolRegistrationActiveEpoch(
+	pool *models.Pool,
+	slot uint64,
+	epoch uint64,
+) uint64 {
+	if pool == nil {
+		return epoch + 2
+	}
+	var latest uint64
+	registered := false
+	for _, reg := range pool.Registration {
+		if reg.AddedSlot < slot && (!registered || reg.AddedSlot > latest) {
+			latest = reg.AddedSlot
+			registered = true
+		}
+	}
+	if !registered {
+		return epoch + 2
+	}
+	for _, ret := range pool.Retirement {
+		if ret.AddedSlot > latest && ret.AddedSlot < slot &&
+			ret.Epoch <= epoch {
+			return epoch + 2
+		}
+	}
+	return epoch + 3
 }
 
 // transactionPoolMetadata returns a pool registration certificate's metadata
