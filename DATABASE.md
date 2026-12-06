@@ -9684,16 +9684,66 @@ transaction id on replay.
 
 ### `GetAddressesByCredential`
 
+Lists the payment credentials paired with a stake credential (Blockfrost
+`/accounts/{stake_address}/addresses`) in the order db-sync's query lists
+them: by the first output paying each, that is slot, transaction position in
+the block, then output index. An address enters `address_transaction` through
+an output before an input can spend it, so its earliest row is that output's
+transaction. One statement orders and pages in SQL:
+
 ```sql
-SELECT MIN(id) AS id, payment_key, credential_tag, staking_key
-FROM address_transaction
-WHERE credential_tag = $1
-  AND staking_key = decode($2, 'hex')
-  AND length(payment_key) > 0
-GROUP BY payment_key, credential_tag, staking_key
-ORDER BY payment_key ASC
+SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
+       CASE WHEN q.payment_script THEN 1 ELSE 0 END
+FROM (
+  SELECT p.*,
+         (SELECT MIN(u.output_idx) FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = $1
+            AND u.staking_key = $2 AND u.payment_key = p.payment_key
+            AND u.payment_script = p.payment_script
+         ) AS first_output
+  FROM (
+    SELECT f.payment_key, f.payment_script, f.slot, f.tx_index,
+           MIN(a.id) AS id, MIN(a.transaction_id) AS transaction_id
+    FROM (
+      SELECT g.payment_key, g.payment_script, g.slot,
+             MIN(b.tx_index) AS tx_index
+      FROM (
+        SELECT payment_key, payment_script, MIN(slot) AS slot
+        FROM address_transaction
+        WHERE credential_tag = $1 AND staking_key = $2
+          AND length(payment_key) > 0
+        GROUP BY payment_key, payment_script
+      ) g
+      JOIN address_transaction b
+        ON b.credential_tag = $1 AND b.staking_key = $2
+       AND b.slot = g.slot AND b.payment_key = g.payment_key
+       AND b.payment_script = g.payment_script
+      GROUP BY g.payment_key, g.payment_script, g.slot
+    ) f
+    JOIN address_transaction a
+      ON a.credential_tag = $1 AND a.staking_key = $2
+     AND a.slot = f.slot AND a.tx_index = f.tx_index
+     AND a.payment_key = f.payment_key
+     AND a.payment_script = f.payment_script
+    GROUP BY f.payment_key, f.payment_script, f.slot, f.tx_index
+  ) p
+) q
+ORDER BY q.slot, q.tx_index, COALESCE(q.first_output, 0), q.payment_key,
+         q.payment_script
 LIMIT 100;
 ```
+
+A payment credential is a hash and its kind, as in Blockfrost's
+`DISTINCT ON (payment_cred, address_has_script)`: a hash paid both as a key
+and as a script under one stake credential is listed as two addresses, and
+`CountAddressesByCredential` counts distinct `(payment_key, payment_script)`
+pairs. The innermost grouping finds each credential's first slot, the next
+keeps the lowest `tx_index` there, and the outer grouping its first row in
+that transaction. Each credential then probes its first transaction's outputs
+through the `(tx_id, output_idx)` index for the lowest output index of its
+kind, which orders credentials first paid by one transaction. The returned
+`payment_script` lets the adapter render a script payment credential as a
+script address. `desc` reverses every ordering column.
 
 ### `GetAccountAssetBalances` and `GetAccountAddressTotals`
 
@@ -9707,10 +9757,15 @@ that dimension unbounded.
 - `MaxUtxos` adds a `LIMIT` of one row past the bound to each lovelace sum.
   The transaction count counts distinct `address_transaction` transaction ids
   under a `LIMIT` of twice that bound plus one.
-- `MaxAssetRows` caps the asset holdings read. The holdings are selected under
-  a `LIMIT` of one row past the bound in a subquery and ordered outside it, so
-  the ordering sorts at most that many rows.
+- `MaxAssetRows` caps the asset holdings read with a `LIMIT` of one row past
+  the bound.
 - `MaxAssets` fails the read at the first distinct asset past the bound.
+
+The holdings are read unordered with each output's position (`created_slot`,
+`created_block_index`, `output_idx`) and folded per asset in Go.
+`GetAccountAssetBalances` lists the live balances as db-sync's Blockfrost query
+does: ascending by the earliest live output holding each asset, descending by
+the latest, with ties in `(policy id, name)` order either way.
 
 The Blockfrost adapter passes no bounds by default (its `addressSummaryLimits`
 field is zero), so these queries read the whole credential; a caller that sets

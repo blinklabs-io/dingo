@@ -861,6 +861,12 @@ func (s *Store) GetTransactionsByMetadataLabel(
 	return ret, nil
 }
 
+// GetAddressesByCredential lists the payment credentials paired with a stake
+// credential in the order db-sync's Blockfrost query lists an account's
+// addresses: by the first output that paid each one, that is by slot,
+// transaction position in the block, then output index. An address enters
+// address_transaction through an output before any input can spend it, so
+// its earliest row is the transaction of that first output.
 func (s *Store) GetAddressesByCredential(
 	credentialTag uint8,
 	stakingKey []byte,
@@ -877,45 +883,89 @@ func (s *Store) GetAddressesByCredential(
 	if err != nil {
 		return nil, err
 	}
-	direction := "ASC"
-	if strings.EqualFold(order, "desc") {
-		direction = "DESC"
-	}
+	// A payment credential is a hash and its kind: Blockfrost lists a hash
+	// paid both as a key and as a script as two addresses. The innermost
+	// grouping finds each credential's first slot, the second keeps the
+	// lowest tx_index there, and the third its first row in that
+	// transaction. Only then does each credential probe its first
+	// transaction's outputs through utxo's (tx_id, output_idx) index, for
+	// the output index that orders credentials first paid by one
+	// transaction.
+	direction := orderDirectionFromString(order)
 	query := `
-SELECT MIN(id), payment_key, credential_tag, staking_key
-FROM address_transaction
-WHERE credential_tag = ? AND staking_key = ? AND LENGTH(payment_key) > 0
-GROUP BY payment_key, credential_tag, staking_key
-ORDER BY payment_key ` + direction
-	args := []any{credentialTag, stakingKey}
+SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
+       CASE WHEN q.payment_script THEN 1 ELSE 0 END
+FROM (
+  SELECT p.id, p.payment_key, p.payment_script, p.transaction_id, p.slot,
+         p.tx_index,
+         (SELECT MIN(u.output_idx) FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
+            AND u.staking_key = ? AND u.payment_key = p.payment_key
+            AND u.payment_script = p.payment_script
+         ) AS first_output
+  FROM (
+    SELECT f.payment_key, f.payment_script, f.slot, f.tx_index,
+           MIN(a.id) AS id, MIN(a.transaction_id) AS transaction_id
+    FROM (
+      SELECT g.payment_key, g.payment_script, g.slot,
+             MIN(b.tx_index) AS tx_index
+      FROM (
+        SELECT payment_key, payment_script, MIN(slot) AS slot
+        FROM address_transaction
+        WHERE credential_tag = ? AND staking_key = ?
+          AND LENGTH(payment_key) > 0
+        GROUP BY payment_key, payment_script
+      ) g
+      JOIN address_transaction b
+        ON b.credential_tag = ? AND b.staking_key = ?
+       AND b.slot = g.slot AND b.payment_key = g.payment_key
+       AND b.payment_script = g.payment_script
+      GROUP BY g.payment_key, g.payment_script, g.slot
+    ) f
+    JOIN address_transaction a
+      ON a.credential_tag = ? AND a.staking_key = ?
+     AND a.slot = f.slot AND a.tx_index = f.tx_index
+     AND a.payment_key = f.payment_key
+     AND a.payment_script = f.payment_script
+    GROUP BY f.payment_key, f.payment_script, f.slot, f.tx_index
+  ) p
+) q
+ORDER BY q.slot ` + direction + `, q.tx_index ` + direction +
+		`, COALESCE(q.first_output, 0) ` + direction +
+		`, q.payment_key ` + direction +
+		`, CASE WHEN q.payment_script THEN 1 ELSE 0 END ` + direction
+	args := make([]any, 0, 10)
+	for range 4 {
+		args = append(args, credentialTag, stakingKey)
+	}
 	query, args = addLimitOffset(query, args, limit, offset)
-	rows, err := db.QueryContext(
-		ctx,
-		s.dialect.Rebind(query),
-		args...,
-	)
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"get addresses by stake credential: %w",
-			err,
-		)
+		return nil, fmt.Errorf("get addresses by stake credential: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var row models.AddressTransaction
-		var tag int64
+		var (
+			row           models.AddressTransaction
+			paymentScript int64
+		)
 		if err := rows.Scan(
-			&row.ID,
-			&row.PaymentKey,
-			&tag,
-			&row.StakingKey,
+			&row.ID, &row.PaymentKey, &row.TransactionID, &row.Slot,
+			&row.TxIndex, &paymentScript,
 		); err != nil {
-			return nil, err
+			return nil, fmt.Errorf(
+				"get addresses by stake credential: %w", err,
+			)
 		}
-		row.CredentialTag = uint8(tag)
+		row.PaymentScript = paymentScript != 0
+		row.CredentialTag = credentialTag
+		row.StakingKey = stakingKey
 		ret = append(ret, row)
 	}
-	return ret, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("get addresses by stake credential: %w", err)
+	}
+	return ret, nil
 }
 
 func (s *Store) CountAddressesByCredential(
@@ -932,10 +982,12 @@ func (s *Store) CountAddressesByCredential(
 	}
 	var count int64
 	err = db.QueryRowContext(ctx, `
-SELECT COUNT(DISTINCT payment_key)
-FROM address_transaction
-WHERE credential_tag = ? AND staking_key = ?
-  AND LENGTH(payment_key) > 0`,
+SELECT COUNT(*) FROM (
+  SELECT DISTINCT payment_key, payment_script
+  FROM address_transaction
+  WHERE credential_tag = ? AND staking_key = ?
+    AND LENGTH(payment_key) > 0
+) d`,
 		credentialTag,
 		stakingKey,
 	).Scan(&count)

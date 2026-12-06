@@ -164,8 +164,9 @@ type HistoryStore interface {
 	) ([]models.AccountMIRRow, int, error)
 
 	// GetAccountAssetBalances returns the native assets held by the live
-	// UTxOs of a credential, one entry per asset ordered by policy then
-	// name, along with the number of distinct assets. It returns
+	// UTxOs of a credential, one entry per asset ordered by the earliest
+	// live output holding it (by the latest for desc), then policy and name,
+	// along with the number of distinct assets. It returns
 	// models.ErrAccountAggregateLimit when the credential holds more than
 	// limits allows.
 	GetAccountAssetBalances(
