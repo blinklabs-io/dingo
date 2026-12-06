@@ -289,3 +289,69 @@ func TestPoolRegistrationReplayRecordsPresenceOnLegacyRow(t *testing.T) {
 		}
 	}
 }
+
+// TestPoolRegistrationKeepsEmptyNameRelayHostname pins that a single-host-name
+// or multi-host-name relay whose hostname is empty (the ledger allows
+// dns_name = tstr .size (0 .. 128)) is rebuilt by GetPoolRegistrations with
+// its relay type, an empty non-nil hostname and its port presence, instead of
+// being treated as an address-less relay.
+func TestPoolRegistrationKeepsEmptyNameRelayHostname(t *testing.T) {
+	t.Parallel()
+	port := uint32(3001)
+	zero := uint32(0)
+	cases := []struct {
+		name  string
+		typ   int
+		port  *uint32
+		wantT int
+	}{
+		{"single/port", lcommon.PoolRelayTypeSingleHostName, &port, lcommon.PoolRelayTypeSingleHostName},
+		{"single/port0", lcommon.PoolRelayTypeSingleHostName, &zero, lcommon.PoolRelayTypeSingleHostName},
+		{"single/noport", lcommon.PoolRelayTypeSingleHostName, nil, lcommon.PoolRelayTypeSingleHostName},
+		{"multi", lcommon.PoolRelayTypeMultiHostName, nil, lcommon.PoolRelayTypeMultiHostName},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(
+				bytes.Repeat([]byte{0x71}, 28),
+			))
+			empty := ""
+			cert := &lcommon.PoolRegistrationCertificate{
+				CertType: uint(lcommon.CertificateTypePoolRegistration),
+				Operator: pkh,
+				VrfKeyHash: lcommon.VrfKeyHash(lcommon.NewBlake2b256(
+					bytes.Repeat([]byte{0x72}, 32),
+				)),
+				Pledge: 1,
+				Cost:   2,
+				Margin: cbor.Rat{Rat: big.NewRat(1, 2)},
+				RewardAccount: lcommon.AddrKeyHash(lcommon.NewBlake2b224(
+					bytes.Repeat([]byte{0x73}, 28),
+				)),
+				Relays: []lcommon.PoolRelay{{
+					Type:     tc.typ,
+					Port:     tc.port,
+					Hostname: &empty,
+				}},
+			}
+			_, err := applyPoolRegistrationCertificate(
+				context.Background(), store.writeDB, cert, 0,
+				poolCertPosition{slot: 10}, nil,
+			)
+			require.NoError(t, err)
+			certs, err := store.GetPoolRegistrations(pkh, nil)
+			require.NoError(t, err)
+			require.Len(t, certs, 1)
+			require.Len(t, certs[0].Relays, 1)
+			relay := certs[0].Relays[0]
+			require.Equal(t, tc.wantT, relay.Type)
+			require.NotNil(t, relay.Hostname)
+			require.Empty(t, *relay.Hostname)
+			require.Equal(t, tc.port, relay.Port)
+			require.Nil(t, relay.Ipv4)
+			require.Nil(t, relay.Ipv6)
+		})
+	}
+}
