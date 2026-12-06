@@ -1410,14 +1410,16 @@ func TestNodeAdapterBlockOutputAndFees(t *testing.T) {
 	}
 	insertAdapterTransaction(t, store, validTx)
 
-	// Invalid transaction: fee 50, its outputs (9999) are discarded and the
-	// collateral return (500) is what actually reaches the chain.
+	// Invalid transaction: body fee 50 and collateral 70; its outputs (9999)
+	// are discarded and the collateral return (500) is what actually reaches
+	// the chain.
 	invalidTx := &models.Transaction{
-		Hash:       fill32(0x02),
-		BlockHash:  blockHash,
-		BlockIndex: 1,
-		Valid:      false,
-		Fee:        types.Uint64(50),
+		Hash:          fill32(0x02),
+		BlockHash:     blockHash,
+		BlockIndex:    1,
+		Valid:         false,
+		Fee:           types.Uint64(50),
+		CollateralFee: types.Uint64(70),
 		Outputs: []models.Utxo{
 			{TxId: fill32(0x02), OutputIdx: 0, Amount: types.Uint64(9999)},
 		},
@@ -1433,8 +1435,8 @@ func TestNodeAdapterBlockOutputAndFees(t *testing.T) {
 	require.NoError(t, err)
 	// output = 1000 + 2000 (valid) + 500 (collateral return, NOT 9999) = 3500
 	assert.Equal(t, "3500", output)
-	// fees = 100 + 50 = 150
-	assert.Equal(t, "150", fees)
+	// fees = 100 + 70 (the collateral, NOT the body fee 50) = 170
+	assert.Equal(t, "170", fees)
 }
 
 // TestNodeAdapterBlockOutputAndFeesEmpty verifies a block with no transactions

@@ -51,7 +51,13 @@ func (d *Database) GetBlockTransactionTotals(
 	output, fees := new(big.Int), new(big.Int)
 	var amount big.Int
 	for _, tx := range txs {
-		fees.Add(fees, amount.SetUint64(uint64(tx.Fee)))
+		// A phase-2 invalid transaction pays its forfeited collateral, not
+		// its body fee.
+		fee := tx.Fee
+		if !tx.Valid {
+			fee = tx.CollateralFee
+		}
+		fees.Add(fees, amount.SetUint64(uint64(fee)))
 		outputs := tx.Outputs
 		if !tx.Valid && tx.CollateralReturn != nil {
 			outputs = []models.Utxo{*tx.CollateralReturn}

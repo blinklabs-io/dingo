@@ -9344,7 +9344,9 @@ SQL store reads only recorded transaction fees and effective output amounts
 in one statement, without transaction witnesses, scripts, assets, certificates
 or input associations. It includes spent outputs and uses an invalid
 transaction's collateral return instead of its regular outputs when present.
-The recorded body fee retains the existing block API meaning. Decimal totals
+A valid transaction contributes its body fee and a phase-2 invalid one its
+`collateral_fee`, the collateral it forfeited, as db-sync and the epoch fee
+sum count it. Decimal totals
 are accumulated in Go so neither SQL integer aggregation nor `uint64` limits
 can truncate them. `TxCount` is the number of the block's applied
 transactions. Empty blocks return zeroes, and the caller's context and

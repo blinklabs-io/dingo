@@ -4968,6 +4968,12 @@ func (a *NodeAdapter) Transaction(
 		outputs = []models.Utxo{*tx.CollateralReturn}
 	}
 	outputAmount := aggregateTransactionOutputAmount(outputs)
+	// A phase-2 invalid transaction pays its forfeited collateral, not its
+	// body fee.
+	fees := tx.Fee
+	if !tx.Valid {
+		fees = tx.CollateralFee
+	}
 	utxoCount := transactionUtxoCount(tx)
 	// Transaction types share era IDs; block types are one higher.
 	deposit, err := a.transactionDeposit(
@@ -4993,7 +4999,7 @@ func (a *NodeAdapter) Transaction(
 		BlockTime:          blockTime,
 		Index:              tx.BlockIndex,
 		OutputAmount:       outputAmount,
-		Fees:               strconv.FormatUint(uint64(tx.Fee), 10),
+		Fees:               strconv.FormatUint(uint64(fees), 10),
 		Deposit:            strconv.FormatUint(deposit, 10),
 		TreasuryDonation:   bigIntString(decodedTx.Donation()),
 		Size:               size,

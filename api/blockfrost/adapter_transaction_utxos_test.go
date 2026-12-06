@@ -419,3 +419,41 @@ func TestCollateralReturnOutputInfoLovelaceOnly(t *testing.T) {
 		{Unit: "lovelace", Quantity: "201854555"},
 	}, got.Amount)
 }
+
+// A phase-2 invalid transaction's fees are the collateral it forfeited, not
+// its body fee, as live Blockfrost reports Preprod transaction d6e0c50d...0488
+// (body fee 2 ADA, collateral 3 ADA).
+func TestNodeAdapterTransactionInvalidFeesAreCollateral(t *testing.T) {
+	t.Parallel()
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
+	collateralReturn := utxosTestOutput(7_000_000)
+	tx := &conway.ConwayTransaction{
+		Body: conway.ConwayTransactionBody{
+			TxInputs: conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{
+					{TxId: lcommon.Blake2b256{0x02}},
+				},
+			),
+			TxOutputs: []babbage.BabbageTransactionOutput{
+				utxosTestOutput(1_000_000),
+			},
+			TxCollateralReturn: &collateralReturn,
+			TxFee:              2_000_000,
+		},
+		TxIsValid: false,
+	}
+	stored := storeUtxosTestTx(t, adapter, raw, tx, nil, &models.Utxo{
+		OutputIdx: 1, AddedSlot: 100, Amount: 7_000_000,
+	}, fill32(0x77))
+	require.False(t, stored.Valid)
+	_, err := raw.Exec(
+		`UPDATE applied_transaction SET fee = '2000000',
+		 collateral_fee = '3000000' WHERE tx_id = ?`,
+		stored.ID,
+	)
+	require.NoError(t, err)
+
+	got, err := adapter.Transaction(context.Background(), stored.Hash)
+	require.NoError(t, err)
+	require.Equal(t, "3000000", got.Fees)
+}
