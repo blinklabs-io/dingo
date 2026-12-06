@@ -3677,9 +3677,12 @@ wipes the epoch's rows, `ClaimPendingRewardCreditsForCredential` and
 puts the round and `AddPostSnapshotAccountRewardByCredential` puts the credit.
 Rollback follows the metadata store's rules through the `k` journal: a put is
 journaled at the output's captured slot (the store deletes outputs captured
-after the target), a fold at the output's boundary slot, where its account
-credit is journaled (the store unfolds the outputs of rounds whose boundary is
-after the target), a round at its boundary slot and a credit at its slot; a wipe
+after the target), a compaction fold at the output's boundary slot, where its
+account credit is journaled (the store unfolds the outputs of rounds whose
+boundary is after the target), a withdrawal fold at the slot of the block that
+folds it, with its account credit and reward record, so a rollback past that
+block restores the output and takes the credit back together, a round at its
+boundary slot and a credit at its slot; a wipe
 is not journaled, as the store's delete is not undone. A write larger than a
 store transaction holds is applied in chunks of 10,000 rows. A set without the
 `mrewardout` marker loads the unfolded eligible outputs

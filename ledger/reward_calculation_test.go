@@ -7694,7 +7694,7 @@ func settleRewardCredits(t *testing.T, ls *LedgerState) {
 	txn := ls.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		for _, ref := range credited {
-			if err := ls.foldRewardCreditFor(context.Background(), txn, ref.Tag, ref.Key); err != nil {
+			if err := ls.foldRewardCreditFor(context.Background(), txn, ref.Tag, ref.Key, 0); err != nil {
 				return err
 			}
 		}
