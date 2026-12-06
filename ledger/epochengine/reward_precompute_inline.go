@@ -48,8 +48,8 @@ func (e *Engine) ResolveInEpochRewardRound(
 	if err != nil || replay {
 		return nil, false, err
 	}
-	_, byronBasis, err := e.byronBasisStakeRewardApplication(txn, newEpoch)
-	if err != nil || byronBasis {
+	byronPerformance, byronSnapshot, _, err := e.byronBasisRound(txn, newEpoch)
+	if err != nil || byronPerformance || byronSnapshot {
 		return nil, false, err
 	}
 	return e.ResolveStakeRewardPrecomputeRoundInTxn(

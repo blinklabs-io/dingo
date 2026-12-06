@@ -221,36 +221,52 @@ func (e *Engine) rewardEpochIsByron(
 	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
 }
 
+// byronBasisRound reports whether the round applied at the boundary into
+// newEpoch has part of its basis in Byron, which has no pparams or stake
+// snapshot, and which Byron-derived round it is. It reads only epoch rows, so
+// the in-epoch precompute can ask it before the round's inputs exist.
+func (e *Engine) byronBasisRound(
+	txn ledgerdb.Txn,
+	newEpoch uint64,
+) (byronPerformance bool, byronSnapshot bool, epochs StakeRewardEpochs, err error) {
+	epochs, ok := StakeRewardEpochsForApplication(newEpoch)
+	if !ok {
+		return false, false, epochs, nil
+	}
+	byronPerformance, err = e.rewardEpochIsByron(txn, epochs.Performance)
+	if err != nil || byronPerformance {
+		return byronPerformance, false, epochs, err
+	}
+	byronSnapshot, err = e.rewardEpochIsByron(txn, epochs.Snapshot)
+	return false, byronSnapshot, epochs, err
+}
+
 // byronBasisStakeRewardApplication builds the round applied at the boundary
-// into newEpoch when part of its basis lies in Byron, which has no pparams or
-// stake snapshot. On a network that starts in Byron that is true of the first
-// two Shelley rounds: the first has a Byron performance epoch, and the second
-// a Byron snapshot epoch. It reports false for every other round.
+// into newEpoch when part of its basis lies in Byron. On a network that starts
+// in Byron that is true of the first two Shelley rounds: the first has a Byron
+// performance epoch, and the second a Byron snapshot epoch. It reports false
+// for every other round.
 func (e *Engine) byronBasisStakeRewardApplication(
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 ) (*StakeRewardApplication, bool, error) {
-	epochs, ok := StakeRewardEpochsForApplication(newEpoch)
-	if !ok {
-		return nil, false, nil
-	}
-	byron, err := e.rewardEpochIsByron(txn, epochs.Performance)
+	byronPerformance, byronSnapshot, epochs, err := e.byronBasisRound(
+		txn, newEpoch,
+	)
 	if err != nil {
 		return nil, false, err
 	}
-	if byron {
+	switch {
+	case byronPerformance:
 		app, err := e.firstShelleyStakeRewardApplication(txn, newEpoch)
 		return app, err == nil, err
+	case byronSnapshot:
+		app, err := e.byronSnapshotStakeRewardApplication(
+			txn, newEpoch, epochs,
+		)
+		return app, err == nil, err
 	}
-	byron, err = e.rewardEpochIsByron(txn, epochs.Snapshot)
-	if err != nil {
-		return nil, false, err
-	}
-	if !byron {
-		return nil, false, nil
-	}
-	app, err := e.byronSnapshotStakeRewardApplication(txn, newEpoch, epochs)
-	return app, err == nil, err
+	return nil, false, nil
 }
 
 // firstShelleyStakeRewardApplication builds the round of the boundary into
@@ -270,7 +286,7 @@ func (e *Engine) firstShelleyStakeRewardApplication(
 		Performance: firstShelley,
 		Pots:        firstShelley,
 		Bootstrap:   true,
-	})
+	}, false)
 }
 
 // byronSnapshotStakeRewardApplication builds the round of the boundary into
@@ -285,16 +301,21 @@ func (e *Engine) byronSnapshotStakeRewardApplication(
 	epochs StakeRewardEpochs,
 ) (*StakeRewardApplication, error) {
 	epochs.Bootstrap = true
-	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, epochs)
+	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, epochs, true)
 }
 
 // emptySnapshotStakeRewardApplication calculates a round with an empty stake
 // snapshot: the pots move by the reserves expansion, and nothing is
-// distributed. Parameters come from the round's performance epoch.
+// distributed. Parameters come from the round's performance epoch. With
+// countBlocks the performance epoch's blocks set the efficiency, as
+// cardano-ledger derives eta from blocks-made: under d < 0.8 they decide how
+// much of the reserves expands. Without it the performance epoch is Byron and
+// has none.
 func (e *Engine) emptySnapshotStakeRewardApplication(
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	epochs StakeRewardEpochs,
+	countBlocks bool,
 ) (*StakeRewardApplication, error) {
 	pots, err := e.ledgerDB().GetRewardAdaPots(epochs.Pots, txn)
 	if err != nil {
@@ -318,13 +339,34 @@ func (e *Engine) emptySnapshotStakeRewardApplication(
 	if err != nil {
 		return nil, err
 	}
+	var snapshot rewards.Snapshot
+	if countBlocks {
+		_, total, known, err := e.host.RewardBlockCounts(
+			txn, epochs.Performance, nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
+			if err := e.RequiredStakeRewardBasisUnavailable(
+				true, newEpoch, "no block counts for the performance epoch",
+				"performance_epoch", epochs.Performance,
+			); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf(
+				"reward round for epoch %d: no block counts", newEpoch,
+			)
+		}
+		snapshot.TotalBlocks = total
+	}
 	result, err := rewards.Calculate(
 		rewards.Pots{
 			Reserves: uint64(pots.Reserves),
 			Treasury: uint64(pots.Treasury),
 			Fees:     uint64(pots.Fees),
 		},
-		rewards.Snapshot{},
+		snapshot,
 		params,
 	)
 	if err != nil {
