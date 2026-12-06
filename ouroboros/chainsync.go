@@ -71,8 +71,9 @@ const (
 
 	chainsyncIntersectPointCount = 100
 
-	// chainsyncMaxFindIntersectPoints bounds how many points a peer may
-	// send in a single FindIntersect request. Honest clients send a small,
+	// chainsyncMaxFindIntersectPoints bounds how many points a node-to-node
+	// peer may send in a single FindIntersect request. Node-to-client
+	// connections have no such cap. Honest peers send a small,
 	// bounded bisection list (our own client sends at most
 	// chainsyncIntersectPointCount). This generous cap protects against a
 	// malicious or buggy peer forcing avoidable intersection lookups against
@@ -81,8 +82,8 @@ const (
 	chainsyncMaxFindIntersectPoints = 1000
 
 	// chainsyncFindIntersectBudgetRate bounds the sustained rate (points per
-	// second) of database lookup work a single ChainSync peer connection may
-	// trigger via repeated FindIntersect requests. Cost is charged per point
+	// second) of database lookup work a single node-to-node ChainSync
+	// connection may trigger via repeated FindIntersect requests. Cost is charged per point
 	// actually looked up, after deduplication, so this bounds cumulative
 	// work across many requests, not just the size of one request. Honest
 	// clients issue FindIntersect rarely — on connect, and on resync after a
@@ -788,16 +789,24 @@ func effectiveChainsyncBlockTimeout(timeout time.Duration) time.Duration {
 // includeClient is true for node-to-node connections, which run a chainsync
 // client as well as the server; node-to-client connections run only the
 // server and get its local-client behaviour (see chainsyncServerConnOpts).
+//
+// Only node-to-node connections get a FindIntersect limiter. Node-to-client
+// FindIntersect has no point cap or work budget: client-facing APIs carry no
+// default-on limits, and the protocol's message size limit already bounds a
+// single request.
 func (o *Ouroboros) chainsyncConnectionConfigOption(
 	ctx context.Context,
 	includeClient bool,
 	trackActivity ...bool,
 ) ouroboros.ConnectionOptionFunc {
 	return func(c *ouroboros.Connection) {
-		limiter := newChainsyncFindIntersectRateLimiter(
-			chainsyncFindIntersectBudgetRate,
-			chainsyncFindIntersectBudgetBurst,
-		)
+		var limiter *chainsyncFindIntersectRateLimiter
+		if includeClient {
+			limiter = newChainsyncFindIntersectRateLimiter(
+				chainsyncFindIntersectBudgetRate,
+				chainsyncFindIntersectBudgetBurst,
+			)
+		}
 		opts := o.chainsyncServerConnOpts(
 			ctx,
 			limiter,
@@ -1341,13 +1350,14 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		"component", "ouroboros",
 		"tip_slot", tip.Point.Slot,
 	)
-	// Reject oversized point lists before performing any intersection
-	// lookup. Without this cap a peer could send an arbitrarily large list
-	// and force avoidable CPU/database work until the protocol timeout. We
-	// respond with IntersectNotFound (via ErrIntersectNotFound) rather than
-	// tearing down the connection, which keeps the failure cheap and avoids
-	// reconnect churn.
-	if len(points) > chainsyncMaxFindIntersectPoints {
+	// A nil limiter (node-to-client) applies neither the point cap nor the
+	// work budget. For a node-to-node peer, reject oversized point lists
+	// before performing any intersection lookup. Without this cap a peer
+	// could send an arbitrarily large list and force avoidable CPU/database
+	// work until the protocol timeout. We respond with IntersectNotFound (via
+	// ErrIntersectNotFound) rather than tearing down the connection, which
+	// keeps the failure cheap and avoids reconnect churn.
+	if limiter != nil && len(points) > chainsyncMaxFindIntersectPoints {
 		o.config.Logger.Warn(
 			"chainsync server: rejecting FindIntersect with too many points",
 			"component", "ouroboros",
@@ -1363,7 +1373,7 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 	// the first occurrence of each point in order, so the first point on
 	// the chain, which FindIntersect answers with, is unchanged.
 	points = normalizeIntersectPoints(points)
-	if !limiter.Allow(len(points)) {
+	if limiter != nil && !limiter.Allow(len(points)) {
 		o.config.Logger.Warn(
 			"chainsync server: rejecting FindIntersect over per-connection work budget",
 			"component",
