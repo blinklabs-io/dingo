@@ -61,7 +61,7 @@ const (
 	attestationNonceSize = 32
 	// maxAttestationFrameLen bounds the attestation_response. It carries the
 	// operational certificate and, for an enclave provider, its evidence.
-	maxAttestationFrameLen = 1 << 20
+	maxAttestationFrameLen = wire.MaxFrameLen // 1 MiB
 )
 
 // ErrServerPinMismatch is returned when the remote agent's TLS server key does
@@ -604,8 +604,29 @@ func (c *RemoteClient) installSession(conn net.Conn, admitted time.Time) error {
 
 // admit opens one admitted session: the transport (TLS 1.3, by default with
 // the pinned server key, or plain TCP), the agent's Hello, and an attestation
-// exchange bound to a fresh nonce.
+// exchange bound to a fresh nonce. An exchange the agent refuses is run once
+// more, on a new connection, without the KES vkey.
 func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
+	conn, refused, err := c.admitOnce(ctx, true)
+	if err != nil && refused {
+		// An agent selects its profile by the request's KES vkey, so one
+		// that has rotated to a new key refuses the key this node still
+		// holds. Asking again without it lets the agent answer with its
+		// current operational certificate, which checkAdmission offers to
+		// OnNewerOpCert. checkAdmission still compares the agent's key and
+		// certificate locally, so the retry admits nothing new.
+		conn, _, err = c.admitOnce(ctx, false)
+	}
+	return conn, err
+}
+
+// admitOnce runs one admission exchange. It sends the local KES vkey in the
+// request only when withKey is set. The bool result reports that the agent
+// answered with an error of its own rather than the exchange failing.
+func (c *RemoteClient) admitOnce(
+	ctx context.Context,
+	withKey bool,
+) (net.Conn, bool, error) {
 	var raw net.Conn
 	var err error
 	if c.tlsConfig == nil {
@@ -617,7 +638,7 @@ func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
 		}).DialContext(ctx, "tcp", c.cfg.Address)
 	}
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, false, fmt.Errorf(
 			"kesagent: dial remote agent %s: %w",
 			c.cfg.Address,
 			err,
@@ -635,44 +656,49 @@ func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
 		deadline = d
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, fmt.Errorf("kesagent: set admission deadline: %w", err)
+		return nil, false, fmt.Errorf("kesagent: set admission deadline: %w", err)
 	}
 	var hello Hello
 	if err := readFrame(conn, MaxSignFrameLen, &hello); err != nil {
-		return nil, fmt.Errorf("kesagent: read remote agent hello: %w", err)
+		return nil, false, fmt.Errorf("kesagent: read remote agent hello: %w", err)
 	}
 	if hello.Protocol != AttestedProtocolID {
-		return nil, fmt.Errorf("%w: got %q, want %q",
+		return nil, false, fmt.Errorf("%w: got %q, want %q",
 			ErrWrongProtocol, hello.Protocol, AttestedProtocolID)
 	}
 	if hello.Mode != ModeSign {
-		return nil, fmt.Errorf("%w: got %q, want %q",
+		return nil, false, fmt.Errorf("%w: got %q, want %q",
 			ErrWrongMode, hello.Mode, ModeSign)
 	}
 	nonce := make([]byte, attestationNonceSize)
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, fmt.Errorf("kesagent: admission nonce: %w", err)
+		return nil, false, fmt.Errorf("kesagent: admission nonce: %w", err)
+	}
+	var kesVKey []byte
+	if withKey {
+		kesVKey = c.cfg.KESVKey
 	}
 	if err := writeFrame(conn, MaxSignFrameLen, attestationRequest{
 		Type:     "attestation_request",
 		Protocol: AttestedProtocolID,
 		Nonce:    nonce,
+		KESVKey:  kesVKey,
 		Profile:  c.cfg.Profile,
 	}); err != nil {
-		return nil, fmt.Errorf("kesagent: send attestation request: %w", err)
+		return nil, false, fmt.Errorf("kesagent: send attestation request: %w", err)
 	}
 	var resp attestationResponse
 	if err := readFrame(conn, maxAttestationFrameLen, &resp); err != nil {
-		return nil, fmt.Errorf("kesagent: read attestation response: %w", err)
+		return nil, false, fmt.Errorf("kesagent: read attestation response: %w", err)
 	}
 	if err := c.checkAdmission(nonce, resp); err != nil {
-		return nil, err
+		return nil, resp.Error != "", err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, fmt.Errorf("kesagent: clear admission deadline: %w", err)
+		return nil, false, fmt.Errorf("kesagent: clear admission deadline: %w", err)
 	}
 	ok = true
-	return conn, nil
+	return conn, false, nil
 }
 
 // attestationRequest and attestationResponse are the attested listener's

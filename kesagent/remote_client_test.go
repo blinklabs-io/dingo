@@ -15,6 +15,7 @@
 package kesagent
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -129,6 +130,16 @@ type fakeRemoteAgent struct {
 	messages [][]byte
 	// profiles is every admission request's profile, in arrival order.
 	profiles []string
+	// kesVKeys is every admission request's KES vkey, in arrival order.
+	kesVKeys [][]byte
+}
+
+// admittedKESVKeys returns the KES vkey of every admission request the agent
+// read.
+func (a *fakeRemoteAgent) admittedKESVKeys() [][]byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([][]byte(nil), a.kesVKeys...)
 }
 
 // admittedProfiles returns the profile of every admission request the agent
@@ -239,6 +250,7 @@ func (a *fakeRemoteAgent) serve(conn net.Conn, skeyData, vkey, opCert []byte) {
 	}
 	a.mu.Lock()
 	a.profiles = append(a.profiles, req.Profile)
+	a.kesVKeys = append(a.kesVKeys, req.KESVKey)
 	a.mu.Unlock()
 	resp := attestationResponse{
 		Type:     "attestation_response",
@@ -375,6 +387,92 @@ func TestRemoteClientNamesItsProfileAtAdmission(t *testing.T) {
 		// session as before.
 		require.Equal(t, []string{profile}, a.admittedProfiles())
 	}
+}
+
+func TestRemoteClientSelectsTheAgentProfileByKESKey(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	client := newTestCert(t, "node")
+	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	require.NoError(t, c.Prepare())
+	require.Equal(t, [][]byte{vkey}, a.admittedKESVKeys())
+
+	// An agent that cannot select a profile for that key says so in the
+	// response, and the node reports it as an admission failure.
+	b := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	b.admitFix = func(r *attestationResponse) {
+		*r = attestationResponse{
+			Type:     "attestation_response",
+			Protocol: AttestedProtocolID,
+			Nonce:    r.Nonce,
+			Provider: r.Provider,
+			Error:    "kesagent: no profile serves the requested KES key",
+		}
+	}
+	d := newTestRemoteClient(t, b, client, vkey, opCert, b.server.spki)
+	err := d.Prepare()
+	require.ErrorIs(t, err, ErrRemoteAdmission)
+	require.ErrorContains(t, err, "no profile serves the requested KES key")
+	require.Zero(t, b.signs.Load())
+}
+
+// An agent that selects its profile by the request's KES vkey, as bursa's
+// does, refuses a node that still holds the pre-rotation key. The node must
+// then ask again without the key so the agent offers its rotated opcert.
+func TestRemoteClientOffersRotatedOpCertToKeySelectingAgent(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	local, err := bursa.DecodeOpCert(opCert)
+	require.NoError(t, err)
+	newVKey := bytes.Repeat([]byte{7}, ed25519.PublicKeySize)
+	newer, err := cbor.Encode([]any{
+		[]any{newVKey, local.IssueNumber + 1, local.KESPeriod, local.ColdSig},
+		local.ColdVKey,
+	})
+	require.NoError(t, err)
+	client := newTestCert(t, "node")
+	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	a.admitFix = func(r *attestationResponse) {
+		sent := a.admittedKESVKeys()
+		if k := sent[len(sent)-1]; len(k) != 0 && !bytes.Equal(k, newVKey) {
+			*r = attestationResponse{
+				Type:     "attestation_response",
+				Protocol: AttestedProtocolID,
+				Nonce:    r.Nonce,
+				Provider: r.Provider,
+				Error:    "kesagent: client role not permitted",
+			}
+			return
+		}
+		r.KESVKey = newVKey
+		r.OpCert = newer
+	}
+	certFile, keyFile := client.writePEM(t)
+	offers := make(chan []byte, 2)
+	c, err := NewRemoteClient(RemoteConfig{
+		Address:          a.addr,
+		ClientCertFile:   certFile,
+		ClientKeyFile:    keyFile,
+		ServerSPKISHA256: a.server.spki,
+		KESVKey:          vkey,
+		OpCert:           opCert,
+		OnNewerOpCert:    func(b []byte) { offers <- b },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.ErrorIs(t, c.Prepare(), ErrRemoteAdmission)
+	select {
+	case got := <-offers:
+		require.Equal(t, newer, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotated opcert was never offered")
+	}
+	// The key-selected request came first, the retry carried no key.
+	got := a.admittedKESVKeys()
+	require.Len(t, got, 2)
+	require.Equal(t, vkey, got[0])
+	require.Empty(t, got[1])
 }
 
 func TestRemoteClientRefusesWrongOrMissingPin(t *testing.T) {
@@ -1333,7 +1431,9 @@ func TestRemoteClientPrepareWaitsForAReplacementInFlight(t *testing.T) {
 	require.Error(t, testutil.RequireReceive(
 		t, second, 5*time.Second, "second Prepare returned"),
 		"the waiting Prepare must report the failed replacement")
-	require.Equal(t, int32(2), a.accepts.Load(),
+	// The replacement's refusal is retried once without the KES vkey, so it
+	// is two admissions after the first; the waiter adds none.
+	require.Equal(t, int32(3), a.accepts.Load(),
 		"the waiting Prepare must not admit a session of its own")
 }
 
