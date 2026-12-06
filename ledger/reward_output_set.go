@@ -44,7 +44,8 @@ const (
 // RewardOutputChange is a write to a reward account output the set keeps. The
 // set keeps an output only while it is spendable, unguarded and unfolded.
 // Slot is the slot a rollback restores the row at: the output's captured slot
-// for a put and its boundary slot for the fold that deletes it. A wipe is
+// for a put; for the fold that deletes it, its boundary slot when compaction
+// folds it and the withdrawing block's slot when a withdrawal does. A wipe is
 // never undone by a rollback.
 type RewardOutputChange struct {
 	Kind   RewardOutputChangeKind
