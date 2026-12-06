@@ -570,6 +570,30 @@ func seedStakedPools(
 	return poolA, poolB
 }
 
+// seedRelayProviderDistribution gives pool stake, from one delegator, in the
+// pool distribution the provider's ledger reads at its tip.
+func seedRelayProviderDistribution(
+	t *testing.T,
+	adapter *PoolRelayProvider,
+	pool []byte,
+	stake uint64,
+) {
+	t.Helper()
+	ls := adapter.ledgerState
+	txn, release := ls.readTxn(t.Context(), nil)
+	epoch, _, err := ls.resolveAsOfEpoch(txn, QueryPoint{})
+	release()
+	require.NoError(t, err)
+	require.NoError(t, fxSeedSnapshot(t, adapter.db, &models.PoolStakeSnapshot{
+		Epoch:          ls.LeaderStakeSnapshotEpoch(epoch),
+		SnapshotType:   snapshotTypeMark,
+		PoolKeyHash:    pool,
+		TotalStake:     dbtypes.Uint64(stake),
+		DelegatorCount: 1,
+		CapturedSlot:   1,
+	}))
+}
+
 func relayByPort(t *testing.T, relays []PoolRelay, port uint) PoolRelay {
 	t.Helper()
 	for _, r := range relays {
@@ -586,6 +610,7 @@ func TestPoolRelayProviderPopulatesStake(t *testing.T) {
 	db := newTestDB(t)
 	poolA, poolB := seedStakedPools(t, db)
 	adapter := newTestAdapter(t, db, nil, time.Minute)
+	seedRelayProviderDistribution(t, adapter, poolA, 700)
 
 	relays, err := adapter.GetPoolRelays(t.Context())
 	require.NoError(t, err)

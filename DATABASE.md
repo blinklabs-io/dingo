@@ -10284,8 +10284,10 @@ statement.
 
 ### `GetRewardBalanceByPools` and `GetActivePoolRewardBalanceTotal`
 
-Both stake reads above sum UTxO stake only, and the ledger's peer selection
-reads `GetStakeByPools` with that meaning. Blockfrost live stake also counts
+Both stake reads above sum UTxO stake only. Ledger peer selection and
+`GetLedgerPeerSnapshot` read neither: they weigh pools by the pool
+distribution's snapshot rows (`GetPoolStakeSnapshotsByEpoch`), as
+`GetPoolDistr2` does. Blockfrost live stake also counts
 the delegators' unwithdrawn rewards, so it adds these reads.
 `GetRewardBalanceByPools` sums the reward balance of the active accounts
 delegated to each requested pool (`GROUP BY pool`, chunked like

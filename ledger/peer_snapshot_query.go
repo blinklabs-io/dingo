@@ -106,6 +106,11 @@ func (ls *LedgerState) queryLedgerPeerSnapshot(
 func (ls *LedgerState) LedgerPeerSnapshot(
 	ctx context.Context,
 ) (olocalstatequery.LedgerPeerSnapshotResult, error) {
+	// A read opened before the boundary job writes the epoch's snapshot
+	// would weigh peers by the previous epoch's distribution.
+	if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
+		return olocalstatequery.LedgerPeerSnapshotResult{}, err
+	}
 	txn, release := ls.readTxn(ctx, nil)
 	defer release()
 	tip, err := ls.ledgerDB().GetTip(txn)
@@ -168,8 +173,9 @@ func forLedgerPeerSnapshotV23(
 	return result, nil
 }
 
-// ledgerPeerSnapshotAtTip reads the active pools, their stake and relays
-// through txn and assembles the version-agnostic snapshot for the tip.
+// ledgerPeerSnapshotAtTip reads the pool distribution, the active pools and
+// their relays through txn and assembles the version-agnostic snapshot for
+// the tip.
 func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	ctx context.Context,
 	peerKind olocalstatequery.LedgerPeerKind,
@@ -194,21 +200,32 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	if len(pkhBytes) == 0 {
 		return empty, nil
 	}
-
-	stakeByPool, _, err := ls.ledgerDB().GetStakeByPools(ctx,
-		pkhBytes,
-		txn,
-	)
+	activePkhs, err := poolKeyHashesFromActivePoolBytes(pkhBytes)
 	if err != nil {
+		return empty, err
+	}
+
+	stakeByPool, err := ls.ledgerPeerPoolStake(txn)
+	if err != nil {
+		if errors.Is(err, types.ErrNoEpochData) {
+			return empty, nil
+		}
 		return empty, fmt.Errorf(
-			"GetLedgerPeerSnapshot: get stake by pools: %w",
+			"GetLedgerPeerSnapshot: get pool distribution: %w",
 			err,
 		)
 	}
 
-	pkhs, err := poolKeyHashesFromActivePoolBytes(pkhBytes)
-	if err != nil {
-		return empty, err
+	// Only a registered pool in the distribution is a ledger peer: the
+	// distribution names the stake, the current registration the relays.
+	pkhs := make([]lcommon.PoolKeyHash, 0, len(activePkhs))
+	for _, pkh := range activePkhs {
+		if _, ok := stakeByPool[string(pkh.Bytes())]; ok {
+			pkhs = append(pkhs, pkh)
+		}
+	}
+	if len(pkhs) == 0 {
+		return empty, nil
 	}
 	pools, err := ls.ledgerDB().GetPools(ctx, pkhs, txn)
 	if err != nil {
@@ -219,6 +236,32 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	}
 
 	return assembleLedgerPeerSnapshot(slot, stakeByPool, pools, peerKind), nil
+}
+
+// ledgerPeerPoolStake returns the stake of each pool in the ledger's pool
+// distribution at txn's tip, keyed by string(poolKeyHash): the snapshot
+// leader election and GetPoolDistr2 read, holding only pools with at least
+// one delegator. The reference node weighs ledger peers by this
+// distribution, not by live stake, so a pool first delegated after the
+// snapshot is not a ledger peer until a later snapshot carries it. The
+// values sum to the distribution's total active stake, because the pools it
+// drops hold none.
+func (ls *LedgerState) ledgerPeerPoolStake(
+	txn ledgerdb.Txn,
+) (map[string]uint64, error) {
+	epoch, _, err := ls.resolveAsOfEpoch(txn, QueryPoint{})
+	if err != nil {
+		return nil, err
+	}
+	snapshots, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
+		ls.LeaderStakeSnapshotEpoch(epoch),
+		snapshotTypeMark,
+		txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return delegatedStakeByPool(snapshots), nil
 }
 
 func poolKeyHashesFromActivePoolBytes(
@@ -278,11 +321,10 @@ type poolLedgerPeer struct {
 // the stake math, ordering, big-peer selection, and relay mapping can be
 // tested without a live database.
 //
-//   - stakeByPool is keyed by string(poolKeyHash) and holds the delegated
-//     stake of every active pool (including pools without relays). Pools
-//     missing from the map are treated as zero stake.
-//   - pools carries the per-pool registration detail (including relays) for
-//     the same active pools.
+//   - stakeByPool is keyed by string(poolKeyHash) and holds the pool
+//     distribution's stake of every pool in it (including pools without
+//     relays). A pool missing from the map is not a ledger peer.
+//   - pools carries the per-pool registration detail (including relays).
 //
 // Pools that advertise no usable relay are omitted from the result list. They
 // contribute to the all-peer denominator, while the big-peer denominator is
@@ -297,13 +339,17 @@ func assembleLedgerPeerSnapshot(
 
 	entries := make([]poolLedgerPeer, 0, len(pools))
 	for _, pool := range pools {
+		stake, ok := stakeByPool[string(pool.PoolKeyHash)]
+		if !ok {
+			continue
+		}
 		relays := relayAccessPointsFromPool(pool)
 		if len(relays) == 0 {
 			continue
 		}
 		entries = append(entries, poolLedgerPeer{
 			keyHash: pool.PoolKeyHash,
-			stake:   stakeByPool[string(pool.PoolKeyHash)],
+			stake:   stake,
 			relays:  relays,
 		})
 	}

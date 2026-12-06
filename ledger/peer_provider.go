@@ -39,8 +39,9 @@ type PoolRelay struct {
 	Port     uint
 	// PoolKeyHash identifies the pool that registered this relay.
 	PoolKeyHash []byte
-	// Stake is the delegated stake, in lovelace, of the pool owning the
-	// relay. StakeKnown reports whether the lookup succeeded.
+	// Stake is the stake, in lovelace, the ledger's pool distribution gives
+	// the pool owning the relay. StakeKnown reports whether the lookup
+	// succeeded.
 	Stake uint64
 	// StakeKnown distinguishes a successful zero-stake lookup from absent data.
 	StakeKnown bool
@@ -64,7 +65,8 @@ type PoolRelayProvider struct {
 	eventBus *event.EventBus
 	subID    event.EventSubscriberId
 
-	// stakeByPools returns delegated stake keyed by pool key hash. It is a
+	// stakeByPools returns pool-distribution stake keyed by pool key hash,
+	// with an entry for every pool asked about. It is a
 	// field so a test can make the lookup fail, which the database does not
 	// do on demand.
 	stakeByPools func(
@@ -103,10 +105,23 @@ func NewPoolRelayProvider(
 		ctx context.Context,
 		poolKeyHashes [][]byte,
 	) (map[string]uint64, error) {
-		stakes, _, err := ledgerState.ledgerDB().GetStakeByPools(
-			ctx, poolKeyHashes, nil,
-		)
-		return stakes, err
+		// Peers are weighed by the pool distribution GetLedgerPeerSnapshot
+		// reports, as the reference node's ledger peer selection weighs
+		// them. A pool outside it is known to hold no stake there.
+		if err := ledgerState.WaitEpochBoundaryJob(ctx); err != nil {
+			return nil, err
+		}
+		txn, release := ledgerState.readTxn(ctx, nil)
+		defer release()
+		distribution, err := ledgerState.ledgerPeerPoolStake(txn)
+		if err != nil {
+			return nil, err
+		}
+		stakes := make(map[string]uint64, len(poolKeyHashes))
+		for _, pkh := range poolKeyHashes {
+			stakes[string(pkh)] = distribution[string(pkh)]
+		}
+		return stakes, nil
 	}
 	if eventBus != nil {
 		provider.subID = eventBus.SubscribeFunc(
@@ -203,7 +218,7 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 	return copyPoolRelays(result), nil
 }
 
-// lookupStake batch-fetches the delegated stake of every pool owning one of
+// lookupStake batch-fetches the pool-distribution stake of every pool owning one of
 // relays. The returned map is nil on error.
 func (p *PoolRelayProvider) lookupStake(
 	ctx context.Context,
