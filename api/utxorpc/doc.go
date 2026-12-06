@@ -49,8 +49,10 @@
 // EvalTx evaluates every redeemer, as cardano-node does, and a failure is
 // reported against the redeemer that failed: the v1beta EvalError carries its
 // purpose and index, and the v1alpha message names it. A redeemer that points
-// to no script purpose fails on its own, and a redeemer whose script context
-// cannot be built fails with that translation error and no execution units;
+// to no script purpose fails on its own, as does one whose purpose a native
+// script governs, which has no Plutus script to run. A redeemer whose script
+// context cannot be built fails with that translation error and no execution
+// units;
 // the other redeemers still evaluate and keep their units. That includes the
 // PlutusV1 and PlutusV2 rules SubmitTx applies to the whole transaction: a
 // PlutusV1 context cannot carry an inline datum on any input, reference input
@@ -92,16 +94,21 @@
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
-// are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
+// are credential-scoped. A Byron address has neither part (CIP-19), so only
+// its exact address matches it, in every method, although the IndexerDB's
+// payment index keys a Byron output by its address root. Enterprise and
+// pointer addresses carry no stake credential, so a delegation part never
+// matches them, even one of all zeros. A nil SearchUtxos
+// predicate scans all addresses. A
 // lone match becomes the query's address and asset fields. In any
 // AssetPattern an empty policy id matches every policy and an empty asset
 // name every name, so an empty pattern matches any native asset; it never
 // matches an output or transaction that holds, moves or mints no native
 // asset. On a node with an IndexerDB such a pattern still bounds the read: a
 // name alone reads the holdings of the assets with that name under any
-// policy, and an empty pattern the holdings of every native asset, never
-// every live output. A core node's live UTxO set has no asset index and checks
-// each output it reads. A predicate with
+// policy, and an empty pattern reads live outputs in ledger order and stops
+// once the page is full, so a full page does not wait on every holder. A core
+// node's live UTxO set has no asset index and checks each output it reads. A predicate with
 // not, all_of or any_of reads the outputs of the addresses it can match, held
 // to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the

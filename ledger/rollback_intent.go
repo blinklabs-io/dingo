@@ -464,7 +464,7 @@ func (ls *LedgerState) endorserBlockTxs(
 // primary-chain rewind already removed them from the chain.
 func (ls *LedgerState) recoverRollbackIntent(ctx context.Context) error {
 	// rollbackMutex before transactionEventMutex, matching
-	// rollbackChainAndStateDeferred and reconcilePrimaryChainTipWithLedgerTip.
+	// rollbackChainAndStateDeferredDepthIf and reconcilePrimaryChainTipWithLedgerTip.
 	// The in-rollback callers already hold both and reach the Locked variant
 	// directly.
 	return ls.withRollbackBoundary(func() error {

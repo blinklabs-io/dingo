@@ -731,6 +731,19 @@ type GovernanceStore interface {
 		types.Txn,
 	) (map[string]uint64, error)
 
+	// GetDrepLastCertificateAnchors returns, for each DRep in credentials,
+	// the anchor carried by its most recent registration or update
+	// certificate, ordered by chain position, keyed by
+	// models.StakeCredentialRef.MapKey. Unlike the drep row, whose anchor is
+	// the ledger's and is empty once the DRep retires, this keeps the anchor
+	// in force when the DRep retired. A DRep with neither certificate is
+	// absent from the map; a certificate that carried no anchor yields an
+	// empty URL. One query serves a whole list page.
+	GetDrepLastCertificateAnchors(
+		credentials []models.StakeCredentialRef,
+		txn types.Txn,
+	) (map[string]models.DrepCertificateAnchor, error)
+
 	// CreateDrep inserts a Drep row directly. Used by callers (e.g.
 	// fixture seeding from outside the plugin packages) that already
 	// have a fully-populated model and want a single-row insert without
@@ -2136,6 +2149,17 @@ type MetadataStore interface {
 	GetOffchainMetadataBatch(
 		sourceType string,
 		urls []string,
+		txn types.Txn,
+	) ([]models.OffchainMetadata, error)
+
+	// GetOffchainMetadataByPointers retrieves the cached documents for exact
+	// (url, hash) pointers under any of sourceTypes, so a caller resolving a
+	// page of pointers neither issues one query per pointer and source nor
+	// reads every other version cached at the same URL. Rows come back in no
+	// particular order, at most one per (source_type, url, hash).
+	GetOffchainMetadataByPointers(
+		sourceTypes []string,
+		pointers []models.OffchainMetadataPointer,
 		txn types.Txn,
 	) ([]models.OffchainMetadata, error)
 
@@ -3671,6 +3695,19 @@ type AddressTransactionIndexRebuilder interface {
 		context.Context,
 		func(context.Context, models.Transaction) ([]models.AddressTransaction, error),
 	) error
+}
+
+// DatumIndexer is the narrow optional capability used by a datum-only
+// IndexerDB profile. It records the inline and witness datums carried by a
+// transaction without writing the transaction's other API detail.
+type DatumIndexer interface {
+	IndexTransactionDatums(
+		lcommon.Transaction,
+		uint64,
+		types.Txn,
+	) error
+	DeleteDatumsAtOrAfterSlot(uint64, types.Txn) error
+	DeleteDatumsBeforeSlot(uint64, types.Txn) error
 }
 
 // ActivePayloadChecker is implemented by stores whose payload columns name

@@ -319,10 +319,22 @@ storage consumer, whether a plugin provider or a built-in service, declares the
 minimum ordered tier (`core` or `api`) and the named storage features it needs.
 Node composition aggregates the enabled declarations and refuses startup before
 opening storage when the selected mode does not include a consumer's tier,
-naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode:
-UTxO RPC reads live outputs and inline datums from the ledger's UTxO set and
-refuses transaction lookups, which need API storage. The declarations are
-derived again on every startup and add no persisted database contract.
+naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode.
+The built-in UTxO RPC plugin always declares `tx_history_backfill` and declares
+`datum_index` only when its `datumIndex` option is enabled. Transaction history
+is not opt-in because a core node would otherwise refuse `ReadTx` for
+transactions older than its anchor, and client APIs work by default; the cost is
+one background scan of retained history, not work per query. On a core node the
+optional datum feature opens an IndexerDB profile whose writer populates datum
+rows only, while transaction-history fill writes the
+LedgerDB transaction index from retained canonical blocks. Both workers
+persist an independent cursor and chain lineage, resume after a restart, and
+report the earliest retained slot they cover. `ReadData` and `ReadTx` have
+separate readiness gates and answer `Unavailable` until their own feature is
+complete. Disabling the plugin disables its writers and read paths; disabling
+only the datum option leaves datum reads on the live UTxO set, and rows left
+by an earlier run are never served. API mode continues to answer
+both methods from its full IndexerDB.
 
 ## Rollback and event consistency
 
@@ -383,6 +395,11 @@ order, validates the candidate and signs it before publishing it into chain
 management and diffusion. A forged-but-unapplied block is a separate pipeline
 stage; comparisons against the applied tip must not treat that difference
 alone as evidence of a competing producer or stale state.
+
+A selected rival at the leader slot can be contested before the ledger applies
+it when its direct predecessor is the applied tip. The forger builds a sibling
+on that shared parent, and the consensus provider decides which block wins
+before the chain changes.
 
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve
@@ -635,8 +652,11 @@ must not hold the internal ledger's event consumers. A node can also follow
 other nodes' event streams: Bark republishes their events on the local
 EventBus under a distinct type that its own event stream does not serve, so
 a followed event is never sent back out. MCP, Midnight and DMQ
-have dedicated adapters and lifecycle ownership. Off-chain metadata enriches
-API results without becoming consensus input.
+have dedicated adapters and lifecycle ownership. Midnight indexes
+primary-chain blocks after the durable ledger tip confirms their lineage.
+It queues blocks awaiting commit and processes rollback on the chain-update
+stream. Off-chain metadata enriches API results without becoming consensus
+input.
 
 ### API restrictions
 
@@ -671,7 +691,7 @@ Configuration-field precedence and certificate loading are specified in
 - [Genesis synchronization](GENESIS_SYNC.md): synchronization policy and
   operator configuration.
 - [Koios parity](internal/koiosparity/README.md): epoch alignment and the
-  validation coverage matrix.
+  fields compared with Koios.
 - [Node parity](internal/nodeparity/README.md): running the live comparison
   tests against a reference node or Koios.
 - [MCP design](docs/mcp/architecture.md): the MCP adapter's internal structure.

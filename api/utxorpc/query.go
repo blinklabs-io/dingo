@@ -30,8 +30,8 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
-	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	dledger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -473,7 +473,7 @@ func (s *queryServiceServer) ReadUtxos(
 		"Got a ReadUtxos request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(indexerdb.KindCurrent); err != nil {
+	if err := s.requireReady(ReadinessCurrent); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -680,6 +680,17 @@ func (s *queryServiceServer) SearchUtxos(
 		if err != nil {
 			return nil, err
 		}
+		if len(addressPattern.GetPaymentPart()) > 0 {
+			// The payment index keys a Byron output by its root, which
+			// exact-address reads rely on, so the read returns Byron
+			// candidates that a payment part must not match. Filtering
+			// them per candidate keeps pages full and cursors advancing.
+			// No index keys an output by a zero stake key hash, so a
+			// delegation part needs no such filter.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return addressHasPaymentPart(out.Address())
+			}
+		}
 		switch {
 		case assetPattern == nil:
 		case len(assetPattern.GetPolicyId()) == 0:
@@ -709,7 +720,7 @@ func (s *queryServiceServer) SearchUtxos(
 	)
 	resp := &query.SearchUtxosResponse{}
 
-	if err := s.requireReady(indexerdb.KindCurrent); err != nil {
+	if err := s.requireReady(ReadinessCurrent); err != nil {
 		return nil, err
 	}
 
@@ -839,7 +850,7 @@ func (s *queryServiceServer) ReadData(
 		"Got a ReadData request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(indexerdb.KindHistory); err != nil {
+	if err := s.requireReady(ReadinessDatumIndex); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -955,7 +966,7 @@ func (s *queryServiceServer) ReadTx(
 		"Got a ReadTx request",
 		"hash_bytes", len(hash),
 	)
-	if err := s.requireReady(indexerdb.KindHistory); err != nil {
+	if err := s.requireReady(ReadinessTxHistory); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -993,23 +1004,34 @@ func (s *queryServiceServer) ReadTx(
 		)
 	}
 
-	transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(ctx, block)
+	transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(
+		ctx,
+		block,
+	)
 	if err != nil {
 		return nil, s.utxorpc.historyExpiredError(
 			fmt.Errorf("get block transactions: %w", err),
 		)
 	}
 
-	// Find the transaction by index first, then fall back to a hash scan.
+	// Find the transaction in ledger application order, which expands
+	// Dijkstra child levels before their enclosing transaction.
+	expanded := make([]lcommon.Transaction, 0, len(transactions))
+	for _, candidate := range transactions {
+		expanded = append(
+			expanded,
+			dledger.TransactionLevelsForApply(candidate)...,
+		)
+	}
 	var tx lcommon.Transaction
-	if int(txRecord.BlockIndex) < len(transactions) {
-		value := transactions[txRecord.BlockIndex]
+	if int(txRecord.BlockIndex) < len(expanded) {
+		value := expanded[txRecord.BlockIndex]
 		if bytes.Equal(value.Hash().Bytes(), hash) {
 			tx = value
 		}
 	}
 	if tx == nil {
-		for _, candidate := range transactions {
+		for _, candidate := range expanded {
 			if bytes.Equal(candidate.Hash().Bytes(), hash) {
 				tx = candidate
 				break

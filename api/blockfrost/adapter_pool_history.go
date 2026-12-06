@@ -174,7 +174,7 @@ func (a *NodeAdapter) PoolHistory(
 		}
 		activeSize := 0.0
 		if row.TotalActiveStake > 0 {
-			activeSize = float64(row.Stake) / float64(row.TotalActiveStake)
+			activeSize = stakeRatio(row.Stake, 1, row.TotalActiveStake)
 		}
 		ret = append(ret, PoolHistoryInfo{
 			Epoch:           epoch,

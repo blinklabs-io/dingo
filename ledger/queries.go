@@ -1381,8 +1381,7 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // snapshot, because the reply does not encode the ratification outcome. Also
 // not answered, with an unsupported-query error: ShelleyStakePoolStateQuery on
 // every network but the Leios prototype's
-// (LedgerStateConfig.StakePoolStateQuery), because released nodes do not
-// support it.
+// (LedgerStateConfig.StakePoolStateQuery).
 //
 // Not applicable: ShelleyCborQuery (a combinator, not a leaf query --
 // forwards at to whatever it wraps).
@@ -1458,17 +1457,15 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 			txn,
 		)
 	case *olocalstatequery.ShelleyStakePoolStateQuery:
-		// Released nodes do not support GetStakePoolState, so only the Leios
-		// prototype answers it; elsewhere it is unsupported like any other
-		// query dingo does not implement.
+		// Only the Leios prototype answers GetStakePoolState; elsewhere it is
+		// unsupported like any other query dingo does not implement.
 		if !ls.config.StakePoolStateQuery {
 			return nil, fmt.Errorf("unsupported query type: %T", q)
 		}
 		return ls.queryShelleyStakePoolState(ctx, q, txn)
 	case *olocalstatequery.ShelleyLeiosCommitteeQuery:
-		// Released nodes do not support GetLeiosCommittee, so only the
-		// Leios prototype answers it; elsewhere it is unsupported like any
-		// other query dingo does not implement.
+		// Only the Leios prototype answers GetLeiosCommittee; elsewhere it is
+		// unsupported like any other query dingo does not implement.
 		if ls.config.LeiosCommittee == nil {
 			return nil, fmt.Errorf("unsupported query type: %T", q)
 		}
@@ -1861,23 +1858,6 @@ func (ls *LedgerState) markStakeByPool(
 	snapshots, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
 		epoch,
 		snapshotTypeMark,
-		txn,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return stakeByPoolSnapshots(snapshots), nil
-}
-
-func (ls *LedgerState) markStakeByPoolBounded(
-	epoch uint64,
-	maxRows int,
-	txn ledgerdb.Txn,
-) (map[string]uint64, error) {
-	snapshots, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpochBounded(
-		epoch,
-		snapshotTypeMark,
-		maxRows,
 		txn,
 	)
 	if err != nil {

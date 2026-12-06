@@ -1800,6 +1800,7 @@ var builtinPluginSelectionPaths = map[string]struct{}{
 	"storage.blob":      {},
 	"storage.immutable": {},
 	"storage.metadata":  {},
+	"storage.backup":    {},
 	"consensus":         {},
 	"mempool":           {},
 	"api.blockfrost":    {},
@@ -2059,6 +2060,7 @@ func validatePluginSelectionName(name string) error {
 type StoragePluginsConfig struct {
 	// Immutable configures the provider selected by the blob provider.
 	Immutable hostplugin.Selection `yaml:"immutable"`
+	Backup    hostplugin.Selection `yaml:"backup"`
 	Blob      hostplugin.Selection `yaml:"blob"`
 	Metadata  hostplugin.Selection `yaml:"metadata"`
 }
@@ -2426,13 +2428,11 @@ type DatabaseLifecycleConfig struct {
 	// or automatic) to an object-storage location in addition to
 	// SnapshotDir, as a URI: s3://<bucket>/<prefix> or
 	// gcs://<bucket>/<prefix> (matching the scheme
-	// database/plugin/blob/gcs already uses, not gs://). Requires dingo to
-	// be built with the dingo_extra_plugins tag and SnapshotTrustKeyFile to
-	// be configured. Empty disables cloud upload. Credentials are resolved
-	// from the ambient AWS/GCS SDK
-	// credential chain (env vars, IAM role, ADC, etc.) — there is no
-	// separate credential config here, matching how the existing s3/gcs
-	// blob store plugins work.
+	// database/plugin/blob/gcs already uses, not gs://), or a scheme
+	// served by Plugins.Storage.Backup. The compiled-in destinations
+	// require dingo_extra_plugins and use the ambient AWS/GCS SDK credential
+	// chain. All remote destinations require SnapshotTrustKeyFile. Empty
+	// disables cloud upload.
 	//
 	// Each snapshot is uploaded under its own sub-path — <this URI>/
 	// <snapshotID> — not flat directly under this URI, so more than one
@@ -2757,6 +2757,7 @@ func cloneConfig(cfg *Config) *Config {
 		clone.ForgeEBMaxBytes = &maxBytes
 	}
 	clone.API.TLS = cloneTLSPolicy(cfg.API.TLS)
+	clone.Plugins.Storage.Backup = clonePluginSelection(cfg.Plugins.Storage.Backup)
 	clone.Plugins.Storage.Blob = clonePluginSelection(
 		cfg.Plugins.Storage.Blob,
 	)
@@ -2983,6 +2984,7 @@ func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
 		{hostplugin.CapabilityStorageBlob, &cfg.Plugins.Storage.Blob},
 		{hostplugin.CapabilityStorageImmutable, &cfg.Plugins.Storage.Immutable},
 		{hostplugin.CapabilityStorageMetadata, &cfg.Plugins.Storage.Metadata},
+		{hostplugin.CapabilityStorageBackup, &cfg.Plugins.Storage.Backup},
 		{hostplugin.CapabilityConsensus, &cfg.Plugins.Consensus},
 		{hostplugin.CapabilityMempool, &cfg.Plugins.Mempool},
 		{hostplugin.CapabilityAPIBlockfrost, &cfg.Plugins.API.Blockfrost},

@@ -38,6 +38,20 @@ iteration and blob-only backup. Remote providers require streamed
 object-file operations from the matching blob provider. Provider descriptors
 set `DurableClose`; host shutdown closes the open writer.
 
+## External snapshot destinations
+
+The SDK's `storage/backup` package exposes the `storage.backup/v0` contract.
+Implement `backup.BackupDestinationServer`, embedding
+`backup.UnimplementedBackupDestinationServer` by value (the interface has an
+unexported method, and `backup.Implementation` panics at startup on a nil
+embedded pointer), and pass `backup.Implementation(server)` to `plugin.Serve`
+alongside any other capabilities the executable serves. The
+[protobuf contract](../../sdk/plugin/proto/backup.proto) defines upload
+publication, read bounds, pagination, deletion scope, and gRPC statuses.
+Dingo streams snapshot objects by URI and basename. The server handles
+object storage and credentials, and Dingo verifies signed manifests and
+payloads. Configure the executable under `plugins.storage.backup`.
+
 ## Provider shape
 
 Define a typed provider config, use the domain dependency bundle for shared

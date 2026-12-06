@@ -381,6 +381,16 @@ func loadLedgerStateConfig(
 			cfg.Network,
 			cfg.NetworkMagic,
 		),
+		DijkstraBlsKeyEncoding: cardano.DijkstraPoolBlsKeyEncoding(
+			nodeCfg,
+			cfg.Network,
+			cfg.NetworkMagic,
+		),
+		DijkstraHeaderHashEncoding: cardano.DijkstraBlockHeaderHashEncoding(
+			nodeCfg,
+			cfg.Network,
+			cfg.NetworkMagic,
+		),
 		ValidateHistorical: cfg.ValidateHistorical,
 		EnableDijkstra:     true,
 		// CIP-0163 full-pot reward distribution is consensus-affecting and

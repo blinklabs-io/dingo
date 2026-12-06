@@ -239,6 +239,11 @@ func (s *Set) anchored() bool {
 	return ok
 }
 
+// DataBytes returns the bytes occupied by the LedgerDB's data files.
+func (s *Set) DataBytes() int64 {
+	return s.store.DataBytes()
+}
+
 // Open opens or creates the set in cfg.Dir.
 func Open(cfg Config) (*Set, error) {
 	logger := cfg.Logger

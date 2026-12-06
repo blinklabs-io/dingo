@@ -115,8 +115,9 @@ func TestUtxoOrderingAnyAssetFilterDrivesFromAsset(t *testing.T) {
 }
 
 // A name searched under every policy resolves to its identities through
-// idx_asset_identity_name and drives from their holdings, and a search for any
-// native asset drives from the live holdings: neither reads every live UTxO.
+// idx_asset_identity_name and drives from their holdings rather than reading
+// every live UTxO. A search for any native asset reads the creation order
+// instead (TestUtxoOrderingUnselectivePageReadsCreationOrder).
 func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
@@ -141,10 +142,6 @@ func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
 			},
 			want: []string{"idx_asset_identity_name", "SEARCH h USING"},
 		},
-		"any asset": {
-			patterns: []models.UtxoAssetPattern{{}},
-			want:     []string{"h"},
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			query := &models.UtxoWithOrderingQuery{
@@ -166,6 +163,149 @@ func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
 			)
 		})
 	}
+}
+
+// A page of every live output, or of every output holding any native asset,
+// has nothing selective to drive from, so it must read the stored creation
+// position in order and stop at the limit. Driving from the holdings, or
+// sorting by the producer's position, reads every holder or every live output
+// before the first row.
+func TestUtxoOrderingUnselectivePageReadsCreationOrder(t *testing.T) {
+	skipPlanTestUnderRace(t)
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	seedStakeRefLookupUtxos(t, store, 2_000, 256)
+	seedOrderingAssets(t, store)
+
+	for name, anyAsset := range map[string][]models.UtxoAssetPattern{
+		"every output":      nil,
+		"any asset":         {{}},
+		"any asset or name": {{Name: []byte("two")}, {}},
+	} {
+		for _, after := range []*models.UtxoOrderingCursor{
+			nil, {Slot: 1_000, TxId: []byte{1}},
+		} {
+			t.Run(fmt.Sprintf("%s after=%v", name, after != nil), func(t *testing.T) {
+				query := &models.UtxoWithOrderingQuery{
+					MatchAllAddresses: true,
+					AnyAsset:          anyAsset,
+					After:             after,
+					Limit:             10,
+				}
+				from, predicate, args, err := utxoOrderingClauses(
+					query, utxoOrderingCrossJoin("sqlite", query),
+				)
+				require.NoError(t, err)
+				statement, args := utxoOrderingStatement(
+					query, from, predicate, args, int64(1),
+				)
+				plan := queryPlan(t, store.writeDB, statement, args...)
+				require.Contains(t, plan, "idx_utxo_created_position", plan)
+				require.NotContains(t, plan, "TEMP B-TREE", plan)
+				require.NotContains(t, plan, "SCAN h", plan)
+				if after != nil {
+					require.Contains(t, plan, "(created_slot>?)", plan)
+				}
+			})
+		}
+	}
+}
+
+// The stored creation position must page exactly as the producer's position:
+// the same rows in the same order with the same cursors, resuming from a
+// cursor across slots. An any-asset page (stored order) and the equivalent
+// any-of-policies page (producer order) see the same holders, and every live
+// output pages in ascending position.
+func TestUtxoOrderingStoredPositionPagesAsProducerPosition(t *testing.T) {
+	t.Parallel()
+	store := withAPIStorage(newMigratedSQLiteStore(t))
+	policy := func(b byte) lcommon.Blake2b224 {
+		var p lcommon.Blake2b224
+		p[0] = b
+		return p
+	}
+	output := func(policyByte byte) *mary.MaryTransactionOutput {
+		out := &mary.MaryTransactionOutput{
+			OutputAmount: mary.MaryTransactionOutputValue{Amount: 1_000_000},
+		}
+		if policyByte != 0 {
+			multiAsset := lcommon.NewMultiAsset[lcommon.MultiAssetTypeOutput](
+				map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput{
+					policy(policyByte): {cbor.NewByteString([]byte("a")): big.NewInt(1)},
+				},
+			)
+			out.OutputAmount.Assets = &multiAsset
+		}
+		return out
+	}
+	// Slots out of insertion order, so the page order is the position and
+	// not the row id; two outputs share slot 30.
+	type seed struct {
+		slot   uint64
+		idx    int
+		policy byte
+	}
+	seeds := []seed{
+		{50, 0, 0xaa}, {10, 0, 0}, {30, 1, 0xbb}, {30, 0, 0xaa},
+		{20, 0, 0xbb}, {40, 0, 0}, {60, 0, 0xaa},
+	}
+	var utxos []models.UtxoSlot
+	for i, sd := range seeds {
+		utxos = append(utxos, models.UtxoSlot{
+			Utxo: ledger.Utxo{
+				Id: shelley.MustNewShelleyTransactionInput(
+					fmt.Sprintf("%064x", i+1), sd.idx,
+				),
+				Output: output(sd.policy),
+			},
+			Slot: sd.slot,
+		})
+	}
+	require.NoError(t, store.AddUtxos(utxos, nil))
+
+	page := func(query models.UtxoWithOrderingQuery) ([]uint64, []models.UtxoOrderingCursor) {
+		var slots []uint64
+		var cursors []models.UtxoOrderingCursor
+		query.Limit = 2
+		for pages := 0; pages <= len(seeds); pages++ {
+			rows, err := store.GetUtxosByAddressWithOrdering(&query, nil)
+			require.NoError(t, err)
+			for _, row := range rows {
+				slots = append(slots, row.TxSlot)
+				cursors = append(cursors, models.UtxoOrderingCursor{
+					Slot: row.TxSlot, BlockIndex: row.TxBlockIndex,
+					OutputIdx: row.OutputIdx, TxId: row.TxId,
+				})
+			}
+			if len(rows) < query.Limit {
+				return slots, cursors
+			}
+			query.After = &cursors[len(cursors)-1]
+		}
+		t.Fatal("paging did not end")
+		return nil, nil
+	}
+
+	anySlots, anyCursors := page(models.UtxoWithOrderingQuery{
+		MatchAllAddresses: true,
+		AnyAsset:          []models.UtxoAssetPattern{{}},
+	})
+	policySlots, policyCursors := page(models.UtxoWithOrderingQuery{
+		MatchAllAddresses: true,
+		AnyAsset: []models.UtxoAssetPattern{
+			{PolicyID: policy(0xaa).Bytes()}, {PolicyID: policy(0xbb).Bytes()},
+		},
+	})
+	require.Equal(t, []uint64{20, 30, 30, 50, 60}, anySlots)
+	require.Equal(t, policySlots, anySlots)
+	require.Equal(t, policyCursors, anyCursors)
+
+	allSlots, allCursors := page(models.UtxoWithOrderingQuery{
+		MatchAllAddresses: true,
+	})
+	require.Equal(t, []uint64{10, 20, 30, 30, 40, 50, 60}, allSlots)
+	require.Equal(t, uint32(0), allCursors[2].OutputIdx)
+	require.Equal(t, uint32(1), allCursors[3].OutputIdx)
 }
 
 // testUtxoOrderingAssetFilter checks the asset-only filter's results on

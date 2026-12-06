@@ -1212,6 +1212,10 @@ func (c *Config) syncCompatFields() {
 		hostplugin.CapabilityAPIMesh: c.cfg.Plugins.API.Mesh, hostplugin.CapabilityAPIUtxorpc: c.cfg.Plugins.API.Utxorpc,
 		hostplugin.CapabilityAPIMcp: c.cfg.Plugins.API.Mcp,
 	}
+	backup := c.cfg.Plugins.Storage.Backup
+	if backup.Provider != "" || len(backup.Config) > 0 {
+		c.pluginSelections[hostplugin.CapabilityStorageBackup] = backup
+	}
 }
 
 // pluginSelection returns the selection for capability. Built-in capabilities
@@ -1278,6 +1282,8 @@ func WithPluginSelection(
 			c.cfg.Plugins.Storage.Blob = selection
 		case hostplugin.CapabilityStorageMetadata.Name():
 			c.cfg.Plugins.Storage.Metadata = selection
+		case hostplugin.CapabilityStorageBackup.Name():
+			c.cfg.Plugins.Storage.Backup = selection
 		case hostplugin.CapabilityStorageImmutable.Name():
 			c.cfg.Plugins.Storage.Immutable = selection
 		case hostplugin.CapabilityConsensus.Name():

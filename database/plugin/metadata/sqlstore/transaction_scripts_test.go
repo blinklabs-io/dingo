@@ -16,8 +16,11 @@ package sqlstore
 
 import (
 	"bytes"
+	"path/filepath"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -321,4 +324,56 @@ func TestStoreTransactionDatumIndexIncludesInvalidWitnesses(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, raw, got.RawDatum)
 	require.Equal(t, slot, got.AddedSlot)
+}
+
+func TestDatumIndexExpiryKeepsALaterCarrier(t *testing.T) {
+	t.Parallel()
+	registry, err := migrations.IndexerProfileRegistry("datum_index", "sqlite")
+	require.NoError(t, err)
+	db, err := OpenDB("sqlite", filepath.Join(t.TempDir(), "metadata.sqlite"), "sqlite", false)
+	require.NoError(t, err)
+	store, err := New(Config{
+		WriteDB: db, Dialect: SQLiteDialect(),
+		StorageMode: types.StorageModeAPI, IndexerProfile: "datum_index",
+		Migrations: registry, MigrationLocker: migrations.NewProcessLocker(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.NoError(t, store.Start(t.Context()))
+	archive := testutil.NewPayloadArchive()
+	store.SetPayloadResolver(archive)
+
+	raw := []byte{0xd8, 0x79, 0x80}
+	hash := lcommon.Blake2b256Hash(raw)
+	var datum lcommon.Datum
+	require.NoError(t, datum.UnmarshalCBOR(raw))
+	carrier := &dijkstra.DijkstraTransaction{
+		WitnessSet: dijkstra.DijkstraTransactionWitnessSet{
+			WsPlutusData: cbor.NewSetType([]lcommon.Datum{datum}, false),
+		},
+	}
+	for _, slot := range []uint64{10, 20, 30} {
+		txn := store.Transaction(t.Context())
+		bindPayloads(t, txn, archive)
+		require.NoError(t, store.IndexTransactionDatums(carrier, slot, txn))
+		require.NoError(t, txn.Commit())
+	}
+	expire := store.Transaction(t.Context())
+	require.NoError(t, store.DeleteDatumsBeforeSlot(20, expire))
+	require.NoError(t, expire.Commit())
+	retained, err := store.GetDatum(hash, nil)
+	require.NoError(t, err)
+	require.NotNil(t, retained, "datum still occurs in retained blocks")
+	require.Equal(t, uint64(20), retained.AddedSlot)
+	require.Equal(t, raw, retained.RawDatum)
+
+	rewind := store.Transaction(t.Context())
+	require.NoError(t, store.DeleteDatumsAtOrAfterSlot(30, rewind))
+	require.NoError(t, rewind.Commit())
+	expire = store.Transaction(t.Context())
+	require.NoError(t, store.DeleteDatumsBeforeSlot(30, expire))
+	require.NoError(t, expire.Commit())
+	expired, err := store.GetDatum(hash, nil)
+	require.NoError(t, err)
+	require.Nil(t, expired, "a carrier removed by rollback cannot be restored")
 }

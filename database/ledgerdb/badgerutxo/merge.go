@@ -62,7 +62,7 @@ var utxoMarkers = [][]byte{
 // describe.
 var valueMarkers = [][]byte{
 	eraSwitchKey, pparamsSeqKey, syntheticV2Key, syntheticV2ClearedKey,
-	governanceSeqKey,
+	governanceSeqKey, txIndexBackfillKey,
 }
 
 var (
@@ -137,6 +137,7 @@ var (
 		{RewardBlocksTag},
 		{ClosureUtxoTag},
 		{TxIndexTag},
+		txIndexBackfillOwnedPrefix,
 		{DelegationTag},
 		{RewardStakeInputTag},
 		{RewardStakeSpanTag},

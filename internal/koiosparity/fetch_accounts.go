@@ -28,13 +28,21 @@ import (
 
 // accountFetchConcurrency bounds how many /account_reward_history chunk
 // requests run in parallel for a single epoch's account fetch — mirrors
-// the pool-history worker pool concurrency.
+// fetchEpoch's per-pool worker pool concurrency.
 const accountFetchConcurrency = 5
 
-// ResolveKoiosAccountUniverseCached reuses a cached crawl of the Koios
-// reward account universe across epochs. The crawl is 304 sequential /account_list requests for
-// Preview's 303k accounts, and paying it per epoch is why the in-process
-// observer could not keep pace with a syncing node.
+// afterChunkCancelForTest is a test-only synchronization seam: when non-nil,
+// FetchAccountRewardsForEpoch's chunk-error path invokes it synchronously
+// immediately after calling cancel(). Production code never sets it, so this
+// is always a nil check (no-op) outside of
+// fetch_accounts_test.go's TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError,
+// which uses it to know deterministically that cancellation has actually
+// happened instead of inferring it from a fixed sleep margin.
+var afterChunkCancelForTest func()
+
+// ResolveKoiosAccountUniverseCached reuses a completed account crawl when it
+// covers the epoch being checked. This lets the observer avoid the sequential
+// /account_list crawl on every epoch while a node syncs.
 //
 // notBefore is the point the cached crawl has to be no older than — the end of
 // the epoch being checked. An account that earned a reward in a closed epoch
@@ -326,10 +334,83 @@ func BuildAccountAddressUniverse(
 	return out, nil
 }
 
-// fetchAccountRewardsForEpoch fetches Koios /account_reward_history in
-// bounded parallel chunks. Each chunk's rewards and checked addresses are
-// staged together. Coverage becomes complete after all chunks succeed and
-// the publishing grace window permits an empty result.
+// FetchAccountRewardsForEpoch fetches Koios /account_reward_history
+// reference data for every address in addressUniverse for Koios reporting
+// epoch epoch, and commits it to the cache only once every chunk has
+// succeeded (see Cache.CommitAccountRewardsForEpoch) — a partial failure
+// never leaves the epoch's koios_account_coverage row marked complete, so
+// checkEpoch's coverage gate can never mistake a partially-fetched epoch for
+// a valid reference set.
+//
+// addressUniverse is split into koiosAccountChunkSize-sized groups and
+// fetched with accountFetchConcurrency-bounded parallelism, mirroring
+// fetchEpoch's per-pool worker pool. This is the minimal viable
+// chunking/concurrency — bounding a single request's blast radius
+// and the outbound payload size, nothing more. Byte-size-aware request
+// shaping, mid-fetch resumable checkpointing across process restarts,
+// adaptive rate-limiting, and duplicate-page detection are out of scope for
+// this base chunking; see this function's own scope-boundary note in
+// README.md's "Per-account exact parity" section.
+// A process restart mid-fetch simply redoes the whole epoch's account fetch
+// from scratch on the next attempt — safe (idempotent, same final state) even
+// if not maximally efficient, exactly like the pool-history worker's identical
+// note about the pool-history fetch.
+//
+// On a permanent Koios error (quota/auth) mid-fetch, remaining chunks are
+// cancelled and the permanent error is returned unwrapped so the caller
+// aborts rather than continuing to schedule doomed requests — mirrors
+// fetchEpoch's identical pool-history handling. An isolated transient chunk
+// failure is NOT individually retried inside this function (unlike
+// fetchEpoch's per-pool loop, which simply skips a pool with no history that
+// epoch): any transient failure aborts this call's whole fetch (nothing is
+// committed), because — unlike a single pool's history query — a missing
+// chunk here means a whole slice of the requested address universe has no
+// answer at all, which can never be treated as "this epoch's reference data
+// is complete". The caller (FetchEpochWithPools, or the Observer's
+// fetchIfNeeded retry loop) is expected to retry the whole epoch, the same
+// way it already retries a fetchEpoch pool-history failure.
+//
+// epochEndTime/graceHours gate a distinct hazard: every chunk can succeed yet
+// still return zero reward rows across the entire address universe, because
+// Koios has simply not finished publishing /account_reward_history for a
+// just-closed epoch yet (the same publishing lag CompareEpochAggregates/
+// ComparePoolEpoch already treat as reference_lag, not a real discrepancy —
+// see compare.go). Committing that empty result as complete=true would be
+// permanent: GetEpochsMissingAccountCoverage never re-selects an epoch whose
+// coverage row already reports complete=1, so a real, later-published
+// non-empty answer would never be fetched. When len(rows) == 0 and epoch
+// closed less than graceHours ago (epochEndTime non-zero), the coverage row
+// is committed with complete=false instead — recording the attempt without
+// ever letting a lag-induced empty snapshot look like an authoritative "zero
+// accounts earned rewards this epoch" — so a later Observer attempt
+// retries it. Once the grace window elapses, a persistently empty result is
+// accepted as final (complete=true) so the epoch is not retried forever.
+func FetchAccountRewardsForEpoch(
+	ctx context.Context,
+	koios *KoiosClient,
+	cache *Cache,
+	network string,
+	epoch uint64,
+	addressUniverse []string,
+	epochEndTime time.Time,
+	graceHours int,
+	logger *slog.Logger,
+) (fetched int, err error) {
+	return fetchAccountRewardsForEpoch(
+		ctx, koios, cache, network, epoch, addressUniverse,
+		epochEndTime, graceHours, 0, 0, false, logger,
+	)
+}
+
+// fetchAccountRewardsForEpoch is FetchAccountRewardsForEpoch's real
+// implementation, additionally parameterized by chunkSize/chunkMaxBytes (<=0
+// meaning "use the package defaults", koiosAccountChunkSize and
+// koiosAccountChunkMaxBytesDefault respectively) so FetchEpochAccountsWithAddrs
+// can thread operator-configured --account-chunk-size/--account-chunk-max-bytes
+// through without changing FetchAccountRewardsForEpoch's own public
+// signature — every existing direct caller/test of that function keeps
+// working unchanged.
+//
 // This function adds durable, resumable checkpointing on top of the
 // original single-shot implementation: each chunk's fetched rows and
 // per-address "checked" markers are saved to
@@ -353,6 +434,14 @@ func BuildAccountAddressUniverse(
 // plan before dispatch, so a changed universe or a --account-chunk-size/
 // --account-chunk-max-bytes tuning change only re-fetches the affected
 // chunks, never silently reuses stale progress from a different plan.
+//
+// The forceRefresh parameter bypasses that same
+// content-addressed resume logic entirely: an unchanged address universe
+// produces the exact same chunk hashes as a prior run, so without this an
+// operator re-running with --force-refresh to repair suspected stale/corrupt
+// cached data would find every chunk already "done" and skip re-dispatching
+// any of them, silently re-committing the same old staged rows instead of
+// actually going back to Koios.
 func fetchAccountRewardsForEpoch(
 	ctx context.Context,
 	koios *KoiosClient,
@@ -363,6 +452,7 @@ func fetchAccountRewardsForEpoch(
 	epochEndTime time.Time,
 	graceHours int,
 	chunkSize, chunkMaxBytes int,
+	forceRefresh bool,
 	logger *slog.Logger,
 ) (fetched int, err error) {
 	if logger == nil {
@@ -445,7 +535,21 @@ func fetchAccountRewardsForEpoch(
 		hashes[i] = h
 	}
 
-	// Keep checkpoints whose address groups still belong to this plan.
+	// Only chunks whose hash actually changed are invalidated here — never
+	// nil, even for forceRefresh: deleting every existing chunk's checkpoint
+	// data up front, before any replacement data has actually been fetched,
+	// would leave koios_account_checked/koios_account_fetch_staged_rows
+	// wiped or partial if this call then fails partway (e.g. a mid-refresh
+	// Koios outage), while the untouched koios_account_coverage row from the
+	// last successful commit still reports complete=true — so a later
+	// Observer attempt would never retry, and accountLifecycleMismatches
+	// would read that partial/wiped state as if it belonged to a genuinely
+	// complete epoch. forceRefresh instead bypasses the doneHashes skip below,
+	// so every chunk is re-dispatched regardless — each one's own
+	// SaveAccountFetchChunkProgress call safely replaces just that chunk's
+	// rows in one transaction once its re-fetch actually succeeds, so a
+	// chunk never re-reached by a failed refresh attempt simply keeps
+	// whatever valid data it already had.
 	if err := cache.InvalidateStaleAccountChunks(network, epoch, hashes); err != nil {
 		return 0, fmt.Errorf("invalidate stale account chunks: %w", err)
 	}
@@ -477,7 +581,12 @@ func fetchAccountRewardsForEpoch(
 
 	var pending []chunkPlan
 	for _, p := range plans {
-		if doneHashes[p.hash] && (!withinGrace || hashesWithRows[p.hash]) {
+		// forceRefresh (--force-refresh) never trusts an existing checkpoint
+		// as done, regardless of doneHashes/hashesWithRows — see the
+		// invalidation comment above for why this bypasses the skip instead
+		// of deleting the old data up front.
+		if !forceRefresh && doneHashes[p.hash] &&
+			(!withinGrace || hashesWithRows[p.hash]) {
 			continue
 		}
 		pending = append(pending, p)
@@ -553,6 +662,16 @@ outer:
 				// before this error fired survive for that later retry to
 				// resume from.
 				cancel()
+				// afterChunkCancelForTest, when non-nil, lets a test observe
+				// deterministically that cancel() has actually fired for this
+				// chunk's error, rather than inferring it from a fixed sleep
+				// margin (see fetch_accounts_test.go's
+				// TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError).
+				// nil in every non-test build/call path, so this is a no-op
+				// outside that one test.
+				if afterChunkCancelForTest != nil {
+					afterChunkCancelForTest()
+				}
 				return
 			}
 
@@ -582,20 +701,51 @@ outer:
 
 	wg.Wait()
 
+	// wrapForceRefreshFailure downgrades this epoch's koios_account_coverage
+	// row to complete=false (Cache.MarkAccountCoverageIncomplete) before
+	// returning origErr, but only for forceRefresh — every failure exit from
+	// this point on (chunk dispatch, ctx cancellation, reading staged rows
+	// back, the final hash re-check, or the commit itself) can follow chunks
+	// that already succeeded and replaced their old rows via
+	// SaveAccountFetchChunkProgress during dispatch, so koios_account_checked
+	// may already hold a mix of freshly-refreshed and untouched pre-refresh
+	// chunks — two Koios snapshots that were never actually valid together.
+	// The pre-existing complete=true coverage row from before this attempt
+	// must not be left as-is in that case, or compareEpochAccounts/
+	// accountLifecycleMismatches would trust that mixed state as genuinely
+	// complete. A non-forceRefresh call never risks this (no chunk it didn't
+	// already trust as done gets touched), so it always returns origErr
+	// unchanged.
+	wrapForceRefreshFailure := func(origErr error) error {
+		if !forceRefresh {
+			return origErr
+		}
+		if markErr := cache.MarkAccountCoverageIncomplete(network, epoch); markErr != nil {
+			return fmt.Errorf(
+				"mark account coverage incomplete after failed force-refresh: %w (original error: %w)",
+				markErr,
+				origErr,
+			)
+		}
+		return origErr
+	}
+
 	if ctx.Err() != nil {
-		return 0, ctx.Err()
+		return 0, wrapForceRefreshFailure(ctx.Err())
 	}
 
 	errMu.Lock()
 	err = firstErr
 	errMu.Unlock()
 	if err != nil {
-		return 0, classifyFetchErr(err)
+		return 0, wrapForceRefreshFailure(classifyFetchErr(err))
 	}
 
 	stagedRows, err := cache.GetStagedAccountRows(network, epoch)
 	if err != nil {
-		return 0, fmt.Errorf("get staged account rows: %w", err)
+		return 0, wrapForceRefreshFailure(
+			fmt.Errorf("get staged account rows: %w", err),
+		)
 	}
 
 	// A zero-row result, for an epoch that closed within the grace window,
@@ -615,7 +765,10 @@ outer:
 		epoch,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("get chunk hashes with staged rows (final): %w", err)
+		return 0, wrapForceRefreshFailure(fmt.Errorf(
+			"get chunk hashes with staged rows (final): %w",
+			err,
+		))
 	}
 	allChunksHaveRows := true
 	for _, p := range plans {
@@ -629,14 +782,17 @@ outer:
 		now.Sub(epochEndTime) >= time.Duration(graceHours)*time.Hour
 
 	if commitErr := cache.CommitAccountRewardsForEpoch(network, epoch, stagedRows, len(addressUniverse), complete, now); commitErr != nil {
-		return 0, fmt.Errorf("commit account rewards: %w", commitErr)
+		return 0, wrapForceRefreshFailure(
+			fmt.Errorf("commit account rewards: %w", commitErr),
+		)
 	}
 	// koios_account_fetch_staged_rows/koios_account_checked are deliberately
 	// retained here, even once complete=true, so a later idempotent re-run of
-	// this same epoch can reuse its checkpointed chunks. Fetch and Observer
+	// this same epoch can reuse its checkpointed chunks. FetchEpochWithPools callers and the Observer
 	// evict rows outside the rolling accountCheckpointRetentionEpochs window
 	// only after their account workers have joined. The coverage row retains
-	// the exact zero-reward count/sample after those per-address rows age out.
+	// the exact zero-reward count/sample after those per-address rows age out,
+	// and --force-refresh still bypasses retained checkpoints as before.
 
 	logger.Info("koiosparity: epoch account rewards fetched",
 		"network", network,
@@ -655,10 +811,11 @@ outer:
 // account-address list (koiosAddrs — see ResolveKoiosAccountUniverseCached) and
 // the Dingo RewardParitySource (nil is valid; see
 // BuildAccountAddressUniverse) to union in Dingo's own known addresses.
-// The observer reuses a complete address crawl across epochs when it satisfies
-// the freshness requirements.
+// Callers that fetch many epochs in one run (FetchEpochWithPools callers, Observer) should resolve
+// koiosAddrs once and reuse it across every call, exactly like
+// FetchEpochWithPools does for the pool universe.
 //
-// graceHours is forwarded to fetchAccountRewardsForEpoch's zero-row/lag gate
+// graceHours is forwarded to FetchAccountRewardsForEpoch's zero-row/lag gate
 // (see its doc comment); the epoch's EpochEndTime is looked up from the
 // already-committed koios_epoch_info row (fetchEpoch/fetchPoolsIfNeeded
 // always commit it before this is ever called — see
@@ -675,6 +832,18 @@ outer:
 // --account-chunk-size/--account-chunk-max-bytes through to
 // fetchAccountRewardsForEpoch's dual-bounded chunking; 0 for either means
 // "use the package default" (koiosAccountChunkSize/koiosAccountChunkMaxBytesDefault).
+//
+// The forceRefresh parameter (always false for the
+// Observer, which has no force-refresh concept) forces
+// fetchAccountRewardsForEpoch to re-dispatch every chunk in the current plan
+// regardless of existing checkpoint state, so an operator-requested
+// --force-refresh actually repairs suspected stale/corrupt cached data by
+// going back to Koios, rather than finding every chunk already checkpointed
+// "done" and silently re-committing the same old rows. It never deletes
+// existing checkpoint data up front — each chunk's own successful re-fetch
+// safely replaces just that chunk's rows, so a failed/interrupted refresh
+// attempt never leaves an already-covered epoch with wiped or partial
+// checkpoint state.
 func FetchEpochAccountsWithAddrs(
 	ctx context.Context,
 	koios *KoiosClient,
@@ -685,6 +854,7 @@ func FetchEpochAccountsWithAddrs(
 	koiosAddrs []string,
 	graceHours int,
 	chunkSize, chunkMaxBytes int,
+	forceRefresh bool,
 	logger *slog.Logger,
 ) (int, error) {
 	stakeEpoch, ok := koiosStakeEpoch(network, epoch)
@@ -717,7 +887,7 @@ func FetchEpochAccountsWithAddrs(
 		epochEndTime = info.EpochEndTime
 	case errors.Is(infoErr, sql.ErrNoRows):
 		// No koios_epoch_info row yet — leave epochEndTime at its zero
-		// value, which fetchAccountRewardsForEpoch's grace-hours gate
+		// value, which FetchAccountRewardsForEpoch's grace-hours gate
 		// already treats as "unknown end time" (see its epochEndTime.IsZero()
 		// checks).
 	default:
@@ -736,6 +906,7 @@ func FetchEpochAccountsWithAddrs(
 		graceHours,
 		chunkSize,
 		chunkMaxBytes,
+		forceRefresh,
 		logger,
 	)
 }

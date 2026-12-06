@@ -134,7 +134,7 @@ func interruptedCrawl(
 		}
 	}
 	path := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := OpenCache(path, nil)
+	cache, err := openTestCache(path, nil)
 	require.NoError(t, err)
 	_, err = ResolveKoiosAccountUniverseCached(
 		ctx, koios, cache, "preview", epochEnd,
@@ -159,7 +159,7 @@ func TestAccountUniverseCrawlResumesAfterInterruption(t *testing.T) {
 	epochEnd := time.Now().Add(-time.Hour)
 	path := interruptedCrawl(t, fake, koios, epochEnd)
 
-	cache, err := OpenCache(path, nil)
+	cache, err := openTestCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	addrs, err := ResolveKoiosAccountUniverseCached(
@@ -209,7 +209,7 @@ func TestAccountUniverseCrawlDetectsDriftOnResume(t *testing.T) {
 	fake.setAddrs(shifted)
 	before := len(fake.seenStarts())
 
-	cache, err := OpenCache(path, nil)
+	cache, err := openTestCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	addrs, err := ResolveKoiosAccountUniverseCached(
@@ -247,7 +247,7 @@ func TestAccountUniversePartialCrawlIsNeverAUniverse(t *testing.T) {
 	koios := newUniverseTestClient(srv)
 	epochEnd := time.Now().Add(-time.Hour)
 	path := interruptedCrawl(t, fake, koios, epochEnd)
-	cache, err := OpenCache(path, nil)
+	cache, err := openTestCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -294,7 +294,7 @@ func TestAccountUniverseCrawlCompletionIsPersisted(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	epochEnd := time.Now().Add(-time.Hour)
 
-	cache, err := OpenCache(path, nil)
+	cache, err := openTestCache(path, nil)
 	require.NoError(t, err)
 	before := time.Now().Add(-time.Second)
 	addrs, err := ResolveKoiosAccountUniverseCached(
@@ -306,7 +306,7 @@ func TestAccountUniverseCrawlCompletionIsPersisted(t *testing.T) {
 	assert.Zero(t, countRows(t, cache, "koios_account_universe_crawl", "preview"))
 	require.NoError(t, cache.Close())
 
-	cache, err = OpenCache(path, nil)
+	cache, err = openTestCache(path, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	stored, fetchedAt, cached, err := cache.GetAccountUniverse("preview")
@@ -331,7 +331,7 @@ func TestAccountUniverseCrawlEmptyList(t *testing.T) {
 	fake := newFakeAccountList(0)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -369,7 +369,7 @@ func TestAccountUniverseCrawlDiscardsUnusableProgress(t *testing.T) {
 			fake := newFakeAccountList(300)
 			srv := httptest.NewServer(fake.handler())
 			defer srv.Close()
-			cache, err := OpenCache(
+			cache, err := openTestCache(
 				filepath.Join(t.TempDir(), "cache.db"), nil,
 			)
 			require.NoError(t, err)
@@ -537,7 +537,7 @@ func TestAccountUniverseCrawlRejectsForeignWrites(t *testing.T) {
 	t.Parallel()
 
 	const network = "preview"
-	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	startA := time.Now().UTC().Add(-time.Minute)

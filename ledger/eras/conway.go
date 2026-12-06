@@ -33,6 +33,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
@@ -150,13 +151,18 @@ func CalculateEtaVConway(
 		}
 		prevBlockNonce = tmpNonce
 	}
-	h, ok := block.Header().(*conway.ConwayBlockHeader)
-	if !ok {
+	var vrfOutput []byte
+	switch h := block.Header().(type) {
+	case *conway.ConwayBlockHeader:
+		vrfOutput = h.Body.VrfResult.Output
+	case *dijkstra.DijkstraBlockHeader:
+		vrfOutput = h.Body.VrfResult.Output
+	default:
 		return nil, errors.New("unexpected block type")
 	}
 	// Praos (Babbage+) uses domain separation + double hash,
 	// unlike TPraos which uses the raw VRF output directly.
-	vrfNonce := praosVRFNonceValue(h.Body.VrfResult.Output)
+	vrfNonce := praosVRFNonceValue(vrfOutput)
 	tmpNonce, err := CombineNonceBytes(
 		prevBlockNonce,
 		vrfNonce,
@@ -1806,7 +1812,7 @@ func evaluateTxConway(
 			continue
 		}
 		// Lookup script from redeemer purpose
-		tmpScript := scriptInputs.scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scriptInputs.scripts, purpose.ScriptHash())
 		if tmpScript == nil {
 			failures.add(
 				redeemer.Tag,

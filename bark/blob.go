@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/httpuseragent"
 	"github.com/blinklabs-io/dingo/internal/netguard"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -306,8 +307,12 @@ type BlobStoreBarkConfig struct {
 	// protocol parameters stays current. A nil func, or a zero result, selects
 	// the default cap.
 	MaxBlockSize func() uint64
-	dialContext  netguard.DialContextFunc
-	lookupIPAddr netguard.LookupIPAddrFunc
+	// HeaderHashEncoding reports the Dijkstra header identity of the chain, so
+	// an archive block is hashed the way the chain identifies it. A nil func
+	// selects the current body-and-signature identity.
+	HeaderHashEncoding func() lcommon.DijkstraHeaderHashEncoding
+	dialContext        netguard.DialContextFunc
+	lookupIPAddr       netguard.LookupIPAddrFunc
 }
 
 type BlobStoreBark struct {
@@ -374,6 +379,14 @@ func NewBarkBlobStore(
 // archiveClientMaxResponseBody bounds each message read from a remote Bark
 // archive service, which this node does not control.
 const archiveClientMaxResponseBody = 1 << 20
+
+// headerHashEncoding returns the chain's Dijkstra header identity.
+func (b *BlobStoreBark) headerHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	if b.config.HeaderHashEncoding != nil {
+		return b.config.HeaderHashEncoding()
+	}
+	return lcommon.DijkstraHeaderHashBodyAndSignature
+}
 
 // maxBlockSize returns the largest archive download to accept.
 func (b *BlobStoreBark) maxBlockSize() int64 {
@@ -833,7 +846,7 @@ func (b *BlobStoreBark) fetchBlockFromArchive(
 	}
 
 	decoded, err := verifyArchiveBlock(
-		uint(blockType), blockBody, slot, hash,
+		uint(blockType), blockBody, slot, hash, b.headerHashEncoding(),
 	)
 	if err != nil {
 		return nil, types.BlockMetadata{}, err
@@ -902,8 +915,11 @@ func verifyArchiveBlock(
 	body []byte,
 	slot uint64,
 	hash []byte,
+	headerHash lcommon.DijkstraHeaderHashEncoding,
 ) (gledger.Block, error) {
-	decoded, err := models.DecodeBlockCbor(blockType, body)
+	decoded, err := models.DecodeBlockCbor(
+		blockType, body, models.VerifyConfigForHeaderHash(headerHash),
+	)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"%w: slot %d, type %d: %w",
