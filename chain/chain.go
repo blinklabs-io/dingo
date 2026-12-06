@@ -101,11 +101,17 @@ type Chain struct {
 	// its unlocked storage reads; a token observed mid-withdrawal cannot survive
 	// the completion bump performed before releasing the chain lock.
 	withdrawalGeneration atomic.Uint64
-	lastCommonBlockIndex uint64
-	id                   ChainId
-	mutex                sync.RWMutex
-	waitingChanMutex     sync.Mutex
-	persistent           bool
+	// blockWithdrawalGeneration advances alongside withdrawalGeneration, but
+	// only for operations that remove a block from the chain: rollbacks and the
+	// restores that undo a failed add. Clearing queued headers leaves it alone,
+	// so a membership read of a held block is not unsettled by an append that
+	// merely discards the header queue.
+	blockWithdrawalGeneration atomic.Uint64
+	lastCommonBlockIndex      uint64
+	id                        ChainId
+	mutex                     sync.RWMutex
+	waitingChanMutex          sync.Mutex
+	persistent                bool
 
 	// headerTipChange is closed and cleared whenever the header tip may have
 	// moved. headerTipMutex guards it and is taken under c.mutex, never around
@@ -247,6 +253,17 @@ func (c *Chain) WithdrawalGeneration() uint64 {
 func (c *Chain) beginWithdrawalLocked() func() {
 	c.withdrawalGeneration.Add(1)
 	return func() { c.withdrawalGeneration.Add(1) }
+}
+
+// beginBlockWithdrawalLocked is beginWithdrawalLocked for an operation that
+// removes a block from the chain.
+func (c *Chain) beginBlockWithdrawalLocked() func() {
+	c.blockWithdrawalGeneration.Add(1)
+	finish := c.beginWithdrawalLocked()
+	return func() {
+		finish()
+		c.blockWithdrawalGeneration.Add(1)
+	}
 }
 
 func (c *Chain) Tip() ochainsync.Tip {
@@ -2648,7 +2665,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 		}
 	}
 	// Delete only after every fallible ephemeral lookup has succeeded.
-	finishWithdrawal := c.beginWithdrawalLocked()
+	finishWithdrawal := c.beginBlockWithdrawalLocked()
 	defer finishWithdrawal()
 	for i := c.tipBlockIndex; i > rollbackBlockIndex; i-- {
 		if c.persistent {
@@ -3469,10 +3486,13 @@ func (c *Chain) HoldsPoint(ctx context.Context, point ocommon.Point) bool {
 }
 
 // HoldsPointSettled is HoldsPoint that also reports whether the answer is
-// settled. A block mutation that overlaps the unlocked read of a persistent
+// settled. A block removal that overlaps the unlocked read of a persistent
 // chain leaves the membership unknown, as does a cancelled context: held is
 // then false and settled is false, and the caller must not treat the point as
-// absent. Every other false answer is settled.
+// absent. An append that overlaps the read of a point already held leaves the
+// answer settled; an append that overlaps a read that found nothing does not,
+// since the append may have added the point. Every other false answer is
+// settled.
 //
 //nolint:contextcheck // A nil caller has no context to inherit.
 func (c *Chain) HoldsPointSettled(
@@ -3523,7 +3543,7 @@ func (c *Chain) holdsPersistentPoint(
 	}
 	c.mutex.RLock()
 	generation := c.mutationGeneration
-	withdrawals := c.withdrawalGeneration.Load()
+	withdrawals := c.blockWithdrawalGeneration.Load()
 	c.mutex.RUnlock()
 	c.manager.mutex.RLock()
 	db := c.manager.db
@@ -3538,7 +3558,7 @@ func (c *Chain) holdsPersistentPoint(
 		return false, false
 	}
 	if err != nil {
-		return false, !c.blockMutatedSince(generation)
+		return false, !c.blockMutatedSince(generation, withdrawals)
 	}
 	indexed, err := db.BlockPointByIndex(index, txn)
 	if ctx.Err() != nil {
@@ -3548,22 +3568,25 @@ func (c *Chain) holdsPersistentPoint(
 		!bytes.Equal(indexed.Hash, point.Hash) {
 		// A rollback that replaces the entry mid-read looks the same as a
 		// point that was never here.
-		return false, !c.blockMutatedSince(generation)
+		return false, !c.blockMutatedSince(generation, withdrawals)
 	}
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	if withdrawals != c.withdrawalGeneration.Load() {
+	if withdrawals != c.blockWithdrawalGeneration.Load() {
 		return false, false
 	}
 	return index >= initialBlockIndex && index <= c.tipBlockIndex, true
 }
 
 // blockMutatedSince reports whether the in-memory block state mutated after
-// generation was read.
-func (c *Chain) blockMutatedSince(generation uint64) bool {
+// generation was read, or a block was withdrawn after withdrawals was read. A
+// failed add restores mutationGeneration to its earlier value, so the
+// withdrawal count is what shows that an append came and went.
+func (c *Chain) blockMutatedSince(generation, withdrawals uint64) bool {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	return generation != c.mutationGeneration
+	return generation != c.mutationGeneration ||
+		withdrawals != c.blockWithdrawalGeneration.Load()
 }
 
 // holdsBlockAtIndex reports whether this chain currently has the block with

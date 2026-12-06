@@ -8282,10 +8282,13 @@ blob-store lifetime release.
 Persistent `Chain.HoldsPoint` reads that metadata ID and its active `bi` point
 from one blob-only snapshot. Both slot and hash must match, and the ID must
 fall within the chain's current index range. It fetches neither block content
-nor a SQL transaction. A chain-mutation generation captured before the reads
-must still match afterward; a raced mutation makes the result false. Reads
-remain outside the chain lock. An uncommitted append cannot prove its new
-point from the old store snapshot, while its committed prefix remains held.
+nor a SQL transaction. A block-withdrawal generation captured before the reads
+must still match afterward; a raced rollback or failed-add restore leaves the
+membership unknown. An append that races the read of a point already held
+leaves the answer settled, while an append that races a read that found nothing
+does not. Reads remain outside the chain lock. An uncommitted append cannot
+prove its new point from the old store snapshot, while its committed prefix
+remains held.
 Pruning content preserves membership when the exact metadata/index pair stays
 canonical. Ephemeral and in-memory chains retain their own index checks.
 
