@@ -4052,17 +4052,17 @@ func rewardOverlayStep(offset uint64, decentralization *big.Rat) *big.Int {
 func DecentralizationParam(pparams lcommon.ProtocolParameters) *big.Rat {
 	switch pp := pparams.(type) {
 	case *shelley.ShelleyProtocolParameters:
-		if pp.Decentralization == nil {
+		if pp == nil || pp.Decentralization == nil {
 			return nil
 		}
 		return pp.Decentralization.Rat
 	case *mary.MaryProtocolParameters:
-		if pp.Decentralization == nil {
+		if pp == nil || pp.Decentralization == nil {
 			return nil
 		}
 		return pp.Decentralization.Rat
 	case *alonzo.AlonzoProtocolParameters:
-		if pp.Decentralization == nil {
+		if pp == nil || pp.Decentralization == nil {
 			return nil
 		}
 		return pp.Decentralization.Rat
