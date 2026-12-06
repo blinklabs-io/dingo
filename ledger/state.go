@@ -1015,7 +1015,13 @@ type LedgerStateConfig struct {
 	Network string
 	// DijkstraBlsProofDomain selects the network's pool-registration proof
 	// domain. Zero retains the IETF proof domain.
-	DijkstraBlsProofDomain        lcommon.DijkstraBlsProofDomain
+	DijkstraBlsProofDomain lcommon.DijkstraBlsProofDomain
+	// DijkstraBlsKeyEncoding selects the network's pool-registration key
+	// encoding. Zero retains the current uncompressed encoding.
+	DijkstraBlsKeyEncoding lcommon.DijkstraBlsKeyEncoding
+	// DijkstraHeaderHashEncoding selects the network's Dijkstra header
+	// identity. Zero retains the current body-and-signature identity.
+	DijkstraHeaderHashEncoding    lcommon.DijkstraHeaderHashEncoding
 	BlockfetchRequestRangeFunc    BlockfetchRequestRangeFunc
 	RejectBlockDecodeCacheFunc    func(uint, []byte)
 	PeersWithBlockFunc            PeersWithBlockFunc
@@ -1282,6 +1288,16 @@ type LedgerStateConfig struct {
 	// instead of waiting for allowedQueuedHeaders. The header queue capacity
 	// (chain.MaxQueuedHeaders) is unchanged. Off by default.
 	BlockfetchLowWatermarkEnabled bool
+}
+
+// DijkstraHeaderHashEncoding returns the immutable block identity selected for
+// this chain to protocol consumers that decode headers before ledger views are
+// acquired.
+func (ls *LedgerState) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	if ls == nil {
+		return lcommon.DijkstraHeaderHashBodyAndSignature
+	}
+	return ls.config.DijkstraHeaderHashEncoding
 }
 
 // EndorserBlockProviderFunc returns the complete set of standalone

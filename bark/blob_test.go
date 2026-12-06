@@ -39,6 +39,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/netguard"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -1012,6 +1013,80 @@ func TestGetBlock_SendsSharedUserAgent(t *testing.T) {
 		"archive RPC must carry the shared user-agent")
 	assert.Equal(t, "dingo-test-agent/1", fakeArch.downloadUserAgent,
 		"block download must carry the shared user-agent")
+}
+
+// TestGetBlock_VerifiesArchiveBlockUnderChainHeaderIdentity pins that an
+// archive block is hashed under the chain's configured Dijkstra header
+// identity. A historical prototype chain identifies its Conway-typed Leios
+// blocks by the full-CBOR header hash, so the same bytes carry a different
+// hash than under the current identity.
+func TestGetBlock_VerifiesArchiveBlockUnderChainHeaderIdentity(t *testing.T) {
+	t.Parallel()
+
+	extended := testutil.ExtendConwayHeaderWithLeios(
+		t,
+		testutil.BuildDecodableConwayBlockBytes(t, 42, 7),
+	)
+	historical, err := models.DecodeConwayBlock(
+		extended,
+		lcommon.DijkstraHeaderHashFullCbor,
+	)
+	require.NoError(t, err)
+	current, err := models.DecodeConwayBlock(extended)
+	require.NoError(t, err)
+	require.NotEqual(t, historical.Hash(), current.Hash())
+
+	for _, tc := range []struct {
+		name     string
+		encoding func() lcommon.DijkstraHeaderHashEncoding
+		wantHash lcommon.Blake2b256
+		wantErr  bool
+	}{
+		{
+			name: "historical identity accepts the full-CBOR hash",
+			encoding: func() lcommon.DijkstraHeaderHashEncoding {
+				return lcommon.DijkstraHeaderHashFullCbor
+			},
+			wantHash: historical.Hash(),
+		},
+		{
+			name:     "default identity accepts the current hash",
+			wantHash: current.Hash(),
+		},
+		{
+			name: "historical identity rejects the current hash",
+			encoding: func() lcommon.DijkstraHeaderHashEncoding {
+				return lcommon.DijkstraHeaderHashFullCbor
+			},
+			wantHash: current.Hash(),
+			wantErr:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(t)
+			hash := tc.wantHash
+			baseURL, fakeArch, httpClient := startFakeArchive(
+				t,
+				map[string][]byte{hex.EncodeToString(hash[:]): extended},
+			)
+			prevHash := current.PrevHash()
+			fakeArch.height = current.BlockNumber()
+			fakeArch.prevHash = prevHash[:]
+			fakeArch.blockType = archive.BlockType_BLOCK_TYPE_CONWAY
+
+			store := newBarkBlobStoreForTest(t, db, baseURL, httpClient)
+			store.config.HeaderHashEncoding = tc.encoding
+			rTxn := store.NewTransaction(false)
+			t.Cleanup(func() { _ = rTxn.Rollback() })
+
+			_, _, err := store.GetBlock(rTxn, 42, hash[:])
+			if tc.wantErr {
+				require.ErrorIs(t, err, ErrArchiveBlockHashMismatch)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestGetBlock_AcceptsVerifiedArchiveBlock(t *testing.T) {

@@ -4762,7 +4762,10 @@ func (o *Ouroboros) decodeChainsyncHeader(
 		if err := requireLeiosHeaderExtension(dijkstraHeader); err != nil {
 			return nil, err
 		}
-		return dijkstraHeader, nil
+		return dijkstraHeaderWithHashEncoding(
+			dijkstraHeader,
+			o.dijkstraHeaderHashEncoding(),
+		), nil
 	}
 	header, err = gledger.NewBlockHeaderFromCbor(blockType, raw)
 	if err == nil && blockType == gledger.BlockTypeDijkstra &&

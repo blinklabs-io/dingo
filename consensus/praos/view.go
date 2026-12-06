@@ -184,6 +184,19 @@ func GetPraosTiebreakerView(
 	}, true
 }
 
+type dijkstraHeaderProvider interface {
+	DijkstraHeader() *dijkstra.DijkstraBlockHeader
+}
+
+func unwrapDijkstraHeader(header ledger.BlockHeader) ledger.BlockHeader {
+	if provider, ok := header.(dijkstraHeaderProvider); ok {
+		if underlying := provider.DijkstraHeader(); underlying != nil {
+			return underlying
+		}
+	}
+	return header
+}
+
 // byronBlockKind classifies a Byron header by its concrete Go type; Byron
 // headers carry no common Type() method to switch on instead.
 func byronBlockKind(header ledger.BlockHeader) ByronBlockKind {
@@ -198,6 +211,7 @@ func byronBlockKind(header ledger.BlockHeader) ByronBlockKind {
 }
 
 func headerIssueNo(header ledger.BlockHeader) (uint64, bool) {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *shelley.ShelleyBlockHeader:
 		return uint64(h.Body.OpCertSequenceNumber), true
@@ -237,6 +251,7 @@ func praosTiebreakerConfigForHeader(
 // have equal block numbers and equal density. The chain with the LOWER VRF
 // output (lexicographically) wins.
 func GetVRFOutput(header ledger.BlockHeader) []byte {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *shelley.ShelleyBlockHeader:
 		return h.Body.LeaderVrf.Output

@@ -46,12 +46,13 @@ func TestLeiosMinOfferLeadSlots(t *testing.T) {
 	require.Equal(t, DefaultLeiosMinOfferLead, missing.LeiosMinOfferLeadSlots())
 }
 
-func TestMusashiConfigCarriesLeiosMinOfferLead(t *testing.T) {
+func TestMusashiConfigUsesDefaultLeiosMinOfferLead(t *testing.T) {
 	t.Parallel()
 	cfg, err := NewCardanoNodeConfigFromEmbedFS(
 		EmbeddedConfigFS,
 		EmbeddedConfigPath("musashi"),
 	)
 	require.NoError(t, err)
-	require.Equal(t, uint64(1200), cfg.LeiosMinOfferLeadSlots())
+	require.Nil(t, cfg.LeiosMinOfferLead)
+	require.Equal(t, DefaultLeiosMinOfferLead, cfg.LeiosMinOfferLeadSlots())
 }

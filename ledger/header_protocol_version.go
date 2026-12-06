@@ -39,6 +39,31 @@ const (
 	shelleyGenesisTestnetNetworkId = "Testnet"
 )
 
+type dijkstraHeaderProvider interface {
+	DijkstraHeader() *dijkstra.DijkstraBlockHeader
+}
+
+func underlyingDijkstraHeader(
+	header lcommon.BlockHeader,
+) (*dijkstra.DijkstraBlockHeader, bool) {
+	switch h := header.(type) {
+	case *dijkstra.DijkstraBlockHeader:
+		return h, h != nil
+	case dijkstraHeaderProvider:
+		ret := h.DijkstraHeader()
+		return ret, ret != nil
+	default:
+		return nil, false
+	}
+}
+
+func unwrapDijkstraHeader(header lcommon.BlockHeader) lcommon.BlockHeader {
+	if h, ok := underlyingDijkstraHeader(header); ok {
+		return h
+	}
+	return header
+}
+
 // errUnknownNetwork is returned when the network identity cannot be
 // determined — Cardano node config or Shelley genesis is missing, or
 // the genesis carries an unrecognized networkId. The header-version
@@ -89,6 +114,7 @@ func (e *UnsupportedHeaderProtocolVersionError) Error() string {
 // different consensus mechanism (PBFT) and do not carry a Praos-style
 // ProtVer field.
 func HeaderProtocolMajor(header lcommon.BlockHeader) (uint, bool) {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *dijkstra.DijkstraBlockHeader:
 		// DijkstraBlockHeader embeds BabbageBlockHeader but is a
