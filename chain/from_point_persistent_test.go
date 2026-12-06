@@ -466,3 +466,33 @@ func TestChainHoldsPointSettledCancelledReadIsUnsettled(t *testing.T) {
 	require.False(t, held)
 	require.False(t, settled, "cancellation during the read proves nothing")
 }
+
+// A block append that overlaps the read cannot remove a held point, so the
+// answer stays settled. Only a withdrawal makes a held point's membership
+// unknown.
+func TestChainHoldsPointSettledSurvivesOverlappingAppend(t *testing.T) {
+	t.Parallel()
+	db, store := newLocalProbeDB(t, nil)
+	cm, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+	mustSetLedger(t, cm, 100)
+	c := cm.PrimaryChain()
+	n := len(testBlocks)
+	for _, block := range testBlocks[:n-1] {
+		require.NoError(t, c.AddBlock(t.Context(), block, nil))
+	}
+	held := blockPoint(testBlocks[n-3])
+	var appended atomic.Bool
+	hook := func() {
+		require.NoError(t, c.AddBlock(t.Context(), testBlocks[n-1], nil))
+		appended.Store(true)
+	}
+	store.indexKey = dbtypes.BlockBlobIndexKey(uint64(n - 2))
+	db.SetBlobStore(store)
+	store.afterIndexGet.Store(&hook)
+	isHeld, settled := c.HoldsPointSettled(t.Context(), held)
+	require.True(t, appended.Load(), "force the append/read interleaving")
+	require.True(t, isHeld)
+	require.True(t, settled,
+		"an append cannot remove a held point, so the read is settled")
+}

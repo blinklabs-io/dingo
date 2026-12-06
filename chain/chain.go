@@ -3507,10 +3507,13 @@ func (c *Chain) HoldsPointSettled(
 }
 
 // holdsPersistentPoint needs only the retained metadata and active index.
-// Read both from one blob snapshot without fetching CBOR or opening SQL. The
-// generation check rejects a result if rollback or another block mutation
-// raced these unlocked reads; no membership verdict survives the call, and
-// settled is false for it.
+// Read both from one blob snapshot without fetching CBOR or opening SQL. A
+// point found at its index stays held unless a withdrawal (rollback or the
+// restore of a failed add) raced these unlocked reads, so an append during the
+// read, which is routine while syncing, leaves the answer settled. A point not
+// found could have been appended since, so any block mutation unsettles that
+// answer. No membership verdict survives a raced read, and settled is false
+// for it.
 func (c *Chain) holdsPersistentPoint(
 	ctx context.Context,
 	point ocommon.Point,
@@ -3520,6 +3523,7 @@ func (c *Chain) holdsPersistentPoint(
 	}
 	c.mutex.RLock()
 	generation := c.mutationGeneration
+	withdrawals := c.withdrawalGeneration.Load()
 	c.mutex.RUnlock()
 	c.manager.mutex.RLock()
 	db := c.manager.db
@@ -3548,7 +3552,7 @@ func (c *Chain) holdsPersistentPoint(
 	}
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	if generation != c.mutationGeneration {
+	if withdrawals != c.withdrawalGeneration.Load() {
 		return false, false
 	}
 	return index >= initialBlockIndex && index <= c.tipBlockIndex, true
