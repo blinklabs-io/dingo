@@ -4737,13 +4737,14 @@ func (o *Ouroboros) instrumentChainsyncRollBackward(
 }
 
 // decodeChainsyncHeader decodes a chain-sync block header, choosing the decoder
-// by block type. On the Musashi prototype network, blocks tagged Conway (block
-// type 7) carry the Leios header extension (leios_certified/leios_announcement)
-// in place — a structurally extended Babbage header that gouroboros' strict
-// Conway header decoder rejects. Decode those via the Dijkstra header path,
-// which handles the trailing extension, so the strict Conway decoder that every
-// real Conway network relies on is left untouched. All other networks and block
-// types decode exactly as before.
+// by block type. On the Musashi prototype network, a block tagged Conway (block
+// type 7) is either a standard ten-field Conway header, which the relays send
+// for the early chain, or one with the Leios header extension
+// (leios_certified/leios_announcement) in place, which gouroboros' strict
+// Conway header decoder rejects. The strict decoder runs first and only a
+// twelve-field body falls back to the Dijkstra header path, which handles the
+// trailing extension. All other networks and block types decode exactly as
+// before.
 func (o *Ouroboros) decodeChainsyncHeader(
 	blockType uint,
 	raw []byte,
@@ -4755,9 +4756,19 @@ func (o *Ouroboros) decodeChainsyncHeader(
 	}()
 	if o.config.NetworkMagic == ouroboros.NetworkCardanoMusashi.NetworkMagic &&
 		blockType == gledger.BlockTypeConway {
-		dijkstraHeader, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(raw)
-		if err != nil {
+		header, err = gledger.NewBlockHeaderFromCbor(blockType, raw)
+		if err == nil {
+			return header, nil
+		}
+		// Only the earlier prototype layout, a Conway-tagged header with the
+		// two Leios fields, reaches the Dijkstra decoder; a ten-field Conway
+		// header is decoded above.
+		if !hasLeiosExtendedConwayHeaderBody(raw) {
 			return nil, err
+		}
+		dijkstraHeader, dErr := gdijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+		if dErr != nil {
+			return nil, fmt.Errorf("%w; Leios extension decode: %w", err, dErr)
 		}
 		if err := requireLeiosHeaderExtension(dijkstraHeader); err != nil {
 			return nil, err
