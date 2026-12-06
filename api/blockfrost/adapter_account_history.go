@@ -45,9 +45,10 @@ func (a *NodeAdapter) knownAccount(
 
 // accountByCredential loads the account of a stake credential. Blockfrost
 // serves an account for every stake address on chain, and one first appears
-// when an output pays an address carrying it, so a credential that was never
-// registered still names an account once it has. For such a credential the
-// account is nil. models.ErrAccountNotFound reports a credential seen nowhere.
+// when an output pays an address carrying it or a pool registration names it
+// as reward account or owner, so a credential that was never registered still
+// names an account once it has. For such a credential the account is nil.
+// models.ErrAccountNotFound reports a credential seen nowhere.
 func (a *NodeAdapter) accountByCredential(
 	ctx context.Context,
 	tag uint8,
@@ -68,7 +69,16 @@ func (a *NodeAdapter) accountByCredential(
 	if err != nil {
 		return nil, fmt.Errorf("find outputs of stake credential: %w", err)
 	}
-	if !seen {
+	if seen {
+		return nil, nil
+	}
+	named, err := a.db().HasPoolRegistrationByStakeCredential(
+		ctx, tag, key, txn,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("find pool registrations of stake credential: %w", err)
+	}
+	if !named {
 		return nil, models.ErrAccountNotFound
 	}
 	return nil, nil

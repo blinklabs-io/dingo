@@ -2258,6 +2258,15 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]lcommon.PoolRegistrationCertificate, error)
 
+	// HasPoolRegistrationByStakeCredential reports whether any retained pool
+	// registration names the stake credential as its reward account or, for
+	// a key credential, as an owner.
+	HasPoolRegistrationByStakeCredential(
+		uint8,
+		[]byte,
+		types.Txn,
+	) (bool, error)
+
 	// GetPool retrieves a pool by its key hash, optionally including inactive pools.
 	GetPool(
 		lcommon.PoolKeyHash,

@@ -164,3 +164,64 @@ func TestNodeAdapterUnregisteredAccountSpentOutputWithoutCbor(t *testing.T) {
 	assert.False(t, info.Registered)
 	assert.Equal(t, "0", info.ControlledAmount)
 }
+
+// A pool registration names its reward account and owners as stake
+// addresses, and Blockfrost serves an account for each of them even when it
+// was never registered and no output carries it.
+func TestNodeAdapterUnregisteredAccountNamedByPoolRegistration(t *testing.T) {
+	t.Parallel()
+
+	adapter, raw, _ := newDBBackedAdapter(t)
+	ctx := t.Context()
+	page := PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc}
+
+	rewardKey := bytes.Repeat([]byte{0x71}, lcommon.AddressHashSize)
+	ownerKey := bytes.Repeat([]byte{0x72}, lcommon.AddressHashSize)
+	result, err := raw.Exec(
+		`INSERT INTO pool (pool_key_hash) VALUES (?)`,
+		bytes.Repeat([]byte{0x70}, lcommon.AddressHashSize),
+	)
+	require.NoError(t, err)
+	poolID, err := result.LastInsertId()
+	require.NoError(t, err)
+	result, err = raw.Exec(
+		`INSERT INTO pool_registration (pool_id, pool_key_hash, reward_account, reward_account_credential_tag, added_slot, pledge, cost) VALUES (?, ?, ?, 0, 5, '1', '2')`,
+		poolID, bytes.Repeat([]byte{0x70}, lcommon.AddressHashSize), rewardKey,
+	)
+	require.NoError(t, err)
+	regID, err := result.LastInsertId()
+	require.NoError(t, err)
+	_, err = raw.Exec(
+		`INSERT INTO pool_registration_owner (key_hash, pool_registration_id, pool_id) VALUES (?, ?, ?)`,
+		ownerKey, regID, poolID,
+	)
+	require.NoError(t, err)
+
+	for _, key := range [][]byte{rewardKey, ownerKey} {
+		account := newRewardHistoryStakeAddress(t, key)
+		info, err := adapter.Account(ctx, account)
+		require.NoError(t, err)
+		assert.False(t, info.Registered)
+		assert.Equal(t, "0", info.ControlledAmount)
+
+		addrs, total, err := adapter.AccountAssociatedAddresses(
+			ctx, account, page,
+		)
+		require.NoError(t, err)
+		assert.Zero(t, total)
+		assert.Empty(t, addrs)
+	}
+
+	// Reward accounts carry their credential type; the script credential
+	// with the same hash is still unknown.
+	scriptAccount, err := stakeAddressFromCredential(
+		lcommon.Credential{
+			CredType:   lcommon.CredentialTypeScriptHash,
+			Credential: lcommon.CredentialHash(rewardKey),
+		},
+		lcommon.AddressNetworkTestnet,
+	)
+	require.NoError(t, err)
+	_, err = adapter.Account(ctx, scriptAccount)
+	require.ErrorIs(t, err, models.ErrAccountNotFound)
+}
