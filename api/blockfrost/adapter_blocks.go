@@ -110,6 +110,30 @@ func (a *NodeAdapter) neighborBlocks(
 	if err != nil {
 		return nil, 0, err
 	}
+	offset, ok := paginationOffset(params)
+	ret, total, err := a.neighborsOf(
+		ctx, origin, offset, ok, params.Count, forward,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	if params.Order == PaginationOrderDesc {
+		slices.Reverse(ret)
+	}
+	return ret, total, nil
+}
+
+// neighborsOf returns, in ascending chain order, up to count entries on one
+// side of origin after skipping the offset entries nearest to it. A false
+// inRange yields no entries. The total is that of neighborBlocks.
+func (a *NodeAdapter) neighborsOf(
+	ctx context.Context,
+	origin models.Block,
+	offset int,
+	inRange bool,
+	count int,
+	forward bool,
+) ([]models.Block, int, error) {
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Rollback() //nolint:errcheck
@@ -135,8 +159,7 @@ func (a *NodeAdapter) neighborBlocks(
 	}
 	// #nosec G115 -- clamped to MaxInt
 	total := int(min(available, uint64(math.MaxInt)))
-	offset, ok := paginationOffset(params)
-	if !ok {
+	if !inRange {
 		return []models.Block{}, total, nil
 	}
 	// Distinct entries have distinct IDs, so the ID span bounds how many
@@ -165,8 +188,8 @@ func (a *NodeAdapter) neighborBlocks(
 		}
 		cursor = start
 	}
-	ret := make([]models.Block, 0, params.Count)
-	for i := 0; i < params.Count; i++ {
+	ret := make([]models.Block, 0, count)
+	for range count {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
@@ -201,7 +224,7 @@ func (a *NodeAdapter) neighborBlocks(
 		}
 		ret = append(ret, block)
 	}
-	if forward == (params.Order == PaginationOrderDesc) {
+	if !forward {
 		slices.Reverse(ret)
 	}
 	return ret, total, nil
@@ -230,13 +253,23 @@ func (a *NodeAdapter) blockInfos(ctx context.Context, blocks []models.Block) ([]
 	return ret, nil
 }
 
-// BlockNext returns the blocks that follow the identified block.
+// BlockNext returns the blocks that follow the identified block. The genesis
+// pseudo-block is followed by the whole chain, from its first block.
 func (a *NodeAdapter) BlockNext(
 	ctx context.Context,
 	id string,
 	params PaginationParams,
 ) ([]BlockInfo, int, error) {
-	blocks, total, err := a.neighborBlocks(ctx, id, params, true)
+	var (
+		blocks []models.Block
+		total  int
+		err    error
+	)
+	if a.isGenesisHash(id) {
+		blocks, total, err = a.blocksAfterGenesis(ctx, params)
+	} else {
+		blocks, total, err = a.neighborBlocks(ctx, id, params, true)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -245,6 +278,47 @@ func (a *NodeAdapter) BlockNext(
 		return nil, 0, err
 	}
 	return infos, total, nil
+}
+
+// blocksAfterGenesis pages the blocks that follow the genesis pseudo-block:
+// the chain's first block, then the blocks that follow it.
+func (a *NodeAdapter) blocksAfterGenesis(
+	ctx context.Context,
+	params PaginationParams,
+) ([]models.Block, int, error) {
+	first, err := a.resolveBlock(ctx, "0")
+	if err != nil {
+		if errors.Is(err, ErrBlockNotFound) {
+			return []models.Block{}, 0, nil
+		}
+		return nil, 0, err
+	}
+	if !a.isChainFirstBlock(first) {
+		return []models.Block{}, 0, nil
+	}
+	offset, inRange := paginationOffset(params)
+	var page []models.Block
+	count := params.Count
+	if inRange && offset == 0 && count > 0 {
+		page = append(page, first)
+		count--
+	} else if offset > 0 {
+		offset--
+	}
+	rest, total, err := a.neighborsOf(
+		ctx, first, offset, inRange, count, true,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	page = append(page, rest...)
+	if total < math.MaxInt {
+		total++
+	}
+	if params.Order == PaginationOrderDesc {
+		slices.Reverse(page)
+	}
+	return page, total, nil
 }
 
 // BlockPrevious returns the blocks that precede the identified block. Past

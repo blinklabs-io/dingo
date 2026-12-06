@@ -143,3 +143,46 @@ func TestByronBlocksAsBlockfrostReportsThem(t *testing.T) {
 	require.Equal(t, preprodByronGenesisHash, got["previous_block"])
 	require.Equal(t, chain[1].Hash().String(), got["next_block"])
 }
+
+// The genesis pseudo-block precedes the chain's first block, so the blocks
+// after it start with that block.
+func TestBlockNextAfterGenesisPseudoBlock(t *testing.T) {
+	t.Parallel()
+	adapter, chain := seedByronChain(t)
+	ctx := t.Context()
+	ebb, main := chain[0].Hash().String(), chain[1].Hash().String()
+	hashes := func(infos []BlockInfo) []string {
+		ret := make([]string, 0, len(infos))
+		for _, info := range infos {
+			ret = append(ret, info.Hash)
+		}
+		return ret
+	}
+
+	infos, total, err := adapter.BlockNext(
+		ctx, preprodByronGenesisHash, PaginationParams{Count: 2, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{ebb, main}, hashes(infos))
+	require.Equal(t, 2, total)
+
+	infos, _, err = adapter.BlockNext(
+		ctx, preprodByronGenesisHash, PaginationParams{Count: 1, Page: 2},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{main}, hashes(infos))
+
+	infos, _, err = adapter.BlockNext(
+		ctx, preprodByronGenesisHash, PaginationParams{Count: 1, Page: 3},
+	)
+	require.NoError(t, err)
+	require.Empty(t, infos)
+
+	infos, _, err = adapter.BlockNext(
+		ctx,
+		preprodByronGenesisHash,
+		PaginationParams{Count: 2, Page: 1, Order: PaginationOrderDesc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{main, ebb}, hashes(infos))
+}
