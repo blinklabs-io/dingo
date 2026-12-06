@@ -4517,6 +4517,59 @@ func TestChainsyncServerFindIntersectEmitsNotFoundForUnknownPoint(
 	)
 }
 
+// TestChainsyncServerFindIntersectAnswersFirstListedPointOnChain verifies
+// FindIntersect answers with the first point of the client's list that is on
+// the chain, not the highest one, and that serving resumes after that point.
+// The reference node applies this rule to node-to-node and node-to-client
+// alike, so both modes are covered.
+func TestChainsyncServerFindIntersectAnswersFirstListedPointOnChain(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		mode          csmock.Mode
+		waitForLedger bool
+	}{
+		{"NtC", csmock.ModeNtC, true},
+		{"NtN", csmock.ModeNtN, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newChainsyncServerFixtureServing(
+				t,
+				tc.mode,
+				OuroborosConfig{},
+				tc.waitForLedger,
+			)
+			points := f.appendLinkedBlocks(t, 3)
+			unknown := ocommon.NewPoint(2, make([]byte, 32))
+
+			require.NoError(t, f.h.FindIntersect([]ocommon.Point{
+				unknown,
+				points[0],
+				points[2],
+			}))
+			msg := f.observe(t)
+			require.True(t, msg.IsIntersectFound(), "expected IntersectFound")
+			gotPoint, ok := msg.Point()
+			require.True(t, ok)
+			require.Equal(
+				t,
+				points[0],
+				gotPoint,
+				"the first listed point on the chain must win over a later, "+
+					"higher one",
+			)
+			if tc.mode == csmock.ModeNtC {
+				f.requireServesFromIntersect(t, points[0], 2, 3)
+			}
+		})
+	}
+}
+
 // TestChainsyncServerFindIntersectAcceptsPointListAtLimit verifies a point
 // list exactly at chainsyncMaxFindIntersectPoints is served normally. An empty
 // chain intersects any in-bounds request at origin, so IntersectFound at

@@ -1357,13 +1357,11 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		)
 		return retPoint, tip, ochainsync.ErrIntersectNotFound
 	}
-	// Deduplicate before charging the work budget or performing any lookup.
-	// GetIntersectPoint's running-best-match scan only skips a point once a
-	// higher-or-equal-slot match has already been found, so a peer resending
-	// the same point many times (or an equal-slot point with a different
-	// hash) would otherwise force one redundant database lookup per repeat.
-	// The intersection result is independent of point order (the highest
-	// matching slot always wins), so deduplicating here changes no outcome.
+	// Deduplicate before charging the work budget or performing any lookup:
+	// a peer resending the same unknown point many times would otherwise
+	// force one redundant database lookup per repeat. Deduplication keeps
+	// the first occurrence of each point in order, so the first point on
+	// the chain, which FindIntersect answers with, is unchanged.
 	points = normalizeIntersectPoints(points)
 	if !limiter.Allow(len(points)) {
 		o.config.Logger.Warn(
@@ -1377,17 +1375,17 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		)
 		return retPoint, tip, ochainsync.ErrIntersectNotFound
 	}
-	intersectPoint, err := o.ledgerState.GetIntersectPoint(ctx, points)
+	intersectPoint, err := o.ledgerState.GetFirstIntersectPoint(ctx, points)
 	if err != nil {
 		o.config.Logger.Error(
-			"chainsync server: GetIntersectPoint error",
+			"chainsync server: GetFirstIntersectPoint error",
 			"component", "ouroboros",
 			"error", err,
 		)
 		return retPoint, tip, fmt.Errorf("get intersect point: %w", err)
 	}
 	o.config.Logger.Debug(
-		"chainsync server: GetIntersectPoint done",
+		"chainsync server: GetFirstIntersectPoint done",
 		"component", "ouroboros",
 		"found", intersectPoint != nil,
 	)
