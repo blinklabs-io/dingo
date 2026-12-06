@@ -61,28 +61,38 @@ func (t StorageTier) String() string {
 type StorageFeature string
 
 const (
-	StorageFeatureBark             StorageFeature = "bark"
-	StorageFeatureBlockfrost       StorageFeature = "blockfrost"
-	StorageFeatureCIP26            StorageFeature = "cip26"
-	StorageFeatureKupo             StorageFeature = "kupo"
-	StorageFeatureMCP              StorageFeature = "mcp"
-	StorageFeatureMesh             StorageFeature = "mesh"
-	StorageFeatureMidnight         StorageFeature = "midnight"
-	StorageFeatureOffchainMetadata StorageFeature = "offchain-metadata"
-	StorageFeatureOgmios           StorageFeature = "ogmios"
-	StorageFeatureUtxorpc          StorageFeature = "utxorpc"
+	StorageFeatureBark              StorageFeature = "bark"
+	StorageFeatureBlockfrost        StorageFeature = "blockfrost"
+	StorageFeatureCIP26             StorageFeature = "cip26"
+	StorageFeatureDatumIndex        StorageFeature = "datum_index"
+	StorageFeatureKupo              StorageFeature = "kupo"
+	StorageFeatureMCP               StorageFeature = "mcp"
+	StorageFeatureMesh              StorageFeature = "mesh"
+	StorageFeatureMidnight          StorageFeature = "midnight"
+	StorageFeatureOffchainMetadata  StorageFeature = "offchain-metadata"
+	StorageFeatureOgmios            StorageFeature = "ogmios"
+	StorageFeatureTxHistoryBackfill StorageFeature = "tx_history_backfill"
+	StorageFeatureUtxorpc           StorageFeature = "utxorpc"
 )
 
 // StorageRequirements declares a consumer's minimum tier and named features.
 // A zero Tier means the provider is not a storage consumer.
 type StorageRequirements struct {
-	Tier     StorageTier
-	Features []StorageFeature
+	Tier             StorageTier
+	Features         []StorageFeature
+	OptionalFeatures []OptionalStorageFeature
+}
+
+// OptionalStorageFeature enables Feature when the provider selection's
+// boolean configuration field ConfigKey is true. Missing fields are false.
+type OptionalStorageFeature struct {
+	Feature   StorageFeature
+	ConfigKey string
 }
 
 func (r StorageRequirements) validate() error {
 	if r.Tier == StorageTierNone {
-		if len(r.Features) != 0 {
+		if len(r.Features) != 0 || len(r.OptionalFeatures) != 0 {
 			return errors.New("storage features require a storage tier")
 		}
 		return nil
@@ -90,7 +100,7 @@ func (r StorageRequirements) validate() error {
 	if !r.Tier.Valid() {
 		return fmt.Errorf("unknown storage tier %d", r.Tier)
 	}
-	if len(r.Features) == 0 {
+	if len(r.Features) == 0 && len(r.OptionalFeatures) == 0 {
 		return fmt.Errorf(
 			"storage tier %q requires at least one feature",
 			r.Tier,
@@ -106,10 +116,73 @@ func (r StorageRequirements) validate() error {
 		}
 		seen[feature] = struct{}{}
 	}
+	keys := make(map[string]struct{}, len(r.OptionalFeatures))
+	for _, optional := range r.OptionalFeatures {
+		if optional.Feature == "" {
+			return errors.New("optional storage feature is empty")
+		}
+		if optional.ConfigKey == "" {
+			return fmt.Errorf(
+				"optional storage feature %q has an empty config key",
+				optional.Feature,
+			)
+		}
+		if _, ok := seen[optional.Feature]; ok {
+			return fmt.Errorf(
+				"storage feature %q is duplicated", optional.Feature,
+			)
+		}
+		seen[optional.Feature] = struct{}{}
+		if _, ok := keys[optional.ConfigKey]; ok {
+			return fmt.Errorf(
+				"optional storage config key %q is duplicated",
+				optional.ConfigKey,
+			)
+		}
+		keys[optional.ConfigKey] = struct{}{}
+	}
 	return nil
 }
 
 func (r StorageRequirements) clone() StorageRequirements {
 	r.Features = slices.Clone(r.Features)
+	r.OptionalFeatures = slices.Clone(r.OptionalFeatures)
 	return r
+}
+
+// Resolve enables optional features from one provider selection.
+func (r StorageRequirements) Resolve(
+	config map[string]any,
+) (StorageRequirements, error) {
+	resolved := StorageRequirements{
+		Tier:     r.Tier,
+		Features: slices.Clone(r.Features),
+	}
+	for _, optional := range r.OptionalFeatures {
+		value, ok := config[optional.ConfigKey]
+		if !ok || value == nil {
+			continue
+		}
+		enabled, ok := value.(bool)
+		if !ok {
+			return StorageRequirements{}, fmt.Errorf(
+				"optional storage feature %q config %q must be a boolean",
+				optional.Feature,
+				optional.ConfigKey,
+			)
+		}
+		if enabled {
+			resolved.Features = append(resolved.Features, optional.Feature)
+		}
+	}
+	return resolved, nil
+}
+
+// AllFeatures returns required and optional feature names.
+func (r StorageRequirements) AllFeatures() []StorageFeature {
+	features := slices.Clone(r.Features)
+	for _, optional := range r.OptionalFeatures {
+		features = append(features, optional.Feature)
+	}
+	return features
 }

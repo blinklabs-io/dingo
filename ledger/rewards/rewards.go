@@ -170,6 +170,10 @@ type Snapshot struct {
 	// cannot say how much, if any, was excluded, so only the legacy
 	// non-exceeding bound applies.
 	ExcludedActiveStake *uint64
+	// TotalBlocks is the performance epoch's block count for a snapshot that
+	// carries no pools, such as the empty snapshot a Byron-derived round runs
+	// on. Pools' own counts take precedence when there are any.
+	TotalBlocks uint64
 }
 
 type Pool struct {
@@ -315,6 +319,9 @@ func Calculate(
 	totalBlocks, err := totalBlocks(snapshot.Pools)
 	if err != nil {
 		return nil, err
+	}
+	if len(snapshot.Pools) == 0 {
+		totalBlocks = snapshot.TotalBlocks
 	}
 	expectedBlocks := expectedBlocks(params)
 	if expectedBlocks.Sign() == 0 &&

@@ -145,9 +145,9 @@ func (e *Engine) applyStakeRewardUpdate(ctx context.Context,
 	// Byron has no Shelley-era reward parameters. During the Byron prefix,
 	// the delayed reward round reaches a boundary before its performance epoch
 	// can have pparams, and there are no stake rewards to apply, so continue
-	// the rollover. The boundary after the first Shelley epoch also has a
-	// Byron performance epoch but still moves the pots; see
-	// applyFirstShelleyStakeRewardRound.
+	// the rollover. The two rounds after the first Shelley epoch still read
+	// a Byron performance or snapshot epoch but move the pots; see
+	// byronBasisStakeRewardApplication.
 	//
 	// Resolved through StakeRewardEpochsForApplication, the same helper the
 	// guarded path uses (CalculateStakeRewardApplication,
@@ -182,16 +182,14 @@ func (e *Engine) applyStakeRewardUpdate(ctx context.Context,
 			ctx, txn, newEpoch, boundarySlot,
 		)
 	}
-	byronPerformance, err := e.rewardPerformanceEpochIsByron(txn, newEpoch)
+	app, ok, err := e.byronBasisStakeRewardApplication(txn, newEpoch)
 	if err != nil {
 		return err
 	}
-	if byronPerformance {
-		return e.applyFirstShelleyStakeRewardRound(
-			ctx, txn, newEpoch, boundarySlot,
-		)
+	if ok {
+		return e.ApplyStakeRewardApplication(ctx, txn, app, boundarySlot)
 	}
-	app, ok, err := e.BoundaryStakeRewardApplication(ctx,
+	app, ok, err = e.BoundaryStakeRewardApplication(ctx,
 		txn, newEpoch, boundarySlot,
 	)
 	if err != nil {
@@ -211,45 +209,64 @@ func (e *Engine) applyStakeRewardUpdate(ctx context.Context,
 	return e.ApplyStakeRewardApplication(ctx, txn, app, boundarySlot)
 }
 
-// rewardPerformanceEpochIsByron reports whether the round applied at the
-// boundary into newEpoch has a Byron performance epoch, which has no pparams
-// or stake snapshot. Only the round of the first Shelley epoch does.
-func (e *Engine) rewardPerformanceEpochIsByron(
+// rewardEpochIsByron reports whether epoch is a Byron epoch.
+func (e *Engine) rewardEpochIsByron(
 	txn ledgerdb.Txn,
-	newEpoch uint64,
+	epoch uint64,
 ) (bool, error) {
-	rewardEpochs, ok := StakeRewardEpochsForApplication(newEpoch)
-	if !ok {
-		return false, nil
-	}
-	performanceEpoch, err := e.ledgerDB().GetEpoch(
-		rewardEpochs.Performance,
-		txn,
-	)
+	row, err := e.ledgerDB().GetEpoch(epoch, txn)
 	if err != nil {
-		return false, fmt.Errorf(
-			"get reward performance epoch %d: %w",
-			rewardEpochs.Performance,
-			err,
-		)
+		return false, fmt.Errorf("get reward epoch %d: %w", epoch, err)
 	}
-	return performanceEpoch != nil &&
-		performanceEpoch.EraId == eras.ByronEraDesc.Id, nil
+	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
 }
 
-// applyFirstShelleyStakeRewardRound applies the update built during the first
-// Shelley epoch of a network that starts in Byron at the boundary into
-// newEpoch.
-func (e *Engine) applyFirstShelleyStakeRewardRound(ctx context.Context,
+// byronBasisRound reports whether the round applied at the boundary into
+// newEpoch has part of its basis in Byron, which has no pparams or stake
+// snapshot, and which Byron-derived round it is. It reads only epoch rows, so
+// the in-epoch precompute can ask it before the round's inputs exist.
+func (e *Engine) byronBasisRound(
 	txn ledgerdb.Txn,
 	newEpoch uint64,
-	boundarySlot uint64,
-) error {
-	app, err := e.firstShelleyStakeRewardApplication(txn, newEpoch)
-	if err != nil {
-		return err
+) (byronPerformance bool, byronSnapshot bool, epochs StakeRewardEpochs, err error) {
+	epochs, ok := StakeRewardEpochsForApplication(newEpoch)
+	if !ok {
+		return false, false, epochs, nil
 	}
-	return e.ApplyStakeRewardApplication(ctx, txn, app, boundarySlot)
+	byronPerformance, err = e.rewardEpochIsByron(txn, epochs.Performance)
+	if err != nil || byronPerformance {
+		return byronPerformance, false, epochs, err
+	}
+	byronSnapshot, err = e.rewardEpochIsByron(txn, epochs.Snapshot)
+	return false, byronSnapshot, epochs, err
+}
+
+// byronBasisStakeRewardApplication builds the round applied at the boundary
+// into newEpoch when part of its basis lies in Byron. On a network that starts
+// in Byron that is true of the first two Shelley rounds: the first has a Byron
+// performance epoch, and the second a Byron snapshot epoch. It reports false
+// for every other round.
+func (e *Engine) byronBasisStakeRewardApplication(
+	txn ledgerdb.Txn,
+	newEpoch uint64,
+) (*StakeRewardApplication, bool, error) {
+	byronPerformance, byronSnapshot, epochs, err := e.byronBasisRound(
+		txn, newEpoch,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	switch {
+	case byronPerformance:
+		app, err := e.firstShelleyStakeRewardApplication(txn, newEpoch)
+		return app, err == nil, err
+	case byronSnapshot:
+		app, err := e.byronSnapshotStakeRewardApplication(
+			txn, newEpoch, epochs,
+		)
+		return app, err == nil, err
+	}
+	return nil, false, nil
 }
 
 // firstShelleyStakeRewardApplication builds the round of the boundary into
@@ -264,30 +281,84 @@ func (e *Engine) firstShelleyStakeRewardApplication(
 	newEpoch uint64,
 ) (*StakeRewardApplication, error) {
 	firstShelley := newEpoch - 1
-	pots, err := e.ledgerDB().GetRewardAdaPots(
-		firstShelley, txn,
-	)
+	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, StakeRewardEpochs{
+		Snapshot:    firstShelley,
+		Performance: firstShelley,
+		Pots:        firstShelley,
+		Bootstrap:   true,
+	}, false)
+}
+
+// byronSnapshotStakeRewardApplication builds the round of the boundary into
+// newEpoch when its snapshot epoch is the last Byron epoch, which captures no
+// stake snapshot. cardano-ledger opens Shelley with empty snapshots
+// (translateToShelleyLedgerState), and that empty snapshot is still the Go
+// snapshot when this round is calculated, so it distributes nothing to pools.
+// Its performance and pots epochs are Shelley ones and are read as usual.
+func (e *Engine) byronSnapshotStakeRewardApplication(
+	txn ledgerdb.Txn,
+	newEpoch uint64,
+	epochs StakeRewardEpochs,
+) (*StakeRewardApplication, error) {
+	epochs.Bootstrap = true
+	return e.emptySnapshotStakeRewardApplication(txn, newEpoch, epochs, true)
+}
+
+// emptySnapshotStakeRewardApplication calculates a round with an empty stake
+// snapshot: the pots move by the reserves expansion, and nothing is
+// distributed. Parameters come from the round's performance epoch. With
+// countBlocks the performance epoch's blocks set the efficiency, as
+// cardano-ledger derives eta from blocks-made: under d < 0.8 they decide how
+// much of the reserves expands. Without it the performance epoch is Byron and
+// has none.
+func (e *Engine) emptySnapshotStakeRewardApplication(
+	txn ledgerdb.Txn,
+	newEpoch uint64,
+	epochs StakeRewardEpochs,
+	countBlocks bool,
+) (*StakeRewardApplication, error) {
+	pots, err := e.ledgerDB().GetRewardAdaPots(epochs.Pots, txn)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"get reward ADA pots for epoch %d: %w", firstShelley, err,
+			"get reward ADA pots for epoch %d: %w", epochs.Pots, err,
 		)
 	}
 	if pots == nil {
 		if err := e.RequiredStakeRewardBasisUnavailable(
-			true, newEpoch, "missing ADA pots", "pots_epoch", firstShelley,
+			true, newEpoch, "missing ADA pots", "pots_epoch", epochs.Pots,
 		); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf(
-			"first Shelley reward round for epoch %d: missing ADA pots",
-			newEpoch,
+			"reward round for epoch %d: missing ADA pots", newEpoch,
 		)
 	}
 	pparams, params, err := e.RewardParameters(
-		txn, firstShelley, firstShelley, pots,
+		txn, epochs.Performance, epochs.Pots, pots,
 	)
 	if err != nil {
 		return nil, err
+	}
+	var snapshot rewards.Snapshot
+	if countBlocks {
+		_, total, known, err := e.host.RewardBlockCounts(
+			txn, epochs.Performance, nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
+			if err := e.RequiredStakeRewardBasisUnavailable(
+				true, newEpoch, "no block counts for the performance epoch",
+				"performance_epoch", epochs.Performance,
+			); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf(
+				"reward round for epoch %d: no block counts", newEpoch,
+			)
+		}
+		snapshot.TotalBlocks = total
 	}
 	result, err := rewards.Calculate(
 		rewards.Pots{
@@ -295,23 +366,17 @@ func (e *Engine) firstShelleyStakeRewardApplication(
 			Treasury: uint64(pots.Treasury),
 			Fees:     uint64(pots.Fees),
 		},
-		rewards.Snapshot{},
+		snapshot,
 		params,
 	)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"calculate first Shelley stake rewards for epoch %d: %w",
-			newEpoch, err,
+			"calculate stake rewards for epoch %d: %w", newEpoch, err,
 		)
 	}
 	SuppressBootstrapStakeRewards(result)
 	return &StakeRewardApplication{
-		Epochs: StakeRewardEpochs{
-			Snapshot:    firstShelley,
-			Performance: firstShelley,
-			Pots:        firstShelley,
-			Bootstrap:   true,
-		},
+		Epochs:           epochs,
 		Pparams:          pparams,
 		Params:           params,
 		Pots:             pots,
@@ -3044,8 +3109,8 @@ func StakeRewardEpochsForApplication(
 	// though empty counts yield no expansion when d < 0.8. Preview's d=1
 	// requires expansion at both boundaries. On a network that starts in
 	// Byron, applyStakeRewardUpdate skips every round whose ended epoch is
-	// Byron and applies the round after the first Shelley epoch through
-	// applyFirstShelleyStakeRewardRound.
+	// Byron and applies the two rounds whose basis still reaches into Byron
+	// through byronBasisStakeRewardApplication.
 	if newEpoch == 1 || newEpoch == 2 {
 		return StakeRewardEpochs{
 			Snapshot:    0,

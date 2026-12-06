@@ -357,7 +357,8 @@ func (s *Store) pruneCommitteeHotAuthorizations(
 func (s *Store) pruneCommitteeHotAuthorizationsMaintenance(
 	ctx context.Context,
 ) error {
-	if s.storageMode == types.StorageModeAPI {
+	// An IndexerDB profile schema has no committee tables.
+	if s.storageMode == types.StorageModeAPI || s.indexerProfile != "" {
 		return nil
 	}
 	tipTxn := s.ReadTransaction(ctx)

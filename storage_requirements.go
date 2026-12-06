@@ -120,7 +120,7 @@ func (n *Node) storagePlan() ([]plugin.StorageFeature, error) {
 
 	allFeatures := make(map[plugin.StorageFeature]struct{})
 	for _, descriptor := range n.pluginHost.Providers() {
-		for _, feature := range descriptor.Storage.Features {
+		for _, feature := range descriptor.Storage.AllFeatures() {
 			allFeatures[feature] = struct{}{}
 		}
 	}
@@ -200,9 +200,16 @@ func (n *Node) enabledStorageConsumers() ([]storageConsumer, error) {
 		enabled := apiProviderEnabledFor(
 			n.apiStorageMode(), capability, selection, descriptor, port,
 		)
+		requirements, err := descriptor.Storage.Resolve(selection.Config)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"resolve storage requirements for %s/%s: %w",
+				capability.Name(), selection.Provider, err,
+			)
+		}
 		consumers = append(consumers, storageConsumer{
 			name:         capability.Name() + "/" + selection.Provider,
-			requirements: descriptor.Storage, enabled: enabled,
+			requirements: requirements, enabled: enabled,
 		})
 	}
 
@@ -218,9 +225,16 @@ func (n *Node) enabledStorageConsumers() ([]storageConsumer, error) {
 			if !ok || descriptor.Storage.Tier == plugin.StorageTierNone {
 				continue
 			}
+			requirements, err := descriptor.Storage.Resolve(selection.Config)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"resolve storage requirements for %s/%s: %w",
+					name, selection.Provider, err,
+				)
+			}
 			consumers = append(consumers, storageConsumer{
 				name:         name + "/" + selection.Provider,
-				requirements: descriptor.Storage, enabled: true,
+				requirements: requirements, enabled: true,
 			})
 		}
 	}
