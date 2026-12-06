@@ -945,6 +945,13 @@ var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
 // let revalidation drop their descendants while the ledger lags the chain.
 var _ mempool.AppliedTipProvider = (*ledger.LedgerState)(nil)
 
+// A chain-update revalidation that overlaps the ledger applying the block is
+// retried when the ledger settles, through the same validator by interface
+// assertion; losing the method would hold its verdicts (an expired validity
+// interval among them) back for the failure cooldown and every chain update
+// in it.
+var _ mempool.TxValidationSettledProvider = (*ledger.LedgerState)(nil)
+
 // newChainManager loads a chain manager from the node's database and gives it
 // the network genesis hash. Every manager the node runs on needs that hash:
 // without it a chain rolled back to origin checks only the block number of its
@@ -1306,6 +1313,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			BlockDownloadAllowedHosts:          n.config.barkBlockDownloadHosts,
 			BlockDownloadAllowPrivateAddresses: n.config.barkBlockDownloadAllowPrivateAddresses,
 			MaxBlockSize:                       state.MaxBlockSize,
+			HeaderHashEncoding:                 state.DijkstraHeaderHashEncoding,
 			HTTPClient: &http.Client{
 				Timeout: 30 * time.Second,
 			},
