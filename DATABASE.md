@@ -5210,8 +5210,12 @@ the boundary deletes them with the rest of the round, and the cursor then
 fails its output check and restarts. The boundary completes what is left of the
 round, re-reads the eligibility of the credentials whose registration changed,
 and registers the round as a credited round; it writes no account row. A round
-the per-pool precompute does not take (the first Shelley round, a replayed
-round, a round before Allegra) is computed at the boundary.
+the per-pool precompute does not take (the two rounds whose basis reaches into
+Byron, a replayed round, a round before Allegra) is computed at the boundary.
+On a network that starts in Byron, the first Shelley round has a Byron
+performance epoch and the next one a Byron snapshot epoch, for which no stake
+snapshot is ever captured; both run on an empty snapshot, as cardano-ledger
+opens Shelley with empty snapshots, so they move the pots and pay no pool.
 
 The credits stay unfolded, as in the ledger: every reader of an account's
 reward adds the credits of the credited rounds that are not folded. Before a
