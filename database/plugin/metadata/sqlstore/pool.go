@@ -4076,8 +4076,11 @@ func ledgerPoolRelay(
 		ret.Port = &port
 	}
 	// A name relay always carries its hostname, which the ledger allows to
-	// be empty; a row without the relay type infers a name relay from a
-	// non-empty hostname.
+	// be empty. A row written before the relay-type migration has no type
+	// and infers a name relay from a non-empty hostname: SingleHostName with
+	// a port, else MultiHostName, which never carries one (multi_host_name
+	// = (2, dns_name)). A SingleHostName with a null port (port / nil) wrote
+	// the same untyped row, so PortPresenceKnown reports that row as unknown.
 	nameRelay := relay.Type != nil &&
 		(*relay.Type == lcommon.PoolRelayTypeSingleHostName ||
 			*relay.Type == lcommon.PoolRelayTypeMultiHostName)
