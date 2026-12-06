@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -72,7 +73,9 @@ type headerArityCase struct {
 }
 
 // tenFields reports whether the case is the ten-field Praos header body,
-// which is valid everywhere except Musashi and a Leios announcement.
+// which is valid everywhere except a Musashi Dijkstra-tagged header and a
+// Leios announcement. A Conway-tagged ten-field header is a standard Conway
+// header on every network.
 func (c headerArityCase) tenFields() bool {
 	return c.keep == 10 && len(c.extra) == 0
 }
@@ -168,7 +171,9 @@ func TestDecodeChainsyncHeaderEnforcesDijkstraBodyArity(t *testing.T) {
 					raw := headerBodyVariant(t, valid, tc.keep, tc.extra...)
 					header, err := o.decodeChainsyncHeader(blockType, raw)
 					wantValid := tc.valid ||
-						(tc.tenFields() && network.magic != musashiNetworkMagic)
+						(tc.tenFields() &&
+							(network.magic != musashiNetworkMagic ||
+								blockType == gledger.BlockTypeConway))
 					if !wantValid {
 						require.Error(t, err)
 						require.Nil(t, header)
@@ -248,4 +253,26 @@ func TestLeiosAnnouncementAndBlockfetchHeadersEnforceDijkstraBodyArity(
 			require.Nil(t, fetched)
 		})
 	}
+}
+
+// The Musashi relays send the early chain as Conway-tagged headers with the
+// ten standard body fields. They must decode as Conway headers, and keep
+// their wire bytes.
+func TestDecodeChainsyncHeaderAcceptsMusashiTenFieldConwayHeader(t *testing.T) {
+	t.Parallel()
+	block, err := gledger.NewBlockFromCbor(
+		gledger.BlockTypeConway,
+		testutil.BuildDecodableConwayBlockBytes(t, 42, 7),
+	)
+	require.NoError(t, err)
+	raw := block.Header().Cbor()
+	o := newOuroboros(OuroborosConfig{
+		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		NetworkMagic: musashiNetworkMagic,
+	})
+	header, err := o.decodeChainsyncHeader(gledger.BlockTypeConway, raw)
+	require.NoError(t, err)
+	require.Equal(t, raw, header.Cbor())
+	require.Equal(t, block.Hash().String(), header.Hash().String())
+	require.Equal(t, uint64(42), header.SlotNumber())
 }
