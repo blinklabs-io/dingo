@@ -982,6 +982,11 @@ func (lv *LedgerView) PoolCurrentState(
 				"decode stored pool registration: %w", err,
 			)
 		}
+		if err := lv.restoreRegistrationFields(currentReg, &regs[0]); err != nil {
+			return nil, nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
 	}
 	return currentReg, status.RetirementEpoch, nil
 }
@@ -1024,8 +1029,7 @@ func (lv *LedgerView) PoolPendingParameters(
 			"get epoch-effective pool registration: %w", err,
 		)
 	}
-	if len(effective) == 0 ||
-		effective[0].AddedSlot >= latest.AddedSlot {
+	if len(effective) == 0 || latest.AddedSlot < effective[0].AddedSlot {
 		return nil, nil
 	}
 	cert, err := poolRegistrationCertificate(
@@ -1036,7 +1040,70 @@ func (lv *LedgerView) PoolPendingParameters(
 			"decode stored pending pool registration: %w", err,
 		)
 	}
+	if err := lv.restoreRegistrationFields(cert, latest); err != nil {
+		return nil, lv.storageFault(
+			"restore stored pending pool registration: %w", err,
+		)
+	}
+	if latest.AddedSlot == effective[0].AddedSlot {
+		// Registrations in one slot cannot be ordered by slot, and the epoch
+		// query's row carries no certificate order. The latest row is pending
+		// only when it is not the row in force.
+		inForce, err := poolRegistrationCertificate(
+			&models.Pool{PoolKeyHash: pkh.Bytes()}, &effective[0],
+		)
+		if err != nil {
+			return nil, lv.storageFault(
+				"decode stored pool registration: %w", err,
+			)
+		}
+		if err := lv.restoreRegistrationFields(inForce, &effective[0]); err != nil {
+			return nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
+		pendingCbor, pendingErr := cbor.Encode(cert)
+		inForceCbor, inForceErr := cbor.Encode(inForce)
+		if pendingErr != nil || inForceErr != nil {
+			return nil, lv.storageFault(
+				"encode pool registration: %w",
+				errors.Join(pendingErr, inForceErr),
+			)
+		}
+		if bytes.Equal(pendingCbor, inForceCbor) {
+			return nil, nil
+		}
+	}
 	return cert, nil
+}
+
+// restoreRegistrationFields sets what poolRegistrationCertificate leaves out
+// of a stored registration: the reward account's credential type, with this
+// network's id because the row keeps none, and the Leios key.
+func (lv *LedgerView) restoreRegistrationFields(
+	cert *lcommon.PoolRegistrationCertificate,
+	reg *models.PoolRegistration,
+) error {
+	var networkID uint
+	if lv.ls.config.CardanoNodeConfig != nil {
+		networkID = lv.NetworkId()
+	}
+	if err := cert.SetRewardAccountCredential(
+		lcommon.Credential{
+			CredType:   uint(reg.RewardAccountCredentialTag),
+			Credential: lcommon.CredentialHash(cert.RewardAccount),
+		},
+		networkID,
+	); err != nil {
+		return err
+	}
+	if len(reg.LeiosKeyPublic) > 0 {
+		cert.LeiosKey = &lcommon.LeiosKey{
+			PublicKey:       slices.Clone(reg.LeiosKeyPublic),
+			PossessionProof: slices.Clone(reg.LeiosKeyPossessionProof),
+		}
+	}
+	return nil
 }
 
 // latestPoolRegistration selects the pool's most recent registration row,

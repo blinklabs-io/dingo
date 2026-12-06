@@ -238,3 +238,128 @@ func TestLedgerViewPoolPendingParametersWithStagedChanges(t *testing.T) {
 	})
 	require.NoError(t, dbtest.CloseDatabase(db))
 }
+
+// TestLedgerViewPoolPendingParametersSameSlotRegistrations checks a pool
+// first registered twice in one block, where the epoch query returns the
+// earlier row and the later one is the pending parameters.
+func TestLedgerViewPoolPendingParametersSameSlotRegistrations(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	ls := &LedgerState{
+		db: db,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	}
+	fxAttachLedgerDB(t, ls)
+	poolKeyHash := lcommon.PoolKeyHash(
+		lcommon.NewBlake2b224(bytes.Repeat([]byte{0xe6}, 28)),
+	)
+	point := ocommon.Point{
+		Slot: 50, Hash: bytes.Repeat([]byte{0x32}, lcommon.Blake2b256Size),
+	}
+	fxBlock(t, ls, point, func(_ ledgerdb.LedgerDB, txn ledgerdb.Txn) error {
+		for i, cost := range []uint64{340_000_000, 360_000_000} {
+			tx := ownerWitnessTestTx(
+				t, byte(0x31+i),
+				ownerWitnessTestRegistration(poolKeyHash, cost),
+			)
+			require.NoError(t, ls.stageAccountTransaction(
+				txn, tx, point.Slot, uint32(i), point.Hash,
+				database.BatchedTxIngestOpts{},
+				map[int]uint64{0: 500_000_000},
+			))
+		}
+		lv := &LedgerView{ls: ls, txn: txn, epochStartSlot: 30}
+		pending, err := lv.PoolPendingParameters(poolKeyHash)
+		require.NoError(t, err)
+		require.NotNil(t, pending, "the later same-slot registration is pending")
+		assert.Equal(t, uint64(360_000_000), pending.Cost)
+		assert.False(t, lcommon.PoolOwnersWitnessRequired(
+			lv, 60,
+			ownerWitnessTestWithBlsKey(
+				ownerWitnessTestRegistration(poolKeyHash, 360_000_000),
+			),
+		))
+		return nil
+	})
+	require.NoError(t, dbtest.CloseDatabase(db))
+}
+
+// TestLedgerViewPoolPendingParametersKeepStoredFields checks that the pending
+// parameters keep the reward account's script credential type and the Leios
+// key of the stored registration.
+func TestLedgerViewPoolPendingParametersKeepStoredFields(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	ls := &LedgerState{
+		db: db,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	}
+	fxAttachLedgerDB(t, ls)
+	lv := &LedgerView{ls: ls, epochStartSlot: 30}
+	poolKeyHash := lcommon.PoolKeyHash(
+		lcommon.NewBlake2b224(bytes.Repeat([]byte{0xe7}, 28)),
+	)
+	scriptReward := func(cost uint64) *lcommon.PoolRegistrationCertificate {
+		cert := ownerWitnessTestRegistration(poolKeyHash, cost)
+		require.NoError(t, cert.SetRewardAccountCredential(
+			lcommon.Credential{
+				CredType:   lcommon.CredentialTypeScriptHash,
+				Credential: lcommon.CredentialHash(cert.RewardAccount),
+			},
+			0,
+		))
+		return cert
+	}
+	apply := func(slot uint64, seed byte, cert *lcommon.PoolRegistrationCertificate) {
+		t.Helper()
+		fxApplyTx(
+			t, db, ownerWitnessTestTx(t, seed, cert),
+			ocommon.Point{
+				Slot: slot,
+				Hash: bytes.Repeat([]byte{seed}, lcommon.Blake2b256Size),
+			},
+			0, map[int]uint64{0: 500_000_000},
+		)
+	}
+	// The stored credential type comes from the certificate's wire form.
+	onWire := func(cert *lcommon.PoolRegistrationCertificate) *lcommon.PoolRegistrationCertificate {
+		t.Helper()
+		data, err := cbor.Encode(cert)
+		require.NoError(t, err)
+		var decoded lcommon.PoolRegistrationCertificate
+		_, err = cbor.Decode(data, &decoded)
+		require.NoError(t, err)
+		return &decoded
+	}
+	withKey := func(cert *lcommon.PoolRegistrationCertificate) *lcommon.PoolRegistrationCertificate {
+		cert.LeiosKey = &lcommon.LeiosKey{
+			PublicKey:       bytes.Repeat([]byte{0x77}, 96),
+			PossessionProof: bytes.Repeat([]byte{0x78}, 48),
+		}
+		return cert
+	}
+	apply(10, 0x41, onWire(scriptReward(340_000_000)))
+	apply(50, 0x42, onWire(withKey(scriptReward(360_000_000))))
+
+	pending, err := lv.PoolPendingParameters(poolKeyHash)
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	assert.Equal(t,
+		uint(lcommon.CredentialTypeScriptHash),
+		pending.RewardAccountCredential().CredType,
+	)
+	require.NotNil(t, pending.LeiosKey)
+	assert.Equal(t, bytes.Repeat([]byte{0x77}, 96), pending.LeiosKey.PublicKey)
+	assert.False(t, lcommon.PoolOwnersWitnessRequired(
+		lv, 60, onWire(withKey(scriptReward(360_000_000))),
+	), "a BLS-only change of a script reward account needs no owner witness")
+	require.NoError(t, dbtest.CloseDatabase(db))
+}
