@@ -966,17 +966,45 @@ func (s *Store) GetAddressTransactionsByCredential(
 	if err != nil {
 		return nil, err
 	}
-	query, args := addressTransactionRangeQuery(
+	direction := "DESC"
+	if strings.EqualFold(order, "asc") {
+		direction = "ASC"
+	}
+	// Blockfrost orders the addresses of one transaction by db-sync's
+	// address id, that is by when each address was first paid: its first
+	// association row, then its output index in that transaction for
+	// addresses first paid together. The scan still follows
+	// idx_addr_tx_stake_position in (slot, tx_index) order, so these keys
+	// only sort within a transaction.
+	firstSeen := func(column string) string {
+		return `(SELECT f.` + column + `
+   FROM address_transaction f
+   WHERE f.payment_key = at.payment_key
+     AND f.credential_tag = at.credential_tag
+     AND f.staking_key = at.staking_key
+   ORDER BY f.slot ASC, f.tx_index ASC
+   LIMIT 1)`
+	}
+	rangeQuery, rangeArgs := addressTransactionRangeQuery(
 		credentialTag,
 		stakingKey,
 		from,
 		to,
+		`,
+       `+firstSeen("slot")+` AS first_slot,
+       `+firstSeen("tx_index")+` AS first_tx_index,
+       `+firstSeen("transaction_id")+` AS first_tx_id`,
 	)
-	if strings.EqualFold(order, "asc") {
-		query += " ORDER BY at.slot ASC, at.tx_index ASC, at.payment_key ASC"
-	} else {
-		query += " ORDER BY at.slot DESC, at.tx_index DESC, at.payment_key DESC"
-	}
+	query := `
+SELECT r.payment_key, r.tx_hash, r.slot, r.tx_index, r.block_hash
+FROM (` + rangeQuery + `) r
+ORDER BY r.slot ` + direction + `, r.tx_index ` + direction +
+		`, r.first_slot ` + direction + `, r.first_tx_index ` + direction +
+		`, COALESCE((SELECT MIN(u.output_idx) FROM utxo u
+   WHERE u.tx_id = r.first_tx_id AND u.credential_tag = ?
+     AND u.staking_key = ? AND u.payment_key = r.payment_key), 0) ` +
+		direction + `, r.payment_key ` + direction
+	args := append(rangeArgs, credentialTag, stakingKey)
 	query, args = addLimitOffset(query, args, limit, offset)
 	rows, err := db.QueryContext(
 		ctx,
@@ -1031,6 +1059,7 @@ func (s *Store) CountAddressTransactionsByCredential(
 		stakingKey,
 		from,
 		to,
+		"",
 	)
 	var count int
 	err = db.QueryRowContext(
@@ -1054,10 +1083,11 @@ func addressTransactionRangeQuery(
 	stakingKey []byte,
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
+	extraColumns string,
 ) (string, []any) {
 	query := `
-SELECT at.payment_key, th.hash, at.slot, at.tx_index, ` +
-		appliedBlockHashSQL("tx") + `
+SELECT at.payment_key, th.hash AS tx_hash, at.slot, at.tx_index, ` +
+		appliedBlockHashSQL("tx") + ` AS block_hash` + extraColumns + `
 FROM address_transaction at
 JOIN "transaction" th ON th.id = at.transaction_id
 JOIN applied_transaction tx ON tx.tx_id = th.id
