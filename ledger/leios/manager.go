@@ -4067,7 +4067,7 @@ func (m *VoteManager) ObserveAnnouncementArrival(
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.now()
+	now := time.Now()
 	m.prunePrototypeStateLocked(now)
 	if record, ok := m.announcements[rbHash]; ok {
 		if record.slot == slot && record.ebHash == ebHash &&

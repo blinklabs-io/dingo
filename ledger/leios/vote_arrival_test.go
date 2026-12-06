@@ -16,6 +16,7 @@ package leios
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -72,97 +73,124 @@ func armFromChainHeader(
 // vote period 4 s, so the vote window is base+3s to base+7s.
 func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 	t.Parallel()
-	base := time.Unix(1_800_000_000, 0)
-	onTime := base.Add(200 * time.Millisecond)
-	late := base.Add(2500 * time.Millisecond)
 
 	t.Run("votes when LeiosNotify beat L_hdr and chainsync did not", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("notify-first-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("notify-first-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("notify-first-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("notify-first-eb"))
 
-		*now = onTime
-		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-		*now = late
-		armFromChainHeader(fixture, rbHash, ebHash, 1, late)
-		require.Empty(t, announcementReadiness(t, fixture, rbHash))
+			time.Sleep(time.Until(onTime))
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 1, late)
+			require.Empty(t, announcementReadiness(t, fixture, rbHash))
 
-		enableFixtureVoting(t, fixture)
-		*now = base.Add(3 * time.Second)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
-		assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}), 1)
+			enableFixtureVoting(t, fixture)
+			time.Sleep(time.Until(base.Add(3 * time.Second)))
+			fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+			assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}), 1)
+		})
 	})
 
 	t.Run("an earlier arrival lowers an already armed announcement", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("chain-first-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("chain-first-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("chain-first-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("chain-first-eb"))
 
-		*now = late
-		armFromChainHeader(fixture, rbHash, ebHash, 1, late)
-		require.Equal(
-			t, voteNotEmittedLateHeader,
-			announcementReadiness(t, fixture, rbHash),
-		)
-		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-		assert.Empty(t, announcementReadiness(t, fixture, rbHash))
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 1, late)
+			require.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
+		})
 	})
 
 	t.Run("a late LeiosNotify arrival is still a late header", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("both-late-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("both-late-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("both-late-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("both-late-eb"))
 
-		*now = late
-		fixture.mgr.ObserveAnnouncementArrival(
-			600, rbHash, ebHash, base.Add(time.Second+time.Nanosecond),
-		)
-		armFromChainHeader(fixture, rbHash, ebHash, 1, late)
-		assert.Equal(
-			t, voteNotEmittedLateHeader,
-			announcementReadiness(t, fixture, rbHash),
-		)
+			time.Sleep(time.Until(late))
+			fixture.mgr.ObserveAnnouncementArrival(
+				600, rbHash, ebHash, base.Add(time.Second+time.Nanosecond),
+			)
+			armFromChainHeader(fixture, rbHash, ebHash, 1, late)
+			assert.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
+		})
 	})
 
 	t.Run("an arrival alone never arms a vote", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		enableFixtureVoting(t, fixture)
-		rbHash := lcommon.NewBlake2b256([]byte("unarmed-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("unarmed-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			enableFixtureVoting(t, fixture)
+			rbHash := lcommon.NewBlake2b256([]byte("unarmed-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("unarmed-eb"))
 
-		*now = onTime
-		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-		*now = base.Add(3 * time.Second)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+			time.Sleep(time.Until(onTime))
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			time.Sleep(time.Until(base.Add(3 * time.Second)))
+			fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
 
-		fixture.mgr.mu.Lock()
-		_, armed := fixture.mgr.announcements[rbHash]
-		latest := fixture.mgr.latestRbHash
-		fixture.mgr.mu.Unlock()
-		assert.False(t, armed, "an arrival stamp must not arm an announcement")
-		assert.NotEqual(t, rbHash, latest, "an arrival stamp must not move the latest RB")
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
+			fixture.mgr.mu.Lock()
+			_, armed := fixture.mgr.announcements[rbHash]
+			latest := fixture.mgr.latestRbHash
+			fixture.mgr.mu.Unlock()
+			assert.False(t, armed, "an arrival stamp must not arm an announcement")
+			assert.NotEqual(t, rbHash, latest, "an arrival stamp must not move the latest RB")
+			assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
+		})
 	})
 
 	t.Run("an arrival for another endorser block is ignored", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("mismatch-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("mismatch-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("mismatch-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("mismatch-eb"))
 
-		*now = onTime
-		fixture.mgr.ObserveAnnouncementArrival(
-			600, rbHash, lcommon.NewBlake2b256([]byte("other-eb")), onTime,
-		)
-		*now = late
-		armFromChainHeader(fixture, rbHash, ebHash, 1, late)
-		assert.Equal(
-			t, voteNotEmittedLateHeader,
-			announcementReadiness(t, fixture, rbHash),
-		)
+			time.Sleep(time.Until(onTime))
+			fixture.mgr.ObserveAnnouncementArrival(
+				600, rbHash, lcommon.NewBlake2b256([]byte("other-eb")), onTime,
+			)
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 1, late)
+			assert.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
+		})
 	})
 
 	// The stamp is consumed when the chain arms the announcement, so a
@@ -170,50 +198,62 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 	// it does for one armed from chainsync alone: a re-admission is timed
 	// from its own admission.
 	t.Run("a header invalidation drops the consumed arrival", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("invalidated-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("invalidated-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("invalidated-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("invalidated-eb"))
 
-		*now = onTime
-		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-		armFromChainHeader(fixture, rbHash, ebHash, 1, onTime.Add(time.Millisecond))
-		fixture.mgr.handleChainHeaderInvalidation(
-			chain.ChainHeaderInvalidationEvent{
-				Point:    ocommon.Point{Slot: 599},
-				RbHashes: []lcommon.Blake2b256{rbHash},
-				Reason:   chain.HeaderInvalidationRollback,
-				Seq:      2,
-			},
-		)
-		*now = late
-		armFromChainHeader(fixture, rbHash, ebHash, 3, late)
-		assert.Equal(
-			t, voteNotEmittedLateHeader,
-			announcementReadiness(t, fixture, rbHash),
-		)
+			time.Sleep(time.Until(onTime))
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			armFromChainHeader(fixture, rbHash, ebHash, 1, onTime.Add(time.Millisecond))
+			fixture.mgr.handleChainHeaderInvalidation(
+				chain.ChainHeaderInvalidationEvent{
+					Point:    ocommon.Point{Slot: 599},
+					RbHashes: []lcommon.Blake2b256{rbHash},
+					Reason:   chain.HeaderInvalidationRollback,
+					Seq:      2,
+				},
+			)
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+			assert.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
+		})
 	})
 
 	// A header the invalidation names was discarded, so a re-admission is
 	// timed from its own admission and must not reuse an old arrival.
 	t.Run("an invalidation drops a named header's stamp", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("named-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("named-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("named-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("named-eb"))
 
-		*now = onTime
-		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-		fixture.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
-			Point:    ocommon.Point{Slot: 700},
-			RbHashes: []lcommon.Blake2b256{rbHash},
-			Reason:   chain.HeaderInvalidationLocalBlock,
-			Seq:      2,
+			time.Sleep(time.Until(onTime))
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			fixture.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+				Point:    ocommon.Point{Slot: 700},
+				RbHashes: []lcommon.Blake2b256{rbHash},
+				Reason:   chain.HeaderInvalidationLocalBlock,
+				Seq:      2,
+			})
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+			assert.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
 		})
-		*now = late
-		armFromChainHeader(fixture, rbHash, ebHash, 3, late)
-		assert.Equal(
-			t, voteNotEmittedLateHeader,
-			announcementReadiness(t, fixture, rbHash),
-		)
 	})
 
 	// A replacement header's arrival can be stamped before the manager
@@ -245,30 +285,36 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 		},
 	} {
 		t.Run("a replacement's stamp survives "+tc.name, func(t *testing.T) {
-			fixture, _, now := newCIP164TimingFixture(t, base, 603)
-			oldRb := lcommon.NewBlake2b256([]byte("replaced-rb"))
-			oldEb := lcommon.NewBlake2b256([]byte("replaced-eb"))
-			newRb := lcommon.NewBlake2b256([]byte("replacement-rb"))
-			newEb := lcommon.NewBlake2b256([]byte("replacement-eb"))
+			synctest.Test(t, func(t *testing.T) {
+				base := time.Now()
+				onTime := base.Add(200 * time.Millisecond)
+				late := base.Add(2500 * time.Millisecond)
+				_, _ = onTime, late
+				fixture := newCIP164TimingFixture(t, base, 603)
+				oldRb := lcommon.NewBlake2b256([]byte("replaced-rb"))
+				oldEb := lcommon.NewBlake2b256([]byte("replaced-eb"))
+				newRb := lcommon.NewBlake2b256([]byte("replacement-rb"))
+				newEb := lcommon.NewBlake2b256([]byte("replacement-eb"))
 
-			*now = onTime
-			fixture.mgr.handleChainHeaderAnnouncement(
-				chain.ChainHeaderAnnouncementEvent{
-					Slot: 600, RbHash: oldRb, EbHash: oldEb,
-					Issuer: lcommon.PoolKeyHash{0x02}, Seq: 1,
-					ArrivedAt: onTime,
-				},
-			)
-			for _, event := range tc.before {
-				event(fixture)
-			}
-			fixture.mgr.ObserveAnnouncementArrival(600, newRb, newEb, onTime)
-			for _, event := range tc.after {
-				event(fixture)
-			}
-			*now = late
-			armFromChainHeader(fixture, newRb, newEb, 3, late)
-			assert.Empty(t, announcementReadiness(t, fixture, newRb))
+				time.Sleep(time.Until(onTime))
+				fixture.mgr.handleChainHeaderAnnouncement(
+					chain.ChainHeaderAnnouncementEvent{
+						Slot: 600, RbHash: oldRb, EbHash: oldEb,
+						Issuer: lcommon.PoolKeyHash{0x02}, Seq: 1,
+						ArrivedAt: onTime,
+					},
+				)
+				for _, event := range tc.before {
+					event(fixture)
+				}
+				fixture.mgr.ObserveAnnouncementArrival(600, newRb, newEb, onTime)
+				for _, event := range tc.after {
+					event(fixture)
+				}
+				time.Sleep(time.Until(late))
+				armFromChainHeader(fixture, newRb, newEb, 3, late)
+				assert.Empty(t, announcementReadiness(t, fixture, newRb))
+			})
 		})
 	}
 
@@ -276,62 +322,74 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 	// the lock is released; an earlier arrival stamped in between must be
 	// the one the L_hdr check uses, and a rolled-back record must not gain it.
 	t.Run("readiness reads the arrival current at decision time", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		rbHash := lcommon.NewBlake2b256([]byte("stale-copy-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("stale-copy-eb"))
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("stale-copy-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("stale-copy-eb"))
 
-		*now = late
-		armFromChainHeader(fixture, rbHash, ebHash, 1, late)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
-		fixture.mgr.mu.Lock()
-		stale := fixture.mgr.announcements[rbHash]
-		fixture.mgr.mu.Unlock()
-		_, _, reason, err := fixture.mgr.localVoteReadiness(rbHash, stale)
-		require.NoError(t, err)
-		require.Equal(t, voteNotEmittedLateHeader, reason)
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 1, late)
+			fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+			fixture.mgr.mu.Lock()
+			stale := fixture.mgr.announcements[rbHash]
+			fixture.mgr.mu.Unlock()
+			_, _, reason, err := fixture.mgr.localVoteReadiness(rbHash, stale)
+			require.NoError(t, err)
+			require.Equal(t, voteNotEmittedLateHeader, reason)
 
-		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-		_, _, reason, err = fixture.mgr.localVoteReadiness(rbHash, stale)
-		require.NoError(t, err)
-		assert.Empty(t, reason, "the stale copy must not decide L_hdr")
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			_, _, reason, err = fixture.mgr.localVoteReadiness(rbHash, stale)
+			require.NoError(t, err)
+			assert.Empty(t, reason, "the stale copy must not decide L_hdr")
 
-		fixture.mgr.handleRollback(chain.ChainRollbackEvent{
-			Point: ocommon.Point{Slot: 599},
+			fixture.mgr.handleRollback(chain.ChainRollbackEvent{
+				Point: ocommon.Point{Slot: 599},
+			})
+			_, _, reason, err = fixture.mgr.localVoteReadiness(rbHash, stale)
+			require.NoError(t, err)
+			assert.Equal(
+				t, voteNotEmittedLateHeader, reason,
+				"a rolled-back record keeps its copy's arrival and is declined",
+			)
 		})
-		_, _, reason, err = fixture.mgr.localVoteReadiness(rbHash, stale)
-		require.NoError(t, err)
-		assert.Equal(
-			t, voteNotEmittedLateHeader, reason,
-			"a rolled-back record keeps its copy's arrival and is declined",
-		)
 	})
 
 	t.Run("stamps expire and are bounded", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		*now = onTime
-		for i := range announcementArrivalMaxEntries + 1 {
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			_, _ = onTime, late
+			fixture := newCIP164TimingFixture(t, base, 603)
+			time.Sleep(time.Until(onTime))
+			for i := range announcementArrivalMaxEntries + 1 {
+				fixture.mgr.ObserveAnnouncementArrival(
+					600,
+					lcommon.NewBlake2b256([]byte{byte(i), byte(i >> 8)}),
+					lcommon.NewBlake2b256([]byte("bounded-eb")),
+					onTime,
+				)
+			}
+			fixture.mgr.mu.Lock()
+			assert.Len(
+				t, fixture.mgr.announcementArrivals, announcementArrivalMaxEntries,
+			)
+			fixture.mgr.mu.Unlock()
+
+			time.Sleep(time.Until(onTime.Add(voteStoreTTL + time.Second)))
 			fixture.mgr.ObserveAnnouncementArrival(
 				600,
-				lcommon.NewBlake2b256([]byte{byte(i), byte(i >> 8)}),
-				lcommon.NewBlake2b256([]byte("bounded-eb")),
-				onTime,
+				lcommon.NewBlake2b256([]byte("after-ttl-rb")),
+				lcommon.NewBlake2b256([]byte("after-ttl-eb")),
+				time.Now(),
 			)
-		}
-		fixture.mgr.mu.Lock()
-		assert.Len(
-			t, fixture.mgr.announcementArrivals, announcementArrivalMaxEntries,
-		)
-		fixture.mgr.mu.Unlock()
-
-		*now = onTime.Add(fixture.mgr.voteTTL + time.Second)
-		fixture.mgr.ObserveAnnouncementArrival(
-			600,
-			lcommon.NewBlake2b256([]byte("after-ttl-rb")),
-			lcommon.NewBlake2b256([]byte("after-ttl-eb")),
-			*now,
-		)
-		fixture.mgr.mu.Lock()
-		assert.Len(t, fixture.mgr.announcementArrivals, 1)
-		fixture.mgr.mu.Unlock()
+			fixture.mgr.mu.Lock()
+			assert.Len(t, fixture.mgr.announcementArrivals, 1)
+			fixture.mgr.mu.Unlock()
+		})
 	})
 }
