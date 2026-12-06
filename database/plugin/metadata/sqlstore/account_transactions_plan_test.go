@@ -21,8 +21,8 @@ import (
 )
 
 // The statistics are a Preview IndexerDB's: an account averages about a
-// thousand rows and a payment key four, so the planner rates a payment-key
-// lookup as the cheaper one. A script payment key is shared by every account
+// thousand rows and a payment key four, in address_transaction and in utxo,
+// so the planner rates a payment-key lookup as the cheaper one. A script payment key is shared by every account
 // staking under it (150k rows for one Preview script), so a per-row lookup by
 // payment key reads all of them for each row of the account. The account's
 // rows must be read on the stake index alone.
@@ -31,13 +31,17 @@ func TestAccountTransactionsQueryPlansOnStakeIndex(t *testing.T) {
 	store := newMigratedSQLiteStore(t)
 	_, err := store.writeDB.Exec("ANALYZE")
 	require.NoError(t, err)
-	for idx, stat := range map[string]string{
-		"idx_addr_tx_payment_position": "23664070 4 1 1 1",
-		"idx_addr_tx_stake_position":   "23664070 1001 42 2 2 1",
+	for _, stat := range [][3]string{
+		{"address_transaction", "idx_addr_tx_payment_position", "23664070 4 1 1 1"},
+		{"address_transaction", "idx_addr_tx_stake_position", "23664070 1001 42 2 2 1"},
+		{"utxo", "idx_utxo_payment_key", "27255431 4"},
+		{"utxo", "idx_utxo_staking_key", "12129585 13"},
+		{"utxo", "idx_utxo_staking_amount", "12129585 1001 16 2"},
+		{"utxo", "idx_utxo_tx_id_output_idx", "27255431 63 1"},
 	} {
 		_, err = store.writeDB.Exec(
-			"INSERT OR REPLACE INTO sqlite_stat1(tbl,idx,stat) VALUES ('address_transaction',?,?)",
-			idx, stat,
+			"INSERT OR REPLACE INTO sqlite_stat1(tbl,idx,stat) VALUES (?,?,?)",
+			stat[0], stat[1], stat[2],
 		)
 		require.NoError(t, err)
 	}
@@ -52,6 +56,10 @@ func TestAccountTransactionsQueryPlansOnStakeIndex(t *testing.T) {
 		require.NotContains(t, plan, "idx_addr_tx_payment_position",
 			"%s plan:\n%s", order, plan)
 		require.Contains(t, plan, "idx_addr_tx_stake_position",
+			"%s plan:\n%s", order, plan)
+		require.NotContains(t, plan, "idx_utxo_payment_key",
+			"%s plan:\n%s", order, plan)
+		require.NotContains(t, plan, "idx_utxo_staking",
 			"%s plan:\n%s", order, plan)
 	}
 }

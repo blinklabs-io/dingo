@@ -1060,7 +1060,10 @@ func accountTransactionsQuery(
 	// addresses first paid together. The window reads the account's rows once
 	// on idx_addr_tx_stake_position. Joining a first-seen row back by payment
 	// key instead lets the planner probe idx_addr_tx_payment_position, which
-	// for a script payment key reads every account staking under it.
+	// for a script payment key reads every account staking under it. The
+	// output-index lookup filters utxo on tx_id alone and matches the address
+	// inside the aggregate for the same reason: an equality on payment_key or
+	// the staking columns lets the planner pick their indexes instead.
 	query := `
 WITH account_rows AS (
   SELECT at.payment_key, at.slot, at.tx_index, at.transaction_id,
@@ -1089,9 +1092,10 @@ WHERE 1 = 1`
 	query += `
 ORDER BY ar.slot ` + direction + `, ar.tx_index ` + direction +
 		`, ar.first_slot ` + direction + `, ar.first_tx_index ` + direction +
-		`, COALESCE((SELECT MIN(u.output_idx) FROM utxo u
-   WHERE u.tx_id = ar.first_tx_id AND u.credential_tag = ?
-     AND u.staking_key = ? AND u.payment_key = ar.payment_key), 0) ` +
+		`, COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
+     AND u.staking_key = ? AND u.payment_key = ar.payment_key
+     THEN u.output_idx END)
+   FROM utxo u WHERE u.tx_id = ar.first_tx_id), 0) ` +
 		direction + `, ar.payment_key ` + direction
 	args = append(args, credentialTag, stakingKey)
 	return query, args
