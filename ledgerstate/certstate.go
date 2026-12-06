@@ -2649,6 +2649,20 @@ type ParsedGovProposal struct {
 	// fails to decode and aborts the entire boundary tick, halting
 	// the chain at the first enactment after a Mithril boot.
 	GovActionCbor []byte
+	// Votes are the committee, DRep and stake pool votes the
+	// GovActionState records, each voter's latest.
+	Votes []ParsedGovVote
+}
+
+// ParsedGovVote is one vote of a GovActionState. VoterType uses the
+// models.VoterType values (0 committee, 1 DRep, 2 stake pool) and
+// CredentialTag the credential's (0 key hash, 1 script hash); a stake pool
+// is always a key hash.
+type ParsedGovVote struct {
+	VoterType     uint8
+	CredentialTag uint8
+	Credential    []byte
+	Vote          uint8
 }
 
 // ParsedGovActionId holds a decoded GovActionId (txHash + index).
@@ -2690,6 +2704,9 @@ type ParsedGovState struct {
 	// ExpiredGovActionIds are completed-pulser verdicts awaiting the next
 	// boundary, not a new expiration calculation from proposal lifetimes.
 	ExpiredGovActionIds []ParsedGovActionId
+	// BoundaryProposals are the proposals of the DRep pulser's snapshot,
+	// with their votes as they stood when the epoch began.
+	BoundaryProposals []ParsedGovProposal
 	// EnactCommittee and EnactCommitteeQuorum are the committee carried
 	// by RatifyState.rsEnactState. That is not a second copy of
 	// cgsCommittee: RATIFY folds every accepted action into rsEnactState
@@ -2730,6 +2747,10 @@ type parsedPulsingState struct {
 	ExpiredGovActionIds       []ParsedGovActionId
 	ExpiredErr                error
 	CommitteeErr              error
+	// SnapshotProposals are the pulsing snapshot's proposals: the
+	// proposals and their votes as they stood when the epoch began.
+	SnapshotProposals []ParsedGovProposal
+	SnapshotErr       error
 }
 
 // ParseGovState decodes governance state from raw CBOR.
@@ -2843,6 +2864,15 @@ func ParseGovState(
 		result.EnactedActionTypesUnknown = pulsing.EnactedActionTypesUnknown
 		result.RatifiedGovActionIds = pulsing.RatifiedGovActionIds
 		result.ExpiredGovActionIds = pulsing.ExpiredGovActionIds
+		result.BoundaryProposals = pulsing.SnapshotProposals
+		if pulsing.SnapshotErr != nil {
+			result.PulsingStateParseError = errors.Join(
+				result.PulsingStateParseError, pulsing.SnapshotErr,
+			)
+			warnings = append(warnings, fmt.Errorf(
+				"parsing drep pulsing state: %w", pulsing.SnapshotErr,
+			))
+		}
 		if pulsing.CommitteeErr != nil {
 			// Keep the dedicated field for the importer's fail-closed
 			// check and surface it through the returned error so every
@@ -3185,6 +3215,10 @@ func parseDRepPulsingState(
 		return result, nil
 	}
 
+	result.SnapshotProposals, result.SnapshotErr = parseSnapshotProposals(
+		fields[0],
+	)
+
 	ratifyState, err := decodeRawArray(fields[1])
 	if err != nil {
 		result.CommitteeErr = fmt.Errorf(
@@ -3492,6 +3526,111 @@ func parseGovActionIdFromFields(fields [][]byte) (
 	return id, nil
 }
 
+// parseSnapshotProposals decodes the proposals of a PulsingSnapshot,
+// [proposals, drepDistr, drepState, poolDistr].
+func parseSnapshotProposals(data []byte) ([]ParsedGovProposal, error) {
+	snapshot, err := decodeRawArray(data)
+	if err != nil {
+		return nil, fmt.Errorf("decoding pulsing snapshot: %w", err)
+	}
+	if len(snapshot) != 4 {
+		return nil, fmt.Errorf(
+			"pulsing snapshot has %d elements, expected 4",
+			len(snapshot),
+		)
+	}
+	items, err := decodeRawArray(snapshot[0])
+	if err != nil {
+		return nil, fmt.Errorf(
+			"decoding pulsing snapshot proposals: %w", err,
+		)
+	}
+	proposals := make([]ParsedGovProposal, 0, len(items))
+	for _, item := range items {
+		prop, err := parseGovActionState(item)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"decoding pulsing snapshot proposal: %w", err,
+			)
+		}
+		proposals = append(proposals, *prop)
+	}
+	return proposals, nil
+}
+
+// parseGovActionVotes decodes a GovActionState's committee, DRep and stake
+// pool vote maps. The committee and DRep maps are keyed by credential, the
+// stake pool map by pool key hash.
+func parseGovActionVotes(
+	committee, drep, pool []byte,
+) ([]ParsedGovVote, error) {
+	var votes []ParsedGovVote
+	for _, voters := range []struct {
+		data      []byte
+		voterType uint8
+		what      string
+	}{
+		{committee, 0, "committee"},
+		{drep, 1, "DRep"},
+		{pool, 2, "stake pool"},
+	} {
+		entries, err := decodeMapEntries(voters.data)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"decoding %s votes: %w", voters.what, err,
+			)
+		}
+		for _, entry := range entries {
+			vote := ParsedGovVote{VoterType: voters.voterType}
+			if voters.voterType == 2 {
+				if _, err := cbor.Decode(
+					entry.KeyRaw, &vote.Credential,
+				); err != nil {
+					return nil, fmt.Errorf(
+						"decoding %s voter: %w", voters.what, err,
+					)
+				}
+				if len(vote.Credential) != 28 {
+					return nil, fmt.Errorf(
+						"%s voter hash is %d bytes, expected 28",
+						voters.what, len(vote.Credential),
+					)
+				}
+			} else {
+				cred, err := parseCredential(entry.KeyRaw)
+				if err != nil {
+					return nil, fmt.Errorf(
+						"decoding %s voter: %w", voters.what, err,
+					)
+				}
+				if len(cred.Hash) != 28 {
+					return nil, fmt.Errorf(
+						"%s voter hash is %d bytes, expected 28",
+						voters.what, len(cred.Hash),
+					)
+				}
+				vote.Credential = cred.Hash
+				vote.CredentialTag = uint8(cred.Type) //nolint:gosec // parseCredential accepts only 0 and 1
+			}
+			if _, err := cbor.Decode(
+				entry.ValueRaw, &vote.Vote,
+			); err != nil {
+				return nil, fmt.Errorf(
+					"decoding %s vote: %w", voters.what, err,
+				)
+			}
+			if vote.Vote > 2 {
+				return nil, fmt.Errorf(
+					"%s vote %d, expected 0, 1 or 2",
+					voters.what, vote.Vote,
+				)
+			}
+			votes = append(votes, vote)
+		}
+	}
+	return votes, nil
+}
+
 // parseGovActionState decodes a single GovActionState.
 func parseGovActionState(
 	data []byte,
@@ -3549,7 +3688,11 @@ func parseGovActionState(
 	}
 	prop.ActionIndex = actionIdx
 
-	// Skip vote maps (fields 1-3)
+	votes, err := parseGovActionVotes(fields[1], fields[2], fields[3])
+	if err != nil {
+		return nil, err
+	}
+	prop.Votes = votes
 
 	// proposalProcedure = [deposit, returnAddr, govAction, anchor]
 	procedure, err := decodeRawArray(fields[4])

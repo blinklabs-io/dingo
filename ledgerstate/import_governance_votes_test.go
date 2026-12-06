@@ -1,0 +1,208 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledgerstate
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/stretchr/testify/require"
+)
+
+// votedGovActionStateForTest is a GovActionState with the given vote maps, an
+// InfoAction proposed in epoch 1275.
+func votedGovActionStateForTest(
+	txHash []byte,
+	ccVotes, drepVotes, spoVotes any,
+) []any {
+	return []any{
+		[]any{txHash, uint64(0)},
+		ccVotes,
+		drepVotes,
+		spoVotes,
+		[]any{
+			uint64(100_000_000),
+			bytes.Repeat([]byte{0xa1}, 29),
+			[]any{uint8(6)},
+			[]any{
+				"https://example.com/proposal",
+				bytes.Repeat([]byte{0xb2}, 32),
+			},
+		},
+		uint64(1275),
+		uint64(1280),
+	}
+}
+
+// TestImportGovStateImportsProposalVotes imports a proposal whose
+// GovActionState carries a vote of each voter kind. The votes are part of the
+// imported governance state: a vote the epoch-start snapshot of the DRep
+// pulser holds with the same value took effect before the epoch began, and
+// one it does not hold, or holds with another value, was cast within the
+// epoch.
+func TestImportGovStateImportsProposalVotes(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, dbtest.CloseDatabase(db))
+	})
+
+	txHash := bytes.Repeat([]byte{0x93}, 32)
+	ccHot := bytes.Repeat([]byte{0xc1}, 28)
+	drepKept := bytes.Repeat([]byte{0xd1}, 28)
+	drepChanged := bytes.Repeat([]byte{0xd2}, 28)
+	drepNew := bytes.Repeat([]byte{0xd3}, 28)
+	drepRemoved := bytes.Repeat([]byte{0xd4}, 28)
+	pool := bytes.Repeat([]byte{0xe1}, 28)
+	cred := func(tag uint64, hash []byte) cbor.RawMessage {
+		enc, err := cbor.Encode([]any{tag, hash})
+		require.NoError(t, err)
+		return enc
+	}
+	// Map keys that are arrays are written through raw map entries.
+	rawMap := func(entries ...[2]any) cbor.RawMessage {
+		buf := []byte{byte(0xa0 + len(entries))}
+		for _, entry := range entries {
+			for _, item := range entry {
+				enc, err := cbor.Encode(item)
+				require.NoError(t, err)
+				buf = append(buf, enc...)
+			}
+		}
+		return buf
+	}
+	current := votedGovActionStateForTest(
+		txHash,
+		rawMap([2]any{cred(1, ccHot), uint8(1)}),
+		rawMap(
+			[2]any{cred(0, drepKept), uint8(2)},
+			[2]any{cred(0, drepChanged), uint8(1)},
+			[2]any{cred(1, drepNew), uint8(0)},
+		),
+		rawMap([2]any{pool, uint8(0)}),
+	)
+	boundary := votedGovActionStateForTest(
+		txHash,
+		rawMap(),
+		rawMap(
+			[2]any{cred(0, drepKept), uint8(2)},
+			[2]any{cred(0, drepChanged), uint8(0)},
+			[2]any{cred(0, drepRemoved), uint8(1)},
+		),
+		rawMap(),
+	)
+	pulsing := drepPulsingStateWithEnactCommittee(t, []any{})
+	pulsing.([]any)[0].([]any)[0] = []any{boundary}
+	govState := []any{
+		[]any{[]any{}, []any{current}},
+		[]any{},
+		constitutionForTest(),
+		map[uint64]uint64{},
+		map[uint64]uint64{},
+		map[uint64]uint64{},
+		pulsing,
+	}
+	govStateData, err := cbor.Encode(govState)
+	require.NoError(t, err)
+	cfg := ImportConfig{
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		State: &RawLedgerState{
+			GovStateData:  govStateData,
+			Epoch:         1277,
+			EraIndex:      EraConway,
+			EraBoundEpoch: 1200,
+			EraBoundSlot:  10_000,
+		},
+		EpochLength: func(uint) (uint, uint, error) {
+			return 1, 100, nil
+		},
+	}
+	cfg = importTargetForTest(t, cfg)
+	require.NoError(t, importGovState(
+		context.Background(),
+		cfg,
+		func(ImportProgress) {},
+	))
+
+	ldb := ledgerDBFor(t, db)
+	proposal, err := ldb.GetGovernanceProposal(t.Context(), txHash, 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proposal)
+	votes, err := ldb.GetGovernanceVotes(t.Context(), proposal.ID, nil)
+	require.NoError(t, err)
+	all, err := ldb.GetAllGovernanceVotes(t.Context(), nil)
+	require.NoError(t, err)
+	var removed []models.GovernanceVote
+	for _, ref := range all {
+		if ref.Vote.DeletedSlot != nil {
+			removed = append(removed, ref.Vote)
+		}
+	}
+
+	type voteKey struct {
+		voterType uint8
+		tag       uint8
+		cred      string
+	}
+	type voteWant struct {
+		vote    uint8
+		added   uint64
+		updated uint64
+	}
+	// Epoch 1275, when the proposal was submitted, begins at slot 17,500
+	// and the imported epoch 1277 at slot 17,700.
+	const proposedSlot, epochStart = 17_500, 17_700
+	got := make(map[voteKey]voteWant, len(votes))
+	for _, vote := range votes {
+		require.NotNil(t, vote.VoteUpdatedSlot)
+		got[voteKey{
+			vote.VoterType, vote.VoterCredentialTag,
+			string(vote.VoterCredential),
+		}] = voteWant{vote.Vote, vote.AddedSlot, *vote.VoteUpdatedSlot}
+	}
+	require.Equal(t, map[voteKey]voteWant{
+		{models.VoterTypeCC, 1, string(ccHot)}: {
+			models.VoteYes, epochStart, epochStart,
+		},
+		{models.VoterTypeDRep, 0, string(drepKept)}: {
+			models.VoteAbstain, proposedSlot, proposedSlot,
+		},
+		{models.VoterTypeDRep, 0, string(drepChanged)}: {
+			models.VoteYes, proposedSlot, epochStart,
+		},
+		{models.VoterTypeDRep, 1, string(drepNew)}: {
+			models.VoteNo, epochStart, epochStart,
+		},
+		{models.VoterTypeSPO, 0, string(pool)}: {
+			models.VoteNo, epochStart, epochStart,
+		},
+	}, got)
+	// The vote the epoch-start snapshot holds and the proposal no longer
+	// does was removed within the epoch.
+	require.Len(t, removed, 1)
+	require.Equal(t, drepRemoved, removed[0].VoterCredential)
+	require.Equal(t, uint64(proposedSlot), removed[0].AddedSlot)
+	require.Equal(t, uint64(epochStart), *removed[0].DeletedSlot)
+}
