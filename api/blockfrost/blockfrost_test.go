@@ -55,11 +55,11 @@ func TestCompatBlockResponse(t *testing.T) {
 
 	ours := BlockResponse{
 		Time:          1700000000,
-		Height:        67890,
+		Height:        new(uint64(67890)),
 		Hash:          "abc123",
-		Slot:          12345,
-		Epoch:         100,
-		EpochSlot:     345,
+		Slot:          new(uint64(12345)),
+		Epoch:         new(uint64(100)),
+		EpochSlot:     new(uint64(345)),
 		SlotLeader:    "pool1xyz",
 		Size:          1024,
 		TxCount:       5,
@@ -68,7 +68,7 @@ func TestCompatBlockResponse(t *testing.T) {
 		BlockVRF:      &blockVRF,
 		OPCert:        &opCert,
 		OPCertCounter: &opCertCounter,
-		PreviousBlock: "prev123",
+		PreviousBlock: new("prev123"),
 		NextBlock:     &nextBlock,
 		Confirmations: 10,
 	}
@@ -150,11 +150,11 @@ func TestCompatEpochResponse(t *testing.T) {
 func TestCompatAssetResponse(t *testing.T) {
 	t.Parallel()
 
+	assetName := "746f6b656e"
 	ours := AssetResponse{
 		Asset:             "00112233445566778899aabbccddeeff00112233445566778899aabb746f6b656e",
 		PolicyID:          "00112233445566778899aabbccddeeff00112233445566778899aabb",
-		AssetName:         "746f6b656e",
-		AssetNameASCII:    "token",
+		AssetName:         &assetName,
 		Fingerprint:       "asset1test",
 		Quantity:          "42",
 		InitialMintTxHash: "",
@@ -170,7 +170,7 @@ func TestCompatAssetResponse(t *testing.T) {
 
 	assert.Equal(t, ours.Asset, theirs.Asset)
 	assert.Equal(t, ours.PolicyID, theirs.PolicyId)
-	assert.Equal(t, ours.AssetName, theirs.AssetName)
+	assert.Equal(t, *ours.AssetName, theirs.AssetName)
 	assert.Equal(t, ours.Fingerprint, theirs.Fingerprint)
 	assert.Equal(t, ours.Quantity, theirs.Quantity)
 	assert.Equal(t, ours.InitialMintTxHash, theirs.InitialMintTxHash)
@@ -1061,6 +1061,7 @@ type mockNode struct {
 	transactionEvaluation         TransactionEvaluationResponse
 	transactionEvaluationCtx      context.Context
 	transactionEvaluateCbor       []byte
+	transactionEvaluateUtxos      []lcommon.Utxo
 	transactionCBOR               []byte
 	transactionMetadata           []TransactionMetadataInfo
 	transactionMetadataCBOR       []TransactionMetadataCBORInfo
@@ -1351,9 +1352,11 @@ func (m *mockNode) TransactionSubmit(
 func (m *mockNode) TransactionEvaluate(
 	ctx context.Context,
 	txCbor []byte,
+	additional []lcommon.Utxo,
 ) (TransactionEvaluationResponse, error) {
 	m.transactionEvaluationCtx = ctx
 	m.transactionEvaluateCbor = txCbor
+	m.transactionEvaluateUtxos = additional
 	return m.transactionEvaluation, m.transactionEvaluationErr
 }
 
@@ -1659,7 +1662,7 @@ func TestRouterRootServesRootDocument(t *testing.T) {
 	assert.Equal(t, "0.1.0", resp.Version)
 }
 
-func TestRouterUnknownRouteReturns404(t *testing.T) {
+func TestRouterUnknownRouteIsInvalidPath(t *testing.T) {
 	t.Parallel()
 
 	mock := &mockNode{}
@@ -1678,12 +1681,16 @@ func TestRouterUnknownRouteReturns404(t *testing.T) {
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, req)
 
-			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
 			var resp ErrorResponse
 			err := json.NewDecoder(w.Body).Decode(&resp)
 			require.NoError(t, err)
-			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-			assert.Equal(t, "Not Found", resp.Error)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Equal(
+				t,
+				"Invalid path. Please check https://docs.blockfrost.io/",
+				resp.Message,
+			)
 		})
 	}
 }
@@ -3183,6 +3190,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	utxo := models.Utxo{
 		TxId:          fill32(0x31),
+		Address:       []byte(addr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    stakeScriptHash,
 		CredentialTag: 1,
@@ -3217,6 +3225,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	)
 	require.NoError(t, err)
 	mainnetUtxo := utxo
+	mainnetUtxo.Address = []byte(mainnetAddr.String())
 	insertAdapterUtxo(t, mainnetStore, &mainnetUtxo)
 	storePointerOutputCbor(t, mainnetDB, mainnetUtxo.TxId, 0, mainnetAddr, 1_000_000)
 
@@ -3242,6 +3251,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	keyUtxo := models.Utxo{
 		TxId:          fill32(0x32),
+		Address:       []byte(keyAddr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    keyStakeHash,
 		CredentialTag: 0,

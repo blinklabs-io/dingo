@@ -155,6 +155,19 @@ func verifySignatureWithDST(
 	sig []byte,
 	dst string,
 ) error {
+	sigPoint, err := decodeSignaturePoint(sig)
+	if err != nil {
+		return err
+	}
+	return verifySignaturePointWithDST(pub, msg, sigPoint, dst)
+}
+
+func verifySignaturePointWithDST(
+	pub *bls12381.G2Affine,
+	msg []byte,
+	sigPoint *bls12381.G1Affine,
+	dst string,
+) error {
 	if pub == nil || pub.IsInfinity() {
 		return errors.New("invalid public key")
 	}
@@ -162,10 +175,6 @@ func verifySignatureWithDST(
 	// ParseVoterPublicKey are already subgroup-checked at decode time.
 	if !pub.IsInSubGroup() {
 		return errors.New("public key is not in the G2 subgroup")
-	}
-	sigPoint, err := decodeSignaturePoint(sig)
-	if err != nil {
-		return err
 	}
 	hashPoint, err := bls12381.HashToG1(msg, []byte(dst))
 	if err != nil {
@@ -190,16 +199,7 @@ func verifySignatureWithDST(
 // checks only field lengths (LeiosKey.validate), not the proof itself --
 // callers must not treat an on-chain leios_key as usable until this passes.
 func VerifyLeiosKeyProofOfPossession(key *lcommon.LeiosKey) error {
-	return VerifyLeiosKeyProofForDomain(key, lcommon.DijkstraBlsProofDomainPop)
-}
-
-// VerifyLeiosKeyProofForDomain verifies key's proof under exactly the given
-// domain; the other domain is never tried.
-func VerifyLeiosKeyProofForDomain(
-	key *lcommon.LeiosKey,
-	domain lcommon.DijkstraBlsProofDomain,
-) error {
-	_, err := verifiedLeiosKey(key, domain)
+	_, err := verifiedLeiosKey(key, lcommon.DijkstraBlsProofDomainPop)
 	return err
 }
 
@@ -235,8 +235,9 @@ var verifiedLeiosKeys = struct {
 
 type verifiedLeiosKeyID struct {
 	domain    lcommon.DijkstraBlsProofDomain
-	publicKey [VotePublicKeySize]byte
-	proof     [lcommon.LeiosBlsPossessionProofSize]byte
+	encoding  lcommon.DijkstraBlsKeyEncoding
+	publicKey [lcommon.LeiosBlsUncompressedPublicKeySize]byte
+	proof     [lcommon.LeiosBlsUncompressedPossessionProofSize]byte
 }
 
 // verifiedLeiosKey returns key's decoded public key once its proof of
@@ -254,52 +255,72 @@ func verifiedLeiosKey(
 	if err != nil {
 		return nil, err
 	}
-	if len(key.PublicKey) != VotePublicKeySize {
-		return nil, fmt.Errorf(
-			"leios key public key must be %d bytes, got %d",
-			VotePublicKeySize,
-			len(key.PublicKey),
-		)
+	encoding, err := lcommon.DijkstraBlsKeyEncodingOf(*key)
+	if err != nil {
+		return nil, fmt.Errorf("leios key encoding: %w", err)
 	}
-	cacheable := len(key.PossessionProof) == lcommon.LeiosBlsPossessionProofSize
-	id := verifiedLeiosKeyID{domain: domain}
-	if cacheable {
-		copy(id.publicKey[:], key.PublicKey)
-		copy(id.proof[:], key.PossessionProof)
-		verifiedLeiosKeys.RLock()
-		pub, ok := verifiedLeiosKeys.keys[id]
-		verifiedLeiosKeys.RUnlock()
-		if ok {
-			return pub, nil
-		}
+	id := verifiedLeiosKeyID{domain: domain, encoding: encoding}
+	copy(id.publicKey[:], key.PublicKey)
+	copy(id.proof[:], key.PossessionProof)
+	verifiedLeiosKeys.RLock()
+	cached, ok := verifiedLeiosKeys.keys[id]
+	verifiedLeiosKeys.RUnlock()
+	if ok {
+		return cached, nil
 	}
 	var pub bls12381.G2Affine
 	// SetBytes validates curve membership and subgroup order, matching
 	// ParseVoterPublicKey's checks.
-	if _, err := pub.SetBytes(key.PublicKey); err != nil {
+	n, err := pub.SetBytes(key.PublicKey)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidPublicKey, err)
+	}
+	if n != len(key.PublicKey) {
+		return nil, fmt.Errorf(
+			"%w: public key has %d trailing bytes",
+			ErrInvalidPublicKey,
+			len(key.PublicKey)-n,
+		)
 	}
 	if pub.IsInfinity() {
 		return nil, fmt.Errorf("%w: point is infinity", ErrInvalidPublicKey)
 	}
-	if err := verifySignatureWithDST(
+	var proof bls12381.G1Affine
+	n, err = proof.SetBytes(key.PossessionProof)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"leios key proof of possession: decoding proof point: %w",
+			err,
+		)
+	}
+	if n != len(key.PossessionProof) {
+		return nil, fmt.Errorf(
+			"leios key proof of possession has %d trailing bytes",
+			len(key.PossessionProof)-n,
+		)
+	}
+	if proof.IsInfinity() {
+		return nil, errors.New(
+			"leios key proof of possession point is infinity",
+		)
+	}
+	compressed := pub.Bytes()
+	if err := verifySignaturePointWithDST(
 		&pub,
-		key.PublicKey,
-		key.PossessionProof,
+		compressed[:],
+		&proof,
 		dst,
 	); err != nil {
 		return nil, fmt.Errorf("leios key proof of possession: %w", err)
 	}
-	if cacheable {
-		verifiedLeiosKeys.Lock()
-		if len(verifiedLeiosKeys.keys) >= verifiedLeiosKeyCacheMax {
-			verifiedLeiosKeys.keys = make(
-				map[verifiedLeiosKeyID]*bls12381.G2Affine,
-			)
-		}
-		verifiedLeiosKeys.keys[id] = &pub
-		verifiedLeiosKeys.Unlock()
+	verifiedLeiosKeys.Lock()
+	if len(verifiedLeiosKeys.keys) >= verifiedLeiosKeyCacheMax {
+		verifiedLeiosKeys.keys = make(
+			map[verifiedLeiosKeyID]*bls12381.G2Affine,
+		)
 	}
+	verifiedLeiosKeys.keys[id] = &pub
+	verifiedLeiosKeys.Unlock()
 	return &pub, nil
 }
 
@@ -378,9 +399,8 @@ func parallelFor(n int, fn func(int)) {
 // SECURITY: summing public keys over a shared message is forgeable via
 // rogue-key attacks (an attacker choosing pk_evil = g2^x - sum(pk_honest)
 // can forge the aggregate alone) unless every public key carries a
-// verified proof of possession. Callers must only pass keys whose
-// possession is established; today that holds because keys come
-// exclusively from the operator-configured VoterRegistry.
+// verified proof of possession. Callers must establish possession before
+// passing keys. The vote manager verifies on-chain proofs when resolving keys.
 func VerifyAggregateSignature(
 	pubs []*bls12381.G2Affine,
 	msg []byte,

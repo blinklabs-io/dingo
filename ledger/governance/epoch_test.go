@@ -2211,7 +2211,7 @@ func TestCountActiveDRepsFiltersExpiredDReps(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
-	for _, drep := range []models.Drep{
+	for i, drep := range []models.Drep{
 		{
 			Credential:  testBytes(28, 1),
 			ExpiryEpoch: 0,
@@ -2234,6 +2234,7 @@ func TestCountActiveDRepsFiltersExpiredDReps(t *testing.T) {
 		},
 	} {
 		require.NoError(t, store.CreateDrep(nil, &drep))
+		seedDRepStake(t, store, testBytes(28, byte(i+0x20)), drep.Credential, models.DrepTypeAddrKeyHash, 1, byte(i+1))
 	}
 
 	for _, test := range []struct {
@@ -2258,16 +2259,14 @@ func TestCountActiveDRepsFiltersExpiredDReps(t *testing.T) {
 			"active DRep count at epoch %d",
 			test.epoch,
 		)
-		state, err := LoadDRepVotingState(
-			context.Background(),
-			dbadapter.New(db),
+		tally := &ProposalTally{}
+		require.NoError(t, tallyDRepVotes(t.Context(),
+			&TallyContext{DB: dbadapter.New(db), CurrentEpoch: test.epoch},
 			nil,
-			test.epoch,
-			false,
-		)
-		require.NoError(t, err)
-		assert.Len(t, state.Dreps, test.count,
-			"voting DRep set at epoch %d", test.epoch)
+			tally,
+		))
+		assert.Equal(t, uint64(test.count), tally.DRepTotalStake,
+			"voting stake at epoch %d", test.epoch)
 	}
 }
 

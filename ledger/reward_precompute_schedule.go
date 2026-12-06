@@ -29,7 +29,21 @@ import (
 type stakeRewardPrecomputeRetry struct {
 	epochEvent event.EpochTransitionEvent
 	cutoffSlot uint64
-	generation uint64
+	version    epochengine.RewardInputVersion
+}
+
+func (ls *LedgerState) rewardInputVersion() epochengine.RewardInputVersion {
+	return epochengine.RewardInputVersion{
+		Generation: ls.rewardInputGeneration.Load(),
+		Fence:      ls.rewardPrecomputeFence.Load(),
+	}
+}
+
+func (ls *LedgerState) rewardInputVersionCurrent(
+	version epochengine.RewardInputVersion,
+) bool {
+	return ls.rewardInputRollbackActive.Load() == 0 &&
+		version == ls.rewardInputVersion()
 }
 
 type rewardPrecomputeRollbackSnapshot struct {
@@ -153,7 +167,7 @@ func (ls *LedgerState) queueRewardPrecomputeLocked(
 func (ls *LedgerState) deferStakeRewardPrecompute(
 	newEpoch uint64,
 	cutoffSlot uint64,
-	generation uint64,
+	version epochengine.RewardInputVersion,
 ) {
 	if newEpoch == 0 {
 		return
@@ -163,11 +177,10 @@ func (ls *LedgerState) deferStakeRewardPrecompute(
 			NewEpoch: newEpoch - 1,
 		},
 		cutoffSlot: cutoffSlot,
-		generation: generation,
+		version:    version,
 	}
 	ls.rewardPrecomputeMu.Lock()
-	if ls.rewardInputRollbackActive.Load() != 0 ||
-		ls.rewardInputGeneration.Load() != generation {
+	if !ls.rewardInputVersionCurrent(version) {
 		ls.rewardPrecomputeMu.Unlock()
 		return
 	}
@@ -195,8 +208,7 @@ func (ls *LedgerState) maybeQueueStakeRewardPrecomputeRetry(
 		return
 	}
 	ls.rewardPrecomputeRetry = nil
-	if ls.rewardInputRollbackActive.Load() != 0 ||
-		retry.generation != ls.rewardInputGeneration.Load() {
+	if !ls.rewardInputVersionCurrent(retry.version) {
 		ls.rewardPrecomputeMu.Unlock()
 		return
 	}
@@ -280,6 +292,12 @@ func (ls *LedgerState) precomputeStakeRewardsAfterEpochTransition(
 		return nil
 	}
 
+	// The epoch dates are reward inputs too. Use this version for every
+	// read, write, and retry of the attempt, starting before the epoch read.
+	version := ls.rewardInputVersion()
+	if !ls.rewardInputVersionCurrent(version) {
+		return nil
+	}
 	var (
 		haveEpoch               bool
 		applicationBoundarySlot uint64
@@ -314,29 +332,32 @@ func (ls *LedgerState) precomputeStakeRewardsAfterEpochTransition(
 		newEpoch,
 		capturedSlot,
 		applicationBoundarySlot,
+		version,
 	)
 	if err != nil || handled {
 		return err
 	}
 	return ls.precomputeStakeRewardsSinglePass(
-		newEpoch, capturedSlot, applicationBoundarySlot,
+		newEpoch, capturedSlot, applicationBoundarySlot, version,
 	)
 }
 
 // precomputeStakeRewardsSinglePass precomputes a round the per-pool
 // precompute does not split -- a pre-Allegra or bootstrap round -- with the
 // single-pass calculation, in a read-only transaction, then persists it in a
-// short write transaction after re-checking its snapshot and rollback
-// generation under rewardPrecomputeWriteMu.
+// short write transaction after re-checking its snapshot and input version
+// under rewardPrecomputeWriteMu.
 func (ls *LedgerState) precomputeStakeRewardsSinglePass(
 	newEpoch uint64,
 	capturedSlot uint64,
 	applicationBoundarySlot uint64,
+	version epochengine.RewardInputVersion,
 ) error {
+	engine := ls.rewardPrecomputeEngine(&version)
 	var app *epochengine.StakeRewardApplication
 	readTxn := ls.ledgerDB().Begin(context.Background(), false)
 	if err := ls.ledgerDB().Run(readTxn, func(txn ledgerdb.Txn) error {
-		computed, ok, err := ls.engine().PrecomputeStakeRewardsCalculate(
+		computed, ok, err := engine.PrecomputeStakeRewardsCalculate(
 			txn,
 			newEpoch,
 			capturedSlot,
@@ -355,6 +376,10 @@ func (ls *LedgerState) precomputeStakeRewardsSinglePass(
 	}
 	ls.rewardPrecomputeWriteMu.Lock()
 	defer ls.rewardPrecomputeWriteMu.Unlock()
+	if ls.rewardPrecomputeBoundaryDone != nil ||
+		!ls.rewardInputVersionCurrent(version) {
+		return nil
+	}
 	writeTxn := ls.ledgerDB().Begin(context.Background(), true)
 	return ls.ledgerDB().Run(writeTxn, func(txn ledgerdb.Txn) error {
 		ldb := ls.ledgerDB()
@@ -374,9 +399,6 @@ func (ls *LedgerState) precomputeStakeRewardsSinglePass(
 		)
 		if err != nil || !guardOK {
 			return err
-		}
-		if ls.rewardPrecomputeBeforeSaveHook != nil {
-			ls.rewardPrecomputeBeforeSaveHook()
 		}
 		return ls.engine().SaveStakeRewardPrecompute(
 			ldb,

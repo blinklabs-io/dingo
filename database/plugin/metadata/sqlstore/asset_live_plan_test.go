@@ -113,7 +113,7 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 			store, policy, name := newAssetPlanStore(t, analyze)
 			holders := assetHolderGroups()
 			batch, batchArgs := assetQuantitiesQuery(
-				"dingo_uint64_sum(h.amount)",
+				store.assetQuantitySum(),
 				[]models.MintedAsset{
 					{PolicyId: policy, Name: name},
 					{PolicyId: policy, Name: append([]byte{}, 'x')},
@@ -126,7 +126,7 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 				args  []any
 			}{
 				{"asset quantity", assetQuantityQuery(
-					"dingo_uint64_sum(h.amount)",
+					store.assetQuantitySum(),
 				), []any{policy, name}},
 				{"asset quantities", batch, batchArgs},
 				{"asset holder address check",
@@ -136,10 +136,7 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 					`SELECT COUNT(*) FROM (SELECT 1` + holders +
 						`) AS holders`, []any{policy, name}},
 				{"asset holders page",
-					`SELECT ua.address, dingo_uint64_sum(a.amount)` +
-						` AS quantity` + holders +
-						` ORDER BY quantity DESC, ua.address DESC` +
-						` LIMIT ? OFFSET ?`,
+					store.assetHolderPageQuery(true),
 					[]any{policy, name, 10, 0}},
 				{"live utxos by asset", liveUtxosByAssetQuery(),
 					[]any{policy, name}},

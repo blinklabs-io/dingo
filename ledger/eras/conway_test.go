@@ -20,7 +20,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -31,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -38,16 +39,62 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/blinklabs-io/plutigo/builtin"
-	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/blinklabs-io/plutigo/syn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCalculateEtaVConwayAcceptsLeiosDijkstraHeader(t *testing.T) {
+	raw := testutil.ExtendConwayHeaderWithLeios(
+		t,
+		testutil.BuildDecodableConwayBlockBytes(t, 42, 7),
+	)
+	block, err := models.DecodeConwayBlock(raw)
+	require.NoError(t, err)
+	prev := bytes.Repeat([]byte{0x42}, 32)
+
+	got, err := CalculateEtaVConway(nil, prev, block)
+	require.NoError(t, err)
+	want, err := CombineNonceBytes(
+		prev,
+		praosVRFNonceValue(
+			block.Header().(*dijkstra.DijkstraBlockHeader).Body.VrfResult.Output,
+		),
+	)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// The phase-2 fixtures supply script inputs and protocol parameters. Run the
+// production redeemer and execution checks without the other UTXOW rules.
+func validateConwayPlutusFixture(
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) error {
+	plutusCtx, err := newConwayPlutusValidationContext(tx, ls)
+	if err != nil {
+		return err
+	}
+	if err := validateConwayRequiredPlutusRedeemers(
+		tx,
+		plutusCtx.scriptInputs,
+		plutusCtx.inputs,
+		plutusCtx.assetMint,
+		plutusCtx.redeemers,
+	); err != nil {
+		return validatePlutusOutcome(tx, err)
+	}
+	return validatePlutusOutcome(
+		tx, validateTxPlutusConwayWithContext(tx, ls, pp, plutusCtx),
+	)
+}
 
 // stakeRegisteredLedgerState wraps mockLedgerState so a test can report a
 // stake credential as registered while leaving DRepRegistration at its
@@ -934,16 +981,13 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	)
 
 	t.Run("evaluation context failure stays local", func(t *testing.T) {
-		orig := newEvalContextFunc
-		t.Cleanup(func() { newEvalContextFunc = orig })
-		evalErr := errors.New("evaluation context unavailable")
-		newEvalContextFunc = func(
-			lang.LanguageVersion,
-			cek.ProtoVersion,
-			[]int64,
-		) (*cek.EvalContext, error) {
-			return nil, evalErr
-		}
+		costModel := defaultMachineCostModel(t, lang.LanguageVersionV1)
+		startupCPU := slices.Index(
+			lang.GetParamNamesForVersion(lang.LanguageVersionV1),
+			"cekStartupCost-exBudgetCPU",
+		)
+		require.GreaterOrEqual(t, startupCPU, 0)
+		costModel[startupCPU] = -1
 		err := ValidateTxConway(
 			tx,
 			0,
@@ -957,11 +1001,12 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 					Memory: 1_000_000,
 				},
 				CostModels: map[uint][]int64{
-					0: defaultMachineCostModel(t, lang.LanguageVersionV1),
+					0: costModel,
 				},
 			},
 		)
-		require.ErrorIs(t, err, evalErr)
+		require.ErrorContains(t, err, "build evaluation context")
+		require.ErrorContains(t, err, "cekStartupCost-exBudgetCPU is -1")
 		require.False(t, IsSemanticRuleValidationError(err))
 	})
 }
@@ -1771,15 +1816,14 @@ func singleValidationRule(
 	return nil
 }
 
-// Mainnet parameters for the fixture's epoch. The transaction is in epoch 653;
-// epochs 652 and 653 carry an identical protocol version and cost model, so one
-// parameter file serves the block and its inputs.
+// The fixture transaction is in epoch 653 at slot 196,783,015. Epochs 652 and
+// 653 share a protocol version and cost model, so one parameter file serves
+// the block and its inputs.
 const (
 	mainnetFixtureTxFile    = "mainnet-conway-tx-2d295dbf.cbor"
 	mainnetFixtureInputFile = "mainnet-conway-inputs-2d295dbf.cbor"
 	mainnetFixtureCostFile  = "mainnet-costmodels-pv11-epoch653.json"
 	mainnetFixtureTxId      = "2d295dbffc2898b14ccc9b359a342305006fdcf6ccd7907b444419520a98f351"
-	mainnetFixtureSlot      = 196_783_015
 	mainnetProtoMajor       = 11
 	mainnetProtoMinor       = 0
 	mainnetMaxTxExMem       = 16_500_000
@@ -1973,7 +2017,7 @@ func TestValidateTxPlutusConwayMainnetStorageDecodedUtxos(t *testing.T) {
 	// succeed within its declared execution budget.
 	require.NoError(
 		t,
-		ValidateTxPlutusConway(tx, mainnetFixtureSlot, ls, pp),
+		validateConwayPlutusFixture(tx, ls, pp),
 	)
 
 	// cardano-node computed the declared budgets with the reference
@@ -2060,21 +2104,25 @@ var preprodPlutusFixtures = []preprodPlutusFixture{
 // bytes the block producer's evaluator saw.
 type preprodLedgerState struct {
 	*mockLedgerState
+	clockShift time.Duration
 }
 
-func (preprodLedgerState) SlotToTime(slot uint64) (time.Time, error) {
+func (ls preprodLedgerState) SlotToTime(slot uint64) (time.Time, error) {
+	ls.slotToTimeCalls++
 	if slot < preprodByronSlots {
 		return time.Unix(
 			preprodSystemStart+int64(slot)*preprodByronSlotSecs,
 			0,
-		).UTC(), nil
+		).UTC().Add(ls.clockShift), nil
 	}
 	byronEnd := int64(preprodSystemStart) +
 		int64(preprodByronSlots)*preprodByronSlotSecs
-	return time.Unix(byronEnd+int64(slot-preprodByronSlots), 0).UTC(), nil
+	return time.Unix(byronEnd+int64(slot-preprodByronSlots), 0).
+		UTC().Add(ls.clockShift), nil
 }
 
-func (preprodLedgerState) TimeToSlot(t time.Time) (uint64, error) {
+func (ls preprodLedgerState) TimeToSlot(t time.Time) (uint64, error) {
+	t = t.Add(-ls.clockShift)
 	byronEnd := int64(preprodSystemStart) +
 		int64(preprodByronSlots)*preprodByronSlotSecs
 	if t.Unix() < byronEnd {
@@ -2307,9 +2355,8 @@ func TestEvaluateTxConwayPreprodSerialiseData(t *testing.T) {
 
 	// Block validation constructs its own redeemer rather than using the
 	// evaluator's TxInfo. Exercise that entry point with the same wire data.
-	require.NoError(t, ValidateTxPlutusConway(
+	require.NoError(t, validateConwayPlutusFixture(
 		tx,
-		133016611,
 		ls,
 		preprodFixtureProtocolParams(t),
 	))
@@ -2530,7 +2577,7 @@ func TestValidateTxPlutusConwayPreviewWithdrawalOracle(t *testing.T) {
 
 	// The network accepted this block, so every script in it must succeed
 	// within its declared execution budget.
-	require.NoError(t, ValidateTxPlutusConway(tx, blk.SlotNumber(), ls, pp))
+	require.NoError(t, validateConwayPlutusFixture(tx, ls, pp))
 
 	// A correct serialiseData encoding must still reject a payload the oracle
 	// key did not sign, so flipping one bit of the redeemer's signature has to
@@ -2542,7 +2589,7 @@ func TestValidateTxPlutusConwayPreviewWithdrawalOracle(t *testing.T) {
 	tamperedTxCbor[sigOffset] ^= 0x01
 	tamperedTx, err := conway.NewConwayTransactionFromCbor(tamperedTxCbor)
 	require.NoError(t, err)
-	err = ValidateTxPlutusConway(tamperedTx, blk.SlotNumber(), ls, pp)
+	err = validateConwayPlutusFixture(tamperedTx, ls, pp)
 	require.ErrorContains(
 		t,
 		err,
@@ -3301,9 +3348,8 @@ func TestConwayWithdrawalOrderPlacesScriptCredentialFirst(t *testing.T) {
 		withdrawals map[*lcommon.Address]*big.Int,
 		redeemers lcommon.TransactionWitnessRedeemers,
 	) error {
-		return ValidateTxPlutusConway(
+		return validateConwayPlutusFixture(
 			newTx(withdrawals, redeemers),
-			0,
 			newMockLedgerState(),
 			&conway.ConwayProtocolParameters{},
 		)

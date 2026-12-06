@@ -19,10 +19,13 @@ import (
 	"database/sql"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // replayQueue queues the spends and the address_transaction rows of a
@@ -40,11 +43,19 @@ import (
 //     queued: the read barrier (barrierQueryer) writes them first.
 //   - The outputs of a transaction applied for the first time, whose
 //     identity row the batch inserted, have no stored row to conflict with.
-//     On SQLite they take row ids continuing the utxo sequence, in the order
-//     the per-row inserts would take them, and are written together. While
-//     outputs are queued, every statement that names utxo or a table keyed
-//     by an output's row id writes them first (barrierQueryer), so no other
-//     insert takes a reserved id and every reader sees them.
+//     They take row ids above every id the utxo sequence has handed out, in
+//     the order the per-row inserts would take them, and are written
+//     together. While outputs are queued, every statement that names utxo or
+//     a table keyed by an output's row id writes them first
+//     (barrierQueryer), so no other insert of the batch's transaction takes
+//     an id below a queued one and every reader sees them. Reserved ids are
+//     discarded whenever nothing is queued, because an insert since may
+//     have taken a higher one.
+//   - The collateral and reference edges of the batch's transactions are
+//     written with the queue, an output the batch created resolved in
+//     memory and any other by the same lookup. While edges are queued,
+//     every statement that names an edge table writes them first
+//     (barrierQueryer).
 //   - Nothing reads applied_transaction while application rows are queued,
 //     except an insert or update of utxo, which writes an output of the
 //     transaction being applied: it binds that transaction's position as
@@ -66,6 +77,11 @@ type replayQueue struct {
 	// stagedAddresses are the address rows of the transaction being written,
 	// which commit queues.
 	stagedAddresses *pendingAddresses
+	// edges holds the collateral and reference edges, in application order,
+	// until they are written; stagedEdges are those of the transaction being
+	// written, which commit queues.
+	edges       []pendingEdge
+	stagedEdges []pendingEdge
 	// applied holds the queued application rows, in application order, and
 	// appliedAt indexes them by transaction row id. appliedIDs holds every
 	// transaction the batch applied, written or not.
@@ -79,9 +95,12 @@ type replayQueue struct {
 	// written; stagedOutputs are those of the transaction being written,
 	// which commit queues. stagedFresh reports that the transaction being
 	// written may stage its outputs.
-	queuedOutputs  replayOutputs
-	stagedOutputs  replayOutputs
-	stagedFresh    bool
+	queuedOutputs replayOutputs
+	stagedOutputs replayOutputs
+	stagedFresh   bool
+	// outputIDs are PostgreSQL utxo ids drawn from the sequence and not
+	// yet assigned, ascending.
+	outputIDs      []int64
 	writingOutputs bool
 	writing        bool
 	err            error
@@ -126,6 +145,140 @@ SELECT MAX(
     COALESCE((SELECT MAX(id) FROM utxo), 0)
 )`
 
+// reserveUtxoIDsSQL draws utxo ids from the PostgreSQL sequence. The table
+// name is bound rather than written: a statement naming utxo would make the
+// read barrier write the queued outputs first, which this one does not
+// need.
+const reserveUtxoIDsSQL = `-- name: ReserveUtxoIDs :many
+SELECT nextval(pg_get_serial_sequence(?, 'id')) FROM generate_series(1, ?)`
+
+// replayOutputIDBlock is the fewest ids one PostgreSQL reservation draws, so
+// a batch draws ids once per block of outputs. Ids left unassigned when
+// nothing is queued are never used.
+const replayOutputIDBlock = 1024
+
+// mysqlAutoIncrementPattern reads the AUTO_INCREMENT table option, the
+// next id InnoDB hands out, from SHOW CREATE TABLE. information_schema
+// reports a cached copy, and the table has no option before its first id.
+var mysqlAutoIncrementPattern = regexp.MustCompile(
+	`\bAUTO_INCREMENT=([0-9]+)`,
+)
+
+// reserveReplayOutputIDs returns n utxo row ids, ascending and above every
+// id an insert has taken, for outputs b stages. SQLite and MySQL continue
+// the sequence past the last queued id, reading it whenever nothing is
+// queued; an explicit id there advances the sequence for later inserts.
+// PostgreSQL draws the ids from its sequence, which later inserts then
+// skip.
+func (s *Store) reserveReplayOutputIDs(
+	ctx context.Context,
+	db queryer,
+	b *replayQueue,
+	n int,
+) ([]int64, error) {
+	if n == 0 {
+		return []int64{}, nil
+	}
+	queued := b.queuedOutputs.rows
+	if len(queued) == 0 {
+		b.outputIDs = nil
+	}
+	if s.dialect.Name() == "postgres" {
+		ids := make([]int64, 0, n)
+		for len(ids) < n {
+			pool := b.outputIDs
+			if len(pool) == 0 {
+				var err error
+				pool, err = s.drawUtxoIDs(
+					ctx, db, max(n-len(ids), replayOutputIDBlock),
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+			take := min(n-len(ids), len(pool))
+			ids = append(ids, pool[:take]...)
+			b.outputIDs = pool[take:]
+		}
+		return ids, nil
+	}
+	var last int64
+	if len(queued) > 0 {
+		last, _ = queued[len(queued)-1][0].(int64)
+	} else {
+		// With nothing queued, no reserved id is unwritten, so the
+		// sequence is the next insert's.
+		var err error
+		if last, err = s.lastUtxoID(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	ids := make([]int64, n)
+	for i := range ids {
+		last++
+		ids[i] = last
+	}
+	return ids, nil
+}
+
+// lastUtxoID reads the last utxo row id SQLite or MySQL has handed out.
+func (s *Store) lastUtxoID(ctx context.Context, db queryer) (int64, error) {
+	if s.dialect.Name() != "mysql" {
+		var last int64
+		if err := s.queryRowCached(ctx, db, utxoSequenceSQL).
+			Scan(&last); err != nil {
+			return 0, fmt.Errorf("read utxo id sequence: %w", err)
+		}
+		return last, nil
+	}
+	var table, definition string
+	if err := db.QueryRowContext(
+		ctx, "-- name: GetUtxoAutoIncrement :one\nSHOW CREATE TABLE utxo",
+	).Scan(&table, &definition); err != nil {
+		return 0, fmt.Errorf("read utxo id sequence: %w", err)
+	}
+	match := mysqlAutoIncrementPattern.FindStringSubmatch(definition)
+	if match == nil {
+		return 0, nil
+	}
+	next, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("read utxo id sequence: %w", err)
+	}
+	return next - 1, nil
+}
+
+// drawUtxoIDs draws n ids from the PostgreSQL utxo sequence, ascending.
+func (s *Store) drawUtxoIDs(
+	ctx context.Context,
+	db queryer,
+	n int,
+) ([]int64, error) {
+	rows, err := s.queryRowsCached(ctx, db, reserveUtxoIDsSQL, "utxo", n)
+	if err != nil {
+		return nil, fmt.Errorf("reserve utxo ids: %w", err)
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, n)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("reserve utxo ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reserve utxo ids: %w", err)
+	}
+	if len(ids) != n {
+		return nil, fmt.Errorf(
+			"reserve utxo ids: drew %d of %d", len(ids), n,
+		)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
 // stageReplayOutputs reserves row ids for the outputs of a transaction the
 // batch may stage them for and stages their rows. It queues their address
 // and asset rows on rows, as the per-row insert does, and reports every
@@ -137,14 +290,9 @@ func (s *Store) stageReplayOutputs(
 	utxos []*models.Utxo,
 	rows *rowBatch,
 ) ([]bool, error) {
-	var last int64
-	if queued := b.queuedOutputs.rows; len(queued) > 0 {
-		last, _ = queued[len(queued)-1][0].(int64)
-	} else if err := s.queryRowCached(ctx, db, utxoSequenceSQL).
-		Scan(&last); err != nil {
-		// With nothing queued, no reserved id is unwritten, so the
-		// sequence is the next insert's.
-		return nil, fmt.Errorf("read utxo id sequence: %w", err)
+	ids, err := s.reserveReplayOutputIDs(ctx, db, b, len(utxos))
+	if err != nil {
+		return nil, err
 	}
 	staged := replayOutputs{rows: make([][]any, 0, len(utxos))}
 	inserted := make([]bool, len(utxos))
@@ -153,11 +301,10 @@ func (s *Store) stageReplayOutputs(
 		if err != nil {
 			return nil, err
 		}
-		last++
 		staged.rows = append(
-			staged.rows, append([]any{last}, params.args()...),
+			staged.rows, append([]any{ids[i]}, params.args()...),
 		)
-		id := uint(last) //nolint:gosec // row ids are positive
+		id := uint(ids[i]) //nolint:gosec // row ids are positive
 		if err := s.queueUtxoRelations(
 			ctx, db, utxo, id, rows, &staged.relations,
 		); err != nil {
@@ -190,9 +337,12 @@ func (s *Store) writeReplayOutputs(
 		perStatement := max(
 			1, s.dialect.ParameterLimit()/replayUtxoInsertColumns,
 		)
-		for start := 0; start < len(queued.rows); start += perStatement {
-			end := min(start+perStatement, len(queued.rows))
-			chunk := queued.rows[start:end]
+		start := 0
+		for _, count := range statementRowCounts(
+			len(queued.rows), perStatement,
+		) {
+			chunk := queued.rows[start : start+count]
+			start += count
 			args := make([]any, 0, len(chunk)*replayUtxoInsertColumns)
 			for _, row := range chunk {
 				args = append(args, row...)
@@ -234,6 +384,142 @@ type pendingAddresses struct {
 	index         uint32
 	known         addressSet
 	unresolved    []models.UtxoId
+}
+
+// pendingEdge is a queued collateral or reference edge. utxoID is the output
+// the batch created, or 0 when the output is resolved when the queue is
+// written; row ids are positive.
+type pendingEdge struct {
+	shape         rowShape
+	ref           models.UtxoId
+	utxoID        int64
+	transactionID int64
+}
+
+var (
+	utxoCollateralEdgeShape = rowShape{
+		name:    "InsertUtxoCollateralEdgeBatch",
+		table:   utxoCollateralEdgeTable,
+		columns: []string{"utxo_id", "tx_id"},
+		suffix:  "ON CONFLICT (utxo_id, tx_id) DO NOTHING",
+	}
+	utxoReferenceEdgeShape = rowShape{
+		name:    "InsertUtxoReferenceEdgeBatch",
+		table:   utxoReferenceEdgeTable,
+		columns: []string{"utxo_id", "tx_id"},
+		suffix:  "ON CONFLICT (utxo_id, tx_id) DO NOTHING",
+	}
+)
+
+// stageEdges stages the collateral and reference edges of transaction
+// transactionID, in input order, each set naming an output once.
+func (b *replayQueue) stageEdges(
+	transactionID int64,
+	collateral, references []lcommon.TransactionInput,
+) {
+	b.stagedEdges = nil
+	for _, set := range []struct {
+		shape  rowShape
+		inputs []lcommon.TransactionInput
+	}{
+		{utxoCollateralEdgeShape, collateral},
+		{utxoReferenceEdgeShape, references},
+	} {
+		seen := make(map[overlayKey]struct{}, len(set.inputs))
+		for _, input := range set.inputs {
+			ref := models.UtxoId{Hash: input.Id().Bytes(), Idx: input.Index()}
+			key := newOverlayKey(ref.Hash, ref.Idx)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			edge := pendingEdge{
+				shape: set.shape, ref: ref, transactionID: transactionID,
+			}
+			if out, ok := b.outputs[key]; ok {
+				edge.utxoID = out.id
+			}
+			b.stagedEdges = append(b.stagedEdges, edge)
+		}
+	}
+}
+
+func (b *replayQueue) edgesDirty() bool {
+	return b != nil && len(b.edges) > 0
+}
+
+// unresolvedEdgeRefs returns the outputs queued edges name that the batch
+// did not create.
+func (b *replayQueue) unresolvedEdgeRefs() []models.UtxoId {
+	var refs []models.UtxoId
+	for _, edge := range b.edges {
+		if edge.utxoID == 0 {
+			refs = append(refs, edge.ref)
+		}
+	}
+	return refs
+}
+
+// writeReplayEdges writes the queued edges, resolving those of an output the
+// batch did not create from stored. An output with no stored row has no
+// edge, as the per-transaction insert finds none. The queue's outputs must
+// be written already.
+func (s *Store) writeReplayEdges(
+	ctx context.Context,
+	db queryer,
+	b *replayQueue,
+	stored map[string]utxoSpendTarget,
+) error {
+	// Taken off the queue first: the insert names an edge table, which
+	// would otherwise call back here.
+	edges := b.edges
+	b.edges = nil
+	var rows rowBatch
+	for _, edge := range edges {
+		id := edge.utxoID
+		if id == 0 {
+			target, ok := stored[utxoIdentityKey(edge.ref.Hash, edge.ref.Idx)]
+			if !ok {
+				continue
+			}
+			id = target.id
+		}
+		rows.add(edge.shape, id, edge.transactionID)
+	}
+	return rows.flush(ctx, db, s, s.dialect.ParameterLimit())
+}
+
+// writeQueuedEdges writes accumulator's queued edges on their own, for a
+// statement that names an edge table before the queue is written.
+func (s *Store) writeQueuedEdges(
+	ctx context.Context,
+	db queryer,
+	accumulator *transactionBatchAccumulator,
+) error {
+	b := accumulator.replay
+	if !b.edgesDirty() {
+		return nil
+	}
+	if b.err != nil {
+		return b.err
+	}
+	err := func() error {
+		// An edge may name a queued output's row id.
+		if err := s.writeReplayOutputs(ctx, db, accumulator); err != nil {
+			return err
+		}
+		stored, err := s.lookupUtxoSpendTargets(
+			ctx, db, b.unresolvedEdgeRefs(),
+		)
+		if err != nil {
+			return err
+		}
+		return s.writeReplayEdges(ctx, db, b, stored)
+	}()
+	if err != nil {
+		b.err = err
+	}
+	return err
 }
 
 // pendingSpend is a queued spend. output is nil when the spent output was
@@ -484,6 +770,8 @@ func (b *replayQueue) commit(
 			b.addresses = append(b.addresses, staged)
 		}
 	}
+	b.edges = append(b.edges, b.stagedEdges...)
+	b.stagedEdges = nil
 	for _, spend := range staged {
 		b.spenders[newOverlayKey(spend.ref.Hash, spend.ref.Idx)] = spend.spender
 	}
@@ -523,7 +811,8 @@ func (s *Store) writeReplay(
 	if b.err != nil {
 		return b.err
 	}
-	if len(b.pending) == 0 && (!final || len(b.addresses) == 0) {
+	if len(b.pending) == 0 &&
+		(!final || (len(b.addresses) == 0 && len(b.edges) == 0)) {
 		return nil
 	}
 	b.writing = true
@@ -538,6 +827,7 @@ func (s *Store) writeReplay(
 		for _, pending := range b.addresses {
 			refs = append(refs, pending.unresolved...)
 		}
+		refs = append(refs, b.unresolvedEdgeRefs()...)
 	}
 	err := func() error {
 		// A queued spend may name a queued output's row id.
@@ -553,6 +843,7 @@ func (s *Store) writeReplay(
 		}
 		if final {
 			queueReplayAddresses(&accumulator.rows, b.addresses, stored)
+			return s.writeReplayEdges(ctx, db, b, stored)
 		}
 		return nil
 	}()
@@ -682,6 +973,7 @@ func (b *replayQueue) clone() *replayQueue {
 		pending:    slices.Clone(b.pending),
 		addresses:  slices.Clone(b.addresses),
 		addressAt:  maps.Clone(b.addressAt),
+		edges:      slices.Clone(b.edges),
 		applied:    slices.Clone(b.applied),
 		appliedAt:  maps.Clone(b.appliedAt),
 		appliedIDs: maps.Clone(b.appliedIDs),
@@ -690,6 +982,7 @@ func (b *replayQueue) clone() *replayQueue {
 			rows:      slices.Clone(b.queuedOutputs.rows),
 			relations: b.queuedOutputs.relations.clone(),
 		},
-		err: b.err,
+		outputIDs: slices.Clone(b.outputIDs),
+		err:       b.err,
 	}
 }

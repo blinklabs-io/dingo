@@ -141,6 +141,15 @@ func rolledBackBlockHold(store *indexerdb.Store) database.RolledBackBlockHold {
 	}
 }
 
+// indexerMoved runs after each writer pass that moved the IndexerDB's tip. A
+// catch-up from genesis runs behind a ledger already at its tip, so no epoch
+// transition refreshes the planner statistics while the IndexerDB's tables
+// grow; the request asks for a growth-gated pass instead.
+func (n *Node) indexerMoved() {
+	n.releaseRolledBackBlocks()
+	n.indexerPlannerStatsMgr.Load().RequestCatchUp()
+}
+
 // releaseRolledBackBlocks lets the ledger delete the rolled-back bodies the
 // IndexerDB no longer needs. The writer calls it from its own goroutine, so
 // the release runs on one of its own, at most one at a time: a pass that
@@ -197,7 +206,7 @@ func (n *Node) buildIndexerWriter(
 		PledgeLeverage:             n.config.pledgeLeverage,
 		FullPotRewardsEnabled:      n.config.fullPotRewardsEnabled,
 		Fatal:                      n.cancelForFatal,
-		Moved:                      n.releaseRolledBackBlocks,
+		Moved:                      n.indexerMoved,
 	})
 	if err != nil {
 		return nil, nil, errors.Join(
@@ -367,7 +376,29 @@ func (c *indexerMeshChain) Tip() ochainsync.Tip {
 // no UTxO, datum or transaction rows to read.
 func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 	if n.indexerDB == nil {
-		return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
+		datumEnabled := n.storageFeatureEnabled(
+			plugin.StorageFeatureDatumIndex,
+		)
+		txEnabled := n.storageFeatureEnabled(
+			plugin.StorageFeatureTxHistoryBackfill,
+		)
+		if !datumEnabled && !txEnabled {
+			return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
+		}
+		backfill := n.storageFeatureBackfill.Load()
+		ready := func(kind utxorpc.ReadinessKind) (bool, error) {
+			if backfill == nil {
+				return false, nil
+			}
+			return backfill.readiness(kind)
+		}
+		return utxorpc.NewFeatureLedgerQueryDatabase(
+			n.ledgerState,
+			n.datumIndexDB,
+			datumEnabled,
+			txEnabled,
+			ready,
+		)
 	}
 	return utxorpc.NewIndexerQueryDatabase(
 		n.indexerDB, n.indexerStore, n.apiReadiness(),

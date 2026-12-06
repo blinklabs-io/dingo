@@ -129,12 +129,8 @@ func (n *Node) configuredShutdownTimeout() time.Duration {
 	return 30 * time.Second
 }
 
-var closeOuroborosInstance = func(ouro *ouroborosPkg.Ouroboros) error {
-	return ouro.Close()
-}
-
-var closeOuroborosForShutdown = func(ouro *ouroborosPkg.Ouroboros) error {
-	err := closeOuroborosInstance(ouro)
+func closeOuroborosForShutdown(ouro *ouroborosPkg.Ouroboros) error {
+	err := ouro.Close()
 	if errors.Is(err, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
 		return errors.Join(errStorageDrainUnconfirmed, err)
 	}
@@ -183,13 +179,6 @@ func (n *Node) shutdownPhase1ComponentStops() []namedStop {
 		},
 	}, n.quiesceComponentStops()...)
 }
-
-// componentStopsForShutdownPhase1 is (*Node).shutdownPhase1ComponentStops,
-// indirected through a variable so a shutdown-level test can inject a stop
-// that blocks until released -- the same seam componentStopsForQuiesce uses,
-// and for the same reason: none of these components can be made to block
-// from outside the package.
-var componentStopsForShutdownPhase1 = (*Node).shutdownPhase1ComponentStops
 
 func (n *Node) shutdown() error {
 	shutdownTimeout := n.configuredShutdownTimeout()
@@ -266,13 +255,22 @@ func (n *Node) shutdown() error {
 	// a goroutine using ledger state or the database failed to finish; phase 3
 	// then skips closing both.
 	storageDrainConfirmed := true
-	for _, cs := range componentStopsForShutdownPhase1(n) {
+	historyExpiryDrainConfirmed := true
+	for _, cs := range n.shutdownPhase1ComponentStops() {
 		if cs.name == "block producer credentials" && !storageDrainConfirmed {
+			continue
+		}
+		if cs.name == "storage feature backfill" &&
+			!historyExpiryDrainConfirmed {
 			continue
 		}
 		if stopErr := stopWithDeadline(
 			max(time.Until(deadline), 0), cs.name, cs.stop,
 		); stopErr != nil {
+			if cs.name == "history expiry" &&
+				errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				historyExpiryDrainConfirmed = false
+			}
 			if errors.Is(stopErr, errStorageDrainUnconfirmed) {
 				storageDrainConfirmed = false
 			}
@@ -342,13 +340,6 @@ func (n *Node) shutdown() error {
 				fmt.Errorf("block promotion shutdown: %w", stopErr))
 		}
 	}
-	if n.historyExpiry != nil {
-		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
-			err = errors.Join(
-				err,
-				fmt.Errorf("history expiry shutdown: %w", stopErr))
-		}
-	}
 
 	// API providers are stopped before consumers and stateful dependencies.
 	if n.pluginHost != nil {
@@ -415,7 +406,6 @@ func (n *Node) shutdown() error {
 		}
 		err = errors.Join(err, stopErr)
 	}
-
 	n.config.logger.Info(
 		"shutdown phase 1 complete",
 		"elapsed", time.Since(shutdownStart).Round(time.Millisecond),
@@ -569,6 +559,15 @@ func (n *Node) shutdown() error {
 				"skipping indexer database close because a storage user drain was not confirmed",
 			)
 		} else if closeErr := n.closeIndexerDatabase(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	if n.datumIndexDB != nil {
+		if !storageDrainConfirmed {
+			n.config.logger.Error(
+				"skipping datum index close because a storage user drain was not confirmed",
+			)
+		} else if closeErr := n.closeStorageFeatureStores(); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}

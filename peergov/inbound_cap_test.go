@@ -53,11 +53,13 @@ func TestInboundArrivalAtPeerCapReleasesConnectionSlots(t *testing.T) {
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Stop)
 	_, inboundCh := bus.Subscribe(connmanager.InboundConnectionEventType)
+	_, closedCh := bus.Subscribe(connmanager.ConnectionClosedEventType)
 	connMgr := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{
-			Logger:       logger,
-			PromRegistry: prometheus.NewRegistry(),
-			EventBus:     bus,
+			Logger:              logger,
+			PromRegistry:        prometheus.NewRegistry(),
+			EventBus:            bus,
+			MaxConnectionsPerIP: 1,
 			Listeners: []connmanager.ListenerConfig{{
 				Listener: ln,
 				ConnectionOpts: []ouroboros.ConnectionOptionFunc{
@@ -74,16 +76,25 @@ func TestInboundArrivalAtPeerCapReleasesConnectionSlots(t *testing.T) {
 		_ = connMgr.Stop(context.Background())
 	})
 
-	raw, err := net.Dial("tcp", ln.Addr().String())
-	require.NoError(t, err)
-	client, err := ouroboros.New(
-		ouroboros.WithConnection(raw),
-		ouroboros.WithNetworkMagic(magic),
-		ouroboros.WithNodeToNode(true),
-		ouroboros.WithFullDuplex(true),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	dial := func() error {
+		raw, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			return err
+		}
+		client, err := ouroboros.New(
+			ouroboros.WithConnection(raw),
+			ouroboros.WithNetworkMagic(magic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithFullDuplex(true),
+		)
+		if err != nil {
+			_ = raw.Close()
+			return err
+		}
+		t.Cleanup(func() { _ = client.Close(context.Background()) })
+		return nil
+	}
+	require.NoError(t, dial())
 
 	arrival := testutil.RequireReceive(
 		t, inboundCh, testutil.AsyncWait, "inbound connection event",
@@ -91,9 +102,8 @@ func TestInboundArrivalAtPeerCapReleasesConnectionSlots(t *testing.T) {
 	data, ok := arrival.Data.(connmanager.InboundConnectionEvent)
 	require.True(t, ok)
 	require.NotNil(t, connMgr.GetConnectionById(data.ConnectionId))
-	const ipKey = "127.0.0.1"
 	require.Equal(t, 1, connMgr.InboundCount(), "slot held before arrival")
-	require.Equal(t, 1, connMgr.IPConnCount(ipKey), "ip slot held before arrival")
+	require.Error(t, dial(), "same IP is at its connection limit")
 
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:       logger,
@@ -119,16 +129,17 @@ func TestInboundArrivalAtPeerCapReleasesConnectionSlots(t *testing.T) {
 	assert.Equal(t, float64(1), promtestutil.ToFloat64(
 		pg.metrics.inboundLifecycle.WithLabelValues("rejected"),
 	))
-	testutil.WaitForCondition(
-		t,
-		func() bool {
-			return connMgr.GetConnectionById(data.ConnectionId) == nil &&
-				connMgr.InboundCount() == 0 &&
-				connMgr.IPConnCount(ipKey) == 0
-		},
-		rejectedCloseWait,
-		"cap-rejected connection must release its inbound and per-IP slots",
+	closed := testutil.RequireReceive(
+		t, closedCh, rejectedCloseWait, "cap-rejected connection closes",
 	)
+	closedData, ok := closed.Data.(connmanager.ConnectionClosedEvent)
+	require.True(t, ok)
+	require.Equal(t, data.ConnectionId, closedData.ConnectionId)
+	require.Nil(t, connMgr.GetConnectionById(data.ConnectionId))
 	assert.Equal(t, 0, connMgr.InboundCount())
-	assert.Equal(t, 0, connMgr.IPConnCount(ipKey))
+
+	require.NoError(t, dial(), "same IP can use the released slot")
+	testutil.RequireReceive(
+		t, inboundCh, testutil.AsyncWait, "replacement connection admitted",
+	)
 }

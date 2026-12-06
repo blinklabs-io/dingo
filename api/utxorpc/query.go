@@ -30,10 +30,11 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
-	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	dledger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -472,7 +473,7 @@ func (s *queryServiceServer) ReadUtxos(
 		"Got a ReadUtxos request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(indexerdb.KindCurrent); err != nil {
+	if err := s.requireReady(ReadinessCurrent); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -508,11 +509,12 @@ func (s *queryServiceServer) ReadUtxos(
 		utxoByRef[utxoRefKey(utxos[i].TxId, utxos[i].OutputIdx)] = &utxos[i]
 	}
 
-	// Get UTxOs from ledger
+	// A spent or unknown output is left out of the response rather than
+	// failing the request, as cardano-node and Dolos do.
 	for _, txo := range keys {
 		utxo, ok := utxoByRef[utxoRefKey(txo.GetHash(), txo.GetIndex())]
 		if !ok {
-			return nil, database.ErrUtxoNotFound
+			continue
 		}
 		charge := s.version.storedBytesCharge(len(utxo.Cbor))
 		if !budget.fits(charge) {
@@ -633,36 +635,75 @@ func (s *queryServiceServer) SearchUtxos(
 	}
 	effectiveMax := effectiveSearchUtxosMaxItems(maxItems, maxAllowed)
 
-	addressPattern, assetPattern := extractSearchPredicatePatterns(predicate)
-
-	// Address resolution for the query:
-	// - MatchAllAddresses → scan all live UTxOs (nil predicate, or asset-only predicate);
-	//   still limited by max_items and optional asset filter.
-	// - predicate != nil with address pattern but no decodable address fields → empty result.
-	// - predicate != nil with one or more decoded addresses → OR of those constraints.
-	matchAllAddresses := searchUtxosMatchAllAddresses(
-		predicate,
-		addressPattern,
-		assetPattern,
+	var (
+		matchAllAddresses bool
+		addressPatterns   []models.UtxoAddressPattern
+		filterByAsset     bool
+		assetPolicy       []byte
+		assetName         []byte
+		anyAsset          []models.UtxoAssetPattern
+		outputFilter      func(gledger.TransactionOutput) bool
 	)
-
-	addressPatterns, err := searchUtxoAddressPatterns(addressPattern)
-	if err != nil {
-		return nil, err
-	}
-
-	filterByAsset := assetPattern != nil
-	var assetPolicy []byte
-	var assetName []byte
-	if filterByAsset {
-		assetPolicy = assetPattern.GetPolicyId()
-		if len(assetPolicy) == 0 {
-			return nil, connect.NewError(
-				connect.CodeInvalidArgument,
-				errors.New("asset pattern requires non-empty policy id"),
-			)
+	if node := utxoPredicateFromProto(predicate); node != nil &&
+		!node.plainMatch() {
+		// not, all_of and any_of have no query form: read a superset of the
+		// outputs the predicate can match through the query's address and
+		// asset fields, and evaluate the predicate on each one.
+		candidates, err := utxoPredicateCandidates(node, 0)
+		if err != nil {
+			return nil, err
 		}
-		assetName = assetPattern.GetAssetName()
+		matchAllAddresses = candidates.all
+		addressPatterns = candidates.patterns
+		anyAsset = candidates.assets
+		if !candidates.none() {
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return s.utxorpc.evalUtxoPredicate(out, node, 0) == predMatch
+			}
+		}
+	} else {
+		addressPattern, assetPattern := extractSearchPredicatePatterns(
+			predicate,
+		)
+		// Address resolution for a nil predicate or a lone match:
+		// - MatchAllAddresses → scan all live UTxOs (nil predicate, or
+		//   asset-only predicate); still limited by max_items and optional
+		//   asset filter.
+		// - address pattern but no decodable address fields → empty result.
+		// - one or more decoded addresses → OR of those constraints.
+		matchAllAddresses = searchUtxosMatchAllAddresses(
+			predicate,
+			addressPattern,
+			assetPattern,
+		)
+		addressPatterns, err = searchUtxoAddressPatterns(addressPattern)
+		if err != nil {
+			return nil, err
+		}
+		if len(addressPattern.GetPaymentPart()) > 0 {
+			// The payment index keys a Byron output by its root, which
+			// exact-address reads rely on, so the read returns Byron
+			// candidates that a payment part must not match. Filtering
+			// them per candidate keeps pages full and cursors advancing.
+			// No index keys an output by a zero stake key hash, so a
+			// delegation part needs no such filter.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return addressHasPaymentPart(out.Address())
+			}
+		}
+		switch {
+		case assetPattern == nil:
+		case len(assetPattern.GetPolicyId()) == 0:
+			// A name alone, or no field, matches under every policy; the
+			// holdings of the matching identities still bound the read.
+			anyAsset = []models.UtxoAssetPattern{
+				utxoAssetPattern(assetPattern),
+			}
+		default:
+			filterByAsset = true
+			assetPolicy = assetPattern.GetPolicyId()
+			assetName = assetPattern.GetAssetName()
+		}
 	}
 
 	after, err := parseSearchUtxosStartToken(startToken)
@@ -679,7 +720,7 @@ func (s *queryServiceServer) SearchUtxos(
 	)
 	resp := &query.SearchUtxosResponse{}
 
-	if err := s.requireReady(indexerdb.KindCurrent); err != nil {
+	if err := s.requireReady(ReadinessCurrent); err != nil {
 		return nil, err
 	}
 
@@ -705,6 +746,8 @@ func (s *queryServiceServer) SearchUtxos(
 		FilterByAsset:     filterByAsset,
 		AssetPolicyID:     assetPolicy,
 		AssetName:         assetName,
+		AnyAsset:          anyAsset,
+		OutputFilter:      outputFilter,
 	}
 
 	page, err := s.utxorpc.queryDB().UtxosByAddressBoundedPage(
@@ -807,7 +850,7 @@ func (s *queryServiceServer) ReadData(
 		"Got a ReadData request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(indexerdb.KindHistory); err != nil {
+	if err := s.requireReady(ReadinessDatumIndex); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -923,7 +966,7 @@ func (s *queryServiceServer) ReadTx(
 		"Got a ReadTx request",
 		"hash_bytes", len(hash),
 	)
-	if err := s.requireReady(indexerdb.KindHistory); err != nil {
+	if err := s.requireReady(ReadinessTxHistory); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -961,23 +1004,34 @@ func (s *queryServiceServer) ReadTx(
 		)
 	}
 
-	transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(ctx, block)
+	transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(
+		ctx,
+		block,
+	)
 	if err != nil {
 		return nil, s.utxorpc.historyExpiredError(
 			fmt.Errorf("get block transactions: %w", err),
 		)
 	}
 
-	// Find the transaction by index first, then fall back to a hash scan.
+	// Find the transaction in ledger application order, which expands
+	// Dijkstra child levels before their enclosing transaction.
+	expanded := make([]lcommon.Transaction, 0, len(transactions))
+	for _, candidate := range transactions {
+		expanded = append(
+			expanded,
+			dledger.TransactionLevelsForApply(candidate)...,
+		)
+	}
 	var tx lcommon.Transaction
-	if int(txRecord.BlockIndex) < len(transactions) {
-		value := transactions[txRecord.BlockIndex]
+	if int(txRecord.BlockIndex) < len(expanded) {
+		value := expanded[txRecord.BlockIndex]
 		if bytes.Equal(value.Hash().Bytes(), hash) {
 			tx = value
 		}
 	}
 	if tx == nil {
-		for _, candidate := range transactions {
+		for _, candidate := range expanded {
 			if bytes.Equal(candidate.Hash().Bytes(), hash) {
 				tx = candidate
 				break

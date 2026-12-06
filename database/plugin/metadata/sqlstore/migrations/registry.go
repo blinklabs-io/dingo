@@ -96,6 +96,7 @@ const (
 	backfillCheckpointIdentitySchemaRelease             = "backfill-checkpoint-identity"
 	utxoStakingPartialIndexSchemaRelease                = "utxo-staking-partial-indexes"
 	rewardOutputCredentialPendingIndexSchemaRelease     = "reward-account-output-credential-pending-index"
+	boundaryReadPartialIndexesSchemaRelease             = "boundary-read-partial-indexes"
 	poolSnapshotVrfKeySchemaRelease                     = "pool-snapshot-vrf-key"
 	blockNonceSlotIndexSchemaRelease                    = "block-nonce-slot-leading-index"
 	rewardOutputIndexReshapeSchemaRelease               = "reward-account-output-index-reshape"
@@ -127,6 +128,11 @@ const (
 	poolLiveStakeFundedSchemaRelease                    = "pool-live-stake-funded"
 	indexerCborOffsetColumnsSchemaRelease               = "indexer-cbor-offset-columns"
 	utxoSpendRowsSchemaRelease                          = "utxo-spend-rows"
+	drepExpiringPowerSchemaRelease                      = "drep-expiring-power"
+	poolExpiringStakeSchemaRelease                      = "pool-expiring-stake"
+	mintedAssetSummarySchemaRelease                     = "minted-asset-summary"
+	addressTransactionReferenceOnlySchemaRelease        = "address-transaction-reference-only"
+	assetMintBurnEmptyNameSchemaRelease                 = "asset-mint-burn-empty-name"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -571,6 +577,12 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}
+		// MySQL has no partial indexes, so its open-span read stays on the
+		// credential index.
+		if version.Name == boundaryReadPartialIndexesSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
 		// MySQL has no partial indexes and keeps the full indexes its
 		// foreign keys require.
 		if version.Name == utxoSpenderPartialIndexSchemaRelease &&
@@ -690,6 +702,29 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = utxoSpendRowsBackfill(dialect)
 			migration.BatchSize = utxoSpendRowsBatchSize
+		}
+		if version.Name == drepExpiringPowerSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepExpiringPowerBackfill(dialect)
+		}
+		if version.Name == poolExpiringStakeSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolExpiringStakeBackfill
+		}
+		if version.Name == mintedAssetSummarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = mintedAssetSummaryBackfill
+			migration.BatchSize = mintedAssetSummaryBatchPolicies
+		}
+		if version.Name == addressTransactionReferenceOnlySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = addressTransactionReferenceOnlyBackfill
+			migration.BatchSize = addressTransactionReferenceOnlyBatchSize
+		}
+		if version.Name == assetMintBurnEmptyNameSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetMintBurnEmptyNameBackfill
+			migration.BatchSize = assetMintBurnEmptyNameBatchSize
 		}
 		ret = append(ret, migration)
 	}
@@ -2362,6 +2397,7 @@ func translateSchemaSQLInSchema(
 				"idx_applied_transaction_block_hash":  "applied_transaction",
 				"idx_utxo_address_address":            "utxo_address",
 				"idx_asset_holding_asset_id":          "asset_holding",
+				"idx_addr_tx_payment":                 "address_transaction",
 			} {
 				value = strings.ReplaceAll(
 					value,

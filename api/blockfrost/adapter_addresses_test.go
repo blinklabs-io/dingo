@@ -71,6 +71,7 @@ func seedAddressOutput(
 	spentBy []byte,
 ) *models.Transaction {
 	t.Helper()
+	credentialTag, _ := models.StakeCredentialTagFromAddress(addr)
 	tx := &models.Transaction{
 		Hash:  txHash,
 		Slot:  slot,
@@ -81,7 +82,7 @@ func seedAddressOutput(
 			PaymentKey:    addr.PaymentKeyHash().Bytes(),
 			PaymentScript: models.PaymentScriptFromAddress(addr),
 			StakingKey:    stakingKeyOf(addr),
-			CredentialTag: 0,
+			CredentialTag: credentialTag,
 			AddedSlot:     slot,
 			Amount:        types.Uint64(amount),
 			Assets:        assets,
@@ -90,13 +91,15 @@ func seedAddressOutput(
 	insertAdapterTransaction(t, raw, tx)
 	storePointerOutputCbor(t, db, txHash, 0, addr, amount)
 	// An API-mode writer stores the rendered address with the output.
-	_, err := raw.Exec(
-		`INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
-		[]byte(addr.String()),
+	var utxoID uint
+	err := raw.QueryRow(
+		"SELECT id FROM utxo WHERE tx_id = ? AND output_idx = 0",
 		tx.ID,
-	)
+	).Scan(&utxoID)
 	require.NoError(t, err)
+	require.NoError(t, db.Metadata().SetUtxoAddress(
+		utxoID, []byte(addr.String()), nil,
+	))
 	if spentBy != nil {
 		_, err := raw.Exec(
 			`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), ? FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
@@ -188,19 +191,109 @@ func TestNodeAdapterAddressAssetUTXOs(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, hex.EncodeToString(fill32(0x03)), rows[0].TxHash)
 
+	// An asset that exists but is not held here lists nothing; one never
+	// minted is not found, as Blockfrost reports it.
 	rows, total, err = adapter.AddressAssetUTXOs(
-		ctx, addr.String(), hex.EncodeToString(policy), []byte("missing"),
+		ctx, otherAddr.String(), hex.EncodeToString(policy), []byte("B"),
 		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.NoError(t, err)
 	require.Zero(t, total)
 	require.Empty(t, rows)
+	_, _, err = adapter.AddressAssetUTXOs(
+		ctx, addr.String(), hex.EncodeToString(policy), []byte("missing"),
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.ErrorIs(t, err, ErrAssetNotFound)
+
+	// "lovelace" selects the outputs holding no native asset.
+	rows, total, err = adapter.AddressAssetUTXOs(
+		ctx, addr.String(), lovelaceUnit, nil,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, rows, 1)
+	require.Equal(t, hex.EncodeToString(fill32(0x04)), rows[0].TxHash)
 
 	_, _, err = adapter.AddressAssetUTXOs(
 		ctx, "not-an-address", hex.EncodeToString(policy), []byte("A"),
 		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.ErrorIs(t, err, ErrInvalidAddress)
+}
+
+func paymentCredBech32(t *testing.T, payment []byte) string {
+	t.Helper()
+	data, err := bech32.ConvertBits(payment, 8, 5, true)
+	require.NoError(t, err)
+	cred, err := bech32.Encode("addr_vkh", data)
+	require.NoError(t, err)
+	return cred
+}
+
+// A bare payment credential lists the UTxOs of every address form carrying
+// it, each under its own address, as Blockfrost's paymentCred does.
+func TestNodeAdapterAddressUTXOsByPaymentCredential(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	enterprise, payment, _ := testKeyAddress(t, 0x41, 0)
+	base, _, _ := testKeyAddress(t, 0x41, 0x42)
+	unrelated, _, _ := testKeyAddress(t, 0x43, 0)
+	seedAddressOutput(
+		t, raw, db, enterprise, fill32(0x51), 1, 1_000_000, nil, nil,
+	)
+	seedAddressOutput(
+		t, raw, db, base, fill32(0x52), 2, 2_000_000, nil, nil,
+	)
+	seedAddressOutput(
+		t, raw, db, unrelated, fill32(0x53), 3, 3_000_000, nil, nil,
+	)
+
+	rows, total, err := adapter.AddressUTXOs(
+		context.Background(),
+		paymentCredBech32(t, payment),
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Len(t, rows, 2)
+	require.Equal(t, enterprise.String(), rows[0].Address)
+	require.Equal(t, base.String(), rows[1].Address)
+}
+
+// Blockfrost answers 404 for an address no output ever paid, but an empty
+// list for one whose outputs are all spent.
+func TestNodeAdapterAddressUTXOsUnseenAddress(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	spent, spentPayment, _ := testKeyAddress(t, 0x61, 0)
+	unseen, unseenPayment, _ := testKeyAddress(t, 0x62, 0)
+	insertAdapterTransaction(t, raw, &models.Transaction{
+		Hash: fill32(0x98), Slot: 5, Valid: true,
+	})
+	seedAddressOutput(t, raw, db, spent, fill32(0x63), 1, 1_000_000, nil,
+		fill32(0x98))
+	page := PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc}
+	ctx := context.Background()
+
+	for _, address := range []string{
+		spent.String(), paymentCredBech32(t, spentPayment),
+	} {
+		rows, _, err := adapter.AddressUTXOs(ctx, address, page)
+		require.NoError(t, err, address)
+		require.Empty(t, rows, address)
+	}
+	for _, address := range []string{
+		unseen.String(), paymentCredBech32(t, unseenPayment),
+	} {
+		_, _, err := adapter.AddressUTXOs(ctx, address, page)
+		require.ErrorIs(t, err, ErrAddressNotFound, address)
+		_, _, err = adapter.AddressAssetUTXOs(
+			ctx, address, lovelaceUnit, nil, page,
+		)
+		require.ErrorIs(t, err, ErrAddressNotFound, address)
+	}
 }
 
 func TestNodeAdapterAddressTotal(t *testing.T) {
@@ -486,6 +579,29 @@ func TestNodeAdapterAddressTransactionsRejectForeignNetwork(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidAddress)
 }
 
+// Transaction history parses addresses as the other address routes do: a
+// stake address has no payment part and is rejected, as Blockfrost does,
+// rather than listing nothing.
+func TestNodeAdapterAddressTransactionsRejectStakeAddress(t *testing.T) {
+	t.Parallel()
+	adapter, _, _ := newDBBackedAdapter(t)
+	stake, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeNoneKey,
+		lcommon.AddressNetworkTestnet,
+		nil,
+		bytes.Repeat([]byte{0x87}, lcommon.AddressHashSize),
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		context.Background(), stake.String(), TransactionRangeParams{
+			Pagination: PaginationParams{
+				Count: 10, Page: 1, Order: PaginationOrderAsc,
+			},
+		},
+	)
+	require.ErrorIs(t, err, ErrInvalidAddress)
+}
+
 func seedSummaryOutputs(
 	t *testing.T,
 	adapter *NodeAdapter,
@@ -628,6 +744,15 @@ func TestNodeAdapterAddressExtendedCapsEnrichment(t *testing.T) {
 	require.Len(t, got.Amount, 4)
 }
 
+// markAddressIndexIncomplete leaves the fixture reading legacy outputs
+// whose rendered address has not been backfilled.
+func markAddressIndexIncomplete(t *testing.T, db *database.Database) {
+	t.Helper()
+	require.NoError(t, db.SetSyncState(
+		"dingo:utxo-addresses:backfilled", "false", nil,
+	))
+}
+
 // seedSiblingOutputs stores count live outputs at sibling, each with its
 // output CBOR, at slots 1..count.
 func seedSiblingOutputs(
@@ -638,6 +763,7 @@ func seedSiblingOutputs(
 	count int,
 ) {
 	t.Helper()
+	markAddressIndexIncomplete(t, db)
 	siblingCbor, err := cbor.Encode(&shelley.ShelleyTransactionOutput{
 		OutputAddress: sibling,
 		OutputAmount:  1_000_000,
@@ -728,6 +854,35 @@ func TestNodeAdapterAddressBudgetCountsSiblingCandidates(t *testing.T) {
 	info, err := adapter.Address(context.Background(), addr.String())
 	require.NoError(t, err)
 	require.Equal(t, "2000000", info.Amount[0].Quantity)
+}
+
+func TestNodeAdapterAddressUsesCompleteExactIndex(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, _ := testKeyAddress(t, 0xd4, 0)
+	sibling, _, _ := testKeyAddress(t, 0xd4, 0xd5)
+	seedSummaryOutputs(t, adapter, raw, db, sibling, 5, nil)
+	indexedWithoutBlob := fill32(0xd6)
+	seedAddressOutput(
+		t, raw, db, addr, indexedWithoutBlob, 100, 2_000_000, nil, nil,
+	)
+	seedAddressOutput(
+		t, raw, db, addr, fill32(0xd7), 101, 3_000_000, nil, nil,
+	)
+	require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
+		return db.Blob().DeleteUtxo(txn.Blob(), indexedWithoutBlob, 0)
+	}))
+	adapter.summaryLimits = addressSummaryLimits{batch: 1, maxUtxos: 2}
+
+	got, err := adapter.Address(t.Context(), addr.String())
+	require.NoError(t, err)
+	require.Equal(t, []AddressAmountInfo{
+		{Unit: "lovelace", Quantity: "5000000"},
+	}, got.Amount)
+
+	adapter.summaryLimits = addressSummaryLimits{batch: 1, maxUtxos: 1}
+	_, err = adapter.Address(t.Context(), addr.String())
+	require.ErrorIs(t, err, ErrAddressSummaryTooLarge)
 }
 
 // A bare payment credential aggregates in SQL, and its distinct asset count
@@ -838,4 +993,51 @@ func TestNodeAdapterAddressTotalStopsOnCancelledContext(t *testing.T) {
 	cancel()
 	_, err := adapter.AddressTotal(cancelled, addr.String())
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A bare payment credential filtered by an asset or by lovelace lists the
+// matching outputs of every address form carrying it, each under its own
+// address, and pages them.
+func TestNodeAdapterAddressAssetUTXOsByPaymentCredential(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	enterprise, payment, _ := testKeyAddress(t, 0x71, 0)
+	base, _, _ := testKeyAddress(t, 0x71, 0x72)
+	other, _, _ := testKeyAddress(t, 0x73, 0)
+	policy := bytes.Repeat([]byte{0x74}, lcommon.AddressHashSize)
+	token := []models.Asset{{PolicyId: policy, Name: []byte("t"), Amount: 5}}
+	seedAddressOutput(t, raw, db, enterprise, fill32(0x81), 1, 1_000_000, token, nil)
+	seedAddressOutput(t, raw, db, base, fill32(0x82), 2, 2_000_000, token, nil)
+	seedAddressOutput(t, raw, db, base, fill32(0x83), 3, 3_000_000, nil, nil)
+	seedAddressOutput(t, raw, db, other, fill32(0x84), 4, 4_000_000, token, nil)
+	cred := paymentCredBech32(t, payment)
+	ctx := context.Background()
+
+	first, total, err := adapter.AddressAssetUTXOs(
+		ctx, cred, hex.EncodeToString(policy), []byte("t"),
+		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total, "both forms hold the asset; the other credential does not count")
+	require.Len(t, first, 1)
+	second, _, err := adapter.AddressAssetUTXOs(
+		ctx, cred, hex.EncodeToString(policy), []byte("t"),
+		PaginationParams{Count: 1, Page: 2, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Len(t, second, 1)
+	require.ElementsMatch(t,
+		[]string{enterprise.String(), base.String()},
+		[]string{first[0].Address, second[0].Address},
+	)
+
+	lovelace, total, err := adapter.AddressAssetUTXOs(
+		ctx, cred, lovelaceUnit, nil,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, total, "only the base address's output holds no asset")
+	require.Len(t, lovelace, 1)
+	require.Equal(t, base.String(), lovelace[0].Address)
+	require.Equal(t, "3000000", lovelace[0].Amount[0].Quantity)
 }

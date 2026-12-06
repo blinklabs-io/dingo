@@ -632,8 +632,9 @@ func runMithrilSyncWithRepair(
 		KeepChunks:              !cfg.HistoryExpiry.Enabled,
 		RepairLegacyRewardState: repairRewardState,
 		StoragePlugins: mithril.StoragePlugins{
-			Blob:     cfg.Plugins.Storage.Blob,
-			Metadata: cfg.Plugins.Storage.Metadata,
+			Blob:      cfg.Plugins.Storage.Blob,
+			Immutable: cfg.Plugins.Storage.Immutable,
+			Metadata:  cfg.Plugins.Storage.Metadata,
 		},
 		RunMode:         string(config.RunModeSync),
 		DatabaseWorkers: cfg.DatabaseWorkers,

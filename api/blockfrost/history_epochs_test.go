@@ -447,7 +447,7 @@ func TestNodeAdapterEpochsAfterAndBefore(t *testing.T) {
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(100, 1))
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
-	assert.Equal(t, []uint64{1, 0}, numbers(items), "nearest epoch first")
+	assert.Equal(t, []uint64{0, 1}, numbers(items), "a page lists epochs ascending")
 
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(1, 2))
 	require.NoError(t, err)
@@ -733,10 +733,11 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	stakes, total, err := fx.adapter.EpochStakes(ctx, 1, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
 	assert.Equal(t, 3, total, "the unregistered credential is not part of the distribution")
+	// db-sync's order: one slice of script then key credentials, reversed.
 	assert.Equal(t, []EpochStakeInfo{
+		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 		{StakeAddress: address(0, 0x01), PoolID: poolA, Amount: "700"},
 		{StakeAddress: address(1, 0x02), PoolID: poolA, Amount: "200"},
-		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 	}, stakes)
 	assert.Contains(t, address(1, 0x02), "stake_test17", "script credentials use the script stake address header")
 
@@ -744,7 +745,7 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)
 	require.Len(t, stakes, 1)
-	assert.Equal(t, "100", stakes[0].Amount)
+	assert.Equal(t, "200", stakes[0].Amount)
 
 	poolStakes, total, err := fx.adapter.EpochPoolStakes(ctx, 1, poolA, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
@@ -808,8 +809,13 @@ func TestEpochWindow(t *testing.T) {
 		{"after second page", 5, 8, true, PaginationParams{Count: 2, Page: 2}, 8, 1, 3},
 		{"after past end", 5, 8, true, PaginationParams{Count: 2, Page: 3}, 0, 0, 3},
 		{"after at tip", 8, 8, true, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
-		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 4, 5, 5},
-		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 2, 2, 5},
+		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 0, 5, 5},
+		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 1, 2, 5},
+		// Preview: /epochs/10/previous?count=5 lists epochs 5 to 9, and
+		// /epochs/121/previous lists 21 to 120.
+		{"before nearest page", 10, 1500, false, PaginationParams{Count: 5, Page: 1}, 5, 5, 10},
+		{"before default page", 121, 1500, false, PaginationParams{Count: 100, Page: 1}, 21, 100, 121},
+		{"before short last page", 121, 1500, false, PaginationParams{Count: 100, Page: 2}, 0, 21, 121},
 		{"before epoch zero", 0, 8, false, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
 		{"invalid page", 5, 8, true, PaginationParams{Count: 2, Page: 0}, 0, 0, 3},
 	} {
@@ -943,4 +949,53 @@ func TestNodeAdapterEpochOutputRejectsNegativeSubtotal(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestNodeAdapterEpochExcludesGenesisTransactions reads Preview epoch 0:
+// db-sync keeps the genesis distribution outside every epoch, so the genesis
+// transaction Dingo stores at slot 0 under the Byron genesis hash counts
+// toward neither the epoch's transactions nor its output. Blockfrost reports
+// tx_count 2 and output 59999998493362207.
+func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	genesis := mustHex(
+		"4843cf2e582b2f9ce37600e5ab4cc678991f988f8780fed05407f9537f7712bd",
+	)
+	first := mustHex(
+		"a8fa4293645facb2a0332f4dfc442dff3fc9ca021c95ee908df5d9605e3825be",
+	)
+	second := mustHex(
+		"e3ca57e8f323265742a8f4e79ff9af884c9ff8719bd4f7788adaea4c33ba07b6",
+	)
+	for _, tx := range []*models.Transaction{
+		{
+			Hash: genesis, Slot: 0, Valid: true,
+			BlockHash: mustHex(fx.adapter.ledgerState.CardanoNodeConfig().ByronGenesisHash),
+			Outputs: []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
+		},
+		{
+			Hash: first, Slot: 60, Valid: true, Fee: 200000,
+			BlockHash: mustHex("e19690d1a8ab6cab8ba342970bac8bc530a21425e011df916b1b84235217558c"),
+			Outputs:   []models.Utxo{{TxId: first, Amount: 29999999999800000}},
+		},
+		{
+			Hash: second, Slot: 320, Valid: true, Fee: 237793,
+			BlockHash: mustHex("f4217a065ec70a058315bdbf37f2f8809e3f91deb5edd96e81b2eecb28d10426"),
+			Outputs: []models.Utxo{
+				{TxId: second, OutputIdx: 0, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 1, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 2, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 3, Amount: 29699998493562207},
+			},
+		},
+	} {
+		insertAdapterTransaction(t, fx.raw, tx)
+	}
+
+	info, err := fx.adapter.Epoch(context.Background(), 0)
+	require.NoError(t, err)
+	assert.Equal(t, 2, info.TxCount)
+	assert.Equal(t, "59999998493362207", info.Output)
+	assert.Equal(t, "437793", info.Fees)
 }

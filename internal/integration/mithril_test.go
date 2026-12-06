@@ -100,8 +100,9 @@ func TestImportLedgerStateFromMithril(t *testing.T) {
 	defer snapshot.Close()
 	t.Logf("ledger state file: %s", snapshot.StatePath)
 
-	// Parse the snapshot
-	state, err := ledgerstate.ParseSnapshotFile(snapshot.State)
+	stateBytes, err := ledgerstate.ReadSnapshotFile(snapshot.State)
+	require.NoError(t, err, "reading snapshot")
+	state, err := ledgerstate.ParseSnapshotBytes(stateBytes)
 	require.NoError(t, err, "parsing snapshot")
 
 	// Check for UTxO-HD tvar file

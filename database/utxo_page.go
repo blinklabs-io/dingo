@@ -135,6 +135,39 @@ func (d *Database) utxosByAddressPage(
 	return d.utxosByAddressPageTxn(ctx, txn, q, maxCandidates, maxBytes)
 }
 
+// pageCandidateMatches checks a candidate the store returned for q against
+// what SQL cannot: exact address bytes and q.OutputFilter. Its CBOR must be
+// loaded.
+func pageCandidateMatches(
+	u *models.UtxoWithOrdering,
+	q *models.UtxoWithOrderingQuery,
+) (bool, error) {
+	checkAddress := !q.MatchAllAddresses && len(q.AddressPatterns) > 0
+	if !q.MatchAllAddresses && !checkAddress {
+		return false, nil
+	}
+	if !checkAddress && q.OutputFilter == nil {
+		return true, nil
+	}
+	output, err := u.Decode()
+	if err != nil {
+		return false, fmt.Errorf("decode address candidate: %w", err)
+	}
+	if checkAddress {
+		match, err := models.MatchesUtxoAddressPatterns(
+			output.Address(),
+			q.AddressPatterns,
+		)
+		if err != nil || !match {
+			return false, err
+		}
+	}
+	if q.OutputFilter != nil {
+		return q.OutputFilter(output), nil
+	}
+	return true, nil
+}
+
 func validateAddressPageQuery(
 	q *models.UtxoWithOrderingQuery,
 ) error {
@@ -169,6 +202,7 @@ func (d *Database) utxosByAddressPageTxn(
 	}
 	scan := *q
 	scan.SkipAssets = true
+	scan.OutputFilter = nil
 	var retainedBytes int64
 	for page.Scanned < maxCandidates && len(page.Utxos) < q.Limit {
 		if err := ctx.Err(); err != nil {
@@ -195,19 +229,9 @@ func (d *Database) utxosByAddressPageTxn(
 			if err := ctx.Err(); err != nil {
 				return page, err
 			}
-			match := q.MatchAllAddresses
-			if !match && len(q.AddressPatterns) > 0 {
-				output, err := u.Decode()
-				if err != nil {
-					return page, fmt.Errorf("decode address candidate: %w", err)
-				}
-				match, err = models.MatchesUtxoAddressPatterns(
-					output.Address(),
-					q.AddressPatterns,
-				)
-				if err != nil {
-					return page, err
-				}
+			match, err := pageCandidateMatches(u, q)
+			if err != nil {
+				return page, err
 			}
 			cursor := &models.UtxoOrderingCursor{
 				Slot: u.TxSlot, BlockIndex: u.TxBlockIndex,

@@ -50,11 +50,12 @@ func seedUnregisteredPoolStake(
 	t.Helper()
 	pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(poolKeyHash))
 	require.NoError(t, fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
-		Epoch:        snapshotEpoch,
-		SnapshotType: snapshotTypeMark,
-		PoolKeyHash:  pkh.Bytes(),
-		TotalStake:   dbtypes.Uint64(stake),
-		CapturedSlot: 1,
+		Epoch:          snapshotEpoch,
+		SnapshotType:   snapshotTypeMark,
+		PoolKeyHash:    pkh.Bytes(),
+		TotalStake:     dbtypes.Uint64(stake),
+		DelegatorCount: 1,
+		CapturedSlot:   1,
 	}))
 	return pkh
 }
@@ -327,4 +328,67 @@ func TestPoolStakeDistribution_EmptySnapshotDoesNotDivide(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, dist)
 	assert.Empty(t, dist.Pools)
+}
+
+// A registered pool nobody delegates to has a snapshot row (zero stake, zero
+// delegators) but no place in the distribution: the reference node builds it
+// from aggregated delegations intersected with pool parameters. A pool whose
+// delegators hold no lovelace is still delegated to and stays in at zero.
+func TestPoolStakeDistribution_OmitsPoolWithoutDelegators(t *testing.T) {
+	t.Parallel()
+
+	db := fxOpenDB(t)
+
+	const snapshotEpoch = 0
+	pkhA := seedPoolDistr2Fixture(
+		t, db,
+		repeatedBytes(28, 0x11), repeatedBytes(32, 0xAA),
+		3_000_000, snapshotEpoch,
+	)
+	pkhZero := seedPoolDistr2FixtureDelegators(
+		t, db,
+		repeatedBytes(28, 0x22), repeatedBytes(32, 0xBB),
+		0, 2, snapshotEpoch,
+	)
+	pkhNone := seedPoolDistr2FixtureDelegators(
+		t, db,
+		repeatedBytes(28, 0x33), repeatedBytes(32, 0xCC),
+		0, 0, snapshotEpoch,
+	)
+
+	ls := newPoolDistr2Ledger(t, db)
+
+	dist, err := ls.PoolStakeDistribution(t.Context(), nil, QueryPoint{}, nil)
+	require.NoError(t, err)
+	got := make([]lcommon.PoolKeyHash, 0, len(dist.Pools))
+	for _, pool := range dist.Pools {
+		got = append(got, pool.PoolKeyHash)
+	}
+	assert.Equal(t, []lcommon.PoolKeyHash{pkhA, pkhZero}, got)
+	assert.Equal(t, uint64(3_000_000), dist.TotalActiveStake)
+
+	dist, err = ls.PoolStakeDistributionBounded(
+		t.Context(), nil, QueryPoint{}, nil, 3,
+	)
+	require.NoError(t, err)
+	assert.Len(t, dist.Pools, 2)
+
+	dist, err = ls.PoolStakeDistribution(
+		t.Context(), []lcommon.PoolKeyHash{pkhNone}, QueryPoint{}, nil,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, dist.Pools, "a filter naming the pool must not return it")
+
+	dist, err = ls.PoolStakeDistribution(
+		t.Context(), []lcommon.PoolKeyHash{pkhZero}, QueryPoint{}, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, dist.Pools, 1)
+	assert.Equal(t, 0, dist.Pools[0].StakeFraction.Sign())
+
+	result, err := ls.Query(t.Context(), poolDistr2Query(), QueryPoint{})
+	require.NoError(t, err)
+	distr := decodePoolDistr2Result(t, result)
+	assert.NotContains(t, distr.Pools, lcommon.PoolId(pkhNone))
+	assert.Contains(t, distr.Pools, lcommon.PoolId(pkhZero))
 }

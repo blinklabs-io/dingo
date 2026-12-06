@@ -744,12 +744,6 @@ func (d *Database) ensureTransactionConsumedUtxos(
 	// producers. Consumed inputs are therefore already represented in the
 	// metadata store, so per-input blob recovery is redundant.
 	if opts.SkipConsumedInputRecovery || opts.TrustedImmutableReplay {
-		if opts.Stats != nil {
-			// Count inputs that would have triggered GetUtxoIncludingSpent
-			// lookups. The in-flight check below is cheap and would have
-			// avoided recovery anyway, so count the full consumed set.
-			opts.Stats.SkippedInputRecovery += uint64(len(consumed))
-		}
 		// Return early: skip GetUtxoIncludingSpent, SetUtxoDeletedAtSlot,
 		// recoverConsumedUtxo, and ImportUtxos. The in-flight producer
 		// optimization is moot when the recovery path is disabled.
@@ -1691,9 +1685,10 @@ func transactionContainsExactAddress(
 	exactAddress []byte,
 	txn *Txn,
 ) (bool, error) {
+	// Reference inputs only read an output; db-sync's address history
+	// leaves them out.
 	utxos := make([]*models.Utxo, 0,
-		len(tx.Inputs)+len(tx.Outputs)+len(tx.Collateral)+
-			len(tx.ReferenceInputs)+1,
+		len(tx.Inputs)+len(tx.Outputs)+len(tx.Collateral)+1,
 	)
 	for i := range tx.Inputs {
 		utxos = append(utxos, &tx.Inputs[i])
@@ -1703,9 +1698,6 @@ func transactionContainsExactAddress(
 	}
 	for i := range tx.Collateral {
 		utxos = append(utxos, &tx.Collateral[i])
-	}
-	for i := range tx.ReferenceInputs {
-		utxos = append(utxos, &tx.ReferenceInputs[i])
 	}
 	if tx.CollateralReturn != nil {
 		utxos = append(utxos, tx.CollateralReturn)
@@ -1753,7 +1745,7 @@ func (d *Database) CountTransactionsByAddress(
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
 	}
-	indexed, err := d.exactAddressIndexComplete(txn)
+	indexed, err := d.ExactAddressIndexComplete(txn)
 	if err != nil {
 		return 0, err
 	}
@@ -1843,6 +1835,61 @@ func (d *Database) CountTransactionsByPaymentCred(
 		)
 	}
 	return count, nil
+}
+
+// CountTransactionsByPaymentKey returns the number of transactions touching
+// any address whose payment part is paymentKey, key or script, within the
+// inclusive (slot, block index) range [from, to]. A nil bound is open.
+func (d *Database) CountTransactionsByPaymentKey(
+	ctx context.Context,
+	paymentKey []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn *Txn,
+) (int, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("CountTransactionsByPaymentKey"); err != nil {
+		return 0, err
+	}
+	count, err := d.transactionStore().CountTransactionsByPaymentKey(
+		paymentKey, from, to, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("count txs by payment key %x: %w", paymentKey, err)
+	}
+	return count, nil
+}
+
+// GetTransactionsByPaymentKey returns one page of the transactions
+// CountTransactionsByPaymentKey counts, each once, in chain order (slot, then
+// block index) or its reverse.
+func (d *Database) GetTransactionsByPaymentKey(
+	ctx context.Context,
+	paymentKey []byte,
+	limit int,
+	offset int,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn *Txn,
+) ([]models.Transaction, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("GetTransactionsByPaymentKey"); err != nil {
+		return nil, err
+	}
+	txs, err := d.transactionStore().GetTransactionsByPaymentKey(
+		paymentKey, limit, offset, order, from, to, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get txs by payment key %x: %w", paymentKey, err)
+	}
+	return txs, nil
 }
 
 // GetAddressesByCredential returns distinct address mappings for a stake credential.

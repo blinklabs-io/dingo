@@ -36,6 +36,15 @@ import (
 // reward_live_stake, of a pending credit, or of the set of credited rounds
 // updates it in the same transaction, so at every commit each pool's row
 // equals those sums over the committed rows.
+//
+// pool_expiring_stake holds the same sums, without pending credits, per pool
+// and CIP-0163 expiration epoch, over the rows whose account has that nonzero
+// expiration_epoch. A stake capture gated at epoch E subtracts the rows with
+// an expiration below E. A writer that knows the account's expiration adds
+// the row's change under it (addShareChange); trackDRepPower, which brackets
+// the writers of account, compares each touched credential's row and
+// expiration before and after instead, so a change of expiration or the
+// removal of the account moves the row between epochs.
 
 // liveStakeShare is what one reward_live_stake row adds to its pool's
 // pool_live_stake row. A nil pool adds nothing.
@@ -71,10 +80,55 @@ func (c poolLiveStakeChange) zero() bool {
 }
 
 // poolLiveStakeDeltas accumulates the changes one write makes, per pool, in
-// first-touch order so the upserts run in a deterministic order.
+// first-touch order so the upserts run in a deterministic order, and per pool
+// and expiration epoch for pool_expiring_stake.
 type poolLiveStakeDeltas struct {
-	order  []string
-	byPool map[string]poolLiveStakeChange
+	order    []string
+	byPool   map[string]poolLiveStakeChange
+	expOrder []poolExpiringKey
+	expiring map[poolExpiringKey]poolLiveStakeChange
+}
+
+// poolExpiringKey is a pool_expiring_stake row key.
+type poolExpiringKey struct {
+	pool string
+	exp  int64
+}
+
+// addExpiring records a change to the pool_expiring_stake row of pool and
+// exp. Pending credits are not part of that table.
+func (d *poolLiveStakeDeltas) addExpiring(
+	pool []byte,
+	exp int64,
+	c poolLiveStakeChange,
+) error {
+	c.pending = 0
+	if len(pool) == 0 || exp <= 0 || c.zero() {
+		return nil
+	}
+	if d.expiring == nil {
+		d.expiring = make(map[poolExpiringKey]poolLiveStakeChange)
+	}
+	key := poolExpiringKey{pool: string(pool), exp: exp}
+	cur, ok := d.expiring[key]
+	if !ok {
+		d.expOrder = append(d.expOrder, key)
+	}
+	var err error
+	if cur.utxo, err = addSignedStake(cur.utxo, c.utxo); err != nil {
+		return err
+	}
+	if cur.reward, err = addSignedStake(cur.reward, c.reward); err != nil {
+		return err
+	}
+	if cur.delegators, err = addSignedStake(cur.delegators, c.delegators); err != nil {
+		return err
+	}
+	if cur.funded, err = addSignedStake(cur.funded, c.funded); err != nil {
+		return err
+	}
+	d.expiring[key] = cur
+	return nil
 }
 
 func (d *poolLiveStakeDeltas) add(pool []byte, c poolLiveStakeChange) error {
@@ -113,6 +167,15 @@ func (d *poolLiveStakeDeltas) add(pool []byte, c poolLiveStakeChange) error {
 
 // subtract adds the negation of every change in other.
 func (d *poolLiveStakeDeltas) subtract(other *poolLiveStakeDeltas) error {
+	for _, key := range other.expOrder {
+		c := other.expiring[key]
+		if err := d.addExpiring([]byte(key.pool), key.exp, poolLiveStakeChange{
+			utxo: -c.utxo, reward: -c.reward,
+			delegators: -c.delegators, funded: -c.funded,
+		}); err != nil {
+			return err
+		}
+	}
 	for _, key := range other.order {
 		c := other.byPool[key]
 		if err := d.add([]byte(key), poolLiveStakeChange{
@@ -159,14 +222,20 @@ func stakeDifference(next, old uint64) (int64, error) {
 // addShareChange records the change one credential's reward_live_stake row
 // makes to the per-pool sums when it goes from old to next, and marks the
 // credential dirty for the epoch-boundary stake capture. A credential that
-// leaves or joins a pool takes its pending reward credits with it.
+// leaves or joins a pool takes its pending reward credits with it. exp is the
+// credential's account expiration_epoch, unchanged by the write; inside
+// trackDRepPower the bracket accounts for pool_expiring_stake instead.
 func (s *Store) addShareChange(
 	ctx context.Context,
 	db queryer,
 	ref models.StakeCredentialRef,
 	old, next liveStakeShare,
+	exp int64,
 	deltas *poolLiveStakeDeltas,
 ) error {
+	if !untrackedDRepPower(ctx) {
+		exp = 0
+	}
 	if old.pool == nil && next.pool == nil {
 		return nil
 	}
@@ -186,10 +255,14 @@ func (s *Store) addShareChange(
 		if err != nil {
 			return err
 		}
-		return deltas.add(next.pool, poolLiveStakeChange{
+		change := poolLiveStakeChange{
 			utxo: utxo, reward: reward,
 			funded: fundedDifference(old, next),
-		})
+		}
+		if err := deltas.addExpiring(next.pool, exp, change); err != nil {
+			return err
+		}
+		return deltas.add(next.pool, change)
 	}
 	pending, err := s.credentialPendingReward(ctx, db, ref)
 	if err != nil {
@@ -210,13 +283,17 @@ func (s *Store) addShareChange(
 		if err != nil {
 			return err
 		}
-		if err := deltas.add(side.share.pool, poolLiveStakeChange{
+		change := poolLiveStakeChange{
 			utxo:       side.sign * utxo,
 			reward:     side.sign * reward,
 			pending:    side.sign * pending,
 			delegators: side.sign,
 			funded:     side.sign * fundedDifference(liveStakeShare{}, side.share),
-		}); err != nil {
+		}
+		if err := deltas.addExpiring(side.share.pool, exp, change); err != nil {
+			return err
+		}
+		if err := deltas.add(side.share.pool, change); err != nil {
 			return err
 		}
 	}
@@ -282,6 +359,42 @@ func (s *Store) applyPoolLiveStakeDeltas(
 			[]byte(key), c.utxo, c.reward, c.pending, c.delegators, c.funded,
 		); err != nil {
 			return fmt.Errorf("update pool live stake: %w", err)
+		}
+	}
+	return s.drepPower().applyPoolExpiringDeltas(ctx, db, deltas)
+}
+
+// poolExpiringAddQuery adds a change to a pool_expiring_stake row, creating
+// it at zero.
+const poolExpiringAddQuery = `INSERT INTO pool_expiring_stake (
+    pool_key_hash, expiration_epoch, utxo_stake, reward_stake, delegators,
+    funded
+) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (pool_key_hash, expiration_epoch) DO UPDATE SET
+    utxo_stake = pool_expiring_stake.utxo_stake + excluded.utxo_stake,
+    reward_stake = pool_expiring_stake.reward_stake + excluded.reward_stake,
+    delegators = pool_expiring_stake.delegators + excluded.delegators,
+    funded = pool_expiring_stake.funded + excluded.funded`
+
+// applyPoolExpiringDeltas writes the pool_expiring_stake part of deltas.
+// Rows that net to zero stay: a capture subtracts them as zero.
+func (s drepPowerOps) applyPoolExpiringDeltas(
+	ctx context.Context,
+	db queryer,
+	deltas *poolLiveStakeDeltas,
+) error {
+	for _, key := range deltas.expOrder {
+		c := deltas.expiring[key]
+		if c.zero() {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(poolExpiringAddQuery),
+			[]byte(key.pool), key.exp, c.utxo, c.reward, c.delegators, c.funded,
+		); err != nil {
+			if missingTable(err) {
+				return nil
+			}
+			return fmt.Errorf("update pool expiring stake: %w", err)
 		}
 	}
 	return nil
@@ -355,8 +468,12 @@ func (s *Store) poolLiveStakeShares(
 ) (*poolLiveStakeDeltas, error) {
 	var deltas poolLiveStakeDeltas
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT r.pool_key_hash, r.utxo_stake, r.reward_stake
+SELECT r.pool_key_hash, r.utxo_stake, r.reward_stake,
+       COALESCE(a.expiration_epoch, 0)
 FROM reward_live_stake r
+LEFT JOIN account a
+  ON a.credential_tag = r.credential_tag
+ AND a.staking_key = r.staking_key
 WHERE r.registered = TRUE AND r.pool_key_hash IS NOT NULL
   AND LENGTH(r.pool_key_hash) > 0 AND (`+where+`)`), args...)
 	if err != nil {
@@ -367,8 +484,9 @@ WHERE r.registered = TRUE AND r.pool_key_hash IS NOT NULL
 		var (
 			pool        []byte
 			utxo, rewrd sql.NullString
+			exp         int64
 		)
-		if err := rows.Scan(&pool, &utxo, &rewrd); err != nil {
+		if err := rows.Scan(&pool, &utxo, &rewrd, &exp); err != nil {
 			return nil, fmt.Errorf("scan live stake share: %w", err)
 		}
 		u, err := shareAmount(utxo)
@@ -383,9 +501,13 @@ WHERE r.registered = TRUE AND r.pool_key_hash IS NOT NULL
 		if u > 0 || r > 0 {
 			funded = 1
 		}
-		if err := deltas.add(pool, poolLiveStakeChange{
+		change := poolLiveStakeChange{
 			utxo: u, reward: r, delegators: 1, funded: funded,
-		}); err != nil {
+		}
+		if err := deltas.addExpiring(pool, exp, change); err != nil {
+			return nil, err
+		}
+		if err := deltas.add(pool, change); err != nil {
 			return nil, err
 		}
 	}
@@ -467,6 +589,10 @@ func shareAmount(value sql.NullString) (int64, error) {
 func (s *Store) rebuildPoolLiveStake(ctx context.Context, db queryer) error {
 	if _, err := db.ExecContext(ctx, `DELETE FROM pool_live_stake`); err != nil {
 		return fmt.Errorf("clear pool live stake: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM pool_expiring_stake`); err != nil &&
+		!missingTable(err) {
+		return fmt.Errorf("clear pool expiring stake: %w", err)
 	}
 	deltas, err := s.poolLiveStakeShares(ctx, db, "1 = 1", nil)
 	if err != nil {

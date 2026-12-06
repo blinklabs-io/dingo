@@ -69,7 +69,7 @@ func newIndexerMetrics(reg prometheus.Registerer) *indexerMetrics {
 }
 
 // setCheckpoint publishes the indexer's last committed slot. Called from
-// updateCheckpoint so backfill and live block events share one gauge:
+// writeBlock so backfill and live block events share one gauge:
 // subtracting it from backfillTargetSlot gives remaining catch-up.
 func (m *indexerMetrics) setCheckpoint(slot uint64) {
 	m.checkpointSlot.Set(float64(slot))

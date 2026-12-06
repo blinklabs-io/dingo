@@ -329,21 +329,17 @@ type VoteManagerConfig struct {
 	EpochProvider        EpochProvider
 	ParamsProvider       CommitteeParamsProvider
 	VotingParamsProvider VotingParamsProvider
-	// KeyProvider supplies on-chain registered BLS keys per epoch. When
-	// non-nil it is the authoritative key source: a key absent from its
-	// PoP-verified result is a keyless seat and Registry is ignored. Nil
-	// explicitly selects the Registry-only private test/devnet seam.
+	// KeyProvider is required and supplies on-chain registered BLS keys.
+	// A key absent from its proof-verified result is a keyless seat.
 	KeyProvider LeiosKeyProvider
 	// KeyProofDomain selects the single domain under which registered key
 	// proofs of possession are verified. The zero value is the IETF BLS_POP
 	// domain.
 	KeyProofDomain lcommon.DijkstraBlsProofDomain
-	// SlotProvider enables local wall-clock voting rules and the relayed vote
-	// slot window. Nil is the private test seam that disables both checks.
+	// SlotProvider is required and supplies the current slot for vote admission.
+	// For local vote emission it must also implement SlotTimeProvider, and
+	// VotingParamsProvider must supply the configured wall-clock periods.
 	SlotProvider SlotProvider
-	// Registry is a private test/devnet key source used only when KeyProvider
-	// is nil. Production composition always supplies KeyProvider.
-	Registry     *VoterRegistry
 	PromRegistry prometheus.Registerer
 	// CertifyByDeadlineSlots is the offset after an EB's produce slot at
 	// which a relayed vote can no longer contribute to a usable certificate.
@@ -459,9 +455,7 @@ type votingConfigurationSnapshot struct {
 	// lifecycle is the manager lifecycle the vote belongs to; Stop advances
 	// it, so a vote decided before Stop never commits after it.
 	lifecycle uint64
-	// deadline is the end of the CIP-164 vote period. Zero means the
-	// timing rules are disabled (no SlotProvider), and with them the
-	// latest-RB and RB-equivocation checks at the commit.
+	// deadline is the end of the CIP-164 vote period.
 	deadline time.Time
 	// rejection is set by insertVote to the not-emitted reason when the
 	// vote is refused for one of the conditions above.
@@ -535,10 +529,6 @@ type epochEntry struct {
 type committeeComputation struct {
 	done   chan struct{}
 	result committeeResult
-	// waiters counts callers that have parked on done. Read under the
-	// manager lock; used by tests to observe that a follower joined the
-	// leader's computation rather than starting its own.
-	waiters int
 }
 
 type committeeResult struct {
@@ -564,40 +554,26 @@ type VoteManager struct {
 	epochProvider        EpochProvider
 	paramsProvider       CommitteeParamsProvider
 	votingParamsProvider VotingParamsProvider
-	keyProvider          LeiosKeyProvider // nil explicitly enables Registry-only mode
+	keyProvider          LeiosKeyProvider
 	keyProofDomain       lcommon.DijkstraBlsProofDomain
 	slotProvider         SlotProvider
 	// certifyByDeadlineSlots is the past bound for peer vote acceptance.
 	// Relayed votes remain useful after local vote production closes, while
 	// the pipeline can still build and accept a certificate.
 	certifyByDeadlineSlots uint64
-	registry               *VoterRegistry
 	metrics                *voteManagerMetrics
 	// scheduledVotes holds the timer of each announcement waiting for its
 	// vote window to open, guarded by mu. A timer fires at most once, and
 	// only while its entry is still present, so stopping clears the map.
-	scheduledVotes map[lcommon.Blake2b256]scheduledVote
-	nextVoteTimer  uint64
-	// scheduleAfter arms a timer; tests replace it to avoid real delays.
-	scheduleAfter func(d time.Duration, f func()) (stop func() bool)
-	// now is the clock used for vote TTL expiry; tests may override it.
-	now func() time.Time
-	// signVote is the local vote signer; tests may override it to synchronize
-	// configuration changes with an in-flight signature.
-	signVote            func(*VoteSigningKey, []byte) ([]byte, error)
-	verifyVoteSignature func(*bls12381.G2Affine, []byte, []byte) error
-	// voteTTL, maxVotes, and maxRecords bound the vote stores; tests
-	// may lower them.
-	voteTTL                   time.Duration
-	maxVotes                  int
-	maxRecords                int
+	scheduledVotes            map[lcommon.Blake2b256]scheduledVote
+	nextVoteTimer             uint64
 	voteVerificationBudget    *ratewindow.FixedWindow
 	voteVerificationsInFlight map[lcommon.LeiosVoteId]lcommon.Blake2b256
 	// keylessSeatDrops remembers (slot, voter) ids whose vote was dropped
 	// because the seat has no verified key. Such votes are never stored, so
 	// without this a repeated copy would pass the dedup check and spend the
-	// shared verification budget every time. Bounded by maxRecords and
-	// voteTTL; protected by mu.
+	// shared verification budget every time. Bounded by the vote record
+	// capacity and TTL; protected by mu.
 	keylessSeatDrops  map[lcommon.LeiosVoteId]time.Time
 	voteInvalidBudget *ratewindow.FixedWindow
 
@@ -684,19 +660,6 @@ type VoteManager struct {
 	// configuration. Every initial lookup or retry receives a generation when
 	// it starts; only the newest generation may change voting state.
 	votingLookupGeneration uint64
-
-	// lastHeaderStreamSeq is the highest chain-mutation sequence number
-	// applied from the ordered header stream. It is a progress watermark
-	// only: no manager logic reads it. Deciding whether a rollback has
-	// already been superseded is rollbackProtectedLocked's job, comparing
-	// the rollback's own Seq against each announcement record's headerSeq.
-	//
-	// Its readers are tests, which use it as a barrier to wait until a
-	// published header event has been applied before asserting on what it
-	// did. Only an invalidation's sequence is a sound barrier -- see
-	// waitForAnnouncement in manager_test.go for why an
-	// announcement's is not. Guarded by mu.
-	lastHeaderStreamSeq uint64
 }
 
 type managerSubscription struct {
@@ -718,6 +681,12 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 	if cfg.ParamsProvider == nil {
 		return nil, errors.New("leios vote manager: nil params provider")
 	}
+	if cfg.KeyProvider == nil {
+		return nil, errors.New("leios vote manager: nil key provider")
+	}
+	if cfg.SlotProvider == nil {
+		return nil, errors.New("leios vote manager: nil slot provider")
+	}
 	if _, err := keyProofDST(cfg.KeyProofDomain); err != nil {
 		return nil, fmt.Errorf("leios vote manager: %w", err)
 	}
@@ -725,40 +694,22 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	registry := cfg.Registry
-	if registry == nil {
-		var err error
-		registry, err = NewVoterRegistry(nil)
-		if err != nil {
-			return nil, err
-		}
-	}
 	certifyByDeadlineSlots := cfg.CertifyByDeadlineSlots
 	if certifyByDeadlineSlots == 0 {
 		certifyByDeadlineSlots = DefaultPipelineTiming().CertifyByDeadlineSlots
 	}
 	m := &VoteManager{
-		logger:               logger.With("component", "leios"),
-		eventBus:             cfg.EventBus,
-		stakeProvider:        cfg.StakeProvider,
-		epochProvider:        cfg.EpochProvider,
-		paramsProvider:       cfg.ParamsProvider,
-		votingParamsProvider: cfg.VotingParamsProvider,
-		keyProvider:          cfg.KeyProvider,
-		keyProofDomain:       cfg.KeyProofDomain,
-		slotProvider:         cfg.SlotProvider,
-		scheduledVotes:       make(map[lcommon.Blake2b256]scheduledVote),
-		scheduleAfter: func(d time.Duration, f func()) func() bool {
-			return time.AfterFunc(d, f).Stop
-		},
+		logger:                 logger.With("component", "leios"),
+		eventBus:               cfg.EventBus,
+		stakeProvider:          cfg.StakeProvider,
+		epochProvider:          cfg.EpochProvider,
+		paramsProvider:         cfg.ParamsProvider,
+		votingParamsProvider:   cfg.VotingParamsProvider,
+		keyProvider:            cfg.KeyProvider,
+		keyProofDomain:         cfg.KeyProofDomain,
+		slotProvider:           cfg.SlotProvider,
+		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
 		certifyByDeadlineSlots: certifyByDeadlineSlots,
-		registry:               registry,
-		now:                    time.Now,
-		signVote:               SignVote,
-		verifyVoteSignature:    VerifyVoteSignature,
-		voteTTL:                voteStoreTTL,
-		maxVotes:               voteStoreMaxEntries,
-		maxRecords:             voteRecordMaxEntries,
 		committees:             make(map[uint64]*epochEntry),
 		committeeInFlight:      make(map[uint64]*committeeComputation),
 		committeeStopCh:        make(chan struct{}),
@@ -866,7 +817,7 @@ func (m *VoteManager) stopLocked() {
 	m.running = false
 	m.lifecycle++
 	for _, v := range m.scheduledVotes {
-		v.stop()
+		v.timer.Stop()
 	}
 	m.scheduledVotes = make(map[lcommon.Blake2b256]scheduledVote)
 	if m.cancel != nil {
@@ -933,18 +884,8 @@ func (m *VoteManager) EnableVoting(
 	if key == nil {
 		return errors.New("nil leios vote signing key")
 	}
-	// A resolvable on-chain key for this pool is authoritative: if it
-	// disagrees with key, enabling voting anyway would succeed here but
-	// emit nothing, since resolveVoterKey (checked by every emission)
-	// prefers the same on-chain key and would keep rejecting it. Reject
-	// now instead of failing silently later -- this also catches an
-	// epoch transition landing a key rotation between a caller's
-	// ValidateVotingKey check and this call.
-	//
-	// Registry is deliberately consulted only in the explicit private
-	// harness mode where no KeyProvider is wired. With a provider present,
-	// absence is authoritative: auto-registering key here would let this
-	// node emit a vote that reference-compatible peers reject.
+	// Check the current registration again in case an epoch transition
+	// rotated the key since ValidateVotingKey.
 	onChain, onChainKnown, err := m.resolveOnChainKeyForPool(poolKeyHash[:])
 	if err != nil {
 		return fmt.Errorf(
@@ -953,31 +894,20 @@ func (m *VoteManager) EnableVoting(
 			err,
 		)
 	}
-	if m.keyProvider != nil {
-		if !onChainKnown {
-			return fmt.Errorf(
-				"no usable on-chain leios voting key for pool %s",
-				poolKeyHash.String(),
-			)
-		}
-		if !onChain.Equal(key.PublicKey()) {
-			return fmt.Errorf(
-				"configured leios voting key does not match the on-chain registered key for pool %s",
-				poolKeyHash.String(),
-			)
-		}
+	if !onChainKnown {
+		return fmt.Errorf(
+			"no usable on-chain leios voting key for pool %s",
+			poolKeyHash.String(),
+		)
+	}
+	if !onChain.Equal(key.PublicKey()) {
+		return fmt.Errorf(
+			"configured leios voting key does not match the on-chain registered key for pool %s",
+			poolKeyHash.String(),
+		)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.keyProvider != nil {
-		m.logger.Debug(
-			"leios voting key matches the on-chain registration, skipping static registry",
-			"pool",
-			poolKeyHash.String(),
-		)
-	} else if err := m.registry.RegisterPublicKey(poolKeyHash[:], key.PublicKey()); err != nil {
-		return fmt.Errorf("register local leios voting key: %w", err)
-	}
 	m.votingPool = slices.Clone(poolKeyHash[:])
 	m.votingKey = key
 	m.clearVotingKeysLocked()
@@ -1078,9 +1008,7 @@ func (m *VoteManager) clearVotingKeysLocked() {
 //
 // The returned status distinguishes immediate activation, an on-chain key that
 // is not visible yet, a retryable activation-preparation failure, and a request
-// superseded by a newer configuration or retry. Private registry mode has no
-// chain state to catch up and therefore keeps the strict immediate EnableVoting
-// behavior.
+// superseded by a newer configuration or retry.
 func (m *VoteManager) ConfigureVoting(
 	poolKeyHash lcommon.PoolKeyHash,
 	key *VoteSigningKey,
@@ -1088,12 +1016,6 @@ func (m *VoteManager) ConfigureVoting(
 	if key == nil {
 		return VotingConfigurationFailed,
 			errors.New("nil leios vote signing key")
-	}
-	if m.keyProvider == nil {
-		if err := m.EnableVoting(poolKeyHash, key); err != nil {
-			return VotingConfigurationFailed, err
-		}
-		return VotingConfigurationEnabled, nil
 	}
 	m.mu.Lock()
 	m.clearVotingKeysLocked()
@@ -1439,10 +1361,7 @@ func (m *VoteManager) retryDeferredVoting(currentEpoch uint64) {
 }
 
 // ValidateVotingKey verifies that an operator-supplied voting key matches a
-// resolvable public key for the pool. A configured KeyProvider is authoritative:
-// its PoP-verified on-chain registration must exist and match. Registry is
-// consulted only in the explicit private test/devnet mode where KeyProvider is
-// nil.
+// proof-verified on-chain registration for the pool.
 //
 // Deliberately not scoped to the current epoch's committee: resolution
 // goes through resolveOnChainKeyForPool, not the epoch-cached (and, since
@@ -1465,18 +1384,9 @@ func (m *VoteManager) ValidateVotingKey(
 			err,
 		)
 	}
-	if !ok && m.keyProvider == nil {
-		registered, ok = m.registry.PublicKeyFor(poolKeyHash[:])
-	}
 	if !ok {
-		if m.keyProvider != nil {
-			return fmt.Errorf(
-				"no usable on-chain leios voting public key for pool %x",
-				poolKeyHash.Bytes(),
-			)
-		}
 		return fmt.Errorf(
-			"no static leios voting public key for pool %x in private registry mode",
+			"no usable on-chain leios voting public key for pool %x",
 			poolKeyHash.Bytes(),
 		)
 	}
@@ -1652,7 +1562,6 @@ func (m *VoteManager) committeeAndParamsForEpoch(
 		return entry, nil
 	}
 	if call, claimed := m.committeeInFlight[epoch]; claimed {
-		call.waiters++
 		stopCh := m.committeeStopCh
 		m.mu.Unlock()
 		select {
@@ -1879,10 +1788,7 @@ func (m *VoteManager) completeCommitteeComputation(
 
 // resolveOnChainKeys fetches raw registered Leios keys from keyProvider for
 // a snapshot epoch and returns only those whose proof of possession
-// verifies. A nil keyProvider (no ledger wired, e.g. in tests) yields an
-// empty map with no error -- this is the explicit Registry-only private
-// test/devnet mode. A provider error
-// is returned rather than swallowed into an empty map: the caller must not
+// verifies. A provider error is returned so the caller does not
 // cache an empty result for a transient failure, since that would make
 // every seat keyless for the rest of the epoch even after the store
 // recovers (see committeeAndParamsForEpoch).
@@ -1891,9 +1797,6 @@ func (m *VoteManager) resolveOnChainKeys(
 	poolKeyHashes []string,
 ) (map[string]*bls12381.G2Affine, error) {
 	verified := make(map[string]*bls12381.G2Affine)
-	if m.keyProvider == nil {
-		return verified, nil
-	}
 	raw, err := m.keyProvider.GetLeiosKeys(snapshotEpoch, poolKeyHashes)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1942,7 +1845,7 @@ func (m *VoteManager) resolveOnChainKeys(
 //
 // A key-provider error is returned, not swallowed into "no on-chain key
 // found": a transient lookup failure is not the same as a genuine absence,
-// and both must block production voting rather than consulting Registry.
+// and both block voting.
 func (m *VoteManager) resolveOnChainKeyForPool(
 	poolKeyHash []byte,
 ) (*bls12381.G2Affine, bool, error) {
@@ -1966,32 +1869,21 @@ func (m *VoteManager) resolveOnChainKeyForPoolAtEpoch(
 	return pub, ok, nil
 }
 
-// resolveVoterKey resolves a committee member's voting public key. With a
-// KeyProvider, the epoch's PoP-verified on-chain result is authoritative and a
-// missing key is a keyless seat. Registry is used only when KeyProvider is nil,
-// the explicit private test/devnet seam.
+// resolveVoterKey resolves a committee member's proof-verified key.
 func (m *VoteManager) resolveVoterKey(
 	entry *epochEntry,
 	poolKeyHash []byte,
 ) (*bls12381.G2Affine, bool) {
-	if entry != nil && entry.onChainKeys != nil {
-		if pub, ok := entry.onChainKeys[hex.EncodeToString(poolKeyHash)]; ok {
-			return pub, true
-		}
-	}
-	if m.keyProvider != nil {
+	if entry == nil {
 		return nil, false
 	}
-	return m.registry.PublicKeyFor(poolKeyHash)
+	key, ok := entry.onChainKeys[hex.EncodeToString(poolKeyHash)]
+	return key, ok
 }
 
 // slotWindowCheck reports whether a vote slot falls within the supplied past
-// bound and the shared future bound around the current (or tip) slot. A nil
-// slot provider disables the check.
+// bound and the shared future bound around the current (or tip) slot.
 func (m *VoteManager) slotWindowCheck(slot, pastBound uint64) error {
-	if m.slotProvider == nil {
-		return nil
-	}
 	cur := m.slotProvider.CurrentOrTipSlot()
 	if slot < cur && cur-slot >= pastBound {
 		return fmt.Errorf(
@@ -2038,9 +1930,9 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 ) (bool, error) {
 	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
 	m.mu.Lock()
-	now := m.now()
+	now := time.Now()
 	if record, ok := m.voteRecords[id]; ok &&
-		now.Sub(record.insertedAt) < m.voteTTL {
+		now.Sub(record.insertedAt) < voteStoreTTL {
 		m.mu.Unlock()
 		if record.ebHash != vote.ebHash {
 			return false, fmt.Errorf(
@@ -2052,7 +1944,7 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 	}
 	m.pruneExpiredLocked(now)
 	if droppedAt, ok := m.keylessSeatDrops[id]; ok &&
-		now.Sub(droppedAt) < m.voteTTL {
+		now.Sub(droppedAt) < voteStoreTTL {
 		// The seat was already found keyless: drop the repeat before it can
 		// spend verification budget. Not a stored vote, so no equivocation.
 		m.mu.Unlock()
@@ -2094,8 +1986,8 @@ func (m *VoteManager) rejectKeylessSeatVote(
 	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
 	m.mu.Lock()
 	if _, ok := m.keylessSeatDrops[id]; ok ||
-		len(m.keylessSeatDrops) < m.maxRecords {
-		m.keylessSeatDrops[id] = m.now()
+		len(m.keylessSeatDrops) < voteRecordMaxEntries {
+		m.keylessSeatDrops[id] = time.Now()
 	}
 	m.mu.Unlock()
 	return m.rejectIncomingVote(connKey, "no_key", vote, errVoteKeylessSeat)
@@ -2116,7 +2008,7 @@ func (m *VoteManager) rejectIncomingVote(
 		errors.Is(err, errVoteWindowClosed) {
 		return nil
 	}
-	now := m.now()
+	now := time.Now()
 	m.mu.Lock()
 	count, tracked := m.voteInvalidBudget.Record(connKey, now)
 	penalize := tracked && count >= voteInvalidPeerLimit
@@ -2223,7 +2115,7 @@ func (m *VoteManager) HandleLegacyVote(
 	if !ok {
 		return m.rejectKeylessSeatVote(connKey, vote)
 	}
-	if err := m.verifyVoteSignature(
+	if err := VerifyVoteSignature(
 		pub,
 		VoteMessageBytes(vote.slotNo, vote.ebHash),
 		vote.signature,
@@ -2334,7 +2226,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	if !ok {
 		return m.rejectKeylessSeatVote(connKey, resolved)
 	}
-	if err := m.verifyVoteSignature(
+	if err := VerifyVoteSignature(
 		pub,
 		PrototypeVoteMessageBytes(vote.AnnouncingRbHash),
 		vote.VoteSignature,
@@ -2371,7 +2263,7 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	connKey string,
 	vote lcommon.LeiosPrototypeVote,
 ) {
-	now := m.now()
+	now := time.Now()
 	m.prunePrototypeStateLocked(now)
 	byVoter := m.pendingVotes[vote.AnnouncingRbHash]
 	if byVoter == nil {
@@ -2397,7 +2289,7 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 				Inc()
 		}
 	}
-	if m.pendingVoteCount >= m.maxRecords {
+	if m.pendingVoteCount >= voteRecordMaxEntries {
 		mostRepresentedConn := ""
 		mostRepresentedCount := 0
 		for candidateConn, count := range m.pendingVoteCountByConn {
@@ -2512,7 +2404,7 @@ func (m *VoteManager) removePendingAnnouncementLocked(
 }
 
 func (m *VoteManager) prunePrototypeStateLocked(now time.Time) {
-	cutoff := now.Add(-m.voteTTL)
+	cutoff := now.Add(-voteStoreTTL)
 	for rbHash, record := range m.announcements {
 		if record.seenAt.Before(cutoff) {
 			m.cancelLocalVoteTimerLocked(rbHash)
@@ -2567,7 +2459,7 @@ func (m *VoteManager) cancelLocalVoteTimerLocked(
 	rbHash lcommon.Blake2b256,
 ) {
 	if scheduled, ok := m.scheduledVotes[rbHash]; ok {
-		scheduled.stop()
+		scheduled.timer.Stop()
 		delete(m.scheduledVotes, rbHash)
 	}
 }
@@ -2605,7 +2497,7 @@ func (m *VoteManager) insertVote(
 	m.mu.Lock()
 	// Read the clock under the lock: the vote deadline below must hold at
 	// the commit, not before waiting for the lock.
-	now := m.now()
+	now := time.Now()
 	if expectedVoting != nil {
 		if expectedVoting.keySet {
 			if m.votingKeysGeneration != expectedVoting.generation ||
@@ -2624,8 +2516,7 @@ func (m *VoteManager) insertVote(
 			m.mu.Unlock()
 			return false
 		}
-		if !expectedVoting.deadline.IsZero() &&
-			!now.Before(expectedVoting.deadline) {
+		if !now.Before(expectedVoting.deadline) {
 			expectedVoting.rejection = voteNotEmittedTooLate
 			m.mu.Unlock()
 			return false
@@ -2653,7 +2544,7 @@ func (m *VoteManager) insertVote(
 			// The CIP-164 chain-choice rules can change while the vote is
 			// signed outside mu: a competing header or a newer RB may have
 			// arrived since emission checked them.
-			if expectedVoting != nil && !expectedVoting.deadline.IsZero() {
+			if expectedVoting != nil {
 				if reason := m.localVoteChainReasonLocked(
 					announcingRbHash, current, validated,
 					expectedVoting.deadline,
@@ -2704,7 +2595,8 @@ func (m *VoteManager) insertVote(
 		)
 		return false
 	}
-	if originConn != "" && !verified && len(m.voteRecords) >= m.maxRecords {
+	if originConn != "" && !verified &&
+		len(m.voteRecords) >= voteRecordMaxEntries {
 		// Reject rather than evict: dropping a record would let a
 		// re-received vote re-count its stake (see voteRecord). The
 		// cap gates only unverified peer votes, which anyone can
@@ -2909,7 +2801,7 @@ func (m *VoteManager) evaluateQuorumLocked(
 // pruneExpiredLocked drops votes, tallies, and dedup records older than
 // the TTL. Callers must hold m.mu.
 func (m *VoteManager) pruneExpiredLocked(now time.Time) {
-	cutoff := now.Add(-m.voteTTL)
+	cutoff := now.Add(-voteStoreTTL)
 	m.filterVotesLocked(func(sv *storedVote) bool {
 		return !sv.insertedAt.Before(cutoff)
 	})
@@ -2957,7 +2849,7 @@ func (m *VoteManager) updateRecordsGaugeLocked() {
 // enforceSizeLocked evicts the oldest votes beyond the store bound.
 // Callers must hold m.mu.
 func (m *VoteManager) enforceSizeLocked() {
-	excess := len(m.voteLog) - m.maxVotes
+	excess := len(m.voteLog) - voteStoreMaxEntries
 	if excess <= 0 {
 		return
 	}
@@ -3025,7 +2917,7 @@ func (m *VoteManager) NextVotes(
 			m.mu.Unlock()
 			return nil, ErrVoteManagerStopped
 		}
-		m.pruneExpiredLocked(m.now())
+		m.pruneExpiredLocked(time.Now())
 		if !cursorLoaded {
 			cursor = m.cursors[connKey]
 			cursorLoaded = true
@@ -3087,6 +2979,19 @@ func (m *VoteManager) HandleValidatedEndorserBlock(
 	rbHash lcommon.Blake2b256,
 	ebHash lcommon.Blake2b256,
 ) {
+	record, lifecycle, ready := m.recordValidatedEndorserBlock(slot, rbHash, ebHash)
+	if ready {
+		m.emitPrototypeVote(rbHash, record, lifecycle)
+	}
+}
+
+// recordValidatedEndorserBlock stores semantic validation and identifies the
+// announcement and lifecycle it can unlock for voting.
+func (m *VoteManager) recordValidatedEndorserBlock(
+	slot uint64,
+	rbHash lcommon.Blake2b256,
+	ebHash lcommon.Blake2b256,
+) (announcementRecord, uint64, bool) {
 	epoch, err := m.epochProvider.EpochForSlot(slot)
 	if err != nil {
 		m.logger.Debug(
@@ -3094,10 +2999,10 @@ func (m *VoteManager) HandleValidatedEndorserBlock(
 			"error",
 			err,
 		)
-		return
+		return announcementRecord{}, 0, false
 	}
 	m.mu.Lock()
-	now := m.now()
+	now := time.Now()
 	m.prunePrototypeStateLocked(now)
 	m.acquiredEbs[ebHash] = acquiredEbRecord{
 		slot: slot, epoch: epoch, seenAt: now,
@@ -3109,9 +3014,7 @@ func (m *VoteManager) HandleValidatedEndorserBlock(
 	ready = ready && record.ebHash == ebHash
 	lifecycle := m.lifecycle
 	m.mu.Unlock()
-	if ready {
-		m.emitPrototypeVote(rbHash, record, lifecycle)
-	}
+	return record, lifecycle, ready
 }
 
 // emitPrototypeVote signs and commits the local vote for an announcement. The
@@ -3130,17 +3033,11 @@ func (m *VoteManager) emitPrototypeVote(
 // localVoteReadiness applies the node-local CIP-164 timing and chain-choice
 // rules. A positive wait means the equivocation-detection period is still
 // running; a non-empty reason means this announcement must not be voted on.
-// The returned deadline ends the vote period, and is zero only when the rules
-// are disabled.
+// The returned deadline ends the vote period when the timing is available.
 func (m *VoteManager) localVoteReadiness(
 	rbHash lcommon.Blake2b256,
 	record announcementRecord,
 ) (time.Duration, time.Time, string, error) {
-	if m.slotProvider == nil {
-		// The nil provider is the explicit private test seam documented on
-		// VoteManagerConfig. Production always supplies LedgerState.
-		return 0, time.Time{}, "", nil
-	}
 	if m.votingParamsProvider == nil {
 		return 0, time.Time{}, voteNotEmittedTimingUnavailable,
 			errors.New("leios voting protocol parameters are unavailable")
@@ -3189,7 +3086,7 @@ func (m *VoteManager) localVoteReadiness(
 	}
 	voteStart := slotStart.Add(3 * headerPeriod)
 	voteDeadline := voteStart.Add(votePeriod)
-	now := m.now()
+	now := time.Now()
 
 	m.mu.Lock()
 	validated, validatedOK := m.validatedAnnouncements[rbHash]
@@ -3293,11 +3190,48 @@ type localVoteCandidate struct {
 	pool       []byte
 }
 
+// localVotePlan carries the eligibility decision across signing, so commit can
+// reject votes whose deadline, chain, configuration or lifecycle changed.
+type localVotePlan struct {
+	rbHash     lcommon.Blake2b256
+	record     announcementRecord
+	lifecycle  uint64
+	deadline   time.Time
+	entry      *epochEntry
+	candidates []localVoteCandidate
+}
+
 func (m *VoteManager) emitPrototypeVoteLocked(
 	rbHash lcommon.Blake2b256,
 	record announcementRecord,
 	lifecycle uint64,
 ) {
+	plan, ok := m.prepareLocalVote(rbHash, record, lifecycle)
+	if !ok {
+		return
+	}
+	for _, candidate := range plan.candidates {
+		// A timer outlives a rollback or a Stop. Signing is the expensive
+		// step, so recheck the announcement before it; insertVote checks
+		// again at the commit, which covers state that moves while signing.
+		if !m.localVoteCurrent(rbHash, record, lifecycle) {
+			m.noteVoteNotEmitted(voteNotEmittedSuperseded)
+			return
+		}
+		if sig, ok := m.signLocalVote(&plan, candidate); ok {
+			m.commitLocalVote(&plan, candidate, sig)
+		}
+	}
+}
+
+// prepareLocalVote snapshots the eligible seats and the commit requirements,
+// or schedules another attempt if the vote window has yet to open. The
+// caller holds localEmissionMu.
+func (m *VoteManager) prepareLocalVote(
+	rbHash lcommon.Blake2b256,
+	record announcementRecord,
+	lifecycle uint64,
+) (localVotePlan, bool) {
 	m.mu.Lock()
 	votingPool := slices.Clone(m.votingPool)
 	votingKey := m.votingKey
@@ -3308,21 +3242,21 @@ func (m *VoteManager) emitPrototypeVoteLocked(
 	m.mu.Unlock()
 	if alreadyVoted {
 		m.noteVoteNotEmitted(voteNotEmittedDuplicate)
-		return
+		return localVotePlan{}, false
 	}
 	poolBound := len(votingPool) != 0 && votingKey != nil
 	if !poolBound && len(keySet) == 0 {
 		m.noteVoteNotEmitted(voteNotEmittedNoKey)
-		return
+		return localVotePlan{}, false
 	}
 	wait, deadline, reason, timingErr := m.localVoteReadiness(rbHash, record)
 	if timingErr != nil || reason != "" {
 		m.declineLocalVote(reason, rbHash, record, timingErr)
-		return
+		return localVotePlan{}, false
 	}
 	if wait > 0 {
 		m.scheduleVote(rbHash, record, lifecycle, wait)
-		return
+		return localVotePlan{}, false
 	}
 	entry, err := m.committeeAndParamsForEpoch(record.epoch)
 	if err != nil {
@@ -3333,7 +3267,7 @@ func (m *VoteManager) emitPrototypeVoteLocked(
 			"epoch", record.epoch,
 			"error", err,
 		)
-		return
+		return localVotePlan{}, false
 	}
 	var candidates []localVoteCandidate
 	if poolBound {
@@ -3359,20 +3293,12 @@ func (m *VoteManager) emitPrototypeVoteLocked(
 				record.epoch,
 			)
 		}
-		return
+		return localVotePlan{}, false
 	}
-	for _, candidate := range candidates {
-		// A timer outlives a rollback or a Stop. Signing is the expensive
-		// step, so recheck the announcement before it; insertVote checks
-		// again at the commit, which covers state that moves while signing.
-		if !m.localVoteCurrent(rbHash, record, lifecycle) {
-			m.noteVoteNotEmitted(voteNotEmittedSuperseded)
-			return
-		}
-		m.signAndInsertLocalVote(
-			candidate, entry, rbHash, record, lifecycle, deadline,
-		)
-	}
+	return localVotePlan{
+		rbHash: rbHash, record: record, lifecycle: lifecycle,
+		deadline: deadline, entry: entry, candidates: candidates,
+	}, true
 }
 
 // poolBoundVoteCandidate resolves the seat of the pool ConfigureVoting bound
@@ -3473,29 +3399,34 @@ func (m *VoteManager) keySetVoteCandidates(
 	return candidates
 }
 
-// signAndInsertLocalVote signs, commits and publishes one local vote. The
-// caller holds localEmissionMu.
-func (m *VoteManager) signAndInsertLocalVote(
+func (m *VoteManager) signLocalVote(
+	plan *localVotePlan,
 	candidate localVoteCandidate,
-	entry *epochEntry,
-	rbHash lcommon.Blake2b256,
-	record announcementRecord,
-	lifecycle uint64,
-	deadline time.Time,
-) {
-	voterId := candidate.member.VoterId
-	msg := PrototypeVoteMessageBytes(rbHash)
-	sig, err := m.signVote(candidate.key, msg)
+) ([]byte, bool) {
+	msg := PrototypeVoteMessageBytes(plan.rbHash)
+	sig, err := SignVote(candidate.key, msg)
 	if err != nil {
 		m.noteVoteNotEmitted(voteNotEmittedSigningFailed)
 		m.logger.Error(
 			"failed to sign leios vote",
-			"slot", record.slot,
-			"voter_id", voterId,
+			"slot", plan.record.slot,
+			"voter_id", candidate.member.VoterId,
 			"error", err,
 		)
-		return
+		return nil, false
 	}
+	return sig, true
+}
+
+// commitLocalVote revalidates and publishes a signed vote while linearized
+// against rollback. The caller holds localEmissionMu.
+func (m *VoteManager) commitLocalVote(
+	plan *localVotePlan,
+	candidate localVoteCandidate,
+	sig []byte,
+) {
+	voterId := candidate.member.VoterId
+	record := plan.record
 	vote := resolvedVote{
 		slotNo:    record.slot,
 		ebHash:    record.ebHash,
@@ -3508,12 +3439,12 @@ func (m *VoteManager) signAndInsertLocalVote(
 		pool:       candidate.pool,
 		key:        candidate.key,
 		keySet:     candidate.keySet,
-		lifecycle:  lifecycle,
-		deadline:   deadline,
+		lifecycle:  plan.lifecycle,
+		deadline:   plan.deadline,
 	}
 	inserted := m.insertVote(
-		"", vote, record.epoch, entry.committee, candidate.member, true,
-		entry.tau, rbHash, snapshot,
+		"", vote, record.epoch, plan.entry.committee, candidate.member, true,
+		plan.entry.tau, plan.rbHash, snapshot,
 	)
 	if inserted {
 		if m.metrics != nil {
@@ -3523,13 +3454,13 @@ func (m *VoteManager) signAndInsertLocalVote(
 			"emitting leios vote",
 			"slot", record.slot,
 			"voter_id", voterId,
-			"announcing_rb_hash", rbHash.String(),
+			"announcing_rb_hash", plan.rbHash.String(),
 			"endorser_block_hash", record.ebHash.String(),
 		)
 		m.eventBus.Publish(VoteEmittedEventType, event.NewEvent(
 			VoteEmittedEventType,
 			VoteEmittedEvent{Vote: lcommon.LeiosPrototypeVote{
-				AnnouncingRbHash: rbHash,
+				AnnouncingRbHash: plan.rbHash,
 				VoterId:          voterId,
 				VoteSignature:    sig,
 			}},
@@ -3567,8 +3498,8 @@ func (m *VoteManager) localVoteCurrent(
 // scheduledVote is a pending timer for an announcement whose vote window has
 // not opened.
 type scheduledVote struct {
-	id   uint64
-	stop func() bool
+	id    uint64
+	timer *time.Timer
 }
 
 // scheduleVote arms a single timer per announcement that re-runs emission
@@ -3592,20 +3523,38 @@ func (m *VoteManager) scheduleVote(
 	}
 	m.nextVoteTimer++
 	id := m.nextVoteTimer
-	stop := m.scheduleAfter(delay, func() {
-		m.mu.Lock()
-		current, ok := m.scheduledVotes[rbHash]
-		if !ok || current.id != id {
-			// Cancelled by Stop, a rollback or pruning after it fired.
-			m.mu.Unlock()
-			m.noteVoteNotEmitted(voteNotEmittedSuperseded)
-			return
-		}
-		delete(m.scheduledVotes, rbHash)
-		m.mu.Unlock()
-		m.emitPrototypeVote(rbHash, record, lifecycle)
+	timer := time.AfterFunc(delay, func() {
+		m.runScheduledVote(rbHash, record, lifecycle, id)
 	})
-	m.scheduledVotes[rbHash] = scheduledVote{id: id, stop: stop}
+	m.scheduledVotes[rbHash] = scheduledVote{id: id, timer: timer}
+}
+
+// runScheduledVote consumes the timer's pending entry before retrying emission.
+func (m *VoteManager) runScheduledVote(
+	rbHash lcommon.Blake2b256,
+	record announcementRecord,
+	lifecycle uint64,
+	id uint64,
+) {
+	if !m.takeScheduledVote(rbHash, id) {
+		// Cancelled by Stop, a rollback or pruning after it fired.
+		m.noteVoteNotEmitted(voteNotEmittedSuperseded)
+		return
+	}
+	m.emitPrototypeVote(rbHash, record, lifecycle)
+}
+
+// takeScheduledVote claims the timer that fired without taking a newer
+// timer's place if the announcement was already rearmed.
+func (m *VoteManager) takeScheduledVote(rbHash lcommon.Blake2b256, id uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, ok := m.scheduledVotes[rbHash]
+	if !ok || current.id != id {
+		return false
+	}
+	delete(m.scheduledVotes, rbHash)
+	return true
 }
 
 // noteVoteNotEmitted counts one declined local vote emission. The reasons
@@ -3804,9 +3753,6 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 	defer m.prototypeEmissionMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if evt.Seq > m.lastHeaderStreamSeq {
-		m.lastHeaderStreamSeq = evt.Seq
-	}
 	if evt.Seq >= m.latestRbSeq {
 		m.setLatestRbPointLocked(evt.Point)
 		m.latestRbSeq = evt.Seq
@@ -3902,9 +3848,6 @@ func (m *VoteManager) recordLatestRb(
 	m.latestRbHash = rbHash
 	if seq != 0 {
 		m.latestRbSeq = seq
-	}
-	if seq > m.lastHeaderStreamSeq {
-		m.lastHeaderStreamSeq = seq
 	}
 }
 
@@ -4041,7 +3984,7 @@ func (m *VoteManager) handleChainBlock(evt chain.ChainBlockEvent) {
 		return
 	}
 	m.observeIssuedAnnouncement(
-		header.SlotNumber(), rbHash, ebHash, issuer, 0, m.now(),
+		header.SlotNumber(), rbHash, ebHash, issuer, 0, time.Now(),
 	)
 }
 
@@ -4097,7 +4040,7 @@ func (m *VoteManager) ObserveAnnouncement(
 	rbHash lcommon.Blake2b256,
 	ebHash lcommon.Blake2b256,
 ) {
-	m.observeAnnouncement(slot, rbHash, ebHash, 0, m.now())
+	m.observeAnnouncement(slot, rbHash, ebHash, 0, time.Now())
 }
 
 // ObserveAnnouncementArrival records when the ranking-block header rbHash,
@@ -4184,7 +4127,7 @@ func (m *VoteManager) observeIssuedAnnouncement(
 		)
 		return
 	}
-	seenAt := m.now()
+	seenAt := time.Now()
 	if arrivedAt.IsZero() {
 		arrivedAt = seenAt
 	}
@@ -4260,7 +4203,7 @@ func (m *VoteManager) handleEpochTransition(
 	defer m.prototypeEmissionMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.prunePrototypeStateLocked(m.now())
+	m.prunePrototypeStateLocked(time.Now())
 	for epoch := range m.committees {
 		if epoch < keepFrom {
 			delete(m.committees, epoch)

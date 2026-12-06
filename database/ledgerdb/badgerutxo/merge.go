@@ -62,7 +62,7 @@ var utxoMarkers = [][]byte{
 // describe.
 var valueMarkers = [][]byte{
 	eraSwitchKey, pparamsSeqKey, syntheticV2Key, syntheticV2ClearedKey,
-	governanceSeqKey,
+	governanceSeqKey, txIndexBackfillKey,
 }
 
 var (
@@ -83,7 +83,11 @@ var (
 		{DRepPowerTag},
 		{DRepContribTag},
 		{DRepPendingTag},
+		{DRepExpiringTag},
+		{DRepExpiringPendingTag},
 		{PoolStakeTag},
+		{PoolExpiringTag},
+		{AccountExpiryTag},
 		{StakeDirtyTag},
 		{StakeCaptureTag},
 	}
@@ -133,6 +137,7 @@ var (
 		{RewardBlocksTag},
 		{ClosureUtxoTag},
 		{TxIndexTag},
+		txIndexBackfillOwnedPrefix,
 		{DelegationTag},
 		{RewardStakeInputTag},
 		{RewardStakeSpanTag},
@@ -151,7 +156,11 @@ var (
 		{DRepPowerTag},
 		{DRepContribTag},
 		{DRepPendingTag},
+		{DRepExpiringTag},
+		{DRepExpiringPendingTag},
 		{PoolStakeTag},
+		{PoolExpiringTag},
+		{AccountExpiryTag},
 		{StakeDirtyTag},
 		{StakeCaptureTag},
 		{OpenSpanTag},

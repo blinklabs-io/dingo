@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -197,6 +198,79 @@ func TestBlockTransactionsReportsUnavailableClosure(t *testing.T) {
 			}
 			_, err := f.ls.BlockTransactions(context.Background(), stored)
 			require.ErrorIs(t, err, ErrCertifiedClosureUnavailable)
+		})
+	}
+}
+
+// An applied certifying block whose endorser-block manifest is not stored
+// still has the transaction list the ledger recorded as its offset backing.
+// The block's transactions come from that list rather than failing as
+// unavailable, and a list that does not decode, as a list or as one of its
+// transactions, is corruption, not absence.
+func TestBlockTransactionsServesAppliedClosureWithoutManifest(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		txs     func(*leiosCertApplyFixture) []cbor.RawMessage
+		backing []byte
+		wantErr bool
+	}{
+		"applied list": {
+			txs: func(f *leiosCertApplyFixture) []cbor.RawMessage {
+				return f.ebTxs
+			},
+		},
+		"undecodable transaction": {
+			txs: func(*leiosCertApplyFixture) []cbor.RawMessage {
+				return []cbor.RawMessage{{0x80}}
+			},
+			wantErr: true,
+		},
+		"undecodable list": {
+			backing: []byte{0x82, 0x40},
+			wantErr: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newLeiosCertApplyFixture(t)
+			f.ebHash = testLeiosManifest(f).Hash()
+			parent := f.announce()
+			certifier, _, _ := f.certifyingChild(parent)
+			backing := tc.backing
+			if backing == nil {
+				var err error
+				backing, err = database.LeiosEndorserBacking(tc.txs(f))
+				require.NoError(t, err)
+			}
+			require.NoError(t, f.db.PutLeiosTransactionBacking(
+				parent.SlotNumber(), f.ebHash.Bytes(), backing,
+			))
+			_, err := f.db.GetLeiosEBManifest(
+				f.ebHash.Bytes(), parent.SlotNumber(),
+			)
+			require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+			stored := models.Block{
+				Slot: certifier.SlotNumber(), Hash: certifier.Hash().Bytes(),
+				PrevHash: certifier.PrevHash().Bytes(),
+				Number:   certifier.BlockNumber(),
+				Type:     gledger.BlockTypeDijkstra, Cbor: certifier.Cbor(),
+			}
+
+			txs, txsErr := f.ls.BlockTransactions(t.Context(), stored)
+			count, countErr := f.ls.BlockTransactionCount(t.Context(), stored)
+			if tc.wantErr {
+				for _, err := range []error{txsErr, countErr} {
+					require.Error(t, err)
+					require.NotErrorIs(t, err, ErrCertifiedClosureUnavailable)
+				}
+				return
+			}
+			require.NoError(t, txsErr)
+			require.Len(t, txs, 1)
+			require.Equal(t, f.ebTx.Hash(), txs[0].Hash())
+			require.Equal(t, f.ebTx.Cbor(), txs[0].Cbor())
+			require.NoError(t, countErr)
+			require.Equal(t, 1, count)
 		})
 	}
 }

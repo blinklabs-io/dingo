@@ -39,6 +39,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -118,12 +119,18 @@ type IndexAborter interface {
 	AbortIndexing()
 }
 
-// WithdrawalDebiter is an optional BlockIndexer capability: choosing whether
-// the withdrawals of the blocks it indexes debit account reward balances. The
-// writer enables it, since the reward credits it derives are what a balance
-// holds.
+// WithdrawalCreditFolder folds the credits needed by a transaction before
+// its withdrawals debit the account balances in the same transaction.
+type WithdrawalCreditFolder func(
+	context.Context,
+	*database.Txn,
+	lcommon.Transaction,
+) error
+
+// WithdrawalDebiter is an optional BlockIndexer capability. The writer
+// enables reward debits, supplying a folder when it derives reward credits.
 type WithdrawalDebiter interface {
-	DebitWithdrawals(on bool)
+	DebitWithdrawals(fold WithdrawalCreditFolder)
 }
 
 // Writer follows the ledger into the IndexerDB.
@@ -155,8 +162,7 @@ type Writer struct {
 	fatal func(error)
 	// failures is called after each Run pass with the number of
 	// consecutive passes that failed with the same error, zero on success.
-	failures   func(int)
-	afterBatch func(indexerdb.Tip) // test seam: called after each committed batch
+	failures func(int)
 	// ahead is the batch being read and prepared while the current one
 	// commits, if any.
 	ahead *readAhead
@@ -468,7 +474,11 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	}
 	seed := tip.IsZero() && w.genesis != nil
 	if d, ok := w.idx.(WithdrawalDebiter); ok {
-		d.DebitWithdrawals(true)
+		var fold WithdrawalCreditFolder
+		if w.derive != nil {
+			fold = w.derive.FoldWithdrawalCredits
+		}
+		d.DebitWithdrawals(fold)
 	}
 	write := func(txn *database.Txn) error {
 		if seed {
@@ -530,9 +540,6 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	}
 	w.limit, w.reach = w.grownLimits()
 	w.report(newTip, target)
-	if w.afterBatch != nil {
-		w.afterBatch(newTip)
-	}
 	// Volatile blocks can leave the chain while the batch commits; the next
 	// step's canonical check catches that and rolls back.
 	return false, nil
@@ -992,9 +999,6 @@ func (w *Writer) deriveAndIndex(
 			return err
 		}
 		if n > 0 {
-			if err := w.derive.FoldWithdrawals(ctx, txn, rest[:n]); err != nil {
-				return fmt.Errorf("credit withdrawn rewards: %w", err)
-			}
 			if err := w.indexBlocks(ctx, txn, batch, rest[:n]); err != nil {
 				return err
 			}

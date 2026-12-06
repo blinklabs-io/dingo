@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/mempool"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
@@ -90,6 +91,13 @@ func newBoundsRecordingMempool(n int) *boundsRecordingMempool {
 
 func (m *boundsRecordingMempool) AddTransaction(context.Context, uint, []byte) error {
 	return nil
+}
+
+func (m *boundsRecordingMempool) PendingOutput(
+	lcommon.Blake2b256,
+	uint32,
+) (lcommon.TransactionOutput, bool) {
+	return nil, false
 }
 
 func (m *boundsRecordingMempool) TransactionsBounded(

@@ -51,11 +51,11 @@ type XpubAddressResponse struct {
 // BlockResponse represents a Blockfrost block object.
 type BlockResponse struct {
 	Time          int64   `json:"time"`
-	Height        uint64  `json:"height"`
+	Height        *uint64 `json:"height"`
 	Hash          string  `json:"hash"`
-	Slot          uint64  `json:"slot"`
-	Epoch         uint64  `json:"epoch"`
-	EpochSlot     uint64  `json:"epoch_slot"`
+	Slot          *uint64 `json:"slot"`
+	Epoch         *uint64 `json:"epoch"`
+	EpochSlot     *uint64 `json:"epoch_slot"`
 	SlotLeader    string  `json:"slot_leader"`
 	Size          uint64  `json:"size"`
 	TxCount       int     `json:"tx_count"`
@@ -64,7 +64,7 @@ type BlockResponse struct {
 	BlockVRF      *string `json:"block_vrf"`
 	OPCert        *string `json:"op_cert"`
 	OPCertCounter *string `json:"op_cert_counter"`
-	PreviousBlock string  `json:"previous_block"`
+	PreviousBlock *string `json:"previous_block"`
 	NextBlock     *string `json:"next_block"`
 	Confirmations uint64  `json:"confirmations"`
 }
@@ -280,8 +280,7 @@ type AssetAddressResponse struct {
 type AssetResponse struct {
 	Asset                   string  `json:"asset"`
 	PolicyID                string  `json:"policy_id"`
-	AssetName               string  `json:"asset_name"`
-	AssetNameASCII          string  `json:"asset_name_ascii"`
+	AssetName               *string `json:"asset_name"`
 	Fingerprint             string  `json:"fingerprint"`
 	Quantity                string  `json:"quantity"`
 	InitialMintTxHash       string  `json:"initial_mint_tx_hash"`
@@ -414,9 +413,8 @@ type PoolDetailResponse struct {
 	CalidusKey     *PoolCalidusKeyResponse `json:"calidus_key"`
 }
 
-// PoolCalidusKeyResponse represents a pool's latest valid CIP-0088 Calidus
-// key registration. dingo does not ingest Calidus key registrations from
-// any source, so this field is always null in responses.
+// PoolCalidusKeyResponse represents a pool's latest valid CIP-0151 Calidus
+// key registration.
 type PoolCalidusKeyResponse struct {
 	ID          string `json:"id"`
 	PubKey      string `json:"pub_key"`
@@ -622,13 +620,14 @@ type TransactionPoolUpdateResponse struct {
 
 // TransactionPoolMetadataResponse represents a pool registration
 // certificate's metadata anchor and the off-chain fields fetched for it.
+// Every field is null for a certificate without a metadata anchor.
 type TransactionPoolMetadataResponse struct {
 	Ticker      *string `json:"ticker"`
 	Name        *string `json:"name"`
 	Description *string `json:"description"`
 	Homepage    *string `json:"homepage"`
-	Hash        string  `json:"hash"`
-	URL         string  `json:"url"`
+	Hash        *string `json:"hash"`
+	URL         *string `json:"url"`
 }
 
 // TransactionPoolRelayResponse represents one relay in a pool registration cert.

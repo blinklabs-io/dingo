@@ -286,3 +286,77 @@ func TestProcessProposalsRejectsProgrammaticParameterUpdateWidths(
 		}
 	}
 }
+
+// A parameter change may set the cost models to the empty map. The stored
+// action must still carry that update, distinct from one that leaves the
+// cost models alone.
+func TestProcessProposalsKeepsEmptyCostModelUpdate(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, err)
+	defer dbtest.CloseDatabase(db)
+
+	for _, dijkstra := range []bool{false, true} {
+		for name, test := range map[string]struct {
+			ppu        map[uint]any
+			costModels map[uint][]int64
+		}{
+			"empty cost models": {
+				ppu: map[uint]any{
+					testutil.PParamUpdateKeyMaxTxSize:  uint64(16_384),
+					testutil.PParamUpdateKeyCostModels: map[uint][]int64{},
+				},
+				costModels: map[uint][]int64{},
+			},
+			"no cost models": {
+				ppu: map[uint]any{
+					testutil.PParamUpdateKeyMaxTxSize: uint64(16_384),
+				},
+			},
+		} {
+			major := uint(10)
+			if dijkstra {
+				name = "dijkstra " + name
+				major = gdijkstra.MinProtocolVersionDijkstra
+			}
+			tx := decodeParameterChangeTx(
+				t, dijkstra, testutil.ParameterChangeTxCbor(t, test.ppu, name),
+			)
+			pparams := parameterChangeTestPParams(dijkstra, major)
+			require.NoError(t, ProcessProposals(
+				context.Background(),
+				tx,
+				ocommon.Point{Slot: 100},
+				0,
+				100,
+				20,
+				pparams,
+				dbadapter.New(db),
+				nil,
+				nil,
+			), name)
+			stored, err := db.GetGovernanceProposal(
+				context.Background(), tx.Id().Bytes(), 0, nil,
+			)
+			require.NoError(t, err, name)
+			action, err := DecodeGovActionForPParams(
+				stored.GovActionCbor, stored.ActionType, pparams,
+			)
+			require.NoError(t, err, name)
+			var costModels map[uint][]int64
+			if dijkstra {
+				change, ok := action.(*gdijkstra.DijkstraParameterChangeGovAction)
+				require.True(t, ok, name)
+				costModels = change.ParamUpdate.CostModels
+			} else {
+				change, ok := action.(*conway.ConwayParameterChangeGovAction)
+				require.True(t, ok, name)
+				costModels = change.ParamUpdate.CostModels
+			}
+			require.Equal(t, test.costModels, costModels, name)
+		}
+	}
+}

@@ -171,9 +171,7 @@ func TestLeiosDependencyExpiryDropsHeaderAndOffers(t *testing.T) {
 }
 
 func TestLeiosOversizedPersistedAnnouncementFlushesAfterParking(t *testing.T) {
-	// Not t.Parallel: changes the process-wide cache byte budget.
-	point, manifest, txs := leiosPersistedTestEntry(t, 33, 0, 20)
-	withLowerLeiosEndorserBlockCacheBudgets(t, 200, 1<<20)
+	point, manifest, txs := leiosOversizedTestEntry(t)
 	o := newTestOuroborosWithLeiosDB(t)
 	o.leiosAnnouncementLedger = &fakeLeiosAnnouncementLedger{
 		slotTime: time.Now(),

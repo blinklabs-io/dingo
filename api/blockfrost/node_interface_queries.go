@@ -106,7 +106,9 @@ type AddressQueryNode interface {
 
 	// AddressAssetUTXOs returns the paginated current UTxOs of an address
 	// that hold the given asset, along with the total number of matching
-	// results before pagination.
+	// results before pagination. A policyID of "lovelace" selects the UTxOs
+	// holding no native asset. An address untouched by any transaction wraps
+	// ErrAddressNotFound, and an asset never minted ErrAssetNotFound.
 	AddressAssetUTXOs(
 		ctx context.Context,
 		address string,
@@ -126,7 +128,8 @@ type AssetQueryNode interface {
 	) ([]AssetListItemInfo, int, error)
 
 	// AssetsByPolicy returns the paginated assets minted under a policy,
-	// along with the total before pagination.
+	// along with the total before pagination. It returns ErrAssetNotFound
+	// for a policy with no mint or burn event and no retained holding.
 	AssetsByPolicy(
 		ctx context.Context,
 		policyID string,
@@ -156,6 +159,17 @@ type AssetQueryNode interface {
 	// optionally restricted to an inclusive from/to block-range position of
 	// the producing transaction.
 	AssetUTXOs(
+		ctx context.Context,
+		policyID string,
+		assetName []byte,
+		params TransactionRangeParams,
+	) ([]AssetUTXOInfo, int, error)
+
+	// AssetSwapUTXOs returns the paginated current UTxOs holding the asset
+	// whose inline datum carries a swap price, ordered by that price in the
+	// pagination order, optionally restricted to an inclusive from/to
+	// block-range position of the producing transaction.
+	AssetSwapUTXOs(
 		ctx context.Context,
 		policyID string,
 		assetName []byte,
@@ -277,7 +291,7 @@ type AssetListItemInfo struct {
 }
 
 // AssetHistoryItemInfo is one mint or burn event of an asset. Action is
-// "minted" or "burned" and Amount is the unsigned quantity.
+// "minted" or "burned" and Amount is the signed quantity, negative for a burn.
 type AssetHistoryItemInfo struct {
 	TxHash string
 	Action string

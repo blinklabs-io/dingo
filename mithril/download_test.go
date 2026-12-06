@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -101,6 +102,32 @@ func (h *captureSlogHandler) WithGroup(string) slog.Handler {
 	return h
 }
 
+// downloadTestSnapshot uses the production download loop and closes the root
+// it returns. These tests inspect the resulting archive without extracting it.
+func downloadTestSnapshot(ctx context.Context, cfg DownloadConfig) (string, error) {
+	path, root, err := downloadSnapshot(ctx, cfg)
+	if root != nil {
+		if closeErr := root.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	return path, err
+}
+
+func extractTestArchive(
+	ctx context.Context,
+	archivePath, destDir string,
+	logger *slog.Logger,
+	opts ...ExtractOption,
+) error {
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return extractArchiveFile(ctx, file, archivePath, destDir, logger, opts...)
+}
+
 func TestDownloadSnapshot(t *testing.T) {
 	t.Parallel()
 
@@ -117,7 +144,7 @@ func TestDownloadSnapshot(t *testing.T) {
 	destDir := t.TempDir()
 	var progressCalled atomic.Int32
 
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:               server.URL + "/snapshot.tar.zst",
 		AllowInsecureHTTP: true,
 		DestDir:           destDir,
@@ -155,7 +182,7 @@ func TestDownloadSnapshotRejectsPrivateDestinationByDefault(t *testing.T) {
 	t.Parallel()
 
 	called := false
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:      "https://127.0.0.1/snapshot.tar.zst",
 		DestDir:  t.TempDir(),
 		Filename: "snapshot.tar.zst",
@@ -178,7 +205,7 @@ func TestDownloadSnapshotRejectsUnrestrictedCustomClient(t *testing.T) {
 	t.Parallel()
 
 	called := false
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:      "https://artifacts.example/snapshot.tar.zst",
 		DestDir:  t.TempDir(),
 		Filename: "snapshot.tar.zst",
@@ -217,7 +244,7 @@ func TestDownloadSnapshotRoutineLogsAtDebug(t *testing.T) {
 	logger := slog.New(handler)
 	credentialURL := server.URL +
 		"/snapshot.tar.zst?X-Amz-Credential=credential&X-Amz-Signature=signature"
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:               credentialURL,
 		AllowInsecureHTTP: true,
 		DestDir:           t.TempDir(),
@@ -277,7 +304,7 @@ func TestDownloadSnapshotRedactsCredentialURLFromErrors(t *testing.T) {
 		}),
 	}
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 credentialURL,
 		DestDir:             t.TempDir(),
 		Filename:            "snapshot.tar.zst",
@@ -318,7 +345,7 @@ func TestDownloadSnapshotRedactsCredentialURLFromErrorResponse(t *testing.T) {
 		}),
 	}
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 credentialURL,
 		DestDir:             t.TempDir(),
 		Filename:            "snapshot.tar.zst",
@@ -353,7 +380,7 @@ func TestDownloadSnapshotRedactsMalformedRedirectLocation(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 server.URL + "/snapshot.tar.zst",
 		DestDir:             t.TempDir(),
 		Filename:            "snapshot.tar.zst",
@@ -398,7 +425,7 @@ func TestDownloadSnapshotRejectsRedirectWithUserinfo(t *testing.T) {
 	) + "/target"
 	httpClient := server.Client()
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 server.URL + "/snapshot.tar.zst",
 		DestDir:             t.TempDir(),
 		Filename:            "snapshot.tar.zst",
@@ -445,7 +472,7 @@ func TestDownloadSnapshotResume(t *testing.T) {
 	err := os.WriteFile(destPath, []byte("AAA"), 0o640)
 	require.NoError(t, err)
 
-	path, err := DownloadSnapshot(
+	path, err := downloadTestSnapshot(
 		context.Background(),
 		DownloadConfig{
 			URL:               server.URL + "/snapshot.tar.zst",
@@ -462,99 +489,6 @@ func TestDownloadSnapshotResume(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fullContent, data)
 }
-
-// injectedIdle drives a download's idle detection from the test instead of
-// from the wall clock. Production reports progress after each body write, so
-// a test names the byte offsets it wants a stall at; the injector then fires
-// the moment the download next arms its body watchdog, which is where a real
-// timer would have fired had the transfer genuinely stopped there.
-//
-// Only idleTimeoutReader.Read resets a watchdog, so an injected idle is
-// always delivered around a body read and never to the watchdog covering the
-// request headers, whose expiry would abort an attempt before it read
-// anything and turn a resume into a restart.
-type injectedIdle struct {
-	mu      sync.Mutex
-	at      map[int64]struct{}
-	pending bool
-	count   int
-}
-
-func newInjectedIdle(offsets ...int64) *injectedIdle {
-	at := make(map[int64]struct{}, len(offsets))
-	for _, offset := range offsets {
-		at[offset] = struct{}{}
-	}
-	return &injectedIdle{at: at}
-}
-
-// progress is a DownloadConfig.OnProgress callback. It arms an idle timeout
-// when a report lands on a requested offset.
-func (i *injectedIdle) progress(p DownloadProgress) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if _, ok := i.at[p.BytesDownloaded]; !ok {
-		return
-	}
-	delete(i.at, p.BytesDownloaded)
-	i.pending = true
-}
-
-// watchdog is a DownloadConfig.idleWatchdogs factory. The configured timeout
-// is deliberately ignored: this watchdog expires when the test says so.
-func (i *injectedIdle) watchdog(_ time.Duration, onIdle func()) idleWatchdog {
-	return &injectedIdleWatchdog{injector: i, onIdle: onIdle}
-}
-
-// arm requests an idle timeout that no progress report can trigger, for a
-// stall before the attempt reads anything. Call it before the response is
-// written: only a body read consumes the request, so arming early is what
-// keeps the delivery point fixed.
-func (i *injectedIdle) arm() {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.pending = true
-}
-
-func (i *injectedIdle) take() bool {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if !i.pending {
-		return false
-	}
-	i.pending = false
-	i.count++
-	return true
-}
-
-// delivered reports how many injected idle timeouts the download consumed.
-func (i *injectedIdle) delivered() int {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return i.count
-}
-
-// remaining reports how many requested offsets were never reached.
-func (i *injectedIdle) remaining() int {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return len(i.at)
-}
-
-type injectedIdleWatchdog struct {
-	injector *injectedIdle
-	onIdle   func()
-}
-
-func (w *injectedIdleWatchdog) Reset() {
-	if w.injector.take() {
-		w.onIdle()
-	}
-}
-
-// Stop has no concurrent callback to wait for because Reset invokes the
-// injected callback synchronously in this deterministic test double.
-func (w *injectedIdleWatchdog) Stop() {}
 
 func TestDownloadSnapshotIdleTimeoutUsesConfiguredTimer(t *testing.T) {
 	t.Parallel()
@@ -576,7 +510,7 @@ func TestDownloadSnapshotIdleTimeoutUsesConfiguredTimer(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
-	_, err := DownloadSnapshot(ctx, DownloadConfig{
+	_, err := downloadTestSnapshot(ctx, DownloadConfig{
 		URL:               "https://example.com/snapshot.tar.zst",
 		AllowInsecureHTTP: true,
 		DestDir:           t.TempDir(),
@@ -592,141 +526,89 @@ func TestDownloadSnapshotIdleTimeoutUsesConfiguredTimer(t *testing.T) {
 
 func TestDownloadSnapshotIdleRetriesResetAfterProgress(t *testing.T) {
 	t.Parallel()
-
-	// Three stalls against a budget of one, arranged so the download only
-	// survives them if progress restores the budget: the first and third
-	// attempts read nothing and each spend a retry, and the second reads
-	// three bytes. Spending two retries either side of that progress is
-	// what distinguishes a budget that resets from one that merely is not
-	// charged for a productive attempt.
-	fullContent := []byte("AAABBB")
-	var requestCount atomic.Int32
-	rangeCh := make(chan string, 4)
-	idle := newInjectedIdle(3)
-
-	server := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case rangeCh <- r.Header.Get("Range"):
-			default:
-			}
-			switch n := requestCount.Add(1); n {
-			case 1:
-				// Stall before a single byte arrives.
-				idle.arm()
-				w.Header().Set(
-					"Content-Length",
-					fmt.Sprintf("%d", len(fullContent)),
-				)
-				w.WriteHeader(http.StatusOK)
-				if flusher, ok := w.(http.Flusher); ok {
-					flusher.Flush()
+	synctest.Test(t, func(t *testing.T) {
+		// The first and third attempts stall immediately. The second
+		// writes three bytes before it stalls, so both later retries
+		// require progress to have restored the exhausted budget.
+		fullContent := []byte("AAABBB")
+		var ranges []string
+		idleStalls := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				ranges = append(ranges, r.Header.Get("Range"))
+				stalledBody := func(reader io.Reader) io.ReadCloser {
+					return &closeFuncBody{
+						Reader: reader,
+						close: func() error {
+							if errors.Is(context.Cause(r.Context()), errDownloadIdleTimeout) {
+								idleStalls++
+							}
+							return nil
+						},
+					}
 				}
-				<-r.Context().Done()
-			case 2:
-				// Make progress, then stall at three bytes.
-				w.Header().Set(
-					"Content-Length",
-					fmt.Sprintf("%d", len(fullContent)),
-				)
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(fullContent[:3])
-				if flusher, ok := w.(http.Flusher); ok {
-					flusher.Flush()
+				blocked := &contextBlockingBody{ctx: r.Context()}
+				response := &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        make(http.Header),
+					ContentLength: int64(len(fullContent)),
+					Request:       r,
 				}
-				<-r.Context().Done()
-			case 3:
-				// Stall again without adding a byte.
-				idle.arm()
-				w.Header().Set("Content-Range", "bytes 3-5/6")
-				w.Header().Set("Content-Length", "3")
-				w.WriteHeader(http.StatusPartialContent)
-				if flusher, ok := w.(http.Flusher); ok {
-					flusher.Flush()
+				switch len(ranges) {
+				case 1:
+					response.Body = stalledBody(blocked)
+				case 2:
+					response.Body = stalledBody(io.MultiReader(
+						bytes.NewReader(fullContent[:3]), blocked,
+					))
+				case 3, 4:
+					response.StatusCode = http.StatusPartialContent
+					response.Header.Set("Content-Range", "bytes 3-5/6")
+					response.ContentLength = 3
+					if len(ranges) == 3 {
+						response.Body = stalledBody(blocked)
+					} else {
+						response.Body = io.NopCloser(bytes.NewReader(fullContent[3:]))
+					}
+				default:
+					return nil, fmt.Errorf(
+						"unexpected download request for Range %q",
+						ranges[len(ranges)-1],
+					)
 				}
-				<-r.Context().Done()
-			case 4:
-				w.Header().Set("Content-Range", "bytes 3-5/6")
-				w.Header().Set("Content-Length", "3")
-				w.WriteHeader(http.StatusPartialContent)
-				_, _ = w.Write(fullContent[3:])
-			default:
-				// An unscripted request is a defect in the retry path,
-				// not a range to serve.
-				t.Errorf(
-					"unexpected download request %d with Range %q",
-					n,
-					r.Header.Get("Range"),
-				)
-				http.Error(
-					w,
-					"unexpected request",
-					http.StatusConflict,
-				)
-			}
-		}),
-	)
-	t.Cleanup(server.Close)
+				response.Header.Set("Content-Length", fmt.Sprint(response.ContentLength))
+				return response, nil
+			}),
+		}
 
-	destDir := t.TempDir()
-	cfg := DownloadConfig{
-		URL:               server.URL + "/snapshot.tar.zst",
-		AllowInsecureHTTP: true,
-		DestDir:           destDir,
-		Filename:          "idle-progress-reset.tar.zst",
-		ExpectedSize:      int64(len(fullContent)),
-		// Any positive value enables idle detection; the injector, not
-		// this duration, decides when the transfer counts as idle.
-		IdleTimeout:    time.Minute,
-		MaxIdleRetries: 1,
-		OnProgress:     idle.progress,
-		idleWatchdogs:  idle.watchdog,
-	}
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		testutil.AsyncWait,
-	)
-	defer cancel()
+		dir := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		path, err := downloadTestSnapshot(ctx, DownloadConfig{
+			URL:               "https://example.com/snapshot.tar.zst",
+			AllowInsecureHTTP: true,
+			DestDir:           dir,
+			Filename:          "idle-progress-reset.tar.zst",
+			ExpectedSize:      int64(len(fullContent)),
+			IdleTimeout:       time.Second,
+			MaxIdleRetries:    1,
+			HTTPClient:        client,
+		})
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(dir, "idle-progress-reset.tar.zst"), path)
+		require.Equal(t, 3, idleStalls)
+		require.Equal(t, []string{"", "", "bytes=3-", "bytes=3-"}, ranges)
 
-	path, err := DownloadSnapshot(ctx, cfg)
-	require.NoError(t, err)
-	require.Equal(
-		t,
-		filepath.Join(destDir, "idle-progress-reset.tar.zst"),
-		path,
-	)
-	require.Equal(t, int32(4), requestCount.Load())
-	require.Equal(
-		t,
-		3,
-		idle.delivered(),
-		"download did not act on all three injected idle timeouts",
-	)
-	require.Zero(t, idle.remaining(), "an injected stall was never reached")
-	for i, want := range []string{"", "", "bytes=3-", "bytes=3-"} {
-		require.Equal(
-			t,
-			want,
-			testutil.RequireReceive(
-				t,
-				rangeCh,
-				testutil.AsyncWait,
-				"request range",
-			),
-			"request %d range",
-			i+1,
-		)
-	}
-
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, fullContent, data)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, fullContent, data)
+	})
 }
 
 func TestDownloadSnapshotRejectsNegativeMaxIdleRetries(t *testing.T) {
 	t.Parallel()
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:            "http://example.invalid/snapshot.tar.zst",
 		DestDir:        t.TempDir(),
 		MaxIdleRetries: -1,
@@ -752,7 +634,7 @@ func TestDownloadSnapshotRejectsPlainHTTPByDefault(t *testing.T) {
 	)
 	t.Cleanup(server.Close)
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:     server.URL + "/snapshot.tar.zst",
 		DestDir: t.TempDir(),
 	})
@@ -779,7 +661,7 @@ func TestDownloadSnapshotAcceptsHTTPSByDefault(t *testing.T) {
 	)
 	t.Cleanup(server.Close)
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 server.URL + "/snapshot.tar.zst",
 		DestDir:             t.TempDir(),
 		MaxTransientRetries: -1,
@@ -869,7 +751,7 @@ func TestDownloadSnapshotTransientRetrySucceeds(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	destDir := t.TempDir()
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 server.URL + "/snapshot.tar.zst",
 		AllowInsecureHTTP:   true,
 		DestDir:             destDir,
@@ -903,7 +785,7 @@ func TestDownloadSnapshotTransientRetryExhausted(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	destDir := t.TempDir()
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:                 server.URL + "/snapshot.tar.zst",
 		AllowInsecureHTTP:   true,
 		DestDir:             destDir,
@@ -987,7 +869,7 @@ func TestDownloadSnapshotSizeMismatch(t *testing.T) {
 	destDir := t.TempDir()
 
 	// Wrong expected size should fail
-	_, err := DownloadSnapshot(
+	_, err := downloadTestSnapshot(
 		context.Background(),
 		DownloadConfig{
 			URL:               server.URL + "/snapshot.tar.zst",
@@ -1024,7 +906,7 @@ func TestDownloadSnapshotBoundsResponseRead(t *testing.T) {
 					Header:     make(http.Header),
 				}, nil
 			})}
-			path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+			path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 				URL:                 "https://example.test/snapshot.tar.zst",
 				AllowInsecureHTTP:   true,
 				DestDir:             t.TempDir(),
@@ -1058,7 +940,7 @@ func TestDownloadSnapshotMaxExpectedSizeDoesNotOverflow(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Body: body, Header: make(http.Header)}, nil
 	})}
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:               "https://example.test/snapshot.tar.zst",
 		AllowInsecureHTTP: true,
 		DestDir:           t.TempDir(),
@@ -1113,7 +995,7 @@ func TestDownloadSnapshotConfiguredByteLimit(t *testing.T) {
 						ContentLength: tc.contentLength, Header: http.Header{"Content-Range": {tc.contentRange}}}, nil
 				})},
 			}
-			path, err := DownloadSnapshot(context.Background(), cfg)
+			path, err := downloadTestSnapshot(context.Background(), cfg)
 			require.Equal(t, tc.wantRead, body.read.Load(), "response read must stay within remaining file budget plus one probe byte")
 			if tc.wantError {
 				require.ErrorIs(t, err, ErrDownloadTooLarge)
@@ -1150,7 +1032,7 @@ func TestDownloadSnapshotRestartByteLimit(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "archive"), []byte("a"), 0o600))
 				body := &trackingDownloadBody{reader: *bytes.NewReader([]byte(content))}
 				requests := 0
-				path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+				path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 					URL: "https://example.test/archive", AllowInsecureHTTP: true,
 					DestDir: dir, Filename: "archive", MaxBytes: 3,
 					HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -1226,7 +1108,7 @@ func TestDownloadSnapshotRejectsPreexistingSymlinkEscape(t *testing.T) {
 		os.Symlink(outsideTarget, filepath.Join(destDir, "snapshot.tar.zst")),
 	)
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:               server.URL + "/snapshot.tar.zst",
 		AllowInsecureHTTP: true,
 		DestDir:           destDir,
@@ -1240,7 +1122,7 @@ func TestDownloadSnapshotRejectsPreexistingSymlinkEscape(t *testing.T) {
 	)
 }
 
-// TestDownloadSnapshotRefusesSymlinkedDestDir proves DownloadSnapshot
+// TestDownloadSnapshotRefusesSymlinkedDestDir proves downloadSnapshot
 // refuses to create/open its destination through a pre-existing symlink
 // at DestDir itself, as opposed to the file it writes there (the
 // preceding test). A bare os.MkdirAll(cfg.DestDir)+os.OpenRoot(cfg.DestDir)
@@ -1261,7 +1143,7 @@ func TestDownloadSnapshotRefusesSymlinkedDestDir(t *testing.T) {
 	destDir := filepath.Join(parent, "dest")
 	requireSymlinkSupport(t, outside, destDir)
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:               server.URL + "/snapshot.tar.zst",
 		AllowInsecureHTTP: true,
 		DestDir:           destDir,
@@ -1287,7 +1169,7 @@ func TestDownloadSnapshotDefaultFilename(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	destDir := t.TempDir()
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL:               server.URL + "/snapshot.tar.zst",
 		AllowInsecureHTTP: true,
 		DestDir:           destDir,
@@ -1407,7 +1289,7 @@ func TestDownloadSnapshotResumeContentRangeMismatch(t *testing.T) {
 	err := os.WriteFile(destPath, []byte("XXX"), 0o640)
 	require.NoError(t, err)
 
-	path, err := DownloadSnapshot(
+	path, err := downloadTestSnapshot(
 		context.Background(),
 		DownloadConfig{
 			URL:               server.URL + "/snapshot.tar.zst",
@@ -1464,7 +1346,7 @@ func TestDownloadSnapshotResumeMissingContentRange(t *testing.T) {
 	err := os.WriteFile(destPath, []byte("ABCD"), 0o640)
 	require.NoError(t, err)
 
-	path, err := DownloadSnapshot(
+	path, err := downloadTestSnapshot(
 		context.Background(),
 		DownloadConfig{
 			URL:               server.URL + "/snapshot.tar.zst",
@@ -1538,7 +1420,10 @@ func TestExtractArchiveZstdLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "extracted")
-			_, err := ExtractArchive(context.Background(), archivePath, dir, nil, WithZstdLimits(tc.window, tc.memory))
+			err := extractTestArchive(t.Context(), archivePath, dir, nil, func(cfg *extractConfig) {
+				cfg.maxZstdWindowSize = tc.window
+				cfg.maxZstdMemory = tc.memory
+			})
 			if tc.wantError {
 				// For a single-segment frame, the pinned decoder derives the
 				// window from FCS. Both the memory check in framedec.reset
@@ -1573,14 +1458,13 @@ func TestExtractArchive(t *testing.T) {
 	require.NoError(t, err)
 
 	extractDir := filepath.Join(tmpDir, "extracted")
-	result, err := ExtractArchive(
+	err = extractTestArchive(
 		context.Background(),
 		archivePath,
 		extractDir,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, extractDir, result)
 
 	// Verify extracted files
 	for name, content := range files {
@@ -1606,7 +1490,7 @@ func TestExtractArchiveDirectoryTraversal(t *testing.T) {
 	require.NoError(t, err)
 
 	extractDir := filepath.Join(tmpDir, "extracted")
-	_, err = ExtractArchive(context.Background(), archivePath, extractDir, nil)
+	err = extractTestArchive(context.Background(), archivePath, extractDir, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid path")
 }
@@ -1651,7 +1535,7 @@ func TestExtractArchiveWithDirectories(t *testing.T) {
 	require.NoError(t, err)
 
 	extractDir := filepath.Join(tmpDir, "extracted")
-	_, err = ExtractArchive(context.Background(), archivePath, extractDir, nil)
+	err = extractTestArchive(context.Background(), archivePath, extractDir, nil)
 	require.NoError(t, err)
 
 	data, err := os.ReadFile(
@@ -1704,7 +1588,7 @@ func TestDownloadSnapshotRangeNotSatisfiableMismatchDiscardsPartial(t *testing.T
 			Header:     http.Header{"Content-Range": {"bytes */3"}},
 		}, nil
 	})}
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive", HTTPClient: client,
 		MaxTransientRetries: -1,
@@ -1749,7 +1633,7 @@ func TestDownloadSnapshotRangeNotSatisfiableWithoutSizeRestarts(t *testing.T) {
 		}, nil
 	})}
 
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive", HTTPClient: client,
 		MaxTransientRetries: -1,
@@ -1804,7 +1688,7 @@ func TestDownloadSnapshotFailedRestartPreservesNamedCache(t *testing.T) {
 		}, nil
 	})}
 
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive", HTTPClient: client,
 		MaxTransientRetries: -1,
@@ -1848,7 +1732,7 @@ func TestDownloadSnapshotCancelledRestartPreservesNamedCache(t *testing.T) {
 		return nil, req.Context().Err()
 	})}
 
-	_, err := DownloadSnapshot(ctx, DownloadConfig{
+	_, err := downloadTestSnapshot(ctx, DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive", HTTPClient: client,
 		MaxTransientRetries: -1,
@@ -1868,31 +1752,39 @@ func TestDownloadSnapshotCancelledRestartPreservesNamedCache(t *testing.T) {
 // owned partial it resumed from, so disk pressure does not persist.
 func TestDownloadSnapshotFreeSpaceFailureDiscardsPartials(t *testing.T) {
 	t.Parallel()
-	for _, prefix := range []string{"", "a"} {
-		t.Run(fmt.Sprintf("prefix=%q", prefix), func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		prefix          string
+		bytesUntilCheck int64
+		ranges          []string
+	}{
+		{name: "fresh body", ranges: []string{""}},
+		{name: "resume prefix", prefix: "a"},
+		{name: "resumed body", prefix: "a", bytesUntilCheck: 1, ranges: []string{"bytes=1-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			if prefix != "" {
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "archive"), []byte(prefix), 0o600))
+			if tc.prefix != "" && runtime.GOOS == "windows" {
+				t.Skip("download resume ownership cannot be established on Windows")
 			}
-			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusOK,
-					Body:          io.NopCloser(bytes.NewReader([]byte("abc"))),
-					ContentLength: -1,
-					Header:        make(http.Header),
-				}, nil
-			})}
-			_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+			dir := t.TempDir()
+			if tc.prefix != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "archive"), []byte(tc.prefix), 0o600))
+			}
+			var ranges []string
+			_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 				URL: "https://example.test/archive", AllowInsecureHTTP: true,
-				DestDir: dir, Filename: "archive", HTTPClient: client,
+				DestDir: dir, Filename: "archive",
+				HTTPClient:          rangeServingClient([]byte("abc"), &ranges),
 				MaxTransientRetries: -1,
 				spaceBudget: &downloadSpaceBudget{
+					bytesUntilCheck:  tc.bytesUntilCheck,
 					freeSpaceReserve: math.MaxUint64 / 2,
 					filesystemPath:   dir,
 				},
 			})
 			require.ErrorIs(t, err, errDownloadFreeSpace)
+			require.Equal(t, tc.ranges, ranges)
 			entries, err := os.ReadDir(dir)
 			require.NoError(t, err)
 			require.Empty(t, entries)
@@ -1940,7 +1832,7 @@ func TestDownloadSnapshotDoesNotResumeFromHardLink(t *testing.T) {
 		t.Skipf("hard links unavailable: %v", err)
 	}
 	var ranges []string
-	path, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	path, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive",
 		HTTPClient:          rangeServingClient([]byte("abc"), &ranges),
@@ -1956,67 +1848,34 @@ func TestDownloadSnapshotDoesNotResumeFromHardLink(t *testing.T) {
 	require.Equal(t, "xy", string(got), "the other link must be left untouched")
 }
 
-// enospcWriter fails the failOn-th write (1-based) counted across every
-// writer sharing writes, with the error os.File returns on a full filesystem.
-type enospcWriter struct {
-	w      io.Writer
-	writes *int
-	failOn int
-}
-
-func (e *enospcWriter) Write(p []byte) (int, error) {
-	*e.writes++
-	if *e.writes == e.failOn {
-		return 0, &os.PathError{Op: "write", Path: "staging", Err: syscall.ENOSPC}
-	}
-	return e.w.Write(p)
-}
-
-// TestDownloadSnapshotENOSPCDiscardsPartials pins that a filesystem ENOSPC,
-// while copying the resume prefix or while writing the response body, leaves
-// neither the staging file nor the owned partial behind.
-func TestDownloadSnapshotENOSPCDiscardsPartials(t *testing.T) {
+// A native filesystem ENOSPC must discard the owned partial for either
+// download copy phase, just like the reserve exercised end to end above.
+func TestDownloadFilesystemENOSPCDiscardsOwnedPartial(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		failOn int
-		ranges []string
-	}{
-		{name: "copying resume prefix", failOn: 1},
-		{name: "writing response body", failOn: 2, ranges: []string{"bytes=1-"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "archive"), []byte("a"), 0o600))
-			var ranges []string
-			writes := 0
-			_, err := DownloadSnapshot(context.Background(), DownloadConfig{
-				URL: "https://example.test/archive", AllowInsecureHTTP: true,
-				DestDir: dir, Filename: "archive",
-				HTTPClient:          rangeServingClient([]byte("abc"), &ranges),
-				MaxTransientRetries: -1,
-				wrapStagingFile: func(w io.Writer) io.Writer {
-					return &enospcWriter{w: w, writes: &writes, failOn: tc.failOn}
-				},
-			})
-			require.ErrorIs(t, err, syscall.ENOSPC)
-			require.Equal(t, tc.failOn, writes)
-			require.Equal(t, tc.ranges, ranges)
-			entries, err := os.ReadDir(dir)
-			require.NoError(t, err)
-			require.Empty(t, entries)
-		})
-	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "archive")
+	require.NoError(t, os.WriteFile(path, []byte("a"), 0o600))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	writeErr := &os.PathError{Op: "write", Path: "staging", Err: syscall.ENOSPC}
+
+	require.True(t, discardDownloadPartialOnSpaceError(root, "archive", false, writeErr))
+	require.FileExists(t, path, "an unowned cache entry stays intact")
+	require.True(t, discardDownloadPartialOnSpaceError(root, "archive", true, writeErr))
+	require.NoFileExists(t, path, "filesystem ENOSPC must discard the owned partial")
 }
 
-// TestDownloadSnapshotRechecksOpenedPartial pins that the resume policy is
+// TestOpenResumePrefixRechecksOpenedPartial pins that the resume policy is
 // applied to the file actually opened, not only to what Lstat saw: a hard
 // link or a size change landing between the two must not let the partial be
 // resumed, because the opened file is no longer the singly linked prefix the
 // inspection approved.
-func TestDownloadSnapshotRechecksOpenedPartial(t *testing.T) {
+func TestOpenResumePrefixRechecksOpenedPartial(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("download resume ownership cannot be established on Windows")
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(t *testing.T, dir string)
@@ -2042,19 +1901,19 @@ func TestDownloadSnapshotRechecksOpenedPartial(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "archive"), []byte("x"), 0o600))
-			var ranges []string
-			path, err := DownloadSnapshot(context.Background(), DownloadConfig{
-				URL: "https://example.test/archive", AllowInsecureHTTP: true,
-				DestDir: dir, Filename: "archive",
-				HTTPClient:          rangeServingClient([]byte("abc"), &ranges),
-				MaxTransientRetries: -1,
-				afterPartialInspect: func() { tc.change(t, dir) },
-			})
+			root, err := os.OpenRoot(dir)
 			require.NoError(t, err)
-			require.Equal(t, []string{""}, ranges, "the changed partial must not be resumed")
-			got, err := os.ReadFile(path)
+			t.Cleanup(func() { _ = root.Close() })
+			inspected, err := root.Lstat("archive")
 			require.NoError(t, err)
-			require.Equal(t, "abc", string(got))
+			require.True(t, downloadFileOwnedByProcess(inspected))
+
+			tc.change(t, dir)
+			source := openResumePrefix(root, "archive", inspected)
+			if source != nil {
+				_ = source.Close()
+			}
+			require.Nil(t, source, "the changed partial must not be resumed")
 		})
 	}
 }
@@ -2081,7 +1940,7 @@ func TestDownloadSnapshotRemovesStaleStagingFiles(t *testing.T) {
 		}
 	}
 	var ranges []string
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive",
 		HTTPClient:          rangeServingClient([]byte("abc"), &ranges),
@@ -2107,7 +1966,7 @@ func TestDownloadSnapshotKeepsStagingWhenIdleDetectionDisabled(t *testing.T) {
 	old := time.Now().Add(-24 * time.Hour)
 	require.NoError(t, os.Chtimes(p, old, old))
 	var ranges []string
-	_, err := DownloadSnapshot(context.Background(), DownloadConfig{
+	_, err := downloadTestSnapshot(context.Background(), DownloadConfig{
 		URL: "https://example.test/archive", AllowInsecureHTTP: true,
 		DestDir: dir, Filename: "archive",
 		HTTPClient:          rangeServingClient([]byte("abc"), &ranges),

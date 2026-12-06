@@ -68,7 +68,7 @@ func testDRepPendingCreditScenario(t *testing.T, store *Store) {
 			{"drep", []any{drepA, drepB}},
 		} {
 			// An expiry gate every account passes selects the delegator join.
-			wantCred, wantType, err := store.pendingDRepCredits(
+			wantCred, wantType, err := store.pendingDRepCreditJoin(
 				ctx, store.writeDB, 1, tc.col, tc.values,
 			)
 			require.NoError(t, err, step)

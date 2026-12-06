@@ -59,6 +59,12 @@ var flagSpecs = []flagSpec{
 		"m",
 		"metadata store provider",
 	),
+	stringFlag(
+		"Plugins.Storage.Backup.Provider",
+		"backup-provider",
+		"",
+		"external snapshot backup provider and destination URI scheme",
+	),
 	stringFlag("Plugins.Mempool.Provider", "mempool", "", "mempool provider"),
 	stringFlag(
 		"Plugins.Consensus.Provider",
@@ -1373,6 +1379,12 @@ var flagSpecs = []flagSpec{
 		"mithril-aggregator-genesis-signing-key-file",
 		"",
 		"file holding the Ed25519 Mithril genesis signing key",
+	),
+	stringFlag(
+		"Mithril.Server.Aggregator.StakeDistributionFile",
+		"mithril-aggregator-stake-distribution-file",
+		"",
+		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
 	),
 	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",

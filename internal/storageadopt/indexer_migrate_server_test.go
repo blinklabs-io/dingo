@@ -19,14 +19,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/blob/badger"
 	"github.com/blinklabs-io/dingo/database/plugin/immutable/chunkfile"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
@@ -203,21 +205,124 @@ func seedServerMigration(
 	return m, last
 }
 
+const interruptedServerAdoption = "interrupted server adoption"
+
+// interruptServerMigration makes the next durable write fail in the real
+// SQLite store the server fixture uses for its source or consensus namespace.
+func interruptServerMigration(t *testing.T, m *indexerMigration, step string) func() {
+	t.Helper()
+	dir := filepath.Join(m.cfg.DatabasePath, "core-metadata")
+	cursorPrefix := sqlstore.CoreCopyCursorPrefix
+	var where string
+	switch step {
+	case "source-latched":
+		where = fmt.Sprintf("NEW.sync_key LIKE '%s%%'", cursorPrefix)
+	case "consensus-batch:account", "consensus-batch:sync_state":
+		cursor := cursorPrefix + strings.TrimPrefix(step, "consensus-batch:")
+		where = fmt.Sprintf(`
+NEW.sync_key LIKE '%[1]s%%' AND NEW.sync_key <> '%[2]s'
+AND EXISTS (SELECT 1 FROM sync_state WHERE sync_key = '%[2]s')
+`, cursorPrefix, cursor)
+	case "consensus-copied":
+		where = fmt.Sprintf("NEW.sync_key = '%s'", sqlstore.CoreCopyCompleteKey)
+	case "consensus-ready":
+		dir = m.cfg.DatabasePath
+		where = fmt.Sprintf("NEW.sync_key = '%s'", sqlstore.CoreCopyAdoptedKey)
+	default:
+		t.Fatalf("unknown server migration checkpoint %q", step)
+	}
+	path := filepath.Join(dir, "metadata.sqlite")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		raw, err := dbtest.MetadataTemplateBytes()
+		require.NoError(t, err)
+		require.NoError(t, dbtest.SeedMetadataTemplateBytes(dir, raw))
+	} else {
+		require.NoError(t, err)
+	}
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	_, err = db.ExecContext(t.Context(), fmt.Sprintf(`
+CREATE TRIGGER interrupt_adoption BEFORE INSERT ON sync_state
+WHEN %s
+BEGIN SELECT RAISE(ABORT, '%s'); END
+`, where, interruptedServerAdoption))
+	require.NoError(t, err)
+	clear := func() {
+		_, err := db.ExecContext(context.WithoutCancel(t.Context()),
+			"DROP TRIGGER IF EXISTS interrupt_adoption",
+		)
+		require.NoError(t, err)
+	}
+	t.Cleanup(clear)
+	return clear
+}
+
+func requireServerMigrationCheckpoint(t *testing.T, m *indexerMigration, step string) {
+	t.Helper()
+	source, err := sql.Open("sqlite", filepath.Join(m.cfg.DatabasePath, "metadata.sqlite"))
+	require.NoError(t, err)
+	defer source.Close()
+	target, err := sql.Open("sqlite", filepath.Join(m.cfg.DatabasePath, "core-metadata", "metadata.sqlite"))
+	require.NoError(t, err)
+	defer target.Close()
+
+	var layout string
+	require.NoError(t, source.QueryRow(`
+SELECT value FROM node_settings_gate WHERE name = 'indexer_layout'
+`).Scan(&layout))
+	require.Equal(t, "split", layout)
+	var count int
+	require.NoError(t, source.QueryRow(
+		"SELECT count(*) FROM sync_state WHERE sync_key = ?", sqlstore.CoreCopyAdoptedKey,
+	).Scan(&count))
+	require.Zero(t, count, "source adoption must still be pending")
+	require.NoError(t, target.QueryRow(
+		"SELECT count(*) FROM sync_state WHERE sync_key = ?", sqlstore.CoreCopyCompleteKey,
+	).Scan(&count))
+	if step == "consensus-ready" {
+		require.Equal(t, 1, count)
+	} else {
+		require.Zero(t, count)
+	}
+	switch step {
+	case "source-latched":
+		require.NoError(t, target.QueryRow(
+			"SELECT count(*) FROM sync_state WHERE sync_key LIKE ?", sqlstore.CoreCopyCursorPrefix+"%",
+		).Scan(&count))
+		require.Zero(t, count, "interruption must precede the first copy commit")
+	case "consensus-batch:account", "consensus-batch:sync_state":
+		key := sqlstore.CoreCopyCursorPrefix + strings.TrimPrefix(step, "consensus-batch:")
+		var done bool
+		require.NoError(t, target.QueryRow(
+			"SELECT json_extract(value, '$.done') FROM sync_state WHERE sync_key = ?", key,
+		).Scan(&done))
+		require.True(t, done, "interruption must follow the named copy commit")
+	case "consensus-copied", "consensus-ready":
+		var mode string
+		require.NoError(t, target.QueryRow("SELECT storage_mode FROM node_settings WHERE id = 1").Scan(&mode))
+		if step == "consensus-copied" {
+			require.Equal(t, "api", mode, "the failed completion transaction must roll back")
+		} else {
+			require.Equal(t, "core", mode)
+		}
+	}
+}
+
 func TestServerMigrationResumesAndKeepsLedgerStateInPlace(t *testing.T) {
 	t.Parallel()
 	for _, provider := range []string{"postgres", "mysql"} {
 		for _, step := range []string{"source-latched", "consensus-batch:account", "consensus-batch:sync_state", "consensus-copied", "consensus-ready"} {
 			t.Run(provider+"/"+step, func(t *testing.T) {
 				m, last := seedServerMigration(t, provider)
-				interrupted := errors.New("interrupted migration")
-				m.afterStep = func(got string) error {
-					if got == step {
-						return interrupted
-					}
-					return nil
+				restartConfig := *m.cfg
+				restoreWrites := interruptServerMigration(t, m, step)
+				require.ErrorContains(t, m.run(t.Context()), interruptedServerAdoption)
+				requireServerMigrationCheckpoint(t, m, step)
+				restoreWrites()
+				m = &indexerMigration{
+					cfg: &restartConfig, logger: m.logger, hostFactory: m.hostFactory,
 				}
-				require.ErrorIs(t, m.run(t.Context()), interrupted)
-				m.afterStep = nil
 				require.NoError(t, m.run(t.Context()))
 				source, err := sql.Open(
 					"sqlite",
@@ -235,6 +340,16 @@ func TestServerMigrationResumesAndKeepsLedgerStateInPlace(t *testing.T) {
 				)
 				require.NoError(t, err)
 				defer target.Close()
+				for db, key := range map[*sql.DB]string{
+					source: sqlstore.CoreCopyAdoptedKey,
+					target: sqlstore.CoreCopyCompleteKey,
+				} {
+					var value string
+					require.NoError(t, db.QueryRow(
+						"SELECT value FROM sync_state WHERE sync_key = ?", key,
+					).Scan(&value))
+					require.Equal(t, "1", value, key)
+				}
 				// The IndexerDB keeps its rows, and the consensus namespace
 				// gets the ledger state with the rest: the node reverts it
 				// there before moving it into the LedgerDB.
@@ -439,14 +554,9 @@ func TestCheckServerAdoptedRefusesAReleasedStore(t *testing.T) {
 	t.Run("interrupted adoption", func(t *testing.T) {
 		t.Parallel()
 		m, _ := seedServerMigration(t, "mysql")
-		interrupted := errors.New("interrupted")
-		m.afterStep = func(step string) error {
-			if step == "consensus-batch:sync_state" {
-				return interrupted
-			}
-			return nil
-		}
-		require.ErrorIs(t, m.run(t.Context()), interrupted)
+		interruptServerMigration(t, m, "consensus-batch:sync_state")
+		require.ErrorContains(t, m.run(t.Context()), interruptedServerAdoption)
+		requireServerMigrationCheckpoint(t, m, "consensus-batch:sync_state")
 		require.ErrorIs(t, check(t, m), ErrServerAPINotAdopted)
 	})
 	t.Run("empty", func(t *testing.T) {

@@ -20,7 +20,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -120,20 +119,43 @@ func (s *Store) EnsureOffchainMetadataPointers(
 		if err != nil {
 			return created, err
 		}
-		n, lastID, read, err := s.discoverOffchainPointerPage(
-			ctx, db, q, source, highWater, math.MaxInt64, now,
-		)
-		created += n
-		if err != nil {
-			return created, err
+		// Drain the appended rows that exist when the pass starts, one page
+		// at a time: a single page per pass falls behind any table that
+		// grows by more than a page per fetch interval, and then appended
+		// anchors wait for months. Paging keeps memory bounded, and the
+		// cursor is saved after every page so an interrupted pass resumes.
+		var newest int64
+		if err := db.QueryRowContext(
+			ctx,
+			"SELECT COALESCE(MAX(id), 0) FROM "+source.table,
+		).Scan(&newest); err != nil {
+			return created, fmt.Errorf(
+				"query newest off-chain metadata pointer row in %s: %w",
+				source.table,
+				err,
+			)
 		}
-		if read > 0 {
+		for highWater < newest {
+			if err := ctx.Err(); err != nil {
+				return created, err
+			}
+			n, lastID, read, err := s.discoverOffchainPointerPage(
+				ctx, db, q, source, highWater, newest, now,
+			)
+			created += n
+			if err != nil {
+				return created, err
+			}
+			if read == 0 {
+				break
+			}
 			highWater = lastID
-		}
-		if err := saveOffchainDiscoveryCursor(
-			ctx, q, highWaterKey, rawHighWater, highWater, source,
-		); err != nil {
-			return created, err
+			if err := saveOffchainDiscoveryCursor(
+				ctx, q, highWaterKey, rawHighWater, highWater, source,
+			); err != nil {
+				return created, err
+			}
+			rawHighWater = strconv.FormatInt(highWater, 10)
 		}
 
 		rescanKey := offchainPointerDiscoveryCursorKey + source.sourceType
@@ -143,7 +165,7 @@ func (s *Store) EnsureOffchainMetadataPointers(
 		if err != nil {
 			return created, err
 		}
-		n, lastID, read, err = s.discoverOffchainPointerPage(
+		n, lastID, read, err := s.discoverOffchainPointerPage(
 			ctx, db, q, source, rescan, highWater, now,
 		)
 		created += n
@@ -327,7 +349,6 @@ func (s *Store) GetOffchainMetadataFetchBatch(
 		return nil, err
 	}
 	q := s.operationalQueries(db)
-	claimUntil := now.Add(offchainFetchClaimLease)
 	ret := make([]models.OffchainMetadata, 0, limit)
 	for len(ret) < limit {
 		rows, err := q.GetOffchainMetadataFetchCandidates(
@@ -351,6 +372,16 @@ func (s *Store) GetOffchainMetadataFetchBatch(
 			// normalize the claim token before writing and retaining it so the
 			// ownership predicate compares the exact persisted value.
 			claimedAt := time.Now().UTC().Truncate(time.Microsecond)
+			// The lease runs from the claim, not from the caller's due
+			// cutoff: a fetcher draining a backlog for longer than the lease
+			// would otherwise claim rows with an already-expired lease. It
+			// never ends before the cutoff, so a claimed row stays out of
+			// every later batch requested with the same cutoff.
+			claimUntil := now
+			if claimedAt.After(claimUntil) {
+				claimUntil = claimedAt
+			}
+			claimUntil = claimUntil.Add(offchainFetchClaimLease)
 			affected, err := q.ClaimOffchainMetadataFetch(
 				ctx,
 				sqlitequery.ClaimOffchainMetadataFetchParams{
@@ -547,6 +578,113 @@ WHERE source_type = ? AND url IN (`+
 			); err != nil {
 				rows.Close()
 				return nil, err
+			}
+			ret = append(ret, offchainMetadataFromSQLite(row))
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ret, nil
+}
+
+// GetOffchainMetadataByPointers implements
+// metadata.MetadataStore.GetOffchainMetadataByPointers.
+func (s *Store) GetOffchainMetadataByPointers(
+	sourceTypes []string,
+	pointers []models.OffchainMetadataPointer,
+	txn types.Txn,
+) ([]models.OffchainMetadata, error) {
+	if len(sourceTypes) == 0 || len(pointers) == 0 {
+		return nil, nil
+	}
+	type pointerKey struct{ url, hash string }
+	wanted := make(map[pointerKey]struct{}, len(pointers))
+	unique := make([]models.OffchainMetadataPointer, 0, len(pointers))
+	for _, pointer := range pointers {
+		url := strings.TrimSpace(pointer.URL)
+		if url == "" {
+			continue
+		}
+		key := pointerKey{url, string(pointer.Hash)}
+		if _, ok := wanted[key]; ok {
+			continue
+		}
+		wanted[key] = struct{}{}
+		unique = append(
+			unique,
+			models.OffchainMetadataPointer{URL: url, Hash: pointer.Hash},
+		)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	// Each pointer binds its URL and its hash.
+	chunkSize := max(1, (s.dialect.ParameterLimit()-len(sourceTypes))/2)
+	ret := make([]models.OffchainMetadata, 0, len(unique))
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, 0, len(sourceTypes)+2*len(chunk))
+		for _, sourceType := range sourceTypes {
+			args = append(args, sourceType)
+		}
+		for _, pointer := range chunk {
+			args = append(args, pointer.Hash)
+		}
+		for _, pointer := range chunk {
+			args = append(args, pointer.URL)
+		}
+		// hash IN bounds the read to the requested versions; the exact
+		// (url, hash) pairing is checked below, since a hash list crossed
+		// with a URL list can also match an unrequested pair.
+		rows, err := db.QueryContext(
+			ctx,
+			s.dialect.Rebind(`
+SELECT fetched_at, next_fetch_after, created_at, updated_at, url,
+       source_type, status, content_type, last_error, hash, body_hash,
+       content, id, fetch_attempts, last_http_status
+FROM offchain_metadata
+WHERE source_type IN (`+bindPlaceholders(len(sourceTypes))+`)
+  AND hash IN (`+bindPlaceholders(len(chunk))+`)
+  AND url IN (`+bindPlaceholders(len(chunk))+`)`),
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get off-chain metadata by pointers: %w", err,
+			)
+		}
+		for rows.Next() {
+			var row sqlitequery.OffchainMetadatum
+			if err := rows.Scan(
+				&row.FetchedAt,
+				&row.NextFetchAfter,
+				&row.CreatedAt,
+				&row.UpdatedAt,
+				&row.Url,
+				&row.SourceType,
+				&row.Status,
+				&row.ContentType,
+				&row.LastError,
+				&row.Hash,
+				&row.BodyHash,
+				&row.Content,
+				&row.ID,
+				&row.FetchAttempts,
+				&row.LastHttpStatus,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, ok := wanted[pointerKey{row.Url, string(row.Hash)}]; !ok {
+				continue
 			}
 			ret = append(ret, offchainMetadataFromSQLite(row))
 		}

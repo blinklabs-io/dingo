@@ -98,37 +98,68 @@ func TestGetEpochStakesPastTheEndSkipsPageQuery(t *testing.T) {
 	}
 }
 
-// TestGetEpochStakesOrder covers the two page orders: every pool in the order
-// the snapshot was stored, and a single pool by credential.
+// TestGetEpochStakesOrder pins db-sync's epoch_stake insertion order, which
+// Blockfrost pages by: credentials ranked script first then by hash, cut
+// into slices of epochStakeSliceSize, each slice listed in reverse. The pool
+// route keeps the epoch-wide slices.
 func TestGetEpochStakesOrder(t *testing.T) {
 	t.Parallel()
 	store := newManagementTestStore(t)
-	pool := bytesRepeat(0xe4, 28)
-	var inputs []*models.RewardStakeInput
-	// Stored with descending credentials so neither order is the insert
-	// order by accident.
-	for _, b := range []byte{9, 5, 7} {
+	poolA := bytesRepeat(0xe4, 28)
+	poolB := bytesRepeat(0xe6, 28)
+	keyCred := func(n int) []byte {
 		key := bytesRepeat(0xe5, 28)
-		key[27] = b
+		key[26], key[27] = byte(n>>8), byte(n)
+		return key
+	}
+	// One script credential with the highest hash, then key credentials
+	// 0..sliceSize, so the ranked epoch spans two slices.
+	script := bytesRepeat(0xff, 28)
+	inputs := []*models.RewardStakeInput{{
+		Epoch: 7, StakingKey: script, CredentialTag: 1, PoolKeyHash: poolA,
+		Stake: 1, Registered: true,
+	}}
+	// Stored in descending credential order so insert order matches no
+	// expected order by accident.
+	for n := epochStakeSliceSize; n >= 0; n-- {
+		pool := poolB
+		if n == 0 || n >= epochStakeSliceSize-1 {
+			pool = poolA
+		}
 		inputs = append(inputs, &models.RewardStakeInput{
-			Epoch: 7, StakingKey: key, PoolKeyHash: pool,
-			Stake: types.Uint64(uint64(b)), Registered: true,
+			Epoch: 7, StakingKey: keyCred(n), PoolKeyHash: pool,
+			Stake: types.Uint64(uint64(n)), Registered: true,
 		})
 	}
 	require.NoError(t, store.SaveRewardStakeInputs(inputs, nil))
-	last := func(rows []models.EpochStakeRow) []byte {
-		var ret []byte
+	keys := func(rows []models.EpochStakeRow) [][]byte {
+		ret := make([][]byte, 0, len(rows))
 		for _, row := range rows {
-			ret = append(ret, row.StakingKey[27])
+			ret = append(ret, row.StakingKey)
 		}
 		return ret
 	}
 
-	rows, _, err := store.GetEpochStakes(7, nil, 10, 0, nil)
+	rows, total, err := store.GetEpochStakes(7, nil, 2, 0, nil)
 	require.NoError(t, err)
-	require.Equal(t, []byte{9, 5, 7}, last(rows))
+	require.Equal(t, epochStakeSliceSize+2, total)
+	require.Equal(t, [][]byte{
+		keyCred(epochStakeSliceSize - 2), keyCred(epochStakeSliceSize - 3),
+	}, keys(rows))
+	rows, _, err = store.GetEpochStakes(
+		7, nil, 4, epochStakeSliceSize-2, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{
+		keyCred(0), script,
+		keyCred(epochStakeSliceSize), keyCred(epochStakeSliceSize - 1),
+	}, keys(rows))
 
-	rows, _, err = store.GetEpochStakes(7, pool, 10, 0, nil)
+	rows, total, err = store.GetEpochStakes(7, poolA, 10, 0, nil)
 	require.NoError(t, err)
-	require.Equal(t, []byte{5, 7, 9}, last(rows))
+	require.Equal(t, 4, total)
+	require.Equal(t, [][]byte{
+		keyCred(0), script,
+		keyCred(epochStakeSliceSize), keyCred(epochStakeSliceSize - 1),
+	}, keys(rows))
 }

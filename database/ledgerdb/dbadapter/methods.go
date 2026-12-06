@@ -2465,9 +2465,8 @@ func (a Adapter) PersistTransactionOffsets(
 	txn ledgerdb.Txn,
 	txs []lcommon.Transaction,
 	offsets *database.BlockIngestionResult,
-	afterBatch func() error,
 ) error {
-	return a.db.PersistTransactionOffsets(dbTxn(txn), txs, offsets, afterBatch)
+	return a.db.PersistTransactionOffsets(dbTxn(txn), txs, offsets)
 }
 
 func (a Adapter) SetTransactionWithOpts(
@@ -2878,24 +2877,26 @@ var errNoStakeCapture = errors.New("metadata store keeps no stake capture")
 
 func (a Adapter) BeginRewardStakeCapture(
 	epoch uint64,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) (*models.RewardStakeCaptureBase, error) {
 	store, ok := a.metadataCapture()
 	if !ok {
 		return nil, nil
 	}
-	return store.BeginRewardStakeCapture(epoch, metaTxn(txn))
+	return store.BeginRewardStakeCapture(epoch, expiryEpoch, metaTxn(txn))
 }
 
 func (a Adapter) GetLiveStakeInputsForCredentials(
 	refs []models.StakeCredentialRef,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) ([]*models.RewardStakeInput, error) {
 	store, ok := a.metadataCapture()
 	if !ok {
 		return nil, errNoStakeCapture
 	}
-	return store.GetLiveStakeInputsForCredentials(refs, metaTxn(txn))
+	return store.GetLiveStakeInputsForCredentials(refs, expiryEpoch, metaTxn(txn))
 }
 
 func (a Adapter) GetLivePoolDelegators(

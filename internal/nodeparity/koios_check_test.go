@@ -59,7 +59,6 @@ func openTestCache(t *testing.T) *koiosparity.Cache {
 	cache, err := koiosparity.OpenCache(
 		filepath.Join(t.TempDir(), "cache.db"),
 		nil,
-		koiosparity.WithRelaxedDurability(),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })

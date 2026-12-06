@@ -241,7 +241,7 @@ func TestCheckUTxOMapEntryCountSupportsHundredMillion(t *testing.T) {
 	require.Contains(t, err.Error(), "exceeds max (100000000)")
 }
 
-func TestParseUTxOsStreaming_RejectsOversizedMapHeader(t *testing.T) {
+func TestParseImportUTxOsRejectsOversizedInlineMapHeader(t *testing.T) {
 	t.Parallel()
 	// Header-only fixture claiming one more than the UTxO-specific cap; the
 	// new checkUTxOMapEntryCount guard must reject it before the
@@ -249,12 +249,13 @@ func TestParseUTxOsStreaming_RejectsOversizedMapHeader(t *testing.T) {
 	header := cborTypeHeader(cborMajorMap, 100_000_001)
 	callbackInvoked := false
 
-	_, err := ParseUTxOsStreaming(
-		cbor.RawMessage(header),
-		func(batch []ParsedUTxO) error {
+	err := parseImportUTxOs(
+		ImportConfig{State: &RawLedgerState{UTxOData: header}},
+		func([]ParsedUTxO) error {
 			callbackInvoked = true
 			return nil
 		},
+		func(ImportProgress) {},
 	)
 
 	require.Error(t, err)

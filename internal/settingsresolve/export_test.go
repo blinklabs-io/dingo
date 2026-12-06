@@ -14,12 +14,4 @@
 
 package settingsresolve
 
-import "github.com/blinklabs-io/dingo/plugin"
-
-// SetNewHost replaces the plugin host factory the persisted-settings read
-// uses and returns a function restoring the original.
-func SetNewHost(f func() (*plugin.Host, error)) func() {
-	saved := newHost
-	newHost = f
-	return func() { newHost = saved }
-}
+var ReadGateValuesOnHostForTest = readGateValuesOnHost

@@ -113,7 +113,7 @@ func leiosAuditCertifyingBlock(
 					PrevHash:    prevHash,
 				},
 			},
-			LeiosHeaderExtension: []cbor.RawMessage{certified},
+			LeiosHeaderExtension: []cbor.RawMessage{certified, {0xf6}},
 		},
 	}
 }

@@ -178,7 +178,7 @@ func TestHaskellReferenceNegativeLeaderRewardUnregisteredAccount(t *testing.T) {
 	pots, snapshot, params := negativeLeaderRewardSnapshot(false)
 	result, err := Calculate(pots, snapshot, params)
 	require.NoError(t, err)
-	require.NoError(t, result.NegativeLeaderRewardError())
+	require.NoError(t, NegativeLeaderRewardError(result.NegativeLeaderRewards))
 
 	require.Equal(t, uint64(33_000_000_000_000), result.Incentives)
 	require.Equal(t, uint64(6_610_000_000_000), result.TreasuryTax)
@@ -222,7 +222,7 @@ func TestHaskellReferenceNegativeLeaderRewardRegisteredAccount(t *testing.T) {
 		Amount:     2_038_395,
 		Spendable:  true,
 	}}, result.NegativeLeaderRewards)
-	applyErr := result.NegativeLeaderRewardError()
+	applyErr := NegativeLeaderRewardError(result.NegativeLeaderRewards)
 	require.ErrorIs(t, applyErr, ErrNegativeLeaderReward)
 	require.ErrorContains(t, applyErr, testPoolID(1).String())
 	require.ErrorContains(t, applyErr, "-2038395")

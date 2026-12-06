@@ -47,12 +47,6 @@ type MempoolConsumer struct {
 	offeredSet  map[string]struct{}
 	cacheMutex  sync.Mutex
 	nextTxIdxMu sync.Mutex
-	// onWaitForTx is a test-only hook invoked after a blocking NextTx has
-	// subscribed for additions and is ready to be cancelled.
-	onWaitForTx func()
-	// onCacheCleared is a test-only hook invoked after ClearCache releases
-	// the cache lifecycle lock.
-	onCacheCleared func()
 }
 
 func newConsumer(
@@ -223,9 +217,6 @@ func (m *MempoolConsumer) NextTxUntil(
 		addTxSubId, addTxChan := m.mempool.eventBus.Subscribe(
 			AddTransactionEventType,
 		)
-		if m.onWaitForTx != nil {
-			m.onWaitForTx()
-		}
 		m.nextTxIdxMu.Unlock()
 		m.mempool.RUnlock()
 
@@ -324,9 +315,6 @@ func (m *MempoolConsumer) ClearCache() {
 		m.mempool.releaseRelayCacheBytes(released)
 		m.signalCacheSlotLocked()
 		m.cacheMutex.Unlock()
-		if m.onCacheCleared != nil {
-			m.onCacheCleared()
-		}
 	}
 }
 

@@ -69,27 +69,12 @@ type SlotTimeConverterDeps struct {
 // concurrent use as long as those accessors are.
 type SlotTimeConverter struct {
 	deps SlotTimeConverterDeps
-
-	// nowFunc overrides the wall clock used by the operational near-now
-	// fallbacks. Nil outside tests, which inject a fixed clock so those
-	// fallbacks are deterministic.
-	nowFunc func() time.Time
 }
 
 // NewSlotTimeConverter creates a SlotTimeConverter with the given
 // dependencies.
 func NewSlotTimeConverter(deps SlotTimeConverterDeps) *SlotTimeConverter {
 	return &SlotTimeConverter{deps: deps}
-}
-
-// now returns the converter's wall clock. Tests inject a fixed clock so the
-// operational near-now fallbacks are deterministic rather than dependent on
-// when the suite happens to run.
-func (c *SlotTimeConverter) now() time.Time {
-	if c.nowFunc != nil {
-		return c.nowFunc()
-	}
-	return time.Now()
 }
 
 // shelleyGenesis returns the Shelley genesis config, or nil if unavailable.
@@ -178,7 +163,7 @@ func (c *SlotTimeConverter) SlotToTime(slot uint64) (time.Time, error) {
 		// and the same inverse, as TimeToSlot's nearNowSlot fallback on this
 		// branch. Arbitrary slots stay unanswered.
 		if when, ok := genesisSlotTime(shelleyGenesis, slot); ok &&
-			isNearNow(c.now(), when) {
+			isNearNow(time.Now(), when) {
 			return when, nil
 		}
 		return time.Time{}, err
@@ -205,7 +190,7 @@ func (c *SlotTimeConverter) SlotToTime(slot uint64) (time.Time, error) {
 				slot,
 			); ok &&
 				withinOperationalWindow(
-					c.now(),
+					time.Now(),
 					extrapolated,
 					currentEraSlotLength(sum, epochCache),
 				) {
@@ -342,8 +327,9 @@ func (c *SlotTimeConverter) TimeToSlot(t time.Time) (uint64, error) {
 	}
 	sum, err := c.hardForkSummary(0)
 	if err != nil {
-		if isNearNow(c.now(), t) {
-			return nearNowSlot(shelleyGenesis, c.now()), nil
+		now := time.Now()
+		if isNearNow(now, t) {
+			return nearNowSlot(shelleyGenesis, now), nil
 		}
 		return 0, fmt.Errorf("time not found in known epochs: %w", err)
 	}
@@ -359,7 +345,7 @@ func (c *SlotTimeConverter) TimeToSlot(t time.Time) (uint64, error) {
 		// SlotToTime just handed out on an era with slots longer than it.
 		if errors.Is(sumErr, hardfork.ErrPastHorizon) &&
 			withinOperationalWindow(
-				c.now(),
+				time.Now(),
 				t,
 				currentEraSlotLength(sum, epochCache),
 			) {
@@ -640,11 +626,16 @@ func addDuration(
 	if slotLength <= 0 || base < 0 {
 		return 0, false
 	}
-	if slots > uint64(math.MaxInt64)/uint64(slotLength) {
+	// Compare against the constant before converting: CodeQL accepts only a
+	// constant bound as proof that the uint64-to-int64 conversion is safe.
+	if slots > math.MaxInt64 {
 		return 0, false
 	}
-	// slots is bounded above, so the conversion cannot overflow.
-	span := time.Duration(slots) * slotLength // #nosec G115
+	count := int64(slots)
+	if count > math.MaxInt64/int64(slotLength) {
+		return 0, false
+	}
+	span := time.Duration(count) * slotLength
 	if span > math.MaxInt64-base {
 		return 0, false
 	}
@@ -767,10 +758,7 @@ func shelleySlotLengthMs(sg *shelley.ShelleyGenesis) uint64 {
 // length, used as a fallback when the epoch cache is empty and the caller
 // asks about a time within 5s of now.
 //
-// now is the converter's clock (see SlotTimeConverter.now), not the real wall
-// clock: TimeToSlot gates this fallback with isNearNow(c.now(), t), so the
-// slot this computes must be derived from that same clock or a test-injected
-// nowFunc would desync the gate from the computation.
+// now is the same wall-clock sample that TimeToSlot used to gate the fallback.
 func nearNowSlot(sg *shelley.ShelleyGenesis, now time.Time) uint64 {
 	slotLenMs := shelleySlotLengthMs(sg)
 	if slotLenMs == 0 {

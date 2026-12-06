@@ -56,7 +56,6 @@ type ratificationJob struct {
 	// rolled back.
 	settled     chan struct{}
 	settledOnce sync.Once
-	applying    bool
 }
 
 func (j *ratificationJob) settle() {
@@ -172,9 +171,6 @@ func (ls *LedgerState) runRatificationJob(ctx context.Context,
 		)
 		return
 	}
-	if ls.ratificationApplyHook != nil {
-		ls.ratificationApplyHook(job.record.Epoch)
-	}
 	ls.applyRatificationJob(ctx, job)
 }
 
@@ -184,24 +180,41 @@ func (ls *LedgerState) applyRatificationJob(
 	ctx context.Context,
 	job *ratificationJob,
 ) {
-	ls.ratificationMu.Lock()
-	if job.applying || ls.ratificationJob != job || ls.closed.Load() {
-		ls.ratificationMu.Unlock()
-		return
+	for {
+		ls.rewardPrecomputeWriteMu.Lock()
+		done := ls.rewardPrecomputeBoundaryDone
+		if done == nil {
+			break
+		}
+		ls.rewardPrecomputeWriteMu.Unlock()
+		// The boundary can use the published decision in its own writer.
+		select {
+		case <-done:
+		case <-job.settled:
+			return
+		case <-ctx.Done():
+			return
+		case <-ls.closeCh():
+			return
+		}
 	}
-	job.applying = true
-	ls.ratificationMu.Unlock()
-	defer func() {
-		ls.ratificationMu.Lock()
-		job.applying = false
-		ls.ratificationMu.Unlock()
-	}()
-	ls.rewardPrecomputeWriteMu.Lock()
 	defer ls.rewardPrecomputeWriteMu.Unlock()
 	// A rollback in flight may delete the record; the rollback retries this
 	// once it finishes.
-	if ls.rewardInputRollbackActive.Load() != 0 {
+	if ctx.Err() != nil || ls.closed.Load() ||
+		ls.rewardInputRollbackActive.Load() != 0 {
 		return
+	}
+	ls.ratificationMu.Lock()
+	current := ls.ratificationJob == job
+	ls.ratificationMu.Unlock()
+	if !current {
+		return
+	}
+	select {
+	case <-job.settled:
+		return
+	default:
 	}
 	txn := ls.ledgerDB().Begin(ctx, true)
 	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
@@ -371,23 +384,6 @@ func (ls *LedgerState) EpochBoundaryJobPending() bool {
 	}
 }
 
-// HoldEpochBoundaryJobForTesting publishes an epoch boundary job for epoch
-// that stays pending until release runs, for tests of readers that wait on
-// one. The job has no pending-ratification record in the database.
-func (ls *LedgerState) HoldEpochBoundaryJobForTesting(
-	epoch uint64,
-) (release func()) {
-	job := &ratificationJob{
-		record:  pendingRatificationRecord{Epoch: epoch},
-		decided: make(chan struct{}),
-		settled: make(chan struct{}),
-	}
-	ls.ratificationMu.Lock()
-	ls.ratificationJob = job
-	ls.ratificationMu.Unlock()
-	return job.settle
-}
-
 // discardPendingRatificationAfterSlot drops, once the rollback transaction
 // commits, the job of a pending record whose boundary the rollback removes.
 // The record itself goes with the set's rollback, which journals it at the
@@ -428,7 +424,23 @@ func (ls *LedgerState) retryRatificationApply(ctx context.Context) {
 	if job.err != nil {
 		return
 	}
-	go ls.applyRatificationJob(context.WithoutCancel(ctx), job)
+	// Register before Close can mark the ledger closed and drain the jobs.
+	ls.closeMu.Lock()
+	if ls.closed.Load() {
+		ls.closeMu.Unlock()
+		return
+	}
+	ls.ratificationWG.Add(1)
+	ls.closeMu.Unlock()
+	go func() {
+		defer ls.ratificationWG.Done()
+		retryCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		//nolint:contextcheck // Shutdown cancels the detached rollback retry.
+		stopClose := context.AfterFunc(ls.closeCtx(), cancel)
+		defer stopClose()
+		ls.applyRatificationJob(retryCtx, job)
+	}()
 }
 
 // resumePendingRatification rewinds below a boundary whose RATIFY decision a

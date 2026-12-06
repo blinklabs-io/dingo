@@ -2030,6 +2030,10 @@ func utxoOrderingClauses(
 	predicate := liveJoined
 	args := []any{}
 	slotExpr, blockIndexExpr := utxoOrderingSlotExpr, utxoOrderingBlockIndexExpr
+	stored := utxoOrderingStored(query)
+	if stored {
+		slotExpr, blockIndexExpr = utxoStoredSlotExpr, utxoStoredBlockIndexExpr
+	}
 	if len(query.IndexedExactAddress) > 0 {
 		if query.MatchAllAddresses || len(query.AddressPatterns) != 0 {
 			return "", "", nil, errors.New(
@@ -2083,24 +2087,18 @@ func utxoOrderingClauses(
 			identityFilter += " AND i.name = ?"
 			assetArgs = append(assetArgs, query.AssetName)
 		}
-		if query.MatchAllAddresses {
-			// Nothing else narrows the live UTxO set, so probing the
-			// holdings once per live UTxO costs the same however few hold
-			// the asset. Resolve the asset's live holdings first, a range of
-			// idx_asset_holding_asset_id filtered by the spend table, and
-			// look the UTxOs up by primary key.
-			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
-				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
-				"asset_identity i WHERE " + identityFilter + ")" +
-				" AND " + liveUtxoOf("h.utxo_id") + ")"
-		} else {
-			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
-				"JOIN asset_identity i ON i.id = h.asset_id " +
-				"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
-		}
+		predicate += utxoHoldsAssetPredicate(
+			identityFilter, query.MatchAllAddresses,
+		)
 		args = append(args, assetArgs...)
 	}
-	if utxoOrderingRanged(query) && len(query.IndexedExactAddress) == 0 {
+	if len(query.AnyAsset) > 0 {
+		predicate, args = appendUtxoAnyAssetPredicate(
+			predicate, args, query.AnyAsset, query.MatchAllAddresses,
+		)
+	}
+	if utxoOrderingRanged(query) && len(query.IndexedExactAddress) == 0 &&
+		!stored {
 		from += utxoProducerJoin
 	}
 	if from := query.CreatedFrom; from != nil {
@@ -2116,6 +2114,86 @@ func utxoOrderingClauses(
 		args = append(args, to.Slot, to.Slot, to.TxIndex)
 	}
 	return from, predicate, args, nil
+}
+
+// appendUtxoAnyAssetPredicate restricts utxo to outputs holding an asset
+// that one of patterns admits. A pattern with neither a policy nor a name
+// admits every asset, so the holdings alone decide.
+func appendUtxoAnyAssetPredicate(
+	predicate string,
+	args []any,
+	patterns []models.UtxoAssetPattern,
+	matchAll bool,
+) (string, []any) {
+	identities := make([]string, 0, len(patterns))
+	identityArgs := make([]any, 0, 2*len(patterns))
+	for _, asset := range patterns {
+		var conds []string
+		if len(asset.PolicyID) > 0 {
+			conds = append(conds, "i.policy_id = ?")
+			identityArgs = append(identityArgs, asset.PolicyID)
+		}
+		if asset.Name != nil {
+			// A name without a policy is served by idx_asset_identity_name.
+			conds = append(conds, "i.name = ?")
+			identityArgs = append(identityArgs, asset.Name)
+		}
+		if len(conds) == 0 {
+			return predicate + utxoHoldsAnyAssetPredicate, args
+		}
+		identities = append(identities, "("+strings.Join(conds, " AND ")+")")
+	}
+	predicate += utxoHoldsAssetPredicate(
+		"("+strings.Join(identities, " OR ")+")", matchAll,
+	)
+	return predicate, append(args, identityArgs...)
+}
+
+// utxoHoldsAnyAssetPredicate restricts utxo to outputs holding any native
+// asset. It stays a per-row probe even with nothing else narrowing the live
+// set: holders are a large share of it, so a page that reads the creation
+// order (utxoOrderingStored) meets its limit after a few probes, while driving
+// from the holdings reads every one of them before the first row.
+const utxoHoldsAnyAssetPredicate = " AND EXISTS (SELECT 1 FROM asset_holding h " +
+	"WHERE h.utxo_id = utxo.id)"
+
+// utxoHoldsAssetPredicate restricts utxo to outputs holding an asset_identity
+// row that identityFilter, a condition on alias i, admits.
+func utxoHoldsAssetPredicate(identityFilter string, matchAll bool) string {
+	if matchAll {
+		// Nothing else narrows the live UTxO set, so probing the holdings
+		// once per live UTxO costs the same however few hold the asset.
+		// Resolve the asset's live holdings first, a range of
+		// idx_asset_holding_asset_id filtered by the spend table, and look
+		// the UTxOs up by primary key.
+		return " AND utxo.id IN (SELECT h.utxo_id FROM " +
+			"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
+			"asset_identity i WHERE " + identityFilter + ")" +
+			" AND " + liveUtxoOf("h.utxo_id") + ")"
+	}
+	return " AND EXISTS (SELECT 1 FROM asset_holding h " +
+		"JOIN asset_identity i ON i.id = h.asset_id " +
+		"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
+}
+
+// utxoOrderingStored reports whether a page without an exact address orders
+// by the creation position stored on utxo (utxoStoredSlotExpr) rather than
+// recomputing it from the producer. The two are equal, so the order and the
+// cursor are the same; the stored one is read in order from
+// idx_utxo_created_position, so a page stops at its limit. That suits only a
+// page with nothing selective, every live output or every one holding any
+// native asset: a selective filter is cheaper driven from its own index and
+// sorted, while walking the creation order would visit every live output
+// before a rare match.
+func utxoOrderingStored(query *models.UtxoWithOrderingQuery) bool {
+	if len(query.IndexedExactAddress) > 0 || !query.MatchAllAddresses ||
+		query.FilterByAsset {
+		return false
+	}
+	return len(query.AnyAsset) == 0 ||
+		slices.ContainsFunc(query.AnyAsset, func(p models.UtxoAssetPattern) bool {
+			return len(p.PolicyID) == 0 && p.Name == nil
+		})
 }
 
 // utxoOrderingRanged reports whether the query bounds the producing
@@ -2139,6 +2217,10 @@ const (
 	// (utxoAddressOrderSet), which equals the expressions above.
 	utxoAddressSlotExpr       = `utxo_address.slot`
 	utxoAddressBlockIndexExpr = `utxo_address.block_index`
+	// The stored creation position equals the expressions above (see
+	// utxoOrderingStored).
+	utxoStoredSlotExpr       = `utxo.created_slot`
+	utxoStoredBlockIndexExpr = `utxo.created_block_index`
 )
 
 // utxoOrderingCrossJoin reports whether the statement fixes the loop order of
@@ -2184,15 +2266,21 @@ func utxoOrderingStatement(
 		blockIndexExpr = utxoAddressBlockIndexExpr
 		outputIdxExpr = "utxo_address.output_idx"
 		txIDExpr = "utxo_address.tx_id"
+	} else if utxoOrderingStored(query) {
+		slotExpr = utxoStoredSlotExpr
+		blockIndexExpr = utxoStoredBlockIndexExpr
 	} else if !utxoOrderingRanged(query) {
 		from += utxoProducerJoin
 	}
 	if query.After != nil {
-		comparison := ">"
+		comparison, bound := ">", ">="
 		if query.Descending {
-			comparison = "<"
+			comparison, bound = "<", "<="
 		}
+		// The leading slot bound repeats the first term of the keyset
+		// comparison as a plain range, which an ordered index can seek.
 		predicate += `
+ AND ` + slotExpr + ` ` + bound + ` ?
  AND (
      ` + slotExpr + ` ` + comparison + ` ?
      OR (` + slotExpr + ` = ? AND ` + blockIndexExpr + ` ` + comparison + ` ?)
@@ -2203,6 +2291,7 @@ func utxoOrderingStatement(
  )`
 		args = append(
 			args,
+			query.After.Slot,
 			query.After.Slot,
 			query.After.Slot,
 			query.After.BlockIndex,
@@ -2237,6 +2326,12 @@ func (s *Store) GetUtxosByAddressWithOrdering(
 		return nil, fmt.Errorf(
 			"GetUtxosByAddressWithOrdering: %w",
 			models.ErrNilUtxoWithOrderingQuery,
+		)
+	}
+	if query.OutputFilter != nil {
+		return nil, fmt.Errorf(
+			"GetUtxosByAddressWithOrdering: %w",
+			models.ErrOutputFilterRequiresPage,
 		)
 	}
 	if query.After != nil && query.Offset > 0 {
@@ -2534,6 +2629,12 @@ func (s *Store) CountUtxosByAddressWithOrdering(
 			models.ErrNilUtxoWithOrderingQuery,
 		)
 	}
+	if query.OutputFilter != nil {
+		return 0, fmt.Errorf(
+			"CountUtxosByAddressWithOrdering: %w",
+			models.ErrOutputFilterRequiresPage,
+		)
+	}
 	if models.RequiresExactAddressFilter(query.AddressPatterns) {
 		return 0, fmt.Errorf(
 			"CountUtxosByAddressWithOrdering: %w",
@@ -2581,6 +2682,38 @@ WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
 		credentialTag,
 		stakingKey,
 	)
+}
+
+func (s *Store) HasUtxoByCredential(
+	credentialTag uint8,
+	stakingKey []byte,
+	txn types.Txn,
+) (bool, error) {
+	if len(stakingKey) == 0 {
+		return false, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	var found int
+	err = db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(`
+SELECT 1
+FROM utxo
+WHERE credential_tag = ? AND staking_key = ?
+LIMIT 1`),
+		credentialTag,
+		stakingKey,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find utxo by stake credential: %w", err)
+	}
+	return true, nil
 }
 
 func (s *Store) GetLiveUtxoLovelace(txn types.Txn) (uint64, error) {

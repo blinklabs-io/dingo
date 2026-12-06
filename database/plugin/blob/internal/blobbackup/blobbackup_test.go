@@ -259,6 +259,7 @@ func (t *fakeTxn) Commit() error {
 	if t.store.failCommitErr != nil {
 		return t.store.failCommitErr
 	}
+	t.store.writeBatchSizes = append(t.store.writeBatchSizes, len(t.pending))
 	maps.Copy(t.store.data, t.pending)
 	for key := range t.deleted {
 		delete(t.store.data, key)
@@ -269,8 +270,9 @@ func (t *fakeTxn) Commit() error {
 func (t *fakeTxn) Rollback() error { return nil }
 
 type fakeStore struct {
-	data      map[string][]byte
-	writeTxns int
+	data            map[string][]byte
+	writeTxns       int
+	writeBatchSizes []int
 	// failCommitErr, when set, is returned by every fakeTxn.Commit instead
 	// of actually applying that transaction's pending writes -- used to
 	// simulate a cloud store's Commit reporting failure (e.g. wrapping
@@ -364,6 +366,24 @@ func TestBackupRestoreRoundTripFake(t *testing.T) {
 		),
 	)
 	require.Equal(t, []byte("value-a"), dst.data["key-a"])
+}
+
+func TestRestoreCommitsAtTheRecordLimit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const remainder = 3
+	src := newFakeStore()
+	for i := range DefaultRestoreBatchRecords + remainder {
+		src.data[fmt.Sprintf("key-%04d", i)] = []byte("value")
+	}
+
+	var backup bytes.Buffer
+	require.NoError(t, Backup(ctx, src, &backup, testMaxValueLen, "backup"))
+	dst := newFakeStore()
+	require.NoError(t, Restore(ctx, dst, &backup, testMaxValueLen, "restore"))
+	require.Equal(t, []int{DefaultRestoreBatchRecords, remainder},
+		dst.writeBatchSizes, "restore must commit before exceeding the record limit")
+	require.Equal(t, src.data, dst.data)
 }
 
 func TestValidateBackupRoundTripAndCorruption(t *testing.T) {

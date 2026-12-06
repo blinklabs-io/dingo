@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,17 +45,16 @@ const archiveDirName = "immutable"
 // them.
 var archiveFileExtensions = []string{".chunk", ".primary", ".secondary"}
 
-// maxArchiveWindow and maxArchiveMemory bound what decoding one archive may
-// allocate, so a corrupt or hostile archive cannot exhaust memory.
-const (
-	maxArchiveWindow = 128 << 20
-	maxArchiveMemory = 1 << 30
-)
+// ChunkArchiveMaxWindow bounds the zstd window of a stored archive.
+const ChunkArchiveMaxWindow = 128 << 20
 
-// maxArchiveEntry is the largest file an archive holds. The reader refuses a
-// larger entry, so packChunk leaves a chunk with a larger file in plain files
-// rather than publish an archive no reader accepts. Tests lower it.
-var maxArchiveEntry int64 = maxArchiveMemory
+const maxArchiveMemory = 1 << 30
+
+// ChunkArchiveMaxEntry is the largest entry eligible for compressed storage.
+const ChunkArchiveMaxEntry = maxArchiveMemory
+
+// Tests lower this limit to exercise keeping oversize chunks plain.
+var maxArchiveEntry int64 = ChunkArchiveMaxEntry
 
 // DefaultArchiveCacheBytes is the default bound on decompressed archived
 // chunks held in memory for block reads.
@@ -163,7 +164,7 @@ func ReadChunkArchive(
 ) (chunk, primary, secondary []byte, err error) {
 	zr, err := zstd.NewReader(
 		r,
-		zstd.WithDecoderMaxWindow(maxArchiveWindow),
+		zstd.WithDecoderMaxWindow(ChunkArchiveMaxWindow),
 		zstd.WithDecoderMaxMemory(maxArchiveMemory),
 		zstd.WithDecoderConcurrency(1),
 	)
@@ -176,7 +177,9 @@ func ReadChunkArchive(
 	for i, ext := range archiveFileExtensions {
 		want[archiveDirName+"/"+ChunkName(num)+ext] = targets[i]
 	}
-	tr := tar.NewReader(zr)
+	// Bound the underlying tar reader too, including hidden PAX headers.
+	stream := &io.LimitedReader{R: zr, N: 3*maxArchiveEntry + 65<<20}
+	tr := tar.NewReader(stream)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -185,7 +188,19 @@ func ReadChunkArchive(
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: %w", ErrStoreCorrupt, err)
 		}
-		dst, ok := want[hdr.Name]
+		name := path.Clean(hdr.Name)
+		if hdr.Typeflag == tar.TypeDir && hdr.Size == 0 &&
+			(name == "." || name == archiveDirName) {
+			continue
+		}
+		for key := range hdr.PAXRecords {
+			if strings.HasPrefix(key, "GNU.sparse.") {
+				return nil, nil, nil, fmt.Errorf(
+					"%w: sparse archive entry %q", ErrStoreCorrupt, hdr.Name,
+				)
+			}
+		}
+		dst, ok := want[name]
 		if !ok || hdr.Typeflag != tar.TypeReg || *dst != nil {
 			return nil, nil, nil, fmt.Errorf(
 				"%w: unexpected archive entry %q", ErrStoreCorrupt, hdr.Name,
@@ -197,11 +212,19 @@ func ReadChunkArchive(
 				ErrStoreCorrupt, hdr.Name, hdr.Size,
 			)
 		}
+		// Exactly the declared size: ReadAll's growth keeps spare capacity
+		// that the cache's byte accounting does not count.
 		buf := make([]byte, hdr.Size)
 		if _, err := io.ReadFull(tr, buf); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: %w", ErrStoreCorrupt, err)
 		}
 		*dst = buf
+	}
+	if stream.N == 0 {
+		return nil, nil, nil, fmt.Errorf(
+			"%w: archive exceeds tar stream limit",
+			ErrStoreCorrupt,
+		)
 	}
 	for name, dst := range want {
 		if *dst == nil {
@@ -352,7 +375,7 @@ func openChunkFileReader(
 // packChunk replaces chunk num's plain files in dir with its archive. The
 // archive is written under a temporary name and renamed into place before the
 // plain files are removed, so a crash leaves one complete form or the other.
-func packChunk(dir string, num uint64, sync func(*os.File) error) error {
+func packChunk(dir string, num uint64) error {
 	for _, ext := range archiveFileExtensions {
 		st, err := os.Stat(filepath.Join(dir, ChunkName(num)+ext))
 		if err != nil {
@@ -371,11 +394,7 @@ func packChunk(dir string, num uint64, sync func(*os.File) error) error {
 	werr := WriteChunkArchive(f, dir, num)
 	var serr error
 	if werr == nil {
-		if sync != nil {
-			serr = sync(f)
-		} else {
-			serr = f.Sync()
-		}
+		serr = f.Sync()
 	}
 	cerr := f.Close()
 	if err := errors.Join(werr, serr, cerr); err != nil {
@@ -411,7 +430,13 @@ func ArchiveCompletedChunk(dir string, num uint64) error {
 	if err != nil || archived {
 		return err
 	}
-	return packChunk(dir, num, nil)
+	return packChunk(dir, num)
+}
+
+// UnpackChunk replaces chunk num's archive in dir with its plain files, so the
+// chunk can be appended to or truncated.
+func UnpackChunk(dir string, num uint64) error {
+	return unpackChunk(dir, num)
 }
 
 // unpackChunk replaces chunk num's archive in dir with its plain files, so the

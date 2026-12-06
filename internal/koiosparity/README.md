@@ -2,7 +2,7 @@
 
 The parity tracker compares closed-epoch ledger results with Koios. It runs
 in the node as an epoch-boundary observer, enabled by `koiosParity` in the node
-configuration; there is no separate binary. The observer reads consensus results from the LedgerDB and historical
+configuration. It reads consensus results from the LedgerDB and historical
 reward-account outputs from the IndexerDB. An IndexerDB that has not reached
 the comparison point cannot establish a mismatch.
 
@@ -27,13 +27,14 @@ choose no parameters or the wrong era at a boundary.
 
 ## Coverage matrix
 
-A PASS covers only the fields classified below. `coverage.go` owns the
-machine-readable matrix; `internal/docsparity` checks this table against it.
-An unsupported or intentionally incomparable field is not evidence of parity.
+When the Koios URL changes, the observer probes `/tip` before replacing its
+cached reference data.
+
+A PASS covers only the exact-match and derived-match fields below. An
+unsupported or intentionally incomparable field is not evidence of parity.
 
 | Koios endpoint | Classification | Fields | Dingo mapping / reason |
 |---|---|---|---|
-| `/tip` | derived-match | `epoch_no` | `tip - 1` bounds the safely closed epoch range. |
 | `/pool_list` | derived-match | `pool_id_bech32` | Decode to pool key hash and compare complete pool membership. |
 | `/pool_updates` | derived-match | `pool_id_bech32`, `active_epoch_no` | Derive each pool's earliest possible history request. These control fetching, not value parity. |
 | `/epoch_info` | exact-match | `epoch_no` | The filtered response must contain exactly the requested reporting epoch K. |

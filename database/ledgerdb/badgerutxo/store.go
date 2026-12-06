@@ -89,9 +89,6 @@ type Store struct {
 	agg Aggregator
 	// indexer derives the output index rows; nil keeps no index.
 	indexer Indexer
-	// afterIndexBatch observes the output index build between its
-	// transactions; an error stops it there. Only tests set it.
-	afterIndexBatch func(done int) error
 	// snap is set on a store returned by Snapshot: every read goes through
 	// its transaction and every write is refused.
 	snap *snapshot
@@ -101,16 +98,12 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
-	// budgetEntries, budgetBytes and afterChunk replace Badger's limits and
-	// observe a chunked batch between transactions. Only tests set them.
-	budgetEntries, budgetBytes int64
-	afterChunk                 func(done int) error
-	// afterRollbackStep observes a rollback between its transactions; see
-	// Rollback. Only tests set it.
-	afterRollbackStep func(done int) error
-	// afterBootstrapFlush runs between a bootstrap's contents and its tip;
-	// an error stops the bootstrap there. Only tests set it.
-	afterBootstrapFlush func() error
+	// txIndexBackfillMu serializes transaction-index backfill merges and a
+	// lineage reset, whose DropPrefix must not race a historical merge.
+	txIndexBackfillMu sync.Mutex
+	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
+	// and before its deletion transaction. Only tests set it.
+	afterTxIndexBackfillOwnedScan func()
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
@@ -118,9 +111,6 @@ type Store struct {
 	rangeRowsVisited atomic.Uint64
 	// retention is the window the layout migration prunes to.
 	retention Retention
-	// migrationHook observes the layout migration between its steps; an error
-	// stops it there. Only tests set it.
-	migrationHook func(step string) error
 	// memTableSize replaces Badger's memtable size when positive.
 	memTableSize int64
 	// blockCacheSize replaces Badger's block cache size when positive.
@@ -460,11 +450,6 @@ func (s *Store) bootstrap(
 	}
 	if err := wb.Flush(); err != nil {
 		return fmt.Errorf("badgerutxo: bootstrap flush: %w", err)
-	}
-	if s.afterBootstrapFlush != nil {
-		if err := s.afterBootstrapFlush(); err != nil {
-			return err
-		}
 	}
 	return s.updateRaw(func(txn *badger.Txn) error {
 		if err := writeCount(txn, n); err != nil {

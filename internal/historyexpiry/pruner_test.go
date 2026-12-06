@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
@@ -285,8 +286,8 @@ func TestPrunerResumesFromDurableCursorAfterRestart(t *testing.T) {
 		"a newly eligible block above the cursor must be expired")
 }
 
-// A block whose expiry fails must stay inside the next round's range even
-// when later blocks succeed.
+// A failed block stays in the next round's scan even after earlier blocks
+// expire.
 func TestPrunerCursorDoesNotPassFailedBlock(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
@@ -295,12 +296,11 @@ func TestPrunerCursorDoesNotPassFailedBlock(t *testing.T) {
 	insertTestBlock(t, db, 3, 0x03)
 
 	p := newTestPruner(db, 10, 5)
-	realExpire := p.expire
-	p.expire = func(ctx context.Context, b *database.BlobBlockResult) error {
-		if b.Slot == 2 {
-			return errors.New("injected")
+	p.config.BeforeExpire = func(_ context.Context, slot uint64, _ []byte) error {
+		if slot == 2 {
+			return errors.New("indexer still needs the block")
 		}
-		return realExpire(ctx, b)
+		return nil
 	}
 	p.prune(context.Background())
 	assert.False(t, blockIsExpired(t, db, 2, failing))
@@ -473,7 +473,11 @@ func TestPrunerKeepsBlockHeldByActivePayload(t *testing.T) {
 
 	inUse.Store(false)
 	pruner.prune(context.Background())
-	assert.True(t, expired(8, heldHash), "the block expires once nothing uses it")
+	assert.True(
+		t,
+		expired(8, heldHash),
+		"the block expires once nothing uses it",
+	)
 }
 
 // A block that stays held costs a check each round, not a re-scan of the chain
@@ -555,6 +559,22 @@ func TestPrunerDropsHeldBlockThatIsGone(t *testing.T) {
 		"blocks after the missing one still expire")
 }
 
+type rejectHeldBlocksStore struct {
+	blob.BlobStore
+	reject bool
+	writes int
+}
+
+func (s *rejectHeldBlocksStore) Set(txn types.Txn, key, value []byte) error {
+	if string(key) == types.ChainStateKeyPrefix+database.HistoryExpiryHeldKey {
+		s.writes++
+		if s.reject {
+			return errors.New("held block write refused")
+		}
+	}
+	return s.BlobStore.Set(txn, key, value)
+}
+
 // A failed write of the held blocks leaves the cursor where it was, so the
 // blocks that were not recorded stay inside the next round's scan instead of
 // being passed and never rechecked.
@@ -563,8 +583,13 @@ func TestPrunerKeepsCursorWhenHeldBlocksAreNotSaved(t *testing.T) {
 	db := newTestDB(t)
 	heldHash := insertTestBlock(t, db, 8, 0x08)
 	insertTestBlock(t, db, 9, 0x09)
-	var failWrites atomic.Bool
-	failWrites.Store(true)
+	store := &rejectHeldBlocksStore{BlobStore: db.Blob(), reject: true}
+	_, drain := db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := db.SetBlobStore(store.BlobStore)
+		drain()
+	})
 	pruner := NewPruner(PrunerConfig{
 		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
 		DB:          db,
@@ -573,21 +598,18 @@ func TestPrunerKeepsCursorWhenHeldBlocksAreNotSaved(t *testing.T) {
 			return slot == 8, nil
 		},
 	})
-	realPersist := pruner.persistHeld
-	pruner.persistHeld = func(held []database.HeldBlock) error {
-		if failWrites.Load() {
-			return errors.New("injected")
-		}
-		return realPersist(held)
-	}
-
-	pruner.prune(context.Background())
+	pruner.prune(t.Context())
+	require.Equal(t, 1, store.writes)
+	held, err := db.HistoryExpiryHeld()
+	require.NoError(t, err)
+	require.Empty(t, held)
 	assert.Zero(t, pruner.loadCursor(),
 		"the cursor passed a block that was never recorded as held")
 
-	failWrites.Store(false)
-	pruner.prune(context.Background())
-	held, err := db.HistoryExpiryHeld()
+	store.reject = false
+	pruner.prune(t.Context())
+	require.Equal(t, 2, store.writes)
+	held, err = db.HistoryExpiryHeld()
 	require.NoError(t, err)
 	require.Len(t, held, 1, "the block is recorded once the write succeeds")
 	assert.False(t, blockIsExpired(t, db, 8, heldHash))
@@ -620,4 +642,81 @@ func TestPrunerRunsBeforeExpireFirst(t *testing.T) {
 	require.True(t, blockIsExpired(t, db, 5, first))
 	require.False(t, blockIsExpired(t, db, 7, second),
 		"a block whose BeforeExpire failed was expired")
+}
+
+// ExpireGuard spans both preparation and physical deletion, then releases.
+// Feature workers therefore cannot re-index a block in the gap between them.
+func TestPrunerHoldsExpireGuardThroughBlockDeletion(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hash := insertTestBlock(t, db, 5, 0x05)
+	var guarded bool
+	pruner := newTestPruner(db, 100, 5)
+	pruner.config.ExpireGuard = func(
+		_ context.Context,
+		slot uint64,
+		blockHash []byte,
+	) (func(), error) {
+		require.False(t, guarded)
+		guarded = true
+		return func() {
+			require.True(t, blockIsExpired(t, db, slot, blockHash),
+				"expiry guard released before physical deletion")
+			guarded = false
+		}, nil
+	}
+	pruner.config.BeforeExpire = func(
+		_ context.Context,
+		_ uint64,
+		_ []byte,
+	) error {
+		require.True(t, guarded, "preparation ran outside the expiry guard")
+		return nil
+	}
+
+	pruner.prune(t.Context())
+
+	require.True(t, blockIsExpired(t, db, 5, hash))
+	require.False(t, guarded, "expiry guard was not released")
+}
+
+// The ceiling is re-read for every block while the expiry guard is held. A
+// backfill reset performed for one block can therefore lower the ceiling
+// before the next block is prepared or deleted.
+func TestPrunerRechecksCeilingUnderExpireGuard(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	first := insertTestBlock(t, db, 5, 0x05)
+	second := insertTestBlock(t, db, 7, 0x07)
+	pruner := newTestPruner(db, 100, 5)
+	var guarded bool
+	var ceiling atomic.Uint64
+	ceiling.Store(7)
+	pruner.config.ExpireGuard = func(
+		context.Context, uint64, []byte,
+	) (func(), error) {
+		guarded = true
+		return func() { guarded = false }, nil
+	}
+	var calls atomic.Int32
+	pruner.config.Ceiling = func(context.Context) (uint64, bool, error) {
+		if calls.Add(1) > 1 {
+			require.True(t, guarded, "per-block ceiling read ran outside guard")
+		}
+		return ceiling.Load(), true, nil
+	}
+	pruner.config.BeforeExpire = func(
+		_ context.Context, slot uint64, _ []byte,
+	) error {
+		if slot == 5 {
+			ceiling.Store(5)
+		}
+		return nil
+	}
+
+	pruner.prune(t.Context())
+
+	require.True(t, blockIsExpired(t, db, 5, first))
+	require.False(t, blockIsExpired(t, db, 7, second))
+	require.GreaterOrEqual(t, calls.Load(), int32(3))
 }

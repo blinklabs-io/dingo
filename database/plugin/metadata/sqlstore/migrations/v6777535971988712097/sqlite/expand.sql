@@ -1,0 +1,2 @@
+-- The backfill stores the empty asset name of asset_mint_burn rows as a
+-- zero-length value instead of NULL, which no name = ? lookup matches.

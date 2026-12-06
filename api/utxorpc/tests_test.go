@@ -910,7 +910,7 @@ func newUtxorpcConnectHarness(
 		_ = ls.Close()
 	})
 
-	mp, err := mempool.NewMempool(mempool.MempoolConfig{
+	mp, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Validator:       noopTxValidator{},
 		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:        apiBus,
@@ -950,7 +950,7 @@ func newUtxorpcConnectHarness(
 		DB:              db,
 		IndexerDB:       indexerDB,
 		LS:              ls,
-		MP:              mp,
+		MP:              mp.Mempool,
 		U:               u,
 		Server:          srv,
 		Client:          newConnectH2CClient(),
@@ -1213,10 +1213,10 @@ func TestConnect_DumpHistory(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 3)
-	// start_token is exclusive in the server implementation, so the first page
-	// begins at the block after the token.
+	// The page starts at the block start_token names, and next_token names
+	// the first block of the following page.
 	for i, b := range out.Msg.GetBlock() {
-		requireNativeBlockEnvelope(t, blocks[i+1], b.GetNativeBytes())
+		requireNativeBlockEnvelope(t, blocks[i], b.GetNativeBytes())
 	}
 	require.NotNil(
 		t,
@@ -1236,7 +1236,7 @@ func TestConnect_DumpHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, out2.Msg.GetBlock())
 	requireNativeBlockEnvelope(
-		t, blocks[4], out2.Msg.GetBlock()[0].GetNativeBytes(),
+		t, blocks[3], out2.Msg.GetBlock()[0].GetNativeBytes(),
 	)
 }
 
@@ -1307,7 +1307,7 @@ func TestConnect_DumpHistory_ByteBudgetReturnsContinuationToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 1)
 	requireNativeBlockEnvelope(
-		t, blocks[1], out.Msg.GetBlock()[0].GetNativeBytes(),
+		t, blocks[0], out.Msg.GetBlock()[0].GetNativeBytes(),
 	)
 	require.Equal(t, blocks[1].Hash, out.Msg.GetNextToken().GetHash())
 }
@@ -1519,10 +1519,9 @@ func TestConnect_ReadUtxos_MultipleKeys(t *testing.T) {
 	}
 }
 
-// TestConnect_ReadUtxos_MissingKey proves a request that includes a ref
-// with no matching live UTxO still errors the whole call, preserving the
-// pre-existing ReadUtxos error-on-miss contract (unlike the ledger-level
-// GetUTxOByTxIn query, which silently omits misses for batch lookups).
+// TestConnect_ReadUtxos_MissingKey covers a ref with no live UTxO: it is left
+// out of the response and the outputs that exist are still returned, as
+// cardano-node and Dolos do.
 func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 	t.Parallel()
 
@@ -1549,13 +1548,34 @@ func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 		Hash:  bytes.Repeat([]byte{0}, 32),
 		Index: 9999,
 	}
-	_, err = cli.ReadUtxos(
+	read, err := cli.ReadUtxos(
 		ctx,
 		connect.NewRequest(&query.ReadUtxosRequest{
-			Keys: []*query.TxoRef{ref, bogusRef},
+			Keys: []*query.TxoRef{bogusRef, ref},
 		}),
 	)
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Len(t, read.Msg.GetItems(), 1)
+	require.Equal(t, ref.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
+	require.Equal(t, ref.GetIndex(), read.Msg.GetItems()[0].GetTxoRef().GetIndex())
+
+	read, err = cli.ReadUtxos(
+		ctx,
+		connect.NewRequest(&query.ReadUtxosRequest{
+			Keys: []*query.TxoRef{bogusRef},
+		}),
+	)
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems())
+	tip := h.LS.Tip()
+	require.Equal(t, tip.Point.Slot, read.Msg.GetLedgerTip().GetSlot())
+	require.Equal(t, tip.Point.Hash, read.Msg.GetLedgerTip().GetHash())
+	require.Equal(t, tip.BlockNumber, read.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		read.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 func TestConnect_ReadTx(t *testing.T) {
@@ -2287,11 +2307,12 @@ func seedBetaReadStatePool(
 		Snapshots: []ledger.SnapshotChange{{
 			Kind: ledger.SnapshotSave,
 			Snapshot: &models.PoolStakeSnapshot{
-				Epoch:        snapshotEpoch,
-				SnapshotType: "mark",
-				PoolKeyHash:  pkh.Bytes(),
-				TotalStake:   dbtypes.Uint64(stake),
-				CapturedSlot: 1,
+				Epoch:          snapshotEpoch,
+				SnapshotType:   "mark",
+				PoolKeyHash:    pkh.Bytes(),
+				TotalStake:     dbtypes.Uint64(stake),
+				DelegatorCount: 1,
+				CapturedSlot:   1,
 			},
 		}},
 	}))

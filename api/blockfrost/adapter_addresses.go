@@ -63,6 +63,9 @@ func (l addressSummaryLimits) accountLimits() models.AccountAggregateLimits {
 	}
 }
 
+// lovelaceUnit is the unit Blockfrost names ADA by.
+const lovelaceUnit = "lovelace"
+
 // AddressAssetUTXOs returns the paginated current UTxOs of an address that
 // hold the given asset.
 func (a *NodeAdapter) AddressAssetUTXOs(
@@ -72,6 +75,11 @@ func (a *NodeAdapter) AddressAssetUTXOs(
 	assetName []byte,
 	params PaginationParams,
 ) ([]AddressUTXOInfo, int, error) {
+	if policyID == lovelaceUnit {
+		return a.addressUTXOs(ctx, address, params, &assetFilter{
+			lovelaceOnly: true,
+		})
+	}
 	policy, err := hex.DecodeString(policyID)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -107,6 +115,11 @@ func (a *NodeAdapter) AddressExtended(
 		)
 	}
 	amounts := make([]AddressExtendedAmountInfo, 0, len(info.Amount))
+	// Every read below runs in this one transaction: a read that took a
+	// second pooled connection while this one is held can wait forever once
+	// concurrent listings hold the whole pool.
+	txn := a.db().Transaction(ctx, false)
+	defer txn.Release()
 	for _, amount := range info.Amount {
 		extended := AddressExtendedAmountInfo{
 			Unit:     amount.Unit,
@@ -134,7 +147,7 @@ func (a *NodeAdapter) AddressExtended(
 		entry, err := a.db().Metadata().
 			GetTokenRegistryEntry(
 				tokenRegistrySubjectFor(policyID, assetName),
-				nil,
+				txn.Metadata(),
 			)
 		if err != nil {
 			return AddressExtendedInfo{}, fmt.Errorf(
@@ -147,13 +160,37 @@ func (a *NodeAdapter) AddressExtended(
 			decimals := *entry.Decimals
 			extended.Decimals = &decimals
 		}
-		extended.HasNFTOnchainMetadata, err = a.assetHasOnchainMetadata(
-			ctx,
-			policyID,
-			assetName,
+		policyBytes, err := hex.DecodeString(policyID)
+		if err != nil {
+			return AddressExtendedInfo{}, fmt.Errorf(
+				"decode asset policy ID %q: %w", policyID, err,
+			)
+		}
+		// As on /assets/{asset}, valid CIP-68 metadata takes the place of
+		// CIP-25, and a fungible token's CIP-68 decimals override the
+		// registry's.
+		cip68, isCIP68, err := a.assetCIP68Metadata(
+			ctx, txn, policyBytes, assetName,
 		)
 		if err != nil {
 			return AddressExtendedInfo{}, err
+		}
+		if isCIP68 {
+			extended.HasNFTOnchainMetadata = true
+			if decimals, ok := cip68.decimals(); ok {
+				extended.Decimals = &decimals
+			}
+		} else {
+			extended.HasNFTOnchainMetadata, err = a.assetHasOnchainMetadata(
+				ctx,
+				txn,
+				policyBytes,
+				policyID,
+				assetName,
+			)
+			if err != nil {
+				return AddressExtendedInfo{}, err
+			}
 		}
 		amounts = append(amounts, extended)
 	}
@@ -171,19 +208,17 @@ func (a *NodeAdapter) AddressExtended(
 // a database populated by a snapshot import, has none.
 func (a *NodeAdapter) assetHasOnchainMetadata(
 	ctx context.Context,
+	txn *database.Txn,
+	policyBytes []byte,
 	policyID string,
 	assetName []byte,
 ) (bool, error) {
-	policyBytes, err := hex.DecodeString(policyID)
-	if err != nil {
-		return false, fmt.Errorf("decode asset policy ID %q: %w", policyID, err)
-	}
 	policyHash, err := lcommon.NewBlake2b224Checked(policyBytes)
 	if err != nil {
 		return false, fmt.Errorf("asset policy ID %q: %w", policyID, err)
 	}
 	mintTxHash, _, err := a.db().Metadata().
-		GetAssetMintBurnInfo(policyHash, assetName, nil)
+		GetAssetMintBurnInfo(policyHash, assetName, txn.Metadata())
 	if err != nil {
 		return false, fmt.Errorf(
 			"get asset mint info for %s%x: %w",
@@ -198,7 +233,7 @@ func (a *NodeAdapter) assetHasOnchainMetadata(
 	var info AssetInfo
 	if err := a.populateAssetOnchainMetadata(
 		ctx,
-		nil,
+		txn,
 		&info,
 		mintTxHash,
 		policyID,

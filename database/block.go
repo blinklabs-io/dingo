@@ -88,12 +88,6 @@ func RegisterBlockByHashMetrics(reg prometheus.Registerer) error {
 	return nil
 }
 
-// BlockByHashStats returns the cumulative hit/miss counts for the
-// hash-index fast path used by BlockByHashTxn.
-func BlockByHashStats() (hits, misses uint64) {
-	return blockByHashIndexHits.Load(), blockByHashIndexMisses.Load()
-}
-
 func (d *Database) BlockCreate(block models.Block, txn *Txn) error {
 	return d.blockCreate(block, block.Cbor, txn)
 }
@@ -678,81 +672,6 @@ func BlockPointBySlotTxn(txn *Txn, slot uint64) (ocommon.Point, error) {
 	return ret, nil
 }
 
-// CanonicalBlockIdentityAtIndexTxn returns the block point the canonical index
-// maps index to, after checking that the block's own metadata records the same
-// index ID. A slot can hold two canonical blocks (a Byron epoch boundary block
-// and the block after it), so a resume checkpoint is resolved by its index.
-func CanonicalBlockIdentityAtIndexTxn(
-	ctx context.Context,
-	txn *Txn,
-	index uint64,
-) (ocommon.Point, error) {
-	ctx = nonNilContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return ocommon.Point{}, err
-	}
-	if txn == nil || txn.Blob() == nil {
-		return ocommon.Point{}, types.ErrNilTxn
-	}
-	store := txn.BlobStore()
-	if store == nil {
-		return ocommon.Point{}, types.ErrBlobStoreUnavailable
-	}
-	key, err := getBlobContext(
-		ctx,
-		store,
-		txn.Blob(),
-		types.BlockBlobIndexKey(index),
-		int64(types.BlockBlobKeySize),
-	)
-	if err != nil {
-		if errors.Is(err, types.ErrBlobKeyNotFound) {
-			return ocommon.Point{}, models.ErrBlockNotFound
-		}
-		return ocommon.Point{}, err
-	}
-	if len(key) != types.BlockBlobKeySize {
-		return ocommon.Point{}, fmt.Errorf(
-			"canonical block index %d has invalid value length %d",
-			index, len(key),
-		)
-	}
-	point, err := BlockBlobKeyToPoint(key)
-	if err != nil {
-		return ocommon.Point{}, err
-	}
-	rawMetadata, err := getBlobContext(
-		ctx,
-		store,
-		txn.Blob(),
-		types.BlockBlobMetadataKey(key),
-		int64(
-			types.BlockMetadataBinaryHeaderLen+
-				types.BlockMetadataPrevHashMaxLen,
-		),
-	)
-	if err != nil {
-		return ocommon.Point{}, fmt.Errorf(
-			"reading metadata for canonical block index %d: %w",
-			index, err,
-		)
-	}
-	metadata, err := types.UnmarshalBlockMetadata(rawMetadata)
-	if err != nil {
-		return ocommon.Point{}, fmt.Errorf(
-			"decoding metadata for canonical block index %d: %w",
-			index, err,
-		)
-	}
-	if metadata.ID != index {
-		return ocommon.Point{}, fmt.Errorf(
-			"canonical block index %d maps to a block recorded as index %d",
-			index, metadata.ID,
-		)
-	}
-	return point, nil
-}
-
 // CanonicalBlockIdentityAtSlotTxn returns the unique block point and internal
 // index ID whose metadata and canonical index entry agree at slot. A resume
 // checkpoint stores one processed chain position, so multiple matching points
@@ -1117,16 +1036,6 @@ type BlockNumberBound struct {
 	StaleTailRestarts int
 }
 
-// ResolveBlockNumberBound reads the highest indexed block to bound a
-// block-number search. See BlockNumberBound for why the result is worth
-// carrying across lookups.
-func ResolveBlockNumberBound(
-	ctx context.Context,
-	db *Database,
-) (BlockNumberBound, error) {
-	return ResolveBlockNumberBoundBudgeted(ctx, db, nil)
-}
-
 // ErrBlockIndexBudget is returned when a reserve callback given to
 // ResolveBlockNumberBoundBudgeted or BlockByNumberBoundedBudgeted refuses
 // further storage work.
@@ -1134,10 +1043,10 @@ var ErrBlockIndexBudget = errors.New(
 	"block index search budget exhausted",
 )
 
-// ResolveBlockNumberBoundBudgeted is ResolveBlockNumberBound for callers that
-// meter storage work. reserve is called before each stale-tail retry (not
-// the first round) and the search stops with ErrBlockIndexBudget,
-// before probing, when it returns false. A nil reserve never refuses.
+// ResolveBlockNumberBoundBudgeted reads the highest indexed block to bound
+// block-number searches. It calls reserve before each stale-tail retry and
+// stops before that probe with ErrBlockIndexBudget if reserve returns false.
+// A nil reserve permits every retry.
 func ResolveBlockNumberBoundBudgeted(
 	ctx context.Context,
 	db *Database,
@@ -1243,8 +1152,8 @@ func resolveBlockNumberBoundTxn(
 // storage failure.
 //
 // This resolves the bound itself and is therefore a single-lookup call.
-// Resolve a BlockNumberBound once and use BlockByNumberBounded when
-// answering more than one number.
+// Resolve a BlockNumberBound once and use BlockByNumberBoundedBudgeted when
+// answering more than one number with an independent transaction per lookup.
 //
 // database/lifecycle.ResolveTargetByNumber keeps its own tip-bounded
 // search rather than calling this: a truncate target must not resolve past
@@ -1274,25 +1183,6 @@ func BlockByNumberTxn(txn *Txn, number uint64) (models.Block, error) {
 		return models.Block{}, err
 	}
 	return BlockByNumberBoundedTxn(txn, number, bound)
-}
-
-// BlockByNumberBounded resolves a block number against an already-resolved
-// bound, so a batch of numbers costs one ResolveBlockNumberBound rather
-// than one per number.
-func BlockByNumberBounded(
-	ctx context.Context,
-	db *Database,
-	number uint64,
-	bound BlockNumberBound,
-) (models.Block, error) {
-	var ret models.Block
-	txn := db.Transaction(ctx, false)
-	err := txn.Do(func(txn *Txn) error {
-		var err error
-		ret, err = BlockByNumberBoundedTxn(txn, number, bound)
-		return err
-	})
-	return ret, err
 }
 
 func BlockByNumberBoundedTxn(
@@ -1364,11 +1254,10 @@ func BlockNumberBoundaryTxn(
 	return blockByKey(txn, result)
 }
 
-// BlockByNumberBoundedBudgeted is BlockByNumberBounded for callers that meter
-// storage work. Every probe skips stale index entries, and each skipped entry
-// costs a metadata read, so reserve is called once per skipped entry before
-// the next one is examined. The search stops with ErrBlockIndexBudget when it
-// returns false. A nil reserve never refuses.
+// BlockByNumberBoundedBudgeted looks up a block number against a previously
+// resolved bound. It calls reserve before probing past each stale index entry
+// and stops with ErrBlockIndexBudget if reserve returns false. A nil reserve
+// permits every probe.
 func BlockByNumberBoundedBudgeted(
 	ctx context.Context,
 	db *Database,

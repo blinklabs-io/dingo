@@ -378,7 +378,7 @@ var (
 	feeProdMempoolAdmission = feeProdPath{
 		name: "mempool admission",
 		run: func(t *testing.T, c feeProdCase) error {
-			pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+			pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 				Validator:       c.ledger(t),
 				Logger:          testLogger(),
 				PromRegistry:    prometheus.NewRegistry(),

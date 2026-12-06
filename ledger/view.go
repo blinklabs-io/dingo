@@ -115,10 +115,6 @@ type LedgerView struct {
 	// outlives a MIR write would answer from stale totals. Never shared
 	// across views.
 	mirPending *mirPendingState
-	// onMIRCertsLoad, when non-nil, is called each time the view reads the
-	// stored MIR certificates. It is a
-	// test hook that makes the one-read-per-view contract observable.
-	onMIRCertsLoad func()
 	// prefetchedUtxos holds the live UTxOs a block's transactions reference,
 	// resolved with one batch query before the first transaction is
 	// validated (see prefetchBlockUtxos). It is owned by block application,
@@ -470,7 +466,7 @@ func (lv *LedgerView) mirRewardsAdditive() (bool, error) {
 		return lcommon.MirTransferAllowed(versioned.ProtocolMajorVersion()), nil
 	}
 	if lv.ls != nil {
-		if epoch, err := lv.ls.epochForSlot(lv.epochStartSlot); err == nil {
+		if epoch, err := lv.epochForSlot(lv.epochStartSlot); err == nil {
 			return epoch.EraId >= alonzo.EraIdAlonzo, nil
 		}
 	}
@@ -490,9 +486,6 @@ func isNilPointer(v any) bool {
 // transfers. Rewards without an amount carry no credential credit and are
 // skipped.
 func (lv *LedgerView) loadMIRPending() (*mirPendingState, error) {
-	if lv.onMIRCertsLoad != nil {
-		lv.onMIRCertsLoad()
-	}
 	effects, err := lv.ledgerDB().GetMIRCertsInSlotRange(
 		lv.EvaluationContext(), lv.epochStartSlot, math.MaxInt64, lv.txn,
 	)
@@ -630,12 +623,28 @@ var _ eras.ByronProtocolParametersProvider = (*LedgerView)(nil)
 // which is exactly why it has to be a compile error here.
 var _ lcommon.StakeCredentialDepositState = (*LedgerView)(nil)
 
-var _ lcommon.DijkstraBlsProofDomainState = (*LedgerView)(nil)
+var (
+	_ lcommon.DijkstraBlsProofDomainState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraBlsKeyEncodingState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraHeaderHashEncodingState = (*LedgerView)(nil)
+)
 
 // DijkstraBlsProofDomain returns the immutable pool-proof policy shared by
 // block application, mempool validation, and transaction evaluation.
 func (lv *LedgerView) DijkstraBlsProofDomain() lcommon.DijkstraBlsProofDomain {
 	return lv.ls.config.DijkstraBlsProofDomain
+}
+
+// DijkstraBlsKeyEncoding returns the immutable pool-key encoding shared by
+// block application, mempool validation, and transaction evaluation.
+func (lv *LedgerView) DijkstraBlsKeyEncoding() lcommon.DijkstraBlsKeyEncoding {
+	return lv.ls.config.DijkstraBlsKeyEncoding
+}
+
+// DijkstraHeaderHashEncoding returns the immutable header identity used by
+// header validation and predecessor-link checks.
+func (lv *LedgerView) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	return lv.ls.config.DijkstraHeaderHashEncoding
 }
 
 func (lv *LedgerView) NetworkId() uint {
@@ -1105,6 +1114,28 @@ func poolRegistrationCertificate(
 	return &cert, nil
 }
 
+// consensusSnapshot is the consensus view this view's transaction validates
+// against: the one registered for a rollback-only validation transaction, so
+// a fork candidate that crosses an epoch boundary is never checked against
+// the incumbent chain's epoch cache, and the live one otherwise.
+func (lv *LedgerView) consensusSnapshot() *consensusSnapshot {
+	if snapshot := lv.ls.validationConsensus(lv.txn); snapshot != nil {
+		return snapshot
+	}
+	return lv.ls.loadConsensusSnapshot()
+}
+
+// epochForSlot resolves slot against the epoch cache of consensusSnapshot.
+func (lv *LedgerView) epochForSlot(slot uint64) (models.Epoch, error) {
+	snapshot := lv.consensusSnapshot()
+	if snapshot == nil {
+		return models.Epoch{}, errors.New(
+			"epoch cache snapshot not yet published",
+		)
+	}
+	return epochForSlotInCache(snapshot.epochCache, slot)
+}
+
 // EpochForSlot returns the epoch containing the given slot, satisfying
 // gouroboros' optional common.EpochState capability.
 //
@@ -1116,7 +1147,7 @@ func poolRegistrationCertificate(
 // the retirement-epoch bound on pool retirement certificates is
 // skipped for the same reason.
 func (lv *LedgerView) EpochForSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	epoch, err := lv.epochForSlot(slot)
 	if err != nil {
 		return 0, err
 	}
@@ -1213,7 +1244,7 @@ var _ lcommon.StabilityWindowState = (*LedgerView)(nil)
 // NextEpochFirstSlot returns the first slot of the epoch after the one that
 // contains slot, from the epoch cache, which holds Byron epochs too.
 func (lv *LedgerView) NextEpochFirstSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	epoch, err := lv.epochForSlot(slot)
 	if err != nil {
 		return 0, fmt.Errorf("epoch for slot %d: %w", slot, err)
 	}
@@ -2042,7 +2073,7 @@ func (lv *LedgerView) committeeSnapshot() (
 	if lv.committeeStatePinned {
 		return lv.committeeEpoch, lv.committeePParams
 	}
-	state := lv.ls.loadConsensusSnapshot()
+	state := lv.consensusSnapshot()
 	return state.currentEpoch.EpochId, state.currentPParams
 }
 
@@ -2558,7 +2589,7 @@ func (lv *LedgerView) drepRegistrationDeposit(
 // that rule can read, and a future era gains it by implementing the accessor
 // rather than by being added to a list here.
 func (lv *LedgerView) currentDRepDeposit() (uint64, bool) {
-	snapshot := lv.ls.loadConsensusSnapshot()
+	snapshot := lv.consensusSnapshot()
 	if snapshot == nil || snapshot.currentPParams == nil ||
 		snapshot.currentEra.CertDepositFunc == nil {
 		return 0, false
@@ -3324,7 +3355,7 @@ func (lv *LedgerView) GetDRepVotingPower(
 	}
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// governance.LoadDRepVotingState uses for ratification and the
+	// governance uses for ratification and the
 	// Blockfrost adapter's DRep voting-power reads (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		lv.EvaluationContext(),
@@ -3355,60 +3386,4 @@ func (lv *LedgerView) GetCommitteeAuthorizedCount() (int, error) {
 		return 0, lv.storageFault("get committee authorized count: %w", err)
 	}
 	return count, nil
-}
-
-// IsCommitteeThresholdMet checks whether a committee vote threshold is met.
-// Returns true if yesVotes / totalActiveMembers >= threshold.
-//
-// Edge cases per CIP-1694:
-//   - If yesVotes or totalActiveMembers is negative, returns false
-//   - If totalActiveMembers is 0, the threshold is trivially met (no committee
-//     means no committee can block)
-//   - If threshold numerator is 0, any vote count satisfies it
-//   - If threshold denominator is 0, this is treated as an error condition
-//     and returns false
-func IsCommitteeThresholdMet(
-	yesVotes int,
-	totalActiveMembers int,
-	thresholdNumerator uint64,
-	thresholdDenominator uint64,
-) bool {
-	// Guard against negative inputs
-	if yesVotes < 0 || totalActiveMembers < 0 {
-		return false
-	}
-
-	// No active committee members means the threshold is trivially met.
-	// Per CIP-1694, if the committee is in a no-confidence state (empty),
-	// committee votes are not required.
-	if totalActiveMembers == 0 {
-		return true
-	}
-
-	// Zero threshold is always satisfied
-	if thresholdNumerator == 0 {
-		return true
-	}
-
-	// Invalid threshold (zero denominator) - treat as not met
-	if thresholdDenominator == 0 {
-		return false
-	}
-
-	// Use cross-multiplication to avoid floating point:
-	// yesVotes / totalActiveMembers >= numerator / denominator
-	// is equivalent to:
-	// yesVotes * denominator >= numerator * totalActiveMembers
-	//
-	// Use math/big.Int to avoid uint64 overflow on large values.
-	lhs := new(big.Int).Mul(
-		big.NewInt(int64(yesVotes)),
-		new(big.Int).SetUint64(thresholdDenominator),
-	)
-	rhs := new(big.Int).Mul(
-		new(big.Int).SetUint64(thresholdNumerator),
-		big.NewInt(int64(totalActiveMembers)),
-	)
-
-	return lhs.Cmp(rhs) >= 0
 }

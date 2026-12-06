@@ -38,9 +38,26 @@ var (
 	_ indexer.WithdrawalDebiter = (*Backfill)(nil)
 )
 
-// DebitWithdrawals sets whether the withdrawals IndexBlocks replays debit
-// account reward balances.
-func (b *Backfill) DebitWithdrawals(on bool) { b.debitWithdrawals = on }
+// DebitWithdrawals enables debits against indexed reward balances and folds
+// deferred credits first when the writer supplies a folder.
+func (b *Backfill) DebitWithdrawals(fold indexer.WithdrawalCreditFolder) {
+	b.debitWithdrawals = true
+	b.foldWithdrawalCredits = fold
+}
+
+func (b *Backfill) prepareWithdrawalDebit(
+	ctx context.Context,
+	txn *database.Txn,
+	tx lcommon.Transaction,
+) error {
+	if b.foldWithdrawalCredits == nil {
+		return nil
+	}
+	if err := b.foldWithdrawalCredits(ctx, txn, tx); err != nil {
+		return fmt.Errorf("credit withdrawn rewards: %w", err)
+	}
+	return nil
+}
 
 // AbortIndexing drops the running nonce and epoch state, so the next
 // IndexBlocks call rebuilds it from the stored parent.
@@ -48,9 +65,10 @@ func (b *Backfill) AbortIndexing() {
 	b.indexPrimed = false
 }
 
-// Prepare starts decoding blocks and computing their transaction offsets on
-// several goroutines and returns at once. Both depend only on the block
-// bytes, so the writer prepares the next batch while the current one commits.
+// Prepare starts decoding blocks, computing their transaction offsets and
+// preparing their transactions' rows on several goroutines, and returns at
+// once. All of it depends only on the block bytes, so the writer prepares the
+// next batch while the current one commits.
 func (b *Backfill) Prepare(
 	ctx context.Context,
 	blocks []models.Block,
@@ -59,8 +77,7 @@ func (b *Backfill) Prepare(
 }
 
 // IndexBlocks writes the history rows of consecutive canonical blocks inside
-// txn, the per-block work of Run without its checkpointing, so the indexer
-// writer can commit rows and tip together. blocks is the next run of the
+// txn, so the indexer writer can commit rows and tip together. blocks is the next run of the
 // blocks batch was prepared from. The first block of a call must follow the
 // previous call's last block, or follow the writer's tip after a rollback;
 // the running nonce and epoch state are rebuilt from the stored parent in the
@@ -147,16 +164,21 @@ func (b *Backfill) IndexBlocks(
 }
 
 // decodedBlock is a block built ahead of the write transaction: decoded, with
-// its op-cert counter, its transactions, and their offsets when it has any.
-// ready is closed once the fields are set.
+// its op-cert counter, its transactions, their offsets when it has any, and
+// the rows prepared for each body they apply. ready is closed once the
+// fields are set.
 type decodedBlock struct {
-	parsed     gledger.Block
-	opCert     opCertCounter
-	txs        []lcommon.Transaction
-	offsets    *database.BlockIngestionResult
-	err        error
-	offsetsErr error
-	ready      chan struct{}
+	parsed   gledger.Block
+	opCert   opCertCounter
+	txs      []lcommon.Transaction
+	offsets  *database.BlockIngestionResult
+	prepared []*database.PreparedTransaction
+	// preparedBytes is the estimated size of prepared, which counts toward
+	// the decode budget while the writer has not taken the block.
+	preparedBytes int
+	err           error
+	offsetsErr    error
+	ready         chan struct{}
 }
 
 // opCertCounter is a block issuer's certificate counter, as
@@ -184,14 +206,36 @@ func (b *Backfill) build(blk models.Block, out *decodedBlock) {
 	if len(out.txs) == 0 {
 		return
 	}
-	out.offsets, out.offsetsErr = b.computeBlockOffsets(
-		blk.Slot, blk.Hash, blk.Cbor, out.parsed,
-	)
+	out.offsets, out.offsetsErr = database.NewBlockIndexer(
+		blk.Slot, blk.Hash,
+	).ComputeOffsets(blk.Cbor, out.parsed)
+	if out.offsetsErr != nil || b.db == nil {
+		return
+	}
+	// A block whose positions overflow fails in the write, which derives
+	// its rows itself.
+	stored, err := storedTransactions(out.txs)
+	if err != nil {
+		return
+	}
+	for _, st := range stored {
+		for i, level := range st.levels {
+			p := b.db.PrepareTransaction(
+				level, blk.Slot,
+				uint32(st.base+uint64(i)), //nolint:gosec // storedTransactions bounds it
+				out.offsets,
+			)
+			out.prepared = append(out.prepared, p)
+			out.preparedBytes += int(p.EstimatedSizeBytes())
+		}
+	}
 }
 
-// defaultDecodeBytes bounds the block bytes a batch holds decoded ahead of
-// the writer. The writer holds at most two batches, the one it writes and
-// the one it prepares, so twice this bounds the decoded blocks in memory.
+// defaultDecodeBytes bounds the block bytes, and the estimated bytes of the
+// rows prepared from them, a batch holds ahead of the writer. The writer
+// holds at most two batches, the one it writes and the one it prepares, so
+// twice this, plus one block's prepared rows per worker, bounds them in
+// memory.
 const defaultDecodeBytes = 32 << 20
 
 // blockDecoder decodes a batch's blocks ahead of the writer.
@@ -206,7 +250,8 @@ type blockDecoder struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 	// claimed is the number of blocks the workers have taken, in order;
-	// held is the bytes of the claimed blocks the writer has not taken.
+	// held is the bytes of the claimed blocks the writer has not taken,
+	// with the prepared rows of those already built.
 	claimed int
 	held    int
 	budget  int
@@ -214,23 +259,20 @@ type blockDecoder struct {
 	wg      sync.WaitGroup
 }
 
-// decodeBlocks decodes a batch's blocks and computes their transaction
-// offsets on several goroutines, in block order, and returns at once. The
-// writer waits on each block's ready channel as it reaches it, and errors
-// stay with their block, so failures are reported where the serial loop
-// would have met them. The workers hold at most the decode budget of block
-// bytes the writer has not taken, and always the block it waits on. The
-// caller must call Close once the writer is done.
+// decodeBlocks decodes a batch's blocks, computes their transaction offsets
+// and prepares their transactions' rows on several goroutines, in block
+// order, and returns at once. The writer waits on each block's ready channel
+// as it reaches it, and errors stay with their block, so failures are
+// reported where the serial loop would have met them. The workers claim a
+// block while the block bytes and prepared rows the writer has not taken
+// leave room for its bytes within the decode budget, and always claim the
+// block it waits on. The caller must call Close once the writer is done.
 func (b *Backfill) decodeBlocks(
 	ctx context.Context,
 	blocks []models.Block,
 	budget int,
 ) *blockDecoder {
-	workers := b.decodeWorkers
-	if workers <= 0 {
-		workers = max(runtime.GOMAXPROCS(0)/2, 1)
-	}
-	workers = min(workers, 8, len(blocks))
+	workers := min(max(runtime.GOMAXPROCS(0)/2, 1), 8, len(blocks))
 	d := &blockDecoder{
 		blocks: blocks,
 		out:    make([]decodedBlock, len(blocks)),
@@ -249,6 +291,13 @@ func (b *Backfill) decodeBlocks(
 				}
 				if ctx.Err() == nil {
 					b.build(blocks[i], &d.out[i])
+				}
+				// A block is claimed by its own bytes; its prepared rows
+				// hold the budget from when they exist.
+				if n := d.out[i].preparedBytes; n > 0 {
+					d.mu.Lock()
+					d.held += n
+					d.mu.Unlock()
 				}
 				close(d.out[i].ready)
 			}
@@ -299,7 +348,7 @@ func (d *blockDecoder) take(
 	out := d.out[i]
 	d.out[i] = decodedBlock{}
 	d.mu.Lock()
-	d.held -= len(blk.Cbor)
+	d.held -= len(blk.Cbor) + out.preparedBytes
 	d.mu.Unlock()
 	d.cond.Broadcast()
 	return out, nil
@@ -458,9 +507,9 @@ func (b *Backfill) indexBlock(
 	// Rows and tip commit together, so no committed row can lie past the
 	// tip; consumed-input recovery is needed only for the first batch after
 	// the writer adopted rows from an interrupted backfill.
-	return b.processBlockTxsBatched(
-		ctx, decoded.txs, point, epochId, txEraId, pp, decoded.offsets,
-		acc, txn, nil,
+	return b.processPreparedBlockTxs(
+		ctx, decoded.txs, decoded.prepared, point, epochId, txEraId, pp,
+		decoded.offsets, acc, txn,
 		b.indexBatches > 0,
 	)
 }

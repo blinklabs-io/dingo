@@ -458,7 +458,7 @@ func (ls *LedgerState) validateByronPBFTCurrentSlot(block ledger.Block) error {
 	// so would let a future header advance ledger state before its slot starts.
 	// Compare onset directly, including slot zero before system start, without
 	// requiring a forecast of the current wall-clock slot during catch-up.
-	if now := ls.slotClock.nowFunc(); slotTime.After(now) {
+	if now := time.Now(); slotTime.After(now) {
 		return fmt.Errorf(
 			"byron PBFT block slot %d is after current slot: slot onset is %s in the future",
 			block.SlotNumber(),

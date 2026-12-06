@@ -1797,15 +1797,17 @@ func (p *PluginsConfig) UnmarshalYAML(node *yaml.Node) error {
 // builtinPluginSelectionPaths are the plugins.* paths that have a struct
 // field, keyed by capability name.
 var builtinPluginSelectionPaths = map[string]struct{}{
-	"storage.blob":     {},
-	"storage.metadata": {},
-	"consensus":        {},
-	"mempool":          {},
-	"api.blockfrost":   {},
-	"api.kupo":         {},
-	"api.mesh":         {},
-	"api.utxorpc":      {},
-	"api.mcp":          {},
+	"storage.blob":      {},
+	"storage.immutable": {},
+	"storage.metadata":  {},
+	"storage.backup":    {},
+	"consensus":         {},
+	"mempool":           {},
+	"api.blockfrost":    {},
+	"api.kupo":          {},
+	"api.mesh":          {},
+	"api.utxorpc":       {},
+	"api.mcp":           {},
 }
 
 func resolvePluginsAlias(node *yaml.Node) *yaml.Node {
@@ -2056,8 +2058,11 @@ func validatePluginSelectionName(name string) error {
 }
 
 type StoragePluginsConfig struct {
-	Blob     hostplugin.Selection `yaml:"blob"`
-	Metadata hostplugin.Selection `yaml:"metadata"`
+	// Immutable configures the provider selected by the blob provider.
+	Immutable hostplugin.Selection `yaml:"immutable"`
+	Backup    hostplugin.Selection `yaml:"backup"`
+	Blob      hostplugin.Selection `yaml:"blob"`
+	Metadata  hostplugin.Selection `yaml:"metadata"`
 }
 
 type APIPluginsConfig struct {
@@ -2390,6 +2395,13 @@ type MithrilAggregatorConfig struct {
 	// GenesisSigningKeyFile holds the Ed25519 genesis signing key, in the
 	// Mithril JSON-hex key format, that signs the genesis certificate.
 	GenesisSigningKeyFile string `yaml:"genesisSigningKeyFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_GENESIS_SIGNING_KEY_FILE"`
+	// StakeDistributionFile holds the epoch's trusted stake distribution, a
+	// JSON object mapping each signer's pool ID to an object holding its
+	// stake in lovelace ("stake") and the hex of its 96-byte BLS
+	// verification key ("verification_key"). Signer stake comes from this
+	// file, not from registration requests, and a signer can register only
+	// the key the file pins to its pool.
+	StakeDistributionFile string `yaml:"stakeDistributionFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_STAKE_DISTRIBUTION_FILE"`
 	// OperatorTokenFile is a legacy configuration input with no effect.
 	// Dingo APIs do not authenticate or authorize callers.
 	OperatorTokenFile string `yaml:"operatorTokenFile"     envconfig:"DINGO_MITHRIL_AGGREGATOR_OPERATOR_TOKEN_FILE"`
@@ -2416,13 +2428,11 @@ type DatabaseLifecycleConfig struct {
 	// or automatic) to an object-storage location in addition to
 	// SnapshotDir, as a URI: s3://<bucket>/<prefix> or
 	// gcs://<bucket>/<prefix> (matching the scheme
-	// database/plugin/blob/gcs already uses, not gs://). Requires dingo to
-	// be built with the dingo_extra_plugins tag and SnapshotTrustKeyFile to
-	// be configured. Empty disables cloud upload. Credentials are resolved
-	// from the ambient AWS/GCS SDK
-	// credential chain (env vars, IAM role, ADC, etc.) — there is no
-	// separate credential config here, matching how the existing s3/gcs
-	// blob store plugins work.
+	// database/plugin/blob/gcs already uses, not gs://), or a scheme
+	// served by Plugins.Storage.Backup. The compiled-in destinations
+	// require dingo_extra_plugins and use the ambient AWS/GCS SDK credential
+	// chain. All remote destinations require SnapshotTrustKeyFile. Empty
+	// disables cloud upload.
 	//
 	// Each snapshot is uploaded under its own sub-path — <this URI>/
 	// <snapshotID> — not flat directly under this URI, so more than one
@@ -2747,8 +2757,12 @@ func cloneConfig(cfg *Config) *Config {
 		clone.ForgeEBMaxBytes = &maxBytes
 	}
 	clone.API.TLS = cloneTLSPolicy(cfg.API.TLS)
+	clone.Plugins.Storage.Backup = clonePluginSelection(cfg.Plugins.Storage.Backup)
 	clone.Plugins.Storage.Blob = clonePluginSelection(
 		cfg.Plugins.Storage.Blob,
+	)
+	clone.Plugins.Storage.Immutable = clonePluginSelection(
+		cfg.Plugins.Storage.Immutable,
 	)
 	clone.Plugins.Storage.Metadata = clonePluginSelection(
 		cfg.Plugins.Storage.Metadata,
@@ -2968,7 +2982,9 @@ func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
 		selection  *hostplugin.Selection
 	}{
 		{hostplugin.CapabilityStorageBlob, &cfg.Plugins.Storage.Blob},
+		{hostplugin.CapabilityStorageImmutable, &cfg.Plugins.Storage.Immutable},
 		{hostplugin.CapabilityStorageMetadata, &cfg.Plugins.Storage.Metadata},
+		{hostplugin.CapabilityStorageBackup, &cfg.Plugins.Storage.Backup},
 		{hostplugin.CapabilityConsensus, &cfg.Plugins.Consensus},
 		{hostplugin.CapabilityMempool, &cfg.Plugins.Mempool},
 		{hostplugin.CapabilityAPIBlockfrost, &cfg.Plugins.API.Blockfrost},

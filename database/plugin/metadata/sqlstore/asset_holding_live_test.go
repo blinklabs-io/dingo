@@ -156,7 +156,7 @@ func TestLiveAssetReadsSeekLiveHoldings(t *testing.T) {
 			}
 			holders := assetHolderGroups()
 			quantities, quantitiesArgs := assetQuantitiesQuery(
-				"dingo_uint64_sum(h.amount)",
+				store.assetQuantitySum(),
 				[]models.MintedAsset{
 					{PolicyId: churnedAssetPolicy, Name: churnedAssetName},
 					{PolicyId: churnedAssetPolicy, Name: []byte("two")},
@@ -165,16 +165,14 @@ func TestLiveAssetReadsSeekLiveHoldings(t *testing.T) {
 			args := []any{churnedAssetPolicy, churnedAssetName}
 			reads = append(reads,
 				read{"asset quantity", assetQuantityQuery(
-					"dingo_uint64_sum(h.amount)"), args},
+					store.assetQuantitySum()), args},
 				read{"asset quantities", quantities, quantitiesArgs},
 				read{"asset holder address check",
 					assetHolderAddressCheckQuery(), args},
 				read{"asset holders count", `SELECT COUNT(*) FROM (SELECT 1` +
 					holders + `) AS holders`, args},
 				read{"asset holders page",
-					`SELECT ua.address, dingo_uint64_sum(a.amount) AS quantity` +
-						holders + ` ORDER BY quantity DESC, ua.address DESC` +
-						` LIMIT ? OFFSET ?`,
+					store.assetHolderPageQuery(true),
 					[]any{churnedAssetPolicy, churnedAssetName, 10, 0}},
 				read{"live utxos by asset", liveUtxosByAssetQuery(), args},
 				read{"live utxos by asset policy",
@@ -296,7 +294,7 @@ func TestLiveAssetReadsAnswerLiveHolders(t *testing.T) {
 			policy, churnedAssetName, nil,
 		)
 		require.NoError(t, err)
-		require.EqualValues(t, 5*len(live), quantity)
+		require.Equal(t, fmt.Sprint(5*len(live)), quantity.String())
 		quantities, err := store.GetAssetQuantitiesByPolicyAndName(
 			[]models.MintedAsset{
 				{PolicyId: churnedAssetPolicy, Name: churnedAssetName},
@@ -305,8 +303,8 @@ func TestLiveAssetReadsAnswerLiveHolders(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.Equal(t,
-			[]uint64{uint64(5 * len(live)), uint64(7 * len(liveTwo))},
-			quantities)
+			[]string{fmt.Sprint(5 * len(live)), fmt.Sprint(7 * len(liveTwo))},
+			quantityStrings(quantities))
 
 		utxos, err := store.GetUtxosByAssets(
 			churnedAssetPolicy, churnedAssetName, nil,
@@ -318,9 +316,13 @@ func TestLiveAssetReadsAnswerLiveHolders(t *testing.T) {
 		}
 		require.Equal(t, live, ids)
 
-		wantHolders := map[string]uint64{}
+		wantTotals := map[string]int{}
 		for _, id := range live {
-			wantHolders[fmt.Sprintf("addr%d", id%3)] += 5
+			wantTotals[fmt.Sprintf("addr%d", id%3)] += 5
+		}
+		wantHolders := map[string]string{}
+		for address, total := range wantTotals {
+			wantHolders[address] = fmt.Sprint(total)
 		}
 		holders, total, err := store.GetAssetHolders(models.AssetHolderQuery{
 			PolicyID: churnedAssetPolicy, AssetName: churnedAssetName,
@@ -328,9 +330,9 @@ func TestLiveAssetReadsAnswerLiveHolders(t *testing.T) {
 		}, nil)
 		require.NoError(t, err)
 		require.Equal(t, len(wantHolders), total)
-		gotHolders := map[string]uint64{}
+		gotHolders := map[string]string{}
 		for _, holder := range holders {
-			gotHolders[string(holder.Address)] = holder.Quantity
+			gotHolders[string(holder.Address)] = holder.Quantity.String()
 		}
 		require.Equal(t, wantHolders, gotHolders)
 	}

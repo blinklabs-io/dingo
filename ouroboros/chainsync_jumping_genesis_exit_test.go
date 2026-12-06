@@ -17,6 +17,7 @@ package ouroboros
 import (
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chainselection"
@@ -186,30 +187,41 @@ func TestChainsyncJumpingGenesisExitsWithOneIngressSlot(t *testing.T) {
 // again.
 func TestChainsyncJumpingRefreshLeavesDisengagedUnidentifiedPeer(t *testing.T) {
 	t.Parallel()
-	h := newCsjHarness(t, true)
-	h.o.demotionTimeout = 200 * time.Millisecond
-	dynamo, _ := h.startDynamoAndJumpers()
-	other := h.addPeer("unidentified", 100)
-	h.unidentified.Store(other.connId, struct{}{})
-	h.promote(other)
-	other.requireJump(t, "unidentified jumper")
-	h.requireAgreement(other.connId, dynamo.connId, csjPoint(10))
-	// From now on the peer answers every jump with IntersectNotFound.
-	other.tipBlock.Store(0)
-	h.fragment.Store(20)
-	h.deliver(dynamo.connId, 20)
-	other.requireJump(t, "refused jump")
-	testutil.RequireReceive(t, h.rejections, 5*time.Second, "rejection")
-	other.requireStreams(t, "objector")
+	synctest.Test(t, func(t *testing.T) {
+		h := newCsjHarness(t, true)
+		dynamo, _ := h.startDynamoAndJumpers()
+		other := h.addPeer("unidentified", 100)
+		h.unidentified.Store(other.connId, struct{}{})
+		h.promote(other)
+		other.requireJump(t, "unidentified jumper")
+		h.requireAgreement(other.connId, dynamo.connId, csjPoint(10))
+		h.awaitJumps()
+		// From now on the peer answers every jump with IntersectNotFound.
+		other.tipBlock.Store(0)
+		h.fragment.Store(20)
+		h.deliver(dynamo.connId, 20)
+		other.requireJump(t, "refused jump")
+		testutil.RequireReceive(t, h.rejections, 5*time.Second, "rejection")
+		other.requireStreams(t, "objector")
 
-	other.awaitReply(t)
-	require.Eventually(t, func() bool {
-		h.o.csj.mu.Lock()
-		defer h.o.csj.mu.Unlock()
-		_, ok := h.o.csj.disengaged[other.connId]
-		return ok
-	}, 5*time.Second, time.Millisecond, "objector disengaged at its tip")
-	h.o.csjRefresh()
-	testutil.RequireNoReceive(t, h.stopped, 500*time.Millisecond,
-		"a disengaged peer was restarted as a jumper")
+		other.awaitReply(t)
+		require.Eventually(t, func() bool {
+			h.o.csj.mu.Lock()
+			defer h.o.csj.mu.Unlock()
+			_, ok := h.o.csj.disengaged[other.connId]
+			return ok
+		}, 5*time.Second, time.Millisecond, "objector disengaged at its tip")
+		h.o.csjRefresh()
+		synctest.Wait()
+		locks := &h.o.outboundChainsyncLocks
+		locks.mu.Lock()
+		restarting := locks.locks[other.connId] != nil
+		locks.mu.Unlock()
+		require.False(t, restarting, "a disengaged peer must not begin a restart")
+		require.NotNil(t, h.cm.GetConnectionById(other.connId),
+			"a disengaged peer must stay connected")
+		require.True(t, h.o.chainsyncState.HasClientConnId(other.connId))
+		require.False(t, h.o.csjIsJumper(other.connId),
+			"a disengaged peer must not be restarted as a jumper")
+	})
 }

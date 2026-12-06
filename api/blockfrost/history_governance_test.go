@@ -37,6 +37,7 @@ func testGovActionID(t *testing.T, tx byte, index uint32) string {
 func TestHandleGovernanceProposalIdentifierForms(t *testing.T) {
 	t.Parallel()
 	id := testGovActionID(t, 0xab, 3)
+	proposalBytes := "\\x7b7d"
 	wantKey := hexOf(fill32(0xab)) + "#3"
 	txForm := "/api/v0/governance/proposals/" + hexOf(fill32(0xab)) + "/3"
 	idForm := "/api/v0/governance/proposals/" + id
@@ -70,7 +71,7 @@ func TestHandleGovernanceProposalIdentifierForms(t *testing.T) {
 		}, func(n *mockNode) string { return n.proposalVotes.key }, "/votes",
 			`[{"tx_hash":"bb","cert_index":1,"voter_role":"drep","voter":"drep1x","vote":"yes","counted":true}]`},
 		{"metadata", func(n *mockNode) {
-			n.proposalMetadata.value = GovernanceProposalMetadataInfo{ID: id, TxHash: "aa", CertIndex: 3, URL: "u", Hash: "h", Bytes: "\\x7b7d"}
+			n.proposalMetadata.value = GovernanceProposalMetadataInfo{ID: id, TxHash: "aa", CertIndex: 3, URL: "u", Hash: "h", Bytes: &proposalBytes}
 		}, func(n *mockNode) string { return n.proposalMetadata.key }, "/metadata",
 			`{"id":"` + id + `","tx_hash":"aa","cert_index":3,"url":"u","hash":"h","json_metadata":null,"bytes":"\\x7b7d"}`},
 	} {
@@ -88,6 +89,44 @@ func TestHandleGovernanceProposalIdentifierForms(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestHandleGovernanceProposalMetadataFetchError requires a proposal whose
+// anchor could not be fetched to be served as Blockfrost serves it: 200 with
+// null content and the error object on the governance action identifier
+// route, and 404 on the transaction hash route.
+func TestHandleGovernanceProposalMetadataFetchError(t *testing.T) {
+	t.Parallel()
+	const (
+		id     = "gov_action1qlzkadfp0u434qgt23dsnjuuqep90xkmh48tf86z2xx0mz4g8z8qqsewdh4"
+		txHash = "07c56eb5217f2b1a810b545b09cb9c0642579adbbd4eb49f42518cfd8aa8388e"
+		url    = "http://bit.ly/3QFMhii?index=0"
+		hash   = "1111111111111111111111111111111111111111111111111111111111111112"
+		msg    = "Error Offchain Voting Anchor: HTTP Response error from " + url +
+			` resulted in HTTP status code : 404 \"Not Found\"`
+	)
+	node := &mockNode{}
+	node.proposalMetadata.value = GovernanceProposalMetadataInfo{
+		ID:     id,
+		TxHash: txHash,
+		URL:    url,
+		Hash:   hash,
+		Error: &OffchainFetchErrorInfo{
+			Code:    "HTTP_RESPONSE_ERROR",
+			Message: "Error Offchain Voting Anchor: HTTP Response error from " + url + ` resulted in HTTP status code : 404 "Not Found"`,
+		},
+	}
+	recorder := get(t, node, "/api/v0/governance/proposals/"+id+"/metadata")
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.JSONEq(t, `{"id":"`+id+`","tx_hash":"`+txHash+`","cert_index":0,`+
+		`"url":"`+url+`","hash":"`+hash+`","json_metadata":null,"bytes":null,`+
+		`"error":{"code":"HTTP_RESPONSE_ERROR","message":"`+msg+`"}}`,
+		recorder.Body.String())
+
+	// The transaction hash route's proposal_metadata schema requires the
+	// bytes, so Blockfrost answers a failed fetch there with 404.
+	recorder = get(t, node, "/api/v0/governance/proposals/"+txHash+"/0/metadata")
+	assert.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
 }
 
 func TestHandleGovernanceProposalParametersAreNullWhenUnset(t *testing.T) {
@@ -109,7 +148,7 @@ func TestHandleGovernanceProposalErrors(t *testing.T) {
 	t.Parallel()
 	txHash := hexOf(fill32(1))
 	const (
-		badRef   = "Invalid transaction hash or certificate index."
+		notFound = "The requested component has not been found."
 		badIndex = "params/cert_index must be integer"
 		badID    = "Invalid or malformed gov action id."
 	)
@@ -119,18 +158,20 @@ func TestHandleGovernanceProposalErrors(t *testing.T) {
 		status  int
 		message string
 	}{
-		{"bad hash", "/api/v0/governance/proposals/zz/0", http.StatusBadRequest, badRef},
-		{"short hash", "/api/v0/governance/proposals/abcd/0", http.StatusBadRequest, badRef},
+		// Blockfrost validates only that cert_index is an integer; any
+		// other hash or index names no proposal.
+		{"bad hash", "/api/v0/governance/proposals/zz/0", http.StatusNotFound, notFound},
+		{"short hash", "/api/v0/governance/proposals/abcd/0", http.StatusNotFound, notFound},
 		{"bad index", "/api/v0/governance/proposals/" + txHash + "/x", http.StatusBadRequest, badIndex},
 		{"bad index part", "/api/v0/governance/proposals/" + txHash + "/x/parameters", http.StatusBadRequest, badIndex},
 		// The index is checked before the hash, as Blockfrost's schema does.
 		{"bad hash and index", "/api/v0/governance/proposals/zz/x", http.StatusBadRequest, badIndex},
-		{"negative index", "/api/v0/governance/proposals/" + txHash + "/-1", http.StatusBadRequest, badRef},
+		{"negative index", "/api/v0/governance/proposals/" + txHash + "/-1", http.StatusNotFound, notFound},
 		{"bad id", "/api/v0/governance/proposals/not-an-id", http.StatusBadRequest, badID},
 		{"bad id part", "/api/v0/governance/proposals/not-an-id/votes", http.StatusBadRequest, badID},
-		{"bad tx part", "/api/v0/governance/proposals/zz/0/votes", http.StatusBadRequest, badRef},
-		{"unknown part", "/api/v0/governance/proposals/" + txHash + "/0/other", http.StatusNotFound, ""},
-		{"extra segments", "/api/v0/governance/proposals/" + txHash + "/0/votes/x", http.StatusNotFound, ""},
+		{"bad tx part", "/api/v0/governance/proposals/zz/0/parameters", http.StatusNotFound, notFound},
+		{"unknown part", "/api/v0/governance/proposals/" + txHash + "/0/other", http.StatusBadRequest, ""},
+		{"extra segments", "/api/v0/governance/proposals/" + txHash + "/0/votes/x", http.StatusBadRequest, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

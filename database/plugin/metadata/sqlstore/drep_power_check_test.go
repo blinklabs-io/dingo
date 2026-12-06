@@ -17,9 +17,23 @@ package sqlstore
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 )
+
+// rebuildSelect uses the same SELECT that a complete rebuild would insert.
+func rebuildSelect(statements []string) (string, error) {
+	if len(statements) != 2 {
+		return "", fmt.Errorf("expected delete and insert rebuild statements")
+	}
+	insert, query, ok := strings.Cut(statements[1], "\n")
+	if !ok || !strings.HasPrefix(insert, "INSERT INTO ") ||
+		!strings.HasPrefix(query, "SELECT ") {
+		return "", fmt.Errorf("expected an INSERT INTO ... SELECT rebuild statement")
+	}
+	return query, nil
+}
 
 // drepPendingDrift returns, per (epoch, DRep) row, the difference between
 // drep_pending_credit and the sum it must equal.
@@ -57,7 +71,11 @@ func (s *Store) drepPendingDrift(
 		}
 		return out, rows.Err()
 	}
-	want, err := read(s.dialect.Rebind(migrations.DRepPendingCreditSumSQL(s.dialect.Name())))
+	sum, err := rebuildSelect(migrations.DRepPendingCreditRebuildSQL(s.dialect.Name(), 0))
+	if err != nil {
+		return nil, err
+	}
+	want, err := read(s.dialect.Rebind(sum))
 	if err != nil {
 		if missingTable(err) {
 			return nil, nil
@@ -122,7 +140,11 @@ func (s *Store) drepPowerDrift(
 		}
 		return out, rows.Err()
 	}
-	want, err := read(s.dialect.Rebind(migrations.DRepVotingPowerSumSQL(s.dialect.Name())))
+	sum, err := rebuildSelect(migrations.DRepVotingPowerRebuildSQL(s.dialect.Name()))
+	if err != nil {
+		return nil, err
+	}
+	want, err := read(s.dialect.Rebind(sum))
 	if err != nil {
 		if missingTable(err) {
 			return nil, nil

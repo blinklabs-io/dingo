@@ -115,7 +115,7 @@ func checkAsOfSnapshotRecency(
 // PoolStakeDistribution actually reads: VerifyPointQueryable previously
 // called PoolStakeDistribution(nil, at, txn) -- the unfiltered form --
 // purely to see whether it returned an error, discarding the result. That
-// reads the whole mark-snapshot via markStakeByPool and runs
+// reads the whole mark-snapshot and runs
 // totalCirculatingSupply's as-of-slot reconstruction, real work on every
 // pinned Acquire that a client issuing GetPoolDistr2 afterward then pays
 // for a second time, and one that never asks for stake distribution at all
@@ -238,11 +238,14 @@ type PoolStakeDistribution struct {
 // checking a leadership schedule against the node would otherwise be told they
 // lead slots the node will not let them mint.
 //
+// Only pools with at least one delegator are reported; see
+// delegatedStakeByPool.
+//
 // poolFilter restricts which pools are reported. A nil filter reports every
-// pool in the snapshot. A non-nil filter reports only the pools it names, which
-// for an empty non-nil filter is no pools at all -- the distinction matters
-// because GetPoolDistr2's wire form can carry an explicit empty set, which
-// means "no pools" rather than "every pool" (see
+// delegated pool in the snapshot. A non-nil filter reports only the pools it
+// names, which for an empty non-nil filter is no pools at all -- the
+// distinction matters because GetPoolDistr2's wire form can carry an explicit
+// empty set, which means "no pools" rather than "every pool" (see
 // olocalstatequery.ShelleyPoolDistr2Query.PoolFilter). Filtering never
 // renormalises: TotalActiveStake stays the whole snapshot's total and each
 // fraction stays a share of it.
@@ -280,8 +283,9 @@ func (ls *LedgerState) PoolStakeDistribution(
 	return ls.poolStakeDistribution(ctx, poolFilter, at, txn, 0)
 }
 
-// PoolStakeDistributionBounded reads a distribution only when it contains at
-// most maxPools entries. A zero or negative maxPools means unbounded.
+// PoolStakeDistributionBounded reads a distribution only when its snapshot
+// holds at most maxPools rows, which bounds the pools reported. A zero or
+// negative maxPools means unbounded.
 func (ls *LedgerState) PoolStakeDistributionBounded(
 	ctx context.Context,
 	poolFilter []lcommon.PoolKeyHash,
@@ -358,42 +362,49 @@ func (ls *LedgerState) poolStakeDistribution(
 	// for the same reason -- the unfiltered path, which is the one
 	// cardano-cli's leadership schedule takes, still gets the single bulk read
 	// rather than one query per pool.
-	var stakeByPool map[string]uint64
+	var snapshots []*models.PoolStakeSnapshot
 	if poolFilter == nil {
 		if maxPools > 0 && maxPools < math.MaxInt {
-			stakeByPool, err = ls.markStakeByPoolBounded(
+			snapshots, err = ls.ledgerDB().GetPoolStakeSnapshotsByEpochBounded(
 				snapshotEpoch,
+				snapshotTypeMark,
 				maxPools+1,
 				txn,
 			)
 		} else {
-			stakeByPool, err = ls.markStakeByPool(
+			snapshots, err = ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
 				snapshotEpoch,
-				true,
+				snapshotTypeMark,
 				txn,
 			)
 		}
 	} else {
-		poolIds := make([]ledger.PoolId, 0, len(poolFilter))
+		hashes := make([][]byte, 0, len(poolFilter))
 		for _, pkh := range poolFilter {
-			poolIds = append(poolIds, ledger.PoolId(pkh))
+			hashes = append(hashes, pkh.Bytes())
 		}
-		stakeByPool, err = ls.markStakeForPools(
+		snapshots, err = ls.ledgerDB().GetPoolStakeSnapshotsForPools(
 			snapshotEpoch,
-			poolIds,
+			snapshotTypeMark,
+			hashes,
 			txn,
 		)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if maxPools > 0 && len(stakeByPool) > maxPools {
+	// The bound counts snapshot rows, including the undelegated ones dropped
+	// below: the bounded read cannot tell whether rows past its limit are
+	// delegated, so a snapshot over the bound is refused even when fewer
+	// pools would be reported.
+	if maxPools > 0 && len(snapshots) > maxPools {
 		return nil, fmt.Errorf(
 			"%w: pool count exceeds %d",
 			ErrPoolStakeDistributionLimitExceeded,
 			maxPools,
 		)
 	}
+	stakeByPool := delegatedStakeByPool(snapshots)
 
 	// Via the shared helper rather than the store directly: it clamps a zero
 	// total up to one, which matters because the node-to-client reply types
@@ -525,6 +536,26 @@ func (ls *LedgerState) poolStakeDistribution(
 		})
 	}
 	return dist, nil
+}
+
+// delegatedStakeByPool indexes the stake of each snapshot pool that has at
+// least one delegator. The snapshot also holds a row for every registered pool
+// nobody delegates to, but the reference node builds the pool distribution
+// from aggregated delegations intersected with pool parameters, so such a pool
+// is absent there rather than present at zero. A pool whose delegators hold no
+// lovelace is delegated to and stays in at zero. Undelegated rows carry no
+// stake, so dropping them leaves TotalActiveStake unchanged.
+func delegatedStakeByPool(
+	snapshots []*models.PoolStakeSnapshot,
+) map[string]uint64 {
+	byPool := make(map[string]uint64, len(snapshots))
+	for _, snapshot := range snapshots {
+		if snapshot == nil || snapshot.DelegatorCount == 0 {
+			continue
+		}
+		byPool[string(snapshot.PoolKeyHash)] = uint64(snapshot.TotalStake)
+	}
+	return byPool
 }
 
 func poolKeyHashesFromStakeByPool(

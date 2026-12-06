@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -271,6 +272,15 @@ func newNoNonceValidatePipelineLedger(
 	opts ...pipeline.PipelineOption,
 ) (*LedgerState, *capturedErrorLog, func()) {
 	t.Helper()
+	return newNoNonceValidatePipelineLedgerWithAdapter(t, nil, opts...)
+}
+
+func newNoNonceValidatePipelineLedgerWithAdapter(
+	t *testing.T,
+	wrap func(blockDecodePipeline) blockDecodePipeline,
+	opts ...pipeline.PipelineOption,
+) (*LedgerState, *capturedErrorLog, func()) {
+	t.Helper()
 	errLog := &capturedErrorLog{}
 	ls := &LedgerState{
 		epochCache: []models.Epoch{
@@ -298,10 +308,18 @@ func newNoNonceValidatePipelineLedger(
 			pipeline.WithSlotsPerKesPeriod(129600),
 		}, opts...)...,
 	)
+	if wrap != nil {
+		ls.blockPipeline = wrap(ls.blockPipeline)
+	}
+	return ls, errLog, startBlockPipelineDrainTest(t, ls)
+}
+
+func startBlockPipelineDrainTest(t *testing.T, ls *LedgerState) func() {
+	t.Helper()
 	require.NoError(t, ls.blockPipeline.Start(t.Context()))
 	ls.blockPipelineErrorsDone = make(chan struct{})
 	go ls.drainBlockPipelineErrors()
-	return ls, errLog, stopAndDrainBlockPipeline(t, ls)
+	return stopAndDrainBlockPipeline(t, ls)
 }
 
 type decodeBatchResult struct {
@@ -354,167 +372,190 @@ func TestDecodeReadChainBatchBatchLargerThanMaxPendingBlocks(
 	require.Len(t, res.decoded, numBlocks)
 }
 
-// TestDecodeReadChainBatchSubmitErrorDrainsSubmittedResults fails Submit
-// after a prefix of the batch went in. The prefix's results must be read off
-// the shared results channel before the error is returned; otherwise the next
-// call would take them for its own submissions.
-func TestDecodeReadChainBatchSubmitErrorDrainsSubmittedResults(
-	t *testing.T,
-) {
+type decodePipelineTestAdapter struct {
+	blockDecodePipeline
+	submit  func(context.Context, uint, []byte, ocommon.Tip) error
+	results <-chan *pipeline.BlockItem
+}
+
+func (p decodePipelineTestAdapter) Submit(
+	ctx context.Context, blockType uint, raw []byte, tip ocommon.Tip,
+) error {
+	return p.submit(ctx, blockType, raw, tip)
+}
+
+func (p decodePipelineTestAdapter) Results() <-chan *pipeline.BlockItem {
+	if p.results != nil {
+		return p.results
+	}
+	return p.blockDecodePipeline.Results()
+}
+
+// TestDecodeReadChainBatchSubmitErrorDrainsSubmittedResults hits the real
+// CBOR budget after a valid prefix and holds the prefix's results until
+// the submitter has exited. The failure must wait for every prefix result.
+func TestDecodeReadChainBatchSubmitErrorDrainsSubmittedResults(t *testing.T) {
 	t.Parallel()
-
-	const submitOK = 5
-	errSubmit := errors.New("injected submit failure")
-
-	ls, _, stopAndDrain := newNoNonceValidatePipelineLedger(t)
-	defer stopAndDrain()
-
-	calls := 0
-	ls.blockPipelineSubmit = func(
-		ctx context.Context,
-		blockType uint,
-		rawCbor []byte,
-		tip ocommon.Tip,
-	) error {
-		calls++
-		if calls > submitOK {
-			return errSubmit
+	synctest.Test(t, func(t *testing.T) {
+		const submitOK = 5
+		batch := buildNoNonceValidateBatch(t, submitOK+3)
+		probe := batch[submitOK]
+		var rawBytes int
+		for _, block := range batch[:submitOK] {
+			rawBytes += len(block.Cbor)
 		}
-		return ls.blockPipeline.Submit(ctx, blockType, rawCbor, tip)
-	}
+		batch[submitOK].Cbor = make([]byte, rawBytes+1)
 
-	res := testutil.RequireReceive(
-		t,
-		goDecodeBatch(t, ls, buildNoNonceValidateBatch(t, submitOK+3)),
-		testutil.AsyncWait,
-		"decodeReadChainBatch did not return after a Submit error",
-	)
-	require.ErrorIs(t, res.err, errSubmit)
-	require.Nil(t, res.decoded)
+		rejected := make(chan error, 1)
+		results := make(chan *pipeline.BlockItem, submitOK)
+		var upstream blockDecodePipeline
+		ls, _, stopAndDrain := newNoNonceValidatePipelineLedgerWithAdapter(
+			t, func(base blockDecodePipeline) blockDecodePipeline {
+				upstream = base
+				return decodePipelineTestAdapter{
+					blockDecodePipeline: base,
+					results:             results,
+					submit: func(ctx context.Context, blockType uint, raw []byte, tip ocommon.Tip) error {
+						err := base.Submit(ctx, blockType, raw, tip)
+						if err != nil {
+							rejected <- err
+						}
+						return err
+					},
+				}
+			}, pipeline.WithMaxRawCborBytes(uint64(2*rawBytes)), //nolint:gosec // small test batch
+		)
+		defer stopAndDrain()
+		defer close(results)
 
-	// A fresh submission must come back as the first result: anything left
-	// over from the failed batch would be read here instead.
-	probe := buildNoNonceValidateBatch(t, submitOK+1)[submitOK]
-	require.NoError(t, ls.blockPipeline.Submit(
-		t.Context(),
-		probe.Type,
-		probe.Cbor,
-		ocommon.Tip{
-			Point:       ocommon.NewPoint(probe.Slot, probe.Hash),
-			BlockNumber: probe.Number,
-		},
-	))
-	item := testutil.RequireReceive(
-		t,
-		ls.blockPipeline.Results(),
-		testutil.AsyncWait,
-		"probe block result",
-	)
-	require.NoError(t, item.DecodeError())
-	require.Equal(t, probe.Slot, item.Block().SlotNumber())
+		done := goDecodeBatch(t, ls, batch)
+		require.ErrorIs(t, testutil.RequireReceive(
+			t, rejected, testutil.AsyncWait, "pipeline rejects the oversized block",
+		), pipeline.ErrRawCborBudgetExceeded)
+		synctest.Wait()
+		select {
+		case got := <-done:
+			t.Fatalf("batch returned before its submitted prefix drained: %v", got.err)
+		default:
+		}
+		for range submitOK {
+			item := testutil.RequireReceive(
+				t, upstream.Results(), testutil.AsyncWait, "valid prefix result",
+			)
+			defer item.Release()
+			require.NoError(t, item.DecodeError())
+			results <- item
+		}
+		res := testutil.RequireReceive(
+			t, done, testutil.AsyncWait, "submit error after prefix drain",
+		)
+		require.ErrorIs(t, res.err, pipeline.ErrRawCborBudgetExceeded)
+		require.Nil(t, res.decoded)
+		require.Empty(t, results, "all prefix results must be consumed")
+		require.Zero(t, promtestutil.ToFloat64(ls.metrics.blockPipelineExpectedEta0Errors),
+			"an aborted prefix must not run independent header validation")
+
+		require.NoError(t, upstream.Submit(
+			t.Context(), probe.Type, probe.Cbor,
+			ocommon.Tip{
+				Point:       ocommon.NewPoint(probe.Slot, probe.Hash),
+				BlockNumber: probe.Number,
+			},
+		))
+		item := testutil.RequireReceive(t, upstream.Results(), testutil.AsyncWait, "probe block result")
+		defer item.Release()
+		require.NoError(t, item.DecodeError())
+		require.Equal(t, probe.Slot, item.Block().SlotNumber())
+	})
 }
 
-// TestDecodeReadChainBatchSubmitErrorDrainTimesOut fails Submit after a
-// prefix whose results never arrive, as when a fatal apply-stage error
-// cancels the pipeline without closing Results(). The drain of that prefix
-// must give up after CloseBlockPipelineDrainTimeout instead of blocking.
-//
-// Not t.Parallel: shrinks the package-level CloseBlockPipelineDrainTimeout.
+// TestDecodeReadChainBatchSubmitErrorDrainTimesOut uses a fatal decoder error
+// to stop submission while leaving Results open. No prefix result can arrive.
 func TestDecodeReadChainBatchSubmitErrorDrainTimesOut(t *testing.T) {
-	orig := CloseBlockPipelineDrainTimeout
-	CloseBlockPipelineDrainTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { CloseBlockPipelineDrainTimeout = orig })
-
-	errSubmit := errors.New("injected submit failure")
-	ls, _, stopAndDrain := newNoNonceValidatePipelineLedger(t)
-	defer stopAndDrain()
-
-	calls := 0
-	ls.blockPipelineSubmit = func(
-		context.Context,
-		uint,
-		[]byte,
-		ocommon.Tip,
-	) error {
-		calls++
-		if calls > 1 {
-			return errSubmit
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		decodeErr := errors.New("resolve block type for rejected prefix")
+		ls := &LedgerState{
+			config: LedgerStateConfig{Logger: (&capturedErrorLog{}).logger()},
+			blockPipeline: pipeline.NewBlockPipeline(
+				pipeline.WithHeaderOnly(),
+				pipeline.WithDecodeWorkers(1),
+				pipeline.WithValidateWorkers(1),
+				// A failed first item returns no capacity, so a later Submit
+				// necessarily sees the fatal error instead of being accepted.
+				pipeline.WithMaxPendingBlocks(1),
+				pipeline.WithBlockTypeResolver(func(context.Context, []byte) (uint, error) {
+					return 0, decodeErr
+				}),
+				pipeline.WithEta0Provider(pipeline.StaticEta0Provider("")),
+				pipeline.WithSlotsPerKesPeriod(129600),
+			),
 		}
-		// Reported as submitted, but nothing reaches the pipeline, so its
-		// result never arrives.
-		return nil
-	}
+		ls.metrics.init(prometheus.NewRegistry())
+		stopAndDrain := startBlockPipelineDrainTest(t, ls)
+		defer stopAndDrain()
 
-	res := testutil.RequireReceive(
-		t,
-		goDecodeBatch(t, ls, buildNoNonceValidateBatch(t, 3)),
-		testutil.AsyncWait,
-		"drain after a Submit error did not time out",
-	)
-	require.ErrorIs(t, res.err, errSubmit)
-	require.ErrorContains(
-		t,
-		res.err,
-		"drain submitted block pipeline results: timeout",
-	)
-	require.Nil(t, res.decoded)
+		res := testutil.RequireReceive(
+			t, goDecodeBatch(t, ls, buildNoNonceValidateBatch(t, 3)),
+			CloseBlockPipelineDrainTimeout+time.Second, "fatal prefix drain timeout",
+		)
+		require.ErrorIs(t, res.err, decodeErr)
+		require.ErrorIs(t, res.err, pipeline.ErrPipelineItemRejected)
+		require.ErrorContains(t, res.err, "drain submitted block pipeline results: timeout")
+		require.Nil(t, res.decoded)
+	})
 }
 
-// TestDecodeReadChainBatchJoinsSubmitterOnReturn returns from the batch call
-// while its submitting goroutine is blocked inside Submit, by stopping the
-// pipeline (which closes Results()). The call must cancel the submit context
-// and not return until the goroutine has exited.
+// TestDecodeReadChainBatchJoinsSubmitterOnReturn stops the real pipeline
+// while a submitter has further work to do after cancellation.
 func TestDecodeReadChainBatchJoinsSubmitterOnReturn(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		canceled := make(chan struct{})
+		proceed := make(chan struct{})
+		abort := make(chan struct{})
+		var exited atomic.Bool
+		ls, _, stopAndDrain := newNoNonceValidatePipelineLedgerWithAdapter(
+			t, func(base blockDecodePipeline) blockDecodePipeline {
+				return decodePipelineTestAdapter{
+					blockDecodePipeline: base,
+					submit: func(ctx context.Context, _ uint, _ []byte, _ ocommon.Tip) error {
+						close(entered)
+						select {
+						case <-ctx.Done():
+							close(canceled)
+						case <-abort:
+							return context.Canceled
+						}
+						select {
+						case <-proceed:
+						case <-abort:
+						}
+						exited.Store(true)
+						return ctx.Err()
+					},
+				}
+			},
+		)
+		defer stopAndDrain()
+		defer close(abort)
 
-	ls, _, stopAndDrain := newNoNonceValidatePipelineLedger(t)
-	defer stopAndDrain()
-
-	entered := make(chan struct{})
-	proceed := make(chan struct{})
-	var exited atomic.Bool
-	var proceedOnce sync.Once
-	release := func() { proceedOnce.Do(func() { close(proceed) }) }
-	defer release()
-	ls.blockPipelineSubmit = func(
-		ctx context.Context,
-		_ uint,
-		_ []byte,
-		_ ocommon.Tip,
-	) error {
-		close(entered)
-		<-ctx.Done() // only returns if the batch call cancels its context
-		<-proceed
-		exited.Store(true)
-		return ctx.Err()
-	}
-
-	done := goDecodeBatch(t, ls, buildNoNonceValidateBatch(t, 3))
-	testutil.RequireReceive(
-		t,
-		entered,
-		testutil.AsyncWait,
-		"submitter did not start",
-	)
-	stopAndDrain()
-
-	// The submitter is parked until proceed is closed, so a call that
-	// returns now has not joined it.
-	testutil.RequireNoReceive(
-		t,
-		done,
-		200*time.Millisecond,
-		"decodeReadChainBatch returned before its submitter exited",
-	)
-	release()
-	res := testutil.RequireReceive(
-		t,
-		done,
-		testutil.AsyncWait,
-		"decodeReadChainBatch did not cancel its submit context",
-	)
-	require.Error(t, res.err)
-	require.True(t, exited.Load(), "submitter must have exited at return")
+		done := goDecodeBatch(t, ls, buildNoNonceValidateBatch(t, 3))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "submitter starts")
+		stopAndDrain()
+		testutil.RequireReceive(t, canceled, testutil.AsyncWait, "submitter canceled")
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("decodeReadChainBatch returned before its submitter exited")
+		default:
+		}
+		close(proceed)
+		res := testutil.RequireReceive(t, done, testutil.AsyncWait, "submitter exits")
+		require.ErrorContains(t, res.err, "results channel closed")
+		require.True(t, exited.Load(), "submitter must have exited at return")
+	})
 }
 
 // stopAndDrainBlockPipeline returns an idempotent function that stops ls's

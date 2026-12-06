@@ -16,9 +16,11 @@
 // runs. A fresh SQLite metadata database has no sqlite_stat1, so the planner
 // picks indexes by shape alone and can scan most of a large table for a query
 // that should seek; this package runs the backend's incremental statistics
-// maintenance during startup and after each epoch rollover. There is no timer
-// between rollovers: a pass re-analyzes every table and holds the only write
-// connection, so it runs only when an event says the data has moved on.
+// maintenance during startup and after each epoch rollover, and a cheaper
+// catch-up pass when the IndexerDB writer reports progress (RequestCatchUp).
+// There is no timer between rollovers: a full pass re-analyzes every table and
+// holds the only write connection, so it runs only when an event says the data
+// has moved on.
 package plannerstats
 
 import (
@@ -26,6 +28,8 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -35,6 +39,12 @@ import (
 // shelleyProtocolMajor is the first protocol major version with an epoch
 // nonce; Byron used 0 and 1.
 const shelleyProtocolMajor = 2
+
+// CatchUpRequestInterval is the least time between two catch-up passes
+// RequestCatchUp queues. A catch-up pass that finds no table grown by the
+// growth threshold costs one rowid read per table, so the interval only
+// bounds how often those reads compete with the writer.
+const CatchUpRequestInterval = time.Minute
 
 // Manager runs incremental planner-statistics maintenance. The epoch trigger
 // subscribes to event.EpochTransitionEventType, which the ledger publishes
@@ -50,6 +60,15 @@ type Manager struct {
 	// follow-up is remembered, because a run reads current state and so
 	// covers every transition that arrived before it started.
 	pending chan struct{}
+	// catchUp is the same one-slot signal for catch-up passes.
+	catchUp chan struct{}
+	// created anchors the catch-up throttle to the monotonic clock, which a
+	// wall-clock step cannot move.
+	created time.Time
+	// lastCatchUp is the time of the last catch-up request queued, as
+	// nanoseconds since created plus CatchUpRequestInterval, so that its zero
+	// value lets the first request through.
+	lastCatchUp atomic.Int64
 
 	mu             sync.Mutex
 	cancel         context.CancelFunc
@@ -71,6 +90,8 @@ func NewManager(
 		eventBus: eventBus,
 		logger:   logger,
 		pending:  make(chan struct{}, 1),
+		catchUp:  make(chan struct{}, 1),
+		created:  time.Now(),
 	}
 }
 
@@ -160,6 +181,26 @@ func (m *Manager) Stop() error {
 	return nil
 }
 
+// RequestCatchUp queues a growth-gated pass for a database whose tables grow
+// without an epoch transition, as the IndexerDB's do while its writer catches
+// up from genesis behind a ledger already at its tip. Requests closer together
+// than CatchUpRequestInterval are dropped. It never blocks.
+func (m *Manager) RequestCatchUp() {
+	if m == nil {
+		return
+	}
+	now := int64(time.Since(m.created)) + int64(CatchUpRequestInterval)
+	last := m.lastCatchUp.Load()
+	if now-last < int64(CatchUpRequestInterval) ||
+		!m.lastCatchUp.CompareAndSwap(last, now) {
+		return
+	}
+	select {
+	case m.catchUp <- struct{}{}:
+	default:
+	}
+}
+
 func (m *Manager) signal() {
 	select {
 	case m.pending <- struct{}{}:
@@ -194,6 +235,8 @@ func (m *Manager) worker(ctx context.Context) {
 			return
 		case <-m.pending:
 			_, _ = m.run(ctx, types.PlannerStatsTriggerEpoch)
+		case <-m.catchUp:
+			_, _ = m.run(ctx, types.PlannerStatsTriggerCatchUp)
 		}
 	}
 }

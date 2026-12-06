@@ -16,10 +16,10 @@ package models
 
 import "time"
 
-// BackfillCheckpoint tracks progress of automatic historical
-// metadata backfill. After a Mithril bootstrap in API storage mode,
-// stored blocks are replayed to populate transaction metadata. The
-// checkpoint enables resumable progress if the process is interrupted.
+// BackfillCheckpoint tracks the progress of a resumable pass over stored
+// data, such as the Midnight indexer's sweep and the "metadata" phase a
+// v0.94.2 API database recorded. The checkpoint enables resumable progress if
+// the process is interrupted.
 type BackfillCheckpoint struct {
 	ID            uint
 	Phase         string // "metadata"

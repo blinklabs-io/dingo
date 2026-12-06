@@ -122,6 +122,8 @@ func TestConfigLogClassesAreUnambiguous(t *testing.T) {
 // sentinelSecrets are the distinctive values planted in the configuration
 // below. None of them may appear in a rendered log line.
 var sentinelSecrets = []string{
+	"SENTINEL-BACKUP-ARG",
+	"SENTINEL-BACKUP-ENVIRONMENT",
 	"SENTINEL-KOIOS-API-KEY",
 	"SENTINEL-METRICS-AUTH-TOKEN",
 	"SENTINEL-BARK-PASSWORD",
@@ -206,6 +208,15 @@ func sentinelSecretConfig() *Config {
 		ShelleyVRFKey: "/etc/dingo/vrf.skey",
 		Plugins: PluginsConfig{
 			Storage: StoragePluginsConfig{
+				Backup: hostplugin.Selection{
+					Provider: "backupfixture",
+					Config: map[string]any{
+						"args": []any{"SENTINEL-BACKUP-ARG"},
+						"env": map[string]any{
+							"region": "SENTINEL-BACKUP-ENVIRONMENT",
+						},
+					},
+				},
 				Blob: hostplugin.Selection{
 					Provider: "badger",
 					Config:   map[string]any{"dataDir": "/var/lib/dingo/blob"},
@@ -304,6 +315,7 @@ func TestConfigLogValueRedactsSentinelSecrets(t *testing.T) {
 				"/etc/dingo/api.crt",
 				"/etc/dingo/vrf.skey",
 				"badger",
+				"backupfixture",
 				"postgres",
 				"db.example",
 				"5432",
@@ -647,6 +659,19 @@ func TestProviderConfigUnknownKeyIsRedacted(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "db.example") {
 		t.Errorf("provider config dropped classified host: %s", rendered)
+	}
+}
+
+// TestProviderConfigRendersImmutableArchiveCache pins that the ImmutableDB
+// archive cache size, which holds no secret, reaches startup logs.
+func TestProviderConfigRendersImmutableArchiveCache(t *testing.T) {
+	t.Parallel()
+
+	rendered := providerConfigValue(
+		reflect.ValueOf(map[string]any{"archiveCacheMb": 64}),
+	).String()
+	if !strings.Contains(rendered, "64") {
+		t.Errorf("provider config hides archiveCacheMb: %s", rendered)
 	}
 }
 

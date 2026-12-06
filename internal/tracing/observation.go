@@ -31,7 +31,7 @@ import (
 // reused connection addresses without retaining its buffers after shutdown.
 func ProtocolSession(ctx context.Context) uint64 {
 	bc := state.Load()
-	if bc == nil || !bc.cfg.Complete {
+	if bc == nil || !bc.complete {
 		return 0
 	}
 	owner := protocol.CallbackOwner(ctx)
@@ -62,7 +62,7 @@ func ProtocolSession(ctx context.Context) uint64 {
 
 // MarkIncomplete records an observation that could not be captured faithfully.
 func MarkIncomplete() {
-	if bc := state.Load(); bc != nil && bc.cfg.Complete {
+	if bc := state.Load(); bc != nil && bc.complete {
 		bc.incomplete.Add(1)
 	}
 }
@@ -71,7 +71,7 @@ func MarkIncomplete() {
 // Zero means complete observations are disabled or the identity space exhausted.
 func NextOperation() uint64 {
 	bc := state.Load()
-	if bc == nil || !bc.cfg.Complete {
+	if bc == nil || !bc.complete {
 		return 0
 	}
 	id := bc.nextOperation.Add(1)
@@ -97,7 +97,7 @@ func Observe(
 }
 
 func incompleteObservations() uint64 {
-	if bc := state.Load(); bc != nil && bc.cfg.Complete {
+	if bc := state.Load(); bc != nil && bc.complete {
 		return bc.incomplete.Load()
 	}
 	return 0

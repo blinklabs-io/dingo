@@ -39,6 +39,9 @@ var (
 	ErrExactAddressRequiresCbor = errors.New(
 		"exact address matching requires output CBOR",
 	)
+	ErrOutputFilterRequiresPage = errors.New(
+		"an output filter requires a bounded page scan",
+	)
 	ErrOffsetKeysetUnsupported = errors.New(
 		"keyset pagination (After) does not support Offset",
 	)
@@ -73,6 +76,15 @@ func ExactUtxoAddressPattern(addr ledger.Address) (UtxoAddressPattern, error) {
 		return UtxoAddressPattern{}, fmt.Errorf("encode exact address: %w", err)
 	}
 	return UtxoAddressPattern{ExactAddress: addrBytes}, nil
+}
+
+// UtxoAssetPattern names the native assets an output may hold. An empty
+// PolicyID matches every policy and a nil Name every name, so a pattern with
+// neither matches any native asset; a non-nil empty Name matches only the
+// empty asset name.
+type UtxoAssetPattern struct {
+	PolicyID []byte
+	Name     []byte
 }
 
 // RequiresExactAddressFilter reports whether candidate rows must be checked
@@ -484,10 +496,22 @@ type UtxoAddressPage struct {
 // FilterByAsset: when true, AssetPolicyID is required; AssetName nil matches any name under
 // the policy (same semantics as GetUtxosByAssets).
 //
+// AnyAsset: when non-empty, a UTxO matches only if it also holds an asset
+// matching at least one of the patterns. It is ANDed with FilterByAsset and,
+// like it, read from the asset holdings rather than decoded from each output.
+//
 // CreatedFrom / CreatedTo: inclusive bounds on the producing transaction
 // position (slot, block index), the same position the ordering uses. Nil
 // leaves that side open. Both GetUtxosByAddressWithOrdering and
 // CountUtxosByAddressWithOrdering apply them, so a ranged listing pages in SQL.
+//
+// OutputFilter: when non-nil, a candidate that satisfies the address and asset
+// fields matches only if OutputFilter also reports true for its decoded
+// output. It cannot be expressed in SQL, so only the page scans apply it
+// (Database.UtxosByAddressPage, UtxosByAddressBoundedPage and
+// ScanUtxosByAddress, and LedgerState.UtxosByAddressBoundedPage);
+// GetUtxosByAddressWithOrdering and CountUtxosByAddressWithOrdering reject a
+// query that sets it.
 type UtxoWithOrderingQuery struct {
 	MatchAllAddresses bool
 	AddressPatterns   []UtxoAddressPattern
@@ -503,8 +527,10 @@ type UtxoWithOrderingQuery struct {
 	FilterByAsset       bool
 	AssetPolicyID       []byte
 	AssetName           []byte
+	AnyAsset            []UtxoAssetPattern
 	CreatedFrom         *AddressTransactionPosition
 	CreatedTo           *AddressTransactionPosition
+	OutputFilter        func(ledger.TransactionOutput) bool
 }
 
 func (u *Utxo) Decode() (ledger.TransactionOutput, error) {
