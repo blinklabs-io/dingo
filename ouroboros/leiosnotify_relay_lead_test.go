@@ -82,16 +82,23 @@ func relayLeadPoint(slot uint64, id byte) ocommon.Point {
 }
 
 // firstMessage sends one entry followed by a sentinel vote and reports which
-// message the first RequestNext returned. A vote is never gated, so the
-// sentinel is what a suppressed offer yields to.
+// message the first RequestNext returned. The sentinel's ranking block is
+// marked announced on the connection, so the vote is never gated and is what a
+// suppressed offer yields to.
 func (f *relayLeadFixture) firstMessage(
 	t *testing.T,
 	entry leiosForgedEBEntry,
 ) protocol.Message {
 	t.Helper()
 	f.o.leiosEBLog.append(entry)
+	sentinel := lcommon.NewBlake2b256([]byte("sentinel"))
+	markLeiosRbAnnounced(
+		f.o.leiosEBLog,
+		leiosConnectionIdString(f.ctx.ConnectionId),
+		sentinel,
+	)
 	f.o.EnqueueLeiosPrototypeVote(lcommon.LeiosPrototypeVote{
-		AnnouncingRbHash: lcommon.NewBlake2b256([]byte("sentinel")),
+		AnnouncingRbHash: sentinel,
 		VoterId:          1,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	})
