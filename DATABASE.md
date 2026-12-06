@@ -6420,6 +6420,22 @@ mirrors also persist their manifest sequence and archive digest.
 `gov_proposal`, `gov_vote`, `constitution`, and `committee_resign`. `status`
 values are `pending`, `fetched`, and `failed`.
 
+The DRep sources (`drep`, `drep_registration`, `drep_update`) queue the same
+anchor once per table that holds it, so one document can be cached under any
+of them. The Blockfrost DRep reads look an anchor up under all three, take a
+`fetched` row first and otherwise prefer the order above; the anchor hash
+authenticates the document, so every fetched copy is the same. They read a
+whole page through `GetOffchainMetadataByPointers`, one query filtered by
+`source_type IN`, `hash IN` and `url IN` on the unique `(source_type, url,
+hash)` index, keeping only the exact requested pairs, so other versions
+republished at the same URL are never read.
+`GetDrepLastCertificateAnchors` returns, for a set of DReps in one query, the
+anchor of each DRep's latest `registration_drep` or `update_drep` row by chain
+position (`added_slot`, block index, `cert_index`; a registration wins a tie).
+The ledger clears a retired DRep's `drep` anchor; these reads show that
+certificate anchor for a retired DRep instead. A re-registration without an
+anchor yields an empty anchor, as in the ledger.
+
 `token_registry_entry` is reached through three `MetadataStore` methods.
 `UpsertTokenRegistryEntries` writes a batch, stamping every row with the
 timestamp of the snapshot being applied; it is the only writer, called by
@@ -6446,15 +6462,16 @@ on-chain bytes.
 The API-mode off-chain metadata fetcher discovers pointers from
 `pool_registration.metadata_url`, DRep anchor rows, governance proposal/vote
 anchors, constitutions, and committee resignations. Each discovery pass reads
-each source table by its increasing `id` through two `sync_state` cursors, at
-most 64 rows per cursor, so repeated passes and restarts resume without loading
-the complete pointer history. `offchain-metadata-discovery-high-water:<source
-type>` holds the last ID read and only moves forward, so appended rows are read
-on the next pass once any backlog is drained.
-`offchain-metadata-discovery:<source type>` rescans rows at or below that ID and
-wraps to zero at the end, so rows whose anchor was updated in place (same `id`)
-are re-read within about `ceil(source_rows / 64)` passes; pointer inserts are
-idempotent. The cache is not consensus state: rollbacks may leave old cache rows
+each source table by its increasing `id` through two `sync_state` cursors, in
+pages of at most 64 rows, so memory stays bounded and restarts resume without
+loading the complete pointer history. `offchain-metadata-discovery-high-water:<source
+type>` holds the last ID read and only moves forward; each pass reads page after
+page up to the newest row present when the pass starts, saving the cursor after
+every page, so appended rows are read on the next pass however many arrived.
+`offchain-metadata-discovery:<source type>` rescans rows at or below that ID,
+one page per pass, and wraps to zero at the end, so rows whose anchor was updated
+in place (same `id`) are re-read within about `ceil(source_rows / 64)` passes;
+pointer inserts are idempotent. The cache is not consensus state: rollbacks may leave old cache rows
 behind, and APIs should join/cache-hit by the current on-chain `(source_type,
 url, hash)` pointer.
 

@@ -1470,3 +1470,99 @@ FROM governance_vote WHERE id = ?`, voteID)
 		})
 	}
 }
+
+// setDRepCertAnchor gives the DRep certificate at slot in table an anchor.
+func setDRepCertAnchor(
+	t *testing.T,
+	raw *sql.DB,
+	table string,
+	slot uint64,
+	url string,
+	hash []byte,
+) {
+	t.Helper()
+	result, err := raw.Exec(
+		`UPDATE `+table+` SET anchor_url = ?, anchor_hash = ? WHERE added_slot = ?`,
+		url, hash, slot,
+	)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "the certificate row exists")
+}
+
+func TestNodeAdapterDRepMetadataFromCertificatesAndSiblingSources(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+
+	// A retired DRep: the ledger row keeps no anchor, while its update
+	// certificate carried the anchor in force when it retired.
+	const retiredURL = "https://example.com/retired.json"
+	retiredDoc := []byte(`{"retired":true}`)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 300,
+	}))
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	setDRepCertAnchor(t, fx.raw, "registration_drep", 100,
+		"https://example.com/first.json", fill32(0x71))
+	fx.addDRepCert(t, "update_drep", "credential", 0xe2, 200, nil)
+	setDRepCertAnchor(t, fx.raw, "update_drep", 200, retiredURL, fill32(0x72))
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 300, "500000000")
+
+	// An active DRep whose document was fetched under its registration
+	// certificate, while the same anchor's drep-source row failed.
+	const activeURL = "https://example.com/active.json"
+	activeDoc := []byte(`{"active":true}`)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd4), Active: true, AddedSlot: 400,
+		AnchorURL: activeURL, AnchorHash: fill32(0x74),
+	}))
+	cert := fx.addCert(t, fill32(0xe4), 400, 0, 0xe4)
+	_, err := fx.raw.Exec(
+		`INSERT INTO registration_drep (drep_credential, credential_tag, certificate_id, added_slot, anchor_url, anchor_hash) VALUES (?, 0, ?, 400, ?, ?)`,
+		bytes32of(28, 0xd4), cert, activeURL, fill32(0x74),
+	)
+	require.NoError(t, err)
+
+	_, err = meta.EnsureOffchainMetadataPointers(ctx, time.Now(), nil)
+	require.NoError(t, err)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrepUpdate, retiredURL,
+		models.OffchainMetadataStatusFetched, "", retiredDoc)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, activeURL,
+		models.OffchainMetadataStatusFailed, models.OffchainFetchErrHashMismatch, nil)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrepRegistration, activeURL,
+		models.OffchainMetadataStatusFetched, "", activeDoc)
+
+	retired, err := fx.adapter.DRepMetadata(ctx, DRepCredential{ID: "retired", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.Equal(t, retiredURL, retired.URL)
+	assert.Equal(t, hexOf(fill32(0x72)), retired.Hash)
+	assert.Nil(t, retired.Error)
+	require.NotNil(t, retired.Bytes)
+	assert.Equal(t, "\\x"+hexOf(retiredDoc), *retired.Bytes)
+
+	active, err := fx.adapter.DRepMetadata(ctx, DRepCredential{ID: "active", Hash: bytes32of(28, 0xd4)})
+	require.NoError(t, err)
+	assert.Nil(t, active.Error, "a fetched copy outranks the failed one")
+	require.NotNil(t, active.Bytes)
+	assert.Equal(t, "\\x"+hexOf(activeDoc), *active.Bytes)
+
+	items, _, err := fx.adapter.DReps(ctx, DRepListParams{
+		Pagination: PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	})
+	require.NoError(t, err)
+	byHex := map[string]*DRepMetadataInfo{}
+	for _, item := range items {
+		byHex[item.Hex] = item.Metadata
+	}
+	retiredItem := byHex[hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd1)...))]
+	require.NotNil(t, retiredItem)
+	assert.Equal(t, retiredURL, retiredItem.URL)
+	assert.JSONEq(t, string(retiredDoc), string(retiredItem.JSONMetadata))
+	activeItem := byHex[hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd4)...))]
+	require.NotNil(t, activeItem)
+	assert.Equal(t, activeURL, activeItem.URL)
+	assert.JSONEq(t, string(activeDoc), string(activeItem.JSONMetadata))
+}
