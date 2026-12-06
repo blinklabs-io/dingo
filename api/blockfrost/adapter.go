@@ -5879,9 +5879,21 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			)
 		}
 
+		history, err := poolRegistrationsBefore(
+			db, txn, pool, c.Operator, tx.Slot,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get pool registrations for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
+		}
+
 		ret = append(ret, TransactionPoolUpdateInfo{
 			ActiveEpoch: poolRegistrationActiveEpoch(
-				pool, tx.Slot, epoch.EpochId,
+				history, tx.Slot, epoch.EpochId,
 			),
 			CertIndex:     cert.Index,
 			FixedCost:     strconv.FormatUint(c.Cost, 10),
@@ -5895,6 +5907,35 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			VrfKey:        hex.EncodeToString(c.VrfKeyHash.Bytes()),
 		})
 	}
+	return ret, nil
+}
+
+// poolRegistrationsBefore returns the pool's registration in effect just
+// before slot, with its retirements, for poolRegistrationActiveEpoch. GetPool
+// carries only the latest registration, which for a pool's newest
+// certificate is that certificate itself, so an update would otherwise look
+// like a first registration.
+func poolRegistrationsBefore(
+	db *database.Database,
+	txn *database.Txn,
+	pool *models.Pool,
+	operator lcommon.PoolKeyHash,
+	slot uint64,
+) (*models.Pool, error) {
+	ret := &models.Pool{}
+	if pool != nil {
+		ret.Retirement = pool.Retirement
+	}
+	if slot == 0 {
+		return ret, nil
+	}
+	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
+		[]lcommon.PoolKeyHash{operator}, slot-1, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Registration = registrations
 	return ret, nil
 }
 
