@@ -4046,6 +4046,53 @@ func rewardOverlayStep(offset uint64, decentralization *big.Rat) *big.Int {
 	return q
 }
 
+// DecentralizationParam returns the decentralization parameter d carried by
+// Shelley through Alonzo protocol parameters. It returns nil for parameters
+// without one, including every era from Babbage on, which removed d.
+func DecentralizationParam(pparams lcommon.ProtocolParameters) *big.Rat {
+	switch pp := pparams.(type) {
+	case *shelley.ShelleyProtocolParameters:
+		if pp.Decentralization == nil {
+			return nil
+		}
+		return pp.Decentralization.Rat
+	case *mary.MaryProtocolParameters:
+		if pp.Decentralization == nil {
+			return nil
+		}
+		return pp.Decentralization.Rat
+	case *alonzo.AlonzoProtocolParameters:
+		if pp.Decentralization == nil {
+			return nil
+		}
+		return pp.Decentralization.Rat
+	default:
+		return nil
+	}
+}
+
+// PersistedDecentralization returns the decentralization parameter carried
+// by the epoch's persisted protocol parameters, which decides the epoch's
+// overlay slots. It returns nil when the epoch has no persisted parameters or
+// its era has no such parameter.
+func PersistedDecentralization(
+	ldb ledgerdb.LedgerDB,
+	epoch models.Epoch,
+	txn ledgerdb.Txn,
+) (*big.Rat, error) {
+	era := eras.GetEraById(epoch.EraId)
+	if era == nil || era.DecodePParamsFunc == nil {
+		return nil, nil
+	}
+	pparams, err := ldb.GetPParams(
+		epoch.EpochId, era.Id, era.DecodePParamsFunc, txn,
+	)
+	if err != nil || pparams == nil {
+		return nil, err
+	}
+	return DecentralizationParam(pparams), nil
+}
+
 func (e *Engine) RewardPrefilterSlot(
 	meta ledgerdb.LedgerDB,
 	metaTxn ledgerdb.Txn,
