@@ -1097,6 +1097,8 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		}
 	}
 
+	fillZeroLengthEras(perEra[:currentIdx+1])
+
 	retData := make([]any, 0, len(perEra))
 	for i, data := range perEra {
 		entry := shape.Eras[i]
@@ -1109,6 +1111,50 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
+}
+
+// fillZeroLengthEras bounds each era without epoch rows that the chain went
+// through in zero length, at the start of the next era with rows: the era
+// history is positional, so clients read the n-th summary as era n, and the
+// reference node reports a zero-length era with Start equal to End. An era
+// between two eras with rows is always one. An era before the first era with
+// rows is one only when that era starts the chain at epoch 0; otherwise the
+// rows start after history this node does not hold, such as below a ledger
+// state import, and the era is left out rather than given bounds it may not
+// have had.
+func fillZeroLengthEras(perEra []eraBoundData) {
+	var next []any
+	for i := len(perEra) - 1; i >= 0; i-- {
+		if perEra[i].start != nil {
+			next = perEra[i].start
+			continue
+		}
+		if next == nil {
+			continue
+		}
+		leading := true
+		for _, earlier := range perEra[:i] {
+			if earlier.start != nil {
+				leading = false
+				break
+			}
+		}
+		if leading && next[2] != uint64(0) {
+			continue
+		}
+		perEra[i].start = cloneEraBound(next)
+		perEra[i].end = cloneEraBound(next)
+	}
+}
+
+// cloneEraBound copies a [relTime, slot, epoch] bound so two summaries never
+// share its relTime.
+func cloneEraBound(bound []any) []any {
+	out := slices.Clone(bound)
+	if rel, ok := bound[0].(*big.Int); ok {
+		out[0] = new(big.Int).Set(rel)
+	}
+	return out
 }
 
 // currentEraEnd computes the open era's End tuple (picosecondRelTime, slot,

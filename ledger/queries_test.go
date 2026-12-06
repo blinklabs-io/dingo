@@ -4161,9 +4161,10 @@ func TestQueryHardForkEraHistory_ScheduledDijkstraForkKeepsConwayEpoch(
 	result, err := ls.queryHardForkEraHistory(context.Background(), nil)
 	require.NoError(t, err)
 	eraList := result.(cbor.IndefLengthList)
-	// Eras with no epochs are omitted, so Conway leads the list.
-	require.Len(t, eraList, 2)
-	conwayEra := eraList[0].([]any)
+	// Byron through Babbage are zero-length eras ahead of Conway's epoch 0,
+	// and the scheduled Dijkstra era follows Conway.
+	require.Len(t, eraList, 8)
+	conwayEra := eraList[6].([]any)
 	conwayEnd := conwayEra[1].([]any)
 	assert.Equal(t, uint64(epochLen), conwayEnd[1],
 		"Conway must run through its whole epoch 0")
@@ -4299,8 +4300,8 @@ func TestQueryHardForkEraHistory_ScheduledForkEndsEraAtStoredBoundaryEpoch(
 	result, err := ls.queryHardForkEraHistory(context.Background(), nil)
 	require.NoError(t, err)
 	eraList := result.(cbor.IndefLengthList)
-	require.Len(t, eraList, 2)
-	conwayEnd := eraList[0].([]any)[1].([]any)
+	require.Len(t, eraList, 8)
+	conwayEnd := eraList[6].([]any)[1].([]any)
 	assert.Equal(t, uint64(epochLen), conwayEnd[1],
 		"Conway ends where the scheduled epoch starts")
 	assert.Equal(t, uint64(1), conwayEnd[2])
