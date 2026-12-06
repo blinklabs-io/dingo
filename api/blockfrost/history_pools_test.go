@@ -178,6 +178,11 @@ func TestNodeAdapterPoolHistory(t *testing.T) {
 		)
 		require.NoError(t, err)
 	}
+	// The fixture's label 0 distribution holds two of poolA's delegators.
+	fx.addStakeInput(t, 0, 0x05, "1")
+	for key := byte(0x06); key < 0x0a; key++ {
+		fx.addStakeInput(t, 1, key, "1")
+	}
 	_, err := fx.raw.Exec(
 		`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (0, 'set', ?, '1', 1, 0)`,
 		fx.poolA,
@@ -226,6 +231,7 @@ func TestNodeAdapterPoolHistoryRewardsIncludeLeaderReward(t *testing.T) {
 	t.Parallel()
 	fx := newEpochFixture(t)
 	poolID := fx.addPool(t, fx.poolA, nil)
+	fx.addStakeInput(t, 1, 0x06, "700")
 	for _, label := range []uint64{0, 1} {
 		_, err := fx.raw.Exec(
 			`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (?, 'mark', ?, '700', 1, 0)`,
@@ -304,6 +310,7 @@ func TestNodeAdapterCurrentActiveStakeMatchesCurrentEpoch(t *testing.T) {
 	tip := fx.adapter.ledgerState.Tip()
 	startConwayLedgerAtTip(t, fx.adapter, tip.Point.Slot, tip.BlockNumber)
 	poolID := fx.addPool(t, fx.poolA, nil)
+	fx.addStakeInput(t, 1, 0x06, "900")
 	for _, snapshot := range []struct {
 		label uint64
 		stake string
@@ -621,6 +628,19 @@ func TestNodeAdapterPoolsRetiredOrderTiedRetirementsByPool(t *testing.T) {
 	assert.Equal(t, first, page(2, PaginationOrderDesc))
 }
 
+// addStakeInput adds a registered delegation with stake to poolA in the
+// distribution with the given snapshot label.
+func (fx *epochFixture) addStakeInput(
+	t *testing.T, label uint64, key byte, stake string,
+) {
+	t.Helper()
+	_, err := fx.raw.Exec(
+		`INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch, credential_tag, stake, owner, registered, captured_slot, boundary_slot) VALUES (?, ?, ?, 0, ?, FALSE, TRUE, 0, 0)`,
+		fx.poolA, bytes32of(28, key), label, stake,
+	)
+	require.NoError(t, err)
+}
+
 func (fx *epochFixture) addMarkSnapshot(t *testing.T, label uint64, stake string) {
 	t.Helper()
 	_, err := fx.raw.Exec(
@@ -741,4 +761,29 @@ func TestNodeAdapterPoolsExtendedFollowsPoolListOrder(t *testing.T) {
 			Count: 100, Page: 1, Order: PaginationOrderDesc,
 		}),
 	)
+}
+
+// Blockfrost counts a pool's delegators in an epoch from that epoch's stake
+// distribution (db-sync's epoch_stake), which holds only delegations with
+// stake. The snapshot's own count also covers delegators holding nothing,
+// since the ledger keeps a pool delegated only by them at zero stake.
+func TestNodeAdapterPoolHistoryDelegatorsHoldStake(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	// Label 0 has two registered delegations with stake to poolA in the
+	// fixture's distribution; the snapshot counted five delegators.
+	_, err := fx.raw.Exec(
+		`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (0, 'mark', ?, '900', 5, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
+
+	history, _, err := fx.adapter.PoolHistory(
+		t.Context(), poolID,
+		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	assert.Equal(t, uint64(2), history[0].DelegatorsCount)
 }
