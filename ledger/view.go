@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net"
 	"reflect"
 	"slices"
 	"sync"
@@ -648,6 +649,9 @@ func (lv *LedgerView) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEnc
 }
 
 func (lv *LedgerView) NetworkId() uint {
+	if lv.ls.config.CardanoNodeConfig == nil {
+		return 0
+	}
 	genesis := lv.ls.config.CardanoNodeConfig.ShelleyGenesis()
 	if genesis == nil {
 		// no config, definitely not mainnet
@@ -974,7 +978,7 @@ func (lv *LedgerView) PoolCurrentState(
 		)
 	}
 	if len(regs) > 0 {
-		currentReg, err = poolRegistrationCertificate(
+		currentReg, err = lv.poolStateCertificate(
 			&models.Pool{PoolKeyHash: regs[0].PoolKeyHash}, &regs[0],
 		)
 		if err != nil {
@@ -986,13 +990,131 @@ func (lv *LedgerView) PoolCurrentState(
 	return currentReg, status.RetirementEpoch, nil
 }
 
+// PoolPendingParameters returns the pool parameters registered for the pool
+// but not yet in effect, or nil when there are none, satisfying gouroboros'
+// optional common.PendingPoolParametersState capability.
+//
+// The pending parameters are the pool's newest registration in chain order,
+// made after the epoch began on top of the epoch-effective registration that
+// PoolCurrentState reports: a re-registration of a registered pool takes
+// effect at the next epoch boundary, as the POOL rule's psFutureStakePoolParams
+// insert does, and the local state query reports the same row as the future
+// parameters. The Dijkstra needed-witness rule (poolOwnersWitnessRequired in
+// cardano-ledger's Dijkstra UTxO module) compares a re-registration with these
+// parameters, or with the current ones when none are pending, to exempt the
+// owners from witnessing a BLS-key-only update. Without this capability
+// gouroboros fails closed and requires the owners for every re-registration.
+func (lv *LedgerView) PoolPendingParameters(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	status, err := lv.ledgerDB().GetPoolStatus(pkh, lv.txn)
+	if err != nil {
+		return nil, lv.storageFault("get pool status: %w", err)
+	}
+	if !status.Active {
+		return nil, nil
+	}
+	effective, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash{pkh},
+		lv.epochStartSlot,
+		lv.committeeEpoch,
+		math.MaxInt64,
+		lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"get epoch-effective pool registration: %w", err,
+		)
+	}
+	if len(effective) == 0 {
+		return nil, nil
+	}
+	// GetPool reads the state this transaction sees, staged certificates
+	// included; an as-of-slot read refuses while the block holds staged
+	// changes.
+	pool, err := lv.ledgerDB().GetPool(
+		lv.EvaluationContext(), pkh, true, lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault("get latest pool registration: %w", err)
+	}
+	if pool == nil {
+		return nil, nil
+	}
+	latest, _, _, ok := latestPoolRegistration(pool)
+	// Registrations the set serves carry no row ID, and sameRegistrationRow
+	// then compares content without the relays: a pool registered and
+	// re-registered with other relays in one block has two rows it cannot
+	// tell apart. The relays are compared too, so a pending relay change is
+	// reported; rows equal in every compared parameter give the witness
+	// rule the same verdict whichever one it reads.
+	if !ok ||
+		(sameRegistrationRow(latest, &effective[0]) &&
+			samePoolRelays(latest.Relays, effective[0].Relays)) ||
+		latest.AddedSlot < lv.epochStartSlot {
+		return nil, nil
+	}
+	pending, err := lv.poolStateCertificate(
+		&models.Pool{PoolKeyHash: pkh[:]}, latest,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"decode stored pending pool registration: %w", err,
+		)
+	}
+	return pending, nil
+}
+
+// poolStateCertificate rebuilds a registration row as the pool parameters
+// the ledger state holds, which name the reward account by its credential:
+// the stored credential type is restored, as poolRegistrationCertificate
+// keeps only the hash and gouroboros' owner-witness rule compares both. The
+// row keeps no network id; every accepted registration names the node's
+// network, which the POOL rule checks.
+func (lv *LedgerView) poolStateCertificate(
+	pool *models.Pool,
+	reg *models.PoolRegistration,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	cert, err := poolRegistrationCertificate(pool, reg)
+	if err != nil {
+		return nil, err
+	}
+	if err := cert.SetRewardAccountCredential(lcommon.Credential{
+		CredType:   uint(reg.RewardAccountCredentialTag),
+		Credential: lcommon.CredentialHash(cert.RewardAccount),
+	}, lv.NetworkId()); err != nil {
+		return nil, fmt.Errorf("pool reward account credential: %w", err)
+	}
+	return cert, nil
+}
+
+// samePoolRelays reports whether a and b list the same relays in the same
+// order, as the ledger's relay sequence compares them.
+func samePoolRelays(a, b []models.PoolRegistrationRelay) bool {
+	return slices.EqualFunc(a, b, func(x, y models.PoolRegistrationRelay) bool {
+		return ((x.Type == nil && y.Type == nil) ||
+			(x.Type != nil && y.Type != nil && *x.Type == *y.Type)) &&
+			x.Port == y.Port &&
+			x.Hostname == y.Hostname &&
+			sameRelayIP(x.Ipv4, y.Ipv4) &&
+			sameRelayIP(x.Ipv6, y.Ipv6)
+	})
+}
+
+func sameRelayIP(a, b *net.IP) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
 // latestPoolRegistration selects the pool's most recent registration row,
-// returning its slot, certificate ID, and stable registration index alongside
-// it.
+// returning its slot and certificate ID alongside it.
 func latestPoolRegistration(
 	pool *models.Pool,
-) (reg *models.PoolRegistration, slot uint64, certID uint, registrationIndex uint, ok bool) {
+) (reg *models.PoolRegistration, slot uint64, certID uint, ok bool) {
 	var latestIdx int
+	var registrationIndex uint
 	for i, candidate := range pool.Registration {
 		// Use CertificateID for deterministic disambiguation when slots are equal
 		if candidate.AddedSlot > slot ||
@@ -1006,9 +1128,9 @@ func latestPoolRegistration(
 		}
 	}
 	if len(pool.Registration) == 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, false
 	}
-	return &pool.Registration[latestIdx], slot, certID, registrationIndex, true
+	return &pool.Registration[latestIdx], slot, certID, true
 }
 
 // PoolLatestEvents returns a pool's latest registration and the target epoch
@@ -1017,7 +1139,7 @@ func latestPoolRegistration(
 // CertificateID), not the largest epoch: a later retirement replaces the
 // prior schedule even when it moves the target earlier.
 func PoolLatestEvents(pool *models.Pool) (*models.PoolRegistration, *uint64) {
-	latest, regSlot, regCertID, _, hasReg := latestPoolRegistration(pool)
+	latest, regSlot, regCertID, hasReg := latestPoolRegistration(pool)
 	var pending *uint64
 	var retIdx int
 	var retSlot uint64
@@ -1089,7 +1211,13 @@ func poolRegistrationCertificate(
 			port := uint32(relay.Port) // #nosec G115
 			r.Port = &port
 		}
-		if relay.Hostname != "" {
+		// A name relay always carries its hostname, which the ledger allows
+		// to be empty; a row without the relay type infers a name relay
+		// from a non-empty hostname.
+		nameRelay := relay.Type != nil &&
+			(*relay.Type == lcommon.PoolRelayTypeSingleHostName ||
+				*relay.Type == lcommon.PoolRelayTypeMultiHostName)
+		if nameRelay || relay.Hostname != "" {
 			if relay.Type == nil {
 				r.Type = lcommon.PoolRelayTypeSingleHostName
 				if relay.Port == 0 {
@@ -1105,7 +1233,10 @@ func poolRegistrationCertificate(
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
-	if reg.MetadataUrl != "" {
+	// The ledger allows an empty metadata URL, so a stored hash marks the
+	// metadata present too. Metadata with an empty URL and an empty hash
+	// still reads back as absent: the row keeps no presence flag.
+	if reg.MetadataUrl != "" || len(reg.MetadataHash) > 0 {
 		cert.PoolMetadata = &lcommon.PoolMetadata{
 			Url:  reg.MetadataUrl,
 			Hash: lcommon.PoolMetadataHash(reg.MetadataHash),
