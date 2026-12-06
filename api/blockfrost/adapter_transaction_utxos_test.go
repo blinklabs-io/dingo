@@ -15,8 +15,10 @@
 package blockfrost
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -333,4 +335,87 @@ func TestNodeAdapterTransactionUTXOsValidCollateralReturn(t *testing.T) {
 		OutputIndex: 3,
 		Collateral:  true,
 	}, got.Outputs[3])
+}
+
+// Blockfrost lists a collateral input's lovelace only and no reference
+// script, as Preprod transaction ad600e00...abfc's collateral input 3 shows:
+// its spent output also carries a native asset.
+func TestTransactionInputInfoCollateralLovelaceOnly(t *testing.T) {
+	t.Parallel()
+	address, err := lcommon.NewAddress(
+		"addr_test1qq969yp0wz6qw9kcfh3ansqamsvm29x337dkjyf3nfefqrtwu22xqq55v3vnm4fu69p4qf0zu4s57c97qcgyc495wt4smkcg42",
+	)
+	require.NoError(t, err)
+	addressBytes, err := address.Bytes()
+	require.NoError(t, err)
+	outputCbor, err := cbor.Encode(map[int]any{
+		0: addressBytes,
+		1: uint64(206_854_555),
+		3: &lcommon.ScriptRef{
+			Type:   lcommon.ScriptRefTypePlutusV2,
+			Script: lcommon.PlutusV2Script([]byte{0x01, 0x02}),
+		},
+	})
+	require.NoError(t, err)
+	utxo := models.Utxo{
+		TxId:      fill32(0x4c),
+		OutputIdx: 2,
+		Amount:    206_854_555,
+		Assets: []models.Asset{{
+			PolicyId: bytes.Repeat([]byte{0x2f}, lcommon.AddressHashSize),
+			Name:     []byte("token"),
+			Amount:   1,
+		}},
+		Cbor: outputCbor,
+	}
+
+	spent, err := (&NodeAdapter{}).transactionInputInfoFromUtxo(
+		utxo, false, false,
+	)
+	require.NoError(t, err)
+	require.Len(t, spent.Amount, 2)
+	require.NotNil(t, spent.ReferenceScriptHash)
+
+	collateral, err := (&NodeAdapter{}).transactionInputInfoFromUtxo(
+		utxo, true, false,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []AddressAmountInfo{
+		{Unit: "lovelace", Quantity: "206854555"},
+	}, collateral.Amount)
+	require.Nil(t, collateral.ReferenceScriptHash)
+}
+
+// A valid transaction's collateral return is listed with its lovelace only,
+// as Preprod transaction ad600e00...abfc's output 3 is, though it carries a
+// native asset.
+func TestCollateralReturnOutputInfoLovelaceOnly(t *testing.T) {
+	t.Parallel()
+	address, err := lcommon.NewAddress(
+		"addr_test1qq969yp0wz6qw9kcfh3ansqamsvm29x337dkjyf3nfefqrtwu22xqq55v3vnm4fu69p4qf0zu4s57c97qcgyc495wt4smkcg42",
+	)
+	require.NoError(t, err)
+	assets := lcommon.NewMultiAsset[lcommon.MultiAssetTypeOutput](
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput{
+			lcommon.NewBlake2b224(
+				bytes.Repeat([]byte{0x2f}, lcommon.AddressHashSize),
+			): {
+				cbor.NewByteString([]byte("token")): big.NewInt(1),
+			},
+		},
+	)
+	got, err := collateralReturnOutputInfo(
+		&babbage.BabbageTransactionOutput{
+			OutputAddress: address,
+			OutputAmount: mary.MaryTransactionOutputValue{
+				Amount: 201_854_555,
+				Assets: &assets,
+			},
+		},
+		3,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []AddressAmountInfo{
+		{Unit: "lovelace", Quantity: "201854555"},
+	}, got.Amount)
 }
