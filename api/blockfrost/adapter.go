@@ -2824,6 +2824,16 @@ func accountDrepID(credential []byte, drepType uint64) *string {
 	if len(credential) == 0 && drepType == models.DrepTypeAddrKeyHash {
 		return nil
 	}
+	// gouroboros renders these as drep_abstain/drep_no_confidence, which
+	// Blockfrost neither returns nor accepts.
+	switch drepType {
+	case models.DrepTypeAlwaysAbstain:
+		id := "drep_always_abstain"
+		return &id
+	case models.DrepTypeAlwaysNoConfidence:
+		id := "drep_always_no_confidence"
+		return &id
+	}
 	// DrepType is a small ledger enum (0-3); guard the narrowing
 	// conversion so gosec is satisfied and an out-of-range value
 	// degrades to "no DRep" rather than wrapping negative.
