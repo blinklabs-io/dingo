@@ -1156,9 +1156,8 @@ func decideRatification(
 		if err := tallyCtx.includeProposalDeposits(ctx, spoState); err != nil {
 			return nil, err
 		}
-		verdicts.BoundarySnapshot.SPODistribution = spoDistributionEntries(
-			spoState.Dist,
-		)
+		dist := spoDistributionEntries(spoState.Dist)
+		verdicts.BoundarySnapshot.SPODistribution = &dist
 	}
 	verdicts.BoundarySnapshot.RatificationTreasury = ratificationTreasuryRemaining
 	verdicts.BoundarySnapshot.Ratified = governanceActionRefs(verdicts.Ratified)
@@ -2149,8 +2148,7 @@ func EffectiveCommitteeQuorum(
 func spoDistributionEntries(
 	rows []*models.PoolStakeSnapshot,
 ) []models.PoolStakeEntry {
-	// Nil when there are none, as the row reads back.
-	var out []models.PoolStakeEntry
+	out := make([]models.PoolStakeEntry, 0, len(rows))
 	for _, row := range rows {
 		if row == nil {
 			continue

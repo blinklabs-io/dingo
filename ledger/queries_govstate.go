@@ -523,7 +523,8 @@ func (ls *LedgerState) govStatePulsingState(
 // registrations only when a proposal ends it. The boundary records the
 // streak; for one that did not, a proposal pending at the boundary had ended
 // any streak, and otherwise the streak is the count now less the boundary's
-// extension unless a proposal submitted since reset it.
+// extension unless a proposal submitted since reset it. An imported boundary
+// carries the pulser's registrations, which answer as they are.
 func (ls *LedgerState) boundaryDRepState(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -531,6 +532,9 @@ func (ls *LedgerState) boundaryDRepState(
 	snapshot *models.GovernanceBoundarySnapshot,
 	pending bool,
 ) (cbor.RawMessage, error) {
+	if len(snapshot.ImportedDRepState) > 0 {
+		return cbor.RawMessage(snapshot.ImportedDRepState), nil
+	}
 	reply, err := ls.queryShelleyDRepStateAt(
 		ctx, nil, govStateBoundarySlot(epoch), txn,
 	)

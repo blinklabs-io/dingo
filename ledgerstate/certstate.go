@@ -2933,7 +2933,9 @@ func ParseGovState(
 			// Keep the dedicated field for the importer's fail-closed
 			// check and surface it through the returned error so every
 			// caller of this exported function still sees the failure.
-			result.PulsingStateParseError = pulsing.CommitteeErr
+			result.PulsingStateParseError = errors.Join(
+				result.PulsingStateParseError, pulsing.CommitteeErr,
+			)
 			warnings = append(warnings, fmt.Errorf(
 				"parsing drep pulsing state: %w",
 				pulsing.CommitteeErr,

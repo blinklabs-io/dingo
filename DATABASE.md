@@ -3743,8 +3743,9 @@ the metadata store orders them by row ID. These reads are answered from the set'
 view, in that order and without row IDs. A set without the `mcommittee` marker loads the rows with
 `GetCommitteeMembersIncludeDeleted`, `GetCommitteeHotAuthorizationsSince`,
 `GetConstitution` and the new `MetadataStore.LatestCommitteeQuorum` and
-`LatestCommitteeResignations`; it keeps no earlier history than the rows it
-loads. `LatestCommitteeQuorum` (the highest-slot row, a cleared quorum
+`LatestCommitteeResignations`, which reads each cold credential's latest
+`resign_committee_cold` row whole, its anchor included; it keeps no earlier
+history than the rows it loads. `LatestCommitteeQuorum` (the highest-slot row, a cleared quorum
 included) and `LatestCommitteeResignations` are answered from the same view,
 which the MCP governance state reads through the ledger's `LedgerDB`.
 
@@ -3923,11 +3924,15 @@ purpose roots and encoded protocol parameters, then the ordered ratified and
 expired action references, the remaining treasury and the delayed flag, and,
 when a proposal is pending, the pulser's pool distribution: each pool's `mark`
 stake with every pending proposal's deposit added to the pool its return
-account delegates to, and the DRep dormancy streak before the boundary
-extended it, which the stored DRep expiries count and the ledger's DRep
-registrations do not. The proposal action bodies complete the staged enact
-state. A ledger-state import writes the imported pulser's DRep and pool
-distributions, encoded RatifyState and protocol parameters instead. Only the
+account delegates to, recorded even when it holds no pool, so that an absent
+`spo_distribution` means none was recorded; and the DRep dormancy streak
+before the boundary extended it, which the stored DRep expiries count and the
+ledger's DRep registrations do not. The proposal action bodies complete the
+staged enact state. A ledger-state import writes the imported pulser's DRep
+and pool distributions, its DRep registrations as the ledger encodes them
+(`imported_drep_state`, since the imported expiries count the tip's dormancy
+streak rather than the boundary's), encoded RatifyState and protocol
+parameters instead. Only the
 set holds these rows; the metadata store and the IndexerDB have no copy. The
 node-to-client governance queries that answer from the DRep pulser
 (`GetDRepStakeDistr`, `GetSPOStakeDistr`, `GetRatifyState`,
@@ -4685,7 +4690,11 @@ which are never pruned), `GetRetiringPoolsAtSlot` and
 of their own: a vote's `V` row and its `k` entries give its value at every
 slot inside the journal window, including a vote deleted with its DRep and cast
 again, which the metadata store's `governance_vote` row loses because the
-recast clears `deleted_slot`. The set answers when it reaches the slot;
+recast clears `deleted_slot`. A `V` row cast at or before the slot that the
+journal leaves absent there was written with no journal entry for its value
+then, as an import writes a vote changed within its epoch, and fails the read
+with `ledger.ErrLedgerStateAsOfUnavailable` rather than dropping the vote. The
+set answers when it reaches the slot;
 a slot before the journals fails with
 `ledger.ErrLedgerStateAsOfUnavailable` and the store is not read. The families
 are fixed per read in `asOfRead.families`: DReps for the DRep reads (plus

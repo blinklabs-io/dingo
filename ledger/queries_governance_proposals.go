@@ -158,46 +158,36 @@ func (ls *LedgerState) boundaryVotes(
 	if len(proposals) == 0 {
 		return out, nil
 	}
-	wanted := make(map[string]*models.GovernanceProposal, len(proposals))
+	changed := make(map[string]*models.GovernanceProposal)
 	for _, proposal := range proposals {
-		if proposal != nil {
-			wanted[govKey(proposal.TxHash, proposal.ActionIndex)] = proposal
-		}
-	}
-	all, err := ls.ledgerDB().GetAllGovernanceVotes(ctx, txn)
-	if err != nil {
-		return nil, err
-	}
-	changed := make(map[string]struct{})
-	for _, ref := range all {
-		if ref == nil {
+		if proposal == nil {
 			continue
 		}
-		key := govKey(ref.TxHash, ref.ActionIndex)
-		if _, ok := wanted[key]; !ok {
-			continue
+		key := govKey(proposal.TxHash, proposal.ActionIndex)
+		rows, err := ls.governanceVoteRows(
+			txn, proposal.TxHash, proposal.ActionIndex,
+		)
+		if err != nil {
+			return nil, err
 		}
-		vote := ref.Vote
-		last := vote.AddedSlot
-		if vote.VoteUpdatedSlot != nil {
-			last = *vote.VoteUpdatedSlot
-		}
-		switch {
-		case vote.AddedSlot >= start:
-			// First cast within the epoch.
-		case last >= start:
-			changed[key] = struct{}{}
-		case vote.DeletedSlot != nil && *vote.DeletedSlot < start:
-			// Removed before the epoch began.
-		default:
-			out[key] = append(out[key], &vote)
+		for _, vote := range rows {
+			last := vote.AddedSlot
+			if vote.VoteUpdatedSlot != nil {
+				last = *vote.VoteUpdatedSlot
+			}
+			switch {
+			case vote.AddedSlot >= start:
+				// First cast within the epoch.
+			case last >= start:
+				changed[key] = proposal
+			case vote.DeletedSlot != nil && *vote.DeletedSlot < start:
+				// Removed before the epoch began.
+			default:
+				out[key] = append(out[key], vote)
+			}
 		}
 	}
-	for key := range changed {
-		proposal, ok := wanted[key]
-		if !ok || proposal == nil {
-			continue
-		}
+	for key, proposal := range changed {
 		votes, err := ls.ledgerDB().GetGovernanceVotesAtSlot(
 			ctx, proposal.ID, start-1, txn,
 		)

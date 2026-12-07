@@ -461,7 +461,7 @@ func TestQueryShelleyGovStateAnswersWhileActionsArePending(t *testing.T) {
 	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
 		&models.GovernanceBoundarySnapshot{
 			Epoch: 1, BoundarySlot: 100, DormantDRepEpochs: &dormant,
-			SPODistribution: []models.PoolStakeEntry{
+			SPODistribution: &[]models.PoolStakeEntry{
 				{PoolKeyHash: repeatedBytes(28, 0x91), Stake: 7},
 			},
 		},
@@ -625,4 +625,50 @@ func TestQueryShelleyGovStateConvertsPreviousParametersToTheCurrentEra(
 	assert.Equal(t, want, []byte(state.PrevPParams),
 		"the previous parameters take the current era's representation")
 	assert.NotEqual(t, previous, []byte(state.PrevPParams))
+}
+
+// TestQueryShelleyGovStateAnswersTheImportedPulserDRepState pins that an
+// imported boundary answers with the pulser's DRep registrations, not the
+// stored expiries less a dormancy streak inferred from the counter now.
+func TestQueryShelleyGovStateAnswersTheImportedPulserDRepState(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 100})
+	cred := stakeCred28(0xc1)
+	// An import stores the ledger's expiry, 10, plus the snapshot's dormancy
+	// streak, 3.
+	require.NoError(t, seedCreateDrep(t, db, ctx, nil, &models.Drep{
+		Credential:    cred,
+		CredentialTag: 0,
+		Active:        true,
+		AddedSlot:     50,
+		ExpiryEpoch:   13,
+	}))
+	fxSeed(t, db, LedgerChanges{
+		Dormancy: []DormancyChange{{Slot: 50, Epochs: 3}},
+	})
+	key := olocalstatequery.StakeCredential{
+		Tag: 0, Bytes: lcommon.NewBlake2b224(cred),
+	}
+	imported, err := encodeDRepStateMap(olocalstatequery.DRepStateResult{
+		key: {Expiry: 10},
+	})
+	require.NoError(t, err)
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch:             1,
+			BoundarySlot:      100,
+			ImportedDRepState: imported,
+		},
+		nil,
+	))
+
+	reply, err := ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	state := decodeGovStateReply(t, reply)
+	pulsing, err := state.DecodeDRepPulsingState()
+	require.NoError(t, err)
+	require.Len(t, pulsing.Snapshot.DRepState, 1)
+	require.Equal(t, uint64(10), pulsing.Snapshot.DRepState[key].Expiry)
 }

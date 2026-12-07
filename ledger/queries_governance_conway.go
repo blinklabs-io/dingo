@@ -261,11 +261,10 @@ func (ls *LedgerState) pulserPoolDistribution(
 	snapshot *models.GovernanceBoundarySnapshot,
 	txn ledgerdb.Txn,
 ) (map[ledger.Blake2b224]uint64, error) {
-	if len(snapshot.SPODistribution) > 0 {
-		distr := make(
-			map[ledger.Blake2b224]uint64, len(snapshot.SPODistribution),
-		)
-		for _, entry := range snapshot.SPODistribution {
+	if snapshot.SPODistribution != nil {
+		recorded := *snapshot.SPODistribution
+		distr := make(map[ledger.Blake2b224]uint64, len(recorded))
+		for _, entry := range recorded {
 			hash, err := lcommon.NewBlake2b224Checked(entry.PoolKeyHash)
 			if err != nil {
 				return nil, fmt.Errorf("recorded pool distribution: %w", err)

@@ -237,6 +237,29 @@ func (s stagingLedgerDB) GetAllGovernanceProposals(
 	return out, nil
 }
 
+// governanceVoteRows returns the set's vote rows on one proposal, soft
+// deleted ones included.
+func (ls *LedgerState) governanceVoteRows(
+	txn ledgerdb.Txn,
+	txHash []byte,
+	actionIndex uint32,
+) ([]*models.GovernanceVote, error) {
+	r, err := ls.setGovernanceReader(txn)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := ls.votesView(r, txn, txHash, actionIndex)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*models.GovernanceVote, len(rows))
+	for i := range rows {
+		c := cleanVote(rows[i])
+		out[i] = &c
+	}
+	return out, nil
+}
+
 // GetAllGovernanceVotes lists the set's votes, soft deleted ones included,
 // from the set.
 func (s stagingLedgerDB) GetAllGovernanceVotes(

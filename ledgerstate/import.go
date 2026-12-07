@@ -4328,6 +4328,7 @@ func importGovernanceBoundarySnapshot(
 		RatificationTreasury: treasury,
 		Delayed:              delayed,
 		ImportedRatifyState:  append([]byte(nil), pulsingFields[1]...),
+		ImportedDRepState:    append([]byte(nil), snapshotFields[2]...),
 		DRepDistribution: make(
 			[]models.DRepStakeDistributionEntry,
 			0,
@@ -4363,7 +4364,7 @@ func importGovernanceBoundarySnapshot(
 	if err != nil {
 		return fmt.Errorf("decode imported pulser pool distribution: %w", err)
 	}
-	snapshot.SPODistribution = make([]models.PoolStakeEntry, 0, len(pools))
+	spoDistribution := make([]models.PoolStakeEntry, 0, len(pools))
 	for _, pool := range pools {
 		var entry models.PoolStakeEntry
 		if _, err := cbor.DecodeExact(pool.KeyRaw, &entry.PoolKeyHash); err != nil {
@@ -4372,8 +4373,9 @@ func importGovernanceBoundarySnapshot(
 		if _, err := cbor.DecodeExact(pool.ValueRaw, &entry.Stake); err != nil {
 			return fmt.Errorf("decode imported pulser pool stake: %w", err)
 		}
-		snapshot.SPODistribution = append(snapshot.SPODistribution, entry)
+		spoDistribution = append(spoDistribution, entry)
 	}
+	snapshot.SPODistribution = &spoDistribution
 	for _, action := range parsed.RatifiedGovActionIds {
 		snapshot.Ratified = append(snapshot.Ratified, models.GovernanceActionRef{
 			TxHash:      append([]byte(nil), action.TxHash...),

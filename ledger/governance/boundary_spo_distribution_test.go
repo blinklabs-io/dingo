@@ -88,12 +88,72 @@ func TestProcessEpochRecordsTheDepositAdjustedSPODistribution(t *testing.T) {
 	snapshot := savedBoundarySnapshot(t, db, epoch)
 	require.NotNil(t, snapshot.DormantDRepEpochs)
 	require.Zero(t, *snapshot.DormantDRepEpochs)
-	got := make(map[string]uint64, len(snapshot.SPODistribution))
-	for _, entry := range snapshot.SPODistribution {
+	require.NotNil(t, snapshot.SPODistribution)
+	got := make(map[string]uint64, len(*snapshot.SPODistribution))
+	for _, entry := range *snapshot.SPODistribution {
 		got[string(entry.PoolKeyHash)] = entry.Stake
 	}
 	require.Equal(t, map[string]uint64{
 		string(poolWithDeposit): 130,
 		string(otherPool):       300,
 	}, got)
+}
+
+// TestProcessEpochRecordsAnEmptySPODistribution pins that a boundary with a
+// proposal pending and no pool stake records an empty distribution, which a
+// query answers, rather than none.
+func TestProcessEpochRecordsAnEmptySPODistribution(t *testing.T) {
+	t.Parallel()
+
+	db, store := newTallyTestDB(t)
+	const epoch = uint64(6)
+	returnAddress := seedProposalReturnAccount(
+		t, store, testBytes(28, 0x95), &models.Account{
+			DrepType:  models.DrepTypeAlwaysAbstain,
+			AddedSlot: 1,
+			Active:    true,
+		},
+	)
+	infoAction, err := cbor.Encode(&lcommon.InfoGovAction{
+		Type: uint(lcommon.GovActionTypeInfo),
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.SetGovernanceProposal(context.Background(),
+		&models.GovernanceProposal{
+			TxHash:        testBytes(32, 0x96),
+			ActionType:    uint8(lcommon.GovActionTypeInfo),
+			ProposedEpoch: epoch - 1,
+			ExpiresEpoch:  epoch + 4,
+			Deposit:       30,
+			ReturnAddress: returnAddress,
+			AnchorURL:     "https://example.invalid/deposit",
+			AnchorHash:    testBytes(32, 0x97),
+			GovActionCbor: infoAction,
+			AddedSlot:     1,
+		}, nil,
+	))
+
+	txn := db.MetadataTxn(context.Background(), true)
+	defer txn.Release()
+	_, err = ProcessEpoch(context.Background(), &EpochInput{
+		DB:                   dbadapter.New(db),
+		Txn:                  txn,
+		SaveBoundarySnapshot: boundarySnapshotSink(db),
+		PrevEpoch:            epoch - 1,
+		NewEpoch:             epoch,
+		BoundarySlot:         epoch * 100,
+		PParams:              conwayPParamsFixture(10),
+		UpdateFn: func(
+			p lcommon.ProtocolParameters,
+			_ any,
+		) (lcommon.ProtocolParameters, error) {
+			return p, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit())
+
+	snapshot := savedBoundarySnapshot(t, db, epoch)
+	require.NotNil(t, snapshot.SPODistribution)
+	require.Empty(t, *snapshot.SPODistribution)
 }

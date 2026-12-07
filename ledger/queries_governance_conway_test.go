@@ -164,7 +164,7 @@ func TestQueryShelleySPOStakeDistr(t *testing.T) {
 		&models.GovernanceBoundarySnapshot{
 			Epoch:        5,
 			BoundarySlot: 500,
-			SPODistribution: []models.PoolStakeEntry{
+			SPODistribution: &[]models.PoolStakeEntry{
 				{PoolKeyHash: repeatedBytes(28, 0x22), Stake: 5},
 				{PoolKeyHash: pool, Stake: 2_000_100},
 			},
@@ -186,6 +186,30 @@ func TestQueryShelleySPOStakeDistr(t *testing.T) {
 		"81a1"+"581c"+strings.Repeat("22", 28)+"05",
 		queryWire(t, ls, filtered),
 	)
+}
+
+// TestQueryShelleySPOStakeDistrAnswersARecordedEmptyDistribution pins that
+// a boundary which recorded an empty pool distribution while a proposal was
+// pending answers with no pools rather than refusing as if none was recorded.
+func TestQueryShelleySPOStakeDistrAnswersARecordedEmptyDistribution(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 5, StartSlot: 500})
+	seedProposalAt(t, db, 0x41, 400)
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch:           5,
+			BoundarySlot:    500,
+			SPODistribution: &[]models.PoolStakeEntry{},
+		},
+		nil,
+	))
+	query := &olocalstatequery.ShelleySPOStakeDistrQuery{
+		PoolIds: cbor.NewSetType([]ledger.PoolId{}, true),
+	}
+	require.Equal(t, "81a0", queryWire(t, ls, query))
 }
 
 func TestQueryShelleyRatifyState(t *testing.T) {

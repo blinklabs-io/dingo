@@ -209,7 +209,8 @@ func TestImportGovStateImportsProposalVotes(t *testing.T) {
 
 // TestImportGovStateRecordsThePulserSPODistribution records the imported
 // pulser snapshot's pool distribution, which already holds the pending
-// proposal deposits, as the boundary snapshot's SPO distribution.
+// proposal deposits, as the boundary snapshot's SPO distribution, and its
+// DRep registrations as they are.
 func TestImportGovStateRecordsThePulserSPODistribution(t *testing.T) {
 	t.Parallel()
 
@@ -222,6 +223,10 @@ func TestImportGovStateRecordsThePulserSPODistribution(t *testing.T) {
 	poolDistr = append(poolDistr, pool...)
 	poolDistr = append(poolDistr, 0x18, 0x2a)
 	pulsing.([]any)[0].([]any)[3] = cbor.RawMessage(poolDistr)
+	drepState := append([]byte{0xa1, 0x82, 0x00, 0x58, 0x1c},
+		bytes.Repeat([]byte{0x78}, 28)...)
+	drepState = append(drepState, 0x84, 0x0a, 0x80, 0x00, 0xd9, 0x01, 0x02, 0x80)
+	pulsing.([]any)[0].([]any)[2] = cbor.RawMessage(drepState)
 	cfg := govImportConfigForTest(
 		t, db, conwayGovStateWithPulsing(t, committee, pulsing),
 	)
@@ -235,8 +240,9 @@ func TestImportGovStateRecordsThePulserSPODistribution(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, []models.PoolStakeEntry{{PoolKeyHash: pool, Stake: 42}},
+	require.Equal(t, &[]models.PoolStakeEntry{{PoolKeyHash: pool, Stake: 42}},
 		snapshot.SPODistribution)
+	require.Equal(t, drepState, snapshot.ImportedDRepState)
 }
 
 // TestImportCommitteeResignationKeepsItsAnchor imports a committee state
