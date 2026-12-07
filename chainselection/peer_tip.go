@@ -94,40 +94,6 @@ type PeerChainTip struct {
 	// accepted. It is separate from observedTipHistory because legacy rollback
 	// and recovery observations are not proof of ledger admission.
 	admittedTipHistory []ocommon.Point
-	// nowFn is the owning ChainSelector's clock, so LastUpdated and IsStale
-	// share one time source with the selector. Nil for a PeerChainTip built
-	// by NewPeerChainTip, which then uses time.Now.
-	nowFn func() time.Time
-}
-
-// now returns nowFn(), or time.Now when nowFn is unset.
-func (p *PeerChainTip) now() time.Time {
-	if p.nowFn != nil {
-		return p.nowFn()
-	}
-	return time.Now()
-}
-
-// NewPeerChainTip creates a new PeerChainTip with the given connection ID,
-// tip, and VRF output.
-func NewPeerChainTip(
-	connId ouroboros.ConnectionId,
-	tip ochainsync.Tip,
-	vrfOutput []byte,
-) *PeerChainTip {
-	return &PeerChainTip{
-		ConnectionId:   connId,
-		Tip:            tip,
-		ObservedTip:    tip,
-		observedTipSet: true,
-		VRFOutput:      vrfOutput,
-		PraosView: PraosTiebreakerViewFromTip(
-			tip,
-			vrfOutput,
-			PraosTiebreakerConfigUnknown(),
-		),
-		LastUpdated: time.Now(),
-	}
 }
 
 // newPeerChainTipFromRollback creates the tracked tip for a peer that reported
@@ -219,7 +185,7 @@ func (p *PeerChainTip) UpdateTipWithObservedPraosView(
 	p.idling = false
 	p.VRFOutput = vrfOutput
 	p.PraosView = praosView
-	p.LastUpdated = p.now()
+	p.LastUpdated = time.Now()
 }
 
 // ApplyRollback trims observed history at the rollback point and refreshes the
@@ -266,7 +232,7 @@ func (p *PeerChainTip) ApplyRollback(
 	}
 	p.VRFOutput = nil
 	p.PraosView = PraosTiebreakerView{}
-	p.LastUpdated = p.now()
+	p.LastUpdated = time.Now()
 	if point.Slot == 0 && len(point.Hash) == 0 {
 		p.resetObservedFrontier()
 		return
@@ -642,6 +608,63 @@ func (p *PeerChainTip) observedHistoryConflictsAt(point ocommon.Point) bool {
 	return false
 }
 
+// observedHistoriesConflict reports whether a and b's recorded delivered header
+// histories hold different blocks at any slot both retain. Like
+// observedHistoryConflictsAt it is one-sided: only a true result is evidence.
+// Each history is strictly ascending by slot (recordObservedTipHistory drops
+// every entry at or above a new slot), so one merge walk covers the overlap.
+func observedHistoriesConflict(a, b *PeerChainTip) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	i, j := 0, 0
+	for i < len(a.observedTipHistory) && j < len(b.observedTipHistory) {
+		pointA := a.observedTipHistory[i].Point
+		pointB := b.observedTipHistory[j].Point
+		switch {
+		case pointA.Slot < pointB.Slot:
+			i++
+		case pointA.Slot > pointB.Slot:
+			j++
+		default:
+			if len(pointA.Hash) > 0 && len(pointB.Hash) > 0 &&
+				!bytes.Equal(pointA.Hash, pointB.Hash) {
+				return true
+			}
+			i++
+			j++
+		}
+	}
+	return false
+}
+
+// observedBlocksAfter counts the delivered headers this peer's retained
+// history holds in the slot range (fork.Slot, endSlot]. It requires fork
+// itself in the history: the history keeps the latest k+1 delivered tips, so
+// every header after a retained point is retained too and the count is exact.
+// ok is false when fork is not retained.
+func (p *PeerChainTip) observedBlocksAfter(
+	fork ocommon.Point,
+	endSlot uint64,
+) (count uint64, ok bool) {
+	if p == nil {
+		return 0, false
+	}
+	for i, historyTip := range p.observedTipHistory {
+		if !pointsEqual(historyTip.Point, fork) {
+			continue
+		}
+		for _, later := range p.observedTipHistory[i+1:] {
+			if later.Point.Slot > endSlot {
+				break
+			}
+			count++
+		}
+		return count, true
+	}
+	return 0, false
+}
+
 func (p *PeerChainTip) observedDensity(window uint64) uint64 {
 	if p == nil || len(p.observedSlots) == 0 {
 		return 0
@@ -706,11 +729,11 @@ func (p *PeerChainTip) AwaitingFirstHeader() bool {
 
 // Touch marks the peer as recently active without changing its advertised tip.
 func (p *PeerChainTip) Touch() {
-	p.LastUpdated = p.now()
+	p.LastUpdated = time.Now()
 }
 
 // IsStale returns true if the peer's tip hasn't been updated within the given
 // duration.
 func (p *PeerChainTip) IsStale(threshold time.Duration) bool {
-	return p.now().Sub(p.LastUpdated) > threshold
+	return time.Since(p.LastUpdated) > threshold
 }

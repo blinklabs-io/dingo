@@ -956,3 +956,41 @@ func TestRemoveChunksBefore(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveChunksBeforeRemovesArchives(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, name := range []string{"00000", "00001"} {
+		if err := os.WriteFile(
+			filepath.Join(dir, name+immutable.ArchiveExtension),
+			[]byte("archive"), 0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ext := range []string{".chunk", ".primary", ".secondary"} {
+		data, err := os.ReadFile(filepath.Join(testDataDir, "00002"+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(dir, "00002"+ext), data, 0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	imm, err := immutable.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := imm.RemoveChunksBefore(2); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("want only chunk 2's three files left, got %d", len(entries))
+	}
+}

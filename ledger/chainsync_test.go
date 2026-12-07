@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -42,7 +43,6 @@ import (
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
-	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
@@ -85,13 +85,20 @@ type bodySizedMockHeader struct {
 
 func (h bodySizedMockHeader) BlockBodySize() uint64 { return h.bodySize }
 
+func newHeaderQueueChain(t *testing.T) *chain.Chain {
+	t.Helper()
+	manager, err := chain.NewManager(t.Context(), nil, nil)
+	require.NoError(t, err)
+	return manager.PrimaryChain()
+}
+
 func buildBodySizedChain(
 	t *testing.T,
 	headerCount int,
 	bodySize uint64,
 ) *chain.Chain {
 	t.Helper()
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	prevHash := lcommon.NewBlake2b256(nil)
 	for i := range headerCount {
 		hash := lcommon.NewBlake2b256(
@@ -133,74 +140,55 @@ func TestAwaitChainsyncHeaderCapacityBoundsAdmittedWork(t *testing.T) {
 		admittedHeadroom,
 	))
 
-	chainManager, err := chain.NewManager(context.Background(), nil, nil)
-	require.NoError(t, err)
-	atLimitChain := chainManager.PrimaryChain()
-	blocks, err := testfixtures.GenerateConwayChain(capacity - admittedHeadroom)
-	require.NoError(t, err)
-	for _, block := range blocks {
-		require.NoError(t, atLimitChain.AddBlockHeader(
-			context.Background(),
-			block.Header(),
-		))
-	}
-	waiting := make(chan struct{}, 1)
-	atLimit := &LedgerState{
-		chain:                       atLimitChain,
-		activeBlockfetchRequestDone: make(chan struct{}),
-		chainsyncCapacityWaitHook: func() {
-			select {
-			case waiting <- struct{}{}:
-			default:
-			}
-		},
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- atLimit.AwaitChainsyncHeaderCapacity(
-			context.Background(),
-			admittedHeadroom,
-		)
-	}()
-	// Drain only once the gate has paused. A gate that first checks after
-	// the drain below sees the queue under its pause threshold and returns,
-	// which is the threshold check, not the hysteresis this test is about.
-	testutil.RequireReceive(
-		t,
-		waiting,
-		testutil.AsyncWait,
-		"capacity gate never paused at the bounded threshold",
-	)
-	testutil.RequireNoReceive(
-		t,
-		done,
-		50*time.Millisecond,
-		"capacity gate should stop work at the bounded threshold",
-	)
-	for i := range BlockfetchBatchSize - 1 {
+	synctest.Test(t, func(t *testing.T) {
+		chainManager, err := chain.NewManager(context.Background(), nil, nil)
+		require.NoError(t, err)
+		atLimitChain := chainManager.PrimaryChain()
+		blocks, err := testfixtures.GenerateConwayChain(capacity - admittedHeadroom)
+		require.NoError(t, err)
+		for _, block := range blocks {
+			require.NoError(t, atLimitChain.AddBlockHeader(
+				context.Background(),
+				block.Header(),
+			))
+		}
+		atLimit := &LedgerState{
+			chain:                       atLimitChain,
+			activeBlockfetchRequestDone: make(chan struct{}),
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- atLimit.AwaitChainsyncHeaderCapacity(t.Context(), admittedHeadroom)
+		}()
+
+		// Confirm the gate entered its wait before draining any headers.
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("capacity gate did not wait at the bounded threshold: %v", err)
+		default:
+		}
+		for i := range BlockfetchBatchSize - 1 {
+			require.NoError(t, atLimitChain.AddBlock(t.Context(), blocks[i], nil))
+		}
+
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("capacity gate resumed before a full batch drained: %v", err)
+		default:
+		}
 		require.NoError(t, atLimitChain.AddBlock(
-			context.Background(),
-			blocks[i],
-			nil,
+			t.Context(), blocks[BlockfetchBatchSize-1], nil,
 		))
-	}
-	testutil.RequireNoReceive(
-		t,
-		done,
-		50*time.Millisecond,
-		"capacity gate should retain one-batch hysteresis",
-	)
-	require.NoError(t, atLimitChain.AddBlock(
-		context.Background(),
-		blocks[BlockfetchBatchSize-1],
-		nil,
-	))
-	require.NoError(t, testutil.RequireReceive(
-		t,
-		done,
-		time.Second,
-		"a drained header batch should resume ChainSync",
-	))
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("a drained header batch did not resume ChainSync")
+		}
+	})
 }
 
 func TestAwaitChainsyncHeaderCapacityResumesAfterFetchCleanup(t *testing.T) {
@@ -226,7 +214,7 @@ func TestAwaitChainsyncHeaderCapacityResumesAfterFetchCleanup(t *testing.T) {
 func TestAwaitChainsyncHeaderCapacityRejectsExhaustedBudget(t *testing.T) {
 	t.Parallel()
 
-	ls := &LedgerState{chain: &chain.Chain{}}
+	ls := &LedgerState{chain: newHeaderQueueChain(t)}
 	capacity := chain.DefaultMaxQueuedHeaders - BlockfetchBatchSize*4
 	require.ErrorContains(t, ls.AwaitChainsyncHeaderCapacity(
 		context.Background(),
@@ -578,7 +566,7 @@ func TestStartQueuedBlockfetchCancelsPriorRequestWaitDuringShutdown(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -646,7 +634,7 @@ func TestStartQueuedBlockfetchDrainsPriorRequestBeforeConnectionReuse(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -726,7 +714,7 @@ func TestStartQueuedBlockfetchDrainsPriorRequestBeforeConnectionReuse(
 func TestBlockfetchBatchDoneDoesNotBlockSubscriberOnContinuation(t *testing.T) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	for blockNumber := uint64(1); blockNumber <= 2; blockNumber++ {
 		prevHash := lcommon.NewBlake2b256(nil)
 		if blockNumber > 1 {
@@ -861,7 +849,7 @@ func TestBlockfetchContinuationRetargetsSelection(t *testing.T) {
 			primary := testChainsyncConnId(6200, 3002)
 			retry := testChainsyncConnId(6200, 3003)
 
-			testChain := &chain.Chain{}
+			testChain := newHeaderQueueChain(t)
 			require.NoError(
 				t,
 				testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -938,7 +926,7 @@ func TestBlockfetchRetargetPreservesConcurrentSelection(t *testing.T) {
 	starting := testChainsyncConnId(6300, 3002)
 	switched := testChainsyncConnId(6300, 3003)
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -992,7 +980,7 @@ func newNoBlocksLedgerState(
 	headerLabel string,
 ) (*LedgerState, *int, chan event.ChainsyncResyncEvent) {
 	t.Helper()
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -1400,7 +1388,7 @@ func TestHandleEventBlockfetchBatchDoneStopsRepeatingEmptyBatches(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -1501,7 +1489,7 @@ func TestHandleEventBlockfetchBatchDoneEmptyBatchStreakResetsOnProgress(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -1596,7 +1584,7 @@ func TestStartQueuedBlockfetchSkipsDispatchWhenCanceledBeforeDispatch(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -1939,7 +1927,7 @@ func TestBlockfetchRefusedPromotionKeepsQueuedRequestReserved(
 
 	// A rollback after request 2 was pre-queued makes it stale, so promotion
 	// refuses it once request 1 completes having applied a block.
-	ls.blockfetchRollbackGeneration.Add(1)
+	ls.chainRollbackGeneration.Add(1)
 
 	ls.chainsyncBlockfetchMutex.Lock()
 	ls.batchBlocksApplied = 1
@@ -2095,7 +2083,7 @@ func TestHandleConnectionClosedReleasesEveryPipelinedRequest(t *testing.T) {
 
 	connId := testChainsyncConnId(6322, 3001)
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -3080,10 +3068,10 @@ func TestRecoverPeerHeaderHistoryPathWorkIsLinear(t *testing.T) {
 		return true, ^uint64(0)
 	}
 	lookupCalls := 0
-	fixture.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
 		lookupCalls++
-		return models.Block{}, models.ErrBlockNotFound
-	}
+		return nil
+	})
 	const headerCount = 2000
 	prevHash := testHashBytes("unresolved-root")
 	for i := range headerCount {
@@ -3123,10 +3111,10 @@ func TestRecoverPeerHeaderHistoryPathWorkHonorsDepthLimit(t *testing.T) {
 
 	fixture := newChainsyncRollbackFixture(t)
 	lookupCalls := 0
-	fixture.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
 		lookupCalls++
-		return models.Block{}, models.ErrBlockNotFound
-	}
+		return nil
+	})
 	peerLookupCalls := 0
 	limit := fixture.ls.peerHeaderHistoryLimit()
 	fixture.ls.config.PeerHeaderLookupFunc = func(
@@ -3169,18 +3157,7 @@ func TestRecoverPeerHeaderHistoryPathWorkHonorsDepthLimit(t *testing.T) {
 func TestPeerHeaderForkPathCoversQueuedCatchupWindow(t *testing.T) {
 	t.Parallel()
 
-	fixture := newChainsyncRollbackFixture(t)
-	fixture.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
-		if bytes.Equal(hash, fixture.currentTip.Point.Hash) {
-			return models.Block{
-				Hash:   fixture.currentTip.Point.Hash,
-				Slot:   fixture.currentTip.Point.Slot,
-				Number: fixture.currentTip.BlockNumber,
-				Type:   uint(gledger.BlockTypeBabbage),
-			}, nil
-		}
-		return models.Block{}, models.ErrBlockNotFound
-	}
+	fixture := newBabbageForkPathFixture(t)
 	headerCount := fixture.ls.allowedQueuedHeaders()
 	require.Greater(t, headerCount, maxPeerHeaderHistoryPerConn)
 	headers := make([]mockHeader, headerCount)
@@ -3232,9 +3209,6 @@ func TestFindPeerForkPathCachedTreatsMalformedRetainedRecordAsMissing(
 	t.Parallel()
 
 	fixture := newChainsyncRollbackFixture(t)
-	fixture.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
-		return models.Block{}, models.ErrBlockNotFound
-	}
 	malformedHash := testHashBytes("malformed-retained-header")
 	history := &peerHeaderChain{
 		byHash: map[string]peerHeaderRecord{
@@ -3284,16 +3258,10 @@ func TestFindPeerForkPathCachedPreservesShorterSuffixAfterDepthLimit(
 	fixture := newChainsyncRollbackFixture(t)
 	limit := fixture.ls.peerHeaderHistoryLimit()
 	lookupCalls := 0
-	fixture.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
 		lookupCalls++
-		if bytes.Equal(hash, fixture.ancestorTip.Point.Hash) {
-			return models.Block{
-				Hash: fixture.ancestorTip.Point.Hash,
-				Slot: fixture.ancestorTip.Point.Slot,
-			}, nil
-		}
-		return models.Block{}, models.ErrBlockNotFound
-	}
+		return nil
+	})
 	links := make(map[string][]byte, limit)
 	hashes := make([][]byte, limit)
 	for i := range limit {
@@ -3352,16 +3320,10 @@ func TestFindPeerForkPathCachedChargesAndPropagatesCachedSuffix(
 	fixture := newChainsyncRollbackFixture(t)
 	limit := fixture.ls.peerHeaderHistoryLimit()
 	lookupCalls := 0
-	fixture.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
 		lookupCalls++
-		if bytes.Equal(hash, fixture.ancestorTip.Point.Hash) {
-			return models.Block{
-				Hash: fixture.ancestorTip.Point.Hash,
-				Slot: fixture.ancestorTip.Point.Slot,
-			}, nil
-		}
-		return models.Block{}, models.ErrBlockNotFound
-	}
+		return nil
+	})
 	const suffixLength = 128
 	prefixLength := limit - suffixLength
 	links := make(map[string][]byte, limit)
@@ -3436,16 +3398,10 @@ func TestFindPeerForkPathCachedPropagatesMismatchedAncestor(t *testing.T) {
 
 	fixture := newChainsyncRollbackFixture(t)
 	lookupCalls := 0
-	fixture.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
 		lookupCalls++
-		if bytes.Equal(hash, fixture.ancestorTip.Point.Hash) {
-			return models.Block{
-				Hash: fixture.ancestorTip.Point.Hash,
-				Slot: fixture.ancestorTip.Point.Slot,
-			}, nil
-		}
-		return models.Block{}, models.ErrBlockNotFound
-	}
+		return nil
+	})
 	suffixHead := testHashBytes("mismatch-suffix-head")
 	suffixTail := testHashBytes("mismatch-suffix-tail")
 	prefixHead := testHashBytes("mismatch-prefix-head")
@@ -3582,6 +3538,14 @@ func handleEventBlockfetchBlockDeferred(
 	pubs *pendingPublishes,
 ) error {
 	return ls.handleEventBlockfetchBlockDeferredInternal(e, pubs, false)
+}
+
+func pendingBlockfetchBatchForTest(events ...BlockfetchEvent) []pendingBlockfetchEvent {
+	pending := make([]pendingBlockfetchEvent, 0, len(events))
+	for _, e := range events {
+		pending = append(pending, pendingBlockfetchEvent{BlockfetchEvent: e})
+	}
+	return pending
 }
 
 func newTestLedgerStateWithBuffer() (*LedgerState, *bytes.Buffer) {
@@ -3818,7 +3782,7 @@ func newForkExtensionRestartFixture(
 	t *testing.T,
 ) (*LedgerState, *chain.Chain) {
 	t.Helper()
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -4739,12 +4703,13 @@ func TestFindPeerForkPathCachedRejectsAncestorAheadOfTip(t *testing.T) {
 	orphanHash := testHashBytes("cached-orphan-block-ahead-of-tip")
 	orphanSlot := localTip.Point.Slot + 157
 
-	fixture.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
-		if bytes.Equal(hash, orphanHash) {
-			return models.Block{Slot: orphanSlot, Hash: orphanHash}, nil
-		}
-		return models.Block{}, models.ErrBlockNotFound
-	}
+	require.NoError(t, fixture.ls.db.BlockCreate(models.Block{
+		Slot:     orphanSlot,
+		Hash:     orphanHash,
+		Number:   localTip.BlockNumber + 1,
+		PrevHash: localTip.Point.Hash,
+		Cbor:     []byte{0x80},
+	}, nil))
 	headPoint := ocommon.NewPoint(orphanSlot+1, testHashBytes("cached-peer-child"))
 	headEvent := ChainsyncEvent{
 		ConnectionId: testChainsyncConnId(6304, 3001),
@@ -5042,24 +5007,16 @@ func (p pastHorizonSlotTimeProvider) SlotToTime(
 func newFutureHeaderTestLedger(
 	t *testing.T,
 	systemStart time.Time,
-	now time.Time,
-) (*LedgerState, *[]time.Duration) {
+) *LedgerState {
 	t.Helper()
 	provider := newMockSlotTimeProvider(systemStart, time.Second, 100)
-	clock := NewSlotClock(provider, DefaultSlotClockConfig())
-	clock.nowFunc = func() time.Time { return now }
-	waits := make([]time.Duration, 0, 1)
-	clock.waitFunc = func(_ context.Context, delay time.Duration) error {
-		waits = append(waits, delay)
-		return nil
-	}
 	return &LedgerState{
-		slotClock: clock,
+		slotClock: NewSlotClock(provider, DefaultSlotClockConfig()),
 		ctx:       t.Context(),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
-	}, &waits
+	}
 }
 
 func futureHeaderEvent(slot uint64, arrival time.Time) ChainsyncEvent {
@@ -5077,129 +5034,118 @@ func futureHeaderEvent(slot uint64, arrival time.Time) ChainsyncEvent {
 func TestAwaitChainsyncHeaderAdmissionBoundaries(t *testing.T) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-
-	t.Run("current header is accepted immediately", func(t *testing.T) {
-		arrival := systemStart.Add(100 * time.Second)
-		ls, waits := newFutureHeaderTestLedger(t, systemStart, arrival)
-
-		accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
-			futureHeaderEvent(100, arrival),
-		)
-		require.NoError(t, err)
-		require.True(t, accepted)
-		require.Empty(t, *waits)
-	})
-
-	t.Run("clock skew boundary waits until onset", func(t *testing.T) {
-		arrival := systemStart.Add(100 * time.Second)
-		ls, waits := newFutureHeaderTestLedger(t, systemStart, arrival)
-
-		accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
-			futureHeaderEvent(102, arrival),
-		)
-		require.NoError(t, err)
-		require.True(t, accepted)
-		require.Equal(t, []time.Duration{2 * time.Second}, *waits)
-	})
-
-	t.Run(
-		"beyond skew is deliberately dropped despite processing delay",
-		func(t *testing.T) {
-			arrival := systemStart.Add(100*time.Second - time.Nanosecond)
-			processTime := systemStart.Add(103 * time.Second)
-			ls, waits := newFutureHeaderTestLedger(t, systemStart, processTime)
-
-			accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
-				futureHeaderEvent(102, arrival),
-			)
-			require.NoError(t, err)
-			require.False(t, accepted)
-			require.Empty(t, *waits)
+	for _, tc := range []struct {
+		name               string
+		processOffset      time.Duration
+		arrivalOffset      time.Duration
+		slot               uint64
+		arrivalPastHorizon bool
+		noArrival          bool
+		accepted           bool
+		wait               time.Duration
+	}{
+		{
+			name:          "current header is accepted immediately",
+			processOffset: 100 * time.Second,
+			arrivalOffset: 100 * time.Second,
+			slot:          100,
+			accepted:      true,
 		},
-	)
-
-	t.Run(
-		"processing delay does not change arrival judgment",
-		func(t *testing.T) {
-			arrival := systemStart.Add(101 * time.Second)
-			processTime := systemStart.Add(103 * time.Second)
-			ls, waits := newFutureHeaderTestLedger(t, systemStart, processTime)
-
-			accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
-				futureHeaderEvent(102, arrival),
-			)
-			require.NoError(t, err)
-			require.True(t, accepted)
-			require.Empty(t, *waits)
+		{
+			name:          "clock skew boundary waits until onset",
+			processOffset: 100 * time.Second,
+			arrivalOffset: 100 * time.Second,
+			slot:          102,
+			accepted:      true,
+			wait:          2 * time.Second,
 		},
-	)
-
-	t.Run(
-		"historical catch-up does not convert queued arrival time",
-		func(t *testing.T) {
-			arrival := systemStart.Add(1_000_000 * time.Second)
-			ls, waits := newFutureHeaderTestLedger(t, systemStart, arrival)
-			ls.slotClock.provider = arrivalPastHorizonSlotTimeProvider{
-				SlotTimeProvider: ls.slotClock.provider,
-			}
-
-			accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
-				futureHeaderEvent(900, arrival),
-			)
-			require.NoError(t, err)
-			require.True(t, accepted)
-			require.Empty(t, *waits)
+		{
+			name:          "beyond skew still drops after processing delay",
+			processOffset: 103 * time.Second,
+			arrivalOffset: 100*time.Second - time.Nanosecond,
+			slot:          102,
 		},
-	)
-
-	t.Run(
-		"synthetic event without arrival remains compatible",
-		func(t *testing.T) {
-			now := systemStart.Add(100 * time.Second)
-			ls, waits := newFutureHeaderTestLedger(t, systemStart, now)
-
-			accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
-				futureHeaderEvent(10_000, time.Time{}),
-			)
-			require.NoError(t, err)
-			require.True(t, accepted)
-			require.Empty(t, *waits)
+		{
+			name:          "processing delay does not change arrival judgment",
+			processOffset: 103 * time.Second,
+			arrivalOffset: 101 * time.Second,
+			slot:          102,
+			accepted:      true,
 		},
-	)
+		{
+			name:               "historical catch-up skips queued arrival conversion",
+			processOffset:      1_000_000 * time.Second,
+			arrivalOffset:      1_000_000 * time.Second,
+			slot:               900,
+			arrivalPastHorizon: true,
+			accepted:           true,
+		},
+		{
+			name:          "synthetic event without arrival remains compatible",
+			processOffset: 100 * time.Second,
+			noArrival:     true,
+			slot:          10_000,
+			accepted:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				systemStart := now.Add(-tc.processOffset)
+				ls := newFutureHeaderTestLedger(t, systemStart)
+				if tc.arrivalPastHorizon {
+					ls.slotClock.provider = arrivalPastHorizonSlotTimeProvider{
+						SlotTimeProvider: ls.slotClock.provider,
+					}
+				}
+				var arrival time.Time
+				if !tc.noArrival {
+					arrival = systemStart.Add(tc.arrivalOffset)
+				}
+				accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
+					futureHeaderEvent(tc.slot, arrival),
+				)
+				require.NoError(t, err)
+				require.Equal(t, tc.accepted, accepted)
+				require.Equal(t, tc.wait, time.Since(now))
+			})
+		})
+	}
 }
 
 func TestAwaitChainsyncHeaderAdmissionPropagatesCancellation(t *testing.T) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
-	ls.slotClock.waitFunc = func(context.Context, time.Duration) error {
-		return context.Canceled
-	}
+	synctest.Test(t, func(t *testing.T) {
+		arrival := time.Now()
+		ls := newFutureHeaderTestLedger(t, arrival.Add(-100*time.Second))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := awaitAdmissionAsync(ctx, ls, futureHeaderEvent(101, arrival))
 
-	accepted, err := ls.AwaitChainsyncHeaderAdmission(
-		t.Context(),
-		futureHeaderEvent(101, arrival),
-	)
-	require.False(t, accepted)
-	require.ErrorIs(t, err, context.Canceled)
+		synctest.Wait()
+		require.Zero(t, len(done), "admission must still be waiting for onset")
+		cancel()
+		got := <-done
+		require.False(t, got.accepted)
+		require.ErrorIs(t, got.err, context.Canceled)
+		require.Zero(t, time.Since(arrival))
+	})
 }
 
 func TestAwaitChainsyncHeaderAdmissionFailsClosedOnNilContext(t *testing.T) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
-
-	accepted, err := ls.AwaitChainsyncHeaderAdmission(
-		nil,
-		futureHeaderEvent(101, arrival),
-	)
-	require.False(t, accepted)
-	require.EqualError(t, err, "chainsync header admission context is nil")
+	synctest.Test(t, func(t *testing.T) {
+		arrival := time.Now()
+		ls := newFutureHeaderTestLedger(t, arrival.Add(-100*time.Second))
+		accepted, err := ls.AwaitChainsyncHeaderAdmission(
+			nil,
+			futureHeaderEvent(101, arrival),
+		)
+		require.False(t, accepted)
+		require.EqualError(t, err, "chainsync header admission context is nil")
+	})
 }
 
 func TestAwaitChainsyncHeaderAdmissionFailsClosedOnConversionError(
@@ -5207,84 +5153,73 @@ func TestAwaitChainsyncHeaderAdmissionFailsClosedOnConversionError(
 ) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-	arrival := systemStart.Add(100 * time.Second)
-	ls, waits := newFutureHeaderTestLedger(t, systemStart, arrival)
-	wantErr := errors.New("slot conversion unavailable")
-	ls.slotClock.provider = failingSlotTimeProvider{
-		SlotTimeProvider: ls.slotClock.provider,
-		rejectedSlot:     101,
-		err:              wantErr,
-	}
-
-	accepted, err := ls.AwaitChainsyncHeaderAdmission(
-		t.Context(),
-		futureHeaderEvent(101, arrival),
-	)
-	require.False(t, accepted)
-	require.ErrorIs(t, err, wantErr)
-	require.Empty(t, *waits)
+	synctest.Test(t, func(t *testing.T) {
+		arrival := time.Now()
+		ls := newFutureHeaderTestLedger(t, arrival.Add(-100*time.Second))
+		wantErr := errors.New("slot conversion unavailable")
+		ls.slotClock.provider = failingSlotTimeProvider{
+			SlotTimeProvider: ls.slotClock.provider,
+			rejectedSlot:     101,
+			err:              wantErr,
+		}
+		accepted, err := ls.AwaitChainsyncHeaderAdmission(
+			t.Context(),
+			futureHeaderEvent(101, arrival),
+		)
+		require.False(t, accepted)
+		require.ErrorIs(t, err, wantErr)
+		require.Zero(t, time.Since(arrival))
+	})
 }
 
 func TestFutureHeaderWaitDoesNotHoldChainsyncMutex(t *testing.T) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
-	waiting := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan error, 1)
-	ls.slotClock.waitFunc = func(context.Context, time.Duration) error {
-		close(waiting)
-		<-release
-		return nil
-	}
-	go func() {
-		e := futureHeaderEvent(101, arrival)
-		accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(), e)
-		if err == nil && !accepted {
-			err = errors.New("header was not accepted")
-		}
-		done <- err
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		arrival := time.Now()
+		ls := newFutureHeaderTestLedger(t, arrival.Add(-100*time.Second))
+		done := awaitAdmissionAsync(
+			t.Context(), ls, futureHeaderEvent(101, arrival),
+		)
 
-	<-waiting
-	mutexAvailable := ls.chainsyncMutex.TryLock()
-	if mutexAvailable {
-		ls.chainsyncMutex.Unlock()
-	}
-	close(release)
-	require.NoError(t, <-done)
-	require.True(t, mutexAvailable,
-		"peer-local slot wait must not hold the node-wide chainsync mutex")
+		synctest.Wait()
+		require.Zero(t, len(done), "admission must still be waiting for onset")
+		mutexAvailable := ls.chainsyncMutex.TryLock()
+		if mutexAvailable {
+			ls.chainsyncMutex.Unlock()
+		}
+		require.True(t, mutexAvailable,
+			"peer-local slot wait must not hold the node-wide chainsync mutex")
+		got := <-done
+		require.NoError(t, got.err)
+		require.True(t, got.accepted)
+		require.Equal(t, time.Second, time.Since(arrival))
+	})
 }
 
 func TestAwaitChainsyncHeaderAdmissionUsesCrossEraSlotOnset(t *testing.T) {
 	t.Parallel()
 
-	ls := crossEraLedger(t)
-	provider := newSlotTimeConverterProvider(ls.timeConv())
-	clock := NewSlotClock(provider, DefaultSlotClockConfig())
-	boundary, err := provider.SlotToTime(200)
-	require.NoError(t, err)
-	arrival := boundary.Add(-defaultHeaderClockSkew)
-	clock.nowFunc = func() time.Time { return arrival }
-	var waited time.Duration
-	clock.waitFunc = func(_ context.Context, delay time.Duration) error {
-		waited = delay
-		return nil
-	}
-	ls.slotClock = clock
-	ls.ctx = t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		ls := crossEraLedger(t)
+		provider := newSlotTimeConverterProvider(ls.timeConv())
+		ls.slotClock = NewSlotClock(provider, DefaultSlotClockConfig())
+		ls.ctx = t.Context()
 
-	accepted, err := ls.AwaitChainsyncHeaderAdmission(
-		t.Context(),
-		futureHeaderEvent(200, arrival),
-	)
-	require.NoError(t, err)
-	require.True(t, accepted)
-	require.Equal(t, defaultHeaderClockSkew, waited)
+		boundary, err := provider.SlotToTime(200)
+		require.NoError(t, err)
+		arrival := boundary.Add(-defaultHeaderClockSkew)
+		// Advance the simulated clock to the fixture's absolute era boundary.
+		time.Sleep(time.Until(arrival))
+		require.True(t, arrival.Equal(time.Now()))
+		accepted, err := ls.AwaitChainsyncHeaderAdmission(
+			t.Context(),
+			futureHeaderEvent(200, arrival),
+		)
+		require.NoError(t, err)
+		require.True(t, accepted)
+		require.Equal(t, defaultHeaderClockSkew, time.Since(arrival))
+	})
 }
 
 // Both Byron header kinds share the peer admission gate, before PBFT validation.
@@ -5295,131 +5230,84 @@ func TestByronHeaderAdmissionClockSkew(t *testing.T) {
 	main.ConsensusData.SlotId.Epoch = 1
 	ebb := &byron.ByronEpochBoundaryBlockHeader{}
 	ebb.ConsensusData.Epoch = 1
-	start := time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)
 	blocks := map[string]gledger.Block{
 		"main": &byron.ByronMainBlock{BlockHeader: main},
 		"ebb":  &byron.ByronEpochBoundaryBlock{BlockHeader: ebb},
 	}
 	for name, block := range blocks {
 		header := block.Header()
-		t.Run(name, func(t *testing.T) {
-			for _, early := range []time.Duration{1999 * time.Millisecond, 2 * time.Second, 2001 * time.Millisecond} {
-				t.Run(early.String(), func(t *testing.T) {
-					provider := newMockSlotTimeProvider(
-						start,
-						20*time.Second,
-						21600,
+		for _, early := range []time.Duration{
+			1999 * time.Millisecond,
+			2 * time.Second,
+			2001 * time.Millisecond,
+		} {
+			t.Run(name+"/"+early.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const slotLength = 20 * time.Second
+					arrival := time.Now()
+					onset := arrival.Add(early)
+					slotOffset := time.Duration(header.SlotNumber()) * slotLength
+					start := onset.Add(-slotOffset)
+					ls := newFutureHeaderTestLedger(t, start)
+					ls.slotClock.provider = newMockSlotTimeProvider(
+						start, slotLength, 21600,
 					)
-					onset, err := provider.SlotToTime(header.SlotNumber())
-					require.NoError(t, err)
-					arrival := onset.Add(-early)
-					ls, _ := newFutureHeaderTestLedger(t, start, arrival)
-					ls.slotClock.provider = provider
-					now := arrival
-					ls.slotClock.nowFunc = func() time.Time { return now }
 					require.Error(
 						t,
 						ls.validateByronPBFTCurrentSlot(block),
-						"PBFT must not apply a future block, even within the allowance",
+						"PBFT must wait for a future block's onset",
 					)
-					waiting := make(chan time.Duration, 1)
-					release := make(chan struct{})
-					ctx, cancel := context.WithCancel(t.Context())
-					defer cancel()
-					ls.slotClock.waitFunc = func(ctx context.Context, delay time.Duration) error {
-						waiting <- delay
-						select {
-						case <-release:
-							now = onset
-							return nil
-						case <-ctx.Done():
-							return ctx.Err()
-						}
+					done := awaitAdmissionAsync(t.Context(), ls, ChainsyncEvent{
+						BlockHeader: header, ArrivalTime: arrival,
+						Point: ocommon.NewPoint(header.SlotNumber(), nil),
+					})
+					wantAccepted := early <= 2*time.Second
+					if wantAccepted {
+						time.Sleep(early - time.Nanosecond)
+						synctest.Wait()
+						require.Zero(t, len(done), "admitted before slot onset")
 					}
-					type result struct {
-						accepted bool
-						err      error
-					}
-					done := make(chan result, 1)
-					go func() {
-						accepted, err := ls.AwaitChainsyncHeaderAdmission(
-							ctx,
-							ChainsyncEvent{
-								BlockHeader: header, ArrivalTime: arrival,
-								Point: ocommon.NewPoint(
-									header.SlotNumber(),
-									nil,
-								),
-							},
-						)
-						done <- result{accepted, err}
-					}()
-					if early <= 2*time.Second {
-						delay := testutil.RequireReceive(
-							t,
-							waiting,
-							time.Second,
-							"Byron header must be deferred until slot onset",
-						)
-						require.Equal(t, early, delay)
-						select {
-						case <-done:
-							t.Fatal(
-								"future Byron header admitted before slot onset",
-							)
-						default:
-						}
-						close(release)
-					}
-					got := testutil.RequireReceive(
-						t,
-						done,
-						time.Second,
-						"Byron admission result",
-					)
+					got := <-done
 					require.NoError(t, got.err)
-					require.Equal(t, early <= 2*time.Second, got.accepted)
-					if got.accepted {
-						require.NoError(
-							t,
-							ls.validateByronPBFTCurrentSlot(block),
-						)
-						require.Equal(
-							t,
-							onset,
-							now,
-							"admission must finish only at slot onset",
-						)
+					require.Equal(t, wantAccepted, got.accepted)
+					if wantAccepted {
+						require.NoError(t, ls.validateByronPBFTCurrentSlot(block))
+						require.Equal(t, onset, time.Now(),
+							"admission must finish at slot onset")
 					} else {
-						require.Empty(t, waiting, "beyond-skew headers must be rejected without waiting")
+						require.Zero(t, time.Since(arrival),
+							"beyond-skew headers must be rejected without waiting")
 					}
 				})
-			}
-		})
+			})
+		}
 	}
 }
 
 func TestByronCurrentSlotUsesHeaderOnset(t *testing.T) {
 	t.Parallel()
-	start := time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)
-	header := &byron.ByronEpochBoundaryBlockHeader{}
-	block := &byron.ByronEpochBoundaryBlock{BlockHeader: header}
-	ls, _ := newFutureHeaderTestLedger(t, start, start.Add(-time.Millisecond))
-	// Before genesis, TimeToSlot clamps to zero. Slot equality must not permit
-	// the epoch-zero EBB to be applied before its wall-clock onset.
-	require.Error(
-		t,
-		ls.validateByronPBFTCurrentSlot(block),
-		"epoch-zero EBB must not apply before system start",
-	)
-	ls.slotClock.nowFunc = func() time.Time { return start }
-	require.NoError(t, ls.validateByronPBFTCurrentSlot(block))
-	// A known historical onset remains usable when the current time is beyond
-	// the forecast horizon; validating it must not require forecasting now.
-	ls.slotClock.provider = arrivalPastHorizonSlotTimeProvider{
-		ls.slotClock.provider,
-	}
-	require.NoError(t, ls.validateByronPBFTCurrentSlot(block))
+
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now().Add(time.Millisecond)
+		header := &byron.ByronEpochBoundaryBlockHeader{}
+		block := &byron.ByronEpochBoundaryBlock{BlockHeader: header}
+		ls := newFutureHeaderTestLedger(t, start)
+		// Before genesis, TimeToSlot clamps to zero. Slot equality must not
+		// permit the epoch-zero EBB to be applied before its onset.
+		require.Error(
+			t,
+			ls.validateByronPBFTCurrentSlot(block),
+			"epoch-zero EBB must not apply before system start",
+		)
+		time.Sleep(time.Until(start))
+		require.NoError(t, ls.validateByronPBFTCurrentSlot(block))
+		// Validating a known onset does not require forecasting the current
+		// wall-clock slot.
+		ls.slotClock.provider = arrivalPastHorizonSlotTimeProvider{
+			ls.slotClock.provider,
+		}
+		require.NoError(t, ls.validateByronPBFTCurrentSlot(block))
+	})
 }
 
 // TestHandleEventChainsyncRollbackToBlockTipDoesNotPublishLedgerRollback
@@ -5733,7 +5621,7 @@ func TestHandleEventBlockfetchBlockKeepsAdmissionCryptoWhenPipelineValidates(
 	ls, _ := newEligibilityTestLedger(t, tb.epochNonce)
 	ls.validationEnabled = true
 	ls.currentTip.Point.Slot = tb.block.SlotNumber() - 1
-	ls.chain = &chain.Chain{}
+	ls.chain = newHeaderQueueChain(t)
 	connId := ouroboros.ConnectionId{
 		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
@@ -5812,7 +5700,7 @@ func TestHandleEventBlockfetchBlockRecordsAdmissionVerification(t *testing.T) {
 			}
 			ls.validationEnabled = true
 			ls.currentTip.Point.Slot = tb.block.SlotNumber() - 1
-			ls.chain = &chain.Chain{}
+			ls.chain = newHeaderQueueChain(t)
 			connId := ouroboros.ConnectionId{
 				LocalAddr: &net.TCPAddr{
 					IP: net.ParseIP("127.0.0.1"), Port: 6002,
@@ -5867,7 +5755,7 @@ func TestHandleEventBlockfetchBlockRejectsInvalidOpCertWhenPipelineValidates(
 	ls, _ := newEligibilityTestLedger(t, tb.epochNonce)
 	ls.validationEnabled = true
 	ls.currentTip.Point.Slot = tb.block.SlotNumber() - 1
-	ls.chain = &chain.Chain{}
+	ls.chain = newHeaderQueueChain(t)
 	connId := ouroboros.ConnectionId{
 		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6001},
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
@@ -6790,19 +6678,10 @@ func TestPinnedForkCandidateFetchAvoidsGenerationLockDeadlock(t *testing.T) {
 	resyncCh := subscribeChainsyncResync(t, bus)
 
 	truncateEntered := make(chan struct{}, 1)
-	ls.rollbackTruncateAfterSlotFunc = func(
-		point ocommon.Point,
-		trustSlot uint64,
-		txn ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
+	observeLedgerTruncation(ls, func() error {
 		truncateEntered <- struct{}{}
-		return ls.db.TruncateAfterSlot(
-			ls.lifecycleContext(),
-			point,
-			trustSlot,
-			dbadapter.Unwrap(txn),
-		)
-	}
+		return nil
+	})
 	requestStarted := make(chan struct{}, 1)
 	ls.config.BlockfetchRequestRangeFunc = func(
 		_ ouroboros.ConnectionId,
@@ -7288,7 +7167,7 @@ func TestChainsyncHeaderAtMithrilSlotOffCertifiedChainDoesNotAdvanceFrontier(
 
 	header := mockHeader{slot: 1000, blockNumber: 100}
 	point := ocommon.NewPoint(header.SlotNumber(), header.Hash().Bytes())
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	ls := &LedgerState{
 		validationEnabled:            true,
 		mithrilLedgerSlot:            point.Slot,
@@ -7342,7 +7221,7 @@ func TestBlockfetchHeaderVerificationFailurePublishesRecycleEvent(
 		validationEnabled:            true,
 		activeBlockfetchConnId:       connId,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
-		chain:                        &chain.Chain{},
+		chain:                        newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			EventBus: bus,
@@ -7390,7 +7269,7 @@ func TestBlockfetchHeaderVerificationRunsRegardlessOfValidationEnabled(
 		validationEnabled:            false,
 		activeBlockfetchConnId:       connId,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
-		chain:                        &chain.Chain{},
+		chain:                        newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -7424,7 +7303,7 @@ func TestBlockfetchHeaderVerificationRunsAtMithrilSlotOffCertifiedChain(
 		mithrilLedgerSlot:            targetSlot,
 		activeBlockfetchConnId:       connId,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
-		chain:                        &chain.Chain{},
+		chain:                        newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -7457,7 +7336,7 @@ func TestBlockfetchStatefulHeaderVerificationDefersUntilLedgerApply(
 	ls.validationEnabled = true
 	ls.activeBlockfetchConnId = connId
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-	ls.chain = &chain.Chain{}
+	ls.chain = newHeaderQueueChain(t)
 
 	point := ocommon.NewPoint(tb.block.SlotNumber(), tb.block.Hash().Bytes())
 	err := handleEventBlockfetchBlockDeferred(ls, BlockfetchEvent{
@@ -7509,7 +7388,7 @@ func TestBlockfetchSkipsHeaderCryptoForVerifiedNonHeadQueuedHeader(
 			ls.validationEnabled = true
 			ls.activeBlockfetchConnId = connId
 			ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-			ls.chain = &chain.Chain{}
+			ls.chain = newHeaderQueueChain(t)
 
 			fetched := tb.block.Header()
 			head := mockHeader{
@@ -7590,7 +7469,7 @@ func TestBlockfetchHeaderVerificationEmptyEpochNonceDefersNotFails(
 	ls.validationEnabled = true
 	ls.activeBlockfetchConnId = connId
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-	ls.chain = &chain.Chain{}
+	ls.chain = newHeaderQueueChain(t)
 
 	block := &mockBabbageBlock{slot: targetSlot}
 	point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
@@ -7935,7 +7814,7 @@ func TestFlushPendingBlockfetchNonExtendingFloodRecyclesConnection(
 			Point:        ocommon.NewPoint(block.slot, hash),
 		})
 	}
-	ls.pendingBlockfetchEvents = events
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(events...)
 
 	err := ls.flushPendingBlockfetchBlocksDeferred(nil)
 	require.NoError(
@@ -8012,7 +7891,7 @@ func TestFlushPendingBlockfetchNonExtendingHandfulNotRecycled(t *testing.T) {
 			Point:        ocommon.NewPoint(block.slot, hash),
 		})
 	}
-	ls.pendingBlockfetchEvents = events
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(events...)
 
 	require.NoError(t, ls.flushPendingBlockfetchBlocksDeferred(nil))
 
@@ -8497,11 +8376,8 @@ func TestForkCandidateValidationDoesNotConsumeDeferredHeaderMarker(
 	t.Parallel()
 
 	point := ocommon.NewPoint(42, testHashBytes("deferred-fork-candidate"))
-	ls := &LedgerState{
-		deferredHeaderValidation: map[string]ouroboros.ConnectionId{
-			headerValidationPointKey(point): {},
-		},
-	}
+	ls := &LedgerState{}
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 	required, _, err := ls.deferredHeaderValidationRequiredWithMode(
 		point, false,
 	)
@@ -8606,9 +8482,9 @@ func TestHandleEventChainsyncRollbackRejectsBelowMithrilBoundary(
 	fixture.ls.shadowBlockfetchConnId = fixture.connId
 	fixture.ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 	fixture.ls.chainsyncBlockfetchTimeoutTimer = timer
-	fixture.ls.pendingBlockfetchEvents = []BlockfetchEvent{
-		{Point: fixture.currentTip.Point},
-	}
+	fixture.ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(
+		BlockfetchEvent{Point: fixture.currentTip.Point},
+	)
 
 	resyncCh := make(chan event.ChainsyncResyncEvent, 1)
 	subId := bus.SubscribeFunc(
@@ -9774,9 +9650,9 @@ func TestTryResolveForkPropagatesAncestorLookupError(t *testing.T) {
 
 	fixture := newChainsyncRollbackFixture(t)
 	ancestorLookupErr := errors.New("ancestor lookup failed")
-	fixture.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
-		return models.Block{}, ancestorLookupErr
-	}
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
+		return ancestorLookupErr
+	})
 
 	forkHash := testHashBytes("lookup-error-fork-block")
 	header := mockHeader{
@@ -9824,9 +9700,9 @@ func TestHandleEventChainsyncBlockHeaderRestoresMismatchCountOnAncestorLookupErr
 
 	fixture := newChainsyncRollbackFixture(t)
 	ancestorLookupErr := errors.New("ancestor lookup failed")
-	fixture.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
-		return models.Block{}, ancestorLookupErr
-	}
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
+		return ancestorLookupErr
+	})
 	fixture.ls.headerMismatchCounts = map[string]int{connIdKey(fixture.connId): 7}
 
 	forkHash := testHashBytes("handler-lookup-error-fork-block")
@@ -10417,9 +10293,10 @@ func TestRecoverAfterLocalRollbackRevalidatesRetainedHeader(t *testing.T) {
 	f.ls.metrics.init(prometheus.NewRegistry())
 	nonce := bytes.Repeat([]byte{0x31}, 32)
 	blockNumber := ancestor.BlockNumber + 1
+	const oldSequence, newSequence = 7, 8
 	tb := createTestBlockWithNonceAtSlotsAndBlockNumber(
-		t, [32]byte{81}, nonce, ancestor.Point.Slot+1, ancestor.Point.Slot+200, ancestor.Point.Hash,
-		&blockNumber, tamperNone,
+		t, [32]byte{81}, nonce, ancestor.Point.Slot+1, ancestor.Point.Slot+200,
+		ancestor.Point.Hash, &blockNumber, tamperNone, newSequence,
 	)
 	f.ls.currentEra = eras.BabbageEraDesc
 	f.ls.currentPParams = &babbage.BabbageProtocolParameters{ProtocolMajor: 7}
@@ -10430,6 +10307,10 @@ func TestRecoverAfterLocalRollbackRevalidatesRetainedHeader(t *testing.T) {
 	seedBlockPoolRegistration(t, f.ls.db, tb.block)
 	pool := tb.block.IssuerVkey().Hash()
 	seedPoolStakeSnapshot(t, f.ls.db, 4, pool[:], 1_000_000_000)
+	issuer := lcommon.PoolKeyHash(pool)
+	require.NoError(t, seedDB(t, f.ls.db).UpdatePoolOpCertSequence(
+		t.Context(), issuer, oldSequence, ancestor.Point.Slot, nil,
+	))
 	f.ls.publishSnapshotsLocked()
 	header := tb.block.Header()
 	generation, err := f.ls.ValidatePeerChainSelectionHeaderCryptoWithGeneration(
@@ -10468,17 +10349,23 @@ func TestRecoverAfterLocalRollbackRevalidatesRetainedHeader(t *testing.T) {
 	f.ls.forkHeaderNonceCacheMutex.Lock()
 	f.ls.forkHeaderPathCache = nil
 	f.ls.forkHeaderNonceCacheMutex.Unlock()
-	checked := make(chan struct{})
+	checked := make(chan uint64, 1)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(unblock)
-	var paused atomic.Bool
-	f.ls.peerForkOpCertCheckedHook = func() {
-		if paused.CompareAndSwap(false, true) {
-			close(checked)
-			<-release
-		}
+	var readOnce sync.Once
+	f.ls.ldb = observingPeerForkOpCertDB{
+		LedgerDB: f.ls.ledgerDB(),
+		afterRead: func(pool lcommon.PoolKeyHash, slot, sequence uint64, found bool) {
+			if pool == issuer && slot == ancestor.Point.Slot &&
+				found && sequence == oldSequence {
+				readOnce.Do(func() {
+					checked <- f.ls.CurrentHeaderCryptoVerificationGeneration()
+					<-release
+				})
+			}
+		},
 	}
 	recovered := make(chan LocalRollbackRecoveryResult, 1)
 	go func() {
@@ -10486,8 +10373,15 @@ func TestRecoverAfterLocalRollbackRevalidatesRetainedHeader(t *testing.T) {
 			t.Context(), []ouroboros.ConnectionId{connID}, ancestor.Point,
 		)
 	}()
-	testutil.RequireReceive(t, checked, testutil.AsyncWait,
-		"recovery reached the opcert commit")
+	var checkedGeneration uint64
+	select {
+	case checkedGeneration = <-checked:
+	case early := <-recovered:
+		t.Fatalf("recovery returned %+v before reading the ancestor counter", early)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("recovery did not read the ancestor counter")
+	}
+	require.Greater(t, checkedGeneration, generation)
 	verificationLock := f.ls.peerHeaderVerificationLock(connID)
 	if verificationLock.TryLock() {
 		verificationLock.Unlock()
@@ -10497,6 +10391,9 @@ func TestRecoverAfterLocalRollbackRevalidatesRetainedHeader(t *testing.T) {
 	result = testutil.RequireReceive(t, recovered, testutil.AsyncWait,
 		"recovery completes alongside peer admission")
 	require.True(t, result.Recovered, logs.String())
+	headerPoint := ocommon.NewPoint(header.SlotNumber(), header.Hash().Bytes())
+	require.Equal(t, checkedGeneration,
+		f.ls.chain.QueuedHeaderCryptoVerificationGeneration(headerPoint))
 	f.ls.blockfetchRequestRangeCleanup()
 }
 
@@ -11547,13 +11444,7 @@ func TestProcessChainIteratorRollbackRetainsIntentAfterMetadataTruncationFailure
 		),
 	)
 	injected := errors.New("injected metadata truncation failure")
-	fixture.ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point,
-		uint64,
-		ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, injected
-	}
+	observeLedgerTruncation(fixture.ls, func() error { return injected })
 	err = fixture.ls.processChainIteratorRollback(
 		t.Context(),
 		fixture.ancestorTip.Point,
@@ -11690,13 +11581,7 @@ func TestProcessChainIteratorRollbackUsesCapturedBlocksAfterChainDeletion(
 	putPrimaryChainOnForkBeyondK(t, fixture, "captured-rollback-payload")
 
 	injected := errors.New("injected metadata truncation failure")
-	fixture.ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point,
-		uint64,
-		ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, injected
-	}
+	observeLedgerTruncation(fixture.ls, func() error { return injected })
 	err = fixture.ls.processChainIteratorRollback(
 		t.Context(),
 		fixture.ancestorTip.Point,
@@ -12347,7 +12232,7 @@ func TestHandleEventChainsyncRollbackRejectsDivergentPeerTipAboveMithrilBoundary
 func TestHandleEventBlockfetchBatchDoneAcceptsShadowCompletion(t *testing.T) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -12429,7 +12314,7 @@ func TestHandleEventBlockfetchBatchDoneDropsStaleShadowAfterCleanup(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -12515,7 +12400,7 @@ func TestHandleEventBlockfetchBatchDoneDropsStaleShadowAfterCleanup(
 func TestStartQueuedBlockfetchAfterForkRestartClearsShadowState(t *testing.T) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -12886,7 +12771,7 @@ func TestDetectConnectionSwitchHandsOffQueuedHeadersToNewActiveConnection(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -12914,13 +12799,13 @@ func TestDetectConnectionSwitchHandsOffQueuedHeadersToNewActiveConnection(
 		activeBlockfetchConnId:       connId1,
 		headerPipelineConnId:         connId1,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
-		pendingBlockfetchEvents: []BlockfetchEvent{
-			{
+		pendingBlockfetchEvents: pendingBlockfetchBatchForTest(
+			BlockfetchEvent{
 				ConnectionId: connId1,
 				Block:        &mockBabbageBlock{slot: 2},
 				Point:        ocommon.Point{Slot: 2, Hash: []byte("block-2")},
 			},
-		},
+		),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
@@ -13124,7 +13009,7 @@ func TestHandleChainSwitchAfterCloseRejectsDeadTargetKeepsFrontierHidden(
 	closedConnId := testChainsyncConnId(6000, 3011)
 	activeConnId := &closedConnId
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
@@ -13166,7 +13051,7 @@ func TestHandleChainSwitchRetainsLiveTargetAcrossSubscriberOrdering(
 	targetConnId := testChainsyncConnId(6000, 3031)
 	activeConnId := testChainsyncConnId(6000, 3032)
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
@@ -13198,7 +13083,7 @@ func TestHandoffPipelineOnSwitchDropsStaleQueuedHeadersForNewBufferedPeer(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -13302,7 +13187,7 @@ func TestHandleEventChainsyncIgnoresClosedConnection(t *testing.T) {
 		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 	}
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	ls := &LedgerState{
 		chain: testChain,
 		bufferedHeaderEvents: map[string][]ChainsyncEvent{
@@ -13353,7 +13238,7 @@ func TestHandleEventChainsyncIgnoresFailedBlockfetchPeer(t *testing.T) {
 	t.Parallel()
 
 	connId := testChainsyncConnId(6000, 3001)
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	ls := &LedgerState{
 		chain: testChain,
 		bufferedHeaderEvents: map[string][]ChainsyncEvent{
@@ -13492,7 +13377,7 @@ func TestHandleEventBlockfetchBatchDoneUsesSelectedConnectionAfterSwitch(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -13557,7 +13442,7 @@ func TestHandleEventBlockfetchBatchDoneFallsBackToCurrentConnection(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -13645,7 +13530,7 @@ func TestHandleChainSwitchEventRequestsFreshCursorWhenPeerAheadWithoutHeaders(
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3002},
 	}
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			EventBus: bus,
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -13759,7 +13644,7 @@ func TestHandleChainSwitchEventDoesNotRepeatFreshCursorBeforeHeaders(t *testing.
 	peerConnId := testChainsyncConnId(6000, 3002)
 	reconnectedConnId := testChainsyncConnId(6001, 3002)
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			EventBus: bus,
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -13949,7 +13834,7 @@ func TestHandleChainSwitchEventCyclingPeersRequestsOneFreshCursorEach(
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
 	logs := &syncSafeBuffer{}
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			EventBus: bus,
 			Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
@@ -14106,7 +13991,7 @@ func TestHandleChainSwitchEventCoalescedFreshCursorIsNotRecorded(
 	previousConnId := testChainsyncConnId(6000, 3001)
 	peerConnId := testChainsyncConnId(6000, 3002)
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			EventBus: bus,
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -14278,7 +14163,7 @@ func newChainSwitchFallbackFixture(
 	connId2 := testChainsyncConnId(6000, 3002)
 	connId3 := testChainsyncConnId(6000, 3003)
 	currentConn := connId3
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("stale-hdr")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -14441,7 +14326,7 @@ func TestHandleChainSwitchEventDoesNotResyncInitialPeerSelection(
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 	}
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			EventBus: bus,
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -14482,7 +14367,7 @@ func TestShouldBufferHeaderEventDoesNotPreserveIdleSelectedConnection(
 	}
 
 	ls := &LedgerState{
-		chain:                    &chain.Chain{},
+		chain:                    newHeaderQueueChain(t),
 		selectedBlockfetchConnId: connId1,
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -14528,7 +14413,7 @@ func TestShouldBufferHeaderEventDoesNotRaceDiscardBufferedPeerHeaders(
 	}
 
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -14574,7 +14459,7 @@ func TestDiscardBufferedPeerHeadersDoesNotRaceBufferedHeaderIteration(
 	t.Parallel()
 
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -14662,7 +14547,7 @@ func TestHandleChainSwitchEventReplaysBufferedHeadersForSelectedConnection(
 	}
 	headerHash := lcommon.NewBlake2b256([]byte("hdr-1"))
 	ls := &LedgerState{
-		chain:                &chain.Chain{},
+		chain:                newHeaderQueueChain(t),
 		headerPipelineConnId: connId1,
 		bufferedHeaderEvents: map[string][]ChainsyncEvent{
 			connIdKey(connId2): {{
@@ -14740,7 +14625,7 @@ func TestHandleEventChainsyncBlockHeaderAcceptsCompatibleNonOwnerConnection(
 		slot:        2,
 	}
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -15038,7 +14923,7 @@ func TestHandleEventChainsyncBlockHeaderBuffersIncompatibleNonOwnerConnection(
 		slot:        2,
 	}
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -15108,7 +14993,7 @@ func TestNonOwnerHeaderOverflowStartsStalledBlockfetch(t *testing.T) {
 		requested   []ouroboros.ConnectionId
 	)
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			BlockfetchRequestRangeFunc: func(
@@ -15198,7 +15083,7 @@ func TestNonOwnerHeaderOverflowLeavesInFlightBatchAlone(t *testing.T) {
 		requested   []ouroboros.ConnectionId
 	)
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			BlockfetchRequestRangeFunc: func(
@@ -15285,7 +15170,7 @@ func TestBufferHeaderOverflowRejectsDependentHistory(t *testing.T) {
 	})
 	connID := testRecycleConnId()
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			EventBus: bus,
@@ -15342,7 +15227,7 @@ func TestHandleEventChainsyncBlockHeader_ProcessesEligibleNonActivePeer(
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3002},
 	}
 	hash1 := lcommon.NewBlake2b256([]byte("hdr-1"))
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	var requestedConn ouroboros.ConnectionId
 	ls := &LedgerState{
 		chain:            testChain,
@@ -15395,7 +15280,7 @@ func TestHandleEventChainsyncBlockHeaderBuffersMinimumBatchWhenBehind(
 	requestCount := 0
 
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			BlockfetchRequestRangeFunc: func(
@@ -15442,7 +15327,7 @@ func TestHandleEventChainsyncBlockHeaderScalesBatchWhenFarBehind(t *testing.T) {
 	requestCount := 0
 
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			BlockfetchRequestRangeFunc: func(
@@ -15526,7 +15411,7 @@ func TestHandleEventChainsyncBlockHeaderAcceptsEquivalentOwnerConnectionId(
 		slot:        2,
 	}
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -15573,7 +15458,7 @@ func TestHandleEventBlockfetchBatchDoneReplaysBufferedHeadersAfterDrain(
 	}
 	headerHash := lcommon.NewBlake2b256([]byte("hdr-2"))
 	ls := &LedgerState{
-		chain:                        &chain.Chain{},
+		chain:                        newHeaderQueueChain(t),
 		activeBlockfetchConnId:       connId1,
 		selectedBlockfetchConnId:     connId2,
 		headerPipelineConnId:         connId1,
@@ -15637,7 +15522,7 @@ func TestHandleEventChainsyncBlockHeaderKeepsActiveBatchOwner(t *testing.T) {
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3002},
 	}
 	ls := &LedgerState{
-		chain:                        &chain.Chain{},
+		chain:                        newHeaderQueueChain(t),
 		activeBlockfetchConnId:       connId1,
 		selectedBlockfetchConnId:     connId2,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
@@ -15701,7 +15586,7 @@ func TestHandleEventChainsyncBlockHeaderIgnoresIdleSelectedOwner(
 	}
 	headerHash := lcommon.NewBlake2b256([]byte("hdr-idle-selected"))
 	ls := &LedgerState{
-		chain:                    &chain.Chain{},
+		chain:                    newHeaderQueueChain(t),
 		selectedBlockfetchConnId: connId2,
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -15869,7 +15754,7 @@ func TestHandleEventChainsyncBlockHeaderStartsBlockfetchForSmallBlockGap(
 	}
 	requestCount := 0
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		currentTip: ochainsync.Tip{
 			Point:       ocommon.NewPoint(1000, []byte("local-tip")),
 			BlockNumber: 100,
@@ -15928,7 +15813,7 @@ func TestHandleEventChainsyncBlockHeaderStartsBlockfetchForSparseBlockGap(
 	}
 	requestCount := 0
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		currentTip: ochainsync.Tip{
 			Point:       ocommon.NewPoint(107374005, []byte("local-tip")),
 			BlockNumber: 4123854,
@@ -15992,7 +15877,7 @@ func TestHandleEventChainsyncAwaitReplyStartsBlockfetchForActiveConnection(
 		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 	}
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	var prevHash lcommon.Blake2b256
 	for i, slot := range []uint64{1001, 1002, 1003, 1004} {
 		hash := lcommon.NewBlake2b256(
@@ -16048,7 +15933,7 @@ func TestHandleEventBlockfetchBatchDoneEmptyBatchRetriesAlternateConnection(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -16108,7 +15993,7 @@ func TestHandleEventBlockfetchBatchDoneEmptyBatchNearTipRetries(
 ) {
 	t.Parallel()
 
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        lcommon.NewBlake2b256([]byte("near-tip-header")),
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -16172,7 +16057,7 @@ func TestHandleBlockfetchTimeoutLocked_RetriesQueuedRangeUsingActivePeer(
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3003},
 	}
 	hash1 := lcommon.NewBlake2b256([]byte("hdr-1"))
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        hash1,
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -16231,7 +16116,7 @@ func TestHandleConnectionClosedReleasesRequestWithoutBatchDone(t *testing.T) {
 	connId := testChainsyncConnId(6120, 3001)
 	done := make(chan struct{})
 	ls := &LedgerState{
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
@@ -16272,7 +16157,7 @@ func TestHandleBlockfetchTimeoutLocked_RetryRetargetsSelection(
 		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3002},
 	}
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	require.NoError(
 		t,
 		testChain.AddBlockHeader(context.Background(), mockHeader{
@@ -16334,7 +16219,7 @@ func TestHandleBlockfetchTimeoutLocked_ClearsActiveConnectionWithoutHeaders(
 	}
 
 	ls := &LedgerState{
-		chain:                        &chain.Chain{},
+		chain:                        newHeaderQueueChain(t),
 		activeBlockfetchConnId:       connId,
 		chainsyncBlockfetchReadyChan: make(chan struct{}),
 		config: LedgerStateConfig{
@@ -16368,7 +16253,7 @@ func TestHandleBlockfetchTimeoutLocked_RetryFailureUsesAlternateSelectedPeer(
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3003},
 	}
 	hash1 := lcommon.NewBlake2b256([]byte("hdr-1"))
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	err := testChain.AddBlockHeader(context.Background(), mockHeader{
 		hash:        hash1,
 		prevHash:    lcommon.NewBlake2b256(nil),
@@ -17235,6 +17120,7 @@ func TestCheckComparedTipSlotBattleRestrictedWindow(t *testing.T) {
 		remoteBlock  uint64
 		comparison   praos.ChainComparisonResult
 		incomingView praos.PraosTiebreakerView
+		localView    praos.PraosTiebreakerView
 		trackedHash  []byte
 		// remoteOurs marks the incoming tip as forged by another of this
 		// node's pools.
@@ -17258,6 +17144,35 @@ func TestCheckComparedTipSlotBattleRestrictedWindow(t *testing.T) {
 			incomingView: restricted,
 			trackedHash:  localHash,
 			wantBattles:  1,
+		},
+		{
+			name:         "local Conway and incoming Babbage at boundary",
+			remoteSlot:   localSlot - 5,
+			remoteBlock:  localBlockNumber,
+			comparison:   praos.ChainBBetter,
+			incomingView: unrestricted,
+			localView:    restricted,
+			trackedHash:  localHash,
+			wantBattles:  1,
+		},
+		{
+			name:         "local Babbage and incoming Conway at boundary",
+			remoteSlot:   localSlot + 5,
+			remoteBlock:  localBlockNumber,
+			comparison:   praos.ChainABetter,
+			incomingView: restricted,
+			localView:    unrestricted,
+			trackedHash:  localHash,
+			wantBattles:  1,
+		},
+		{
+			name:         "local Conway and incoming Babbage outside window",
+			remoteSlot:   localSlot - 6,
+			remoteBlock:  localBlockNumber,
+			comparison:   praos.ChainBBetter,
+			incomingView: unrestricted,
+			localView:    restricted,
+			trackedHash:  localHash,
 		},
 		{
 			name:         "above boundary",
@@ -17333,7 +17248,7 @@ func TestCheckComparedTipSlotBattleRestrictedWindow(t *testing.T) {
 				},
 				tc.comparison,
 				tc.incomingView,
-				praos.PraosTiebreakerView{},
+				tc.localView,
 			)
 
 			if got := recorder.n.Load(); got != tc.wantBattles {
@@ -17428,7 +17343,7 @@ func TestCheckSlotBattle_DetectsConflict(t *testing.T) {
 		},
 	}
 
-	ls.config.ForgedBlockChecker = checker
+	ls.SetForgedBlockChecker(checker)
 
 	_, evtCh := eventBus.Subscribe(forging.SlotBattleEventType)
 
@@ -17477,7 +17392,7 @@ func TestCheckSlotBattle_RemoteWinsWhenAccepted(t *testing.T) {
 		},
 	}
 
-	ls.config.ForgedBlockChecker = checker
+	ls.SetForgedBlockChecker(checker)
 
 	_, evtCh := eventBus.Subscribe(forging.SlotBattleEventType)
 
@@ -17532,12 +17447,12 @@ func TestCheckSlotBattle_NoConflictDifferentSlot(t *testing.T) {
 
 	ls := &LedgerState{
 		config: LedgerStateConfig{
-			EventBus:           eventBus,
-			ForgedBlockChecker: checker,
-			Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus: eventBus,
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
 	}
 
+	ls.SetForgedBlockChecker(checker)
 	_, evtCh := eventBus.Subscribe(forging.SlotBattleEventType)
 
 	// Incoming block is at slot 2000, not a slot we forged
@@ -17574,12 +17489,12 @@ func TestCheckSlotBattle_SameHashIsNotBattle(t *testing.T) {
 
 	ls := &LedgerState{
 		config: LedgerStateConfig{
-			EventBus:           eventBus,
-			ForgedBlockChecker: checker,
-			Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus: eventBus,
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
 	}
 
+	ls.SetForgedBlockChecker(checker)
 	_, evtCh := eventBus.Subscribe(forging.SlotBattleEventType)
 
 	// Incoming block has the same hash (it's our own block echoed back)
@@ -17620,9 +17535,9 @@ func TestCheckSlotBattle_SecondOwnBlockIsNotBattle(t *testing.T) {
 
 	first := f.rival.Hash().Bytes()
 	second := []byte{0x05, 0x06, 0x07, 0x08}
-	ls.config.ForgedBlockChecker = twoPoolForgedChecker{
+	ls.SetForgedBlockChecker(twoPoolForgedChecker{
 		siblingSlot: {first, second},
-	}
+	})
 
 	point := ocommon.Point{Slot: siblingSlot, Hash: second}
 	ls.checkSlotBattle(BlockfetchEvent{Point: point})
@@ -17696,7 +17611,7 @@ func TestCheckSlotBattle_UnderWriteLock(t *testing.T) {
 		},
 	}
 
-	ls.config.ForgedBlockChecker = checker
+	ls.SetForgedBlockChecker(checker)
 
 	recorder := &countingSlotBattleRecorder{}
 	ls.SetSlotBattleRecorder(recorder)
@@ -17861,15 +17776,15 @@ func TestBlockfetchDrainDefersChainUpdatePastLedgerMutex(t *testing.T) {
 	blocks, err := testfixtures.GenerateConwayChain(1)
 	require.NoError(t, err)
 	require.Len(t, blocks, 1)
-	ls.pendingBlockfetchEvents = []BlockfetchEvent{
-		{
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(
+		BlockfetchEvent{
 			Block: blocks[0],
 			Point: ocommon.Point{
 				Slot: blocks[0].SlotNumber(),
 				Hash: blocks[0].Hash().Bytes(),
 			},
 		},
-	}
+	)
 
 	// THE FIX. flushPendingBlockfetchBlocksDeferred runs on the mutex-holding
 	// drain path. It must add the block and return promptly, queueing the
@@ -19232,9 +19147,9 @@ func TestPrepareEraTransitionsEnactsClassicUpdateWithSourceDecoder(
 // The Musashi Conway genesis declares three genesis committee members, all
 // key-hash cold credentials, each expiring at epoch 293.
 var musashiGenesisCommitteeColdKeys = []string{
-	"05af229dbbca7476e58911b5d261c4a8893e278a3da4c113cf36d596",
-	"58104d23f4d80b24a6e0b90d365b1d118ce874e5a8cee71b1b7ceade",
-	"db06f928b6ab05a2195e92dbec341fe85a9414b87b7564b7127ba0df",
+	"21c0c48654312224293490b698db19726ffdd26802ae11018ba4a49b",
+	"c8ad2efdde0c1e2895c1bfa854a115ecacf853486e63495696e2e7bc",
+	"ffd2e7c70062c071eac91469facf1736e522633da4507a6b8f3dded8",
 }
 
 // TestCreateGenesisBlockSeedsCommitteeOnExistingDatabase covers the upgrade
@@ -19972,8 +19887,8 @@ const (
 		"bafkreiazhhawe7sjwuthcfgl3mmv2swec7sukvclu3oli7qdyz4uhhuvmy"
 	musashiConstitutionAnchorHash = "2a61e2f4b63442978140c77a70daab396" +
 		"1b22b12b63b13949a390c097214d1c5"
-	musashiConstitutionScriptHash = "e3172285605e502bde008a7efe2b2eec" +
-		"516958b7bae911947a5c9373"
+	musashiConstitutionScriptHash = "e8d81a081e3e04243ceccbce2e057218" +
+		"26a640d6cdc835b8ec502857"
 )
 
 // genesisConstitutionTestState builds a LedgerState over a file-backed test
@@ -20265,7 +20180,7 @@ func TestCreateGenesisBlockSkipsGenesisGovernanceAfterMithrilBootstrap(
 // regression test: after a Mithril bootstrap,
 // createGenesisBlock unconditionally recreated every Byron/Shelley genesis
 // UTxO as a live row, without checking whether the imported ledger snapshot
-// already reflects that output as spent. Found via cmd/node-parity against
+// already reflects that output as spent. Found via node-parity against
 // a real cardano-node: genesis-declared funds that the real chain spent long
 // ago reappeared as live in dingo's answer, byte-for-byte matching the raw
 // genesis declaration.
@@ -21199,7 +21114,7 @@ func TestBlockfetchDeferredHeaderMarkerDoesNotWaitForWriteConnection(
 	ls.validationEnabled = true
 	ls.activeBlockfetchConnId = connId
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-	ls.chain = &chain.Chain{}
+	ls.chain = newHeaderQueueChain(t)
 
 	holder := db.Transaction(context.Background(), true)
 	var releaseOnce sync.Once
@@ -21527,7 +21442,7 @@ func TestDeferredHeaderSourceSurvivesRestart(t *testing.T) {
 	ls.validationEnabled = true
 	ls.activeBlockfetchConnId = connId
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-	ls.chain = &chain.Chain{}
+	ls.chain = newHeaderQueueChain(t)
 
 	point := ocommon.NewPoint(tb.block.SlotNumber(), tb.block.Hash().Bytes())
 	require.NoError(t, handleEventBlockfetchBlockDeferred(ls, BlockfetchEvent{
@@ -21594,20 +21509,16 @@ func TestDeferredHeaderMarkerDoesNotPersistUnparseableSource(t *testing.T) {
 
 // A marker rewritten because its point was re-deferred during the stale delete
 // keeps the supplying peer's address.
-// Not t.Parallel: swaps the package-level afterDeferredMarkerDeleteHook seam.
 func TestDeferredMarkerRestoreKeepsSource(t *testing.T) {
-	t.Parallel()
-
 	tb := createTestBlock(t, [32]byte{50}, 0, tamperNone)
 	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
 	connId := testRecycleConnId()
 	point := ocommon.Point{Slot: 1_170, Hash: []byte{0x13}}
 	require.NoError(t, ls.persistDeferredHeaderValidation(point))
 
-	t.Cleanup(func() { afterDeferredMarkerDeleteHook = nil })
-	afterDeferredMarkerDeleteHook = func() {
+	observeDeferredMarkerDelete(ls, func() {
 		ls.markDeferredHeaderValidationFrom(point, connId)
-	}
+	})
 	require.NoError(t, ls.deleteDeferredMarkerUnlessReadmitted(
 		headerValidationPointKey(point),
 	))

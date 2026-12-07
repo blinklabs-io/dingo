@@ -61,8 +61,7 @@ func TestSeedImportedRewardInputsResolvesParamsPerEpoch(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err, "parsing the fixture snapshot")
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err, "stake snapshots must parse completely")
 	// The snapshot's own parameters take precedence wherever it has them, so
@@ -150,8 +149,7 @@ func TestSeedImportedRewardInputsPropagatesParamsError(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err)
 
@@ -189,8 +187,7 @@ func TestImportSnapShotsPrefersSnapshotPoolParamsOverRegistrations(
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.Tip)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err)
@@ -330,8 +327,7 @@ func TestSeedImportedRewardInputsSeedsWithoutAParamsWindow(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err)
 
@@ -376,8 +372,7 @@ func TestSeedImportedRewardInputsFailsEpochsWithNoParamsWindow(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err)
 	certState, err := ParseCertState(state.CertStateData)
@@ -1028,8 +1023,7 @@ func TestSeedImportedNonMyopicStateUsesSnapshotHistory(t *testing.T) {
 
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotEmpty(t, state.NonMyopicData)
 
 	cfg := importTargetForTest(t, ImportConfig{Database: db, State: state})
@@ -1073,8 +1067,7 @@ func TestSeedImportedRewardInputsWritesRows(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err, "parsing the fixture snapshot")
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.SnapShotsData)
 	require.NotNil(t, state.CertStateData)
 
@@ -1171,8 +1164,7 @@ func TestSeedImportedRewardInputsUsesSnapshotPoolParams(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err, "stake snapshots must parse completely")
 
@@ -1212,8 +1204,7 @@ func TestSeedImportedRewardInputsWritesNothingWithoutPoolParams(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err, "stake snapshots must parse completely")
 	stripPoolParamsToVrfOnly(snapshots)

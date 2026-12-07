@@ -205,8 +205,9 @@ func (o *Ouroboros) localstatequeryViewMaxLifetime() time.Duration {
 //
 // A specific point is rejected here, before anything is recorded, unless
 // LedgerState.AcquireQueryView confirms every point-aware query type can
-// answer for it. The wire protocol has no way to fail a query after a
-// successful Acquire, so this is the only protocol-legal place to refuse a
+// answer for it (GetGovState is tip-only and not covered). The wire protocol
+// has no way to fail a query after a successful Acquire, so this is the only
+// protocol-legal place to refuse a
 // point this node cannot honor. The two ways that can fail map to the two
 // AcquireFailure reasons the protocol defines: a point that has left this
 // node's chain (ErrPointNotOnChain) fails the same way an unknown point
@@ -229,7 +230,9 @@ func (o *Ouroboros) localstatequeryViewMaxLifetime() time.Duration {
 // waits for the job and fails as too old if the job outlasts the wait.
 //
 // Every query type that reads ledger or consensus state answers at the
-// acquired point -- see queryShelleyLeaf's doc comment in ledger/queries.go.
+// acquired point -- see queryShelleyLeaf's doc comment in ledger/queries.go --
+// except GetGovState, which answers only while the acquired point is the
+// current tip and refuses it otherwise.
 func (o *Ouroboros) localstatequeryServerAcquire(
 	ctx olocalstatequery.CallbackContext,
 	acquireTarget olocalstatequery.AcquireTarget,
@@ -291,9 +294,6 @@ func (o *Ouroboros) localstatequeryServerAcquire(
 	if isSpecific {
 		releasePin = o.ledgerState.PinAcquiredPoint(point.Slot)
 	}
-	if o.localstatequeryVerifyHook != nil {
-		o.localstatequeryVerifyHook()
-	}
 	var view *ledger.QueryView
 	deferOpen := !isSpecific && o.ledgerState.EpochBoundaryJobPending()
 	if !deferOpen {
@@ -315,9 +315,6 @@ func (o *Ouroboros) localstatequeryServerAcquire(
 		o.localstatequeryAcquireMutex.Unlock()
 		cancel()
 		return o.mapLocalStateQueryAcquireError(ctx, isSpecific, err)
-	}
-	if o.localstatequeryVerifiedHook != nil {
-		o.localstatequeryVerifiedHook()
 	}
 	sessionPoint := point
 	// view is nil exactly when the open was deferred.
@@ -632,9 +629,6 @@ func (o *Ouroboros) reopenExpiredLocalStateQuerySession(
 	ctx, cancel := context.WithTimeout(requestCtx, localStateQueryAcquireWait)
 	defer cancel()
 	releasePin := o.ledgerState.PinAcquiredPoint(point.Slot)
-	if o.localstatequeryVerifyHook != nil {
-		o.localstatequeryVerifyHook()
-	}
 	view, err := o.ledgerState.AcquireQueryView(ctx, point)
 	if err != nil {
 		releasePin()
@@ -650,9 +644,6 @@ func (o *Ouroboros) reopenExpiredLocalStateQuerySession(
 			point.Slot,
 			err,
 		)
-	}
-	if o.localstatequeryVerifiedHook != nil {
-		o.localstatequeryVerifiedHook()
 	}
 	o.localstatequeryAcquireMutex.Lock()
 	if o.localstatequerySessions[connId] != session || !session.expired ||
@@ -833,35 +824,6 @@ func (o *Ouroboros) closeLocalStateQuerySessions() {
 	for _, session := range sessions {
 		session.close()
 	}
-}
-
-// SetLocalStateQueryAcquiredPointForTesting seeds connId's pinned point
-// directly, bypassing a real Acquire callback, so the root package can prove
-// its NtC connection-closed callback actually clears this map -- the same
-// two-package split RegisterLeiosServeWaiterForTesting exists for.
-func (o *Ouroboros) SetLocalStateQueryAcquiredPointForTesting(
-	connId ouroboros.ConnectionId,
-	point ledger.QueryPoint,
-) {
-	o.localstatequeryAcquireMutex.Lock()
-	o.localstatequeryAcquiredPoints[connId] = point
-	delete(o.localstatequeryOwners, connId)
-	o.localstatequeryAcquireMutex.Unlock()
-}
-
-// HasLocalStateQueryAcquiredPointForTesting reports whether connId currently
-// has an acquired point or session entry, regardless of whether the recorded
-// point is the pinned or the live/cleared zero value -- the presence of the
-// entry itself is what a leak looks like, so this checks membership, not
-// QueryPoint.pinned().
-func (o *Ouroboros) HasLocalStateQueryAcquiredPointForTesting(
-	connId ouroboros.ConnectionId,
-) bool {
-	o.localstatequeryAcquireMutex.Lock()
-	defer o.localstatequeryAcquireMutex.Unlock()
-	_, hasPoint := o.localstatequeryAcquiredPoints[connId]
-	_, hasSession := o.localstatequerySessions[connId]
-	return hasPoint || hasSession
 }
 
 // localstatequeryRequest tracks reads that must stop when their serving

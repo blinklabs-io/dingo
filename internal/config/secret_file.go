@@ -16,7 +16,9 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/internal/secretfile"
@@ -77,11 +79,25 @@ func checkSecretFileYAML(buf []byte) error {
 
 func yamlPathSet(node *yaml.Node, path string) bool {
 	for key := range strings.SplitSeq(path, ".") {
-		if node = mappingValue(node, key); node == nil {
+		if node = mergedMappingValue(node, key); node == nil {
 			return false
 		}
 	}
 	return true
+}
+
+// applySecretFileYAMLOverlay makes either representation in a chain overlay
+// replace both representations inherited from the root template. The caller
+// has already rejected an overlay that contains both forms itself.
+func applySecretFileYAMLOverlay(cfg *Config, node *yaml.Node) {
+	for _, s := range secretFileSettings {
+		switch {
+		case yamlPathSet(node, s.fileYAML):
+			configFieldValue(cfg, s.field).SetString("")
+		case yamlPathSet(node, s.yaml):
+			configFieldValue(cfg, s.fileField).SetString("")
+		}
+	}
 }
 
 // configEnvSet mirrors envconfig.Process("cardano", ...) for the Config
@@ -135,6 +151,22 @@ func applySecretFileFlags(flags *pflag.FlagSet, cfg *Config) error {
 // clears the file path, so calling it again is a no-op. Call it once every
 // configuration source has been merged, before the secrets are used.
 func (c *Config) ResolveSecretFiles() error {
+	if !c.HasNamedChains() {
+		return resolveSecretFiles(c)
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.namedChains)) {
+		chainCfg := c.namedChains[name]
+		if chainCfg == nil {
+			return fmt.Errorf("chains.%s has no configuration", name)
+		}
+		if err := resolveSecretFiles(chainCfg); err != nil {
+			return fmt.Errorf("chains.%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func resolveSecretFiles(c *Config) error {
 	for _, s := range secretFileSettings {
 		file := configFieldValue(c, s.fileField)
 		if file.String() == "" {

@@ -104,7 +104,7 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 		UtxoSet: livesettest.OpenLedgerDB(t, db),
 	})
 	require.NoError(t, err)
-	harnessMempool, err := mempool.NewMempool(mempool.MempoolConfig{
+	harnessMempool, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger: logger, PromRegistry: prometheus.NewRegistry(),
 		Validator: ledgerState, MempoolCapacity: 1024 * 1024,
 	})
@@ -123,8 +123,9 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 		Logger: logger, EventBus: bus, LedgerState: ledgerState,
 		ChainLedger:             newSDKLedgerRole(ledgerState),
 		LeiosAnnouncementLedger: ledgerState,
-		Mempool:                 &mempool.FIFO{Mempool: harnessMempool},
-		ChainsyncState:          chainsync.NewState(bus, ledgerState), ConnManager: cm,
+		Mempool:                 harnessMempool,
+		ChainsyncState:          chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
+		ConnManager:             cm,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger: logger, EventBus: bus, ConnManager: cm,
 		}),

@@ -1420,10 +1420,19 @@ func (s *Store) LatestCommitteeResignations(
 	if err != nil {
 		return nil, err
 	}
+	// The anchor is read from the same row as the slot: a set loading these
+	// rows keeps no other copy of it.
 	rows, err := db.QueryContext(ctx, `
-SELECT cold_credential_tag, cold_credential, MAX(added_slot)
-FROM resign_committee_cold
-GROUP BY cold_credential_tag, cold_credential`)
+SELECT r.cold_credential_tag, r.cold_credential, r.added_slot,
+       r.anchor_url, r.anchor_hash
+FROM resign_committee_cold r
+WHERE r.id = (
+    SELECT r2.id FROM resign_committee_cold r2
+    WHERE r2.cold_credential_tag = r.cold_credential_tag
+      AND r2.cold_credential = r.cold_credential
+    ORDER BY r2.added_slot DESC, r2.id DESC
+    LIMIT 1
+)`)
 	if err != nil {
 		return nil, err
 	}
@@ -1431,10 +1440,16 @@ GROUP BY cold_credential_tag, cold_credential`)
 	ret := []*models.ResignCommitteeCold{}
 	for rows.Next() {
 		var r models.ResignCommitteeCold
+		var url sql.NullString
 		if err := rows.Scan(
 			&r.ColdCredentialTag, &r.ColdCredential, &r.AddedSlot,
+			&url, &r.AnchorHash,
 		); err != nil {
 			return nil, err
+		}
+		r.AnchorURL = url.String
+		if len(r.AnchorHash) == 0 {
+			r.AnchorHash = nil
 		}
 		ret = append(ret, &r)
 	}

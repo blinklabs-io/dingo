@@ -108,7 +108,6 @@ func (s *Store) ensureAddressIndex() error {
 	}
 	var after []byte
 	var built bool
-	batches := 0
 	if err := s.db.View(func(txn *badger.Txn) error {
 		if err := checkBootstrapComplete(txn); err != nil {
 			return err
@@ -179,12 +178,6 @@ func (s *Store) ensureAddressIndex() error {
 		})
 		if err != nil {
 			return fmt.Errorf("badgerutxo: index outputs: %w", err)
-		}
-		batches++
-		if s.afterIndexBatch != nil {
-			if err := s.afterIndexBatch(batches); err != nil {
-				return err
-			}
 		}
 		if done {
 			break

@@ -15,11 +15,13 @@
 package blockfrost
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,23 +67,29 @@ func TestHandleAssetsListEmptyAndInvalid(t *testing.T) {
 	require.JSONEq(t, `[]`, w.Body.String())
 	require.Equal(t, "0", w.Header().Get("X-Pagination-Count-Total"))
 
-	for _, path := range []string{
-		"/api/v0/assets?count=101",
-		"/api/v0/assets/policy/" + testPolicy + "?page=0",
+	for path, message := range map[string]string{
+		"/api/v0/assets?count=101":                        "querystring/count must be <= 100",
+		"/api/v0/assets/policy/" + testPolicy + "?page=0": "querystring/page must be >= 1",
 	} {
 		w := serve(t, &mockNode{}, path)
 		require.Equal(t, http.StatusBadRequest, w.Code, path)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(t, message, errorMessage(t, w.Body.String()), path)
 	}
 	for _, policy := range []string{"abcd", strings.Repeat("z", 56), testAsset} {
 		w := serve(t, &mockNode{}, "/api/v0/assets/policy/"+policy)
 		require.Equal(t, http.StatusBadRequest, w.Code, policy)
-		require.Contains(t, w.Body.String(), "Invalid policy ID.")
+		require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 	}
 	node := &mockNode{}
 	node.assetListErr = errors.New("boom")
 	w = serve(t, node, "/api/v0/assets")
 	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	node = &mockNode{}
+	node.assetListErr = ErrAssetNotFound
+	w = serve(t, node, "/api/v0/assets/policy/"+testPolicy)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "The requested component has not been found.")
 }
 
 func TestHandleAssetListingsMapErrors(t *testing.T) {
@@ -95,7 +103,7 @@ func TestHandleAssetListingsMapErrors(t *testing.T) {
 		require.Contains(
 			t,
 			w.Body.String(),
-			"The requested asset could not be found.",
+			"The requested component has not been found.",
 		)
 
 		node = &mockNode{}
@@ -105,11 +113,16 @@ func TestHandleAssetListingsMapErrors(t *testing.T) {
 
 		w = serve(t, &mockNode{}, "/api/v0/assets/abcd/"+route)
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid asset identifier.")
+		require.Contains(t, w.Body.String(), "Invalid or malformed asset format.")
 
 		w = serve(t, &mockNode{}, path+"?count=0")
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(
+			t,
+			"querystring/count must be >= 1",
+			errorMessage(t, w.Body.String()),
+			route,
+		)
 	}
 }
 
@@ -185,10 +198,10 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 
 	w = serve(t, node, "/api/v0/assets/policy/addresses")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid policy ID.")
+	require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 
 	w = serve(t, node, "/api/v0/assets/"+testAsset+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = serve(
 		t,
@@ -196,4 +209,122 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 		"/api/v0/assets/"+testAsset,
 	)
 	require.Equal(t, http.StatusOK, w.Code)
+}
+
+// Blockfrost's asset object has no ASCII rendering of the name, and an asset
+// minted with an empty name has a null asset_name.
+func TestHandleAssetMatchesBlockfrostNameFields(t *testing.T) {
+	t.Parallel()
+	node := &mockNode{}
+	node.asset = AssetInfo{Asset: testPolicy, PolicyID: testPolicy}
+	w := serve(t, node, "/api/v0/assets/"+testPolicy)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.NotContains(t, got, "asset_name_ascii")
+	require.Contains(t, got, "asset_name")
+	assert.Nil(t, got["asset_name"])
+
+	node.asset.AssetName = "746f6b656e"
+	w = serve(t, node, "/api/v0/assets/"+testPolicy+"746f6b656e")
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, "746f6b656e", got["asset_name"])
+}
+
+func TestHandleSwaps(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, query string
+		swap        bool
+		status      int
+		message     string
+		want        TransactionRangeParams
+	}{
+		{
+			name:   "chain order",
+			query:  "?count=1&page=2",
+			status: http.StatusOK,
+			want: TransactionRangeParams{Pagination: PaginationParams{
+				Count: 1, Page: 2, Order: PaginationOrderAsc,
+			}},
+		},
+		{
+			name:   "price order",
+			query:  "?order_by=price&order=desc&from=5&to=9",
+			swap:   true,
+			status: http.StatusOK,
+			want: TransactionRangeParams{
+				Pagination: PaginationParams{
+					Count: 100, Page: 1, Order: PaginationOrderDesc,
+				},
+				From: &BlockRangePosition{Block: 5},
+				To:   &BlockRangePosition{Block: 9},
+			},
+		},
+		{
+			name:    "unknown order_by",
+			query:   "?order_by=PRICE",
+			status:  http.StatusBadRequest,
+			message: "Invalid order_by parameter. Supported values: price",
+		},
+		{
+			name:    "empty order_by",
+			query:   "?order_by=",
+			status:  http.StatusBadRequest,
+			message: "Invalid order_by parameter. Supported values: price",
+		},
+		{
+			name:    "order_by before pagination",
+			query:   "?order_by=x&count=0",
+			status:  http.StatusBadRequest,
+			message: "Invalid order_by parameter. Supported values: price",
+		},
+		{
+			name:    "pagination before range",
+			query:   "?count=0&from=abc",
+			status:  http.StatusBadRequest,
+			message: "querystring/count must be >= 1",
+		},
+		{
+			name:    "malformed range",
+			query:   "?order_by=price&from=9&to=5",
+			status:  http.StatusBadRequest,
+			message: "Invalid (malformed or out of range) from/to parameter(s).",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			node := &mockNode{}
+			node.assetUTXOs = []AssetUTXOInfo{{Address: "addr1", TxHash: "aa"}}
+			node.assetTotal = 3
+			w := serve(t, node, "/api/v0/swaps/"+testAsset+tc.query)
+			require.Equal(t, tc.status, w.Code)
+			node.mu.Lock()
+			defer node.mu.Unlock()
+			if tc.status != http.StatusOK {
+				require.Equal(t, tc.message, errorMessage(t, w.Body.String()))
+				require.Empty(t, node.lastAssetPolicy)
+				return
+			}
+			require.Equal(t, tc.swap, node.lastAssetSwap)
+			require.Equal(t, tc.want, node.lastAssetRange)
+			require.Equal(t, testPolicy, node.lastAssetPolicy)
+			require.Equal(t, []byte("nutcoin"), node.lastAssetName)
+			require.Equal(t, "3", w.Header().Get("X-Pagination-Count-Total"))
+			require.Contains(t, w.Body.String(), `"tx_hash":"aa"`)
+		})
+	}
+
+	// The asset is checked before order_by, and an unknown asset is a 404.
+	w := serve(t, &mockNode{}, "/api/v0/swaps/abc?order_by=x")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(
+		t,
+		"Invalid or malformed asset format.",
+		errorMessage(t, w.Body.String()),
+	)
+	node := &mockNode{}
+	node.assetListErr = ErrAssetNotFound
+	w = serve(t, node, "/api/v0/swaps/"+strings.Repeat("0", 64)+"?order_by=price")
+	require.Equal(t, http.StatusNotFound, w.Code)
 }

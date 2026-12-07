@@ -53,14 +53,7 @@ const (
 	// 20-slot certify-by deadline at the 1s Musashi slot length, so it is not
 	// shorter than the documented healthy closure-delivery path.
 	defaultLeiosClosureWaitTimeout = 20 * time.Second
-)
 
-// leiosEndorserBlockCacheMaxEntryBytes and leiosEndorserBlockCacheMaxBytes are
-// declared as vars, not consts, solely so tests can lower them temporarily
-// (save, override, t.Cleanup restore) to exercise byte-budget rejection and
-// eviction without allocating hundreds of megabytes of test data. Production
-// code only reads them.
-var (
 	// leiosEndorserBlockCacheMaxEntryBytes bounds the retained size (manifest
 	// plus every transaction body held, complete or partial) of a single
 	// cached endorser block. It bounds one oversized or malicious entry
@@ -192,10 +185,8 @@ func (o *Ouroboros) registerLeiosServeWaiter(
 	return ch, cancel
 }
 
-// releaseLeiosServeWaiter deregisters one waiter channel and closes it, both
-// under the lock so it cannot double-close against a concurrent
-// ReleaseLeiosServeWaiters: whichever runs first removes the channel, and the
-// other no longer finds it.
+// releaseLeiosServeWaiter removes and closes one waiter under the same lock
+// used to close an owner's waits. A concurrent close can only remove it once.
 func (o *Ouroboros) releaseLeiosServeWaiter(
 	connId ouroboros.ConnectionId,
 	ch chan struct{},
@@ -212,21 +203,6 @@ func (o *Ouroboros) releaseLeiosServeWaiter(
 			close(ch)
 			return
 		}
-	}
-}
-
-// ReleaseLeiosServeWaiters wakes every serving wait pending on connId and
-// clears them. It is retained for tests and whole-instance cleanup; live
-// connection-close handling uses the owner-scoped variant below.
-func (o *Ouroboros) ReleaseLeiosServeWaiters(
-	connId ouroboros.ConnectionId,
-) {
-	o.leiosServeWaitersMu.Lock()
-	waiters := o.leiosServeWaiters[connId]
-	delete(o.leiosServeWaiters, connId)
-	o.leiosServeWaitersMu.Unlock()
-	for _, waiter := range waiters {
-		close(waiter.ch)
 	}
 }
 
@@ -258,23 +234,6 @@ func (o *Ouroboros) ReleaseLeiosServeWaitersOwner(
 		o.leiosServeWaiters[connId] = remaining
 	}
 	o.leiosServeWaitersMu.Unlock()
-}
-
-// RegisterLeiosServeWaiterForTesting exposes registerLeiosServeWaiter so the
-// root package can prove its connection-closed callback actually releases a
-// parked NtC serving wait. The release wiring spans two packages, so the
-// assertion cannot be made from inside either one alone.
-func (o *Ouroboros) RegisterLeiosServeWaiterForTesting(
-	connId ouroboros.ConnectionId,
-) (done <-chan struct{}, cancel func()) {
-	var owner *ochainsync.Server
-	if o.connManager != nil {
-		if conn := o.connManager.GetConnectionById(connId); conn != nil &&
-			conn.ChainSync() != nil {
-			owner = conn.ChainSync().Server
-		}
-	}
-	return o.registerLeiosServeWaiter(connId, owner)
 }
 
 // leiosClosureWaitTimeout returns how long the NtC serving path waits for a
@@ -1085,63 +1044,85 @@ func (o *Ouroboros) scheduleLeiosEndorserBlockValidation(
 	point ocommon.Point,
 	data *leiosEndorserBlockData,
 ) {
+	o.scheduleLeiosEndorserBlockValidationForHeader(point, data, nil)
+}
+
+func (o *Ouroboros) scheduleLeiosEndorserBlockValidationForHeader(
+	point ocommon.Point,
+	data *leiosEndorserBlockData,
+	header *gdijkstra.DijkstraBlockHeader,
+) {
 	if data == nil || !data.slotVerified {
 		return
 	}
-	blockHash := lcommon.Blake2b256Hash(data.blockRaw)
+	selected := header != nil
 	if !o.config.EnableLeios {
-		o.publishValidatedLeiosEndorserBlock(
-			point.Slot,
-			lcommon.Blake2b256{},
-			blockHash,
-		)
+		if !selected {
+			o.publishValidatedLeiosEndorserBlock(
+				point.Slot,
+				lcommon.Blake2b256{},
+				lcommon.Blake2b256Hash(data.blockRaw),
+			)
+		}
 		return
 	}
 	if !data.completeTxCache() ||
 		isNilInterface(o.leiosAnnouncementLedger) ||
-		len(data.announcementHeaderRaw) == 0 {
+		(!selected && len(data.announcementHeaderRaw) == 0) {
 		return
 	}
 	key := leiosBlockKey(point.Slot, point.Hash)
 	o.leiosValidationMu.Lock()
+	defer o.leiosValidationMu.Unlock()
 	if o.leiosValidationClosed || o.leiosValidationSlots == nil {
-		o.leiosValidationMu.Unlock()
+		return
+	}
+	// Recheck under the queue lock so an old deferred request cannot
+	// displace a request already queued for a newer applied tip.
+	if header != nil && o.ledgerState != nil && !slices.Equal(
+		o.ledgerTip().Point.Hash, ledger.LeiosEndorserBlockBasisHash(header),
+	) {
+		return
+	}
+	o.leiosMu.Lock()
+	defer o.leiosMu.Unlock()
+	current := o.leiosEndorserBlocks[key]
+	if current == nil || !current.completeTxCache() || !current.slotVerified {
+		return
+	}
+	if header == nil {
+		if current.semanticValidationStatus != leiosEBValidationUnknown ||
+			len(current.announcementHeaderRaw) == 0 {
+			return
+		}
+		var err error
+		header, err = gdijkstra.NewDijkstraBlockHeaderFromCbor(
+			current.announcementHeaderRaw,
+		)
+		if err != nil || header == nil {
+			return
+		}
+	}
+	basis := ledger.LeiosEndorserBlockBasisHash(header)
+	if selected && current.semanticValidationStatus != leiosEBValidationUnknown &&
+		slices.Equal(current.semanticValidationParent, basis) {
 		return
 	}
 	select {
 	case o.leiosValidationSlots <- struct{}{}:
 	default:
-		// Both slots belong to running attempts: slots are only taken
-		// under leiosValidationMu, and a rejected entry frees its slot
-		// before unlocking. One of them schedules this block when it
-		// finishes.
-		if o.leiosValidationDeferred == nil {
-			o.leiosValidationDeferred = make(map[string]struct{})
+		// A running attempt schedules this block when it frees a slot.
+		// Preserve the current selected header separately from peer entries.
+		if selected {
+			o.leiosValidationDeferredHeader = slices.Clone(header.Cbor())
+		} else {
+			if o.leiosValidationDeferred == nil {
+				o.leiosValidationDeferred = make(map[string]struct{})
+			}
+			o.leiosValidationDeferred[key] = struct{}{}
 		}
-		o.leiosValidationDeferred[key] = struct{}{}
-		o.leiosValidationMu.Unlock()
 		return
 	}
-	o.leiosMu.Lock()
-	current := o.leiosEndorserBlocks[key]
-	if current == nil || !current.completeTxCache() || !current.slotVerified ||
-		len(current.announcementHeaderRaw) == 0 ||
-		current.semanticValidationStatus != leiosEBValidationUnknown {
-		o.leiosMu.Unlock()
-		<-o.leiosValidationSlots
-		o.leiosValidationMu.Unlock()
-		return
-	}
-	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(
-		current.announcementHeaderRaw,
-	)
-	if err != nil {
-		o.leiosMu.Unlock()
-		<-o.leiosValidationSlots
-		o.leiosValidationMu.Unlock()
-		return
-	}
-	basis := ledger.LeiosEndorserBlockBasisHash(header)
 	pending := *current
 	pending.semanticValidationStatus = leiosEBValidationPending
 	pending.semanticValidationParent = slices.Clone(basis)
@@ -1158,10 +1139,8 @@ func (o *Ouroboros) scheduleLeiosEndorserBlockValidation(
 	// validates against the ledger tip published before it was made.
 	retryGen := o.leiosValidationRetryGen.Load()
 	o.leiosValidationWG.Add(1)
-	o.leiosMu.Unlock()
-	o.leiosValidationMu.Unlock()
 
-	go o.validateLeiosEndorserBlock(key, pending, retryGen)
+	go o.validateLeiosEndorserBlock(key, pending, header, retryGen)
 }
 
 // ValidateLeiosEndorserBlockForHeader waits through the configured diffusion
@@ -1179,6 +1158,26 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 	ctx context.Context,
 	header lcommon.BlockHeader,
 	basis []byte,
+) error {
+	return o.validateLeiosEndorserBlockForHeader(ctx, header, basis, true)
+}
+
+// ValidateAvailableLeiosEndorserBlockForHeader returns a cached verdict for
+// the applied announcing tip. If a complete closure still needs validation,
+// it schedules a background attempt and returns without waiting.
+func (o *Ouroboros) ValidateAvailableLeiosEndorserBlockForHeader(
+	ctx context.Context,
+	header lcommon.BlockHeader,
+	basis []byte,
+) error {
+	return o.validateLeiosEndorserBlockForHeader(ctx, header, basis, false)
+}
+
+func (o *Ouroboros) validateLeiosEndorserBlockForHeader(
+	ctx context.Context,
+	header lcommon.BlockHeader,
+	basis []byte,
+	waitForClosure bool,
 ) error {
 	if header == nil {
 		return errors.New("nil Leios announcing header")
@@ -1245,6 +1244,9 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 	waitCtx := ctx
 	cancel := func() {}
 	timeout := o.config.LeiosTxFetchTailBudget
+	if !waitForClosure {
+		timeout = 0
+	}
 	if timeout > 0 {
 		waitCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
@@ -1255,6 +1257,9 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 		complete := o.leiosClosureCompleteLocked(key)
 		o.leiosMu.RUnlock()
 		if !complete {
+			if !waitForClosure {
+				return errors.New("leios endorser closure not yet available")
+			}
 			return errors.New(
 				"leios endorser closure unavailable with tail retry disabled",
 			)
@@ -1311,6 +1316,9 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 			sameParent:
 			done := current.semanticValidationDone
 			o.leiosMu.Unlock()
+			if !waitForClosure {
+				return errors.New("leios endorser validation is pending")
+			}
 			select {
 			case <-done:
 				continue
@@ -1320,6 +1328,20 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 					waitCtx.Err(),
 				)
 			}
+		}
+		if !waitForClosure {
+			o.leiosMu.Unlock()
+			// The worker uses its own decoded header after this call returns.
+			selected, decodeErr := gdijkstra.NewDijkstraBlockHeaderFromCbor(
+				header.Cbor(),
+			)
+			if decodeErr == nil &&
+				slices.Equal(basis, ledger.LeiosEndorserBlockBasisHash(selected)) {
+				o.scheduleLeiosEndorserBlockValidationForHeader(
+					data.point, data, selected,
+				)
+			}
+			return errors.New("leios endorser validation not yet available")
 		}
 		pending = *current
 		pending.semanticValidationStatus = leiosEBValidationPending
@@ -1460,6 +1482,7 @@ func (o *Ouroboros) selectedLeiosHeaderForDataLocked(
 func (o *Ouroboros) validateLeiosEndorserBlock(
 	key string,
 	data leiosEndorserBlockData,
+	header *gdijkstra.DijkstraBlockHeader,
 	retryGen uint64,
 ) {
 	defer o.leiosValidationWG.Done()
@@ -1468,24 +1491,7 @@ func (o *Ouroboros) validateLeiosEndorserBlock(
 	defer o.rerunLeiosValidationRetry(retryGen)
 	defer o.scheduleDeferredLeiosEndorserBlockValidations()
 	defer func() { <-o.leiosValidationSlots }()
-	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(
-		data.announcementHeaderRaw,
-	)
-	if err != nil {
-		err = fmt.Errorf(
-			"%w: decode Leios announcing header: %w",
-			ledger.ErrInvalidLeiosEndorserBlockTransactions,
-			err,
-		)
-	} else if header == nil {
-		err = fmt.Errorf(
-			"%w: decoded Leios announcing header is nil",
-			ledger.ErrInvalidLeiosEndorserBlockTransactions,
-		)
-	}
-	if err == nil {
-		err = validateLeiosEndorserBlockBinding(header, &data)
-	}
+	err := validateLeiosEndorserBlockBinding(header, &data)
 	var txCbors [][]byte
 	if err == nil {
 		txCbors = make([][]byte, len(data.txsRaw))
@@ -1557,7 +1563,7 @@ func validateLeiosEndorserBlockBinding(
 	header lcommon.BlockHeader,
 	data *leiosEndorserBlockData,
 ) error {
-	dijkstraHeader, ok := header.(*gdijkstra.DijkstraBlockHeader)
+	dijkstraHeader, ok := underlyingDijkstraHeader(header)
 	if !ok {
 		return fmt.Errorf(
 			"%w: header has no Leios announcement",
@@ -1631,13 +1637,6 @@ func (o *Ouroboros) updateLeiosEndorserBlockValidation(
 	return &updated
 }
 
-// LeiosValidationRetryRequestsForTesting returns how many endorser-block
-// validation retries have been requested, so the root package can prove the
-// ledger's at-tip notification reaches this retry path.
-func (o *Ouroboros) LeiosValidationRetryRequestsForTesting() uint64 {
-	return o.leiosValidationRetryGen.Load()
-}
-
 // RetryLeiosEndorserBlockValidations schedules background validation of every
 // cached endorser block whose last attempt found its basis block not yet the
 // ledger tip. A block whose attempt is still running is retried when that
@@ -1666,8 +1665,13 @@ func (o *Ouroboros) rerunLeiosValidationRetry(scheduledGen uint64) {
 func (o *Ouroboros) scheduleDeferredLeiosEndorserBlockValidations() {
 	o.leiosValidationMu.Lock()
 	keys := o.leiosValidationDeferred
+	headerRaw := o.leiosValidationDeferredHeader
 	o.leiosValidationDeferred = nil
+	o.leiosValidationDeferredHeader = nil
 	o.leiosValidationMu.Unlock()
+	if len(headerRaw) > 0 {
+		o.scheduleDeferredLeiosEndorserBlockValidationForHeader(headerRaw)
+	}
 	if len(keys) == 0 {
 		return
 	}
@@ -1682,6 +1686,27 @@ func (o *Ouroboros) scheduleDeferredLeiosEndorserBlockValidations() {
 	sortLeiosEndorserBlocksNewestFirst(blocks)
 	for _, data := range blocks {
 		o.scheduleLeiosEndorserBlockValidation(data.point, data)
+	}
+}
+
+func (o *Ouroboros) scheduleDeferredLeiosEndorserBlockValidationForHeader(
+	headerRaw []byte,
+) {
+	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(headerRaw)
+	if err != nil {
+		return
+	}
+	ebHash, _, announced := header.LeiosAnnouncement()
+	if !announced {
+		return
+	}
+	data, ok := o.cachedLeiosEndorserBlockManifest(
+		header.SlotNumber(), ebHash.Bytes(),
+	)
+	if ok {
+		o.scheduleLeiosEndorserBlockValidationForHeader(
+			data.point, data, header,
+		)
 	}
 }
 
@@ -2580,45 +2605,50 @@ func validateLeiosTxBitmap(count int, bitmaps map[uint16]uint64) error {
 // ok is false when that exact (slot, hash) occurrence
 // is not cached, its transactions are incomplete, or its slot binding is not
 // yet verified -- the ledger keys the endorser blob it persists on this
-// slot, so an unverified peer claim must not reach it. It
+// slot, so an unverified peer claim must not reach it. The semantic verdict
+// does not withhold the closure: it holds only for the announcing block it was
+// computed against (see EndorserBlockValidation), and a fork that certifies
+// the same occurrence under another announcing block must still be able to
+// apply it, which validates every transaction in that fork's own state. It
 // satisfies ledger.EndorserBlockProviderFunc.
 func (o *Ouroboros) EndorserBlockTxsByHash(
 	ebHash []byte,
 	ebSlot uint64,
 ) ([]cbor.RawMessage, bool) {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok || !data.completeTxCache() || !data.slotVerified ||
-		data.semanticValidationStatus == leiosEBValidationPending ||
-		data.semanticValidationStatus == leiosEBValidationInvalid {
+	if !ok || !data.completeTxCache() || !data.slotVerified {
 		return nil, false
 	}
 	return cloneRawMessages(data.txsRaw), true
 }
 
 // EndorserBlockDataByHash returns the verified manifest and complete
-// transaction bodies for one cached endorser-block occurrence. It satisfies
+// transaction bodies for one cached endorser-block occurrence. Like
+// EndorserBlockTxsByHash, it ignores the semantic verdict. It satisfies
 // ledger.EndorserBlockDataProviderFunc for read paths that race persistence.
 func (o *Ouroboros) EndorserBlockDataByHash(
 	ebHash []byte,
 	ebSlot uint64,
 ) ([]byte, []cbor.RawMessage, bool) {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok || !data.completeTxCache() || !data.slotVerified ||
-		data.semanticValidationStatus == leiosEBValidationPending ||
-		data.semanticValidationStatus == leiosEBValidationInvalid {
+	if !ok || !data.completeTxCache() || !data.slotVerified {
 		return nil, nil, false
 	}
 	return bytes.Clone(data.blockRaw), cloneRawMessages(data.txsRaw), true
 }
 
 // EndorserBlockValidation reports the cached semantic verdict for an endorser
-// block occurrence.
+// block occurrence as validated against basis, the hash of the ranking block
+// that announced it. The occurrence is content-addressed and shared across
+// forks, but its verdict depends on the announcing block's ledger state, so a
+// verdict recorded against a different basis is reported as Unknown.
 func (o *Ouroboros) EndorserBlockValidation(
 	ebHash []byte,
 	ebSlot uint64,
+	basis []byte,
 ) ledger.EndorserBlockValidationStatus {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok {
+	if !ok || !slices.Equal(data.semanticValidationParent, basis) {
 		return ledger.EndorserBlockValidationUnknown
 	}
 	switch data.semanticValidationStatus {

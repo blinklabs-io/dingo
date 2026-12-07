@@ -29,7 +29,7 @@ import (
 
 func newSlotTestPool(t *testing.T, apiSlots int) *Mempool {
 	t.Helper()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -112,7 +112,7 @@ func TestMaxAPISubmissionsSizesAPIPool(t *testing.T) {
 	m = newSlotTestPool(t, 0)
 	require.Equal(t, cap(m.submissionSlots), cap(m.apiSubmissionSlots))
 
-	_, err := NewMempool(MempoolConfig{
+	_, err := newTestFIFOMempool(MempoolConfig{
 		Validator:         newMockValidator(),
 		MaxAPISubmissions: -1,
 	})

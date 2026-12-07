@@ -120,9 +120,9 @@ type livePoolStake struct {
 // each fraction taken over total circulating supply. GetStakeDistribution
 // and GetStakeDistribution2 both answer from it.
 type liveStakeDistribution struct {
-	// pools is ordered by pool key hash and holds only pools with non-zero
-	// delegated stake: calculatePoolDistr keeps a pool only when it has a
-	// delegator in the snapshot's active stake, whose balances are NonZero.
+	// pools is ordered by pool key hash and holds only pools with at least
+	// one delegator. The reference node drops a pool nobody delegates to but
+	// reports a pool whose delegators hold no lovelace, at zero stake.
 	pools []livePoolStake
 	// totalActiveStake is the sum of delegated stake across the reconstructed
 	// pools, clamped to one because the GetStakeDistribution2 reply types it
@@ -203,7 +203,7 @@ func (ls *LedgerState) liveStakeDistribution(
 	keyHashes := make([]lcommon.PoolKeyHash, 0, len(live.PoolStakes))
 	var totalActiveStake uint64
 	for pkh, stake := range live.PoolStakes {
-		if stake == 0 {
+		if live.DelegatorCount[pkh] == 0 {
 			continue
 		}
 		keyHashes = append(keyHashes, pkh)

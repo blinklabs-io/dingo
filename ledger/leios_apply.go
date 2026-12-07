@@ -411,7 +411,6 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		txn,
 		levels,
 		offsets,
-		ls.afterEndorserOffsetBatch,
 	); err != nil {
 		return 0, 0, &leiosEndorserBlockStorageError{
 			err: fmt.Errorf("store endorser block offsets: %w", err),
@@ -520,7 +519,8 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 				epochStartSlot:        snapshot.currentEpochStartSlot,
 				preverifiedSignatures: signatures[tx.LeiosHash()],
 			}).pinCommitteeState(snapshot.currentEpoch, pp).
-				pinSyntheticV2CostModel(synthetic)
+				pinSyntheticV2CostModel(synthetic).
+				sharePoolHistory()
 			err = validationEra.ValidateTxFunc(
 				tx,
 				referenceSlot,
@@ -564,7 +564,7 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			uint(dijkstra.EraIdDijkstra),
 			rbBlockNumber,
 		)
-		delta.consensus = ls.forkValidationConsensus(txn)
+		delta.consensus = ls.validationConsensus(txn)
 		delta.Offsets = offsets
 		delta.expandedIndexOffset = expandedIndexOffset
 		delta.closureContextSlot = contextSlot
@@ -621,9 +621,6 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			})
 		} else {
 			txn.AfterCommit(func() {
-				if ls.beforeTransactionApplyPublish != nil {
-					ls.beforeTransactionApplyPublish()
-				}
 				for _, event := range applyEvents {
 					ls.publishTransactionEvent(ctx, event)
 				}
@@ -1477,7 +1474,11 @@ func (ls *LedgerState) validateDijkstraLeiosCertificate(
 		)
 	}
 	if ls.config.EndorserBlockValidation != nil {
-		switch ls.config.EndorserBlockValidation(ebHash.Bytes(), ebSlot) {
+		switch ls.config.EndorserBlockValidation(
+			ebHash.Bytes(),
+			ebSlot,
+			block.PrevHash().Bytes(),
+		) {
 		case EndorserBlockValidationPending:
 			return errEndorserBlockValidationPending
 		case EndorserBlockValidationInvalid:
@@ -2263,9 +2264,6 @@ func (ls *LedgerState) publishUntickedClosureAfterCommit(
 		}
 		ls.untickedClosure = nil
 		ls.Unlock()
-		if ls.beforeTransactionApplyPublish != nil {
-			ls.beforeTransactionApplyPublish()
-		}
 		for _, evt := range pending.events {
 			ls.publishTransactionEventOnly(ctx, evt)
 		}

@@ -68,6 +68,13 @@ var DefaultMemTableSize int64
 // from TestMain, before any set is opened.
 var DefaultBlockCacheSize int64
 
+// StakeKeyCodec names the credential of the stake sums the set keeps, for the
+// DRep voting power its store maintains.
+var StakeKeyCodec = badgerutxo.StakeKeyCodec{
+	Parse: ledger.ParseCredentialStakeKey,
+	Key:   ledger.CredentialStakeKey,
+}
+
 // pruneEvery is how many tip-moving commits pass between journal prunes.
 const pruneEvery = 1000
 
@@ -96,12 +103,6 @@ type Set struct {
 	ckptDir   string
 	ckptKeep  int
 	ckptWrite sync.Mutex
-	// availableDisk reports the free bytes of the filesystem holding a path;
-	// nil means AvailableDiskBytes. Only tests replace it.
-	availableDisk func(path string) (uint64, error)
-	// afterSwapCheckpoint runs once a re-import's checkpoint is written and
-	// before it is restored. Only tests set it.
-	afterSwapCheckpoint func()
 	// ckptBarrier holds off ledger commits while a checkpoint fixes its
 	// version; see SetCheckpointBarrier.
 	ckptBarrier atomic.Pointer[CheckpointBarrier]
@@ -113,9 +114,9 @@ type Set struct {
 	scratchReimport atomic.Pointer[ScratchReimportFunc]
 	// dir is the set's directory.
 	dir string
-	// pruneJournal trims the rollback journal; a field so a test can fail
-	// it, which a healthy store never does right after a commit.
-	pruneJournal func(beforeSlot uint64) error
+	// poolMemo keeps decoded pool history rows; see poolHistoryMemo. A
+	// snapshot view shares its set's. Nil keeps none.
+	poolMemo *poolHistoryMemo
 	// holdMu guards holds and closing; holdIdle is signalled when holds
 	// reaches zero. See HoldOpen.
 	holdMu   sync.Mutex
@@ -158,10 +159,11 @@ func (s *Set) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
 		return nil, nil, err
 	}
 	view := &Set{
-		store:   store,
-		logger:  s.logger,
-		m:       s.m,
-		history: s.history,
+		store:    store,
+		logger:   s.logger,
+		m:        s.m,
+		history:  s.history,
+		poolMemo: s.poolMemo,
 	}
 	return view, func() { _ = store.Close() }, nil
 }
@@ -237,6 +239,11 @@ func (s *Set) anchored() bool {
 	return ok
 }
 
+// DataBytes returns the bytes occupied by the LedgerDB's data files.
+func (s *Set) DataBytes() int64 {
+	return s.store.DataBytes()
+}
+
 // Open opens or creates the set in cfg.Dir.
 func Open(cfg Config) (*Set, error) {
 	logger := cfg.Logger
@@ -247,9 +254,10 @@ func Open(cfg Config) (*Set, error) {
 	if memTable == 0 {
 		memTable = DefaultMemTableSize
 	}
-	store, err := badgerutxo.Open(
-		cfg.Dir,
+	storeOpts := []badgerutxo.Option{
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
+		badgerutxo.WithStakeKeyCodec(StakeKeyCodec),
+		badgerutxo.WithLogger(logger.With("component", "utxoset")),
 		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
 		badgerutxo.WithMemTableSize(memTable),
 		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
@@ -257,19 +265,20 @@ func Open(cfg Config) (*Set, error) {
 			RewardEpochs:   uint64(ledger.RewardInputEpochWindow),
 			SnapshotEpochs: ledgerdb.PoolSnapshotRetentionBackstopEpochs,
 		}),
-	)
+	}
+	store, err := badgerutxo.Open(cfg.Dir, storeOpts...)
 	if err != nil {
 		return nil, err
 	}
 	m, unregister := newMetrics(cfg.Registerer)
 	set := &Set{
-		store:        store,
-		dir:          cfg.Dir,
-		logger:       logger.With("component", "utxoset"),
-		m:            m,
-		unregister:   unregister,
-		history:      cfg.HistorySlots,
-		pruneJournal: store.PruneJournal,
+		store:      store,
+		dir:        cfg.Dir,
+		logger:     logger.With("component", "utxoset"),
+		m:          m,
+		unregister: unregister,
+		history:    cfg.HistorySlots,
+		poolMemo:   newPoolHistoryMemo(),
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil
@@ -411,7 +420,7 @@ func (s *Set) ApplyLedgerChanges(
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
 	}
-	inputRows, err := s.rewardInputPuts(lc)
+	inputRows, captureOps, err := s.rewardInputPuts(lc)
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
 	}
@@ -470,6 +479,7 @@ func (s *Set) ApplyLedgerChanges(
 		RewardRecords:     rewardRecords(lc.RewardRecords),
 		GovernanceIDs:     governanceIDs(lc),
 		RewardBlocks:      rewardBlockOps(lc),
+		StakeCapture:      captureOps,
 		Rows: slices.Concat(
 			drepRows(lc), pools, poolEvents, registrations, genesisMIR, opCertRows(lc),
 			committeeRows(lc),
@@ -507,7 +517,7 @@ func (s *Set) ApplyLedgerChanges(
 		if s.commits%pruneEvery == 0 && s.anchored() {
 			// The batch and tip are already committed, so a failure here
 			// is not a failed commit: the next prune retries it.
-			if err := s.pruneJournal(tip.Slot - s.history); err != nil {
+			if err := s.store.PruneJournal(tip.Slot - s.history); err != nil {
 				s.logger.Warn(
 					"pruning the UTxO rollback journal failed",
 					"slot", tip.Slot,
@@ -813,7 +823,7 @@ func (s *Set) loadEmptyFamilies() error {
 		if err := s.store.LoadMissingFamiliesEmpty(); err != nil {
 			return fmt.Errorf("utxoset: load empty ledger state: %w", err)
 		}
-		return nil
+		return s.ensureDerivedRows()
 	}
 	for _, family := range nodesettings.Families() {
 		loaded, err := ledger.FamilyLoaded(family, s)
@@ -918,7 +928,10 @@ func (s *Set) loadFamilies(ctx context.Context, ldb ledgerdb.LedgerDB) error {
 	if err := s.ensureRatifyPending(ctx, ldb); err != nil {
 		return err
 	}
-	return s.ensurePParamUpdates(ctx, ldb)
+	if err := s.ensurePParamUpdates(ctx, ldb); err != nil {
+		return err
+	}
+	return s.ensureDerivedRows()
 }
 
 // ensureNonces loads the metadata store's block nonces up to the set's tip

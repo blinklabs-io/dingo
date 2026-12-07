@@ -20,9 +20,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -36,7 +36,7 @@ func TestActivePoolCacheLoadsOncePerTip(t *testing.T) {
 		loads.Add(1)
 		return [][]byte{{1}, {2}}, nil
 	}
-	tipA := activePoolCacheKey{slot: 10, hash: "a"}
+	tipA := tipCacheKey{slot: 10, hash: "a"}
 
 	first, err := cache.get(context.Background(), tipA, load)
 	require.NoError(t, err)
@@ -49,7 +49,7 @@ func TestActivePoolCacheLoadsOncePerTip(t *testing.T) {
 
 	// A rollback to the same slot on another block is another tip.
 	_, err = cache.get(
-		context.Background(), activePoolCacheKey{slot: 10, hash: "b"}, load,
+		context.Background(), tipCacheKey{slot: 10, hash: "b"}, load,
 	)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), loads.Load())
@@ -58,7 +58,7 @@ func TestActivePoolCacheLoadsOncePerTip(t *testing.T) {
 func TestActivePoolCacheDoesNotCacheFailure(t *testing.T) {
 	t.Parallel()
 	var cache activePoolCache
-	key := activePoolCacheKey{slot: 1, hash: "a"}
+	key := tipCacheKey{slot: 1, hash: "a"}
 	boom := errors.New("boom")
 	_, err := cache.get(context.Background(), key, func() ([][]byte, error) {
 		return nil, boom
@@ -76,55 +76,61 @@ func TestActivePoolCacheDoesNotCacheFailure(t *testing.T) {
 // than start their own, and a waiter whose context ends stops waiting.
 func TestActivePoolCacheSharesConcurrentLoad(t *testing.T) {
 	t.Parallel()
-	var cache activePoolCache
-	key := activePoolCacheKey{slot: 1, hash: "a"}
-	var loads atomic.Int32
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	load := func() ([][]byte, error) {
-		loads.Add(1)
-		close(entered)
-		<-release
-		return [][]byte{{1}}, nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var cache activePoolCache
+		key := tipCacheKey{slot: 1, hash: "a"}
+		var loads atomic.Int32
+		release := make(chan struct{})
+		releaseLoad := sync.OnceFunc(func() { close(release) })
+		defer releaseLoad()
+		load := func() ([][]byte, error) {
+			loads.Add(1)
+			<-release
+			return [][]byte{{1}}, nil
+		}
 
-	waiting := make(chan struct{}, 2)
-	cache.onWait = func() { waiting <- struct{}{} }
+		type result struct {
+			hashes [][]byte
+			err    error
+		}
+		results := make(chan result, 3)
+		fetch := func(ctx context.Context) {
+			hashes, err := cache.get(ctx, key, load)
+			results <- result{hashes, err}
+		}
+		go fetch(t.Context())
+		synctest.Wait()
+		require.Equal(t, int32(1), loads.Load(), "load started")
 
-	var wg sync.WaitGroup
-	results := make(chan [][]byte, 2)
-	wg.Go(func() {
-		got, err := cache.get(context.Background(), key, load)
-		require.NoError(t, err)
-		results <- got
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go fetch(ctx)
+		go fetch(t.Context())
+		synctest.Wait()
+		require.Empty(t, results, "both callers wait on the in-flight load")
+		require.Equal(t, int32(1), loads.Load(), "callers share the load")
+
+		cancel()
+		synctest.Wait()
+		require.Len(t, results, 1, "cancellation releases one waiter")
+		require.ErrorIs(t, (<-results).err, context.Canceled)
+
+		releaseLoad()
+		synctest.Wait()
+		require.Equal(t, int32(1), loads.Load())
+		require.Len(t, results, 2)
+		for range 2 {
+			got := <-results
+			require.NoError(t, got.err)
+			require.Equal(t, [][]byte{{1}}, got.hashes)
+		}
 	})
-	testutil.RequireReceive(t, entered, 5*time.Second, "load started")
-
-	// A waiter whose context has ended returns instead of parking on the
-	// load; the hook fires before it selects, so it is consumed here.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := cache.get(ctx, key, load)
-	require.ErrorIs(t, err, context.Canceled)
-	testutil.RequireReceive(t, waiting, 5*time.Second, "cancelled waiter")
-
-	wg.Go(func() {
-		got, err := cache.get(context.Background(), key, load)
-		require.NoError(t, err)
-		results <- got
-	})
-	testutil.RequireReceive(t, waiting, 5*time.Second, "waiter parked")
-	close(release)
-	wg.Wait()
-	require.Equal(t, int32(1), loads.Load())
-	require.Equal(t, [][]byte{{1}}, <-results)
-	require.Equal(t, [][]byte{{1}}, <-results)
 }
 
 func TestActivePoolCachePanicReleasesWaiters(t *testing.T) {
 	t.Parallel()
 	var cache activePoolCache
-	key := activePoolCacheKey{slot: 1, hash: "a"}
+	key := tipCacheKey{slot: 1, hash: "a"}
 	require.Panics(t, func() {
 		_, _ = cache.get(context.Background(), key,
 			func() ([][]byte, error) { panic("boom") })
@@ -154,10 +160,7 @@ func TestPoolsListCachesUnderSnapshotTip(t *testing.T) {
 		BlockNumber: 5,
 	}
 	setIndexerTip(t, adapter, stored)
-	adapter.ledgerState.SetTipForTesting(ochainsync.Tip{
-		Point:       ocommon.NewPoint(99, []byte("ledger-tip-hash-00000000000")),
-		BlockNumber: 9,
-	})
+	require.NotEqual(t, stored.Point, adapter.ledgerState.Tip().Point)
 
 	_, _, err := adapter.PoolsList(t.Context(), PaginationParams{Count: 1, Page: 1})
 	require.NoError(t, err)
@@ -167,7 +170,7 @@ func TestPoolsListCachesUnderSnapshotTip(t *testing.T) {
 	require.True(t, adapter.activePools.valid)
 	require.Equal(
 		t,
-		activePoolCacheKey{slot: 50, hash: string(stored.Point.Hash)},
+		tipCacheKey{slot: 50, hash: string(stored.Point.Hash)},
 		adapter.activePools.key,
 	)
 }

@@ -177,11 +177,13 @@ func (u *Utxorpc) checkReplayDistance(point ocommon.Point) error {
 	}
 	var pointHeight uint64
 	if len(point.Hash) > 0 {
-		block, err := u.config.LedgerState.GetBlock(point)
+		// Retained metadata, not the body: an intersect whose body has
+		// expired is still a valid start while the blocks after it remain.
+		number, err := u.config.LedgerState.BlockNumberAtPoint(point)
 		if err != nil {
 			return err
 		}
-		pointHeight = block.Number
+		pointHeight = number
 	}
 	tipHeight := u.config.LedgerState.Tip().BlockNumber
 	// #nosec G115 -- MaxReplayBlocks is positive here

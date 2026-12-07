@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -37,6 +39,9 @@ import (
 
 type querySnapshotSet struct {
 	committedUtxoSet
+	// epochs, when non-nil, makes the set serve the epoch family, which a
+	// pinned era-specific query reads to find the ledger era.
+	epochs                 []models.Epoch
 	failure                error
 	snapshotPanic          bool
 	snapshotWithoutHistory bool
@@ -69,6 +74,7 @@ func (s *querySnapshotSet) SnapshotUtxoSet() (UtxoSetWriter, func(), error) {
 	}
 	view := &querySnapshotSet{
 		committedUtxoSet: maps.Clone(s.committedUtxoSet),
+		epochs:           slices.Clone(s.epochs),
 		releases:         s.releases,
 	}
 	if s.snapshotWithoutHistory {
@@ -79,6 +85,26 @@ func (s *querySnapshotSet) SnapshotUtxoSet() (UtxoSetWriter, func(), error) {
 			func() { s.releases.Add(1) }, nil
 	}
 	return view, func() { s.releases.Add(1) }, nil
+}
+
+func (s *querySnapshotSet) EpochStateLoaded() (bool, error) {
+	return s.epochs != nil, nil
+}
+
+func (s *querySnapshotSet) Epochs() ([]models.Epoch, error) {
+	return slices.Clone(s.epochs), nil
+}
+
+func (*querySnapshotSet) EraSwitch() (*database.MidEpochEraSwitch, error) {
+	return nil, nil
+}
+
+func (*querySnapshotSet) PoolStakeSnapshots(
+	uint64,
+	string,
+	int,
+) ([]*models.PoolStakeSnapshot, error) {
+	return nil, nil
 }
 
 func TestQueryViewSnapshotPanicReleasesApplyLock(t *testing.T) {
@@ -221,6 +247,11 @@ func TestQueryViewPinsLiveUtxoReads(t *testing.T) {
 		committedUtxoSet: committedUtxoSet{
 			string(id) + string(rune(0)): bytes.Clone(row.Cbor),
 		},
+		epochs: []models.Epoch{{
+			EraId:         eras.ConwayEraDesc.Id,
+			SlotLength:    1000,
+			LengthInSlots: 1000,
+		}},
 		releases: &releases,
 	}
 	ls.config.UtxoSet = set

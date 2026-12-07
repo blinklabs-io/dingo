@@ -561,11 +561,6 @@ func headerValidationPointKey(point ocommon.Point) string {
 	return fmt.Sprintf("%d:%s", point.Slot, hex.EncodeToString(point.Hash))
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) markDeferredHeaderValidation(point ocommon.Point) {
-	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
-}
-
 // boundDeferredHeaderValidation keeps the deferred-header set, and its
 // persisted markers, within maxDeferredHeaderMarkers. The applied-tip eviction
 // cannot do this: when the header chain runs far ahead of a stalled applied
@@ -693,20 +688,84 @@ func (ls *LedgerState) consumeAdmissionVerified(point ocommon.Point) bool {
 		ls.headerCryptoVerificationGenerationCurrent(record.generation)
 }
 
-// markDeferredHeaderValidationFrom records point as awaiting apply-time header
-// validation, attributed to the connection that supplied its block.
+type deferredHeaderClaim struct {
+	source ouroboros.ConnectionId
+}
+
+// deferredHeaderEntry keeps each unadmitted copy's claim separately. An
+// admitted or restored marker stays pinned until apply or retention cleanup
+// resolves the point.
+type deferredHeaderEntry struct {
+	claims         []*deferredHeaderClaim
+	retainedSource ouroboros.ConnectionId
+	retained       bool
+}
+
+func (e deferredHeaderEntry) source() ouroboros.ConnectionId {
+	if len(e.claims) > 0 {
+		return e.claims[len(e.claims)-1].source
+	}
+	return e.retainedSource
+}
+
+// markDeferredHeaderValidationFrom registers one fetched copy's ownership of
+// the point's deferred marker.
 func (ls *LedgerState) markDeferredHeaderValidationFrom(
 	point ocommon.Point,
 	source ouroboros.ConnectionId,
-) {
+) *deferredHeaderClaim {
+	claim := &deferredHeaderClaim{source: source}
+	key := headerValidationPointKey(point)
 	ls.deferredHeaderValidationMu.Lock()
 	defer ls.deferredHeaderValidationMu.Unlock()
 	if ls.deferredHeaderValidation == nil {
-		ls.deferredHeaderValidation = make(
-			map[string]ouroboros.ConnectionId,
-		)
+		ls.deferredHeaderValidation = make(map[string]deferredHeaderEntry)
 	}
-	ls.deferredHeaderValidation[headerValidationPointKey(point)] = source
+	entry := ls.deferredHeaderValidation[key]
+	entry.claims = append(entry.claims, claim)
+	ls.deferredHeaderValidation[key] = entry
+	return claim
+}
+
+// releaseDeferredHeaderClaim reports whether that copy owned the final
+// claim. A retry, a fully verified copy, or a copy whose point was already
+// resolved must not release another copy's claim.
+func (ls *LedgerState) releaseDeferredHeaderClaim(
+	point ocommon.Point,
+	claim *deferredHeaderClaim,
+) bool {
+	return ls.finishDeferredHeaderClaim(point, claim, false)
+}
+
+// finishDeferredHeaderClaim retires a fetch's claim. An accepted copy
+// transfers it to the point, so repeated adoption has only one retained pin.
+func (ls *LedgerState) finishDeferredHeaderClaim(
+	point ocommon.Point,
+	claim *deferredHeaderClaim,
+	admitted bool,
+) bool {
+	if claim == nil {
+		return false
+	}
+	key := headerValidationPointKey(point)
+	ls.deferredHeaderValidationMu.Lock()
+	defer ls.deferredHeaderValidationMu.Unlock()
+	entry := ls.deferredHeaderValidation[key]
+	idx := slices.Index(entry.claims, claim)
+	if idx < 0 {
+		return false
+	}
+	entry.claims = slices.Delete(entry.claims, idx, idx+1)
+	if admitted {
+		entry.retained = true
+		entry.retainedSource = claim.source
+	}
+	if len(entry.claims) == 0 && !entry.retained {
+		delete(ls.deferredHeaderValidation, key)
+		return true
+	}
+	ls.deferredHeaderValidation[key] = entry
+	return false
 }
 
 // deferredHeaderSource returns the connection that supplied the deferred
@@ -716,13 +775,7 @@ func (ls *LedgerState) deferredHeaderSource(
 ) ouroboros.ConnectionId {
 	ls.deferredHeaderValidationMu.Lock()
 	defer ls.deferredHeaderValidationMu.Unlock()
-	return ls.deferredHeaderValidation[headerValidationPointKey(point)]
-}
-
-func (ls *LedgerState) clearDeferredHeaderValidation(point ocommon.Point) {
-	ls.deferredHeaderValidationMu.Lock()
-	defer ls.deferredHeaderValidationMu.Unlock()
-	delete(ls.deferredHeaderValidation, headerValidationPointKey(point))
+	return ls.deferredHeaderValidation[headerValidationPointKey(point)].source()
 }
 
 // takeDeferredHeaderValidation removes point's deferred marker and returns the
@@ -733,12 +786,12 @@ func (ls *LedgerState) takeDeferredHeaderValidation(
 	ls.deferredHeaderValidationMu.Lock()
 	defer ls.deferredHeaderValidationMu.Unlock()
 	key := headerValidationPointKey(point)
-	source, ok := ls.deferredHeaderValidation[key]
+	entry, ok := ls.deferredHeaderValidation[key]
 	if !ok {
 		return ouroboros.ConnectionId{}, false
 	}
 	delete(ls.deferredHeaderValidation, key)
-	return source, true
+	return entry.source(), true
 }
 
 // evictStaleDeferredHeadersLocked drops deferred-header entries that are
@@ -805,7 +858,7 @@ func (ls *LedgerState) evictStaleDeferredHeadersLocked(
 // It re-checks each key under deferredHeaderValidationMu and skips any that is
 // present in the in-memory set again: between eviction (which happens for a key
 // whose slot is below the rollback horizon) and this cleanup, that same point
-// can be re-deferred and re-persisted -- markDeferredHeaderValidation and
+// can be re-deferred and re-persisted -- markDeferredHeaderValidationFrom and
 // persistDeferredHeaderValidation run together on the chainsync path. Deleting
 // the marker for a currently-live entry would drop the durable pin for an
 // active deferred header, so on the next restart repopulate would miss it and
@@ -860,16 +913,6 @@ func (ls *LedgerState) deletePersistedDeferredMarkers(mapKeys []string) error {
 	return cleanupErr
 }
 
-// afterDeferredMarkerDeleteHook is a test seam. It is nil in production (a
-// single nil-check, zero cost) and, when set, runs inside
-// deleteDeferredMarkerUnlessReadmitted immediately AFTER the delete returns
-// and BEFORE the membership re-test. It lets a test inject a re-admission
-// (markDeferredHeaderValidation) that lands DURING the delete window rather than
-// before the call, so the TOCTOU restore path is actually exercised: an
-// implementation that tested membership before deleting and skipped the delete
-// would not restore the marker and must fail such a test.
-var afterDeferredMarkerDeleteHook func()
-
 // deferredMarkerRestoreMaxAttempts bounds the retry on re-persisting the marker
 // for a point re-admitted during its delete. A handful of attempts rides out a
 // transient sqlite-busy without spinning; exhausting them is treated as a lost
@@ -911,9 +954,6 @@ func (ls *LedgerState) deleteDeferredMarkerUnlessReadmitted(k string) error {
 		)
 		return nil
 	}
-	if hook := afterDeferredMarkerDeleteHook; hook != nil {
-		hook()
-	}
 	ls.deferredHeaderValidationMu.Lock()
 	_, readmitted := ls.deferredHeaderValidation[k]
 	ls.deferredHeaderValidationMu.Unlock()
@@ -923,7 +963,7 @@ func (ls *LedgerState) deleteDeferredMarkerUnlessReadmitted(k string) error {
 	var restoreErr error
 	for attempt := 1; attempt <= deferredMarkerRestoreMaxAttempts; attempt++ {
 		ls.deferredHeaderValidationMu.Lock()
-		source := ls.deferredHeaderValidation[k]
+		source := ls.deferredHeaderValidation[k].source()
 		ls.deferredHeaderValidationMu.Unlock()
 		restoreErr = ls.ledgerDB().SetDeferredHeaderMarkerWithValue(
 			k,
@@ -1025,10 +1065,15 @@ func (ls *LedgerState) repopulateDeferredHeaderValidation() error {
 	ls.deferredHeaderValidationMu.Lock()
 	if len(restoredSources) > 0 && ls.deferredHeaderValidation == nil {
 		ls.deferredHeaderValidation = make(
-			map[string]ouroboros.ConnectionId, len(restoredSources),
+			map[string]deferredHeaderEntry, len(restoredSources),
 		)
 	}
-	maps.Copy(ls.deferredHeaderValidation, restoredSources)
+	for key, source := range restoredSources {
+		entry := ls.deferredHeaderValidation[key]
+		entry.retained = true
+		entry.retainedSource = source
+		ls.deferredHeaderValidation[key] = entry
+	}
 	ls.deferredHeaderValidationMu.Unlock()
 	restored := len(restoredSources)
 	if restored > 0 {
@@ -1049,6 +1094,8 @@ func (ls *LedgerState) persistDeferredHeaderValidation(
 	if ls.db == nil {
 		return nil
 	}
+	ls.deferredHeaderMarkerWriteMu.Lock()
+	defer ls.deferredHeaderMarkerWriteMu.Unlock()
 	if err := ls.ledgerDB().SetDeferredHeaderMarkerWithValue(
 		headerValidationPointKey(point),
 		deferredHeaderMarkerBlobValue(ls.deferredHeaderSource(point)),
@@ -1056,6 +1103,21 @@ func (ls *LedgerState) persistDeferredHeaderValidation(
 		return fmt.Errorf("set deferred header validation marker: %w", err)
 	}
 	return nil
+}
+
+// deleteUnclaimedDeferredMarker serializes the last claim's cleanup with
+// admission's durable write. A new claim arriving after the membership check
+// cannot be queued until its own write, which runs after this delete.
+func (ls *LedgerState) deleteUnclaimedDeferredMarker(key string) error {
+	ls.deferredHeaderMarkerWriteMu.Lock()
+	defer ls.deferredHeaderMarkerWriteMu.Unlock()
+	ls.deferredHeaderValidationMu.Lock()
+	_, claimed := ls.deferredHeaderValidation[key]
+	ls.deferredHeaderValidationMu.Unlock()
+	if claimed {
+		return nil
+	}
+	return ls.deleteDeferredMarkerByKey(key)
 }
 
 // clearPersistentDeferredHeaderValidation removes the durable marker.
@@ -1074,7 +1136,7 @@ func (ls *LedgerState) clearPersistentDeferredHeaderValidation(
 	}
 	key := headerValidationPointKey(point)
 	if txn == nil {
-		if err := ls.ledgerDB().DeleteDeferredHeaderMarker(key); err != nil {
+		if err := ls.deleteUnclaimedDeferredMarker(key); err != nil {
 			return fmt.Errorf(
 				"delete deferred header validation marker: %w",
 				err,
@@ -1083,7 +1145,7 @@ func (ls *LedgerState) clearPersistentDeferredHeaderValidation(
 		return nil
 	}
 	txn.AfterCommit(func() {
-		if err := ls.ledgerDB().DeleteDeferredHeaderMarker(key); err != nil {
+		if err := ls.deleteUnclaimedDeferredMarker(key); err != nil {
 			ls.config.Logger.Warn(
 				"failed to delete resolved deferred-header marker",
 				"key", key,
@@ -1111,7 +1173,8 @@ func (ls *LedgerState) deferredHeaderValidationRequiredWithMode(
 		source, required = ls.takeDeferredHeaderValidation(point)
 	} else {
 		ls.deferredHeaderValidationMu.Lock()
-		source, required = ls.deferredHeaderValidation[headerValidationPointKey(point)]
+		entry, found := ls.deferredHeaderValidation[headerValidationPointKey(point)]
+		source, required = entry.source(), found
 		ls.deferredHeaderValidationMu.Unlock()
 	}
 	ls.deferredHeaderValidationMu.Lock()
@@ -1559,6 +1622,7 @@ func (ls *LedgerState) handleConnectionClosedEvent(evt event.Event) {
 		sameConnectionId(ls.forkCandidate.connection, e.ConnectionId) {
 		ls.discardForkCandidateLocked()
 	}
+	ls.discardForkCandidateWorkersLocked(&e.ConnectionId)
 	if sameConnectionId(ls.selectedBlockfetchConnId, e.ConnectionId) {
 		ls.setSelectedBlockfetchConnId(ouroboros.ConnectionId{})
 	}
@@ -1818,9 +1882,6 @@ func (ls *LedgerState) AwaitChainsyncHeaderCapacity(
 			return nil
 		}
 		resumeAt := max(pauseAt-BlockfetchBatchSize, 0)
-		if hook := ls.chainsyncCapacityWaitHook; hook != nil {
-			hook()
-		}
 		if err := ls.chain.WaitForHeaderCountBelowOrSignal(ctx, resumeAt+1, changed); err != nil {
 			return err
 		}
@@ -2812,6 +2873,7 @@ func (ls *LedgerState) findPeerForkPath(
 	if history != nil {
 		limit = max(limit, len(history.order))
 	}
+	currentGeneration, contextGeneration := ls.currentHeaderVerificationContext()
 	for depth := 0; depth < limit &&
 		len(prevHash) > 0; depth++ {
 		// Resolve the ancestor by O(1) hash index only: database.BlockByHash
@@ -2870,8 +2932,15 @@ func (ls *LedgerState) findPeerForkPath(
 			// replaying an incomplete candidate path.
 			return nil, nil, nil
 		}
-		if !ls.headerCryptoVerificationGenerationCurrent(
+		// A verdict made earlier in the current consensus context is still
+		// valid: every rollback and applied block publishes a new generation,
+		// including the rollback that this resolution itself performs, so
+		// requiring the exact generation expires the replayed ancestry before
+		// it can be used and re-intersects the peer forever.
+		if !headerVerdictInContext(
 			recordEvent.HeaderCryptoVerificationGeneration,
+			contextGeneration,
+			currentGeneration,
 		) {
 			// A nonzero stamp was issued locally. Its expiration requires
 			// replay, without attributing our snapshot change to the peer.
@@ -2958,9 +3027,6 @@ func (ls *LedgerState) blockByHash(
 	ctx context.Context,
 	hash []byte,
 ) (models.Block, error) {
-	if ls.lookupBlockByHash != nil {
-		return ls.lookupBlockByHash(hash)
-	}
 	return database.BlockByHash(ctx, ls.db, hash)
 }
 
@@ -4093,9 +4159,9 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 	return nil
 }
 
-// rollbackIsAppliable reports whether rollbackChainAndStateDeferred(point) would
+// rollbackIsAppliable reports whether rollbackChainAndStateDeferredDepthIf(point) would
 // succeed right now, without mutating any state. It mirrors the pre-checks
-// rollbackChainAndStateDeferred relies on for its block-not-found / exceeds-K /
+// rollbackChainAndStateDeferredDepthIf relies on for its block-not-found / exceeds-K /
 // exceeds-Mithril / below-journal failures: the point must sit at or above
 // the Mithril trust anchor and at or above the live UTxO set's journal floor, and
 // the chain must be able to roll back to it (target block present and within
@@ -4126,7 +4192,7 @@ func (ls *LedgerState) rollbackIsAppliable(point ocommon.Point) bool {
 		return false
 	}
 	// A target below the live UTxO set's journal is not crossable either:
-	// rollbackChainAndStateDeferred refuses it, as it does when the journal
+	// rollbackChainAndStateDeferredDepthIf refuses it, as it does when the journal
 	// floor cannot be read.
 	belowJournal, err := ls.rollbackBelowUtxoSetJournal(resolved)
 	if err != nil || belowJournal {
@@ -4190,6 +4256,7 @@ func (ls *LedgerState) resetChainsyncResyncState(
 	ls.bufferedHeaderMutex.Unlock()
 	ls.clearQueuedHeaders()
 	ls.discardForkCandidateLocked()
+	ls.discardForkCandidateWorkersLocked(nil)
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
@@ -4651,8 +4718,8 @@ func (ls *LedgerState) recoverPeerHeaderHistoryFromPointLocked(
 // rollback, then replays any peer-local header history that still fits the new
 // tip. This keeps rollback recovery local to the node instead of re-entering
 // FindIntersect on live ChainSync sessions. The result reports whether peer
-// history was replayed and whether connection closure should be skipped because
-// the primary chain tip is already past the completed rollback point.
+// history was replayed and whether to keep connections open because ingest is
+// held or the primary chain tip has moved past the completed rollback point.
 func (ls *LedgerState) RecoverAfterLocalRollback(
 	ctx context.Context,
 	connIds []ouroboros.ConnectionId,
@@ -4668,6 +4735,11 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	ls.chainsyncMutex.Lock()
 	defer ls.chainsyncMutex.Unlock()
 
+	// The hold sets its flag before taking chainsyncMutex to discard the
+	// pipeline. The resync subscriber may already have passed its own check.
+	if ls.NetworkIngestHeld() {
+		return LocalRollbackRecoveryResult{SkipConnectionClose: true}
+	}
 	if ls.chain == nil {
 		return LocalRollbackRecoveryResult{}
 	}
@@ -4710,6 +4782,9 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	}
 
 	for _, connId := range preferredConnIds {
+		if ls.connectionIngestHeld(connId) {
+			continue
+		}
 		headerCount, err := ls.recoverPeerHeaderHistoryFromPointLocked(
 			ctx,
 			connId,
@@ -4746,6 +4821,7 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 				// otherwise the pipeline stalls until restart.
 				if ls.config.GetActiveConnectionFunc != nil {
 					if activeConnId := ls.config.GetActiveConnectionFunc(); activeConnId != nil &&
+						!ls.connectionIngestHeld(*activeConnId) &&
 						!sameConnectionId(*activeConnId, connId) {
 						ls.config.Logger.Info(
 							"local rollback recovery connection unavailable, retrying with active best peer",
@@ -6170,7 +6246,7 @@ func (ls *LedgerState) forkAnchorLookups(
 			return ls.chain.HoldsPoint(ctx, point)
 		},
 		blockByHash: func(hash []byte) (ocommon.Point, bool) {
-			if ls.db == nil && ls.lookupBlockByHash == nil {
+			if ls.db == nil {
 				return ocommon.Point{}, false
 			}
 			block, err := ls.blockByHash(ctx, hash)
@@ -6538,6 +6614,18 @@ func (ls *LedgerState) queuedHeaderCryptoVerdictCurrent(
 	return ls.headerCryptoVerificationGenerationCurrent(generation)
 }
 
+// refreshHeaderVerdictStamp returns the current verification generation for a
+// verdict stamped earlier in the current consensus context, and stamp
+// otherwise. Tip-only snapshot changes do not alter what header verification
+// checks, so such a verdict is still current.
+func (ls *LedgerState) refreshHeaderVerdictStamp(stamp uint64) uint64 {
+	current, contextGeneration := ls.currentHeaderVerificationContext()
+	if headerVerdictInContext(stamp, contextGeneration, current) {
+		return current
+	}
+	return stamp
+}
+
 // addForkPathHeader re-queues one header of a resolved fork path with its
 // retained producer-authorization generation.
 func (ls *LedgerState) addForkPathHeader(
@@ -6559,7 +6647,9 @@ func (ls *LedgerState) addForkPathHeaderPinned(
 	incomingCryptoVerificationGeneration uint64,
 	incomingGenerationPinned bool,
 ) error {
-	verificationGeneration := forkEvent.HeaderCryptoVerificationGeneration
+	verificationGeneration := ls.refreshHeaderVerdictStamp(
+		forkEvent.HeaderCryptoVerificationGeneration,
+	)
 	if pointMatches(forkEvent.Point, incomingPoint) {
 		verificationGeneration = incomingCryptoVerificationGeneration
 	}
@@ -6973,6 +7063,11 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredWhileLocked(
 	return ls.handleEventBlockfetchBlockDeferredInternal(e, pubs, true)
 }
 
+type pendingBlockfetchEvent struct {
+	BlockfetchEvent
+	deferredClaim *deferredHeaderClaim
+}
+
 func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 	e BlockfetchEvent,
 	pubs *pendingPublishes,
@@ -6988,6 +7083,7 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 	if !ls.blockfetchEventCurrent(e) {
 		return nil
 	}
+	var deferredClaim *deferredHeaderClaim
 	appliedBefore := ls.batchBlocksApplied
 	// Deduplicate: if the other peer already delivered this block,
 	// discard silently. The winner records their latency sample.
@@ -7098,7 +7194,7 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 		}
 		if verifyErr != nil {
 			if IsHeaderVerificationDeferred(verifyErr) {
-				ls.markDeferredHeaderValidationFrom(e.Point, e.ConnectionId)
+				deferredClaim = ls.markDeferredHeaderValidationFrom(e.Point, e.ConnectionId)
 				persist := func() error {
 					if err := ls.persistDeferredHeaderValidation(
 						e.Point,
@@ -7123,21 +7219,20 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 					persistErr = persist()
 				}
 				if persistErr != nil {
-					ls.clearDeferredHeaderValidation(e.Point)
+					ls.releaseDeferredHeaderClaim(e.Point, deferredClaim)
 					return persistErr
 				}
-				if blockfetchMutexHeld && !ls.blockfetchEventCurrent(e) {
-					ls.clearDeferredHeaderValidation(e.Point)
-					if ls.db != nil {
-						if err := ls.withBlockfetchMutexReleased(
-							func() error {
-								return ls.deleteDeferredMarkerUnlessReadmitted(
-									headerValidationPointKey(e.Point),
-								)
-							},
-						); err != nil {
-							return err
-						}
+				if blockfetchMutexHeld && (!ls.blockfetchEventCurrent(e) ||
+					!ls.blockfetchBatchStillCurrent()) {
+					if err := ls.withBlockfetchMutexReleased(func() error {
+						return ls.discardBlockfetchCopy(e.Point, deferredClaim)
+					}); err != nil {
+						ls.config.Logger.Warn(
+							"failed to delete stale deferred-header marker",
+							"slot", e.Point.Slot,
+							"error", err,
+							"component", "ledger",
+						)
 					}
 					return nil
 				}
@@ -7161,7 +7256,10 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 			}
 		}
 	}
-	ls.pendingBlockfetchEvents = append(ls.pendingBlockfetchEvents, e)
+	ls.pendingBlockfetchEvents = append(ls.pendingBlockfetchEvents, pendingBlockfetchEvent{
+		BlockfetchEvent: e,
+		deferredClaim:   deferredClaim,
+	})
 	ls.noteBatchBlockArrivalLocked(e.ConnectionId, len(e.RawBlock))
 	// Range progress is noted where the block actually extends the chain,
 	// not here. Arrival alone is not progress: a block from a batch a
@@ -7855,13 +7953,6 @@ func (ls *LedgerState) startQueuedBlockfetchLockedWithWaitSignal(
 		BlockfetchBatchSize,
 		BlockfetchMaxRangeBytes,
 	)
-	// Tag the batch with the rollback generation current at request time.
-	// The blocks it delivers are only valid for the chain segment these
-	// queued headers describe; a rollback that abandons that segment
-	// publishes a newer generation before truncating, and the flush below
-	// discards anything still carrying this one. See
-	// blockfetchRollbackGeneration.
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchRequestGeneration++
 	primaryRequestGeneration := ls.blockfetchRequestGeneration
 	ls.blockfetchPrimaryRequestGeneration = primaryRequestGeneration
@@ -8169,21 +8260,18 @@ func (ls *LedgerState) startQueuedBlockfetchFromEventLocked(
 
 // blockfetchBatchStillCurrent reports whether the batch the pending blockfetch
 // events belong to was requested against the chain segment and header queue the
-// chain still holds -- that is, whether neither rollback generation has moved
-// since the request. See blockfetchRollbackGeneration and
-// chainRollbackGeneration.
+// chain still holds. The chain rollback generation advances before truncation
+// and is restored if rollback preflight refuses.
 //
 // It is passed to the chain as an admission predicate so the comparison and
 // the tip mutation it guards happen under one lock; it is also used directly
 // as a fast path, to drop a whole superseded batch without offering any of it
 // to the chain. Callers must hold chainsyncBlockfetchMutex, which is what
-// guards blockfetchBatchRollbackGeneration; the chain calls it while holding
+// guards blockfetchBatchChainGeneration; the chain calls it while holding
 // its own mutex, and takes neither of the ledger's.
 func (ls *LedgerState) blockfetchBatchStillCurrent() bool {
-	return ls.blockfetchBatchRollbackGeneration ==
-		ls.blockfetchRollbackGeneration.Load() &&
-		ls.blockfetchBatchChainGeneration ==
-			ls.chainRollbackGeneration.Load()
+	return ls.blockfetchBatchChainGeneration ==
+		ls.chainRollbackGeneration.Load()
 }
 
 // discardStaleBlockfetchBatch drops blocks delivered for a batch that a
@@ -8203,25 +8291,51 @@ func (ls *LedgerState) blockfetchBatchStillCurrent() bool {
 // eventually drops an unservable queued header -- the header that blocks local
 // forging, and the routine aftermath of the slot battle this path resolves.
 func (ls *LedgerState) discardStaleBlockfetchBatch(
-	pending []BlockfetchEvent,
+	pending []pendingBlockfetchEvent,
 ) error {
-	for _, pendingEvent := range pending {
-		ls.clearDeferredHeaderValidation(pendingEvent.Point)
-		if err := ls.clearPersistentDeferredHeaderValidation(
-			pendingEvent.Point,
-			nil,
-		); err != nil {
-			return err
-		}
-	}
+	err := ls.discardBlockfetchCopies(pending)
 	ls.config.Logger.Warn(
 		"discarding blockfetch blocks fetched before a chain rollback",
 		"component", "ledger",
 		"block_count", len(pending),
-		"batch_generation", ls.blockfetchBatchRollbackGeneration,
-		"rollback_generation", ls.blockfetchRollbackGeneration.Load(),
+		"batch_generation", ls.blockfetchBatchChainGeneration,
+		"rollback_generation", ls.chainRollbackGeneration.Load(),
 	)
-	return nil
+	return err
+}
+
+func (ls *LedgerState) discardBlockfetchCopy(
+	point ocommon.Point, claim *deferredHeaderClaim,
+) error {
+	if !ls.releaseDeferredHeaderClaim(point, claim) {
+		return nil
+	}
+	return ls.clearPersistentDeferredHeaderValidation(point, nil)
+}
+
+func (ls *LedgerState) discardBlockfetchCopies(pending []pendingBlockfetchEvent) error {
+	var cleanupErr error
+	for _, e := range pending {
+		if err := ls.discardBlockfetchCopy(e.Point, e.deferredClaim); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("slot %d: %w", e.Point.Slot, err))
+		}
+	}
+	return cleanupErr
+}
+
+// resetPendingBlockfetchEvents drops the unadmitted copies abandoned by a
+// request cleanup or promotion. A failed delete can leave a conservative
+// durable marker, but the abandoned copy no longer owns an in-memory claim.
+func (ls *LedgerState) resetPendingBlockfetchEvents() {
+	if err := ls.discardBlockfetchCopies(ls.pendingBlockfetchEvents); err != nil {
+		ls.config.Logger.Warn(
+			"failed to delete discarded deferred-header markers",
+			"error", err,
+			"component", "ledger",
+		)
+	}
+	clear(ls.pendingBlockfetchEvents)
+	ls.pendingBlockfetchEvents = ls.pendingBlockfetchEvents[:0]
 }
 
 // flushPendingBlockfetchBlocksDeferred is flushPendingBlockfetchBlocks that
@@ -8247,7 +8361,7 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 	// longer exists. Discard them rather than offering them to the chain:
 	// the batch was requested against the abandoned segment's queued
 	// headers, which the rollback cleared, and the winner that replaced it
-	// is already on the chain. See blockfetchRollbackGeneration.
+	// is already on the chain. See chainRollbackGeneration.
 	if !ls.blockfetchBatchStillCurrent() {
 		if err := ls.discardStaleBlockfetchBatch(pending); err != nil {
 			return err
@@ -8259,15 +8373,8 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 	// already-advanced in-memory tip can strand the node on a fork when ancestor
 	// lookups hit uncommitted state.
 	for i, pendingEvent := range pending {
-		// The generation test above is a fast path, not the guarantee. It
-		// releases nothing, but it also holds nothing: a rollback can publish
-		// its generation and truncate between that test and this add, because
-		// the adoption that does so holds chainsyncMutex while this drain
-		// holds chainsyncBlockfetchMutex. Passing the same comparison as an
-		// admission predicate makes it atomic with the tip mutation it
-		// guards -- the chain evaluates it under the mutex that serializes
-		// every chain mutation, so no rollback can interleave between the
-		// two.
+		// Recheck admission at the point where the chain serializes tip
+		// mutations rather than relying on the batch-level fast path.
 		evt, addBlockErr := ls.chain.AddBlockWithPointDeferredIf(
 			ls.lifecycleContext(),
 			pendingEvent.Block,
@@ -8283,6 +8390,7 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 			return ls.discardStaleBlockfetchBatch(pending[i:])
 		}
 		if addBlockErr == nil {
+			ls.finishDeferredHeaderClaim(pendingEvent.Point, pendingEvent.deferredClaim, true)
 			ls.batchBlocksApplied++
 			ls.metrics.markBlockAdded()
 			// Only a body accepted by chain insertion proves that the tracked
@@ -8305,8 +8413,8 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 			// restart; auditing it here would poison producedTxs with stale
 			// fork transactions.
 			validationEnabled, _ := ls.validationStateSnapshot()
-			ls.auditContinuationBlock(pendingEvent, validationEnabled)
-			ls.checkSlotBattle(pendingEvent)
+			ls.auditContinuationBlock(pendingEvent.BlockfetchEvent, validationEnabled)
+			ls.checkSlotBattle(pendingEvent.BlockfetchEvent)
 			// The block extended the chain, so the range it belongs to
 			// is fetchable after all and any failure record for it is
 			// stale. Noting it here rather than on arrival is what keeps
@@ -8324,21 +8432,17 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 			ls.noteBlockAcceptedFromConn(pendingEvent.ConnectionId)
 			continue
 		}
-		ls.clearDeferredHeaderValidation(pendingEvent.Point)
-		if err := ls.clearPersistentDeferredHeaderValidation(
-			pendingEvent.Point,
-			nil,
-		); err != nil {
-			return err
+		if err := ls.discardBlockfetchCopy(pendingEvent.Point, pendingEvent.deferredClaim); err != nil {
+			return errors.Join(err, ls.discardBlockfetchCopies(pending[i+1:]))
 		}
 		var notFitErr chain.BlockNotFitChainTipError
 		var notMatchErr chain.BlockNotMatchHeaderError
 		ignored := errors.As(addBlockErr, &notFitErr) ||
 			errors.As(addBlockErr, &notMatchErr)
 		if !ignored {
-			return fmt.Errorf(
-				"failed processing block event: add chain block: %w",
-				addBlockErr,
+			return errors.Join(
+				fmt.Errorf("failed processing block event: add chain block: %w", addBlockErr),
+				ls.discardBlockfetchCopies(pending[i+1:]),
 			)
 		}
 		ls.config.Logger.Warn(
@@ -8376,7 +8480,7 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 				pubs,
 			)
 		}
-		ls.checkSlotBattle(pendingEvent)
+		ls.checkSlotBattle(pendingEvent.BlockfetchEvent)
 	}
 	ls.chain.NotifyIterators()
 	return nil
@@ -8542,7 +8646,7 @@ func (ls *LedgerState) createGenesisBlock(ctx context.Context) error {
 		// would either duplicate an already-imported live UTxO or
 		// resurrect one genuinely spent long ago as live again --
 		// exactly the divergence found via
-		// cmd/node-parity against a real cardano-node. The synthetic
+		// node-parity against a real cardano-node. The synthetic
 		// genesis block CBOR above is still stored unconditionally: other
 		// code depends on it existing structurally (e.g. this function's
 		// own HasGenesisCbor short-circuit above, and the Shelley genesis
@@ -9474,6 +9578,7 @@ type boundaryReplay struct {
 // live UTxO set, or to replay when the rollover is a boundary replay.
 func (ls *LedgerState) saveBoundarySnapshot(
 	replay *boundaryReplay,
+	validationOnly bool,
 ) func(context.Context, *models.GovernanceBoundarySnapshot, ledgerdb.Txn) error {
 	return func(
 		_ context.Context,
@@ -9482,6 +9587,11 @@ func (ls *LedgerState) saveBoundarySnapshot(
 	) error {
 		if replay != nil {
 			replay.snapshot = snapshot
+			return nil
+		}
+		if validationOnly {
+			// Validation discards its transaction, so the row is never
+			// retained.
 			return nil
 		}
 		// The row reaches the set after the commit, under the ledger
@@ -9496,8 +9606,12 @@ func (ls *LedgerState) saveBoundarySnapshot(
 // that transaction, so it skips every rule that calls into the snapshot
 // manager (its shared pending SNAP distribution, deferred captures and staged
 // reward inputs), schedules no background boundary job, and records no phase
-// metrics. It also skips RATIFY, which only marks proposals for the next
-// boundary's enactment, because that needs the boundary's mark snapshot.
+// metrics. Under fork candidate validation it runs RATIFY at once in the
+// transaction, so the candidate's next boundary enacts what the candidate
+// ratified, reading the boundary's mark distribution through the validation
+// stake hook rather than the snapshot manager's shared pending one. Any other
+// validation rollover, and a Dijkstra boundary, which needs the mark
+// distribution taken after enactment, skips RATIFY.
 func (ls *LedgerState) processEpochRolloverWithOptions(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -9874,9 +9988,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	// The snapshot row is written at the end of the
 	// rollover where the new epoch record and the post-enactment protocol
 	// version exist.
-	// A Conway boundary with the deferred-snapshot hooks leaves mark[new
-	// epoch] to its background job, which repeats the live SNAP-point read on
-	// the committed boundary and corrects it for what followed SNAP; without
+	// A Conway boundary with the deferred-snapshot hooks and no usable
+	// previous capture leaves mark[new epoch] to its background job, which
+	// repeats the live SNAP-point read on the committed boundary and corrects
+	// it for what followed SNAP. With a usable capture the boundary reads the
+	// changed credentials at SNAP and captures the mark itself. Without
 	// the live read's hook the boundary keeps its own capture. HARDFORK and era transitions rewrite state the
 	// reconstruction reads, and CIP-0163 activation restamps expiries after
 	// SNAP, so those boundaries capture it here.
@@ -9884,7 +10000,6 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		ls.deferredBoundarySnapshotHook.Load() != nil &&
 		ls.epochBoundarySnapshotStakeHook() != nil &&
 		ls.epochBoundarySnapshotHook() != nil &&
-		!ls.ratifyAtBoundary &&
 		currentEra.Id == eras.ConwayEraDesc.Id &&
 		!ls.config.DelegatorInactivityEnabled
 	if validationOnly {
@@ -9895,9 +10010,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if snapDeferred {
 		if err := timePhase(
 			currentEpoch.EpochId+1, "snap_capture", func() error {
-				return ls.captureDeferredBoundarySnapshot(
+				var err error
+				snapDeferred, err = ls.captureDeferredBoundarySnapshot(
 					txn, currentEpoch.EpochId, epochStartSlot,
 				)
+				return err
 			},
 		); err != nil {
 			return nil, fmt.Errorf("capture SNAP-point pool retirements: %w", err)
@@ -9934,7 +10051,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			currentEpoch.EpochId+1, "spo_state_resolve", func() error {
 				var err error
 				currentBoundarySPOState, err = ls.currentBoundarySPOStakeState(
-					txn, currentEpoch, epochStartSlot, currentEra.Id,
+					txn, currentEpoch, epochStartSlot, currentEra.Id, false,
 				)
 				return err
 			},
@@ -10059,7 +10176,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 				BoundarySPOStateDeferred: snapDeferred || validationOnly ||
 					currentEra.Id >= eras.DijkstraEraDesc.Id,
 				PendingTreasuryDonations: pendingDonations,
-				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay),
+				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay, validationOnly),
 			})
 			return err
 		},
@@ -10080,19 +10197,35 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		ls.discardDeferredBoundarySnapshot(currentEpoch.EpochId + 1)
 		snapDeferred = false
 	}
+	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
+	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
+		version.Major >= lcommon.ProtocolVersionDijkstra {
+		snapshotAfterEnactment = true
+	}
 	var deferredPlan *governance.RatificationPlan
 	applyRatification := func() error {
-		if validationOnly && replay == nil {
+		// Only fork candidate validation can reach the boundary that enacts
+		// what this one ratifies; a transaction validation session ticks a
+		// single boundary. A Dijkstra boundary ratifies against the mark
+		// distribution taken after enactment, which a validation rollover
+		// does not capture, and without a validation stake hook there is no
+		// distribution to tally.
+		if validationOnly && replay == nil &&
+			(!forkCandidateValidationFrom(ctx) || snapshotAfterEnactment ||
+				ls.validationBoundarySPOStakeHookFn() == nil) {
 			return nil
 		}
 		if plan := govOut.Ratification; plan != nil {
 			if err := timePhase(
 				currentEpoch.EpochId+1, "ratify", func() error {
-					if ls.ratifyAtBoundary ||
-						hardForkHere || replay != nil {
+					// A validation rollover decides at once: the background
+					// job that would decide a deferred plan outlives the
+					// transaction the candidate validates in.
+					if hardForkHere || replay != nil || validationOnly {
 						if currentBoundarySPOState == nil {
 							state, err := ls.currentBoundarySPOStakeState(
-								txn, currentEpoch, epochStartSlot, currentEra.Id,
+								txn, currentEpoch, epochStartSlot,
+								currentEra.Id, validationOnly,
 							)
 							if err != nil {
 								return fmt.Errorf(
@@ -10117,11 +10250,6 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			}
 		}
 		return nil
-	}
-	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
-	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
-		version.Major >= lcommon.ProtocolVersionDijkstra {
-		snapshotAfterEnactment = true
 	}
 	if !snapshotAfterEnactment {
 		if err := applyRatification(); err != nil {
@@ -10390,6 +10518,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			currentEpoch,
 			epochStartSlot,
 			result.NewCurrentEpoch.EraId,
+			false,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("resolve post-enactment SPO stake: %w", err)
@@ -10513,8 +10642,12 @@ func (ls *LedgerState) currentBoundarySPOStakeState(
 	prevEpoch models.Epoch,
 	boundarySlot uint64,
 	incomingEraID uint,
+	validationOnly bool,
 ) (*governance.SPOVotingState, error) {
 	hook := ls.currentBoundarySPOStakeHookFn()
+	if validationOnly {
+		hook = ls.validationBoundarySPOStakeHookFn()
+	}
 	if hook == nil {
 		return nil, nil
 	}
@@ -10663,13 +10796,10 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		return
 	}
 
-	config := incomingView.TiebreakerConfig
-	if config.Flavor == praos.PraosTiebreakerUnknown {
-		config = localView.TiebreakerConfig
-	}
-	if config.Flavor != praos.PraosTiebreakerRestricted ||
-		slotDistance(incomingTip.Point.Slot, localTip.Point.Slot) >
-			config.MaxSlotDistance {
+	if praos.ActiveVRFTiebreakerFlavor(
+		incomingTip.Point.Slot, localTip.Point.Slot,
+		incomingView.TiebreakerConfig, localView.TiebreakerConfig,
+	) != praos.PraosTiebreakerRestricted {
 		return
 	}
 
@@ -10691,13 +10821,6 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		incomingTip.Point.Slot,
 		incomingTip.Point.Hash,
 	)
-}
-
-func slotDistance(a, b uint64) uint64 {
-	if a >= b {
-		return a - b
-	}
-	return b - a
 }
 
 func (ls *LedgerState) recordSlotBattle(
@@ -11193,7 +11316,13 @@ func (ls *LedgerState) completeBlockfetchRequestForEventLocked(
 // for it, which that event then consumes. A request whose ID is not yet bound
 // is remembered as unlatched, which holds for every caller: only the active
 // batch's dispatch can still be outstanding unbound. A nil done is an
-// untracked batch and falls back to the connection's oldest entry. The caller
+// untracked batch and falls back to the connection's oldest entry, unless
+// that entry is a pre-queued request whose dispatch is still outside the
+// mutex. No teardown has seen that request and removing it would record
+// nothing, so its late events would be taken for whatever batch next runs on
+// the connection. It stays tracked, holding the connection, until its
+// dispatch binds it and finds its batch gone, or its terminal event releases
+// it. A bound entry is released and remembered by ID as latched. The caller
 // owns chainsyncBlockfetchMutex.
 func (ls *LedgerState) releaseBlockfetchRequestLocked(
 	connId ouroboros.ConnectionId,
@@ -11201,6 +11330,26 @@ func (ls *LedgerState) releaseBlockfetchRequestLocked(
 	latched bool,
 ) {
 	if done == nil {
+		entries := ls.blockfetchRequestsInFlight[connIdKey(connId)]
+		if len(entries) > 0 {
+			_, dispatching := ls.blockfetchPrefetchDispatching[entries[0]]
+			if dispatching {
+				return
+			}
+			// A request with a bound ID and no owner is an abandoned one the
+			// discard latch counts. Its late terminal event must find it
+			// released and latched; an unrecorded removal lets that event
+			// release the entry of whichever dispatch has no ID yet.
+			if id, bound := ls.blockfetchRequestIds[entries[0]]; bound {
+				ls.removeBlockfetchRequestAtLocked(connIdKey(connId), 0)
+				ls.noteReleasedBlockfetchRequestLocked(
+					connIdKey(connId),
+					id,
+					true,
+				)
+				return
+			}
+		}
 		ls.completeBlockfetchRequestLocked(connId)
 		return
 	}
@@ -11316,6 +11465,7 @@ func (ls *LedgerState) blockfetchRequestRangeCleanup() {
 	ls.shadowBlockReceivedHashes = nil
 	ls.blockfetchProgressContributors = nil
 	ls.firstBlockReceived = false
+	ls.resetPendingBlockfetchEvents()
 	// Close our blockfetch done signal channel
 	ls.chainsyncBlockfetchReadyMutex.Lock()
 	defer ls.chainsyncBlockfetchReadyMutex.Unlock()
@@ -11324,7 +11474,6 @@ func (ls *LedgerState) blockfetchRequestRangeCleanup() {
 		ls.chainsyncBlockfetchReadyChan = nil
 		ls.metrics.setBatchInFlight(false)
 	}
-	ls.pendingBlockfetchEvents = ls.pendingBlockfetchEvents[:0]
 }
 
 func (ls *LedgerState) handleBlockfetchTimeoutLocked(

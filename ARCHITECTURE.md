@@ -152,12 +152,19 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+A test network that explicitly starts Shelley at epoch zero seeds its initial
+Set/Go snapshots from genesis staking. This applies independently of the runtime
+mode; version-triggered networks retain an empty bootstrap Go snapshot. The
+stake-snapshot query reads the stored genesis Mark for these seeded positions
+until normal snapshot rotation replaces them.
+
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than
-classified as an invalid peer header. State changes can invalidate a cached
-verdict, so retained candidates must be checked against the relevant ledger
-generation before they are relied on again.
+classified as an invalid peer header. A change to any of those inputs
+invalidates a cached verdict, so retained candidates must be checked against
+the current verification context before they are relied on again; a tip that
+only moves, including by rollback, leaves the context and its verdicts intact.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
@@ -177,6 +184,11 @@ certificates, rewards, stake snapshots and governance must be evaluated at
 the correct era-specific boundary, in the reference rule order. An
 unavailable reward basis or inconsistent boundary state stops application;
 API history and a current-state approximation cannot replace it.
+
+Epoch rollover checks its applied predecessor before committing and publishes
+the resulting ledger snapshot under the same rollback lock. The boundary
+reserves the write phase through publication so background reward
+precompute and ratification cannot commit alongside it.
 
 Stake snapshots retain the distinction between the distribution being
 captured, the distribution used for leadership and the distribution used for
@@ -268,7 +280,12 @@ are specified in [DATABASE.md](DATABASE.md). They are not duplicated here.
 The indexer follows committed ledger progress and commits its rows and its
 own tip together. A notification wakes it; the durable ledger tip and block
 history determine what to index. Startup and catch-up therefore do not depend
-on receiving every historical wake notification.
+on receiving every historical wake notification. While a batch commits, the
+indexer reads and prepares the next one (decoding, and the rows that depend
+only on a block's content), so its write transaction mostly resolves ids and
+stored state and executes statements. Only one
+batch is prepared ahead, and it is discarded unless the batch it follows
+commits.
 
 Rollback brings the indexer's view back to the surviving lineage. Historical
 API reads use the IndexerDB, while consensus reads continue to use the
@@ -280,6 +297,12 @@ mode additionally maintains the IndexerDB. Archive retention and history
 expiry govern stored payload availability independently of ledger validity;
 pruning payloads must preserve live outputs, rollback requirements and the
 trust boundary from which the node can recover.
+
+While the IndexerDB is far behind the ledger, as on a replay from genesis, its
+writer drops the deferred secondary indexes the replay does not read and
+rebuilds them once the lag is small. A durable marker spans the cycle so a
+restart resumes it, and the API stays unready until the rebuild finishes. The
+indexes the epoch engine and the row writer read during replay stay resident.
 
 The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
 metadata and similar columns hold offsets that readers resolve through the
@@ -296,10 +319,22 @@ storage consumer, whether a plugin provider or a built-in service, declares the
 minimum ordered tier (`core` or `api`) and the named storage features it needs.
 Node composition aggregates the enabled declarations and refuses startup before
 opening storage when the selected mode does not include a consumer's tier,
-naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode:
-UTxO RPC reads live outputs and inline datums from the ledger's UTxO set and
-refuses transaction lookups, which need API storage. The declarations are
-derived again on every startup and add no persisted database contract.
+naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode.
+The built-in UTxO RPC plugin always declares `tx_history_backfill` and declares
+`datum_index` only when its `datumIndex` option is enabled. Transaction history
+is not opt-in because a core node would otherwise refuse `ReadTx` for
+transactions older than its anchor, and client APIs work by default; the cost is
+one background scan of retained history, not work per query. On a core node the
+optional datum feature opens an IndexerDB profile whose writer populates datum
+rows only, while transaction-history fill writes the
+LedgerDB transaction index from retained canonical blocks. Both workers
+persist an independent cursor and chain lineage, resume after a restart, and
+report the earliest retained slot they cover. `ReadData` and `ReadTx` have
+separate readiness gates and answer `Unavailable` until their own feature is
+complete. Disabling the plugin disables its writers and read paths; disabling
+only the datum option leaves datum reads on the live UTxO set, and rows left
+by an earlier run are never served. API mode continues to answer
+both methods from its full IndexerDB.
 
 ## Rollback and event consistency
 
@@ -307,6 +342,8 @@ A rollback changes a chain lineage, not just a height. The ledger identifies
 the surviving point, serializes against in-flight application, restores state
 and invalidates work derived from the discarded branch. A fresh iterator must
 resume from the surviving applied point rather than continue a stale read.
+The ledger publishes the restored tip and its evolving nonce together,
+reconstructing a pruned target nonce from a checkpoint before publication.
 
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
@@ -359,6 +396,11 @@ management and diffusion. A forged-but-unapplied block is a separate pipeline
 stage; comparisons against the applied tip must not treat that difference
 alone as evidence of a competing producer or stale state.
 
+A selected rival at the leader slot can be contested before the ledger applies
+it when its direct predecessor is the applied tip. The forger builds a sibling
+on that shared parent, and the consensus provider decides which block wins
+before the chain changes.
+
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve
 shared KES state. A remote KES agent moves signing authority behind an
@@ -387,10 +429,26 @@ construction and voting rules belong with [the Leios implementation](ledger/leio
 
 ## Composition and resource lifecycle
 
-Node composition owns one in-process `plugin.Host`. Providers register
-explicitly on that instance. Factories retain typed configuration and service
-contracts; registry type erasure stays at the host boundary. Domain packages
-neither self-register during initialization nor share a global registry.
+A Dingo process runs one or more named node compositions. A flat configuration
+runs one instance named `cardano`; a `chains:` mapping runs the named instances
+in stable name order. Each instance owns its storage, chain listeners,
+lifecycle, plugin host and EventBus. A failure or clean exit in one instance
+stops the other instances in reverse startup order so the process has one
+supervised lifetime. Mutable paths and overlapping listener addresses are
+rejected before startup.
+
+An EventBus is the event namespace for one chain instance. Identical event
+type names on two instances do not share subscribers or delivery queues.
+Prometheus collectors use both `chain` (the instance name) and `network`
+labels; this keeps two instances on the same Cardano network distinct. One
+instance owns the process metrics endpoint, profiling endpoint and OTLP export
+for the shared process registry.
+
+Each named chain composition owns one in-process `plugin.Host`. Providers
+register explicitly on that instance. Factories retain typed configuration and
+service contracts; registry type erasure stays at the host boundary. Domain
+packages neither self-register during initialization nor share a global
+registry.
 
 A capability names a versioned contract. Configuration selects a provider for
 that contract; the host rejects undeclared or incompatible selections.
@@ -403,6 +461,18 @@ mempool, then starts enabled client services against ready dependencies.
 Failures unwind acquired resources. Normal shutdown stops consumers before
 the dependencies they use, and the host tears down providers in reverse
 start order.
+
+A provider may also run as a separate executable that serves its capability
+over gRPC on a private Unix socket. The host resolves it to the same typed
+service a compiled-in provider returns, so consumers do not know where a
+provider runs. The plugin process is untrusted until it proves it holds the
+host's one-time launch token; the host never sends the token to an unproven
+listener, and the contract versions must match exactly while the SDK is
+pre-1.0. A plugin that exits or stops answering keepalives is a fatal
+component failure: the node shuts down through its ordinary path, stopping
+providers in reverse start order. The process is launched through one command
+seam so a sandbox can wrap it. Protocol details are in the
+[plugin development reference](database/plugin/PLUGIN_DEVELOPMENT.md#out-of-process-providers).
 
 ### Live database lifecycle
 
@@ -438,11 +508,12 @@ stored by an interrupted batch remain replayable from the durable point.
 Network discovery and rollback have their own coordination; pausing one loop
 is not proof that the rest of the node has stopped.
 
-The SDK is a separate module for plugin and chain-role contracts. It cannot
-import the node module or its internal packages, and Cardano-specific types
-are isolated under `sdk/cardano`. Ouroboros and chain management read the
-ledger through the SDK ledger role, and chain selection compares neutral SDK points and tips
-through the SDK consensus role. The root composition layer adapts Cardano's
+The plugin SDK is a separate module for plugin and chain-role contracts; it is
+not an API client SDK. It cannot import the node module or its internal
+packages, and Cardano-specific types are isolated under `sdk/cardano`.
+Ouroboros and chain management read the ledger through the SDK ledger role,
+and chain selection compares neutral SDK points and tips through the SDK
+consensus role. The root composition layer adapts Cardano's
 ledger and observed Praos select views without exposing those concrete
 dependencies to the execution path in either package. A compatibility-only
 alias preserves the original exported `ChainSelectorConfig.Consensus` provider
@@ -503,6 +574,12 @@ beside their implementation.
 
 ## Lifecycle observations
 
+API listeners start server spans for Blockfrost, Kupo, Mesh, MCP, UTxO RPC,
+Ogmios and Bark HTTP requests and Midnight gRPC calls. HTTP span names use
+registered route patterns rather than path values. Ogmios starts a child span
+for each HTTP or WebSocket JSON-RPC message. Incoming trace context is
+propagated to handler work through the request context.
+
 Complete tracing observes native boundaries in networking, forging, chain
 selection and ledger publication through the existing OpenTelemetry exporter.
 It is disabled by default. Observations do not participate in consensus or
@@ -520,6 +597,8 @@ Live spans use a bounded nonblocking exporter and can be lost under pressure.
 Retained transport records are replayed in bounded batches on shutdown, sharing
 the live source and counters while keeping exporter backpressure off producers.
 Export calls are serialized because an exporter need not support concurrency.
+The exporter retains per-source monotonic offsets for native span and event
+times before serialization, with explicit availability for wall-only inputs.
 Full string identities are preserved; count-limit truncation is detected. Source
 sequences, final counts and transport recorder loss counters make that loss
 detectable; shutdown returns an error for an incomplete recording. Consumers
@@ -527,6 +606,43 @@ must reconcile the recording and successful shutdown before certifying a
 measurement. The [benchmark reference](docs/benchmarks.md#complete-lifecycle-observations)
 defines the observation identities and boundaries. This adds no stored schema
 or database format.
+
+## Benchmark orchestration
+
+The opt-in Linux benchmark adapters live in `internal/test/devnet` and the
+`cmd/dingo` test binary. They share readiness and chain-agreement helpers through
+`testing.TB`, then control ordinary managed daemons or verify existing isolated
+processes. Attachments never grant lifecycle control. Process ownership uses
+kernel PID-generation handles; runtime resources belong to the daemon, not the
+benchmark controller.
+
+`internal/test/devnet/experiment` owns the durable evidence journal, raw stream
+framing, native completeness checks, external workload adapters and transaction
+ancestry accounting. After managed reference streams seal, the controller uses
+the analysis reducer to bind full native verdict membership to per-node outcomes.
+This replay occurs outside measurement and preserves an unspecified refusal
+reason as such. Reference nodes additionally have an independent NtC
+selected-chain follower that preserves original full-block CBOR, observed
+rollback history and the final canonical path. Its initial caught-up barrier
+precedes measurement. External receipt bounds selection from above without
+claiming to expose internal transitions coalesced by the follower protocol.
+Header observers and separate body-fetch clients retain
+full history independently of the scenario helper's bounded memory. They are
+collector roles rather than eligible cluster nodes. Declared disruptions first
+quiesce active body requests, then keep queued work until the managed node is
+ready again. Explicit corpus archives retain unavailable losing bodies without
+claiming that the measured node served them; final canonical bodies still require
+measured-node fetches. Filesystem result acceptance requires a synced completion
+receipt bound to the journal digest, in addition to its logical footer.
+
+Corpus replay, the reference generator, existing evaluation and Bark lifecycle
+APIs exercise production operations without test hooks in node components.
+Correctness queries acquire explicit full points on Dingo and the independent
+reference. Fixed windows, fresh mutable state, cache declarations, asynchronous
+completion and recording quality are prerequisites for interpreting the output.
+The [controlled benchmark guide](internal/test/devnet/experiment/README.md)
+describes execution and artifacts. This changes no database format or runtime
+component boundary.
 
 ## External interfaces
 
@@ -542,8 +658,13 @@ must not hold the internal ledger's event consumers. A node can also follow
 other nodes' event streams: Bark republishes their events on the local
 EventBus under a distinct type that its own event stream does not serve, so
 a followed event is never sent back out. MCP, Midnight and DMQ
-have dedicated adapters and lifecycle ownership. Off-chain metadata enriches
-API results without becoming consensus input.
+have dedicated adapters and lifecycle ownership. Midnight indexes
+primary-chain blocks after the durable ledger tip confirms their lineage.
+It queues blocks awaiting commit and processes rollback on the chain-update
+stream. Off-chain metadata enriches API results without becoming consensus
+input. The Ogmios transport gives each WebSocket connection its own protocol
+session and each HTTP POST a fresh session. Disconnecting or stopping the
+listener cancels in-flight requests and releases the session.
 
 ### API restrictions
 
@@ -578,5 +699,7 @@ Configuration-field precedence and certificate loading are specified in
 - [Genesis synchronization](GENESIS_SYNC.md): synchronization policy and
   operator configuration.
 - [Koios parity](internal/koiosparity/README.md): epoch alignment and the
-  validation coverage matrix.
+  fields compared with Koios.
+- [Node parity](internal/nodeparity/README.md): running the live comparison
+  tests against a reference node or Koios.
 - [MCP design](docs/mcp/architecture.md): the MCP adapter's internal structure.

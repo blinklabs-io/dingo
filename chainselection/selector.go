@@ -316,9 +316,6 @@ type ChainSelectorConfig struct {
 	// old for an honest caught-up peer. Zero selects
 	// DefaultHistoricityCutoff for the Genesis window.
 	HistoricityCutoff time.Duration
-	// RandomBonus draws the extra re-entry delay, in [0, max], once per Praos
-	// period. Nil selects a uniform random draw; tests inject a fixed value.
-	RandomBonus func(max time.Duration) time.Duration
 	// OnHistoricityDisconnect is called, outside the selector lock, once per
 	// peer found idle at a historic tip. The composition layer disconnects it.
 	OnHistoricityDisconnect func(HistoricityDisconnect)
@@ -428,8 +425,6 @@ type ChainSelector struct {
 	// rollbacks never reset it, while post-rollback advancement does.
 	localTipProgressBlock uint64
 	localTipProgressAt    time.Time
-	// nowFn is injectable for deterministic tests; defaults to time.Now.
-	nowFn func() time.Time
 
 	// generationStableWait overrides headerCryptoGenerationStableWait when
 	// positive, so tests need not wait out the production bound.
@@ -794,7 +789,6 @@ func NewChainSelector(cfg ChainSelectorConfig) *ChainSelector {
 		eligible:                  make(map[ouroboros.ConnectionId]bool),
 		priority:                  make(map[ouroboros.ConnectionId]int),
 		evaluationTrigger:         make(chan struct{}, 1),
-		nowFn:                     time.Now,
 		switchBackCooldown:        cfg.SwitchBackCooldown,
 		recentlyLeft:              make(map[ouroboros.ConnectionId]time.Time),
 		awaiting:                  make(map[ouroboros.ConnectionId]ocommon.Point),
@@ -1124,8 +1118,7 @@ func (cs *ChainSelector) updatePeerTipObservedLinkedDisposition(
 				observedTipSet: true,
 				VRFOutput:      vrfOutput,
 				PraosView:      praosView,
-				nowFn:          cs.nowFn,
-				LastUpdated:    cs.now(),
+				LastUpdated:    time.Now(),
 			}
 			peerTip.recordObservedLinkedPoint(
 				observedTip.Point,
@@ -1504,7 +1497,7 @@ func (cs *ChainSelector) rebuildPeerTipAdmissionFrontierLocked(
 	if committed := cs.peerTips[connId]; committed != nil {
 		frontier = cs.clonePeerTipAdmissionFrontier(committed)
 	} else {
-		frontier = &PeerChainTip{ConnectionId: connId, nowFn: cs.nowFn}
+		frontier = &PeerChainTip{ConnectionId: connId}
 	}
 	for _, candidate := range pending {
 		if !candidate.plausible {
@@ -1530,7 +1523,6 @@ func (cs *ChainSelector) appendPeerTipAdmissionFrontierLocked(
 		if frontier == nil {
 			frontier = &PeerChainTip{
 				ConnectionId: update.ConnectionId,
-				nowFn:        cs.nowFn,
 			}
 		}
 	}
@@ -1617,7 +1609,6 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 			} else {
 				frontier = &PeerChainTip{
 					ConnectionId: update.ConnectionId,
-					nowFn:        cs.nowFn,
 				}
 			}
 		}
@@ -1945,7 +1936,6 @@ func (cs *ChainSelector) commitPeerTipAdmission(
 				}
 				peerTip = &PeerChainTip{
 					ConnectionId: update.ConnectionId,
-					nowFn:        cs.nowFn,
 				}
 			}
 			cs.applyPeerTipAdmissionUpdateLocked(peerTip, candidate.update)
@@ -3003,7 +2993,7 @@ func (cs *ChainSelector) farTipRunForIdentityLocked(
 		}
 		return continuity.base, true
 	}
-	if cs.now().Sub(continuity.updatedAt) > cs.config.StaleTipThreshold*2 {
+	if time.Since(continuity.updatedAt) > cs.config.StaleTipThreshold*2 {
 		delete(cs.farTipRunsByIdentity, identity)
 		return farTipClaim{}, false
 	}
@@ -3084,7 +3074,7 @@ func (cs *ChainSelector) syncFarTipRunContinuityLocked(
 		}
 		delete(cs.farTipRunsByIdentity, oldestIdentity)
 	}
-	updatedAt := cs.now()
+	updatedAt := time.Now()
 	// Re-reporting the same point must not keep an old run alive indefinitely.
 	if previous, exists := cs.farTipRunsByIdentity[identity]; exists &&
 		previous.block == claim.block && previous.slot == claim.slot &&
@@ -3351,7 +3341,7 @@ func (cs *ChainSelector) SetLocalChainTip(tip sdkchain.Tip) {
 		cs.mutex.Lock()
 		defer cs.mutex.Unlock()
 		if cardanoTip.BlockNumber > cs.localTipProgressBlock {
-			cs.localTipProgressAt = cs.now()
+			cs.localTipProgressAt = time.Now()
 		}
 		cs.localTipProgressBlock = cardanoTip.BlockNumber
 		cs.localTip = cardanoTip
@@ -3405,16 +3395,6 @@ func (cs *ChainSelector) peerTipBeyondCatchUpCeilingLocked(
 		cs.localTip.BlockNumber,
 		safeAddUint64(cs.securityParam, cs.securityParam),
 	)
-}
-
-// now returns the current time via the injectable clock. Must be called with
-// the mutex held (it reads cs.nowFn). Defaults to time.Now when nowFn is unset
-// (e.g. for selectors constructed without NewChainSelector in tests).
-func (cs *ChainSelector) now() time.Time {
-	if cs.nowFn != nil {
-		return cs.nowFn()
-	}
-	return time.Now()
 }
 
 // SetSecurityParam updates the security parameter (k) dynamically.
@@ -3951,10 +3931,9 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 // peers name the identical advertised tip and neither one's retained delivered
 // history contradicts the other, and withdrawn as soon as a contradiction is
 // visible. It is never positive confirmation that the two peers hold the same
-// chain: observedHistoryConflictsAt is one-sided by construction, so when the
-// other peer's frontier slot falls outside the retained k+1 history window
-// there is nothing to check and the allowance stands on the advertisement
-// alone.
+// chain: the conflict checks are one-sided by construction, so when the two
+// retained k+1 history windows share no slot there is nothing to check and the
+// allowance stands on the advertisement alone.
 //
 // Agreement on the advertised tip is the primary signal, and it is exactly the
 // canonical-public-root case that flapped: both roots named block 4625199 at
@@ -3962,9 +3941,11 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 //
 // The advertised tip is untrusted on its own, so it is checked against the
 // delivered evidence that is available: if either peer's retained delivered
-// history holds a different block at the other's frontier slot, they
-// demonstrably served conflicting chains and the copied advertisement buys
-// nothing. The predicate never grants the allowance over a contradiction it can
+// history holds a different block at the other's frontier slot, or the two
+// histories hold different blocks at any slot both retain, they demonstrably
+// served conflicting chains and the copied advertisement buys nothing. A peer
+// that advertises the honest tip while serving a sparser fork is caught by the
+// second check even when neither frontier slot appears in the other history. The predicate never grants the allowance over a contradiction it can
 // see, and never invents one it cannot.
 //
 // The allowance is deliberately narrow, which is what bounds a peer that copies
@@ -3986,7 +3967,8 @@ func sameCanonicalChain(a, b *PeerChainTip) bool {
 		return false
 	}
 	if a.observedHistoryConflictsAt(b.SelectionTip().Point) ||
-		b.observedHistoryConflictsAt(a.SelectionTip().Point) {
+		b.observedHistoryConflictsAt(a.SelectionTip().Point) ||
+		observedHistoriesConflict(a, b) {
 		return false
 	}
 	return true
@@ -4061,6 +4043,41 @@ func (cs *ChainSelector) comparePeerTips(
 		connIdB,
 		peerTipB,
 	)
+}
+
+// genesisDensityWinLocked reports whether, in Genesis mode, challenger is a
+// different chain with strictly more observed blocks than incumbent in the
+// Genesis window that starts at their fork point. That is a different chain
+// winning on density, so neither the equal-length Praos check nor the head
+// micro-fork pin applies to it.
+//
+// Both densities are counted over the same slot range. Each peer's own latest
+// window is no common ground: a peer trailing on the same chain can be denser
+// in its own, earlier window than the incumbent is in its later one. The fork
+// point is the highest point the two retained delivered histories share, and
+// each count is taken from that history. When there is no shared point, or it
+// is either peer's tip, one chain may extend the other, so there is no fork to
+// compare and no density win.
+func (cs *ChainSelector) genesisDensityWinLocked(
+	incumbentTip *PeerChainTip,
+	challengerTip *PeerChainTip,
+) bool {
+	if cs.mode != SelectionModeGenesis {
+		return false
+	}
+	fork := fragmentIntersection(incumbentTip, challengerTip)
+	if fork == nil ||
+		pointsEqual(*fork, incumbentTip.SelectionTip().Point) ||
+		pointsEqual(*fork, challengerTip.SelectionTip().Point) {
+		return false
+	}
+	endSlot := safeAddUint64(fork.Slot, cs.genesisWindowSlotsLocked())
+	incumbentDensity, ok := incumbentTip.observedBlocksAfter(*fork, endSlot)
+	if !ok {
+		return false
+	}
+	challengerDensity, ok := challengerTip.observedBlocksAfter(*fork, endSlot)
+	return ok && challengerDensity > incumbentDensity
 }
 
 func (cs *ChainSelector) comparePeerTipsPraos(
@@ -4428,7 +4445,7 @@ func (cs *ChainSelector) observeLocalProgressLocked() {
 	if tip, ok := cs.configuredAppliedTip(); ok {
 		applied = tip.BlockNumber
 		if applied > cs.localTipProgressBlock {
-			cs.localTipProgressAt = cs.now()
+			cs.localTipProgressAt = time.Now()
 		}
 		cs.localTipProgressBlock = applied
 	}
@@ -4438,7 +4455,7 @@ func (cs *ChainSelector) observeLocalProgressLocked() {
 		return
 	}
 	if !cs.deliveredFrontierPastLocked(applied) {
-		cs.localTipProgressAt = cs.now()
+		cs.localTipProgressAt = time.Now()
 	}
 }
 
@@ -4468,7 +4485,7 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 	if cs.localTipProgressAt.IsZero() {
 		return false
 	}
-	return cs.now().Sub(cs.localTipProgressAt) >= catchUpPinStallTimeout
+	return time.Since(cs.localTipProgressAt) >= catchUpPinStallTimeout
 }
 
 // pinIncumbentDuringCatchUpLocked decides whether to KEEP the incumbent active
@@ -4496,8 +4513,11 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 //     (progress-aware escape — cannot pin to a dead peer forever).
 //   - the challenger is genuinely ahead of the incumbent by more than
 //     catchUpPinHeadMargin blocks (a real longer chain, not a head micro-fork).
+//   - in Genesis mode the challenger is a fork denser than the incumbent in
+//     the Genesis window after their fork point (a different chain, not a
+//     head micro-fork).
 //
-// The last two releases are DISCRETIONARY and are rate-limited by
+// The last three releases are DISCRETIONARY and are rate-limited by
 // SwitchBackCooldown, both per abandoned connection and globally across every
 // discretionary hand-off; the releases above them are mandatory and ungated.
 //
@@ -4581,7 +4601,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 	if cs.localTipStalledLocked() || cs.longerChainEscapeLocked(
 		incumbentTip,
 		challengerTip,
-	) {
+	) || cs.genesisDensityWinLocked(incumbentTip, challengerTip) {
 		if cs.switchBackDebouncedLocked(challengerConn) {
 			cs.config.Logger.Debug(
 				"debouncing switch back to recently abandoned connection",
@@ -4600,7 +4620,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 			)
 			return true
 		}
-		cs.lastDiscretionarySwitchAt = cs.now()
+		cs.lastDiscretionarySwitchAt = time.Now()
 		return false
 	}
 	// Otherwise this is a head micro-fork / same-height sibling: pin the
@@ -4642,7 +4662,7 @@ func (cs *ChainSelector) switchBackDebouncedLocked(
 	if !ok {
 		return false
 	}
-	return cs.now().Sub(leftAt) < cs.switchBackCooldown
+	return time.Since(leftAt) < cs.switchBackCooldown
 }
 
 // switchBackRateLimitedLocked reports whether a discretionary release
@@ -4660,7 +4680,7 @@ func (cs *ChainSelector) switchBackRateLimitedLocked() bool {
 	if cs.lastDiscretionarySwitchAt.IsZero() {
 		return false
 	}
-	return cs.now().Sub(cs.lastDiscretionarySwitchAt) < cs.switchBackCooldown
+	return time.Since(cs.lastDiscretionarySwitchAt) < cs.switchBackCooldown
 }
 
 // recordSwitchAwayLocked notes that the active connection just moved away
@@ -4674,7 +4694,7 @@ func (cs *ChainSelector) recordSwitchAwayLocked(
 	if cs.recentlyLeft == nil {
 		cs.recentlyLeft = make(map[ouroboros.ConnectionId]time.Time)
 	}
-	cs.recentlyLeft[left] = cs.now()
+	cs.recentlyLeft[left] = time.Now()
 	delete(cs.recentlyLeft, adopted)
 }
 
@@ -4726,7 +4746,8 @@ func (cs *ChainSelector) evaluateBestPeerLocked() (
 			if !ok {
 				return false, nil, nil, corroborationEvent
 			}
-			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual {
+			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual &&
+				!cs.genesisDensityWinLocked(previousPeerTip, newPeerTip) {
 				// When two peers have delivered the same observed frontier,
 				// or the reference implementation's equal-length Praos
 				// tiebreaker is not armed, keep following the incumbent.
@@ -5175,8 +5196,6 @@ func (cs *ChainSelector) registerPeerFromRollbackLocked(
 		e.Point,
 		e.Tip,
 	)
-	newPeer.nowFn = cs.nowFn
-	newPeer.LastUpdated = cs.now()
 	cs.peerTips[e.ConnectionId] = newPeer
 	cs.config.Logger.Info(
 		"registered peer from chainsync rollback",

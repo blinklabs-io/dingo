@@ -469,20 +469,16 @@ func ValidateMithrilPublicBaseURL(value string) error {
 	return nil
 }
 
-// AcceptedChainsyncStrategies mirrors
-// chainsync.AcceptedHeaderSyncStrategyNames (the accepted-name list
-// chainsync.ParseHeaderSyncStrategy is derived from). internal/config
-// cannot import chainsync without pulling node subsystems into the
-// config package, so the two lists are kept in sync by a parity test in
-// cmd/dingo (which can import both).
+// AcceptedChainsyncStrategies mirrors the names accepted by
+// chainsync.ParseHeaderSyncStrategy. The chainsync tests check parity
+// in both directions.
 var AcceptedChainsyncStrategies = []string{
 	"", "primary", "parallel", "round-robin", "roundrobin", "round_robin",
 }
 
 // AcceptedMithrilBackends mirrors mithril.AcceptedBackends plus the
 // empty string (which selects the default v2), matching cmd/dingo's
-// resolveMithrilBackend. Kept in sync by the same parity test in
-// cmd/dingo as AcceptedChainsyncStrategies.
+// resolveMithrilBackend. A parity test in cmd/dingo checks both lists.
 var AcceptedMithrilBackends = []string{"", "v2"}
 
 // FullPotRewardsStandardNetwork reports whether network/networkMagic identifies
@@ -660,6 +656,42 @@ func hasCapNetBindService() bool {
 	return false
 }
 
+type apiListenerHosts struct {
+	mcp        string
+	blockfrost string
+	utxorpc    string
+}
+
+func effectiveAPIListenerHosts(c *Config) apiListenerHosts {
+	hosts := apiListenerHosts{
+		mcp:        "127.0.0.1",
+		blockfrost: c.BindAddr,
+		utxorpc:    "127.0.0.1",
+	}
+	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
+		hosts.mcp = host
+		if host == "" {
+			hosts.mcp = c.BindAddr
+		}
+	}
+	if c.Plugins.API.Blockfrost.Provider == "builtin" {
+		hosts.blockfrost = "127.0.0.1"
+		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
+			hosts.blockfrost = host
+			if host == "" {
+				hosts.blockfrost = c.BindAddr
+			}
+		}
+	}
+	if host, ok := c.Plugins.API.Utxorpc.Config["host"].(string); ok {
+		hosts.utxorpc = host
+		if host == "" {
+			hosts.utxorpc = c.BindAddr
+		}
+	}
+	return hosts
+}
+
 // validate is the deterministic core of Validate. minBindable is the
 // lowest port the process may bind (0 for a privileged process, 1024
 // for a typical unprivileged one); it is a parameter so tests do not
@@ -825,23 +857,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	blockfrostPort := APIPluginPort(c.Plugins.API.Blockfrost)
 	kupoPort := APIPluginPort(c.Plugins.API.Kupo)
 	meshPort := APIPluginPort(c.Plugins.API.Mesh)
-	blockfrostHost := c.BindAddr
-	if c.Plugins.API.Blockfrost.Provider == "builtin" {
-		blockfrostHost = "127.0.0.1"
-		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
-			blockfrostHost = host
-			if host == "" {
-				blockfrostHost = c.BindAddr
-			}
-		}
-	}
-	mcpHost := "127.0.0.1"
-	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
-		mcpHost = host
-		if host == "" {
-			mcpHost = c.BindAddr
-		}
-	}
+	apiHosts := effectiveAPIListenerHosts(c)
 	// Each entry's host is the bind address the listener actually uses
 	// at runtime: bindAddr for public listeners, privateBindAddr for the
 	// private listener, debugBindAddr for pprof, metricsBindAddr for
@@ -875,21 +891,28 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		{"barkPort", c.BarkHost, c.BarkPort, serving, false},
 		{
 			"plugins.api.mcp.config.port",
-			mcpHost,
+			apiHosts.mcp,
 			APIPluginPort(c.Plugins.API.Mcp),
 			serving,
 			false,
 		},
 		{
-			"plugins.api.utxorpc.config.port",
+			"plugins.api.ogmios.config.port",
 			c.BindAddr,
+			APIPluginPort(c.Plugins.API.Ogmios),
+			serving,
+			false,
+		},
+		{
+			"plugins.api.utxorpc.config.port",
+			apiHosts.utxorpc,
 			utxorpcPort,
 			serving,
 			false,
 		},
 		{
 			"plugins.api.blockfrost.config.port",
-			blockfrostHost,
+			apiHosts.blockfrost,
 			blockfrostPort,
 			apiListeners,
 			false,
@@ -977,7 +1000,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 
 	// The shared api.tls mode enum is checked here so a typo is
 	// caught once, with a single clear message, rather than surfacing
-	// identically from every one of the four API providers that inherit
+	// identically from every API provider that inherits
 	// it. Certificate/key presence is deliberately NOT
 	// checked here: a provider legitimately may supply only its own
 	// certFilePath/keyFilePath while inheriting just `mode: server` from
@@ -1432,6 +1455,12 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 						"when the aggregator is enabled",
 				))
 			}
+			if agg.StakeDistributionFile == "" {
+				errs = append(errs, errors.New(
+					"mithril.server.aggregator.stakeDistributionFile is required "+
+						"when the aggregator is enabled",
+				))
+			}
 		}
 	}
 	// A one-shot sync restores a snapshot regardless of mithril.enabled; a
@@ -1616,9 +1645,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, errors.New(
 				"invalid databaseLifecycle.snapshotCloudDestination: must be a URI like s3://bucket/prefix or gcs://bucket/prefix",
 			))
-		} else if !snapshotCloudSchemeSupported(u.Scheme) {
+		} else if !snapshotCloudSchemeSupported(u.Scheme) && u.Scheme != c.Plugins.Storage.Backup.Provider {
 			errs = append(errs, fmt.Errorf(
-				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (s3/gcs require -tags dingo_extra_plugins)",
+				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 				u.Scheme,
 			))
 		}

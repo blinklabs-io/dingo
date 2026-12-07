@@ -24,9 +24,13 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -81,8 +85,16 @@ func TestCoreQueryServiceReadsTheLedgerAndRefusesHistory(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
-	require.Equal(t, ref.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
-	require.Equal(t, ref.GetIndex(), read.Msg.GetItems()[0].GetTxoRef().GetIndex())
+	require.Equal(
+		t,
+		ref.GetHash(),
+		read.Msg.GetItems()[0].GetTxoRef().GetHash(),
+	)
+	require.Equal(
+		t,
+		ref.GetIndex(),
+		read.Msg.GetItems()[0].GetTxoRef().GetIndex(),
+	)
 	tip := core.LS.Tip()
 	require.Equal(t, tip.Point.Slot, read.Msg.GetLedgerTip().GetSlot())
 
@@ -131,10 +143,65 @@ func (d *recordingQueryDB) UtxosByAddressBoundedPage(
 	return models.UtxoAddressPage{}, nil
 }
 
+func (d *recordingQueryDB) UtxoByRefIncludingSpent(
+	context.Context, []byte, uint32,
+) (*models.Utxo, error) {
+	d.refs++
+	return nil, database.ErrUtxoNotFound
+}
+
 func (d *recordingQueryDB) Tip() (ochainsync.Tip, error) { return d.tip, d.tipErr }
 
 func (d *recordingQueryDB) Ready(kind indexerdb.Kind) (bool, error) {
 	return d.ready[kind], nil
+}
+
+type featureRecordingQueryDB struct {
+	*recordingQueryDB
+	featureReady map[ReadinessKind]bool
+}
+
+type datumFallbackLedger struct {
+	datums       map[string]*models.Datum
+	requested    [][]byte
+	extraResults int
+}
+
+func (*datumFallbackLedger) UtxosByRefsBounded(
+	context.Context,
+	[]models.UtxoId,
+	int64,
+) ([]models.Utxo, error) {
+	return nil, nil
+}
+
+func (*datumFallbackLedger) UtxosByAddressBoundedPage(
+	context.Context,
+	*models.UtxoWithOrderingQuery,
+	int,
+	int64,
+) (models.UtxoAddressPage, error) {
+	return models.UtxoAddressPage{}, nil
+}
+
+func (l *datumFallbackLedger) InlineDatums(
+	_ context.Context,
+	hashes [][]byte,
+) ([]*models.Datum, error) {
+	out := make([]*models.Datum, len(hashes)+l.extraResults)
+	for i, hash := range hashes {
+		l.requested = append(l.requested, bytes.Clone(hash))
+		out[i] = l.datums[string(hash)]
+	}
+	return out, nil
+}
+
+func (*datumFallbackLedger) Tip() ochainsync.Tip { return ochainsync.Tip{} }
+
+func (d *featureRecordingQueryDB) ReadyFeature(
+	kind ReadinessKind,
+) (bool, error) {
+	return d.featureReady[kind], nil
 }
 
 // stubQueryDatabase serves the QueryService reads from the rows a ledger stub
@@ -184,6 +251,14 @@ func (s stubQueryDatabase) UtxosByAddressBoundedPage(
 	}).UtxosByAddressBoundedPage(ctx, q, maxCandidates, maxBytes)
 }
 
+// UtxoByRefIncludingSpent finds nothing: the ledger stub, which input
+// resolution asks first, holds every output these tests know.
+func (stubQueryDatabase) UtxoByRefIncludingSpent(
+	context.Context, []byte, uint32,
+) (*models.Utxo, error) {
+	return nil, database.ErrUtxoNotFound
+}
+
 func (s stubQueryDatabase) Tip() (ochainsync.Tip, error) {
 	return s.ls.Tip(), nil
 }
@@ -195,6 +270,12 @@ func (stubQueryDatabase) Ready(indexerdb.Kind) (bool, error) {
 // panicLedger fails the test, by nil dereference, if a query reaches the
 // ledger instead of the query database.
 type panicLedger struct{ UtxorpcLedgerState }
+
+// SlotToTime is genesis arithmetic rather than a ledger data read, so the
+// chain points a query reports may still take their timestamps from it.
+func (panicLedger) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
+}
 
 func newQuerySrv(db QueryDatabase) *queryServiceServer {
 	return &queryServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
@@ -209,7 +290,8 @@ func TestQueryServiceReadsTheQueryDatabase(t *testing.T) {
 	hash := make([]byte, 32)
 	db := &recordingQueryDB{
 		ready: map[indexerdb.Kind]bool{
-			indexerdb.KindCurrent: true, indexerdb.KindHistory: true,
+			indexerdb.KindCurrent: true,
+			indexerdb.KindHistory: true,
 		},
 		tip: ochainsync.Tip{
 			Point:       ocommon.NewPoint(77, []byte{0xaa}),
@@ -228,10 +310,11 @@ func TestQueryServiceReadsTheQueryDatabase(t *testing.T) {
 	require.Equal(t, uint64(77), search.Msg.GetLedgerTip().GetSlot())
 	require.Equal(t, uint64(9), search.Msg.GetLedgerTip().GetHeight())
 
-	_, err = srv.ReadUtxos(ctx, connect.NewRequest(&query.ReadUtxosRequest{
+	read, err := srv.ReadUtxos(ctx, connect.NewRequest(&query.ReadUtxosRequest{
 		Keys: []*query.TxoRef{{Hash: hash, Index: 0}},
 	}))
-	require.Error(t, err, "the store holds no such UTxO")
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems(), "the store holds no such UTxO")
 	require.Equal(t, 1, db.refs)
 
 	_, err = srv.ReadTx(
@@ -282,6 +365,127 @@ func TestQueryServiceRefusesUntilTheIndexerIsReady(t *testing.T) {
 	require.Zero(t, db.datums)
 }
 
+func TestQueryServiceGatesDatumAndTransactionBackfillsIndependently(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := make([]byte, 32)
+	db := &featureRecordingQueryDB{
+		recordingQueryDB: &recordingQueryDB{ready: map[indexerdb.Kind]bool{
+			indexerdb.KindCurrent: true,
+			indexerdb.KindHistory: true,
+		}},
+		featureReady: map[ReadinessKind]bool{
+			ReadinessCurrent:   true,
+			ReadinessTxHistory: true,
+		},
+	}
+	srv := newQuerySrv(db)
+
+	_, err := srv.ReadData(
+		t.Context(),
+		connect.NewRequest(&query.ReadDataRequest{Keys: [][]byte{hash}}),
+	)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Zero(t, db.datums)
+	_, err = srv.ReadTx(
+		t.Context(),
+		connect.NewRequest(&query.ReadTxRequest{Hash: hash}),
+	)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+	require.Equal(t, 1, db.txs)
+
+	db.featureReady[ReadinessDatumIndex] = true
+	db.featureReady[ReadinessTxHistory] = false
+	_, err = srv.ReadData(
+		t.Context(),
+		connect.NewRequest(&query.ReadDataRequest{Keys: [][]byte{hash}}),
+	)
+	require.ErrorContains(t, err, "unexpected datum read")
+	require.Equal(t, 1, db.datums)
+	_, err = srv.ReadTx(
+		t.Context(),
+		connect.NewRequest(&query.ReadTxRequest{Hash: hash}),
+	)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Equal(t, 1, db.txs)
+}
+
+func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
+	t.Parallel()
+	core, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(
+		t,
+		core,
+		dbtest.IndexerOptions{},
+	)
+	require.NoError(t, err)
+	indexedRaw := []byte{0x01}
+	indexedHash := lcommon.Blake2b256Hash(indexedRaw).Bytes()
+	archive := testutil.NewPayloadArchive()
+	datumDB.Metadata().(types.PayloadResolverSetter).SetPayloadResolver(archive)
+	txn := datumDB.Transaction(t.Context(), true)
+	defer txn.Rollback() //nolint:errcheck
+	txn.Metadata().(types.PayloadLocatorSetter).SetPayloadLocator(archive)
+	require.NoError(t, datumDB.SetDatum(indexedRaw, 1, txn))
+	require.NoError(t, txn.Commit())
+	liveRaw := []byte{0x02}
+	liveHash := lcommon.Blake2b256Hash(liveRaw).Bytes()
+	missingHash := bytes.Repeat([]byte{0x03}, 32)
+	ledger := &datumFallbackLedger{datums: map[string]*models.Datum{
+		string(liveHash): {Hash: liveHash, RawDatum: liveRaw},
+	}}
+	db := NewFeatureLedgerQueryDatabase(
+		ledger,
+		datumDB,
+		true,
+		false,
+		nil,
+	)
+
+	got, err := db.Datums(
+		t.Context(),
+		[][]byte{indexedHash, liveHash, missingHash},
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, indexedRaw, got[0].RawDatum)
+	require.Equal(t, liveRaw, got[1].RawDatum)
+	require.Nil(t, got[2])
+	require.Equal(t, [][]byte{liveHash, missingHash}, ledger.requested)
+}
+
+func TestFeatureQueryDatabaseRejectsMismatchedLiveDatumResults(t *testing.T) {
+	t.Parallel()
+	core, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(
+		t,
+		core,
+		dbtest.IndexerOptions{},
+	)
+	require.NoError(t, err)
+	ledger := &datumFallbackLedger{extraResults: 1}
+	db := NewFeatureLedgerQueryDatabase(
+		ledger,
+		datumDB,
+		true,
+		false,
+		nil,
+	)
+
+	_, err = db.Datums(
+		t.Context(),
+		[][]byte{bytes.Repeat([]byte{0x01}, 32)},
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"inline datum lookup returned 2 results for 1 hashes",
+	)
+}
+
 func coreTestOutput(
 	t *testing.T,
 	payment, stake byte,
@@ -321,7 +525,9 @@ func coreTestOutput(
 	return raw
 }
 
-func addressPredicate(pattern *utxorpcCardano.AddressPattern) *query.UtxoPredicate {
+func addressPredicate(
+	pattern *utxorpcCardano.AddressPattern,
+) *query.UtxoPredicate {
 	return &query.UtxoPredicate{Match: &query.AnyUtxoPattern{
 		UtxoPattern: &query.AnyUtxoPattern_Cardano{
 			Cardano: &utxorpcCardano.TxOutputPattern{Address: pattern},
@@ -361,16 +567,35 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	var added []ledger.UtxoOutput
 	for i := range 2 * (maxHistoryItems + 1) {
 		added = append(added, ledger.UtxoOutput{
-			Ref:  models.UtxoId{Hash: txid(0x01), Idx: uint32(i)}, //nolint:gosec // small test value
+			Ref: models.UtxoId{
+				Hash: txid(0x01),
+				Idx:  uint32(i),
+			}, //nolint:gosec // small test value
 			Cbor: other,
 		})
 	}
-	added = append(added,
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x10), Idx: 0}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x10), Idx: 1}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x11), Idx: 0}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x12), Idx: 0}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x20), Idx: 0}, Cbor: targetDatum},
+	added = append(
+		added,
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x10), Idx: 0},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x10), Idx: 1},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x11), Idx: 0},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x12), Idx: 0},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x20), Idx: 0},
+			Cbor: targetDatum,
+		},
 	)
 	set := livesettest.OpenLedgerDB(t, core.DB)
 	tip := core.LS.Tip().Point
@@ -391,10 +616,17 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
 	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
-	_, err = cli.ReadUtxos(ctx, connect.NewRequest(
+	read, err = cli.ReadUtxos(ctx, connect.NewRequest(
 		&query.ReadUtxosRequest{Keys: []*query.TxoRef{spentRef}},
 	))
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems())
+	read, err = cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{spentRef, liveRef}},
+	))
+	require.NoError(t, err)
+	require.Len(t, read.Msg.GetItems(), 1)
+	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
 
 	// Paging over an address returns its live outputs in reference order,
 	// each once, and never the spent one.
@@ -413,7 +645,9 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 		require.NoError(t, err)
 		for _, item := range res.Msg.GetItems() {
 			got = append(got, fmt.Sprintf(
-				"%x#%d", item.GetTxoRef().GetHash()[:1], item.GetTxoRef().GetIndex(),
+				"%x#%d",
+				item.GetTxoRef().GetHash()[:1],
+				item.GetTxoRef().GetIndex(),
 			))
 		}
 		token = res.Msg.GetNextToken()
@@ -450,7 +684,10 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 		&models.UtxoWithOrderingQuery{
 			Limit: 10,
 			AddressPatterns: []models.UtxoAddressPattern{{
-				PaymentPart: bytes.Repeat([]byte{0xA1}, lcommon.AddressHashSize),
+				PaymentPart: bytes.Repeat(
+					[]byte{0xA1},
+					lcommon.AddressHashSize,
+				),
 			}},
 		},
 		100, 1<<20,
@@ -465,7 +702,10 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	res, err := cli.SearchUtxos(ctx, connect.NewRequest(
 		&query.SearchUtxosRequest{Predicate: addressPredicate(
 			&utxorpcCardano.AddressPattern{
-				PaymentPart: bytes.Repeat([]byte{0xEE}, lcommon.AddressHashSize),
+				PaymentPart: bytes.Repeat(
+					[]byte{0xEE},
+					lcommon.AddressHashSize,
+				),
 			},
 		)},
 	))
@@ -482,8 +722,38 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Len(t, rd.Msg.GetValues(), 1)
+	// A field mask selects fields of each datum, and keeps the ledger tip.
+	masked, err := cli.ReadData(ctx, connect.NewRequest(
+		&query.ReadDataRequest{
+			Keys:      [][]byte{hash.Bytes()},
+			FieldMask: maskOf("key"),
+		},
+	))
+	require.NoError(t, err)
+	require.Len(t, masked.Msg.GetValues(), 1)
+	require.Equal(t, hash.Bytes(), masked.Msg.GetValues()[0].GetKey())
+	require.Empty(t, masked.Msg.GetValues()[0].GetNativeBytes())
+	require.Nil(t, masked.Msg.GetValues()[0].GetCardano())
+	require.NotNil(t, masked.Msg.GetLedgerTip())
 	_, err = cli.ReadData(ctx, connect.NewRequest(
 		&query.ReadDataRequest{Keys: [][]byte{bytes.Repeat([]byte{0x77}, 32)}},
 	))
 	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	// The output carries the inline datum itself, not only its hash.
+	datumRead, err := cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{
+			{Hash: txid(0x20), Index: 0},
+		}},
+	))
+	require.NoError(t, err)
+	require.Len(t, datumRead.Msg.GetItems(), 1)
+	gotDatum := datumRead.Msg.GetItems()[0].GetCardano().GetDatum()
+	require.Equal(t, hash.Bytes(), gotDatum.GetHash())
+	require.Equal(
+		t, int64(4242), gotDatum.GetPayload().GetBigInt().GetInt(),
+	)
+	rawDatum, err := data.Encode(datum)
+	require.NoError(t, err)
+	require.Equal(t, rawDatum, gotDatum.GetOriginalCbor())
 }

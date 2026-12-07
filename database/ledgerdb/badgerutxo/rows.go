@@ -92,6 +92,20 @@ func setRow(txn *badger.Txn, pk, value []byte, present bool) error {
 		}
 		return setAccount(txn, cred[0], cred[1:], &r)
 	}
+	if len(pk) > 0 && pk[0] == RewardOutputTag {
+		if pt := powerOf(txn); pt != nil {
+			var amount uint64
+			if present {
+				var err error
+				if amount, _, _, err = DecodeRewardOutputValue(value); err != nil {
+					return err
+				}
+			}
+			if err := pt.rewardOutput(txn, pk, amount, present); err != nil {
+				return err
+			}
+		}
+	}
 	if !present {
 		return txn.Delete(pk)
 	}
@@ -118,6 +132,30 @@ func journalRow(txn *badger.Txn, slot uint64, pk []byte) error {
 		before = append([]byte{1}, old...)
 	}
 	return txn.Set(jk, before)
+}
+
+func takeTxIndexBackfillOwnership(
+	txn *badger.Txn,
+	slot uint64,
+	key []byte,
+) error {
+	value, found, err := getRow(txn, key)
+	if err != nil || !found {
+		return err
+	}
+	// Only rows with an exact block location can come from the backfill.
+	if len(value) != TxIndexValueHeaderLen+hashLen {
+		return nil
+	}
+	marker := txIndexBackfillOwnedKey(key[1:], value)
+	_, owned, err := getRow(txn, marker)
+	if err != nil || !owned {
+		return err
+	}
+	if err := journalRow(txn, slot, marker); err != nil {
+		return err
+	}
+	return txn.Delete(marker)
 }
 
 func putRows(txn *badger.Txn, puts []RowPut) error {
@@ -152,6 +190,11 @@ func putRows(txn *badger.Txn, puts []RowPut) error {
 		}
 		if !p.SkipJournal {
 			if err := journalRow(txn, p.Slot, p.Key); err != nil {
+				return err
+			}
+		}
+		if !p.Delete && p.Key[0] == TxIndexTag {
+			if err := takeTxIndexBackfillOwnership(txn, p.Slot, p.Key); err != nil {
 				return err
 			}
 		}
@@ -224,6 +267,18 @@ func (s *Store) deletePrefixes(prefixes [][]byte) error {
 // deletePrefixRows deletes every row under prefix in as many transactions as
 // it takes.
 func (s *Store) deletePrefixRows(prefix []byte) error {
+	// These deletes bypass the writers the DRep power rows follow.
+	if len(prefix) > 0 && (prefix[0] == AccountTag || prefix[0] == AggTag ||
+		prefix[0] == RewardOutputTag) {
+		if err := s.invalidateDRepPower(); err != nil {
+			return err
+		}
+		if prefix[0] != RewardOutputTag {
+			if err := s.InvalidatePoolStake(); err != nil {
+				return err
+			}
+		}
+	}
 	wb := s.newWriteBatch()
 	defer wb.Cancel()
 	err := s.view(func(txn *badger.Txn) error {

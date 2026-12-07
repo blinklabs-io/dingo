@@ -426,6 +426,9 @@ func EvaluateTxAlonzo(
 	// Evaluate scripts
 	var retTotalExUnits lcommon.ExUnits
 	retRedeemerExUnits := make(map[lcommon.RedeemerKey]lcommon.ExUnits)
+	// Like cardano-node, a failed redeemer does not stop the others, so the
+	// caller learns every failure and every redeemer that did evaluate.
+	var failures redeemerFailures
 	var err error
 	var txInfoV1 script.TxInfoV1
 	// Every redeemer's script context embeds the same TxInfo; convert it to
@@ -456,11 +459,14 @@ func EvaluateTxAlonzo(
 		}
 		redeemer := redeemerPair.Value
 		// Lookup script from redeemer purpose
-		tmpScript := scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scripts, purpose.ScriptHash())
 		if tmpScript == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"could not find needed script",
+			failures.add(
+				redeemer.Tag,
+				redeemer.Index,
+				errors.New("could not find needed script"),
 			)
+			continue
 		}
 		switch s := tmpScript.(type) {
 		case lcommon.PlutusV1Script:
@@ -499,7 +505,17 @@ func EvaluateTxAlonzo(
 				return 0, lcommon.ExUnits{}, nil, cancelErr
 			}
 			if err != nil {
-				return 0, lcommon.ExUnits{}, nil, err
+				retTotalExUnits, err = failures.addExecuted(
+					retTotalExUnits,
+					usedBudget,
+					redeemer.Tag,
+					redeemer.Index,
+					err,
+				)
+				if err != nil {
+					return 0, lcommon.ExUnits{}, nil, fmt.Errorf("aggregate execution units: %w", err)
+				}
+				continue
 			}
 			retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
 			if err != nil {
@@ -513,8 +529,7 @@ func EvaluateTxAlonzo(
 			return 0, lcommon.ExUnits{}, nil, fmt.Errorf("unimplemented script type: %T", tmpScript)
 		}
 	}
-	// Calculate fee based on TX size and calculated ExUnits
-	txSize := TxSizeForFee(tx)
+	txSize := evaluatedTxSizeForFee(tx, retRedeemerExUnits)
 	var pricesMem, pricesSteps *big.Rat
 	if tmpPparams.ExecutionCosts.MemPrice != nil {
 		pricesMem = tmpPparams.ExecutionCosts.MemPrice.ToBigRat()
@@ -522,13 +537,18 @@ func EvaluateTxAlonzo(
 	if tmpPparams.ExecutionCosts.StepPrice != nil {
 		pricesSteps = tmpPparams.ExecutionCosts.StepPrice.ToBigRat()
 	}
-	fee := CalculateMinFee(
-		txSize,
-		retTotalExUnits,
-		tmpPparams.MinFeeA,
-		tmpPparams.MinFeeB,
-		pricesMem,
-		pricesSteps,
-	)
-	return fee, retTotalExUnits, retRedeemerExUnits, nil
+	minFee := func(exUnits lcommon.ExUnits) uint64 {
+		return CalculateMinFee(
+			txSize,
+			exUnits,
+			tmpPparams.MinFeeA,
+			tmpPparams.MinFeeB,
+			pricesMem,
+			pricesSteps,
+		)
+	}
+	if err := failures.result(tx, retRedeemerExUnits, minFee); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
+	}
+	return minFee(retTotalExUnits), retTotalExUnits, retRedeemerExUnits, nil
 }

@@ -119,7 +119,7 @@ func (b *Backfill) indexClosure(
 		levels = append(levels, dledger.TransactionLevelsForApply(txs[idx])...)
 	}
 	if err := b.db.PersistTransactionOffsets(
-		txn, levels, offsets, nil,
+		txn, levels, offsets,
 	); err != nil {
 		return fmt.Errorf("store endorser block offsets: %w", err)
 	}
@@ -163,6 +163,14 @@ func (b *Backfill) indexClosure(
 			b.indexedTxs++
 			storageIndex := uint32(base) + uint32(levelIndex) //nolint:gosec
 			updateEpoch, paramUpdates := level.ProtocolParameterUpdates()
+			if err := b.resetDormancyBeforeCertificates(
+				ctx, level, point, txn,
+			); err != nil {
+				return err
+			}
+			if err := b.prepareWithdrawalDebit(ctx, txn, level); err != nil {
+				return err
+			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx, level, point, storageIndex,
 				updateEpoch, paramUpdates,

@@ -47,10 +47,10 @@ import (
 const (
 	// overlayPrefetchChunk keys use two bind parameters each.
 	overlayPrefetchChunk = 400
-	// overlayUtxoInsertColumns is the explicit-id utxo insert width; the
-	// dialect's conservative SQLite bound fits 76 rows.
-	overlayUtxoInsertColumns = 13
-	overlayMarkChunk         = 333
+	// overlayUtxoInsertColumns is the explicit-id utxo insert's bind
+	// parameter count per row; the dialect's conservative SQLite bound fits
+	// 66 rows.
+	overlayUtxoInsertColumns = 15
 	overlayPointerColumns    = 4
 )
 
@@ -80,11 +80,14 @@ type overlayOutput struct {
 // overlayInput is a pre-batch row a transaction in the batch consumes, as
 // the prefetch read it and as the batch has since changed it.
 type overlayInput struct {
-	id          int64
-	tag         int64
-	stakingKey  []byte
-	amount      sql.NullString
-	deletedSlot uint64
+	id         int64
+	tag        int64
+	stakingKey []byte
+	amount     sql.NullString
+	// spent reports a spend row. Its slot can be zero or, for a migrated
+	// output of unknown availability, NULL.
+	spent       bool
+	deletedSlot sql.NullInt64
 	// spentBy is the consuming hash, set only by this batch's own spends;
 	// spentByID is the consuming transaction's row id, from the row or the
 	// batch.
@@ -93,7 +96,7 @@ type overlayInput struct {
 }
 
 func (in *overlayInput) live() bool {
-	return in.deletedSlot == 0 && !in.spentByID.Valid
+	return !in.spent
 }
 
 type overlayMark struct {
@@ -194,18 +197,17 @@ SELECT seq FROM sqlite_sequence WHERE name = ?`, table).Scan(&seq)
 }
 
 // overlayPrefetchQuery reads pre-batch rows by key. CROSS JOIN fixes the loop
-// order: the transaction hash index, then the unique output index. Without it
-// sqlite_stat1's view of the liveness columns can drive SQLite to a
-// deleted_slot index (see consumeUtxosBatchQuery).
+// order: the transaction hash index, then the unique output index.
 // TestBatchUtxoOverlayStatementPlans pins the plan.
 func overlayPrefetchQuery(keys int) string {
 	values := strings.TrimSuffix(strings.Repeat("(?, ?), ", keys), ", ")
 	return `-- name: BatchOverlayPrefetchInputs :many
 SELECT u.id, t.hash, u.output_idx, u.credential_tag,
-       u.staking_key, u.amount, u.deleted_slot, u.spent_at_tx_id
+       u.staking_key, u.amount, s.utxo_id, s.slot, s.spender_tx_id
 FROM (VALUES ` + values + `) AS k
 CROSS JOIN "transaction" AS t ON t.hash = k.column1
-CROSS JOIN utxo AS u ON u.tx_id = t.id AND u.output_idx = k.column2`
+CROSS JOIN utxo AS u ON u.tx_id = t.id AND u.output_idx = k.column2
+LEFT JOIN utxo_spend AS s ON s.utxo_id = u.id`
 }
 
 func prefetchOverlayInputs(
@@ -252,20 +254,18 @@ func scanOverlayInputs(rows *sql.Rows, overlay *utxoOverlay) error {
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			in          overlayInput
-			txID        []byte
-			outputIdx   int64
-			deletedSlot sql.NullInt64
+			in        overlayInput
+			txID      []byte
+			outputIdx int64
+			spendID   sql.NullInt64
 		)
 		if err := rows.Scan(
 			&in.id, &txID, &outputIdx, &in.tag, &in.stakingKey,
-			&in.amount, &deletedSlot, &in.spentByID,
+			&in.amount, &spendID, &in.deletedSlot, &in.spentByID,
 		); err != nil {
 			return err
 		}
-		if deletedSlot.Valid {
-			in.deletedSlot = uint64(deletedSlot.Int64)
-		}
+		in.spent = spendID.Valid
 		key := newOverlayKey(txID, uint32(outputIdx))
 		delete(overlay.absent, key)
 		overlay.inputs[key] = &in
@@ -375,6 +375,10 @@ func (o *utxoOverlay) consume(
 	hash []byte,
 	txID int64,
 ) (spent, skipped []stakeCredentialDelta, err error) {
+	slotValue, err := checkedInt64(slot)
+	if err != nil {
+		return nil, nil, err
+	}
 	o.mutations++
 	for _, input := range inputs {
 		key := newOverlayKey(input.Hash, input.Idx)
@@ -388,7 +392,8 @@ func (o *utxoOverlay) consume(
 					continue
 				}
 				return nil, nil, overlayConflict(
-					input, out.spentByID, out.spentSlot, txID,
+					input, out.spentByID,
+					sql.NullInt64{Int64: int64(out.spentSlot), Valid: true}, txID,
 				)
 			}
 			out.spentBy = append([]byte(nil), hash...)
@@ -437,7 +442,8 @@ func (o *utxoOverlay) consume(
 				input, in.spentByID.Int64, in.deletedSlot, txID,
 			)
 		}
-		in.deletedSlot = slot
+		in.spent = true
+		in.deletedSlot = sql.NullInt64{Int64: slotValue, Valid: true}
 		in.spentBy = append([]byte(nil), hash...)
 		in.spentByID = sql.NullInt64{Int64: txID, Valid: true}
 		o.stats.PrebatchSpent++
@@ -473,11 +479,11 @@ func appendStakeTouch(
 func overlayConflict(
 	input models.UtxoId,
 	spentBy int64,
-	deletedSlot uint64,
+	deletedSlot sql.NullInt64,
 	txID int64,
 ) error {
 	return fmt.Errorf(
-		"%w: %x:%d (already spent_at_tx_id=%d deleted_slot=%d, this_tx_id=%d)",
+		"%w: %x:%d (already unavailable: spender_tx_id=%d, slot=%v, this_tx_id=%d)",
 		types.ErrUtxoConflict,
 		input.Hash,
 		input.Idx,
@@ -532,8 +538,33 @@ func (s *Store) writeOverlay(
 	}
 	o.unwritten = 0
 	o.writtenUpTo = len(o.order)
-	if err := markOverlaySpends(ctx, db, o.marks); err != nil {
-		return err
+	spends := make([]utxoSpendRow, 0, len(o.marks))
+	for _, out := range pending {
+		if out.spentBy != nil {
+			slot, err := checkedInt64(out.spentSlot)
+			if err != nil {
+				return err
+			}
+			spends = append(spends, utxoSpendRow{
+				utxoID:      out.id,
+				spenderTxID: sql.NullInt64{Int64: out.spentByID, Valid: true},
+				slot:        slot,
+			})
+		}
+	}
+	for _, mark := range o.marks {
+		slot, err := checkedInt64(mark.slot)
+		if err != nil {
+			return err
+		}
+		spends = append(spends, utxoSpendRow{
+			utxoID:      mark.id,
+			spenderTxID: sql.NullInt64{Int64: mark.txID, Valid: true},
+			slot:        slot,
+		})
+	}
+	if err := s.insertUtxoSpends(ctx, db, spends); err != nil {
+		return overlayWriteError("insert batch UTxO spends", err)
 	}
 	o.marks = nil
 	if !final {
@@ -548,15 +579,6 @@ func (s *Store) writeOverlay(
 	return nil
 }
 
-// overlaySpentByArg is the spender row id an overlay output is written with,
-// NULL while the output is live.
-func overlaySpentByArg(out *overlayOutput) any {
-	if out.spentBy == nil {
-		return nil
-	}
-	return out.spentByID
-}
-
 func (s *Store) insertOverlayUtxos(
 	ctx context.Context,
 	db queryer,
@@ -567,9 +589,7 @@ func (s *Store) insertOverlayUtxos(
 	if err != nil {
 		return err
 	}
-	row := "(" + strings.TrimSuffix(
-		strings.Repeat("?, ", overlayUtxoInsertColumns), ", ",
-	) + ")"
+	row := "(?, " + overlayUtxoInsertValues + ")"
 	for start := 0; start < len(outputs); start += perStatement {
 		end := min(start+perStatement, len(outputs))
 		args := make([]any, 0, (end-start)*overlayUtxoInsertColumns)
@@ -578,14 +598,8 @@ func (s *Store) insertOverlayUtxos(
 			if err != nil {
 				return err
 			}
-			params.SpentAtTxID = sql.NullInt64{}
-			if spender := overlaySpentByArg(out); spender != nil {
-				params.SpentAtTxID = sql.NullInt64{
-					Int64: spender.(int64), Valid: true,
-				}
-			}
 			args = append(args, out.id)
-			args = append(args, params.args()...)
+			args = append(args, params.overlayArgs()...)
 			o.utxoWritten = max(o.utxoWritten, out.id)
 		}
 		query := `-- name: BatchOverlayInsertUtxos :exec
@@ -638,53 +652,6 @@ VALUES ` + strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", rows), ", ")
 		}
 	}
 	return nil
-}
-
-// overlayMarkQuery marks spends by primary key. The rows are joined from the
-// VALUES list onto utxo's rowid, so no index on the liveness columns is ever
-// a candidate.
-func overlayMarkQuery(rows int) string {
-	return `-- name: BatchOverlayMarkSpent :exec
-UPDATE utxo SET deleted_slot = v.column2, spent_at_tx_id = v.column3
-FROM (VALUES ` +
-		strings.TrimSuffix(strings.Repeat("(?, ?, ?), ", rows), ", ") + `) AS v
-WHERE utxo.id = v.column1`
-}
-
-func markOverlaySpends(
-	ctx context.Context,
-	db queryer,
-	marks []overlayMark,
-) error {
-	args := make([]any, 0, 3*min(len(marks), overlayMarkChunk))
-	rows := 0
-	flush := func() error {
-		if rows == 0 {
-			return nil
-		}
-		if _, err := db.ExecContext(
-			ctx, overlayMarkQuery(rows), args...,
-		); err != nil {
-			return overlayWriteError("mark batch UTxO spends", err)
-		}
-		args = args[:0]
-		rows = 0
-		return nil
-	}
-	for _, mark := range marks {
-		slot, err := checkedInt64(mark.slot)
-		if err != nil {
-			return err
-		}
-		args = append(args, mark.id, slot, mark.txID)
-		rows++
-		if rows == overlayMarkChunk {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-	}
-	return flush()
 }
 
 // queueOverlayRelations queues out's holdings. An output the batch created
@@ -823,15 +790,17 @@ func (s *Store) flushQueuedStakeDeltas(
 	db queryer,
 	accumulator *transactionBatchAccumulator,
 ) error {
-	for _, key := range accumulator.stakeDeltaOrder {
-		pending := accumulator.stakeDeltas[key]
-		if err := s.refreshRewardLiveStakeAggregateDelta(
-			ctx, db, pending.ref, pending.slot, pending.delta,
-		); err != nil {
-			return err
+	return s.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+		for _, key := range accumulator.stakeDeltaOrder {
+			pending := accumulator.stakeDeltas[key]
+			if err := s.refreshRewardLiveStakeAggregateDelta(
+				ctx, db, pending.ref, pending.slot, pending.delta,
+			); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // BatchUtxoOverlayError returns the error the accumulator's batch UTxO
@@ -899,6 +868,8 @@ type stakeRowState struct {
 	dbID int64
 	// dbPool is the row's pool_key_hash as stored, nil for NULL.
 	dbPool []byte
+	// dbShare is the row's contribution to pool_live_stake as stored.
+	dbShare liveStakeShare
 	// id is the row's id after the replayed blocks, 0 when they deleted it.
 	id       int64
 	hasTotal bool
@@ -1019,7 +990,16 @@ func (s *Store) replayStakeSegments(
 			st.slot = pending.slot
 		}
 	}
-	written, err := writeStakeRowStates(ctx, db, ordered)
+	stakeRefs := make([]models.StakeCredentialRef, 0, len(ordered))
+	for _, st := range ordered {
+		stakeRefs = append(stakeRefs, st.ref)
+	}
+	var written int64
+	err = drepPowerFor(db).trackDRepPower(ctx, db, stakeRefs, func(ctx context.Context) error {
+		var err error
+		written, err = s.writeStakeRowStates(ctx, db, ordered)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -1045,7 +1025,8 @@ func stakeKeyValues(n int) string {
 // or dropped for catch-up. TestBatchUtxoOverlayStatementPlans pins both.
 func overlayStakeRowsQuery(n int) string {
 	return `-- name: BatchOverlayRewardLiveStakeRows :many
-SELECT r.credential_tag, r.staking_key, r.id, r.utxo_stake, r.pool_key_hash
+SELECT r.credential_tag, r.staking_key, r.id, r.utxo_stake, r.pool_key_hash,
+       r.reward_stake, r.registered
 FROM (VALUES ` + stakeKeyValues(n) + `) AS k
 CROSS JOIN reward_live_stake AS r INDEXED BY idx_reward_live_stake_cred
   ON r.credential_tag = k.column1 AND r.staking_key = k.column2`
@@ -1101,13 +1082,17 @@ func scanStakeRows(
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			tag  int64
-			key  []byte
-			id   int64
-			raw  sql.NullString
-			pool []byte
+			tag        int64
+			key        []byte
+			id         int64
+			raw        sql.NullString
+			pool       []byte
+			reward     sql.NullString
+			registered sql.NullBool
 		)
-		if err := rows.Scan(&tag, &key, &id, &raw, &pool); err != nil {
+		if err := rows.Scan(
+			&tag, &key, &id, &raw, &pool, &reward, &registered,
+		); err != nil {
 			return err
 		}
 		st, ok := states[models.NewStakeCredentialRef(uint8(tag), key).MapKey()]
@@ -1128,6 +1113,18 @@ func scanStakeRows(
 			}
 			st.hasTotal = true
 		}
+		var storedReward uint64
+		if reward.Valid && reward.String != "" {
+			storedReward, err = parseUint64(
+				"reward live stake reward", reward.String,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		st.dbShare = newLiveStakeShare(
+			registered.Bool, pool, st.utxo, storedReward,
+		)
 	}
 	return rows.Err()
 }
@@ -1177,9 +1174,11 @@ const (
 
 // writeStakeRowStates writes each credential's replayed row: rows the
 // replay removed or moved to a new id are deleted, rows under a new id are
-// inserted with it, and rows that keep their id are updated in place. It
-// returns the highest id it inserted, or zero when none.
-func writeStakeRowStates(
+// inserted with it, and rows that keep their id are updated in place. Each
+// credential's pool_live_stake share moves from its stored row to its written
+// one; its caller's trackDRepPower bracket moves the pool_expiring_stake
+// part. It returns the highest id it inserted, or zero when none.
+func (s *Store) writeStakeRowStates(
 	ctx context.Context,
 	db queryer,
 	ordered []*stakeRowState,
@@ -1193,6 +1192,7 @@ func writeStakeRowStates(
 		// is not rewritten; see applyRewardLiveStakeAggregateWithPrior.
 		keptPool []any
 		written  int64
+		shares   poolLiveStakeDeltas
 	)
 	for _, st := range ordered {
 		replaced := st.id == 0 || st.id != st.dbID
@@ -1200,12 +1200,28 @@ func writeStakeRowStates(
 			deletes = append(deletes, st.dbID)
 		}
 		if st.id == 0 {
+			if err := s.addShareChange(
+				ctx, db, st.ref, st.dbShare, liveStakeShare{}, 0, &shares,
+			); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		row, keep, err := rewardLiveStakeRowValues(
 			st.ref, st.account, st.slot, st.utxo,
 		)
 		if err != nil {
+			return 0, err
+		}
+		var next liveStakeShare
+		if keep {
+			next = newLiveStakeShare(
+				row.registered, row.pool, row.utxo, row.reward,
+			)
+		}
+		if err := s.addShareChange(
+			ctx, db, st.ref, st.dbShare, next, 0, &shares,
+		); err != nil {
 			return 0, err
 		}
 		if !keep {
@@ -1290,6 +1306,9 @@ WHERE reward_live_stake.id = v.column1`
 		},
 	); err != nil {
 		return 0, overlayWriteError("update reward live stake rows", err)
+	}
+	if err := s.applyPoolLiveStakeDeltas(ctx, db, &shares); err != nil {
+		return 0, overlayWriteError("update pool live stake", err)
 	}
 	return written, nil
 }

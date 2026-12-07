@@ -1139,7 +1139,7 @@ func TestVerifyBlockHeaderOnlyCryptoRejectsTamperedByronSignature(
 		newMockSlotTimeProvider(time.Unix(0, 0), time.Second, 100),
 		DefaultSlotClockConfig(),
 	)
-	err = ls.verifyBlockHeaderOnlyCrypto(header)
+	err = checkStatelessHeader(t.Context(), ls, header)
 	require.ErrorContains(t, err, "byron PBFT header verification failed")
 	require.ErrorContains(t, err, "signature")
 }
@@ -1473,7 +1473,7 @@ func TestVerifyBlockHeaderOnlyCryptoSkipsStatefulPoolChecks(t *testing.T) {
 	tb := createTestBlock(t, [32]byte{43}, 0, tamperNone)
 	ls, _ := newEligibilityTestLedger(t, tb.epochNonce)
 
-	err := ls.verifyBlockHeaderOnlyCrypto(tb.block.Header())
+	err := checkStatelessHeader(t.Context(), ls, tb.block.Header())
 	require.NoError(t, err)
 
 	err = ls.verifyBlockHeaderCryptoWithEpochAdvance(
@@ -1496,7 +1496,9 @@ func TestVerifyBlockHeaderCryptoBeforeApplyDefersMissingPoolState(
 	ls.currentTip.Point.Slot = tb.block.SlotNumber() - 1
 	ls.publishSnapshotsLocked()
 
-	err := ls.verifyBlockHeaderCryptoBeforeApply(tb.block)
+	err := ls.verifyBlockHeaderCryptoWithEpochAdvance(
+		t.Context(), tb.block, true, true,
+	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errHeaderVerificationDeferred)
 	assert.True(t, IsHeaderVerificationDeferred(err))
@@ -1526,7 +1528,9 @@ func TestVerifyBlockHeaderCryptoBeforeApplyRejectsPoolAbsentFromPopulatedSnapsho
 	// The block's pool is registered, so only the snapshot check can reject.
 	seedBlockPoolRegistration(t, db, tb.block)
 
-	err := ls.verifyBlockHeaderCryptoBeforeApply(tb.block)
+	err := ls.verifyBlockHeaderCryptoWithEpochAdvance(
+		t.Context(), tb.block, true, true,
+	)
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errHeaderVerificationDeferred)
 	assert.False(t, IsHeaderVerificationDeferred(err))
@@ -1569,7 +1573,9 @@ func TestVerifyBlockHeaderStateImportedActivePoolAbsenceAheadOfApply(
 				)
 			}
 
-			err := ls.verifyBlockHeaderState(tb.block, 5, true)
+			err := ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+			)
 			require.Error(t, err)
 			assert.ErrorIs(t, err, models.ErrPoolNotFound)
 			assert.Equal(
@@ -1592,7 +1598,9 @@ func TestVerifyBlockHeaderCryptoBeforeApplyDefersEmptyMarkSnapshot(
 	ls.publishSnapshotsLocked()
 	seedBlockPoolRegistration(t, db, tb.block)
 
-	err := ls.verifyBlockHeaderCryptoBeforeApply(tb.block)
+	err := ls.verifyBlockHeaderCryptoWithEpochAdvance(
+		t.Context(), tb.block, true, true,
+	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errHeaderVerificationDeferred)
 	assert.Contains(t, err.Error(), "leader stake snapshot state")
@@ -1615,7 +1623,7 @@ func TestVerifyDeferredBlockHeaderStateRunsStrictlyAtApply(t *testing.T) {
 	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
 	point := ocommon.NewPoint(tb.block.SlotNumber(), tb.block.Hash().Bytes())
 
-	ls.markDeferredHeaderValidation(point)
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 	err := ls.verifyDeferredBlockHeaderState(
 		context.Background(),
 		nil,
@@ -1630,7 +1638,7 @@ func TestVerifyDeferredBlockHeaderStateRunsStrictlyAtApply(t *testing.T) {
 	seedBlockPoolRegistration(t, db, tb.block)
 	seedPoolStakeSnapshot(t, db, 4, poolKeyHash[:], 1_000_000_000)
 
-	ls.markDeferredHeaderValidation(point)
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 	err = ls.verifyDeferredBlockHeaderState(
 		context.Background(),
 		nil,
@@ -1739,7 +1747,7 @@ func TestVerifyDeferredBlockHeaderStateRunsFullCryptoAtApply(t *testing.T) {
 					ls.persistDeferredHeaderValidation(point),
 				)
 			} else {
-				ls.markDeferredHeaderValidation(point)
+				ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 			}
 
 			err := ls.verifyDeferredBlockHeaderState(
@@ -1782,7 +1790,7 @@ func TestVerifyDeferredBlockHeaderStateAttributesSourcePeer(t *testing.T) {
 			ls.markDeferredHeaderValidationFrom(p, source)
 		}, source},
 		{"no source", func(ls *LedgerState, p ocommon.Point) {
-			ls.markDeferredHeaderValidation(p)
+			ls.markDeferredHeaderValidationFrom(p, ouroboros.ConnectionId{})
 		}, ouroboros.ConnectionId{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1822,7 +1830,7 @@ func TestVerifyDeferredBlockHeaderStateFailsClosedWithoutEpoch(t *testing.T) {
 	poolKeyHash := tb.block.IssuerVkey().Hash()
 	seedBlockPoolRegistration(t, db, tb.block)
 	seedPoolStakeSnapshot(t, db, 4, poolKeyHash[:], 1_000_000_000)
-	ls.markDeferredHeaderValidation(point)
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 
 	ls.epochCache = nil
 	ls.publishSnapshotsLocked()
@@ -1905,7 +1913,7 @@ func TestVerifyDeferredBlockHeaderState_GenesisOverlayRevalidatedAtApply(
 		// With the marker present the stateful genesis-delegate check runs at
 		// apply and rejects the wrong issuer; the block cannot be adopted.
 		require.NoError(t, ls.persistDeferredHeaderValidation(point))
-		ls.markDeferredHeaderValidation(point)
+		ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 		err := ls.verifyDeferredBlockHeaderState(
 			context.Background(),
 			nil,
@@ -1943,7 +1951,7 @@ func TestVerifyDeferredBlockHeaderState_GenesisOverlayRevalidatedAtApply(
 		}
 		ls.publishSnapshotsLocked()
 		require.NoError(t, ls.persistDeferredHeaderValidation(point))
-		ls.markDeferredHeaderValidation(point)
+		ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 
 		require.NoError(
 			t,
@@ -2237,7 +2245,9 @@ func TestVerifyBlockHeaderStateEnforcesBlockSizeLimits(t *testing.T) {
 			tb.block.header.SetCbor(make([]byte, headerSize))
 			ls := sizeLimitLedger(t, tb, tc.maxBodySize, tc.maxHeaderSize)
 
-			err := ls.verifyBlockHeaderState(tb.block, 5, false)
+			err := ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+			)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -2269,11 +2279,15 @@ func TestVerifyBlockHeaderStateDefersSizeLimitAcrossEpoch(t *testing.T) {
 	ls.currentTip.Point.Slot = 0
 	ls.publishSnapshotsLocked()
 
-	err := ls.verifyBlockHeaderState(tb.block, 5, true)
+	err := ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+	)
 	require.Error(t, err)
 	assert.True(t, IsHeaderVerificationDeferred(err))
 
-	err = ls.verifyBlockHeaderState(tb.block, 5, false)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "maxBlockBodySize")
 }
@@ -2385,7 +2399,9 @@ func TestVerifyBlockHeaderStateReadsElectingSnapshotOnce(t *testing.T) {
 	seedBlockPoolRegistration(t, db, tb.block)
 	seedPoolStakeSnapshot(t, db, 4, poolKeyHash[:], 1_000_000_000)
 
-	require.NoError(t, ls.verifyBlockHeaderState(tb.block, 5, false))
+	require.NoError(t, ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	))
 	assert.Equal(t, int64(1), counter.reads.Load())
 }
 
@@ -2458,10 +2474,14 @@ func TestHeaderStateStorageFailureDoesNotBlamePeer(t *testing.T) {
 			poolKeyHash := tb.block.IssuerVkey().Hash()
 			seedBlockPoolRegistration(t, db, tb.block)
 			seedPoolStakeSnapshot(t, db, 4, poolKeyHash[:], 1_000_000_000)
-			require.NoError(t, ls.verifyBlockHeaderState(tb.block, 5, false))
+			require.NoError(t, ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+			))
 
 			store.fail = method
-			err = ls.verifyBlockHeaderState(tb.block, 5, false)
+			err = ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+			)
 			require.ErrorIs(t, err, errInjectedStorage)
 			assert.False(t, headerFailureBlamesPeer(err))
 		})
@@ -2590,7 +2610,9 @@ func TestMalformedGenesisDelegationDoesNotBlamePeer(t *testing.T) {
 	}
 	ls.publishSnapshotsLocked()
 
-	handled, err := ls.verifyGenesisDelegateHeader(tb.block, false)
+	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+		tb.block, false, ls.epochCacheSnapshot(),
+	)
 	require.True(t, handled)
 	require.ErrorIs(t, err, errHeaderLocalConfiguration)
 	assert.False(t, headerFailureBlamesPeer(err))
@@ -2618,7 +2640,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateSkipsPoolChecks(
 	}
 	ls.publishSnapshotsLocked()
 
-	err = ls.verifyBlockHeaderState(tb.block, 5, false)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.NoError(t, err)
 }
 
@@ -2693,9 +2717,10 @@ func TestGenesisOverlayStateDefersAcrossEpochs(t *testing.T) {
 	)
 	ls.publishSnapshotsLocked()
 
-	handled, err := ls.verifyGenesisDelegateHeader(
+	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
 		&mockBabbageBlock{slot: uint64(firstEpoch.LengthInSlots) + 1},
 		true,
+		ls.epochCacheSnapshot(),
 	)
 	require.True(t, handled)
 	require.Error(t, err)
@@ -2720,7 +2745,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateVRFMismatchFails(
 	}
 	ls.publishSnapshotsLocked()
 
-	err := ls.verifyBlockHeaderState(tb.block, 5, false)
+	err := ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "genesis delegate")
 	assert.Contains(t, err.Error(), "VRF key does not match")
@@ -2748,7 +2775,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateInactiveAtDZero(
 	}
 	ls.publishSnapshotsLocked()
 
-	err = ls.verifyBlockHeaderState(tb.block, 5, false)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, models.ErrPoolNotFound)
 }
@@ -2828,9 +2857,10 @@ func TestGenesisOverlayUsesEffectiveEpochPParamsAtBoundary(t *testing.T) {
 		Block: &mockBabbageBlock{slot: 172_780},
 		slot:  172_780,
 	}
-	_, status, err := ls.genesisOverlayDelegationForBlock(
+	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
 		precedingBlock,
 		genesisCfg.ShelleyGenesis(),
+		ls.epochCacheSnapshot(),
 	)
 	require.NoError(t, err)
 	require.Equal(t, genesisOverlayActive, status)
@@ -2839,9 +2869,10 @@ func TestGenesisOverlayUsesEffectiveEpochPParamsAtBoundary(t *testing.T) {
 		Block: &mockBabbageBlock{slot: 172_836},
 		slot:  172_836,
 	}
-	_, status, err = ls.genesisOverlayDelegationForBlock(
+	_, status, err = ls.genesisOverlayDelegationForBlockWithEpochCache(
 		block,
 		genesisCfg.ShelleyGenesis(),
+		ls.epochCacheSnapshot(),
 	)
 	require.NoError(t, err)
 	assert.Equal(t, genesisOverlayNone, status)
@@ -2914,8 +2945,10 @@ func TestGenesisOverlayBoundaryBlockUsesBodyEraPParams(t *testing.T) {
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	assert.Equal(t, big.NewRat(1, 1), decentralizationParamRat(pparams))
-	handled, err := ls.verifyGenesisDelegateHeader(block, false)
+	assert.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
+	handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+		block, false, ls.epochCacheSnapshot(),
+	)
 	require.NoError(t, err)
 	assert.True(t, handled)
 }
@@ -2979,7 +3012,7 @@ func TestGenesisOverlayBoundaryBlockUsesBoundaryEpochPredecessorPParams(
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	require.Equal(t, big.NewRat(1, 1), decentralizationParamRat(pparams))
+	require.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 }
 
 func TestVerifyBlockHeaderState_GenesisDelegateInactiveOverlaySlotFails(
@@ -3005,7 +3038,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateInactiveOverlaySlotFails(
 	}
 	ls.publishSnapshotsLocked()
 
-	err = ls.verifyBlockHeaderState(tb.block, 5, false)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reserved for the genesis overlay schedule")
 	assert.Contains(t, err.Error(), "not active")
@@ -3013,7 +3048,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateInactiveOverlaySlotFails(
 	// Header verification can run ahead of ledger apply. In that path the
 	// current epoch's protocol parameters may still be in memory, so defer a
 	// state-dependent overlay rejection until the epoch rollover is committed.
-	err = ls.verifyBlockHeaderState(tb.block, 5, true)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errHeaderVerificationDeferred)
 }
@@ -3045,14 +3082,17 @@ func TestVerifyBlockHeaderState_GenesisDelegateNonOverlaySlotUsesPoolThreshold(
 	dummyPool[0] = 0xFF
 	seedPoolStakeSnapshot(t, db, 4, dummyPool, 1_000_000_000_000_000_000)
 
-	_, status, err := ls.genesisOverlayDelegationForBlock(
+	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
 		tb.block,
 		ls.config.CardanoNodeConfig.ShelleyGenesis(),
+		ls.epochCacheSnapshot(),
 	)
 	require.NoError(t, err)
 	require.Equal(t, genesisOverlayNone, status)
 
-	err = ls.verifyBlockHeaderState(tb.block, 5, false)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.Error(
 		t,
 		err,
@@ -3062,7 +3102,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateNonOverlaySlotUsesPoolThreshold(
 	// A stale decentralized parameter set can classify this future slot as
 	// genesisOverlayNone. Header verification must defer before that
 	// classification can bypass the apply-time state recheck.
-	err = ls.verifyBlockHeaderState(tb.block, 5, true)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errHeaderVerificationDeferred)
 }
@@ -3106,7 +3148,9 @@ func TestVerifyBlockHeaderState_UnavailableSnapshotRecoverableVsGenuine(
 			)
 			seedBlockPoolRegistration(t, db, tb.block)
 
-			err := ls.verifyBlockHeaderState(tb.block, 5, true)
+			err := ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+			)
 			require.Error(t, err)
 			assert.True(
 				t,
@@ -3138,7 +3182,9 @@ func TestVerifyBlockHeaderState_UnavailableSnapshotRecoverableVsGenuine(
 			seedBlockPoolRegistration(t, db, tb.block)
 			// No rows for the required mark epoch: empty/unavailable.
 
-			err := ls.verifyBlockHeaderState(tb.block, 5, true)
+			err := ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+			)
 			require.Error(t, err)
 			assert.False(
 				t,
@@ -3166,7 +3212,9 @@ func TestVerifyBlockHeaderState_UnavailableSnapshotRecoverableVsGenuine(
 			// genuinely absent from it -- authoritative ineligibility.
 			seedPoolStakeSnapshot(t, db, 4, dummyPool(), 1_000_000_000)
 
-			err := ls.verifyBlockHeaderState(tb.block, 5, true)
+			err := ls.verifyBlockHeaderStateWithCache(
+				t.Context(), tb.block, 5, ls.epochCacheSnapshot(), true,
+			)
 			require.Error(t, err)
 			assert.False(
 				t,
@@ -3233,15 +3281,9 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Defer three headers in epochs 22, 14, 11. The oldest required snapshot
 	// epoch is StakeSnapshotEpoch(11) == 10.
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: 2_250, Hash: []byte{0x22}},
-	)
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: 1_450, Hash: []byte{0x14}},
-	)
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: 1_150, Hash: []byte{0x11}},
-	)
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 2_250, Hash: []byte{0x22}}, ouroboros.ConnectionId{})
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 1_450, Hash: []byte{0x14}}, ouroboros.ConnectionId{})
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 1_150, Hash: []byte{0x11}}, ouroboros.ConnectionId{})
 
 	floor, ok := ls.OldestRequiredSnapshotEpoch()
 	require.True(t, ok, "a deferred header must produce a retention pin")
@@ -3249,7 +3291,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Resolving the epoch-11 header releases the pin up to the next-oldest
 	// required snapshot epoch, StakeSnapshotEpoch(14) == 13.
-	ls.clearDeferredHeaderValidation(
+	ls.takeDeferredHeaderValidation(
 		ocommon.Point{Slot: 1_150, Hash: []byte{0x11}},
 	)
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
@@ -3261,9 +3303,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 	// must signal retain-all (floor 0, ok true) so cleanup prunes nothing --
 	// otherwise the snapshot this header will need once the cache advances
 	// could be pruned now, looping the header on defer.
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: 9_999_999, Hash: []byte{0xFF}},
-	)
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 9_999_999, Hash: []byte{0xFF}}, ouroboros.ConnectionId{})
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
 	require.True(
 		t,
@@ -3279,7 +3319,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Once the unmappable slot is dropped, the floor returns to the real
 	// minimum over the remaining mappable headers.
-	ls.clearDeferredHeaderValidation(
+	ls.takeDeferredHeaderValidation(
 		ocommon.Point{Slot: 9_999_999, Hash: []byte{0xFF}},
 	)
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
@@ -3360,7 +3400,9 @@ func TestVerifyBlockHeaderState_GenesisDelegateWaitsForStabilityWindow(
 		})
 	}
 
-	err = ls.verifyBlockHeaderState(tb.block, 5, false)
+	err = ls.verifyBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+	)
 	require.ErrorContains(t, err, "genesis overlay slot assigned to delegate")
 }
 
@@ -4095,7 +4137,9 @@ func TestVerifyBlockLeaderEligibility_MithrilImportedHistoricalMarkChecks(
 		nil,
 	)
 	require.NoError(t, err)
-	require.False(t, ls.shouldSkipPostMithrilMarkEligibility(snapshot, 4))
+	require.False(t, ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+		snapshot, 4, ls.epochCacheSnapshot(),
+	))
 	ls.publishSnapshotsLocked()
 
 	err = ls.verifyBlockLeaderEligibility(tb.block, 5)
@@ -4165,7 +4209,9 @@ func TestVerifyBlockLeaderEligibility_ReconstructedHistoricalMarkRejectsStandard
 		nil,
 	)
 	require.NoError(t, err)
-	require.True(t, ls.shouldSkipPostMithrilMarkEligibility(snapshot, 4))
+	require.True(t, ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+		snapshot, 4, ls.epochCacheSnapshot(),
+	))
 
 	err = ls.verifyBlockLeaderEligibility(tb.block, 5)
 	require.Error(
@@ -4233,7 +4279,7 @@ func TestVerifyBlockLeaderEligibility_ReconstructedHistoricalMarkPrototypeAccept
 
 // TestVerifyBlockHeaderState_ReconstructedMarkDefersThenRejects pins the
 // defer/reject boundary for the unevaluable reconstructed mark row on the path
-// header verification actually takes (verifyBlockHeaderState, reached from
+// header verification actually takes (verifyBlockHeaderStateWithCache, reached from
 // blockfetch through verifyBlockHeaderStateWithEpochAdvance). Rejecting the
 // header outright while the ledger apply cursor is still behind its slot would
 // stall a node catching up after a Mithril restore, so the rejection must
@@ -4313,7 +4359,9 @@ func TestVerifyBlockHeaderState_ReconstructedMarkDefersThenRejects(
 		ls, block := newReconstructedMarkLedger(t, 549)
 		require.True(t, ls.ledgerTipBehindSlot(block.SlotNumber()))
 
-		err := ls.verifyBlockHeaderState(block, 5, true)
+		err := ls.verifyBlockHeaderStateWithCache(
+			t.Context(), block, 5, ls.epochCacheSnapshot(), true,
+		)
 		require.Error(t, err)
 		assert.True(
 			t,
@@ -4331,7 +4379,9 @@ func TestVerifyBlockHeaderState_ReconstructedMarkDefersThenRejects(
 		// The apply-time recheck runs with deferral disabled: the same state
 		// is a hard rejection there, so the deferred header is not silently
 		// adopted later.
-		err = ls.verifyBlockHeaderState(block, 5, false)
+		err = ls.verifyBlockHeaderStateWithCache(
+			t.Context(), block, 5, ls.epochCacheSnapshot(), false,
+		)
 		require.Error(t, err)
 		assert.False(t, IsHeaderVerificationDeferred(err))
 		assert.ErrorIs(t, err, errLeaderStakeSnapshotUnavailable)
@@ -4342,7 +4392,9 @@ func TestVerifyBlockHeaderState_ReconstructedMarkDefersThenRejects(
 		ls, block := newReconstructedMarkLedger(t, 1550)
 		require.False(t, ls.ledgerTipBehindSlot(block.SlotNumber()))
 
-		err := ls.verifyBlockHeaderState(block, 5, true)
+		err := ls.verifyBlockHeaderStateWithCache(
+			t.Context(), block, 5, ls.epochCacheSnapshot(), true,
+		)
 		require.Error(t, err)
 		assert.False(
 			t,
@@ -4402,9 +4454,8 @@ func TestVerifyBlockLeaderEligibility_LiveComputedHistoricalMarkStillChecks(
 		nil,
 	)
 	require.NoError(t, err)
-	require.False(t, ls.shouldSkipPostMithrilMarkEligibility(
-		snapshot,
-		snapshotEpoch,
+	require.False(t, ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+		snapshot, snapshotEpoch, ls.epochCacheSnapshot(),
 	))
 
 	err = ls.verifyBlockLeaderEligibility(tb.block, 5)
@@ -4621,7 +4672,9 @@ func TestVerifyBlockHeaderCryptoBeforeApplyDefersZeroTotalActiveStake(
 	ls.currentTip.Point.Slot = tb.block.SlotNumber() - 1
 	ls.publishSnapshotsLocked()
 
-	err := ls.verifyBlockHeaderCryptoBeforeApply(tb.block)
+	err := ls.verifyBlockHeaderCryptoWithEpochAdvance(
+		t.Context(), tb.block, true, true,
+	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errHeaderVerificationDeferred)
 	assert.Contains(t, err.Error(), "leader stake snapshot state")
@@ -4845,8 +4898,8 @@ func (f *eligibilityDenominatorFixture) capture(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotNil(t, snapshot)
-	require.False(t, f.ls.shouldSkipPostMithrilMarkEligibility(
-		snapshot, f.snapshotEpoch,
+	require.False(t, f.ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+		snapshot, f.snapshotEpoch, f.ls.epochCacheSnapshot(),
 	), "the mark must be enforced for this test to mean anything")
 	f.ls.publishSnapshotsLocked()
 }
@@ -5022,25 +5075,12 @@ func hexPoolSet(hashes [][]byte) []string {
 	return out
 }
 
-// TestPrunePoolSnapshotsWithRetentionFloor_SerializesAdmission is the
-// regression guard for the deferred-header admission <-> retention-floor race.
-// PrunePoolSnapshotsWithRetentionFloor must hold the deferred-header set stable
-// across BOTH the floor computation and the prune, so a header admitted
-// concurrently cannot slip in between the floor read and the prune and have its
-// still-needed snapshot deleted under a stale boundary. The prune sees a floor
-// computed from the set as it was when the guard took the lock, and a
-// concurrent markDeferredHeaderValidation blocks until release.
-// TestPrunePoolSnapshotsWithRetentionFloor_FloorReadIsAtomic replaces the
-// former _SerializesAdmission test, whose contract (hold
-// deferredHeaderValidationMu across prune) is exactly the lock-order inversion
-// that deadlocks the node. The invariant that survives the fix is narrower but
-// sufficient: the eviction + floor read happen under ONE lock hold, so the
-// boundary handed to prune is a coherent read of the deferred set as it stood
-// when the guard took the lock -- never a mix. prune then runs with the lock
-// RELEASED. A header admitted during prune is NOT pinned by this pass; it is
-// picked up by the next cleanup pass, because the retention floor is a
-// lower-watermark recomputed every pass. That next-pass recovery is the
-// deliberate trade for never inverting the lock order.
+// TestPrunePoolSnapshotsWithRetentionFloor_FloorReadIsAtomic covers concurrent
+// deferred-header admission during retention cleanup. Eviction and floor
+// selection share one lock acquisition so the floor represents a coherent
+// view of the deferred set. Pruning runs after releasing the lock to avoid
+// inverting the lock order. The next pass recomputes the floor for headers
+// admitted during the prune.
 func TestPrunePoolSnapshotsWithRetentionFloor_FloorReadIsAtomic(
 	t *testing.T,
 ) {
@@ -5079,9 +5119,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_FloorReadIsAtomic(
 
 	// One header is already deferred at epoch 14 (needs snapshot 13) when the
 	// guard runs.
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: 1_450, Hash: []byte{0x14}},
-	)
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 1_450, Hash: []byte{0x14}}, ouroboros.ConnectionId{})
 
 	pruneStarted := make(chan struct{})
 	admitted := make(chan struct{})
@@ -5091,9 +5129,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_FloorReadIsAtomic(
 	// guard, and it does not retroactively lower this pass's boundary.
 	go func() {
 		<-pruneStarted
-		ls.markDeferredHeaderValidation(
-			ocommon.Point{Slot: 1_150, Hash: []byte{0x11}},
-		)
+		ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 1_150, Hash: []byte{0x11}}, ouroboros.ConnectionId{})
 		close(admitted)
 	}()
 
@@ -5205,7 +5241,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_RealPruneNoDeadlock(
 	// A deferred header so the guard does a real floor computation under the
 	// lock, and so consume has a marker to clear on the apply side.
 	deferred := ocommon.Point{Slot: 1_450, Hash: []byte{0x14}}
-	ls.markDeferredHeaderValidation(deferred)
+	ls.markDeferredHeaderValidationFrom(deferred, ouroboros.ConnectionId{})
 	require.NoError(t, ls.persistDeferredHeaderValidation(deferred))
 
 	connHeld := make(chan struct{})
@@ -5283,9 +5319,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_UnmappableRetainsAll(
 	// Default cache (epoch 5, slots [0, 1_000_000)) does NOT cover the deferred
 	// slot, so it is initially unmappable.
 	const deferredSlot = uint64(50_000_000)
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: deferredSlot, Hash: []byte{0xAB}},
-	)
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: deferredSlot, Hash: []byte{0xAB}}, ouroboros.ConnectionId{})
 
 	// Seed mark snapshots for epochs 0..28.
 	dummyPool := bytes.Repeat([]byte{0xEE}, lcommon.Blake2b224Size)
@@ -5429,7 +5463,7 @@ func TestBoundDeferredHeaderValidationWhileAppliedTipStalls(t *testing.T) {
 		if i == 0 {
 			point = blockPoint
 		}
-		ls.markDeferredHeaderValidation(point)
+		ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 		require.NoError(t, ls.persistDeferredHeaderValidation(point))
 		require.NoError(t, ls.boundDeferredHeaderValidation())
 
@@ -5491,7 +5525,7 @@ func TestConcurrentDeferredHeaderBoundsKeepPersistedFloorCurrent(
 	ls.maxDeferredHeaderMarkers = markerCap
 	for _, slot := range []uint64{0, 50, 60, 70, 80} {
 		point := ocommon.Point{Slot: slot, Hash: []byte{byte(slot + 1)}}
-		ls.markDeferredHeaderValidation(point)
+		ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
 		require.NoError(t, ls.persistDeferredHeaderValidation(point))
 	}
 
@@ -5506,7 +5540,7 @@ func TestConcurrentDeferredHeaderBoundsKeepPersistedFloorCurrent(
 	require.Equal(t, "51", firstFloor)
 
 	newlyDeferred := ocommon.Point{Slot: 52, Hash: []byte{0x53}}
-	ls.markDeferredHeaderValidation(newlyDeferred)
+	ls.markDeferredHeaderValidationFrom(newlyDeferred, ouroboros.ConnectionId{})
 	require.NoError(t, ls.persistDeferredHeaderValidation(newlyDeferred))
 
 	secondStarted := make(chan struct{})
@@ -5743,7 +5777,7 @@ func TestDeletePersistedDeferredMarkers_SkipsReAdmitted(t *testing.T) {
 
 	// The re-admitted point is back in the in-memory set (re-deferred after the
 	// eviction that produced the delete list); the stale one is not.
-	ls.markDeferredHeaderValidation(reAdmitted)
+	ls.markDeferredHeaderValidationFrom(reAdmitted, ouroboros.ConnectionId{})
 
 	// Cleanup runs for BOTH evicted keys.
 	ls.deletePersistedDeferredMarkers([]string{reAdmittedKey, staleKey})
@@ -5791,7 +5825,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_EvictsStaleBehindCursor(
 	ls.publishSnapshotsLocked()
 
 	stale := ocommon.Point{Slot: 1_150, Hash: []byte{0x11}}
-	ls.markDeferredHeaderValidation(stale)
+	ls.markDeferredHeaderValidationFrom(stale, ouroboros.ConnectionId{})
 	require.NoError(t, ls.persistDeferredHeaderValidation(stale))
 
 	// Before: the abandoned header pins epoch 10.
@@ -5857,8 +5891,8 @@ func TestPrunePoolSnapshotsWithRetentionFloor_ResolveReleasesPin(
 
 	p11 := ocommon.Point{Slot: 1_150, Hash: []byte{0x11}}
 	p14 := ocommon.Point{Slot: 1_450, Hash: []byte{0x14}}
-	ls.markDeferredHeaderValidation(p11)
-	ls.markDeferredHeaderValidation(p14)
+	ls.markDeferredHeaderValidationFrom(p11, ouroboros.ConnectionId{})
+	ls.markDeferredHeaderValidationFrom(p14, ouroboros.ConnectionId{})
 
 	var seenBefore uint64
 	record := func(before uint64) error { seenBefore = before; return nil }
@@ -5899,9 +5933,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_DepthCapBoundsRetention(
 		},
 	}
 	ls.publishSnapshotsLocked()
-	ls.markDeferredHeaderValidation(
-		ocommon.Point{Slot: 1_150, Hash: []byte{0x11}},
-	)
+	ls.markDeferredHeaderValidationFrom(ocommon.Point{Slot: 1_150, Hash: []byte{0x11}}, ouroboros.ConnectionId{})
 
 	floor, ok := ls.OldestRequiredSnapshotEpoch()
 	require.True(t, ok)
@@ -5959,7 +5991,7 @@ func TestPrunePoolSnapshotsWithRetentionFloor_KeepsReadoptableDeferredHeader(
 	// Behind the tip and BEYOND the horizon: unreachable, safe to forget.
 	unreachable := ocommon.Point{Slot: 5_000, Hash: []byte{0x12}}
 	for _, p := range []ocommon.Point{readoptable, unreachable} {
-		ls.markDeferredHeaderValidation(p)
+		ls.markDeferredHeaderValidationFrom(p, ouroboros.ConnectionId{})
 		require.NoError(t, ls.persistDeferredHeaderValidation(p))
 	}
 
@@ -5996,6 +6028,26 @@ func TestPrunePoolSnapshotsWithRetentionFloor_KeepsReadoptableDeferredHeader(
 	)
 }
 
+type deferredMarkerDeleteObserver struct {
+	ledgerdb.LedgerDB
+	afterDelete func()
+}
+
+func (s deferredMarkerDeleteObserver) DeleteDeferredHeaderMarker(key string) error {
+	if err := s.LedgerDB.DeleteDeferredHeaderMarker(key); err != nil {
+		return err
+	}
+	s.afterDelete()
+	return nil
+}
+
+func observeDeferredMarkerDelete(ls *LedgerState, afterDelete func()) {
+	ls.ldb = deferredMarkerDeleteObserver{
+		LedgerDB:    ls.ledgerDB(),
+		afterDelete: afterDelete,
+	}
+}
+
 // TestDeleteDeferredMarkerUnlessReadmitted_RestoresMarkerReadmittedDuringDelete
 // closes the marker delete's TOCTOU window. The
 // membership test in deletePersistedDeferredMarkers cannot be atomic with the
@@ -6008,31 +6060,24 @@ func TestPrunePoolSnapshotsWithRetentionFloor_KeepsReadoptableDeferredHeader(
 // per-key delete must re-test membership afterwards and restore the marker for
 // a key that came back, while still removing a genuinely stale one.
 //
-// The re-admission is injected via the afterDeferredMarkerDeleteHook seam so it
-// lands DURING the delete window -- after DeleteSyncState, before the membership
-// re-test -- rather than before the call (wolf, verify_header_test.go review).
-// The point is NOT in the in-memory set when the call begins: the caller
-// (deletePersistedDeferredMarkers) already tested membership, saw it absent, and
-// passed the key here to be deleted. An implementation that instead tested
-// membership before deleting and skipped the delete when present would never run
-// the delete-then-restore path this asserts, and would fail it (verified by
-// removing the restore block: the marker read comes back empty).
-// Not t.Parallel: swaps the package-level afterDeferredMarkerDeleteHook seam.
+// The database adapter re-admits the point after the delete commits, before
+// the ledger can check membership again. The point was absent when the
+// caller selected it for deletion.
 func TestDeleteDeferredMarkerUnlessReadmitted_RestoresMarkerReadmittedDuringDelete(
 	t *testing.T,
 ) {
+	t.Parallel()
+
 	tb := createTestBlock(t, [32]byte{74}, 0, tamperNone)
 	ls, _ := newEligibilityTestLedger(t, tb.epochNonce)
 
 	readmitted := ocommon.Point{Slot: 1_150, Hash: []byte{0x11}}
 	require.NoError(t, ls.persistDeferredHeaderValidation(readmitted))
 
-	// The re-defer lands DURING the delete window, via the seam. Cleared before
-	// the stale sub-case below and on test exit.
-	t.Cleanup(func() { afterDeferredMarkerDeleteHook = nil })
-	afterDeferredMarkerDeleteHook = func() {
-		ls.markDeferredHeaderValidation(readmitted)
-	}
+	store := ls.ledgerDB()
+	observeDeferredMarkerDelete(ls, func() {
+		ls.markDeferredHeaderValidationFrom(readmitted, ouroboros.ConnectionId{})
+	})
 
 	require.NoError(t, ls.deleteDeferredMarkerUnlessReadmitted(
 		headerValidationPointKey(readmitted),
@@ -6044,8 +6089,8 @@ func TestDeleteDeferredMarkerUnlessReadmitted_RestoresMarkerReadmittedDuringDele
 		"marker for a key re-admitted DURING the delete must be restored",
 	)
 
-	// A key that is NOT re-admitted (hook cleared) still has its marker removed.
-	afterDeferredMarkerDeleteHook = nil
+	// A key that stays absent has its marker removed.
+	ls.ldb = store
 	stale := ocommon.Point{Slot: 1_160, Hash: []byte{0x12}}
 	require.NoError(t, ls.persistDeferredHeaderValidation(stale))
 	require.NoError(t, ls.deleteDeferredMarkerUnlessReadmitted(
@@ -6068,10 +6113,11 @@ func TestDeleteDeferredMarkerUnlessReadmitted_RestoresMarkerReadmittedDuringDele
 // deletePersistedDeferredMarkers, out of PrunePoolSnapshotsWithRetentionFloor)
 // so the node fails the cleanup rather than continuing toward that lost pin. The
 // in-memory entry must survive so the running process still holds the pin.
-// Not t.Parallel: swaps the package-level afterDeferredMarkerDeleteHook seam.
 func TestDeleteDeferredMarkerUnlessReadmitted_RestoreFailurePropagates(
 	t *testing.T,
 ) {
+	t.Parallel()
+
 	tb := createTestBlock(t, [32]byte{75}, 0, tamperNone)
 	ls, _ := newEligibilityTestLedger(t, tb.epochNonce)
 
@@ -6081,13 +6127,11 @@ func TestDeleteDeferredMarkerUnlessReadmitted_RestoreFailurePropagates(
 
 	// During the delete window: re-admit the point (so the restore path runs)
 	// and close the blob store so the restore's SetDeferredHeaderMarker fails
-	// deterministically. The delete has already committed by the time the
-	// hook fires, so the delete succeeds and only the restore fails.
-	t.Cleanup(func() { afterDeferredMarkerDeleteHook = nil })
-	afterDeferredMarkerDeleteHook = func() {
-		ls.markDeferredHeaderValidation(readmitted)
+	// deterministically. The adapter closes the store after deletion commits.
+	observeDeferredMarkerDelete(ls, func() {
+		ls.markDeferredHeaderValidationFrom(readmitted, ouroboros.ConnectionId{})
 		require.NoError(t, ls.db.Blob().Close())
-	}
+	})
 
 	err := ls.deleteDeferredMarkerUnlessReadmitted(key)
 	require.Error(t, err, "a lost durable pin must not be swallowed")
@@ -6104,10 +6148,10 @@ func TestDeleteDeferredMarkerUnlessReadmitted_RestoreFailurePropagates(
 	// The same failure surfaces through the cleanup batch entry point.
 	ls2, _ := newEligibilityTestLedger(t, tb.epochNonce)
 	require.NoError(t, ls2.persistDeferredHeaderValidation(readmitted))
-	afterDeferredMarkerDeleteHook = func() {
-		ls2.markDeferredHeaderValidation(readmitted)
+	observeDeferredMarkerDelete(ls2, func() {
+		ls2.markDeferredHeaderValidationFrom(readmitted, ouroboros.ConnectionId{})
 		require.NoError(t, ls2.db.Blob().Close())
-	}
+	})
 	batchErr := ls2.deletePersistedDeferredMarkers([]string{key})
 	require.Error(
 		t,
@@ -6169,9 +6213,10 @@ func TestGenesisOverlayUnresolvablePParamsDefers(t *testing.T) {
 		"fixture must reach the unresolvable-parameters branch",
 	)
 
-	_, status, err := ls.genesisOverlayDelegationForBlock(
+	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
 		block,
 		genesisCfg.ShelleyGenesis(),
+		ls.epochCacheSnapshot(),
 	)
 	require.Error(t, err)
 	assert.Equal(t, genesisOverlayNone, status)
@@ -6488,6 +6533,97 @@ func TestAdvanceEpochCachePreservesWithinEraForecast(t *testing.T) {
 	got, err := ls.epochForSlot(forecast.StartSlot)
 	require.NoError(t, err)
 	require.Equal(t, forecast, got)
+}
+
+// epochForecastComputedHook runs once after the nonce inputs have been read
+// and before the forecast attempts to publish the new cache row.
+type epochForecastComputedHook struct {
+	slog.Handler
+	onComputed func()
+	computed   atomic.Bool
+}
+
+func (h *epochForecastComputedHook) Handle(
+	ctx context.Context,
+	r slog.Record,
+) error {
+	if strings.HasPrefix(r.Message, "computed epoch nonce for cache advance") &&
+		h.computed.CompareAndSwap(false, true) {
+		h.onComputed()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func TestAdvanceEpochCacheDiscardsNonceAfterSameEpochRollback(t *testing.T) {
+	t.Parallel()
+
+	const epochID, epochLength = 3, 432_000
+	parentHash := testHashBytes("ancestor-parent")
+	ancestorHash := testHashBytes("ancestor-block")
+	fixture := newChainsyncRollbackFixtureWithBlocks(
+		t, newTestDB(t),
+		chain.RawBlock{
+			Slot: 10, Hash: ancestorHash, BlockNumber: 1,
+			Type: 1, PrevHash: parentHash, Cbor: chainsyncFixtureBlockCbor,
+		},
+		chain.RawBlock{
+			Slot: 20, Hash: testHashBytes("current-block"), BlockNumber: 2,
+			Type: 1, PrevHash: ancestorHash, Cbor: chainsyncFixtureBlockCbor,
+		}, nil,
+	)
+	ls := fixture.ls
+	ls.config.CardanoNodeConfig.ShelleyGenesisHash = strings.Repeat("01", 32)
+	require.NoError(t, seedDB(t, ls.db).SetEpoch(
+		0, epochID, testHashBytes("source-epoch"),
+		nil, nil, nil, eras.ConwayEraDesc.Id, 1_000, epochLength, nil,
+	))
+	epoch, err := seedDB(t, ls.db).GetEpoch(epochID, nil)
+	require.NoError(t, err)
+	ls.currentEpoch = *epoch
+	ls.currentEra = eras.ConwayEraDesc
+	ls.epochCache = []models.Epoch{*epoch}
+	ls.publishSnapshotsLocked()
+
+	staleNonce, _, _, _, err := ls.computeEpochNonceForSlot(
+		t.Context(), epochLength, *epoch,
+	)
+	require.NoError(t, err)
+	require.Equal(t, fixture.currentNonce, staleNonce)
+
+	rollbackRan := false
+	ls.config.Logger = slog.New(&epochForecastComputedHook{
+		Handler: slog.NewTextHandler(
+			io.Discard,
+			&slog.HandlerOptions{Level: slog.LevelDebug},
+		),
+		onComputed: func() {
+			require.NoError(t, ls.rollbackChainAndStateDeferred(
+				t.Context(), fixture.ancestorTip.Point, nil,
+			))
+			require.Equal(t, fixture.ancestorTip, ls.Tip())
+			require.Equal(
+				t,
+				[]models.Epoch{*epoch},
+				ls.loadConsensusSnapshot().epochCache,
+			)
+			rollbackRan = true
+		},
+	})
+
+	_, err = ls.ensureEpochForSlot(t.Context(), epochLength)
+	require.True(t, rollbackRan, "rollback must land after computing the nonce")
+	_, staleErr := ls.epochForSlot(epochLength)
+	require.Error(
+		t,
+		staleErr,
+		"forecast must discard the abandoned chain's nonce",
+	)
+	require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+
+	fresh, err := ls.ensureEpochForSlot(t.Context(), epochLength)
+	require.NoError(t, err)
+	require.Equal(t, fixture.ancestorNonce, fresh.Nonce)
+	require.NotEqual(t, staleNonce, fresh.Nonce)
 }
 
 func TestEnsureEpochForSlotJumpsEmptyEpochsOnce(t *testing.T) {
@@ -7284,8 +7420,9 @@ func TestGenesisOverlayRejectsUnavailableProtocolParams(t *testing.T) {
 				ls.currentPParams = &babbage.BabbageProtocolParameters{}
 			}
 			ls.publishSnapshotsLocked()
-			handled, err := ls.verifyGenesisDelegateHeader(
-				&mockBabbageBlock{slot: 50}, false)
+			handled, err := ls.verifyGenesisDelegateHeaderWithEpochCache(
+				&mockBabbageBlock{slot: 50}, false, ls.epochCacheSnapshot(),
+			)
 			if available {
 				require.NoError(t, err)
 				require.False(t, handled,
@@ -7920,7 +8057,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 		t,
 		ls.chain.AddLocalBlock(context.Background(), lateAnchor.block),
 	)
-	ls.SetTipForTesting(ochainsync.Tip{
+	setTestLedgerTip(ls, ochainsync.Tip{
 		Point: ocommon.NewPoint(
 			lateAnchor.block.SlotNumber(),
 			lateAnchor.block.Hash().Bytes(),
@@ -8507,7 +8644,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 		false,
 		nil,
 	))
-	ls.SetTipForTesting(ochainsync.Tip{
+	setTestLedgerTip(ls, ochainsync.Tip{
 		Point: ocommon.NewPoint(
 			queuedAncestor.block.SlotNumber(),
 			queuedAncestor.block.Hash().Bytes(),
@@ -9630,7 +9767,7 @@ func TestGenesisOverlayForecastsNextEpochInEraUpdate(t *testing.T) {
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	require.Equal(t, big.NewRat(0, 1), decentralizationParamRat(pparams))
+	require.Equal(t, big.NewRat(0, 1), epochengine.DecentralizationParam(pparams))
 	_, status, err := ls.genesisOverlayDelegationForBlockWithEpochCache(
 		block,
 		genesisCfg.ShelleyGenesis(),
@@ -9705,7 +9842,7 @@ func TestGenesisOverlayKeepsFrozenParametersAfterEmptyEpoch(t *testing.T) {
 	}
 	pparams := ls.genesisOverlayProtocolParamsForBlock(block)
 	require.NotNil(t, pparams)
-	require.Equal(t, big.NewRat(1, 1), decentralizationParamRat(pparams))
+	require.Equal(t, big.NewRat(1, 1), epochengine.DecentralizationParam(pparams))
 }
 
 func TestValidatePeerChainSelectionHeaderCryptoUsesCandidateOpCertState(
@@ -10060,4 +10197,53 @@ func (ls *LedgerState) consumeDeferredHeaderValidation(
 ) bool {
 	_, ok := ls.takeDeferredHeaderValidation(point)
 	return ok
+}
+
+func checkStatelessHeader(ctx context.Context, ls *LedgerState, header gledger.BlockHeader) error {
+	_, _, err := ls.verifyBlockHeaderStatelessCryptoWithCache(ctx, headerOnlyBlock{header: header}, false)
+	return err
+}
+
+// GenesisDelegateKeyHashesForSlots answers each slot as the per-slot lookup
+// does, whether or not a delegation takes effect within the slots' range.
+func TestGenesisDelegateKeyHashesForSlotsMatchesPerSlot(t *testing.T) {
+	t.Parallel()
+
+	tb := createTestBlock(t, [32]byte{56}, 0, tamperNone)
+	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+	initialDelegate := bytes.Repeat([]byte{0xaa}, lcommon.Blake2b224Size)
+	ls.config.CardanoNodeConfig = newGenesisDelegateShelleyGenesisCfg(
+		t,
+		hex.EncodeToString(initialDelegate),
+		strings.Repeat("bb", lcommon.Blake2b256Size),
+	)
+	const certSlot = uint64(100)
+	fxGenesisDelegation(t, db, models.GenesisDelegation{
+		GenesisHash:         bytes.Repeat([]byte{0x11}, lcommon.Blake2b224Size),
+		GenesisDelegateHash: bytes.Repeat([]byte{0xcc}, lcommon.Blake2b224Size),
+		VrfKeyHash:          bytes.Repeat([]byte{0xdd}, lcommon.Blake2b256Size),
+		AddedSlot:           certSlot,
+	})
+	window, err := eras.StabilityWindowForEra(
+		ls.config.CardanoNodeConfig,
+		eras.ShelleyEraDesc.Id,
+	)
+	require.NoError(t, err)
+	effective := certSlot + window
+
+	for name, slots := range map[string][]uint64{
+		"before the delegation takes effect": {0, effective - 1},
+		"across the slot it takes effect":    {effective - 1, effective},
+		"after it took effect":               {effective, effective + 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ls.GenesisDelegateKeyHashesForSlots(slots)
+			require.NoError(t, err)
+			for _, slot := range slots {
+				want, err := ls.GenesisDelegateKeyHashes(slot)
+				require.NoError(t, err)
+				require.Equal(t, want, got[slot], "slot %d", slot)
+			}
+		})
+	}
 }

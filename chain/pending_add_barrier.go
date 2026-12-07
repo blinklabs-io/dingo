@@ -362,7 +362,7 @@ func (c *Chain) finishCallerTxnAdd(txn *database.Txn) {
 			)
 			break
 		}
-		finishWithdrawal := c.beginWithdrawalLocked()
+		finishWithdrawal := c.beginBlockWithdrawalLocked()
 		c.currentTip = add.tip
 		c.tipBlockIndex = add.tipIndex
 		c.rollbackAnchorBlockIndex = add.rollbackAnchor

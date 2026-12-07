@@ -85,6 +85,12 @@ type LedgerView struct {
 	// change ledger state beyond the UTxO set. validationState layers them
 	// over this view; the view's own reads never consult it.
 	pendingState *utxoref.StateOverlay
+	// poolShareMu guards poolShare.
+	poolShareMu sync.Mutex
+	// poolShare keeps the committed pool histories the view's pool reads
+	// take, for the later reads of its validation, when sharePoolHistory
+	// set it. See poolHistoryShare.
+	poolShare *poolHistoryShare
 	// utxoMemoMu guards utxoMemo. Production views are built per transaction
 	// or query and used from one goroutine; the lock keeps a future shared
 	// view safe at negligible cost next to the database read it saves.
@@ -109,10 +115,6 @@ type LedgerView struct {
 	// outlives a MIR write would answer from stale totals. Never shared
 	// across views.
 	mirPending *mirPendingState
-	// onMIRCertsLoad, when non-nil, is called each time the view reads the
-	// stored MIR certificates. It is a
-	// test hook that makes the one-read-per-view contract observable.
-	onMIRCertsLoad func()
 	// prefetchedUtxos holds the live UTxOs a block's transactions reference,
 	// resolved with one batch query before the first transaction is
 	// validated (see prefetchBlockUtxos). It is owned by block application,
@@ -464,7 +466,7 @@ func (lv *LedgerView) mirRewardsAdditive() (bool, error) {
 		return lcommon.MirTransferAllowed(versioned.ProtocolMajorVersion()), nil
 	}
 	if lv.ls != nil {
-		if epoch, err := lv.ls.epochForSlot(lv.epochStartSlot); err == nil {
+		if epoch, err := lv.epochForSlot(lv.epochStartSlot); err == nil {
 			return epoch.EraId >= alonzo.EraIdAlonzo, nil
 		}
 	}
@@ -484,10 +486,7 @@ func isNilPointer(v any) bool {
 // transfers. Rewards without an amount carry no credential credit and are
 // skipped.
 func (lv *LedgerView) loadMIRPending() (*mirPendingState, error) {
-	if lv.onMIRCertsLoad != nil {
-		lv.onMIRCertsLoad()
-	}
-	effects, err := lv.ls.ledgerDB().GetMIRCertsInSlotRange(
+	effects, err := lv.ledgerDB().GetMIRCertsInSlotRange(
 		lv.EvaluationContext(), lv.epochStartSlot, math.MaxInt64, lv.txn,
 	)
 	if err != nil {
@@ -624,12 +623,28 @@ var _ eras.ByronProtocolParametersProvider = (*LedgerView)(nil)
 // which is exactly why it has to be a compile error here.
 var _ lcommon.StakeCredentialDepositState = (*LedgerView)(nil)
 
-var _ lcommon.DijkstraBlsProofDomainState = (*LedgerView)(nil)
+var (
+	_ lcommon.DijkstraBlsProofDomainState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraBlsKeyEncodingState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraHeaderHashEncodingState = (*LedgerView)(nil)
+)
 
 // DijkstraBlsProofDomain returns the immutable pool-proof policy shared by
 // block application, mempool validation, and transaction evaluation.
 func (lv *LedgerView) DijkstraBlsProofDomain() lcommon.DijkstraBlsProofDomain {
 	return lv.ls.config.DijkstraBlsProofDomain
+}
+
+// DijkstraBlsKeyEncoding returns the immutable pool-key encoding shared by
+// block application, mempool validation, and transaction evaluation.
+func (lv *LedgerView) DijkstraBlsKeyEncoding() lcommon.DijkstraBlsKeyEncoding {
+	return lv.ls.config.DijkstraBlsKeyEncoding
+}
+
+// DijkstraHeaderHashEncoding returns the immutable header identity used by
+// header validation and predecessor-link checks.
+func (lv *LedgerView) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	return lv.ls.config.DijkstraHeaderHashEncoding
 }
 
 func (lv *LedgerView) NetworkId() uint {
@@ -745,7 +760,7 @@ func (lv *LedgerView) UtxoById(
 func (lv *LedgerView) PoolRegistration(
 	pkh lcommon.PoolKeyHash,
 ) ([]lcommon.PoolRegistrationCertificate, error) {
-	registrations, err := lv.ls.ledgerDB().GetPoolRegistrations(pkh, lv.txn)
+	registrations, err := lv.ledgerDB().GetPoolRegistrations(pkh, lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get pool registrations: %w", err)
 	}
@@ -756,7 +771,7 @@ func (lv *LedgerView) StakeRegistration(
 	stakingKey []byte,
 ) ([]lcommon.StakeRegistrationCertificate, error) {
 	// stakingKey = lcommon.NewBlake2b224(stakingKey)
-	registrations, err := lv.ls.ledgerDB().GetStakeRegistrationsByCredential(
+	registrations, err := lv.ledgerDB().GetStakeRegistrationsByCredential(
 		0, stakingKey, lv.txn,
 	)
 	if err != nil {
@@ -774,7 +789,7 @@ func (lv *LedgerView) StakeRegistrationByCredential(
 	if err != nil {
 		return nil, err
 	}
-	registrations, err := lv.ls.ledgerDB().GetStakeRegistrationsByCredential(
+	registrations, err := lv.ledgerDB().GetStakeRegistrationsByCredential(
 		credentialTag,
 		cred.Credential[:],
 		lv.txn,
@@ -803,7 +818,7 @@ func (lv *LedgerView) IsStakeCredentialRegistered(
 	if err != nil {
 		return false
 	}
-	account, err := lv.ls.ledgerDB().GetAccountByCredential(
+	account, err := lv.ledgerDB().GetAccountByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		cred.Credential[:],
@@ -841,7 +856,7 @@ func (lv *LedgerView) StakeCredentialDeposit(
 	if err != nil {
 		return nil, err
 	}
-	account, err := lv.ls.ledgerDB().GetAccountByCredential(
+	account, err := lv.ledgerDB().GetAccountByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		cred.Credential[:],
@@ -857,7 +872,7 @@ func (lv *LedgerView) StakeCredentialDeposit(
 	if account == nil || !account.Active {
 		return nil, nil
 	}
-	history, err := lv.ls.ledgerDB().GetAccountRegistrationHistoryByCredential(
+	history, err := lv.ledgerDB().GetAccountRegistrationHistoryByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		cred.Credential[:],
@@ -869,7 +884,7 @@ func (lv *LedgerView) StakeCredentialDeposit(
 	if err != nil {
 		return nil, lv.storageFault("get stake registration history: %w", err)
 	}
-	importRegistration, err := lv.ls.ledgerDB().
+	importRegistration, err := lv.ledgerDB().
 		GetAccountImportRegistrationByCredential(
 			lv.EvaluationContext(),
 			credentialTag,
@@ -898,6 +913,37 @@ func (lv *LedgerView) StakeCredentialDeposit(
 	return history[0].Deposit, nil
 }
 
+// sharePoolHistory makes the view's pool reads share the committed pool
+// histories they take, for a view that serves one transaction's validation
+// and is then dropped: no block commits while it is in use, and a batch the
+// set applies meanwhile makes the reads after it read the set again. See
+// poolHistoryShare. A view kept across commits must not share them.
+func (lv *LedgerView) sharePoolHistory() *LedgerView {
+	lv.poolShareMu.Lock()
+	defer lv.poolShareMu.Unlock()
+	lv.poolShare = newPoolHistoryShare(lv.txn)
+	return lv
+}
+
+// ledgerDB returns the ledger's LedgerDB for the view's reads. When the view
+// shares pool histories, its pool reads in the view's transaction take them
+// from its share.
+func (lv *LedgerView) ledgerDB() ledgerdb.LedgerDB {
+	db := lv.ls.ledgerDB()
+	lv.poolShareMu.Lock()
+	share := lv.poolShare
+	lv.poolShareMu.Unlock()
+	if share == nil {
+		return db
+	}
+	s, ok := db.(stagingLedgerDB)
+	if !ok {
+		return db
+	}
+	s.poolShare = share
+	return s
+}
+
 // PoolCurrentState returns the epoch-effective pool registration certificate
 // and the epoch of any pending retirement for the given pool key hash. It reads
 // the pool's stored current state, never its certificate history. The pending
@@ -907,7 +953,7 @@ func (lv *LedgerView) StakeCredentialDeposit(
 func (lv *LedgerView) PoolCurrentState(
 	pkh lcommon.PoolKeyHash,
 ) (*lcommon.PoolRegistrationCertificate, *uint64, error) {
-	status, err := lv.ls.ledgerDB().GetPoolStatus(pkh, lv.txn)
+	status, err := lv.ledgerDB().GetPoolStatus(pkh, lv.txn)
 	if err != nil {
 		return nil, nil, lv.storageFault("get pool status: %w", err)
 	}
@@ -915,7 +961,7 @@ func (lv *LedgerView) PoolCurrentState(
 		return nil, nil, nil
 	}
 	var currentReg *lcommon.PoolRegistrationCertificate
-	regs, err := lv.ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+	regs, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
 		[]lcommon.PoolKeyHash{pkh},
 		lv.epochStartSlot,
 		lv.committeeEpoch,
@@ -936,16 +982,136 @@ func (lv *LedgerView) PoolCurrentState(
 				"decode stored pool registration: %w", err,
 			)
 		}
+		if err := lv.restoreRegistrationFields(currentReg, &regs[0]); err != nil {
+			return nil, nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
 	}
 	return currentReg, status.RetirementEpoch, nil
 }
 
+// PoolPendingParameters returns the parameters a pool registered in the
+// view's current epoch that replace the epoch-effective ones at the next
+// boundary, or nil when the pool has none. It is the node's view of the
+// reference's future stake pool parameters: a pool first registered in this
+// epoch is already in force and has nothing pending, and a registration added
+// after the epoch-effective one is pending. Registrations are told apart by
+// their added slot because the in-memory pool set carries no row identity.
+func (lv *LedgerView) PoolPendingParameters(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	pool, err := lv.ledgerDB().GetPool(
+		lv.EvaluationContext(), pkh, false, lv.txn,
+	)
+	if err != nil {
+		if errors.Is(err, models.ErrPoolNotFound) {
+			return nil, nil
+		}
+		return nil, lv.storageFault("get pool: %w", err)
+	}
+	if pool == nil {
+		return nil, nil
+	}
+	latest, _, _, ok := latestPoolRegistration(pool)
+	if !ok || latest.AddedSlot < lv.epochStartSlot {
+		return nil, nil
+	}
+	effective, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash{pkh},
+		lv.epochStartSlot,
+		lv.committeeEpoch,
+		math.MaxInt64,
+		lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"get epoch-effective pool registration: %w", err,
+		)
+	}
+	if len(effective) == 0 || latest.AddedSlot < effective[0].AddedSlot {
+		return nil, nil
+	}
+	cert, err := poolRegistrationCertificate(
+		&models.Pool{PoolKeyHash: pkh.Bytes()}, latest,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"decode stored pending pool registration: %w", err,
+		)
+	}
+	if err := lv.restoreRegistrationFields(cert, latest); err != nil {
+		return nil, lv.storageFault(
+			"restore stored pending pool registration: %w", err,
+		)
+	}
+	if latest.AddedSlot == effective[0].AddedSlot {
+		// Registrations in one slot cannot be ordered by slot, and the epoch
+		// query's row carries no certificate order. The latest row is pending
+		// only when it is not the row in force.
+		inForce, err := poolRegistrationCertificate(
+			&models.Pool{PoolKeyHash: pkh.Bytes()}, &effective[0],
+		)
+		if err != nil {
+			return nil, lv.storageFault(
+				"decode stored pool registration: %w", err,
+			)
+		}
+		if err := lv.restoreRegistrationFields(inForce, &effective[0]); err != nil {
+			return nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
+		pendingCbor, pendingErr := cbor.Encode(cert)
+		inForceCbor, inForceErr := cbor.Encode(inForce)
+		if pendingErr != nil || inForceErr != nil {
+			return nil, lv.storageFault(
+				"encode pool registration: %w",
+				errors.Join(pendingErr, inForceErr),
+			)
+		}
+		if bytes.Equal(pendingCbor, inForceCbor) {
+			return nil, nil
+		}
+	}
+	return cert, nil
+}
+
+// restoreRegistrationFields sets what poolRegistrationCertificate leaves out
+// of a stored registration: the reward account's credential type, with this
+// network's id because the row keeps none, and the Leios key.
+func (lv *LedgerView) restoreRegistrationFields(
+	cert *lcommon.PoolRegistrationCertificate,
+	reg *models.PoolRegistration,
+) error {
+	var networkID uint
+	if lv.ls.config.CardanoNodeConfig != nil {
+		networkID = lv.NetworkId()
+	}
+	if err := cert.SetRewardAccountCredential(
+		lcommon.Credential{
+			CredType:   uint(reg.RewardAccountCredentialTag),
+			Credential: lcommon.CredentialHash(cert.RewardAccount),
+		},
+		networkID,
+	); err != nil {
+		return err
+	}
+	if len(reg.LeiosKeyPublic) > 0 {
+		cert.LeiosKey = &lcommon.LeiosKey{
+			PublicKey:       slices.Clone(reg.LeiosKeyPublic),
+			PossessionProof: slices.Clone(reg.LeiosKeyPossessionProof),
+		}
+	}
+	return nil
+}
+
 // latestPoolRegistration selects the pool's most recent registration row,
-// returning its slot, certificate ID, and stable registration index alongside
-// it.
+// returning its slot and certificate ID alongside it.
 func latestPoolRegistration(
 	pool *models.Pool,
-) (reg *models.PoolRegistration, slot uint64, certID uint, registrationIndex uint, ok bool) {
+) (reg *models.PoolRegistration, slot uint64, certID uint, ok bool) {
+	var registrationIndex uint
 	var latestIdx int
 	for i, candidate := range pool.Registration {
 		// Use CertificateID for deterministic disambiguation when slots are equal
@@ -960,9 +1126,9 @@ func latestPoolRegistration(
 		}
 	}
 	if len(pool.Registration) == 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, false
 	}
-	return &pool.Registration[latestIdx], slot, certID, registrationIndex, true
+	return &pool.Registration[latestIdx], slot, certID, true
 }
 
 // PoolLatestEvents returns a pool's latest registration and the target epoch
@@ -971,7 +1137,7 @@ func latestPoolRegistration(
 // CertificateID), not the largest epoch: a later retirement replaces the
 // prior schedule even when it moves the target earlier.
 func PoolLatestEvents(pool *models.Pool) (*models.PoolRegistration, *uint64) {
-	latest, regSlot, regCertID, _, hasReg := latestPoolRegistration(pool)
+	latest, regSlot, regCertID, hasReg := latestPoolRegistration(pool)
 	var pending *uint64
 	var retIdx int
 	var retSlot uint64
@@ -1035,27 +1201,9 @@ func poolRegistrationCertificate(
 		)
 	}
 	for _, relay := range reg.Relays {
-		r := lcommon.PoolRelay{}
-		if relay.Type != nil {
-			r.Type = *relay.Type
-		}
-		if relay.Port != 0 {
-			port := uint32(relay.Port) // #nosec G115
-			r.Port = &port
-		}
-		if relay.Hostname != "" {
-			if relay.Type == nil {
-				r.Type = lcommon.PoolRelayTypeSingleHostName
-				if relay.Port == 0 {
-					r.Type = lcommon.PoolRelayTypeMultiHostName
-				}
-			}
-			hostname := relay.Hostname
-			r.Hostname = &hostname
-		} else if relay.Ipv4 != nil || relay.Ipv6 != nil {
-			r.Type = lcommon.PoolRelayTypeSingleHostAddress
-			r.Ipv4 = relay.Ipv4
-			r.Ipv6 = relay.Ipv6
+		r, err := relay.LedgerRelay()
+		if err != nil {
+			return nil, err
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
@@ -1066,6 +1214,28 @@ func poolRegistrationCertificate(
 		}
 	}
 	return &cert, nil
+}
+
+// consensusSnapshot is the consensus view this view's transaction validates
+// against: the one registered for a rollback-only validation transaction, so
+// a fork candidate that crosses an epoch boundary is never checked against
+// the incumbent chain's epoch cache, and the live one otherwise.
+func (lv *LedgerView) consensusSnapshot() *consensusSnapshot {
+	if snapshot := lv.ls.validationConsensus(lv.txn); snapshot != nil {
+		return snapshot
+	}
+	return lv.ls.loadConsensusSnapshot()
+}
+
+// epochForSlot resolves slot against the epoch cache of consensusSnapshot.
+func (lv *LedgerView) epochForSlot(slot uint64) (models.Epoch, error) {
+	snapshot := lv.consensusSnapshot()
+	if snapshot == nil {
+		return models.Epoch{}, errors.New(
+			"epoch cache snapshot not yet published",
+		)
+	}
+	return epochForSlotInCache(snapshot.epochCache, slot)
 }
 
 // EpochForSlot returns the epoch containing the given slot, satisfying
@@ -1079,7 +1249,7 @@ func poolRegistrationCertificate(
 // the retirement-epoch bound on pool retirement certificates is
 // skipped for the same reason.
 func (lv *LedgerView) EpochForSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	epoch, err := lv.epochForSlot(slot)
 	if err != nil {
 		return 0, err
 	}
@@ -1176,7 +1346,7 @@ var _ lcommon.StabilityWindowState = (*LedgerView)(nil)
 // NextEpochFirstSlot returns the first slot of the epoch after the one that
 // contains slot, from the epoch cache, which holds Byron epochs too.
 func (lv *LedgerView) NextEpochFirstSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	epoch, err := lv.epochForSlot(slot)
 	if err != nil {
 		return 0, fmt.Errorf("epoch for slot %d: %w", slot, err)
 	}
@@ -1248,7 +1418,7 @@ func (lv *LedgerView) IsPoolRegistered(pkh lcommon.PoolKeyHash) bool {
 func (lv *LedgerView) IsVrfKeyInUse(
 	vrfKeyHash lcommon.Blake2b256,
 ) (bool, lcommon.PoolKeyHash, error) {
-	pool, err := lv.ls.ledgerDB().GetPoolByVrfKeyHash(
+	pool, err := lv.ledgerDB().GetPoolByVrfKeyHash(
 		lv.EvaluationContext(),
 		vrfKeyHash.Bytes(),
 		lv.epochStartSlot,
@@ -1277,7 +1447,7 @@ func (lv *LedgerView) IsVrfKeyInUse(
 func (lv *LedgerView) IsFutureVrfKeyInUse(
 	vrfKeyHash lcommon.Blake2b256,
 ) (bool, lcommon.PoolKeyHash, error) {
-	pool, err := lv.ls.ledgerDB().GetFuturePoolByVrfKeyHash(
+	pool, err := lv.ledgerDB().GetFuturePoolByVrfKeyHash(
 		lv.EvaluationContext(),
 		vrfKeyHash.Bytes(),
 		lv.epochStartSlot,
@@ -1306,7 +1476,7 @@ func (lv *LedgerView) IsFutureVrfKeyInUse(
 func (lv *LedgerView) IsBlsKeyInUse(
 	publicKey []byte,
 ) (bool, lcommon.PoolKeyHash, error) {
-	pool, err := lv.ls.ledgerDB().GetPoolByLeiosKey(
+	pool, err := lv.ledgerDB().GetPoolByLeiosKey(
 		lv.EvaluationContext(),
 		publicKey,
 		lv.epochStartSlot,
@@ -1318,7 +1488,7 @@ func (lv *LedgerView) IsBlsKeyInUse(
 		)
 	}
 	if pool == nil {
-		pool, err = lv.ls.ledgerDB().GetFuturePoolByLeiosKey(
+		pool, err = lv.ledgerDB().GetFuturePoolByLeiosKey(
 			lv.EvaluationContext(),
 			publicKey,
 			lv.epochStartSlot,
@@ -1433,7 +1603,7 @@ func (lv *LedgerView) IsRewardAccountRegistered(
 	if err != nil {
 		return false
 	}
-	account, err := lv.ls.ledgerDB().GetAccountByCredential(
+	account, err := lv.ledgerDB().GetAccountByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		cred.Credential[:],
@@ -1470,7 +1640,7 @@ func (lv *LedgerView) RewardAccountBalance(
 	if err != nil {
 		return nil, err
 	}
-	account, err := lv.ls.ledgerDB().GetAccountByCredential(
+	account, err := lv.ledgerDB().GetAccountByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		cred.Credential[:],
@@ -1737,7 +1907,7 @@ func (lv *LedgerView) CommitteeStateAvailable() (bool, error) {
 	// GetCommitteeAuthorizedCount is not a substitute for either: it counts
 	// only members with a hot key, so a seated committee that has authorized
 	// no hot keys would report zero.
-	members, err := lv.ls.ledgerDB().GetCommitteeMembersIncludeDeleted(
+	members, err := lv.ledgerDB().GetCommitteeMembersIncludeDeleted(
 		lv.EvaluationContext(),
 		lv.txn,
 	)
@@ -1807,7 +1977,7 @@ func (lv *LedgerView) legacyCommitteeCredentialMember(
 	if err != nil {
 		return nil, fmt.Errorf("invalid committee cold credential: %w", err)
 	}
-	dbMembers, err := lv.ls.ledgerDB().
+	dbMembers, err := lv.ledgerDB().
 		GetCommitteeMembers(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get committee members: %w", err)
@@ -1856,7 +2026,7 @@ func (lv *LedgerView) CommitteeCredentialMember(
 	if err != nil {
 		return nil, fmt.Errorf("invalid committee cold credential: %w", err)
 	}
-	dbMembers, err := lv.ls.ledgerDB().
+	dbMembers, err := lv.ledgerDB().
 		GetCommitteeMembers(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get committee members: %w", err)
@@ -1912,7 +2082,7 @@ func (lv *LedgerView) populateCommitteeMemberStatus(
 	if err != nil {
 		return fmt.Errorf("invalid committee cold credential: %w", err)
 	}
-	resigned, err := lv.ls.ledgerDB().IsCommitteeMemberResigned(
+	resigned, err := lv.ledgerDB().IsCommitteeMemberResigned(
 		lv.EvaluationContext(),
 		coldTag,
 		coldCredential.Credential[:],
@@ -1926,7 +2096,7 @@ func (lv *LedgerView) populateCommitteeMemberStatus(
 	if resigned {
 		return nil
 	}
-	authorization, err := lv.ls.ledgerDB().GetCommitteeMember(
+	authorization, err := lv.ledgerDB().GetCommitteeMember(
 		lv.EvaluationContext(),
 		coldTag,
 		coldCredential.Credential[:],
@@ -1954,7 +2124,7 @@ func (lv *LedgerView) proposedCommitteeMember(
 	_, pparams := lv.committeeSnapshot()
 	// GOVCERT's isPotentialFutureMember reads the whole proposals set, which
 	// keeps an expired UpdateCommittee until the boundary that drops it.
-	proposals, err := lv.ls.ledgerDB().GetGovernanceProposalSet(
+	proposals, err := lv.ledgerDB().GetGovernanceProposalSet(
 		lv.EvaluationContext(),
 		lv.txn,
 	)
@@ -1965,7 +2135,7 @@ func (lv *LedgerView) proposedCommitteeMember(
 	// the root must be the latest enacted member of the pair. Querying only
 	// UpdateCommittee returns a stale root once a NoConfidence is enacted,
 	// which drops every pending member chained off it.
-	root, err := lv.ls.ledgerDB().GetLastEnactedGovernanceProposal(
+	root, err := lv.ledgerDB().GetLastEnactedGovernanceProposal(
 		lv.EvaluationContext(),
 		governancePurposeActionTypes(
 			uint8(lcommon.GovActionTypeUpdateCommittee),
@@ -2005,7 +2175,7 @@ func (lv *LedgerView) committeeSnapshot() (
 	if lv.committeeStatePinned {
 		return lv.committeeEpoch, lv.committeePParams
 	}
-	state := lv.ls.loadConsensusSnapshot()
+	state := lv.consensusSnapshot()
 	return state.currentEpoch.EpochId, state.currentPParams
 }
 
@@ -2143,7 +2313,7 @@ func (lv *LedgerView) committeeHotAuthorizations(
 	}
 	var ret []committeeHotAuthorization
 	seen := make(map[coldKey]struct{})
-	seatedAuthorizations, err := lv.ls.ledgerDB().GetActiveCommitteeMembers(
+	seatedAuthorizations, err := lv.ledgerDB().GetActiveCommitteeMembers(
 		lv.EvaluationContext(),
 		lv.txn,
 	)
@@ -2185,7 +2355,7 @@ func (lv *LedgerView) committeeHotAuthorizations(
 			return ret, nil
 		}
 	}
-	seated, err := lv.ls.ledgerDB().
+	seated, err := lv.ledgerDB().
 		GetCommitteeMembers(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get committee members: %w", err)
@@ -2206,7 +2376,7 @@ func (lv *LedgerView) committeeHotAuthorizations(
 			hash: storedCold.Credential,
 		}] = struct{}{}
 	}
-	authorizations, err := lv.ls.ledgerDB().GetCommitteeHotAuthorizationsSince(
+	authorizations, err := lv.ledgerDB().GetCommitteeHotAuthorizationsSince(
 		lv.EvaluationContext(),
 		lv.epochStartSlot,
 		lv.txn,
@@ -2238,7 +2408,7 @@ func (lv *LedgerView) committeeHotAuthorizations(
 		if _, ok := seen[key]; ok {
 			continue
 		}
-		resigned, err := lv.ls.ledgerDB().IsCommitteeMemberResigned(
+		resigned, err := lv.ledgerDB().IsCommitteeMemberResigned(
 			lv.EvaluationContext(),
 			authorization.ColdCredentialTag,
 			authorization.ColdCredential,
@@ -2282,7 +2452,7 @@ func (lv *LedgerView) CommitteeCredentialIsElected(
 	if err != nil {
 		return false, fmt.Errorf("invalid committee cold credential: %w", err)
 	}
-	members, err := lv.ls.ledgerDB().
+	members, err := lv.ledgerDB().
 		GetCommitteeMembers(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return false, lv.storageFault("get elected committee members: %w", err)
@@ -2311,7 +2481,7 @@ func (lv *LedgerView) CommitteeCredentialIsElected(
 // CommitteeCredentialMember per seat, which would reload the whole set for
 // every member. Resignations are fetched for the whole set in one query.
 func (lv *LedgerView) CommitteeMembers() ([]lcommon.CommitteeMember, error) {
-	dbMembers, err := lv.ls.ledgerDB().
+	dbMembers, err := lv.ledgerDB().
 		GetCommitteeMembers(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get committee members: %w", err)
@@ -2369,7 +2539,7 @@ func (lv *LedgerView) CommitteeMembers() ([]lcommon.CommitteeMember, error) {
 			TermStartSlot: found.TermStartSlot,
 		})
 	}
-	resigned, err := lv.ls.ledgerDB().GetResignedCommitteeMembers(
+	resigned, err := lv.ledgerDB().GetResignedCommitteeMembers(
 		lv.EvaluationContext(),
 		credentials,
 		lv.txn,
@@ -2420,7 +2590,7 @@ func (lv *LedgerView) CommitteeMembers() ([]lcommon.CommitteeMember, error) {
 			members = append(members, *member)
 			continue
 		}
-		authorization, err := lv.ls.ledgerDB().GetCommitteeMember(
+		authorization, err := lv.ledgerDB().GetCommitteeMember(
 			lv.EvaluationContext(),
 			found.ColdCredentialTag,
 			found.ColdCredHash,
@@ -2521,7 +2691,7 @@ func (lv *LedgerView) drepRegistrationDeposit(
 // that rule can read, and a future era gains it by implementing the accessor
 // rather than by being added to a list here.
 func (lv *LedgerView) currentDRepDeposit() (uint64, bool) {
-	snapshot := lv.ls.loadConsensusSnapshot()
+	snapshot := lv.consensusSnapshot()
 	if snapshot == nil || snapshot.currentPParams == nil ||
 		snapshot.currentEra.CertDepositFunc == nil {
 		return 0, false
@@ -2556,7 +2726,7 @@ func (lv *LedgerView) DRepRegistration(
 	if err != nil {
 		return nil, err
 	}
-	drep, err := lv.ls.ledgerDB().GetDrepByCredential(
+	drep, err := lv.ledgerDB().GetDrepByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		credential.Credential[:],
@@ -2569,7 +2739,7 @@ func (lv *LedgerView) DRepRegistration(
 		}
 		return nil, lv.storageFault("get drep: %w", err)
 	}
-	deposit, err := lv.ls.ledgerDB().GetDrepLastRegistrationDeposit(
+	deposit, err := lv.ledgerDB().GetDrepLastRegistrationDeposit(
 		lv.EvaluationContext(),
 		drep.CredentialTag,
 		credential.Credential[:],
@@ -2607,7 +2777,7 @@ func (lv *LedgerView) DRepRegistration(
 
 // DRepRegistrations returns all active DRep registrations.
 func (lv *LedgerView) DRepRegistrations() ([]lcommon.DRepRegistration, error) {
-	dreps, err := lv.ls.ledgerDB().
+	dreps, err := lv.ledgerDB().
 		GetActiveDreps(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get active dreps: %w", err)
@@ -2625,7 +2795,7 @@ func (lv *LedgerView) DRepRegistrations() ([]lcommon.DRepRegistration, error) {
 	// either tree calls the plural form outside gouroboros's own test
 	// mocks. The batching bounds the cost of a caller that does appear
 	// rather than one that exists today.
-	deposits, err := lv.ls.ledgerDB().GetDrepLastRegistrationDeposits(
+	deposits, err := lv.ledgerDB().GetDrepLastRegistrationDeposits(
 		lv.EvaluationContext(),
 		lv.txn,
 	)
@@ -2693,7 +2863,7 @@ func (lv *LedgerView) DRepDelegation(
 	if err != nil {
 		return nil, err
 	}
-	account, err := lv.ls.ledgerDB().GetAccountByCredential(
+	account, err := lv.ledgerDB().GetAccountByCredential(
 		lv.EvaluationContext(),
 		credentialTag,
 		cred.Credential[:],
@@ -2772,7 +2942,7 @@ func (lv *LedgerView) DRepDelegation(
 // empty-but-valid constitution, which gouroboros' guardrails rule would
 // read as "no guardrails script required".
 func (lv *LedgerView) Constitution() (*lcommon.Constitution, error) {
-	constitution, err := lv.ls.ledgerDB().GetConstitution(lv.txn)
+	constitution, err := lv.ledgerDB().GetConstitution(lv.txn)
 	if err != nil {
 		return nil, lv.storageFault("get constitution: %w", err)
 	}
@@ -2798,7 +2968,7 @@ func (lv *LedgerView) TreasuryValue() (uint64, error) {
 		state *models.NetworkState
 		err   error
 	)
-	state, err = lv.ls.ledgerDB().GetNetworkState(lv.txn)
+	state, err = lv.ledgerDB().GetNetworkState(lv.txn)
 	if err != nil {
 		return 0, lv.storageFault("get treasury network state: %w", err)
 	}
@@ -2818,10 +2988,10 @@ func (lv *LedgerView) GovActionById(
 ) (*lcommon.GovActionState, error) {
 	txn := lv.txn
 	if txn == nil {
-		txn = lv.ls.ledgerDB().BeginLedgerOnly(lv.EvaluationContext(), false)
+		txn = lv.ledgerDB().BeginLedgerOnly(lv.EvaluationContext(), false)
 		defer txn.Release()
 	}
-	proposal, err := lv.ls.ledgerDB().GetGovernanceProposal(
+	proposal, err := lv.ledgerDB().GetGovernanceProposal(
 		lv.EvaluationContext(),
 		id.TransactionId[:],
 		id.GovActionIdx,
@@ -2887,7 +3057,7 @@ func (lv *LedgerView) governanceProposalIsPurposeRoot(
 	if len(actionTypes) == 0 {
 		return false, nil
 	}
-	root, err := lv.ls.ledgerDB().GetLastEnactedGovernanceProposal(
+	root, err := lv.ledgerDB().GetLastEnactedGovernanceProposal(
 		lv.EvaluationContext(),
 		actionTypes,
 		txn,
@@ -2930,7 +3100,7 @@ func governancePurposeActionTypes(actionType uint8) []uint8 {
 func (lv *LedgerView) GovPurposeRoots() (*lcommon.GovPurposeRoots, error) {
 	txn := lv.txn
 	if txn == nil {
-		txn = lv.ls.ledgerDB().BeginLedgerOnly(lv.EvaluationContext(), false)
+		txn = lv.ledgerDB().BeginLedgerOnly(lv.EvaluationContext(), false)
 		defer txn.Release()
 	}
 	parameterChange, err := lv.governancePurposeRoot(
@@ -2981,7 +3151,7 @@ func (lv *LedgerView) governancePurposeRoot(
 	actionTypes []uint8,
 	txn ledgerdb.Txn,
 ) (*lcommon.GovActionId, error) {
-	proposal, err := lv.ls.ledgerDB().GetLastEnactedGovernanceProposal(
+	proposal, err := lv.ledgerDB().GetLastEnactedGovernanceProposal(
 		lv.EvaluationContext(),
 		actionTypes,
 		txn,
@@ -3024,7 +3194,7 @@ func (lv *LedgerView) governanceProposalExpirySlot(
 			),
 		)
 	}
-	epoch, err := lv.ls.ledgerDB().GetEpoch(proposal.ProposedEpoch, txn)
+	epoch, err := lv.ledgerDB().GetEpoch(proposal.ProposedEpoch, txn)
 	if err != nil {
 		return 0, lv.storageFault(
 			"get governance proposal epoch: %w",
@@ -3070,7 +3240,7 @@ func (lv *LedgerView) governanceProposalExpirySlot(
 
 // GovActionExists returns whether a governance action exists.
 func (lv *LedgerView) GovActionExists(id lcommon.GovActionId) bool {
-	proposal, err := lv.ls.ledgerDB().GetGovernanceProposal(
+	proposal, err := lv.ledgerDB().GetGovernanceProposal(
 		lv.EvaluationContext(),
 		id.TransactionId[:],
 		id.GovActionIdx,
@@ -3117,7 +3287,7 @@ type StakeDistribution struct {
 func (lv *LedgerView) GetStakeDistribution(
 	epoch uint64,
 ) (*StakeDistribution, error) {
-	snapshots, err := lv.ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
+	snapshots, err := lv.ledgerDB().GetPoolStakeSnapshotsByEpoch(
 		epoch,
 		"mark",
 		lv.txn,
@@ -3161,7 +3331,7 @@ func (lv *LedgerView) GetLeiosKeys(
 			append([]byte(nil), poolKeyHash[:]...),
 		)
 	}
-	snapshots, err := lv.ls.ledgerDB().GetPoolStakeSnapshotsForPools(
+	snapshots, err := lv.ledgerDB().GetPoolStakeSnapshotsForPools(
 		epoch,
 		models.PoolStakeSnapshotTypeMark,
 		rawPoolKeyHashes,
@@ -3234,7 +3404,7 @@ func (lv *LedgerView) GetPoolStake(
 	epoch uint64,
 	poolKeyHash []byte,
 ) (uint64, error) {
-	snapshot, err := lv.ls.ledgerDB().GetPoolStakeSnapshot(
+	snapshot, err := lv.ledgerDB().GetPoolStakeSnapshot(
 		epoch,
 		"mark",
 		poolKeyHash,
@@ -3251,7 +3421,7 @@ func (lv *LedgerView) GetPoolStake(
 
 // GetTotalActiveStake returns the total stake from the requested mark snapshot.
 func (lv *LedgerView) GetTotalActiveStake(epoch uint64) (uint64, error) {
-	total, err := lv.ls.ledgerDB().GetTotalActiveStake(
+	total, err := lv.ledgerDB().GetTotalActiveStake(
 		epoch,
 		"mark",
 		lv.txn,
@@ -3275,7 +3445,7 @@ func (lv *LedgerView) GetDRepVotingPower(
 ) (uint64, error) {
 	// expiryEpoch 0: this point-in-time API query is not gated by the
 	// CIP-0163 epoch-boundary tally (see ledger/governance for that path).
-	power, err := lv.ls.ledgerDB().GetDRepVotingPower(
+	power, err := lv.ledgerDB().GetDRepVotingPower(
 		lv.EvaluationContext(),
 		credentialTag,
 		drepCredential,
@@ -3287,11 +3457,11 @@ func (lv *LedgerView) GetDRepVotingPower(
 	}
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// governance.LoadDRepVotingState uses for ratification and the
+	// governance uses for ratification and the
 	// Blockfrost adapter's DRep voting-power reads (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		lv.EvaluationContext(),
-		lv.ls.ledgerDB(),
+		lv.ledgerDB(),
 		lv.txn,
 		lv.ls.CurrentEpoch(),
 		0,
@@ -3312,66 +3482,10 @@ func (lv *LedgerView) GetDRepVotingPower(
 // committee members that hold a current hot-key authorization. Members
 // without a hot key are not counted and term expiry is not applied.
 func (lv *LedgerView) GetCommitteeAuthorizedCount() (int, error) {
-	count, err := lv.ls.ledgerDB().
+	count, err := lv.ledgerDB().
 		GetCommitteeAuthorizedCount(lv.EvaluationContext(), lv.txn)
 	if err != nil {
 		return 0, lv.storageFault("get committee authorized count: %w", err)
 	}
 	return count, nil
-}
-
-// IsCommitteeThresholdMet checks whether a committee vote threshold is met.
-// Returns true if yesVotes / totalActiveMembers >= threshold.
-//
-// Edge cases per CIP-1694:
-//   - If yesVotes or totalActiveMembers is negative, returns false
-//   - If totalActiveMembers is 0, the threshold is trivially met (no committee
-//     means no committee can block)
-//   - If threshold numerator is 0, any vote count satisfies it
-//   - If threshold denominator is 0, this is treated as an error condition
-//     and returns false
-func IsCommitteeThresholdMet(
-	yesVotes int,
-	totalActiveMembers int,
-	thresholdNumerator uint64,
-	thresholdDenominator uint64,
-) bool {
-	// Guard against negative inputs
-	if yesVotes < 0 || totalActiveMembers < 0 {
-		return false
-	}
-
-	// No active committee members means the threshold is trivially met.
-	// Per CIP-1694, if the committee is in a no-confidence state (empty),
-	// committee votes are not required.
-	if totalActiveMembers == 0 {
-		return true
-	}
-
-	// Zero threshold is always satisfied
-	if thresholdNumerator == 0 {
-		return true
-	}
-
-	// Invalid threshold (zero denominator) - treat as not met
-	if thresholdDenominator == 0 {
-		return false
-	}
-
-	// Use cross-multiplication to avoid floating point:
-	// yesVotes / totalActiveMembers >= numerator / denominator
-	// is equivalent to:
-	// yesVotes * denominator >= numerator * totalActiveMembers
-	//
-	// Use math/big.Int to avoid uint64 overflow on large values.
-	lhs := new(big.Int).Mul(
-		big.NewInt(int64(yesVotes)),
-		new(big.Int).SetUint64(thresholdDenominator),
-	)
-	rhs := new(big.Int).Mul(
-		new(big.Int).SetUint64(thresholdNumerator),
-		big.NewInt(int64(totalActiveMembers)),
-	)
-
-	return lhs.Cmp(rhs) >= 0
 }

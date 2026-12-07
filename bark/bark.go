@@ -37,6 +37,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
@@ -70,10 +71,6 @@ type Bark struct {
 	archiveSlots chan struct{}
 	// archiveBudget rations the storage lookups FetchBlock performs.
 	archiveBudget *archiveBudget
-	// beforePreflight is a test hook, nil in production, called at the start
-	// of startServer so a test can hold Start inside its TLS/listen
-	// preflight while another goroutine races it.
-	beforePreflight func()
 }
 
 // lifecycleMutex keeps preflight and publication atomic while allowing Stop
@@ -431,12 +428,12 @@ func (b *Bark) Start(ctx context.Context) error {
 		),
 	)
 
-	handler := httpcors.Handler(
+	handler := apitracing.Handler(mux, httpcors.Handler(
 		mux,
 		httpcors.Config{
 			AllowedOrigins: b.config.CORSAllowedOrigins,
 		},
-	)
+	), "bark")
 	listenAddr := barkListenAddr(b.config.Host, b.config.Port)
 	var server *http.Server
 	if b.config.TlsCertFilePath != "" && b.config.TlsKeyFilePath != "" {
@@ -447,6 +444,7 @@ func (b *Bark) Start(ctx context.Context) error {
 		server = &http.Server{
 			Addr:        listenAddr,
 			Handler:     handler,
+			BaseContext: apitracing.BaseContext(ctx),
 			ConnContext: eventConnContext,
 		}
 	} else {
@@ -456,6 +454,7 @@ func (b *Bark) Start(ctx context.Context) error {
 		server = &http.Server{
 			Addr:        listenAddr,
 			Handler:     handler,
+			BaseContext: apitracing.BaseContext(ctx),
 			Protocols:   unencryptedHTTP2Protocols(),
 			ConnContext: eventConnContext,
 		}
@@ -514,9 +513,6 @@ func unencryptedHTTP2Protocols() *http.Protocols {
 // certificate errors surface before returning, then serves in a
 // background goroutine. The caller must hold b.mu.
 func (b *Bark) startServer(server *http.Server) error {
-	if b.beforePreflight != nil {
-		b.beforePreflight()
-	}
 	if (b.config.TlsCertFilePath != "") != (b.config.TlsKeyFilePath != "") {
 		return errors.New(
 			"failed to start bark gRPC server: both tls cert and key must be specified",

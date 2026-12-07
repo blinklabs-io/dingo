@@ -18,6 +18,7 @@ import (
 	"context"
 	gosync "sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -29,55 +30,6 @@ import (
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync/syncconnect"
 )
-
-// fakeReplayClock drives a replayLimiter without wall-clock time: now is
-// fixed until advance is called and sleep records the requested wait.
-type fakeReplayClock struct {
-	mu     gosync.Mutex
-	t      time.Time
-	sleeps []time.Duration
-}
-
-func newFakeReplayClock() *fakeReplayClock {
-	return &fakeReplayClock{t: time.Unix(1_700_000_000, 0)}
-}
-
-func (c *fakeReplayClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-func (c *fakeReplayClock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.t = c.t.Add(d)
-}
-
-func (c *fakeReplayClock) sleep(_ context.Context, d time.Duration) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sleeps = append(c.sleeps, d)
-	return nil
-}
-
-func (c *fakeReplayClock) recorded() []time.Duration {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]time.Duration(nil), c.sleeps...)
-}
-
-func newTestReplayLimiter(
-	clock *fakeReplayClock,
-	maxConcurrent, perSecond int,
-	budget int64,
-	window time.Duration,
-) *replayLimiter {
-	l := newReplayLimiter(maxConcurrent, 1, perSecond, budget, window)
-	l.now = clock.now
-	l.sleep = clock.sleep
-	return l
-}
 
 func TestReplayLimiterSlotCap(t *testing.T) {
 	t.Parallel()
@@ -118,69 +70,82 @@ func TestReplayLimiterSlotCapPerClient(t *testing.T) {
 func TestReplayLimiterPacesBlocksPerClient(t *testing.T) {
 	t.Parallel()
 
-	clock := newFakeReplayClock()
-	l := newTestReplayLimiter(clock, 1, 2, 1000, time.Hour)
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		l := newReplayLimiter(1, 1, 2, 1_000, time.Hour)
+		ctx := t.Context()
+		start := time.Now()
 
-	// The burst is one second of blocks.
-	require.NoError(t, l.charge(ctx, "10.0.0.1:1"))
-	require.NoError(t, l.charge(ctx, "10.0.0.1:2"))
-	assert.Empty(t, clock.recorded())
+		// The burst is one second of blocks shared across ports.
+		require.NoError(t, l.charge(ctx, "10.0.0.1:1"))
+		require.NoError(t, l.charge(ctx, "10.0.0.1:2"))
+		require.Zero(t, time.Since(start))
 
-	// Past the burst each block waits for its token, across ports of one host.
-	require.NoError(t, l.charge(ctx, "10.0.0.1:3"))
-	require.NoError(t, l.charge(ctx, "10.0.0.1:4"))
-	assert.Equal(
-		t,
-		[]time.Duration{500 * time.Millisecond, time.Second},
-		clock.recorded(),
-	)
+		// Both charges arrive before the clock moves. Each reserves its
+		// place in the same client's debt rather than waiting independently.
+		done := make(chan time.Duration, 2)
+		charge := func(peer string) {
+			assert.NoError(t, l.charge(ctx, peer))
+			done <- time.Since(start)
+		}
+		go charge("10.0.0.1:3")
+		synctest.Wait()
+		go charge("10.0.0.1:4")
+		synctest.Wait()
+		require.Empty(t, done)
 
-	// Another client has its own bucket.
-	require.NoError(t, l.charge(ctx, "10.0.0.2:1"))
-	assert.Len(t, clock.recorded(), 2)
+		// The other client can use its own burst while both charges wait.
+		require.NoError(t, l.charge(ctx, "10.0.0.2:1"))
+		require.Zero(t, time.Since(start))
+		require.Equal(t, 500*time.Millisecond, <-done)
+		require.Equal(t, time.Second, <-done)
 
-	// Elapsed time pays the debt back.
-	clock.advance(10 * time.Second)
-	require.NoError(t, l.charge(ctx, "10.0.0.1:5"))
-	assert.Len(t, clock.recorded(), 2)
+		time.Sleep(10 * time.Second)
+		refilled := time.Now()
+		require.NoError(t, l.charge(ctx, "10.0.0.1:5"))
+		require.Zero(t, time.Since(refilled))
+	})
 }
 
 func TestReplayLimiterClientBudgetAndWindow(t *testing.T) {
 	t.Parallel()
 
-	clock := newFakeReplayClock()
-	l := newTestReplayLimiter(clock, 1, 1_000_000, 3, time.Hour)
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		l := newReplayLimiter(1, 1, 1_000_000, 3, time.Hour)
+		ctx := t.Context()
+		// Start the sweep clock before this client's budget window so
+		// sweeping an idle client cannot mask the exact reset boundary.
+		require.NoError(t, l.charge(ctx, "10.0.0.3:1"))
+		time.Sleep(time.Second)
+		for range 3 {
+			require.NoError(t, l.charge(ctx, "10.0.0.1:1"))
+		}
+		err := l.charge(ctx, "10.0.0.1:2")
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
 
-	for range 3 {
+		// The budget is per client.
+		require.NoError(t, l.charge(ctx, "10.0.0.2:1"))
+
+		time.Sleep(time.Hour - time.Nanosecond)
+		err = l.charge(ctx, "10.0.0.1:1")
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+		time.Sleep(time.Nanosecond)
 		require.NoError(t, l.charge(ctx, "10.0.0.1:1"))
-	}
-	err := l.charge(ctx, "10.0.0.1:2")
-	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
-
-	// The budget is per client.
-	require.NoError(t, l.charge(ctx, "10.0.0.2:1"))
-
-	// It renews once the window has passed.
-	clock.advance(time.Hour)
-	require.NoError(t, l.charge(ctx, "10.0.0.1:1"))
+	})
 }
 
 func TestReplayLimiterSweepsIdleClients(t *testing.T) {
 	t.Parallel()
 
-	clock := newFakeReplayClock()
-	l := newTestReplayLimiter(clock, 1, 1000, 1000, time.Hour)
-	require.NoError(t, l.charge(t.Context(), "10.0.0.1:1"))
-	require.NoError(t, l.charge(t.Context(), "10.0.0.2:1"))
-	require.Len(t, l.clients, 2)
+	synctest.Test(t, func(t *testing.T) {
+		l := newReplayLimiter(1, 1, 1_000, 1_000, time.Hour)
+		require.NoError(t, l.charge(t.Context(), "10.0.0.1:1"))
+		require.NoError(t, l.charge(t.Context(), "10.0.0.2:1"))
+		require.Len(t, l.clients, 2)
 
-	clock.advance(2 * time.Hour)
-	require.NoError(t, l.charge(t.Context(), "10.0.0.3:1"))
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	assert.Len(t, l.clients, 1)
+		time.Sleep(2 * time.Hour)
+		require.NoError(t, l.charge(t.Context(), "10.0.0.3:1"))
+		require.Len(t, l.clients, 1)
+	})
 }
 
 func followTipFrom(
@@ -204,6 +169,7 @@ func followTipFrom(
 		}),
 	)
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, intersect)
 	return stream
 }
 
@@ -276,29 +242,35 @@ func TestConnect_FollowTipReplayStopsAtClientBudget(t *testing.T) {
 func TestConnect_FollowTipReplayIsPaced(t *testing.T) {
 	t.Parallel()
 
+	const blocksPerSecond = 2
 	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
 		numBlocks: followTipReplayBlocks,
 		tune: func(cfg *UtxorpcConfig) {
-			cfg.ReplayBlocksPerSecond = 2
+			cfg.ReplayBlocksPerSecond = blocksPerSecond
 		},
 	})
-	clock := newFakeReplayClock()
-	h.U.replays.now = clock.now
-	h.U.replays.sleep = clock.sleep
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
 
+	start := time.Now()
 	stream := followTipFrom(t, ctx, h, blocks[0])
 	for i := 1; i < len(blocks); i++ {
 		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
 	}
 
-	// Blocks 1..N-2 are behind the tip and charged; block N-1 is the tip.
-	// The first two ride the burst, the remaining ones each wait.
-	sleeps := clock.recorded()
-	require.Len(t, sleeps, followTipReplayBlocks-4)
-	assert.Equal(t, 500*time.Millisecond, sleeps[0])
+	// The intersection and live tip cost nothing. The historical blocks
+	// beyond the initial burst must spend real time waiting for tokens.
+	const replayed = followTipReplayBlocks - 2
+	const paced = replayed - blocksPerSecond
+	require.GreaterOrEqual(t, time.Since(start), paced*time.Second/blocksPerSecond)
+
+	h.U.replays.mu.Lock()
+	defer h.U.replays.mu.Unlock()
+	require.Len(t, h.U.replays.clients, 1)
+	for _, budget := range h.U.replays.clients {
+		require.EqualValues(t, replayed, budget.used)
+	}
 }
 
 // scriptedTipLedger reports a primary chain tip chosen per call, so a test can
@@ -364,11 +336,12 @@ func TestConnect_FollowTipCaughtUpStreamNeedsNoReplaySlot(t *testing.T) {
 			// Blocks 1..4 are behind a tip at block 5, which the stream
 			// then reaches. From block 6 the tip has moved to the last
 			// block, as after a fork switch, and another client holds the
-			// only replay slot.
+			// only replay slot. The opening reset reads the tip once
+			// before any block.
 			cfg.LedgerState = &scriptedTipLedger{
 				UtxorpcLedgerState: cfg.LedgerState,
 				chainTip: func(call int) ochainsync.Tip {
-					if call <= caughtUpAt {
+					if call <= caughtUpAt+1 {
 						return tipOf(blocks[caughtUpAt])
 					}
 					holdOnce.Do(func() {
@@ -425,3 +398,35 @@ type laggingLedger struct {
 }
 
 func (l *laggingLedger) Tip() ochainsync.Tip { return l.tip }
+
+// The tip in a FollowTip response is the chain's, never behind the block the
+// response applies. The ledger tip lags the primary chain while blocks are
+// still being applied, so it cannot stand in for it.
+func TestConnect_FollowTipTipIsNotBehindAppliedBlock(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks: followTipReplayBlocks,
+		tune: func(cfg *UtxorpcConfig) {
+			cfg.LedgerState = &laggingLedger{
+				UtxorpcLedgerState: cfg.LedgerState,
+				tip:                tipOf(blocks[0]),
+			}
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	stream := followTipFrom(t, ctx, h, blocks[0])
+	last := blocks[len(blocks)-1]
+	for i := 1; i < len(blocks); i++ {
+		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
+		msg := stream.Msg()
+		apply := msg.GetApply().GetCardano().GetHeader()
+		require.NotNil(t, apply, "block %d is not an apply", i)
+		require.GreaterOrEqual(t, msg.GetTip().GetHeight(), apply.GetHeight())
+		require.Equal(t, last.Number, msg.GetTip().GetHeight())
+		require.Equal(t, last.Hash, msg.GetTip().GetHash())
+	}
+}

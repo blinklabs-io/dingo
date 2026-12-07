@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -249,10 +250,19 @@ func (v *mockValidator) setFailAll(fail bool) {
 // preview tx: 842a18e8b3280cf769f7a50551525b60820ea74ac8d3223e78939bd36e8185cc
 const testTxHex = "84a700818258200c07395aed88bdddc6de0518d1462dd0ec7e52e1e3a53599f7cdb24dc80237f8010181a20058390073a817bb425cbe179af824529d96ceb93c41c3ab507380095d1be4ebd64c93ef0094f5c179e5380109ebeef022245944e3914f5bcca3a793011a02dc6c00021a001e84800b5820192d0c0c2c2320e843e080b5f91a9ca35155bc50f3ef3bfdbc72c1711b86367e0d818258203af629a5cd75f76d0cc21172e1193b85f199ca78e837c3965d77d7d6bc90206b0010a20058390073a817bb425cbe179af824529d96ceb93c41c3ab507380095d1be4ebd64c93ef0094f5c179e5380109ebeef022245944e3914f5bcca3a793011a006acfc0111a002dc6c0a4008182582025fcacade3fffc096b53bdaf4c7d012bded303c9edbee686d24b372dae60aa1b58409da928a064ff9f795110bdcb8ab05d2a7a023dd15ebc42044f102ce366c0c9077024c7951c2d63584b7d2eea7bf1da4a7453bde4c99dd083889c1e2e2e3db804048119077a0581840000187b820a0a06814746010000222601f4f6"
 
-// newTestMempool creates a mempool configured for testing
+// newTestFIFOMempool gives tests direct access to the FIFO engine and cursor.
+func newTestFIFOMempool(cfg MempoolConfig) (*Mempool, error) {
+	pool, err := NewFIFO(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return pool.Mempool, nil
+}
+
+// newTestMempool creates a mempool with the default test configuration.
 func newTestMempool(t *testing.T) *Mempool {
 	t.Helper()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -293,7 +303,7 @@ func newTestMempoolWithValidator(
 	v TxValidator,
 ) *Mempool {
 	t.Helper()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -383,7 +393,7 @@ func TestUtxoOverlayUsesConsensusConsumedInputsForInvalidTx(t *testing.T) {
 func TestMempool_Stop(t *testing.T) {
 	t.Parallel()
 	// Create a mempool with minimal config
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:     event.NewEventBus(nil, nil),
 		PromRegistry: prometheus.NewRegistry(),
@@ -1069,7 +1079,7 @@ func TestMempool_ConcurrentNextTx_MultipleConsumers(t *testing.T) {
 
 func TestMempoolConsumer_CacheIsBounded(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -1134,7 +1144,7 @@ func TestMempoolConsumer_CacheIsBounded(t *testing.T) {
 // per-connection offered-id tracking without bound.
 func TestMempoolConsumer_UnackedServedTxsCountTowardCacheLimit(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -1239,7 +1249,7 @@ func TestMempoolConsumer_ResurfacedHashNotDuplicateOffered(t *testing.T) {
 // released, while keeping every advertised body available for retransmission.
 func TestMempoolConsumer_CacheIsBoundedByRetainedBytes(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:           event.NewEventBus(nil, nil),
 		PromRegistry:       prometheus.NewRegistry(),
@@ -1288,7 +1298,7 @@ func TestMempoolConsumer_CacheIsBoundedByRetainedBytes(t *testing.T) {
 // blocking or non-blocking consumers behind it.
 func TestMempoolConsumer_OversizedTransactionDoesNotBlockCursor(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:           event.NewEventBus(nil, nil),
 		PromRegistry:       prometheus.NewRegistry(),
@@ -1327,7 +1337,7 @@ func TestMempoolConsumer_OversizedTransactionDoesNotBlockCursor(t *testing.T) {
 // forever.
 func TestMempoolConsumer_DefaultCacheBudgetHasFloor(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -1368,7 +1378,7 @@ func TestMempoolConsumer_DefaultCacheBudgetHasFloor(t *testing.T) {
 // relay.
 func TestMempoolConsumer_OversizedSkipIsObservable(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:           event.NewEventBus(nil, nil),
 		PromRegistry:       prometheus.NewRegistry(),
@@ -1396,7 +1406,7 @@ func TestMempoolConsumer_OversizedSkipIsObservable(t *testing.T) {
 // consumer's copy allows another consumer to advertise the transaction.
 func TestMempoolConsumer_CachesShareAggregateByteLimit(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:           event.NewEventBus(nil, nil),
 		PromRegistry:       prometheus.NewRegistry(),
@@ -1461,7 +1471,7 @@ func TestMempoolConsumer_CachesShareAggregateByteLimit(t *testing.T) {
 // or repopulate its cache even if an insertion is attempted after cancellation.
 func TestMempoolConsumer_RemovalRejectsLaterCacheWrites(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		PromRegistry:       prometheus.NewRegistry(),
 		Validator:          newMockValidator(),
@@ -1730,7 +1740,7 @@ func TestMempool_AddTransaction_ValidityIntervalStart(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			m, err := NewMempool(MempoolConfig{
+			m, err := newTestFIFOMempool(MempoolConfig{
 				Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 				EventBus:        event.NewEventBus(nil, nil),
 				PromRegistry:    prometheus.NewRegistry(),
@@ -1788,7 +1798,7 @@ func newTestMempoolWithCapacity(
 	rejectionWM float64,
 ) *Mempool {
 	t.Helper()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger: slog.New(
 			slog.NewJSONHandler(io.Discard, nil),
 		),
@@ -1994,7 +2004,7 @@ func newTestMempoolWithTTL(
 	cleanupInterval time.Duration,
 ) *Mempool {
 	t.Helper()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger: slog.New(
 			slog.NewJSONHandler(io.Discard, nil),
 		),
@@ -2063,8 +2073,11 @@ func TestMempool_TTL_ExpiredTransactionsRemoved(t *testing.T) {
 		"current size should be 0",
 	)
 	m.RUnlock()
-	assert.Equal(
-		t, float64(3), testutil.ToFloat64(m.metrics.txsExpired),
+	// The cleanup goroutine increments the counter after it releases the
+	// mempool lock, so the counter can trail the emptied transaction list.
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(m.metrics.txsExpired) == 3
+	}, 2*time.Second, 10*time.Millisecond,
 		"expired counter should be 3",
 	)
 }
@@ -2606,7 +2619,7 @@ func TestMempool_RemovalsContinueDuringRevalidation(t *testing.T) {
 func TestMempool_ConfirmedTransactionLogVisibleAtInfoLevel(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger: slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{
 			Level: slog.LevelInfo,
 		})),
@@ -2637,7 +2650,7 @@ func TestMempool_EvictionIsReconciledDuringRevalidation(t *testing.T) {
 	require.NoError(t, err)
 	totalSize := retainedSize(t, firstTx) + retainedSize(t, secondTx)
 	capacity := int64(float64(totalSize)/0.925) + 1
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:           event.NewEventBus(nil, nil),
 		PromRegistry:       prometheus.NewRegistry(),
@@ -3222,7 +3235,7 @@ func TestOverlayRebuildOnChainUpdate(t *testing.T) {
 
 // TestRebuildOverlayReturnsErrorOnNilValidator pins that the chain-update
 // loop's overlay rebuild fails gracefully instead of crashing the node
-// when the validator is missing. NewMempool refuses to construct one
+// when the validator is missing. The FIFO constructor refuses to construct one
 // without a validator, so this path is only reachable through a
 // programming error — but it should not panic.
 func TestRebuildOverlayReturnsErrorOnNilValidator(t *testing.T) {
@@ -3243,11 +3256,9 @@ func TestAddTransactionReturnsErrNilValidator(t *testing.T) {
 	require.ErrorIs(t, err, ErrNilValidator)
 }
 
-// TestNewMempool_RejectsNilValidator pins that the constructor returns
-// ErrNilValidator rather than panicking when the validator is missing.
-func TestNewMempool_RejectsNilValidator(t *testing.T) {
+func TestNewFIFORejectsNilValidator(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := NewFIFO(MempoolConfig{
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:     event.NewEventBus(nil, nil),
 		PromRegistry: prometheus.NewRegistry(),
@@ -3301,7 +3312,7 @@ func TestStopReturnsErrorWhenCtxFiresBeforeWorkersDrain(t *testing.T) {
 // in the aggressive-peer case the cache bound exists to contain.
 func TestMempoolConsumer_BlockingNextTxWaitsForCacheSlot(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -3358,7 +3369,7 @@ func TestMempoolConsumer_BlockingNextTxWaitsForCacheSlot(t *testing.T) {
 // ClearCache (the ack path) also releases a parked blocking NextTx.
 func TestMempoolConsumer_ClearCacheReleasesBlockingNextTx(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -3398,7 +3409,7 @@ func TestMempoolConsumer_ClearCacheReleasesBlockingNextTx(t *testing.T) {
 // never held up by a waiter that no slot will ever free.
 func TestMempoolConsumer_BlockingNextTxReleasedOnStop(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          event.NewEventBus(nil, nil),
 		PromRegistry:      prometheus.NewRegistry(),
@@ -3434,21 +3445,23 @@ func TestMempoolConsumer_BlockingNextTxReleasedOnStop(t *testing.T) {
 // after a connection closes would leak the callback indefinitely.
 func TestMempoolConsumer_BlockingNextTxReleasedOnConsumerRemoval(t *testing.T) {
 	t.Parallel()
-	m := newTestMempool(t)
-	connId := newTestConnectionId(0)
-	consumer := m.AddConsumer(connId)
-	require.NotNil(t, consumer)
-	waiting := make(chan struct{})
-	consumer.onWaitForTx = func() { close(waiting) }
+	synctest.Test(t, func(t *testing.T) {
+		m := newTestMempool(t)
+		defer m.eventBus.Close()
+		defer func() { require.NoError(t, m.Stop(context.Background())) }()
+		connID := newTestConnectionId(0)
+		consumer := mustAddConsumer(t, m, connID)
 
-	got := make(chan *MempoolTransaction, 1)
-	go func() { got <- consumer.NextTx(true) }()
-	dingotestutil.RequireReceive(t, waiting, 2*time.Second, "blocking NextTx")
+		got := make(chan *MempoolTransaction, 1)
+		go func() { got <- consumer.NextTx(true) }()
+		synctest.Wait()
+		require.Empty(t, got, "NextTx waits for a transaction")
 
-	m.RemoveConsumer(connId)
-	assert.Nil(t, dingotestutil.RequireReceive(
-		t, got, 2*time.Second, "blocking NextTx released by consumer removal",
-	))
+		m.RemoveConsumer(connID)
+		synctest.Wait()
+		require.Len(t, got, 1, "consumer removal releases the waiter")
+		assert.Nil(t, <-got)
+	})
 }
 
 // TestMempoolConsumer_ConcurrentRemovalReleasesRetainedBytes verifies the
@@ -3458,62 +3471,60 @@ func TestMempoolConsumer_BlockingNextTxReleasedOnConsumerRemoval(t *testing.T) {
 // exercises the post-cancellation cacheTransaction guard.
 func TestMempoolConsumer_ConcurrentRemovalReleasesRetainedBytes(t *testing.T) {
 	t.Parallel()
-	m, err := NewMempool(MempoolConfig{
-		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		EventBus:          event.NewEventBus(nil, nil),
-		PromRegistry:      prometheus.NewRegistry(),
-		Validator:         newMockValidator(),
-		MempoolCapacity:   1024 * 1024,
-		ConsumerCacheSize: 1,
+	// A waiter on a mutex can prevent the bubble's clock from advancing.
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		bus := event.NewEventBus(nil, nil)
+		defer bus.Close()
+		m, err := newTestFIFOMempool(MempoolConfig{
+			Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus:          bus,
+			PromRegistry:      prometheus.NewRegistry(),
+			Validator:         newMockValidator(),
+			MempoolCapacity:   1024 * 1024,
+			ConsumerCacheSize: 1,
+		})
+		require.NoError(t, err)
+		require.NoError(t, m.Start(t.Context()))
+		defer func() { require.NoError(t, m.Stop(context.Background())) }()
+
+		addMockTransactions(t, m, 2)
+		connID := newTestConnectionId(1)
+		consumer := mustAddConsumer(t, m, connID)
+		require.NotNil(t, consumer.NextTx(false))
+		require.Positive(t, retainedConsumerCacheBytes(consumer))
+
+		got := make(chan *MempoolTransaction, 1)
+		go func() { got <- consumer.NextTx(true) }()
+		synctest.Wait()
+		require.Empty(t, got, "NextTx waits on the full cache")
+
+		// ClearCache must release retained bytes under this lock. Hold it
+		// until the consumer is cancelled to check the order deterministically.
+		m.relayCacheMutex.Lock()
+		go m.RemoveConsumer(connID)
+		cancelled := false
+		select {
+		case <-consumer.done:
+			cancelled = true
+		case <-timeout.C:
+		}
+		m.relayCacheMutex.Unlock()
+		require.True(t, cancelled, "cancel before releasing retained cache bytes")
+
+		synctest.Wait()
+		require.Len(t, got, 1, "consumer removal releases the waiter")
+		assert.Nil(
+			t,
+			<-got,
+			"cancelled consumer cannot advertise another transaction",
+		)
+		assert.Zero(t, retainedConsumerCacheBytes(consumer))
+		m.relayCacheMutex.Lock()
+		assert.Zero(t, m.relayCacheBytes)
+		m.relayCacheMutex.Unlock()
 	})
-	require.NoError(t, err)
-	require.NoError(t, m.Start(context.Background()))
-	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
-
-	addMockTransactions(t, m, 2)
-	connID := newTestConnectionId(1)
-	consumer := mustAddConsumer(t, m, connID)
-	require.NotNil(t, consumer.NextTx(false))
-
-	got := make(chan *MempoolTransaction, 1)
-	go func() { got <- consumer.NextTx(true) }()
-	dingotestutil.RequireNoReceive(
-		t,
-		got,
-		100*time.Millisecond,
-		"cache is full",
-	)
-
-	cacheCleared := make(chan struct{})
-	releaseClear := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseClear) }) }
-	defer release()
-	consumer.onCacheCleared = func() {
-		close(cacheCleared)
-		<-releaseClear
-	}
-	removed := make(chan struct{})
-	go func() {
-		m.RemoveConsumer(connID)
-		close(removed)
-	}()
-	dingotestutil.RequireReceive(
-		t,
-		cacheCleared,
-		2*time.Second,
-		"final cache clear",
-	)
-
-	assert.Nil(t, dingotestutil.RequireReceive(
-		t, got, 2*time.Second, "blocking NextTx released by removal",
-	), "cancelled consumer must not advertise another transaction")
-	release()
-	dingotestutil.RequireReceive(t, removed, 2*time.Second, "consumer removal")
-	assert.Equal(t, int64(0), retainedConsumerCacheBytes(consumer))
-	m.relayCacheMutex.Lock()
-	assert.Equal(t, int64(0), m.relayCacheBytes)
-	m.relayCacheMutex.Unlock()
 }
 
 // blockingRejectingValidator blocks until released like

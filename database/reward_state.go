@@ -55,74 +55,26 @@ func (d *Database) RebuildRewardLiveStake(
 	return nil
 }
 
-// RebuildRewardLiveStakeFromRunningTotals finalizes the aggregate after a
-// Mithril API backfill. The snapshot importer has already maintained the
-// reward_live_stake.utxo_stake running totals while loading the live UTxO set;
-// historical replay does not change that set, so rescanning every UTxO here
-// would only repeat work. Providers without this optional fast path fall back
-// to the authoritative rebuild.
-func (d *Database) RebuildRewardLiveStakeFromRunningTotals(
-	ctx context.Context,
-	slot uint64,
-	txn *Txn,
-) error {
-	if txn == nil {
-		if finalizer, ok := d.metadata.(interface {
-			RebuildRewardLiveStakeFromRunningTotalsInBatches(
-				uint64,
-				func(func(types.Txn) error) error,
-			) error
-		}); ok {
-			// Keep transaction creation here so each committed range participates
-			// in Database's commit barrier instead of pinning one WAL snapshot
-			// across the full rebuild.
-			return finalizer.RebuildRewardLiveStakeFromRunningTotalsInBatches(
-				slot,
-				func(runBatch func(types.Txn) error) error {
-					return d.withMetadataWriteTxn(ctx, nil, func(t *Txn) error {
-						return runBatch(t.Metadata())
-					})
-				},
-			)
+// HealRewardLiveStake refreshes, in one metadata write transaction, the
+// reward_live_stake rows that disagree with their accounts, stamped with the
+// metadata tip slot, and returns how many it refreshed. The per-pool live
+// stake rows move with them.
+func (d *Database) HealRewardLiveStake(ctx context.Context) (int, error) {
+	var healed int
+	err := d.MetadataTxn(ctx, true).Do(func(t *Txn) error {
+		tip, err := d.metadata.GetTip(t.Metadata())
+		if err != nil {
+			return fmt.Errorf("read metadata tip: %w", err)
 		}
-	}
-	finalizer, ok := d.metadata.(interface {
-		RebuildRewardLiveStakeFromRunningTotals(uint64, types.Txn) error
+		healed, err = d.metadata.HealRewardLiveStake(
+			tip.Point.Slot, t.Metadata(),
+		)
+		return err
 	})
-	if !ok {
-		return d.RebuildRewardLiveStake(ctx, slot, txn)
+	if err != nil {
+		return 0, fmt.Errorf("heal reward live stake: %w", err)
 	}
-	if txn == nil {
-		return d.MetadataTxn(ctx, true).Do(func(t *Txn) error {
-			return finalizer.RebuildRewardLiveStakeFromRunningTotals(
-				slot,
-				t.Metadata(),
-			)
-		})
-	}
-	if txn.db != d || txn.Metadata() == nil {
-		return fmt.Errorf(
-			"rebuild reward live stake from running totals: %w",
-			types.ErrTxnWrongType,
-		)
-	}
-	if !txn.IsReadWrite() {
-		return fmt.Errorf(
-			"rebuild reward live stake from running totals: %w",
-			types.ErrTxnWrongType,
-		)
-	}
-	if err := finalizer.RebuildRewardLiveStakeFromRunningTotals(
-		slot,
-		txn.Metadata(),
-	); err != nil {
-		return fmt.Errorf(
-			"rebuild reward live stake from running totals at slot %d: %w",
-			slot,
-			err,
-		)
-	}
-	return nil
+	return healed, nil
 }
 
 // DeleteRewardStateAfterSlot deletes reward-state rows captured from

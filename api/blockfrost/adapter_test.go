@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -570,8 +571,8 @@ func seedAssetHolderRows(
 	t.Cleanup(func() { _ = txn.Rollback() })
 	txIDs := testutil.NewTransactionIDs(t, txn)
 	utxoStmt, err := txn.Prepare(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`)
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`)
 	require.NoError(t, err)
 	defer utxoStmt.Close()
 	addressStmt, err := txn.Prepare(`
@@ -706,29 +707,6 @@ func TestNodeAdapterAssetAddressesOrdersExactUint64Quantities(t *testing.T) {
 	assert.Equal(t, "9223372036854775809", holders[1].Quantity)
 }
 
-func TestNodeAdapterAssetAddressesRejectsQuantityOverflow(t *testing.T) {
-	t.Parallel()
-
-	adapter, raw, _ := newDBBackedAdapter(t)
-	policyID := bytes.Repeat([]byte{0x4b}, lcommon.AddressHashSize)
-	assetName := []byte("OVERFLOW")
-	seedAssetHolderRows(
-		t,
-		raw,
-		policyID,
-		assetName,
-		[]string{"addr_same", "addr_same"},
-		[]string{"18446744073709551615", "1"},
-	)
-	_, _, err := adapter.AssetAddresses(
-		context.Background(),
-		hex.EncodeToString(policyID),
-		assetName,
-		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
-	)
-	require.ErrorContains(t, err, "quantity overflow")
-}
-
 // TestNodeAdapterAddressUTXOsAssetsSurviveRefFetch proves native assets
 // still attach to the returned page: AddressUTXOs now resolves its total
 // via a reference-only scan (no assets loaded) and fetches full rows for
@@ -841,6 +819,19 @@ func newAdapterFixture(
 	nodeConfig ...*cardano.CardanoNodeConfig,
 ) *adapterFixture {
 	t.Helper()
+	var cfg ledger.LedgerStateConfig
+	if len(nodeConfig) > 0 {
+		cfg.CardanoNodeConfig = nodeConfig[0]
+	}
+	return newAdapterFixtureWithLedgerConfig(t, opts, cfg)
+}
+
+func newAdapterFixtureWithLedgerConfig(
+	t *testing.T,
+	opts dbtest.IndexerOptions,
+	lsConfig ledger.LedgerStateConfig,
+) *adapterFixture {
+	t.Helper()
 	consensus, err := dbtest.NewDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
@@ -852,15 +843,10 @@ func newAdapterFixture(
 	require.NoError(t, err)
 
 	utxoSet := livesettest.OpenLedgerDB(t, consensus)
-	lsConfig := ledger.LedgerStateConfig{
-		Database:     consensus,
-		UtxoSet:      utxoSet,
-		ChainManager: cm,
-		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
-	}
-	if len(nodeConfig) > 0 {
-		lsConfig.CardanoNodeConfig = nodeConfig[0]
-	}
+	lsConfig.Database = consensus
+	lsConfig.UtxoSet = utxoSet
+	lsConfig.ChainManager = cm
+	lsConfig.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	ls, err := ledger.NewLedgerState(lsConfig)
 	require.NoError(t, err)
 
@@ -944,19 +930,34 @@ func setIndexedThrough(t *testing.T, adapter *NodeAdapter, block gledger.Block) 
 // caught up with the ledger.
 func setChainTip(t *testing.T, adapter *NodeAdapter, tip ochainsync.Tip) {
 	t.Helper()
-	adapter.ledgerState.SetTipForTesting(tip)
+	require.NoError(t, adapter.ledgerState.Database().SetTip(tip, nil))
+	require.NoError(t, adapter.ledgerState.PrepareEpochCacheForStartup(t.Context()))
 	setIndexerTip(t, adapter, tip)
 }
 
-// seedEpochs stores epochs [from, to) of 86400 one-second slots in the
-// ledger's LedgerDB set, where the ledger's epoch cache loads them from, and
-// in the IndexerDB, where the adapter's SQL reads them, and reloads the cache.
+// seedEpochs stores Conway epochs [from, to) of 86400 one-second slots in
+// the ledger's LedgerDB set, where the ledger's epoch cache loads them from,
+// and in the IndexerDB, where the adapter's SQL reads them, and reloads the
+// cache.
 func seedEpochs(
 	t *testing.T,
 	adapter *NodeAdapter,
 	raw *sql.DB,
 	from uint64,
 	to uint64,
+) {
+	t.Helper()
+	seedEpochsInEra(t, adapter, raw, from, to, 6)
+}
+
+// seedEpochsInEra is seedEpochs with every seeded epoch in era eraId.
+func seedEpochsInEra(
+	t *testing.T,
+	adapter *NodeAdapter,
+	raw *sql.DB,
+	from uint64,
+	to uint64,
+	eraId uint,
 ) {
 	t.Helper()
 	set, ok := livesettest.LedgerDBOf(adapter.ledgerState.Database())
@@ -968,11 +969,11 @@ func seedEpochs(
 			StartSlot:     epoch * 86400,
 			LengthInSlots: 86400,
 			SlotLength:    1000,
-			EraId:         6,
+			EraId:         eraId,
 		})
 		_, err := raw.Exec(
-			`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (?, ?, 86400, 1000, 6)`,
-			epoch, epoch*86400,
+			`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (?, ?, 86400, 1000, ?)`,
+			epoch, epoch*86400, eraId,
 		)
 		require.NoError(t, err)
 	}
@@ -1014,23 +1015,34 @@ func insertAdapterUtxo(
 	result, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, collateral_return_for_tx_id, payment_key,
-    staking_key, credential_tag, added_slot, deleted_slot, amount, output_idx,
-    payment_script
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    staking_key, credential_tag, added_slot, amount, output_idx,
+    payment_script, created_slot, created_block_index
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+    COALESCE((SELECT slot FROM applied_transaction WHERE tx_id = ?), ?),
+    COALESCE((SELECT block_index FROM applied_transaction WHERE tx_id = ?), 0))`,
 		producer,
 		utxo.CollateralReturnForTxID,
 		utxo.PaymentKey,
 		utxo.StakingKey,
 		utxo.CredentialTag,
 		utxo.AddedSlot,
-		utxo.DeletedSlot,
 		strconv.FormatUint(uint64(utxo.Amount), 10),
 		utxo.OutputIdx,
 		utxo.PaymentScript,
+		producer,
+		utxo.AddedSlot,
+		producer,
 	)
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
 	require.NoError(t, err)
+	if utxo.DeletedSlot != 0 {
+		_, err = raw.Exec(
+			`INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)`,
+			utxoID, utxo.DeletedSlot,
+		)
+		require.NoError(t, err)
+	}
 	if len(utxo.Address) > 0 {
 		_, err = raw.Exec(`
 INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
@@ -1209,6 +1221,7 @@ func TestNodeAdapterAddressPointerIncludesSnapshotUtxos(t *testing.T) {
 	t.Parallel()
 
 	adapter, store, db := newDBBackedAdapter(t)
+	markAddressIndexIncomplete(t, db)
 
 	paymentHash := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
 	wantAddr := testPointerAddress(t, paymentHash, 0x01)
@@ -1295,7 +1308,8 @@ func TestNodeAdapterAddressPointerIncludesSnapshotUtxos(t *testing.T) {
 func TestNodeAdapterAddressPointerRejectsMissingCandidateCbor(t *testing.T) {
 	t.Parallel()
 
-	adapter, store, _ := newDBBackedAdapter(t)
+	adapter, store, db := newDBBackedAdapter(t)
+	markAddressIndexIncomplete(t, db)
 
 	paymentHash := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
 	addr := testPointerAddress(t, paymentHash, 0x01)
@@ -1580,7 +1594,7 @@ func TestAddressTransactionsApplyResolvedBoundsToCountAndPage(t *testing.T) {
 	payment := bytes.Repeat([]byte{0x31}, lcommon.AddressHashSize)
 	addr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
-		lcommon.AddressNetworkTestnet,
+		lcommon.AddressNetworkMainnet,
 		payment,
 		nil,
 	)
@@ -1787,6 +1801,97 @@ func TestAccountRewardHistoryExcludesNonSpendableReward(t *testing.T) {
 	require.Equal(t, "1000000", rows[0].Amount)
 }
 
+// POOLREAP credits a retired pool's deposit to its reward account without a
+// reward calculation row. db-sync records it as a "refund" reward earned in
+// the retirement epoch, which Blockfrost lists as pool_deposit_refund; other
+// post-snapshot credits, such as governance deposit refunds, it does not list.
+// Rows earned in one epoch follow db-sync's rewardtype enum order (leader,
+// member, refund) in both directions, as Blockfrost's "r.type ASC" does.
+func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
+	t.Parallel()
+
+	adapter, _, db := newDBBackedAdapter(t)
+	meta := db.Metadata()
+	stakingKey := bytes.Repeat([]byte{0x09}, 28)
+	rewardPool := bytes.Repeat([]byte{0xfd}, 28)
+	retiredPool := bytes.Repeat([]byte{0xfc}, 28)
+	// Below retiredPool and rewardPool, so a pool-ordered tie-break would
+	// misplace every row earned in the refund's epoch.
+	otherPool := bytes.Repeat([]byte{0xfa}, 28)
+	require.NoError(
+		t,
+		db.CreateAccount(context.Background(), nil, &models.Account{
+			CredentialTag: 0,
+			StakingKey:    stakingKey,
+			Active:        true,
+		}),
+	)
+	for epoch := range uint64(6) {
+		require.NoError(t, meta.SetEpoch(
+			epoch*100, epoch, nil, nil, nil, nil, 6, 1000, 100, nil,
+		))
+	}
+	require.NoError(t, meta.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{
+			{
+				Epoch: 1, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "member", Amount: 10, Spendable: true,
+			},
+			{
+				Epoch: 2, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "leader", Amount: 20, Spendable: true,
+			},
+			{
+				Epoch: 2, StakingKey: stakingKey, PoolKeyHash: otherPool,
+				RewardType: "member", Amount: 21, Spendable: true,
+			},
+			{
+				Epoch: 3, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "leader", Amount: 30, Spendable: true,
+			},
+		}, nil,
+	))
+	// The retired pool's deposit, refunded at the first slot of epoch 3.
+	require.NoError(t, meta.AddPostSnapshotAccountRewardByCredential(
+		0, stakingKey, 500, 300, retiredPool, nil,
+	))
+	require.NoError(t, meta.AddPostSnapshotAccountRewardByCredential(
+		0, stakingKey, 700, 400, bytes.Repeat([]byte{0xfb}, 32), nil,
+	))
+
+	address := newRewardHistoryStakeAddress(t, stakingKey)
+	history := func(order string, count, page int) []string {
+		rows, total, err := adapter.AccountRewardHistory(
+			context.Background(), address,
+			PaginationParams{Count: count, Page: page, Order: order},
+		)
+		require.NoError(t, err)
+		require.Equal(t, 5, total)
+		ret := make([]string, 0, len(rows))
+		for _, row := range rows {
+			ret = append(ret, fmt.Sprintf(
+				"%d %s %s %s", row.Epoch, row.Type, row.Amount, row.PoolID,
+			))
+		}
+		return ret
+	}
+	poolID := func(hash []byte) string {
+		return lcommon.PoolId(lcommon.NewBlake2b224(hash)).String()
+	}
+	member := "2 member 10 " + poolID(rewardPool)
+	sameLeader := "3 leader 20 " + poolID(rewardPool)
+	sameMember := "3 member 21 " + poolID(otherPool)
+	refund := "3 pool_deposit_refund 500 " + poolID(retiredPool)
+	leader := "4 leader 30 " + poolID(rewardPool)
+	require.Equal(t, []string{
+		member, sameLeader, sameMember, refund, leader,
+	}, history("asc", 100, 1))
+	require.Equal(t, []string{
+		leader, sameLeader, sameMember, refund, member,
+	}, history("desc", 100, 1))
+	require.Equal(t, []string{sameMember, refund}, history("asc", 2, 2))
+}
+
 func TestAccountRewardHistoryExcludesGuardedReward(t *testing.T) {
 	t.Parallel()
 
@@ -1943,20 +2048,49 @@ func TestBlockfrostAdaptersHonorCancelledContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, _, err = adapter.AccountTransactions(ctx, stakeAddr, TransactionRangeParams{})
 	require.ErrorIs(t, err, context.Canceled)
-	_, _, err = adapter.AddressTransactions(ctx, stakeAddr, TransactionRangeParams{})
+	paymentAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x78}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		ctx, paymentAddr.String(), TransactionRangeParams{},
+	)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestNodeAdapterAddressUTXOsFarPastEnd(t *testing.T) {
 	t.Parallel()
-	adapter, _, _ := newDBBackedAdapter(t)
+	adapter, raw, db := newDBBackedAdapter(t)
 	addr, err := lcommon.NewAddressFromParts(lcommon.AddressTypeKeyNone, lcommon.AddressNetworkTestnet, bytes.Repeat([]byte{0x95}, lcommon.AddressHashSize), nil)
 	require.NoError(t, err)
+	// One output makes the address known, so paging past it is empty rather
+	// than not found.
+	seedAddressOutput(t, raw, db, addr, fill32(0x96), 1, 1_000_000, nil, nil)
 	for _, params := range []PaginationParams{{Page: 11, Count: 100, Order: PaginationOrderAsc}, {Page: 1001, Count: 1, Order: PaginationOrderAsc}} {
 		rows, total, err := adapter.AddressUTXOs(t.Context(), addr.String(), params)
 		require.NoError(t, err)
 		require.Empty(t, rows)
 		// An offset past the end leaves the address index's total unknown.
 		require.Equal(t, -1, total)
+	}
+}
+
+// The Blockfrost OpenAPI enum for redeemer purpose is
+// spend, mint, cert, reward, vote, propose; it is the tag name, not the
+// Conway script-purpose constructor name.
+func TestRedeemerPurposeMatchesOpenAPIEnum(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[lcommon.RedeemerTag]string{
+		lcommon.RedeemerTagSpend:     "spend",
+		lcommon.RedeemerTagMint:      "mint",
+		lcommon.RedeemerTagCert:      "cert",
+		lcommon.RedeemerTagReward:    "reward",
+		lcommon.RedeemerTagVoting:    "vote",
+		lcommon.RedeemerTagProposing: "propose",
+	} {
+		require.Equal(t, want, redeemerPurpose(tag), "tag %d", tag)
 	}
 }

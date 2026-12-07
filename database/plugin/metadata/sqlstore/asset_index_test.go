@@ -44,6 +44,24 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		txHash, policy, []byte(name), []byte("fp"), slot, quantity, txIndex,
 	)
 	require.NoError(t, err)
+	foldMintedAsset(t, db, policy, []byte(name), slot, txIndex)
+}
+
+// foldMintedAsset records an event written straight into asset_mint_burn in
+// minted_asset, which the listing reads, the way the row writer does.
+func foldMintedAsset(
+	t *testing.T,
+	db *sql.DB,
+	policy, name []byte,
+	slot uint64,
+	txIndex uint32,
+) {
+	t.Helper()
+	_, err := db.Exec(`
+INSERT INTO minted_asset (policy_id, name, first_slot, first_tx_index)
+VALUES (?, ?, ?, ?) `+mintedAssetUpsertSuffix,
+		policy, name, slot, txIndex)
+	require.NoError(t, err)
 }
 
 func TestListMintedAssetsOrdersByFirstEvent(t *testing.T) {
@@ -220,17 +238,24 @@ func (f assetTxFixture) output(
 	}
 	res, err := f.db.Exec(`
 INSERT INTO utxo (tx_id, collateral_return_for_tx_id, output_idx,
-    added_slot, deleted_slot, amount, spent_at_tx_id, credential_tag)
-VALUES (?, ?, 0, 1, 0, '1',
-    (SELECT id FROM "transaction" WHERE hash = ?), 0)`,
-		transactionID, collateral, spentBy,
+    added_slot, amount, credential_tag)
+VALUES (?, ?, 0, 1, '1', 0)`,
+		transactionID, collateral,
 	)
 	require.NoError(t, err)
+	utxoID, err := res.LastInsertId()
+	require.NoError(t, err)
+	if spentBy != nil {
+		_, err = f.db.Exec(`
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, (SELECT id FROM "transaction" WHERE hash = ?), 1)`,
+			utxoID, spentBy,
+		)
+		require.NoError(t, err)
+	}
 	if !held {
 		return
 	}
-	utxoID, err := res.LastInsertId()
-	require.NoError(t, err)
 	testutil.InsertAssetHolding(t, f.db, utxoID, f.policy, f.name, "1")
 }
 
@@ -289,8 +314,8 @@ func TestGetAssetTransactionsCoversMintCreateAndSpend(t *testing.T) {
 	f.output(t, collateralTx, collateralID, true, nil, true)
 	// A second UTxO of the same transaction does not duplicate the row.
 	_, err := db.Exec(`
-INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, amount, credential_tag)
-VALUES (?, 1, 1, 0, '1', 0)`, createID)
+INSERT INTO utxo (tx_id, output_idx, added_slot, amount, credential_tag)
+VALUES (?, 1, 1, '1', 0)`, createID)
 	require.NoError(t, err)
 	var secondUtxo int64
 	require.NoError(t, db.QueryRow(

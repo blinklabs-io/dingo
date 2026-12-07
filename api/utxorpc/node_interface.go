@@ -43,6 +43,9 @@ type UtxorpcLedgerState interface {
 		ctx context.Context,
 		hash []byte,
 	) (models.Block, error)
+	// BlockNumberAtPoint returns the primary chain's block number at point
+	// from retained metadata, so it answers after the block body expired.
+	BlockNumberAtPoint(point ocommon.Point) (uint64, error)
 	CardanoNodeConfig() *cardano.CardanoNodeConfig
 	// OldestRetainedSlot returns the slot of the oldest block whose body is
 	// still stored, with ok=false when that is not known. It does no I/O.
@@ -98,7 +101,14 @@ type UtxorpcLedgerState interface {
 	SlotToTime(slot uint64) (time.Time, error)
 	SystemStart() (time.Time, error)
 	Tip() ochainsync.Tip
-	UtxoByRef(txId []byte, outputIdx uint32) (*models.Utxo, error)
+	// UtxoByRefIncludingSpent returns an output whether or not it has been
+	// spent, so transaction predicates can resolve the inputs of
+	// transactions replayed from history.
+	UtxoByRefIncludingSpent(
+		ctx context.Context,
+		txId []byte,
+		outputIdx uint32,
+	) (*models.Utxo, error)
 }
 
 // UtxorpcMempool is the subset of mempool.Mempool needed by the UTxO RPC
@@ -115,6 +125,13 @@ type UtxorpcMempool interface {
 		maxItems int,
 		maxBytes int64,
 	) ([]mempool.MempoolTransaction, int)
+	// PendingOutput returns an output of a pool transaction, or of a
+	// confirmed one the ledger has not applied yet, including one that
+	// another pool transaction spends.
+	PendingOutput(
+		txId lcommon.Blake2b256,
+		index uint32,
+	) (lcommon.TransactionOutput, bool)
 }
 
 // UtxorpcEventBus is the subset of event.EventBus needed by the UTxO RPC

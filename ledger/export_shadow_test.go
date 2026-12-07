@@ -1448,7 +1448,9 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			}
 			ldb := h.ls.LedgerDB()
 			txn := ldb.Begin(t.Context(), true)
-			require.NoError(t, h.mgr.DeferEpochBoundaryCapture(txn, evt))
+			deferred, err := h.mgr.DeferEpochBoundaryCapture(txn, evt)
+			require.NoError(t, err)
+			require.True(t, deferred)
 			txn.Release()
 			h.applyBoundary()
 			txn = ldb.Begin(t.Context(), false)
@@ -1545,7 +1547,7 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			defer txn.Release()
 			require.NoError(
 				t,
-				h.ls.foldRewardCreditsForWithdrawals(t.Context(), tx, txn),
+				h.ls.foldRewardCreditsForWithdrawals(t.Context(), tx, 0, txn),
 			)
 			require.NoError(t, txn.Commit())
 		},
@@ -3770,6 +3772,15 @@ func renderEpochRows(t *testing.T, ldb ledgerdb.LedgerDB) []string {
 		))
 		hi = max(hi, e.EpochId)
 		eraIDs[e.EraId] = true
+	}
+	newest, err := ldb.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	if len(epochs) == 0 {
+		require.Nil(t, newest)
+	} else {
+		require.NotNil(t, newest)
+		require.Equal(t, epochs[len(epochs)-1], *newest)
+		out = append(out, fmt.Sprintf("newest %d", newest.EpochId))
 	}
 	for _, era := range slices.Sorted(maps.Keys(eraIDs)) {
 		inEra, err := ldb.GetEpochsByEra(era, nil)

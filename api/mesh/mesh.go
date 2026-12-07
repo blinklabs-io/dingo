@@ -28,7 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
-	"github.com/blinklabs-io/dingo/internal/httpcors"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
@@ -202,13 +202,9 @@ func (s *Server) Start(ctx context.Context) error {
 
 	server, bindDone, err := s.listener.Publish(func() *http.Server {
 		return &http.Server{
-			Addr: s.config.ListenAddress,
-			Handler: httpcors.Handler(
-				s.handler(),
-				httpcors.Config{
-					AllowedOrigins: s.config.CORSAllowedOrigins,
-				},
-			),
+			Addr:        s.config.ListenAddress,
+			BaseContext: apitracing.BaseContext(ctx),
+			Handler:     s.handler(),
 		}
 	})
 	if err != nil {

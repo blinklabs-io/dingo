@@ -22,6 +22,8 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync/syncconnect"
@@ -31,6 +33,27 @@ import (
 type syncServiceServer struct {
 	syncconnect.UnimplementedSyncServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
+}
+
+// blockRefHashError rejects a block reference whose hash is not a block
+// header hash. Origin, slot 0 with no hash, names no block to fetch but is a
+// point to read or follow the chain from, so allowOrigin admits it.
+func blockRefHashError(slot uint64, hash []byte, allowOrigin bool) error {
+	if len(hash) == lcommon.Blake2b256Size ||
+		(allowOrigin && slot == 0 && len(hash) == 0) {
+		return nil
+	}
+	return connect.NewError(
+		connect.CodeInvalidArgument,
+		fmt.Errorf(
+			"block ref at slot %d has a %d-byte hash, want %d",
+			slot,
+			len(hash),
+			lcommon.Blake2b256Size,
+		),
+	)
 }
 
 // FetchBlock
@@ -38,6 +61,14 @@ func (s *syncServiceServer) FetchBlock(
 	ctx context.Context,
 	req *connect.Request[sync.FetchBlockRequest],
 ) (*connect.Response[sync.FetchBlockResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	ref := req.Msg.GetRef() // []*BlockRef
 
 	resp := &sync.FetchBlockResponse{}
@@ -69,6 +100,11 @@ func (s *syncServiceServer) FetchBlock(
 	var points []ocommon.Point
 	if len(ref) > 0 {
 		for _, blockRef := range ref {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), false,
+			); err != nil {
+				return nil, err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -93,19 +129,39 @@ func (s *syncServiceServer) FetchBlock(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, readStateContextError(ctxErr)
 			}
+			if errors.Is(err, models.ErrBlockNotFound) {
+				return nil, connect.NewError(
+					connect.CodeNotFound,
+					fmt.Errorf("block not found at slot %d", point.Slot),
+				)
+			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
-		if !budget.fits(len(block.Cbor)) {
+		native, err := nativeBlockBytes(block.Type, block.Cbor)
+		if err != nil {
+			return nil, err
+		}
+		// v1beta repeats the stored block's output bytes as original_cbor,
+		// which the envelope header is not part of, so only the stored bytes
+		// are charged per version and the header once.
+		charge := s.version.storedBytesCharge(len(block.Cbor)) +
+			len(native) - len(block.Cbor)
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(block.Cbor))
-		acb, err := anyChainBlockFromModel(block)
+		budget.add(charge)
+		timestamp, err := s.utxorpc.pointTimestamp(block.Slot, block.Hash)
+		if err != nil {
+			return nil, err
+		}
+		acb, err := anyChainBlock(s.version, block, native, timestamp)
 		if err != nil {
 			return nil, err
 		}
 		resp.Block = append(resp.Block, acb)
 	}
 
+	applyEach(mask, resp.GetBlock())
 	return connect.NewResponse(resp), nil
 }
 
@@ -114,6 +170,14 @@ func (s *syncServiceServer) DumpHistory(
 	ctx context.Context,
 	req *connect.Request[sync.DumpHistoryRequest],
 ) (*connect.Response[sync.DumpHistoryResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	startToken := req.Msg.GetStartToken() // *BlockRef
 	maxItems := req.Msg.GetMaxItems()     // uint32; 0 = omitted in protobuf
 
@@ -151,20 +215,25 @@ func (s *syncServiceServer) DumpHistory(
 	defer release()
 	resp := &sync.DumpHistoryResponse{}
 
+	// start_token names the first block of the page, and next_token the first
+	// block of the following one.
 	var startPoint ocommon.Point
-	inclusive := true
 	if startToken != nil {
+		if err := blockRefHashError(
+			startToken.GetSlot(), startToken.GetHash(), true,
+		); err != nil {
+			return nil, err
+		}
 		startPoint = ocommon.NewPoint(
 			startToken.GetSlot(),
 			startToken.GetHash(),
 		)
-		inclusive = false
 	}
 
 	chainIter, err := s.utxorpc.config.LedgerState.GetChainFromPointContext(
 		ctx,
 		startPoint,
-		inclusive,
+		true,
 	)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
@@ -177,22 +246,28 @@ func (s *syncServiceServer) DumpHistory(
 	}
 	defer chainIter.Cancel()
 
-	blocks, lastModel, hasMore, err := collectDumpHistoryPage(
+	blocks, next, err := collectDumpHistoryPage(
+		s.version,
 		ctx,
 		chainIter,
 		maxItems,
 		defaultItems,
 		s.utxorpc.config.MaxHistoryBytes,
+		s.utxorpc.pointTimestamp,
 	)
 	if err != nil {
 		return nil, s.utxorpc.historyExpiredError(err)
 	}
 	resp.Block = blocks
 
-	if hasMore && lastModel != nil {
-		resp.NextToken = syncBlockRefFromModel(*lastModel)
+	if next != nil {
+		resp.NextToken, err = s.utxorpc.syncBlockRefFromModel(*next)
+		if err != nil {
+			return nil, err
+		}
 	}
 
+	applyEach(mask, resp.GetBlock())
 	return connect.NewResponse(resp), nil
 }
 
@@ -202,6 +277,14 @@ func (s *syncServiceServer) FollowTip(
 	req *connect.Request[sync.FollowTipRequest],
 	stream *connect.ServerStream[sync.FollowTipResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -230,6 +313,11 @@ func (s *syncServiceServer) FollowTip(
 	var points []ocommon.Point
 	if len(intersect) > 0 {
 		for _, blockRef := range intersect {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), true,
+			); err != nil {
+				return err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -251,10 +339,10 @@ func (s *syncServiceServer) FollowTip(
 		return s.utxorpc.historyExpiredError(err)
 	}
 	if point == nil {
-		s.utxorpc.config.Logger.Error(
-			"nil point returned",
+		return connect.NewError(
+			connect.CodeNotFound,
+			errors.New("no intersection found"),
 		)
-		return errors.New("nil point returned")
 	}
 
 	// Create our chain iterator
@@ -272,6 +360,23 @@ func (s *syncServiceServer) FollowTip(
 	}
 
 	defer chainIter.Cancel()
+
+	// Open with a reset to the point the stream follows from: a client that
+	// offered several intersect candidates cannot otherwise tell which one
+	// matched, and one that offered none learns the tip it starts at.
+	resetResp, err := s.followTipResponse(
+		&chain.ChainIteratorResult{Point: *point, Rollback: true},
+		s.utxorpc.config.LedgerState.PrimaryChainTip(),
+	)
+	if err != nil {
+		return s.utxorpc.historyExpiredError(err)
+	}
+	if err := stream.Send(resetResp); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
 
 	peerAddr := req.Peer().Addr
 	var releaseReplay func()
@@ -305,15 +410,16 @@ func (s *syncServiceServer) FollowTip(
 			return s.utxorpc.historyExpiredError(err)
 		}
 		if next != nil {
+			// The tip is the primary chain's, the stage the iterator reads:
+			// the ledger tip lags it while blocks are still being applied.
+			// Read once, it both charges this block and is the tip the
+			// response reports, so the two cannot disagree.
+			tip := s.utxorpc.config.LedgerState.PrimaryChainTip()
 			// A block behind the tip is replayed history and is charged
 			// against the replay limits; a block at the tip is live
-			// following and is not. The tip is the primary chain's, the
-			// stage the iterator reads: the ledger tip lags it while blocks
-			// are still being applied, and blocks in that gap would be
-			// served uncharged. Rollbacks are not charged.
+			// following and is not. Rollbacks are not charged.
 			if !next.Rollback {
-				tipNumber := s.utxorpc.config.LedgerState.PrimaryChainTip().BlockNumber
-				if next.Block.Number < tipNumber {
+				if next.Block.Number < tip.BlockNumber {
 					if !caughtUp && releaseReplay == nil {
 						releaseReplay, err = s.utxorpc.replays.acquireSlot(
 							peerAddr,
@@ -333,10 +439,12 @@ func (s *syncServiceServer) FollowTip(
 					}
 				}
 			}
-			resp, err := s.followTipResponse(next)
+			resp, err := s.followTipResponse(next, tip)
 			if err != nil {
 				return s.utxorpc.historyExpiredError(err)
 			}
+			mask.apply(resp.GetApply())
+			mask.apply(resp.GetUndo())
 
 			err = stream.Send(resp)
 			if err != nil {
@@ -354,49 +462,48 @@ func (s *syncServiceServer) FollowTip(
 }
 
 // followTipResponse builds the FollowTipResponse for one chain iterator
-// result.
+// result, reporting tip as the chain tip after the action.
 //
-// Timestamp is a plain proto3 uint64, the same as height (see blockRefFromTip
-// in blockref.go): a zero beside a non-origin slot asserts the block was
-// produced at the Unix epoch, which a client cannot tell apart from "unknown
-// because SlotToTime failed". So a SlotToTime failure is propagated as an
-// error rather than silently reported as Timestamp 0.
+// A SlotToTime failure is propagated as an error rather than reported as
+// Timestamp 0; see pointTimestamp.
 func (s *syncServiceServer) followTipResponse(
 	next *chain.ChainIteratorResult,
+	tip ochainsync.Tip,
 ) (*sync.FollowTipResponse, error) {
 	var resp *sync.FollowTipResponse
 
 	if next.Rollback {
 		// Chain rolled back - emit Reset action
 		var height uint64
-		var timestamp uint64
 		// Handle rollback-to-origin (genesis) separately
 		// Origin point has slot=0 and empty hash, no block to fetch
 		if next.Point.Slot > 0 || len(next.Point.Hash) > 0 {
-			rollbackBlock, err := s.utxorpc.config.LedgerState.GetBlock(
+			// The reset names a point, not a block, so its height comes
+			// from retained metadata: the opening reset can name an
+			// intersect whose body has expired while later blocks remain.
+			number, err := s.utxorpc.config.LedgerState.BlockNumberAtPoint(
 				next.Point,
 			)
 			if err != nil {
 				s.utxorpc.config.Logger.Error(
-					"failed to get rollback block",
+					"failed to get reset block number",
 					"error", err,
 				)
 				return nil, err
 			}
-			height = rollbackBlock.Number
-			// Convert slot to timestamp (milliseconds)
-			slotTime, err := s.utxorpc.config.LedgerState.SlotToTime(
-				next.Point.Slot,
+			height = number
+		}
+		timestamp, err := s.utxorpc.pointTimestamp(
+			next.Point.Slot,
+			next.Point.Hash,
+		)
+		if err != nil {
+			s.utxorpc.config.Logger.Error(
+				"failed to convert rollback slot to time",
+				"error", err,
+				"slot", next.Point.Slot,
 			)
-			if err != nil {
-				s.utxorpc.config.Logger.Error(
-					"failed to convert rollback slot to time",
-					"error", err,
-					"slot", next.Point.Slot,
-				)
-				return nil, err
-			}
-			timestamp = uint64(slotTime.UnixMilli())
+			return nil, err
 		}
 		resp = &sync.FollowTipResponse{
 			Action: &sync.FollowTipResponse_Reset_{
@@ -421,17 +528,35 @@ func (s *syncServiceServer) followTipResponse(
 			)
 			return nil, err
 		}
-		tmpBlock, err := block.Utxorpc()
+		tmpBlock, err := s.version.cardanoBlock(block)
 		if err != nil {
 			return nil, fmt.Errorf("convert block: %w", err)
 		}
-		canonicalizeBlockAssets(tmpBlock)
+		timestamp, err := s.utxorpc.pointTimestamp(
+			next.Point.Slot,
+			next.Point.Hash,
+		)
+		if err != nil {
+			s.utxorpc.config.Logger.Error(
+				"failed to convert block slot to time",
+				"error", err,
+				"slot", next.Point.Slot,
+			)
+			return nil, err
+		}
+		if tmpBlock != nil {
+			tmpBlock.Timestamp = timestamp
+		}
+		native, err := nativeBlockBytes(next.Block.Type, next.Block.Cbor)
+		if err != nil {
+			return nil, err
+		}
 		var acb sync.AnyChainBlock
 		acbc := sync.AnyChainBlock_Cardano{
 			Cardano: tmpBlock,
 		}
 		acb.Chain = &acbc
-		acb.NativeBytes = next.Block.Cbor
+		acb.NativeBytes = native
 		resp = &sync.FollowTipResponse{
 			Action: &sync.FollowTipResponse_Apply{
 				Apply: &acb,
@@ -439,11 +564,7 @@ func (s *syncServiceServer) followTipResponse(
 		}
 	}
 
-	// Populate Tip field with current chain tip
-	tip := s.utxorpc.config.LedgerState.Tip()
-	tipTime, err := s.utxorpc.config.LedgerState.SlotToTime(
-		tip.Point.Slot,
-	)
+	tipRef, err := s.utxorpc.blockRefFromTip(tip)
 	if err != nil {
 		s.utxorpc.config.Logger.Error(
 			"failed to convert tip slot to time",
@@ -453,10 +574,10 @@ func (s *syncServiceServer) followTipResponse(
 		return nil, err
 	}
 	resp.Tip = &sync.BlockRef{
-		Slot:      tip.Point.Slot,
-		Hash:      tip.Point.Hash,
-		Height:    tip.BlockNumber,
-		Timestamp: uint64(tipTime.UnixMilli()),
+		Slot:      tipRef.Slot,
+		Hash:      tipRef.Hash,
+		Height:    tipRef.Height,
+		Timestamp: tipRef.Timestamp,
 	}
 
 	return resp, nil
@@ -470,12 +591,16 @@ func (s *syncServiceServer) ReadTip(
 	s.utxorpc.config.Logger.Info("Got a ReadTip request")
 	resp := &sync.ReadTipResponse{}
 
-	br := blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	if err != nil {
+		return nil, err
+	}
 
 	resp.Tip = &sync.BlockRef{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 
 	return connect.NewResponse(resp), nil

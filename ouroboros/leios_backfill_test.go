@@ -204,7 +204,7 @@ func TestLeiosBackfillPrefersActivePeerThatSuppliedPoint(t *testing.T) {
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "first", "active", "third")
 	first, active, third := peers[0], peers[1], peers[2]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.Point{Slot: 200, Hash: []byte{0x04, 0x05}}
@@ -232,7 +232,7 @@ func TestLeiosBackfillKeepsFallbackWhenActivePeerDidNotSupplyPoint(
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "proven", "active", "fresh")
 	proven, active, fresh := peers[0], peers[1], peers[2]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	order := []ouroboros.ConnectionId{proven.Id(), fresh.Id(), active.Id()}
@@ -249,7 +249,7 @@ func TestLeiosBackfillPointSelectorUsesActiveAnnouncingPeer(t *testing.T) {
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "first", "active", "third")
 	first, active, third := peers[0], peers[1], peers[2]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{
 		ConnManager:    cm,
@@ -283,7 +283,7 @@ func TestLeiosBackfillPointSelectorKeepsFallbackWithoutActiveAnnouncement(
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "first", "active")
 	first, active := peers[0], peers[1]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{
 		ConnManager:    cm,
@@ -317,7 +317,7 @@ func TestLeiosBackfillPreferenceKeepsAnnouncingConnectionLifetime(
 	first := newLeiosFetchConversationWithAddrs(t, local, remote)
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
 	require.True(t, cm.AddConnection(first, false, "active"))
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(first.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.Point{Slot: 200, Hash: []byte{0x04, 0x05}}
@@ -631,7 +631,7 @@ func TestBackfillFinalRelayGetsRemainingBudgetAfterPromotion(t *testing.T) {
 		fakeConnAddr("dropped-remote"),
 	)
 	t.Cleanup(func() { _ = dropped.Close(context.Background()) })
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(peers[0].Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})
@@ -688,7 +688,7 @@ func TestBackfillLoopTriesReplacementAtFallbackPosition(t *testing.T) {
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(first.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})

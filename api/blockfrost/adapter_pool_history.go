@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -160,9 +161,20 @@ func (a *NodeAdapter) PoolHistory(
 				"active stake of epoch %d: %w", epoch, ErrHistoryNotRetained,
 			)
 		}
+		var rewards, fees uint64
+		if row.RewardsCalculated {
+			if row.PoolMargin == nil {
+				return nil, 0, fmt.Errorf(
+					"pool parameters of epoch %d rewards: %w",
+					epoch, ErrHistoryNotRetained,
+				)
+			}
+			rewards = row.Rewards
+			fees = poolOperatorFees(rewards, row.PoolCost, row.PoolMargin)
+		}
 		activeSize := 0.0
 		if row.TotalActiveStake > 0 {
-			activeSize = float64(row.Stake) / float64(row.TotalActiveStake)
+			activeSize = stakeRatio(row.Stake, 1, row.TotalActiveStake)
 		}
 		ret = append(ret, PoolHistoryInfo{
 			Epoch:           epoch,
@@ -170,11 +182,28 @@ func (a *NodeAdapter) PoolHistory(
 			ActiveStake:     strconv.FormatUint(row.Stake, 10),
 			ActiveSize:      activeSize,
 			DelegatorsCount: row.DelegatorCount,
-			Rewards:         strconv.FormatUint(row.MemberRewards, 10),
-			Fees:            strconv.FormatUint(row.LeaderRewards, 10),
+			Rewards:         strconv.FormatUint(rewards, 10),
+			Fees:            strconv.FormatUint(fees, 10),
 		})
 	}
 	return ret, total, nil
+}
+
+// poolOperatorFees is the operator's share of a pool's epoch rewards as
+// Blockfrost reports it: the fixed cost plus the margin of the remainder,
+// rounded down, and never more than the rewards themselves. It differs from
+// the ledger leader reward, which also pays the owners' member share.
+func poolOperatorFees(rewards, cost uint64, margin *big.Rat) uint64 {
+	if rewards <= cost {
+		return rewards
+	}
+	share := new(big.Rat).Mul(new(big.Rat).SetUint64(rewards-cost), margin)
+	// share is non-negative, so truncating division is the floor.
+	extra := new(big.Int).Quo(share.Num(), share.Denom())
+	if !extra.IsUint64() || extra.Uint64() > rewards-cost {
+		return rewards
+	}
+	return cost + extra.Uint64()
 }
 
 // PoolRelays returns the relays of the pool's latest registration.

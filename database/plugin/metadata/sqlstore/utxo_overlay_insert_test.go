@@ -115,7 +115,7 @@ func TestSQLiteOverlayInsertReducesStatementsWithSameRows(t *testing.T) {
 		t.Run(fmt.Sprint(tracing), func(t *testing.T) {
 			t.Parallel()
 			states := make([]string, 2)
-			for i, limit := range []int{0, 2047} {
+			for i, limit := range []int{0, MaxSQLiteOverlayInsertRows} {
 				store, metrics := newOverlayInsertStore(t, tracing, limit)
 				require.NoError(
 					t,
@@ -123,9 +123,9 @@ func TestSQLiteOverlayInsertReducesStatementsWithSameRows(t *testing.T) {
 				)
 				count := overlayInsertStatementCount(t, metrics)
 				if limit == 0 {
-					require.Equal(t, uint64(108), count)
+					require.Equal(t, uint64(125), count)
 				} else {
-					require.Equal(t, uint64(5), count)
+					require.Equal(t, uint64(4), count)
 				}
 				states[i] = overlayStoreState(t, store)
 				var fkViolation any
@@ -143,7 +143,7 @@ func TestSQLiteOverlayInsertReducesStatementsWithSameRows(t *testing.T) {
 
 func TestSQLiteOverlayInsertRespectsRuntimeLimit(t *testing.T) {
 	t.Parallel()
-	store, metrics := newOverlayInsertStore(t, false, 2047)
+	store, metrics := newOverlayInsertStore(t, false, MaxSQLiteOverlayInsertRows)
 	limitSQLiteVariableNumber(t, store.writeDB, 999)
 	require.NoError(
 		t,
@@ -163,7 +163,7 @@ func TestSQLiteOverlayInsertPreservesTriggerBoundaries(t *testing.T) {
 	for _, temporary := range []bool{false, true} {
 		t.Run(fmt.Sprint(temporary), func(t *testing.T) {
 			t.Parallel()
-			store, metrics := newOverlayInsertStore(t, false, 2047)
+			store, metrics := newOverlayInsertStore(t, false, MaxSQLiteOverlayInsertRows)
 			_, err := store.writeDB.Exec(
 				"CREATE TABLE output_audit (utxo_id INTEGER, prior_changes INTEGER)",
 			)
@@ -196,8 +196,8 @@ INSERT INTO output_audit VALUES (new.id, changes()); END`,
 				var id, changes int
 				require.NoError(t, rows.Scan(&id, &changes))
 				require.Equal(t, i, id)
-				want := 76
-				if i <= 76 {
+				want := 66
+				if i <= 66 {
 					want = 1
 				}
 				require.Equal(t, want, changes)
@@ -211,7 +211,7 @@ INSERT INTO output_audit VALUES (new.id, changes()); END`,
 
 func TestSQLiteOverlayInsertRechecksTemporarySchema(t *testing.T) {
 	t.Parallel()
-	store, metrics := newOverlayInsertStore(t, false, 2047)
+	store, metrics := newOverlayInsertStore(t, false, MaxSQLiteOverlayInsertRows)
 	txn := store.Transaction(t.Context())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	db, ctx, err := store.dbFromTxn(txn)
@@ -316,7 +316,7 @@ func TestSQLiteOverlayInsertConflictsOnlyWithTheExactImportedOutput(t *testing.T
 
 func TestSQLiteOverlayInsertKeepsConflictAndCancellationRollback(t *testing.T) {
 	t.Parallel()
-	store, _ := newOverlayInsertStore(t, false, 2047)
+	store, _ := newOverlayInsertStore(t, false, MaxSQLiteOverlayInsertRows)
 	outputs := overlayInsertOutputs(1, 4096)
 	outputs[3000].model.TxId = outputs[0].model.TxId
 	outputs[3000].model.OutputIdx = outputs[0].model.OutputIdx
@@ -351,9 +351,9 @@ func TestSQLiteOverlayInsertKeepsConflictAndCancellationRollback(t *testing.T) {
 }
 
 func BenchmarkSQLiteOverlayInsertWidth(b *testing.B) {
-	for _, count := range []int{63, 256, 2047, 8192} {
+	for _, count := range []int{59, 256, MaxSQLiteOverlayInsertRows, 8192} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
-			store, _ := newOverlayInsertStore(b, false, 2047)
+			store, _ := newOverlayInsertStore(b, false, MaxSQLiteOverlayInsertRows)
 			outputs := overlayInsertOutputs(1, count)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -384,7 +384,7 @@ func BenchmarkSQLiteOverlayInsertWidth(b *testing.B) {
 func TestSQLiteOverlayInsertOptInAndBound(t *testing.T) {
 	t.Parallel()
 	store, _ := newOverlayInsertStore(t, false, 0)
-	for _, limit := range []int{-1, 2048} {
+	for _, limit := range []int{-1, MaxSQLiteOverlayInsertRows + 1} {
 		_, err := New(
 			Config{
 				WriteDB:                 store.writeDB,
@@ -397,36 +397,36 @@ func TestSQLiteOverlayInsertOptInAndBound(t *testing.T) {
 	for _, dialect := range []Dialect{PostgresDialect(), MySQLDialect()} {
 		_, err := New(Config{
 			WriteDB: store.writeDB, Dialect: dialect,
-			SQLiteOverlayInsertRows: 2047,
+			SQLiteOverlayInsertRows: MaxSQLiteOverlayInsertRows,
 		})
 		require.ErrorContains(t, err, "wider overlay inserts require SQLite")
 	}
 	rows, err := store.overlayInsertRows(t.Context(), store.writeDB, 8192)
 	require.NoError(t, err)
-	require.Equal(t, 76, rows)
-	store.sqliteOverlayInsertRows = 2047
+	require.Equal(t, 66, rows)
+	store.sqliteOverlayInsertRows = MaxSQLiteOverlayInsertRows
 	rows, err = store.overlayInsertRows(t.Context(), store.writeDB, 8192)
 	require.NoError(t, err)
 	require.Equal(
 		t,
-		76,
+		66,
 		rows,
 		"a pool does not pin the probe and insert to one connection",
 	)
 	for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded} {
 		rows, err = overlayInsertFallback(
 			t.Context(),
-			76,
+			66,
 			fmt.Errorf("probe: %w", ctxErr),
 		)
-		require.Equal(t, 76, rows)
+		require.Equal(t, 66, rows)
 		require.ErrorIs(t, err, ctxErr)
 	}
 	rows, err = overlayInsertFallback(
 		t.Context(),
-		76,
+		66,
 		errors.New("unsupported probe"),
 	)
 	require.NoError(t, err)
-	require.Equal(t, 76, rows)
+	require.Equal(t, 66, rows)
 }

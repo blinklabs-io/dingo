@@ -16,27 +16,38 @@ package utxorpc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	pdata "github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
+	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
+	betasubmit "github.com/utxorpc/go-codegen/utxorpc/v1beta/submit"
 )
 
 type evalTxLedgerStub struct {
 	UtxorpcLedgerState
 
 	redeemers map[lcommon.RedeemerKey]lcommon.ExUnits
+	err       error
 }
 
 func (s *evalTxLedgerStub) EvaluateTxContext(
 	context.Context,
 	lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	if s.err != nil {
+		return 0, lcommon.ExUnits{}, nil, s.err
+	}
 	return 1, lcommon.ExUnits{Memory: 3, Steps: 3}, s.redeemers, nil
 }
 
@@ -78,6 +89,317 @@ func TestEvalTxOmitsRedeemerPurposesOutsideSchema(t *testing.T) {
 	require.Empty(t, report.GetErrors())
 	require.Len(t, report.GetRedeemers(), 1)
 	r := report.GetRedeemers()[0]
-	require.Equal(t, cardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND, r.GetPurpose())
+	require.Equal(
+		t,
+		cardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+		r.GetPurpose(),
+	)
 	require.Equal(t, uint64(1), r.GetExUnits().GetSteps())
+}
+
+// buildThreeSpendRedeemerTx returns a Conway transaction with three spend
+// redeemers whose witness map lists them out of index order, and the CBOR of
+// each redeemer's data by index.
+func buildThreeSpendRedeemerTx(t *testing.T) ([]byte, [][]byte) {
+	t.Helper()
+	inputs := make([]any, 0, 3)
+	for i := range 3 {
+		txHash := make([]byte, 32)
+		txHash[0] = byte(0x40 + i)
+		inputs = append(inputs, []any{txHash, uint64(0)})
+	}
+	bodyCbor, err := cbor.Encode(map[uint]any{
+		0: cbor.Tag{Number: 258, Content: inputs},
+		1: []any{[]any{
+			append([]byte{0x61}, make([]byte, 28)...),
+			uint64(1000000),
+		}},
+		2: uint64(200000),
+	})
+	require.NoError(t, err)
+
+	dataCbor := make([][]byte, 3)
+	for i := range dataCbor {
+		dataCbor[i], err = pdata.Encode(
+			pdata.NewByteString([]byte{byte(0x10 + i), 0x01}),
+		)
+		require.NoError(t, err)
+	}
+	redeemerMapCbor := []byte{0xa3}
+	for _, idx := range []uint64{2, 0, 1} {
+		keyCbor, err := cbor.Encode([]uint64{0, idx})
+		require.NoError(t, err)
+		valCbor, err := cbor.Encode([]any{
+			cbor.RawMessage(dataCbor[idx]),
+			[]any{uint64(1_000), uint64(50_000)},
+		})
+		require.NoError(t, err)
+		redeemerMapCbor = append(redeemerMapCbor, keyCbor...)
+		redeemerMapCbor = append(redeemerMapCbor, valCbor...)
+	}
+
+	txCbor := []byte{0x84}
+	txCbor = append(txCbor, bodyCbor...)
+	txCbor = append(txCbor, 0xa1, 0x05)
+	txCbor = append(txCbor, redeemerMapCbor...)
+	txCbor = append(txCbor, 0xf5, 0xf6)
+	return txCbor, dataCbor
+}
+
+// cardano-node lists EvalTx redeemers in (purpose, index) order on every
+// call and carries each redeemer's data CBOR as original_cbor.
+func TestEvalTxRedeemersOrderedWithOriginalCbor(t *testing.T) {
+	t.Parallel()
+	txCbor, dataCbor := buildThreeSpendRedeemerTx(t)
+	stub := &evalTxLedgerStub{
+		redeemers: map[lcommon.RedeemerKey]lcommon.ExUnits{
+			{Tag: lcommon.RedeemerTagMint, Index: 0}:  {Memory: 4, Steps: 4},
+			{Tag: lcommon.RedeemerTagSpend, Index: 2}: {Memory: 3, Steps: 3},
+			{Tag: lcommon.RedeemerTagSpend, Index: 0}: {Memory: 1, Steps: 1},
+			{Tag: lcommon.RedeemerTagSpend, Index: 1}: {Memory: 2, Steps: 2},
+		},
+	}
+	srv := &submitServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
+		Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		LedgerState:   stub,
+		QueryDatabase: stubQueryDB(stub),
+	})}
+
+	// Go randomizes map iteration, so a single call can pass by chance.
+	for range 32 {
+		out, err := srv.EvalTx(
+			context.Background(),
+			connect.NewRequest(&submit.EvalTxRequest{
+				Tx: &submit.AnyChainTx{
+					Type: &submit.AnyChainTx_Raw{Raw: txCbor},
+				},
+			}),
+		)
+		require.NoError(t, err)
+		redeemers := out.Msg.GetReport().GetCardano().GetRedeemers()
+		require.Len(t, redeemers, 4)
+		for i, r := range redeemers[:3] {
+			require.Equal(
+				t,
+				cardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+				r.GetPurpose(),
+			)
+			require.Equal(t, uint32(i), r.GetIndex()) // #nosec G115
+			require.Equal(t, uint64(i+1), r.GetExUnits().GetSteps())
+			require.Equal(t, dataCbor[i], r.GetOriginalCbor())
+		}
+		require.Equal(
+			t,
+			cardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT,
+			redeemers[3].GetPurpose(),
+		)
+		// The transaction carries no mint redeemer, so there is no data.
+		require.Empty(t, redeemers[3].GetOriginalCbor())
+	}
+}
+
+// evalTxWithError runs EvalTx with an evaluator failing with evalErr and
+// returns the report in both schema versions.
+func evalTxWithError(
+	t *testing.T,
+	evalErr error,
+) (*cardano.TxEval, *betacardano.TxEval) {
+	t.Helper()
+	txCbor, _ := buildThreeSpendRedeemerTx(t)
+	stub := &evalTxLedgerStub{err: evalErr}
+	var alpha *cardano.TxEval
+	var beta *betacardano.TxEval
+	for _, version := range []wireVersion{wireV1Alpha, wireV1Beta} {
+		srv := &submitServiceServer{
+			utxorpc: NewUtxorpc(UtxorpcConfig{
+				Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				LedgerState:   stub,
+				QueryDatabase: stubQueryDB(stub),
+			}),
+			version: version,
+		}
+		out, err := srv.EvalTx(
+			context.Background(),
+			connect.NewRequest(&submit.EvalTxRequest{
+				Tx: &submit.AnyChainTx{
+					Type: &submit.AnyChainTx_Raw{Raw: txCbor},
+				},
+			}),
+		)
+		require.NoError(t, err)
+		if version == wireV1Alpha {
+			alpha = out.Msg.GetReport().GetCardano()
+			continue
+		}
+		converted, err := alphaToBetaMessage(out.Msg)
+		require.NoError(t, err)
+		resp, ok := converted.(*betasubmit.EvalTxResponse)
+		require.True(t, ok, "converted to %T", converted)
+		beta = resp.GetReport().GetCardano()
+	}
+	return alpha, beta
+}
+
+// cardano-node evaluates every redeemer: a failure is reported against the
+// redeemer that failed, and the redeemers that succeeded keep their units.
+func TestEvalTxReportsFailedRedeemerAndEvaluatedRedeemers(t *testing.T) {
+	t.Parallel()
+	spend := func(i uint32) lcommon.RedeemerKey {
+		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: i}
+	}
+	alpha, beta := evalTxWithError(t, fmt.Errorf(
+		"TX abc failed evaluation: %w",
+		&eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{{
+				Key: spend(1),
+				Err: errors.New("execute script: error explicitly called"),
+			}},
+			Evaluated: map[lcommon.RedeemerKey]lcommon.ExUnits{
+				spend(0): {Memory: 500, Steps: 64100},
+			},
+		},
+	))
+
+	require.Len(t, alpha.GetErrors(), 1)
+	require.Contains(t, alpha.GetErrors()[0].GetMsg(), "spend redeemer 1: ")
+	require.Contains(
+		t,
+		alpha.GetErrors()[0].GetMsg(),
+		"error explicitly called",
+	)
+	require.Len(t, alpha.GetRedeemers(), 1)
+	require.Equal(
+		t,
+		cardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+		alpha.GetRedeemers()[0].GetPurpose(),
+	)
+	require.Zero(t, alpha.GetRedeemers()[0].GetIndex())
+	require.Equal(
+		t,
+		uint64(64100),
+		alpha.GetRedeemers()[0].GetExUnits().GetSteps(),
+	)
+	require.Equal(
+		t,
+		uint64(500),
+		alpha.GetRedeemers()[0].GetExUnits().GetMemory(),
+	)
+
+	require.Len(t, beta.GetErrors(), 1)
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+		beta.GetErrors()[0].GetPurpose(),
+	)
+	require.Equal(t, uint32(1), beta.GetErrors()[0].GetIndex())
+	require.Contains(t, beta.GetErrors()[0].GetMsg(), "error explicitly called")
+	require.Len(t, beta.GetRedeemers(), 1)
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+		beta.GetRedeemers()[0].GetPurpose(),
+	)
+	require.Zero(t, beta.GetRedeemers()[0].GetIndex())
+	require.Equal(
+		t,
+		uint64(64100),
+		beta.GetRedeemers()[0].GetExUnits().GetSteps(),
+	)
+}
+
+func TestEvalTxReportsSingleFailedSpend(t *testing.T) {
+	t.Parallel()
+	alpha, beta := evalTxWithError(t, &eras.RedeemerEvaluationError{
+		Failures: []eras.RedeemerFailure{{
+			Key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 0},
+			Err: errors.New("execute script: error explicitly called"),
+		}},
+	})
+
+	require.Len(t, alpha.GetErrors(), 1)
+	require.Contains(t, alpha.GetErrors()[0].GetMsg(), "spend redeemer 0: ")
+	require.Empty(t, alpha.GetRedeemers())
+	require.Len(t, beta.GetErrors(), 1)
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND,
+		beta.GetErrors()[0].GetPurpose(),
+	)
+	require.Zero(t, beta.GetErrors()[0].GetIndex())
+	require.Empty(t, beta.GetRedeemers())
+}
+
+// An evaluation error no redeemer caused stays unattributed.
+func TestEvalTxNonRedeemerErrorIsUnspecified(t *testing.T) {
+	t.Parallel()
+	alpha, beta := evalTxWithError(t, errors.New("input not found"))
+
+	require.Len(t, alpha.GetErrors(), 1)
+	require.Equal(t, "input not found", alpha.GetErrors()[0].GetMsg())
+	require.Len(t, beta.GetErrors(), 1)
+	require.Equal(
+		t,
+		betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
+		beta.GetErrors()[0].GetPurpose(),
+	)
+	require.Empty(t, beta.GetRedeemers())
+}
+
+// cardano-node reports the fee and the succeeded redeemers' total units of a
+// transaction whose redeemers do not all succeed, alongside the errors.
+func TestEvalTxReportsFeeWhenRedeemersFail(t *testing.T) {
+	t.Parallel()
+	spend := func(i uint32) lcommon.RedeemerKey {
+		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: i}
+	}
+	alpha, beta := evalTxWithError(t, &eras.RedeemerEvaluationError{
+		Failures: []eras.RedeemerFailure{
+			{
+				Key: spend(0),
+				Err: errors.New("script context: redeemer points to nothing"),
+			},
+			{
+				Key: spend(5),
+				Err: errors.New("redeemer points to nothing"),
+			},
+		},
+		Fee: 170035,
+	})
+	require.Len(t, alpha.GetErrors(), 2)
+	require.Equal(t, int64(170035), alpha.GetFee().GetInt())
+	require.NotNil(t, alpha.GetExUnits())
+	require.Zero(t, alpha.GetExUnits().GetSteps())
+	require.Len(t, beta.GetErrors(), 2)
+	require.Equal(t, int64(170035), beta.GetFee().GetInt())
+	require.NotNil(t, beta.GetExUnits())
+
+	alpha, beta = evalTxWithError(t, &eras.RedeemerEvaluationError{
+		Failures: []eras.RedeemerFailure{{
+			Key: spend(1),
+			Err: errors.New("execute script: error explicitly called"),
+		}},
+		Evaluated: map[lcommon.RedeemerKey]lcommon.ExUnits{
+			spend(0): {Memory: 500, Steps: 64100},
+		},
+		Fee:     180000,
+		ExUnits: lcommon.ExUnits{Memory: 500, Steps: 64100},
+	})
+	require.Equal(t, int64(180000), alpha.GetFee().GetInt())
+	require.Equal(t, uint64(64100), alpha.GetExUnits().GetSteps())
+	require.Equal(t, uint64(500), alpha.GetExUnits().GetMemory())
+	require.Len(t, alpha.GetRedeemers(), 1)
+	require.Equal(t, int64(180000), beta.GetFee().GetInt())
+	require.Equal(t, uint64(64100), beta.GetExUnits().GetSteps())
+	require.Equal(t, uint64(500), beta.GetExUnits().GetMemory())
+	require.Len(t, beta.GetRedeemers(), 1)
+}
+
+// A failure no redeemer caused leaves nothing to price.
+func TestEvalTxNonRedeemerErrorHasNoFee(t *testing.T) {
+	t.Parallel()
+	alpha, beta := evalTxWithError(t, errors.New("input not found"))
+	require.Nil(t, alpha.GetFee())
+	require.Nil(t, alpha.GetExUnits())
+	require.Nil(t, beta.GetFee())
+	require.Nil(t, beta.GetExUnits())
 }

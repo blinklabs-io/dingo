@@ -37,6 +37,8 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // DeriveConfig is the configuration the epoch-boundary computation reads. It
@@ -54,7 +56,6 @@ type DeriveConfig struct {
 	FullPotRewardsEnabled      bool
 	DelegatorInactivityEnabled bool
 	DelegatorInactivity        uint64
-	WarmGenesisStake           bool
 }
 
 // Deriver derives the ledger facts of the IndexerDB. It is the second host
@@ -84,6 +85,12 @@ type Deriver struct {
 	affected []models.StakeCredentialRef
 	cur      *models.Epoch
 	loaded   bool
+	// indexed is the newest block indexed in the batch, nil before the batch
+	// indexes one.
+	indexed *ochainsync.Tip
+	// precompute is the reward round being computed ahead of the boundary
+	// that applies it.
+	precompute rewardPrecompute
 }
 
 // NewDeriver builds the deriver over the IndexerDB.
@@ -94,7 +101,7 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	// A deriver with no node config can still remove facts, which is all a
 	// writer that only rolls the IndexerDB back does.
 	d := &Deriver{cfg: cfg, db: db, adapter: dbadapter.New(db)}
-	d.ldb = d.adapter
+	d.ldb = indexedTipDB{LedgerDB: d.adapter, d: d}
 	d.eraList = cfg.Eras
 	if d.eraList == nil {
 		d.eraList = eras.ErasWithDijkstra
@@ -108,7 +115,6 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 		FullPotRewardsEnabled:      cfg.FullPotRewardsEnabled,
 		DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
 		DelegatorInactivity:        cfg.DelegatorInactivity,
-		WarmGenesisStake:           cfg.WarmGenesisStake,
 		FatalErrorFunc:             func(error) {},
 		HaltError:                  errDeriveHalt,
 	}, deriveHost{d: d})
@@ -121,27 +127,60 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	return d, nil
 }
 
+// indexedTipDB is the ledger database the epoch engine reads, with the tip
+// being the newest block the writer indexed in the batch being written. The
+// writer stores the tip once per batch, after every block of it, so a boundary
+// crossed inside a batch would otherwise read the tip of an earlier batch: the
+// reward update of the epoch it closes is skipped when that tip precedes the
+// update's start window, and its credits never reach the accounts. Before the
+// batch has indexed a block the stored tip is the previous batch's last block,
+// which is the newest indexed block.
+type indexedTipDB struct {
+	ledgerdb.LedgerDB
+	d *Deriver
+}
+
+func (db indexedTipDB) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
+	if db.d.indexed != nil {
+		return *db.d.indexed, nil
+	}
+	return db.d.adapter.GetTip(txn)
+}
+
+// BeginBatch prepares the deriver for the blocks of one writer transaction. It
+// folds every credit of the credited rounds old enough to leave unfolded, so
+// the unfolded credits the readers add stay the newest rounds' alone.
+func (d *Deriver) BeginBatch(ctx context.Context, txn *database.Txn) error {
+	d.indexed = nil
+	return d.compactRewardCredits(ctx, txn)
+}
+
+// Indexed records the newest block the writer indexed in the batch.
+func (d *Deriver) Indexed(block models.Block) {
+	d.indexed = &ochainsync.Tip{
+		Point:       ocommon.Point{Slot: block.Slot, Hash: block.Hash},
+		BlockNumber: block.Number,
+	}
+}
+
 var errDeriveHalt = errors.New("indexer: epoch boundary cannot be derived")
 
 // Reset drops the epoch the deriver holds, so the next batch reads it again.
 // The writer calls it whenever a transaction fails or rows are rolled back.
 func (d *Deriver) Reset() {
-	d.cur, d.loaded = nil, false
+	d.cur, d.loaded, d.indexed = nil, false, nil
+	d.precompute = rewardPrecompute{}
 }
 
 func (d *Deriver) load(txn *database.Txn) error {
 	if d.loaded {
 		return nil
 	}
-	epochs, err := d.ldb.GetEpochs(txn)
+	last, err := d.ldb.GetLatestEpoch(txn)
 	if err != nil {
-		return fmt.Errorf("read epochs: %w", err)
+		return fmt.Errorf("read latest epoch: %w", err)
 	}
-	d.cur = nil
-	if len(epochs) > 0 {
-		last := epochs[len(epochs)-1]
-		d.cur = &last
-	}
+	d.cur = last
 	d.loaded = true
 	return nil
 }
@@ -493,6 +532,15 @@ func (d *Deriver) successorEpoch(
 		BoundarySlot:  boundary,
 		SnapshotSlot:  boundary - 1,
 	}
+	// The SNAP-point read, from the live reward-stake aggregate the block
+	// rows maintain: its cost does not grow with the chain's history. The
+	// RATIFY tally and the snapshot capture below take it from the manager.
+	// A Dijkstra boundary reads it after enactment instead.
+	if currentEra.Id < eras.DijkstraEraDesc.Id {
+		if err := d.snap.ComputeEpochBoundarySnapshot(ctx, txn, evt); err != nil {
+			return fmt.Errorf("compute epoch %d snapshot: %w", newEpoch, err)
+		}
+	}
 	dijkstra := currentEra.Id >= eras.DijkstraEraDesc.Id
 	var spo *governance.SPOVotingState
 	if !dijkstra {
@@ -614,6 +662,12 @@ func (d *Deriver) successorEpoch(
 	evt.EpochNonce = nonce
 	evt.ProtocolVersion = protocolMajor(newPParams)
 	if afterEnactment {
+		// Dijkstra's SNAP follows POOLREAP, enactment and HARDFORK, so its read
+		// is taken here, replacing the one above, which only a Conway rule
+		// set's SNAP point wants.
+		if err := d.snap.ComputeEpochBoundarySnapshot(ctx, txn, evt); err != nil {
+			return fmt.Errorf("compute epoch %d snapshot: %w", newEpoch, err)
+		}
 		if spo, err = d.spoState(ctx, txn, evt, currentEra.Id); err != nil {
 			return err
 		}
@@ -630,10 +684,9 @@ func (d *Deriver) successorEpoch(
 	return nil
 }
 
-// spoState is the pool stake the boundary's RATIFY tallies. It reads the
-// distribution from the IndexerDB's history as of the boundary rather than
-// from a live aggregate, which a replay that has not reached the end of the
-// chain does not keep.
+// spoState is the pool stake the boundary's RATIFY tallies. It takes the
+// SNAP-point distribution the boundary computed, and reconstructs it from the
+// IndexerDB's history only where a stake rule changes at the boundary.
 func (d *Deriver) spoState(
 	ctx context.Context,
 	txn *database.Txn,
@@ -660,6 +713,11 @@ func (d *Deriver) transition(
 	newEpoch, boundary uint64,
 ) (lcommon.ProtocolParameters, eras.EraDesc, []uint, error) {
 	working, workingEra := pparams, from
+	// A source-era update can raise the major version at the same boundary
+	// as the era hop, so the change is measured from the parameters in force
+	// before that update, not from the updated ones. The update rewrites the
+	// parameters in place, so the version is copied out first.
+	priorMajor, priorErr := protocolVersionMajor(pparams)
 	if from.Id != eras.ByronEraDesc.Id {
 		if pparams == nil {
 			return nil, from, nil, fmt.Errorf(
@@ -690,11 +748,11 @@ func (d *Deriver) transition(
 			if err := d.setPParams(txn, translated, boundary, newEpoch, id); err != nil {
 				return nil, from, nil, err
 			}
-			if majorChanged(working, translated) {
-				if v, err := epochengine.GetProtocolVersion(translated); err == nil {
-					majors = append(majors, v.Major)
-				}
+			major, err := protocolVersionMajor(translated)
+			if err == nil && priorErr == nil && major != priorMajor {
+				majors = append(majors, major)
 			}
+			priorMajor, priorErr = major, err
 			working = translated
 		}
 		if err := d.translateGovernance(ctx, txn, workingEra.Id, id); err != nil {
@@ -782,6 +840,14 @@ func majorChanged(before, after lcommon.ProtocolParameters) bool {
 	a, errA := epochengine.GetProtocolVersion(before)
 	b, errB := epochengine.GetProtocolVersion(after)
 	return errA == nil && errB == nil && a.Major != b.Major
+}
+
+func protocolVersionMajor(pp lcommon.ProtocolParameters) (uint, error) {
+	v, err := epochengine.GetProtocolVersion(pp)
+	if err != nil {
+		return 0, err
+	}
+	return v.Major, nil
 }
 
 func protocolMajor(pp lcommon.ProtocolParameters) uint {

@@ -28,7 +28,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
-	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
@@ -62,6 +61,164 @@ func TestRollbackIntentRoundTripsUndoBlocks(t *testing.T) {
 	_, _, pending, err = loadRollbackIntent(db)
 	require.NoError(t, err)
 	require.False(t, pending)
+}
+
+// rawBlockBarrierProbe cancels the add when it checks for cancellation
+// inside the inventory gate. AddRawBlocks has already acquired the chain
+// barrier there, but has yet to open a storage transaction.
+type rawBlockBarrierProbe struct {
+	context.Context
+	cancel  context.CancelFunc
+	checked bool
+}
+
+func (p *rawBlockBarrierProbe) Err() error {
+	if p.checked {
+		p.cancel()
+	}
+	p.checked = true
+	return p.Context.Err()
+}
+
+func TestRollbackIntentRecoveryBeforeRewindLocks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		rewind func(context.Context, *LedgerState, ocommon.Point) error
+	}{
+		{
+			name: "peer rollback",
+			rewind: func(
+				ctx context.Context, ls *LedgerState, point ocommon.Point,
+			) error {
+				return ls.rollbackChainAndStateDeferred(ctx, point, nil)
+			},
+		},
+		{
+			name: "at-tip recovery",
+			rewind: func(
+				_ context.Context, ls *LedgerState, point ocommon.Point,
+			) error {
+				_, err := ls.rollbackPrimaryChainWithinSecurityParam(point)
+				return err
+			},
+		},
+		{
+			name: "windowed recovery",
+			rewind: func(
+				_ context.Context, ls *LedgerState, point ocommon.Point,
+			) error {
+				_, err := ls.rollbackPrimaryChainInSecurityParamWindows(point)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newChainsyncRollbackFixture(t)
+			ls := f.ls
+			ctx := t.Context()
+			block, err := database.BlockByPoint(ctx, ls.db, f.currentTip.Point)
+			require.NoError(t, err)
+			require.NoError(t, persistRollbackIntent(
+				ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
+			))
+			next := testRawBlock(
+				"rollback-intent-test-next", f.currentTip.Point.Slot+1,
+				f.currentTip.BlockNumber+1, f.currentTip.Point.Hash,
+			)
+			require.NoError(
+				t, ls.chain.AddRawBlocks(ctx, []chain.RawBlock{next}),
+			)
+
+			// Probe the locks at the prior intent's ledger mutation without
+			// also re-entering the chain mutation barrier in the fixture.
+			ls.config.ChainManager = nil
+			stop := errors.New("stop after checking rollback intent locks")
+			var fetchUnlocked, chainBarrierUnlocked bool
+			observeLedgerTruncation(ls, func() error {
+				fetchUnlocked = ls.chainsyncBlockfetchMutex.TryLock()
+				if fetchUnlocked {
+					ls.chainsyncBlockfetchMutex.Unlock()
+				}
+				afterBarrier, cancel := context.WithCancel(ctx)
+				defer cancel()
+				probe := &rawBlockBarrierProbe{Context: afterBarrier, cancel: cancel}
+				added := make(chan error, 1)
+				go func() {
+					added <- ls.chain.AddRawBlocks(probe, []chain.RawBlock{next})
+				}()
+				select {
+				case err := <-added:
+					chainBarrierUnlocked = errors.Is(err, context.Canceled)
+				case <-time.After(time.Second):
+				}
+				return stop
+			})
+			require.ErrorIs(t, tc.rewind(ctx, ls, f.currentTip.Point), stop)
+			require.True(
+				t, fetchUnlocked && chainBarrierUnlocked,
+				"intent recovery: fetch lock free=%t, chain barrier free=%t",
+				fetchUnlocked, chainBarrierUnlocked,
+			)
+		})
+	}
+}
+
+// A windowed step that leaves its intent pending while the chain has grown past
+// the next target must settle that intent and read the tip again, not fail the
+// descent with an intent conflict.
+func TestWindowedRewindSettlesIntentLeftByEarlierStep(t *testing.T) {
+	t.Parallel()
+	f := newChainsyncRollbackFixture(t)
+	ls := f.ls
+	ctx := t.Context()
+	block, err := database.BlockByPoint(ctx, ls.db, f.currentTip.Point)
+	require.NoError(t, err)
+	next := testRawBlock(
+		"windowed-intent-next", f.currentTip.Point.Slot+1,
+		f.currentTip.BlockNumber+1, f.currentTip.Point.Hash,
+	)
+	require.NoError(t, ls.chain.AddRawBlocks(ctx, []chain.RawBlock{next}))
+	// The final rewind has an applied block to undo, so it has to
+	// consult the newly persisted intent after reading the durable tip.
+	applied := ochainsync.Tip{
+		Point:       ocommon.NewPoint(next.Slot, next.Hash),
+		BlockNumber: next.BlockNumber,
+	}
+	fxCommitAt(t, ls.db, applied.Point, LedgerChanges{})
+	require.NoError(t, ls.db.SetTip(applied, nil))
+	ls.currentTip = applied
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(bus.Stop)
+	ls.config.EventBus = bus
+	bus.SubscribeWithBuffer(LedgerErrorEventType, 8)
+
+	ls.config.ChainManager = nil
+	recorded := false
+	ls.ldb = observingRewindTipDB{
+		LedgerDB: ls.ledgerDB(),
+		afterRead: func() error {
+			if recorded {
+				return nil
+			}
+			recorded = true
+			return persistRollbackIntent(
+				ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
+			)
+		},
+	}
+
+	_, err = ls.rollbackPrimaryChainInSecurityParamWindows(f.currentTip.Point)
+	require.True(t, recorded, "the first preflight must observe an earlier intent")
+	require.NoError(t, err)
+	require.Equal(t, f.currentTip, ls.chain.Tip())
+	require.Equal(t, f.ancestorTip, ls.currentTip)
+
+	_, _, pending, loadErr := pendingRollbackIntent(ls.db)
+	require.NoError(t, loadErr)
+	require.False(t, pending, "the intent left by the earlier step was settled")
 }
 
 func TestValidateAndEmitRollbackUndoRefusesBeforePersistingIntent(
@@ -243,13 +400,7 @@ func TestRollbackUndoSurvivesMetadataTruncationFailure(t *testing.T) {
 	fxJournalChain(t, ls)
 
 	injected := errors.New("injected metadata truncation failure")
-	ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point,
-		uint64,
-		ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, injected
-	}
+	observeLedgerTruncation(ls, func() error { return injected })
 	rollbackErr := ls.rollbackChainAndStateDeferred(
 		context.Background(),
 		targetPoint,
@@ -306,7 +457,6 @@ func TestRollbackUndoSurvivesMetadataTruncationFailure(t *testing.T) {
 	require.NoError(t, err)
 	recoveredLS.currentTip = currentTip
 	recoveredLS.currentTipBlockNonce = bytes.Repeat([]byte{0x22}, 32)
-	recoveredLS.rollbackTruncateAfterSlotFunc = nil
 	require.NoError(t, recoveredLS.recoverRollbackIntent(context.Background()))
 
 	recoveredEvent := testutil.RequireReceive(
@@ -691,11 +841,7 @@ func TestRollbackResumesAfterAStopBetweenChainTruncationAndLedgerUndo(
 	t.Parallel()
 	f := newRollbackCrashFixture(t)
 	injected := errors.New("stopped before the ledger rollback")
-	f.ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point, uint64, ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, injected
-	}
+	observeLedgerTruncation(f.ls, func() error { return injected })
 	err := f.ls.rollbackChainAndStateDeferred(
 		context.Background(), f.target.Point, nil,
 	)
@@ -862,11 +1008,7 @@ func TestRollbackResumesAfterAStopBetweenTipRetreatAndRevertCommit(
 	t.Parallel()
 	f := newRollbackCrashFixture(t)
 	injected := errors.New("stopped before the revert committed")
-	f.ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point, uint64, ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, injected
-	}
+	observeLedgerTruncation(f.ls, func() error { return injected })
 	err := f.ls.rollbackChainAndStateDeferred(
 		context.Background(), f.target.Point, nil,
 	)
@@ -943,4 +1085,27 @@ func TestRecoverRollbackIntentDiscardsAnUnreadableRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, f.tip, durable)
 	require.Zero(t, rolledBackBlockBodies(t, f.db))
+}
+
+// Recovering a pending intent rewinds the primary chain, so it must advance the
+// rollback generation first: a blockfetch batch requested against the
+// pre-recovery tip would otherwise still count as current.
+func TestRecoverRollbackIntentAdvancesRollbackGeneration(t *testing.T) {
+	t.Parallel()
+	f := newChainsyncRollbackFixture(t)
+	ls := f.ls
+	ctx := t.Context()
+	block, err := database.BlockByPoint(ctx, ls.db, f.currentTip.Point)
+	require.NoError(t, err)
+	require.NoError(t, persistRollbackIntent(
+		ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
+	))
+	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
+	require.True(t, ls.blockfetchBatchStillCurrent())
+
+	require.NoError(t, ls.recoverRollbackIntent(ctx))
+	require.False(
+		t, ls.blockfetchBatchStillCurrent(),
+		"a batch requested before the recovery rewind must be stale",
+	)
 }

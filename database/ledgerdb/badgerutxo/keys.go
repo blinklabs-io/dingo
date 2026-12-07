@@ -159,6 +159,15 @@ const (
 	// RewardStakeInputTag keys the per-credential stake of a reward
 	// snapshot: I <epoch:8 BE> <pool:28> <credential tag:1> <credential:28>.
 	RewardStakeInputTag = 'I'
+	// RewardStakeSpanTag keys one credential's stake input over a range of
+	// epochs: 7 <pool:28> <credential tag:1> <credential:28> <first epoch:8 BE>.
+	RewardStakeSpanTag = '7'
+	// RewardStakeEpochTag keys the mark of an epoch whose stake inputs are
+	// held as spans: 8 <epoch:8 BE>.
+	RewardStakeEpochTag = '8'
+	// RewardStakeClosedTag indexes the closed spans by their last epoch:
+	// 9 <last epoch:8 BE> <span key without its tag>, with no value.
+	RewardStakeClosedTag = '9'
 	// RewardPoolInputTag keys a reward snapshot's per-pool inputs:
 	// J <epoch:8 BE> <pool:28>.
 	RewardPoolInputTag = 'J'
@@ -198,6 +207,68 @@ const (
 	// (1 byte) and the block's hash. A Leios closure transaction records the
 	// ranking block that certified its endorser block.
 	TxIndexTag = '3'
+	// DRepPowerTag keys the maintained voting power of a DRep: 4 <type:1>
+	// <len:1> <DRep>, valued with the lovelace its delegating accounts hold
+	// as UTxO stake plus reward balance and the number of those accounts
+	// (8 bytes BE each). It is derived from the account, stake sum and
+	// reward output families by the writers of those, in their transaction,
+	// and is not journaled: a rollback restores its inputs through the same
+	// writers.
+	DRepPowerTag = '4'
+	// DRepContribTag keys what one account contributes to the DRep it
+	// delegates to: 5 <tag:1> <key>, valued with the DRep type (1 byte), the
+	// account's UTxO stake, reward balance and CIP-0163 expiration epoch
+	// (8 bytes BE each) and the DRep credential.
+	DRepContribTag = '5'
+	// DRepPendingTag keys the unfolded reward outputs of an epoch held by the
+	// accounts delegating to a DRep: 6 <epoch:8 BE> <type:1> <len:1> <DRep>,
+	// valued with the lovelace (8 bytes BE). Only the epochs whose round is
+	// credited count towards the DRep's power.
+	DRepPendingTag = '6'
+	// DRepExpiringTag keys the part of a DRep's power held by delegating
+	// accounts with a CIP-0163 expiration epoch, per that epoch:
+	// % <type:1> <len:1> <DRep> <expiration:8 BE>, valued as a DRepPowerTag
+	// row. A read gated at epoch E subtracts the rows below E. It is derived
+	// as DRepPowerTag is.
+	DRepExpiringTag = '%'
+	// DRepExpiringPendingTag keys the part of a DRepPendingTag row held by
+	// accounts with a CIP-0163 expiration epoch, per that epoch:
+	// ^ <epoch:8 BE> <type:1> <len:1> <DRep> <expiration:8 BE>, valued with
+	// the lovelace (8 bytes BE).
+	DRepExpiringPendingTag = '^'
+	// PoolStakeTag keys the maintained live stake of a pool: ! <len:1> <pool>,
+	// valued with the lovelace its delegating accounts hold as UTxO stake plus
+	// reward balance, the number of those accounts and how many of them hold
+	// a positive amount (8 bytes BE each). Unfolded reward outputs are not
+	// part of it. Like the DRep power rows it is derived from the account and
+	// stake sum families by the writers of those, in their transaction, and
+	// is not journaled: a rollback restores its inputs through the same
+	// writers.
+	PoolStakeTag = '!'
+	// PoolExpiringTag keys the part of a pool's maintained live stake held by
+	// delegating accounts with a CIP-0163 expiration epoch, per that epoch:
+	// ( <len:1> <pool> <expiration:8 BE>, valued as a PoolStakeTag row. A
+	// capture gated at epoch E subtracts the rows below E. It is derived as
+	// PoolStakeTag is.
+	PoolExpiringTag = '('
+	// AccountExpiryTag indexes the accounts delegating to a pool by their
+	// nonzero CIP-0163 expiration epoch: ) <expiration:8 BE> <tag:1> <key>,
+	// with no value. A capture reads again the accounts whose expiration lies
+	// between the previous capture's gate and its own.
+	AccountExpiryTag = ')'
+	// StakeDirtyTag keys the credentials whose pool stake contribution changed:
+	// & <seq:8 BE> <tag:1> <key>, with no value. seq is the journal sequence
+	// the writing transaction began at, so every row of the commit that began
+	// a stake capture is at or above that capture's cutoff, however the
+	// commit's writes are ordered.
+	StakeDirtyTag = '&'
+	// StakeCaptureTag keys the one row that records the stored stake input
+	// set the dirty rows are measured against: + .
+	StakeCaptureTag = '+'
+	// OpenSpanTag indexes the open stake spans by credential:
+	// * <tag:1> <key>, valued with the span's pool and first epoch. It is
+	// journaled with the span it names.
+	OpenSpanTag = '*'
 
 	// retiredSnapshotSlotTag and retiredDRepHistoryTag keyed families no
 	// release reads. The layout migration deletes their rows, and no family
@@ -356,6 +427,12 @@ var (
 	// txIndexKey is set once the store holds the transaction index up to its
 	// tip.
 	txIndexKey = []byte("mtxindex")
+	// txIndexBackfillKey holds the version-one tx_history_backfill cursor,
+	// retained-history floor, completion flag and canonical lineage.
+	txIndexBackfillKey = []byte("mtxbf1:tx_history_backfill")
+	// txIndexBackfillOwnedPrefix keys historical transaction rows by slot,
+	// block hash and transaction hash.
+	txIndexBackfillOwnedPrefix = []byte("mtxbo1:")
 	// rewardInputsKey is set once the store holds the reward inputs of every
 	// epoch reward calculation can still read, up to its tip.
 	rewardInputsKey = []byte("mrewardin")
@@ -363,6 +440,24 @@ var (
 	// the transaction that makes it, so a reader that recorded the counter
 	// knows whether any rollback has run since.
 	rollbackSeqKey = []byte("mrbseq")
+	// drepPowerKey is set once the DRepPowerTag, DRepContribTag,
+	// DRepPendingTag, DRepExpiringTag and DRepExpiringPendingTag rows agree
+	// with the account, stake sum and reward output rows. While it is absent
+	// the writers leave those rows alone and a read is not served from them.
+	// A store marked under the earlier name keeps contributions without an
+	// expiration epoch, which are rebuilt rather than read.
+	drepPowerKey       = []byte("mdrepexpiry")
+	legacyDRepPowerKey = []byte("mdreppower")
+	// poolStakeKey is set once the PoolStakeTag rows agree with the account
+	// and stake sum rows. While it is absent the writers leave those rows
+	// and the dirty rows alone and no stake capture reads them.
+	// A store marked under legacyPoolStakeKey has no PoolExpiringTag or
+	// AccountExpiryTag rows and builds the families again.
+	poolStakeKey       = []byte("mpoolexpiry")
+	legacyPoolStakeKey = []byte("mlivepool")
+	// spanIndexKey is set once the OpenSpanTag rows name every open stake
+	// span.
+	spanIndexKey = []byte("mspanindex")
 	// rewardDerivedKey is set once the store holds the derived reward outputs
 	// and cursors of every epoch reward calculation can still read, up to
 	// its tip.

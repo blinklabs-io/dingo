@@ -43,13 +43,29 @@ func TestLedgerViewDijkstraBlsProofDomainSurvivesPendingState(t *testing.T) {
 	)
 	require.Equal(t, 1, pending.Len())
 	for _, domain := range []lcommon.DijkstraBlsProofDomain{lcommon.DijkstraBlsProofDomainLegacySig, lcommon.DijkstraBlsProofDomainPop, lcommon.DijkstraBlsProofDomainLegacySig} {
+		keyEncoding := lcommon.DijkstraBlsKeyEncodingCompressed
+		headerHash := lcommon.DijkstraHeaderHashFullCbor
 		view := &LedgerView{
 			ls: &LedgerState{
-				config: LedgerStateConfig{DijkstraBlsProofDomain: domain},
+				config: LedgerStateConfig{
+					DijkstraBlsProofDomain:     domain,
+					DijkstraBlsKeyEncoding:     keyEncoding,
+					DijkstraHeaderHashEncoding: headerHash,
+				},
 			},
 			pendingState: pending,
 		}
 		require.Equal(t, domain, lcommon.DijkstraBlsProofDomainFor(view))
+		require.Equal(
+			t,
+			keyEncoding,
+			lcommon.DijkstraBlsKeyEncodingFor(view),
+		)
+		require.Equal(
+			t,
+			headerHash,
+			lcommon.DijkstraHeaderHashEncodingFor(view),
+		)
 		state, err := view.validationState(nil, 1)
 		require.NoError(t, err)
 		require.NotSame(t, view, state)
@@ -57,6 +73,18 @@ func TestLedgerViewDijkstraBlsProofDomainSurvivesPendingState(t *testing.T) {
 			t,
 			domain,
 			lcommon.DijkstraBlsProofDomainFor(state),
+			"reusing a folded overlay must use its current ledger view",
+		)
+		require.Equal(
+			t,
+			keyEncoding,
+			lcommon.DijkstraBlsKeyEncodingFor(state),
+			"reusing a folded overlay must use its current ledger view",
+		)
+		require.Equal(
+			t,
+			headerHash,
+			lcommon.DijkstraHeaderHashEncodingFor(state),
 			"reusing a folded overlay must use its current ledger view",
 		)
 		require.NoError(
@@ -88,6 +116,10 @@ type poolRuleState struct {
 
 func (s poolRuleState) DijkstraBlsProofDomain() lcommon.DijkstraBlsProofDomain {
 	return s.view.DijkstraBlsProofDomain()
+}
+
+func (s poolRuleState) DijkstraBlsKeyEncoding() lcommon.DijkstraBlsKeyEncoding {
+	return s.view.DijkstraBlsKeyEncoding()
 }
 
 func (poolRuleState) IsFutureVrfKeyInUse(
@@ -146,7 +178,10 @@ func TestPoolRegistrationProofDomainFollowsLedgerView(t *testing.T) {
 	for signedDomain, dst := range signed {
 		for viewDomain := range signed {
 			view := &LedgerView{ls: &LedgerState{
-				config: LedgerStateConfig{DijkstraBlsProofDomain: viewDomain},
+				config: LedgerStateConfig{
+					DijkstraBlsProofDomain: viewDomain,
+					DijkstraBlsKeyEncoding: lcommon.DijkstraBlsKeyEncodingCompressed,
+				},
 			}}
 			ls := poolRuleState{
 				LedgerState: mockledger.NewLedgerStateBuilder().

@@ -541,7 +541,16 @@ func validateParameterChangeExcludesProtocolVersion(
 	_ lcommon.LedgerState,
 	_ lcommon.ProtocolParameters,
 ) error {
-	for i, proposal := range tx.ProposalProcedures() {
+	return validateProposalsExcludeProtocolVersion(tx.ProposalProcedures())
+}
+
+// validateProposalsExcludeProtocolVersion checks one transaction level's
+// proposals, so a Dijkstra sub-transaction is held to the rule
+// validateParameterChangeExcludesProtocolVersion describes.
+func validateProposalsExcludeProtocolVersion(
+	proposals []lcommon.ProposalProcedure,
+) error {
+	for i, proposal := range proposals {
 		var setsProtocolVersion bool
 		switch action := proposal.GovAction().(type) {
 		case *conway.ConwayParameterChangeGovAction:
@@ -1057,30 +1066,6 @@ func minFeeRule(
 		}
 		return ValidateTxFee(tx, fp.minFeeA, fp.minFeeB, pricesMem, pricesSteps)
 	}
-}
-
-// ValidateTxExUnits checks that total execution units
-// do not exceed the protocol parameter per-transaction
-// limits.
-func ValidateTxExUnits(
-	totalExUnits lcommon.ExUnits,
-	maxTxExUnits lcommon.ExUnits,
-) error {
-	if totalExUnits.Memory > maxTxExUnits.Memory {
-		return fmt.Errorf(
-			"transaction memory %d exceeds maximum %d",
-			totalExUnits.Memory,
-			maxTxExUnits.Memory,
-		)
-	}
-	if totalExUnits.Steps > maxTxExUnits.Steps {
-		return fmt.Errorf(
-			"transaction steps %d exceeds maximum %d",
-			totalExUnits.Steps,
-			maxTxExUnits.Steps,
-		)
-	}
-	return nil
 }
 
 func normalizeScriptDataHashCbor(

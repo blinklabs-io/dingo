@@ -21,9 +21,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -43,12 +45,13 @@ func restoreForTrustTest(
 ) (string, error) {
 	t.Helper()
 	target := filepath.Join(t.TempDir(), "restored")
-	_, err := Restore(
+	_, err := RestoreValidated(
 		context.Background(),
 		newRestoreInternalTestHost(t),
 		nil,
 		snapshotDir,
 		target,
+		nil,
 		RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 		opts...,
 	)
@@ -186,27 +189,55 @@ func TestSnapshotRefusesGroupWritableParent(t *testing.T) {
 	}
 }
 
+type observedSnapshotMetadata struct {
+	metadata.MetadataStore
+	path *string
+}
+
+func (s observedSnapshotMetadata) BackupTo(
+	ctx context.Context,
+	dst string,
+) error {
+	if err := s.MetadataStore.(metadata.Backuper).BackupTo(ctx, dst); err != nil {
+		return err
+	}
+	*s.path = dst
+	return nil
+}
+
 func TestSnapshotStagesMetadataBesideSnapshot(t *testing.T) {
-	// Not t.Parallel: swaps the package-level syncSnapshotFile seam.
+	t.Parallel()
 	base := privateSnapshotBase(t)
 	dir := filepath.Join(base, "snap")
-	original := syncSnapshotFile
-	t.Cleanup(func() { syncSnapshotFile = original })
-	var staged []string
-	syncSnapshotFile = func(file *os.File) error {
-		if file.Name() == filepath.Join(dir, BlobBackupFileName) {
-			matches, err := filepath.Glob(
-				filepath.Join(base, ".dingo-snapshot-metadata-*", MetadataBackupFileName),
-			)
-			require.NoError(t, err)
-			staged = matches
-		}
-		return original(file)
-	}
-	_, err := newReleasedInternalSnapshotSource(t, t.TempDir(), "").
-		snapshot(context.Background(), dir)
+	var stagePath string
+	db, err := dbtest.NewDatabaseWithMetadataWrapper(
+		t, dbtest.Options{Config: &database.Config{
+			DataDir: t.TempDir(), Role: database.RoleReleased,
+		}},
+		func(store metadata.MetadataStore) metadata.MetadataStore {
+			return observedSnapshotMetadata{
+				MetadataStore: store,
+				path:          &stagePath,
+			}
+		},
+	)
 	require.NoError(t, err)
-	require.Len(t, staged, 1, "metadata backup was not staged beside the snapshot")
+	require.NoError(t, db.BlockCreate(newRestoreInternalTestBlock(), nil))
+	_, err = Snapshot(
+		t.Context(),
+		db,
+		dir,
+		TriggerManual,
+		"test",
+		"badger",
+		"sqlite",
+	)
+	require.NoError(t, err)
+	require.Equal(t, MetadataBackupFileName, filepath.Base(stagePath))
+	stageDir := filepath.Dir(stagePath)
+	require.Equal(t, base, filepath.Dir(stageDir),
+		"metadata backup was not staged beside the snapshot")
+	require.NoDirExists(t, stageDir)
 	entries, err := os.ReadDir(base)
 	require.NoError(t, err)
 	require.Len(t, entries, 1, "metadata staging directory was left behind")
@@ -215,27 +246,38 @@ func TestSnapshotStagesMetadataBesideSnapshot(t *testing.T) {
 }
 
 func TestSnapshotDirectoryReplacedLeavesReplacementUntouched(t *testing.T) {
-	// Not t.Parallel: swaps the package-level syncSnapshotFile seam.
+	t.Parallel()
 	base := privateSnapshotBase(t)
 	dir := filepath.Join(base, "snap")
 	moved := dir + ".moved"
 	sentinel := filepath.Join(dir, "sentinel")
-	original := syncSnapshotFile
-	t.Cleanup(func() { syncSnapshotFile = original })
-	syncSnapshotFile = func(file *os.File) error {
-		if strings.HasSuffix(file.Name(), BlobBackupFileName) {
-			require.NoError(t, os.Rename(dir, moved))
-			require.NoError(t, os.Mkdir(dir, 0o755))
-			require.NoError(t, os.WriteFile(sentinel, []byte("x"), 0o600))
+	replaced := false
+	beforeFinalization := func(*manifestConfig) {
+		if replaced {
+			return
 		}
-		return original(file)
+		// Snapshot applies the options first at setup and then again after
+		// persisting its payloads, when resolving the optional Indexer backup.
+		info, err := os.Stat(filepath.Join(dir, BlobBackupFileName))
+		if os.IsNotExist(err) {
+			return
+		}
+		require.NoError(t, err)
+		if info.Size() == 0 {
+			return
+		}
+		require.NoError(t, os.Rename(dir, moved))
+		require.NoError(t, os.Mkdir(dir, 0o755))
+		require.NoError(t, os.WriteFile(sentinel, []byte("x"), 0o600))
+		replaced = true
 	}
 	db := newRestoreInternalTestDB(t)
 	require.NoError(t, db.BlockCreate(newRestoreInternalTestBlock(), nil))
 	_, err := Snapshot(
-		context.Background(), db, dir,
-		TriggerManual, "test", "badger", "sqlite",
+		t.Context(), db, dir,
+		TriggerManual, "test", "badger", "sqlite", beforeFinalization,
 	)
+	require.True(t, replaced)
 	require.ErrorIs(t, err, ErrSnapshotDirectoryReplaced)
 
 	entries, err := os.ReadDir(dir)

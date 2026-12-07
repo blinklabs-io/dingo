@@ -31,8 +31,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"slices"
 	"sync"
 	"time"
 
@@ -47,36 +45,6 @@ import (
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
-
-// txInfoIndexWaits is the wait before each round that fetches again the
-// /tx_info chunks Koios had no result for. Following the tip, Dingo serves a
-// block before Koios has indexed it: on preprod a flush at the tip failed on
-// a just-served hash that Koios answered for when asked later, and the
-// failure re-baselined the reconstruction and left that epoch's UTxO check
-// not run. Koios's /tip was observed about 30s behind the chain, so the
-// rounds, 70s in all, cover a lag of several 20s preprod blocks; a hash
-// still missing after them is treated as any other failed chunk.
-// RunFromGenesis reads it once, and only a test changes it.
-var txInfoIndexWaits = []time.Duration{
-	10 * time.Second,
-	20 * time.Second,
-	40 * time.Second,
-}
-
-// txInfoOutageWaits extends txInfoIndexWaits when Dingo's boundary state is
-// captured. The reconstruction then has no deadline, so a Koios gateway
-// timeout or overload is waited out, about an hour in all, rather than
-// re-baselining and leaving the epoch's UTxO check not run.
-var txInfoOutageWaits = []time.Duration{
-	time.Minute,
-	2 * time.Minute,
-	5 * time.Minute,
-	10 * time.Minute,
-	10 * time.Minute,
-	10 * time.Minute,
-	10 * time.Minute,
-	10 * time.Minute,
-}
 
 // ntcKeepaliveInterval is how often keepNtCConnAlive sends on the chainsync
 // connection. Dingo closes a local connection it has read nothing from for 2
@@ -208,13 +176,10 @@ func currentEpochNo(
 const acquireRetries = 10
 
 // sessionRetryDelay is the first reconnect delay after a chainsync session
-// ends. It is a variable only so tests can shorten it; no production code
-// changes it.
-var sessionRetryDelay = 1 * time.Second
+// ends.
+const sessionRetryDelay = time.Second
 
-// acquireRetryDelay is a variable only so tests can shorten the wait between
-// attempts; no production code changes it.
-var acquireRetryDelay = 200 * time.Millisecond
+const acquireRetryDelay = 200 * time.Millisecond
 
 // protocolParamsAndStakeRetries bounds how many times
 // runProtocolParamsAndStake redials and retries the whole
@@ -254,8 +219,8 @@ var errDingoClosedConnection = errors.New(
 // nothing outstanding while a callback runs, so its connection reports no
 // error: the run would neither progress nor reconnect. Both answers are a few
 // bytes; the bound only has to cover Dingo's own Acquire wait across
-// acquireWithRetry's attempts. A variable so tests can shorten it.
-var epochLookupTimeout = 5 * time.Minute
+// acquireWithRetry's attempts.
+const epochLookupTimeout = 5 * time.Minute
 
 var errEpochLookupTimedOut = errors.New("no answer from Dingo to the epoch lookup")
 
@@ -487,7 +452,7 @@ type EpochResult struct {
 
 // FromGenesisReporter receives one EpochResult per epoch boundary
 // RunFromGenesis observes, as soon as that epoch's checks finish -- a
-// caller (cmd/node-parity) renders/logs/exports metrics for it however it
+// caller renders or logs it however it
 // wants. Called synchronously from RunFromGenesis's own ChainSync callback,
 // so it must not block for long: do expensive reporting (network calls, file
 // I/O) on a separate goroutine if needed.
@@ -800,21 +765,9 @@ func RunFromGenesis(
 
 	var captures *boundaryCaptures
 	if options.captureDir != "" && !skipUTxO {
-		if err := os.MkdirAll(options.captureDir, 0o700); err != nil {
-			return fmt.Errorf("boundary capture directory: %w", err)
-		}
-		captures = newBoundaryCaptures(options.captureDir)
-		loaded, removed, err := captures.load(startPoint)
+		captures, err = openBoundaryCaptures(options.captureDir, startPoint, logf)
 		if err != nil {
-			return fmt.Errorf("boundary capture directory: %w", err)
-		}
-		if loaded > 0 || removed > 0 {
-			logf(
-				"nodeparity: picked up %d boundary capture(s) left by an "+
-					"earlier run; removed %d file(s) for boundaries at or "+
-					"before the start point, superseded or partly written",
-				loaded, removed,
-			)
+			return err
 		}
 		followerCtx, stopFollower := context.WithCancel(ctx)
 		var followerDone sync.WaitGroup
@@ -828,10 +781,6 @@ func RunFromGenesis(
 			return fetchEraSpans(ctx, dingoAddr, magic)
 		})
 		followerDone.Go(func() {
-			if options.follower != nil {
-				options.follower(followerCtx, captures)
-				return
-			}
 			runBoundaryFollower(
 				followerCtx, dingoAddr, magic, startPoint,
 				followerOracle.epoch,
@@ -846,6 +795,27 @@ func RunFromGenesis(
 		})
 	}
 
+	return replayFromGenesis(
+		ctx, dingoAddr, network, magic, koios, cache, report, logf,
+		startPoint, skipUTxO, captures,
+	)
+}
+
+// replayFromGenesis owns the reconstruction session. The follower and the
+// replay have separate network sessions and share only the capture store.
+func replayFromGenesis(
+	ctx context.Context,
+	dingoAddr string,
+	network string,
+	magic uint32,
+	koios *koiosparity.KoiosClient,
+	cache *koiosparity.Cache,
+	report FromGenesisReporter,
+	logf func(format string, args ...any),
+	startPoint pcommon.Point,
+	skipUTxO bool,
+	captures *boundaryCaptures,
+) error {
 	var (
 		lastEpoch     uint64
 		haveLastEpoch bool
@@ -932,11 +902,27 @@ func RunFromGenesis(
 	oracle := newEpochOracle(func(ctx context.Context) ([]eraSpan, error) {
 		return fetchEraSpans(ctx, dingoAddr, magic)
 	})
-	// Read once: a callback can outlive the return on ctx cancellation.
-	lookupTimeout := epochLookupTimeout
-	txInfoWaits := slices.Clone(txInfoIndexWaits)
+	// Following the tip, Dingo can serve a block before Koios indexes it.
+	// Koios's tip was observed about 30s behind preprod, so three retries
+	// over 70s cover several blocks before the missing chunk fails.
+	txInfoWaits := []time.Duration{
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+	}
 	if captures != nil {
-		txInfoWaits = append(txInfoWaits, txInfoOutageWaits...)
+		// The captured boundary has no deadline. Wait out a Koios outage
+		// before re-baselining and leaving the epoch's UTxO check incomplete.
+		txInfoWaits = append(txInfoWaits,
+			time.Minute,
+			2*time.Minute,
+			5*time.Minute,
+			10*time.Minute,
+			10*time.Minute,
+			10*time.Minute,
+			10*time.Minute,
+			10*time.Minute,
+		)
 	}
 	// epochAt resolves point's epoch from Dingo's era history, or from Dingo
 	// directly for a point the history does not cover. skip is true when
@@ -955,7 +941,7 @@ func RunFromGenesis(
 		sessionCtx context.Context, point pcommon.Point,
 	) (epoch uint64, skip bool, err error) {
 		lookupCtx, cancelLookup := context.WithTimeout(
-			sessionCtx, lookupTimeout,
+			sessionCtx, epochLookupTimeout,
 		)
 		defer cancelLookup()
 		defer func() {
@@ -963,7 +949,7 @@ func RunFromGenesis(
 				errors.Is(lookupCtx.Err(), context.DeadlineExceeded) {
 				err = fmt.Errorf(
 					"%w within %s: %w",
-					errEpochLookupTimedOut, lookupTimeout, err,
+					errEpochLookupTimedOut, epochLookupTimeout, err,
 				)
 			}
 		}()
@@ -1421,7 +1407,6 @@ func RunFromGenesis(
 						}
 
 						result := EpochResult{Epoch: epoch}
-						captureCompared := false
 						if captures != nil {
 							var err error
 							capture, err = captures.await(
@@ -1431,177 +1416,145 @@ func RunFromGenesis(
 								return interrupted()
 							}
 						}
-						if capture != nil {
-							// A callback that ends before reporting this
-							// boundary hands the capture back whole, file
-							// included: the resumed session delivers this
-							// block again, and Dingo may no longer answer
-							// for it.
-							defer func() {
-								if !captureCompared {
-									if err := captures.handBack(capture); err != nil {
-										logf("nodeparity: %v", err)
+						return captures.use(capture, logf, func() error {
+							// Protocol params and stake share one connection/Acquire
+							// per attempt, separate from UTxO's own -- see
+							// koios_check.go's doc comment for why sharing with
+							// UTxO would needlessly cut them off at its much
+							// tighter retention floor, and runProtocolParamsAndStake's
+							// own doc comment for why a connection that dies
+							// during or between the two calls is retried, not
+							// reported as an immediate hard failure.
+							if capture != nil {
+								result.ProtocolParamsMismatches = capture.ppMismatches
+								result.ProtocolParamsErr = capture.ppErr
+								result.StakeMismatches = capture.stakeMismatches
+								result.StakeErr = capture.stakeErr
+								result.ProtocolParamsAndStakeElapsed = capture.psElapsed
+							} else {
+								psStart := time.Now()
+								result.ProtocolParamsMismatches, result.ProtocolParamsErr,
+									result.StakeMismatches, result.StakeErr = runProtocolParamsAndStake(
+									sessionCtx, dingoAddr, magic, point, koios, cache, network, epoch,
+								)
+								result.ProtocolParamsAndStakeElapsed = time.Since(psStart)
+							}
+							if sessionCtx.Err() != nil {
+								return interrupted()
+							}
+
+							utxoStart := time.Now()
+							// No trustworthy baseline is currently held -- either
+							// the initial capture above never succeeded, or a
+							// later re-baseline (flushPendingTxInfos or the
+							// roll-backward callback below) itself failed. Retry
+							// now, at this epoch boundary, instead of leaving
+							// UTxO comparison permanently disabled for the rest
+							// of the run once any single captureGenesisBaseline
+							// call fails: confirmed live that a
+							// one-off transient dial error ("can't assign
+							// requested address") during a re-baseline attempt
+							// otherwise wedged utxoRefs at nil for the rest of a
+							// multi-hour run, even though the connectivity issue
+							// itself cleared within seconds. utxoAttempted gates
+							// this so the very first, still-in-progress capture
+							// attempt above (same block, same point) is not
+							// immediately redialed a second time here.
+							if !skipUTxO && utxoAttempted && utxoRefs == nil {
+								var (
+									refs UTxOSet
+									err  error
+								)
+								if capture != nil {
+									refs, err = capture.readUTxO()
+								} else {
+									refs, err = captureGenesisBaseline(
+										sessionCtx, dingoAddr, magic, point,
+									)
+								}
+								if sessionCtx.Err() != nil {
+									// utxoRefs is still nil, so the rerun
+									// retries the capture.
+									return interrupted()
+								}
+								if err != nil {
+									logf(
+										"nodeparity: UTxO baseline retry failed this "+
+											"epoch (comparison skipped again, will "+
+											"retry next epoch boundary): %v",
+										err,
+									)
+								} else {
+									utxoRefs = refs
+									// Freshly captured directly from Dingo at
+									// this exact point -- comparing it against
+									// Dingo's own answer for the same point right
+									// below would trivially match by
+									// construction, exactly like the
+									// tx_info-chunk-failure and rollback
+									// re-baselines elsewhere in this function --
+									// taint this recovery epoch too.
+									taint(taintCauseBaseline)
+									logf(
+										"nodeparity: UTxO baseline retry "+
+											"succeeded, comparison resumes next "+
+											"epoch: %d refs",
+										len(refs),
+									)
+								}
+							}
+							mode, verdictErr := utxoVerdict(utxoTaintCause, utxoRefs)
+							if skipUTxO {
+								result.UTxOSkipped = true
+								mode = utxoVerdictNoBaseline
+							}
+							switch mode {
+							case utxoVerdictTainted:
+								result.UTxOAttempted = true
+								result.UTxOErr = verdictErr
+							case utxoVerdictCompare:
+								result.UTxOAttempted = true
+								var (
+									cmp utxoComparison
+									err error
+								)
+								if capture != nil {
+									var got UTxOSet
+									if got, err = capture.readUTxO(); err == nil {
+										cmp.refCount = len(got)
+										cmp.missing, cmp.extra, cmp.differs = UTxODiff(utxoRefs, got)
 									}
+								} else {
+									cmp, err = compareUTxOWithRetry(
+										sessionCtx, dingoAddr, magic, point, utxoRefs,
+									)
 								}
-							}()
-						}
-						// loadCapturedUTxO reads Dingo's set at point from the
-						// capture. The file outlives the read until the
-						// boundary is reported.
-						loadCapturedUTxO := func() (UTxOSet, error) {
-							set, err := UTxOSet(nil), capture.utxoErr
-							if err == nil {
-								set, err = readUTxOSetFile(capture.utxoPath)
-							}
-							if options.afterCapturedUTxORead != nil {
-								options.afterCapturedUTxORead(sessionCtx)
-							}
-							return set, err
-						}
-
-						// Protocol params and stake share one connection/Acquire
-						// per attempt, separate from UTxO's own -- see
-						// koios_check.go's doc comment for why sharing with
-						// UTxO would needlessly cut them off at its much
-						// tighter retention floor, and runProtocolParamsAndStake's
-						// own doc comment for why a connection that dies
-						// during or between the two calls is retried, not
-						// reported as an immediate hard failure.
-						if capture != nil {
-							result.ProtocolParamsMismatches = capture.ppMismatches
-							result.ProtocolParamsErr = capture.ppErr
-							result.StakeMismatches = capture.stakeMismatches
-							result.StakeErr = capture.stakeErr
-							result.ProtocolParamsAndStakeElapsed = capture.psElapsed
-						} else {
-							psStart := time.Now()
-							result.ProtocolParamsMismatches, result.ProtocolParamsErr,
-								result.StakeMismatches, result.StakeErr = runProtocolParamsAndStake(
-								sessionCtx, dingoAddr, magic, point, koios, cache, network, epoch,
-							)
-							result.ProtocolParamsAndStakeElapsed = time.Since(psStart)
-						}
-						if sessionCtx.Err() != nil {
-							return interrupted()
-						}
-
-						utxoStart := time.Now()
-						// No trustworthy baseline is currently held -- either
-						// the initial capture above never succeeded, or a
-						// later re-baseline (flushPendingTxInfos or the
-						// roll-backward callback below) itself failed. Retry
-						// now, at this epoch boundary, instead of leaving
-						// UTxO comparison permanently disabled for the rest
-						// of the run once any single captureGenesisBaseline
-						// call fails: confirmed live that a
-						// one-off transient dial error ("can't assign
-						// requested address") during a re-baseline attempt
-						// otherwise wedged utxoRefs at nil for the rest of a
-						// multi-hour run, even though the connectivity issue
-						// itself cleared within seconds. utxoAttempted gates
-						// this so the very first, still-in-progress capture
-						// attempt above (same block, same point) is not
-						// immediately redialed a second time here.
-						if !skipUTxO && utxoAttempted && utxoRefs == nil {
-							var (
-								refs UTxOSet
-								err  error
-							)
-							if capture != nil {
-								refs, err = loadCapturedUTxO()
-							} else {
-								refs, err = captureGenesisBaseline(
-									sessionCtx, dingoAddr, magic, point,
-								)
-							}
-							if sessionCtx.Err() != nil {
-								// utxoRefs is still nil, so the rerun
-								// retries the capture.
-								return interrupted()
-							}
-							if err != nil {
-								logf(
-									"nodeparity: UTxO baseline retry failed this "+
-										"epoch (comparison skipped again, will "+
-										"retry next epoch boundary): %v",
-									err,
-								)
-							} else {
-								utxoRefs = refs
-								// Freshly captured directly from Dingo at
-								// this exact point -- comparing it against
-								// Dingo's own answer for the same point right
-								// below would trivially match by
-								// construction, exactly like the
-								// tx_info-chunk-failure and rollback
-								// re-baselines elsewhere in this function --
-								// taint this recovery epoch too.
-								taint(taintCauseBaseline)
-								logf(
-									"nodeparity: UTxO baseline retry "+
-										"succeeded, comparison resumes next "+
-										"epoch: %d refs",
-									len(refs),
-								)
-							}
-						}
-						mode, verdictErr := utxoVerdict(utxoTaintCause, utxoRefs)
-						if skipUTxO {
-							result.UTxOSkipped = true
-							mode = utxoVerdictNoBaseline
-						}
-						switch mode {
-						case utxoVerdictTainted:
-							result.UTxOAttempted = true
-							result.UTxOErr = verdictErr
-						case utxoVerdictCompare:
-							result.UTxOAttempted = true
-							var (
-								cmp utxoComparison
-								err error
-							)
-							if capture != nil {
-								var got UTxOSet
-								if got, err = loadCapturedUTxO(); err == nil {
-									cmp.refCount = len(got)
-									cmp.missing, cmp.extra, cmp.differs = UTxODiff(utxoRefs, got)
+								if sessionCtx.Err() != nil {
+									// The comparison only reads utxoRefs, and
+									// utxoTaintCause is reset only once a
+									// result is reported, so the rerun compares
+									// the same reconstruction.
+									return interrupted()
 								}
-							} else {
-								cmp, err = compareUTxOWithRetry(
-									sessionCtx, dingoAddr, magic, point, utxoRefs,
-								)
+								if err != nil {
+									result.UTxOErr = err
+								} else {
+									result.UTxORefCount = cmp.refCount
+									result.UTxOMissing = cmp.missing
+									result.UTxOExtra = cmp.extra
+									result.UTxODiffers = cmp.differs
+								}
+							case utxoVerdictNoBaseline:
+								result.UTxOAttempted = false
 							}
-							if sessionCtx.Err() != nil {
-								// The comparison only reads utxoRefs, and
-								// utxoTaintCause is reset only once a
-								// result is reported, so the rerun compares
-								// the same reconstruction.
-								return interrupted()
-							}
-							if err != nil {
-								result.UTxOErr = err
-							} else {
-								result.UTxORefCount = cmp.refCount
-								result.UTxOMissing = cmp.missing
-								result.UTxOExtra = cmp.extra
-								result.UTxODiffers = cmp.differs
-							}
-						case utxoVerdictNoBaseline:
-							result.UTxOAttempted = false
-						}
-						captureCompared = true
-						result.UTxOElapsed = time.Since(utxoStart)
-						utxoTaintCause = ""
+							result.UTxOElapsed = time.Since(utxoStart)
+							utxoTaintCause = ""
 
-						result.TxInfoFlushCount, result.TxInfoFlushElapsed = txInfos.takeWaits()
+							result.TxInfoFlushCount, result.TxInfoFlushElapsed = txInfos.takeWaits()
 
-						report(result)
-						// Only once reported: a process that dies first finds
-						// the capture again on restart.
-						if capture != nil {
-							capture.removeFiles()
-						}
-						return nil
+							report(result)
+							return nil
+						})
 					},
 				),
 				chainsync.WithRollBackwardFunc(

@@ -271,7 +271,9 @@ func (ls *LedgerState) prepareRollbackIntent(
 		if !errors.Is(err, errRollbackIntentConflict) {
 			return err
 		}
-		if recoverErr := ls.recoverRollbackIntentLocked(ctx); recoverErr != nil {
+		if recoverErr := ls.recoverRollbackIntentLocked(
+			ctx, nil,
+		); recoverErr != nil {
 			return fmt.Errorf(
 				"complete previous rollback intent: %w",
 				recoverErr,
@@ -462,17 +464,67 @@ func (ls *LedgerState) endorserBlockTxs(
 // primary-chain rewind already removed them from the chain.
 func (ls *LedgerState) recoverRollbackIntent(ctx context.Context) error {
 	// rollbackMutex before transactionEventMutex, matching
-	// rollbackChainAndStateDeferred and reconcilePrimaryChainTipWithLedgerTip.
+	// rollbackChainAndStateDeferredDepthIf and reconcilePrimaryChainTipWithLedgerTip.
 	// The in-rollback callers already hold both and reach the Locked variant
 	// directly.
 	return ls.withRollbackBoundary(func() error {
 		ls.transactionEventMutex.Lock()
 		defer ls.transactionEventMutex.Unlock()
-		return ls.recoverRollbackIntentLocked(ctx)
+		return ls.recoverRollbackIntentLocked(ctx, nil)
 	})
 }
 
-func (ls *LedgerState) recoverRollbackIntentLocked(ctx context.Context) error {
+// settlePriorRollbackIntent runs under the caller's rollback boundary, but
+// before the fetch lock and chain mutation barrier. Recovery takes the write
+// side of the validation fence, which header admission can hold while waiting
+// for the fetch lock, and it may need to acquire the chain barrier itself.
+func (ls *LedgerState) settlePriorRollbackIntent(
+	ctx context.Context,
+	pubs *pendingPublishes,
+) error {
+	ls.transactionEventMutex.Lock()
+	defer ls.transactionEventMutex.Unlock()
+	_, _, pending, err := pendingRollbackIntent(ls.db)
+	if err == nil && !pending {
+		return nil
+	}
+	if err := ls.recoverRollbackIntentLocked(ctx, pubs); err != nil {
+		return fmt.Errorf("complete prior rollback intent: %w", err)
+	}
+	_, _, pending, err = pendingRollbackIntent(ls.db)
+	if err != nil {
+		return fmt.Errorf("check prior rollback intent: %w", err)
+	}
+	if pending {
+		return fmt.Errorf(
+			"%w: prior rollback intent is still pending",
+			errRollbackIntentConflict,
+		)
+	}
+	return nil
+}
+
+// settleIntentReleasingRewindLocks settles a prior intent from inside a rewind
+// that holds the fetch lock and transactionEventMutex. A committed step can
+// leave its intent pending while the chain grows past the next step's target,
+// which the intent preflight refuses. Settling takes those locks itself, so
+// they are released around it and reacquired in their usual order.
+func (ls *LedgerState) settleIntentReleasingRewindLocks(
+	pubs *pendingPublishes,
+) error {
+	ls.transactionEventMutex.Unlock()
+	ls.chainsyncBlockfetchMutex.Unlock()
+	defer func() {
+		ls.chainsyncBlockfetchMutex.Lock()
+		ls.transactionEventMutex.Lock()
+	}()
+	return ls.settlePriorRollbackIntent(ls.lifecycleContext(), pubs)
+}
+
+func (ls *LedgerState) recoverRollbackIntentLocked(
+	ctx context.Context,
+	pubs *pendingPublishes,
+) error {
 	point, blocks, pending, err := loadRollbackIntent(ls.db)
 	if errors.Is(err, errInvalidRollbackIntent) {
 		ls.config.Logger.Error(
@@ -538,7 +590,27 @@ func (ls *LedgerState) recoverRollbackIntentLocked(ctx context.Context) error {
 		}
 	}
 	if ls.config.ChainManager != nil {
-		if err := ls.config.ChainManager.RewindPrimaryChainToPoint(ctx, point); err != nil {
+		// The serving paths may still hold chainsyncMutex. Enqueue the
+		// recovered primary-chain rewind on its sequencer and drain it
+		// with their other chain updates after the outer lock is released.
+		//
+		// Bump the rollback generation before the chain changes, as the
+		// peer rollback path does, so a blockfetch batch requested against
+		// the pre-recovery tip is discarded rather than offered to the
+		// rewound chain and counted as non-extending rejections. The bump
+		// is atomic and is not undone on failure: the rewind may already
+		// have changed the chain, and discarding one batch is harmless.
+		ls.chainRollbackGeneration.Add(1)
+		var err error
+		if pubs == nil {
+			err = ls.config.ChainManager.RewindPrimaryChainToPoint(ctx, point)
+		} else {
+			_, err = ls.chain.RollbackDeferred(ctx, point)
+			if err == nil {
+				pubs.drainChain(ls.chain)
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("recover primary chain rollback: %w", err)
 		}
 	}
@@ -546,7 +618,14 @@ func (ls *LedgerState) recoverRollbackIntentLocked(ctx context.Context) error {
 	if err := ls.emitRollbackTransactionEvents(ctx, blocks); err != nil {
 		return err
 	}
-	if err := ls.rollbackWithBlocks(ctx, point, blocks, false); err != nil {
+	if pubs == nil {
+		err = ls.rollbackWithBlocks(ctx, point, blocks, false)
+	} else {
+		err = ls.rollbackWithBlocksAndIntentOptions(
+			ctx, point, blocks, false, true, false, false, pubs,
+		)
+	}
+	if err != nil {
 		return fmt.Errorf("recover rollback intent: %w", err)
 	}
 	return nil

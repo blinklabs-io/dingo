@@ -65,50 +65,55 @@ func (s *Store) HasLegacyGovernanceMarkerForTest() (bool, error) {
 	return ok, err
 }
 
-// SetBudgetForTest replaces Badger's per-transaction entry and byte limits in
-// the plan of a chunked batch. The real limits still apply at commit.
-func (s *Store) SetBudgetForTest(entries, bytes int64) {
-	s.budgetEntries, s.budgetBytes = entries, bytes
+// BatchKeyVersionForTest is one retained Badger version of a batch key.
+type BatchKeyVersionForTest struct {
+	Version uint64
+	Value   []byte
+	Deleted bool
 }
 
-// SetAfterChunkForTest sets fn to run between the transactions of a chunked
-// batch, after done of them; an error from it stops the batch there.
-func (s *Store) SetAfterChunkForTest(fn func(done int) error) {
-	s.afterChunk = fn
-}
-
-// MidBatchForTest is what a crash between the transactions of a chunked
-// batch leaves: the tip, the number of nonce rows and the failure mark. It
-// reads without waiting for the batch, which the AfterChunk hook runs inside.
-type MidBatchForTest struct {
-	Tip      ocommon.Point
-	HasTip   bool
-	Nonces   int
-	Failed   bool
-	FailedAt uint64
-}
-
-// MidBatchStateForTest reads the state a crash would leave right now.
-func (s *Store) MidBatchStateForTest() (MidBatchForTest, error) {
-	var m MidBatchForTest
-	err := s.db.View(func(txn *badger.Txn) error {
-		var err error
-		if m.Tip, m.HasTip, err = readTip(txn); err != nil {
-			return err
-		}
-		if m.FailedAt, m.Failed, err = readFailed(txn); err != nil {
-			return err
-		}
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte{NonceTag}
-		it := txn.NewIterator(opts)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			m.Nonces++
+// BatchVersionsSinceForTest reads the actual retained commit versions of the tip,
+// failure mark and nonces. Their versions show which native transactions
+// wrote them even after the entire batch has finished.
+func (s *Store) BatchVersionsSinceForTest(after uint64) (
+	tips, marks, nonces []BatchKeyVersionForTest, err error,
+) {
+	err = s.db.View(func(txn *badger.Txn) error {
+		for _, family := range []struct {
+			prefix []byte
+			out    *[]BatchKeyVersionForTest
+		}{
+			{tipKey, &tips},
+			{failedKey, &marks},
+			{[]byte{NonceTag}, &nonces},
+		} {
+			opts := badger.DefaultIteratorOptions
+			opts.AllVersions = true
+			opts.SinceTs = after
+			opts.PrefetchValues = false
+			opts.Prefix = family.prefix
+			it := txn.NewIterator(opts)
+			for it.Rewind(); it.Valid(); it.Next() {
+				item := it.Item()
+				entry := BatchKeyVersionForTest{
+					Version: item.Version(),
+					Deleted: item.IsDeletedOrExpired(),
+				}
+				if !entry.Deleted {
+					value, err := item.ValueCopy(nil)
+					if err != nil {
+						it.Close()
+						return err
+					}
+					entry.Value = value
+				}
+				*family.out = append(*family.out, entry)
+			}
+			it.Close()
 		}
 		return nil
 	})
-	return m, err
+	return tips, marks, nonces, err
 }
 
 // UseLegacyRewardBlocksMarkerForTest leaves only the marker a store wrote
@@ -225,12 +230,101 @@ func (s *Store) HasKeyForTest(key []byte) (bool, error) {
 	return ok, err
 }
 
-// SetAfterRollbackStepForTest sets fn to run between the transactions of a
-// rollback that needs a pending mark, after done of them; an error from it
-// stops the rollback there. Step 0 is after the rows under the undone range
-// tombstones are dropped.
-func (s *Store) SetAfterRollbackStepForTest(fn func(done int) error) {
-	s.afterRollbackStep = fn
+// EmptyStateJournalValueForTest corrupts one entry in rollback order. The
+// returned function restores the original value after the store reopens.
+func (s *Store) EmptyStateJournalValueForTest(
+	slot uint64, offset int,
+) (func(*Store) error, error) {
+	var key []byte
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{StateJournalTag}
+		opts.PrefetchValues = false
+		opts.Reverse = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(slotKey(StateJournalTag, ^uint64(0))); it.Valid(); it.Next() {
+			if binary.BigEndian.Uint64(it.Item().Key()[1:]) <= slot {
+				break
+			}
+			if offset == 0 {
+				key = it.Item().KeyCopy(nil)
+				return nil
+			}
+			offset--
+		}
+		return errors.New("state journal does not reach the interrupted chunk")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.emptyRollbackFixtureValue(key)
+}
+
+// EmptyJournalRecordForTest corrupts the journal record advancing to point.
+func (s *Store) EmptyJournalRecordForTest(point ocommon.Point) (func(*Store) error, error) {
+	var key []byte
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{JournalTag}
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(opts.Prefix); it.Valid(); it.Next() {
+			var record journalRecord
+			if err := it.Item().Value(func(value []byte) error {
+				var err error
+				record, err = decodeRecord(value)
+				return err
+			}); err != nil {
+				return err
+			}
+			if record.advancesTip && samePoint(record.point, point) {
+				key = it.Item().KeyCopy(nil)
+				return nil
+			}
+		}
+		return ErrPointNotInJournal
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.emptyRollbackFixtureValue(key)
+}
+
+func (s *Store) emptyRollbackFixtureValue(key []byte) (func(*Store) error, error) {
+	var original []byte
+	if err := s.db.Update(func(txn *badger.Txn) error {
+		item, err := txn.Get(key)
+		if err != nil {
+			return err
+		}
+		original, err = item.ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		return txn.Set(key, nil)
+	}); err != nil {
+		return nil, err
+	}
+	return func(reopened *Store) error {
+		return reopened.db.Update(func(txn *badger.Txn) error {
+			return txn.Set(key, original)
+		})
+	}, nil
+}
+
+// RewriteOutputForTest changes the Badger key version without changing the
+// output, so a transaction already undoing it conflicts at commit.
+func (s *Store) RewriteOutputForTest(output Output) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return txn.Set(utxoKey(output.Ref), output.Cbor)
+	})
+}
+
+// DurableVersionForTest reads Badger's last committed write version.
+func (s *Store) DurableVersionForTest() uint64 {
+	return s.db.MaxVersion()
 }
 
 // PendingRollbackForTest reads the rollback-in-progress mark a crash would
@@ -248,17 +342,44 @@ func (s *Store) PendingRollbackForTest() (ocommon.Point, bool, error) {
 	return p, ok, err
 }
 
-// SetAfterBootstrapFlushForTest sets fn to run after a bootstrap has written
-// its new contents and before it writes the tip; an error from it stops the
-// bootstrap there, as a crash would.
-func (s *Store) SetAfterBootstrapFlushForTest(fn func() error) {
-	s.afterBootstrapFlush = fn
+// OpenWithBadgerOptionsForTest opens the backing database with test-specific
+// storage limits. The caller initializes the ledger state through Bootstrap.
+func OpenWithBadgerOptionsForTest(opts badger.Options, options ...Option) (*Store, error) {
+	db, err := badger.Open(opts)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db}
+	for _, option := range options {
+		option(s)
+	}
+	return s, nil
 }
 
-// WithMigrationHookForTest runs fn after each layout migration step; an error
-// from it stops the migration there, as a crash would.
-func WithMigrationHookForTest(fn func(step string) error) Option {
-	return func(s *Store) { s.migrationHook = fn }
+// RawTipPresentForTest reports whether Badger holds a tip, including
+// during an incomplete bootstrap.
+func (s *Store) RawTipPresentForTest() (bool, error) {
+	_, found, err := s.RawValueForTest(tipKey)
+	return found, err
+}
+
+// ApplyLayoutMigrationThroughForTest runs the migration prefix ending at
+// stop, without committing the layout mark installed by Open.
+func (s *Store) ApplyLayoutMigrationThroughForTest(stop string) error {
+	for _, step := range s.layoutMigrationSteps() {
+		if err := step.run(); err != nil {
+			return fmt.Errorf("%s: %w", step.name, err)
+		}
+		if step.name == stop {
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown layout migration step %q", stop)
+}
+
+// LayoutStampForTest reads the layout marker without running the migration.
+func (s *Store) LayoutStampForTest() ([]byte, bool, error) {
+	return s.RawValueForTest(layoutKey)
 }
 
 // WriteRetiredLayoutForTest writes rows and markers in the layout the
@@ -390,21 +511,299 @@ func (s *Store) PutRawForTest(key, value []byte) error {
 	})
 }
 
-// StopIndexBuildAfterForTest makes the output index build of a store opened
-// with it stop with err once n batches are written.
-func StopIndexBuildAfterForTest(n int, err error) Option {
-	return func(s *Store) {
-		s.afterIndexBatch = func(done int) error {
-			if done >= n {
-				return err
-			}
-			return nil
-		}
-	}
-}
-
 // TopSeeksForTest returns how many journal and state journal scans have
 // started at the top of their prefix since the process began.
 func TopSeeksForTest() uint64 {
 	return topSeeks.Load()
+}
+
+// RawSetAccountForTest writes an account row outside the store's write
+// transaction, as a writer that skips the DRep power rows would.
+func (s *Store) RawSetAccountForTest(r AccountRow) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return setAccount(txn, r.Tag, r.Key, &r)
+	})
+}
+
+// auditPoolStake fails when the maintained rows differ from a recompute.
+func (s *Store) auditPoolStake(txn *badger.Txn) error {
+	want, err := s.recomputePoolStake(txn, nil)
+	if err != nil {
+		return err
+	}
+	got := poolStakeState{}
+	err = eachPrefix(txn, []byte{PoolStakeTag}, func(k, v []byte) error {
+		if len(k) < 2 || int(k[1]) != len(k)-2 {
+			return errors.New("badgerutxo: malformed pool stake key")
+		}
+		stake, delegators, funded, err := decodePoolStake(v)
+		got[string(k[2:])] = poolDelta{ //nolint:gosec // lovelace and counts fit int64
+			int64(stake), int64(delegators), int64(funded), //nolint:gosec // lovelace and counts fit int64
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(got) != len(want.pools) {
+		return fmt.Errorf(
+			"badgerutxo: %d pool stake rows kept, %d recomputed",
+			len(got), len(want.pools),
+		)
+	}
+	for pool, w := range want.pools {
+		if g, ok := got[pool]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: pool %x holds %+v, recomputed %+v", pool, g, w,
+			)
+		}
+	}
+	gotExp := map[poolExpKey]poolDelta{}
+	err = eachPrefix(txn, []byte{PoolExpiringTag}, func(k, v []byte) error {
+		if len(k) < 10 || int(k[1]) != len(k)-10 {
+			return errors.New("badgerutxo: malformed pool expiring key")
+		}
+		stake, delegators, funded, err := decodePoolStake(v)
+		gotExp[poolExpKey{string(k[2 : len(k)-8]), binary.BigEndian.Uint64(k[len(k)-8:])}] = poolDelta{ //nolint:gosec // lovelace and counts fit int64
+			int64(stake), int64(delegators), int64(funded), //nolint:gosec // lovelace and counts fit int64
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotExp) != len(want.expiring) {
+		return fmt.Errorf(
+			"badgerutxo: %d pool expiring rows kept, %d recomputed",
+			len(gotExp), len(want.expiring),
+		)
+	}
+	for k, w := range want.expiring {
+		if g, ok := gotExp[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: pool %x expiring at %d holds %+v, recomputed %+v",
+				k.pool, k.exp, g, w,
+			)
+		}
+	}
+	gotIndex := map[string]struct{}{}
+	err = eachPrefix(txn, []byte{AccountExpiryTag}, func(k, _ []byte) error {
+		gotIndex[string(k)] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotIndex) != len(want.index) {
+		return fmt.Errorf(
+			"badgerutxo: %d account expiry keys kept, %d recomputed",
+			len(gotIndex), len(want.index),
+		)
+	}
+	for k := range want.index {
+		if _, ok := gotIndex[k]; !ok {
+			return fmt.Errorf("badgerutxo: account expiry key %x missing", k)
+		}
+	}
+	return nil
+}
+
+// AuditPoolStake fails when the maintained pool stake rows differ from a
+// recompute from the account and stake sum rows. It reads every account, so
+// only tests and checks call it. It reports nothing while the rows are not
+// kept.
+func (s *Store) AuditPoolStake() error {
+	return s.view(func(txn *badger.Txn) error {
+		if _, err := txn.Get(poolStakeKey); err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			return err
+		}
+		return s.auditPoolStake(txn)
+	})
+}
+
+// PoolStakeKept reports whether the store keeps pool stake rows that agree
+// with their inputs.
+func (s *Store) PoolStakeKept() (bool, error) {
+	return s.hasMarker(poolStakeKey)
+}
+
+// auditPower fails when the maintained rows differ from a recompute.
+func (s *Store) auditPower(txn *badger.Txn) error {
+	want, err := s.recomputePower(txn, nil)
+	if err != nil {
+		return err
+	}
+	gotContribs := make(map[string]contribution)
+	err = eachPrefix(txn, []byte{DRepContribTag}, func(k, v []byte) error {
+		c, err := decodeContribution(v)
+		gotContribs[string(k[1:])] = c
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotContribs) != len(want.contribs) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep contributions kept, %d recomputed",
+			len(gotContribs), len(want.contribs),
+		)
+	}
+	for k, w := range want.contribs {
+		if g, ok := gotContribs[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep contribution of %x is %+v, recomputed %+v",
+				k, g, w,
+			)
+		}
+	}
+	gotTotals := make(map[drepRef]powerDelta)
+	err = eachPrefix(txn, []byte{DRepPowerTag}, func(k, v []byte) error {
+		d, err := decodeDRepRef(k[1], k[2:])
+		if err != nil {
+			return err
+		}
+		power, count, err := decodePower(v)
+		gotTotals[d] = powerDelta{int64(power), int64(count)} //nolint:gosec // lovelace and counts fit int64
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotTotals) != len(want.totals) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep totals kept, %d recomputed",
+			len(gotTotals), len(want.totals),
+		)
+	}
+	for d, w := range want.totals {
+		if g, ok := gotTotals[d]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x holds %+v, recomputed %+v",
+				d.typ, d.drep, g, w,
+			)
+		}
+	}
+	gotPending := make(map[pendingKey]uint64)
+	err = eachPrefix(txn, []byte{DRepPendingTag}, func(k, v []byte) error {
+		if len(k) < 11 || len(v) != 8 {
+			return errors.New("badgerutxo: malformed DRep pending row")
+		}
+		d, err := decodeDRepRef(k[9], k[10:])
+		gotPending[pendingKey{binary.BigEndian.Uint64(k[1:]), d}] = binary.BigEndian.Uint64(v)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotPending) != len(want.pending) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep pending rows kept, %d recomputed",
+			len(gotPending), len(want.pending),
+		)
+	}
+	for k, w := range want.pending {
+		if g, ok := gotPending[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending of epoch %d holds %d, recomputed %d",
+				k.drep.typ, k.drep.drep, k.epoch, g, w,
+			)
+		}
+	}
+	return auditExpiringPower(txn, want)
+}
+
+// auditExpiringPower fails when the expiration rows differ from want.
+func auditExpiringPower(txn *badger.Txn, want *powerState) error {
+	gotExpiring := make(map[expiringRef]powerDelta)
+	err := eachPrefix(txn, []byte{DRepExpiringTag}, func(k, v []byte) error {
+		if len(k) < 11 {
+			return errors.New("badgerutxo: malformed DRep expiring key")
+		}
+		d, err := decodeDRepRef(k[1], k[2:len(k)-8])
+		if err != nil {
+			return err
+		}
+		power, count, err := decodePower(v)
+		gotExpiring[expiringRef{d, binary.BigEndian.Uint64(k[len(k)-8:])}] = powerDelta{int64(power), int64(count)} //nolint:gosec // lovelace and counts fit int64
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotExpiring) != len(want.expiring) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep expiring rows kept, %d recomputed",
+			len(gotExpiring), len(want.expiring),
+		)
+	}
+	for r, w := range want.expiring {
+		if g, ok := gotExpiring[r]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x expiring at %d holds %+v, recomputed %+v",
+				r.drep.typ, r.drep.drep, r.exp, g, w,
+			)
+		}
+	}
+	gotPending := make(map[expiringPendingKey]uint64)
+	err = eachPrefix(txn, []byte{DRepExpiringPendingTag}, func(k, v []byte) error {
+		if len(k) < 19 || len(v) != 8 {
+			return errors.New("badgerutxo: malformed DRep expiring pending row")
+		}
+		d, err := decodeDRepRef(k[9], k[10:len(k)-8])
+		gotPending[expiringPendingKey{
+			binary.BigEndian.Uint64(k[1:]),
+			expiringRef{d, binary.BigEndian.Uint64(k[len(k)-8:])},
+		}] = binary.BigEndian.Uint64(v)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotPending) != len(want.expiringPending) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep expiring pending rows kept, %d recomputed",
+			len(gotPending), len(want.expiringPending),
+		)
+	}
+	for k, w := range want.expiringPending {
+		if g, ok := gotPending[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending of epoch %d expiring at %d holds %d, recomputed %d",
+				k.ref.drep.typ, k.ref.drep.drep, k.epoch, k.ref.exp, g, w,
+			)
+		}
+	}
+	return nil
+}
+
+// AuditDRepPower fails when the maintained DRep power rows differ from a
+// recompute from the account, sum and reward output rows. It reads every
+// account, so only tests and checks call it. It reports nothing while the
+// rows are not kept.
+func (s *Store) AuditDRepPower() error {
+	return s.view(func(txn *badger.Txn) error {
+		if _, err := txn.Get(drepPowerKey); err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			return err
+		}
+		return s.auditPower(txn)
+	})
+}
+
+// DRepPowerKept reports whether the store keeps DRep power rows that agree
+// with their inputs.
+func (s *Store) DRepPowerKept() (bool, error) {
+	return s.hasMarker(drepPowerKey)
+}
+
+func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
+	if len(rest) < 1 || int(rest[0]) != len(rest)-1 {
+		return drepRef{}, errors.New("badgerutxo: malformed DRep power key")
+	}
+	return drepRef{typ: typ, drep: string(rest[1:])}, nil
 }

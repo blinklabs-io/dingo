@@ -47,7 +47,7 @@ func TestChainsyncHeaderAtOrBelowLedgerTipIsNotHeld(t *testing.T) {
 		SecurityParam:         400,
 		MinCorroboratingPeers: 1,
 	})
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(conn))
 	var holds atomic.Int32
@@ -72,9 +72,9 @@ func TestChainsyncHeaderAtOrBelowLedgerTipIsNotHeld(t *testing.T) {
 	o.corroborationHoldTimeout = 10 * time.Millisecond
 	o.chainsyncScheduleAt = func(time.Time, func()) func() { return func() {} }
 	const ledgerTipBlock = uint64(5)
-	o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(o, func() (uint64, uint64) {
 		return ledgerTipBlock, 400
-	}
+	})
 	tip := ochainsync.Tip{
 		Point:       ocommon.NewPoint(10_000_000, []byte("advertised-tip")),
 		BlockNumber: 500_000,
@@ -113,7 +113,7 @@ func TestChainsyncByronEbbNumberedAsLedgerTipIsHeld(t *testing.T) {
 		SecurityParam:         400,
 		MinCorroboratingPeers: 1,
 	})
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(conn))
 	var holds atomic.Int32
@@ -138,9 +138,9 @@ func TestChainsyncByronEbbNumberedAsLedgerTipIsHeld(t *testing.T) {
 	o.corroborationHoldTimeout = 10 * time.Millisecond
 	o.chainsyncScheduleAt = func(time.Time, func()) func() { return func() {} }
 	const ledgerTipBlock = uint64(5)
-	o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(o, func() (uint64, uint64) {
 		return ledgerTipBlock, 400
-	}
+	})
 	tip := ochainsync.Tip{
 		Point:       ocommon.NewPoint(10_000_000, []byte("advertised-tip")),
 		BlockNumber: 500_000,
@@ -193,7 +193,7 @@ func newPromotedObserverFixture(
 			),
 		)
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = nil
+	testHeaderCrypto(f.o).shouldVerify = nil
 	f.setLocalTip(10, 432)
 	f.setBestPeer(true)
 	_, resyncCh := f.o.eventBus.Subscribe(event.ChainsyncResyncEventType)
@@ -294,7 +294,7 @@ func TestBuildDefaultChainsyncIntersectPointsAtLedgerTipForCorroboration(
 	o, _, connId := newOutboundStartTestOuroboros(t, logger, bus)
 	installTestLedger(o, ls)
 	ledgerTip := ocommon.NewPoint(2, bytes.Repeat([]byte{2}, 32))
-	ls.SetTipForTesting(ochainsync.Tip{Point: ledgerTip, BlockNumber: 2})
+	publishTestAppliedTip(t, ls, ochainsync.Tip{Point: ledgerTip, BlockNumber: 2})
 	require.Equal(t, uint64(5), ls.PrimaryChainTip().Point.Slot)
 
 	points, err := o.buildDefaultChainsyncIntersectPoints(

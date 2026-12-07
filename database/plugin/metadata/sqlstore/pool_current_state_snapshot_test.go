@@ -17,9 +17,11 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -30,12 +32,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// poolCurrentSnapshotGuard runs a rollback before the reader's second
+// statement, after the lookup rows have been consumed.
+type poolCurrentSnapshotGuard struct {
+	lookup      string
+	nextQuery   string
+	lookupCount int
+	rollback    func()
+}
+
+func (g *poolCurrentSnapshotGuard) CheckStatement(query string) error {
+	if g.rollback == nil {
+		return nil
+	}
+	if query == g.lookup {
+		g.lookupCount++
+	}
+	if !strings.Contains(query, g.nextQuery) {
+		return nil
+	}
+	if g.lookupCount != 1 {
+		return fmt.Errorf("second pool state query after %d lookups", g.lookupCount)
+	}
+	rollback := g.rollback
+	g.rollback = nil
+	rollback()
+	return nil
+}
+
 // newPoolCurrentSnapshotScenario is newPoolCurrentScenario on a file-backed
 // WAL database with separate read and write pools, so a rollback can commit
 // while a read transaction holds its snapshot.
 func newPoolCurrentSnapshotScenario(
 	t *testing.T,
 	seed byte,
+	guard *poolCurrentSnapshotGuard,
 ) *poolCurrentWorkload {
 	t.Helper()
 	dsn := "file:" + filepath.Join(t.TempDir(), "pool_current.db") +
@@ -44,7 +75,7 @@ func newPoolCurrentSnapshotScenario(
 	writeDB, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	writeDB.SetMaxOpenConns(1)
-	readDB, err := sql.Open("sqlite", dsn)
+	readDB, err := OpenGuardedDB("sqlite", dsn, "sqlite", false, guard)
 	require.NoError(t, err)
 	readDB.SetMaxOpenConns(2)
 	registry, err := migrations.SQLiteRegistry()
@@ -69,24 +100,11 @@ func newPoolCurrentSnapshotScenario(
 	}
 }
 
-// rollbackOnceAfterLookup rolls the chain back to slot, then runs reapply,
-// the first time a pool_current_state read has looked up its rows.
-func (w *poolCurrentWorkload) rollbackOnceAfterLookup(
-	slot uint64,
-	reapply func(),
-) *int {
-	fired := new(int)
-	w.store.poolCurrentStatesRead = func() {
-		*fired++
-		if *fired > 1 {
-			return
-		}
-		require.NoError(w.t, w.store.RestorePoolStateAtSlot(slot, nil))
-		require.NoError(w.t, w.store.DeleteCertificatesAfterSlot(slot, nil))
-		require.NoError(w.t, w.store.DeleteTransactionsAfterSlot(slot, nil))
-		reapply()
-	}
-	return fired
+func (w *poolCurrentWorkload) rollbackToSlot(slot uint64) {
+	w.t.Helper()
+	require.NoError(w.t, w.store.RestorePoolStateAtSlot(slot, nil))
+	require.NoError(w.t, w.store.DeleteCertificatesAfterSlot(slot, nil))
+	require.NoError(w.t, w.store.DeleteTransactionsAfterSlot(slot, nil))
 }
 
 // Without a caller transaction the registration reads look up the stored
@@ -122,16 +140,21 @@ func TestPoolRegistrationReadsHoldOneSnapshotWithoutTxn(t *testing.T) {
 	} {
 		t.Run(read.name, func(t *testing.T) {
 			t.Parallel()
-			w := newPoolCurrentSnapshotScenario(t, 0xd1)
+			guard := &poolCurrentSnapshotGuard{
+				lookup:    poolCurrentStateLookupSQL(1),
+				nextQuery: "\nFROM pool_registration p\nWHERE p.id IN (",
+			}
+			w := newPoolCurrentSnapshotScenario(t, 0xd1, guard)
 			pool := w.pools[0]
 			w.apply(1_000, 0, depositHeldRegistration(pool), nil)
-			fired := w.rollbackOnceAfterLookup(500, func() {
+			guard.rollback = func() {
+				w.rollbackToSlot(500)
 				w.apply(600, 0, depositHeldRegistration(pool), nil)
-			})
+			}
 
 			regs, err := read.call(w.store, w.pools)
 			require.NoError(t, err)
-			require.Equal(t, 1, *fired, "the lookup hook must have run")
+			require.Nil(t, guard.rollback, "the rollback and replay must have committed")
 			require.Len(t, regs, 1)
 			require.Equal(t, uint64(1_000), regs[0].AddedSlot,
 				"the registration the snapshot holds")
@@ -144,22 +167,27 @@ func TestPoolRegistrationReadsHoldOneSnapshotWithoutTxn(t *testing.T) {
 // must not combine the old retirement with the new epoch.
 func TestPoolStatusHoldsOneSnapshotWithoutTxn(t *testing.T) {
 	t.Parallel()
-	w := newPoolCurrentSnapshotScenario(t, 0xd2)
+	guard := &poolCurrentSnapshotGuard{
+		lookup:    poolStatusSQL,
+		nextQuery: "\nSELECT epoch_id FROM epoch\nWHERE start_slot <= (SELECT slot FROM tip WHERE id = 1)",
+	}
+	w := newPoolCurrentSnapshotScenario(t, 0xd2, guard)
 	pool := w.pools[0]
 	w.apply(1_000, 0, depositHeldRegistration(pool), nil)
 	w.apply(1_500, 0, depositHeldRetirement(pool, 3), nil)
 	require.NoError(t, w.store.SetTip(ochainsync.Tip{
 		Point: ocommon.Point{Slot: 3_100, Hash: make([]byte, 32)},
 	}, nil))
-	fired := w.rollbackOnceAfterLookup(1_200, func() {
+	guard.rollback = func() {
+		w.rollbackToSlot(1_200)
 		require.NoError(t, w.store.SetTip(ochainsync.Tip{
 			Point: ocommon.Point{Slot: 1_200, Hash: make([]byte, 32)},
 		}, nil))
-	})
+	}
 
 	status, err := w.store.GetPoolStatus(pool, nil)
 	require.NoError(t, err)
-	require.Equal(t, 1, *fired, "the lookup hook must have run")
+	require.Nil(t, guard.rollback, "the rollback and tip update must have committed")
 	require.Equal(t, models.PoolStatus{Exists: true}, status,
 		"retired, as the snapshot holds it")
 }

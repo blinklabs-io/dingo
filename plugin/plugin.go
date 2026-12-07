@@ -46,6 +46,7 @@ const (
 	CapabilityStorageBlob      Capability = "storage.blob/v0"
 	CapabilityStorageMetadata  Capability = "storage.metadata/v0"
 	CapabilityStorageImmutable Capability = "storage.immutable/v0"
+	CapabilityStorageBackup    Capability = "storage.backup/v0"
 	CapabilityConsensus        Capability = "consensus/v0"
 	CapabilityMempool          Capability = "mempool/v0"
 	CapabilityAPIBlockfrost    Capability = "api.blockfrost/v0"
@@ -53,6 +54,7 @@ const (
 	CapabilityAPIMesh          Capability = "api.mesh/v0"
 	CapabilityAPIUtxorpc       Capability = "api.utxorpc/v0"
 	CapabilityAPIMcp           Capability = "api.mcp/v0"
+	CapabilityAPIOgmios        Capability = "api.ogmios/v0"
 )
 
 // allCapabilities is the set of contracts every Host speaks from NewHost.
@@ -60,6 +62,7 @@ var allCapabilities = []Capability{
 	CapabilityStorageBlob,
 	CapabilityStorageMetadata,
 	CapabilityStorageImmutable,
+	CapabilityStorageBackup,
 	CapabilityConsensus,
 	CapabilityMempool,
 	CapabilityAPIBlockfrost,
@@ -67,6 +70,7 @@ var allCapabilities = []Capability{
 	CapabilityAPIMesh,
 	CapabilityAPIUtxorpc,
 	CapabilityAPIMcp,
+	CapabilityAPIOgmios,
 }
 
 // AllCapabilities returns the built-in contracts, in a stable order. A Host
@@ -168,6 +172,8 @@ type Host struct {
 	// even though started no longer lists them.
 	durableCapabilityStops int
 	logger                 *slog.Logger
+	// failureHandler receives failures of started external plugins.
+	failureHandler func(Failure)
 	// progressInterval overrides defaultDurableCloseProgressInterval when
 	// positive.
 	progressInterval time.Duration

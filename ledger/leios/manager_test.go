@@ -24,8 +24,8 @@ import (
 	"math/big"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -35,7 +35,6 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	oleiosvotes "github.com/blinklabs-io/gouroboros/protocol/leiosvotes"
-	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -187,24 +186,6 @@ func committeeMemoEntry(m *VoteManager, epoch uint64) *epochEntry {
 	return m.committees[epoch]
 }
 
-// committeeWaiterCount reports how many callers have parked on the in-flight
-// committee computation for epoch.
-//
-// This is the deterministic observation that coalescing happened: a caller
-// that started its own computation instead of joining the leader's never
-// registers as a waiter. A timing window alone cannot prove it, because a
-// follower the scheduler delayed past the window looks identical to a
-// follower that coalesced.
-func committeeWaiterCount(m *VoteManager, epoch uint64) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	call, ok := m.committeeInFlight[epoch]
-	if !ok {
-		return 0
-	}
-	return call.waiters
-}
-
 // Concurrent same-epoch cache miss: the callers that arrive while a committee
 // computation is already in flight join it instead of repeating the parameter
 // lookup, the stake-distribution read, the committee sort, and the
@@ -215,81 +196,70 @@ func committeeWaiterCount(m *VoteManager, epoch uint64) int {
 func TestVoteManagerCommitteeCoalescesConcurrentSameEpochMisses(t *testing.T) {
 	t.Parallel()
 
-	const callers = 8
-	params := newGatedParamsProvider()
-	fixture := newManagerFixture(
-		t,
-		func(_ *managerFixture, cfg *VoteManagerConfig) {
-			cfg.ParamsProvider = params
-		},
-	)
-
-	// The leader claims epoch 5 and is held inside the params provider, so
-	// no later caller can find a populated memo to hit instead of joining.
-	leader := startCommitteeCall(fixture.mgr, 5)
-	testutil.RequireReceive(
-		t,
-		params.firstCall,
-		testutil.AsyncWait,
-		"leader did not reach the committee params provider",
-	)
-
-	followers := make([]<-chan committeeCall, 0, callers-1)
-	for range callers - 1 {
-		followers = append(followers, startCommitteeCall(fixture.mgr, 5))
-	}
-
-	// Every follower must be parked on the leader's computation. This is the
-	// load-bearing assertion: it cannot pass for a follower that ran its own
-	// computation, whereas the provider-call window below can pass merely
-	// because the scheduler was slow.
-	testutil.WaitForCondition(
-		t,
-		func() bool {
-			return committeeWaiterCount(fixture.mgr, 5) == callers-1
-		},
-		testutil.AsyncWait,
-		"followers did not join the leader's committee computation",
-	)
-
-	// The regression: without coalescing every follower runs its own
-	// computation and calls the params provider again.
-	testutil.RequireNoReceive(
-		t,
-		params.extraCall,
-		committeeCoalesceWindow,
-		"a concurrent same-epoch cache miss started a second committee computation",
-	)
-
-	params.releaseAll()
-
-	leaderResult := testutil.RequireReceive(
-		t, leader, testutil.AsyncWait, "leader did not return",
-	)
-	require.NoError(t, leaderResult.err)
-	require.NotNil(t, leaderResult.committee)
-	for i, follower := range followers {
-		got := testutil.RequireReceive(
-			t, follower, testutil.AsyncWait, "follower did not return",
+	synctest.Test(t, func(t *testing.T) {
+		const callers = 8
+		params := newGatedParamsProvider()
+		defer params.releaseAll()
+		fixture := newManagerFixture(
+			t,
+			func(_ *managerFixture, cfg *VoteManagerConfig) {
+				cfg.ParamsProvider = params
+			},
 		)
-		require.NoErrorf(t, got.err, "follower %d", i)
-		require.Samef(
-			t, leaderResult.committee, got.committee,
-			"follower %d must receive the leader's committee", i,
+
+		// The leader claims epoch 5 and is held inside the params provider, so
+		// no later caller can find a populated memo to hit instead of joining.
+		leader := startCommitteeCall(fixture.mgr, 5)
+		testutil.RequireReceive(
+			t,
+			params.firstCall,
+			testutil.AsyncWait,
+			"leader did not reach the committee params provider",
 		)
-	}
-	require.Equal(
-		t,
-		1,
-		params.callCount(),
-		"committee parameters must be resolved once per epoch, not once per caller",
-	)
-	require.Equal(
-		t,
-		1,
-		fixture.stake.callCount(),
-		"the stake distribution must be read once per epoch, not once per caller",
-	)
+
+		followers := make([]<-chan committeeCall, 0, callers-1)
+		for range callers - 1 {
+			followers = append(followers, startCommitteeCall(fixture.mgr, 5))
+		}
+
+		// Every follower must have run to completion or a durable wait while
+		// the leader is still blocked. No caller can have hit a populated memo.
+		synctest.Wait()
+		require.Equal(t, 1, params.callCount(), "followers started a second computation")
+		for i, follower := range followers {
+			require.Emptyf(t, follower, "follower %d returned before the leader", i)
+		}
+
+		params.releaseAll()
+
+		leaderResult := testutil.RequireReceive(
+			t, leader, testutil.AsyncWait, "leader did not return",
+		)
+		require.NoError(t, leaderResult.err)
+		require.NotNil(t, leaderResult.committee)
+		for i, follower := range followers {
+			got := testutil.RequireReceive(
+				t, follower, testutil.AsyncWait, "follower did not return",
+			)
+			require.NoErrorf(t, got.err, "follower %d", i)
+			require.Samef(
+				t, leaderResult.committee, got.committee,
+				"follower %d must receive the leader's committee", i,
+			)
+		}
+		require.Equal(
+			t,
+			1,
+			params.callCount(),
+			"committee parameters must be resolved once per epoch, not once per caller",
+		)
+		require.Equal(
+			t,
+			1,
+			fixture.stake.callCount(),
+			"the stake distribution must be read once per epoch, not once per caller",
+		)
+	})
 }
 
 // Absence case: a single, uncontended cache miss still performs the
@@ -891,7 +861,7 @@ func newCIP164TimingFixture(
 	t *testing.T,
 	base time.Time,
 	currentSlot uint64,
-) (*managerFixture, *fakeSlotProvider, *time.Time) {
+) *managerFixture {
 	t.Helper()
 	slots := &fakeSlotProvider{
 		slot:       currentSlot,
@@ -906,9 +876,7 @@ func newCIP164TimingFixture(
 			f.params.votePeriod = 4 * time.Second
 		},
 	)
-	now := base
-	fixture.mgr.now = func() time.Time { return now }
-	return fixture, slots, &now
+	return fixture
 }
 
 func enableFixtureVoting(t *testing.T, fixture *managerFixture) {
@@ -927,43 +895,48 @@ func enableFixtureVoting(t *testing.T, fixture *managerFixture) {
 
 func TestVoteManagerCIP164LocalVoteTiming(t *testing.T) {
 	t.Parallel()
-	base := time.Unix(1_800_000_000, 0)
 
 	t.Run("waits through equivocation detection", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 601)
-		rbHash := lcommon.NewBlake2b256([]byte("wait-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("wait-eb"))
-		*now = base.Add(time.Second)
-		fixture.mgr.observeAnnouncement(600, rbHash, ebHash, 1, base)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 601)
+			rbHash := lcommon.NewBlake2b256([]byte("wait-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("wait-eb"))
+			time.Sleep(time.Until(base.Add(time.Second)))
+			fixture.mgr.observeAnnouncement(600, rbHash, ebHash, 1, base)
+			fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
 
-		fixture.mgr.mu.Lock()
-		record := fixture.mgr.announcements[rbHash]
-		fixture.mgr.mu.Unlock()
-		wait, _, reason, err := fixture.mgr.localVoteReadiness(rbHash, record)
-		require.NoError(t, err)
-		assert.Empty(t, reason)
-		assert.Equal(t, 2*time.Second, wait)
+			fixture.mgr.mu.Lock()
+			record := fixture.mgr.announcements[rbHash]
+			fixture.mgr.mu.Unlock()
+			wait, _, reason, err := fixture.mgr.localVoteReadiness(rbHash, record)
+			require.NoError(t, err)
+			assert.Empty(t, reason)
+			assert.Equal(t, 2*time.Second, wait)
+		})
 	})
 
 	t.Run("rejects a header after L-hdr", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		enableFixtureVoting(t, fixture)
-		rbHash := lcommon.NewBlake2b256([]byte("late-header-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("late-header-eb"))
-		*now = base.Add(3 * time.Second)
-		fixture.mgr.observeAnnouncement(
-			600,
-			rbHash,
-			ebHash,
-			1,
-			base.Add(time.Second+time.Nanosecond),
-		)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 603)
+			enableFixtureVoting(t, fixture)
+			rbHash := lcommon.NewBlake2b256([]byte("late-header-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("late-header-eb"))
+			time.Sleep(time.Until(base.Add(3 * time.Second)))
+			fixture.mgr.observeAnnouncement(
+				600,
+				rbHash,
+				ebHash,
+				1,
+				base.Add(time.Second+time.Nanosecond),
+			)
+			fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
 
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
+			assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
+		})
 	})
 
 	// Equivocation is one block producer issuing two headers for one slot,
@@ -986,194 +959,208 @@ func TestVoteManagerCIP164LocalVoteTiming(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture, _, now := newCIP164TimingFixture(t, base, 603)
-			firstIssuer := lcommon.PoolKeyHash{0x01}
-			firstRb := lcommon.NewBlake2b256([]byte("first-rb"))
-			replacedRb := lcommon.NewBlake2b256([]byte("replaced-rb"))
-			firstEb := lcommon.NewBlake2b256([]byte("first-eb"))
-			*now = base.Add(2 * time.Second)
-			fixture.mgr.handleChainHeaderObserved(
-				chain.ChainHeaderObservedEvent{
-					Slot:   600,
-					RbHash: replacedRb,
-					Issuer: tc.replacedIssuer,
-					Seq:    1,
-				},
-			)
-			fixture.mgr.handleChainHeaderInvalidation(
-				chain.ChainHeaderInvalidationEvent{
-					Point:    ocommon.Point{Slot: 599},
-					RbHashes: []lcommon.Blake2b256{replacedRb},
-					Reason:   chain.HeaderInvalidationRollback,
-					Seq:      2,
-				},
-			)
-			fixture.mgr.handleChainHeaderAnnouncement(
-				chain.ChainHeaderAnnouncementEvent{
-					Slot:      600,
-					RbHash:    firstRb,
-					EbHash:    firstEb,
-					Issuer:    firstIssuer,
-					Seq:       3,
-					ArrivedAt: base,
-				},
-			)
-			fixture.mgr.HandleValidatedEndorserBlock(600, firstRb, firstEb)
-			enableFixtureVoting(t, fixture)
-			*now = base.Add(3 * time.Second)
+			synctest.Test(t, func(t *testing.T) {
+				base := time.Now()
+				fixture := newCIP164TimingFixture(t, base, 603)
+				firstIssuer := lcommon.PoolKeyHash{0x01}
+				firstRb := lcommon.NewBlake2b256([]byte("first-rb"))
+				replacedRb := lcommon.NewBlake2b256([]byte("replaced-rb"))
+				firstEb := lcommon.NewBlake2b256([]byte("first-eb"))
+				time.Sleep(time.Until(base.Add(2 * time.Second)))
+				fixture.mgr.handleChainHeaderObserved(
+					chain.ChainHeaderObservedEvent{
+						Slot:   600,
+						RbHash: replacedRb,
+						Issuer: tc.replacedIssuer,
+						Seq:    1,
+					},
+				)
+				fixture.mgr.handleChainHeaderInvalidation(
+					chain.ChainHeaderInvalidationEvent{
+						Point:    ocommon.Point{Slot: 599},
+						RbHashes: []lcommon.Blake2b256{replacedRb},
+						Reason:   chain.HeaderInvalidationRollback,
+						Seq:      2,
+					},
+				)
+				fixture.mgr.handleChainHeaderAnnouncement(
+					chain.ChainHeaderAnnouncementEvent{
+						Slot:      600,
+						RbHash:    firstRb,
+						EbHash:    firstEb,
+						Issuer:    firstIssuer,
+						Seq:       3,
+						ArrivedAt: base,
+					},
+				)
+				fixture.mgr.HandleValidatedEndorserBlock(600, firstRb, firstEb)
+				enableFixtureVoting(t, fixture)
+				time.Sleep(time.Until(base.Add(3 * time.Second)))
 
-			fixture.mgr.mu.Lock()
-			first := fixture.mgr.announcements[firstRb]
-			lifecycle := fixture.mgr.lifecycle
-			fixture.mgr.mu.Unlock()
-			fixture.mgr.emitPrototypeVote(firstRb, first, lifecycle)
+				fixture.mgr.mu.Lock()
+				first := fixture.mgr.announcements[firstRb]
+				lifecycle := fixture.mgr.lifecycle
+				fixture.mgr.mu.Unlock()
+				fixture.mgr.emitPrototypeVote(firstRb, first, lifecycle)
 
-			votes := fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-			}})
-			if tc.wantVote {
-				assert.Len(t, votes, 1)
-				return
-			}
-			assert.Empty(t, votes)
+				votes := fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+					SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+				}})
+				if tc.wantVote {
+					assert.Len(t, votes, 1)
+					return
+				}
+				assert.Empty(t, votes)
+			})
 		})
 	}
 
 	t.Run("uses the protocol vote deadline", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 607)
-		enableFixtureVoting(t, fixture)
-		rbHash := lcommon.NewBlake2b256([]byte("deadline-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("deadline-eb"))
-		*now = base.Add(7 * time.Second)
-		fixture.mgr.observeAnnouncement(600, rbHash, ebHash, 1, base)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 607)
+			enableFixtureVoting(t, fixture)
+			rbHash := lcommon.NewBlake2b256([]byte("deadline-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("deadline-eb"))
+			time.Sleep(time.Until(base.Add(7 * time.Second)))
+			fixture.mgr.observeAnnouncement(600, rbHash, ebHash, 1, base)
+			fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
 
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
+			assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
+		})
 	})
 
 	t.Run("rechecks the deadline after signing", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		enableFixtureVoting(t, fixture)
-		fixture.mgr.signVote = func(
-			key *VoteSigningKey,
-			msg []byte,
-		) ([]byte, error) {
-			*now = base.Add(7 * time.Second)
-			return SignVote(key, msg)
-		}
-		rbHash := lcommon.NewBlake2b256([]byte("signing-deadline-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("signing-deadline-eb"))
-		*now = base.Add(3 * time.Second)
-		fixture.mgr.observeAnnouncement(600, rbHash, ebHash, 1, base)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 603)
+			enableFixtureVoting(t, fixture)
+			rbHash := lcommon.NewBlake2b256([]byte("signing-deadline-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("signing-deadline-eb"))
+			time.Sleep(time.Until(base.Add(3 * time.Second)))
+			m := fixture.mgr
+			m.observeAnnouncement(600, rbHash, ebHash, 1, base)
+			m.localEmissionMu.Lock()
+			defer m.localEmissionMu.Unlock()
+			commit := stageValidatedVote(t, m, 600, rbHash, ebHash)
+			time.Sleep(time.Until(base.Add(7 * time.Second)))
+			commit()
 
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
+			assert.Empty(t, m.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
+		})
 	})
 
 	// Two pools elected in one slot is a slot battle, not equivocation, so
 	// the slot alone cannot say which header is the latest RB: the
 	// announcing header must be that header itself.
 	t.Run("rejects a same-slot announcement that is no longer the latest RB", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		announcingRb := lcommon.NewBlake2b256([]byte("same-slot-announcing-rb"))
-		announcedEb := lcommon.NewBlake2b256([]byte("same-slot-announced-eb"))
-		*now = base.Add(2 * time.Second)
-		fixture.mgr.handleChainHeaderAnnouncement(
-			chain.ChainHeaderAnnouncementEvent{
-				Slot:      600,
-				RbHash:    announcingRb,
-				EbHash:    announcedEb,
-				Issuer:    lcommon.PoolKeyHash{0x01},
-				Seq:       1,
-				ArrivedAt: base,
-			},
-		)
-		fixture.mgr.handleChainHeaderObserved(chain.ChainHeaderObservedEvent{
-			Slot:   600,
-			RbHash: lcommon.NewBlake2b256([]byte("same-slot-latest-rb")),
-			Issuer: lcommon.PoolKeyHash{0x02},
-			Seq:    2,
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 603)
+			announcingRb := lcommon.NewBlake2b256([]byte("same-slot-announcing-rb"))
+			announcedEb := lcommon.NewBlake2b256([]byte("same-slot-announced-eb"))
+			time.Sleep(time.Until(base.Add(2 * time.Second)))
+			fixture.mgr.handleChainHeaderAnnouncement(
+				chain.ChainHeaderAnnouncementEvent{
+					Slot:      600,
+					RbHash:    announcingRb,
+					EbHash:    announcedEb,
+					Issuer:    lcommon.PoolKeyHash{0x01},
+					Seq:       1,
+					ArrivedAt: base,
+				},
+			)
+			fixture.mgr.handleChainHeaderObserved(chain.ChainHeaderObservedEvent{
+				Slot:   600,
+				RbHash: lcommon.NewBlake2b256([]byte("same-slot-latest-rb")),
+				Issuer: lcommon.PoolKeyHash{0x02},
+				Seq:    2,
+			})
+			fixture.mgr.HandleValidatedEndorserBlock(600, announcingRb, announcedEb)
+			enableFixtureVoting(t, fixture)
+			time.Sleep(time.Until(base.Add(3 * time.Second)))
+
+			fixture.mgr.mu.Lock()
+			record := fixture.mgr.announcements[announcingRb]
+			lifecycle := fixture.mgr.lifecycle
+			fixture.mgr.mu.Unlock()
+			_, _, reason, err := fixture.mgr.localVoteReadiness(announcingRb, record)
+			require.NoError(t, err)
+			assert.Equal(t, voteNotEmittedNotLatestRb, reason)
+			fixture.mgr.emitPrototypeVote(announcingRb, record, lifecycle)
+
+			assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
 		})
-		fixture.mgr.HandleValidatedEndorserBlock(600, announcingRb, announcedEb)
-		enableFixtureVoting(t, fixture)
-		*now = base.Add(3 * time.Second)
-
-		fixture.mgr.mu.Lock()
-		record := fixture.mgr.announcements[announcingRb]
-		lifecycle := fixture.mgr.lifecycle
-		fixture.mgr.mu.Unlock()
-		_, _, reason, err := fixture.mgr.localVoteReadiness(announcingRb, record)
-		require.NoError(t, err)
-		assert.Equal(t, voteNotEmittedNotLatestRb, reason)
-		fixture.mgr.emitPrototypeVote(announcingRb, record, lifecycle)
-
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
 	})
 
 	t.Run("rechecks the latest RB after signing", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		enableFixtureVoting(t, fixture)
-		rbHash := lcommon.NewBlake2b256([]byte("signing-latest-rb"))
-		ebHash := lcommon.NewBlake2b256([]byte("signing-latest-eb"))
-		fixture.mgr.signVote = func(
-			key *VoteSigningKey,
-			msg []byte,
-		) ([]byte, error) {
-			fixture.mgr.handleChainHeaderObserved(chain.ChainHeaderObservedEvent{
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 603)
+			enableFixtureVoting(t, fixture)
+			rbHash := lcommon.NewBlake2b256([]byte("signing-latest-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("signing-latest-eb"))
+			time.Sleep(time.Until(base.Add(3 * time.Second)))
+			m := fixture.mgr
+			m.handleChainHeaderAnnouncement(
+				chain.ChainHeaderAnnouncementEvent{
+					Slot:      600,
+					RbHash:    rbHash,
+					EbHash:    ebHash,
+					Issuer:    lcommon.PoolKeyHash{0x01},
+					Seq:       1,
+					ArrivedAt: base,
+				},
+			)
+			m.localEmissionMu.Lock()
+			defer m.localEmissionMu.Unlock()
+			commit := stageValidatedVote(t, m, 600, rbHash, ebHash)
+			m.handleChainHeaderObserved(chain.ChainHeaderObservedEvent{
 				Slot:   600,
 				RbHash: lcommon.NewBlake2b256([]byte("signing-same-slot-rb")),
 				Issuer: lcommon.PoolKeyHash{0x02},
 				Seq:    2,
 			})
-			return SignVote(key, msg)
-		}
-		*now = base.Add(3 * time.Second)
-		fixture.mgr.handleChainHeaderAnnouncement(
-			chain.ChainHeaderAnnouncementEvent{
-				Slot:      600,
-				RbHash:    rbHash,
-				EbHash:    ebHash,
-				Issuer:    lcommon.PoolKeyHash{0x01},
-				Seq:       1,
-				ArrivedAt: base,
-			},
-		)
-		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+			commit()
 
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
+			assert.Empty(t, m.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
+		})
 	})
 
 	t.Run("votes only when the announcement is the latest RB", func(t *testing.T) {
-		fixture, _, now := newCIP164TimingFixture(t, base, 604)
-		oldRb := lcommon.NewBlake2b256([]byte("old-rb"))
-		oldEb := lcommon.NewBlake2b256([]byte("old-eb"))
-		*now = base.Add(2 * time.Second)
-		fixture.mgr.observeAnnouncement(600, oldRb, oldEb, 1, base)
-		fixture.mgr.handleChainHeaderObserved(chain.ChainHeaderObservedEvent{
-			Slot: 601,
-			Seq:  2,
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 604)
+			oldRb := lcommon.NewBlake2b256([]byte("old-rb"))
+			oldEb := lcommon.NewBlake2b256([]byte("old-eb"))
+			time.Sleep(time.Until(base.Add(2 * time.Second)))
+			fixture.mgr.observeAnnouncement(600, oldRb, oldEb, 1, base)
+			fixture.mgr.handleChainHeaderObserved(chain.ChainHeaderObservedEvent{
+				Slot: 601,
+				Seq:  2,
+			})
+			fixture.mgr.HandleValidatedEndorserBlock(600, oldRb, oldEb)
+			enableFixtureVoting(t, fixture)
+			time.Sleep(time.Until(base.Add(4 * time.Second)))
+
+			fixture.mgr.mu.Lock()
+			oldRecord := fixture.mgr.announcements[oldRb]
+			lifecycle := fixture.mgr.lifecycle
+			fixture.mgr.mu.Unlock()
+			fixture.mgr.emitPrototypeVote(oldRb, oldRecord, lifecycle)
+
+			assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: 600, VoterId: headerArmingSeatedVoterId,
+			}}))
 		})
-		fixture.mgr.HandleValidatedEndorserBlock(600, oldRb, oldEb)
-		enableFixtureVoting(t, fixture)
-		*now = base.Add(4 * time.Second)
-
-		fixture.mgr.mu.Lock()
-		oldRecord := fixture.mgr.announcements[oldRb]
-		lifecycle := fixture.mgr.lifecycle
-		fixture.mgr.mu.Unlock()
-		fixture.mgr.emitPrototypeVote(oldRb, oldRecord, lifecycle)
-
-		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-			SlotNo: 600, VoterId: headerArmingSeatedVoterId,
-		}}))
 	})
 }
 
@@ -1336,6 +1323,7 @@ func TestVoteManagerTimingDeclinePrecedesCommitteeLookup(t *testing.T) {
 			cfg.PromRegistry = reg
 			f.params.headerPeriod = time.Nanosecond
 			f.params.votePeriod = 2 * time.Second
+			f.registeredKeys[testPoolHash(99)] = registeredVoteKey(t, f.keys[headerArmingSeatedVoterId])
 		},
 	)
 	var poolHash lcommon.PoolKeyHash
@@ -1444,43 +1432,40 @@ func publishHeaderInvalidationNaming(
 func TestVoteManagerInvalidatedHeaderAnnouncementDoesNotVote(t *testing.T) {
 	t.Parallel()
 
-	slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
-	fixture := newHeaderArmingFixture(t, slots)
-	subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-	defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
+	synctest.Test(t, func(t *testing.T) {
+		slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
+		fixture := newHeaderArmingFixture(t, slots)
+		subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+		defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-	ebHash := lcommon.NewBlake2b256([]byte("announced-eb"))
-	rbHash := lcommon.NewBlake2b256([]byte("orphaned-rb"))
+		ebHash := lcommon.NewBlake2b256([]byte("announced-eb"))
+		rbHash := lcommon.NewBlake2b256([]byte("orphaned-rb"))
 
-	publishHeaderAnnouncement(fixture, headerArmingRbSlot, rbHash, ebHash, 1)
-	publishHeaderInvalidation(
-		fixture,
-		headerArmingRbSlot-1,
-		chain.HeaderInvalidationRollback,
-		2,
-	)
-	// Waiting on the invalidation's sequence is sound where waiting on an
-	// announcement's is not: handleChainHeaderInvalidation advances the
-	// watermark in the same critical section as its pruning, and both
-	// handlers run on the one event-loop goroutine, so the announcement
-	// ahead of it has already been applied in full.
-	testutil.WaitForCondition(t, func() bool {
+		publishHeaderAnnouncement(fixture, headerArmingRbSlot, rbHash, ebHash, 1)
+		publishHeaderInvalidation(
+			fixture,
+			headerArmingRbSlot-1,
+			chain.HeaderInvalidationRollback,
+			2,
+		)
+		// Let the manager drain both queued events before delivering the EB.
+		synctest.Wait()
+
+		fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, rbHash, ebHash)
+		testutil.RequireNoReceive(
+			t,
+			emittedCh,
+			500*time.Millisecond,
+			"no vote for an announcement the chain invalidated",
+		)
+		assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+			SlotNo:  headerArmingRbSlot,
+			VoterId: headerArmingSeatedVoterId,
+		}}))
 		fixture.mgr.mu.Lock()
 		defer fixture.mgr.mu.Unlock()
-		return fixture.mgr.lastHeaderStreamSeq >= 2
-	}, testutil.AsyncWait, "invalidation applied")
-
-	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, rbHash, ebHash)
-	testutil.RequireNoReceive(
-		t,
-		emittedCh,
-		500*time.Millisecond,
-		"no vote for an announcement the chain invalidated",
-	)
-	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-		SlotNo:  headerArmingRbSlot,
-		VoterId: headerArmingSeatedVoterId,
-	}}))
+		assert.NotContains(t, fixture.mgr.announcements, rbHash)
+	})
 }
 
 // TestVoteManagerLateRollbackDoesNotDropRearmedAnnouncement is the other half
@@ -1613,14 +1598,9 @@ func TestVoteManagerHeaderStreamRecoversFromClosedChannel(t *testing.T) {
 	assert.Equal(t, rbHash, vote.Vote.AnnouncingRbHash)
 }
 
-// waitForAnnouncement blocks until the announcement record itself is in the
-// manager's map.
-//
-// Waiting on lastHeaderStreamSeq is not equivalent and must not be used for
-// this: handleChainHeaderAnnouncement advances that watermark in its own
-// critical section and only then calls observeAnnouncement, which resolves the
-// epoch and re-acquires mu before inserting the record. A test that proceeds
-// on the watermark can therefore read the map before the record exists.
+// waitForAnnouncement blocks until the manager inserts the announcement.
+// The latest ranking block is recorded before epoch resolution and the
+// separate critical section that inserts the announcement itself.
 func waitForAnnouncement(
 	t *testing.T,
 	fixture *managerFixture,
@@ -1921,49 +1901,44 @@ func TestVoteManagerInvalidationKeepsUnrelatedAnnouncementState(t *testing.T) {
 func TestVoteManagerRollbackDeliveredBeforeHeaderStreamIsSafe(t *testing.T) {
 	t.Parallel()
 
-	slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
-	fixture := newHeaderArmingFixture(t, slots)
-	subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-	defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
+	synctest.Test(t, func(t *testing.T) {
+		slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
+		fixture := newHeaderArmingFixture(t, slots)
+		subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+		defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-	ebHash := lcommon.NewBlake2b256([]byte("orphan-eb"))
-	rbHash := lcommon.NewBlake2b256([]byte("orphan-rb"))
+		ebHash := lcommon.NewBlake2b256([]byte("orphan-eb"))
+		rbHash := lcommon.NewBlake2b256([]byte("orphan-rb"))
 
-	// Chain-mutation order is: announcing header admitted (seq 3), then
-	// rolled back (seq 4). The rollback wins the race to the manager and is
-	// applied before either header event.
-	fixture.mgr.handleRollback(chain.ChainRollbackEvent{
-		Point: ocommon.Point{Slot: headerArmingRbSlot - 1},
-		Seq:   4,
-	})
+		// Chain-mutation order is: announcing header admitted (seq 3), then
+		// rolled back (seq 4). The rollback wins the race to the manager and is
+		// applied before either header event.
+		fixture.mgr.handleRollback(chain.ChainRollbackEvent{
+			Point: ocommon.Point{Slot: headerArmingRbSlot - 1},
+			Seq:   4,
+		})
 
-	// The header stream then delivers both events, still in order.
-	publishHeaderAnnouncement(fixture, headerArmingRbSlot, rbHash, ebHash, 3)
-	publishHeaderInvalidation(
-		fixture,
-		headerArmingRbSlot-1,
-		chain.HeaderInvalidationRollback,
-		4,
-	)
-	// The invalidation's sequence is the safe watermark to wait on: it is
-	// advanced in the same critical section as the pruning, behind the
-	// announcement it voids on the one event-loop goroutine.
-	testutil.WaitForCondition(t, func() bool {
+		// The header stream then delivers both events, still in order.
+		publishHeaderAnnouncement(fixture, headerArmingRbSlot, rbHash, ebHash, 3)
+		publishHeaderInvalidation(
+			fixture,
+			headerArmingRbSlot-1,
+			chain.HeaderInvalidationRollback,
+			4,
+		)
+		synctest.Wait()
+
+		fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, rbHash, ebHash)
+		testutil.RequireNoReceive(
+			t,
+			emittedCh,
+			500*time.Millisecond,
+			"no vote for a header the rollback removed, whatever order the two streams arrived in",
+		)
 		fixture.mgr.mu.Lock()
 		defer fixture.mgr.mu.Unlock()
-		return fixture.mgr.lastHeaderStreamSeq >= 4
-	}, testutil.AsyncWait, "header stream drained")
-
-	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, rbHash, ebHash)
-	testutil.RequireNoReceive(
-		t,
-		emittedCh,
-		500*time.Millisecond,
-		"no vote for a header the rollback removed, whatever order the two streams arrived in",
-	)
-	fixture.mgr.mu.Lock()
-	defer fixture.mgr.mu.Unlock()
-	assert.NotContains(t, fixture.mgr.announcements, rbHash)
+		assert.NotContains(t, fixture.mgr.announcements, rbHash)
+	})
 }
 
 // TestVoteManagerLocalBlockInvalidationDropsNamedAnnouncement covers the
@@ -2550,6 +2525,20 @@ func (f *fakeSlotProvider) setSlot(slot uint64) {
 	f.slot = slot
 }
 
+func (f *fakeSlotProvider) setOnset(slot uint64, onset time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.slot = slot
+	f.originSlot = slot
+	f.originTime = onset
+}
+
+func currentVoteSlot(slot uint64) func(*managerFixture, *VoteManagerConfig) {
+	return func(_ *managerFixture, cfg *VoteManagerConfig) {
+		cfg.SlotProvider = &fakeSlotProvider{slot: slot}
+	}
+}
+
 type fakeParamsProvider struct {
 	mu            sync.Mutex
 	committeeSize uint16
@@ -2619,16 +2608,38 @@ func (f *fakeParamsProvider) LeiosCommitteeParameters(uint64) (
 // managerFixture wires a VoteManager against fake providers. The default
 // committee has 10 members with stakes 100,90,...,10 (total active stake
 // 550), tau = 7/10 (385 stake required for quorum), current
-// epoch 5, and a registry covering every member.
+// epoch 5, and a registered key for each committee member.
 type managerFixture struct {
-	mgr             *VoteManager
-	eventBus        *event.EventBus
-	stake           *fakeStakeProvider
-	params          *fakeParamsProvider
-	epochs          *fakeEpochProvider
-	keys            map[uint64]*VoteSigningKey
-	members         []CommitteeMember
-	registryEntries map[string]string
+	mgr            *VoteManager
+	eventBus       *event.EventBus
+	stake          *fakeStakeProvider
+	params         *fakeParamsProvider
+	epochs         *fakeEpochProvider
+	keys           map[uint64]*VoteSigningKey
+	members        []CommitteeMember
+	registeredKeys map[string]*lcommon.LeiosKey
+}
+
+func TestNewVoteManagerRequiresKeyAndSlotProviders(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	valid := VoteManagerConfig{
+		EventBus:       bus,
+		StakeProvider:  &fakeStakeProvider{},
+		EpochProvider:  &fakeEpochProvider{},
+		ParamsProvider: &fakeParamsProvider{},
+		KeyProvider:    &fakeLeiosKeyProvider{},
+		SlotProvider:   &fakeSlotProvider{},
+	}
+	missingKeys := valid
+	missingKeys.KeyProvider = nil
+	_, err := NewVoteManager(missingKeys)
+	require.ErrorContains(t, err, "nil key provider")
+	missingSlots := valid
+	missingSlots.SlotProvider = nil
+	_, err = NewVoteManager(missingSlots)
+	require.ErrorContains(t, err, "nil slot provider")
 }
 
 func newManagerFixture(
@@ -2649,17 +2660,15 @@ func newManagerFixture(
 	require.NoError(t, err)
 
 	keys := make(map[uint64]*VoteSigningKey)
-	registryEntries := make(map[string]string)
+	registeredKeys := make(map[string]*lcommon.LeiosKey)
 	for _, member := range expected.Members {
 		key, err := ParseVoteSigningKey(
 			fmt.Sprintf("%064x", member.VoterId+1),
 		)
 		require.NoError(t, err)
 		keys[member.VoterId] = key
-		registryEntries[hex.EncodeToString(member.PoolKeyHash)] = hex.EncodeToString(key.PublicKeyBytes())
+		registeredKeys[hex.EncodeToString(member.PoolKeyHash)] = registeredVoteKey(t, key)
 	}
-	registry, err := NewVoterRegistry(registryEntries)
-	require.NoError(t, err)
 
 	fixture := &managerFixture{
 		eventBus: event.NewEventBus(nil, nil),
@@ -2671,18 +2680,20 @@ func newManagerFixture(
 			committeeSize: 10,
 			tau:           big.NewRat(7, 10),
 		},
-		epochs:          &fakeEpochProvider{currentEpoch: 5},
-		keys:            keys,
-		members:         expected.Members,
-		registryEntries: registryEntries,
+		epochs:         &fakeEpochProvider{currentEpoch: 5},
+		keys:           keys,
+		members:        expected.Members,
+		registeredKeys: registeredKeys,
 	}
+	t.Cleanup(fixture.eventBus.Close)
 	cfg := VoteManagerConfig{
 		EventBus:             fixture.eventBus,
 		StakeProvider:        fixture.stake,
 		EpochProvider:        fixture.epochs,
 		ParamsProvider:       fixture.params,
 		VotingParamsProvider: fixture.params,
-		Registry:             registry,
+		KeyProvider:          &fakeLeiosKeyProvider{keys: registeredKeys},
+		SlotProvider:         &fakeSlotProvider{slot: 577},
 	}
 	for _, opt := range opts {
 		opt(fixture, &cfg)
@@ -2695,6 +2706,19 @@ func newManagerFixture(
 		_ = mgr.Stop()
 	})
 	return fixture
+}
+
+// observeLiveAnnouncement starts this slot's vote window at the fixture's
+// clock and records the announcing header at its onset.
+func (f *managerFixture) observeLiveAnnouncement(
+	t *testing.T,
+	slot uint64,
+	rbHash, ebHash lcommon.Blake2b256,
+) {
+	t.Helper()
+	slots := f.mgr.slotProvider.(*fakeSlotProvider)
+	slots.setOnset(slot, time.Now().Add(-4*time.Nanosecond))
+	observeOnTimeAnnouncement(t, f, slot, rbHash, ebHash)
 }
 
 func (f *managerFixture) makeVote(
@@ -2753,6 +2777,76 @@ func (f *managerFixture) makePrototypeVote(
 		VoterId:          voterId,
 		VoteSignature:    sig,
 	}
+}
+
+// TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash covers the
+// two preimages a prototype certificate's aggregate signature may cover: the
+// Musashi chain's early epochs certify the bare ranking block hash, later
+// ones the CBOR byte-string encoding.
+func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
+	t *testing.T,
+) {
+	t.Parallel()
+	fixture := newManagerFixture(t, func(f *managerFixture, cfg *VoteManagerConfig) {
+		keys := make(map[string]*lcommon.LeiosKey, len(f.members))
+		for _, member := range f.members {
+			key := f.keys[member.VoterId]
+			proof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
+			require.NoError(t, err)
+			keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
+				PublicKey:       key.PublicKeyBytes(),
+				PossessionProof: proof,
+			}
+		}
+		cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
+	})
+	rbHash := lcommon.NewBlake2b256([]byte("announcing ranking block"))
+	otherHash := lcommon.NewBlake2b256([]byte("another ranking block"))
+	signers := make([]byte, lcommon.LeiosSignerBitfieldSize(10))
+	for voterID := range uint64(10) {
+		signers[voterID/8] |= 1 << (7 - voterID%8)
+	}
+	certify := func(message []byte) []byte {
+		t.Helper()
+		signatures := make([][]byte, 0, 10)
+		for voterID := range uint64(10) {
+			signature, err := SignVote(fixture.keys[voterID], message)
+			require.NoError(t, err)
+			signatures = append(signatures, signature)
+		}
+		aggregate, err := AggregateSignatures(signatures)
+		require.NoError(t, err)
+		return aggregate
+	}
+	bareSignature := certify(rbHash.Bytes())
+	cborSignature := certify(PrototypeVoteMessageBytes(rbHash))
+
+	for name, signature := range map[string][]byte{
+		"bare": bareSignature,
+		"cbor": cborSignature,
+	} {
+		require.NoError(t, fixture.mgr.ValidateDijkstraCertificate(
+			5,
+			signers,
+			signature,
+			PrototypeCertificateMessages(rbHash)...,
+		), name)
+		require.ErrorIs(t, fixture.mgr.ValidateDijkstraCertificate(
+			5,
+			signers,
+			signature,
+			PrototypeCertificateMessages(otherHash)...,
+		), ErrInvalidCertificate, name)
+	}
+	require.ErrorIs(t, fixture.mgr.ValidateDijkstraCertificate(
+		5,
+		signers,
+		bareSignature,
+		PrototypeVoteMessageBytes(rbHash),
+	), ErrInvalidCertificate)
+	err := fixture.mgr.ValidateDijkstraCertificate(5, signers, bareSignature)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrInvalidCertificate)
 }
 
 func TestVoteManagerValidatesDijkstraCertificateStrictly(t *testing.T) {
@@ -2983,67 +3077,93 @@ func TestVoteManagerHandleVoteAndServe(t *testing.T) {
 	assert.Equal(t, ebHash, retained[0].ebHash)
 }
 
+func withVoteRejectionMetrics(_ *managerFixture, cfg *VoteManagerConfig) {
+	cfg.PromRegistry = prometheus.NewRegistry()
+}
+
+func (f *managerFixture) rejectedSignatures() float64 {
+	return promtestutil.ToFloat64(
+		f.mgr.metrics.votesRejectedTotal.WithLabelValues("signature"),
+	)
+}
+
 func TestVoteManagerSkipsRepeatedVoteSignatureVerification(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
+	fixture := newManagerFixture(t, withVoteRejectionMetrics)
 	vote := fixture.makeVote(
 		t,
 		0,
 		577,
 		lcommon.NewBlake2b256([]byte("duplicate-vote")),
 	)
-	var verifyCalls atomic.Int64
-	fixture.mgr.verifyVoteSignature = func(
-		publicKey *bls12381.G2Affine,
-		message []byte,
-		signature []byte,
-	) error {
-		verifyCalls.Add(1)
-		return VerifyVoteSignature(publicKey, message, signature)
-	}
-
 	require.NoError(t, fixture.mgr.HandleLegacyVote("conn-a", vote))
 	require.NoError(t, fixture.mgr.HandleLegacyVote("conn-b", vote))
-	assert.EqualValues(t, 1, verifyCalls.Load())
+
+	// Keep the vote identity and replace its signature with one that
+	// verifies against another block. Reaching BLS would reject it.
+	replay := vote
+	replay.VoteSignature = fixture.makeVote(
+		t, vote.VoterId, vote.SlotNo, lcommon.Blake2b256{1},
+	).VoteSignature
+	require.NoError(t, fixture.mgr.HandleLegacyVote("conn-b", replay))
+	assert.Zero(t, fixture.rejectedSignatures())
+	retained := fixture.retainedVotes([]lcommon.LeiosVoteId{{
+		SlotNo: vote.SlotNo, VoterId: vote.VoterId,
+	}})
+	require.Len(t, retained, 1)
+	assert.Equal(t, vote.VoteSignature, retained[0].signature)
 }
 
 func TestVoteManagerCoalescesConcurrentVoteVerification(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
-	vote := fixture.makeVote(
-		t,
-		0,
-		577,
-		lcommon.NewBlake2b256([]byte("in-flight-duplicate")),
-	)
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var verifyCalls atomic.Int64
-	fixture.mgr.verifyVoteSignature = func(
-		publicKey *bls12381.G2Affine,
-		message []byte,
-		signature []byte,
-	) error {
-		verifyCalls.Add(1)
-		close(entered)
-		<-release
-		return VerifyVoteSignature(publicKey, message, signature)
-	}
-	done := make(chan error, 1)
-	go func() { done <- fixture.mgr.HandleLegacyVote("conn-a", vote) }()
-	<-entered
-	require.NoError(t, fixture.mgr.HandleLegacyVote("conn-b", vote))
-	assert.EqualValues(t, 1, verifyCalls.Load())
-	close(release)
-	require.NoError(t, <-done)
+	synctest.Test(t, func(t *testing.T) {
+		params := newBlockingParamsProvider()
+		fixture := newManagerFixture(
+			t, withVoteRejectionMetrics,
+			func(_ *managerFixture, cfg *VoteManagerConfig) {
+				cfg.ParamsProvider = params
+			},
+		)
+		release := sync.OnceFunc(func() { close(params.release) })
+		defer release()
+
+		vote := fixture.makeVote(
+			t,
+			0,
+			577,
+			lcommon.NewBlake2b256([]byte("in-flight-duplicate")),
+		)
+		first := make(chan error, 1)
+		go func() { first <- fixture.mgr.HandleLegacyVote("conn-a", vote) }()
+		testutil.RequireReceive(
+			t, params.entered, testutil.AsyncWait, "first vote reached committee lookup",
+		)
+
+		// The first vote is still being validated. A duplicate must return
+		// without joining the running committee lookup.
+		second := make(chan error, 1)
+		go func() { second <- fixture.mgr.HandleLegacyVote("conn-b", vote) }()
+		require.NoError(t, testutil.RequireReceive(
+			t, second, testutil.AsyncWait, "duplicate returned before releasing the first lookup",
+		))
+
+		ids := []lcommon.LeiosVoteId{{SlotNo: vote.SlotNo, VoterId: vote.VoterId}}
+		assert.Empty(t, fixture.retainedVotes(ids))
+		release()
+		require.NoError(t, testutil.RequireReceive(
+			t, first, testutil.AsyncWait, "first verification finished",
+		))
+		require.Len(t, fixture.retainedVotes(ids), 1)
+		assert.Zero(t, fixture.rejectedSignatures())
+	})
 }
 
 func TestVoteManagerInvalidSignatureDoesNotReserveVoteIdentity(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
+	fixture := newManagerFixture(t, withVoteRejectionMetrics)
 	valid := fixture.makeVote(
 		t,
 		0,
@@ -3051,21 +3171,19 @@ func TestVoteManagerInvalidSignatureDoesNotReserveVoteIdentity(t *testing.T) {
 		lcommon.NewBlake2b256([]byte("invalid-then-valid")),
 	)
 	invalid := valid
-	invalid.VoteSignature = append([]byte(nil), valid.VoteSignature...)
-	invalid.VoteSignature[0] ^= 1
-	var verifyCalls atomic.Int64
-	fixture.mgr.verifyVoteSignature = func(
-		publicKey *bls12381.G2Affine,
-		message []byte,
-		signature []byte,
-	) error {
-		verifyCalls.Add(1)
-		return VerifyVoteSignature(publicKey, message, signature)
-	}
+	invalid.VoteSignature = fixture.makeVote(
+		t, valid.VoterId, valid.SlotNo, lcommon.Blake2b256{1},
+	).VoteSignature
+	ids := []lcommon.LeiosVoteId{{SlotNo: valid.SlotNo, VoterId: valid.VoterId}}
 
 	require.NoError(t, fixture.mgr.HandleLegacyVote("conn-a", invalid))
+	assert.Empty(t, fixture.retainedVotes(ids))
+	assert.Equal(t, float64(1), fixture.rejectedSignatures())
 	require.NoError(t, fixture.mgr.HandleLegacyVote("conn-b", valid))
-	assert.EqualValues(t, 2, verifyCalls.Load())
+	retained := fixture.retainedVotes(ids)
+	require.Len(t, retained, 1)
+	assert.Equal(t, valid.VoteSignature, retained[0].signature)
+	assert.Equal(t, float64(1), fixture.rejectedSignatures())
 }
 
 func TestVoteManagerBoundsSignatureVerificationPerPeer(t *testing.T) {
@@ -3141,53 +3259,54 @@ func TestVoteManagerDoesNotPenalizePeerForSharedVerificationBudget(t *testing.T)
 func TestVoteManagerBoundsPrototypeSignatureVerificationPerPeer(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
-	ebHash := lcommon.NewBlake2b256([]byte("prototype-budget-eb"))
-	var verifyCalls atomic.Int64
-	fixture.mgr.verifyVoteSignature = func(
-		_ *bls12381.G2Affine,
-		_, _ []byte,
-	) error {
-		verifyCalls.Add(1)
-		return nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const voterID = 3
+		fixture := newManagerFixture(t, currentVoteSlot(500), withVoteRejectionMetrics)
+		ebHash := lcommon.NewBlake2b256([]byte("prototype-budget-eb"))
+		for idx := range voteVerificationMaxPerPeer {
+			slot := uint64(500 + idx/len(fixture.members))
+			seat := uint64(idx % len(fixture.members))
+			rbHash := lcommon.NewBlake2b256(fmt.Appendf(nil, "prototype-rb-%d", slot))
+			fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)
+			require.NoError(t, fixture.mgr.HandlePrototypeVote(
+				"conn-a",
+				fixture.makePrototypeVote(t, seat, rbHash),
+			))
+			assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: slot, VoterId: seat,
+			}}), 1)
+		}
 
-	for idx := range voteVerificationMaxPerPeer {
-		slot := uint64(500 + idx)
-		rbHash := lcommon.NewBlake2b256(fmt.Appendf(nil, "prototype-rb-%d", idx))
-		fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)
+		// A signature for a different block would be rejected by BLS. The
+		// admission limit should discard these first, with no peer strike.
+		wrongBlock := fixture.makePrototypeVote(t, voterID, lcommon.Blake2b256{1})
+		lastSlot := uint64(501 + (voteVerificationMaxPerPeer-1)/len(fixture.members))
+		for idx := range voteInvalidPeerLimit + 1 {
+			slot := lastSlot + uint64(idx)
+			rbHash := lcommon.NewBlake2b256(
+				fmt.Appendf(nil, "prototype-rb-over-budget-%d", idx),
+			)
+			fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)
+			vote := wrongBlock
+			vote.AnnouncingRbHash = rbHash
+			require.NoError(t, fixture.mgr.HandlePrototypeVote("conn-a", vote))
+			assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+				SlotNo: slot, VoterId: voterID,
+			}}))
+		}
+		assert.Zero(t, fixture.rejectedSignatures())
+
+		otherSlot := lastSlot + 1
+		otherRbHash := lcommon.NewBlake2b256([]byte("prototype-rb-other-peer"))
+		fixture.mgr.ObserveAnnouncement(otherSlot, otherRbHash, ebHash)
 		require.NoError(t, fixture.mgr.HandlePrototypeVote(
-			"conn-a",
-			fixture.makePrototypeVote(t, 3, rbHash),
+			"conn-b",
+			fixture.makePrototypeVote(t, voterID, otherRbHash),
 		))
-	}
-
-	lastSlot := uint64(500 + voteVerificationMaxPerPeer)
-	for idx := range voteInvalidPeerLimit + 1 {
-		rbHash := lcommon.NewBlake2b256(
-			fmt.Appendf(nil, "prototype-rb-over-budget-%d", idx),
-		)
-		fixture.mgr.ObserveAnnouncement(lastSlot+uint64(idx), rbHash, ebHash)
-		require.NoError(t, fixture.mgr.HandlePrototypeVote(
-			"conn-a",
-			fixture.makePrototypeVote(t, 3, rbHash),
-		))
-	}
-	assert.EqualValues(t, voteVerificationMaxPerPeer, verifyCalls.Load())
-
-	otherSlot := lastSlot + 1
-	otherRbHash := lcommon.NewBlake2b256([]byte("prototype-rb-other-peer"))
-	fixture.mgr.ObserveAnnouncement(otherSlot, otherRbHash, ebHash)
-	require.NoError(t, fixture.mgr.HandlePrototypeVote(
-		"conn-b",
-		fixture.makePrototypeVote(t, 3, otherRbHash),
-	))
-	assert.EqualValues(
-		t,
-		voteVerificationMaxPerPeer+1,
-		verifyCalls.Load(),
-		"one peer's budget must not prevent another peer's signature verification",
-	)
+		assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
+			SlotNo: otherSlot, VoterId: voterID,
+		}}), 1, "one peer's budget must not prevent another peer's signature verification")
+	})
 }
 
 func TestVoteManagerDisconnectsPeerAfterRepeatedInvalidVotes(t *testing.T) {
@@ -3517,9 +3636,7 @@ func TestVoteManagerRejectsKeylessSeatVote(t *testing.T) {
 	fixture := newManagerFixture(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
-			registry, err := NewVoterRegistry(nil)
-			require.NoError(t, err)
-			cfg.Registry = registry
+			cfg.KeyProvider = &fakeLeiosKeyProvider{}
 		},
 	)
 	subId, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
@@ -3583,16 +3700,11 @@ func TestVoteManagerQuorumBuildsCertificate(t *testing.T) {
 	assert.Equal(t, uint64(550), quorum.TotalActiveStake)
 	require.NotNil(t, quorum.Certificate)
 
-	// The certificate must self-validate against the committee
-	committee, err := fixture.mgr.CommitteeForEpoch(5)
-	require.NoError(t, err)
-	registry, err := NewVoterRegistry(fixture.registryEntries)
-	require.NoError(t, err)
-	sigChecked, err := ValidateEbCertificate(
-		quorum.Certificate, committee, big.NewRat(7, 10), registry,
-	)
-	require.NoError(t, err)
-	assert.True(t, sigChecked)
+	cert := quorum.Certificate
+	require.NoError(t, fixture.mgr.ValidateDijkstraCertificate(
+		quorum.Epoch, cert.Signers, cert.AggregatedSignature,
+		VoteMessageBytes(cert.SlotNo, cert.EndorserBlockHash),
+	))
 
 	// More votes after certification must not publish again
 	require.NoError(
@@ -3613,12 +3725,12 @@ func TestVoteManagerQuorumBuildsCertificate(t *testing.T) {
 func TestVoteManagerQuorumRequiresVerifiedStake(t *testing.T) {
 	t.Parallel()
 
-	// Registry missing voter 0's key: their vote is dropped, so their
+	// Voter 0 has no registered key, their vote is dropped, so their
 	// stake (100) is never observed.
 	fixture := newManagerFixture(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
-			partial := maps.Clone(f.registryEntries)
+			partial := maps.Clone(f.registeredKeys)
 			for _, member := range f.members {
 				if member.VoterId == 0 {
 					delete(
@@ -3627,9 +3739,7 @@ func TestVoteManagerQuorumRequiresVerifiedStake(t *testing.T) {
 					)
 				}
 			}
-			registry, err := NewVoterRegistry(partial)
-			require.NoError(t, err)
-			cfg.Registry = registry
+			cfg.KeyProvider = &fakeLeiosKeyProvider{keys: partial}
 		},
 	)
 	subId, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
@@ -3803,7 +3913,7 @@ func TestVoteManagerNextVotesExcludesLegacyVotes(t *testing.T) {
 	assert.Equal(t, received.VoteSignature, result.votes[0].VoteSignature)
 }
 
-func TestVoteManagerDoesNotEmitVoteAfterVotingReconfiguredDuringSigning(
+func TestVoteManagerDoesNotEmitVoteAfterReconfigurationBeforeCommit(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -3836,40 +3946,17 @@ func TestVoteManagerDoesNotEmitVoteAfterVotingReconfiguredDuringSigning(
 
 	subID, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
 	defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subID)
-	signingEntered := make(chan struct{})
-	releaseSigningCh := make(chan struct{})
-	var signingEnteredOnce sync.Once
-	var releaseSigningOnce sync.Once
-	releaseSigning := func() {
-		releaseSigningOnce.Do(func() { close(releaseSigningCh) })
-	}
-	defer releaseSigning()
-	fixture.mgr.signVote = func(
-		signingKey *VoteSigningKey,
-		msg []byte,
-	) ([]byte, error) {
-		signingEnteredOnce.Do(func() { close(signingEntered) })
-		<-releaseSigningCh
-		return SignVote(signingKey, msg)
-	}
-
-	fixture.mgr.mu.Lock()
-	initialGeneration := fixture.mgr.votingLookupGeneration
-	fixture.mgr.mu.Unlock()
+	m := fixture.mgr
+	m.mu.Lock()
+	initialGeneration := m.votingLookupGeneration
+	m.mu.Unlock()
 	ebHash := lcommon.NewBlake2b256([]byte("reconfigured-signing-eb"))
 	rbHash := lcommon.NewBlake2b256([]byte("reconfigured-signing-rb"))
-	fixture.mgr.HandleValidatedEndorserBlock(501, rbHash, ebHash)
-	observeDone := make(chan struct{})
-	go func() {
-		fixture.mgr.ObserveAnnouncement(501, rbHash, ebHash)
-		close(observeDone)
-	}()
-	testutil.RequireReceive(
-		t,
-		signingEntered,
-		testutil.AsyncWait,
-		"local vote signing",
-	)
+	fixture.observeLiveAnnouncement(t, 501, rbHash, ebHash)
+	m.localEmissionMu.Lock()
+	releaseEmission := sync.OnceFunc(m.localEmissionMu.Unlock)
+	defer releaseEmission()
+	commit := stageValidatedVote(t, m, 501, rbHash, ebHash)
 
 	replacementKey := testSigningKey(t, 214)
 	var replacementPool lcommon.PoolKeyHash
@@ -3898,13 +3985,8 @@ func TestVoteManagerDoesNotEmitVoteAfterVotingReconfiguredDuringSigning(
 			slices.Equal(fixture.mgr.deferredVotingPool, replacementPool[:])
 	}, testutil.AsyncWait, "replacement voting configuration installed")
 
-	releaseSigning()
-	testutil.RequireReceive(
-		t,
-		observeDone,
-		testutil.AsyncWait,
-		"vote emission return",
-	)
+	commit()
+	releaseEmission()
 	result := testutil.RequireReceive(
 		t,
 		configuredCh,
@@ -4095,16 +4177,7 @@ func TestVoteManagerPendingPrototypeVotesFairAtCapacity(t *testing.T) {
 	t.Parallel()
 
 	fixture := newManagerFixture(t)
-	fixture.mgr.maxRecords = 4
-	for i := range 4 {
-		rbHash := lcommon.NewBlake2b256(
-			[]byte(fmt.Sprintf("attacker-rb-%d", i)),
-		)
-		require.NoError(t, fixture.mgr.HandlePrototypeVote(
-			"attacker",
-			fixture.makePrototypeVote(t, uint64(i), rbHash),
-		))
-	}
+	oldRb := fixture.fillPendingPrototypeVotes(t, "first-peer")
 
 	legitimateRb := lcommon.NewBlake2b256([]byte("legitimate-rb"))
 	require.NoError(t, fixture.mgr.HandlePrototypeVote(
@@ -4114,10 +4187,13 @@ func TestVoteManagerPendingPrototypeVotesFairAtCapacity(t *testing.T) {
 
 	fixture.mgr.mu.Lock()
 	defer fixture.mgr.mu.Unlock()
-	assert.Equal(t, 4, fixture.mgr.pendingVoteCount)
-	assert.Equal(t, 3, fixture.mgr.pendingVoteCountByConn["attacker"])
+	assert.Equal(t, voteRecordMaxEntries, fixture.mgr.pendingVoteCount)
+	assert.Equal(t, voteRecordMaxEntries-1,
+		fixture.mgr.pendingVoteCountByConn["first-peer"])
 	assert.Equal(t, 1, fixture.mgr.pendingVoteCountByConn["legitimate-peer"])
 	assert.Contains(t, fixture.mgr.pendingVotes, legitimateRb)
+	assert.NotContains(t, fixture.mgr.pendingVotes[oldRb], uint64(0),
+		"the new peer displaces the oldest vote from the busiest peer")
 }
 
 func TestVoteManagerPrototypeQuorumPreservesSigningContext(t *testing.T) {
@@ -4129,8 +4205,6 @@ func TestVoteManagerPrototypeQuorumPreservesSigningContext(t *testing.T) {
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
 	rbHash := lcommon.NewBlake2b256([]byte("announcing-rb"))
 	fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
-	committee, err := fixture.mgr.CommitteeForEpoch(5)
-	require.NoError(t, err)
 
 	// ComputeCommittee orders voter ids descending by stake. The five
 	// largest members contribute 400 of 550 stake, crossing the 7/10
@@ -4153,24 +4227,18 @@ func TestVoteManagerPrototypeQuorumPreservesSigningContext(t *testing.T) {
 	require.NotNil(t, quorum.Certificate)
 	assert.Equal(t, rbHash, quorum.AnnouncingRbHash)
 	assert.Equal(t, uint64(400), quorum.VerifiedStake)
-	sigChecked, err := ValidatePrototypeEbCertificate(
-		quorum.Certificate,
-		quorum.AnnouncingRbHash,
-		committee,
-		big.NewRat(7, 10),
-		fixture.mgr.registry,
-	)
-	require.NoError(t, err)
-	assert.True(t, sigChecked)
+	cert := quorum.Certificate
+	require.NoError(t, fixture.mgr.ValidateDijkstraCertificate(
+		quorum.Epoch, cert.Signers, cert.AggregatedSignature,
+		PrototypeVoteMessageBytes(quorum.AnnouncingRbHash),
+	))
 	wrongRbHash := lcommon.NewBlake2b256([]byte("different-rb"))
-	_, err = ValidatePrototypeEbCertificate(
-		quorum.Certificate,
-		wrongRbHash,
-		committee,
-		big.NewRat(7, 10),
-		fixture.mgr.registry,
+	err := fixture.mgr.ValidateDijkstraCertificate(
+		quorum.Epoch, cert.Signers, cert.AggregatedSignature,
+		PrototypeVoteMessageBytes(wrongRbHash),
 	)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrInvalidSignature)
+	require.ErrorIs(t, err, ErrInvalidCertificate)
 }
 
 func TestVoteManagerPrototypeTalliesAreSeparatedByAnnouncingBlock(
@@ -4216,41 +4284,41 @@ func TestVoteManagerPrototypeTalliesAreSeparatedByAnnouncingBlock(
 func TestVoteManagerPrototypeRecordRetainedWhileContextTallyLive(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
-	base := time.Now()
-	offset := time.Duration(0)
-	fixture.mgr.now = func() time.Time { return base.Add(offset) }
-	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	rbHash := lcommon.NewBlake2b256([]byte("announcing-rb"))
-	fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
-	_, err := fixture.mgr.CommitteeForEpoch(5)
-	require.NoError(t, err)
-	submit := func(voterId uint64) {
-		require.NoError(t, fixture.mgr.HandlePrototypeVote(
-			"peer",
-			fixture.makePrototypeVote(t, voterId, rbHash),
-		))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newManagerFixture(t)
+		base := time.Now()
+		ebHash := lcommon.NewBlake2b256([]byte("eb"))
+		rbHash := lcommon.NewBlake2b256([]byte("announcing-rb"))
+		fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
+		_, err := fixture.mgr.CommitteeForEpoch(5)
+		require.NoError(t, err)
+		submit := func(voterId uint64) {
+			require.NoError(t, fixture.mgr.HandlePrototypeVote(
+				"peer",
+				fixture.makePrototypeVote(t, voterId, rbHash),
+			))
+		}
 
-	submit(5)
-	offset = 9 * time.Minute
-	submit(6) // keep the context-specific tally live
-	offset = voteStoreTTL + time.Minute
-	submit(5) // must deduplicate even though voter 5's record is old
+		submit(5)
+		time.Sleep(time.Until(base.Add(9 * time.Minute)))
+		submit(6) // keep the context-specific tally live
+		time.Sleep(time.Until(base.Add(voteStoreTTL + time.Minute)))
+		submit(5) // must deduplicate even though voter 5's record is old
 
-	fixture.mgr.mu.Lock()
-	tally := fixture.mgr.tallies[tallyKey{
-		slotNo:           577,
-		ebHash:           ebHash,
-		announcingRbHash: rbHash,
-	}]
-	record := fixture.mgr.voteRecords[lcommon.LeiosVoteId{
-		SlotNo: 577, VoterId: 5,
-	}]
-	fixture.mgr.mu.Unlock()
-	require.NotNil(t, tally)
-	assert.Len(t, tally.verifiedVotes, 2)
-	assert.Equal(t, rbHash, record.announcingRbHash)
+		fixture.mgr.mu.Lock()
+		tally := fixture.mgr.tallies[tallyKey{
+			slotNo:           577,
+			ebHash:           ebHash,
+			announcingRbHash: rbHash,
+		}]
+		record := fixture.mgr.voteRecords[lcommon.LeiosVoteId{
+			SlotNo: 577, VoterId: 5,
+		}]
+		fixture.mgr.mu.Unlock()
+		require.NotNil(t, tally)
+		assert.Len(t, tally.verifiedVotes, 2)
+		assert.Equal(t, rbHash, record.announcingRbHash)
+	})
 }
 
 func TestVoteManagerPrototypeUsesRegisteredKey(t *testing.T) {
@@ -4261,22 +4329,21 @@ func TestVoteManagerPrototypeUsesRegisteredKey(t *testing.T) {
 	fixture := newManagerFixture(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
-			registry, err := NewVoterRegistry(nil)
-			require.NoError(t, err)
-			cfg.Registry = registry
+			hash := hex.EncodeToString(f.members[3].PoolKeyHash)
+			cfg.KeyProvider = &fakeLeiosKeyProvider{keys: map[string]*lcommon.LeiosKey{
+				hash: registeredVoteKey(t, key),
+			}}
+			// Let this one registered voter certify the block.
+			f.params.tau = big.NewRat(0, 1)
 		},
 	)
+	subID, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
+	defer fixture.eventBus.Unsubscribe(EbQuorumEventType, subID)
 	poolMember := fixture.members[3]
 	committee, err := fixture.mgr.CommitteeForEpoch(5)
 	require.NoError(t, err)
 	voterID, ok := committee.VoterIdFor(poolMember.PoolKeyHash)
 	require.True(t, ok)
-	var poolKeyHash lcommon.PoolKeyHash
-	copy(poolKeyHash[:], poolMember.PoolKeyHash)
-	require.NoError(t, fixture.mgr.registry.RegisterPublicKey(
-		poolKeyHash[:],
-		key.PublicKey(),
-	))
 	rbHash := lcommon.NewBlake2b256([]byte("registered-key-rb"))
 	ebHash := lcommon.NewBlake2b256([]byte("registered-key-eb"))
 	fixture.mgr.HandleValidatedEndorserBlock(577, rbHash, ebHash)
@@ -4308,20 +4375,19 @@ func TestVoteManagerPrototypeUsesRegisteredKey(t *testing.T) {
 	assert.Equal(t, "peer", stored.originConn)
 	assert.True(t, stored.verified)
 
-	cert, err := BuildEbCertificate(577, ebHash, committee, []VerifiedVote{{
-		VoterId:   voterID,
-		Signature: signature,
-	}})
-	require.NoError(t, err)
-	sigChecked, err := ValidatePrototypeEbCertificate(
-		cert,
-		rbHash,
-		committee,
-		big.NewRat(0, 1),
-		fixture.mgr.registry,
+	evt := testutil.RequireReceive(
+		t, quorumCh, testutil.AsyncWait, "quorum with one registered voter",
 	)
-	require.NoError(t, err)
-	assert.True(t, sigChecked)
+	quorum, ok := evt.Data.(EbQuorumEvent)
+	require.True(t, ok)
+	require.Equal(t, rbHash, quorum.AnnouncingRbHash)
+	require.Equal(t, poolMember.Stake, quorum.VerifiedStake)
+	cert := quorum.Certificate
+	require.NotNil(t, cert)
+	require.NoError(t, fixture.mgr.ValidateDijkstraCertificate(
+		quorum.Epoch, cert.Signers, cert.AggregatedSignature,
+		PrototypeVoteMessageBytes(rbHash),
+	))
 }
 
 // TestVoteManagerValidatesAndEnablesVotingForPoolOutsideCommittee proves a
@@ -4373,11 +4439,11 @@ func TestVoteManagerValidatesAndEnablesVotingForPoolOutsideCommittee(
 	assert.True(t, votingKey.PublicKey().Equal(key.PublicKey()))
 }
 
-// TestVoteManagerResolvesOnChainKeyWithoutRegistryEntry proves the core
+// TestVoteManagerResolvesOnChainKeyForSnapshot proves the core
 // behavior of the Musashi w32 cutover: a committee member with a
 // PoP-valid registered key verifies through KeyProvider alone, with no
 // Registry entry and no derivation fallback involved.
-func TestVoteManagerResolvesOnChainKeyWithoutRegistryEntry(t *testing.T) {
+func TestVoteManagerResolvesOnChainKeyForSnapshot(t *testing.T) {
 	t.Parallel()
 
 	key := testSigningKey(t, 123)
@@ -4389,9 +4455,6 @@ func TestVoteManagerResolvesOnChainKeyWithoutRegistryEntry(t *testing.T) {
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
 			member = f.members[3]
-			emptyRegistry, regErr := NewVoterRegistry(nil)
-			require.NoError(t, regErr)
-			cfg.Registry = emptyRegistry
 			keyProvider = &fakeLeiosKeyProvider{
 				keys: map[string]*lcommon.LeiosKey{
 					hex.EncodeToString(member.PoolKeyHash): {
@@ -4433,11 +4496,9 @@ func TestVoteManagerResolvesOnChainKeyWithoutRegistryEntry(t *testing.T) {
 	assert.True(t, stored.verified)
 }
 
-// TestVoteManagerReferenceModeIgnoresStaticRegistryForKeylessSeat proves a
-// production-shaped manager (non-nil ledger key provider) never promotes a
-// keyless seat through the private-harness static registry. The vote is
-// rejected outright: it is neither stored, tallied nor relayed.
-func TestVoteManagerReferenceModeIgnoresStaticRegistryForKeylessSeat(
+// A prototype vote from a seat with no registered key must neither enter
+// the store nor reach the relay.
+func TestVoteManagerDoesNotRelayPrototypeVoteForKeylessSeat(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -4447,14 +4508,11 @@ func TestVoteManagerReferenceModeIgnoresStaticRegistryForKeylessSeat(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
 			member = f.members[3]
-			// Keep the fixture's populated Registry while wiring the same
-			// non-nil key-provider shape production composition uses. The
-			// provider deliberately has no registration for member.
 			cfg.KeyProvider = &fakeLeiosKeyProvider{}
 		},
 	)
-	rbHash := lcommon.NewBlake2b256([]byte("keyless-static-fallback-rb"))
-	ebHash := lcommon.NewBlake2b256([]byte("keyless-static-fallback-eb"))
+	rbHash := lcommon.NewBlake2b256([]byte("keyless-seat-rb"))
+	ebHash := lcommon.NewBlake2b256([]byte("keyless-seat-eb"))
 	fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
 
 	subID, relayCh := fixture.eventBus.Subscribe(VoteReceivedEventType)
@@ -4482,16 +4540,13 @@ func TestVoteManagerReferenceModeIgnoresStaticRegistryForKeylessSeat(
 	assert.Nil(
 		t,
 		stored,
-		"static registry must not admit a vote for a keyless on-chain seat in reference mode",
+		"a vote for a keyless seat must not be stored",
 	)
 	assert.Nil(t, tally, "a dropped vote must not create a tally")
 }
 
-// TestVoteManagerReferenceModeRejectsLocalStaticFallback proves production
-// composition cannot auto-register the local signing key when the pool has no
-// usable on-chain registration. Registry-based local voting remains available
-// only to managers constructed without a KeyProvider (the private test seam).
-func TestVoteManagerReferenceModeRejectsLocalStaticFallback(t *testing.T) {
+// A pool must have a usable on-chain registration before it can vote.
+func TestVoteManagerRejectsLocalVotingWithoutRegistration(t *testing.T) {
 	t.Parallel()
 
 	var member CommitteeMember
@@ -4519,11 +4574,8 @@ func TestVoteManagerReferenceModeRejectsLocalStaticFallback(t *testing.T) {
 	assert.Nil(t, votingKey, "a keyless pool must remain non-voting")
 }
 
-// TestVoteManagerReferenceModeUsesOnChainKeyOverStaticMismatch exercises both
-// sides of the production trust boundary: a configured static key cannot
-// verify a vote when it differs from the PoP-verified on-chain registration,
-// while the registered key is accepted for the same committee seat.
-func TestVoteManagerReferenceModeUsesOnChainKeyOverStaticMismatch(
+// The registered key verifies a vote for its seat and a mismatched key fails.
+func TestVoteManagerUsesOnlyRegisteredKeyForSeat(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -4550,10 +4602,9 @@ func TestVoteManagerReferenceModeUsesOnChainKeyOverStaticMismatch(
 	ebHash := lcommon.NewBlake2b256([]byte("on-chain-authority-eb"))
 	fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
 
-	// The fixture's default key is still present in Registry, but conflicts
-	// with the on-chain registration and therefore must be rejected.
+	// The fixture's default signing key differs from the registered key.
 	require.NoError(t, fixture.mgr.HandlePrototypeVote(
-		"peer-static",
+		"peer-mismatched",
 		fixture.makePrototypeVote(t, member.VoterId, rbHash),
 	))
 	voteID := lcommon.LeiosVoteId{SlotNo: 577, VoterId: member.VoterId}
@@ -4593,9 +4644,6 @@ func TestVoteManagerTreatsInvalidPoPOnChainKeyAsAbsent(t *testing.T) {
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
 			member = f.members[3]
-			emptyRegistry, regErr := NewVoterRegistry(nil)
-			require.NoError(t, regErr)
-			cfg.Registry = emptyRegistry
 			cfg.KeyProvider = &fakeLeiosKeyProvider{
 				keys: map[string]*lcommon.LeiosKey{
 					hex.EncodeToString(member.PoolKeyHash): {
@@ -4644,9 +4692,6 @@ func TestVoteManagerRetriesOnChainKeyResolutionAfterTransientFailure(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
 			member = f.members[3]
-			emptyRegistry, regErr := NewVoterRegistry(nil)
-			require.NoError(t, regErr)
-			cfg.Registry = emptyRegistry
 			cfg.KeyProvider = keyProvider
 		},
 	)
@@ -4673,16 +4718,18 @@ func TestVoteManagerRetriesOnChainKeyResolutionAfterTransientFailure(
 	require.Equal(t, member.PoolKeyHash, committee.Members[3].PoolKeyHash)
 }
 
-func TestVoteManagerDeferredVotingReplaysCurrentEpochAnnouncementsInOrder(
+func TestVoteManagerDeferredVotingReplaysLatestReadyAnnouncement(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	keyProvider := &fakeLeiosKeyProvider{}
+	slots := &fakeSlotProvider{}
 	fixture := newManagerFixture(
 		t,
 		func(_ *managerFixture, cfg *VoteManagerConfig) {
 			cfg.KeyProvider = keyProvider
+			cfg.SlotProvider = slots
 		},
 	)
 	member := fixture.members[3]
@@ -4700,25 +4747,25 @@ func TestVoteManagerDeferredVotingReplaysCurrentEpochAnnouncementsInOrder(
 	assert.Nil(t, fixture.mgr.votingKey)
 	assert.Equal(t, member.PoolKeyHash, fixture.mgr.deferredVotingPool)
 	fixture.mgr.mu.Unlock()
+	slots.setOnset(602, time.Now().Add(-4*time.Nanosecond))
 	staleEB := lcommon.NewBlake2b256([]byte("stale-eb"))
 	staleRB := lcommon.NewBlake2b256([]byte("stale-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(599, staleRB, staleEB)
-	fixture.mgr.ObserveAnnouncement(599, staleRB, staleEB)
+	observeOnTimeAnnouncement(t, fixture, 599, staleRB, staleEB)
 
-	// Record eligible announcements in inverse slot order so replay cannot
-	// accidentally inherit the announcements map's iteration order.
+	// Record both ready headers in reverse slot order. Only the latest
+	// header is eligible under the production chain-choice rule.
 	laterEB := lcommon.NewBlake2b256([]byte("later-eb"))
 	laterRB := lcommon.NewBlake2b256([]byte("later-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(602, laterRB, laterEB)
-	fixture.mgr.ObserveAnnouncement(602, laterRB, laterEB)
+	observeOnTimeAnnouncement(t, fixture, 602, laterRB, laterEB)
 	earlierEB := lcommon.NewBlake2b256([]byte("earlier-eb"))
 	earlierRB := lcommon.NewBlake2b256([]byte("earlier-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(601, earlierRB, earlierEB)
-	fixture.mgr.ObserveAnnouncement(601, earlierRB, earlierEB)
+	observeOnTimeAnnouncement(t, fixture, 601, earlierRB, earlierEB)
 
 	unacquiredEB := lcommon.NewBlake2b256([]byte("unacquired-eb"))
 	unacquiredRB := lcommon.NewBlake2b256([]byte("unacquired-rb"))
-	fixture.mgr.ObserveAnnouncement(603, unacquiredRB, unacquiredEB)
 	testutil.RequireNoReceive(
 		t,
 		emittedCh,
@@ -4744,23 +4791,20 @@ func TestVoteManagerDeferredVotingReplaysCurrentEpochAnnouncementsInOrder(
 			event.EpochTransitionEvent{NewEpoch: 6},
 		),
 	)
-	for _, expectedRbHash := range []lcommon.Blake2b256{earlierRB, laterRB} {
-		emittedEvent := testutil.RequireReceive(
-			t,
-			emittedCh,
-			testutil.AsyncWait,
-			"replayed vote emission after on-chain key resolution",
-		)
-		emitted, ok := emittedEvent.Data.(VoteEmittedEvent)
-		require.True(t, ok)
-		assert.Equal(t, expectedRbHash, emitted.Vote.AnnouncingRbHash)
-		assert.Equal(t, member.VoterId, emitted.Vote.VoterId)
-	}
+	firstEvent := testutil.RequireReceive(
+		t, emittedCh, testutil.AsyncWait,
+		"replay of the latest announcement after on-chain key resolution",
+	)
+	firstVote, ok := firstEvent.Data.(VoteEmittedEvent)
+	require.True(t, ok)
+	assert.Equal(t, laterRB, firstVote.Vote.AnnouncingRbHash)
+	assert.Equal(t, member.VoterId, firstVote.Vote.VoterId)
+	fixture.observeLiveAnnouncement(t, 603, unacquiredRB, unacquiredEB)
 	testutil.RequireNoReceive(
 		t,
 		emittedCh,
 		100*time.Millisecond,
-		"stale and unacquired announcements must not be replayed",
+		"older and unacquired announcements must not emit a vote",
 	)
 	fixture.mgr.mu.Lock()
 	assert.Same(t, key, fixture.mgr.votingKey)
@@ -4820,7 +4864,7 @@ func TestVoteManagerConfigureVotingReplaysPreloadedAnnouncements(
 	ebHash := lcommon.NewBlake2b256([]byte("preloaded-eb"))
 	rbHash := lcommon.NewBlake2b256([]byte("preloaded-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(501, rbHash, ebHash)
-	fixture.mgr.ObserveAnnouncement(501, rbHash, ebHash)
+	fixture.observeLiveAnnouncement(t, 501, rbHash, ebHash)
 
 	status, err := fixture.mgr.ConfigureVoting(poolKeyHash, key)
 	require.NoError(t, err)
@@ -4908,7 +4952,7 @@ func TestVoteManagerConfigureVotingDiscardsStaleLookupAfterActivation(
 			ebHash := lcommon.NewBlake2b256([]byte("overlap-eb"))
 			rbHash := lcommon.NewBlake2b256([]byte("overlap-rb"))
 			fixture.mgr.HandleValidatedEndorserBlock(601, rbHash, ebHash)
-			fixture.mgr.ObserveAnnouncement(601, rbHash, ebHash)
+			fixture.observeLiveAnnouncement(t, 601, rbHash, ebHash)
 
 			type configureResult struct {
 				status VotingConfigurationStatus
@@ -5409,7 +5453,7 @@ func TestVoteManagerDeferredVotingRetriesFailedReplayLookup(
 	ebHash := lcommon.NewBlake2b256([]byte("replay-provider-eb"))
 	rbHash := lcommon.NewBlake2b256([]byte("replay-provider-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(501, rbHash, ebHash)
-	fixture.mgr.ObserveAnnouncement(501, rbHash, ebHash)
+	fixture.observeLiveAnnouncement(t, 501, rbHash, ebHash)
 
 	proof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
 	require.NoError(t, err)
@@ -5553,7 +5597,7 @@ func TestVoteManagerDeferredVotingRetryRetainsMismatchedKeyUntilRecovery(
 	firstEB := lcommon.NewBlake2b256([]byte("mismatch-first-eb"))
 	firstRB := lcommon.NewBlake2b256([]byte("mismatch-first-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(601, firstRB, firstEB)
-	fixture.mgr.ObserveAnnouncement(601, firstRB, firstEB)
+	fixture.observeLiveAnnouncement(t, 601, firstRB, firstEB)
 
 	mismatchedKey := testSigningKey(t, 211)
 	mismatchedProof, err := signWithDST(mismatchedKey, mismatchedKey.PublicKeyBytes(), LeiosPoPDST)
@@ -5589,7 +5633,7 @@ func TestVoteManagerDeferredVotingRetryRetainsMismatchedKeyUntilRecovery(
 	secondEB := lcommon.NewBlake2b256([]byte("mismatch-recovery-eb"))
 	secondRB := lcommon.NewBlake2b256([]byte("mismatch-recovery-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(701, secondRB, secondEB)
-	fixture.mgr.ObserveAnnouncement(701, secondRB, secondEB)
+	fixture.observeLiveAnnouncement(t, 701, secondRB, secondEB)
 	validProof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
 	require.NoError(t, err)
 	keyProvider.mu.Lock()
@@ -5643,7 +5687,7 @@ func TestVoteManagerDeferredVotingRetryRetainsProviderFailureUntilRecovery(
 	firstEB := lcommon.NewBlake2b256([]byte("provider-first-eb"))
 	firstRB := lcommon.NewBlake2b256([]byte("provider-first-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(601, firstRB, firstEB)
-	fixture.mgr.ObserveAnnouncement(601, firstRB, firstEB)
+	fixture.observeLiveAnnouncement(t, 601, firstRB, firstEB)
 	keyProvider.mu.Lock()
 	keyProvider.err = errors.New("store temporarily unavailable")
 	keyProvider.mu.Unlock()
@@ -5670,7 +5714,7 @@ func TestVoteManagerDeferredVotingRetryRetainsProviderFailureUntilRecovery(
 	secondEB := lcommon.NewBlake2b256([]byte("provider-recovery-eb"))
 	secondRB := lcommon.NewBlake2b256([]byte("provider-recovery-rb"))
 	fixture.mgr.HandleValidatedEndorserBlock(701, secondRB, secondEB)
-	fixture.mgr.ObserveAnnouncement(701, secondRB, secondEB)
+	fixture.observeLiveAnnouncement(t, 701, secondRB, secondEB)
 	validProof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
 	require.NoError(t, err)
 	keyProvider.mu.Lock()
@@ -5771,11 +5815,11 @@ func TestVoteManagerConfigureVotingPropagatesKeyProviderFailure(
 	fixture.mgr.mu.Unlock()
 }
 
-// TestVoteManagerEnableVotingIgnoresStaleRegistryWhenOnChainKeyMatches proves
+// TestVoteManagerEnableVotingUsesRotatedRegistration proves
 // a real on-chain key rotation is not blocked by a private-harness Registry
 // entry still holding the pre-rotation key: a non-nil KeyProvider is the
 // authoritative, PoP-verified trust source.
-func TestVoteManagerEnableVotingIgnoresStaleRegistryWhenOnChainKeyMatches(
+func TestVoteManagerEnableVotingUsesRotatedRegistration(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -5798,15 +5842,11 @@ func TestVoteManagerEnableVotingIgnoresStaleRegistryWhenOnChainKeyMatches(
 			}
 		},
 	)
-	// Sanity: the fixture's static registry still carries the
-	// pre-rotation key for this pool, which genuinely conflicts with the
-	// rotated on-chain key above -- this is the stale-peer-config scenario.
-	staleRegistered, ok := fixture.mgr.registry.PublicKeyFor(member.PoolKeyHash)
-	require.True(t, ok)
-	require.False(t, staleRegistered.Equal(rotatedKey.PublicKey()))
-
 	var poolKeyHash lcommon.PoolKeyHash
 	copy(poolKeyHash[:], member.PoolKeyHash)
+	staleKey := fixture.keys[member.VoterId]
+	require.False(t, staleKey.PublicKey().Equal(rotatedKey.PublicKey()))
+	require.Error(t, fixture.mgr.EnableVoting(poolKeyHash, staleKey))
 	require.NoError(t, fixture.mgr.ValidateVotingKey(poolKeyHash, rotatedKey))
 	require.NoError(t, fixture.mgr.EnableVoting(poolKeyHash, rotatedKey))
 
@@ -5838,9 +5878,6 @@ func TestVoteManagerEnableVotingRejectsKeyMismatchingOnChainRegistration(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
 			member = f.members[3]
-			emptyRegistry, regErr := NewVoterRegistry(nil)
-			require.NoError(t, regErr)
-			cfg.Registry = emptyRegistry
 			cfg.KeyProvider = &fakeLeiosKeyProvider{
 				keys: map[string]*lcommon.LeiosKey{
 					hex.EncodeToString(member.PoolKeyHash): {
@@ -5861,11 +5898,7 @@ func TestVoteManagerEnableVotingRejectsKeyMismatchingOnChainRegistration(
 	assert.Nil(t, votingKey, "a rejected key must not be enabled")
 }
 
-// TestVoteManagerValidateVotingKeyPropagatesKeyProviderFailure proves a
-// transient key-provider error is a hard failure, not "no on-chain key
-// found": treating the two the same would make ValidateVotingKey silently
-// fall back to the static registry during exactly the kind of outage that
-// should instead block startup until it clears.
+// Validation must report the provider error when registration is unavailable.
 func TestVoteManagerValidateVotingKeyPropagatesKeyProviderFailure(
 	t *testing.T,
 ) {
@@ -5891,13 +5924,7 @@ func TestVoteManagerValidateVotingKeyPropagatesKeyProviderFailure(
 	assert.Contains(t, err.Error(), "store temporarily unavailable")
 }
 
-// TestVoteManagerEnableVotingPropagatesKeyProviderFailure proves the same
-// for EnableVoting specifically: a transient failure must not let it fall
-// through to registering in the static registry and reporting success,
-// since that would leave a pool believing it is voting when the real
-// on-chain key (invisible only because of the outage) might disagree --
-// and every subsequent emission would then silently reject it once the
-// outage clears and the real key resolves.
+// EnableVoting must report the provider error and leave voting disabled.
 func TestVoteManagerEnableVotingPropagatesKeyProviderFailure(t *testing.T) {
 	t.Parallel()
 
@@ -5991,7 +6018,10 @@ func TestVoteManagerVotesByIdsSubset(t *testing.T) {
 func TestVoteManagerRollbackPrunesVotes(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
+	slots := &fakeSlotProvider{slot: 510}
+	fixture := newManagerFixture(t, func(_ *managerFixture, cfg *VoteManagerConfig) {
+		cfg.SlotProvider = slots
+	})
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
 	require.NoError(
 		t,
@@ -6000,6 +6030,7 @@ func TestVoteManagerRollbackPrunesVotes(t *testing.T) {
 			fixture.makeVote(t, 0, 510, ebHash),
 		),
 	)
+	slots.setSlot(590)
 	require.NoError(
 		t,
 		fixture.mgr.HandleLegacyVote(
@@ -6101,7 +6132,7 @@ func TestVoteManagerEpochTransitionPrunesPrototypeStateAndCounts(t *testing.T) {
 	require.NoError(t, fixture.mgr.HandlePrototypeVote(
 		"current-peer", fixture.makePrototypeVote(t, 1, currentRb),
 	))
-	now := fixture.mgr.now()
+	now := time.Now()
 	fixture.mgr.mu.Lock()
 	fixture.mgr.announcements[oldRb] = announcementRecord{
 		slot: 350, epoch: 3, ebHash: oldEb, seenAt: now,
@@ -6134,58 +6165,49 @@ func TestVoteManagerEpochTransitionPrunesPrototypeStateAndCounts(t *testing.T) {
 func TestVoteManagerTTLPrune(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
-	base := time.Now()
-	var offsetMu sync.Mutex
-	offset := time.Duration(0)
-	fixture.mgr.now = func() time.Time {
-		offsetMu.Lock()
-		defer offsetMu.Unlock()
-		return base.Add(offset)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newManagerFixture(t)
 
-	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-a",
-			fixture.makeVote(t, 0, 577, ebHash),
-		),
-	)
-	offsetMu.Lock()
-	offset = voteStoreTTL + time.Minute
-	offsetMu.Unlock()
-	// Inserting another vote triggers pruning of the expired one
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-a",
-			fixture.makeVote(t, 1, 578, ebHash),
-		),
-	)
-	assert.Empty(
-		t,
-		fixture.retainedVotes(
-			[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
-		),
-		"expired votes are pruned",
-	)
-	assert.Len(
-		t,
-		fixture.retainedVotes(
-			[]lcommon.LeiosVoteId{{SlotNo: 578, VoterId: 1}},
-		),
-		1,
-	)
+		ebHash := lcommon.NewBlake2b256([]byte("eb"))
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-a",
+				fixture.makeVote(t, 0, 577, ebHash),
+			),
+		)
+		time.Sleep(voteStoreTTL + time.Minute)
+		// Inserting another vote triggers pruning of the expired one
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-a",
+				fixture.makeVote(t, 1, 578, ebHash),
+			),
+		)
+		assert.Empty(
+			t,
+			fixture.retainedVotes(
+				[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
+			),
+			"expired votes are pruned",
+		)
+		assert.Len(
+			t,
+			fixture.retainedVotes(
+				[]lcommon.LeiosVoteId{{SlotNo: 578, VoterId: 1}},
+			),
+			1,
+		)
+	})
 }
 
 func TestVoteManagerSizePrune(t *testing.T) {
 	t.Parallel()
 
 	fixture := newManagerFixture(t)
-	fixture.mgr.maxVotes = 2
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	for voterId := range uint64(3) {
+	for voterId := range uint64(2) {
 		require.NoError(
 			t,
 			fixture.mgr.HandleLegacyVote(
@@ -6194,6 +6216,13 @@ func TestVoteManagerSizePrune(t *testing.T) {
 			),
 		)
 	}
+	fixture.fillLegacyVoteRecords(t, voteStoreMaxEntries)
+	require.Len(t, fixture.retainedVotes(
+		[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
+	), 1, "the oldest vote is retained at the limit")
+	require.NoError(t, fixture.mgr.HandleLegacyVote(
+		"conn-a", fixture.makeVote(t, 2, 577, ebHash),
+	))
 	assert.Empty(
 		t,
 		fixture.retainedVotes(
@@ -6279,42 +6308,34 @@ func TestVoteManagerParamsValidationFailureSurfaces(t *testing.T) {
 func TestVoteManagerExpiredVoteIdCanBeReplaced(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
-	base := time.Now()
-	var offsetMu sync.Mutex
-	offset := time.Duration(0)
-	fixture.mgr.now = func() time.Time {
-		offsetMu.Lock()
-		defer offsetMu.Unlock()
-		return base.Add(offset)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newManagerFixture(t)
 
-	ebHashA := lcommon.NewBlake2b256([]byte("eb-a"))
-	ebHashB := lcommon.NewBlake2b256([]byte("eb-b"))
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-a",
-			fixture.makeVote(t, 0, 577, ebHashA),
-		),
-	)
-	offsetMu.Lock()
-	offset = voteStoreTTL + time.Minute
-	offsetMu.Unlock()
-	// The first vote has expired: a fresh vote with the same id must
-	// replace it rather than being dropped by the stale dedup entry.
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-a",
-			fixture.makeVote(t, 0, 577, ebHashB),
-		),
-	)
-	raws := fixture.retainedVotes(
-		[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
-	)
-	require.Len(t, raws, 1)
-	assert.Equal(t, ebHashB, raws[0].ebHash)
+		ebHashA := lcommon.NewBlake2b256([]byte("eb-a"))
+		ebHashB := lcommon.NewBlake2b256([]byte("eb-b"))
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-a",
+				fixture.makeVote(t, 0, 577, ebHashA),
+			),
+		)
+		time.Sleep(voteStoreTTL + time.Minute)
+		// The first vote has expired: a fresh vote with the same id must
+		// replace it rather than being dropped by the stale dedup entry.
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-a",
+				fixture.makeVote(t, 0, 577, ebHashB),
+			),
+		)
+		raws := fixture.retainedVotes(
+			[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
+		)
+		require.Len(t, raws, 1)
+		assert.Equal(t, ebHashB, raws[0].ebHash)
+	})
 }
 
 func TestVoteManagerNextVotesAbortDoesNotSkipVotes(t *testing.T) {
@@ -6366,14 +6387,12 @@ func TestVoteManagerEvictedVoteDoesNotRecount(t *testing.T) {
 	t.Parallel()
 
 	fixture := newManagerFixture(t)
-	fixture.mgr.maxVotes = 3
 	subId, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
 	defer fixture.eventBus.Unsubscribe(EbQuorumEventType, subId)
 
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
 	// Voters 0..3 hold 100+90+80+70 = 340 < 385 (tau = 7/10 of 550).
-	// Voter 0's serving entry is size-evicted by voter 3's insert.
-	for voterId := range uint64(4) {
+	for voterId := range uint64(3) {
 		require.NoError(
 			t,
 			fixture.mgr.HandleLegacyVote(
@@ -6382,6 +6401,11 @@ func TestVoteManagerEvictedVoteDoesNotRecount(t *testing.T) {
 			),
 		)
 	}
+	fixture.fillLegacyVoteRecords(t, voteStoreMaxEntries)
+	// At capacity, voter 3's insert evicts voter 0's serving entry.
+	require.NoError(t, fixture.mgr.HandleLegacyVote(
+		"conn-a", fixture.makeVote(t, 3, 577, ebHash),
+	))
 	require.Empty(
 		t,
 		fixture.retainedVotes(
@@ -6401,6 +6425,12 @@ func TestVoteManagerEvictedVoteDoesNotRecount(t *testing.T) {
 			fixture.makeVote(t, 0, 577, ebHash),
 		),
 	)
+	fixture.mgr.mu.Lock()
+	stakeAfterRedelivery := fixture.mgr.tallies[tallyKey{
+		slotNo: 577, ebHash: ebHash,
+	}].verifiedStake
+	fixture.mgr.mu.Unlock()
+	require.Equal(t, uint64(340), stakeAfterRedelivery)
 	testutil.RequireNoReceive(
 		t,
 		quorumCh,
@@ -6428,22 +6458,17 @@ func TestVoteManagerEvictedVoteDoesNotRecount(t *testing.T) {
 	assert.Equal(t, uint64(400), quorum.ObservedStake)
 	require.NotNil(t, quorum.Certificate)
 
-	committee, err := fixture.mgr.CommitteeForEpoch(5)
-	require.NoError(t, err)
-	registry, err := NewVoterRegistry(fixture.registryEntries)
-	require.NoError(t, err)
-	sigChecked, err := ValidateEbCertificate(
-		quorum.Certificate, committee, big.NewRat(7, 10), registry,
-	)
-	require.NoError(t, err)
-	assert.True(t, sigChecked)
+	cert := quorum.Certificate
+	require.NoError(t, fixture.mgr.ValidateDijkstraCertificate(
+		quorum.Epoch, cert.Signers, cert.AggregatedSignature,
+		VoteMessageBytes(cert.SlotNo, cert.EndorserBlockHash),
+	))
 }
 
 func TestVoteManagerEvictedVoteEquivocationStillDetected(t *testing.T) {
 	t.Parallel()
 
 	fixture := newManagerFixture(t)
-	fixture.mgr.maxVotes = 1
 	subId, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
 	defer fixture.eventBus.Unsubscribe(EbQuorumEventType, subId)
 
@@ -6456,7 +6481,8 @@ func TestVoteManagerEvictedVoteEquivocationStillDetected(t *testing.T) {
 			fixture.makeVote(t, 0, 577, ebHashA),
 		),
 	)
-	// Voter 1's insert evicts voter 0's serving entry
+	fixture.fillLegacyVoteRecords(t, voteStoreMaxEntries)
+	// Voter 1's insert evicts voter 0's serving entry.
 	require.NoError(
 		t,
 		fixture.mgr.HandleLegacyVote(
@@ -6504,101 +6530,89 @@ func TestVoteManagerEvictedVoteEquivocationStillDetected(t *testing.T) {
 func TestVoteManagerRecordsRetainedWhileTallyLive(t *testing.T) {
 	t.Parallel()
 
-	fixture := newManagerFixture(t)
-	base := time.Now()
-	var offsetMu sync.Mutex
-	offset := time.Duration(0)
-	fixture.mgr.now = func() time.Time {
-		offsetMu.Lock()
-		defer offsetMu.Unlock()
-		return base.Add(offset)
-	}
-	setOffset := func(d time.Duration) {
-		offsetMu.Lock()
-		offset = d
-		offsetMu.Unlock()
-	}
-	subId, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
-	defer fixture.eventBus.Unsubscribe(EbQuorumEventType, subId)
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newManagerFixture(t)
+		base := time.Now()
+		subId, quorumCh := fixture.eventBus.Subscribe(EbQuorumEventType)
+		defer fixture.eventBus.Unsubscribe(EbQuorumEventType, subId)
 
-	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-a",
-			fixture.makeVote(t, 0, 577, ebHash),
-		),
-	)
-	// A later vote keeps the tally alive past voter 0's record TTL
-	setOffset(9 * time.Minute)
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-a",
-			fixture.makeVote(t, 1, 577, ebHash),
-		),
-	)
-
-	// Voter 0's record is past its TTL but its tally is live, so the
-	// record must be retained and the re-delivered vote deduplicated.
-	setOffset(voteStoreTTL + time.Minute)
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-b",
-			fixture.makeVote(t, 0, 577, ebHash),
-		),
-	)
-
-	// Voters 2..4 bring verified stake to exactly 400 >= 385; a
-	// re-counted voter 0 would have produced a duplicate voter id and
-	// wedged certificate building instead.
-	for voterId := uint64(2); voterId <= 4; voterId++ {
+		ebHash := lcommon.NewBlake2b256([]byte("eb"))
 		require.NoError(
 			t,
 			fixture.mgr.HandleLegacyVote(
 				"conn-a",
-				fixture.makeVote(t, voterId, 577, ebHash),
+				fixture.makeVote(t, 0, 577, ebHash),
 			),
 		)
-	}
-	evt := testutil.RequireReceive(
-		t,
-		quorumCh,
-		testutil.AsyncWait,
-		"quorum reached with deduplicated stake",
-	)
-	quorum, ok := evt.Data.(EbQuorumEvent)
-	require.True(t, ok)
-	assert.Equal(t, uint64(400), quorum.VerifiedStake)
+		// A later vote keeps the tally alive past voter 0's record TTL
+		time.Sleep(time.Until(base.Add(9 * time.Minute)))
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-a",
+				fixture.makeVote(t, 1, 577, ebHash),
+			),
+		)
 
-	// Once the tally itself expires, the records go with it and the
-	// same vote id is accepted fresh.
-	setOffset(2*voteStoreTTL + 5*time.Minute)
-	require.NoError(
-		t,
-		fixture.mgr.HandleLegacyVote(
-			"conn-b",
-			fixture.makeVote(t, 0, 577, ebHash),
-		),
-	)
-	assert.Len(
-		t,
-		fixture.retainedVotes(
-			[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
-		),
-		1,
-		"vote accepted fresh after its tally expired",
-	)
+		// Voter 0's record is past its TTL but its tally is live, so the
+		// record must be retained and the re-delivered vote deduplicated.
+		time.Sleep(time.Until(base.Add(voteStoreTTL + time.Minute)))
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-b",
+				fixture.makeVote(t, 0, 577, ebHash),
+			),
+		)
+
+		// Voters 2..4 bring verified stake to exactly 400 >= 385; a
+		// re-counted voter 0 would have produced a duplicate voter id and
+		// wedged certificate building instead.
+		for voterId := uint64(2); voterId <= 4; voterId++ {
+			require.NoError(
+				t,
+				fixture.mgr.HandleLegacyVote(
+					"conn-a",
+					fixture.makeVote(t, voterId, 577, ebHash),
+				),
+			)
+		}
+		evt := testutil.RequireReceive(
+			t,
+			quorumCh,
+			testutil.AsyncWait,
+			"quorum reached with deduplicated stake",
+		)
+		quorum, ok := evt.Data.(EbQuorumEvent)
+		require.True(t, ok)
+		assert.Equal(t, uint64(400), quorum.VerifiedStake)
+
+		// Once the tally itself expires, the records go with it and the
+		// same vote id is accepted fresh.
+		time.Sleep(time.Until(base.Add(2*voteStoreTTL + 5*time.Minute)))
+		require.NoError(
+			t,
+			fixture.mgr.HandleLegacyVote(
+				"conn-b",
+				fixture.makeVote(t, 0, 577, ebHash),
+			),
+		)
+		assert.Len(
+			t,
+			fixture.retainedVotes(
+				[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 0}},
+			),
+			1,
+			"vote accepted fresh after its tally expired",
+		)
+	})
 }
 
 func TestVoteManagerLocalVoteBypassesRecordCapacity(t *testing.T) {
 	t.Parallel()
 
 	fixture := newManagerFixture(t)
-	fixture.mgr.maxRecords = 1
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	// A peer vote fills the record ledger
 	require.NoError(
 		t,
 		fixture.mgr.HandleLegacyVote(
@@ -6606,6 +6620,8 @@ func TestVoteManagerLocalVoteBypassesRecordCapacity(t *testing.T) {
 			fixture.makeVote(t, 0, 577, ebHash),
 		),
 	)
+
+	fixture.fillLegacyVoteRecords(t, voteRecordMaxEntries)
 
 	// The node's own vote must bypass the capacity cap
 	member := fixture.members[3]
@@ -7031,15 +7047,13 @@ func TestVoteManagerRepeatedKeylessVotesDoNotExhaustVerificationBudget(
 	fixture := newManagerFixture(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
-			partial := maps.Clone(f.registryEntries)
+			partial := maps.Clone(f.registeredKeys)
 			for _, member := range f.members {
 				if member.VoterId == 0 {
 					delete(partial, hex.EncodeToString(member.PoolKeyHash))
 				}
 			}
-			registry, err := NewVoterRegistry(partial)
-			require.NoError(t, err)
-			cfg.Registry = registry
+			cfg.KeyProvider = &fakeLeiosKeyProvider{keys: partial}
 		},
 	)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))

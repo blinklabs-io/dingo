@@ -85,29 +85,6 @@ var provenanceFieldPaths = func() []string {
 	return append(ret, "BlockPipelineEnabled")
 }()
 
-// GatedFieldPaths returns the dotted Config field paths that gate
-// provenance tracks. The returned slice is a defensive copy.
-func GatedFieldPaths() []string {
-	out := make([]string, len(gatedFieldPaths))
-	copy(out, gatedFieldPaths)
-	return out
-}
-
-// FieldExists reports whether path resolves to a field on cfg, so that a
-// future rename of a gated field cannot silently disable its gate. It
-// wraps the unexported fieldByPath walk flag registration already uses
-// (flags.go), rather than duplicating it.
-func FieldExists(cfg *Config, path string) bool {
-	v := reflect.ValueOf(cfg).Elem()
-	for p := range strings.SplitSeq(path, ".") {
-		if !v.IsValid() {
-			return false
-		}
-		v = v.FieldByName(p)
-	}
-	return v.IsValid()
-}
-
 // Provenance returns a copy of the provenance recorded for c's tracked
 // fields so far. A tracked field never recorded is simply absent from the
 // result (equivalent to SourceDefault via IsExplicit).
@@ -151,16 +128,6 @@ func (c *Config) SetBlockPipelineEnabled(enabled bool) {
 	c.recordProvenance("BlockPipelineEnabled", SourceFlag)
 }
 
-// SetProvenanceForTest directly sets a tracked field's recorded provenance,
-// bypassing CLI/env/YAML detection entirely.
-//
-// Test-only: production code must only ever populate provenance through
-// ApplyFlags' and RecordSourceProvenance's own detection, and must only
-// ever observe it through Provenance/IsExplicit.
-func (c *Config) SetProvenanceForTest(field string, source Source) {
-	c.recordProvenance(field, source)
-}
-
 // RecordSourceProvenance records, for tracked fields only, whether c's
 // current values came from a YAML config file or an environment variable
 // (see Provenance/IsExplicit). ApplyFlags layers SourceFlag for any
@@ -191,6 +158,7 @@ func (c *Config) RecordSourceProvenance(configFile string) error {
 		switch {
 		case err == nil:
 			recordYAMLProvenance(c, buf)
+			recordNamedChainYAMLProvenance(c, buf)
 		case os.IsNotExist(err):
 			// No config file present: nothing to record from YAML.
 		default:
@@ -198,7 +166,40 @@ func (c *Config) RecordSourceProvenance(configFile string) error {
 		}
 	}
 	recordEnvProvenance(c)
+	for _, chain := range c.namedChains {
+		recordEnvProvenance(chain)
+	}
 	return nil
+}
+
+func recordNamedChainYAMLProvenance(cfg *Config, buf []byte) {
+	if len(cfg.namedChains) == 0 {
+		return
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(buf, &doc); err != nil || len(doc.Content) == 0 {
+		return
+	}
+	root := doc.Content[0]
+	effective := root
+	if configNode := mappingValue(root, "config"); configNode != nil {
+		effective = configNode
+	}
+	chains := mappingValue(effective, "chains")
+	if chains == nil || chains.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(chains.Content); i += 2 {
+		name := chains.Content[i].Value
+		chainCfg := cfg.namedChains[name]
+		if chainCfg == nil {
+			continue
+		}
+		// Root settings are inherited by every named chain. The chain overlay
+		// then marks its own keys, matching the same precedence as decoding.
+		recordYAMLNodeProvenance(chainCfg, root, mappingValue(root, "config"))
+		recordYAMLNodeProvenance(chainCfg, chains.Content[i+1], nil)
+	}
 }
 
 // recordYAMLProvenance marks each tracked field present as a key in the
@@ -215,7 +216,14 @@ func recordYAMLProvenance(cfg *Config, buf []byte) {
 		return
 	}
 	root := doc.Content[0]
-	configNode := mappingValue(root, "config")
+	recordYAMLNodeProvenance(cfg, root, mappingValue(root, "config"))
+}
+
+func recordYAMLNodeProvenance(
+	cfg *Config,
+	root *yaml.Node,
+	configNode *yaml.Node,
+) {
 	for _, path := range provenanceFieldPaths {
 		segments := yamlSegmentsForField(path)
 		if segments == nil {
@@ -237,7 +245,7 @@ func recordYAMLProvenance(cfg *Config, buf []byte) {
 // soon as any segment is absent.
 func yamlNodeForPath(node *yaml.Node, segments []string) *yaml.Node {
 	for _, seg := range segments {
-		node = mappingValue(node, seg)
+		node = mergedMappingValue(node, seg)
 		if node == nil {
 			return nil
 		}

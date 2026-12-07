@@ -227,9 +227,8 @@ type Config struct {
 	// This is the single source of truth for all configuration fields.
 	cfg *internalconfig.Config
 
-	// mempoolCapacitySet records an explicit capacity (WithMempoolCapacity, a
-	// WithPluginSelection mempool config carrying one, or a loaded internal
-	// config), so the Leios default never replaces it.
+	// mempoolCapacitySet records capacity supplied through a mempool plugin
+	// selection or loaded configuration, so the Leios default never replaces it.
 	mempoolCapacitySet bool
 
 	// mempoolCapacityLeiosDefault records that the Leios mempool capacity
@@ -270,6 +269,26 @@ type Config struct {
 	// Compatibility mirrors used by the composition layer. cfg remains the
 	// canonical loaded configuration; these are refreshed by syncCompatFields.
 	dataDir string
+	// chainInstanceName is this node instance's name. It is distinct
+	// from the plugin SDK chain implementation ID: multiple named instances
+	// may all run the built-in Cardano implementation.
+	chainInstanceName string
+	// metricExportDisabled lets a multi-node process appoint one node as the
+	// OTLP exporter for the shared registry. Every node still registers its
+	// labelled metrics in that registry.
+	metricExportDisabled bool
+	// metricExportNetworkDisabled omits a single network identity from a
+	// process metric export that contains series for multiple networks.
+	metricExportNetworkDisabled bool
+	// processTracingOwner controls the process-global OpenTelemetry provider
+	// and block-tracing state. A multi-node process appoints one owner.
+	processTracingOwner bool
+	// processTracing coordinates one provider with every named node's native
+	// transport recorders. It is nil for an independently-run Node.
+	processTracing *ProcessTracing
+	// tracingResourceNetworkDisabled omits one network identity when the
+	// process tracer receives spans from nodes on multiple networks.
+	tracingResourceNetworkDisabled bool
 	// malformedPluginSelections are capabilities WithPluginSelection could
 	// not store. The option cannot return an error, so New reports them.
 	malformedPluginSelections []hostplugin.Capability
@@ -394,8 +413,8 @@ func (n *Node) configPopulateNetworkMagic() error {
 	return nil
 }
 
-// configWrapPromRegistry wraps the prometheus registry with a "network" label
-// so that all metrics registered through it carry the network name automatically.
+// configWrapPromRegistry wraps the prometheus registry with chain-instance and
+// network labels so metrics from distinct instances never collapse together.
 func (n *Node) configWrapPromRegistry() {
 	if n.config.promRegistry == nil {
 		return
@@ -416,8 +435,15 @@ func (n *Node) configWrapPromRegistry() {
 	if networkName == "" {
 		return
 	}
+	chainName := n.config.chainInstanceName
+	if chainName == "" {
+		chainName = "cardano"
+	}
 	n.config.promRegistry = prometheus.WrapRegistererWith(
-		prometheus.Labels{"network": networkName},
+		prometheus.Labels{
+			"chain":   chainName,
+			"network": networkName,
+		},
 		n.config.promRegistry,
 	)
 }
@@ -980,13 +1006,19 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 						Provider: "builtin",
 						Config:   map[string]any{"port": uint(0)},
 					},
+					Ogmios: hostplugin.Selection{
+						Provider: "builtin",
+						Config:   map[string]any{"port": uint(0)},
+					},
 				},
 			},
 		},
 		// Default logger will throw away logs
 		// We do this so we don't have to add guards around every log operation
-		logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		tracingSampleRatio: 1,
+		logger:              slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		chainInstanceName:   "cardano",
+		processTracingOwner: true,
+		tracingSampleRatio:  1,
 	}
 	// Apply options
 	for _, opt := range opts {
@@ -1177,11 +1209,17 @@ func (c *Config) syncCompatFields() {
 	c.cacheBlockLRUEntries, c.cacheHotUtxoEntries, c.cacheHotTxEntries, c.cacheHotTxMaxBytes = c.cfg.Cache.BlockLRUEntries, c.cfg.Cache.HotUtxoEntries, c.cfg.Cache.HotTxEntries, c.cfg.Cache.HotTxMaxBytes
 	c.pluginSelections = map[hostplugin.Capability]hostplugin.Selection{
 		hostplugin.CapabilityStorageBlob: c.cfg.Plugins.Storage.Blob, hostplugin.CapabilityStorageMetadata: c.cfg.Plugins.Storage.Metadata,
-		hostplugin.CapabilityConsensus: c.cfg.Plugins.Consensus,
-		hostplugin.CapabilityMempool:   c.cfg.Plugins.Mempool, hostplugin.CapabilityAPIBlockfrost: c.cfg.Plugins.API.Blockfrost,
+		hostplugin.CapabilityStorageImmutable: c.cfg.Plugins.Storage.Immutable,
+		hostplugin.CapabilityConsensus:        c.cfg.Plugins.Consensus,
+		hostplugin.CapabilityMempool:          c.cfg.Plugins.Mempool, hostplugin.CapabilityAPIBlockfrost: c.cfg.Plugins.API.Blockfrost,
 		hostplugin.CapabilityAPIKupo: c.cfg.Plugins.API.Kupo,
 		hostplugin.CapabilityAPIMesh: c.cfg.Plugins.API.Mesh, hostplugin.CapabilityAPIUtxorpc: c.cfg.Plugins.API.Utxorpc,
-		hostplugin.CapabilityAPIMcp: c.cfg.Plugins.API.Mcp,
+		hostplugin.CapabilityAPIMcp:    c.cfg.Plugins.API.Mcp,
+		hostplugin.CapabilityAPIOgmios: c.cfg.Plugins.API.Ogmios,
+	}
+	backup := c.cfg.Plugins.Storage.Backup
+	if backup.Provider != "" || len(backup.Config) > 0 {
+		c.pluginSelections[hostplugin.CapabilityStorageBackup] = backup
 	}
 }
 
@@ -1249,10 +1287,10 @@ func WithPluginSelection(
 			c.cfg.Plugins.Storage.Blob = selection
 		case hostplugin.CapabilityStorageMetadata.Name():
 			c.cfg.Plugins.Storage.Metadata = selection
+		case hostplugin.CapabilityStorageBackup.Name():
+			c.cfg.Plugins.Storage.Backup = selection
 		case hostplugin.CapabilityStorageImmutable.Name():
-			// The ImmutableDB has a single built-in provider and no
-			// selection.
-			return
+			c.cfg.Plugins.Storage.Immutable = selection
 		case hostplugin.CapabilityConsensus.Name():
 			c.cfg.Plugins.Consensus = selection
 		case hostplugin.CapabilityMempool.Name():
@@ -1267,6 +1305,8 @@ func WithPluginSelection(
 			c.cfg.Plugins.API.Utxorpc = selection
 		case hostplugin.CapabilityAPIMcp.Name():
 			c.cfg.Plugins.API.Mcp = selection
+		case hostplugin.CapabilityAPIOgmios.Name():
+			c.cfg.Plugins.API.Ogmios = selection
 		default:
 			if c.cfg.Plugins.Extra == nil {
 				c.cfg.Plugins.Extra = make(
@@ -1423,6 +1463,8 @@ func NewConfigFromInternal(
 	c := Config{
 		cfg:                   cfg,
 		logger:                logger,
+		chainInstanceName:     "cardano",
+		processTracingOwner:   true,
 		cardanoNodeConfig:     cardanoCfg,
 		topologyConfig:        topoCfg,
 		promRegistry:          promRegistry,
@@ -1472,20 +1514,6 @@ func WithDatabasePath(dataDir string) ConfigOptionFunc {
 	}
 }
 
-// WithBlobPlugin specifies the blob storage plugin to use.
-func WithBlobPlugin(plugin string) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Storage.Blob.Provider = plugin
-	}
-}
-
-// WithMetadataPlugin specifies the metadata storage plugin to use.
-func WithMetadataPlugin(plugin string) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Storage.Metadata.Provider = plugin
-	}
-}
-
 // WithIntersectPoints specifies intersect point(s) for the initial chainsync. The default is to start at chain genesis
 func WithIntersectPoints(points []ocommon.Point) ConfigOptionFunc {
 	return func(c *Config) {
@@ -1504,6 +1532,57 @@ func WithIntersectTip(intersectTip bool) ConfigOptionFunc {
 func WithLogger(logger *slog.Logger) ConfigOptionFunc {
 	return func(c *Config) {
 		c.logger = logger
+	}
+}
+
+// WithChainInstanceName sets this node instance's name.
+// The name identifies logs, metrics, and host lifecycle state; it does not
+// change the plugin SDK chain implementation ID.
+func WithChainInstanceName(name string) ConfigOptionFunc {
+	return func(c *Config) {
+		if name != "" {
+			c.chainInstanceName = name
+		}
+	}
+}
+
+// WithMetricExportEnabled controls whether this node creates the process's
+// OTLP metric exporter. A multi-node process enables it on exactly one
+// instance because every instance shares the same Prometheus gatherer.
+func WithMetricExportEnabled(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.metricExportDisabled = !enabled
+	}
+}
+
+// WithMetricExportNetworkAttributes controls whether process metric exports
+// identify one Cardano network in their OpenTelemetry resource. Multi-node
+// exports disable these attributes because each series already carries its
+// own network label.
+func WithMetricExportNetworkAttributes(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.metricExportNetworkDisabled = !enabled
+	}
+}
+
+// WithProcessTracing coordinates tracing across every node in one process.
+// The owner installs the process provider; all nodes contribute their native
+// transport observations to its finalization.
+func WithProcessTracing(
+	process *ProcessTracing,
+	owner bool,
+) ConfigOptionFunc {
+	return func(c *Config) {
+		c.processTracing = process
+		c.processTracingOwner = owner
+	}
+}
+
+// WithTracingResourceNetworkAttributes controls whether the process tracer's
+// OpenTelemetry resource identifies one Cardano network.
+func WithTracingResourceNetworkAttributes(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.tracingResourceNetworkDisabled = !enabled
 	}
 }
 
@@ -1546,13 +1625,6 @@ func WithUtxorpcTlsCertFilePath(path string) ConfigOptionFunc {
 func WithUtxorpcTlsKeyFilePath(path string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.TlsKeyFilePath = path
-	}
-}
-
-// WithUtxorpcPort specifies the port to use for the gRPC API listener. 0 disables the server.
-func WithUtxorpcPort(port uint) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.API.Utxorpc.Config["port"] = port
 	}
 }
 
@@ -1667,15 +1739,6 @@ func WithShutdownTimeout(timeout time.Duration) ConfigOptionFunc {
 	}
 }
 
-// WithMempoolCapacity sets the mempool capacity (in bytes)
-func WithMempoolCapacity(capacity int64) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Mempool.Config["capacity"] = capacity
-		c.mempoolCapacitySet = true
-		c.mempoolCapacityLeiosDefault = false
-	}
-}
-
 // WithMempoolCapacityDefaulted records that the capacity in the mempool plugin
 // selection is the Leios default rather than one the operator set. Only that
 // default follows whether the epoch's Leios committee can reach its quorum;
@@ -1691,29 +1754,6 @@ func WithMempoolCapacityDefaulted(defaulted bool) ConfigOptionFunc {
 // Leios default, which follows the committee's quorum.
 func (c *Config) MempoolCapacityLeiosDefault() bool {
 	return c.mempoolCapacityLeiosDefault
-}
-
-// WithEvictionWatermark sets the mempool eviction watermark
-// as a fraction of capacity [0.0-1.0). When a new TX would
-// push the mempool past this fraction, oldest TXs are evicted
-// to make room. A value of 0 disables eviction. Default is 0.
-func WithEvictionWatermark(
-	watermark float64,
-) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Mempool.Config["evictionWatermark"] = watermark
-	}
-}
-
-// WithRejectionWatermark sets the mempool rejection watermark
-// as a fraction of capacity (0.0-1.0]. New TXs are rejected
-// when the mempool would exceed this fraction. Default is 1.0.
-func WithRejectionWatermark(
-	watermark float64,
-) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Mempool.Config["rejectionWatermark"] = watermark
-	}
 }
 
 // WithRunMode sets the operational mode ("serve", "load", or "dev").
@@ -2364,16 +2404,6 @@ func WithBlockfetchLowWatermarkEnabled(enabled bool) ConfigOptionFunc {
 	}
 }
 
-// WithBlockfrostPort specifies the port for the
-// Blockfrost-compatible REST API server. The built-in
-// provider binds to loopback unless its plugin host is
-// configured explicitly. 0 disables the server.
-func WithBlockfrostPort(port uint) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.API.Blockfrost.Config["port"] = port
-	}
-}
-
 func WithBarkBaseUrl(baseUrl string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.BarkBaseUrl = baseUrl
@@ -2744,23 +2774,13 @@ func WithChainsyncHeaderStrategy(
 }
 
 // WithAPIListenerFactory supplies sockets to the built-in Blockfrost, Kupo,
-// Mesh and UTxO RPC servers. Nil uses net.Listen. Each successful call transfers
-// ownership to the server; the caller retains ownership of unused reservations.
-// The factory must support every API start, including restarts.
+// Mesh, Ogmios, and UTxO RPC servers. Nil uses net.Listen. Each successful
+// call transfers ownership to the server; the caller retains ownership of
+// unused reservations. The factory must support every API start and restart.
 func WithAPIListenerFactory(
 	listen func(string, string) (net.Listener, error),
 ) ConfigOptionFunc {
 	return func(c *Config) { c.apiListenerFactory = listen }
-}
-
-// WithMeshPort specifies the port for the Mesh (Coinbase
-// Rosetta) compatible REST API server. The server binds
-// to the node's bindAddr on this port. 0 disables the
-// server (default).
-func WithMeshPort(port uint) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.API.Mesh.Config["port"] = port
-	}
 }
 
 // IndexerWriter fills the IndexerDB from the ledger's canonical chain.
@@ -2798,7 +2818,6 @@ type IndexerWriterDeps struct {
 	PledgeLeverage        uint
 	FullPotRewardsEnabled bool
 	DelegatorInactivity   uint64
-	WarmGenesisStake      bool
 	// Fatal stops the node when the writer stops on an error no retry can
 	// clear. Nil leaves the writer stopped.
 	Fatal func(error)

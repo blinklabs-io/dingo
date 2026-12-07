@@ -43,6 +43,18 @@ type metadataOnlyTransaction struct {
 	lcommon.Transaction
 }
 
+// GuardingCredentials forwards the wrapped transaction's Dijkstra guards,
+// which the embedded interface does not expose, so guarding redeemers are
+// still attributed to their scripts.
+func (tx metadataOnlyTransaction) GuardingCredentials() []lcommon.Credential {
+	if guarded, ok := tx.Transaction.(interface {
+		GuardingCredentials() []lcommon.Credential
+	}); ok {
+		return guarded.GuardingCredentials()
+	}
+	return nil
+}
+
 func (tx metadataOnlyTransaction) Inputs() []lcommon.TransactionInput {
 	return nil
 }
@@ -386,7 +398,8 @@ func (d *Database) SetTransactionWithOpts(
 	}
 	// Store offset reference
 	offsetData := EncodeTxOffset(&txOffset)
-	if !opts.OffsetsPersisted {
+	inRow := entriesRideWithRows(blob)
+	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
 		}
@@ -451,7 +464,7 @@ func (d *Database) SetTransactionWithOpts(
 		}
 		// Store offset reference. The live UTxO set holds output bytes
 		// itself.
-		if opts.OffsetsPersisted || d.liveUtxo {
+		if opts.OffsetsPersisted || d.liveUtxo || inRow {
 			continue
 		}
 		offsetData := EncodeUtxoOffset(&offset)
@@ -483,6 +496,7 @@ func (d *Database) SetTransactionWithOpts(
 	// legitimate cross-EB double-consume. Ranking-block application keeps the
 	// hard conflict check.
 	bindPayloadLocator(txn.Metadata(), offsets)
+	bindCborOffsets(blob, txn.Metadata(), offsets)
 	setTxErr := error(nil)
 	if opts.LedgerContextSlot != nil {
 		if !opts.SkipConsumedInputRecovery {
@@ -649,9 +663,12 @@ func (d *Database) SetGapBlockTransaction(
 			point.Slot,
 		)
 	}
-	offsetData := EncodeTxOffset(&txOffset)
-	if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
-		return fmt.Errorf("set gap block tx offset: %w", err)
+	if !entriesRideWithRows(blob) {
+		if err := blob.SetTx(
+			blobTxn, txHashBytes, EncodeTxOffset(&txOffset),
+		); err != nil {
+			return fmt.Errorf("set gap block tx offset: %w", err)
+		}
 	}
 	// The produced outputs live in the LedgerDB UTxO set, so only their
 	// offsets' presence is checked here.
@@ -677,6 +694,7 @@ func (d *Database) SetGapBlockTransaction(
 	if err := d.requireStore("SetGapBlockTransaction"); err != nil {
 		return err
 	}
+	bindCborOffsets(blob, txn.Metadata(), offsets)
 	if err := d.transactionStore().SetGapBlockTransaction(
 		tx, point, idx, certDeposits, txn.Metadata(), protocolMajor,
 	); err != nil {
@@ -726,12 +744,6 @@ func (d *Database) ensureTransactionConsumedUtxos(
 	// producers. Consumed inputs are therefore already represented in the
 	// metadata store, so per-input blob recovery is redundant.
 	if opts.SkipConsumedInputRecovery || opts.TrustedImmutableReplay {
-		if opts.Stats != nil {
-			// Count inputs that would have triggered GetUtxoIncludingSpent
-			// lookups. The in-flight check below is cheap and would have
-			// avoided recovery anyway, so count the full consumed set.
-			opts.Stats.SkippedInputRecovery += uint64(len(consumed))
-		}
 		// Return early: skip GetUtxoIncludingSpent, SetUtxoDeletedAtSlot,
 		// recoverConsumedUtxo, and ImportUtxos. The in-flight producer
 		// optimization is moot when the recovery path is disabled.
@@ -796,8 +808,8 @@ func (d *Database) ensureTransactionConsumedUtxos(
 		// This check is deliberately after the existing-row repair above so a
 		// partially-written row from a resumed backfill (DeletedSlot ==
 		// point.Slot, SpentAtTxHash == nil) still gets its spender link
-		// backfilled — batchSpendUtxos only updates rows where deleted_slot
-		// = 0 and would not fix it later.
+		// backfilled — the batched spend only spends outputs with no spend
+		// row and would not fix it later.
 		if inFlight != nil &&
 			inFlight.HasInFlightProducer(inputTxId, input.Index()) {
 			continue
@@ -1251,7 +1263,8 @@ func (d *Database) SetGenesisTransaction(
 
 		// The metadata store still needs the model of a live-set output: its
 		// stake credential feeds reward_live_stake.
-		if !d.liveUtxo {
+		inRow := entriesRideWithRows(blob)
+		if !d.liveUtxo && !inRow {
 			offsetData := EncodeUtxoOffset(&offset)
 			if err := blob.SetUtxo(
 				blobTxn, txId, outputIdx, offsetData,
@@ -1277,6 +1290,9 @@ func (d *Database) SetGenesisTransaction(
 				outputIdx,
 				err,
 			)
+		}
+		if inRow {
+			model.CborOffset = EncodeUtxoOffset(&offset)
 		}
 		utxoModels[i] = model
 	}
@@ -1669,9 +1685,10 @@ func transactionContainsExactAddress(
 	exactAddress []byte,
 	txn *Txn,
 ) (bool, error) {
+	// Reference inputs only read an output; db-sync's address history
+	// leaves them out.
 	utxos := make([]*models.Utxo, 0,
-		len(tx.Inputs)+len(tx.Outputs)+len(tx.Collateral)+
-			len(tx.ReferenceInputs)+1,
+		len(tx.Inputs)+len(tx.Outputs)+len(tx.Collateral)+1,
 	)
 	for i := range tx.Inputs {
 		utxos = append(utxos, &tx.Inputs[i])
@@ -1681,9 +1698,6 @@ func transactionContainsExactAddress(
 	}
 	for i := range tx.Collateral {
 		utxos = append(utxos, &tx.Collateral[i])
-	}
-	for i := range tx.ReferenceInputs {
-		utxos = append(utxos, &tx.ReferenceInputs[i])
 	}
 	if tx.CollateralReturn != nil {
 		utxos = append(utxos, tx.CollateralReturn)
@@ -1731,7 +1745,7 @@ func (d *Database) CountTransactionsByAddress(
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
 	}
-	indexed, err := d.exactAddressIndexComplete(txn)
+	indexed, err := d.ExactAddressIndexComplete(txn)
 	if err != nil {
 		return 0, err
 	}
@@ -1821,6 +1835,61 @@ func (d *Database) CountTransactionsByPaymentCred(
 		)
 	}
 	return count, nil
+}
+
+// CountTransactionsByPaymentKey returns the number of transactions touching
+// any address whose payment part is paymentKey, key or script, within the
+// inclusive (slot, block index) range [from, to]. A nil bound is open.
+func (d *Database) CountTransactionsByPaymentKey(
+	ctx context.Context,
+	paymentKey []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn *Txn,
+) (int, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("CountTransactionsByPaymentKey"); err != nil {
+		return 0, err
+	}
+	count, err := d.transactionStore().CountTransactionsByPaymentKey(
+		paymentKey, from, to, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("count txs by payment key %x: %w", paymentKey, err)
+	}
+	return count, nil
+}
+
+// GetTransactionsByPaymentKey returns one page of the transactions
+// CountTransactionsByPaymentKey counts, each once, in chain order (slot, then
+// block index) or its reverse.
+func (d *Database) GetTransactionsByPaymentKey(
+	ctx context.Context,
+	paymentKey []byte,
+	limit int,
+	offset int,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn *Txn,
+) ([]models.Transaction, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("GetTransactionsByPaymentKey"); err != nil {
+		return nil, err
+	}
+	txs, err := d.transactionStore().GetTransactionsByPaymentKey(
+		paymentKey, limit, offset, order, from, to, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get txs by payment key %x: %w", paymentKey, err)
+	}
+	return txs, nil
 }
 
 // GetAddressesByCredential returns distinct address mappings for a stake credential.

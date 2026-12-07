@@ -179,11 +179,14 @@ func TestProviderStorageRequirementsAreDefensivelyCopied(t *testing.T) {
 
 	host := NewHost()
 	features := []StorageFeature{"custom-index"}
+	optional := []OptionalStorageFeature{{
+		Feature: "optional-index", ConfigKey: "optionalIndex",
+	}}
 	descriptor := Descriptor{
 		Capability: CapabilityAPIBlockfrost,
 		Name:       "custom",
 		Storage: StorageRequirements{
-			Tier: StorageTierAPI, Features: features,
+			Tier: StorageTierAPI, Features: features, OptionalFeatures: optional,
 		},
 	}
 	require.NoError(t, Register(
@@ -196,6 +199,7 @@ func TestProviderStorageRequirementsAreDefensivelyCopied(t *testing.T) {
 		},
 	))
 	features[0] = "mutated"
+	optional[0].Feature = "mutated-optional"
 
 	registered, ok := host.ProviderDescriptor(
 		CapabilityAPIBlockfrost, "custom",
@@ -206,11 +210,67 @@ func TestProviderStorageRequirementsAreDefensivelyCopied(t *testing.T) {
 		[]StorageFeature{"custom-index"},
 		registered.Storage.Features,
 	)
+	require.Equal(t, []OptionalStorageFeature{{
+		Feature: "optional-index", ConfigKey: "optionalIndex",
+	}}, registered.Storage.OptionalFeatures)
 	registered.Storage.Features[0] = "mutated-again"
+	registered.Storage.OptionalFeatures[0].Feature = "mutated-again"
 	require.Equal(t,
 		[]StorageFeature{"custom-index"},
 		host.Providers()[0].Storage.Features,
 	)
+	require.Equal(t, []OptionalStorageFeature{{
+		Feature: "optional-index", ConfigKey: "optionalIndex",
+	}}, host.Providers()[0].Storage.OptionalFeatures)
+}
+
+func TestOptionalStorageFeaturesResolveFromBooleanConfig(t *testing.T) {
+	t.Parallel()
+	requirements := StorageRequirements{
+		Tier:     StorageTierCore,
+		Features: []StorageFeature{"always"},
+		OptionalFeatures: []OptionalStorageFeature{{
+			Feature: "optional", ConfigKey: "enableOptional",
+		}},
+	}
+	for name, config := range map[string]map[string]any{
+		"absent": nil,
+		"false":  {"enableOptional": false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := requirements.Resolve(config)
+			require.NoError(t, err)
+			require.Equal(t, []StorageFeature{"always"}, resolved.Features)
+		})
+	}
+	resolved, err := requirements.Resolve(map[string]any{"enableOptional": true})
+	require.NoError(t, err)
+	require.Equal(t, []StorageFeature{"always", "optional"}, resolved.Features)
+	_, err = requirements.Resolve(map[string]any{"enableOptional": "yes"})
+	require.ErrorContains(t, err, "must be a boolean")
+}
+
+func TestRegisterRejectsDuplicateOptionalStorageFeature(t *testing.T) {
+	t.Parallel()
+	err := Register(
+		NewHost(),
+		Descriptor{
+			Capability: CapabilityAPIBlockfrost,
+			Name:       "custom",
+			Storage: StorageRequirements{
+				Tier:     StorageTierCore,
+				Features: []StorageFeature{"same"},
+				OptionalFeatures: []OptionalStorageFeature{{
+					Feature: "same", ConfigKey: "same",
+				}},
+			},
+		},
+		func() testConfig { return testConfig{} },
+		func(context.Context, testConfig, testDeps) (string, Instance, error) {
+			return "", &testInstance{}, nil
+		},
+	)
+	require.ErrorContains(t, err, `storage feature "same" is duplicated`)
 }
 
 func TestResolveProviderDoesNotConstrainServiceType(t *testing.T) {

@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"encoding/hex"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"strings"
 	"testing"
 
@@ -82,9 +83,14 @@ func TestGenesisConfigMatchesConsensusGoldenAtV21To23(t *testing.T) {
 			strings.NewReader(consensusGenesisJSON),
 		),
 	)
-	ls := &LedgerState{config: LedgerStateConfig{CardanoNodeConfig: cfg}}
+	ls := &LedgerState{
+		currentEra: eras.ConwayEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
+	}
+	ls.publishSnapshotsLocked()
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyGenesisConfigQuery{},
 		},
 	}

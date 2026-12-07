@@ -105,8 +105,8 @@ func seedAssetPlanStore(t *testing.T) *Store {
 		binary.BigEndian.PutUint64(txID[24:], uint64(id))
 		_, err := tx.Exec(`
 INSERT INTO utxo (id, tx_id, output_idx, payment_key, staking_key,
-                  credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, ?, 0, ?, ?, 0, ?, 0, '1')`,
+                  credential_tag, added_slot, amount)
+VALUES (?, ?, 0, ?, ?, 0, ?, '1')`,
 			id, txID, []byte{byte(id % 7)}, []byte{byte(id % 11)}, id)
 		require.NoError(t, err)
 		_, err = tx.Exec(
@@ -171,7 +171,7 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 	}
 
 	plan("asset quantity",
-		assetQuantityQuery("sqlite", "dingo_uint64_sum(h.amount)"),
+		assetQuantityQuery(store.assetQuantitySum()),
 		policy, name)
 	for _, n := range []int{1, 2, 3, 20} {
 		page := make([]models.MintedAsset, 0, n)
@@ -182,18 +182,17 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 			})
 		}
 		query, args := assetQuantitiesQuery(
-			"sqlite", "dingo_uint64_sum(h.amount)", page,
+			store.assetQuantitySum(), page,
 		)
 		plan(fmt.Sprintf("asset quantities (%d assets)", n), query, args...)
 	}
-	plan("live utxos by asset", liveUtxosByAssetQuery("sqlite"), policy, name)
-	plan("live utxos by asset policy", liveUtxosByAssetPolicyQuery("sqlite"), policy)
+	plan("live utxos by asset", liveUtxosByAssetQuery(), policy, name)
+	plan("live utxos by asset policy", liveUtxosByAssetPolicyQuery(), policy)
 	plan("asset holders count",
-		`SELECT COUNT(*) FROM (SELECT 1`+assetHolderGroups("sqlite")+`) AS holders`,
+		`SELECT COUNT(*) FROM (SELECT 1`+assetHolderGroups()+`) AS holders`,
 		policy, name)
 	plan("asset holders page",
-		`SELECT ua.address, dingo_uint64_sum(a.amount) AS quantity`+
-			assetHolderGroups("sqlite")+` ORDER BY quantity DESC, ua.address DESC LIMIT ? OFFSET ?`,
+		store.assetHolderPageQuery(true),
 		policy, name, 10, 0)
 	source, args, err := assetTransactionsQuery(hash, name, nil, nil)
 	require.NoError(t, err)
@@ -204,7 +203,7 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 		{MatchAllAddresses: true, FilterByAsset: true, AssetPolicyID: policy, AssetName: name},
 	} {
 		statement, args, err := countUtxosOrderingStatement(&query,
-			utxoOrderingDisqualifiesLivenessIndex("sqlite", &query))
+			utxoOrderingCrossJoin("sqlite", &query))
 		require.NoError(t, err)
 		plan(
 			fmt.Sprintf(

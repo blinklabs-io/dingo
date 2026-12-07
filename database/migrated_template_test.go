@@ -23,11 +23,15 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/stretchr/testify/require"
 	modsqlite "modernc.org/sqlite"
@@ -45,10 +49,6 @@ type migratedMetadataTemplate struct {
 	once  sync.Once
 	bytes []byte
 	err   error
-}
-
-func init() {
-	sqlite.BeforeOpenMemoryDB = seedMigratedMemory
 }
 
 // memoryTemplate is a migrated schema held in a shared-cache in-memory
@@ -128,11 +128,71 @@ func seedMigratedMemory(db *sql.DB, storageMode string) error {
 	}
 	err := restoreSQLiteInto(db, tpl.uri)
 	if errors.Is(err, errNoRestore) {
-		// A wrapping driver (statement guard, tracing) hides the restore
-		// interface; that store simply runs its own migrations.
+		// Guarded and traced connections run their own migrations.
 		return nil
 	}
 	return err
+}
+
+var fixtureMemoryDBSequence atomic.Uint64
+
+// registerMigratedMemoryProvider supplies a real SQL store with an already
+// migrated in-memory writer. File-backed fixtures use the SQLite provider.
+func registerMigratedMemoryProvider(host *plugin.Host) error {
+	return plugin.Register(
+		host,
+		plugin.Descriptor{
+			Capability:   plugin.CapabilityStorageMetadata,
+			Name:         sqlite.ProviderName,
+			Description:  "SQLite memory fixture with a migrated schema",
+			DurableClose: true,
+		},
+		func() sqlite.Config { return sqlite.Config{} },
+		func(
+			_ context.Context,
+			_ sqlite.Config,
+			deps metadata.ProviderDependencies,
+		) (*sqlstore.Store, plugin.Instance, error) {
+			registry, err := migrations.SQLiteRegistry()
+			if err != nil {
+				return nil, nil, err
+			}
+			dsn := "file:database_pkg_memory_fixture_" +
+				strconv.FormatUint(fixtureMemoryDBSequence.Add(1), 10) +
+				"?mode=memory&cache=shared&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)"
+			db, err := sql.Open("sqlite", dsn)
+			if err != nil {
+				return nil, nil, err
+			}
+			db.SetMaxOpenConns(sqlite.DefaultMaxConnections)
+			db.SetMaxIdleConns(sqlite.DefaultMaxConnections)
+			if err := seedMigratedMemory(db, deps.StorageMode); err != nil {
+				_ = db.Close()
+				return nil, nil, err
+			}
+			store, err := sqlstore.New(sqlstore.Config{
+				WriteDB:                 db,
+				ReadDB:                  db,
+				Dialect:                 sqlstore.SQLiteDialect(),
+				Logger:                  deps.Logger,
+				StorageMode:             deps.StorageMode,
+				Migrations:              registry,
+				MigrationLocker:         migrations.NewProcessLocker(),
+				GenesisStakingEmpty:     deps.GenesisStakingEmpty,
+				SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
+				LazyHotStatements:       true,
+				PromRegistry:            deps.PromRegistry,
+			})
+			if err != nil {
+				_ = db.Close()
+				return nil, nil, err
+			}
+			return store, plugin.Lifecycle{
+				StartFunc: store.Start,
+				StopFunc:  store.CloseContext,
+			}, nil
+		},
+	)
 }
 
 // seedMigratedMetadata places a migrated metadata database in dataDir unless

@@ -31,6 +31,12 @@ import (
 // engine returns the epoch-boundary engine over ls. It is built per call from
 // the current configuration, so it holds no state of its own.
 func (ls *LedgerState) engine() *epochengine.Engine {
+	return ls.rewardPrecomputeEngine(nil)
+}
+
+func (ls *LedgerState) rewardPrecomputeEngine(
+	version *epochengine.RewardInputVersion,
+) *epochengine.Engine {
 	return epochengine.New(
 		epochengine.Config{
 			Logger:                      ls.config.Logger,
@@ -41,18 +47,18 @@ func (ls *LedgerState) engine() *epochengine.Engine {
 			FullPotRewardsEnabled:       ls.config.FullPotRewardsEnabled,
 			DelegatorInactivityEnabled:  ls.config.DelegatorInactivityEnabled,
 			DelegatorInactivity:         ls.config.DelegatorInactivity,
-			WarmGenesisStake:            ls.config.WarmGenesisStake,
 			RewardUpdateStabilityWindow: ls.rewardUpdateWindowOverride,
 			FatalErrorFunc:              ls.config.FatalErrorFunc,
 			HaltError:                   errHaltLedgerPipeline,
 		},
-		engineHost{ls: ls},
+		engineHost{ls: ls, rewardInputVersion: version},
 	)
 }
 
 // engineHost is the LedgerState side of epochengine.Host.
 type engineHost struct {
-	ls *LedgerState
+	ls                 *LedgerState
+	rewardInputVersion *epochengine.RewardInputVersion
 }
 
 func (h engineHost) LedgerDB() ledgerdb.LedgerDB {
@@ -199,29 +205,19 @@ func (h engineHost) RewardInputGuards() epochengine.RewardInputGuards {
 		Generation:      &h.ls.rewardInputGeneration,
 		RollbackActive:  &h.ls.rewardInputRollbackActive,
 		PrecomputeFence: &h.ls.rewardPrecomputeFence,
+		Version:         h.rewardInputVersion,
 	}
 }
 
 func (h engineHost) DeferStakeRewardPrecompute(
 	newEpoch, cutoffSlot, generation uint64,
 ) {
-	h.ls.deferStakeRewardPrecompute(newEpoch, cutoffSlot, generation)
-}
-
-func (h engineHost) PrecomputeChunkPools() int {
-	return h.ls.rewardPrecomputeChunkPoolsOverride
-}
-
-func (h engineHost) RewardPrecomputeChunkDone(completed, total int) {
-	if h.ls.rewardPrecomputeChunkHook != nil {
-		h.ls.rewardPrecomputeChunkHook(completed, total)
+	version := h.ls.rewardInputVersion()
+	if h.rewardInputVersion != nil {
+		version = *h.rewardInputVersion
 	}
-}
-
-func (h engineHost) RewardPrecomputeBeforeSave() {
-	if h.ls.rewardPrecomputeBeforeSaveHook != nil {
-		h.ls.rewardPrecomputeBeforeSaveHook()
-	}
+	version.Generation = generation
+	h.ls.deferStakeRewardPrecompute(newEpoch, cutoffSlot, version)
 }
 
 func (h engineHost) TipNonceState() (uint64, []byte) {

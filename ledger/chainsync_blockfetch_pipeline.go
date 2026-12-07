@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"slices"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -38,17 +39,10 @@ type queuedBlockfetchRequest struct {
 	// it to skip past this request's own claimed headers when it in turn
 	// tops the pipeline back up.
 	headerCount int
-	// rollbackGeneration and chainGeneration are
-	// blockfetchRollbackGeneration/chainRollbackGeneration as observed at
-	// dispatch time, mirroring blockfetchBatchRollbackGeneration /
-	// blockfetchBatchChainGeneration for the active batch. Promotion refuses
-	// to adopt this request if either has since moved: the request was made
-	// for a chain segment a rollback has since abandoned.
-	rollbackGeneration uint64
-	chainGeneration    uint64
-	// dispatchedAt is when RequestRange was actually called. Promotion uses
-	// this, not the promotion time, to score peer latency -- using the later
-	// time would understate every pipelined batch's real wire latency.
+	// chainGeneration is the rollback generation when dispatch began.
+	chainGeneration uint64
+	// dispatchedAt measures peer latency from dispatch, including the
+	// time the request spent queued before promotion.
 	dispatchedAt time.Time
 }
 
@@ -82,9 +76,12 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 	if available == 0 {
 		return
 	}
-	rollbackGeneration := ls.blockfetchRollbackGeneration.Load()
 	chainGeneration := ls.chainRollbackGeneration.Load()
 	requestDone := ls.beginBlockfetchRequestLocked(connId)
+	if ls.blockfetchPrefetchDispatching == nil {
+		ls.blockfetchPrefetchDispatching = make(map[chan struct{}]struct{})
+	}
+	ls.blockfetchPrefetchDispatching[requestDone] = struct{}{}
 	dispatchedAt := time.Now()
 	ls.chainsyncBlockfetchMutex.Unlock()
 	requestId, err := ls.config.BlockfetchRequestRangeFunc(
@@ -93,6 +90,7 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 		nextEnd,
 	)
 	ls.chainsyncBlockfetchMutex.Lock()
+	delete(ls.blockfetchPrefetchDispatching, requestDone)
 	if err != nil {
 		ls.endBlockfetchRequestLocked(connId, requestDone)
 		ls.config.Logger.Debug(
@@ -111,21 +109,27 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 	// whatever it found in ls.nextBlockfetchRequest at the time, so it knows
 	// nothing about this request; mark it for discard here instead of
 	// installing it; there is no active batch left for it to be promoted
-	// into.
+	// into. Its terminal event may already have been handled in that window
+	// too, leaving nothing outstanding to discard: a latch armed then would
+	// drop the next request dispatched on this connection instead.
 	if ls.chainsyncBlockfetchReadyChan != batchReadyChan {
-		ls.markBlockfetchRequestForDiscardLocked(connId)
+		if slices.Contains(
+			ls.blockfetchRequestsInFlight[connIdKey(connId)],
+			requestDone,
+		) {
+			ls.markBlockfetchRequestForDiscardLocked(connId)
+		}
 		return
 	}
 	ls.nextBlockfetchRequest = &queuedBlockfetchRequest{
-		connId:             connId,
-		requestId:          requestId,
-		done:               requestDone,
-		headerStart:        nextStart,
-		headerEnd:          nextEnd,
-		headerCount:        available,
-		rollbackGeneration: rollbackGeneration,
-		chainGeneration:    chainGeneration,
-		dispatchedAt:       dispatchedAt,
+		connId:          connId,
+		requestId:       requestId,
+		done:            requestDone,
+		headerStart:     nextStart,
+		headerEnd:       nextEnd,
+		headerCount:     available,
+		chainGeneration: chainGeneration,
+		dispatchedAt:    dispatchedAt,
 	}
 }
 
@@ -178,8 +182,8 @@ func (ls *LedgerState) discardNextBlockfetchRequestLocked() {
 // a gap it can never fill, since chain insertion requires blocks in queued
 // order.
 //
-// Promotion is refused when the pre-queued request's rollback/chain
-// generations no longer match the live ones: it was dispatched for a chain
+// Promotion is refused when the pre-queued request's chain rollback
+// generation no longer matches the live one: it was dispatched for a chain
 // segment a rollback has since abandoned, exactly like a stale active batch's
 // blocks are discarded by blockfetchBatchStillCurrent. Refusal routes the
 // request's own eventual terminal event through the discard latch and
@@ -191,8 +195,7 @@ func (ls *LedgerState) tryPromoteQueuedBlockfetchLocked() bool {
 		return false
 	}
 	ls.nextBlockfetchRequest = nil
-	if next.rollbackGeneration != ls.blockfetchRollbackGeneration.Load() ||
-		next.chainGeneration != ls.chainRollbackGeneration.Load() {
+	if next.chainGeneration != ls.chainRollbackGeneration.Load() {
 		ls.markBlockfetchRequestForDiscardLocked(next.connId)
 		return false
 	}
@@ -244,11 +247,10 @@ func (ls *LedgerState) tryPromoteQueuedBlockfetchLocked() bool {
 	ls.blockfetchProgressContributors = nil
 	ls.resetBatchDeliveryLocked()
 	ls.batchBlocksApplied = 0
-	ls.blockfetchBatchRollbackGeneration = next.rollbackGeneration
 	ls.blockfetchBatchChainGeneration = next.chainGeneration
 	ls.activeBlockfetchStart = next.dispatchedAt
 	ls.firstBlockReceived = false
-	ls.pendingBlockfetchEvents = ls.pendingBlockfetchEvents[:0]
+	ls.resetPendingBlockfetchEvents()
 	ls.blockfetchRequestGeneration++
 	ls.blockfetchPrimaryRequestGeneration = 0
 	ls.armBlockfetchTimeoutLocked(next.connId)

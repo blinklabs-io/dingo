@@ -88,12 +88,6 @@ func tooBig(err error) bool {
 // batch may hold: half of Badger's limit, since the plan is an estimate.
 func (s *Store) txnBudget() (entries, bytes int64) {
 	entries, bytes = s.db.MaxBatchCount(), s.db.MaxBatchSize()
-	if s.budgetEntries > 0 {
-		entries = s.budgetEntries
-	}
-	if s.budgetBytes > 0 {
-		bytes = s.budgetBytes
-	}
 	return max(entries/2, 1), max(bytes/2, 1)
 }
 
@@ -577,11 +571,6 @@ func (s *Store) applyChunked(
 		chunks++
 		if last {
 			return nil
-		}
-		if s.afterChunk != nil {
-			if err := s.afterChunk(chunks); err != nil {
-				return err
-			}
 		}
 	}
 }

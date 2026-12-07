@@ -1,0 +1,78 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package experiment
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+const referenceAdmissionConfig = `{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Info","backends":["Stdout MachineFormat"]},"TxSubmission.TxInbound":{"severity":"Debug"}}}`
+
+func TestReferenceAdmissionConfigurationBindsActualCommandAndTracePolicy(t *testing.T) {
+	t.Parallel()
+	config := ReferenceTxConfiguration{
+		Path: "/network/reference.json",
+		JSON: []byte(referenceAdmissionConfig),
+	}
+	hash := sha256.Sum256(config.JSON)
+	process := ProcessSpec{
+		Arguments:  []string{"run", "--config", config.Path},
+		InputFiles: map[string]string{config.Path: hex.EncodeToString(hash[:])},
+	}
+	require.NoError(t, config.Validate(process))
+	process.Arguments = []string{"run", "--config", "/other.json"}
+	require.Error(t, config.Validate(process))
+	process.Arguments = []string{"run", "--config", config.Path}
+	for _, arguments := range [][]string{
+		{"run", "--config", config.Path, "--config", "/other.json"},
+		{"run", "--config", config.Path, "--config=/other.json"},
+		{"run", "--config", config.Path, "--config"},
+	} {
+		process.Arguments = arguments
+		require.Error(t, config.Validate(process))
+	}
+	process.Arguments = []string{"run", "--config", config.Path}
+	process.InputFiles[config.Path] = "wrong digest"
+	require.Error(t, config.Validate(process))
+}
+
+func TestReferenceAdmissionConfigurationRejectsDifferentLogicAndFilteredVerdicts(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		`{"UseTraceDispatcher":true,"TraceOptions":{}}`,
+		`{"TxSubmissionLogicVersion":"TxSubmissionLogicV2","UseTraceDispatcher":true,"TraceOptions":{}}`,
+		`{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":false,"TraceOptions":{}}`,
+		`{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Debug","backends":["Stdout MachineFormat"]},"TxSubmission.TxInbound.RejectedFromMempool":{"severity":"Error"}}}`,
+		`{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DNormal","severity":"Debug","backends":["Stdout MachineFormat"]}}}`,
+		`{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Debug","backends":["Stdout MachineFormat"],"maxFrequency":1}}}`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			t.Parallel()
+			config := ReferenceTxConfiguration{Path: "/network/reference.json", JSON: []byte(raw)}
+			hash := sha256.Sum256(config.JSON)
+			process := ProcessSpec{
+				Arguments:  []string{"run", "--config", config.Path},
+				InputFiles: map[string]string{config.Path: hex.EncodeToString(hash[:])},
+			}
+			require.Error(t, config.Validate(process))
+		})
+	}
+}

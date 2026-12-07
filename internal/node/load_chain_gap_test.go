@@ -15,7 +15,6 @@
 package node
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,9 +23,10 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/config"
-	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -40,7 +40,7 @@ const slowFixtureChunks = 2
 
 // copyImmutableChunkPrefix copies chunks [0, count) of the preview testdata
 // ImmutableDB into a fresh directory, so a test can load a short chain.
-func copyImmutableChunkPrefix(t *testing.T, count int) string {
+func copyImmutableChunkPrefix(t testing.TB, count int) string {
 	t.Helper()
 	// DINGO_TEST_IMMUTABLE_DIR points the tests at a different immutable
 	// fixture, as it did before the tests copied only a leading prefix.
@@ -63,14 +63,51 @@ func copyImmutableChunkPrefix(t *testing.T, count int) string {
 	return dst
 }
 
-// Not t.Parallel: swaps the package-level processTrustedBlockBatchesForLoad.
-//
+func readImmutableFixtureBlocks(t *testing.T, imm *immutable.ImmutableDb) []immutable.Block {
+	t.Helper()
+	iter, err := imm.BlocksFromPoint(ocommon.NewPointOrigin())
+	require.NoError(t, err)
+	defer iter.Close()
+	var blocks []immutable.Block
+	for {
+		block, err := iter.Next()
+		require.NoError(t, err)
+		if block == nil {
+			return blocks
+		}
+		blocks = append(blocks, *block)
+	}
+}
+
+func requireLoadedReplayPrefix(t *testing.T, db *database.Database, want []immutable.Block) {
+	t.Helper()
+	set, err := utxoset.Open(utxoset.Config{Dir: utxoset.DirFor(db.DataDir())})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, set.Close()) }()
+	last := want[len(want)-1]
+	tip, ok, err := set.Tip()
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, ocommon.NewPoint(last.Slot, last.Hash), tip)
+	nonces, err := set.BlockNoncesInSlotRange(0, last.Slot+1)
+	require.NoError(t, err)
+	require.Len(t, nonces, len(want), "every block must be applied to the live set")
+	for i, block := range want {
+		require.Equal(t, block.Slot, nonces[i].Slot)
+		require.Equal(t, block.Hash, nonces[i].Hash)
+		stored, err := db.BlockByIndex(uint64(i+1), nil) //nolint:gosec // index is positive
+		require.NoError(t, err)
+		require.Equal(t, block.Cbor, stored.Cbor, "canonical block %d bytes", i+1)
+	}
+}
+
 // TestLoadWithDBReplaysChainBlocksAheadOfLedgerTip covers a database whose
 // chain holds blocks the ledger has not applied, which is what `dingo mithril
 // sync` leaves behind: the immutable files past the ledger-state snapshot are
 // copied as blobs only. Load must apply those blocks before the ones it
 // copies, or the first copied block does not extend the ledger tip.
 func TestLoadWithDBReplaysChainBlocksAheadOfLedgerTip(t *testing.T) {
+	t.Parallel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	immutableDir := copyImmutableChunkPrefix(t, 4)
 	imm, err := immutable.New(immutableDir)
@@ -82,7 +119,7 @@ func TestLoadWithDBReplaysChainBlocksAheadOfLedgerTip(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	db := newTestDB(t)
+	db := newFileTestDB(t)
 	cm, err := chain.NewManager(t.Context(), db, nil)
 	require.NoError(t, err)
 	copied, _, err := CopyImmutableBlobsBounded(
@@ -99,45 +136,27 @@ func TestLoadWithDBReplaysChainBlocksAheadOfLedgerTip(t *testing.T) {
 		"setup must leave the chain ahead of the ledger",
 	)
 
-	var wantSlots []uint64
-	iter, err := imm.BlocksFromPoint(ocommon.NewPointOrigin())
-	require.NoError(t, err)
-	for {
-		blk, err := iter.Next()
-		require.NoError(t, err)
-		if blk == nil {
-			break
-		}
-		wantSlots = append(wantSlots, blk.Slot)
-	}
-	iter.Close()
+	want := readImmutableFixtureBlocks(t, imm)
+	require.Greater(t, len(want), copied)
 
-	var replayedSlots []uint64
-	oldProcess := processTrustedBlockBatchesForLoad
-	processTrustedBlockBatchesForLoad = func(
-		ls *ledger.LedgerState,
-		ctx context.Context,
-		batches <-chan []gledger.Block,
-	) error {
-		observed := make(chan []gledger.Block)
-		go func() {
-			defer close(observed)
-			for batch := range batches {
-				for _, blk := range batch {
-					replayedSlots = append(replayedSlots, blk.SlotNumber())
-				}
-				select {
-				case observed <- batch:
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-		return oldProcess(ls, ctx, observed)
+	gap := make(chan []gledger.Block, copied+1)
+	count, err := replayChainBlocksAheadOfLedger(
+		t.Context(), cm.PrimaryChain(), ledgerTip.Point, gap,
+	)
+	require.NoError(t, err)
+	close(gap)
+	require.Equal(t, copied, count)
+	var index int
+	for batch := range gap {
+		for _, block := range batch {
+			require.Less(t, index, copied)
+			require.Equal(t, want[index].Slot, block.SlotNumber())
+			require.Equal(t, want[index].Hash, block.Hash().Bytes())
+			require.Equal(t, want[index].Cbor, block.Cbor())
+			index++
+		}
 	}
-	t.Cleanup(func() {
-		processTrustedBlockBatchesForLoad = oldProcess
-	})
+	require.Equal(t, copied, index)
 
 	require.NoError(t, LoadWithDB(
 		t.Context(),
@@ -147,13 +166,7 @@ func TestLoadWithDBReplaysChainBlocksAheadOfLedgerTip(t *testing.T) {
 		db,
 	))
 
-	require.Equal(
-		t,
-		wantSlots,
-		replayedSlots,
-		"load must apply every block from the ledger tip, including the "+
-			"ones already on the chain",
-	)
+	requireLoadedReplayPrefix(t, db, want)
 	appliedTip, err := db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, immutableTip.Slot, appliedTip.Point.Slot)

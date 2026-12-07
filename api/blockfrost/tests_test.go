@@ -195,7 +195,7 @@ func TestHandleAccountUTXOsInvalidStakeAddress(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "Invalid stake address.", resp.Message)
+	assert.Equal(t, "Invalid or malformed stake address format.", resp.Message)
 }
 
 func TestHandleAccountUTXOsNotFound(t *testing.T) {
@@ -775,7 +775,7 @@ func depositReturnAddress(t *testing.T, stakeCred []byte) []byte {
 
 // TestPredefinedDRepAmountIncludesActiveProposalDeposit proves the
 // Blockfrost single-DRep endpoint reports the same CIP-1694
-// deposit-inclusive voting power ledger/governance.LoadDRepVotingState uses
+// deposit-inclusive voting power ledger/governance uses
 // for real ratification, not the plain
 // GetDRepVotingPowerByType figure alone, for the AlwaysNoConfidence
 // predefined DRep.
@@ -985,11 +985,7 @@ func TestListRoutesRejectOutOfRangePagination(t *testing.T) {
 	}
 	for _, route := range routes {
 		t.Run(route, func(t *testing.T) {
-			for _, query := range []string{
-				"count=0", "count=-1", "count=101", "count=abc",
-				"page=0", "page=-1", "page=21474837", "page=abc",
-				"order=sideways",
-			} {
+			for query, message := range strictPaginationMessages {
 				t.Run(query, func(t *testing.T) {
 					node := &listPaginationNode{mockNode: &mockNode{}}
 					b := newTestBlockfrost(node)
@@ -1006,7 +1002,8 @@ func TestListRoutesRejectOutOfRangePagination(t *testing.T) {
 					require.Equal(t, http.StatusBadRequest, recorder.Code)
 					require.JSONEq(
 						t,
-						`{"status_code":400,"error":"Bad Request","message":"Invalid pagination parameters."}`,
+						`{"status_code":400,"error":"Bad Request","message":"`+
+							message+`"}`,
 						recorder.Body.String(),
 					)
 				})
@@ -1019,6 +1016,7 @@ func TestListRoutesRejectOutOfRangePagination(t *testing.T) {
 				{"defaults", "", PaginationParams{Count: 100, Page: 1, Order: "asc"}},
 				{"minimum", "count=1&page=1&order=asc", PaginationParams{Count: 1, Page: 1, Order: "asc"}},
 				{"maximum", "count=100&page=21474836&order=desc", PaginationParams{Count: 100, Page: 21474836, Order: "desc"}},
+				{"uppercase order", "count=25&page=3&order=DESC", PaginationParams{Count: 25, Page: 3, Order: "desc"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					node := &listPaginationNode{mockNode: &mockNode{}}
@@ -1529,6 +1527,44 @@ func TestPoolSizeSaturation(t *testing.T) {
 	}
 }
 
+// TestPoolSizeSaturationRoundsOnce pins Blockfrost's values for Preview pools
+// whose live stake equals Dingo's: each ratio is the exact quotient rounded
+// once. Preview's total circulation, 37714536360888885, is above 2^53, so
+// converting it to float64 before dividing gives a different last digit.
+func TestPoolSizeSaturationRoundsOnce(t *testing.T) {
+	t.Parallel()
+	const (
+		totalCirculation = 37_714_536_360_888_885
+		totalLive        = 1_827_229_577_665_904
+		totalActive      = 1_826_757_555_675_090
+	)
+	tests := []struct {
+		live, active                  uint64
+		liveSize, activeSize, liveSat float64
+	}{
+		{215928893200, 215928893200, 0.00011817283161310618, 0.00011820336668606365, 0.0028626746347056357},
+		{422350511759, 422350511759, 0.00023114255423694975, 0.00023120227993414136, 0.005599306693280608},
+		{111038060169, 111038060169, 6.076853260597915e-05, 6.078423479024023e-05, 0.001472085711282266},
+		{22925370108367, 22918618570570, 0.012546518723526674, 0.012546064746999378, 0.3039328110651428},
+		{656078709796, 655934461328, 0.0003590565289743571, 0.0003590703425806252, 0.008697955392027217},
+	}
+	for _, tt := range tests {
+		liveSize, activeSize, liveSat := poolSizeSaturation(
+			tt.live, tt.active, totalLive, totalActive, totalCirculation, 500,
+		)
+		assert.Equal(t, tt.liveSize, liveSize, "live_size of %d", tt.live)
+		assert.Equal(t, tt.activeSize, activeSize, "active_size of %d", tt.active)
+		assert.Equal(t, tt.liveSat, liveSat, "live_saturation of %d", tt.live)
+	}
+	// A mainnet-sized total stake is above 2^53 too.
+	liveSize, activeSize, _ := poolSizeSaturation(
+		72_000_000_000_017, 72_000_000_000_017,
+		21_500_000_000_000_001, 21_500_000_000_000_001, 0, 0,
+	)
+	assert.Equal(t, 0.003348837209303116, liveSize)
+	assert.Equal(t, 0.003348837209303116, activeSize)
+}
+
 // A freshly constructed LedgerState has never loaded protocol parameters, so
 // GetCurrentPParams returns nil — the same thing it genuinely reports during a
 // Byron prefix, where there is no protocol-parameter CBOR to load.
@@ -1717,6 +1753,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 			lastActivity, // lastActivityEpoch
 			0,            // expiryEpoch: none recorded
 			5,            // registrationEpoch
+			0,            // retirementEpoch
 			currentEpoch,
 			0,     // inactivityPeriod
 			false, // inactivityKnown
@@ -1737,6 +1774,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 			lastActivity,
 			0,
 			5,
+			0,
 			currentEpoch,
 			0,    // drep_activity configured to 0
 			true, // available
@@ -1764,6 +1802,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 				0,    // lastActivityEpoch: never acted
 				0,    // expiryEpoch: none recorded
 				0,    // registrationEpoch: genesis
+				0,    // retirementEpoch
 				test.current,
 				0,    // drep_activity configured to 0
 				true, // available
@@ -1780,13 +1819,33 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 		}
 	})
 
-	t.Run("stored expiry remains active through its epoch", func(t *testing.T) {
+	t.Run("retirement counts as activity", func(t *testing.T) {
+		retired, expired, lastActive := drepStatus(
+			false, lastActivity, 0, 5, lastActivity+3, currentEpoch+40, 2, true,
+		)
+		assert.True(t, retired)
+		assert.False(t, expired)
+		assert.Equal(t, lastActivity+3, lastActive)
+	})
+
+	t.Run("dormant-extended ledger expiry keeps a DRep unexpired", func(t *testing.T) {
+		_, expired, _ := drepStatus(
+			true, lastActivity, currentEpoch+5, 5, 0, currentEpoch, 1, true,
+		)
+		assert.False(t, expired)
+		_, expired, _ = drepStatus(
+			true, lastActivity, currentEpoch-1, 5, 0, currentEpoch, 20, true,
+		)
+		assert.True(t, expired, "the ledger expiry passed though drep_activity has not")
+	})
+
+	t.Run("imported expiry without activity is used", func(t *testing.T) {
 		for _, test := range []struct {
 			current uint64
 			expired bool
 		}{{current: currentEpoch}, {current: currentEpoch + 1, expired: true}} {
 			_, expired, _ := drepStatus(
-				true, lastActivity, currentEpoch, 5, test.current, 0, false,
+				true, 0, currentEpoch, 5, 0, test.current, 0, false,
 			)
 			assert.Equal(t, test.expired, expired)
 		}
@@ -1798,6 +1857,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 			lastActivity,
 			0,
 			5,
+			0,
 			currentEpoch,
 			20, // expiry 10+20=30, beyond currentEpoch 12
 			true,

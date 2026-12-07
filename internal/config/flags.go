@@ -15,9 +15,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +58,12 @@ var flagSpecs = []flagSpec{
 		"metadata",
 		"m",
 		"metadata store provider",
+	),
+	stringFlag(
+		"Plugins.Storage.Backup.Provider",
+		"backup-provider",
+		"",
+		"external snapshot backup provider and destination URI scheme",
 	),
 	stringFlag("Plugins.Mempool.Provider", "mempool", "", "mempool provider"),
 	stringFlag(
@@ -301,6 +310,12 @@ var flagSpecs = []flagSpec{
 		"mcp-provider",
 		"",
 		"MCP API provider",
+	),
+	stringFlag(
+		"Plugins.API.Ogmios.Provider",
+		"ogmios-provider",
+		"",
+		"Ogmios API provider",
 	),
 	stringSliceFlag(
 		"CORSAllowedOrigins",
@@ -1147,7 +1162,7 @@ var flagSpecs = []flagSpec{
 	boolFlag(
 		"PlannerStatsRefreshEnabled",
 		"planner-stats-refresh-enabled",
-		"keep SQLite planner statistics current with a bounded ANALYZE at startup, after each epoch rollover and once a minute",
+		"keep SQLite planner statistics current with a bounded ANALYZE at startup and after epoch rollovers",
 	),
 
 	boolFlag(
@@ -1372,6 +1387,12 @@ var flagSpecs = []flagSpec{
 		"file holding the Ed25519 Mithril genesis signing key",
 	),
 	stringFlag(
+		"Mithril.Server.Aggregator.StakeDistributionFile",
+		"mithril-aggregator-stake-distribution-file",
+		"",
+		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
+	),
+	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",
 		"mithril-aggregator-operator-token-file",
 		"",
@@ -1440,7 +1461,36 @@ func RegisterFlags(cmd *cobra.Command) {
 // ApplyFlags writes explicitly set flags back to cfg. Flags the user did
 // not pass are ignored so YAML and env-var values survive.
 func ApplyFlags(cmd *cobra.Command, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
 	flags := cmd.Root().PersistentFlags()
+	if err := applyChangedFlags(flags, cfg); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.namedChains)) {
+		chainCfg := cfg.namedChains[name]
+		if chainCfg == nil {
+			return fmt.Errorf("chains.%s has no configuration", name)
+		}
+		if err := applyChangedFlags(flags, chainCfg); err != nil {
+			return fmt.Errorf("chains.%s: %w", name, err)
+		}
+	}
+	configMu.Lock()
+	globalConfig = cloneConfig(cfg)
+	configMu.Unlock()
+	// Topology is not resolved here: Network and Topology are final at
+	// this point, but the merged configuration has not been validated
+	// yet, so cmd/dingo loads topology once after ApplyDefaults and
+	// Validate.
+	return nil
+}
+
+func applyChangedFlags(flags *pflag.FlagSet, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
 	previousNetwork := cfg.Network
 	for _, spec := range flagSpecs {
 		if !flags.Changed(spec.name) {
@@ -1463,13 +1513,6 @@ func ApplyFlags(cmd *cobra.Command, cfg *Config) error {
 		clearMidnightNetworkDefaults(cfg, previousNetwork)
 	}
 	applyMidnightNetworkDefaults(cfg)
-	configMu.Lock()
-	globalConfig = cloneConfig(cfg)
-	configMu.Unlock()
-	// Topology is not resolved here: Network and Topology are final at
-	// this point, but the merged configuration has not been validated
-	// yet, so cmd/dingo loads topology once after ApplyDefaults and
-	// Validate.
 	return nil
 }
 

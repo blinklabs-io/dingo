@@ -41,6 +41,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel/attribute"
@@ -154,6 +155,13 @@ type Service interface {
 	// transactions, the figure capacity and admission limits are measured
 	// against. It reads a maintained counter and does not walk the pool.
 	SizeBytes() int64
+	// PendingOutput returns an output produced by a pool transaction, or by
+	// a confirmed one whose block the ledger has not applied yet, whether or
+	// not another pool transaction spends it.
+	PendingOutput(
+		txId lcommon.Blake2b256,
+		index uint32,
+	) (lcommon.TransactionOutput, bool)
 }
 
 // TxValidator defines the interface for transaction validation needed by mempool.
@@ -195,6 +203,31 @@ type CertifiedClosureProvider interface {
 		ctx context.Context,
 		block gledger.Block,
 	) ([]lcommon.Transaction, error)
+}
+
+// AppliedTipProvider optionally reports the tip of the chain the ledger has
+// applied. The chain store announces a block before the ledger applies it;
+// with this interface the mempool keeps the outputs of the pool transactions
+// a block confirmed resolvable until the ledger's tip reaches that block, so
+// their descendants are not judged against a ledger that does not yet hold
+// them. A validation session opened after Tip returns must reflect at least
+// that tip. LedgerState implements this interface; a validator without it
+// releases confirmed transactions' outputs as soon as they leave the pool.
+type AppliedTipProvider interface {
+	Tip() ochainsync.Tip
+}
+
+// TxValidationSettledProvider optionally reports when a validation session
+// that found the ledger state moving can become current again. A chain update
+// is announced before the ledger applies its block, so the revalidation it
+// starts often overlaps that application and cannot commit; the pool retries
+// it when the returned channel closes instead of after the failure cooldown.
+// The channel must close on the next ledger state publication or finished
+// validation transition, and a caller obtains it before the attempt whose
+// staleness it waits out. LedgerState implements this interface; without it
+// such a revalidation is retried after the cooldown or the next chain update.
+type TxValidationSettledProvider interface {
+	TxValidationSettledChan() <-chan struct{}
 }
 
 // TxValidationSessionProvider optionally pins a batch of validations to one
@@ -266,8 +299,13 @@ type MempoolConfig struct {
 }
 
 type Mempool struct {
-	confirmedMu      sync.Mutex
-	pendingConfirmed map[string]struct{}
+	confirmedMu sync.Mutex
+	// pendingConfirmed maps each transaction an added block confirmed to the
+	// slot of that block.
+	pendingConfirmed map[string]uint64
+	// pendingUnsettled holds the transactions of rolled-back blocks whose
+	// settled outputs must leave the overlay; see settledTx.
+	pendingUnsettled map[string]struct{}
 	// Rolled-back bodies are held only until a successful chain rebuild.
 	pendingRolledBack      map[string]MempoolTransaction
 	pendingRolledBackOrder []string
@@ -355,7 +393,11 @@ type mempoolMutation struct {
 	added   *appliedTx
 	addedTx *MempoolTransaction
 	removed map[string]struct{}
-	stopped bool
+	// settled and unsettled replay a change to the overlay's settled
+	// transactions: unsettled leave it, then settled join it.
+	settled   []settledTx
+	unsettled map[string]struct{}
+	stopped   bool
 }
 
 type revalidationCandidate struct {
@@ -364,15 +406,30 @@ type revalidationCandidate struct {
 	txByHash     map[string]*MempoolTransaction
 	sizeBytes    int64
 	cborBytes    int64
-	invalid      map[string]*MempoolTransaction
+	// Each entry holds why the transaction was rejected; the drop is logged only
+	// once the commit that removes it succeeds.
+	invalid map[string]error
 }
 
 func newRevalidationCandidate() *revalidationCandidate {
 	return &revalidationCandidate{
 		overlay:  newUtxoOverlay(),
 		txByHash: make(map[string]*MempoolTransaction),
-		invalid:  make(map[string]*MempoolTransaction),
+		invalid:  make(map[string]error),
 	}
+}
+
+// newSettledRevalidationCandidate returns a candidate whose overlay starts
+// with the live overlay's settled transactions, so revalidation resolves the
+// outputs of transactions a block confirmed before the ledger applied it.
+func newSettledRevalidationCandidate(
+	settled []settledTx,
+) *revalidationCandidate {
+	c := newRevalidationCandidate()
+	if len(settled) > 0 {
+		c.overlay.updateSettled(nil, settled, nil)
+	}
+	return c
 }
 
 // reject records a transaction that failed revalidation. Its outputs leave
@@ -382,17 +439,27 @@ func newRevalidationCandidate() *revalidationCandidate {
 func (c *revalidationCandidate) reject(
 	at appliedTx,
 	tx *MempoolTransaction,
+	validationErr error,
 ) {
 	if tx != nil {
-		c.invalid[at.hash] = tx
+		c.invalid[at.hash] = validationErr
 	}
 }
 
-func (c *revalidationCandidate) remove(hashes map[string]struct{}) {
+// removeAndSettle replays a recorded removal together with its change to the
+// settled transactions.
+func (c *revalidationCandidate) removeAndSettle(
+	hashes map[string]struct{},
+	settled []settledTx,
+	unsettled map[string]struct{},
+) {
+	if len(hashes) == 0 && len(settled) == 0 && len(unsettled) == 0 {
+		return
+	}
+	c.overlay.updateSettled(hashes, settled, unsettled)
 	if len(hashes) == 0 {
 		return
 	}
-	c.overlay.removeByHashes(hashes)
 	remaining := make([]*MempoolTransaction, 0, len(c.transactions))
 	for _, tx := range c.transactions {
 		if _, remove := hashes[tx.Hash]; remove {
@@ -461,12 +528,40 @@ func (m *Mempool) recordMutationLocked(mutation mempoolMutation) {
 	}
 }
 
+// settledTx is a pool transaction a block confirmed, kept in the overlay
+// after it leaves the pool until the ledger has applied that block.
+//
+// The chain store announces a block before the ledger applies it. Until it
+// does, the outputs of the transactions the block confirmed are neither in
+// the pool nor in the ledger, and descendants spending them would be judged
+// invalid. A settled transaction keeps those outputs resolvable and its
+// inputs spent. Only UTxO effects are kept: the transaction's CBOR and its
+// reward-account effects are not.
+type settledTx struct {
+	at appliedTx
+	// slot is the slot of the confirming block. The ledger has applied the
+	// block once its tip reaches slot.
+	slot  uint64
+	since time.Time
+	// bytes is what the transaction was charged in the pool.
+	bytes int64
+}
+
+// settledRetention bounds how long a settled transaction is kept when the
+// ledger does not reach its block, as on a rollback the mempool missed.
+const settledRetention = 2 * time.Minute
+
 // utxoOverlay tracks cumulative UTxO state changes from all pending mempool TXs.
 type utxoOverlay struct {
 	consumed map[utxoref.Key]struct{}     // all inputs consumed by pending TXs
 	created  map[utxoref.Key]lcommon.Utxo // all outputs created by pending TXs
 	accounts *utxoref.StateOverlay        // reward-account effects of pending TXs
 	applied  []appliedTx                  // ordered list for rebuild
+	// settled holds confirmed transactions, oldest first, whose block the
+	// ledger has not yet applied. Their UTxO effects precede applied's in
+	// consumed and created.
+	settled      []settledTx
+	settledBytes int64
 }
 
 func newUtxoOverlay() *utxoOverlay {
@@ -517,19 +612,180 @@ func (o *utxoOverlay) reset() {
 	o.created = make(map[utxoref.Key]lcommon.Utxo)
 	o.accounts = utxoref.NewStateOverlay()
 	o.applied = nil
+	o.settled = nil
+	o.settledBytes = 0
 }
 
 // rebuildAggregates rebuilds consumed/created maps from the applied list.
 func (o *utxoOverlay) rebuildAggregates() {
-	o.consumed, o.created, o.accounts = aggregateApplied(o.applied, o.accounts)
+	o.consumed, o.created, o.accounts = aggregateApplied(
+		o.settled, o.applied, o.accounts,
+	)
 }
 
-// aggregateApplied folds ordered applied transactions into the overlay maps.
-// applied must be a subsequence of the transactions previous was built from.
-// When none of the dropped transactions changed ledger state, previous is
-// still the right state overlay and is reused with everything it has folded.
-// A rebuilt overlay keeps previous's base generation.
+// updateSettled removes the hashes from applied, then removes the unsettled
+// hashes from settled and appends settled, replacing any entry of the same
+// hash. The caller computes settled from the live overlay so that replaying
+// the same change on a revalidation candidate leaves it with the same
+// settled transactions.
+func (o *utxoOverlay) updateSettled(
+	remove map[string]struct{},
+	settled []settledTx,
+	unsettled map[string]struct{},
+) {
+	if len(remove) > 0 {
+		remaining := make([]appliedTx, 0, len(o.applied))
+		for _, at := range o.applied {
+			if _, ok := remove[at.hash]; !ok {
+				remaining = append(remaining, at)
+			}
+		}
+		o.applied = remaining
+	}
+	if len(settled) > 0 || len(unsettled) > 0 {
+		replaced := make(map[string]struct{}, len(settled))
+		for _, st := range settled {
+			replaced[st.at.hash] = struct{}{}
+		}
+		kept := make([]settledTx, 0, len(o.settled)+len(settled))
+		o.settledBytes = 0
+		for _, st := range o.settled {
+			if _, ok := unsettled[st.at.hash]; ok {
+				continue
+			}
+			if _, ok := replaced[st.at.hash]; ok {
+				continue
+			}
+			kept = append(kept, st)
+			o.settledBytes += st.bytes
+		}
+		for _, st := range settled {
+			kept = append(kept, st)
+			o.settledBytes += st.bytes
+		}
+		o.settled = kept
+	}
+	o.rebuildAggregates()
+}
+
+// releasesSettledUnderPool reports whether release names a transaction the
+// overlay holds, settled or applied, while a transaction in applied, other
+// than those in skip, remains. A released applied transaction is one confirmed
+// ahead of the applied tip that the settled budget could not keep, so its
+// outputs leave the overlay with it. A remaining transaction may resolve a
+// released output as a spent input, a reference input or collateral, and
+// appliedTx records only the spent inputs, so any such release is treated as
+// orphaning it.
+func (o *utxoOverlay) releasesSettledUnderPool(
+	release map[string]struct{},
+	skip map[string]struct{},
+) bool {
+	if len(release) == 0 {
+		return false
+	}
+	pooled := false
+	for _, at := range o.applied {
+		if _, ok := skip[at.hash]; !ok {
+			pooled = true
+			break
+		}
+	}
+	if !pooled {
+		return false
+	}
+	for _, st := range o.settled {
+		if _, ok := release[st.at.hash]; ok {
+			return true
+		}
+	}
+	for _, at := range o.applied {
+		if _, ok := release[at.hash]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// settledChange computes the change to settled that confirming the pool
+// transactions in slots makes, and that releasing the settled transactions
+// that are no longer needed makes: those in unsettle, those whose block the
+// ledger has applied (slot at or below tipSlot), those older than
+// settledRetention, and the oldest beyond budget bytes. A pool transaction is
+// settled only when its block is ahead of tipSlot. The returned unsettled
+// includes unsettle, and the pool transactions confirmed ahead of tipSlot
+// that the budget leaves unsettled: their outputs leave the overlay before
+// the ledger holds them.
+func (o *utxoOverlay) settledChange(
+	slots map[string]uint64,
+	sizes map[string]int64,
+	unsettle map[string]struct{},
+	tipSlot uint64,
+	now time.Time,
+	budget int64,
+) ([]settledTx, map[string]struct{}) {
+	unsettled := make(map[string]struct{}, len(unsettle))
+	maps.Copy(unsettled, unsettle)
+	var settled []settledTx
+	for _, at := range o.applied {
+		slot, ok := slots[at.hash]
+		if !ok || slot <= tipSlot {
+			continue
+		}
+		st := settledTx{
+			at:    cloneAppliedTx(at),
+			slot:  slot,
+			since: now,
+			bytes: sizes[at.hash],
+		}
+		// The ledger, not the overlay, holds a confirmed transaction's
+		// reward-account effects once it applies the block.
+		st.at.stateCbor = nil
+		settled = append(settled, st)
+		// A transaction the pool settles anew replaces its old entry.
+		delete(unsettled, at.hash)
+	}
+	var total int64
+	var keep []settledTx
+	for _, st := range o.settled {
+		_, released := unsettled[st.at.hash]
+		if released || st.slot <= tipSlot ||
+			now.Sub(st.since) > settledRetention {
+			unsettled[st.at.hash] = struct{}{}
+			continue
+		}
+		keep = append(keep, st)
+		total += st.bytes
+	}
+	for _, st := range settled {
+		total += st.bytes
+	}
+	// Over budget, release the oldest first.
+	for _, st := range keep {
+		if total <= budget {
+			break
+		}
+		unsettled[st.at.hash] = struct{}{}
+		total -= st.bytes
+	}
+	for len(settled) > 0 && total > budget {
+		unsettled[settled[0].at.hash] = struct{}{}
+		total -= settled[0].bytes
+		settled = settled[1:]
+	}
+	for _, st := range settled {
+		delete(unsettled, st.at.hash)
+	}
+	return settled, unsettled
+}
+
+// aggregateApplied folds the settled transactions' UTxO effects, then ordered
+// applied transactions, into the overlay maps. applied must be a subsequence
+// of the transactions previous was built from. When none of the dropped
+// transactions changed ledger state, previous is still the right state overlay
+// and is reused with everything it has folded. A rebuilt overlay keeps
+// previous's base generation.
 func aggregateApplied(
+	settled []settledTx,
 	applied []appliedTx,
 	previous *utxoref.StateOverlay,
 ) (
@@ -539,6 +795,12 @@ func aggregateApplied(
 ) {
 	consumed := make(map[utxoref.Key]struct{})
 	created := make(map[utxoref.Key]lcommon.Utxo)
+	for _, st := range settled {
+		for _, key := range st.at.consumed {
+			consumed[key] = struct{}{}
+		}
+		maps.Copy(created, st.at.created)
+	}
 	accounts := previous.Empty()
 	stateful := 0
 	for _, at := range applied {
@@ -673,7 +935,7 @@ func (o *utxoOverlay) simulateRemoveBatch(
 			remaining = newRemaining
 		}
 	}
-	return aggregateApplied(remaining, o.accounts)
+	return aggregateApplied(o.settled, remaining, o.accounts)
 }
 
 // ErrNilValidator is returned by runtime mempool operations that require
@@ -740,10 +1002,6 @@ func (e *MempoolFullError) Error() string {
 		e.TxSize,
 		e.Capacity,
 	)
-}
-
-func NewMempool(config MempoolConfig) (*Mempool, error) {
-	return newMempool(config, ImplementationFIFO)
 }
 
 func newMempool(
@@ -1274,6 +1532,7 @@ func (m *Mempool) processChainEvents(
 		m.done,
 		chainUpdateChan,
 		30*time.Second,
+		m.txValidationSettledChan,
 		func(evt event.Event) {
 			m.noteChainUpdateContext(ctx, evt)
 			m.refreshCapacity()
@@ -1285,7 +1544,8 @@ func (m *Mempool) processChainEvents(
 			return m.rebuildAfterChainUpdate(ctx)
 		},
 		func(err error) {
-			if errors.Is(err, errValidationSnapshotChanged) {
+			if errors.Is(err, errValidationSnapshotChanged) ||
+				errors.Is(err, ErrPendingStateMoved) {
 				m.logger.Debug(
 					"mempool overlay rebuild deferred after ledger update",
 					"component", "mempool",
@@ -1302,6 +1562,17 @@ func (m *Mempool) processChainEvents(
 	)
 }
 
+// txValidationSettledChan returns the validator's TxValidationSettledChan,
+// or nil when it has none. The validator is read per attempt, like the
+// rebuild reads it, not once when the worker starts.
+func (m *Mempool) txValidationSettledChan() <-chan struct{} {
+	provider, ok := m.validator.(TxValidationSettledProvider)
+	if !ok {
+		return nil
+	}
+	return provider.TxValidationSettledChan()
+}
+
 // noteChainUpdateContext records transactions confirmed by added blocks and
 // retains transactions from rolled-back blocks for revalidation after the next
 // rebuild.
@@ -1316,13 +1587,14 @@ func (m *Mempool) noteChainUpdateContext(ctx context.Context, evt event.Event) {
 		defer m.confirmedMu.Unlock()
 		if m.pendingConfirmed == nil {
 			m.pendingConfirmed = make(
-				map[string]struct{}, len(transactions),
+				map[string]uint64, len(transactions),
 			)
 		}
 		for _, tx := range transactions {
 			hash := tx.Hash().String()
-			m.pendingConfirmed[hash] = struct{}{}
+			m.pendingConfirmed[hash] = data.Block.Slot
 			delete(m.pendingRolledBack, hash)
+			delete(m.pendingUnsettled, hash)
 		}
 	case chain.ChainRollbackEvent:
 		var transactions []MempoolTransaction
@@ -1342,9 +1614,17 @@ func (m *Mempool) noteChainUpdateContext(ctx context.Context, evt event.Event) {
 				map[string]MempoolTransaction, len(transactions),
 			)
 		}
+		if m.pendingUnsettled == nil && len(transactions) > 0 {
+			m.pendingUnsettled = make(
+				map[string]struct{}, len(transactions),
+			)
+		}
 		newOrder := make([]string, 0, len(transactions))
 		for _, tx := range transactions {
 			delete(m.pendingConfirmed, tx.Hash)
+			// A rolled-back block no longer confirms the transaction, so
+			// its settled outputs and spent inputs must not outlive it.
+			m.pendingUnsettled[tx.Hash] = struct{}{}
 			if _, ok := m.pendingRolledBack[tx.Hash]; !ok {
 				newOrder = append(newOrder, tx.Hash)
 			}
@@ -1427,20 +1707,18 @@ func standaloneTransactionCbor(txCbor []byte) []byte {
 }
 
 // evictConfirmed removes the transactions recorded as confirmed by added
-// blocks.
+// blocks and releases the settled transactions of rolled-back blocks.
 func (m *Mempool) evictConfirmed(ctx context.Context) {
 	m.confirmedMu.Lock()
 	pending := m.pendingConfirmed
 	m.pendingConfirmed = nil
+	unsettle := m.pendingUnsettled
+	m.pendingUnsettled = nil
 	m.confirmedMu.Unlock()
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(unsettle) == 0 {
 		return
 	}
-	hashes := make([]string, 0, len(pending))
-	for h := range pending {
-		hashes = append(hashes, h)
-	}
-	m.removeTxsByHash(ctx, hashes)
+	m.removeConfirmed(ctx, pending, unsettle)
 }
 
 // rebuildAfterChainUpdate evicts confirmed transactions, rebuilds the pool,
@@ -1509,6 +1787,7 @@ func runChainUpdateWorker(
 	done <-chan struct{},
 	chainUpdateChan <-chan event.Event,
 	revalidationInterval time.Duration,
+	settled func() <-chan struct{},
 	onUpdate func(event.Event),
 	rebuild func() error,
 	onError func(error),
@@ -1516,6 +1795,9 @@ func runChainUpdateWorker(
 	lastValidationTime := time.Now()
 	var retryTimer *time.Timer
 	var retryTimerChan <-chan time.Time
+	// settledChan is set while a rebuild that found the ledger mid-transition
+	// waits for the ledger to settle. A chain update still rebuilds at once.
+	var settledChan <-chan struct{}
 	defer func() {
 		if retryTimer != nil {
 			retryTimer.Stop()
@@ -1544,15 +1826,43 @@ func runChainUpdateWorker(
 		case <-retryTimerChan:
 			retryTimer = nil
 			retryTimerChan = nil
+		case <-settledChan:
+			// A queued chain update rebuilds once the queue drains, so
+			// a retry now would only repeat that work.
+			if len(chainUpdateChan) > 0 {
+				settledChan = nil
+				continue
+			}
 		case <-done:
 			return
 		case <-ctx.Done():
 			return
 		}
+		settledChan = nil
+		// Obtained before the attempt, so a ledger publication during it
+		// closes the channel the retry waits on and cannot be missed.
+		var settle <-chan struct{}
+		if settled != nil {
+			settle = settled()
+		}
 		if err := rebuild(); err != nil {
 			onError(err)
-			retryTimer = time.NewTimer(revalidationInterval)
-			retryTimerChan = retryTimer.C
+			// A rebuild superseded by the ledger's own application of the
+			// update is not a fault: it is retried when the ledger settles,
+			// so the update's verdicts (an expired validity interval, say)
+			// are not held back by the failure cooldown, during which every
+			// later chain update would also be skipped. Each retry waits for
+			// a further publication and gives way to queued chain updates,
+			// so retries run no more often than the ledger publishes and no
+			// more often than chain updates would rebuild.
+			if settle != nil &&
+				(errors.Is(err, errValidationSnapshotChanged) ||
+					errors.Is(err, ErrPendingStateMoved)) {
+				settledChan = settle
+			} else {
+				retryTimer = time.NewTimer(revalidationInterval)
+				retryTimerChan = retryTimer.C
+			}
 		}
 		lastValidationTime = time.Now()
 	}
@@ -1574,6 +1884,15 @@ var ErrPendingStateMoved = errors.New(
 
 var errValidationSnapshotChanged = errors.New(
 	"mempool: ledger snapshot changed during revalidation",
+)
+
+// errSettledOutputsReleased means a mutation replayed onto a revalidation
+// candidate released settled outputs while the candidate held pending
+// transactions, which may have been validated against them. The rebuild
+// starts again from the live pool, which no longer holds them.
+var errSettledOutputsReleased = fmt.Errorf(
+	"%w: settled outputs were released under pending transactions",
+	errValidationSnapshotChanged,
 )
 
 var errRevalidationJournalOverflow = errors.New(
@@ -1678,7 +1997,31 @@ func (m *Mempool) rebuildOverlayAttempt(
 		m.mutationMutex.Unlock()
 		return nil, ErrMempoolStopped
 	}
+	// Read the applied tip before the validation session opens, so the
+	// session holds every block whose settled transactions are released.
+	if len(m.overlay.settled) > 0 {
+		if _, unsettled := m.settledChangeLocked(
+			nil, nil,
+		); len(unsettled) > 0 {
+			m.RUnlock()
+			m.Lock()
+			if !m.stopped {
+				m.overlay.updateSettled(nil, nil, unsettled)
+				m.recordMutationLocked(
+					mempoolMutation{unsettled: unsettled},
+				)
+			}
+			m.Unlock()
+			m.RLock()
+			if m.stopped {
+				m.RUnlock()
+				m.mutationMutex.Unlock()
+				return nil, ErrMempoolStopped
+			}
+		}
+	}
 	base := slices.Clone(m.overlay.applied)
+	settled := slices.Clone(m.overlay.settled)
 	baseTxs := make(map[string]*MempoolTransaction, len(m.txByHash))
 	maps.Copy(baseTxs, m.txByHash)
 	startSeq := m.mutationSeq
@@ -1724,7 +2067,9 @@ func (m *Mempool) rebuildOverlayAttempt(
 				return err
 			}
 		}
-		candidate := newRevalidationCandidate()
+		candidate := newSettledRevalidationCandidate(
+			m.unappliedSettled(settled),
+		)
 		for _, at := range base {
 			m.revalidateAppliedTx(candidate, at, baseTxs[at.hash], validate)
 		}
@@ -1847,6 +2192,14 @@ func (m *Mempool) rebuildOverlayAttempt(
 					m.recordMutationLocked(mempoolMutation{removed: removed})
 				}
 				m.mutationMutex.Unlock()
+				for _, hash := range invalidHashes {
+					m.logger.Warn(
+						"transaction failed re-validation and was dropped from the mempool",
+						"component", "mempool",
+						"tx_hash", hash,
+						"error", candidate.invalid[hash],
+					)
+				}
 				return nil
 			}
 			m.mutationMutex.Unlock()
@@ -1866,9 +2219,14 @@ func (m *Mempool) rebuildOverlayAttempt(
 				if mutation.stopped {
 					return ErrMempoolStopped
 				}
-				if len(mutation.removed) > 0 {
-					candidate.remove(mutation.removed)
+				if candidate.overlay.releasesSettledUnderPool(
+					mutation.unsettled, mutation.removed,
+				) {
+					return errSettledOutputsReleased
 				}
+				candidate.removeAndSettle(
+					mutation.removed, mutation.settled, mutation.unsettled,
+				)
 				if mutation.added != nil {
 					m.revalidateAppliedTx(
 						candidate,
@@ -1957,7 +2315,7 @@ func (m *Mempool) revalidateAppliedTx(
 	if tx == nil {
 		// There is no transaction body to record in candidate.invalid, but its
 		// created outputs must still invalidate every dependent transaction.
-		candidate.reject(at, nil)
+		candidate.reject(at, nil, nil)
 		m.logger.Warn(
 			"overlay applied transaction is missing from transaction index during re-validation",
 			"component",
@@ -1971,13 +2329,7 @@ func (m *Mempool) revalidateAppliedTx(
 	}
 	tmpTx, err := safedecode.Transaction(at.txType, tx.Cbor)
 	if err != nil {
-		candidate.reject(at, tx)
-		m.logger.Error(
-			"transaction failed decode during re-validation",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
 		return
 	}
 	if err := validate(
@@ -1986,13 +2338,7 @@ func (m *Mempool) revalidateAppliedTx(
 		candidate.overlay.created,
 		candidate.overlay.accounts,
 	); err != nil {
-		candidate.reject(at, tx)
-		m.logger.Warn(
-			"transaction failed re-validation and was dropped from the mempool",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, err)
 		return
 	}
 	candidate.add(at, tx, tmpTx)
@@ -2099,11 +2445,31 @@ func (m *Mempool) expireTransactions(ctx context.Context) {
 	}
 	ticker := time.NewTicker(m.cleanupInterval)
 	defer ticker.Stop()
+	// rebuildPending carries a rebuild owed for a settled release across
+	// ticks until one succeeds: the release is not repeated.
+	rebuildPending := false
 	for {
 		select {
 		case <-ticker.C:
 			m.refreshCapacity()
 			m.removeExpiredTransactions(ctx)
+			// Bound settled transactions when no chain update arrives to
+			// release them, and judge the pool again when that takes
+			// outputs pending transactions may depend on.
+			if m.releaseSettled() {
+				rebuildPending = true
+			}
+			if rebuildPending {
+				err := m.rebuildOverlay(ctx)
+				rebuildPending = err != nil
+				if err != nil && ctx.Err() == nil {
+					m.logger.Debug(
+						"mempool overlay rebuild after settled release failed",
+						"component", "mempool",
+						"error", err,
+					)
+				}
+			}
 		case <-m.done:
 			return
 		}
@@ -2528,6 +2894,9 @@ func (m *Mempool) addTransactionAttempt(
 			m.Unlock()
 			return retErr
 		}
+		// Settled outputs are read before the ledger, so those of a block
+		// this session's ledger holds would shadow a later spend of them.
+		m.releaseAppliedSettledLocked()
 		seen = m.overlay
 		validConsumed := m.overlay.consumed
 		validCreated := m.overlay.created
@@ -2688,6 +3057,25 @@ func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 		return MempoolTransaction{}, false
 	}
 	return *cloneMempoolTransaction(ret), true
+}
+
+// PendingOutput returns the output txId#index produced by a pool
+// transaction, or by a confirmed one whose block the ledger has not applied
+// yet. The output is returned even when another pool transaction spends it.
+func (m *Mempool) PendingOutput(
+	txId lcommon.Blake2b256,
+	index uint32,
+) (lcommon.TransactionOutput, bool) {
+	m.RLock()
+	defer m.RUnlock()
+	if m.overlay == nil {
+		return nil, false
+	}
+	utxo, ok := m.overlay.created[utxoref.Key{TxId: txId, Index: index}]
+	if !ok || utxo.Output == nil {
+		return nil, false
+	}
+	return utxo.Output, true
 }
 
 func (m *Mempool) Transactions() []MempoolTransaction {
@@ -3117,28 +3505,169 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 }
 
 // RemoveTxsByHash removes a batch of transactions by hash without cascading to
-// descendants. Use after a block is confirmed: the block's outputs are now in
-// the ledger, so chained pending transactions remain valid and must not be
-// evicted.
+// descendants. Use after a block is confirmed: the block's outputs are on the
+// selected chain, so chained pending transactions remain valid and must not be
+// evicted. The block is taken to be at the current slot; until the ledger
+// applies it, the removed transactions stay settled (see settledTx).
 func (m *Mempool) RemoveTxsByHash(hashes []string) {
 	m.removeTxsByHash(context.Background(), hashes)
 }
 
 func (m *Mempool) removeTxsByHash(ctx context.Context, hashes []string) {
-	var observations []mutationObservation
-	defer func() { emitMutationObservations(ctx, observations) }()
 	if len(hashes) == 0 {
 		return
 	}
-	hashSet := make(map[string]struct{}, len(hashes))
+	var slot uint64
+	if m.config.CurrentSlotFunc != nil {
+		slot = m.config.CurrentSlotFunc()
+	}
+	slots := make(map[string]uint64, len(hashes))
 	for _, h := range hashes {
+		slots[h] = slot
+	}
+	m.removeConfirmed(ctx, slots, nil)
+}
+
+// appliedTipSlot returns the slot of the ledger's applied tip, and false when
+// the validator does not report it.
+func (m *Mempool) appliedTipSlot() (uint64, bool) {
+	provider, ok := m.validator.(AppliedTipProvider)
+	if !ok {
+		return 0, false
+	}
+	return provider.Tip().Point.Slot, true
+}
+
+// settledChangeLocked computes the change to the overlay's settled
+// transactions for confirming the pool transactions in slots and releasing
+// those in unsettle (see utxoOverlay.settledChange). Without an applied tip it
+// settles nothing and releases everything. The caller must hold
+// mutationMutex and the pool lock.
+func (m *Mempool) settledChangeLocked(
+	slots map[string]uint64,
+	unsettle map[string]struct{},
+) ([]settledTx, map[string]struct{}) {
+	tipSlot, ok := m.appliedTipSlot()
+	if !ok {
+		if len(m.overlay.settled) == 0 {
+			return nil, nil
+		}
+		unsettled := make(map[string]struct{}, len(m.overlay.settled))
+		for _, st := range m.overlay.settled {
+			unsettled[st.at.hash] = struct{}{}
+		}
+		return nil, unsettled
+	}
+	sizes := make(map[string]int64, len(slots))
+	for hash := range slots {
+		if tx, ok := m.txByHash[hash]; ok {
+			sizes[hash] = tx.retainedBytes()
+		}
+	}
+	return m.overlay.settledChange(
+		slots, sizes, unsettle, tipSlot, time.Now(), m.capacity.Load(),
+	)
+}
+
+// releaseSettled releases the settled transactions that are no longer needed.
+// It reports whether it released outputs of a block the ledger has not
+// applied while the pool holds transactions, which only a revalidation can
+// judge.
+func (m *Mempool) releaseSettled() bool {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+	m.Lock()
+	defer m.Unlock()
+	if m.stopped || len(m.overlay.settled) == 0 {
+		return false
+	}
+	_, unsettled := m.settledChangeLocked(nil, nil)
+	if len(unsettled) == 0 {
+		return false
+	}
+	tipSlot, haveTip := m.appliedTipSlot()
+	unapplied := make(map[string]struct{}, len(unsettled))
+	for _, st := range m.overlay.settled {
+		if _, ok := unsettled[st.at.hash]; ok &&
+			(!haveTip || st.slot > tipSlot) {
+			unapplied[st.at.hash] = struct{}{}
+		}
+	}
+	orphans := m.overlay.releasesSettledUnderPool(unapplied, nil)
+	m.overlay.updateSettled(nil, nil, unsettled)
+	m.recordMutationLocked(mempoolMutation{unsettled: unsettled})
+	return orphans
+}
+
+// releaseAppliedSettledLocked releases the settled transactions whose block
+// the ledger has applied. Called inside a validation session, the tip it reads
+// is at or past the session's, so the overlay keeps no settled outputs that
+// the session's ledger holds, and may since have spent: LedgerView.UtxoById
+// reads overlay outputs before the ledger. A tip past the session's means the
+// session is no longer current, and its verdict is discarded. The caller must
+// hold mutationMutex and the pool write lock.
+func (m *Mempool) releaseAppliedSettledLocked() {
+	if len(m.overlay.settled) == 0 {
+		return
+	}
+	tipSlot, haveTip := m.appliedTipSlot()
+	unsettled := make(map[string]struct{})
+	for _, st := range m.overlay.settled {
+		if !haveTip || st.slot <= tipSlot {
+			unsettled[st.at.hash] = struct{}{}
+		}
+	}
+	if len(unsettled) == 0 {
+		return
+	}
+	m.overlay.updateSettled(nil, nil, unsettled)
+	m.recordMutationLocked(mempoolMutation{unsettled: unsettled})
+}
+
+// unappliedSettled returns the settled transactions in settled, a copy the
+// caller owns, whose block the ledger has not applied. A revalidation reads
+// it inside its validation session, for the reason releaseAppliedSettledLocked
+// gives: settled is copied before the session opens, and the ledger may apply
+// the confirming block and a later spend of its outputs in between.
+func (m *Mempool) unappliedSettled(settled []settledTx) []settledTx {
+	if len(settled) == 0 {
+		return settled
+	}
+	tipSlot, ok := m.appliedTipSlot()
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(settled, func(st settledTx) bool {
+		return st.slot <= tipSlot
+	})
+}
+
+// removeConfirmed removes the confirmed transactions in slots without
+// cascading to descendants, settles them, and releases the settled
+// transactions in unsettle.
+func (m *Mempool) removeConfirmed(
+	ctx context.Context,
+	slots map[string]uint64,
+	unsettle map[string]struct{},
+) {
+	var observations []mutationObservation
+	defer func() { emitMutationObservations(ctx, observations) }()
+	hashSet := make(map[string]struct{}, len(slots))
+	for h := range slots {
 		hashSet[h] = struct{}{}
 	}
 	var events []event.Event
 	m.mutationMutex.Lock()
 	m.Lock()
 	m.consumersMutex.Lock()
-	m.overlay.removeByHashes(hashSet)
+	var (
+		settled   []settledTx
+		unsettled map[string]struct{}
+	)
+	if !m.stopped {
+		settled, unsettled = m.settledChangeLocked(slots, unsettle)
+	}
+	m.overlay.updateSettled(hashSet, settled, unsettled)
 	removedHashes := make(map[string]struct{}, len(hashSet))
 	if m.dag != nil {
 		m.dag.remove(hashSet)
@@ -3156,8 +3685,12 @@ func (m *Mempool) removeTxsByHash(ctx context.Context, hashes []string) {
 			}
 		}
 	}
-	if len(removedHashes) > 0 {
-		m.recordMutationLocked(mempoolMutation{removed: removedHashes})
+	if len(removedHashes) > 0 || len(settled) > 0 || len(unsettled) > 0 {
+		m.recordMutationLocked(mempoolMutation{
+			removed:   removedHashes,
+			settled:   settled,
+			unsettled: unsettled,
+		})
 		for hash := range removedHashes {
 			m.logger.Info(
 				"confirmed transaction",

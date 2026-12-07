@@ -224,16 +224,37 @@ func (f *Fetcher) runOnce(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	batch, err := f.store.GetOffchainMetadataFetchBatch(
-		ctx,
-		f.batchSize,
-		now,
-		nil,
-	)
-	if err != nil {
-		f.logger.Warn("off-chain metadata fetch batch failed", "error", err)
-		return
+	// Drain every row due at the start of the tick rather than one batch per
+	// interval: a single batch per tick cannot keep up with the pointers
+	// discovered while the chain syncs, so documents would stay pending for
+	// days. The loop ends because each processed row is either claimed past
+	// now or rescheduled to a retry time after now.
+	for ctx.Err() == nil {
+		batch, err := f.store.GetOffchainMetadataFetchBatch(
+			ctx,
+			f.batchSize,
+			now,
+			nil,
+		)
+		if err != nil {
+			f.logger.Warn(
+				"off-chain metadata fetch batch failed",
+				"error",
+				err,
+			)
+			return
+		}
+		if len(batch) == 0 {
+			return
+		}
+		f.fetchBatch(ctx, batch)
 	}
+}
+
+func (f *Fetcher) fetchBatch(
+	ctx context.Context,
+	batch []models.OffchainMetadata,
+) {
 	for i := range batch {
 		if ctx.Err() != nil {
 			return
@@ -326,23 +347,66 @@ func (f *Fetcher) fetchOne(
 		)
 		return nil
 	}
-	body, err := readLimited(resp.Body, f.maxBytesForSource(doc.SourceType))
+	maxBytes := f.maxBytesForSource(doc.SourceType)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			doc.FetchAttempts = originalAttempts
 			return errFetchCanceled
 		}
-		f.markFailure(doc, uint(resp.StatusCode), err)
-		return nil
-	}
-	sum := blake2b.Sum256(body)
-	doc.BodyHash = append(doc.BodyHash[:0], sum[:]...)
-	if !bytes.Equal(sum[:], doc.Hash) {
 		f.markFailure(
 			doc,
 			uint(resp.StatusCode),
-			errors.New(models.OffchainFetchErrHashMismatch),
+			fmt.Errorf("read response body: %w", err),
 		)
+		return nil
+	}
+	tooLarge := int64(len(body)) > maxBytes
+	hashMatches := false
+	if !tooLarge {
+		sum := blake2b.Sum256(body)
+		doc.BodyHash = append(doc.BodyHash[:0], sum[:]...)
+		hashMatches = bytes.Equal(sum[:], doc.Hash)
+	}
+	// The anchor hash alone authenticates a document, so one that matches is
+	// kept whatever its status code or Content-Type. db-sync rejects those
+	// first, in this order, so a document that does not match reports the
+	// failure db-sync would: an HTML landing page reports its content type
+	// rather than a hash mismatch.
+	if !hashMatches {
+		contentType := resp.Header.Get("Content-Type")
+		switch {
+		case resp.StatusCode != http.StatusOK:
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				fmt.Errorf("unexpected HTTP status %d", resp.StatusCode),
+			)
+		case !acceptableContentType(contentType, body):
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				errors.New(
+					models.OffchainFetchErrBadContentTypePrefix+contentType,
+				),
+			)
+		case tooLarge:
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				fmt.Errorf(
+					"%s %d bytes",
+					models.OffchainFetchErrBodyTooLargePrefix,
+					maxBytes,
+				),
+			)
+		default:
+			f.markFailure(
+				doc,
+				uint(resp.StatusCode),
+				errors.New(models.OffchainFetchErrHashMismatch),
+			)
+		}
 		return nil
 	}
 	if doc.SourceType == models.OffchainMetadataSourcePool {
@@ -429,6 +493,37 @@ var allowedContentTypes = map[string]struct{}{
 	"application/json":    {},
 	"application/ld+json": {},
 	"text/plain":          {},
+}
+
+// acceptedContentTypes are the Content-Type substrings db-sync accepts for
+// an off-chain document. It matches them case-sensitively anywhere in the
+// header, and so does acceptableContentType.
+var acceptedContentTypes = []string{
+	"application/json",
+	"application/ld+json",
+	"text/plain",
+	"binary/octet-stream",
+	"application/octet-stream",
+	"application/binary",
+}
+
+// acceptableContentType mirrors db-sync's content type check: a missing
+// header is assumed to be JSON, and text/html is accepted only when the body
+// looks like a JSON object, because some registered pool metadata is served
+// as text/html.
+func acceptableContentType(header string, body []byte) bool {
+	if header == "" {
+		return true
+	}
+	if strings.Contains(header, "text/html") {
+		return bytes.HasPrefix(bytes.TrimSpace(body), []byte("{"))
+	}
+	for _, accepted := range acceptedContentTypes {
+		if strings.Contains(header, accepted) {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeContentType(header string) string {

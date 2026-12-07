@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -39,6 +40,7 @@ import (
 func poolDistr2Query() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 			},
@@ -57,7 +59,8 @@ func newPoolDistr2Ledger(
 ) *LedgerState {
 	t.Helper()
 	ls := &LedgerState{
-		db: db,
+		db:         db,
+		currentEra: eras.ConwayEraDesc,
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
@@ -69,13 +72,30 @@ func newPoolDistr2Ledger(
 }
 
 // seedPoolDistr2Fixture registers a pool with a known VRF hash and gives it
-// stake in the snapshot leader election reads.
+// stake, from one delegator, in the snapshot leader election reads.
 func seedPoolDistr2Fixture(
 	t *testing.T,
 	db *database.Database,
 	poolKeyHash []byte,
 	vrfKeyHash []byte,
 	stake uint64,
+	snapshotEpoch uint64,
+) lcommon.PoolKeyHash {
+	t.Helper()
+	return seedPoolDistr2FixtureDelegators(
+		t, db, poolKeyHash, vrfKeyHash, stake, 1, snapshotEpoch,
+	)
+}
+
+// seedPoolDistr2FixtureDelegators is seedPoolDistr2Fixture with an explicit
+// delegator count on the snapshot row.
+func seedPoolDistr2FixtureDelegators(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash []byte,
+	vrfKeyHash []byte,
+	stake uint64,
+	delegators uint64,
 	snapshotEpoch uint64,
 ) lcommon.PoolKeyHash {
 	t.Helper()
@@ -92,11 +112,12 @@ func seedPoolDistr2Fixture(
 		Cost:        dbtypes.Uint64(1),
 	}))
 	require.NoError(t, fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
-		Epoch:        snapshotEpoch,
-		SnapshotType: snapshotTypeMark,
-		PoolKeyHash:  pkh.Bytes(),
-		TotalStake:   dbtypes.Uint64(stake),
-		CapturedSlot: 1,
+		Epoch:          snapshotEpoch,
+		SnapshotType:   snapshotTypeMark,
+		PoolKeyHash:    pkh.Bytes(),
+		TotalStake:     dbtypes.Uint64(stake),
+		DelegatorCount: delegators,
+		CapturedSlot:   1,
 	}))
 	return pkh
 }
@@ -199,6 +220,7 @@ func poolDistr2QueryFor(
 	}
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 				Pools: []cbor.SetType[lcommon.PoolId]{
@@ -368,7 +390,7 @@ func TestQueryShelleyPoolDistr2_OmitsPoolWithoutRegistrationRatherThanAborting(
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  orphanPkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(5_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	healthy := make([]byte, 28)
@@ -452,7 +474,7 @@ func TestQueryShelleyPoolDistr2_PrefersRegistrationVrfKey(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(1_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	ls := newPoolDistr2Ledger(t, db)
@@ -521,7 +543,7 @@ func TestQueryShelleyPoolDistr2_VrfKeyMatchesHeaderValidation(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(2_000_000),
-		CapturedSlot: 4_000_100,
+		CapturedSlot: 4_000_100, DelegatorCount: 1,
 	}))
 
 	// The premise: this block passes the validator. Whatever key that took is
@@ -537,10 +559,10 @@ func TestQueryShelleyPoolDistr2_VrfKeyMatchesHeaderValidation(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(2_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
-	result, err := ls.Query(t.Context(), poolDistr2Query(), QueryPoint{})
+	result, err := ls.Query(t.Context(), inLedgerEra(t, ls, poolDistr2Query()), QueryPoint{})
 	require.NoError(t, err)
 	distr := decodePoolDistr2Result(t, result)
 	entry, ok := distr.Pools[lcommon.PoolId(pkh)]
@@ -607,7 +629,7 @@ func TestQueryShelleyPoolDistr2_EpochComesFromTheTransactionNotTheSnapshot(
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(7_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	require.NoError(t, seedDB(t, db).SetEpoch(
@@ -747,6 +769,7 @@ func TestQueryShelleyPoolDistr2_TotalMatchesRowsWhenSummaryIsReady(
 func poolDistr2CborQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyPoolDistr2Query{
 					Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
@@ -832,6 +855,7 @@ func TestQueryShelleyPoolDistr2_DirectReplyBytes(t *testing.T) {
 	ls := seedPoolDistr2SinglePool(t)
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 			},
@@ -867,6 +891,7 @@ func TestQueryShelleyStakeDistribution2_ViaGetCBORBytes(t *testing.T) {
 	seedLiveTip(t, ls)
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyStakeDistribution2Query{},
 			},

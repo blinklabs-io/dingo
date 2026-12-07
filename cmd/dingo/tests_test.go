@@ -18,9 +18,10 @@ import (
 	"bytes"
 	"log/slog"
 	"maps"
+	"os"
+	"path/filepath"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/mithril"
 	"github.com/spf13/cobra"
@@ -177,6 +178,44 @@ func TestEffectiveRunMode(t *testing.T) {
 	}
 }
 
+func TestValidateChainsCommandAllowsOnlyServingNode(t *testing.T) {
+	// LoadConfig publishes process-global configuration.
+	previous := config.GetConfig()
+	t.Cleanup(func() { config.PublishConfig(previous) })
+
+	configFile := filepath.Join(t.TempDir(), "dingo.yaml")
+	require.NoError(t, os.WriteFile(
+		configFile,
+		[]byte("chains:\n  cardano-a: {}\n"),
+		0o600,
+	))
+	cfg, err := config.LoadConfig(configFile)
+	require.NoError(t, err)
+
+	root := newTestRootCmd()
+	for _, tt := range []struct {
+		name    string
+		path    []string
+		wantErr bool
+	}{
+		{name: "bare node"},
+		{name: "serve", path: []string{"serve"}},
+		{name: "load", path: []string{"load"}, wantErr: true},
+		{name: "sync", path: []string{"sync"}, wantErr: true},
+		{name: "mithril", path: []string{"mithril"}, wantErr: true},
+		{name: "database", path: []string{"database"}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateChainsCommand(findCmd(t, root, tt.path...), cfg)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "operates on one node")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestIsInformationalCommand(t *testing.T) {
 	t.Parallel()
 
@@ -209,42 +248,6 @@ func TestIsInformationalCommand(t *testing.T) {
 			)
 		})
 	}
-}
-
-// internal/config cannot import chainsync or mithril without pulling
-// node subsystems into the config package, so the accepted-value sets
-// it validates against (config.AcceptedChainsyncStrategies and
-// config.AcceptedMithrilBackends) are duplicated from those downstream
-// parsers. These parity tests live in cmd/dingo, which can import all
-// three. The canonical sets are not hand-maintained: they come from
-// the parser packages' exported accepted-value lists
-// (chainsync.AcceptedHeaderSyncStrategyNames, mithril.AcceptedBackends),
-// which the parsers themselves derive from, so a value added to a
-// parser fails these tests until config's duplicated list is updated.
-// The tests guard drift in both directions:
-//
-//   - forward: every value config accepts must be accepted by the real
-//     parser, so a config never passes Validate() only to fail at
-//     startup;
-//   - reverse: config's accepted set must match the parser's contract
-//     exactly, so a value added to the parser without updating config
-//     (which would spuriously reject a valid config) is caught too.
-
-// TestChainsyncStrategyWhitelistParity checks config.AcceptedChainsyncStrategies
-// against chainsync.ParseHeaderSyncStrategy.
-func TestChainsyncStrategyWhitelistParity(t *testing.T) {
-	t.Parallel()
-
-	assertWhitelistParity(
-		t,
-		"chainsync.strategy",
-		config.AcceptedChainsyncStrategies,
-		chainsync.AcceptedHeaderSyncStrategyNames(),
-		func(v string) error {
-			_, err := chainsync.ParseHeaderSyncStrategy(v)
-			return err
-		},
-	)
 }
 
 // TestMithrilBackendWhitelistParity checks config.AcceptedMithrilBackends

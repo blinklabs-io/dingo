@@ -65,7 +65,7 @@ func (b *Blockfrost) writeAssetQueryError(
 			w,
 			http.StatusNotFound,
 			"Not Found",
-			"The requested asset could not be found.",
+			"The requested component has not been found.",
 		)
 		return
 	}
@@ -121,7 +121,7 @@ func (b *Blockfrost) handleAssetsByPolicy(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid policy ID.",
+			"Invalid or malformed policy format.",
 		)
 		return
 	}
@@ -267,6 +267,57 @@ func (b *Blockfrost) handleAssetUTXOs(
 		)
 		return
 	}
+	writeAssetUTXOs(w, utxos, total, pagination)
+}
+
+// handleSwaps handles GET /api/v0/swaps/{asset}: the asset's current UTxOs,
+// or with order_by=price only those carrying a swap price, sorted by it.
+// Blockfrost checks the asset, then order_by, then pagination, then from/to.
+func (b *Blockfrost) handleSwaps(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
+	if !ok {
+		return
+	}
+	query := r.URL.Query()
+	byPrice := query.Has("order_by")
+	if byPrice && query.Get("order_by") != "price" {
+		writeBadRequest(
+			w,
+			"Invalid order_by parameter. Supported values: price",
+		)
+		return
+	}
+	pagination, ok := parsePaginationOrWriteError(w, r)
+	if !ok {
+		return
+	}
+	params, ok := parseTransactionRangeOrWriteError(w, r, pagination)
+	if !ok {
+		return
+	}
+	read := b.node.AssetUTXOs
+	if byPrice {
+		read = b.node.AssetSwapUTXOs
+	}
+	utxos, total, err := read(r.Context(), policyID, assetName, params)
+	if err != nil {
+		b.writeAssetQueryError(
+			w, err, "swap UTxOs", "asset", r.PathValue("asset"),
+		)
+		return
+	}
+	writeAssetUTXOs(w, utxos, total, pagination)
+}
+
+func writeAssetUTXOs(
+	w http.ResponseWriter,
+	utxos []AssetUTXOInfo,
+	total int,
+	pagination PaginationParams,
+) {
 	SetPaginationHeaders(w, total, pagination)
 	resp := make([]AssetUTXOResponse, 0, len(utxos))
 	for _, utxo := range utxos {

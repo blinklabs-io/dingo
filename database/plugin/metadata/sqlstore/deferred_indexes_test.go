@@ -15,11 +15,14 @@
 package sqlstore
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -174,7 +177,7 @@ func TestBuildDeferredIndexesContextCommitsEachSQLiteIndex(t *testing.T) {
 	require.Empty(t, missing)
 }
 
-// A bulk-load cycle drops the spender indexes and the rebuild recreates them.
+// A bulk-load cycle drops the deferred indexes and the rebuild recreates them.
 // The rebuild must restore the partial definition the schema migration
 // installed, not a full-table index over the mostly-NULL columns.
 func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
@@ -187,26 +190,15 @@ func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
 	var retained string
 	require.NoError(t, store.readDB.QueryRow(
 		"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-		"idx_utxo_staking_deleted_amount",
+		"idx_utxo_staking_amount",
 	).Scan(&retained))
 	require.Contains(t, retained, "WHERE staking_key IS NOT NULL")
 
 	require.NoError(t, store.BuildDeferredIndexes())
 
-	for _, column := range []string{
-		"spent_at_tx_id",
-	} {
-		var definition string
-		require.NoError(t, store.readDB.QueryRow(
-			"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-			"idx_utxo_"+column,
-		).Scan(&definition))
-		require.Contains(t, definition, "WHERE "+column+" IS NOT NULL",
-			"rebuilt idx_utxo_%s must stay partial: %s", column, definition)
-	}
 	for _, name := range []string{
 		"idx_utxo_staking_key",
-		"idx_utxo_staking_deleted_amount",
+		"idx_utxo_staking_amount",
 	} {
 		var definition string
 		require.NoError(t, store.readDB.QueryRow(
@@ -223,24 +215,24 @@ func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
 func TestDeferredIndexSQLPartialPredicateByDialect(t *testing.T) {
 	t.Parallel()
 	index := deferred.Index{
-		Name:    "idx_utxo_spent_at_tx_id",
+		Name:    "idx_utxo_datum_hash",
 		Table:   "utxo",
-		Columns: []string{"spent_at_tx_id"},
-		Where:   "spent_at_tx_id IS NOT NULL",
+		Columns: []string{"datum_hash"},
+		Where:   "datum_hash IS NOT NULL",
 	}
 	require.Equal(
 		t,
-		`CREATE INDEX IF NOT EXISTS "idx_utxo_spent_at_tx_id" ON "utxo" ("spent_at_tx_id") WHERE spent_at_tx_id IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS "idx_utxo_datum_hash" ON "utxo" ("datum_hash") WHERE datum_hash IS NOT NULL`,
 		deferredIndexCreateSQL(SQLiteDialect(), index),
 	)
 	require.Equal(
 		t,
-		`CREATE INDEX IF NOT EXISTS "idx_utxo_spent_at_tx_id" ON "utxo" ("spent_at_tx_id") WHERE spent_at_tx_id IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS "idx_utxo_datum_hash" ON "utxo" ("datum_hash") WHERE datum_hash IS NOT NULL`,
 		deferredIndexCreateSQL(PostgresDialect(), index),
 	)
 	require.Equal(
 		t,
-		"CREATE INDEX `idx_utxo_spent_at_tx_id` ON `utxo` (`spent_at_tx_id`)",
+		"CREATE INDEX `idx_utxo_datum_hash` ON `utxo` (`datum_hash`)",
 		deferredIndexCreateSQL(MySQLDialect(), index),
 	)
 }
@@ -265,5 +257,67 @@ func TestBulkLoadDefersAddressAndScriptIndexes(t *testing.T) {
 	require.NoError(t, err)
 	for _, name := range names {
 		require.NotContains(t, missing, name)
+	}
+}
+
+// The epoch engine sums an epoch's fees by slot range at every epoch boundary
+// of an IndexerDB replay, which runs with the manifest dropped. That read must
+// still seek an index rather than scan every applied transaction.
+func TestEpochFeeSumSeeksResidentIndexWithManifestDropped(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	require.NoError(t, store.DropDeferredIndexes())
+	require.NoError(t, store.refreshReadPool(t.Context()))
+
+	mark := len(recorder.snapshot())
+	// The recording store registers no dingo_coin_sum, so the call itself
+	// fails after the statement has been recorded.
+	_, _ = store.SumTransactionFeesInSlotRange(10, 20, nil)
+	var statement string
+	for _, s := range recorder.snapshot()[mark:] {
+		if strings.Contains(s, "FROM applied_transaction") {
+			statement = s
+		}
+	}
+	require.NotEmpty(t, statement, "the fee sum issued no applied_transaction read")
+	statement = strings.ReplaceAll(statement, "dingo_coin_sum(", "sum(")
+	args := make([]any, strings.Count(statement, "?"))
+	for i := range args {
+		args[i] = int64(15)
+	}
+	plan := queryPlan(t, store.writeDB, statement, args...)
+	require.Contains(t, plan, "idx_applied_transaction_slot", plan)
+	require.NotRegexp(t, `SCAN tx\b`, plan)
+}
+
+// The epoch engine counts an epoch's blocks per pool by slot range at every
+// reward-update boundary of an IndexerDB replay, which runs with the manifest
+// dropped. Neither count may scan every pool_opcert_sequence row.
+func TestEpochBlockCountSeeksResidentIndexWithManifestDropped(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	require.NoError(t, store.DropDeferredIndexes())
+	require.NoError(t, store.refreshReadPool(t.Context()))
+
+	mark := len(recorder.snapshot())
+	pool := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x01}, 28))
+	_, _, err := store.CountPoolBlocksInSlotRange(
+		[]lcommon.PoolKeyHash{pool}, 10, 20, nil,
+	)
+	require.NoError(t, err)
+	var statements []string
+	for _, s := range recorder.snapshot()[mark:] {
+		if strings.Contains(s, "FROM pool_opcert_sequence") {
+			statements = append(statements, s)
+		}
+	}
+	require.Len(t, statements, 2, "expected the total and per-pool counts")
+	for _, statement := range statements {
+		args := make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = int64(15)
+		}
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		require.NotRegexp(t, `SCAN pool_opcert_sequence\b`, plan, statement)
 	}
 }

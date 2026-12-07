@@ -15,12 +15,10 @@
 package ledger
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/stretchr/testify/require"
@@ -87,13 +85,13 @@ func TestPeerForkPathClassifiesContextChangedDuringLookup(t *testing.T) {
 	t.Parallel()
 	f := newForkPathFreshnessFixture(t, 1)
 	var finish func()
-	f.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
+	observeBlockHashIndex(t, f.ls, func([]byte) error {
 		if finish == nil {
 			finish = f.ls.beginTxValidationTransition()
 			t.Cleanup(finish)
 		}
-		return database.BlockByHash(context.Background(), f.ls.db, hash)
-	}
+		return nil
+	})
 	_, _, found, err := f.ls.peerHeaderForkPath(ouroboros.ConnectionId{}, f.headers[0])
 	require.NotNil(t, finish, "the actual local-anchor lookup must run")
 	require.False(t, found)
@@ -125,15 +123,16 @@ func TestHeaderVerificationEpochClassifiesPersistentSnapshotChurn(t *testing.T) 
 		return ls
 	}
 
+	const slot = 10
 	ls := newState()
 	lookups := 0
-	ls.headerVerificationEpochLookupHook = func() {
+	_, cache, err := ls.headerVerificationEpochWithCache(slot, func() (models.Epoch, error) {
+		epoch, err := ls.headerVerificationEpoch(t.Context(), slot, false)
+		require.NoError(t, err)
 		lookups++
 		ls.publishSnapshotsLocked()
-	}
-	_, cache, err := ls.headerVerificationEpochWithCache(
-		context.Background(), 10, false,
-	)
+		return epoch, nil
+	})
 	require.Equal(t, 3, lookups, "every retry must resolve the epoch")
 	require.Nil(t, cache)
 	require.ErrorIs(t, err, errHeaderVerificationDeferred)
@@ -145,7 +144,9 @@ func TestHeaderVerificationEpochClassifiesPersistentSnapshotChurn(t *testing.T) 
 	// lookup that produced it: only the third attempt sees a stable snapshot.
 	ls = newState()
 	lookups = 0
-	ls.headerVerificationEpochLookupHook = func() {
+	epoch, cache, err := ls.headerVerificationEpochWithCache(slot, func() (models.Epoch, error) {
+		epoch, err := ls.headerVerificationEpoch(t.Context(), slot, false)
+		require.NoError(t, err)
 		lookups++
 		if lookups < 3 {
 			nonce := make([]byte, 32)
@@ -159,10 +160,8 @@ func TestHeaderVerificationEpochClassifiesPersistentSnapshotChurn(t *testing.T) 
 			}}
 			ls.publishSnapshotsLocked()
 		}
-	}
-	epoch, cache, err := ls.headerVerificationEpochWithCache(
-		context.Background(), 10, false,
-	)
+		return epoch, nil
+	})
 	require.NoError(t, err)
 	require.Equal(t, 3, lookups)
 	require.Equal(t, uint64(0), epoch.EpochId)

@@ -514,6 +514,16 @@ func TestValidate(t *testing.T) {
 			wantErr: "is assigned to both",
 		},
 		{
+			name:    "Ogmios port range in core mode",
+			modify:  func(c *Config) { setPluginPort(&c.Plugins.API.Ogmios, 65536) },
+			wantErr: "invalid plugins.api.ogmios.config.port",
+		},
+		{
+			name:    "Ogmios inherits node bind address",
+			modify:  func(c *Config) { setPluginPort(&c.Plugins.API.Ogmios, c.RelayPort) },
+			wantErr: "is assigned to both",
+		},
+		{
 			name: "MCP empty host inherits node bind address",
 			modify: func(c *Config) {
 				c.BindAddr = "127.0.0.2"
@@ -525,6 +535,32 @@ func TestValidate(t *testing.T) {
 		{
 			name:   "MCP distinct host avoids collision",
 			modify: func(c *Config) { c.BindAddr = "127.0.0.2"; setPluginPort(&c.Plugins.API.Mcp, c.RelayPort) },
+		},
+		{
+			name: "UTxORPC default host collides with MCP default host",
+			modify: func(c *Config) {
+				c.BindAddr = "127.0.0.2"
+				setPluginPort(&c.Plugins.API.Mcp, 14000)
+				setPluginPort(&c.Plugins.API.Utxorpc, 14000)
+			},
+			wantErr: "is assigned to both",
+		},
+		{
+			name: "UTxORPC empty host inherits node bind address",
+			modify: func(c *Config) {
+				c.BindAddr = "127.0.0.2"
+				c.Plugins.API.Utxorpc.Config["host"] = ""
+				setPluginPort(&c.Plugins.API.Utxorpc, c.RelayPort)
+			},
+			wantErr: "is assigned to both",
+		},
+		{
+			name: "UTxORPC distinct host avoids MCP collision",
+			modify: func(c *Config) {
+				setPluginPort(&c.Plugins.API.Mcp, 14000)
+				setPluginPort(&c.Plugins.API.Utxorpc, 14000)
+				c.Plugins.API.Utxorpc.Config["host"] = "127.0.0.2"
+			},
 		},
 		{
 			name: "optional port disabled with zero",
@@ -1335,6 +1371,14 @@ func TestValidateMithrilServer(t *testing.T) {
 			wantErr: "mithril.server.aggregator.genesisSigningKeyFile",
 		},
 		{
+			name: "enabled mithril aggregator needs a stake distribution",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.StakeDistributionFile = ""
+			},
+			wantErr: "mithril.server.aggregator.stakeDistributionFile",
+		},
+		{
 			name: "enabled mithril aggregator permits anonymous requests",
 			modify: func(c *Config) {
 				c.Mithril.Server.Aggregator = validMithrilAggregator()
@@ -1728,6 +1772,7 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 	tests := []struct {
 		name    string
 		dest    string
+		backup  string
 		wantErr string
 	}{
 		{name: "empty is fine, no cloud mirroring configured", dest: ""},
@@ -1740,6 +1785,16 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 			name:    "well-formed gcs URI",
 			dest:    "gcs://bucket/prefix",
 			wantErr: unsupportedCloudSchemeTestError("gcs"),
+		},
+		{
+			name:   "external s3 provider is usable in every build",
+			dest:   "s3://bucket/prefix",
+			backup: "s3",
+		},
+		{
+			name:   "custom external provider scheme",
+			dest:   "backup://bucket/prefix",
+			backup: "backup",
 		},
 		{
 			name:    "typoed scheme",
@@ -1766,6 +1821,7 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := validTestConfig()
 			cfg.DatabaseLifecycle.SnapshotCloudDestination = tt.dest
+			cfg.Plugins.Storage.Backup.Provider = tt.backup
 			if tt.dest != "" {
 				cfg.DatabaseLifecycle.SnapshotTrustKeyFile =
 					"snapshot-trust.key"
@@ -2518,6 +2574,7 @@ func validMithrilAggregator() MithrilAggregatorConfig {
 		M:                     40,
 		PhiF:                  0.5,
 		GenesisSigningKeyFile: "genesis.skey",
+		StakeDistributionFile: "stake.json",
 		OperatorTokenFile:     "operator.token",
 	}
 }

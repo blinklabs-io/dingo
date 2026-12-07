@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
 	"sync"
@@ -88,9 +89,6 @@ type Store struct {
 	agg Aggregator
 	// indexer derives the output index rows; nil keeps no index.
 	indexer Indexer
-	// afterIndexBatch observes the output index build between its
-	// transactions; an error stops it there. Only tests set it.
-	afterIndexBatch func(done int) error
 	// snap is set on a store returned by Snapshot: every read goes through
 	// its transaction and every write is refused.
 	snap *snapshot
@@ -100,16 +98,12 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
-	// budgetEntries, budgetBytes and afterChunk replace Badger's limits and
-	// observe a chunked batch between transactions. Only tests set them.
-	budgetEntries, budgetBytes int64
-	afterChunk                 func(done int) error
-	// afterRollbackStep observes a rollback between its transactions; see
-	// Rollback. Only tests set it.
-	afterRollbackStep func(done int) error
-	// afterBootstrapFlush runs between a bootstrap's contents and its tip;
-	// an error stops the bootstrap there. Only tests set it.
-	afterBootstrapFlush func() error
+	// txIndexBackfillMu serializes transaction-index backfill merges and a
+	// lineage reset, whose DropPrefix must not race a historical merge.
+	txIndexBackfillMu sync.Mutex
+	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
+	// and before its deletion transaction. Only tests set it.
+	afterTxIndexBackfillOwnedScan func()
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
@@ -117,13 +111,15 @@ type Store struct {
 	rangeRowsVisited atomic.Uint64
 	// retention is the window the layout migration prunes to.
 	retention Retention
-	// migrationHook observes the layout migration between its steps; an error
-	// stops it there. Only tests set it.
-	migrationHook func(step string) error
 	// memTableSize replaces Badger's memtable size when positive.
 	memTableSize int64
 	// blockCacheSize replaces Badger's block cache size when positive.
 	blockCacheSize int64
+	// stakeCodec names the credential of a stake sum; see
+	// WithStakeKeyCodec.
+	stakeCodec StakeKeyCodec
+	// log receives the progress of long rebuilds; nil discards it.
+	log *slog.Logger
 }
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
@@ -184,6 +180,34 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if err := s.migrateLayout(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: migrate %s: %w", dir, err)
+	}
+	// A store that cannot maintain the DRep power rows must not leave rows
+	// that a later writer would let go stale. A partial bootstrap holds none.
+	if partial, err := s.BootstrapIncomplete(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if partial {
+		return s, nil
+	}
+	if !s.powerEnabled() {
+		if err := s.invalidateDRepPower(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+		if err := s.InvalidatePoolStake(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+	} else if err := s.EnsureDRepPower(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if err := s.EnsurePoolStake(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	}
+	if err := s.EnsureSpanIndex(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	return s, nil
 }
@@ -427,11 +451,6 @@ func (s *Store) bootstrap(
 	if err := wb.Flush(); err != nil {
 		return fmt.Errorf("badgerutxo: bootstrap flush: %w", err)
 	}
-	if s.afterBootstrapFlush != nil {
-		if err := s.afterBootstrapFlush(); err != nil {
-			return err
-		}
-	}
 	return s.updateRaw(func(txn *badger.Txn) error {
 		if err := writeCount(txn, n); err != nil {
 			return err
@@ -539,6 +558,9 @@ type LedgerBatch struct {
 	// RewardBlocks are changes to the reward block rows, in order, after
 	// Rows.
 	RewardBlocks []RewardBlockOp
+	// StakeCapture are changes to the stake capture record, applied in order
+	// once the rest of the batch has committed.
+	StakeCapture []StakeCaptureOp
 }
 
 // ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces are
@@ -574,8 +596,12 @@ func (s *Store) ApplyLedgerBatch(
 	changes := batch.Changes
 	var res ApplyResult
 	var pending bool
+	var startSeq uint64
 	if err := s.view(func(txn *badger.Txn) error {
 		var err error
+		if startSeq, err = readJournalSeq(txn); err != nil {
+			return err
+		}
 		_, pending, err = readPendingRollback(txn)
 		return err
 	}); err != nil {
@@ -631,6 +657,13 @@ func (s *Store) ApplyLedgerBatch(
 		return ApplyResult{}, fmt.Errorf(
 			"badgerutxo: apply %d changes at slot %d: %w",
 			len(changes), slot, err,
+		)
+	}
+	if err := s.applyStakeCapture(
+		batch.StakeCapture, startSeq, batch.DeleteNoncesAfter != nil,
+	); err != nil {
+		return ApplyResult{}, fmt.Errorf(
+			"badgerutxo: apply stake capture: %w", err,
 		)
 	}
 	return res, nil

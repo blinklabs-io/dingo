@@ -27,6 +27,7 @@ import (
 	byronconsensus "github.com/blinklabs-io/gouroboros/consensus/byron"
 	ledgerbyron "github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,15 +74,21 @@ func TestLeiosDevnetCredentialsMatchGenesisRegistration(t *testing.T) {
 			strings.TrimSpace(credential.SigningKey),
 		)
 		require.NoError(t, err)
+		publicKey := voteKey.PublicKey().RawBytes()
+		require.Equal(t, credential.Registration.PublicKey, publicKey[:])
+
+		compressedProof, err := leios.SignLeiosKeyProofOfPossession(voteKey)
+		require.NoError(t, err)
+		var proof bls12381.G1Affine
+		n, err := proof.SetBytes(compressedProof)
+		require.NoError(t, err)
+		require.Equal(t, len(compressedProof), n)
+		possessionProof := proof.RawBytes()
 		require.Equal(
 			t,
-			credential.Registration.PublicKey,
-			voteKey.PublicKeyBytes(),
+			credential.Registration.PossessionProof,
+			possessionProof[:],
 		)
-
-		proof, err := leios.SignLeiosKeyProofOfPossession(voteKey)
-		require.NoError(t, err)
-		require.Equal(t, credential.Registration.PossessionProof, proof)
 		publicKeys[string(credential.Registration.PublicKey)] = struct{}{}
 	}
 	require.Len(t, publicKeys, len(credentials))

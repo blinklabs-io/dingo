@@ -179,7 +179,6 @@ func rebuildBodyLevel(body lcommon.TransactionBody, valid bool) rebuildLevel {
 	level := rebuildLevel{hash: id.Bytes()}
 	level.inputs = append(level.inputs, body.Inputs()...)
 	level.inputs = append(level.inputs, body.Collateral()...)
-	level.inputs = append(level.inputs, body.ReferenceInputs()...)
 	outputs := body.Outputs()
 	if !valid {
 		if collateralReturn := body.CollateralReturn(); collateralReturn != nil {

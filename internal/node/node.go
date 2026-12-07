@@ -149,12 +149,14 @@ func logRepeatedShutdownSignals(
 // that it is still waiting for shutdown to finish past the request deadline.
 const requestedShutdownProgressInterval = 10 * time.Second
 
+var errChainRestartRequested = errors.New("process restart requested")
+
 // runRequestedShutdown performs a stop or restart accepted over the remote
 // lifecycle service. The request deadline marks the graceful shutdown as
 // overrun and reports it, but does not abandon it: shutdown's own deadline
 // already bounds everything except storage closes, which run to completion,
 // and exiting or re-executing before they finish would leave the store with an
-// unfinished close for the next process. A restart re-executes the process
+// unfinished close for the next process. The supplied restart action runs
 // once shutdown has returned.
 func runRequestedShutdown(
 	logger *slog.Logger,
@@ -651,6 +653,7 @@ func Run(
 	utxorpcPort := config.APIPluginPort(cfg.Plugins.API.Utxorpc)
 	meshPort := config.APIPluginPort(cfg.Plugins.API.Mesh)
 	mcpPort := config.APIPluginPort(cfg.Plugins.API.Mcp)
+	ogmiosPort := config.APIPluginPort(cfg.Plugins.API.Ogmios)
 	apiMode := storageMode.IsAPI()
 	logger.Info("storage mode",
 		"mode", string(storageMode),
@@ -659,6 +662,7 @@ func Run(
 		"utxorpc", utxorpcPort > 0,
 		"mesh", apiMode && meshPort > 0,
 		"mcp", mcpPort > 0,
+		"ogmios", ogmiosPort > 0,
 		"midnight_indexing", cfg.Midnight.Enabled && apiMode,
 		"midnight_grpc", apiMode &&
 			cfg.Midnight.ServerEnabled && cfg.Midnight.Port > 0,
@@ -799,7 +803,8 @@ func Run(
 			"timeout", req.Timeout,
 		)
 		return runRequestedShutdown(
-			logger, *req, err, shutdown, dingo.ReExec,
+			logger, *req, err, shutdown,
+			func() error { return errChainRestartRequested },
 			requestedShutdownProgressInterval,
 		)
 	}
@@ -908,6 +913,10 @@ func buildDingoConfig(
 			cfg.Plugins.Storage.Blob,
 		),
 		dingo.WithPluginSelection(
+			plugin.CapabilityStorageImmutable,
+			cfg.Plugins.Storage.Immutable,
+		),
+		dingo.WithPluginSelection(
 			plugin.CapabilityStorageMetadata,
 			cfg.Plugins.Storage.Metadata,
 		),
@@ -939,6 +948,10 @@ func buildDingoConfig(
 		dingo.WithPluginSelection(
 			plugin.CapabilityAPIMcp,
 			cfg.Plugins.API.Mcp,
+		),
+		dingo.WithPluginSelection(
+			plugin.CapabilityAPIOgmios,
+			cfg.Plugins.API.Ogmios,
 		),
 		dingo.WithNetwork(cfg.Network),
 		dingo.WithNetworkMagic(cfg.NetworkMagic),

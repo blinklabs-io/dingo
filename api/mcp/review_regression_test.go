@@ -54,7 +54,7 @@ func reviewSession(t *testing.T, server *mcp.Server) *mcp.ClientSession {
 
 func TestReviewRequestsAreLimited(t *testing.T) {
 	t.Parallel()
-	handler := SecurityMiddleware(
+	handler := newSecurityMiddleware(
 		0.001,
 		1,
 		nil,
@@ -62,6 +62,7 @@ func TestReviewRequestsAreLimited(t *testing.T) {
 			func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) },
 		),
 	)
+	t.Cleanup(handler.Close)
 	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/mcp", nil))
@@ -118,11 +119,10 @@ func TestReviewStatusAndQuotedSchema(t *testing.T) {
 		`CREATE TABLE block_identity(id INTEGER PRIMARY KEY, hash BLOB); INSERT INTO block_identity VALUES (1,x'bb'); CREATE TABLE applied_transaction(slot INTEGER, hash BLOB, block_id INTEGER); INSERT INTO applied_transaction VALUES (42,x'aa',1); CREATE TABLE "catalog's probe"("quoted col" TEXT);`,
 	)
 	require.NoError(t, err)
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterResources(server, db, nil, "preview")
 	cs := reviewSession(t, server)
 	result, err := cs.ReadResource(
 		t.Context(),
@@ -156,18 +156,24 @@ func TestReviewAssetSupplyAndLiveRows(t *testing.T) {
 	t.Parallel()
 	db := newSchemaDB(t)
 	policy := bytes.Repeat([]byte{1}, 28)
-	for i, deleted := range []any{0, 0, nil, 5} {
+	for i, spendSlot := range []int{0, 0, 7, 5} {
 		txID := testutil.InsertTransactionIdentity(
 			t, db, int64(i+1), bytes.Repeat([]byte{byte(i + 1)}, 32),
 		)
 		_, err := db.Exec(
-			"INSERT INTO utxo(id,tx_id,output_idx,payment_key,added_slot,deleted_slot) VALUES (?,?,0,?,100,?)",
+			"INSERT INTO utxo(id,tx_id,output_idx,payment_key,added_slot) VALUES (?,?,0,?,100)",
 			i+1,
 			txID,
 			policy,
-			deleted,
 		)
 		require.NoError(t, err)
+		if spendSlot != 0 {
+			_, err = db.Exec(
+				"INSERT INTO utxo_spend(utxo_id,slot) VALUES (?,?)",
+				i+1, spendSlot,
+			)
+			require.NoError(t, err)
+		}
 		testutil.InsertAssetHolding(
 			t, db, int64(i+1), policy, []byte("A"), "18446744073709551615",
 		)
@@ -498,7 +504,7 @@ func TestReviewPolicyOnlyPagination(t *testing.T) {
 	db := newSchemaDB(t)
 	_, err := db.Exec(
 		`INSERT INTO "transaction"(id,hash) VALUES(1,zeroblob(32));
- INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount,deleted_slot) VALUES(1,1,0,zeroblob(28),'1',0);`,
+ INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount) VALUES(1,1,0,zeroblob(28),'1');`,
 	)
 	require.NoError(t, err)
 	policy := make([]byte, 28)
@@ -700,27 +706,17 @@ func TestTableEnumerationKeepsLongerQueryTimeout(t *testing.T) {
  CREATE TABLE applied_transaction(tx_id INTEGER PRIMARY KEY, slot INTEGER, block_hash BLOB)`,
 	)
 	require.NoError(t, err)
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "review", Version: "1"},
-		nil,
-	)
-	registerResources(
-		context.Background(),
-		server,
-		db,
-		nil,
-		"preview",
-		5*time.Second,
-		10*time.Millisecond,
-		slog.Default(),
-	)
+	cfg := DefaultProviderConfig()
+	cfg.QueryTimeout = tableEnumerationTimeout + 10*time.Second
+	newTestMCPServer(t, cfg, ProviderDependencies{SQLDB: db})
 	remaining := testutil.RequireReceive(
 		t,
 		deadlines,
 		testutil.AsyncWait,
 		"table enumeration query did not start",
 	)
-	require.Greater(t, remaining, 4*time.Second)
+	require.Greater(t, remaining, tableEnumerationTimeout)
+	require.LessOrEqual(t, remaining, cfg.QueryTimeout)
 }
 
 type deadlineRecordingConnector struct {

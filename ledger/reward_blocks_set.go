@@ -29,7 +29,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
-	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -273,17 +272,15 @@ func (ls *LedgerState) rewardEpochFeesFor(
 	return 0, ledgerStateUnserved(nodesettings.FamilyRewardBlocksFees)
 }
 
-// rewardEpochOfSlot resolves the epoch containing slot from the published
-// epoch cache, or from the candidate's own cache while txn validates a fork
-// candidate that may open epochs the published one lacks. ok is false before the ledger has published a cache holding
-// any epoch, when there is no epoch to count in; a cache that holds epochs but
-// covers none of slot is an error.
+// rewardEpochOfSlot resolves the epoch containing slot using txn's validation
+// cache when registered and the published cache otherwise. An empty published
+// cache has no epoch to count in. A cache with epochs that do not cover slot
+// returns an error.
 func (ls *LedgerState) rewardEpochOfSlot(
 	txn ledgerdb.Txn,
 	slot uint64,
 ) (epoch models.Epoch, ok bool, err error) {
-	// A fork candidate may open epochs the published cache does not hold yet.
-	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+	if snapshot := ls.validationConsensus(txn); snapshot != nil {
 		epoch, err = epochForSlotInCache(snapshot.epochCache, slot)
 		return epoch, err == nil, err
 	}
@@ -318,11 +315,11 @@ func (ls *LedgerState) stageBlockMinted(
 	}
 	overlay := false
 	pparams := ls.ProtocolParamsForSlot(slot)
-	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+	if snapshot := ls.validationConsensus(txn); snapshot != nil {
 		pparams = snapshot.currentPParams
 	}
 	if pparams != nil {
-		d := decentralizationParamRat(pparams)
+		d := epochengine.DecentralizationParam(pparams)
 		overlay = d != nil &&
 			epochengine.RewardIsOverlaySlot(epoch.StartSlot, d, slot)
 	}
@@ -534,7 +531,7 @@ func rewardEpochBlocksFromStore(
 	var row RewardEpochBlocks
 	start := epoch.StartSlot
 	end := start + uint64(epoch.LengthInSlots) - 1
-	d, err := persistedDecentralization(ldb, epoch, txn)
+	d, err := epochengine.PersistedDecentralization(ldb, epoch, txn)
 	if err != nil {
 		return row, err
 	}
@@ -614,26 +611,4 @@ func rewardEpochBlocksFromStore(
 	}
 	row.FeesKnown, row.Fees = true, fees
 	return row, nil
-}
-
-// persistedDecentralization is the decentralization parameter the epoch's
-// persisted protocol parameters carry: the one block counting keeps for a
-// performance epoch. An epoch with no persisted parameters or an era that
-// has no such parameter has none.
-func persistedDecentralization(
-	ldb ledgerdb.LedgerDB,
-	epoch models.Epoch,
-	txn ledgerdb.Txn,
-) (*big.Rat, error) {
-	era := eras.GetEraById(epoch.EraId)
-	if era == nil || era.DecodePParamsFunc == nil {
-		return nil, nil
-	}
-	pparams, err := ldb.GetPParams(
-		epoch.EpochId, era.Id, era.DecodePParamsFunc, txn,
-	)
-	if err != nil || pparams == nil {
-		return nil, err
-	}
-	return decentralizationParamRat(pparams), nil
 }

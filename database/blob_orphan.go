@@ -39,12 +39,6 @@ var ErrBlobDeleteIncomplete = errors.New(
 // observes the same total, matching the block-hash index counters.
 var blobOrphans atomic.Uint64
 
-// BlobOrphanCount returns the cumulative number of blob objects left
-// unreachable by a failed delete.
-func BlobOrphanCount() uint64 {
-	return blobOrphans.Load()
-}
-
 // recordBlobOrphans adds n to the unreachable-object counter.
 func recordBlobOrphans(n int) {
 	if n <= 0 {

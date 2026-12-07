@@ -282,13 +282,10 @@ type utxoSetBatch struct {
 	// changes apply.
 	rollbackTo *ocommon.Point
 	changes    []UtxoEvent
-	// validationOnly keeps speculative fork validation from stopping the
-	// live set when its private overlay cannot be prepared.
+	// validationOnly keeps rollback-only staging errors on this batch.
 	validationOnly bool
-	// consensus is the consensus view of the fork candidate a validation-only
-	// batch stages. The live view does not hold an epoch the candidate opens
-	// or its parameters, so every rule that reads the epoch cache, epoch or
-	// parameters while txn validates reads this one.
+	// consensus holds the private epoch cache and parameters used while
+	// staging a fork candidate or a slot-pinned validation session.
 	consensus     *consensusSnapshot
 	validationErr error
 	// nonces are the block nonces txn wrote, and pruneNoncesBefore the
@@ -666,6 +663,7 @@ func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) *UtxoEvent {
 // applyUtxoSetLocked is applyUtxoSet under utxoSetApplyMu. It returns the
 // change a rollback made, for publishing once the lock is released.
 func (ls *LedgerState) applyUtxoSetLocked(batch *utxoSetBatch) *UtxoEvent {
+	ls.utxoSetApplies.Add(1)
 	w := ls.config.UtxoSet
 	if w == nil || ls.utxoSetFailed.Load() {
 		return nil
@@ -1208,20 +1206,21 @@ func (ls *LedgerState) stageUtxoSetRollbackForValidation(
 	return ls.utxoSetValidationError(txn)
 }
 
-// setForkValidationConsensus gives txn's validation-only batch the consensus
-// view of the fork candidate it validates.
-func (ls *LedgerState) setForkValidationConsensus(
+// setValidationConsensus registers the consensus view of a rollback-only
+// transaction so staging can read its epoch and record faults on its batch.
+func (ls *LedgerState) setValidationConsensus(
 	txn ledgerdb.Txn,
 	snapshot *consensusSnapshot,
 ) {
 	ls.utxoSetBatchForTxn(txn, func(b *utxoSetBatch) {
+		b.validationOnly = true
 		b.consensus = snapshot
 	})
 }
 
-// forkValidationConsensus returns the consensus view of the fork candidate
-// txn validates, nil when txn is not a fork validation.
-func (ls *LedgerState) forkValidationConsensus(
+// validationConsensus returns the consensus view registered for validation
+// in txn, or nil when staging should read the published ledger.
+func (ls *LedgerState) validationConsensus(
 	txn ledgerdb.Txn,
 ) *consensusSnapshot {
 	if txn == nil {
@@ -1235,10 +1234,10 @@ func (ls *LedgerState) forkValidationConsensus(
 	return nil
 }
 
-// stagingEpoch is the epoch txn stages against: the candidate's while txn
-// validates a fork candidate, the live one otherwise.
+// stagingEpoch reads txn's private validation epoch when one is registered
+// and the current live epoch otherwise.
 func (ls *LedgerState) stagingEpoch(txn ledgerdb.Txn) uint64 {
-	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+	if snapshot := ls.validationConsensus(txn); snapshot != nil {
 		return snapshot.currentEpoch.EpochId
 	}
 	ls.RLock()
@@ -1246,9 +1245,9 @@ func (ls *LedgerState) stagingEpoch(txn ledgerdb.Txn) uint64 {
 	return ls.currentEpoch.EpochId
 }
 
-// recordValidationFailure keeps err on txn's batch and reports true when txn
-// only validates a fork candidate. Its staging is discarded with txn, so a
-// failure rejects the candidate and must not stop the live set.
+// recordValidationFailure keeps err on a rollback-only batch. The caller
+// can reject the validation result while the live set continues to follow
+// the ledger.
 func (ls *LedgerState) recordValidationFailure(
 	txn ledgerdb.Txn,
 	err error,

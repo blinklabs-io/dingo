@@ -1,0 +1,354 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package eras
+
+import (
+	"bytes"
+	"errors"
+	"math/big"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/allegra"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func rejectionTestHash28(b byte) lcommon.Blake2b224 {
+	return lcommon.NewBlake2b224(bytes.Repeat([]byte{b}, 28))
+}
+
+func rejectionTestInput(b byte) shelley.ShelleyTransactionInput {
+	return shelley.ShelleyTransactionInput{
+		TxId:        lcommon.NewBlake2b256(bytes.Repeat([]byte{b}, 32)),
+		OutputIndex: 0,
+	}
+}
+
+// rejectionTestOutputCbor encodes a legacy-format output to an enterprise key
+// address, with multi-assets when assets is non-nil.
+func rejectionTestOutputCbor(
+	t *testing.T,
+	keyHash lcommon.Blake2b224,
+	coin uint64,
+	assets map[lcommon.Blake2b224]map[string]int64,
+) []byte {
+	t.Helper()
+	addr := append([]byte{0x60}, keyHash[:]...)
+	var value any = coin
+	if assets != nil {
+		multi := map[cbor.ByteString]map[cbor.ByteString]int64{}
+		for policy, names := range assets {
+			inner := map[cbor.ByteString]int64{}
+			for name, qty := range names {
+				inner[cbor.NewByteString([]byte(name))] = qty
+			}
+			multi[cbor.NewByteString(policy[:])] = inner
+		}
+		value = []any{coin, multi}
+	}
+	raw, err := cbor.Encode([]any{addr, value})
+	require.NoError(t, err)
+	return raw
+}
+
+func rejectionTestOutput(
+	t *testing.T,
+	keyHash lcommon.Blake2b224,
+	coin uint64,
+	assets map[lcommon.Blake2b224]map[string]int64,
+) *babbage.BabbageTransactionOutput {
+	t.Helper()
+	out, err := babbage.NewBabbageTransactionOutputFromCbor(
+		rejectionTestOutputCbor(t, keyHash, coin, assets),
+	)
+	require.NoError(t, err)
+	return out
+}
+
+// rejectionTestTx decodes a Conway transaction from a body map and an
+// optional list of vkey witness public keys.
+func rejectionTestTx(
+	t *testing.T,
+	body map[uint]any,
+	vkeys ...[]byte,
+) *conway.ConwayTransaction {
+	t.Helper()
+	witnesses := map[uint]any{}
+	if len(vkeys) > 0 {
+		vkeyWitnesses := make([]any, 0, len(vkeys))
+		for _, vkey := range vkeys {
+			vkeyWitnesses = append(
+				vkeyWitnesses,
+				[]any{vkey, bytes.Repeat([]byte{0x99}, 64)},
+			)
+		}
+		witnesses[0] = vkeyWitnesses
+	}
+	raw, err := cbor.Encode([]any{body, witnesses, true, nil})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	return tx
+}
+
+func rejectionTestInputSet(inputs ...shelley.ShelleyTransactionInput) any {
+	return cbor.NewSetType(inputs, true)
+}
+
+func TestConwayRuleFailureDetail_ValueNotConserved(t *testing.T) {
+	t.Parallel()
+	policy := rejectionTestHash28(0x33)
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000,
+		map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 5}}))
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{cbor.RawMessage(rejectionTestOutputCbor(t, owner, 12_000_000,
+			map[lcommon.Blake2b224]map[string]int64{
+				policy: {"tok": 3, "two": 3},
+			}))},
+		2: uint64(200_000),
+		// Mint three of "two" and burn two of "tok".
+		9: map[cbor.ByteString]map[cbor.ByteString]int64{
+			cbor.NewByteString(policy[:]): {
+				cbor.NewByteString([]byte("two")): 3,
+				cbor.NewByteString([]byte("tok")): -2,
+			},
+		},
+	})
+	cause := shelley.ValueNotConservedUtxoError{
+		Consumed: big.NewInt(10_000_000),
+		Produced: big.NewInt(12_200_000),
+	}
+
+	detail := conwayRuleFailureDetail(
+		cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+	)
+	var value *ValueNotConservedError
+	require.ErrorAs(t, detail, &value)
+	require.ErrorIs(t, detail, cause)
+	assert.Equal(t, big.NewInt(10_000_000), value.Consumed.Coin)
+	assert.Equal(t, big.NewInt(12_200_000), value.Produced.Coin)
+	// The ledger counts minted tokens as consumed and burned ones as
+	// produced.
+	require.NotNil(t, value.Consumed.Assets)
+	require.NotNil(t, value.Produced.Assets)
+	assert.Equal(t, big.NewInt(5),
+		value.Consumed.Assets.Asset(policy, []byte("tok")))
+	assert.Equal(t, big.NewInt(3),
+		value.Consumed.Assets.Asset(policy, []byte("two")))
+	assert.Equal(t, big.NewInt(5),
+		value.Produced.Assets.Asset(policy, []byte("tok")))
+	assert.Equal(t, big.NewInt(3),
+		value.Produced.Assets.Asset(policy, []byte("two")))
+
+	t.Run("lovelace only", func(t *testing.T) {
+		t.Parallel()
+		ls := newMockLedgerState()
+		ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+		tx := rejectionTestTx(t, map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{cbor.RawMessage(
+				rejectionTestOutputCbor(t, owner, 12_000_000, nil),
+			)},
+			2: uint64(200_000),
+		})
+		detail := conwayRuleFailureDetail(
+			cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+		)
+		var value *ValueNotConservedError
+		require.ErrorAs(t, detail, &value)
+		assert.Nil(t, value.Consumed.Assets)
+		assert.Nil(t, value.Produced.Assets)
+	})
+
+	// An unbalanced token means the rule may have reported that token's
+	// quantities rather than lovelace, so the lovelace side is unknown.
+	t.Run("unbalanced asset stays unenriched", func(t *testing.T) {
+		t.Parallel()
+		tx := rejectionTestTx(t, map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{
+				cbor.RawMessage(rejectionTestOutputCbor(
+					t,
+					owner,
+					9_800_000,
+					map[lcommon.Blake2b224]map[string]int64{
+						policy: {"tok": 4},
+					},
+				)),
+			},
+			2: uint64(200_000),
+		})
+		tokenCause := shelley.ValueNotConservedUtxoError{
+			Consumed: big.NewInt(5),
+			Produced: big.NewInt(4),
+		}
+		detail := conwayRuleFailureDetail(
+			tokenCause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+		)
+		assert.Equal(t, tokenCause, detail)
+	})
+}
+
+func TestConwayRuleFailureDetail_OutputTooSmall(t *testing.T) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	out := rejectionTestOutput(t, owner, 900_000, nil)
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{cbor.RawMessage(out.Cbor())},
+		2: uint64(200_000),
+	})
+	cause := shelley.OutputTooSmallUtxoError{
+		Outputs: []lcommon.TransactionOutput{out},
+	}
+	detail := conwayRuleFailureDetail(
+		cause, tx, 0, newMockLedgerState(),
+		&conway.ConwayProtocolParameters{AdaPerUtxoByte: 4_310},
+	)
+	var small *OutputTooSmallError
+	require.ErrorAs(t, detail, &small)
+	require.Len(t, small.Outputs, 1)
+	assert.Equal(t, out, small.Outputs[0].Output)
+	// (160 + 37 serialized bytes) * 4310 lovelace per byte.
+	assert.Equal(t, uint64(849_070), small.Outputs[0].MinCoin)
+}
+
+func TestConwayRuleFailureDetail_OutsideValidityInterval(t *testing.T) {
+	t.Parallel()
+	body := map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+		3: uint64(700),
+		8: uint64(500),
+	}
+	tx := rejectionTestTx(t, body)
+	detail := conwayRuleFailureDetail(
+		allegra.OutsideValidityIntervalUpperBoundUtxoError{End: 700, Slot: 800},
+		tx, 800, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+	var interval *OutsideValidityIntervalError
+	require.ErrorAs(t, detail, &interval)
+	require.NotNil(t, interval.InvalidBefore)
+	require.NotNil(t, interval.InvalidHereafter)
+	assert.Equal(t, uint64(500), *interval.InvalidBefore)
+	assert.Equal(t, uint64(700), *interval.InvalidHereafter)
+	assert.Equal(t, uint64(800), interval.Slot)
+
+	delete(body, 3)
+	tx = rejectionTestTx(t, body)
+	detail = conwayRuleFailureDetail(
+		allegra.OutsideValidityIntervalUtxoError{
+			ValidityIntervalStart: 500,
+			Slot:                  400,
+		},
+		tx, 400, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+	require.ErrorAs(t, detail, &interval)
+	require.NotNil(t, interval.InvalidBefore)
+	assert.Equal(t, uint64(500), *interval.InvalidBefore)
+	assert.Nil(t, interval.InvalidHereafter)
+	assert.Equal(t, uint64(400), interval.Slot)
+}
+
+func TestConwayRuleFailureDetail_MissingVKeyWitnesses(t *testing.T) {
+	t.Parallel()
+	providedVkey := bytes.Repeat([]byte{0x77}, 32)
+	provided := lcommon.Blake2b224Hash(providedVkey)
+	signerMissing := rejectionTestHash28(0x05)
+	inputOwner := rejectionTestHash28(0x03)
+	withdrawer := rejectionTestHash28(0x04)
+	deregistered := rejectionTestHash28(0x02)
+	registered := rejectionTestHash28(0x06)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, inputOwner, 5_000_000, nil))
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{},
+		2: uint64(200_000),
+		// A deregistration needs the credential's witness; a deposit-free
+		// registration does not.
+		4: []any{
+			[]any{1, []any{0, deregistered[:]}},
+			[]any{0, []any{0, registered[:]}},
+		},
+		5: map[cbor.ByteString]uint64{
+			cbor.NewByteString(append([]byte{0xe0}, withdrawer[:]...)): 0,
+		},
+		14: cbor.NewSetType(
+			[]lcommon.Blake2b224{signerMissing, provided},
+			true,
+		),
+	}, providedVkey)
+
+	causes := []error{
+		lcommon.MissingRequiredVKeyWitnessForSignerError{Signer: signerMissing},
+		lcommon.NewValidationError(
+			lcommon.ValidationErrorTypeTransaction,
+			"missing vkey witness for input",
+			map[string]any{"keyhash": inputOwner.String()},
+			nil,
+		),
+	}
+	for _, cause := range causes {
+		detail := conwayRuleFailureDetail(
+			cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+		)
+		var missing *MissingVKeyWitnessesError
+		require.ErrorAs(t, detail, &missing)
+		require.ErrorIs(t, detail, cause)
+		assert.Equal(t, []lcommon.Blake2b224{
+			deregistered,
+			inputOwner,
+			withdrawer,
+			signerMissing,
+		}, missing.KeyHashes)
+	}
+
+	unrelated := errors.New("unrelated rule failure")
+	assert.Equal(t, unrelated, conwayRuleFailureDetail(
+		unrelated, tx, 0, ls, &conway.ConwayProtocolParameters{},
+	))
+}
+
+func TestValidateTxConwayAttachesValueNotConservedDetail(t *testing.T) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{cbor.RawMessage(
+			rejectionTestOutputCbor(t, owner, 12_000_000, nil),
+		)},
+		2: uint64(200_000),
+	})
+	err := ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
+	var value *ValueNotConservedError
+	require.ErrorAs(t, err, &value)
+	assert.Equal(t, big.NewInt(10_000_000), value.Consumed.Coin)
+	assert.Equal(t, big.NewInt(12_200_000), value.Produced.Coin)
+}

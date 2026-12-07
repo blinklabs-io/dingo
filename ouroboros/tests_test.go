@@ -514,7 +514,7 @@ func (a *replayAdapter) observeDownstream(
 	}
 	bestTip, ok := a.BestTip()
 	require.True(a.t, ok, "selector has no best tip")
-	ls.SetTipForTesting(toGouroborosTip(bestTip))
+	publishTestAppliedTip(a.t, ls, toGouroborosTip(bestTip))
 
 	require.NoError(a.t, f.h.FindIntersect([]ocommon.Point{intersect}))
 	require.True(
@@ -1145,18 +1145,160 @@ func TestPeerOfferedLedgerInvalidEndorserBlockIsNotVoted(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, data.slotVerified)
 	require.Equal(t, leiosEBValidationInvalid, data.semanticValidationStatus)
-	_, providerOK := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
-	require.False(t, providerOK)
 	require.Equal(
 		t,
 		dledger.EndorserBlockValidationInvalid,
-		o.EndorserBlockValidation(point.Hash, point.Slot),
+		o.EndorserBlockValidation(
+			point.Hash,
+			point.Slot,
+			data.semanticValidationParent,
+		),
 	)
 	require.Empty(
 		t,
 		votes.ebs,
 		"a hash- and size-valid endorser block with a ledger-invalid transaction must not be voted on",
 	)
+}
+
+// A fork can certify the same endorser block under a different announcing
+// block, and no tip-bound revalidation runs while the ledger validates such a
+// fork as a candidate. The closure must therefore stay readable whatever
+// verdict another announcing block left on the shared occurrence, so the
+// ledger validates its transactions in the fork's own state.
+func TestEndorserBlockClosureAvailableUnderVerdictForOtherBasis(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		ledger   func(release <-chan struct{}) *fakeLeiosAnnouncementLedger
+		verdict  uint8
+		reported dledger.EndorserBlockValidationStatus
+	}{
+		{
+			name: "invalid",
+			ledger: func(<-chan struct{}) *fakeLeiosAnnouncementLedger {
+				return &fakeLeiosAnnouncementLedger{
+					txValidationErr: fmt.Errorf(
+						"%w: invalid on this basis",
+						dledger.ErrInvalidLeiosEndorserBlockTransactions,
+					),
+				}
+			},
+			verdict:  leiosEBValidationInvalid,
+			reported: dledger.EndorserBlockValidationInvalid,
+		},
+		{
+			name: "valid",
+			ledger: func(<-chan struct{}) *fakeLeiosAnnouncementLedger {
+				return &fakeLeiosAnnouncementLedger{}
+			},
+			verdict:  leiosEBValidationValid,
+			reported: dledger.EndorserBlockValidationValid,
+		},
+		{
+			name: "pending",
+			ledger: func(release <-chan struct{}) *fakeLeiosAnnouncementLedger {
+				return &fakeLeiosAnnouncementLedger{
+					txValidationFunc: func(
+						context.Context,
+						gledger.BlockHeader,
+					) error {
+						<-release
+						return nil
+					},
+				}
+			},
+			verdict:  leiosEBValidationPending,
+			reported: dledger.EndorserBlockValidationPending,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			txRaw := testDijkstraTx(t, 11)
+			blockRaw, err := cbor.Encode(&lcommon.LeiosEndorserBlock{
+				TransactionReferences: []lcommon.LeiosTransactionReference{{
+					TransactionHash: lcommon.Blake2b256Hash(txRaw),
+					TransactionSize: uint32(len(txRaw)),
+				}},
+			})
+			require.NoError(t, err)
+			point := ocommon.NewPoint(
+				43,
+				lcommon.Blake2b256Hash(blockRaw).Bytes(),
+			)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseValidation := func() { releaseOnce.Do(func() { close(release) }) }
+			o := newOuroboros(OuroborosConfig{
+				EnableLeios:             true,
+				LeiosAnnouncementLedger: tc.ledger(release),
+			})
+			defer func() { require.NoError(t, o.Close()) }()
+			defer releaseValidation()
+			o.leiosVotes = &fakeLeiosVoteHandler{}
+			require.NoError(t, o.storeLeiosEndorserBlock(
+				point,
+				blockRaw,
+				nil,
+				leiosStorePeerOffered,
+			))
+			announceTestEndorserBlock(
+				t,
+				o,
+				point.Slot,
+				testEbHash(point),
+				len(blockRaw),
+			)
+			require.NoError(t, o.storeLeiosEndorserBlock(
+				point,
+				blockRaw,
+				[]cbor.RawMessage{txRaw},
+				leiosStorePeerOffered,
+			))
+			var basis []byte
+			require.Eventually(t, func() bool {
+				data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+				if !ok || data.semanticValidationStatus != tc.verdict {
+					return false
+				}
+				basis = slices.Clone(data.semanticValidationParent)
+				return true
+			}, 2*time.Second, 5*time.Millisecond)
+			require.NotEmpty(t, basis)
+			otherBasis := bytes.Repeat([]byte{0xc3}, len(basis))
+			require.NotEqual(t, basis, otherBasis)
+
+			require.Equal(
+				t,
+				tc.reported,
+				o.EndorserBlockValidation(point.Hash, point.Slot, basis),
+			)
+			require.Equal(
+				t,
+				dledger.EndorserBlockValidationUnknown,
+				o.EndorserBlockValidation(point.Hash, point.Slot, otherBasis),
+				"a verdict recorded against one announcing block must not be reported for another",
+			)
+			txs, ok := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
+			require.True(
+				t,
+				ok,
+				"the ledger must be able to validate the closure on another basis",
+			)
+			require.Equal(t, []cbor.RawMessage{txRaw}, txs)
+			manifest, txs, ok := o.EndorserBlockDataByHash(
+				point.Hash,
+				point.Slot,
+			)
+			require.True(t, ok)
+			require.Equal(t, blockRaw, manifest)
+			require.Equal(t, []cbor.RawMessage{txRaw}, txs)
+			releaseValidation()
+			o.leiosValidationWG.Wait()
+		})
+	}
 }
 
 func TestPeerOfferedEndorserBlockLocalValidationFailureRemainsRetryable(
@@ -1208,7 +1350,7 @@ func TestPeerOfferedEndorserBlockLocalValidationFailureRemainsRetryable(
 	require.Equal(
 		t,
 		dledger.EndorserBlockValidationUnknown,
-		o.EndorserBlockValidation(point.Hash, point.Slot),
+		o.EndorserBlockValidation(point.Hash, point.Slot, nil),
 	)
 	_, providerOK := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
 	require.True(t, providerOK)
@@ -1878,35 +2020,6 @@ func (r *fixedBlockRequester) BlockRequest(
 	return leiosfetch.NewMsgBlock(cbor.RawMessage(r.blockRaw)), nil
 }
 
-// withLowerLeiosEndorserBlockCacheBudgets temporarily lowers the byte-budget
-// vars so a test can exercise per-entry rejection or aggregate eviction
-// without allocating hundreds of megabytes of test data. Restored via
-// t.Cleanup so other tests keep the production defaults.
-func withLowerLeiosEndorserBlockCacheBudgets(
-	t *testing.T,
-	maxEntryBytes, maxBytes int,
-) {
-	t.Helper()
-	origEntry, origTotal := leiosEndorserBlockCacheMaxEntryBytes,
-		leiosEndorserBlockCacheMaxBytes
-	leiosEndorserBlockCacheMaxEntryBytes = maxEntryBytes
-	leiosEndorserBlockCacheMaxBytes = maxBytes
-	t.Cleanup(func() {
-		leiosEndorserBlockCacheMaxEntryBytes = origEntry
-		leiosEndorserBlockCacheMaxBytes = origTotal
-	})
-}
-
-func retainedLeiosTestEntryBytes(
-	blockRaw []byte,
-	txsRaw []cbor.RawMessage,
-) int {
-	return (&leiosEndorserBlockData{
-		blockRaw: slices.Clone(blockRaw),
-		txsRaw:   cloneRawMessages(txsRaw),
-	}).approxBytes()
-}
-
 // Valid case: the fetched manifest's length matches what the offer declared,
 // so the fetch is accepted and the bytes are returned unchanged.
 func TestFetchAndValidateLeiosEbManifestAcceptsMatchingSize(t *testing.T) {
@@ -1944,112 +2057,112 @@ func TestFetchAndValidateLeiosEbManifestRejectsSizeMismatch(t *testing.T) {
 	require.Nil(t, got)
 }
 
-// Oversized case: an entry whose retained bytes (manifest plus transaction
-// bodies) exceed the per-entry budget is rejected rather than cached, and any
-// previously cached (smaller) entry for the same hash is left untouched.
-// Not t.Parallel: withLowerLeiosEndorserBlockCacheBudgets swaps the
-// package-level cache budgets, which every concurrent Leios test observes.
-func TestStoreLeiosEndorserBlockRejectsOversizedEntry(t *testing.T) {
-	point, blockRaw := testLeiosEndorserBlockRawWithRefs(t, 7000, 1)
+// fillLeiosTestCache fills the requested portion of the byte budget using
+// distinct partial entries for the same manifest. Partial retention aliases
+// immutable transaction bytes and charges each entry for the retained capacity.
+// Sharing the transaction's backing array keeps the fixtures to one large
+// allocation while exercising the cache's real byte accounting.
+func fillLeiosTestCache(
+	t *testing.T,
+	o *Ouroboros,
+	firstSlot uint64,
+	retainedBytes int,
+) []ocommon.Point {
+	t.Helper()
 	tx := testDijkstraTx(t, 0)
-	entryBytes := retainedLeiosTestEntryBytes(
-		blockRaw,
-		[]cbor.RawMessage{tx},
-	)
-	withLowerLeiosEndorserBlockCacheBudgets(t, entryBytes-1, 1<<20)
-
-	o := newOuroboros(OuroborosConfig{EnableLeios: true})
-	err := o.storeLeiosEndorserBlock(
-		point,
-		blockRaw,
-		[]cbor.RawMessage{tx},
-		leiosStoreAuthoritative,
-	)
-	require.ErrorContains(t, err, "exceeds max")
-
-	_, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
-	require.False(t, ok)
+	point, manifest := leiosTestEntry(t, firstSlot, tx, testDijkstraTx(t, 1))
+	backing := make(cbor.RawMessage, len(tx), leiosEndorserBlockCacheMaxEntryBytes)
+	copy(backing, tx)
+	entries := (retainedBytes + leiosEndorserBlockCacheMaxEntryBytes - 1) /
+		leiosEndorserBlockCacheMaxEntryBytes
+	points := make([]ocommon.Point, entries)
+	for i := range points {
+		point.Slot = firstSlot + uint64(i)
+		points[i] = point
+		require.NoError(t, o.storeLeiosEndorserBlock(
+			point, manifest, nil, leiosStoreAuthoritative,
+		))
+		entry, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+		require.True(t, ok)
+		entryBytes := retainedBytes / (entries - i)
+		txCapacity := entryBytes - cap(entry.blockRaw) - 2*rawMessageHeaderBytes
+		require.GreaterOrEqual(t, txCapacity, len(tx))
+		o.retainLeiosPartialTxs(
+			point.Slot, point.Hash,
+			[]cbor.RawMessage{backing[:len(tx):txCapacity], nil}, nil,
+		)
+		entry, ok = o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+		require.True(t, ok)
+		require.Equal(t, entryBytes, entry.approxBytes())
+		retainedBytes -= entryBytes
+	}
+	return points
 }
 
-// Eviction case: once the aggregate byte budget is exceeded, the cache evicts
-// the oldest-inserted entries first -- the same policy already used for the
-// entry-count cap -- until the remaining entries fit the budget.
-func TestLeiosEndorserBlockCacheEvictsOldestFirstAtByteBudget(t *testing.T) {
-	_, sampleRaw := testLeiosEndorserBlockRaw(t, 1)
-	sampleTx := testDijkstraTx(t, 0)
-	entryBytes := retainedLeiosTestEntryBytes(
-		sampleRaw,
-		[]cbor.RawMessage{sampleTx},
-	)
-	withLowerLeiosEndorserBlockCacheBudgets(t, 1<<20, 2*entryBytes)
+func TestStoreLeiosEndorserBlockRejectsOversizedEntry(t *testing.T) {
+	point, manifest, txs := leiosOversizedTestEntry(t)
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
+	require.NoError(t, o.storeLeiosEndorserBlock(
+		point, manifest, nil, leiosStoreAuthoritative,
+	))
+	before, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+	require.True(t, ok)
 
-	const entries = 5
-	points := make([]ocommon.Point, entries)
-	for i := range entries {
-		point, blockRaw := testLeiosEndorserBlockRaw(t, i+1)
-		points[i] = point
-		require.NoError(
-			t,
-			o.storeLeiosEndorserBlock(
-				point,
-				blockRaw,
-				[]cbor.RawMessage{testDijkstraTx(t, byte(i))},
-				leiosStoreAuthoritative,
-			),
-		)
-	}
+	err := o.storeLeiosEndorserBlock(point, manifest, txs, leiosStoreAuthoritative)
+	require.ErrorContains(t, err, "exceeds max")
+	after, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+	require.True(t, ok)
+	require.Same(t, before, after)
+}
 
-	o.leiosMu.RLock()
-	totalBytes := 0
-	for _, data := range o.leiosEndorserBlocks {
-		totalBytes += data.approxBytes()
-	}
-	o.leiosMu.RUnlock()
-	require.LessOrEqual(t, totalBytes, 2*entryBytes)
+func TestLeiosEndorserBlockCacheEvictsOldestFirstAtByteBudget(t *testing.T) {
+	o := newOuroboros(OuroborosConfig{EnableLeios: true})
+	points := fillLeiosTestCache(t, o, 1, leiosEndorserBlockCacheMaxBytes)
+	require.Len(t, o.leiosEndorserBlocks, len(points))
 
-	// The oldest entries were evicted; the most recently stored one survives.
+	newPoint, manifest := testLeiosEndorserBlockRaw(t, 100)
+	require.NoError(t, o.storeLeiosEndorserBlock(
+		newPoint, manifest, nil, leiosStoreAuthoritative,
+	))
+
 	_, ok := o.lookupLeiosEndorserBlock(points[0].Slot, points[0].Hash)
 	require.False(t, ok)
-	_, ok = o.lookupLeiosEndorserBlock(
-		points[entries-1].Slot,
-		points[entries-1].Hash,
-	)
-	require.True(t, ok)
+	for _, point := range append(points[1:], newPoint) {
+		_, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+		require.True(t, ok)
+	}
+	require.Len(t, o.leiosEndorserBlocks, len(points))
 }
 
 func TestLeiosEndorserBlockCacheCountsSparseTransactionStorage(t *testing.T) {
 	const txCount = 128
 	point1, blockRaw1 := testLeiosEndorserBlockRawWithRefs(t, 1, txCount)
-	point2, blockRaw2 := testLeiosEndorserBlockRawWithRefs(t, 2, txCount)
-	manifest1Bytes := cap(slices.Clone(blockRaw1))
-	manifest2Bytes := cap(slices.Clone(blockRaw2))
+	point2, blockRaw2 := testLeiosEndorserBlockRawWithRefs(t, 100, txCount)
 	partialBytes := txCount*rawMessageHeaderBytes + 1
-	entry1Bytes := manifest1Bytes + partialBytes
-	entry2Bytes := manifest2Bytes + partialBytes
-	withLowerLeiosEndorserBlockCacheBudgets(
-		t,
-		max(entry1Bytes, entry2Bytes),
-		entry1Bytes+manifest2Bytes,
-	)
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
 
 	require.NoError(t, o.storeLeiosEndorserBlock(
-		point1,
-		blockRaw1,
-		nil,
-		leiosStoreAuthoritative,
+		point1, blockRaw1, nil, leiosStoreAuthoritative,
 	))
 	partial1 := make([]cbor.RawMessage, txCount)
 	partial1[0] = cbor.RawMessage{1}
 	o.retainLeiosPartialTxs(point1.Slot, point1.Hash, partial1, nil)
+	first, ok := o.lookupLeiosEndorserBlock(point1.Slot, point1.Hash)
+	require.True(t, ok)
+	require.Equal(t, cap(slices.Clone(blockRaw1))+partialBytes, first.approxBytes())
 
+	// Leave room for the second manifest and its transaction bytes alone.
+	// Retaining the full sparse transaction slice must evict the oldest entry.
+	manifest2Bytes := cap(slices.Clone(blockRaw2))
+	fillLeiosTestCache(
+		t, o, 2,
+		leiosEndorserBlockCacheMaxBytes-first.approxBytes()-manifest2Bytes-1,
+	)
 	require.NoError(t, o.storeLeiosEndorserBlock(
-		point2,
-		blockRaw2,
-		nil,
-		leiosStoreAuthoritative,
+		point2, blockRaw2, nil, leiosStoreAuthoritative,
 	))
+	_, ok = o.lookupLeiosEndorserBlock(point1.Slot, point1.Hash)
+	require.True(t, ok)
 	partial2 := make([]cbor.RawMessage, txCount)
 	partial2[0] = cbor.RawMessage{2}
 	o.retainLeiosPartialTxs(point2.Slot, point2.Hash, partial2, nil)
@@ -2059,161 +2172,114 @@ func TestLeiosEndorserBlockCacheCountsSparseTransactionStorage(t *testing.T) {
 	require.False(t, firstCached)
 	require.True(t, secondCached)
 	require.Equal(t, partialBytes, rawMessagesRetainedBytes(second.partialTxs))
-	require.Equal(t, entry2Bytes, second.approxBytes())
+	require.Equal(t, manifest2Bytes+partialBytes, second.approxBytes())
 }
 
-// Eviction correctness: eviction order must follow actual insertion order
-// (seq), not the wall-clock insertedAt captured before leiosMu is acquired. A
-// delayed goroutine can win the lock later while still carrying an earlier
-// insertedAt than a goroutine that actually inserted first; sorting by seq
-// instead keeps the truly-older entry as the eviction victim.
 func TestLeiosEndorserBlockCacheEvictionOrdersBySeqNotInsertedAt(t *testing.T) {
-	firstPoint, firstRaw := testLeiosEndorserBlockRaw(t, 1)
-	secondPoint, secondRaw := testLeiosEndorserBlockRaw(t, 2)
-	firstTx := testDijkstraTx(t, 1)
-	secondTx := testDijkstraTx(t, 2)
-	firstBytes := retainedLeiosTestEntryBytes(
-		firstRaw,
-		[]cbor.RawMessage{firstTx},
-	)
-	secondBytes := retainedLeiosTestEntryBytes(
-		secondRaw,
-		[]cbor.RawMessage{secondTx},
-	)
-	withLowerLeiosEndorserBlockCacheBudgets(
-		t,
-		1<<20,
-		firstBytes+secondBytes-1,
-	)
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
+	points := fillLeiosTestCache(t, o, 1, leiosEndorserBlockCacheMaxBytes)
+	firstPoint := points[0]
+	secondPoint := points[1]
 
-	require.NoError(
-		t,
-		o.storeLeiosEndorserBlock(
-			firstPoint,
-			firstRaw,
-			[]cbor.RawMessage{firstTx},
-			leiosStoreAuthoritative,
-		),
-	)
-
-	// Simulate the race directly: the entry inserted first (and so holding
-	// the lower seq) is given a later wall-clock insertedAt than the entry
-	// about to be inserted second.
+	// The first insertion obtained the lock before the next one even though
+	// it carries a later wall-clock time.
 	o.leiosMu.Lock()
 	first := o.leiosEndorserBlocks[leiosBlockKey(firstPoint.Slot, firstPoint.Hash)]
-	require.NotNil(t, first)
 	first.insertedAt = time.Now().Add(time.Hour)
 	o.leiosMu.Unlock()
 
-	require.NoError(
-		t,
-		o.storeLeiosEndorserBlock(
-			secondPoint,
-			secondRaw,
-			[]cbor.RawMessage{secondTx},
-			leiosStoreAuthoritative,
-		),
-	)
+	newPoint, manifest := testLeiosEndorserBlockRaw(t, 100)
+	require.NoError(t, o.storeLeiosEndorserBlock(
+		newPoint, manifest, nil, leiosStoreAuthoritative,
+	))
 
-	// Both entries together exceed the aggregate budget, forcing one
-	// eviction. Despite "first" appearing newest by insertedAt, it holds the
-	// lower seq (it was actually inserted first) and must be the one evicted.
-	_, firstStillCached := o.lookupLeiosEndorserBlock(
-		firstPoint.Slot,
-		firstPoint.Hash,
-	)
-	_, secondStillCached := o.lookupLeiosEndorserBlock(
-		secondPoint.Slot,
-		secondPoint.Hash,
-	)
+	_, firstStillCached := o.lookupLeiosEndorserBlock(firstPoint.Slot, firstPoint.Hash)
+	_, secondStillCached := o.lookupLeiosEndorserBlock(secondPoint.Slot, secondPoint.Hash)
 	require.False(t, firstStillCached)
 	require.True(t, secondStillCached)
 }
 
-// Oversized case, partial-retention path: retainLeiosPartialTxs publishes
-// merged partialTxs directly rather than through storeLeiosEndorserBlock, so
-// it needs its own per-entry byte-budget check -- otherwise a peer dribbling
-// enough small partial responses across repeated fetch attempts could grow an
-// entry past the budget without ever going through that check.
 func TestRetainLeiosPartialTxsRejectsMergeOverEntryByteBudget(t *testing.T) {
-	withLowerLeiosEndorserBlockCacheBudgets(t, 1500, 1<<20) // 1.5 KiB / 1 MiB
-	const txCount = 4
-	point, blockRaw := testLeiosEndorserBlockRawWithRefs(t, 21, txCount)
+	firstTx := testDijkstraTx(t, 0)
+	secondTx := testDijkstraTx(t, 1)
+	point, manifest := leiosTestEntry(t, 21, firstTx, secondTx, testDijkstraTx(t, 2))
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
-	require.NoError(
-		t,
-		o.storeLeiosEndorserBlock(
-			point,
-			blockRaw,
-			nil,
-			leiosStoreAuthoritative,
-		),
+	require.NoError(t, o.storeLeiosEndorserBlock(
+		point, manifest, nil, leiosStoreAuthoritative,
+	))
+
+	// Each body fits by itself. Retaining both backing arrays plus the
+	// manifest and partial-slice headers would exceed the entry budget.
+	first := make(cbor.RawMessage, len(firstTx), leiosEndorserBlockCacheMaxEntryBytes/2)
+	copy(first, firstTx)
+	second := make(cbor.RawMessage, len(secondTx), leiosEndorserBlockCacheMaxEntryBytes/2)
+	copy(second, secondTx)
+	o.retainLeiosPartialTxs(
+		point.Slot, point.Hash, []cbor.RawMessage{first, nil, nil}, nil,
 	)
-
-	// A first partial, well under the budget, is retained normally.
-	small := make([]cbor.RawMessage, txCount)
-	small[0] = cbor.RawMessage(make([]byte, 500))
-	o.retainLeiosPartialTxs(point.Slot, point.Hash, small, nil)
-	data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+	before, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
-	require.Equal(t, 1, data.partialTxCount())
+	require.Equal(t, 1, before.partialTxCount())
+	require.Equal(t, first, before.partialTxs[0])
 
-	// A second partial that would push the merged entry over the per-entry
-	// byte budget is rejected -- the existing (smaller) partial survives.
-	big := make([]cbor.RawMessage, txCount)
-	big[1] = cbor.RawMessage(make([]byte, 5000))
-	o.retainLeiosPartialTxs(point.Slot, point.Hash, big, nil)
-
-	data, ok = o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+	o.retainLeiosPartialTxs(
+		point.Slot, point.Hash, []cbor.RawMessage{nil, second, nil}, nil,
+	)
+	after, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
-	require.Equal(t, 1, data.partialTxCount())
-	require.LessOrEqual(t, data.approxBytes(), 1500)
+	require.Same(t, before, after)
+	require.LessOrEqual(t, after.approxBytes(), leiosEndorserBlockCacheMaxEntryBytes)
 }
 
-// leiosPersistedTestEntry builds a valid manifest and complete transaction set
-// (txCount distinct, correctly hashed/sized transactions seeded from seedBase)
-// suitable for validateLeiosEndorserBlockTxs, and returns the point it will be
-// cached under.
-func leiosPersistedTestEntry(
+// leiosTestEntry builds the content-addressed manifest for the supplied
+// Dijkstra block transactions.
+func leiosTestEntry(
 	t *testing.T,
 	slot uint64,
-	seedBase, txCount int,
-) (ocommon.Point, []byte, []cbor.RawMessage) {
+	txs ...cbor.RawMessage,
+) (ocommon.Point, []byte) {
 	t.Helper()
-	refs := make([]lcommon.LeiosTransactionReference, txCount)
-	txs := make([]cbor.RawMessage, txCount)
-	for i := range txCount {
-		tx, ref := testLeiosManifestTx(t, byte(seedBase+i))
-		txs[i] = tx
-		refs[i] = ref
+	refs := make([]lcommon.LeiosTransactionReference, len(txs))
+	for i, tx := range txs {
+		refs[i] = lcommon.LeiosTransactionReference{
+			TransactionHash: lcommon.Blake2b256Hash(tx),
+			// #nosec G115 -- these test fixtures are less than 4 GiB.
+			TransactionSize: uint32(len(tx)),
+		}
 	}
-	manifestRaw, err := lcommon.LeiosEndorserBlock{
-		TransactionReferences: refs,
-	}.MarshalCBOR()
+	manifest, err := lcommon.LeiosEndorserBlock{TransactionReferences: refs}.MarshalCBOR()
 	require.NoError(t, err)
-	point := ocommon.NewPoint(slot, lcommon.Blake2b256Hash(manifestRaw).Bytes())
-	return point, manifestRaw, txs
+	point := ocommon.NewPoint(slot, lcommon.Blake2b256Hash(manifest).Bytes())
+	return point, manifest
 }
 
-// Oversized case, persisted-reload path: loadLeiosEBFromDB reloads a manifest
-// and transaction set the blob store already holds -- e.g. a legacy or
-// pre-cap-era persisted endorser block -- independently of
-// storeLeiosEndorserBlock's admission check. It must apply the same per-entry
-// byte budget rather than let a leios-fetch MsgBlockRequest for that point
-// repopulate the in-memory cache past the limit on every cache miss: the
-// reloaded entry is still served to the caller, but left uncached.
-func TestLoadLeiosEBFromDBServesOversizedEntryUncached(t *testing.T) {
-	point, manifestRaw, txs := leiosPersistedTestEntry(t, 33, 0, 20)
+func leiosOversizedTestEntry(t *testing.T) (ocommon.Point, []byte, []cbor.RawMessage) {
+	t.Helper()
+	// Use a set of decodable historical transactions whose combined bodies
+	// exceed the byte budget. The reload path checks their CBOR structure,
+	// hashes, and sizes. Splitting the data bounds transient decode memory.
+	const payloadSize = 64 << 10
+	metadata := mustCbor(t, map[uint64][]byte{0: make([]byte, payloadSize)})
+	txs := make([]cbor.RawMessage, leiosEndorserBlockCacheMaxEntryBytes/payloadSize+1)
+	for i := range txs {
+		var components []cbor.RawMessage
+		_, err := cbor.Decode(testDijkstraTxIndex(t, i), &components)
+		require.NoError(t, err)
+		components[2] = metadata
+		txs[i] = mustCbor(t, components)
+	}
+	point, manifest := leiosTestEntry(t, 33, txs...)
+	return point, manifest, txs
+}
 
-	withLowerLeiosEndorserBlockCacheBudgets(t, 200, 1<<20)
+// A historical closure above the cache's per-entry budget remains servable.
+// The reload must publish its pending announcement and leave it uncached.
+func TestLoadLeiosEBFromDBServesOversizedEntryUncached(t *testing.T) {
+	point, manifest, txs := leiosOversizedTestEntry(t)
 	o := newTestOuroborosWithLeiosDB(t)
 	db := o.leiosDatabase()
 	require.NotNil(t, db)
-	require.NoError(
-		t,
-		db.SetLeiosEB(point.Slot, point.Hash, manifestRaw, txs),
-	)
+	require.NoError(t, db.SetLeiosEB(point.Slot, point.Hash, manifest, txs))
 
 	header := []byte("deferred-header")
 	key := leiosBlockKey(point.Slot, point.Hash)
@@ -2221,71 +2287,51 @@ func TestLoadLeiosEBFromDBServesOversizedEntryUncached(t *testing.T) {
 	o.leiosRelayPendingAnnouncements = map[string][]leiosPendingRelayAnnouncement{
 		key: {{raw: header, expiresAt: time.Now().Add(time.Minute)}},
 	}
-	// The reload still succeeds and returns the complete set to the caller...
 	data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
 	require.True(t, data.completeTxCache())
-	require.Greater(t, data.approxBytes(), 200)
-
-	// ...but the oversized entry must not have been admitted into the
-	// in-memory cache.
-	o.leiosMu.RLock()
-	_, cached := o.leiosEndorserBlocks[leiosBlockKey(point.Slot, point.Hash)]
-	o.leiosMu.RUnlock()
-	require.False(t, cached)
+	require.Greater(t, data.approxBytes(), leiosEndorserBlockCacheMaxEntryBytes)
+	require.NotContains(t, o.leiosEndorserBlocks, key)
 	pending, _ := o.leiosEBLog.next("downstream")
 	require.NotNil(t, pending)
 	require.Equal(t, header, pending.announcement)
 	require.Empty(t, o.leiosRelayPendingAnnouncements)
 }
 
-// Eviction case, persisted-reload path: two persisted endorser blocks that
-// each individually fit the per-entry budget, but not both at once together,
-// must still trigger aggregate-budget eviction of the oldest one when
-// reloaded. This exercises loadLeiosEBFromDB's post-insert prune specifically
-// -- removing that call would let both entries stay cached (over budget)
-// without failing TestLoadLeiosEBFromDBServesOversizedEntryUncached above,
-// since that test only reaches the per-entry early return.
+// A reload that fits the per-entry budget must evict older entries when it
+// pushes the cache over the aggregate budget.
 func TestLoadLeiosEBFromDBPrunesAggregateBudgetAfterReload(t *testing.T) {
-	point1, manifest1, txs1 := leiosPersistedTestEntry(t, 1, 0, 10)
-	point2, manifest2, txs2 := leiosPersistedTestEntry(t, 2, 100, 10)
-
-	withLowerLeiosEndorserBlockCacheBudgets(t, 1<<20, 1<<20)
 	o := newTestOuroborosWithLeiosDB(t)
 	db := o.leiosDatabase()
 	require.NotNil(t, db)
-	require.NoError(t, db.SetLeiosEB(point1.Slot, point1.Hash, manifest1, txs1))
-	require.NoError(t, db.SetLeiosEB(point2.Slot, point2.Hash, manifest2, txs2))
 
-	data1, ok := o.lookupLeiosEndorserBlock(point1.Slot, point1.Hash)
+	firstTx := testDijkstraTx(t, 3)
+	firstPoint, firstManifest := leiosTestEntry(t, 1, firstTx)
+	require.NoError(t, db.SetLeiosEB(
+		firstPoint.Slot, firstPoint.Hash, firstManifest, []cbor.RawMessage{firstTx},
+	))
+	oldest, ok := o.lookupLeiosEndorserBlock(firstPoint.Slot, firstPoint.Hash)
 	require.True(t, ok)
-	data2, ok := o.lookupLeiosEndorserBlock(point2.Slot, point2.Hash)
-	require.True(t, ok)
-	maxBytes := max(data1.approxBytes(), data2.approxBytes())
-	leiosEndorserBlockCacheMaxBytes = maxBytes
-	o.leiosMu.Lock()
-	o.leiosEndorserBlocks = make(map[string]*leiosEndorserBlockData)
-	o.leiosMu.Unlock()
+	require.True(t, oldest.completeTxCache())
 
-	_, ok = o.lookupLeiosEndorserBlock(point1.Slot, point1.Hash)
+	points := fillLeiosTestCache(
+		t, o, 2, leiosEndorserBlockCacheMaxBytes-oldest.approxBytes(),
+	)
+	require.Len(t, o.leiosEndorserBlocks, len(points)+1)
+	lastTx := testDijkstraTx(t, 2)
+	lastPoint, lastManifest := leiosTestEntry(t, 100, lastTx)
+	require.NoError(t, db.SetLeiosEB(
+		lastPoint.Slot, lastPoint.Hash, lastManifest, []cbor.RawMessage{lastTx},
+	))
+	data, ok := o.lookupLeiosEndorserBlock(lastPoint.Slot, lastPoint.Hash)
 	require.True(t, ok)
-	_, ok = o.lookupLeiosEndorserBlock(point2.Slot, point2.Hash)
-	require.True(t, ok)
+	require.True(t, data.completeTxCache())
 
-	// Both entries together exceed the one-entry aggregate budget: the older
-	// (point1) reload must have been evicted by the post-insert prune when
-	// point2 was admitted, and total retained bytes stay within budget.
-	o.leiosMu.RLock()
-	_, point1Cached := o.leiosEndorserBlocks[leiosBlockKey(point1.Slot, point1.Hash)]
-	_, point2Cached := o.leiosEndorserBlocks[leiosBlockKey(point2.Slot, point2.Hash)]
-	totalBytes := 0
-	for _, d := range o.leiosEndorserBlocks {
-		totalBytes += d.approxBytes()
-	}
-	o.leiosMu.RUnlock()
-	require.False(t, point1Cached)
-	require.True(t, point2Cached)
-	require.LessOrEqual(t, totalBytes, maxBytes)
+	// Inspect the in-memory cache directly. A lookup of the evicted entry
+	// would load it from the database again.
+	require.NotContains(t, o.leiosEndorserBlocks, leiosBlockKey(firstPoint.Slot, firstPoint.Hash))
+	require.Contains(t, o.leiosEndorserBlocks, leiosBlockKey(lastPoint.Slot, lastPoint.Hash))
+	require.Len(t, o.leiosEndorserBlocks, len(points)+1)
 }
 
 type recordingLeiosPipelineHandler struct {
@@ -2757,10 +2803,11 @@ func haskellEncodeBlockTxs(
 }
 
 // haskellDecodeRequestBitmaps decodes the bitmaps of a Dingo
-// MsgLeiosBlockTxsRequest the way the reference node does: decodeBitmaps
-// requires an indefinite-length map, and msgLeiosBlockTxsRequest rejects a zero
-// bitmap and offsets that are not strictly ascending. It returns the
-// (offset, bitmap) windows in wire order.
+// MsgLeiosBlockTxsRequest the way the reference node does: the bitmap is an
+// indefinite-length map from chunk index to an 8-byte byte string, and the
+// reference node rejects a zero chunk, a chunk of any other length, and
+// offsets that are not strictly ascending. It returns the (offset, bitmap)
+// windows in wire order, each bitmap read big-endian.
 func haskellDecodeRequestBitmaps(req protocol.Message) ([][2]uint64, error) {
 	raw, err := cbor.Encode(req)
 	if err != nil {
@@ -2782,17 +2829,22 @@ func haskellDecodeRequestBitmaps(req protocol.Message) ([][2]uint64, error) {
 	body := bm[1 : len(bm)-1]
 	var out [][2]uint64
 	for len(body) > 0 {
-		var offset, bitmap uint64
+		var offset uint64
+		var chunk []byte
 		n, err := cbor.Decode(body, &offset)
 		if err != nil {
 			return nil, err
 		}
 		body = body[n:]
-		n, err = cbor.Decode(body, &bitmap)
+		n, err = cbor.Decode(body, &chunk)
 		if err != nil {
 			return nil, err
 		}
 		body = body[n:]
+		if len(chunk) != 8 {
+			return nil, fmt.Errorf("a bitmap is %d bytes, want 8", len(chunk))
+		}
+		bitmap := binary.BigEndian.Uint64(chunk)
 		if offset > 0xffff {
 			return nil, fmt.Errorf("offset %d is not a word16", offset)
 		}

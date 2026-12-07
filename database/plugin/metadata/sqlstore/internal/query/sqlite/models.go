@@ -49,6 +49,7 @@ type AppliedTransaction struct {
 	Ttl           sql.NullString
 	BlockIndex    sql.NullInt64
 	Valid         sql.NullBool
+	CborOffset    []byte
 }
 
 type AssetHolding struct {
@@ -333,6 +334,13 @@ type MidnightRegistration struct {
 	BlockTimestampMs int64
 }
 
+type MintedAsset struct {
+	PolicyID     []byte
+	Name         []byte
+	FirstSlot    int64
+	FirstTxIndex int64
+}
+
 type NetworkDonation struct {
 	ID     int64
 	Slot   int64
@@ -520,6 +528,25 @@ type RewardStakeInput struct {
 	BoundarySlot  int64
 }
 
+type RewardStakeInputEpoch struct {
+	Epoch        int64
+	CapturedSlot int64
+	BoundarySlot int64
+	RowCount     int64
+}
+
+type RewardStakeInputSpan struct {
+	ID            int64
+	PoolKeyHash   []byte
+	StakingKey    []byte
+	CredentialTag int64
+	FirstEpoch    int64
+	LastEpoch     int64
+	Stake         string
+	Owner         bool
+	Registered    bool
+}
+
 type Script struct {
 	Hash        []byte
 	Content     []byte
@@ -567,17 +594,11 @@ type TransactionMetadataLabel struct {
 	JsonValue     sql.NullString
 }
 
-type TransactionOffset struct {
-	Hash []byte
-	Data []byte
-}
-
 type Utxo struct {
 	ID                      int64
 	TxID                    int64
 	OutputIdx               int64
 	CollateralReturnForTxID sql.NullInt64
-	SpentAtTxID             sql.NullInt64
 	PaymentKey              []byte
 	StakingKey              []byte
 	CredentialTag           int64
@@ -585,7 +606,9 @@ type Utxo struct {
 	Amount                  sql.NullString
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
-	DeletedSlot             sql.NullInt64
+	CreatedSlot             sql.NullInt64
+	CreatedBlockIndex       sql.NullInt64
+	CborOffset              []byte
 }
 
 type UtxoAddress struct {
@@ -597,8 +620,8 @@ type UtxoAddress struct {
 	BlockIndex sql.NullInt64
 }
 
-type UtxoOffset struct {
-	TxID      []byte
-	OutputIdx int64
-	Data      []byte
+type UtxoSpend struct {
+	UtxoID      int64
+	SpenderTxID sql.NullInt64
+	Slot        sql.NullInt64
 }

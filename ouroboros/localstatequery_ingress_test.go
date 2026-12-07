@@ -25,7 +25,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -92,13 +91,12 @@ func TestLocalstatequeryProtocol_RequestAboveIngressCapIsRefused(
 	for _, trusted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("trusted=%t", trusted), func(t *testing.T) {
 			t.Parallel()
-			o := &Ouroboros{
-				localstatequeryAcquiredPoints: make(
-					map[ouroboros.ConnectionId]ledger.QueryPoint,
-				),
-			}
 			ls, db := newTestLedgerStateWithChain(t, 2)
-			o.ledgerState = ls
+			// The client sends its query in the era the ledger reports.
+			require.NoError(t, ls.LedgerDB().SetEpoch(
+				0, 0, nil, nil, nil, nil, testQueryEra, 1, 100, nil,
+			))
+			o := newDirectLocalStateQueryTestOuroboros(t, ls)
 			require.NoError(t, db.SetTip(ochainsync.Tip{
 				Point: ocommon.NewPoint(1, bytes.Repeat([]byte{1}, 32)),
 			}, nil))

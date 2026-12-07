@@ -61,7 +61,7 @@ const (
 	attestationNonceSize = 32
 	// maxAttestationFrameLen bounds the attestation_response. It carries the
 	// operational certificate and, for an enclave provider, its evidence.
-	maxAttestationFrameLen = 1 << 20
+	maxAttestationFrameLen = wire.MaxFrameLen // 1 MiB
 )
 
 // ErrServerPinMismatch is returned when the remote agent's TLS server key does
@@ -73,6 +73,16 @@ var ErrServerPinMismatch = errors.New(
 // ErrRemoteAdmission is returned when the remote agent's attestation_response
 // does not admit the session.
 var ErrRemoteAdmission = errors.New("kesagent: remote agent admission failed")
+
+// ErrRemoteProfileUnset joins an admission failure when the agent also
+// refused the retry without the KES vkey and no Profile is set. An agent
+// serving several profiles cannot tell which one a rotated node belongs to
+// without its name, so it cannot report the rotated operational certificate.
+var ErrRemoteProfileUnset = errors.New(
+	"kesagent: the remote agent refused a request with no KES key and no " +
+		"profile; an agent serving several profiles needs Profile set to " +
+		"report a rotated operational certificate",
+)
 
 // RemoteConfig configures a RemoteClient.
 type RemoteConfig struct {
@@ -98,8 +108,12 @@ type RemoteConfig struct {
 	Plaintext bool
 	// Profile names the agent profile this node signs for, sent in the
 	// admission request. An agent that serves several pools on one listener
-	// binds the session to it; empty sends none, for an agent with one
-	// profile.
+	// binds the session to it. The agent also selects a profile by the
+	// request's KES vkey, but after a rotation that key selects nothing and
+	// the name is the only selector left, so a node signing through an agent
+	// with several profiles needs Profile set to pick up a rotated
+	// operational certificate. Empty sends none, which suffices for an agent
+	// with one profile.
 	Profile string
 	// Provider is the attestation provider the agent must report. Only
 	// ProviderNone is supported; empty means ProviderNone.
@@ -335,13 +349,6 @@ func parseSPKIPin(s string) ([]byte, error) {
 		)
 	}
 	return pin, nil
-}
-
-// SPKIFingerprint is the hex SHA-256 of a certificate's
-// SubjectPublicKeyInfo, the form ServerSPKISHA256 takes.
-func SPKIFingerprint(rawSubjectPublicKeyInfo []byte) string {
-	sum := sha256.Sum256(rawSubjectPublicKeyInfo)
-	return hex.EncodeToString(sum[:])
 }
 
 func (c *RemoteClient) verifyServerPin(cs tls.ConnectionState) error {
@@ -611,8 +618,41 @@ func (c *RemoteClient) installSession(conn net.Conn, admitted time.Time) error {
 
 // admit opens one admitted session: the transport (TLS 1.3, by default with
 // the pinned server key, or plain TCP), the agent's Hello, and an attestation
-// exchange bound to a fresh nonce.
+// exchange bound to a fresh nonce. An exchange the agent refuses is run once
+// more, on a new connection, without the KES vkey.
 func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
+	conn, refused, err := c.admitOnce(ctx, true)
+	if err != nil && refused {
+		// An agent selects its profile by the request's KES vkey, so one
+		// that has rotated to a new key refuses the key this node still
+		// holds. Asking again without it lets the agent answer with its
+		// current operational certificate, which checkAdmission offers to
+		// OnNewerOpCert. checkAdmission still compares the agent's key and
+		// certificate locally, so the retry admits nothing new.
+		retry, retryRefused, retryErr := c.admitOnce(ctx, false)
+		if retryErr != nil {
+			// Keep the refusal: it carries ErrRemoteAdmission and the
+			// agent's reason, which a retry failing on its own would hide.
+			if retryRefused && c.cfg.Profile == "" {
+				// With neither selector an agent serving several
+				// profiles cannot pick this node's, so say what
+				// would let it.
+				return nil, errors.Join(err, retryErr, ErrRemoteProfileUnset)
+			}
+			return nil, errors.Join(err, retryErr)
+		}
+		return retry, nil
+	}
+	return conn, err
+}
+
+// admitOnce runs one admission exchange. It sends the local KES vkey in the
+// request only when withKey is set. The bool result reports that the agent
+// answered with an error of its own rather than the exchange failing.
+func (c *RemoteClient) admitOnce(
+	ctx context.Context,
+	withKey bool,
+) (net.Conn, bool, error) {
 	var raw net.Conn
 	var err error
 	if c.tlsConfig == nil {
@@ -624,7 +664,7 @@ func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
 		}).DialContext(ctx, "tcp", c.cfg.Address)
 	}
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, false, fmt.Errorf(
 			"kesagent: dial remote agent %s: %w",
 			c.cfg.Address,
 			err,
@@ -642,44 +682,64 @@ func (c *RemoteClient) admit(ctx context.Context) (net.Conn, error) {
 		deadline = d
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, fmt.Errorf("kesagent: set admission deadline: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: set admission deadline: %w",
+			err,
+		)
 	}
 	var hello Hello
 	if err := readFrame(conn, MaxSignFrameLen, &hello); err != nil {
-		return nil, fmt.Errorf("kesagent: read remote agent hello: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: read remote agent hello: %w",
+			err,
+		)
 	}
 	if hello.Protocol != AttestedProtocolID {
-		return nil, fmt.Errorf("%w: got %q, want %q",
+		return nil, false, fmt.Errorf("%w: got %q, want %q",
 			ErrWrongProtocol, hello.Protocol, AttestedProtocolID)
 	}
 	if hello.Mode != ModeSign {
-		return nil, fmt.Errorf("%w: got %q, want %q",
+		return nil, false, fmt.Errorf("%w: got %q, want %q",
 			ErrWrongMode, hello.Mode, ModeSign)
 	}
 	nonce := make([]byte, attestationNonceSize)
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, fmt.Errorf("kesagent: admission nonce: %w", err)
+		return nil, false, fmt.Errorf("kesagent: admission nonce: %w", err)
+	}
+	var kesVKey []byte
+	if withKey {
+		kesVKey = c.cfg.KESVKey
 	}
 	if err := writeFrame(conn, MaxSignFrameLen, attestationRequest{
 		Type:     "attestation_request",
 		Protocol: AttestedProtocolID,
 		Nonce:    nonce,
+		KESVKey:  kesVKey,
 		Profile:  c.cfg.Profile,
 	}); err != nil {
-		return nil, fmt.Errorf("kesagent: send attestation request: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: send attestation request: %w",
+			err,
+		)
 	}
 	var resp attestationResponse
 	if err := readFrame(conn, maxAttestationFrameLen, &resp); err != nil {
-		return nil, fmt.Errorf("kesagent: read attestation response: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: read attestation response: %w",
+			err,
+		)
 	}
 	if err := c.checkAdmission(nonce, resp); err != nil {
-		return nil, err
+		return nil, resp.Error != "", err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, fmt.Errorf("kesagent: clear admission deadline: %w", err)
+		return nil, false, fmt.Errorf(
+			"kesagent: clear admission deadline: %w",
+			err,
+		)
 	}
 	ok = true
-	return conn, nil
+	return conn, false, nil
 }
 
 // attestationRequest and attestationResponse are the attested listener's

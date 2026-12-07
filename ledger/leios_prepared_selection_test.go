@@ -726,11 +726,11 @@ func TestParallelLeiosPreparationPreservesIndefiniteWireBytes(t *testing.T) {
 func TestPreparedLeiosSelectionDoesNotQueueBehindLedgerTransition(t *testing.T) {
 	t.Parallel()
 	f := newLeiosCertApplyFixture(t)
+	db := &validationSessionDB{LedgerDB: f.ls.ledgerDB()}
+	f.ls.ldb = db
 	finish := f.ls.beginTxValidationTransition()
 	defer finish()
-	opened := false
 	called := false
-	f.ls.txValidationSessionOpenedHook = func() { opened = true }
 	receipt, err := f.ls.WithPreparedLeiosSelection(t.Context(), f.originHash, leiosCertApplyAnnouncingSlot, func(
 		_ func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
 		_ forging.TxRefScriptSizeFunc,
@@ -742,7 +742,7 @@ func TestPreparedLeiosSelectionDoesNotQueueBehindLedgerTransition(t *testing.T) 
 	})
 	require.ErrorIs(t, err, forging.ErrTxValidationParentMismatch)
 	require.Nil(t, receipt)
-	require.False(t, opened, "speculation must not queue for the writer during a ledger transition")
+	require.Zero(t, db.opens, "speculation must not queue for the writer during a ledger transition")
 	require.False(t, called)
 }
 

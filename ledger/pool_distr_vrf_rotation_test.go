@@ -59,7 +59,7 @@ func TestPoolStakeDistribution_ReportsElectingVrfAfterMidEpochRotation(
 		PoolKeyHash:  pkh.Bytes(),
 		VrfKeyHash:   oldVrf,
 		TotalStake:   dbtypes.Uint64(1_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 	// The re-registration lands after the capture.
 	require.NoError(t, fxImportPool(t, db, t.Context(), nil, &models.Pool{PoolKeyHash: pkh.Bytes(), VrfKeyHash: newVrf}, &models.PoolRegistration{
@@ -117,7 +117,7 @@ func TestPoolStakeDistribution_SnapshotRowWithoutVrfFallsBackPerPool(
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(1_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 	// The re-registration lands after the capture.
 	require.NoError(t, fxImportPool(t, db, t.Context(), nil, &models.Pool{PoolKeyHash: pkh.Bytes(), VrfKeyHash: newVrf}, &models.PoolRegistration{
@@ -156,7 +156,7 @@ func TestQueryShelleyStakeDistribution_ReportsElectingVrfAfterMidEpochRotation(
 		PoolKeyHash:  pkh.Bytes(),
 		VrfKeyHash:   oldVrf,
 		TotalStake:   dbtypes.Uint64(1_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 	require.NoError(t, fxImportPool(t, db, t.Context(), nil, &models.Pool{PoolKeyHash: pkh.Bytes(), VrfKeyHash: newVrf}, &models.PoolRegistration{
 		PoolKeyHash: pkh.Bytes(),

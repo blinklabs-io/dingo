@@ -17,20 +17,19 @@ package blockfrost
 import (
 	"context"
 	"net/http"
-	"strconv"
 )
 
 func epochNumberOrWriteError(
 	w http.ResponseWriter,
 	r *http.Request,
 ) (uint64, bool) {
-	epoch, err := strconv.ParseUint(r.PathValue("number"), 10, 64)
-	if err != nil {
+	epoch, ok := parseBlockfrostUint(r.PathValue("number"))
+	if !ok {
 		writeError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid epoch number.",
+			"Missing, out of range or malformed epoch_number.",
 		)
 		return 0, false
 	}

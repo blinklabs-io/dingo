@@ -68,6 +68,7 @@ type indexTxSpec struct {
 	collateral       *indexTxInput
 	collateralReturn *lcommon.Address
 	invalid          bool
+	referenceInputs  []indexTxInput
 }
 
 func indexTxOutput(addr lcommon.Address, amount uint64) babbage.BabbageTransactionOutput {
@@ -113,6 +114,15 @@ func buildIndexTx(t *testing.T, spec indexTxSpec) ([]byte, gledger.Transaction) 
 			[]shelley.ShelleyTransactionInput{shelleyInput(t, *spec.collateral)},
 			false,
 		)
+	}
+	if len(spec.referenceInputs) > 0 {
+		refs := make(
+			[]shelley.ShelleyTransactionInput, 0, len(spec.referenceInputs),
+		)
+		for _, in := range spec.referenceInputs {
+			refs = append(refs, shelleyInput(t, in))
+		}
+		tx.Body.TxReferenceInputs = cbor.NewSetType(refs, false)
 	}
 	if spec.collateralReturn != nil {
 		ret := indexTxOutput(*spec.collateralReturn, 3_000_000)
@@ -614,7 +624,7 @@ func TestAddressIndexBlockInclusionAndRollbackReadmission(t *testing.T) {
 		f := newRemovalFixture(t, useDAG, nil)
 		ctx := context.Background()
 		f.m.confirmedMu.Lock()
-		f.m.pendingConfirmed = map[string]struct{}{f.loner: {}}
+		f.m.pendingConfirmed = map[string]uint64{f.loner: 0}
 		f.m.confirmedMu.Unlock()
 		require.NoError(t, f.m.rebuildAfterChainUpdate(ctx))
 		require.Empty(t, f.hashesFor(f.addrC), "included in a block")
@@ -1149,4 +1159,37 @@ func TestAddressIndexInputWithNoLiveOutputIsLeftOut(t *testing.T) {
 	_, ok := m.GetTransaction(hash)
 	require.True(t, ok)
 	requireIndexMatchesPool(t, m)
+}
+
+func TestPendingOutputSurvivesPoolSpend(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		v := newResolvingValidator()
+		m := newIndexTestPool(t, v, useDAG, nil)
+		parentPayee, funder := indexTestAddress(t, 1), indexTestAddress(t, 3)
+		fundIn := indexTxInput{hash: [32]byte{0xc5}}
+		v.confirm(fundIn, funder)
+
+		parentRaw, parentTx := buildIndexTx(t, indexTxSpec{
+			inputs:  []indexTxInput{fundIn},
+			outputs: []lcommon.Address{parentPayee},
+		})
+		require.NoError(t, m.AddTransaction(
+			context.Background(), uint(conway.EraIdConway), parentRaw,
+		))
+		addIndexTx(t, m, indexTxSpec{
+			inputs: []indexTxInput{{
+				hash: [32]byte(parentTx.Hash().Bytes()),
+			}},
+			outputs: []lcommon.Address{indexTestAddress(t, 2)},
+		})
+
+		out, ok := m.PendingOutput(parentTx.Hash(), 0)
+		require.True(t, ok, "a pool output spent by another pool transaction")
+		require.Equal(t, parentPayee.String(), out.Address().String())
+		_, ok = m.PendingOutput(parentTx.Hash(), 1)
+		require.False(t, ok)
+		_, ok = m.PendingOutput(lcommon.Blake2b256(fundIn.hash), 0)
+		require.False(t, ok, "a ledger output is not a pool output")
+	})
 }

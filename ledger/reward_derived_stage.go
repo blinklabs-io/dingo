@@ -241,6 +241,17 @@ func (s stagingLedgerDB) claimPendingFromSet(
 	tag uint8,
 	key []byte,
 ) ([]*models.RewardAccountOutput, error) {
+	return s.claimPendingFromSetAt(txn, tag, key, 0)
+}
+
+// claimPendingFromSetAt is claimPendingFromSet with the folds journaled at
+// slot, or at each round's boundary slot when slot is 0.
+func (s stagingLedgerDB) claimPendingFromSetAt(
+	txn ledgerdb.Txn,
+	tag uint8,
+	key []byte,
+	slot uint64,
+) ([]*models.RewardAccountOutput, error) {
 	r, err := s.rewardOutputsServed(txn)
 	if err != nil {
 		return nil, err
@@ -259,7 +270,7 @@ func (s stagingLedgerDB) claimPendingFromSet(
 	for i := range rows {
 		out[i] = &rows[i]
 	}
-	s.ls.stageRewardFolds(txn, out)
+	s.ls.stageRewardFolds(txn, out, slot)
 	return out, nil
 }
 
@@ -299,7 +310,7 @@ func (s stagingLedgerDB) claimUnfoldedFromSet(
 			}
 		}
 	}
-	s.ls.stageRewardFolds(txn, out)
+	s.ls.stageRewardFolds(txn, out, 0)
 	return out, nil
 }
 

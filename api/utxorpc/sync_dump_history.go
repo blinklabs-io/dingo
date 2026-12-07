@@ -42,74 +42,82 @@ func effectiveDumpHistoryMaxItems(requested, defaultItems uint32) uint32 {
 }
 
 // collectDumpHistoryPage reads up to maxItems forward blocks from the iterator
-// using non-blocking Next. Skips rollback markers. If the page is full, peeks
-// one more forward block to set hasMore (without including that block in out).
-// Pass requested maxItems and defaultItems; unset (0) is resolved via
-// effectiveDumpHistoryMaxItems.
+// using non-blocking Next. Skips rollback markers. next is the first block
+// after the page, the one the following page starts at, and nil when the page
+// reaches the tip: a full page peeks one more forward block for it without
+// including that block in out. Pass requested maxItems and defaultItems; unset
+// (0) is resolved via effectiveDumpHistoryMaxItems.
 //
 // Collection also stops once the serialized blocks reach maxBytes. A block that
-// would cross the budget is left out, so the page never exceeds it, except that
-// a first block larger than maxBytes is still returned: the continuation token
-// must advance.
+// would cross the budget is left out and becomes next, so the page never
+// exceeds the budget, except that a first block larger than maxBytes is still
+// returned: the continuation token must advance. timestamp supplies each
+// block's ms timestamp.
 func collectDumpHistoryPage(
+	version wireVersion,
 	ctx context.Context,
 	iter dumpHistoryIterator,
 	maxItems uint32,
 	defaultItems uint32,
 	maxBytes int,
-) (out []*sync.AnyChainBlock, lastModel *models.Block, hasMore bool, err error) {
+	timestamp func(slot uint64, hash []byte) (uint64, error),
+) (out []*sync.AnyChainBlock, next *models.Block, err error) {
 	maxItems = effectiveDumpHistoryMaxItems(maxItems, defaultItems)
 	if maxItems == 0 {
-		return nil, nil, false, nil
+		return nil, nil, nil
 	}
 	pageBytes := 0
 	for len(out) < int(maxItems) {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
-		}
-		next, err := iter.Next(false)
+		block, err := nextDumpHistoryBlock(ctx, iter)
 		if err != nil {
-			if errors.Is(err, chain.ErrIteratorChainTip) {
-				return out, lastModel, false, nil
-			}
-			return nil, nil, false, err
+			return nil, nil, err
 		}
-		if next == nil {
-			continue
+		if block == nil {
+			return out, nil, nil
 		}
-		if next.Rollback {
-			continue
-		}
-		acb, err := anyChainBlockFromModel(next.Block)
+		ts, err := timestamp(block.Slot, block.Hash)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, err
+		}
+		acb, err := anyChainBlockFromModel(version, *block, ts)
+		if err != nil {
+			return nil, nil, err
 		}
 		pageBytes += proto.Size(acb)
 		if len(out) > 0 && pageBytes > maxBytes {
-			return out, lastModel, true, nil
+			return out, block, nil
 		}
 		out = append(out, acb)
-		lm := next.Block
-		lastModel = &lm
 	}
-	// Page full: peek for more forward blocks.
+	// Page full: peek for the block the next page starts at.
+	next, err = nextDumpHistoryBlock(ctx, iter)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, next, nil
+}
+
+// nextDumpHistoryBlock returns the next forward block, skipping rollback
+// markers, or nil at the chain tip.
+func nextDumpHistoryBlock(
+	ctx context.Context,
+	iter dumpHistoryIterator,
+) (*models.Block, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
+			return nil, err
 		}
-		peek, err := iter.Next(false)
+		res, err := iter.Next(false)
 		if err != nil {
 			if errors.Is(err, chain.ErrIteratorChainTip) {
-				return out, lastModel, false, nil
+				return nil, nil
 			}
-			return nil, nil, false, err
+			return nil, err
 		}
-		if peek == nil {
+		if res == nil || res.Rollback {
 			continue
 		}
-		if peek.Rollback {
-			continue
-		}
-		return out, lastModel, true, nil
+		block := res.Block
+		return &block, nil
 	}
 }

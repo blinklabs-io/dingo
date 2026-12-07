@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -97,15 +96,14 @@ type LedgerDelta struct {
 	// LedgerDeltaBatch.apply keeps such a batch on the per-transaction path.
 	validated          bool
 	closureContextSlot *uint64
-	// consensus replaces the live consensus snapshot for a delta applied to
-	// a fork candidate, whose epoch cache and protocol parameters differ
-	// from the selected chain's once it crosses a boundary.
+	// consensus holds the private snapshot for a delta staged by rollback-only
+	// validation. Its epoch cache and parameters can advance across a boundary.
 	consensus        *consensusSnapshot
 	stageApplyEvents func([]TransactionEvent)
 }
 
-// consensusFor is the consensus snapshot the delta's rules read: the
-// candidate's when one is set, the live one otherwise.
+// consensusFor returns the delta's registered validation snapshot or the
+// published consensus snapshot.
 func (d *LedgerDelta) consensusFor(ls *LedgerState) *consensusSnapshot {
 	if d.consensus != nil {
 		return d.consensus
@@ -207,21 +205,15 @@ func (d *LedgerDelta) applyWithDonationRecording(
 	storageIndexOffset := d.expandedIndexOffset
 	for i, tr := range d.Transactions {
 		var proposalsValidated bool
-		if !fitsUint32(tr.Index) {
-			return fmt.Errorf("transaction index out of range: %d", tr.Index)
+		levels, storageBaseIndex, nextStorageIndexOffset, err := expandedTransactionLevelsForApply(
+			tr.Tx,
+			tr.Index,
+			storageIndexOffset,
+		)
+		if err != nil {
+			return err
 		}
-		levels := TransactionLevelsForApply(tr.Tx)
-		childCount := uint64(len(levels)) - 1
-		// #nosec G115 -- the transaction index is checked against uint32 above.
-		storageBaseIndex := uint64(tr.Index) + storageIndexOffset
-		storageParentIndex := storageBaseIndex + childCount
-		if storageParentIndex > math.MaxUint32 {
-			return fmt.Errorf(
-				"expanded transaction index out of range: %d",
-				storageParentIndex,
-			)
-		}
-		storageIndexOffset += childCount
+		storageIndexOffset = nextStorageIndexOffset
 		for levelIndex, level := range levels {
 			storageIndex := storageBaseIndex + uint64(levelIndex)
 			updateEpoch, paramUpdates := level.ProtocolParameterUpdates()
@@ -239,7 +231,10 @@ func (d *LedgerDelta) applyWithDonationRecording(
 					txn,
 				); err != nil {
 					certDepositsMapPool.Put(certDeposits)
-					return fmt.Errorf("reset DRep dormancy before certificates: %w", err)
+					return fmt.Errorf(
+						"reset DRep dormancy before certificates: %w",
+						err,
+					)
 				}
 			}
 			if len(certs) > 0 && !snapshotLoaded {
@@ -254,7 +249,10 @@ func (d *LedgerDelta) applyWithDonationRecording(
 				version, err := GetProtocolVersion(pparams)
 				if err != nil {
 					certDepositsMapPool.Put(certDeposits)
-					return fmt.Errorf("resolve certificate protocol version: %w", err)
+					return fmt.Errorf(
+						"resolve certificate protocol version: %w",
+						err,
+					)
 				}
 				protocolMajor = uint64(version.Major)
 				snapshotLoaded = true
@@ -276,7 +274,7 @@ func (d *LedgerDelta) applyWithDonationRecording(
 
 			// A withdrawal writes the balance it reads, so a credential with a
 			// pending reward round has that round's credit written first.
-			if err := ls.foldRewardCreditsForWithdrawals(ctx, level, txn); err != nil {
+			if err := ls.foldRewardCreditsForWithdrawals(ctx, level, d.Point.Slot, txn); err != nil {
 				certDepositsMapPool.Put(certDeposits)
 				return err
 			}
@@ -306,12 +304,18 @@ func (d *LedgerDelta) applyWithDonationRecording(
 				if errors.Is(setErr, models.ErrRewardWithdrawalExceedsBalance) {
 					return &txValidationError{
 						BlockPoint: d.Point,
-						TxHash:     append([]byte(nil), level.Hash().Bytes()...),
-						Inputs:     collectReferencedInputs(level),
-						Cause:      setErr,
+						TxHash: append(
+							[]byte(nil),
+							level.Hash().Bytes()...),
+						Inputs: collectReferencedInputs(level),
+						Cause:  setErr,
 					}
 				}
-				return fmt.Errorf("record transaction body %d: %w", levelIndex, setErr)
+				return fmt.Errorf(
+					"record transaction body %d: %w",
+					levelIndex,
+					setErr,
+				)
 			}
 			if err := ApplyDijkstraDirectDeposits(
 				ctx,
@@ -320,7 +324,11 @@ func (d *LedgerDelta) applyWithDonationRecording(
 				d.Point.Slot,
 				txn,
 			); err != nil {
-				return fmt.Errorf("apply transaction body %d direct deposits: %w", levelIndex, err)
+				return fmt.Errorf(
+					"apply transaction body %d direct deposits: %w",
+					levelIndex,
+					err,
+				)
 			}
 			// Staged per level, right after its write, so a later level or
 			// transaction in this commit resolves this one's outputs from
@@ -352,7 +360,11 @@ func (d *LedgerDelta) applyWithDonationRecording(
 					txn,
 					&proposalsValidated,
 				); err != nil {
-					return fmt.Errorf("process transaction body %d governance: %w", levelIndex, err)
+					return fmt.Errorf(
+						"process transaction body %d governance: %w",
+						levelIndex,
+						err,
+					)
 				}
 			}
 		}
@@ -423,9 +435,6 @@ func (d *LedgerDelta) applyWithDonationRecording(
 			return nil
 		}
 		txn.AfterCommit(func() {
-			if ls.beforeTransactionApplyPublish != nil {
-				ls.beforeTransactionApplyPublish()
-			}
 			for _, evt := range applyEvents {
 				ls.publishTransactionEvent(ctx, evt)
 			}
@@ -539,8 +548,12 @@ func (d *LedgerDelta) processGovernance(
 	proposals := tx.ProposalProcedures()
 	votes := tx.VotingProcedures()
 	hasDRepActivityCerts := governance.HasDRepActivityCertificates(tx)
-	hasDRepDeregistrationCerts := governance.HasDRepDeregistrationCertificates(tx)
-	requiresConwayParameters := governance.TransactionRequiresConwayParameters(tx)
+	hasDRepDeregistrationCerts := governance.HasDRepDeregistrationCertificates(
+		tx,
+	)
+	requiresConwayParameters := governance.TransactionRequiresConwayParameters(
+		tx,
+	)
 
 	if !requiresConwayParameters && !hasDRepDeregistrationCerts {
 		return nil

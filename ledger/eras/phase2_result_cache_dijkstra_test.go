@@ -20,6 +20,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/test/plutusv4script"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,26 +63,6 @@ func (s phase2CachingState) Phase2ResultCache() *Phase2ResultCache {
 	return s.cache
 }
 
-// countDijkstraPhase2 replaces validateDijkstraPhase2 with a wrapper that
-// counts its calls, for the duration of the test. Tests that use it must not
-// run in parallel.
-func countDijkstraPhase2(t *testing.T) *int {
-	t.Helper()
-	calls := 0
-	original := validateDijkstraPhase2
-	validateDijkstraPhase2 = func(
-		tx lcommon.Transaction,
-		slot uint64,
-		ls lcommon.LedgerState,
-		pp lcommon.ProtocolParameters,
-	) error {
-		calls++
-		return original(tx, slot, ls, pp)
-	}
-	t.Cleanup(func() { validateDijkstraPhase2 = original })
-	return &calls
-}
-
 // v4ChildSpec guards a sub-transaction with a script that succeeds or, when
 // fail is set, fails.
 func v4ChildSpec(t *testing.T, fail bool) v4ContextSpec {
@@ -91,6 +72,9 @@ func v4ChildSpec(t *testing.T, fail bool) v4ContextSpec {
 		tag = 1
 	}
 	return v4ContextSpec{
+		// The lower bound exposes TxInfo's clock reads during evaluation
+		// without invoking phase 1's upper-bound forecast check.
+		childValidityStart: 1,
 		childScripts: []lcommon.PlutusV4Script{
 			plutusv4script.MaybeScript(t, plutusv4script.TxInfoSubTxIx, tag),
 		},
@@ -98,7 +82,7 @@ func v4ChildSpec(t *testing.T, fail bool) v4ContextSpec {
 }
 
 func TestPhase2ResultCacheSkipsRepeatedDijkstraEvaluation(t *testing.T) {
-	calls := countDijkstraPhase2(t)
+	t.Parallel()
 	spec := v4ChildSpec(t, false)
 	fixture := newV4ContextFixture(t, spec)
 	tx := fixture.wire(t, spec)
@@ -106,20 +90,32 @@ func TestPhase2ResultCacheSkipsRepeatedDijkstraEvaluation(t *testing.T) {
 		storedCborState: storedCborState{fixture.state},
 		cache:           NewPhase2ResultCache(),
 	}
-	for range 3 {
-		require.NoError(t, ValidateTxDijkstra(tx, 0, ls, fixture.params))
+	validate := func(state lcommon.LedgerState) (int, error) {
+		return countSlotTimeReads(fixture.state, func() error {
+			return ValidateTxDijkstra(tx, 1, state, fixture.params)
+		})
 	}
-	require.Equal(t, 1, *calls, "scripts must run once")
-
-	*calls = 0
+	reads, err := validate(ls)
+	require.NoError(t, err)
+	// The cached result key, child TxInfo, and merged top TxInfo each
+	// convert the child's lower bound.
+	require.Equal(t, 3, reads)
+	require.Len(t, ls.cache.current, 1)
 	for range 2 {
-		require.NoError(t, ValidateTxDijkstra(tx, 0, fixture.state, fixture.params))
+		reads, err := validate(ls)
+		require.NoError(t, err)
+		require.Equal(t, 1, reads, "cache hits only build the result key")
 	}
-	require.Equal(t, 2, *calls, "without a cache every validation runs the scripts")
+
+	for range 2 {
+		reads, err := validate(fixture.state)
+		require.NoError(t, err)
+		require.Equal(t, 2, reads, "uncached validation builds both TxInfos")
+	}
 }
 
 func TestPhase2ResultCacheDoesNotCacheDijkstraFailure(t *testing.T) {
-	calls := countDijkstraPhase2(t)
+	t.Parallel()
 	spec := v4ChildSpec(t, true)
 	fixture := newV4ContextFixture(t, spec)
 	tx := fixture.wire(t, spec)
@@ -128,9 +124,14 @@ func TestPhase2ResultCacheDoesNotCacheDijkstraFailure(t *testing.T) {
 		cache:           NewPhase2ResultCache(),
 	}
 	for range 2 {
-		requireV4ScriptFailure(t, ValidateTxDijkstra(tx, 0, ls, fixture.params))
+		reads, err := countSlotTimeReads(fixture.state, func() error {
+			return ValidateTxDijkstra(tx, 1, ls, fixture.params)
+		})
+		requireV4ScriptFailure(t, err)
+		require.Equal(t, 3, reads, "failed scripts must be re-evaluated")
 	}
-	require.Equal(t, 2, *calls, "a failure must be re-evaluated")
+	require.Empty(t, ls.cache.current)
+	require.Empty(t, ls.cache.previous)
 }
 
 func TestDijkstraPhase2ResultKeyCoversEveryLevel(t *testing.T) {
@@ -192,22 +193,64 @@ func TestDijkstraPhase2ResultKeyCoversEveryLevel(t *testing.T) {
 	require.False(t, ok, "an unresolved child input must not produce a key")
 }
 
+// scriptRefCountingState observes actual script-view construction. A
+// script-free transaction still reads its inputs' reference-script fields
+// during Dijkstra's structural phase-2 checks.
+type scriptRefCountingState struct {
+	phase2CachingState
+	reads int
+}
+
+func (s *scriptRefCountingState) UtxoById(
+	input lcommon.TransactionInput,
+) (lcommon.Utxo, error) {
+	utxo, err := s.phase2CachingState.UtxoById(input)
+	if err == nil && utxo.Output != nil {
+		utxo.Output = scriptRefCountingOutput{utxo.Output, &s.reads}
+	}
+	return utxo, err
+}
+
+type scriptRefCountingOutput struct {
+	lcommon.TransactionOutput
+	reads *int
+}
+
+func (o scriptRefCountingOutput) ScriptRef() lcommon.Script {
+	*o.reads++
+	return o.TransactionOutput.ScriptRef()
+}
+
 func TestPhase2ResultCacheDoesNotRetainScriptFreeDijkstraTransactions(
 	t *testing.T,
 ) {
-	// Not t.Parallel: countDijkstraPhase2 replaces a package-level validator.
-	calls := countDijkstraPhase2(t)
+	t.Parallel()
 	spec := v4ContextSpec{}
 	fixture := newV4ContextFixture(t, spec)
 	tx := fixture.wire(t, spec)
-	state := phase2CachingState{
-		storedCborState: storedCborState{fixture.state},
-		cache:           NewPhase2ResultCache(),
+	state := &scriptRefCountingState{
+		phase2CachingState: phase2CachingState{
+			storedCborState: storedCborState{fixture.state},
+			cache:           NewPhase2ResultCache(),
+		},
 	}
+	// Measure phase 1 and the upstream structural rule separately so the
+	// assertion pins one invocation of each without a fixed read count.
+	fixture.state.skipPhase2Validation = true
+	require.NoError(t, ValidateTxDijkstra(tx, 0, state, fixture.params))
+	phase1Reads := state.reads
+	fixture.state.skipPhase2Validation = false
+	require.NoError(t, gdijkstra.UtxoValidatePlutusScripts(
+		tx, 0, state, fixture.params,
+	))
+	phase2Reads := state.reads - phase1Reads
+	require.Positive(t, phase2Reads)
+
 	for range 3 {
+		before := state.reads
 		require.NoError(t, ValidateTxDijkstra(tx, 0, state, fixture.params))
+		require.Equal(t, phase1Reads+phase2Reads, state.reads-before)
 	}
-	require.Equal(t, 3, *calls, "structural phase-2 checks must still run")
 	require.Empty(t, state.cache.current)
 	require.Empty(t, state.cache.previous)
 }

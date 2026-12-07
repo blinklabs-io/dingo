@@ -210,13 +210,13 @@ VALUES (?, ?, ?, ?, ?)`), row.name, row.policy, []byte("fp"), row.utxo,
 	// The legacy unique key rejects an exact duplicate on both engines.
 	require.Error(t, insertLegacy(legacyAssetRow{3, shared, []byte("dup"), "9"}))
 
-	e.run(t, e.registry)
+	e.run(t, registryBeforeUtxoSpendRows(t, e.registry))
 	require.False(t, e.tableExists(t, "asset"), "the legacy table is dropped")
 	require.True(t, e.tableExists(t, "asset_identity"))
 	require.True(t, e.tableExists(t, "asset_holding"))
 	require.True(
 		t,
-		e.indexExists(t, "asset_holding", "idx_asset_holding_asset_id"),
+		e.indexExists(t, "asset_holding", "idx_asset_holding_asset_deleted"),
 	)
 
 	holdings := func() []string {

@@ -39,7 +39,8 @@ import (
 // otherwise infers text for a bare bind parameter in a SELECT list.
 const insertAssetHoldingQuery = `-- name: InsertAssetHolding :exec
 INSERT INTO asset_holding (utxo_id, asset_id, amount)
-SELECT CAST(? AS BIGINT), id, ? FROM asset_identity
+SELECT CAST(? AS BIGINT), id, ?
+FROM asset_identity
 WHERE policy_id = ? AND name = ?
 ON CONFLICT (utxo_id, asset_id) DO NOTHING`
 
@@ -243,7 +244,8 @@ func flushAssetHoldings(
 			args = append(args, item.utxo, item.asset, item.amount)
 		}
 		query := "-- name: InsertAssetHoldingBatch :exec\n" +
-			"INSERT INTO asset_holding (utxo_id, asset_id, amount) VALUES " +
+			"INSERT INTO asset_holding\n" +
+			"(utxo_id, asset_id, amount) VALUES " +
 			strings.TrimSuffix(
 				strings.Repeat("(?, ?, ?), ", end-start), ", ",
 			) +

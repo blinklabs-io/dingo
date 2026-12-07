@@ -37,15 +37,24 @@ type nonceBatchOps struct {
 	nonces     []models.BlockNonce
 }
 
-// nonceOpsOf copies batch's nonce changes. The caller holds utxoSetMu.
+// nonceOpsOf returns a view of batch's nonce changes, clipped as
+// epochStateOpsOf clips its views. The caller holds utxoSetMu.
 func nonceOpsOf(batch *utxoSetBatch) nonceBatchOps {
-	ops := nonceBatchOps{
-		prune:  batch.pruneNoncesBefore,
-		nonces: slices.Clone(batch.nonces),
+	return nonceBatchOps{
+		rollbackTo: batchRollbackTo(batch),
+		prune:      batch.pruneNoncesBefore,
+		nonces:     slices.Clip(batch.nonces),
 	}
+}
+
+// batchRollbackTo is the lowest slot batch rolls the set back to, from its
+// rollback point or a rollback among its UTxO changes, or nil when it rolls
+// nothing back. The caller holds utxoSetMu.
+func batchRollbackTo(batch *utxoSetBatch) *uint64 {
+	var to *uint64
 	lower := func(slot uint64) {
-		if ops.rollbackTo == nil || slot < *ops.rollbackTo {
-			ops.rollbackTo = &slot
+		if to == nil || slot < *to {
+			to = &slot
 		}
 	}
 	if batch.rollbackTo != nil {
@@ -56,7 +65,7 @@ func nonceOpsOf(batch *utxoSetBatch) nonceBatchOps {
 			lower(c.Point.Slot)
 		}
 	}
-	return ops
+	return to
 }
 
 func nonceKeyOf(slot uint64, hash []byte) string {

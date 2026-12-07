@@ -172,7 +172,16 @@ func (a *NodeAdapter) mempoolDeposit(
 	if epoch == nil {
 		return 0, nil
 	}
-	return a.transactionDepositFrom(db, ctx, tx, epoch.EraId, slot)
+	// Every stored row is at or before the tip, so all of them precede a
+	// transaction that has not been included yet.
+	return a.transactionDepositFrom(db, ctx, tx, epoch.EraId, slot, &poolStateBefore{
+		ctx:          ctx,
+		db:           db,
+		txn:          txn,
+		slot:         slot,
+		storedBefore: math.MaxUint64,
+		preceding:    bodiesAppliedBefore(nil, tx),
+	})
 }
 
 // outputAsUtxo carries the lovelace and native asset amounts of a decoded
@@ -432,5 +441,5 @@ func (a *NodeAdapter) MempoolAddressTransactions(
 // transaction's redeemers are listed in.
 var redeemerPurposeOrder = map[string]int{
 	"spend": 0, "mint": 1, "cert": 2, "reward": 3,
-	"voting": 4, "proposing": 5, "guarding": 6,
+	"vote": 4, "propose": 5, "guard": 6,
 }

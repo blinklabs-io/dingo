@@ -101,14 +101,17 @@ type Chain struct {
 	// its unlocked storage reads; a token observed mid-withdrawal cannot survive
 	// the completion bump performed before releasing the chain lock.
 	withdrawalGeneration atomic.Uint64
-	// onWithdrawalStarted is a test hook after evidence invalidation and
-	// before the first withdrawal mutation, with the chain mutex held.
-	onWithdrawalStarted  func()
-	lastCommonBlockIndex uint64
-	id                   ChainId
-	mutex                sync.RWMutex
-	waitingChanMutex     sync.Mutex
-	persistent           bool
+	// blockWithdrawalGeneration advances alongside withdrawalGeneration, but
+	// only for operations that remove a block from the chain: rollbacks and the
+	// restores that undo a failed add. Clearing queued headers leaves it alone,
+	// so a membership read of a held block is not unsettled by an append that
+	// merely discards the header queue.
+	blockWithdrawalGeneration atomic.Uint64
+	lastCommonBlockIndex      uint64
+	id                        ChainId
+	mutex                     sync.RWMutex
+	waitingChanMutex          sync.Mutex
+	persistent                bool
 
 	// headerTipChange is closed and cleared whenever the header tip may have
 	// moved. headerTipMutex guards it and is taken under c.mutex, never around
@@ -172,23 +175,12 @@ type Chain struct {
 	// this mutex's read side to exclude a record from appearing under a
 	// removal path that already holds it for write.
 	batchCommitMutex sync.RWMutex
-	// beforeRawBlockMutationBarrierForTesting is nil in production. Tests set
-	// it before concurrent use to observe an AddRawBlocks barrier attempt.
-	beforeRawBlockMutationBarrierForTesting func()
 
 	// pendingAdds keeps a removal path from resolving a block index whose
 	// store write is still held in an uncommitted caller-supplied
 	// transaction. Only adds that carry such a transaction record with it.
 	// See pendingAddBarrier.
 	pendingAdds pendingAddBarrier
-
-	// headerSeq is the fallback chain-mutation counter used only by a Chain
-	// built without a ChainManager, which nothing outside this package's
-	// tests does. Every chain the manager builds stamps from the
-	// manager-owned counter instead, so the sequence is a total order
-	// across all publishers on the shared event bus; see
-	// nextHeaderSeqLocked and ChainManager.headerSeq. Guarded by c.mutex.
-	headerSeq uint64
 }
 
 type queuedHeader struct {
@@ -260,10 +252,18 @@ func (c *Chain) WithdrawalGeneration() uint64 {
 
 func (c *Chain) beginWithdrawalLocked() func() {
 	c.withdrawalGeneration.Add(1)
-	if c.onWithdrawalStarted != nil {
-		c.onWithdrawalStarted()
-	}
 	return func() { c.withdrawalGeneration.Add(1) }
+}
+
+// beginBlockWithdrawalLocked is beginWithdrawalLocked for an operation that
+// removes a block from the chain.
+func (c *Chain) beginBlockWithdrawalLocked() func() {
+	c.blockWithdrawalGeneration.Add(1)
+	finish := c.beginWithdrawalLocked()
+	return func() {
+		finish()
+		c.blockWithdrawalGeneration.Add(1)
+	}
 }
 
 func (c *Chain) Tip() ochainsync.Tip {
@@ -524,6 +524,32 @@ func blockNumberContiguous(eraId uint8, blockNumber, parentNumber uint64) bool {
 	return false
 }
 
+// headerBlockNumberFollows reports whether a header's block number follows its
+// parent's. With the parent's kind known it applies the rule full block
+// validation enforces: a Byron epoch-boundary block takes the number of a
+// regular parent, and every other block, including a boundary block after a
+// boundary block, takes parent+1. Without it, it falls back to
+// blockNumberContiguous.
+func headerBlockNumberFollows(
+	eraId uint8,
+	boundary bool,
+	blockNumber, parentNumber uint64,
+	parent SlotParent,
+	parentFound bool,
+) bool {
+	if !parentFound {
+		return blockNumberContiguous(eraId, blockNumber, parentNumber)
+	}
+	// parent.Known is deliberately not consulted: Boundary comes from the
+	// stored block type, and a Byron boundary block's type always has a known
+	// era, so a parent of unknown era is never a boundary block. Falling back
+	// for it would readmit a boundary header numbered parent+1.
+	if boundary && !parent.Boundary {
+		return blockNumber == parentNumber
+	}
+	return blockNumber == parentNumber+1
+}
+
 // firstBlockNumber is the block number of the first block of a Cardano chain,
 // and the only value accepted for the first block of a chain that has been
 // emptied back to origin. Ouroboros numbers the first block after genesis 0 --
@@ -776,28 +802,10 @@ func (c *Chain) addBlockHeader(
 				hex.EncodeToString(headerTip.Point.Hash),
 			)
 		}
-		// Bind the header's self-reported block number to the parent's. The
-		// header chains onto the tip (prev hash matched above), so its block
-		// number must be contiguous: exactly parent+1 for Shelley-era and
-		// later. Byron epoch-boundary blocks reuse the parent's number, so in
-		// the Byron era both parent and parent+1 are accepted. Rejecting a
-		// non-contiguous number stops a forged (inflated) block number from
-		// entering the chain and winning chain selection's longest-chain rule.
-		if !blockNumberContiguous(
-			header.Era().Id,
-			queued.blockNumber,
-			headerTip.BlockNumber,
-		) {
-			return NewBlockNumberNotContiguousError(
-				headerHash.String(),
-				queued.blockNumber,
-				headerTip.BlockNumber,
-			)
-		}
 		// The prev-hash check above makes the header tip this header's
-		// parent. A Byron epoch-boundary header passes the block-number rule
-		// with its parent's number and carries no signature, so this is the
-		// only check that keeps one from extending a post-Byron block.
+		// parent. A Byron epoch-boundary header carries no signature, so the
+		// era-order check below is the only one that keeps one from extending
+		// a post-Byron block.
 		parent, found, err := c.parentLinkLocked(ctx, queued.prevHash)
 		if err != nil {
 			return fmt.Errorf(
@@ -810,6 +818,24 @@ func (c *Chain) addBlockHeader(
 			if err := CheckEraOrder(header.Era().Id, parent.EraId); err != nil {
 				return fmt.Errorf("header %s: %w", headerHash.String(), err)
 			}
+		}
+		// Bind the header's self-reported block number to the parent's, so a
+		// forged (inflated) number cannot enter header ranking and win chain
+		// selection's longest-chain rule, nor steer peer choice and fetching
+		// toward a header whose block later fails to apply.
+		if !headerBlockNumberFollows(
+			header.Era().Id,
+			IsByronBoundaryHeader(header),
+			queued.blockNumber,
+			headerTip.BlockNumber,
+			parent,
+			found,
+		) {
+			return NewBlockNumberNotContiguousError(
+				headerHash.String(),
+				queued.blockNumber,
+				headerTip.BlockNumber,
+			)
 		}
 		if !found {
 			parent = SlotParent{Slot: headerTip.Point.Slot}
@@ -979,18 +1005,9 @@ func (c *Chain) queuedHeaderHashes() []lcommon.Blake2b256 {
 // The counter belongs to the ChainManager rather than to the Chain so that a
 // number is never reused by two chains the manager owns, although only the
 // primary chain publishes it: fork chains are built without the event bus.
-// It starts at 1: zero means "unsequenced" to consumers.
-//
-// A Chain constructed without a manager -- only this package's tests do that,
-// by building the struct literal directly -- falls back to a chain-local
-// counter. Such a chain shares no bus with any other, so a local counter is
-// already a complete order for it.
+// The first stamp is 1 because zero means "unsequenced" to consumers.
 func (c *Chain) nextHeaderSeqLocked() uint64 {
-	if c.manager != nil {
-		return c.manager.nextHeaderSeq()
-	}
-	c.headerSeq++
-	return c.headerSeq
+	return c.manager.nextHeaderSeq()
 }
 
 func (c *Chain) AddBlock(
@@ -1769,22 +1786,6 @@ func (c *Chain) AddRawBlocks(ctx context.Context, blocks []RawBlock) error {
 	return c.addRawBlocks(ctx, blocks, nil)
 }
 
-// SetBeforeRawBlockMutationBarrierForTesting installs a hook immediately
-// before AddRawBlocks enters the chain mutation barrier.
-func (c *Chain) SetBeforeRawBlockMutationBarrierForTesting(hook func()) {
-	c.beforeRawBlockMutationBarrierForTesting = hook
-}
-
-// RawBlockMutationBarrierExcludesAddsForTesting reports whether a writer owns
-// or is waiting for the chain mutation barrier.
-func (c *Chain) RawBlockMutationBarrierExcludesAddsForTesting() bool {
-	if c.batchCommitMutex.TryRLock() {
-		c.batchCommitMutex.RUnlock()
-		return false
-	}
-	return true
-}
-
 // AddRawBlocksWithCallback adds a batch of pre-extracted blocks to the chain
 // and runs the callback in the same transaction after each block is persisted.
 // Callers can use this to atomically attach additional blob-side state, such as
@@ -1863,9 +1864,6 @@ func (c *Chain) addRawBlocks(
 		// concurrent rollback cannot resolve an index the store has yet to
 		// commit. See the batchCommitMutex field.
 		err := func() error {
-			if c.beforeRawBlockMutationBarrierForTesting != nil {
-				c.beforeRawBlockMutationBarrierForTesting()
-			}
 			c.batchCommitMutex.RLock()
 			defer c.batchCommitMutex.RUnlock()
 			txn, txnErr := c.manager.db.BlockBatchTxnContext(ctx)
@@ -2336,6 +2334,31 @@ func (c *Chain) HoldsQueuedHeaderHash(hash []byte) bool {
 	return false
 }
 
+// QueuedHeadersThrough returns, in chain order, the headers queued ahead of
+// the chain's blocks up to and including the one with hash, together with the
+// chain tip they extend, read under one lock so the two agree. It reports
+// false when hash is not queued.
+func (c *Chain) QueuedHeadersThrough(
+	hash []byte,
+) (ochainsync.Tip, []ledger.BlockHeader, bool) {
+	if c == nil {
+		return ochainsync.Tip{}, nil, false
+	}
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	for index, queued := range c.headers {
+		if !bytes.Equal(queued.point.Hash, hash) {
+			continue
+		}
+		headers := make([]ledger.BlockHeader, 0, index+1)
+		for _, header := range c.headers[:index+1] {
+			headers = append(headers, header.header)
+		}
+		return c.currentTip, headers, true
+	}
+	return ochainsync.Tip{}, nil, false
+}
+
 // checkImmutableFloor refuses a rollback that would remove a block already
 // promoted to the ImmutableDB. It applies to bounded and unbounded rollbacks
 // alike: the immutable tip is a storage fact, not a consensus bound.
@@ -2642,7 +2665,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 		}
 	}
 	// Delete only after every fallible ephemeral lookup has succeeded.
-	finishWithdrawal := c.beginWithdrawalLocked()
+	finishWithdrawal := c.beginBlockWithdrawalLocked()
 	defer finishWithdrawal()
 	for i := c.tipBlockIndex; i > rollbackBlockIndex; i-- {
 		if c.persistent {
@@ -3463,10 +3486,13 @@ func (c *Chain) HoldsPoint(ctx context.Context, point ocommon.Point) bool {
 }
 
 // HoldsPointSettled is HoldsPoint that also reports whether the answer is
-// settled. A block mutation that overlaps the unlocked read of a persistent
+// settled. A block removal that overlaps the unlocked read of a persistent
 // chain leaves the membership unknown, as does a cancelled context: held is
 // then false and settled is false, and the caller must not treat the point as
-// absent. Every other false answer is settled.
+// absent. An append that overlaps the read of a point already held leaves the
+// answer settled; an append that overlaps a read that found nothing does not,
+// since the append may have added the point. Every other false answer is
+// settled.
 //
 //nolint:contextcheck // A nil caller has no context to inherit.
 func (c *Chain) HoldsPointSettled(
@@ -3501,10 +3527,13 @@ func (c *Chain) HoldsPointSettled(
 }
 
 // holdsPersistentPoint needs only the retained metadata and active index.
-// Read both from one blob snapshot without fetching CBOR or opening SQL. The
-// generation check rejects a result if rollback or another block mutation
-// raced these unlocked reads; no membership verdict survives the call, and
-// settled is false for it.
+// Read both from one blob snapshot without fetching CBOR or opening SQL. A
+// point found at its index stays held unless a withdrawal (rollback or the
+// restore of a failed add) raced these unlocked reads, so an append during the
+// read, which is routine while syncing, leaves the answer settled. A point not
+// found could have been appended since, so any block mutation unsettles that
+// answer. No membership verdict survives a raced read, and settled is false
+// for it.
 func (c *Chain) holdsPersistentPoint(
 	ctx context.Context,
 	point ocommon.Point,
@@ -3514,6 +3543,7 @@ func (c *Chain) holdsPersistentPoint(
 	}
 	c.mutex.RLock()
 	generation := c.mutationGeneration
+	withdrawals := c.blockWithdrawalGeneration.Load()
 	c.mutex.RUnlock()
 	c.manager.mutex.RLock()
 	db := c.manager.db
@@ -3528,7 +3558,7 @@ func (c *Chain) holdsPersistentPoint(
 		return false, false
 	}
 	if err != nil {
-		return false, !c.blockMutatedSince(generation)
+		return false, !c.blockMutatedSince(generation, withdrawals)
 	}
 	indexed, err := db.BlockPointByIndex(index, txn)
 	if ctx.Err() != nil {
@@ -3538,22 +3568,25 @@ func (c *Chain) holdsPersistentPoint(
 		!bytes.Equal(indexed.Hash, point.Hash) {
 		// A rollback that replaces the entry mid-read looks the same as a
 		// point that was never here.
-		return false, !c.blockMutatedSince(generation)
+		return false, !c.blockMutatedSince(generation, withdrawals)
 	}
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	if generation != c.mutationGeneration {
+	if withdrawals != c.blockWithdrawalGeneration.Load() {
 		return false, false
 	}
 	return index >= initialBlockIndex && index <= c.tipBlockIndex, true
 }
 
 // blockMutatedSince reports whether the in-memory block state mutated after
-// generation was read.
-func (c *Chain) blockMutatedSince(generation uint64) bool {
+// generation was read, or a block was withdrawn after withdrawals was read. A
+// failed add restores mutationGeneration to its earlier value, so the
+// withdrawal count is what shows that an append came and went.
+func (c *Chain) blockMutatedSince(generation, withdrawals uint64) bool {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	return generation != c.mutationGeneration
+	return generation != c.mutationGeneration ||
+		withdrawals != c.blockWithdrawalGeneration.Load()
 }
 
 // holdsBlockAtIndex reports whether this chain currently has the block with

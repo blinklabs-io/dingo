@@ -24,13 +24,49 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// resolveDRep finds the tag of a DRep credential the node holds. A legacy
+// drepTags lists the credential tags an identifier may name. A legacy
 // hash-only identifier may name either a key or a script DRep, and the key
 // form is tried first.
+func drepTags(credential DRepCredential) []uint8 {
+	if !credential.CredentialTagKnown {
+		return []uint8{0, 1}
+	}
+	if credential.HasScript {
+		return []uint8{1}
+	}
+	return []uint8{0}
+}
+
+// delegatedDRepTag finds the tag under which a credential with no DRep row
+// was delegated to. Blockfrost serves such a credential as a registered DRep
+// that never acted, so it is known even though it never registered.
+func (a *NodeAdapter) delegatedDRepTag(
+	credential DRepCredential,
+	txn dbtypes.Txn,
+) (uint8, bool, error) {
+	meta := a.db().Metadata()
+	for _, tag := range drepTags(credential) {
+		found, err := meta.IsDrepDelegationTarget(tag, credential.Hash, txn)
+		if err != nil {
+			return 0, false, fmt.Errorf(
+				"check drep %x delegation: %w", credential.Hash, err,
+			)
+		}
+		if found {
+			return tag, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// resolveDRep finds the tag of a DRep credential the node holds. The DRep
+// row is nil for a predefined DRep and for a credential that was only
+// delegated to.
 func (a *NodeAdapter) resolveDRep(
 	ctx context.Context,
 	credential DRepCredential,
@@ -38,15 +74,8 @@ func (a *NodeAdapter) resolveDRep(
 	if credential.Predefined != nil {
 		return 0, nil, nil
 	}
-	tags := []uint8{0, 1}
-	if credential.CredentialTagKnown {
-		tags = []uint8{0}
-		if credential.HasScript {
-			tags = []uint8{1}
-		}
-	}
 	db := a.db()
-	for _, tag := range tags {
+	for _, tag := range drepTags(credential) {
 		drep, err := db.GetDrepByCredential(
 			ctx, tag, credential.Hash, true, nil,
 		)
@@ -56,6 +85,15 @@ func (a *NodeAdapter) resolveDRep(
 		if err != nil && !errors.Is(err, models.ErrDrepNotFound) {
 			return 0, nil, fmt.Errorf("get drep %x: %w", credential.Hash, err)
 		}
+	}
+	txn := db.TransactionContext(ctx, false)
+	defer txn.Release()
+	tag, found, err := a.delegatedDRepTag(credential, txn.Metadata())
+	if err != nil {
+		return 0, nil, err
+	}
+	if found {
+		return tag, nil, nil
 	}
 	return 0, nil, fmt.Errorf("drep %x: %w", credential.Hash, ErrDRepNotFound)
 }
@@ -99,8 +137,9 @@ func (a *NodeAdapter) DRepDelegators(
 	return ret, total, nil
 }
 
-// DRepMetadata returns the off-chain document behind a DRep's current
-// anchor. A DRep with no anchor reports ErrDRepNotFound.
+// DRepMetadata returns the off-chain document behind a DRep's anchor: the
+// current one, or for a retired DRep the anchor in force when it retired.
+// A DRep with no such anchor reports ErrDRepNotFound.
 func (a *NodeAdapter) DRepMetadata(
 	ctx context.Context,
 	credential DRepCredential,
@@ -109,38 +148,51 @@ func (a *NodeAdapter) DRepMetadata(
 	if err != nil {
 		return DRepAnchorInfo{}, err
 	}
-	if drep == nil || drep.AnchorURL == "" {
+	if drep == nil {
 		return DRepAnchorInfo{}, fmt.Errorf(
 			"drep %s has no anchor: %w", credential.ID, ErrDRepNotFound,
 		)
 	}
-	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
-		hexID = hex.EncodeToString(
-			append([]byte{cip129DRepHeader(tag == 1)}, credential.Hash...),
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	anchorURL, anchorHash := drep.AnchorURL, drep.AnchorHash
+	if !drep.Active && anchorURL == "" {
+		// The ledger drops a retired DRep's anchor; its certificates keep it.
+		ref := models.NewStakeCredentialRef(tag, credential.Hash)
+		anchors, err := db.Metadata().GetDrepLastCertificateAnchors(
+			[]models.StakeCredentialRef{ref}, txn.Metadata(),
+		)
+		if err != nil {
+			return DRepAnchorInfo{}, fmt.Errorf(
+				"get drep last anchor: %w", err,
+			)
+		}
+		anchor := anchors[ref.MapKey()]
+		anchorURL, anchorHash = anchor.URL, anchor.Hash
+	}
+	if anchorURL == "" {
+		return DRepAnchorInfo{}, fmt.Errorf(
+			"drep %s has no anchor: %w", credential.ID, ErrDRepNotFound,
 		)
 	}
 	ret := DRepAnchorInfo{
 		DRepID: credential.ID,
-		Hex:    hexID,
-		URL:    drep.AnchorURL,
-		Hash:   hex.EncodeToString(drep.AnchorHash),
+		Hex:    drepHexID(credential, tag == 1),
+		URL:    anchorURL,
+		Hash:   hex.EncodeToString(anchorHash),
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
-	doc, err := db.Metadata().GetOffchainMetadata(
-		models.OffchainMetadataSourceDrep,
-		drep.AnchorURL, drep.AnchorHash, txn.Metadata(),
-	)
+	doc, err := a.drepAnchorDoc(anchorURL, anchorHash, txn.Metadata())
 	if err != nil {
 		return DRepAnchorInfo{}, fmt.Errorf("get drep metadata: %w", err)
 	}
 	switch {
 	case doc == nil || doc.Status == models.OffchainMetadataStatusPending:
 	case doc.Status == models.OffchainMetadataStatusFailed:
+		// db-sync fetches every governance anchor, a DRep's included,
+		// as a voting anchor and labels its errors that way.
 		ret.Error = offchainFetchError(
-			"Drep", drep.AnchorURL, drep.AnchorHash, doc,
+			"Voting Anchor", anchorURL, anchorHash, doc,
 		)
 	case doc.Status == models.OffchainMetadataStatusFetched:
 		encoded := "\\x" + hex.EncodeToString(doc.Content)
@@ -184,7 +236,9 @@ func (a *NodeAdapter) DRepUpdates(
 			CertIndex: int(row.CertIndex),
 			Action:    row.Action,
 		}
-		if row.Deposit != nil {
+		// Blockfrost reports the deposit a registration pays; the refund a
+		// deregistration returns is not reported.
+		if row.Deposit != nil && row.Action == "registered" {
 			deposit := strconv.FormatUint(*row.Deposit, 10)
 			info.Deposit = &deposit
 		}
@@ -280,12 +334,6 @@ func committeeCredentialHeader(cold bool, hasScript bool) byte {
 	return header
 }
 
-func committeeCredentialHex(cold bool, hash []byte, hasScript bool) string {
-	return hex.EncodeToString(
-		append([]byte{committeeCredentialHeader(cold, hasScript)}, hash...),
-	)
-}
-
 func committeeCredentialID(
 	hrp string,
 	cold bool,
@@ -372,7 +420,7 @@ func (a *NodeAdapter) GovernanceCommittee(
 		coldScript := member.ColdCredentialTag == 1
 		info := CommitteeMemberInfo{
 			ColdID:          committeeColdID(cold, coldScript),
-			ColdHex:         committeeCredentialHex(true, cold, coldScript),
+			ColdHex:         hex.EncodeToString(cold),
 			ColdHasScript:   coldScript,
 			Status:          "not_authorized",
 			ExpirationEpoch: member.ExpiresEpoch,
@@ -389,7 +437,7 @@ func (a *NodeAdapter) GovernanceCommittee(
 			if auth != nil {
 				hotScript := auth.HotCredentialTag == 1
 				hotID := committeeCredentialID("cc_hot", false, auth.HotCredential, hotScript)
-				hotHex := committeeCredentialHex(false, auth.HotCredential, hotScript)
+				hotHex := hex.EncodeToString(auth.HotCredential)
 				info.HotID, info.HotHex, info.HotHasScript = &hotID, &hotHex, &hotScript
 				info.Status = "authorized"
 			}

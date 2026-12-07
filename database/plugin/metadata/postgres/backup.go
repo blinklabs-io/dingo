@@ -37,10 +37,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// runPgDump invokes pg_dump, indirected through a variable so a test can
-// inject a failure at this exact point deterministically, mirroring
-// sqlite's runVacuumInto seam.
-var runPgDump = func(ctx context.Context, env []string, dstPath string, scope []string) error {
+// runPgDump writes a custom-format dump to the staging path.
+func runPgDump(ctx context.Context, env []string, dstPath string, scope []string) error {
 	args := append([]string{
 		"--format=custom",
 		"--no-password",
@@ -75,9 +73,8 @@ func pgRestoreArgs(database, srcPath string) []string {
 	}
 }
 
-// runPgRestore invokes pg_restore against an already-empty target database,
-// indirected the same way runPgDump is.
-var runPgRestore = func(ctx context.Context, env []string, database, srcPath string) error {
+// runPgRestore invokes pg_restore against an already-empty target database.
+func runPgRestore(ctx context.Context, env []string, database, srcPath string) error {
 	cmd := exec.CommandContext( //nolint:gosec // G204: database/srcPath come from validated provider config and our own staging path, not user input
 		ctx,
 		"pg_restore",
@@ -92,15 +89,14 @@ var runPgRestore = func(ctx context.Context, env []string, database, srcPath str
 	return nil
 }
 
-// runPgRestoreList invokes "pg_restore --list" against srcPath, indirected
-// the same way runPgDump/runPgRestore are. Unlike a real restore, --list
+// runPgRestoreList invokes "pg_restore --list" against srcPath. The --list mode
 // only parses the archive's table of contents and prints it -- it never
 // connects to any database or applies anything -- so this is a cheap,
 // genuine structural check that srcPath is an intact, uncorrupted pg_dump
 // custom-format archive, safe to run before restoreMetadataStore's
 // Resettable.Reset destroys the live target's real tables. See
 // metadata.BackupValidator's doc comment for why that ordering matters.
-var runPgRestoreList = func(ctx context.Context, srcPath string) error {
+func runPgRestoreList(ctx context.Context, srcPath string) error {
 	cmd := exec.CommandContext( //nolint:gosec // G204: srcPath is our own staging/snapshot path, not user input
 		ctx,
 		"pg_restore",
@@ -363,7 +359,7 @@ func restorePostgres(ctx context.Context, dsn, srcPath string, scope pgScope) er
 				"restore must only be called against an empty database",
 		)
 	}
-	// A consensus schema's archive creates the schema itself, under the name
+	// A scoped derived-schema archive creates the schema itself, under the name
 	// derived from the database it was taken from.
 	var before []string
 	if scope.schema != "" {
@@ -407,7 +403,8 @@ func restorePostgres(ctx context.Context, dsn, srcPath string, scope pgScope) er
 	}
 }
 
-// coreSchemas lists the consensus schemas of the connected database.
+// coreSchemas lists the derived consensus and IndexerDB profile schemas of the
+// connected database.
 func coreSchemas(ctx context.Context, db *sql.DB) ([]string, error) {
 	//nolint:gosec // G202: the condition is a constant prefix pattern
 	rows, err := db.QueryContext(ctx, `SELECT nspname FROM pg_namespace WHERE `+
@@ -427,13 +424,13 @@ func coreSchemas(ctx context.Context, db *sql.DB) ([]string, error) {
 	return names, rows.Err()
 }
 
-// databaseIsEmpty reports whether the connected database has no tables in
-// any user schema. pg_dump/pg_restore operate on the whole database dsn
-// points at, not just the caller's default search_path schema (a plain
-// DSN with no --schema flag dumps every schema), so this checks across all
-// of them -- checking only the search_path-visible schemas would let a
-// table sitting in some other schema go undetected here, surfacing as a
-// raw pg_restore conflict instead of this package's own clean error.
+// databaseIsEmpty reports whether the connected database has no tables in the
+// store's schema scope. pg_dump/pg_restore operate beyond the caller's default
+// search_path unless constrained, so this uses the same exact derived schema or
+// derived-namespace exclusions as backup and reset. Checking only the
+// search_path-visible schemas would let an in-scope table in another schema go
+// undetected here, surfacing as a raw pg_restore conflict instead of this
+// package's own clean error.
 // Restricted to table_type = 'BASE TABLE' so a view (or foreign table)
 // doesn't count as occupying the database: resetDatabase below can't
 // clear one with DROP TABLE, so counting it here would make an
@@ -451,8 +448,8 @@ func databaseIsEmpty(ctx context.Context, db *sql.DB, scope pgScope) (bool, erro
 	return count == 0, nil
 }
 
-// resetDatabase drops every table in every user schema of the database db
-// is connected to, using the same schema scope as databaseIsEmpty. This is
+// resetDatabase drops every table in the store's schema scope, using the same
+// scope as databaseIsEmpty. This is
 // the sqlstore.Config.Reset hook (see metadata.Resettable's doc comment):
 // database/lifecycle/restore.go's restore orchestration briefly resolves
 // and starts the metadata plugin against the real target server just to
@@ -614,7 +611,7 @@ const (
 // way back.
 //
 // The exemption is scoped to (schema, name), not name alone: resetDatabase
-// scans every non-system schema, and migrations/runner.go's own
+// scans every in-scope non-system schema, and migrations/runner.go's own
 // hasUserTables query creates schema_migrations in current_schema()
 // (typically "public", but operator-configurable via search_path) -- a
 // same-named table an operator's own tooling created in some OTHER schema
@@ -688,11 +685,10 @@ func pgQuoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-// pgScope bounds the whole-database operations of a store to its own
-// schemas. The consensus schema of an adopted IndexerDB shares the database
-// with it: the consensus store covers only that schema, and the IndexerDB
-// every schema except the consensus ones, so neither backs up, restores or
-// resets the other.
+// pgScope bounds the whole-database operations of a store to its own schemas.
+// Consensus and partial-IndexerDB schemas share the configured API database;
+// each derived store covers only its exact schema, while the default store
+// excludes every derived namespace.
 type pgScope struct {
 	// schema is the consensus schema, empty for a store on its configured
 	// schema.
@@ -705,15 +701,21 @@ func (p pgScope) predicate(column string) string {
 	if p.schema != "" {
 		return column + " = '" + strings.ReplaceAll(p.schema, "'", "''") + "'"
 	}
-	return column + ` NOT LIKE '` +
-		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%'`
+	return "(" + column + ` NOT LIKE '` +
+		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%' AND ` +
+		column + ` NOT LIKE '` +
+		strings.ReplaceAll(metadata.IndexerProfileNamespacePrefix, "_", `\_`) +
+		`%')`
 }
 
-// negated returns an SQL condition on column selecting the consensus
-// schemas a scope without a schema leaves out.
+// negated returns an SQL condition on column selecting the derived schemas a
+// scope without a schema leaves out.
 func (p pgScope) negated(column string) string {
-	return column + ` LIKE '` +
-		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%'`
+	return "(" + column + ` LIKE '` +
+		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%' OR ` +
+		column + ` LIKE '` +
+		strings.ReplaceAll(metadata.IndexerProfileNamespacePrefix, "_", `\_`) +
+		`%')`
 }
 
 // dumpArgs returns the pg_dump arguments selecting the schemas in scope.
@@ -721,5 +723,8 @@ func (p pgScope) dumpArgs() []string {
 	if p.schema != "" {
 		return []string{"--schema=" + p.schema}
 	}
-	return []string{"--exclude-schema=" + metadata.CoreNamespacePrefix + "*"}
+	return []string{
+		"--exclude-schema=" + metadata.CoreNamespacePrefix + "*",
+		"--exclude-schema=" + metadata.IndexerProfileNamespacePrefix + "*",
+	}
 }

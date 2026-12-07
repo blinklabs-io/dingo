@@ -78,7 +78,7 @@ func TestPlutusDataToCardano_ConstrAndList(t *testing.T) {
 	require.NotNil(t, proto)
 	cv, ok := proto.GetPlutusData().(*cardano.PlutusData_Constr)
 	require.True(t, ok)
-	require.Equal(t, uint32(0), cv.Constr.Tag)
+	require.Equal(t, uint32(121), cv.Constr.Tag)
 	require.Len(t, cv.Constr.Fields, 1)
 	arr, ok := cv.Constr.Fields[0].GetPlutusData().(*cardano.PlutusData_Array)
 	require.True(t, ok)
@@ -111,7 +111,7 @@ func TestPlutusDataToCardano_ConstrLargeTagUsesAnyConstructor(t *testing.T) {
 	require.NoError(t, err)
 	cv, ok := proto.GetPlutusData().(*cardano.PlutusData_Constr)
 	require.True(t, ok)
-	require.Equal(t, uint32(0), cv.Constr.Tag)
+	require.Equal(t, uint32(102), cv.Constr.Tag)
 	require.Equal(t, uint64(200), cv.Constr.AnyConstructor)
 }
 
@@ -124,7 +124,7 @@ func TestPlutusDataToCardanoChecked_ConstrTag127UsesTag(t *testing.T) {
 	require.NotNil(t, proto)
 	cv, ok := proto.GetPlutusData().(*cardano.PlutusData_Constr)
 	require.True(t, ok)
-	require.Equal(t, uint32(127), cv.Constr.Tag)
+	require.Equal(t, uint32(1400), cv.Constr.Tag)
 	require.Equal(t, uint64(0), cv.Constr.AnyConstructor)
 }
 
@@ -139,7 +139,7 @@ func TestPlutusDataToCardanoChecked_ConstrTag128UsesAnyConstructor(
 	require.NotNil(t, proto)
 	cv, ok := proto.GetPlutusData().(*cardano.PlutusData_Constr)
 	require.True(t, ok)
-	require.Equal(t, uint32(0), cv.Constr.Tag)
+	require.Equal(t, uint32(102), cv.Constr.Tag)
 	require.Equal(t, uint64(128), cv.Constr.AnyConstructor)
 }
 
@@ -152,7 +152,7 @@ func TestPlutusDataToCardano_ConstrMaxTagUsesAnyConstructor(t *testing.T) {
 	require.NotNil(t, proto)
 	cv, ok := proto.GetPlutusData().(*cardano.PlutusData_Constr)
 	require.True(t, ok)
-	require.Equal(t, uint32(0), cv.Constr.Tag)
+	require.Equal(t, uint32(102), cv.Constr.Tag)
 	require.Equal(t, ^uint64(0), cv.Constr.AnyConstructor)
 }
 
@@ -172,7 +172,7 @@ func TestPlutusDataToCardano_ConstrAboveMaxTagRejected(t *testing.T) {
 	)
 }
 
-func TestPlutusDataToCardano_ConstrNilTagUsesZeroTag(t *testing.T) {
+func TestPlutusDataToCardano_ConstrNilTagIsConstructorZero(t *testing.T) {
 	t.Parallel()
 
 	pd := &pdata.Constr{}
@@ -181,7 +181,7 @@ func TestPlutusDataToCardano_ConstrNilTagUsesZeroTag(t *testing.T) {
 	require.NotNil(t, proto)
 	cv, ok := proto.GetPlutusData().(*cardano.PlutusData_Constr)
 	require.True(t, ok)
-	require.Equal(t, uint32(0), cv.Constr.Tag)
+	require.Equal(t, uint32(121), cv.Constr.Tag)
 	require.Equal(t, uint64(0), cv.Constr.AnyConstructor)
 }
 
@@ -277,10 +277,10 @@ func TestPlutusDatumCBORToCardano_NestedInvalidConstructorTag(t *testing.T) {
 	)
 }
 
-// TestRedeemerPlutusDataByKey_DecodedWitness verifies that redeemer
+// TestRedeemerDataByKey_DecodedWitness verifies that redeemer
 // Plutus data from a decoded Conway transaction is keyed identically to
 // ledger evaluation (tag + index).
-func TestRedeemerPlutusDataByKey_DecodedWitness(t *testing.T) {
+func TestRedeemerDataByKey_DecodedWitness(t *testing.T) {
 	t.Parallel()
 
 	txHash := make([]byte, 32)
@@ -331,13 +331,15 @@ func TestRedeemerPlutusDataByKey_DecodedWitness(t *testing.T) {
 	tx, err := conway.NewConwayTransactionFromCbor(txCbor)
 	require.NoError(t, err)
 
-	m := redeemerPlutusDataByKey(tx)
+	m := redeemerDataByKey(tx)
 	key := lcommon.RedeemerKey{
 		Tag:   lcommon.RedeemerTagSpend,
 		Index: 0,
 	}
-	got, ok := m[key]
+	datum, ok := m[key]
 	require.True(t, ok)
+	require.Equal(t, exCbor, datum.Cbor())
+	got := datum.Data
 	bs, ok := got.(*pdata.ByteString)
 	require.True(t, ok)
 	require.Equal(t, []byte{0x01, 0x02, 0x03}, bs.Inner)

@@ -216,10 +216,10 @@ func (d *barkFakeCloudDestination) DownloadFiles(
 }
 
 func (d *barkFakeCloudDestination) ListSnapshots(
-	_ context.Context,
+	ctx context.Context,
 	opts ...lifecycle.ManifestOption,
 ) ([]lifecycle.SnapshotEntry, error) {
-	return lifecycle.ListSnapshots(d.dir, opts...)
+	return lifecycle.ListSnapshotsContext(ctx, d.dir, opts...)
 }
 
 func (d *barkFakeCloudDestination) ListSnapshotCatalog(
@@ -393,11 +393,46 @@ func rebuildTestSnapshotCatalog(t *testing.T, h *databaseServiceHandler) {
 		return
 	}
 	require.True(t, ok)
-	require.NoError(t, lifecycle.RebuildCloudSnapshotCatalogContext(
-		t.Context(), h.bark.config.SnapshotDir,
-		h.bark.config.SnapshotCloudDestination, entries,
-	))
+	seedTestCloudCatalog(
+		t, h.bark.config.SnapshotDir, h.bark.config.SnapshotCloudDestination,
+		entries, manifestOpts...,
+	)
 	h.catalogCloudDestination = h.bark.config.SnapshotCloudDestination
+}
+
+func seedTestCloudCatalog(
+	t *testing.T, base, cloudDest string, entries []lifecycle.SnapshotEntry,
+	opts ...lifecycle.ManifestOption,
+) {
+	t.Helper()
+	uri, err := url.Parse(cloudDest)
+	require.NoError(t, err)
+	registry := lifecycle.NewDestinationRegistry()
+	registry.Register(uri.Scheme, func(*url.URL) (lifecycle.CloudDestination, error) {
+		return &countingSnapshotListerDestination{entries: entries}, nil
+	})
+	current, err := lifecycle.ReconcileCloudSnapshotCatalogContext(
+		t.Context(), base, registry, cloudDest, opts...,
+	)
+	require.NoError(t, err)
+	require.True(t, current)
+}
+
+func seedStaleTestCloudCatalog(t *testing.T, base, cloudDest string) {
+	t.Helper()
+	const id = "stale-cloud"
+	opts := lifecycle.WithManifestKey(testSnapshotTrustKey)
+	dir := filepath.Join(t.TempDir(), id)
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, lifecycle.WriteManifest(
+		dir, lifecycle.Manifest{Trigger: lifecycle.TriggerManual}, opts,
+	))
+	manifest, err := lifecycle.ReadManifest(dir, opts)
+	require.NoError(t, err)
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), base))
+	seedTestCloudCatalog(
+		t, base, cloudDest, []lifecycle.SnapshotEntry{{ID: id, Manifest: manifest}}, opts,
+	)
 }
 
 // barkFakeCloudDestinationNoDelete is identical to barkFakeCloudDestination
@@ -593,13 +628,13 @@ func (d *barkRecoveringCatalogDestination) DownloadFiles(
 }
 
 func (d *barkRecoveringCatalogDestination) ListSnapshots(
-	_ context.Context,
+	ctx context.Context,
 	opts ...lifecycle.ManifestOption,
 ) ([]lifecycle.SnapshotEntry, error) {
 	if d.failList.Load() {
 		return nil, errors.New("provider unavailable")
 	}
-	return lifecycle.ListSnapshots(d.dir, opts...)
+	return lifecycle.ListSnapshotsContext(ctx, d.dir, opts...)
 }
 
 func (d *barkRecoveringCatalogDestination) ListSnapshotCatalog(
@@ -730,22 +765,16 @@ func TestListAvailableSnapshotsSurvivesCloudListingFailure(t *testing.T) {
 
 	snapshotDir := t.TempDir()
 
-	localDir := installTemplateSnapshot(
+	installTemplateSnapshot(
 		t, snapshotDir, "local-only",
 		lifecycle.WithManifestKey(testSnapshotTrustKey),
 	)
-	localManifest, err := lifecycle.ReadManifest(localDir)
-	require.NoError(t, err)
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(snapshotDir))
-	require.NoError(t, lifecycle.RebuildCloudSnapshotCatalogContext(
-		t.Context(), snapshotDir,
-		"barkfaketest-commerror://bucket/prefix",
-		[]lifecycle.SnapshotEntry{{ID: "stale-cloud", Manifest: localManifest}},
-	))
+	const cloudDest = "barkfaketest-commerror://bucket/prefix"
+	seedStaleTestCloudCatalog(t, snapshotDir, cloudDest)
 
 	h := newTestDatabaseServiceHandlerWithTrustKey(t, nil, t.TempDir())
 	h.bark.config.SnapshotDir = snapshotDir
-	h.bark.config.SnapshotCloudDestination = "barkfaketest-commerror://bucket/prefix"
+	h.bark.config.SnapshotCloudDestination = cloudDest
 	rebuildTestSnapshotCatalog(t, h)
 
 	resp, err := h.ListAvailableSnapshots(
@@ -762,15 +791,8 @@ func TestListAvailableSnapshotsWithoutCloudDestIsLocalOnly(t *testing.T) {
 
 	snapshotDir := t.TempDir()
 
-	localManifest, err := lifecycle.ReadManifest(
-		installTemplateSnapshot(t, snapshotDir, "only-snapshot"),
-	)
-	require.NoError(t, err)
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(snapshotDir))
-	require.NoError(t, lifecycle.RebuildCloudSnapshotCatalogContext(
-		t.Context(), snapshotDir, "s3://old-bucket/snapshots",
-		[]lifecycle.SnapshotEntry{{ID: "stale-cloud", Manifest: localManifest}},
-	))
+	installTemplateSnapshot(t, snapshotDir, "only-snapshot")
+	seedStaleTestCloudCatalog(t, snapshotDir, "s3://old-bucket/snapshots")
 
 	h := newTestDatabaseServiceHandler(t, nil, t.TempDir())
 	h.bark.config.SnapshotDir = snapshotDir
@@ -1305,8 +1327,8 @@ func TestDeleteSnapshotMapsContextErrorsBeforeDeletion(t *testing.T) {
 			)
 			require.Equal(t, test.code, connect.CodeOf(err))
 			require.DirExists(t, dir)
-			entries, _, listErr := lifecycle.ListSnapshotPage(
-				h.bark.config.SnapshotDir, 1, nil,
+			entries, _, listErr := lifecycle.ListSnapshotPageContext(
+				t.Context(), h.bark.config.SnapshotDir, 1, nil,
 			)
 			require.NoError(t, listErr)
 			require.Len(t, entries, 1)
@@ -2811,7 +2833,7 @@ func TestSnapshotListingsMapContextErrors(t *testing.T) {
 // TestListSnapshotsSkipsCorruptedEntryButReturnsOthers verifies that one
 // snapshot's corrupted manifest.json doesn't hide every other, otherwise-
 // valid snapshot from ListSnapshots: this RPC used
-// to fail the whole call whenever lifecycle.ListSnapshots reported ANY
+// to fail the whole call whenever lifecycle.ListSnapshotsContext reported any
 // per-entry problem, discarding the valid entries it had already
 // collected instead of using them.
 func TestListSnapshotsSkipsCorruptedEntryButReturnsOthers(t *testing.T) {
@@ -2852,7 +2874,7 @@ func TestListSnapshotsSkipsCorruptedEntryButReturnsOthers(t *testing.T) {
 // TestListAvailableSnapshotsSkipsCorruptedEntryButReturnsOthers is
 // TestListSnapshotsSkipsCorruptedEntryButReturnsOthers's counterpart for
 // ListAvailableSnapshots, which scans the same local directory via its own
-// call to lifecycle.ListSnapshots.
+// call to lifecycle.ListSnapshotsContext.
 func TestListAvailableSnapshotsSkipsCorruptedEntryButReturnsOthers(
 	t *testing.T,
 ) {

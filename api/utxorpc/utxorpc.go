@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"connectrpc.com/grpcreflect"
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/apilistener"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query/queryconnect"
@@ -273,7 +275,9 @@ func (u *Utxorpc) Start(ctx context.Context) error {
 		return errors.New("utxorpc: Mempool must not be a typed nil")
 	}
 	server, bindDone, err := u.listener.Publish(func() *http.Server {
-		return u.buildServer()
+		server := u.buildServer()
+		server.BaseContext = apitracing.BaseContext(ctx)
+		return server
 	})
 	if err != nil {
 		return err
@@ -304,12 +308,13 @@ func (u *Utxorpc) Start(ctx context.Context) error {
 // the plaintext listener has to opt into unencrypted HTTP/2 explicitly, which
 // gRPC clients require.
 func (u *Utxorpc) buildServer() *http.Server {
-	handler := httpcors.Handler(
-		u.newServeMux(),
+	mux := u.newServeMux()
+	handler := apitracing.Handler(mux, httpcors.Handler(
+		mux,
 		httpcors.Config{
 			AllowedOrigins: u.config.CORSAllowedOrigins,
 		},
-	)
+	), "utxorpc")
 	var server *http.Server
 	if u.config.TLS.Enabled {
 		u.config.Logger.Info(
@@ -381,33 +386,54 @@ func (u *Utxorpc) newServeMux() *http.ServeMux {
 		&watchServiceServer{utxorpc: u},
 		compress1KB,
 	)
-	// v1beta uses the same wire-compatible messages as v1alpha, but with
-	// versioned protobuf descriptors. Reuse the handlers after rewriting only
-	// the service path so both API versions can share this listener. This also
-	// preserves streaming behavior without duplicating every service method.
+	// v1beta shares the method implementations: its handlers are built from
+	// the same service structs, selecting v1beta-only fields, and encode
+	// responses through betaCodec (see beta_encoding.go). The request path is
+	// rewritten to the v1alpha service path so all protocols and streaming
+	// behavior are served by one implementation.
+	betaCompress1KB := connect.WithOptions(append(
+		slices.Clone(handlerOpts),
+		betaCodecOptions()...,
+	)...)
+	_, betaQueryAlphaHandler := queryconnect.NewQueryServiceHandler(
+		&queryServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaQueryPath := "/" + betaqueryconnect.QueryServiceName + "/"
 	betaQueryHandler := betaVersionedQueryHandler(
 		u,
 		queryPath,
-		queryHandler,
+		betaQueryAlphaHandler,
 		betaQueryPath,
 		compress1KB,
 	)
+	_, betaSubmitAlphaHandler := submitconnect.NewSubmitServiceHandler(
+		&submitServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaSubmitPath := "/" + betasubmitconnect.SubmitServiceName + "/"
 	betaSubmitHandler := rewriteVersionHandler(
-		submitHandler,
+		betaSubmitAlphaHandler,
 		betaSubmitPath,
 		submitPath,
 	)
+	_, betaSyncAlphaHandler := syncconnect.NewSyncServiceHandler(
+		&syncServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaSyncPath := "/" + betasyncconnect.SyncServiceName + "/"
 	betaSyncHandler := rewriteVersionHandler(
-		syncHandler,
+		betaSyncAlphaHandler,
 		betaSyncPath,
 		syncPath,
 	)
+	_, betaWatchAlphaHandler := watchconnect.NewWatchServiceHandler(
+		&watchServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaWatchPath := "/" + betawatchconnect.WatchServiceName + "/"
 	betaWatchHandler := rewriteVersionHandler(
-		watchHandler,
+		betaWatchAlphaHandler,
 		betaWatchPath,
 		watchPath,
 	)
@@ -468,9 +494,10 @@ func servedServiceNames() []string {
 }
 
 // rewriteVersionHandler adapts a v1beta service path to the corresponding
-// v1alpha handler. The alpha and beta protobuf messages have identical wire
-// fields for the implemented methods, so Connect, gRPC, gRPC-Web, and streaming
-// requests can all be handled by the existing implementation.
+// v1alpha handler. Request messages are wire-compatible between the versions,
+// so Connect, gRPC, gRPC-Web, and streaming requests are handled by the
+// existing implementation; the handler must be built with betaCodecOptions so
+// responses are encoded as v1beta messages.
 func rewriteVersionHandler(
 	httpHandler http.Handler,
 	fromPrefix, toPrefix string,

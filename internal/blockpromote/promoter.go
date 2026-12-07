@@ -42,18 +42,8 @@ type TipAdvancedEvent struct {
 	Promoted int
 }
 
-// CeilingFromTip returns the highest block index that may be promoted given
-// the index of the ledger's applied tip: security parameter blocks behind it.
-// The bool is false while the applied chain is not yet deeper than k.
-func CeilingFromTip(appliedTipIndex, securityParam uint64) (uint64, bool) {
-	if securityParam == 0 || appliedTipIndex <= securityParam {
-		return 0, false
-	}
-	return appliedTipIndex - securityParam, true
-}
-
 // DefaultReclaimInterval is the least time between two space reclaims. A
-// reclaim flushes the blob store's memtable and compacts its tree, so it is
+// reclaim flushes the blob store's memtable and compacts its LSM tree, so it is
 // batched rather than run after every promoted block.
 const DefaultReclaimInterval = 5 * time.Minute
 

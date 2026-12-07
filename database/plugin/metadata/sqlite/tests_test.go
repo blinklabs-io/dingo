@@ -144,7 +144,7 @@ const oldVotingPowerByTypeSQL = `
 		SELECT credential_tag, staking_key,
 			   COALESCE(SUM(CAST(amount AS INTEGER)), 0) AS utxo_sum
 		FROM utxo
-		WHERE deleted_slot = 0
+		WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
 		  AND EXISTS (
 			  SELECT 1 FROM account ax
 			  WHERE ax.credential_tag = utxo.credential_tag
@@ -2469,12 +2469,7 @@ func setupStakeSnapshotTestStore(
 	t *testing.T,
 ) (*sqlstore.Store, *sqliteTestDB) {
 	t.Helper()
-	store, db, _, err := openSQLStore(
-		Config{},
-		metadata.ProviderDependencies{},
-	)
-	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
+	store, db := newSharedSQLStore(t)
 	return store, &sqliteTestDB{db: db}
 }
 
@@ -2497,8 +2492,8 @@ func (d *sqliteTestDB) Create(value any) sqliteTestResult {
 			break
 		}
 		result, err = d.db.Exec(`INSERT INTO utxo
-			(tx_id, output_idx, staking_key, credential_tag, amount, added_slot, deleted_slot)
-			VALUES ((SELECT id FROM "transaction" WHERE hash = ?), ?, ?, ?, ?, ?, 0)`,
+			(tx_id, output_idx, staking_key, credential_tag, amount, added_slot)
+			VALUES ((SELECT id FROM "transaction" WHERE hash = ?), ?, ?, ?, ?, ?)`,
 			v.TxId, v.OutputIdx, v.StakingKey, v.CredentialTag,
 			fmt.Sprint(uint64(v.Amount)), v.AddedSlot)
 	case *models.AccountRewardDelta:
@@ -3025,7 +3020,7 @@ func (s rowsPointerSource) LivePointerStakes(
 SELECT utxo_pointer.ptr_slot, utxo_pointer.ptr_tx_index,
        utxo_pointer.ptr_cert_index, SUM(CAST(utxo.amount AS INTEGER))
 FROM utxo_pointer JOIN utxo ON utxo.id = utxo_pointer.utxo_id
-WHERE utxo.deleted_slot = 0
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
 GROUP BY 1, 2, 3`)
 	if err != nil {
 		return nil, err

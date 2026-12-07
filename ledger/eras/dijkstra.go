@@ -34,8 +34,6 @@ import (
 	"github.com/blinklabs-io/plutigo/lang"
 )
 
-var pooledDijkstraEvalContext = lcommon.PooledEvalContext
-
 var DijkstraEraDesc = EraDesc{
 	Id:                      gdijkstra.EraIdDijkstra,
 	Name:                    gdijkstra.EraNameDijkstra,
@@ -463,26 +461,41 @@ func ValidateTxDijkstra(
 			)
 		}
 	}
+	// Sub-transaction effects enter ledger state like the enclosing body's, so
+	// the local checks below cover every level.
+	levelBodies, err := dijkstraLevelBodies(tx)
+	if err != nil {
+		return semanticRuleValidationErrorFor(err)
+	}
 	// Pool registration is an ENTITIES transition, so its operator-configured
 	// margin floor applies only when the transaction's body effects are valid.
 	if tx.IsValid() {
-		if err := checkPoolMarginFloor(
-			tx.Certificates(),
-			minPoolMarginFromLedgerState(ls),
+		for _, body := range levelBodies {
+			if err := checkPoolMarginFloor(
+				body.Certificates(),
+				minPoolMarginFromLedgerState(ls),
+			); err != nil {
+				errs = append(errs, semanticRuleValidationErrorFor(err))
+			}
+		}
+		if err := validateDijkstraPoolBlsKeyUniqueness(
+			levelBodies,
+			ls,
 		); err != nil {
 			errs = append(errs, semanticRuleValidationErrorFor(err))
 		}
-		if err := validateDijkstraPoolBlsKeyUniqueness(tx, ls); err != nil {
-			errs = append(errs, semanticRuleValidationErrorFor(err))
-		}
 	}
-	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"dijkstra parameter-change validation: %w", err,
-			)),
-		)
+	for _, body := range levelBodies {
+		if err := validateProposalsExcludeProtocolVersion(
+			body.ProposalProcedures(),
+		); err != nil {
+			errs = append(
+				errs,
+				semanticRuleValidationErrorFor(fmt.Errorf(
+					"dijkstra parameter-change validation: %w", err,
+				)),
+			)
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -514,7 +527,7 @@ func ValidateTxDijkstra(
 	if err != nil {
 		return semanticRuleValidationErrorFor(err)
 	}
-	if err := validateDijkstraEvalContexts(phase2Tx, tmpPparams); err != nil {
+	if err := validateDijkstraEvalContexts(phase2Tx, ls, tmpPparams); err != nil {
 		return localRuleValidationErrorFor(err)
 	}
 	if err := validateDijkstraPlutusV4ReferenceInputOverlap(phase2Tx, ls); err != nil {
@@ -538,7 +551,7 @@ func ValidateTxDijkstra(
 			return nil
 		}
 	}
-	phase2Err := validateDijkstraPhase2(
+	phase2Err := gdijkstra.UtxoValidatePlutusScripts(
 		phase2Tx,
 		slot,
 		ls,
@@ -567,26 +580,36 @@ func dijkstraTransactionHasRedeemers(tx lcommon.Transaction) bool {
 		)
 }
 
-// validateDijkstraPhase2 is a test seam: production always resolves to
-// gdijkstra.UtxoValidatePlutusScripts. Tests substitute a counting wrapper
-// to prove the phase-2 result cache skips repeated evaluations.
-var validateDijkstraPhase2 = gdijkstra.UtxoValidatePlutusScripts
-
-func validateDijkstraPoolBlsKeyUniqueness(
+// dijkstraLevelBodies returns the body of every ledger-effect level of tx:
+// each sub-transaction before the enclosing transaction.
+func dijkstraLevelBodies(
 	tx lcommon.Transaction,
+) ([]lcommon.TransactionBody, error) {
+	leveled, ok := tx.(lcommon.LeveledTransaction)
+	if !ok {
+		return []lcommon.TransactionBody{tx}, nil
+	}
+	levels, err := leveled.LedgerEffectLevels()
+	if err != nil {
+		return nil, fmt.Errorf("resolve Dijkstra transaction levels: %w", err)
+	}
+	bodies := make([]lcommon.TransactionBody, 0, len(levels))
+	for _, level := range levels {
+		bodies = append(bodies, level.Body)
+	}
+	return bodies, nil
+}
+
+// validateDijkstraPoolBlsKeyUniqueness needs levelBodies in ledger application
+// order, as dijkstraLevelBodies returns them: each registration enters the
+// overlay before the next level's registrations are checked against it.
+func validateDijkstraPoolBlsKeyUniqueness(
+	levelBodies []lcommon.TransactionBody,
 	ls lcommon.LedgerState,
 ) error {
-	levels := []lcommon.LedgerEffectLevel{{Body: tx}}
-	if leveled, ok := tx.(lcommon.LeveledTransaction); ok {
-		var err error
-		levels, err = leveled.LedgerEffectLevels()
-		if err != nil {
-			return fmt.Errorf("resolve Dijkstra transaction levels: %w", err)
-		}
-	}
 	var overlay *blsstate.Overlay
-	for _, level := range levels {
-		for _, certificate := range level.Body.Certificates() {
+	for _, body := range levelBodies {
+		for _, certificate := range body.Certificates() {
 			registration, ok := certificate.(*lcommon.PoolRegistrationCertificate)
 			if !ok || registration.LeiosKey == nil {
 				continue
@@ -633,8 +656,40 @@ func (e BlsKeyAlreadyRegisteredError) Error() string {
 	)
 }
 
+// dijkstraUsedPlutusVersions returns the cost-model keys (0 for V1 .. 3 for
+// V4) of the Plutus languages whose scripts the transaction needs. Scripts
+// that are only reachable, such as an unrelated reference script on a spent
+// or reference input, do not count.
+//
+// gouroboros does not export its needed-script derivation across the
+// transaction and sub-transaction levels, which pool available scripts, so
+// the set is read from UtxoValidateCostModelsPresent: it reports each needed
+// language that has no cost model, and each reported language is given a
+// placeholder model until the rule passes. A failure other than a missing
+// cost model ends the probe; the evaluator reports it.
+func dijkstraUsedPlutusVersions(
+	tx *gdijkstra.DijkstraTransaction,
+	ls lcommon.LedgerState,
+	pp *gdijkstra.DijkstraProtocolParameters,
+) map[uint]struct{} {
+	used := make(map[uint]struct{}, 4)
+	probe := *pp
+	probe.CostModels = make(map[uint][]int64, 4)
+	for range 4 {
+		err := gdijkstra.UtxoValidateCostModelsPresent(tx, 0, ls, &probe)
+		var missing lcommon.MissingCostModelError
+		if !errors.As(err, &missing) {
+			break
+		}
+		used[missing.Version] = struct{}{}
+		probe.CostModels[missing.Version] = []int64{0}
+	}
+	return used
+}
+
 func validateDijkstraEvalContexts(
 	tx *gdijkstra.DijkstraTransaction,
+	ls lcommon.LedgerState,
 	pp *gdijkstra.DijkstraProtocolParameters,
 ) error {
 	hasRedeemers := func(redeemers lcommon.TransactionWitnessRedeemers) bool {
@@ -659,6 +714,7 @@ func validateDijkstraEvalContexts(
 	if !needsContext {
 		return nil
 	}
+	used := dijkstraUsedPlutusVersions(tx, ls, pp)
 	versions := []struct {
 		key      uint
 		language lang.LanguageVersion
@@ -669,11 +725,14 @@ func validateDijkstraEvalContexts(
 		{key: 3, language: lang.LanguageVersionV4},
 	}
 	for _, version := range versions {
+		if _, isUsed := used[version.key]; !isUsed {
+			continue
+		}
 		model, ok := pp.CostModels[version.key]
 		if !ok || len(model) == 0 {
 			continue
 		}
-		if _, err := pooledDijkstraEvalContext(
+		if _, err := lcommon.PooledEvalContext(
 			version.language,
 			pp.ProtocolVersion.Major,
 			model,
@@ -1074,19 +1133,26 @@ func EvaluateTxDijkstra(
 			redeemers[result.Key] = result.ExUnits
 		}
 	}
-	fee, err := dijkstraEvaluationFee(tx, ls, tmpPparams, total)
+	fee, err := dijkstraEvaluationFee(
+		tx,
+		evaluatedDijkstraTxSizeForFee(dijkstraTx, results),
+		ls,
+		tmpPparams,
+		total,
+	)
 	if err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	return fee, total, redeemers, nil
 }
 
-// dijkstraEvaluationFee is the Dijkstra minimum fee for tx with exUnits as
-// its execution units. As in the Dijkstra minimum-fee rule, the reference
-// scripts of the top-level transaction and of every sub-transaction are
-// charged, at the protocol's tiered stride and multiplier.
+// dijkstraEvaluationFee is the Dijkstra minimum fee for tx, sized as txSize,
+// with exUnits as its execution units. As in the Dijkstra minimum-fee rule,
+// the reference scripts of the top-level transaction and of every
+// sub-transaction are charged, at the protocol's tiered stride and multiplier.
 func dijkstraEvaluationFee(
 	tx lcommon.Transaction,
+	txSize uint64,
 	ls lcommon.LedgerState,
 	pp *gdijkstra.DijkstraProtocolParameters,
 	exUnits lcommon.ExUnits,
@@ -1104,7 +1170,7 @@ func dijkstraEvaluationFee(
 	}
 	stride, multiplier := dijkstraRefScriptTiers(pp)
 	return saturatedAddUint64(
-		evaluationMinFee(tx, &pp.ConwayProtocolParameters, exUnits),
+		evaluationMinFee(txSize, &pp.ConwayProtocolParameters, exUnits),
 		calculateTieredRefScriptFee(
 			refScriptSize,
 			refScriptCostPerByteRat(&pp.ConwayProtocolParameters),

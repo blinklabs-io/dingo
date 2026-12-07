@@ -102,6 +102,20 @@ func (p *GovernanceProposal) RecordedEnactedEpoch() *uint64 {
 	return p.EnactedEpoch
 }
 
+// LedgerExpiredEpoch returns the epoch the proposal expired in, or nil when it
+// did not expire. ExpiredEpoch also marks a proposal the ledger removed
+// without its expiring: a sibling or descendant of an enacted action, or a
+// descendant of an expired one, all removed while their own lifetime still
+// ran. cardano-ledger reports only actions whose lifetime lapsed unratified
+// (RatifyState rsExpired), which RATIFY marks at the first boundary after
+// ExpiresEpoch, so a mark at or before ExpiresEpoch is such a removal.
+func (p *GovernanceProposal) LedgerExpiredEpoch() *uint64 {
+	if p.ExpiredEpoch == nil || *p.ExpiredEpoch <= p.ExpiresEpoch {
+		return nil
+	}
+	return p.ExpiredEpoch
+}
+
 // GovernanceVote represents a vote cast by a Constitutional Committee member,
 // DRep, or Stake Pool Operator on a governance proposal.
 type GovernanceVote struct {
@@ -200,6 +214,31 @@ type GovernanceBoundarySnapshot struct {
 	RatificationTreasury uint64                       `json:"ratification_treasury"`
 	Delayed              bool                         `json:"delayed"`
 	ImportedRatifyState  []byte                       `json:"imported_ratify_state,omitempty"`
+	// SPODistribution is the DRep pulser's stake pool distribution: each
+	// pool's mark stake with the deposit of every proposal pending at the
+	// boundary added to the pool its return account delegates to. It is
+	// recorded when a proposal is pending; without one it is the mark
+	// snapshot itself. Nil when the boundary did not record it, so a
+	// recorded distribution with no pools is a pointer to an empty slice.
+	SPODistribution *[]PoolStakeEntry `json:"spo_distribution,omitempty"`
+	// DormantDRepEpochs is the DRep dormancy streak before the boundary
+	// extended it. The stored DRep expiries already count those epochs,
+	// which the ledger adds to its DRep registrations only when a proposal
+	// ends the streak. Nil when the boundary did not record it.
+	DormantDRepEpochs *uint64 `json:"dormant_drep_epochs,omitempty"`
+	// ImportedDRepState is the imported DRep pulser's DRep registrations,
+	// vsDReps as the epoch began, in the ledger's encoding. The stored DRep
+	// expiries of an import count the dormancy streak of the snapshot's tip,
+	// which a proposal submitted after the boundary resets without leaving
+	// the boundary's streak, so an imported boundary carries the
+	// registrations themselves.
+	ImportedDRepState []byte `json:"imported_drep_state,omitempty"`
+}
+
+// PoolStakeEntry is one pool's stake in a recorded distribution.
+type PoolStakeEntry struct {
+	PoolKeyHash []byte `json:"pool_key_hash"`
+	Stake       uint64 `json:"stake"`
 }
 
 // ResignCommitteeCold represents a resignation certificate for a

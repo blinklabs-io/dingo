@@ -17,6 +17,7 @@ package ledger
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"sort"
@@ -48,9 +49,130 @@ func (ls *LedgerState) runChunkedStakeRewardPrecompute(
 	boundarySlot uint64,
 ) error {
 	_, err := ls.runChunkedStakeRewardPrecomputeRound(
-		newEpoch, capturedSlot, boundarySlot,
+		newEpoch, capturedSlot, boundarySlot, ls.rewardInputVersion(),
 	)
 	return err
+}
+
+// fenceRewardPrecompute invalidates a test's background attempt.
+func (ls *LedgerState) fenceRewardPrecompute() {
+	ls.rewardPrecomputeWriteMu.Lock()
+	ls.rewardPrecomputeFence.Add(1)
+	ls.rewardPrecomputeWriteMu.Unlock()
+}
+
+type rewardPrecomputeReadDB struct {
+	ledgerdb.LedgerDB
+	afterBegin func()
+}
+
+func (db rewardPrecomputeReadDB) Begin(
+	ctx context.Context,
+	readWrite bool,
+) ledgerdb.Txn {
+	txn := db.LedgerDB.Begin(ctx, readWrite)
+	if !readWrite {
+		db.afterBegin()
+	}
+	return txn
+}
+
+type rewardPrecomputeReadHost struct {
+	engineHost
+	db ledgerdb.LedgerDB
+}
+
+func (h rewardPrecomputeReadHost) LedgerDB() ledgerdb.LedgerDB { return h.db }
+
+func TestChunkedRewardPrecomputeRejectsEarlierReadView(t *testing.T) {
+	t.Parallel()
+	const firstChunkPools = 100
+	ls, db := seedMultiPoolRewardPrecomputeFixture(t, firstChunkPools+1, 2, 7)
+	host := rewardPrecomputeReadHost{
+		engineHost: engineHost{ls: ls},
+		db: rewardPrecomputeReadDB{
+			LedgerDB: ls.ledgerDB(),
+			// Simulate the generation change of a rollback while the
+			// read view opens, keeping its mark snapshot unchanged.
+			afterBegin: func() { ls.rewardInputGeneration.Add(2) },
+		},
+	}
+	engine := epochengine.New(epochengine.Config{
+		Logger:                      ls.config.Logger,
+		CardanoNodeConfig:           ls.config.CardanoNodeConfig,
+		RewardUpdateStabilityWindow: ls.rewardUpdateWindowOverride,
+	}, host)
+	const (
+		newEpoch     = uint64(4)
+		capturedSlot = uint64(200)
+		boundarySlot = uint64(1_200)
+	)
+	stale, ok, err := engine.ResolveStakeRewardPrecomputeRound(
+		newEpoch, capturedSlot, boundarySlot,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	done, err := ls.stakeRewardPrecomputeChunkStep(stale)
+	require.NoError(t, err)
+	require.True(t, done)
+	outputs, err := seedDB(t, db).GetRewardPoolOutputs(stale.Epochs.Snapshot, nil)
+	require.NoError(t, err)
+	require.Empty(t, outputs)
+
+	current, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+		newEpoch, capturedSlot, boundarySlot,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	done, err = ls.stakeRewardPrecomputeChunkStep(current)
+	require.NoError(t, err)
+	require.False(t, done)
+	outputs, err = seedDB(t, db).GetRewardPoolOutputs(current.Epochs.Snapshot, nil)
+	require.NoError(t, err)
+	require.Len(t, outputs, firstChunkPools)
+}
+
+func TestBackgroundRewardPrecomputeLeavesWritesToBoundary(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"chunked", "single pass"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ls, db := seedRewardPrecomputeTimingState(t, 7)
+			const (
+				newEpoch     = uint64(4)
+				capturedSlot = uint64(200)
+				boundarySlot = uint64(1_200)
+			)
+			run := func() {
+				switch mode {
+				case "chunked":
+					round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+						newEpoch, capturedSlot, boundarySlot,
+					)
+					require.NoError(t, err)
+					require.True(t, ok)
+					_, err = ls.stakeRewardPrecomputeChunkStep(round)
+					require.NoError(t, err)
+				case "single pass":
+					require.NoError(t, ls.precomputeStakeRewardsSinglePass(
+						newEpoch, capturedSlot, boundarySlot, ls.rewardInputVersion(),
+					))
+				}
+			}
+			release := ls.beginRewardPrecomputeBoundary()
+			t.Cleanup(release)
+			run()
+			outputs, err := seedDB(t, db).GetRewardPoolOutputs(1, nil)
+			require.NoError(t, err)
+			require.Empty(t, outputs)
+
+			release()
+			run()
+			outputs, err = seedDB(t, db).GetRewardPoolOutputs(1, nil)
+			require.NoError(t, err)
+			require.Len(t, outputs, 1)
+		})
+	}
 }
 
 func chunkedFixtureCredential(domain byte, index uint64) []byte {
@@ -60,26 +182,88 @@ func chunkedFixtureCredential(domain byte, index uint64) []byte {
 	return hash
 }
 
-// seedMultiPoolRewardPrecomputeFixture writes a reward round with poolCount
-// pools, each with delegatorsPerPool ordinary member delegators plus its
-// owner, directly onto the metadata store -- the same level
-// seedRewardPrecomputeTimingInputs seeds its single-pool fixture at. It
-// exists so the chunked precompute can be exercised across more than one
-// chunk with a small rewardPrecomputeChunkPoolsOverride.
-func seedMultiPoolRewardPrecomputeFixture(
+// rewardTestPoolLimit pins the production limit in the fixture assertions.
+const rewardTestPoolLimit = 100
+
+// rewardPrecomputeDB observes actual output writes and cursor commits while
+// preserving the real backend's transaction and write path.
+type rewardPrecomputeDB struct {
+	ledgerdb.LedgerDB
+	beforePoolOutputs func([]*models.RewardPoolOutput)
+	onCursorCommit    func(epochengine.RewardPrecomputeCursor)
+}
+
+func (d *rewardPrecomputeDB) SaveRewardPoolOutputs(
+	outputs []*models.RewardPoolOutput,
+	txn ledgerdb.Txn,
+) error {
+	if d.beforePoolOutputs != nil {
+		d.beforePoolOutputs(outputs)
+	}
+	return d.LedgerDB.SaveRewardPoolOutputs(outputs, txn)
+}
+
+func (d *rewardPrecomputeDB) SetSyncState(
+	key, value string,
+	txn ledgerdb.Txn,
+) error {
+	if err := d.LedgerDB.SetSyncState(key, value, txn); err != nil {
+		return err
+	}
+	if d.onCursorCommit == nil || !epochengine.IsRewardCursorKey(key) {
+		return nil
+	}
+	var cursor epochengine.RewardPrecomputeCursor
+	if err := json.Unmarshal([]byte(value), &cursor); err != nil {
+		return err
+	}
+	txn.AfterCommit(func() { d.onCursorCommit(cursor) })
+	return nil
+}
+
+// deleteRewardOutputsKeepingCursor models a stored cursor whose claimed
+// outputs are missing. The normal output delete removes its cursor as well,
+// so persist the identical cursor again in the same transaction.
+func deleteRewardOutputsKeepingCursor(
 	t *testing.T,
+	ls *LedgerState,
+	epoch uint64,
+) {
+	t.Helper()
+	ldb := ls.ledgerDB()
+	key := epochengine.RewardPrecomputeCursorKey(epoch)
+	raw, err := ldb.GetSyncState(key, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, raw)
+	txn := ldb.Begin(t.Context(), true)
+	require.NoError(t, ldb.Run(txn, func(txn ledgerdb.Txn) error {
+		if err := epochengine.DeleteUncreditedRewardOutputs(ldb, txn, epoch); err != nil {
+			return err
+		}
+		return ldb.SetSyncState(key, raw, txn)
+	}))
+	actual, err := ldb.GetSyncState(key, nil)
+	require.NoError(t, err)
+	require.Equal(t, raw, actual)
+	pools, err := ldb.GetRewardPoolOutputs(epoch, nil)
+	require.NoError(t, err)
+	require.Empty(t, pools)
+}
+
+// seedMultiPoolRewardPrecomputeFixture writes a reward round with poolCount
+// pools, each with delegatorsPerPool ordinary member delegators plus its owner.
+func seedMultiPoolRewardPrecomputeFixture(
+	t testing.TB,
 	poolCount, delegatorsPerPool int,
 	protocolMajor uint,
 ) (*LedgerState, *database.Database) {
 	t.Helper()
-	ls, db := newRewardCalculationTestLedger(t)
-	seedMultiPoolRewardInputs(
-		t,
-		db,
-		poolCount,
-		delegatorsPerPool,
-		protocolMajor,
-	)
+	maxSupply := uint64(100_010_000)
+	if poolCount > rewardTestPoolLimit {
+		maxSupply = 100_250_000
+	}
+	ls, db := newRewardCalculationTestLedgerWithSupply(t, maxSupply)
+	seedMultiPoolRewardInputs(t, db, poolCount, delegatorsPerPool, protocolMajor)
 	return ls, db
 }
 
@@ -197,9 +381,24 @@ func TestApplyStakeRewardsValidationOnlyDoesNotStopNode(t *testing.T) {
 // seedMultiPoolRewardInputs writes seedMultiPoolRewardPrecomputeFixture's
 // reward round into db, on any metadata backend.
 func seedMultiPoolRewardInputs(
-	t *testing.T,
+	t testing.TB,
 	db *database.Database,
 	poolCount, delegatorsPerPool int,
+	protocolMajor uint,
+) {
+	t.Helper()
+
+	members := make([]int, poolCount)
+	for i := range members {
+		members[i] = delegatorsPerPool
+	}
+	seedMultiPoolRewardMemberCounts(t, db, members, protocolMajor)
+}
+
+func seedMultiPoolRewardMemberCounts(
+	t testing.TB,
+	db *database.Database,
+	members []int,
 	protocolMajor uint,
 ) {
 	t.Helper()
@@ -208,7 +407,13 @@ func seedMultiPoolRewardInputs(
 		rewardSnapshotEpoch = uint64(1)
 		performanceEpoch    = uint64(2)
 		potsEpoch           = uint64(3)
+		potsSlot            = uint64(200)
 	)
+	// Every pool mints one block before the pots epoch. Open the performance
+	// epoch earlier for fixtures with enough pools to reach the chunk limit.
+	require.LessOrEqual(t, len(members), int(potsSlot))
+	firstMintedSlot := min(140, potsSlot-uint64(len(members)))
+	performanceSlot := min(100, firstMintedSlot)
 
 	pparams := &shelley.ShelleyProtocolParameters{
 		NOpt:             10,
@@ -223,29 +428,30 @@ func seedMultiPoolRewardInputs(
 	require.NoError(t, err)
 
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		100, performanceEpoch, nil, nil, nil, nil,
-		eras.ShelleyEraDesc.Id, 1, 100, nil,
+		performanceSlot, performanceEpoch, nil, nil, nil, nil,
+		eras.ShelleyEraDesc.Id, 1, uint(potsSlot-performanceSlot), nil,
 	))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		200, potsEpoch, nil, nil, nil, nil,
+		potsSlot, potsEpoch, nil, nil, nil, nil,
 		eras.ShelleyEraDesc.Id, 1, 1_000, nil,
 	))
 	require.NoError(t, seedDB(t, db).SetPParams(
-		pparamsCbor, 100, performanceEpoch, eras.ShelleyEraDesc.Id, nil,
+		pparamsCbor, performanceSlot, performanceEpoch, eras.ShelleyEraDesc.Id, nil,
 	))
 	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
 		Epoch:        potsEpoch,
 		Reserves:     100_000_000,
 		Fees:         1_000,
-		CapturedSlot: 200,
+		CapturedSlot: potsSlot,
 	}, nil))
 
 	var poolInputs []*models.RewardPoolInput
 	var stakeInputs []*models.RewardStakeInput
+	var accounts []AccountChange
 	var totalActiveStake uint64
-	var totalDelegators uint64
+	var memberIndex uint64
 
-	for p := range poolCount {
+	for p, delegatorsPerPool := range members {
 		poolKey := chunkedFixtureCredential(0x40, uint64(p)+1)
 		rewardAccount := chunkedFixtureCredential(0x50, uint64(p)+1)
 		var poolID lcommon.PoolKeyHash
@@ -257,17 +463,14 @@ func seedMultiPoolRewardInputs(
 				context.Background(),
 				poolID,
 				1,
-				140+uint64(p), //nolint:gosec // the fixture has few pools
+				firstMintedSlot+uint64(p),
 				nil,
 			),
 		)
-		require.NoError(
-			t,
-			seedCreateAccount(t, db, context.Background(), nil, &models.Account{
-				StakingKey: rewardAccount,
-				Active:     true,
-			}),
-		)
+		accounts = append(accounts, AccountChange{Account: models.Account{
+			StakingKey: rewardAccount,
+			Active:     true,
+		}})
 
 		ownerStake := uint64(500)
 		delegatedStake := ownerStake
@@ -279,22 +482,17 @@ func seedMultiPoolRewardInputs(
 			Stake:         types.Uint64(ownerStake),
 			Owner:         true,
 			Registered:    true,
-			CapturedSlot:  100,
-			BoundarySlot:  100,
+			CapturedSlot:  performanceSlot,
+			BoundarySlot:  performanceSlot,
 		})
-		totalDelegators++
 
 		for d := range delegatorsPerPool {
-			member := chunkedFixtureCredential(
-				0x60, uint64(p)*uint64(delegatorsPerPool)+uint64(d)+1,
-			)
-			require.NoError(
-				t,
-				seedCreateAccount(t, db, context.Background(), nil, &models.Account{
-					StakingKey: member,
-					Active:     true,
-				}),
-			)
+			memberIndex++
+			member := chunkedFixtureCredential(0x60, memberIndex)
+			accounts = append(accounts, AccountChange{Account: models.Account{
+				StakingKey: member,
+				Active:     true,
+			}})
 			stake := uint64(100 + d*7)
 			stakeInputs = append(stakeInputs, &models.RewardStakeInput{
 				Epoch:         rewardSnapshotEpoch,
@@ -303,11 +501,10 @@ func seedMultiPoolRewardInputs(
 				StakingKey:    member,
 				Stake:         types.Uint64(stake),
 				Registered:    true,
-				CapturedSlot:  100,
-				BoundarySlot:  100,
+				CapturedSlot:  performanceSlot,
+				BoundarySlot:  performanceSlot,
 			})
 			delegatedStake += stake
-			totalDelegators++
 		}
 
 		poolInputs = append(poolInputs, &models.RewardPoolInput{
@@ -323,8 +520,8 @@ func seedMultiPoolRewardInputs(
 			DelegatedStake: types.Uint64(delegatedStake),
 			OwnerStake:     types.Uint64(ownerStake),
 			DelegatorCount: uint64(delegatorsPerPool) + 1,
-			CapturedSlot:   100,
-			BoundarySlot:   100,
+			CapturedSlot:   performanceSlot,
+			BoundarySlot:   performanceSlot,
 		})
 		totalActiveStake += delegatedStake
 	}
@@ -339,14 +536,15 @@ func seedMultiPoolRewardInputs(
 		)
 	})
 
+	fxSeed(t, db, LedgerChanges{Accounts: accounts})
 	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
 		Epoch:            rewardSnapshotEpoch,
 		SnapshotType:     "mark",
 		TotalActiveStake: types.Uint64(totalActiveStake),
-		TotalPoolCount:   uint64(poolCount),
-		TotalDelegators:  totalDelegators,
-		CapturedSlot:     100,
-		BoundarySlot:     100,
+		TotalPoolCount:   uint64(len(poolInputs)),
+		TotalDelegators:  uint64(len(stakeInputs)),
+		CapturedSlot:     performanceSlot,
+		BoundarySlot:     performanceSlot,
 		ProtocolVersion:  protocolMajor,
 	}, nil))
 	require.NoError(t, seedDB(t, db).SaveRewardPoolInputs(poolInputs, nil))
@@ -409,52 +607,72 @@ func snapshotRewardPrecomputeOutputs(
 	}
 }
 
-// TestChunkedRewardPrecomputeMatchesAcrossChunkSizes proves the chunked
-// precompute's persisted result -- pool outputs, account outputs, and the
-// reward_ada_pots.Rewards marker -- is exactly the same regardless of how
-// many pools are processed per chunk, including a single chunk covering the
-// whole pool set (the pre-chunking shape). This is the ledger-level
-// counterpart to ledger/rewards' TestChunkedRewardSplitMatchesCalculate: that
-// test proves the arithmetic is batch-size invariant, this one proves the
-// persisted database state is too.
-func TestChunkedRewardPrecomputeMatchesAcrossChunkSizes(t *testing.T) {
+// TestChunkedRewardPrecomputeUsesProductionBudgets reaches both chunk
+// limits with real reward pool and stake inputs. Running the same chunks
+// together in a boundary transaction must produce the same persisted result
+// as committing each chunk separately in the background.
+func TestChunkedRewardPrecomputeUsesProductionBudgets(t *testing.T) {
 	t.Parallel()
 
 	const (
 		rewardSnapshotEpoch = uint64(1)
 		potsEpoch           = uint64(3)
-		eventBoundarySlot   = uint64(200)
+		newEpoch            = rewardSnapshotEpoch + 3
+		capturedSlot        = uint64(200)
+		boundarySlot        = uint64(1_200)
 	)
-	poolCount, delegatorsPerPool := 4, 2
-
-	var reference rewardPrecomputeOutputsSnapshot
-	for i, chunkSize := range []int{1, 3, 100} {
-		ls, db := seedMultiPoolRewardPrecomputeFixture(
-			t, poolCount, delegatorsPerPool, 7,
-		)
-		ls.rewardPrecomputeChunkPoolsOverride = chunkSize
-
-		require.NoError(t, ls.runChunkedStakeRewardPrecompute(
-			rewardSnapshotEpoch+3, eventBoundarySlot, 1_200,
-		))
-
-		snapshot := snapshotRewardPrecomputeOutputs(
-			t, db, rewardSnapshotEpoch, potsEpoch,
-		)
-		require.Len(t, snapshot.poolOutputs, poolCount)
-		require.Len(
-			t, snapshot.accountOutputs, poolCount*(delegatorsPerPool+1),
-		)
-		if i == 0 {
-			reference = snapshot
-			continue
-		}
-		require.Equal(
-			t, reference, snapshot,
-			"chunk size %d produced a different result than chunk size 1",
-			chunkSize,
-		)
+	members := make([]int, rewardTestPoolLimit+2)
+	for i := range members {
+		members[i] = 1
 	}
+	members[0] = 4_999 // The pool owner makes exactly 5,000 delegators.
+	fixture := func() (*LedgerState, *database.Database, *epochengine.StakeRewardPrecomputeRound) {
+		ls, db := newRewardCalculationTestLedgerWithSupply(t, 1_000_000_000)
+		seedMultiPoolRewardMemberCounts(t, db, members, 7)
+		round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+			newEpoch, capturedSlot, boundarySlot,
+		)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return ls, db, round
+	}
+	ls, db, round := fixture()
+	firstPool := round.PoolInputs[0].PoolKeyHash
+	inputs, err := ls.ledgerDB().GetRewardStakeInputsInPoolKeyHashRange(
+		rewardSnapshotEpoch, firstPool, firstPool, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, inputs, 5_000)
+	for _, completed := range []int{1, rewardTestPoolLimit + 1, len(members)} {
+		done, err := ls.stakeRewardPrecomputeChunkStep(round)
+		require.NoError(t, err)
+		require.Equal(t, completed == len(members), done)
+		cursor, err := epochengine.LoadRewardPrecomputeCursor(
+			ls.ledgerDB(), nil, rewardSnapshotEpoch,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, cursor)
+		require.Equal(t, completed, cursor.CompletedPools)
+		require.Equal(t, done, cursor.Done)
+		pools, err := ls.ledgerDB().GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
+		require.NoError(t, err)
+		require.Len(t, pools, completed)
+	}
+
+	inline, inlineDB, inlineRound := fixture()
+	txn := inline.ledgerDB().Begin(t.Context(), true)
+	require.NoError(t, inline.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+		done, err := inline.engine().StakeRewardPrecomputeChunksInTxn(
+			t.Context(), txn, inlineRound, 0,
+		)
+		require.NoError(t, err)
+		require.True(t, done)
+		return nil
+	}))
+	require.Equal(t,
+		snapshotRewardPrecomputeOutputs(t, inlineDB, rewardSnapshotEpoch, potsEpoch),
+		snapshotRewardPrecomputeOutputs(t, db, rewardSnapshotEpoch, potsEpoch),
+	)
 }
 
 // TestChunkedRewardPrecomputeMatchesMonolithicCalculation proves the
@@ -477,7 +695,7 @@ func TestChunkedRewardPrecomputeMatchesMonolithicCalculation(t *testing.T) {
 		capturedSlot        = uint64(200)
 		boundarySlot        = uint64(1_200)
 	)
-	poolCount, delegatorsPerPool := 5, 2
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
 
 	monolithic, monolithicDB := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
@@ -499,7 +717,6 @@ func TestChunkedRewardPrecomputeMatchesMonolithicCalculation(t *testing.T) {
 	chunked, chunkedDB := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	chunked.rewardPrecomputeChunkPoolsOverride = 3
 	require.NoError(t, chunked.runChunkedStakeRewardPrecompute(
 		newEpoch, capturedSlot, boundarySlot,
 	))
@@ -524,12 +741,11 @@ func TestChunkedRewardPrecomputeResumesAfterInterruption(t *testing.T) {
 		potsEpoch           = uint64(3)
 		eventBoundarySlot   = uint64(200)
 	)
-	poolCount, delegatorsPerPool := 5, 2
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
 
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 
 	// Drive exactly one chunk step directly and stop, rather than running
 	// the full loop: a process crash always lands between two committed
@@ -552,7 +768,7 @@ func TestChunkedRewardPrecomputeResumesAfterInterruption(t *testing.T) {
 	require.Len(
 		t,
 		partialPoolOutputs,
-		2,
+		rewardTestPoolLimit,
 		"only the first chunk should have committed",
 	)
 
@@ -564,7 +780,7 @@ func TestChunkedRewardPrecomputeResumesAfterInterruption(t *testing.T) {
 	)
 
 	// Resume: a fresh call (as a restarted process's first attempt would
-	// make) must continue from the cursor rather than recomputing pools 1-2.
+	// make) must continue from the cursor rather than recomputing the first chunk.
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		rewardSnapshotEpoch+3, eventBoundarySlot, 1_200,
 	))
@@ -582,7 +798,6 @@ func TestChunkedRewardPrecomputeResumesAfterInterruption(t *testing.T) {
 	uninterrupted, uninterruptedDB := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	uninterrupted.rewardPrecomputeChunkPoolsOverride = 2
 	require.NoError(t, uninterrupted.runChunkedStakeRewardPrecompute(
 		rewardSnapshotEpoch+3, eventBoundarySlot, 1_200,
 	))
@@ -607,12 +822,11 @@ func TestChunkedRewardPrecomputeAdoptsCursorCapturedSlot(t *testing.T) {
 		firstSlot           = uint64(200)
 		laterSlot           = uint64(300)
 	)
-	poolCount, delegatorsPerPool := 5, 2
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
 
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 
 	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
 		newEpoch, firstSlot, boundarySlot,
@@ -664,12 +878,11 @@ func TestChunkedRewardPrecomputeRestartKeepsRoundSlot(t *testing.T) {
 		firstSlot           = uint64(200)
 		laterSlot           = uint64(300)
 	)
-	poolCount, delegatorsPerPool := 5, 2
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
 
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 
 	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
 		newEpoch, firstSlot, boundarySlot,
@@ -679,9 +892,7 @@ func TestChunkedRewardPrecomputeRestartKeepsRoundSlot(t *testing.T) {
 	done, err := ls.stakeRewardPrecomputeChunkStep(round)
 	require.NoError(t, err)
 	require.False(t, done)
-	require.NoError(t, epochengine.DeleteUncreditedRewardOutputs(
-		seedDB(t, db), nil, rewardSnapshotEpoch,
-	))
+	deleteRewardOutputsKeepingCursor(t, ls, rewardSnapshotEpoch)
 
 	resumed, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
 		newEpoch, laterSlot, boundarySlot,
@@ -710,12 +921,11 @@ func TestEpochBoundaryReusesBackgroundChunkAtOneSlot(t *testing.T) {
 		boundarySlot        = uint64(1_200)
 		backgroundSlot      = uint64(200)
 	)
-	poolCount, delegatorsPerPool := 5, 2
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
 
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 
 	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
 		newEpoch, backgroundSlot, boundarySlot,
@@ -764,7 +974,7 @@ func TestChunkedRewardPrecomputeRestartsOnInputFingerprintChange(t *testing.T) {
 		newEpoch            = rewardSnapshotEpoch + 3
 		capturedSlot        = uint64(200)
 		boundarySlot        = uint64(1_200)
-		poolCount           = 4
+		poolCount           = rewardTestPoolLimit + 1
 		delegatorsPerPool   = 2
 	)
 	mutateInput := func(t *testing.T, db *database.Database) {
@@ -781,7 +991,6 @@ func TestChunkedRewardPrecomputeRestartsOnInputFingerprintChange(t *testing.T) {
 		db *database.Database,
 	) rewardPrecomputeOutputsSnapshot {
 		t.Helper()
-		ls.rewardPrecomputeChunkPoolsOverride = 2
 		round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
 			newEpoch, capturedSlot, boundarySlot,
 		)
@@ -798,7 +1007,6 @@ func TestChunkedRewardPrecomputeRestartsOnInputFingerprintChange(t *testing.T) {
 	resumed, resumedDB := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	resumed.rewardPrecomputeChunkPoolsOverride = 2
 	oldRound, ok, err := resumed.engine().ResolveStakeRewardPrecomputeRound(
 		newEpoch, capturedSlot, boundarySlot,
 	)
@@ -820,7 +1028,7 @@ func TestChunkedRewardPrecomputeRestartsOnInputFingerprintChange(t *testing.T) {
 	require.True(t, ok)
 	require.NotEqual(t, oldCursor.InputFingerprint, newRound.InputFingerprint)
 	got := buildChangedPartial(t, resumed, resumedDB)
-	require.Len(t, got.poolOutputs, 2, "changed inputs must discard old chunk progress")
+	require.Len(t, got.poolOutputs, rewardTestPoolLimit, "changed inputs must discard old chunk progress")
 
 	reference, referenceDB := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
@@ -837,13 +1045,12 @@ func TestChunkedRewardPrecomputeRestartsOnInactivityWindowChange(t *testing.T) {
 		newEpoch            = rewardSnapshotEpoch + 3
 		capturedSlot        = uint64(200)
 		boundarySlot        = uint64(1_200)
-		poolCount           = 4
+		poolCount           = rewardTestPoolLimit + 1
 		delegatorsPerPool   = 2
 	)
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 	ls.config.DelegatorInactivityEnabled = true
 	ls.config.DelegatorInactivity = 5
 
@@ -889,14 +1096,13 @@ func TestChunkedRewardPrecomputeRestartsOnInactivityWindowChange(t *testing.T) {
 		rewardSnapshotEpoch, nil,
 	)
 	require.NoError(t, err)
-	require.Len(t, poolOutputs, 2, "restarting must discard the prior completed outputs")
+	require.Len(t, poolOutputs, rewardTestPoolLimit, "restarting must discard the prior completed outputs")
 }
 
 // TestChunkedRewardPrecomputeRestartsOnGenerationChange proves the other
 // half of "repairable": a rollback that bumps rewardInputGeneration between
 // two chunks must not let the next chunk keep extending the abandoned run,
-// and a later resumption attempt must discard the abandoned generation's
-// partial rows rather than mixing them with the new one's.
+// and a fresh attempt must finish using a newly resolved round.
 func TestChunkedRewardPrecomputeRestartsOnGenerationChange(t *testing.T) {
 	t.Parallel()
 
@@ -905,20 +1111,22 @@ func TestChunkedRewardPrecomputeRestartsOnGenerationChange(t *testing.T) {
 		potsEpoch           = uint64(3)
 		eventBoundarySlot   = uint64(200)
 	)
-	poolCount, delegatorsPerPool := 4, 2
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
 
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 
-	stopped := false
-	ls.rewardPrecomputeChunkHook = func(processed, total int) {
-		if !stopped {
-			stopped = true
-			ls.rewardInputGeneration.Add(1)
-		}
+	ldb := ls.ledgerDB()
+	ls.ldb = &rewardPrecomputeDB{
+		LedgerDB: ldb,
+		onCursorCommit: func(cursor epochengine.RewardPrecomputeCursor) {
+			if !cursor.Done && cursor.CompletedPools == rewardTestPoolLimit {
+				ls.rewardInputGeneration.Add(1)
+			}
+		},
 	}
+
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		rewardSnapshotEpoch+3, eventBoundarySlot, 1_200,
 	))
@@ -928,15 +1136,14 @@ func TestChunkedRewardPrecomputeRestartsOnGenerationChange(t *testing.T) {
 	// exactly the first chunk's rows on disk and no completion marker.
 	partial, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
 	require.NoError(t, err)
-	require.Len(t, partial, 2)
+	require.Len(t, partial, rewardTestPoolLimit)
 	pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
 	require.NoError(t, err)
 	require.Equal(t, types.Uint64(0), pots.Rewards)
 
-	// A fresh attempt at the current (post-bump) generation must discard the
-	// abandoned generation's rows and produce a complete, correct result --
-	// not 2 stale rows plus 4 fresh ones.
-	ls.rewardPrecomputeChunkHook = nil
+	// A fresh attempt resolves the reward inputs under the new generation
+	// and completes the round.
+	ls.ldb = ldb
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		rewardSnapshotEpoch+3, eventBoundarySlot, 1_200,
 	))
@@ -993,7 +1200,6 @@ func TestChunkedRewardPrecomputeFinishesDegenerateRound(t *testing.T) {
 	require.NotNil(t, wantState)
 
 	chunked, chunkedDB := degenerate(t)
-	chunked.rewardPrecomputeChunkPoolsOverride = 3
 	require.NoError(t, chunked.runChunkedStakeRewardPrecompute(
 		newEpoch, capturedSlot, boundarySlot,
 	))
@@ -1075,7 +1281,6 @@ func TestChunkedRewardPrecomputeLeavesCreditedRoundOutputs(t *testing.T) {
 	ls, db := seedMultiPoolRewardPrecomputeFixture(
 		t, poolCount, delegatorsPerPool, 7,
 	)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		newEpoch, capturedSlot, boundarySlot,
 	))

@@ -20,12 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -41,13 +43,26 @@ func epochStakeLabel(epoch uint64) (uint64, bool) {
 	return epoch - 1, true
 }
 
+// activeStakeLabel is epochStakeLabel for the routes whose schema has no null
+// active stake: they read the genesis snapshot (label 0) in epoch 0. Every
+// current-epoch active stake goes through it so that it agrees with
+// /epochs/{current} and /pools/{id}/history.
+func activeStakeLabel(epoch uint64) uint64 {
+	label, _ := epochStakeLabel(epoch)
+	return label
+}
+
 // epochInfoFor assembles the Blockfrost epoch summary for an epoch row. The
 // slot range is capped at tipSlot so the current epoch reports only what has
-// been synced.
+// been synced. With requireBlocks it reports ErrHistoryNotRetained when
+// block_nonce no longer holds every block of that range: the block figures
+// come from block_nonce while the transaction figures do not, so the summary
+// would otherwise pair a zero or partial block_count with a complete tx_count.
 func (a *NodeAdapter) epochInfoFor(
 	ctx context.Context,
 	epoch models.Epoch,
 	tipSlot uint64,
+	requireBlocks bool,
 ) (EpochInfo, error) {
 	startTime, err := a.ledgerState.SlotToTime(epoch.StartSlot)
 	if err != nil {
@@ -68,6 +83,14 @@ func (a *NodeAdapter) epochInfoFor(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	if requireBlocks {
+		err := checkBlockHistoryRetained(db, txn, epoch.StartSlot, endSlot)
+		if err != nil {
+			return EpochInfo{}, fmt.Errorf(
+				"blocks of epoch %d: %w", epoch.EpochId, err,
+			)
+		}
+	}
 	meta := db.Metadata()
 	slotRanges, ok := meta.(metadata.SlotRangeStore)
 	if !ok {
@@ -143,6 +166,16 @@ func (a *NodeAdapter) epochInfoFor(
 			err,
 		)
 	}
+	if epoch.StartSlot == 0 {
+		genesisCount, genesisOutput, err := a.genesisTransactionTotals(
+			ctx, txn,
+		)
+		if err != nil {
+			return EpochInfo{}, err
+		}
+		txCount -= genesisCount
+		output.Sub(output, genesisOutput)
+	}
 	var activeStake *string
 	if label, ok := epochStakeLabel(epoch.EpochId); ok {
 		summary, err := meta.GetEpochSummary(label, txn.Metadata())
@@ -170,6 +203,37 @@ func (a *NodeAdapter) epochInfoFor(
 		Fees:           strconv.FormatUint(fees, 10),
 		ActiveStake:    activeStake,
 	}, nil
+}
+
+// genesisTransactionTotals returns the number and output of the genesis
+// transactions: the genesis UTxO entries, which Dingo stores as transactions
+// at slot 0 of a synthetic block keyed by the Byron genesis hash. db-sync
+// records them in a genesis block that belongs to no epoch, so epoch 0's
+// transaction count and output leave them out. Without a Byron genesis hash
+// no genesis transactions were written.
+func (a *NodeAdapter) genesisTransactionTotals(
+	ctx context.Context,
+	txn *database.Txn,
+) (int, *big.Int, error) {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesisHash == "" {
+		return 0, new(big.Int), nil
+	}
+	hash, err := ledger.GenesisBlockHash(cfg)
+	if err != nil {
+		return 0, nil, err
+	}
+	totals, err := a.db().GetBlockTransactionTotals(ctx, hash[:], txn)
+	if err != nil {
+		return 0, nil, fmt.Errorf("get genesis transaction totals: %w", err)
+	}
+	output, ok := new(big.Int).SetString(totals.Output, 10)
+	if !ok {
+		return 0, nil, fmt.Errorf(
+			"decode genesis transaction output %q", totals.Output,
+		)
+	}
+	return totals.TxCount, output, nil
 }
 
 // reachedEpoch loads an epoch row and reports ErrEpochNotFound for an epoch
@@ -212,7 +276,7 @@ func (a *NodeAdapter) Epoch(
 	if err != nil {
 		return EpochInfo{}, err
 	}
-	return a.epochInfoFor(ctx, row, tip.Point.Slot)
+	return a.epochInfoFor(ctx, row, tip.Point.Slot, true)
 }
 
 // currentEpochNumber is the epoch containing the synced tip.
@@ -236,8 +300,10 @@ func (a *NodeAdapter) currentEpochNumberAt(
 }
 
 // epochWindow resolves a page of epoch numbers on one side of epoch: the
-// first number of the page, how many it holds, and the size of the whole
-// window. A page past the end of the window holds none.
+// lowest number of the page, how many it holds, and the size of the whole
+// window. A page past the end of the window holds none. Blockfrost pages the
+// preceding epochs nearest first but lists each page in ascending order, so
+// a page before epoch ends just below the epochs that earlier pages took.
 func epochWindow(
 	epoch uint64,
 	current uint64,
@@ -264,7 +330,7 @@ func epochWindow(
 	if after {
 		return epoch + 1 + skipped, count, total
 	}
-	return epoch - 1 - skipped, count, total
+	return epoch - skipped - nonNegativeUint64(count), count, total
 }
 
 // saturatingInt converts v to int, stopping at the largest value a count in
@@ -306,14 +372,11 @@ func (a *NodeAdapter) epochsAround(
 	tipSlot := tip.Point.Slot
 	for i := range count {
 		number := first + uint64(i)
-		if !after {
-			number = first - uint64(i)
-		}
 		row, err := a.reachedEpoch(ctx, number)
 		if err != nil {
 			return nil, 0, err
 		}
-		info, err := a.epochInfoFor(ctx, row, tipSlot)
+		info, err := a.epochInfoFor(ctx, row, tipSlot, true)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -331,7 +394,8 @@ func (a *NodeAdapter) EpochsAfter(
 	return a.epochsAround(ctx, epoch, true, params)
 }
 
-// EpochsBefore returns the epochs preceding epoch, nearest first.
+// EpochsBefore returns a page of the epochs preceding epoch. Pages run
+// nearest first; each page is in ascending order.
 func (a *NodeAdapter) EpochsBefore(
 	ctx context.Context,
 	epoch uint64,

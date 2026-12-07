@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/config"
@@ -327,6 +328,8 @@ func aggregatorTestConfig(t *testing.T) *config.Config {
 		[]byte("aggregator-test-operator-token-0123456789\n"),
 		0o600,
 	))
+	stakeFile := filepath.Join(dir, "stake.json")
+	require.NoError(t, os.WriteFile(stakeFile, []byte(`{"pool1":{"stake":100,"verification_key":"`+strings.Repeat("ab", 96)+`"}}`), 0o600))
 	cfg.Mithril.Server.Aggregator = config.MithrilAggregatorConfig{
 		Enabled:               true,
 		Epoch:                 10,
@@ -334,6 +337,7 @@ func aggregatorTestConfig(t *testing.T) *config.Config {
 		M:                     40,
 		PhiF:                  0.5,
 		GenesisSigningKeyFile: keyFile,
+		StakeDistributionFile: stakeFile,
 		OperatorTokenFile:     tokenFile,
 	}
 	return cfg

@@ -55,10 +55,14 @@ WITH RECURSIVE n(i) AS (
 )
 INSERT INTO utxo
     (id, tx_id, output_idx, credential_tag, staking_key,
-     added_slot, deleted_slot, amount)
-SELECT i, i, 0, 0, randomblob(28), 1,
-       CASE WHEN i %% 5 = 0 THEN i ELSE 0 END, '1'
+     added_slot, amount)
+SELECT i, i, 0, 0, randomblob(28), 1, '1'
 FROM n`, assetPlanUtxos))
+	exec(fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 5 UNION ALL SELECT i + 5 FROM n WHERE i + 5 <= %d
+)
+INSERT INTO utxo_spend (utxo_id, slot) SELECT i, i FROM n`, assetPlanUtxos))
 	exec(fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
@@ -84,7 +88,7 @@ SELECT i, (i * 13) %% %d + 1, '3' FROM n WHERE (i * 13) %% %d <> (i * 7) %% %d`,
 		assetPlanAssets))
 	if analyze {
 		_, err := store.OptimizePlannerStatsContext(
-			t.Context(), PlannerStatsTriggerPeriodic,
+			t.Context(), PlannerStatsTriggerStartup,
 		)
 		require.NoError(t, err)
 	}
@@ -96,8 +100,7 @@ SELECT i, (i * 13) %% %d + 1, '3' FROM n WHERE (i * 13) %% %d <> (i * 7) %% %d`,
 	return store, policy, name
 }
 
-// An asset read reached the live UTxO set through
-// idx_utxo_deleted_payment_script (deleted_slot = 0) and probed the holdings
+// An asset read could reach the live UTxO set first and probe the holdings
 // once per live output, whatever few outputs held the asset. With the
 // statistics a running node keeps, and with none, every asset read must
 // resolve the asset's holdings first and reach utxo by primary key.
@@ -108,9 +111,9 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 		t.Run(fmt.Sprintf("analyze=%t", analyze), func(t *testing.T) {
 			t.Parallel()
 			store, policy, name := newAssetPlanStore(t, analyze)
-			holders := assetHolderGroups("sqlite")
+			holders := assetHolderGroups()
 			batch, batchArgs := assetQuantitiesQuery(
-				"sqlite", "dingo_uint64_sum(h.amount)",
+				store.assetQuantitySum(),
 				[]models.MintedAsset{
 					{PolicyId: policy, Name: name},
 					{PolicyId: policy, Name: append([]byte{}, 'x')},
@@ -123,25 +126,22 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 				args  []any
 			}{
 				{"asset quantity", assetQuantityQuery(
-					"sqlite", "dingo_uint64_sum(h.amount)",
+					store.assetQuantitySum(),
 				), []any{policy, name}},
 				{"asset quantities", batch, batchArgs},
 				{"asset holder address check",
-					assetHolderAddressCheckQuery("sqlite"),
+					assetHolderAddressCheckQuery(),
 					[]any{policy, name}},
 				{"asset holders count",
 					`SELECT COUNT(*) FROM (SELECT 1` + holders +
 						`) AS holders`, []any{policy, name}},
 				{"asset holders page",
-					`SELECT ua.address, dingo_uint64_sum(a.amount)` +
-						` AS quantity` + holders +
-						` ORDER BY quantity DESC, ua.address DESC` +
-						` LIMIT ? OFFSET ?`,
+					store.assetHolderPageQuery(true),
 					[]any{policy, name, 10, 0}},
-				{"live utxos by asset", liveUtxosByAssetQuery("sqlite"),
+				{"live utxos by asset", liveUtxosByAssetQuery(),
 					[]any{policy, name}},
 				{"live utxos by asset policy",
-					liveUtxosByAssetPolicyQuery("sqlite"),
+					liveUtxosByAssetPolicyQuery(),
 					[]any{policy}},
 			}
 			for _, read := range reads {

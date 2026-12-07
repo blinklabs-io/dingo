@@ -22,6 +22,10 @@
 // layer. This keeps event traffic explicit without forcing every
 // query through the bus.
 //
+// Each named chain instance owns a separate EventBus. Event type strings are
+// therefore scoped to that instance: publishing a type on one chain cannot
+// reach subscribers on another chain, even when the type strings match.
+//
 // # Publishing
 //
 //	eventBus.Publish(
