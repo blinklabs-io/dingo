@@ -164,8 +164,23 @@ func TestLocaltxmonitorMeasuresCapacity(t *testing.T) {
 			capacity: 2 * previewBlockTxBytes,
 		},
 		{
-			name:     "nil parameters pointer",
+			name:     "nil alonzo parameters pointer",
+			pparams:  (*alonzo.AlonzoProtocolParameters)(nil),
+			capacity: 2 * previewBlockTxBytes,
+		},
+		{
+			name:     "nil babbage parameters pointer",
+			pparams:  (*babbage.BabbageProtocolParameters)(nil),
+			capacity: 2 * previewBlockTxBytes,
+		},
+		{
+			name:     "nil conway parameters pointer",
 			pparams:  (*conway.ConwayProtocolParameters)(nil),
+			capacity: 2 * previewBlockTxBytes,
+		},
+		{
+			name:     "nil dijkstra parameters pointer",
+			pparams:  (*dijkstra.DijkstraProtocolParameters)(nil),
 			capacity: 2 * previewBlockTxBytes,
 		},
 	}

@@ -238,13 +238,16 @@ func TestAdmissionRecordsTransactionMeasures(t *testing.T) {
 		require.Zero(t, gotParent.ReferenceScriptsBytes,
 			"a script the transaction creates is not one it references")
 
+		var inSnapshot bool
 		for _, tx := range m.Transactions() {
 			if tx.Hash == child.Hash().String() {
+				inSnapshot = true
 				require.Equal(t, got.ReferenceScriptsBytes,
 					tx.ReferenceScriptsBytes,
 					"snapshots carry the measures")
 			}
 		}
+		require.True(t, inSnapshot, "child appears in snapshots")
 	})
 }
 
