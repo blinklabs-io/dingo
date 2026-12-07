@@ -1430,7 +1430,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyStakePoolsQuery:
 		return ls.queryShelleyStakePools(ctx, at, txn)
 	case *olocalstatequery.ShelleyDRepStateQuery:
-		return ls.queryShelleyDRepState(ctx, q.Credentials.Items(), at, txn)
+		return ledgerDRepStateReply(
+			ls.queryShelleyDRepState(ctx, q.Credentials.Items(), at, txn),
+		)
 	case *olocalstatequery.ShelleyAccountStateQuery:
 		return ls.queryShelleyAccountState(ctx, at, txn)
 	case *olocalstatequery.ShelleyStakeSnapshotsQuery:
@@ -2673,9 +2675,8 @@ func (ls *LedgerState) queryShelleyAccountState(
 }
 
 // drepDelegators returns the stake credentials currently delegating their
-// voting power to the given DRep, as the wire type, in canonical (tag, hash)
-// order so the resulting CBOR set (tag 258) is canonical — cardano clients
-// reject an unsorted set with "Canonicity violation".
+// voting power to the given DRep, as the wire type. encodeDRepStateMap writes
+// them in the ledger's Credential order.
 func (ls *LedgerState) drepDelegators(
 	ctx context.Context,
 	drep *models.Drep,

@@ -622,3 +622,42 @@ func TestQueryShelleyRatifyStateAppliesCommitteeAndHardFork(t *testing.T) {
 	require.Equal(t, uint(11), pparams.ProtocolVersion.Major)
 	require.Equal(t, uint(0), pparams.ProtocolVersion.Minor)
 }
+
+// TestQueryShelleyDRepStateWireUsesLedgerOrder pins GetDRepState to the
+// ledger's layout: the DReps and each one's delegator set in Credential's Ord
+// order, script hashes before key hashes.
+func TestQueryShelleyDRepStateWireUsesLedgerOrder(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 100})
+	keyDRep, scriptDRep := stakeCred28(0xc1), stakeCred28(0xc2)
+	for _, drep := range []*models.Drep{
+		{Credential: keyDRep, Active: true, AddedSlot: 10, ExpiryEpoch: 9},
+		{
+			Credential: scriptDRep, CredentialTag: 1, Active: true,
+			AddedSlot: 10, ExpiryEpoch: 9,
+		},
+	} {
+		require.NoError(t, seedCreateDrep(t, db, t.Context(), nil, drep))
+	}
+	fxImportAccount(t, db, &models.Account{
+		StakingKey: stakeCred28(0xa1), Drep: keyDRep,
+		DrepType: models.DrepTypeAddrKeyHash, Active: true, AddedSlot: 20,
+	})
+	fxImportAccount(t, db, &models.Account{
+		StakingKey: stakeCred28(0xa2), CredentialTag: 1, Drep: keyDRep,
+		DrepType: models.DrepTypeAddrKeyHash, Active: true, AddedSlot: 20,
+	})
+	wire := queryWire(t, ls, &olocalstatequery.ShelleyDRepStateQuery{
+		Credentials: cbor.NewSetType([]lcommon.Credential{}, true),
+	})
+	scriptAt := strings.Index(wire, "8201581c"+strings.Repeat("c2", 28))
+	keyAt := strings.Index(wire, "8200581c"+strings.Repeat("c1", 28))
+	require.Positive(t, scriptAt, wire)
+	require.Greater(t, keyAt, scriptAt, wire)
+	require.Contains(t, wire,
+		"d90102"+"82"+
+			"8201581c"+strings.Repeat("a2", 28)+
+			"8200581c"+strings.Repeat("a1", 28),
+	)
+}

@@ -1551,9 +1551,19 @@ func drepStates(
 	result any,
 ) olocalstatequery.DRepStateResult {
 	t.Helper()
-	states, ok := result.([]any)[0].(olocalstatequery.DRepStateResult)
-	require.True(t, ok)
-	return states
+	switch reply := result.([]any)[0].(type) {
+	case olocalstatequery.DRepStateResult:
+		return reply
+	case cbor.RawMessage:
+		// Query answers with the ledger's encoding.
+		states := olocalstatequery.DRepStateResult{}
+		_, err := cbor.Decode(reply, &states)
+		require.NoError(t, err)
+		return states
+	default:
+		t.Fatalf("DRep state reply holds %T", reply)
+		return nil
+	}
 }
 
 func TestQueryShelleyDRepState_PinnedPointAnswersAtThatPoint(t *testing.T) {
