@@ -2,6 +2,7 @@ package apitracing
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -99,4 +101,51 @@ func TestHandlerUsesUnmatchedRouteForUnknownPath(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/secret//value", nil)
 	require.Equal(t, "/unmatched", route(mux, req))
 	require.Equal(t, "_OTHER", methodName("USER-METHOD"))
+}
+
+func TestHandlerForwardsFlushError(t *testing.T) {
+	flushErr := errors.New("client disconnected")
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, _ *http.Request) {
+		require.ErrorIs(t, http.NewResponseController(w).Flush(), flushErr)
+	})
+	response := &flushErrorRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		err:              flushErr,
+	}
+	Handler(mux, mux, "test-api").ServeHTTP(
+		response, httptest.NewRequest(http.MethodGet, "/stream", nil),
+	)
+}
+
+type flushErrorRecorder struct {
+	*httptest.ResponseRecorder
+	err error
+}
+
+func (w *flushErrorRecorder) FlushError() error { return w.err }
+
+func TestHandlerMarksPanicAsError(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /panic", func(http.ResponseWriter, *http.Request) {
+		panic("handler failed")
+	})
+	require.PanicsWithValue(t, "handler failed", func() {
+		Handler(mux, mux, "test-api").ServeHTTP(
+			httptest.NewRecorder(),
+			httptest.NewRequest(http.MethodGet, "/panic", nil),
+		)
+	})
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.Equal(t, codes.Error, spans[0].Status().Code)
 }

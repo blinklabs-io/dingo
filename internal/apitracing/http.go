@@ -59,13 +59,21 @@ func Handler(mux *http.ServeMux, handler http.Handler, service string) http.Hand
 		)
 		response := &responseWriter{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
-			span.SetAttributes(
-				attribute.Int("http.response.status_code", response.status),
-			)
-			if response.status >= http.StatusInternalServerError {
+			recovered := recover()
+			if recovered == nil || response.wroteHeader {
+				span.SetAttributes(
+					attribute.Int("http.response.status_code", response.status),
+				)
+			}
+			if recovered != nil {
+				span.SetStatus(codes.Error, "handler panic")
+			} else if response.status >= http.StatusInternalServerError {
 				span.SetStatus(codes.Error, http.StatusText(response.status))
 			}
 			span.End()
+			if recovered != nil {
+				panic(recovered)
+			}
 		}()
 		handler.ServeHTTP(response, r.WithContext(ctx))
 	})
@@ -88,20 +96,15 @@ func (w *responseWriter) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *responseWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.wroteHeader = true
-	}
-	return w.ResponseWriter.Write(p)
+func (w *responseWriter) Flush() {
+	_ = w.FlushError()
 }
 
-func (w *responseWriter) Flush() {
+func (w *responseWriter) FlushError() error {
 	if !w.wroteHeader {
 		w.wroteHeader = true
 	}
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
