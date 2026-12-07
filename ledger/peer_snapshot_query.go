@@ -243,6 +243,7 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 // leader election and GetPoolDistr2 read, holding only pools with at least
 // one delegator. It is the reference node's set snapshot (nesPd): dingo
 // persists only mark rows, and the mark row LeaderStakeSnapshotEpoch names
+// from the epoch rows txn sees
 // is the one StakeSnapshots reports as set. The reference node weighs ledger peers by this
 // distribution, not by live stake, so a pool first delegated after the
 // snapshot is not a ledger peer until a later snapshot carries it. The
@@ -255,8 +256,12 @@ func (ls *LedgerState) ledgerPeerPoolStake(
 	if err != nil {
 		return nil, err
 	}
+	snapshotEpoch, err := ls.leaderStakeSnapshotEpochInTxn(txn, epoch)
+	if err != nil {
+		return nil, err
+	}
 	snapshots, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
-		ls.LeaderStakeSnapshotEpoch(epoch),
+		snapshotEpoch,
 		snapshotTypeMark,
 		txn,
 	)

@@ -2371,6 +2371,21 @@ func (ls *LedgerState) LeaderStakeSnapshotEpoch(epoch uint64) uint64 {
 	return leaderStakeSnapshotEpochInCache(epoch, ls.epochCacheSnapshot())
 }
 
+// leaderStakeSnapshotEpochInTxn is LeaderStakeSnapshotEpoch against the epoch
+// rows txn sees. A query reading stake through txn must name the snapshot from
+// the same rows: the published cache is replaced by a rollback, so it can
+// disagree with a view opened before it.
+func (ls *LedgerState) leaderStakeSnapshotEpochInTxn(
+	txn ledgerdb.Txn,
+	epoch uint64,
+) (uint64, error) {
+	epochs, err := ls.ledgerDB().GetEpochs(txn)
+	if err != nil {
+		return 0, err
+	}
+	return leaderStakeSnapshotEpochInCache(epoch, epochs), nil
+}
+
 // verifyBlockLeaderEligibilityFromSnapshot checks the producer against the
 // Praos stake-derived leadership threshold for the block's slot. This enforces
 // the Cardano Blueprint requirement that header validation confirms

@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -190,4 +191,47 @@ func TestPoolRelayProviderWeighsByPoolDistribution(t *testing.T) {
 		3001: 1_000_000,
 		3002: 1_000_000,
 	}, stakeByPort)
+}
+
+// TestLedgerPeerPoolStakeReadsSnapshotEpochFromTxn covers a published epoch
+// cache that no longer matches the epoch rows a read transaction sees, as
+// after a rollback republishes it while a query view is open. The snapshot
+// epoch must follow the transaction's rows: here they run contiguously to
+// epoch 3, so the set snapshot is mark 2, while the stale cache jumps from
+// epoch 0 to 3 and would name mark 0.
+func TestLedgerPeerPoolStakeReadsSnapshotEpochFromTxn(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	stale := seedPeerStakePool(t, db, 0xB2, 3002, 1_000_000, 1, 0, true)
+	current := seedPeerStakePool(t, db, 0xA1, 3001, 0, 0, 0, false)
+	require.NoError(t, fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
+		Epoch:          2,
+		SnapshotType:   snapshotTypeMark,
+		PoolKeyHash:    current.Bytes(),
+		TotalStake:     dbtypes.Uint64(5_000_000),
+		DelegatorCount: 1,
+		CapturedSlot:   200,
+	}))
+	ls := newPoolDistr2Ledger(t, db)
+	seedEpochs(t, ls, map[uint64]uint64{0: 0, 100: 1, 200: 2, 300: 3})
+	tipHash := bytes.Repeat([]byte{0xEF}, 32)
+	seedBlockAtSlot(t, ls, 301, tipHash)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(301, tipHash),
+	}, nil))
+	ls.consensus.Store(&consensusSnapshot{
+		epochCache: []models.Epoch{
+			{EpochId: 0, StartSlot: 0, LengthInSlots: 100, EraId: eras.ConwayEraDesc.Id},
+			{EpochId: 3, StartSlot: 300, LengthInSlots: 100, EraId: eras.ConwayEraDesc.Id},
+		},
+	})
+
+	txn, release := ls.readTxn(t.Context(), nil)
+	defer release()
+	stake, err := ls.ledgerPeerPoolStake(txn)
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{
+		string(current.Bytes()): 5_000_000,
+	}, stake)
+	require.NotContains(t, stake, string(stale.Bytes()))
 }

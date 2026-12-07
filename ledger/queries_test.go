@@ -118,7 +118,7 @@ func TestPoolStakeDistribution_AsOfSlot_ReadsHistoricalEpochSnapshot(
 		}),
 	)
 
-	seedEpochs(t, ls, map[uint64]uint64{300: 3, 400: 4, 600: 6})
+	seedEpochs(t, ls, map[uint64]uint64{300: 3, 400: 4, 500: 5, 600: 6})
 	ls.currentEpoch = models.Epoch{EpochId: 6}
 	ls.publishSnapshotsLocked()
 	require.NoError(t, db.SetTip(ochainsync.Tip{

@@ -454,7 +454,11 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 		if !found {
 			return errEpochNotResolved(at)
 		}
-		if snap := ls.LeaderStakeSnapshotEpoch(targetEpoch); snap < poolFloor {
+		snap, err := ls.leaderStakeSnapshotEpochInTxn(txn, targetEpoch)
+		if err != nil {
+			return err
+		}
+		if snap < poolFloor {
 			return fmt.Errorf(
 				"%w: pinned slot %d needs the mark snapshot from epoch %d, "+
 					"below the pool-snapshot prune floor (epoch %d) a "+
