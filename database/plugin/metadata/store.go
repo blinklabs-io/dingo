@@ -692,6 +692,27 @@ type GovernanceStore interface {
 	// AlwaysNoConfidence). Types never delegated to are absent.
 	GetPredefinedDrepFirstSeenSlots(types.Txn) (map[uint64]uint64, error)
 
+	// IsDrepDelegationTarget reports whether any vote-delegation
+	// certificate names the key (tag 0) or script (tag 1) DRep credential.
+	// A credential that was delegated to but never registered has no drep
+	// row, yet Blockfrost still serves it as a DRep.
+	IsDrepDelegationTarget(
+		uint8, // credentialTag
+		[]byte, // credential
+		types.Txn,
+	) (bool, error)
+
+	// GetDrepRetirementSlot returns the slot of the deregistration
+	// certificate that retired a DRep: its latest deregistration, when that
+	// follows its latest registration by chain position. found is false when
+	// no deregistration certificate retired it, including a DRep whose drep
+	// row was made inactive without one (Mithril catch-up reconciliation).
+	GetDrepRetirementSlot(
+		credentialTag uint8,
+		credential []byte,
+		txn types.Txn,
+	) (slot uint64, found bool, err error)
+
 	// GetDrepLastRegistrationSlot returns the added_slot of the most
 	// recent registration certificate for the DRep credential, or 0
 	// when no registration certificate history exists. Blockfrost's
@@ -730,6 +751,19 @@ type GovernanceStore interface {
 	GetDrepLastRegistrationDeposits(
 		types.Txn,
 	) (map[string]uint64, error)
+
+	// GetDrepLastCertificateAnchors returns, for each DRep in credentials,
+	// the anchor carried by its most recent registration or update
+	// certificate, ordered by chain position, keyed by
+	// models.StakeCredentialRef.MapKey. Unlike the drep row, whose anchor is
+	// the ledger's and is empty once the DRep retires, this keeps the anchor
+	// in force when the DRep retired. A DRep with neither certificate is
+	// absent from the map; a certificate that carried no anchor yields an
+	// empty URL. One query serves a whole list page.
+	GetDrepLastCertificateAnchors(
+		credentials []models.StakeCredentialRef,
+		txn types.Txn,
+	) (map[string]models.DrepCertificateAnchor, error)
 
 	// CreateDrep inserts a Drep row directly. Used by callers (e.g.
 	// fixture seeding from outside the plugin packages) that already
@@ -2136,6 +2170,17 @@ type MetadataStore interface {
 	GetOffchainMetadataBatch(
 		sourceType string,
 		urls []string,
+		txn types.Txn,
+	) ([]models.OffchainMetadata, error)
+
+	// GetOffchainMetadataByPointers retrieves the cached documents for exact
+	// (url, hash) pointers under any of sourceTypes, so a caller resolving a
+	// page of pointers neither issues one query per pointer and source nor
+	// reads every other version cached at the same URL. Rows come back in no
+	// particular order, at most one per (source_type, url, hash).
+	GetOffchainMetadataByPointers(
+		sourceTypes []string,
+		pointers []models.OffchainMetadataPointer,
 		txn types.Txn,
 	) ([]models.OffchainMetadata, error)
 
@@ -3671,6 +3716,19 @@ type AddressTransactionIndexRebuilder interface {
 		context.Context,
 		func(context.Context, models.Transaction) ([]models.AddressTransaction, error),
 	) error
+}
+
+// DatumIndexer is the narrow optional capability used by a datum-only
+// IndexerDB profile. It records the inline and witness datums carried by a
+// transaction without writing the transaction's other API detail.
+type DatumIndexer interface {
+	IndexTransactionDatums(
+		lcommon.Transaction,
+		uint64,
+		types.Txn,
+	) error
+	DeleteDatumsAtOrAfterSlot(uint64, types.Txn) error
+	DeleteDatumsBeforeSlot(uint64, types.Txn) error
 }
 
 // ActivePayloadChecker is implemented by stores whose payload columns name

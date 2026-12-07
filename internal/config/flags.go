@@ -311,6 +311,12 @@ var flagSpecs = []flagSpec{
 		"",
 		"MCP API provider",
 	),
+	stringFlag(
+		"Plugins.API.Ogmios.Provider",
+		"ogmios-provider",
+		"",
+		"Ogmios API provider",
+	),
 	stringSliceFlag(
 		"CORSAllowedOrigins",
 		"cors-allowed-origins",

@@ -158,9 +158,7 @@ func TestGovernanceProposalStateRejectsWrongLengthAnchorHash(t *testing.T) {
 		ReturnAddress: append([]byte{0xe0}, make([]byte, 28)...),
 		GovActionCbor: []byte{0x80},
 	}
-	ls := &LedgerState{db: newTestDB(t)}
-	attachTestLiveSet(t, ls)
-	state, err := ls.governanceProposalState(context.Background(), proposal, lcommon.GovActionId{}, QueryPoint{}, nil)
+	state, err := governanceProposalState(proposal, lcommon.GovActionId{}, nil)
 	require.Error(t, err)
 	require.Equal(t, olocalstatequery.GovActionState{}, state)
 	require.Contains(t, err.Error(), "governance proposal anchor")

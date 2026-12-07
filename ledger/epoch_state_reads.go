@@ -86,48 +86,54 @@ type epochStateOps struct {
 	witnesses       []WitnessChange
 }
 
-// epochStateOpsOf copies batch's epoch state changes. The caller holds
-// utxoSetMu.
+// epochStateOpsOf returns views of batch's epoch state changes as they stand.
+// A batch's slices are only ever appended to, so a view clipped to its
+// current length keeps showing the same changes while later stages append
+// past it, and a reader's append to a view cannot write into the batch.
+// Copying them instead made every staged read cost as much as everything its
+// transaction had staged: a boundary that stages a reward output for each
+// delegator while reading each delegator's account went quadratic. The
+// caller holds utxoSetMu.
 func epochStateOpsOf(batch *utxoSetBatch) epochStateOps {
 	n := nonceOpsOf(batch)
 	return epochStateOps{
 		rollbackTo: n.rollbackTo,
-		epochs:     slices.Clone(batch.epochs),
-		snapshots:  slices.Clone(batch.snapshots),
-		summaries:  slices.Clone(batch.summaries),
+		epochs:     slices.Clip(batch.epochs),
+		snapshots:  slices.Clip(batch.snapshots),
+		summaries:  slices.Clip(batch.summaries),
 		eraSwitch:  batch.eraSwitch,
 
-		networkStates: slices.Clone(batch.networkStates),
-		donations:     slices.Clone(batch.donations),
-		pparams:       slices.Clone(batch.pparams),
-		accounts:      slices.Clone(batch.accounts),
-		rewardRecords: slices.Clone(batch.rewardRecords),
-		dreps:         slices.Clone(batch.dreps),
-		drepLinks:     slices.Clone(batch.drepLinks),
-		dormancy:      slices.Clone(batch.dormancy),
-		pools:         slices.Clone(batch.pools),
-		poolEvents:    slices.Clone(batch.poolEvents),
-		stakeEvents:   slices.Clone(batch.stakeEvents),
-		delegations:   slices.Clone(batch.delegations),
-		drepDeposits:  slices.Clone(batch.drepDeposits),
-		genesisDelegs: slices.Clone(batch.genesisDelegs),
-		mirCerts:      slices.Clone(batch.mirCerts),
-		rewardOutputs: slices.Clone(batch.rewardOutputs),
-		rewardRounds:  slices.Clone(batch.rewardRounds),
-		postSnapshot:  slices.Clone(batch.postSnapshot),
-		opCerts:       slices.Clone(batch.opCerts),
-		rewardBlocks:  slices.Clone(batch.rewardBlocks),
-		rewardInputs:  slices.Clone(batch.rewardInputs),
-		rewardDerived: slices.Clone(batch.rewardDerived),
-		committee:     slices.Clone(batch.committee),
-		proposals:     slices.Clone(batch.proposals),
-		votes:         slices.Clone(batch.votes),
-		pparamUpdates: slices.Clone(batch.pparamUpdates),
-		syncMarkers:   slices.Clone(batch.syncMarkers),
-		stateMarks:    slices.Clone(batch.stateMarks),
+		networkStates: slices.Clip(batch.networkStates),
+		donations:     slices.Clip(batch.donations),
+		pparams:       slices.Clip(batch.pparams),
+		accounts:      slices.Clip(batch.accounts),
+		rewardRecords: slices.Clip(batch.rewardRecords),
+		dreps:         slices.Clip(batch.dreps),
+		drepLinks:     slices.Clip(batch.drepLinks),
+		dormancy:      slices.Clip(batch.dormancy),
+		pools:         slices.Clip(batch.pools),
+		poolEvents:    slices.Clip(batch.poolEvents),
+		stakeEvents:   slices.Clip(batch.stakeEvents),
+		delegations:   slices.Clip(batch.delegations),
+		drepDeposits:  slices.Clip(batch.drepDeposits),
+		genesisDelegs: slices.Clip(batch.genesisDelegs),
+		mirCerts:      slices.Clip(batch.mirCerts),
+		rewardOutputs: slices.Clip(batch.rewardOutputs),
+		rewardRounds:  slices.Clip(batch.rewardRounds),
+		postSnapshot:  slices.Clip(batch.postSnapshot),
+		opCerts:       slices.Clip(batch.opCerts),
+		rewardBlocks:  slices.Clip(batch.rewardBlocks),
+		rewardInputs:  slices.Clip(batch.rewardInputs),
+		rewardDerived: slices.Clip(batch.rewardDerived),
+		committee:     slices.Clip(batch.committee),
+		proposals:     slices.Clip(batch.proposals),
+		votes:         slices.Clip(batch.votes),
+		pparamUpdates: slices.Clip(batch.pparamUpdates),
+		syncMarkers:   slices.Clip(batch.syncMarkers),
+		stateMarks:    slices.Clip(batch.stateMarks),
 
-		importBaselines: slices.Clone(batch.importBaselines),
-		witnesses:       slices.Clone(batch.witnesses),
+		importBaselines: slices.Clip(batch.importBaselines),
+		witnesses:       slices.Clip(batch.witnesses),
 	}
 }
 

@@ -158,6 +158,7 @@ func newNonMyopicFixture(t *testing.T, complete bool) *nonMyopicFixture {
 func rewardInfoPoolsQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyRewardInfoPoolsQuery{},
 		},
 	}
@@ -176,6 +177,7 @@ func nonMyopicMemberRewardsQuery(
 	}
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyNonMyopicMemberRewardsQuery{
 				Type:   olocalstatequery.QueryTypeShelleyNonMyopicMemberRewards,
 				Stakes: cbor.NewSetType(raws, false),
@@ -300,6 +302,7 @@ func TestQueryRewardInfoPoolsViaGetCBORReturnsBareContent(t *testing.T) {
 		t.Context(),
 		&olocalstatequery.BlockQuery{
 			Query: &olocalstatequery.ShelleyQuery{
+				Era: testQueryEra,
 				Query: &olocalstatequery.ShelleyCborQuery{
 					Query: &olocalstatequery.ShelleyRewardInfoPoolsQuery{},
 				},

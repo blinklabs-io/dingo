@@ -53,7 +53,14 @@ func newDiskTestLedger(t *testing.T) (*LedgerState, *database.Database) {
 
 func shelleyBlockQuery(q any) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
-		Query: &olocalstatequery.ShelleyQuery{Query: q},
+		Query: &olocalstatequery.ShelleyQuery{Era: testQueryEra, Query: q},
+	}
+}
+
+// shelleyBlockQueryIn is shelleyBlockQuery asked in era.
+func shelleyBlockQueryIn(era uint, q any) *olocalstatequery.BlockQuery {
+	return &olocalstatequery.BlockQuery{
+		Query: &olocalstatequery.ShelleyQuery{Era: era, Query: q},
 	}
 }
 
@@ -97,7 +104,7 @@ func TestQueryViewIsolatedFromLaterCommits(t *testing.T) {
 		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 100_000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 100_000, nil,
 	))
 	seedPoolDistr2Fixture(
 		t, db, repeatedBytes(28, 0x11), repeatedBytes(32, 0x21), 1_000, 0,
@@ -201,7 +208,7 @@ func TestQueryViewPinnedPointSurvivesRollback(t *testing.T) {
 		Point: ocommon.NewPoint(300, pointHash),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 	// GetAccountState needs a network_state row at or before the point;
 	// genesis sync writes this slot-0 baseline on a real node.
@@ -334,7 +341,10 @@ func TestQueryViewEpochAndEraAreThoseFrozenAtAcquire(t *testing.T) {
 	live, err := ls.Query(context.Background(), epochQuery, QueryPoint{})
 	require.NoError(t, err)
 	require.Equal(t, []any{uint64(6)}, live)
-	viewed, err := view.Query(t.Context(), epochQuery, 0)
+	// The view answers in the era it froze.
+	viewed, err := view.Query(t.Context(), shelleyBlockQueryIn(
+		eras.ShelleyEraDesc.Id, &olocalstatequery.ShelleyEpochNoQuery{},
+	), 0)
 	require.NoError(t, err)
 	require.Equal(t, []any{uint64(3)}, viewed)
 
@@ -731,7 +741,7 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 		Point: ocommon.NewPoint(300, pointHash),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 	require.NoError(t, seedDB(t, db).SetNetworkState(0, 0, 0, nil))
 

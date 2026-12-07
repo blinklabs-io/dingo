@@ -3646,3 +3646,52 @@ func TestOpenSQLStoreRejectsOversizedMemorySizes(t *testing.T) {
 		require.ErrorContains(t, err, "exceeds maximum")
 	}
 }
+
+// TestSharedSQLStoreLatestCommitteeResignationsCarryTheirAnchor pins that
+// each cold credential's latest resignation is read whole, anchor included,
+// which a live UTxO set loading the committee rows encodes into its rows.
+func TestSharedSQLStoreLatestCommitteeResignationsCarryTheirAnchor(
+	t *testing.T,
+) {
+	t.Parallel()
+	store, raw := newSharedSQLStore(t)
+	anchored := bytes.Repeat([]byte{0xc1}, 28)
+	bare := bytes.Repeat([]byte{0xc2}, 28)
+	for _, row := range []struct {
+		cold []byte
+		url  any
+		hash any
+		slot uint64
+	}{
+		{anchored, "https://example.com/old.txt", bytes.Repeat([]byte{0x01}, 32), 10},
+		{anchored, "https://example.com/new.txt", bytes.Repeat([]byte{0x02}, 32), 20},
+		{bare, nil, nil, 15},
+	} {
+		_, err := raw.ExecContext(t.Context(), `
+INSERT INTO resign_committee_cold (
+    anchor_url, cold_credential_tag, cold_credential, anchor_hash,
+    certificate_id, added_slot
+) VALUES (?, 1, ?, ?, 0, ?)`, row.url, row.cold, row.hash, row.slot)
+		require.NoError(t, err)
+	}
+	rows, err := store.LatestCommitteeResignations(nil)
+	require.NoError(t, err)
+	got := make(map[string]models.ResignCommitteeCold, len(rows))
+	for _, r := range rows {
+		got[string(r.ColdCredential)] = *r
+	}
+	require.Equal(t, map[string]models.ResignCommitteeCold{
+		string(anchored): {
+			ColdCredentialTag: 1,
+			ColdCredential:    anchored,
+			AnchorURL:         "https://example.com/new.txt",
+			AnchorHash:        bytes.Repeat([]byte{0x02}, 32),
+			AddedSlot:         20,
+		},
+		string(bare): {
+			ColdCredentialTag: 1,
+			ColdCredential:    bare,
+			AddedSlot:         15,
+		},
+	}, got)
+}

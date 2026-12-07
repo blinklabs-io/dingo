@@ -1024,7 +1024,7 @@ func prepareReopenableChain(t *testing.T, o *Ouroboros) {
 	t.Helper()
 	ldb := testLedgerState(t, o).LedgerDB()
 	require.NoError(t, ldb.SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 100, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 100, nil,
 	))
 	require.NoError(t, testLedgerState(t, o).LedgerDB().SetNetworkState(0, 0, 0, nil))
 }
@@ -1099,6 +1099,7 @@ func TestLocalstatequeryTipReopenChainDepStateAnswersAtAcquiredTip(
 	result, err := o.localstatequeryServerQuery(ctx, olocalstatequery.QueryWrapper{
 		Query: &olocalstatequery.BlockQuery{
 			Query: &olocalstatequery.ShelleyQuery{
+				Era:   testQueryEra,
 				Query: &olocalstatequery.ShelleyDebugChainDepStateQuery{},
 			},
 		},
@@ -1780,12 +1781,16 @@ func TestLocalstatequeryProtocol_UnansweredQueryEndsConnection(t *testing.T) {
 	t.Parallel()
 
 	o, _, _ := newSnapshotTestOuroboros(t, OuroborosConfig{})
+	require.NoError(t, testLedgerState(t, o).LedgerDB().SetEpoch(
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 100, nil,
+	))
 	ctx := olocalstatequery.CallbackContext{ConnectionId: ouroboros.ConnectionId{}}
 	acquireSnapshotTestSession(t, o, ctx)
 	_, err := o.localstatequeryServerQuery(
 		ctx,
 		olocalstatequery.QueryWrapper{Query: &olocalstatequery.BlockQuery{
 			Query: &olocalstatequery.ShelleyQuery{
+				Era:   testQueryEra,
 				Query: &olocalstatequery.ShelleyDebugEpochStateQuery{},
 			},
 		}},
@@ -1812,3 +1817,7 @@ func TestLocalstatequeryProtocol_UnansweredQueryEndsConnection(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, other.Release())
 }
+
+// testQueryEra is the era index the query fixtures send their Shelley-based
+// queries in: Conway, the era of the fixture ledgers.
+const testQueryEra = 6

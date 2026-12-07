@@ -159,9 +159,15 @@ func (ls *LedgerState) verifyStakeDistributionRetentionOnly(
 	if err != nil {
 		return err
 	}
+	targetSnapshotEpoch, err := ls.leaderStakeSnapshotEpochInTxn(
+		txn, targetEpoch,
+	)
+	if err != nil {
+		return err
+	}
 	if err := checkAsOfSnapshotRecency(
 		targetEpoch,
-		ls.LeaderStakeSnapshotEpoch(targetEpoch),
+		targetSnapshotEpoch,
 		liveEpoch,
 	); err != nil {
 		return err
@@ -339,6 +345,10 @@ func (ls *LedgerState) poolStakeDistribution(
 	if !found {
 		return nil, errEpochNotResolved(at)
 	}
+	snapshotEpoch, err := ls.leaderStakeSnapshotEpochInTxn(txn, epoch)
+	if err != nil {
+		return nil, err
+	}
 	if at.pinned() {
 		// Unpinned, so always found=true (see resolveAsOfEpoch's doc
 		// comment) -- not checked here.
@@ -348,13 +358,12 @@ func (ls *LedgerState) poolStakeDistribution(
 		}
 		if err := checkAsOfSnapshotRecency(
 			epoch,
-			ls.LeaderStakeSnapshotEpoch(epoch),
+			snapshotEpoch,
 			liveEpoch,
 		); err != nil {
 			return nil, err
 		}
 	}
-	snapshotEpoch := ls.LeaderStakeSnapshotEpoch(epoch)
 
 	// A filter is bounded by the caller, so only the pools it names are read;
 	// loading the whole snapshot to discard most of it is work the request did

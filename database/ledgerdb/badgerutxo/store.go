@@ -98,6 +98,12 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// txIndexBackfillMu serializes transaction-index backfill merges and a
+	// lineage reset, whose DropPrefix must not race a historical merge.
+	txIndexBackfillMu sync.Mutex
+	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
+	// and before its deletion transaction. Only tests set it.
+	afterTxIndexBackfillOwnedScan func()
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,

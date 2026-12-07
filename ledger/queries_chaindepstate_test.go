@@ -39,9 +39,10 @@ import (
 
 // chainDepStateQuery wraps the leaf query the way the wire delivers it, so the
 // test exercises the same dispatch path a client reaches.
-func chainDepStateQuery() *olocalstatequery.BlockQuery {
+func chainDepStateQuery(eraID uint) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   eraID,
 			Query: &olocalstatequery.ShelleyDebugChainDepStateQuery{},
 		},
 	}
@@ -52,14 +53,18 @@ func chainDepStateQuery() *olocalstatequery.BlockQuery {
 // Recomputing the evolving and candidate nonces logs through config.Logger and
 // takes the randomness-stability window from the Shelley genesis. A real node
 // gets both from NewLedgerState, which defaults a nil logger; these tests
-// construct LedgerState directly and so have to supply them.
+// construct LedgerState directly and so have to supply them. era is the
+// ledger era a live query is checked against, so it has to be the era of the
+// epoch row the fixture seeds at the tip.
 func newChainDepStateLedger(
 	t *testing.T,
 	db *database.Database,
+	era eras.EraDesc,
 ) *LedgerState {
 	t.Helper()
 	ls := &LedgerState{
-		db: db,
+		db:         db,
+		currentEra: era,
 		config: LedgerStateConfig{
 			CardanoNodeConfig: newConwayBootstrapStabilityCfg(t),
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -82,9 +87,9 @@ func TestQueryShelleyDebugChainDepState_Dispatches(t *testing.T) {
 	t.Parallel()
 
 	db := newTestDB(t)
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err,
 		"the query must be handled rather than aborting the protocol")
 	require.NotNil(t, result)
@@ -143,9 +148,9 @@ func TestQueryShelleyDebugChainDepState_DecodesAsPraosState(t *testing.T) {
 		nil,                   // txn
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 
 	// Results travel wrapped in the single-element MsgResult array.
@@ -296,9 +301,9 @@ func TestQueryShelleyDebugChainDepState_TPraosEraUsesTPraosLayout(
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ShelleyEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ShelleyEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, _ := result.([]any)
 	require.Len(t, arr, 1)
@@ -403,9 +408,16 @@ func TestQueryShelleyDebugChainDepState_LayoutFollowsConsensusMode(
 				nil,    // txn
 			))
 
-			ls := newChainDepStateLedger(t, db)
+			ls := newChainDepStateLedger(t, db, era)
 
-			result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+			result, err := ls.Query(
+				t.Context(), chainDepStateQuery(era.Id), QueryPoint{},
+			)
+			if era.Id == eras.ByronEraDesc.Id {
+				// Byron has no Shelley-based query to answer, in any layout.
+				require.ErrorContains(t, err, "has none")
+				return
+			}
 			require.NoError(t, err)
 			arr, ok := result.([]any)
 			require.True(t, ok)
@@ -521,9 +533,9 @@ func TestQueryShelleyDebugChainDepState_NoncesTrackTipNotEpochCheckpoint(
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, _ := result.([]any)
 	require.Len(t, arr, 1)
@@ -655,9 +667,9 @@ func TestQueryShelleyDebugChainDepState_NoncesStopAtTipNotAtStoredBlocks(
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, _ := result.([]any)
 	require.Len(t, arr, 1)
@@ -744,25 +756,25 @@ func TestQueryShelleyDebugChainDepState_LabNonceTracksTipParent(t *testing.T) {
 			}),
 	)
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		1000,       // slot
-		1,          // epoch
-		nil,        // nonce
-		nil,        // evolvingNonce
-		nil,        // candidateNonce
-		carriedLab, // lastEpochBlockNonce
-		0,          // era
-		1,          // slotLength
-		1000,       // lengthInSlots
-		nil,        // txn
+		1000,                  // slot
+		1,                     // epoch
+		nil,                   // nonce
+		nil,                   // evolvingNonce
+		nil,                   // candidateNonce
+		carriedLab,            // lastEpochBlockNonce
+		eras.ConwayEraDesc.Id, // era
+		1,                     // slotLength
+		1000,                  // lengthInSlots
+		nil,                   // txn
 	))
 	require.NoError(t, db.SetTip(
 		ochainsync.Tip{Point: ocommon.NewPoint(1200, tipHash)},
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)
@@ -851,16 +863,16 @@ func TestQueryShelleyDebugChainDepState_LabNonceWithoutHashIndex(t *testing.T) {
 	)
 
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		1000, 1, nil, nil, nil, carriedLab, 0, 1, 1000, nil,
+		1000, 1, nil, nil, nil, carriedLab, eras.ConwayEraDesc.Id, 1, 1000, nil,
 	))
 	require.NoError(t, db.SetTip(
 		ochainsync.Tip{Point: ocommon.NewPoint(1200, tipHash)},
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, _ := result.([]any)
 	require.Len(t, arr, 1)
@@ -890,12 +902,12 @@ func TestQueryShelleyDebugChainDepState_LabNonceCarriesWithoutBlocks(
 	db := newTestDB(t)
 	carriedLab := bytes.Repeat([]byte{0x41}, 32)
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, carriedLab, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, carriedLab, eras.ConwayEraDesc.Id, 1, 1000, nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, _ := result.([]any)
 	require.Len(t, arr, 1)
@@ -930,7 +942,7 @@ func TestQueryShelleyDebugChainDepState_LabNonceTipBlockUnavailable(
 	absentTip := bytes.Repeat([]byte{0x62}, 32)
 
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		1000, 1, nil, nil, nil, carriedLab, 0, 1, 1000, nil,
+		1000, 1, nil, nil, nil, carriedLab, eras.ConwayEraDesc.Id, 1, 1000, nil,
 	))
 	// A well-formed tip hash with no block stored under it.
 	require.NoError(t, db.SetTip(
@@ -938,9 +950,9 @@ func TestQueryShelleyDebugChainDepState_LabNonceTipBlockUnavailable(
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err,
 		"an unreadable tip block must not abort the protocol")
 	arr, _ := result.([]any)
@@ -984,37 +996,37 @@ func TestQueryShelleyDebugChainDepState_ReportsPreviousEpochNonce(
 	// Epoch 0's nonce is what the reply must carry as the previous-epoch
 	// nonce once the chain has moved on to epoch 1.
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0,             // slot
-		0,             // epoch
-		previousNonce, // nonce
-		nil,           // evolvingNonce
-		nil,           // candidateNonce
-		nil,           // lastEpochBlockNonce
-		0,             // era
-		1,             // slotLength
-		1000,          // lengthInSlots
-		nil,           // txn
+		0,                     // slot
+		0,                     // epoch
+		previousNonce,         // nonce
+		nil,                   // evolvingNonce
+		nil,                   // candidateNonce
+		nil,                   // lastEpochBlockNonce
+		eras.ConwayEraDesc.Id, // era
+		1,                     // slotLength
+		1000,                  // lengthInSlots
+		nil,                   // txn
 	))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		1000,         // slot
-		1,            // epoch
-		currentNonce, // nonce
-		nil,          // evolvingNonce
-		nil,          // candidateNonce
-		nil,          // lastEpochBlockNonce
-		0,            // era
-		1,            // slotLength
-		1000,         // lengthInSlots
-		nil,          // txn
+		1000,                  // slot
+		1,                     // epoch
+		currentNonce,          // nonce
+		nil,                   // evolvingNonce
+		nil,                   // candidateNonce
+		nil,                   // lastEpochBlockNonce
+		eras.ConwayEraDesc.Id, // era
+		1,                     // slotLength
+		1000,                  // lengthInSlots
+		nil,                   // txn
 	))
 	require.NoError(t, db.SetTip(
 		ochainsync.Tip{Point: ocommon.NewPoint(1500, []byte("tip"))},
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)
@@ -1060,7 +1072,7 @@ func TestQueryShelleyDebugChainDepState_PreviousEpochNonceAcrossSparseRows(
 		nonce       []byte
 	}{{0, 0, previousNonce}, {5000, 5, currentNonce}} {
 		require.NoError(t, seedDB(t, db).SetEpoch(
-			row.slot, row.epoch, row.nonce, nil, nil, nil, 0, 1, 1000, nil,
+			row.slot, row.epoch, row.nonce, nil, nil, nil, testQueryEra, 1, 1000, nil,
 		))
 	}
 	require.NoError(t, db.SetTip(
@@ -1068,8 +1080,8 @@ func TestQueryShelleyDebugChainDepState_PreviousEpochNonceAcrossSparseRows(
 		nil,
 	))
 
-	ls := newChainDepStateLedger(t, db)
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)
@@ -1106,15 +1118,15 @@ func TestQueryShelleyDebugChainDepState_ReportsOpCertCounters(t *testing.T) {
 	// The lookup resolves the tip slot to an epoch, so that epoch has to span
 	// it.
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0,    // slot
-		0,    // epoch
-		nil,  // nonce
-		nil,  // evolvingNonce
-		nil,  // candidateNonce
-		nil,  // lastEpochBlockNonce
-		0,    // era
-		1,    // slotLength
-		1000, // lengthInSlots
+		0,                     // slot
+		0,                     // epoch
+		nil,                   // nonce
+		nil,                   // evolvingNonce
+		nil,                   // candidateNonce
+		nil,                   // lastEpochBlockNonce
+		eras.ConwayEraDesc.Id, // era
+		1,                     // slotLength
+		1000,                  // lengthInSlots
 		nil,
 	))
 
@@ -1134,9 +1146,9 @@ func TestQueryShelleyDebugChainDepState_ReportsOpCertCounters(t *testing.T) {
 		seedDB(t, db).UpdatePoolOpCertSequence(context.Background(), pkh, 5, 1, nil),
 	)
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)
@@ -1175,7 +1187,7 @@ func TestQueryShelleyDebugChainDepState_CountersOutliveRegistration(
 		nil,
 	))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 
 	// A cold key the chain has accepted a certificate for, with no pool row
@@ -1190,9 +1202,9 @@ func TestQueryShelleyDebugChainDepState_CountersOutliveRegistration(
 		seedDB(t, db).UpdatePoolOpCertSequence(context.Background(), gonePkh, 7, 1, nil),
 	)
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)
@@ -1223,7 +1235,7 @@ func TestQueryShelleyDebugChainDepState_HighestCounterPerPool(t *testing.T) {
 		nil,
 	))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 
 	poolKeyHash := make([]byte, 28)
@@ -1247,9 +1259,9 @@ func TestQueryShelleyDebugChainDepState_HighestCounterPerPool(t *testing.T) {
 		seedDB(t, db).UpdatePoolOpCertSequence(context.Background(), pkh, 4, 30, nil),
 	)
 
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.NoError(t, err)
 	arr, _ := result.([]any)
 	require.Len(t, arr, 1)
@@ -1347,11 +1359,11 @@ func TestQueryShelleyDebugChainDepState_PinnedPointAnswersAtThatPoint(
 		ochainsync.Tip{Point: ocommon.NewPoint(tipSlot, tipHash)},
 		nil,
 	))
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
 	decode := func(at QueryPoint) olocalstatequery.DebugChainDepStateResult {
 		t.Helper()
-		result, err := ls.Query(t.Context(), chainDepStateQuery(), at)
+		result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), at)
 		require.NoError(t, err)
 		arr, ok := result.([]any)
 		require.True(t, ok)
@@ -1449,10 +1461,10 @@ func TestQueryShelleyDebugChainDepState_NoncesIgnoreAbandonedSibling(
 		ochainsync.Tip{Point: ocommon.NewPoint(pinnedSlot, pinnedHash)},
 		nil,
 	))
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
 	for _, at := range []QueryPoint{{}, {Slot: pinnedSlot, Hash: pinnedHash}} {
-		result, err := ls.Query(t.Context(), chainDepStateQuery(), at)
+		result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), at)
 		require.NoError(t, err, "pinned=%v", at.pinned())
 		arr, ok := result.([]any)
 		require.True(t, ok)
@@ -1542,10 +1554,10 @@ func TestQueryShelleyDebugChainDepState_CandidateIgnoresAbandonedPreCutoffBlock(
 		ochainsync.Tip{Point: ocommon.NewPoint(pinnedSlot, pinnedHash)},
 		nil,
 	))
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
 	for _, at := range []QueryPoint{{}, {Slot: pinnedSlot, Hash: pinnedHash}} {
-		result, err := ls.Query(t.Context(), chainDepStateQuery(), at)
+		result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), at)
 		require.NoError(t, err, "pinned=%v", at.pinned())
 		arr, ok := result.([]any)
 		require.True(t, ok)

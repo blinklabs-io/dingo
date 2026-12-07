@@ -77,6 +77,7 @@ func TestQueryLedgerTip_NodeReply(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	hash := mustDecodeHex(t, "3ca62353f21410174b7293f83522ae6d9b0570a973d71686f3dee05d9f4a1a97")
 	seedBlockAtSlot(t, ls, 335, hash)
 	tip := ochainsync.Tip{Point: ocommon.NewPoint(400, repeatedBytes(32, 0xCD))}

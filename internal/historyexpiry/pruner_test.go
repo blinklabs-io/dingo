@@ -473,7 +473,11 @@ func TestPrunerKeepsBlockHeldByActivePayload(t *testing.T) {
 
 	inUse.Store(false)
 	pruner.prune(context.Background())
-	assert.True(t, expired(8, heldHash), "the block expires once nothing uses it")
+	assert.True(
+		t,
+		expired(8, heldHash),
+		"the block expires once nothing uses it",
+	)
 }
 
 // A block that stays held costs a check each round, not a re-scan of the chain
@@ -638,4 +642,81 @@ func TestPrunerRunsBeforeExpireFirst(t *testing.T) {
 	require.True(t, blockIsExpired(t, db, 5, first))
 	require.False(t, blockIsExpired(t, db, 7, second),
 		"a block whose BeforeExpire failed was expired")
+}
+
+// ExpireGuard spans both preparation and physical deletion, then releases.
+// Feature workers therefore cannot re-index a block in the gap between them.
+func TestPrunerHoldsExpireGuardThroughBlockDeletion(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hash := insertTestBlock(t, db, 5, 0x05)
+	var guarded bool
+	pruner := newTestPruner(db, 100, 5)
+	pruner.config.ExpireGuard = func(
+		_ context.Context,
+		slot uint64,
+		blockHash []byte,
+	) (func(), error) {
+		require.False(t, guarded)
+		guarded = true
+		return func() {
+			require.True(t, blockIsExpired(t, db, slot, blockHash),
+				"expiry guard released before physical deletion")
+			guarded = false
+		}, nil
+	}
+	pruner.config.BeforeExpire = func(
+		_ context.Context,
+		_ uint64,
+		_ []byte,
+	) error {
+		require.True(t, guarded, "preparation ran outside the expiry guard")
+		return nil
+	}
+
+	pruner.prune(t.Context())
+
+	require.True(t, blockIsExpired(t, db, 5, hash))
+	require.False(t, guarded, "expiry guard was not released")
+}
+
+// The ceiling is re-read for every block while the expiry guard is held. A
+// backfill reset performed for one block can therefore lower the ceiling
+// before the next block is prepared or deleted.
+func TestPrunerRechecksCeilingUnderExpireGuard(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	first := insertTestBlock(t, db, 5, 0x05)
+	second := insertTestBlock(t, db, 7, 0x07)
+	pruner := newTestPruner(db, 100, 5)
+	var guarded bool
+	var ceiling atomic.Uint64
+	ceiling.Store(7)
+	pruner.config.ExpireGuard = func(
+		context.Context, uint64, []byte,
+	) (func(), error) {
+		guarded = true
+		return func() { guarded = false }, nil
+	}
+	var calls atomic.Int32
+	pruner.config.Ceiling = func(context.Context) (uint64, bool, error) {
+		if calls.Add(1) > 1 {
+			require.True(t, guarded, "per-block ceiling read ran outside guard")
+		}
+		return ceiling.Load(), true, nil
+	}
+	pruner.config.BeforeExpire = func(
+		_ context.Context, slot uint64, _ []byte,
+	) error {
+		if slot == 5 {
+			ceiling.Store(5)
+		}
+		return nil
+	}
+
+	pruner.prune(t.Context())
+
+	require.True(t, blockIsExpired(t, db, 5, first))
+	require.False(t, blockIsExpired(t, db, 7, second))
+	require.GreaterOrEqual(t, calls.Load(), int32(3))
 }

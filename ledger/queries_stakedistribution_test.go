@@ -63,6 +63,7 @@ func decodeStakeDistributionResult(
 func stakeDistributionQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyStakeDistributionQuery{},
 		},
 	}
@@ -234,6 +235,7 @@ func TestQueryShelleyStakeDistribution_ReportsFractionAndVrf(t *testing.T) {
 func stakeDistributionCborQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyStakeDistributionQuery{},
 			},

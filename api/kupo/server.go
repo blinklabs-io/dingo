@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 )
 
@@ -91,18 +92,19 @@ func (s *Server) buildMux() *http.ServeMux {
 }
 
 func (s *Server) handler() http.Handler {
+	mux := s.buildMux()
 	gated := apiready.Middleware(
 		s.ready, classifyRoute,
 		func(w http.ResponseWriter, status int, message string) {
 			writeError(w, status, errors.New(message))
 		},
-		s.buildMux(),
+		mux,
 	)
 	limited := http.MaxBytesHandler(s.boundWrites(gated), maxRequestBodyBytes)
-	return httpcors.Handler(limited, httpcors.Config{
+	return apitracing.Handler(mux, httpcors.Handler(limited, httpcors.Config{
 		AllowedOrigins: s.config.CORSAllowedOrigins,
 		ExposeHeaders:  corsExposeHeaders,
-	})
+	}), "kupo")
 }
 
 func (s *Server) boundWrites(next http.Handler) http.Handler {
@@ -203,6 +205,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	server, bindDone, err := s.listener.Publish(func() *http.Server {
 		return &http.Server{
+			BaseContext:       apitracing.BaseContext(ctx),
 			Addr:              s.config.ListenAddress,
 			Handler:           s.handler(),
 			ReadHeaderTimeout: 60 * time.Second,

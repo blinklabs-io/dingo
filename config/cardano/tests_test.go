@@ -322,11 +322,11 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		dijkstra: "ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
 	},
 	"musashi": {
-		byron:    "3cbc289e3855d93a54877d5106743e1a77cdee3aaed675e62f19c2a373d698a2",
-		shelley:  "d1b19e006c1198fb7ac9d53073c1a9f77acb1a9474c92310006ae4418290cda3",
+		byron:    "10d7ef74da351f6cd10fe0ecc9ba1f47bcc8090546554dc0c6f8b0f21c53dd4a",
+		shelley:  "a0aac062aed85247f04533125d9863e8a1d6c919626b4c8689cde7ca9363a79b",
 		alonzo:   "a0f11e3609a551b5f6cb8feeeea30cb5b70839ec9dffcd726a5323a1e3f3b12a",
-		conway:   "7e237f0c935539f5571297e3171946dd83929719496cbf51d0dab814a47ae0de",
-		dijkstra: "868a465b7115ae653ec532f46eca1a31a89211a96e810d78f82d6e60e3cdca87",
+		conway:   "a636e2bfbc7ef17139bfccb0cc2ea2030589af28b2fa2922f59802ef34f99332",
+		dijkstra: "62db904f6b629c4958faf8b322e25a273b2da0a176f351924437af7e9f141f23",
 	},
 	"prime-mainnet": {
 		byron:   "6b91f3c3d68ebeaa8dede86ba371a56ae60547dec6a8713d1fca6e403caa4605",

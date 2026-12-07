@@ -102,6 +102,16 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			n.config.network,
 			n.config.networkMagic,
 		),
+		DijkstraBlsKeyEncoding: cardano.DijkstraPoolBlsKeyEncoding(
+			n.config.cardanoNodeConfig,
+			n.config.network,
+			n.config.networkMagic,
+		),
+		DijkstraHeaderHashEncoding: cardano.DijkstraBlockHeaderHashEncoding(
+			n.config.cardanoNodeConfig,
+			n.config.network,
+			n.config.networkMagic,
+		),
 		PromRegistry:       n.config.promRegistry,
 		ValidateHistorical: n.config.validateHistorical,
 		EnableDijkstra:     n.config.experimentalDijkstraEnabled(),
@@ -238,14 +248,14 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			if voteManager == nil {
 				return errors.New("leios vote manager is unavailable")
 			}
-			message := leios.PrototypeVoteMessageBytes(
+			messages := leios.PrototypeCertificateMessages(
 				lcommon.Blake2b256(announcingBlockHash),
 			)
 			err := voteManager.ValidateDijkstraCertificate(
 				epoch,
 				signers,
 				aggregatedSignature,
-				message,
+				messages...,
 			)
 			if errors.Is(err, leios.ErrInvalidCertificate) {
 				return fmt.Errorf(
@@ -256,13 +266,11 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			}
 			return err
 		},
-		// GetStakePoolState is not part of released nodes' query set, so it
-		// is answered only on the Leios prototype network, identified
-		// strictly.
+		// GetStakePoolState is answered only on the Leios prototype network,
+		// identified strictly.
 		StakePoolStateQuery: n.config.musashiPrototypeIdentity(),
-		// GetLeiosCommittee is likewise a prototype extension, answered
-		// only on the Leios prototype network and only while a vote manager
-		// is running.
+		// GetLeiosCommittee is answered only on the Leios prototype network
+		// and only while a vote manager is running.
 		LeiosCommittee: n.leiosCommitteeQuery(),
 		// The Leios prototype's Dijkstra era runs Praos2, whose chain-dependent
 		// state has a ninth field. Gated on the strict prototype identity,

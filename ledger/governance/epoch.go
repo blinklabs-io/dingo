@@ -139,6 +139,10 @@ type EpochInput struct {
 	// Decide recounts from its own snapshot.
 	preBumpActiveDRepCount    int
 	hasPreBumpActiveDRepCount bool
+	// preBumpDormantDRepEpochs is the DRep dormancy streak before the
+	// boundary's bump, which the stored expiries count and the ledger's
+	// DRep registrations do not.
+	preBumpDormantDRepEpochs uint64
 	// PendingTreasuryDonations is PrevEpoch's treasury donation total, which
 	// the caller moves into the treasury after ProcessEpoch returns. The
 	// RATIFY pass counts it, because Conway's EPOCH rule adds donations to
@@ -496,6 +500,10 @@ func ProcessEpoch(
 	if err != nil {
 		return nil, fmt.Errorf("snapshot drep expiries: %w", err)
 	}
+	preBumpDormant, err := in.DB.GetDormantDRepEpochs(ctx, in.Txn)
+	if err != nil {
+		return nil, fmt.Errorf("get dormant DRep epochs: %w", err)
+	}
 	if err := BumpDormantDRepExpiryAtEpochBoundary(
 		ctx, in.DB, in.NewEpoch, in.BoundarySlot, in.Txn,
 	); err != nil {
@@ -536,6 +544,7 @@ func ProcessEpoch(
 	}
 	plan.in.Txn = nil
 	plan.in.preBumpDRepExpiry = preBumpExpiry
+	plan.in.preBumpDormantDRepEpochs = preBumpDormant
 	deferring := in.DeferRatification &&
 		(in.CurrentBoundarySPOState != nil || in.BoundarySPOStateDeferred)
 	if !deferring {
@@ -764,10 +773,12 @@ func decideRatification(
 	if err != nil {
 		return nil, fmt.Errorf("load boundary drep stake distribution: %w", err)
 	}
+	dormant := in.preBumpDormantDRepEpochs
 	verdicts.BoundarySnapshot = &models.GovernanceBoundarySnapshot{
-		Epoch:            in.NewEpoch,
-		BoundarySlot:     in.BoundarySlot,
-		DRepDistribution: drepDistribution,
+		Epoch:             in.NewEpoch,
+		BoundarySlot:      in.BoundarySlot,
+		DRepDistribution:  drepDistribution,
+		DormantDRepEpochs: &dormant,
 	}
 	drepState := &DRepVotingState{}
 	spoState := &SPOVotingState{}
@@ -1137,6 +1148,16 @@ func decideRatification(
 			continue
 		}
 		verdicts.Expired = append(verdicts.Expired, p)
+	}
+	if len(stillActive) > 0 {
+		// The pulser adds pending proposal deposits to the pool distribution
+		// whether or not any action is put to the pools, so the
+		// distribution is completed here rather than left to the tally.
+		if err := tallyCtx.includeProposalDeposits(ctx, spoState); err != nil {
+			return nil, err
+		}
+		dist := spoDistributionEntries(spoState.Dist)
+		verdicts.BoundarySnapshot.SPODistribution = &dist
 	}
 	verdicts.BoundarySnapshot.RatificationTreasury = ratificationTreasuryRemaining
 	verdicts.BoundarySnapshot.Ratified = governanceActionRefs(verdicts.Ratified)
@@ -2121,4 +2142,21 @@ func EffectiveCommitteeQuorum(
 		return nil, err
 	}
 	return new(big.Rat).Set(quorum), nil
+}
+
+// spoDistributionEntries lists each pool's voting stake.
+func spoDistributionEntries(
+	rows []*models.PoolStakeSnapshot,
+) []models.PoolStakeEntry {
+	out := make([]models.PoolStakeEntry, 0, len(rows))
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		out = append(out, models.PoolStakeEntry{
+			PoolKeyHash: append([]byte(nil), row.PoolKeyHash...),
+			Stake:       uint64(row.TotalStake),
+		})
+	}
+	return out
 }

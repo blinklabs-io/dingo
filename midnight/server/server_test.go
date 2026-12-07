@@ -27,12 +27,16 @@ import (
 	"github.com/blinklabs-io/dingo/midnight/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // freePort returns a currently-free TCP port on the loopback interface.
@@ -188,6 +192,38 @@ func TestStubServiceReturnsUnimplemented(t *testing.T) {
 	_, err := client.GetAssetCreates(ctx, &midnight.AssetCreatesRequest{})
 	require.Error(t, err)
 	require.Equal(t, codes.Unimplemented, status.Code(err))
+}
+
+func TestUnknownRPCsEndServerSpans(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+
+	addr := startTestServer(t)
+	conn := dial(t, addr)
+	for _, tc := range []struct {
+		method  string
+		message string
+	}{
+		{"/unknown.Service/Method", "unknown service unknown.Service"},
+		{"/" + midnight.MidnightState_ServiceDesc.ServiceName + "/Missing",
+			"unknown method Missing for service " +
+				midnight.MidnightState_ServiceDesc.ServiceName},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		err := conn.Invoke(ctx, tc.method, &emptypb.Empty{}, &emptypb.Empty{})
+		cancel()
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+		require.Equal(t, tc.message, status.Convert(err).Message())
+	}
+	require.Eventually(t, func() bool {
+		return len(recorder.Started()) == 2 && len(recorder.Ended()) == 2
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 // A real RPC through a real dialed connection must be recorded by the

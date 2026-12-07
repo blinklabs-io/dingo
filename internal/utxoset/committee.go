@@ -168,15 +168,32 @@ func resignRowKey(r models.ResignCommitteeCold) []byte {
 	return append([]byte{badgerutxo.ResignTag, r.ColdCredentialTag}, r.ColdCredential...)
 }
 
+// encodeResign is the resignation slot, 8 bytes big-endian, followed by the
+// anchor when the resignation carries one: its 32-byte data hash, then its
+// URL.
+func encodeResign(r models.ResignCommitteeCold) []byte {
+	v := binary.BigEndian.AppendUint64(nil, r.AddedSlot)
+	if len(r.AnchorHash) == 0 {
+		return v
+	}
+	v = append(v, r.AnchorHash...)
+	return append(v, r.AnchorURL...)
+}
+
 func decodeResign(k, v []byte) (models.ResignCommitteeCold, error) {
-	if len(k) < 2 || len(v) != 8 {
+	if len(k) < 2 || (len(v) != 8 && len(v) < 8+32) {
 		return models.ResignCommitteeCold{}, errMalformedCommittee
 	}
-	return models.ResignCommitteeCold{
+	r := models.ResignCommitteeCold{
 		ColdCredentialTag: k[1],
 		ColdCredential:    bytes.Clone(k[2:]),
 		AddedSlot:         binary.BigEndian.Uint64(v),
-	}, nil
+	}
+	if len(v) > 8 {
+		r.AnchorHash = bytes.Clone(v[8:40])
+		r.AnchorURL = string(v[40:])
+	}
+	return r, nil
 }
 
 // committeeRows converts a commit's committee and constitution puts to
@@ -199,7 +216,7 @@ func committeeRows(lc ledger.LedgerChanges) []badgerutxo.RowPut {
 			put.Value = encodeAuth(*c.Auth)
 		case c.Resign != nil:
 			put.Key = resignRowKey(*c.Resign)
-			put.Value = binary.BigEndian.AppendUint64(nil, c.Resign.AddedSlot)
+			put.Value = encodeResign(*c.Resign)
 		default:
 			continue
 		}
@@ -271,7 +288,7 @@ func (s *Set) ensureCommittee(ctx context.Context, ldb ledgerdb.LedgerDB) error 
 			}
 		}
 		for _, r := range resigns {
-			err := put(resignRowKey(*r), binary.BigEndian.AppendUint64(nil, r.AddedSlot))
+			err := put(resignRowKey(*r), encodeResign(*r))
 			if err != nil {
 				return err
 			}

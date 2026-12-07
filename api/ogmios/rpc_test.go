@@ -1,0 +1,149 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ogmios
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestOgmiosV7Envelope(t *testing.T) {
+	t.Parallel()
+	// The test handler proves successful wire envelopes without implementing a
+	// Cardano mini-protocol in the transport.
+	s := session{
+		methods: map[string]rpcMethod{
+			"test": func(_ context.Context, params json.RawMessage) (any, *rpcError) {
+				return params, nil
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		input  string
+		want   string
+		status int
+	}{
+		{
+			name:   "missing ID has a null response ID",
+			input:  `{"jsonrpc":"2.0","method":"test","params":{"key":42}}`,
+			want:   `{"jsonrpc":"2.0","method":"test","result":{"key":42},"id":null}`,
+			status: http.StatusOK,
+		},
+		{
+			name:   "explicit null ID",
+			input:  `{"jsonrpc":"2.0","method":"test","id":null}`,
+			want:   `{"jsonrpc":"2.0","method":"test","result":null,"id":null}`,
+			status: http.StatusOK,
+		},
+		{
+			name:   "raw free form ID",
+			input:  `{"jsonrpc":"2.0","method":"test","id":{ "n": 9007199254740993, "s": "<\u0061>" }}`,
+			want:   `{"jsonrpc":"2.0","method":"test","result":null,"id":{ "n": 9007199254740993, "s": "<\u0061>" }}`,
+			status: http.StatusOK,
+		},
+		{
+			name:   "unknown method reflects ID",
+			input:  `{"jsonrpc":"2.0","method":"unknown","id":1.230e+40}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: unknown method in 'method' (beware names are case-sensitive)."},"id":1.230e+40}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "missing method reflects ID",
+			input:  `{"jsonrpc":"2.0","id":false}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: field 'method' must be present and be a string."},"id":false}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "batch of valid requests",
+			input:  `[{"jsonrpc":"2.0","method":"test","id":1}]`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: must be a well-formed JSON object."},"id":null}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "malformed JSON",
+			input:  `{"jsonrpc":"2.0"`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: must be a well-formed JSON object."},"id":null}`,
+			status: http.StatusBadRequest,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &transport{newSession: func() session { return s }}
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(
+				http.MethodPost,
+				"/",
+				strings.NewReader(tc.input),
+			)
+			transport.serve(response, request)
+			require.Equal(t, tc.status, response.Code)
+			require.Equal(t, tc.want, response.Body.String())
+			require.Equal(
+				t, "application/json; charset=utf-8",
+				response.Header().Get("Content-Type"),
+			)
+		})
+	}
+}
+
+func TestHTTPRequestsHaveSeparateSessions(t *testing.T) {
+	t.Parallel()
+	released := 0
+	transport := &transport{
+		newSession: func() session {
+			calls := 0
+			return session{
+				methods: map[string]rpcMethod{
+					"test": func(context.Context, json.RawMessage) (any, *rpcError) {
+						calls++
+						return calls, nil
+					},
+				},
+				release: func() { released++ },
+			}
+		},
+	}
+	for range 2 {
+		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
+			`{"jsonrpc":"2.0","method":"test"}`,
+		))
+		response := httptest.NewRecorder()
+		transport.serve(response, request)
+		require.Equal(t, http.StatusOK, response.Code)
+		require.JSONEq(
+			t,
+			`{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
+			response.Body.String(),
+		)
+	}
+	require.Equal(t, 2, released)
+}
+
+func TestUnsupportedHTTPMethodListsAllowedMethods(t *testing.T) {
+	t.Parallel()
+	transport := &transport{}
+	request := httptest.NewRequest(http.MethodPut, "/", nil)
+	response := httptest.NewRecorder()
+	transport.serve(response, request)
+	require.Equal(t, http.StatusMethodNotAllowed, response.Code)
+	require.Equal(t, "GET, POST, OPTIONS", response.Header().Get("Allow"))
+}

@@ -18,8 +18,8 @@ import (
 	"errors"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // errDijkstraHeaderWithoutLeios rejects a Dijkstra header whose body has
@@ -30,9 +30,10 @@ var errDijkstraHeaderWithoutLeios = errors.New(
 
 // gouroboros decodes a Dijkstra header body with either the ten Praos fields
 // (cardano-node 11.2.0 on DijkstraNet) or those plus leios_certified and
-// leios_announcement. Musashi runs the Leios prototype, whose Dijkstra headers
-// always carry the two Leios fields, so on Musashi dingo rejects the
-// ten-field form.
+// leios_announcement. Musashi runs the Leios prototype, whose Dijkstra-tagged
+// headers always carry the two Leios fields, so on Musashi dingo rejects the
+// ten-field form there. Its Conway-tagged headers are standard ten-field
+// Conway headers and are not subject to this rule.
 func (o *Ouroboros) requiresLeiosDijkstraHeader() bool {
 	return o.config.NetworkMagic == ouroboros.NetworkCardanoMusashi.NetworkMagic
 }
@@ -40,9 +41,23 @@ func (o *Ouroboros) requiresLeiosDijkstraHeader() bool {
 // requireLeiosHeaderExtension returns errDijkstraHeaderWithoutLeios when
 // header is a Dijkstra header decoded from a ten-field body.
 func requireLeiosHeaderExtension(header gledger.BlockHeader) error {
-	h, ok := header.(*gdijkstra.DijkstraBlockHeader)
+	h, ok := underlyingDijkstraHeader(header)
 	if ok && h != nil && len(h.LeiosHeaderExtension) == 0 {
 		return errDijkstraHeaderWithoutLeios
 	}
 	return nil
+}
+
+// hasLeiosExtendedConwayHeaderBody reports whether a chain-sync header has
+// the twelve-field body of a Conway-tagged header carrying the Leios fields.
+func hasLeiosExtendedConwayHeaderBody(raw []byte) bool {
+	var parts []cbor.RawMessage
+	if _, err := cbor.Decode(raw, &parts); err != nil || len(parts) != 2 {
+		return false
+	}
+	var body []cbor.RawMessage
+	if _, err := cbor.Decode(parts[0], &body); err != nil {
+		return false
+	}
+	return len(body) == 12
 }

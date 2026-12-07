@@ -206,6 +206,12 @@ func (s stagingLedgerDB) stageVote(
 	if vote.VoteUpdatedSlot != nil {
 		slot = *vote.VoteUpdatedSlot
 	}
+	// A deletion is the row's latest transition. Journaled at its value's
+	// last change instead, a read or rollback between the two would lose a
+	// vote still in effect there.
+	if vote.DeletedSlot != nil {
+		slot = *vote.DeletedSlot
+	}
 	s.ls.stageGovernance(txn, LedgerChanges{Votes: []VoteChange{{
 		Slot: slot, TxHash: bytes.Clone(txHash), ActionIndex: idx, Vote: next,
 	}}})
@@ -232,6 +238,29 @@ func (s stagingLedgerDB) GetAllGovernanceProposals(
 	out := make([]*models.GovernanceProposal, len(all))
 	for i := range all {
 		c := cleanProposal(all[i])
+		out[i] = &c
+	}
+	return out, nil
+}
+
+// governanceVoteRows returns the set's vote rows on one proposal, soft
+// deleted ones included.
+func (ls *LedgerState) governanceVoteRows(
+	txn ledgerdb.Txn,
+	txHash []byte,
+	actionIndex uint32,
+) ([]*models.GovernanceVote, error) {
+	r, err := ls.setGovernanceReader(txn)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := ls.votesView(r, txn, txHash, actionIndex)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*models.GovernanceVote, len(rows))
+	for i := range rows {
+		c := cleanVote(rows[i])
 		out[i] = &c
 	}
 	return out, nil

@@ -17,6 +17,7 @@ package epochengine
 import (
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -111,30 +112,56 @@ func (e *Engine) SaveRewardLikelihoodForApplication(
 	}
 	activeSlotsCoeff := rewardRatFloat64(app.Params.ActiveSlotsCoeff)
 	decentralization := rewardRatFloat64(app.Params.Decentralization)
+	// The ledger keeps a likelihood for every pool in the reward snapshot's
+	// pool set, a pool without delegated stake included, and ranks only
+	// pools holding one when choosing the non-myopic top pools. Reward pool
+	// inputs omit pools without stake and pools the round skips, so the
+	// snapshot's pool rows supply the rest.
+	snapshotPools, err := e.ledgerDB().GetPoolStakeSnapshotsByEpoch(
+		app.Epochs.Snapshot,
+		models.PoolStakeSnapshotTypeMark,
+		txn,
+	)
+	if err != nil {
+		return fmt.Errorf("get reward snapshot pools: %w", err)
+	}
+	blockCounts, countsKnown, err := e.rewardLikelihoodBlockCounts(
+		app,
+		epoch,
+		snapshotPools,
+		txn,
+	)
+	if err != nil {
+		return err
+	}
+	if !countsKnown {
+		snapshotPools = nil
+	}
 	rows := make(
 		[]*models.RewardPoolLikelihood,
 		0,
-		len(app.LikelihoodPoolInputs),
+		max(len(app.LikelihoodPoolInputs), len(snapshotPools)),
 	)
-	for _, pool := range app.LikelihoodPoolInputs {
-		if pool == nil {
-			continue
+	seen := make(map[string]struct{}, cap(rows))
+	addPool := func(poolKeyHash []byte, stake uint64) error {
+		if _, ok := seen[string(poolKeyHash)]; ok {
+			return nil
 		}
+		seen[string(poolKeyHash)] = struct{}{}
 		relativeStake := 0.0
 		if app.TotalCirculation != 0 {
-			relativeStake = float64(pool.DelegatedStake) /
-				float64(app.TotalCirculation)
+			relativeStake = float64(stake) / float64(app.TotalCirculation)
 		}
 		probability := RewardLeaderProbability(
 			activeSlotsCoeff,
 			relativeStake,
 			decentralization,
 		)
-		blocks := app.LikelihoodBlockCounts[string(pool.PoolKeyHash)]
+		blocks := blockCounts[string(poolKeyHash)]
 		if blocks > app.Params.EpochLength {
 			return fmt.Errorf(
 				"reward likelihood for pool %x: %d blocks exceed %d epoch slots",
-				pool.PoolKeyHash,
+				poolKeyHash,
 				blocks,
 				app.Params.EpochLength,
 			)
@@ -144,7 +171,7 @@ func (e *Engine) SaveRewardLikelihoodForApplication(
 			app.Params.EpochLength,
 			probability,
 		)
-		old := previous[string(pool.PoolKeyHash)]
+		old := previous[string(poolKeyHash)]
 		if old == nil {
 			old = make([]float32, RewardLikelihoodSampleCount)
 		}
@@ -162,10 +189,27 @@ func (e *Engine) SaveRewardLikelihoodForApplication(
 		}
 		rows = append(rows, &models.RewardPoolLikelihood{
 			Epoch:               epoch,
-			PoolKeyHash:         pool.PoolKeyHash,
+			PoolKeyHash:         poolKeyHash,
 			LogWeights:          encoded,
 			PerformanceEstimate: estimate,
 		})
+		return nil
+	}
+	for _, pool := range app.LikelihoodPoolInputs {
+		if pool == nil {
+			continue
+		}
+		if err := addPool(pool.PoolKeyHash, uint64(pool.DelegatedStake)); err != nil {
+			return err
+		}
+	}
+	for _, pool := range snapshotPools {
+		if pool == nil {
+			continue
+		}
+		if err := addPool(pool.PoolKeyHash, uint64(pool.TotalStake)); err != nil {
+			return err
+		}
 	}
 	state := &models.RewardLikelihoodState{
 		Epoch:        epoch,
@@ -182,4 +226,69 @@ func (e *Engine) SaveRewardLikelihoodForApplication(
 		return fmt.Errorf("save reward likelihood state: %w", err)
 	}
 	return nil
+}
+
+// rewardLikelihoodBlockCounts returns the performance epoch's block counts for
+// every pool the likelihood save covers. The reward round loads counts only
+// for its reward pool inputs, but a snapshot pool without one is not
+// necessarily unstaked or idle: the round also skips a staked pool whose
+// registration data is incomplete, and that pool's blocks still count toward
+// its likelihood. known is false when the host holds no counts for the
+// performance epoch, so a pool without a reward input cannot be given a
+// likelihood: reading its count as zero would record a wrong one.
+func (e *Engine) rewardLikelihoodBlockCounts(
+	app *StakeRewardApplication,
+	epoch uint64,
+	snapshotPools []*models.PoolStakeSnapshot,
+	txn ledgerdb.Txn,
+) (counts map[string]uint64, known bool, err error) {
+	// The rounds applied at epochs 0 and 1 count no blocks: the update
+	// calculated during epoch 0 reads genesis's empty previous-epoch counts.
+	if epoch <= 1 {
+		return app.LikelihoodBlockCounts, true, nil
+	}
+	inputs := make(map[string]struct{}, len(app.LikelihoodPoolInputs))
+	for _, pool := range app.LikelihoodPoolInputs {
+		if pool != nil {
+			inputs[string(pool.PoolKeyHash)] = struct{}{}
+		}
+	}
+	var missing []*models.RewardPoolInput
+	for _, pool := range snapshotPools {
+		if pool == nil {
+			continue
+		}
+		if _, ok := inputs[string(pool.PoolKeyHash)]; ok {
+			continue
+		}
+		missing = append(
+			missing,
+			&models.RewardPoolInput{PoolKeyHash: pool.PoolKeyHash},
+		)
+	}
+	if len(missing) == 0 {
+		return app.LikelihoodBlockCounts, true, nil
+	}
+	extra, _, known, err := e.RewardBlockCounts(
+		e.ledgerDB(),
+		txn,
+		app.Epochs.Performance,
+		missing,
+	)
+	if err != nil {
+		return nil, false, fmt.Errorf(
+			"get reward snapshot pool block counts: %w",
+			err,
+		)
+	}
+	if !known {
+		return app.LikelihoodBlockCounts, false, nil
+	}
+	counts = make(
+		map[string]uint64,
+		len(app.LikelihoodBlockCounts)+len(extra),
+	)
+	maps.Copy(counts, app.LikelihoodBlockCounts)
+	maps.Copy(counts, extra)
+	return counts, true, nil
 }

@@ -57,7 +57,10 @@ type ProtocolLedger interface {
 	GetBlock(ocommon.Point) (models.Block, error)
 	GetChainFromPoint(ocommon.Point, bool) (*chain.ChainIterator, error)
 	GetCurrentPParams() lcommon.ProtocolParameters
-	GetIntersectPoint(context.Context, []ocommon.Point) (*ocommon.Point, error)
+	GetFirstIntersectPoint(
+		context.Context,
+		[]ocommon.Point,
+	) (*ocommon.Point, error)
 	ImmutablePoint(context.Context) (ocommon.Point, bool, error)
 	IntersectPoints(context.Context, int) ([]ocommon.Point, error)
 	IsAtTip() bool

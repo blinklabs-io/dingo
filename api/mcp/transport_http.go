@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -161,6 +162,7 @@ func (s *Server) handler() http.Handler {
 		s.allowedOrigin,
 		gated,
 	)
+	handler.handler = apitracing.Handler(mux, handler.handler, "mcp")
 	handler.onClose = sessionAdmission.Close
 	return handler
 }
@@ -181,8 +183,9 @@ func (s *Server) Start(ctx context.Context) error {
 
 	server, bindDone, err := s.listener.Publish(func() *http.Server {
 		return &http.Server{
-			Addr:    s.listenAddress,
-			Handler: s.handler(),
+			Addr:        s.listenAddress,
+			Handler:     s.handler(),
+			BaseContext: apitracing.BaseContext(ctx),
 		}
 	})
 	if err != nil {
