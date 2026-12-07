@@ -73,6 +73,11 @@ resolvable during rewind and copying; the migration does not create a new
 ImmutableDB when none was recorded. The storage host retains provider ownership
 across migration and normal ledger startup.
 
+The v0.94.2 ledger source retains inline payload columns even after its
+IndexerDB copy has been converted to block offsets. The `released` database
+role reads those bytes directly while moving ledger state; current ledger
+and IndexerDB roles continue to require encoded payload offsets.
+
 The `chainstate/consensus_provider_identity` block-store value
 (`database.ConsensusProviderIdentityKey`) binds a database to the
 versioned consensus semantics that created it. A database with no stored tip and
