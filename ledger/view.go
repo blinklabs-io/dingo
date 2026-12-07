@@ -1201,27 +1201,9 @@ func poolRegistrationCertificate(
 		)
 	}
 	for _, relay := range reg.Relays {
-		r := lcommon.PoolRelay{}
-		if relay.Type != nil {
-			r.Type = *relay.Type
-		}
-		if relay.Port != 0 {
-			port := uint32(relay.Port) // #nosec G115
-			r.Port = &port
-		}
-		if relay.Hostname != "" {
-			if relay.Type == nil {
-				r.Type = lcommon.PoolRelayTypeSingleHostName
-				if relay.Port == 0 {
-					r.Type = lcommon.PoolRelayTypeMultiHostName
-				}
-			}
-			hostname := relay.Hostname
-			r.Hostname = &hostname
-		} else if relay.Ipv4 != nil || relay.Ipv6 != nil {
-			r.Type = lcommon.PoolRelayTypeSingleHostAddress
-			r.Ipv4 = relay.Ipv4
-			r.Ipv6 = relay.Ipv6
+		r, err := relay.LedgerRelay()
+		if err != nil {
+			return nil, err
 		}
 		cert.Relays = append(cert.Relays, r)
 	}

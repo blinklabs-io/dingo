@@ -3452,7 +3452,7 @@ func (s *Store) GetPoolRegistrations(
 			)
 		}
 		for _, relay := range registration.Relays {
-			converted, err := ledgerPoolRelay(relay)
+			converted, err := relay.LedgerRelay()
 			if err != nil {
 				return nil, err
 			}
@@ -4028,42 +4028,6 @@ WHERE pool_key_hash IN (`+bindPlaceholders(len(batch))+`)`,
 		total += n
 	}
 	return total, nil
-}
-
-func ledgerPoolRelay(
-	relay models.PoolRegistrationRelay,
-) (lcommon.PoolRelay, error) {
-	ret := lcommon.PoolRelay{}
-	if relay.Port != 0 {
-		if relay.Port > math.MaxUint32 {
-			return ret, fmt.Errorf(
-				"pool relay port out of range: %d",
-				relay.Port,
-			)
-		}
-		port := uint32(relay.Port)
-		ret.Port = &port
-		if relay.Hostname != "" {
-			hostname := relay.Hostname
-			ret.Type = lcommon.PoolRelayTypeSingleHostName
-			ret.Hostname = &hostname
-		} else {
-			ret.Type = lcommon.PoolRelayTypeSingleHostAddress
-			ret.Ipv4 = relay.Ipv4
-			ret.Ipv6 = relay.Ipv6
-		}
-		return ret, nil
-	}
-	if relay.Ipv4 != nil || relay.Ipv6 != nil {
-		ret.Type = lcommon.PoolRelayTypeSingleHostAddress
-		ret.Ipv4 = relay.Ipv4
-		ret.Ipv6 = relay.Ipv6
-	} else if relay.Hostname != "" {
-		hostname := relay.Hostname
-		ret.Type = lcommon.PoolRelayTypeMultiHostName
-		ret.Hostname = &hostname
-	}
-	return ret, nil
 }
 
 const poolSelectColumns = `

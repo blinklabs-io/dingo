@@ -454,7 +454,11 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 		if !found {
 			return errEpochNotResolved(at)
 		}
-		if snap := ls.LeaderStakeSnapshotEpoch(targetEpoch); snap < poolFloor {
+		snap, err := ls.leaderStakeSnapshotEpochInTxn(txn, targetEpoch)
+		if err != nil {
+			return err
+		}
+		if snap < poolFloor {
 			return fmt.Errorf(
 				"%w: pinned slot %d needs the mark snapshot from epoch %d, "+
 					"below the pool-snapshot prune floor (epoch %d) a "+
@@ -1012,8 +1016,33 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			perEra[i].end = []any{
 				new(big.Int).Set(timespan), boundSlot, transition,
 			}
+			// An era between the two with no rows of its own is not zero-length
+			// for want of rows: a jump across empty epochs stores only its
+			// target, so the era runs to its own scheduled transition. One
+			// without a scheduled epoch ends where it starts, as the boundary
+			// that reached the next era translated through it at once.
+			// Shelley-based eras share the next era's epoch geometry.
+			cursorEpoch, cursorSlot := transition, boundSlot
+			nextPc := epochPicoseconds(next[0].SlotLength, next[0].LengthInSlots)
+			for k := i + 1; len(eraEpochs[k]) == 0; k++ {
+				start := []any{new(big.Int).Set(timespan), cursorSlot, cursorEpoch}
+				endEpoch := cursorEpoch
+				if trigger := shape.Eras[k].NextEraTrigger; trigger.Kind ==
+					hardfork.TriggerAtEpoch {
+					endEpoch = min(max(trigger.Epoch, cursorEpoch), next[0].EpochId)
+				}
+				timespan.Add(timespan, new(big.Int).Mul(
+					nextPc, new(big.Int).SetUint64(endEpoch-cursorEpoch),
+				))
+				cursorSlot += (endEpoch - cursorEpoch) * uint64(next[0].LengthInSlots)
+				cursorEpoch = endEpoch
+				perEra[k].start = start
+				perEra[k].end = []any{
+					new(big.Int).Set(timespan), cursorSlot, cursorEpoch,
+				}
+			}
 			gapStart = []any{
-				new(big.Int).Set(timespan), boundSlot, transition,
+				new(big.Int).Set(timespan), cursorSlot, cursorEpoch,
 			}
 			continue
 		}
@@ -1097,6 +1126,8 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		}
 	}
 
+	fillZeroLengthEras(perEra[:currentIdx+1])
+
 	retData := make([]any, 0, len(perEra))
 	for i, data := range perEra {
 		entry := shape.Eras[i]
@@ -1109,6 +1140,51 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
+}
+
+// fillZeroLengthEras bounds each era without epoch rows that the chain went
+// through in zero length, at the start of the next era with rows: the era
+// history is positional, so clients read the n-th summary as era n, and the
+// reference node reports a zero-length era with Start equal to End. An era
+// between two eras with rows is left unbounded here only when those rows are
+// contiguous, so it is always one. An era before the first era with
+// rows is one only when that era starts the chain at epoch 0; otherwise the
+// rows start after history this node does not hold, such as below a ledger
+// state import, and the era is left out rather than given bounds it may not
+// have had.
+func fillZeroLengthEras(perEra []eraBoundData) {
+	var next []any
+	for i := len(perEra) - 1; i >= 0; i-- {
+		if perEra[i].start != nil {
+			next = perEra[i].start
+			continue
+		}
+		if next == nil {
+			continue
+		}
+		leading := true
+		for _, earlier := range perEra[:i] {
+			if earlier.start != nil {
+				leading = false
+				break
+			}
+		}
+		if leading && next[2] != uint64(0) {
+			continue
+		}
+		perEra[i].start = cloneEraBound(next)
+		perEra[i].end = cloneEraBound(next)
+	}
+}
+
+// cloneEraBound copies a [relTime, slot, epoch] bound so two summaries never
+// share its relTime.
+func cloneEraBound(bound []any) []any {
+	out := slices.Clone(bound)
+	if rel, ok := bound[0].(*big.Int); ok {
+		out[0] = new(big.Int).Set(rel)
+	}
+	return out
 }
 
 // currentEraEnd computes the open era's End tuple (picosecondRelTime, slot,
@@ -1269,12 +1345,87 @@ func picosecondsToDuration(p *big.Int) time.Duration {
 	return time.Duration(ns.Int64())
 }
 
+// queryShelley answers an era-specific query as the reference node's
+// QueryIfCurrent does: only in the era of the ledger state at at, with the
+// era mismatch for any other Shelley-based era, and with an error, which
+// ends the connection, for an era index that has no Shelley-based query.
 func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery.ShelleyQuery,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 	protocolVersion uint16,
 ) (any, error) {
+	queryEra := eras.GetEraById(query.Era)
+	if queryEra == nil || queryEra.Id == eras.ByronEraDesc.Id {
+		// The reference node has no Shelley-based query to decode at this
+		// era index, so it fails the decode and closes the connection
+		// rather than answer.
+		return nil, fmt.Errorf(
+			"shelley-based query for era index %d, which has none",
+			query.Era,
+		)
+	}
+	ledgerEra, err := ls.queryLedgerEra(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	if queryEra.Id != ledgerEra.Id {
+		return eraMismatchResult(queryEra, ledgerEra), nil
+	}
 	return ls.queryShelleyLeaf(ctx, query.Query, at, txn, protocolVersion)
+}
+
+// queryLedgerEra is the era of the ledger state a query at at reads, the
+// era GetCurrentEra reports for it.
+func (ls *LedgerState) queryLedgerEra(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (*eras.EraDesc, error) {
+	// GetCurrentEra falls back to the published consensus state when no
+	// epoch record covers the tip; a ledger that has published none, which
+	// only a bare test ledger lacks, has no era to report.
+	if !at.pinned() && ls.loadConsensusSnapshot() == nil {
+		row, err := ls.snapshotEpoch(txn, at)
+		if err != nil {
+			return nil, err
+		}
+		if row == nil {
+			return nil, errors.New("ledger era unavailable: no state published")
+		}
+	}
+	current, err := ls.queryHardForkWithTransition(
+		ctx,
+		&olocalstatequery.HardForkQuery{
+			Query: &olocalstatequery.HardForkCurrentEraQuery{},
+		},
+		at,
+		txn,
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, ok := current.(uint)
+	if !ok {
+		return nil, fmt.Errorf("current era has unexpected type %T", current)
+	}
+	era := eras.GetEraById(id)
+	if era == nil {
+		return nil, fmt.Errorf("current era %d is unknown", id)
+	}
+	return era, nil
+}
+
+// eraMismatchResult is the reference node's reply to an era-specific query
+// whose era is not the ledger's: the Left of QueryIfCurrent's EitherMismatch,
+// a two-element array of the query's era and the ledger's, each as
+// [era index, era name]. An answer is the one-element Right instead, so a
+// client tells the two apart by length.
+func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
+	return []any{
+		[]any{queryEra.Id, queryEra.Name},
+		[]any{ledgerEra.Id, ledgerEra.Name},
+	}
 }
 
 // queryShelleyLeaf dispatches a decoded Shelley block-query leaf and returns

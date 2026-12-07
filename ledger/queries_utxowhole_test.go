@@ -41,6 +41,7 @@ import (
 func utxoWholeQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyUtxoWholeQuery{},
 		},
 	}
@@ -49,6 +50,7 @@ func utxoWholeQuery() *olocalstatequery.BlockQuery {
 func utxoWholeCborQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyUtxoWholeQuery{},
 			},

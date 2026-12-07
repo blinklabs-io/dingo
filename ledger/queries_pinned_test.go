@@ -414,7 +414,7 @@ func TestQueryShelleyStakeSnapshots_PinnedPointUsesItsProtocolVersion(
 
 func shelleyLeafQuery(query any) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
-		Query: &olocalstatequery.ShelleyQuery{Query: query},
+		Query: &olocalstatequery.ShelleyQuery{Era: testQueryEra, Query: query},
 	}
 }
 
@@ -824,6 +824,7 @@ func TestQuery_PinnedPointReachesStakeDelegDeposits(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0x44)
 	seedStakeCertAt(t, db, key, true, 100, 2_000_000)
 	seedStakeCertAt(t, db, key, false, 500, 2_000_000)
@@ -1298,6 +1299,7 @@ func TestQuery_PinnedPointReachesFilteredDelegationsAndVoteDelegatees(
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0x57)
 	pool := repeatedBytes(28, 0xA5)
 	drep := lcommon.Drep{
@@ -1767,6 +1769,7 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0xD8)
 	seedDRepAt(t, db, key, &lcommon.RegistrationDrepCertificate{
 		DrepCredential: lcommon.Credential{

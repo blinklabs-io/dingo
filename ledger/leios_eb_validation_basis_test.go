@@ -80,7 +80,7 @@ func leiosBasisCertifier(
 	}
 	block.BlockHeader.LeiosHeaderExtension = []cbor.RawMessage{
 		leiosTestRaw(t, true),
-		cbor.RawMessage{0xf6},
+		{0xf6},
 	}
 	block.BlockBody.LeiosCertificate = &dijkstra.DijkstraLeiosCertificate{
 		Signers:             []byte{0x80},
