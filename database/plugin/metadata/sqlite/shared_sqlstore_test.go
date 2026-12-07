@@ -1718,6 +1718,9 @@ var transactionWitnessCleanupIndexes = map[string]string{
 	"witness_scripts": "idx_witness_scripts_transaction_id",
 	"redeemer":        "idx_redeemer_transaction_id",
 	"plutus_data":     "idx_plutus_data_transaction_id",
+	// The primary key leads with transaction_id, and bulk load never drops
+	// a primary key.
+	"redeemer_data": "sqlite_autoindex_redeemer_data_1",
 }
 
 // newAPIModeSQLStore opens an API-mode store on its own data directory. Only

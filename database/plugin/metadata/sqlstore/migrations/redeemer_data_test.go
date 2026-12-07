@@ -69,6 +69,20 @@ VALUES (?, ?, ?, ?, ?, 1, 1)`, i+1, r.tx, r.tag, r.index, r.data)
 		require.NoError(t, err)
 	}
 
+	// The writer may already have stored a row for a redeemer, as a node
+	// running this release does for blocks it applies before the backfill
+	// reaches them. The backfill must leave such a row as it is.
+	written := bytes.Repeat([]byte{0xee}, 32)
+	_, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS `redeemer_data` "+
+		"(`transaction_id` integer NOT NULL,`tag` integer NOT NULL,"+
+		"`index` integer NOT NULL,`hash` blob NOT NULL,"+
+		"PRIMARY KEY (`transaction_id`,`tag`,`index`))")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO redeemer_data (transaction_id, tag, "index", hash) VALUES (1, 0, 0, ?)`,
+		written)
+	require.NoError(t, err)
+
 	registry[index].BatchSize = 2
 	runner := migrations.Runner{
 		DB:       db,
@@ -78,14 +92,18 @@ VALUES (?, ?, ?, ?, ?, 1, 1)`, i+1, r.tx, r.tag, r.index, r.data)
 	}
 	require.NoError(t, runner.Run(ctx))
 
-	for _, r := range redeemers {
+	for i, r := range redeemers {
 		hash := blake2b.Sum256(r.data)
+		want := hash[:]
+		if i == 0 {
+			want = written
+		}
 		var stored []byte
 		require.NoError(t, db.QueryRowContext(ctx, `
 SELECT hash FROM redeemer_data
 WHERE transaction_id = ? AND tag = ? AND "index" = ?`,
 			r.tx, r.tag, r.index).Scan(&stored))
-		require.Equal(t, hash[:], stored)
+		require.Equal(t, want, stored)
 	}
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx,

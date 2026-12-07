@@ -227,7 +227,9 @@ VALUES (1, 0, 0, ?, 1, 1)`, redeemerCbor)
 	require.Equal(t, hex.EncodeToString(redeemerCbor), cborHex)
 	jsonValue, err := adapter.DatumJSON(ctx, hash.Bytes())
 	require.NoError(t, err)
-	require.Contains(t, string(jsonValue), `"constructor":0`)
+	require.JSONEq(t, `{"constructor":0,"fields":[{"constructor":0,"fields":[`+
+		`{"bytes":"12108f654f8a58118e06fa8cccf5b6def94b07eab73f03ae0dbf8e3d"},`+
+		`{"bytes":"000de1404e465431"}]}]}`, string(jsonValue))
 }
 
 type fakeRedeemerSource struct {
