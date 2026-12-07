@@ -275,3 +275,50 @@ func TestLeiosVoteGateUsesChainHeaderIdentity(t *testing.T) {
 	require.Len(t, votes, 1)
 	require.Equal(t, legacyHash, votes[0].AnnouncingRbHash)
 }
+
+// A vote skipped because its announcement was never sent on the connection
+// must not let a later vote that the connection itself sent come back to it.
+func TestLeiosSkippedVoteDoesNotReturnOriginVote(t *testing.T) {
+	t.Parallel()
+	log := newLeiosForgedEBLog()
+	log.registerConn("origin", nil, nil)
+	_, unannounced := testVoteAnnouncement(t, 12)
+	_, rbHash := testVoteAnnouncement(t, 13)
+	markLeiosRbAnnounced(log, "origin", rbHash)
+	log.append(leiosForgedEBEntry{vote: testVoteFor(unannounced, 1)})
+	log.append(leiosForgedEBEntry{
+		vote:           testVoteFor(rbHash, 2),
+		excludeConnKey: "origin",
+	})
+
+	votes, _ := drainVoteOrder(t, log, "origin")
+	require.Empty(t, votes)
+}
+
+// An announcement whose log entry is evicted while its send is in flight is
+// still announced on the connection once the send succeeds, so votes for its
+// ranking block are not dropped afterwards.
+func TestLeiosEvictedInFlightAnnouncementIsRecordedOnDelivery(t *testing.T) {
+	t.Parallel()
+	log := newLeiosForgedEBLog()
+	log.registerConn("slow", nil, nil)
+	raw, rbHash := testVoteAnnouncement(t, 14)
+	log.append(leiosForgedEBEntry{
+		announcement: raw,
+		expiresAt:    time.Now().Add(time.Minute),
+	})
+	entry, _ := log.next("slow")
+	require.NotNil(t, entry)
+	require.NotEmpty(t, entry.announcement)
+
+	for voter := range uint64(leiosEBLogMaxTransientEntries) {
+		log.append(leiosForgedEBEntry{vote: testVoteFor(rbHash, voter)})
+	}
+	require.False(t, log.ownsReservation("slow", nil), "entry was evicted")
+
+	log.complete("slow", nil, true)
+	log.mu.Lock()
+	_, recorded := log.announcedRbs["slow"][rbHash]
+	log.mu.Unlock()
+	require.True(t, recorded, "the delivered announcement is recorded")
+}

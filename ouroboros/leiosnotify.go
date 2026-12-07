@@ -402,6 +402,14 @@ type leiosDeliveryReservation struct {
 	header bool
 }
 
+// leiosEvictedAnnouncement is an announcement whose log entry was evicted
+// while its delivery was reserved. The send can still complete, so the
+// announcement is kept to be recorded once it does.
+type leiosEvictedAnnouncement struct {
+	raw       []byte
+	expiresAt time.Time
+}
+
 type leiosForgedEBLogItem struct {
 	index int
 	entry leiosForgedEBEntry
@@ -448,6 +456,10 @@ type leiosForgedEBLog struct {
 	// announced to it (ExnLeiosVoteWithoutAnnouncement), so a vote is sent
 	// on a connection only when its ranking block is in this set.
 	announcedRbs map[string]map[lcommon.Blake2b256]time.Time
+	// evictedInFlight holds, per connection, the announcement whose reserved
+	// entry was evicted before the send completed. complete records it as
+	// announced only if that send succeeds.
+	evictedInFlight map[string]leiosEvictedAnnouncement
 	// backfillUntil marks, for a connection that started reading before its
 	// opening position to receive still-relayable announcements, the index
 	// it would otherwise have started at. Below it only announcements are
@@ -504,7 +516,8 @@ func newLeiosForgedEBLog() *leiosForgedEBLog {
 		announcedRbs: make(map[string]map[lcommon.Blake2b256]time.Time),
 		offered:      make(map[string]map[leiosOfferedPart]struct{}),
 
-		backfillUntil: make(map[string]int),
+		backfillUntil:   make(map[string]int),
+		evictedInFlight: make(map[string]leiosEvictedAnnouncement),
 	}
 }
 
@@ -588,7 +601,8 @@ func (l *leiosForgedEBLog) evictOldestTransientLocked() {
 }
 
 func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
-	if !l.items[offset].entry.isEndorserBlockOffer() {
+	evicted := l.items[offset].entry
+	if !evicted.isEndorserBlockOffer() {
 		l.transientCount--
 	}
 	clear(l.items[offset : offset+1])
@@ -597,6 +611,16 @@ func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
 	for connKey, reservation := range l.reservations {
 		if reservation.index == index {
 			delete(l.reservations, connKey)
+			raw := evicted.announcement
+			if reservation.header {
+				raw = evicted.dependencyHeader
+			}
+			if len(raw) > 0 {
+				l.evictedInFlight[connKey] = leiosEvictedAnnouncement{
+					raw:       raw,
+					expiresAt: evicted.expiresAt,
+				}
+			}
 		}
 	}
 	for connKey, retry := range l.retryCursors {
@@ -713,8 +737,13 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 				}
 				l.advanceRetryCursorLocked(connKey, cursor)
 			}
+			// An entry this connection originated must not be sent back to
+			// it, including one queued behind the entry just skipped.
+			l.skipExcludedLocked(connKey)
+			cursor = l.cursors[connKey]
 			continue
 		}
+		delete(l.evictedInFlight, connKey)
 		l.reservations[connKey] = leiosDeliveryReservation{
 			index:  cursor,
 			retry:  retry,
@@ -831,6 +860,16 @@ func (l *leiosForgedEBLog) complete(
 	}
 	reserved, ok := l.reservations[connKey]
 	if !ok {
+		if evicted, found := l.evictedInFlight[connKey]; found {
+			delete(l.evictedInFlight, connKey)
+			if delivered {
+				l.rememberAnnouncementLocked(
+					connKey,
+					evicted.raw,
+					evicted.expiresAt,
+				)
+			}
+		}
 		return
 	}
 	delete(l.reservations, connKey)
@@ -1079,6 +1118,7 @@ func (l *leiosForgedEBLog) removeConnLocked(connKey string) {
 	delete(l.cursors, connKey)
 	delete(l.announced, connKey)
 	delete(l.announcedRbs, connKey)
+	delete(l.evictedInFlight, connKey)
 	delete(l.backfillUntil, connKey)
 	delete(l.offered, connKey)
 	delete(l.owners, connKey)
