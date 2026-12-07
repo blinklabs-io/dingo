@@ -635,6 +635,11 @@ type VoteManager struct {
 	announcementArrivals   map[lcommon.Blake2b256]announcementArrivalRecord
 	votedAnnouncements     map[lcommon.Blake2b256]struct{}
 	pendingVotes           map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote
+	// discardedArrivals is when the chain last discarded each header's
+	// announcement or arrival stamp. An arrival report received before then
+	// belongs to the discarded admission and is ignored; see
+	// ObserveAnnouncementArrival. Entries expire with voteStoreTTL.
+	discardedArrivals map[lcommon.Blake2b256]time.Time
 	// pendingVoteCount is the sum of all pending candidate slices;
 	// pendingVoteCountByConn partitions that same total by origin connection.
 	// Every admission and removal must update both counters together.
@@ -733,6 +738,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		pendingVotes: make(
 			map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote,
 		),
+		discardedArrivals:      make(map[lcommon.Blake2b256]time.Time),
 		pendingVoteCountByConn: make(map[string]int),
 		voteVerificationBudget: ratewindow.NewFixedWindow(
 			voteVerificationWindow,
@@ -2424,6 +2430,11 @@ func (m *VoteManager) prunePrototypeStateLocked(now time.Time) {
 			delete(m.announcementArrivals, rbHash)
 		}
 	}
+	for rbHash, discardedAt := range m.discardedArrivals {
+		if discardedAt.Before(cutoff) {
+			delete(m.discardedArrivals, rbHash)
+		}
+	}
 	for ebHash, record := range m.acquiredEbs {
 		if record.seenAt.Before(cutoff) {
 			delete(m.acquiredEbs, ebHash)
@@ -3763,6 +3774,7 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 	// locally forged block replacing queued peer headers), where the
 	// discarded headers can sit at or below the new tip and no point-based
 	// rule can name them.
+	now := time.Now()
 	named := make(map[lcommon.Blake2b256]struct{}, len(evt.RbHashes))
 	for _, rbHash := range evt.RbHashes {
 		named[rbHash] = struct{}{}
@@ -3773,6 +3785,7 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 		// has not admitted yet, such as the replacement; Point says nothing
 		// about it.
 		delete(m.announcementArrivals, rbHash)
+		m.discardedArrivals[rbHash] = now
 	}
 	invalidated := make(map[lcommon.Blake2b256]struct{})
 	for rbHash, record := range m.announcements {
@@ -3781,6 +3794,7 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 			continue
 		}
 		delete(m.announcements, rbHash)
+		m.discardedArrivals[rbHash] = now
 		m.cancelLocalVoteTimerLocked(rbHash)
 		delete(m.validatedAnnouncements, rbHash)
 		delete(m.votedAnnouncements, rbHash)
@@ -4056,6 +4070,11 @@ func (m *VoteManager) ObserveAnnouncement(
 // that announcement keep the earliest authenticated arrival time. If the
 // chain already armed the announcement, an earlier stamp lowers its
 // arrival time in place.
+//
+// A report can reach the manager after the chain discarded the header it is
+// for (invalidation or rollback). A reception at or before that discard
+// belongs to the discarded admission, which a re-admission does not inherit,
+// so it is ignored; a reception after it is a new arrival.
 func (m *VoteManager) ObserveAnnouncementArrival(
 	slot uint64,
 	rbHash lcommon.Blake2b256,
@@ -4069,6 +4088,10 @@ func (m *VoteManager) ObserveAnnouncementArrival(
 	defer m.mu.Unlock()
 	now := time.Now()
 	m.prunePrototypeStateLocked(now)
+	if discardedAt, ok := m.discardedArrivals[rbHash]; ok &&
+		!arrivedAt.After(discardedAt) {
+		return
+	}
 	if record, ok := m.announcements[rbHash]; ok {
 		if record.slot == slot && record.ebHash == ebHash &&
 			arrivedAt.Before(record.arrivedAt) {
@@ -4353,6 +4376,7 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 		}
 		delete(m.voteRecords, id)
 	}
+	discardedAt := time.Now()
 	for rbHash, record := range m.announcements {
 		if record.slot <= evt.Point.Slot {
 			continue
@@ -4362,6 +4386,7 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 		}
 		m.cancelLocalVoteTimerLocked(rbHash)
 		delete(m.announcements, rbHash)
+		m.discardedArrivals[rbHash] = discardedAt
 		delete(m.validatedAnnouncements, rbHash)
 		delete(m.votedAnnouncements, rbHash)
 		m.removePendingAnnouncementLocked(rbHash)

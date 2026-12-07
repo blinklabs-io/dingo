@@ -393,3 +393,116 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 		})
 	})
 }
+
+// TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard covers an arrival
+// report that reaches the vote manager only after the chain discarded the
+// header it is for. A header the chain discarded is re-admitted timed from its
+// own admission, so a report of a reception from before the discard must not
+// stamp it again or lower it once re-armed. A reception after the discard is
+// a new arrival and still counts.
+func TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard(t *testing.T) {
+	t.Parallel()
+
+	named := func(reason string) func(*managerFixture, lcommon.Blake2b256) {
+		return func(f *managerFixture, rbHash lcommon.Blake2b256) {
+			f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+				Point:    ocommon.Point{Slot: 700},
+				RbHashes: []lcommon.Blake2b256{rbHash},
+				Reason:   reason,
+				Seq:      2,
+			})
+		}
+	}
+	pointInvalidation := func(f *managerFixture, _ lcommon.Blake2b256) {
+		f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+			Point:  ocommon.Point{Slot: 599},
+			Reason: chain.HeaderInvalidationRollback,
+			Seq:    2,
+		})
+	}
+	rollback := func(f *managerFixture, _ lcommon.Blake2b256) {
+		f.mgr.handleRollback(chain.ChainRollbackEvent{
+			Point: ocommon.Point{Slot: 599},
+			Seq:   2,
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		admitted bool
+		discard  func(*managerFixture, lcommon.Blake2b256)
+	}{
+		{"a named invalidation", false, named(chain.HeaderInvalidationLocalBlock)},
+		{"a named rollback", true, named(chain.HeaderInvalidationRollback)},
+		{"a point invalidation", true, pointInvalidation},
+		{"a rollback", true, rollback},
+	} {
+		t.Run("a report delayed past "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := time.Now()
+				onTime := base.Add(200 * time.Millisecond)
+				late := base.Add(2500 * time.Millisecond)
+				fixture := newCIP164TimingFixture(t, base, 603)
+				rbHash := lcommon.NewBlake2b256([]byte("delayed-rb"))
+				ebHash := lcommon.NewBlake2b256([]byte("delayed-eb"))
+
+				time.Sleep(time.Until(onTime))
+				if tc.admitted {
+					armFromChainHeader(fixture, rbHash, ebHash, 1, onTime)
+				}
+				time.Sleep(time.Millisecond)
+				tc.discard(fixture, rbHash)
+				fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+				time.Sleep(time.Until(late))
+				armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+				assert.Equal(
+					t, voteNotEmittedLateHeader,
+					announcementReadiness(t, fixture, rbHash),
+				)
+			})
+		})
+	}
+
+	t.Run("a delayed report does not lower a re-admission", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("readmitted-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("readmitted-eb"))
+
+			time.Sleep(time.Until(onTime))
+			armFromChainHeader(fixture, rbHash, ebHash, 1, onTime)
+			time.Sleep(time.Millisecond)
+			rollback(fixture, rbHash)
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			assert.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
+		})
+	})
+
+	t.Run("a reception after the discard still counts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			discardAt := base.Add(100 * time.Millisecond)
+			onTime := base.Add(200 * time.Millisecond)
+			late := base.Add(2500 * time.Millisecond)
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("received-again-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("received-again-eb"))
+
+			time.Sleep(time.Until(discardAt))
+			armFromChainHeader(fixture, rbHash, ebHash, 1, discardAt)
+			rollback(fixture, rbHash)
+			time.Sleep(time.Until(onTime))
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			time.Sleep(time.Until(late))
+			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
+		})
+	})
+}
