@@ -57,6 +57,7 @@ func TestQueryShelleyGovStateAssemblesLedgerGovernanceState(t *testing.T) {
 	ctx := context.Background()
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 	ls.currentEra = eras.ConwayEraDesc
 	ls.currentPParams = conwayPParamsWithCostModels(
 		map[uint][]int64{0: {1, 1, 1}},
@@ -165,6 +166,7 @@ func TestQueryShelleyGovStateNoConfidenceReportsNoCommittee(t *testing.T) {
 	ctx := context.Background()
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 	ls.currentEra = eras.ConwayEraDesc
 	ls.currentPParams = conwayPParamsWithCostModels(
 		map[uint][]int64{0: {1, 1, 1}},
@@ -241,6 +243,7 @@ func TestQueryShelleyGovStateCarriesDRepAndPoolStake(t *testing.T) {
 		AddedSlot:  1,
 	}, nil))
 	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 	ls.currentEra = eras.ConwayEraDesc
 	ls.currentPParams = conwayPParamsWithCostModels(
 		map[uint][]int64{0: {1, 1, 1}},
@@ -354,6 +357,7 @@ func newGovStateLedger(
 	t.Helper()
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 	ls.currentEra = eras.ConwayEraDesc
 	ls.currentPParams = conwayPParamsWithCostModels(
 		map[uint][]int64{0: {1, 1, 1}},
@@ -427,31 +431,66 @@ func seedGovStateProposal(
 	)
 }
 
-func TestQueryShelleyGovStateRefusesWhileAnActionIsPending(t *testing.T) {
+// TestQueryShelleyGovStateAnswersWhileActionsArePending answers with the
+// live proposals and votes, the pulser's snapshot of them as the epoch began
+// and the outcome the boundary decided, and, before the point of no return,
+// a potential future parameter update.
+func TestQueryShelleyGovStateAnswersWhileActionsArePending(t *testing.T) {
 	t.Parallel()
 
-	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 100})
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(120, repeatedBytes(32, 0x0b)),
+	}, nil))
+	seedGovStateProposal(t, db, 0x71, 50, nil)
 	seedGovStateProposal(t, db, 0x72, 150, nil)
-	recordGovStateBoundary(t, ls)
+	proposals, err := ls.ledgerDB().GetGovernanceProposalSet(t.Context(), nil)
+	require.NoError(t, err)
+	require.Len(t, proposals, 2)
+	boundaryVoter, lateVoter := stakeCred28(0x81), stakeCred28(0x82)
+	for _, p := range proposals {
+		if p.AddedSlot == 50 {
+			seedDRepVote(t, db, p, boundaryVoter, models.VoteYes, 60, 60)
+			seedDRepVote(t, db, p, lateVoter, models.VoteNo, 160, 160)
+		}
+	}
+	dormant := uint64(0)
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch: 1, BoundarySlot: 100, DormantDRepEpochs: &dormant,
+			SPODistribution: []models.PoolStakeEntry{
+				{PoolKeyHash: repeatedBytes(28, 0x91), Stake: 7},
+			},
+		},
+		nil,
+	))
 
-	_, err := ls.queryShelleyGovState(context.Background(), QueryPoint{}, nil)
-	require.ErrorIs(t, err, ErrQueryNotAnswered)
-}
-
-func TestQueryShelleyGovStateRefusesWhenAnActionStoodAtTheBoundary(
-	t *testing.T,
-) {
-	t.Parallel()
-
-	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 100})
-	// Proposed before the epoch began and enacted after, so no action is
-	// pending now but the epoch-start snapshot held it.
-	enactedSlot := uint64(150)
-	seedGovStateProposal(t, db, 0x71, 50, &enactedSlot)
-	recordGovStateBoundary(t, ls)
-
-	_, err := ls.queryShelleyGovState(context.Background(), QueryPoint{}, nil)
-	require.ErrorIs(t, err, ErrQueryNotAnswered)
+	reply, err := ls.queryShelleyGovState(t.Context(), QueryPoint{}, nil)
+	require.NoError(t, err)
+	state := decodeGovStateReply(t, reply)
+	require.Len(t, state.Proposals, 2)
+	require.Len(t, state.Proposals[0].DRepVotes, 2)
+	future, err := state.DecodeFuturePParams()
+	require.NoError(t, err)
+	require.Equal(t, olocalstatequery.FuturePParamsPotential, future.Kind)
+	require.Empty(t, future.PParams)
+	pulsing, err := state.DecodeDRepPulsingState()
+	require.NoError(t, err)
+	require.Len(t, pulsing.Snapshot.Proposals, 1)
+	require.Equal(t,
+		drepVoteMap(boundaryVoter, models.VoteYes),
+		pulsing.Snapshot.Proposals[0].DRepVotes,
+	)
+	require.Empty(t, pulsing.RatifyState.Enacted)
+	require.Equal(t,
+		map[ledger.Blake2b224]uint64{
+			ledger.Blake2b224(repeatedBytes(28, 0x91)): 7,
+		},
+		pulsing.Snapshot.PoolDistr,
+	)
 }
 
 func TestQueryShelleyGovStateSnapshotHoldsOnlyBoundaryDReps(t *testing.T) {

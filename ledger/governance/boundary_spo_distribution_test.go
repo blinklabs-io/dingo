@@ -86,6 +86,8 @@ func TestProcessEpochRecordsTheDepositAdjustedSPODistribution(t *testing.T) {
 	require.NoError(t, txn.Commit())
 
 	snapshot := savedBoundarySnapshot(t, db, epoch)
+	require.NotNil(t, snapshot.DormantDRepEpochs)
+	require.Zero(t, *snapshot.DormantDRepEpochs)
 	got := make(map[string]uint64, len(snapshot.SPODistribution))
 	for _, entry := range snapshot.SPODistribution {
 		got[string(entry.PoolKeyHash)] = entry.Stake

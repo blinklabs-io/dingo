@@ -3923,7 +3923,9 @@ purpose roots and encoded protocol parameters, then the ordered ratified and
 expired action references, the remaining treasury and the delayed flag, and,
 when a proposal is pending, the pulser's pool distribution: each pool's `mark`
 stake with every pending proposal's deposit added to the pool its return
-account delegates to. The proposal action bodies complete the staged enact
+account delegates to, and the DRep dormancy streak before the boundary
+extended it, which the stored DRep expiries count and the ledger's DRep
+registrations do not. The proposal action bodies complete the staged enact
 state. A ledger-state import writes the imported pulser's DRep and pool
 distributions, encoded RatifyState and protocol parameters instead. Only the
 set holds these rows; the metadata store and the IndexerDB have no copy. The

@@ -15,11 +15,13 @@
 package ledger
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -37,24 +39,14 @@ import (
 // withdrawals enacted in that pass change.
 const enactStateTreasury uint64 = 0
 
-// noFuturePParams is FuturePParams' NoPParamsUpdate, the value the ledger holds
-// whenever no parameter change is scheduled for the next epoch.
-var noFuturePParams = cbor.RawMessage{0x81, 0x00}
-
-// queryShelleyGovState answers GetGovState with the Conway governance state.
-//
-// The roots, committee, constitution and protocol parameters are read as they
-// stand at the tip. The reference node also returns the DRep pulsing state it
-// froze at the boundary that opened the epoch and the ratification outcome
-// computed from it. The pulsing snapshot's DRep distribution is the one the
-// governance boundary snapshot recorded and its pool distribution is the
-// boundary's mark snapshot, so neither moves with stake during the epoch; the
-// query is refused when either is missing. The reply does not encode a
-// ratification outcome. That outcome is empty exactly when no governance
-// action exists to ratify, expire or enact, so the query is answered only
-// then, with empty proposals, no enacted or expired actions, no delay and no
-// scheduled parameter change; while an action is pending it fails with
-// ErrQueryNotAnswered rather than report no outcome.
+// queryShelleyGovState answers GetGovState with the Conway governance state:
+// the live proposals with their live votes, the committee, constitution,
+// roots and protocol parameters at the tip, the parameters the next boundary
+// adopts, and the DRep pulser the boundary that opened the epoch started,
+// completed. The pulser's snapshot holds the proposals and votes as the epoch
+// began, the DRep distribution and DRep registrations of the boundary and the
+// pool distribution with the pending proposal deposits; its ratify state is
+// the outcome Dingo decides at that boundary.
 //
 // A pinned point is answered only when it is the current tip, which is what a
 // reopened view names while the chain has not advanced; the live state is then
@@ -67,31 +59,14 @@ func (ls *LedgerState) queryShelleyGovState(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	if at.pinned() {
-		tip, err := ls.ledgerDB().GetTip(txn)
-		if err != nil {
-			return nil, fmt.Errorf("get chain tip: %w", err)
-		}
-		if tip.Point.Slot != at.Slot ||
-			!bytes.Equal(tip.Point.Hash, at.Hash) {
-			return nil, fmt.Errorf(
-				"%w: governance state as of slot %d cannot be "+
-					"reconstructed -- the committee, constitution and "+
-					"governance roots are read at the tip",
-				ErrHistoricalStateUnavailable,
-				at.Slot,
-			)
-		}
-		at = QueryPoint{}
-	}
-	epoch, err := ls.govStateEpoch(txn, at)
+	at, err := ls.tipQueryPoint(txn, at, "the governance state")
 	if err != nil {
 		return nil, err
 	}
-	if err := ls.govStateRequireNoPendingActions(ctx, epoch, txn); err != nil {
+	epoch, snapshot, err := ls.epochBoundarySnapshot(txn, at, "GetGovState")
+	if err != nil {
 		return nil, err
 	}
-
 	roots, err := ls.govStateRoots(ctx, txn)
 	if err != nil {
 		return nil, err
@@ -114,29 +89,134 @@ func (ls *LedgerState) queryShelleyGovState(
 	if err != nil {
 		return nil, err
 	}
+	proposals, err := ls.liveGovActionStates(ctx, txn)
+	if err != nil {
+		return nil, err
+	}
+	var outcome *ratifyOutcome
+	if len(snapshot.ImportedRatifyState) == 0 ||
+		len(snapshot.FuturePParams) == 0 {
+		outcome, err = ls.epochRatifyOutcome(ctx, at, txn, epoch, snapshot)
+		if err != nil {
+			return nil, err
+		}
+	}
+	future, err := ls.govStateFuturePParams(txn, epoch, snapshot, outcome)
+	if err != nil {
+		return nil, err
+	}
 	pulsing, err := ls.govStatePulsingState(
-		ctx,
-		txn,
-		epoch,
-		roots,
-		committeeRaw,
-		constitution,
-		currentPParams,
-		prevPParams,
+		ctx, txn, epoch, snapshot, outcome,
 	)
 	if err != nil {
 		return nil, err
 	}
 	return []any{olocalstatequery.GovStateResult{
 		ProposalRoots:    roots,
-		Proposals:        []olocalstatequery.GovActionState{},
+		Proposals:        proposals,
 		Committee:        committeeRaw,
 		Constitution:     constitution,
 		CurrentPParams:   currentPParams,
 		PrevPParams:      prevPParams,
-		FuturePParams:    noFuturePParams,
+		FuturePParams:    future,
 		DRepPulsingState: pulsing,
 	}}, nil
+}
+
+// liveGovActionStates returns the Conway proposals set as it stands, each
+// with its live votes.
+func (ls *LedgerState) liveGovActionStates(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+) ([]olocalstatequery.GovActionState, error) {
+	proposals, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
+	if err != nil {
+		return nil, fmt.Errorf("get governance proposal set: %w", err)
+	}
+	out := make([]olocalstatequery.GovActionState, 0, len(proposals))
+	for _, proposal := range proposals {
+		if proposal == nil {
+			continue
+		}
+		id, err := lcommon.NewGovActionId(proposal.TxHash, proposal.ActionIndex)
+		if err != nil {
+			return nil, err
+		}
+		votes, err := ls.ledgerDB().GetGovernanceVotes(ctx, proposal.ID, txn)
+		if err != nil {
+			return nil, err
+		}
+		state, err := governanceProposalState(proposal, id, votes)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, state)
+	}
+	return out, nil
+}
+
+// govStateFuturePParams encodes the ledger's FuturePParams. The boundary sets
+// it to a potential update, the parameters of the enact state the epoch's
+// ratification outcome leaves when they changed. Once the chain passes the
+// slot two stability windows before the next epoch, the tick makes the
+// prediction definite: a potential update of nothing becomes no update and
+// one of parameters a definite update.
+func (ls *LedgerState) govStateFuturePParams(
+	txn ledgerdb.Txn,
+	epoch models.Epoch,
+	snapshot *models.GovernanceBoundarySnapshot,
+	outcome *ratifyOutcome,
+) (cbor.RawMessage, error) {
+	var predicted cbor.RawMessage
+	if len(snapshot.FuturePParams) > 0 {
+		reply, err := importedFuturePParams(snapshot.FuturePParams)
+		if err != nil {
+			return nil, err
+		}
+		if maybe, ok := reply.([]any)[0].([]any); ok && len(maybe) == 1 {
+			predicted, _ = maybe[0].(cbor.RawMessage)
+		} else if raw, ok := reply.([]any)[0].(cbor.RawMessage); ok {
+			var items []cbor.RawMessage
+			if _, err := cbor.Decode(raw, &items); err != nil {
+				return nil, fmt.Errorf("decode imported future parameters: %w", err)
+			}
+			if len(items) == 1 {
+				predicted = items[0]
+			}
+		}
+	} else if outcome != nil {
+		pparams, ok, err := outcome.futurePParams()
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			predicted = pparams
+		}
+	}
+	var cfg *cardano.CardanoNodeConfig
+	if cfg = ls.config.CardanoNodeConfig; cfg == nil {
+		return nil, queryNotAnswered("GetGovState", missingStabilityWindow)
+	}
+	window, err := ShelleyStabilityWindow(cfg.ShelleyGenesis())
+	if err != nil {
+		return nil, queryNotAnswered("GetGovState", missingStabilityWindow)
+	}
+	tip, err := ls.ledgerDB().GetTip(txn)
+	if err != nil {
+		return nil, fmt.Errorf("get chain tip: %w", err)
+	}
+	nextEpochStart := epoch.StartSlot + uint64(epoch.LengthInSlots)
+	if tip.Point.Slot+2*window >= nextEpochStart {
+		if predicted == nil {
+			return cbor.Encode([]any{uint64(0)})
+		}
+		return cbor.Encode([]any{uint64(1), predicted})
+	}
+	maybe := []any{}
+	if predicted != nil {
+		maybe = []any{predicted}
+	}
+	return cbor.Encode([]any{uint64(2), maybe})
 }
 
 // govStateBoundarySlot returns the last slot before the epoch began, the point
@@ -146,41 +226,6 @@ func govStateBoundarySlot(epoch models.Epoch) uint64 {
 		return 0
 	}
 	return epoch.StartSlot - 1
-}
-
-// govStateRequireNoPendingActions fails with ErrQueryNotAnswered while any
-// governance action exists, now or in the epoch-start snapshot. Either can
-// leave the ratification outcome non-empty, and Dingo cannot compute it.
-func (ls *LedgerState) govStateRequireNoPendingActions(
-	ctx context.Context,
-	epoch models.Epoch,
-	txn ledgerdb.Txn,
-) error {
-	live, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
-	if err != nil {
-		return fmt.Errorf("get governance proposal set: %w", err)
-	}
-	if len(live) > 0 {
-		return queryNotAnswered("GetGovState", missingRatificationOutcome)
-	}
-	// Slot zero precedes every block, so nothing was proposed then.
-	boundary := govStateBoundarySlot(epoch)
-	if boundary == 0 {
-		return nil
-	}
-	atBoundary, err := ls.ledgerDB().
-		GetGovernanceProposalSetAtSlot(ctx, boundary, txn)
-	if err != nil {
-		return fmt.Errorf(
-			"get governance proposal set at slot %d: %w",
-			boundary,
-			err,
-		)
-	}
-	if len(atBoundary) > 0 {
-		return queryNotAnswered("GetGovState", missingRatificationOutcome)
-	}
-	return nil
 }
 
 // govStateRoots returns the latest enacted action of each purpose.
@@ -397,69 +442,137 @@ func encodeWrappedReply(reply any) (cbor.RawMessage, error) {
 }
 
 // govStatePulsingState encodes the DRep pulsing state as the ledger's
-// completed pulser: the epoch snapshot followed by the ratify state.
+// completed pulser: the epoch-start snapshot followed by the ratify state.
 func (ls *LedgerState) govStatePulsingState(
 	ctx context.Context,
 	txn ledgerdb.Txn,
 	epoch models.Epoch,
-	roots olocalstatequery.PrevGovActionIds,
-	committeeRaw cbor.RawMessage,
-	constitution olocalstatequery.ConstitutionResult,
-	currentPParams cbor.RawMessage,
-	prevPParams cbor.RawMessage,
+	snapshot *models.GovernanceBoundarySnapshot,
+	outcome *ratifyOutcome,
 ) (cbor.RawMessage, error) {
+	proposals, err := ls.boundaryProposals(ctx, epoch.StartSlot, txn)
+	if err != nil {
+		return nil, err
+	}
+	votes, err := ls.boundaryVotes(ctx, proposals, epoch.StartSlot, txn)
+	if err != nil {
+		return nil, err
+	}
+	states := make([][]byte, 0, len(proposals))
+	for _, proposal := range proposals {
+		id, err := lcommon.NewGovActionId(proposal.TxHash, proposal.ActionIndex)
+		if err != nil {
+			return nil, err
+		}
+		state, err := governanceProposalState(
+			proposal, id, votes[govKey(proposal.TxHash, proposal.ActionIndex)],
+		)
+		if err != nil {
+			return nil, err
+		}
+		enc, err := state.MarshalCBOR()
+		if err != nil {
+			return nil, fmt.Errorf("encode proposal: %w", err)
+		}
+		states = append(states, enc)
+	}
 	drepDistr, err := ls.govStateDRepDistribution(epoch)
 	if err != nil {
 		return nil, err
 	}
-	// The pulser captures DRep registrations at the boundary, so they are read
-	// as of the last slot before the epoch began. No proposals exist here.
-	boundary := govStateBoundarySlot(epoch)
-	drepStateReply, err := ls.queryShelleyDRepStateAt(ctx, nil, boundary, txn)
-	if err != nil {
-		return nil, err
-	}
-	drepState, err := drepStateFromReply(drepStateReply)
-	if err != nil {
-		return nil, err
-	}
-	poolDistr, err := ls.govStatePoolDistribution(epoch, txn)
-	if err != nil {
-		return nil, err
-	}
-	snapshot, err := cbor.Encode([]any{
-		[]olocalstatequery.GovActionState{},
-		drepDistr,
-		drepState,
-		poolDistr,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode pulsing snapshot: %w", err)
-	}
-	enactState, err := encodeEnactState(
-		committeeRaw, constitution, currentPParams, prevPParams,
-		cbor.RawMessage{0xa0}, roots,
+	drepState, err := ls.boundaryDRepState(
+		ctx, txn, epoch, snapshot, len(proposals) > 0,
 	)
 	if err != nil {
 		return nil, err
 	}
-	ratifyState, err := cbor.Encode([]any{
-		enactState,
-		[]olocalstatequery.GovActionState{},
-		cbor.Set{},
-		false,
-	})
+	pools, err := ls.pulserPoolDistribution(
+		ctx, "GetGovState", epoch, snapshot, txn,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("encode ratify state: %w", err)
+		return nil, err
 	}
-	pulsing, err := cbor.Encode([]any{
-		cbor.RawMessage(snapshot),
-		cbor.RawMessage(ratifyState),
-	})
+	keys := slices.Collect(maps.Keys(pools))
+	poolDistr, err := encodePoolCoinMap(pools, keys)
 	if err != nil {
-		return nil, fmt.Errorf("encode DRep pulsing state: %w", err)
+		return nil, err
 	}
-	return pulsing, nil
+	pulserSnapshot := append([]byte{0x84}, encodeLedgerList(states)...)
+	pulserSnapshot = append(pulserSnapshot, drepDistr...)
+	pulserSnapshot = append(pulserSnapshot, drepState...)
+	pulserSnapshot = append(pulserSnapshot, poolDistr...)
+	var ratifyState cbor.RawMessage
+	if len(snapshot.ImportedRatifyState) > 0 {
+		ratifyState = cbor.RawMessage(snapshot.ImportedRatifyState)
+	} else {
+		if outcome == nil {
+			return nil, errors.New("no ratification outcome for the epoch")
+		}
+		if ratifyState, err = outcome.ratifyState(); err != nil {
+			return nil, err
+		}
+	}
+	pulsing := append([]byte{0x82}, pulserSnapshot...)
+	return append(pulsing, ratifyState...), nil
+}
+
+// boundaryDRepState encodes the DRep registrations the pulser captured at the
+// boundary, the ledger's vsDReps. Their expiry is the stored one, read before
+// the boundary's dormancy extension, less the dormancy streak at that point:
+// the stored expiries count the streak, while the ledger adds it to its
+// registrations only when a proposal ends it. The boundary records the
+// streak; for one that did not, a proposal pending at the boundary had ended
+// any streak, and otherwise the streak is the count now less the boundary's
+// extension unless a proposal submitted since reset it.
+func (ls *LedgerState) boundaryDRepState(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	epoch models.Epoch,
+	snapshot *models.GovernanceBoundarySnapshot,
+	pending bool,
+) (cbor.RawMessage, error) {
+	reply, err := ls.queryShelleyDRepStateAt(
+		ctx, nil, govStateBoundarySlot(epoch), txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	states, err := drepStateFromReply(reply)
+	if err != nil {
+		return nil, err
+	}
+	var dormant uint64
+	switch {
+	case snapshot.DormantDRepEpochs != nil:
+		dormant = *snapshot.DormantDRepEpochs
+	case pending || epoch.StartSlot == 0:
+	default:
+		live, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
+		if err != nil {
+			return nil, fmt.Errorf("get governance proposal set: %w", err)
+		}
+		if len(live) > 0 {
+			return nil, queryNotAnswered("GetGovState", missingDormantEpochs)
+		}
+		count, err := ls.ledgerDB().GetDormantDRepEpochs(ctx, txn)
+		if err != nil {
+			return nil, fmt.Errorf("get dormant DRep epochs: %w", err)
+		}
+		if count > 0 {
+			dormant = count - 1
+		}
+	}
+	for cred, state := range states {
+		if state.Expiry == 0 {
+			continue
+		}
+		if state.Expiry < dormant {
+			return nil, queryNotAnswered("GetGovState", missingDormantEpochs)
+		}
+		state.Expiry -= dormant
+		states[cred] = state
+	}
+	return encodeDRepStateMap(states)
 }
 
 // encodeEnactState encodes the enact state a completed ratification pass

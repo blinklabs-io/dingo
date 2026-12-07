@@ -220,6 +220,11 @@ type GovernanceBoundarySnapshot struct {
 	// recorded when a proposal is pending; without one it is the mark
 	// snapshot itself.
 	SPODistribution []PoolStakeEntry `json:"spo_distribution,omitempty"`
+	// DormantDRepEpochs is the DRep dormancy streak before the boundary
+	// extended it. The stored DRep expiries already count those epochs,
+	// which the ledger adds to its DRep registrations only when a proposal
+	// ends the streak. Nil when the boundary did not record it.
+	DormantDRepEpochs *uint64 `json:"dormant_drep_epochs,omitempty"`
 }
 
 // PoolStakeEntry is one pool's stake in a recorded distribution.

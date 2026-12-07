@@ -1375,8 +1375,7 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
 // ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
 // ShelleyFuturePParamsQuery, ShelleyCommitteeMembersStateQuery and, when it
-// lists
-// every registered account, ShelleyDRepDelegationsQuery. A pinned
+// lists every registered account, ShelleyDRepDelegationsQuery. A pinned
 // point is answered when it is the current tip, which is what a reopened view
 // names while the chain has not advanced, and any other point is refused with
 // ErrHistoricalStateUnavailable: the committee, constitution and roots are read
@@ -1385,10 +1384,9 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
-// the whole epoch state in the ledger's encoding; and ShelleyGovStateQuery,
-// but only while a governance action exists, now or in the epoch-start
-// snapshot, because the reply does not encode the ratification outcome;
-// ShelleySPOStakeDistrQuery when a
+// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery when
+// the DRep dormancy streak of its boundary is not known;
+// ShelleySPOStakeDistrQuery and ShelleyGovStateQuery when a
 // proposal was pending at a boundary that did not record the pool
 // distribution with its deposit; and the queries reading the
 // governance boundary snapshot when the live UTxO set does not hold it. Also
