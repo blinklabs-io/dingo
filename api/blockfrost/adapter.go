@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gscript "github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -553,23 +555,24 @@ func (a *NodeAdapter) blockInfoWithDelegates(
 		return BlockInfo{}, err
 	}
 	return BlockInfo{
-		Hash:          hex.EncodeToString(block.Hash),
-		Slot:          block.Slot,
-		Height:        block.Number,
-		Epoch:         epoch.EpochId,
-		EpochSlot:     block.Slot - epoch.StartSlot,
-		Time:          slotTime.Unix(),
-		Size:          blockSize(block, decodedBlock),
-		TxCount:       transactionCount,
-		SlotLeader:    slotLeader,
-		PreviousBlock: a.previousBlockHash(block.PrevHash),
-		Confirmations: confirmations,
-		Output:        output,
-		Fees:          fees,
-		BlockVRF:      blockVRF,
-		OPCert:        opCert,
-		OPCertCounter: opCertCounter,
-		NextBlock:     nextBlock,
+		Hash:            hex.EncodeToString(block.Hash),
+		Slot:            block.Slot,
+		Height:          block.Number,
+		Epoch:           epoch.EpochId,
+		EpochSlot:       block.Slot - epoch.StartSlot,
+		Time:            slotTime.Unix(),
+		Size:            blockSize(block, decodedBlock),
+		TxCount:         transactionCount,
+		SlotLeader:      slotLeader,
+		IsEpochBoundary: block.Type == gledger.BlockTypeByronEbb,
+		PreviousBlock:   a.previousBlockHash(block.PrevHash),
+		Confirmations:   confirmations,
+		Output:          output,
+		Fees:            fees,
+		BlockVRF:        blockVRF,
+		OPCert:          opCert,
+		OPCertCounter:   opCertCounter,
+		NextBlock:       nextBlock,
 	}, nil
 }
 
@@ -3256,7 +3259,9 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockSlotLeader names the issuer of a block as db-sync records it: a block
+// blockSlotLeader names the issuer of a block as db-sync records it. A Byron
+// block is named after the genesis key that issued it (byronSlotLeader) and
+// an epoch boundary block, which no key issued, by a fixed name. A block
 // issued by a Shelley genesis delegate rather than a pool is named
 // "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
 // hash. Only the eras with a decentralisation parameter, Shelley through
@@ -3267,6 +3272,14 @@ func (a *NodeAdapter) blockSlotLeader(
 	decoded gledger.Block,
 	delegates map[uint64][]lcommon.Blake2b224,
 ) (string, error) {
+	switch b := decoded.(type) {
+	case *byron.ByronEpochBoundaryBlock:
+		return epochBoundarySlotLeader, nil
+	case *byron.ByronMainBlock:
+		if b.BlockHeader != nil {
+			return byronSlotLeader(b.BlockHeader.ConsensusData.PubKey), nil
+		}
+	}
 	issuer := decoded.IssuerVkey()
 	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
 		return blockIssuer(issuer), nil
@@ -3280,6 +3293,21 @@ func (a *NodeAdapter) blockSlotLeader(
 		active = bySlot[block.Slot]
 	}
 	return slotLeaderName(issuer, active), nil
+}
+
+// epochBoundarySlotLeader is the slot_leader db-sync gives a Byron epoch
+// boundary block, which no key issued.
+const epochBoundarySlotLeader = "Epoch boundary slot leader"
+
+// byronSlotLeader names a Byron block's issuer as db-sync does: the genesis
+// key the header names, as "ByronGenesis-" and the first eight bytes of the
+// Blake2b-256 hash of that extended key's 32-byte public key.
+func byronSlotLeader(genesisKey []byte) string {
+	if len(genesisKey) < ed25519.PublicKeySize {
+		return ""
+	}
+	hash := lcommon.Blake2b256Hash(genesisKey[:ed25519.PublicKeySize])
+	return "ByronGenesis-" + hex.EncodeToString(hash[:8])
 }
 
 // genesisDelegateEra reports whether blocks of the type can be issued by a

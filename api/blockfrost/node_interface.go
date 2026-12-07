@@ -546,6 +546,10 @@ type BlockInfo struct {
 	// distribution. It has no height, slot, epoch or predecessor, so those
 	// fields are reported as null.
 	IsGenesis bool
+	// IsEpochBoundary marks a Byron epoch boundary block. It occupies no slot
+	// and shares its parent's height, so db-sync records neither, and the
+	// slot, epoch_slot and height fields are reported as null.
+	IsEpochBoundary bool
 }
 
 // EpochInfo holds epoch data needed by the API.

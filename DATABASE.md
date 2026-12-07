@@ -627,9 +627,18 @@ spent outputs. Epoch and pool block lists read `block_nonce` joined to
 outside the three-epoch nonce window, keeping each epoch's checkpoint rows. The
 historical metadata backfill of an earlier release wrote a `block_nonce` row
 for every block it replayed below the Mithril anchor, but not for the anchor
-block itself, whose row the import seeded from the ledger state; Byron blocks have no nonce function and
-get no row, so after a backfill a range starting before the first indexed epoch
-is also refused, except for a single pool's block list
+block itself, whose row the import seeded from the ledger state. The IndexerDB
+block indexer writes a row for every block it indexes, with a NULL `nonce` for
+a Byron block, which has no nonce function. An IndexerDB indexed by an earlier
+release may lack the rows of its Byron blocks: at startup, before its writer
+starts, the indexer service reads the Byron blocks through the IndexerDB tip from
+the ledger's database and adds a row for each block without one, marking the
+first block of each epoch as a checkpoint, then records
+`indexer.byron_block_nonce_repair` in `sync_state`. A run that fails is logged,
+the writer starts anyway, and the next startup retries it; once the marker is
+recorded the repair does not run again. A database whose Byron blocks
+still lack rows, after a backfill, also refuses a range starting
+before the first indexed epoch, except for a single pool's block list
 (`database.PoolBlockHistoryRetained`), since no pool produced a Byron block.
 `database.BlockHistoryRetained` refuses a list whose range reaches a bootstrap
 anchor until a completed backfill has left rows at or below it, or lies before

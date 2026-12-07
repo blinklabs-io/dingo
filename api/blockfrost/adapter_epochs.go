@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -186,7 +187,10 @@ func (a *NodeAdapter) epochInfoFor(
 				err,
 			)
 		}
-		if summary != nil && summary.SnapshotReady {
+		// db-sync sums active stake over the distribution's rows, and a
+		// distribution with no delegators has none, so its sum is null.
+		if summary != nil && summary.SnapshotReady &&
+			summary.TotalDelegators > 0 {
 			stake := strconv.FormatUint(uint64(summary.TotalActiveStake), 10)
 			activeStake = &stake
 		}
@@ -424,6 +428,13 @@ func (a *NodeAdapter) epochStakeRows(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	byronLabel, err := byronEpoch(db, txn, label)
+	if err != nil {
+		return nil, 0, err
+	}
+	if byronLabel {
+		return []models.EpochStakeRow{}, 0, nil
+	}
 	incomplete, err := a.rewardStakeInputsIncomplete(txn, label, label+1)
 	if err != nil {
 		return nil, 0, fmt.Errorf("check epoch %d stakes: %w", epoch, err)
@@ -447,6 +458,21 @@ func (a *NodeAdapter) epochStakeRows(
 		}
 	}
 	return rows, total, nil
+}
+
+// byronEpoch reports whether epoch is a Byron epoch. Byron has no
+// delegation, so the stake snapshot such an epoch labels is empty, and none
+// is captured for it.
+func byronEpoch(
+	db *database.Database,
+	txn *database.Txn,
+	epoch uint64,
+) (bool, error) {
+	row, err := db.GetEpoch(epoch, txn)
+	if err != nil {
+		return false, fmt.Errorf("get epoch %d: %w", epoch, err)
+	}
+	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
 }
 
 // checkStakeHistoryRetained distinguishes a genuinely empty stake
