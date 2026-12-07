@@ -40,6 +40,10 @@ import (
 // A header (observer or ingress) whose verification proves a different Byron genesis
 // holds the peer out of peer governance before the connection is recycled, so
 // the close is not redialed. Every other verification failure only recycles.
+// The recycle is carried through the connection manager, and the peer is
+// turned away when it connects again only if it was denied. The peer here
+// arrives inbound, which is never redialed; the outbound close accounting is
+// covered in peergov (TestDenyDifferentChainPeerStopsRedial).
 func TestChainsyncForeignGenesisDeniesPeer(t *testing.T) {
 	t.Parallel()
 
@@ -178,7 +182,7 @@ func runForeignGenesisCase(
 		time.Now(),
 	))
 
-	testutil.RequireReceive(
+	recycleEvt := testutil.RequireReceive(
 		t,
 		recycleCh,
 		time.Second,
@@ -187,4 +191,91 @@ func runForeignGenesisCase(
 	// The close handler reads the denial once when the recycle's
 	// close arrives, so it must already hold here.
 	require.Equal(t, denied, peerGov.IsDenied(remote))
+
+	// Hand the request to the connection manager as the node does
+	// (subscribeLedgerConnectionRecycleTranslation), so the connection
+	// closes and peer governance handles the close.
+	recycle, ok := recycleEvt.Data.(ledger.ConnectionRecycleRequestedEvent)
+	require.True(t, ok)
+	require.Equal(t, conn, recycle.ConnectionId)
+	_, done := connManager.GetConnectionWithDone(conn)
+	require.NotNil(t, done)
+	connManager.HandleConnectionRecycleRequestedEvent(event.NewEvent(
+		connmanager.ConnectionRecycleRequestedEventType,
+		connmanager.ConnectionRecycleRequestedEvent{
+			ConnectionId: recycle.ConnectionId,
+			Reason:       recycle.Reason,
+		},
+	))
+	testutil.RequireReceive(
+		t, done, 5*time.Second, "the recycled connection must close",
+	)
+	testutil.WaitForCondition(
+		t,
+		func() bool { return connManager.GetConnectionById(conn) == nil },
+		testutil.AsyncWait,
+		"the recycled connection must be removed",
+	)
+	testutil.WaitForCondition(
+		t,
+		func() bool { return foreignGenesisPeerClosed(peerGov, remote) },
+		testutil.AsyncWait,
+		"peer governance must hold the peer cold without a connection",
+	)
+	require.Equal(t, denied, peerGov.IsDenied(remote),
+		"the close must not change the denial")
+
+	// The peer comes back from the same address. A denied peer is turned
+	// away and stays disconnected; any other peer is admitted again.
+	again := newChainsyncResyncTestConnection(t, remote)
+	require.True(t, connManager.AddConnection(again, false, remote))
+	_, againDone := connManager.GetConnectionWithDone(again.Id())
+	require.NotNil(t, againDone)
+	bus.Publish(
+		connmanager.InboundConnectionEventType,
+		event.NewEvent(
+			connmanager.InboundConnectionEventType,
+			connmanager.InboundConnectionEvent{
+				ConnectionId: again.Id(),
+				LocalAddr:    again.Id().LocalAddr,
+				RemoteAddr:   again.Id().RemoteAddr,
+			},
+		),
+	)
+	if denied {
+		testutil.RequireReceive(
+			t, againDone, 5*time.Second,
+			"a denied peer's new connection must be closed",
+		)
+		require.True(t, foreignGenesisPeerClosed(peerGov, remote),
+			"a denied peer must stay disconnected and cold")
+		return
+	}
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			for _, p := range peerGov.GetPeers() {
+				if p.Address == remote && p.Connection != nil {
+					return true
+				}
+			}
+			return false
+		},
+		testutil.AsyncWait,
+		"a peer that is not denied must be admitted again",
+	)
+}
+
+// foreignGenesisPeerClosed reports whether peer governance knows the peer at
+// address, holds it cold, and holds no connection for it.
+func foreignGenesisPeerClosed(
+	peerGov *peergov.PeerGovernor,
+	address string,
+) bool {
+	for _, p := range peerGov.GetPeers() {
+		if p.Address == address {
+			return p.Connection == nil && p.State == peergov.PeerStateCold
+		}
+	}
+	return false
 }
