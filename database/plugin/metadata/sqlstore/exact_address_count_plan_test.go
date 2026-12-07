@@ -15,6 +15,8 @@
 package sqlstore
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -95,8 +97,32 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 			require.Contains(t, plan,
 				"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address=?)",
 				"%s analyzed=%v", order, analyzed)
-			require.Contains(t, plan, "SEARCH address_transaction USING",
+			// The page starts from the address's own transactions and probes
+			// the credential's rows by transaction id; walking the payment
+			// index would read the credential's whole history.
+			require.Contains(t, plan,
+				"SEARCH address_transaction USING INDEX idx_address_transaction_transaction_id (transaction_id=?)",
 				"%s analyzed=%v", order, analyzed)
+			require.NotContains(t, plan, "idx_addr_tx_payment_position",
+				"%s analyzed=%v", order, analyzed)
+			// The IN list's UNION orders its own branches. Outside it, the
+			// only sort is the DISTINCT over the address's candidates: none
+			// before the list and none after it, so the page is never cut
+			// from a sort of more than those candidates.
+			lines := strings.Split(plan, "\n")
+			list := slices.IndexFunc(lines, func(l string) bool {
+				return strings.Contains(l, "LIST SUBQUERY")
+			})
+			distinct := slices.IndexFunc(lines, func(l string) bool {
+				return strings.Contains(l, "USE TEMP B-TREE FOR DISTINCT")
+			})
+			require.Positive(t, list, "%s analyzed=%v:\n%s", order, analyzed, plan)
+			require.Greater(t, distinct, list,
+				"%s analyzed=%v:\n%s", order, analyzed, plan)
+			for _, l := range append(lines[:list:list], lines[distinct+1:]...) {
+				require.NotContains(t, l, "USE TEMP B-TREE",
+					"%s analyzed=%v:\n%s", order, analyzed, plan)
+			}
 			for _, table := range []string{
 				"address_transaction", "utxo", "utxo_address", "applied_transaction",
 			} {

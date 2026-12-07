@@ -9647,9 +9647,10 @@ WHERE <key pair condition> [AND (slot, tx_index) range]
 precondition, for `Database.GetTransactionsByAddressWithOrder` and
 `HasTransactionsByAddress`. It cuts the page from the distinct ordered
 `(slot, tx_index, transaction_id)` of those candidates before joining
-`transaction`, so only the page's transactions are hydrated. A deep page sorts
-the candidates found at the address through `utxo_address` and the
-`address_transaction` key index, then cuts the page; it does not load every
+`transaction`, so only the page's transactions are hydrated. A deep page starts
+from the address's own transactions in `utxo_address`, probes the credential's
+`address_transaction` rows by transaction id, sorts only those candidates and
+cuts the page; it neither walks the credential's whole history nor loads every
 earlier transaction:
 
 ```sql
