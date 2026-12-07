@@ -5885,6 +5885,12 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	certSlot, err := poolCertificateSlot(db, txn, tx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get certificate slot for transaction %x: %w", hash, err,
+		)
+	}
 
 	networkID := a.networkID()
 	ret := []TransactionPoolUpdateInfo{}
@@ -5892,6 +5898,15 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		c, ok := cert.Certificate.(*lcommon.PoolRegistrationCertificate)
 		if !ok {
 			continue
+		}
+		pool, err := db.GetPool(ctx, c.Operator, true, txn)
+		if err != nil && !errors.Is(err, models.ErrPoolNotFound) {
+			return nil, fmt.Errorf(
+				"get pool for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
 		}
 		metadata, err := transactionPoolMetadata(db, txn, c.PoolMetadata)
 		if err != nil {
@@ -5936,8 +5951,22 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			)
 		}
 
+		history, err := poolRegistrationsBefore(
+			db, txn, pool, c.Operator, certSlot,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get pool registrations for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
+		}
+
 		ret = append(ret, TransactionPoolUpdateInfo{
-			ActiveEpoch:   epoch.EpochId + 2,
+			ActiveEpoch: poolRegistrationActiveEpoch(
+				history, certSlot, epoch.EpochId,
+			),
 			CertIndex:     cert.Index,
 			FixedCost:     strconv.FormatUint(c.Cost, 10),
 			MarginCost:    ratToFloat64(&c.Margin),
@@ -5951,6 +5980,104 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		})
 	}
 	return ret, nil
+}
+
+// poolCertificateSlot is the slot tx's pool certificates take effect at: the
+// ledger context slot of a certified Leios closure, which the stored
+// registrations carry and which precedes the slot tx was applied at, or else
+// that applied slot. Ranking the certificate's own registration against the
+// applied slot would count it as its own predecessor.
+func poolCertificateSlot(
+	db *database.Database,
+	txn *database.Txn,
+	tx *models.Transaction,
+) (uint64, error) {
+	slot, ok, err := db.Metadata().GetTransactionLedgerContextSlot(
+		tx.ID, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return slot, nil
+	}
+	return tx.Slot, nil
+}
+
+// poolRegistrationsBefore returns the pool's registration in effect just
+// before slot, and the retirements filed before slot, for
+// poolRegistrationActiveEpoch. GetPool carries only the latest registration, which for a pool's newest
+// certificate is that certificate itself, so an update would otherwise look
+// like a first registration.
+func poolRegistrationsBefore(
+	db *database.Database,
+	txn *database.Txn,
+	pool *models.Pool,
+	operator lcommon.PoolKeyHash,
+	slot uint64,
+) (*models.Pool, error) {
+	ret := &models.Pool{}
+	if pool == nil || slot == 0 {
+		return ret, nil
+	}
+	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
+		[]lcommon.PoolKeyHash{operator}, slot-1, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Registration = registrations
+	// The pool's own retirements are only its latest one, so a later
+	// retirement would hide an earlier one that ended the registration
+	// this certificate follows.
+	retirements, err := db.Metadata().GetPoolRetirementsBeforeSlot(
+		pool.ID, slot, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Retirement = retirements
+	return ret, nil
+}
+
+// poolRegistrationActiveEpoch is the epoch db-sync, and so Blockfrost,
+// reports a pool registration in a transaction at slot, in epoch, as taking
+// effect: two epochs on when the pool is not registered at that point, and
+// three for an update of a registered pool. The ledger applies a first
+// registration at once but defers a re-registration to the next epoch
+// boundary, and both then wait for the stake snapshot.
+//
+// The pool is registered when an earlier registration exists and no
+// retirement filed after the latest one has taken effect by epoch; a
+// re-registration cancels a pending retirement. Certificates are compared by
+// slot only, so a second registration of the pool in the same block counts as
+// a first one.
+func poolRegistrationActiveEpoch(
+	pool *models.Pool,
+	slot uint64,
+	epoch uint64,
+) uint64 {
+	if pool == nil {
+		return epoch + 2
+	}
+	var latest uint64
+	registered := false
+	for _, reg := range pool.Registration {
+		if reg.AddedSlot < slot && (!registered || reg.AddedSlot > latest) {
+			latest = reg.AddedSlot
+			registered = true
+		}
+	}
+	if !registered {
+		return epoch + 2
+	}
+	for _, ret := range pool.Retirement {
+		if ret.AddedSlot > latest && ret.AddedSlot < slot &&
+			ret.Epoch <= epoch {
+			return epoch + 2
+		}
+	}
+	return epoch + 3
 }
 
 // transactionPoolMetadata returns a pool registration certificate's metadata

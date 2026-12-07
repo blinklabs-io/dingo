@@ -4857,3 +4857,89 @@ SELECT pool_key_hash, held FROM (
 	}
 	return ret, nil
 }
+
+// GetPoolRetirementsBeforeSlot returns the retirement certificates of the pool
+// with row ID poolID that take effect before slot, newest first, each with
+// AddedSlot set to the slot it takes effect at.
+func (s *Store) GetPoolRetirementsBeforeSlot(
+	poolID uint,
+	slot uint64,
+	txn types.Txn,
+) ([]models.PoolRetirement, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	// A certified closure's retirement takes effect at the closure's ledger
+	// context slot, which precedes the slot it was applied at; the
+	// registration reads rank by the same slot, and callers compare the two.
+	rows, err := db.QueryContext(ctx, `-- name: GetPoolRetirementsBeforeSlot :many
+WITH r AS (
+  SELECT pr.pool_key_hash, pr.certificate_id, pr.id, pr.pool_id, pr.epoch,
+         COALESCE((SELECT lc.slot FROM leios_transaction_context lc
+                   JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id
+                   WHERE lc_cert.id = pr.certificate_id), pr.added_slot) AS effective_slot
+  FROM pool_retirement pr
+  WHERE pr.pool_id = ?
+)
+SELECT pool_key_hash, certificate_id, id, pool_id, epoch, effective_slot
+FROM r
+WHERE effective_slot < ?
+ORDER BY effective_slot DESC, id DESC`,
+		poolID, slot,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get pool retirements before slot: %w", err)
+	}
+	defer rows.Close()
+	ret := []models.PoolRetirement{}
+	for rows.Next() {
+		var retirement models.PoolRetirement
+		var certificateID, epoch, addedSlot sql.NullInt64
+		if err := rows.Scan(
+			&retirement.PoolKeyHash,
+			&certificateID,
+			&retirement.ID,
+			&retirement.PoolID,
+			&epoch,
+			&addedSlot,
+		); err != nil {
+			return nil, fmt.Errorf("scan pool retirement: %w", err)
+		}
+		retirement.CertificateID = uint(certificateID.Int64)
+		retirement.Epoch = uint64(epoch.Int64)
+		retirement.AddedSlot = uint64(addedSlot.Int64)
+		ret = append(ret, retirement)
+	}
+	return ret, rows.Err()
+}
+
+// GetTransactionLedgerContextSlot returns the ledger context slot recorded for
+// the transaction with row ID txID, and false when it has none.
+func (s *Store) GetTransactionLedgerContextSlot(
+	txID uint,
+	txn types.Txn,
+) (uint64, bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, false, err
+	}
+	var slot int64
+	err = db.QueryRowContext(ctx, `-- name: GetTransactionLedgerContextSlot :one
+SELECT slot FROM leios_transaction_context WHERE transaction_id = ?`,
+		txID,
+	).Scan(&slot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf(
+			"get transaction ledger context slot: %w", err,
+		)
+	}
+	ret, err := checkedUint64(slot)
+	if err != nil {
+		return 0, false, err
+	}
+	return ret, true, nil
+}

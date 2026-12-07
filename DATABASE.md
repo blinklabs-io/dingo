@@ -11388,6 +11388,19 @@ FROM ranked
 WHERE rn = 1;
 ```
 
+`GetPoolRetirementsBeforeSlot` returns a pool's `pool_retirement` rows taking
+effect before a slot, newest first, by pool row id, ranking a certified
+closure's retirement at its `leios_transaction_context` slot as the
+registration reads do. The Blockfrost transaction pool
+update listing pairs it with `GetPoolRegistrationsAtSlot` to decide whether a
+registration certificate updated a registered pool or registered a retired
+one: `GetPool` carries only the latest retirement, which may postdate the
+certificate and hide an earlier one that took effect before it.
+`GetTransactionLedgerContextSlot` reads a transaction's
+`leios_transaction_context` slot; the same listing ranks a certified closure's
+certificate at that slot, which its stored registration carries, rather than
+at the later slot the closure was applied at.
+
 Current pool state with latest registration and retirement:
 
 ```sql
