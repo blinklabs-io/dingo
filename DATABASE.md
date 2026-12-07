@@ -3935,8 +3935,10 @@ Each Conway-or-later epoch boundary keeps one `#` row, keyed by the epoch it
 opens, holding what Conway's `DRepPulser.hs` freezes there and what RATIFY
 decides from it: the complete DRep stake distribution (reward balances, live
 UTxO stake and active proposal deposits, grouped by delegated DRep, with
-AlwaysAbstain and AlwaysNoConfidence; delegator inactivity removes no
-registered DRep from it), the post-ENACT committee, quorum, constitution,
+AlwaysAbstain and AlwaysNoConfidence; every registered DRep or predefined
+option some account delegates to is listed, at 0 when its delegators hold
+nothing, and one nobody delegates to is absent; delegator inactivity removes
+no registered DRep from it), the post-ENACT committee, quorum, constitution,
 purpose roots and encoded protocol parameters, then the ordered ratified and
 expired action references, the remaining treasury and the delayed flag, and,
 when a proposal is pending, the pulser's pool distribution: each pool's `mark`
@@ -10995,6 +10997,11 @@ incomplete and takes the UTxO-scanning fallback below. The reads name
 unfolded credits (see "Credited reward rounds") by the credited account's DRep
 delegation from `drep_pending_credit`, less the
 `drep_expiring_pending_credit` rows expired at a nonzero `expiryEpoch`.
+A DRep or predefined type is in the batch and by-type results exactly when an
+active account counted under `expiryEpoch` delegates to it, read with one
+`SELECT DISTINCT drep_type, drep FROM account` per parameter chunk: at 0 when
+those delegators hold nothing, and absent when nobody delegates to it, though
+`drep_voting_power` keeps a row at 0 after the last delegator leaves.
 
 All three DRep voting-power queries take an `expiryEpoch uint64` argument that
 drives the same CIP-0163 reward-account inactivity exclusion as

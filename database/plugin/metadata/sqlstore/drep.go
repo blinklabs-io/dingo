@@ -862,6 +862,15 @@ func (s *Store) GetDRepVotingPowerBatch(
 			ret[key] += amount
 		}
 	}
+	delegated, err := delegatedDReps[string](
+		s, ctx, db, "drep", values, expiryEpoch,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for key := range requested {
+		markDelegated(ret, key, delegated)
+	}
 	return ret, nil
 }
 
@@ -956,6 +965,107 @@ func (s *Store) addPendingDRepTypeCredits(
 	for _, drepType := range drepTypes {
 		if amount := byType[drepType]; amount > 0 {
 			ret[drepType] += amount
+		}
+	}
+	delegated, err := delegatedDReps[uint64](
+		s, ctx, db, "drep_type", values, expiryEpoch,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, drepType := range drepTypes {
+		markDelegated(ret, drepType, delegated)
+	}
+	return ret, nil
+}
+
+// markDelegated makes key present in ret exactly when a counted account
+// delegates to it. drep_voting_power keeps a row at zero after its last
+// delegator leaves, and a delegator holding no stake adds nothing to it, so
+// neither the row nor its power tells a DRep with zero-stake delegators from
+// one with none; the ledger's DRep distribution lists the first at 0 and
+// omits the second.
+func markDelegated[K comparable](
+	ret map[K]uint64,
+	key K,
+	delegated map[K]struct{},
+) {
+	if _, ok := delegated[key]; ok {
+		ret[key] += 0
+		return
+	}
+	if ret[key] == 0 {
+		delete(ret, key)
+	}
+}
+
+// delegatedDReps returns the DReps among values, matched on filterCol, that
+// at least one active account counted under the CIP-0163 gate expiryEpoch
+// (zero for off) delegates to. A credential DRep is keyed by its
+// StakeCredentialRef.MapKey(), a predefined one by its type.
+func delegatedDReps[K string | uint64](
+	s *Store,
+	ctx context.Context,
+	db queryer,
+	filterCol string,
+	values []any,
+	expiryEpoch uint64,
+) (map[K]struct{}, error) {
+	ret := make(map[K]struct{})
+	var extra []any
+	gate := ""
+	if expiryEpoch > 0 {
+		expiry, err := checkedInt64(expiryEpoch)
+		if err != nil {
+			return nil, err
+		}
+		gate = " AND (COALESCE(expiration_epoch, 0) = 0" +
+			" OR expiration_epoch >= ?)"
+		extra = []any{expiry}
+	}
+	chunkSize := max(1, s.dialect.ParameterLimit()-len(extra))
+	for start := 0; start < len(values); start += chunkSize {
+		end := min(start+chunkSize, len(values))
+		where := "drep_type IN (" + bindPlaceholders(end-start) + ")"
+		if filterCol == "drep" {
+			where = "drep_type IN (0, 1) AND drep IN (" +
+				bindPlaceholders(end-start) + ")"
+		}
+		args := append(append([]any{}, values[start:end]...), extra...)
+		rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+			"SELECT DISTINCT drep_type, drep FROM account"+
+				" WHERE active = TRUE AND "+where+gate,
+		), args...)
+		if err != nil {
+			return nil, fmt.Errorf("get delegated dreps: %w", err)
+		}
+		for rows.Next() {
+			var drepType int64
+			var drep []byte
+			if err := rows.Scan(&drepType, &drep); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var key any
+			if filterCol == "drep" {
+				key = models.NewStakeCredentialRef(
+					uint8(drepType), drep, //nolint:gosec // filtered to 0 or 1
+				).MapKey()
+			} else {
+				key = uint64(drepType) //nolint:gosec // a predefined DRep type
+			}
+			k, ok := key.(K)
+			if !ok {
+				rows.Close()
+				return nil, fmt.Errorf("delegated drep key %T", key)
+			}
+			ret[k] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	return ret, nil
