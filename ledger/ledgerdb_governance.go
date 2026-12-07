@@ -206,6 +206,12 @@ func (s stagingLedgerDB) stageVote(
 	if vote.VoteUpdatedSlot != nil {
 		slot = *vote.VoteUpdatedSlot
 	}
+	// A deletion is the row's latest transition. Journaled at its value's
+	// last change instead, a read or rollback between the two would lose a
+	// vote still in effect there.
+	if vote.DeletedSlot != nil {
+		slot = *vote.DeletedSlot
+	}
 	s.ls.stageGovernance(txn, LedgerChanges{Votes: []VoteChange{{
 		Slot: slot, TxHash: bytes.Clone(txHash), ActionIndex: idx, Vote: next,
 	}}})

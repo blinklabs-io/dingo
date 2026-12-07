@@ -4053,6 +4053,10 @@ func importGovState(
 			)
 		}
 		boundaryVotes := boundaryVoteValues(govState.BoundaryProposals)
+		tipSlot := currentEpochSlot
+		if cfg.State.Tip != nil {
+			tipSlot = max(tipSlot, cfg.State.Tip.Slot)
+		}
 		ratifiedCommitteeActions := 0
 		if err := func() error {
 			txn := cfg.LedgerDB.Begin(ctx, true)
@@ -4152,6 +4156,7 @@ func importGovState(
 					prop.Votes,
 					boundaryVotes[propKey],
 					currentEpochSlot,
+					tipSlot,
 				); err != nil {
 					return err
 				}
@@ -4624,6 +4629,13 @@ func govVoterKey(vote ParsedGovVote) string {
 // vote the epoch-start snapshot holds that the proposal no longer does was
 // removed within the epoch, by its DRep's deregistration, and is written as
 // deleted at the epoch's start.
+//
+// A catch-up import finds the votes an earlier import or sync stored. One
+// that neither the proposal nor the epoch-start snapshot holds was removed
+// before the snapshot's tip. Dated before the epoch began, it was already
+// gone from the epoch-start snapshot, so it is deleted at the last slot
+// before the epoch: a vote deleted at the epoch's first slot was still held
+// at its start. Dated within the epoch, it is deleted at the tip.
 func importGovernanceVotes(
 	ctx context.Context,
 	store ImportLedgerDB,
@@ -4632,7 +4644,12 @@ func importGovernanceVotes(
 	votes []ParsedGovVote,
 	atBoundary map[string]ParsedGovVote,
 	epochStartSlot uint64,
+	tipSlot uint64,
 ) error {
+	stored, err := store.GetGovernanceVotes(ctx, proposal.ID, txn)
+	if err != nil {
+		return fmt.Errorf("reading stored governance votes: %w", err)
+	}
 	write := func(vote ParsedGovVote, added, updated uint64, deleted *uint64) error {
 		if err := store.SetGovernanceVote(ctx, &models.GovernanceVote{
 			ProposalID:         proposal.ID,
@@ -4672,6 +4689,32 @@ func importGovernanceVotes(
 		err := write(vote, proposal.AddedSlot, proposal.AddedSlot, &deleted)
 		if err != nil {
 			return err
+		}
+	}
+	for _, prev := range stored {
+		key := govVoterKey(ParsedGovVote{
+			VoterType:     prev.VoterType,
+			CredentialTag: prev.VoterCredentialTag,
+			Credential:    prev.VoterCredential,
+		})
+		if _, ok := current[key]; ok {
+			continue
+		}
+		if _, ok := atBoundary[key]; ok {
+			continue
+		}
+		last := prev.AddedSlot
+		if prev.VoteUpdatedSlot != nil {
+			last = max(last, *prev.VoteUpdatedSlot)
+		}
+		deleted := max(tipSlot, last)
+		if last < epochStartSlot {
+			deleted = epochStartSlot - 1
+		}
+		removed := *prev
+		removed.DeletedSlot = &deleted
+		if err := store.SetGovernanceVote(ctx, &removed, txn); err != nil {
+			return fmt.Errorf("removing governance vote: %w", err)
 		}
 	}
 	return nil

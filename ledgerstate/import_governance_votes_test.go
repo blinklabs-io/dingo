@@ -53,6 +53,28 @@ func votedGovActionStateForTest(
 	}
 }
 
+func voterCredForTest(t *testing.T, tag uint64, hash []byte) cbor.RawMessage {
+	t.Helper()
+	enc, err := cbor.Encode([]any{tag, hash})
+	require.NoError(t, err)
+	return enc
+}
+
+// voteMapForTest writes a vote map through raw entries, since its keys are
+// arrays.
+func voteMapForTest(t *testing.T, entries ...[2]any) cbor.RawMessage {
+	t.Helper()
+	buf := []byte{byte(0xa0 + len(entries))}
+	for _, entry := range entries {
+		for _, item := range entry {
+			enc, err := cbor.Encode(item)
+			require.NoError(t, err)
+			buf = append(buf, enc...)
+		}
+	}
+	return buf
+}
+
 // TestImportGovStateImportsProposalVotes imports a proposal whose
 // GovActionState carries a vote of each voter kind. The votes are part of the
 // imported governance state: a vote the epoch-start snapshot of the DRep
@@ -76,21 +98,10 @@ func TestImportGovStateImportsProposalVotes(t *testing.T) {
 	drepRemoved := bytes.Repeat([]byte{0xd4}, 28)
 	pool := bytes.Repeat([]byte{0xe1}, 28)
 	cred := func(tag uint64, hash []byte) cbor.RawMessage {
-		enc, err := cbor.Encode([]any{tag, hash})
-		require.NoError(t, err)
-		return enc
+		return voterCredForTest(t, tag, hash)
 	}
-	// Map keys that are arrays are written through raw map entries.
 	rawMap := func(entries ...[2]any) cbor.RawMessage {
-		buf := []byte{byte(0xa0 + len(entries))}
-		for _, entry := range entries {
-			for _, item := range entry {
-				enc, err := cbor.Encode(item)
-				require.NoError(t, err)
-				buf = append(buf, enc...)
-			}
-		}
-		return buf
+		return voteMapForTest(t, entries...)
 	}
 	current := votedGovActionStateForTest(
 		txHash,
@@ -205,6 +216,121 @@ func TestImportGovStateImportsProposalVotes(t *testing.T) {
 	require.Equal(t, drepRemoved, removed[0].VoterCredential)
 	require.Equal(t, uint64(proposedSlot), removed[0].AddedSlot)
 	require.Equal(t, uint64(epochStart), *removed[0].DeletedSlot)
+}
+
+// TestImportGovStateCatchUpRemovesVotesTheSnapshotNoLongerHolds imports a
+// proposal and its DRep votes, then catches up to newer snapshots in which
+// neither the proposal nor the epoch-start snapshot of the DRep pulser holds
+// one of them, as a DRep's deregistration leaves its votes. A removed vote
+// the stored state dates before the epoch began was gone by the epoch-start
+// snapshot, so it is removed in the slot before the epoch's first; one
+// dated within the epoch was removed by the snapshot's tip.
+func TestImportGovStateCatchUpRemovesVotesTheSnapshotNoLongerHolds(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, dbtest.CloseDatabase(db))
+	})
+
+	txHash := bytes.Repeat([]byte{0x94}, 32)
+	drepKept := bytes.Repeat([]byte{0xd1}, 28)
+	drepWithinEpoch := bytes.Repeat([]byte{0xd2}, 28)
+	drepBeforeEpoch := bytes.Repeat([]byte{0xd3}, 28)
+	vote := func(hash []byte) [2]any {
+		return [2]any{voterCredForTest(t, 0, hash), uint8(1)}
+	}
+	importAt := func(
+		cfg ImportConfig, epoch, tip uint64, drepVotes ...[2]any,
+	) ImportConfig {
+		t.Helper()
+		current := votedGovActionStateForTest(
+			txHash, voteMapForTest(t), voteMapForTest(t, drepVotes...),
+			voteMapForTest(t),
+		)
+		boundary := votedGovActionStateForTest(
+			txHash, voteMapForTest(t), voteMapForTest(t), voteMapForTest(t),
+		)
+		pulsing := drepPulsingStateWithEnactCommittee(t, []any{})
+		pulsing.([]any)[0].([]any)[0] = []any{boundary}
+		govStateData, err := cbor.Encode([]any{
+			[]any{[]any{}, []any{current}},
+			[]any{},
+			constitutionForTest(),
+			map[uint64]uint64{},
+			map[uint64]uint64{},
+			map[uint64]uint64{},
+			pulsing,
+		})
+		require.NoError(t, err)
+		cfg.State = &RawLedgerState{
+			GovStateData:  govStateData,
+			Epoch:         epoch,
+			EraIndex:      EraConway,
+			EraBoundEpoch: 1200,
+			EraBoundSlot:  10_000,
+			Tip:           &SnapshotTip{Slot: tip},
+		}
+		cfg = importTargetForTest(t, cfg)
+		require.NoError(t, importGovState(
+			context.Background(), cfg, func(ImportProgress) {},
+		))
+		return cfg
+	}
+	cfg := ImportConfig{
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		EpochLength: func(uint) (uint, uint, error) {
+			return 1, 100, nil
+		},
+	}
+	// Epoch 1277 begins at slot 17,700 and epoch 1279 at slot 17,900.
+	cfg = importAt(cfg, 1277, 17_720,
+		vote(drepKept), vote(drepWithinEpoch), vote(drepBeforeEpoch))
+	cfg = importAt(cfg, 1277, 17_760, vote(drepKept), vote(drepBeforeEpoch))
+	importAt(cfg, 1279, 17_950, vote(drepKept))
+
+	ldb := cfg.LedgerDB
+	proposal, err := ldb.GetGovernanceProposal(t.Context(), txHash, 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proposal)
+	live, err := ldb.GetGovernanceVotes(t.Context(), proposal.ID, nil)
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	require.Equal(t, drepKept, live[0].VoterCredential)
+
+	all, err := ldb.GetAllGovernanceVotes(t.Context(), nil)
+	require.NoError(t, err)
+	deleted := make(map[string]uint64)
+	for _, ref := range all {
+		if ref.Vote.DeletedSlot != nil {
+			deleted[string(ref.Vote.VoterCredential)] = *ref.Vote.DeletedSlot
+		}
+	}
+	require.Equal(t, map[string]uint64{
+		string(drepWithinEpoch): 17_760,
+		string(drepBeforeEpoch): 17_899,
+	}, deleted)
+
+	// Each removal is journaled at its own slot, so the vote stays in
+	// effect at the slots before it.
+	at := func(slot uint64) []string {
+		votes, err := ldb.GetGovernanceVotesAtSlot(
+			t.Context(), proposal.ID, slot, nil,
+		)
+		require.NoError(t, err)
+		out := make([]string, 0, len(votes))
+		for _, v := range votes {
+			out = append(out, string(v.VoterCredential))
+		}
+		return out
+	}
+	require.ElementsMatch(t,
+		[]string{string(drepKept), string(drepBeforeEpoch)}, at(17_800))
+	require.ElementsMatch(t, []string{string(drepKept)}, at(17_899))
 }
 
 // TestImportGovStateRecordsThePulserSPODistribution records the imported
