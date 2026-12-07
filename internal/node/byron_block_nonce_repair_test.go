@@ -210,3 +210,30 @@ func TestRepairByronBlockNoncesStopsAtTipHash(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, stored[0].Hash, rows[0].Hash)
 }
+
+// Blocks the repair cannot place in an epoch leave it unrecorded, so the next
+// start tries again instead of treating the scan as complete.
+func TestRepairByronBlockNoncesRetriesWithoutEpochs(t *testing.T) {
+	t.Parallel()
+	db := newIndexerTestDB(t)
+	ebb, err := mockfixtures.NewBlockBuilder(byron.EraByron).
+		WithSlot(0).
+		Build()
+	require.NoError(t, err)
+	blk := models.Block{
+		Slot:     ebb.SlotNumber(),
+		Number:   ebb.BlockNumber(),
+		Hash:     ebb.Hash().Bytes(),
+		PrevHash: ebb.PrevHash().Bytes(),
+		Cbor:     ebb.Cbor(),
+		Type:     uint(ebb.Type()),
+	}
+	require.NoError(t, consensusOf(t, db).BlockCreate(blk, nil))
+
+	require.Error(t, repairByronBlockNonces(
+		t.Context(), consensusOf(t, db), db, repairTip(blk), nil,
+	))
+	done, err := db.GetSyncState(byronBlockNonceRepairSyncKey, nil)
+	require.NoError(t, err)
+	require.Empty(t, done)
+}

@@ -17,6 +17,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -97,8 +98,11 @@ func addMissingByronBlockNonces(
 	if err != nil {
 		return 0, fmt.Errorf("load epochs: %w", err)
 	}
+	// A scan that cannot place a block in a known epoch must fail rather
+	// than end early: the marker would otherwise record a repair that never
+	// reached the blocks after it.
 	if len(epochs) == 0 {
-		return 0, nil
+		return 0, errors.New("no epochs to place Byron blocks in")
 	}
 	it, err := consensus.CanonicalBlocksFromIndex(
 		ctx, database.BlockInitialIndex, nil, nil,
@@ -132,10 +136,17 @@ func addMissingByronBlockNonces(
 		}
 		epoch := epochs[epochIdx]
 		if res.Slot < epoch.StartSlot {
-			break
+			return added, fmt.Errorf(
+				"block at slot %d precedes the first known epoch", res.Slot,
+			)
 		}
 		era := eras.GetEraById(epoch.EraId)
-		if era == nil || era.CalculateEtaVFunc != nil {
+		if era == nil {
+			return added, fmt.Errorf(
+				"unknown era %d for epoch %d", epoch.EraId, epoch.EpochId,
+			)
+		}
+		if era.CalculateEtaVFunc != nil {
 			break
 		}
 		pending = append(pending, byronBlockNonceRow{
