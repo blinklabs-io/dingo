@@ -982,16 +982,136 @@ func (lv *LedgerView) PoolCurrentState(
 				"decode stored pool registration: %w", err,
 			)
 		}
+		if err := lv.restoreRegistrationFields(currentReg, &regs[0]); err != nil {
+			return nil, nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
 	}
 	return currentReg, status.RetirementEpoch, nil
 }
 
+// PoolPendingParameters returns the parameters a pool registered in the
+// view's current epoch that replace the epoch-effective ones at the next
+// boundary, or nil when the pool has none. It is the node's view of the
+// reference's future stake pool parameters: a pool first registered in this
+// epoch is already in force and has nothing pending, and a registration added
+// after the epoch-effective one is pending. Registrations are told apart by
+// their added slot because the in-memory pool set carries no row identity.
+func (lv *LedgerView) PoolPendingParameters(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	pool, err := lv.ledgerDB().GetPool(
+		lv.EvaluationContext(), pkh, false, lv.txn,
+	)
+	if err != nil {
+		if errors.Is(err, models.ErrPoolNotFound) {
+			return nil, nil
+		}
+		return nil, lv.storageFault("get pool: %w", err)
+	}
+	if pool == nil {
+		return nil, nil
+	}
+	latest, _, _, ok := latestPoolRegistration(pool)
+	if !ok || latest.AddedSlot < lv.epochStartSlot {
+		return nil, nil
+	}
+	effective, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash{pkh},
+		lv.epochStartSlot,
+		lv.committeeEpoch,
+		math.MaxInt64,
+		lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"get epoch-effective pool registration: %w", err,
+		)
+	}
+	if len(effective) == 0 || latest.AddedSlot < effective[0].AddedSlot {
+		return nil, nil
+	}
+	cert, err := poolRegistrationCertificate(
+		&models.Pool{PoolKeyHash: pkh.Bytes()}, latest,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"decode stored pending pool registration: %w", err,
+		)
+	}
+	if err := lv.restoreRegistrationFields(cert, latest); err != nil {
+		return nil, lv.storageFault(
+			"restore stored pending pool registration: %w", err,
+		)
+	}
+	if latest.AddedSlot == effective[0].AddedSlot {
+		// Registrations in one slot cannot be ordered by slot, and the epoch
+		// query's row carries no certificate order. The latest row is pending
+		// only when it is not the row in force.
+		inForce, err := poolRegistrationCertificate(
+			&models.Pool{PoolKeyHash: pkh.Bytes()}, &effective[0],
+		)
+		if err != nil {
+			return nil, lv.storageFault(
+				"decode stored pool registration: %w", err,
+			)
+		}
+		if err := lv.restoreRegistrationFields(inForce, &effective[0]); err != nil {
+			return nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
+		pendingCbor, pendingErr := cbor.Encode(cert)
+		inForceCbor, inForceErr := cbor.Encode(inForce)
+		if pendingErr != nil || inForceErr != nil {
+			return nil, lv.storageFault(
+				"encode pool registration: %w",
+				errors.Join(pendingErr, inForceErr),
+			)
+		}
+		if bytes.Equal(pendingCbor, inForceCbor) {
+			return nil, nil
+		}
+	}
+	return cert, nil
+}
+
+// restoreRegistrationFields sets what poolRegistrationCertificate leaves out
+// of a stored registration: the reward account's credential type, with this
+// network's id because the row keeps none, and the Leios key.
+func (lv *LedgerView) restoreRegistrationFields(
+	cert *lcommon.PoolRegistrationCertificate,
+	reg *models.PoolRegistration,
+) error {
+	var networkID uint
+	if lv.ls.config.CardanoNodeConfig != nil {
+		networkID = lv.NetworkId()
+	}
+	if err := cert.SetRewardAccountCredential(
+		lcommon.Credential{
+			CredType:   uint(reg.RewardAccountCredentialTag),
+			Credential: lcommon.CredentialHash(cert.RewardAccount),
+		},
+		networkID,
+	); err != nil {
+		return err
+	}
+	if len(reg.LeiosKeyPublic) > 0 {
+		cert.LeiosKey = &lcommon.LeiosKey{
+			PublicKey:       slices.Clone(reg.LeiosKeyPublic),
+			PossessionProof: slices.Clone(reg.LeiosKeyPossessionProof),
+		}
+	}
+	return nil
+}
+
 // latestPoolRegistration selects the pool's most recent registration row,
-// returning its slot, certificate ID, and stable registration index alongside
-// it.
+// returning its slot and certificate ID alongside it.
 func latestPoolRegistration(
 	pool *models.Pool,
-) (reg *models.PoolRegistration, slot uint64, certID uint, registrationIndex uint, ok bool) {
+) (reg *models.PoolRegistration, slot uint64, certID uint, ok bool) {
+	var registrationIndex uint
 	var latestIdx int
 	for i, candidate := range pool.Registration {
 		// Use CertificateID for deterministic disambiguation when slots are equal
@@ -1006,9 +1126,9 @@ func latestPoolRegistration(
 		}
 	}
 	if len(pool.Registration) == 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, false
 	}
-	return &pool.Registration[latestIdx], slot, certID, registrationIndex, true
+	return &pool.Registration[latestIdx], slot, certID, true
 }
 
 // PoolLatestEvents returns a pool's latest registration and the target epoch
@@ -1017,7 +1137,7 @@ func latestPoolRegistration(
 // CertificateID), not the largest epoch: a later retirement replaces the
 // prior schedule even when it moves the target earlier.
 func PoolLatestEvents(pool *models.Pool) (*models.PoolRegistration, *uint64) {
-	latest, regSlot, regCertID, _, hasReg := latestPoolRegistration(pool)
+	latest, regSlot, regCertID, hasReg := latestPoolRegistration(pool)
 	var pending *uint64
 	var retIdx int
 	var retSlot uint64
