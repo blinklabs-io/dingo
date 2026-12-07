@@ -225,36 +225,41 @@ func ValidateTxConway(
 	// Validate TX through ledger validation rules (Phase-1).
 	// These must run even for isValid=false transactions, which still
 	// require valid structure, fees, and UTxO references for collateral.
-	errs := []error{}
+	var failures []rankedRuleFailure
 	for _, validationRule := range conwayValidationRules(ls) {
 		err = validationRule.validationFunc(tx, slot, ls, pp)
 		if err != nil {
-			errs = append(
-				errs,
-				semanticRuleValidationErrorFor(fmt.Errorf(
+			failures = append(failures, rankedRuleFailure{
+				rank: conwayRuleRank(validationRule.index),
+				err: fmt.Errorf(
 					"conway utxo validation rule %d: %w",
 					validationRule.index,
 					conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
-				)),
-			)
+				),
+			})
 		}
 	}
 	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"conway parameter-change validation: %w", err,
-			)),
-		)
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(
+				lcommon.UtxoValidationRuleProposalProcedures,
+			),
+			err: fmt.Errorf("conway parameter-change validation: %w", err),
+		})
 	}
 	if err := ValidateTxFeeConway(tx, ls, tmpPparams); err != nil &&
-		(!isInputResolutionError(err) || len(errs) == 0) {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"conway fee validation: %w", err,
-			)),
-		)
+		(!isInputResolutionError(err) || len(failures) == 0) {
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(lcommon.UtxoValidationRuleFeeTooSmall),
+			err:  fmt.Errorf("conway fee validation: %w", err),
+		})
+	}
+	badInputs := badInputKeys(failures)
+	errs := make([]error, 0, len(failures))
+	for _, err := range sortRuleFailures(failures) {
+		if err = withoutReportedBadInputs(err, badInputs); err != nil {
+			errs = append(errs, semanticRuleValidationErrorFor(err))
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

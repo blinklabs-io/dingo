@@ -3217,9 +3217,11 @@ func TestValidateTxConwayGenuinelyMissingReferenceInputStillRejected(
 		}(),
 	)
 	require.Error(t, err)
-	var referenceInput lcommon.ReferenceInputResolutionError
-	require.ErrorAs(t, err, &referenceInput)
-	assert.Contains(t, err.Error(), referenceID.String())
+	var badInputs shelley.BadInputsUtxoError
+	require.ErrorAs(t, err, &badInputs)
+	require.Len(t, badInputs.Inputs, 1)
+	assert.Equal(t, referenceID, badInputs.Inputs[0].Id())
+	assert.NotErrorIs(t, err, lcommon.ErrReferenceInputResolution)
 }
 
 // TestValidateTxConwayGenuinelyUnbalancedStillRejected is the negative case for
