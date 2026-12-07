@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net"
 	"os"
@@ -247,6 +248,21 @@ type ParsedCertState struct {
 	DormantEpochs          uint64
 	CommitteeHotKeys       []ParsedCommitteeHotKey
 	CommitteeResignations  []Credential
+	// CommitteeResignationAnchors holds the anchor each resignation that
+	// carries one names, keyed by committeeCredentialKey.
+	CommitteeResignationAnchors map[string]ParsedAnchor
+}
+
+// ParsedAnchor is a governance anchor: a URL and its 32-byte data hash.
+type ParsedAnchor struct {
+	URL  string
+	Hash []byte
+}
+
+// committeeCredentialKey identifies a committee credential by its type and
+// hash.
+func committeeCredentialKey(cred Credential) string {
+	return string(append([]byte{byte(cred.Type & 1)}, cred.Hash...))
 }
 
 type ParsedCommitteeHotKey struct {
@@ -4038,6 +4054,11 @@ func importGovState(
 				cfg.State.Epoch,
 			)
 		}
+		boundaryVotes := boundaryVoteValues(govState.BoundaryProposals)
+		tipSlot := currentEpochSlot
+		if cfg.State.Tip != nil {
+			tipSlot = max(tipSlot, cfg.State.Tip.Slot)
+		}
 		ratifiedCommitteeActions := 0
 		if err := func() error {
 			txn := cfg.LedgerDB.Begin(ctx, true)
@@ -4095,7 +4116,7 @@ func importGovState(
 					enactedEpoch = &ee
 					enactedSlot = &es
 				}
-				if err := store.SetGovernanceProposal(ctx, &models.GovernanceProposal{
+				row := &models.GovernanceProposal{
 					TxHash:          prop.TxHash,
 					ActionIndex:     prop.ActionIndex,
 					ActionType:      prop.ActionType,
@@ -4120,13 +4141,26 @@ func importGovState(
 					// order RATIFY needs.
 					TxIndex:   &orderIndex,
 					AddedSlot: proposedSlot,
-				},
-					metaTxn,
+				}
+				if err := store.SetGovernanceProposal(
+					ctx, row, metaTxn,
 				); err != nil {
 					return fmt.Errorf(
 						"importing governance proposal: %w",
 						err,
 					)
+				}
+				if err := importGovernanceVotes(
+					ctx,
+					store,
+					metaTxn,
+					row,
+					prop.Votes,
+					boundaryVotes[propKey],
+					currentEpochSlot,
+					tipSlot,
+				); err != nil {
+					return err
 				}
 			}
 			if err := txn.Commit(); err != nil {
@@ -4301,6 +4335,11 @@ func importGovernanceBoundarySnapshot(
 		RatificationTreasury: treasury,
 		Delayed:              delayed,
 		ImportedRatifyState:  append([]byte(nil), pulsingFields[1]...),
+		// DormantDRepEpochs stays nil: the snapshot's dormancy counter is
+		// the streak at its tip, which a proposal submitted after the
+		// boundary resets, so it cannot name the boundary's streak. The
+		// pulser's own DRep registrations stand in for it.
+		ImportedDRepState: append([]byte(nil), snapshotFields[2]...),
 		DRepDistribution: make(
 			[]models.DRepStakeDistributionEntry,
 			0,
@@ -4332,6 +4371,22 @@ func importGovernanceBoundarySnapshot(
 			},
 		)
 	}
+	pools, err := decodeMapEntries(snapshotFields[3])
+	if err != nil {
+		return fmt.Errorf("decode imported pulser pool distribution: %w", err)
+	}
+	spoDistribution := make([]models.PoolStakeEntry, 0, len(pools))
+	for _, pool := range pools {
+		var entry models.PoolStakeEntry
+		if _, err := cbor.DecodeExact(pool.KeyRaw, &entry.PoolKeyHash); err != nil {
+			return fmt.Errorf("decode imported pulser pool: %w", err)
+		}
+		if _, err := cbor.DecodeExact(pool.ValueRaw, &entry.Stake); err != nil {
+			return fmt.Errorf("decode imported pulser pool stake: %w", err)
+		}
+		spoDistribution = append(spoDistribution, entry)
+	}
+	snapshot.SPODistribution = &spoDistribution
 	for _, action := range parsed.RatifiedGovActionIds {
 		snapshot.Ratified = append(snapshot.Ratified, models.GovernanceActionRef{
 			TxHash:      append([]byte(nil), action.TxHash...),
@@ -4447,12 +4502,17 @@ func persistImportedCommitteeCertificates(
 		}
 		var coldHash lcommon.Blake2b224
 		copy(coldHash[:], cold.Hash)
-		certs = append(certs, &lcommon.ResignCommitteeColdCertificate{
+		cert := &lcommon.ResignCommitteeColdCertificate{
 			CertType: uint(lcommon.CertificateTypeResignCommitteeCold),
 			ColdCredential: lcommon.Credential{
 				CredType: uint(cold.Type), Credential: coldHash,
 			},
-		})
+		}
+		if anchor, ok := certState.CommitteeResignationAnchors[committeeCredentialKey(cold)]; ok {
+			cert.Anchor = &lcommon.GovAnchor{Url: anchor.URL}
+			copy(cert.Anchor.DataHash[:], anchor.Hash)
+		}
+		certs = append(certs, cert)
 	}
 	slotBytes := make([]byte, 8)
 	binary.BigEndian.PutUint64(slotBytes, slot)
@@ -4542,6 +4602,128 @@ func importedEnactedUpdateCommitteeIds(
 
 func govActionIdKey(txHash []byte, actionIdx uint32) string {
 	return fmt.Sprintf("%s#%d", hex.EncodeToString(txHash), actionIdx)
+}
+
+// boundaryVoteValues indexes the votes of the DRep pulser's epoch-start
+// snapshot by proposal and voter.
+func boundaryVoteValues(
+	proposals []ParsedGovProposal,
+) map[string]map[string]ParsedGovVote {
+	out := make(map[string]map[string]ParsedGovVote, len(proposals))
+	for _, prop := range proposals {
+		votes := make(map[string]ParsedGovVote, len(prop.Votes))
+		for _, vote := range prop.Votes {
+			votes[govVoterKey(vote)] = vote
+		}
+		out[govActionIdKey(prop.TxHash, prop.ActionIndex)] = votes
+	}
+	return out
+}
+
+func govVoterKey(vote ParsedGovVote) string {
+	return string(
+		append([]byte{vote.VoterType, vote.CredentialTag}, vote.Credential...),
+	)
+}
+
+// importGovernanceVotes writes a proposal's votes. The snapshot does not say
+// when a vote was cast, only whether the epoch-start snapshot of the DRep
+// pulser already held it. A vote held there with the same value took effect
+// before the epoch began and is dated with the proposal; any other was cast
+// or changed within the epoch and is dated at the epoch's start, so a read of
+// the votes as the epoch began does not take its value for the boundary's. A
+// vote the epoch-start snapshot holds that the proposal no longer does was
+// removed within the epoch, by its DRep's deregistration, and is written as
+// deleted at the epoch's start.
+//
+// A catch-up import finds the votes an earlier import or sync stored. One
+// that neither the proposal nor the epoch-start snapshot holds was removed
+// before the snapshot's tip. Dated before the epoch began, it was already
+// gone from the epoch-start snapshot, so it is deleted at the last slot
+// before the epoch: a vote deleted at the epoch's first slot was still held
+// at its start. Dated within the epoch, it is deleted at the tip.
+func importGovernanceVotes(
+	ctx context.Context,
+	store ImportLedgerDB,
+	txn ledgerdb.Txn,
+	proposal *models.GovernanceProposal,
+	votes []ParsedGovVote,
+	atBoundary map[string]ParsedGovVote,
+	epochStartSlot uint64,
+	tipSlot uint64,
+) error {
+	stored, err := store.GetGovernanceVotes(ctx, proposal.ID, txn)
+	if err != nil {
+		return fmt.Errorf("reading stored governance votes: %w", err)
+	}
+	write := func(vote ParsedGovVote, added, updated uint64, deleted *uint64) error {
+		if err := store.SetGovernanceVote(ctx, &models.GovernanceVote{
+			ProposalID:         proposal.ID,
+			VoterType:          vote.VoterType,
+			VoterCredentialTag: vote.CredentialTag,
+			VoterCredential:    append([]byte(nil), vote.Credential...),
+			Vote:               vote.Vote,
+			AddedSlot:          added,
+			VoteUpdatedSlot:    &updated,
+			DeletedSlot:        deleted,
+		}, txn); err != nil {
+			return fmt.Errorf("importing governance vote: %w", err)
+		}
+		return nil
+	}
+	current := make(map[string]struct{}, len(votes))
+	for _, vote := range votes {
+		key := govVoterKey(vote)
+		current[key] = struct{}{}
+		added, updated := epochStartSlot, epochStartSlot
+		if prev, ok := atBoundary[key]; ok {
+			added = proposal.AddedSlot
+			if prev.Vote == vote.Vote {
+				updated = added
+			}
+		}
+		if err := write(vote, added, updated, nil); err != nil {
+			return err
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(atBoundary)) {
+		if _, ok := current[key]; ok {
+			continue
+		}
+		vote := atBoundary[key]
+		deleted := epochStartSlot
+		err := write(vote, proposal.AddedSlot, proposal.AddedSlot, &deleted)
+		if err != nil {
+			return err
+		}
+	}
+	for _, prev := range stored {
+		key := govVoterKey(ParsedGovVote{
+			VoterType:     prev.VoterType,
+			CredentialTag: prev.VoterCredentialTag,
+			Credential:    prev.VoterCredential,
+		})
+		if _, ok := current[key]; ok {
+			continue
+		}
+		if _, ok := atBoundary[key]; ok {
+			continue
+		}
+		last := prev.AddedSlot
+		if prev.VoteUpdatedSlot != nil {
+			last = max(last, *prev.VoteUpdatedSlot)
+		}
+		deleted := max(tipSlot, last)
+		if last < epochStartSlot {
+			deleted = epochStartSlot - 1
+		}
+		removed := *prev
+		removed.DeletedSlot = &deleted
+		if err := store.SetGovernanceVote(ctx, &removed, txn); err != nil {
+			return fmt.Errorf("removing governance vote: %w", err)
+		}
+	}
+	return nil
 }
 
 // seedPrevGovActionIds writes synthetic enacted GovernanceProposal

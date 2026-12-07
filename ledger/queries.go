@@ -1479,8 +1479,13 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // (queryShelleyDRepStateAt: the DReps registered at at.Slot with the anchor,
 // expiry and deposit they had, from certificates and drep_expiry_history, and
 // their delegators as GetAccountsByCredentialAtSlot reads accounts), and
-// ShelleyGetProposalsQuery (the proposals set at at.Slot from the lifecycle
-// slots, with votes from governance_vote_history), and
+// ShelleyGetProposalsQuery (the proposals and votes as at's epoch began, from
+// the lifecycle and vote slots, a vote changed since read through the state
+// journal), ShelleyDRepStakeDistrQuery and ShelleySPOStakeDistrQuery (read
+// from the governance boundary snapshot of at's epoch as the chain stood at
+// at.Slot), ShelleyStakePoolDefaultVoteQuery
+// (the pool registration effective at at and the reward account as
+// GetAccountsByCredentialAtSlot reads it), and
 // ShelleyLeiosCommitteeQuery (queryShelleyLeiosCommittee: the committees of
 // at's epoch and the next, each built from persisted per-epoch snapshots),
 // ShelleyDebugChainDepStateQuery (queryShelleyDebugChainDepState: the epoch
@@ -1518,7 +1523,10 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // state. They answer at the acquired point when that history is complete and
 // fail with ErrQueryNotAnswered when it is not.
 //
-// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState). A pinned
+// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
+// ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
+// ShelleyFuturePParamsQuery, ShelleyCommitteeMembersStateQuery and, when it
+// lists every registered account, ShelleyDRepDelegationsQuery. A pinned
 // point is answered when it is the current tip, which is what a reopened view
 // names while the chain has not advanced, and any other point is refused with
 // ErrHistoricalStateUnavailable: the committee, constitution and roots are read
@@ -1527,9 +1535,12 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
-// the whole epoch state in the ledger's encoding; and ShelleyGovStateQuery,
-// but only while a governance action exists, now or in the epoch-start
-// snapshot, because the reply does not encode the ratification outcome. Also
+// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery when
+// the DRep dormancy streak of its boundary is not known;
+// ShelleySPOStakeDistrQuery and ShelleyGovStateQuery when a
+// proposal was pending at a boundary that did not record the pool
+// distribution with its deposit; and the queries reading the
+// governance boundary snapshot when the live UTxO set does not hold it. Also
 // not answered, with an unsupported-query error: ShelleyStakePoolStateQuery on
 // every network but the Leios prototype's
 // (LedgerStateConfig.StakePoolStateQuery).
@@ -1568,7 +1579,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyStakePoolsQuery:
 		return ls.queryShelleyStakePools(ctx, at, txn)
 	case *olocalstatequery.ShelleyDRepStateQuery:
-		return ls.queryShelleyDRepState(ctx, q.Credentials.Items(), at, txn)
+		return ledgerDRepStateReply(
+			ls.queryShelleyDRepState(ctx, q.Credentials.Items(), at, txn),
+		)
 	case *olocalstatequery.ShelleyAccountStateQuery:
 		return ls.queryShelleyAccountState(ctx, at, txn)
 	case *olocalstatequery.ShelleyStakeSnapshotsQuery:
@@ -1629,6 +1642,24 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		return ls.queryShelleyNonMyopicMemberRewards(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
 		return ls.queryShelleyRewardInfoPools(ctx, at, txn)
+	case *olocalstatequery.ShelleyConstitutionQuery:
+		return ls.queryShelleyConstitution(ctx, at, txn)
+	case *olocalstatequery.ShelleyDRepStakeDistrQuery:
+		return ls.queryShelleyDRepStakeDistr(ctx, q.DReps.Items(), at, txn)
+	case *olocalstatequery.ShelleySPOStakeDistrQuery:
+		return ls.queryShelleySPOStakeDistr(ctx, q.PoolIds.Items(), at, txn)
+	case *olocalstatequery.ShelleyGetRatifyStateQuery:
+		return ls.queryShelleyRatifyState(ctx, at, txn)
+	case *olocalstatequery.ShelleyFuturePParamsQuery:
+		return ls.queryShelleyFuturePParams(ctx, at, txn)
+	case *olocalstatequery.ShelleyStakePoolDefaultVoteQuery:
+		return ls.queryShelleyStakePoolDefaultVote(ctx, q.PoolId, at, txn)
+	case *olocalstatequery.ShelleyMaxMajorProtocolVersionQuery:
+		return ls.queryShelleyMaxMajorProtocolVersion()
+	case *olocalstatequery.ShelleyCommitteeMembersStateQuery:
+		return ls.queryShelleyCommitteeMembersState(ctx, q, at, txn)
+	case *olocalstatequery.ShelleyDRepDelegationsQuery:
+		return ls.queryShelleyDRepDelegations(ctx, q.DReps.Items(), at, txn)
 	case *olocalstatequery.ShelleyDebugEpochStateQuery:
 		return nil, queryNotAnswered("DebugEpochState", missingEpochState)
 	case *olocalstatequery.ShelleyDebugNewEpochStateQuery:
@@ -2793,9 +2824,8 @@ func (ls *LedgerState) queryShelleyAccountState(
 }
 
 // drepDelegators returns the stake credentials currently delegating their
-// voting power to the given DRep, as the wire type, in canonical (tag, hash)
-// order so the resulting CBOR set (tag 258) is canonical — cardano clients
-// reject an unsorted set with "Canonicity violation".
+// voting power to the given DRep, as the wire type. encodeDRepStateMap writes
+// them in the ledger's Credential order.
 func (ls *LedgerState) drepDelegators(
 	ctx context.Context,
 	drep *models.Drep,
@@ -3245,174 +3275,6 @@ func (ls *LedgerState) queryShelleyFilteredVoteDelegatees(
 		}
 	}
 	return []any{ret}, nil
-}
-
-// queryShelleyGetProposals returns the active Conway governance proposals,
-// optionally filtered by action ID.
-//
-// A pinned at answers with the proposals set and votes as they stood at
-// at.Slot. Proposal lifecycle slots and the vote history are removed only by
-// rollback, so no retention floor applies.
-func (ls *LedgerState) queryShelleyGetProposals(
-	ctx context.Context,
-	actionIds []lcommon.GovActionId,
-	at QueryPoint,
-	txn ledgerdb.Txn,
-) (any, error) {
-	// GetProposals returns the Conway proposals set, which keeps an action
-	// RATIFY classified expired until the boundary that drops it.
-	var proposals []*models.GovernanceProposal
-	var err error
-	if at.pinned() {
-		proposals, err = ls.ledgerDB().
-			GetGovernanceProposalSetAtSlot(ctx, at.Slot, txn)
-	} else {
-		proposals, err = ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
-	}
-	if err != nil {
-		return nil, err
-	}
-	filter := make(map[lcommon.GovActionId]struct{}, len(actionIds))
-	for _, id := range actionIds {
-		filter[id] = struct{}{}
-	}
-	ret := make(olocalstatequery.ProposalsResult, 0, len(proposals))
-	for _, proposal := range proposals {
-		if proposal == nil {
-			continue
-		}
-		id, err := lcommon.NewGovActionId(
-			proposal.TxHash,
-			proposal.ActionIndex,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if len(filter) > 0 {
-			if _, ok := filter[id]; !ok {
-				continue
-			}
-		}
-		state, err := ls.governanceProposalState(ctx, proposal, id, at, txn)
-		if err != nil {
-			return nil, err
-		}
-		ret = append(ret, state)
-	}
-	return []any{ret}, nil
-}
-
-func (ls *LedgerState) governanceProposalState(
-	ctx context.Context,
-	proposal *models.GovernanceProposal,
-	id lcommon.GovActionId,
-	at QueryPoint,
-	txn ledgerdb.Txn,
-) (olocalstatequery.GovActionState, error) {
-	rewardAccount, err := lcommon.NewAddressFromBytes(proposal.ReturnAddress)
-	if err != nil {
-		return olocalstatequery.GovActionState{}, fmt.Errorf(
-			"decode governance proposal return address: %w",
-			err,
-		)
-	}
-	dataHash, err := lcommon.NewBlake2b256Checked(proposal.AnchorHash)
-	if err != nil {
-		return olocalstatequery.GovActionState{}, fmt.Errorf(
-			"governance proposal anchor: %w",
-			err,
-		)
-	}
-	anchor := lcommon.GovAnchor{
-		Url:      proposal.AnchorURL,
-		DataHash: dataHash,
-	}
-	procedure, err := cbor.Encode([]any{
-		proposal.Deposit,
-		rewardAccount,
-		cbor.RawMessage(proposal.GovActionCbor),
-		anchor,
-	})
-	if err != nil {
-		return olocalstatequery.GovActionState{}, fmt.Errorf(
-			"encode governance proposal procedure: %w",
-			err,
-		)
-	}
-	state := olocalstatequery.GovActionState{
-		Id: id,
-		CommitteeVotes: make(
-			map[olocalstatequery.StakeCredential]lcommon.Vote,
-		),
-		DRepVotes: make(
-			map[olocalstatequery.StakeCredential]lcommon.Vote,
-		),
-		SPOVotes:          make(map[ledger.Blake2b224]lcommon.Vote),
-		ProposalProcedure: cbor.RawMessage(procedure),
-		ProposedIn:        proposal.ProposedEpoch,
-		ExpiresAfter:      proposal.ExpiresEpoch,
-	}
-	var votes []*models.GovernanceVote
-	if at.pinned() {
-		votes, err = ls.ledgerDB().
-			GetGovernanceVotesAtSlot(ctx, proposal.ID, at.Slot, txn)
-	} else {
-		votes, err = ls.ledgerDB().GetGovernanceVotes(ctx, proposal.ID, txn)
-	}
-	if err != nil {
-		return olocalstatequery.GovActionState{}, err
-	}
-	for _, vote := range votes {
-		if vote == nil {
-			continue
-		}
-		choice := lcommon.Vote(vote.Vote)
-		switch vote.VoterType {
-		case models.VoterTypeCC:
-			cred, err := stakeCredentialFromVote(vote)
-			if err != nil {
-				return olocalstatequery.GovActionState{}, err
-			}
-			state.CommitteeVotes[cred] = choice
-		case models.VoterTypeDRep:
-			cred, err := stakeCredentialFromVote(vote)
-			if err != nil {
-				return olocalstatequery.GovActionState{}, err
-			}
-			state.DRepVotes[cred] = choice
-		case models.VoterTypeSPO:
-			spoId, err := lcommon.NewBlake2b224Checked(vote.VoterCredential)
-			if err != nil {
-				return olocalstatequery.GovActionState{}, fmt.Errorf(
-					"governance vote: %w",
-					err,
-				)
-			}
-			state.SPOVotes[spoId] = choice
-		default:
-			return olocalstatequery.GovActionState{}, fmt.Errorf(
-				"unsupported governance voter type: %d",
-				vote.VoterType,
-			)
-		}
-	}
-	return state, nil
-}
-
-func stakeCredentialFromVote(
-	vote *models.GovernanceVote,
-) (olocalstatequery.StakeCredential, error) {
-	credential, err := lcommon.NewBlake2b224Checked(vote.VoterCredential)
-	if err != nil {
-		return olocalstatequery.StakeCredential{}, fmt.Errorf(
-			"governance vote: %w",
-			err,
-		)
-	}
-	return olocalstatequery.StakeCredential{
-		Tag:   uint64(vote.VoterCredentialTag),
-		Bytes: credential,
-	}, nil
 }
 
 // queryShelleyUtxoByTxIn answers GetUTxOByTxIn: the live outputs named by

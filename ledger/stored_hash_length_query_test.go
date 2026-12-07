@@ -151,10 +151,11 @@ func TestGovernanceProposalStateRejectsMalformedStoredSPOVoter(t *testing.T) {
 			},
 		}},
 	})
-	state, err := ls.governanceProposalState(t.Context(), &proposal,
+	votes, err := ls.ledgerDB().GetGovernanceVotes(t.Context(), proposal.ID, nil)
+	require.NoError(t, err)
+	state, err := governanceProposalState(&proposal,
 		lcommon.GovActionId{},
-		QueryPoint{},
-		nil,
+		votes,
 	)
 	require.ErrorContains(t, err, "governance vote")
 	require.ErrorContains(t, err, "invalid blake2b-224 hash")
