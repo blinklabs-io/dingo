@@ -59,8 +59,8 @@ var errRecordTooBig = errors.New(
 // nothing about that: Badger keeps a value of a megabyte or more in its value
 // log, where only a pointer counts against the transaction, so a record of
 // many large prior values commits, while its undo writes every one of them
-// back inline. The bound is half of Badger's own limits, not the plan
-// budget, which tests lower.
+// back inline. The bound is half of Badger's own limits, the same as the
+// plan budget.
 func (s *Store) appendUndoable(txn *badger.Txn, rec journalRecord) error {
 	c := cost{entries: perPointEntries}
 	for _, op := range rec.ops {
