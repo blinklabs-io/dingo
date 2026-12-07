@@ -181,7 +181,7 @@ func addMissingByronBlockNonces(
 	}
 	if !complete {
 		return added, fmt.Errorf(
-			"Byron block scan ended before the IndexerDB tip at slot %d",
+			"scan of Byron blocks ended before the IndexerDB tip at slot %d",
 			tip.Slot,
 		)
 	}
