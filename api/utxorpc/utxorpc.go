@@ -33,6 +33,7 @@ import (
 	"connectrpc.com/grpcreflect"
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/apilistener"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query/queryconnect"
@@ -274,7 +275,9 @@ func (u *Utxorpc) Start(ctx context.Context) error {
 		return errors.New("utxorpc: Mempool must not be a typed nil")
 	}
 	server, bindDone, err := u.listener.Publish(func() *http.Server {
-		return u.buildServer()
+		server := u.buildServer()
+		server.BaseContext = apitracing.BaseContext(ctx)
+		return server
 	})
 	if err != nil {
 		return err
@@ -305,12 +308,13 @@ func (u *Utxorpc) Start(ctx context.Context) error {
 // the plaintext listener has to opt into unencrypted HTTP/2 explicitly, which
 // gRPC clients require.
 func (u *Utxorpc) buildServer() *http.Server {
-	handler := httpcors.Handler(
-		u.newServeMux(),
+	mux := u.newServeMux()
+	handler := apitracing.Handler(mux, httpcors.Handler(
+		mux,
 		httpcors.Config{
 			AllowedOrigins: u.config.CORSAllowedOrigins,
 		},
-	)
+	), "utxorpc")
 	var server *http.Server
 	if u.config.TLS.Enabled {
 		u.config.Logger.Info(

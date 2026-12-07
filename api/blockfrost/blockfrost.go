@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 )
 
@@ -553,13 +554,13 @@ func (b *Blockfrost) handler() http.Handler {
 		},
 		routed,
 	)
-	return httpcors.Handler(
+	return apitracing.Handler(mux, httpcors.Handler(
 		gated,
 		httpcors.Config{
 			AllowedOrigins: b.config.CORSAllowedOrigins,
 			ExposeHeaders:  []string{"Retry-After"},
 		},
-	)
+	), "blockfrost")
 }
 
 // Start starts the HTTP server in a background goroutine.
@@ -578,8 +579,9 @@ func (b *Blockfrost) Start(
 
 	server, bindDone, err := b.listener.Publish(func() *http.Server {
 		return &http.Server{
-			Addr:    b.config.ListenAddress,
-			Handler: b.handler(),
+			Addr:        b.config.ListenAddress,
+			Handler:     b.handler(),
+			BaseContext: apitracing.BaseContext(ctx),
 		}
 	})
 	if err != nil {
