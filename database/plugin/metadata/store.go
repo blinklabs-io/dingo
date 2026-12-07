@@ -2388,6 +2388,14 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]models.PoolRegistration, error)
 
+	// GetTransactionLedgerContextSlot returns the ledger context slot of a
+	// certified Leios closure transaction, the slot its certificates take
+	// effect at, and false for any other transaction.
+	GetTransactionLedgerContextSlot(
+		uint, // transaction row ID
+		types.Txn,
+	) (uint64, bool, error)
+
 	// GetPoolRetirementsBeforeSlot returns the retirement certificates of the
 	// pool with the given row ID filed before slot, newest first. GetPool
 	// carries only a pool's latest retirement, which says nothing about the

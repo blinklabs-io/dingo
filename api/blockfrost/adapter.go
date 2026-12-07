@@ -5819,6 +5819,12 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	certSlot, err := poolCertificateSlot(db, txn, tx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get certificate slot for transaction %x: %w", hash, err,
+		)
+	}
 
 	networkID := a.networkID()
 	ret := []TransactionPoolUpdateInfo{}
@@ -5880,7 +5886,7 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		}
 
 		history, err := poolRegistrationsBefore(
-			db, txn, pool, c.Operator, tx.Slot,
+			db, txn, pool, c.Operator, certSlot,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -5893,7 +5899,7 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 
 		ret = append(ret, TransactionPoolUpdateInfo{
 			ActiveEpoch: poolRegistrationActiveEpoch(
-				history, tx.Slot, epoch.EpochId,
+				history, certSlot, epoch.EpochId,
 			),
 			CertIndex:     cert.Index,
 			FixedCost:     strconv.FormatUint(c.Cost, 10),
@@ -5908,6 +5914,28 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		})
 	}
 	return ret, nil
+}
+
+// poolCertificateSlot is the slot tx's pool certificates take effect at: the
+// ledger context slot of a certified Leios closure, which the stored
+// registrations carry and which precedes the slot tx was applied at, or else
+// that applied slot. Ranking the certificate's own registration against the
+// applied slot would count it as its own predecessor.
+func poolCertificateSlot(
+	db *database.Database,
+	txn *database.Txn,
+	tx *models.Transaction,
+) (uint64, error) {
+	slot, ok, err := db.Metadata().GetTransactionLedgerContextSlot(
+		tx.ID, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return slot, nil
+	}
+	return tx.Slot, nil
 }
 
 // poolRegistrationsBefore returns the pool's registration in effect just

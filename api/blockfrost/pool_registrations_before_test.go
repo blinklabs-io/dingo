@@ -113,3 +113,30 @@ func TestPoolRegistrationsBeforeReadsEarlierRetirement(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), poolRegistrationActiveEpoch(registration, 500, 5))
 }
+
+// A certified closure's pool certificates take effect at its ledger context
+// slot, which its stored registration carries; the applied slot would rank
+// that registration before its own certificate.
+func TestPoolCertificateSlotUsesClosureContext(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	db := fx.adapter.db()
+	closure := &models.Transaction{Hash: fill32(0x5a), Slot: 500, Valid: true}
+	insertAdapterTransaction(t, fx.raw, closure)
+	plain := &models.Transaction{Hash: fill32(0x5b), Slot: 600, Valid: true}
+	insertAdapterTransaction(t, fx.raw, plain)
+	_, err := fx.raw.Exec(
+		`INSERT INTO leios_transaction_context (transaction_id, slot) VALUES (?, ?)`,
+		closure.ID, 480,
+	)
+	require.NoError(t, err)
+
+	txn := db.Transaction(t.Context(), false)
+	defer txn.Release()
+	slot, err := poolCertificateSlot(db, txn, closure)
+	require.NoError(t, err)
+	require.Equal(t, uint64(480), slot)
+	slot, err = poolCertificateSlot(db, txn, plain)
+	require.NoError(t, err)
+	require.Equal(t, uint64(600), slot)
+}

@@ -4901,3 +4901,33 @@ ORDER BY r.added_slot DESC, r.id DESC`,
 	}
 	return ret, rows.Err()
 }
+
+// GetTransactionLedgerContextSlot returns the ledger context slot recorded for
+// the transaction with row ID txID, and false when it has none.
+func (s *Store) GetTransactionLedgerContextSlot(
+	txID uint,
+	txn types.Txn,
+) (uint64, bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, false, err
+	}
+	var slot int64
+	err = db.QueryRowContext(ctx, `-- name: GetTransactionLedgerContextSlot :one
+SELECT slot FROM leios_transaction_context WHERE transaction_id = ?`,
+		txID,
+	).Scan(&slot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf(
+			"get transaction ledger context slot: %w", err,
+		)
+	}
+	ret, err := checkedUint64(slot)
+	if err != nil {
+		return 0, false, err
+	}
+	return ret, true, nil
+}
