@@ -678,8 +678,8 @@ endpoint answers `404` "not retained by this node" instead of omitting the vote
 or inventing a transaction. Within one slot, casts list in insertion order,
 which is the order the ledger applied them.
 
-A filter on the voter kind alone (every committee cast) matches most of the
-history, so `GetGovernanceVotesPage` reads it in slot order instead of through
+A filter on the voter kind alone (every committee cast that is not tombstoned
+and whose proposal is not deleted) matches most of the history, so `GetGovernanceVotesPage` reads it in slot order instead of through
 the voter index: the count scans `governance_vote_history` with `CROSS JOIN`
 fixing the join order in SQLite, and the page first walks the
 `transition_slot` index to the slots of its first and last casts, then orders
