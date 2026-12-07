@@ -336,9 +336,7 @@ func TestDeferredLeiosAnnouncementRetryKeepsEntryWhileCopyValidates(
 
 			o.retryDeferredLeiosAnnouncements()
 			require.Zero(t, deferredLeiosAnnouncementsFrom(o, "peer-a"))
-			arrivals := votes.arrivalsSnapshot()
-			require.Len(t, arrivals, 1)
-			require.True(t, arrivals[0].arrivedAt.Equal(first))
+			require.True(t, earliestArrival(t, votes).Equal(first))
 		})
 	}
 }
@@ -360,12 +358,9 @@ func TestDeferredLeiosAnnouncementRetryKeepsEntryUntilArrivalReported(
 	require.NoError(t, err)
 	key := string(header.Hash().Bytes())
 	// Put the header back in the state between its record and its report:
-	// still reserved, with no arrival stored.
+	// still reserved.
 	o.leiosAnnouncementsMu.Lock()
 	o.leiosAnnouncementInFlight[key] = &leiosAnnouncementValidation{}
-	record := o.leiosAnnouncements[key]
-	record.arrivedAt = time.Time{}
-	o.leiosAnnouncements[key] = record
 	o.leiosAnnouncementsMu.Unlock()
 	o.retryDeferredLeiosAnnouncements()
 	require.Equal(t, 1, deferredLeiosAnnouncementsFrom(o, "peer-a"))

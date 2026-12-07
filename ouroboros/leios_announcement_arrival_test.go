@@ -73,12 +73,13 @@ func TestLeiosNotifyAnnouncementReportsVerifiedArrival(t *testing.T) {
 		before := time.Now()
 		require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-a"))
 		after := time.Now()
-		// A second peer's copy of the same header is already known and
-		// reports nothing new.
+		// A second peer's copy of the same header is already known. It is
+		// reported too; the vote manager keeps the earliest arrival.
 		require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-b"))
 
 		arrivals := votes.arrivalsSnapshot()
-		require.Len(t, arrivals, 1)
+		require.Len(t, arrivals, 2)
+		require.False(t, arrivals[1].arrivedAt.Before(arrivals[0].arrivedAt))
 		require.Equal(t, header.SlotNumber(), arrivals[0].slot)
 		require.Equal(t, wantRb, arrivals[0].rbHash)
 		require.Equal(t, wantEb, arrivals[0].ebHash)
@@ -170,10 +171,13 @@ func TestLeiosAnnouncementDuplicateKeepsEarliestReception(t *testing.T) {
 		require.True(t, earliestArrival(t, votes).Equal(later))
 		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, earlier))
 		require.True(t, earliestArrival(t, votes).Equal(earlier))
-		// A copy that is not earlier reports nothing new.
-		reported := len(votes.arrivalsSnapshot())
+		// A later copy is reported as well: only the vote manager knows
+		// whether it discarded the header since the earlier report, after
+		// which a later reception is a new arrival.
 		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-c", true, nil, later))
-		require.Len(t, votes.arrivalsSnapshot(), reported)
+		arrivals := votes.arrivalsSnapshot()
+		require.True(t, arrivals[len(arrivals)-1].arrivedAt.Equal(later))
+		require.True(t, earliestArrival(t, votes).Equal(earlier))
 	})
 
 	t.Run("while the other copy validates", func(t *testing.T) {
@@ -210,6 +214,60 @@ func TestLeiosAnnouncementDuplicateKeepsEarliestReception(t *testing.T) {
 		require.Error(t, o.acceptLeiosAnnouncementAt(
 			deferredRaw, "peer-b", true, nil, later,
 		))
+		require.Empty(t, votes.arrivalsSnapshot())
+		announcementLedger.err = nil
+		o.retryDeferredLeiosAnnouncements()
+		require.True(t, earliestArrival(t, votes).Equal(earlier))
+	})
+
+	t.Run("while a retry of the other copy defers again", func(t *testing.T) {
+		t.Parallel()
+		o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+		votes := &fakeLeiosVoteHandler{}
+		require.NoError(t, o.SetLeiosVotes(votes))
+		deferredRaw := headerFor(1)
+		require.Error(t, o.acceptLeiosAnnouncementAt(
+			deferredRaw, "peer-b", true, nil, later,
+		))
+		o.leiosAnnouncementLedger = &hookedLeiosAnnouncementLedger{
+			fakeLeiosAnnouncementLedger: announcementLedger,
+			onValidate: func() {
+				err := o.acceptLeiosAnnouncementAt(
+					deferredRaw, "peer-a", true, nil, earlier,
+				)
+				require.ErrorIs(t, err, errLeiosAnnouncementInFlight)
+			},
+		}
+		o.retryDeferredLeiosAnnouncements()
+		require.Equal(t, 1, deferredLeiosAnnouncementsFrom(o, "peer-b"))
+		require.Empty(t, votes.arrivalsSnapshot())
+		announcementLedger.err = nil
+		o.retryDeferredLeiosAnnouncements()
+		require.True(t, earliestArrival(t, votes).Equal(earlier))
+	})
+
+	t.Run("while another copy from a deferred peer validates", func(t *testing.T) {
+		t.Parallel()
+		o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+		votes := &fakeLeiosVoteHandler{}
+		require.NoError(t, o.SetLeiosVotes(votes))
+		deferredRaw := headerFor(1)
+		require.Error(t, o.acceptLeiosAnnouncementAt(
+			deferredRaw, "peer-b", true, nil, later,
+		))
+		o.leiosAnnouncementLedger = &hookedLeiosAnnouncementLedger{
+			fakeLeiosAnnouncementLedger: announcementLedger,
+			onValidate: func() {
+				err := o.acceptLeiosAnnouncementAt(
+					deferredRaw, "peer-a", true, nil, earlier,
+				)
+				require.ErrorIs(t, err, errLeiosAnnouncementInFlight)
+			},
+		}
+		require.Error(t, o.acceptLeiosAnnouncementAt(
+			deferredRaw, "peer-b", true, nil, later.Add(time.Second),
+		))
+		require.Equal(t, 1, deferredLeiosAnnouncementsFrom(o, "peer-b"))
 		require.Empty(t, votes.arrivalsSnapshot())
 		announcementLedger.err = nil
 		o.retryDeferredLeiosAnnouncements()

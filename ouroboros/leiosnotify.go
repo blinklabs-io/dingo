@@ -146,9 +146,6 @@ type leiosAnnouncement struct {
 	slot      uint64
 	// electionKey lets pruning rebuild the bounded per-election index.
 	electionKey string
-	// arrivedAt is the earliest reception of this header reported to the
-	// vote manager. It is zero until the copy that verified has reported.
-	arrivedAt time.Time
 }
 
 // leiosAnnouncementValidation is one copy's reservation to validate a header.
@@ -367,10 +364,9 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 
 // finishLeiosAnnouncementValidation ends the caller's reservation for the
 // header key and returns the earliest of receivedAt and the receptions of the
-// copies that arrived while it was held. When the header is recorded, that
-// time is stored with it in the same critical section, so a later copy either
-// joined this reservation or is compared with the stored time
-// (lowerLeiosAnnouncementArrival); no copy falls between the two.
+// copies that arrived while it was held. A copy that arrives after this call
+// finds the header recorded and reports its own time, or takes a new
+// reservation; no copy falls between the two.
 func (o *Ouroboros) finishLeiosAnnouncementValidation(
 	key string,
 	receivedAt time.Time,
@@ -384,31 +380,7 @@ func (o *Ouroboros) finishLeiosAnnouncementValidation(
 			receivedAt = validation.earliest
 		}
 	}
-	if record, ok := o.leiosAnnouncements[key]; ok {
-		record.arrivedAt = receivedAt
-		o.leiosAnnouncements[key] = record
-	}
 	return receivedAt
-}
-
-// lowerLeiosAnnouncementArrival reports whether receivedAt is earlier than
-// the arrival already reported for the recorded header key, and if so stores
-// it. The recorded header verified and this copy has the same bytes, so the
-// earlier time is authenticated.
-func (o *Ouroboros) lowerLeiosAnnouncementArrival(
-	key string,
-	receivedAt time.Time,
-) bool {
-	o.leiosAnnouncementsMu.Lock()
-	defer o.leiosAnnouncementsMu.Unlock()
-	record, ok := o.leiosAnnouncements[key]
-	if !ok || record.arrivedAt.IsZero() || receivedAt.IsZero() ||
-		!receivedAt.Before(record.arrivedAt) {
-		return false
-	}
-	record.arrivedAt = receivedAt
-	o.leiosAnnouncements[key] = record
-	return true
 }
 
 func leiosAnnouncementMatches(raw []byte, point ocommon.Point) bool {
@@ -3200,11 +3172,12 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 	}
 	if alreadyKnown {
 		announced()
-		// This copy can have reached the node before the one that verified
-		// and reported, and only reached the reservation after it.
-		if o.lowerLeiosAnnouncementArrival(announcementKey, receivedAt) {
-			o.observeLeiosAnnouncementArrival(header, ebHash, receivedAt)
-		}
+		// The header verified and this copy has the same bytes, so its
+		// reception is authenticated. It can be earlier than the time the
+		// verified copy reported, or, after the chain discarded the header,
+		// a new arrival; the vote manager keeps the earliest time and owns
+		// that discard boundary (ObserveAnnouncementArrival).
+		o.observeLeiosAnnouncementArrival(header, ebHash, receivedAt)
 		return nil
 	}
 	defer releaseValidation()
@@ -3271,13 +3244,15 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 	if err != nil {
 		if ledger.IsHeaderVerificationDeferred(err) {
 			announced()
+			// Copies that joined this reservation keep their reception with
+			// the deferred entry, which a retry reports once it verifies.
+			earliest := o.finishLeiosAnnouncementValidation(
+				announcementKey, receivedAt,
+			)
 			if deferVerification {
-				o.deferLeiosAnnouncement(
-					header, raw, source, done,
-					o.finishLeiosAnnouncementValidation(
-						announcementKey, receivedAt,
-					),
-				)
+				o.deferLeiosAnnouncement(header, raw, source, done, earliest)
+			} else {
+				o.lowerDeferredLeiosReception(header, source, earliest)
 			}
 		}
 		return fmt.Errorf("validate ranking-block header: %w", err)
@@ -3386,7 +3361,7 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 			return leiosAnnouncementSourceClosed(entry.done)
 		},
 	)
-	if _, exists := o.leiosDeferredAnnouncements[key]; exists {
+	if o.lowerDeferredLeiosReceptionLocked(key, receivedAt) {
 		return
 	}
 	if len(o.leiosDeferredAnnouncements) >= leiosMaxDeferredAnnouncements {
@@ -3405,6 +3380,39 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 		raw: append([]byte(nil), raw...), source: source, done: done,
 		receivedAt: receivedAt,
 	}
+}
+
+// lowerDeferredLeiosReception lowers the reception time of source's deferred
+// copy of header to receivedAt, when that copy is still deferred and was
+// received later. It never creates an entry.
+func (o *Ouroboros) lowerDeferredLeiosReception(
+	header *gdijkstra.DijkstraBlockHeader,
+	source string,
+	receivedAt time.Time,
+) {
+	key := fmt.Sprintf("%s:%x", source, header.Hash().Bytes())
+	o.leiosDeferredMu.Lock()
+	defer o.leiosDeferredMu.Unlock()
+	o.lowerDeferredLeiosReceptionLocked(key, receivedAt)
+}
+
+// lowerDeferredLeiosReceptionLocked reports whether the deferred entry key
+// exists, and lowers its reception time to receivedAt when that is earlier.
+// The caller holds leiosDeferredMu.
+func (o *Ouroboros) lowerDeferredLeiosReceptionLocked(
+	key string,
+	receivedAt time.Time,
+) bool {
+	entry, exists := o.leiosDeferredAnnouncements[key]
+	if !exists {
+		return false
+	}
+	if !receivedAt.IsZero() && (entry.receivedAt.IsZero() ||
+		receivedAt.Before(entry.receivedAt)) {
+		entry.receivedAt = receivedAt
+		o.leiosDeferredAnnouncements[key] = entry
+	}
+	return true
 }
 
 // earliestDeferredLeiosReception returns the earliest time this header was
