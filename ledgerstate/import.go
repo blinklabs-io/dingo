@@ -4333,7 +4333,11 @@ func importGovernanceBoundarySnapshot(
 		RatificationTreasury: treasury,
 		Delayed:              delayed,
 		ImportedRatifyState:  append([]byte(nil), pulsingFields[1]...),
-		ImportedDRepState:    append([]byte(nil), snapshotFields[2]...),
+		// DormantDRepEpochs stays nil: the snapshot's dormancy counter is
+		// the streak at its tip, which a proposal submitted after the
+		// boundary resets, so it cannot name the boundary's streak. The
+		// pulser's own DRep registrations stand in for it.
+		ImportedDRepState: append([]byte(nil), snapshotFields[2]...),
 		DRepDistribution: make(
 			[]models.DRepStakeDistributionEntry,
 			0,
