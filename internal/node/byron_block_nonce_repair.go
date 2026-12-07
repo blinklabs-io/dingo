@@ -1,0 +1,201 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package node
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/indexerdb"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+)
+
+// byronBlockNonceRepairSyncKey marks an IndexerDB whose Byron blocks all have
+// a block_nonce row.
+const byronBlockNonceRepairSyncKey = "indexer.byron_block_nonce_repair"
+
+// byronBlockNonceRepairBatch is how many Byron blocks one repair transaction
+// covers.
+const byronBlockNonceRepairBatch = 1000
+
+type byronBlockNonceRow struct {
+	hash         []byte
+	slot         uint64
+	isCheckpoint bool
+}
+
+// repairByronBlockNonces adds the block_nonce rows an IndexerDB indexed by an
+// earlier release lacks. That release's block indexer wrote no row for a block
+// of an era without an evolving nonce, so every Byron epoch reported no
+// blocks. The blocks the IndexerDB has indexed, through tip, are read from the
+// ledger's database in chain order until the first block of an era with a
+// nonce; each Byron block without a row gets one with no nonce, the first
+// block of each epoch marked as a checkpoint as the block indexer marks it.
+// The repair runs once per IndexerDB; an empty IndexerDB needs none, since
+// the block indexer now writes these rows itself.
+func repairByronBlockNonces(
+	ctx context.Context,
+	consensus *database.Database,
+	indexer *database.Database,
+	tip indexerdb.Tip,
+	logger *slog.Logger,
+) error {
+	done, err := indexer.GetSyncState(byronBlockNonceRepairSyncKey, nil)
+	if err != nil {
+		return fmt.Errorf("read Byron block nonce repair marker: %w", err)
+	}
+	if done != "" {
+		return nil
+	}
+	added := 0
+	if !tip.IsZero() {
+		added, err = addMissingByronBlockNonces(
+			ctx, consensus, indexer, tip.Slot,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	if err := indexer.SetSyncState(
+		byronBlockNonceRepairSyncKey, "1", nil,
+	); err != nil {
+		return fmt.Errorf("record Byron block nonce repair: %w", err)
+	}
+	if logger != nil && added > 0 {
+		logger.Info(
+			"indexed Byron blocks missing from block_nonce",
+			"component", "indexer",
+			"blocks", added,
+		)
+	}
+	return nil
+}
+
+func addMissingByronBlockNonces(
+	ctx context.Context,
+	consensus *database.Database,
+	indexer *database.Database,
+	throughSlot uint64,
+) (int, error) {
+	epochs, err := indexer.GetEpochs(nil)
+	if err != nil {
+		return 0, fmt.Errorf("load epochs: %w", err)
+	}
+	if len(epochs) == 0 {
+		return 0, nil
+	}
+	it, err := consensus.CanonicalBlocksFromIndex(
+		ctx, database.BlockInitialIndex, nil, nil,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("read blocks: %w", err)
+	}
+	defer it.Close()
+	added := 0
+	pending := make([]byronBlockNonceRow, 0, byronBlockNonceRepairBatch)
+	flush := func() error {
+		n, err := writeMissingBlockNonces(ctx, indexer, pending)
+		added += n
+		pending = pending[:0]
+		return err
+	}
+	epochIdx := 0
+	var lastEpoch uint64
+	first := true
+	for {
+		res, err := it.NextRaw()
+		if err != nil {
+			return added, fmt.Errorf("read block: %w", err)
+		}
+		if res == nil || res.Slot > throughSlot {
+			break
+		}
+		for epochIdx < len(epochs)-1 &&
+			res.Slot >= epochs[epochIdx+1].StartSlot {
+			epochIdx++
+		}
+		epoch := epochs[epochIdx]
+		if res.Slot < epoch.StartSlot {
+			break
+		}
+		era := eras.GetEraById(epoch.EraId)
+		if era == nil || era.CalculateEtaVFunc != nil {
+			break
+		}
+		pending = append(pending, byronBlockNonceRow{
+			hash:         append([]byte(nil), res.Hash...),
+			slot:         res.Slot,
+			isCheckpoint: first || epoch.EpochId != lastEpoch,
+		})
+		first = false
+		lastEpoch = epoch.EpochId
+		if len(pending) == byronBlockNonceRepairBatch {
+			if err := flush(); err != nil {
+				return added, err
+			}
+		}
+	}
+	if len(pending) > 0 {
+		if err := flush(); err != nil {
+			return added, err
+		}
+	}
+	return added, nil
+}
+
+// writeMissingBlockNonces writes the rows whose block has none. A row the
+// IndexerDB already holds is left as it is.
+func writeMissingBlockNonces(
+	ctx context.Context,
+	indexer *database.Database,
+	rows []byronBlockNonceRow,
+) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	existing, err := indexer.GetBlockNoncesInSlotRange(
+		rows[0].slot, rows[len(rows)-1].slot+1, nil,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("read block nonces: %w", err)
+	}
+	have := make(map[string]struct{}, len(existing))
+	for _, row := range existing {
+		have[string(row.Hash)] = struct{}{}
+	}
+	added := 0
+	err = indexer.Transaction(ctx, true).Do(func(txn *database.Txn) error {
+		for _, row := range rows {
+			if _, ok := have[string(row.hash)]; ok {
+				continue
+			}
+			if err := indexer.SetBlockNonce(
+				row.hash, row.slot, nil, row.isCheckpoint, txn,
+			); err != nil {
+				return fmt.Errorf(
+					"store block at slot %d: %w", row.slot, err,
+				)
+			}
+			added++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return added, nil
+}
