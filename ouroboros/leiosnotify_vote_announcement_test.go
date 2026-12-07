@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -160,7 +161,7 @@ func TestLeiosNewConnectionBackfillsOnlyLiveAnnouncements(t *testing.T) {
 	liveRaw, liveHash := testVoteAnnouncement(t, 10)
 	log.append(leiosForgedEBEntry{
 		announcement: staleRaw,
-		expiresAt:    time.Now().Add(50 * time.Millisecond),
+		expiresAt:    time.Now().Add(time.Minute),
 	})
 	log.append(leiosForgedEBEntry{
 		announcement: liveRaw,
@@ -168,8 +169,21 @@ func TestLeiosNewConnectionBackfillsOnlyLiveAnnouncements(t *testing.T) {
 	})
 	log.append(leiosForgedEBEntry{vote: testVoteFor(liveHash, 1)})
 	log.append(leiosForgedEBEntry{vote: testVoteFor(staleHash, 1)})
-	drainVoteOrder(t, log, "existing")
-	time.Sleep(100 * time.Millisecond)
+	_, sent := drainVoteOrder(t, log, "existing")
+	require.Equal(t, []lcommon.Blake2b256{staleHash, liveHash}, sent)
+
+	// Move the first announcement's deadline into the past directly, so the
+	// test does not depend on how long the drain above took.
+	log.mu.Lock()
+	var expired bool
+	for i := range log.items {
+		if bytes.Equal(log.items[i].entry.announcement, staleRaw) {
+			log.items[i].entry.expiresAt = time.Now().Add(-time.Second)
+			expired = true
+		}
+	}
+	log.mu.Unlock()
+	require.True(t, expired, "the first announcement is still in the log")
 
 	log.registerConn("late", nil, nil)
 	votes, announced := drainVoteOrder(t, log, "late")
