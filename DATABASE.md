@@ -9647,8 +9647,10 @@ WHERE <key pair condition> [AND (slot, tx_index) range]
 precondition, for `Database.GetTransactionsByAddressWithOrder` and
 `HasTransactionsByAddress`. It cuts the page from the distinct ordered
 `(slot, tx_index, transaction_id)` of those candidates before joining
-`transaction`, so only the page's transactions are hydrated; a deep page costs
-the candidate walk to its offset, not a load of every earlier transaction:
+`transaction`, so only the page's transactions are hydrated. A deep page sorts
+the candidates found at the address through `utxo_address` and the
+`address_transaction` key index, then cuts the page; it does not load every
+earlier transaction:
 
 ```sql
 SELECT <transaction columns> FROM (
@@ -9667,8 +9669,9 @@ hydrated 128 candidates per 0.4 s, about five minutes of SQL alone.
 
 In core mode, or before the backfill finishes, `utxo_address` may be missing
 rows, so the count and the page instead load each candidate and decode its
-outputs and inputs until one has the exact address bytes, which reads the CBOR
-of the key pair's history up to the page. That scan checks the caller's
+outputs and inputs to find the exact address bytes. The count reads the CBOR of
+the key pair's whole history; the page stops once it has its offset plus its
+limit. That scan checks the caller's
 context between candidates, since blob reads take none.
 
 The `address-transaction-reference-only` migration removes the

@@ -73,28 +73,50 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 
 	// A page reaches the candidates through the same indexes, whichever side
 	// the planner drives from, and cuts the page before reading any
-	// transaction.
-	for _, order := range []string{"desc", "asc"} {
-		rows, rowArgs := exactAddressTransactionRows(
-			predicate, keyArgs, []byte{0x01}, nil, nil,
-		)
-		pageQuery, pageArgs := pagedTransactionPositionsQuery(
-			rows, rowArgs, order, 3, 8,
-		)
-		plan := explainQueryPlan(t, s, pageQuery, pageArgs...)
-		for _, table := range []string{
-			"address_transaction", "utxo", "utxo_address", "applied_transaction",
-		} {
-			require.NotRegexp(t, `SCAN `+table+`\b`, plan, order)
+	// transaction. Its sort covers only the candidates found at the address.
+	for _, analyzed := range []bool{false, true} {
+		if !analyzed {
+			_, err := s.writeDB.Exec("DELETE FROM sqlite_stat1")
+			require.NoError(t, err)
+			_, err = s.writeDB.Exec("ANALYZE sqlite_schema")
+			require.NoError(t, err)
+		} else {
+			_, err := s.writeDB.Exec("ANALYZE")
+			require.NoError(t, err)
+		}
+		for _, order := range []string{"desc", "asc"} {
+			rows, rowArgs := exactAddressTransactionRows(
+				predicate, keyArgs, []byte{0x01}, nil, nil,
+			)
+			pageQuery, pageArgs := pagedTransactionPositionsQuery(
+				rows, rowArgs, order, 3, 8,
+			)
+			plan := explainQueryPlan(t, s, pageQuery, pageArgs...)
+			require.Contains(t, plan,
+				"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address=?)",
+				"%s analyzed=%v", order, analyzed)
+			require.Contains(t, plan, "SEARCH address_transaction USING",
+				"%s analyzed=%v", order, analyzed)
+			for _, table := range []string{
+				"address_transaction", "utxo", "utxo_address", "applied_transaction",
+			} {
+				require.NotRegexp(t, `SCAN `+table+`\b`, plan,
+					"%s analyzed=%v", order, analyzed)
+			}
 		}
 	}
-	page, err := s.GetTransactionsByExactAddress(
-		[]byte{0x01}, []byte{0xaa}, 0, nil, 3, 8, "desc", nil, nil, nil,
-	)
-	require.NoError(t, err)
-	slots := make([]uint64, 0, len(page))
-	for _, tx := range page {
-		slots = append(slots, tx.Slot)
+	for order, want := range map[string][]uint64{
+		"desc": {4000, 2000},
+		"asc":  {18000, 20000},
+	} {
+		page, err := s.GetTransactionsByExactAddress(
+			[]byte{0x01}, []byte{0xaa}, 0, nil, 3, 8, order, nil, nil, nil,
+		)
+		require.NoError(t, err)
+		slots := make([]uint64, 0, len(page))
+		for _, tx := range page {
+			slots = append(slots, tx.Slot)
+		}
+		require.Equal(t, want, slots, order)
 	}
-	require.Equal(t, []uint64{4000, 2000}, slots)
 }
