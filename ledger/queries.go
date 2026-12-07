@@ -1319,15 +1319,21 @@ func eraHistorySuccessor(
 	}, nil
 }
 
-// eraParamsCBOR builds the fixed 4-tuple params shape clients expect:
-// [epochLength, slotLengthMs, [0,0,[0]], 0]. The third and fourth positions
-// are placeholders preserved from the legacy encoding.
+// eraParamsCBOR encodes p as consensus serialises EraParams without Peras:
+// [epochSize, slotLengthMs, safeZone, genesisWindow]. A safe zone of n slots
+// is StandardSafeZone, [0, n, [0]], whose trailing [0] is the retired
+// safe-before-epoch field consensus still writes; zero slots is
+// UnsafeIndefiniteSafeZone, [1].
 func eraParamsCBOR(p hardfork.EraParams) []any {
+	safeZone := []any{uint64(1)}
+	if p.SafeZoneSlots > 0 {
+		safeZone = []any{uint64(0), p.SafeZoneSlots, []any{uint64(0)}}
+	}
 	return []any{
 		uint(p.EpochSize),                     // #nosec G115
 		uint(p.SlotLength / time.Millisecond), // #nosec G115
-		[]any{0, 0, []any{0}},
-		0,
+		safeZone,
+		p.GenesisWindow,
 	}
 }
 
