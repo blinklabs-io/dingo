@@ -476,7 +476,7 @@ func (ls *LedgerState) govStatePulsingState(
 		}
 		states = append(states, enc)
 	}
-	drepDistr, err := ls.govStateDRepDistribution(epoch)
+	drepDistr, err := govStateDRepDistribution(snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -642,35 +642,16 @@ func drepStateFromReply(reply any) (olocalstatequery.DRepStateResult, error) {
 	return state, nil
 }
 
-// govStateDRepDistribution returns the DRep distribution the boundary that
-// opened epoch froze for the pulser, encoded as a bare map: the snapshot
-// carries the map itself, without the single-element wrapper a query reply
-// adds. Live voting power moves with every stake transfer, reward and
-// registration in the epoch, while the reference pulser keeps the
-// distribution of its boundary, so only the boundary snapshot is served. An
-// epoch whose snapshot the live UTxO set does not hold, such as one opened
-// before a snapshot import, is refused.
-func (ls *LedgerState) govStateDRepDistribution(
-	epoch models.Epoch,
+// govStateDRepDistribution encodes the DRep distribution the boundary that
+// opened the epoch froze for the pulser as a bare map: the snapshot carries
+// the map itself, without the single-element wrapper a query reply adds.
+// Live voting power moves with every stake transfer, reward and registration
+// in the epoch, while the reference pulser keeps the distribution of its
+// boundary, so only the boundary snapshot is served, the one the rest of the
+// pulser state is read from.
+func govStateDRepDistribution(
+	snapshot *models.GovernanceBoundarySnapshot,
 ) (cbor.RawMessage, error) {
-	r := ls.governanceBoundaryReader()
-	if r == nil {
-		return nil, queryNotAnswered(
-			"GetGovState", missingDRepDistributionSnapshot,
-		)
-	}
-	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, nil)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"read governance boundary snapshot of epoch %d: %w",
-			epoch.EpochId, err,
-		)
-	}
-	if !ok || snapshot.Epoch != epoch.EpochId {
-		return nil, queryNotAnswered(
-			"GetGovState", missingDRepDistributionSnapshot,
-		)
-	}
 	distr := make(
 		olocalstatequery.DRepStakeDistrResult,
 		0,
