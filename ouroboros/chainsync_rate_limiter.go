@@ -17,7 +17,8 @@ package ouroboros
 import "time"
 
 // chainsyncFindIntersectRateLimiter bounds the database lookup work a single
-// ChainSync peer connection can trigger via repeated FindIntersect requests.
+// node-to-node ChainSync connection can trigger via repeated FindIntersect
+// requests. Node-to-client connections have none.
 // Unlike the point-count cap in chainsyncServerFindIntersect, which only
 // rejects a single oversized request, this tracks cumulative work across a
 // connection's lifetime: a peer that repeatedly resends smaller, in-bounds
