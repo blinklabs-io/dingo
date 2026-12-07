@@ -835,12 +835,13 @@ func TestLeiosAnnouncementValidationCapacityDoesNotCountAsPeerMisbehavior(
 			lcommon.Blake2b256{},
 			0,
 			nil,
+			time.Now(),
 		)
 		require.NoError(t, err)
 		require.NotNil(t, release)
 	}
 	_, _, capacityErr := o.reserveLeiosAnnouncementValidation(
-		"overflow-rb", lcommon.Blake2b256{}, 0, nil,
+		"overflow-rb", lcommon.Blake2b256{}, 0, nil, time.Now(),
 	)
 	require.ErrorIs(t, capacityErr, errLeiosAnnouncementValidationBudget)
 	require.NoError(t, o.handleInvalidLeiosAnnouncement("honest-peer", capacityErr))
