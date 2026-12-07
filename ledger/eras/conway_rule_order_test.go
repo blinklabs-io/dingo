@@ -73,8 +73,31 @@ func TestWithoutReportedBadInputs(t *testing.T) {
 		Err:   errors.New("not found"),
 	}
 
+	reportedPtr := fmt.Errorf("rule 34: %w", &lcommon.InputResolutionError{
+		Input: unknown,
+		Err:   errors.New("not found"),
+	})
+	reportedRefPtr := fmt.Errorf(
+		"fee: %w",
+		&lcommon.ReferenceInputResolutionError{
+			Input: unknown,
+			Err:   errors.New("not found"),
+		},
+	)
+	unreportedPtr := &lcommon.InputResolutionError{
+		Input: other,
+		Err:   errors.New("not found"),
+	}
+
 	assert.NoError(t, withoutReportedBadInputs(reported, badInputs))
 	assert.NoError(t, withoutReportedBadInputs(reportedRef, badInputs))
+	assert.NoError(t, withoutReportedBadInputs(reportedPtr, badInputs))
+	assert.NoError(t, withoutReportedBadInputs(reportedRefPtr, badInputs))
+	assert.Equal(
+		t,
+		error(unreportedPtr),
+		withoutReportedBadInputs(unreportedPtr, badInputs),
+	)
 	assert.Equal(
 		t,
 		unreported,
@@ -90,6 +113,11 @@ func TestWithoutReportedBadInputs(t *testing.T) {
 	require.Error(t, joined)
 	assert.ErrorIs(t, joined, unrelated)
 	assert.NotErrorIs(t, joined, lcommon.ErrInputResolution)
+
+	assert.NoError(t, withoutReportedBadInputs(
+		errors.Join(reported, reportedRefPtr),
+		badInputs,
+	))
 
 	// A join wrapped in context is left whole: its resolution cause may sit
 	// beside others that the wrapper's text describes.
