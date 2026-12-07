@@ -1572,14 +1572,18 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyUtxoByTxinQuery:
 		return ls.queryShelleyUtxoByTxIn(q.TxIns, at, txn)
 	case *olocalstatequery.ShelleyFilteredDelegationAndRewardAccountsQuery:
-		return ls.queryShelleyFilteredDelegationAndRewardAccounts(
-			ctx,
-			q.Creds.Items(),
-			at,
-			txn,
+		return ledgerFilteredDelegationsReply(
+			ls.queryShelleyFilteredDelegationAndRewardAccounts(
+				ctx,
+				q.Creds.Items(),
+				at,
+				txn,
+			),
 		)
 	case *olocalstatequery.ShelleyStakeDelegDepositsQuery:
-		return ls.queryShelleyStakeDelegDeposits(ctx, q.Creds.Items(), at, txn)
+		return ledgerCredentialMapReply[olocalstatequery.StakeDelegDepositsResult](
+			ls.queryShelleyStakeDelegDeposits(ctx, q.Creds.Items(), at, txn),
+		)
 	case *olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery:
 		return ls.queryLedgerPeerSnapshot(ctx, q, txn)
 	case *olocalstatequery.ShelleyStakePoolsQuery:
@@ -1593,11 +1597,13 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyStakeSnapshotsQuery:
 		return ls.queryShelleyStakeSnapshots(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyFilteredVoteDelegateesQuery:
-		return ls.queryShelleyFilteredVoteDelegatees(
-			ctx,
-			q.Credentials.Items(),
-			at,
-			txn,
+		return ledgerCredentialMapReply[olocalstatequery.FilteredVoteDelegateesResult](
+			ls.queryShelleyFilteredVoteDelegatees(
+				ctx,
+				q.Credentials.Items(),
+				at,
+				txn,
+			),
 		)
 	case *olocalstatequery.ShelleyGetProposalsQuery:
 		return ls.queryShelleyGetProposals(ctx, q.ActionIds.Items(), at, txn)
@@ -3075,8 +3081,9 @@ func (ls *LedgerState) queryShelleyFilteredDelegationAndRewardAccounts(
 
 // queryShelleyStakeDelegDeposits answers GetStakeDelegDeposits with the
 // registration deposit currently locked by each requested active stake
-// credential. The latest registration event carries the historical deposit
-// actually paid, which may differ from the current protocol parameter.
+// credential, or by every registered one for an empty set. The latest
+// registration event carries the historical deposit actually paid, which may
+// differ from the current protocol parameter.
 //
 // A pinned at reads the state at at.Slot instead. Certificate rows and the
 // import baseline are removed only by rollback, so no retention floor
@@ -3087,7 +3094,21 @@ func (ls *LedgerState) queryShelleyStakeDelegDeposits(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
 	ret := make(olocalstatequery.StakeDelegDepositsResult)
+	if len(creds) == 0 {
+		// The ledger's queryAccountsDeposits answers an empty set with
+		// every account.
+		refs, err := ls.accountCredentialsAt(at, txn)
+		if err != nil {
+			return nil, err
+		}
+		creds, err = stakeCredentialsOf(refs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, cred := range creds {
 		credentialTag, err := models.CredentialTagFromUint64(cred.Tag)
 		if err != nil {
@@ -3205,16 +3226,37 @@ func (ls *LedgerState) accountsByCredentialAt(
 }
 
 // queryShelleyFilteredVoteDelegatees returns the current DRep delegation for
-// each requested active stake credential. Credentials without a vote
-// delegation are omitted. A pinned at answers at at.Slot, as
-// queryShelleyFilteredDelegationAndRewardAccounts does.
+// each requested active stake credential, or for every one for an empty set.
+// Credentials without a vote delegation are omitted. A pinned at answers at
+// at.Slot, as queryShelleyFilteredDelegationAndRewardAccounts does.
 func (ls *LedgerState) queryShelleyFilteredVoteDelegatees(
 	ctx context.Context,
 	creds []lcommon.Credential,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
 	ret := make(olocalstatequery.FilteredVoteDelegateesResult)
+	if len(creds) == 0 {
+		// The ledger's queryDRepDelegatees answers an empty set with every
+		// account.
+		refs, err := ls.accountCredentialsAt(at, txn)
+		if err != nil {
+			return nil, err
+		}
+		creds = make([]lcommon.Credential, 0, len(refs))
+		for _, ref := range refs {
+			hash, err := lcommon.NewBlake2b224Checked(ref.Key)
+			if err != nil {
+				return nil, fmt.Errorf("stake credential: %w", err)
+			}
+			creds = append(creds, lcommon.Credential{
+				CredType:   uint(ref.Tag),
+				Credential: hash,
+			})
+		}
+	}
 	refs := make([]models.StakeCredentialRef, 0, len(creds))
 	// Carried alongside creds so the second loop can reuse the tag each
 	// credential decoded to here, instead of decoding it again.
