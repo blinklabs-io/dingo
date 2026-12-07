@@ -350,8 +350,11 @@ func (p *PeerGovernor) AddPeer(
 	var evt *pendingEvent
 
 	p.mu.Lock()
-	// Check deny list before adding
-	if p.isDeniedLocked(normalized) || p.isDeniedLocked(hostnameNormalized) {
+	// Check deny list before adding. A topology source is exempt from
+	// different-chain denials (see isAddressDeniedLocked).
+	topology := p.isTopologyPeer(source)
+	if p.isAddressDeniedLocked(normalized, topology) ||
+		p.isAddressDeniedLocked(hostnameNormalized, topology) {
 		p.config.Logger.Debug(
 			"not adding denied peer",
 			"address", address,

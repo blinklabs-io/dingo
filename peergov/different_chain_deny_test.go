@@ -17,11 +17,14 @@ package peergov
 import (
 	"io"
 	"log/slog"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/protocol/handshake"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,7 +71,7 @@ func TestDenyDifferentChainPeerStopsRedial(t *testing.T) {
 			require.True(t, pg.IsDenied(peer.Address))
 
 			pg.mu.Lock()
-			expiry := pg.networkMismatchDenyList[peer.NormalizedAddress]
+			expiry := pg.differentChainDenyList[peer.NormalizedAddress]
 			pg.mu.Unlock()
 			require.Greater(
 				t,
@@ -143,7 +146,7 @@ func TestDenyDifferentChainPeerSparesTopologyPeers(t *testing.T) {
 			pg.mu.Lock()
 			defer pg.mu.Unlock()
 			require.False(t, pg.isPeerDeniedLocked(peer))
-			require.Empty(t, pg.networkMismatchDenyList)
+			require.Empty(t, pg.differentChainDenyList)
 		})
 	}
 }
@@ -156,5 +159,114 @@ func TestDenyDifferentChainPeerUnknownConnection(t *testing.T) {
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	require.False(t, pg.DenyDifferentChainPeer(outboundTestConnId()))
-	require.Empty(t, pg.networkMismatchDenyList)
+	require.Empty(t, pg.differentChainDenyList)
+}
+
+// A different-chain denial is keyed on endpoints, and a topology peer can sit
+// on the same endpoint as the denied peer (its hostname resolves to that
+// IP:port). The operator's peer must stay dialable, re-addable and admitted
+// inbound, while discovered peers on that endpoint stay denied.
+func TestDifferentChainDenialSparesTopologyPeerOnSameEndpoint(t *testing.T) {
+	t.Parallel()
+
+	const endpoint = "44.0.0.1:3001"
+	pg := NewPeerGovernor(PeerGovernorConfig{
+		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	connId := ouroboros.ConnectionId{
+		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
+		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
+	}
+	gossip := &Peer{
+		Address:           endpoint,
+		NormalizedAddress: endpoint,
+		Source:            PeerSourceP2PGossip,
+		State:             PeerStateHot,
+		Connection:        &PeerConnection{Id: connId, IsClient: true},
+		Reconnecting:      true,
+	}
+	topology := &Peer{
+		Address:           "relay.topology.example:3001",
+		NormalizedAddress: endpoint,
+		Source:            PeerSourceTopologyLocalRoot,
+		State:             PeerStateCold,
+		Reconnecting:      true,
+	}
+	pg.mu.Lock()
+	pg.peers = []*Peer{gossip, topology}
+	pg.mu.Unlock()
+
+	require.True(t, pg.DenyDifferentChainPeer(connId))
+
+	pg.mu.Lock()
+	gossipDenied := pg.isPeerDeniedLocked(gossip)
+	topologyDenied := pg.isPeerDeniedLocked(topology)
+	pg.mu.Unlock()
+	require.True(t, gossipDenied)
+	require.False(t, topologyDenied,
+		"a topology peer on the denied endpoint must stay dialable")
+	require.False(t, pg.IsDenied(topology.Address))
+
+	// The endpoint is admitted inbound when it is the topology peer's.
+	pg.mu.Lock()
+	pg.peers = []*Peer{topology}
+	pg.mu.Unlock()
+	pg.handleInboundConnectionEvent(event.NewEvent(
+		connmanager.InboundConnectionEventType,
+		connmanager.InboundConnectionEvent{
+			ConnectionId: connId,
+			LocalAddr:    connId.LocalAddr,
+			RemoteAddr:   connId.RemoteAddr,
+		},
+	))
+	pg.mu.Lock()
+	inboundAt := topology.InboundConnectedAt
+	pg.mu.Unlock()
+	require.False(t, inboundAt.IsZero(),
+		"an inbound from the topology peer's endpoint must be admitted")
+
+	// A topology reload re-adds the endpoint; discovery does not.
+	pg.mu.Lock()
+	pg.peers = nil
+	pg.mu.Unlock()
+	require.NoError(t, pg.AddPeer(endpoint, PeerSourceP2PGossip))
+	require.Empty(t, pg.GetPeers(),
+		"discovery must not re-add the denied endpoint")
+	require.NoError(t, pg.AddPeer(endpoint, PeerSourceTopologyPublicRoot))
+	require.Len(t, pg.GetPeers(), 1,
+		"a topology source must re-add the denied endpoint")
+}
+
+// The topology exemption is specific to different-chain denials: a peer
+// proven to be on another network is still denied whatever its source.
+func TestNetworkMagicDenialStillAppliesToTopologyPeers(t *testing.T) {
+	t.Parallel()
+
+	const endpoint = "44.0.0.1:3001"
+	pg := NewPeerGovernor(PeerGovernorConfig{
+		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	topology := &Peer{
+		Address:           endpoint,
+		NormalizedAddress: endpoint,
+		Source:            PeerSourceTopologyLocalRoot,
+		State:             PeerStateCold,
+	}
+	pg.mu.Lock()
+	pg.peers = []*Peer{topology}
+	pg.mu.Unlock()
+
+	err := &handshake.RefusedError{
+		Version: 13,
+		Message: "version data mismatch: " +
+			"NodeToNodeVersionData {networkMagic = NetworkMagic " +
+			"{unNetworkMagic = 764824073}} /= " +
+			"NodeToNodeVersionData {networkMagic = NetworkMagic " +
+			"{unNetworkMagic = 2}}",
+	}
+	require.True(t, pg.denyNetworkMagicMismatch(topology, endpoint, err))
+	pg.mu.Lock()
+	denied := pg.isPeerDeniedLocked(topology)
+	pg.mu.Unlock()
+	require.True(t, denied)
 }

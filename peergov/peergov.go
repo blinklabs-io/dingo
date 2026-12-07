@@ -197,6 +197,11 @@ type PeerGovernor struct {
 	peers                   []*Peer
 	config                  PeerGovernorConfig
 	lastLedgerPeerRefresh   atomic.Int64 // UnixNano timestamp of last ledger peer discovery
+	// differentChainDenyList holds endpoints of peers proven to be on a
+	// chain with a different Byron genesis (address -> expiry time). It is
+	// separate from networkMismatchDenyList because topology peers are exempt
+	// from it, but not from a network-magic denial.
+	differentChainDenyList map[string]time.Time
 	// ledgerKnownAddrs maps a retained peer's own normalizeAddress(peer.Address)
 	// key to the normalized, pre-DNS form of the ledger-relay candidate
 	// (lowercased hostname or normalized IP, not the verbatim candidate
@@ -519,6 +524,7 @@ func NewPeerGovernor(cfg PeerGovernorConfig) *PeerGovernor {
 		inboundFlapHistory:      make(map[string]inboundFlapRecord),
 		inboundHostChurn:        make(map[string]inboundHostChurnRecord),
 		networkMismatchDenyList: make(map[string]time.Time),
+		differentChainDenyList:  make(map[string]time.Time),
 		ledgerKnownAddrs:        make(map[string]string),
 		negativeDNS:             make(map[string]time.Time),
 	}
