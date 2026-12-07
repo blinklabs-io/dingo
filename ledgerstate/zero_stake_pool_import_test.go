@@ -75,6 +75,28 @@ func TestAggregatePoolStakeKeepsPoolWithOnlyUnstakedDelegators(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte{0x5a}, 32), rows[0].VrfKeyHash)
 }
 
+// A pool with delegators on both sides of zero has only its staked ones in
+// the UTxO-HD snapshot's credentials; its record's delegator count still
+// covers all of them.
+func TestAggregatePoolStakeCountsUnstakedDelegatorsOfStakedPool(t *testing.T) {
+	t.Parallel()
+
+	poolKey := bytes.Repeat([]byte{0x06}, 28)
+	poolHex := hex.EncodeToString(poolKey)
+	staked := hex.EncodeToString(bytes.Repeat([]byte{0x07}, 28))
+	numDelegators := uint64(4)
+	rows := AggregatePoolStake(&ParsedSnapShot{
+		Stake:       map[string]uint64{staked: 5_000_000},
+		Delegations: map[string][]byte{staked: poolKey},
+		PoolParams: map[string]*ParsedPool{
+			poolHex: {PoolKeyHash: poolKey, NumDelegators: &numDelegators},
+		},
+	}, 9, "mark", 99)
+	require.Len(t, rows, 1)
+	require.Equal(t, uint64(5_000_000), uint64(rows[0].TotalStake))
+	require.Equal(t, uint64(4), rows[0].DelegatorCount)
+}
+
 // NewEpochState.pool-distr holds every pool with a delegator, those at zero
 // stake included; the imported active distribution keeps them.
 func TestActivePoolDistributionSnapshotsKeepsZeroStakePool(t *testing.T) {

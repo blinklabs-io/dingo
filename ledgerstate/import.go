@@ -354,8 +354,10 @@ type ParsedPool struct {
 	LeiosKeyRegistrationEpoch *uint64
 	// NumDelegators is the ledger's count of the accounts delegated to the
 	// pool in a stake snapshot (spssNumDelegators), zero-stake ones
-	// included, or nil when the record does not carry it: the pool
-	// parameters of a cert state or of an older snapshot layout.
+	// included, or nil when the record does not carry it: a plain pool
+	// registration, as a cert state and the three-element
+	// [Stake, Delegations, PoolParams] snapshot layout hold, or a pool
+	// distribution entry.
 	NumDelegators *uint64
 }
 
