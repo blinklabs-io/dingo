@@ -214,13 +214,13 @@ func TestNodeAdapterAccountTransactionsKeepKeyAndScriptCredentialsApart(t *testi
 			})
 		}
 		insertAdapterTransaction(t, raw, tx)
-		for j := len(s.payments) - 1; j >= 0; j-- {
+		for _, p := range slices.Backward(s.payments) {
 			_, err := raw.Exec(`
 INSERT INTO address_transaction (
     payment_key, payment_script, staking_key, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, 0, ?, 0, ?)`,
-				s.payments[j].key, s.payments[j].script, stake, tx.ID, i,
+				p.key, p.script, stake, tx.ID, i,
 			)
 			require.NoError(t, err)
 		}
