@@ -180,6 +180,26 @@ func TestLeiosAnnouncementDuplicateKeepsEarliestReception(t *testing.T) {
 		require.True(t, earliestArrival(t, votes).Equal(earlier))
 	})
 
+	t.Run("while the other copy is recorded but unreported", func(t *testing.T) {
+		t.Parallel()
+		o, votes := newAcceptor(t, freshLedger())
+		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, earlier))
+		header, err := decodeLeiosAnnouncementHeader(raw)
+		require.NoError(t, err)
+		// Hold the reservation as the copy that verified does between
+		// recording the header and reporting its arrival.
+		o.leiosAnnouncementsMu.Lock()
+		o.leiosAnnouncementInFlight[string(header.Hash().Bytes())] =
+			&leiosAnnouncementValidation{}
+		o.leiosAnnouncementsMu.Unlock()
+		// A recorded copy reports its own reception at once: it may be a new
+		// arrival after the vote manager discarded the header, which the
+		// holder's older minimum could not stand in for.
+		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-c", true, nil, later))
+		arrivals := votes.arrivalsSnapshot()
+		require.True(t, arrivals[len(arrivals)-1].arrivedAt.Equal(later))
+	})
+
 	t.Run("while the other copy validates", func(t *testing.T) {
 		t.Parallel()
 		hooked := &hookedLeiosAnnouncementLedger{

@@ -306,7 +306,10 @@ func validateLeiosNotifyVoteOffer(m *oleiosnotify.MsgVotesOffer) error {
 // reserveLeiosAnnouncementValidation reserves the validation of the header
 // key, received at receivedAt. A copy of a header that another copy is still
 // validating returns errLeiosAnnouncementInFlight; its receivedAt is kept with
-// that reservation, so the copy that verifies reports the earlier time.
+// that reservation, so the copy that verifies reports the earlier time. A
+// copy of a header already recorded is known, even while the copy that
+// recorded it has not reported yet: it verified, so this copy reports its own
+// reception.
 func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 	key string,
 	ebHash lcommon.Blake2b256,
@@ -316,33 +319,25 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 ) (bool, func(), error) {
 	o.leiosAnnouncementsMu.Lock()
 	validation, inFlight := o.leiosAnnouncementInFlight[key]
-	// The key is the header hash, so a copy that joins the reservation is the
-	// header being validated.
-	joinValidation := func() (bool, func(), error) {
+	if previous, exists := o.leiosAnnouncements[key]; exists {
+		o.leiosAnnouncementsMu.Unlock()
+		if previous.ebHash == ebHash && previous.ebSize == ebSize &&
+			bytes.Equal(previous.headerRaw, headerRaw) {
+			return true, nil, nil
+		}
+		return false, nil, errors.New(
+			"announcement is inconsistent with a previously observed ranking block",
+		)
+	}
+	if inFlight {
+		// The key is the header hash, so this copy is the header being
+		// validated.
 		if !receivedAt.IsZero() && (validation.earliest.IsZero() ||
 			receivedAt.Before(validation.earliest)) {
 			validation.earliest = receivedAt
 		}
 		o.leiosAnnouncementsMu.Unlock()
 		return true, nil, errLeiosAnnouncementInFlight
-	}
-	if previous, exists := o.leiosAnnouncements[key]; exists {
-		if previous.ebHash == ebHash && previous.ebSize == ebSize &&
-			bytes.Equal(previous.headerRaw, headerRaw) {
-			if inFlight {
-				// Recorded, but its arrival is not reported yet.
-				return joinValidation()
-			}
-			o.leiosAnnouncementsMu.Unlock()
-			return true, nil, nil
-		}
-		o.leiosAnnouncementsMu.Unlock()
-		return false, nil, errors.New(
-			"announcement is inconsistent with a previously observed ranking block",
-		)
-	}
-	if inFlight {
-		return joinValidation()
 	}
 	if len(
 		o.leiosAnnouncementInFlight,

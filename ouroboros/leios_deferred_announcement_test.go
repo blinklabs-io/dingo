@@ -341,16 +341,21 @@ func TestDeferredLeiosAnnouncementRetryKeepsEntryWhileCopyValidates(
 	}
 }
 
-// TestDeferredLeiosAnnouncementRetryKeepsEntryUntilArrivalReported covers the
-// window in which a verified copy is recorded but its arrival is not reported.
-func TestDeferredLeiosAnnouncementRetryKeepsEntryUntilArrivalReported(
+// TestDeferredLeiosAnnouncementRetryReportsWhileArrivalUnreported covers a
+// retry in the window in which a verified copy is recorded but its arrival is
+// not reported yet. The header verified, so the retried copy reports its own
+// reception at once and its deferred entry goes.
+func TestDeferredLeiosAnnouncementRetryReportsWhileArrivalUnreported(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+	votes := &fakeLeiosVoteHandler{}
+	require.NoError(t, o.SetLeiosVotes(votes))
 	raw := headerFor(1)
-	require.Error(t, o.acceptLeiosAnnouncement(raw, "peer-a"))
+	first := time.Now().Add(-time.Hour)
+	require.Error(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first))
 	announcementLedger.err = nil
 	require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-b"))
 
@@ -362,12 +367,10 @@ func TestDeferredLeiosAnnouncementRetryKeepsEntryUntilArrivalReported(
 	o.leiosAnnouncementsMu.Lock()
 	o.leiosAnnouncementInFlight[key] = &leiosAnnouncementValidation{}
 	o.leiosAnnouncementsMu.Unlock()
-	o.retryDeferredLeiosAnnouncements()
-	require.Equal(t, 1, deferredLeiosAnnouncementsFrom(o, "peer-a"))
-
-	o.leiosAnnouncementsMu.Lock()
-	delete(o.leiosAnnouncementInFlight, key)
-	o.leiosAnnouncementsMu.Unlock()
+	reported := len(votes.arrivalsSnapshot())
 	o.retryDeferredLeiosAnnouncements()
 	require.Zero(t, deferredLeiosAnnouncementsFrom(o, "peer-a"))
+	arrivals := votes.arrivalsSnapshot()
+	require.Len(t, arrivals, reported+1)
+	require.True(t, arrivals[reported].arrivedAt.Equal(first))
 }
