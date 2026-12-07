@@ -17,6 +17,7 @@ package ledgerstate
 import (
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -44,5 +45,38 @@ func TestPoolImportModelsKeepsRelayType(t *testing.T) {
 	} {
 		require.NotNil(t, reg.Relays[i].Type, "relay %d type", i)
 		require.Equal(t, want, *reg.Relays[i].Type, "relay %d type", i)
+	}
+}
+
+// TestPoolImportModelsEmptyRelayHostname covers a name relay whose DNS name is
+// empty. The ledger accepts a zero-length DnsName and encodes it as the empty
+// text string, so the stored relay must encode the same constructor and the
+// same empty name rather than being rejected for a missing hostname.
+func TestPoolImportModelsEmptyRelayHostname(t *testing.T) {
+	t.Parallel()
+	port := uint32(3001)
+	pool := ParsedPool{
+		PoolKeyHash: make([]byte, lcommon.Blake2b224Size),
+		VrfKeyHash:  make([]byte, lcommon.Blake2b256Size),
+		Relays: []ParsedRelay{
+			{Type: lcommon.PoolRelayTypeSingleHostName},
+			{Type: lcommon.PoolRelayTypeSingleHostName, Port: uint16(port)},
+			{Type: lcommon.PoolRelayTypeMultiHostName},
+		},
+	}
+	_, reg := poolImportModels(pool, 1)
+	require.Len(t, reg.Relays, 3)
+	// [1, null, ""], [1, 3001, ""] and [2, ""]
+	want := [][]byte{
+		{0x83, 0x01, 0xf6, 0x60},
+		{0x83, 0x01, 0x19, 0x0b, 0xb9, 0x60},
+		{0x82, 0x02, 0x60},
+	}
+	for i, stored := range reg.Relays {
+		relay, err := stored.LedgerRelay()
+		require.NoError(t, err, "relay %d", i)
+		got, err := cbor.Encode(relay)
+		require.NoError(t, err, "relay %d", i)
+		require.Equal(t, want[i], got, "relay %d", i)
 	}
 }

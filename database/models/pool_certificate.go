@@ -170,10 +170,6 @@ func (r PoolRegistrationRelay) LedgerRelay() (lcommon.PoolRelay, error) {
 		port := uint32(r.Port)
 		ret.Port = &port
 	}
-	if r.Hostname != "" {
-		hostname := r.Hostname
-		ret.Hostname = &hostname
-	}
 	switch {
 	case r.Type != nil:
 		ret.Type = *r.Type
@@ -184,13 +180,18 @@ func (r PoolRegistrationRelay) LedgerRelay() (lcommon.PoolRelay, error) {
 	case r.Hostname != "":
 		ret.Type = lcommon.PoolRelayTypeMultiHostName
 	}
+	// A name constructor always carries its name: the ledger's DnsName may be
+	// empty, and it still encodes as the empty text string.
+	hostname := r.Hostname
 	switch ret.Type {
 	case lcommon.PoolRelayTypeSingleHostAddress:
-		ret.Hostname = nil
 		ret.Ipv4 = r.Ipv4
 		ret.Ipv6 = r.Ipv6
+	case lcommon.PoolRelayTypeSingleHostName:
+		ret.Hostname = &hostname
 	case lcommon.PoolRelayTypeMultiHostName:
 		ret.Port = nil
+		ret.Hostname = &hostname
 	}
 	return ret, nil
 }
