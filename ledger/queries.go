@@ -1330,9 +1330,9 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // their delegators as GetAccountsByCredentialAtSlot reads accounts), and
 // ShelleyGetProposalsQuery (the proposals and votes as at's epoch began, from
 // the lifecycle and vote slots, a vote changed since read through the state
-// journal), ShelleyDRepStakeDistrQuery, ShelleySPOStakeDistrQuery and
-// ShelleyFuturePParamsQuery (read from the governance boundary snapshot of
-// at's epoch as the chain stood at at.Slot), ShelleyStakePoolDefaultVoteQuery
+// journal), ShelleyDRepStakeDistrQuery and ShelleySPOStakeDistrQuery (read
+// from the governance boundary snapshot of at's epoch as the chain stood at
+// at.Slot), ShelleyStakePoolDefaultVoteQuery
 // (the pool registration effective at at and the reward account as
 // GetAccountsByCredentialAtSlot reads it), and
 // ShelleyLeiosCommitteeQuery (queryShelleyLeiosCommittee: the committees of
@@ -1373,7 +1373,8 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // fail with ErrQueryNotAnswered when it is not.
 //
 // Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
-// ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery and, when it lists
+// ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
+// ShelleyFuturePParamsQuery and, when it lists
 // every registered account, ShelleyDRepDelegationsQuery. A pinned
 // point is answered when it is the current tip, which is what a reopened view
 // names while the chain has not advanced, and any other point is refused with
@@ -1386,9 +1387,7 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // the whole epoch state in the ledger's encoding; and ShelleyGovStateQuery,
 // but only while a governance action exists, now or in the epoch-start
 // snapshot, because the reply does not encode the ratification outcome;
-// ShelleyGetRatifyStateQuery and ShelleyFuturePParamsQuery when the boundary
-// ratified an action the recorded state does not follow through (outside the
-// epoch a snapshot import began in); ShelleySPOStakeDistrQuery when a
+// ShelleySPOStakeDistrQuery when a
 // proposal was pending at a boundary that did not record the pool
 // distribution with its deposit; and the queries reading the
 // governance boundary snapshot when the live UTxO set does not hold it. Also

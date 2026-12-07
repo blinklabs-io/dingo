@@ -16,15 +16,18 @@ package ledger
 
 import (
 	"encoding/hex"
+	"math/big"
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
 )
@@ -228,23 +231,133 @@ func TestQueryShelleyRatifyState(t *testing.T) {
 	require.False(t, reply.State.Delayed)
 }
 
-func TestQueryShelleyRatifyStateRefusesARatifiedAction(t *testing.T) {
+// seedRatifiedAction stores a proposal submitted before the epoch with the
+// given action body.
+func seedRatifiedAction(
+	t *testing.T,
+	db *database.Database,
+	marker byte,
+	actionType lcommon.GovActionType,
+	action any,
+) *models.GovernanceProposal {
+	t.Helper()
+	proposal := seedProposalAt(t, db, marker, 50)
+	body, err := cbor.Encode(action)
+	require.NoError(t, err)
+	proposal.ActionType = uint8(actionType)
+	proposal.GovActionCbor = body
+	require.NoError(t, seedDB(t, db).SetGovernanceProposal(
+		t.Context(), proposal, nil,
+	))
+	return proposal
+}
+
+// TestQueryShelleyRatifyStateAppliesTheRatifiedActions completes the pulser
+// as ENACT does: each ratified action's body changes the enact state in
+// ratification order, the enacted actions carry the votes they had when the
+// epoch began, and the treasury a completed pass leaves is zero.
+func TestQueryShelleyRatifyStateAppliesTheRatifiedActions(t *testing.T) {
 	t.Parallel()
 
-	epoch := models.Epoch{EpochId: 1, StartSlot: 100}
-	ls, _ := newGovStateLedger(t, epoch)
+	epoch := models.Epoch{
+		EpochId: 1, StartSlot: 100, EraId: eras.ConwayEraDesc.Id,
+	}
+	ls, db := newGovStateLedger(t, epoch)
+	maxTxSize := uint(20_000)
+	change := seedRatifiedAction(t, db, 0x41,
+		lcommon.GovActionTypeParameterChange,
+		&conway.ConwayParameterChangeGovAction{
+			Type: uint(lcommon.GovActionTypeParameterChange),
+			ParamUpdate: conway.ConwayProtocolParameterUpdate{
+				MaxTxSize: &maxTxSize,
+			},
+		},
+	)
+	voter := stakeCred28(0x61)
+	seedDRepVote(t, db, change, voter, models.VoteYes, 60, 60)
+	seedDRepVote(t, db, change, stakeCred28(0x62), models.VoteNo, 150, 150)
+	withdrawalAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeNoneKey, lcommon.AddressNetworkTestnet,
+		nil, stakeCred28(0x71),
+	)
+	require.NoError(t, err)
+	withdrawal := seedRatifiedAction(t, db, 0x51,
+		lcommon.GovActionTypeTreasuryWithdrawal,
+		&lcommon.TreasuryWithdrawalGovAction{
+			Type:        uint(lcommon.GovActionTypeTreasuryWithdrawal),
+			Withdrawals: map[*lcommon.Address]uint64{&withdrawalAddr: 7},
+		},
+	)
+	constitution := seedRatifiedAction(t, db, 0x31,
+		lcommon.GovActionTypeNewConstitution,
+		&lcommon.NewConstitutionGovAction{
+			Type: uint(lcommon.GovActionTypeNewConstitution),
+			Constitution: struct {
+				cbor.StructAsArray
+				Anchor     lcommon.GovAnchor
+				ScriptHash []byte
+			}{Anchor: lcommon.GovAnchor{Url: "https://example.com/new.txt"}},
+		},
+	)
+	ref := func(p *models.GovernanceProposal) models.GovernanceActionRef {
+		return models.GovernanceActionRef{
+			TxHash: p.TxHash, ActionIndex: p.ActionIndex,
+		}
+	}
 	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
 		&models.GovernanceBoundarySnapshot{
 			Epoch:        epoch.EpochId,
 			BoundarySlot: epoch.StartSlot,
-			Ratified: []models.GovernanceActionRef{{
-				TxHash: repeatedBytes(32, 0xaa),
-			}},
+			Ratified: []models.GovernanceActionRef{
+				ref(change), ref(withdrawal), ref(constitution),
+			},
+			Delayed: true,
 		},
 		nil,
 	))
-	err := queryErr(t, ls, &olocalstatequery.ShelleyGetRatifyStateQuery{})
-	require.ErrorIs(t, err, ErrQueryNotAnswered)
+
+	wire := queryWire(t, ls, &olocalstatequery.ShelleyGetRatifyStateQuery{})
+	raw, err := hex.DecodeString(wire)
+	require.NoError(t, err)
+	var reply struct {
+		cbor.StructAsArray
+		State olocalstatequery.RatifyStateResult
+	}
+	_, err = cbor.Decode(raw, &reply)
+	require.NoError(t, err)
+	state := reply.State
+	require.Len(t, state.Enacted, 3)
+	for i, p := range []*models.GovernanceProposal{
+		change, withdrawal, constitution,
+	} {
+		require.Equal(t, p.TxHash, state.Enacted[i].Id.TransactionId[:])
+	}
+	require.Equal(t, drepVoteMap(voter, models.VoteYes), state.Enacted[0].DRepVotes)
+	require.True(t, state.Delayed)
+	require.Zero(t, state.EnactState.Treasury)
+	require.Equal(t, map[olocalstatequery.StakeCredential]uint64{
+		{Tag: 0, Bytes: lcommon.NewBlake2b224(stakeCred28(0x71))}: 7,
+	}, state.EnactState.Withdrawals)
+	require.Equal(t,
+		"https://example.com/new.txt", state.EnactState.Constitution.Anchor.Url,
+	)
+	var pparams conway.ConwayProtocolParameters
+	_, err = cbor.Decode(state.EnactState.CurPParams, &pparams)
+	require.NoError(t, err)
+	require.Equal(t, maxTxSize, pparams.MaxTxSize)
+	var roots olocalstatequery.PrevGovActionIds
+	_, err = cbor.Decode(state.EnactState.PrevActionIds, &roots)
+	require.NoError(t, err)
+	require.NotNil(t, roots.ParameterChange)
+	require.Equal(t, change.TxHash, roots.ParameterChange.TransactionId[:])
+	require.NotNil(t, roots.Constitution)
+	require.Equal(t, constitution.TxHash, roots.Constitution.TransactionId[:])
+
+	// The next boundary adopts the changed parameters.
+	future := queryWire(t, ls, &olocalstatequery.ShelleyFuturePParamsQuery{})
+	require.Equal(t,
+		"8181"+hex.EncodeToString(state.EnactState.CurPParams), future,
+	)
 }
 
 func TestQueryShelleyRatifyStateAnswersTheImportedState(t *testing.T) {
@@ -271,7 +384,9 @@ func TestQueryShelleyRatifyStateAnswersTheImportedState(t *testing.T) {
 func TestQueryShelleyFuturePParams(t *testing.T) {
 	t.Parallel()
 
-	epoch := models.Epoch{EpochId: 1, StartSlot: 100}
+	epoch := models.Epoch{
+		EpochId: 1, StartSlot: 100, EraId: eras.ConwayEraDesc.Id,
+	}
 	ls, db := newGovStateLedger(t, epoch)
 	info := seedProposalAt(t, db, 0x41, 50)
 	save := func(snapshot models.GovernanceBoundarySnapshot) {
@@ -291,18 +406,6 @@ func TestQueryShelleyFuturePParams(t *testing.T) {
 		}},
 	})
 	require.Equal(t, "8180", queryWire(t, ls, query))
-
-	change := seedProposalAt(t, db, 0x51, 50)
-	change.ActionType = uint8(lcommon.GovActionTypeParameterChange)
-	require.NoError(t, seedDB(t, db).SetGovernanceProposal(
-		t.Context(), change, nil,
-	))
-	save(models.GovernanceBoundarySnapshot{
-		Ratified: []models.GovernanceActionRef{{
-			TxHash: change.TxHash, ActionIndex: change.ActionIndex,
-		}},
-	})
-	require.ErrorIs(t, queryErr(t, ls, query), ErrQueryNotAnswered)
 
 	// Within the epoch an import began in, the imported FuturePParams
 	// answers: a definite update is Just its parameters.
@@ -459,4 +562,75 @@ func TestEncodeDRepDelegationsUsesIndefiniteLengthAboveThreshold(
 		wire, "bf"+"8200581c"+strings.Repeat("00", 28)+"d901029f",
 	), wire)
 	require.True(t, strings.HasSuffix(wire, "d9010280ff"), wire)
+}
+
+// TestQueryShelleyRatifyStateAppliesCommitteeAndHardFork covers the two
+// delaying actions that rewrite the committee and the protocol version.
+func TestQueryShelleyRatifyStateAppliesCommitteeAndHardFork(t *testing.T) {
+	t.Parallel()
+
+	epoch := models.Epoch{
+		EpochId: 1, StartSlot: 100, EraId: eras.ConwayEraDesc.Id,
+	}
+	ratifyWith := func(
+		actionType lcommon.GovActionType,
+		action any,
+	) olocalstatequery.RatifyStateResult {
+		ls, db := newGovStateLedger(t, epoch)
+		p := seedRatifiedAction(t, db, 0x41, actionType, action)
+		require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+			&models.GovernanceBoundarySnapshot{
+				Epoch:        epoch.EpochId,
+				BoundarySlot: epoch.StartSlot,
+				Ratified: []models.GovernanceActionRef{{
+					TxHash: p.TxHash, ActionIndex: p.ActionIndex,
+				}},
+				Delayed: true,
+			},
+			nil,
+		))
+		raw, err := hex.DecodeString(queryWire(
+			t, ls, &olocalstatequery.ShelleyGetRatifyStateQuery{},
+		))
+		require.NoError(t, err)
+		var reply struct {
+			cbor.StructAsArray
+			State olocalstatequery.RatifyStateResult
+		}
+		_, err = cbor.Decode(raw, &reply)
+		require.NoError(t, err)
+		return reply.State
+	}
+
+	member := lcommon.Credential{
+		CredType:   lcommon.CredentialTypeScriptHash,
+		Credential: lcommon.NewBlake2b224(stakeCred28(0x81)),
+	}
+	state := ratifyWith(lcommon.GovActionTypeUpdateCommittee,
+		&lcommon.UpdateCommitteeGovAction{
+			Type:        uint(lcommon.GovActionTypeUpdateCommittee),
+			Credentials: []lcommon.Credential{},
+			CredEpochs:  map[*lcommon.Credential]uint64{&member: 90},
+			Quorum:      cbor.Rat{Rat: big.NewRat(2, 3)},
+		},
+	)
+	var committee []olocalstatequery.Committee
+	_, err := cbor.Decode(state.EnactState.Committee, &committee)
+	require.NoError(t, err)
+	require.Len(t, committee, 1)
+	require.Equal(t, map[olocalstatequery.StakeCredential]uint64{
+		{Tag: 1, Bytes: member.Credential}: 90,
+	}, committee[0].Members)
+	require.Equal(t, big.NewRat(2, 3), committee[0].Threshold.Rat)
+
+	hardFork := &lcommon.HardForkInitiationGovAction{
+		Type: uint(lcommon.GovActionTypeHardForkInitiation),
+	}
+	hardFork.ProtocolVersion.Major = 11
+	state = ratifyWith(lcommon.GovActionTypeHardForkInitiation, hardFork)
+	var pparams conway.ConwayProtocolParameters
+	_, err = cbor.Decode(state.EnactState.CurPParams, &pparams)
+	require.NoError(t, err)
+	require.Equal(t, uint(11), pparams.ProtocolVersion.Major)
+	require.Equal(t, uint(0), pparams.ProtocolVersion.Minor)
 }

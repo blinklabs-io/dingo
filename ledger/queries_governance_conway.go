@@ -36,11 +36,6 @@ const (
 	// of the query point's epoch.
 	missingBoundarySnapshot = "the governance boundary snapshot of the " +
 		"epoch, which the live UTxO set does not hold"
-	// missingRatifiedEnactState is what GetRatifyState and
-	// GetFuturePParams report when the boundary ratified an action: the
-	// enact state the ratified actions produce is not recorded.
-	missingRatifiedEnactState = "the enact state the actions ratified at " +
-		"the boundary produce, which is not recorded"
 	// missingProposalDepositStake is what the queries reading the pulser's
 	// pool distribution report for a boundary that did not record it while
 	// a governance action was pending.
@@ -322,13 +317,9 @@ func encodePoolCoinMap(
 
 // queryShelleyRatifyState answers GetRatifyState with the outcome of the
 // ratification the DRep pulser runs over the snapshot the boundary that
-// opened the epoch took. Within the epoch a snapshot import began in, that
-// is the ratify state the imported pulser holds. Otherwise, when the boundary
-// ratified nothing, it is the enact state as the epoch began with the
-// treasury zeroed, as the ratification pass leaves it, no enacted actions, the
-// actions the boundary found expired and no delay. When the boundary
-// ratified an action the enact state it produces is not recorded, so the
-// query fails with ErrQueryNotAnswered.
+// opened the epoch took, which Dingo decides at that boundary. Within the
+// epoch a snapshot import began in, it is the ratify state the imported
+// pulser holds.
 func (ls *LedgerState) queryShelleyRatifyState(
 	ctx context.Context,
 	at QueryPoint,
@@ -347,72 +338,22 @@ func (ls *LedgerState) queryShelleyRatifyState(
 	if len(snapshot.ImportedRatifyState) > 0 {
 		return []any{cbor.RawMessage(snapshot.ImportedRatifyState)}, nil
 	}
-	if len(snapshot.Ratified) > 0 || snapshot.Delayed {
-		return nil, queryNotAnswered(
-			"GetRatifyState", missingRatifiedEnactState,
-		)
-	}
-	enactState, err := ls.startingEnactState(ctx, at, txn, epoch)
+	outcome, err := ls.epochRatifyOutcome(ctx, at, txn, epoch, snapshot)
 	if err != nil {
 		return nil, err
 	}
-	expired, err := encodeGovActionIdSet(snapshot.Expired)
+	ratifyState, err := outcome.ratifyState()
 	if err != nil {
 		return nil, err
 	}
-	ratifyState, err := cbor.Encode([]any{
-		enactState,
-		[]olocalstatequery.GovActionState{},
-		expired,
-		false,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode ratify state: %w", err)
-	}
-	return []any{cbor.RawMessage(ratifyState)}, nil
-}
-
-// startingEnactState encodes the enact state a ratification pass over the
-// epoch starts from, with the treasury and withdrawals a pass that ratifies
-// nothing leaves. The committee, constitution, roots and protocol parameters
-// change only at a boundary, so the ones at the tip are those of the epoch.
-func (ls *LedgerState) startingEnactState(
-	ctx context.Context,
-	at QueryPoint,
-	txn ledgerdb.Txn,
-	epoch models.Epoch,
-) (cbor.RawMessage, error) {
-	roots, err := ls.govStateRoots(ctx, txn)
-	if err != nil {
-		return nil, err
-	}
-	committee, err := ls.govStateCommittee(ctx, txn)
-	if err != nil {
-		return nil, err
-	}
-	committeeRaw, err := olocalstatequery.EncodeCommittee(committee)
-	if err != nil {
-		return nil, fmt.Errorf("encode committee: %w", err)
-	}
-	constitution, err := ls.govStateConstitution(txn)
-	if err != nil {
-		return nil, err
-	}
-	current, prev, err := ls.govStatePParams(ctx, at, txn, epoch)
-	if err != nil {
-		return nil, err
-	}
-	return encodeEnactState(committeeRaw, constitution, current, prev, roots)
+	return []any{ratifyState}, nil
 }
 
 // queryShelleyFuturePParams answers GetFuturePParams with the protocol
 // parameters the next boundary adopts, if any. The reference predicts them
-// from the ratification outcome of the epoch: they are the enact state's
-// parameters when an accepted action changes them, and none otherwise.
-// Within the epoch a snapshot import began in, the imported value is
-// answered. Otherwise, when the boundary ratified a parameter change or hard
-// fork, the parameters it produces are not recorded, so the query fails with
-// ErrQueryNotAnswered.
+// from the epoch's ratification outcome: they are the enact state's
+// parameters when an enacted action changes them, and none otherwise.
+// Within the epoch a snapshot import began in, the imported value answers.
 func (ls *LedgerState) queryShelleyFuturePParams(
 	ctx context.Context,
 	at QueryPoint,
@@ -420,29 +361,29 @@ func (ls *LedgerState) queryShelleyFuturePParams(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	_, snapshot, err := ls.epochBoundarySnapshot(txn, at, "GetFuturePParams")
+	at, err := ls.tipQueryPoint(txn, at, "the future protocol parameters")
+	if err != nil {
+		return nil, err
+	}
+	epoch, snapshot, err := ls.epochBoundarySnapshot(txn, at, "GetFuturePParams")
 	if err != nil {
 		return nil, err
 	}
 	if len(snapshot.FuturePParams) > 0 {
 		return importedFuturePParams(snapshot.FuturePParams)
 	}
-	for _, ref := range snapshot.Ratified {
-		proposal, err := ls.ledgerDB().GetGovernanceProposal(
-			ctx, ref.TxHash, ref.ActionIndex, txn,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("get ratified proposal: %w", err)
-		}
-		if proposal == nil ||
-			proposal.ActionType == uint8(lcommon.GovActionTypeParameterChange) ||
-			proposal.ActionType == uint8(lcommon.GovActionTypeHardForkInitiation) {
-			return nil, queryNotAnswered(
-				"GetFuturePParams", missingRatifiedEnactState,
-			)
-		}
+	outcome, err := ls.epochRatifyOutcome(ctx, at, txn, epoch, snapshot)
+	if err != nil {
+		return nil, err
 	}
-	return []any{[]any{}}, nil
+	pparams, ok, err := outcome.futurePParams()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return []any{[]any{}}, nil
+	}
+	return []any{[]any{pparams}}, nil
 }
 
 // importedFuturePParams answers GetFuturePParams from the ledger's
