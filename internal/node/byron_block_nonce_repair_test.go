@@ -15,6 +15,7 @@
 package node
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -232,6 +233,23 @@ func TestRepairByronBlockNoncesRetriesWithoutEpochs(t *testing.T) {
 
 	require.Error(t, repairByronBlockNonces(
 		t.Context(), consensusOf(t, db), db, repairTip(blk), nil,
+	))
+	done, err := db.GetSyncState(byronBlockNonceRepairSyncKey, nil)
+	require.NoError(t, err)
+	require.Empty(t, done)
+}
+
+// A tip the ledger's chain does not reach leaves the repair unrecorded: the
+// scan passed the tip's slot without meeting the tip.
+func TestRepairByronBlockNoncesRetriesWhenTipIsNotReached(t *testing.T) {
+	t.Parallel()
+	db := newIndexerTestDB(t)
+	blocks := byronRepairChain(t, db)
+	tip := repairTip(blocks[1])
+	tip.Hash = bytes.Repeat([]byte{0x5c}, 32)
+
+	require.Error(t, repairByronBlockNonces(
+		t.Context(), consensusOf(t, db), db, tip, nil,
 	))
 	done, err := db.GetSyncState(byronBlockNonceRepairSyncKey, nil)
 	require.NoError(t, err)

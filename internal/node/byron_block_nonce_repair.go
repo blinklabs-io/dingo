@@ -122,6 +122,11 @@ func addMissingByronBlockNonces(
 	epochIdx := 0
 	var lastEpoch uint64
 	first := true
+	// The scan is complete only when it stops at the tip or at the first
+	// block of an era with a nonce. Running out of blocks, or passing the tip
+	// slot without meeting the tip, means the ledger's chain is not the one
+	// the IndexerDB indexed, and the repair must not be recorded.
+	complete := false
 	for {
 		res, err := it.NextRaw()
 		if err != nil {
@@ -147,6 +152,7 @@ func addMissingByronBlockNonces(
 			)
 		}
 		if era.CalculateEtaVFunc != nil {
+			complete = true
 			break
 		}
 		pending = append(pending, byronBlockNonceRow{
@@ -159,6 +165,7 @@ func addMissingByronBlockNonces(
 		// An epoch boundary block shares its slot with the first main block
 		// of its epoch, so the slot alone does not end the range at the tip.
 		if bytes.Equal(res.Hash, tip.Hash) {
+			complete = true
 			break
 		}
 		if len(pending) == byronBlockNonceRepairBatch {
@@ -171,6 +178,12 @@ func addMissingByronBlockNonces(
 		if err := flush(); err != nil {
 			return added, err
 		}
+	}
+	if !complete {
+		return added, fmt.Errorf(
+			"Byron block scan ended before the IndexerDB tip at slot %d",
+			tip.Slot,
+		)
 	}
 	return added, nil
 }
