@@ -314,3 +314,76 @@ func TestDenyDifferentChainPeerCoversLedgerRelayHostname(t *testing.T) {
 	pg.mu.Unlock()
 	require.Equal(t, 1, known)
 }
+
+// The transport can close, and the close handler clear the peer's
+// connection, before verification reports the different genesis. The
+// denial must still be recorded against the peer that held the connection,
+// so its pending redial stops, without touching a topology peer or a peer
+// that has already reconnected.
+func TestDenyDifferentChainPeerAfterConnectionClosed(t *testing.T) {
+	t.Parallel()
+
+	newPG := func() *PeerGovernor {
+		return NewPeerGovernor(PeerGovernorConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		})
+	}
+	closeFirst := func(
+		pg *PeerGovernor,
+		closed connmanager.ConnectionClosedEvent,
+	) {
+		pg.handleConnectionClosedEvent(event.NewEvent(
+			connmanager.ConnectionClosedEventType, closed,
+		))
+	}
+
+	t.Run("discovered peer", func(t *testing.T) {
+		t.Parallel()
+		pg := newPG()
+		peer, closed := newDifferentChainTestPeer(pg, PeerSourceP2PGossip)
+		closeFirst(pg, closed)
+
+		require.True(t, pg.DenyDifferentChainPeer(closed.ConnectionId))
+		pg.mu.Lock()
+		denied := pg.isPeerDeniedLocked(peer)
+		pg.mu.Unlock()
+		require.True(t, denied,
+			"the pending redial must find the peer denied")
+	})
+
+	t.Run("topology peer", func(t *testing.T) {
+		t.Parallel()
+		pg := newPG()
+		peer, closed := newDifferentChainTestPeer(
+			pg, PeerSourceTopologyLocalRoot,
+		)
+		closeFirst(pg, closed)
+
+		require.False(t, pg.DenyDifferentChainPeer(closed.ConnectionId))
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		require.False(t, pg.isPeerDeniedLocked(peer))
+		require.Empty(t, pg.differentChainDenyList)
+	})
+
+	t.Run("peer already reconnected", func(t *testing.T) {
+		t.Parallel()
+		pg := newPG()
+		peer, closed := newDifferentChainTestPeer(pg, PeerSourceP2PGossip)
+		closeFirst(pg, closed)
+		replacement := outboundTestConnId()
+		replacement.LocalAddr = &net.TCPAddr{
+			IP:   net.ParseIP("192.168.12.201"),
+			Port: 3006,
+		}
+		pg.mu.Lock()
+		peer.Connection = &PeerConnection{Id: replacement, IsClient: true}
+		pg.mu.Unlock()
+
+		require.False(t, pg.DenyDifferentChainPeer(closed.ConnectionId))
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		require.False(t, pg.isPeerDeniedLocked(peer))
+		require.Empty(t, pg.differentChainDenyList)
+	})
+}

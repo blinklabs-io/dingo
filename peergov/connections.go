@@ -1478,6 +1478,8 @@ func (p *PeerGovernor) denyNetworkMagicMismatch(
 // It reports whether a denial was recorded. Peers that came from the topology
 // (local root, public root, bootstrap) are the operator's choice and are never
 // denied this way, and a connection that maps to no known peer is left alone.
+// If the connection already closed, the peer at its remote address that holds
+// no connection is denied, so a redial already pending stops.
 // The denial is kept in its own list, which topology peers are exempt from
 // even when they share an endpoint with the denied peer.
 //
@@ -1489,6 +1491,12 @@ func (p *PeerGovernor) DenyDifferentChainPeer(
 ) bool {
 	p.mu.Lock()
 	idx := p.peerIndexByConnId(connId)
+	if idx == -1 {
+		// The transport may have closed first, and the close handler
+		// cleared the peer's connection; its pending redial still checks
+		// the denial.
+		idx = p.peerIndexByClosedConnLocked(connId)
+	}
 	if idx == -1 || p.peers[idx] == nil ||
 		p.isTopologyPeer(p.peers[idx].Source) {
 		p.mu.Unlock()
@@ -1530,6 +1538,33 @@ func (p *PeerGovernor) DenyDifferentChainPeer(
 		"deny_duration", p.config.NetworkMismatchDenyDuration,
 	)
 	return true
+}
+
+// peerIndexByClosedConnLocked finds the peer that held connId after the
+// close handler cleared its connection: a peer at the connection's remote
+// address that holds no connection. A peer that has already reconnected holds
+// a newer connection and is not matched. It returns -1 when there is none.
+// This method assumes the mutex is already held by the caller.
+func (p *PeerGovernor) peerIndexByClosedConnLocked(
+	connId ouroboros.ConnectionId,
+) int {
+	if connId.RemoteAddr == nil {
+		return -1
+	}
+	remoteAddress := connId.RemoteAddr.String()
+	remoteNormalized := connmanager.NormalizePeerAddr(remoteAddress)
+	remoteHostnameNormalized := p.normalizeAddress(remoteAddress)
+	for i, peer := range p.peers {
+		if peer == nil || peer.Connection != nil {
+			continue
+		}
+		if peer.NormalizedAddress == remoteNormalized ||
+			peer.NormalizedAddress == remoteHostnameNormalized ||
+			p.normalizeAddress(peer.Address) == remoteHostnameNormalized {
+			return i
+		}
+	}
+	return -1
 }
 
 func (p *PeerGovernor) addNetworkMismatchDenyKeysLocked(
