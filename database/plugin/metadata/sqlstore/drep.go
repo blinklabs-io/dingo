@@ -862,14 +862,14 @@ func (s *Store) GetDRepVotingPowerBatch(
 			ret[key] += amount
 		}
 	}
-	delegated, err := delegatedDReps[string](
-		s, ctx, db, "drep", values, expiryEpoch,
-	)
-	if err != nil {
-		return nil, err
+	candidates := make(map[string]any, len(credentials))
+	for i := range credentials {
+		candidates[credentials[i].MapKey()] = credentials[i].Key
 	}
-	for key := range requested {
-		markDelegated(ret, key, delegated)
+	if err := keepDelegatedZeroPower(
+		s, ctx, db, ret, candidates, "drep", expiryEpoch,
+	); err != nil {
+		return nil, err
 	}
 	return ret, nil
 }
@@ -967,36 +967,68 @@ func (s *Store) addPendingDRepTypeCredits(
 			ret[drepType] += amount
 		}
 	}
-	delegated, err := delegatedDReps[uint64](
-		s, ctx, db, "drep_type", values, expiryEpoch,
-	)
-	if err != nil {
-		return nil, err
-	}
+	candidates := make(map[uint64]any, len(drepTypes))
 	for _, drepType := range drepTypes {
-		markDelegated(ret, drepType, delegated)
+		candidates[drepType] = drepType
+	}
+	if err := keepDelegatedZeroPower(
+		s, ctx, db, ret, candidates, "drep_type", expiryEpoch,
+	); err != nil {
+		return nil, err
 	}
 	return ret, nil
 }
 
-// markDelegated makes key present in ret exactly when a counted account
-// delegates to it. drep_voting_power keeps a row at zero after its last
-// delegator leaves, and a delegator holding no stake adds nothing to it, so
-// neither the row nor its power tells a DRep with zero-stake delegators from
-// one with none; the ledger's DRep distribution lists the first at 0 and
-// omits the second.
-func markDelegated[K comparable](
+// keepDelegatedZeroPower makes each candidate key whose power in ret is zero
+// present exactly when a counted account delegates to it; candidates maps a
+// key to the value filterCol matches it by. drep_voting_power keeps a row at
+// zero after its last delegator leaves, and a delegator holding no stake adds
+// nothing to it, so neither the row nor its power tells a DRep with zero-stake
+// delegators from one with none; the ledger's DRep distribution lists the
+// first at 0 and omits the second. A key with positive power already has a
+// counted delegator, so only zero-power keys are read: the read visits every
+// delegator of the DReps it names, and the tally asks for every active DRep.
+func keepDelegatedZeroPower[K string | uint64](
+	s *Store,
+	ctx context.Context,
+	db queryer,
 	ret map[K]uint64,
-	key K,
-	delegated map[K]struct{},
-) {
-	if _, ok := delegated[key]; ok {
-		ret[key] += 0
-		return
+	candidates map[K]any,
+	filterCol string,
+	expiryEpoch uint64,
+) error {
+	var zero []K
+	var values []any
+	seen := make(map[string]struct{}, len(candidates))
+	for key, value := range candidates {
+		if ret[key] > 0 {
+			continue
+		}
+		zero = append(zero, key)
+		// Key-hash and script-hash DReps sharing a hash match one value.
+		id := fmt.Sprint(value)
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			values = append(values, value)
+		}
 	}
-	if ret[key] == 0 {
-		delete(ret, key)
+	if len(zero) == 0 {
+		return nil
 	}
+	delegated, err := delegatedDReps[K](
+		s, ctx, db, filterCol, values, expiryEpoch,
+	)
+	if err != nil {
+		return err
+	}
+	for _, key := range zero {
+		if _, ok := delegated[key]; ok {
+			ret[key] = 0
+		} else {
+			delete(ret, key)
+		}
+	}
+	return nil
 }
 
 // delegatedDReps returns the DReps among values, matched on filterCol, that

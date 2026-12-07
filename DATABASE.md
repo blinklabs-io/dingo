@@ -10998,10 +10998,14 @@ unfolded credits (see "Credited reward rounds") by the credited account's DRep
 delegation from `drep_pending_credit`, less the
 `drep_expiring_pending_credit` rows expired at a nonzero `expiryEpoch`.
 A DRep or predefined type is in the batch and by-type results exactly when an
-active account counted under `expiryEpoch` delegates to it, read with one
-`SELECT DISTINCT drep_type, drep FROM account` per parameter chunk: at 0 when
-those delegators hold nothing, and absent when nobody delegates to it, though
-`drep_voting_power` keeps a row at 0 after the last delegator leaves.
+active account counted under `expiryEpoch` delegates to it: at 0 when those
+delegators hold nothing, and absent when nobody delegates to it, though
+`drep_voting_power` keeps a row at 0 after the last delegator leaves. Positive
+power already proves a counted delegator, so only the requested DReps at zero
+power are checked, with one `SELECT DISTINCT drep_type, drep FROM account` per
+parameter chunk; that read visits every delegator of the DReps it names, so
+limiting it to zero-power ones keeps a tally over every active DRep from
+reading every delegating account.
 
 All three DRep voting-power queries take an `expiryEpoch uint64` argument that
 drives the same CIP-0163 reward-account inactivity exclusion as
