@@ -447,7 +447,7 @@ Rollback (`DeleteTransactionsAfterSlot`) deletes, for the transactions whose
 application row is above the rollback slot: it clears the spends they recorded,
 deletes their edges, their outputs (an imported output a rolled-back producer
 had adopted goes with it, as before), their detail rows (`certs`,
-`key_witness`, `plutus_data`, `redeemer`, `redeemer_script`,
+`key_witness`, `plutus_data`, `redeemer`, `redeemer_data`, `redeemer_script`,
 `witness_scripts`, `leios_transaction_context`) and their application rows, all
 explicitly rather than through cascades; the identity row is then deleted unless
 an output, a spend or an edge still names it. Deleting outputs
@@ -4842,7 +4842,8 @@ between any two leaves a node that starts and continues:
       cursor and is copied in one transaction, read and written 500 rows at
       a time. The copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
-      `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_script`,
+      `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_data`,
+      `redeemer_script`,
       `transaction_metadata_label`) and
       any table whose foreign keys reference one of those. Core mode writes no asset holdings, so the
       namespace holds none, as the store of a node that ran in core mode from
@@ -6015,6 +6016,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `script` | `id`, `hash`, `content`, `created_slot`, `type` | PK `id`; unique `hash` (`uni_script_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `type` | API-mode de-duplicated scripts by hash. `content` is the `DOFF` offset of the script's raw bytes in a block that carries it, the first one until that block expires, or a `DEXP` marker (see "Payload columns"). The type index is unused by live query predicates and is rebuilt by background maintenance. A write queues the row with the transaction's other detail rows, and the batch writes them with multi-row inserts that keep the first row of a hash, as `datum` does. |
 | `plutus_data` | `id`, `transaction_id`, `data` | PK `id`; index `transaction_id` | API-mode Plutus data from witness sets. Join to `transaction.id`. Its transaction-id index remains resident because SetTransaction clears Plutus data on replays. |
 | `redeemer` | `id`, `transaction_id`, `tag`, `index`, `data`, `ex_units_memory`, `ex_units_cpu` | PK `id`; indexes `transaction_id`, `tag`, `index` | API-mode redeemers. Join to `transaction.id`. The tag and index filters are deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears redeemers on replays. |
+| `redeemer_data` | `transaction_id`, `tag`, `index`, `hash` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_data_hash` (`hash`) | API-mode index of each redeemer's data by its Blake2b-256 hash, one row per `redeemer` row, written beside it and joined back to it on (`transaction_id`, `tag`, `index`); the data itself stays in `redeemer.data`. Serves the Blockfrost datum lookup for data carried only as a redeemer argument. Replays and rollbacks delete its rows with the transaction's `redeemer` rows. |
 | `datum` | `id`, `hash`, `raw_datum`, `added_slot` | PK `id`; unique `hash` (`uni_datum_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `added_slot` | API-mode datum hash index. `raw_datum` is the `DOFF` offset of the datum's CBOR in a block that carries it, as an inline output datum or a witness-set datum: the first one until that block expires, or a `DEXP` marker (see "Payload columns"). UTxOs can reference it with `utxo.datum_hash = datum.hash`. The `added_slot` index is deferred and rebuilt by background maintenance. |
 | `certs` | `id`, `transaction_id`, `cert_index`, `cert_type`, `certificate_id`, `slot`, `block_hash` | PK `id`; unique `(transaction_id, cert_index)`; indexes `transaction_id`, `certificate_id`, `cert_type`, `slot`, `block_hash` | Unified certificate index. `certificate_id` points to one specialized certificate table according to `cert_type`; this is logical, not DB-enforced. Normal and Mithril gap-closure transaction writes use the same idempotent certificate upsert, preserving `slot`, `block_hash`, `block_index` (through the transaction), and `cert_index` for position-ordered readers. The transaction-id index remains resident for import cleanup. The slot index is rebuilt before rollback; block-hash, certificate-id, and certificate-type indexes are rebuilt by background maintenance. |
 
@@ -7173,6 +7175,13 @@ Rerunning it finds no `NULL` names. `minted_asset` needs no repair: its writers
 already stored the empty name as a zero-length value. On a Preview IndexerDB
 (1.43M `asset_mint_burn` rows, 117,296 with a `NULL` name and no duplicates)
 the backfill took about 10 s on SQLite.
+
+Migration `redeemer-data-hash-index` (identifier derived from its name, after
+`asset-mint-burn-empty-name`, declared in `migration-manifests/`) creates
+`redeemer_data`. The backfill walks `redeemer` in batches of 5000 (cursor: last
+`id`), hashes each row's `data` and inserts its `redeemer_data` row, skipping
+one a writer already stored. The contract phase then builds
+`idx_redeemer_data_hash`, after the backfill rather than during it.
 
 #### Spend rows
 
@@ -10127,7 +10136,11 @@ fee and datum hash. `GetScriptReferenceUtxos` selects live `utxo` rows whose
 `CountScriptReferenceUtxos` counts them. Datum and script JSON/CBOR come from
 the bytes `datum.raw_datum` and `script.content` name: a Plutus script's `cbor` is those
 bytes and its `serialised_size` is their length, and a datum's JSON is the
-detailed Plutus data schema of the datum bytes.
+detailed Plutus data schema of the datum bytes. A hash with no `datum` row
+falls back to `GetRedeemerData`, which finds the hash in `redeemer_data` and
+returns the data of the redeemer that row names, as db-sync answers a datum
+hash from its own `redeemer_data` table: Plutus data a transaction passes only
+as a redeemer argument is never a datum.
 
 `GET /api/v0/addresses/{address}/total` sums every output ever paid to the
 address, spent or not, as `received_sum`, and the spent ones as `sent_sum`,

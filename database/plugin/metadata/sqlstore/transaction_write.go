@@ -1830,6 +1830,7 @@ var rollbackTransactionDeletes = []string{
 	"DELETE FROM key_witness WHERE transaction_id IN (",
 	"DELETE FROM plutus_data WHERE transaction_id IN (",
 	"DELETE FROM redeemer WHERE transaction_id IN (",
+	"DELETE FROM redeemer_data WHERE transaction_id IN (",
 	"DELETE FROM redeemer_script WHERE transaction_id IN (",
 	"DELETE FROM witness_scripts WHERE transaction_id IN (",
 	"DELETE FROM leios_transaction_context WHERE transaction_id IN (",

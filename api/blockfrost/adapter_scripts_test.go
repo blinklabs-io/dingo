@@ -193,6 +193,43 @@ func TestNodeAdapterDatum(t *testing.T) {
 	require.ErrorIs(t, err, ErrDatumNotFound)
 }
 
+// Plutus data passed only as a redeemer argument has no datum row. Blockfrost
+// still answers its hash, as db-sync does from its redeemer_data table.
+func TestNodeAdapterDatumFromRedeemerData(t *testing.T) {
+	t.Parallel()
+	adapter, raw, _ := newDBBackedAdapter(t)
+	// The redeemer of Preprod transaction a678a5b6...6059.
+	redeemerCbor, err := hex.DecodeString(
+		"d8799fd8799f581c12108f654f8a58118e06fa8cccf5b6def94b07eab73f03ae0dbf8e3d48000de1404e465431ffff",
+	)
+	require.NoError(t, err)
+	hash := lcommon.Blake2b256Hash(redeemerCbor)
+	require.Equal(t,
+		"2a20b7cd2e0975cbfb711a6e10208965c5cdc73d424446f33ac10579346413cc",
+		hash.String(),
+	)
+	_, err = raw.Exec(
+		`INSERT INTO "transaction" (id, hash) VALUES (1, ?)`,
+		bytes.Repeat([]byte{0xa6}, 32),
+	)
+	require.NoError(t, err)
+	_, err = raw.Exec(`INSERT INTO redeemer
+(transaction_id, tag, "index", data, ex_units_memory, ex_units_cpu)
+VALUES (1, 0, 0, ?, 1, 1)`, redeemerCbor)
+	require.NoError(t, err)
+	_, err = raw.Exec(`INSERT INTO redeemer_data
+(transaction_id, tag, "index", hash) VALUES (1, 0, 0, ?)`, hash.Bytes())
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	cborHex, err := adapter.DatumCBOR(ctx, hash.Bytes())
+	require.NoError(t, err)
+	require.Equal(t, hex.EncodeToString(redeemerCbor), cborHex)
+	jsonValue, err := adapter.DatumJSON(ctx, hash.Bytes())
+	require.NoError(t, err)
+	require.Contains(t, string(jsonValue), `"constructor":0`)
+}
+
 type fakeRedeemerSource struct {
 	byTx  map[string][]TransactionRedeemerInfo
 	calls map[string]int

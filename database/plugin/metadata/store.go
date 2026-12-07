@@ -2841,6 +2841,15 @@ type MetadataStore interface {
 		types.Txn,
 	) (*models.Datum, error)
 
+	// GetRedeemerData returns the CBOR of redeemer data by the hash of
+	// that data, or nil if no stored redeemer carries it. Plutus data a
+	// transaction passes only as a redeemer argument is in no datum row, so
+	// a datum lookup falls back to this. API storage mode only.
+	GetRedeemerData(
+		lcommon.Blake2b256,
+		types.Txn,
+	) ([]byte, error)
+
 	// GetActiveAccountCredentials returns the stake credentials (tag + key) of
 	// every currently active account. Used by Mithril v2 catch-up
 	// reconciliation to find accounts absent from a newer snapshot's live set.
