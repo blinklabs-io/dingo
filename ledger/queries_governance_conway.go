@@ -426,10 +426,14 @@ func (ls *LedgerState) queryShelleyStakePoolDefaultVote(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	// The pool parameters are read as GetStakePoolParams reads them for the
-	// same point and view.
-	reply, err := ls.queryShelleyStakePoolParams(
-		ctx, []ledger.PoolId{pool}, at, txn,
+	// The pool parameters and the reward account's delegation are read in
+	// one transaction: read apart, a commit between them could pair a pool's
+	// old reward account with that account's new delegation.
+	held := txn != nil
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
+	reply, err := ls.stakePoolParams(
+		ctx, []ledger.PoolId{pool}, at, txn, held,
 	)
 	if err != nil {
 		return nil, err
@@ -449,8 +453,6 @@ func (ls *LedgerState) queryShelleyStakePoolDefaultVote(
 			return nil, err
 		}
 		if ok {
-			txn, release := ls.readTxn(ctx, txn)
-			defer release()
 			var accounts map[string]*models.Account
 			if at.pinned() {
 				accounts, err = ls.ledgerDB().GetAccountsByCredentialAtSlot(

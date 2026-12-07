@@ -15,12 +15,14 @@
 package ledger
 
 import (
+	"context"
 	"encoding/hex"
 	"math/big"
 	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -480,6 +482,58 @@ func TestQueryShelleyStakePoolDefaultVoteWire(t *testing.T) {
 		})
 		require.Equal(t, tc.want, queryWire(t, ls, query(pool)))
 	}
+}
+
+// readBeginHook runs onRead before each read transaction it opens.
+type readBeginHook struct {
+	ledgerdb.LedgerDB
+	onRead func()
+}
+
+func (d readBeginHook) Begin(ctx context.Context, readWrite bool) ledgerdb.Txn {
+	if !readWrite {
+		d.onRead()
+	}
+	return d.LedgerDB.Begin(ctx, readWrite)
+}
+
+// TestQueryShelleyStakePoolDefaultVoteReadsOneState answers a direct query
+// from the pool parameters and reward account delegation of one state: a
+// delegation change committed once the query has begun does not reach it.
+func TestQueryShelleyStakePoolDefaultVoteReadsOneState(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
+	setStakePoolParamsLiveState(ls, 0, 0, 10)
+	pool := repeatedBytes(28, 0x11)
+	seedStakePoolParamsPool(t, ls, pool, 0)
+	account := func(drepType uint64) *models.Account {
+		return &models.Account{
+			StakingKey: repeatedBytes(28, 0x22),
+			DrepType:   drepType,
+			Active:     true,
+			AddedSlot:  5,
+		}
+	}
+	fxImportAccount(t, db, account(models.DrepTypeAlwaysAbstain))
+	reads := 0
+	ls.ldb = readBeginHook{
+		LedgerDB: ls.ledgerDB(),
+		onRead: func() {
+			reads++
+			if reads == 2 {
+				fxImportAccount(t, db, account(models.DrepTypeAlwaysNoConfidence))
+			}
+		},
+	}
+
+	require.Equal(t, "8101", queryWire(t, ls,
+		&olocalstatequery.ShelleyStakePoolDefaultVoteQuery{
+			PoolId: ledger.PoolId(pool),
+		}))
+	require.Equal(t, 1, reads)
 }
 
 func TestQueryShelleyDRepDelegationsWire(t *testing.T) {
