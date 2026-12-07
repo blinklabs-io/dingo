@@ -1388,9 +1388,9 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // snapshot, because the reply does not encode the ratification outcome;
 // ShelleyGetRatifyStateQuery and ShelleyFuturePParamsQuery when the boundary
 // ratified an action the recorded state does not follow through (outside the
-// epoch a snapshot import began in); ShelleySPOStakeDistrQuery while a
-// proposal was pending at the boundary, because the proposal deposits its
-// pools' delegators held then are not recorded; and the queries reading the
+// epoch a snapshot import began in); ShelleySPOStakeDistrQuery when a
+// proposal was pending at a boundary that did not record the pool
+// distribution with its deposit; and the queries reading the
 // governance boundary snapshot when the live UTxO set does not hold it. Also
 // not answered, with an unsupported-query error: ShelleyStakePoolStateQuery on
 // every network but the Leios prototype's

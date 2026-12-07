@@ -214,6 +214,18 @@ type GovernanceBoundarySnapshot struct {
 	RatificationTreasury uint64                       `json:"ratification_treasury"`
 	Delayed              bool                         `json:"delayed"`
 	ImportedRatifyState  []byte                       `json:"imported_ratify_state,omitempty"`
+	// SPODistribution is the DRep pulser's stake pool distribution: each
+	// pool's mark stake with the deposit of every proposal pending at the
+	// boundary added to the pool its return account delegates to. It is
+	// recorded when a proposal is pending; without one it is the mark
+	// snapshot itself.
+	SPODistribution []PoolStakeEntry `json:"spo_distribution,omitempty"`
+}
+
+// PoolStakeEntry is one pool's stake in a recorded distribution.
+type PoolStakeEntry struct {
+	PoolKeyHash []byte `json:"pool_key_hash"`
+	Stake       uint64 `json:"stake"`
 }
 
 // ResignCommitteeCold represents a resignation certificate for a

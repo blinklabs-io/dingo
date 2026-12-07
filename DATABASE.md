@@ -3920,11 +3920,16 @@ UTxO stake and active proposal deposits, grouped by delegated DRep, with
 AlwaysAbstain and AlwaysNoConfidence; delegator inactivity removes no
 registered DRep from it), the post-ENACT committee, quorum, constitution,
 purpose roots and encoded protocol parameters, then the ordered ratified and
-expired action references, the remaining treasury and the delayed flag. The
-proposal action bodies complete the staged enact state. A ledger-state
-import writes the imported pulser's distribution, encoded RatifyState and
-protocol parameters instead. Only the set holds these rows; the metadata
-store and the IndexerDB have no copy, and no API reads them.
+expired action references, the remaining treasury and the delayed flag, and,
+when a proposal is pending, the pulser's pool distribution: each pool's `mark`
+stake with every pending proposal's deposit added to the pool its return
+account delegates to. The proposal action bodies complete the staged enact
+state. A ledger-state import writes the imported pulser's DRep and pool
+distributions, encoded RatifyState and protocol parameters instead. Only the
+set holds these rows; the metadata store and the IndexerDB have no copy. The
+node-to-client governance queries that answer from the DRep pulser
+(`GetDRepStakeDistr`, `GetSPOStakeDistr`, `GetRatifyState`,
+`GetFuturePParams`, `GetGovState`) read them.
 
 The row is written in the batch of the commit that applies RATIFY, which for
 a deferred RATIFY is a commit after the boundary, and is journaled at the

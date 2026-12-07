@@ -206,3 +206,35 @@ func TestImportGovStateImportsProposalVotes(t *testing.T) {
 	require.Equal(t, uint64(proposedSlot), removed[0].AddedSlot)
 	require.Equal(t, uint64(epochStart), *removed[0].DeletedSlot)
 }
+
+// TestImportGovStateRecordsThePulserSPODistribution records the imported
+// pulser snapshot's pool distribution, which already holds the pending
+// proposal deposits, as the boundary snapshot's SPO distribution.
+func TestImportGovStateRecordsThePulserSPODistribution(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	committee := committeeWithMember(t, bytes.Repeat([]byte{0x42}, 28), 700)
+	pulsing := drepPulsingStateWithEnactCommittee(t, committee)
+	pool := bytes.Repeat([]byte{0x77}, 28)
+	poolDistr := []byte{0xa1, 0x58, 0x1c}
+	poolDistr = append(poolDistr, pool...)
+	poolDistr = append(poolDistr, 0x18, 0x2a)
+	pulsing.([]any)[0].([]any)[3] = cbor.RawMessage(poolDistr)
+	cfg := govImportConfigForTest(
+		t, db, conwayGovStateWithPulsing(t, committee, pulsing),
+	)
+	loader := &boundaryLoader{}
+	cfg.UtxoSet = loader
+	require.NoError(t, importGovState(
+		context.Background(), cfg, func(ImportProgress) {},
+	))
+	snapshot, ok, err := loader.GovernanceBoundarySnapshotAt(
+		cfg.State.Epoch, nil,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []models.PoolStakeEntry{{PoolKeyHash: pool, Stake: 42}},
+		snapshot.SPODistribution)
+}

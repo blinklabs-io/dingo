@@ -41,12 +41,11 @@ const (
 	// enact state the ratified actions produce is not recorded.
 	missingRatifiedEnactState = "the enact state the actions ratified at " +
 		"the boundary produce, which is not recorded"
-	// missingProposalDepositStake is what GetSPOStakeDistr reports while a
-	// governance action is pending: the reference adds each proposal
-	// deposit to the stake of the pool its return account delegates to as
-	// of the boundary, which is not recorded.
-	missingProposalDepositStake = "the proposal deposits each pool's " +
-		"delegators held at the boundary, which are not recorded"
+	// missingProposalDepositStake is what the queries reading the pulser's
+	// pool distribution report for a boundary that did not record it while
+	// a governance action was pending.
+	missingProposalDepositStake = "the pool distribution with the pending " +
+		"proposal deposits, which the boundary did not record"
 )
 
 // cborTagSet is the CBOR tag cardano-ledger writes before a Set from
@@ -218,11 +217,8 @@ func sameDRep(a, b lcommon.Drep) bool {
 }
 
 // queryShelleySPOStakeDistr answers GetSPOStakeDistr, optionally restricted
-// to the given pools, with the pool distribution of the DRep pulser: the mark
-// snapshot the boundary that opened the epoch captured, with each proposal
-// deposit added to the pool its return account delegates to. The deposits
-// and their delegations as of the boundary are not recorded, so the query is
-// answered only when no proposal was pending at the boundary.
+// to the given pools, with the pool distribution of the DRep pulser the
+// boundary that opened the epoch started.
 func (ls *LedgerState) queryShelleySPOStakeDistr(
 	ctx context.Context,
 	pools []ledger.PoolId,
@@ -231,26 +227,16 @@ func (ls *LedgerState) queryShelleySPOStakeDistr(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	epoch, _, err := ls.epochBoundarySnapshot(txn, at, "GetSPOStakeDistr")
+	epoch, snapshot, err := ls.epochBoundarySnapshot(
+		txn, at, "GetSPOStakeDistr",
+	)
 	if err != nil {
 		return nil, err
 	}
-	pending, err := ls.boundaryProposals(ctx, epoch.StartSlot, txn)
+	distr, err := ls.pulserPoolDistribution(
+		ctx, "GetSPOStakeDistr", epoch, snapshot, txn,
+	)
 	if err != nil {
-		return nil, err
-	}
-	if len(pending) > 0 {
-		return nil, queryNotAnswered(
-			"GetSPOStakeDistr", missingProposalDepositStake,
-		)
-	}
-	distr, err := ls.govStatePoolDistribution(epoch, txn)
-	if err != nil {
-		if errors.Is(err, ErrQueryNotAnswered) {
-			return nil, queryNotAnswered(
-				"GetSPOStakeDistr", missingBoundaryPoolSnapshot,
-			)
-		}
 		return nil, err
 	}
 	keys := make([]ledger.Blake2b224, 0, len(distr))
@@ -260,6 +246,62 @@ func (ls *LedgerState) queryShelleySPOStakeDistr(
 		}
 		keys = append(keys, pool)
 	}
+	enc, err := encodePoolCoinMap(distr, keys)
+	if err != nil {
+		return nil, err
+	}
+	return []any{enc}, nil
+}
+
+// pulserPoolDistribution returns the DRep pulser's pool distribution: each
+// pool's mark stake with the deposit of every proposal pending at the
+// boundary added to the pool its return account delegates to. The boundary
+// records it when a proposal is pending; without one it is the mark
+// snapshot. A boundary that recorded none while a proposal was pending is
+// refused.
+func (ls *LedgerState) pulserPoolDistribution(
+	ctx context.Context,
+	name string,
+	epoch models.Epoch,
+	snapshot *models.GovernanceBoundarySnapshot,
+	txn ledgerdb.Txn,
+) (map[ledger.Blake2b224]uint64, error) {
+	if len(snapshot.SPODistribution) > 0 {
+		distr := make(
+			map[ledger.Blake2b224]uint64, len(snapshot.SPODistribution),
+		)
+		for _, entry := range snapshot.SPODistribution {
+			hash, err := lcommon.NewBlake2b224Checked(entry.PoolKeyHash)
+			if err != nil {
+				return nil, fmt.Errorf("recorded pool distribution: %w", err)
+			}
+			distr[hash] = entry.Stake
+		}
+		return distr, nil
+	}
+	pending, err := ls.boundaryProposals(ctx, epoch.StartSlot, txn)
+	if err != nil {
+		return nil, err
+	}
+	if len(pending) > 0 {
+		return nil, queryNotAnswered(name, missingProposalDepositStake)
+	}
+	distr, err := ls.govStatePoolDistribution(epoch, txn)
+	if err != nil {
+		if errors.Is(err, ErrQueryNotAnswered) {
+			return nil, queryNotAnswered(name, missingBoundaryPoolSnapshot)
+		}
+		return nil, err
+	}
+	return distr, nil
+}
+
+// encodePoolCoinMap encodes Map (KeyHash StakePool) Coin for keys as the
+// ledger does: in key order, with the ledger's header rule.
+func encodePoolCoinMap(
+	distr map[ledger.Blake2b224]uint64,
+	keys []ledger.Blake2b224,
+) (cbor.RawMessage, error) {
 	slices.SortFunc(keys, func(a, b ledger.Blake2b224) int {
 		return bytes.Compare(a[:], b[:])
 	})
@@ -275,7 +317,7 @@ func (ls *LedgerState) queryShelleySPOStakeDistr(
 		}
 		pairs = append(pairs, [2][]byte{key, value})
 	}
-	return []any{cbor.RawMessage(encodeLedgerMap(pairs))}, nil
+	return encodeLedgerMap(pairs), nil
 }
 
 // queryShelleyRatifyState answers GetRatifyState with the outcome of the

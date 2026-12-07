@@ -1138,6 +1138,17 @@ func decideRatification(
 		}
 		verdicts.Expired = append(verdicts.Expired, p)
 	}
+	if len(stillActive) > 0 {
+		// The pulser adds pending proposal deposits to the pool distribution
+		// whether or not any action is put to the pools, so the
+		// distribution is completed here rather than left to the tally.
+		if err := tallyCtx.includeProposalDeposits(ctx, spoState); err != nil {
+			return nil, err
+		}
+		verdicts.BoundarySnapshot.SPODistribution = spoDistributionEntries(
+			spoState.Dist,
+		)
+	}
 	verdicts.BoundarySnapshot.RatificationTreasury = ratificationTreasuryRemaining
 	verdicts.BoundarySnapshot.Ratified = governanceActionRefs(verdicts.Ratified)
 	verdicts.BoundarySnapshot.Expired = governanceActionRefs(verdicts.Expired)
@@ -2121,4 +2132,22 @@ func EffectiveCommitteeQuorum(
 		return nil, err
 	}
 	return new(big.Rat).Set(quorum), nil
+}
+
+// spoDistributionEntries lists each pool's voting stake.
+func spoDistributionEntries(
+	rows []*models.PoolStakeSnapshot,
+) []models.PoolStakeEntry {
+	// Nil when there are none, as the row reads back.
+	var out []models.PoolStakeEntry
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		out = append(out, models.PoolStakeEntry{
+			PoolKeyHash: append([]byte(nil), row.PoolKeyHash...),
+			Stake:       uint64(row.TotalStake),
+		})
+	}
+	return out
 }

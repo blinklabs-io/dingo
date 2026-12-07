@@ -153,9 +153,36 @@ func TestQueryShelleySPOStakeDistr(t *testing.T) {
 	)
 
 	// A proposal pending at the boundary adds its deposit to a pool's
-	// stake, which is not recorded.
+	// stake: the distribution the boundary recorded answers, and a boundary
+	// that recorded none is refused.
 	seedProposalAt(t, db, 0x41, 400)
 	require.ErrorIs(t, queryErr(t, ls, query), ErrQueryNotAnswered)
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch:        5,
+			BoundarySlot: 500,
+			SPODistribution: []models.PoolStakeEntry{
+				{PoolKeyHash: repeatedBytes(28, 0x22), Stake: 5},
+				{PoolKeyHash: pool, Stake: 2_000_100},
+			},
+		},
+		nil,
+	))
+	require.Equal(t,
+		"81a2"+
+			"581c"+strings.Repeat("11", 28)+"1a001e84e4"+
+			"581c"+strings.Repeat("22", 28)+"05",
+		queryWire(t, ls, query),
+	)
+	filtered := &olocalstatequery.ShelleySPOStakeDistrQuery{
+		PoolIds: cbor.NewSetType(
+			[]ledger.PoolId{ledger.PoolId(repeatedBytes(28, 0x22))}, true,
+		),
+	}
+	require.Equal(t,
+		"81a1"+"581c"+strings.Repeat("22", 28)+"05",
+		queryWire(t, ls, filtered),
+	)
 }
 
 func TestQueryShelleyRatifyState(t *testing.T) {
