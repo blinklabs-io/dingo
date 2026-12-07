@@ -162,3 +162,51 @@ func TestRepairByronBlockNoncesEmptyIndexer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "1", done)
 }
+
+// A Byron epoch boundary block shares its slot with the first main block of
+// its epoch, so a tip at the boundary block must not take in the main block.
+func TestRepairByronBlockNoncesStopsAtTipHash(t *testing.T) {
+	t.Parallel()
+	db := newIndexerTestDB(t)
+	require.NoError(t, db.SetEpoch(
+		0, 0, nil, nil, nil, nil,
+		eras.ByronEraDesc.Id, 20000, byron.ByronSlotsPerEpoch, nil,
+	))
+	ebb, err := mockfixtures.NewBlockBuilder(byron.EraByron).
+		WithSlot(0).
+		Build()
+	require.NoError(t, err)
+	main, err := mockfixtures.NewBlockBuilder(byron.EraByron).
+		WithByronMainBlock().
+		WithSlot(0).
+		WithBlockNumber(1).
+		WithPreviousHash(ebb.Hash()).
+		Build()
+	require.NoError(t, err)
+	consensus := consensusOf(t, db)
+	stored := make([]models.Block, 0, 2)
+	for _, blk := range []struct {
+		slot, number uint64
+		hash, prev   []byte
+		cbor         []byte
+		kind         uint
+	}{
+		{ebb.SlotNumber(), ebb.BlockNumber(), ebb.Hash().Bytes(), ebb.PrevHash().Bytes(), ebb.Cbor(), uint(ebb.Type())},
+		{main.SlotNumber(), main.BlockNumber(), main.Hash().Bytes(), main.PrevHash().Bytes(), main.Cbor(), uint(main.Type())},
+	} {
+		b := models.Block{
+			Slot: blk.slot, Number: blk.number, Hash: blk.hash,
+			PrevHash: blk.prev, Cbor: blk.cbor, Type: blk.kind,
+		}
+		require.NoError(t, consensus.BlockCreate(b, nil))
+		stored = append(stored, b)
+	}
+
+	require.NoError(t, repairByronBlockNonces(
+		t.Context(), consensus, db, repairTip(stored[0]), nil,
+	))
+	rows, err := db.GetBlockNoncesInSlotRange(0, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, stored[0].Hash, rows[0].Hash)
+}

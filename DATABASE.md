@@ -625,11 +625,13 @@ for every block it replayed below the Mithril anchor, but not for the anchor
 block itself, whose row the import seeded from the ledger state. The IndexerDB
 block indexer writes a row for every block it indexes, with a NULL `nonce` for
 a Byron block, which has no nonce function. An IndexerDB indexed by an earlier
-release has no row for a Byron block: once per IndexerDB, before its writer
+release may lack the rows of its Byron blocks: at startup, before its writer
 starts, the indexer service reads the Byron blocks through the IndexerDB tip from
 the ledger's database and adds a row for each block without one, marking the
 first block of each epoch as a checkpoint, then records
-`indexer.byron_block_nonce_repair` in `sync_state`. A database whose Byron blocks
+`indexer.byron_block_nonce_repair` in `sync_state`. A run that fails is logged,
+the writer starts anyway, and the next startup retries it; once the marker is
+recorded the repair does not run again. A database whose Byron blocks
 still lack rows, after a backfill, also refuses a range starting
 before the first indexed epoch, except for a single pool's block list
 (`database.PoolBlockHistoryRetained`), since no pool produced a Byron block.

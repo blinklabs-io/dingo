@@ -15,6 +15,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -45,8 +46,9 @@ type byronBlockNonceRow struct {
 // ledger's database in chain order until the first block of an era with a
 // nonce; each Byron block without a row gets one with no nonce, the first
 // block of each epoch marked as a checkpoint as the block indexer marks it.
-// The repair runs once per IndexerDB; an empty IndexerDB needs none, since
-// the block indexer now writes these rows itself.
+// The repair runs at startup until it completes once for the IndexerDB; an
+// empty IndexerDB needs none, since the block indexer now writes these rows
+// itself.
 func repairByronBlockNonces(
 	ctx context.Context,
 	consensus *database.Database,
@@ -64,7 +66,7 @@ func repairByronBlockNonces(
 	added := 0
 	if !tip.IsZero() {
 		added, err = addMissingByronBlockNonces(
-			ctx, consensus, indexer, tip.Slot,
+			ctx, consensus, indexer, tip,
 		)
 		if err != nil {
 			return err
@@ -89,7 +91,7 @@ func addMissingByronBlockNonces(
 	ctx context.Context,
 	consensus *database.Database,
 	indexer *database.Database,
-	throughSlot uint64,
+	tip indexerdb.Tip,
 ) (int, error) {
 	epochs, err := indexer.GetEpochs(nil)
 	if err != nil {
@@ -121,7 +123,7 @@ func addMissingByronBlockNonces(
 		if err != nil {
 			return added, fmt.Errorf("read block: %w", err)
 		}
-		if res == nil || res.Slot > throughSlot {
+		if res == nil || res.Slot > tip.Slot {
 			break
 		}
 		for epochIdx < len(epochs)-1 &&
@@ -143,6 +145,11 @@ func addMissingByronBlockNonces(
 		})
 		first = false
 		lastEpoch = epoch.EpochId
+		// An epoch boundary block shares its slot with the first main block
+		// of its epoch, so the slot alone does not end the range at the tip.
+		if bytes.Equal(res.Hash, tip.Hash) {
+			break
+		}
 		if len(pending) == byronBlockNonceRepairBatch {
 			if err := flush(); err != nil {
 				return added, err
