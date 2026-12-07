@@ -2388,6 +2388,16 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]models.PoolRegistration, error)
 
+	// GetPoolRetirementsBeforeSlot returns the retirement certificates of the
+	// pool with the given row ID filed before slot, newest first. GetPool
+	// carries only a pool's latest retirement, which says nothing about the
+	// pool's state at an earlier certificate.
+	GetPoolRetirementsBeforeSlot(
+		uint, // pool row ID
+		uint64, // slot
+		types.Txn,
+	) ([]models.PoolRetirement, error)
+
 	// GetPoolRegistrationsEffectiveForEpoch retrieves the registration
 	// selected for each pool by the supplied epoch window. It considers the
 	// latest registration or retirement before epochStartSlot, then uses the

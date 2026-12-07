@@ -4857,3 +4857,47 @@ SELECT pool_key_hash, held FROM (
 	}
 	return ret, nil
 }
+
+// GetPoolRetirementsBeforeSlot returns the retirement certificates of the pool
+// with row ID poolID filed before slot, newest first.
+func (s *Store) GetPoolRetirementsBeforeSlot(
+	poolID uint,
+	slot uint64,
+	txn types.Txn,
+) ([]models.PoolRetirement, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `-- name: GetPoolRetirementsBeforeSlot :many
+SELECT r.pool_key_hash, r.certificate_id, r.id, r.pool_id, r.epoch, r.added_slot
+FROM pool_retirement r
+WHERE r.pool_id = ? AND r.added_slot < ?
+ORDER BY r.added_slot DESC, r.id DESC`,
+		poolID, slot,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get pool retirements before slot: %w", err)
+	}
+	defer rows.Close()
+	ret := []models.PoolRetirement{}
+	for rows.Next() {
+		var retirement models.PoolRetirement
+		var certificateID, epoch, addedSlot sql.NullInt64
+		if err := rows.Scan(
+			&retirement.PoolKeyHash,
+			&certificateID,
+			&retirement.ID,
+			&retirement.PoolID,
+			&epoch,
+			&addedSlot,
+		); err != nil {
+			return nil, fmt.Errorf("scan pool retirement: %w", err)
+		}
+		retirement.CertificateID = uint(certificateID.Int64)
+		retirement.Epoch = uint64(epoch.Int64)
+		retirement.AddedSlot = uint64(addedSlot.Int64)
+		ret = append(ret, retirement)
+	}
+	return ret, rows.Err()
+}

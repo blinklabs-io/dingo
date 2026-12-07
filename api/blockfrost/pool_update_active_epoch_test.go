@@ -56,4 +56,14 @@ func TestPoolRegistrationActiveEpoch(t *testing.T) {
 		)
 	}
 	assert.Equal(t, uint64(3), poolRegistrationActiveEpoch(nil, 100, 1))
+
+	// A retirement effective between two registrations ends only the older
+	// one, so a certificate after the newer one is an update.
+	reRegistered := &models.Pool{
+		Registration: []models.PoolRegistration{
+			{AddedSlot: 10}, {AddedSlot: 30},
+		},
+		Retirement: []models.PoolRetirement{{AddedSlot: 20, Epoch: 1}},
+	}
+	assert.Equal(t, uint64(7), poolRegistrationActiveEpoch(reRegistered, 40, 4))
 }

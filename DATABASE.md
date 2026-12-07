@@ -11351,6 +11351,13 @@ FROM ranked
 WHERE rn = 1;
 ```
 
+`GetPoolRetirementsBeforeSlot` returns a pool's `pool_retirement` rows filed
+before a slot, newest first, by pool row id. The Blockfrost transaction pool
+update listing pairs it with `GetPoolRegistrationsAtSlot` to decide whether a
+registration certificate updated a registered pool or registered a retired
+one: `GetPool` carries only the latest retirement, which may postdate the
+certificate and hide an earlier one that took effect before it.
+
 Current pool state with latest registration and retirement:
 
 ```sql

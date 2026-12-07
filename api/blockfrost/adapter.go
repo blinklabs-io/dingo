@@ -5911,8 +5911,8 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 }
 
 // poolRegistrationsBefore returns the pool's registration in effect just
-// before slot, with its retirements, for poolRegistrationActiveEpoch. GetPool
-// carries only the latest registration, which for a pool's newest
+// before slot, and the retirements filed before slot, for
+// poolRegistrationActiveEpoch. GetPool carries only the latest registration, which for a pool's newest
 // certificate is that certificate itself, so an update would otherwise look
 // like a first registration.
 func poolRegistrationsBefore(
@@ -5923,10 +5923,7 @@ func poolRegistrationsBefore(
 	slot uint64,
 ) (*models.Pool, error) {
 	ret := &models.Pool{}
-	if pool != nil {
-		ret.Retirement = pool.Retirement
-	}
-	if slot == 0 {
+	if pool == nil || slot == 0 {
 		return ret, nil
 	}
 	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
@@ -5936,6 +5933,16 @@ func poolRegistrationsBefore(
 		return nil, err
 	}
 	ret.Registration = registrations
+	// The pool's own retirements are only its latest one, so a later
+	// retirement would hide an earlier one that ended the registration
+	// this certificate follows.
+	retirements, err := db.Metadata().GetPoolRetirementsBeforeSlot(
+		pool.ID, slot, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Retirement = retirements
 	return ret, nil
 }
 
