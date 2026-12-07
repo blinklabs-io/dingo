@@ -94,6 +94,17 @@ type MempoolTransaction struct {
 	Hash     string
 	Cbor     []byte
 	Type     uint
+	// ExUnitsMemory and ExUnitsSteps are the memory and step budgets the
+	// transaction's redeemers declare, summed over its witness sets.
+	ExUnitsMemory uint64
+	ExUnitsSteps  uint64
+	// ReferenceScriptsBytes is the size of the reference scripts in the
+	// outputs the transaction spends or references, counted per distinct
+	// input as the ledger's txNonDistinctRefScriptsSize counts them. It is
+	// measured from Conway on, as the reference mempool measures it, and
+	// counts only the outputs admission could resolve: pool outputs, and
+	// confirmed outputs when the validator resolves them.
+	ReferenceScriptsBytes uint64
 	// outputBytes is the CBOR the UTxO overlay retains with the decoded
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
@@ -2963,11 +2974,27 @@ func (m *Mempool) addTransactionAttempt(
 		// Resolved after validation, under the gate and in the same
 		// session, so the lookup reads the snapshot the verdict was reached
 		// on and the overlay that verdict used.
-		inputAddrs, err := inputAddresses(tmpTx, validCreated, resolve)
+		resolved, err := resolveConfirmedOutputs(
+			admissionLookupInputs(tmpTx, txType),
+			validCreated,
+			resolve,
+		)
 		if err != nil {
 			return err
 		}
-		addresses := mergeAddresses(outputAddrs, inputAddrs)
+		addresses := mergeAddresses(
+			outputAddrs,
+			inputAddresses(tmpTx, validCreated, resolved),
+		)
+		measures, err := measureTransaction(
+			tmpTx,
+			txType,
+			validCreated,
+			resolved,
+		)
+		if err != nil {
+			return err
+		}
 
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
@@ -2987,13 +3014,16 @@ func (m *Mempool) addTransactionAttempt(
 				m.dag.add(applied)
 			}
 			tx := &MempoolTransaction{
-				Hash:        txHash,
-				Type:        txType,
-				Cbor:        txCbor,
-				LastSeen:    time.Now(),
-				outputBytes: outputBytes,
-				addresses:   addresses,
-				seq:         m.nextSeq,
+				Hash:                  txHash,
+				Type:                  txType,
+				Cbor:                  txCbor,
+				LastSeen:              time.Now(),
+				ExUnitsMemory:         measures.exUnitsMemory,
+				ExUnitsSteps:          measures.exUnitsSteps,
+				ReferenceScriptsBytes: measures.referenceScriptsBytes,
+				outputBytes:           outputBytes,
+				addresses:             addresses,
+				seq:                   m.nextSeq,
 			}
 			m.nextSeq++
 			m.transactions = append(m.transactions, tx)
