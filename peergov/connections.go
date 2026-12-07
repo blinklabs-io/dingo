@@ -1443,6 +1443,54 @@ func (p *PeerGovernor) denyNetworkMagicMismatch(
 	return true
 }
 
+// DenyDifferentChainPeer holds the peer behind connId out of dialing and
+// discovery for NetworkMismatchDenyDuration, because it proved to be on a
+// different chain than ours (a Byron genesis other than the configured one).
+// It reports whether a denial was recorded. Peers that came from the topology
+// (local root, public root, bootstrap) are the operator's choice and are never
+// denied this way, and a connection that maps to no known peer is left alone.
+//
+// The peer stays in the known set, cold, so the close of its connection
+// follows the denied path and is not redialed. Callers must invoke this before
+// requesting the connection's recycle: the close handler reads the denial once.
+func (p *PeerGovernor) DenyDifferentChainPeer(
+	connId ouroboros.ConnectionId,
+) bool {
+	p.mu.Lock()
+	idx := p.peerIndexByConnId(connId)
+	if idx == -1 || p.peers[idx] == nil ||
+		p.isTopologyPeer(p.peers[idx].Source) {
+		p.mu.Unlock()
+		return false
+	}
+	peer := p.peers[idx]
+	if p.networkMismatchDenyList == nil {
+		p.networkMismatchDenyList = make(map[string]time.Time)
+	}
+	expiry := time.Now().Add(p.config.NetworkMismatchDenyDuration)
+	p.addNetworkMismatchDenyKeysLocked(peer, expiry)
+	if peer.Connection != nil && peer.Connection.Id.RemoteAddr != nil {
+		remoteAddress := peer.Connection.Id.RemoteAddr.String()
+		p.addNetworkMismatchDenyKeysLocked(
+			peer,
+			expiry,
+			connmanager.NormalizePeerAddr(remoteAddress),
+			p.normalizeAddress(remoteAddress),
+		)
+	}
+	address := peer.Address
+	source := peer.Source
+	p.mu.Unlock()
+
+	p.config.Logger.Info(
+		"denying peer on a different chain",
+		"address", address,
+		"source", source.String(),
+		"deny_duration", p.config.NetworkMismatchDenyDuration,
+	)
+	return true
+}
+
 func (p *PeerGovernor) addNetworkMismatchDenyKeysLocked(
 	peer *Peer,
 	expiry time.Time,

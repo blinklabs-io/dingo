@@ -285,7 +285,8 @@ type PeerGovernorConfig struct {
 	TestCooldown                 time.Duration // Min time between suitability tests
 	DenyDuration                 time.Duration // How long to deny failed peers
 	// NetworkMismatchDenyDuration bounds how long a peer proven to be on a
-	// different Cardano network stays denied (0 = default 24h). Deliberately
+	// different Cardano network, or on a chain with a different Byron
+	// genesis, stays denied (0 = default 24h). Deliberately
 	// much longer than DenyDuration but still bounded, rather than held for
 	// the rest of the process's life.
 	NetworkMismatchDenyDuration time.Duration
