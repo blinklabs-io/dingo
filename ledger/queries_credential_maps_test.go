@@ -25,47 +25,23 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
-	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
 
 // The ledger's queryAccountsDeposits answers an empty credential set with
-// every registered account.
+// every registered account, and only those.
 func TestQueryShelleyStakeDelegDepositsEmptySetReturnsAll(t *testing.T) {
 	t.Parallel()
 
 	db := newTestDB(t)
-	stakeKey := stakeCred28(0x81)
-	txBuilder := mockledger.NewTransactionBuilder()
-	txBuilder.WithId(bytes.Repeat([]byte{0x82}, 32))
-	txBuilder.WithValid(true)
-	input, err := mockledger.NewSimpleTransactionInput(
-		bytes.Repeat([]byte{0x84}, 32), 0,
-	)
-	require.NoError(t, err)
-	txBuilder.WithInputs(input)
-	output, err := mockledger.NewTransactionOutputBuilder().
-		WithAddress(
-			"addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd",
-		).
-		WithLovelace(1_000_000).
-		Build()
-	require.NoError(t, err)
-	txBuilder.WithOutputs(output)
-	txBuilder.WithCertificates(&lcommon.StakeRegistrationCertificate{
-		StakeCredential: lcommon.Credential{
-			CredType:   lcommon.CredentialTypeAddrKeyHash,
-			Credential: lcommon.NewBlake2b224(stakeKey),
-		},
-	})
-	tx, err := txBuilder.Build()
-	require.NoError(t, err)
-	fxApplyTx(
-		t, db, tx, ocommon.NewPoint(100, bytes.Repeat([]byte{0x83}, 32)), 0,
-		map[int]uint64{0: 2_000_000},
-	)
+	first := stakeCred28(0x81)
+	second := stakeCred28(0x85)
+	deregistered := stakeCred28(0x86)
+	seedStakeCertAt(t, db, first, true, 100, 2_000_000)
+	seedStakeCertAt(t, db, second, true, 110, 3_000_000)
+	seedStakeCertAt(t, db, deregistered, true, 120, 2_000_000)
+	seedStakeCertAt(t, db, deregistered, false, 130, 2_000_000)
 	ls := &LedgerState{db: db}
 	fxAttachLedgerDB(t, ls)
 
@@ -74,7 +50,8 @@ func TestQueryShelleyStakeDelegDepositsEmptySetReturnsAll(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, []any{olocalstatequery.StakeDelegDepositsResult{
-		{Tag: 0, Bytes: lcommon.NewBlake2b224(stakeKey)}: 2_000_000,
+		stakeQueryCred(first):  2_000_000,
+		stakeQueryCred(second): 3_000_000,
 	}}, result)
 }
 
@@ -154,9 +131,24 @@ func TestCredentialMapRepliesUseLedgerEncoding(t *testing.T) {
 		hex.EncodeToString(enc),
 	)
 
+	// 23 entries, the most the ledger writes with a definite header.
+	boundary := olocalstatequery.StakeDelegDepositsResult{}
+	want := "81b7"
+	for i := range 23 {
+		boundary[cred(0, byte(0x20+i))] = uint64(i)
+		want += credHex(0, byte(0x20+i)) + fmt.Sprintf("%02x", i)
+	}
+	reply, err = ledgerCredentialMapReply[olocalstatequery.StakeDelegDepositsResult](
+		[]any{boundary}, nil,
+	)
+	require.NoError(t, err)
+	enc, err = cbor.Encode(reply)
+	require.NoError(t, err)
+	require.Equal(t, want, hex.EncodeToString(enc))
+
 	// 24 entries, 12 of each kind, inserted key hashes first.
 	large := olocalstatequery.StakeDelegDepositsResult{}
-	want := "81bf"
+	want = "81bf"
 	for i := range 12 {
 		large[cred(0, byte(0x40+i))] = uint64(i)
 	}
