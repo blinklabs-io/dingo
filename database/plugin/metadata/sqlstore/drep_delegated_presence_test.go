@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -73,65 +74,124 @@ func TestDRepVotingPowerPresenceFollowsDelegators(t *testing.T) {
 	}, byType)
 }
 
-type delegatedReadQueryer struct {
-	queryer
-	args [][]any
-}
-
-func (q *delegatedReadQueryer) QueryContext(
-	ctx context.Context,
-	query string,
-	args ...any,
-) (*sql.Rows, error) {
-	if strings.Contains(query, "SELECT DISTINCT drep_type, drep FROM account") {
-		q.args = append(q.args, args)
-	}
-	return q.queryer.QueryContext(ctx, query, args...)
-}
-
-// Only a DRep at zero power needs the delegator read: positive power already
-// proves a counted delegator, and the read visits every delegator of each DRep
-// it names.
-func TestDRepPresenceReadsOnlyZeroPowerDReps(t *testing.T) {
+// Power alone never makes a DRep present: a drep_voting_power row left at a
+// positive power with no counted delegator, or one whose only delegator is
+// expired under expiryEpoch, is absent from both maps.
+func TestDRepVotingPowerOmitsPowerWithoutCountedDelegator(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
-	staked := []byte("drep-s-credential-28-bytes-ssss")
-	unstaked := []byte("drep-u-credential-28-bytes-uuuu")
-	idle := []byte("drep-i-credential-28-bytes-iiii")
+	ghost := []byte("drep-g-credential-28-bytes-gggg")
+	lapsed := []byte("drep-l-credential-28-bytes-llll")
+	live := []byte("drep-v-credential-28-bytes-vvvv")
 	for i, acct := range []models.Account{
-		{StakingKey: powerKey(1), Drep: staked, Active: true, Reward: 5},
-		{StakingKey: powerKey(2), Drep: unstaked, Active: true},
+		{StakingKey: powerKey(1), Drep: live, Active: true, Reward: 5},
+		{StakingKey: powerKey(2), Drep: lapsed, Active: true, ExpirationEpoch: 3},
 	} {
 		acct.AddedSlot = uint64(10 + i)
 		require.NoError(t, store.CreateAccount(nil, &acct))
 	}
-	keyOf := func(drep []byte) string {
-		return models.NewStakeCredentialRef(0, drep).MapKey()
+	for _, row := range []struct {
+		drepType uint64
+		drep     []byte
+	}{
+		{0, ghost},
+		{0, lapsed},
+		{models.DrepTypeAlwaysNoConfidence, []byte{}},
+	} {
+		_, err := store.writeDB.Exec(`INSERT INTO drep_voting_power
+  (drep_type, drep, power, missing) VALUES (?, ?, 7, 0)
+  ON CONFLICT (drep_type, drep) DO UPDATE SET power = 7`,
+			row.drepType, row.drep)
+		require.NoError(t, err)
 	}
-	candidates := map[string]any{
-		keyOf(staked):   staked,
-		keyOf(unstaked): unstaked,
-		keyOf(idle):     idle,
-	}
-	db := &delegatedReadQueryer{queryer: store.instrumentedQueryer(store.readDB)}
 
-	ret := map[string]uint64{keyOf(staked): 5}
-	require.NoError(t, keepDelegatedZeroPower(
-		store, context.Background(), db, ret, candidates, "drep", 0,
-	))
+	refGhost := models.NewStakeCredentialRef(0, ghost)
+	refLapsed := models.NewStakeCredentialRef(0, lapsed)
+	refLive := models.NewStakeCredentialRef(0, live)
+	refs := []models.StakeCredentialRef{refGhost, refLapsed, refLive}
+	byCredential, err := store.GetDRepVotingPowerBatch(refs, 0, nil)
+	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{
-		keyOf(staked):   5,
-		keyOf(unstaked): 0,
-	}, ret)
-	require.Len(t, db.args, 1)
-	require.ElementsMatch(t, []any{unstaked, idle}, db.args[0])
+		refLapsed.MapKey(): 7,
+		refLive.MapKey():   5,
+	}, byCredential)
+	byCredential, err = store.GetDRepVotingPowerBatch(refs, 4, nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{refLive.MapKey(): 5}, byCredential)
 
-	db.args = nil
-	ret = map[string]uint64{keyOf(staked): 5}
-	require.NoError(t, keepDelegatedZeroPower(
-		store, context.Background(), db, ret,
-		map[string]any{keyOf(staked): staked}, "drep", 0,
-	))
-	require.Equal(t, map[string]uint64{keyOf(staked): 5}, ret)
-	require.Empty(t, db.args)
+	byType, err := store.GetDRepVotingPowerByType([]uint64{
+		models.DrepTypeAlwaysAbstain, models.DrepTypeAlwaysNoConfidence,
+	}, 0, nil)
+	require.NoError(t, err)
+	require.Empty(t, byType)
+}
+
+type presenceProbeQueryer struct {
+	queryer
+	statements []string
+	args       [][]any
+}
+
+func (q *presenceProbeQueryer) QueryContext(
+	ctx context.Context,
+	query string,
+	args ...any,
+) (*sql.Rows, error) {
+	q.statements = append(q.statements, query)
+	q.args = append(q.args, args)
+	return q.queryer.QueryContext(ctx, query, args...)
+}
+
+// TestDRepPresenceSeeksOneDelegatorPerDRep explains, with the values bound,
+// every presence probe on a store with many delegators per DRep. Presence
+// needs one counted delegator, so each DRep must be a LIMIT 1 seek through an
+// account index; a plan that scans account, or one read over the DReps' full
+// delegator sets, reads every delegating account for a tally over all DReps.
+func TestDRepPresenceSeeksOneDelegatorPerDRep(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	target := bytesRepeat(0xab, 28)
+	seedDRepVotingPowerFixture(t, store, target)
+	credentials := map[string]drepPresenceProbe{
+		"key":    {drepType: 0, drep: target},
+		"script": {drepType: 1, drep: target},
+		"absent": {drepType: 0, drep: bytesRepeat(0xcd, 28)},
+	}
+	types := map[uint64]drepPresenceProbe{
+		models.DrepTypeAlwaysAbstain:      {drepType: 2},
+		models.DrepTypeAlwaysNoConfidence: {drepType: 3},
+	}
+	for _, expiryEpoch := range []uint64{0, 6} {
+		db := &presenceProbeQueryer{queryer: store.readDB}
+		byCredential := map[string]uint64{"absent": 9}
+		require.NoError(t, keepDelegatedDReps(
+			store, t.Context(), db, byCredential, credentials, expiryEpoch,
+		))
+		require.Equal(t, map[string]uint64{"key": 0, "script": 0}, byCredential)
+		byType := map[uint64]uint64{}
+		require.NoError(t, keepDelegatedDReps(
+			store, t.Context(), db, byType, types, expiryEpoch,
+		))
+		require.Equal(t, map[uint64]uint64{
+			models.DrepTypeAlwaysAbstain:      0,
+			models.DrepTypeAlwaysNoConfidence: 0,
+		}, byType)
+		require.Len(t, db.statements, 2)
+		for i, statement := range db.statements {
+			plan := queryPlan(t, store.writeDB, statement, db.args[i]...)
+			require.NotRegexp(t, `(?m)^SCAN account\b`, plan,
+				"statement: %s", statement)
+			searches := regexp.MustCompile(
+				`(?m)^SEARCH account USING (COVERING )?INDEX `+
+					`idx_account_drep(_type)?_active_staking_key \(drep(_type)?=\? AND active=\?\)$`,
+			).FindAllString(plan, -1)
+			probes := strings.Count(statement, "LIMIT 1)")
+			require.Len(t, searches, probes, "plan: %s", plan)
+			if i == 0 {
+				require.Equal(t, len(credentials), probes)
+			} else {
+				require.Equal(t, len(types), probes)
+			}
+		}
+	}
 }

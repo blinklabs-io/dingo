@@ -122,12 +122,19 @@ func TestGetDRepVotingPowerSeeksDelegators(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 		statements := recorder.snapshot()[mark:]
+		bound := recorder.boundArgs()[mark:]
 		require.NotEmpty(t, statements)
-		for _, statement := range statements {
+		for i, statement := range statements {
 			if !strings.Contains(statement, "account") {
 				continue
 			}
-			args := make([]any, strings.Count(statement, "?"))
+			// The bound values, not NULLs: with sampled statistics SQLite
+			// rates drep = NULL as matching every account without a DRep credential and
+			// plans a LIMIT 1 read as a scan expected to stop at once.
+			args := bound[i]
+			if len(args) != strings.Count(statement, "?") {
+				args = make([]any, strings.Count(statement, "?"))
+			}
 			plan := queryPlan(t, store.writeDB, statement, args...)
 			require.NotRegexp(t, utxoOrAccountScan, plan,
 				"statement: %s", statement)

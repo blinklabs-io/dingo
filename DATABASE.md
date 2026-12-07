@@ -6923,7 +6923,7 @@ naming columns they do not change.
 | `idx_account_drep` | dropped | Prefix of `idx_account_drep_active_staking_key`. |
 | `idx_account_drep_active_staking_key`, `idx_account_drep_type_active_staking_key`, `idx_account_active_pool_staking_key` | kept | DRep power, delegator and pool-delegator readers. Written only when drep, drep type, active or pool change. |
 
-Account lookups by one DRep credential (`GetDRepDelegators`, `GetDRepDelegatorsAtSlot`, and the protocol-version-10 delegator clear in `removeAllDrepDelegators`) match `drep_type` as `+drep_type = ?`. When the sampled planner statistics hold no account with the requested DRep type, as after an `ANALYZE` taken before any script-hash DRep delegation, SQLite rates `idx_account_drep_type_active_staking_key` as selective as `idx_account_drep_active_staking_key` and can choose it, although it matches every account delegated to a DRep of that type. The unary plus keeps `drep_type` out of index selection; PostgreSQL and MySQL accept it on an integer column, and dialect translation leaves it unchanged.
+Account lookups by one DRep credential (`GetDRepDelegators`, `GetDRepDelegatorsAtSlot`, the protocol-version-10 delegator clear in `removeAllDrepDelegators`, and the voting-power presence probe in `keepDelegatedDReps`) match `drep_type` as `+drep_type = ?`. When the sampled planner statistics hold no account with the requested DRep type, as after an `ANALYZE` taken before any script-hash DRep delegation, SQLite rates `idx_account_drep_type_active_staking_key` as selective as `idx_account_drep_active_staking_key` and can choose it, although it matches every account delegated to a DRep of that type. The unary plus keeps `drep_type` out of index selection; PostgreSQL and MySQL accept it on an integer column, and dialect translation leaves it unchanged.
 
 `updateCertificateAccount` reads the stored `active`, `pool`, `drep` and
 `drep_type` and names only the changed ones in the conflict branch of the
@@ -11000,12 +11000,18 @@ delegation from `drep_pending_credit`, less the
 A DRep or predefined type is in the batch and by-type results exactly when an
 active account counted under `expiryEpoch` delegates to it: at 0 when those
 delegators hold nothing, and absent when nobody delegates to it, though
-`drep_voting_power` keeps a row at 0 after the last delegator leaves. Positive
-power already proves a counted delegator, so only the requested DReps at zero
-power are checked, with one `SELECT DISTINCT drep_type, drep FROM account` per
-parameter chunk; that read visits every delegator of the DReps it names, so
-limiting it to zero-power ones keeps a tally over every active DRep from
-reading every delegating account.
+`drep_voting_power` keeps a row at 0 after the last delegator leaves. Power
+alone never makes a DRep present: a stale `drep_voting_power` row, a pending
+credit, or power whose only delegator is expired under `expiryEpoch` can be
+positive with no counted delegator, and such a DRep is absent. Every requested
+DRep is checked with its own `LIMIT 1` subquery on `account` (`active`, the
+DRep's `+drep_type` and `drep`, or its predefined `drep_type`, and the same
+`expiration_epoch` gate), joined by `UNION ALL` in statements of at most 100
+probes. Each subquery seeks `idx_account_drep_active_staking_key` or
+`idx_account_drep_type_active_staking_key` and stops at the first counted
+delegator, passing over only expired ones before it, so a tally over every
+active DRep reads about one account per DRep rather than every delegating
+account.
 
 All three DRep voting-power queries take an `expiryEpoch uint64` argument that
 drives the same CIP-0163 reward-account inactivity exclusion as
