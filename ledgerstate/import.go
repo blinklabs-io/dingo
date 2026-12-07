@@ -352,6 +352,11 @@ type ParsedPool struct {
 	LeiosKeyPublic            []byte // 96 bytes
 	LeiosKeyPossessionProof   []byte // 48 bytes
 	LeiosKeyRegistrationEpoch *uint64
+	// NumDelegators is the ledger's count of the accounts delegated to the
+	// pool in a stake snapshot (spssNumDelegators), zero-stake ones
+	// included, or nil when the record does not carry it: the pool
+	// parameters of a cert state or of an older snapshot layout.
+	NumDelegators *uint64
 }
 
 // ParsedRelay represents a pool relay from the stake pool
@@ -2826,7 +2831,10 @@ func ActivePoolDistributionSnapshots(
 ) []*models.PoolStakeSnapshot {
 	snapshots := make([]*models.PoolStakeSnapshot, 0, len(pools))
 	for _, pool := range pools {
-		if pool.StakeNumerator == 0 || pool.StakeDenominator == 0 {
+		// The ledger's calculatePoolDistr keeps every pool with a
+		// delegator, so a zero numerator is a pool whose delegators hold
+		// nothing and stays; only a ratio without a divisor is unusable.
+		if pool.StakeDenominator == 0 {
 			continue
 		}
 		snapshots = append(snapshots, &models.PoolStakeSnapshot{

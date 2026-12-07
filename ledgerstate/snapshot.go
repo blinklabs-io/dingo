@@ -1526,6 +1526,20 @@ func AggregatePoolStake(
 			agg.totalStake += stake
 		}
 	}
+	// The UTxO-HD snapshot lists only credentials with nonzero stake, so a
+	// pool whose delegators all hold nothing has no credential above; its
+	// record's delegator count is what still makes it part of the
+	// distribution, as calculatePoolDistr requires.
+	for poolHex, pool := range snap.PoolParams {
+		if pool == nil || pool.NumDelegators == nil ||
+			*pool.NumDelegators == 0 {
+			continue
+		}
+		if _, ok := poolMap[poolHex]; ok {
+			continue
+		}
+		poolMap[poolHex] = &poolAgg{delegatorCount: *pool.NumDelegators}
+	}
 
 	// Convert to models. Every pool with at least one delegator gets a row,
 	// including one whose aggregated stake is zero -- dropping those rows (as
