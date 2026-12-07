@@ -47,7 +47,7 @@ func TestHistoryExpiryPrunerIsBoundedByTheIndexerTip(t *testing.T) {
 	n, _ := indexerNodeAt(t, &indexerdb.Tip{
 		Slot: 50, BlockNumber: 5, Hash: []byte("indexer-tip"),
 	})
-	cfg := n.newHistoryExpiryPrunerConfig()
+	cfg := n.newHistoryExpiryPrunerConfig(nil)
 	require.NotNil(t, cfg.Ceiling, "the pruner is not bounded by the IndexerDB")
 	ceiling, ok, err := cfg.Ceiling(t.Context())
 	require.NoError(t, err)

@@ -98,6 +98,12 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// txIndexBackfillMu serializes transaction-index backfill merges and a
+	// lineage reset, whose DropPrefix must not race a historical merge.
+	txIndexBackfillMu sync.Mutex
+	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
+	// and before its deletion transaction. Only tests set it.
+	afterTxIndexBackfillOwnedScan func()
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
@@ -491,13 +497,16 @@ func (s *Store) Apply(
 	)
 }
 
-// ApplyBatch applies changes in order in one transaction, so a reader or a
-// crash sees all of them or none, and records tip when it is not nil. The
-// transaction also writes a journal record per point the changes belong to,
-// holding every touched output's state before that point's changes, which
-// Rollback restores. A tip past the last change's point gets a record of its
-// own. It reports, but still applies past, removed outputs that are not live
-// and added outputs that already are.
+// ApplyBatch applies changes in order and records tip when it is not nil. A
+// reader sees all of them or none, and so, through the failure mark and the
+// startup rewind, does a crash: changes more than one Badger transaction
+// takes, even one block's, are written in several (see ApplyLedgerBatch).
+// The writes include a journal record per point the changes belong to, or
+// per part of a point written in parts, holding every touched output's state
+// before those changes, which Rollback restores. A tip past the last
+// change's point gets a record of its own. It reports, but still applies
+// past, removed outputs that are not live and added outputs that already
+// are.
 func (s *Store) ApplyBatch(
 	tip *ocommon.Point,
 	changes []Change,
@@ -558,13 +567,19 @@ type LedgerBatch struct {
 // written with the UTxO changes. The nonce prune is not: after any
 // RowPut.WipePrefix delete, the non-checkpoint nonces before
 // PruneNoncesBefore are deleted in transactions of their own, ahead of the
-// UTxO changes and the tip. An error before the first UTxO transaction
-// leaves the prune committed and the tip and UTxOs unchanged; the next prune
-// deletes any nonces it left. An error after a UTxO transaction has
-// committed leaves the tip unchanged and, for a batch with a tip, changes or
-// slotted rows, a failure mark from which startup rewinds the partial
-// changes. A rollback deletes the nonces above the point
-// it restores, so nonces need no journal.
+// UTxO changes and the tip. A rollback deletes the nonces above the point it
+// restores, so nonces need no journal.
+//
+// A batch too big for one Badger transaction is written in several. The
+// first sets a failure mark and the last writes the tip and clears the mark,
+// so the tip moves only once every change is in. An error before the first
+// UTxO transaction leaves the prune committed and the tip and UTxOs
+// unchanged; the next prune deletes any nonces it left. A stop after a UTxO
+// transaction has committed leaves the tip unchanged and, for a batch with a
+// tip, changes or slotted rows, the mark, whose startup rewind undoes the
+// journal records past the tip. A block whose changes alone are too big is
+// written in parts, each with its own record; Rollback undoes such a block
+// under its pending mark.
 func (s *Store) ApplyLedgerBatch(
 	tip *ocommon.Point,
 	batch LedgerBatch,
@@ -774,7 +789,7 @@ func (s *Store) applyLedgerTxn(
 	// tip before it is the previous record's point.
 	startRecord := func(point ocommon.Point) error {
 		if open {
-			if err := appendJournal(txn, rec); err != nil {
+			if err := s.appendUndoable(txn, rec); err != nil {
 				return err
 			}
 			rec = journalRecord{
@@ -881,7 +896,7 @@ func (s *Store) applyLedgerTxn(
 		}
 	}
 	if open {
-		if err := appendJournal(txn, rec); err != nil {
+		if err := s.appendUndoable(txn, rec); err != nil {
 			return err
 		}
 		chain.last, chain.has, chain.baseline = segment, true, baseline

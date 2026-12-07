@@ -15,13 +15,17 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/internal/config"
@@ -256,5 +260,46 @@ func TestReleasedMigrationReadsPromotedBlocks(t *testing.T) {
 		require.Equal(t, want.Hash, got.Hash)
 		require.Equal(t, want.Cbor, got.Cbor)
 		require.NoError(t, reopened.Close(context.Background()))
+	}
+}
+
+func TestReleasedMigrationRetainsInlineParameterUpdates(t *testing.T) {
+	t.Parallel()
+	for _, stop := range []string{"", nodestorage.ReleasedStepOutputs} {
+		t.Run("stop_at_"+stop, func(t *testing.T) {
+			t.Parallel()
+			dir := adoptedReleasedDatabase(t)
+			// The IndexerDB copy is already adopted. Its released ledger source
+			// still stores proposals inline, including ones predating the rewind.
+			raw, err := sql.Open("sqlite", filepath.Join(dir, "metadata.sqlite"))
+			require.NoError(t, err)
+			want := []models.PParamUpdate{
+				{GenesisHash: bytes.Repeat([]byte{1}, 28), Cbor: []byte{0xa1, 0x0e, 0x82, 0x03, 0x00}},
+				{GenesisHash: bytes.Repeat([]byte{2}, 28), Cbor: []byte{0xa1, 0x00, 0x01}},
+			}
+			for _, u := range want {
+				_, err = raw.Exec("INSERT INTO pparam_update (genesis_hash, cbor, added_slot, epoch) VALUES (?, ?, 0, 0)", u.GenesisHash, u.Cbor)
+				require.NoError(t, err)
+			}
+			require.NoError(t, raw.Close())
+			if stop != "" {
+				_, err := releasedOpen(t, dir, func(step string) error {
+					if step == stop {
+						return errMigrationStopped
+					}
+					return nil
+				})
+				require.ErrorIs(t, err, errMigrationStopped)
+			}
+			rt, err := releasedOpen(t, dir, nil)
+			require.NoError(t, err, "released proposals must load as inline CBOR, not offsets")
+			require.NoError(t, rt.Close(context.Background()))
+			set, _, err := nodestorage.OpenUtxoSet(nodestorage.UtxoSetConfig{DataDir: dir, CardanoNodeConfig: previewNodeConfig(t)})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, set.Close()) }()
+			var got []models.PParamUpdate
+			require.NoError(t, set.PParamUpdates(func(u models.PParamUpdate) error { got = append(got, u); return nil }))
+			require.Equal(t, want, got, "migration retains every proposal and its original payload")
+		})
 	}
 }

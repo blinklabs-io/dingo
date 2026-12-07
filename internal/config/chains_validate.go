@@ -127,6 +127,8 @@ func chainListeners(c *Config, mode RunMode) []chainListener {
 	apiHosts := effectiveAPIListenerHosts(c)
 	add("plugins.api.mcp.config.port", apiHosts.mcp,
 		APIPluginPort(c.Plugins.API.Mcp), serving)
+	add("plugins.api.ogmios.config.port", c.BindAddr,
+		APIPluginPort(c.Plugins.API.Ogmios), serving)
 	add("plugins.api.utxorpc.config.port", apiHosts.utxorpc,
 		APIPluginPort(c.Plugins.API.Utxorpc), serving)
 	add("plugins.api.blockfrost.config.port", apiHosts.blockfrost,

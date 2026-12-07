@@ -180,29 +180,25 @@ func (e *Engine) applyReplayedStakeRewardRound(
 		)
 	}
 	// The round being replayed is that of the boundary into newEpoch-1. When
-	// that is the first Shelley round its performance epoch is Byron and it
-	// has no pool performance; cardano-ledger rebuilds the same update.
-	byronPerformance, err := e.rewardPerformanceEpochIsByron(txn, newEpoch-1)
+	// its basis reaches into Byron it has no pool performance or no stake
+	// snapshot; cardano-ledger rebuilds the same update.
+	app, ok, err := e.byronBasisStakeRewardApplication(txn, newEpoch-1)
 	if err != nil {
 		return err
 	}
-	var app *StakeRewardApplication
-	if byronPerformance {
-		app, err = e.firstShelleyStakeRewardApplication(txn, newEpoch-1)
-		if err != nil {
-			return err
-		}
-	} else {
-		var ok bool
+	if !ok {
 		app, ok, err = e.CalculateStakeRewardApplication(ctx,
 			txn, newEpoch-1, boundarySlot, boundarySlot, true,
 		)
 		if err != nil {
 			return err
 		}
-		if !ok || app == nil {
+		if !ok {
 			return nil
 		}
+	}
+	if app == nil {
+		return nil
 	}
 	baselineCopy := *baseline
 	app.ReplayBaseline = &baselineCopy

@@ -325,6 +325,7 @@ func TestQueryLedgerTip(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	pinnedHash := repeatedBytes(32, 0xAB)
 	tipHash := repeatedBytes(32, 0xCD)
 	seedBlockAtSlot(t, ls, 100, pinnedHash)
@@ -406,7 +407,8 @@ func TestQueryProposedProtocolParamsUpdatesBeforeConway(t *testing.T) {
 	ls.publishSnapshotsLocked()
 	_, err := ls.Query(
 		t.Context(),
-		shelleyBlockQuery(
+		shelleyBlockQueryIn(
+			eras.BabbageEraDesc.Id,
 			&olocalstatequery.ShelleyProposedProtocolParamsUpdatesQuery{},
 		),
 		QueryPoint{},

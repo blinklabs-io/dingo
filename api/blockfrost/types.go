@@ -163,7 +163,9 @@ type ProtocolParamsResponse struct {
 	//nolint:tagliatelle
 	PvtPPSecurityGroup         *float64 `json:"pvt_p_p_security_group"`
 	MinFeeRefScriptCostPerByte *float64 `json:"min_fee_ref_script_cost_per_byte"`
-	CostModelsRaw              *any     `json:"cost_models_raw"`
+	// CostModelsRaw is omitted, not null, for an epoch without cost models,
+	// as Blockfrost answers it; cost_models stays present as null.
+	CostModelsRaw *any `json:"cost_models_raw,omitempty"`
 }
 
 // NetworkResponse represents Blockfrost network info.

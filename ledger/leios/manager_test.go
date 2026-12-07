@@ -2779,6 +2779,76 @@ func (f *managerFixture) makePrototypeVote(
 	}
 }
 
+// TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash covers the
+// two preimages a prototype certificate's aggregate signature may cover: the
+// Musashi chain's early epochs certify the bare ranking block hash, later
+// ones the CBOR byte-string encoding.
+func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
+	t *testing.T,
+) {
+	t.Parallel()
+	fixture := newManagerFixture(t, func(f *managerFixture, cfg *VoteManagerConfig) {
+		keys := make(map[string]*lcommon.LeiosKey, len(f.members))
+		for _, member := range f.members {
+			key := f.keys[member.VoterId]
+			proof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
+			require.NoError(t, err)
+			keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
+				PublicKey:       key.PublicKeyBytes(),
+				PossessionProof: proof,
+			}
+		}
+		cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
+	})
+	rbHash := lcommon.NewBlake2b256([]byte("announcing ranking block"))
+	otherHash := lcommon.NewBlake2b256([]byte("another ranking block"))
+	signers := make([]byte, lcommon.LeiosSignerBitfieldSize(10))
+	for voterID := range uint64(10) {
+		signers[voterID/8] |= 1 << (7 - voterID%8)
+	}
+	certify := func(message []byte) []byte {
+		t.Helper()
+		signatures := make([][]byte, 0, 10)
+		for voterID := range uint64(10) {
+			signature, err := SignVote(fixture.keys[voterID], message)
+			require.NoError(t, err)
+			signatures = append(signatures, signature)
+		}
+		aggregate, err := AggregateSignatures(signatures)
+		require.NoError(t, err)
+		return aggregate
+	}
+	bareSignature := certify(rbHash.Bytes())
+	cborSignature := certify(PrototypeVoteMessageBytes(rbHash))
+
+	for name, signature := range map[string][]byte{
+		"bare": bareSignature,
+		"cbor": cborSignature,
+	} {
+		require.NoError(t, fixture.mgr.ValidateDijkstraCertificate(
+			5,
+			signers,
+			signature,
+			PrototypeCertificateMessages(rbHash)...,
+		), name)
+		require.ErrorIs(t, fixture.mgr.ValidateDijkstraCertificate(
+			5,
+			signers,
+			signature,
+			PrototypeCertificateMessages(otherHash)...,
+		), ErrInvalidCertificate, name)
+	}
+	require.ErrorIs(t, fixture.mgr.ValidateDijkstraCertificate(
+		5,
+		signers,
+		bareSignature,
+		PrototypeVoteMessageBytes(rbHash),
+	), ErrInvalidCertificate)
+	err := fixture.mgr.ValidateDijkstraCertificate(5, signers, bareSignature)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrInvalidCertificate)
+}
+
 func TestVoteManagerValidatesDijkstraCertificateStrictly(t *testing.T) {
 	t.Parallel()
 	fixture := newManagerFixture(t, func(f *managerFixture, cfg *VoteManagerConfig) {

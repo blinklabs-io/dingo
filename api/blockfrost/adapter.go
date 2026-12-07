@@ -1411,22 +1411,32 @@ func (a *NodeAdapter) DRep(
 	if credential.Predefined != nil {
 		return a.predefinedDRep(ctx, credential, txn)
 	}
-	if credential.CredentialTagKnown {
-		var credentialTag uint8
-		if credential.HasScript {
-			credentialTag = 1
+	for _, tag := range drepTags(credential) {
+		info, err := a.drepByCredentialTag(ctx, credential, tag, txn)
+		if !errors.Is(err, ErrDRepNotFound) {
+			return info, err
 		}
-		return a.drepByCredentialTag(ctx, credential, credentialTag, txn)
 	}
-
-	info, err := a.drepByCredentialTag(ctx, credential, 0, txn)
-	if err == nil {
-		return info, nil
-	}
-	if !errors.Is(err, ErrDRepNotFound) {
+	tag, found, err := a.delegatedDRepTag(credential, txn.Metadata())
+	if err != nil {
 		return DRepInfo{}, err
 	}
-	return a.drepByCredentialTag(ctx, credential, 1, txn)
+	if !found {
+		return DRepInfo{}, fmt.Errorf(
+			"drep %x: %w", credential.Hash, ErrDRepNotFound,
+		)
+	}
+	// A delegation target that never registered is not a DRep to the ledger:
+	// it holds no voting power and, from protocol version 10, cannot be
+	// delegated to. Blockfrost reports it active because db-sync creates a
+	// drep_hash for it; reporting that would steer delegators to it.
+	hasScript := tag == 1
+	return DRepInfo{
+		DRepID:    credential.ID,
+		Hex:       drepHexID(credential, hasScript),
+		Amount:    "0",
+		HasScript: hasScript,
+	}, nil
 }
 
 // predefinedDRep returns the special always-abstain /
@@ -1487,13 +1497,17 @@ func (a *NodeAdapter) drepInactivityPeriod() (uint64, bool) {
 
 // drepStatus derives the Blockfrost retirement/expiry view of a DRep
 // row. A DRep with no recorded activity falls back to its registration
-// epoch, and a missing expiry epoch is derived from the drep_activity
-// protocol parameter, matching hosted Blockfrost semantics.
+// epoch, and a retired DRep's retirement counts as activity. Expiry is the
+// ledger's expiry epoch, which dormant epochs extend; Blockfrost's last
+// activity plus drep_activity ignores them and reports expired a DRep whose
+// stake the ledger still counts. Only a row with no stored expiry derives one
+// from drep_activity.
 func drepStatus(
 	active bool,
 	lastActivityEpoch uint64,
 	expiryEpoch uint64,
 	registrationEpoch uint64,
+	retirementEpoch uint64,
 	currentEpoch uint64,
 	inactivityPeriod uint64,
 	inactivityKnown bool,
@@ -1503,24 +1517,20 @@ func drepStatus(
 	if lastActive == 0 {
 		lastActive = registrationEpoch
 	}
-	// Track whether an expiry is known separately from its value. A derived
-	// expiry of 0 is legitimate — drep_activity 0 on a DRep that last acted
-	// in epoch 0 — so testing the number for zero would read a real expiry as
-	// "none known" and report that DRep active forever.
-	//
-	// A stored expiry_epoch of 0 still means "not recorded": the column has
-	// no null, and that convention predates this function.
-	expiry := expiryEpoch
-	expiryKnown := expiry > 0
+	if retired {
+		lastActive = max(lastActive, retirementEpoch)
+	}
 	// Derive an expiry only when the era actually reports drep_activity.
 	// Gating on "inactivityPeriod > 0" instead would conflate an era with no
 	// DRep semantics against a chain that set drep_activity to 0, where a
-	// DRep expires the epoch it last acted.
-	if !expiryKnown && inactivityKnown {
-		expiry = lastActive + inactivityPeriod
-		expiryKnown = true
+	// DRep expires the epoch after it last acted.
+	switch {
+	case retired:
+	case expiryEpoch > 0:
+		expired = expiryEpoch < currentEpoch
+	case inactivityKnown:
+		expired = lastActive+inactivityPeriod < currentEpoch
 	}
-	expired = !retired && expiryKnown && expiry < currentEpoch
 	return retired, expired, lastActive
 }
 
@@ -1618,34 +1628,49 @@ func (a *NodeAdapter) drepByCredentialTag(
 		)
 	}
 
+	// Only a deregistration certificate gives a retirement epoch: a DRep
+	// made inactive without one keeps its last activity as last_active.
+	var retirementEpoch uint64
+	if !drep.Active {
+		retirementSlot, found, err := db.Metadata().GetDrepRetirementSlot(
+			credentialTag, credential.Hash, txn.Metadata(),
+		)
+		if err != nil {
+			return DRepInfo{}, fmt.Errorf(
+				"get drep retirement slot %x: %w",
+				credential.Hash,
+				err,
+			)
+		}
+		if found {
+			retirement, err := a.ledgerState.SlotToEpoch(retirementSlot)
+			if err != nil {
+				return DRepInfo{}, fmt.Errorf(
+					"get DRep retirement epoch for slot %d: %w",
+					retirementSlot,
+					err,
+				)
+			}
+			retirementEpoch = retirement.EpochId
+		}
+	}
+
 	inactivityPeriod, inactivityKnown := a.drepInactivityPeriod()
 	retired, expired, lastActive := drepStatus(
 		drep.Active,
 		drep.LastActivityEpoch,
 		drep.ExpiryEpoch,
 		registrationEpoch.EpochId,
+		retirementEpoch,
 		currentEpoch,
 		inactivityPeriod,
 		inactivityKnown,
 	)
 
-	// Echo the identifier form the caller used: CIP-129 inputs carry
-	// the credential-type prefix byte in hex, legacy inputs the bare
-	// 28-byte hash.
-	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CIP129 {
-		hexID = hex.EncodeToString(
-			append(
-				[]byte{cip129DRepHeader(hasScript)},
-				credential.Hash...,
-			),
-		)
-	}
-
 	regEpoch := registrationEpoch.EpochId
 	return DRepInfo{
 		DRepID:          credential.ID,
-		Hex:             hexID,
+		Hex:             drepHexID(credential, hasScript),
 		Amount:          strconv.FormatUint(power, 10),
 		Active:          !retired,
 		ActiveEpoch:     &regEpoch,
@@ -1654,6 +1679,17 @@ func (a *NodeAdapter) drepByCredentialTag(
 		Expired:         expired,
 		LastActiveEpoch: &lastActive,
 	}, nil
+}
+
+// drepHexID echoes the identifier form the caller used: CIP-129 inputs carry
+// the credential-type prefix byte in hex, legacy inputs the bare 28-byte hash.
+func drepHexID(credential DRepCredential, hasScript bool) string {
+	if !credential.CIP129 {
+		return hex.EncodeToString(credential.Hash)
+	}
+	return hex.EncodeToString(
+		append([]byte{cip129DRepHeader(hasScript)}, credential.Hash...),
+	)
 }
 
 // cip129DRepHeader returns the CIP-129 governance-credential header
@@ -1754,6 +1790,8 @@ func (a *NodeAdapter) DReps(
 		expired    bool
 		lastActive *uint64
 		amount     uint64
+		// unregistered has no voting power to look up.
+		unregistered bool
 	}
 	entries := make([]entry, 0, len(dreps)+2)
 	for i := range dreps {
@@ -1769,11 +1807,24 @@ func (a *NodeAdapter) DReps(
 		// The most recent registration certificate is the active_epoch
 		// source; storage has already resolved its epoch for this page.
 		registrationEpoch := drep.RegistrationEpoch
+		if drep.Unregistered {
+			// A credential that was only delegated to is listed, as
+			// Blockfrost lists it, but it never registered: not retired,
+			// not expired, never acted, and without voting power.
+			entries = append(entries, entry{
+				credential:   drep.Credential,
+				tag:          drep.CredentialTag,
+				firstSeen:    drep.FirstSeenSlot,
+				unregistered: true,
+			})
+			continue
+		}
 		retired, expired, lastActive := drepStatus(
 			drep.Active,
 			drep.LastActivityEpoch,
 			drep.ExpiryEpoch,
 			registrationEpoch,
+			drep.RetirementEpoch,
 			currentEpoch,
 			inactivity,
 			inactivityKnown,
@@ -1800,6 +1851,9 @@ func (a *NodeAdapter) DReps(
 				specialTypes = append(
 					specialTypes, *items[i].predefined,
 				)
+				continue
+			}
+			if items[i].unregistered {
 				continue
 			}
 			refs = append(refs, models.StakeCredentialRef{
@@ -1863,6 +1917,9 @@ func (a *NodeAdapter) DReps(
 		for i := range items {
 			if items[i].predefined != nil {
 				items[i].amount = typePowers[*items[i].predefined]
+				continue
+			}
+			if items[i].unregistered {
 				continue
 			}
 			ref := models.StakeCredentialRef{
@@ -5130,6 +5187,13 @@ func (a *NodeAdapter) TransactionEvaluate(
 				err,
 			)
 		}
+		// Only a redeemer's script reads the resolved inputs, so Ogmios
+		// answers a transaction without redeemers with an empty result
+		// whether or not its inputs still exist. Any other resolution
+		// failure may be a storage fault and is still reported.
+		if !hasRedeemers(tx) && isMissingInputFailure(err) {
+			return TransactionEvaluationResponse{}, nil
+		}
 		return nil, fmt.Errorf(
 			"%w: %w",
 			ErrTransactionEvaluation,
@@ -5152,6 +5216,37 @@ func (a *NodeAdapter) TransactionEvaluate(
 		}
 	}
 	return result, nil
+}
+
+// hasRedeemers reports whether tx, or any of its Dijkstra sub-transactions,
+// carries a redeemer.
+func hasRedeemers(tx lcommon.Transaction) bool {
+	return witnessSetHasRedeemers(tx.Witnesses()) ||
+		slices.ContainsFunc(
+			lcommon.SubTransactionWitnessSetsFromTransaction(tx),
+			witnessSetHasRedeemers,
+		)
+}
+
+func witnessSetHasRedeemers(witnesses lcommon.TransactionWitnessSet) bool {
+	if witnesses == nil || witnesses.Redeemers() == nil {
+		return false
+	}
+	for range witnesses.Redeemers().Iter() {
+		return true
+	}
+	return false
+}
+
+// isMissingInputFailure reports an input that resolution found absent or
+// already spent, rather than one it could not read.
+func isMissingInputFailure(err error) bool {
+	if !errors.Is(err, lcommon.ErrInputResolution) &&
+		!errors.Is(err, lcommon.ErrReferenceInputResolution) {
+		return false
+	}
+	return errors.Is(err, database.ErrUtxoNotFound) ||
+		errors.Is(err, ledger.ErrUtxoAlreadyConsumed)
 }
 
 // TransactionCBOR returns raw signed transaction CBOR bytes for the requested

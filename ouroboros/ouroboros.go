@@ -451,7 +451,7 @@ type Ouroboros struct {
 	// offers are queued only after that header. Guarded by
 	// leiosAnnouncementsMu.
 	leiosPendingForgedOffers   map[string]leiosPendingForgedOffer
-	leiosAnnouncementInFlight  map[string]struct{}
+	leiosAnnouncementInFlight  map[string]*leiosAnnouncementValidation
 	leiosInvalidAnnouncements  *ratewindow.FixedWindow
 	leiosInvalidAnnouncementMu sync.Mutex
 	// leiosOfferBudget caps how many endorser-block offers one remote host
@@ -1006,7 +1006,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		),
 		leiosEBLog:                newLeiosForgedEBLog(),
 		leiosAnnouncements:        make(map[string]leiosAnnouncement),
-		leiosAnnouncementInFlight: make(map[string]struct{}),
+		leiosAnnouncementInFlight: make(map[string]*leiosAnnouncementValidation),
 		leiosInvalidAnnouncements: ratewindow.NewFixedWindow(
 			leiosInvalidAnnouncementWindow,
 			0,

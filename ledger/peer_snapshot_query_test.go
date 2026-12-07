@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -78,8 +79,9 @@ func atSlot(slot uint64) olocalstatequery.WithOriginSlot {
 func TestQueryLedgerPeerSnapshotDispatch(t *testing.T) {
 	t.Parallel()
 
-	ls := &LedgerState{db: newTestDB(t)}
+	ls := &LedgerState{db: newTestDB(t), currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
+	ls.publishSnapshotsLocked()
 	// The handler reads the snapshot slot from the same DB transaction as the
 	// pool data, so seed the tip in the database rather than in-memory state.
 	require.NoError(t, ls.db.SetTip(
@@ -89,6 +91,7 @@ func TestQueryLedgerPeerSnapshotDispatch(t *testing.T) {
 
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 				PeerKind: olocalstatequery.LedgerPeerKindAll,
 			},
@@ -508,16 +511,19 @@ func peerSnapshotV23Ledger(t *testing.T) *LedgerState {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, cfg.ShelleyGenesis().NetworkMagic)
 	ls := &LedgerState{
-		db:     newTestDB(t),
-		config: LedgerStateConfig{CardanoNodeConfig: cfg},
+		db:         newTestDB(t),
+		currentEra: eras.ConwayEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
 	}
 	fxAttachLedgerDB(t, ls)
+	ls.publishSnapshotsLocked()
 	return ls
 }
 
 func peerSnapshotV23Query(kind olocalstatequery.LedgerPeerKind) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 				Type:         olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
 				PeerKind:     kind,
@@ -658,8 +664,9 @@ func TestLedgerPeerSnapshotV23RejectsMalformedTipHash(t *testing.T) {
 func TestQueryLedgerPeerSnapshotV23RequiresNetworkMagic(t *testing.T) {
 	t.Parallel()
 
-	ls := &LedgerState{db: newTestDB(t)}
+	ls := &LedgerState{db: newTestDB(t), currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
+	ls.publishSnapshotsLocked()
 	_, err := ls.Query(
 		t.Context(),
 		peerSnapshotV23Query(olocalstatequery.LedgerPeerKindBig),
@@ -670,6 +677,7 @@ func TestQueryLedgerPeerSnapshotV23RequiresNetworkMagic(t *testing.T) {
 
 	legacy := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 				Type:     olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
 				PeerKind: olocalstatequery.LedgerPeerKindBig,

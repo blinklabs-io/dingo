@@ -972,7 +972,7 @@ func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
 		{
 			Hash: genesis, Slot: 0, Valid: true,
 			BlockHash: mustHex(fx.adapter.ledgerState.CardanoNodeConfig().ByronGenesisHash),
-			Outputs: []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
+			Outputs:   []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
 		},
 		{
 			Hash: first, Slot: 60, Valid: true, Fee: 200000,

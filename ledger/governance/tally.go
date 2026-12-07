@@ -788,6 +788,37 @@ func includeActiveProposalDepositsInSPOVotingState(
 	return nil
 }
 
+// includeProposalDeposits adds the deposits of the proposals pending in the
+// tally's epoch to state, once.
+func (tc *TallyContext) includeProposalDeposits(
+	ctx context.Context,
+	state *SPOVotingState,
+) error {
+	if tc.DB == nil {
+		return nil
+	}
+	activeProposalEpoch := tc.CurrentEpoch
+	if tc.ActiveProposalEpoch != nil {
+		activeProposalEpoch = *tc.ActiveProposalEpoch
+	}
+	expiryEpoch := uint64(0)
+	if tc.DelegatorInactivityOn {
+		expiryEpoch = tc.CurrentEpoch
+	}
+	if err := includeActiveProposalDepositsInSPOVotingState(ctx,
+		tc.DB,
+		tc.Txn,
+		activeProposalEpoch,
+		expiryEpoch,
+		state,
+	); err != nil {
+		return fmt.Errorf(
+			"active proposal deposit SPO voting power: %w", err,
+		)
+	}
+	return nil
+}
+
 func tallySPOVotes(
 	ctx context.Context,
 	tc *TallyContext,
@@ -803,26 +834,8 @@ func tallySPOVotes(
 		}
 		tc.SPOState = state
 	}
-	if tc.DB != nil {
-		activeProposalEpoch := tc.CurrentEpoch
-		if tc.ActiveProposalEpoch != nil {
-			activeProposalEpoch = *tc.ActiveProposalEpoch
-		}
-		expiryEpoch := uint64(0)
-		if tc.DelegatorInactivityOn {
-			expiryEpoch = tc.CurrentEpoch
-		}
-		if err := includeActiveProposalDepositsInSPOVotingState(ctx,
-			tc.DB,
-			tc.Txn,
-			activeProposalEpoch,
-			expiryEpoch,
-			state,
-		); err != nil {
-			return fmt.Errorf(
-				"active proposal deposit SPO voting power: %w", err,
-			)
-		}
+	if err := tc.includeProposalDeposits(ctx, state); err != nil {
+		return err
 	}
 
 	dist := state.Dist

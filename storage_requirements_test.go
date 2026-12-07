@@ -22,6 +22,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func withUtxorpcConfigKey(key string, value any) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.Plugins.API.Utxorpc.Config[key] = value
+	}
+}
+
 func storageRequirementsTestConfig(opts ...ConfigOptionFunc) Config {
 	return NewConfig(append([]ConfigOptionFunc{
 		WithPrometheusRegistry(prometheus.NewRegistry()),
@@ -67,8 +73,38 @@ func TestNewEnablesDeclaredStorageFeatures(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, n.Stop()) })
 
 	require.Equal(t, []plugin.StorageFeature{
+		plugin.StorageFeatureTxHistoryBackfill,
 		plugin.StorageFeatureUtxorpc,
 	}, n.config.storageFeatures)
+}
+
+func TestUtxorpcDatumIndexRequiresExplicitOptIn(t *testing.T) {
+	t.Parallel()
+
+	n, err := New(storageRequirementsTestConfig(
+		WithStorageMode(StorageModeCore),
+		withUtxorpcConfigKey("datumIndex", true),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, n.Stop()) })
+	require.Equal(t, []plugin.StorageFeature{
+		plugin.StorageFeatureDatumIndex,
+		plugin.StorageFeatureTxHistoryBackfill,
+		plugin.StorageFeatureUtxorpc,
+	}, n.config.storageFeatures)
+}
+
+func TestDisabledUtxorpcDoesNotEnableItsStorageFeatures(t *testing.T) {
+	t.Parallel()
+
+	n, err := New(storageRequirementsTestConfig(
+		WithStorageMode(StorageModeCore),
+		withUtxorpcConfigKey("port", uint(0)),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, n.Stop()) })
+
+	require.Empty(t, n.config.storageFeatures)
 }
 
 func TestAPIStorageTierEnablesEveryDeclaredFeature(t *testing.T) {
@@ -84,11 +120,14 @@ func TestAPIStorageTierEnablesEveryDeclaredFeature(t *testing.T) {
 		plugin.StorageFeatureBark,
 		plugin.StorageFeatureBlockfrost,
 		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureDatumIndex,
 		plugin.StorageFeatureKupo,
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
 		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureOgmios,
+		plugin.StorageFeatureTxHistoryBackfill,
 		plugin.StorageFeatureUtxorpc,
 	}, n.config.storageFeatures)
 }

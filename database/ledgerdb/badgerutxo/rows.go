@@ -134,6 +134,30 @@ func journalRow(txn *badger.Txn, slot uint64, pk []byte) error {
 	return txn.Set(jk, before)
 }
 
+func takeTxIndexBackfillOwnership(
+	txn *badger.Txn,
+	slot uint64,
+	key []byte,
+) error {
+	value, found, err := getRow(txn, key)
+	if err != nil || !found {
+		return err
+	}
+	// Only rows with an exact block location can come from the backfill.
+	if len(value) != TxIndexValueHeaderLen+hashLen {
+		return nil
+	}
+	marker := txIndexBackfillOwnedKey(key[1:], value)
+	_, owned, err := getRow(txn, marker)
+	if err != nil || !owned {
+		return err
+	}
+	if err := journalRow(txn, slot, marker); err != nil {
+		return err
+	}
+	return txn.Delete(marker)
+}
+
 func putRows(txn *badger.Txn, puts []RowPut) error {
 	for _, p := range puts {
 		if p.WipeRewardEpoch {
@@ -166,6 +190,11 @@ func putRows(txn *badger.Txn, puts []RowPut) error {
 		}
 		if !p.SkipJournal {
 			if err := journalRow(txn, p.Slot, p.Key); err != nil {
+				return err
+			}
+		}
+		if !p.Delete && p.Key[0] == TxIndexTag {
+			if err := takeTxIndexBackfillOwnership(txn, p.Slot, p.Key); err != nil {
 				return err
 			}
 		}

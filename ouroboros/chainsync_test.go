@@ -4517,14 +4517,68 @@ func TestChainsyncServerFindIntersectEmitsNotFoundForUnknownPoint(
 	)
 }
 
-// TestChainsyncServerFindIntersectAcceptsPointListAtLimit verifies a point
-// list exactly at chainsyncMaxFindIntersectPoints is served normally. An empty
+// TestChainsyncServerFindIntersectAnswersFirstListedPointOnChain verifies
+// FindIntersect answers with the first point of the client's list that is on
+// the chain, not the highest one, and that serving resumes after that point.
+// The reference node applies this rule to node-to-node and node-to-client
+// alike, so both modes are covered.
+func TestChainsyncServerFindIntersectAnswersFirstListedPointOnChain(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		mode          csmock.Mode
+		waitForLedger bool
+	}{
+		{"NtC", csmock.ModeNtC, true},
+		{"NtN", csmock.ModeNtN, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newChainsyncServerFixtureServing(
+				t,
+				tc.mode,
+				OuroborosConfig{},
+				tc.waitForLedger,
+			)
+			points := f.appendLinkedBlocks(t, 3)
+			unknown := ocommon.NewPoint(2, make([]byte, 32))
+
+			require.NoError(t, f.h.FindIntersect([]ocommon.Point{
+				unknown,
+				points[0],
+				points[2],
+			}))
+			msg := f.observe(t)
+			require.True(t, msg.IsIntersectFound(), "expected IntersectFound")
+			gotPoint, ok := msg.Point()
+			require.True(t, ok)
+			require.Equal(
+				t,
+				points[0],
+				gotPoint,
+				"the first listed point on the chain must win over a later, "+
+					"higher one",
+			)
+			if tc.mode == csmock.ModeNtC {
+				f.requireServesFromIntersect(t, points[0], 2, 3)
+			}
+		})
+	}
+}
+
+// TestChainsyncServerFindIntersectAcceptsPointListAtLimit verifies a
+// node-to-node point list exactly at chainsyncMaxFindIntersectPoints is served
+// normally. An empty
 // chain intersects any in-bounds request at origin, so IntersectFound at
 // origin proves the cap did not short-circuit the request.
 func TestChainsyncServerFindIntersectAcceptsPointListAtLimit(t *testing.T) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 
 	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
 	require.NoError(t, f.h.FindIntersect(points))
@@ -4540,15 +4594,15 @@ func TestChainsyncServerFindIntersectAcceptsPointListAtLimit(t *testing.T) {
 	require.Equal(t, csmock.OriginPoint(), gotPoint)
 }
 
-// TestChainsyncServerFindIntersectRejectsPointListOverLimit verifies an
-// over-limit list is rejected with IntersectNotFound before any intersection
+// TestChainsyncServerFindIntersectRejectsPointListOverLimit verifies a
+// node-to-node over-limit list is rejected with IntersectNotFound before any intersection
 // lookup, rather than tearing the connection down. On an empty chain the
 // lookup would otherwise have matched origin, so IntersectNotFound here proves
 // the cap short-circuited the request.
 func TestChainsyncServerFindIntersectRejectsPointListOverLimit(t *testing.T) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 
 	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints + 1)
 	require.NoError(t, f.h.FindIntersect(points))
@@ -4579,7 +4633,7 @@ func TestChainsyncServerFindIntersectDeduplicatesRepeatedPointsForBudget(
 ) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 
 	// An empty chain intersects any in-bounds request at origin, so
 	// IntersectFound here only tells us the request wasn't rejected — the
@@ -4620,7 +4674,7 @@ func TestChainsyncServerFindIntersectRateLimitsRepeatedRequests(
 ) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 	f.limiter.bucket.mu.Lock()
 	f.limiter.bucket.refillRate = 0
 	f.limiter.bucket.mu.Unlock()
@@ -6201,68 +6255,114 @@ func TestNewOuroborosDoesNotMutateChainsyncNtNTimeouts(t *testing.T) {
 	require.Equal(t, before, snapshotChainsyncNtNTimeouts())
 }
 
-// TestChainsyncConnectionConfigOptionCreatesPerConnectionBudget verifies that
-// reusing the cached production option for two connections does not share the
-// FindIntersect work budget. Each connection must be able to spend its own
+// TestChainsyncConnectionConfigOptionFindIntersectLimits verifies the
+// production connection option applies the FindIntersect point cap and work
+// budget to node-to-node peers only.
+//
+// Node-to-client must answer a point list of any length, any number of times
+// on one connection: a list over the node-to-node cap, sent four times in a
+// row, is served every time.
+//
+// Node-to-node keeps its per-connection budget, and reusing the cached option
+// for two connections must not share it: each connection can spend its own
 // full burst, while a second request on the same connection is refused.
-func TestChainsyncConnectionConfigOptionCreatesPerConnectionBudget(
+func TestChainsyncConnectionConfigOptionFindIntersectLimits(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	o := newFindIntersectTestOuroboros(t)
-	option := o.chainsyncConnectionConfigOption(context.Background(), false)
-	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
-
-	for range 2 {
-		mockConn := ouroboros_mock.NewConnection(
-			ouroboros_mock.ProtocolRoleServer,
-			[]ouroboros_mock.ConversationEntry{
-				ouroboros_mock.ConversationEntryHandshakeRequestOutput,
-				ouroboros_mock.ConversationEntryHandshakeNtCResponseInput,
-				ouroboros_mock.ConversationEntryOutput{
-					ProtocolId: ochainsync.ProtocolIdNtC,
-					Messages: []protocol.Message{
-						ochainsync.NewMsgFindIntersect(points),
-					},
-				},
-				ouroboros_mock.ConversationEntryInput{
-					ProtocolId:      ochainsync.ProtocolIdNtC,
-					IsResponse:      true,
-					MessageType:     ochainsync.MessageTypeIntersectFound,
-					MsgFromCborFunc: ochainsync.NewMsgFromCborNtC,
-				},
-				ouroboros_mock.ConversationEntryOutput{
-					ProtocolId: ochainsync.ProtocolIdNtC,
-					Messages: []protocol.Message{
-						ochainsync.NewMsgFindIntersect(points),
-					},
-				},
-				ouroboros_mock.ConversationEntryInput{
-					ProtocolId:      ochainsync.ProtocolIdNtC,
-					IsResponse:      true,
-					MessageType:     ochainsync.MessageTypeIntersectNotFound,
-					MsgFromCborFunc: ochainsync.NewMsgFromCborNtC,
-				},
-				ouroboros_mock.ConversationEntryClose{},
+	type exchange struct {
+		points []ocommon.Point
+		reply  uint
+	}
+	overCap := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints + 500)
+	atCap := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
+	for _, tc := range []struct {
+		name          string
+		includeClient bool
+		handshake     ouroboros_mock.ConversationEntryInput
+		protocolId    uint16
+		msgFromCbor   protocol.MessageFromCborFunc
+		exchanges     []exchange
+	}{
+		{
+			name:          "NtC",
+			includeClient: false,
+			handshake:     ouroboros_mock.ConversationEntryHandshakeNtCResponseInput,
+			protocolId:    ochainsync.ProtocolIdNtC,
+			msgFromCbor:   ochainsync.NewMsgFromCborNtC,
+			exchanges: []exchange{
+				{overCap, ochainsync.MessageTypeIntersectFound},
+				{overCap, ochainsync.MessageTypeIntersectFound},
+				{overCap, ochainsync.MessageTypeIntersectFound},
+				{overCap, ochainsync.MessageTypeIntersectFound},
 			},
-		)
-		t.Cleanup(func() { _ = mockConn.Close() })
-		conn, err := ouroboros.NewConnection(
-			ouroboros.WithConnection(mockConn),
-			ouroboros.WithNetworkMagic(ouroboros_mock.MockNetworkMagic),
-			ouroboros.WithServer(true),
-			option,
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close(context.Background()) })
-		select {
-		case err, ok := <-mockConn.(*ouroboros_mock.Connection).ErrorChan():
-			require.NoError(t, err)
-			require.False(t, ok)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for scripted FindIntersect exchange")
-		}
+		},
+		{
+			name:          "NtN",
+			includeClient: true,
+			handshake:     ouroboros_mock.ConversationEntryHandshakeNtNResponseInput,
+			protocolId:    ochainsync.ProtocolIdNtN,
+			msgFromCbor:   ochainsync.NewMsgFromCborNtN,
+			exchanges: []exchange{
+				{atCap, ochainsync.MessageTypeIntersectFound},
+				{atCap, ochainsync.MessageTypeIntersectNotFound},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			o := newFindIntersectTestOuroboros(t)
+			option := o.chainsyncConnectionConfigOption(
+				context.Background(),
+				tc.includeClient,
+			)
+			for range 2 {
+				entries := []ouroboros_mock.ConversationEntry{
+					ouroboros_mock.ConversationEntryHandshakeRequestOutput,
+					tc.handshake,
+				}
+				for _, ex := range tc.exchanges {
+					entries = append(entries,
+						ouroboros_mock.ConversationEntryOutput{
+							ProtocolId: tc.protocolId,
+							Messages: []protocol.Message{
+								ochainsync.NewMsgFindIntersect(ex.points),
+							},
+						},
+						ouroboros_mock.ConversationEntryInput{
+							ProtocolId:      tc.protocolId,
+							IsResponse:      true,
+							MessageType:     ex.reply,
+							MsgFromCborFunc: tc.msgFromCbor,
+						},
+					)
+				}
+				entries = append(entries, ouroboros_mock.ConversationEntryClose{})
+				mockConn := ouroboros_mock.NewConnection(
+					ouroboros_mock.ProtocolRoleServer,
+					entries,
+				)
+				t.Cleanup(func() { _ = mockConn.Close() })
+				conn, err := ouroboros.NewConnection(
+					ouroboros.WithConnection(mockConn),
+					ouroboros.WithNetworkMagic(ouroboros_mock.MockNetworkMagic),
+					ouroboros.WithServer(true),
+					ouroboros.WithNodeToNode(tc.includeClient),
+					option,
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = conn.Close(context.Background()) })
+				select {
+				case err, ok := <-mockConn.(*ouroboros_mock.Connection).ErrorChan():
+					require.NoError(t, err)
+					require.False(t, ok)
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for scripted FindIntersect exchange")
+				}
+			}
+		})
 	}
 }
 
@@ -6382,6 +6482,57 @@ func TestChainsyncServerFindIntersect_LedgerErrorPropagates(
 	// instead of hiding it as an ordinary miss.
 	require.ErrorContains(t, err, "get intersect point")
 	require.ErrorContains(t, err, "parsing block key")
+}
+
+// TestChainsyncServerFindIntersectWithoutLimiterServesLongListsRepeatedly
+// verifies the node-to-client path, which has no limiter: a list far over the
+// node-to-node cap whose only known point is last intersects at that point,
+// and repeating it on one connection is served every time.
+func TestChainsyncServerFindIntersectWithoutLimiterServesLongListsRepeatedly(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	o := newFindIntersectTestOuroboros(t)
+	connId := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
+	block := &testBlock{
+		BlockHeader: &testBlockHeader{
+			hash:        gledger.Blake2b256{0x01},
+			blockNumber: 1,
+			slotNumber:  10,
+		},
+		blockType: 1,
+		cbor:      []byte{0x80},
+	}
+	require.NoError(
+		t,
+		o.ledgerState.Chain().AddBlock(context.Background(), block, nil),
+	)
+	known := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+	setTestLedgerTip(t, o, ochainsync.Tip{
+		Point:       known,
+		BlockNumber: block.BlockNumber(),
+	})
+
+	points := make([]ocommon.Point, 0, 3*chainsyncMaxFindIntersectPoints+1)
+	for i := range 3 * chainsyncMaxFindIntersectPoints {
+		hash := make([]byte, 32)
+		hash[0] = byte(i)
+		hash[1] = byte(i >> 8)
+		hash[2] = 0xee
+		points = append(points, ocommon.NewPoint(uint64(1+i%10), hash))
+	}
+	points = append(points, known)
+	for range 4 {
+		got, _, err := o.chainsyncServerFindIntersect(
+			context.Background(),
+			nil,
+			ochainsync.CallbackContext{ConnectionId: connId},
+			points,
+		)
+		require.NoError(t, err)
+		require.Equal(t, known, got)
+	}
 }
 
 // TestChainsyncServerFindIntersect_ClientRegistrationFailure verifies

@@ -192,3 +192,91 @@ func TestGetIntersectPointSkipsBlockBodyReads(t *testing.T) {
 		"intersection membership must not read block bodies",
 	)
 }
+
+// GetFirstIntersectPoint answers with the first point of the list that is on
+// the chain, in the caller's order: an earlier-listed older point wins over a
+// later newer one, origin is on every chain, and points past the tip, unknown
+// points and an empty list do not match.
+func TestGetFirstIntersectPointUsesListOrder(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	cm, err := chain.NewManager(context.Background(), db, nil)
+	require.NoError(t, err)
+	require.NoError(
+		t,
+		cm.SetLedger(testSecurityParamLedger{securityParam: 2}),
+	)
+	blocks := make([]chain.RawBlock, 0, 3)
+	held := make([]ocommon.Point, 0, 3)
+	var prevHash []byte
+	for i := range 3 {
+		hash := testHashBytes(fmt.Sprintf("first-intersect-%d", i))
+		blocks = append(blocks, chain.RawBlock{
+			Slot:        uint64(100 + i),
+			Hash:        hash,
+			BlockNumber: uint64(1 + i),
+			Type:        1,
+			PrevHash:    prevHash,
+			Cbor:        []byte{0x80},
+		})
+		prevHash = hash
+		held = append(held, ocommon.NewPoint(uint64(100+i), hash))
+	}
+	require.NoError(
+		t,
+		cm.PrimaryChain().AddRawBlocks(context.Background(), blocks),
+	)
+	ls, err := NewLedgerState(
+		LedgerStateConfig{
+			Database:          db,
+			UtxoSet:           OpenLiveSetForTest(t, db),
+			ChainManager:      cm,
+			CardanoNodeConfig: newTestShelleyGenesisCfg(t),
+			Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	)
+	require.NoError(t, err)
+	ls.currentTip = ls.chain.Tip()
+	ls.publishSnapshotsLocked()
+
+	unknown := ocommon.NewPoint(101, testHashBytes("first-intersect-unknown"))
+	pastTip := ocommon.NewPoint(500, testHashBytes("first-intersect-past"))
+	origin := ocommon.NewPointOrigin()
+	for _, tc := range []struct {
+		name   string
+		points []ocommon.Point
+		want   *ocommon.Point
+	}{
+		{"older first", []ocommon.Point{held[0], held[2]}, &held[0]},
+		{"newer first", []ocommon.Point{held[2], held[0]}, &held[2]},
+		{
+			"unknown and past tip skipped",
+			[]ocommon.Point{pastTip, unknown, held[1], held[2]},
+			&held[1],
+		},
+		{"origin listed first", []ocommon.Point{origin, held[2]}, &origin},
+		{"origin listed last", []ocommon.Point{held[1], origin}, &held[1]},
+		{"origin after misses", []ocommon.Point{unknown, origin}, &origin},
+		{"no match", []ocommon.Point{unknown, pastTip}, nil},
+		{"empty", nil, nil},
+	} {
+		got, err := ls.GetFirstIntersectPoint(t.Context(), tc.points)
+		require.NoError(t, err, tc.name)
+		if tc.want == nil {
+			require.Nil(t, got, tc.name)
+			continue
+		}
+		require.NotNil(t, got, tc.name)
+		require.Equal(t, *tc.want, *got, tc.name)
+	}
+
+	// GetIntersectPoint keeps its order-independent highest-slot rule.
+	got, err := ls.GetIntersectPoint(
+		t.Context(),
+		[]ocommon.Point{held[0], held[2]},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, held[2], *got)
+}

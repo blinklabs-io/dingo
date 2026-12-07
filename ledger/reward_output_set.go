@@ -44,7 +44,8 @@ const (
 // RewardOutputChange is a write to a reward account output the set keeps. The
 // set keeps an output only while it is spendable, unguarded and unfolded.
 // Slot is the slot a rollback restores the row at: the output's captured slot
-// for a put and its boundary slot for the fold that deletes it. A wipe is
+// for a put; for the fold that deletes it, its boundary slot when compaction
+// folds it and the withdrawing block's slot when a withdrawal does. A wipe is
 // never undone by a rollback.
 type RewardOutputChange struct {
 	Kind   RewardOutputChangeKind
@@ -612,20 +613,25 @@ func cloneRewardOutput(o *models.RewardAccountOutput) models.RewardAccountOutput
 	return c
 }
 
-// stageRewardFolds stages the removal of outputs the metadata store folded
-// into their accounts, each restored at its round's boundary slot, where its
-// account credit is journaled.
+// stageRewardFolds stages the removal of outputs folded into their accounts,
+// journaled at slot, where their account credits are journaled. A slot of 0
+// journals each at its round's boundary slot.
 func (ls *LedgerState) stageRewardFolds(
 	txn ledgerdb.Txn,
 	outputs []*models.RewardAccountOutput,
+	slot uint64,
 ) {
 	changes := make([]RewardOutputChange, 0, len(outputs))
 	for _, o := range outputs {
 		if o == nil {
 			continue
 		}
+		at := slot
+		if at == 0 {
+			at = o.BoundarySlot
+		}
 		changes = append(changes, RewardOutputChange{
-			Kind: RewardOutputDelete, Slot: o.BoundarySlot,
+			Kind: RewardOutputDelete, Slot: at,
 			Output: cloneRewardOutput(o),
 		})
 	}

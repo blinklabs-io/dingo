@@ -223,6 +223,26 @@ func (n *Node) quiesceComponentStops() []namedStop {
 			stop: mgr.Stop,
 		})
 	}
+	if n.historyExpiry != nil {
+		stops = append(stops, namedStop{
+			name: "history expiry",
+			stop: func() error {
+				return n.historyExpiry.Stop(context.Background())
+			},
+		})
+	}
+	if n.storageFeatureBackfill.Load() != nil {
+		stops = append(stops, namedStop{
+			name: "storage feature backfill",
+			stop: func() error {
+				ctx, cancel := context.WithTimeout(
+					context.Background(), n.configuredShutdownTimeout(),
+				)
+				defer cancel()
+				return n.stopStorageFeatureBackfill(ctx)
+			},
+		})
+	}
 	return stops
 }
 
@@ -306,14 +326,23 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// what a quiesce-level test asserts against, and a call site that went
 	// back to a direct Stop would drop out of it.
 	deadline, _ := ctx.Deadline()
-	for _, cs := range n.quiesceComponentStops() {
+	historyExpiryDrainConfirmed := true
+	for _, cs := range n.quiesceComponentStops() { //nolint:contextcheck // each stop is bounded by stopWithDeadline, not this call's context
 		if cs.name == "block producer credentials" &&
 			errors.Is(err, errStorageDrainUnconfirmed) {
+			continue
+		}
+		if cs.name == "storage feature backfill" &&
+			!historyExpiryDrainConfirmed {
 			continue
 		}
 		if stopErr := stopWithDeadline(
 			max(time.Until(deadline), 0), cs.name, cs.stop,
 		); stopErr != nil {
+			if cs.name == "history expiry" &&
+				errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				historyExpiryDrainConfirmed = false
+			}
 			err = errors.Join(err, stopErr)
 		}
 	}
@@ -403,14 +432,6 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			)
 		}
 	}
-	if n.historyExpiry != nil {
-		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
-			err = errors.Join(
-				err,
-				fmt.Errorf("history expiry shutdown: %w", stopErr),
-			)
-		}
-	}
 	if n.committeeAuthSync != nil {
 		if stopErr := n.committeeAuthSync.Stop(ctx); stopErr != nil {
 			err = errors.Join(
@@ -453,6 +474,14 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			err = errors.Join(
 				err,
 				fmt.Errorf("mcp API shutdown: %w", stopErr),
+			)
+		}
+		if stopErr := n.pluginHost.StopCapability(
+			ctx, plugin.CapabilityAPIOgmios,
+		); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("ogmios API shutdown: %w", stopErr),
 			)
 		}
 	}
@@ -603,6 +632,9 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// The IndexerDB reads blocks through the ledger database's blob store, so
 	// it closes first.
 	if closeErr := n.closeIndexerDatabase(); closeErr != nil {
+		err = errors.Join(err, closeErr)
+	}
+	if closeErr := n.closeStorageFeatureStores(); closeErr != nil {
 		err = errors.Join(err, closeErr)
 	}
 
@@ -779,13 +811,6 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err := refuseHistoryExpiryOverImmutable(n.config, n.db); err != nil {
 		return err
 	}
-	if n.config.historyExpiry.Enabled {
-		n.historyExpiry = n.newHistoryExpiryPruner()
-		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf("failed to restart history expiry: %w", err)
-		}
-	}
-
 	// Unconditional and independent of history expiry: see the matching
 	// comment in node.go's startup path.
 	n.committeeAuthSync = committeeauth.NewSyncer(committeeauth.SyncerConfig{
@@ -873,6 +898,15 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		return fmt.Errorf("failed to restart ledger: %w", err)
 	}
 	n.publishStartedLedgerState()
+	if err := n.startStorageFeatureBackfill(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf("failed to restart storage feature backfill: %w", err)
+	}
+	if n.config.historyExpiry.Enabled {
+		n.historyExpiry = n.newHistoryExpiryPruner()
+		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf("failed to restart history expiry: %w", err)
+		}
+	}
 
 	if err := n.snapshotMgr.CaptureGenesisSnapshot(ctx); err != nil {
 		if err := n.handleGenesisSnapshotError(err); err != nil {
@@ -1084,8 +1118,8 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 }
 
 // reinitializeAPIServers rebuilds the optional, storage-mode/config-gated API
-// servers (utxorpc, midnightServer, blockfrostAPI, kupoAPI, meshAPI,
-// offchainMetadataFetcher), matching Run()'s gating exactly. The Bark blob-
+// servers (UTxO RPC, Midnight, Blockfrost, Kupo, Mesh, MCP, Ogmios, and
+// the off-chain metadata fetcher), matching Run()'s gating exactly. The Bark blob-
 // store client (n.config.barkBaseUrl) is handled in reinitializeCoreStorage
 // since it wires directly onto n.db, not a separate server object.
 //
@@ -1277,6 +1311,9 @@ func (n *Node) reinitializeAPIServers() error {
 			return fmt.Errorf("recreate mcp API server: %w", err)
 		}
 	}
+	if _, err := n.startOgmiosAPI(); err != nil {
+		return err
+	}
 
 	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {
 		fetcher, err := offchainmetadata.New(
@@ -1420,6 +1457,9 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 		}},
 		{"indexer database", func() error {
 			return n.openIndexerWriter(ctx)
+		}},
+		{"storage feature database", func() error {
+			return n.openStorageFeatureStores(ctx)
 		}},
 		{"midnight indexer", n.reinitializeMidnightIndexer},
 		{"background managers", func() error {

@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
@@ -126,10 +127,7 @@ func TestHandleTransactionEvaluateAcceptsEncodedPayloads(t *testing.T) {
 		"base16 upper": strings.ToUpper(
 			hex.EncodeToString(rawEvaluateTxCbor),
 		),
-		"base64": base64.StdEncoding.EncodeToString(rawEvaluateTxCbor),
-		"base64 raw": base64.RawStdEncoding.EncodeToString(
-			rawEvaluateTxCbor,
-		),
+		"base64":   base64.StdEncoding.EncodeToString(rawEvaluateTxCbor),
 		"raw cbor": string(rawEvaluateTxCbor),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -184,6 +182,52 @@ func TestHandleTransactionEvaluateInvalidTransactionIsClientFault(
 				"serialised transaction. CBOR failed with error: ",
 		), got.Fault.String)
 		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+	}
+}
+
+// TestHandleTransactionEvaluateUndecodablePayloadIsClientFault covers a body
+// that is text but neither base16 nor base64, here an odd-length hex string.
+// Ogmios refuses it before reading any CBOR, with its own fault message.
+func TestHandleTransactionEvaluateUndecodablePayloadIsClientFault(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct{ target, contentType, body string }{
+		{
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			hex.EncodeToString(rawEvaluateTxCbor)[1:],
+		},
+		{
+			"/api/v0/utils/txs/evaluate/utxos",
+			"application/json",
+			`{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor)[1:] + `"}`,
+		},
+		{
+			// Base64 wrapped across lines is neither raw CBOR nor an
+			// encoding Ogmios decodes.
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			"hKAA\n/w==",
+		},
+	} {
+		node := evaluateTestNode()
+		w := postEvaluate(t, node, tc.target, tc.contentType, tc.body)
+
+		assert.Equal(t, http.StatusOK, w.Code, tc.target)
+		var got ogmiosFault
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+		assert.Equal(t, "jsonwsp/fault", got.Type, tc.target)
+		assert.Equal(t, "client", got.Fault.Code, tc.target)
+		assert.Equal(
+			t,
+			"Invalid request: failed to decode payload from base64 or base16.",
+			got.Fault.String,
+			tc.target,
+		)
+		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+		assert.Nil(t, node.transactionEvaluateCbor, tc.target)
 	}
 }
 
@@ -457,6 +501,18 @@ func TestDecodeTransactionPayload(t *testing.T) {
 			payload: []byte("   "),
 			wantErr: true,
 		},
+		// Ogmios decodes base16 or padded standard base64 and nothing else,
+		// so an odd-length hex string is not read as unpadded base64.
+		"odd-length base16": {
+			payload: []byte(hex.EncodeToString(rawEvaluateTxCbor)[1:]),
+			wantErr: true,
+		},
+		"unpadded base64": {
+			payload: []byte(
+				base64.RawStdEncoding.EncodeToString(rawEvaluateTxCbor),
+			),
+			wantErr: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := decodeTransactionPayload(tc.payload)
@@ -680,6 +736,91 @@ func TestTransactionEvaluateScriptFailureStaysAnEvaluationFailure(
 	assert.ErrorIs(t, err, evalErr)
 }
 
+// noRedeemerTxHex is a signed Preprod transaction with a key witness and no
+// redeemers, whose only input was spent long ago.
+const noRedeemerTxHex = "84a30081825820389bc06c9b8eda712cadc1270a514ab09509" +
+	"67b111762607d997ae028710842100018182581d6046d780de12fec8eeca251b2fa4aab9" +
+	"e6fef7f1ef99852634bf5f53681a10191482021a000296fda100818258205262608aaba5" +
+	"3fba74f6d4e49e6b2556a1d2f6f74942d6f58034001a4dd4c9e058401708716e93b0a17e" +
+	"d269c3170d43e42a1953bd2498626505538da6bc317a77db1f1486f261776cb69d2d089b" +
+	"43a0267b1a66506d835f09122a37eb67a42f290ef5f6"
+
+func inputResolutionFailure(t *testing.T) error {
+	t.Helper()
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		0,
+	)
+	require.NoError(t, err)
+	return fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		lcommon.InputResolutionError{
+			Input: input,
+			Err:   database.ErrUtxoNotFound,
+		},
+	)
+}
+
+// TestTransactionEvaluateWithoutRedeemersIgnoresUnknownInputs pins Ogmios'
+// answer for a transaction with nothing to evaluate: an empty result, even
+// when its inputs are unknown, since only a redeemer's script reads them.
+func TestTransactionEvaluateWithoutRedeemersIgnoresUnknownInputs(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: inputResolutionFailure(t)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	result, err := adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, TransactionEvaluationResponse{}, result)
+}
+
+// TestTransactionEvaluateWithRedeemersReportsUnknownInputs is the control:
+// a redeemer's input that cannot be resolved still fails the evaluation.
+func TestTransactionEvaluateWithRedeemersReportsUnknownInputs(t *testing.T) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: inputResolutionFailure(t)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrTransactionEvaluation)
+}
+
+// TestTransactionEvaluateWithoutRedeemersKeepsStorageFailures keeps the
+// empty answer from hiding a node that cannot read its own UTxO set.
+func TestTransactionEvaluateWithoutRedeemersKeepsStorageFailures(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		database.ErrUtxoCborUnavailable,
+	)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrLedgerUnavailable)
+}
+
 // TestTransactionEvaluateReturnsExecutionUnits pins that the classification
 // does not swallow the success path, and that the evaluator seam is the one
 // the execution units come from.
@@ -791,4 +932,68 @@ func TestHandleTransactionEvaluateOverloadReturns503(t *testing.T) {
 	)
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+// TestTransactionEvaluateWithoutRedeemersReportsUnreadableInputs keeps the
+// empty answer to inputs that are missing: a resolution failure whose cause
+// is not a missing or spent UTxO may be a storage fault and is reported.
+func TestTransactionEvaluateWithoutRedeemersReportsUnreadableInputs(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		0,
+	)
+	require.NoError(t, err)
+	evaluator := &stubEvaluator{err: fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		lcommon.InputResolutionError{
+			Input: input,
+			Err:   errors.New("disk I/O error"),
+		},
+	)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err = adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrTransactionEvaluation)
+}
+
+// subTransactionRedeemers wraps a transaction without redeemers of its own
+// with a sub-transaction witness set that has them, as a Dijkstra
+// transaction carries them.
+type subTransactionRedeemers struct {
+	lcommon.Transaction
+	sub lcommon.TransactionWitnessSet
+}
+
+func (s subTransactionRedeemers) SubTransactionWitnessSets() []lcommon.TransactionWitnessSet {
+	return []lcommon.TransactionWitnessSet{s.sub}
+}
+
+func TestHasRedeemersReadsSubTransactionWitnessSets(t *testing.T) {
+	t.Parallel()
+
+	decode := func(raw []byte) lcommon.Transaction {
+		txType, err := gledger.DetermineTransactionType(raw)
+		require.NoError(t, err)
+		tx, err := gledger.NewTransactionFromCbor(txType, raw)
+		require.NoError(t, err)
+		return tx
+	}
+	outer := decode(mustDecodeHex(t, noRedeemerTxHex))
+	withRedeemers := decode(submitTestTxCbor(t))
+	require.False(t, hasRedeemers(outer))
+	require.True(t, hasRedeemers(withRedeemers))
+
+	require.True(t, hasRedeemers(subTransactionRedeemers{
+		Transaction: outer,
+		sub:         withRedeemers.Witnesses(),
+	}))
 }

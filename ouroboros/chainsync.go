@@ -71,8 +71,9 @@ const (
 
 	chainsyncIntersectPointCount = 100
 
-	// chainsyncMaxFindIntersectPoints bounds how many points a peer may
-	// send in a single FindIntersect request. Honest clients send a small,
+	// chainsyncMaxFindIntersectPoints bounds how many points a node-to-node
+	// peer may send in a single FindIntersect request. Node-to-client
+	// connections have no such cap. Honest peers send a small,
 	// bounded bisection list (our own client sends at most
 	// chainsyncIntersectPointCount). This generous cap protects against a
 	// malicious or buggy peer forcing avoidable intersection lookups against
@@ -81,8 +82,8 @@ const (
 	chainsyncMaxFindIntersectPoints = 1000
 
 	// chainsyncFindIntersectBudgetRate bounds the sustained rate (points per
-	// second) of database lookup work a single ChainSync peer connection may
-	// trigger via repeated FindIntersect requests. Cost is charged per point
+	// second) of database lookup work a single node-to-node ChainSync
+	// connection may trigger via repeated FindIntersect requests. Cost is charged per point
 	// actually looked up, after deduplication, so this bounds cumulative
 	// work across many requests, not just the size of one request. Honest
 	// clients issue FindIntersect rarely — on connect, and on resync after a
@@ -788,16 +789,24 @@ func effectiveChainsyncBlockTimeout(timeout time.Duration) time.Duration {
 // includeClient is true for node-to-node connections, which run a chainsync
 // client as well as the server; node-to-client connections run only the
 // server and get its local-client behaviour (see chainsyncServerConnOpts).
+//
+// Only node-to-node connections get a FindIntersect limiter. Node-to-client
+// FindIntersect has no point cap or work budget: client-facing APIs carry no
+// default-on limits, and the protocol's message size limit already bounds a
+// single request.
 func (o *Ouroboros) chainsyncConnectionConfigOption(
 	ctx context.Context,
 	includeClient bool,
 	trackActivity ...bool,
 ) ouroboros.ConnectionOptionFunc {
 	return func(c *ouroboros.Connection) {
-		limiter := newChainsyncFindIntersectRateLimiter(
-			chainsyncFindIntersectBudgetRate,
-			chainsyncFindIntersectBudgetBurst,
-		)
+		var limiter *chainsyncFindIntersectRateLimiter
+		if includeClient {
+			limiter = newChainsyncFindIntersectRateLimiter(
+				chainsyncFindIntersectBudgetRate,
+				chainsyncFindIntersectBudgetBurst,
+			)
+		}
 		opts := o.chainsyncServerConnOpts(
 			ctx,
 			limiter,
@@ -1341,13 +1350,14 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		"component", "ouroboros",
 		"tip_slot", tip.Point.Slot,
 	)
-	// Reject oversized point lists before performing any intersection
-	// lookup. Without this cap a peer could send an arbitrarily large list
-	// and force avoidable CPU/database work until the protocol timeout. We
-	// respond with IntersectNotFound (via ErrIntersectNotFound) rather than
-	// tearing down the connection, which keeps the failure cheap and avoids
-	// reconnect churn.
-	if len(points) > chainsyncMaxFindIntersectPoints {
+	// A nil limiter (node-to-client) applies neither the point cap nor the
+	// work budget. For a node-to-node peer, reject oversized point lists
+	// before performing any intersection lookup. Without this cap a peer
+	// could send an arbitrarily large list and force avoidable CPU/database
+	// work until the protocol timeout. We respond with IntersectNotFound (via
+	// ErrIntersectNotFound) rather than tearing down the connection, which
+	// keeps the failure cheap and avoids reconnect churn.
+	if limiter != nil && len(points) > chainsyncMaxFindIntersectPoints {
 		o.config.Logger.Warn(
 			"chainsync server: rejecting FindIntersect with too many points",
 			"component", "ouroboros",
@@ -1357,15 +1367,13 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		)
 		return retPoint, tip, ochainsync.ErrIntersectNotFound
 	}
-	// Deduplicate before charging the work budget or performing any lookup.
-	// GetIntersectPoint's running-best-match scan only skips a point once a
-	// higher-or-equal-slot match has already been found, so a peer resending
-	// the same point many times (or an equal-slot point with a different
-	// hash) would otherwise force one redundant database lookup per repeat.
-	// The intersection result is independent of point order (the highest
-	// matching slot always wins), so deduplicating here changes no outcome.
+	// Deduplicate before charging the work budget or performing any lookup:
+	// a peer resending the same unknown point many times would otherwise
+	// force one redundant database lookup per repeat. Deduplication keeps
+	// the first occurrence of each point in order, so the first point on
+	// the chain, which FindIntersect answers with, is unchanged.
 	points = normalizeIntersectPoints(points)
-	if !limiter.Allow(len(points)) {
+	if limiter != nil && !limiter.Allow(len(points)) {
 		o.config.Logger.Warn(
 			"chainsync server: rejecting FindIntersect over per-connection work budget",
 			"component",
@@ -1377,17 +1385,17 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		)
 		return retPoint, tip, ochainsync.ErrIntersectNotFound
 	}
-	intersectPoint, err := o.ledgerState.GetIntersectPoint(ctx, points)
+	intersectPoint, err := o.ledgerState.GetFirstIntersectPoint(ctx, points)
 	if err != nil {
 		o.config.Logger.Error(
-			"chainsync server: GetIntersectPoint error",
+			"chainsync server: GetFirstIntersectPoint error",
 			"component", "ouroboros",
 			"error", err,
 		)
 		return retPoint, tip, fmt.Errorf("get intersect point: %w", err)
 	}
 	o.config.Logger.Debug(
-		"chainsync server: GetIntersectPoint done",
+		"chainsync server: GetFirstIntersectPoint done",
 		"component", "ouroboros",
 		"found", intersectPoint != nil,
 	)
@@ -4737,13 +4745,14 @@ func (o *Ouroboros) instrumentChainsyncRollBackward(
 }
 
 // decodeChainsyncHeader decodes a chain-sync block header, choosing the decoder
-// by block type. On the Musashi prototype network, blocks tagged Conway (block
-// type 7) carry the Leios header extension (leios_certified/leios_announcement)
-// in place — a structurally extended Babbage header that gouroboros' strict
-// Conway header decoder rejects. Decode those via the Dijkstra header path,
-// which handles the trailing extension, so the strict Conway decoder that every
-// real Conway network relies on is left untouched. All other networks and block
-// types decode exactly as before.
+// by block type. On the Musashi prototype network, a block tagged Conway (block
+// type 7) is either a standard ten-field Conway header, which the relays send
+// for the early chain, or one with the Leios header extension
+// (leios_certified/leios_announcement) in place, which gouroboros' strict
+// Conway header decoder rejects. The strict decoder runs first and only a
+// twelve-field body falls back to the Dijkstra header path, which handles the
+// trailing extension. All other networks and block types decode exactly as
+// before.
 func (o *Ouroboros) decodeChainsyncHeader(
 	blockType uint,
 	raw []byte,
@@ -4755,9 +4764,19 @@ func (o *Ouroboros) decodeChainsyncHeader(
 	}()
 	if o.config.NetworkMagic == ouroboros.NetworkCardanoMusashi.NetworkMagic &&
 		blockType == gledger.BlockTypeConway {
-		dijkstraHeader, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(raw)
-		if err != nil {
+		header, err = gledger.NewBlockHeaderFromCbor(blockType, raw)
+		if err == nil {
+			return header, nil
+		}
+		// Only the earlier prototype layout, a Conway-tagged header with the
+		// two Leios fields, reaches the Dijkstra decoder; a ten-field Conway
+		// header is decoded above.
+		if !hasLeiosExtendedConwayHeaderBody(raw) {
 			return nil, err
+		}
+		dijkstraHeader, dErr := gdijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+		if dErr != nil {
+			return nil, fmt.Errorf("%w; Leios extension decode: %w", err, dErr)
 		}
 		if err := requireLeiosHeaderExtension(dijkstraHeader); err != nil {
 			return nil, err
