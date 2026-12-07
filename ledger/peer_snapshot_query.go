@@ -241,7 +241,9 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 // ledgerPeerPoolStake returns the stake of each pool in the ledger's pool
 // distribution at txn's tip, keyed by string(poolKeyHash): the snapshot
 // leader election and GetPoolDistr2 read, holding only pools with at least
-// one delegator. The reference node weighs ledger peers by this
+// one delegator. It is the reference node's set snapshot (nesPd): dingo
+// persists only mark rows, and the mark row LeaderStakeSnapshotEpoch names
+// is the one StakeSnapshots reports as set. The reference node weighs ledger peers by this
 // distribution, not by live stake, so a pool first delegated after the
 // snapshot is not a ledger peer until a later snapshot carries it. The
 // values sum to the distribution's total active stake, because the pools it
@@ -430,11 +432,15 @@ func relayAccessPointsFromPool(
 //
 //   - SingleHostAddr  -> IPv4 and/or IPv6 set, port set (IPv4 takes
 //     precedence when both address families are present).
-//   - SingleHostName  -> hostname + port, no IP (an A/AAAA-record domain).
-//   - MultiHostName   -> hostname only, no port (an SRV record; the resolver
-//     supplies the port).
+//   - SingleHostName  -> hostname, and a port when one was registered.
+//   - MultiHostName   -> hostname only, no port.
 //
-// Rows that carry no usable endpoint are dropped.
+// The access point follows from the fields alone, so the stored relay type
+// is not read: a hostname with a port is a domain resolved directly, and a
+// hostname without one is an SRV domain whether it was registered as a
+// MultiHostName or as a SingleHostName with no port, as the reference
+// node's relayToLedgerRelayAccessPoint (Shelley/Ledger/PeerSelection.hs)
+// maps both. Rows that carry no usable endpoint are dropped.
 func relayAccessPoints(
 	relay models.PoolRegistrationRelay,
 ) []olocalstatequery.RelayAccessPoint {
@@ -484,7 +490,7 @@ func relayAccessPoints(
 			Port:   &p,
 		}}
 	}
-	// MultiHostName: an SRV record; the port comes from the SRV lookup.
+	// An SRV domain; the port comes from the SRV lookup.
 	return []olocalstatequery.RelayAccessPoint{{
 		Kind:   olocalstatequery.RelayKindSRV,
 		Domain: &host,
