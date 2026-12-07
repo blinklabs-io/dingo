@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -44,6 +45,19 @@ func eraHistoryForRows(
 	rows []eraHistoryRow,
 ) cbor.IndefLengthList {
 	t.Helper()
+	return eraHistoryForRowsWithConfig(
+		t, newTestEraHistoryCfg(t), current, tipSlot, rows,
+	)
+}
+
+func eraHistoryForRowsWithConfig(
+	t *testing.T,
+	cfg *cardano.CardanoNodeConfig,
+	current eras.EraDesc,
+	tipSlot uint64,
+	rows []eraHistoryRow,
+) cbor.IndefLengthList {
+	t.Helper()
 	db := newTestDB(t)
 	for _, row := range rows {
 		require.NoError(t, seedDB(t, db).SetEpoch(
@@ -59,7 +73,7 @@ func eraHistoryForRows(
 		},
 		transitionInfo: hardfork.NewTransitionUnknown(),
 		config: LedgerStateConfig{
-			CardanoNodeConfig: newTestEraHistoryCfg(t),
+			CardanoNodeConfig: cfg,
 			Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
 	}
@@ -160,4 +174,73 @@ func TestQueryHardForkEraHistory_EmitsZeroLengthEraBetweenEras(t *testing.T) {
 	assert.Equal(t, uint64(4_320), slot)
 	assert.Equal(t, uint64(1), epoch)
 	assert.Equal(t, uint(432_000), shelleyParams[0])
+}
+
+// TestQueryHardForkEraHistory_BoundsEraSkippedByEmptyEpochs covers an era
+// with no epoch rows that is not zero-length: Allegra is scheduled at epoch 3
+// and Mary at epoch 6, Shelley's rows end at epoch 2, and the next row is
+// Mary's at epoch 6, because a jump across empty epochs stores only its
+// target. Allegra spans epochs 3 to 6 and Mary starts at 6.
+func TestQueryHardForkEraHistory_BoundsEraSkippedByEmptyEpochs(t *testing.T) {
+	t.Parallel()
+	const epochLen = uint(432_000)
+	cfg := newTestEraHistoryCfg(t)
+	allegraAt, maryAt := uint64(3), uint64(6)
+	cfg.TestShelleyHardForkAtEpoch = new(uint64)
+	cfg.TestAllegraHardForkAtEpoch = &allegraAt
+	cfg.TestMaryHardForkAtEpoch = &maryAt
+	list := eraHistoryForRowsWithConfig(
+		t, cfg, eras.MaryEraDesc, 6*432_000+100, []eraHistoryRow{
+			{eras.ShelleyEraDesc.Id, 0, 0, 1_000, epochLen},
+			{eras.ShelleyEraDesc.Id, 1, 432_000, 1_000, epochLen},
+			{eras.ShelleyEraDesc.Id, 2, 2 * 432_000, 1_000, epochLen},
+			{eras.MaryEraDesc.Id, 6, 6 * 432_000, 1_000, epochLen},
+		},
+	)
+	require.Len(t, list, 4, "Byron, Shelley, Allegra, Mary")
+
+	_, shelleyEnd, _ := eraHistoryEntry(t, list[1])
+	allegraStart, allegraEnd, _ := eraHistoryEntry(t, list[2])
+	maryStart, _, _ := eraHistoryEntry(t, list[3])
+	assert.Equal(t, shelleyEnd, allegraStart)
+	assert.Equal(t, allegraEnd, maryStart)
+
+	rel, slot, epoch := eraHistoryBound(t, allegraStart)
+	assert.Equal(t, "1296000000000000000", rel)
+	assert.Equal(t, uint64(3*432_000), slot)
+	assert.Equal(t, uint64(3), epoch)
+	rel, slot, epoch = eraHistoryBound(t, allegraEnd)
+	assert.Equal(t, "2592000000000000000", rel)
+	assert.Equal(t, uint64(6*432_000), slot)
+	assert.Equal(t, uint64(6), epoch)
+}
+
+// TestQueryHardForkEraHistory_SkippedEraScheduledWithNextIsZeroLength is the
+// counterpart: Allegra and Mary both scheduled at epoch 3, so across the same
+// gap Allegra is zero-length at 3 and Mary starts there.
+func TestQueryHardForkEraHistory_SkippedEraScheduledWithNextIsZeroLength(t *testing.T) {
+	t.Parallel()
+	const epochLen = uint(432_000)
+	cfg := newTestEraHistoryCfg(t)
+	forkAt := uint64(3)
+	cfg.TestShelleyHardForkAtEpoch = new(uint64)
+	cfg.TestAllegraHardForkAtEpoch = &forkAt
+	cfg.TestMaryHardForkAtEpoch = &forkAt
+	list := eraHistoryForRowsWithConfig(
+		t, cfg, eras.MaryEraDesc, 6*432_000+100, []eraHistoryRow{
+			{eras.ShelleyEraDesc.Id, 0, 0, 1_000, epochLen},
+			{eras.ShelleyEraDesc.Id, 2, 2 * 432_000, 1_000, epochLen},
+			{eras.MaryEraDesc.Id, 6, 6 * 432_000, 1_000, epochLen},
+		},
+	)
+	require.Len(t, list, 4, "Byron, Shelley, Allegra, Mary")
+	_, shelleyEnd, _ := eraHistoryEntry(t, list[1])
+	allegraStart, allegraEnd, _ := eraHistoryEntry(t, list[2])
+	maryStart, _, _ := eraHistoryEntry(t, list[3])
+	assert.Equal(t, shelleyEnd, allegraStart)
+	assert.Equal(t, allegraStart, allegraEnd)
+	assert.Equal(t, allegraEnd, maryStart)
+	_, slot, epoch := eraHistoryBound(t, maryStart)
+	assert.Equal(t, uint64(3*432_000), slot)
+	assert.Equal(t, uint64(3), epoch)
 }

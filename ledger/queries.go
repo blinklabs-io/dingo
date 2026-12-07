@@ -1016,8 +1016,33 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			perEra[i].end = []any{
 				new(big.Int).Set(timespan), boundSlot, transition,
 			}
+			// An era between the two with no rows of its own is not zero-length
+			// for want of rows: a jump across empty epochs stores only its
+			// target, so the era runs to its own scheduled transition. One
+			// without a scheduled epoch ends where it starts, as the boundary
+			// that reached the next era translated through it at once.
+			// Shelley-based eras share the next era's epoch geometry.
+			cursorEpoch, cursorSlot := transition, boundSlot
+			nextPc := epochPicoseconds(next[0].SlotLength, next[0].LengthInSlots)
+			for k := i + 1; len(eraEpochs[k]) == 0; k++ {
+				start := []any{new(big.Int).Set(timespan), cursorSlot, cursorEpoch}
+				endEpoch := cursorEpoch
+				if trigger := shape.Eras[k].NextEraTrigger; trigger.Kind ==
+					hardfork.TriggerAtEpoch {
+					endEpoch = min(max(trigger.Epoch, cursorEpoch), next[0].EpochId)
+				}
+				timespan.Add(timespan, new(big.Int).Mul(
+					nextPc, new(big.Int).SetUint64(endEpoch-cursorEpoch),
+				))
+				cursorSlot += (endEpoch - cursorEpoch) * uint64(next[0].LengthInSlots)
+				cursorEpoch = endEpoch
+				perEra[k].start = start
+				perEra[k].end = []any{
+					new(big.Int).Set(timespan), cursorSlot, cursorEpoch,
+				}
+			}
 			gapStart = []any{
-				new(big.Int).Set(timespan), boundSlot, transition,
+				new(big.Int).Set(timespan), cursorSlot, cursorEpoch,
 			}
 			continue
 		}
@@ -1121,7 +1146,8 @@ func (ls *LedgerState) queryHardForkEraHistory(
 // through in zero length, at the start of the next era with rows: the era
 // history is positional, so clients read the n-th summary as era n, and the
 // reference node reports a zero-length era with Start equal to End. An era
-// between two eras with rows is always one. An era before the first era with
+// between two eras with rows is left unbounded here only when those rows are
+// contiguous, so it is always one. An era before the first era with
 // rows is one only when that era starts the chain at epoch 0; otherwise the
 // rows start after history this node does not hold, such as below a ledger
 // state import, and the era is left out rather than given bounds it may not
