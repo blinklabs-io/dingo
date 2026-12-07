@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -108,7 +109,7 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 		}), true, nil
 	}
 	if e, ok := errorValue[shelley.WrongNetworkError](cause); ok {
-		addrs, err := sortedAddressBytes(e.Addrs)
+		addrs, err := sortedAddressBytes(e.Addrs, compareLedgerAddr)
 		if err != nil {
 			return nil, true, err
 		}
@@ -119,7 +120,7 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 		}), true, nil
 	}
 	if e, ok := errorValue[shelley.WrongNetworkWithdrawalError](cause); ok {
-		addrs, err := sortedAddressBytes(e.Addrs)
+		addrs, err := sortedAddressBytes(e.Addrs, compareRewardAccount)
 		if err != nil {
 			return nil, true, err
 		}
@@ -367,13 +368,19 @@ func sortedHashes(hashes []lcommon.Blake2b224) []any {
 	return ret
 }
 
-// sortedAddressBytes orders addresses by their serialized bytes. The node
-// orders an address set by Addr's structural Ord instance, so a set mixing
-// address kinds can list them in another order; the set's contents are the
-// same.
-func sortedAddressBytes(addrs []lcommon.Address) ([]any, error) {
-	raw := make([][]byte, 0, len(addrs))
-	for _, addr := range addrs {
+// sortedAddressBytes encodes an address set in the order of the given Ord
+// comparison, dropping entries it reports equal as Data.Set does.
+func sortedAddressBytes(
+	addrs []lcommon.Address,
+	compare func(a, b lcommon.Address) int,
+) ([]any, error) {
+	sorted := slices.Clone(addrs)
+	slices.SortStableFunc(sorted, compare)
+	sorted = slices.CompactFunc(sorted, func(a, b lcommon.Address) bool {
+		return compare(a, b) == 0
+	})
+	ret := make([]any, 0, len(sorted))
+	for _, addr := range sorted {
 		addrBytes, err := addr.Bytes()
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -381,14 +388,179 @@ func sortedAddressBytes(addrs []lcommon.Address) ([]any, error) {
 				err,
 			)
 		}
-		raw = append(raw, addrBytes)
-	}
-	slices.SortFunc(raw, bytes.Compare)
-	ret := make([]any, 0, len(raw))
-	for _, addrBytes := range raw {
 		ret = append(ret, addrBytes)
 	}
 	return ret, nil
+}
+
+// compareLedgerAddr follows the derived Ord on cardano-ledger's Addr
+// (libs/cardano-ledger-core/src/Cardano/Ledger/Address.hs): every Shelley
+// Addr precedes every AddrBootstrap; a Shelley address compares by Network
+// (Testnet before Mainnet), payment Credential, then StakeReference. This is
+// not serialized-byte order: the header byte puts the address kind before the
+// network, and a script credential sets a higher header bit than a key one.
+func compareLedgerAddr(a, b lcommon.Address) int {
+	aBoot := a.Type() == lcommon.AddressTypeByron
+	bBoot := b.Type() == lcommon.AddressTypeByron
+	switch {
+	case aBoot && bBoot:
+		return compareBootstrapAddr(a, b)
+	case aBoot:
+		return 1
+	case bBoot:
+		return -1
+	}
+	if c := cmp.Compare(a.NetworkId(), b.NetworkId()); c != 0 {
+		return c
+	}
+	if c := compareLedgerCredential(a.PayloadPayload(), b.PayloadPayload()); c != 0 {
+		return c
+	}
+	return compareStakeReference(a.StakingPayload(), b.StakingPayload())
+}
+
+// compareRewardAccount follows the derived Ord on AccountAddress: Network,
+// then the staking Credential.
+func compareRewardAccount(a, b lcommon.Address) int {
+	if c := cmp.Compare(a.NetworkId(), b.NetworkId()); c != 0 {
+		return c
+	}
+	return compareLedgerCredential(a.StakingPayload(), b.StakingPayload())
+}
+
+// compareLedgerCredential follows Credential's derived Ord
+// (Cardano/Ledger/Credential.hs): ScriptHashObj before KeyHashObj, then the
+// hash bytes.
+func compareLedgerCredential(a, b lcommon.AddressPayload) int {
+	aRank, aHash := ledgerCredentialKey(a)
+	bRank, bHash := ledgerCredentialKey(b)
+	if c := cmp.Compare(aRank, bRank); c != 0 {
+		return c
+	}
+	return bytes.Compare(aHash, bHash)
+}
+
+func ledgerCredentialKey(payload lcommon.AddressPayload) (int, []byte) {
+	switch p := payload.(type) {
+	case lcommon.AddressPayloadScriptHash:
+		return 0, p.Hash.Bytes()
+	case lcommon.AddressPayloadKeyHash:
+		return 1, p.Hash.Bytes()
+	default:
+		return 2, nil
+	}
+}
+
+// compareStakeReference follows StakeReference's derived Ord: StakeRefBase,
+// then StakeRefPtr (by slot, transaction index, certificate index), then
+// StakeRefNull.
+func compareStakeReference(a, b lcommon.AddressPayload) int {
+	aPtr, aIsPtr := a.(lcommon.AddressPayloadPointer)
+	bPtr, bIsPtr := b.(lcommon.AddressPayloadPointer)
+	if aIsPtr && bIsPtr {
+		if c := cmp.Compare(aPtr.Slot, bPtr.Slot); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(aPtr.TxIndex, bPtr.TxIndex); c != 0 {
+			return c
+		}
+		return cmp.Compare(aPtr.CertIndex, bPtr.CertIndex)
+	}
+	if c := cmp.Compare(stakeReferenceRank(a), stakeReferenceRank(b)); c != 0 {
+		return c
+	}
+	return compareLedgerCredential(a, b)
+}
+
+func stakeReferenceRank(payload lcommon.AddressPayload) int {
+	switch payload.(type) {
+	case lcommon.AddressPayloadKeyHash, lcommon.AddressPayloadScriptHash:
+		return 0
+	case lcommon.AddressPayloadPointer:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// compareBootstrapAddr follows the derived Ord on the Byron Address
+// (eras/byron/ledger/impl/src/Cardano/Chain/Common/Address.hs): root, then
+// attributes (derivation path with Nothing first, network magic with
+// NetworkMainOrStage first, then the unparsed fields as an ordered map), then
+// address type. The root is not checked against the attributes when an
+// address is decoded, so two addresses can share a root.
+func compareBootstrapAddr(a, b lcommon.Address) int {
+	if c := bytes.Compare(
+		a.PaymentKeyHash().Bytes(),
+		b.PaymentKeyHash().Bytes(),
+	); c != 0 {
+		return c
+	}
+	aAttr, bAttr := a.ByronAttr(), b.ByronAttr()
+	if c := compareOptional(
+		aAttr.Payload != nil,
+		bAttr.Payload != nil,
+		func() int {
+			return bytes.Compare(
+				byronDerivationPath(aAttr.Payload),
+				byronDerivationPath(bAttr.Payload),
+			)
+		},
+	); c != 0 {
+		return c
+	}
+	if c := compareOptional(
+		aAttr.Network != nil,
+		bAttr.Network != nil,
+		func() int { return cmp.Compare(*aAttr.Network, *bAttr.Network) },
+	); c != 0 {
+		return c
+	}
+	if c := compareUnparsedAttrs(aAttr.Unparsed, bAttr.Unparsed); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.ByronType(), b.ByronType())
+}
+
+// compareOptional orders an absent value before a present one, as Maybe's
+// Ord does, and calls both only when both values are present.
+func compareOptional(aSet, bSet bool, both func() int) int {
+	switch {
+	case aSet && bSet:
+		return both()
+	case aSet:
+		return 1
+	case bSet:
+		return -1
+	default:
+		return 0
+	}
+}
+
+// byronDerivationPath returns the HDAddressPayload bytes held in the attribute
+// value's CBOR byte string.
+func byronDerivationPath(value []byte) []byte {
+	var payload []byte
+	if _, err := cbor.Decode(value, &payload); err != nil {
+		return value
+	}
+	return payload
+}
+
+// compareUnparsedAttrs follows Map's Ord, which compares the ascending
+// key-value lists lexicographically.
+func compareUnparsedAttrs(a, b map[uint8][]byte) int {
+	aKeys := slices.Sorted(maps.Keys(a))
+	bKeys := slices.Sorted(maps.Keys(b))
+	for i := range min(len(aKeys), len(bKeys)) {
+		if c := cmp.Compare(aKeys[i], bKeys[i]); c != 0 {
+			return c
+		}
+		if c := bytes.Compare(a[aKeys[i]], b[bKeys[i]]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(aKeys), len(bKeys))
 }
 
 func ledgerList(items []any) any {

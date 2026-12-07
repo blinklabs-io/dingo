@@ -168,6 +168,17 @@ func TestLocalTxSubmissionRejectReason_ConwayLedgerFailureWire(t *testing.T) {
 				800,
 			),
 		},
+		"outside validity interval upper bound": {
+			cause: &eras.OutsideValidityIntervalError{
+				InvalidHereafter: &hereafter,
+				Slot:             800,
+				Err: allegra.OutsideValidityIntervalUpperBoundUtxoError{
+					End:  hereafter,
+					Slot: 800,
+				},
+			},
+			expected: ledgerTestUtxo(2, []any{[]any{}, []any{hereafter}}, 800),
+		},
 		"max tx size": {
 			cause: shelley.MaxTxSizeUtxoError{
 				TxSize:    20_000,
@@ -435,6 +446,147 @@ func TestLocalTxSubmissionRejectReason_ConwayUnenrichedStaysText(
 					[]any{conwayLedgerMempoolFailure, cause.Error()},
 				),
 				ledgerTestRejectionWire(t, cause),
+			)
+		})
+	}
+}
+
+func ledgerTestRawAddress(
+	t *testing.T,
+	parts ...[]byte,
+) (lcommon.Address, []byte) {
+	t.Helper()
+	raw := bytes.Join(parts, nil)
+	addr, err := lcommon.NewAddressFromBytes(raw)
+	require.NoError(t, err)
+	return addr, raw
+}
+
+func ledgerTestBootstrapAddress(
+	t *testing.T,
+	root byte,
+	magic *uint32,
+) (lcommon.Address, []byte) {
+	t.Helper()
+	built, err := lcommon.NewByronAddressFromParts(
+		lcommon.ByronAddressTypePubkey,
+		bytes.Repeat([]byte{root}, 28),
+		lcommon.ByronAddressAttributes{Network: magic},
+	)
+	require.NoError(t, err)
+	raw, err := built.Bytes()
+	require.NoError(t, err)
+	return ledgerTestRawAddress(t, raw)
+}
+
+// The address sets below are listed in serialized-byte order, which differs
+// from the order of Addr's and AccountAddress's derived Ord instances.
+func TestLocalTxSubmissionRejectReason_ConwayAddressSetOrder(t *testing.T) {
+	t.Parallel()
+
+	hash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 28) }
+	magic := uint32(2)
+
+	testnetKeyBaseKey, testnetKeyBaseKeyRaw := ledgerTestRawAddress(
+		t, []byte{0x00}, hash(0x5a), hash(0x10),
+	)
+	testnetKeyBaseScript, testnetKeyBaseScriptRaw := ledgerTestRawAddress(
+		t, []byte{0x20}, hash(0x5a), hash(0x10),
+	)
+	mainnetKeyPtr, mainnetKeyPtrRaw := ledgerTestRawAddress(
+		t, []byte{0x41}, hash(0x5a), []byte{0x01, 0x02, 0x03},
+	)
+	mainnetKeyEnt, mainnetKeyEntRaw := ledgerTestRawAddress(
+		t, []byte{0x61}, hash(0x5a),
+	)
+	testnetScriptEnt, testnetScriptEntRaw := ledgerTestRawAddress(
+		t, []byte{0x70}, hash(0xff),
+	)
+	mainnetScriptEnt, mainnetScriptEntRaw := ledgerTestRawAddress(
+		t, []byte{0x71}, hash(0xee),
+	)
+	bootstrapLowRoot, bootstrapLowRootRaw := ledgerTestBootstrapAddress(
+		t, 0x01, &magic,
+	)
+	bootstrapHighRoot, bootstrapHighRootRaw := ledgerTestBootstrapAddress(
+		t, 0x02, nil,
+	)
+	require.Positive(
+		t,
+		bytes.Compare(bootstrapLowRootRaw, bootstrapHighRootRaw),
+	)
+
+	rewardTestnetKey, rewardTestnetKeyRaw := ledgerTestRawAddress(
+		t, []byte{0xe0}, hash(0x01),
+	)
+	rewardMainnetKey, rewardMainnetKeyRaw := ledgerTestRawAddress(
+		t, []byte{0xe1}, hash(0x5a),
+	)
+	rewardTestnetScript, rewardTestnetScriptRaw := ledgerTestRawAddress(
+		t, []byte{0xf0}, hash(0xff),
+	)
+	rewardMainnetScript, rewardMainnetScriptRaw := ledgerTestRawAddress(
+		t, []byte{0xf1}, hash(0x00),
+	)
+
+	tests := map[string]struct {
+		cause    error
+		expected any
+	}{
+		"wrong network": {
+			cause: shelley.WrongNetworkError{
+				NetId: 1,
+				Addrs: []lcommon.Address{
+					testnetKeyBaseKey,
+					testnetKeyBaseScript,
+					mainnetKeyPtr,
+					mainnetKeyEnt,
+					testnetScriptEnt,
+					mainnetScriptEnt,
+					bootstrapHighRoot,
+					bootstrapLowRoot,
+					mainnetKeyEnt,
+				},
+			},
+			// Addr: Addr before AddrBootstrap; Testnet before Mainnet;
+			// ScriptHashObj before KeyHashObj; StakeRefBase before
+			// StakeRefPtr before StakeRefNull; a bootstrap address by root.
+			expected: ledgerTestUtxo(7, 1, ledgerTestSet(
+				testnetScriptEntRaw,
+				testnetKeyBaseScriptRaw,
+				testnetKeyBaseKeyRaw,
+				mainnetScriptEntRaw,
+				mainnetKeyPtrRaw,
+				mainnetKeyEntRaw,
+				bootstrapLowRootRaw,
+				bootstrapHighRootRaw,
+			)),
+		},
+		"wrong network withdrawal": {
+			cause: shelley.WrongNetworkWithdrawalError{
+				NetId: 1,
+				Addrs: []lcommon.Address{
+					rewardTestnetKey,
+					rewardMainnetKey,
+					rewardTestnetScript,
+					rewardMainnetScript,
+				},
+			},
+			expected: ledgerTestUtxo(8, 1, ledgerTestSet(
+				rewardTestnetScriptRaw,
+				rewardTestnetKeyRaw,
+				rewardMainnetScriptRaw,
+				rewardMainnetKeyRaw,
+			)),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(
+				t,
+				ledgerTestExpectedWire(t, tc.expected),
+				ledgerTestRejectionWire(t, tc.cause),
 			)
 		})
 	}
