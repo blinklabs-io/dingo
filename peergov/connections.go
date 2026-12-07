@@ -1500,6 +1500,12 @@ func (p *PeerGovernor) DenyDifferentChainPeer(
 	}
 	expiry := time.Now().Add(p.config.NetworkMismatchDenyDuration)
 	keys := []string{peer.NormalizedAddress, p.normalizeAddress(peer.Address)}
+	// A ledger relay is also known by its on-chain hostname; without that key
+	// discovery re-adds it once the hostname resolves to a new address.
+	relayAddress := p.ledgerKnownAddrs[p.normalizeAddress(peer.Address)]
+	if relayAddress != "" {
+		keys = append(keys, relayAddress)
+	}
 	if peer.Connection != nil && peer.Connection.Id.RemoteAddr != nil {
 		remoteAddress := peer.Connection.Id.RemoteAddr.String()
 		keys = append(

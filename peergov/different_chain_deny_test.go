@@ -270,3 +270,47 @@ func TestNetworkMagicDenialStillAppliesToTopologyPeers(t *testing.T) {
 	pg.mu.Unlock()
 	require.True(t, denied)
 }
+
+// A ledger relay is known by its on-chain hostname as well as the address it
+// resolved to. When the hostname later resolves to a new address, discovery
+// must not re-add the relay while the different-chain denial holds.
+func TestDenyDifferentChainPeerCoversLedgerRelayHostname(t *testing.T) {
+	t.Parallel()
+
+	const (
+		endpoint = "44.0.0.2:3001"
+		relay    = "relay.example.com:3001"
+		moved    = "44.0.0.3:3001"
+	)
+	pg := NewPeerGovernor(PeerGovernorConfig{
+		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	connId := ouroboros.ConnectionId{
+		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
+		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.2"), Port: 3001},
+	}
+	peer := &Peer{
+		Address:           endpoint,
+		NormalizedAddress: endpoint,
+		Source:            PeerSourceP2PLedger,
+		State:             PeerStateHot,
+		Connection:        &PeerConnection{Id: connId, IsClient: true},
+		Reconnecting:      true,
+	}
+	pg.mu.Lock()
+	pg.peers = []*Peer{peer}
+	pg.ledgerKnownAddrs[endpoint] = relay
+	pg.mu.Unlock()
+
+	require.True(t, pg.DenyDifferentChainPeer(connId))
+
+	require.True(t, pg.ledgerPeerRejectedWithoutDNS(relay, 0, false, ""),
+		"the relay hostname must be rejected before resolution")
+	require.False(t, pg.addResolvedLedgerPeerContext(
+		t.Context(), moved, moved, relay, 0, false, "",
+	), "the relay must not be re-added under its new address")
+	pg.mu.Lock()
+	known := len(pg.peers)
+	pg.mu.Unlock()
+	require.Equal(t, 1, known)
+}
