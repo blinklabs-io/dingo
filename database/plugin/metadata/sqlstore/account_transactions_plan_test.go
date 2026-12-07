@@ -61,5 +61,7 @@ func TestAccountTransactionsQueryPlansOnStakeIndex(t *testing.T) {
 			"%s plan:\n%s", order, plan)
 		require.NotContains(t, plan, "idx_utxo_staking",
 			"%s plan:\n%s", order, plan)
+		require.Contains(t, plan, "idx_utxo_tx_id_output_idx",
+			"%s plan:\n%s", order, plan)
 	}
 }
