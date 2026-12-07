@@ -5189,8 +5189,9 @@ func (a *NodeAdapter) TransactionEvaluate(
 		}
 		// Only a redeemer's script reads the resolved inputs, so Ogmios
 		// answers a transaction without redeemers with an empty result
-		// whether or not its inputs still exist.
-		if !hasRedeemers(tx) && isInputResolutionFailure(err) {
+		// whether or not its inputs still exist. Any other resolution
+		// failure may be a storage fault and is still reported.
+		if !hasRedeemers(tx) && isMissingInputFailure(err) {
 			return TransactionEvaluationResponse{}, nil
 		}
 		return nil, fmt.Errorf(
@@ -5217,8 +5218,17 @@ func (a *NodeAdapter) TransactionEvaluate(
 	return result, nil
 }
 
+// hasRedeemers reports whether tx, or any of its Dijkstra sub-transactions,
+// carries a redeemer.
 func hasRedeemers(tx lcommon.Transaction) bool {
-	witnesses := tx.Witnesses()
+	return witnessSetHasRedeemers(tx.Witnesses()) ||
+		slices.ContainsFunc(
+			lcommon.SubTransactionWitnessSetsFromTransaction(tx),
+			witnessSetHasRedeemers,
+		)
+}
+
+func witnessSetHasRedeemers(witnesses lcommon.TransactionWitnessSet) bool {
 	if witnesses == nil || witnesses.Redeemers() == nil {
 		return false
 	}
@@ -5228,9 +5238,15 @@ func hasRedeemers(tx lcommon.Transaction) bool {
 	return false
 }
 
-func isInputResolutionFailure(err error) bool {
-	return errors.Is(err, lcommon.ErrInputResolution) ||
-		errors.Is(err, lcommon.ErrReferenceInputResolution)
+// isMissingInputFailure reports an input that resolution found absent or
+// already spent, rather than one it could not read.
+func isMissingInputFailure(err error) bool {
+	if !errors.Is(err, lcommon.ErrInputResolution) &&
+		!errors.Is(err, lcommon.ErrReferenceInputResolution) {
+		return false
+	}
+	return errors.Is(err, database.ErrUtxoNotFound) ||
+		errors.Is(err, ledger.ErrUtxoAlreadyConsumed)
 }
 
 // TransactionCBOR returns raw signed transaction CBOR bytes for the requested

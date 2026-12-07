@@ -172,7 +172,12 @@ func decodeTransactionPayload(payload []byte) ([]byte, error) {
 		return nil, errEmptyTransactionPayload
 	}
 	if !isPrintableASCII(trimmed) {
-		return payload, nil
+		// Only a raw transaction opens with an array header; text with a
+		// control character in it, such as wrapped base64, is neither form.
+		if payload[0] >= 0x80 && payload[0] <= 0x9f {
+			return payload, nil
+		}
+		return nil, errUndecodableTransactionPayload
 	}
 	if decoded, err := hex.DecodeString(trimmed); err == nil {
 		return decoded, nil

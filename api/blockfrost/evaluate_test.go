@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
@@ -202,6 +203,13 @@ func TestHandleTransactionEvaluateUndecodablePayloadIsClientFault(
 			"/api/v0/utils/txs/evaluate/utxos",
 			"application/json",
 			`{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor)[1:] + `"}`,
+		},
+		{
+			// Base64 wrapped across lines is neither raw CBOR nor an
+			// encoding Ogmios decodes.
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			"hKAA\n/w==",
 		},
 	} {
 		node := evaluateTestNode()
@@ -924,4 +932,68 @@ func TestHandleTransactionEvaluateOverloadReturns503(t *testing.T) {
 	)
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+// TestTransactionEvaluateWithoutRedeemersReportsUnreadableInputs keeps the
+// empty answer to inputs that are missing: a resolution failure whose cause
+// is not a missing or spent UTxO may be a storage fault and is reported.
+func TestTransactionEvaluateWithoutRedeemersReportsUnreadableInputs(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		0,
+	)
+	require.NoError(t, err)
+	evaluator := &stubEvaluator{err: fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		lcommon.InputResolutionError{
+			Input: input,
+			Err:   errors.New("disk I/O error"),
+		},
+	)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err = adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrTransactionEvaluation)
+}
+
+// subTransactionRedeemers wraps a transaction without redeemers of its own
+// with a sub-transaction witness set that has them, as a Dijkstra
+// transaction carries them.
+type subTransactionRedeemers struct {
+	lcommon.Transaction
+	sub lcommon.TransactionWitnessSet
+}
+
+func (s subTransactionRedeemers) SubTransactionWitnessSets() []lcommon.TransactionWitnessSet {
+	return []lcommon.TransactionWitnessSet{s.sub}
+}
+
+func TestHasRedeemersReadsSubTransactionWitnessSets(t *testing.T) {
+	t.Parallel()
+
+	decode := func(raw []byte) lcommon.Transaction {
+		txType, err := gledger.DetermineTransactionType(raw)
+		require.NoError(t, err)
+		tx, err := gledger.NewTransactionFromCbor(txType, raw)
+		require.NoError(t, err)
+		return tx
+	}
+	outer := decode(mustDecodeHex(t, noRedeemerTxHex))
+	withRedeemers := decode(submitTestTxCbor(t))
+	require.False(t, hasRedeemers(outer))
+	require.True(t, hasRedeemers(withRedeemers))
+
+	require.True(t, hasRedeemers(subTransactionRedeemers{
+		Transaction: outer,
+		sub:         withRedeemers.Witnesses(),
+	}))
 }
