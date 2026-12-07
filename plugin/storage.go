@@ -70,6 +70,7 @@ const (
 	StorageFeatureMesh              StorageFeature = "mesh"
 	StorageFeatureMidnight          StorageFeature = "midnight"
 	StorageFeatureOffchainMetadata  StorageFeature = "offchain-metadata"
+	StorageFeatureOgmios            StorageFeature = "ogmios"
 	StorageFeatureTxHistoryBackfill StorageFeature = "tx_history_backfill"
 	StorageFeatureUtxorpc           StorageFeature = "utxorpc"
 )

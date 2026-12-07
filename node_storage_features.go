@@ -214,6 +214,7 @@ func (m *storageFeatureBackfill) invalidate(feature plugin.StorageFeature) {
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOgmios,
 		plugin.StorageFeatureOffchainMetadata,
 		plugin.StorageFeatureUtxorpc:
 	default:
@@ -241,6 +242,7 @@ func (m *storageFeatureBackfill) wakeFeature(feature plugin.StorageFeature) {
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOgmios,
 		plugin.StorageFeatureOffchainMetadata,
 		plugin.StorageFeatureUtxorpc:
 	default:
@@ -268,6 +270,7 @@ func (m *storageFeatureBackfill) run(
 			plugin.StorageFeatureMCP,
 			plugin.StorageFeatureMesh,
 			plugin.StorageFeatureMidnight,
+			plugin.StorageFeatureOgmios,
 			plugin.StorageFeatureOffchainMetadata,
 			plugin.StorageFeatureUtxorpc:
 			return
@@ -333,6 +336,7 @@ func (m *storageFeatureBackfill) generation(
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOgmios,
 		plugin.StorageFeatureOffchainMetadata,
 		plugin.StorageFeatureUtxorpc:
 	default:
@@ -370,6 +374,7 @@ func (m *storageFeatureBackfill) publishResult(
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOgmios,
 		plugin.StorageFeatureOffchainMetadata,
 		plugin.StorageFeatureUtxorpc:
 	default:
@@ -1488,6 +1493,7 @@ func (m *storageFeatureBackfill) setTip(
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOgmios,
 		plugin.StorageFeatureOffchainMetadata,
 		plugin.StorageFeatureUtxorpc:
 	default:

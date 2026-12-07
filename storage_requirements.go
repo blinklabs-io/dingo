@@ -181,6 +181,7 @@ func (n *Node) enabledStorageConsumers() ([]storageConsumer, error) {
 		plugin.CapabilityAPIMesh,
 		plugin.CapabilityAPIUtxorpc,
 		plugin.CapabilityAPIMcp,
+		plugin.CapabilityAPIOgmios,
 	}
 	for _, capability := range apiCapabilities {
 		selection, port, err := n.apiPluginSelection(capability)

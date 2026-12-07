@@ -54,6 +54,7 @@ const (
 	CapabilityAPIMesh          Capability = "api.mesh/v0"
 	CapabilityAPIUtxorpc       Capability = "api.utxorpc/v0"
 	CapabilityAPIMcp           Capability = "api.mcp/v0"
+	CapabilityAPIOgmios        Capability = "api.ogmios/v0"
 )
 
 // allCapabilities is the set of contracts every Host speaks from NewHost.
@@ -69,6 +70,7 @@ var allCapabilities = []Capability{
 	CapabilityAPIMesh,
 	CapabilityAPIUtxorpc,
 	CapabilityAPIMcp,
+	CapabilityAPIOgmios,
 }
 
 // AllCapabilities returns the built-in contracts, in a stable order. A Host
