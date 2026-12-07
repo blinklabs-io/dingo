@@ -117,3 +117,102 @@ func TestLeiosNotifyAnnouncementReportsVerifiedArrival(t *testing.T) {
 		require.Empty(t, votes.arrivalsSnapshot())
 	})
 }
+
+// earliestArrival returns the earliest arrival reported for any header.
+func earliestArrival(t *testing.T, votes *fakeLeiosVoteHandler) time.Time {
+	t.Helper()
+	arrivals := votes.arrivalsSnapshot()
+	require.NotEmpty(t, arrivals)
+	earliest := arrivals[0].arrivedAt
+	for _, arrival := range arrivals[1:] {
+		if arrival.arrivedAt.Before(earliest) {
+			earliest = arrival.arrivedAt
+		}
+	}
+	return earliest
+}
+
+// TestLeiosAnnouncementDuplicateKeepsEarliestReception covers two copies of
+// one header from different peers where the copy received first reaches the
+// validation reservation second. Its reception time must still reach the
+// vote manager, whether the other copy is already recorded or still being
+// validated, and only once the header has verified.
+func TestLeiosAnnouncementDuplicateKeepsEarliestReception(t *testing.T) {
+	t.Parallel()
+	raw := testDijkstraAnnouncementHeaderRaw(t)
+	freshLedger := func() *fakeLeiosAnnouncementLedger {
+		return &fakeLeiosAnnouncementLedger{
+			currentSlot: 10,
+			slotTime:    time.Now().Add(-time.Minute),
+			staleness:   ledger.LeiosAnnouncementFreshOCIN,
+		}
+	}
+	newAcceptor := func(
+		t *testing.T,
+		announcementLedger LeiosAnnouncementLedger,
+	) (*Ouroboros, *fakeLeiosVoteHandler) {
+		t.Helper()
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		votes := &fakeLeiosVoteHandler{}
+		require.NoError(t, o.SetLeiosVotes(votes))
+		return o, votes
+	}
+	earlier := time.Now().Add(-2 * time.Second)
+	later := earlier.Add(time.Second)
+
+	t.Run("after the other copy is recorded", func(t *testing.T) {
+		t.Parallel()
+		o, votes := newAcceptor(t, freshLedger())
+		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, later))
+		require.True(t, earliestArrival(t, votes).Equal(later))
+		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, earlier))
+		require.True(t, earliestArrival(t, votes).Equal(earlier))
+		// A copy that is not earlier reports nothing new.
+		reported := len(votes.arrivalsSnapshot())
+		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-c", true, nil, later))
+		require.Len(t, votes.arrivalsSnapshot(), reported)
+	})
+
+	t.Run("while the other copy validates", func(t *testing.T) {
+		t.Parallel()
+		hooked := &hookedLeiosAnnouncementLedger{
+			fakeLeiosAnnouncementLedger: freshLedger(),
+		}
+		o, votes := newAcceptor(t, hooked)
+		hooked.onValidate = func() {
+			err := o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, earlier)
+			require.ErrorIs(t, err, errLeiosAnnouncementInFlight)
+			require.Empty(t, votes.arrivalsSnapshot(),
+				"an unverified copy must not report")
+		}
+		require.NoError(t, o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, later))
+		require.True(t, earliestArrival(t, votes).Equal(earlier))
+	})
+
+	t.Run("while the other copy is deferred", func(t *testing.T) {
+		t.Parallel()
+		o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+		votes := &fakeLeiosVoteHandler{}
+		require.NoError(t, o.SetLeiosVotes(votes))
+		deferredRaw := headerFor(1)
+		o.leiosAnnouncementLedger = &hookedLeiosAnnouncementLedger{
+			fakeLeiosAnnouncementLedger: announcementLedger,
+			onValidate: func() {
+				err := o.acceptLeiosAnnouncementAt(
+					deferredRaw, "peer-a", true, nil, earlier,
+				)
+				require.ErrorIs(t, err, errLeiosAnnouncementInFlight)
+			},
+		}
+		require.Error(t, o.acceptLeiosAnnouncementAt(
+			deferredRaw, "peer-b", true, nil, later,
+		))
+		require.Empty(t, votes.arrivalsSnapshot())
+		announcementLedger.err = nil
+		o.retryDeferredLeiosAnnouncements()
+		require.True(t, earliestArrival(t, votes).Equal(earlier))
+	})
+}

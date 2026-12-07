@@ -146,6 +146,17 @@ type leiosAnnouncement struct {
 	slot      uint64
 	// electionKey lets pruning rebuild the bounded per-election index.
 	electionKey string
+	// arrivedAt is the earliest reception of this header reported to the
+	// vote manager. It is zero until the copy that verified has reported.
+	arrivedAt time.Time
+}
+
+// leiosAnnouncementValidation is one copy's reservation to validate a header.
+// earliest is the earliest reception of any other copy of the same header
+// that arrived while this one held the reservation; it is reported only if
+// this copy verifies. Guarded by leiosAnnouncementsMu.
+type leiosAnnouncementValidation struct {
+	earliest time.Time
 }
 
 type leiosPendingRelayAnnouncement struct {
@@ -295,31 +306,46 @@ func validateLeiosNotifyVoteOffer(m *oleiosnotify.MsgVotesOffer) error {
 	return nil
 }
 
+// reserveLeiosAnnouncementValidation reserves the validation of the header
+// key, received at receivedAt. A copy of a header that another copy is still
+// validating returns errLeiosAnnouncementInFlight; its receivedAt is kept with
+// that reservation, so the copy that verifies reports the earlier time.
 func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 	key string,
 	ebHash lcommon.Blake2b256,
 	ebSize uint64,
 	headerRaw []byte,
+	receivedAt time.Time,
 ) (bool, func(), error) {
 	o.leiosAnnouncementsMu.Lock()
-	_, inFlight := o.leiosAnnouncementInFlight[key]
-	if previous, exists := o.leiosAnnouncements[key]; exists {
+	validation, inFlight := o.leiosAnnouncementInFlight[key]
+	// The key is the header hash, so a copy that joins the reservation is the
+	// header being validated.
+	joinValidation := func() (bool, func(), error) {
+		if !receivedAt.IsZero() && (validation.earliest.IsZero() ||
+			receivedAt.Before(validation.earliest)) {
+			validation.earliest = receivedAt
+		}
 		o.leiosAnnouncementsMu.Unlock()
+		return true, nil, errLeiosAnnouncementInFlight
+	}
+	if previous, exists := o.leiosAnnouncements[key]; exists {
 		if previous.ebHash == ebHash && previous.ebSize == ebSize &&
 			bytes.Equal(previous.headerRaw, headerRaw) {
 			if inFlight {
 				// Recorded, but its arrival is not reported yet.
-				return true, nil, errLeiosAnnouncementInFlight
+				return joinValidation()
 			}
+			o.leiosAnnouncementsMu.Unlock()
 			return true, nil, nil
 		}
+		o.leiosAnnouncementsMu.Unlock()
 		return false, nil, errors.New(
 			"announcement is inconsistent with a previously observed ranking block",
 		)
 	}
 	if inFlight {
-		o.leiosAnnouncementsMu.Unlock()
-		return true, nil, errLeiosAnnouncementInFlight
+		return joinValidation()
 	}
 	if len(
 		o.leiosAnnouncementInFlight,
@@ -327,13 +353,62 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 		o.leiosAnnouncementsMu.Unlock()
 		return false, nil, errLeiosAnnouncementValidationBudget
 	}
-	o.leiosAnnouncementInFlight[key] = struct{}{}
+	validation = &leiosAnnouncementValidation{}
+	o.leiosAnnouncementInFlight[key] = validation
 	o.leiosAnnouncementsMu.Unlock()
 	return false, func() {
 		o.leiosAnnouncementsMu.Lock()
-		delete(o.leiosAnnouncementInFlight, key)
+		if o.leiosAnnouncementInFlight[key] == validation {
+			delete(o.leiosAnnouncementInFlight, key)
+		}
 		o.leiosAnnouncementsMu.Unlock()
 	}, nil
+}
+
+// finishLeiosAnnouncementValidation ends the caller's reservation for the
+// header key and returns the earliest of receivedAt and the receptions of the
+// copies that arrived while it was held. When the header is recorded, that
+// time is stored with it in the same critical section, so a later copy either
+// joined this reservation or is compared with the stored time
+// (lowerLeiosAnnouncementArrival); no copy falls between the two.
+func (o *Ouroboros) finishLeiosAnnouncementValidation(
+	key string,
+	receivedAt time.Time,
+) time.Time {
+	o.leiosAnnouncementsMu.Lock()
+	defer o.leiosAnnouncementsMu.Unlock()
+	if validation, ok := o.leiosAnnouncementInFlight[key]; ok {
+		delete(o.leiosAnnouncementInFlight, key)
+		if !validation.earliest.IsZero() &&
+			(receivedAt.IsZero() || validation.earliest.Before(receivedAt)) {
+			receivedAt = validation.earliest
+		}
+	}
+	if record, ok := o.leiosAnnouncements[key]; ok {
+		record.arrivedAt = receivedAt
+		o.leiosAnnouncements[key] = record
+	}
+	return receivedAt
+}
+
+// lowerLeiosAnnouncementArrival reports whether receivedAt is earlier than
+// the arrival already reported for the recorded header key, and if so stores
+// it. The recorded header verified and this copy has the same bytes, so the
+// earlier time is authenticated.
+func (o *Ouroboros) lowerLeiosAnnouncementArrival(
+	key string,
+	receivedAt time.Time,
+) bool {
+	o.leiosAnnouncementsMu.Lock()
+	defer o.leiosAnnouncementsMu.Unlock()
+	record, ok := o.leiosAnnouncements[key]
+	if !ok || record.arrivedAt.IsZero() || receivedAt.IsZero() ||
+		!receivedAt.Before(record.arrivedAt) {
+		return false
+	}
+	record.arrivedAt = receivedAt
+	o.leiosAnnouncements[key] = record
+	return true
 }
 
 func leiosAnnouncementMatches(raw []byte, point ocommon.Point) bool {
@@ -3114,6 +3189,7 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		ebHash,
 		ebSize,
 		headerRaw,
+		receivedAt,
 	)
 	if err != nil {
 		if alreadyKnown ||
@@ -3124,6 +3200,11 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 	}
 	if alreadyKnown {
 		announced()
+		// This copy can have reached the node before the one that verified
+		// and reported, and only reached the reservation after it.
+		if o.lowerLeiosAnnouncementArrival(announcementKey, receivedAt) {
+			o.observeLeiosAnnouncementArrival(header, ebHash, receivedAt)
+		}
 		return nil
 	}
 	defer releaseValidation()
@@ -3192,7 +3273,10 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 			announced()
 			if deferVerification {
 				o.deferLeiosAnnouncement(
-					header, raw, source, done, receivedAt,
+					header, raw, source, done,
+					o.finishLeiosAnnouncementValidation(
+						announcementKey, receivedAt,
+					),
 				)
 			}
 		}
@@ -3250,7 +3334,10 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		o.observeLeiosAnnouncementArrival(
 			header,
 			ebHash,
-			o.earliestDeferredLeiosReception(header, receivedAt),
+			o.finishLeiosAnnouncementValidation(
+				announcementKey,
+				o.earliestDeferredLeiosReception(header, receivedAt),
+			),
 		)
 	}
 	return err
