@@ -21,6 +21,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/immutable"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
@@ -42,6 +43,16 @@ func TestBlockWithinDeclaredSizeOnRealBlocks(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{
 		Logger: slog.New(slog.DiscardHandler),
 	})
+	// The client configuration's pre-decode check is what runs before
+	// gouroboros decodes a fetched block.
+	cfg, err := blockfetch.NewConfig(o.blockfetchClientConnOpts()...)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.BlockPreDecodeFunc)
+	preDecode := func(blockType uint, raw []byte) error {
+		return cfg.BlockPreDecodeFunc(
+			blockfetch.CallbackContext{}, blockType, raw,
+		)
+	}
 	checked := make(map[uint]int)
 	for {
 		raw, err := iterator.Next()
@@ -69,11 +80,17 @@ func TestBlockWithinDeclaredSizeOnRealBlocks(t *testing.T) {
 		require.NoError(
 			t, err, "block type %d at slot %d", raw.Type, block.SlotNumber(),
 		)
+		require.NoError(t, preDecode(raw.Type, raw.Cbor))
 		o.declaredBodySize = declared(1)
 		_, err = o.decodeBlockfetchBlock(raw.Type, raw.Cbor)
 		require.ErrorContains(
 			t, err, "exceeds",
 			"block type %d at slot %d", raw.Type, block.SlotNumber(),
+		)
+		require.ErrorContains(
+			t, preDecode(raw.Type, raw.Cbor), "exceeds",
+			"pre-decode check, block type %d at slot %d",
+			raw.Type, block.SlotNumber(),
 		)
 		checked[raw.Type]++
 		if checked[gledger.BlockTypeAlonzo] >= 20 &&

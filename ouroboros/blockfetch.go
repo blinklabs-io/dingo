@@ -228,6 +228,14 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 		blockfetch.WithBlockRawFunc(
 			o.instrumentBlockfetchBlockRaw(o.blockfetchClientBlockRaw),
 		),
+		// gouroboros decodes every block before the raw callback runs, so
+		// the size bound has to run here to keep an oversized block from
+		// reaching any decoder.
+		blockfetch.WithBlockPreDecodeFunc(
+			func(_ blockfetch.CallbackContext, blockType uint, raw []byte) error {
+				return o.fetchedBlockWithinLimit(blockType, raw)
+			},
+		),
 		// RangeDoneFunc replaces BatchDoneFunc: with RequestPipelining
 		// enabled, every request's terminal outcome (success, NoBlocks, or
 		// any transport/protocol failure) is reported here instead, exactly
