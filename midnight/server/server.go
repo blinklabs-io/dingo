@@ -35,8 +35,10 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/midnight"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
@@ -194,6 +196,9 @@ func (s *Server) Start(ctx context.Context) error {
 	useTLS := s.config.TLSCertFilePath != "" && s.config.TLSKeyFilePath != ""
 
 	opts := []grpc.ServerOption{
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithSpanAttributes(tracing.ChainInstanceAttributes(ctx)...),
+		)),
 		grpc.ChainUnaryInterceptor(
 			s.metrics.unaryInterceptor,
 		),

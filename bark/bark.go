@@ -37,6 +37,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
@@ -427,12 +428,12 @@ func (b *Bark) Start(ctx context.Context) error {
 		),
 	)
 
-	handler := httpcors.Handler(
+	handler := apitracing.Handler(mux, httpcors.Handler(
 		mux,
 		httpcors.Config{
 			AllowedOrigins: b.config.CORSAllowedOrigins,
 		},
-	)
+	), "bark")
 	listenAddr := barkListenAddr(b.config.Host, b.config.Port)
 	var server *http.Server
 	if b.config.TlsCertFilePath != "" && b.config.TlsKeyFilePath != "" {
@@ -443,6 +444,7 @@ func (b *Bark) Start(ctx context.Context) error {
 		server = &http.Server{
 			Addr:        listenAddr,
 			Handler:     handler,
+			BaseContext: apitracing.BaseContext(ctx),
 			ConnContext: eventConnContext,
 		}
 	} else {
@@ -452,6 +454,7 @@ func (b *Bark) Start(ctx context.Context) error {
 		server = &http.Server{
 			Addr:        listenAddr,
 			Handler:     handler,
+			BaseContext: apitracing.BaseContext(ctx),
 			Protocols:   unencryptedHTTP2Protocols(),
 			ConnContext: eventConnContext,
 		}
