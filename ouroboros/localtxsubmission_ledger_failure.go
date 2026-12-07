@@ -212,6 +212,26 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			},
 		}, true, nil
 	}
+	if e, ok := errorValue[lcommon.MissingTransactionMetadataError](cause); ok {
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowMissingTxMetadata,
+			e.Hash.Bytes(),
+		), true, nil
+	}
+	if e, ok := errorValue[lcommon.MissingTransactionAuxiliaryDataHashError](cause); ok {
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowMissingTxBodyMetadataHash,
+			e.Hash.Bytes(),
+		), true, nil
+	}
+	if e, ok := errorValue[lcommon.ConflictingMetadataHashError](cause); ok {
+		// Mismatch with ToGroup: the body's hash, then the auxiliary data's.
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowConflictingMetadataHash,
+			e.Supplied.Bytes(),
+			e.Expected.Bytes(),
+		), true, nil
+	}
 	if e, ok := errorValue[lcommon.CurrentTreasuryValueMismatchError](cause); ok {
 		supplied, err := ledgerCoin(e.Supplied, "supplied treasury value")
 		if err != nil {
@@ -232,6 +252,13 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 		}, true, nil
 	}
 	return nil, false, nil
+}
+
+func conwayUtxowFailure(constructor int, fields ...any) []any {
+	return []any{
+		gledger.ConwayLedgerUtxowFailure,
+		append([]any{constructor}, fields...),
+	}
 }
 
 func conwayUtxowMissingVKeyWitnesses(keyHashes []lcommon.Blake2b224) []any {
