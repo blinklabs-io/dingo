@@ -140,3 +140,61 @@ func TestPoolCertificateSlotUsesClosureContext(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(600), slot)
 }
+
+// A certified closure's retirement takes effect at the closure's ledger
+// context slot. Applied after a later registration but effective before it,
+// it still ends the registration that one follows.
+func TestPoolRegistrationsBeforeReadsClosureRetirementAtContextSlot(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	db := fx.adapter.db()
+	importAt := func(slot uint64) {
+		pool := &models.Pool{
+			PoolKeyHash:   fx.poolA,
+			VrfKeyHash:    bytes32of(32, 0x77),
+			RewardAccount: bytes32of(28, 0x66),
+			Pledge:        types.Uint64(1),
+			Cost:          types.Uint64(2),
+		}
+		require.NoError(t, db.Metadata().ImportPool(pool, &models.PoolRegistration{
+			PoolKeyHash:   fx.poolA,
+			VrfKeyHash:    pool.VrfKeyHash,
+			RewardAccount: pool.RewardAccount,
+			Pledge:        pool.Pledge,
+			Cost:          pool.Cost,
+			AddedSlot:     slot,
+		}, nil))
+	}
+	importAt(10)
+	importAt(500)
+	closure := &models.Transaction{Hash: fill32(0x5d), Slot: 700, Valid: true}
+	insertAdapterTransaction(t, fx.raw, closure)
+	_, err := fx.raw.Exec(
+		`INSERT INTO leios_transaction_context (transaction_id, slot) VALUES (?, ?)`,
+		closure.ID, 100,
+	)
+	require.NoError(t, err)
+	result, err := fx.raw.Exec(
+		`INSERT INTO certs (transaction_id, certificate_id, slot, cert_index, cert_type) VALUES (?, 0, 700, 0, 4)`,
+		closure.ID,
+	)
+	require.NoError(t, err)
+	certID, err := result.LastInsertId()
+	require.NoError(t, err)
+	_, err = fx.raw.Exec(
+		`INSERT INTO pool_retirement (pool_key_hash, certificate_id, pool_id, epoch, added_slot)
+		 VALUES (?, ?, (SELECT id FROM pool WHERE pool_key_hash = ?), 2, 700)`,
+		fx.poolA, certID, fx.poolA,
+	)
+	require.NoError(t, err)
+
+	operator := lcommon.PoolKeyHash(lcommon.NewBlake2b224(fx.poolA))
+	txn := db.Transaction(t.Context(), false)
+	defer txn.Release()
+	latest, err := db.GetPool(t.Context(), operator, true, txn)
+	require.NoError(t, err)
+
+	registration, err := poolRegistrationsBefore(db, txn, latest, operator, 500)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), poolRegistrationActiveEpoch(registration, 500, 5))
+}

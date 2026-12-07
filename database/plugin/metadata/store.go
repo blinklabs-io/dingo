@@ -2397,7 +2397,9 @@ type MetadataStore interface {
 	) (uint64, bool, error)
 
 	// GetPoolRetirementsBeforeSlot returns the retirement certificates of the
-	// pool with the given row ID filed before slot, newest first. GetPool
+	// pool with the given row ID that take effect before slot, newest first.
+	// AddedSlot is the slot each takes effect at: a certified closure's
+	// ledger context slot, as the registration reads rank it. GetPool
 	// carries only a pool's latest retirement, which says nothing about the
 	// pool's state at an earlier certificate.
 	GetPoolRetirementsBeforeSlot(

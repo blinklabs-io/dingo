@@ -4859,7 +4859,8 @@ SELECT pool_key_hash, held FROM (
 }
 
 // GetPoolRetirementsBeforeSlot returns the retirement certificates of the pool
-// with row ID poolID filed before slot, newest first.
+// with row ID poolID that take effect before slot, newest first, each with
+// AddedSlot set to the slot it takes effect at.
 func (s *Store) GetPoolRetirementsBeforeSlot(
 	poolID uint,
 	slot uint64,
@@ -4869,11 +4870,22 @@ func (s *Store) GetPoolRetirementsBeforeSlot(
 	if err != nil {
 		return nil, err
 	}
+	// A certified closure's retirement takes effect at the closure's ledger
+	// context slot, which precedes the slot it was applied at; the
+	// registration reads rank by the same slot, and callers compare the two.
 	rows, err := db.QueryContext(ctx, `-- name: GetPoolRetirementsBeforeSlot :many
-SELECT r.pool_key_hash, r.certificate_id, r.id, r.pool_id, r.epoch, r.added_slot
-FROM pool_retirement r
-WHERE r.pool_id = ? AND r.added_slot < ?
-ORDER BY r.added_slot DESC, r.id DESC`,
+WITH r AS (
+  SELECT pr.pool_key_hash, pr.certificate_id, pr.id, pr.pool_id, pr.epoch,
+         COALESCE((SELECT lc.slot FROM leios_transaction_context lc
+                   JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id
+                   WHERE lc_cert.id = pr.certificate_id), pr.added_slot) AS effective_slot
+  FROM pool_retirement pr
+  WHERE pr.pool_id = ?
+)
+SELECT pool_key_hash, certificate_id, id, pool_id, epoch, effective_slot
+FROM r
+WHERE effective_slot < ?
+ORDER BY effective_slot DESC, id DESC`,
 		poolID, slot,
 	)
 	if err != nil {
