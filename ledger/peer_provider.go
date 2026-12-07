@@ -66,9 +66,9 @@ type PoolRelayProvider struct {
 	subID    event.EventSubscriberId
 
 	// stakeByPools returns pool-distribution stake keyed by pool key hash,
-	// with an entry for every pool asked about. It is a
-	// field so a test can make the lookup fail, which the database does not
-	// do on demand.
+	// with an entry only for each pool asked about that the distribution
+	// holds. It is a field so a test can make the lookup fail, which the
+	// database does not do on demand.
 	stakeByPools func(
 		ctx context.Context,
 		poolKeyHashes [][]byte,
@@ -107,7 +107,7 @@ func NewPoolRelayProvider(
 	) (map[string]uint64, error) {
 		// Peers are weighed by the pool distribution GetLedgerPeerSnapshot
 		// reports, as the reference node's ledger peer selection weighs
-		// them. A pool outside it is known to hold no stake there.
+		// them.
 		if err := ledgerState.WaitEpochBoundaryJob(ctx); err != nil {
 			return nil, err
 		}
@@ -119,7 +119,9 @@ func NewPoolRelayProvider(
 		}
 		stakes := make(map[string]uint64, len(poolKeyHashes))
 		for _, pkh := range poolKeyHashes {
-			stakes[string(pkh)] = distribution[string(pkh)]
+			if stake, ok := distribution[string(pkh)]; ok {
+				stakes[string(pkh)] = stake
+			}
 		}
 		return stakes, nil
 	}
@@ -180,6 +182,12 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 	result := make([]PoolRelay, 0, len(relays))
 	for _, relay := range relays {
 		_, known := stakes[string(relay.PoolKeyHash)]
+		// The reference node takes ledger peers only from pools in the pool
+		// distribution, so a pool outside it is no peer at any weight. After
+		// a failed lookup membership is unknown and every relay is kept.
+		if err == nil && !known {
+			continue
+		}
 		pr := PoolRelay{
 			Hostname: relay.Hostname,
 			Port:     relay.Port,
@@ -187,7 +195,7 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 				[]byte(nil), relay.PoolKeyHash...,
 			),
 			Stake:      stakes[string(relay.PoolKeyHash)],
-			StakeKnown: known && err == nil,
+			StakeKnown: known,
 			// A hostname with no port is looked up as an SRV record whether
 			// it was registered as a MultiHostName or as a SingleHostName
 			// with a null port: the reference node's ledger peer selection

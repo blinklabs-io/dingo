@@ -614,12 +614,16 @@ func TestPoolRelayProviderPopulatesStake(t *testing.T) {
 
 	relays, err := adapter.GetPoolRelays(t.Context())
 	require.NoError(t, err)
-	require.Len(t, relays, 3)
+	// The second pool is registered but outside the pool distribution, so
+	// it is not a ledger peer at any weight.
+	require.Len(t, relays, 2)
+	for _, r := range relays {
+		require.Equal(t, poolA, r.PoolKeyHash)
+		require.NotEqual(t, poolB, r.PoolKeyHash)
+		require.True(t, r.StakeKnown)
+	}
 
 	require.Equal(t, uint64(700), relayByPort(t, relays, 3001).Stake)
-	require.Equal(t, poolA, relayByPort(t, relays, 3001).PoolKeyHash)
-	require.Zero(t, relayByPort(t, relays, 3002).Stake)
-	require.Equal(t, poolB, relayByPort(t, relays, 3002).PoolKeyHash)
 	foundMulti := false
 	for _, r := range relays {
 		if r.Hostname == "multi.example.com" {
@@ -633,11 +637,25 @@ func TestPoolRelayProviderPopulatesStake(t *testing.T) {
 		require.False(t, r.IsMultiHost)
 	}
 	require.True(t, foundMulti, "registered MultiHostName relay is missing")
-	require.True(
-		t,
-		relayByPort(t, relays, 3002).StakeKnown,
-		"successful zero-stake lookup must remain known",
-	)
+}
+
+// TestPoolRelayProviderKeepsZeroStakeDistributionPool covers a pool the
+// distribution carries with zero stake: it is in the distribution, so its
+// relays stay, with a known zero stake.
+func TestPoolRelayProviderKeepsZeroStakeDistributionPool(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	_, poolB := seedStakedPools(t, db)
+	adapter := newTestAdapter(t, db, nil, time.Minute)
+	seedRelayProviderDistribution(t, adapter, poolB, 0)
+
+	relays, err := adapter.GetPoolRelays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, relays, 1)
+	relay := relayByPort(t, relays, 3002)
+	require.Equal(t, poolB, relay.PoolKeyHash)
+	require.Zero(t, relay.Stake)
+	require.True(t, relay.StakeKnown)
 }
 
 func TestPoolRelayProviderStakeLookupFailureIsNonFatal(t *testing.T) {

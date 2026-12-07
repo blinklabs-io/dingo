@@ -170,7 +170,8 @@ func TestQueryLedgerPeerSnapshotWeighsByPoolDistribution(t *testing.T) {
 
 // TestPoolRelayProviderWeighsByPoolDistribution pins Dingo's own ledger peer
 // selection to the same pool distribution: the reference node samples ledger
-// peers by the stake GetLedgerPeerSnapshot reports.
+// peers by the stake GetLedgerPeerSnapshot reports, and only from the pools it
+// reports.
 func TestPoolRelayProviderWeighsByPoolDistribution(t *testing.T) {
 	t.Parallel()
 	ls, db := newPeerStakeLedger(t)
@@ -179,7 +180,7 @@ func TestPoolRelayProviderWeighsByPoolDistribution(t *testing.T) {
 
 	relays, err := provider.GetPoolRelays(t.Context())
 	require.NoError(t, err)
-	require.Len(t, relays, 4)
+	require.Len(t, relays, 2)
 	stakeByPort := make(map[uint]uint64, len(relays))
 	for _, relay := range relays {
 		assert.True(t, relay.StakeKnown, "port %d", relay.Port)
@@ -188,7 +189,5 @@ func TestPoolRelayProviderWeighsByPoolDistribution(t *testing.T) {
 	assert.Equal(t, map[uint]uint64{
 		3001: 1_000_000,
 		3002: 1_000_000,
-		3003: 0,
-		3004: 0,
 	}, stakeByPort)
 }
