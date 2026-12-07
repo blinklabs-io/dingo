@@ -2803,10 +2803,11 @@ func haskellEncodeBlockTxs(
 }
 
 // haskellDecodeRequestBitmaps decodes the bitmaps of a Dingo
-// MsgLeiosBlockTxsRequest the way the reference node does: decodeBitmaps
-// requires an indefinite-length map, and msgLeiosBlockTxsRequest rejects a zero
-// bitmap and offsets that are not strictly ascending. It returns the
-// (offset, bitmap) windows in wire order.
+// MsgLeiosBlockTxsRequest the way the reference node does: the bitmap is an
+// indefinite-length map from chunk index to an 8-byte byte string, and the
+// reference node rejects a zero chunk, a chunk of any other length, and
+// offsets that are not strictly ascending. It returns the (offset, bitmap)
+// windows in wire order, each bitmap read big-endian.
 func haskellDecodeRequestBitmaps(req protocol.Message) ([][2]uint64, error) {
 	raw, err := cbor.Encode(req)
 	if err != nil {
@@ -2828,17 +2829,22 @@ func haskellDecodeRequestBitmaps(req protocol.Message) ([][2]uint64, error) {
 	body := bm[1 : len(bm)-1]
 	var out [][2]uint64
 	for len(body) > 0 {
-		var offset, bitmap uint64
+		var offset uint64
+		var chunk []byte
 		n, err := cbor.Decode(body, &offset)
 		if err != nil {
 			return nil, err
 		}
 		body = body[n:]
-		n, err = cbor.Decode(body, &bitmap)
+		n, err = cbor.Decode(body, &chunk)
 		if err != nil {
 			return nil, err
 		}
 		body = body[n:]
+		if len(chunk) != 8 {
+			return nil, fmt.Errorf("a bitmap is %d bytes, want 8", len(chunk))
+		}
+		bitmap := binary.BigEndian.Uint64(chunk)
 		if offset > 0xffff {
 			return nil, fmt.Errorf("offset %d is not a word16", offset)
 		}
