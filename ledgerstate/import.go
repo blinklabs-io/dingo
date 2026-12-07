@@ -248,6 +248,21 @@ type ParsedCertState struct {
 	DormantEpochs          uint64
 	CommitteeHotKeys       []ParsedCommitteeHotKey
 	CommitteeResignations  []Credential
+	// CommitteeResignationAnchors holds the anchor each resignation that
+	// carries one names, keyed by committeeCredentialKey.
+	CommitteeResignationAnchors map[string]ParsedAnchor
+}
+
+// ParsedAnchor is a governance anchor: a URL and its 32-byte data hash.
+type ParsedAnchor struct {
+	URL  string
+	Hash []byte
+}
+
+// committeeCredentialKey identifies a committee credential by its type and
+// hash.
+func committeeCredentialKey(cred Credential) string {
+	return string(append([]byte{byte(cred.Type & 1)}, cred.Hash...))
 }
 
 type ParsedCommitteeHotKey struct {
@@ -4474,12 +4489,17 @@ func persistImportedCommitteeCertificates(
 		}
 		var coldHash lcommon.Blake2b224
 		copy(coldHash[:], cold.Hash)
-		certs = append(certs, &lcommon.ResignCommitteeColdCertificate{
+		cert := &lcommon.ResignCommitteeColdCertificate{
 			CertType: uint(lcommon.CertificateTypeResignCommitteeCold),
 			ColdCredential: lcommon.Credential{
 				CredType: uint(cold.Type), Credential: coldHash,
 			},
-		})
+		}
+		if anchor, ok := certState.CommitteeResignationAnchors[committeeCredentialKey(cold)]; ok {
+			cert.Anchor = &lcommon.GovAnchor{Url: anchor.URL}
+			copy(cert.Anchor.DataHash[:], anchor.Hash)
+		}
+		certs = append(certs, cert)
 	}
 	slotBytes := make([]byte, 8)
 	binary.BigEndian.PutUint64(slotBytes, slot)

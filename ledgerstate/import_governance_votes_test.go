@@ -238,3 +238,46 @@ func TestImportGovStateRecordsThePulserSPODistribution(t *testing.T) {
 	require.Equal(t, []models.PoolStakeEntry{{PoolKeyHash: pool, Stake: 42}},
 		snapshot.SPODistribution)
 }
+
+// TestImportCommitteeResignationKeepsItsAnchor imports a committee state
+// entry resigned with an anchor, which the committee members state reports.
+func TestImportCommitteeResignationKeepsItsAnchor(t *testing.T) {
+	t.Parallel()
+
+	cold := bytes.Repeat([]byte{0xc3}, 28)
+	hash := bytes.Repeat([]byte{0x5a}, 32)
+	entry := func(payload any) []byte {
+		key, err := cbor.Encode([]any{uint64(1), cold})
+		require.NoError(t, err)
+		value, err := cbor.Encode([]any{uint64(1), payload})
+		require.NoError(t, err)
+		return append(append([]byte{0xa1}, key...), value...)
+	}
+	anchors := committeeResignationAnchors([][]byte{
+		entry([]any{[]any{"https://example.com/resign.txt", hash}}),
+	})
+	resigned := Credential{Type: CredentialTypeScript, Hash: cold}
+	require.Equal(t, map[string]ParsedAnchor{
+		committeeCredentialKey(resigned): {
+			URL: "https://example.com/resign.txt", Hash: hash,
+		},
+	}, anchors)
+	require.Empty(t, committeeResignationAnchors([][]byte{entry([]any{})}))
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	cfg := importTargetForTest(t, ImportConfig{Database: db})
+	require.NoError(t, persistImportedCommitteeCertificates(
+		cfg.LedgerDB,
+		&ParsedCertState{
+			CommitteeResignations:       []Credential{resigned},
+			CommitteeResignationAnchors: anchors,
+		},
+		100, nil,
+	))
+	rows, err := cfg.LedgerDB.LatestCommitteeResignations(t.Context(), nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "https://example.com/resign.txt", rows[0].AnchorURL)
+	require.Equal(t, hash, rows[0].AnchorHash)
+}

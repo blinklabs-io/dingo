@@ -523,18 +523,6 @@ func TestQueryShelleyDRepDelegationsWire(t *testing.T) {
 	)
 }
 
-func TestQueryShelleyCommitteeMembersStateIsUnsupported(t *testing.T) {
-	t.Parallel()
-
-	ls, _ := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 100})
-	err := queryErr(t, ls, &olocalstatequery.ShelleyCommitteeMembersStateQuery{
-		ColdCreds:    cbor.NewSetType([]lcommon.Credential{}, true),
-		HotCreds:     cbor.NewSetType([]lcommon.Credential{}, true),
-		MemberStatus: cbor.NewSetType([]int{}, true),
-	})
-	require.ErrorContains(t, err, "unsupported query type")
-}
-
 // TestEncodeDRepDelegationsUsesIndefiniteLengthAboveThreshold pins
 // cardano-ledger's variable-length rule: a map or set of more than 23 entries
 // gets an indefinite-length header.

@@ -72,6 +72,9 @@ func parseCertState3(
 	result.DormantEpochs = dormantEpochs
 	result.CommitteeHotKeys = hotKeys
 	result.CommitteeResignations = resignations
+	if vs, err := decodeRawElements(certState[0]); err == nil && len(vs) > 1 {
+		result.CommitteeResignationAnchors = committeeResignationAnchors(vs[1:])
+	}
 
 	pools, retirements, err := parsePStateWithRetirements(certState[1])
 	if err != nil {
@@ -226,6 +229,9 @@ func parseCertStateConway(
 		}
 		result.CommitteeHotKeys = hotKeys
 		result.CommitteeResignations = resignations
+		result.CommitteeResignationAnchors = committeeResignationAnchors(
+			certState[i:],
+		)
 		break
 	}
 
@@ -2155,6 +2161,56 @@ func parseCommitteeVState(
 		}
 	}
 	return hotKeys, resignations, nil
+}
+
+// committeeResignationAnchors returns the anchor of each resignation in the
+// committee map parseCommitteeVState reads from fields that carries one,
+// keyed by committeeCredentialKey. A resignation is [1, [] | [anchor]].
+func committeeResignationAnchors(fields [][]byte) map[string]ParsedAnchor {
+	element := committeeMapElement(fields)
+	if element == nil {
+		return nil
+	}
+	entries, err := decodeMapEntries(element)
+	if err != nil {
+		return nil
+	}
+	var out map[string]ParsedAnchor
+	for _, entry := range entries {
+		cold, err := parseCredential(entry.KeyRaw)
+		if err != nil {
+			continue
+		}
+		wrapped, err := decodeRawArray(entry.ValueRaw)
+		if err != nil || len(wrapped) != 2 {
+			continue
+		}
+		var tag uint64
+		if _, err := cbor.Decode(wrapped[0], &tag); err != nil ||
+			tag != committeeAuthResigned || !isCborArray(wrapped[1]) {
+			continue
+		}
+		maybe, err := decodeRawArray(wrapped[1])
+		if err != nil || len(maybe) != 1 || !isValidAnchor(maybe[0]) {
+			continue
+		}
+		fields, err := decodeRawArray(maybe[0])
+		if err != nil {
+			continue
+		}
+		var anchor ParsedAnchor
+		if _, err := cbor.Decode(fields[0], &anchor.URL); err != nil {
+			continue
+		}
+		if _, err := cbor.Decode(fields[1], &anchor.Hash); err != nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]ParsedAnchor)
+		}
+		out[committeeCredentialKey(cold)] = anchor
+	}
+	return out
 }
 
 // parseCommitteeAuthorization decodes one value of the committee map. The

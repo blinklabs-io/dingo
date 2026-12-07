@@ -1374,7 +1374,8 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 //
 // Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
 // ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
-// ShelleyFuturePParamsQuery and, when it lists
+// ShelleyFuturePParamsQuery, ShelleyCommitteeMembersStateQuery and, when it
+// lists
 // every registered account, ShelleyDRepDelegationsQuery. A pinned
 // point is answered when it is the current tip, which is what a reopened view
 // names while the chain has not advanced, and any other point is refused with
@@ -1394,9 +1395,6 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // not answered, with an unsupported-query error: ShelleyStakePoolStateQuery on
 // every network but the Leios prototype's
 // (LedgerStateConfig.StakePoolStateQuery).
-//
-// Not implemented, with an unsupported-query error:
-// ShelleyCommitteeMembersStateQuery.
 //
 // Not applicable: ShelleyCborQuery (a combinator, not a leaf query --
 // forwards at to whatever it wraps).
@@ -1507,6 +1505,8 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		return ls.queryShelleyStakePoolDefaultVote(ctx, q.PoolId, at, txn)
 	case *olocalstatequery.ShelleyMaxMajorProtocolVersionQuery:
 		return ls.queryShelleyMaxMajorProtocolVersion()
+	case *olocalstatequery.ShelleyCommitteeMembersStateQuery:
+		return ls.queryShelleyCommitteeMembersState(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyDRepDelegationsQuery:
 		return ls.queryShelleyDRepDelegations(ctx, q.DReps.Items(), at, txn)
 	case *olocalstatequery.ShelleyDebugEpochStateQuery:

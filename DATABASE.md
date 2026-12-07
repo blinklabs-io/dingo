@@ -3253,7 +3253,7 @@ UTxO changes. Their tags and markers are declared in
 | `Q` + slot (8 bytes, big-endian) | a committee quorum row: 0, or 1 followed by the rational's text; 0 is the marker that no quorum is in effect |
 | `N` + slot (8 bytes, big-endian) | a constitution row: a deleted flag and slot, then anchor URL, anchor hash and policy hash (length-prefixed) |
 | `H` + credential tag (1 byte) + cold credential | the cold credential's latest hot-key authorization: hot credential tag, added slot (8 bytes) and the hot credential |
-| `R` + credential tag (1 byte) + cold credential | the cold credential's latest resignation slot (8 bytes) |
+| `R` + credential tag (1 byte) + cold credential | the cold credential's latest resignation slot (8 bytes), followed, when the resignation names an anchor, by the anchor's data hash (32 bytes) and URL; a row of 8 bytes has no anchor |
 | `mcommittee` | set once the committee and constitution rows are loaded |
 | `P` + transaction hash (32 bytes) + action index (4 bytes, big-endian) | a governance proposal, keyed as the table's unique key is: the metadata store's row ID (8 bytes), action type, proposed and expires epochs, deposit, added slot, the lifecycle epochs and slots (ratified, enacted, expired, dropped, deleted), the submission position, parent, policy, anchor, return address and action CBOR |
 | `V` + proposal key (36 bytes) + voter type (1 byte) + credential tag (1 byte) + credential | a vote on that proposal: the vote's and the proposal's metadata store row IDs (8 bytes each), choice, added slot, the last update slot, the deleted slot and the anchor |
