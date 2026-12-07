@@ -186,6 +186,10 @@ func TestMidEpochEraSwitchRollsBack(t *testing.T) {
 		require.NoError(t, processMidEpochEraBlocks(t, ls, blocks))
 		require.Equal(t, eras.ConwayEraDesc.Id, ls.currentEra.Id)
 
+		// The switch queues a protocol-version evaluation that reads the
+		// current era under the ledger lock; let it finish before reloading
+		// unlocked.
+		ls.protocolVersionEvalWG.Wait()
 		require.NoError(t, ls.loadEpochs(t.Context(), nil))
 		assert.Equal(t, eras.ConwayEraDesc.Id, ls.currentEra.Id)
 		assert.Equal(t, eras.ConwayEraDesc.Id, ls.currentEpoch.EraId)
