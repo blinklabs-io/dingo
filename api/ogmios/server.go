@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/apilistener"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 )
 
@@ -54,10 +55,12 @@ func (s *Server) Start(ctx context.Context) error {
 		newSession: s.newSession,
 		heartbeat:  s.heartbeat,
 	}
-	transport.handler = httpcors.Handler(
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", transport.serve)
+	transport.handler = apitracing.Handler(mux, httpcors.Handler(
 		http.HandlerFunc(transport.serve),
 		httpcors.Config{AllowedOrigins: s.origins},
-	)
+	), "ogmios")
 	server, bindDone, err := s.listener.Publish(func() *http.Server {
 		return &http.Server{
 			Addr:              s.address,

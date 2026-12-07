@@ -16,6 +16,7 @@
 package apitracing
 
 import (
+	"bufio"
 	"context"
 	"net"
 	"net/http"
@@ -101,6 +102,15 @@ func (w *responseWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffered, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil && !w.wroteHeader {
+		w.status = http.StatusSwitchingProtocols
+		w.wroteHeader = true
+	}
+	return conn, buffered, err
 }
 
 func route(mux *http.ServeMux, r *http.Request) string {

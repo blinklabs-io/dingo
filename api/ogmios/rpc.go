@@ -18,6 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"unicode/utf8"
+
+	"github.com/blinklabs-io/dingo/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // A session owns the handlers and any protocol state they close over. A
@@ -43,6 +46,10 @@ type envelope struct {
 }
 
 func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
+	ctx, span := tracing.Start(
+		ctx, "ogmios request", attribute.String("dingo.api", "ogmios"),
+	)
+	defer span.End()
 	id := json.RawMessage("null")
 	reply := envelope{JSONRPC: "2.0"}
 
@@ -63,6 +70,8 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 		reply.Error = fault
 		return encodeResponse(reply, id)
 	}
+	span.SetName("ogmios " + method)
+	span.SetAttributes(attribute.String("rpc.method", method))
 	reply.Method = method
 	result, fault := s.methods[method](ctx, fields["params"])
 	if fault != nil {

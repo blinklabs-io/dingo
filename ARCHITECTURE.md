@@ -575,9 +575,10 @@ beside their implementation.
 ## Lifecycle observations
 
 API listeners start server spans for Blockfrost, Kupo, Mesh, MCP, UTxO RPC,
-and Bark HTTP requests and Midnight gRPC calls. HTTP span names use registered
-route patterns rather than path values. Incoming trace context is propagated
-to handler work through the request context.
+Ogmios and Bark HTTP requests and Midnight gRPC calls. HTTP span names use
+registered route patterns rather than path values. Ogmios starts a child span
+for each HTTP or WebSocket JSON-RPC message. Incoming trace context is
+propagated to handler work through the request context.
 
 Complete tracing observes native boundaries in networking, forging, chain
 selection and ledger publication through the existing OpenTelemetry exporter.
