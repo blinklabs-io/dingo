@@ -160,3 +160,90 @@ INSERT INTO address_transaction (
 	// A page boundary inside a transaction keeps the same order.
 	require.Equal(t, render(want[2:4]), list(PaginationOrderAsc, 2, 2))
 }
+
+// A key and a script payment credential sharing hash bytes are distinct
+// addresses: the script address first paid in a later transaction orders by
+// that transaction's outputs, not by the key address seen before it.
+func TestNodeAdapterAccountTransactionsKeepKeyAndScriptCredentialsApart(t *testing.T) {
+	t.Parallel()
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("mainnet"),
+	)
+	require.NoError(t, err)
+	adapter, raw, _ := newDBBackedAdapter(t, nodeConfig)
+	stake := bytes.Repeat([]byte{0x91}, lcommon.AddressHashSize)
+	shared := bytes.Repeat([]byte{0x01}, lcommon.AddressHashSize)
+	other := bytes.Repeat([]byte{0xff}, lcommon.AddressHashSize)
+
+	blockHashes := make([][]byte, 2)
+	for i := range blockHashes {
+		height := uint64(i + 1)
+		blockHashes[i] = fill32(byte(0xa0 + i))
+		require.NoError(t, adapter.ledgerState.Database().BlockCreate(models.Block{
+			Hash: blockHashes[i], Slot: height * 10, Number: height,
+			ID:   height + database.BlockInitialIndex,
+			Cbor: []byte{byte(height)},
+		}, nil))
+	}
+	setIndexerTip(t, adapter, ochainsync.Tip{
+		Point:       ocommon.NewPoint(20, blockHashes[1]),
+		BlockNumber: 2,
+	})
+
+	type payment struct {
+		key    []byte
+		script bool
+	}
+	seeded := []struct {
+		hash     []byte
+		payments []payment
+	}{
+		{fill32(0x61), []payment{{shared, false}}},
+		// Pays other at output 0 and the script credential at output 1.
+		{fill32(0x62), []payment{{other, false}, {shared, true}}},
+	}
+	for i, s := range seeded {
+		tx := &models.Transaction{
+			Hash: s.hash, BlockHash: blockHashes[i], Valid: true,
+		}
+		for j, p := range s.payments {
+			tx.Outputs = append(tx.Outputs, models.Utxo{
+				TxId: s.hash, PaymentKey: p.key, PaymentScript: p.script,
+				StakingKey: stake, OutputIdx: uint32(j), Amount: 1_000_000,
+			})
+		}
+		insertAdapterTransaction(t, raw, tx)
+		for j := len(s.payments) - 1; j >= 0; j-- {
+			_, err := raw.Exec(`
+INSERT INTO address_transaction (
+    payment_key, payment_script, staking_key, credential_tag,
+    transaction_id, slot, tx_index
+) VALUES (?, ?, ?, 0, ?, 0, ?)`,
+				s.payments[j].key, s.payments[j].script, stake, tx.ID, i,
+			)
+			require.NoError(t, err)
+		}
+	}
+
+	rows, total, err := adapter.AccountTransactions(
+		t.Context(), newRewardHistoryStakeAddress(t, stake),
+		TransactionRangeParams{
+			Pagination: PaginationParams{
+				Count: 100, Page: 1, Order: PaginationOrderAsc,
+			},
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 3, total)
+	otherAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyKey, lcommon.AddressNetworkTestnet,
+		other, stake,
+	)
+	require.NoError(t, err)
+	second := hex.EncodeToString(fill32(0x62))
+	require.Equal(t, second, rows[1].TxHash)
+	require.Equal(t, otherAddr.String(), rows[1].Address)
+	require.Equal(t, second, rows[2].TxHash)
+	require.NotEqual(t, otherAddr.String(), rows[2].Address)
+}

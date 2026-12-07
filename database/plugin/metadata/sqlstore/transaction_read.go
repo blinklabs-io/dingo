@@ -1057,7 +1057,9 @@ func accountTransactionsQuery(
 	// Blockfrost orders the addresses of one transaction by db-sync's
 	// address id, that is by when each address was first paid: its first
 	// association row, then its output index in that transaction for
-	// addresses first paid together. The window reads the account's rows once
+	// addresses first paid together. A key and a script payment credential
+	// sharing hash bytes are distinct addresses, so payment_script is part of
+	// the address throughout. The window reads the account's rows once
 	// on idx_addr_tx_stake_position. Joining a first-seen row back by payment
 	// key instead lets the planner probe idx_addr_tx_payment_position, which
 	// for a script payment key reads every account staking under it. The
@@ -1066,13 +1068,17 @@ func accountTransactionsQuery(
 	// the staking columns lets the planner pick their indexes instead.
 	query := `
 WITH account_rows AS (
-  SELECT at.payment_key, at.slot, at.tx_index, at.transaction_id,
+  SELECT at.payment_key, at.payment_script, at.slot, at.tx_index,
+         at.transaction_id,
          FIRST_VALUE(at.slot) OVER w AS first_slot,
          FIRST_VALUE(at.tx_index) OVER w AS first_tx_index,
          FIRST_VALUE(at.transaction_id) OVER w AS first_tx_id
   FROM address_transaction at
   WHERE at.credential_tag = ? AND at.staking_key = ?
-  WINDOW w AS (PARTITION BY at.payment_key ORDER BY at.slot ASC, at.tx_index ASC)
+  WINDOW w AS (
+    PARTITION BY at.payment_key, at.payment_script
+    ORDER BY at.slot ASC, at.tx_index ASC
+  )
 )
 SELECT ar.payment_key, th.hash, ar.slot, ar.tx_index, ` +
 		appliedBlockHashSQL("tx") + `
@@ -1094,9 +1100,11 @@ ORDER BY ar.slot ` + direction + `, ar.tx_index ` + direction +
 		`, ar.first_slot ` + direction + `, ar.first_tx_index ` + direction +
 		`, COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
      AND u.staking_key = ? AND u.payment_key = ar.payment_key
+     AND u.payment_script = ar.payment_script
      THEN u.output_idx END)
    FROM utxo u WHERE u.tx_id = ar.first_tx_id), 0) ` +
-		direction + `, ar.payment_key ` + direction
+		direction + `, ar.payment_key ` + direction +
+		`, ar.payment_script ` + direction
 	args = append(args, credentialTag, stakingKey)
 	return query, args
 }
