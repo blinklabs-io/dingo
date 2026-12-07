@@ -990,6 +990,7 @@ func (s *Store) GetAddressTransactionsByCredential(
 		)
 		if err := rows.Scan(
 			&row.PaymentKey,
+			&row.PaymentScript,
 			&row.TxHash,
 			&txSlot,
 			&txIndex,
@@ -1080,7 +1081,7 @@ WITH account_rows AS (
     ORDER BY at.slot ASC, at.tx_index ASC
   )
 )
-SELECT ar.payment_key, th.hash, ar.slot, ar.tx_index, ` +
+SELECT ar.payment_key, ar.payment_script, th.hash, ar.slot, ar.tx_index, ` +
 		appliedBlockHashSQL("tx") + `
 FROM account_rows ar
 JOIN "transaction" th ON th.id = ar.transaction_id

@@ -241,9 +241,22 @@ INSERT INTO address_transaction (
 		other, stake,
 	)
 	require.NoError(t, err)
+	sharedKeyAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyKey, lcommon.AddressNetworkTestnet,
+		shared, stake,
+	)
+	require.NoError(t, err)
+	sharedScriptAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeScriptKey, lcommon.AddressNetworkTestnet,
+		shared, stake,
+	)
+	require.NoError(t, err)
+	first := hex.EncodeToString(fill32(0x61))
 	second := hex.EncodeToString(fill32(0x62))
+	require.Equal(t, first, rows[0].TxHash)
+	require.Equal(t, sharedKeyAddr.String(), rows[0].Address)
 	require.Equal(t, second, rows[1].TxHash)
 	require.Equal(t, otherAddr.String(), rows[1].Address)
 	require.Equal(t, second, rows[2].TxHash)
-	require.NotEqual(t, otherAddr.String(), rows[2].Address)
+	require.Equal(t, sharedScriptAddr.String(), rows[2].Address)
 }

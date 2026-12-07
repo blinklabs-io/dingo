@@ -133,7 +133,11 @@ type AddressTransactionPosition struct {
 // require any further application-level fan-out or filtering.
 type AccountTransactionAssociationRow struct {
 	PaymentKey []byte
-	TxHash     []byte
+	// PaymentScript reports whether PaymentKey is a script hash. A key and a
+	// script credential may share hash bytes, so the key alone does not say
+	// which address the row is.
+	PaymentScript bool
+	TxHash        []byte
 	// TxSlot and TxIndex are the transaction's position, used for
 	// ordering and from/to range filtering.
 	TxSlot  uint64
