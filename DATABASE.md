@@ -7109,7 +7109,8 @@ pool key unseekable, so each chunk walked every span still current at the
 epoch. The range read instead names each `last_epoch` value a span covering the
 epoch can hold, the open sentinel and every closure epoch from the read epoch to
 the newest closed span (`spanLastEpochsFrom`), so the index seeks the pool
-range under each. More than 64 such values fall back to the `last_epoch` range.
+range under each. More than 64 such values, the sentinel included, fall back to
+the `last_epoch` range.
 Every other span read constrains `last_epoch` first and finds `first_epoch` in
 the same index. `TestStakeInputPoolRangeReadSeeksThePoolRange` pins the plan.
 
@@ -9579,8 +9580,12 @@ MySQL as a plain two-sided comparison on the indexed `(pool_key_hash, ...)`
 column, unlike an `IN (...)` list of arbitrary size, which the dialect-rewriting
 query layer (`newDialectQueryer`) does not translate. For a delta epoch the read
 also names the `last_epoch` values a covering span can hold, at most 64 bound
-placeholders, so `idx_reward_stake_input_span_last_pool_first` seeks the pool
-range under each value instead of walking every span current at the epoch.
+placeholders counting the open sentinel, so
+`idx_reward_stake_input_span_last_pool_first` seeks the pool range under each
+value instead of walking every span current at the epoch. Without a caller
+transaction the read opens a read transaction, so the list and the span read
+share one snapshot: a capture committing between them would close an open span
+at an epoch the list does not name.
 
 ### `AddAccountRewardsByCredential`
 
