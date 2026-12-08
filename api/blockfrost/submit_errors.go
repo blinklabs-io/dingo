@@ -18,9 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
-	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
 
 // submitAPIError is cardano-submit-api's aeson encoding of a tagged sum:
@@ -107,30 +106,13 @@ var allInputsSpentMessage = mustMarshalSubmitAPIError(submitAPIError{
 })
 
 // allSpendInputsMissing reports whether a rejection is the Conway mempool's
-// all-inputs-spent case: validated in Conway, with none of the transaction's
-// spending inputs in the UTxO set. Collateral and reference inputs do not
-// count, as in the reference rule.
-func allSpendInputsMissing(tx lcommon.Transaction, err error) bool {
+// all-inputs-spent failure, which admission reports alone when none of the
+// transaction's spending inputs is in the mempool's UTxO view.
+func allSpendInputsMissing(err error) bool {
 	var era interface{ SubmissionEra() uint }
 	if !errors.As(err, &era) || era.SubmissionEra() != conway.EraIdConway {
 		return false
 	}
-	badInputs, ok := errors.AsType[shelley.BadInputsUtxoError](err)
-	if !ok {
-		return false
-	}
-	inputs := tx.Inputs()
-	if len(inputs) == 0 {
-		return false
-	}
-	missing := make(map[string]struct{}, len(badInputs.Inputs))
-	for _, input := range badInputs.Inputs {
-		missing[input.String()] = struct{}{}
-	}
-	for _, input := range inputs {
-		if _, ok := missing[input.String()]; !ok {
-			return false
-		}
-	}
-	return true
+	_, ok := errors.AsType[*eras.AllInputsSpentError](err)
+	return ok
 }

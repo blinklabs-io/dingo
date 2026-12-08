@@ -15866,8 +15866,11 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 }
 
 // WithResolvingTxValidationSession is WithTxValidationSession for mempool
-// admission. resolve returns the live confirmed outputs among refs from the
-// session's database transaction, the snapshot its validations read.
+// admission. Its validate applies the era's MEMPOOL rule before the LEDGER
+// rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
+// with the pending overlays. resolve returns the live confirmed outputs among
+// refs from the session's database transaction, the snapshot its validations
+// read.
 // isApplied reports whether a transaction has an applied row in that snapshot.
 func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 	fn func(
@@ -15885,6 +15888,7 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 ) error {
 	return ls.withResolvingTxValidationSession(
 		ctx,
+		true,
 		nil,
 		nil,
 		false,
@@ -15941,6 +15945,7 @@ func (ls *LedgerState) WithLeiosSelectionSession(ctx context.Context,
 		expectedParent = parentHash
 	}
 	err := ls.withResolvingTxValidationSession(ctx,
+		false,
 		expectedParent,
 		nil,
 		false,
@@ -16029,6 +16034,7 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 	) error,
 ) error {
 	return ls.withResolvingTxValidationSession(ctx,
+		false,
 		expectedParentHash,
 		referenceSlot,
 		readWrite,
@@ -16210,6 +16216,7 @@ func (ls *LedgerState) tickTxValidationSnapshot(
 }
 
 func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
+	mempoolAdmission bool,
 	expectedParentHash []byte,
 	referenceSlot *uint64,
 	readWrite bool,
@@ -16359,7 +16366,17 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				snapshot.protocolParameters,
 				snapshot.generation,
 			)
-			if err == nil {
+			switch {
+			case err != nil:
+			case mempoolAdmission:
+				err = eras.ValidateMempoolTx(
+					validationEra,
+					tx,
+					snapshot.referenceSlot,
+					state,
+					pp,
+				)
+			default:
 				err = validationEra.ValidateTxFunc(
 					tx,
 					snapshot.referenceSlot,
