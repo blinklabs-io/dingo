@@ -237,6 +237,7 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 	},
 	"utxo_address":               {"address": true},
 	"redeemer_script":            {"script_hash": true},
+	"redeemer_data":              {"hash": true},
 	"certs":                      {"block_hash": true},
 	"witness_scripts":            {"script_hash": true},
 	"transaction_metadata_label": {"label": true},
