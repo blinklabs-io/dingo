@@ -127,9 +127,13 @@ func (s *Store) GetBlockHashesInSlotRange(
 	txn types.Txn,
 ) ([][]byte, int, error) {
 	return s.blockHashesInSlotRange(
-		"", nil, startSlot, endSlot, limit, offset, order, txn,
+		"", "bn.slot", nil, startSlot, endSlot, limit, offset, order, txn,
 	)
 }
+
+// poolBlocksJoin narrows block_nonce to the blocks a pool forged.
+const poolBlocksJoin = "JOIN pool_opcert_sequence pos " +
+	"ON pos.slot = bn.slot AND pos.pool_key_hash = ?"
 
 func (s *Store) GetPoolBlockHashesInSlotRange(
 	poolKeyHash []byte,
@@ -144,7 +148,8 @@ func (s *Store) GetPoolBlockHashesInSlotRange(
 		return [][]byte{}, 0, nil
 	}
 	return s.blockHashesInSlotRange(
-		"JOIN pool_opcert_sequence pos ON pos.slot = bn.slot AND pos.pool_key_hash = ?",
+		poolBlocksJoin,
+		"pos.slot",
 		[]any{poolKeyHash},
 		startSlot,
 		endSlot,
@@ -185,8 +190,27 @@ func (s *Store) GetEarliestNonCheckpointBlockSlot(
 	return ret, true, nil
 }
 
+// blockHashesInSlotRangeQueries returns the count and page statements over
+// block_nonce rows in an inclusive slot range, narrowed by join. slotColumn
+// is the slot the join drives from: the join equates it with bn.slot, and
+// ordering by the driving index's own column lets the page stop at its limit
+// instead of sorting every joined row; only blocks sharing a slot are sorted
+// by id.
+func blockHashesInSlotRangeQueries(
+	join string,
+	slotColumn string,
+	dir string,
+) (string, string) {
+	from := " FROM block_nonce bn " + join +
+		" WHERE " + slotColumn + " >= ? AND " + slotColumn + " <= ?"
+	return "SELECT COUNT(*)" + from,
+		"SELECT bn.hash" + from + " ORDER BY " + slotColumn + " " + dir +
+			", bn.id " + dir
+}
+
 func (s *Store) blockHashesInSlotRange(
 	join string,
+	slotColumn string,
 	joinArgs []any,
 	startSlot uint64,
 	endSlot uint64,
@@ -211,12 +235,13 @@ func (s *Store) blockHashesInSlotRange(
 	if err != nil {
 		return nil, 0, err
 	}
-	from := " FROM block_nonce bn " + join +
-		" WHERE bn.slot >= ? AND bn.slot <= ?"
+	countQuery, pageQuery := blockHashesInSlotRangeQueries(
+		join, slotColumn, orderDirectionFromString(order),
+	)
 	args := append(append([]any{}, joinArgs...), start, end)
 	var total int
 	if err := db.QueryRowContext(
-		ctx, "SELECT COUNT(*)"+from, args...,
+		ctx, countQuery, args...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count blocks in slot range: %w", err)
 	}
@@ -226,11 +251,7 @@ func (s *Store) blockHashesInSlotRange(
 	if offset >= total {
 		return ret, total, nil
 	}
-	dir := orderDirectionFromString(order)
-	query, queryArgs := addLimitOffset(
-		"SELECT bn.hash"+from+" ORDER BY bn.slot "+dir+", bn.id "+dir,
-		args, limit, offset,
-	)
+	query, queryArgs := addLimitOffset(pageQuery, args, limit, offset)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("query block hashes in slot range: %w", err)
