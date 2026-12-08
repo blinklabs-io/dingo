@@ -11302,8 +11302,9 @@ for each of `refs` (every DRep when empty), the deposit of its latest
 registration at or before `slot`, keyed by `models.DrepDepositKey`, in one query
 per ref (one in all for the unrestricted form). `GetDRepDelegatorsAtSlot(dreps,
 slot, txn)` returns the stake credentials delegating to each of `dreps` (every
-DRep when empty) at `slot`, keyed by the DRep's `StakeCredentialRef.MapKey()` in
-`(credential_tag, staking_key)` order: active accounts with `added_slot` at or
+DRep when empty) at `slot`, keyed by the DRep's `StakeCredentialRef.MapKey()`,
+each list in the ledger's Credential order (script hashes, `credential_tag` 1,
+before key hashes, then by `staking_key`): active accounts with `added_slot` at or
 before `slot` read from their row, and every account written after it derived by
 `deriveAccountStateAtSlot` (see `GetAccountsByCredentialAtSlot`). For named
 DReps (deduplicated) only the accounts written after `slot` that could delegate
