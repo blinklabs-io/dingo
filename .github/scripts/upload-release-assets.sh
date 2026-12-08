@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Upload every binary archive and the optional conformance reports (CBOR,
-# ledger rules, UPLC conformance and UPLC turbo) to the draft release.
+# Upload every binary archive and the optional conformance reports (CBOR for
+# Conway and Dijkstra, ledger rules, UPLC conformance and UPLC turbo) to the draft release.
 #
 # Split out of the per-target build-binaries matrix so one job can upload the
 # several archives it now builds. The matrix version uploaded exactly one file
@@ -31,7 +31,7 @@ DIST_DIR="${DIST_DIR:-dist}"
 
 shopt -s nullglob
 archives=("${DIST_DIR}"/*.tar.gz)
-report_kinds=(cbor-conformance ledger-rules uplc-conformance uplc-turbo)
+report_kinds=(cbor-conformance cbor-dijkstra-conformance ledger-rules uplc-conformance uplc-turbo)
 reports=()
 for kind in "${report_kinds[@]}"; do
   kind_reports=("${DIST_DIR}/${APPLICATION_NAME}"-*-"${kind}".json "${DIST_DIR}/${APPLICATION_NAME}"-*-"${kind}".json.gz)

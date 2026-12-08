@@ -33,10 +33,19 @@ fail() {
 case "$pkg" in
 */cborconformance)
   [ -n "${DINGO_CONFORMANCE_REVISION:-}" ] || exit 1
-  cat >"$DINGO_CONFORMANCE_OUTPUT" <<'JSON' || exit 1
-{"version":"1","scenario":"cbor-decoding","generated_at":"2026-01-01T00:00:00Z",
- "corpus":"c","dataset_commit":"d","protocol_version":"10.0","successful":true,
- "totals":{},"rules":{},"failures":[]}
+  [ -n "${DINGO_CONFORMANCE_IMPLEMENTATION_COMMIT:-}" ] || exit 1
+  case "$*" in
+  *TestWriteDijkstraConformanceReport*) protocol=12.0 ;;
+  *TestWriteConformanceReport*) protocol=11.0 ;;
+  *) exit 1 ;;
+  esac
+  implementation='"implementation_commit":"'$DINGO_CONFORMANCE_IMPLEMENTATION_COMMIT'",'
+  [ -z "${STUB_CBOR_BROKEN:-}" ] || implementation=
+  cat >"$DINGO_CONFORMANCE_OUTPUT" <<JSON || exit 1
+{"version":"2","generated_at":1790000000000,"protocol_version":"$protocol",
+ "dataset_commit":"$DINGO_CONFORMANCE_REVISION",$implementation
+ "results":{"rule/valid/1.input.cbor":true,
+  "rule/invalid-zap-1/1.input.cbor":"decode: succeeded when expected to fail"}}
 JSON
   ;;
 */ledgerrulesconformance)
@@ -75,8 +84,10 @@ class ConformanceReportsTest(unittest.TestCase):
             (self.work / "internal" / pkg).mkdir(parents=True)
         dataset = self.work / ".conformance" / "cardano-cbor-dataset"
         (dataset / "dataset" / "conway").mkdir(parents=True)
+        (dataset / "dataset" / "dijkstra").mkdir(parents=True)
         (self.work / LEDGER_FIXTURES).mkdir(parents=True)
         revision = self.init_checkout(dataset)
+        self.dingo_revision = self.init_checkout(self.work)
         amaru_revision = self.init_checkout(self.work / ".conformance" / "amaru")
 
         self.log = self.tmp / "go.log"
@@ -126,15 +137,52 @@ class ConformanceReportsTest(unittest.TestCase):
     def test_cbor_and_ledger_reports_come_from_go_test(self):
         self.run_script()
 
-        for suffix, scenario in (
-            ("cbor-conformance", "cbor-decoding"),
-            ("ledger-rules", "ledger-rules"),
-        ):
+        for suffix in ("cbor-conformance", "cbor-dijkstra-conformance"):
             report = self.read_report(suffix)
-            self.assertEqual(report["scenario"], scenario)
+            self.assertEqual(report["version"], "2")
             self.assertNotIn("error", report)
+        report = self.read_report("ledger-rules")
+        self.assertEqual(report["scenario"], "ledger-rules")
+        self.assertNotIn("error", report)
 
         self.assertNotIn("go run", self.log.read_text())
+
+    def test_cbor_reports_name_the_era_and_both_commits(self):
+        self.run_script()
+
+        for suffix, protocol in (
+            ("cbor-conformance", "11.0"),
+            ("cbor-dijkstra-conformance", "12.0"),
+        ):
+            report = self.read_report(suffix)
+            self.assertEqual(report["protocol_version"], protocol)
+            self.assertEqual(report["dataset_commit"], self.env["CBOR_DATASET_REVISION"])
+            self.assertEqual(report["implementation_commit"], self.dingo_revision)
+
+    def test_cbor_error_reports_when_the_dataset_is_not_the_pinned_revision(self):
+        self.env["CBOR_DATASET_REVISION"] = "0" * 40
+        self.run_script()
+
+        for suffix in ("cbor-conformance", "cbor-dijkstra-conformance"):
+            self.assertIn(
+                "does not match the pinned revision", self.read_report(suffix)["error"]
+            )
+
+    def test_cbor_error_report_for_a_missing_corpus_leaves_the_other_era(self):
+        shutil.rmtree(
+            self.work / ".conformance" / "cardano-cbor-dataset" / "dataset" / "dijkstra"
+        )
+        self.run_script()
+
+        self.assertIn("no dijkstra corpus", self.read_report("cbor-dijkstra-conformance")["error"])
+        self.assertNotIn("error", self.read_report("cbor-conformance"))
+
+    def test_cbor_report_without_the_implementation_commit_is_an_error(self):
+        self.env["STUB_CBOR_BROKEN"] = "1"
+        self.run_script()
+
+        for suffix in ("cbor-conformance", "cbor-dijkstra-conformance"):
+            self.assertIn("invalid report", self.read_report(suffix)["error"])
 
     def test_ledger_report_names_the_amaru_commit_it_ran_against(self):
         self.run_script()

@@ -8,10 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"unicode/utf8"
 )
 
-const maxCBORDepth = 1024
+const (
+	maxCBORDepth = 1024
+	rationalTag  = 30
+)
 
 type cborHead struct {
 	major      byte
@@ -106,6 +110,9 @@ func (n *cborNormalizer) item(depth int) ([]byte, error) {
 			encoded := encodeHead(6, head.argument)
 			encoded = append(encoded, encodeHead(2, uint64(len(magnitude)))...)
 			return append(encoded, magnitude...), nil
+		}
+		if head.argument == rationalTag {
+			content = reduceRational(content)
 		}
 		encoded := encodeHead(6, head.argument)
 		return append(encoded, content...), nil
@@ -332,4 +339,90 @@ func encodeHead(major byte, argument uint64) []byte {
 			byte(argument & 0xff),
 		}
 	}
+}
+
+// reduceRational returns a normalized [numerator, denominator] pair in lowest
+// terms. The ledger decodes a rational into a reduced value, so the reference
+// encodings carry the reduced form. Anything else, a zero or negative
+// denominator included, is returned untouched.
+func reduceRational(pair []byte) []byte {
+	if len(pair) == 0 || pair[0] != 0x82 {
+		return pair
+	}
+	numerator, rest, ok := readNormalizedInteger(pair[1:])
+	if !ok {
+		return pair
+	}
+	denominator, rest, ok := readNormalizedInteger(rest)
+	if !ok || len(rest) != 0 || denominator.Sign() <= 0 {
+		return pair
+	}
+	divisor := new(
+		big.Int,
+	).GCD(nil, nil, new(big.Int).Abs(numerator), denominator)
+	numerator.Quo(numerator, divisor)
+	denominator.Quo(denominator, divisor)
+	reduced := []byte{0x82}
+	reduced = appendInteger(reduced, numerator)
+	return appendInteger(reduced, denominator)
+}
+
+// readNormalizedInteger reads one integer item in the normal form item
+// produces: a native head, or a bignum of more than eight bytes.
+func readNormalizedInteger(data []byte) (*big.Int, []byte, bool) {
+	if len(data) == 0 {
+		return nil, nil, false
+	}
+	reader := cborNormalizer{data: data}
+	head, err := reader.readHead()
+	if err != nil || head.indefinite {
+		return nil, nil, false
+	}
+	switch head.major {
+	case 0:
+		return new(big.Int).SetUint64(head.argument), data[reader.off:], true
+	case 1:
+		value := new(big.Int).SetUint64(head.argument)
+		return value.Neg(
+			value.Add(value, big.NewInt(1)),
+		), data[reader.off:], true
+	case 6:
+		if head.argument != 2 && head.argument != 3 {
+			return nil, nil, false
+		}
+		length, err := reader.readHead()
+		if err != nil || length.major != 2 || length.indefinite {
+			return nil, nil, false
+		}
+		magnitude, err := reader.readBytes(length.argument)
+		if err != nil {
+			return nil, nil, false
+		}
+		value := new(big.Int).SetBytes(magnitude)
+		if head.argument == 3 {
+			value.Neg(value.Add(value, big.NewInt(1)))
+		}
+		return value, data[reader.off:], true
+	default:
+		return nil, nil, false
+	}
+}
+
+// appendInteger appends value in the normal form: a native head when its
+// magnitude fits one, otherwise a bignum without leading zero bytes.
+func appendInteger(dst []byte, value *big.Int) []byte {
+	major, tag := byte(0), uint64(2)
+	magnitude := value
+	if value.Sign() < 0 {
+		major, tag = 1, 3
+		magnitude = new(big.Int).Neg(value)
+		magnitude.Sub(magnitude, big.NewInt(1))
+	}
+	if magnitude.IsUint64() {
+		return append(dst, encodeHead(major, magnitude.Uint64())...)
+	}
+	bytesValue := magnitude.Bytes()
+	dst = append(dst, encodeHead(6, tag)...)
+	dst = append(dst, encodeHead(2, uint64(len(bytesValue)))...)
+	return append(dst, bytesValue...)
 }

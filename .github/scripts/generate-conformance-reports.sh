@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Generate the CBOR, ledger-rules, UPLC conformance and UPLC turbo reports for
-# a release tag.
+# Generate the CBOR (Conway and Dijkstra), ledger-rules, UPLC conformance and
+# UPLC turbo reports for a release tag.
 #
 # Each report is written by a go test in the package that builds it, selected
 # with -run and configured through DINGO_CONFORMANCE_* variables.
@@ -24,7 +24,8 @@
 #   AMARU_LEDGER_REVISION required, the pinned Amaru commit that last changed
 #                         the ledger-rules scenario corpus; the report names it
 #                         as its dataset_commit
-#   CBOR_DATASET_DIR      required, the checked out cardano-cbor-dataset
+#   CBOR_DATASET_DIR      required, the checked out cardano-cbor-dataset; its
+#                         dataset/conway and dataset/dijkstra corpora are run
 #   CBOR_DATASET_REVISION required, the pinned dataset commit
 #   UPLC_CORPUS_SHA256     required, digest of the NDC UPLC corpus archive
 #   TURBO_CORPUS_SHA256    required, digest of the NDC Turbo corpus archive
@@ -59,8 +60,8 @@ CONFORMANCE_DIR="$(absolute_path "$CONFORMANCE_DIR")"
 CBOR_DATASET_DIR="$(absolute_path "$CBOR_DATASET_DIR")"
 AMARU_LEDGER_DIR="$(absolute_path "$AMARU_LEDGER_DIR")"
 
-# The report step has a 60-minute limit. Generator budgets total 43 minutes;
-# corpus preparation is capped at six minutes, leaving 11 minutes for gzip.
+# The report step has a 60-minute limit. Generator budgets total 45 minutes;
+# corpus preparation is capped at six minutes, leaving nine minutes for gzip.
 CBOR_GENERATOR_TIMEOUT_SECONDS=120
 LEDGER_GENERATOR_TIMEOUT_SECONDS=120
 UPLC_GENERATOR_TIMEOUT_SECONDS=240
@@ -105,6 +106,9 @@ log_excerpt() {
 
 # valid_report REPORT SCENARIO
 # Rejects incomplete generator output before it can replace a report error.
+# A cbor-decoding report follows version 2 of the node diversity conformance
+# format; an error report of any scenario is the version 1 object that
+# write_error_report writes.
 valid_report() {
   local report="$1" scenario="$2"
   jq -e -s --arg scenario "$scenario" '
@@ -112,25 +116,30 @@ valid_report() {
       .version == "1" and
       .scenario == $scenario and
       (.generated_at | type == "string" and length > 0);
+    def commit: type == "string" and test("^[0-9a-f]{40}$");
+    def sample_result: . == true or (type == "string" and test("^(decode|encode): "));
     def nullable_number: type == "number" or . == null;
     length == 1 and
     (.[0] as $report |
-      ($report | common) and
       if ($report.error | type) == "string" then
+        ($report | common) and
         ($report.error | length > 0) and
         ($report.implementation.name | type == "string" and length > 0) and
         (["benchmarks", "scenarios", "failures", "totals"] |
           all(. as $key | $report | has($key) | not))
+      elif $scenario == "cbor-decoding" then
+        ($report | keys) == ["dataset_commit", "generated_at", "implementation_commit",
+          "protocol_version", "results", "version"] and
+        $report.version == "2" and
+        ($report.generated_at | type == "number") and
+        ($report.protocol_version | type == "string" and test("^[0-9]+\\.[0-9]+$")) and
+        ($report.dataset_commit | commit) and
+        ($report.implementation_commit | commit) and
+        ($report.results | type == "object" and length > 0) and
+        all($report.results[]; sample_result)
       else
-        ($report | if $scenario == "cbor-decoding" then
-          (.corpus | type == "string" and length > 0) and
-          (.dataset_commit | type == "string" and length > 0) and
-          (.protocol_version | type == "string" and length > 0) and
-          (.successful | type == "boolean") and
-          (.totals | type == "object") and
-          (.rules | type == "object") and
-          (.failures | type == "array")
-        elif $scenario == "ledger-rules" then
+        ($report | common) and
+        ($report | if $scenario == "ledger-rules" then
           (.implementation.name | type == "string" and length > 0) and
           (.dataset_commit | type == "string" and length > 0) and
           (.scenarios | type == "array") and
@@ -225,19 +234,44 @@ PREPARE_NDC_CORPUS
 
 mkdir -p "$DIST_DIR"
 
+# generate_cbor_report ERA REPORT TEST
+# Runs the test that reports one era of the CBOR dataset against its corpus.
+generate_cbor_report() {
+  local era="$1" report="$2" test_name="$3"
+  if [ ! -d "${CBOR_DATASET_DIR}/dataset/${era}" ]; then
+    write_error_report "$report" cbor-decoding \
+      "the CBOR dataset has no ${era} corpus"
+    return
+  fi
+  run_generator "$report" cbor-decoding "$CBOR_GENERATOR_TIMEOUT_SECONDS" \
+    env DINGO_CONFORMANCE_INPUT="${CBOR_DATASET_DIR}/dataset/${era}" \
+    DINGO_CONFORMANCE_REVISION="$dataset_revision" \
+    DINGO_CONFORMANCE_IMPLEMENTATION_COMMIT="$implementation_revision" \
+    DINGO_CONFORMANCE_OUTPUT="$report" \
+    go test -count=1 -run "^${test_name}\$" ./internal/cborconformance
+}
+
+cbor_conway_report="${prefix}-cbor-conformance.json"
+cbor_dijkstra_report="${prefix}-cbor-dijkstra-conformance.json"
 dataset_log="$(mktemp)"
 if ! dataset_revision="$(git -C "$CBOR_DATASET_DIR" rev-parse HEAD 2>"$dataset_log")"; then
-  write_error_report "${prefix}-cbor-conformance.json" cbor-decoding \
-    "cannot read the CBOR dataset revision: $(log_excerpt "$dataset_log")"
+  for report in "$cbor_conway_report" "$cbor_dijkstra_report"; do
+    write_error_report "$report" cbor-decoding \
+      "cannot read the CBOR dataset revision: $(log_excerpt "$dataset_log")"
+  done
+elif ! implementation_revision="$(git rev-parse HEAD 2>"$dataset_log")"; then
+  for report in "$cbor_conway_report" "$cbor_dijkstra_report"; do
+    write_error_report "$report" cbor-decoding \
+      "cannot read the Dingo revision: $(log_excerpt "$dataset_log")"
+  done
 elif [ "$dataset_revision" = "$CBOR_DATASET_REVISION" ]; then
-  run_generator "${prefix}-cbor-conformance.json" cbor-decoding "$CBOR_GENERATOR_TIMEOUT_SECONDS" \
-    env DINGO_CONFORMANCE_INPUT="${CBOR_DATASET_DIR}/dataset/conway" \
-    DINGO_CONFORMANCE_REVISION="$dataset_revision" \
-    DINGO_CONFORMANCE_OUTPUT="${prefix}-cbor-conformance.json" \
-    go test -count=1 -run '^TestWriteConformanceReport$' ./internal/cborconformance
+  generate_cbor_report conway "$cbor_conway_report" TestWriteConformanceReport
+  generate_cbor_report dijkstra "$cbor_dijkstra_report" TestWriteDijkstraConformanceReport
 else
-  write_error_report "${prefix}-cbor-conformance.json" cbor-decoding \
-    "CBOR dataset checkout does not match the pinned revision ${CBOR_DATASET_REVISION}"
+  for report in "$cbor_conway_report" "$cbor_dijkstra_report"; do
+    write_error_report "$report" cbor-decoding \
+      "CBOR dataset checkout does not match the pinned revision ${CBOR_DATASET_REVISION}"
+  done
 fi
 rm -f "$dataset_log"
 

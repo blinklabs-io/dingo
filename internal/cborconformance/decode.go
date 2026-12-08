@@ -19,119 +19,215 @@ import (
 )
 
 var conwayRules = []string{
-	"%constr<plutus_data>",
-	"%multiasset<positive_coin>",
-	"addr_keyhash",
 	"address",
-	"alonzo_transaction_output",
+	"addr-keyhash",
+	"alonzo-transaction-output",
 	"anchor",
-	"asset_name",
-	"auxiliary_data",
-	"auxiliary_data_array",
-	"auxiliary_data_hash",
-	"auxiliary_data_map",
-	"auxiliary_scripts",
-	"babbage_transaction_output",
-	"big_int",
+	"asset-name",
+	"auxiliary-data",
+	"auxiliary-data-array",
+	"auxiliary-data-hash",
+	"auxiliary-data-map",
+	"auxiliary-scripts",
+	"babbage-transaction-output",
+	"big-int",
 	"block",
-	"block_number",
-	"bootstrap_witness",
-	"bounded_bytes",
+	"block-number",
+	"bootstrap-witness",
+	"bounded-bytes",
 	"certificate",
 	"certificates",
 	"coin",
-	"committee_cold_credential",
-	"committee_hot_credential",
+	"committee-cold-credential",
+	"committee-hot-credential",
 	"constitution",
-	"cost_models",
+	"constr-plutus-data",
+	"cost-models",
 	"credential",
 	"data",
-	"datum_option",
-	"dns_name",
+	"datum-option",
+	"dns-name",
 	"drep",
-	"drep_credential",
-	"drep_voting_thresholds",
+	"drep-credential",
+	"drep-voting-thresholds",
 	"epoch",
-	"ex_unit_prices",
-	"ex_units",
-	"gov_action",
-	"gov_action_id",
-	"guardrails_script_hash",
+	"ex-unit-prices",
+	"ex-units",
+	"gov-action",
+	"gov-action-id",
+	"guardrails-script-hash",
 	"hash28",
 	"hash32",
 	"header",
-	"header_body",
+	"header-body",
 	"ipv4",
 	"ipv6",
-	"kes_period",
-	"kes_vkey",
+	"kes-period",
+	"kes-vkey",
 	"language",
-	"major_protocol_version",
+	"major-protocol-version",
 	"metadata",
 	"metadatum",
 	"mint",
-	"native_script",
-	"network_id",
-	"nonnegative_interval",
-	"nonzero_int64",
-	"operational_cert",
-	"plutus_data",
-	"plutus_v1_script",
-	"plutus_v2_script",
-	"plutus_v3_script",
-	"policy_id",
-	"pool_keyhash",
-	"pool_metadata",
-	"pool_voting_thresholds",
-	"positive_coin",
-	"proposal_procedure",
-	"proposal_procedures",
-	"protocol_param_update",
-	"protocol_version",
+	"multiasset-positive-coin",
+	"native-script",
+	"network-id",
+	"nonnegative-interval",
+	"nonzero-int64",
+	"operational-cert",
+	"plutus-data",
+	"plutus-v1-script",
+	"plutus-v2-script",
+	"plutus-v3-script",
+	"policy-id",
+	"pool-keyhash",
+	"pool-metadata",
+	"pool-voting-thresholds",
+	"positive-coin",
+	"proposal-procedure",
+	"proposal-procedures",
+	"protocol-param-update",
+	"protocol-version",
 	"redeemer",
 	"redeemers",
 	"relay",
-	"reward_account",
+	"reward-account",
 	"script",
-	"script_data_hash",
-	"script_hash",
+	"script-data-hash",
+	"script-hash",
 	"signature",
-	"signkey_kes",
 	"slot",
-	"stake_credential",
+	"stake-credential",
 	"transaction",
-	"transaction_body",
-	"transaction_id",
-	"transaction_index",
-	"transaction_input",
-	"transaction_output",
-	"transaction_witness_set",
-	"unit_interval",
+	"transaction-body",
+	"transaction-id",
+	"transaction-input",
+	"transaction-output",
+	"transaction-witness-set",
+	"unit-interval",
 	"url",
 	"value",
 	"vkey",
 	"vkeywitness",
 	"vote",
 	"voter",
-	"voting_procedure",
-	"voting_procedures",
-	"vrf_keyhash",
-	"vrf_vkey",
+	"voting-procedure",
+	"voting-procedures",
+	"vrf-keyhash",
+	"vrf-vkey",
+	"withdrawals",
+}
+
+var dijkstraRules = []string{
+	"account-balance-interval",
+	"account-balance-intervals",
+	"address",
+	"addr-keyhash",
+	"alonzo-transaction-output",
+	"anchor",
+	"asset-name",
+	"auxiliary-data",
+	"auxiliary-data-array",
+	"auxiliary-data-hash",
+	"auxiliary-data-map",
+	"auxiliary-scripts",
+	"babbage-transaction-output",
+	"big-int",
+	"block",
+	"block-body",
+	"block-number",
+	"bootstrap-witness",
+	"bounded-bytes",
+	"certificate",
+	"coin",
+	"committee-cold-credential",
+	"committee-hot-credential",
+	"constitution",
+	"constr-plutus-data",
+	"cost-models",
+	"credential",
+	"data",
+	"datum-option",
+	"dns-name",
+	"drep",
+	"drep-credential",
+	"drep-voting-thresholds",
+	"eb-announcement",
+	"epoch",
+	"ex-unit-prices",
+	"ex-units",
+	"gov-action",
+	"gov-action-id",
+	"guardrails-script-hash",
+	"hash28",
+	"hash32",
+	"header",
+	"header-body",
+	"ipv4",
+	"ipv6",
+	"kes-period",
+	"kes-vkey",
+	"language",
+	"major-protocol-version",
+	"metadata",
+	"metadatum",
+	"mint",
+	"multiasset-positive-coin",
+	"native-script",
+	"network-id",
+	"nonnegative-interval",
+	"nonzero-int64",
+	"operational-cert",
+	"plutus-data",
+	"plutus-v1-script",
+	"plutus-v2-script",
+	"plutus-v3-script",
+	"policy-id",
+	"pool-keyhash",
+	"pool-metadata",
+	"pool-voting-thresholds",
+	"positive-coin",
+	"proposal-procedure",
+	"protocol-param-update",
+	"protocol-version",
+	"redeemers",
+	"relay",
+	"reward-account",
+	"script",
+	"script-data-hash",
+	"script-hash",
+	"signature",
+	"slot",
+	"stake-credential",
+	"sub-transaction-body",
+	"transaction",
+	"transaction-body",
+	"transaction-id",
+	"transaction-input",
+	"transaction-output",
+	"transaction-witness-set",
+	"unit-interval",
+	"url",
+	"value",
+	"vkey",
+	"vkeywitness",
+	"vote",
+	"voter",
+	"voting-procedure",
+	"voting-procedures",
+	"vrf-keyhash",
+	"vrf-vkey",
 	"withdrawals",
 }
 
 var byteExactRules = map[string]struct{}{
-	"auxiliary_data":          {},
+	"auxiliary-data":          {},
 	"header":                  {},
-	"native_script":           {},
-	"plutus_data":             {},
+	"native-script":           {},
+	"plutus-data":             {},
 	"redeemers":               {},
-	"transaction_body":        {},
-	"transaction_witness_set": {},
-}
-
-func ruleNames() []string {
-	return append([]string(nil), conwayRules...)
+	"transaction-body":        {},
+	"transaction-witness-set": {},
 }
 
 func isByteExactRule(rule string) bool {
@@ -209,15 +305,23 @@ func (s *cborValue) MarshalCBOR() ([]byte, error) {
 	return cbor.Encode([]any{s.Type, payload})
 }
 
-func reencode(rule string, raw []byte) ([]byte, error) {
+func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	if _, err := cbor.DecodeExact(raw, new(cbor.RawMessage)); err != nil {
 		return nil, err
 	}
 	if len(raw) == 0 || raw[0] == 0xf6 || raw[0] == 0xf7 {
 		return nil, errors.New("CBOR null and undefined are not valid Conway rule values")
 	}
+	if err := requireNoUndefined(raw); err != nil {
+		return nil, err
+	}
+	if era == EraDijkstra {
+		if encoded, handled, err := reencodeDijkstra(rule, raw); handled {
+			return encoded, err
+		}
+	}
 	switch rule {
-	case "auxiliary_data":
+	case "auxiliary-data":
 		decoded, err := common.DecodeAuxiliaryDataForEra(
 			raw,
 			common.AuxiliaryDataEraConway,
@@ -233,13 +337,13 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			return nil, fmt.Errorf("validate Conway auxiliary-data metadata: %w", err)
 		}
 		return storedEncoding(decoded)
-	case "auxiliary_data_array":
+	case "auxiliary-data-array":
 		return reencodeConwayAuxiliaryData(raw, "array")
-	case "auxiliary_data_hash", "hash32", "script_data_hash", "transaction_id":
+	case "auxiliary-data-hash", "hash32", "script-data-hash", "transaction-id":
 		return reencodeBytes(raw, 32, 32)
-	case "auxiliary_data_map":
+	case "auxiliary-data-map":
 		return reencodeConwayAuxiliaryData(raw, "map")
-	case "auxiliary_scripts":
+	case "auxiliary-scripts":
 		var rawScripts []cbor.RawMessage
 		if _, err := cbor.DecodeExact(raw, &rawScripts); err != nil {
 			return nil, err
@@ -249,25 +353,36 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 				return nil, fmt.Errorf("auxiliary native script %d: %w", index, err)
 			}
 		}
-		return reencodeChecked[[]common.NativeScript](raw, func(scripts []common.NativeScript) error {
-			return common.ValidateNativeScriptConstructors(scripts, 5)
-		})
-	case "addr_keyhash", "guardrails_script_hash", "hash28", "policy_id", "pool_keyhash", "script_hash":
+		return reencodeChecked[[]common.NativeScript](
+			raw,
+			func(scripts []common.NativeScript) error {
+				return common.ValidateNativeScriptConstructors(scripts, 5)
+			},
+		)
+	case "addr-keyhash",
+		"guardrails-script-hash",
+		"hash28",
+		"policy-id",
+		"pool-keyhash",
+		"script-hash":
 		return reencodeBytes(raw, 28, 28)
 	case "address":
 		if err := requireCBORDefiniteMajorType(raw, 2); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[common.Address](raw, func(decoded common.Address) error {
-			return common.CheckAddressPointerInRange(decoded)
-		})
-	case "alonzo_transaction_output":
+		return reencodeChecked[common.Address](
+			raw,
+			func(decoded common.Address) error {
+				return common.CheckAddressPointerInRange(decoded)
+			},
+		)
+	case "alonzo-transaction-output":
 		return reencodeTyped[alonzo.AlonzoTransactionOutput](raw)
 	case "anchor":
 		return reencodeTyped[common.GovAnchor](raw)
-	case "asset_name":
+	case "asset-name":
 		return reencodeBytes(raw, 0, 32)
-	case "big_int":
+	case "big-int":
 		return reencodeTyped[plutusdata.Integer](raw)
 	case "block":
 		if err := validateConwayBlockCBOR(raw); err != nil {
@@ -282,14 +397,14 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return cbor.Encode(block)
-	case "block_number", "coin", "epoch", "kes_period", "slot":
+	case "block-number", "coin", "epoch", "kes-period", "slot":
 		if err := requireCBORMajorType(raw, 0); err != nil {
 			return nil, err
 		}
 		return reencodeTyped[uint64](raw)
-	case "bootstrap_witness":
+	case "bootstrap-witness":
 		return reencodeTyped[common.BootstrapWitness](raw)
-	case "bounded_bytes":
+	case "bounded-bytes":
 		return reencodeTyped[plutusdata.ByteString](raw)
 	case "certificate":
 		if err := requireCBORMajorType(raw, 4); err != nil {
@@ -297,6 +412,9 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		}
 		var decoded common.CertificateWrapper
 		if _, err := cbor.DecodeExact(raw, &decoded); err != nil {
+			return nil, err
+		}
+		if err := validateCertificateNulls(raw); err != nil {
 			return nil, err
 		}
 		if err := common.ValidatePoolRegistrationOwners(
@@ -323,19 +441,28 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		}
 		canonical := cbor.NewSetType(certificates, true)
 		return cbor.Encode(&canonical)
-	case "committee_cold_credential", "committee_hot_credential", "drep_credential", "stake_credential":
+	case "committee-cold-credential",
+		"committee-hot-credential",
+		"drep-credential",
+		"stake-credential":
 		return reencodeTyped[common.Credential](raw)
 	case "constitution":
 		if err := validateConwayConstitutionCBOR(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[conwayConstitution](raw, func(decoded conwayConstitution) error {
-			if decoded.ScriptHash != nil && len(decoded.ScriptHash) != 28 {
-				return fmt.Errorf("constitution script hash must be 28 bytes, got %d", len(decoded.ScriptHash))
-			}
-			return nil
-		})
-	case "cost_models":
+		return reencodeChecked[conwayConstitution](
+			raw,
+			func(decoded conwayConstitution) error {
+				if decoded.ScriptHash != nil && len(decoded.ScriptHash) != 28 {
+					return fmt.Errorf(
+						"constitution script hash must be 28 bytes, got %d",
+						len(decoded.ScriptHash),
+					)
+				}
+				return nil
+			},
+		)
+	case "cost-models":
 		if err := requireCBORMajorType(raw, 5); err != nil {
 			return nil, err
 		}
@@ -347,64 +474,76 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		return reencodeTyped[common.Credential](raw)
 	case "data":
 		return reencodeWrappedPlutusData(raw)
-	case "%constr<plutus_data>":
+	case "constr-plutus-data":
 		return reencodeStored[common.Datum](raw)
-	case "datum_option":
+	case "datum-option":
 		return reencodeTyped[babbage.BabbageTransactionOutputDatumOption](raw)
-	case "dns_name":
+	case "dns-name":
 		return reencodeText(raw, 0, 128)
 	case "drep":
 		return reencodeTyped[common.Drep](raw)
-	case "drep_voting_thresholds":
+	case "drep-voting-thresholds":
 		if err := common.ValidateNonNegativeBoundedRatArrayCBOR(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[conway.DRepVotingThresholds](raw, func(value conway.DRepVotingThresholds) error {
-			return validateUnitIntervals(
-				value.MotionNoConfidence,
-				value.CommitteeNormal,
-				value.CommitteeNoConfidence,
-				value.UpdateToConstitution,
-				value.HardForkInitiation,
-				value.PpNetworkGroup,
-				value.PpEconomicGroup,
-				value.PpTechnicalGroup,
-				value.PpGovGroup,
-				value.TreasuryWithdrawal,
-			)
-		})
-	case "ex_unit_prices":
+		return reencodeChecked[conway.DRepVotingThresholds](
+			raw,
+			func(value conway.DRepVotingThresholds) error {
+				return validateUnitIntervals(
+					value.MotionNoConfidence,
+					value.CommitteeNormal,
+					value.CommitteeNoConfidence,
+					value.UpdateToConstitution,
+					value.HardForkInitiation,
+					value.PpNetworkGroup,
+					value.PpEconomicGroup,
+					value.PpTechnicalGroup,
+					value.PpGovGroup,
+					value.TreasuryWithdrawal,
+				)
+			},
+		)
+	case "ex-unit-prices":
 		if err := common.ValidateNonNegativeBoundedRatArrayCBOR(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[common.ExUnitPrice](raw, func(value common.ExUnitPrice) error {
-			if err := common.ValidateNonNegativeInterval(value.MemPrice, false); err != nil {
-				return fmt.Errorf("memory price: %w", err)
-			}
-			if err := common.ValidateNonNegativeInterval(value.StepPrice, false); err != nil {
-				return fmt.Errorf("step price: %w", err)
-			}
-			return nil
-		})
-	case "ex_units":
+		return reencodeChecked[common.ExUnitPrice](
+			raw,
+			func(value common.ExUnitPrice) error {
+				if err := common.ValidateNonNegativeInterval(value.MemPrice, false); err != nil {
+					return fmt.Errorf("memory price: %w", err)
+				}
+				if err := common.ValidateNonNegativeInterval(value.StepPrice, false); err != nil {
+					return fmt.Errorf("step price: %w", err)
+				}
+				return nil
+			},
+		)
+	case "ex-units":
 		if err := validateUnsignedArrayFields(raw, "execution units", 2); err != nil {
 			return nil, err
 		}
 		return reencodeTyped[common.ExUnits](raw)
-	case "gov_action":
+	case "gov-action":
 		if err := validateConwayHardForkVersion(raw); err != nil {
 			return nil, err
 		}
 		return reencodeTyped[conway.ConwayGovAction](raw)
-	case "gov_action_id":
+	case "gov-action-id":
 		return reencodeTyped[common.GovActionId](raw)
 	case "header":
-		header, err := ledger.NewBlockHeaderFromCbor(ledger.BlockTypeConway, raw)
+		if err := validateConwayHeaderCBOR(raw); err != nil {
+			return nil, err
+		}
+		header, err := ledger.NewBlockHeaderFromCbor(
+			ledger.BlockTypeConway,
+			raw,
+		)
 		if err != nil {
 			return nil, err
 		}
 		return storedEncoding(header)
-	case "header_body":
+	case "header-body":
 		if err := validateConwayHeaderBodyCBOR(raw); err != nil {
 			return nil, err
 		}
@@ -413,7 +552,7 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		return reencodeBytes(raw, 4, 4)
 	case "ipv6":
 		return reencodeBytes(raw, 16, 16)
-	case "kes_vkey", "vrf_vkey", "vkey":
+	case "kes-vkey", "vrf-vkey", "vkey":
 		return reencodeBytes(raw, 32, 32)
 	case "language":
 		if err := requireCBORMajorType(raw, 0); err != nil {
@@ -425,7 +564,7 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			}
 			return nil
 		})
-	case "major_protocol_version":
+	case "major-protocol-version":
 		if err := requireCBORMajorType(raw, 0); err != nil {
 			return nil, err
 		}
@@ -480,9 +619,9 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 				return decoded.ValidateMintQuantities()
 			},
 		)
-	case "native_script":
+	case "native-script":
 		return reencodeConwayNativeScript(raw)
-	case "network_id":
+	case "network-id":
 		if err := requireCBORMajorType(raw, 0); err != nil {
 			return nil, err
 		}
@@ -492,37 +631,46 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			}
 			return nil
 		})
-	case "nonnegative_interval":
+	case "nonnegative-interval":
 		return reencodeInterval(raw, false)
-	case "nonzero_int64":
+	case "nonzero-int64":
 		return reencodeChecked[int64](raw, func(value int64) error {
 			if value == 0 {
 				return errors.New("integer must be nonzero")
 			}
 			return nil
 		})
-	case "operational_cert":
+	case "operational-cert":
 		if err := validateOperationalCertCBOR(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[babbage.BabbageOpCert](raw, func(value babbage.BabbageOpCert) error {
-			if len(value.HotVkey) != 32 {
-				return fmt.Errorf("operational certificate hot key must be 32 bytes, got %d", len(value.HotVkey))
-			}
-			if len(value.Signature) != 64 {
-				return fmt.Errorf("operational certificate signature must be 64 bytes, got %d", len(value.Signature))
-			}
-			return nil
-		})
-	case "plutus_data":
+		return reencodeChecked[babbage.BabbageOpCert](
+			raw,
+			func(value babbage.BabbageOpCert) error {
+				if len(value.HotVkey) != 32 {
+					return fmt.Errorf(
+						"operational certificate hot key must be 32 bytes, got %d",
+						len(value.HotVkey),
+					)
+				}
+				if len(value.Signature) != 64 {
+					return fmt.Errorf(
+						"operational certificate signature must be 64 bytes, got %d",
+						len(value.Signature),
+					)
+				}
+				return nil
+			},
+		)
+	case "plutus-data":
 		return reencodeStored[common.Datum](raw)
-	case "plutus_v1_script":
+	case "plutus-v1-script":
 		return reencodeTyped[common.PlutusV1Script](raw)
-	case "plutus_v2_script":
+	case "plutus-v2-script":
 		return reencodeTyped[common.PlutusV2Script](raw)
-	case "plutus_v3_script":
+	case "plutus-v3-script":
 		return reencodeTyped[common.PlutusV3Script](raw)
-	case "positive_coin":
+	case "positive-coin":
 		if err := requireCBORMajorType(raw, 0); err != nil {
 			return nil, err
 		}
@@ -532,32 +680,38 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			}
 			return nil
 		})
-	case "pool_metadata":
+	case "pool-metadata":
 		if err := requireCBORMajorType(raw, 4); err != nil {
 			return nil, err
 		}
 		if err := validatePoolMetadataCBOR(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[common.PoolMetadata](raw, func(value common.PoolMetadata) error {
-			return common.ValidatePoolMetadata(&value)
-		})
-	case "pool_voting_thresholds":
+		return reencodeChecked[common.PoolMetadata](
+			raw,
+			func(value common.PoolMetadata) error {
+				return common.ValidatePoolMetadata(&value)
+			},
+		)
+	case "pool-voting-thresholds":
 		if err := common.ValidateNonNegativeBoundedRatArrayCBOR(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[conway.PoolVotingThresholds](raw, func(value conway.PoolVotingThresholds) error {
-			return validateUnitIntervals(
-				value.MotionNoConfidence,
-				value.CommitteeNormal,
-				value.CommitteeNoConfidence,
-				value.HardForkInitiation,
-				value.PpSecurityGroup,
-			)
-		})
-	case "proposal_procedure":
+		return reencodeChecked[conway.PoolVotingThresholds](
+			raw,
+			func(value conway.PoolVotingThresholds) error {
+				return validateUnitIntervals(
+					value.MotionNoConfidence,
+					value.CommitteeNormal,
+					value.CommitteeNoConfidence,
+					value.HardForkInitiation,
+					value.PpSecurityGroup,
+				)
+			},
+		)
+	case "proposal-procedure":
 		return reencodeTyped[conway.ConwayProposalProcedure](raw)
-	case "proposal_procedures":
+	case "proposal-procedures":
 		var decoded cbor.SetType[conway.ConwayProposalProcedure]
 		if _, err := cbor.DecodeExact(raw, &decoded); err != nil {
 			return nil, err
@@ -570,9 +724,9 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		}
 		canonical := cbor.NewSetType(decoded.Items(), true)
 		return cbor.Encode(&canonical)
-	case "protocol_param_update":
+	case "protocol-param-update":
 		return reencodeTyped[conway.ConwayProtocolParameterUpdate](raw)
-	case "protocol_version":
+	case "protocol-version":
 		return reencodeProtocolVersion(raw)
 	case "redeemer":
 		return reencodeConwayRedeemer(raw)
@@ -580,11 +734,11 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		return reencodeConwayRedeemers(raw)
 	case "relay":
 		return reencodeTyped[common.PoolRelay](raw)
-	case "reward_account":
+	case "reward-account":
 		return reencodeChecked[common.Address](raw, common.CheckAccountAddress)
 	case "script":
 		return reencodeTyped[cborValue](raw)
-	case "signature", "signkey_kes":
+	case "signature", "signkey-kes":
 		return reencodeBytes(raw, 64, 64)
 	case "transaction":
 		tx, err := ledger.NewTransactionFromCbor(ledger.TxTypeConway, raw)
@@ -592,19 +746,19 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return cbor.Encode(tx)
-	case "transaction_body":
+	case "transaction-body":
 		if err := validateConwayTransactionBodyMap(raw); err != nil {
 			return nil, err
 		}
 		return reencodeStored[conway.ConwayTransactionBody](raw)
-	case "transaction_input":
+	case "transaction-input":
 		return reencodeTyped[shelley.ShelleyTransactionInput](raw)
-	case "transaction_index":
+	case "transaction-index":
 		if err := requireCBORMajorType(raw, 0); err != nil {
 			return nil, err
 		}
 		return reencodeTyped[uint16](raw)
-	case "transaction_output":
+	case "transaction-output":
 		if len(raw) > 0 && raw[0]>>5 == 5 {
 			if err := validateBabbageTransactionOutputMap(raw); err != nil {
 				return nil, err
@@ -624,9 +778,9 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return cbor.Encode(&decoded)
-	case "transaction_witness_set":
+	case "transaction-witness-set":
 		return reencodeStored[conway.ConwayTransactionWitnessSet](raw)
-	case "unit_interval":
+	case "unit-interval":
 		return reencodeInterval(raw, true)
 	case "url":
 		return reencodeText(raw, 0, 128)
@@ -642,7 +796,7 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return cbor.Encode(&decoded)
-	case "voting_procedure":
+	case "voting-procedure":
 		return reencodeTyped[conway.ConwayVotingProcedure](raw)
 	case "vote":
 		if err := requireCBORMajorType(raw, 0); err != nil {
@@ -656,9 +810,9 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 		})
 	case "voter":
 		return reencodeTyped[common.Voter](raw)
-	case "voting_procedures":
+	case "voting-procedures":
 		return reencodeConwayVotingProcedures(raw)
-	case "vrf_keyhash":
+	case "vrf-keyhash":
 		return reencodeBytes(raw, 32, 32)
 	case "withdrawals":
 		if err := requireCBORMajorType(raw, 5); err != nil {
@@ -668,7 +822,7 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return reencodeWithdrawals(raw)
-	case "%multiasset<positive_coin>":
+	case "multiasset-positive-coin":
 		if err := requireCBORMajorType(raw, 5); err != nil {
 			return nil, err
 		}
@@ -687,7 +841,7 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 				return decoded.ValidateOutputQuantities()
 			},
 		)
-	case "babbage_transaction_output":
+	case "babbage-transaction-output":
 		if len(raw) > 0 && raw[0]>>5 == 5 {
 			if err := validateBabbageTransactionOutputMap(raw); err != nil {
 				return nil, err
@@ -701,7 +855,80 @@ func reencode(rule string, raw []byte) ([]byte, error) {
 	}
 }
 
-func clearPoolRegistrationCertificateCBOR(certificate *common.CertificateWrapper) {
+// requireNoUndefined rejects CBOR undefined anywhere in raw. No Cardano type
+// admits it, but the CBOR decoder reads it as null, so a field that accepts
+// null would otherwise accept it too. Item heads follow their parent's head in
+// sequence, so a linear scan visits every item without recursion.
+func requireNoUndefined(raw []byte) error {
+	scanner := cborNormalizer{data: raw}
+	for scanner.off < len(raw) {
+		head, err := scanner.readHead()
+		if err != nil {
+			return err
+		}
+		switch {
+		case head.major == 7 && head.additional == 23:
+			return errors.New("CBOR undefined is not valid here")
+		case (head.major == 2 || head.major == 3) && !head.indefinite:
+			if _, err := scanner.readBytes(head.argument); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// nullableCertificateFields lists, by certificate type, the elements that may
+// be null: the pool metadata of a pool registration and the optional anchor of
+// the DRep and committee certificates.
+var nullableCertificateFields = map[uint64]int{3: 9, 15: 2, 16: 3, 18: 2}
+
+// validateCertificateNulls rejects a null in any element of a certificate that
+// is not optional. The CBOR decoder reads null into a plain integer as zero,
+// so decoding alone does not refuse it.
+func validateCertificateNulls(raw []byte) error {
+	node, err := cbor.ParseDiagnostic(raw)
+	if err != nil {
+		return err
+	}
+	if node.Type != cbor.DiagTypeArray || len(node.Children) == 0 {
+		return errors.New("certificate must be a non-empty array")
+	}
+	certificateType, _ := node.Children[0].Value.(uint64)
+	nullable, hasNullable := nullableCertificateFields[certificateType]
+	for index := 1; index < len(node.Children); index++ {
+		child := node.Children[index]
+		if child.Type != cbor.DiagTypeSimple || len(child.RawBytes) != 1 ||
+			child.RawBytes[0] != 0xf6 {
+			continue
+		}
+		if !hasNullable || index != nullable {
+			return fmt.Errorf("certificate element %d cannot be null", index)
+		}
+	}
+	return nil
+}
+
+// validateConwayHeaderCBOR requires the header and its body to be definite
+// arrays. The operational certificate and protocol version inside the body may
+// still be indefinite, as the ledger accepts them.
+func validateConwayHeaderCBOR(raw []byte) error {
+	if err := requireCBORDefiniteMajorType(raw, 4); err != nil {
+		return err
+	}
+	var fields []cbor.RawMessage
+	if _, err := cbor.DecodeExact(raw, &fields); err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return errors.New("conway header must contain a header body")
+	}
+	return requireCBORDefiniteMajorType(fields[0], 4)
+}
+
+func clearPoolRegistrationCertificateCBOR(
+	certificate *common.CertificateWrapper,
+) {
 	if poolRegistration, ok := certificate.Certificate.(*common.PoolRegistrationCertificate); ok {
 		poolRegistration.SetCbor(nil)
 	}
@@ -826,6 +1053,9 @@ func validateUnsignedArrayFields(raw []byte, name string, count int) error {
 }
 
 func validateConwayHeaderBodyCBOR(raw []byte) error {
+	if err := requireCBORDefiniteMajorType(raw, 4); err != nil {
+		return err
+	}
 	var fields []cbor.RawMessage
 	if _, err := cbor.DecodeExact(raw, &fields); err != nil {
 		return err

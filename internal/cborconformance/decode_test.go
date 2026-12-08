@@ -24,7 +24,7 @@ func TestConwayNativeScriptRejectsDijkstraConstructor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("native_script", raw); err == nil {
+	if _, err := reencode(EraConway, "native-script", raw); err == nil {
 		t.Fatal("accepted a Dijkstra native script constructor in Conway")
 	}
 	script, err := cbor.Encode([]any{
@@ -34,8 +34,10 @@ func TestConwayNativeScriptRejectsDijkstraConstructor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("script", script); err == nil {
-		t.Fatal("accepted a Dijkstra native script constructor in a Conway script")
+	if _, err := reencode(EraConway, "script", script); err == nil {
+		t.Fatal(
+			"accepted a Dijkstra native script constructor in a Conway script",
+		)
 	}
 }
 
@@ -50,7 +52,7 @@ func TestConwayRedeemerRejectsDijkstraTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("redeemer", raw); err == nil {
+	if _, err := reencode(EraConway, "redeemer", raw); err == nil {
 		t.Fatal("accepted a Dijkstra redeemer tag in Conway")
 	}
 }
@@ -62,31 +64,99 @@ func TestConwayCorpusShapeConstraints(t *testing.T) {
 		rule string
 		raw  []byte
 	}{
-		{name: "wide positive bignum tag", rule: "big_int", raw: []byte{0xd8, 2, 0x41, 1}},
-		{name: "wide negative bignum tag", rule: "big_int", raw: []byte{0xd8, 3, 0x41, 0}},
-		{name: "widest positive bignum tag", rule: "big_int", raw: []byte{0xdb, 0, 0, 0, 0, 0, 0, 0, 2, 0x41, 1}},
-		{name: "widest negative bignum tag", rule: "big_int", raw: []byte{0xdb, 0, 0, 0, 0, 0, 0, 0, 3, 0x41, 0}},
+		{
+			name: "wide positive bignum tag",
+			rule: "big-int",
+			raw:  []byte{0xd8, 2, 0x41, 1},
+		},
+		{
+			name: "wide negative bignum tag",
+			rule: "big-int",
+			raw:  []byte{0xd8, 3, 0x41, 0},
+		},
+		{
+			name: "widest positive bignum tag",
+			rule: "big-int",
+			raw:  []byte{0xdb, 0, 0, 0, 0, 0, 0, 0, 2, 0x41, 1},
+		},
+		{
+			name: "widest negative bignum tag",
+			rule: "big-int",
+			raw:  []byte{0xdb, 0, 0, 0, 0, 0, 0, 0, 3, 0x41, 0},
+		},
 		{name: "empty certificates", rule: "certificates", raw: []byte{0x80}},
-		{name: "empty tagged certificates", rule: "certificates", raw: []byte{0xd9, 0x01, 0x02, 0x80}},
-		{name: "empty proposals", rule: "proposal_procedures", raw: []byte{0x80}},
-		{name: "empty tagged proposals", rule: "proposal_procedures", raw: []byte{0xd9, 0x01, 0x02, 0x80}},
+		{
+			name: "empty tagged certificates",
+			rule: "certificates",
+			raw:  []byte{0xd9, 0x01, 0x02, 0x80},
+		},
+		{
+			name: "empty proposals",
+			rule: "proposal-procedures",
+			raw:  []byte{0x80},
+		},
+		{
+			name: "empty tagged proposals",
+			rule: "proposal-procedures",
+			raw:  []byte{0xd9, 0x01, 0x02, 0x80},
+		},
 		{name: "empty mint", rule: "mint", raw: []byte{0xa0}},
-		{name: "empty votes", rule: "voting_procedures", raw: []byte{0xa0}},
+		{name: "empty votes", rule: "voting-procedures", raw: []byte{0xa0}},
 		{name: "empty withdrawals", rule: "withdrawals", raw: []byte{0xa0}},
-		{name: "bignum over 64 bytes", rule: "big_int", raw: append([]byte{0xc2, 0x58, 0x41}, make([]byte, 65)...)},
-		{name: "execution memory not integer", rule: "ex_units", raw: []byte{0x82, 0xf6, 0x00}},
-		{name: "native script threshold not integer", rule: "native_script", raw: []byte{0x83, 0x03, 0xf6, 0x80}},
-		{name: "auxiliary native script threshold not integer", rule: "auxiliary_scripts", raw: []byte{0x81, 0x83, 0x03, 0xf6, 0x80}},
-		{name: "wrapped native script threshold not integer", rule: "script", raw: []byte{0x82, 0x00, 0x83, 0x03, 0xf6, 0x80}},
-		{name: "redeemer tag not integer", rule: "redeemer", raw: []byte{0x84, 0xf6, 0x00, 0x00, 0x82, 0x00, 0x00}},
-		{name: "redeemer execution memory not integer", rule: "redeemer", raw: []byte{0x84, 0x00, 0x00, 0x00, 0x82, 0xf6, 0x00}},
-		{name: "redeemer map key tag not integer", rule: "redeemers", raw: []byte{0xa1, 0x82, 0xf6, 0x00, 0x82, 0x00, 0x82, 0x00, 0x00}},
-		{name: "redeemer array execution memory not integer", rule: "redeemers", raw: []byte{0x81, 0x84, 0x00, 0x00, 0x00, 0x82, 0xf6, 0x00}},
-		{name: "redeemer map execution memory not integer", rule: "redeemers", raw: []byte{0xa1, 0x82, 0x00, 0x00, 0x82, 0x00, 0x82, 0xf6, 0x00}},
+		{
+			name: "bignum over 64 bytes",
+			rule: "big-int",
+			raw:  append([]byte{0xc2, 0x58, 0x41}, make([]byte, 65)...),
+		},
+		{
+			name: "execution memory not integer",
+			rule: "ex-units",
+			raw:  []byte{0x82, 0xf6, 0x00},
+		},
+		{
+			name: "native script threshold not integer",
+			rule: "native-script",
+			raw:  []byte{0x83, 0x03, 0xf6, 0x80},
+		},
+		{
+			name: "auxiliary native script threshold not integer",
+			rule: "auxiliary-scripts",
+			raw:  []byte{0x81, 0x83, 0x03, 0xf6, 0x80},
+		},
+		{
+			name: "wrapped native script threshold not integer",
+			rule: "script",
+			raw:  []byte{0x82, 0x00, 0x83, 0x03, 0xf6, 0x80},
+		},
+		{
+			name: "redeemer tag not integer",
+			rule: "redeemer",
+			raw:  []byte{0x84, 0xf6, 0x00, 0x00, 0x82, 0x00, 0x00},
+		},
+		{
+			name: "redeemer execution memory not integer",
+			rule: "redeemer",
+			raw:  []byte{0x84, 0x00, 0x00, 0x00, 0x82, 0xf6, 0x00},
+		},
+		{
+			name: "redeemer map key tag not integer",
+			rule: "redeemers",
+			raw:  []byte{0xa1, 0x82, 0xf6, 0x00, 0x82, 0x00, 0x82, 0x00, 0x00},
+		},
+		{
+			name: "redeemer array execution memory not integer",
+			rule: "redeemers",
+			raw:  []byte{0x81, 0x84, 0x00, 0x00, 0x00, 0x82, 0xf6, 0x00},
+		},
+		{
+			name: "redeemer map execution memory not integer",
+			rule: "redeemers",
+			raw:  []byte{0xa1, 0x82, 0x00, 0x00, 0x82, 0x00, 0x82, 0xf6, 0x00},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := reencode(test.rule, test.raw); err == nil {
+			if _, err := reencode(EraConway, test.rule, test.raw); err == nil {
 				t.Fatalf("accepted invalid %s CBOR", test.rule)
 			}
 		})
@@ -97,7 +167,7 @@ func TestBoundedBytesLimitAppliesToEachChunk(t *testing.T) {
 	t.Parallel()
 	chunk := append([]byte{0x58, 64}, bytes.Repeat([]byte{7}, 64)...)
 	wire := append(append(append([]byte{0x5f}, chunk...), chunk...), 0xff)
-	encoded, err := reencode("bounded_bytes", wire)
+	encoded, err := reencode(EraConway, "bounded-bytes", wire)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +182,7 @@ func TestBoundedBytesLimitAppliesToEachChunk(t *testing.T) {
 		append([]byte{0x58, 128}, bytes.Repeat([]byte{7}, 128)...),
 		append(append([]byte{0x5f, 0x58, 65}, bytes.Repeat([]byte{7}, 65)...), 0xff),
 	} {
-		if _, err := reencode("bounded_bytes", invalid); err == nil {
+		if _, err := reencode(EraConway, "bounded-bytes", invalid); err == nil {
 			t.Fatal("accepted a byte string chunk longer than 64 bytes")
 		}
 	}
@@ -135,7 +205,7 @@ func TestConwayHeaderBodyRejectsIndefiniteVRFResult(t *testing.T) {
 
 func TestConwayVotingProcedureRejectsIndefiniteArray(t *testing.T) {
 	t.Parallel()
-	if _, err := reencode("voting_procedure", []byte{0x9f, 0x01, 0xf6, 0xff}); err == nil {
+	if _, err := reencode(EraConway, "voting-procedure", []byte{0x9f, 0x01, 0xf6, 0xff}); err == nil {
 		t.Fatal("accepted an indefinite Conway voting procedure")
 	}
 }
@@ -168,7 +238,7 @@ func TestConwayAuxiliaryDataEnforcesMetadataValueLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = reencode("auxiliary_data", raw)
+			_, err = reencode(EraConway, "auxiliary-data", raw)
 			if test.wantFail && err == nil {
 				t.Fatal("accepted metadata value over the 64-byte limit")
 			}
@@ -186,7 +256,7 @@ func TestConwayDataRequiresTag24WrappedPlutusData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := reencode("data", wrapper)
+	got, err := reencode(EraConway, "data", wrapper)
 	if err != nil {
 		t.Fatalf("rejected tag 24 wrapping valid Plutus data: %v", err)
 	}
@@ -202,10 +272,10 @@ func TestConwayDataRequiresTag24WrappedPlutusData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("data", plainBytes); err == nil {
+	if _, err := reencode(EraConway, "data", plainBytes); err == nil {
 		t.Fatal("accepted Plutus data without the required tag 24 wrapper")
 	}
-	if _, err := reencode("data", []byte{0xd8, 0x18, 0x5f, 0x41, 0x80, 0xff}); err == nil {
+	if _, err := reencode(EraConway, "data", []byte{0xd8, 0x18, 0x5f, 0x41, 0x80, 0xff}); err == nil {
 		t.Fatal("accepted an indefinite byte string around tag 24 Plutus data")
 	}
 }
@@ -218,24 +288,24 @@ func TestConwayPoolMetadataRejectsIndefiniteStrings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("pool_metadata", valid); err != nil {
+	if _, err := reencode(EraConway, "pool-metadata", valid); err != nil {
 		t.Fatalf("rejected definite pool metadata: %v", err)
 	}
 
 	indefiniteArray := append([]byte{0x9f}, validFields[0]...)
 	indefiniteArray = append(indefiniteArray, hash...)
 	indefiniteArray = append(indefiniteArray, 0xff)
-	if _, err := reencode("pool_metadata", indefiniteArray); err != nil {
+	if _, err := reencode(EraConway, "pool-metadata", indefiniteArray); err != nil {
 		t.Fatalf("rejected a valid indefinite outer array: %v", err)
 	}
 
 	indefiniteURL := append([]byte{0x82, 0x7f, 0x61, 'a', 0xff}, hash...)
-	if _, err := reencode("pool_metadata", indefiniteURL); err == nil {
+	if _, err := reencode(EraConway, "pool-metadata", indefiniteURL); err == nil {
 		t.Fatal("accepted an indefinite pool metadata URL")
 	}
 	indefiniteHash := append([]byte{0x82, 0x60, 0x5f, 0x58, 0x20}, make([]byte, 32)...)
 	indefiniteHash = append(indefiniteHash, 0xff)
-	if _, err := reencode("pool_metadata", indefiniteHash); err == nil {
+	if _, err := reencode(EraConway, "pool-metadata", indefiniteHash); err == nil {
 		t.Fatal("accepted an indefinite pool metadata hash")
 	}
 }
@@ -248,13 +318,13 @@ func TestConwayMultiAssetRejectsIndefiniteStrings(t *testing.T) {
 	indefinite := append([]byte{0xa1}, policyID...)
 	indefinite = append(indefinite, 0xa1, 0x5f, 0x41, 'a', 0xff, 0x01)
 
-	for _, rule := range []string{"mint", "%multiasset<positive_coin>"} {
+	for _, rule := range []string{"mint", "multiasset-positive-coin"} {
 		t.Run(rule, func(t *testing.T) {
 			t.Parallel()
-			if _, err := reencode(rule, valid); err != nil {
+			if _, err := reencode(EraConway, rule, valid); err != nil {
 				t.Fatalf("rejected definite asset name: %v", err)
 			}
-			if _, err := reencode(rule, indefinite); err == nil {
+			if _, err := reencode(EraConway, rule, indefinite); err == nil {
 				t.Fatal("accepted an indefinite asset-name byte string")
 			}
 		})
@@ -263,14 +333,14 @@ func TestConwayMultiAssetRejectsIndefiniteStrings(t *testing.T) {
 
 func TestConwayMetadataRejectsDuplicateLabels(t *testing.T) {
 	t.Parallel()
-	if _, err := reencode("metadata", []byte{0xa2, 0x01, 0x80, 0x01, 0x80}); err == nil {
+	if _, err := reencode(EraConway, "metadata", []byte{0xa2, 0x01, 0x80, 0x01, 0x80}); err == nil {
 		t.Fatal("accepted duplicate top-level metadata labels")
 	}
 }
 
 func TestConwayTransactionBodyRejectsNullFieldValues(t *testing.T) {
 	t.Parallel()
-	if _, err := reencode("transaction_body", []byte{0xa1, 0x03, 0xf6}); err == nil {
+	if _, err := reencode(EraConway, "transaction-body", []byte{0xa1, 0x03, 0xf6}); err == nil {
 		t.Fatal("accepted a null transaction-body field value")
 	}
 }
@@ -309,7 +379,7 @@ func TestConwayOperationalCertRejectsIndefiniteByteStrings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("operational_cert", valid); err != nil {
+	if _, err := reencode(EraConway, "operational-cert", valid); err != nil {
 		t.Fatalf("rejected definite operational certificate: %v", err)
 	}
 
@@ -317,7 +387,7 @@ func TestConwayOperationalCertRejectsIndefiniteByteStrings(t *testing.T) {
 	indefinite = append(indefinite, 0xff, 0x00, 0x00, 0x5f, 0x58, 0x40)
 	indefinite = append(indefinite, make([]byte, 64)...)
 	indefinite = append(indefinite, 0xff, 0xff)
-	if _, err := reencode("operational_cert", indefinite); err == nil {
+	if _, err := reencode(EraConway, "operational-cert", indefinite); err == nil {
 		t.Fatal("accepted indefinite operational certificate byte strings")
 	}
 }
@@ -353,13 +423,13 @@ func TestConwayConstitutionRejectsIndefiniteOuterArray(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("constitution", valid); err != nil {
+	if _, err := reencode(EraConway, "constitution", valid); err != nil {
 		t.Fatalf("rejected a definite constitution array: %v", err)
 	}
 
 	indefinite := append([]byte{0x9f}, valid[1:]...)
 	indefinite = append(indefinite, 0xff)
-	if _, err := reencode("constitution", indefinite); err == nil {
+	if _, err := reencode(EraConway, "constitution", indefinite); err == nil {
 		t.Fatal("accepted an indefinite constitution array")
 	}
 }
@@ -381,7 +451,7 @@ func TestConwayMetadatumEnforcesMetadataValueLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = reencode("metadatum", raw)
+			_, err = reencode(EraConway, "metadatum", raw)
 			if test.wantFail && err == nil {
 				t.Fatal("accepted metadata value over the 64-byte limit")
 			}
@@ -394,10 +464,10 @@ func TestConwayMetadatumEnforcesMetadataValueLimit(t *testing.T) {
 
 func TestConwayCostModelsRejectNullParameters(t *testing.T) {
 	t.Parallel()
-	if _, err := reencode("cost_models", []byte{0xa1, 0x03, 0x82, 0xf6, 0x00}); err == nil {
+	if _, err := reencode(EraConway, "cost-models", []byte{0xa1, 0x03, 0x82, 0xf6, 0x00}); err == nil {
 		t.Fatal("accepted null as a cost-model integer")
 	}
-	if _, err := reencode("cost_models", []byte{0xa1, 0x03, 0x82, 0x01, 0x00}); err != nil {
+	if _, err := reencode(EraConway, "cost-models", []byte{0xa1, 0x03, 0x82, 0x01, 0x00}); err != nil {
 		t.Fatalf("rejected integer cost-model parameters: %v", err)
 	}
 }
@@ -412,12 +482,12 @@ func TestConwayWithdrawalsRejectNullAmounts(t *testing.T) {
 	}
 	invalid := append([]byte{0xa1}, key...)
 	invalid = append(invalid, 0xf6)
-	if _, err := reencode("withdrawals", invalid); err == nil {
+	if _, err := reencode(EraConway, "withdrawals", invalid); err == nil {
 		t.Fatal("accepted null as a withdrawal amount")
 	}
 	valid := append([]byte{0xa1}, key...)
 	valid = append(valid, 0x00)
-	if _, err := reencode("withdrawals", valid); err != nil {
+	if _, err := reencode(EraConway, "withdrawals", valid); err != nil {
 		t.Fatalf("rejected an unsigned withdrawal amount: %v", err)
 	}
 }
@@ -496,14 +566,14 @@ func TestConwayProtocolVersionUsesSpecifiedIntegerWidths(t *testing.T) {
 		raw      []byte
 		wantFail bool
 	}{
-		{name: "maximum minor version", rule: "protocol_version", raw: []byte{0x82, 0x00, 0x1a, 0xff, 0xff, 0xff, 0xff}},
-		{name: "indefinite version array", rule: "protocol_version", raw: []byte{0x9f, 0x00, 0x01, 0xff}},
-		{name: "major version limit", rule: "major_protocol_version", raw: []byte{0x0d}},
-		{name: "major version above limit", rule: "major_protocol_version", raw: []byte{0x0e}, wantFail: true},
-		{name: "protocol major above limit", rule: "protocol_version", raw: []byte{0x82, 0x0e, 0x00}, wantFail: true},
+		{name: "maximum minor version", rule: "protocol-version", raw: []byte{0x82, 0x00, 0x1a, 0xff, 0xff, 0xff, 0xff}},
+		{name: "indefinite version array", rule: "protocol-version", raw: []byte{0x9f, 0x00, 0x01, 0xff}},
+		{name: "major version limit", rule: "major-protocol-version", raw: []byte{0x0d}},
+		{name: "major version above limit", rule: "major-protocol-version", raw: []byte{0x0e}, wantFail: true},
+		{name: "protocol major above limit", rule: "protocol-version", raw: []byte{0x82, 0x0e, 0x00}, wantFail: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := reencode(test.rule, test.raw)
+			_, err := reencode(EraConway, test.rule, test.raw)
 			if test.wantFail && err == nil {
 				t.Fatal("accepted an out-of-range major protocol version")
 			}
@@ -524,7 +594,7 @@ func TestConwayAuxiliaryDataMapRejectsNullScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("auxiliary_data_map", raw); err == nil {
+	if _, err := reencode(EraConway, "auxiliary-data-map", raw); err == nil {
 		t.Fatal("accepted null as an auxiliary script")
 	}
 }
@@ -537,10 +607,12 @@ func TestConwayTransactionOutputMapsRequireAddressAndValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, rule := range []string{"transaction_output", "babbage_transaction_output"} {
+	for _, rule := range []string{"transaction-output", "babbage-transaction-output"} {
 		t.Run(rule, func(t *testing.T) {
-			if _, err := reencode(rule, raw); err == nil {
-				t.Fatal("accepted a map output without its required value field")
+			if _, err := reencode(EraConway, rule, raw); err == nil {
+				t.Fatal(
+					"accepted a map output without its required value field",
+				)
 			}
 		})
 	}
@@ -567,7 +639,7 @@ func TestConwayProposalProceduresRejectDuplicateElements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("proposal_procedures", raw); err == nil {
+	if _, err := reencode(EraConway, "proposal-procedures", raw); err == nil {
 		t.Fatal("accepted duplicate Conway proposal procedures")
 	}
 }
@@ -599,11 +671,15 @@ func TestConwayCertificateSetsCanonicalizePoolOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := reencode("certificates", bareSet)
+	got, err := reencode(EraConway, "certificates", bareSet)
 	if err != nil {
 		t.Fatalf("re-encode certificate set: %v", err)
 	}
-	canonicalCertificate, err := reencode("certificate", poolCertificate)
+	canonicalCertificate, err := reencode(
+		EraConway,
+		"certificate",
+		poolCertificate,
+	)
 	if err != nil {
 		t.Fatalf("re-encode pool registration certificate: %v", err)
 	}
@@ -641,7 +717,11 @@ func TestConwayProposalProcedureSetsUseTag258(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonicalProposal, err := reencode("proposal_procedure", proposal)
+	canonicalProposal, err := reencode(
+		EraConway,
+		"proposal-procedure",
+		proposal,
+	)
 	if err != nil {
 		t.Fatalf("re-encode proposal procedure: %v", err)
 	}
@@ -653,7 +733,7 @@ func TestConwayProposalProcedureSetsUseTag258(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := reencode("proposal_procedures", bareSet)
+	got, err := reencode(EraConway, "proposal-procedures", bareSet)
 	if err != nil {
 		t.Fatalf("re-encode proposal-procedure set: %v", err)
 	}
@@ -706,7 +786,7 @@ func TestBabbageTransactionOutputUsesLedgerEncoding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := reencode("babbage_transaction_output", raw)
+			got, err := reencode(EraConway, "babbage-transaction-output", raw)
 			if err != nil {
 				t.Fatalf("re-encode output: %v", err)
 			}
@@ -737,7 +817,95 @@ func TestConwayHardForkActionRejectsOversizedProtocolVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reencode("gov_action", raw); err == nil {
+	if _, err := reencode(EraConway, "gov-action", raw); err == nil {
 		t.Fatal("accepted a hard-fork action with a minor version above uint32")
+	}
+}
+
+func TestReencodeRejectsUndefinedWhereNullIsAllowed(t *testing.T) {
+	t.Parallel()
+	// A voting procedure may carry a null anchor but never undefined.
+	if _, err := reencode(EraConway, "voting-procedure", []byte{0x82, 0x00, 0xf6}); err != nil {
+		t.Fatalf("voting procedure with a null anchor rejected: %v", err)
+	}
+	if _, err := reencode(EraConway, "voting-procedure", []byte{0x82, 0x00, 0xf7}); err == nil {
+		t.Fatal("voting procedure with an undefined anchor accepted")
+	}
+}
+
+func TestReencodeCertificateNulls(t *testing.T) {
+	t.Parallel()
+	hash := make([]byte, 28)
+	stakeVoteRegDeleg := func(coin any) []byte {
+		raw, err := cbor.Encode([]any{13, []any{1, hash}, hash, []any{2}, coin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	regDRep := func(anchor any) []byte {
+		raw, err := cbor.Encode([]any{16, []any{0, hash}, 500000000, anchor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if _, err := reencode(EraConway, "certificate", stakeVoteRegDeleg(2000000)); err != nil {
+		t.Fatalf("certificate with a deposit rejected: %v", err)
+	}
+	if _, err := reencode(EraConway, "certificate", stakeVoteRegDeleg(nil)); err == nil {
+		t.Fatal("certificate with a null deposit accepted")
+	}
+	if _, err := reencode(EraConway, "certificate", regDRep(nil)); err != nil {
+		t.Fatalf("DRep registration with a null anchor rejected: %v", err)
+	}
+}
+
+func testHeaderBody(t *testing.T) []byte {
+	t.Helper()
+	raw, err := cbor.Encode([]any{
+		1, 2, make([]byte, 32), make([]byte, 32), make([]byte, 32),
+		[]any{make([]byte, 64), make([]byte, 80)},
+		3, make([]byte, 32),
+		[]any{make([]byte, 32), 1, 2, make([]byte, 64)},
+		[]any{10, 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// indefiniteArray rewrites the definite array head of raw, which holds fewer
+// than 24 items, as an indefinite one around the same items.
+func indefiniteArray(raw []byte) []byte {
+	out := append([]byte{0x9f}, raw[1:]...)
+	return append(out, 0xff)
+}
+
+func TestReencodeHeaderRequiresDefiniteRecords(t *testing.T) {
+	t.Parallel()
+	body := testHeaderBody(t)
+	header := func(headerBody []byte) []byte {
+		raw := []byte{0x82}
+		raw = append(raw, headerBody...)
+		raw = append(raw, 0x59, 0x01, 0xc0)
+		return append(raw, make([]byte, 448)...)
+	}
+	if _, err := reencode(EraConway, "header-body", body); err != nil {
+		t.Fatalf("definite header body rejected: %v", err)
+	}
+	if _, err := reencode(EraConway, "header", header(body)); err != nil {
+		t.Fatalf("definite header rejected: %v", err)
+	}
+	if _, err := reencode(EraConway, "header-body", indefiniteArray(body)); err == nil {
+		t.Fatal("indefinite header body accepted")
+	}
+	if _, err := reencode(EraConway, "header", header(indefiniteArray(body))); err == nil {
+		t.Fatal("header with an indefinite header body accepted")
+	}
+	outer := indefiniteArray(header(body))
+	if _, err := reencode(EraConway, "header", outer); err == nil {
+		t.Fatal("indefinite header accepted")
 	}
 }

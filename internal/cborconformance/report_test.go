@@ -13,274 +13,328 @@ import (
 	"time"
 )
 
-const testCorpusRevision = "0123456789abcdef0123456789abcdef01234567"
+const (
+	testDatasetCommit        = "0123456789abcdef0123456789abcdef01234567"
+	testImplementationCommit = "89abcdef0123456789abcdef0123456789abcdef"
 
-func makeCompleteCorpus(t *testing.T, corpus string) {
+	validCredentialHex = "8200581c00000000000000000000000000000000000000000000000000000000"
+)
+
+func mustHex(t *testing.T, value string) []byte {
 	t.Helper()
-	if err := os.MkdirAll(corpus, 0o755); err != nil {
+	data, err := hex.DecodeString(value)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(corpus, "corpus.json"), []byte(`{"seed":123}`), 0o644); err != nil {
+	return data
+}
+
+func writeCorpusFile(t *testing.T, corpus, name string, data []byte) {
+	t.Helper()
+	file := filepath.Join(corpus, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, rule := range ruleNames() {
-		dir := filepath.Join(corpus, rule, "invalid-zap-1")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(
-			filepath.Join(dir, "complete.input.cbor"),
-			[]byte{0xff},
-			0o644,
-		); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(file, data, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func completeCoverageMetadata() corpusCoverage {
-	rules := ruleNames()
+// makeCompleteCorpus gives every rule of the era one rejected sample, the
+// least a corpus must hold.
+func makeCompleteCorpus(t *testing.T, era Era, corpus string) {
+	t.Helper()
+	writeCorpusFile(t, corpus, "corpus.json", []byte(`{"seed":123}`))
+	for _, rule := range era.rules() {
+		writeCorpusFile(
+			t,
+			corpus,
+			path.Join(rule, "invalid-zap-1", "complete.input.cbor"),
+			[]byte{0xff},
+		)
+	}
+}
+
+func testReport(t *testing.T, era Era, corpus string) Report {
+	t.Helper()
+	report, err := generateReport(
+		era,
+		corpus,
+		testDatasetCommit,
+		testImplementationCommit,
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func requireResult(t *testing.T, report Report, sample string, want Result) {
+	t.Helper()
+	got, ok := report.Results[sample]
+	if !ok {
+		t.Fatalf("report has no result for %s", sample)
+	}
+	if got != want {
+		t.Fatalf("result for %s = %q, want %q", sample, got, want)
+	}
+}
+
+func requireFailure(
+	t *testing.T,
+	report Report,
+	sample, category, message string,
+) {
+	t.Helper()
+	got, ok := report.Results[sample]
+	if !ok {
+		t.Fatalf("report has no result for %s", sample)
+	}
+	if !strings.HasPrefix(string(got), category) ||
+		!strings.Contains(string(got), message) {
+		t.Fatalf(
+			"result for %s = %q, want %q failure containing %q",
+			sample,
+			got,
+			category,
+			message,
+		)
+	}
+}
+
+func completeCoverageMetadata(era Era) corpusCoverage {
+	rules := era.rules()
 	coverageRules := make([]corpusCoverageRule, 0, len(rules))
 	for _, rule := range rules {
 		coverageRules = append(coverageRules, corpusCoverageRule{
-			Name: rule,
-			Coverage: corpusCoverageCounts{
-				Fulfilled: 1,
-			},
+			Name:     rule,
+			Coverage: corpusCoverageCounts{Fulfilled: 1},
 			Obligations: []corpusCoverageObligation{{
 				Verdict: "fulfilled",
 				Witness: path.Join(rule, "invalid-zap-1", "complete"),
 			}},
 		})
 	}
-	return corpusCoverage{
-		Rules:   coverageRules,
-		Samples: len(rules),
-	}
+	return corpusCoverage{Rules: coverageRules, Samples: len(rules)}
 }
 
-func writeCompleteCoverageMetadata(t *testing.T, corpus string) {
-	t.Helper()
-	writeCoverageMetadata(t, corpus, completeCoverageMetadata())
-}
-
-func writeCoverageMetadata(t *testing.T, corpus string, coverage corpusCoverage) {
+func writeCoverageMetadata(
+	t *testing.T,
+	corpus string,
+	coverage corpusCoverage,
+) {
 	t.Helper()
 	data, err := json.Marshal(coverage)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(corpus, "coverage.json"), data, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCorpusFile(t, corpus, "coverage.json", data)
 }
 
 func TestGenerateReport(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway-123-100")
-	makeCompleteCorpus(t, corpus)
-	validDir := filepath.Join(corpus, "credential", "valid")
-	expectedDir := filepath.Join(corpus, "credential", "expected")
-	zapZeroDir := filepath.Join(corpus, "credential", "invalid", "zap-0")
-	zapOneDir := filepath.Join(corpus, "credential", "invalid", "zap-1")
-	for _, dir := range []string{validDir, expectedDir, zapZeroDir, zapOneDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
+	corpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	valid := mustHex(t, validCredentialHex)
+	writeCorpusFile(t, corpus, "credential/valid/00001-valid.input.cbor", valid)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/valid/00001-valid.expected.cbor",
+		valid,
 	)
-	if err != nil {
-		t.Fatal(err)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/manual-valid/manual.input.cbor",
+		valid,
+	)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/manual-valid/manual.expected.cbor",
+		valid,
+	)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/invalid-zap-0/00001-invalid.input.cbor",
+		[]byte{0xf6},
+	)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/manual-invalid/manual.input.cbor",
+		[]byte{0x80},
+	)
+
+	report := testReport(t, EraConway, corpus)
+
+	if want := len(EraConway.rules()) + 4; len(report.Results) != want {
+		t.Fatalf("report has %d results, want %d", len(report.Results), want)
 	}
-	write := func(path string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			t.Fatal(err)
+	for sample, result := range report.Results {
+		if result != "" {
+			t.Errorf("result for %s = %q, want a pass", sample, result)
 		}
 	}
-	write(filepath.Join(validDir, "valid.cbor"), valid)
-	write(filepath.Join(expectedDir, "valid.cbor"), valid)
-	write(filepath.Join(zapZeroDir, "invalid.cbor"), []byte{0xf6})
-	write(filepath.Join(zapOneDir, "mutation.cbor"), []byte{0x80})
+	requireResult(t, report, "credential/valid/00001-valid.input.cbor", "")
+	requireResult(t, report, "credential/manual-valid/manual.input.cbor", "")
+	requireResult(
+		t,
+		report,
+		"credential/invalid-zap-0/00001-invalid.input.cbor",
+		"",
+	)
+	requireResult(t, report, "credential/manual-invalid/manual.input.cbor", "")
+}
 
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
-	if report.DatasetCommit != testCorpusRevision {
-		t.Fatalf(
-			"corpus revision = %q, want %q",
-			report.DatasetCommit,
-			testCorpusRevision,
+func TestGenerateReportFailureCategories(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	valid := mustHex(t, validCredentialHex)
+	other := mustHex(
+		t,
+		"8201581c00000000000000000000000000000000000000000000000000000000",
+	)
+	writeCorpusFile(t, corpus, "credential/valid/accepted.input.cbor", valid)
+	writeCorpusFile(t, corpus, "credential/valid/accepted.expected.cbor", other)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/valid/rejected.input.cbor",
+		[]byte{0x80},
+	)
+	writeCorpusFile(t, corpus, "credential/valid/rejected.expected.cbor", valid)
+	for _, category := range []string{"invalid-zap-0", "invalid-zap-2", "invalid-zap-3", "manual-invalid"} {
+		writeCorpusFile(
+			t,
+			corpus,
+			path.Join("credential", category, "accepted.input.cbor"),
+			valid,
 		)
 	}
-	want := Outcome{
-		GeneratedTotal:                    2,
-		GeneratedDecodedReencodedExpected: 1,
-		GeneratedDecodedReencodedActual:   1,
-		GeneratedMustBeRejectedExpected:   1,
-		GeneratedMustBeRejectedActual:     1,
-		ZapMustBeRejectedExpected:         len(ruleNames()) + 1,
-		ZapMustBeRejectedActual:           len(ruleNames()) + 1,
-	}
-	if report.Totals != want {
-		t.Fatalf("totals = %+v, want %+v", report.Totals, want)
+
+	report := testReport(t, EraConway, corpus)
+
+	requireFailure(
+		t,
+		report,
+		"credential/valid/accepted.input.cbor",
+		"encode: ",
+		"differs from the expected output",
+	)
+	requireFailure(
+		t,
+		report,
+		"credential/valid/rejected.input.cbor",
+		"decode: ",
+		"",
+	)
+	for _, category := range []string{"invalid-zap-0", "invalid-zap-2", "invalid-zap-3", "manual-invalid"} {
+		requireFailure(
+			t,
+			report,
+			path.Join("credential", category, "accepted.input.cbor"),
+			"decode: ",
+			"succeeded when expected to fail",
+		)
 	}
 }
 
 func TestGenerateReportAcceptsByteExactRules(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	validDir := filepath.Join(corpus, "native_script", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, suffix := range []string{"input", "expected"} {
-		if err := os.WriteFile(
-			filepath.Join(validDir, "valid."+suffix+".cbor"),
-			valid,
-			0o644,
-		); err != nil {
-			t.Fatal(err)
-		}
-	}
+	valid := mustHex(t, validCredentialHex)
+	writeCorpusFile(t, corpus, "native-script/valid/valid.input.cbor", valid)
+	writeCorpusFile(t, corpus, "native-script/valid/valid.expected.cbor", valid)
 
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
-	if report.Totals.GeneratedDecodedReencodedActual != 1 {
-		t.Fatalf("exact re-encoding count = %d, want 1", report.Totals.GeneratedDecodedReencodedActual)
-	}
+	report := testReport(t, EraConway, corpus)
+
+	requireResult(t, report, "native-script/valid/valid.input.cbor", "")
 }
 
-func TestGenerateReportComparesByteExactReferenceWithoutNormalization(t *testing.T) {
+func TestGenerateReportComparesByteExactReferenceWithoutNormalization(
+	t *testing.T,
+) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	validDir := filepath.Join(corpus, "native_script", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	input := append([]byte{0x9f, 0x00, 0x58, 0x1c}, make([]byte, 28)...)
 	input = append(input, 0xff)
 	expected := append([]byte{0x82, 0x00, 0x58, 0x1c}, make([]byte, 28)...)
-	if err := os.WriteFile(
-		filepath.Join(validDir, "valid.input.cbor"),
-		input,
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(validDir, "valid.expected.cbor"),
+	writeCorpusFile(t, corpus, "native-script/valid/valid.input.cbor", input)
+	writeCorpusFile(
+		t,
+		corpus,
+		"native-script/valid/valid.expected.cbor",
 		expected,
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
+	)
 
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Successful {
-		t.Fatal("report succeeded after normalizing a byte-exact reference")
-	}
-	if report.Totals.GeneratedDecodedReencodedActual != 0 {
-		t.Fatalf("byte-exact reference count = %d, want 0", report.Totals.GeneratedDecodedReencodedActual)
-	}
-	if len(report.Failures) != 1 {
-		t.Fatalf("failure count = %d, want 1: %+v", len(report.Failures), report.Failures)
-	}
-	if got := report.Failures[0].Class; got != referenceMismatch {
-		t.Fatalf("failure class = %q, want %q", got, referenceMismatch)
-	}
-	if got := report.Failures[0].Reason; got != "byte-exact reserialization differs from the expected output" {
-		t.Fatalf("failure reason = %q", got)
-	}
+	report := testReport(t, EraConway, corpus)
+
+	requireFailure(
+		t,
+		report,
+		"native-script/valid/valid.input.cbor",
+		"encode: ",
+		"differs from the expected output",
+	)
 }
 
 func TestGenerateReportAcceptsMatchingRawByteExactReference(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	validDir := filepath.Join(corpus, "native_script", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	input := append([]byte{0x9f, 0x00, 0x58, 0x1c}, make([]byte, 28)...)
 	input = append(input, 0xff)
-	for _, suffix := range []string{"input", "expected"} {
-		if err := os.WriteFile(
-			filepath.Join(validDir, "valid."+suffix+".cbor"),
-			input,
-			0o644,
-		); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeCorpusFile(t, corpus, "native-script/valid/valid.input.cbor", input)
+	writeCorpusFile(t, corpus, "native-script/valid/valid.expected.cbor", input)
 
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
-	if report.Totals.GeneratedDecodedReencodedActual != 1 {
-		t.Fatalf("raw byte-exact reference count = %d, want 1", report.Totals.GeneratedDecodedReencodedActual)
-	}
+	report := testReport(t, EraConway, corpus)
+
+	requireResult(t, report, "native-script/valid/valid.input.cbor", "")
 }
 
 func TestGenerateReportNormalizesNonByteExactReference(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	validDir := filepath.Join(corpus, "credential", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	canonical := append([]byte{0x82, 0x00, 0x58, 0x1c}, make([]byte, 28)...)
 	indefinite := append([]byte{0x9f, 0x00, 0x58, 0x1c}, make([]byte, 28)...)
 	indefinite = append(indefinite, 0xff)
-	if err := os.WriteFile(
-		filepath.Join(validDir, "valid.input.cbor"),
-		canonical,
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(validDir, "valid.expected.cbor"),
+	writeCorpusFile(t, corpus, "credential/valid/valid.input.cbor", canonical)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/valid/valid.expected.cbor",
 		indefinite,
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
+	)
 
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
-	if report.Totals.GeneratedDecodedReencodedActual != 1 {
-		t.Fatalf("normalized reference count = %d, want 1", report.Totals.GeneratedDecodedReencodedActual)
-	}
+	report := testReport(t, EraConway, corpus)
+
+	requireResult(t, report, "credential/valid/valid.input.cbor", "")
+}
+
+func TestGenerateReportComparesReducedRationals(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "conway")
+	// 2/4 as written, 1/2 as the ledger re-encodes it.
+	writeCorpusFile(
+		t,
+		corpus,
+		"unit-interval/valid/valid.input.cbor",
+		mustHex(t, "d81e820204"),
+	)
+	writeCorpusFile(
+		t,
+		corpus,
+		"unit-interval/valid/valid.expected.cbor",
+		mustHex(t, "d81e820102"),
+	)
+
+	report := testReport(t, EraConway, corpus)
+
+	requireResult(t, report, "unit-interval/valid/valid.input.cbor", "")
 }
 
 func TestGenerateReportRejectsIncompleteCorpusInventory(t *testing.T) {
@@ -289,12 +343,17 @@ func TestGenerateReportRejectsIncompleteCorpusInventory(t *testing.T) {
 		t.Run(mutation, func(t *testing.T) {
 			t.Parallel()
 			corpus := filepath.Join(t.TempDir(), "conway")
-			makeCompleteCorpus(t, corpus)
+			makeCompleteCorpus(t, EraConway, corpus)
 			expectedInventory, err := corpusInventorySHA256(os.DirFS(corpus))
 			if err != nil {
 				t.Fatal(err)
 			}
-			samplePath := filepath.Join(corpus, "credential", "invalid-zap-1", "complete.input.cbor")
+			samplePath := filepath.Join(
+				corpus,
+				"credential",
+				"invalid-zap-1",
+				"complete.input.cbor",
+			)
 			if mutation == "missing sample" {
 				err = os.Remove(samplePath)
 			} else {
@@ -303,169 +362,405 @@ func TestGenerateReportRejectsIncompleteCorpusInventory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = generateReport(corpus, testCorpusRevision, expectedInventory)
-			if err == nil || !strings.Contains(err.Error(), "inventory mismatch") {
-				t.Fatalf("generateReport error = %v, want inventory mismatch", err)
+			_, err = generateReport(
+				EraConway,
+				corpus,
+				testDatasetCommit,
+				testImplementationCommit,
+				expectedInventory,
+			)
+			if err == nil ||
+				!strings.Contains(err.Error(), "inventory mismatch") {
+				t.Fatalf(
+					"generateReport error = %v, want inventory mismatch",
+					err,
+				)
 			}
 		})
 	}
 }
 
-func TestGenerateReportAcceptsCoverageMetadata(t *testing.T) {
+func TestPortableRuleName(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]string{
+		"%constr<plutus_data>":       "constr-plutus-data",
+		"%multiasset<positive_coin>": "multiasset-positive-coin",
+		"addr_keyhash":               "addr-keyhash",
+		"hash28":                     "hash28",
+	} {
+		if got := portableRuleName(name); got != want {
+			t.Errorf("portableRuleName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestGenerateReportMapsCoverageRuleNames(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	makeCompleteCorpus(t, corpus)
-	writeCompleteCoverageMetadata(t, corpus)
+	makeCompleteCorpus(t, EraConway, corpus)
+	coverage := completeCoverageMetadata(EraConway)
+	for index := range coverage.Rules {
+		switch coverage.Rules[index].Name {
+		case "constr-plutus-data":
+			coverage.Rules[index].Name = "%constr<plutus_data>"
+		case "multiasset-positive-coin":
+			coverage.Rules[index].Name = "%multiasset<positive_coin>"
+		default:
+			coverage.Rules[index].Name = strings.ReplaceAll(
+				coverage.Rules[index].Name,
+				"-",
+				"_",
+			)
+		}
+	}
+	writeCoverageMetadata(t, corpus, coverage)
 
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
+	testReport(t, EraConway, corpus)
 }
 
 func TestGenerateReportRejectsMalformedCoverageMetadata(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	makeCompleteCorpus(t, corpus)
-	if err := os.WriteFile(filepath.Join(corpus, "coverage.json"), []byte(`{"rules":`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := generateReport(corpus, testCorpusRevision, ""); err == nil ||
-		!strings.Contains(err.Error(), "decode corpus coverage metadata") {
-		t.Fatalf("GenerateReport error = %v, want malformed coverage metadata", err)
+	makeCompleteCorpus(t, EraConway, corpus)
+	writeCorpusFile(t, corpus, "coverage.json", []byte(`{"rules":`))
+	if _, err := generateReport(
+		EraConway, corpus, testDatasetCommit, testImplementationCommit, "",
+	); err == nil || !strings.Contains(err.Error(), "decode corpus coverage metadata") {
+		t.Fatalf(
+			"generateReport error = %v, want malformed coverage metadata",
+			err,
+		)
 	}
 }
 
 func TestGenerateReportRejectsUnknownCoverageWitness(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	makeCompleteCorpus(t, corpus)
-	coverage := completeCoverageMetadata()
+	makeCompleteCorpus(t, EraConway, corpus)
+	coverage := completeCoverageMetadata(EraConway)
 	coverage.Rules[0].Obligations[0].Witness = coverage.Rules[0].Name + "/valid/missing"
 	writeCoverageMetadata(t, corpus, coverage)
-	if _, err := generateReport(corpus, testCorpusRevision, ""); err == nil ||
-		!strings.Contains(err.Error(), "references unknown witness") {
-		t.Fatalf("GenerateReport error = %v, want unknown coverage witness", err)
+	if _, err := generateReport(
+		EraConway, corpus, testDatasetCommit, testImplementationCommit, "",
+	); err == nil || !strings.Contains(err.Error(), "references unknown witness") {
+		t.Fatalf(
+			"generateReport error = %v, want unknown coverage witness",
+			err,
+		)
 	}
 }
 
-func TestGenerateReportAppliesExplicitSampleWaivers(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	metadata := `{"waivers":[` +
-		`{"rule":"credential","kind":"verified-by-parent","reason":"checked by parent rule","samples":["credential/invalid/zap-1/complete"]},` +
-		`{"rule":"credential","kind":"verified-by-parent","reason":"checked by parent rule","samples":["credential/invalid/zap-1/complete"]}` +
-		`]}`
-	if err := os.WriteFile(filepath.Join(corpus, "corpus.json"), []byte(metadata), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
-	if len(report.WaivedSamples) != 1 {
-		t.Fatalf("waived samples = %+v, want one deduplicated sample", report.WaivedSamples)
-	}
-	waived := report.WaivedSamples[0]
-	if waived.Sample != "credential/invalid/zap-1/complete" ||
-		waived.Rule != "credential" ||
-		waived.Kind != "verified-by-parent" ||
-		waived.Reason != "checked by parent rule" {
-		t.Fatalf("waived sample metadata = %+v", waived)
-	}
-	wantZapCount := len(ruleNames()) - 1
-	if report.Totals.ZapMustBeRejectedExpected != wantZapCount ||
-		report.Totals.ZapMustBeRejectedActual != wantZapCount {
-		t.Fatalf("zap totals = %+v, want %d expected and actual", report.Totals, wantZapCount)
-	}
-}
-
-func TestGenerateReportEvaluatesVerifiedParentDivergences(t *testing.T) {
+func TestGenerateReportRejectsOrphanExpectedOutput(t *testing.T) {
 	t.Parallel()
 	corpus := filepath.Join(t.TempDir(), "conway")
-	makeCompleteCorpus(t, corpus)
-	metadata := `{"divergences":[` +
-		`{"rule":"credential","kind":"verified-by-parent","reason":"checked by parent rule","samples":["credential/invalid/zap-1/complete"]},` +
-		`{"kind":"decoder-exception","reason":"reference decoder exception","samples":["credential/invalid/zap-1/complete"]}` +
-		`]}`
-	if err := os.WriteFile(filepath.Join(corpus, "corpus.json"), []byte(metadata), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful || len(report.WaivedSamples) != 0 {
-		t.Fatalf("report = %+v, want successful evaluation without waivers", report)
-	}
-	if report.Totals.ZapMustBeRejectedExpected != len(ruleNames()) ||
-		report.Totals.ZapMustBeRejectedActual != len(ruleNames()) {
-		t.Fatalf("zap totals = %+v, want every sample evaluated", report.Totals)
+	makeCompleteCorpus(t, EraConway, corpus)
+	valid := mustHex(t, validCredentialHex)
+	writeCorpusFile(t, corpus, "credential/valid/paired.input.cbor", valid)
+	writeCorpusFile(t, corpus, "credential/valid/paired.expected.cbor", valid)
+	writeCorpusFile(t, corpus, "credential/valid/orphan.expected.cbor", valid)
+	_, err := generateReport(
+		EraConway,
+		corpus,
+		testDatasetCommit,
+		testImplementationCommit,
+		"",
+	)
+	if err == nil || !strings.Contains(err.Error(), "orphan.expected.cbor") {
+		t.Fatalf(
+			"generateReport error = %v, want orphan expected output error",
+			err,
+		)
 	}
 }
 
-func TestGenerateReportRejectsInvalidSampleWaivers(t *testing.T) {
+func TestGenerateReportRejectsUnknownLayout(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name     string
-		metadata string
-		wantErr  string
-	}{
-		{
-			name:     "unknown sample",
-			metadata: `{"waivers":[{"rule":"credential","kind":"verified-by-parent","reason":"reason","samples":["credential/manual-invalid/missing"]}]}`,
-			wantErr:  "references unknown sample",
-		},
-		{
-			name:     "wrong rule",
-			metadata: `{"waivers":[{"rule":"address","kind":"verified-by-parent","reason":"reason","samples":["credential/invalid/zap-1/complete"]}]}`,
-			wantErr:  "names rule",
-		},
-		{
-			name:     "missing reason",
-			metadata: `{"waivers":[{"rule":"credential","kind":"verified-by-parent","samples":["credential/invalid/zap-1/complete"]}]}`,
-			wantErr:  "must include rule, kind, and reason",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+	for name, sample := range map[string]string{
+		"unknown rule":      "unknown-rule/invalid-zap-1/input.input.cbor",
+		"underscored rule":  "addr_keyhash/invalid-zap-1/input.input.cbor",
+		"nested invalid":    "credential/invalid/zap-1/input.input.cbor",
+		"unknown category":  "credential/invalid-zap-4/input.input.cbor",
+		"legacy sample":     "credential/invalid-zap-1/input.cbor",
+		"expected rejected": "credential/invalid-zap-1/input.expected.cbor",
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			root := t.TempDir()
-			corpus := filepath.Join(root, "conway")
-			makeCompleteCorpus(t, corpus)
-			if err := os.WriteFile(filepath.Join(corpus, "corpus.json"), []byte(test.metadata), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := generateReport(corpus, testCorpusRevision, ""); err == nil || !strings.Contains(err.Error(), test.wantErr) {
-				t.Fatalf("GenerateReport error = %v, want %q", err, test.wantErr)
+			corpus := filepath.Join(t.TempDir(), "conway")
+			makeCompleteCorpus(t, EraConway, corpus)
+			writeCorpusFile(t, corpus, sample, []byte{0xff})
+			if _, err := generateReport(
+				EraConway, corpus, testDatasetCommit, testImplementationCommit, "",
+			); err == nil {
+				t.Fatalf("generateReport accepted %s", sample)
 			}
 		})
 	}
 }
 
+func TestGenerateReportRejectsEmptyRule(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	if err := os.Remove(filepath.Join(corpus, "credential", "invalid-zap-1", "complete.input.cbor")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := generateReport(
+		EraConway,
+		corpus,
+		testDatasetCommit,
+		testImplementationCommit,
+		"",
+	)
+	if err == nil ||
+		!strings.Contains(err.Error(), "contains no CBOR samples") {
+		t.Fatalf("generateReport error = %v, want empty rule directory", err)
+	}
+}
+
+func TestGenerateReportRejectsSampleSymlink(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	corpus := filepath.Join(root, "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	valid := mustHex(t, validCredentialHex)
+	outside := filepath.Join(root, "outside.cbor")
+	if err := os.WriteFile(outside, valid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validDir := filepath.Join(corpus, "credential", "valid")
+	if err := os.MkdirAll(validDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(validDir, "escape.input.cbor")); err != nil {
+		t.Fatal(err)
+	}
+	writeCorpusFile(t, corpus, "credential/valid/escape.expected.cbor", valid)
+
+	report := testReport(t, EraConway, corpus)
+
+	requireFailure(
+		t,
+		report,
+		"credential/valid/escape.input.cbor",
+		"decode: ",
+		"cannot read sample",
+	)
+}
+
+func TestGenerateReportRejectsOversizedSample(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	writeCorpusFile(t, corpus, "credential/valid/oversized.input.cbor", nil)
+	if err := os.Truncate(
+		filepath.Join(corpus, "credential", "valid", "oversized.input.cbor"),
+		maxSampleBytes+1,
+	); err != nil {
+		t.Fatal(err)
+	}
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/valid/oversized.expected.cbor",
+		[]byte{0xf6},
+	)
+
+	report := testReport(t, EraConway, corpus)
+
+	requireFailure(
+		t,
+		report,
+		"credential/valid/oversized.input.cbor",
+		"decode: ",
+		"sample limit",
+	)
+}
+
+func TestGenerateReportRejectsInvalidCommits(t *testing.T) {
+	t.Parallel()
+	for name, commits := range map[string][2]string{
+		"branch dataset":         {"main", testImplementationCommit},
+		"uppercase dataset":      {strings.ToUpper(testDatasetCommit), testImplementationCommit},
+		"short implementation":   {testDatasetCommit, "89abcde"},
+		"missing implementation": {testDatasetCommit, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := GenerateReport(
+				EraConway,
+				t.TempDir(),
+				commits[0],
+				commits[1],
+			)
+			if err == nil || !strings.Contains(err.Error(), "full commit SHA") {
+				t.Fatalf(
+					"GenerateReport error = %v, want full commit SHA error",
+					err,
+				)
+			}
+		})
+	}
+}
+
+func TestGenerateReportRequiresRecordedCorpusInventory(t *testing.T) {
+	t.Parallel()
+	_, err := GenerateReport(
+		EraConway,
+		t.TempDir(),
+		testDatasetCommit,
+		testImplementationCommit,
+	)
+	if err == nil ||
+		!strings.Contains(err.Error(), "no corpus inventory is recorded") {
+		t.Fatalf(
+			"GenerateReport error = %v, want missing corpus inventory error",
+			err,
+		)
+	}
+}
+
+func TestReportJSONFollowsVersionTwoSchema(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	writeCorpusFile(
+		t,
+		corpus,
+		"credential/invalid-zap-1/accepted.input.cbor",
+		mustHex(t, validCredentialHex),
+	)
+	before := time.Now().UnixMilli()
+	report := testReport(t, EraConway, corpus)
+	after := time.Now().UnixMilli()
+
+	output := filepath.Join(t.TempDir(), "report.json")
+	if err := WriteReport(output, report); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 6 {
+		t.Fatalf("report has %d fields, want 6: %s", len(fields), data)
+	}
+	var version, protocol, datasetCommit, implementationCommit string
+	var generatedAt int64
+	for field, target := range map[string]any{
+		"version":               &version,
+		"protocol_version":      &protocol,
+		"dataset_commit":        &datasetCommit,
+		"implementation_commit": &implementationCommit,
+		"generated_at":          &generatedAt,
+	} {
+		raw, ok := fields[field]
+		if !ok {
+			t.Fatalf("report has no %s field", field)
+		}
+		if err := json.Unmarshal(raw, target); err != nil {
+			t.Fatalf("%s: %v", field, err)
+		}
+	}
+	if version != "2" || protocol != "11.0" ||
+		datasetCommit != testDatasetCommit || implementationCommit != testImplementationCommit {
+		t.Fatalf("report header = %s", data)
+	}
+	if generatedAt < before || generatedAt > after {
+		t.Fatalf(
+			"generated_at = %d, want milliseconds within [%d, %d]",
+			generatedAt,
+			before,
+			after,
+		)
+	}
+	var results map[string]any
+	if err := json.Unmarshal(fields["results"], &results); err != nil {
+		t.Fatal(err)
+	}
+	if got := results["credential/invalid-zap-1/complete.input.cbor"]; got != true {
+		t.Fatalf("passing sample = %v, want true", got)
+	}
+	got, _ := results["credential/invalid-zap-1/accepted.input.cbor"].(string)
+	if got != "decode: succeeded when expected to fail" {
+		t.Fatalf(
+			"failing sample = %v, want its decode message",
+			results["credential/invalid-zap-1/accepted.input.cbor"],
+		)
+	}
+}
+
+func TestGenerateReportDijkstra(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "dijkstra")
+	makeCompleteCorpus(t, EraDijkstra, corpus)
+	chunked := append([]byte{0x5f, 0x58, 0x1c}, make([]byte, 28)...)
+	chunked = append(chunked, 0xff)
+	canonical := append([]byte{0x58, 0x1c}, make([]byte, 28)...)
+	writeCorpusFile(t, corpus, "hash28/valid/chunked.input.cbor", chunked)
+	writeCorpusFile(t, corpus, "hash28/valid/chunked.expected.cbor", canonical)
+
+	report := testReport(t, EraDijkstra, corpus)
+
+	if report.ProtocolVersion != "12.0" {
+		t.Fatalf("protocol version = %q, want 12.0", report.ProtocolVersion)
+	}
+	requireResult(t, report, "hash28/valid/chunked.input.cbor", "")
+	if _, ok := report.Results["block-body/invalid-zap-1/complete.input.cbor"]; !ok {
+		t.Fatal("report omits a Dijkstra rule")
+	}
+
+	conwayCorpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, conwayCorpus)
+	writeCorpusFile(t, conwayCorpus, "hash28/valid/chunked.input.cbor", chunked)
+	writeCorpusFile(
+		t,
+		conwayCorpus,
+		"hash28/valid/chunked.expected.cbor",
+		canonical,
+	)
+	requireFailure(
+		t,
+		testReport(t, EraConway, conwayCorpus),
+		"hash28/valid/chunked.input.cbor",
+		"decode: ",
+		"indefinite-length",
+	)
+}
+
+func TestGenerateReportRejectsOtherEraRule(t *testing.T) {
+	t.Parallel()
+	corpus := filepath.Join(t.TempDir(), "conway")
+	makeCompleteCorpus(t, EraConway, corpus)
+	writeCorpusFile(
+		t,
+		corpus,
+		"block-body/invalid-zap-1/input.input.cbor",
+		[]byte{0xff},
+	)
+	if _, err := generateReport(
+		EraConway, corpus, testDatasetCommit, testImplementationCommit, "",
+	); err == nil || !strings.Contains(err.Error(), "unknown conway rule directory") {
+		t.Fatalf("generateReport error = %v, want unknown rule directory", err)
+	}
+}
+
 func TestReencodeAcceptsIndefiniteCostModelMap(t *testing.T) {
 	t.Parallel()
-	if _, err := reencode("cost_models", []byte{0xbf, 0x03, 0x80, 0xff}); err != nil {
+	if _, err := reencode(EraConway, "cost-models", []byte{0xbf, 0x03, 0x80, 0xff}); err != nil {
 		t.Fatalf("reencode indefinite-length cost-model map: %v", err)
 	}
 }
 
 func TestReencodeAcceptsIndefiniteBoundedBytes(t *testing.T) {
 	t.Parallel()
-	if _, err := reencode("bounded_bytes", []byte{0x5f, 0x41, 'a', 0xff}); err != nil {
+	if _, err := reencode(EraConway, "bounded-bytes", []byte{0x5f, 0x41, 'a', 0xff}); err != nil {
 		t.Fatalf("rejected an indefinite bounded byte string: %v", err)
 	}
-	if _, err := reencode("asset_name", []byte{0x5f, 0x41, 'a', 0xff}); err == nil {
+	if _, err := reencode(EraConway, "asset-name", []byte{0x5f, 0x41, 'a', 0xff}); err == nil {
 		t.Fatal("accepted an indefinite byte string for an asset name")
 	}
 }
@@ -480,352 +775,7 @@ func TestValidateConwayCostModelLanguageIDs(t *testing.T) {
 	if err := validateConwayCostModelLanguageIDs(map[uint][]int64{256: {}}); err == nil {
 		t.Error("language ID 256 was accepted, want uint8 range enforcement")
 	}
-	if _, err := reencode("cost_models", []byte{0xa1, 0x00, 0xf6}); err == nil {
+	if _, err := reencode(EraConway, "cost-models", []byte{0xa1, 0x00, 0xf6}); err == nil {
 		t.Error("cost model with a null parameter list was accepted")
-	}
-}
-
-func TestGenerateReportPrimaryDatasetLayout(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	validDir := filepath.Join(corpus, "credential", "valid")
-	zapZeroDir := filepath.Join(corpus, "credential", "invalid-zap-0")
-	zapOneDir := filepath.Join(corpus, "credential", "invalid-zap-1")
-	for _, dir := range []string{validDir, zapZeroDir, zapOneDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write := func(path string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(filepath.Join(validDir, "00001-valid.input.cbor"), valid)
-	write(filepath.Join(validDir, "00001-valid.expected.cbor"), valid)
-	write(filepath.Join(zapZeroDir, "00001-invalid.input.cbor"), []byte{0xf6})
-	write(filepath.Join(zapOneDir, "00001-mutation.input.cbor"), []byte{0x80})
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("report has failures: %+v", report.Failures)
-	}
-	want := Outcome{
-		GeneratedTotal:                    2,
-		GeneratedDecodedReencodedExpected: 1,
-		GeneratedDecodedReencodedActual:   1,
-		GeneratedMustBeRejectedExpected:   1,
-		GeneratedMustBeRejectedActual:     1,
-		ZapMustBeRejectedExpected:         len(ruleNames()) + 1,
-		ZapMustBeRejectedActual:           len(ruleNames()) + 1,
-	}
-	if report.Totals != want {
-		t.Fatalf("totals = %+v, want %+v", report.Totals, want)
-	}
-}
-
-func TestGenerateReportRejectsOrphanExpectedOutput(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	validDir := filepath.Join(corpus, "credential", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for filename, data := range map[string][]byte{
-		"paired.input.cbor":    valid,
-		"paired.expected.cbor": valid,
-		"orphan.expected.cbor": valid,
-	} {
-		if err := os.WriteFile(filepath.Join(validDir, filename), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	_, err = generateReport(corpus, testCorpusRevision, "")
-	if err == nil || !strings.Contains(err.Error(), "orphan.expected.cbor") {
-		t.Fatalf(
-			"GenerateReport error = %v, want orphan expected output error",
-			err,
-		)
-	}
-}
-
-func TestGenerateReportAcceptsManualSamplesAndEmitsScenarioSchema(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	manualValidDir := filepath.Join(corpus, "credential", "manual-valid")
-	manualInvalidDir := filepath.Join(corpus, "credential", "manual-invalid")
-	for _, dir := range []string{manualValidDir, manualInvalidDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, suffix := range []string{"input", "expected"} {
-		if err := os.WriteFile(filepath.Join(manualValidDir, "only."+suffix+".cbor"), valid, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(manualInvalidDir, "invalid.input.cbor"), []byte{0xf6}, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !report.Successful {
-		t.Fatalf("manual sample report has failures: %+v", report.Failures)
-	}
-	want := Outcome{
-		GeneratedTotal:                    2,
-		GeneratedDecodedReencodedExpected: 1,
-		GeneratedDecodedReencodedActual:   1,
-		GeneratedMustBeRejectedExpected:   1,
-		GeneratedMustBeRejectedActual:     1,
-		ZapMustBeRejectedExpected:         len(ruleNames()),
-		ZapMustBeRejectedActual:           len(ruleNames()),
-	}
-	if report.Totals != want {
-		t.Fatalf("totals = %+v, want %+v", report.Totals, want)
-	}
-	if report.SchemaVersion != schemaVersion || report.Scenario != scenario || report.GeneratedAt.IsZero() {
-		t.Fatalf("report schema metadata is incomplete: %+v", report)
-	}
-	if report.GeneratedAt.Location() != time.UTC {
-		t.Fatalf("generated_at location = %s, want UTC", report.GeneratedAt.Location())
-	}
-	data, err := json.Marshal(report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"version", "scenario", "generated_at", "corpus", "protocol_version", "totals", "rules"} {
-		if _, ok := fields[field]; !ok {
-			t.Errorf("serialized report has no required field %q", field)
-		}
-	}
-}
-
-func TestGenerateReportRejectsUnknownConwayRule(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	unknownSample := filepath.Join(corpus, "unknown_rule", "invalid-zap-1", "input.input.cbor")
-	if err := os.MkdirAll(filepath.Dir(unknownSample), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unknownSample, []byte{0xff}, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := generateReport(corpus, testCorpusRevision, "")
-	if err == nil || !strings.Contains(err.Error(), "unknown Conway rule directory") {
-		t.Fatalf("GenerateReport error = %v, want unknown rule directory", err)
-	}
-}
-
-func TestGenerateReportRejectsEmptyConwayRule(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	emptySample := filepath.Join(
-		corpus,
-		"credential",
-		"invalid-zap-1",
-		"complete.input.cbor",
-	)
-	if err := os.Remove(emptySample); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := generateReport(corpus, testCorpusRevision, "")
-	if err == nil || !strings.Contains(err.Error(), "contains no CBOR samples") {
-		t.Fatalf("GenerateReport error = %v, want empty rule directory", err)
-	}
-}
-
-func TestGenerateReportRejectsSampleSymlink(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	validDir := filepath.Join(corpus, "credential", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(root, "outside.cbor")
-	if err := os.WriteFile(outside, valid, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(validDir, "escape.input.cbor")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(validDir, "escape.expected.cbor"),
-		valid,
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Successful {
-		t.Fatal("report accepted a sample symlink escaping the corpus")
-	}
-	if len(report.Failures) != 1 || report.Failures[0].Class != sampleUnreadable {
-		t.Fatalf("failures = %+v, want one unreadable sample", report.Failures)
-	}
-}
-
-func TestGenerateReportRejectsOversizedSample(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway")
-	makeCompleteCorpus(t, corpus)
-	validDir := filepath.Join(corpus, "credential", "valid")
-	if err := os.MkdirAll(validDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	inputPath := filepath.Join(validDir, "oversized.input.cbor")
-	if err := os.WriteFile(inputPath, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(inputPath, maxSampleBytes+1); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(validDir, "oversized.expected.cbor"),
-		[]byte{0xf6},
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Successful {
-		t.Fatal("report accepted an oversized sample")
-	}
-	if len(report.Failures) != 1 ||
-		report.Failures[0].Class != sampleUnreadable ||
-		!strings.Contains(report.Failures[0].Reason, "sample limit") {
-		t.Fatalf("failures = %+v, want one sample-size failure", report.Failures)
-	}
-}
-
-func TestGenerateReportRejectsInvalidCorpusRevision(t *testing.T) {
-	t.Parallel()
-	_, err := GenerateReport(t.TempDir(), "main")
-	if err == nil || !strings.Contains(err.Error(), "full commit SHA") {
-		t.Fatalf("GenerateReport error = %v, want full commit SHA error", err)
-	}
-}
-
-func TestGenerateReportRequiresRecordedCorpusInventory(t *testing.T) {
-	t.Parallel()
-	_, err := GenerateReport(t.TempDir(), testCorpusRevision)
-	if err == nil || !strings.Contains(err.Error(), "no Conway corpus inventory is recorded") {
-		t.Fatalf("GenerateReport error = %v, want missing corpus inventory error", err)
-	}
-}
-
-func TestGenerateReportClassifiesAcceptedMutation(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	corpus := filepath.Join(root, "conway-123-100")
-	makeCompleteCorpus(t, corpus)
-	mutationDir := filepath.Join(corpus, "credential", "invalid", "zap-1")
-	if err := os.MkdirAll(mutationDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	valid, err := hex.DecodeString(
-		"8200581c00000000000000000000000000000000000000000000000000000000",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(mutationDir, "accepted.cbor"), valid, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	report, err := generateReport(corpus, testCorpusRevision, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Successful {
-		t.Fatal("report marked an accepted invalid sample successful")
-	}
-	if len(report.Failures) != 1 {
-		t.Fatalf("failure count = %d, want 1", len(report.Failures))
-	}
-	failure := report.Failures[0]
-	if failure.Class != decodeSucceeded {
-		t.Fatalf("failure class = %q, want %q", failure.Class, decodeSucceeded)
-	}
-	if failure.Sample != "credential/invalid/zap-1/accepted" {
-		t.Fatalf("failure sample = %q", failure.Sample)
-	}
-}
-
-func TestReportJSONPinsDatasetCommit(t *testing.T) {
-	t.Parallel()
-
-	data, err := json.Marshal(Report{DatasetCommit: testCorpusRevision})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fields map[string]any
-	if err := json.Unmarshal(data, &fields); err != nil {
-		t.Fatal(err)
-	}
-	if got := fields["dataset_commit"]; got != testCorpusRevision {
-		t.Fatalf("dataset_commit = %v, want %q", got, testCorpusRevision)
-	}
-	if _, ok := fields["corpus_revision"]; ok {
-		t.Fatal("report still emits corpus_revision")
 	}
 }
