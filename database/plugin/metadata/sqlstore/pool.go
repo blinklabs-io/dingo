@@ -3354,6 +3354,66 @@ ORDER BY p.added_slot DESC, COALESCE(tx.block_index, 0) DESC,
          COALESCE(c.cert_index, 0) DESC, p.registration_index DESC,
          p.id DESC`
 
+// HasPoolRegistrationByStakeCredential reports whether any retained pool
+// registration names the stake credential as its reward account or, for a key
+// credential, as an owner. Owners are always key hashes. Neither column is
+// indexed; the lookup runs only for stake credentials with no account and no
+// output, over a table holding one row per pool certificate.
+func (s *Store) HasPoolRegistrationByStakeCredential(
+	credentialTag uint8,
+	stakingKey []byte,
+	txn types.Txn,
+) (bool, error) {
+	if len(stakingKey) == 0 {
+		return false, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	queries := []struct {
+		query string
+		args  []any
+	}{{
+		query: `
+SELECT 1
+FROM pool_registration
+WHERE reward_account_credential_tag = ? AND reward_account = ?
+LIMIT 1`,
+		args: []any{credentialTag, stakingKey},
+	}}
+	if credentialTag == 0 {
+		queries = append(queries, struct {
+			query string
+			args  []any
+		}{
+			query: `
+SELECT 1
+FROM pool_registration_owner
+WHERE key_hash = ?
+LIMIT 1`,
+			args: []any{stakingKey},
+		})
+	}
+	for _, q := range queries {
+		var found int
+		err := db.QueryRowContext(
+			ctx, s.dialect.Rebind(q.query), q.args...,
+		).Scan(&found)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf(
+				"find pool registration by stake credential: %w",
+				err,
+			)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // GetPoolRegistrations reconstructs the ledger certificates for a pool.
 func (s *Store) GetPoolRegistrations(
 	poolKeyHash lcommon.PoolKeyHash,

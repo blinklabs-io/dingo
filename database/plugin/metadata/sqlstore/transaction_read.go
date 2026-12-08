@@ -1030,17 +1030,9 @@ func (s *Store) GetAddressTransactionsByCredential(
 	if err != nil {
 		return nil, err
 	}
-	query, args := addressTransactionRangeQuery(
-		credentialTag,
-		stakingKey,
-		from,
-		to,
+	query, args := accountTransactionsQuery(
+		credentialTag, stakingKey, order, from, to,
 	)
-	if strings.EqualFold(order, "asc") {
-		query += " ORDER BY at.slot ASC, at.tx_index ASC, at.payment_key ASC"
-	} else {
-		query += " ORDER BY at.slot DESC, at.tx_index DESC, at.payment_key DESC"
-	}
 	query, args = addLimitOffset(query, args, limit, offset)
 	rows, err := db.QueryContext(
 		ctx,
@@ -1062,6 +1054,7 @@ func (s *Store) GetAddressTransactionsByCredential(
 		)
 		if err := rows.Scan(
 			&row.PaymentKey,
+			&row.PaymentScript,
 			&row.TxHash,
 			&txSlot,
 			&txIndex,
@@ -1111,6 +1104,80 @@ func (s *Store) CountAddressTransactionsByCredential(
 		)
 	}
 	return count, nil
+}
+
+// accountTransactionsQuery returns the unpaged query for an account's
+// address-transaction rows in Blockfrost order.
+func accountTransactionsQuery(
+	credentialTag uint8,
+	stakingKey []byte,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) (string, []any) {
+	direction := "DESC"
+	if strings.EqualFold(order, "asc") {
+		direction = "ASC"
+	}
+	// Blockfrost orders the addresses of one transaction by db-sync's
+	// address id, that is by when each address was first paid: its first
+	// association row, then its output index in that transaction for
+	// addresses first paid together. A key and a script payment credential
+	// sharing hash bytes are distinct addresses, so payment_script is part of
+	// the address throughout. The window reads the account's rows once
+	// on idx_addr_tx_stake_position. Joining a first-seen row back by payment
+	// key instead lets the planner probe idx_addr_tx_payment_position, which
+	// for a script payment key reads every account staking under it. The
+	// output-index lookup filters utxo on tx_id alone and matches the address
+	// inside the aggregate for the same reason: an equality on payment_key or
+	// the staking columns lets the planner pick their indexes instead.
+	query := `
+WITH account_rows AS (
+  SELECT at.payment_key, at.payment_script, at.slot, at.tx_index,
+         at.transaction_id,
+         FIRST_VALUE(at.slot) OVER w AS first_slot,
+         FIRST_VALUE(at.tx_index) OVER w AS first_tx_index,
+         FIRST_VALUE(at.transaction_id) OVER w AS first_tx_id
+  FROM address_transaction at
+  WHERE at.credential_tag = ? AND at.staking_key = ?`
+	args := []any{credentialTag, stakingKey}
+	// The upper bound applies before the window: a later row never changes
+	// a retained row's first appearance, so leaving it out of the window
+	// spares computing first-seen values for the rest of the history. The
+	// lower bound stays outside, because earlier rows decide first
+	// appearance.
+	if to != nil {
+		query += " AND (at.slot, at.tx_index) <= (?, ?)"
+		args = append(args, to.Slot, to.TxIndex)
+	}
+	query += `
+  WINDOW w AS (
+    PARTITION BY at.payment_key, at.payment_script
+    ORDER BY at.slot ASC, at.tx_index ASC
+  )
+)
+SELECT ar.payment_key, ar.payment_script, th.hash, ar.slot, ar.tx_index, ` +
+		appliedBlockHashSQL("tx") + `
+FROM account_rows ar
+JOIN "transaction" th ON th.id = ar.transaction_id
+JOIN applied_transaction tx ON tx.tx_id = th.id
+WHERE 1 = 1`
+	if from != nil {
+		query += " AND (ar.slot, ar.tx_index) >= (?, ?)"
+		args = append(args, from.Slot, from.TxIndex)
+	}
+	query += `
+ORDER BY ar.slot ` + direction + `, ar.tx_index ` + direction +
+		`, ar.first_slot ` + direction + `, ar.first_tx_index ` + direction +
+		`, COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
+     AND u.staking_key = ? AND u.payment_key = ar.payment_key
+     AND u.payment_script = ar.payment_script
+     THEN u.output_idx END)
+   FROM utxo u WHERE u.tx_id = ar.first_tx_id), 0) ` +
+		direction + `, ar.payment_key ` + direction +
+		`, ar.payment_script ` + direction
+	args = append(args, credentialTag, stakingKey)
+	return query, args
 }
 
 func addressTransactionRangeQuery(

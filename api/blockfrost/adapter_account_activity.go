@@ -57,13 +57,15 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	}
 
 	// A stake credential's UTxO set is matched entirely by SQL (payment_key
-	// is irrelevant; staking_key alone is exact), so it does not need the
+	// is irrelevant; staking_key with its credential tag is exact, the tag
+	// keeping a key account apart from a script account with the same
+	// hash), so it does not need the
 	// CBOR-based exact-address filtering that AddressUTXOs does. That makes
 	// a cheap SQL COUNT and a LIMIT/OFFSET-bound fetch safe: unlike
 	// AddressUTXOs, this query never has to materialize the full UTxO
 	// history to page or total a large stake account.
 	addressPatterns := []models.UtxoAddressPattern{
-		{DelegationPart: stakeKey},
+		{DelegationPart: stakeKey, DelegationTag: &credentialTag},
 	}
 	total, err := a.db().
 		CountUtxosByAddressWithOrdering(
@@ -316,26 +318,6 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 		)
 	}
 
-	// Resolve the payment-credential script/key bit only for the distinct
-	// payment keys on this page (<= len(rows)), not the credential's full
-	// history.
-	paymentKeys := make(map[string][]byte, len(rows))
-	for _, row := range rows {
-		paymentKeys[hex.EncodeToString(row.PaymentKey)] = row.PaymentKey
-	}
-	keyList := make([][]byte, 0, len(paymentKeys))
-	for _, key := range paymentKeys {
-		keyList = append(keyList, key)
-	}
-	scriptFlags, err := a.db().
-		GetUtxoPaymentScriptByCredential(ctx, credentialTag, stakeKey, keyList, nil)
-	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"resolve account transaction payment credential types: %w",
-			err,
-		)
-	}
-
 	blockNumbers := make(map[string]uint64, len(rows))
 	ret := make([]AccountTransactionInfo, 0, len(rows))
 	for _, row := range rows {
@@ -365,11 +347,10 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 			)
 		}
 
-		// A payment key with no matching UTxO row (should not happen: every
-		// address_transaction row is sourced from a UTxO row) defaults to
-		// key-hash, matching the fallback used elsewhere.
+		// The row's own payment_script names the address: a key and a
+		// script credential may share hash bytes.
 		addressType := credentialTag << 1
-		if scriptFlags[hex.EncodeToString(row.PaymentKey)] {
+		if row.PaymentScript {
 			addressType |= 1
 		}
 		addr, err := lcommon.NewAddressFromParts(

@@ -89,6 +89,29 @@ func (d *Database) GetPool(
 	return ret, nil
 }
 
+// HasPoolRegistrationByStakeCredential reports whether any retained pool
+// registration names the stake credential as its reward account or, for a key
+// credential, as an owner.
+func (d *Database) HasPoolRegistrationByStakeCredential(
+	ctx context.Context,
+	credentialTag uint8,
+	stakingKey []byte,
+	txn *Txn,
+) (bool, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("HasPoolRegistrationByStakeCredential"); err != nil {
+		return false, err
+	}
+	return d.metadata.HasPoolRegistrationByStakeCredential(
+		credentialTag,
+		stakingKey,
+		txn.Metadata(),
+	)
+}
+
 // ImportPool upserts a pool and creates a registration record. A supplied txn
 // must be writable and include a metadata handle. When txn is nil a write
 // transaction is opened, committed on success and rolled back on error via

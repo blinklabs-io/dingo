@@ -2827,6 +2827,16 @@ func accountDrepID(credential []byte, drepType uint64) *string {
 	if len(credential) == 0 && drepType == models.DrepTypeAddrKeyHash {
 		return nil
 	}
+	// gouroboros renders these as drep_abstain/drep_no_confidence, which
+	// Blockfrost neither returns nor accepts.
+	switch drepType {
+	case models.DrepTypeAlwaysAbstain:
+		id := "drep_always_abstain"
+		return &id
+	case models.DrepTypeAlwaysNoConfidence:
+		id := "drep_always_no_confidence"
+		return &id
+	}
 	// DrepType is a small ledger enum (0-3); guard the narrowing
 	// conversion so gosec is satisfied and an out-of-range value
 	// degrades to "no DRep" rather than wrapping negative.
@@ -3116,24 +3126,32 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 		if err != nil {
 			return nil, 0, err
 		}
-		// This response has no representation for an unknown deposit, so a
-		// NULL keeps rendering as "0" rather than changing the Blockfrost
-		// wire format. The recorded-versus-unknown distinction matters to
-		// value conservation, not here.
-		var deposit uint64
-		if row.Deposit != nil {
-			deposit = *row.Deposit
-		}
 		ret = append(ret, AccountRegistrationHistoryInfo{
 			TxHash:      hex.EncodeToString(row.TxHash),
 			Action:      row.Action,
-			Deposit:     strconv.FormatUint(deposit, 10),
+			Deposit:     accountRegistrationDeposit(row.Action, row.Deposit),
 			TxSlot:      txSlot,
 			BlockTime:   blockTime,
 			BlockHeight: blockHeight,
 		})
 	}
 	return ret, total, nil
+}
+
+// accountRegistrationDeposit renders a registration history row's deposit.
+// Blockfrost reports null for every deregistration, including a Conway one
+// that states its refund. A registration whose deposit was not recorded
+// renders as "0": null on a registration row would read as a deregistration.
+func accountRegistrationDeposit(action string, deposit *uint64) *string {
+	if action == "deregistered" {
+		return nil
+	}
+	var amount uint64
+	if deposit != nil {
+		amount = *deposit
+	}
+	ret := strconv.FormatUint(amount, 10)
+	return &ret
 }
 
 // blockfrostRewardTypes is the allow-list of reward types dingo produces:
