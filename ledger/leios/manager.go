@@ -3995,7 +3995,13 @@ func (m *VoteManager) handleChainBlock(evt chain.ChainBlockEvent) {
 		return
 	}
 	header := block.Header()
-	rbHash := lcommon.NewBlake2b256(header.Hash().Bytes())
+	// The chain point carries the configured ranking-block identity; the
+	// header's own hash is always the body-and-signature form, which differs
+	// on full-CBOR networks.
+	if len(evt.Point.Hash) != len(lcommon.Blake2b256{}) {
+		return
+	}
+	rbHash := lcommon.NewBlake2b256(evt.Point.Hash)
 	issuer := lcommon.PoolKeyHash(header.IssuerVkey().Hash())
 	announcer, ok := header.(interface {
 		LeiosAnnouncement() (lcommon.Blake2b256, uint64, bool)
