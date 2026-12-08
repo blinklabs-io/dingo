@@ -90,7 +90,12 @@ func TestRulePredicatesNameTypedLedgerFailures(t *testing.T) {
 					wrapped.err,
 				)
 				if !slices.Contains(got, tc.want) {
-					t.Fatalf("rulePredicates(%v) = %v, want %s", wrapped.err, got, tc.want)
+					t.Fatalf(
+						"rulePredicates(%v) = %v, want %s",
+						wrapped.err,
+						got,
+						tc.want,
+					)
 				}
 			})
 		}
@@ -102,7 +107,10 @@ func TestRulePredicatesIgnoreOtherFailures(t *testing.T) {
 	got := rulePredicates(
 		&conway.ConwayTransaction{},
 		mockledger.NewLedgerStateBuilder().Build(),
-		errors.Join(errors.New("another rule"), conway.DRepNotRegisteredError{}),
+		errors.Join(
+			errors.New("another rule"),
+			conway.DRepNotRegisteredError{},
+		),
 	)
 	if len(got) != 0 {
 		t.Fatalf("rulePredicates named %v for a failure it does not map", got)
@@ -143,7 +151,9 @@ func TestMissingDatumPredicateSeparatesTheTwoRules(t *testing.T) {
 	}
 }
 
-func TestProposalNetworkPredicatesSeparateReturnAndWithdrawalAccounts(t *testing.T) {
+func TestProposalNetworkPredicatesSeparateReturnAndWithdrawalAccounts(
+	t *testing.T,
+) {
 	t.Parallel()
 	const ledgerNetwork = 0
 	account := func(network uint8) common.Address {
@@ -187,8 +197,14 @@ func TestProposalNetworkPredicatesSeparateReturnAndWithdrawalAccounts(t *testing
 				mockledger.NewLedgerStateBuilder().Build(),
 				conway.WrongNetworkProposalAddressError{NetId: ledgerNetwork},
 			)
-			if slices.Contains(got, "ProposalProcedureNetworkIdMismatch") != tc.wantReturn ||
-				slices.Contains(got, "TreasuryWithdrawalsNetworkIdMismatch") != tc.wantWithdrawal {
+			if slices.Contains(
+				got,
+				"ProposalProcedureNetworkIdMismatch",
+			) != tc.wantReturn ||
+				slices.Contains(
+					got,
+					"TreasuryWithdrawalsNetworkIdMismatch",
+				) != tc.wantWithdrawal {
 				t.Fatalf(
 					"rulePredicates = %v, want return=%t withdrawal=%t",
 					got, tc.wantReturn, tc.wantWithdrawal,
@@ -225,7 +241,12 @@ func TestUntypedLedgerFailuresMapByMessage(t *testing.T) {
 			}
 			got, ok := observedLedgerResult("rejected: " + tc.message)
 			if !ok || got != tc.predicate {
-				t.Fatalf("observedLedgerResult = %q, %v; want %s", got, ok, tc.predicate)
+				t.Fatalf(
+					"observedLedgerResult = %q, %v; want %s",
+					got,
+					ok,
+					tc.predicate,
+				)
 			}
 		})
 	}

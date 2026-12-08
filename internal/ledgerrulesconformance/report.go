@@ -619,27 +619,69 @@ var typedRulePredicates = []struct {
 }{
 	{"MaxTxSizeUTxO", isErrorType[shelley.MaxTxSizeUtxoError]},
 	{"ExUnitsTooBigUTxO", isErrorType[alonzo.ExUnitsTooBigUtxoError]},
-	{"ProposalProceduresFieldNotSupported", isErrorType[conway.ProposalProceduresWithPlutusV1V2Error]},
-	{"TreasuryDonationFieldNotSupported", isErrorType[conway.TreasuryDonationWithPlutusV1V2Error]},
-	{"VotingProceduresFieldNotSupported", isErrorType[conway.VotingProceduresWithPlutusV1V2Error]},
-	{"CurrentTreasuryFieldNotSupported", isErrorType[conway.CurrentTreasuryValueWithPlutusV1V2Error]},
-	{"InlineDatumsNotSupported", isErrorType[common.InlineDatumsNotSupportedError]},
+	{
+		"ProposalProceduresFieldNotSupported",
+		isErrorType[conway.ProposalProceduresWithPlutusV1V2Error],
+	},
+	{
+		"TreasuryDonationFieldNotSupported",
+		isErrorType[conway.TreasuryDonationWithPlutusV1V2Error],
+	},
+	{
+		"VotingProceduresFieldNotSupported",
+		isErrorType[conway.VotingProceduresWithPlutusV1V2Error],
+	},
+	{
+		"CurrentTreasuryFieldNotSupported",
+		isErrorType[conway.CurrentTreasuryValueWithPlutusV1V2Error],
+	},
+	{
+		"InlineDatumsNotSupported",
+		isErrorType[common.InlineDatumsNotSupportedError],
+	},
 	{"PPViewHashesDontMatch", isErrorType[common.ScriptDataHashMismatchError]},
 	{"PPViewHashesDontMatch", isErrorType[common.MissingScriptDataHashError]},
-	{"PPViewHashesDontMatch", isErrorType[common.ExtraneousScriptDataHashError]},
+	{
+		"PPViewHashesDontMatch",
+		isErrorType[common.ExtraneousScriptDataHashError],
+	},
 	{"MissingRedeemers", isErrorType[common.MissingRedeemerForScriptError]},
 	{"ExtraRedeemers", isErrorType[common.ExtraRedeemerError]},
 	{"ExtraRedeemers", isErrorType[common.ExtraneousRedeemerError]},
-	{"NotAllowedSupplementalDatums", isErrorType[common.NotAllowedSupplementalDatumsError]},
-	{"ScriptWitnessNotValidatingUTXOW", isErrorType[conway.NativeScriptFailedError]},
+	{
+		"NotAllowedSupplementalDatums",
+		isErrorType[common.NotAllowedSupplementalDatumsError],
+	},
+	{
+		"ScriptWitnessNotValidatingUTXOW",
+		isErrorType[conway.NativeScriptFailedError],
+	},
 	{"MissingCostModel", isErrorType[common.MissingCostModelError]},
-	{"MalformedProposal", isErrorType[conway.ProtocolParameterUpdateEmptyError]},
-	{"MalformedProposal", isErrorType[conway.ProtocolParameterUpdateFieldZeroError]},
+	{
+		"MalformedProposal",
+		isErrorType[conway.ProtocolParameterUpdateEmptyError],
+	},
+	{
+		"MalformedProposal",
+		isErrorType[conway.ProtocolParameterUpdateFieldZeroError],
+	},
 	{"MalformedProposal", isErrorType[conway.MalformedGovActionError]},
-	{"ExpirationEpochTooSmall", isErrorType[conway.CommitteeMemberAlreadyExpiredError]},
-	{"ConflictingCommitteeUpdate", isErrorType[conway.ConflictingCommitteeUpdateError]},
-	{"ProposalDepositIncorrect", isErrorType[conway.ProposalDepositIncorrectError]},
-	{"PoolMetadataHashTooBig", isErrorType[shelley.PoolMetadataHashTooBigError]},
+	{
+		"ExpirationEpochTooSmall",
+		isErrorType[conway.CommitteeMemberAlreadyExpiredError],
+	},
+	{
+		"ConflictingCommitteeUpdate",
+		isErrorType[conway.ConflictingCommitteeUpdateError],
+	},
+	{
+		"ProposalDepositIncorrect",
+		isErrorType[conway.ProposalDepositIncorrectError],
+	},
+	{
+		"PoolMetadataHashTooBig",
+		isErrorType[shelley.PoolMetadataHashTooBigError],
+	},
 }
 
 func isErrorType[T error](err error) bool {
@@ -681,7 +723,9 @@ func rulePredicates(
 	// One error covers a return account and a treasury withdrawal account on
 	// the wrong network.
 	if networkErr, ok := errors.AsType[conway.WrongNetworkProposalAddressError](err); ok {
-		predicates = append(predicates, proposalNetworkPredicates(tx, networkErr)...)
+		predicates = append(
+			predicates,
+			proposalNetworkPredicates(tx, networkErr)...)
 	}
 	return predicates
 }
@@ -705,7 +749,10 @@ func proposalNetworkPredicates(
 	var predicates []string
 	for _, proposal := range tx.ProposalProcedures() {
 		if proposal.RewardAccount().NetworkId() != err.NetId {
-			predicates = append(predicates, "ProposalProcedureNetworkIdMismatch")
+			predicates = append(
+				predicates,
+				"ProposalProcedureNetworkIdMismatch",
+			)
 		}
 		action, ok := proposal.GovAction().(*common.TreasuryWithdrawalGovAction)
 		if !ok || action == nil {
