@@ -94,7 +94,7 @@ func validitySlotTestTx(start, hereafter uint64) *conway.ConwayTransaction {
 }
 
 // validitySlotTestPaths runs a transaction through every mempool entry point
-// of the ledger: plain validation, the plain session, and the admission and
+// of the ledger: plain validation, the mempool session, and the admission and
 // revalidation sessions.
 func validitySlotTestPaths(
 	ls *LedgerState,
@@ -132,11 +132,8 @@ func validitySlotTestPaths(
 	}
 	return map[string]func(lcommon.Transaction) error{
 		"ValidateTx": ls.ValidateTx,
-		"ValidateTxWithOverlay": func(tx lcommon.Transaction) error {
-			return ls.ValidateTxWithOverlay(tx, nil, created, nil)
-		},
-		"WithTxValidationSession": func(tx lcommon.Transaction) error {
-			return ls.WithTxValidationSession(context.Background(), func(
+		"WithMempoolTxValidationSession": func(tx lcommon.Transaction) error {
+			return ls.WithMempoolTxValidationSession(context.Background(), func(
 				validate validateFunc,
 				_ func() bool,
 				_ func(func() error) (bool, error),
@@ -255,22 +252,47 @@ func TestMempoolRevalidationExpiresUpperBoundWithTip(t *testing.T) {
 	require.Truef(t, outside, "expired once the tip reaches tip+1: got %v", err)
 }
 
-// TestForgeValidationKeepsCurrentSlot requires block forging's unpinned
-// validation to keep judging at the current slot, the slot its block carries.
+// TestForgeValidationKeepsCurrentSlot requires the block builder's unpinned
+// fallbacks, ValidateTxWithOverlay and WithTxValidationSession, to keep
+// judging at the current slot, the slot its block carries.
 func TestForgeValidationKeepsCurrentSlot(t *testing.T) {
 	t.Parallel()
 	ls := newValiditySlotTestLedger(t)
-	err := ls.validateTxWithOverlay(
-		validitySlotTestTx(0, validitySlotTestTip+2),
-		txValidationForge,
-		nil,
-		nil,
-		nil,
-	)
-	_, outside := errors.AsType[allegra.OutsideValidityIntervalUpperBoundUtxoError](
-		err,
-	)
-	require.Truef(t, outside, "expired at the current slot: got %v", err)
+	created := map[utxoref.Key]lcommon.Utxo{
+		utxoref.ForInput(validitySlotTestInput): {
+			Id:     validitySlotTestInput,
+			Output: &shelley.ShelleyTransactionOutput{},
+		},
+	}
+	tx := validitySlotTestTx(0, validitySlotTestTip+2)
+	for name, validate := range map[string]func() error{
+		"ValidateTxWithOverlay": func() error {
+			return ls.ValidateTxWithOverlay(tx, nil, created, nil)
+		},
+		"WithTxValidationSession": func() error {
+			return ls.WithTxValidationSession(context.Background(), func(
+				validate func(
+					lcommon.Transaction,
+					map[utxoref.Key]struct{},
+					map[utxoref.Key]lcommon.Utxo,
+					*utxoref.StateOverlay,
+				) error,
+				_ func() bool,
+				_ func(func() error) (bool, error),
+			) error {
+				return validate(tx, nil, created, nil)
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := validate()
+			_, outside := errors.AsType[allegra.OutsideValidityIntervalUpperBoundUtxoError](
+				err,
+			)
+			require.Truef(t, outside, "expired at the current slot: got %v", err)
+		})
+	}
 }
 
 func TestTxValidationSnapshotNextLedgerSlot(t *testing.T) {

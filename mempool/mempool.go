@@ -258,6 +258,24 @@ type TxValidationSessionProvider interface {
 	) error) error
 }
 
+// MempoolTxValidationSessionProvider optionally pins a batch of validations
+// to one coherent ledger snapshot, judged at the slot after the applied tip.
+// When a validator implements it, the mempool uses it in place of
+// TxValidationSessionProvider, whose session judges at the forging slot.
+// LedgerState implements it.
+type MempoolTxValidationSessionProvider interface {
+	WithMempoolTxValidationSession(context.Context, func(
+		validate func(
+			tx gledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+	) error) error
+}
+
 // TxSizeLimitProvider optionally reports the MaxTxSize ledger validation
 // applies to a transaction of a given era, so admission can refuse an
 // oversized submission before constructing the ledger transaction, taking the
@@ -2392,14 +2410,39 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 			return fn(validate, stillCurrent, commitIfCurrent)
 		})
 	}
-	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
-		return provider.WithTxValidationSession(ctx, fn)
+	if withSession := m.plainTxValidationSession(); withSession != nil {
+		return withSession(ctx, fn)
 	}
 	return fn(
 		m.validator.ValidateTxWithOverlay,
 		func() bool { return true },
 		func(commit func() error) (bool, error) { return true, commit() },
 	)
+}
+
+// plainTxValidationSession returns the validator's session without a
+// resolver, preferring the one judged at the slot after the applied tip, or
+// nil when the validator offers no session.
+func (m *Mempool) plainTxValidationSession() func(
+	context.Context,
+	func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]lcommon.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+	) error,
+) error {
+	if provider, ok := m.validator.(MempoolTxValidationSessionProvider); ok {
+		return provider.WithMempoolTxValidationSession
+	}
+	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
+		return provider.WithTxValidationSession
+	}
+	return nil
 }
 
 // withResolvingTxValidationSession runs an admission's validation session,
@@ -2427,8 +2470,9 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 	if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
 		return provider.WithResolvingTxValidationSession(ctx, fn)
 	}
-	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
-		return provider.WithTxValidationSession(ctx, func(
+	withSession := m.plainTxValidationSession()
+	if withSession != nil {
+		return withSession(ctx, func(
 			validate func(
 				gledger.Transaction,
 				map[utxoref.Key]struct{},

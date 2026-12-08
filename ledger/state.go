@@ -15844,7 +15844,37 @@ func (ls *LedgerState) beginTxValidationTransition() func() {
 	}
 }
 
+// WithTxValidationSession runs fn in a validation session at the slot a block
+// forged now would carry: the current wall-clock slot, or the tip when the
+// clock is behind it. It is the block builder's fallback when no pinned
+// session applies; the mempool uses WithMempoolTxValidationSession.
 func (ls *LedgerState) WithTxValidationSession(ctx context.Context,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+	) error,
+) error {
+	return ls.withTxValidationSession(ctx, nil, nil, false, false, nil, func(
+		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		_ txValidationApplyFunc,
+	) error {
+		return fn(validate, stillCurrent, commitIfCurrent)
+	})
+}
+
+// WithMempoolTxValidationSession runs fn in a validation session at the slot
+// after the applied tip, ticked into the next epoch when that slot opens it,
+// as the reference mempool re-validates its transactions against a new
+// ledger state.
+func (ls *LedgerState) WithMempoolTxValidationSession(ctx context.Context,
 	fn func(
 		validate func(
 			tx ledger.Transaction,
@@ -16840,8 +16870,8 @@ func (ls *LedgerState) ValidateTx(
 // ValidateTxWithOverlay runs ledger validation with a UTxO overlay from pending
 // mempool transactions. consumedUtxos contains inputs already spent by pending TXs
 // (double-spend check), createdUtxos contains outputs created by pending TXs
-// (dependent TX chaining). Both may be nil for no overlay. The validity
-// interval is judged at the slot after the applied tip.
+// (dependent TX chaining). Both may be nil for no overlay. It validates at
+// the slot a block forged now would carry, like WithTxValidationSession.
 func (ls *LedgerState) ValidateTxWithOverlay(
 	tx lcommon.Transaction,
 	consumedUtxos map[utxoref.Key]struct{},
@@ -16849,7 +16879,7 @@ func (ls *LedgerState) ValidateTxWithOverlay(
 	accounts *utxoref.StateOverlay,
 ) error {
 	return ls.validateTxWithOverlay(
-		tx, txValidationMempool, consumedUtxos, createdUtxos, accounts,
+		tx, txValidationForge, consumedUtxos, createdUtxos, accounts,
 	)
 }
 
