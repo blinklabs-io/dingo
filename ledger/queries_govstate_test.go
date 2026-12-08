@@ -756,3 +756,47 @@ func TestQueryShelleyGovStateWalksTheJournalOncePerRead(t *testing.T) {
 	require.LessOrEqual(t, visited, uint64(10*accounts),
 		"GetGovState walked the state journal once per account")
 }
+
+// TestDRepDelegatorsAtSlotUseLedgerCredentialOrder checks the as-of delegator
+// read lists a DRep's delegators in the ledger's Credential order, script
+// hashes before key hashes, whatever their key bytes.
+func TestDRepDelegatorsAtSlotUseLedgerCredentialOrder(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	drep := repeatedBytes(28, 0xd0)
+	keyHash := repeatedBytes(28, 0x01)
+	scriptHash := repeatedBytes(28, 0xff)
+	delegator := func(tag uint8, key []byte) AccountChange {
+		return AccountChange{Slot: 10, Account: models.Account{
+			StakingKey: key, CredentialTag: tag, Active: true,
+			CreatedSlot: 10, AddedSlot: 10,
+			Drep: drep, DrepType: models.DrepTypeAddrKeyHash,
+		}}
+	}
+	fxSeed(t, db, LedgerChanges{
+		DReps: []DRepChange{{Slot: 10, Drep: models.Drep{
+			Credential: drep, Active: true, AddedSlot: 10, ExpiryEpoch: 20,
+		}}},
+		Accounts: []AccountChange{
+			delegator(0, keyHash),
+			delegator(1, scriptHash),
+		},
+	})
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
+	fxCommitAt(t, db, tip, LedgerChanges{})
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+
+	got, err := ls.ledgerDB().GetDRepDelegatorsAtSlot(
+		t.Context(), nil, 100, nil,
+	)
+	require.NoError(t, err)
+	refs := got[models.NewStakeCredentialRef(0, drep).MapKey()]
+	require.Equal(t, []models.StakeCredentialRef{
+		models.NewStakeCredentialRef(1, scriptHash),
+		models.NewStakeCredentialRef(0, keyHash),
+	}, refs)
+}
