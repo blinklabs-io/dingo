@@ -317,3 +317,48 @@ func TestWriterCommitsPrecomputeChunksBeforeTheBoundaryBatch(t *testing.T) {
 		require.Equal(t, "1", v, "chunk %d was not committed", i)
 	}
 }
+
+// A batch that passes the reward update window and then crosses the boundary
+// judges the window by its own last block before the boundary, not by the
+// previous batch's tip: the chunks run ahead of it only once the window is
+// passed, so a stale tip leaves the whole round to the rollover transaction.
+func TestWriterJudgesThePrecomputeWindowByTheBatchBeforeTheBoundary(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview", cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	store := newTestStore(t)
+	require.NoError(t, store.Database().SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 86400, nil,
+	))
+	deriver, err := NewDeriver(store.Database(), DeriveConfig{NodeConfig: cfg})
+	require.NoError(t, err)
+
+	chain := newFakeChain(0, "a")
+	prev := []byte(nil)
+	for i, slot := range []uint64{10, 70_000, 86_410} {
+		b := mkBlock(uint64(i), prev, "a")
+		b.Slot = slot
+		chain.canonical = append(chain.canonical, b)
+		chain.stored[string(b.Hash)] = b
+		prev = b.Hash
+	}
+	// One batch holds every block, so the window is passed inside the batch
+	// that crosses the boundary.
+	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 3).WithDeriver(deriver)
+	var tips []uint64
+	w.precomputeStep = func(_ context.Context, txn *database.Txn) (bool, error) {
+		tip, err := deriver.ldb.GetTip(txn)
+		if err != nil {
+			return false, err
+		}
+		tips = append(tips, tip.Point.Slot)
+		return false, nil
+	}
+	// The fake block that opens epoch 1 cannot be derived, so the crossing
+	// batch fails after the chunks ran ahead of it.
+	require.Error(t, w.CatchUp(t.Context()))
+	require.Equal(t, []uint64{70_000}, tips,
+		"the window was not judged by the last block before the boundary")
+}

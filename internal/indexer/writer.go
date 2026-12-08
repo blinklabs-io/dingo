@@ -1032,6 +1032,14 @@ func (w *Writer) precomputeBeforeBoundary(
 	if err != nil || n == len(blocks) {
 		return err
 	}
+	// The reward update window is judged by the tip, which is still the
+	// previous batch's last block. The blocks ahead of the boundary are
+	// indexed in the crossing batch's transaction, so judge it by the last
+	// of them, or a batch that passes the window there runs no chunk here.
+	// The crossing batch's BeginBatch clears the tip again.
+	if n > 0 {
+		w.derive.Indexed(blocks[n-1])
+	}
 	for {
 		pending := false
 		txn := w.store.Database().Transaction(ctx, true)
