@@ -1158,6 +1158,7 @@ func decideRatification(
 		}
 		dist := spoDistributionEntries(spoState.Dist)
 		verdicts.BoundarySnapshot.SPODistribution = &dist
+		verdicts.BoundarySnapshot.SPODistributionDelegated = true
 	}
 	verdicts.BoundarySnapshot.RatificationTreasury = ratificationTreasuryRemaining
 	verdicts.BoundarySnapshot.Ratified = governanceActionRefs(verdicts.Ratified)

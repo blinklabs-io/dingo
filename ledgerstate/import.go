@@ -4397,6 +4397,7 @@ func importGovernanceBoundarySnapshot(
 		spoDistribution = append(spoDistribution, entry)
 	}
 	snapshot.SPODistribution = &spoDistribution
+	snapshot.SPODistributionDelegated = true
 	for _, action := range parsed.RatifiedGovActionIds {
 		snapshot.Ratified = append(snapshot.Ratified, models.GovernanceActionRef{
 			TxHash:      append([]byte(nil), action.TxHash...),

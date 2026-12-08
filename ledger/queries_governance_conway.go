@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -255,9 +256,11 @@ func (ls *LedgerState) queryShelleySPOStakeDistr(
 // snapshot. A boundary that recorded none while a proposal was pending is
 // refused.
 //
-// A recorded distribution may hold registered pools nobody delegated to,
-// at zero stake, which the ledger's distribution leaves out; a zero-stake
-// entry is kept only when the mark snapshot shows a delegator.
+// A distribution recorded before SPODistributionDelegated lists registered
+// pools nobody delegated to at zero stake, which the ledger's distribution
+// leaves out; such a zero-stake entry is kept only when the mark snapshot
+// shows a delegator, and without the mark rows the query is refused rather
+// than guessed.
 func (ls *LedgerState) pulserPoolDistribution(
 	ctx context.Context,
 	name string,
@@ -277,18 +280,30 @@ func (ls *LedgerState) pulserPoolDistribution(
 			distr[hash] = entry.Stake
 			unstaked = unstaked || entry.Stake == 0
 		}
-		if !unstaked {
+		if snapshot.SPODistributionDelegated || !unstaked {
 			return distr, nil
 		}
-		mark, err := ls.govStatePoolDistribution(epoch, txn)
+		rows, err := ls.boundaryMarkRows(epoch, txn)
 		if err != nil {
 			if errors.Is(err, ErrQueryNotAnswered) {
 				return nil, queryNotAnswered(name, missingBoundaryPoolSnapshot)
 			}
 			return nil, err
 		}
+		// The record lists every pool registered at the boundary, so a mark
+		// snapshot with no rows is one no longer held, not an empty one.
+		if len(rows) == 0 {
+			return nil, queryNotAnswered(name, missingBoundaryPoolDelegators)
+		}
+		delegated := make(map[ledger.Blake2b224]struct{}, len(rows))
+		for _, row := range rows {
+			if governance.InPoolDistribution(row) &&
+				len(row.PoolKeyHash) == len(ledger.Blake2b224{}) {
+				delegated[ledger.Blake2b224(row.PoolKeyHash)] = struct{}{}
+			}
+		}
 		for pool, stake := range distr {
-			if _, delegated := mark[pool]; stake == 0 && !delegated {
+			if _, ok := delegated[pool]; stake == 0 && !ok {
 				delete(distr, pool)
 			}
 		}

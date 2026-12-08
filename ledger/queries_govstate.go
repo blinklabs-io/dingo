@@ -688,6 +688,28 @@ func (ls *LedgerState) govStatePoolDistribution(
 	epoch models.Epoch,
 	txn ledgerdb.Txn,
 ) (map[ledger.Blake2b224]uint64, error) {
+	rows, err := ls.boundaryMarkRows(epoch, txn)
+	if err != nil {
+		return nil, err
+	}
+	pools := make(map[ledger.Blake2b224]uint64, len(rows))
+	for _, row := range rows {
+		if !governance.InPoolDistribution(row) ||
+			len(row.PoolKeyHash) != len(ledger.Blake2b224{}) {
+			continue
+		}
+		pools[ledger.Blake2b224(row.PoolKeyHash)] = uint64(row.TotalStake)
+	}
+	return pools, nil
+}
+
+// boundaryMarkRows returns the mark pool stake snapshot rows the boundary
+// that opened epoch captured, refusing the query while a background job
+// still writes them.
+func (ls *LedgerState) boundaryMarkRows(
+	epoch models.Epoch,
+	txn ledgerdb.Txn,
+) ([]*models.PoolStakeSnapshot, error) {
 	pending, err := loadPendingRatification(ls.ledgerDB(), txn)
 	if err != nil {
 		return nil, err
@@ -705,13 +727,5 @@ func (ls *LedgerState) govStatePoolDistribution(
 			"get mark pool stake snapshot of epoch %d: %w", epoch.EpochId, err,
 		)
 	}
-	pools := make(map[ledger.Blake2b224]uint64, len(rows))
-	for _, row := range rows {
-		if !governance.InPoolDistribution(row) ||
-			len(row.PoolKeyHash) != len(ledger.Blake2b224{}) {
-			continue
-		}
-		pools[ledger.Blake2b224(row.PoolKeyHash)] = uint64(row.TotalStake)
-	}
-	return pools, nil
+	return rows, nil
 }

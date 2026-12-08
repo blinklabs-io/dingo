@@ -3970,14 +3970,17 @@ of each pool some credential delegates to (a `delegator_count` above zero, or
 stake), at 0 when its delegators hold nothing, with every pending proposal's
 deposit added to the pool its return account delegates to when that pool is
 listed, recorded even when it holds no pool, so that an absent
-`spo_distribution` means none was recorded (a row recorded before the
-distribution left out the pools nobody delegates to lists them at 0, and the
-queries drop such a zero entry unless the epoch's `mark` row shows a
-delegator); and the DRep dormancy streak
+`spo_distribution` means none was recorded, and marked
+`spo_distribution_delegated` (a row without the mark lists every registered
+pool, one nobody delegates to at 0; the queries drop such a zero entry unless
+the epoch's `mark` row shows a delegator, and are refused once that epoch's
+`mark` rows are no longer held); and the DRep dormancy streak
 before the boundary extended it, which the stored DRep expiries count and the
 ledger's DRep registrations do not. The proposal action bodies complete the
 staged enact state. A ledger-state import writes the imported pulser's DRep
-and pool distributions, its DRep registrations as the ledger encodes them
+and pool distributions (the pool distribution marked
+`spo_distribution_delegated`, as the ledger's), its DRep registrations as the
+ledger encodes them
 (`imported_drep_state`, since the imported expiries count the tip's dormancy
 streak rather than the boundary's), encoded RatifyState and protocol
 parameters instead. Only the
