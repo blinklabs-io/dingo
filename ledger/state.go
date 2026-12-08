@@ -16151,6 +16151,15 @@ func txValidationSnapshotNeedsTick(snapshot txValidationSnapshot) bool {
 	return snapshot.referenceSlot >= epoch.StartSlot+uint64(epoch.LengthInSlots)
 }
 
+// nextLedgerSlotOpensEpoch reports whether a snapshot whose reference slot is
+// the slot after its tip lies past its epoch. Unlike a pinned slot, which may
+// lie any distance ahead, the slot after the tip is at most one past the
+// epoch, so an unknown epoch length gives no boundary to tick across.
+func nextLedgerSlotOpensEpoch(snapshot txValidationSnapshot) bool {
+	return snapshot.currentEpochInfo.LengthInSlots > 0 &&
+		txValidationSnapshotNeedsTick(snapshot)
+}
+
 // txValidationSnapshotCurrent reports whether the published ledger state is
 // still the generation a validation snapshot was taken at, with no durable
 // state transition in flight.
@@ -16339,9 +16348,13 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 
 	// The tick writes its boundary effects into the session's transaction, so
 	// only a session whose slot lies past the applied epoch needs one that can
-	// write; every other slot-pinned session reads through the read pool and
-	// leaves the single SQLite writer connection to block application.
-	needsTick := referenceSlot != nil && txValidationSnapshotNeedsTick(snapshot)
+	// write; every other session reads through the read pool and leaves the
+	// single SQLite writer connection to block application. A mempool session
+	// ticks too: with the tip on an epoch's last slot, the slot after it opens
+	// the next epoch, whose parameters the reference mempool applies.
+	needsTick := referenceSlot != nil && txValidationSnapshotNeedsTick(snapshot) ||
+		referenceSlot == nil && mode != txValidationForge &&
+			nextLedgerSlotOpensEpoch(snapshot)
 	txn := ls.ledgerDB().Begin(ctx, readWrite || needsTick)
 	// Validation sessions may stage ledger effects so later transactions see
 	// prior certificate and governance changes, but must never persist them.
@@ -16822,13 +16835,7 @@ func (ls *LedgerState) validateTxCore(
 func (ls *LedgerState) ValidateTx(
 	tx lcommon.Transaction,
 ) error {
-	return ls.validateTxCore(
-		tx,
-		txValidationMempool,
-		func(txn ledgerdb.Txn) *LedgerView {
-			return &LedgerView{txn: txn, ls: ls}
-		},
-	)
+	return ls.validateTxWithOverlay(tx, txValidationMempool, nil, nil, nil)
 }
 
 // ValidateTxWithOverlay runs ledger validation with a UTxO overlay from pending
@@ -16854,6 +16861,34 @@ func (ls *LedgerState) validateTxWithOverlay(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 	accounts *utxoref.StateOverlay,
 ) error {
+	if mode != txValidationForge {
+		snapshot := ls.txValidationSnapshot()
+		snapshot.referenceSlot = snapshot.nextLedgerSlot()
+		if nextLedgerSlotOpensEpoch(snapshot) {
+			// The slot after the tip opens the next epoch, and only a
+			// session can tick the ledger state into it.
+			return ls.withResolvingTxValidationSession(
+				context.Background(),
+				mode,
+				nil,
+				nil,
+				false,
+				false,
+				nil,
+				func(
+					validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
+					_ func() bool,
+					_ func(func() error) (bool, error),
+					_ txValidationApplyFunc,
+					_ txValidationResolveFunc,
+					_ txValidationAppliedFunc,
+					_ forging.TxRefScriptSizeFunc,
+				) error {
+					return validate(tx, consumedUtxos, createdUtxos, accounts)
+				},
+			)
+		}
+	}
 	return ls.validateTxCore(tx, mode, func(txn ledgerdb.Txn) *LedgerView {
 		return &LedgerView{
 			txn:             txn,

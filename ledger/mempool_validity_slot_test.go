@@ -17,10 +17,12 @@ package ledger
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -28,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -281,4 +284,89 @@ func TestTxValidationSnapshotNextLedgerSlot(t *testing.T) {
 		tipPoint: ocommon.NewPoint(41, make([]byte, 32)),
 	}
 	require.Equal(t, uint64(42), at.nextLedgerSlot())
+}
+
+// TestMempoolValidationTicksEpochBoundaryAfterTip requires every mempool entry
+// point to judge a transaction in the epoch of the slot after the applied tip:
+// with the tip on an epoch's last slot, that slot opens the next epoch, whose
+// boundary effects the reference mempool applies when it ticks its ledger
+// state there.
+func TestMempoolValidationTicksEpochBoundaryAfterTip(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oldTreasury = uint64(1_000)
+		donation    = uint64(100)
+	)
+	for _, tc := range []struct {
+		name         string
+		tipOffset    uint64
+		wantTreasury uint64
+	}{
+		{name: "tip before last slot", tipOffset: 98, wantTreasury: oldTreasury},
+		{
+			name:         "tip on last slot",
+			tipOffset:    99,
+			wantTreasury: oldTreasury + donation,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newTreasuryRolloverFixture(t, oldTreasury)
+			seedEmptyRewardBasisForRollover(
+				t,
+				fixture.db,
+				fixture.currentEpoch,
+				fixture.currentPParams,
+			)
+			require.NoError(t, seedDB(t, fixture.db).AddNetworkDonation(
+				fixture.currentEpoch.StartSlot+50,
+				fixture.currentEpoch.EpochId,
+				donation,
+				nil,
+			))
+			validationEra := eras.ConwayEraDesc
+			validationEra.ValidateTxFunc = func(
+				_ lcommon.Transaction,
+				_ uint64,
+				state lcommon.LedgerState,
+				_ lcommon.ProtocolParameters,
+			) error {
+				provider, ok := state.(interface {
+					TreasuryValue() (uint64, error)
+				})
+				if !ok {
+					return errors.New("validation state does not expose treasury")
+				}
+				got, err := provider.TreasuryValue()
+				if err != nil {
+					return err
+				}
+				if got != tc.wantTreasury {
+					return fmt.Errorf(
+						"treasury = %d, want %d",
+						got,
+						tc.wantTreasury,
+					)
+				}
+				return nil
+			}
+			fixture.ls.currentEra = validationEra
+			fixture.ls.activeEras = []eras.EraDesc{validationEra}
+			fixture.ls.epochCache = []models.Epoch{fixture.currentEpoch}
+			attachTestLiveSet(t, fixture.ls)
+			fixture.ls.metrics.init(prometheus.NewRegistry())
+			setValiditySlotTestTip(
+				fixture.ls,
+				fixture.currentEpoch.StartSlot+tc.tipOffset,
+			)
+
+			for name, validate := range validitySlotTestPaths(fixture.ls) {
+				t.Run(name, func(t *testing.T) {
+					require.NoError(t, validate(validitySlotTestTx(0, 0)))
+					requireTreasuryValue(t, fixture.ls, nil, oldTreasury)
+				})
+			}
+		})
+	}
 }

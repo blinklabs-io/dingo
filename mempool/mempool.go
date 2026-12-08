@@ -222,11 +222,8 @@ type CertifiedClosureProvider interface {
 // a block confirmed resolvable until the ledger's tip reaches that block, so
 // their descendants are not judged against a ledger that does not yet hold
 // them. A validation session opened after Tip returns must reflect at least
-// that tip. Admission also rejects early a transaction whose validity
-// interval starts after the slot following that tip. LedgerState implements
-// this interface; a validator without it releases confirmed transactions'
-// outputs as soon as they leave the pool and leaves the validity-interval
-// check to validation.
+// that tip. LedgerState implements this interface; a validator without it
+// releases confirmed transactions' outputs as soon as they leave the pool.
 type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
 }
@@ -302,8 +299,8 @@ type MempoolConfig struct {
 	// Zero uses one quarter of MempoolCapacity.
 	ConsumerCacheBytes int64
 	// CurrentSlotFunc returns the current slot, the slot RemoveTxsByHash
-	// takes a confirming block to be at. Validity intervals are not judged
-	// by it but at the slot after the validator's applied tip.
+	// takes a confirming block to be at. Validity intervals are left to the
+	// validator, which judges them at the slot after its applied tip.
 	CurrentSlotFunc func() uint64
 	// MaxAPISubmissions sizes the validation-slot pool reserved for
 	// transactions submitted through an API (see WithAPISubmission). It is
@@ -2715,22 +2712,6 @@ func (m *Mempool) AddTransaction(
 		txHashRaw.Bytes(),
 		trace.WithTimestamp(received),
 	)
-	// Early reject TXs whose validity interval hasn't started yet. The
-	// reference mempool judges a transaction at the slot after the ledger
-	// tip, not the wall-clock slot: the next block it can enter extends that
-	// tip, so a lower bound the clock has passed but the tip has not is not
-	// yet valid.
-	if start := tmpTx.ValidityIntervalStart(); start > 0 {
-		if nextSlot, ok := m.nextLedgerSlot(); ok && start > nextSlot {
-			invalidSubmission = true
-			return fmt.Errorf(
-				"transaction validity interval start %d is beyond "+
-					"slot %d after the ledger tip",
-				start,
-				nextSlot,
-			)
-		}
-	}
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
@@ -3574,20 +3555,6 @@ func (m *Mempool) appliedTipSlot() (uint64, bool) {
 		return 0, false
 	}
 	return provider.Tip().Point.Slot, true
-}
-
-// nextLedgerSlot returns the slot after the ledger's applied tip, 0 at
-// origin, and false when the validator does not report its tip.
-func (m *Mempool) nextLedgerSlot() (uint64, bool) {
-	provider, ok := m.validator.(AppliedTipProvider)
-	if !ok {
-		return 0, false
-	}
-	point := provider.Tip().Point
-	if point.Slot == 0 && len(point.Hash) == 0 {
-		return 0, true
-	}
-	return point.Slot + 1, true
 }
 
 // settledChangeLocked computes the change to the overlay's settled

@@ -31,6 +31,7 @@ import (
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -1736,62 +1737,42 @@ func validityTestTip(slot uint64) *ochainsync.Tip {
 }
 
 // TestMempool_AddTransaction_ValidityIntervalStart requires admission to
-// judge invalid-before at the slot after the ledger tip, as the reference
-// mempool does, whatever the wall-clock slot.
+// leave the validity interval to the validator, which judges it at the slot
+// after the applied tip: the mempool must neither reject a lower bound the
+// validator accepts nor replace the validator's ledger failure with its own,
+// since local-tx-submission encodes only the ledger failure and cardano-node
+// reports OutsideValidityIntervalUTxO.
 func TestMempool_AddTransaction_ValidityIntervalStart(t *testing.T) {
 	t.Parallel()
 	const start = 50_000_000
+	txBytes, err := hex.DecodeString(testTxWithValidityStartHex)
+	require.NoError(t, err)
+	tx, err := gledger.NewTransactionFromCbor(uint(conway.EraIdConway), txBytes)
+	require.NoError(t, err)
+	require.Equal(t, uint64(start), tx.ValidityIntervalStart())
+	ledgerErr := allegra.OutsideValidityIntervalUtxoError{
+		ValidityIntervalStart: start,
+		Slot:                  start - 1,
+	}
 	tests := []struct {
-		name        string
-		txHex       string
-		tip         *ochainsync.Tip
-		currentSlot uint64
-		wantErr     bool
+		name         string
+		validatorErr error
 	}{
+		{name: "validator accepts lower bound past slot after tip"},
 		{
-			name:        "rejected beyond slot after tip with clock past start",
-			txHex:       testTxWithValidityStartHex,
-			tip:         validityTestTip(start - 2),
-			currentSlot: start + 10_000_000,
-			wantErr:     true,
-		},
-		{
-			name:        "accepted at slot after tip with clock before start",
-			txHex:       testTxWithValidityStartHex,
-			tip:         validityTestTip(start - 1),
-			currentSlot: start - 10_000_000,
-		},
-		{
-			name:        "rejected at origin",
-			txHex:       testTxWithValidityStartHex,
-			tip:         &ochainsync.Tip{Point: ocommon.NewPointOrigin()},
-			currentSlot: start + 10_000_000,
-			wantErr:     true,
-		},
-		// The original test TX has no lower bound, so the check is
-		// bypassed even at a very low tip.
-		{
-			name:        "no validity start bypasses check",
-			txHex:       testTxHex,
-			tip:         validityTestTip(1),
-			currentSlot: 1,
-		},
-		// Without an applied tip the check is left to ledger validation.
-		{
-			name:        "no applied tip leaves check to ledger",
-			txHex:       testTxWithValidityStartHex,
-			currentSlot: 1,
+			name:         "validator rejection reaches caller",
+			validatorErr: ledgerErr,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var validator TxValidator = newMockValidator()
-			if tc.tip != nil {
-				validator = &tipMockValidator{
-					mockValidator: newMockValidator(),
-					tip:           *tc.tip,
-				}
+			validator := &tipMockValidator{
+				mockValidator: newMockValidator(),
+				tip:           *validityTestTip(start - 2),
+			}
+			if tc.validatorErr != nil {
+				validator.errorsByHash[tx.Hash().String()] = tc.validatorErr
 			}
 			m, err := newTestFIFOMempool(MempoolConfig{
 				Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -1799,33 +1780,25 @@ func TestMempool_AddTransaction_ValidityIntervalStart(t *testing.T) {
 				PromRegistry:    prometheus.NewRegistry(),
 				Validator:       validator,
 				MempoolCapacity: 1024 * 1024,
-				CurrentSlotFunc: func() uint64 { return tc.currentSlot },
+				CurrentSlotFunc: func() uint64 { return start - 10_000_000 },
 			})
 			require.NoError(t, err)
 			defer m.Stop(context.Background())
 
-			txBytes, err := hex.DecodeString(tc.txHex)
-			require.NoError(t, err)
-
-			err = m.AddTransaction(context.Background(), uint(conway.EraIdConway), txBytes)
-			if tc.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "validity interval start")
-				assert.Equal(
-					t,
-					0,
-					len(m.Transactions()),
-					"rejected TX should not be in mempool",
-				)
+			err = m.AddTransaction(
+				context.Background(),
+				uint(conway.EraIdConway),
+				txBytes,
+			)
+			if tc.validatorErr == nil {
+				require.NoError(t, err)
+				require.Len(t, m.Transactions(), 1)
 				return
 			}
-			require.NoError(t, err)
-			assert.Equal(
-				t,
-				1,
-				len(m.Transactions()),
-				"accepted TX should be in mempool",
-			)
+			got, ok := errors.AsType[allegra.OutsideValidityIntervalUtxoError](err)
+			require.Truef(t, ok, "want the validator's ledger failure, got %v", err)
+			require.Equal(t, ledgerErr, got)
+			require.Empty(t, m.Transactions())
 		})
 	}
 }
