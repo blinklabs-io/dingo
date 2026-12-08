@@ -1739,19 +1739,18 @@ func ValidateTxFeeConway(
 	if txFee == nil {
 		txFee = new(big.Int)
 	}
-	minFeeBig := new(big.Int).SetUint64(minFee)
-	if txFee.Cmp(minFeeBig) >= 0 {
+	if txFee.Cmp(minFee) >= 0 {
 		return nil
 	}
 	return validationErrorWithCause{
 		message: fmt.Sprintf(
 			"transaction fee %d is less than the calculated minimum fee %d",
 			txFee,
-			minFeeBig,
+			minFee,
 		),
 		cause: shelley.FeeTooSmallUtxoError{
 			Provided: txFee,
-			Min:      minFeeBig,
+			Min:      minFee,
 		},
 	}
 }
