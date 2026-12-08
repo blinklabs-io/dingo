@@ -28,8 +28,11 @@ var _ metadata.BlockTransactionTotalsStore = (*Store)(nil)
 // stays in Go: SQLite SUM can overflow int64 and amounts can exceed uint64.
 // The left join and correlated return lookup keep reads rooted at the block's
 // transactions instead of allowing a join order that scans all output history.
+// A phase-2 invalid transaction pays its forfeited collateral, not its body
+// fee, so that is what it adds to the block's fees.
 const blockTransactionAmountRows = `-- name: ProjectBlockTransactionAmountRows
-SELECT 0 AS is_output, tx.fee AS amount
+SELECT 0 AS is_output,
+  CASE WHEN COALESCE(tx.valid, FALSE) THEN tx.fee ELSE tx.collateral_fee END AS amount
 FROM applied_transaction tx
 WHERE tx.block_id = (SELECT id FROM block_identity WHERE hash = ?)
 UNION ALL
