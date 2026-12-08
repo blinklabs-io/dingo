@@ -255,7 +255,7 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			e.MaxSize,
 		}, true, nil
 	}
-	return nil, false, nil
+	return conwayCertsGovFailure(cause)
 }
 
 func conwayUtxowFailure(constructor int, fields ...any) []any {

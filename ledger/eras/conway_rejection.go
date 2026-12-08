@@ -88,6 +88,47 @@ type MissingVKeyWitnessesError struct {
 func (e *MissingVKeyWitnessesError) Error() string { return e.Err.Error() }
 func (e *MissingVKeyWitnessesError) Unwrap() error { return e.Err }
 
+// ProtocolVersionError records the protocol major version a Conway rule
+// failure was judged under, for failures whose ledger encoding depends on it.
+// Err is the rule's own failure.
+type ProtocolVersionError struct {
+	Major uint
+	Err   error
+}
+
+func (e *ProtocolVersionError) Error() string { return e.Err.Error() }
+func (e *ProtocolVersionError) Unwrap() error { return e.Err }
+
+// Withdrawal is a reward account and the lovelace a transaction withdraws
+// from it.
+type Withdrawal struct {
+	Account lcommon.Address
+	Amount  uint64
+}
+
+// IncompleteWithdrawal is a withdrawal from a registered reward account that
+// does not withdraw the account's whole balance.
+type IncompleteWithdrawal struct {
+	Account lcommon.Address
+	Amount  uint64
+	Balance uint64
+}
+
+// WithdrawalsError is a Conway withdrawal failure carrying every withdrawal
+// the ledger rejects: Missing ones name an account that is not registered on
+// the ledger's network, Incomplete ones do not drain their account.
+// ProtocolMajor is the version the rule judged them under, which decides the
+// rule that reports them. Err is the rule's own failure.
+type WithdrawalsError struct {
+	ProtocolMajor uint
+	Missing       []Withdrawal
+	Incomplete    []IncompleteWithdrawal
+	Err           error
+}
+
+func (e *WithdrawalsError) Error() string { return e.Err.Error() }
+func (e *WithdrawalsError) Unwrap() error { return e.Err }
+
 // conwayRuleFailureDetail attaches the data cardano-node reports for a rule
 // failure whose gouroboros error does not carry it. It returns err unchanged
 // when the failure needs nothing more or the data cannot be derived.
@@ -116,7 +157,80 @@ func conwayRuleFailureDetail(
 	if isMissingVKeyWitnessFailure(err) {
 		return missingVKeyWitnessesDetail(err, tx, ls)
 	}
+	if pp != nil && isWithdrawalFailure(err) {
+		return withdrawalsDetail(err, tx, ls, pp.ProtocolVersion.Major)
+	}
+	if pp != nil && isCertificateDepositFailure(err) {
+		return &ProtocolVersionError{Major: pp.ProtocolVersion.Major, Err: err}
+	}
 	return err
+}
+
+func isWithdrawalFailure(err error) bool {
+	if _, ok := errors.AsType[shelley.WithdrawalFromUnregisteredRewardAccountError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[shelley.IncorrectWithdrawalAmountError](err)
+	return ok
+}
+
+// withdrawalsDetail collects every withdrawal the ledger rejects, where the
+// rule stops at the first. As withdrawalsThatDoNotDrainAccounts
+// (Cardano/Ledger/State/Account.hs) does, an account address on another
+// network is missing even when its credential is registered.
+func withdrawalsDetail(
+	err error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	protocolMajor uint,
+) error {
+	if ls == nil {
+		return err
+	}
+	detail := &WithdrawalsError{ProtocolMajor: protocolMajor, Err: err}
+	for addr, amount := range tx.Withdrawals() {
+		if addr == nil || amount == nil || !amount.IsUint64() {
+			return err
+		}
+		withdrawal := Withdrawal{Account: *addr, Amount: amount.Uint64()}
+		if addr.NetworkId() != ls.NetworkId() {
+			detail.Missing = append(detail.Missing, withdrawal)
+			continue
+		}
+		cred, credErr := addr.RewardAccountCredential()
+		if credErr != nil {
+			return err
+		}
+		balance, balanceErr := ls.RewardAccountBalance(cred)
+		if balanceErr != nil {
+			return err
+		}
+		switch {
+		case balance == nil:
+			detail.Missing = append(detail.Missing, withdrawal)
+		case *balance != withdrawal.Amount:
+			detail.Incomplete = append(detail.Incomplete, IncompleteWithdrawal{
+				Account: withdrawal.Account,
+				Amount:  withdrawal.Amount,
+				Balance: *balance,
+			})
+		}
+	}
+	if len(detail.Missing) == 0 && len(detail.Incomplete) == 0 {
+		return err
+	}
+	return detail
+}
+
+// isCertificateDepositFailure reports a wrong certificate deposit or refund.
+// From protocol version 11 the DELEG rule reports the supplied and expected
+// amounts; before it, the supplied amount alone.
+func isCertificateDepositFailure(err error) bool {
+	if _, ok := errors.AsType[conway.CertificateDepositIncorrectError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[conway.CertificateRefundIncorrectError](err)
+	return ok
 }
 
 // valueNotConservedDetail rebuilds the consumed and produced values as the

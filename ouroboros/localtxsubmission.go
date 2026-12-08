@@ -279,6 +279,10 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 			if !ok {
 				failure = []any{conwayLedgerMempoolFailure, cause.Error()}
 			}
+			if several, ok := failure.(ledgerFailures); ok {
+				failures = append(failures, several...)
+				continue
+			}
 			failures = append(failures, failure)
 		}
 		return cbor.Encode([]any{[]any{e.era, ledgerList(failures)}})
