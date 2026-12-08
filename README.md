@@ -47,21 +47,21 @@ provides pluggable storage and client interfaces.
 
 ## Network sync and runtime usage
 
-v0.94.2 runs used 8-core, 32-GiB Linux hosts. Mithril rows use `dingo mithril
-sync` followed by `serve`. CPU and RAM are peaks in the runtime sample shown.
-Disk is the database plus retained Mithril cache; † marks filesystem growth.
-Sync times end at Ready except Mainnet Core, which is timed to bootstrap
-completion.
+v0.95.0 measurements used 8-core, 32-GiB Linux hosts. Mithril rows use
+`dingo mithril sync` followed by `serve`. CPU and RAM are peaks in post-Ready
+runtime samples lasting ~20–33m. Disk is the database plus retained Mithril
+cache measured at each sample end. Sync times end at Ready except Mainnet Core,
+timed to Mithril bootstrap completion.
 
 | Network | Mode / sync | Dingo version · runtime sample | CPU | RAM | Disk | Sync time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Preview | Core / Mithril sync + serve | v0.94.2 · 78s after Ready | 2.31 cores | 1.84 GiB | ~33 GiB | 23m to Ready |
-| Preview | API / Mithril sync + serve | v0.94.2 · 10m after Ready | 2.26 cores | 2.42 GiB | ~69 GiB | 4h 39m to Ready |
-| Preprod | Core / Mithril sync + serve | v0.94.2 · 10m after Ready | 0.15 cores | 1.96 GiB | ~44 GiB | ~29m to Ready |
-| Preprod | API / Mithril sync + serve | v0.94.2 · 10m after Ready | 0.035 cores | 2.42 GiB | ~84 GiB† | 4h 31m to Ready |
-| Mainnet | Core / Mithril sync + serve | v0.94.2 · 10m after bootstrap | 1.17 cores | 4.14 GiB | ~238 GiB† | 2h 44m bootstrap |
-| Dijkstra | Core / Genesis | v0.92.0 · ~23h | 0.08 cores | 0.65 GiB | 0.15 GiB | 11m 11s |
-| Dijkstra | API / Genesis | v0.92.0 · ~19h | 0.16 cores | 0.88 GiB | 0.12 GiB | 11m 05s |
+| Preview | Core / Mithril sync + serve | v0.95.0 · ~29m sample | 2.23 cores | 4.90 GiB | ~21 GiB | ~16m to Ready |
+| Preview | API / Mithril sync + serve | v0.95.0 · ~29m sample | 2.15 cores | 5.11 GiB | ~29 GiB | ~24m to Ready |
+| Preprod | Core / Mithril sync + serve | v0.95.0 · ~29m sample | 0.09 cores | 6.05 GiB | ~27 GiB | ~43m to Ready |
+| Preprod | API / Mithril sync + serve | v0.95.0 · ~29m sample | 1.58 cores | 4.06 GiB | ~38 GiB | ~24m to Ready |
+| Mainnet | Core / Mithril sync + serve | v0.95.0 · ~20m sample | 2.04 cores | 13.39 GiB | ~236 GiB | ~1h 28m bootstrap |
+| Dijkstra | Core / Genesis | v0.95.0 · ~31m sample | 0.05 cores | 1.19 GiB | ~0.4 GiB | ~21m to Ready |
+| Dijkstra | API / Genesis | v0.95.0 · ~33m sample | 0.08 cores | 1.40 GiB | ~0.5 GiB | ~7m to Ready |
 | Musashi | Core / Genesis | v0.92.0 · ~7h | 1.1 cores | 16.4 GiB | ~75 GiB | 17h 22m |
 
 Mainnet API database (2026-11-08): metadata ~752 GiB; blob ~188 GiB; total
