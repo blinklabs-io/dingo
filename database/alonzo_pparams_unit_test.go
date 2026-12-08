@@ -430,10 +430,15 @@ func TestRepairAlonzoPParamsUnitKeepsDefiniteCostModel(t *testing.T) {
 		bytes.Contains(definiteCostModels, definiteHead),
 		"the generic encoder must write the 166-item list definite",
 	)
+	require.True(
+		t,
+		bytes.Contains(items[19], []byte{0x00, 0x9f}),
+		"the current codec must write PlutusV1's list indefinite for the row to test anything",
+	)
 	require.False(
 		t,
-		bytes.Equal(definiteCostModels, items[19]),
-		"the current codec must encode this list differently for the row to test anything",
+		bytes.Contains(items[19], definiteHead),
+		"the current codec must not write PlutusV1's list definite",
 	)
 	items[19] = definiteCostModels
 	stored, err := cbor.Encode(items)
