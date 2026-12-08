@@ -310,7 +310,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(raw) == 0 || raw[0] == 0xf6 || raw[0] == 0xf7 {
-		return nil, errors.New("CBOR null and undefined are not valid Conway rule values")
+		return nil, errors.New("CBOR null and undefined are not valid rule values")
 	}
 	if err := requireNoUndefined(raw); err != nil {
 		return nil, err
@@ -738,7 +738,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		return reencodeChecked[common.Address](raw, common.CheckAccountAddress)
 	case "script":
 		return reencodeTyped[cborValue](raw)
-	case "signature", "signkey-kes":
+	case "signature":
 		return reencodeBytes(raw, 64, 64)
 	case "transaction":
 		tx, err := ledger.NewTransactionFromCbor(ledger.TxTypeConway, raw)
@@ -753,11 +753,6 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		return reencodeStored[conway.ConwayTransactionBody](raw)
 	case "transaction-input":
 		return reencodeTyped[shelley.ShelleyTransactionInput](raw)
-	case "transaction-index":
-		if err := requireCBORMajorType(raw, 0); err != nil {
-			return nil, err
-		}
-		return reencodeTyped[uint16](raw)
 	case "transaction-output":
 		if len(raw) > 0 && raw[0]>>5 == 5 {
 			if err := validateBabbageTransactionOutputMap(raw); err != nil {
