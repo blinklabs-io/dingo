@@ -1018,6 +1018,8 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		leiosAnnouncementSlots:     make(map[string]map[uint64]struct{}),
 		leiosAnnouncementElections: make(map[string]map[string]struct{}),
 	}
+	// Votes name their ranking block by the chain's header identity.
+	o.leiosEBLog.rbHashEncoding = o.dijkstraHeaderHashEncoding
 	o.blockfetchRangeAdmission = newBlockfetchRangeAdmission(
 		cfg.BlockfetchMaxRangesPerConn,
 		cfg.BlockfetchMaxRangesGlobal,

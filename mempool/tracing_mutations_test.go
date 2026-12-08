@@ -74,6 +74,54 @@ func (v *revalidationObservationValidator) WithResolvingTxValidationSession(
 	)
 }
 
+// sessionKindValidator counts the sessions the pool opens by kind, so a test
+// can tell revalidation's sessions from admission's.
+type sessionKindValidator struct {
+	*revalidationObservationValidator
+	admissions    int
+	revalidations int
+}
+
+func (v *sessionKindValidator) WithResolvingTxValidationSession(
+	ctx context.Context,
+	fn func(sessionValidateFunc, func() bool, func(func() error) (bool, error), func([]models.UtxoId) ([]models.Utxo, error), func([]byte) (bool, error)) error,
+) error {
+	v.admissions++
+	return v.revalidationObservationValidator.WithResolvingTxValidationSession(ctx, fn)
+}
+
+func (v *sessionKindValidator) WithResolvingTxRevalidationSession(
+	ctx context.Context,
+	fn func(sessionValidateFunc, func() bool, func(func() error) (bool, error), func([]models.UtxoId) ([]models.Utxo, error), func([]byte) (bool, error)) error,
+) error {
+	v.revalidations++
+	return v.revalidationObservationValidator.WithResolvingTxValidationSession(ctx, fn)
+}
+
+func TestNativeRevalidationAvoidsAdmissionSession(t *testing.T) {
+	// Not t.Parallel: replaces process-global tracing state.
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	parent, child, _, _ := getDependentTestTxBytes(t)
+	v := &sessionKindValidator{
+		revalidationObservationValidator: &revalidationObservationValidator{
+			mockValidator: newMockValidator(),
+		},
+	}
+	pool := newIndexTestPool(t, v, false, nil)
+	for _, tx := range [][]byte{parent, child} {
+		require.NoError(t, pool.AddTransaction(
+			t.Context(), uint(conway.EraIdConway), tx,
+		))
+	}
+	admissions := v.admissions
+	require.NoError(t, pool.rebuildOverlay(t.Context()))
+	require.Equal(
+		t, admissions, v.admissions,
+		"revalidation opened an admission session",
+	)
+	require.Equal(t, 1, v.revalidations)
+}
+
 func TestNativeRevalidationSeparatesIncludedInvalidatedAndUnknown(
 	t *testing.T,
 ) {

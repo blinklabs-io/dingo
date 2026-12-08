@@ -208,7 +208,7 @@ func TestLeiosInvalidOfferClosesOnlyItsLiveConnection(t *testing.T) {
 	offenderClient, _ := leiosNotifyPipe(
 		t, offender, receiver, receiverConnections, 40001,
 	)
-	bystanderClient, _ := leiosNotifyPipe(
+	bystanderClient, bystanderServer := leiosNotifyPipe(
 		t, bystander, receiver, receiverConnections, 40002,
 	)
 
@@ -222,6 +222,14 @@ func TestLeiosInvalidOfferClosesOnlyItsLiveConnection(t *testing.T) {
 		return receiverConnections.GetConnectionById(offenderClient.Id()) == nil
 	}, 5*time.Second, "the offending connection to close")
 
+	bystanderKey := leiosConnectionIdString(bystanderServer.Id())
+	testutil.WaitForCondition(t, func() bool {
+		bystander.leiosEBLog.mu.Lock()
+		defer bystander.leiosEBLog.mu.Unlock()
+		_, registered := bystander.leiosEBLog.cursors[bystanderKey]
+		return registered
+	}, time.Second, "the other connection's server cursor to register")
+	markLeiosRbAnnounced(bystander.leiosEBLog, bystanderKey, lcommon.Blake2b256{})
 	for voterID := range uint64(2) {
 		bystander.EnqueueLeiosPrototypeVote(lcommon.LeiosPrototypeVote{
 			VoterId:       voterID,

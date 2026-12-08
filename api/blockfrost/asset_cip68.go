@@ -235,14 +235,20 @@ func cip68Metadata(
 	}
 	scheme := cip68Fields[standard]
 	metadata = make(map[string]any, len(pairs))
+	// Blockfrost looks a key's value up by the key, which yields the first
+	// value of a repeated key, then assigns it to the rendered key, so of two
+	// distinct keys rendering alike (text "ab" and bytes 0xab) the later wins.
+	seen := make(map[string]struct{}, len(pairs))
 	for _, pair := range pairs {
 		key, err := cip68Key(pair[0])
 		if err != nil {
 			return nil, "", nil, false
 		}
-		if _, dup := metadata[key]; dup {
+		identity := cip68KeyIdentity(pair[0])
+		if _, dup := seen[identity]; dup {
 			continue
 		}
+		seen[identity] = struct{}{}
 		field, known := scheme[key]
 		value, converted := any(nil), false
 		if known {
@@ -261,6 +267,23 @@ func cip68Metadata(
 		extra = &e
 	}
 	return metadata, "CIP68v" + strconv.FormatInt(ver, 10), extra, true
+}
+
+// cip68KeyIdentity names a map key by its CBOR type and decoded value, the
+// identity Blockfrost's lookup compares, so two encodings of one key (a
+// chunked and a definite byte string, say) are one key.
+func cip68KeyIdentity(raw []byte) string {
+	if b, err := cborBytes(raw); err == nil {
+		return "b:" + string(b)
+	}
+	if n, ok := cborSafeInteger(raw); ok {
+		return "i:" + strconv.FormatInt(n, 10)
+	}
+	var s string
+	if _, err := cbor.Decode(raw, &s); err == nil {
+		return "t:" + s
+	}
+	return "r:" + string(raw)
 }
 
 func cip68Key(raw []byte) (string, error) {
@@ -326,11 +349,17 @@ func convertCIP68Map(raw []byte, scheme map[string]cip68Field) (any, bool) {
 		return nil, false
 	}
 	ret := make(map[string]any, len(pairs))
+	seen := make(map[string]struct{}, len(pairs))
 	for _, pair := range pairs {
 		key, err := cip68Key(pair[0])
 		if err != nil {
 			return nil, false
 		}
+		identity := cip68KeyIdentity(pair[0])
+		if _, dup := seen[identity]; dup {
+			continue
+		}
+		seen[identity] = struct{}{}
 		field, known := scheme[key]
 		if !known {
 			return nil, false

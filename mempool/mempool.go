@@ -2369,7 +2369,11 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 	appliedLookup *func([]byte) (bool, error),
 ) error {
 	if tracing.Complete() {
-		return m.withResolvingTxValidationSession(ctx, func(
+		withSession := m.withResolvingTxValidationSession
+		if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
+			withSession = provider.WithResolvingTxRevalidationSession
+		}
+		return withSession(ctx, func(
 			validate func(
 				gledger.Transaction,
 				map[utxoref.Key]struct{},

@@ -1,0 +1,77 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlstore
+
+import (
+	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+)
+
+// A pool's block page must come from the (pool_key_hash, slot) index in
+// order. Ordering by the block's own slot sorts every block the pool forged
+// before the page is cut, which for a large pool is most of the request.
+func TestPoolBlockHashesPageReadsPoolIndexInOrder(t *testing.T) {
+	t.Parallel()
+	s := newFilePlannerStatsStore(t, prometheus.NewRegistry())
+	for _, q := range []string{
+		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+INSERT INTO block_nonce(hash,nonce,slot,is_checkpoint)
+SELECT randomblob(32),randomblob(32),i,0 FROM n`,
+		// A second block at slot 10 orders after the first by id.
+		`INSERT INTO block_nonce(hash,nonce,slot,is_checkpoint)
+VALUES (x'ff',x'00',10,0)`,
+		`INSERT INTO pool_opcert_sequence(pool_key_hash,slot,sequence)
+SELECT CASE WHEN slot % 2 = 0 THEN x'aa' ELSE x'bb' END, slot, 0
+FROM block_nonce WHERE id <= 2000`,
+	} {
+		_, err := s.writeDB.Exec(q)
+		require.NoError(t, err)
+	}
+	for _, dir := range []string{"ASC", "DESC"} {
+		_, page := blockHashesInSlotRangeQueries(
+			poolBlocksJoin, "pos.slot", dir,
+		)
+		plan := explainQueryPlan(t, s, page+" LIMIT 3", []byte{0xaa}, 0, 4000)
+		require.Contains(
+			t,
+			plan,
+			"SEARCH pos USING COVERING INDEX idx_pool_opcert_sequence_pool_slot",
+			dir,
+		)
+		require.NotContains(t, plan, "USE TEMP B-TREE FOR ORDER BY", dir)
+	}
+
+	hashes, total, err := s.GetPoolBlockHashesInSlotRange(
+		[]byte{0xaa}, 0, 4000, 3, 4, "asc", nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1001, total)
+	require.Len(t, hashes, 3)
+	var want [][]byte
+	rows, err := s.readDB.Query(
+		`SELECT hash FROM block_nonce WHERE slot IN (10, 12) ORDER BY slot, id`,
+	)
+	require.NoError(t, err)
+	for rows.Next() {
+		var h []byte
+		require.NoError(t, rows.Scan(&h))
+		want = append(want, h)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Equal(t, want, hashes)
+}

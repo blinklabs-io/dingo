@@ -17,6 +17,9 @@ package ouroboros
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"maps"
 	"testing"
 
@@ -327,4 +330,143 @@ func TestLocalTxSubmissionConwayRejectionWire(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLocalTxSubmissionConwayAllInputsSpentWire pins the reply cardano-node
+// gives a transaction none of whose spending inputs is in the UTxO: the
+// MEMPOOL rule's single ConwayMempoolFailure, with no LEDGER failure beside
+// it, whatever else is wrong with the transaction. Block validation keeps
+// the LEDGER failures for the same transaction.
+func TestLocalTxSubmissionConwayAllInputsSpentWire(t *testing.T) {
+	t.Parallel()
+
+	spent := conwayRejectionTestInput(0x11)
+	other := conwayRejectionTestInput(0x22)
+	const fee = 500_000
+	body := func(out []byte, fee uint64, extra map[uint]any) map[uint]any {
+		b := map[uint]any{
+			0: cbor.NewSetType(
+				[]shelley.ShelleyTransactionInput{spent},
+				true,
+			),
+			1: []any{cbor.RawMessage(out)},
+			2: fee,
+		}
+		maps.Copy(b, extra)
+		return b
+	}
+	// The UTxO holds an unrelated output only, so the transaction's input
+	// is unknown or already spent.
+	ls := conwayRejectionTestLedger(
+		t,
+		conwayRejectionTestUtxo{input: other, coin: 10_000_000},
+	)
+	goodOut := conwayRejectionTestOutput(t, 0, 2_100_000)
+	tests := map[string]lcommon.Transaction{
+		"only input unknown": conwayRejectionTestTx(
+			t, body(goodOut, fee, nil), nil,
+		),
+		"only input spent, fee too small": conwayRejectionTestTx(
+			t, body(goodOut, 100, nil), nil,
+		),
+		"only input spent, output too small": conwayRejectionTestTx(
+			t, body(conwayRejectionTestOutput(t, 0, 300_000), fee, nil), nil,
+		),
+		"only input spent, treasury value mismatch": conwayRejectionTestTx(
+			t, body(goodOut, fee, map[uint]any{21: uint64(1)}), nil,
+		),
+	}
+	expected, err := cbor.Encode([]any{[]any{
+		6,
+		[]any{[]any{7, eras.AllInputsSpentMessage}},
+	}})
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		"8182068182077844416c6c20696e707574732061726520737065"+
+			"6e742e205472616e73616374696f6e206861732070726f6261"+
+			"626c7920616c7265616479206265656e20696e636c75646564",
+		hex.EncodeToString(expected),
+	)
+	for name, tx := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := eras.ValidateMempoolTx(
+				eras.ConwayEraDesc,
+				tx,
+				conwayRejectionTestSlot,
+				ls,
+				conwayRejectionTestPParams(),
+			)
+			require.Error(t, err)
+			wire := conwayRejectionTestReply(t, gledger.EraIdConway, err)
+			if !assert.Equal(t, expected, wire) {
+				var decoded any
+				_, decodeErr := cbor.Decode(wire, &decoded)
+				t.Logf("reply: %v (%v)", decoded, decodeErr)
+			}
+
+			blockErr := eras.ValidateTxConway(
+				tx,
+				conwayRejectionTestSlot,
+				ls,
+				conwayRejectionTestPParams(),
+			)
+			require.Error(t, blockErr)
+			_, isMempool := errors.AsType[*eras.AllInputsSpentError](blockErr)
+			require.False(t, isMempool)
+			var badInputs shelley.BadInputsUtxoError
+			require.ErrorAs(t, blockErr, &badInputs)
+		})
+	}
+}
+
+// TestLocalTxSubmissionDijkstraAllInputsSpentWire pins Dijkstra's MEMPOOL
+// failure for the same condition: AllInputsAreSpent, constructor 3 of
+// DijkstraMempoolPredFailure, with no fields.
+func TestLocalTxSubmissionDijkstraAllInputsSpentWire(t *testing.T) {
+	t.Parallel()
+
+	var called bool
+	era := eras.DijkstraEraDesc
+	era.ValidateTxFunc = func(
+		lcommon.Transaction,
+		uint64,
+		lcommon.LedgerState,
+		lcommon.ProtocolParameters,
+	) error {
+		called = true
+		return nil
+	}
+	tx := conwayRejectionTestTx(t, map[uint]any{
+		0: cbor.NewSetType(
+			[]shelley.ShelleyTransactionInput{conwayRejectionTestInput(0x11)},
+			true,
+		),
+		1: []any{cbor.RawMessage(conwayRejectionTestOutput(t, 0, 2_000_000))},
+		2: uint64(500_000),
+	}, nil)
+	err := eras.ValidateMempoolTx(
+		era,
+		tx,
+		conwayRejectionTestSlot,
+		conwayRejectionTestLedger(t),
+		nil,
+	)
+	require.Error(t, err)
+	require.False(t, called, "LEDGER rules ran after the MEMPOOL failure")
+	wire := conwayRejectionTestReply(t, gledger.EraIdDijkstra, err)
+	require.Equal(t, "818207818103", hex.EncodeToString(wire))
+}
+
+func conwayRejectionTestReply(t *testing.T, era uint16, err error) []byte {
+	t.Helper()
+	// The ledger wraps a validation failure before it reaches the protocol.
+	err = fmt.Errorf("TX failed validation: %w", err)
+	reason := localTxSubmissionRejectReason(era, err)
+	cborReason, ok := reason.(cborRejectReason)
+	require.True(t, ok, "rejection %v is not CBOR-encodable", reason)
+	wire, err := cborReason.MarshalCBOR()
+	require.NoError(t, err)
+	return wire
 }

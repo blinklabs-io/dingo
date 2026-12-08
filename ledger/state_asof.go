@@ -50,6 +50,11 @@ type DRepAsOfReader interface {
 	DrepsAt(slot uint64, fn func(*models.Drep) error) error
 }
 
+// AccountsAsOfReader lists accounts as a rollback to slot would leave them.
+type AccountsAsOfReader interface {
+	AccountsAt(slot uint64, fn func(*models.Account) error) error
+}
+
 // AccountAsOfReader names the accounts whose state as of a slot may differ
 // from their current one.
 type AccountAsOfReader interface {
@@ -231,53 +236,42 @@ func (s stagingLedgerDB) GetDrepsAtSlot(
 
 // drepDelegatorsAt is GetDRepDelegatorsAtSlot from the set: the active
 // accounts delegating to the credential DReps among dreps, every one when
-// dreps is empty, as of slot. The candidates are the accounts that name a DRep
-// now and the accounts changed since slot, the only ones that can have named
-// one then.
+// dreps is empty, as of slot. The accounts are read in one pass: reading
+// them one at a time walks the state journal after slot once per account,
+// quadratic in the changes since slot.
 func (ls *LedgerState) drepDelegatorsAt(
 	txn ledgerdb.Txn,
 	dreps []models.StakeCredentialRef,
 	slot uint64,
 ) (map[string][]models.StakeCredentialRef, error) {
-	ar := ls.accountReader(txn)
-	if ar == nil {
-		return nil, ls.unavailableAsOf("DRep delegators")
-	}
-	ah, ok := ar.(AccountAsOfReader)
+	ar, ok := ls.accountReader(txn).(AccountsAsOfReader)
 	if !ok {
 		return nil, ls.unavailableAsOf("DRep delegators")
 	}
-	named, err := ar.AccountsWithDrep()
-	if err != nil {
-		return nil, err
-	}
-	changed, err := ah.AccountRefsChangedAfter(slot)
-	if err != nil {
-		return nil, err
-	}
 	filter := refFilter(dreps)
 	out := make(map[string][]models.StakeCredentialRef)
-	seen := make(map[string]struct{}, len(named)+len(changed))
-	for _, ref := range slices.Concat(named, changed) {
-		if _, dup := seen[ref.MapKey()]; dup {
-			continue
-		}
-		seen[ref.MapKey()] = struct{}{}
-		a, err := ar.AccountAt(ref.Tag, ref.Key, slot)
-		if err != nil {
-			return nil, err
-		}
-		if a == nil || !a.Active || len(a.Drep) == 0 ||
+	err := ar.AccountsAt(slot, func(a *models.Account) error {
+		if !a.Active || len(a.Drep) == 0 ||
 			a.DrepType > models.DrepTypeScriptHash {
-			continue
+			return nil
 		}
 		drep := models.NewStakeCredentialRef(
 			uint8(a.DrepType),
 			a.Drep,
 		) //nolint:gosec // a credential DRep type
 		if wants(filter, drep) {
-			out[drep.MapKey()] = append(out[drep.MapKey()], ref)
+			out[drep.MapKey()] = append(
+				out[drep.MapKey()],
+				models.NewStakeCredentialRef(a.CredentialTag, a.StakingKey),
+			)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, refs := range out {
+		slices.SortFunc(refs, compareRefsScriptFirst)
 	}
 	return out, nil
 }

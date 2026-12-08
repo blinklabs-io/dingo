@@ -1712,3 +1712,40 @@ func TestNodeAdapterDRepMetadataFromCertificatesAndSiblingSources(t *testing.T) 
 	assert.Equal(t, activeURL, activeItem.URL)
 	assert.JSONEq(t, string(activeDoc), string(activeItem.JSONMetadata))
 }
+
+// The voter id carries the CIP-129 header of the credential: 0x22/0x23 for a
+// DRep key/script hash and 0x02/0x03 for a committee hot key/script hash. The
+// script cases are Preprod voters as live Blockfrost renders them.
+func TestVoterIDCIP129Header(t *testing.T) {
+	t.Parallel()
+	drepScript, err := hex.DecodeString("763ef75661f0cd8c8fa159a79d79bfe8f9a76878bdaaff700598ee0e")
+	require.NoError(t, err)
+	ccScript, err := hex.DecodeString("e3a4c41d67592a1b8d87c62e5c5d73f7e8db836171945412d13f40f8")
+	require.NoError(t, err)
+	row := func(voterType, tag uint8, credential []byte) models.GovernanceVoteRow {
+		return models.GovernanceVoteRow{Vote: models.GovernanceVote{
+			VoterType: voterType, VoterCredentialTag: tag, VoterCredential: credential,
+		}}
+	}
+	keyID := func(hrp string, header byte, credential []byte) string {
+		id, err := bech32EncodeData(hrp, append([]byte{header}, credential...))
+		require.NoError(t, err)
+		return id
+	}
+	for _, tc := range []struct {
+		name string
+		row  models.GovernanceVoteRow
+		want string
+	}{
+		{"drep script", row(models.VoterTypeDRep, 1, drepScript),
+			"drep1ydmraa6kv8cvmry059v608tehl50nfmg0z764lmsqkvwurs40sw2z"},
+		{"cc hot script", row(models.VoterTypeCC, 1, ccScript),
+			"cc_hot1q036f3qavavj5xudslrzuhzaw0m73kurv9ceg4qj6yl5p7qf4a3gz"},
+		{"drep key", row(models.VoterTypeDRep, 0, drepScript), keyID("drep", 0x22, drepScript)},
+		{"cc hot key", row(models.VoterTypeCC, 0, ccScript), keyID("cc_hot", 0x02, ccScript)},
+	} {
+		got, err := voterID(tc.row)
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+}

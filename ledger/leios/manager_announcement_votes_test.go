@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -109,4 +110,31 @@ func TestVoteManagerAnnouncementVotesCountsLegacyVotes(t *testing.T) {
 	votes, err := fixture.mgr.AnnouncementVotes(slot, rbHash, ebHash)
 	require.NoError(t, err)
 	require.Equal(t, uint64(190), votes.VerifiedStake)
+}
+
+// A ranking block's announcement is armed under the chain's identity for the
+// block, which on a full-CBOR network is not the header's plain hash.
+func TestHandleChainBlockArmsUnderChainPointIdentity(t *testing.T) {
+	t.Parallel()
+	fixture := newHeaderArmingFixture(
+		t, &fakeSlotProvider{slot: headerArmingEbAcquiredAt},
+	)
+	announcement, err := cbor.Encode(
+		[]any{blockHash(7).Bytes(), uint64(4096)},
+	)
+	require.NoError(t, err)
+	block := dijkstraRankingBlock(
+		t, 5, headerArmingRbSlot, blockHash(1), announcement,
+	)
+	identity := lcommon.NewBlake2b256([]byte("configured-identity"))
+	require.NotEqual(t, identity, block.Hash())
+	evt := chainEventOf(block)
+	evt.Point.Hash = identity.Bytes()
+
+	fixture.mgr.handleChainBlock(evt)
+
+	fixture.mgr.mu.Lock()
+	defer fixture.mgr.mu.Unlock()
+	require.Contains(t, fixture.mgr.announcements, identity)
+	require.NotContains(t, fixture.mgr.announcements, block.Hash())
 }

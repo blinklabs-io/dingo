@@ -17,8 +17,11 @@ package dingo
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"log/slog"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,7 +40,10 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	gouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	"github.com/blinklabs-io/gouroboros/protocol/leiosnotify"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
@@ -45,6 +51,87 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// leiosNotifyOwnerTestLedger accepts every ranking-block announcement as
+// current and valid, so the test can announce a block to the replacement peer
+// before voting on it.
+type leiosNotifyOwnerTestLedger struct {
+	slot uint64
+}
+
+func (l leiosNotifyOwnerTestLedger) CurrentSlot() (uint64, error) {
+	return l.slot, nil
+}
+
+func (leiosNotifyOwnerTestLedger) SlotToTime(uint64) (time.Time, error) {
+	return time.Now().Add(-time.Minute), nil
+}
+
+func (leiosNotifyOwnerTestLedger) ValidateLeiosAnnouncementHeader(
+	gledger.BlockHeader,
+) (ledger.LeiosAnnouncementOCINStaleness, error) {
+	return ledger.LeiosAnnouncementFreshOCIN, nil
+}
+
+func (leiosNotifyOwnerTestLedger) ValidateLeiosEndorserBlockTransactions(
+	context.Context,
+	gledger.BlockHeader,
+	[]byte,
+	[][]byte,
+) error {
+	return nil
+}
+
+// leiosNotifyOwnerTestAnnouncement returns a one-transaction endorser block,
+// its transaction and a ranking-block header announcing it.
+func leiosNotifyOwnerTestAnnouncement(
+	t *testing.T,
+) (*dijkstra.DijkstraBlockHeader, []byte, []byte, []byte) {
+	t.Helper()
+	rawHex, err := os.ReadFile(
+		"ouroboros/testdata/musashi_type8_dijkstra_header.hex",
+	)
+	require.NoError(t, err)
+	raw, err := hex.DecodeString(strings.TrimSpace(string(rawHex)))
+	require.NoError(t, err)
+	header, err := dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+	// A minimal Dijkstra block_transaction: [body, witnesses, aux, is_valid].
+	body, err := cbor.Encode(map[uint]any{
+		0: cbor.Tag{Number: 258, Content: []any{
+			[]any{make([]byte, lcommon.Blake2b256Size), uint64(0)},
+		}},
+		1: []any{[]any{
+			append([]byte{0x61}, make([]byte, 28)...),
+			uint64(1_000_000),
+		}},
+		2: uint64(100_000),
+	})
+	require.NoError(t, err)
+	tx, err := cbor.Encode([]any{
+		cbor.RawMessage(body), map[uint]any{}, nil, true,
+	})
+	require.NoError(t, err)
+	ebRaw, err := (lcommon.LeiosEndorserBlock{
+		TransactionReferences: []lcommon.LeiosTransactionReference{{
+			TransactionHash: lcommon.Blake2b256Hash(tx),
+			TransactionSize: uint32(len(tx)), //nolint:gosec // small fixture
+		}},
+	}).MarshalCBOR()
+	require.NoError(t, err)
+	announcement, err := cbor.Encode([]any{
+		lcommon.Blake2b256Hash(ebRaw).Bytes(),
+		uint64(len(ebRaw)),
+	})
+	require.NoError(t, err)
+	header.LeiosHeaderExtension[1] = announcement
+	header.SetCbor(nil)
+	raw, err = header.MarshalCBOR()
+	require.NoError(t, err)
+	header, err = dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+	return header, raw, ebRaw, tx
+}
 
 type leiosNotifyTestConn struct {
 	net.Conn
@@ -109,6 +196,7 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 		Validator: ledgerState, MempoolCapacity: 1024 * 1024,
 	})
 	require.NoError(t, err)
+	announcingHeader, announcementRaw, ebRaw, ebTx := leiosNotifyOwnerTestAnnouncement(t)
 	n := &Node{}
 	ownerClosed := make(chan *gouroboros.Connection, 2)
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{
@@ -121,11 +209,13 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 	t.Cleanup(func() { require.NoError(t, cm.Stop(context.Background())) })
 	o, err := ouroborosPkg.NewOuroboros(ouroborosPkg.OuroborosConfig{
 		Logger: logger, EventBus: bus, LedgerState: ledgerState,
-		ChainLedger:             newSDKLedgerRole(ledgerState),
-		LeiosAnnouncementLedger: ledgerState,
-		Mempool:                 harnessMempool,
-		ChainsyncState:          chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
-		ConnManager:             cm,
+		ChainLedger: newSDKLedgerRole(ledgerState),
+		LeiosAnnouncementLedger: leiosNotifyOwnerTestLedger{
+			slot: announcingHeader.SlotNumber(),
+		},
+		Mempool:        harnessMempool,
+		ChainsyncState: chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
+		ConnManager:    cm,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger: logger, EventBus: bus, ConnManager: cm,
 		}),
@@ -254,31 +344,57 @@ func TestHandleConnManagerClosedOwnerKeepsReplacementLeiosNotifyDelivery(t *test
 	require.Same(t, newConn, cm.GetConnectionById(newConn.Id()))
 	require.NoError(t, newPeer.LeiosNotify().Client.Sync())
 
+	// A vote is sent only on a connection that has been sent the
+	// announcement of its ranking block, so announce one first.
+	rbHash := announcingHeader.Hash()
+	require.NoError(t, o.BroadcastEndorserBlock(
+		announcingHeader.SlotNumber(),
+		lcommon.Blake2b256Hash(ebRaw).Bytes(),
+		ebRaw,
+		[][]byte{ebTx},
+	))
+	o.EnqueueLeiosBlockAnnouncement(announcementRaw)
+	first := testutil.RequireReceive(t, received, 5*time.Second, "replacement announcement")
+	require.Equal(t, uint8(leiosnotify.MessageTypeBlockAnnouncement), first.Type())
+	nextVote := func(description string) protocol.Message {
+		for {
+			msg := testutil.RequireReceive(t, received, 5*time.Second, description)
+			if msg.Type() == uint8(leiosnotify.MessageTypeVotesOffer) {
+				return msg
+			}
+			// The endorser block's own offers follow its announcement.
+			require.Contains(t, []uint8{
+				uint8(leiosnotify.MessageTypeBlockOffer),
+				uint8(leiosnotify.MessageTypeBlockTxsOffer),
+			}, msg.Type())
+		}
+	}
+
 	// Control delivery establishes that the replacement's client is running
 	// and its server owner is registered before the stale close callback.
 	o.EnqueueLeiosPrototypeVote(lcommon.LeiosPrototypeVote{
-		AnnouncingRbHash: lcommon.NewBlake2b256([]byte("control")),
+		AnnouncingRbHash: rbHash,
 		VoterId:          6,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	})
-	control := testutil.RequireReceive(t, received, 5*time.Second, "replacement control notification")
+	control := nextVote("replacement control notification")
 	require.Equal(t, uint8(leiosnotify.MessageTypeVotesOffer), control.Type())
 	controlOffer, ok := control.(*leiosnotify.MsgVotesOffer)
 	require.True(t, ok)
 	require.Equal(t, []lcommon.LeiosPrototypeVote{{
-		AnnouncingRbHash: lcommon.NewBlake2b256([]byte("control")),
+		AnnouncingRbHash: rbHash,
 		VoterId:          6,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	}}, controlOffer.PrototypeVotes)
 
 	n.handleConnManagerClosedOwner(oldConn, false, nil)
 	vote := lcommon.LeiosPrototypeVote{
-		AnnouncingRbHash: lcommon.NewBlake2b256([]byte("after-cleanup")),
+		AnnouncingRbHash: rbHash,
 		VoterId:          7,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	}
 	o.EnqueueLeiosPrototypeVote(vote)
-	msg := testutil.RequireReceive(t, received, 5*time.Second, "replacement peer receives LeiosNotify vote")
+	msg := nextVote("replacement peer receives LeiosNotify vote")
 	require.Equal(t, uint8(leiosnotify.MessageTypeVotesOffer), msg.Type())
 	msgOffer, ok := msg.(*leiosnotify.MsgVotesOffer)
 	require.True(t, ok)

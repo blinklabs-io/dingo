@@ -725,10 +725,41 @@ func stakeDeposits(
 	result any,
 ) olocalstatequery.StakeDelegDepositsResult {
 	t.Helper()
-	reply := result.([]any)[0]
-	deposits, ok := reply.(olocalstatequery.StakeDelegDepositsResult)
-	require.True(t, ok)
-	return deposits
+	if deposits, ok := replyBody(t, result).(olocalstatequery.StakeDelegDepositsResult); ok {
+		return deposits
+	}
+	return decodedReply[olocalstatequery.StakeDelegDepositsResult](t, result)
+}
+
+// replyBody returns the one element of a reply's wrapper.
+func replyBody(t *testing.T, result any) any {
+	t.Helper()
+	wrapped, ok := result.([]any)
+	require.True(t, ok, "reply is %T", result)
+	require.Len(t, wrapped, 1)
+	return wrapped[0]
+}
+
+// decodedReply decodes a reply the dispatcher has re-encoded in the ledger's
+// layout, wrapper included, as a client would. Only that layout is accepted:
+// its body is pre-encoded CBOR, either alone or as a list of encoded parts.
+func decodedReply[T any](t *testing.T, result any) T {
+	t.Helper()
+	switch body := replyBody(t, result).(type) {
+	case cbor.RawMessage:
+	case []any:
+		for _, part := range body {
+			require.IsType(t, cbor.RawMessage{}, part)
+		}
+	default:
+		require.Failf(t, "unexpected reply body", "%T", body)
+	}
+	enc, err := cbor.Encode(result)
+	require.NoError(t, err)
+	var out T
+	_, err = cbor.Decode(enc, &out)
+	require.NoError(t, err)
+	return out
 }
 
 func stakeQueryCred(stakeKey []byte) olocalstatequery.StakeCredential {
@@ -850,6 +881,22 @@ func TestQuery_PinnedPointReachesStakeDelegDeposits(t *testing.T) {
 		olocalstatequery.StakeDelegDepositsResult{cred: 2_000_000},
 		stakeDeposits(t, result),
 	)
+
+	// An empty set answers every account registered at the point, including
+	// one deregistered since.
+	result, err = ls.Query(
+		context.Background(),
+		shelleyLeafQuery(&olocalstatequery.ShelleyStakeDelegDepositsQuery{
+			Creds: cbor.NewSetType([]olocalstatequery.StakeCredential{}, true),
+		}),
+		QueryPoint{Slot: 300, Hash: hash},
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		olocalstatequery.StakeDelegDepositsResult{cred: 2_000_000},
+		stakeDeposits(t, result),
+	)
 }
 
 // TestQueryShelleyStakeDelegDeposits_ImportedBaseline covers a credential
@@ -928,12 +975,19 @@ func delegationsAndRewards(
 	result any,
 ) (map[olocalstatequery.StakeCredential]ledger.Blake2b224, map[olocalstatequery.StakeCredential]uint64) {
 	t.Helper()
-	reply := result.([]any)[0].([]any)
+	reply, ok := replyBody(t, result).([]any)
+	require.True(t, ok)
+	require.Len(t, reply, 2)
 	delegations, ok := reply[0].(map[olocalstatequery.StakeCredential]ledger.Blake2b224)
-	require.True(t, ok)
-	rewards, ok := reply[1].(map[olocalstatequery.StakeCredential]uint64)
-	require.True(t, ok)
-	return delegations, rewards
+	if ok {
+		rewards, ok := reply[1].(map[olocalstatequery.StakeCredential]uint64)
+		require.True(t, ok)
+		return delegations, rewards
+	}
+	decoded := decodedReply[olocalstatequery.FilteredDelegationsAndRewardAccountsResult](
+		t, result,
+	)
+	return decoded.Delegations, decoded.Rewards
 }
 
 func seedPoolDelegationAt(
@@ -1094,9 +1148,10 @@ func voteDelegatees(
 	result any,
 ) olocalstatequery.FilteredVoteDelegateesResult {
 	t.Helper()
-	delegatees, ok := result.([]any)[0].(olocalstatequery.FilteredVoteDelegateesResult)
-	require.True(t, ok)
-	return delegatees
+	if delegatees, ok := replyBody(t, result).(olocalstatequery.FilteredVoteDelegateesResult); ok {
+		return delegatees
+	}
+	return decodedReply[olocalstatequery.FilteredVoteDelegateesResult](t, result)
 }
 
 func TestQueryShelleyFilteredVoteDelegatees_PinnedPointAnswersAtThatPoint(

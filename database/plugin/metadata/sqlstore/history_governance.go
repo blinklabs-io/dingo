@@ -16,10 +16,12 @@
 package sqlstore
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -95,20 +97,16 @@ func (s *Store) GetGovernanceVotesPage(
 	if err != nil {
 		return nil, 0, err
 	}
-	const from = ` FROM governance_vote_history h
-JOIN governance_vote v ON v.id = h.vote_id
-JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL
-LEFT JOIN "transaction" cast_tx ON cast_tx.hash = h.tx_hash
-LEFT JOIN applied_transaction cast_at ON cast_at.tx_id = cast_tx.id
-WHERE h.deleted = false`
-	where := ""
+	// voteWhere holds the predicates on v alone, so the slot window can
+	// test them in a correlated subquery.
+	voteWhere := ""
 	var args []any
 	if filter.ProposalID != nil {
-		where += " AND v.proposal_id = ?"
+		voteWhere += " AND v.proposal_id = ?"
 		args = append(args, *filter.ProposalID)
 	}
 	if filter.VoterType != nil {
-		where += " AND v.voter_type = ?"
+		voteWhere += " AND v.voter_type = ?"
 		args = append(args, *filter.VoterType)
 	}
 	if len(filter.VoterCredentials) > 0 {
@@ -120,32 +118,68 @@ WHERE h.deleted = false`
 			)
 			args = append(args, credential.CredentialTag, credential.Credential)
 		}
-		where += " AND (" + strings.Join(predicates, " OR ") + ")"
+		voteWhere += " AND (" + strings.Join(predicates, " OR ") + ")"
 	}
 	if filter.AuthorizedBy != nil {
 		// A subquery, not a list of the member's hot credentials: a member
 		// that rotates on a schedule authorizes thousands, and an OR chain
-		// that long exceeds SQLite's expression depth.
-		where += ` AND EXISTS (SELECT 1 FROM auth_committee_hot a
-WHERE a.cold_credential_tag = ? AND a.cold_credential = ?
-  AND a.hot_credential_tag = v.voter_credential_tag
-  AND a.host_credential = v.voter_credential)`
+		// that long exceeds SQLite's expression depth. An IN list lets the
+		// planner probe the voter index per authorized credential; a
+		// correlated EXISTS is tested against every committee vote.
+		voteWhere += ` AND (v.voter_credential_tag, v.voter_credential) IN (
+SELECT a.hot_credential_tag, a.host_credential FROM auth_committee_hot a
+WHERE a.cold_credential_tag = ? AND a.cold_credential = ?)`
 		args = append(
 			args,
 			filter.AuthorizedBy.CredentialTag,
 			filter.AuthorizedBy.Credential,
 		)
 	}
+	// A filter on the voter kind alone matches most casts. The planner
+	// still reaches them through the voter index, one random read per
+	// cast, and sorts them all for any page; listing casts by slot instead
+	// reads the history table in order. CROSS JOIN fixes that join order in
+	// SQLite; the join conditions go in WHERE because PostgreSQL rejects ON
+	// after CROSS JOIN.
+	wide := filter.ProposalID == nil && len(filter.VoterCredentials) == 0 &&
+		filter.AuthorizedBy == nil
+	from := ` FROM governance_vote_history h
+JOIN governance_vote v ON v.id = h.vote_id
+JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL`
+	where := " WHERE h.deleted = false" + voteWhere
+	if wide {
+		from = ` FROM governance_vote_history h
+CROSS JOIN governance_vote v
+CROSS JOIN governance_proposal p`
+		where += ` AND v.id = h.vote_id AND p.id = v.proposal_id
+AND p.deleted_slot IS NULL`
+	}
+	// The count leaves out the joins locating each cast's transaction: a
+	// transaction hash is unique and applied_transaction is keyed by it, so
+	// neither changes the number of rows, and probing them per cast is most
+	// of the count's cost.
 	var total int
 	if err := db.QueryRowContext(
 		ctx, "SELECT COUNT(*)"+from+where, args...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count governance votes: %w", err)
 	}
-	if total == 0 {
-		return ret, 0, nil
+	if total == 0 || offset >= total {
+		return ret, total, nil
 	}
 	dir := orderDirectionFromString(order)
+	pageWhere, pageArgs, pageOffset := where, args, offset
+	if wide {
+		window, err := governanceVoteSlotWindow(
+			ctx, db, voteWhere, args, limit, offset, dir,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		pageWhere += window.where
+		pageArgs = append(slices.Clone(args), window.args...)
+		pageOffset = offset - window.before
+	}
 	query, queryArgs := addLimitOffset(
 		`SELECT v.id, v.proposal_id, v.voter_type, v.voter_credential_tag,
 v.voter_credential, h.vote, h.anchor_url, h.anchor_hash, v.added_slot,
@@ -181,9 +215,11 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
     WHERE later.vote_id = h.vote_id AND later.deleted = false
       AND (later.transition_slot > h.transition_slot
         OR (later.transition_slot = h.transition_slot AND later.id > h.id))
-) THEN 1 ELSE 0 END`+from+where+
-			governanceVoteCastOrder(dir),
-		args, limit, offset,
+) THEN 1 ELSE 0 END`+from+`
+LEFT JOIN "transaction" cast_tx ON cast_tx.hash = h.tx_hash
+LEFT JOIN applied_transaction cast_at ON cast_at.tx_id = cast_tx.id`+
+			pageWhere+governanceVoteCastOrder(dir),
+		pageArgs, limit, pageOffset,
 	)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
@@ -225,6 +261,95 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
 		return nil, 0, err
 	}
 	return ret, total, nil
+}
+
+// governanceVoteWindow bounds a page of casts to the slots it spans.
+type governanceVoteWindow struct {
+	where string
+	args  []any
+	// before counts the matching casts ahead of the window's first slot.
+	before int
+}
+
+// governanceVoteSlotWindow finds the slots of a page's first and last casts
+// in the order dir, and how many casts come before the first slot. The
+// casts of a slot are ordered by their block position, which the history
+// table does not hold, so the window spans whole slots and the page query
+// orders within them. offset must be below the number of matching casts.
+//
+// Each lookup walks the slot index from the start of dir and stops at the
+// cast it needs. The always-true range on transition_slot is what makes
+// SQLite take the index here: without it, a LIMIT 1 or an OFFSET leads the
+// planner to read every cast and sort them.
+func governanceVoteSlotWindow(
+	ctx context.Context,
+	db queryer,
+	voteWhere string,
+	voteArgs []any,
+	limit int,
+	offset int,
+	dir string,
+) (governanceVoteWindow, error) {
+	matching := ` FROM governance_vote_history h
+WHERE h.deleted = false AND h.transition_slot >= 0 AND EXISTS (
+SELECT 1 FROM governance_vote v
+JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL
+WHERE v.id = h.vote_id` + voteWhere + `)`
+	slotAt := func(position int) (uint64, bool, error) {
+		query, args := addLimitOffset(
+			"SELECT h.transition_slot"+matching+
+				" ORDER BY h.transition_slot "+dir,
+			slices.Clone(voteArgs), 1, position,
+		)
+		var slot uint64
+		err := db.QueryRowContext(ctx, query, args...).Scan(&slot)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("locate governance vote page: %w", err)
+		}
+		return slot, true, nil
+	}
+	first, found, err := slotAt(offset)
+	if err != nil {
+		return governanceVoteWindow{}, err
+	}
+	if !found {
+		return governanceVoteWindow{}, errors.New(
+			"locate governance vote page: offset past the last cast",
+		)
+	}
+	ahead, start, through := " < ?", " >= ?", " <= ?"
+	if dir == "DESC" {
+		ahead, start, through = " > ?", " <= ?", " >= ?"
+	}
+	window := governanceVoteWindow{
+		where: " AND h.transition_slot" + start,
+		args:  []any{first},
+	}
+	if limit > 0 {
+		last, found, err := slotAt(offset + limit - 1)
+		if err != nil {
+			return governanceVoteWindow{}, err
+		}
+		if found {
+			window.where += " AND h.transition_slot" + through
+			window.args = append(window.args, last)
+		}
+	}
+	if offset > 0 {
+		if err := db.QueryRowContext(
+			ctx,
+			"SELECT COUNT(*)"+matching+" AND h.transition_slot"+ahead,
+			append(slices.Clone(voteArgs), first)...,
+		).Scan(&window.before); err != nil {
+			return governanceVoteWindow{}, fmt.Errorf(
+				"count governance votes before page: %w", err,
+			)
+		}
+	}
+	return window, nil
 }
 
 // governanceVoteCastOrder orders vote casts as db-sync lists its

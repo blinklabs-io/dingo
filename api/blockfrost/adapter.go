@@ -5142,6 +5142,12 @@ func (a *NodeAdapter) Transaction(
 		outputs = []models.Utxo{*tx.CollateralReturn}
 	}
 	outputAmount := aggregateTransactionOutputAmount(outputs)
+	// A phase-2 invalid transaction pays its forfeited collateral, not its
+	// body fee.
+	fees := tx.Fee
+	if !tx.Valid {
+		fees = tx.CollateralFee
+	}
 	utxoCount := transactionUtxoCount(tx)
 	// Transaction types share era IDs; block types are one higher.
 	deposit, err := a.transactionDeposit(
@@ -5167,7 +5173,7 @@ func (a *NodeAdapter) Transaction(
 		BlockTime:          blockTime,
 		Index:              tx.BlockIndex,
 		OutputAmount:       outputAmount,
-		Fees:               strconv.FormatUint(uint64(tx.Fee), 10),
+		Fees:               strconv.FormatUint(uint64(fees), 10),
 		Deposit:            strconv.FormatUint(deposit, 10),
 		TreasuryDonation:   bigIntString(decodedTx.Donation()),
 		Size:               size,
@@ -5193,9 +5199,9 @@ func (a *NodeAdapter) Transaction(
 // works while the sentinel is the outermost prefix.
 type TransactionRejectedError struct {
 	Cause error
-	// AllInputsSpent marks a Conway rejection in which none of the
-	// transaction's spending inputs exist, the case cardano-node reports as a
-	// mempool failure ahead of every ledger rule.
+	// AllInputsSpent marks a Conway rejection by the MEMPOOL rule: none of
+	// the transaction's spending inputs exist, and cardano-node reports that
+	// failure alone, ahead of every ledger rule.
 	AllInputsSpent bool
 }
 
@@ -5295,7 +5301,7 @@ func (a *NodeAdapter) TransactionSubmit(
 		}
 		return "", &TransactionRejectedError{
 			Cause:          err,
-			AllInputsSpent: allSpendInputsMissing(tx, err),
+			AllInputsSpent: allSpendInputsMissing(err),
 		}
 	}
 	return tx.Hash().String(), nil
@@ -5623,7 +5629,7 @@ func collateralReturnOutputInfo(
 	inlineDatum, referenceScriptHash := utxoDatumAndScriptRef(output)
 	return TransactionOutputInfo{
 		Address:             output.Address().String(),
-		Amount:              addressAmountsFromUtxo(utxo),
+		Amount:              lovelaceAmount(utxo),
 		OutputIndex:         index,
 		DataHash:            dataHash,
 		InlineDatum:         inlineDatum,
@@ -6805,9 +6811,16 @@ func (a *NodeAdapter) transactionInputInfoFromUtxo(
 			inlineDatum, referenceScriptHash = utxoDatumAndScriptRef(output)
 		}
 	}
+	amount := addressAmountsFromUtxo(utxo)
+	// Blockfrost reads neither the native assets nor the reference script
+	// of an output pledged as collateral, only its lovelace.
+	if collateral {
+		amount = lovelaceAmount(utxo)
+		referenceScriptHash = nil
+	}
 	return TransactionInputInfo{
 		Address:             addr,
-		Amount:              addressAmountsFromUtxo(utxo),
+		Amount:              amount,
 		TxHash:              hex.EncodeToString(utxo.TxId),
 		OutputIndex:         utxo.OutputIdx,
 		DataHash:            optionalHexString(utxo.DatumHash),
@@ -7423,6 +7436,16 @@ func addressAmountsFromUtxo(
 		})
 	}
 	return ret
+}
+
+// lovelaceAmount lists only the lovelace of utxo. Blockfrost reads no native
+// assets for a collateral input or a collateral return output (db-sync keeps
+// the latter's assets only as a text description).
+func lovelaceAmount(utxo models.Utxo) []AddressAmountInfo {
+	return []AddressAmountInfo{{
+		Unit:     "lovelace",
+		Quantity: strconv.FormatUint(uint64(utxo.Amount), 10),
+	}}
 }
 
 func optionalHexString(data []byte) *string {

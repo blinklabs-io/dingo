@@ -47,8 +47,9 @@ func TestMySQLGovernanceVoteTombstones(t *testing.T) {
 }
 
 var governanceVoteTombstoneScenarios = map[string]func(*testing.T, *Store){
-	"AtSlot":   testVotesAtSlotOmitsVoteDeletedBeforeRecast,
-	"Rollback": testVoteRollbackRestoresDeletionAcrossRecast,
-	"Page":     testVotesPageDeletionBelongsToDeletedCast,
-	"Order":    testVotesPageLedgerVoterOrder,
+	"AtSlot":    testVotesAtSlotOmitsVoteDeletedBeforeRecast,
+	"Rollback":  testVoteRollbackRestoresDeletionAcrossRecast,
+	"Page":      testVotesPageDeletionBelongsToDeletedCast,
+	"Order":     testVotesPageLedgerVoterOrder,
+	"Committee": testVotesPageCommitteePages,
 }

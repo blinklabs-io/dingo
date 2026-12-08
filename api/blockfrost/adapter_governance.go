@@ -813,16 +813,29 @@ func voterRole(voterType uint8) string {
 	}
 }
 
+// voterID renders a vote's voter as Blockfrost does: a pool id for a stake
+// pool, otherwise the CIP-129 id of the credential. lcommon.Voter.String is
+// not used because it packs the voter type into the header's high nibble,
+// which yields 0x13 and 0x33 instead of 0x03 and 0x23 for script voters.
 func voterID(row models.GovernanceVoteRow) (string, error) {
-	voterType, ok := lcommonVoterType(
-		row.Vote.VoterType, row.Vote.VoterCredentialTag,
-	)
-	if !ok || len(row.Vote.VoterCredential) != 28 {
+	credential := row.Vote.VoterCredential
+	if len(credential) != 28 {
 		return "", fmt.Errorf("vote %d has an invalid voter", row.Vote.ID)
 	}
-	voter := lcommon.Voter{Type: voterType}
-	copy(voter.Hash[:], row.Vote.VoterCredential)
-	return voter.String(), nil
+	hasScript := row.Vote.VoterCredentialTag == 1
+	switch row.Vote.VoterType {
+	case models.VoterTypeCC:
+		return committeeCredentialID("cc_hot", false, credential, hasScript), nil
+	case models.VoterTypeDRep:
+		return bech32EncodeData(
+			"drep",
+			append([]byte{cip129DRepHeader(hasScript)}, credential...),
+		)
+	case models.VoterTypeSPO:
+		return lcommon.PoolId(lcommon.NewBlake2b224(credential)).String(), nil
+	default:
+		return "", fmt.Errorf("vote %d has an invalid voter", row.Vote.ID)
+	}
 }
 
 // votesPage reads one page of votes and locates their casting transactions.

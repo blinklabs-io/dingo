@@ -15866,8 +15866,11 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 }
 
 // WithResolvingTxValidationSession is WithTxValidationSession for mempool
-// admission. resolve returns the live confirmed outputs among refs from the
-// session's database transaction, the snapshot its validations read.
+// admission. Its validate applies the MEMPOOL rule's all-inputs-spent check
+// before the LEDGER rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
+// with the pending overlays. resolve returns the live confirmed outputs among
+// refs from the session's database transaction, the snapshot its validations
+// read.
 // isApplied reports whether a transaction has an applied row in that snapshot.
 func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 	fn func(
@@ -15883,8 +15886,48 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 		isApplied func(hash []byte) (bool, error),
 	) error,
 ) error {
+	return ls.withMempoolTxValidationSession(ctx, true, fn)
+}
+
+// WithResolvingTxRevalidationSession is WithResolvingTxValidationSession for
+// revalidating pooled transactions: its validate applies the LEDGER rules
+// alone, as WithTxValidationSession's does, so revalidation reports the same
+// failures whichever of the two sessions it opens.
+func (ls *LedgerState) WithResolvingTxRevalidationSession(ctx context.Context,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		resolve func(refs []models.UtxoId) ([]models.Utxo, error),
+		isApplied func(hash []byte) (bool, error),
+	) error,
+) error {
+	return ls.withMempoolTxValidationSession(ctx, false, fn)
+}
+
+func (ls *LedgerState) withMempoolTxValidationSession(ctx context.Context,
+	mempoolAdmission bool,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		resolve func(refs []models.UtxoId) ([]models.Utxo, error),
+		isApplied func(hash []byte) (bool, error),
+	) error,
+) error {
 	return ls.withResolvingTxValidationSession(
 		ctx,
+		mempoolAdmission,
 		nil,
 		nil,
 		false,
@@ -15941,6 +15984,7 @@ func (ls *LedgerState) WithLeiosSelectionSession(ctx context.Context,
 		expectedParent = parentHash
 	}
 	err := ls.withResolvingTxValidationSession(ctx,
+		false,
 		expectedParent,
 		nil,
 		false,
@@ -16029,6 +16073,7 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 	) error,
 ) error {
 	return ls.withResolvingTxValidationSession(ctx,
+		false,
 		expectedParentHash,
 		referenceSlot,
 		readWrite,
@@ -16210,6 +16255,7 @@ func (ls *LedgerState) tickTxValidationSnapshot(
 }
 
 func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
+	mempoolAdmission bool,
 	expectedParentHash []byte,
 	referenceSlot *uint64,
 	readWrite bool,
@@ -16359,7 +16405,17 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				snapshot.protocolParameters,
 				snapshot.generation,
 			)
-			if err == nil {
+			switch {
+			case err != nil:
+			case mempoolAdmission:
+				err = eras.ValidateMempoolTx(
+					validationEra,
+					tx,
+					snapshot.referenceSlot,
+					state,
+					pp,
+				)
+			default:
 				err = validationEra.ValidateTxFunc(
 					tx,
 					snapshot.referenceSlot,

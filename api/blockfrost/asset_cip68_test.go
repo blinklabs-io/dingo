@@ -138,6 +138,58 @@ func TestCIP68MetadataRules(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "fffe", got["name"])
 	})
+	// Preprod 7badd4d4...726f737423303139's reference datum keys the text
+	// "deadbeef" and then the bytes 0xdeadbeef, which render alike; the later
+	// one wins, as it does when Blockfrost assigns them to one object.
+	t.Run("keys rendering alike keep the later value", func(t *testing.T) {
+		got, _, _, ok := cip68Metadata(constr(metadata(
+			name, image,
+			[2]any{[]byte("deadbeef"), []byte("ano")},
+			[2]any{[]byte{0xde, 0xad, 0xbe, 0xef}, []byte("ne")},
+		), encode(2)), "nft")
+		require.True(t, ok)
+		assert.Equal(t, "426e65", got["deadbeef"])
+	})
+	// One key in two encodings, definite and chunked, is one key: the
+	// first value is kept, as Blockfrost's lookup by key returns it.
+	t.Run("one key in two encodings keeps the first value", func(t *testing.T) {
+		chunkedName := []byte{0x5f, 0x44, 'n', 'a', 'm', 'e', 0xff}
+		raw := []byte{0xa3}
+		raw = append(raw, encode([]byte("image"))...)
+		raw = append(raw, encode([]byte("ipfs://x"))...)
+		raw = append(raw, encode([]byte("name"))...)
+		raw = append(raw, encode([]byte("First"))...)
+		raw = append(raw, chunkedName...)
+		raw = append(raw, encode([]byte("Second"))...)
+		got, _, _, ok := cip68Metadata(constr(raw, encode(1)), "nft")
+		require.True(t, ok)
+		assert.Equal(t, "First", got["name"])
+	})
+	t.Run("a repeated file key keeps the first value", func(t *testing.T) {
+		file := []byte{0xa3}
+		file = append(file, encode([]byte("mediaType"))...)
+		file = append(file, encode([]byte("image/png"))...)
+		file = append(file, encode([]byte("src"))...)
+		file = append(file, encode([]byte("ipfs://first"))...)
+		file = append(file, encode([]byte("src"))...)
+		file = append(file, encode([]byte("ipfs://second"))...)
+		raw := []byte{0xa3}
+		raw = append(raw, encode([]byte("name"))...)
+		raw = append(raw, encode([]byte("Token"))...)
+		raw = append(raw, encode([]byte("image"))...)
+		raw = append(raw, encode([]byte("ipfs://x"))...)
+		raw = append(raw, encode([]byte("files"))...)
+		raw = append(raw, 0x81)
+		raw = append(raw, file...)
+		got, _, _, ok := cip68Metadata(constr(raw, encode(1)), "nft")
+		require.True(t, ok)
+		files, isList := got["files"].([]any)
+		require.True(t, isList)
+		require.Len(t, files, 1)
+		entry, isMap := files[0].(map[string]any)
+		require.True(t, isMap)
+		assert.Equal(t, "ipfs://first", entry["src"])
+	})
 	for label, tc := range map[string]struct {
 		datum    []byte
 		standard string

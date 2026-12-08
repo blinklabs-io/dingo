@@ -274,7 +274,7 @@ func (o *ratifyOutcome) enactState() (cbor.RawMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode protocol parameters: %w", err)
 	}
-	withdrawals, err := encodeCredentialCoinMap(o.withdrawals)
+	withdrawals, err := encodeCredentialMap(o.withdrawals)
 	if err != nil {
 		return nil, err
 	}
@@ -323,28 +323,6 @@ func (o *ratifyOutcome) futurePParams() (cbor.RawMessage, bool, error) {
 		return nil, false, fmt.Errorf("encode protocol parameters: %w", err)
 	}
 	return enc, true, nil
-}
-
-// encodeCredentialCoinMap encodes Map (Credential Staking) Coin as the
-// ledger does: in Credential's Ord order with the ledger's header rule.
-func encodeCredentialCoinMap(
-	m map[olocalstatequery.StakeCredential]uint64,
-) (cbor.RawMessage, error) {
-	keys := slices.Collect(maps.Keys(m))
-	slices.SortFunc(keys, compareLedgerCredential)
-	pairs := make([][2][]byte, 0, len(keys))
-	for _, key := range keys {
-		k, err := cbor.Encode(key)
-		if err != nil {
-			return nil, err
-		}
-		v, err := cbor.Encode(m[key])
-		if err != nil {
-			return nil, err
-		}
-		pairs = append(pairs, [2][]byte{k, v})
-	}
-	return encodeLedgerMap(pairs), nil
 }
 
 // encodeLedgerList joins encoded items into a list with the ledger's header
