@@ -69,6 +69,9 @@ func TestFoldUncreditedRewardOutputsBeforeLeavesRecordedAndNewerRounds(
 		require.NoError(t, rows.Err())
 		return out
 	}
+	require.Equal(t, []int{1, 2, 4}, epochs(
+		`SELECT epoch FROM reward_account_output ORDER BY epoch`,
+	), "folding keeps every output")
 	require.Equal(t, []int{2, 4}, epochs(
 		`SELECT epoch FROM reward_account_output WHERE folded = FALSE ORDER BY epoch`,
 	))

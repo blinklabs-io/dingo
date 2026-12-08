@@ -324,6 +324,11 @@ func TestDeriverCompactionFoldsRoundsCreditedDirectly(t *testing.T) {
 		},
 	))
 	require.Equal(t, []uint64{2, 3, 4}, unfoldedRewardEpochs(t, d, db))
+	txn := db.Transaction(t.Context(), false)
+	defer txn.Release()
+	kept, err := d.ldb.GetRewardAccountOutputs(1, txn)
+	require.NoError(t, err)
+	require.Len(t, kept, 1, "folding keeps the direct round's output")
 	stored, pending := rewardBalance(t, d, db, key)
 	require.Equal(t, [2]uint64{10, 50}, [2]uint64{stored, pending})
 }
