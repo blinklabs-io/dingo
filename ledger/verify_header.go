@@ -1550,7 +1550,16 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 	}
 	pparams := ls.GetCurrentPParams()
 	if view.fork {
-		pparams = ls.genesisOverlayProtocolParamsForBlock(block)
+		// The epoch comes from the caller's captured cache, the same view
+		// the settled check below reads, so a publication racing this call
+		// cannot select another epoch's limits.
+		if epoch, ok := epochByIDInCache(epochCache, epochId); ok {
+			pparams = ls.genesisOverlayProtocolParamsForBlockInEpoch(
+				block, epoch,
+			)
+		} else {
+			pparams = ls.genesisOverlayProtocolParamsForBlock(block)
+		}
 	}
 	limits, ok := protocolBlockLimits(pparams)
 	if !ok || limits.maxBodySize == 0 || limits.maxHeaderSize == 0 {
@@ -2292,12 +2301,21 @@ func activeSlotCoeffInverse(activeSlotsCoeff *big.Rat) uint64 {
 func (ls *LedgerState) genesisOverlayProtocolParamsForBlock(
 	block ledger.Block,
 ) lcommon.ProtocolParameters {
-	slot := block.SlotNumber()
-	epoch, err := ls.epochForSlot(slot)
+	epoch, err := ls.epochForSlot(block.SlotNumber())
 	if err != nil {
-		return ls.ProtocolParamsForSlot(slot)
+		return ls.ProtocolParamsForSlot(block.SlotNumber())
 	}
+	return ls.genesisOverlayProtocolParamsForBlockInEpoch(block, epoch)
+}
 
+// genesisOverlayProtocolParamsForBlockInEpoch is
+// genesisOverlayProtocolParamsForBlock for a block whose epoch the caller has
+// already resolved from its own captured epoch cache.
+func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
+	block ledger.Block,
+	epoch models.Epoch,
+) lcommon.ProtocolParameters {
+	slot := block.SlotNumber()
 	paramsEpoch := epoch.EpochId
 	paramsEraID := epoch.EraId
 	blockEraID := uint(block.Era().Id)

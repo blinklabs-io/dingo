@@ -174,7 +174,8 @@ the selected chain recorded after the intersection are not the fork's. That
 view is exact only within the forecast horizon of the intersection, one
 stability window past it, so a fork header beyond the horizon is deferred
 until its intersection advances. Fork candidate validation checks again, at
-the intersection, every header whose admission verdict the switch keeps.
+the intersection, every non-Byron header whose admission verdict the switch
+keeps.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of

@@ -223,6 +223,53 @@ func TestForkHeaderSizeLimitsUseHeaderEpochParameters(t *testing.T) {
 	require.False(t, IsHeaderVerificationDeferred(err))
 }
 
+// A fork header's size limits come from the epoch cache the caller captured,
+// not from a snapshot published after it: here the published cache no
+// longer describes the header's epoch, and the captured one still holds it
+// to that epoch's smaller limits.
+func TestForkHeaderSizeLimitsUseCapturedEpochCache(t *testing.T) {
+	t.Parallel()
+
+	const headerSize = 600
+	tb := forkTestBlock(t, 0x80)
+	tb.block.header.SetCbor(make([]byte, headerSize))
+	ls := sizeLimitLedger(t, tb, 1_000_000, 1_000_000)
+	ls.epochCache[0].LengthInSlots = 1_000
+	next := models.Epoch{
+		EpochId:       6,
+		StartSlot:     1_000,
+		SlotLength:    1_000,
+		LengthInSlots: 1_000,
+		EraId:         eras.ShelleyEraDesc.Id,
+		Nonce:         tb.epochNonce,
+	}
+	ls.epochCache = append(ls.epochCache, next)
+	ls.currentEpoch = next
+	setTestLedgerTip(ls, ochainsync.Tip{
+		Point:       ocommon.NewPoint(1_500, bytes.Repeat([]byte{0x62}, 32)),
+		BlockNumber: 10,
+	})
+	encoded, err := cbor.Encode(&shelley.ShelleyProtocolParameters{
+		MaxBlockBodySize:   1023,
+		MaxBlockHeaderSize: 1_000,
+	})
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, ls.db).SetPParams(
+		encoded, 0, 5, eras.ShelleyEraDesc.Id, nil,
+	))
+	ls.publishSnapshotsLocked()
+	captured := ls.epochCacheSnapshot()
+	ls.epochCache = []models.Epoch{next}
+	ls.publishSnapshotsLocked()
+
+	err = ls.verifySelectedBlockHeaderStateWithCache(
+		t.Context(), tb.block, 5, captured, tb.epochNonce,
+		forkIntersectionBefore(t, tb.block.SlotNumber()),
+	)
+	require.ErrorContains(t, err, "maxBlockBodySize")
+	require.False(t, IsHeaderVerificationDeferred(err))
+}
+
 // Installing a candidate keeps the admission verdict its headers carry.
 // Candidate validation checks such a header again at the candidate's
 // intersection, where the selected chain's later registration of the
