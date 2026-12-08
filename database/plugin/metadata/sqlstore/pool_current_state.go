@@ -616,10 +616,11 @@ func lookupPoolCurrentStates(
 }
 
 // readSnapshot returns txn when the caller supplied one. Otherwise it begins
-// a read transaction, which the caller ends with the returned func: the
-// pool_current_state reads issue several statements, and in autocommit each
-// would read its own snapshot, so a rollback committing between them could
-// remove a registration the lookup already selected.
+// a read transaction, which the caller ends with the returned func. A read
+// that issues several statements needs it: in autocommit each statement
+// reads its own snapshot, so a rollback committing between the
+// pool_current_state lookup and the registration load could remove a
+// registration the lookup already selected.
 func (s *Store) readSnapshot(txn types.Txn) (types.Txn, func(), error) {
 	if txn != nil {
 		return txn, func() {}, nil

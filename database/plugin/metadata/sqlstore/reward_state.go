@@ -848,6 +848,11 @@ func (s *Store) GetRewardStakeInputsInPoolKeyHashRange(
 	poolKeyHashHi []byte,
 	txn types.Txn,
 ) ([]*models.RewardStakeInput, error) {
+	txn, end, err := s.readSnapshot(txn)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
