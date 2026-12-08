@@ -5293,6 +5293,10 @@ reward-update start window (`ShouldApplyStakeRewardUpdate`), every batch
 computes one bounded chunk of pools through the epoch engine's per-pool
 precompute and saves its pool and account outputs and its cursor in the batch's
 transaction; a chunk is taken between two runs of blocks inside a batch too.
+A catch-up batch spans many blocks, so those chunks cover only part of a round.
+Before indexing a batch that crosses the boundary, the writer computes the
+chunks left one per committed transaction, so the rollover transaction does not
+write them all and the SQLite WAL can be checkpointed between them.
 The outputs carry the boundary slot as their captured slot, so a rollback below
 the boundary deletes them with the rest of the round, and the cursor then
 fails its output check and restarts. The boundary completes what is left of the

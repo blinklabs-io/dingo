@@ -151,13 +151,16 @@ type WithdrawalDebiter interface {
 
 // Writer follows the ledger into the IndexerDB.
 type Writer struct {
-	store   *indexerdb.Store
-	src     ChainSource
-	idx     BlockIndexer
-	derive  *Deriver
-	genesis func(ctx context.Context, txn *database.Txn) error
-	logger  *slog.Logger
-	batch   int
+	store  *indexerdb.Store
+	src    ChainSource
+	idx    BlockIndexer
+	derive *Deriver
+	// precomputeStep computes one chunk of the round the next boundary
+	// applies and reports whether chunks remain.
+	precomputeStep func(context.Context, *database.Txn) (bool, error)
+	genesis        func(ctx context.Context, txn *database.Txn) error
+	logger         *slog.Logger
+	batch          int
 	// limit is the number of blocks the next batch reads. It falls below
 	// batch while the blob store keeps refusing a batch for its size, and
 	// climbs back as batches commit.
@@ -238,6 +241,15 @@ func (w *Writer) WithSparseBatches() *Writer {
 // IndexerDB's own rows.
 func (w *Writer) WithDeriver(d *Deriver) *Writer {
 	w.derive = d
+	w.precomputeStep = func(
+		ctx context.Context,
+		txn *database.Txn,
+	) (bool, error) {
+		if err := d.PrecomputeRewards(ctx, txn); err != nil {
+			return false, fmt.Errorf("precompute rewards: %w", err)
+		}
+		return d.precomputePending(), nil
+	}
 	return w
 }
 
@@ -495,6 +507,13 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 			fold = w.derive.FoldWithdrawalCredits
 		}
 		d.DebitWithdrawals(fold)
+	}
+	if w.derive != nil && !seed {
+		if err := w.precomputeBeforeBoundary(ctx, blocks); err != nil {
+			w.dropAhead()
+			w.derive.Reset()
+			return false, err
+		}
 	}
 	write := func(txn *database.Txn) error {
 		if seed {
@@ -994,6 +1013,39 @@ func (w *Writer) indexBlocks(
 ) error {
 	defer rtrace.StartRegion(ctx, tracing.RegionIndexerIndexBlocks).End()
 	return w.idx.IndexBlocks(ctx, txn, batch, blocks)
+}
+
+// precomputeBeforeBoundary finishes the reward round the next boundary
+// applies, one chunk per committed transaction, when blocks cross that
+// boundary. A catch-up batch spans many blocks, so the one chunk each batch
+// computes leaves most of a round to the boundary, and the rollover
+// transaction would write all of it at once: a SQLite WAL cannot be
+// checkpointed past an open transaction, and every page read searches the
+// frames it holds.
+func (w *Writer) precomputeBeforeBoundary(
+	ctx context.Context,
+	blocks []models.Block,
+) error {
+	read := w.store.Database().Transaction(ctx, false)
+	n, err := w.derive.Split(read, blocks)
+	read.Release()
+	if err != nil || n == len(blocks) {
+		return err
+	}
+	for {
+		pending := false
+		txn := w.store.Database().Transaction(ctx, true)
+		err := withRegion(ctx, tracing.RegionIndexerBatch, func() error {
+			return txn.Do(func(txn *database.Txn) error {
+				var err error
+				pending, err = w.precomputeStep(ctx, txn)
+				return err
+			})
+		})
+		if err != nil || !pending {
+			return err
+		}
+	}
 }
 
 // deriveAndIndex indexes blocks, crossing every epoch boundary they contain

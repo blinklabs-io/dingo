@@ -44,9 +44,9 @@ type rewardPrecompute struct {
 // fixed by then -- the Go snapshot, the pool parameters, the performance
 // epoch's blocks and the pots -- so the boundary only completes what the
 // chunks left, recomputes the eligibility of the credentials whose
-// registration changed, and registers the round. The chunks and the cursor
-// are rows of the same transaction as the blocks, so a failed batch or a
-// rollback removes them with the batch.
+// registration changed, and registers the round. A chunk and the cursor are
+// rows of the transaction that computes them, so a failed transaction
+// removes them with it.
 func (d *Deriver) PrecomputeRewards(
 	ctx context.Context,
 	txn *database.Txn,
@@ -97,6 +97,13 @@ func (d *Deriver) PrecomputeRewards(
 	}
 	d.precompute.done = done
 	return nil
+}
+
+// precomputePending reports whether the reward round of the current epoch
+// is resolved and has chunks left to compute.
+func (d *Deriver) precomputePending() bool {
+	return d.cur != nil && d.precompute.valid &&
+		d.precompute.epoch == d.cur.EpochId && !d.precompute.done
 }
 
 // rewardCreditFoldChunk bounds the credits one claim of a compaction pass

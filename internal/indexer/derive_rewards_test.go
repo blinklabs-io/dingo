@@ -16,6 +16,8 @@ package indexer
 
 import (
 	"bytes"
+	"context"
+	"strconv"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -260,4 +262,58 @@ func TestDeriverCompactsARoundLargerThanOneClaim(t *testing.T) {
 	require.Equal(t, [2]uint64{20, 20}, [2]uint64{stored, pending})
 	stored, pending = rewardBalance(t, d, db, keys[len(keys)-1])
 	require.Equal(t, [2]uint64{10, 0}, [2]uint64{stored, pending})
+}
+
+// A batch that crosses the boundary first finishes the round's chunks, each
+// in a transaction committed before the batch's own. The rollover
+// transaction otherwise wrote every chunk the earlier batches left, and a
+// SQLite WAL cannot be checkpointed past an open transaction.
+func TestWriterCommitsPrecomputeChunksBeforeTheBoundaryBatch(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview", cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	store := newTestStore(t)
+	require.NoError(t, store.Database().SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 86400, nil,
+	))
+	deriver, err := NewDeriver(store.Database(), DeriveConfig{NodeConfig: cfg})
+	require.NoError(t, err)
+
+	chain := newFakeChain(0, "a")
+	prev := []byte(nil)
+	for i, slot := range []uint64{10, 70_000, 86_410} {
+		b := mkBlock(uint64(i), prev, "a")
+		b.Slot = slot
+		chain.canonical = append(chain.canonical, b)
+		chain.stored[string(b.Hash)] = b
+		prev = b.Hash
+	}
+	// The crossing batch fails, so only rows committed ahead of it remain.
+	idx := &syncRowIndexer{failOnNumber: map[uint64]bool{2: true}}
+	w := NewWriter(store, chain, idx, nil, 1).WithDeriver(deriver)
+	var chunks int
+	w.precomputeStep = func(_ context.Context, txn *database.Txn) (bool, error) {
+		idx.mu.Lock()
+		indexed := len(idx.indexed)
+		idx.mu.Unlock()
+		require.Equal(t, 2, indexed,
+			"chunks run only ahead of the batch that crosses the boundary")
+		chunks++
+		key := "test_chunk_" + strconv.Itoa(chunks)
+		if err := txn.DB().SetSyncState(key, "1", txn); err != nil {
+			return false, err
+		}
+		return chunks < 3, nil
+	}
+	require.Error(t, w.CatchUp(t.Context()))
+	require.Equal(t, 3, chunks)
+	for i := 1; i <= 3; i++ {
+		v, err := store.Database().GetSyncState(
+			"test_chunk_"+strconv.Itoa(i), nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, "1", v, "chunk %d was not committed", i)
+	}
 }
