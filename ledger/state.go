@@ -14863,6 +14863,12 @@ func (ls *LedgerState) CurrentEpochAndPParams() (
 	return snapshot.currentEpoch.EpochId, snapshot.currentPParams
 }
 
+// CurrentEraID returns the era of the applied ledger, read from one
+// published consensus snapshot.
+func (ls *LedgerState) CurrentEraID() uint {
+	return ls.loadConsensusSnapshot().currentEra.Id
+}
+
 // IsByronEra reports whether the applied ledger is still in the Byron era.
 func (ls *LedgerState) IsByronEra() bool {
 	return ls.loadConsensusSnapshot().currentEra.Id == eras.ByronEraDesc.Id
