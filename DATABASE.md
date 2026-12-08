@@ -4732,14 +4732,17 @@ export. It is not a bootstrap artifact; no Dingo path restarts a node from it.
 The `k` journal and the rows it covers answer a read as of a past slot as a
 rollback to that slot would leave them: `Store.RowAt` and `Store.RowsAt` take
 a row's value before its first change after the slot, else its current value.
+`RowAt` walks the journal after the slot for its one row, so a reader of many
+rows uses `RowsAt`, or `Store.AccountsAt` for every account, which walk it
+once; `Store.JournalEntriesVisited` counts the entries these reads step over.
 `Store.StateReachesSlot(slot)` says whether that is exact: the UTxO journal
 reaches the slot, and `slot + 1` is at least `mjfloor`. A slot at or past the
 tip always is. The ledger checks it before and after reading, since pruning
 raises the floor first and so a read that finishes below it was not cut.
 
 The LocalStateQuery as-of reads answer from it: `GetDrepsAtSlot` (the `g`
-rows, active ones), `GetDRepDelegatorsAtSlot` (the accounts that name a DRep
-now or changed since the slot, each read as of it, not the `l` links),
+rows, active ones), `GetDRepDelegatorsAtSlot` (every `c` row read as of the
+slot in one pass, not the `l` links),
 `GetDrepRegistrationDepositsAtSlot` (the `i` rows),
 `GetGovernanceVotesAtSlot` (the `V` rows of the proposal, soft-deleted ones
 left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,

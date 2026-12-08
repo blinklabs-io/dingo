@@ -109,6 +109,9 @@ type Store struct {
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
 	// and added-row readers stepped over.
 	rangeRowsVisited atomic.Uint64
+	// journalEntriesVisited counts the state journal entries the readers of
+	// rows as of a past slot stepped over.
+	journalEntriesVisited atomic.Uint64
 	// retention is the window the layout migration prunes to.
 	retention Retention
 	// memTableSize replaces Badger's memtable size when positive.
