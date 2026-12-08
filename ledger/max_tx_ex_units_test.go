@@ -1,0 +1,158 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledger
+
+import (
+	"testing"
+
+	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/plutigo/data"
+	"github.com/stretchr/testify/require"
+)
+
+func exUnitsTestConwayTx(
+	t *testing.T,
+	units lcommon.ExUnits,
+) gledger.Transaction {
+	t.Helper()
+	tx := &conway.ConwayTransaction{TxIsValid: true}
+	tx.WitnessSet.WsRedeemers = conway.ConwayRedeemers{
+		Redeemers: map[lcommon.RedeemerKey]lcommon.RedeemerValue{
+			{Tag: lcommon.RedeemerTagMint, Index: 0}: {
+				Data:    lcommon.Datum{Data: data.NewConstr(0)},
+				ExUnits: units,
+			},
+		},
+	}
+	raw, err := cbor.Encode(tx)
+	require.NoError(t, err)
+	decoded, err := gledger.NewTransactionFromCbor(
+		uint(conway.EraIdConway), raw,
+	)
+	require.NoError(t, err)
+	return decoded
+}
+
+func exUnitsTestLedger(t *testing.T) *LedgerState {
+	t.Helper()
+	ls := &LedgerState{
+		currentEra: eraDesc(t, eras.Eras, conway.EraIdConway),
+		currentPParams: &conway.ConwayProtocolParameters{
+			MaxTxExUnits: lcommon.ExUnits{
+				Memory: 16_500_000,
+				Steps:  10_000_000_000,
+			},
+		},
+	}
+	ls.publishSnapshotsLocked()
+	return ls
+}
+
+// The node's mempool rejects a transaction whose declared execution units
+// exceed the per-transaction maximum before any other ledger rule, with that
+// failure alone.
+func TestLedgerStateCheckTxExUnitsRejectsOverLimit(t *testing.T) {
+	t.Parallel()
+
+	ls := exUnitsTestLedger(t)
+	tx := exUnitsTestConwayTx(
+		t, lcommon.ExUnits{Memory: 17_000_000, Steps: 1_000_000},
+	)
+	err := ls.CheckTxExUnits(conway.EraIdConway, tx)
+	var exErr alonzo.ExUnitsTooBigUtxoError
+	require.ErrorAs(t, err, &exErr)
+	require.Equal(t,
+		lcommon.ExUnits{Memory: 17_000_000, Steps: 1_000_000},
+		exErr.TotalExUnits,
+	)
+	require.Equal(t,
+		lcommon.ExUnits{Memory: 16_500_000, Steps: 10_000_000_000},
+		exErr.MaxTxExUnits,
+	)
+}
+
+func TestLedgerStateCheckTxExUnitsAcceptsAtLimit(t *testing.T) {
+	t.Parallel()
+
+	ls := exUnitsTestLedger(t)
+	tx := exUnitsTestConwayTx(
+		t, lcommon.ExUnits{Memory: 16_500_000, Steps: 10_000_000_000},
+	)
+	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, tx))
+}
+
+// Whenever the ledger would not reach its ExUnitsTooBigUTxO rule with the
+// current parameters, the early check passes the transaction on.
+func TestLedgerStateCheckTxExUnitsDefersWhenLedgerSkipsRule(t *testing.T) {
+	t.Parallel()
+
+	over := exUnitsTestConwayTx(
+		t, lcommon.ExUnits{Memory: 17_000_000, Steps: 1_000_000},
+	)
+
+	// A wrong-era submission reaches the ledger's typed era mismatch.
+	ls := exUnitsTestLedger(t)
+	require.NoError(t, ls.CheckTxExUnits(babbage.EraIdBabbage, over))
+
+	// Unknown parameters.
+	ls = &LedgerState{}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, over))
+
+	// Parameters of another era's type fail Conway validation first.
+	conwayEra := eraDesc(t, eras.Eras, conway.EraIdConway)
+	ls = &LedgerState{
+		currentEra: conwayEra,
+		currentPParams: &babbage.BabbageProtocolParameters{
+			MaxTxExUnits: lcommon.ExUnits{Memory: 1, Steps: 1},
+		},
+	}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, over))
+
+	// An era without a ValidateTxFunc accepts every transaction.
+	bare := conwayEra
+	bare.ValidateTxFunc = nil
+	ls = &LedgerState{
+		activeEras: []eras.EraDesc{bare},
+		currentEra: bare,
+		currentPParams: &conway.ConwayProtocolParameters{
+			MaxTxExUnits: lcommon.ExUnits{Memory: 1, Steps: 1},
+		},
+	}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, over))
+
+	// Configured Dijkstra validation skipping accepts every Dijkstra
+	// transaction.
+	dpp := &dijkstra.DijkstraProtocolParameters{}
+	dpp.MaxTxExUnits = lcommon.ExUnits{Memory: 1, Steps: 1}
+	active := eras.ActiveEras(true)
+	ls = &LedgerState{
+		activeEras:     active,
+		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
+		currentPParams: dpp,
+		config:         LedgerStateConfig{SkipDijkstraTxValidation: true},
+	}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, ls.CheckTxExUnits(dijkstra.EraIdDijkstra, over))
+}

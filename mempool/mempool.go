@@ -289,6 +289,20 @@ type TxSizeLimitProvider interface {
 	MaxTxSize(txType uint) (uint, bool)
 }
 
+// TxExUnitsLimitChecker optionally applies the ledger's per-transaction
+// execution-unit limit (ExUnitsTooBigUTxO) to a decoded submission before the
+// mutation gate or any other ledger rule. The reference mempool measures a
+// transaction before applying the ledger rules and rejects one over the limit
+// with that single failure. LedgerState implements it; validators that do not
+// skip the early check and rely on the ledger's own rule.
+type TxExUnitsLimitChecker interface {
+	// CheckTxExUnits returns the ledger's ExUnitsTooBigUTxO error for tx of
+	// era txType, or nil. It must return nil whenever the ledger rule would
+	// not reject tx, so the early check never refuses what the ledger
+	// accepts.
+	CheckTxExUnits(txType uint, tx gledger.Transaction) error
+}
+
 type MempoolConfig struct {
 	PromRegistry    prometheus.Registerer
 	Validator       TxValidator
@@ -2747,6 +2761,15 @@ func (m *Mempool) AddTransaction(
 				invalidSubmission = true
 				return &submittedTxValidationError{era: txType, err: err}
 			}
+		}
+	}
+	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
+		if err := checker.CheckTxExUnits(txType, tmpTx); err != nil {
+			invalidSubmission = true
+			return fmt.Errorf(
+				"validate transaction: %w",
+				&submittedTxValidationError{era: txType, err: err},
+			)
 		}
 	}
 	txHashRaw := tmpTx.Hash()
