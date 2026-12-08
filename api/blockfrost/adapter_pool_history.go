@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 
@@ -174,19 +175,69 @@ func (a *NodeAdapter) PoolHistory(
 		}
 		activeSize := 0.0
 		if row.TotalActiveStake > 0 {
-			activeSize = float64(row.Stake) / float64(row.TotalActiveStake)
+			activeSize = stakeRatio(row.Stake, 1, row.TotalActiveStake)
+		}
+		delegators, err := a.poolEpochDelegators(
+			txn, row.Epoch, epoch, poolKeyHash, row.DelegatorCount,
+		)
+		if err != nil {
+			return nil, 0, err
 		}
 		ret = append(ret, PoolHistoryInfo{
 			Epoch:           epoch,
 			Blocks:          saturatingInt(counts[string(poolKeyHash)]),
 			ActiveStake:     strconv.FormatUint(row.Stake, 10),
 			ActiveSize:      activeSize,
-			DelegatorsCount: row.DelegatorCount,
+			DelegatorsCount: delegators,
 			Rewards:         strconv.FormatUint(rewards, 10),
 			Fees:            strconv.FormatUint(fees, 10),
 		})
 	}
 	return ret, total, nil
+}
+
+// poolEpochDelegators counts a pool's delegators in the distribution with
+// snapshot label, active in epoch, as Blockfrost does: the registered
+// delegations holding stake, the rows /epochs/{epoch}/stakes/{pool_id} lists.
+// snapshotCount, the snapshot's own count, also covers delegators holding
+// nothing, which the ledger needs to keep such a pool at zero stake, so it
+// only shows whether there is anything to count.
+func (a *NodeAdapter) poolEpochDelegators(
+	txn *database.Txn,
+	label uint64,
+	epoch uint64,
+	poolKeyHash []byte,
+	snapshotCount uint64,
+) (uint64, error) {
+	if snapshotCount == 0 {
+		return 0, nil
+	}
+	incomplete, err := a.rewardStakeInputsIncomplete(txn, label, label+1)
+	if err != nil {
+		return 0, fmt.Errorf("check epoch %d stakes: %w", epoch, err)
+	}
+	if incomplete {
+		return 0, fmt.Errorf(
+			"stake distribution of epoch %d: %w", epoch, ErrHistoryNotRetained,
+		)
+	}
+	meta := a.db().Metadata()
+	// An offset past every row returns the count without reading a page.
+	_, total, err := meta.GetEpochStakes(
+		label, poolKeyHash, 1, math.MaxInt, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("count epoch %d delegators: %w", epoch, err)
+	}
+	if total > 0 {
+		return uint64(total), nil
+	}
+	if err := a.checkStakeHistoryRetained(
+		meta, label, epoch, txn.Metadata(),
+	); err != nil {
+		return 0, err
+	}
+	return 0, nil
 }
 
 // poolOperatorFees is the operator's share of a pool's epoch rewards as

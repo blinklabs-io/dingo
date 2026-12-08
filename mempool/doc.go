@@ -34,6 +34,27 @@
 // outside their validity interval relative to the current tip are rejected
 // at submission time rather than held until expiry.
 //
+// Admission also records what a transaction counts against a block besides
+// its bytes, as the reference mempool measures it: the execution units its
+// redeemers declare and, from Conway on, the size of the reference scripts
+// at its inputs and reference inputs. Both are fixed for the transaction's
+// life in the pool, so they are measured once, from the outputs admission
+// reads for its verdict.
+//
+// # Revalidation
+//
+// Chain updates revalidate the whole pool against one ledger snapshot, a
+// burst of queued updates sharing one rebuild, and drop transactions that are
+// confirmed, spend consumed inputs, or have left their validity interval. The
+// chain announces a block before the ledger applies it, so that revalidation
+// can overlap the application and find its snapshot superseded. When the
+// validator implements TxValidationSettledProvider, as LedgerState does, the
+// rebuild is retried as soon as the ledger publishes the new state, unless
+// further updates are queued to rebuild, so a transaction the update
+// invalidates leaves the pool (with a remove event) without waiting for the
+// failure cooldown. A validator without it, and any other revalidation
+// failure, waits out the cooldown, during which chain updates do not rebuild.
+//
 // # Eviction and watermarks
 //
 // FIFO uses a two-level watermark scheme:

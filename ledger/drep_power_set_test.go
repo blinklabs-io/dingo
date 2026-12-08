@@ -148,28 +148,49 @@ func TestMaintainedDRepPowerAppliesStagedChanges(t *testing.T) {
 }
 
 // Across Conway boundaries that ratify and tally DRep power, every gate-off
-// power read is answered from the set's totals, both when ratification runs in
-// the boundary transaction and when it is deferred.
+// power read is answered from the set's totals. Ordinary boundaries defer
+// RATIFY, while a hard fork tallies it inside the boundary transaction.
 func TestBoundaryDRepPowerReadsUseTheMaintainedTotals(t *testing.T) {
 	t.Parallel()
-	const boundaries = 4
-	for name, deferred := range map[string]bool{"at boundary": false, "deferred": true} {
+
+	for _, deferSnapshot := range []bool{false, true} {
+		name := "snapshot at boundary"
+		if deferSnapshot {
+			name = "snapshot deferred"
+		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s := newGovDiffScenario(t)
 			// A power read summed from the delegators fails the boundary.
 			s.ls.config.UtxoSet = DRepSumForbiddenForTest(s.ls.config.UtxoSet)
-			settle := func(*LedgerState) {}
-			if deferred {
+			if deferSnapshot {
 				wireDeferredBoundarySnapshot(s.ls, s.snapshotMgr)
-				settle = func(ls *LedgerState) {
-					require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
-				}
-			} else {
-				s.ls.ratifyAtBoundary = true
 			}
-			dumps := s.run(t, boundaries, settle)
+			dumps := s.run(t, 4, func(ls *LedgerState) {
+				require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
+			})
 			require.NotZero(t, dumps[len(dumps)-1].DRepPower)
 		})
 	}
+	t.Run("ratification at hard fork", func(t *testing.T) {
+		t.Parallel()
+		s := newGovDiffScenarioWithOptions(t, govDiffScenarioOptions{noProposals: true})
+		seedPlominHardForkWithPayout(t, s)
+		s.ls.config.UtxoSet = DRepSumForbiddenForTest(s.ls.config.UtxoSet)
+		settle := func(ls *LedgerState) {
+			require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
+		}
+		s.run(t, 1, settle)
+		require.Nil(t, s.proposalByMarker(t, plominPayoutMarker).RatifiedEpoch)
+		jobsBeforeFork := s.ls.ratificationSeq.Load()
+		require.Positive(t, jobsBeforeFork)
+		dumps := s.run(t, 1, settle)
+		require.True(t, s.enacted(t, plominHardForkMarker))
+		payout := s.proposalByMarker(t, plominPayoutMarker)
+		require.NotNil(t, payout.RatifiedEpoch)
+		require.Equal(t, s.epoch.EpochId, *payout.RatifiedEpoch)
+		require.Equal(t, jobsBeforeFork, s.ls.ratificationSeq.Load(),
+			"the hard fork tally must run in the boundary transaction")
+		require.NotZero(t, dumps[0].DRepPower)
+	})
 }

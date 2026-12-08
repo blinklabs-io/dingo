@@ -55,13 +55,12 @@ var chunkFeedDirPattern = regexp.MustCompile(
 	`^` + chunkFeedDirPrefix + `[0-9a-f]{1,16}-([0-9]+|[A-Z2-7]+)$`,
 )
 
-// ChunkFeedConfig configures NewChunkFeed.
+// ChunkFeedConfig configures a verified chunk feed for streaming or backfill.
 type ChunkFeedConfig struct {
 	// Bootstrap carries the network, aggregator, trust keys, download limits
 	// and DownloadDir. VerifyCertificateChain and AncillaryVerificationKey
-	// are ignored: a feed always verifies the certificate chain and never
-	// reads the ancillary archive. An empty DownloadDir makes the feed create
-	// and remove its own temporary directory.
+	// are ignored: a feed always uses a verified certificate chain and never
+	// reads the ancillary archive.
 	Bootstrap BootstrapConfig
 	// StartImmutable is the lowest immutable file number to deliver. A value
 	// above the certified target yields an empty feed.
@@ -152,9 +151,7 @@ type ChunkFeed struct {
 	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
 
-	tempDir    string // set only when the feed created its own download dir
 	feedDir    string // this feed's own directory beneath the download dir
-	tempOwned  *bootstrapDir
 	feedOwned  *bootstrapDir
 	extractDir string
 	archiveDir string
@@ -278,31 +275,9 @@ func LatestCertifiedTarget(
 	return CertifiedTarget{Immutable: artifact.Beacon.ImmutableFileNumber}, nil
 }
 
-// NewChunkFeed verifies the latest artifact's certificate chain and its digest
-// list against the certified merkle root, then starts downloading. Nothing is
-// downloaded from an immutable location before both checks pass. ctx bounds
-// the feed's whole lifetime, not just construction; the caller must Close it.
-func NewChunkFeed(
-	ctx context.Context,
-	cfg ChunkFeedConfig,
-) (*ChunkFeed, error) {
-	bcfg, url, err := prepareFeedConfig(cfg.Bootstrap)
-	if err != nil {
-		return nil, err
-	}
-	client := newMithrilClient(url, bcfg.AllowInsecureHTTP)
-	artifact, err := selectVerifiedArtifact(ctx, bcfg, client)
-	if err != nil {
-		return nil, err
-	}
-	return newVerifiedChunkFeed(ctx, cfg, bcfg, client, artifact, nil)
-}
-
-// newVerifiedChunkFeed opens a feed on an artifact whose certificate chain
-// selectVerifiedArtifact has already verified. digests, when not nil, is the
-// artifact's digest list already verified against its certified merkle root;
-// nil fetches and verifies it here. bcfg is cfg.Bootstrap as
-// prepareFeedConfig returned it.
+// newVerifiedChunkFeed opens a feed on an already verified artifact and its
+// digest list. The caller must verify the digests against the certified Merkle
+// root and supply the feed's download directory.
 func newVerifiedChunkFeed(
 	ctx context.Context,
 	cfg ChunkFeedConfig,
@@ -311,13 +286,10 @@ func newVerifiedChunkFeed(
 	artifact *CardanoDatabaseSnapshot,
 	digests map[string]string,
 ) (*ChunkFeed, error) {
-	var err error
+	if digests == nil {
+		return nil, errors.New("chunk feed requires a verified digest list")
+	}
 	if cfg.keep != nil {
-		if digests == nil {
-			return nil, errors.New(
-				"kept chunk feed requires a verified digest list",
-			)
-		}
 		// Bootstrap's logger already carries the artifact identity.
 		cfg.WindowChunks = 0
 	} else {
@@ -335,6 +307,7 @@ func newVerifiedChunkFeed(
 		cfg:       bcfg,
 		logger:    bcfg.Logger,
 		artifact:  artifact,
+		digests:   digests,
 		first:     cfg.StartImmutable,
 		last:      artifact.Beacon.ImmutableFileNumber,
 		raw:       cfg.RawBlocks,
@@ -368,11 +341,11 @@ func newVerifiedChunkFeed(
 		// when there is nothing to download into it.
 		f.extractDir = cfg.keep.extractDir
 		f.archiveDir = cfg.keep.archiveDir
+		var err error
 		f.immDir, f.immRoot, err = openImmutableRoot(f.extractDir)
 		if err != nil {
 			return nil, err
 		}
-		f.digests = digests
 	}
 	if f.first > f.last {
 		f.empty = true
@@ -388,15 +361,6 @@ func newVerifiedChunkFeed(
 	}
 
 	downloadDir := bcfg.DownloadDir
-	if downloadDir == "" {
-		downloadDir, f.tempOwned, err = createBootstrapDir(
-			"", "dingo-mithril-feed-*",
-		)
-		if err != nil {
-			return nil, fmt.Errorf("creating and retaining temp directory: %w", err)
-		}
-		f.tempDir = downloadDir
-	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -404,22 +368,13 @@ func newVerifiedChunkFeed(
 		}
 	}()
 
-	f.digests = digests
-	if f.digests == nil {
-		f.digests, err = fetchVerifiedDigests(
-			ctx, client, f.cfg, artifact, downloadDir,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	// A directory unique to this feed, so a second feed on the same artifact
 	// and download directory neither shares nor deletes its trios, and so the
 	// trios on disk are exactly the ones the window accounts for.
 	if err := os.MkdirAll(downloadDir, extractDirMode); err != nil {
 		return nil, fmt.Errorf("creating download directory: %w", err)
 	}
+	var err error
 	f.feedDir, f.feedOwned, err = createBootstrapDir(
 		downloadDir, chunkFeedDirPrefix+truncateDigest(artifact.Hash)+"-*",
 	)
@@ -631,12 +586,24 @@ func (f *ChunkFeed) download(num uint64) (int64, error) {
 		ImmutableFileNumber: num,
 		Locations:           len(f.locations),
 	}
+	retain := f.keep != nil && num < f.last &&
+		f.cfg.retainImmutableArchives != nil &&
+		f.cfg.retainImmutableArchives(num)
 	if f.keep != nil {
 		bytes, cached, err := reuseCachedImmutableTrio(
 			f.cfg.Logger, f.immRoot, num, f.digests, archiveErr,
 		)
 		if err != nil || cached {
 			return bytes, err
+		}
+		if retain {
+			bytes, cached, err := reuseRetainedImmutableArchive(
+				f.ctx, f.cfg, f.cfg.Logger, f.immRoot, f.extractDir, num,
+				f.digests, archiveErr,
+			)
+			if err != nil || cached {
+				return bytes, err
+			}
 		}
 	}
 	// Each in-flight download is charged at its size limit, as in the
@@ -649,7 +616,7 @@ func (f *ChunkFeed) download(num uint64) (int64, error) {
 	// scale; progress is aggregated by the caller instead.
 	bytes, err := fetchVerifiedImmutableTrio(
 		f.ctx, f.cfg, slog.New(slog.DiscardHandler), f.locations, num,
-		f.archiveDir, f.extractDir, f.immRoot, f.digests, archiveErr,
+		f.archiveDir, f.extractDir, f.immRoot, f.digests, archiveErr, retain,
 	)
 	if err == nil {
 		f.cfg.Metrics.chunkDownloaded()
@@ -845,16 +812,6 @@ func (f *ChunkFeed) removeFiles() error {
 	if f.immRoot != nil {
 		errs = append(errs, f.immRoot.Close())
 	}
-	feedErr := f.feedOwned.cleanup()
-	var keep map[string]struct{}
-	if feedErr != nil && f.tempOwned != nil && f.feedDir != "" &&
-		filepath.Clean(filepath.Dir(f.feedDir)) == filepath.Clean(f.tempDir) {
-		keep = map[string]struct{}{filepath.Base(f.feedDir): {}}
-	}
-	errs = append(
-		errs,
-		feedErr,
-		f.tempOwned.cleanupKeeping(keep),
-	)
+	errs = append(errs, f.feedOwned.cleanup())
 	return errors.Join(errs...)
 }

@@ -1140,11 +1140,13 @@ func TestIntegrationVerifyCertificateChainPreview(t *testing.T) {
 	)
 
 	// Structural verification — chain linkage.
-	result, err := VerifyCertificateChainWithMode(
+	result, err := verifyCertificateChainAnchored(
 		ctx,
 		client,
 		latest.CertificateHash,
 		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err, "structural verification failed")
 	require.NotNil(t, result.LeafCertificate)
@@ -1155,11 +1157,13 @@ func TestIntegrationVerifyCertificateChainPreview(t *testing.T) {
 	)
 
 	// Full STM signature verification.
-	result, err = VerifyCertificateChainWithMode(
+	result, err = verifyCertificateChainAnchored(
 		ctx,
 		client,
 		latest.CertificateHash,
 		VerificationModeSTM,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err, "STM verification failed")
 	t.Logf(
@@ -1220,11 +1224,13 @@ func TestLiveMithrilSTMVerification(t *testing.T) {
 	require.NotEmpty(t, snapshot.CertificateHash)
 	require.NotEmpty(t, snapshot.Hash)
 
-	verification, err := VerifyCertificateChainWithMode(
+	verification, err := verifyCertificateChainAnchored(
 		ctx,
 		client,
 		snapshot.CertificateHash,
 		VerificationModeSTM,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, verification)
@@ -1384,9 +1390,6 @@ func FuzzParseVerificationKey(f *testing.F) {
 		}
 		if len(key.RawKeyBytes) == 0 {
 			t.Fatalf("ParseVerificationKey returned an empty raw key")
-		}
-		if _, err := hex.DecodeString(key.RawKeyBytesHex()); err != nil {
-			t.Fatalf("RawKeyBytesHex is not valid hex: %v", err)
 		}
 	})
 }

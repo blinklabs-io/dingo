@@ -39,10 +39,9 @@ func newSingleReadConnAdapter(
 	t *testing.T,
 ) (*NodeAdapter, *sql.DB, *database.Database) {
 	t.Helper()
-	adapter, raw, db := newDBBackedAdapterWithIndexer(
+	adapter, raw, db := newSlotTimeDBBackedAdapterWithIndexer(
 		t, dbtest.IndexerOptions{MaxConnections: 1},
 	)
-	adapter.slotTime = testSlotTime
 	return adapter, raw, db
 }
 

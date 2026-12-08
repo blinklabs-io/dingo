@@ -25,9 +25,10 @@ import (
 )
 
 type ProviderConfig struct {
-	Port uint                `yaml:"port"`
-	Host string              `yaml:"host"`
-	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	Port       uint                `yaml:"port"`
+	Host       string              `yaml:"host"`
+	TLS        apiconfig.TLSPolicy `yaml:"tls"`
+	DatumIndex bool                `yaml:"datumIndex"`
 }
 
 type ProviderDependencies struct {
@@ -50,8 +51,15 @@ func RegisterProvider(host *plugin.Host) error {
 			Name:        "builtin",
 			Description: "built-in UTxO RPC Connect server",
 			Storage: plugin.StorageRequirements{
-				Tier:     plugin.StorageTierCore,
-				Features: []plugin.StorageFeature{plugin.StorageFeatureUtxorpc},
+				Tier: plugin.StorageTierCore,
+				Features: []plugin.StorageFeature{
+					plugin.StorageFeatureTxHistoryBackfill,
+					plugin.StorageFeatureUtxorpc,
+				},
+				OptionalFeatures: []plugin.OptionalStorageFeature{{
+					Feature:   plugin.StorageFeatureDatumIndex,
+					ConfigKey: "datumIndex",
+				}},
 			},
 		},
 		func() ProviderConfig {

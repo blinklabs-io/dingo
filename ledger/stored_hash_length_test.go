@@ -369,9 +369,9 @@ func TestChainDepStateRejectsMalformedStoredEpochNonce(t *testing.T) {
 		1000,
 		nil,
 	))
-	ls := newChainDepStateLedger(t, db)
+	ls := newChainDepStateLedger(t, db, eras.ConwayEraDesc)
 
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), QueryPoint{})
+	result, err := ls.Query(t.Context(), chainDepStateQuery(eras.ConwayEraDesc.Id), QueryPoint{})
 	require.ErrorContains(t, err, "chain dep state epoch nonce")
 	require.ErrorContains(t, err, "invalid blake2b-256 hash")
 	require.Nil(t, result)

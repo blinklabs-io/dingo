@@ -40,6 +40,12 @@ const (
 // transaction.
 var errEmptyTransactionPayload = errors.New("empty transaction payload")
 
+// errUndecodableTransactionPayload reports a text payload that is neither
+// base16 nor base64.
+var errUndecodableTransactionPayload = errors.New(
+	"transaction payload is neither base16 nor base64",
+)
+
 // transactionEvaluateUtxosRequest is the JSON body of
 // POST /api/v0/utils/txs/evaluate/utxos.
 type transactionEvaluateUtxosRequest struct {
@@ -113,6 +119,22 @@ func newTransactionEvaluationEnvelope(
 	}
 }
 
+// newPayloadDecodeFault is the client fault Ogmios returns for a payload it
+// cannot decode from base16 or base64.
+func newPayloadDecodeFault() ogmiosFault {
+	return ogmiosFault{
+		Type:        "jsonwsp/fault",
+		Version:     "1.0",
+		ServiceName: "ogmios",
+		Fault: ogmiosFaultBody{
+			Code: "client",
+			String: "Invalid request: failed to decode payload from " +
+				"base64 or base16.",
+		},
+		Reflection: newOgmiosReflection(),
+	}
+}
+
 // newTransactionDecodeFault is the client fault Ogmios returns for a
 // transaction that does not deserialise.
 func newTransactionDecodeFault(err error) ogmiosFault {
@@ -139,28 +161,31 @@ func newTransactionDecodeFault(err error) ogmiosFault {
 // A transaction always begins with a CBOR array header (0x80-0x9f), which is
 // outside printable ASCII, so a raw body can never be mistaken for one of the
 // text encodings.
+//
+// Text is decoded as Ogmios decodes it: base16, then padded standard base64,
+// and otherwise refused. Accepting unpadded or URL-safe base64 as well would
+// read an odd-length hex string as base64, so a truncated transaction would
+// be reported as undecodable CBOR instead of as the encoding error it is.
 func decodeTransactionPayload(payload []byte) ([]byte, error) {
 	trimmed := strings.TrimSpace(string(payload))
 	if trimmed == "" {
 		return nil, errEmptyTransactionPayload
 	}
 	if !isPrintableASCII(trimmed) {
-		return payload, nil
+		// Only a raw transaction opens with an array header; text with a
+		// control character in it, such as wrapped base64, is neither form.
+		if payload[0] >= 0x80 && payload[0] <= 0x9f {
+			return payload, nil
+		}
+		return nil, errUndecodableTransactionPayload
 	}
 	if decoded, err := hex.DecodeString(trimmed); err == nil {
 		return decoded, nil
 	}
-	for _, encoding := range []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
-	} {
-		if decoded, err := encoding.DecodeString(trimmed); err == nil {
-			return decoded, nil
-		}
+	if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+		return decoded, nil
 	}
-	return payload, nil
+	return nil, errUndecodableTransactionPayload
 }
 
 // isPrintableASCII reports whether every byte of s is printable ASCII, which
@@ -247,6 +272,10 @@ func (b *Blockfrost) evaluateTransaction(
 	additional []lcommon.Utxo,
 ) {
 	txCbor, err := decodeTransactionPayload(payload)
+	if errors.Is(err, errUndecodableTransactionPayload) {
+		writeJSON(w, http.StatusOK, newPayloadDecodeFault())
+		return
+	}
 	if err != nil {
 		writeError(
 			w,

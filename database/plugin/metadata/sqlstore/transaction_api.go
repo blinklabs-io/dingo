@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -83,7 +82,7 @@ func (s *Store) applyTransactionAssetMintBurn(
 			assetMintBurnShape,
 			asset.TxHash,
 			asset.PolicyId,
-			asset.Name,
+			nonNilName(asset.Name),
 			asset.Fingerprint,
 			asset.Slot,
 			asset.Quantity,
@@ -466,17 +465,13 @@ func producedAddresses(produced []models.Utxo) addressSet {
 }
 
 // addressInputRefs is every distinct output a transaction names as an
-// input, collateral or reference input.
+// input or collateral. A reference input only reads an output, and db-sync's
+// address history (tx_in and tx_out) leaves it out, so it adds no address.
 func addressInputRefs(transaction lcommon.Transaction) []models.UtxoId {
 	inputs := transaction.Inputs()
 	collateral := transaction.Collateral()
-	references := transaction.ReferenceInputs()
-	refs := make(
-		[]models.UtxoId, 0, len(inputs)+len(collateral)+len(references),
-	)
-	for _, set := range [][]lcommon.TransactionInput{
-		inputs, collateral, references,
-	} {
+	refs := make([]models.UtxoId, 0, len(inputs)+len(collateral))
+	for _, set := range [][]lcommon.TransactionInput{inputs, collateral} {
 		for _, input := range set {
 			refs = append(refs, models.UtxoId{
 				Hash: input.Id().Bytes(),
@@ -535,12 +530,6 @@ var transactionWitnessTables = []string{
 	"witness_scripts",
 	"redeemer",
 	"plutus_data",
-}
-
-// TransactionWitnessTables lists the tables TransactionWitnessCleanupSQL is
-// issued against, in the order deleteTransactionWitnesses clears them.
-func TransactionWitnessTables() []string {
-	return slices.Clone(transactionWitnessTables)
 }
 
 // TransactionWitnessCleanupSQL is the idempotency delete
@@ -929,6 +918,118 @@ func storeTransactionDatumIndex(
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// IndexTransactionDatums implements metadata.DatumIndexer. It uses the same
+// extraction path as full API transaction ingestion while flushing only datum
+// rows.
+func (s *Store) IndexTransactionDatums(
+	transaction lcommon.Transaction,
+	slot uint64,
+	txn types.Txn,
+) error {
+	db, ctx, err := s.dbFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	rows := &rowBatch{}
+	if err := storeTransactionDatumIndex(
+		rows,
+		transaction,
+		slot,
+		payloadLocate(payloadLocatorFor(txn, nil)),
+	); err != nil {
+		return err
+	}
+	if s.indexerProfile != "" {
+		// This batch contains only datum rows, all from the same block.
+		for _, entry := range rows.entries {
+			for _, row := range entry.rows {
+				rows.add(datumOccurrenceShape, row...)
+			}
+		}
+	}
+	return rows.flush(ctx, db, s, s.dialect.ParameterLimit())
+}
+
+// DeleteDatumsAtOrAfterSlot implements metadata.DatumIndexer. The inclusive
+// boundary removes rows from an abandoned block when its replacement uses the
+// same slot.
+func (s *Store) DeleteDatumsAtOrAfterSlot(
+	slot uint64,
+	txn types.Txn,
+) error {
+	db, ctx, err := s.dbFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	sqlSlot, err := checkedInt64(slot)
+	if err != nil {
+		return err
+	}
+	if s.indexerProfile != "" {
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+			"DELETE FROM datum_occurrence WHERE added_slot >= ?",
+		), sqlSlot); err != nil {
+			return fmt.Errorf("delete datum occurrences at or after slot %d: %w", slot, err)
+		}
+	}
+	query := s.dialect.Rebind(`-- name: DeleteDatumsAtOrAfterSlot :exec
+DELETE FROM datum WHERE added_slot >= ?`)
+	if _, err := db.ExecContext(
+		ctx,
+		query,
+		sqlSlot,
+	); err != nil {
+		return fmt.Errorf("delete datums at or after slot %d: %w", slot, err)
+	}
+	return nil
+}
+
+// DeleteDatumsBeforeSlot implements metadata.DatumIndexer. History expiry uses
+// it to drop the rows of blocks whose bytes are about to be removed.
+func (s *Store) DeleteDatumsBeforeSlot(
+	slot uint64,
+	txn types.Txn,
+) error {
+	db, ctx, err := s.dbFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	sqlSlot, err := checkedInt64(slot)
+	if err != nil {
+		return err
+	}
+	if s.indexerProfile != "" {
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+			"DELETE FROM datum_occurrence WHERE added_slot < ?",
+		), sqlSlot); err != nil {
+			return fmt.Errorf("delete datum occurrences before slot %d: %w", slot, err)
+		}
+		// Only look up replacement carriers for rows losing their current
+		// carrier. The occurrence hash/slot index supplies the next one.
+		const nextCarrier = `
+FROM datum_occurrence AS occurrence
+WHERE occurrence.hash = datum.hash
+ORDER BY occurrence.added_slot
+LIMIT 1`
+		query := `-- name: RelocateDatumCarriers :exec
+UPDATE datum
+SET raw_datum = (SELECT occurrence.raw_datum` + nextCarrier + `),
+    added_slot = (SELECT occurrence.added_slot` + nextCarrier + `)
+WHERE added_slot < ?
+  AND EXISTS (SELECT 1 FROM datum_occurrence AS occurrence
+              WHERE occurrence.hash = datum.hash)`
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(query), sqlSlot); err != nil {
+			return fmt.Errorf("relocate datum carriers before slot %d: %w", slot, err)
+		}
+	}
+	query := s.dialect.Rebind(`-- name: DeleteDatumsBeforeSlot :exec
+DELETE FROM datum WHERE added_slot < ?`)
+	if _, err := db.ExecContext(ctx, query, sqlSlot); err != nil {
+		return fmt.Errorf("delete datums before slot %d: %w", slot, err)
 	}
 	return nil
 }

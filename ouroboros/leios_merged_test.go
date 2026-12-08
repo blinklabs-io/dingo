@@ -261,6 +261,20 @@ func testLeiosEndorserBlockRawWithRefs(
 	return ocommon.NewPoint(uint64(idx), hash.Bytes()), cbor.RawMessage(raw)
 }
 
+// ReleaseLeiosServeWaiters drains waits when a package fixture cleans up a
+// connection without an owner.
+func (o *Ouroboros) ReleaseLeiosServeWaiters(
+	connId gouroboros.ConnectionId,
+) {
+	o.leiosServeWaitersMu.Lock()
+	waiters := o.leiosServeWaiters[connId]
+	delete(o.leiosServeWaiters, connId)
+	o.leiosServeWaitersMu.Unlock()
+	for _, waiter := range waiters {
+		close(waiter.ch)
+	}
+}
+
 func TestRetryableLeiosEndorserBlocksPreferNewestOccurrence(t *testing.T) {
 	t.Parallel()
 
@@ -821,12 +835,13 @@ func TestLeiosAnnouncementValidationCapacityDoesNotCountAsPeerMisbehavior(
 			lcommon.Blake2b256{},
 			0,
 			nil,
+			time.Now(),
 		)
 		require.NoError(t, err)
 		require.NotNil(t, release)
 	}
 	_, _, capacityErr := o.reserveLeiosAnnouncementValidation(
-		"overflow-rb", lcommon.Blake2b256{}, 0, nil,
+		"overflow-rb", lcommon.Blake2b256{}, 0, nil, time.Now(),
 	)
 	require.ErrorIs(t, capacityErr, errLeiosAnnouncementValidationBudget)
 	require.NoError(t, o.handleInvalidLeiosAnnouncement("honest-peer", capacityErr))

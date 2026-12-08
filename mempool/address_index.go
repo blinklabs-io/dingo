@@ -117,72 +117,93 @@ func outputAddresses(tx gledger.Transaction) []string {
 	return addresses
 }
 
-// ErrInputResolution reports that admission could not read the addresses
-// of a transaction's confirmed inputs from storage. No verdict was reached
-// on the transaction.
+// ErrInputResolution reports that admission could not read the confirmed
+// outputs a transaction spends or references from storage, which it needs
+// for the address index and the transaction's measures. No verdict was
+// reached on the transaction.
 var ErrInputResolution = errors.New(
-	"mempool: confirmed input address resolution failed",
+	"mempool: confirmed input resolution failed",
 )
 
 var errNilConfirmedOutput = errors.New("decoded output is nil")
 
-// inputAddresses lists the addresses of the inputs the transaction consumes:
-// other pool transactions' outputs from created, the overlay the transaction
-// was validated against, and confirmed outputs through resolve, which reads
-// the snapshot the validation read. An input in neither had no live output
-// when the transaction was validated and is left out. A nil resolve leaves
-// confirmed inputs out. A lookup failure, or a stored output that does not
-// decode, is a storage fault, as ledger validation treats it, and fails with
-// ErrInputResolution.
-func inputAddresses(
-	tx gledger.Transaction,
+// resolveConfirmedOutputs reads, in one lookup through resolve, the
+// confirmed outputs at the given inputs that are not pool outputs in
+// created, the overlay the transaction was validated against. resolve reads
+// the snapshot the validation read; an input it does not return had no live
+// output and is absent from the result. A nil resolve resolves nothing. A
+// lookup failure, or a stored output that does not decode, is a storage
+// fault, as ledger validation treats it, and fails with ErrInputResolution.
+func resolveConfirmedOutputs(
+	inputs []lcommon.TransactionInput,
 	created map[utxoref.Key]lcommon.Utxo,
 	resolve func(refs []models.UtxoId) ([]models.Utxo, error),
-) ([]string, error) {
-	consumed := tx.Consumed()
-	refs := make([]models.UtxoId, 0, len(consumed))
-	for _, input := range consumed {
-		if _, ok := created[utxoref.ForInput(input)]; ok {
+) (map[utxoref.Key]lcommon.TransactionOutput, error) {
+	if resolve == nil {
+		return nil, nil
+	}
+	refs := make([]models.UtxoId, 0, len(inputs))
+	seen := make(map[utxoref.Key]struct{}, len(inputs))
+	for _, input := range inputs {
+		key := utxoref.ForInput(input)
+		if _, ok := created[key]; ok {
 			continue
 		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
 		refs = append(refs, models.UtxoId{
 			Hash: input.Id().Bytes(),
 			Idx:  input.Index(),
 		})
 	}
-	resolved := make(map[utxoref.Key]string, len(refs))
-	if resolve != nil && len(refs) > 0 {
-		utxos, err := resolve(refs)
-		if err != nil {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	utxos, err := resolve(refs)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"resolve confirmed inputs: %w: %w",
+			ErrInputResolution,
+			err,
+		)
+	}
+	resolved := make(map[utxoref.Key]lcommon.TransactionOutput, len(utxos))
+	for _, utxo := range utxos {
+		output, err := utxo.Decode()
+		if err == nil && output == nil {
+			err = errNilConfirmedOutput
+		}
+		if err != nil || output == nil {
 			return nil, fmt.Errorf(
-				"resolve confirmed input addresses: %w: %w",
+				"decode confirmed input %s#%d: %w: %w",
+				hex.EncodeToString(utxo.TxId),
+				utxo.OutputIdx,
 				ErrInputResolution,
 				err,
 			)
 		}
-		for _, utxo := range utxos {
-			output, err := utxo.Decode()
-			if err == nil && output == nil {
-				err = errNilConfirmedOutput
-			}
-			if err != nil || output == nil {
-				return nil, fmt.Errorf(
-					"decode confirmed input %s#%d: %w: %w",
-					hex.EncodeToString(utxo.TxId),
-					utxo.OutputIdx,
-					ErrInputResolution,
-					err,
-				)
-			}
-			key := utxoref.Key{
-				TxId:  lcommon.NewBlake2b256(utxo.TxId),
-				Index: utxo.OutputIdx,
-			}
-			resolved[key] = output.Address().String()
-		}
+		resolved[utxoref.Key{
+			TxId:  lcommon.NewBlake2b256(utxo.TxId),
+			Index: utxo.OutputIdx,
+		}] = output
 	}
+	return resolved, nil
+}
+
+// inputAddresses lists the addresses of the inputs the transaction consumes:
+// other pool transactions' outputs from created and confirmed outputs from
+// resolved, as resolveConfirmedOutputs read them. An input in neither had no
+// live output when the transaction was validated, or could not be resolved,
+// and is left out.
+func inputAddresses(
+	tx gledger.Transaction,
+	created map[utxoref.Key]lcommon.Utxo,
+	resolved map[utxoref.Key]lcommon.TransactionOutput,
+) []string {
 	var ret []string
-	for _, input := range consumed {
+	for _, input := range tx.Consumed() {
 		key := utxoref.ForInput(input)
 		if utxo, ok := created[key]; ok {
 			if utxo.Output != nil {
@@ -190,11 +211,11 @@ func inputAddresses(
 			}
 			continue
 		}
-		if address, ok := resolved[key]; ok {
-			ret = append(ret, address)
+		if output, ok := resolved[key]; ok {
+			ret = append(ret, output.Address().String())
 		}
 	}
-	return ret, nil
+	return ret
 }
 
 // TransactionHashesByAddress returns the hashes of the pool transactions

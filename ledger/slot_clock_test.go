@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -304,72 +305,90 @@ func TestSlotClockStartStop(t *testing.T) {
 	clock.mu.RUnlock()
 }
 
+type blockingSlotTimeProvider struct {
+	SlotTimeProvider
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *blockingSlotTimeProvider) TimeToSlot(now time.Time) (uint64, error) {
+	p.once.Do(func() {
+		close(p.entered)
+		<-p.release
+	})
+	return p.SlotTimeProvider.TimeToSlot(now)
+}
+
 func TestSlotClockStartOverlappingStopWaitsOnlyForStoppedGeneration(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	provider := newMockSlotTimeProvider(time.Now(), time.Second, 100)
-	clock := NewSlotClock(provider, DefaultSlotClockConfig())
-	oldStateReleased := make(chan struct{})
-	allowOldCompletion := make(chan struct{})
-	var hookCalls atomic.Uint32
-	clock.beforeRunDone = func() {
-		if hookCalls.Add(1) != 1 {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		provider := &blockingSlotTimeProvider{
+			SlotTimeProvider: newMockSlotTimeProvider(
+				time.Now(), time.Second, 100,
+			),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
 		}
-		close(oldStateReleased)
-		<-allowOldCompletion
-	}
+		clock := NewSlotClock(provider, DefaultSlotClockConfig())
+		defer clock.Stop()
+		release := sync.OnceFunc(func() { close(provider.release) })
+		defer release()
 
-	var releaseOnce sync.Once
-	releaseOld := func() {
-		releaseOnce.Do(func() { close(allowOldCompletion) })
-	}
-	defer clock.Stop()
-	defer releaseOld()
+		clock.Start(t.Context())
+		<-provider.entered
+		stopDone := make(chan struct{})
+		go func() {
+			clock.Stop()
+			close(stopDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopDone:
+			t.Fatal("Stop returned while its generation was still running")
+		default:
+		}
 
-	clock.Start(context.Background())
-	stopDone := make(chan struct{})
-	go func() {
-		clock.Stop()
-		close(stopDone)
-	}()
+		// Delay a second stop caller after it captures the active
+		// generation. Start must not replace a worker still in the loop.
+		stopping := clock.stopGeneration()
+		require.NotNil(t, stopping)
+		clock.Start(t.Context())
+		clock.mu.RLock()
+		active := clock.done
+		clock.mu.RUnlock()
+		require.Equal(t, stopping, (<-chan struct{})(active))
 
-	testutil.RequireReceive(
-		t,
-		oldStateReleased,
-		testutil.AsyncWait,
-		"stopped generation should release its lifecycle state",
-	)
-	replacementCtx, cancelReplacement := context.WithCancel(
-		context.Background(),
-	)
-	defer cancelReplacement()
-	clock.Start(replacementCtx)
-	releaseOld()
+		release()
+		synctest.Wait()
+		select {
+		case <-stopDone:
+		default:
+			t.Fatal("Stop did not return when its generation finished")
+		}
 
-	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
-	defer cancelWait()
-	select {
-	case <-stopDone:
-	case <-waitCtx.Done():
-		cancelReplacement()
-		<-stopDone
-		t.Fatal("Stop waited for a replacement slot-clock generation")
-	}
-
-	clock.mu.RLock()
-	replacementRunning := clock.running
-	clock.mu.RUnlock()
-	require.True(
-		t,
-		replacementRunning,
-		"overlapping Start should remain running",
-	)
-
-	cancelReplacement()
-	clock.Stop()
+		clock.Start(t.Context())
+		synctest.Wait()
+		clock.mu.RLock()
+		replacement := clock.done
+		replacementRunning := clock.running
+		clock.mu.RUnlock()
+		require.NotEqual(t, stopping, (<-chan struct{})(replacement))
+		require.True(t, replacementRunning, "replacement must remain running")
+		select {
+		case <-stopping:
+		default:
+			t.Fatal("a delayed stop waited for the replacement generation")
+		}
+		select {
+		case <-replacement:
+			t.Fatal("the replacement generation was stopped")
+		default:
+		}
+	})
 }
 
 func TestSlotClockEpochBoundary(t *testing.T) {

@@ -1797,15 +1797,18 @@ func (p *PluginsConfig) UnmarshalYAML(node *yaml.Node) error {
 // builtinPluginSelectionPaths are the plugins.* paths that have a struct
 // field, keyed by capability name.
 var builtinPluginSelectionPaths = map[string]struct{}{
-	"storage.blob":     {},
-	"storage.metadata": {},
-	"consensus":        {},
-	"mempool":          {},
-	"api.blockfrost":   {},
-	"api.kupo":         {},
-	"api.mesh":         {},
-	"api.utxorpc":      {},
-	"api.mcp":          {},
+	"storage.blob":      {},
+	"storage.immutable": {},
+	"storage.metadata":  {},
+	"storage.backup":    {},
+	"consensus":         {},
+	"mempool":           {},
+	"api.blockfrost":    {},
+	"api.kupo":          {},
+	"api.mesh":          {},
+	"api.utxorpc":       {},
+	"api.mcp":           {},
+	"api.ogmios":        {},
 }
 
 func resolvePluginsAlias(node *yaml.Node) *yaml.Node {
@@ -2056,8 +2059,11 @@ func validatePluginSelectionName(name string) error {
 }
 
 type StoragePluginsConfig struct {
-	Blob     hostplugin.Selection `yaml:"blob"`
-	Metadata hostplugin.Selection `yaml:"metadata"`
+	// Immutable configures the provider selected by the blob provider.
+	Immutable hostplugin.Selection `yaml:"immutable"`
+	Backup    hostplugin.Selection `yaml:"backup"`
+	Blob      hostplugin.Selection `yaml:"blob"`
+	Metadata  hostplugin.Selection `yaml:"metadata"`
 }
 
 type APIPluginsConfig struct {
@@ -2066,11 +2072,12 @@ type APIPluginsConfig struct {
 	Mesh       hostplugin.Selection `yaml:"mesh"`
 	Utxorpc    hostplugin.Selection `yaml:"utxorpc"`
 	Mcp        hostplugin.Selection `yaml:"mcp"`
+	Ogmios     hostplugin.Selection `yaml:"ogmios"`
 }
 
 // APIConfig holds the shared TLS policy defaults
-// applied to every selected plugins.api.* provider (Blockfrost, Kupo,
-// Mesh, UTxORPC) unless that provider's own plugins.api.<name>.config.tls
+// applied to every selected plugins.api.* provider unless that
+// provider's own plugins.api.<name>.config.tls
 // overrides a field. See ARCHITECTURE.md's "API security" section and
 // internal/apiconfig for the merge/validation rules; composition (node.go)
 // performs the actual per-provider merge, not this package.
@@ -2080,7 +2087,7 @@ type APIPluginsConfig struct {
 // not API-specific (the relay/NtN listener uses it too) and remains the
 // fallback for an explicitly empty Blockfrost or MCP provider host,
 // debugBindAddr controls the separate pprof listener, and corsAllowedOrigins
-// already applies uniformly to all four API providers, so
+// already applies uniformly to every API provider, so
 // duplicating the shared settings here would add another source of truth.
 type APIConfig struct {
 	TLS apiconfig.TLSPolicy `yaml:"tls"`
@@ -2131,6 +2138,10 @@ func defaultPluginsConfig() PluginsConfig {
 				Config:   map[string]any{"port": 9090},
 			},
 			Mcp: hostplugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": 0},
+			},
+			Ogmios: hostplugin.Selection{
 				Provider: "builtin",
 				Config:   map[string]any{"port": 0},
 			},
@@ -2423,13 +2434,11 @@ type DatabaseLifecycleConfig struct {
 	// or automatic) to an object-storage location in addition to
 	// SnapshotDir, as a URI: s3://<bucket>/<prefix> or
 	// gcs://<bucket>/<prefix> (matching the scheme
-	// database/plugin/blob/gcs already uses, not gs://). Requires dingo to
-	// be built with the dingo_extra_plugins tag and SnapshotTrustKeyFile to
-	// be configured. Empty disables cloud upload. Credentials are resolved
-	// from the ambient AWS/GCS SDK
-	// credential chain (env vars, IAM role, ADC, etc.) — there is no
-	// separate credential config here, matching how the existing s3/gcs
-	// blob store plugins work.
+	// database/plugin/blob/gcs already uses, not gs://), or a scheme
+	// served by Plugins.Storage.Backup. The compiled-in destinations
+	// require dingo_extra_plugins and use the ambient AWS/GCS SDK credential
+	// chain. All remote destinations require SnapshotTrustKeyFile. Empty
+	// disables cloud upload.
 	//
 	// Each snapshot is uploaded under its own sub-path — <this URI>/
 	// <snapshotID> — not flat directly under this URI, so more than one
@@ -2754,8 +2763,12 @@ func cloneConfig(cfg *Config) *Config {
 		clone.ForgeEBMaxBytes = &maxBytes
 	}
 	clone.API.TLS = cloneTLSPolicy(cfg.API.TLS)
+	clone.Plugins.Storage.Backup = clonePluginSelection(cfg.Plugins.Storage.Backup)
 	clone.Plugins.Storage.Blob = clonePluginSelection(
 		cfg.Plugins.Storage.Blob,
+	)
+	clone.Plugins.Storage.Immutable = clonePluginSelection(
+		cfg.Plugins.Storage.Immutable,
 	)
 	clone.Plugins.Storage.Metadata = clonePluginSelection(
 		cfg.Plugins.Storage.Metadata,
@@ -2769,6 +2782,7 @@ func cloneConfig(cfg *Config) *Config {
 	clone.Plugins.API.Mesh = clonePluginSelection(cfg.Plugins.API.Mesh)
 	clone.Plugins.API.Utxorpc = clonePluginSelection(cfg.Plugins.API.Utxorpc)
 	clone.Plugins.API.Mcp = clonePluginSelection(cfg.Plugins.API.Mcp)
+	clone.Plugins.API.Ogmios = clonePluginSelection(cfg.Plugins.API.Ogmios)
 	if cfg.Plugins.Extra != nil {
 		clone.Plugins.Extra = make(
 			map[string]hostplugin.Selection,
@@ -2975,7 +2989,9 @@ func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
 		selection  *hostplugin.Selection
 	}{
 		{hostplugin.CapabilityStorageBlob, &cfg.Plugins.Storage.Blob},
+		{hostplugin.CapabilityStorageImmutable, &cfg.Plugins.Storage.Immutable},
 		{hostplugin.CapabilityStorageMetadata, &cfg.Plugins.Storage.Metadata},
+		{hostplugin.CapabilityStorageBackup, &cfg.Plugins.Storage.Backup},
 		{hostplugin.CapabilityConsensus, &cfg.Plugins.Consensus},
 		{hostplugin.CapabilityMempool, &cfg.Plugins.Mempool},
 		{hostplugin.CapabilityAPIBlockfrost, &cfg.Plugins.API.Blockfrost},
@@ -2983,6 +2999,7 @@ func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
 		{hostplugin.CapabilityAPIMesh, &cfg.Plugins.API.Mesh},
 		{hostplugin.CapabilityAPIUtxorpc, &cfg.Plugins.API.Utxorpc},
 		{hostplugin.CapabilityAPIMcp, &cfg.Plugins.API.Mcp},
+		{hostplugin.CapabilityAPIOgmios, &cfg.Plugins.API.Ogmios},
 	}
 	for _, item := range pluginSelections {
 		if err := hostplugin.ApplyEnvironment(

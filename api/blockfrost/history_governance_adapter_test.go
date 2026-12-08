@@ -19,16 +19,20 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
-	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	mockfixtures "github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -238,10 +242,7 @@ func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
 // so they are omitted, while the parameters it does define are still filled.
 func TestNodeAdapterGovernanceProposalParametersDijkstraOnlyKeys(t *testing.T) {
 	t.Parallel()
-	fx := newEpochFixture(t)
-	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
-		&dijkstra.DijkstraProtocolParameters{},
-	)
+	fx := &epochFixture{adapter: newDijkstraPParamsAdapter(t)}
 	ctx := context.Background()
 	update := map[uint]any{
 		0:  uint(44),
@@ -359,18 +360,15 @@ func setOffchain(
 	require.Equal(t, int64(1), affected, "the pointer row exists")
 }
 
-// votingTx is a transaction that carries only the voting data the adapter
-// reads. The embedded interface is nil, so any other method panics.
 type votingTx struct {
-	lcommon.Transaction
-	hash       lcommon.Blake2b256
-	valid      bool
-	procedures lcommon.VotingProcedures
+	id byte
+	tx *conway.ConwayTransaction
 }
 
-func (v votingTx) Hash() lcommon.Blake2b256                   { return v.hash }
-func (v votingTx) IsValid() bool                              { return v.valid }
-func (v votingTx) VotingProcedures() lcommon.VotingProcedures { return v.procedures }
+type votingBlock struct {
+	number uint64
+	txs    []votingTx
+}
 
 func voter(voterType uint8, key byte) *lcommon.Voter {
 	return &lcommon.Voter{Type: voterType, Hash: [28]byte(bytes32of(28, key))}
@@ -407,20 +405,49 @@ func anchored(vote uint8) lcommon.VotingProcedure {
 	}}
 }
 
-func newTx(hash byte, valid bool, p lcommon.VotingProcedures) votingTx {
-	return votingTx{hash: lcommon.NewBlake2b256(fill32(hash)), valid: valid, procedures: p}
+func newTx(id byte, valid bool, p lcommon.VotingProcedures) votingTx {
+	tx := depositTestConwayTx(uint64(id), nil).(*conway.ConwayTransaction)
+	tx.Body.TxVotingProcedures = p
+	tx.TxIsValid = valid
+	return votingTx{id: id, tx: tx}
 }
 
-// serveBlocks makes the adapter read slot -> block from the given map; a
-// slot the map lacks has no block.
-func serveBlocks(fx *epochFixture, blocks map[uint64]*slotBlock) {
-	fx.adapter.slotBlocks = func(_ context.Context, slot uint64) (*slotBlock, error) {
-		block, ok := blocks[slot]
-		if !ok {
-			return nil, ErrHistoryNotRetained
+// serveBlocks stores the Conway blocks that recorded the fixture's votes.
+func serveBlocks(
+	t *testing.T,
+	fx *epochFixture,
+	blocks map[uint64]*votingBlock,
+) map[byte]string {
+	t.Helper()
+	db := fx.adapter.ledgerState.Database()
+	hashes := make(map[byte]string)
+	for _, slot := range slices.Sorted(maps.Keys(blocks)) {
+		fixture := blocks[slot]
+		txs := make([]lcommon.Transaction, 0, len(fixture.txs))
+		for _, vote := range fixture.txs {
+			txs = append(txs, vote.tx)
 		}
-		return block, nil
+		block, err := mockfixtures.NewBlockBuilder(
+			gledger.GetEraById(uint8(conway.EraIdConway)),
+		).
+			WithSlot(slot).
+			WithBlockNumber(fixture.number).
+			WithTransactions(txs...).
+			Build()
+		require.NoError(t, err)
+		require.NoError(t, db.BlockCreate(models.Block{
+			ID:     fixture.number + database.BlockInitialIndex,
+			Slot:   slot,
+			Number: fixture.number,
+			Hash:   block.Hash().Bytes(),
+			Type:   gledger.BlockTypeConway,
+			Cbor:   block.Cbor(),
+		}, nil))
+		for _, vote := range fixture.txs {
+			hashes[vote.id] = vote.tx.Hash().String()
+		}
 	}
+	return hashes
 }
 
 func (fx *epochFixture) addVote(
@@ -467,13 +494,13 @@ func TestNodeAdapterGovernanceProposalVotes(t *testing.T) {
 	// tx 0xa2; an invalid tx 0xa3 names the same vote and must not count.
 	// Slot 200: one tx carries three voters' procedures; each voter's index
 	// counts only its own actions.
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 40, txs: []lcommon.Transaction{
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 40, txs: []votingTx{
 			newTx(0xa1, true, procedures(drep, target, uint8(0))),
 			newTx(0xa2, true, procedures(drep, target, uint8(1))),
 			newTx(0xa3, false, procedures(drep, target, uint8(2))),
 		}},
-		200: {number: 41, txs: []lcommon.Transaction{
+		200: {number: 41, txs: []votingTx{
 			newTx(0xb1, true, procedures(
 				spo, target, uint8(2),
 				drep, elsewhere, uint8(1),
@@ -493,21 +520,23 @@ func TestNodeAdapterGovernanceProposalVotes(t *testing.T) {
 	drepID, spoID := drep.String(), spo.String()
 	require.Len(t, rows, 3)
 	assert.Equal(t, GovernanceProposalVoteInfo{
-		TxHash: hexOf(fill32(0xa2)), CertIndex: 0, VoterRole: "drep",
+		TxHash: hashes[0xa2], CertIndex: 0, VoterRole: "drep",
 		Voter: drepID, Vote: "yes", Counted: true,
 	}, rows[0], "the later transaction of the block set the stored value")
+	// One transaction's casts follow the ledger's voter order, committee
+	// before stake pool, not the order they were written in.
+	assert.Equal(t, "constitutional_committee", rows[1].VoterRole)
+	assert.Equal(t, 0, rows[1].CertIndex)
+	assert.False(t, rows[1].Counted, "a deleted vote is no longer counted")
 	assert.Equal(t, GovernanceProposalVoteInfo{
-		TxHash: hexOf(fill32(0xb1)), CertIndex: 0, VoterRole: "spo",
+		TxHash: hashes[0xb1], CertIndex: 0, VoterRole: "spo",
 		Voter: spoID, Vote: "abstain", Counted: true,
-	}, rows[1], "the pool's only action in the transaction")
-	assert.Equal(t, "constitutional_committee", rows[2].VoterRole)
-	assert.Equal(t, 0, rows[2].CertIndex)
-	assert.False(t, rows[2].Counted, "a deleted vote is no longer counted")
+	}, rows[2], "the pool's only action in the transaction")
 
 	rows, _, err = fx.adapter.GovernanceProposalVotes(ctx, ref, PaginationParams{Count: 1, Page: 1, Order: PaginationOrderDesc})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	assert.Equal(t, hexOf(fill32(0xb1)), rows[0].TxHash)
+	assert.Equal(t, hashes[0xb1], rows[0].TxHash)
 
 	rows, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
 	require.NoError(t, err)
@@ -525,22 +554,16 @@ func TestNodeAdapterVotesReportUnrecoverableTransaction(t *testing.T) {
 	ref := GovActionRef{TxHash: fill32(0x01), Index: 0}
 
 	// No block is served for the slot.
-	serveBlocks(fx, nil)
 	_, _, err := fx.adapter.GovernanceProposalVotes(ctx, ref, asc)
 	assert.ErrorIs(t, err, ErrHistoryNotRetained)
 
 	// The block is held but no valid transaction carries the vote.
-	serveBlocks(fx, map[uint64]*slotBlock{100: {number: 1, txs: []lcommon.Transaction{
+	serveBlocks(t, fx, map[uint64]*votingBlock{100: {number: 1, txs: []votingTx{
 		newTx(0xa1, true, procedures(voter(lcommon.VoterTypeDRepKeyHash, 0xee), govID(t, 0x01, 0), uint8(1))),
 	}}})
 	_, _, err = fx.adapter.GovernanceProposalVotes(ctx, ref, asc)
 	assert.ErrorIs(t, err, ErrHistoryNotRetained)
 
-	// With no override the block comes from the chain store, which here holds
-	// none.
-	fx.adapter.slotBlocks = nil
-	_, _, err = fx.adapter.GovernanceProposalVotes(ctx, ref, asc)
-	assert.ErrorIs(t, err, ErrHistoryNotRetained)
 }
 
 // Only committee votes carry a block time, so a cast slot the node cannot
@@ -554,8 +577,8 @@ func TestNodeAdapterVotesConvertBlockTimeOnlyForCommitteeVotes(t *testing.T) {
 	require.Error(t, err, "the slot must lie past the conversion horizon")
 	proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 	target := govID(t, 0x01, 0)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		farSlot: {number: 9, txs: []lcommon.Transaction{newTx(0xa1, true, procedures(
+	serveBlocks(t, fx, map[uint64]*votingBlock{
+		farSlot: {number: 9, txs: []votingTx{newTx(0xa1, true, procedures(
 			voter(lcommon.VoterTypeDRepKeyHash, 0xd1), target, uint8(1),
 			voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0xcc), target, anchored(1),
 		))}},
@@ -585,9 +608,9 @@ func TestNodeAdapterDRepVotesAndPoolVotes(t *testing.T) {
 	drep := voter(lcommon.VoterTypeDRepKeyHash, 0xd1)
 	script := voter(lcommon.VoterTypeDRepScriptHash, 0xd1)
 	spo := voter(lcommon.VoterTypeStakingPoolKeyHash, 0xa1)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 1, txs: []lcommon.Transaction{newTx(0xa1, true, procedures(drep, govID(t, 0x01, 0), uint8(1), spo, govID(t, 0x01, 0), uint8(0)))}},
-		110: {number: 2, txs: []lcommon.Transaction{newTx(0xa2, true, procedures(drep, govID(t, 0x02, 3), uint8(0), script, govID(t, 0x02, 3), uint8(1)))}},
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 1, txs: []votingTx{newTx(0xa1, true, procedures(drep, govID(t, 0x01, 0), uint8(1), spo, govID(t, 0x01, 0), uint8(0)))}},
+		110: {number: 2, txs: []votingTx{newTx(0xa2, true, procedures(drep, govID(t, 0x02, 3), uint8(0), script, govID(t, 0x02, 3), uint8(1)))}},
 	})
 	fx.addVote(t, first, models.VoterTypeDRep, 0, 0xd1, models.VoteYes, 100, false)
 	fx.addVote(t, first, models.VoterTypeSPO, 0, 0xa1, models.VoteNo, 100, false)
@@ -602,8 +625,8 @@ func TestNodeAdapterDRepVotesAndPoolVotes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, total, "the script DRep with the same hash is a different voter")
 	assert.Equal(t, []DRepVoteInfo{
-		{TxHash: hexOf(fill32(0xa1)), CertIndex: 0, ProposalID: testGovActionID(t, 0x01, 0), ProposalTxHash: hexOf(fill32(0x01)), ProposalCertIndex: 0, Vote: "yes"},
-		{TxHash: hexOf(fill32(0xa2)), CertIndex: 0, ProposalID: testGovActionID(t, 0x02, 3), ProposalTxHash: hexOf(fill32(0x02)), ProposalCertIndex: 3, Vote: "no"},
+		{TxHash: hashes[0xa1], CertIndex: 0, ProposalID: testGovActionID(t, 0x01, 0), ProposalTxHash: hexOf(fill32(0x01)), ProposalCertIndex: 0, Vote: "yes"},
+		{TxHash: hashes[0xa2], CertIndex: 0, ProposalID: testGovActionID(t, 0x02, 3), ProposalTxHash: hexOf(fill32(0x02)), ProposalCertIndex: 3, Vote: "no"},
 	}, rows)
 
 	_, _, err = fx.adapter.DRepVotes(ctx, DRepCredential{ID: "x", Hash: bytes32of(28, 0x99)}, asc)
@@ -617,7 +640,7 @@ func TestNodeAdapterDRepVotesAndPoolVotes(t *testing.T) {
 	votes, total, err := fx.adapter.PoolVotes(ctx, poolID, asc)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
-	assert.Equal(t, []PoolVoteInfo{{TxHash: hexOf(fill32(0xa1)), CertIndex: 0, Vote: "no"}}, votes)
+	assert.Equal(t, []PoolVoteInfo{{TxHash: hashes[0xa1], CertIndex: 0, Vote: "no"}}, votes)
 	_, _, err = fx.adapter.PoolVotes(ctx, "not-a-pool", asc)
 	assert.ErrorIs(t, err, ErrInvalidPoolID)
 }
@@ -733,6 +756,15 @@ func TestNodeAdapterDRepUpdatesDelegatorsAndMetadata(t *testing.T) {
 	require.NotNil(t, info.Error)
 	assert.Equal(t, "HASH_MISMATCH", info.Error.Code)
 	assert.Nil(t, info.Bytes)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, "https://example.com/drep.json",
+		models.OffchainMetadataStatusFailed, models.OffchainFetchErrBadContentTypePrefix+"text/html; charset=utf-8", nil)
+	info, err = fx.adapter.DRepMetadata(ctx, credential)
+	require.NoError(t, err)
+	require.NotNil(t, info.Error)
+	assert.Equal(t, "HTTP_RESPONSE_ERROR", info.Error.Code)
+	assert.Equal(t,
+		`Error Offchain Voting Anchor: HTTP Response error from https://example.com/drep.json: expected JSON, but got : "text/html; charset=utf-8"`,
+		info.Error.Message)
 	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, "https://example.com/drep.json",
 		models.OffchainMetadataStatusFetched, "", []byte(`{"a":1}`))
 	info, err = fx.adapter.DRepMetadata(ctx, credential)
@@ -883,10 +915,10 @@ func TestNodeAdapterCommitteeVotes(t *testing.T) {
 	hotA := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0x1a)
 	hotB := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0x1b)
 	hotC := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0x1c)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 7, txs: []lcommon.Transaction{newTx(0xa1, true, procedures(hotA, govID(t, 0x01, 0), anchored(1)))}},
-		200: {number: 8, txs: []lcommon.Transaction{newTx(0xa2, true, procedures(hotB, govID(t, 0x02, 1), anchored(0)))}},
-		300: {number: 9, txs: []lcommon.Transaction{newTx(0xa3, true, procedures(hotC, govID(t, 0x01, 0), anchored(2)))}},
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 7, txs: []votingTx{newTx(0xa1, true, procedures(hotA, govID(t, 0x01, 0), anchored(1)))}},
+		200: {number: 8, txs: []votingTx{newTx(0xa2, true, procedures(hotB, govID(t, 0x02, 1), anchored(0)))}},
+		300: {number: 9, txs: []votingTx{newTx(0xa3, true, procedures(hotC, govID(t, 0x01, 0), anchored(2)))}},
 	})
 	fx.addVote(t, proposal, models.VoterTypeCC, 0, 0x1a, models.VoteYes, 100, false)
 	fx.addVote(t, second, models.VoterTypeCC, 0, 0x1b, models.VoteNo, 200, false)
@@ -901,7 +933,7 @@ func TestNodeAdapterCommitteeVotes(t *testing.T) {
 	slotTime, err := fx.adapter.ledgerState.SlotToTime(100)
 	require.NoError(t, err)
 	assert.Equal(t, CommitteeVoteInfo{
-		TxHash:         hexOf(fill32(0xa1)),
+		TxHash:         hashes[0xa1],
 		VoterHotID:     committeeCredentialID("cc_hot", false, bytes32of(28, 0x1a), false),
 		ProposalID:     testGovActionID(t, 0x01, 0),
 		ProposalTxHash: hexOf(fill32(0x01)),
@@ -922,7 +954,7 @@ func TestNodeAdapterCommitteeVotes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 	require.Len(t, rows, 1)
-	assert.Equal(t, hexOf(fill32(0xa1)), rows[0].TxHash)
+	assert.Equal(t, hashes[0xa1], rows[0].TxHash)
 
 	// A cold credential aggregates its hot keys across the rotation.
 	cold := &CommitteeCredentialRef{Hash: bytes32of(28, 0x0a)}
@@ -930,8 +962,8 @@ func TestNodeAdapterCommitteeVotes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, total, "votes of both hot keys, not the other member's")
 	require.Len(t, rows, 2)
-	assert.Equal(t, hexOf(fill32(0xa1)), rows[0].TxHash)
-	assert.Equal(t, hexOf(fill32(0xa2)), rows[1].TxHash)
+	assert.Equal(t, hashes[0xa1], rows[0].TxHash)
+	assert.Equal(t, hashes[0xa2], rows[1].TxHash)
 
 	// A cold credential that never authorized a hot key has cast nothing.
 	rows, total, err = fx.adapter.CommitteeVotes(ctx, &CommitteeCredentialRef{Hash: bytes32of(28, 0x99)}, true, asc)
@@ -953,9 +985,9 @@ func TestNodeAdapterCommitteeColdVotesRefusePrunedAuthorizations(t *testing.T) {
 	fx.authorizeHot(t, 0, 0x0a, 0, 0x1b, 40)
 	hotA := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0x1a)
 	hotB := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0x1b)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 7, txs: []lcommon.Transaction{newTx(0xa1, true, procedures(hotA, govID(t, 0x01, 0), anchored(1)))}},
-		200: {number: 8, txs: []lcommon.Transaction{newTx(0xa2, true, procedures(hotB, govID(t, 0x01, 0), anchored(0)))}},
+	serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 7, txs: []votingTx{newTx(0xa1, true, procedures(hotA, govID(t, 0x01, 0), anchored(1)))}},
+		200: {number: 8, txs: []votingTx{newTx(0xa2, true, procedures(hotB, govID(t, 0x01, 0), anchored(0)))}},
 	})
 	fx.addVote(t, proposal, models.VoterTypeCC, 0, 0x1a, models.VoteYes, 100, false)
 	fx.addVote(t, proposal, models.VoterTypeCC, 0, 0x1b, models.VoteNo, 200, false)
@@ -995,8 +1027,8 @@ func TestNodeAdapterVoteCertIndexCountsPerVoter(t *testing.T) {
 	cc := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0xcc)
 	drep := voter(lcommon.VoterTypeDRepKeyHash, 0xd1)
 	spo := voter(lcommon.VoterTypeStakingPoolKeyHash, 0xa1)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 1, txs: []lcommon.Transaction{newTx(0xb1, true, procedures(
+	serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 1, txs: []votingTx{newTx(0xb1, true, procedures(
 			spo, govID(t, 0x01, 0), uint8(0),
 			drep, govID(t, 0x02, 0), uint8(1),
 			cc, govID(t, 0x02, 0), uint8(1),
@@ -1028,9 +1060,9 @@ func TestNodeAdapterCommitteeVotesReportOnlyRecordedAnchors(t *testing.T) {
 	proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 	script := voter(lcommon.VoterTypeConstitutionalCommitteeHotScriptHash, 0x1d)
 	key := voter(lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, 0x1e)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 1, txs: []lcommon.Transaction{newTx(0xa1, true, procedures(script, govID(t, 0x01, 0), anchored(1)))}},
-		200: {number: 2, txs: []lcommon.Transaction{newTx(0xa2, true, procedures(key, govID(t, 0x01, 0), uint8(0)))}},
+	serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 1, txs: []votingTx{newTx(0xa1, true, procedures(script, govID(t, 0x01, 0), anchored(1)))}},
+		200: {number: 2, txs: []votingTx{newTx(0xa2, true, procedures(key, govID(t, 0x01, 0), uint8(0)))}},
 	})
 	fx.addVote(t, proposal, models.VoterTypeCC, 1, 0x1d, models.VoteYes, 100, false)
 	slot := uint64(200)
@@ -1117,8 +1149,8 @@ func TestNodeAdapterCommitteeVotesColdWithManyHotCredentials(t *testing.T) {
 	lastIndex := rotations - 1
 	last[0], last[1] = byte(lastIndex), byte(lastIndex>>8)
 	hotVoter := &lcommon.Voter{Type: lcommon.VoterTypeConstitutionalCommitteeHotKeyHash, Hash: [28]byte(last)}
-	serveBlocks(fx, map[uint64]*slotBlock{
-		5000: {number: 1, txs: []lcommon.Transaction{newTx(0xa1, true, procedures(hotVoter, govID(t, 0x01, 0), uint8(1)))}},
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		5000: {number: 1, txs: []votingTx{newTx(0xa1, true, procedures(hotVoter, govID(t, 0x01, 0), uint8(1)))}},
 	})
 	slot := uint64(5000)
 	require.NoError(t, fx.adapter.db().Metadata().SetGovernanceVote(&models.GovernanceVote{
@@ -1133,7 +1165,7 @@ func TestNodeAdapterCommitteeVotesColdWithManyHotCredentials(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 	require.Len(t, rows, 1)
-	assert.Equal(t, hexOf(fill32(0xa1)), rows[0].TxHash)
+	assert.Equal(t, hashes[0xa1], rows[0].TxHash)
 }
 
 // A revote keeps the earlier cast: every cast is listed with its own
@@ -1145,7 +1177,7 @@ func TestNodeAdapterVotesListEveryCast(t *testing.T) {
 	proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 	// The blocks hold no transactions: a recorded cast is located by its
 	// stored position alone.
-	serveBlocks(fx, map[uint64]*slotBlock{100: {number: 40}, 200: {number: 41}})
+	serveBlocks(t, fx, map[uint64]*votingBlock{100: {number: 40}, 200: {number: 41}})
 	cast := func(vote uint8, slot uint64, tx byte, index uint32) {
 		t.Helper()
 		updated := slot
@@ -1199,13 +1231,13 @@ func TestNodeAdapterVotesMatchUnpositionedCastsInOneBlock(t *testing.T) {
 	proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 	drep := voter(lcommon.VoterTypeDRepKeyHash, 0xd1)
 	target := govID(t, 0x01, 0)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 40, txs: []lcommon.Transaction{
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 40, txs: []votingTx{
 			newTx(0xa1, true, procedures(drep, target, uint8(models.VoteNo))),
 			newTx(0xa2, true, procedures(drep, target, uint8(models.VoteYes))),
 			newTx(0xa3, true, procedures(drep, target, uint8(models.VoteYes))),
 		}},
-		200: {number: 41, txs: []lcommon.Transaction{
+		200: {number: 41, txs: []votingTx{
 			newTx(0xb1, true, procedures(drep, target, uint8(models.VoteYes))),
 			newTx(0xb2, true, procedures(drep, target, uint8(models.VoteAbstain))),
 		}},
@@ -1230,9 +1262,9 @@ func TestNodeAdapterVotesMatchUnpositionedCastsInOneBlock(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, total, "only changes of value were recorded")
 	assert.Equal(t, []GovernanceProposalVoteInfo{
-		{TxHash: hexOf(fill32(0xa1)), VoterRole: "drep", Voter: drepID, Vote: "no"},
-		{TxHash: hexOf(fill32(0xa2)), VoterRole: "drep", Voter: drepID, Vote: "yes"},
-		{TxHash: hexOf(fill32(0xb2)), VoterRole: "drep", Voter: drepID, Vote: "abstain", Counted: true},
+		{TxHash: hashes[0xa1], VoterRole: "drep", Voter: drepID, Vote: "no"},
+		{TxHash: hashes[0xa2], VoterRole: "drep", Voter: drepID, Vote: "yes"},
+		{TxHash: hashes[0xb2], VoterRole: "drep", Voter: drepID, Vote: "abstain", Counted: true},
 	}, rows)
 
 	// A page holding only part of a slot's entries still places each one.
@@ -1242,15 +1274,17 @@ func TestNodeAdapterVotesMatchUnpositionedCastsInOneBlock(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	assert.Equal(t, hexOf(fill32(0xa2)), rows[0].TxHash)
+	assert.Equal(t, hashes[0xa2], rows[0].TxHash)
 
 	// An entry its block cannot account for is not retained, not guessed.
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 40, txs: []lcommon.Transaction{
-			newTx(0xa1, true, procedures(drep, target, uint8(models.VoteYes))),
+	serveBlocks(t, fx, map[uint64]*votingBlock{
+		300: {number: 42, txs: []votingTx{
+			newTx(0xc1, true, procedures(
+				voter(lcommon.VoterTypeDRepKeyHash, 0xee), target, uint8(models.VoteYes),
+			)),
 		}},
-		200: {number: 41},
 	})
+	fx.addVote(t, proposal, models.VoterTypeDRep, 0, 0xd1, models.VoteYes, 300, false)
 	_, _, err = fx.adapter.GovernanceProposalVotes(
 		ctx, GovActionRef{TxHash: fill32(0x01), Index: 0}, asc,
 	)
@@ -1266,8 +1300,8 @@ func TestNodeAdapterVotesListLegacySameBlockCasts(t *testing.T) {
 	fx.addVote(t, proposal, models.VoterTypeDRep, 0, 0xd1, models.VoteYes, 100, false)
 	drep := voter(lcommon.VoterTypeDRepKeyHash, 0xd1)
 	action := govID(t, 0x01, 0)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 40, txs: []lcommon.Transaction{
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 40, txs: []votingTx{
 			newTx(0xa1, true, procedures(drep, action, uint8(models.VoteNo))),
 			newTx(0xb1, true, procedures(drep, action, uint8(models.VoteYes))),
 		}},
@@ -1279,9 +1313,9 @@ func TestNodeAdapterVotesListLegacySameBlockCasts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
 	require.Len(t, rows, 2)
-	assert.Equal(t, hexOf(fill32(0xa1)), rows[0].TxHash)
+	assert.Equal(t, hashes[0xa1], rows[0].TxHash)
 	assert.Equal(t, "no", rows[0].Vote)
-	assert.Equal(t, hexOf(fill32(0xb1)), rows[1].TxHash)
+	assert.Equal(t, hashes[0xb1], rows[1].TxHash)
 	assert.Equal(t, "yes", rows[1].Vote)
 }
 
@@ -1294,8 +1328,8 @@ func TestNodeAdapterVotesMatchRepeatedUnpositionedValues(t *testing.T) {
 	proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 	drep := voter(lcommon.VoterTypeDRepKeyHash, 0xd1)
 	action := govID(t, 0x01, 0)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 40, txs: []lcommon.Transaction{
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 40, txs: []votingTx{
 			newTx(0xa1, true, procedures(drep, action, uint8(models.VoteNo))),
 			newTx(0xa2, true, procedures(drep, action, uint8(models.VoteYes))),
 			newTx(0xa3, true, procedures(drep, action, uint8(models.VoteNo))),
@@ -1310,7 +1344,7 @@ func TestNodeAdapterVotesMatchRepeatedUnpositionedValues(t *testing.T) {
 	assert.Equal(t, 3, total)
 	require.Len(t, rows, 3)
 	for i, tx := range []byte{0xa1, 0xa2, 0xa3} {
-		assert.Equal(t, hexOf(fill32(tx)), rows[i].TxHash, "row %d", i)
+		assert.Equal(t, hashes[tx], rows[i].TxHash, "row %d", i)
 	}
 	assert.Equal(t, "no", rows[0].Vote)
 	assert.True(t, rows[2].Counted)
@@ -1320,7 +1354,7 @@ func TestNodeAdapterVotesMatchRepeatedUnpositionedValues(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	assert.Equal(t, hexOf(fill32(0xa1)), rows[0].TxHash,
+	assert.Equal(t, hashes[0xa1], rows[0].TxHash,
 		"the first no, alone on its page")
 }
 
@@ -1335,8 +1369,8 @@ func TestNodeAdapterVotesMatchV22SeededHistory(t *testing.T) {
 	proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 	drep := voter(lcommon.VoterTypeDRepKeyHash, 0xd1)
 	action := govID(t, 0x01, 0)
-	serveBlocks(fx, map[uint64]*slotBlock{
-		100: {number: 40, txs: []lcommon.Transaction{
+	hashes := serveBlocks(t, fx, map[uint64]*votingBlock{
+		100: {number: 40, txs: []votingTx{
 			newTx(0xa1, true, procedures(drep, action, uint8(models.VoteNo))),
 			newTx(0xa2, true, procedures(drep, action, uint8(models.VoteYes))),
 			newTx(0xa3, true, procedures(drep, action, uint8(models.VoteNo))),
@@ -1369,7 +1403,7 @@ FROM governance_vote WHERE id = ?`, voteID)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 	require.Len(t, rows, 1)
-	assert.Equal(t, hexOf(fill32(0xa3)), rows[0].TxHash)
+	assert.Equal(t, hashes[0xa3], rows[0].TxHash)
 	assert.Equal(t, "no", rows[0].Vote)
 	assert.True(t, rows[0].Counted)
 }
@@ -1398,11 +1432,11 @@ func TestNodeAdapterVotesResolveV22SeedToFinalCast(t *testing.T) {
 			fx := newEpochFixture(t)
 			proposal := fx.addProposal(t, 0x01, 0, lcommon.GovActionTypeInfo, []byte{0x81, 0x06}, 10)
 			action := govID(t, 0x01, 0)
-			txs := make([]lcommon.Transaction, 0, len(tc.votes))
+			txs := make([]votingTx, 0, len(tc.votes))
 			for i, vote := range tc.votes {
 				txs = append(txs, newTx(0xa1+byte(i), true, procedures(drep, action, vote)))
 			}
-			serveBlocks(fx, map[uint64]*slotBlock{100: {number: 40, txs: txs}})
+			hashes := serveBlocks(t, fx, map[uint64]*votingBlock{100: {number: 40, txs: txs}})
 			result, err := fx.raw.Exec(`
 INSERT INTO governance_vote (
     proposal_id, voter_type, voter_credential_tag, voter_credential, vote,
@@ -1432,7 +1466,249 @@ FROM governance_vote WHERE id = ?`, voteID)
 			}
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
-			assert.Equal(t, hexOf(fill32(tc.want)), rows[0].TxHash)
+			assert.Equal(t, hashes[tc.want], rows[0].TxHash)
 		})
 	}
+}
+
+// A credential that was delegated to but never registered has no drep row.
+// It is served, as Blockfrost serves it, under the credential type the
+// delegation named, but not as active: the ledger never registered it.
+func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	hash := bytes32of(28, 0xd5)
+	_, err := fx.raw.Exec(
+		`INSERT INTO stake_vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 1, 100)`,
+		bytes32of(28, 0x01), hash,
+	)
+	require.NoError(t, err)
+
+	legacy := DRepCredential{ID: "drep1legacy", Hash: hash}
+	info, err := fx.adapter.DRep(ctx, legacy)
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1legacy", Hex: hexOf(hash), Amount: "0",
+		HasScript: true,
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1cip129", Hash: hash, CIP129: true,
+		CredentialTagKnown: true, HasScript: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "23"+hexOf(hash), info.Hex)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: hash, CredentialTagKnown: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the key DRep with this hash was never named")
+
+	updates, total, err := fx.adapter.DRepUpdates(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, updates)
+	votes, total, err := fx.adapter.DRepVotes(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, votes)
+	_, err = fx.adapter.DRepMetadata(ctx, legacy)
+	assert.ErrorIs(t, err, ErrDRepNotFound)
+	delegators, total, err := fx.adapter.DRepDelegators(
+		ctx, legacy, asc,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, delegators)
+
+	keyHash := bytes32of(28, 0xd6)
+	_, err = fx.raw.Exec(
+		`INSERT INTO vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 0, 100)`,
+		bytes32of(28, 0x02), keyHash,
+	)
+	require.NoError(t, err)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{ID: "drep1key", Hash: keyHash})
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1key", Hex: hexOf(keyHash), Amount: "0",
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1keycip129", Hash: keyHash, CIP129: true,
+		CredentialTagKnown: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "22"+hexOf(keyHash), info.Hex)
+	assert.False(t, info.HasScript)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: keyHash, CredentialTagKnown: true, HasScript: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the script DRep with this hash was never named")
+}
+
+// A DRep that registered and later retired keeps its registration epoch as
+// active_epoch, while last_active_epoch is the epoch it retired in.
+func TestNodeAdapterDRepRetiredKeepsRegistrationEpoch(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	// Registered in epoch 0 (slot 100), retired in epoch 1 (slot 100000).
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 100000, "500000000")
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 100000,
+	}))
+	registration, err := fx.adapter.ledgerState.SlotToEpoch(100)
+	require.NoError(t, err)
+	retirement, err := fx.adapter.ledgerState.SlotToEpoch(100000)
+	require.NoError(t, err)
+	require.Less(t, registration.EpochId, retirement.EpochId)
+
+	info, err := fx.adapter.DRep(ctx, DRepCredential{ID: "drep1retired", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	assert.False(t, info.Active)
+	require.NotNil(t, info.ActiveEpoch)
+	assert.Equal(t, registration.EpochId, *info.ActiveEpoch)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, retirement.EpochId, *info.LastActiveEpoch)
+}
+
+// A DRep made inactive without a deregistration certificate, as Mithril
+// catch-up reconciliation does, has no retirement epoch: its drep row's
+// added_slot is its last registration or update, not a retirement.
+func TestNodeAdapterDRepDeactivatedWithoutCertificate(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	// Registered in epoch 0 (slot 100), updated in epoch 1 (slot 100000),
+	// then deactivated with no deregistration certificate.
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	fx.addDRepCert(t, "update_drep", "credential", 0xe2, 100000, nil)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 100000,
+	}))
+	registration, err := fx.adapter.ledgerState.SlotToEpoch(100)
+	require.NoError(t, err)
+	update, err := fx.adapter.ledgerState.SlotToEpoch(100000)
+	require.NoError(t, err)
+	require.Less(t, registration.EpochId, update.EpochId)
+
+	info, err := fx.adapter.DRep(ctx, DRepCredential{ID: "drep1inactive", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, registration.EpochId, *info.LastActiveEpoch,
+		"the update slot is not a retirement")
+
+	items, _, err := fx.adapter.DReps(ctx, DRepListParams{
+		Pagination: PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	})
+	require.NoError(t, err)
+	var found bool
+	for _, item := range items {
+		if item.Hex != hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd1)...)) {
+			continue
+		}
+		found = true
+		require.NotNil(t, item.LastActiveEpoch)
+		assert.Equal(t, registration.EpochId, *item.LastActiveEpoch)
+	}
+	assert.True(t, found)
+}
+
+// setDRepCertAnchor gives the DRep certificate at slot in table an anchor.
+func setDRepCertAnchor(
+	t *testing.T,
+	raw *sql.DB,
+	table string,
+	slot uint64,
+	url string,
+	hash []byte,
+) {
+	t.Helper()
+	result, err := raw.Exec(
+		`UPDATE `+table+` SET anchor_url = ?, anchor_hash = ? WHERE added_slot = ?`,
+		url, hash, slot,
+	)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "the certificate row exists")
+}
+
+func TestNodeAdapterDRepMetadataFromCertificatesAndSiblingSources(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+
+	// A retired DRep: the ledger row keeps no anchor, while its update
+	// certificate carried the anchor in force when it retired.
+	const retiredURL = "https://example.com/retired.json"
+	retiredDoc := []byte(`{"retired":true}`)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 300,
+	}))
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	setDRepCertAnchor(t, fx.raw, "registration_drep", 100,
+		"https://example.com/first.json", fill32(0x71))
+	fx.addDRepCert(t, "update_drep", "credential", 0xe2, 200, nil)
+	setDRepCertAnchor(t, fx.raw, "update_drep", 200, retiredURL, fill32(0x72))
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 300, "500000000")
+
+	// An active DRep whose document was fetched under its registration
+	// certificate, while the same anchor's drep-source row failed.
+	const activeURL = "https://example.com/active.json"
+	activeDoc := []byte(`{"active":true}`)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd4), Active: true, AddedSlot: 400,
+		AnchorURL: activeURL, AnchorHash: fill32(0x74),
+	}))
+	cert := fx.addCert(t, fill32(0xe4), 400, 0, 0xe4)
+	_, err := fx.raw.Exec(
+		`INSERT INTO registration_drep (drep_credential, credential_tag, certificate_id, added_slot, anchor_url, anchor_hash) VALUES (?, 0, ?, 400, ?, ?)`,
+		bytes32of(28, 0xd4), cert, activeURL, fill32(0x74),
+	)
+	require.NoError(t, err)
+
+	_, err = meta.EnsureOffchainMetadataPointers(ctx, time.Now(), nil)
+	require.NoError(t, err)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrepUpdate, retiredURL,
+		models.OffchainMetadataStatusFetched, "", retiredDoc)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, activeURL,
+		models.OffchainMetadataStatusFailed, models.OffchainFetchErrHashMismatch, nil)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrepRegistration, activeURL,
+		models.OffchainMetadataStatusFetched, "", activeDoc)
+
+	retired, err := fx.adapter.DRepMetadata(ctx, DRepCredential{ID: "retired", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.Equal(t, retiredURL, retired.URL)
+	assert.Equal(t, hexOf(fill32(0x72)), retired.Hash)
+	assert.Nil(t, retired.Error)
+	require.NotNil(t, retired.Bytes)
+	assert.Equal(t, "\\x"+hexOf(retiredDoc), *retired.Bytes)
+
+	active, err := fx.adapter.DRepMetadata(ctx, DRepCredential{ID: "active", Hash: bytes32of(28, 0xd4)})
+	require.NoError(t, err)
+	assert.Nil(t, active.Error, "a fetched copy outranks the failed one")
+	require.NotNil(t, active.Bytes)
+	assert.Equal(t, "\\x"+hexOf(activeDoc), *active.Bytes)
+
+	items, _, err := fx.adapter.DReps(ctx, DRepListParams{
+		Pagination: PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	})
+	require.NoError(t, err)
+	byHex := map[string]*DRepMetadataInfo{}
+	for _, item := range items {
+		byHex[item.Hex] = item.Metadata
+	}
+	retiredItem := byHex[hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd1)...))]
+	require.NotNil(t, retiredItem)
+	assert.Equal(t, retiredURL, retiredItem.URL)
+	assert.JSONEq(t, string(retiredDoc), string(retiredItem.JSONMetadata))
+	activeItem := byHex[hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd4)...))]
+	require.NotNil(t, activeItem)
+	assert.Equal(t, activeURL, activeItem.URL)
+	assert.JSONEq(t, string(activeDoc), string(activeItem.JSONMetadata))
 }

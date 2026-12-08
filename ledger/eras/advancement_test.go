@@ -24,7 +24,7 @@ import (
 // the ledger is valid (in-era epoch rollover).
 func TestIsValidEraAdvancement_SameEra(t *testing.T) {
 	for _, era := range eras.Eras {
-		if !eras.IsValidEraAdvancement(era.Id, era.Id) {
+		if !eras.IsValidEraAdvancementIn(eras.Eras, era.Id, era.Id) {
 			t.Errorf("same era %d (%s) must be a valid advancement",
 				era.Id, era.Name)
 		}
@@ -37,7 +37,7 @@ func TestIsValidEraAdvancement_OneStepForward(t *testing.T) {
 	for i := 0; i < len(eras.Eras)-1; i++ {
 		current := eras.Eras[i]
 		next := eras.Eras[i+1]
-		if !eras.IsValidEraAdvancement(current.Id, next.Id) {
+		if !eras.IsValidEraAdvancementIn(eras.Eras, current.Id, next.Id) {
 			t.Errorf("one-step %d (%s) → %d (%s) must be valid",
 				current.Id, current.Name, next.Id, next.Name)
 		}
@@ -54,7 +54,7 @@ func TestIsValidEraAdvancement_MultiStepForward_Rejected(t *testing.T) {
 		for j := i + 2; j < len(eras.Eras); j++ {
 			current := eras.Eras[i]
 			next := eras.Eras[j]
-			if eras.IsValidEraAdvancement(current.Id, next.Id) {
+			if eras.IsValidEraAdvancementIn(eras.Eras, current.Id, next.Id) {
 				t.Errorf("multi-step %d (%s) → %d (%s) must be rejected",
 					current.Id, current.Name, next.Id, next.Name)
 			}
@@ -70,7 +70,7 @@ func TestIsValidEraAdvancement_Backwards_Rejected(t *testing.T) {
 		for j := 0; j < i; j++ {
 			current := eras.Eras[i]
 			next := eras.Eras[j]
-			if eras.IsValidEraAdvancement(current.Id, next.Id) {
+			if eras.IsValidEraAdvancementIn(eras.Eras, current.Id, next.Id) {
 				t.Errorf("backwards %d (%s) → %d (%s) must be rejected",
 					current.Id, current.Name, next.Id, next.Name)
 			}
@@ -85,7 +85,7 @@ func TestIsValidEraAdvancement_Backwards_Rejected(t *testing.T) {
 // pparams translation would be skipped.
 func TestIsValidEraAdvancement_UnknownNextEra_Rejected(t *testing.T) {
 	currentEraId := eras.Eras[len(eras.Eras)-1].Id
-	if eras.IsValidEraAdvancement(currentEraId, currentEraId+5) {
+	if eras.IsValidEraAdvancementIn(eras.Eras, currentEraId, currentEraId+5) {
 		t.Errorf("advancement to unknown era %d must be rejected",
 			currentEraId+5)
 	}
@@ -97,11 +97,11 @@ func TestIsValidEraAdvancement_UnknownNextEra_Rejected(t *testing.T) {
 // snapshot era was zero or otherwise corrupt.
 func TestIsValidEraAdvancement_UnknownCurrentEra_Rejected(t *testing.T) {
 	unknownEraId := uint(99)
-	if eras.IsValidEraAdvancement(unknownEraId, unknownEraId) {
+	if eras.IsValidEraAdvancementIn(eras.Eras, unknownEraId, unknownEraId) {
 		t.Errorf("advancement from unknown era %d must be rejected",
 			unknownEraId)
 	}
-	if eras.IsValidEraAdvancement(unknownEraId, eras.ConwayEraDesc.Id) {
+	if eras.IsValidEraAdvancementIn(eras.Eras, unknownEraId, eras.ConwayEraDesc.Id) {
 		t.Errorf(
 			"advancement from unknown era %d to known era must be rejected",
 			unknownEraId,

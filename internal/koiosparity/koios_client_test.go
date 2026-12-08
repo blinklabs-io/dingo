@@ -398,14 +398,14 @@ func TestGetDoesNotRetryOnDailyQuotaExceeded(t *testing.T) {
 		t,
 		err,
 		ErrKoiosPermanent,
-		"daily quota exhaustion must be classified permanent so Fetch aborts rather than retrying",
+		"daily quota exhaustion must be classified permanent so the fetch aborts rather than retrying",
 	)
 }
 
 // TestGetDoesNotRetryOnAuthFailure covers the "hard 4xx" class (401/403 and
 // similar) that get() never retries: unlike burst-429/5xx, which are retried
 // internally and only reach the caller once exhausted, these reach the caller
-// on the very first attempt and must be marked permanent so Fetch aborts the
+// on the very first attempt and must be marked permanent so the fetch aborts the
 // whole run instead of recording a misleading, isolated per-epoch failure.
 func TestGetDoesNotRetryOnAuthFailure(t *testing.T) {
 	t.Parallel()

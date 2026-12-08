@@ -388,12 +388,32 @@ func TestBootstrapResultCleanupRemovesTempDir(t *testing.T) {
 
 func TestBootstrapResultCleanupKeepsSubstitutedDirectory(t *testing.T) {
 	t.Parallel()
+	t.Run("root", func(t *testing.T) {
+		t.Parallel()
+		testBootstrapResultKeepsSubstitutedExtractDir(t, false)
+	})
+	t.Run("retained", func(t *testing.T) {
+		t.Parallel()
+		testBootstrapResultKeepsSubstitutedExtractDir(t, true)
+	})
+}
 
+func testBootstrapResultKeepsSubstitutedExtractDir(t *testing.T, retain bool) {
+	t.Helper()
 	parent := t.TempDir()
 	tempDir := filepath.Join(parent, "auto-temp")
 	require.NoError(t, os.Mkdir(tempDir, 0o700))
-	tempRoot, err := os.OpenRoot(tempDir)
-	require.NoError(t, err)
+	result := &BootstrapResult{TempDir: tempDir}
+	if retain {
+		tempOwned, err := retainBootstrapDir(tempDir)
+		require.NoError(t, err)
+		result.TempRoot = tempOwned.root
+		result.tempOwned = tempOwned
+	} else {
+		tempRoot, err := os.OpenRoot(tempDir)
+		require.NoError(t, err)
+		result.TempRoot = tempRoot
+	}
 	extractDir := filepath.Join(tempDir, "extract")
 	require.NoError(t, os.Mkdir(extractDir, 0o750))
 	require.NoError(t, os.WriteFile(
@@ -408,12 +428,8 @@ func TestBootstrapResultCleanupKeepsSubstitutedDirectory(t *testing.T) {
 	replacement := filepath.Join(extractDir, "replacement")
 	require.NoError(t, os.WriteFile(replacement, []byte("keep"), 0o600))
 
-	result := &BootstrapResult{
-		ExtractDir:  extractDir,
-		ExtractRoot: extractRoot,
-		TempDir:     tempDir,
-		TempRoot:    tempRoot,
-	}
+	result.ExtractDir = extractDir
+	result.ExtractRoot = extractRoot
 	result.Cleanup(slog.New(slog.DiscardHandler))
 
 	data, err := os.ReadFile(replacement)
@@ -733,10 +749,13 @@ func TestVerifyCertificateChainAllowsDeepChains(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		certsByName["cert-000"].Hash,
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err)
 }
@@ -800,11 +819,13 @@ func TestVerifyCertificateChainWithModeSTMRejectsContentHashMismatch(
 	t.Cleanup(server.Close)
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	_, err = VerifyCertificateChainWithMode(
+	_, err = verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		cert.Hash,
 		VerificationModeSTM,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "content hash mismatch")

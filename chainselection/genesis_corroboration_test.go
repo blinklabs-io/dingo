@@ -261,7 +261,8 @@ func TestApplyRollbackDoesNotPromoteAdvertisedTipToObserved(t *testing.T) {
 		Point:       ocommon.Point{Slot: 100, Hash: []byte("observed")},
 		BlockNumber: 10,
 	}
-	pt := NewPeerChainTip(connId, observedTip, nil)
+	pt := &PeerChainTip{ConnectionId: connId}
+	pt.UpdateTip(observedTip, nil)
 	rollbackPoint := ocommon.Point{Slot: 90, Hash: []byte("rollback")}
 	advertisedTip := ochainsync.Tip{
 		Point: ocommon.Point{
@@ -296,7 +297,8 @@ func TestApplyRollbackRestoresDeliveredFrontierFromHistory(t *testing.T) {
 			BlockNumber: 10,
 		},
 	}
-	pt := NewPeerChainTip(connId, delivered[0], nil)
+	pt := &PeerChainTip{ConnectionId: connId}
+	pt.UpdateTip(delivered[0], nil)
 	for _, tip := range delivered {
 		pt.UpdateTipWithObserved(tip, tip, nil)
 		pt.recordObservedTipHistory(tip, 3)
@@ -397,8 +399,10 @@ func TestGenesisCorroborationRejectsOldMatchWithAheadWitness(t *testing.T) {
 	})
 	candidateConn := corrConn(1)
 	witnessConn := corrConn(2)
-	candidateTip := NewPeerChainTip(candidateConn, genesisTip(40, "candidate-40", 4), nil)
-	witnessTip := NewPeerChainTip(witnessConn, genesisTip(80, "witness-80", 5), nil)
+	candidateTip := &PeerChainTip{ConnectionId: candidateConn}
+	candidateTip.UpdateTip(genesisTip(40, "candidate-40", 4), nil)
+	witnessTip := &PeerChainTip{ConnectionId: witnessConn}
+	witnessTip.UpdateTip(genesisTip(80, "witness-80", 5), nil)
 	feedPointsWithTipHistory(candidateTip, 100, 2,
 		ocommon.Point{Slot: 10, Hash: []byte("shared-10")},
 		ocommon.Point{Slot: 20, Hash: []byte("candidate-20")},

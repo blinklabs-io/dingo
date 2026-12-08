@@ -270,9 +270,6 @@ func (s *Store) pruneCommitteeHotAuthorizations(
 	if !ok {
 		return 0, nil
 	}
-	if s.committeeAuthPruneLocked != nil {
-		s.committeeAuthPruneLocked()
-	}
 	ids, err := func() (ids []int64, err error) {
 		rows, err := db.QueryContext(ctx, committeeHotAuthSupersededIDsQuery,
 			coldCredentialTag,
@@ -360,7 +357,8 @@ func (s *Store) pruneCommitteeHotAuthorizations(
 func (s *Store) pruneCommitteeHotAuthorizationsMaintenance(
 	ctx context.Context,
 ) error {
-	if s.storageMode == types.StorageModeAPI {
+	// An IndexerDB profile schema has no committee tables.
+	if s.storageMode == types.StorageModeAPI || s.indexerProfile != "" {
 		return nil
 	}
 	tipTxn := s.ReadTransaction(ctx)

@@ -34,8 +34,6 @@ const (
 	namespaceBytes    = 16
 )
 
-var syncNamespaceDir = fsyncdir.Sync
-
 // namespacePublishedError reports a directory sync failure after the namespace
 // marker was atomically replaced. Callers that are compensating a failed
 // operation can still use the published marker to clean up its namespace.
@@ -109,7 +107,11 @@ func WriteNamespace(dataDir string, namespace string) error {
 		return fmt.Errorf("publish blob namespace: %w", err)
 	}
 	renamed = true
-	if err := syncNamespaceDir(dataDir); err != nil {
+	return syncPublishedNamespace(dataDir)
+}
+
+func syncPublishedNamespace(dataDir string) error {
+	if err := fsyncdir.Sync(dataDir); err != nil {
 		return &namespacePublishedError{
 			err: fmt.Errorf("sync blob namespace directory: %w", err),
 		}

@@ -43,8 +43,8 @@ func TestCommitteeSeatsForEpoch(t *testing.T) {
 		)
 		require.Equal(
 			t,
-			fixture.registryEntries[hex.EncodeToString(member.PoolKeyHash)],
-			hex.EncodeToString(seats[i].PublicKey),
+			fixture.registeredKeys[hex.EncodeToString(member.PoolKeyHash)].PublicKey,
+			seats[i].PublicKey,
 			"seat %d key",
 			i,
 		)

@@ -235,9 +235,6 @@ func newLocalTxSubmissionRejectReason(
 func (o *Ouroboros) localTxSubmissionConnDone(
 	connId ouroboros.ConnectionId,
 ) <-chan struct{} {
-	if o.localTxSubmissionConnDoneFunc != nil {
-		return o.localTxSubmissionConnDoneFunc(connId)
-	}
 	if o.connManager == nil {
 		return nil
 	}
@@ -272,7 +269,8 @@ func (e *hardForkApplyTxError) Unwrap() error {
 func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 	if e.era == gledger.EraIdConway {
 		failures := make([]any, 0, 1)
-		for _, cause := range localTxSubmissionCauses(e.err) {
+		causes := mergeMissingVKeyWitnesses(localTxSubmissionCauses(e.err))
+		for _, cause := range causes {
 			failure, ok, err := conwayLedgerFailure(cause)
 			if err != nil {
 				return nil, err
@@ -282,7 +280,7 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 			}
 			failures = append(failures, failure)
 		}
-		return cbor.Encode([]any{[]any{e.era, failures}})
+		return cbor.Encode([]any{[]any{e.era, ledgerList(failures)}})
 	}
 
 	var failure []any
@@ -413,7 +411,7 @@ func conwayLedgerFailure(cause error) (any, bool, error) {
 			},
 		}), true, nil
 	}
-	return nil, false, nil
+	return conwayLedgerRuleFailure(cause)
 }
 
 func isInputSetEmpty(cause error) bool {

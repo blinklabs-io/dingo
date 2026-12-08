@@ -53,7 +53,14 @@ func newDiskTestLedger(t *testing.T) (*LedgerState, *database.Database) {
 
 func shelleyBlockQuery(q any) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
-		Query: &olocalstatequery.ShelleyQuery{Query: q},
+		Query: &olocalstatequery.ShelleyQuery{Era: testQueryEra, Query: q},
+	}
+}
+
+// shelleyBlockQueryIn is shelleyBlockQuery asked in era.
+func shelleyBlockQueryIn(era uint, q any) *olocalstatequery.BlockQuery {
+	return &olocalstatequery.BlockQuery{
+		Query: &olocalstatequery.ShelleyQuery{Era: era, Query: q},
 	}
 }
 
@@ -97,7 +104,7 @@ func TestQueryViewIsolatedFromLaterCommits(t *testing.T) {
 		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 100_000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 100_000, nil,
 	))
 	seedPoolDistr2Fixture(
 		t, db, repeatedBytes(28, 0x11), repeatedBytes(32, 0x21), 1_000, 0,
@@ -201,7 +208,7 @@ func TestQueryViewPinnedPointSurvivesRollback(t *testing.T) {
 		Point: ocommon.NewPoint(300, pointHash),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 	// GetAccountState needs a network_state row at or before the point;
 	// genesis sync writes this slot-0 baseline on a real node.
@@ -334,7 +341,10 @@ func TestQueryViewEpochAndEraAreThoseFrozenAtAcquire(t *testing.T) {
 	live, err := ls.Query(context.Background(), epochQuery, QueryPoint{})
 	require.NoError(t, err)
 	require.Equal(t, []any{uint64(6)}, live)
-	viewed, err := view.Query(t.Context(), epochQuery, 0)
+	// The view answers in the era it froze.
+	viewed, err := view.Query(t.Context(), shelleyBlockQueryIn(
+		eras.ShelleyEraDesc.Id, &olocalstatequery.ShelleyEpochNoQuery{},
+	), 0)
 	require.NoError(t, err)
 	require.Equal(t, []any{uint64(3)}, viewed)
 
@@ -731,7 +741,7 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 		Point: ocommon.NewPoint(300, pointHash),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 	require.NoError(t, seedDB(t, db).SetNetworkState(0, 0, 0, nil))
 
@@ -764,7 +774,7 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	}
 	utxos := requireUtxoWholeMap(t, result)
 	require.Len(t, utxos, 1)
-	require.Equal(t, 1, ls.AcquiredPointPinCountForTesting(),
+	require.Equal(t, 1, ls.acquiredPointPinCount(),
 		"the detached view must retain its acquired-point pin")
 	_, ok := utxos[olocalstatequery.UtxoId{
 		Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
@@ -786,6 +796,20 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	require.Equal(t, 1, utxoMapLen(t, byTxIn))
 }
 
+func (ls *LedgerState) holdEpochBoundaryJob(
+	epoch uint64,
+) (release func()) {
+	job := &ratificationJob{
+		record:  pendingRatificationRecord{Epoch: epoch},
+		decided: make(chan struct{}),
+		settled: make(chan struct{}),
+	}
+	ls.ratificationMu.Lock()
+	ls.ratificationJob = job
+	ls.ratificationMu.Unlock()
+	return job.settle
+}
+
 // An open that times out waiting for an epoch boundary's job names that stage,
 // the way the snapshot-open stages do, and carries a sentinel a caller can
 // tell apart from a full admission cap.
@@ -796,19 +820,23 @@ func TestAcquireQueryViewBoundaryJobWaitNamesStage(t *testing.T) {
 	require.NoError(t, db.SetTip(ochainsync.Tip{
 		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
 	}, nil))
-	release := ls.HoldEpochBoundaryJobForTesting(163)
+	release := ls.holdEpochBoundaryJob(163)
+	t.Cleanup(release)
 	require.True(t, ls.EpochBoundaryJobPending())
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	_, err := ls.AcquireQueryView(ctx, QueryPoint{})
+	view, err := ls.AcquireQueryView(ctx, QueryPoint{})
 	cancel()
+	if view != nil {
+		view.Close()
+	}
 	require.ErrorIs(t, err, ErrEpochBoundaryJobPending)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "wait for epoch 163 boundary job")
 
 	release()
 	require.False(t, ls.EpochBoundaryJobPending())
-	view, err := ls.AcquireQueryView(t.Context(), QueryPoint{})
+	view, err = ls.AcquireQueryView(t.Context(), QueryPoint{})
 	require.NoError(t, err)
 	view.Close()
 }

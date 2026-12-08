@@ -94,6 +94,17 @@ type MempoolTransaction struct {
 	Hash     string
 	Cbor     []byte
 	Type     uint
+	// ExUnitsMemory and ExUnitsSteps are the memory and step budgets the
+	// transaction's redeemers declare, summed over its witness sets.
+	ExUnitsMemory uint64
+	ExUnitsSteps  uint64
+	// ReferenceScriptsBytes is the size of the reference scripts in the
+	// outputs the transaction spends or references, counted per distinct
+	// input as the ledger's txNonDistinctRefScriptsSize counts them. It is
+	// measured from Conway on, as the reference mempool measures it, and
+	// counts only the outputs admission could resolve: pool outputs, and
+	// confirmed outputs when the validator resolves them.
+	ReferenceScriptsBytes uint64
 	// outputBytes is the CBOR the UTxO overlay retains with the decoded
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
@@ -215,6 +226,19 @@ type CertifiedClosureProvider interface {
 // releases confirmed transactions' outputs as soon as they leave the pool.
 type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
+}
+
+// TxValidationSettledProvider optionally reports when a validation session
+// that found the ledger state moving can become current again. A chain update
+// is announced before the ledger applies its block, so the revalidation it
+// starts often overlaps that application and cannot commit; the pool retries
+// it when the returned channel closes instead of after the failure cooldown.
+// The channel must close on the next ledger state publication or finished
+// validation transition, and a caller obtains it before the attempt whose
+// staleness it waits out. LedgerState implements this interface; without it
+// such a revalidation is retried after the cooldown or the next chain update.
+type TxValidationSettledProvider interface {
+	TxValidationSettledChan() <-chan struct{}
 }
 
 // TxValidationSessionProvider optionally pins a batch of validations to one
@@ -991,10 +1015,6 @@ func (e *MempoolFullError) Error() string {
 	)
 }
 
-func NewMempool(config MempoolConfig) (*Mempool, error) {
-	return newMempool(config, ImplementationFIFO)
-}
-
 func newMempool(
 	config MempoolConfig,
 	implementation Implementation,
@@ -1523,6 +1543,7 @@ func (m *Mempool) processChainEvents(
 		m.done,
 		chainUpdateChan,
 		30*time.Second,
+		m.txValidationSettledChan,
 		func(evt event.Event) {
 			m.noteChainUpdateContext(ctx, evt)
 			m.refreshCapacity()
@@ -1534,7 +1555,8 @@ func (m *Mempool) processChainEvents(
 			return m.rebuildAfterChainUpdate(ctx)
 		},
 		func(err error) {
-			if errors.Is(err, errValidationSnapshotChanged) {
+			if errors.Is(err, errValidationSnapshotChanged) ||
+				errors.Is(err, ErrPendingStateMoved) {
 				m.logger.Debug(
 					"mempool overlay rebuild deferred after ledger update",
 					"component", "mempool",
@@ -1549,6 +1571,17 @@ func (m *Mempool) processChainEvents(
 			)
 		},
 	)
+}
+
+// txValidationSettledChan returns the validator's TxValidationSettledChan,
+// or nil when it has none. The validator is read per attempt, like the
+// rebuild reads it, not once when the worker starts.
+func (m *Mempool) txValidationSettledChan() <-chan struct{} {
+	provider, ok := m.validator.(TxValidationSettledProvider)
+	if !ok {
+		return nil
+	}
+	return provider.TxValidationSettledChan()
 }
 
 // noteChainUpdateContext records transactions confirmed by added blocks and
@@ -1765,6 +1798,7 @@ func runChainUpdateWorker(
 	done <-chan struct{},
 	chainUpdateChan <-chan event.Event,
 	revalidationInterval time.Duration,
+	settled func() <-chan struct{},
 	onUpdate func(event.Event),
 	rebuild func() error,
 	onError func(error),
@@ -1772,6 +1806,9 @@ func runChainUpdateWorker(
 	lastValidationTime := time.Now()
 	var retryTimer *time.Timer
 	var retryTimerChan <-chan time.Time
+	// settledChan is set while a rebuild that found the ledger mid-transition
+	// waits for the ledger to settle. A chain update still rebuilds at once.
+	var settledChan <-chan struct{}
 	defer func() {
 		if retryTimer != nil {
 			retryTimer.Stop()
@@ -1800,15 +1837,43 @@ func runChainUpdateWorker(
 		case <-retryTimerChan:
 			retryTimer = nil
 			retryTimerChan = nil
+		case <-settledChan:
+			// A queued chain update rebuilds once the queue drains, so
+			// a retry now would only repeat that work.
+			if len(chainUpdateChan) > 0 {
+				settledChan = nil
+				continue
+			}
 		case <-done:
 			return
 		case <-ctx.Done():
 			return
 		}
+		settledChan = nil
+		// Obtained before the attempt, so a ledger publication during it
+		// closes the channel the retry waits on and cannot be missed.
+		var settle <-chan struct{}
+		if settled != nil {
+			settle = settled()
+		}
 		if err := rebuild(); err != nil {
 			onError(err)
-			retryTimer = time.NewTimer(revalidationInterval)
-			retryTimerChan = retryTimer.C
+			// A rebuild superseded by the ledger's own application of the
+			// update is not a fault: it is retried when the ledger settles,
+			// so the update's verdicts (an expired validity interval, say)
+			// are not held back by the failure cooldown, during which every
+			// later chain update would also be skipped. Each retry waits for
+			// a further publication and gives way to queued chain updates,
+			// so retries run no more often than the ledger publishes and no
+			// more often than chain updates would rebuild.
+			if settle != nil &&
+				(errors.Is(err, errValidationSnapshotChanged) ||
+					errors.Is(err, ErrPendingStateMoved)) {
+				settledChan = settle
+			} else {
+				retryTimer = time.NewTimer(revalidationInterval)
+				retryTimerChan = retryTimer.C
+			}
 		}
 		lastValidationTime = time.Now()
 	}
@@ -2909,11 +2974,27 @@ func (m *Mempool) addTransactionAttempt(
 		// Resolved after validation, under the gate and in the same
 		// session, so the lookup reads the snapshot the verdict was reached
 		// on and the overlay that verdict used.
-		inputAddrs, err := inputAddresses(tmpTx, validCreated, resolve)
+		resolved, err := resolveConfirmedOutputs(
+			admissionLookupInputs(tmpTx, txType),
+			validCreated,
+			resolve,
+		)
 		if err != nil {
 			return err
 		}
-		addresses := mergeAddresses(outputAddrs, inputAddrs)
+		addresses := mergeAddresses(
+			outputAddrs,
+			inputAddresses(tmpTx, validCreated, resolved),
+		)
+		measures, err := measureTransaction(
+			tmpTx,
+			txType,
+			validCreated,
+			resolved,
+		)
+		if err != nil {
+			return err
+		}
 
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
@@ -2933,13 +3014,16 @@ func (m *Mempool) addTransactionAttempt(
 				m.dag.add(applied)
 			}
 			tx := &MempoolTransaction{
-				Hash:        txHash,
-				Type:        txType,
-				Cbor:        txCbor,
-				LastSeen:    time.Now(),
-				outputBytes: outputBytes,
-				addresses:   addresses,
-				seq:         m.nextSeq,
+				Hash:                  txHash,
+				Type:                  txType,
+				Cbor:                  txCbor,
+				LastSeen:              time.Now(),
+				ExUnitsMemory:         measures.exUnitsMemory,
+				ExUnitsSteps:          measures.exUnitsSteps,
+				ReferenceScriptsBytes: measures.referenceScriptsBytes,
+				outputBytes:           outputBytes,
+				addresses:             addresses,
+				seq:                   m.nextSeq,
 			}
 			m.nextSeq++
 			m.transactions = append(m.transactions, tx)

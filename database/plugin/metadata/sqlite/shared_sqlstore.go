@@ -96,7 +96,7 @@ func sqliteVacuum(
 		)
 	}
 	return func(ctx context.Context) error {
-		return vacuumWith(ctx, writeDB, vacuumChunkPages, nil)
+		return vacuumWith(ctx, writeDB, vacuumChunkPages)
 	}, time.Duration(intervalSeconds) * time.Second, nil // #nosec G115 -- bounded above by maxVacuumIntervalSeconds
 }
 
@@ -105,12 +105,10 @@ func sqliteVacuum(
 // full VACUUM; after that each step releases at most chunkPages pages and
 // returns the write connection to the pool, so queued ledger writes run
 // between steps instead of waiting for the whole file to be rewritten.
-// afterChunk, when set, runs after each step with the connection released.
 func vacuumWith(
 	ctx context.Context,
 	writeDB *sql.DB,
 	chunkPages int,
-	afterChunk func(),
 ) error {
 	const autoVacuumIncremental = 2
 	var mode int
@@ -167,9 +165,6 @@ func vacuumWith(
 			fmt.Sprintf("PRAGMA incremental_vacuum(%d)", chunkPages),
 		); err != nil {
 			return fmt.Errorf("incremental vacuum: %w", err)
-		}
-		if afterChunk != nil {
-			afterChunk()
 		}
 	}
 }
@@ -666,30 +661,16 @@ func NewSQLStore(
 	return store, err
 }
 
-// BeforeOpenDataDir, when non-nil, is called with the resolved data directory
-// of every file-backed store immediately before the database file is opened.
-// It exists so a test binary can place an already-migrated database in the
-// directory and skip the schema migration, which dominates the cost of opening
-// a store under the race detector. Production code never sets it. It is a plain
-// package variable, so it must be assigned only from a test package's init
-// function, which completes before any goroutine that opens a store starts;
-// that ordering is what excludes a data race with the readers.
-var BeforeOpenDataDir func(dataDir string) error
-
-// BeforeOpenMemoryDB, when non-nil, is called with the freshly opened writer
-// of every in-memory store and that store's storage mode, before migrations
-// run. It exists so a test binary can restore an already-migrated schema into
-// the shared-cache database instead of running every migration. Production
-// code never sets it. Like BeforeOpenDataDir it must be assigned only from a
-// test package's init function.
-var BeforeOpenMemoryDB func(db *sql.DB, storageMode string) error
-
-// LazyHotStatements makes every store this package opens defer preparing its
-// hot statements to first use instead of preparing them in Start. It exists
-// for test binaries that open many short-lived stores; production code never
-// sets it. Like BeforeOpenDataDir it must be assigned only from a test
-// package's init function.
-var LazyHotStatements bool
+func newProfileSQLStore(
+	config Config,
+	dependencies metadata.ProviderDependencies,
+	profile string,
+) (*sqlstore.Store, error) {
+	store, _, _, err := openSQLStoreWithDialectProfile(
+		config, dependencies, sqlstore.SQLiteDialect(), profile,
+	)
+	return store, err
+}
 
 func openSQLStore(
 	config Config,
@@ -706,6 +687,15 @@ func openSQLStoreWithDialect(
 	config Config,
 	dependencies metadata.ProviderDependencies,
 	dialect sqlstore.Dialect,
+) (*sqlstore.Store, *sql.DB, *sql.DB, error) {
+	return openSQLStoreWithDialectProfile(config, dependencies, dialect, "")
+}
+
+func openSQLStoreWithDialectProfile(
+	config Config,
+	dependencies metadata.ProviderDependencies,
+	dialect sqlstore.Dialect,
+	profile string,
 ) (*sqlstore.Store, *sql.DB, *sql.DB, error) {
 	if config.MaxConnections < 0 {
 		return nil, nil, nil, errors.New(
@@ -737,6 +727,12 @@ func openSQLStoreWithDialect(
 		maxConnections = DefaultMaxConnections
 	}
 	registry, err := migrations.SQLiteRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(
+			profile,
+			dialect.Name(),
+		)
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -772,17 +768,6 @@ func openSQLStoreWithDialect(
 		readDB = writeDB
 		writeDB.SetMaxOpenConns(maxConnections)
 		writeDB.SetMaxIdleConns(maxConnections)
-		if BeforeOpenMemoryDB != nil {
-			if err := BeforeOpenMemoryDB(
-				writeDB, dependencies.StorageMode,
-			); err != nil {
-				_ = writeDB.Close()
-				return nil, nil, nil, fmt.Errorf(
-					"prepare in-memory SQLite database: %w",
-					err,
-				)
-			}
-		}
 		locker = migrations.NewProcessLocker()
 	} else {
 		if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -790,14 +775,6 @@ func openSQLStoreWithDialect(
 				"create SQLite metadata directory: %w",
 				err,
 			)
-		}
-		if BeforeOpenDataDir != nil {
-			if err := BeforeOpenDataDir(dataDir); err != nil {
-				return nil, nil, nil, fmt.Errorf(
-					"prepare SQLite metadata directory: %w",
-					err,
-				)
-			}
 		}
 		databasePath = filepath.Join(dataDir, "metadata.sqlite")
 		// Build a proper file URI so ?, #, %, and other URI-reserved
@@ -874,12 +851,12 @@ func openSQLStoreWithDialect(
 		SQLitePath:          databasePath,
 		// modernc prepares eagerly; runtime probing remains on the active Tx.
 		SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
-		LazyHotStatements:       LazyHotStatements,
 		WriteDB:                 writeDB,
 		ReadDB:                  readDB,
 		Dialect:                 dialect,
 		Logger:                  dependencies.Logger,
 		StorageMode:             dependencies.StorageMode,
+		IndexerProfile:          profile,
 		Migrations:              registry,
 		MigrationLocker:         locker,
 		Prepare:                 prepare,

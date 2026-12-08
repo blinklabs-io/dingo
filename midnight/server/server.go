@@ -30,18 +30,23 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/midnight"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -193,7 +198,23 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) Start(ctx context.Context) error {
 	useTLS := s.config.TLSCertFilePath != "" && s.config.TLSKeyFilePath != ""
 
+	var grpcServer *grpc.Server
 	opts := []grpc.ServerOption{
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithSpanAttributes(tracing.ChainInstanceAttributes(ctx)...),
+		)),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			fullMethod, _ := grpc.MethodFromServerStream(stream)
+			methodPath := strings.TrimPrefix(fullMethod, "/")
+			separator := strings.LastIndex(methodPath, "/")
+			service, method := methodPath[:separator], methodPath[separator+1:]
+			if _, ok := grpcServer.GetServiceInfo()[service]; ok {
+				return status.Errorf(codes.Unimplemented,
+					"unknown method %v for service %v", method, service)
+			}
+			return status.Errorf(codes.Unimplemented,
+				"unknown service %v", service)
+		}),
 		grpc.ChainUnaryInterceptor(
 			s.metrics.unaryInterceptor,
 		),
@@ -225,7 +246,7 @@ func (s *Server) Start(ctx context.Context) error {
 		return errors.New("midnight grpc: server already started")
 	}
 
-	grpcServer := grpc.NewServer(opts...)
+	grpcServer = grpc.NewServer(opts...)
 	// MidnightState service: the UTxO-event query RPCs are backed by
 	// s.config.Metadata; the governance/parameters/block/epoch/stability RPCs
 	// by s.config.Database and s.config.SlotTimer. Any RPC whose backend is

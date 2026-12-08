@@ -17,6 +17,7 @@ package chainselection
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -30,32 +31,32 @@ import (
 func TestPinHoldsWhenNextBlockFollowsQuietChain(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
 
-	cs.SetLocalTip(tip(5000, 5000, "b5000"))
-	cs.UpdatePeerTip(incumbent, tip(5000, 5000, "b5000"), nil)
-	cs.UpdatePeerTip(challenger, tip(5000, 5000, "b5000"), nil)
-	require.NotNil(t, cs.GetBestPeer())
-	require.Equal(t, incumbent, *cs.GetBestPeer())
+		cs.SetLocalTip(tip(5000, 5000, "b5000"))
+		cs.UpdatePeerTip(incumbent, tip(5000, 5000, "b5000"), nil)
+		cs.UpdatePeerTip(challenger, tip(5000, 5000, "b5000"), nil)
+		require.NotNil(t, cs.GetBestPeer())
+		require.Equal(t, incumbent, *cs.GetBestPeer())
 
-	// The evaluation loop keeps running while no block is produced.
-	for range 2 {
-		clk.Advance(defaultEvaluationInterval)
-		cs.EvaluateAndSwitch()
-	}
-	clk.Advance(5 * time.Second)
+		// The evaluation loop keeps running while no block is produced.
+		for range 2 {
+			time.Sleep(defaultEvaluationInterval)
+			cs.EvaluateAndSwitch()
+		}
+		time.Sleep(5 * time.Second)
 
-	cs.UpdatePeerTip(challenger, tip(5001, 5025, "b5001"), nil)
-	assert.Equal(t, incumbent, *cs.GetBestPeer(),
-		"a one-block head start after a quiet spell must not release the pin")
+		cs.UpdatePeerTip(challenger, tip(5001, 5025, "b5001"), nil)
+		assert.Equal(t, incumbent, *cs.GetBestPeer(),
+			"a one-block head start after a quiet spell must not release the pin")
 
-	cs.UpdatePeerTip(incumbent, tip(5001, 5025, "b5001"), nil)
-	assert.Equal(t, incumbent, *cs.GetBestPeer())
+		cs.UpdatePeerTip(incumbent, tip(5001, 5025, "b5001"), nil)
+		assert.Equal(t, incumbent, *cs.GetBestPeer())
+	})
 }
 
 // The stall clock follows the applied tip as each evaluation reads it, not
@@ -64,43 +65,43 @@ func TestPinHoldsWhenNextBlockFollowsQuietChain(t *testing.T) {
 func TestPinStallClockFollowsAppliedTipBetweenSamples(t *testing.T) {
 	t.Parallel()
 
-	var appliedMu sync.Mutex
-	applied := tip(5000, 5000, "b5000")
-	setApplied := func(next ochainsync.Tip) {
-		appliedMu.Lock()
-		applied = next
-		appliedMu.Unlock()
-	}
-
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{
-		AppliedTip: func() (ochainsync.Tip, bool) {
+	synctest.Test(t, func(t *testing.T) {
+		var appliedMu sync.Mutex
+		applied := tip(5000, 5000, "b5000")
+		setApplied := func(next ochainsync.Tip) {
 			appliedMu.Lock()
-			defer appliedMu.Unlock()
-			return applied, true
-		},
+			applied = next
+			appliedMu.Unlock()
+		}
+
+		cs := NewChainSelector(ChainSelectorConfig{
+			AppliedTip: func() (ochainsync.Tip, bool) {
+				appliedMu.Lock()
+				defer appliedMu.Unlock()
+				return applied, true
+			},
+		})
+
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
+
+		cs.SetLocalTip(tip(5000, 5000, "b5000"))
+		cs.UpdatePeerTip(incumbent, tip(5001, 5001, "b5001"), nil)
+		require.NotNil(t, cs.GetBestPeer())
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+
+		// Block 5001 is applied, but SetLocalTip is not called again.
+		time.Sleep(15 * time.Second)
+		setApplied(tip(5001, 5001, "b5001"))
+		cs.UpdatePeerTip(challenger, tip(5002, 5015, "b5002"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+
+		// Twenty-two seconds after the sample, seven after the applied block.
+		time.Sleep(7 * time.Second)
+		cs.UpdatePeerTip(challenger, tip(5003, 5022, "b5003"), nil)
+		assert.Equal(t, incumbent, *cs.GetBestPeer(),
+			"a block applied since the last SetLocalTip must re-arm the stall clock")
 	})
-	installFakeClock(cs, clk)
-
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
-
-	cs.SetLocalTip(tip(5000, 5000, "b5000"))
-	cs.UpdatePeerTip(incumbent, tip(5001, 5001, "b5001"), nil)
-	require.NotNil(t, cs.GetBestPeer())
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-
-	// Block 5001 is applied, but SetLocalTip is not called again.
-	clk.Advance(15 * time.Second)
-	setApplied(tip(5001, 5001, "b5001"))
-	cs.UpdatePeerTip(challenger, tip(5002, 5015, "b5002"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-
-	// Twenty-two seconds after the sample, seven after the applied block.
-	clk.Advance(7 * time.Second)
-	cs.UpdatePeerTip(challenger, tip(5003, 5022, "b5003"), nil)
-	assert.Equal(t, incumbent, *cs.GetBestPeer(),
-		"a block applied since the last SetLocalTip must re-arm the stall clock")
 }
 
 // Restarting the stall clock while nothing waits to be applied must not
@@ -111,36 +112,36 @@ func TestPinStallEscapeAfterQuietChainStillReleasesSilentIncumbent(
 ) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
 
-	cs.SetLocalTip(tip(5000, 5000, "b5000"))
-	cs.UpdatePeerTip(incumbent, tip(5000, 5000, "b5000"), nil)
-	cs.UpdatePeerTip(challenger, tip(5000, 5000, "b5000"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
+		cs.SetLocalTip(tip(5000, 5000, "b5000"))
+		cs.UpdatePeerTip(incumbent, tip(5000, 5000, "b5000"), nil)
+		cs.UpdatePeerTip(challenger, tip(5000, 5000, "b5000"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
 
-	clk.Advance(defaultEvaluationInterval)
-	cs.EvaluateAndSwitch()
+		time.Sleep(defaultEvaluationInterval)
+		cs.EvaluateAndSwitch()
 
-	// The incumbent never delivers 5001.
-	clk.Advance(time.Second)
-	cs.UpdatePeerTip(challenger, tip(5001, 5011, "b5001"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
+		// The incumbent never delivers 5001.
+		time.Sleep(time.Second)
+		cs.UpdatePeerTip(challenger, tip(5001, 5011, "b5001"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
 
-	clk.Advance(catchUpPinStallTimeout - 2*time.Second)
-	cs.EvaluateAndSwitch()
-	require.Equal(t, incumbent, *cs.GetBestPeer(),
-		"must stay pinned until the challenger has been ahead for the timeout")
+		time.Sleep(catchUpPinStallTimeout - 2*time.Second)
+		cs.EvaluateAndSwitch()
+		require.Equal(t, incumbent, *cs.GetBestPeer(),
+			"must stay pinned until the challenger has been ahead for the timeout")
 
-	clk.Advance(2 * time.Second)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, challenger, *cs.GetBestPeer(),
-		"a silent incumbent must still be left once nothing is applied for the timeout")
+		time.Sleep(2 * time.Second)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, challenger, *cs.GetBestPeer(),
+			"a silent incumbent must still be left once nothing is applied for the timeout")
+	})
 }
 
 // In Genesis mode a challenger serving headers nobody else has delivered is
@@ -152,33 +153,33 @@ func TestPinStallEscapeReleasesForUncorroboratedGenesisChallenger(
 ) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{
-		GenesisMode:       true,
-		SecurityParam:     2160,
-		StaleTipThreshold: time.Hour,
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			GenesisMode:       true,
+			SecurityParam:     2160,
+			StaleTipThreshold: time.Hour,
+		})
+
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
+
+		cs.SetLocalTip(tip(5000, 5000, "b5000"))
+		cs.UpdatePeerTip(incumbent, tip(5000, 5000, "b5000"), nil)
+		cs.UpdatePeerTip(challenger, tip(5000, 5000, "b5000"), nil)
+		require.NotNil(t, cs.GetBestPeer())
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+
+		// The incumbent never delivers 5001.
+		time.Sleep(time.Second)
+		cs.UpdatePeerTip(challenger, tip(5001, 5001, "b5001"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+
+		for range 5 {
+			time.Sleep(5 * time.Second)
+			cs.EvaluateAndSwitch()
+		}
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, challenger, *cs.GetBestPeer(),
+			"an uncorroborated frontier past the applied tip is still pending work")
 	})
-	installFakeClock(cs, clk)
-
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
-
-	cs.SetLocalTip(tip(5000, 5000, "b5000"))
-	cs.UpdatePeerTip(incumbent, tip(5000, 5000, "b5000"), nil)
-	cs.UpdatePeerTip(challenger, tip(5000, 5000, "b5000"), nil)
-	require.NotNil(t, cs.GetBestPeer())
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-
-	// The incumbent never delivers 5001.
-	clk.Advance(time.Second)
-	cs.UpdatePeerTip(challenger, tip(5001, 5001, "b5001"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-
-	for range 5 {
-		clk.Advance(5 * time.Second)
-		cs.EvaluateAndSwitch()
-	}
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, challenger, *cs.GetBestPeer(),
-		"an uncorroborated frontier past the applied tip is still pending work")
 }

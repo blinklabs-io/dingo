@@ -49,8 +49,8 @@ type rollbackCycle struct {
 	raw *sql.DB
 	// ledger selects the ledger-level rollback.
 	ledger bool
-	// deferred runs RATIFY after the boundary commit.
-	deferred bool
+	// deferSnapshot leaves the mark snapshot to the boundary's job.
+	deferSnapshot bool
 	// gap is how many slots before the boundary the rollback target sits.
 	// Rows written between the target and the boundary are rolled back too.
 	gap uint64
@@ -77,9 +77,6 @@ type rollbackCycle struct {
 }
 
 func (c *rollbackCycle) settle() func(*LedgerState) {
-	if !c.deferred {
-		return func(*LedgerState) {}
-	}
 	return func(ls *LedgerState) {
 		require.NoError(c.s.tb, ls.WaitEpochBoundaryJob(context.Background()))
 	}
@@ -100,7 +97,7 @@ func newRollbackCycle(
 	t *testing.T,
 	s *govDiffScenario,
 	ledger bool,
-	deferred bool,
+	deferSnapshot bool,
 	gap uint64,
 	boundaries int,
 ) *rollbackCycle {
@@ -109,17 +106,15 @@ func newRollbackCycle(
 	raw, err := dbtest.RawSQLiteMetadata(t, s.db)
 	require.NoError(t, err)
 	c := &rollbackCycle{
-		baseStart: s.epoch.StartSlot,
-		s:         s,
-		raw:       raw,
-		ledger:    ledger,
-		deferred:  deferred,
-		gap:       gap,
+		baseStart:     s.epoch.StartSlot,
+		s:             s,
+		raw:           raw,
+		ledger:        ledger,
+		deferSnapshot: deferSnapshot,
+		gap:           gap,
 	}
-	if deferred {
+	if deferSnapshot {
 		wireDeferredBoundarySnapshot(s.ls, s.snapshotMgr)
-	} else {
-		s.ls.ratifyAtBoundary = true
 	}
 	if ledger {
 		c.attachLedger(t, boundaries)
@@ -177,13 +172,12 @@ func (c *rollbackCycle) attachLedger(t *testing.T, boundaries int) {
 	ls.currentEpoch = old.currentEpoch
 	ls.currentPParams = old.currentPParams
 	ls.ledgerEpoch = old.currentEpoch.EpochId
-	ls.ratifyAtBoundary = old.ratifyAtBoundary
 	epochs, err := seedDB(t, s.db).GetEpochs(nil)
 	require.NoError(t, err)
 	ls.epochCache = epochs
 	s.ls = ls
 	s.wireSnapshotHooks()
-	if c.deferred {
+	if c.deferSnapshot {
 		wireDeferredBoundarySnapshot(ls, s.snapshotMgr)
 	}
 }

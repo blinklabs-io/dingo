@@ -283,6 +283,35 @@ func TestImportedExpiredGovStateRejectsEnactedOverlap(t *testing.T) {
 	require.Error(t, parsed.PulsingStateParseError)
 }
 
+// TestParseGovStateKeepsEveryPulsingStateError pins that a pulsing state
+// whose snapshot and RatifyState are both malformed reports both failures.
+func TestParseGovStateKeepsEveryPulsingStateError(t *testing.T) {
+	t.Parallel()
+	data, _, _ := expiredGovStateFixture(t, 9, []any{})
+	fields, err := decodeRawArray(data)
+	require.NoError(t, err)
+	pulsing, err := cbor.Encode([]any{[]any{}, []any{1, 2, 3}})
+	require.NoError(t, err)
+	raw := make([]cbor.RawMessage, len(fields))
+	for i, field := range fields {
+		raw[i] = field
+	}
+	raw[6] = pulsing
+	data, err = cbor.Encode(raw)
+	require.NoError(t, err)
+	parsed, warning := ParseGovState(data, EraConway)
+	require.Error(t, warning)
+	require.NotNil(t, parsed)
+	require.ErrorContains(
+		t, parsed.PulsingStateParseError,
+		"pulsing snapshot has 0 elements, expected 4",
+	)
+	require.ErrorContains(
+		t, parsed.PulsingStateParseError,
+		"RatifyState has 3 elements, expected 4",
+	)
+}
+
 func TestExpiredVerdictVetoesUniqueHFIFallback(t *testing.T) {
 	t.Parallel()
 	root := &ParsedGovActionId{TxHash: bytes.Repeat([]byte{0x71}, 32)}

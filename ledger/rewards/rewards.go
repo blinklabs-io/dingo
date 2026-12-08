@@ -170,6 +170,10 @@ type Snapshot struct {
 	// cannot say how much, if any, was excluded, so only the legacy
 	// non-exceeding bound applies.
 	ExcludedActiveStake *uint64
+	// TotalBlocks is the performance epoch's block count for a snapshot that
+	// carries no pools, such as the empty snapshot a Byron-derived round runs
+	// on. Pools' own counts take precedence when there are any.
+	TotalBlocks uint64
 }
 
 type Pool struct {
@@ -256,15 +260,6 @@ type NegativeLeaderReward struct {
 // there is none. cardano-ledger fails on such a reward when it applies the
 // update (aggregateCompactRewards rejects a negative Coin), so a caller applying
 // this result must stop rather than apply it.
-func (r *Result) NegativeLeaderRewardError() error {
-	if r == nil {
-		return nil
-	}
-	return NegativeLeaderRewardError(r.NegativeLeaderRewards)
-}
-
-// NegativeLeaderRewardError is Result.NegativeLeaderRewardError over a list of
-// negative leader rewards carried apart from their Result.
 func NegativeLeaderRewardError(negative []NegativeLeaderReward) error {
 	for _, reward := range negative {
 		if !reward.Spendable {
@@ -300,7 +295,7 @@ const (
 // reflects the reward calculation alone: reserves lose incentives and regain
 // rewards not paid or sent to treasury, treasury receives the tax and
 // unspendable rewards less UnspendableDeficit, and fees are cleared. A result
-// whose NegativeLeaderRewardError is non-nil cannot be applied.
+// with a negative leader reward owed to a registered account cannot be applied.
 func Calculate(
 	pots Pots,
 	snapshot Snapshot,
@@ -324,6 +319,9 @@ func Calculate(
 	totalBlocks, err := totalBlocks(snapshot.Pools)
 	if err != nil {
 		return nil, err
+	}
+	if len(snapshot.Pools) == 0 {
+		totalBlocks = snapshot.TotalBlocks
 	}
 	expectedBlocks := expectedBlocks(params)
 	if expectedBlocks.Sign() == 0 &&
@@ -1339,7 +1337,7 @@ func calculatePoolRewards(
 // PoolReward/LeaderReward differ from this function's output. A caller
 // validating full-pot outputs must first collect every pool's base PoolReward
 // from this function, apply ApportionFullPot to obtain each pool's scaled total,
-// and then re-derive the leader split from that scaled total with LeaderReward
+// and then re-derive the leader split from that scaled total with LeaderRewardWithParameters
 // (this is exactly what PrecomputedRewardPoolRewardsMatchInputs does).
 //
 // It validates the pool-reward parameters it dereferences (Decentralization and
@@ -1631,29 +1629,6 @@ func leaderRewardChecked(
 	return ret, nil
 }
 
-// MemberReward computes the reward for a single non-owner pool member from the
-// pool's total reward, cost, margin, the member's stake, and the pool's total
-// delegated stake. It mirrors the member split applied in Calculate (the margin
-// is normalized identically) and is exported so the precompute-reuse validator
-// can re-derive and verify a persisted member reward amount without recomputing
-// the whole epoch. Keeping this the same code path Calculate uses guarantees the
-// validator cannot drift from the authoritative calculation.
-func MemberReward(
-	poolReward uint64,
-	cost uint64,
-	margin *big.Rat,
-	memberStake uint64,
-	poolStake uint64,
-) (uint64, error) {
-	return memberRewardChecked(
-		poolReward,
-		cost,
-		normalizedMargin(margin),
-		memberStake,
-		poolStake,
-	)
-}
-
 // MemberRewardWithParameters computes a member reward using the same effective
 // pool margin as Calculate. In particular, it applies the CIP-23 minimum pool
 // margin from params when one is enabled. Callers that validate rewards produced
@@ -1676,36 +1651,13 @@ func MemberRewardWithParameters(
 	)
 }
 
-// LeaderReward computes a pool operator's leader reward from the pool's total
-// reward, fixed cost, margin, the owner (pledge) stake, and the pool's total
-// delegated stake, using the plainly normalized margin (no CIP-23 floor). It is
-// the leader-side sibling of MemberReward. Callers that must match Calculate's
-// authoritative split when the CIP-23 minimum pool margin may be active should
-// use LeaderRewardWithParameters instead.
-func LeaderReward(
-	poolReward uint64,
-	cost uint64,
-	margin *big.Rat,
-	ownerStake uint64,
-	poolStake uint64,
-) (uint64, error) {
-	return leaderRewardChecked(
-		poolReward,
-		cost,
-		normalizedMargin(margin),
-		ownerStake,
-		poolStake,
-	)
-}
-
 // LeaderRewardWithParameters computes a leader reward using the same effective
 // pool margin as Calculate, applying the CIP-23 minimum pool margin from params
 // when one is enabled. It is the leader-side sibling of MemberRewardWithParameters.
 // Under CIP-0163 full-pot distribution the pool total is the apportioned reward
 // rather than the base reward, so the precompute-reuse validator computes the
-// leader split from the scaled total via this form; using it (rather than the
-// unfloored LeaderReward) keeps the validator consistent with Calculate when both
-// CIP-23 and full-pot are active.
+// leader split from the scaled total using the effective margin when both
+// CIP-23 and full-pot distribution are active.
 func LeaderRewardWithParameters(
 	poolReward uint64,
 	cost uint64,

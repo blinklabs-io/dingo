@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -36,6 +37,8 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
@@ -116,6 +119,7 @@ func TestChainsyncClientRollForwardRecordsHeaderArrival(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, data.ArrivalTime.Before(before))
 	require.False(t, data.ArrivalTime.After(after))
+	require.Zero(t, data.HeaderCryptoVerificationGeneration)
 }
 
 func TestChainsyncClientRollForwardCarriesHeaderCryptoVerdict(t *testing.T) {
@@ -128,8 +132,8 @@ func TestChainsyncClientRollForwardCarriesHeaderCryptoVerdict(t *testing.T) {
 		EventBus:                 bus,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool { return true },
 	})
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		return 42, nil
 	}
 	connID := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
@@ -167,8 +171,8 @@ func TestChainsyncClientRollForwardRecordsObserverDelivery(t *testing.T) {
 		observeCalled = true
 		return chainselection.PeerTipUpdateAccepted
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -194,8 +198,8 @@ func TestChainsyncClientRollForwardRejectsUnverifiedObserverDelivery(
 ) {
 	t.Parallel()
 	f := newPatienceRollForwardFixture(t, false)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -224,7 +228,7 @@ func TestChainsyncPeerTipAdmissionUsesRevalidatedGeneration(t *testing.T) {
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connID := newTestConnId("127.0.0.1:6000", "1.1.1.2:3001")
 	require.True(t, state.AddClientConnId(connID))
 	resolved := make(chan chainselection.PeerTipUpdateEvent, 1)
@@ -248,8 +252,8 @@ func TestChainsyncPeerTipAdmissionUsesRevalidatedGeneration(t *testing.T) {
 			}
 		},
 	})
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -321,81 +325,73 @@ func TestChainsyncClientRollForwardRawRecordsArrivalBeforeDecodeWait(
 ) {
 	t.Parallel()
 
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(bus.Close)
-	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
-	o := newOuroboros(OuroborosConfig{
-		EventBus: bus,
-		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
-			return true
-		},
-	})
-	headerType, raw := conwayHeaderFixtureBytes(t)
-	header, err := o.decodeChainsyncHeader(headerType, raw)
-	require.NoError(t, err)
-	key := hashDecodeInput(headerType, raw)
-	expectedArrival := time.Date(2026, time.August, 24, 12, 0, 0, 0, time.UTC)
-	arrivalCaptured := make(chan struct{}, 1)
-	o.chainsyncArrivalNow = func() time.Time {
-		arrivalCaptured <- struct{}{}
-		return expectedArrival
-	}
-
-	// Claim this decode key so the real raw callback has to wait. The arrival
-	// timestamp must already be captured before it joins that wait.
-	o.headerDecodeCache.mu.Lock()
-	o.headerDecodeCache.inFlight[key] = nil
-	o.headerDecodeCache.mu.Unlock()
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			o.headerDecodeCache.finishDecodeSized(key, 0, header, nil)
-		})
-	}
-	defer release()
-
-	resultCh := make(chan error, 1)
-	go func() {
-		resultCh <- o.chainsyncClientRollForwardRaw(
-			ochainsync.CallbackContext{
-				ConnectionId: newTestConnId(
-					"127.0.0.1:6000",
-					"1.1.1.1:3001",
-				),
+	synctest.Test(t, func(t *testing.T) {
+		bus := event.NewEventBus(nil, nil)
+		t.Cleanup(bus.Close)
+		_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
+		o := newOuroboros(OuroborosConfig{
+			EventBus: bus,
+			ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
+				return true
 			},
-			headerType,
-			raw,
-			ochainsync.Tip{},
-		)
-	}()
-	testutil.RequireReceive(
-		t,
-		arrivalCaptured,
-		2*time.Second,
-		"raw callback should capture arrival before waiting on decode",
-	)
-	testutil.WaitForCondition(t, func() bool {
-		o.headerDecodeCache.mu.Lock()
-		defer o.headerDecodeCache.mu.Unlock()
-		return len(o.headerDecodeCache.inFlight[key]) == 1
-	}, 2*time.Second, "raw callback should wait on the claimed decode")
-	release()
-	require.NoError(t, testutil.RequireReceive(
-		t,
-		resultCh,
-		2*time.Second,
-		"raw callback should finish after decode release",
-	))
+		})
+		headerType, raw := conwayHeaderFixtureBytes(t)
+		header, err := o.decodeChainsyncHeader(headerType, raw)
+		require.NoError(t, err)
+		key := hashDecodeInput(headerType, raw)
 
-	evt := testutil.RequireReceive(
-		t,
-		ledgerCh,
-		2*time.Second,
-		"raw roll-forward should publish a ledger ChainSync event",
-	)
-	data, ok := evt.Data.(ledger.ChainsyncEvent)
-	require.True(t, ok)
-	require.Equal(t, expectedArrival, data.ArrivalTime)
+		// Claim this decode key so the real raw callback has to wait. The arrival
+		// timestamp must already be captured before it joins that wait.
+		o.headerDecodeCache.mu.Lock()
+		o.headerDecodeCache.inFlight[key] = nil
+		o.headerDecodeCache.mu.Unlock()
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				o.headerDecodeCache.finishDecodeSized(key, 0, header, nil)
+			})
+		}
+		defer release()
+
+		expectedArrival := time.Now()
+		resultCh := make(chan error, 1)
+		go func() {
+			resultCh <- o.chainsyncClientRollForwardRaw(
+				ochainsync.CallbackContext{
+					ConnectionId: newTestConnId(
+						"127.0.0.1:6000",
+						"1.1.1.1:3001",
+					),
+				},
+				headerType,
+				raw,
+				ochainsync.Tip{},
+			)
+		}()
+		synctest.Wait()
+		o.headerDecodeCache.mu.Lock()
+		waiters := len(o.headerDecodeCache.inFlight[key])
+		o.headerDecodeCache.mu.Unlock()
+		require.Equal(t, 1, waiters, "raw callback should wait on the claimed decode")
+		time.Sleep(time.Second)
+		release()
+		require.NoError(t, testutil.RequireReceive(
+			t,
+			resultCh,
+			2*time.Second,
+			"raw callback should finish after decode release",
+		))
+
+		evt := testutil.RequireReceive(
+			t,
+			ledgerCh,
+			2*time.Second,
+			"raw roll-forward should publish a ledger ChainSync event",
+		)
+		data, ok := evt.Data.(ledger.ChainsyncEvent)
+		require.True(t, ok)
+		require.Equal(t, expectedArrival, data.ArrivalTime)
+	})
 }
 
 func TestChainsyncHeaderAdmissionIsPreObservationAndPeerLocal(t *testing.T) {
@@ -521,7 +517,7 @@ func TestChainsyncRejectedSynchronousCandidateTerminatesIngress(t *testing.T) {
 	t.Cleanup(bus.Close)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, observedCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(connId))
 
@@ -592,7 +588,7 @@ func TestChainsyncPendingFarTipRunRemainsConnectedUntilAccepted(t *testing.T) {
 		BlockNumber: localBlock - 500,
 	}, nil))
 
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(connId))
 	var dispositions []chainselection.PeerTipUpdateDisposition
@@ -727,8 +723,8 @@ func TestChainsyncHeaderBackpressurePrecedesAdmissionAndCrypto(t *testing.T) {
 		return false, nil
 	}
 	var cryptoCalls atomic.Int32
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -961,7 +957,7 @@ func TestChainsyncAwaitReplyPublishesDeliveredFrontier(t *testing.T) {
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, awaitCh := bus.Subscribe(ledger.ChainsyncAwaitReplyEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(connId))
 	point := ocommon.NewPoint(123, []byte("delivered"))
@@ -1009,7 +1005,7 @@ func TestChainsyncObserverAwaitReplyReachesSelectionOnly(t *testing.T) {
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, awaitCh := bus.Subscribe(ledger.ChainsyncAwaitReplyEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(connId))
 	point := ocommon.NewPoint(123, []byte("delivered"))
@@ -1456,7 +1452,7 @@ func TestChainsyncClientRollForwardExcludesHeaderFailingCryptoVerification(
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
 	_, recycleCh := bus.Subscribe(ledger.ConnectionRecycleRequestedEventType)
 	_, awaitCh := bus.Subscribe(ledger.ChainsyncAwaitReplyEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6010", "1.1.1.2:3001")
 	require.True(t, state.AddClientConnId(conn))
 
@@ -1475,10 +1471,10 @@ func TestChainsyncClientRollForwardExcludesHeaderFailingCryptoVerification(
 	o.config.ChainsyncObserveAwaitReply = func(ouroboros.ConnectionId, ocommon.Point) {
 		awaitObserved = true
 	}
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verifiedConn ouroboros.ConnectionId
 	verificationCalls := 0
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).verify = func(
 		connId ouroboros.ConnectionId,
 		_ gledger.BlockHeader,
 	) (uint64, error) {
@@ -1575,7 +1571,7 @@ func TestChainsyncClientRollForwardWithholdsHeaderWithDeferredCryptoVerification
 	_, recycleCh := bus.Subscribe(ledger.ConnectionRecycleRequestedEventType)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6011", "1.1.1.3:3001")
 	require.True(t, state.AddClientConnId(conn))
 
@@ -1599,8 +1595,8 @@ func TestChainsyncClientRollForwardWithholdsHeaderWithDeferredCryptoVerification
 	// would itself have skipped verification for -- so a caller relying only on
 	// the real verifier's own error classification, without the readiness gate,
 	// must still get fast-sync-safe (deferred, not excluded) behavior.
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(
 		connId ouroboros.ConnectionId,
 		header gledger.BlockHeader,
 	) (uint64, error) {
@@ -1620,7 +1616,7 @@ func TestChainsyncClientRollForwardWithholdsHeaderWithDeferredCryptoVerification
 	deferredErr := ls.ValidateChainSelectionHeaderCrypto(header)
 	require.True(t, ledger.IsHeaderVerificationDeferred(deferredErr))
 	var verificationReady atomic.Bool
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -1761,7 +1757,7 @@ func TestDeferredHeaderRecoveryResyncsWhenAppliedTipAdvancesDuringVerification(
 	defer bus.Close()
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
 	ls := newTestLedgerState(t)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6013", "1.1.1.5:3001")
 	require.True(t, state.AddClientConnId(conn))
 	o := newOuroboros(OuroborosConfig{
@@ -1773,7 +1769,7 @@ func TestDeferredHeaderRecoveryResyncsWhenAppliedTipAdvancesDuringVerification(
 			return true
 		},
 	})
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
 	deferredErr := ls.ValidateChainSelectionHeaderCrypto(
 		nonByronTestHeader{&testBlockHeader{slotNumber: 200}},
 	)
@@ -1783,14 +1779,14 @@ func TestDeferredHeaderRecoveryResyncsWhenAppliedTipAdvancesDuringVerification(
 		BlockNumber: 1,
 	}
 	var advanced atomic.Bool
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
 		if advanced.CompareAndSwap(false, true) {
 			// Model a ledger apply during ancestry verification, before this
 			// connection can register for the matching ChainUpdate event.
-			ls.SetTipForTesting(advancedTip)
+			publishTestAppliedTip(t, ls, advancedTip)
 		}
 		return 0, deferredErr
 	}
@@ -1880,7 +1876,7 @@ func TestDeferredHeaderRecoveryKeepsPeerWhenDeferredHeaderIsApplied(
 	defer bus.Close()
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
 	ls := newTestLedgerState(t)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6015", "1.1.1.6:3001")
 	require.True(t, state.AddClientConnId(conn))
 	o := newOuroboros(OuroborosConfig{
@@ -1892,14 +1888,14 @@ func TestDeferredHeaderRecoveryKeepsPeerWhenDeferredHeaderIsApplied(
 			return true
 		},
 	})
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
 	header := nonByronTestHeader{&testBlockHeader{
 		hash:       gledger.Blake2b256{0xef},
 		slotNumber: 200,
 	}}
 	deferredErr := ls.ValidateChainSelectionHeaderCrypto(header)
 	require.True(t, ledger.IsHeaderVerificationDeferred(deferredErr))
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -1957,7 +1953,7 @@ func newDeferredHeaderRecoveryFixture(
 	t.Cleanup(bus.Close)
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
 	ls := newTestLedgerState(t)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId(addr, "1.1.1.6:3001")
 	require.True(t, state.AddClientConnId(conn))
 	o := newOuroboros(OuroborosConfig{
@@ -1969,12 +1965,12 @@ func newDeferredHeaderRecoveryFixture(
 			return true
 		},
 	})
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
 	deferredErr := ls.ValidateChainSelectionHeaderCrypto(nonByronTestHeader{
 		&testBlockHeader{hash: gledger.Blake2b256{0xee}, slotNumber: 200},
 	})
 	require.True(t, ledger.IsHeaderVerificationDeferred(deferredErr))
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -2130,7 +2126,7 @@ func TestChainsyncClientRollForwardWithholdsUnauthenticatedCandidate(
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
 	_, recycleCh := bus.Subscribe(ledger.ConnectionRecycleRequestedEventType)
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6013", "1.1.1.4:3001")
 	otherConn := newTestConnId("127.0.0.1:6014", "2.2.2.4:3001")
 	require.True(t, state.AddClientConnId(conn))
@@ -2155,8 +2151,8 @@ func TestChainsyncClientRollForwardWithholdsUnauthenticatedCandidate(
 	})
 	o.chainsyncState = state
 	o.eventBus = bus
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -2217,7 +2213,7 @@ func TestChainsyncClientRollForwardDefersVerdictStaleBeforeObservation(
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6013", "1.1.1.5:3001")
 	require.True(t, state.AddClientConnId(conn))
 
@@ -2242,8 +2238,8 @@ func TestChainsyncClientRollForwardDefersVerdictStaleBeforeObservation(
 			return selector.PreparePeerTipAdmissionDisposition(update)
 		},
 	})
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -2290,12 +2286,20 @@ func newDeferredHeaderFixture(
 	localTip gledger.Blake2b256,
 ) deferredHeaderFixture {
 	t.Helper()
+	return newDeferredHeaderFixtureAt(t, testChainTip(86380, 9, localTip))
+}
+
+func newDeferredHeaderFixtureAt(
+	t *testing.T,
+	localTip ochainsync.Tip,
+) deferredHeaderFixture {
+	t.Helper()
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6021", "1.1.1.5:3001")
 	require.True(t, state.AddClientConnId(conn))
 	ls := newTestLedgerState(t)
@@ -2315,13 +2319,11 @@ func newDeferredHeaderFixture(
 		nonByronTestHeader{&testBlockHeader{blockNumber: 1, slotNumber: 200}},
 	)
 	require.True(t, ledger.IsHeaderVerificationDeferred(deferredErr))
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		return 0, deferredErr
 	}
-	o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-		return localTip.Bytes(), localTip.Bytes()
-	}
+	appendTestChainTip(t, ls.Chain(), localTip)
 	return deferredHeaderFixture{
 		o:        o,
 		state:    state,
@@ -2429,8 +2431,8 @@ func TestChainsyncClientRollForwardWithheldAncestryHeaderIsNotAcceptedTip(
 	var localTip, forkParent, withheldHash, childHash gledger.Blake2b256
 	localTip[0], forkParent[0], withheldHash[0], childHash[0] = 0x01, 0x0f, 0x20, 0x21
 	f := newDeferredHeaderFixture(t, localTip)
-	deferred := f.o.chainSelectionVerifyHeaderCrypto
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	deferred := testHeaderCrypto(f.o).verify
+	testHeaderCrypto(f.o).verify = func(
 		conn ouroboros.ConnectionId,
 		header gledger.BlockHeader,
 	) (uint64, error) {
@@ -2634,8 +2636,8 @@ func TestChainsyncClientRollForwardAcceptedHeaderTipIsRooted(t *testing.T) {
 			t.Parallel()
 
 			f := newDeferredHeaderFixture(t, localTip)
-			deferredVerify := f.o.chainSelectionVerifyHeaderCrypto
-			f.o.chainSelectionVerifyHeaderCrypto = func(
+			deferredVerify := testHeaderCrypto(f.o).verify
+			testHeaderCrypto(f.o).verify = func(
 				conn ouroboros.ConnectionId,
 				h gledger.BlockHeader,
 			) (uint64, error) {
@@ -2759,8 +2761,8 @@ func TestChainsyncClientRollForwardWithholdsDeferredChildOfVerifiedFork(
 		blockNumber: 11,
 		slotNumber:  86420,
 	}}
-	deferredVerify := f.o.chainSelectionVerifyHeaderCrypto
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	deferredVerify := testHeaderCrypto(f.o).verify
+	testHeaderCrypto(f.o).verify = func(
 		conn ouroboros.ConnectionId,
 		h gledger.BlockHeader,
 	) (uint64, error) {
@@ -2810,7 +2812,7 @@ func TestChainsyncClientRollForwardCompetingPeersOnlyVerifiedHeaderCounted(
 	defer bus.Close()
 
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	goodConn := newTestConnId("127.0.0.1:6012", "10.0.0.10:3001")
 	badConn := newTestConnId("127.0.0.1:6012", "10.0.0.11:3001")
 	require.True(t, state.AddClientConnId(goodConn))
@@ -2832,8 +2834,8 @@ func TestChainsyncClientRollForwardCompetingPeersOnlyVerifiedHeaderCounted(
 	})
 	o.chainsyncState = state
 	o.eventBus = bus
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(
 		_ ouroboros.ConnectionId,
 		h gledger.BlockHeader,
 	) (uint64, error) {
@@ -2917,7 +2919,7 @@ func TestBuildDefaultChainsyncIntersectPointsSurvivesAnchorStorageFaultWhenPoint
 	// in-memory chain.
 	chainTip := ls.PrimaryChainTip()
 	require.Equal(t, uint64(5), chainTip.Point.Slot)
-	ls.SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, ls, ochainsync.Tip{
 		Point:       chainTip.Point,
 		BlockNumber: 5,
 	})
@@ -3513,7 +3515,7 @@ func TestBuildDefaultChainsyncIntersectPointsOffersRollbackPointInWindow(
 	installTestLedger(o, ls)
 	// The window: the chain has been rewound to slot 5 while the ledger tip
 	// still names a block at slot 9 whose row the rewind removed.
-	ls.SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(9, ledgerTipHashAbsentFromChain),
 		BlockNumber: 9,
 	})
@@ -3568,7 +3570,7 @@ func TestBuildDefaultChainsyncIntersectPointsStaysOriginOnlyOnAheadFork(
 	o, _, connId := newOutboundStartTestOuroboros(t, logger, bus)
 	ls, _ := newTestLedgerStateWithChain(t, 5)
 	installTestLedger(o, ls)
-	ls.SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
 	})
@@ -3633,7 +3635,7 @@ func newOutboundStartTestOuroboros(
 	require.NoError(t, err)
 	connManager.AddConnection(oConn, false, "127.0.0.1:1234")
 
-	m, err := mempool.NewMempool(mempool.MempoolConfig{
+	m, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger:          logger,
 		PromRegistry:    prometheus.NewRegistry(),
 		Validator:       txsubmissionTestValidator{},
@@ -3651,8 +3653,8 @@ func newOutboundStartTestOuroboros(
 	})
 	o.eventBus = bus
 	o.connManager = connManager
-	o.chainsyncState = dchainsync.NewState(bus, nil)
-	o.mempool = &mempool.FIFO{Mempool: m}
+	o.chainsyncState = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
+	o.mempool = m
 	o.peerGov = peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 		Logger: logger,
 	})
@@ -3703,7 +3705,7 @@ func TestOutboundChainsyncStartFailureClosesConnection(t *testing.T) {
 	// return a storage error rather than "no anchor".
 	ls, db := newTestLedgerStateWithChain(t, 5)
 	installTestLedger(o, ls)
-	testLedgerState(t, o).SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, testLedgerState(t, o), ochainsync.Tip{
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
 	})
@@ -3965,10 +3967,10 @@ func TestRollForwardGrantsNoPatienceForRejectedHeaders(t *testing.T) {
 	t.Run("verification failure", func(t *testing.T) {
 		t.Parallel()
 		f := newPatienceRollForwardFixture(t, true)
-		f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool {
+		testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool {
 			return true
 		}
-		f.o.chainSelectionVerifyHeaderCrypto = func(
+		testHeaderCrypto(f.o).verify = func(
 			ouroboros.ConnectionId,
 			gledger.BlockHeader,
 		) (uint64, error) {
@@ -3983,10 +3985,10 @@ func TestRollForwardGrantsNoPatienceForRejectedHeaders(t *testing.T) {
 	t.Run("verification withheld", func(t *testing.T) {
 		t.Parallel()
 		f := newPatienceRollForwardFixture(t, true)
-		f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool {
+		testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool {
 			return true
 		}
-		f.o.chainSelectionVerifyHeaderCrypto = func(
+		testHeaderCrypto(f.o).verify = func(
 			ouroboros.ConnectionId,
 			gledger.BlockHeader,
 		) (uint64, error) {
@@ -4088,9 +4090,10 @@ func TestRollForwardGrantsNoPatienceForRejectedHeaders(t *testing.T) {
 // chainsyncServerFixture pairs a Dingo Ouroboros instance with a shared
 // ouroboros-mock ChainSync harness driving its server callbacks.
 type chainsyncServerFixture struct {
-	o       *Ouroboros
-	h       *csmock.Harness
-	limiter *chainsyncFindIntersectRateLimiter
+	o           *Ouroboros
+	h           *csmock.Harness
+	limiter     *chainsyncFindIntersectRateLimiter
+	ledgerState *ledger.LedgerState
 
 	// conn is the harness's server-under-test connection, registered with
 	// Dingo's ConnManager so callbacks that resolve their peer through it
@@ -4235,7 +4238,7 @@ func newChainsyncServerFixtureServing(
 	cfg.Logger = logger
 	o = newOuroboros(cfg)
 	installTestLedger(o, ledgerState)
-	o.chainsyncState = dchainsync.NewState(bus, ledgerState)
+	o.chainsyncState = dchainsync.NewStateWithConfig(bus, ledgerState, dchainsync.DefaultConfig())
 	for _, tweak := range tweaks {
 		tweak(o)
 	}
@@ -4244,7 +4247,7 @@ func newChainsyncServerFixtureServing(
 		chainsyncFindIntersectBudgetRate,
 		chainsyncFindIntersectBudgetBurst,
 	)
-	f := &chainsyncServerFixture{o: o, limiter: limiter}
+	f := &chainsyncServerFixture{o: o, limiter: limiter, ledgerState: ledgerState}
 
 	// The harness assigns the connection ID, so observe it as the production
 	// callbacks run. These shims only record the ID and delegate; the real
@@ -4340,10 +4343,11 @@ func (f *chainsyncServerFixture) appendBlock(
 
 // setTip publishes a ledger tip so the server reports it to the peer.
 func (f *chainsyncServerFixture) setTip(
+	t *testing.T,
 	block *testBlock,
 	point ocommon.Point,
 ) {
-	builtInLedgerState(f.o.ledgerState).SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, f.ledgerState, ochainsync.Tip{
 		Point:       point,
 		BlockNumber: block.BlockNumber(),
 	})
@@ -4444,7 +4448,7 @@ func TestChainsyncServerFindIntersectEmitsFoundAndRegistersClient(
 
 	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 
 	// No client may exist before the peer has asked for an intersection.
 	_, registered := f.registeredClient(t)
@@ -4489,7 +4493,7 @@ func TestChainsyncServerFindIntersectEmitsNotFoundForUnknownPoint(
 
 	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	block, point := f.appendBlock(t, 10, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 
 	unknown := ocommon.NewPoint(10, make([]byte, 32))
 	require.NoError(t, f.h.FindIntersect([]ocommon.Point{unknown}))
@@ -4513,14 +4517,68 @@ func TestChainsyncServerFindIntersectEmitsNotFoundForUnknownPoint(
 	)
 }
 
-// TestChainsyncServerFindIntersectAcceptsPointListAtLimit verifies a point
-// list exactly at chainsyncMaxFindIntersectPoints is served normally. An empty
+// TestChainsyncServerFindIntersectAnswersFirstListedPointOnChain verifies
+// FindIntersect answers with the first point of the client's list that is on
+// the chain, not the highest one, and that serving resumes after that point.
+// The reference node applies this rule to node-to-node and node-to-client
+// alike, so both modes are covered.
+func TestChainsyncServerFindIntersectAnswersFirstListedPointOnChain(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		mode          csmock.Mode
+		waitForLedger bool
+	}{
+		{"NtC", csmock.ModeNtC, true},
+		{"NtN", csmock.ModeNtN, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newChainsyncServerFixtureServing(
+				t,
+				tc.mode,
+				OuroborosConfig{},
+				tc.waitForLedger,
+			)
+			points := f.appendLinkedBlocks(t, 3)
+			unknown := ocommon.NewPoint(2, make([]byte, 32))
+
+			require.NoError(t, f.h.FindIntersect([]ocommon.Point{
+				unknown,
+				points[0],
+				points[2],
+			}))
+			msg := f.observe(t)
+			require.True(t, msg.IsIntersectFound(), "expected IntersectFound")
+			gotPoint, ok := msg.Point()
+			require.True(t, ok)
+			require.Equal(
+				t,
+				points[0],
+				gotPoint,
+				"the first listed point on the chain must win over a later, "+
+					"higher one",
+			)
+			if tc.mode == csmock.ModeNtC {
+				f.requireServesFromIntersect(t, points[0], 2, 3)
+			}
+		})
+	}
+}
+
+// TestChainsyncServerFindIntersectAcceptsPointListAtLimit verifies a
+// node-to-node point list exactly at chainsyncMaxFindIntersectPoints is served
+// normally. An empty
 // chain intersects any in-bounds request at origin, so IntersectFound at
 // origin proves the cap did not short-circuit the request.
 func TestChainsyncServerFindIntersectAcceptsPointListAtLimit(t *testing.T) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 
 	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
 	require.NoError(t, f.h.FindIntersect(points))
@@ -4536,15 +4594,15 @@ func TestChainsyncServerFindIntersectAcceptsPointListAtLimit(t *testing.T) {
 	require.Equal(t, csmock.OriginPoint(), gotPoint)
 }
 
-// TestChainsyncServerFindIntersectRejectsPointListOverLimit verifies an
-// over-limit list is rejected with IntersectNotFound before any intersection
+// TestChainsyncServerFindIntersectRejectsPointListOverLimit verifies a
+// node-to-node over-limit list is rejected with IntersectNotFound before any intersection
 // lookup, rather than tearing the connection down. On an empty chain the
 // lookup would otherwise have matched origin, so IntersectNotFound here proves
 // the cap short-circuited the request.
 func TestChainsyncServerFindIntersectRejectsPointListOverLimit(t *testing.T) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 
 	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints + 1)
 	require.NoError(t, f.h.FindIntersect(points))
@@ -4575,7 +4633,7 @@ func TestChainsyncServerFindIntersectDeduplicatesRepeatedPointsForBudget(
 ) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
 
 	// An empty chain intersects any in-bounds request at origin, so
 	// IntersectFound here only tells us the request wasn't rejected — the
@@ -4609,19 +4667,17 @@ func TestChainsyncServerFindIntersectDeduplicatesRepeatedPointsForBudget(
 // per-connection work budget bounds cumulative work across many in-bounds
 // requests, not just the size of a single request: a second full-size
 // request immediately following the first must be rejected even though
-// each is within the point-count limit on its own. The limiter's clock is
-// pinned so the assertion holds regardless of how long the wire round trips
-// actually take, rather than relying on them staying under the 5s a full
-// burst would need to refill at chainsyncFindIntersectBudgetRate.
+// each is within the point-count limit on its own. The fixture disables
+// refill so the assertion is independent of the wire round trips.
 func TestChainsyncServerFindIntersectRateLimitsRepeatedRequests(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
-	f.limiter.nowFunc = func() time.Time {
-		return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	}
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
+	f.limiter.bucket.mu.Lock()
+	f.limiter.bucket.refillRate = 0
+	f.limiter.bucket.mu.Unlock()
 
 	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
 	require.NoError(t, f.h.FindIntersect(points))
@@ -4654,7 +4710,7 @@ func TestChainsyncServerRequestNextEmitsInitialRollbackToIntersect(
 
 	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 
 	require.NoError(t, f.h.FindIntersect([]ocommon.Point{point}))
 	require.True(t, f.observe(t).IsIntersectFound())
@@ -4709,7 +4765,7 @@ func (f *chainsyncServerFixture) appendLinkedBlock(
 		f.o.ledgerState.Chain().AddBlock(context.Background(), block, nil),
 	)
 	point := ocommon.NewPoint(uint64(n), header.hash.Bytes())
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 	return point, header.hash
 }
 
@@ -4805,7 +4861,7 @@ func TestChainsyncServerRequestNextEmitsRollForwardWithExactBlock(
 	f.drainInitialRollback(t, csmock.OriginPoint())
 
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 
 	require.NoError(t, f.h.RequestNext())
 
@@ -4840,7 +4896,7 @@ func TestChainsyncServerRequestNextEmitsRollBackwardOnChainRollback(
 	// Serve one block so the iterator is past origin, then roll the chain
 	// back so the next synchronous iterator result is a rollback event.
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward())
 
@@ -4937,7 +4993,7 @@ func TestTrustedNtCChainSyncAwaitKeepsIdleDeadlineSuspended(t *testing.T) {
 		Logger:       logger,
 	})
 	installTestLedger(o, ledgerState)
-	o.chainsyncState = dchainsync.NewState(bus, ledgerState)
+	o.chainsyncState = dchainsync.NewStateWithConfig(bus, ledgerState, dchainsync.DefaultConfig())
 	listeners := o.ConfigureListeners(t.Context(), []connmanager.ListenerConfig{{
 		Listener: listener,
 		UseNtC:   true,
@@ -5027,7 +5083,7 @@ func TestTrustedNtCChainSyncAwaitKeepsIdleDeadlineSuspended(t *testing.T) {
 		cbor:        []byte{0x80},
 	}
 	require.NoError(t, ledgerState.Chain().AddBlock(t.Context(), block, nil))
-	ledgerState.SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, ledgerState, ochainsync.Tip{
 		Point: ocommon.NewPoint(
 			block.SlotNumber(),
 			block.Hash().Bytes(),
@@ -5069,7 +5125,7 @@ func TestChainsyncServerRequestNextEmitsAwaitReplyThenAsyncRollForward(
 
 	// A block arriving after the park must be served by the async goroutine.
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 
 	msg := f.observe(t)
 	require.True(t, msg.IsRollForward(), "expected async RollForward")
@@ -5096,7 +5152,7 @@ func TestChainsyncServerRequestNextEmitsAsyncRollBackward(t *testing.T) {
 
 	// Serve one block so the iterator is past origin.
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward())
 
@@ -5137,7 +5193,7 @@ func TestChainsyncServerRequestNextAsyncRollForwardFailureClosesConnection(
 	// Stop the protocol so the async send fails, then wake the iterator.
 	f.h.Server().Stop(context.Background())
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 
 	f.requireConnectionClosed(
 		t,
@@ -5157,7 +5213,7 @@ func TestChainsyncServerRequestNextAsyncRollBackwardFailureClosesConnection(
 	f.drainInitialRollback(t, csmock.OriginPoint())
 
 	block, point := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward())
 
@@ -5220,7 +5276,7 @@ func TestChainsyncServerSlotZeroWaitsForApplicationAtOrigin(t *testing.T) {
 		t.Fatalf("unapplied slot-zero block was served: %v", message)
 	case <-time.After(100 * time.Millisecond):
 	}
-	f.setTip(block, point)
+	f.setTip(t, block, point)
 	message := f.observe(t)
 	require.True(t, message.IsRollForward(), "first block must be served after application")
 	served, ok := message.Tip()
@@ -5244,7 +5300,7 @@ func TestChainsyncServerLocalClientNotServedAheadOfLedger(t *testing.T) {
 		true,
 	)
 	block1, point1 := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block1, point1)
+	f.setTip(t, block1, point1)
 	f.drainInitialRollback(t, csmock.OriginPoint())
 
 	require.NoError(t, f.h.RequestNext())
@@ -5258,7 +5314,7 @@ func TestChainsyncServerLocalClientNotServedAheadOfLedger(t *testing.T) {
 			100*time.Millisecond,
 			"a block the ledger has not applied must not be served",
 		)
-		f.setTip(block, point)
+		f.setTip(t, block, point)
 		msg := f.observe(t)
 		require.True(t, msg.IsRollForward(), "expected RollForward")
 		tip, ok := msg.Tip()
@@ -5327,7 +5383,7 @@ func TestChainsyncServerPeerNotServedAheadOfLedger(t *testing.T) {
 		false,
 	)
 	block1, point1 := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block1, point1)
+	f.setTip(t, block1, point1)
 	f.drainInitialRollback(t, csmock.OriginPoint())
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward(), "applied block is served")
@@ -5354,7 +5410,7 @@ func TestChainsyncServerPeerNotServedAheadOfLedger(t *testing.T) {
 		100*time.Millisecond,
 		"a peer must not receive a block the ledger has not applied",
 	)
-	f.setTip(block2, point2)
+	f.setTip(t, block2, point2)
 	require.True(t, f.observe(t).IsRollForward(), "expected RollForward")
 }
 
@@ -5396,7 +5452,7 @@ func TestChainsyncServerPeerNotServedReplacementBeforeLedgerRollback(
 	}
 	block2, _ := appendChild(block1, 2, 2, 0x02)
 	block3, point3 := appendChild(block2, 3, 3, 0x03)
-	f.setTip(block3, point3)
+	f.setTip(t, block3, point3)
 
 	require.NoError(t, f.o.ledgerState.Chain().Rollback(t.Context(), point1))
 	replacement, replacementPoint := appendChild(block1, 2, 2, 0x04)
@@ -5410,14 +5466,14 @@ func TestChainsyncServerPeerNotServedReplacementBeforeLedgerRollback(
 		100*time.Millisecond,
 		"a replacement branch must wait for the ledger to roll back",
 	)
-	f.setTip(block1, point1)
+	f.setTip(t, block1, point1)
 	testutil.RequireNoReceive(
 		t,
 		f.h.Observed(),
 		100*time.Millisecond,
 		"a replacement block must wait for its own application",
 	)
-	f.setTip(replacement, replacementPoint)
+	f.setTip(t, replacement, replacementPoint)
 	require.True(t, f.observe(t).IsRollForward(), "expected RollForward")
 }
 
@@ -5433,7 +5489,7 @@ func TestChainsyncServerPeerNotServedEqualSlotSuccessorAheadOfLedger(
 		false,
 	)
 	block1, point1 := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block1, point1)
+	f.setTip(t, block1, point1)
 	f.drainInitialRollback(t, csmock.OriginPoint())
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward(), "applied block is served")
@@ -5463,7 +5519,7 @@ func TestChainsyncServerPeerNotServedEqualSlotSuccessorAheadOfLedger(
 	successor, successorPoint := appendChild(
 		boundary, 2, 2, int(gledger.BlockTypeByronMain), 0x03,
 	)
-	f.setTip(boundary, boundaryPoint)
+	f.setTip(t, boundary, boundaryPoint)
 
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward(), "applied boundary block is served")
@@ -5475,25 +5531,23 @@ func TestChainsyncServerPeerNotServedEqualSlotSuccessorAheadOfLedger(
 		100*time.Millisecond,
 		"an equal-slot successor must wait for its own application",
 	)
-	f.setTip(successor, successorPoint)
+	f.setTip(t, successor, successorPoint)
 	require.True(t, f.observe(t).IsRollForward(), "expected RollForward")
 }
 
 // parkOnByronBoundaryBlock serves block 1 to a local client, appends a Byron
 // epoch-boundary block and its same-slot successor, parks the client on the
 // boundary block, and then publishes the successor as the applied tip, as when
-// the ledger applies both before the waiter wakes. A non-nil waiting is
-// received from before the tip is published, so the waiter is known to have
-// seen the tip behind the boundary block; otherwise the server may serve the
-// boundary block directly.
+// the ledger applies both before the waiter wakes. beforeAppliedTip runs
+// once the successor is stored and before it is published as applied.
 func parkOnByronBoundaryBlock(
 	t *testing.T,
 	f *chainsyncServerFixture,
-	waiting <-chan struct{},
+	beforeAppliedTip func(ocommon.Point),
 ) (boundary, successor *testBlock) {
 	t.Helper()
 	block1, point1 := f.appendBlock(t, 1, 1, 0x01)
-	f.setTip(block1, point1)
+	f.setTip(t, block1, point1)
 	f.drainInitialRollback(t, csmock.OriginPoint())
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsRollForward(), "applied block is served")
@@ -5535,10 +5589,10 @@ func parkOnByronBoundaryBlock(
 	successor, successorPoint := appendChild(
 		boundary, 2, 2, 0x03, gledger.BlockTypeByronMain,
 	)
-	if waiting != nil {
-		testutil.RequireReceive(t, waiting, 10*time.Second, "waiter parks")
+	if beforeAppliedTip != nil {
+		beforeAppliedTip(successorPoint)
 	}
-	f.setTip(successor, successorPoint)
+	f.setTip(t, successor, successorPoint)
 	return boundary, successor
 }
 
@@ -5572,6 +5626,33 @@ func TestChainsyncServerLocalClientServedByronBoundaryBlockAppliedWithSuccessor(
 	requireServed(successor)
 }
 
+type appliedSlotWaitLedger struct {
+	ProtocolLedger
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (l *appliedSlotWaitLedger) AwaitAppliedSlot(ctx context.Context, slot uint64) error {
+	l.once.Do(func() { close(l.waiting) })
+	return l.ProtocolLedger.AwaitAppliedSlot(ctx, slot)
+}
+
+type blockReadFailure struct {
+	blob.BlobStore
+	point  ocommon.Point
+	failed atomic.Bool
+}
+
+func (s *blockReadFailure) GetBlock(
+	txn types.Txn, slot uint64, hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	if slot == s.point.Slot && bytes.Equal(hash, s.point.Hash) {
+		s.failed.Store(true)
+		return nil, types.BlockMetadata{}, errors.New("block read failed")
+	}
+	return s.BlobStore.GetBlock(txn, slot, hash)
+}
+
 // TestChainsyncServerLocalClientUnparkedWhenAppliedTipLookupFails covers a
 // failed lookup of the applied tip's parent. The applied-slot notification has
 // already fired and no rollback follows a same-chain tip, so the waiter must
@@ -5582,26 +5663,29 @@ func TestChainsyncServerLocalClientUnparkedWhenAppliedTipLookupFails(
 	t.Parallel()
 
 	waiting := make(chan struct{})
-	var waitingOnce sync.Once
 	f := newChainsyncServerFixtureServing(
 		t,
 		csmock.ModeNtC,
 		OuroborosConfig{},
 		true,
 		func(o *Ouroboros) {
-			o.chainsyncServerAppliedWaitHook = func() {
-				waitingOnce.Do(func() { close(waiting) })
-			}
-			o.chainsyncServerPrevHashFunc = func(ocommon.Point) ([]byte, error) {
-				return nil, errors.New("injected block lookup failure")
-			}
+			o.ledgerState = &appliedSlotWaitLedger{ProtocolLedger: o.ledgerState, waiting: waiting}
 		},
 	)
-	parkOnByronBoundaryBlock(t, f, waiting)
+	var failingStore *blockReadFailure
+	parkOnByronBoundaryBlock(t, f, func(point ocommon.Point) {
+		testutil.RequireReceive(t, waiting, 10*time.Second, "waiter parks")
+		db := f.ledgerState.Database()
+		base := db.Blob()
+		failingStore = &blockReadFailure{BlobStore: base, point: point}
+		db.SetBlobStore(failingStore)
+		t.Cleanup(func() { db.SetBlobStore(base) })
+	})
 	f.requireClientUnparked(
 		t,
 		"a failed applied-tip lookup must release the parked client",
 	)
+	require.True(t, failingStore.failed.Load(), "the waiter must attempt the applied tip read")
 }
 
 // =============================================================================
@@ -5682,42 +5766,28 @@ func TestChainsyncServerRequestNextMissingConnectionAfterAwaitReply(
 func TestChainsyncServerRequestNextIteratorErrorAfterAwaitReplyUnparksClient(
 	t *testing.T,
 ) {
-	waiting := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseWaiter := func() {
-		releaseOnce.Do(func() { close(release) })
-	}
-	f := newChainsyncServerFixtureWithConfig(
-		t,
-		csmock.ModeNtC,
-		OuroborosConfig{},
-		func(o *Ouroboros) {
-			o.chainsyncServerAwaitNextHook = func() {
-				close(waiting)
-				<-release
-			}
-		},
-	)
-	t.Cleanup(releaseWaiter)
+	t.Parallel()
+	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	f.parkInAwaitReply(t)
-	testutil.RequireReceive(
-		t,
-		waiting,
-		5*time.Second,
-		"post-AwaitReply iterator waiter did not start",
-	)
-
-	// Break the backing store before the waiter reads, so the failure is
-	// immediate and independent of iterator notification timing.
-	require.NoError(t, dbtest.CloseDatabase(f.o.ledgerState.Database()))
-	releaseWaiter()
+	db := f.ledgerState.Database()
+	base := db.Blob()
+	header := newTestBlockHeader(1, 1, 0x01)
+	store := &blockReadFailure{
+		BlobStore: base,
+		point:     ocommon.NewPoint(header.SlotNumber(), header.Hash().Bytes()),
+	}
+	db.SetBlobStore(store)
+	t.Cleanup(func() { db.SetBlobStore(base) })
+	// A committed append wakes the real iterator. Only its read of the new
+	// block fails, after the downstream client has received AwaitReply.
+	f.appendBlock(t, 1, 1, 0x01)
 
 	f.requireClientUnparked(
 		t,
 		"an iterator failure after AwaitReply must drop the transport, not "+
 			"leave the peer parked in MustReply",
 	)
+	require.True(t, store.failed.Load(), "the parked iterator must attempt the block read")
 }
 
 // TestChainsyncServerRequestNextNilBlockAfterAwaitReplyUnparksClient covers the
@@ -6118,7 +6188,32 @@ func setTestLedgerTip(
 	tip ochainsync.Tip,
 ) {
 	t.Helper()
-	testLedgerState(t, o).SetTipForTesting(tip)
+	publishTestAppliedTip(t, testLedgerState(t, o), tip)
+}
+
+// publishTestAppliedTip loads the fixture's durable cursor the same way as
+// pre-start callers that need the applied tip before ledger processing begins.
+func publishTestAppliedTip(
+	t testing.TB,
+	ls *ledger.LedgerState,
+	tip ochainsync.Tip,
+) {
+	t.Helper()
+	db := ls.Database()
+	set, opened := livesettest.LedgerDBOf(db)
+	require.True(t, opened)
+	epochs, err := set.Epochs()
+	require.NoError(t, err)
+	if len(epochs) == 0 {
+		require.NoError(t, set.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+			Epochs: []models.Epoch{{
+				LengthInSlots: 432_000,
+				SlotLength:    1_000,
+			}},
+		}))
+	}
+	require.NoError(t, db.SetTip(tip, nil))
+	require.NoError(t, ls.PrepareEpochCacheForStartup(t.Context()))
 }
 
 func snapshotChainsyncNtNTimeouts() map[string]struct {
@@ -6160,68 +6255,114 @@ func TestNewOuroborosDoesNotMutateChainsyncNtNTimeouts(t *testing.T) {
 	require.Equal(t, before, snapshotChainsyncNtNTimeouts())
 }
 
-// TestChainsyncConnectionConfigOptionCreatesPerConnectionBudget verifies that
-// reusing the cached production option for two connections does not share the
-// FindIntersect work budget. Each connection must be able to spend its own
+// TestChainsyncConnectionConfigOptionFindIntersectLimits verifies the
+// production connection option applies the FindIntersect point cap and work
+// budget to node-to-node peers only.
+//
+// Node-to-client must answer a point list of any length, any number of times
+// on one connection: a list over the node-to-node cap, sent four times in a
+// row, is served every time.
+//
+// Node-to-node keeps its per-connection budget, and reusing the cached option
+// for two connections must not share it: each connection can spend its own
 // full burst, while a second request on the same connection is refused.
-func TestChainsyncConnectionConfigOptionCreatesPerConnectionBudget(
+func TestChainsyncConnectionConfigOptionFindIntersectLimits(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	o := newFindIntersectTestOuroboros(t)
-	option := o.chainsyncConnectionConfigOption(context.Background(), false)
-	points := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
-
-	for range 2 {
-		mockConn := ouroboros_mock.NewConnection(
-			ouroboros_mock.ProtocolRoleServer,
-			[]ouroboros_mock.ConversationEntry{
-				ouroboros_mock.ConversationEntryHandshakeRequestOutput,
-				ouroboros_mock.ConversationEntryHandshakeNtCResponseInput,
-				ouroboros_mock.ConversationEntryOutput{
-					ProtocolId: ochainsync.ProtocolIdNtC,
-					Messages: []protocol.Message{
-						ochainsync.NewMsgFindIntersect(points),
-					},
-				},
-				ouroboros_mock.ConversationEntryInput{
-					ProtocolId:      ochainsync.ProtocolIdNtC,
-					IsResponse:      true,
-					MessageType:     ochainsync.MessageTypeIntersectFound,
-					MsgFromCborFunc: ochainsync.NewMsgFromCborNtC,
-				},
-				ouroboros_mock.ConversationEntryOutput{
-					ProtocolId: ochainsync.ProtocolIdNtC,
-					Messages: []protocol.Message{
-						ochainsync.NewMsgFindIntersect(points),
-					},
-				},
-				ouroboros_mock.ConversationEntryInput{
-					ProtocolId:      ochainsync.ProtocolIdNtC,
-					IsResponse:      true,
-					MessageType:     ochainsync.MessageTypeIntersectNotFound,
-					MsgFromCborFunc: ochainsync.NewMsgFromCborNtC,
-				},
-				ouroboros_mock.ConversationEntryClose{},
+	type exchange struct {
+		points []ocommon.Point
+		reply  uint
+	}
+	overCap := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints + 500)
+	atCap := makeFindIntersectPoints(chainsyncMaxFindIntersectPoints)
+	for _, tc := range []struct {
+		name          string
+		includeClient bool
+		handshake     ouroboros_mock.ConversationEntryInput
+		protocolId    uint16
+		msgFromCbor   protocol.MessageFromCborFunc
+		exchanges     []exchange
+	}{
+		{
+			name:          "NtC",
+			includeClient: false,
+			handshake:     ouroboros_mock.ConversationEntryHandshakeNtCResponseInput,
+			protocolId:    ochainsync.ProtocolIdNtC,
+			msgFromCbor:   ochainsync.NewMsgFromCborNtC,
+			exchanges: []exchange{
+				{overCap, ochainsync.MessageTypeIntersectFound},
+				{overCap, ochainsync.MessageTypeIntersectFound},
+				{overCap, ochainsync.MessageTypeIntersectFound},
+				{overCap, ochainsync.MessageTypeIntersectFound},
 			},
-		)
-		t.Cleanup(func() { _ = mockConn.Close() })
-		conn, err := ouroboros.NewConnection(
-			ouroboros.WithConnection(mockConn),
-			ouroboros.WithNetworkMagic(ouroboros_mock.MockNetworkMagic),
-			ouroboros.WithServer(true),
-			option,
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close(context.Background()) })
-		select {
-		case err, ok := <-mockConn.(*ouroboros_mock.Connection).ErrorChan():
-			require.NoError(t, err)
-			require.False(t, ok)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for scripted FindIntersect exchange")
-		}
+		},
+		{
+			name:          "NtN",
+			includeClient: true,
+			handshake:     ouroboros_mock.ConversationEntryHandshakeNtNResponseInput,
+			protocolId:    ochainsync.ProtocolIdNtN,
+			msgFromCbor:   ochainsync.NewMsgFromCborNtN,
+			exchanges: []exchange{
+				{atCap, ochainsync.MessageTypeIntersectFound},
+				{atCap, ochainsync.MessageTypeIntersectNotFound},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			o := newFindIntersectTestOuroboros(t)
+			option := o.chainsyncConnectionConfigOption(
+				context.Background(),
+				tc.includeClient,
+			)
+			for range 2 {
+				entries := []ouroboros_mock.ConversationEntry{
+					ouroboros_mock.ConversationEntryHandshakeRequestOutput,
+					tc.handshake,
+				}
+				for _, ex := range tc.exchanges {
+					entries = append(entries,
+						ouroboros_mock.ConversationEntryOutput{
+							ProtocolId: tc.protocolId,
+							Messages: []protocol.Message{
+								ochainsync.NewMsgFindIntersect(ex.points),
+							},
+						},
+						ouroboros_mock.ConversationEntryInput{
+							ProtocolId:      tc.protocolId,
+							IsResponse:      true,
+							MessageType:     ex.reply,
+							MsgFromCborFunc: tc.msgFromCbor,
+						},
+					)
+				}
+				entries = append(entries, ouroboros_mock.ConversationEntryClose{})
+				mockConn := ouroboros_mock.NewConnection(
+					ouroboros_mock.ProtocolRoleServer,
+					entries,
+				)
+				t.Cleanup(func() { _ = mockConn.Close() })
+				conn, err := ouroboros.NewConnection(
+					ouroboros.WithConnection(mockConn),
+					ouroboros.WithNetworkMagic(ouroboros_mock.MockNetworkMagic),
+					ouroboros.WithServer(true),
+					ouroboros.WithNodeToNode(tc.includeClient),
+					option,
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = conn.Close(context.Background()) })
+				select {
+				case err, ok := <-mockConn.(*ouroboros_mock.Connection).ErrorChan():
+					require.NoError(t, err)
+					require.False(t, ok)
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for scripted FindIntersect exchange")
+				}
+			}
+		})
 	}
 }
 
@@ -6343,6 +6484,57 @@ func TestChainsyncServerFindIntersect_LedgerErrorPropagates(
 	require.ErrorContains(t, err, "parsing block key")
 }
 
+// TestChainsyncServerFindIntersectWithoutLimiterServesLongListsRepeatedly
+// verifies the node-to-client path, which has no limiter: a list far over the
+// node-to-node cap whose only known point is last intersects at that point,
+// and repeating it on one connection is served every time.
+func TestChainsyncServerFindIntersectWithoutLimiterServesLongListsRepeatedly(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	o := newFindIntersectTestOuroboros(t)
+	connId := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
+	block := &testBlock{
+		BlockHeader: &testBlockHeader{
+			hash:        gledger.Blake2b256{0x01},
+			blockNumber: 1,
+			slotNumber:  10,
+		},
+		blockType: 1,
+		cbor:      []byte{0x80},
+	}
+	require.NoError(
+		t,
+		o.ledgerState.Chain().AddBlock(context.Background(), block, nil),
+	)
+	known := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+	setTestLedgerTip(t, o, ochainsync.Tip{
+		Point:       known,
+		BlockNumber: block.BlockNumber(),
+	})
+
+	points := make([]ocommon.Point, 0, 3*chainsyncMaxFindIntersectPoints+1)
+	for i := range 3 * chainsyncMaxFindIntersectPoints {
+		hash := make([]byte, 32)
+		hash[0] = byte(i)
+		hash[1] = byte(i >> 8)
+		hash[2] = 0xee
+		points = append(points, ocommon.NewPoint(uint64(1+i%10), hash))
+	}
+	points = append(points, known)
+	for range 4 {
+		got, _, err := o.chainsyncServerFindIntersect(
+			context.Background(),
+			nil,
+			ochainsync.CallbackContext{ConnectionId: connId},
+			points,
+		)
+		require.NoError(t, err)
+		require.Equal(t, known, got)
+	}
+}
+
 // TestChainsyncServerFindIntersect_ClientRegistrationFailure verifies
 // successful intersections still fail when server client state cannot register.
 func TestChainsyncServerFindIntersect_ClientRegistrationFailure(
@@ -6353,7 +6545,7 @@ func TestChainsyncServerFindIntersect_ClientRegistrationFailure(
 	// Use a ledger that can intersect at origin, but a ChainsyncState without
 	// a chain provider so client registration must fail.
 	o := newFindIntersectTestOuroboros(t)
-	o.chainsyncState = dchainsync.NewState(o.eventBus, nil)
+	o.chainsyncState = dchainsync.NewStateWithConfig(o.eventBus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 
 	// Perform FindIntersect with origin so registration is the first failing
@@ -6380,8 +6572,8 @@ func TestChainsyncServerFindIntersect_ServedActivityOnlyWhenServed(
 	t.Parallel()
 
 	o := newFindIntersectTestOuroboros(t)
-	var reports atomic.Int64
-	o.servedActivityHook = func(ouroboros.ConnectionId) { reports.Add(1) }
+	rejectedID, servedID := servedTestConnId(40006), servedTestConnId(40007)
+	o.peerGov = newServedActivityTestGovernor(t, rejectedID, servedID)
 	limiter := newChainsyncFindIntersectRateLimiter(200, 1000)
 
 	// Oversized point list: rejected before any lookup.
@@ -6392,25 +6584,22 @@ func TestChainsyncServerFindIntersect_ServedActivityOnlyWhenServed(
 	_, _, err := o.chainsyncServerFindIntersect(
 		context.Background(),
 		limiter,
-		ochainsync.CallbackContext{
-			ConnectionId: newTestConnId("127.0.0.1:6000", "1.1.1.1:3001"),
-		},
+		ochainsync.CallbackContext{ConnectionId: rejectedID},
 		tooMany,
 	)
 	require.ErrorIs(t, err, ochainsync.ErrIntersectNotFound)
-	assert.Zero(t, reports.Load(), "a rejected request is not served activity")
+	assert.True(t, servedActivityAt(t, o, rejectedID).IsZero(),
+		"a rejected request is not served activity")
 
 	// A served intersection is reported.
 	_, _, err = o.chainsyncServerFindIntersect(
 		context.Background(),
 		limiter,
-		ochainsync.CallbackContext{
-			ConnectionId: newTestConnId("127.0.0.1:6000", "1.1.1.2:3001"),
-		},
+		ochainsync.CallbackContext{ConnectionId: servedID},
 		[]ocommon.Point{ocommon.NewPointOrigin()},
 	)
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), reports.Load())
+	assert.False(t, servedActivityAt(t, o, servedID).IsZero())
 }
 
 // TestChainsyncServerRequestNext_AddClientFailure verifies RequestNext returns
@@ -6423,7 +6612,7 @@ func TestChainsyncServerRequestNext_AddClientFailure(
 	// Configure RequestNext with ChainsyncState that cannot build a
 	// server-side iterator for the downstream client.
 	o := newFindIntersectTestOuroboros(t)
-	o.chainsyncState = dchainsync.NewState(o.eventBus, nil)
+	o.chainsyncState = dchainsync.NewStateWithConfig(o.eventBus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 
 	// Enter RequestNext before any protocol response can be sent.
@@ -6475,7 +6664,7 @@ func TestChainsyncClientRollForwardApplyGateWithholdsLedgerButObservesTip(
 
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	require.True(t, state.AddClientConnId(conn))
 
@@ -6658,7 +6847,7 @@ func TestChainsyncClientRollBackwardSyncObservationOrdersApplyGate(
 		MinCorroboratingPeers: 1,
 	})
 
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	// Distinct remote hosts so the two peers count as independent corroborators.
 	connP := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	connW := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
@@ -6734,7 +6923,7 @@ func TestChainsyncClientRollForwardSyncObservationOrdersApplyGate(
 		MinCorroboratingPeers: 1,
 	})
 
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	// Distinct remote hosts so the two peers count as independent corroborators.
 	connA := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	connB := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
@@ -6839,7 +7028,7 @@ func TestChainsyncRejectedHeaderRemovesStagedPeerTip(t *testing.T) {
 	defer bus.Close()
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	conn := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(conn))
 	prefixHeader := newTestBlockHeader(99, 0, 0xa9)
 	prefixPoint := ocommon.NewPoint(99, prefixHeader.Hash().Bytes())
@@ -7130,7 +7319,7 @@ func TestChainsyncClientRollForwardReplaysDuplicateFromEquivalentSelectedPeerSee
 	defer bus.Close()
 
 	_, ch := bus.Subscribe(ledger.ChainsyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connA := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	connADup := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	connB := newTestConnId("127.0.0.1:6000", "2.2.2.2:3001")
@@ -7194,7 +7383,7 @@ func TestChainsyncClientRollForwardDropsDuplicateFromSameSelectedPeer(
 	defer bus.Close()
 
 	_, ch := bus.Subscribe(ledger.ChainsyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connA := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	require.True(t, state.AddClientConnId(connA))
 	selectTrackedChainsyncClient(t, state, connA)
@@ -7406,7 +7595,7 @@ func TestChainsyncClientRollForward_IneligiblePeerDoesNotPoisonDedup(
 
 	connEligible := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	connIneligible := newTestConnId("127.0.0.1:6000", "2.2.2.2:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(connEligible))
 	require.True(t, state.AddClientConnId(connIneligible))
 
@@ -7483,7 +7672,6 @@ func TestRegisterTrackedChainsyncClient_ObservabilityOnlyDoesNotConsumePool(
 	outbound, exists := state.ClientStartedAsOutbound(connObserved)
 	require.True(t, exists)
 	require.True(t, outbound)
-	require.False(t, o.isInboundChainsyncClient(connObserved))
 	require.Equal(t, 0, state.ClientConnCount())
 
 	require.True(t, o.registerTrackedChainsyncClient(connEligible, true, true))
@@ -7513,16 +7701,17 @@ func TestRegisterTrackedChainsyncClient_PromotedObservedKeepsDirection(
 	observabilityOnly, exists := state.ClientObservabilityOnly(connId)
 	require.True(t, exists)
 	require.True(t, observabilityOnly)
-	require.False(t, o.isInboundChainsyncClient(connId))
+	outbound, exists := state.ClientStartedAsOutbound(connId)
+	require.True(t, exists)
+	require.True(t, outbound)
 
 	require.True(t, o.registerTrackedChainsyncClient(connId, true, true))
 	observabilityOnly, exists = state.ClientObservabilityOnly(connId)
 	require.True(t, exists)
 	require.False(t, observabilityOnly)
-	outbound, exists := state.ClientStartedAsOutbound(connId)
+	outbound, exists = state.ClientStartedAsOutbound(connId)
 	require.True(t, exists)
 	require.True(t, outbound)
-	require.False(t, o.isInboundChainsyncClient(connId))
 }
 
 func TestHandlePeerEligibilityChangedEvent_DemotesObservedIngress(
@@ -7535,7 +7724,7 @@ func TestHandlePeerEligibilityChangedEvent_DemotesObservedIngress(
 
 	connA := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	connB := newTestConnId("127.0.0.1:6000", "2.2.2.2:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(connA))
 	require.True(t, state.AddClientConnId(connB))
 	selectTrackedChainsyncClient(t, state, connA)
@@ -7577,7 +7766,7 @@ func TestChainsyncClientRollForward_UntrackedPeerDoesNotPublishToLedger(
 	defer bus.Close()
 
 	connId := newTestConnId("127.0.0.1:6000", "3.3.3.3:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	o := newOuroboros(OuroborosConfig{
 		EventBus: bus,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
@@ -7623,7 +7812,7 @@ func TestSubscribeChainsyncResyncRewindsClientsWithoutRecycle(
 	point := ocommon.NewPoint(100, []byte("hdr"))
 	tip := ochainsync.Tip{Point: point}
 
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(connA))
 	require.True(t, state.AddClientConnId(connB))
 	state.UpdateClientTip(
@@ -7686,7 +7875,7 @@ func TestSubscribeChainsyncResyncDoesNotRecycleOnLocalRollbackWithoutPeerHistory
 	connA := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	rollbackPoint := ocommon.NewPoint(90, []byte("rollback"))
 
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(connA))
 	// Keep the tracked cursor at the rollback point so
 	// RewindTrackedClientsTo returns no connections. The local rollback
@@ -7986,7 +8175,7 @@ func TestHeaderPreviouslySeenFromOtherConnTreatsEquivalentConnIdsAsSame(
 	point := ocommon.NewPoint(100, []byte("hdr"))
 	tip := ochainsync.Tip{Point: point}
 
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(connA))
 	state.UpdateClientTip(connA, point, tip)
 
@@ -8012,7 +8201,7 @@ func TestChainsyncClientRollForward_InboundUpstreamPublishesWhenEligible(
 	defer bus.Close()
 
 	connInbound := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 
 	o := newOuroboros(OuroborosConfig{
 		EventBus: bus,
@@ -8033,7 +8222,9 @@ func TestChainsyncClientRollForward_InboundUpstreamPublishesWhenEligible(
 		observabilityOnly,
 		"eligible inbound should not be observability-only",
 	)
-	require.True(t, o.isInboundChainsyncClient(connInbound))
+	outbound, exists := state.ClientStartedAsOutbound(connInbound)
+	require.True(t, exists)
+	require.False(t, outbound)
 
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
@@ -8090,7 +8281,7 @@ func TestChainsyncClientRollForward_InboundIneligiblePeerStaysObservabilityOnly(
 	defer bus.Close()
 
 	connInbound := newTestConnId("127.0.0.1:6000", "2.2.2.2:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 
 	o := newOuroboros(OuroborosConfig{
 		EventBus: bus,
@@ -8156,7 +8347,7 @@ func TestShouldPublishChainsyncToLedger_InboundFailsClosedWithNilCallback(
 
 	connInbound := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	connOutbound := newTestConnId("127.0.0.1:6000", "2.2.2.2:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 
 	o := newOuroboros(OuroborosConfig{EventBus: bus})
 	o.chainsyncState = state
@@ -8224,10 +8415,7 @@ func TestShouldPublishChainsyncToLedger_InboundFailsClosedWithNilCallback(
 
 // TestChainsyncClientRollBackward_InboundUpstreamProcessesRollback verifies
 // that rollbacks received on an eligible inbound chainsync client are
-// forwarded to the ledger. Without the fix, isInboundChainsyncClient
-// short-circuits before reconcileChainsyncIngressAdmission and rollbacks are
-// silently dropped, so the node can't react to chain reorganisations reported
-// by a configured upstream when the relay dialed first.
+// forwarded to the ledger even when the configured upstream dialed first.
 func TestChainsyncClientRollBackward_InboundUpstreamProcessesRollback(
 	t *testing.T,
 ) {
@@ -8237,7 +8425,7 @@ func TestChainsyncClientRollBackward_InboundUpstreamProcessesRollback(
 	defer bus.Close()
 
 	connInbound := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 
 	o := newOuroboros(OuroborosConfig{
 		EventBus: bus,
@@ -8310,7 +8498,7 @@ func newFindIntersectTestOuroboros(t *testing.T) *Ouroboros {
 		Logger:   logger,
 	})
 	installTestLedger(o, ledgerState)
-	o.chainsyncState = dchainsync.NewState(bus, ledgerState)
+	o.chainsyncState = dchainsync.NewStateWithConfig(bus, ledgerState, dchainsync.DefaultConfig())
 	return o
 }
 
@@ -8402,7 +8590,7 @@ func TestChainsyncClientRollBackwardUpdatesTrackedClient(t *testing.T) {
 		t.Run(fmt.Sprint(origin), func(t *testing.T) {
 			bus := event.NewEventBus(nil, nil)
 			defer bus.Close()
-			state := dchainsync.NewState(bus, nil)
+			state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 			connID := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 			require.True(t, state.AddClientConnId(connID))
 			previous := ocommon.NewPoint(100, []byte("previous"))
@@ -8476,7 +8664,7 @@ func TestChainsyncClientRollForwardWaitsForEagernessLimitBeforeLedger(
 
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	require.True(t, state.AddClientConnId(conn))
 
@@ -8568,7 +8756,7 @@ func TestChainsyncClientRollForwardEagernessWaitErrorWithholdsHeader(
 	defer bus.Close()
 
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6000", "1.1.1.1:3001")
 	require.True(t, state.AddClientConnId(conn))
 
@@ -8763,7 +8951,7 @@ func TestChainsyncClientRollForwardWithholdsWallClockStalePeer(t *testing.T) {
 		},
 		DisableEventSubscriptions: true,
 	})
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	stale := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	fresh := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
 	require.True(t, state.AddClientConnId(stale))
@@ -8991,7 +9179,7 @@ func TestChainsyncRejectedHeaderOfReplacedCursorParksNoRecovery(t *testing.T) {
 	defer bus.Close()
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	conn := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, state.AddClientConnId(conn))
 	header := newTestBlockHeader(100, 1, 0xaa)
 	tip := ochainsync.Tip{

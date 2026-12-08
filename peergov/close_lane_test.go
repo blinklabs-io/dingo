@@ -39,14 +39,11 @@ func closeLaneConnId(port int) ouroboros.ConnectionId {
 // governor pass holds its lock. A close the governor never sees leaves its
 // peer hot on a dead connection for good: nothing redials it, and its dial
 // worker stops because the peer still has a client connection.
-//
-// Not t.Parallel: shortens the process-wide subscriber delivery timeout.
 func TestConnectionClosedEventsSurviveGovernorLockBacklog(t *testing.T) {
-	restore := event.SetChannelDeliveryTimeoutForTesting(10 * time.Millisecond)
-	t.Cleanup(restore)
+	t.Parallel()
 
 	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(func() { bus.Stop() })
+	t.Cleanup(func() { bus.Close() })
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          bus,
@@ -91,7 +88,7 @@ func TestConnectionClosedEventsSurviveGovernorLockBacklog(t *testing.T) {
 	// up; a blocking one is still waiting for the lock when this returns.
 	select {
 	case <-backlogDone:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(event.RemoteDeliverTimeout + 500*time.Millisecond):
 	}
 	pg.mu.Unlock()
 

@@ -80,7 +80,7 @@ func leiosBasisCertifier(
 	}
 	block.BlockHeader.LeiosHeaderExtension = []cbor.RawMessage{
 		leiosTestRaw(t, true),
-		cbor.RawMessage{0xf6},
+		{0xf6},
 	}
 	block.BlockBody.LeiosCertificate = &dijkstra.DijkstraLeiosCertificate{
 		Signers:             []byte{0x80},
@@ -109,7 +109,7 @@ func leiosBasisCertifier(
 }
 
 func leiosBasisSetTip(ls *LedgerState, block gledger.Block) {
-	ls.SetTipForTesting(ochainsync.Tip{
+	setTestLedgerTip(ls, ochainsync.Tip{
 		Point: ocommon.Point{
 			Slot: block.SlotNumber(),
 			Hash: block.Hash().Bytes(),

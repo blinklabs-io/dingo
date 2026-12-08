@@ -39,8 +39,9 @@ type PoolRelay struct {
 	Port     uint
 	// PoolKeyHash identifies the pool that registered this relay.
 	PoolKeyHash []byte
-	// Stake is the delegated stake, in lovelace, of the pool owning the
-	// relay. StakeKnown reports whether the lookup succeeded.
+	// Stake is the stake, in lovelace, the ledger's pool distribution gives
+	// the pool owning the relay. StakeKnown reports whether the lookup
+	// succeeded.
 	Stake uint64
 	// StakeKnown distinguishes a successful zero-stake lookup from absent data.
 	StakeKnown bool
@@ -64,9 +65,10 @@ type PoolRelayProvider struct {
 	eventBus *event.EventBus
 	subID    event.EventSubscriberId
 
-	// stakeByPools returns delegated stake keyed by pool key hash. It is a
-	// field so a test can make the lookup fail, which the database does not
-	// do on demand.
+	// stakeByPools returns pool-distribution stake keyed by pool key hash,
+	// with an entry only for each pool asked about that the distribution
+	// holds. It is a field so a test can make the lookup fail, which the
+	// database does not do on demand.
 	stakeByPools func(
 		ctx context.Context,
 		poolKeyHashes [][]byte,
@@ -103,10 +105,25 @@ func NewPoolRelayProvider(
 		ctx context.Context,
 		poolKeyHashes [][]byte,
 	) (map[string]uint64, error) {
-		stakes, _, err := ledgerState.ledgerDB().GetStakeByPools(
-			ctx, poolKeyHashes, nil,
-		)
-		return stakes, err
+		// Peers are weighed by the pool distribution GetLedgerPeerSnapshot
+		// reports, as the reference node's ledger peer selection weighs
+		// them.
+		if err := ledgerState.WaitEpochBoundaryJob(ctx); err != nil {
+			return nil, err
+		}
+		txn, release := ledgerState.readTxn(ctx, nil)
+		defer release()
+		distribution, err := ledgerState.ledgerPeerPoolStake(txn)
+		if err != nil {
+			return nil, err
+		}
+		stakes := make(map[string]uint64, len(poolKeyHashes))
+		for _, pkh := range poolKeyHashes {
+			if stake, ok := distribution[string(pkh)]; ok {
+				stakes[string(pkh)] = stake
+			}
+		}
+		return stakes, nil
 	}
 	if eventBus != nil {
 		provider.subID = eventBus.SubscribeFunc(
@@ -165,6 +182,12 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 	result := make([]PoolRelay, 0, len(relays))
 	for _, relay := range relays {
 		_, known := stakes[string(relay.PoolKeyHash)]
+		// The reference node takes ledger peers only from pools in the pool
+		// distribution, so a pool outside it is no peer at any weight. After
+		// a failed lookup membership is unknown and every relay is kept.
+		if err == nil && !known {
+			continue
+		}
 		pr := PoolRelay{
 			Hostname: relay.Hostname,
 			Port:     relay.Port,
@@ -172,11 +195,11 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 				[]byte(nil), relay.PoolKeyHash...,
 			),
 			Stake:      stakes[string(relay.PoolKeyHash)],
-			StakeKnown: known && err == nil,
-			// The relay row stores no relay type, so a hostname with no port
-			// is treated as MultiHostName. A SingleHostName registered with
-			// a null port matches too; its SRV lookup finds nothing and it
-			// falls back to the default port it would have dialed anyway.
+			StakeKnown: known,
+			// A hostname with no port is looked up as an SRV record whether
+			// it was registered as a MultiHostName or as a SingleHostName
+			// with a null port: the reference node's ledger peer selection
+			// treats both as SRV domains.
 			IsMultiHost: relay.Hostname != "" &&
 				relay.Port == 0 &&
 				relay.Ipv4 == nil &&
@@ -203,7 +226,7 @@ func (p *PoolRelayProvider) GetPoolRelays(ctx context.Context) (
 	return copyPoolRelays(result), nil
 }
 
-// lookupStake batch-fetches the delegated stake of every pool owning one of
+// lookupStake batch-fetches the pool-distribution stake of every pool owning one of
 // relays. The returned map is nil on error.
 func (p *PoolRelayProvider) lookupStake(
 	ctx context.Context,

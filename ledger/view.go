@@ -115,10 +115,6 @@ type LedgerView struct {
 	// outlives a MIR write would answer from stale totals. Never shared
 	// across views.
 	mirPending *mirPendingState
-	// onMIRCertsLoad, when non-nil, is called each time the view reads the
-	// stored MIR certificates. It is a
-	// test hook that makes the one-read-per-view contract observable.
-	onMIRCertsLoad func()
 	// prefetchedUtxos holds the live UTxOs a block's transactions reference,
 	// resolved with one batch query before the first transaction is
 	// validated (see prefetchBlockUtxos). It is owned by block application,
@@ -490,9 +486,6 @@ func isNilPointer(v any) bool {
 // transfers. Rewards without an amount carry no credential credit and are
 // skipped.
 func (lv *LedgerView) loadMIRPending() (*mirPendingState, error) {
-	if lv.onMIRCertsLoad != nil {
-		lv.onMIRCertsLoad()
-	}
 	effects, err := lv.ledgerDB().GetMIRCertsInSlotRange(
 		lv.EvaluationContext(), lv.epochStartSlot, math.MaxInt64, lv.txn,
 	)
@@ -630,12 +623,28 @@ var _ eras.ByronProtocolParametersProvider = (*LedgerView)(nil)
 // which is exactly why it has to be a compile error here.
 var _ lcommon.StakeCredentialDepositState = (*LedgerView)(nil)
 
-var _ lcommon.DijkstraBlsProofDomainState = (*LedgerView)(nil)
+var (
+	_ lcommon.DijkstraBlsProofDomainState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraBlsKeyEncodingState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraHeaderHashEncodingState = (*LedgerView)(nil)
+)
 
 // DijkstraBlsProofDomain returns the immutable pool-proof policy shared by
 // block application, mempool validation, and transaction evaluation.
 func (lv *LedgerView) DijkstraBlsProofDomain() lcommon.DijkstraBlsProofDomain {
 	return lv.ls.config.DijkstraBlsProofDomain
+}
+
+// DijkstraBlsKeyEncoding returns the immutable pool-key encoding shared by
+// block application, mempool validation, and transaction evaluation.
+func (lv *LedgerView) DijkstraBlsKeyEncoding() lcommon.DijkstraBlsKeyEncoding {
+	return lv.ls.config.DijkstraBlsKeyEncoding
+}
+
+// DijkstraHeaderHashEncoding returns the immutable header identity used by
+// header validation and predecessor-link checks.
+func (lv *LedgerView) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	return lv.ls.config.DijkstraHeaderHashEncoding
 }
 
 func (lv *LedgerView) NetworkId() uint {
@@ -973,16 +982,136 @@ func (lv *LedgerView) PoolCurrentState(
 				"decode stored pool registration: %w", err,
 			)
 		}
+		if err := lv.restoreRegistrationFields(currentReg, &regs[0]); err != nil {
+			return nil, nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
 	}
 	return currentReg, status.RetirementEpoch, nil
 }
 
+// PoolPendingParameters returns the parameters a pool registered in the
+// view's current epoch that replace the epoch-effective ones at the next
+// boundary, or nil when the pool has none. It is the node's view of the
+// reference's future stake pool parameters: a pool first registered in this
+// epoch is already in force and has nothing pending, and a registration added
+// after the epoch-effective one is pending. Registrations are told apart by
+// their added slot because the in-memory pool set carries no row identity.
+func (lv *LedgerView) PoolPendingParameters(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	pool, err := lv.ledgerDB().GetPool(
+		lv.EvaluationContext(), pkh, false, lv.txn,
+	)
+	if err != nil {
+		if errors.Is(err, models.ErrPoolNotFound) {
+			return nil, nil
+		}
+		return nil, lv.storageFault("get pool: %w", err)
+	}
+	if pool == nil {
+		return nil, nil
+	}
+	latest, _, _, ok := latestPoolRegistration(pool)
+	if !ok || latest.AddedSlot < lv.epochStartSlot {
+		return nil, nil
+	}
+	effective, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash{pkh},
+		lv.epochStartSlot,
+		lv.committeeEpoch,
+		math.MaxInt64,
+		lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"get epoch-effective pool registration: %w", err,
+		)
+	}
+	if len(effective) == 0 || latest.AddedSlot < effective[0].AddedSlot {
+		return nil, nil
+	}
+	cert, err := poolRegistrationCertificate(
+		&models.Pool{PoolKeyHash: pkh.Bytes()}, latest,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"decode stored pending pool registration: %w", err,
+		)
+	}
+	if err := lv.restoreRegistrationFields(cert, latest); err != nil {
+		return nil, lv.storageFault(
+			"restore stored pending pool registration: %w", err,
+		)
+	}
+	if latest.AddedSlot == effective[0].AddedSlot {
+		// Registrations in one slot cannot be ordered by slot, and the epoch
+		// query's row carries no certificate order. The latest row is pending
+		// only when it is not the row in force.
+		inForce, err := poolRegistrationCertificate(
+			&models.Pool{PoolKeyHash: pkh.Bytes()}, &effective[0],
+		)
+		if err != nil {
+			return nil, lv.storageFault(
+				"decode stored pool registration: %w", err,
+			)
+		}
+		if err := lv.restoreRegistrationFields(inForce, &effective[0]); err != nil {
+			return nil, lv.storageFault(
+				"restore stored pool registration: %w", err,
+			)
+		}
+		pendingCbor, pendingErr := cbor.Encode(cert)
+		inForceCbor, inForceErr := cbor.Encode(inForce)
+		if pendingErr != nil || inForceErr != nil {
+			return nil, lv.storageFault(
+				"encode pool registration: %w",
+				errors.Join(pendingErr, inForceErr),
+			)
+		}
+		if bytes.Equal(pendingCbor, inForceCbor) {
+			return nil, nil
+		}
+	}
+	return cert, nil
+}
+
+// restoreRegistrationFields sets what poolRegistrationCertificate leaves out
+// of a stored registration: the reward account's credential type, with this
+// network's id because the row keeps none, and the Leios key.
+func (lv *LedgerView) restoreRegistrationFields(
+	cert *lcommon.PoolRegistrationCertificate,
+	reg *models.PoolRegistration,
+) error {
+	var networkID uint
+	if lv.ls.config.CardanoNodeConfig != nil {
+		networkID = lv.NetworkId()
+	}
+	if err := cert.SetRewardAccountCredential(
+		lcommon.Credential{
+			CredType:   uint(reg.RewardAccountCredentialTag),
+			Credential: lcommon.CredentialHash(cert.RewardAccount),
+		},
+		networkID,
+	); err != nil {
+		return err
+	}
+	if len(reg.LeiosKeyPublic) > 0 {
+		cert.LeiosKey = &lcommon.LeiosKey{
+			PublicKey:       slices.Clone(reg.LeiosKeyPublic),
+			PossessionProof: slices.Clone(reg.LeiosKeyPossessionProof),
+		}
+	}
+	return nil
+}
+
 // latestPoolRegistration selects the pool's most recent registration row,
-// returning its slot, certificate ID, and stable registration index alongside
-// it.
+// returning its slot and certificate ID alongside it.
 func latestPoolRegistration(
 	pool *models.Pool,
-) (reg *models.PoolRegistration, slot uint64, certID uint, registrationIndex uint, ok bool) {
+) (reg *models.PoolRegistration, slot uint64, certID uint, ok bool) {
+	var registrationIndex uint
 	var latestIdx int
 	for i, candidate := range pool.Registration {
 		// Use CertificateID for deterministic disambiguation when slots are equal
@@ -997,9 +1126,9 @@ func latestPoolRegistration(
 		}
 	}
 	if len(pool.Registration) == 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, false
 	}
-	return &pool.Registration[latestIdx], slot, certID, registrationIndex, true
+	return &pool.Registration[latestIdx], slot, certID, true
 }
 
 // PoolLatestEvents returns a pool's latest registration and the target epoch
@@ -1008,7 +1137,7 @@ func latestPoolRegistration(
 // CertificateID), not the largest epoch: a later retirement replaces the
 // prior schedule even when it moves the target earlier.
 func PoolLatestEvents(pool *models.Pool) (*models.PoolRegistration, *uint64) {
-	latest, regSlot, regCertID, _, hasReg := latestPoolRegistration(pool)
+	latest, regSlot, regCertID, hasReg := latestPoolRegistration(pool)
 	var pending *uint64
 	var retIdx int
 	var retSlot uint64
@@ -1072,27 +1201,9 @@ func poolRegistrationCertificate(
 		)
 	}
 	for _, relay := range reg.Relays {
-		r := lcommon.PoolRelay{}
-		if relay.Type != nil {
-			r.Type = *relay.Type
-		}
-		if relay.Port != 0 {
-			port := uint32(relay.Port) // #nosec G115
-			r.Port = &port
-		}
-		if relay.Hostname != "" {
-			if relay.Type == nil {
-				r.Type = lcommon.PoolRelayTypeSingleHostName
-				if relay.Port == 0 {
-					r.Type = lcommon.PoolRelayTypeMultiHostName
-				}
-			}
-			hostname := relay.Hostname
-			r.Hostname = &hostname
-		} else if relay.Ipv4 != nil || relay.Ipv6 != nil {
-			r.Type = lcommon.PoolRelayTypeSingleHostAddress
-			r.Ipv4 = relay.Ipv4
-			r.Ipv6 = relay.Ipv6
+		r, err := relay.LedgerRelay()
+		if err != nil {
+			return nil, err
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
@@ -3346,7 +3457,7 @@ func (lv *LedgerView) GetDRepVotingPower(
 	}
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// governance.LoadDRepVotingState uses for ratification and the
+	// governance uses for ratification and the
 	// Blockfrost adapter's DRep voting-power reads (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		lv.EvaluationContext(),
@@ -3377,60 +3488,4 @@ func (lv *LedgerView) GetCommitteeAuthorizedCount() (int, error) {
 		return 0, lv.storageFault("get committee authorized count: %w", err)
 	}
 	return count, nil
-}
-
-// IsCommitteeThresholdMet checks whether a committee vote threshold is met.
-// Returns true if yesVotes / totalActiveMembers >= threshold.
-//
-// Edge cases per CIP-1694:
-//   - If yesVotes or totalActiveMembers is negative, returns false
-//   - If totalActiveMembers is 0, the threshold is trivially met (no committee
-//     means no committee can block)
-//   - If threshold numerator is 0, any vote count satisfies it
-//   - If threshold denominator is 0, this is treated as an error condition
-//     and returns false
-func IsCommitteeThresholdMet(
-	yesVotes int,
-	totalActiveMembers int,
-	thresholdNumerator uint64,
-	thresholdDenominator uint64,
-) bool {
-	// Guard against negative inputs
-	if yesVotes < 0 || totalActiveMembers < 0 {
-		return false
-	}
-
-	// No active committee members means the threshold is trivially met.
-	// Per CIP-1694, if the committee is in a no-confidence state (empty),
-	// committee votes are not required.
-	if totalActiveMembers == 0 {
-		return true
-	}
-
-	// Zero threshold is always satisfied
-	if thresholdNumerator == 0 {
-		return true
-	}
-
-	// Invalid threshold (zero denominator) - treat as not met
-	if thresholdDenominator == 0 {
-		return false
-	}
-
-	// Use cross-multiplication to avoid floating point:
-	// yesVotes / totalActiveMembers >= numerator / denominator
-	// is equivalent to:
-	// yesVotes * denominator >= numerator * totalActiveMembers
-	//
-	// Use math/big.Int to avoid uint64 overflow on large values.
-	lhs := new(big.Int).Mul(
-		big.NewInt(int64(yesVotes)),
-		new(big.Int).SetUint64(thresholdDenominator),
-	)
-	rhs := new(big.Int).Mul(
-		new(big.Int).SetUint64(thresholdNumerator),
-		big.NewInt(int64(totalActiveMembers)),
-	)
-
-	return lhs.Cmp(rhs) >= 0
 }

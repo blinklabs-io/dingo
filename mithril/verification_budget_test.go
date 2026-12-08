@@ -117,9 +117,9 @@ func TestVerifyCertificateChainLengthCap(t *testing.T) {
 	run := func(maxCertificates int) error {
 		budget := newCertificateChainBudget()
 		budget.maxCertificates = maxCertificates
-		_, err := verifyCertificateChain(
+		_, err := verifyCertificateChainAnchored(
 			context.Background(), client, leaf,
-			VerificationModeStructural, budget,
+			VerificationModeStructural, budget, nil,
 		)
 		return err
 	}
@@ -137,9 +137,9 @@ func TestVerifyCertificateChainCumulativeByteBudget(t *testing.T) {
 	run := func(maxBytes int64) error {
 		budget := newCertificateChainBudget()
 		budget.maxBytes = maxBytes
-		_, err := verifyCertificateChain(
+		_, err := verifyCertificateChainAnchored(
 			context.Background(), client, leaf,
-			VerificationModeStructural, budget,
+			VerificationModeStructural, budget, nil,
 		)
 		return err
 	}
@@ -161,14 +161,18 @@ func TestVerifyCertificateChainSignerCountCap(t *testing.T) {
 	t.Parallel()
 
 	client, leaf, _ := budgetChain(t, 1, stmMaxSigners)
-	_, err := VerifyCertificateChainWithMode(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(), client, leaf, VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err, "signers exactly at the cap are accepted")
 
 	client, leaf, _ = budgetChain(t, 1, stmMaxSigners+1)
-	_, err = VerifyCertificateChainWithMode(
+	_, err = verifyCertificateChainAnchored(
 		context.Background(), client, leaf, VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.ErrorIs(t, err, errCertificateChainBudget)
 	require.Contains(t, err.Error(), "signers")
@@ -181,9 +185,9 @@ func TestVerifyCertificateChainCumulativeSignerCountCap(t *testing.T) {
 	run := func(maxSigners int) error {
 		budget := newCertificateChainBudget()
 		budget.maxSigners = maxSigners
-		_, err := verifyCertificateChain(
+		_, err := verifyCertificateChainAnchored(
 			context.Background(), client, leaf,
-			VerificationModeStructural, budget,
+			VerificationModeStructural, budget, nil,
 		)
 		return err
 	}
@@ -269,8 +273,9 @@ func TestGetCertificateBodyLimit(t *testing.T) {
 	)
 	require.ErrorIs(t, err, errCertificateChainBudget)
 
-	_, err = serve(body(maxCertificateBytes+1)).GetCertificate(
-		context.Background(), "h",
+	_, err = verifyCertificateChainAnchored(
+		context.Background(), serve(body(maxCertificateBytes+1)), "h",
+		VerificationModeStructural, newCertificateChainBudget(), nil,
 	)
 	require.ErrorIs(t, err, errCertificateChainBudget)
 }
@@ -455,9 +460,9 @@ func TestVerifyCertificateChainChargesSTMWorkToChainBudget(t *testing.T) {
 	run := func(spent uint64) error {
 		budget := newCertificateChainBudget()
 		budget.work = spent
-		_, err := verifyCertificateChain(
+		_, err := verifyCertificateChainAnchored(
 			context.Background(), client, cert.Hash,
-			VerificationModeSTM, budget,
+			VerificationModeSTM, budget, nil,
 		)
 		return err
 	}

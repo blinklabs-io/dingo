@@ -28,8 +28,8 @@ import (
 // the epoch it was announced in. An announcement nobody voted for has none.
 func TestVoteManagerAnnouncementVotes(t *testing.T) {
 	t.Parallel()
-	fixture := newManagerFixture(t)
 	const slot = 500
+	fixture := newManagerFixture(t, currentVoteSlot(slot))
 	rbHash := lcommon.NewBlake2b256([]byte("announcing-rb"))
 	otherRbHash := lcommon.NewBlake2b256([]byte("other-announcing-rb"))
 	ebHash := lcommon.NewBlake2b256([]byte("announced-eb"))
@@ -94,8 +94,8 @@ func TestVoteManagerAnnouncementVotesUnknownWithoutCommittee(t *testing.T) {
 // no announcing block, count for the announcement of that endorser block.
 func TestVoteManagerAnnouncementVotesCountsLegacyVotes(t *testing.T) {
 	t.Parallel()
-	fixture := newManagerFixture(t)
 	const slot = 500
+	fixture := newManagerFixture(t, currentVoteSlot(slot))
 	rbHash := lcommon.NewBlake2b256([]byte("legacy-announcing-rb"))
 	ebHash := lcommon.NewBlake2b256([]byte("legacy-announced-eb"))
 	fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)

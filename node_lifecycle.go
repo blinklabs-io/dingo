@@ -223,15 +223,28 @@ func (n *Node) quiesceComponentStops() []namedStop {
 			stop: mgr.Stop,
 		})
 	}
+	if n.historyExpiry != nil {
+		stops = append(stops, namedStop{
+			name: "history expiry",
+			stop: func() error {
+				return n.historyExpiry.Stop(context.Background())
+			},
+		})
+	}
+	if n.storageFeatureBackfill.Load() != nil {
+		stops = append(stops, namedStop{
+			name: "storage feature backfill",
+			stop: func() error {
+				ctx, cancel := context.WithTimeout(
+					context.Background(), n.configuredShutdownTimeout(),
+				)
+				defer cancel()
+				return n.stopStorageFeatureBackfill(ctx)
+			},
+		})
+	}
 	return stops
 }
-
-// componentStopsForQuiesce is (*Node).quiesceComponentStops, indirected
-// through a variable so a quiesce-level test can inject a stop that blocks
-// until released -- the same indirection syncDataDirParent uses for fsync
-// failures. None of these components can be made to block from outside, so
-// without it the escalation path could only be exercised below quiesce.
-var componentStopsForQuiesce = (*Node).quiesceComponentStops
 
 // stopWithDeadline runs a component's Stop and waits at most d for it to
 // return.
@@ -313,14 +326,23 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// what a quiesce-level test asserts against, and a call site that went
 	// back to a direct Stop would drop out of it.
 	deadline, _ := ctx.Deadline()
-	for _, cs := range componentStopsForQuiesce(n) {
+	historyExpiryDrainConfirmed := true
+	for _, cs := range n.quiesceComponentStops() { //nolint:contextcheck // each stop is bounded by stopWithDeadline, not this call's context
 		if cs.name == "block producer credentials" &&
 			errors.Is(err, errStorageDrainUnconfirmed) {
+			continue
+		}
+		if cs.name == "storage feature backfill" &&
+			!historyExpiryDrainConfirmed {
 			continue
 		}
 		if stopErr := stopWithDeadline(
 			max(time.Until(deadline), 0), cs.name, cs.stop,
 		); stopErr != nil {
+			if cs.name == "history expiry" &&
+				errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				historyExpiryDrainConfirmed = false
+			}
 			err = errors.Join(err, stopErr)
 		}
 	}
@@ -410,14 +432,6 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			)
 		}
 	}
-	if n.historyExpiry != nil {
-		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
-			err = errors.Join(
-				err,
-				fmt.Errorf("history expiry shutdown: %w", stopErr),
-			)
-		}
-	}
 	if n.committeeAuthSync != nil {
 		if stopErr := n.committeeAuthSync.Stop(ctx); stopErr != nil {
 			err = errors.Join(
@@ -460,6 +474,14 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			err = errors.Join(
 				err,
 				fmt.Errorf("mcp API shutdown: %w", stopErr),
+			)
+		}
+		if stopErr := n.pluginHost.StopCapability(
+			ctx, plugin.CapabilityAPIOgmios,
+		); stopErr != nil {
+			err = errors.Join(
+				err,
+				fmt.Errorf("ogmios API shutdown: %w", stopErr),
 			)
 		}
 	}
@@ -610,6 +632,9 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// The IndexerDB reads blocks through the ledger database's blob store, so
 	// it closes first.
 	if closeErr := n.closeIndexerDatabase(); closeErr != nil {
+		err = errors.Join(err, closeErr)
+	}
+	if closeErr := n.closeStorageFeatureStores(); closeErr != nil {
 		err = errors.Join(err, closeErr)
 	}
 
@@ -768,6 +793,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 			BlockDownloadAllowedHosts:          n.config.barkBlockDownloadHosts,
 			BlockDownloadAllowPrivateAddresses: n.config.barkBlockDownloadAllowPrivateAddresses,
 			MaxBlockSize:                       state.MaxBlockSize,
+			HeaderHashEncoding:                 state.DijkstraHeaderHashEncoding,
 			HTTPClient: &http.Client{
 				Timeout: 30 * time.Second,
 			},
@@ -785,13 +811,6 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err := refuseHistoryExpiryOverImmutable(n.config, n.db); err != nil {
 		return err
 	}
-	if n.config.historyExpiry.Enabled {
-		n.historyExpiry = n.newHistoryExpiryPruner()
-		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf("failed to restart history expiry: %w", err)
-		}
-	}
-
 	// Unconditional and independent of history expiry: see the matching
 	// comment in node.go's startup path.
 	n.committeeAuthSync = committeeauth.NewSyncer(committeeauth.SyncerConfig{
@@ -879,6 +898,15 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		return fmt.Errorf("failed to restart ledger: %w", err)
 	}
 	n.publishStartedLedgerState()
+	if err := n.startStorageFeatureBackfill(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf("failed to restart storage feature backfill: %w", err)
+	}
+	if n.config.historyExpiry.Enabled {
+		n.historyExpiry = n.newHistoryExpiryPruner()
+		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf("failed to restart history expiry: %w", err)
+		}
+	}
 
 	if err := n.snapshotMgr.CaptureGenesisSnapshot(ctx); err != nil {
 		if err := n.handleGenesisSnapshotError(err); err != nil {
@@ -1090,8 +1118,8 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 }
 
 // reinitializeAPIServers rebuilds the optional, storage-mode/config-gated API
-// servers (utxorpc, midnightServer, blockfrostAPI, kupoAPI, meshAPI,
-// offchainMetadataFetcher), matching Run()'s gating exactly. The Bark blob-
+// servers (UTxO RPC, Midnight, Blockfrost, Kupo, Mesh, MCP, Ogmios, and
+// the off-chain metadata fetcher), matching Run()'s gating exactly. The Bark blob-
 // store client (n.config.barkBaseUrl) is handled in reinitializeCoreStorage
 // since it wires directly onto n.db, not a separate server object.
 //
@@ -1283,6 +1311,9 @@ func (n *Node) reinitializeAPIServers() error {
 			return fmt.Errorf("recreate mcp API server: %w", err)
 		}
 	}
+	if _, err := n.startOgmiosAPI(); err != nil {
+		return err
+	}
 
 	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {
 		fetcher, err := offchainmetadata.New(
@@ -1374,8 +1405,9 @@ func (n *Node) reinitializeBlockProducer() (retErr error) {
 // own one-time resolution.
 func (n *Node) storageSelections() internalplugins.StorageSelections {
 	return internalplugins.StorageSelections{
-		Blob:     n.config.pluginSelections[plugin.CapabilityStorageBlob],
-		Metadata: n.config.pluginSelections[plugin.CapabilityStorageMetadata],
+		Blob:      n.config.pluginSelections[plugin.CapabilityStorageBlob],
+		Immutable: n.config.pluginSelections[plugin.CapabilityStorageImmutable],
+		Metadata:  n.config.pluginSelections[plugin.CapabilityStorageMetadata],
 		IndexerDB: n.hasIndexerDB() ||
 			(n.config.cfg != nil && n.config.cfg.ServerCoreNamespace),
 	}
@@ -1425,6 +1457,9 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 		}},
 		{"indexer database", func() error {
 			return n.openIndexerWriter(ctx)
+		}},
+		{"storage feature database", func() error {
+			return n.openStorageFeatureStores(ctx)
 		}},
 		{"midnight indexer", n.reinitializeMidnightIndexer},
 		{"background managers", func() error {
@@ -1674,8 +1709,8 @@ func (n *Node) Restore(
 	// Quiesce and close this node's own storage BEFORE any restore work
 	// touches either the staging directory or (for a client/server
 	// metadata backend) the live remote database, not after: unlike
-	// file-based blob/metadata storage, where lifecycle.Restore below only
-	// ever writes into the isolated stagingDir and the live data directory
+	// file-based blob/metadata storage, where RestoreRecoverable writes
+	// into the isolated stagingDir and the live data directory
 	// is untouched until swapInRestoredDataDir runs, a Resettable provider
 	// (postgres/mysql) has no such staging copy -- its connection config
 	// always points at the one real, already-configured database
@@ -1902,11 +1937,6 @@ const (
 	restoreStagingSuffix   = ".restore-staging"
 )
 
-// syncDataDirParent is fsyncdir.Sync, indirected through a variable so
-// tests can inject a sync failure at any of swapInRestoredDataDir's three
-// call sites without needing real filesystem-level fault injection.
-var syncDataDirParent = fsyncdir.Sync
-
 // swapInRestoredDataDir atomically replaces n.config.dataDir with
 // stagingDir (both must be on the same filesystem for the renames to be
 // atomic), keeping the original data around as a same-directory backup at
@@ -1945,60 +1975,53 @@ func (n *Node) swapInRestoredDataDir(
 	if err := os.Rename(dataDir, backupDir); err != nil {
 		return "", fmt.Errorf("move aside current data directory: %w", err)
 	}
-	if err := syncDataDirParent(parentDir); err != nil {
+	if err := fsyncdir.Sync(parentDir); err != nil {
 		// dataDir was already renamed to backupDir above -- unlike the
 		// rename itself failing, dataDir is NOT left in place here, so
 		// the caller's usual "swap failed, dataDir still holds the
 		// original, safe to resume on it" assumption does not hold
 		// unless this rollback actually succeeds. Roll back immediately
 		// rather than returning an ordinary error with dataDir absent.
-		if rbErr := os.Rename(backupDir, dataDir); rbErr != nil {
-			return "", fmt.Errorf(
-				"%w: sync %q after moving aside current data directory: %w (rollback also failed: %w; original data preserved at %q)",
-				errRestoreSwapUnrecoverable,
-				parentDir,
-				err,
-				rbErr,
-				backupDir,
-			)
-		}
-		if syncErr := syncDataDirParent(parentDir); syncErr != nil {
-			return "", fmt.Errorf(
-				"sync %q after moving aside current data directory: %w (rolled back, but sync after rollback failed too: %w)",
-				parentDir,
-				err,
-				syncErr,
-			)
-		}
-		return "", fmt.Errorf(
+		cause := fmt.Errorf(
 			"sync %q after moving aside current data directory: %w",
 			parentDir, err,
 		)
+		return "", rollbackRestoreSwap(dataDir, backupDir, backupDir, cause)
 	}
 	if err := os.Rename(stagingDir, dataDir); err != nil {
-		if rbErr := os.Rename(backupDir, dataDir); rbErr != nil {
-			return "", fmt.Errorf(
-				"%w: activate restored data directory: %w (rollback also failed: %w; restored data preserved at %q)",
-				errRestoreSwapUnrecoverable,
-				err,
-				rbErr,
-				stagingDir,
-			)
-		}
-		if syncErr := syncDataDirParent(parentDir); syncErr != nil {
-			return "", fmt.Errorf(
-				"activate restored data directory: %w (rolled back, but sync %q after rollback failed: %w)",
-				err,
-				parentDir,
-				syncErr,
-			)
-		}
-		return "", fmt.Errorf("activate restored data directory: %w", err)
+		cause := fmt.Errorf("activate restored data directory: %w", err)
+		return "", rollbackRestoreSwap(dataDir, backupDir, stagingDir, cause)
 	}
-	if err := syncDataDirParent(parentDir); err != nil {
+	return confirmRestoreSwap(parentDir, backupDir, fsyncdir.Sync(parentDir))
+}
+
+// rollbackRestoreSwap reinstates the original directory after its rename has
+// succeeded and the restored data has not yet been activated.
+func rollbackRestoreSwap(dataDir, backupDir, preservedDir string, cause error) error {
+	if err := os.Rename(backupDir, dataDir); err != nil {
+		return fmt.Errorf(
+			"%w: %w (rollback also failed: %w; data preserved at %q)",
+			errRestoreSwapUnrecoverable, cause, err, preservedDir,
+		)
+	}
+	parentDir := filepath.Dir(dataDir)
+	if err := fsyncdir.Sync(parentDir); err != nil {
+		return fmt.Errorf(
+			"%w (rolled back, but sync %q after rollback failed: %w)",
+			cause, parentDir, err,
+		)
+	}
+	return cause
+}
+
+// confirmRestoreSwap classifies a failed parent sync after activation. The
+// caller must preserve the backup while the new directory's durability is
+// unconfirmed.
+func confirmRestoreSwap(parentDir, backupDir string, syncErr error) (string, error) {
+	if syncErr != nil {
 		return backupDir, fmt.Errorf(
 			"%w: sync %q after activating restored data directory: %w",
-			errRestoreSwapActivated, parentDir, err,
+			errRestoreSwapActivated, parentDir, syncErr,
 		)
 	}
 	return backupDir, nil
@@ -2125,6 +2148,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			cfg.NetworkMagic = n.config.networkMagic
 			cfg.StartEra = n.config.startEra
 			cfg.Plugins.Storage.Blob = n.config.pluginSelections[plugin.CapabilityStorageBlob]
+			cfg.Plugins.Storage.Immutable = n.config.pluginSelections[plugin.CapabilityStorageImmutable]
 			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
 			return storageadopt.AdoptStagedAPI(
 				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,
@@ -2397,25 +2421,16 @@ func (n *Node) Truncate(
 		}
 		defer closeSet() //nolint:errcheck // the set is closed after its rollback committed
 
-		// Test seam: the truncated state before sync resumes, which on a
-		// live network refetches the removed blocks within milliseconds.
-		truncated := func(removed uint64, err error) (uint64, error) {
-			if err == nil && n.afterTruncate != nil {
-				n.afterTruncate(tmpDB)
-			}
-			return removed, err
-		}
-
 		if pending, pendingErr := lifecycle.GetPendingTruncate(tmpDB); pendingErr != nil {
 			return 0, pendingErr
 		} else if pending != nil {
-			return truncated(lifecycle.Truncate(
+			return lifecycle.Truncate(
 				ctx,
 				tmpDB,
 				models.Block{},
 				0,
 				setOpts...,
-			))
+			)
 		}
 
 		block, err := dblifecycle.ResolveTarget(ctx, tmpDB, target)
@@ -2431,20 +2446,13 @@ func (n *Node) Truncate(
 				"%w: %w", lifecycle.ErrTruncateNotStarted, err,
 			)
 		}
-		// Test seam: the one boundary a crash between the two truncate steps
-		// can fall on.
-		if n.afterIndexerRollback != nil {
-			if err := n.afterIndexerRollback(); err != nil {
-				return 0, err
-			}
-		}
-		return truncated(lifecycle.Truncate(
+		return lifecycle.Truncate(
 			ctx,
 			tmpDB,
 			block,
 			0,
 			setOpts...,
-		))
+		)
 	}()
 	// tmpDB's database.New registered its own Prometheus collectors under
 	// the same names reinitializeAndResume's database.New is about to use;

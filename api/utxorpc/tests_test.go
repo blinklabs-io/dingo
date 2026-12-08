@@ -910,7 +910,7 @@ func newUtxorpcConnectHarness(
 		_ = ls.Close()
 	})
 
-	mp, err := mempool.NewMempool(mempool.MempoolConfig{
+	mp, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Validator:       noopTxValidator{},
 		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:        apiBus,
@@ -950,7 +950,7 @@ func newUtxorpcConnectHarness(
 		DB:              db,
 		IndexerDB:       indexerDB,
 		LS:              ls,
-		MP:              mp,
+		MP:              mp.Mempool,
 		U:               u,
 		Server:          srv,
 		Client:          newConnectH2CClient(),
@@ -2307,11 +2307,12 @@ func seedBetaReadStatePool(
 		Snapshots: []ledger.SnapshotChange{{
 			Kind: ledger.SnapshotSave,
 			Snapshot: &models.PoolStakeSnapshot{
-				Epoch:        snapshotEpoch,
-				SnapshotType: "mark",
-				PoolKeyHash:  pkh.Bytes(),
-				TotalStake:   dbtypes.Uint64(stake),
-				CapturedSlot: 1,
+				Epoch:          snapshotEpoch,
+				SnapshotType:   "mark",
+				PoolKeyHash:    pkh.Bytes(),
+				TotalStake:     dbtypes.Uint64(stake),
+				DelegatorCount: 1,
+				CapturedSlot:   1,
 			},
 		}},
 	}))

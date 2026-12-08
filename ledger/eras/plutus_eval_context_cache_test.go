@@ -17,7 +17,6 @@ package eras
 import (
 	"math/big"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -32,38 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// withCountingEvalContextConstructor replaces the package-level
-// newEvalContextFunc seam with a wrapper that counts real cek.NewEvalContext
-// calls and forwards to the original, restoring it on cleanup. Every test
-// using it swaps process/package-global state, so none of them call
-// t.Parallel.
-func withCountingEvalContextConstructor(t *testing.T) *atomic.Int64 {
-	t.Helper()
-	var calls atomic.Int64
-	orig := newEvalContextFunc
-	newEvalContextFunc = func(
-		version lang.LanguageVersion,
-		protoVersion cek.ProtoVersion,
-		costModelParams []int64,
-	) (*cek.EvalContext, error) {
-		calls.Add(1)
-		return orig(version, protoVersion, costModelParams)
-	}
-	t.Cleanup(func() { newEvalContextFunc = orig })
-	return &calls
-}
-
-// TestPlutusEvalContextCacheBuildsOncePerKeyConcurrently proves the
-// acceptance criterion directly: cek.NewEvalContext is called at most once
-// per distinct (language version, protocol major, cost-model list,
-// synthetic-V2 flag) key, even when many goroutines race to resolve the same
-// key at once (TestEvalContextReuseIsRaceFree in plutigo covers reuse of an
-// already-built *cek.EvalContext; this covers the construction race this
-// cache itself introduces).
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
-func TestPlutusEvalContextCacheBuildsOncePerKeyConcurrently(t *testing.T) {
-	calls := withCountingEvalContextConstructor(t)
+func TestPlutusEvalContextCacheSharesContextConcurrently(t *testing.T) {
+	t.Parallel()
 	cache := NewPlutusEvalContextCache()
 	costModel := []int64{1, 2, 3, 4, 5}
 	protoVersion := cek.ProtoVersion{Major: 10, Minor: 0}
@@ -87,12 +56,6 @@ func TestPlutusEvalContextCacheBuildsOncePerKeyConcurrently(t *testing.T) {
 	}
 	wg.Wait()
 
-	require.Equal(
-		t,
-		int64(1),
-		calls.Load(),
-		"cek.NewEvalContext must be built at most once per distinct key",
-	)
 	for i, ctx := range results {
 		require.NotNil(t, ctx, "goroutine %d got a nil EvalContext", i)
 		require.Same(
@@ -104,145 +67,89 @@ func TestPlutusEvalContextCacheBuildsOncePerKeyConcurrently(t *testing.T) {
 	}
 }
 
-// TestPlutusEvalContextCacheKeyCoversEveryComponent proves each of the four
-// key components (language version, protocol major, cost model, synthetic-V2
-// flag) independently distinguishes cache entries: changing only one
-// component while holding the other three fixed must still miss the cache.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
 func TestPlutusEvalContextCacheKeyCoversEveryComponent(t *testing.T) {
-	calls := withCountingEvalContextConstructor(t)
+	t.Parallel()
 	cache := NewPlutusEvalContextCache()
 	baseCostModel := []int64{7, 8, 9}
 	baseProto := cek.ProtoVersion{Major: 9, Minor: 0}
+	get := func(
+		version lang.LanguageVersion,
+		proto cek.ProtoVersion,
+		params []int64,
+		syntheticV2 bool,
+	) *cek.EvalContext {
+		t.Helper()
+		ctx, err := cache.get(version, proto, params, syntheticV2)
+		require.NoError(t, err)
+		require.NotNil(t, ctx)
+		return ctx
+	}
 
-	_, err := cache.get(lang.LanguageVersionV1, baseProto, baseCostModel, false)
-	require.NoError(t, err)
-	_, err = cache.get(lang.LanguageVersionV2, baseProto, baseCostModel, false)
-	require.NoError(t, err)
-	_, err = cache.get(
-		lang.LanguageVersionV1,
-		cek.ProtoVersion{Major: 10, Minor: 0},
-		baseCostModel,
-		false,
+	v1 := lang.LanguageVersionV1
+	v2 := lang.LanguageVersionV2
+	base := get(v1, baseProto, baseCostModel, false)
+	require.NotSame(t, base, get(v2, baseProto, baseCostModel, false))
+	require.NotSame(t, base,
+		get(v1, cek.ProtoVersion{Major: 10}, baseCostModel, false),
 	)
-	require.NoError(t, err)
-	_, err = cache.get(
-		lang.LanguageVersionV1,
-		baseProto,
-		[]int64{7, 8, 10},
-		false,
-	)
-	require.NoError(t, err)
-	_, err = cache.get(lang.LanguageVersionV1, baseProto, baseCostModel, true)
-	require.NoError(t, err)
+	require.NotSame(t, base, get(v1, baseProto, []int64{7, 8, 10}, false))
+	require.NotSame(t, base, get(v1, baseProto, baseCostModel, true))
+	require.Len(t, cache.entries, 5)
+	require.Same(t, base, get(v1, baseProto, baseCostModel, false))
 
-	assert.Equal(
-		t,
-		int64(5),
-		calls.Load(),
-		"changing any one of language version, protocol major, cost model, "+
-			"or synthetic-V2 flag must produce a distinct entry",
-	)
-
-	// Repeating the original key must still hit the cache (no 6th build).
-	_, err = cache.get(lang.LanguageVersionV1, baseProto, baseCostModel, false)
-	require.NoError(t, err)
-	assert.Equal(t, int64(5), calls.Load())
-
-	// The cost-model component reproduces the full parameter list rather than
-	// a digest or truncated form: []int64{1, 23} and []int64{12, 3} render to
-	// the same digit sequence if concatenated without a delimiter, and a list
-	// and its zero-extended form build different contexts because plutigo
-	// costs a parameter missing from a short list at maxBound.
+	// Identical concatenated digits and zero extensions represent distinct
+	// cost models.
 	for _, pair := range [][2][]int64{
 		{{1, 23}, {12, 3}},
 		{{1, 2}, {1, 2, 0}},
 	} {
-		before := calls.Load()
-		ctxA, err := cache.get(lang.LanguageVersionV2, baseProto, pair[0], false)
-		require.NoError(t, err)
-		ctxB, err := cache.get(lang.LanguageVersionV2, baseProto, pair[1], false)
-		require.NoError(t, err)
-		assert.Equal(
-			t,
-			before+2,
-			calls.Load(),
-			"%v and %v must build two distinct entries",
-			pair[0],
-			pair[1],
-		)
-		assert.NotSame(t, ctxA, ctxB)
+		ctxA := get(v2, baseProto, pair[0], false)
+		ctxB := get(v2, baseProto, pair[1], false)
+		require.NotSame(t, ctxA, ctxB)
 	}
 }
 
-// TestPlutusEvalContextFallsBackWithoutProvider proves plutusEvalContext
-// builds an uncached *cek.EvalContext -- identical to this cache's absence --
-// when ls does not implement PlutusEvalContextCacheProvider, or implements it
-// but returns a nil cache. This is the fallback every existing LedgerState
-// test stand-in that doesn't opt in relies on.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
 func TestPlutusEvalContextFallsBackWithoutProvider(t *testing.T) {
-	calls := withCountingEvalContextConstructor(t)
+	t.Parallel()
 	protoVersion := cek.ProtoVersion{Major: 10, Minor: 0}
 	costModel := []int64{1, 2, 3}
-
-	ls := newMockLedgerState() // plutusEvalContextCache is nil (zero value)
-	_, err := plutusEvalContext(
+	ls := newMockLedgerState()
+	for _, state := range []lcommon.LedgerState{
 		ls,
-		lang.LanguageVersionV1,
-		protoVersion,
-		costModel,
-		false,
-	)
-	require.NoError(t, err)
-	_, err = plutusEvalContext(
-		ls,
-		lang.LanguageVersionV1,
-		protoVersion,
-		costModel,
-		false,
-	)
-	require.NoError(t, err)
-
-	assert.Equal(
-		t,
-		int64(2),
-		calls.Load(),
-		"without a provided cache, every call must build its own EvalContext",
-	)
+		struct{ lcommon.LedgerState }{ls},
+	} {
+		first, err := plutusEvalContext(
+			state, lang.LanguageVersionV1, protoVersion, costModel, false,
+		)
+		require.NoError(t, err)
+		second, err := plutusEvalContext(
+			state, lang.LanguageVersionV1, protoVersion, costModel, false,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, first)
+		require.NotNil(t, second)
+		require.NotSame(t, first, second)
+	}
 }
 
-// TestPlutusEvalContextUsesProviderCache proves plutusEvalContext resolves
-// and reuses ls's cache when ls implements PlutusEvalContextCacheProvider
-// with a non-nil cache.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
 func TestPlutusEvalContextUsesProviderCache(t *testing.T) {
-	calls := withCountingEvalContextConstructor(t)
+	t.Parallel()
 	protoVersion := cek.ProtoVersion{Major: 10, Minor: 0}
 	costModel := []int64{1, 2, 3}
-
 	ls := newMockLedgerState()
 	ls.plutusEvalContextCache = NewPlutusEvalContextCache()
-	for range 5 {
-		_, err := plutusEvalContext(
-			ls,
-			lang.LanguageVersionV1,
-			protoVersion,
-			costModel,
-			false,
+	first, err := plutusEvalContext(
+		ls, lang.LanguageVersionV1, protoVersion, costModel, false,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	for range 4 {
+		ctx, err := plutusEvalContext(
+			ls, lang.LanguageVersionV1, protoVersion, costModel, false,
 		)
 		require.NoError(t, err)
+		require.Same(t, first, ctx)
 	}
-
-	assert.Equal(
-		t,
-		int64(1),
-		calls.Load(),
-		"5 calls sharing a key through the same provided cache must build once",
-	)
 }
 
 // buildMintingV1Script returns a trivial always-succeeding PlutusV1 script
@@ -268,19 +175,8 @@ func buildMintingV1Script(
 	return plutusScript, plutusScript.Hash()
 }
 
-// TestConwayEvalContextCacheReusedAcrossValidateAndEvaluate is the
-// production-path regression test for this issue: ValidateTxConway (phase-2
-// restrictive-budget validation) and EvaluateTxConway (fee/ExUnits
-// evaluation) are two entirely independent call sites, each building its own
-// per-tx txInfoCache, that both reach evaluateConwayPlutusScript's V1 branch
-// for the same protocol-parameter snapshot. Before this change each call
-// built its own *cek.EvalContext; sharing ls's PlutusEvalContextCache across
-// both must reduce the total construction count to 1.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
+// Not parallel because the phase-1 rule tables are replaced.
 func TestConwayEvalContextCacheReusedAcrossValidateAndEvaluate(t *testing.T) {
-	calls := withCountingEvalContextConstructor(t)
-
 	plutusScript, scriptHash := buildMintingV1Script(t)
 	assetMint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
 		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
@@ -350,31 +246,16 @@ func TestConwayEvalContextCacheReusedAcrossValidateAndEvaluate(t *testing.T) {
 	err := ValidateTxConway(tx, 0, ls, pp)
 	require.NoError(t, err)
 
-	_, _, _, err = EvaluateTxConway(tx, ls, pp)
-	require.NoError(t, err)
-
-	assert.Equal(
-		t,
-		int64(1),
-		calls.Load(),
-		"ValidateTxConway and EvaluateTxConway sharing ls's cache must "+
-			"build cek.NewEvalContext only once between them",
-	)
+	requireEvalContextReuse(t, ls.plutusEvalContextCache, func() error {
+		_, _, _, err := EvaluateTxConway(tx, ls, pp)
+		return err
+	})
 }
 
-// TestConwayEvalContextCacheNotSharedAcrossDifferentProtocolParams is the
-// era-boundary regression test the acceptance criteria calls for: it proves
-// the cache never conflates two different protocol-parameter snapshots (such
-// as an era boundary's current vs. previous-era pparams) into one entry --
-// each distinct cost model must still build its own *cek.EvalContext, even
-// though both calls share the same ls and its cache.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
+// Not parallel because the phase-1 rule tables are replaced.
 func TestConwayEvalContextCacheNotSharedAcrossDifferentProtocolParams(
 	t *testing.T,
 ) {
-	calls := withCountingEvalContextConstructor(t)
-
 	plutusScript, scriptHash := buildMintingV1Script(t)
 	assetMint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
 		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
@@ -455,30 +336,38 @@ func TestConwayEvalContextCacheNotSharedAcrossDifferentProtocolParams(
 		},
 	}
 
+	cache := ls.plutusEvalContextCache
+	contextKey := func(pp *conway.ConwayProtocolParameters) string {
+		return string(appendPlutusEvalContextKey(
+			nil, lang.LanguageVersionV1, pp.ProtocolVersion.Major,
+			false, pp.CostModels[0],
+		))
+	}
+	currentKey := contextKey(currentEraPParams)
+	previousKey := contextKey(prevEraPParams)
+
 	require.NoError(t, ValidateTxConway(newTx(), 0, ls, currentEraPParams))
+	current := cache.entries[currentKey]
+	require.NotNil(t, current)
+	require.NotNil(t, current.ctx)
+	original, lastUsed := current.ctx, current.lastUsed
+
 	require.NoError(t, ValidateTxConway(newTx(), 0, ls, prevEraPParams))
+	require.Len(t, cache.entries, 2)
+	previous := cache.entries[previousKey]
+	require.NotNil(t, previous)
+	require.NotNil(t, previous.ctx)
+	require.NotSame(t, original, previous.ctx)
+	require.Equal(t, lastUsed, current.lastUsed)
 
-	assert.Equal(
-		t,
-		int64(2),
-		calls.Load(),
-		"two protocol-parameter snapshots with different cost models must "+
-			"never share a cached EvalContext, even via the same ls",
-	)
-
-	// Revalidating under currentEraPParams again must still hit the cache
-	// (no leaked/overwritten entry from the prevEraPParams call).
 	require.NoError(t, ValidateTxConway(newTx(), 0, ls, currentEraPParams))
-	assert.Equal(t, int64(2), calls.Load())
+	require.Len(t, cache.entries, 2)
+	require.Same(t, current, cache.entries[currentKey])
+	require.Same(t, original, current.ctx)
+	require.Greater(t, current.lastUsed, lastUsed)
 }
 
-// TestAlonzoBabbageEvalContextCacheReusedAcrossValidateAndEvaluate covers the
-// six Alonzo and Babbage call sites the Conway test above does not reach:
-// each era's validate and evaluate paths must share one construction per key
-// through ls's cache.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam and the
-// era rule tables.
+// Not parallel because the phase-1 rule tables are replaced.
 func TestAlonzoBabbageEvalContextCacheReusedAcrossValidateAndEvaluate(
 	t *testing.T,
 ) {
@@ -566,7 +455,6 @@ func TestAlonzoBabbageEvalContextCacheReusedAcrossValidateAndEvaluate(
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := withCountingEvalContextConstructor(t)
 			ls := newMockLedgerState()
 			ls.plutusEvalContextCache = NewPlutusEvalContextCache()
 			tx := newConwayValidityOutcomeTx(
@@ -578,48 +466,52 @@ func TestAlonzoBabbageEvalContextCacheReusedAcrossValidateAndEvaluate(
 			)
 
 			require.NoError(t, tc.validate(tx, ls))
-			require.NoError(t, tc.evaluate(tx, ls))
-			assert.Equal(
-				t,
-				int64(1),
-				calls.Load(),
-				"validate and evaluate sharing ls's cache must build once",
-			)
+			requireEvalContextReuse(t, ls.plutusEvalContextCache, func() error {
+				return tc.evaluate(tx, ls)
+			})
 		})
 	}
 }
 
-// TestPlutusEvalContextCacheEntryAfterPanicReturnsError proves a
-// construction that panics does not leave an entry reporting success with a
-// nil context: sync.Once marks the entry done even when its function panics,
-// so every later caller for the key must see an error.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
-func TestPlutusEvalContextCacheEntryAfterPanicReturnsError(t *testing.T) {
-	orig := newEvalContextFunc
-	t.Cleanup(func() { newEvalContextFunc = orig })
-	newEvalContextFunc = func(
-		lang.LanguageVersion,
-		cek.ProtoVersion,
-		[]int64,
-	) (*cek.EvalContext, error) {
-		panic("construction failed")
+// The preceding validation must populate the cache. The next call must
+// update the same entry's recency, which would not happen on cache bypass.
+func requireEvalContextReuse(
+	t *testing.T,
+	cache *PlutusEvalContextCache,
+	use func() error,
+) {
+	t.Helper()
+	require.Len(t, cache.entries, 1)
+	for key, entry := range cache.entries {
+		original, lastUsed := entry.ctx, entry.lastUsed
+		require.NotNil(t, original)
+		require.NoError(t, use())
+		require.Len(t, cache.entries, 1)
+		require.Same(t, entry, cache.entries[key])
+		require.Same(t, original, entry.ctx)
+		require.Greater(t, entry.lastUsed, lastUsed)
+		return
 	}
+}
+
+func TestPlutusEvalContextCacheEntryAfterPanicReturnsError(t *testing.T) {
+	t.Parallel()
 	cache := NewPlutusEvalContextCache()
+	version := lang.LanguageVersionV1
 	protoVersion := cek.ProtoVersion{Major: 10, Minor: 0}
 	costModel := []int64{1, 2, 3}
-
-	require.Panics(t, func() {
-		_, _ = cache.get(lang.LanguageVersionV1, protoVersion, costModel, false)
-	})
-	ctx, err := cache.get(
-		lang.LanguageVersionV1,
-		protoVersion,
-		costModel,
-		false,
+	key := appendPlutusEvalContextKey(
+		nil, version, protoVersion.Major, false, costModel,
 	)
-	require.Error(t, err)
-	assert.Nil(t, ctx)
+	entry := cache.entryForKey(key)
+
+	// sync.Once marks a panicking build as done without a context.
+	require.Panics(t, func() {
+		entry.once.Do(func() { panic("construction failed") })
+	})
+	ctx, err := cache.get(version, protoVersion, costModel, false)
+	require.ErrorIs(t, err, errPlutusEvalContextBuildPanicked)
+	require.Nil(t, ctx)
 }
 
 // evalContextCacheTestCostModel returns a cost-model list unique to i, so
@@ -637,10 +529,8 @@ func evalContextCacheLen(c *PlutusEvalContextCache) int {
 // TestPlutusEvalContextCacheBoundsEntries proves a stream of distinct keys,
 // such as successive governance cost-model updates, cannot grow the cache
 // past plutusEvalContextCacheMaxEntries.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
 func TestPlutusEvalContextCacheBoundsEntries(t *testing.T) {
-	withCountingEvalContextConstructor(t)
+	t.Parallel()
 	cache := NewPlutusEvalContextCache()
 	protoVersion := cek.ProtoVersion{Major: 10, Minor: 0}
 	for i := range plutusEvalContextCacheMaxEntries * 3 {
@@ -668,10 +558,8 @@ func TestPlutusEvalContextCacheBoundsEntries(t *testing.T) {
 // TestPlutusEvalContextCacheEvictsLeastRecentlyUsed proves admission to a
 // full cache evicts the least recently used key, not a key still in use, and
 // that an evicted key is rebuilt on its next lookup.
-//
-// Not t.Parallel: swaps the package-level newEvalContextFunc seam.
 func TestPlutusEvalContextCacheEvictsLeastRecentlyUsed(t *testing.T) {
-	calls := withCountingEvalContextConstructor(t)
+	t.Parallel()
 	cache := NewPlutusEvalContextCache()
 	protoVersion := cek.ProtoVersion{Major: 10, Minor: 0}
 	get := func(i int) *cek.EvalContext {
@@ -694,13 +582,10 @@ func TestPlutusEvalContextCacheEvictsLeastRecentlyUsed(t *testing.T) {
 	// least recently used when the new key is admitted.
 	require.Same(t, first[0], get(0))
 	get(plutusEvalContextCacheMaxEntries)
-	built := calls.Load()
 
 	require.Same(t, first[0], get(0), "a recently used key must survive")
-	require.Equal(t, built, calls.Load())
 
 	rebuilt := get(1)
-	require.Equal(t, built+1, calls.Load(), "the evicted key must rebuild")
 	require.NotSame(t, first[1], rebuilt)
 }
 

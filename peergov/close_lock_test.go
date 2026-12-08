@@ -19,99 +19,97 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"os"
-	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
+	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
-// callbackJoiningConn stands in for a connection whose Close waits for its
-// running protocol callbacks. Its one callback reports a chain-sync
-// observation, which takes the governor lock, once Close has begun; Close
-// returns only after that callback has returned. It also records whether
-// Close was entered with the governor lock held, which deadlocks without a
-// bound on the wait and stalls the governor for the bound with one.
-type callbackJoiningConn struct {
-	pg           *PeerGovernor
-	underLock    atomic.Bool
-	closeBegun   chan struct{}
-	callbackDone chan struct{}
-	abort        chan struct{}
-	once         sync.Once
+// closeObservation tracks a real connection's protocol callback during Close.
+type closeObservation struct {
+	underLock      atomic.Bool
+	beganShutdown  chan struct{}
+	callbackDone   chan struct{}
+	finishCallback func()
 }
 
-func newCallbackJoiningConn(
+func registerCloseLockConnection(
 	t *testing.T,
 	pg *PeerGovernor,
 	id ouroboros.ConnectionId,
-) *callbackJoiningConn {
-	c := &callbackJoiningConn{
-		pg:           pg,
-		closeBegun:   make(chan struct{}),
-		callbackDone: make(chan struct{}),
-		abort:        make(chan struct{}),
+) *closeObservation {
+	t.Helper()
+	callbackRunning := make(chan struct{})
+	allowReturn := make(chan struct{})
+	obs := &closeObservation{
+		beganShutdown:  make(chan struct{}),
+		callbackDone:   make(chan struct{}),
+		finishCallback: sync.OnceFunc(func() { close(allowReturn) }),
 	}
-	// Releases a Close stuck behind a deadlocked pass so the test's
-	// goroutines unwind after a failure.
-	t.Cleanup(func() { close(c.abort) })
-	go func() {
-		defer close(c.callbackDone)
+	muxerDone := make(chan (<-chan bool), 1)
+	cfg, err := blockfetch.NewConfig(blockfetch.WithRequestRangeFunc(func(
+		ctx blockfetch.CallbackContext, _, _ pcommon.Point,
+	) error {
+		defer close(obs.callbackDone)
+		close(callbackRunning)
+		done := <-muxerDone
 		select {
-		case <-c.closeBegun:
-		case <-c.abort:
-			return
+		case <-done:
+		case <-allowReturn:
+			return nil
 		}
-		pg.UpdatePeerChainSyncObservation(id, 1, 0)
-	}()
-	return c
-}
+		// This pass is the only user of pg.mu before shutdown. On the
+		// broken path, report its lock ownership without deadlocking the
+		// fixture. On the good path, run the actual governor callback.
+		if !pg.mu.TryLock() {
+			obs.underLock.Store(true)
+			close(obs.beganShutdown)
+			return nil
+		}
+		pg.mu.Unlock()
+		pg.UpdatePeerChainSyncObservation(ctx.ConnectionId, 1, 0)
+		close(obs.beganShutdown)
+		<-allowReturn
+		return nil
+	}))
+	require.NoError(t, err)
 
-func (c *callbackJoiningConn) Close() error {
-	// Nothing else in the test takes p.mu before closeBegun is closed, so a
-	// failed TryLock means the closing pass holds it.
-	if c.pg.mu.TryLock() {
-		c.pg.mu.Unlock()
-	} else {
-		c.underLock.Store(true)
-	}
-	c.once.Do(func() { close(c.closeBegun) })
-	select {
-	case <-c.callbackDone:
-	case <-c.abort:
-	}
-	return nil
+	conn, peer := newGovernorTestConnectionPair(
+		t, id, ouroboros.WithBlockFetchConfig(cfg),
+	)
+	muxerDone <- conn.Muxer().DoneChan()
+	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{
+		Logger:   pg.config.Logger,
+		EventBus: pg.config.EventBus,
+	})
+	pg.config.ConnManager = cm
+	t.Cleanup(func() { _ = cm.Stop(context.Background()) })
+	t.Cleanup(obs.finishCallback)
+	require.True(t, cm.AddConnection(conn, false, id.RemoteAddr.String()))
+
+	go func() {
+		_, _ = peer.BlockFetch().Client.GetBlock(
+			pcommon.NewPoint(1, make([]byte, 32)),
+		)
+	}()
+	testutil.RequireReceive(t, callbackRunning, 5*time.Second,
+		"the real BlockFetch callback must start before the pass")
+	return obs
 }
 
 func closeLockConnId(n int) ouroboros.ConnectionId {
 	return ouroboros.ConnectionId{
 		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 7000 + n},
 		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.1.1"), Port: 3001 + n},
-	}
-}
-
-// requirePassCompletes runs a governor pass and fails, with a goroutine
-// dump, if it has not returned within the bound.
-func requirePassCompletes(t *testing.T, pass func()) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		pass()
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		_ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 2)
-		t.Fatal(
-			"governor pass deadlocked: it closed a connection with p.mu " +
-				"held while that connection's callback waited for p.mu",
-		)
 	}
 }
 
@@ -287,32 +285,46 @@ func TestGovernorPassesCloseConnectionsOutsideLock(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			pg, id, pass := tc.setup(t)
-			conn := newCallbackJoiningConn(t, pg, id)
-			pg.connCloser = func(got ouroboros.ConnectionId) io.Closer {
-				if sameConnectionId(got, id) {
-					return conn
+			synctest.Test(t, func(t *testing.T) {
+				pg, id, pass := tc.setup(t)
+				bus := pg.config.EventBus
+				t.Cleanup(bus.Close)
+				_, events := bus.Subscribe(connmanager.ConnectionClosedEventType)
+				conn := registerCloseLockConnection(t, pg, id)
+
+				passDone := make(chan struct{})
+				go func() {
+					defer close(passDone)
+					pass()
+				}()
+				testutil.RequireReceive(t, conn.beganShutdown, time.Second,
+					"the pass must close the managed connection")
+				require.False(t, conn.underLock.Load(), "Close ran with pg.mu held")
+
+				// The callback has acquired pg.mu and now deliberately
+				// waits. The real Close must still be joining it.
+				synctest.Wait()
+				select {
+				case <-passDone:
+					t.Fatal("the pass returned before the connection callback finished")
+				default:
 				}
-				return nil
-			}
+				conn.finishCallback()
+				testutil.RequireReceive(t, passDone, 10*time.Second,
+					"the pass must finish once the callback returns")
+				testutil.RequireReceive(t, conn.callbackDone, time.Second,
+					"Close must join the connection callback")
+				evt := testutil.RequireReceive(t, events, time.Second,
+					"the connection manager must publish closure")
+				data, ok := evt.Data.(connmanager.ConnectionClosedEvent)
+				require.True(t, ok)
+				require.True(t, sameConnectionId(data.ConnectionId, id))
 
-			requirePassCompletes(t, pass)
-
-			select {
-			case <-conn.closeBegun:
-			default:
-				t.Fatal("the pass did not close the connection")
-			}
-			select {
-			case <-conn.callbackDone:
-			default:
-				t.Fatal("Close returned before the callback finished")
-			}
-			require.False(t, conn.underLock.Load(), "Close ran with p.mu held")
-			pg.mu.Lock()
-			defer pg.mu.Unlock()
-			idx := pg.peerIndexByConnId(id)
-			require.Equal(t, -1, idx, "a peer still holds the closed connection")
+				pg.mu.Lock()
+				defer pg.mu.Unlock()
+				idx := pg.peerIndexByConnId(id)
+				require.Equal(t, -1, idx, "a peer still holds the closed connection")
+			})
 		})
 	}
 }

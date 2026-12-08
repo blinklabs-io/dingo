@@ -55,6 +55,14 @@ type PrunerConfig struct {
 	// such as the IndexerDB whose rows name the block. An error leaves the
 	// block unexpired.
 	BeforeExpire func(ctx context.Context, slot uint64, hash []byte) error
+	// ExpireGuard, when set, acquires coordination that must span both
+	// BeforeExpire and the block deletion. The returned release is called on
+	// every exit after a successful acquisition.
+	ExpireGuard func(
+		ctx context.Context,
+		slot uint64,
+		hash []byte,
+	) (release func(), err error)
 }
 
 type Pruner struct {
@@ -62,35 +70,49 @@ type Pruner struct {
 	logger      *slog.Logger
 	ledgerState LedgerWindow
 	db          *database.Database
-	// expire is a seam so a test can inject a per-block failure.
-	expire func(context.Context, *database.BlobBlockResult) error
-	// persistHeld is a seam so a test can inject a failed write of the held
-	// blocks.
-	persistHeld func([]database.HeldBlock) error
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 }
 
+var errExpiryAboveCeiling = errors.New(
+	"history expiry: block is above the current ceiling",
+)
+
 func NewPruner(cfg PrunerConfig) *Pruner {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	p := &Pruner{
+	return &Pruner{
 		config:      cfg,
 		logger:      cfg.Logger,
 		ledgerState: cfg.LedgerState,
 		db:          cfg.DB,
 	}
-	p.expire = p.pruneBlock
-	p.persistHeld = p.db.SetHistoryExpiryHeld
-	return p
 }
 
 func (p *Pruner) pruneBlock(
 	ctx context.Context,
 	next *database.BlobBlockResult,
 ) error {
+	if p.config.ExpireGuard != nil {
+		release, err := p.config.ExpireGuard(ctx, next.Slot, next.Hash)
+		if err != nil {
+			return fmt.Errorf("history expiry: %w", err)
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+	if p.config.Ceiling != nil {
+		ceiling, ok, err := p.config.Ceiling(ctx)
+		if err != nil {
+			return fmt.Errorf("history expiry: read current ceiling: %w", err)
+		}
+		if !ok || next.Slot > ceiling {
+			return errExpiryAboveCeiling
+		}
+	}
 	if p.config.BeforeExpire != nil {
 		if err := p.config.BeforeExpire(ctx, next.Slot, next.Hash); err != nil {
 			return fmt.Errorf("history expiry: %w", err)
@@ -152,7 +174,11 @@ func (p *Pruner) refreshRetainedBound(ctx context.Context) {
 func (p *Pruner) loadHeld() ([]database.HeldBlock, bool) {
 	held, err := p.db.HistoryExpiryHeld()
 	if err != nil {
-		p.logger.Error("history expiry: failed to read held blocks", "error", err)
+		p.logger.Error(
+			"history expiry: failed to read held blocks",
+			"error",
+			err,
+		)
 		return nil, false
 	}
 	return held, true
@@ -184,9 +210,12 @@ func (p *Pruner) recheckHeld(
 			kept = append(kept, block)
 			continue
 		}
-		err = p.expire(ctx, &database.BlobBlockResult{
+		err = p.pruneBlock(ctx, &database.BlobBlockResult{
 			Slot: block.Slot, Hash: block.Hash,
 		})
+		if errors.Is(err, errExpiryAboveCeiling) {
+			return append(kept, held[i:]...), false
+		}
 		if err == nil ||
 			errors.Is(err, types.ErrHistoryExpired) ||
 			errors.Is(err, models.ErrBlockNotFound) ||
@@ -206,7 +235,7 @@ func (p *Pruner) recheckHeld(
 
 // saveHeld records the held blocks and reports whether it did.
 func (p *Pruner) saveHeld(held []database.HeldBlock) bool {
-	if err := p.persistHeld(held); err != nil {
+	if err := p.db.SetHistoryExpiryHeld(held); err != nil {
 		p.logger.Error("history expiry: failed to save held blocks", "error", err)
 		return false
 	}
@@ -350,7 +379,10 @@ func (p *Pruner) prune(ctx context.Context) {
 					continue
 				}
 			}
-			if err := p.expire(ctx, next); err != nil {
+			if err := p.pruneBlock(ctx, next); err != nil {
+				if errors.Is(err, errExpiryAboveCeiling) {
+					return
+				}
 				if ctx.Err() != nil {
 					return
 				}

@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -185,19 +186,33 @@ WHERE cold_credential_tag = ? AND cold_credential = ?`,
 	return count
 }
 
-func newCommitteeMaintenanceTestStore(t *testing.T) *Store {
+// committeePruneSelectionGuard observes the first statement that uses the
+// chosen horizon, while the bounded prune still holds its transaction.
+type committeePruneSelectionGuard func() error
+
+func (g committeePruneSelectionGuard) CheckStatement(query string) error {
+	if query == committeeHotAuthSupersededIDsQuery {
+		return g()
+	}
+	return nil
+}
+
+func newCommitteeMaintenanceTestStore(
+	t *testing.T,
+	guard committeePruneSelectionGuard,
+) *Store {
 	t.Helper()
 	dsn := fmt.Sprintf(
 		"file:committee_maintenance_%d?mode=memory&cache=shared",
 		testStoreSequence.Add(1),
 	)
-	writeDB, err := sql.Open("sqlite", dsn)
+	seedMigratedSQLiteDSN(t, dsn)
+	writeDB, err := OpenGuardedDB("sqlite", dsn, "sqlite", false, guard)
 	require.NoError(t, err)
 	writeDB.SetMaxOpenConns(1)
 	readDB, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	readDB.SetMaxOpenConns(1)
-	seedMigratedSQLite(t, writeDB)
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
 	store, err := New(Config{
@@ -215,7 +230,14 @@ func newCommitteeMaintenanceTestStore(t *testing.T) *Store {
 
 func TestCommitteeAuthMaintenanceDoesNotDeadlockRollback(t *testing.T) {
 	t.Parallel()
-	store := newCommitteeMaintenanceTestStore(t)
+	pruneSelected := make(chan struct{}, 1)
+	store := newCommitteeMaintenanceTestStore(t, func() error {
+		select {
+		case pruneSelected <- struct{}{}:
+		default:
+		}
+		return nil
+	})
 	const coldTag = uint8(lcommon.CredentialTypeAddrKeyHash)
 	cold := credentialHash(0xd0)
 	for i := 1; i <= 3; i++ {
@@ -237,13 +259,6 @@ func TestCommitteeAuthMaintenanceDoesNotDeadlockRollback(t *testing.T) {
 	maintenanceCtx, cancelMaintenance := context.WithCancel(
 		context.Background(),
 	)
-	pruneLocked := make(chan struct{}, 1)
-	store.committeeAuthPruneLocked = func() {
-		select {
-		case pruneLocked <- struct{}{}:
-		default:
-		}
-	}
 	maintenanceDone := make(chan error, 1)
 	maintenanceResultReceived := false
 	defer func() {
@@ -296,11 +311,6 @@ func TestCommitteeAuthMaintenanceDoesNotDeadlockRollback(t *testing.T) {
 			rollbackErr,
 		)
 	}
-	select {
-	case <-pruneLocked:
-		t.Fatal("maintenance took the prune mutex before acquiring the writer")
-	default:
-	}
 	require.NoError(t, rollbackTxn.Commit())
 	maintenanceErr := testutil.RequireReceive(
 		t, maintenanceDone, 5*time.Second,
@@ -308,6 +318,7 @@ func TestCommitteeAuthMaintenanceDoesNotDeadlockRollback(t *testing.T) {
 	)
 	maintenanceResultReceived = true
 	require.NoError(t, maintenanceErr)
+	require.Empty(t, pruneSelected, "rollback must invalidate the horizon before maintenance selects rows")
 }
 
 // applyAuthCertificate drives the production certificate write path --
@@ -545,7 +556,19 @@ func TestAuthCommitteeHotMaintenanceKeepsTallyAndYieldsWriterAtPreprodScale(
 	t *testing.T,
 ) {
 	t.Parallel()
-	store := newCommitteeMaintenanceTestStore(t)
+	// Pause the first bounded selection while its transaction owns the writer.
+	// This lets another writer queue as the only waiter before the batch commits.
+	firstBatch := make(chan struct{})
+	releaseBatch := make(chan struct{})
+	var firstBatchOnce, releaseBatchOnce sync.Once
+	release := func() { releaseBatchOnce.Do(func() { close(releaseBatch) }) }
+	store := newCommitteeMaintenanceTestStore(t, func() error {
+		firstBatchOnce.Do(func() {
+			close(firstBatch)
+			<-releaseBatch
+		})
+		return nil
+	})
 	const coldTag = uint8(lcommon.CredentialTypeAddrKeyHash)
 
 	// Multi-row inserts in one transaction: 647,500 single-row round trips
@@ -617,21 +640,6 @@ INSERT INTO auth_committee_hot (
 		Point: ocommon.Point{Slot: preprodTipSlot, Hash: []byte("tip")},
 	}, nil))
 
-	// Hold the sweep inside its first delete batch, which owns the single
-	// writer connection, so the second writer queues behind a known holder.
-	// The queued writer is then the only waiter when the batch commits and
-	// releases the connection, so being served next does not depend on how
-	// the pool orders competing waiters.
-	firstBatch := make(chan struct{})
-	releaseBatch := make(chan struct{})
-	var firstBatchOnce, releaseBatchOnce sync.Once
-	release := func() { releaseBatchOnce.Do(func() { close(releaseBatch) }) }
-	store.committeeAuthPruneLocked = func() {
-		firstBatchOnce.Do(func() {
-			close(firstBatch)
-			<-releaseBatch
-		})
-	}
 	maintenanceCtx, cancelMaintenance := context.WithTimeout(
 		context.Background(), 5*time.Minute,
 	)
@@ -669,26 +677,17 @@ INSERT INTO auth_committee_hot (
 	release()
 	result := <-writerDone
 	require.NoError(t, result.err)
+	defer func() { _ = result.tx.Rollback() }()
 	// The writer was the only waiter when the first batch committed, so it
 	// is served before any second batch can run. A sweep that kept the writer
 	// across batches would have pruned more than one batch by then. Read the
 	// count from committed state while the writer keeps the connection.
 	var remaining int
-	queryErr := store.readDB.QueryRow(
+	require.NoError(t, store.readDB.QueryRow(
 		`SELECT COUNT(*) FROM auth_committee_hot`,
-	).Scan(&remaining)
-	if queryErr != nil {
-		_ = result.tx.Rollback()
-		require.NoError(t, queryErr)
-	}
-	if pruned := before - remaining; pruned > committeeAuthPruneBatch {
-		_ = result.tx.Rollback()
-		t.Fatalf(
-			"maintenance sweep held the SQLite writer between delete batches (%d rows pruned when the writer was served, batch is %d)",
-			pruned,
-			committeeAuthPruneBatch,
-		)
-	}
+	).Scan(&remaining))
+	require.Equal(t, committeeAuthPruneBatch, before-remaining,
+		"maintenance must yield the SQLite writer after the first full delete batch")
 	require.NoError(t, result.tx.Rollback())
 	maintenanceErr := <-maintenanceDone
 	maintenanceResultReceived = true
@@ -1065,27 +1064,30 @@ func TestAuthCommitteeHotPruningSuspendsAfterRollbackInvalidatesLiveSlot(
 
 func TestAuthCommitteeHotPruningSerializesRollbackInvalidation(t *testing.T) {
 	t.Parallel()
-	store := newManagementTestStore(t)
-	store.SetCommitteeAuthImmutableSlot(150_000, true)
-	store.committeeAuthPruneLocked = func() {
-		acquired := store.committeeAuthImmutableSlotMu.TryLock()
-		if acquired {
+	var store *Store
+	selected := false
+	store = newCommitteeMaintenanceTestStore(t, func() error {
+		selected = true
+		if store.committeeAuthImmutableSlotMu.TryLock() {
 			store.committeeAuthImmutableSlotMu.Unlock()
+			return errors.New("rollback invalidation could run during bounded prune")
 		}
-		require.False(
-			t,
-			acquired,
-			"rollback invalidation must wait until the bounded prune finishes",
-		)
-	}
-
-	queryer := newDialectQueryer(store.writeDB, store.dialect.Name())
-	_, err := store.pruneCommitteeHotAuthorizations(
-		context.Background(), queryer,
-		uint8(lcommon.CredentialTypeAddrKeyHash), credentialHash(0xca),
-		400_000,
+		return nil
+	})
+	const coldTag = uint8(lcommon.CredentialTypeAddrKeyHash)
+	cold := credentialHash(0xca)
+	seedAuthorizationRange(t, store, coldTag, cold, 0xcb, 2)
+	store.SetCommitteeAuthImmutableSlot(150_000, true)
+	ctx := t.Context()
+	err := store.withWriteTransactionContext(ctx, nil,
+		func(db queryer, ctx context.Context) error {
+			_, err := store.pruneCommitteeHotAuthorizations(ctx, db, coldTag, cold, 400_000)
+			return err
+		},
 	)
 	require.NoError(t, err)
+	require.True(t, selected, "the prune must select superseded authorizations")
+	require.Equal(t, 1, authRowCountFor(t, store, coldTag, cold))
 }
 
 // TestAuthCommitteeHotPruningIsPerTaggedCredential covers the case where a

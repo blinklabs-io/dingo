@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gscript "github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -165,14 +167,6 @@ type NodeAdapter struct {
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
 	evaluator transactionEvaluator
-	// slotBlocks overrides how a vote's block is loaded. Tests set it to
-	// serve transactions that carry voting procedures without building a
-	// body-hash-valid block; nil reads the block from the chain.
-	slotBlocks func(ctx context.Context, slot uint64) (*slotBlock, error)
-	// slotTime overrides the ledger's slot-to-time conversion. It is nil in
-	// production. The ledger converter needs the epoch cache a running node
-	// builds, which a store-backed test adapter has no way to populate.
-	slotTime func(slot uint64) (time.Time, error)
 	// mempool serves the mempool read endpoints. It is nil when the
 	// submitter does not expose the pool, which those endpoints report as
 	// ErrMempoolUnavailable.
@@ -561,23 +555,24 @@ func (a *NodeAdapter) blockInfoWithDelegates(
 		return BlockInfo{}, err
 	}
 	return BlockInfo{
-		Hash:          hex.EncodeToString(block.Hash),
-		Slot:          block.Slot,
-		Height:        block.Number,
-		Epoch:         epoch.EpochId,
-		EpochSlot:     block.Slot - epoch.StartSlot,
-		Time:          slotTime.Unix(),
-		Size:          blockSize(block, decodedBlock),
-		TxCount:       transactionCount,
-		SlotLeader:    slotLeader,
-		PreviousBlock: a.previousBlockHash(block.PrevHash),
-		Confirmations: confirmations,
-		Output:        output,
-		Fees:          fees,
-		BlockVRF:      blockVRF,
-		OPCert:        opCert,
-		OPCertCounter: opCertCounter,
-		NextBlock:     nextBlock,
+		Hash:            hex.EncodeToString(block.Hash),
+		Slot:            block.Slot,
+		Height:          block.Number,
+		Epoch:           epoch.EpochId,
+		EpochSlot:       block.Slot - epoch.StartSlot,
+		Time:            slotTime.Unix(),
+		Size:            blockSize(block, decodedBlock),
+		TxCount:         transactionCount,
+		SlotLeader:      slotLeader,
+		IsEpochBoundary: block.Type == gledger.BlockTypeByronEbb,
+		PreviousBlock:   a.previousBlockHash(block.PrevHash),
+		Confirmations:   confirmations,
+		Output:          output,
+		Fees:            fees,
+		BlockVRF:        blockVRF,
+		OPCert:          opCert,
+		OPCertCounter:   opCertCounter,
+		NextBlock:       nextBlock,
 	}, nil
 }
 
@@ -902,6 +897,18 @@ func (a *NodeAdapter) EpochProtocolParams(
 			epoch,
 			ErrEpochNotFound,
 		)
+	}
+	if a.ledgerState != nil {
+		pparams, err = a.ledgerState.EpochPParamsForReporting(
+			context.Background(), db, txn, epoch, pparams,
+		)
+		if err != nil {
+			return ProtocolParamsInfo{}, fmt.Errorf(
+				"get protocol parameters for epoch %d: %w",
+				epoch,
+				err,
+			)
+		}
 	}
 	info, err := protocolParamsInfoFromNative(
 		pparams,
@@ -1407,22 +1414,32 @@ func (a *NodeAdapter) DRep(
 	if credential.Predefined != nil {
 		return a.predefinedDRep(ctx, credential, txn)
 	}
-	if credential.CredentialTagKnown {
-		var credentialTag uint8
-		if credential.HasScript {
-			credentialTag = 1
+	for _, tag := range drepTags(credential) {
+		info, err := a.drepByCredentialTag(ctx, credential, tag, txn)
+		if !errors.Is(err, ErrDRepNotFound) {
+			return info, err
 		}
-		return a.drepByCredentialTag(ctx, credential, credentialTag, txn)
 	}
-
-	info, err := a.drepByCredentialTag(ctx, credential, 0, txn)
-	if err == nil {
-		return info, nil
-	}
-	if !errors.Is(err, ErrDRepNotFound) {
+	tag, found, err := a.delegatedDRepTag(credential, txn.Metadata())
+	if err != nil {
 		return DRepInfo{}, err
 	}
-	return a.drepByCredentialTag(ctx, credential, 1, txn)
+	if !found {
+		return DRepInfo{}, fmt.Errorf(
+			"drep %x: %w", credential.Hash, ErrDRepNotFound,
+		)
+	}
+	// A delegation target that never registered is not a DRep to the ledger:
+	// it holds no voting power and, from protocol version 10, cannot be
+	// delegated to. Blockfrost reports it active because db-sync creates a
+	// drep_hash for it; reporting that would steer delegators to it.
+	hasScript := tag == 1
+	return DRepInfo{
+		DRepID:    credential.ID,
+		Hex:       drepHexID(credential, hasScript),
+		Amount:    "0",
+		HasScript: hasScript,
+	}, nil
 }
 
 // predefinedDRep returns the special always-abstain /
@@ -1483,13 +1500,17 @@ func (a *NodeAdapter) drepInactivityPeriod() (uint64, bool) {
 
 // drepStatus derives the Blockfrost retirement/expiry view of a DRep
 // row. A DRep with no recorded activity falls back to its registration
-// epoch, and a missing expiry epoch is derived from the drep_activity
-// protocol parameter, matching hosted Blockfrost semantics.
+// epoch, and a retired DRep's retirement counts as activity. Expiry is the
+// ledger's expiry epoch, which dormant epochs extend; Blockfrost's last
+// activity plus drep_activity ignores them and reports expired a DRep whose
+// stake the ledger still counts. Only a row with no stored expiry derives one
+// from drep_activity.
 func drepStatus(
 	active bool,
 	lastActivityEpoch uint64,
 	expiryEpoch uint64,
 	registrationEpoch uint64,
+	retirementEpoch uint64,
 	currentEpoch uint64,
 	inactivityPeriod uint64,
 	inactivityKnown bool,
@@ -1499,24 +1520,20 @@ func drepStatus(
 	if lastActive == 0 {
 		lastActive = registrationEpoch
 	}
-	// Track whether an expiry is known separately from its value. A derived
-	// expiry of 0 is legitimate — drep_activity 0 on a DRep that last acted
-	// in epoch 0 — so testing the number for zero would read a real expiry as
-	// "none known" and report that DRep active forever.
-	//
-	// A stored expiry_epoch of 0 still means "not recorded": the column has
-	// no null, and that convention predates this function.
-	expiry := expiryEpoch
-	expiryKnown := expiry > 0
+	if retired {
+		lastActive = max(lastActive, retirementEpoch)
+	}
 	// Derive an expiry only when the era actually reports drep_activity.
 	// Gating on "inactivityPeriod > 0" instead would conflate an era with no
 	// DRep semantics against a chain that set drep_activity to 0, where a
-	// DRep expires the epoch it last acted.
-	if !expiryKnown && inactivityKnown {
-		expiry = lastActive + inactivityPeriod
-		expiryKnown = true
+	// DRep expires the epoch after it last acted.
+	switch {
+	case retired:
+	case expiryEpoch > 0:
+		expired = expiryEpoch < currentEpoch
+	case inactivityKnown:
+		expired = lastActive+inactivityPeriod < currentEpoch
 	}
-	expired = !retired && expiryKnown && expiry < currentEpoch
 	return retired, expired, lastActive
 }
 
@@ -1568,7 +1585,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	currentEpoch := a.ledgerState.CurrentEpoch()
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// ledger/governance.LoadDRepVotingState uses for ratification (CIP-1694).
+	// ledger/governance uses for ratification (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		ctx,
 		dbadapter.New(db),
@@ -1614,34 +1631,49 @@ func (a *NodeAdapter) drepByCredentialTag(
 		)
 	}
 
+	// Only a deregistration certificate gives a retirement epoch: a DRep
+	// made inactive without one keeps its last activity as last_active.
+	var retirementEpoch uint64
+	if !drep.Active {
+		retirementSlot, found, err := db.Metadata().GetDrepRetirementSlot(
+			credentialTag, credential.Hash, txn.Metadata(),
+		)
+		if err != nil {
+			return DRepInfo{}, fmt.Errorf(
+				"get drep retirement slot %x: %w",
+				credential.Hash,
+				err,
+			)
+		}
+		if found {
+			retirement, err := a.ledgerState.SlotToEpoch(retirementSlot)
+			if err != nil {
+				return DRepInfo{}, fmt.Errorf(
+					"get DRep retirement epoch for slot %d: %w",
+					retirementSlot,
+					err,
+				)
+			}
+			retirementEpoch = retirement.EpochId
+		}
+	}
+
 	inactivityPeriod, inactivityKnown := a.drepInactivityPeriod()
 	retired, expired, lastActive := drepStatus(
 		drep.Active,
 		drep.LastActivityEpoch,
 		drep.ExpiryEpoch,
 		registrationEpoch.EpochId,
+		retirementEpoch,
 		currentEpoch,
 		inactivityPeriod,
 		inactivityKnown,
 	)
 
-	// Echo the identifier form the caller used: CIP-129 inputs carry
-	// the credential-type prefix byte in hex, legacy inputs the bare
-	// 28-byte hash.
-	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CIP129 {
-		hexID = hex.EncodeToString(
-			append(
-				[]byte{cip129DRepHeader(hasScript)},
-				credential.Hash...,
-			),
-		)
-	}
-
 	regEpoch := registrationEpoch.EpochId
 	return DRepInfo{
 		DRepID:          credential.ID,
-		Hex:             hexID,
+		Hex:             drepHexID(credential, hasScript),
 		Amount:          strconv.FormatUint(power, 10),
 		Active:          !retired,
 		ActiveEpoch:     &regEpoch,
@@ -1650,6 +1682,17 @@ func (a *NodeAdapter) drepByCredentialTag(
 		Expired:         expired,
 		LastActiveEpoch: &lastActive,
 	}, nil
+}
+
+// drepHexID echoes the identifier form the caller used: CIP-129 inputs carry
+// the credential-type prefix byte in hex, legacy inputs the bare 28-byte hash.
+func drepHexID(credential DRepCredential, hasScript bool) string {
+	if !credential.CIP129 {
+		return hex.EncodeToString(credential.Hash)
+	}
+	return hex.EncodeToString(
+		append([]byte{cip129DRepHeader(hasScript)}, credential.Hash...),
+	)
 }
 
 // cip129DRepHeader returns the CIP-129 governance-credential header
@@ -1750,6 +1793,8 @@ func (a *NodeAdapter) DReps(
 		expired    bool
 		lastActive *uint64
 		amount     uint64
+		// unregistered has no voting power to look up.
+		unregistered bool
 	}
 	entries := make([]entry, 0, len(dreps)+2)
 	for i := range dreps {
@@ -1765,11 +1810,24 @@ func (a *NodeAdapter) DReps(
 		// The most recent registration certificate is the active_epoch
 		// source; storage has already resolved its epoch for this page.
 		registrationEpoch := drep.RegistrationEpoch
+		if drep.Unregistered {
+			// A credential that was only delegated to is listed, as
+			// Blockfrost lists it, but it never registered: not retired,
+			// not expired, never acted, and without voting power.
+			entries = append(entries, entry{
+				credential:   drep.Credential,
+				tag:          drep.CredentialTag,
+				firstSeen:    drep.FirstSeenSlot,
+				unregistered: true,
+			})
+			continue
+		}
 		retired, expired, lastActive := drepStatus(
 			drep.Active,
 			drep.LastActivityEpoch,
 			drep.ExpiryEpoch,
 			registrationEpoch,
+			drep.RetirementEpoch,
 			currentEpoch,
 			inactivity,
 			inactivityKnown,
@@ -1796,6 +1854,9 @@ func (a *NodeAdapter) DReps(
 				specialTypes = append(
 					specialTypes, *items[i].predefined,
 				)
+				continue
+			}
+			if items[i].unregistered {
 				continue
 			}
 			refs = append(refs, models.StakeCredentialRef{
@@ -1833,7 +1894,7 @@ func (a *NodeAdapter) DReps(
 		// Fold in any active governance proposal's deposit escrowed to a
 		// return account delegating to a listed DRep (or AlwaysNoConfidence),
 		// matching the deposit-inclusive tally
-		// ledger/governance.LoadDRepVotingState uses for ratification
+		// ledger/governance uses for ratification
 		// (CIP-1694). AlwaysAbstain never gains
 		// deposit power, so typePowers' AlwaysAbstain entry is untouched.
 		depositRefPower, depositNoConfidencePower, depositErr := governance.
@@ -1861,6 +1922,9 @@ func (a *NodeAdapter) DReps(
 				items[i].amount = typePowers[*items[i].predefined]
 				continue
 			}
+			if items[i].unregistered {
+				continue
+			}
 			ref := models.StakeCredentialRef{
 				Tag: items[i].tag,
 				Key: items[i].credential,
@@ -1876,6 +1940,52 @@ func (a *NodeAdapter) DReps(
 		if err := fillAmounts(page); err != nil {
 			return nil, 0, err
 		}
+	}
+
+	retiredRefs := make([]models.StakeCredentialRef, 0, len(page))
+	for i := range page {
+		item := &page[i]
+		if item.predefined == nil && item.retired && item.anchorURL == "" {
+			retiredRefs = append(
+				retiredRefs,
+				models.NewStakeCredentialRef(item.tag, item.credential),
+			)
+		}
+	}
+	lastAnchors, err := meta.GetDrepLastCertificateAnchors(
+		retiredRefs, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("get drep last anchors: %w", err)
+	}
+	anchors := make([]models.OffchainMetadataPointer, 0, len(page))
+	for i := range page {
+		item := &page[i]
+		if item.predefined != nil {
+			continue
+		}
+		if item.retired && item.anchorURL == "" {
+			anchor := lastAnchors[models.NewStakeCredentialRef(
+				item.tag, item.credential,
+			).MapKey()]
+			item.anchorURL, item.anchorHash = anchor.URL, anchor.Hash
+		}
+		if item.anchorURL != "" {
+			anchors = append(anchors, models.OffchainMetadataPointer{
+				URL: item.anchorURL, Hash: item.anchorHash,
+			})
+		}
+	}
+	anchorDocs, err := a.drepAnchorDocs(anchors, txn.Metadata())
+	if err != nil {
+		// Metadata is best-effort in a listing: serve the DReps without it
+		// rather than fail the page, but log so a broken cache is visible.
+		slog.Debug(
+			"drep anchor metadata lookup failed",
+			"component", "blockfrost",
+			"error", err,
+		)
+		anchorDocs = nil
 	}
 
 	ret := make([]DRepListItemInfo, 0, len(page))
@@ -1914,43 +2024,104 @@ func (a *NodeAdapter) DReps(
 			Retired:         item.retired,
 			Expired:         item.expired,
 			LastActiveEpoch: item.lastActive,
-			Metadata: a.drepAnchorMetadata(
-				item.anchorURL, item.anchorHash, txn.Metadata(),
+			Metadata: drepAnchorMetadata(
+				item.anchorURL, item.anchorHash, anchorDocs,
 			),
 		})
 	}
 	return ret, total, nil
 }
 
-// drepAnchorMetadata resolves a DRep's anchor document from the
-// off-chain metadata cache. It returns nil when the DRep has no anchor
-// or the document has not been fetched successfully; cache lookup
-// failures degrade to nil rather than failing the listing, but are
-// logged so a broken cache is not silently invisible.
-func (a *NodeAdapter) drepAnchorMetadata(
+// drepAnchorSources are the off-chain cache sources a DRep's anchor
+// document can be stored under, in order of preference. Pointer discovery
+// queues an anchor once per table that holds it (drep, registration_drep,
+// update_drep), and a retired DRep's anchor is only in the certificate
+// tables. The anchor hash authenticates the document, so a copy fetched
+// under any of these sources is the same document.
+var drepAnchorSources = []string{
+	models.OffchainMetadataSourceDrep,
+	models.OffchainMetadataSourceDrepRegistration,
+	models.OffchainMetadataSourceDrepUpdate,
+}
+
+// drepAnchorKey keys a pointer the way pointer discovery stores it, with
+// the URL trimmed.
+func drepAnchorKey(url string, hash []byte) string {
+	return strings.TrimSpace(url) + "\x00" + string(hash)
+}
+
+// preferDrepAnchorDoc reports whether candidate should replace current
+// for one (url, hash) pointer: a fetched document beats one that is not,
+// and otherwise the earlier source in drepAnchorSources wins.
+func preferDrepAnchorDoc(current, candidate *models.OffchainMetadata) bool {
+	if current == nil {
+		return true
+	}
+	return candidate.Status == models.OffchainMetadataStatusFetched &&
+		current.Status != models.OffchainMetadataStatusFetched
+}
+
+// drepAnchorDocs loads the cached documents behind anchors from every DRep
+// anchor source in one query, keyed by drepAnchorKey and resolved with
+// preferDrepAnchorDoc.
+func (a *NodeAdapter) drepAnchorDocs(
+	anchors []models.OffchainMetadataPointer,
+	txn dbtypes.Txn,
+) (map[string]*models.OffchainMetadata, error) {
+	docs, err := a.db().Metadata().GetOffchainMetadataByPointers(
+		drepAnchorSources, anchors, txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	rank := make(map[string]int, len(drepAnchorSources))
+	for i, source := range drepAnchorSources {
+		rank[source] = i
+	}
+	// Visit the sources in preference order, so preferDrepAnchorDoc's
+	// tie on status falls to the earlier source.
+	slices.SortStableFunc(docs, func(x, y models.OffchainMetadata) int {
+		return rank[x.SourceType] - rank[y.SourceType]
+	})
+	ret := make(map[string]*models.OffchainMetadata, len(docs))
+	for i := range docs {
+		doc := &docs[i]
+		key := drepAnchorKey(doc.URL, doc.Hash)
+		if preferDrepAnchorDoc(ret[key], doc) {
+			ret[key] = doc
+		}
+	}
+	return ret, nil
+}
+
+// drepAnchorDoc returns the cached document behind one DRep anchor,
+// resolved across drepAnchorSources like drepAnchorDocs.
+func (a *NodeAdapter) drepAnchorDoc(
+	url string,
+	hash []byte,
+	txn dbtypes.Txn,
+) (*models.OffchainMetadata, error) {
+	docs, err := a.drepAnchorDocs(
+		[]models.OffchainMetadataPointer{{URL: url, Hash: hash}}, txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return docs[drepAnchorKey(url, hash)], nil
+}
+
+// drepAnchorMetadata builds a DRep list item's metadata from docs. It
+// returns nil when the DRep has no anchor or its document has not been
+// fetched successfully.
+func drepAnchorMetadata(
 	anchorURL string,
 	anchorHash []byte,
-	txn dbtypes.Txn,
+	docs map[string]*models.OffchainMetadata,
 ) *DRepMetadataInfo {
 	if anchorURL == "" {
 		return nil
 	}
-	doc, err := a.db().Metadata().GetOffchainMetadata(
-		models.OffchainMetadataSourceDrep,
-		anchorURL,
-		anchorHash,
-		txn,
-	)
-	if err != nil {
-		slog.Debug(
-			"drep anchor metadata lookup failed",
-			"component", "blockfrost",
-			"url", anchorURL,
-			"hash", hex.EncodeToString(anchorHash),
-			"error", err,
-		)
-		return nil
-	}
+	doc := docs[drepAnchorKey(anchorURL, anchorHash)]
 	if doc == nil ||
 		doc.Status != models.OffchainMetadataStatusFetched ||
 		len(doc.Content) == 0 {
@@ -2064,8 +2235,23 @@ func offchainFetchError(
 				url,
 			),
 		}
-	case doc.LastHTTPStatus > 0 &&
-		(doc.LastHTTPStatus < 200 || doc.LastHTTPStatus >= 300):
+	case strings.HasPrefix(
+		doc.LastError, models.OffchainFetchErrBadContentTypePrefix,
+	):
+		return &OffchainFetchErrorInfo{
+			Code: "HTTP_RESPONSE_ERROR",
+			Message: fmt.Sprintf(
+				"Error Offchain %s: HTTP Response error from %s: "+
+					"expected JSON, but got : %q",
+				sourceLabel,
+				url,
+				strings.TrimPrefix(
+					doc.LastError,
+					models.OffchainFetchErrBadContentTypePrefix,
+				),
+			),
+		}
+	case doc.LastHTTPStatus > 0 && doc.LastHTTPStatus != http.StatusOK:
 		statusText := http.StatusText(int(doc.LastHTTPStatus))
 		return &OffchainFetchErrorInfo{
 			Code: "HTTP_RESPONSE_ERROR",
@@ -2955,17 +3141,15 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockfrostRewardTypes is the allow-list of reward_account_output.reward_type
-// values (ledger/rewards.RewardType: RewardTypeLeader "leader", RewardTypeMember
-// "member") that dingo produces today, plus "pool_deposit_refund", which
-// dingo does not yet produce but the Blockfrost account_reward_content "type"
-// enum already defines. It is a package-level var, built once rather than
-// per-request.
+// blockfrostRewardTypes is the allow-list of reward types dingo produces:
+// reward_account_output.reward_type values (ledger/rewards.RewardType:
+// RewardTypeLeader "leader", RewardTypeMember "member") and the
+// "pool_deposit_refund" Blockfrost names db-sync's "refund"
+// (models.RewardTypePoolDepositRefund) rows. It is a package-level var,
+// built once rather than per-request.
 //
-// Membership, not translation, is the point: every recognized value already
-// matches its lowercased form verbatim, so this is not a mapping table. Its
-// job is to catch the day dingo starts producing a reward_type outside this
-// closed set — which would silently make the Blockfrost response
+// Its job is to catch the day dingo starts producing a reward_type outside
+// this closed set — which would silently make the Blockfrost response
 // schema-invalid otherwise. AccountRewardHistory logs a warning when a row's
 // type is not in this set and still passes the lowercased value through
 // rather than dropping the row.
@@ -3046,11 +3230,17 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 		// cannot underflow: row.Epoch is a uint64 and this is addition, so a
 		// stored epoch of 0 (or any value) yields a valid earned epoch.
 		earnedEpoch := row.Epoch + 1
+		rewardType := strings.ToLower(row.RewardType)
+		// db-sync records a pool deposit refund as earned and spendable in
+		// the retirement epoch, which is the refund row's Epoch.
+		if row.RewardType == models.RewardTypePoolDepositRefund {
+			earnedEpoch = row.Epoch
+			rewardType = "pool_deposit_refund"
+		}
 		epoch, err := uint64ToInt32(earnedEpoch, "reward epoch")
 		if err != nil {
 			return nil, 0, err
 		}
-		rewardType := strings.ToLower(row.RewardType)
 		if _, ok := blockfrostRewardTypes[rewardType]; !ok {
 			slog.Warn(
 				"account reward history: reward_type outside the Blockfrost account_reward_content enum",
@@ -3074,7 +3264,9 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockSlotLeader names the issuer of a block as db-sync records it: a block
+// blockSlotLeader names the issuer of a block as db-sync records it. A Byron
+// block is named after the genesis key that issued it (byronSlotLeader) and
+// an epoch boundary block, which no key issued, by a fixed name. A block
 // issued by a Shelley genesis delegate rather than a pool is named
 // "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
 // hash. Only the eras with a decentralisation parameter, Shelley through
@@ -3085,6 +3277,14 @@ func (a *NodeAdapter) blockSlotLeader(
 	decoded gledger.Block,
 	delegates map[uint64][]lcommon.Blake2b224,
 ) (string, error) {
+	switch b := decoded.(type) {
+	case *byron.ByronEpochBoundaryBlock:
+		return epochBoundarySlotLeader, nil
+	case *byron.ByronMainBlock:
+		if b.BlockHeader != nil {
+			return byronSlotLeader(b.BlockHeader.ConsensusData.PubKey), nil
+		}
+	}
 	issuer := decoded.IssuerVkey()
 	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
 		return blockIssuer(issuer), nil
@@ -3098,6 +3298,21 @@ func (a *NodeAdapter) blockSlotLeader(
 		active = bySlot[block.Slot]
 	}
 	return slotLeaderName(issuer, active), nil
+}
+
+// epochBoundarySlotLeader is the slot_leader db-sync gives a Byron epoch
+// boundary block, which no key issued.
+const epochBoundarySlotLeader = "Epoch boundary slot leader"
+
+// byronSlotLeader names a Byron block's issuer as db-sync does: the genesis
+// key the header names, as "ByronGenesis-" and the first eight bytes of the
+// Blake2b-256 hash of that extended key's 32-byte public key.
+func byronSlotLeader(genesisKey []byte) string {
+	if len(genesisKey) < ed25519.PublicKeySize {
+		return ""
+	}
+	hash := lcommon.Blake2b256Hash(genesisKey[:ed25519.PublicKeySize])
+	return "ByronGenesis-" + hex.EncodeToString(hash[:8])
 }
 
 // genesisDelegateEra reports whether blocks of the type can be issued by a
@@ -5005,6 +5220,13 @@ func (a *NodeAdapter) TransactionEvaluate(
 				err,
 			)
 		}
+		// Only a redeemer's script reads the resolved inputs, so Ogmios
+		// answers a transaction without redeemers with an empty result
+		// whether or not its inputs still exist. Any other resolution
+		// failure may be a storage fault and is still reported.
+		if !hasRedeemers(tx) && isMissingInputFailure(err) {
+			return TransactionEvaluationResponse{}, nil
+		}
 		return nil, fmt.Errorf(
 			"%w: %w",
 			ErrTransactionEvaluation,
@@ -5027,6 +5249,37 @@ func (a *NodeAdapter) TransactionEvaluate(
 		}
 	}
 	return result, nil
+}
+
+// hasRedeemers reports whether tx, or any of its Dijkstra sub-transactions,
+// carries a redeemer.
+func hasRedeemers(tx lcommon.Transaction) bool {
+	return witnessSetHasRedeemers(tx.Witnesses()) ||
+		slices.ContainsFunc(
+			lcommon.SubTransactionWitnessSetsFromTransaction(tx),
+			witnessSetHasRedeemers,
+		)
+}
+
+func witnessSetHasRedeemers(witnesses lcommon.TransactionWitnessSet) bool {
+	if witnesses == nil || witnesses.Redeemers() == nil {
+		return false
+	}
+	for range witnesses.Redeemers().Iter() {
+		return true
+	}
+	return false
+}
+
+// isMissingInputFailure reports an input that resolution found absent or
+// already spent, rather than one it could not read.
+func isMissingInputFailure(err error) bool {
+	if !errors.Is(err, lcommon.ErrInputResolution) &&
+		!errors.Is(err, lcommon.ErrReferenceInputResolution) {
+		return false
+	}
+	return errors.Is(err, database.ErrUtxoNotFound) ||
+		errors.Is(err, ledger.ErrUtxoAlreadyConsumed)
 }
 
 // TransactionCBOR returns raw signed transaction CBOR bytes for the requested
@@ -5134,12 +5387,8 @@ func (a *NodeAdapter) TransactionUTXOs(
 				decodedOutput,
 			)
 		}
-		// Blockfrost reports no consumer for a collateral output, even one a
-		// later transaction spent.
-		var consumedByTx *string
-		if !isCollateralReturn {
-			consumedByTx = optionalHexString(output.SpentAtTxHash)
-		}
+		// A phase-2 invalid transaction's collateral return is the one UTxO
+		// it creates, so it is listed as a regular output with its spender.
 		outputs = append(outputs, TransactionOutputInfo{
 			Address:             address,
 			Amount:              addressAmountsFromUtxo(output),
@@ -5147,8 +5396,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 			DataHash:            optionalHexString(output.DatumHash),
 			InlineDatum:         inlineDatum,
 			ReferenceScriptHash: referenceScriptHash,
-			ConsumedByTx:        consumedByTx,
-			Collateral:          isCollateralReturn,
+			ConsumedByTx:        optionalHexString(output.SpentAtTxHash),
 		})
 	}
 	// db-sync records a collateral return of a valid transaction too, and
@@ -5642,6 +5890,12 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	certSlot, err := poolCertificateSlot(db, txn, tx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get certificate slot for transaction %x: %w", hash, err,
+		)
+	}
 
 	networkID := a.networkID()
 	ret := []TransactionPoolUpdateInfo{}
@@ -5649,6 +5903,15 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		c, ok := cert.Certificate.(*lcommon.PoolRegistrationCertificate)
 		if !ok {
 			continue
+		}
+		pool, err := db.GetPool(ctx, c.Operator, true, txn)
+		if err != nil && !errors.Is(err, models.ErrPoolNotFound) {
+			return nil, fmt.Errorf(
+				"get pool for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
 		}
 		metadata, err := transactionPoolMetadata(db, txn, c.PoolMetadata)
 		if err != nil {
@@ -5693,8 +5956,22 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			)
 		}
 
+		history, err := poolRegistrationsBefore(
+			db, txn, pool, c.Operator, certSlot,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get pool registrations for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
+		}
+
 		ret = append(ret, TransactionPoolUpdateInfo{
-			ActiveEpoch:   epoch.EpochId + 2,
+			ActiveEpoch: poolRegistrationActiveEpoch(
+				history, certSlot, epoch.EpochId,
+			),
 			CertIndex:     cert.Index,
 			FixedCost:     strconv.FormatUint(c.Cost, 10),
 			MarginCost:    ratToFloat64(&c.Margin),
@@ -5708,6 +5985,104 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		})
 	}
 	return ret, nil
+}
+
+// poolCertificateSlot is the slot tx's pool certificates take effect at: the
+// ledger context slot of a certified Leios closure, which the stored
+// registrations carry and which precedes the slot tx was applied at, or else
+// that applied slot. Ranking the certificate's own registration against the
+// applied slot would count it as its own predecessor.
+func poolCertificateSlot(
+	db *database.Database,
+	txn *database.Txn,
+	tx *models.Transaction,
+) (uint64, error) {
+	slot, ok, err := db.Metadata().GetTransactionLedgerContextSlot(
+		tx.ID, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return slot, nil
+	}
+	return tx.Slot, nil
+}
+
+// poolRegistrationsBefore returns the pool's registration in effect just
+// before slot, and the retirements filed before slot, for
+// poolRegistrationActiveEpoch. GetPool carries only the latest registration, which for a pool's newest
+// certificate is that certificate itself, so an update would otherwise look
+// like a first registration.
+func poolRegistrationsBefore(
+	db *database.Database,
+	txn *database.Txn,
+	pool *models.Pool,
+	operator lcommon.PoolKeyHash,
+	slot uint64,
+) (*models.Pool, error) {
+	ret := &models.Pool{}
+	if pool == nil || slot == 0 {
+		return ret, nil
+	}
+	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
+		[]lcommon.PoolKeyHash{operator}, slot-1, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Registration = registrations
+	// The pool's own retirements are only its latest one, so a later
+	// retirement would hide an earlier one that ended the registration
+	// this certificate follows.
+	retirements, err := db.Metadata().GetPoolRetirementsBeforeSlot(
+		pool.ID, slot, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Retirement = retirements
+	return ret, nil
+}
+
+// poolRegistrationActiveEpoch is the epoch db-sync, and so Blockfrost,
+// reports a pool registration in a transaction at slot, in epoch, as taking
+// effect: two epochs on when the pool is not registered at that point, and
+// three for an update of a registered pool. The ledger applies a first
+// registration at once but defers a re-registration to the next epoch
+// boundary, and both then wait for the stake snapshot.
+//
+// The pool is registered when an earlier registration exists and no
+// retirement filed after the latest one has taken effect by epoch; a
+// re-registration cancels a pending retirement. Certificates are compared by
+// slot only, so a second registration of the pool in the same block counts as
+// a first one.
+func poolRegistrationActiveEpoch(
+	pool *models.Pool,
+	slot uint64,
+	epoch uint64,
+) uint64 {
+	if pool == nil {
+		return epoch + 2
+	}
+	var latest uint64
+	registered := false
+	for _, reg := range pool.Registration {
+		if reg.AddedSlot < slot && (!registered || reg.AddedSlot > latest) {
+			latest = reg.AddedSlot
+			registered = true
+		}
+	}
+	if !registered {
+		return epoch + 2
+	}
+	for _, ret := range pool.Retirement {
+		if ret.AddedSlot > latest && ret.AddedSlot < slot &&
+			ret.Epoch <= epoch {
+			return epoch + 2
+		}
+	}
+	return epoch + 3
 }
 
 // transactionPoolMetadata returns a pool registration certificate's metadata
@@ -5795,12 +6170,15 @@ func (a *NodeAdapter) TransactionRedeemers(
 		return nil, err
 	}
 
+	// db-sync inserts a transaction's redeemers in witness map order (tag,
+	// then index) and Blockfrost sorts them by index alone, so ties on index
+	// fall back to tag.
 	redeemers := slices.Clone(tx.Redeemers)
 	slices.SortFunc(redeemers, func(a, b models.Redeemer) int {
-		if c := cmp.Compare(a.Tag, b.Tag); c != 0 {
+		if c := cmp.Compare(a.Index, b.Index); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Index, b.Index)
+		return cmp.Compare(a.Tag, b.Tag)
 	})
 	if len(redeemers) == 0 {
 		return []TransactionRedeemerInfo{}, nil
@@ -6866,17 +7244,10 @@ func (a *NodeAdapter) protocolParamsForSlotFrom(
 	return pparams, nil
 }
 
-func (a *NodeAdapter) slotToTime(slot uint64) (time.Time, error) {
-	if a.slotTime != nil {
-		return a.slotTime(slot)
-	}
-	return a.ledgerState.SlotToTime(slot)
-}
-
 func (a *NodeAdapter) transactionBlockTime(
 	tx models.Transaction,
 ) (int64, error) {
-	blockTime, err := a.slotToTime(tx.Slot)
+	blockTime, err := a.ledgerState.SlotToTime(tx.Slot)
 	if err != nil {
 		return 0, fmt.Errorf(
 			"convert slot %d to block time for transaction %x: %w",

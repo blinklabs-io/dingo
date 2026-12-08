@@ -120,12 +120,6 @@ type SCLSExportConfig struct {
 	Output string
 	// Tool names the exporting program and its version.
 	Tool string
-	// Now supplies the creation time; nil selects time.Now.
-	Now func() time.Time
-
-	// verify reads the finished file back and returns its global root. Only
-	// tests set it; nil verifies the whole file with scls.Verify.
-	verify func(io.Reader) (scls.Hash, error)
 }
 
 // SCLSExportResult describes a published export.
@@ -203,12 +197,8 @@ func ExportSCLS(
 		}
 	}()
 
-	now := cfg.Now
-	if now == nil {
-		now = time.Now
-	}
 	w, err := scls.NewWriter(f, scls.WithSummary(scls.ManifestSummary{
-		CreatedAt: now().UTC().Format(time.RFC3339),
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		Tool:      cfg.Tool,
 		Comment:   SCLSParityComment,
 	}))
@@ -239,7 +229,7 @@ func ExportSCLS(
 	if err := f.Close(); err != nil {
 		return res, fmt.Errorf("scls export: close staged file: %w", err)
 	}
-	if err := verifySCLS(ctx, partial, root, cfg.verify); err != nil {
+	if err := verifySCLS(ctx, partial, root); err != nil {
 		return res, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -328,32 +318,22 @@ func verifySCLS(
 	ctx context.Context,
 	path string,
 	want scls.Hash,
-	verify func(io.Reader) (scls.Hash, error),
 ) error {
 	f, err := os.Open(path) // #nosec G304 -- staged by this export
 	if err != nil {
 		return fmt.Errorf("scls export: open staged file: %w", err)
 	}
 	defer f.Close()
-	if verify == nil {
-		verify = func(r io.Reader) (scls.Hash, error) {
-			vr, err := scls.Verify(r, scls.VerifyFull)
-			if err != nil {
-				return scls.Hash{}, err
-			}
-			return vr.RootHash, nil
-		}
-	}
 	// scls.Verify reads to EOF without a context, so a cancelled export would
 	// otherwise scan the whole staged file before its cleanup runs.
-	got, err := verify(ctxReader{ctx: ctx, r: f})
+	result, err := scls.Verify(ctxReader{ctx: ctx, r: f}, scls.VerifyFull)
 	if err != nil {
 		return fmt.Errorf("scls export: verify staged file: %w", err)
 	}
-	if got != want {
+	if result.RootHash != want {
 		return fmt.Errorf(
 			"scls export: verified root %x differs from the written root %x",
-			got, want,
+			result.RootHash, want,
 		)
 	}
 	return nil

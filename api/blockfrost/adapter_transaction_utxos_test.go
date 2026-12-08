@@ -126,8 +126,7 @@ func markUtxosTestSpent(
 // names none.
 func TestNodeAdapterTransactionUTXOsConsumedByTx(t *testing.T) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	tx := &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{
 			TxInputs: conway.NewConwayTransactionInputSet(
@@ -159,14 +158,14 @@ func TestNodeAdapterTransactionUTXOsConsumedByTx(t *testing.T) {
 	require.Nil(t, got.Outputs[1].ConsumedByTx)
 }
 
-// A phase-2 invalid transaction's collateral return reports no consumer even
-// when a later transaction spent it.
-func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
+// A phase-2 invalid transaction's collateral return is the one output it
+// creates: it is listed as a regular output with the transaction that spent
+// it, as live Blockfrost lists Preview 842a18e8...85cc output 1.
+func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTx(
 	t *testing.T,
 ) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	collateralReturn := utxosTestOutput(3_000_000)
 	tx := &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{
@@ -195,8 +194,10 @@ func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
 	got, err := adapter.TransactionUTXOs(context.Background(), stored.Hash)
 	require.NoError(t, err)
 	require.Len(t, got.Outputs, 1)
-	require.True(t, got.Outputs[0].Collateral)
-	require.Nil(t, got.Outputs[0].ConsumedByTx)
+	require.False(t, got.Outputs[0].Collateral)
+	require.Equal(t, uint32(1), got.Outputs[0].OutputIndex)
+	require.NotNil(t, got.Outputs[0].ConsumedByTx)
+	require.Equal(t, hex.EncodeToString(spender), *got.Outputs[0].ConsumedByTx)
 }
 
 // Preview transaction 5d438cce...a71b: Blockfrost lists its reference
@@ -285,8 +286,7 @@ func TestTransactionInputInfoReferenceFalse(t *testing.T) {
 // outputs, as Preview transaction 5d438cce...a71b's index 3 is.
 func TestNodeAdapterTransactionUTXOsValidCollateralReturn(t *testing.T) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	address, err := lcommon.NewAddress(
 		"addr_test1qq969yp0wz6qw9kcfh3ansqamsvm29x337dkjyf3nfefqrtwu22xqq55v3vnm4fu69p4qf0zu4s57c97qcgyc495wt4smkcg42",
 	)

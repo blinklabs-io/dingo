@@ -61,7 +61,7 @@ func TestDeferredHeaderMarkerRoundTrip(t *testing.T) {
 		markerValues[marker.Key] = marker.Value
 	}
 	require.Equal(t, map[string][]byte{
-		"10:aa": []byte{1},
+		"10:aa": {1},
 		"20:bb": []byte("true@127.0.0.1:3001"),
 	}, markerValues)
 

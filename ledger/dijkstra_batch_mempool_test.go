@@ -129,7 +129,7 @@ func TestDijkstraBatchPendingBalanceAgreesWithAppliedBalance(t *testing.T) {
 	ls.metrics.init(prometheus.NewRegistry())
 	ls.publishSnapshotsLocked()
 
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -244,7 +244,7 @@ func TestMempoolIndexesConfirmedInputsThroughLedgerSession(t *testing.T) {
 	ls.metrics.init(prometheus.NewRegistry())
 	ls.publishSnapshotsLocked()
 
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),

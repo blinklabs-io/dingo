@@ -332,9 +332,9 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 		),
 		WithDatabaseWorkerPoolConfig(workerPoolCfg),
 		WithStorageMode(storageMode),
-		WithBlockfrostPort(0),
-		WithMeshPort(0),
-		WithUtxorpcPort(0),
+		withBuiltinAPIPort(plugin.CapabilityAPIBlockfrost, 0),
+		withBuiltinAPIPort(plugin.CapabilityAPIMesh, 0),
+		withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, 0),
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -373,7 +373,7 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 	// front, through the validating constructor, so the live-restore
 	// reconstruction assertions below exercise the production path rather
 	// than a hand-assembled instance.
-	harnessMempool, err := mempool.NewMempool(mempool.MempoolConfig{
+	harnessMempool, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger:          logger,
 		PromRegistry:    prometheus.NewRegistry(),
 		Validator:       ledgerState,
@@ -389,8 +389,8 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 		NetworkMagic:   2, // preview
 		LedgerState:    ledgerState,
 		ChainLedger:    newSDKLedgerRole(ledgerState),
-		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
-		ChainsyncState: chainsync.NewState(eventBus, ledgerState),
+		Mempool:        harnessMempool,
+		ChainsyncState: chainsync.NewStateWithConfig(eventBus, ledgerState, chainsync.DefaultConfig()),
 		ConnManager:    harnessConnManager,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger:      logger,
@@ -1002,8 +1002,8 @@ func alonzoEmptyBody(t testing.TB) (lcommon.Blake2b256, uint64) {
 //
 // Unlike internal/test/testutil.BuildValidatedConwayBlockBytes, this proves
 // the VRF output directly for the caller-chosen slot rather than searching
-// a window for one that beats a leadership threshold: gouroboros'
-// verifyBlockHeaderOnlyCrypto path used at header admission time skips
+// a window for one that beats a leadership threshold: the cryptographic
+// validation used at header admission time skips
 // stake-pool/leadership validation (VerifyConfig.SkipStakePoolValidation),
 // checking only that the VRF proof and KES signature are well-formed and
 // match the given epoch nonce -- so any real, non-degenerate keypair
@@ -1571,27 +1571,23 @@ func TestLiveTruncateResumesAfterCompletedStorageStopFailure(t *testing.T) {
 // over: reopening storage while that worker might still be using it would
 // race the new database instance against the old one. Truncate must
 // instead cancel the node for a supervised restart.
-// Not t.Parallel: swaps ledger.CloseDBWorkerPoolShutdownTimeout, a variable
-// in another package that every concurrent LedgerState close would observe.
 func TestLiveTruncateCancelsInsteadOfResumingWhenStorageDrainUnconfirmed(
 	t *testing.T,
 ) {
+	t.Parallel()
+
 	const numBlocks = 10
 	n, points := newLiveLifecycleTestNodeWithGenesis(
 		t, numBlocks, nil,
 		ledger.DatabaseWorkerPoolConfig{WorkerPoolSize: 1, TaskQueueSize: 1},
 	)
 
-	origTimeout := ledger.CloseDBWorkerPoolShutdownTimeout
-	ledger.CloseDBWorkerPoolShutdownTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { ledger.CloseDBWorkerPoolShutdownTimeout = origTimeout })
-
 	oldDB := n.db
 	oldLedgerState := n.ledgerState
 
 	started := make(chan struct{})
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	defer close(release)
 	go func() {
 		_ = oldLedgerState.SubmitAsyncDBOperation(
 			func(db *database.Database) error {
@@ -2034,28 +2030,6 @@ func TestSwapInRestoredDataDirRetainsBackupUntilCallerConfirms(t *testing.T) {
 	requireNoDir(t, stagingDir)
 }
 
-func withInjectedSyncFailure(
-	t *testing.T,
-	failAt int,
-	injectErr error,
-	beforeReturn func(),
-) {
-	t.Helper()
-	orig := syncDataDirParent
-	t.Cleanup(func() { syncDataDirParent = orig })
-	calls := 0
-	syncDataDirParent = func(path string) error {
-		calls++
-		if calls == failAt {
-			if beforeReturn != nil {
-				beforeReturn()
-			}
-			return injectErr
-		}
-		return orig(path)
-	}
-}
-
 // TestSwapInRestoredDataDirRollsBackWhenFirstSyncFails guards against a
 // real gap: dataDir has already been renamed to backupDir by the time the
 // first fsync runs, so a failure there is not the same as the rename
@@ -2065,27 +2039,28 @@ func withInjectedSyncFailure(
 // assumes it's still in place. swapInRestoredDataDir must roll the first
 // rename back and report a normal (recoverable) error when that rollback
 // succeeds.
-// Not t.Parallel: withInjectedSyncFailure swaps a package-level sync
-// seam that every concurrent restore in this package would observe.
 func TestSwapInRestoredDataDirRollsBackWhenFirstSyncFails(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	stagingDir := dataDir + restoreStagingSuffix
+	backupDir := dataDir + preRestoreBackupSuffix
 	writeMarkerFile(t, dataDir, "original")
 	writeMarkerFile(t, stagingDir, "restored")
+	require.NoError(t, os.Rename(dataDir, backupDir))
 
-	withInjectedSyncFailure(t, 1, errors.New("injected sync failure"), nil)
+	syncErr := errors.New("directory sync failure")
+	err := rollbackRestoreSwap(dataDir, backupDir, backupDir, syncErr)
 
-	n := newSwapTestNode(t, dataDir)
-	_, err := n.swapInRestoredDataDir(stagingDir)
-	require.Error(t, err)
+	require.ErrorIs(t, err, syncErr)
 	require.NotErrorIs(t, err, errRestoreSwapUnrecoverable)
 
 	// Rolled back: dataDir must hold the ORIGINAL content again, with no
 	// leftover backup directory -- not left absent, and not left holding
 	// the restored content that was never actually activated.
 	requireMarkerFile(t, dataDir, "original")
-	requireNoDir(t, dataDir+preRestoreBackupSuffix)
+	requireNoDir(t, backupDir)
 	// stagingDir (the restored data) was never consumed -- still there,
 	// untouched, for a retry.
 	requireMarkerFile(t, stagingDir, "restored")
@@ -2102,6 +2077,8 @@ func TestSwapInRestoredDataDirRollsBackWhenFirstSyncFails(t *testing.T) {
 func TestSwapInRestoredDataDirUnrecoverableWhenFirstSyncFailsAndRollbackFails(
 	t *testing.T,
 ) {
+	t.Parallel()
+
 	if runtime.GOOS == "windows" {
 		t.Skip("directory permission bits don't apply the same way on windows")
 	}
@@ -2111,50 +2088,63 @@ func TestSwapInRestoredDataDirUnrecoverableWhenFirstSyncFailsAndRollbackFails(
 
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
-	stagingDir := dataDir + restoreStagingSuffix
+	backupDir := dataDir + preRestoreBackupSuffix
 	writeMarkerFile(t, dataDir, "original")
-	writeMarkerFile(t, stagingDir, "restored")
+	require.NoError(t, os.Rename(dataDir, backupDir))
 	t.Cleanup(func() { _ = os.Chmod(base, 0o755) })
 
 	// The rollback rename needs to create a new entry named dataDir
 	// directly inside base, which a read-only base refuses -- made
 	// read-only right as the injected sync failure is reported, so the
 	// first rename (which already succeeded by then) is unaffected.
-	withInjectedSyncFailure(
-		t,
-		1,
-		errors.New("injected sync failure"),
-		func() {
-			require.NoError(t, os.Chmod(base, 0o500))
-		},
-	)
-
-	n := newSwapTestNode(t, dataDir)
-	_, err := n.swapInRestoredDataDir(stagingDir)
-	require.Error(t, err)
+	require.NoError(t, os.Chmod(base, 0o500))
+	syncErr := errors.New("directory sync failure")
+	err := rollbackRestoreSwap(dataDir, backupDir, backupDir, syncErr)
+	require.ErrorIs(t, err, syncErr)
 	require.ErrorIs(t, err, errRestoreSwapUnrecoverable)
+	requireNoDir(t, dataDir)
+	requireMarkerFile(t, backupDir, "original")
 }
 
-// Not t.Parallel: withInjectedSyncFailure swaps the package-level sync seam.
 func TestSwapInRestoredDataDirPreservesActivatedSwapWhenSecondSyncFails(
 	t *testing.T,
 ) {
+	t.Parallel()
+
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	stagingDir := dataDir + restoreStagingSuffix
+	wantBackupDir := dataDir + preRestoreBackupSuffix
 	writeMarkerFile(t, dataDir, "original")
 	writeMarkerFile(t, stagingDir, "restored")
+	require.NoError(t, os.Rename(dataDir, wantBackupDir))
+	require.NoError(t, os.Rename(stagingDir, dataDir))
 
-	withInjectedSyncFailure(t, 2, errors.New("injected sync failure"), nil)
-
-	n := newSwapTestNode(t, dataDir)
-	backupDir, err := n.swapInRestoredDataDir(stagingDir)
-	require.Error(t, err)
+	syncErr := errors.New("directory sync failure")
+	backupDir, err := confirmRestoreSwap(base, wantBackupDir, syncErr)
+	require.ErrorIs(t, err, syncErr)
+	require.ErrorIs(t, err, errRestoreSwapActivated)
 	require.ErrorContains(t, err, "durability is unconfirmed")
-	require.Equal(t, dataDir+preRestoreBackupSuffix, backupDir)
+	require.Equal(t, wantBackupDir, backupDir)
 	requireMarkerFile(t, dataDir, "restored")
 	requireMarkerFile(t, backupDir, "original")
 	requireNoDir(t, stagingDir)
+}
+
+func TestSwapInRestoredDataDirRollsBackWhenStagingIsMissing(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	writeMarkerFile(t, dataDir, "original")
+
+	node := newSwapTestNode(t, dataDir)
+	backupDir, err := node.swapInRestoredDataDir(dataDir + restoreStagingSuffix)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NotErrorIs(t, err, errRestoreSwapUnrecoverable)
+	require.Empty(t, backupDir)
+	requireMarkerFile(t, dataDir, "original")
+	requireNoDir(t, dataDir+preRestoreBackupSuffix)
 }
 
 // TestReconcileInterruptedLiveRestoreSwapNoOpWithoutInterruption verifies
@@ -2393,11 +2383,6 @@ func addBlocksSerially(
 ) {
 	t.Helper()
 	requireLedgerAtChainTip(t, n)
-	// With no upstream connection and reachedTip unlatched, the ledger loop
-	// holds each lone new block for about two seconds waiting for more. A
-	// live truncate or restore builds a new ledger with the flag clear, so
-	// latch the current one.
-	n.ledgerState.MarkReachedTipForTesting()
 	subID, epochEvents := n.eventBus.SubscribeWithBuffer(
 		event.EpochTransitionEventType,
 		len(blocks),
@@ -2766,6 +2751,7 @@ func TestReinitializeAPIServersPreservesListenerFactory(t *testing.T) {
 		plugin.CapabilityAPIBlockfrost,
 		plugin.CapabilityAPIKupo,
 		plugin.CapabilityAPIMesh,
+		plugin.CapabilityAPIOgmios,
 	} {
 		t.Run(string(capability), func(t *testing.T) {
 			WithPluginSelection(capability, plugin.Selection{

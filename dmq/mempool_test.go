@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -197,54 +198,50 @@ func TestMessageMempool_AddRejectsMismatchedMessageID(t *testing.T) {
 
 func TestMessageMempool_AddExpired(t *testing.T) {
 	t.Parallel()
-
-	fixedNow := time.Unix(2_000_000_000, 0)
-	mp := NewMessageMempool(Config{
-		Now: func() time.Time { return fixedNow },
-	})
-	// #nosec G115 -- fixed test timestamp
-	msg := newTestMessage(
-		[]byte("expired"),
-		uint32(fixedNow.Add(-time.Minute).Unix()),
-	)
-
-	added, err := mp.Add(msg)
+	mp := NewMessageMempool(Config{})
+	// #nosec G115 -- test fixture timestamp
+	expiresAt := uint32(time.Now().Add(-time.Minute).Unix())
+	added, err := mp.Add(newTestMessage([]byte("expired"), expiresAt))
 	require.False(t, added)
 	require.ErrorIs(t, err, ErrExpired)
-	require.Equal(t, 0, mp.Len())
+	require.Zero(t, mp.Len())
 }
 
 func TestMessageMempool_AddRechecksExpiryUnderLock(t *testing.T) {
 	t.Parallel()
-
-	var mu sync.Mutex
-	now := time.Unix(2_000_000_000, 0)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
+	mp := NewMessageMempool(Config{})
+	expires := time.Now().Truncate(time.Second).Add(3 * time.Second)
+	// #nosec G115 -- test fixture timestamp
+	msg := newTestMessage([]byte("race"), uint32(expires.Unix()))
+	// A reader lets Add complete the duplicate check under its read lock
+	// but holds it at the later write lock. TryRLock fails only after that
+	// writer is queued, so the initial expiry check has already accepted it.
+	mp.mu.RLock()
+	unlock := sync.OnceFunc(mp.mu.RUnlock)
+	defer unlock()
+	type result struct {
+		added bool
+		err   error
 	}
-
-	mp := NewMessageMempool(Config{Now: nowFn})
-	// Simulate the message's expiresAt passing in the window between Add's
-	// early (unlocked) expiry check and the write lock that actually admits
-	// it -- a race otherwise too narrow to hit deterministically.
-	mp.testBeforeLock = func() {
-		mu.Lock()
-		now = now.Add(2 * time.Minute)
-		mu.Unlock()
-	}
-
-	mu.Lock()
-	// #nosec G115 -- fixed test timestamp
-	expiresAt := uint32(now.Add(time.Minute).Unix())
-	mu.Unlock()
-	msg := newTestMessage([]byte("race"), expiresAt)
-
-	added, err := mp.Add(msg)
-	require.False(t, added)
-	require.ErrorIs(t, err, ErrExpired)
-	require.Equal(t, 0, mp.Len())
+	done := make(chan result, 1)
+	go func() {
+		added, err := mp.Add(msg)
+		done <- result{added: added, err: err}
+	}()
+	require.Eventually(t, func() bool {
+		if mp.mu.TryRLock() {
+			mp.mu.RUnlock()
+			return false
+		}
+		return true
+	}, 2*time.Second, time.Millisecond, "Add did not reach its write lock")
+	require.True(t, time.Now().Before(expires), "Add reached the lock after expiry")
+	time.Sleep(time.Until(expires))
+	unlock()
+	admission := testutil.RequireReceive(t, done, time.Second, "Add after expiry")
+	require.False(t, admission.added)
+	require.ErrorIs(t, admission.err, ErrExpired)
+	require.Zero(t, mp.Len())
 }
 
 func TestMessageMempool_AddFullByMaxMessages(t *testing.T) {
@@ -304,59 +301,40 @@ func TestMessageMempool_AddPublishesEvent(t *testing.T) {
 
 func TestMessageMempool_TTLExpirySweepsAndPublishes(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		bus := event.NewEventBus(nil, nil)
+		t.Cleanup(bus.Close)
+		mp := NewMessageMempool(Config{
+			CleanupInterval: time.Second,
+			EventBus:        bus,
+		})
+		_, removeCh := bus.Subscribe(RemoveMessageEventType)
+		mp.Start()
+		t.Cleanup(func() { require.NoError(t, mp.Stop(context.Background())) })
 
-	var mu sync.Mutex
-	now := time.Unix(2_000_000_000, 0)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
+		// #nosec G115 -- virtual test timestamp
+		expiresAt := uint32(time.Now().Add(time.Minute).Unix())
+		msg := newTestMessage([]byte("ttl"), expiresAt)
+		wantID, err := ocommon.ComputeDmqMessageID(msg.Payload)
+		require.NoError(t, err)
+		added, err := mp.Add(msg)
+		require.NoError(t, err)
+		require.True(t, added)
 
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(bus.Close)
-	mp := NewMessageMempool(Config{
-		Now:             nowFn,
-		CleanupInterval: 10 * time.Millisecond,
-		EventBus:        bus,
+		time.Sleep(time.Minute - time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, 1, mp.Len())
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Zero(t, mp.Len())
+		require.Zero(t, mp.SizeBytes())
+		evt := testutil.RequireReceive(
+			t, removeCh, time.Second, "remove event for expired message",
+		)
+		data, ok := evt.Data.(RemoveMessageEvent)
+		require.True(t, ok)
+		require.Equal(t, wantID, data.MessageID)
 	})
-	_, removeCh := bus.Subscribe(RemoveMessageEventType)
-
-	mp.Start()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		require.NoError(t, mp.Stop(ctx))
-	})
-
-	mu.Lock()
-	// #nosec G115 -- fixed test timestamp
-	expiresAt := uint32(now.Add(time.Minute).Unix())
-	mu.Unlock()
-	msg := newTestMessage([]byte("ttl"), expiresAt)
-	wantID, err := ocommon.ComputeDmqMessageID(msg.Payload)
-	require.NoError(t, err)
-
-	added, err := mp.Add(msg)
-	require.NoError(t, err)
-	require.True(t, added)
-	require.Equal(t, 1, mp.Len())
-
-	mu.Lock()
-	now = now.Add(2 * time.Minute)
-	mu.Unlock()
-
-	testutil.WaitForCondition(t, func() bool {
-		return mp.Len() == 0
-	}, time.Second, "expired message must be swept from the pool")
-	require.Equal(t, int64(0), mp.SizeBytes())
-
-	evt := testutil.RequireReceive(
-		t, removeCh, time.Second, "remove event for expired message",
-	)
-	data, ok := evt.Data.(RemoveMessageEvent)
-	require.True(t, ok)
-	require.Equal(t, wantID, data.MessageID)
 }
 
 func TestMessageMempool_NextForPeerFIFOCursorAdvancement(t *testing.T) {

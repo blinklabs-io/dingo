@@ -260,38 +260,60 @@ func TestMigrateToIndexerDBMovesAnAPIStoreInPlace(t *testing.T) {
 // stop before the rename leaves the original store as it was.
 func TestMigrateToIndexerDBResumesAfterAStopAtEachStep(t *testing.T) {
 	t.Parallel()
-	for _, step := range []string{
-		migrateStepCopied, migrateStepRenamed, migrateStepLatched,
-	} {
+	for _, step := range []string{"copied", "renamed", "latched"} {
 		t.Run(step, func(t *testing.T) {
 			t.Parallel()
-			cfg, tip := seedAPIStore(t, "api", 4)
-			stop := errors.New("stopped after " + step)
+			const blocks = 4
+			cfg, tip := seedAPIStore(t, "api", blocks)
 			m := &indexerMigration{
 				cfg: cfg, logger: migrateTestLogger(),
-				afterStep: func(s string) error {
-					if s == step {
-						return stop
-					}
-					return nil
-				},
 			}
-			require.ErrorIs(t, m.run(t.Context()), stop)
-			if step == migrateStepCopied {
+			ctx := t.Context()
+			deps, err := m.dependencies("api")
+			require.NoError(t, err)
+			source, err := internalplugins.OpenDatabase(
+				ctx, m.databaseConfig("api", ""), m.selections(), deps,
+			)
+			require.NoError(t, err)
+			closeSource := func() error { return source.Close(context.WithoutCancel(ctx)) }
+			t.Cleanup(func() { require.NoError(t, closeSource()) })
+
+			// Use the real copy and leave its work directory behind as a
+			// process interrupted at any of these checkpoints would.
+			work, err := os.MkdirTemp(cfg.DatabasePath, migrateWorkPrefix)
+			require.NoError(t, err)
+			require.NoError(t, m.stageSQLiteIndexer(
+				ctx, source.Database, m.selections(), deps, work,
+				indexerdb.Tip{Slot: tip.Slot, BlockNumber: blocks, Hash: tip.Hash}, 0,
+			))
+			staged := filepath.Join(work, internalplugins.IndexerDirName)
+			require.FileExists(t, filepath.Join(staged, "metadata.sqlite"))
+			if step == "copied" {
 				require.NoDirExists(t, indexerDirOf(cfg),
 					"nothing is published before the rename")
+			} else {
+				require.NoError(t, os.Rename(staged, indexerDirOf(cfg)))
+				require.FileExists(t, filepath.Join(indexerDirOf(cfg), "metadata.sqlite"))
 			}
-			// What an interrupted copy leaves behind.
-			require.NoError(t, os.MkdirAll(
-				filepath.Join(cfg.DatabasePath, migrateWorkPrefix+"dead"),
-				0o700,
-			))
+			if step == "latched" {
+				interrupted := errors.New("source close completed before interruption")
+				require.ErrorIs(t, m.latchConsensus(ctx, source.Database, func() error {
+					return errors.Join(closeSource(), interrupted)
+				}), interrupted)
+			}
+			require.NoError(t, closeSource())
+			gates, ok, err := settingsresolve.ReadPersistedGateValues(cfg)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, "api", gates["storage_mode"])
+			require.Equal(t, step == "latched",
+				gates["indexer_layout"] == config.IndexerLayoutIndexerDB)
 
 			require.NoError(
-				t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil),
+				t, MigrateToIndexerDB(ctx, cfg, migrateTestLogger(), nil),
 			)
 			requireNoMigrationWork(t, cfg)
-			requireIndexerDBStores(t, cfg, tip, 4)
+			requireIndexerDBStores(t, cfg, tip, blocks)
 		})
 	}
 }

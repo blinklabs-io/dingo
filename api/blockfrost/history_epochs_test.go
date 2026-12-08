@@ -733,10 +733,11 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	stakes, total, err := fx.adapter.EpochStakes(ctx, 1, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
 	assert.Equal(t, 3, total, "the unregistered credential is not part of the distribution")
+	// db-sync's order: one slice of script then key credentials, reversed.
 	assert.Equal(t, []EpochStakeInfo{
+		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 		{StakeAddress: address(0, 0x01), PoolID: poolA, Amount: "700"},
 		{StakeAddress: address(1, 0x02), PoolID: poolA, Amount: "200"},
-		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 	}, stakes)
 	assert.Contains(t, address(1, 0x02), "stake_test17", "script credentials use the script stake address header")
 
@@ -744,7 +745,7 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)
 	require.Len(t, stakes, 1)
-	assert.Equal(t, "100", stakes[0].Amount)
+	assert.Equal(t, "200", stakes[0].Amount)
 
 	poolStakes, total, err := fx.adapter.EpochPoolStakes(ctx, 1, poolA, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
@@ -971,7 +972,7 @@ func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
 		{
 			Hash: genesis, Slot: 0, Valid: true,
 			BlockHash: mustHex(fx.adapter.ledgerState.CardanoNodeConfig().ByronGenesisHash),
-			Outputs: []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
+			Outputs:   []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
 		},
 		{
 			Hash: first, Slot: 60, Valid: true, Fee: 200000,
@@ -997,4 +998,39 @@ func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
 	assert.Equal(t, 2, info.TxCount)
 	assert.Equal(t, "59999998493362207", info.Output)
 	assert.Equal(t, "437793", info.Fees)
+}
+
+// Byron has no delegation, so the snapshot labelled by a Byron epoch, active
+// in the epoch after next, is an empty distribution rather than a missing
+// one, as is a captured snapshot with no delegators. Blockfrost lists no
+// stakes for such an epoch and reports its active stake as null.
+func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+
+	_, err := fx.raw.Exec(`UPDATE epoch_summary SET total_active_stake = '0', total_delegators = 0, total_pool_count = 0 WHERE epoch = 1`)
+	require.NoError(t, err)
+	info, err := fx.adapter.Epoch(ctx, 2)
+	require.NoError(t, err)
+	assert.Nil(t, info.ActiveStake)
+
+	_, err = fx.raw.Exec(`DELETE FROM epoch_summary WHERE epoch = 1`)
+	require.NoError(t, err)
+	_, err = fx.raw.Exec(`UPDATE epoch SET era_id = 0 WHERE epoch_id = 1`)
+	require.NoError(t, err)
+	stakes, total, err := fx.adapter.EpochStakes(
+		ctx, 2, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, stakes)
+	poolA, err := poolIDString(fx.poolA)
+	require.NoError(t, err)
+	poolStakes, total, err := fx.adapter.EpochPoolStakes(
+		ctx, 2, poolA, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, poolStakes)
 }

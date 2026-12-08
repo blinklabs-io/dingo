@@ -33,6 +33,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
@@ -150,13 +151,18 @@ func CalculateEtaVConway(
 		}
 		prevBlockNonce = tmpNonce
 	}
-	h, ok := block.Header().(*conway.ConwayBlockHeader)
-	if !ok {
+	var vrfOutput []byte
+	switch h := block.Header().(type) {
+	case *conway.ConwayBlockHeader:
+		vrfOutput = h.Body.VrfResult.Output
+	case *dijkstra.DijkstraBlockHeader:
+		vrfOutput = h.Body.VrfResult.Output
+	default:
 		return nil, errors.New("unexpected block type")
 	}
 	// Praos (Babbage+) uses domain separation + double hash,
 	// unlike TPraos which uses the raw VRF output directly.
-	vrfNonce := praosVRFNonceValue(h.Body.VrfResult.Output)
+	vrfNonce := praosVRFNonceValue(vrfOutput)
 	tmpNonce, err := CombineNonceBytes(
 		prevBlockNonce,
 		vrfNonce,
@@ -219,36 +225,41 @@ func ValidateTxConway(
 	// Validate TX through ledger validation rules (Phase-1).
 	// These must run even for isValid=false transactions, which still
 	// require valid structure, fees, and UTxO references for collateral.
-	errs := []error{}
+	var failures []rankedRuleFailure
 	for _, validationRule := range conwayValidationRules(ls) {
 		err = validationRule.validationFunc(tx, slot, ls, pp)
 		if err != nil {
-			errs = append(
-				errs,
-				semanticRuleValidationErrorFor(fmt.Errorf(
+			failures = append(failures, rankedRuleFailure{
+				rank: conwayRuleRank(validationRule.index),
+				err: fmt.Errorf(
 					"conway utxo validation rule %d: %w",
 					validationRule.index,
-					err,
-				)),
-			)
+					conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
+				),
+			})
 		}
 	}
 	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"conway parameter-change validation: %w", err,
-			)),
-		)
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(
+				lcommon.UtxoValidationRuleProposalProcedures,
+			),
+			err: fmt.Errorf("conway parameter-change validation: %w", err),
+		})
 	}
 	if err := ValidateTxFeeConway(tx, ls, tmpPparams); err != nil &&
-		(!isInputResolutionError(err) || len(errs) == 0) {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"conway fee validation: %w", err,
-			)),
-		)
+		(!isInputResolutionError(err) || len(failures) == 0) {
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(lcommon.UtxoValidationRuleFeeTooSmall),
+			err:  fmt.Errorf("conway fee validation: %w", err),
+		})
+	}
+	badInputs := badInputKeys(failures)
+	errs := make([]error, 0, len(failures))
+	for _, err := range sortRuleFailures(failures) {
+		if err = withoutReportedBadInputs(err, badInputs); err != nil {
+			errs = append(errs, semanticRuleValidationErrorFor(err))
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -292,12 +303,11 @@ func ValidateTxConway(
 			return nil
 		}
 	}
-	phase2Err := validateConwayPhase2(
+	phase2Err := validateTxPlutusConwayWithContext(
 		tx,
 		ls,
 		tmpPparams,
 		plutusCtx,
-		false,
 	)
 	if phase2Err == nil && resultKeyOK {
 		resultCache.add(resultKey)
@@ -410,7 +420,16 @@ func validateConwayFeaturesWithNeededPlutusV1V2(
 	if plutusVersion == "" {
 		return nil
 	}
+	return conwayFeaturesWithPlutusV1V2Error(tx, plutusVersion)
+}
 
+// conwayFeaturesWithPlutusV1V2Error returns the error for a Conway-only
+// transaction feature that a plutusVersion script context cannot carry, or
+// nil when there is none.
+func conwayFeaturesWithPlutusV1V2Error(
+	tx lcommon.Transaction,
+	plutusVersion string,
+) error {
 	if conwayCurrentTreasuryValuePresent(tx) {
 		return conway.CurrentTreasuryValueWithPlutusV1V2Error{
 			PlutusVersion: plutusVersion,
@@ -460,6 +479,71 @@ func validateConwayFeaturesWithNeededPlutusV1V2(
 	}
 
 	return nil
+}
+
+// plutusV1V2TranslationError returns why the PlutusV1 or PlutusV2 script
+// context of plutusScript cannot represent tx, or nil when it can or the
+// script is another language. These are the rules ValidateTxConway applies to
+// the whole transaction once any such script is needed; cardano-node's
+// evaluator applies them per redeemer, as a translation error of each
+// redeemer whose script is that language.
+func plutusV1V2TranslationError(
+	tx lcommon.Transaction,
+	scriptInputs conwayScriptInputs,
+	plutusScript lcommon.Script,
+) error {
+	var plutusVersion string
+	switch plutusScript.(type) {
+	case lcommon.PlutusV1Script:
+		plutusVersion = "PlutusV1"
+	case lcommon.PlutusV2Script:
+		plutusVersion = "PlutusV2"
+	default:
+		return nil
+	}
+	if err := conwayFeaturesWithPlutusV1V2Error(tx, plutusVersion); err != nil {
+		return err
+	}
+	if donation := tx.Donation(); donation != nil && donation.Sign() > 0 {
+		var amount uint64
+		if donation.IsUint64() {
+			amount = donation.Uint64()
+		}
+		return conway.TreasuryDonationWithPlutusV1V2Error{
+			Donation:      amount,
+			PlutusVersion: plutusVersion,
+		}
+	}
+	return plutusV1TranslationError(
+		tx,
+		scriptInputs.resolvedInputs,
+		scriptInputs.resolvedReferenceInputs,
+		plutusScript,
+	)
+}
+
+// plutusV1TranslationError returns why a PlutusV1 script context cannot
+// represent tx (an inline datum anywhere, and in Babbage also a reference
+// input or reference script), or nil when it can or plutusScript is not
+// PlutusV1.
+func plutusV1TranslationError(
+	tx lcommon.Transaction,
+	resolvedInputs []lcommon.Utxo,
+	resolvedReferenceInputs []lcommon.Utxo,
+	plutusScript lcommon.Script,
+) error {
+	if _, ok := plutusScript.(lcommon.PlutusV1Script); !ok {
+		return nil
+	}
+	// A view needing only this script scopes the upstream rule to this
+	// redeemer's language rather than to every script the transaction needs.
+	return babbage.ValidateInlineDatumsWithPlutusV1(tx, script.TxScriptView{
+		ResolvedInputs:          resolvedInputs,
+		ResolvedReferenceInputs: resolvedReferenceInputs,
+		Needed: map[lcommon.ScriptHash]lcommon.Script{
+			plutusScript.Hash(): plutusScript,
+		},
+	})
 }
 
 // conwayCurrentTreasuryValuePresent reports whether transaction-body key 21
@@ -575,61 +659,12 @@ func newConwayPlutusValidationContext(
 	return ret, nil
 }
 
-func ValidateTxPlutusConway(
-	tx lcommon.Transaction,
-	_ uint64,
-	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
-) error {
-	if pp == nil {
-		return ErrIncompatibleProtocolParams
-	}
-	return validateTxPlutusConway(tx, ls, pp, true)
-}
-
-func validateTxPlutusConway(
-	tx lcommon.Transaction,
-	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
-	validateRequiredRedeemers bool,
-) error {
-	plutusCtx, err := newConwayPlutusValidationContext(tx, ls)
-	if err != nil {
-		return err
-	}
-	phase2Err := validateTxPlutusConwayWithContext(
-		tx,
-		ls,
-		pp,
-		plutusCtx,
-		validateRequiredRedeemers,
-	)
-	return validatePlutusOutcome(tx, phase2Err)
-}
-
-// validateConwayPhase2 is a test seam: production always resolves to
-// validateTxPlutusConwayWithContext. Tests substitute a counting wrapper to
-// prove the phase-2 result cache skips repeated evaluations.
-var validateConwayPhase2 = validateTxPlutusConwayWithContext
-
 func validateTxPlutusConwayWithContext(
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
 	pp *conway.ConwayProtocolParameters,
 	plutusCtx conwayPlutusValidationContext,
-	validateRequiredRedeemers bool,
 ) error {
-	if validateRequiredRedeemers {
-		if err := validateConwayRequiredPlutusRedeemers(
-			tx,
-			plutusCtx.scriptInputs,
-			plutusCtx.inputs,
-			plutusCtx.assetMint,
-			plutusCtx.redeemers,
-		); err != nil {
-			return err
-		}
-	}
 	if plutusCtx.redeemers == nil {
 		return nil
 	}
@@ -1767,31 +1802,39 @@ func evaluateTxConway(
 		protocolMajorVersion(tmpPparams),
 	)
 	synthetic := syntheticV2CostModelInEffect(ls)
-	var txInfoV3 script.TxInfoV3
-	if txHasRedeemers(tx) {
-		txInfoV3, err = txInfos.v3()
-		if err != nil {
-			return 0, lcommon.ExUnits{}, nil, err
-		}
-	}
-	for _, redeemerPair := range txInfoV3.Redeemers {
+	for _, evalRedeemer := range evaluationRedeemers(
+		tx,
+		scriptInputs.resolvedInputsMap,
+		protocolMajorVersion(tmpPparams),
+	) {
 		if err := checkEvaluationCanceled(ls); err != nil {
 			return 0, lcommon.ExUnits{}, nil, err
 		}
-		purpose := redeemerPair.Key
+		purpose := evalRedeemer.purpose
+		redeemer := evalRedeemer.redeemer
 		if purpose == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"script purpose is nil",
-			)
+			failures.addUnmatched(redeemer)
+			continue
 		}
-		redeemer := redeemerPair.Value
 		// Lookup script from redeemer purpose
-		tmpScript := scriptInputs.scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scriptInputs.scripts, purpose.ScriptHash())
 		if tmpScript == nil {
 			failures.add(
 				redeemer.Tag,
 				redeemer.Index,
 				errors.New("could not find needed script"),
+			)
+			continue
+		}
+		if err := plutusV1V2TranslationError(
+			tx,
+			scriptInputs,
+			tmpScript,
+		); err != nil {
+			failures.add(
+				redeemer.Tag,
+				redeemer.Index,
+				conway.ScriptContextConstructionError{Err: err},
 			)
 			continue
 		}
@@ -1812,6 +1855,9 @@ func evaluateTxConway(
 		)
 		if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 			return 0, lcommon.ExUnits{}, nil, cancelErr
+		}
+		if failures.addContextError(redeemer, err) {
+			continue
 		}
 		if err != nil {
 			return 0, lcommon.ExUnits{}, nil, err
@@ -1844,30 +1890,29 @@ func evaluateTxConway(
 			Index: redeemer.Index,
 		}] = usedBudget
 	}
-	if err := failures.result(retRedeemerExUnits); err != nil {
-		return 0, lcommon.ExUnits{}, nil, err
-	}
-	fee := evaluationMinFee(
-		evaluatedTxSizeForFee(tx, retRedeemerExUnits),
-		tmpPparams,
-		retTotalExUnits,
-	)
 	refScriptSize, err := ReferenceScriptSizeFromUtxos(
 		scriptInputs.resolvedAllInputs,
 	)
 	if err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
-	fee = saturatedAddUint64(
-		fee,
-		calculateTieredRefScriptFee(
-			refScriptSize,
-			refScriptCostPerByteRat(tmpPparams),
-			refScriptCostStride,
-			refScriptCostMultiplier,
-		),
+	refScriptFee := calculateTieredRefScriptFee(
+		refScriptSize,
+		refScriptCostPerByteRat(tmpPparams),
+		refScriptCostStride,
+		refScriptCostMultiplier,
 	)
-	return fee, retTotalExUnits, retRedeemerExUnits, nil
+	txSize := evaluatedTxSizeForFee(tx, retRedeemerExUnits)
+	minFee := func(exUnits lcommon.ExUnits) uint64 {
+		return saturatedAddUint64(
+			evaluationMinFee(txSize, tmpPparams, exUnits),
+			refScriptFee,
+		)
+	}
+	if err := failures.result(tx, retRedeemerExUnits, minFee); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
+	}
+	return minFee(retTotalExUnits), retTotalExUnits, retRedeemerExUnits, nil
 }
 
 // evaluationMinFee is the size and execution part of the minimum fee for a

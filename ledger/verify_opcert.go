@@ -52,6 +52,7 @@ const (
 // under a BabbageOpCert. Byron and unknown headers have no opcert, so ok is
 // false.
 func opCertFromHeader(header ledger.BlockHeader) (*ledger.OpCert, bool) {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *dijkstra.DijkstraBlockHeader:
 		// Distinct concrete type embedding BabbageBlockHeader; a type

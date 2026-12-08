@@ -18,6 +18,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -519,42 +520,44 @@ func TestSlotToEpochBeforeFirstEpoch(t *testing.T) {
 func TestSlotToTimeExtrapolatesNextSlotOnLongSlotEras(t *testing.T) {
 	t.Parallel()
 
-	const (
-		byronSlotLengthMs = 20_000
-		byronSlotLength   = 20 * time.Second
-	)
-	ls, nowSlot, now := slotToTimeBehindHorizonState(
-		t, byronSlotLengthMs, 5_000_000,
-	)
-	nextSlot := nowSlot + 1
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			byronSlotLengthMs = 20_000
+			byronSlotLength   = 20 * time.Second
+		)
+		ls, nowSlot, now := slotToTimeBehindHorizonState(
+			t, byronSlotLengthMs, 5_000_000,
+		)
+		nextSlot := nowSlot + 1
 
-	sum, err := ls.HardForkSummary()
-	require.NoError(t, err)
-	_, horizonErr := sum.SlotToTime(nextSlot)
-	require.ErrorIs(t, horizonErr, hardfork.ErrPastHorizon, "premise")
+		sum, err := ls.HardForkSummary()
+		require.NoError(t, err)
+		_, horizonErr := sum.SlotToTime(nextSlot)
+		require.ErrorIs(t, horizonErr, hardfork.ErrPastHorizon, "premise")
 
-	// The next boundary is a full 20s ahead -- well outside the 5s window.
-	when, err := ls.SlotToTime(nextSlot)
-	require.NoError(t, err,
-		"a 20s-slot era's next boundary must still resolve")
-	assert.Equal(t, now.Add(byronSlotLength), when)
-	assert.Greater(t, when.Sub(now), operationalWindow,
-		"premise: the next boundary is beyond the fixed near-now window")
+		// The next boundary is a full 20s ahead -- well outside the 5s window.
+		when, err := ls.SlotToTime(nextSlot)
+		require.NoError(t, err,
+			"a 20s-slot era's next boundary must still resolve")
+		assert.Equal(t, now.Add(byronSlotLength), when)
+		assert.Greater(t, when.Sub(now), operationalWindow,
+			"premise: the next boundary is beyond the fixed near-now window")
 
-	// The inverse must accept the same boundary: SlotToTime and TimeToSlot are
-	// a pair, so a fixed window on the reverse direction would reject the very
-	// time SlotToTime just returned.
-	backSlot, err := ls.TimeToSlot(when)
-	require.NoError(t, err,
-		"TimeToSlot must accept the boundary SlotToTime returned")
-	assert.Equal(t, nextSlot, backSlot, "the pair must round-trip")
+		// The inverse must accept the same boundary: SlotToTime and TimeToSlot are
+		// a pair, so a fixed window on the reverse direction would reject the very
+		// time SlotToTime just returned.
+		backSlot, err := ls.TimeToSlot(when)
+		require.NoError(t, err,
+			"TimeToSlot must accept the boundary SlotToTime returned")
+		assert.Equal(t, nextSlot, backSlot, "the pair must round-trip")
 
-	// Still bounded in both directions: many slot lengths away is rejected.
-	_, err = ls.SlotToTime(nextSlot + 100)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon)
-	_, err = ls.TimeToSlot(now.Add(100 * byronSlotLength))
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon,
-		"a time many slot lengths ahead must still be refused as past-horizon")
+		// Still bounded in both directions: many slot lengths away is rejected.
+		_, err = ls.SlotToTime(nextSlot + 100)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon)
+		_, err = ls.TimeToSlot(now.Add(100 * byronSlotLength))
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"a time many slot lengths ahead must still be refused as past-horizon")
+	})
 }
 
 // newShelleyOnlyForecastLedger builds a LedgerState whose epoch cache covers
@@ -629,14 +632,14 @@ func TestSlotToTime_CachedSlotWithoutForecast(t *testing.T) {
 func TestSlotToTime_NearNowWithoutForecast(t *testing.T) {
 	t.Parallel()
 
-	ls := newShelleyOnlyForecastLedger(t)
-	const slot = uint64(532_000)
-	want := ls.config.CardanoNodeConfig.ShelleyGenesis().SystemStart.Add(
-		time.Duration(slot) * time.Second,
-	)
-	ls.timeConv().nowFunc = func() time.Time { return want }
+	synctest.Test(t, func(t *testing.T) {
+		ls := newShelleyOnlyForecastLedger(t)
+		const slot = uint64(532_000)
+		want := time.Now().UTC()
+		ls.config.CardanoNodeConfig.ShelleyGenesis().SystemStart = want.Add(-time.Duration(slot) * time.Second)
 
-	when, err := ls.SlotToTime(slot)
-	require.NoError(t, err)
-	assert.Equal(t, want, when)
+		when, err := ls.SlotToTime(slot)
+		require.NoError(t, err)
+		assert.Equal(t, want, when)
+	})
 }

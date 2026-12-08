@@ -24,6 +24,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -89,56 +90,59 @@ func TestAwaitChainsyncHeaderAdmissionHoldsHeaderPastForecastHorizon(
 ) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-	arrival := systemStart.Add(100 * time.Second)
-	ls, waits := newFutureHeaderTestLedger(t, systemStart, arrival)
-	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-	covered := &atomic.Bool{}
-	ls.slotClock.provider = gatedHorizonSlotTimeProvider{
-		SlotTimeProvider: ls.slotClock.provider,
-		slot:             90,
-		covered:          covered,
-	}
+	synctest.Test(t, func(t *testing.T) {
+		arrival := time.Now()
+		systemStart := arrival.Add(-100 * time.Second)
+		ls := newFutureHeaderTestLedger(t, systemStart)
+		ls.chainsyncBlockfetchReadyChan = make(chan struct{})
+		covered := &atomic.Bool{}
+		ls.slotClock.provider = gatedHorizonSlotTimeProvider{
+			SlotTimeProvider: ls.slotClock.provider,
+			slot:             90,
+			covered:          covered,
+		}
 
-	var witnessCalls atomic.Int32
-	e := futureHeaderEvent(90, arrival)
-	e.ForecastHorizonWait = func() { witnessCalls.Add(1) }
-	results := awaitAdmissionAsync(
-		t.Context(),
-		ls,
-		e,
-	)
-	testutil.RequireNoReceive(
-		t,
-		results,
-		100*time.Millisecond,
-		"a header past the forecast horizon must wait for the ledger",
-	)
+		var witnessCalls atomic.Int32
+		e := futureHeaderEvent(90, arrival)
+		e.ForecastHorizonWait = func() { witnessCalls.Add(1) }
+		results := awaitAdmissionAsync(
+			t.Context(),
+			ls,
+			e,
+		)
+		testutil.RequireNoReceive(
+			t,
+			results,
+			100*time.Millisecond,
+			"a header past the forecast horizon must wait for the ledger",
+		)
 
-	ls.notifySnapshotPublished()
-	testutil.RequireNoReceive(
-		t,
-		results,
-		100*time.Millisecond,
-		"a publication that leaves the slot past the horizon must keep waiting",
-	)
+		ls.notifySnapshotPublished()
+		testutil.RequireNoReceive(
+			t,
+			results,
+			100*time.Millisecond,
+			"a publication that leaves the slot past the horizon must keep waiting",
+		)
 
-	covered.Store(true)
-	ls.notifySnapshotPublished()
-	got := testutil.RequireReceive(
-		t,
-		results,
-		testutil.AsyncWait,
-		"admission did not resume once the ledger could forecast the slot",
-	)
-	require.NoError(t, got.err)
-	require.True(t, got.accepted)
-	require.EqualValues(t, 1, witnessCalls.Load())
-	require.Empty(
-		t,
-		*waits,
-		"a historical header has no slot onset to wait for",
-	)
+		resumed := time.Now()
+		covered.Store(true)
+		ls.notifySnapshotPublished()
+		got := testutil.RequireReceive(
+			t,
+			results,
+			testutil.AsyncWait,
+			"admission did not resume once the ledger could forecast the slot",
+		)
+		require.NoError(t, got.err)
+		require.True(t, got.accepted)
+		require.EqualValues(t, 1, witnessCalls.Load())
+		require.Zero(
+			t,
+			time.Since(resumed),
+			"a historical header has no slot onset to wait for",
+		)
+	})
 }
 
 func TestAwaitChainsyncHeaderAdmissionPastForecastHorizonHonorsCancellation(
@@ -148,7 +152,7 @@ func TestAwaitChainsyncHeaderAdmissionPastForecastHorizonHonorsCancellation(
 
 	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
 	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
+	ls := newFutureHeaderTestLedger(t, systemStart)
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 	ls.slotClock.provider = pastHorizonSlotTimeProvider{
 		SlotTimeProvider: ls.slotClock.provider,
@@ -184,7 +188,7 @@ func TestAwaitChainsyncHeaderAdmissionWakesOnBlockfetchCapacityChange(
 
 	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
 	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
+	ls := newFutureHeaderTestLedger(t, systemStart)
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 	ls.slotClock.provider = pastHorizonSlotTimeProvider{
 		SlotTimeProvider: ls.slotClock.provider,
@@ -227,7 +231,7 @@ func TestAwaitChainsyncHeaderAdmissionRechecksBeforeResync(t *testing.T) {
 
 	t.Run("cancelled", func(t *testing.T) {
 		t.Parallel()
-		ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
+		ls := newFutureHeaderTestLedger(t, systemStart)
 		ls.slotClock.provider = pastHorizonSlotTimeProvider{
 			SlotTimeProvider: ls.slotClock.provider,
 			rejectedSlot:     90,
@@ -248,7 +252,7 @@ func TestAwaitChainsyncHeaderAdmissionRechecksBeforeResync(t *testing.T) {
 
 	t.Run("horizon moved", func(t *testing.T) {
 		t.Parallel()
-		ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
+		ls := newFutureHeaderTestLedger(t, systemStart)
 		covered := &atomic.Bool{}
 		ls.slotClock.provider = gatedHorizonSlotTimeProvider{
 			SlotTimeProvider: ls.slotClock.provider,
@@ -805,13 +809,10 @@ func TestAwaitChainsyncHeaderAdmissionCancelledDuringAnchorLookup(
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	ls.lookupBlockByHash = func([]byte) (models.Block, error) {
+	observeBlockHashIndex(t, ls, func([]byte) error {
 		cancel()
-		return models.Block{
-			Slot: blocks[0].SlotNumber(),
-			Hash: blocks[0].Hash().Bytes(),
-		}, nil
-	}
+		return nil
+	})
 
 	accepted, err := ls.AwaitChainsyncHeaderAdmission(ctx, fork)
 	require.ErrorIs(t, err, context.Canceled)
@@ -1331,7 +1332,6 @@ func TestAwaitChainsyncHeaderAdmissionResyncsWhenNoWorkCanAdvanceForecast(
 		},
 		DefaultSlotClockConfig(),
 	)
-	clock.nowFunc = func() time.Time { return arrival }
 	ls.slotClock = clock
 	ls.publishSnapshotsLocked()
 
@@ -1353,7 +1353,10 @@ func TestAwaitChainsyncHeaderAdmissionResyncsWhenNoWorkCanAdvanceForecast(
 		lcommon.NewBlake2b256(primary.Tip().Point.Hash),
 		"building",
 	)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	// A context that ends during the admission checks yields its own error,
+	// not the resync, so the deadline only bounds a hang and must not race
+	// the checks on a slow runner.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	got := testutil.RequireReceive(
 		t,
@@ -1445,7 +1448,6 @@ func TestAwaitChainsyncHeaderAdmissionWaitsForUnappliedChainBlocks(
 		},
 		DefaultSlotClockConfig(),
 	)
-	clock.nowFunc = func() time.Time { return arrival }
 	ls.slotClock = clock
 	ls.publishSnapshotsLocked()
 
@@ -1711,77 +1713,82 @@ func TestAdmissionHoldsQueuedParentWithoutPeerHistory(
 ) {
 	t.Parallel()
 
-	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
-	arrival := systemStart.Add(100 * time.Second)
-	ls, waits := newFutureHeaderTestLedger(t, systemStart, arrival)
-	cm, err := chain.NewManager(context.Background(), nil, nil)
-	require.NoError(t, err)
-	ls.chain = cm.PrimaryChain()
-	ls.config.BlockfetchRequestRangeFunc = func(
-		ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
-	) (uint64, error) {
-		return 1, nil
-	}
-	t.Cleanup(func() {
-		if ls.chainsyncBlockfetchTimeoutTimer != nil {
-			ls.chainsyncBlockfetchTimeoutTimer.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		arrival := time.Now()
+		systemStart := arrival.Add(-100 * time.Second)
+		ls := newFutureHeaderTestLedger(t, systemStart)
+		cm, err := chain.NewManager(context.Background(), nil, nil)
+		require.NoError(t, err)
+		ls.chain = cm.PrimaryChain()
+		ls.config.BlockfetchRequestRangeFunc = func(
+			ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
+		) (uint64, error) {
+			return 1, nil
 		}
+		t.Cleanup(func() {
+			if ls.chainsyncBlockfetchTimeoutTimer != nil {
+				ls.chainsyncBlockfetchTimeoutTimer.Stop()
+			}
+		})
+		parentHash := lcommon.Blake2b256Hash([]byte("queued parent"))
+		require.NoError(t, ls.chain.AddBlockHeader(context.Background(), mockHeader{
+			hash:        parentHash,
+			prevHash:    lcommon.Blake2b256{},
+			blockNumber: 1,
+			slot:        50,
+		}))
+		require.NoError(t, ls.chain.AddBlockHeader(context.Background(), mockHeader{
+			hash:        lcommon.Blake2b256Hash([]byte("queued head")),
+			prevHash:    parentHash,
+			blockNumber: 2,
+			slot:        60,
+		}))
+		ls.publishSnapshotsLocked()
+		covered := &atomic.Bool{}
+		ls.slotClock.provider = gatedHorizonSlotTimeProvider{
+			SlotTimeProvider: ls.slotClock.provider,
+			slot:             90,
+			covered:          covered,
+		}
+
+		e := futureHeaderEvent(90, arrival)
+		e.BlockHeader = mockHeader{
+			hash:        lcommon.Blake2b256Hash([]byte("future header")),
+			prevHash:    parentHash,
+			blockNumber: 2,
+			slot:        90,
+		}
+		results := awaitAdmissionAsync(t.Context(), ls, e)
+		testutil.RequireNoReceive(
+			t,
+			results,
+			100*time.Millisecond,
+			"a header past the forecast horizon must wait for the ledger",
+		)
+
+		ls.notifySnapshotPublished()
+		testutil.RequireNoReceive(
+			t,
+			results,
+			100*time.Millisecond,
+			"a publication that leaves the slot past the horizon must keep waiting",
+		)
+
+		resumed := time.Now()
+		covered.Store(true)
+		ls.notifySnapshotPublished()
+		got := testutil.RequireReceive(
+			t,
+			results,
+			testutil.AsyncWait,
+			"admission did not resume once the ledger could forecast the slot",
+		)
+		require.NoError(t, got.err)
+		require.True(t, got.accepted)
+		require.Zero(t, time.Since(resumed),
+			"a historical header has no slot onset to wait for",
+		)
 	})
-	parentHash := lcommon.Blake2b256Hash([]byte("queued parent"))
-	require.NoError(t, ls.chain.AddBlockHeader(context.Background(), mockHeader{
-		hash:        parentHash,
-		prevHash:    lcommon.Blake2b256{},
-		blockNumber: 1,
-		slot:        50,
-	}))
-	require.NoError(t, ls.chain.AddBlockHeader(context.Background(), mockHeader{
-		hash:        lcommon.Blake2b256Hash([]byte("queued head")),
-		prevHash:    parentHash,
-		blockNumber: 2,
-		slot:        60,
-	}))
-	ls.publishSnapshotsLocked()
-	covered := &atomic.Bool{}
-	ls.slotClock.provider = gatedHorizonSlotTimeProvider{
-		SlotTimeProvider: ls.slotClock.provider,
-		slot:             90,
-		covered:          covered,
-	}
-
-	e := futureHeaderEvent(90, arrival)
-	e.BlockHeader = mockHeader{
-		hash:        lcommon.Blake2b256Hash([]byte("future header")),
-		prevHash:    parentHash,
-		blockNumber: 2,
-		slot:        90,
-	}
-	results := awaitAdmissionAsync(t.Context(), ls, e)
-	testutil.RequireNoReceive(
-		t,
-		results,
-		100*time.Millisecond,
-		"a header past the forecast horizon must wait for the ledger",
-	)
-
-	ls.notifySnapshotPublished()
-	testutil.RequireNoReceive(
-		t,
-		results,
-		100*time.Millisecond,
-		"a publication that leaves the slot past the horizon must keep waiting",
-	)
-
-	covered.Store(true)
-	ls.notifySnapshotPublished()
-	got := testutil.RequireReceive(
-		t,
-		results,
-		testutil.AsyncWait,
-		"admission did not resume once the ledger could forecast the slot",
-	)
-	require.NoError(t, got.err)
-	require.True(t, got.accepted)
-	require.Empty(t, *waits, "a historical header has no slot onset to wait for")
 }
 
 func TestForkWalkRecognizesTerminalLocalPoint(t *testing.T) {
@@ -2079,7 +2086,7 @@ func TestAwaitObserverHeaderHorizonHoldsUntilForecastable(t *testing.T) {
 
 	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
 	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
+	ls := newFutureHeaderTestLedger(t, systemStart)
 	covered := &atomic.Bool{}
 	ls.slotClock.provider = gatedHorizonSlotTimeProvider{
 		SlotTimeProvider: ls.slotClock.provider,
@@ -2116,7 +2123,7 @@ func TestAwaitObserverHeaderHorizonHonorsCancellation(t *testing.T) {
 
 	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
 	arrival := systemStart.Add(100 * time.Second)
-	ls, _ := newFutureHeaderTestLedger(t, systemStart, arrival)
+	ls := newFutureHeaderTestLedger(t, systemStart)
 	ls.slotClock.provider = gatedHorizonSlotTimeProvider{
 		SlotTimeProvider: ls.slotClock.provider,
 		slot:             90,
@@ -2204,6 +2211,9 @@ func newObserverForkTestLedgerAt(
 	require.NoError(t, err)
 	cm, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
+	require.NoError(t, cm.SetLedger(
+		testSecurityParamLedger{securityParam: 100},
+	))
 	primary := cm.PrimaryChain()
 	blocks, err := fixtures.GenerateConwayChain(
 		1,
@@ -2529,7 +2539,7 @@ func (s raceBlobStore) Get(txn dbtypes.Txn, key []byte) ([]byte, error) {
 	return val, err
 }
 
-// A chain mutation that overlaps the read deciding whether the local chain
+// A withdrawal that overlaps the read deciding whether the local chain
 // holds the header's parent is not a verdict that the parent is absent. Taking
 // it as one walks the peer's ancestry back to an older block and anchors the
 // forecast there, which parks a header the true anchor can forecast.
@@ -2546,6 +2556,10 @@ func TestAwaitObserverHeaderHorizonRacedHoldsPointIsNotAbsence(t *testing.T) {
 	var raced atomic.Bool
 	hook := func() {
 		require.NoError(t, primary.AddBlock(context.Background(), extra[0], nil))
+		require.NoError(t, primary.Rollback(
+			context.Background(),
+			ocommon.NewPoint(extra[0].SlotNumber(), extra[0].Hash().Bytes()),
+		))
 		raced.Store(true)
 	}
 	store := raceBlobStore{
@@ -2623,6 +2637,12 @@ func TestHeaderBeyondForecastHorizonUnsettledAnchorIsNotForecastable(
 		require.NoError(t, primary.AddBlock(
 			context.Background(), extra[n-1], nil,
 		))
+		require.NoError(t, primary.Rollback(
+			context.Background(),
+			ocommon.NewPoint(
+				extra[n-1].SlotNumber(), extra[n-1].Hash().Bytes(),
+			),
+		))
 		if int(n) < len(extra) {
 			after.Store(&hook)
 		}
@@ -2679,17 +2699,18 @@ func TestAwaitChainsyncHeaderAdmissionCancelledDuringRecheck(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			var lookups atomic.Int32
-			ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
+			observeBlockHashIndex(t, ls, func([]byte) error {
 				if int(lookups.Add(1)) == cancelAt {
 					cancel()
 				}
-				return database.BlockByHash(ctx, ls.db, hash)
-			}
+				return nil
+			})
 			// No fetch work is outstanding, so an unsettled header reaches
 			// the resync decision.
 			ls.chainsyncBlockfetchReadyChan = nil
 			_, err := ls.AwaitChainsyncHeaderAdmission(ctx, fork)
 			require.ErrorIs(t, err, context.Canceled)
+			require.GreaterOrEqual(t, int(lookups.Load()), cancelAt)
 		})
 	}
 }

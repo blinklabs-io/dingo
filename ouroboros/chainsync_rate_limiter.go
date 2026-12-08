@@ -17,7 +17,8 @@ package ouroboros
 import "time"
 
 // chainsyncFindIntersectRateLimiter bounds the database lookup work a single
-// ChainSync peer connection can trigger via repeated FindIntersect requests.
+// node-to-node ChainSync connection can trigger via repeated FindIntersect
+// requests. Node-to-client connections have none.
 // Unlike the point-count cap in chainsyncServerFindIntersect, which only
 // rejects a single oversized request, this tracks cumulative work across a
 // connection's lifetime: a peer that repeatedly resends smaller, in-bounds
@@ -28,8 +29,7 @@ import "time"
 // Reuses the tokenBucket implementation from txsubmission_rate_limiter.go
 // and one token bucket owned by the ChainSync protocol instance.
 type chainsyncFindIntersectRateLimiter struct {
-	bucket  *tokenBucket
-	nowFunc func() time.Time
+	bucket *tokenBucket
 }
 
 // newChainsyncFindIntersectRateLimiter creates a new per-peer FindIntersect
@@ -39,13 +39,9 @@ func newChainsyncFindIntersectRateLimiter(
 	rate float64,
 	burst float64,
 ) *chainsyncFindIntersectRateLimiter {
-	rl := &chainsyncFindIntersectRateLimiter{
-		nowFunc: time.Now,
+	return &chainsyncFindIntersectRateLimiter{
+		bucket: newTokenBucket(rate, burst, time.Now()),
 	}
-	// Start with a zero timestamp so the first Allow call initializes the
-	// bucket clock from nowFunc. This keeps the clock injectable for tests.
-	rl.bucket = newTokenBucket(rate, burst, time.Time{})
-	return rl
 }
 
 // Allow reports whether n points of FindIntersect lookup work from the given
@@ -53,5 +49,5 @@ func newChainsyncFindIntersectRateLimiter(
 func (rl *chainsyncFindIntersectRateLimiter) Allow(
 	n int,
 ) bool {
-	return rl.bucket.allow(float64(n), rl.nowFunc())
+	return rl.bucket.allow(float64(n), time.Now())
 }

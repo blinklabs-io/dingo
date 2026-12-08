@@ -2469,12 +2469,7 @@ func setupStakeSnapshotTestStore(
 	t *testing.T,
 ) (*sqlstore.Store, *sqliteTestDB) {
 	t.Helper()
-	store, db, _, err := openSQLStore(
-		Config{},
-		metadata.ProviderDependencies{},
-	)
-	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
+	store, db := newSharedSQLStore(t)
 	return store, &sqliteTestDB{db: db}
 }
 

@@ -29,16 +29,6 @@ import (
 // nothing else.
 const HeldPeerTipRefreshInterval = 30 * time.Second
 
-// heldTipClient is the part of a chainsync client the refresher uses.
-// GetCurrentTip sends MsgFindIntersect with no points; the peer answers
-// IntersectNotFound carrying its tip, and the client's read pointer and the
-// protocol's next state (Idle) are unchanged. gouroboros queues it behind
-// any RequestNext replies still outstanding, so it is safe on a client whose
-// sync loop has just been stopped.
-type heldTipClient interface {
-	GetCurrentTip() (*ochainsync.Tip, error)
-}
-
 // heldTipRefresher runs while network ingest is held. A held message stops
 // its client's sync loop (ochainsync.ErrStopSyncProcess), so a held client
 // issues no RequestNext after the replies already in flight; the refresher
@@ -50,10 +40,6 @@ type heldTipRefresher struct {
 	stop     chan struct{}
 	wg       sync.WaitGroup
 	inFlight map[ouroboros.ConnectionId]struct{}
-	// interval and clientFor are test seams; zero values select
-	// HeldPeerTipRefreshInterval and the connection manager lookup.
-	interval  time.Duration
-	clientFor func(ouroboros.ConnectionId) heldTipClient
 }
 
 // ensureHeldTipRefresher starts the refresher unless it is running. It exits
@@ -72,19 +58,12 @@ func (o *Ouroboros) ensureHeldTipRefresher() {
 	if r.inFlight == nil {
 		r.inFlight = make(map[ouroboros.ConnectionId]struct{})
 	}
-	interval := r.interval
-	if interval <= 0 {
-		interval = HeldPeerTipRefreshInterval
-	}
 	stop := r.stop
-	r.wg.Go(func() { o.runHeldTipRefresher(interval, stop) })
+	r.wg.Go(func() { o.runHeldTipRefresher(stop) })
 }
 
-func (o *Ouroboros) runHeldTipRefresher(
-	interval time.Duration,
-	stop <-chan struct{},
-) {
-	ticker := time.NewTicker(interval)
+func (o *Ouroboros) runHeldTipRefresher(stop <-chan struct{}) {
+	ticker := time.NewTicker(HeldPeerTipRefreshInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -119,6 +98,8 @@ func (o *Ouroboros) runHeldTipRefresher(
 // refreshHeldTip asks one client for its peer's tip unless a request for it
 // is still outstanding: one queued behind in-flight replies can wait a block
 // interval or more, and must not pile up.
+// GetCurrentTip sends a FindIntersect with no points, leaving the client's
+// read pointer unchanged. The client queues it behind outstanding replies.
 func (o *Ouroboros) refreshHeldTip(
 	connId ouroboros.ConnectionId,
 	stop <-chan struct{},
@@ -158,10 +139,7 @@ func (o *Ouroboros) refreshHeldTip(
 
 func (o *Ouroboros) heldTipClientFor(
 	connId ouroboros.ConnectionId,
-) heldTipClient {
-	if o.heldTips.clientFor != nil {
-		return o.heldTips.clientFor(connId)
-	}
+) *ochainsync.Client {
 	if o.connManager == nil {
 		return nil
 	}

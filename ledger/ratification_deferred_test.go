@@ -27,6 +27,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -49,33 +50,70 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// holdRatificationApply stops the scenario's ratification jobs between
-// deciding and writing until the returned release runs.
-func holdRatificationApply(
-	t *testing.T,
-	s *govDiffScenario,
-) (held <-chan uint64, release func()) {
-	t.Helper()
-	ch := make(chan uint64, 8)
-	gate := make(chan struct{})
-	var once sync.Once
-	release = func() { once.Do(func() { close(gate) }) }
-	t.Cleanup(release)
-	s.ls.ratificationApplyHook = func(epoch uint64) {
-		ch <- epoch
-		<-gate
-	}
-	return ch, release
+// ratificationWriteDB pauses the first transaction that clears the pending
+// record. The ratification marks are staged by then and become durable only
+// if the whole transaction commits.
+type ratificationWriteDB struct {
+	ledgerdb.LedgerDB
+	started     chan struct{}
+	result      chan error
+	intercepted atomic.Bool
+	finished    sync.Once
 }
 
-func requireHeld(t *testing.T, held <-chan uint64, epoch uint64) {
+func (d *ratificationWriteDB) DeleteSyncState(key string, txn ledgerdb.Txn) error {
+	if key == database.PendingRatificationSyncKey &&
+		d.intercepted.CompareAndSwap(false, true) {
+		close(d.started)
+		if err := <-d.result; err != nil {
+			return err
+		}
+	}
+	return d.LedgerDB.DeleteSyncState(key, txn)
+}
+
+func (d *ratificationWriteDB) finish(err error) {
+	d.finished.Do(func() { d.result <- err })
+}
+
+func holdRatificationWrite(t *testing.T, ls *LedgerState) *ratificationWriteDB {
+	t.Helper()
+	db := &ratificationWriteDB{
+		LedgerDB: ls.ledgerDB(),
+		started:  make(chan struct{}),
+		result:   make(chan error, 1),
+	}
+	ls.ldb = db
+	t.Cleanup(func() { db.finish(nil) })
+	return db
+}
+
+func (d *ratificationWriteDB) wait(
+	t *testing.T,
+	ls *LedgerState,
+	epoch uint64,
+) *ratificationJob {
 	t.Helper()
 	select {
-	case got := <-held:
-		require.Equal(t, epoch, got)
+	case <-d.started:
 	case <-time.After(10 * time.Second):
-		t.Fatalf("ratification job for epoch %d never decided", epoch)
+		t.Fatalf("ratification job for epoch %d never attempted to commit its decision", epoch)
 	}
+	record, err := loadPendingRatification(d, nil)
+	require.NoError(t, err)
+	require.NotNil(t, record, "the decision is already durable")
+	require.Equal(t, epoch, record.Epoch)
+	ls.ratificationMu.Lock()
+	job := ls.ratificationJob
+	ls.ratificationMu.Unlock()
+	require.NotNil(t, job)
+	require.Equal(t, record, &job.record)
+	return job
+}
+
+func (d *ratificationWriteDB) failAndWait(ls *LedgerState) {
+	d.finish(errors.New("ratification write unavailable"))
+	ls.ratificationWG.Wait()
 }
 
 func (s *govDiffScenario) proposalByMarker(
@@ -100,9 +138,13 @@ func TestNextBoundaryWritesUndeliveredRatification(t *testing.T) {
 	t.Parallel()
 
 	s := newGovDiffScenario(t)
-	held, release := holdRatificationApply(t, s)
+	writer := holdRatificationWrite(t, s.ls)
 	s.run(t, 1, func(*LedgerState) {})
-	requireHeld(t, held, 742)
+	job := writer.wait(t, s.ls, 742)
+	writer.failAndWait(s.ls)
+	stored, err := loadPendingRatification(s.ls.ledgerDB(), nil)
+	require.NoError(t, err)
+	require.Equal(t, &job.record, stored)
 	require.Nil(t, s.proposalByMarker(t, 0x71).RatifiedEpoch)
 
 	s.run(t, 1, func(*LedgerState) {})
@@ -112,7 +154,7 @@ func TestNextBoundaryWritesUndeliveredRatification(t *testing.T) {
 	require.Equal(t, uint64(743), *update.EnactedEpoch)
 	require.Equal(t, uint64(74_200), *update.RatifiedSlot)
 
-	release()
+	s.ls.applyRatificationJob(t.Context(), job)
 	require.NoError(t, s.ls.WaitEpochBoundaryJob(t.Context()))
 	rec, err := loadPendingRatification(s.ls.ledgerDB(), nil)
 	require.NoError(t, err)
@@ -247,9 +289,9 @@ func TestWaitEpochBoundaryJobBlocksUntilDurable(t *testing.T) {
 	t.Parallel()
 
 	s := newGovDiffScenario(t)
-	held, release := holdRatificationApply(t, s)
+	writer := holdRatificationWrite(t, s.ls)
 	s.run(t, 1, func(*LedgerState) {})
-	requireHeld(t, held, 742)
+	writer.wait(t, s.ls, 742)
 
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -258,7 +300,7 @@ func TestWaitEpochBoundaryJobBlocksUntilDurable(t *testing.T) {
 		"a reader went ahead before the decision was written",
 	)
 
-	release()
+	writer.finish(nil)
 	require.NoError(t, s.ls.WaitEpochBoundaryJob(t.Context()))
 	require.NotNil(t, s.proposalByMarker(t, 0x71).RatifiedEpoch)
 }
@@ -268,6 +310,8 @@ func queryProposals(
 	ls *LedgerState,
 ) olocalstatequery.ProposalsResult {
 	t.Helper()
+	// GetProposals answers for the epoch the consensus snapshot names.
+	ls.publishSnapshotsLocked()
 	result, err := ls.queryShelleyGetProposals(context.Background(), nil, QueryPoint{}, nil)
 	require.NoError(t, err)
 	wrapped, ok := result.([]any)
@@ -318,16 +362,14 @@ func TestRollbackDiscardsRatificationOfRemovedBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := newGovDiffScenario(t)
-			held, release := holdRatificationApply(t, s)
+			writer := holdRatificationWrite(t, s.ls)
 			// The tips the rollback returns to, on either side of the
 			// boundary the record is journaled at.
 			fxTip(t, s.ls, fxPoint(74_199))
 			s.run(t, 1, func(*LedgerState) {})
-			requireHeld(t, held, 742)
+			job := writer.wait(t, s.ls, 742)
+			writer.failAndWait(s.ls)
 			fxTip(t, s.ls, fxPoint(74_200))
-			rec, err := loadPendingRatification(s.ls.ledgerDB(), nil)
-			require.NoError(t, err)
-			require.NotNil(t, rec, "the boundary left no pending record")
 
 			// The record goes with the set's rollback, so the rollback
 			// transaction rolls the set back as a chain rollback does.
@@ -338,14 +380,14 @@ func TestRollbackDiscardsRatificationOfRemovedBoundary(t *testing.T) {
 				return nil
 			}))
 			require.False(t, s.ls.utxoSetFailed.Load())
-			// Read before the job is released: its own write deletes the
-			// record too.
+			// Read before retrying, since the job's own write deletes
+			// the record when it commits.
 			after, err := loadPendingRatification(s.ls.ledgerDB(), nil)
 			require.NoError(t, err)
 			if tc.keeps {
-				require.Equal(t, rec, after,
+				require.Equal(t, &job.record, after,
 					"a rollback that keeps the boundary dropped its record")
-				release()
+				s.ls.retryRatificationApply(t.Context())
 				require.NoError(
 					t, s.ls.WaitEpochBoundaryJob(t.Context()),
 				)
@@ -354,11 +396,14 @@ func TestRollbackDiscardsRatificationOfRemovedBoundary(t *testing.T) {
 			}
 			require.Nil(t, after,
 				"a rollback below the boundary kept its record")
-			release()
+			select {
+			case <-job.settled:
+			default:
+				t.Fatal("rollback left readers waiting on a discarded decision")
+			}
+			s.ls.applyRatificationJob(t.Context(), job)
 			require.NoError(t, s.ls.WaitEpochBoundaryJob(t.Context()))
-			// The job's own write runs after release; let it finish.
-			s.ls.ratificationWG.Wait()
-			rec, err = loadPendingRatification(s.ls.ledgerDB(), nil)
+			rec, err := loadPendingRatification(s.ls.ledgerDB(), nil)
 			require.NoError(t, err)
 			require.Nil(t, rec)
 			require.Nil(t, s.proposalByMarker(t, 0x71).RatifiedEpoch,
@@ -504,9 +549,9 @@ func TestLedgerStateQueryWaitsForBoundaryJob(t *testing.T) {
 
 	s := newGovDiffScenario(t)
 	wireDeferredBoundarySnapshot(s.ls, s.snapshotMgr)
-	held, release := holdRatificationApply(t, s)
+	writer := holdRatificationWrite(t, s.ls)
 	s.run(t, 1, func(*LedgerState) {})
-	requireHeld(t, held, 742)
+	writer.wait(t, s.ls, 742)
 
 	answered := make(chan error, 1)
 	go func() {
@@ -520,7 +565,7 @@ func TestLedgerStateQueryWaitsForBoundaryJob(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, rows, "the boundary wrote the mark snapshot itself")
 
-	release()
+	writer.finish(nil)
 	select {
 	case <-answered:
 	case <-time.After(10 * time.Second):
@@ -530,9 +575,6 @@ func TestLedgerStateQueryWaitsForBoundaryJob(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, rows)
 }
-
-// This file uses only APIs that predate deferred ratification, so the same
-// scenario can run on an older tree and its dumps be compared.
 
 type govDiffProposalDump struct {
 	ID           string  `json:"id"`
@@ -1112,7 +1154,14 @@ func (s *govDiffScenario) dump(
 		0,
 	)
 	require.NoError(t, err)
-	d.DepositPower = deposits
+	if deposits != nil {
+		// Deposit-power keys contain binary credential tags and digests.
+		// Encode them before JSON serialization so the bytes survive it.
+		d.DepositPower = make(map[string]uint64, len(deposits))
+		for key, power := range deposits {
+			d.DepositPower[hex.EncodeToString([]byte(key))] = power
+		}
+	}
 	return d
 }
 
@@ -1197,58 +1246,65 @@ func (s *govDiffScenario) stakeInputRows(
 	return ret
 }
 
-// Deferring RATIFY past the boundary commit must not change any governance
-// outcome: the ratified, enacted, expired and dropped marks, the treasury,
-// reserves and refunded deposits, the committee, the protocol parameters,
-// the mark snapshot and DRep power all match RATIFY run inside the boundary
-// transaction, boundary for boundary. DINGO_GOV_DIFF_OUT writes the deferred
-// run's dumps for comparison against another tree.
+// Deferring RATIFY must reproduce the committed in-transaction outcomes:
+// the fixture records the four-boundary result with RATIFY run inside each
+// boundary transaction. The two live paths still differ in SNAP timing.
 func TestDeferredRatificationMatchesBoundaryRatification(t *testing.T) {
 	t.Parallel()
-
 	const boundaries = 4
-	// The two scenarios share nothing, so they run side by side.
-	var want, got []govDiffEpochDump
-	t.Run("scenarios", func(t *testing.T) {
-		t.Run("at boundary", func(t *testing.T) {
+	reference, err := os.ReadFile("testdata/governance_boundary_inline.json")
+	require.NoError(t, err)
+	var want []govDiffEpochDump
+	require.NoError(t, json.Unmarshal(reference, &want))
+	require.Len(t, want, boundaries)
+
+	for _, deferSnapshot := range []bool{false, true} {
+		name := "snapshot at boundary"
+		if deferSnapshot {
+			name = "snapshot deferred"
+		}
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			atBoundary := newGovDiffScenario(t)
-			atBoundary.ls.ratifyAtBoundary = true
-			want = atBoundary.run(t, boundaries, func(*LedgerState) {})
-		})
-		t.Run("deferred", func(t *testing.T) {
-			t.Parallel()
-			deferred := newGovDiffScenario(t)
-			wireDeferredBoundarySnapshot(deferred.ls, deferred.snapshotMgr)
-			got = deferred.run(t, boundaries, func(ls *LedgerState) {
+			s := newGovDiffScenario(t)
+			if deferSnapshot {
+				wireDeferredBoundarySnapshot(s.ls, s.snapshotMgr)
+			}
+			writer := holdRatificationWrite(t, s.ls)
+			first := true
+			got := s.run(t, boundaries, func(ls *LedgerState) {
+				if first {
+					job := writer.wait(t, ls, 742)
+					require.Equal(t, deferSnapshot, job.record.Snapshot)
+					writer.finish(nil)
+					first = false
+				}
 				require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
 			})
-		})
-	})
-	if t.Failed() {
-		return
-	}
-	require.Equal(t, want, got)
-	if out := os.Getenv("DINGO_GOV_DIFF_OUT"); out != "" {
-		raw, err := json.MarshalIndent(got, "", " ")
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(out, raw, 0o600))
-	}
+			for i := range want {
+				require.Equal(t, want[i], got[i], "boundary %d", want[i].Epoch)
+			}
 
-	// The scenario must reach every outcome it claims to compare.
-	last := got[len(got)-1]
-	enacted := 0
-	for _, p := range last.Proposals {
-		if p.EnactedIn != nil {
-			enacted++
-		}
+			// The scenario must reach every outcome it compares.
+			last := got[len(got)-1]
+			enacted := 0
+			for _, p := range last.Proposals {
+				if p.EnactedIn != nil {
+					enacted++
+				}
+			}
+			require.Equal(t, 3, enacted, "committee, parameter and treasury actions")
+			require.Len(t, last.Committee, 2)
+			require.NotEqual(t, got[0].PParams, last.PParams)
+			require.NotEqual(t, got[0].Treasury, last.Treasury)
+			require.NotZero(t, last.DRepPower)
+			require.NotEmpty(t, last.Mark)
+			if out := os.Getenv("DINGO_GOV_DIFF_OUT"); deferSnapshot && out != "" {
+				raw, err := json.MarshalIndent(got, "", "  ")
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(out, raw, 0o600))
+			}
+		})
 	}
-	require.Equal(t, 3, enacted, "committee, parameter and treasury actions")
-	require.Len(t, last.Committee, 2)
-	require.NotEqual(t, got[0].PParams, last.PParams)
-	require.NotEqual(t, got[0].Treasury, last.Treasury)
-	require.NotZero(t, last.DRepPower)
-	require.NotEmpty(t, last.Mark)
 }
 
 type writeOnlySnapshot struct{}

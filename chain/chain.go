@@ -101,14 +101,17 @@ type Chain struct {
 	// its unlocked storage reads; a token observed mid-withdrawal cannot survive
 	// the completion bump performed before releasing the chain lock.
 	withdrawalGeneration atomic.Uint64
-	// onWithdrawalStarted is a test hook after evidence invalidation and
-	// before the first withdrawal mutation, with the chain mutex held.
-	onWithdrawalStarted  func()
-	lastCommonBlockIndex uint64
-	id                   ChainId
-	mutex                sync.RWMutex
-	waitingChanMutex     sync.Mutex
-	persistent           bool
+	// blockWithdrawalGeneration advances alongside withdrawalGeneration, but
+	// only for operations that remove a block from the chain: rollbacks and the
+	// restores that undo a failed add. Clearing queued headers leaves it alone,
+	// so a membership read of a held block is not unsettled by an append that
+	// merely discards the header queue.
+	blockWithdrawalGeneration atomic.Uint64
+	lastCommonBlockIndex      uint64
+	id                        ChainId
+	mutex                     sync.RWMutex
+	waitingChanMutex          sync.Mutex
+	persistent                bool
 
 	// headerTipChange is closed and cleared whenever the header tip may have
 	// moved. headerTipMutex guards it and is taken under c.mutex, never around
@@ -172,23 +175,12 @@ type Chain struct {
 	// this mutex's read side to exclude a record from appearing under a
 	// removal path that already holds it for write.
 	batchCommitMutex sync.RWMutex
-	// beforeRawBlockMutationBarrierForTesting is nil in production. Tests set
-	// it before concurrent use to observe an AddRawBlocks barrier attempt.
-	beforeRawBlockMutationBarrierForTesting func()
 
 	// pendingAdds keeps a removal path from resolving a block index whose
 	// store write is still held in an uncommitted caller-supplied
 	// transaction. Only adds that carry such a transaction record with it.
 	// See pendingAddBarrier.
 	pendingAdds pendingAddBarrier
-
-	// headerSeq is the fallback chain-mutation counter used only by a Chain
-	// built without a ChainManager, which nothing outside this package's
-	// tests does. Every chain the manager builds stamps from the
-	// manager-owned counter instead, so the sequence is a total order
-	// across all publishers on the shared event bus; see
-	// nextHeaderSeqLocked and ChainManager.headerSeq. Guarded by c.mutex.
-	headerSeq uint64
 }
 
 type queuedHeader struct {
@@ -260,10 +252,18 @@ func (c *Chain) WithdrawalGeneration() uint64 {
 
 func (c *Chain) beginWithdrawalLocked() func() {
 	c.withdrawalGeneration.Add(1)
-	if c.onWithdrawalStarted != nil {
-		c.onWithdrawalStarted()
-	}
 	return func() { c.withdrawalGeneration.Add(1) }
+}
+
+// beginBlockWithdrawalLocked is beginWithdrawalLocked for an operation that
+// removes a block from the chain.
+func (c *Chain) beginBlockWithdrawalLocked() func() {
+	c.blockWithdrawalGeneration.Add(1)
+	finish := c.beginWithdrawalLocked()
+	return func() {
+		finish()
+		c.blockWithdrawalGeneration.Add(1)
+	}
 }
 
 func (c *Chain) Tip() ochainsync.Tip {
@@ -1005,18 +1005,9 @@ func (c *Chain) queuedHeaderHashes() []lcommon.Blake2b256 {
 // The counter belongs to the ChainManager rather than to the Chain so that a
 // number is never reused by two chains the manager owns, although only the
 // primary chain publishes it: fork chains are built without the event bus.
-// It starts at 1: zero means "unsequenced" to consumers.
-//
-// A Chain constructed without a manager -- only this package's tests do that,
-// by building the struct literal directly -- falls back to a chain-local
-// counter. Such a chain shares no bus with any other, so a local counter is
-// already a complete order for it.
+// The first stamp is 1 because zero means "unsequenced" to consumers.
 func (c *Chain) nextHeaderSeqLocked() uint64 {
-	if c.manager != nil {
-		return c.manager.nextHeaderSeq()
-	}
-	c.headerSeq++
-	return c.headerSeq
+	return c.manager.nextHeaderSeq()
 }
 
 func (c *Chain) AddBlock(
@@ -1795,22 +1786,6 @@ func (c *Chain) AddRawBlocks(ctx context.Context, blocks []RawBlock) error {
 	return c.addRawBlocks(ctx, blocks, nil)
 }
 
-// SetBeforeRawBlockMutationBarrierForTesting installs a hook immediately
-// before AddRawBlocks enters the chain mutation barrier.
-func (c *Chain) SetBeforeRawBlockMutationBarrierForTesting(hook func()) {
-	c.beforeRawBlockMutationBarrierForTesting = hook
-}
-
-// RawBlockMutationBarrierExcludesAddsForTesting reports whether a writer owns
-// or is waiting for the chain mutation barrier.
-func (c *Chain) RawBlockMutationBarrierExcludesAddsForTesting() bool {
-	if c.batchCommitMutex.TryRLock() {
-		c.batchCommitMutex.RUnlock()
-		return false
-	}
-	return true
-}
-
 // AddRawBlocksWithCallback adds a batch of pre-extracted blocks to the chain
 // and runs the callback in the same transaction after each block is persisted.
 // Callers can use this to atomically attach additional blob-side state, such as
@@ -1889,9 +1864,6 @@ func (c *Chain) addRawBlocks(
 		// concurrent rollback cannot resolve an index the store has yet to
 		// commit. See the batchCommitMutex field.
 		err := func() error {
-			if c.beforeRawBlockMutationBarrierForTesting != nil {
-				c.beforeRawBlockMutationBarrierForTesting()
-			}
 			c.batchCommitMutex.RLock()
 			defer c.batchCommitMutex.RUnlock()
 			txn, txnErr := c.manager.db.BlockBatchTxnContext(ctx)
@@ -2693,7 +2665,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 		}
 	}
 	// Delete only after every fallible ephemeral lookup has succeeded.
-	finishWithdrawal := c.beginWithdrawalLocked()
+	finishWithdrawal := c.beginBlockWithdrawalLocked()
 	defer finishWithdrawal()
 	for i := c.tipBlockIndex; i > rollbackBlockIndex; i-- {
 		if c.persistent {
@@ -3514,10 +3486,13 @@ func (c *Chain) HoldsPoint(ctx context.Context, point ocommon.Point) bool {
 }
 
 // HoldsPointSettled is HoldsPoint that also reports whether the answer is
-// settled. A block mutation that overlaps the unlocked read of a persistent
+// settled. A block removal that overlaps the unlocked read of a persistent
 // chain leaves the membership unknown, as does a cancelled context: held is
 // then false and settled is false, and the caller must not treat the point as
-// absent. Every other false answer is settled.
+// absent. An append that overlaps the read of a point already held leaves the
+// answer settled; an append that overlaps a read that found nothing does not,
+// since the append may have added the point. Every other false answer is
+// settled.
 //
 //nolint:contextcheck // A nil caller has no context to inherit.
 func (c *Chain) HoldsPointSettled(
@@ -3552,10 +3527,13 @@ func (c *Chain) HoldsPointSettled(
 }
 
 // holdsPersistentPoint needs only the retained metadata and active index.
-// Read both from one blob snapshot without fetching CBOR or opening SQL. The
-// generation check rejects a result if rollback or another block mutation
-// raced these unlocked reads; no membership verdict survives the call, and
-// settled is false for it.
+// Read both from one blob snapshot without fetching CBOR or opening SQL. A
+// point found at its index stays held unless a withdrawal (rollback or the
+// restore of a failed add) raced these unlocked reads, so an append during the
+// read, which is routine while syncing, leaves the answer settled. A point not
+// found could have been appended since, so any block mutation unsettles that
+// answer. No membership verdict survives a raced read, and settled is false
+// for it.
 func (c *Chain) holdsPersistentPoint(
 	ctx context.Context,
 	point ocommon.Point,
@@ -3565,6 +3543,7 @@ func (c *Chain) holdsPersistentPoint(
 	}
 	c.mutex.RLock()
 	generation := c.mutationGeneration
+	withdrawals := c.blockWithdrawalGeneration.Load()
 	c.mutex.RUnlock()
 	c.manager.mutex.RLock()
 	db := c.manager.db
@@ -3579,7 +3558,7 @@ func (c *Chain) holdsPersistentPoint(
 		return false, false
 	}
 	if err != nil {
-		return false, !c.blockMutatedSince(generation)
+		return false, !c.blockMutatedSince(generation, withdrawals)
 	}
 	indexed, err := db.BlockPointByIndex(index, txn)
 	if ctx.Err() != nil {
@@ -3589,22 +3568,25 @@ func (c *Chain) holdsPersistentPoint(
 		!bytes.Equal(indexed.Hash, point.Hash) {
 		// A rollback that replaces the entry mid-read looks the same as a
 		// point that was never here.
-		return false, !c.blockMutatedSince(generation)
+		return false, !c.blockMutatedSince(generation, withdrawals)
 	}
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	if generation != c.mutationGeneration {
+	if withdrawals != c.blockWithdrawalGeneration.Load() {
 		return false, false
 	}
 	return index >= initialBlockIndex && index <= c.tipBlockIndex, true
 }
 
 // blockMutatedSince reports whether the in-memory block state mutated after
-// generation was read.
-func (c *Chain) blockMutatedSince(generation uint64) bool {
+// generation was read, or a block was withdrawn after withdrawals was read. A
+// failed add restores mutationGeneration to its earlier value, so the
+// withdrawal count is what shows that an append came and went.
+func (c *Chain) blockMutatedSince(generation, withdrawals uint64) bool {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	return generation != c.mutationGeneration
+	return generation != c.mutationGeneration ||
+		withdrawals != c.blockWithdrawalGeneration.Load()
 }
 
 // holdsBlockAtIndex reports whether this chain currently has the block with

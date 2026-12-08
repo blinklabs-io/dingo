@@ -55,13 +55,27 @@ func TestDijkstraPoolBlsProofDomainCanonicalIdentity(t *testing.T) {
 				tc.mutate(c)
 			}
 			want := lcommon.DijkstraBlsProofDomainPop
+			wantKeyEncoding := lcommon.DijkstraBlsKeyEncodingUncompressed
+			wantHeaderHash := lcommon.DijkstraHeaderHashBodyAndSignature
 			if tc.legacy {
 				want = lcommon.DijkstraBlsProofDomainLegacySig
+				wantKeyEncoding = lcommon.DijkstraBlsKeyEncodingCompressed
+				wantHeaderHash = lcommon.DijkstraHeaderHashFullCbor
 			}
 			require.Equal(
 				t,
 				want,
 				DijkstraPoolBlsProofDomain(c, tc.network, tc.magic),
+			)
+			require.Equal(
+				t,
+				wantKeyEncoding,
+				DijkstraPoolBlsKeyEncoding(c, tc.network, tc.magic),
+			)
+			require.Equal(
+				t,
+				wantHeaderHash,
+				DijkstraBlockHeaderHashEncoding(c, tc.network, tc.magic),
 			)
 		})
 	}
@@ -82,7 +96,43 @@ func TestDijkstraPoolBlsProofDomainCanonicalIdentity(t *testing.T) {
 	)
 	require.Equal(
 		t,
+		lcommon.DijkstraBlsKeyEncodingUncompressed,
+		DijkstraPoolBlsKeyEncoding(musashi, "musashi", 164),
+	)
+	require.Equal(
+		t,
+		lcommon.DijkstraHeaderHashBodyAndSignature,
+		DijkstraBlockHeaderHashEncoding(musashi, "musashi", 164),
+	)
+	require.Equal(
+		t,
 		lcommon.DijkstraBlsProofDomainPop,
 		DijkstraPoolBlsProofDomain(musashi, "dijkstra", 6),
+	)
+
+	historical, err := NewCardanoNodeConfigFromEmbedFS(
+		EmbeddedConfigFS,
+		EmbeddedConfigPath("musashi"),
+	)
+	require.NoError(t, err)
+	historical.ByronGenesisHash = "3cbc289e3855d93a54877d5106743e1a77cdee3aaed675e62f19c2a373d698a2"
+	historical.ShelleyGenesisHash = "d1b19e006c1198fb7ac9d53073c1a9f77acb1a9474c92310006ae4418290cda3"
+	historical.AlonzoGenesisHash = "a0f11e3609a551b5f6cb8feeeea30cb5b70839ec9dffcd726a5323a1e3f3b12a"
+	historical.ConwayGenesisHash = "7e237f0c935539f5571297e3171946dd83929719496cbf51d0dab814a47ae0de"
+	historical.DijkstraGenesisHash = "868a465b7115ae653ec532f46eca1a31a89211a96e810d78f82d6e60e3cdca87"
+	require.Equal(
+		t,
+		lcommon.DijkstraBlsProofDomainPop,
+		DijkstraPoolBlsProofDomain(historical, "musashi", 164),
+	)
+	require.Equal(
+		t,
+		lcommon.DijkstraBlsKeyEncodingCompressed,
+		DijkstraPoolBlsKeyEncoding(historical, "musashi", 164),
+	)
+	require.Equal(
+		t,
+		lcommon.DijkstraHeaderHashFullCbor,
+		DijkstraBlockHeaderHashEncoding(historical, "musashi", 164),
 	)
 }
