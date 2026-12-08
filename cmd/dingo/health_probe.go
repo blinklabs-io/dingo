@@ -56,6 +56,9 @@ type healthProbeServer struct {
 type boundHealthProbe struct {
 	server   *http.Server
 	listener net.Listener
+	// served is set by serveHealthProbe, so serving a probe a second time
+	// hands back the server already answering on the socket.
+	served *healthProbeServer
 }
 
 // bindHealthProbe binds cfg's health address, returning a nil probe when
@@ -95,6 +98,9 @@ func serveHealthProbe(
 	if probe == nil {
 		return nil
 	}
+	if probe.served != nil {
+		return probe.served
+	}
 	actualAddr := probe.listener.Addr().String()
 	logger.Info(
 		"serving health probes on "+actualAddr,
@@ -110,12 +116,13 @@ func serveHealthProbe(
 			errCh <- fmt.Errorf("health server: %w", err)
 		}
 	}()
-	return &healthProbeServer{
+	probe.served = &healthProbeServer{
 		server:   server,
 		listener: probe.listener,
 		errCh:    errCh,
 		addr:     actualAddr,
 	}
+	return probe.served
 }
 
 // Shutdown stops the server and closes its listener. http.Server.Shutdown

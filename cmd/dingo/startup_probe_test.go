@@ -1,0 +1,215 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/health"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
+)
+
+// freeLoopbackPort returns a port nothing holds. The tests using it are
+// sequential, so no other test of the package takes the port before the code
+// under test binds it.
+func freeLoopbackPort(t *testing.T) uint {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+	parsed, err := strconv.ParseUint(port, 10, 16)
+	require.NoError(t, err)
+	return uint(parsed)
+}
+
+// lockMetadataStore holds the sqlite metadata file under an exclusive lock, so
+// opening the store blocks the way a long migration does, until release.
+func lockMetadataStore(t *testing.T, dir string) (release func()) {
+	t.Helper()
+	db, err := sql.Open(
+		"sqlite", "file:"+filepath.Join(dir, "metadata.sqlite"),
+	)
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		"PRAGMA locking_mode=EXCLUSIVE",
+		"BEGIN IMMEDIATE",
+		"COMMIT",
+	} {
+		_, err := db.Exec(stmt)
+		require.NoError(t, err, stmt)
+	}
+	var once bool
+	release = func() {
+		if !once {
+			once = true
+			require.NoError(t, db.Close())
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// A data directory v0.94.2 left holds its node settings in the metadata
+// store, so settings resolution opens it and runs its migrations. Serving
+// starts must answer the health probe throughout, live and not ready, and
+// hand the same socket to the preflight.
+//
+// Not t.Parallel: settings resolution publishes the process-wide config
+// snapshot.
+func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
+	saved := config.GetConfig()
+	t.Cleanup(func() { config.PublishConfig(saved) })
+
+	dir := t.TempDir()
+	template, err := dbtest.MetadataTemplateBytes()
+	require.NoError(t, err)
+	require.NoError(t, dbtest.SeedMetadataTemplateBytes(dir, template))
+	release := lockMetadataStore(t, dir)
+
+	cfg := config.GetConfig()
+	cfg.DatabasePath = dir
+	cfg.BindAddr = "127.0.0.1"
+	cfg.HealthPort = freeLoopbackPort(t)
+	addr := net.JoinHostPort(
+		"127.0.0.1", strconv.FormatUint(uint64(cfg.HealthPort), 10),
+	)
+
+	type result struct {
+		probes *startupProbes
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		probes, err := resolveStartupSettings(
+			cfg, config.RunModeServe, slog.New(slog.DiscardHandler),
+		)
+		done <- result{probes, err}
+	}()
+
+	client := http.Client{Timeout: 2 * time.Second}
+	get := func(path string) (int, error) {
+		resp, err := client.Get("http://" + addr + path)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, nil
+	}
+
+	// The store is locked, so resolution is still running whenever this
+	// answers; the listener must come up inside that window.
+	deadline := time.Now().Add(10 * time.Second)
+	var live int
+	var getErr error
+	for time.Now().Before(deadline) {
+		select {
+		case r := <-done:
+			release()
+			require.NoError(t, r.err)
+			require.Fail(t, "settings resolution finished while the store was locked")
+		default:
+		}
+		live, getErr = get(health.PathLive)
+		if getErr == nil {
+			break
+		}
+		<-time.After(20 * time.Millisecond)
+	}
+	if getErr != nil {
+		release()
+		<-done
+	}
+	require.NoError(
+		t, getErr,
+		"the health port must answer while settings resolution opens the store",
+	)
+	require.Equal(t, http.StatusOK, live)
+	ready, err := get(health.PathReady)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, ready)
+
+	release()
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(60 * time.Second):
+		require.FailNow(t, "settings resolution did not finish after the lock was released")
+	}
+	require.NoError(t, r.err)
+	require.NotNil(t, r.probes)
+	t.Cleanup(func() { r.probes.shutdown(context.Background()) })
+
+	live, err = get(health.PathLive)
+	require.NoError(t, err, "the listener must stay up after resolution")
+	require.Equal(t, http.StatusOK, live)
+	require.Len(t, r.probes.byChain, 1)
+	for chain := range r.probes.byChain {
+		probe, found := r.probes.take(chain)
+		require.True(t, found)
+		require.NotNil(t, probe)
+		require.Equal(t, addr, probe.listener.Addr().String())
+		require.NotNil(t, serveHealthProbe(
+			slog.New(slog.DiscardHandler), "startup", probe,
+		), "the preflight serves the bound socket, it does not rebind")
+	}
+	_, found := r.probes.take("missing")
+	require.False(t, found)
+}
+
+// Only a start that runs the node serves the probe; load and the one-shot
+// commands bind nothing.
+//
+// Not t.Parallel: settings resolution publishes the process-wide config
+// snapshot.
+func TestResolveStartupSettingsBindsNothingWhenNotServing(t *testing.T) {
+	saved := config.GetConfig()
+	t.Cleanup(func() { config.PublishConfig(saved) })
+
+	for _, mode := range []config.RunMode{
+		config.RunModeLoad, config.RunModeDatabase, config.RunModeSync,
+	} {
+		cfg := config.GetConfig()
+		cfg.DatabasePath = filepath.Join(t.TempDir(), "absent")
+		cfg.BindAddr = "127.0.0.1"
+		cfg.HealthPort = freeLoopbackPort(t)
+
+		probes, err := resolveStartupSettings(
+			cfg, mode, slog.New(slog.DiscardHandler),
+		)
+		require.NoError(t, err)
+		require.Nil(t, probes, string(mode))
+		ln, err := net.Listen("tcp", net.JoinHostPort(
+			"127.0.0.1", strconv.FormatUint(uint64(cfg.HealthPort), 10),
+		))
+		require.NoError(t, err, "%s must not hold the health port", mode)
+		require.NoError(t, ln.Close())
+	}
+}

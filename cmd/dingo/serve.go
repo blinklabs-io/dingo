@@ -49,6 +49,11 @@ func serveRun(
 	}
 	applyDebugProfilingRates(logger, os.Stderr, cfg)
 
+	// Health listeners bound while settings resolution ran; release any a
+	// failed preflight leaves behind.
+	startup := startupProbesFrom(cmd.Context())
+	defer startup.shutdown(cmd.Context())
+
 	for i, chain := range chains {
 		applyDebugLevelOverride(chain.Config, globalFlags.debug)
 		chainLogger := logger.With("chain", chain.Name)
@@ -59,7 +64,10 @@ func serveRun(
 				return serveMigrationError(cmd.Context(), chain.Name, err)
 			}
 		}
-		probe := bindServeHealthProbe(chain.Config, chainLogger)
+		probe, found := startup.take(chain.Name)
+		if !found {
+			probe = bindServeHealthProbe(chain.Config, chainLogger)
+		}
 		if err := runServePreflight(
 			cmd.Context(), chain.Config, chainLogger, probe,
 		); err != nil {
