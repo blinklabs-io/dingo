@@ -160,6 +160,20 @@ func TestMempoolAdmissionAllInputsSpent(t *testing.T) {
 		requireLedgerBadInputs(t, validationErr)
 	})
 
+	t.Run("resolving revalidation session keeps LEDGER failures", func(t *testing.T) {
+		t.Parallel()
+		fx := loadUtxoMemoPreprodFixture(t)
+		var validationErr error
+		require.NoError(t, fx.dingoLS.WithResolvingTxRevalidationSession(
+			t.Context(),
+			func(validate mempoolRuleValidateFunc, _ func() bool, _ func(func() error) (bool, error), _ func([]models.UtxoId) ([]models.Utxo, error), _ func([]byte) (bool, error)) error {
+				validationErr = validate(fx.tx, allConsumed(fx.tx), nil, nil)
+				return nil
+			},
+		))
+		requireLedgerBadInputs(t, validationErr)
+	})
+
 	t.Run("ValidateTxWithOverlay keeps LEDGER failures", func(t *testing.T) {
 		t.Parallel()
 		fx := loadUtxoMemoPreprodFixture(t)

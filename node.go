@@ -936,6 +936,10 @@ var (
 // the method would leave those inputs out of the index with no error.
 var _ mempool.ResolvingTxValidationSessionProvider = (*ledger.LedgerState)(nil)
 
+// Revalidation finds that session by interface assertion; without it,
+// revalidation would fall back to the admission session and its rules.
+var _ mempool.ResolvingTxRevalidationSessionProvider = (*ledger.LedgerState)(nil)
+
 // The mempool evicts a Leios certifying ranking block's certified closure as
 // confirmed (and restores it on rollback) through the same validator, again
 // by interface assertion; losing the method would leave applied closure

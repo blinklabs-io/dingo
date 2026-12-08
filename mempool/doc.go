@@ -33,11 +33,14 @@
 // rules enforced by the ledger package — before admitting it. Transactions
 // outside their validity interval relative to the current tip are rejected
 // at submission time rather than held until expiry. From Conway on,
-// admission first applies the ledger's MEMPOOL rule: a transaction none of
-// whose spending inputs is in the pool's UTxO view (the ledger's, less the
-// inputs pending transactions spend, plus the outputs they create) is
-// rejected with that rule's all-inputs-spent failure alone, as the reference
-// node reports it, rather than with the UTxO rules' failures.
+// admission first applies the all-inputs-spent check of the ledger's MEMPOOL
+// rule: a transaction none of whose spending inputs is in the pool's UTxO
+// view (the ledger's, less the inputs pending transactions spend, plus the
+// outputs they create) is rejected with that check's failure alone, as the
+// reference node reports it, rather than with the UTxO rules' failures. The
+// rule's other check, which rejects votes by unelected committee members
+// below protocol version 11, is not applied. Revalidation of pooled
+// transactions applies the UTxO rules alone.
 //
 // Admission also records what a transaction counts against a block besides
 // its bytes, as the reference mempool measures it: the execution units its

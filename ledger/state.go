@@ -15866,8 +15866,8 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 }
 
 // WithResolvingTxValidationSession is WithTxValidationSession for mempool
-// admission. Its validate applies the era's MEMPOOL rule before the LEDGER
-// rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
+// admission. Its validate applies the MEMPOOL rule's all-inputs-spent check
+// before the LEDGER rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
 // with the pending overlays. resolve returns the live confirmed outputs among
 // refs from the session's database transaction, the snapshot its validations
 // read.
@@ -15886,9 +15886,48 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 		isApplied func(hash []byte) (bool, error),
 	) error,
 ) error {
+	return ls.withMempoolTxValidationSession(ctx, true, fn)
+}
+
+// WithResolvingTxRevalidationSession is WithResolvingTxValidationSession for
+// revalidating pooled transactions: its validate applies the LEDGER rules
+// alone, as WithTxValidationSession's does, so revalidation reports the same
+// failures whichever of the two sessions it opens.
+func (ls *LedgerState) WithResolvingTxRevalidationSession(ctx context.Context,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		resolve func(refs []models.UtxoId) ([]models.Utxo, error),
+		isApplied func(hash []byte) (bool, error),
+	) error,
+) error {
+	return ls.withMempoolTxValidationSession(ctx, false, fn)
+}
+
+func (ls *LedgerState) withMempoolTxValidationSession(ctx context.Context,
+	mempoolAdmission bool,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		resolve func(refs []models.UtxoId) ([]models.Utxo, error),
+		isApplied func(hash []byte) (bool, error),
+	) error,
+) error {
 	return ls.withResolvingTxValidationSession(
 		ctx,
-		true,
+		mempoolAdmission,
 		nil,
 		nil,
 		false,
