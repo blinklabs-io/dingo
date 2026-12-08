@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -369,4 +370,35 @@ func TestMempoolValidationTicksEpochBoundaryAfterTip(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateTxCoreJudgesAtGivenSnapshot requires validateTxCore to validate
+// at the snapshot its caller decided the reference slot and epoch tick from,
+// not at a later one: a block applied in between must not move the slot.
+func TestValidateTxCoreJudgesAtGivenSnapshot(t *testing.T) {
+	t.Parallel()
+	ls := newValiditySlotTestLedger(t)
+	snapshot := ls.txValidationSnapshot()
+	snapshot.referenceSlot = snapshot.nextLedgerSlot()
+	setValiditySlotTestTip(ls, validitySlotTestTip+100)
+
+	created := map[utxoref.Key]lcommon.Utxo{
+		utxoref.ForInput(validitySlotTestInput): {
+			Id:     validitySlotTestInput,
+			Output: &shelley.ShelleyTransactionOutput{},
+		},
+	}
+	validate := func(tx lcommon.Transaction) error {
+		return ls.validateTxCore(tx, snapshot, func(txn ledgerdb.Txn) *LedgerView {
+			return &LedgerView{txn: txn, ls: ls, intraBlockUtxos: created}
+		})
+	}
+	require.NoError(
+		t,
+		validate(validitySlotTestTx(0, validitySlotTestTip+2)),
+		"invalid-hereafter tip+2 is valid at the snapshot's tip+1",
+	)
+	err := validate(validitySlotTestTx(validitySlotTestTip+50, 0))
+	_, outside := errors.AsType[allegra.OutsideValidityIntervalUtxoError](err)
+	require.Truef(t, outside, "invalid-before tip+50 at the snapshot's tip+1: got %v", err)
 }

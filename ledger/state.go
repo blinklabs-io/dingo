@@ -16761,18 +16761,17 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 }
 
 // validateTxCore is the shared validation flow for ValidateTx and
-// ValidateTxWithOverlay. It snapshots ledger state, resolves the
-// validation era, opens a DB transaction, and invokes the era's
-// ValidateTxFunc with a LedgerView built by the provided callback.
+// ValidateTxWithOverlay. It resolves the validation era from the given
+// snapshot, opens a DB transaction, and invokes the era's ValidateTxFunc at
+// the snapshot's reference slot with a LedgerView built by the provided
+// callback. The caller passes the snapshot it decided the reference slot and
+// epoch tick from, so a block applied in between cannot leave validation on
+// a snapshot that needed a tick.
 func (ls *LedgerState) validateTxCore(
 	tx lcommon.Transaction,
-	mode txValidationMode,
+	snapshot txValidationSnapshot,
 	buildLV func(txn ledgerdb.Txn) *LedgerView,
 ) error {
-	snapshot := ls.txValidationSnapshot()
-	if mode != txValidationForge {
-		snapshot.referenceSlot = snapshot.nextLedgerSlot()
-	}
 	translated, err := translateSubmittedTx(
 		tx,
 		snapshot.currentEra,
@@ -16861,8 +16860,8 @@ func (ls *LedgerState) validateTxWithOverlay(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 	accounts *utxoref.StateOverlay,
 ) error {
+	snapshot := ls.txValidationSnapshot()
 	if mode != txValidationForge {
-		snapshot := ls.txValidationSnapshot()
 		snapshot.referenceSlot = snapshot.nextLedgerSlot()
 		if nextLedgerSlotOpensEpoch(snapshot) {
 			// The slot after the tip opens the next epoch, and only a
@@ -16889,7 +16888,7 @@ func (ls *LedgerState) validateTxWithOverlay(
 			)
 		}
 	}
-	return ls.validateTxCore(tx, mode, func(txn ledgerdb.Txn) *LedgerView {
+	return ls.validateTxCore(tx, snapshot, func(txn ledgerdb.Txn) *LedgerView {
 		return &LedgerView{
 			txn:             txn,
 			ls:              ls,
