@@ -1149,6 +1149,27 @@ func CalculateMinFee(
 	pricesMem *big.Rat,
 	pricesSteps *big.Rat,
 ) uint64 {
+	return calculateMinFeeBig(
+		txSize,
+		big.NewInt(exUnits.Memory),
+		big.NewInt(exUnits.Steps),
+		minFeeA,
+		minFeeB,
+		pricesMem,
+		pricesSteps,
+	)
+}
+
+// calculateMinFeeBig is CalculateMinFee over arbitrary-precision execution
+// unit totals, which the reference ledger sums as naturals.
+func calculateMinFeeBig(
+	txSize uint64,
+	mem, steps *big.Int,
+	minFeeA uint,
+	minFeeB uint,
+	pricesMem *big.Rat,
+	pricesSteps *big.Rat,
+) uint64 {
 	// baseFee = minFeeA * txSize + minFeeB
 	a := uint64(minFeeA)
 	b := uint64(minFeeB)
@@ -1165,11 +1186,11 @@ func CalculateMinFee(
 		// sum = pricesMem * mem + pricesSteps * steps
 		memCost := new(big.Rat).Mul(
 			pricesMem,
-			new(big.Rat).SetInt64(exUnits.Memory),
+			new(big.Rat).SetInt(mem),
 		)
 		stepCost := new(big.Rat).Mul(
 			pricesSteps,
-			new(big.Rat).SetInt64(exUnits.Steps),
+			new(big.Rat).SetInt(steps),
 		)
 		sum := new(big.Rat).Add(memCost, stepCost)
 		scriptFee = ceilRatToUint64(sum)
@@ -1265,9 +1286,9 @@ func CalculateConwayRefScriptFee(
 	)
 }
 
-func CalculateConwayMinFee(
+func calculateConwayMinFeeBig(
 	txSize uint64,
-	exUnits lcommon.ExUnits,
+	mem, steps *big.Int,
 	minFeeA uint,
 	minFeeB uint,
 	pricesMem *big.Rat,
@@ -1275,9 +1296,10 @@ func CalculateConwayMinFee(
 	refScriptSize uint64,
 	refScriptCostPerByte *big.Rat,
 ) uint64 {
-	baseAndExecutionFee := CalculateMinFee(
+	baseAndExecutionFee := calculateMinFeeBig(
 		txSize,
-		exUnits,
+		mem,
+		steps,
 		minFeeA,
 		minFeeB,
 		pricesMem,
@@ -1412,6 +1434,50 @@ func DeclaredExUnits(
 	return total, nil
 }
 
+// declaredExUnitsBig sums the declared redeemer execution units without an
+// upper bound, matching the reference ledger's natural-number sum.
+func declaredExUnitsBig(tx lcommon.Transaction) (*big.Int, *big.Int, error) {
+	mem := new(big.Int)
+	steps := new(big.Int)
+	addWitnessSet := func(wits lcommon.TransactionWitnessSet) error {
+		if wits == nil {
+			return nil
+		}
+		redeemers := wits.Redeemers()
+		if redeemers == nil {
+			return nil
+		}
+		for _, val := range redeemers.Iter() {
+			if val.ExUnits.Memory < 0 || val.ExUnits.Steps < 0 {
+				return fmt.Errorf(
+					"%w: negative execution units %d, %d",
+					ErrExUnitsOverflow,
+					val.ExUnits.Memory,
+					val.ExUnits.Steps,
+				)
+			}
+			mem.Add(mem, big.NewInt(val.ExUnits.Memory))
+			steps.Add(steps, big.NewInt(val.ExUnits.Steps))
+		}
+		return nil
+	}
+	if err := addWitnessSet(tx.Witnesses()); err != nil {
+		return nil, nil, fmt.Errorf(
+			"summing redeemer execution units: %w",
+			err,
+		)
+	}
+	for _, wits := range lcommon.SubTransactionWitnessSetsFromTransaction(tx) {
+		if err := addWitnessSet(wits); err != nil {
+			return nil, nil, fmt.Errorf(
+				"summing redeemer execution units: %w",
+				err,
+			)
+		}
+	}
+	return mem, steps, nil
+}
+
 // ValidateTxFee checks that the fee declared in the
 // transaction body is at least the calculated minimum
 // fee, including both the base fee component and the
@@ -1436,16 +1502,17 @@ func ValidateTxFee(
 	pricesSteps *big.Rat,
 ) error {
 	txSize := TxSizeForFee(tx)
-	declaredEU, err := DeclaredExUnits(tx)
+	declaredMem, declaredSteps, err := declaredExUnitsBig(tx)
 	if err != nil {
 		return fmt.Errorf(
 			"calculating declared execution units: %w",
 			err,
 		)
 	}
-	minFee := CalculateMinFee(
+	minFee := calculateMinFeeBig(
 		txSize,
-		declaredEU,
+		declaredMem,
+		declaredSteps,
 		minFeeA,
 		minFeeB,
 		pricesMem,

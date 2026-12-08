@@ -1699,7 +1699,7 @@ func ValidateTxFeeConway(
 	pp *conway.ConwayProtocolParameters,
 ) error {
 	txSize := TxSizeForFee(tx)
-	declaredEU, err := DeclaredExUnits(tx)
+	declaredMem, declaredSteps, err := declaredExUnitsBig(tx)
 	if err != nil {
 		return fmt.Errorf(
 			"calculating declared execution units: %w",
@@ -1724,9 +1724,10 @@ func ValidateTxFeeConway(
 	if pp.MinFeeRefScriptCostPerByte != nil {
 		refScriptCostPerByte = pp.MinFeeRefScriptCostPerByte.ToBigRat()
 	}
-	minFee := CalculateConwayMinFee(
+	minFee := calculateConwayMinFeeBig(
 		txSize,
-		declaredEU,
+		declaredMem,
+		declaredSteps,
 		pp.MinFeeA,
 		pp.MinFeeB,
 		pricesMem,
