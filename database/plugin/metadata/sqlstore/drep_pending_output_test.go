@@ -93,3 +93,67 @@ func TestRewardOutputSaveReadsOnlyDRepDelegatedCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, drift)
 }
+
+// TestRewardCreditClaimReadsOnlyDRepDelegatedCredentials claims a credited
+// round's outputs for accounts of which one delegates to a DRep. Folding the
+// claimed outputs moves only that DRep's pending credit, so the claim must not
+// read DRep power state or the pending credits of the accounts without a
+// DRep.
+func TestRewardCreditClaimReadsOnlyDRepDelegatedCredentials(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, recorder := newRecordingSQLiteStore(t)
+	drep := []byte("drep-key-hash-28-bytes-pad01")
+	for n := 1; n <= 3; n++ {
+		acct := models.Account{StakingKey: powerKey(n), Active: true, AddedSlot: uint64(n)}
+		require.NoError(t, store.CreateAccount(nil, &acct))
+	}
+	require.NoError(t, store.withWriteTransaction(nil,
+		func(db queryer, ctx context.Context) error {
+			return store.updateCertificateAccount(ctx, db, 0, powerKey(1), 20,
+				certificateAccountState{active: true, drep: drep, drepType: 0})
+		}))
+	var outputs []*models.RewardAccountOutput
+	for n := 1; n <= 3; n++ {
+		outputs = append(outputs,
+			pendingOutput(n, 5, uint64(100*n), true, 500),
+			pendingOutput(n, 6, uint64(10*n), true, 600),
+		)
+	}
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+	require.NoError(t, store.AddAppliedRewardCreditRound(
+		models.RewardCreditRound{SnapshotEpoch: 5, BoundarySlot: 500}, nil,
+	))
+
+	start := len(recorder.snapshot())
+	claimed, err := store.ClaimUnfoldedRewardCredits(5, 10, nil)
+	require.NoError(t, err)
+	require.Len(t, claimed, 3)
+	args := recorder.boundArgs()[start:]
+	for i, query := range recorder.snapshot()[start:] {
+		require.NotContains(t, query, "FROM account a\nLEFT JOIN reward_live_stake",
+			"claim read DRep power state")
+		if !strings.Contains(query, "SUM(CAST(amount") {
+			continue
+		}
+		for _, arg := range args[i] {
+			if b, ok := arg.([]byte); ok && strings.HasPrefix(string(b), "stake-key-") {
+				require.Equal(t, string(powerKey(1)), string(b),
+					"claim read the pending credits of an account without a DRep")
+			}
+		}
+	}
+
+	var amount int64
+	require.NoError(t, store.writeDB.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(amount), 0) FROM drep_pending_credit WHERE epoch = 5 AND drep = ?`, drep,
+	).Scan(&amount))
+	require.Zero(t, amount)
+	require.NoError(t, store.writeDB.QueryRowContext(ctx,
+		`SELECT amount FROM drep_pending_credit WHERE epoch = 6 AND drep = ?`, drep,
+	).Scan(&amount))
+	require.Equal(t, int64(10), amount)
+	drift, err := store.drepPendingDrift(ctx)
+	require.NoError(t, err)
+	require.Empty(t, drift)
+}
