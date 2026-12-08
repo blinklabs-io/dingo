@@ -468,36 +468,50 @@ func (d *LedgerDelta) accumulateNetworkDonations(appliedTxs []bool) error {
 	// Accumulate Conway treasury donations from this block. Donations move
 	// into the treasury at the next epoch boundary (see processEpochRollover);
 	// they are recorded here keyed by block slot so a rollback drops them.
-	// Only valid transactions contribute: an invalid (phase-2 failed)
-	// transaction consumes collateral and its body, including any donation,
-	// is not applied.
 	var donation uint64
 	for i, tr := range d.Transactions {
 		if appliedTxs != nil && !appliedTxs[i] {
 			continue
 		}
-		if !tr.Tx.IsValid() {
-			continue
+		txDonation, err := TransactionDonation(tr.Tx)
+		if err != nil {
+			return err
 		}
-		for _, level := range TransactionLevelsForApply(tr.Tx) {
-			don := level.Donation()
-			if don == nil || don.Sign() <= 0 {
-				continue
-			}
-			if !don.IsUint64() {
-				return fmt.Errorf(
-					"treasury donation exceeds uint64 range: %s",
-					don.String(),
-				)
-			}
-			var err error
-			donation, err = addUint64(donation, don.Uint64())
-			if err != nil {
-				return fmt.Errorf("accumulate treasury donation: %w", err)
-			}
+		donation, err = addUint64(donation, txDonation)
+		if err != nil {
+			return fmt.Errorf("accumulate treasury donation: %w", err)
 		}
 	}
 	return d.donate(donation)
+}
+
+// TransactionDonation is the Conway treasury donation a transaction makes
+// when applied, summed over its applied bodies. A phase-2 invalid
+// transaction donates nothing: it consumes its collateral and its body,
+// including any donation, is not applied.
+func TransactionDonation(tx lcommon.Transaction) (uint64, error) {
+	if !tx.IsValid() {
+		return 0, nil
+	}
+	var donation uint64
+	for _, level := range TransactionLevelsForApply(tx) {
+		don := level.Donation()
+		if don == nil || don.Sign() <= 0 {
+			continue
+		}
+		if !don.IsUint64() {
+			return 0, fmt.Errorf(
+				"treasury donation exceeds uint64 range: %s",
+				don.String(),
+			)
+		}
+		var err error
+		donation, err = addUint64(donation, don.Uint64())
+		if err != nil {
+			return 0, fmt.Errorf("accumulate treasury donation: %w", err)
+		}
+	}
+	return donation, nil
 }
 
 func (d *LedgerDelta) recordNetworkDonations(
