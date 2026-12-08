@@ -1,0 +1,284 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledger
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/utxoref"
+	"github.com/blinklabs-io/gouroboros/ledger/allegra"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	validitySlotTestTip       = 100
+	validitySlotTestWallClock = 10_000
+)
+
+// newValiditySlotTestLedger returns a ledger that applies only the
+// validity-interval rule, with its applied tip at validitySlotTestTip and its
+// wall clock near validitySlotTestWallClock, far ahead of the tip.
+func newValiditySlotTestLedger(t *testing.T) *LedgerState {
+	t.Helper()
+	ls := newFakeEraLedgerState(
+		newStorageFaultTestDB(t),
+		allegra.UtxoValidateOutsideValidityIntervalUtxo,
+		nil,
+	)
+	ls.slotClock = NewSlotClock(
+		newMockSlotTimeProvider(
+			time.Now().Add(-validitySlotTestWallClock*time.Second),
+			time.Second,
+			100_000,
+		),
+		DefaultSlotClockConfig(),
+	)
+	wall, err := ls.CurrentSlot()
+	require.NoError(t, err)
+	require.Greater(t, wall, uint64(validitySlotTestTip+10))
+	setValiditySlotTestTip(ls, validitySlotTestTip)
+	return ls
+}
+
+func setValiditySlotTestTip(ls *LedgerState, slot uint64) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentTip = ochainsync.Tip{
+		Point:       ocommon.NewPoint(slot, make([]byte, 32)),
+		BlockNumber: slot,
+	}
+	ls.publishSnapshotsLocked()
+}
+
+var validitySlotTestInput = shelley.ShelleyTransactionInput{
+	TxId:        lcommon.Blake2b256{0x01},
+	OutputIndex: 0,
+}
+
+func validitySlotTestTx(start, hereafter uint64) *conway.ConwayTransaction {
+	return &conway.ConwayTransaction{
+		TxIsValid: true,
+		Body: conway.ConwayTransactionBody{
+			TxInputs: conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{validitySlotTestInput},
+			),
+			TxValidityIntervalStart: start,
+			Ttl:                     hereafter,
+		},
+	}
+}
+
+// validitySlotTestPaths runs a transaction through every mempool entry point
+// of the ledger: plain validation, the plain session, and the admission and
+// revalidation sessions.
+func validitySlotTestPaths(
+	ls *LedgerState,
+) map[string]func(lcommon.Transaction) error {
+	created := map[utxoref.Key]lcommon.Utxo{
+		utxoref.ForInput(validitySlotTestInput): {
+			Id:     validitySlotTestInput,
+			Output: &shelley.ShelleyTransactionOutput{},
+		},
+	}
+	type validateFunc = func(
+		lcommon.Transaction,
+		map[utxoref.Key]struct{},
+		map[utxoref.Key]lcommon.Utxo,
+		*utxoref.StateOverlay,
+	) error
+	resolving := func(
+		open func(context.Context, func(
+			validateFunc,
+			func() bool,
+			func(func() error) (bool, error),
+			func([]byte) (bool, error),
+		) error) error,
+	) func(lcommon.Transaction) error {
+		return func(tx lcommon.Transaction) error {
+			return open(context.Background(), func(
+				validate validateFunc,
+				_ func() bool,
+				_ func(func() error) (bool, error),
+				_ func([]byte) (bool, error),
+			) error {
+				return validate(tx, nil, created, nil)
+			})
+		}
+	}
+	return map[string]func(lcommon.Transaction) error{
+		"ValidateTx": ls.ValidateTx,
+		"ValidateTxWithOverlay": func(tx lcommon.Transaction) error {
+			return ls.ValidateTxWithOverlay(tx, nil, created, nil)
+		},
+		"WithTxValidationSession": func(tx lcommon.Transaction) error {
+			return ls.WithTxValidationSession(context.Background(), func(
+				validate validateFunc,
+				_ func() bool,
+				_ func(func() error) (bool, error),
+			) error {
+				return validate(tx, nil, created, nil)
+			})
+		},
+		"WithResolvingTxValidationSession": resolving(func(
+			ctx context.Context,
+			fn func(
+				validateFunc,
+				func() bool,
+				func(func() error) (bool, error),
+				func([]byte) (bool, error),
+			) error,
+		) error {
+			return ls.WithResolvingTxValidationSession(ctx, func(
+				validate validateFunc,
+				stillCurrent func() bool,
+				commit func(func() error) (bool, error),
+				_ func([]models.UtxoId) ([]models.Utxo, error),
+				isApplied func([]byte) (bool, error),
+			) error {
+				return fn(validate, stillCurrent, commit, isApplied)
+			})
+		}),
+		"WithResolvingTxRevalidationSession": resolving(func(
+			ctx context.Context,
+			fn func(
+				validateFunc,
+				func() bool,
+				func(func() error) (bool, error),
+				func([]byte) (bool, error),
+			) error,
+		) error {
+			return ls.WithResolvingTxRevalidationSession(ctx, func(
+				validate validateFunc,
+				stillCurrent func() bool,
+				commit func(func() error) (bool, error),
+				_ func([]models.UtxoId) ([]models.Utxo, error),
+				isApplied func([]byte) (bool, error),
+			) error {
+				return fn(validate, stillCurrent, commit, isApplied)
+			})
+		}),
+	}
+}
+
+// TestMempoolValidationRejectsLowerBoundPastSlotAfterTip requires a
+// transaction whose invalid-before lies past the slot after the applied tip to
+// be rejected, even though the wall clock has already reached it: the
+// reference mempool judges the interval at that slot, not the clock.
+func TestMempoolValidationRejectsLowerBoundPastSlotAfterTip(t *testing.T) {
+	t.Parallel()
+	ls := newValiditySlotTestLedger(t)
+	for name, validate := range validitySlotTestPaths(ls) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := validate(validitySlotTestTx(validitySlotTestTip+2, 0))
+			_, outside := errors.AsType[allegra.OutsideValidityIntervalUtxoError](
+				err,
+			)
+			require.Truef(t, outside, "invalid-before tip+2: got %v", err)
+			require.NoError(
+				t,
+				validate(validitySlotTestTx(validitySlotTestTip+1, 0)),
+				"invalid-before tip+1 is valid at the slot after the tip",
+			)
+		})
+	}
+}
+
+// TestMempoolValidationAcceptsUpperBoundPastSlotAfterTip requires a
+// transaction whose invalid-hereafter lies past the slot after the applied tip
+// to be accepted, even though the wall clock has already passed it: the next
+// block can still include it.
+func TestMempoolValidationAcceptsUpperBoundPastSlotAfterTip(t *testing.T) {
+	t.Parallel()
+	ls := newValiditySlotTestLedger(t)
+	for name, validate := range validitySlotTestPaths(ls) {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.NoError(
+				t,
+				validate(validitySlotTestTx(0, validitySlotTestTip+2)),
+				"invalid-hereafter tip+2 is valid at the slot after the tip",
+			)
+			err := validate(validitySlotTestTx(0, validitySlotTestTip+1))
+			_, outside := errors.AsType[allegra.OutsideValidityIntervalUpperBoundUtxoError](
+				err,
+			)
+			require.Truef(t, outside, "invalid-hereafter tip+1: got %v", err)
+		})
+	}
+}
+
+// TestMempoolRevalidationExpiresUpperBoundWithTip requires revalidation to
+// expire a transaction when the applied tip, not the wall clock, reaches the
+// slot before its invalid-hereafter.
+func TestMempoolRevalidationExpiresUpperBoundWithTip(t *testing.T) {
+	t.Parallel()
+	ls := newValiditySlotTestLedger(t)
+	revalidate := validitySlotTestPaths(ls)["WithResolvingTxRevalidationSession"]
+	tx := validitySlotTestTx(0, validitySlotTestTip+2)
+	require.NoError(
+		t,
+		revalidate(tx),
+		"valid while the tip is at %d",
+		validitySlotTestTip,
+	)
+	setValiditySlotTestTip(ls, validitySlotTestTip+1)
+	err := revalidate(tx)
+	_, outside := errors.AsType[allegra.OutsideValidityIntervalUpperBoundUtxoError](
+		err,
+	)
+	require.Truef(t, outside, "expired once the tip reaches tip+1: got %v", err)
+}
+
+// TestForgeValidationKeepsCurrentSlot requires block forging's unpinned
+// validation to keep judging at the current slot, the slot its block carries.
+func TestForgeValidationKeepsCurrentSlot(t *testing.T) {
+	t.Parallel()
+	ls := newValiditySlotTestLedger(t)
+	err := ls.validateTxWithOverlay(
+		validitySlotTestTx(0, validitySlotTestTip+2),
+		txValidationForge,
+		nil,
+		nil,
+		nil,
+	)
+	_, outside := errors.AsType[allegra.OutsideValidityIntervalUpperBoundUtxoError](
+		err,
+	)
+	require.Truef(t, outside, "expired at the current slot: got %v", err)
+}
+
+func TestTxValidationSnapshotNextLedgerSlot(t *testing.T) {
+	t.Parallel()
+	origin := txValidationSnapshot{tipPoint: ocommon.NewPointOrigin()}
+	require.Equal(t, uint64(0), origin.nextLedgerSlot())
+	atZero := txValidationSnapshot{
+		tipPoint: ocommon.NewPoint(0, make([]byte, 32)),
+	}
+	require.Equal(t, uint64(1), atZero.nextLedgerSlot())
+	at := txValidationSnapshot{
+		tipPoint: ocommon.NewPoint(41, make([]byte, 32)),
+	}
+	require.Equal(t, uint64(42), at.nextLedgerSlot())
+}
