@@ -270,15 +270,8 @@ func (ls *LedgerState) drepDelegatorsAt(
 	if err != nil {
 		return nil, err
 	}
-	// The ledger's Credential Ord puts script hashes (tag 1) before key
-	// hashes (tag 0), then orders by hash.
 	for _, refs := range out {
-		slices.SortFunc(refs, func(a, b models.StakeCredentialRef) int {
-			return cmp.Or(
-				cmp.Compare(b.Tag, a.Tag),
-				bytes.Compare(a.Key, b.Key),
-			)
-		})
+		slices.SortFunc(refs, compareRefsScriptFirst)
 	}
 	return out, nil
 }
