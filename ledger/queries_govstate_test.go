@@ -16,11 +16,13 @@ package ledger
 
 import (
 	"context"
+	"encoding/binary"
 	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -671,4 +673,130 @@ func TestQueryShelleyGovStateAnswersTheImportedPulserDRepState(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pulsing.Snapshot.DRepState, 1)
 	require.Equal(t, uint64(10), pulsing.Snapshot.DRepState[key].Expiry)
+}
+
+// TestQueryShelleyGovStateWalksTheJournalOncePerRead bounds the work of the
+// pulser's DRep registrations, which list the delegators of every DRep as the
+// boundary left them. Every account changed in the epoch has its state as of
+// the boundary in the set's journal, and reading that state one account at a
+// time walks the journal once per account: quadratic in the epoch's changes.
+func TestQueryShelleyGovStateWalksTheJournalOncePerRead(t *testing.T) {
+	t.Parallel()
+
+	const accounts, dreps = 300, 30
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	credential := func(prefix byte, i int) []byte {
+		k := make([]byte, 28)
+		k[0] = prefix
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		return k
+	}
+	delegator := func(i int, slot uint64, reward uint64) AccountChange {
+		return AccountChange{Slot: slot, Account: models.Account{
+			StakingKey: credential(0xa0, i), Active: true,
+			CreatedSlot: 10, AddedSlot: slot,
+			Drep:     credential(0xd0, i%dreps),
+			DrepType: models.DrepTypeAddrKeyHash,
+			Reward:   types.Uint64(reward),
+		}}
+	}
+	var seeded LedgerChanges
+	for i := range dreps {
+		seeded.DReps = append(seeded.DReps, DRepChange{
+			Slot: 10,
+			Drep: models.Drep{
+				Credential: credential(0xd0, i), Active: true,
+				AddedSlot: 10, ExpiryEpoch: 20,
+			},
+		})
+	}
+	for i := range accounts {
+		seeded.Accounts = append(seeded.Accounts, delegator(i, 10, 1))
+	}
+	fxSeed(t, db, seeded)
+	var changed LedgerChanges
+	for i := range accounts {
+		changed.Accounts = append(changed.Accounts, delegator(i, 110, 2))
+	}
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	dormant := uint64(0)
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch: 1, BoundarySlot: 100, DormantDRepEpochs: &dormant,
+			SPODistribution: &[]models.PoolStakeEntry{},
+		},
+		nil,
+	))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	before := counter.JournalEntriesVisited()
+	reply, err := ls.queryShelleyGovState(t.Context(), QueryPoint{}, nil)
+	require.NoError(t, err)
+	visited := counter.JournalEntriesVisited() - before
+
+	state := decodeGovStateReply(t, reply)
+	pulsing, err := state.DecodeDRepPulsingState()
+	require.NoError(t, err)
+	require.Len(t, pulsing.Snapshot.DRepState, dreps)
+	total := 0
+	for _, state := range pulsing.Snapshot.DRepState {
+		total += len(state.Delegators)
+	}
+	require.Equal(t, accounts, total)
+	// A handful of reads as of the boundary each walk the journal once; one
+	// walk per account would visit about accounts*accounts/2 entries.
+	require.LessOrEqual(t, visited, uint64(10*accounts),
+		"GetGovState walked the state journal once per account")
+}
+
+// TestDRepDelegatorsAtSlotUseLedgerCredentialOrder checks the as-of delegator
+// read lists a DRep's delegators in the ledger's Credential order, script
+// hashes before key hashes, whatever their key bytes.
+func TestDRepDelegatorsAtSlotUseLedgerCredentialOrder(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	drep := repeatedBytes(28, 0xd0)
+	keyHash := repeatedBytes(28, 0x01)
+	scriptHash := repeatedBytes(28, 0xff)
+	delegator := func(tag uint8, key []byte) AccountChange {
+		return AccountChange{Slot: 10, Account: models.Account{
+			StakingKey: key, CredentialTag: tag, Active: true,
+			CreatedSlot: 10, AddedSlot: 10,
+			Drep: drep, DrepType: models.DrepTypeAddrKeyHash,
+		}}
+	}
+	fxSeed(t, db, LedgerChanges{
+		DReps: []DRepChange{{Slot: 10, Drep: models.Drep{
+			Credential: drep, Active: true, AddedSlot: 10, ExpiryEpoch: 20,
+		}}},
+		Accounts: []AccountChange{
+			delegator(0, keyHash),
+			delegator(1, scriptHash),
+		},
+	})
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
+	fxCommitAt(t, db, tip, LedgerChanges{})
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+
+	got, err := ls.ledgerDB().GetDRepDelegatorsAtSlot(
+		t.Context(), nil, 100, nil,
+	)
+	require.NoError(t, err)
+	refs := got[models.NewStakeCredentialRef(0, drep).MapKey()]
+	require.Equal(t, []models.StakeCredentialRef{
+		models.NewStakeCredentialRef(1, scriptHash),
+		models.NewStakeCredentialRef(0, keyHash),
+	}, refs)
 }

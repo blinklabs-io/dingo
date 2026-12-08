@@ -3965,14 +3965,22 @@ nothing, and one nobody delegates to is absent; delegator inactivity removes
 no registered DRep from it), the post-ENACT committee, quorum, constitution,
 purpose roots and encoded protocol parameters, then the ordered ratified and
 expired action references, the remaining treasury and the delayed flag, and,
-when a proposal is pending, the pulser's pool distribution: each pool's `mark`
-stake with every pending proposal's deposit added to the pool its return
-account delegates to, recorded even when it holds no pool, so that an absent
-`spo_distribution` means none was recorded; and the DRep dormancy streak
+when a proposal is pending, the pulser's pool distribution: the `mark` stake
+of each pool some credential delegates to (a `delegator_count` above zero, or
+stake), at 0 when its delegators hold nothing, with every pending proposal's
+deposit added to the pool its return account delegates to when that pool is
+listed, recorded even when it holds no pool, so that an absent
+`spo_distribution` means none was recorded, and marked
+`spo_distribution_delegated` (a row without the mark lists every registered
+pool, one nobody delegates to at 0; the queries drop such a zero entry unless
+the epoch's `mark` row shows a delegator, and are refused once that epoch's
+`mark` rows are no longer held); and the DRep dormancy streak
 before the boundary extended it, which the stored DRep expiries count and the
 ledger's DRep registrations do not. The proposal action bodies complete the
 staged enact state. A ledger-state import writes the imported pulser's DRep
-and pool distributions, its DRep registrations as the ledger encodes them
+and pool distributions (the pool distribution marked
+`spo_distribution_delegated`, as the ledger's), its DRep registrations as the
+ledger encodes them
 (`imported_drep_state`, since the imported expiries count the tip's dormancy
 streak rather than the boundary's), encoded RatifyState and protocol
 parameters instead. Only the
@@ -4732,14 +4740,17 @@ export. It is not a bootstrap artifact; no Dingo path restarts a node from it.
 The `k` journal and the rows it covers answer a read as of a past slot as a
 rollback to that slot would leave them: `Store.RowAt` and `Store.RowsAt` take
 a row's value before its first change after the slot, else its current value.
+`RowAt` walks the journal after the slot for its one row, so a reader of many
+rows uses `RowsAt`, or `Store.AccountsAt` for every account, which walk it
+once; `Store.JournalEntriesVisited` counts the entries these reads step over.
 `Store.StateReachesSlot(slot)` says whether that is exact: the UTxO journal
 reaches the slot, and `slot + 1` is at least `mjfloor`. A slot at or past the
 tip always is. The ledger checks it before and after reading, since pruning
 raises the floor first and so a read that finishes below it was not cut.
 
 The LocalStateQuery as-of reads answer from it: `GetDrepsAtSlot` (the `g`
-rows, active ones), `GetDRepDelegatorsAtSlot` (the accounts that name a DRep
-now or changed since the slot, each read as of it, not the `l` links),
+rows, active ones), `GetDRepDelegatorsAtSlot` (every `c` row read as of the
+slot in one pass, not the `l` links),
 `GetDrepRegistrationDepositsAtSlot` (the `i` rows),
 `GetGovernanceVotesAtSlot` (the `V` rows of the proposal, soft-deleted ones
 left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,
@@ -11291,8 +11302,9 @@ for each of `refs` (every DRep when empty), the deposit of its latest
 registration at or before `slot`, keyed by `models.DrepDepositKey`, in one query
 per ref (one in all for the unrestricted form). `GetDRepDelegatorsAtSlot(dreps,
 slot, txn)` returns the stake credentials delegating to each of `dreps` (every
-DRep when empty) at `slot`, keyed by the DRep's `StakeCredentialRef.MapKey()` in
-`(credential_tag, staking_key)` order: active accounts with `added_slot` at or
+DRep when empty) at `slot`, keyed by the DRep's `StakeCredentialRef.MapKey()`,
+each list in the ledger's Credential order (script hashes, `credential_tag` 1,
+before key hashes, then by `staking_key`): active accounts with `added_slot` at or
 before `slot` read from their row, and every account written after it derived by
 `deriveAccountStateAtSlot` (see `GetAccountsByCredentialAtSlot`). For named
 DReps (deduplicated) only the accounts written after `slot` that could delegate

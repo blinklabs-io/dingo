@@ -668,6 +668,15 @@ type SPOVotingState struct {
 	proposalDepositsIncluded bool
 }
 
+// InPoolDistribution reports whether the pool of a mark snapshot row is in
+// the ledger's pool distribution, which calculatePoolDistr builds from the
+// delegations and so holds a pool only when a credential delegates to it,
+// at zero stake when its delegators hold nothing. A row with stake has a
+// delegator even when it carries no delegator count.
+func InPoolDistribution(row *models.PoolStakeSnapshot) bool {
+	return row != nil && (row.DelegatorCount > 0 || row.TotalStake > 0)
+}
+
 // LoadSPOVotingState reads the "mark" pool stake snapshot for stakeEpoch
 // and sums its total stake.
 func LoadSPOVotingState(
@@ -727,7 +736,7 @@ func includeActiveProposalDepositsInSPOVotingState(
 
 	rowsByPool := make(map[string]*models.PoolStakeSnapshot, len(state.Dist))
 	for _, row := range state.Dist {
-		if row == nil {
+		if !InPoolDistribution(row) {
 			continue
 		}
 		if _, ok := rowsByPool[string(row.PoolKeyHash)]; !ok {

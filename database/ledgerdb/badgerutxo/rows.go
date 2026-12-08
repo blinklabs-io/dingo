@@ -443,12 +443,17 @@ func rowsAfterExceed(
 
 // rowAt returns the row under pk as a rollback to slot would leave it: its
 // value before its first change after slot, or its current value.
-func rowAt(txn *badger.Txn, pk []byte, slot uint64) ([]byte, bool, error) {
+func (s *Store) rowAt(
+	txn *badger.Txn,
+	pk []byte,
+	slot uint64,
+) ([]byte, bool, error) {
 	opts := badger.DefaultIteratorOptions
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
 	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+		s.journalEntriesVisited.Add(1)
 		k := it.Item().Key()
 		if len(k) < 9 || !bytes.HasPrefix(pk, k[9:]) {
 			continue
@@ -474,31 +479,46 @@ func rowAt(txn *badger.Txn, pk []byte, slot uint64) ([]byte, bool, error) {
 	return getRow(txn, pk)
 }
 
-// rowsAt calls fn, in key order, with every row under prefix as a rollback
-// to slot would leave it: a row's value before its first change after slot,
-// else its current value.
-func rowsAt(
+// rowBefore is a row's value before its first change after a slot.
+type rowBefore struct {
+	v       []byte
+	present bool
+}
+
+// journalAfter is what the state journal records after a slot about the rows
+// under a prefix: the value each changed row had before its first change, and
+// the prefixes a range tombstone says were empty, every row under which is
+// absent as of the slot.
+type journalAfter struct {
+	restored   map[string]rowBefore
+	tombstones [][]byte
+}
+
+func (j journalAfter) tombstoned(k []byte) bool {
+	return slices.ContainsFunc(j.tombstones, func(p []byte) bool {
+		return bytes.HasPrefix(k, p)
+	})
+}
+
+// readJournalAfter walks the state journal after slot once and collects what
+// it records about the rows under prefix whose keys are at least from and
+// below to; a nil bound is open.
+func (s *Store) readJournalAfter(
 	txn *badger.Txn,
 	prefix, from, to []byte,
 	slot uint64,
-	fn func(k, v []byte) error,
-) error {
+) (journalAfter, error) {
 	inRange := func(k []byte) bool {
 		return (from == nil || bytes.Compare(k, from) >= 0) &&
 			(to == nil || bytes.Compare(k, to) < 0)
 	}
-	type before struct {
-		v       []byte
-		present bool
-	}
-	restored := make(map[string]before)
-	// tombstones are the prefixes that were empty before an entry after
-	// slot: every row under one is absent as of slot.
-	var tombstones [][]byte
+	j := journalAfter{restored: make(map[string]rowBefore)}
 	opts := badger.DefaultIteratorOptions
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
+	defer it.Close()
 	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+		s.journalEntriesVisited.Add(1)
 		k := it.Item().Key()
 		if len(k) < 10 ||
 			(!bytes.HasPrefix(k[9:], prefix) && !bytes.HasPrefix(prefix, k[9:])) {
@@ -506,35 +526,45 @@ func rowsAt(
 		}
 		v, err := it.Item().ValueCopy(nil)
 		if err != nil {
-			it.Close()
-			return err
+			return journalAfter{}, err
 		}
 		if len(v) < 1 {
-			it.Close()
-			return errors.New("badgerutxo: malformed state journal entry")
+			return journalAfter{}, errors.New(
+				"badgerutxo: malformed state journal entry",
+			)
 		}
 		if v[0] == tombstoneMark {
-			tombstones = append(tombstones, bytes.Clone(k[9:]))
+			j.tombstones = append(j.tombstones, bytes.Clone(k[9:]))
 			continue
 		}
 		if !bytes.HasPrefix(k[9:], prefix) || !inRange(k[9:]) {
 			continue
 		}
-		if _, seen := restored[string(k[9:])]; seen {
+		if _, seen := j.restored[string(k[9:])]; seen {
 			continue
 		}
-		restored[string(k[9:])] = before{v[1:], v[0] == 1}
+		j.restored[string(k[9:])] = rowBefore{v[1:], v[0] == 1}
 	}
-	it.Close()
-	tombstoned := func(k []byte) bool {
-		return slices.ContainsFunc(tombstones, func(p []byte) bool {
-			return bytes.HasPrefix(k, p)
-		})
+	return j, nil
+}
+
+// rowsAt calls fn, in key order, with every row under prefix as a rollback
+// to slot would leave it: a row's value before its first change after slot,
+// else its current value.
+func (s *Store) rowsAt(
+	txn *badger.Txn,
+	prefix, from, to []byte,
+	slot uint64,
+	fn func(k, v []byte) error,
+) error {
+	j, err := s.readJournalAfter(txn, prefix, from, to, slot)
+	if err != nil {
+		return err
 	}
 	type row struct{ k, v []byte }
-	rows := make([]row, 0, len(restored))
-	err := eachBetween(txn, prefix, from, to, func(k, v []byte) error {
-		if _, ok := restored[string(k)]; !ok && !tombstoned(k) {
+	rows := make([]row, 0, len(j.restored))
+	err = eachBetween(txn, prefix, from, to, func(k, v []byte) error {
+		if _, ok := j.restored[string(k)]; !ok && !j.tombstoned(k) {
 			rows = append(rows, row{k, v})
 		}
 		return nil
@@ -542,8 +572,8 @@ func rowsAt(
 	if err != nil {
 		return err
 	}
-	for k, b := range restored {
-		if b.present && !tombstoned([]byte(k)) {
+	for k, b := range j.restored {
+		if b.present && !j.tombstoned([]byte(k)) {
 			rows = append(rows, row{[]byte(k), b.v})
 		}
 	}
@@ -553,6 +583,46 @@ func rowsAt(
 	for _, r := range rows {
 		if err := fn(r.k, r.v); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// eachRowAt is rowsAt over every row under prefix without the key order: it
+// streams the current rows rather than holding them, so a family as large as
+// the accounts is read in memory proportional to the journal after slot.
+func (s *Store) eachRowAt(
+	txn *badger.Txn,
+	prefix []byte,
+	slot uint64,
+	fn func(k, v []byte) error,
+) error {
+	j, err := s.readJournalAfter(txn, prefix, nil, nil, slot)
+	if err != nil {
+		return err
+	}
+	err = eachPrefix(txn, prefix, func(k, v []byte) error {
+		if j.tombstoned(k) {
+			return nil
+		}
+		if b, ok := j.restored[string(k)]; ok {
+			delete(j.restored, string(k))
+			if !b.present {
+				return nil
+			}
+			v = b.v
+		}
+		return fn(k, v)
+	})
+	if err != nil {
+		return err
+	}
+	// What remains are the rows deleted after slot.
+	for k, b := range j.restored {
+		if b.present && !j.tombstoned([]byte(k)) {
+			if err := fn([]byte(k), b.v); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -607,7 +677,7 @@ func (s *Store) RowAt(pk []byte, slot uint64) ([]byte, bool, error) {
 	var ok bool
 	err := s.view(func(txn *badger.Txn) error {
 		var err error
-		v, ok, err = rowAt(txn, pk, slot)
+		v, ok, err = s.rowAt(txn, pk, slot)
 		return err
 	})
 	return v, ok, err
@@ -732,6 +802,14 @@ func (s *Store) RangeRowsVisited() uint64 {
 	return s.rangeRowsVisited.Load()
 }
 
+// JournalEntriesVisited returns how many state journal entries the readers
+// of rows as of a past slot have stepped over since the store opened. It
+// exists to show that such a read walks the journal a bounded number of
+// times, not once per row it returns.
+func (s *Store) JournalEntriesVisited() uint64 {
+	return s.journalEntriesVisited.Load()
+}
+
 // Keys calls fn with the key of every row under prefix, in key order, without
 // reading the values.
 func (s *Store) Keys(prefix []byte, fn func(k []byte) error) error {
@@ -769,7 +847,7 @@ func (s *Store) RowsAtBetween(
 	fn func(k, v []byte) error,
 ) error {
 	return s.view(func(txn *badger.Txn) error {
-		return rowsAt(txn, prefix, from, to, slot, fn)
+		return s.rowsAt(txn, prefix, from, to, slot, fn)
 	})
 }
 

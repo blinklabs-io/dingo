@@ -224,6 +224,14 @@ func (s *Set) AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, er
 	return accountModel(r), nil
 }
 
+// AccountsAt calls fn with every account, active or not, as a rollback to
+// slot would leave it, in no particular order.
+func (s *Set) AccountsAt(slot uint64, fn func(*models.Account) error) error {
+	return s.store.AccountsAt(slot, func(r badgerutxo.AccountRow) error {
+		return fn(accountModel(r))
+	})
+}
+
 // Accounts calls fn with every account the set holds.
 func (s *Set) Accounts(fn func(*models.Account) error) error {
 	return s.store.Accounts(func(r badgerutxo.AccountRow) error {
@@ -235,6 +243,12 @@ func (s *Set) Accounts(fn func(*models.Account) error) error {
 // ranged reads have stepped over.
 func (s *Set) RangeRowsVisited() uint64 {
 	return s.store.RangeRowsVisited()
+}
+
+// JournalEntriesVisited returns how many state journal entries the set's
+// reads as of a past slot have stepped over.
+func (s *Set) JournalEntriesVisited() uint64 {
+	return s.store.JournalEntriesVisited()
 }
 
 func rewardRecord(r ledger.RewardRecord) badgerutxo.RewardRecord {

@@ -221,6 +221,12 @@ type GovernanceBoundarySnapshot struct {
 	// snapshot itself. Nil when the boundary did not record it, so a
 	// recorded distribution with no pools is a pointer to an empty slice.
 	SPODistribution *[]PoolStakeEntry `json:"spo_distribution,omitempty"`
+	// SPODistributionDelegated reports that SPODistribution lists only the
+	// pools some credential delegates to, as the ledger's distribution
+	// does. A distribution recorded without it lists every registered
+	// pool, one nobody delegates to at 0, and only the epoch's mark
+	// snapshot tells such a pool from one whose delegators hold nothing.
+	SPODistributionDelegated bool `json:"spo_distribution_delegated,omitempty"`
 	// DormantDRepEpochs is the DRep dormancy streak before the boundary
 	// extended it. The stored DRep expiries already count those epochs,
 	// which the ledger adds to its DRep registrations only when a proposal
