@@ -32,22 +32,37 @@ import (
 )
 
 // statementRecorder collects every SQL text the connections it wraps prepare,
-// query or execute.
+// query or execute, with the values bound to each query or execution (none
+// for a prepare).
 type statementRecorder struct {
 	mu         sync.Mutex
 	statements []string
+	args       [][]any
 }
 
-func (r *statementRecorder) record(query string) {
+func (r *statementRecorder) record(query string, args []driver.NamedValue) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var values []any
+	for _, arg := range args {
+		values = append(values, arg.Value)
+	}
 	r.statements = append(r.statements, query)
+	r.args = append(r.args, values)
 }
 
 func (r *statementRecorder) snapshot() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.statements...)
+}
+
+// boundArgs returns the values recorded with each statement snapshot lists,
+// in the same order.
+func (r *statementRecorder) boundArgs() [][]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([][]any(nil), r.args...)
 }
 
 type recordingConnector struct {
@@ -81,7 +96,7 @@ func (c *recordingConn) PrepareContext(
 	ctx context.Context,
 	query string,
 ) (driver.Stmt, error) {
-	c.recorder.record(query)
+	c.recorder.record(query, nil)
 	return c.Conn.(driver.ConnPrepareContext).PrepareContext(ctx, query)
 }
 
@@ -90,7 +105,7 @@ func (c *recordingConn) QueryContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Rows, error) {
-	c.recorder.record(query)
+	c.recorder.record(query, args)
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 
@@ -99,7 +114,7 @@ func (c *recordingConn) ExecContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Result, error) {
-	c.recorder.record(query)
+	c.recorder.record(query, args)
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
 }
 

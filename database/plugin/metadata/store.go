@@ -568,10 +568,12 @@ type GovernanceStore interface {
 	) (map[string]uint64, error)
 
 	// GetDRepVotingPowerBatch is the batch form of GetDRepVotingPower.
-	// Returns a StakeCredentialRef.MapKey()-to-power map; credentials with
-	// no delegated stake are omitted. Use StakeCredentialRef to carry both
-	// the tag and hash so that key-hash and script-hash DReps sharing a
-	// 28-byte hash are tallied independently. expiryEpoch is the CIP-0163
+	// Returns a StakeCredentialRef.MapKey()-to-power map holding exactly the
+	// credentials a counted account delegates to, at 0 when those delegators
+	// hold no stake; a credential nobody delegates to is omitted. Use
+	// StakeCredentialRef to carry both the tag and hash so that key-hash
+	// and script-hash DReps sharing a 28-byte hash are tallied
+	// independently. expiryEpoch is the CIP-0163
 	// gate; see GetDRepVotingPower.
 	GetDRepVotingPowerBatch(
 		drepCredentials []models.StakeCredentialRef,
@@ -582,8 +584,9 @@ type GovernanceStore interface {
 	// GetDRepVotingPowerByType returns voting power grouped by DRep
 	// delegation type. This is used for predefined DRep options such
 	// as AlwaysAbstain and AlwaysNoConfidence, which do not have a
-	// credential hash. expiryEpoch is the CIP-0163 gate; see
-	// GetDRepVotingPower.
+	// credential hash. Like GetDRepVotingPowerBatch, a type is present
+	// exactly when a counted account delegates to it. expiryEpoch is the
+	// CIP-0163 gate; see GetDRepVotingPower.
 	GetDRepVotingPowerByType(
 		drepTypes []uint64,
 		expiryEpoch uint64,
