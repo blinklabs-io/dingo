@@ -1430,9 +1430,10 @@ func evaluateConwayPlutusScript(
 			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
+				plutusLanguageV3,
 				[]byte(s),
 				data.Normalize(ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1443,9 +1444,10 @@ func evaluateConwayPlutusScript(
 					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
 				),
 				protocolMajorVersion(pp),
+				plutusLanguageV3,
 				[]byte(s),
 				data.Normalize(ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1497,9 +1499,10 @@ func evaluateConwayPlutusScript(
 			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
+				plutusLanguageV2,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1510,9 +1513,10 @@ func evaluateConwayPlutusScript(
 					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
 				),
 				protocolMajorVersion(pp),
+				plutusLanguageV2,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1554,9 +1558,10 @@ func evaluateConwayPlutusScript(
 			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
+				plutusLanguageV1,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1567,9 +1572,10 @@ func evaluateConwayPlutusScript(
 					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
 				),
 				protocolMajorVersion(pp),
+				plutusLanguageV1,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1581,6 +1587,13 @@ func evaluateConwayPlutusScript(
 		)
 	}
 }
+
+// Ledger Plutus language tags, as in cardano-ledger Plutus/Language.hs.
+const (
+	plutusLanguageV1 uint = 0
+	plutusLanguageV2 uint = 1
+	plutusLanguageV3 uint = 2
+)
 
 type plutusExecutionFailure struct {
 	err               error
@@ -1603,6 +1616,7 @@ func (e plutusExecutionFailure) PlutusFailureReconstruction() ([]byte, error) {
 func newPlutusExecutionFailure(
 	err error,
 	protocolMajor uint,
+	language uint,
 	plutusScript []byte,
 	args any,
 	budget lcommon.ExUnits,
@@ -1610,6 +1624,7 @@ func newPlutusExecutionFailure(
 ) plutusExecutionFailure {
 	reconstruction, reconstructionErr := plutusFailureReconstruction(
 		protocolMajor,
+		language,
 		plutusScript,
 		args,
 		budget,
@@ -1638,8 +1653,14 @@ func legacyPlutusArguments(
 	)
 }
 
+// plutusFailureReconstruction encodes the PlutusFailure debug context as
+// cardano-ledger's Plutus/Evaluate.hs does: the script in the ledger's Plutus
+// script encoding, [language, bytes], and the ex units the script ran under,
+// which for submission are the redeemer's declared budget. Its decoder needs
+// the language, and a replay runs with these ex units.
 func plutusFailureReconstruction(
 	protocolMajor uint,
+	language uint,
 	plutusScript []byte,
 	args any,
 	budget lcommon.ExUnits,
@@ -1647,7 +1668,7 @@ func plutusFailureReconstruction(
 ) ([]byte, error) {
 	wire, err := cbor.Encode([]any{
 		protocolMajor,
-		plutusScript,
+		[]any{language, plutusScript},
 		args,
 		[]any{budget.Memory, budget.Steps},
 		costModel,
