@@ -43,16 +43,16 @@ func serveRun(
 	if len(chains) == 0 {
 		return errors.New("no chain configurations")
 	}
+	// Health listeners bound while settings resolution ran; release any a
+	// failed start leaves behind.
+	startup := startupProbesFrom(cmd.Context())
+	defer startup.shutdown(cmd.Context())
+
 	logger, err := commonRun(cmd.Context(), cfg, chains[0].Config)
 	if err != nil {
 		return err
 	}
 	applyDebugProfilingRates(logger, os.Stderr, cfg)
-
-	// Health listeners bound while settings resolution ran; release any a
-	// failed preflight leaves behind.
-	startup := startupProbesFrom(cmd.Context())
-	defer startup.shutdown(cmd.Context())
 
 	for i, chain := range chains {
 		applyDebugLevelOverride(chain.Config, globalFlags.debug)
