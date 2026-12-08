@@ -27,8 +27,10 @@ import (
 )
 
 // healthProbeServer is the liveness/readiness listener an operation that does
-// not follow the chain keeps up: `dingo mithril sync`, and the `serve`
-// preflight before node.Run starts its own.
+// not follow the chain keeps up: `dingo mithril sync`, and a serving start
+// before node.Run starts its own. The serving start binds it before settings
+// resolution, which may open and migrate the metadata store, and keeps it
+// through the `serve` preflight.
 //
 // The bootstrap case is why it exists. `dingo mithril sync` runs as its own
 // process, ahead of serve, and on mainnet it runs for hours; the shipped
@@ -64,11 +66,11 @@ type boundHealthProbe struct {
 // bindHealthProbe binds cfg's health address, returning a nil probe when
 // healthPort is 0 and the operator has disabled it.
 //
-// The tip gap is deliberately nil: neither a bootstrap nor the `serve`
-// preflight follows the chain, so the probe reports live and not ready, which
-// is exactly the state an operator and an orchestrator should see then. Liveness is
-// what keeps the container alive; readiness is what keeps it out of a load
-// balancer.
+// The tip gap is deliberately nil: neither a bootstrap nor a serving start
+// before node.Run follows the chain, so the probe reports live and not ready,
+// which is exactly the state an operator and an orchestrator should see then.
+// Liveness is what keeps the container alive; readiness is what keeps it out
+// of a load balancer.
 func bindHealthProbe(cfg *config.Config) (*boundHealthProbe, error) {
 	server := node.NewHealthServer(cfg, nil, nil)
 	if server == nil {
