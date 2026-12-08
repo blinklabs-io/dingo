@@ -250,7 +250,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 	var selectedBytes uint64
 	err := ls.withResolvingTxValidationSession(
 		ctx,
-		false,
+		txValidationForge,
 		parent,
 		&slot,
 		true,
