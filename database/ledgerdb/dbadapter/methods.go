@@ -593,6 +593,20 @@ func (a Adapter) IterateUnfoldedRewardAccountOutputs(
 	return a.db.Metadata().IterateUnfoldedRewardAccountOutputs(metaTxn(txn), fn)
 }
 
+// FoldUncreditedRewardOutputsBefore folds the outputs of the epochs below
+// beforeEpoch that were credited without a recorded round. The IndexerDB's
+// compaction calls it; the ledger's reward output set keeps its own outputs.
+func (a Adapter) FoldUncreditedRewardOutputsBefore(
+	beforeEpoch uint64,
+	txn ledgerdb.Txn,
+) (int, error) {
+	if err := a.requireMetadata(nodesettings.FamilyRewardOutputs); err != nil {
+		return 0, err
+	}
+	return a.db.Metadata().
+		FoldUncreditedRewardOutputsBefore(beforeEpoch, metaTxn(txn))
+}
+
 func (a Adapter) GetPendingRewardCreditRounds(
 	txn ledgerdb.Txn,
 ) ([]models.RewardCreditRound, error) {

@@ -124,6 +124,24 @@ func (d *Deriver) compactRewardCredits(
 	if err != nil {
 		return fmt.Errorf("read credited reward rounds: %w", err)
 	}
+	if len(rounds) == 0 {
+		return nil
+	}
+	// A round credited straight to the accounts records no round, so the
+	// loop below never reaches its outputs.
+	direct, err := d.adapter.FoldUncreditedRewardOutputsBefore(
+		rounds[len(rounds)-1].SnapshotEpoch, txn,
+	)
+	if err != nil {
+		return fmt.Errorf("fold directly credited reward rounds: %w", err)
+	}
+	if direct > 0 {
+		d.cfg.Logger.Info(
+			"folded reward outputs of rounds credited directly to accounts",
+			"component", "indexer",
+			"epochs", direct,
+		)
+	}
 	if len(rounds) <= rewardCreditRoundsKeptUnfolded {
 		return nil
 	}
