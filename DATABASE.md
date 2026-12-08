@@ -3965,10 +3965,15 @@ nothing, and one nobody delegates to is absent; delegator inactivity removes
 no registered DRep from it), the post-ENACT committee, quorum, constitution,
 purpose roots and encoded protocol parameters, then the ordered ratified and
 expired action references, the remaining treasury and the delayed flag, and,
-when a proposal is pending, the pulser's pool distribution: each pool's `mark`
-stake with every pending proposal's deposit added to the pool its return
-account delegates to, recorded even when it holds no pool, so that an absent
-`spo_distribution` means none was recorded; and the DRep dormancy streak
+when a proposal is pending, the pulser's pool distribution: the `mark` stake
+of each pool some credential delegates to (a `delegator_count` above zero, or
+stake), at 0 when its delegators hold nothing, with every pending proposal's
+deposit added to the pool its return account delegates to when that pool is
+listed, recorded even when it holds no pool, so that an absent
+`spo_distribution` means none was recorded (a row recorded before the
+distribution left out the pools nobody delegates to lists them at 0, and the
+queries drop such a zero entry unless the epoch's `mark` row shows a
+delegator); and the DRep dormancy streak
 before the boundary extended it, which the stored DRep expiries count and the
 ledger's DRep registrations do not. The proposal action bodies complete the
 staged enact state. A ledger-state import writes the imported pulser's DRep

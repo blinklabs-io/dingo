@@ -2144,13 +2144,14 @@ func EffectiveCommitteeQuorum(
 	return new(big.Rat).Set(quorum), nil
 }
 
-// spoDistributionEntries lists each pool's voting stake.
+// spoDistributionEntries lists the voting stake of each pool in the pool
+// distribution.
 func spoDistributionEntries(
 	rows []*models.PoolStakeSnapshot,
 ) []models.PoolStakeEntry {
 	out := make([]models.PoolStakeEntry, 0, len(rows))
 	for _, row := range rows {
-		if row == nil {
+		if !InPoolDistribution(row) {
 			continue
 		}
 		out = append(out, models.PoolStakeEntry{

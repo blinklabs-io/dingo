@@ -679,9 +679,11 @@ func govStateDRepDistribution(
 }
 
 // govStatePoolDistribution returns each pool's stake as the pulsing snapshot
-// records it: the mark snapshot the boundary that opened epoch captured, not
-// the older one that elects its leaders. That boundary may leave the capture
-// to a background job; until the job writes it the query is refused.
+// records it: the pool distribution of the mark snapshot the boundary that
+// opened epoch captured, not the older one that elects its leaders, which
+// leaves out the registered pools nobody delegates to. That boundary may
+// leave the capture to a background job; until the job writes it the query
+// is refused.
 func (ls *LedgerState) govStatePoolDistribution(
 	epoch models.Epoch,
 	txn ledgerdb.Txn,
@@ -705,7 +707,8 @@ func (ls *LedgerState) govStatePoolDistribution(
 	}
 	pools := make(map[ledger.Blake2b224]uint64, len(rows))
 	for _, row := range rows {
-		if row == nil || len(row.PoolKeyHash) != len(ledger.Blake2b224{}) {
+		if !governance.InPoolDistribution(row) ||
+			len(row.PoolKeyHash) != len(ledger.Blake2b224{}) {
 			continue
 		}
 		pools[ledger.Blake2b224(row.PoolKeyHash)] = uint64(row.TotalStake)

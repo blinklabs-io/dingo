@@ -254,6 +254,10 @@ func (ls *LedgerState) queryShelleySPOStakeDistr(
 // records it when a proposal is pending; without one it is the mark
 // snapshot. A boundary that recorded none while a proposal was pending is
 // refused.
+//
+// A recorded distribution may hold registered pools nobody delegated to,
+// at zero stake, which the ledger's distribution leaves out; a zero-stake
+// entry is kept only when the mark snapshot shows a delegator.
 func (ls *LedgerState) pulserPoolDistribution(
 	ctx context.Context,
 	name string,
@@ -264,12 +268,29 @@ func (ls *LedgerState) pulserPoolDistribution(
 	if snapshot.SPODistribution != nil {
 		recorded := *snapshot.SPODistribution
 		distr := make(map[ledger.Blake2b224]uint64, len(recorded))
+		unstaked := false
 		for _, entry := range recorded {
 			hash, err := lcommon.NewBlake2b224Checked(entry.PoolKeyHash)
 			if err != nil {
 				return nil, fmt.Errorf("recorded pool distribution: %w", err)
 			}
 			distr[hash] = entry.Stake
+			unstaked = unstaked || entry.Stake == 0
+		}
+		if !unstaked {
+			return distr, nil
+		}
+		mark, err := ls.govStatePoolDistribution(epoch, txn)
+		if err != nil {
+			if errors.Is(err, ErrQueryNotAnswered) {
+				return nil, queryNotAnswered(name, missingBoundaryPoolSnapshot)
+			}
+			return nil, err
+		}
+		for pool, stake := range distr {
+			if _, delegated := mark[pool]; stake == 0 && !delegated {
+				delete(distr, pool)
+			}
 		}
 		return distr, nil
 	}

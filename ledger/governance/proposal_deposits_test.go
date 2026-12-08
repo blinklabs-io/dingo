@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
@@ -818,4 +819,77 @@ func TestDRepTallyProposalDepositSumOverflow(t *testing.T) {
 	_, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sum active proposal deposits")
+}
+
+// TestSPOVotingPowerAddsNoProposalDepositToAPoolWithoutDelegators pins the
+// pulser's rule that a proposal deposit joins only a pool already in the
+// distribution: a registered pool with no delegator in the mark snapshot is
+// not in it, so a deposit whose return account names that pool counts for
+// no pool and is not in the SPO total either. The recorded distribution
+// leaves the pool out.
+func TestSPOVotingPowerAddsNoProposalDepositToAPoolWithoutDelegators(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db, store := newTallyTestDB(t)
+	delegated := testBytes(28, 70)
+	undelegated := testBytes(28, 71)
+	for _, row := range []struct {
+		pool       []byte
+		stake      uint64
+		delegators uint64
+	}{
+		{delegated, 100, 1},
+		{undelegated, 0, 0},
+	} {
+		require.NoError(t, store.SavePoolStakeSnapshot(
+			&models.PoolStakeSnapshot{
+				Epoch:          6,
+				SnapshotType:   "mark",
+				PoolKeyHash:    row.pool,
+				TotalStake:     types.Uint64(row.stake),
+				DelegatorCount: row.delegators,
+			}, nil,
+		))
+	}
+	returnAddrBytes := seedProposalReturnAccount(
+		t, store, testBytes(28, 72), &models.Account{
+			Pool:      undelegated,
+			AddedSlot: 1,
+			Active:    true,
+		},
+	)
+	require.NoError(t, db.SetGovernanceProposal(
+		context.Background(),
+		&models.GovernanceProposal{
+			TxHash:        testBytes(32, 73),
+			ActionType:    uint8(lcommon.GovActionTypeInfo),
+			ProposedEpoch: 5,
+			ExpiresEpoch:  7,
+			Deposit:       100,
+			ReturnAddress: returnAddrBytes,
+			AnchorURL:     "https://example.invalid/spo-deposit",
+			AnchorHash:    testBytes(32, 0xA2),
+			AddedSlot:     1,
+		},
+		nil,
+	))
+
+	state, err := LoadSPOVotingState(dbadapter.New(db), nil, 6)
+	require.NoError(t, err)
+	proposalEpoch := uint64(5)
+	tc := &TallyContext{
+		DB:                  dbadapter.New(db),
+		StakeEpoch:          6,
+		CurrentEpoch:        6,
+		ActiveProposalEpoch: &proposalEpoch,
+		SPOState:            state,
+	}
+	require.NoError(t, tc.includeProposalDeposits(context.Background(), state))
+	assert.Equal(t, uint64(100), state.TotalStake)
+	assert.Equal(t,
+		[]models.PoolStakeEntry{{PoolKeyHash: delegated, Stake: 100}},
+		spoDistributionEntries(state.Dist),
+	)
 }
