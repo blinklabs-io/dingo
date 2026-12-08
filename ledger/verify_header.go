@@ -1563,7 +1563,18 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 	}
 	limits, ok := protocolBlockLimits(pparams)
 	if !ok || limits.maxBodySize == 0 || limits.maxHeaderSize == 0 {
-		// Parameters not loaded yet; a real limit is never zero.
+		// Parameters not loaded yet; a real limit is never zero. A fork
+		// header's own epoch parameters can be unresolvable while the
+		// current ones are loaded, as when a forecast fails, and passing it
+		// would skip a check its epoch's limits could still fail.
+		if view.fork && allowStateDefer &&
+			hasBlockSizeLimits(ls.GetCurrentPParams()) {
+			return fmt.Errorf(
+				"%w: block size limits for slot %d are not resolvable yet",
+				errHeaderVerificationDeferred,
+				block.SlotNumber(),
+			)
+		}
 		return nil
 	}
 	err := limits.checkHeaderSize(block.Header())
@@ -1590,6 +1601,13 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 		)
 	}
 	return err
+}
+
+// hasBlockSizeLimits reports whether pparams carry block size limits; a real
+// limit is never zero.
+func hasBlockSizeLimits(pparams lcommon.ProtocolParameters) bool {
+	limits, ok := protocolBlockLimits(pparams)
+	return ok && limits.maxBodySize != 0 && limits.maxHeaderSize != 0
 }
 
 func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(

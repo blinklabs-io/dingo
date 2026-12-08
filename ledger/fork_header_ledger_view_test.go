@@ -303,3 +303,53 @@ func TestForkCandidateRechecksHeaderVerdictAtIntersection(t *testing.T) {
 	require.ErrorIs(t, err, models.ErrPoolNotFound)
 	require.ErrorContains(t, err, "against its intersection")
 }
+
+// A fork header from an epoch the ledger has not reached, whose parameters
+// cannot be forecast, defers rather than passing unchecked: the current
+// limits would reject it, and the limits that govern its epoch are unknown.
+func TestForkHeaderSizeLimitsDeferWhenEpochParametersUnresolved(t *testing.T) {
+	t.Parallel()
+
+	const headerSize = 600
+	tb := forkTestBlock(t, 0x81)
+	tb.block.header.SetCbor(make([]byte, headerSize))
+	ls := sizeLimitLedger(t, tb, 1023, 1_000)
+	slot := tb.block.SlotNumber()
+	ls.epochCache[0].LengthInSlots = uint(slot) - 10
+	ls.epochCache = append(ls.epochCache,
+		models.Epoch{
+			EpochId:       6,
+			StartSlot:     slot - 10,
+			SlotLength:    1_000,
+			LengthInSlots: 5,
+			EraId:         eras.ShelleyEraDesc.Id,
+			Nonce:         tb.epochNonce,
+		},
+		models.Epoch{
+			EpochId:       7,
+			StartSlot:     slot - 5,
+			SlotLength:    1_000,
+			LengthInSlots: 1_000,
+			EraId:         eras.ShelleyEraDesc.Id,
+			Nonce:         tb.epochNonce,
+		},
+	)
+	ls.currentEpoch = ls.epochCache[0]
+	setTestLedgerTip(ls, ochainsync.Tip{
+		Point:       ocommon.NewPoint(slot-20, bytes.Repeat([]byte{0x63}, 32)),
+		BlockNumber: 10,
+	})
+	// Without a hard-fork shape the epoch-7 forecast cannot be made.
+	ls.config.CardanoNodeConfig = nil
+	ls.publishSnapshotsLocked()
+	require.Nil(t, ls.genesisOverlayProtocolParamsForBlockInEpoch(
+		tb.block, ls.epochCache[2],
+	), "the fixture must leave the epoch's parameters unresolved")
+
+	err := ls.verifySelectedBlockHeaderStateWithCache(
+		t.Context(), tb.block, 7, ls.epochCacheSnapshot(), tb.epochNonce,
+		forkIntersectionBefore(t, slot),
+	)
+	require.ErrorIs(t, err, errHeaderVerificationDeferred)
+	require.ErrorContains(t, err, "block size limits")
+}
