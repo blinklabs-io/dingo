@@ -1030,15 +1030,13 @@ func (m *mockProducedValidityTx) IsValid() bool {
 	return m.valid
 }
 
-// TestInvalidPlutusTxInfoUsesBodyOutputs exercises production phase-2
-// validation for invalid Babbage and Conway transactions. The scripts fail
-// when they see the ordinary body outputs, so an invalid transaction passes
-// only when TxInfo is built from Transaction.Outputs rather than Produced.
 // cardano-ledger's PlutusFailure context carries the script in the ledger's
 // Plutus script encoding, [language, bytes], and the redeemer's declared ex
 // units, so a node-to-client client can decode and replay it under the same
-// budget. The declared memory and steps differ, and both differ from the
-// protocol maximum, so a swapped or maximum budget is visible.
+// budget. Both failure paths are covered for every language: a script that
+// errors, and one that succeeds but exceeds its declared budget. The declared
+// memory and steps differ, and both differ from the protocol maximum, so a
+// swapped or maximum budget is visible.
 //
 // Not t.Parallel: this test swaps the package-level Conway validation rule sets.
 func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *testing.T) {
@@ -1051,7 +1049,6 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 	conwayUtxoValidationRules = nil
 	conwayPhase1UtxoValidationRules = nil
 
-	declared := lcommon.ExUnits{Memory: 700_000, Steps: 900_000_000}
 	pp := &conway.ConwayProtocolParameters{
 		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{Major: 10},
 		MaxTxExUnits: lcommon.ExUnits{
@@ -1086,79 +1083,112 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 			return s
 		}},
 	}
+	failures := []struct {
+		name     string
+		declared lcommon.ExUnits
+		message  string
+		script   func(*testing.T, lang.LanguageVersion) []byte
+	}{
+		{
+			"execution error",
+			lcommon.ExUnits{Memory: 700_000, Steps: 900_000_000},
+			"",
+			func(t *testing.T, version lang.LanguageVersion) []byte {
+				flatProgram, err := syn.Encode(&syn.Program[syn.DeBruijn]{
+					Version: version,
+					Term:    &syn.Error{},
+				})
+				require.NoError(t, err)
+				scriptBytes, err := cbor.Encode(flatProgram)
+				require.NoError(t, err)
+				return scriptBytes
+			},
+		},
+		{
+			"declared budget exceeded",
+			lcommon.ExUnits{Memory: 3, Steps: 5},
+			"script exceeded declared budget",
+			func(t *testing.T, version lang.LanguageVersion) []byte {
+				plutusScript, _ := newConwayOverlapMintScript(t, version)
+				return plutusScript.RawScriptBytes()
+			},
+		},
+	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			flatProgram, err := syn.Encode(&syn.Program[syn.DeBruijn]{
-				Version: tc.version,
-				Term:    &syn.Error{},
-			})
-			require.NoError(t, err)
-			scriptBytes, err := cbor.Encode(flatProgram)
-			require.NoError(t, err)
-			witnesses := &mockWitnessSet{
-				redeemers: &mockRedeemers{
-					entries: []struct {
-						key lcommon.RedeemerKey
-						val lcommon.RedeemerValue
-					}{{
-						key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint},
-						val: lcommon.RedeemerValue{ExUnits: declared},
-					}},
-				},
-			}
-			plutusScript := tc.witness(witnesses, scriptBytes)
-			assetMint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
-				map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
-					lcommon.Blake2b224(plutusScript.Hash()): {
-						cbor.NewByteString([]byte("asset")): big.NewInt(1),
+		for _, failure := range failures {
+			t.Run(tc.name+"/"+failure.name, func(t *testing.T) {
+				declared := failure.declared
+				scriptBytes := failure.script(t, tc.version)
+				witnesses := &mockWitnessSet{
+					redeemers: &mockRedeemers{
+						entries: []struct {
+							key lcommon.RedeemerKey
+							val lcommon.RedeemerValue
+						}{{
+							key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint},
+							val: lcommon.RedeemerValue{ExUnits: declared},
+						}},
 					},
-				},
-			)
-			tx := &mockConwayFeeTx{
-				mockFeeTx: mockFeeTx{
-					txType:    txTypeAlonzo,
-					witnesses: witnesses,
-				},
-				assetMint: &assetMint,
-			}
+				}
+				plutusScript := tc.witness(witnesses, scriptBytes)
+				assetMint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
+					map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+						lcommon.Blake2b224(plutusScript.Hash()): {
+							cbor.NewByteString([]byte("asset")): big.NewInt(1),
+						},
+					},
+				)
+				tx := &mockConwayFeeTx{
+					mockFeeTx: mockFeeTx{
+						txType:    txTypeAlonzo,
+						witnesses: witnesses,
+					},
+					assetMint: &assetMint,
+				}
 
-			err = ValidateTxConway(tx, 0, newMockLedgerState(), pp)
-			var plutusErr conway.PlutusScriptFailedError
-			require.ErrorAs(t, err, &plutusErr)
-			var reconstructor interface {
-				PlutusFailureReconstruction() ([]byte, error)
-			}
-			require.ErrorAs(t, plutusErr.Err, &reconstructor)
-			reconstruction, err := reconstructor.PlutusFailureReconstruction()
-			require.NoError(t, err)
-			wire, err := base64.StdEncoding.DecodeString(string(reconstruction))
-			require.NoError(t, err)
-			var record []cbor.RawMessage
-			_, err = cbor.Decode(wire, &record)
-			require.NoError(t, err)
-			require.Len(t, record, 5)
-			var scriptField struct {
-				cbor.StructAsArray
-				Language uint
-				Script   []byte
-			}
-			_, err = cbor.Decode(record[1], &scriptField)
-			require.NoError(t, err, "script must be [language, bytes]")
-			assert.Equal(t, tc.language, scriptField.Language)
-			assert.Equal(t, scriptBytes, scriptField.Script)
-			var exUnits []int64
-			_, err = cbor.Decode(record[3], &exUnits)
-			require.NoError(t, err)
-			assert.Equal(
-				t,
-				[]int64{declared.Memory, declared.Steps},
-				exUnits,
-				"ex units must be the redeemer's declared [memory, steps]",
-			)
-		})
+				err := ValidateTxConway(tx, 0, newMockLedgerState(), pp)
+				var plutusErr conway.PlutusScriptFailedError
+				require.ErrorAs(t, err, &plutusErr)
+				assert.Contains(t, plutusErr.Err.Error(), failure.message)
+				var reconstructor interface {
+					PlutusFailureReconstruction() ([]byte, error)
+				}
+				require.ErrorAs(t, plutusErr.Err, &reconstructor)
+				reconstruction, err := reconstructor.PlutusFailureReconstruction()
+				require.NoError(t, err)
+				wire, err := base64.StdEncoding.DecodeString(string(reconstruction))
+				require.NoError(t, err)
+				var record []cbor.RawMessage
+				_, err = cbor.Decode(wire, &record)
+				require.NoError(t, err)
+				require.Len(t, record, 5)
+				var scriptField struct {
+					cbor.StructAsArray
+					Language uint
+					Script   []byte
+				}
+				_, err = cbor.Decode(record[1], &scriptField)
+				require.NoError(t, err, "script must be [language, bytes]")
+				assert.Equal(t, tc.language, scriptField.Language)
+				assert.Equal(t, scriptBytes, scriptField.Script)
+				var exUnits []int64
+				_, err = cbor.Decode(record[3], &exUnits)
+				require.NoError(t, err)
+				assert.Equal(
+					t,
+					[]int64{declared.Memory, declared.Steps},
+					exUnits,
+					"ex units must be the redeemer's declared [memory, steps]",
+				)
+			})
+		}
 	}
 }
 
+// TestInvalidPlutusTxInfoUsesBodyOutputs exercises production phase-2
+// validation for invalid Babbage and Conway transactions. The scripts fail
+// when they see the ordinary body outputs, so an invalid transaction passes
+// only when TxInfo is built from Transaction.Outputs rather than Produced.
 // Not t.Parallel: this test temporarily removes package-level rule slices.
 func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 	originalBabbageRules := babbageUtxoValidationRules
