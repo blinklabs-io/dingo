@@ -3,8 +3,8 @@ module github.com/blinklabs-io/dingo/sdk
 go 1.26.11
 
 require (
-	github.com/blinklabs-io/gouroboros v0.222.0
-	github.com/blinklabs-io/ouroboros-mock v0.21.4
+	github.com/blinklabs-io/gouroboros v0.225.2
+	github.com/blinklabs-io/ouroboros-mock v0.22.0
 	google.golang.org/grpc v1.84.0
 	google.golang.org/protobuf v1.36.12
 )
@@ -12,7 +12,7 @@ require (
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/bits-and-blooms/bitset v1.25.0 // indirect
-	github.com/blinklabs-io/plutigo v0.13.0 // indirect
+	github.com/blinklabs-io/plutigo v0.13.1 // indirect
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1 // indirect
 	github.com/btcsuite/btcd/btcutil v1.2.0 // indirect
 	github.com/btcsuite/btcd/chaincfg/chainhash v1.2.0 // indirect
