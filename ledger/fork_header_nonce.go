@@ -71,16 +71,17 @@ type peerForkNoncePrefix struct {
 	candidate             []byte
 }
 
-// peerChainSelectionEpochNonce returns a candidate-chain nonce when the
-// header's retained peer ancestry reaches the primary chain.
+// peerChainSelectionEpochNonce returns a candidate-chain nonce and the
+// candidate's intersection with the primary chain when the header's retained
+// peer ancestry reaches the primary chain.
 func (ls *LedgerState) peerChainSelectionEpochNonce(
 	ctx context.Context,
 	connId ouroboros.ConnectionId,
 	header gledger.BlockHeader,
 	snapshot *consensusSnapshot,
-) ([]byte, models.Epoch, bool, error) {
+) ([]byte, models.Epoch, ocommon.Point, bool, error) {
 	if header.Era().Id == byron.EraIdByron {
-		return nil, models.Epoch{}, false, nil
+		return nil, models.Epoch{}, ocommon.Point{}, false, nil
 	}
 	ancestor, forkHeaders, found, err := ls.peerHeaderForkPathContext(
 		ctx,
@@ -88,14 +89,14 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		header,
 	)
 	if err != nil {
-		return nil, models.Epoch{}, false, err
+		return nil, models.Epoch{}, ocommon.Point{}, false, err
 	}
 	if !found {
 		if ls.chain == nil || ls.config.PeerHeaderLookupFunc == nil {
-			return nil, models.Epoch{}, false, nil
+			return nil, models.Epoch{}, ocommon.Point{}, false, nil
 		}
 		if len(ls.chain.Tip().Point.Hash) == 0 {
-			return nil, models.Epoch{}, false, nil
+			return nil, models.Epoch{}, ocommon.Point{}, false, nil
 		}
 		// A deferred header remains in per-connection history with generation
 		// zero. Its child extends a local queued parent, so the local verifier
@@ -105,9 +106,9 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		// queued ancestor.
 		if ls.chain.HoldsQueuedHeaderHash(header.PrevHash().Bytes()) ||
 			ls.peerHistoryReachesQueuedHeader(connId, header) {
-			return nil, models.Epoch{}, false, nil
+			return nil, models.Epoch{}, ocommon.Point{}, false, nil
 		}
-		return nil, models.Epoch{}, false, fmt.Errorf(
+		return nil, models.Epoch{}, ocommon.Point{}, false, fmt.Errorf(
 			"%w: candidate ancestry is unavailable for header at slot %d",
 			ErrHeaderVerificationWithheld,
 			header.SlotNumber(),
@@ -116,7 +117,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 	consensus, appliedTip := ls.loadConsensusAndTipSnapshots()
 	if consensus == nil || appliedTip == nil || consensus != snapshot ||
 		consensus.generation != appliedTip.generation {
-		return nil, models.Epoch{}, false, fmt.Errorf(
+		return nil, models.Epoch{}, ocommon.Point{}, false, fmt.Errorf(
 			"%w during ancestry lookup",
 			errHeaderVerificationContextChanged,
 		)
@@ -129,7 +130,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		forkHeaders,
 		localTip,
 	) {
-		return nil, models.Epoch{}, false, nil
+		return nil, models.Epoch{}, ocommon.Point{}, false, nil
 	}
 	if _, err := ls.headerVerificationEpoch(
 		ctx,
@@ -142,7 +143,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		// and parent/block-number constraints.
 		if IsHeaderVerificationDeferred(err) && len(forkHeaders) == 1 &&
 			localTip.Slot == ancestor.Slot && bytes.Equal(localTip.Hash, ancestor.Hash) {
-			return nil, models.Epoch{}, false, nil
+			return nil, models.Epoch{}, ocommon.Point{}, false, nil
 		}
 		// After a rollback across an epoch boundary the published cache ends
 		// at the anchor's epoch. A fork header inside the forecast horizon but
@@ -155,14 +156,14 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 			err,
 		)
 		if !ok {
-			return nil, models.Epoch{}, false, err
+			return nil, models.Epoch{}, ocommon.Point{}, false, err
 		}
 		forecastSnapshot := *snapshot
 		forecastSnapshot.epochCache = forecast
 		snapshot = &forecastSnapshot
 	}
 	if snapshot == nil {
-		return nil, models.Epoch{}, false, fmt.Errorf(
+		return nil, models.Epoch{}, ocommon.Point{}, false, fmt.Errorf(
 			"%w: consensus snapshot is unavailable",
 			errHeaderVerificationDeferred,
 		)
@@ -172,7 +173,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		header.SlotNumber(),
 	)
 	if err != nil {
-		return nil, models.Epoch{}, false, fmt.Errorf(
+		return nil, models.Epoch{}, ocommon.Point{}, false, fmt.Errorf(
 			"%w: resolve candidate header epoch: %w",
 			errHeaderVerificationDeferred,
 			err,
@@ -183,7 +184,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		ancestor.Slot,
 	)
 	if err != nil {
-		return nil, models.Epoch{}, false, fmt.Errorf(
+		return nil, models.Epoch{}, ocommon.Point{}, false, fmt.Errorf(
 			"%w: resolve candidate intersection epoch: %w",
 			errHeaderVerificationDeferred,
 			err,
@@ -197,10 +198,11 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 			targetEpoch,
 			targetEpoch.Nonce,
 			snapshot,
+			ancestor,
 		); err != nil {
-			return nil, models.Epoch{}, false, err
+			return nil, models.Epoch{}, ocommon.Point{}, false, err
 		}
-		return cloneNonce(targetEpoch.Nonce), targetEpoch, true, nil
+		return cloneNonce(targetEpoch.Nonce), targetEpoch, ancestor, true, nil
 	}
 	if sourceEpoch.EraId == uint(byron.EraIdByron) {
 		if err := ls.verifyByronTransitionAncestry(
@@ -208,13 +210,14 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 			forkHeaders,
 			targetEpoch,
 			snapshot.epochCache,
+			ancestor,
 		); err != nil {
-			return nil, models.Epoch{}, false, err
+			return nil, models.Epoch{}, ocommon.Point{}, false, err
 		}
-		return cloneNonce(targetEpoch.Nonce), targetEpoch, true, nil
+		return cloneNonce(targetEpoch.Nonce), targetEpoch, ancestor, true, nil
 	}
 
-	return ls.peerChainSelectionEpochNonceAcrossEpochs(
+	nonce, epoch, fork, err := ls.peerChainSelectionEpochNonceAcrossEpochs(
 		ctx,
 		connId,
 		ancestor,
@@ -223,6 +226,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 		targetEpoch,
 		snapshot,
 	)
+	return nonce, epoch, ancestor, fork, err
 }
 
 func (ls *LedgerState) verifyPeerForkTargetEpochAncestors(
@@ -232,6 +236,7 @@ func (ls *LedgerState) verifyPeerForkTargetEpochAncestors(
 	epoch models.Epoch,
 	epochNonce []byte,
 	snapshot *consensusSnapshot,
+	intersection ocommon.Point,
 ) error {
 	if len(headers) < 2 {
 		return nil
@@ -296,6 +301,7 @@ func (ls *LedgerState) verifyPeerForkTargetEpochAncestors(
 						epoch.EpochId,
 						snapshot.epochCache,
 						epochNonce,
+						intersection,
 					),
 				)
 			}); err != nil {
@@ -564,6 +570,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonceAcrossEpochs(
 					currentEpoch.EpochId,
 					snapshot.epochCache,
 					epochNonce,
+					ancestor,
 				),
 			); err != nil {
 				return nil, models.Epoch{}, false, err
@@ -646,6 +653,7 @@ func (ls *LedgerState) peerChainSelectionEpochNonceAcrossEpochs(
 				targetEpoch,
 				epochNonce,
 				snapshot,
+				ancestor,
 			); err != nil {
 				return nil, models.Epoch{}, false, err
 			}
@@ -861,6 +869,7 @@ func (ls *LedgerState) verifyByronTransitionAncestry(
 	headers []gledger.BlockHeader,
 	targetEpoch models.Epoch,
 	epochCache []models.Epoch,
+	intersection ocommon.Point,
 ) error {
 	if len(headers) < 2 {
 		return nil
@@ -896,6 +905,7 @@ func (ls *LedgerState) verifyByronTransitionAncestry(
 				targetEpoch.EpochId,
 				epochCache,
 				targetEpoch.Nonce,
+				intersection,
 			),
 		); err != nil {
 			return err

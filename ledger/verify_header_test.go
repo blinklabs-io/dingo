@@ -7917,7 +7917,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	)
 	ls.config.PeerHeaderLookupFunc = peerLookup(forkHeader)
 
-	peerNonce, peerEpoch, fork, nonceErr :=
+	peerNonce, peerEpoch, _, fork, nonceErr :=
 		ls.peerChainSelectionEpochNonce(t.Context(),
 			ouroboros.ConnectionId{},
 			target.block.Header(),
@@ -7932,11 +7932,22 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	require.Error(t, localErr)
 	require.False(t, IsHeaderVerificationDeferred(localErr))
 
+	// The fork diverges before the candidate nonce freezes, so its next-epoch
+	// headers lie more than a stability window past the intersection. Once
+	// their ancestry and their own cryptography pass under the fork's nonce,
+	// their ledger-view checks wait for the intersection to advance.
+	requirePastForkHorizon := func(err error, msgAndArgs ...any) {
+		t.Helper()
+		require.ErrorIs(t, err, errHeaderVerificationDeferred, msgAndArgs...)
+		require.ErrorContains(
+			t, err, "past the forecast horizon", msgAndArgs...,
+		)
+	}
 	peerErr := ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},
 		target.block.Header(),
 	)
-	require.NoError(t, peerErr)
+	requirePastForkHorizon(peerErr)
 	// A fork header retained by the peer can have a verdict from before an
 	// epoch-state publication. Its bytes remain useful as ancestry, but the
 	// old verdict cannot authenticate the candidate in the new context.
@@ -7958,7 +7969,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	ls.publishSnapshotsLocked()
 	_, changedContext := ls.currentHeaderVerificationContext()
 	require.NotEqual(t, staleContext, changedContext)
-	require.NoError(t, ls.ValidatePeerChainSelectionHeaderCrypto(
+	requirePastForkHorizon(ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{}, target.block.Header(),
 	), "a valid competing fork must be reverified after the context changes")
 
@@ -7988,7 +7999,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	require.Empty(t, opCertLastHash,
 		"opcert counters must not advance over an unverified ancestor")
 	seedPoolStakeSnapshot(t, db, 4, forkPool[:], 1_000_000_000)
-	require.NoError(t, ls.ValidatePeerChainSelectionHeaderCrypto(
+	requirePastForkHorizon(ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{}, target.block.Header(),
 	))
 
@@ -8007,7 +8018,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	ls.epochCache = originalEpochs
 	ls.publishSnapshotsLocked()
 	ls.config.PeerHeaderLookupFunc = currentLookup
-	require.NoError(t, ls.ValidatePeerChainSelectionHeaderCrypto(
+	requirePastForkHorizon(ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{}, target.block.Header(),
 	))
 	require.NoError(t, seedDB(t, db).DeletePoolStakeSnapshotsForEpoch(
@@ -8015,7 +8026,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 		models.PoolStakeSnapshotTypeMark,
 		nil,
 	))
-	require.NoError(t, ls.ValidatePeerChainSelectionHeaderCrypto(
+	requirePastForkHorizon(ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},
 		target.block.Header(),
 	), "a validated fork prefix should not be verified again")
@@ -8087,7 +8098,7 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	knownEpochs := ls.epochCache
 	ls.epochCache = ls.epochCache[:1]
 	ls.publishSnapshotsLocked()
-	_, _, lateTargetIsFork, lateTargetNonceErr :=
+	_, _, _, lateTargetIsFork, lateTargetNonceErr :=
 		ls.peerChainSelectionEpochNonce(t.Context(),
 			ouroboros.ConnectionId{},
 			lateTarget.block.Header(),
@@ -8271,9 +8282,15 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 	))
 	ls.currentEpoch.EpochId = 10
 	ls.publishSnapshotsLocked()
-	prunedErr := ls.ValidatePeerChainSelectionHeaderCrypto(
+	// target's own snapshot is never read: it is past its fork's horizon.
+	// lateTarget is inside its horizon and elected by the pruned snapshot.
+	requirePastForkHorizon(ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},
 		target.block.Header(),
+	))
+	prunedErr := ls.ValidatePeerChainSelectionHeaderCrypto(
+		ouroboros.ConnectionId{},
+		lateTarget.block.Header(),
 	)
 	require.Error(t, prunedErr)
 	require.ErrorIs(t, prunedErr, errPoolSnapshotPruned)
@@ -8409,22 +8426,21 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 				CurrentHeaderCryptoVerificationGeneration(),
 		}, lateAnchor.block.Hash().Bytes(), true
 	}
-	derivedMultiEpochNonce, _, isMultiEpochFork, deriveMultiEpochErr :=
+	// The middle header is already past its fork's horizon, so the nonce
+	// derivation stops at its ledger-view checks.
+	_, _, _, _, deriveMultiEpochErr :=
 		ls.peerChainSelectionEpochNonce(t.Context(),
 			ouroboros.ConnectionId{},
 			multiEpochForkTarget.block.Header(),
 			ls.loadConsensusSnapshot(),
 		)
-	require.NoError(t, deriveMultiEpochErr)
-	require.True(t, isMultiEpochFork)
-	require.Equal(t, multiEpochTargetNonce, derivedMultiEpochNonce)
+	requirePastForkHorizon(deriveMultiEpochErr)
 	multiEpochForkErr := ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},
 		multiEpochForkTarget.block.Header(),
 	)
-	require.NoError(t, multiEpochForkErr)
+	requirePastForkHorizon(multiEpochForkErr)
 	require.False(t, IsHeaderVerificationWithheld(multiEpochForkErr))
-	require.False(t, IsHeaderVerificationDeferred(multiEpochForkErr))
 	// The evolving nonce keeps folding after the candidate freezes. That
 	// evolving value becomes the next epoch's starting state and contributes
 	// again when a later pre-cutoff header updates the candidate.
@@ -8539,16 +8555,14 @@ func TestValidatePeerChainSelectionHeaderCryptoUsesForkNonce(
 				CurrentHeaderCryptoVerificationGeneration(),
 		}, peerHeader.block.Header().PrevHash().Bytes(), true
 	}
-	derivedEpoch8Nonce, _, isEpoch8Fork, deriveEpoch8Err :=
+	_, _, _, _, deriveEpoch8Err :=
 		ls.peerChainSelectionEpochNonce(t.Context(),
 			ouroboros.ConnectionId{},
 			epoch8Target.block.Header(),
 			ls.loadConsensusSnapshot(),
 		)
-	require.NoError(t, deriveEpoch8Err)
-	require.True(t, isEpoch8Fork)
-	require.Equal(t, epoch8Nonce, derivedEpoch8Nonce)
-	require.NoError(t, ls.ValidatePeerChainSelectionHeaderCrypto(
+	requirePastForkHorizon(deriveEpoch8Err)
+	requirePastForkHorizon(ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},
 		epoch8Target.block.Header(),
 	))
@@ -8909,7 +8923,8 @@ func TestPeerChainSelectionEpochNonceUsesSeededShelleyBoundaryNonce(
 	require.NoError(t, err)
 	require.Empty(t, byronNonce)
 
-	nonce, epoch, candidate, err := ls.peerChainSelectionEpochNonce(t.Context(),
+	nonce, epoch, _, candidate, err := ls.peerChainSelectionEpochNonce(
+		t.Context(),
 		ouroboros.ConnectionId{},
 		shelleyBlock.Header(),
 		ls.loadConsensusSnapshot(),

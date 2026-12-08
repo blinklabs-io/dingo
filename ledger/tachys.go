@@ -210,6 +210,7 @@ func (ls *LedgerState) ValidateTachysHeader(
 		epochCache,
 		allowStateDefer,
 		epoch.Nonce,
+		headerLedgerView{},
 	)
 }
 
@@ -220,6 +221,7 @@ func (ls *LedgerState) verifyTachysHeaderStateWithCache(
 	epochCache []models.Epoch,
 	allowStateDefer bool,
 	epochNonce []byte,
+	view headerLedgerView,
 ) error {
 	return ls.verifyBlockHeaderStateWithAuthorization(
 		ctx,
@@ -227,6 +229,7 @@ func (ls *LedgerState) verifyTachysHeaderStateWithCache(
 		epochID,
 		epochCache,
 		allowStateDefer,
+		view,
 		func(
 			ctx context.Context,
 			block gledger.Block,
