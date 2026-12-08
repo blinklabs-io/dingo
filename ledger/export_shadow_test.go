@@ -249,13 +249,17 @@ func RunLedgerDBScenarioForTest(
 // lsqReplyUtxos unpacks a GetUTxOByAddress or GetUTxOByTxIn reply into its
 // outputs, each CBOR-encoded.
 func lsqReplyUtxos(res any) ([]models.Utxo, error) {
-	m := res.([]any)[0].(map[olocalstatequery.UtxoId]gledger.TransactionOutput)
+	// The reply's UTxO map is raw CBOR with the ledger's map header.
+	enc, err := cbor.Encode(res.([]any)[0])
+	if err != nil {
+		return nil, err
+	}
+	var m map[olocalstatequery.UtxoId]cbor.RawMessage
+	if _, err := cbor.Decode(enc, &m); err != nil {
+		return nil, err
+	}
 	ret := make([]models.Utxo, 0, len(m))
-	for id, out := range m {
-		c, err := cbor.Encode(out)
-		if err != nil {
-			return nil, err
-		}
+	for id, c := range m {
 		ret = append(ret, models.Utxo{
 			TxId: id.Hash.Bytes(), OutputIdx: uint32(id.Idx), Cbor: c, //nolint:gosec // an output index
 		})

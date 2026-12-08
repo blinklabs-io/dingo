@@ -1568,9 +1568,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyGenesisConfigQuery:
 		return ls.queryShelleyGenesisConfig(ctx, protocolVersion)
 	case *olocalstatequery.ShelleyUtxoByAddressQuery:
-		return ls.queryShelleyUtxoByAddress(q.Addrs, at, txn)
+		return ledgerMapsReply(ls.queryShelleyUtxoByAddress(q.Addrs, at, txn))
 	case *olocalstatequery.ShelleyUtxoByTxinQuery:
-		return ls.queryShelleyUtxoByTxIn(q.TxIns, at, txn)
+		return ledgerMapsReply(ls.queryShelleyUtxoByTxIn(q.TxIns, at, txn))
 	case *olocalstatequery.ShelleyFilteredDelegationAndRewardAccountsQuery:
 		return ledgerFilteredDelegationsReply(
 			ls.queryShelleyFilteredDelegationAndRewardAccounts(
@@ -1595,7 +1595,7 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyAccountStateQuery:
 		return ls.queryShelleyAccountState(ctx, at, txn)
 	case *olocalstatequery.ShelleyStakeSnapshotsQuery:
-		return ls.queryShelleyStakeSnapshots(ctx, q, at, txn)
+		return ledgerMapsReply(ls.queryShelleyStakeSnapshots(ctx, q, at, txn))
 	case *olocalstatequery.ShelleyFilteredVoteDelegateesQuery:
 		return ledgerCredentialMapReply[olocalstatequery.FilteredVoteDelegateesResult](
 			ls.queryShelleyFilteredVoteDelegatees(
@@ -1612,13 +1612,13 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyDebugChainDepStateQuery:
 		return ls.queryShelleyDebugChainDepState(ctx, at, txn)
 	case *olocalstatequery.ShelleyPoolDistr2Query:
-		return ls.queryShelleyPoolDistr2(ctx, q, at, txn)
+		return ledgerMapsReply(ls.queryShelleyPoolDistr2(ctx, q, at, txn))
 	case *olocalstatequery.ShelleyPoolDistrQuery:
-		return ls.queryShelleyPoolDistr(ctx, q, at, txn)
+		return ledgerMapsReply(ls.queryShelleyPoolDistr(ctx, q, at, txn))
 	case *olocalstatequery.ShelleyStakeDistributionQuery:
-		return ls.queryShelleyStakeDistribution(ctx, at, txn)
+		return ledgerMapsReply(ls.queryShelleyStakeDistribution(ctx, at, txn))
 	case *olocalstatequery.ShelleyStakeDistribution2Query:
-		return ls.queryShelleyStakeDistribution2(ctx, at, txn)
+		return ledgerMapsReply(ls.queryShelleyStakeDistribution2(ctx, at, txn))
 	case *olocalstatequery.ShelleyUtxoWholeQuery:
 		return ls.queryShelleyUtxoWhole(ctx, at, txn)
 	case *olocalstatequery.ShelleyLedgerTipQuery:
@@ -1626,12 +1626,12 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyProposedProtocolParamsUpdatesQuery:
 		return ls.queryShelleyProposedProtocolParamsUpdates(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyStakePoolParamsQuery:
-		return ls.queryShelleyStakePoolParams(
+		return ledgerMapsReply(ls.queryShelleyStakePoolParams(
 			ctx,
 			q.PoolIds.Items(),
 			at,
 			txn,
-		)
+		))
 	case *olocalstatequery.ShelleyStakePoolStateQuery:
 		// Only the Leios prototype answers GetStakePoolState; elsewhere it is
 		// unsupported like any other query dingo does not implement.
@@ -1649,7 +1649,7 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyRewardProvenanceQuery:
 		return ls.queryShelleyRewardProvenance()
 	case *olocalstatequery.ShelleyPoolStateQuery:
-		return ls.queryShelleyPoolState(ctx, q, at, txn)
+		return ledgerMapsReply(ls.queryShelleyPoolState(ctx, q, at, txn))
 	case *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery:
 		return ls.queryShelleyNonMyopicMemberRewards(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
