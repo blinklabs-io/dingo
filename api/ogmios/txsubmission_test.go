@@ -20,7 +20,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -855,14 +857,13 @@ func TestSubmitTransactionListsEveryInvalidSignature(t *testing.T) {
 	t.Parallel()
 	txCbor, err := hex.DecodeString(testTxHex)
 	require.NoError(t, err)
-	// The witness signature follows its 32-byte key; flipping its last
-	// byte leaves the body, and so the transaction id, unchanged.
+	// The witness signature (a 64-byte string) follows its 32-byte key;
+	// flipping its last byte leaves the body, and so the transaction id,
+	// unchanged.
 	vkey := "25fcacade3fffc096b53bdaf4c7d012bded303c9edbee686d24b372dae60aa1b"
-	sigEnd := len(
-		testTxHex,
-	)/2 - len(
-		"04048119077a0581840000187b820a0a06814746010000222601f4f6",
-	)/2 - 1
+	keyAt := strings.Index(testTxHex, "5820"+vkey+"5840")
+	require.GreaterOrEqual(t, keyAt, 0)
+	sigEnd := (keyAt+len("5820"+vkey+"5840"))/2 + 64 - 1
 	txCbor[sigEnd] ^= 0xff
 	rejection := lcommon.NewValidationError(
 		lcommon.ValidationErrorTypeTransaction, "invalid vkey signature",
@@ -966,3 +967,189 @@ func TestCancelledRequestStopsAdmissionAndEvaluation(t *testing.T) {
 	}
 }
 
+func TestSubmitTransactionRejectsDataAfterTag24Wrapper(t *testing.T) {
+	t.Parallel()
+	pool := &stubMempool{}
+	txCbor, err := hex.DecodeString(testTxHex)
+	require.NoError(t, err)
+	wrapped := append([]byte{
+		0xd8, 0x18, 0x59, byte(len(txCbor) >> 8), byte(len(txCbor)),
+	}, txCbor...)
+	wrapped = append(wrapped, 0x00)
+
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(hex.EncodeToString(wrapped)))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, -32602, got.Error.Code)
+	assert.Zero(t, pool.calls)
+}
+
+func TestSubmitTransactionEncodesPointerInCollateralReturn(t *testing.T) {
+	t.Parallel()
+	tx, _, _, err := decodeTransaction(mustHex(t, testTxHex))
+	require.NoError(t, err)
+	output, err := encodeTransactionOutput(tx.CollateralReturn())
+	require.NoError(t, err)
+	want, err := json.Marshal(map[string]any{"output": output})
+	require.NoError(t, err)
+
+	got := call(t, &txSubmission{mempool: &stubMempool{
+		err: fmt.Errorf("validate: %w", &lcommon.PtrPresentInCollateralReturn{}),
+	}}, "submitTransaction", txParams(testTxHex))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, 3169, got.Error.Code)
+	assert.JSONEq(t, string(want), string(got.Error.Data))
+}
+
+func TestInvalidPreviousProposalsNamesOnlyAnUnambiguousPurpose(t *testing.T) {
+	t.Parallel()
+	proposal := func(action lcommon.GovAction) conway.ConwayProposalProcedure {
+		return conway.ConwayProposalProcedure{
+			PPGovAction: conway.ConwayGovAction{Action: action},
+		}
+	}
+	root := lcommon.GovActionId{GovActionIdx: 3}
+	oneChain := &conway.ConwayTransaction{Body: conway.ConwayTransactionBody{
+		TxProposalProcedures: []conway.ConwayProposalProcedure{
+			proposal(&lcommon.NoConfidenceGovAction{}),
+		},
+	}}
+	twoChains := &conway.ConwayTransaction{Body: conway.ConwayTransactionBody{
+		TxProposalProcedures: []conway.ConwayProposalProcedure{
+			proposal(&lcommon.NoConfidenceGovAction{}),
+			proposal(&lcommon.NewConstitutionGovAction{}),
+		},
+	}}
+
+	items := invalidPreviousProposals(oneChain, root)
+	require.Len(t, items, 1)
+	assert.Equal(t, "constitutionalCommittee",
+		items[0].(map[string]any)["type"])
+	assert.Nil(t, invalidPreviousProposals(twoChains, root))
+}
+
+func TestSubmitTransactionLedgerViewStorageFaultIsInternalError(t *testing.T) {
+	t.Parallel()
+	err := fmt.Errorf("TX failed validation: %w: %w",
+		ledger.ErrLedgerViewStorageFault, errors.New("decode output"))
+	got := call(t, &txSubmission{mempool: &stubMempool{err: err}},
+		"submitTransaction", txParams(testTxHex))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, -32603, got.Error.Code)
+}
+
+func TestEvaluateTransactionOverlapLookupFailureIsInternalError(t *testing.T) {
+	t.Parallel()
+	input := testInput(t, testInputTxID, 1)
+	ledgerStub := &stubLedger{
+		era: uint(gledger.TxTypeConway),
+		evaluations: []evaluation{{err: &ledger.AdditionalUtxoOverlapError{
+			Inputs: []lcommon.TransactionInput{input},
+		}}},
+	}
+	got := call(t, &txSubmission{ledger: ledgerStub}, "evaluateTransaction",
+		additionalUtxoParams(42))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, -32603, got.Error.Code)
+}
+
+func TestEvaluateTransactionUsesLastDuplicateAdditionalUtxo(t *testing.T) {
+	t.Parallel()
+	input := testInput(t, testInputTxID, 1)
+	ledgerStub := &stubLedger{
+		era: uint(gledger.TxTypeConway),
+		evaluations: []evaluation{
+			{err: &ledger.AdditionalUtxoOverlapError{
+				Inputs: []lcommon.TransactionInput{input},
+			}},
+			{units: map[lcommon.RedeemerKey]lcommon.ExUnits{}},
+		},
+		outputs: map[string]lcommon.TransactionOutput{
+			input.String(): testOutput(t, 42),
+		},
+	}
+	params := additionalUtxoParams(42)
+	entries := params["additionalUtxo"].([]any)
+	second := maps.Clone(entries[0].(map[string]any))
+	second["value"] = map[string]any{"ada": map[string]any{"lovelace": 41}}
+	params["additionalUtxo"] = append(entries, second)
+
+	got := call(t, &txSubmission{ledger: ledgerStub}, "evaluateTransaction",
+		params)
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, codeOverlappingAdditionalUtxo, got.Error.Code)
+	require.Len(t, ledgerStub.supplied, 1)
+	assert.Len(t, ledgerStub.supplied[0], 1)
+}
+
+func TestParseAdditionalUtxoRejectsQuotedNumbers(t *testing.T) {
+	t.Parallel()
+	policy := "3542acb3a64d80c29302260d62c3b87a742ad14abf855ebc6733081e"
+	for name, entry := range map[string]string{
+		"index": fmt.Sprintf(`{"transaction":{"id":%q},"index":"7",`+
+			`"address":%q,"value":{"ada":{"lovelace":1}}}`,
+			testInputTxID, testAddress),
+		"lovelace": fmt.Sprintf(`{"transaction":{"id":%q},"index":7,`+
+			`"address":%q,"value":{"ada":{"lovelace":"1"}}}`,
+			testInputTxID, testAddress),
+		"asset quantity": fmt.Sprintf(`{"transaction":{"id":%q},"index":7,`+
+			`"address":%q,"value":{"ada":{"lovelace":1},%q:{"":"2"}}}`,
+			testInputTxID, testAddress, policy),
+	} {
+		_, err := parseAdditionalUtxo(json.RawMessage("[" + entry + "]"))
+		assert.Error(t, err, name)
+	}
+}
+
+func TestEvaluateTransactionReportsUnsupportedEra(t *testing.T) {
+	t.Parallel()
+	ledgerStub := &stubLedger{
+		era: uint(gledger.TxTypeConway),
+		evaluations: []evaluation{{err: fmt.Errorf("evaluate: %w",
+			&gledger.EraMismatch{
+				OtherEra:  gledger.EraInfo{Index: 7, Name: "Dijkstra"},
+				LedgerEra: gledger.EraInfo{Index: 6, Name: "Conway"},
+			})}},
+	}
+	got := call(t, &txSubmission{ledger: ledgerStub}, "evaluateTransaction",
+		txParams(testTxHex))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, codeUnsupportedEra, got.Error.Code)
+	assert.JSONEq(t, `{"unsupportedEra":"dijkstra"}`, string(got.Error.Data))
+}
+
+func TestEvaluateTransactionReportsRedeemerOnKeyLockedInput(t *testing.T) {
+	t.Parallel()
+	input := testInput(t, testInputTxID, 1)
+	ledgerStub := &stubLedger{
+		era: uint(gledger.TxTypeConway),
+		evaluations: []evaluation{{err: &eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{{
+				Key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend},
+				Err: eras.RedeemerInputNotScriptLockedError{Input: input},
+			}},
+		}}},
+	}
+	got := call(t, &txSubmission{ledger: ledgerStub}, "evaluateTransaction",
+		txParams(testTxHex))
+
+	require.NotNil(t, got.Error)
+	assert.JSONEq(t, fmt.Sprintf(`[{"validator":{"purpose":"spend","index":0},
+		"error":{"code":3013,"message":%q,"data":{"unsuitableOutputReference":
+		{"transaction":{"id":%q},"index":1}}}}]`,
+		messageUnsuitableOutputReference, testInputTxID),
+		string(got.Error.Data))
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	ret, err := hex.DecodeString(s)
+	require.NoError(t, err)
+	return ret
+}

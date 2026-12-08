@@ -463,6 +463,16 @@ func encodeUtxoFailure(err error, sc submitContext) (submitFailure, bool) {
 	if e, ok := asValue[shelley.BadInputsUtxoError](err); ok {
 		return unknownOutputReferences(e.Inputs), true
 	}
+	if _, ok := asValue[lcommon.PtrPresentInCollateralReturn](err); ok {
+		if sc.tx == nil || sc.tx.CollateralReturn() == nil {
+			return submitFailure{}, false
+		}
+		output, encodeErr := encodeTransactionOutput(sc.tx.CollateralReturn())
+		if encodeErr != nil {
+			return submitFailure{}, false
+		}
+		return failure(3169, 2, map[string]any{"output": output}), true
+	}
 	// Dingo's ledger stops at an input it cannot resolve, before the rule
 	// that reports BadInputsUTxO, so the input arrives in a resolution error.
 	if input, ok := unresolvedInput(err); ok {

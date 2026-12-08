@@ -458,6 +458,10 @@ func EvaluateTxAlonzo(
 			)
 		}
 		redeemer := redeemerPair.Value
+		if err := keyLockedSpendError(purpose); err != nil {
+			failures.add(redeemer.Tag, redeemer.Index, err)
+			continue
+		}
 		// Lookup script from redeemer purpose
 		tmpScript := redeemerScript(scripts, purpose.ScriptHash())
 		if tmpScript == nil {

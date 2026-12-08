@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -148,7 +149,10 @@ func decodeTransaction(
 ) (lcommon.Transaction, uint, []byte, error) {
 	if bytes.HasPrefix(txCbor, tag24) {
 		var inner cbor.WrappedCbor
-		if _, err := cbor.Decode(txCbor, &inner); err == nil {
+		// A wrapper followed by more data is left whole, so decoding it
+		// fails on the trailing bytes as unwrapped CBOR does.
+		if n, err := cbor.Decode(txCbor, &inner); err == nil &&
+			n == len(txCbor) {
 			txCbor = inner.Bytes()
 		}
 	}
@@ -276,8 +280,13 @@ func eraMismatch(e *gledger.EraMismatch) *rpcError {
 
 const eraMismatchCode = 3005
 
+// errLedgerLookup marks a failed read of an output the ledger reported.
+var errLedgerLookup = errors.New("ledger output lookup failed")
+
 func isLedgerStorageFailure(err error) bool {
-	return errors.Is(err, dbtypes.ErrBlobStoreUnavailable) ||
+	return errors.Is(err, ledger.ErrLedgerViewStorageFault) ||
+		errors.Is(err, errLedgerLookup) ||
+		errors.Is(err, dbtypes.ErrBlobStoreUnavailable) ||
 		errors.Is(err, database.ErrUtxoCborUnavailable) ||
 		errors.Is(err, mempool.ErrInputResolution)
 }
@@ -341,9 +350,14 @@ func (t *txSubmission) evaluate(
 	}
 	same := make(map[string]struct{}, len(overlap.Inputs))
 	for _, input := range overlap.Inputs {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		stored, lookupErr := t.ledger.Output(ctx, input)
 		if lookupErr != nil {
-			return nil, lookupErr
+			// The ledger has just reported this output, so failing to read
+			// it is a fault rather than a verdict on the request.
+			return nil, fmt.Errorf("%w: %w", errLedgerLookup, lookupErr)
 		}
 		idx := slices.IndexFunc(supplied, func(u lcommon.Utxo) bool {
 			return u.Id.String() == input.String()
@@ -417,6 +431,9 @@ func evaluationError(tx lcommon.Transaction, err error) *rpcError {
 	}
 	if failed, ok := errors.AsType[*eras.RedeemerEvaluationError](err); ok {
 		return scriptExecutionFailure(failed)
+	}
+	if mismatch, ok := errors.AsType[*gledger.EraMismatch](err); ok {
+		return unsupportedEra(mismatch.OtherEra.Name)
 	}
 	if missing := unresolvedInputs(err); len(missing) > 0 {
 		return unknownInputsFailure(tx, missing)
@@ -492,7 +509,7 @@ func unknownInputsFailure(
 	for _, key := range keys {
 		var failure *rpcError
 		if key.Tag == lcommon.RedeemerTagSpend &&
-			int(key.Index) < len(inputs) {
+			uint64(key.Index) < uint64(len(inputs)) {
 			input := inputs[key.Index]
 			if _, ok := missingSet[input.String()]; ok {
 				failure = &rpcError{

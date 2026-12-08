@@ -15,6 +15,7 @@
 package ogmios
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -244,13 +245,27 @@ func encodeNativeScript(
 // jsonUint64 reads a JSON number that must be a non-negative integer of at
 // most 64 bits, rejecting fractions and exponents rather than rounding.
 func jsonUint64(raw json.RawMessage) (uint64, error) {
-	var number json.Number
-	if err := json.Unmarshal(raw, &number); err != nil {
+	value, err := parseJSONInteger(raw)
+	if err != nil {
 		return 0, err
 	}
-	value, ok := new(big.Int).SetString(number.String(), 10)
-	if !ok || value.Sign() < 0 || !value.IsUint64() {
-		return 0, fmt.Errorf("%s is not an unsigned 64-bit integer", number)
+	if value.Sign() < 0 || !value.IsUint64() {
+		return 0, fmt.Errorf("%s is not an unsigned 64-bit integer", value)
 	}
 	return value.Uint64(), nil
+}
+
+// parseJSONInteger reads a JSON integer at full precision. Unmarshalling into
+// json.Number would also accept a string holding a number, which the Ogmios
+// schema rejects.
+func parseJSONInteger(raw json.RawMessage) (*big.Int, error) {
+	token := bytes.TrimSpace(raw)
+	if len(token) == 0 || (token[0] != '-' && (token[0] < '0' || token[0] > '9')) {
+		return nil, fmt.Errorf("%s is not a JSON integer", token)
+	}
+	value, ok := new(big.Int).SetString(string(token), 10)
+	if !ok {
+		return nil, fmt.Errorf("%s is not a JSON integer", token)
+	}
+	return value, nil
 }

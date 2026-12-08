@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"slices"
 	"strings"
 
@@ -37,12 +36,14 @@ import (
 // Evaluation failure codes and messages, from Ogmios v7.0.0
 // (server/src/Ogmios/Data/Json/Ledger/ScriptFailure.hs).
 const (
+	codeUnsupportedEra                = 3001
 	codeOverlappingAdditionalUtxo     = 3002
 	codeNodeTipTooOld                 = 3003
 	codeCannotCreateEvaluationContext = 3004
 	codeScriptExecutionFailure        = 3010
 	codeMissingScript                 = 3011
 	codeValidationFailure             = 3012
+	codeUnsuitableOutputReference     = 3013
 )
 
 const (
@@ -65,6 +66,26 @@ const (
 		"a positive outcome. The field 'data.validationError' informs about " +
 		"the nature of the error, and 'data.traces' lists all the execution " +
 		"traces collected during the script execution."
+	messageUnsuitableOutputReference = "A redeemer points to an input " +
+		"that isn't locked by a Plutus script. Double-check your redeemer " +
+		"pointers and note that, inputs are ordered lexicographically by " +
+		"the ledger (using their transaction id and output index). This " +
+		"order may differ from the one you originally defined in your " +
+		"transaction and may be the cause of misalignment of your redeemer " +
+		"pointers. The field 'data.unsuitableOutputReference' indicates " +
+		"which input was wrongly targeted by a redeemer."
+	messageUnsupportedEra = "Couldn't evaluate the transaction in the " +
+		"current network era, probably because the transaction is in a " +
+		"more recent era. There are two plausible explanations: either you " +
+		"are trying to evaluate a Dijkstra transaction but the network is " +
+		"still in Conway; or you're evaluating a transaction in an old " +
+		"format while the network is still in Conway. The latter needs " +
+		"more explanations: in Dijkstra, transaction decoders have greatly " +
+		"changed and are now able to also parse very old eras. Hence if " +
+		"you're submitting a Shelley, Allegra or Mary era, there's a chance " +
+		"it is successfully parsed as a Dijkstra transaction. If you must " +
+		"evaluate this transaction *now*, make sure its format is " +
+		"compatible with Conway."
 )
 
 // redeemerPurposes names each redeemer tag as Ogmios's RedeemerPointer does.
@@ -145,6 +166,17 @@ func redeemerFailure(f eras.RedeemerFailure) *rpcError {
 			},
 		}
 	}
+	if e, ok := errors.AsType[eras.RedeemerInputNotScriptLockedError](
+		f.Err,
+	); ok {
+		return &rpcError{
+			Code:    codeUnsuitableOutputReference,
+			Message: messageUnsuitableOutputReference,
+			Data: map[string]any{
+				"unsuitableOutputReference": encodeOutputReference(e.Input),
+			},
+		}
+	}
 	if _, ok := errors.AsType[script.UnmatchedRedeemerError](f.Err); ok {
 		return &rpcError{
 			Code:    3110,
@@ -168,6 +200,15 @@ func redeemerFailure(f eras.RedeemerFailure) *rpcError {
 			"validationError": f.Err.Error(),
 			"traces":          []string{},
 		},
+	}
+}
+
+// unsupportedEra reports a transaction from an era later than the ledger's.
+func unsupportedEra(era string) *rpcError {
+	return &rpcError{
+		Code:    codeUnsupportedEra,
+		Message: messageUnsupportedEra,
+		Data:    map[string]any{"unsupportedEra": strings.ToLower(era)},
 	}
 }
 
@@ -314,11 +355,21 @@ func parseAdditionalUtxo(raw json.RawMessage) ([]lcommon.Utxo, error) {
 		return nil, errors.New("'additionalUtxo' must be an array")
 	}
 	ret := make([]lcommon.Utxo, 0, len(entries))
+	// Ogmios builds a map from the entries, so a repeated reference keeps
+	// its last entry. Keeping only that one makes the overlap check and the
+	// evaluation see the same output.
+	position := make(map[string]int, len(entries))
 	for i, entry := range entries {
 		utxo, err := parseAdditionalUtxoEntry(entry)
 		if err != nil {
 			return nil, fmt.Errorf("additionalUtxo[%d]: %w", i, err)
 		}
+		key := utxo.Id.String()
+		if at, seen := position[key]; seen {
+			ret[at] = utxo
+			continue
+		}
+		position[key] = len(ret)
 		ret = append(ret, utxo)
 	}
 	return ret, nil
@@ -435,7 +486,7 @@ func parseValue(
 		if err != nil || len(policy) != lcommon.Blake2b224Size {
 			return ret, fmt.Errorf("'value': bad policy id %q", policyHex)
 		}
-		var tokens map[string]json.Number
+		var tokens map[string]json.RawMessage
 		if err := json.Unmarshal(rawTokens, &tokens); err != nil {
 			return ret, fmt.Errorf("'value.%s': %w", policyHex, err)
 		}
@@ -447,8 +498,8 @@ func parseValue(
 					"'value.%s': bad asset name %q", policyHex, nameHex,
 				)
 			}
-			amount, ok := new(big.Int).SetString(quantity.String(), 10)
-			if !ok || amount.Sign() < 0 {
+			amount, err := parseJSONInteger(quantity)
+			if err != nil || amount.Sign() < 0 {
 				return ret, fmt.Errorf(
 					"'value.%s.%s': bad quantity", policyHex, nameHex,
 				)

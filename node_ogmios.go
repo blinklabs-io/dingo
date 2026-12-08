@@ -44,7 +44,7 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 		deps.Mempool = n.mempool
 	}
 	if n.ledgerState != nil {
-		deps.Ledger = ogmiosLedger{n.ledgerState}
+		deps.Ledger = ogmiosLedger{state: n.ledgerState}
 	}
 	if err := plugin.ResolveProvider(
 		n.ctx, n.pluginHost, capability, selection.Provider, selection.Config,
@@ -57,18 +57,26 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 
 // ogmiosLedger adapts the ledger state to the Ogmios evaluation dependency.
 type ogmiosLedger struct {
-	*ledger.LedgerState
+	state *ledger.LedgerState
 }
 
 func (l ogmiosLedger) CurrentEra() (uint, error) {
-	return l.EraIDForEpoch(l.CurrentEpoch())
+	return l.state.CurrentEraID(), nil
+}
+
+func (l ogmiosLedger) EvaluateTxWithUtxosContext(
+	ctx context.Context,
+	tx lcommon.Transaction,
+	additional []lcommon.Utxo,
+) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	return l.state.EvaluateTxWithUtxosContext(ctx, tx, additional)
 }
 
 func (l ogmiosLedger) Output(
 	_ context.Context,
 	input lcommon.TransactionInput,
 ) (lcommon.TransactionOutput, error) {
-	utxo, err := l.UtxoByRef(input.Id().Bytes(), input.Index())
+	utxo, err := l.state.UtxoByRef(input.Id().Bytes(), input.Index())
 	if err != nil {
 		return nil, err
 	}

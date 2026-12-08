@@ -169,13 +169,16 @@ func previousAction(
 // invalidPreviousProposals lists the proposals in tx that build on id, as
 // Ogmios's InvalidOrMissingPreviousProposals entries. The ledger also names
 // a purpose chain's root for a proposal that declares no predecessor while
-// the root is set, so when no proposal builds on id, those without a
-// predecessor are listed instead.
+// the root is set, without naming the purpose. When no proposal builds on
+// id, the proposals without a predecessor are listed only if they share one
+// purpose; otherwise the failing one cannot be told apart and nil is
+// returned.
 func invalidPreviousProposals(
 	tx lcommon.Transaction,
 	id lcommon.GovActionId,
 ) []any {
 	var building, rootless []any
+	rootlessPurposes := map[string]struct{}{}
 	for _, proposal := range tx.ProposalProcedures() {
 		purpose, previous, ok := previousAction(proposal.GovAction())
 		if !ok {
@@ -192,6 +195,7 @@ func invalidPreviousProposals(
 		switch {
 		case previous == nil:
 			rootless = append(rootless, entry)
+			rootlessPurposes[purpose] = struct{}{}
 		case *previous == id:
 			entry["invalidPreviousProposal"] = encodeGovActionID(*previous)
 			building = append(building, entry)
@@ -199,6 +203,9 @@ func invalidPreviousProposals(
 	}
 	if len(building) > 0 {
 		return building
+	}
+	if len(rootlessPurposes) > 1 {
+		return nil
 	}
 	return rootless
 }
