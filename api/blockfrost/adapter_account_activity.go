@@ -57,13 +57,15 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	}
 
 	// A stake credential's UTxO set is matched entirely by SQL (payment_key
-	// is irrelevant; staking_key alone is exact), so it does not need the
+	// is irrelevant; staking_key with its credential tag is exact, the tag
+	// keeping a key account apart from a script account with the same
+	// hash), so it does not need the
 	// CBOR-based exact-address filtering that AddressUTXOs does. That makes
 	// a cheap SQL COUNT and a LIMIT/OFFSET-bound fetch safe: unlike
 	// AddressUTXOs, this query never has to materialize the full UTxO
 	// history to page or total a large stake account.
 	addressPatterns := []models.UtxoAddressPattern{
-		{DelegationPart: stakeKey},
+		{DelegationPart: stakeKey, DelegationTag: &credentialTag},
 	}
 	total, err := a.db().
 		CountUtxosByAddressWithOrdering(
