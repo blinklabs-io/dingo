@@ -1190,6 +1190,27 @@ func (o *Ouroboros) denyDivergentChainsyncPeer(
 	)
 }
 
+// denyForeignGenesisPeer holds a peer out of peer governance's dialing once
+// header verification proved its chain starts from a Byron genesis other than
+// ours. Only that verdict qualifies: any other verification failure, which a
+// local validation fault can also produce, leaves peer governance untouched
+// so such a fault cannot isolate the node. It must run before the connection's
+// recycle is requested, which is when peer governance decides on a redial.
+func (o *Ouroboros) denyForeignGenesisPeer(
+	connId ouroboros.ConnectionId,
+	err error,
+) {
+	if o.peerGov == nil || !errors.Is(err, ledger.ErrByronGenesisMismatch) {
+		return
+	}
+	if o.peerGov.DenyDifferentChainPeer(connId) {
+		o.config.Logger.Warn(
+			"denying chainsync peer on a different Byron genesis",
+			"connection_id", connId.String(),
+		)
+	}
+}
+
 func (o *Ouroboros) buildDefaultChainsyncIntersectPoints(
 	ctx context.Context,
 	connId ouroboros.ConnectionId,
@@ -2832,6 +2853,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 						"connection_id", ctx.ConnectionId.String(),
 						"error", verifyErr,
 					)
+					o.denyForeignGenesisPeer(ctx.ConnectionId, verifyErr)
 					o.eventBus.Publish(
 						ledger.ConnectionRecycleRequestedEventType,
 						event.NewEvent(
@@ -2880,6 +2902,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 					"connection_id", ctx.ConnectionId.String(),
 					"error", verifyErr,
 				)
+				o.denyForeignGenesisPeer(ctx.ConnectionId, verifyErr)
 				o.eventBus.Publish(
 					ledger.ConnectionRecycleRequestedEventType,
 					event.NewEvent(

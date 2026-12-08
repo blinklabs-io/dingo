@@ -263,6 +263,21 @@ func (ls *LedgerState) validateByronPBFTHeaderCrypto(
 			// attribute is present, and a genesis hash cannot continue a
 			// chain that already has a block (ChainValidationExpectedHeaderHash),
 			// whatever its bytes.
+			//
+			// A peer-relative epoch 0 EBB is the first block of the chain the
+			// peer delivers it on, whatever our own chain holds. Chained to a
+			// genesis hash other than ours, it proves the peer is on another
+			// Byron chain, and the anchor mismatch is the verdict rather than
+			// the position of an EBB the peer never claimed follows our blocks.
+			if hb, ok := block.(headerOnlyBlock); ok && hb.peerRelative &&
+				ebbHeader.ConsensusData.Epoch == 0 {
+				if err := ls.validateByronGenesisAnchor(ebbHeader); errors.Is(
+					err,
+					ErrByronGenesisMismatch,
+				) {
+					return err
+				}
+			}
 			return fmt.Errorf(
 				"byron epoch-boundary block at slot %d: previous hash is a "+
 					"genesis hash but the chain already has a block",
@@ -381,6 +396,14 @@ func (ls *LedgerState) appliedAtLedgerOrigin(block ledger.Block) bool {
 	return tip.Point.Slot == 0 && len(tip.Point.Hash) == 0
 }
 
+// ErrByronGenesisMismatch reports that a first Byron epoch-boundary block is
+// chained to a genesis hash other than the configured one: the peer that sent
+// it is on a different chain. It is returned only for that comparison, never
+// for a missing local genesis hash or any other header failure.
+var ErrByronGenesisMismatch = errors.New(
+	"byron genesis hash mismatch",
+)
+
 // validateByronGenesisAnchor requires the first epoch-boundary block of a
 // from-genesis (or post-rollback-to-origin) Byron chain to chain onto the
 // configured Byron genesis hash. The reference tracks the previous hash as
@@ -416,7 +439,8 @@ func (ls *LedgerState) validateByronGenesisAnchor(
 	prevHash := header.PrevBlock.String()
 	if prevHash != genesisHash {
 		return fmt.Errorf(
-			"byron epoch-boundary block at slot %d: previous hash %s does not match configured Byron genesis hash %s",
+			"%w: byron epoch-boundary block at slot %d: previous hash %s does not match configured Byron genesis hash %s",
+			ErrByronGenesisMismatch,
 			header.SlotNumber(),
 			prevHash,
 			genesisHash,
