@@ -1353,7 +1353,10 @@ func TestAwaitChainsyncHeaderAdmissionResyncsWhenNoWorkCanAdvanceForecast(
 		lcommon.NewBlake2b256(primary.Tip().Point.Hash),
 		"building",
 	)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	// A context that ends during the admission checks yields its own error,
+	// not the resync, so the deadline only bounds a hang and must not race
+	// the checks on a slow runner.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	got := testutil.RequireReceive(
 		t,
@@ -2208,6 +2211,9 @@ func newObserverForkTestLedgerAt(
 	require.NoError(t, err)
 	cm, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
+	require.NoError(t, cm.SetLedger(
+		testSecurityParamLedger{securityParam: 100},
+	))
 	primary := cm.PrimaryChain()
 	blocks, err := fixtures.GenerateConwayChain(
 		1,
@@ -2533,7 +2539,7 @@ func (s raceBlobStore) Get(txn dbtypes.Txn, key []byte) ([]byte, error) {
 	return val, err
 }
 
-// A chain mutation that overlaps the read deciding whether the local chain
+// A withdrawal that overlaps the read deciding whether the local chain
 // holds the header's parent is not a verdict that the parent is absent. Taking
 // it as one walks the peer's ancestry back to an older block and anchors the
 // forecast there, which parks a header the true anchor can forecast.
@@ -2550,6 +2556,10 @@ func TestAwaitObserverHeaderHorizonRacedHoldsPointIsNotAbsence(t *testing.T) {
 	var raced atomic.Bool
 	hook := func() {
 		require.NoError(t, primary.AddBlock(context.Background(), extra[0], nil))
+		require.NoError(t, primary.Rollback(
+			context.Background(),
+			ocommon.NewPoint(extra[0].SlotNumber(), extra[0].Hash().Bytes()),
+		))
 		raced.Store(true)
 	}
 	store := raceBlobStore{
@@ -2626,6 +2636,12 @@ func TestHeaderBeyondForecastHorizonUnsettledAnchorIsNotForecastable(
 		n := added.Add(1)
 		require.NoError(t, primary.AddBlock(
 			context.Background(), extra[n-1], nil,
+		))
+		require.NoError(t, primary.Rollback(
+			context.Background(),
+			ocommon.NewPoint(
+				extra[n-1].SlotNumber(), extra[n-1].Hash().Bytes(),
+			),
 		))
 		if int(n) < len(extra) {
 			after.Store(&hook)

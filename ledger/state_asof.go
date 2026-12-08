@@ -376,6 +376,26 @@ func (ls *LedgerState) votesAt(
 	if err != nil {
 		return nil, err
 	}
+	// A vote row keeps the slot of its first cast across every change, so a
+	// row cast by slot that the journal leaves absent there was written
+	// without a journal entry for its value then, as an import writes one.
+	// Reporting it absent would drop a vote that was in effect.
+	current, err := r.VotesAt(txHash, idx, nil)
+	if err != nil {
+		return nil, err
+	}
+	held := make(map[string]struct{}, len(rows))
+	for _, v := range rows {
+		held[voterKey(v)] = struct{}{}
+	}
+	for _, v := range current {
+		if _, ok := held[voterKey(v)]; !ok && v.AddedSlot <= slot {
+			return nil, ls.unavailableAsOf(fmt.Sprintf(
+				"the value at slot %d of a vote cast at slot %d",
+				slot, v.AddedSlot,
+			))
+		}
+	}
 	for _, v := range rows {
 		if v.DeletedSlot == nil {
 			c := cleanVote(v)

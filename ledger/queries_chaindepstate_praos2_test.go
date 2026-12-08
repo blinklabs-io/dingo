@@ -132,7 +132,9 @@ func praos2TestLedger(
 		ochainsync.Tip{Point: ocommon.NewPoint(last.Slot, last.Hash)},
 		nil,
 	))
-	ls := newChainDepStateLedger(t, db)
+	era := eras.GetEraById(eraId)
+	require.NotNil(t, era)
+	ls := newChainDepStateLedger(t, db, *era)
 	ls.config.Praos2ChainDepState = praos2
 	return ls
 }
@@ -145,7 +147,11 @@ func praos2QueryBytes(
 	at QueryPoint,
 ) []byte {
 	t.Helper()
-	result, err := ls.Query(t.Context(), chainDepStateQuery(), at)
+	// Asked in the ledger's era: these cases cover the layout per era, not
+	// the era check.
+	era, err := ls.queryLedgerEra(t.Context(), at, nil)
+	require.NoError(t, err)
+	result, err := ls.Query(t.Context(), chainDepStateQuery(era.Id), at)
 	require.NoError(t, err)
 	arr, ok := result.([]any)
 	require.True(t, ok)

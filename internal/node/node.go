@@ -653,6 +653,7 @@ func Run(
 	utxorpcPort := config.APIPluginPort(cfg.Plugins.API.Utxorpc)
 	meshPort := config.APIPluginPort(cfg.Plugins.API.Mesh)
 	mcpPort := config.APIPluginPort(cfg.Plugins.API.Mcp)
+	ogmiosPort := config.APIPluginPort(cfg.Plugins.API.Ogmios)
 	apiMode := storageMode.IsAPI()
 	logger.Info("storage mode",
 		"mode", string(storageMode),
@@ -661,6 +662,7 @@ func Run(
 		"utxorpc", utxorpcPort > 0,
 		"mesh", apiMode && meshPort > 0,
 		"mcp", mcpPort > 0,
+		"ogmios", ogmiosPort > 0,
 		"midnight_indexing", cfg.Midnight.Enabled && apiMode,
 		"midnight_grpc", apiMode &&
 			cfg.Midnight.ServerEnabled && cfg.Midnight.Port > 0,
@@ -946,6 +948,10 @@ func buildDingoConfig(
 		dingo.WithPluginSelection(
 			plugin.CapabilityAPIMcp,
 			cfg.Plugins.API.Mcp,
+		),
+		dingo.WithPluginSelection(
+			plugin.CapabilityAPIOgmios,
+			cfg.Plugins.API.Ogmios,
 		),
 		dingo.WithNetwork(cfg.Network),
 		dingo.WithNetworkMagic(cfg.NetworkMagic),

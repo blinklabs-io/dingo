@@ -47,6 +47,8 @@ type Config struct {
 	// Role is empty for the ledger's own database and RoleIndexer for the
 	// IndexerDB.
 	Role string
+	// IndexerProfile names a restricted partial IndexerDB schema.
+	IndexerProfile string
 	// IndexerLayout is "split" beside an IndexerDB and "shared" without one;
 	// empty means the caller does not know it and the indexer_layout gate is
 	// left unchecked.
@@ -601,6 +603,9 @@ func (d *Database) init(ctx context.Context) error {
 	// Check immutable settings have not changed since initial sync
 	if err := d.CheckNodeSettings(ctx); err != nil {
 		return err
+	}
+	if d.config.IndexerProfile != "" {
+		return nil
 	}
 	// The API indexes live only in an IndexerDB's metadata store; the ledger's
 	// database keeps none, whatever its storage mode.

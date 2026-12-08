@@ -86,6 +86,12 @@ func RegisterProvider(host *plugin.Host) error {
 			cfg Config,
 			deps metadata.ProviderDependencies,
 		) (*sqlstore.Store, plugin.Instance, error) {
+			profile := metadata.IndexerProfile(ctx)
+			if deps.CoreNamespace && profile != "" {
+				return nil, nil, errors.New(
+					"PostgreSQL metadata store cannot select both core and IndexerDB profile namespaces",
+				)
+			}
 			namespace := ""
 			if deps.CoreNamespace {
 				var err error
@@ -93,8 +99,18 @@ func RegisterProvider(host *plugin.Host) error {
 				if err != nil {
 					return nil, nil, err
 				}
+			} else if profile != "" {
+				var err error
+				cfg, namespace, err = prepareIndexerProfileNamespace(
+					ctx,
+					cfg,
+					profile,
+				)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
-			store, err := openScopedStore(cfg, deps, namespace)
+			store, err := openScopedStoreProfile(cfg, deps, namespace, profile)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -108,13 +124,11 @@ func RegisterProvider(host *plugin.Host) error {
 	)
 }
 
-// openScopedStore opens the store at cfg. namespace names the consensus
-// schema cfg selects, empty for the configured schema itself; whole-database
-// operations (backup, restore, reset) stay within the store's own schemas.
-func openScopedStore(
+func openScopedStoreProfile(
 	cfg Config,
 	deps metadata.ProviderDependencies,
 	namespace string,
+	profile string,
 ) (*sqlstore.Store, error) {
 	if cfg.PoolMaxOpenConns < 0 ||
 		cfg.PoolMaxIdleConns < 0 ||
@@ -155,6 +169,9 @@ func openScopedStore(
 	db.SetConnMaxLifetime(connMaxLifetime)
 	scope := pgScope{schema: namespace}
 	registry, err := migrations.PostgresRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(profile, "postgres")
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -167,6 +184,7 @@ func openScopedStore(
 		Dialect:             sqlstore.PostgresDialect(),
 		Logger:              deps.Logger,
 		StorageMode:         deps.StorageMode,
+		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
 		MigrationLocker: migrations.NewAdvisoryLocker(
@@ -188,7 +206,9 @@ func openScopedStore(
 			if err != nil && namespace != "" {
 				return fmt.Errorf(
 					"the consensus schema %q beside the IndexerDB is not empty; drop it with DROP SCHEMA %s CASCADE to restore into it: %w",
-					namespace, pgQuoteIdentifier(namespace), err,
+					namespace,
+					pgQuoteIdentifier(namespace),
+					err,
 				)
 			}
 			return err

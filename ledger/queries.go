@@ -454,7 +454,11 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 		if !found {
 			return errEpochNotResolved(at)
 		}
-		if snap := ls.LeaderStakeSnapshotEpoch(targetEpoch); snap < poolFloor {
+		snap, err := ls.leaderStakeSnapshotEpochInTxn(txn, targetEpoch)
+		if err != nil {
+			return err
+		}
+		if snap < poolFloor {
 			return fmt.Errorf(
 				"%w: pinned slot %d needs the mark snapshot from epoch %d, "+
 					"below the pool-snapshot prune floor (epoch %d) a "+
@@ -1012,8 +1016,33 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			perEra[i].end = []any{
 				new(big.Int).Set(timespan), boundSlot, transition,
 			}
+			// An era between the two with no rows of its own is not zero-length
+			// for want of rows: a jump across empty epochs stores only its
+			// target, so the era runs to its own scheduled transition. One
+			// without a scheduled epoch ends where it starts, as the boundary
+			// that reached the next era translated through it at once.
+			// Shelley-based eras share the next era's epoch geometry.
+			cursorEpoch, cursorSlot := transition, boundSlot
+			nextPc := epochPicoseconds(next[0].SlotLength, next[0].LengthInSlots)
+			for k := i + 1; len(eraEpochs[k]) == 0; k++ {
+				start := []any{new(big.Int).Set(timespan), cursorSlot, cursorEpoch}
+				endEpoch := cursorEpoch
+				if trigger := shape.Eras[k].NextEraTrigger; trigger.Kind ==
+					hardfork.TriggerAtEpoch {
+					endEpoch = min(max(trigger.Epoch, cursorEpoch), next[0].EpochId)
+				}
+				timespan.Add(timespan, new(big.Int).Mul(
+					nextPc, new(big.Int).SetUint64(endEpoch-cursorEpoch),
+				))
+				cursorSlot += (endEpoch - cursorEpoch) * uint64(next[0].LengthInSlots)
+				cursorEpoch = endEpoch
+				perEra[k].start = start
+				perEra[k].end = []any{
+					new(big.Int).Set(timespan), cursorSlot, cursorEpoch,
+				}
+			}
 			gapStart = []any{
-				new(big.Int).Set(timespan), boundSlot, transition,
+				new(big.Int).Set(timespan), cursorSlot, cursorEpoch,
 			}
 			continue
 		}
@@ -1097,6 +1126,8 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		}
 	}
 
+	fillZeroLengthEras(perEra[:currentIdx+1])
+
 	retData := make([]any, 0, len(perEra))
 	for i, data := range perEra {
 		entry := shape.Eras[i]
@@ -1109,6 +1140,51 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
+}
+
+// fillZeroLengthEras bounds each era without epoch rows that the chain went
+// through in zero length, at the start of the next era with rows: the era
+// history is positional, so clients read the n-th summary as era n, and the
+// reference node reports a zero-length era with Start equal to End. An era
+// between two eras with rows is left unbounded here only when those rows are
+// contiguous, so it is always one. An era before the first era with
+// rows is one only when that era starts the chain at epoch 0; otherwise the
+// rows start after history this node does not hold, such as below a ledger
+// state import, and the era is left out rather than given bounds it may not
+// have had.
+func fillZeroLengthEras(perEra []eraBoundData) {
+	var next []any
+	for i := len(perEra) - 1; i >= 0; i-- {
+		if perEra[i].start != nil {
+			next = perEra[i].start
+			continue
+		}
+		if next == nil {
+			continue
+		}
+		leading := true
+		for _, earlier := range perEra[:i] {
+			if earlier.start != nil {
+				leading = false
+				break
+			}
+		}
+		if leading && next[2] != uint64(0) {
+			continue
+		}
+		perEra[i].start = cloneEraBound(next)
+		perEra[i].end = cloneEraBound(next)
+	}
+}
+
+// cloneEraBound copies a [relTime, slot, epoch] bound so two summaries never
+// share its relTime.
+func cloneEraBound(bound []any) []any {
+	out := slices.Clone(bound)
+	if rel, ok := bound[0].(*big.Int); ok {
+		out[0] = new(big.Int).Set(rel)
+	}
+	return out
 }
 
 // currentEraEnd computes the open era's End tuple (picosecondRelTime, slot,
@@ -1269,12 +1345,87 @@ func picosecondsToDuration(p *big.Int) time.Duration {
 	return time.Duration(ns.Int64())
 }
 
+// queryShelley answers an era-specific query as the reference node's
+// QueryIfCurrent does: only in the era of the ledger state at at, with the
+// era mismatch for any other Shelley-based era, and with an error, which
+// ends the connection, for an era index that has no Shelley-based query.
 func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery.ShelleyQuery,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 	protocolVersion uint16,
 ) (any, error) {
+	queryEra := eras.GetEraById(query.Era)
+	if queryEra == nil || queryEra.Id == eras.ByronEraDesc.Id {
+		// The reference node has no Shelley-based query to decode at this
+		// era index, so it fails the decode and closes the connection
+		// rather than answer.
+		return nil, fmt.Errorf(
+			"shelley-based query for era index %d, which has none",
+			query.Era,
+		)
+	}
+	ledgerEra, err := ls.queryLedgerEra(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	if queryEra.Id != ledgerEra.Id {
+		return eraMismatchResult(queryEra, ledgerEra), nil
+	}
 	return ls.queryShelleyLeaf(ctx, query.Query, at, txn, protocolVersion)
+}
+
+// queryLedgerEra is the era of the ledger state a query at at reads, the
+// era GetCurrentEra reports for it.
+func (ls *LedgerState) queryLedgerEra(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (*eras.EraDesc, error) {
+	// GetCurrentEra falls back to the published consensus state when no
+	// epoch record covers the tip; a ledger that has published none, which
+	// only a bare test ledger lacks, has no era to report.
+	if !at.pinned() && ls.loadConsensusSnapshot() == nil {
+		row, err := ls.snapshotEpoch(txn, at)
+		if err != nil {
+			return nil, err
+		}
+		if row == nil {
+			return nil, errors.New("ledger era unavailable: no state published")
+		}
+	}
+	current, err := ls.queryHardForkWithTransition(
+		ctx,
+		&olocalstatequery.HardForkQuery{
+			Query: &olocalstatequery.HardForkCurrentEraQuery{},
+		},
+		at,
+		txn,
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, ok := current.(uint)
+	if !ok {
+		return nil, fmt.Errorf("current era has unexpected type %T", current)
+	}
+	era := eras.GetEraById(id)
+	if era == nil {
+		return nil, fmt.Errorf("current era %d is unknown", id)
+	}
+	return era, nil
+}
+
+// eraMismatchResult is the reference node's reply to an era-specific query
+// whose era is not the ledger's: the Left of QueryIfCurrent's EitherMismatch,
+// a two-element array of the query's era and the ledger's, each as
+// [era index, era name]. An answer is the one-element Right instead, so a
+// client tells the two apart by length.
+func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
+	return []any{
+		[]any{queryEra.Id, queryEra.Name},
+		[]any{ledgerEra.Id, ledgerEra.Name},
+	}
 }
 
 // queryShelleyLeaf dispatches a decoded Shelley block-query leaf and returns
@@ -1328,8 +1479,13 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // (queryShelleyDRepStateAt: the DReps registered at at.Slot with the anchor,
 // expiry and deposit they had, from certificates and drep_expiry_history, and
 // their delegators as GetAccountsByCredentialAtSlot reads accounts), and
-// ShelleyGetProposalsQuery (the proposals set at at.Slot from the lifecycle
-// slots, with votes from governance_vote_history), and
+// ShelleyGetProposalsQuery (the proposals and votes as at's epoch began, from
+// the lifecycle and vote slots, a vote changed since read through the state
+// journal), ShelleyDRepStakeDistrQuery and ShelleySPOStakeDistrQuery (read
+// from the governance boundary snapshot of at's epoch as the chain stood at
+// at.Slot), ShelleyStakePoolDefaultVoteQuery
+// (the pool registration effective at at and the reward account as
+// GetAccountsByCredentialAtSlot reads it), and
 // ShelleyLeiosCommitteeQuery (queryShelleyLeiosCommittee: the committees of
 // at's epoch and the next, each built from persisted per-epoch snapshots),
 // ShelleyDebugChainDepStateQuery (queryShelleyDebugChainDepState: the epoch
@@ -1367,7 +1523,10 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 // state. They answer at the acquired point when that history is complete and
 // fail with ErrQueryNotAnswered when it is not.
 //
-// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState). A pinned
+// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
+// ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
+// ShelleyFuturePParamsQuery, ShelleyCommitteeMembersStateQuery and, when it
+// lists every registered account, ShelleyDRepDelegationsQuery. A pinned
 // point is answered when it is the current tip, which is what a reopened view
 // names while the chain has not advanced, and any other point is refused with
 // ErrHistoricalStateUnavailable: the committee, constitution and roots are read
@@ -1376,13 +1535,15 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
-// the whole epoch state in the ledger's encoding; and ShelleyGovStateQuery,
-// but only while a governance action exists, now or in the epoch-start
-// snapshot, because the reply does not encode the ratification outcome. Also
+// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery when
+// the DRep dormancy streak of its boundary is not known;
+// ShelleySPOStakeDistrQuery and ShelleyGovStateQuery when a
+// proposal was pending at a boundary that did not record the pool
+// distribution with its deposit; and the queries reading the
+// governance boundary snapshot when the live UTxO set does not hold it. Also
 // not answered, with an unsupported-query error: ShelleyStakePoolStateQuery on
 // every network but the Leios prototype's
-// (LedgerStateConfig.StakePoolStateQuery), because released nodes do not
-// support it.
+// (LedgerStateConfig.StakePoolStateQuery).
 //
 // Not applicable: ShelleyCborQuery (a combinator, not a leaf query --
 // forwards at to whatever it wraps).
@@ -1418,7 +1579,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyStakePoolsQuery:
 		return ls.queryShelleyStakePools(ctx, at, txn)
 	case *olocalstatequery.ShelleyDRepStateQuery:
-		return ls.queryShelleyDRepState(ctx, q.Credentials.Items(), at, txn)
+		return ledgerDRepStateReply(
+			ls.queryShelleyDRepState(ctx, q.Credentials.Items(), at, txn),
+		)
 	case *olocalstatequery.ShelleyAccountStateQuery:
 		return ls.queryShelleyAccountState(ctx, at, txn)
 	case *olocalstatequery.ShelleyStakeSnapshotsQuery:
@@ -1458,17 +1621,15 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 			txn,
 		)
 	case *olocalstatequery.ShelleyStakePoolStateQuery:
-		// Released nodes do not support GetStakePoolState, so only the Leios
-		// prototype answers it; elsewhere it is unsupported like any other
-		// query dingo does not implement.
+		// Only the Leios prototype answers GetStakePoolState; elsewhere it is
+		// unsupported like any other query dingo does not implement.
 		if !ls.config.StakePoolStateQuery {
 			return nil, fmt.Errorf("unsupported query type: %T", q)
 		}
 		return ls.queryShelleyStakePoolState(ctx, q, txn)
 	case *olocalstatequery.ShelleyLeiosCommitteeQuery:
-		// Released nodes do not support GetLeiosCommittee, so only the
-		// Leios prototype answers it; elsewhere it is unsupported like any
-		// other query dingo does not implement.
+		// Only the Leios prototype answers GetLeiosCommittee; elsewhere it is
+		// unsupported like any other query dingo does not implement.
 		if ls.config.LeiosCommittee == nil {
 			return nil, fmt.Errorf("unsupported query type: %T", q)
 		}
@@ -1481,6 +1642,24 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		return ls.queryShelleyNonMyopicMemberRewards(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
 		return ls.queryShelleyRewardInfoPools(ctx, at, txn)
+	case *olocalstatequery.ShelleyConstitutionQuery:
+		return ls.queryShelleyConstitution(ctx, at, txn)
+	case *olocalstatequery.ShelleyDRepStakeDistrQuery:
+		return ls.queryShelleyDRepStakeDistr(ctx, q.DReps.Items(), at, txn)
+	case *olocalstatequery.ShelleySPOStakeDistrQuery:
+		return ls.queryShelleySPOStakeDistr(ctx, q.PoolIds.Items(), at, txn)
+	case *olocalstatequery.ShelleyGetRatifyStateQuery:
+		return ls.queryShelleyRatifyState(ctx, at, txn)
+	case *olocalstatequery.ShelleyFuturePParamsQuery:
+		return ls.queryShelleyFuturePParams(ctx, at, txn)
+	case *olocalstatequery.ShelleyStakePoolDefaultVoteQuery:
+		return ls.queryShelleyStakePoolDefaultVote(ctx, q.PoolId, at, txn)
+	case *olocalstatequery.ShelleyMaxMajorProtocolVersionQuery:
+		return ls.queryShelleyMaxMajorProtocolVersion()
+	case *olocalstatequery.ShelleyCommitteeMembersStateQuery:
+		return ls.queryShelleyCommitteeMembersState(ctx, q, at, txn)
+	case *olocalstatequery.ShelleyDRepDelegationsQuery:
+		return ls.queryShelleyDRepDelegations(ctx, q.DReps.Items(), at, txn)
 	case *olocalstatequery.ShelleyDebugEpochStateQuery:
 		return nil, queryNotAnswered("DebugEpochState", missingEpochState)
 	case *olocalstatequery.ShelleyDebugNewEpochStateQuery:
@@ -2645,9 +2824,8 @@ func (ls *LedgerState) queryShelleyAccountState(
 }
 
 // drepDelegators returns the stake credentials currently delegating their
-// voting power to the given DRep, as the wire type, in canonical (tag, hash)
-// order so the resulting CBOR set (tag 258) is canonical — cardano clients
-// reject an unsorted set with "Canonicity violation".
+// voting power to the given DRep, as the wire type. encodeDRepStateMap writes
+// them in the ledger's Credential order.
 func (ls *LedgerState) drepDelegators(
 	ctx context.Context,
 	drep *models.Drep,
@@ -3097,174 +3275,6 @@ func (ls *LedgerState) queryShelleyFilteredVoteDelegatees(
 		}
 	}
 	return []any{ret}, nil
-}
-
-// queryShelleyGetProposals returns the active Conway governance proposals,
-// optionally filtered by action ID.
-//
-// A pinned at answers with the proposals set and votes as they stood at
-// at.Slot. Proposal lifecycle slots and the vote history are removed only by
-// rollback, so no retention floor applies.
-func (ls *LedgerState) queryShelleyGetProposals(
-	ctx context.Context,
-	actionIds []lcommon.GovActionId,
-	at QueryPoint,
-	txn ledgerdb.Txn,
-) (any, error) {
-	// GetProposals returns the Conway proposals set, which keeps an action
-	// RATIFY classified expired until the boundary that drops it.
-	var proposals []*models.GovernanceProposal
-	var err error
-	if at.pinned() {
-		proposals, err = ls.ledgerDB().
-			GetGovernanceProposalSetAtSlot(ctx, at.Slot, txn)
-	} else {
-		proposals, err = ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
-	}
-	if err != nil {
-		return nil, err
-	}
-	filter := make(map[lcommon.GovActionId]struct{}, len(actionIds))
-	for _, id := range actionIds {
-		filter[id] = struct{}{}
-	}
-	ret := make(olocalstatequery.ProposalsResult, 0, len(proposals))
-	for _, proposal := range proposals {
-		if proposal == nil {
-			continue
-		}
-		id, err := lcommon.NewGovActionId(
-			proposal.TxHash,
-			proposal.ActionIndex,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if len(filter) > 0 {
-			if _, ok := filter[id]; !ok {
-				continue
-			}
-		}
-		state, err := ls.governanceProposalState(ctx, proposal, id, at, txn)
-		if err != nil {
-			return nil, err
-		}
-		ret = append(ret, state)
-	}
-	return []any{ret}, nil
-}
-
-func (ls *LedgerState) governanceProposalState(
-	ctx context.Context,
-	proposal *models.GovernanceProposal,
-	id lcommon.GovActionId,
-	at QueryPoint,
-	txn ledgerdb.Txn,
-) (olocalstatequery.GovActionState, error) {
-	rewardAccount, err := lcommon.NewAddressFromBytes(proposal.ReturnAddress)
-	if err != nil {
-		return olocalstatequery.GovActionState{}, fmt.Errorf(
-			"decode governance proposal return address: %w",
-			err,
-		)
-	}
-	dataHash, err := lcommon.NewBlake2b256Checked(proposal.AnchorHash)
-	if err != nil {
-		return olocalstatequery.GovActionState{}, fmt.Errorf(
-			"governance proposal anchor: %w",
-			err,
-		)
-	}
-	anchor := lcommon.GovAnchor{
-		Url:      proposal.AnchorURL,
-		DataHash: dataHash,
-	}
-	procedure, err := cbor.Encode([]any{
-		proposal.Deposit,
-		rewardAccount,
-		cbor.RawMessage(proposal.GovActionCbor),
-		anchor,
-	})
-	if err != nil {
-		return olocalstatequery.GovActionState{}, fmt.Errorf(
-			"encode governance proposal procedure: %w",
-			err,
-		)
-	}
-	state := olocalstatequery.GovActionState{
-		Id: id,
-		CommitteeVotes: make(
-			map[olocalstatequery.StakeCredential]lcommon.Vote,
-		),
-		DRepVotes: make(
-			map[olocalstatequery.StakeCredential]lcommon.Vote,
-		),
-		SPOVotes:          make(map[ledger.Blake2b224]lcommon.Vote),
-		ProposalProcedure: cbor.RawMessage(procedure),
-		ProposedIn:        proposal.ProposedEpoch,
-		ExpiresAfter:      proposal.ExpiresEpoch,
-	}
-	var votes []*models.GovernanceVote
-	if at.pinned() {
-		votes, err = ls.ledgerDB().
-			GetGovernanceVotesAtSlot(ctx, proposal.ID, at.Slot, txn)
-	} else {
-		votes, err = ls.ledgerDB().GetGovernanceVotes(ctx, proposal.ID, txn)
-	}
-	if err != nil {
-		return olocalstatequery.GovActionState{}, err
-	}
-	for _, vote := range votes {
-		if vote == nil {
-			continue
-		}
-		choice := lcommon.Vote(vote.Vote)
-		switch vote.VoterType {
-		case models.VoterTypeCC:
-			cred, err := stakeCredentialFromVote(vote)
-			if err != nil {
-				return olocalstatequery.GovActionState{}, err
-			}
-			state.CommitteeVotes[cred] = choice
-		case models.VoterTypeDRep:
-			cred, err := stakeCredentialFromVote(vote)
-			if err != nil {
-				return olocalstatequery.GovActionState{}, err
-			}
-			state.DRepVotes[cred] = choice
-		case models.VoterTypeSPO:
-			spoId, err := lcommon.NewBlake2b224Checked(vote.VoterCredential)
-			if err != nil {
-				return olocalstatequery.GovActionState{}, fmt.Errorf(
-					"governance vote: %w",
-					err,
-				)
-			}
-			state.SPOVotes[spoId] = choice
-		default:
-			return olocalstatequery.GovActionState{}, fmt.Errorf(
-				"unsupported governance voter type: %d",
-				vote.VoterType,
-			)
-		}
-	}
-	return state, nil
-}
-
-func stakeCredentialFromVote(
-	vote *models.GovernanceVote,
-) (olocalstatequery.StakeCredential, error) {
-	credential, err := lcommon.NewBlake2b224Checked(vote.VoterCredential)
-	if err != nil {
-		return olocalstatequery.StakeCredential{}, fmt.Errorf(
-			"governance vote: %w",
-			err,
-		)
-	}
-	return olocalstatequery.StakeCredential{
-		Tag:   uint64(vote.VoterCredentialTag),
-		Bytes: credential,
-	}, nil
 }
 
 // queryShelleyUtxoByTxIn answers GetUTxOByTxIn: the live outputs named by

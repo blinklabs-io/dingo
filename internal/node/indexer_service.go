@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/blinklabs-io/dingo"
@@ -34,6 +35,10 @@ import (
 type IndexerService struct {
 	writer *indexer.Writer
 	store  *indexerdb.Store
+	// repair runs once before the writer starts, so it never races the
+	// writer's own block_nonce rows.
+	repair func(context.Context) error
+	logger *slog.Logger
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -91,7 +96,20 @@ func NewIndexerService(
 		return nil, err
 	}
 	w.WithSparseBatches()
-	return &IndexerService{writer: w, store: store}, nil
+	return &IndexerService{
+		writer: w,
+		store:  store,
+		repair: func(ctx context.Context) error {
+			tip, err := store.Tip(nil)
+			if err != nil {
+				return fmt.Errorf("read indexer tip: %w", err)
+			}
+			return repairByronBlockNonces(
+				ctx, deps.Consensus, deps.Indexer, tip, deps.Logger,
+			)
+		},
+		logger: deps.Logger,
+	}, nil
 }
 
 // newIndexerWriter assembles the writer over src. Tests substitute a source
@@ -164,6 +182,19 @@ func (s *IndexerService) Start(ctx context.Context) error {
 	s.done = make(chan struct{})
 	go func() {
 		defer close(s.done)
+		// A failed repair leaves the Byron epochs short of blocks but is
+		// retried at the next start; it must not keep the writer from
+		// indexing new blocks.
+		if s.repair != nil {
+			if err := s.repair(runCtx); err != nil &&
+				runCtx.Err() == nil && s.logger != nil {
+				s.logger.Warn(
+					"repairing Byron block_nonce rows failed",
+					"component", "indexer",
+					"error", err,
+				)
+			}
+		}
 		err := s.writer.Run(runCtx)
 		if !errors.Is(err, context.Canceled) {
 			s.mu.Lock()

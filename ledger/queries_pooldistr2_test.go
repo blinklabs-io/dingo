@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -39,6 +40,7 @@ import (
 func poolDistr2Query() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 			},
@@ -57,7 +59,8 @@ func newPoolDistr2Ledger(
 ) *LedgerState {
 	t.Helper()
 	ls := &LedgerState{
-		db: db,
+		db:         db,
+		currentEra: eras.ConwayEraDesc,
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
@@ -217,6 +220,7 @@ func poolDistr2QueryFor(
 	}
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 				Pools: []cbor.SetType[lcommon.PoolId]{
@@ -558,7 +562,7 @@ func TestQueryShelleyPoolDistr2_VrfKeyMatchesHeaderValidation(t *testing.T) {
 		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
-	result, err := ls.Query(t.Context(), poolDistr2Query(), QueryPoint{})
+	result, err := ls.Query(t.Context(), inLedgerEra(t, ls, poolDistr2Query()), QueryPoint{})
 	require.NoError(t, err)
 	distr := decodePoolDistr2Result(t, result)
 	entry, ok := distr.Pools[lcommon.PoolId(pkh)]
@@ -765,6 +769,7 @@ func TestQueryShelleyPoolDistr2_TotalMatchesRowsWhenSummaryIsReady(
 func poolDistr2CborQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyPoolDistr2Query{
 					Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
@@ -850,6 +855,7 @@ func TestQueryShelleyPoolDistr2_DirectReplyBytes(t *testing.T) {
 	ls := seedPoolDistr2SinglePool(t)
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 			},
@@ -885,6 +891,7 @@ func TestQueryShelleyStakeDistribution2_ViaGetCBORBytes(t *testing.T) {
 	seedLiveTip(t, ls)
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyStakeDistribution2Query{},
 			},

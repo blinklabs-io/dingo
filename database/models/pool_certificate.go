@@ -16,6 +16,7 @@ package models
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/blinklabs-io/dingo/database/types"
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
@@ -154,4 +155,43 @@ func PoolRegistrationFromCertificate(
 		reg.Relays = append(reg.Relays, r)
 	}
 	return reg, nil
+}
+
+// LedgerRelay returns the relay as the registration certificate stated it.
+// The stored type decides the constructor: a SingleHostName registered
+// without a port has exactly the fields of a MultiHostName. Only a row with
+// no stored type has its constructor inferred from which fields are set.
+func (r PoolRegistrationRelay) LedgerRelay() (lcommon.PoolRelay, error) {
+	ret := lcommon.PoolRelay{}
+	if r.Port != 0 {
+		if r.Port > math.MaxUint32 {
+			return ret, fmt.Errorf("pool relay port out of range: %d", r.Port)
+		}
+		port := uint32(r.Port)
+		ret.Port = &port
+	}
+	switch {
+	case r.Type != nil:
+		ret.Type = *r.Type
+	case r.Ipv4 != nil || r.Ipv6 != nil:
+		ret.Type = lcommon.PoolRelayTypeSingleHostAddress
+	case r.Hostname != "" && r.Port != 0:
+		ret.Type = lcommon.PoolRelayTypeSingleHostName
+	case r.Hostname != "":
+		ret.Type = lcommon.PoolRelayTypeMultiHostName
+	}
+	// A name constructor always carries its name: the ledger's DnsName may be
+	// empty, and it still encodes as the empty text string.
+	hostname := r.Hostname
+	switch ret.Type {
+	case lcommon.PoolRelayTypeSingleHostAddress:
+		ret.Ipv4 = r.Ipv4
+		ret.Ipv6 = r.Ipv6
+	case lcommon.PoolRelayTypeSingleHostName:
+		ret.Hostname = &hostname
+	case lcommon.PoolRelayTypeMultiHostName:
+		ret.Port = nil
+		ret.Hostname = &hostname
+	}
+	return ret, nil
 }

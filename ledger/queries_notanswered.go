@@ -33,16 +33,15 @@ func queryNotAnswered(name, missing string) error {
 }
 
 const (
-	// missingRatificationOutcome is what GetGovState reports for the ratify
-	// state while a governance action is pending.
-	missingRatificationOutcome = "the completed ratification outcome of the " +
-		"epoch boundary, which the reply does not encode, while a " +
-		"governance action is pending"
-	// missingDRepDistributionSnapshot is what GetGovState reports when the
-	// live UTxO set holds no boundary snapshot of the epoch.
-	missingDRepDistributionSnapshot = "the DRep stake distribution of the " +
-		"boundary that opened the epoch, which the governance boundary " +
-		"snapshot of that epoch is not retained to supply"
+	// missingStabilityWindow is what GetGovState reports when the node
+	// configuration gives no stability window to place the slot after which
+	// the next epoch's parameters are definite.
+	missingStabilityWindow = "the stability window, which the node " +
+		"configuration does not give"
+	// missingDormantEpochs is what GetGovState reports when the DRep
+	// dormancy streak as the boundary left it is not known.
+	missingDormantEpochs = "the DRep dormancy streak of the boundary, " +
+		"which a proposal submitted since reset"
 	// missingBoundaryPoolSnapshot is what GetGovState reports while the
 	// boundary's mark pool snapshot is still being written.
 	missingBoundaryPoolSnapshot = "the mark pool stake snapshot of the " +

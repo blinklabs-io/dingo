@@ -320,7 +320,7 @@ func (ls *LedgerState) leiosPinnedThroughOnChain(
 	if primary == nil {
 		return false, errors.New("primary chain is nil")
 	}
-	held, settled := primary.HoldsPointSettled(
+	held, settled := ls.holdsPointSettled(
 		ctx, ocommon.NewPoint(through.Slot, through.Hash),
 	)
 	if !settled {

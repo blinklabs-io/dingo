@@ -508,11 +508,16 @@ func (ls *LedgerState) stageCommitteeCertificate(
 			if prev := st.latestResign(coldTag, cold); prev != nil && slot < prev.AddedSlot {
 				return
 			}
-			put(CommitteeChange{Slot: slot, Resign: &models.ResignCommitteeCold{
+			resign := &models.ResignCommitteeCold{
 				ColdCredentialTag: coldTag,
 				ColdCredential:    bytes.Clone(cold),
 				AddedSlot:         slot,
-			}})
+			}
+			if c.Anchor != nil {
+				resign.AnchorURL = c.Anchor.Url
+				resign.AnchorHash = bytes.Clone(c.Anchor.DataHash[:])
+			}
+			put(CommitteeChange{Slot: slot, Resign: resign})
 		}
 	default:
 		return false, nil

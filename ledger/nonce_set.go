@@ -37,12 +37,13 @@ type nonceBatchOps struct {
 	nonces     []models.BlockNonce
 }
 
-// nonceOpsOf copies batch's nonce changes. The caller holds utxoSetMu.
+// nonceOpsOf returns a view of batch's nonce changes, clipped as
+// epochStateOpsOf clips its views. The caller holds utxoSetMu.
 func nonceOpsOf(batch *utxoSetBatch) nonceBatchOps {
 	return nonceBatchOps{
 		rollbackTo: batchRollbackTo(batch),
 		prune:      batch.pruneNoncesBefore,
-		nonces:     slices.Clone(batch.nonces),
+		nonces:     slices.Clip(batch.nonces),
 	}
 }
 

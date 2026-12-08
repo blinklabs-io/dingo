@@ -214,6 +214,31 @@ type GovernanceBoundarySnapshot struct {
 	RatificationTreasury uint64                       `json:"ratification_treasury"`
 	Delayed              bool                         `json:"delayed"`
 	ImportedRatifyState  []byte                       `json:"imported_ratify_state,omitempty"`
+	// SPODistribution is the DRep pulser's stake pool distribution: each
+	// pool's mark stake with the deposit of every proposal pending at the
+	// boundary added to the pool its return account delegates to. It is
+	// recorded when a proposal is pending; without one it is the mark
+	// snapshot itself. Nil when the boundary did not record it, so a
+	// recorded distribution with no pools is a pointer to an empty slice.
+	SPODistribution *[]PoolStakeEntry `json:"spo_distribution,omitempty"`
+	// DormantDRepEpochs is the DRep dormancy streak before the boundary
+	// extended it. The stored DRep expiries already count those epochs,
+	// which the ledger adds to its DRep registrations only when a proposal
+	// ends the streak. Nil when the boundary did not record it.
+	DormantDRepEpochs *uint64 `json:"dormant_drep_epochs,omitempty"`
+	// ImportedDRepState is the imported DRep pulser's DRep registrations,
+	// vsDReps as the epoch began, in the ledger's encoding. The stored DRep
+	// expiries of an import count the dormancy streak of the snapshot's tip,
+	// which a proposal submitted after the boundary resets without leaving
+	// the boundary's streak, so an imported boundary carries the
+	// registrations themselves.
+	ImportedDRepState []byte `json:"imported_drep_state,omitempty"`
+}
+
+// PoolStakeEntry is one pool's stake in a recorded distribution.
+type PoolStakeEntry struct {
+	PoolKeyHash []byte `json:"pool_key_hash"`
+	Stake       uint64 `json:"stake"`
 }
 
 // ResignCommitteeCold represents a resignation certificate for a

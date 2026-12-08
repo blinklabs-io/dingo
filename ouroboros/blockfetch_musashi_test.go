@@ -549,3 +549,19 @@ func TestMusashiDispatchEraAgreement(t *testing.T) {
 		})
 	}
 }
+
+func TestMusashiHistoricalHeaderIdentityUsesFullCborHash(t *testing.T) {
+	raw := readHexFixture(t, musashiType7HeaderFixture)
+	header, err := dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+
+	selected := dijkstraHeaderWithHashEncoding(
+		header,
+		gcommon.DijkstraHeaderHashFullCbor,
+	)
+	require.Equal(t, header.LegacyHash(), selected.Hash())
+	require.NotEqual(t, header.Hash(), selected.Hash())
+	underlying, ok := underlyingDijkstraHeader(selected)
+	require.True(t, ok)
+	require.Same(t, header, underlying)
+}

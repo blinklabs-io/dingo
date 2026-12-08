@@ -185,6 +185,19 @@ func (ls *LedgerState) queryShelleyStakePoolParams(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
+	return ls.stakePoolParams(ctx, poolIds, at, txn, txn != nil)
+}
+
+// stakePoolParams answers GetStakePoolParams in txn. held says whether txn is
+// a held query view's; one a direct query opened itself answers, as one
+// without a transaction does, from the live epoch and tip.
+func (ls *LedgerState) stakePoolParams(
+	ctx context.Context,
+	poolIds []ledger.PoolId,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+	held bool,
+) (any, error) {
 	result := make(map[ledger.PoolId]stakePoolParams, len(poolIds))
 	if len(poolIds) == 0 {
 		return []any{result}, nil
@@ -193,7 +206,7 @@ func (ls *LedgerState) queryShelleyStakePoolParams(
 	epoch := consensus.currentEpoch
 	tipSlot := live.currentTip.Point.Slot
 	var epochRow *models.Epoch
-	if at.pinned() || txn != nil {
+	if at.pinned() || held {
 		// A pinned point, or a held view's snapshot, answers for its own
 		// tip and the epoch containing it rather than the live ones.
 		var release func()
@@ -211,8 +224,9 @@ func (ls *LedgerState) queryShelleyStakePoolParams(
 		epochRow = row
 		tipSlot = tip.Point.Slot
 	} else {
-		txn = ls.ledgerDB().Begin(ctx, false)
-		defer txn.Release()
+		var release func()
+		txn, release = ls.readTxn(ctx, txn)
+		defer release()
 	}
 	pparams, err := ls.snapshotProtocolParameters(consensus, epochRow, txn)
 	if err != nil {

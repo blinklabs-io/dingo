@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"slices"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -77,6 +78,10 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 	}
 	chainGeneration := ls.chainRollbackGeneration.Load()
 	requestDone := ls.beginBlockfetchRequestLocked(connId)
+	if ls.blockfetchPrefetchDispatching == nil {
+		ls.blockfetchPrefetchDispatching = make(map[chan struct{}]struct{})
+	}
+	ls.blockfetchPrefetchDispatching[requestDone] = struct{}{}
 	dispatchedAt := time.Now()
 	ls.chainsyncBlockfetchMutex.Unlock()
 	requestId, err := ls.config.BlockfetchRequestRangeFunc(
@@ -85,6 +90,7 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 		nextEnd,
 	)
 	ls.chainsyncBlockfetchMutex.Lock()
+	delete(ls.blockfetchPrefetchDispatching, requestDone)
 	if err != nil {
 		ls.endBlockfetchRequestLocked(connId, requestDone)
 		ls.config.Logger.Debug(
@@ -103,9 +109,16 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 	// whatever it found in ls.nextBlockfetchRequest at the time, so it knows
 	// nothing about this request; mark it for discard here instead of
 	// installing it; there is no active batch left for it to be promoted
-	// into.
+	// into. Its terminal event may already have been handled in that window
+	// too, leaving nothing outstanding to discard: a latch armed then would
+	// drop the next request dispatched on this connection instead.
 	if ls.chainsyncBlockfetchReadyChan != batchReadyChan {
-		ls.markBlockfetchRequestForDiscardLocked(connId)
+		if slices.Contains(
+			ls.blockfetchRequestsInFlight[connIdKey(connId)],
+			requestDone,
+		) {
+			ls.markBlockfetchRequestForDiscardLocked(connId)
+		}
 		return
 	}
 	ls.nextBlockfetchRequest = &queuedBlockfetchRequest{

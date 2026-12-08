@@ -1,0 +1,508 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package eras
+
+import (
+	"bytes"
+	"errors"
+	"math/big"
+	"slices"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/allegra"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+)
+
+// TxValue is a ledger value: a lovelace amount and the multi-assets held
+// beside it. Assets is nil when the value holds lovelace only.
+type TxValue struct {
+	Coin   *big.Int
+	Assets *lcommon.MultiAsset[lcommon.MultiAssetTypeOutput]
+}
+
+// ValueNotConservedError is a Conway value-conservation failure carrying the
+// complete consumed and produced values, which cardano-node reports to
+// local transaction submission clients. Err is the rule's own failure.
+type ValueNotConservedError struct {
+	Consumed TxValue
+	Produced TxValue
+	Err      error
+}
+
+func (e *ValueNotConservedError) Error() string { return e.Err.Error() }
+func (e *ValueNotConservedError) Unwrap() error { return e.Err }
+
+// OutputMinCoin pairs a transaction output with the minimum lovelace the
+// protocol parameters require it to hold.
+type OutputMinCoin struct {
+	Output  lcommon.TransactionOutput
+	MinCoin uint64
+}
+
+// OutputTooSmallError is a Conway minimum-output failure carrying each
+// offending output with its required minimum, in transaction order with the
+// collateral return last. Err is the rule's own failure.
+type OutputTooSmallError struct {
+	Outputs []OutputMinCoin
+	Err     error
+}
+
+func (e *OutputTooSmallError) Error() string { return e.Err.Error() }
+func (e *OutputTooSmallError) Unwrap() error { return e.Err }
+
+// OutsideValidityIntervalError is a Conway validity-interval failure carrying
+// the transaction's whole interval and the slot it was checked at. A nil
+// bound is absent from the transaction body. Err is the rule's own failure.
+type OutsideValidityIntervalError struct {
+	InvalidBefore    *uint64
+	InvalidHereafter *uint64
+	Slot             uint64
+	Err              error
+}
+
+func (e *OutsideValidityIntervalError) Error() string { return e.Err.Error() }
+func (e *OutsideValidityIntervalError) Unwrap() error { return e.Err }
+
+// MissingVKeyWitnessesError is a Conway witness failure carrying every key
+// hash the transaction needs a witness for and does not have, in ascending
+// byte order. Err is the rule's own failure.
+type MissingVKeyWitnessesError struct {
+	KeyHashes []lcommon.Blake2b224
+	Err       error
+}
+
+func (e *MissingVKeyWitnessesError) Error() string { return e.Err.Error() }
+func (e *MissingVKeyWitnessesError) Unwrap() error { return e.Err }
+
+// conwayRuleFailureDetail attaches the data cardano-node reports for a rule
+// failure whose gouroboros error does not carry it. It returns err unchanged
+// when the failure needs nothing more or the data cannot be derived.
+func conwayRuleFailureDetail(
+	err error,
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) error {
+	if err == nil || tx == nil {
+		return err
+	}
+	if e, ok := errors.AsType[shelley.ValueNotConservedUtxoError](err); ok {
+		return valueNotConservedDetail(err, e, tx, ls)
+	}
+	if e, ok := errors.AsType[shelley.OutputTooSmallUtxoError](err); ok {
+		return outputTooSmallDetail(err, e, pp)
+	}
+	if _, ok := errors.AsType[allegra.OutsideValidityIntervalUtxoError](err); ok {
+		return validityIntervalDetail(err, tx, slot)
+	}
+	if _, ok := errors.AsType[allegra.OutsideValidityIntervalUpperBoundUtxoError](err); ok {
+		return validityIntervalDetail(err, tx, slot)
+	}
+	if isMissingVKeyWitnessFailure(err) {
+		return missingVKeyWitnessesDetail(err, tx, ls)
+	}
+	return err
+}
+
+// valueNotConservedDetail rebuilds the consumed and produced values as the
+// ledger defines them: consumed holds the spent inputs plus minted tokens,
+// produced holds the outputs plus burned tokens. The rule checks lovelace
+// before tokens, so when every token balances its error carries the lovelace
+// sides; otherwise it may carry one token's quantities, and the lovelace
+// sides are unknown.
+func valueNotConservedDetail(
+	err error,
+	e shelley.ValueNotConservedUtxoError,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error {
+	if e.Consumed == nil || e.Produced == nil || ls == nil {
+		return err
+	}
+	consumed := newAssetTotals()
+	produced := newAssetTotals()
+	for _, input := range tx.Inputs() {
+		utxo, lookupErr := ls.UtxoById(input)
+		if lookupErr != nil || utxo.Output == nil {
+			continue
+		}
+		consumed.add(utxo.Output.Assets())
+	}
+	for _, output := range tx.Outputs() {
+		if output != nil {
+			produced.add(output.Assets())
+		}
+	}
+	if mint := tx.AssetMint(); mint != nil {
+		mint.RangeUnordered(func(
+			policy lcommon.Blake2b224,
+			name []byte,
+			amount lcommon.MultiAssetTypeMint,
+		) bool {
+			if amount == nil {
+				return true
+			}
+			if amount.Sign() > 0 {
+				consumed.addOne(policy, name, amount)
+			} else {
+				produced.addOne(policy, name, new(big.Int).Neg(amount))
+			}
+			return true
+		})
+	}
+	if !consumed.equal(produced) {
+		return err
+	}
+	return &ValueNotConservedError{
+		Consumed: TxValue{
+			Coin:   new(big.Int).Set(e.Consumed),
+			Assets: consumed.multiAsset(),
+		},
+		Produced: TxValue{
+			Coin:   new(big.Int).Set(e.Produced),
+			Assets: produced.multiAsset(),
+		},
+		Err: err,
+	}
+}
+
+type assetTotals map[lcommon.Blake2b224]map[string]*big.Int
+
+func newAssetTotals() assetTotals {
+	return assetTotals{}
+}
+
+func (a assetTotals) add(
+	assets *lcommon.MultiAsset[lcommon.MultiAssetTypeOutput],
+) {
+	if assets == nil {
+		return
+	}
+	assets.RangeUnordered(func(
+		policy lcommon.Blake2b224,
+		name []byte,
+		amount lcommon.MultiAssetTypeOutput,
+	) bool {
+		if amount != nil {
+			a.addOne(policy, name, amount)
+		}
+		return true
+	})
+}
+
+func (a assetTotals) addOne(
+	policy lcommon.Blake2b224,
+	name []byte,
+	amount *big.Int,
+) {
+	if amount.Sign() == 0 {
+		return
+	}
+	names, ok := a[policy]
+	if !ok {
+		names = map[string]*big.Int{}
+		a[policy] = names
+	}
+	total, ok := names[string(name)]
+	if !ok {
+		total = new(big.Int)
+		names[string(name)] = total
+	}
+	total.Add(total, amount)
+}
+
+func (a assetTotals) equal(other assetTotals) bool {
+	contains := func(left, right assetTotals) bool {
+		for policy, names := range left {
+			for name, amount := range names {
+				otherAmount, ok := right[policy][name]
+				if !ok || amount.Cmp(otherAmount) != 0 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return contains(a, other) && contains(other, a)
+}
+
+func (a assetTotals) multiAsset() *lcommon.MultiAsset[lcommon.MultiAssetTypeOutput] {
+	if len(a) == 0 {
+		return nil
+	}
+	data := make(
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput,
+		len(a),
+	)
+	for policy, names := range a {
+		inner := make(
+			map[cbor.ByteString]lcommon.MultiAssetTypeOutput,
+			len(names),
+		)
+		for name, amount := range names {
+			inner[cbor.NewByteString([]byte(name))] = amount
+		}
+		data[policy] = inner
+	}
+	assets := lcommon.NewMultiAsset(data)
+	return &assets
+}
+
+func outputTooSmallDetail(
+	err error,
+	e shelley.OutputTooSmallUtxoError,
+	pp *conway.ConwayProtocolParameters,
+) error {
+	if pp == nil || len(e.Outputs) == 0 {
+		return err
+	}
+	outputs := make([]OutputMinCoin, 0, len(e.Outputs))
+	for _, output := range e.Outputs {
+		if output == nil {
+			return err
+		}
+		minCoin, minErr := conway.MinCoinTxOut(output, pp)
+		if minErr != nil {
+			return err
+		}
+		outputs = append(
+			outputs,
+			OutputMinCoin{Output: output, MinCoin: minCoin},
+		)
+	}
+	return &OutputTooSmallError{Outputs: outputs, Err: err}
+}
+
+func validityIntervalDetail(
+	err error,
+	tx lcommon.Transaction,
+	slot uint64,
+) error {
+	detail := &OutsideValidityIntervalError{Slot: slot, Err: err}
+	if lower, ok := lcommon.TransactionValidityIntervalLowerBound(tx); ok {
+		detail.InvalidBefore = &lower
+	}
+	if upper, ok := lcommon.TransactionValidityIntervalUpperBound(tx); ok {
+		detail.InvalidHereafter = &upper
+	}
+	return detail
+}
+
+// missingVKeyWitnessMessages are the gouroboros validation messages for a
+// key-locked input or collateral input without a matching witness; these
+// failures have no dedicated error type.
+var missingVKeyWitnessMessages = []string{
+	"missing vkey witness for input",
+	"missing bootstrap witness for Byron input",
+	"missing vkey witness for collateral input",
+	"missing bootstrap witness for Byron collateral input",
+}
+
+func isMissingVKeyWitnessFailure(err error) bool {
+	if _, ok := errors.AsType[lcommon.MissingVKeyWitnessesError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[lcommon.MissingRequiredVKeyWitnessForSignerError](err); ok {
+		return true
+	}
+	validationErr, ok := errors.AsType[*lcommon.ValidationError](err)
+	return ok && validationErr != nil &&
+		slices.Contains(missingVKeyWitnessMessages, validationErr.Message)
+}
+
+// missingVKeyWitnessesDetail computes the ledger's set of missing witnesses:
+// every key hash getConwayWitsVKeyNeeded requires (spent and collateral
+// inputs, withdrawals, certificate authors, pool owners, required signers
+// and voters) less the key hashes the vkey and bootstrap witnesses provide.
+func missingVKeyWitnessesDetail(
+	err error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error {
+	needed := map[lcommon.Blake2b224]struct{}{}
+	need := func(hash lcommon.Blake2b224) { needed[hash] = struct{}{} }
+	needCredential := func(credential lcommon.Credential) {
+		if credential.CredType == lcommon.CredentialTypeAddrKeyHash {
+			need(credential.Credential)
+		}
+	}
+	if ls != nil {
+		inputs := append(slices.Clone(tx.Inputs()), tx.Collateral()...)
+		for _, input := range inputs {
+			utxo, lookupErr := ls.UtxoById(input)
+			if lookupErr != nil || utxo.Output == nil {
+				continue
+			}
+			addr := utxo.Output.Address()
+			if payload, ok := addr.PayloadPayload().(lcommon.AddressPayloadKeyHash); ok {
+				need(payload.Hash)
+			}
+		}
+	}
+	for addr := range tx.Withdrawals() {
+		if addr == nil {
+			continue
+		}
+		credential, credErr := addr.RewardAccountCredential()
+		if credErr != nil {
+			return err
+		}
+		needCredential(credential)
+	}
+	for _, cert := range tx.Certificates() {
+		if !certificateWitnesses(cert, need, needCredential) {
+			return err
+		}
+	}
+	for _, signer := range tx.RequiredSigners() {
+		need(signer)
+	}
+	for voter := range tx.VotingProcedures() {
+		if voter == nil {
+			continue
+		}
+		switch voter.Type {
+		case lcommon.VoterTypeConstitutionalCommitteeHotKeyHash,
+			lcommon.VoterTypeDRepKeyHash,
+			lcommon.VoterTypeStakingPoolKeyHash:
+			need(lcommon.NewBlake2b224(voter.Hash[:]))
+		}
+	}
+	if witnesses := tx.Witnesses(); witnesses != nil {
+		for _, vkey := range witnesses.Vkey() {
+			delete(needed, lcommon.Blake2b224Hash(vkey.Vkey))
+		}
+		for _, bootstrap := range witnesses.Bootstrap() {
+			if hash, hashErr := bootstrap.KeyHash(); hashErr == nil {
+				delete(needed, hash)
+			}
+		}
+	}
+	if len(needed) == 0 {
+		return err
+	}
+	keyHashes := make([]lcommon.Blake2b224, 0, len(needed))
+	for hash := range needed {
+		keyHashes = append(keyHashes, hash)
+	}
+	slices.SortFunc(keyHashes, func(a, b lcommon.Blake2b224) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	return &MissingVKeyWitnessesError{KeyHashes: keyHashes, Err: err}
+}
+
+// certificateWitnesses adds the key hashes a certificate needs witnesses
+// for, following getVKeyWitnessConwayTxCert and the pool-owner rule of
+// getShelleyWitsVKeyNeededNoGov. A deposit-free stake registration needs no
+// witness. It reports false for a certificate it cannot classify.
+func certificateWitnesses(
+	cert lcommon.Certificate,
+	need func(lcommon.Blake2b224),
+	needCredential func(lcommon.Credential),
+) bool {
+	switch c := cert.(type) {
+	case *lcommon.StakeRegistrationCertificate:
+		return c != nil
+	case *lcommon.RegistrationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.StakeDeregistrationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.DeregistrationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.StakeDelegationCertificate:
+		if c == nil || c.StakeCredential == nil {
+			return false
+		}
+		needCredential(*c.StakeCredential)
+	case *lcommon.VoteDelegationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.StakeVoteDelegationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.StakeRegistrationDelegationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.VoteRegistrationDelegationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.StakeVoteRegistrationDelegationCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.StakeCredential)
+	case *lcommon.AuthCommitteeHotCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.ColdCredential)
+	case *lcommon.ResignCommitteeColdCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.ColdCredential)
+	case *lcommon.RegistrationDrepCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.DrepCredential)
+	case *lcommon.DeregistrationDrepCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.DrepCredential)
+	case *lcommon.UpdateDrepCertificate:
+		if c == nil {
+			return false
+		}
+		needCredential(c.DrepCredential)
+	case *lcommon.PoolRegistrationCertificate:
+		if c == nil {
+			return false
+		}
+		need(lcommon.Blake2b224(c.Operator))
+		for _, owner := range c.PoolOwners {
+			need(lcommon.Blake2b224(owner))
+		}
+	case *lcommon.PoolRetirementCertificate:
+		if c == nil {
+			return false
+		}
+		need(lcommon.Blake2b224(c.PoolKeyHash))
+	default:
+		return false
+	}
+	return true
+}

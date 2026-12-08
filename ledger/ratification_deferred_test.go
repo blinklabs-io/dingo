@@ -310,6 +310,8 @@ func queryProposals(
 	ls *LedgerState,
 ) olocalstatequery.ProposalsResult {
 	t.Helper()
+	// GetProposals answers for the epoch the consensus snapshot names.
+	ls.publishSnapshotsLocked()
 	result, err := ls.queryShelleyGetProposals(context.Background(), nil, QueryPoint{}, nil)
 	require.NoError(t, err)
 	wrapped, ok := result.([]any)

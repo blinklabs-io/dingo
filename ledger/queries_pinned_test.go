@@ -414,7 +414,7 @@ func TestQueryShelleyStakeSnapshots_PinnedPointUsesItsProtocolVersion(
 
 func shelleyLeafQuery(query any) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
-		Query: &olocalstatequery.ShelleyQuery{Query: query},
+		Query: &olocalstatequery.ShelleyQuery{Era: testQueryEra, Query: query},
 	}
 }
 
@@ -824,6 +824,7 @@ func TestQuery_PinnedPointReachesStakeDelegDeposits(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0x44)
 	seedStakeCertAt(t, db, key, true, 100, 2_000_000)
 	seedStakeCertAt(t, db, key, false, 500, 2_000_000)
@@ -1298,6 +1299,7 @@ func TestQuery_PinnedPointReachesFilteredDelegationsAndVoteDelegatees(
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0x57)
 	pool := repeatedBytes(28, 0xA5)
 	drep := lcommon.Drep{
@@ -1412,15 +1414,30 @@ func proposalsAt(
 	return ret
 }
 
-func TestQueryShelleyGetProposals_PinnedPointAnswersAtThatPoint(
+// TestQueryShelleyGetProposals_PinnedPointAnswersAsItsEpochBegan pins that a
+// pinned point is answered with the proposals and votes as they stood when
+// the point's epoch began, the copy the DRep pulser took at that boundary.
+func TestQueryShelleyGetProposals_PinnedPointAnswersAsItsEpochBegan(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
-	enacted := seedProposalAt(t, db, 0x71, 100)
-	dropped := seedProposalAt(t, db, 0x81, 100)
+	// Epoch e begins at slot 100*e.
+	for epoch := range uint64(7) {
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			epoch*100, epoch, nil, nil, nil, nil,
+			eras.ConwayEraDesc.Id, 1, 100, nil,
+		))
+	}
+	ls.currentEpoch = models.Epoch{EpochId: 6, StartSlot: 600}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(650, repeatedBytes(32, 0x0E)),
+	}, nil))
+	enacted := seedProposalAt(t, db, 0x71, 50)
+	dropped := seedProposalAt(t, db, 0x81, 50)
 	seedProposalAt(t, db, 0x91, 300)
 	voter := repeatedBytes(28, 0x75)
 	require.NoError(t, seedDB(t, db).SetGovernanceVote(t.Context(), &models.GovernanceVote{
@@ -1467,28 +1484,28 @@ func TestQueryShelleyGetProposals_PinnedPointAnswersAtThatPoint(
 		want map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote
 	}{
 		{
-			name: "before any vote",
-			at:   QueryPoint{Slot: 120},
+			name: "vote cast within the epoch",
+			at:   QueryPoint{Slot: 180},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: none, 0x81: none,
 			},
 		},
 		{
 			name: "first vote",
-			at:   QueryPoint{Slot: 200},
+			at:   QueryPoint{Slot: 250},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: yes, 0x81: none,
 			},
 		},
 		{
-			name: "replaced vote, third proposal, expired not dropped",
+			name: "vote replaced and proposal submitted within the epoch",
 			at:   QueryPoint{Slot: 380},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
-				0x71: no, 0x81: none, 0x91: none,
+				0x71: yes, 0x81: none,
 			},
 		},
 		{
-			name: "dropped",
+			name: "dropped at the boundary",
 			at:   QueryPoint{Slot: 450},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: no, 0x91: none,
@@ -1536,9 +1553,19 @@ func drepStates(
 	result any,
 ) olocalstatequery.DRepStateResult {
 	t.Helper()
-	states, ok := result.([]any)[0].(olocalstatequery.DRepStateResult)
-	require.True(t, ok)
-	return states
+	switch reply := result.([]any)[0].(type) {
+	case olocalstatequery.DRepStateResult:
+		return reply
+	case cbor.RawMessage:
+		// Query answers with the ledger's encoding.
+		states := olocalstatequery.DRepStateResult{}
+		_, err := cbor.Decode(reply, &states)
+		require.NoError(t, err)
+		return states
+	default:
+		t.Fatalf("DRep state reply holds %T", reply)
+		return nil
+	}
 }
 
 func TestQueryShelleyDRepState_PinnedPointAnswersAtThatPoint(t *testing.T) {
@@ -1767,6 +1794,7 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0xD8)
 	seedDRepAt(t, db, key, &lcommon.RegistrationDrepCertificate{
 		DrepCredential: lcommon.Credential{
@@ -1776,6 +1804,9 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 		Amount: 500_000_000,
 	}, 500, 5, 500_000_000)
 	seedProposalAt(t, db, 0xA1, 500)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 1000, nil,
+	))
 	hash := repeatedBytes(32, 0x59)
 	seedBlockAtSlot(t, ls, 300, hash)
 	require.NoError(t, db.SetTip(ochainsync.Tip{

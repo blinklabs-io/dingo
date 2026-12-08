@@ -2205,7 +2205,11 @@ func blockResponse(info BlockInfo) BlockResponse {
 		fees = &info.Fees
 	}
 	var slot, epoch, epochSlot, height *uint64
-	if !info.IsGenesis {
+	switch {
+	case info.IsGenesis:
+	case info.IsEpochBoundary:
+		epoch = &info.Epoch
+	default:
 		slot, epoch, epochSlot, height = &info.Slot, &info.Epoch,
 			&info.EpochSlot, &info.Height
 	}

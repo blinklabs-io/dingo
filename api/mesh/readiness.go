@@ -20,6 +20,8 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
+	"github.com/blinklabs-io/dingo/internal/httpcors"
 )
 
 // classifyRoute reports which IndexerDB readiness a Mesh request needs.
@@ -43,11 +45,13 @@ func classifyRoute(r *http.Request) (indexerdb.Kind, bool) {
 func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
-	return apiready.Middleware(
+	return apitracing.Handler(mux, httpcors.Handler(apiready.Middleware(
 		s.config.Ready, classifyRoute,
 		func(w http.ResponseWriter, status int, _ string) {
 			writeJSON(w, status, ErrUnavailable)
 		},
 		mux,
-	)
+	), httpcors.Config{
+		AllowedOrigins: s.config.CORSAllowedOrigins,
+	}), "mesh")
 }

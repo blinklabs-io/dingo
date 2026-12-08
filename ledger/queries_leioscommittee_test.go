@@ -169,6 +169,7 @@ func TestQueryLeiosCommittee_ViaGetCBOR(t *testing.T) {
 	}
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyLeiosCommitteeQuery{},
 			},

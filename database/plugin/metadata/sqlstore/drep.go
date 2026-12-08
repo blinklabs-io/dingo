@@ -533,7 +533,7 @@ func latestDrepEvent(
 ) (drepRestoreEvent, bool, error) {
 	anchorColumns := "'' AS anchor_url, NULL AS anchor_hash"
 	if hasAnchor {
-		anchorColumns = "event.anchor_url, event.anchor_hash"
+		anchorColumns = "COALESCE(event.anchor_url, ''), event.anchor_hash"
 	}
 	var event drepRestoreEvent
 	err := db.QueryRowContext(ctx, `
@@ -1197,6 +1197,41 @@ func (s *Store) GetExpiredDReps(
 	return ret, nil
 }
 
+// GetDrepRetirementSlot implements
+// metadata.MetadataStore.GetDrepRetirementSlot.
+func (s *Store) GetDrepRetirementSlot(
+	credentialTag uint8,
+	credential []byte,
+	txn types.Txn,
+) (uint64, bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, false, err
+	}
+	// latestDrepEvent binds the slot as a signed integer, so MaxInt64 is the
+	// largest bound every dialect accepts.
+	deregistration, found, err := latestDrepEvent(
+		ctx, db, "deregistration_drep", "drep_credential",
+		credentialTag, credential, math.MaxInt64, false,
+	)
+	if err != nil || !found {
+		return 0, false, err
+	}
+	registration, registered, err := latestDrepEvent(
+		ctx, db, "registration_drep", "drep_credential",
+		credentialTag, credential, math.MaxInt64, true,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	if registered && compareCertificatePosition(
+		deregistration.position, registration.position,
+	) <= 0 {
+		return 0, false, nil
+	}
+	return deregistration.position.slot, true, nil
+}
+
 func (s *Store) GetDrepLastRegistrationSlot(
 	credentialTag uint8,
 	credential []byte,
@@ -1251,6 +1286,114 @@ func (s *Store) GetDrepLastRegistrationDeposit(
 		return nil, err
 	}
 	return &deposit, nil
+}
+
+// GetDrepLastCertificateAnchors implements
+// metadata.MetadataStore.GetDrepLastCertificateAnchors.
+func (s *Store) GetDrepLastCertificateAnchors(
+	credentials []models.StakeCredentialRef,
+	txn types.Txn,
+) (map[string]models.DrepCertificateAnchor, error) {
+	ret := make(map[string]models.DrepCertificateAnchor, len(credentials))
+	if len(credentials) == 0 {
+		return ret, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[string]struct{}, len(credentials))
+	unique := make([][]byte, 0, len(credentials))
+	seen := make(map[string]struct{}, len(credentials))
+	for _, ref := range credentials {
+		wanted[ref.MapKey()] = struct{}{}
+		if _, ok := seen[string(ref.Key)]; ok {
+			continue
+		}
+		seen[string(ref.Key)] = struct{}{}
+		unique = append(unique, ref.Key)
+	}
+	// Each credential is bound once per certificate table.
+	chunkSize := max(1, s.dialect.ParameterLimit()/2)
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		args := make([]any, 0, 2*len(chunk))
+		for _, credential := range chunk {
+			args = append(args, credential)
+		}
+		for _, credential := range chunk {
+			args = append(args, credential)
+		}
+		placeholders := bindPlaceholders(len(chunk))
+		// The order matches latestDrepEvent's, and on an equal chain
+		// position a registration wins over an update, as in
+		// deriveDrepStateAtSlot.
+		rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+WITH events AS (
+    SELECT event.credential_tag, event.drep_credential AS credential,
+           COALESCE(event.anchor_url, '') AS anchor_url, event.anchor_hash,
+           event.added_slot, COALESCE(tx.block_index, 0) AS block_index,
+           COALESCE(certs.cert_index, 0) AS cert_index, 0 AS kind,
+           event.id AS event_id
+    FROM registration_drep event
+    LEFT JOIN certs ON certs.id = event.certificate_id
+    LEFT JOIN applied_transaction tx ON tx.tx_id = certs.transaction_id
+    WHERE event.drep_credential IN (`+placeholders+`)
+    UNION ALL
+    SELECT event.credential_tag, event.credential,
+           COALESCE(event.anchor_url, ''), event.anchor_hash,
+           event.added_slot, COALESCE(tx.block_index, 0),
+           COALESCE(certs.cert_index, 0), 1, event.id
+    FROM update_drep event
+    LEFT JOIN certs ON certs.id = event.certificate_id
+    LEFT JOIN applied_transaction tx ON tx.tx_id = certs.transaction_id
+    WHERE event.credential IN (`+placeholders+`)
+),
+ranked AS (
+    SELECT credential_tag, credential, anchor_url, anchor_hash,
+           ROW_NUMBER() OVER (
+               PARTITION BY credential_tag, credential
+               ORDER BY added_slot DESC, block_index DESC, cert_index DESC,
+                        kind ASC, event_id DESC
+           ) AS rn
+    FROM events
+)
+SELECT credential_tag, credential, anchor_url, anchor_hash
+FROM ranked WHERE rn = 1`), args...)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get drep last certificate anchors: %w", err,
+			)
+		}
+		for rows.Next() {
+			var (
+				tag    int64
+				cred   []byte
+				anchor models.DrepCertificateAnchor
+			)
+			if err := rows.Scan(
+				&tag, &cred, &anchor.URL, &anchor.Hash,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if tag < 0 || tag > math.MaxUint8 {
+				rows.Close()
+				return nil, fmt.Errorf("invalid drep credential tag %d", tag)
+			}
+			key := models.NewStakeCredentialRef(uint8(tag), cred).MapKey()
+			if _, ok := wanted[key]; ok {
+				ret[key] = anchor
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ret, nil
 }
 
 func (s *Store) GetDreps(
@@ -1353,6 +1496,12 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 // epoch is the newest epoch starting at or before the registration, read by
 // seeking idx_epoch_start_slot: MAX(epoch_id) over the same range walks the
 // epoch table once per DRep, and the list builds every DRep before LIMIT.
+//
+// A credential that was delegated to but never registered is listed too,
+// flagged unregistered: Blockfrost lists every DRep credential seen on chain.
+// Expiry is the ledger's expiry_epoch, which dormant epochs extend; only a row
+// without one derives it from last activity plus drep_activity. A retired
+// DRep's added_slot is its retirement, which Blockfrost counts as activity.
 const drepPageCTEs = `
 WITH first_seen AS (
     SELECT cred, tag, MIN(slot) AS slot FROM (
@@ -1381,6 +1530,12 @@ last_reg AS (
     WHERE certificate_id IS NOT NULL AND certificate_id != 0
     GROUP BY drep_credential, credential_tag
 ),
+last_dereg AS (
+    SELECT drep_credential AS cred, credential_tag AS tag,
+           MAX(added_slot) AS slot
+    FROM deregistration_drep
+    GROUP BY drep_credential, credential_tag
+),
 special_seen AS (
     SELECT drep_type, MIN(slot) AS slot FROM (
         SELECT drep_type, MIN(added_slot) AS slot
@@ -1405,7 +1560,21 @@ listed AS (
                      WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)
                      ORDER BY start_slot DESC, epoch_id DESC LIMIT 1), 0)
                registration_epoch,
-           NULL predefined
+           -- Only a deregistration certificate that follows the last
+           -- registration retired the DRep; a row made inactive without
+           -- one (catch-up reconciliation) has no retirement epoch.
+           CASE WHEN drep.active OR last_dereg.slot IS NULL
+                     OR last_dereg.slot < COALESCE(last_reg.slot, 0) THEN 0
+                ELSE COALESCE((SELECT epoch_id FROM epoch
+                               WHERE start_slot <= last_dereg.slot
+                               ORDER BY start_slot DESC, epoch_id DESC
+                               LIMIT 1), 0)
+           END retirement_epoch,
+           FALSE unregistered,
+           -- A typed NULL: Postgres resolves the UNION's column types
+           -- branch by branch, and two bare NULLs become text, which the
+           -- predefined rows' integer drep_type cannot follow.
+           CASE WHEN FALSE THEN drep.credential_tag END predefined
     FROM drep
     LEFT JOIN first_seen
       ON first_seen.cred = drep.credential
@@ -1413,15 +1582,29 @@ listed AS (
     LEFT JOIN last_reg
       ON last_reg.cred = drep.credential
      AND last_reg.tag = drep.credential_tag
+    LEFT JOIN last_dereg
+      ON last_dereg.cred = drep.credential
+     AND last_dereg.tag = drep.credential_tag
+    UNION ALL
+    SELECT '', first_seen.cred, NULL, 0, first_seen.slot, first_seen.tag,
+           0, 0, TRUE, first_seen.slot, 0, 0, 0, TRUE,
+           CASE WHEN FALSE THEN first_seen.tag END
+    FROM first_seen
+    WHERE NOT EXISTS (
+        SELECT 1 FROM drep
+        WHERE drep.credential = first_seen.cred
+          AND drep.credential_tag = first_seen.tag
+    )
     UNION ALL
     SELECT '', NULL, NULL, 0, 0, 0, 0, 0, TRUE,
-           slot, 0, 0, drep_type
+           slot, 0, 0, 0, FALSE, drep_type
     FROM special_seen
 ),
 classified AS (
     SELECT *, NOT active retired,
            CASE
              WHEN predefined IS NOT NULL THEN FALSE
+             WHEN unregistered THEN FALSE
              WHEN NOT active THEN FALSE
              WHEN expiry_epoch > 0 THEN expiry_epoch < ?
              WHEN ? THEN COALESCE(NULLIF(last_activity_epoch, 0), registration_epoch) + ? < ?
@@ -1470,9 +1653,12 @@ func (s *Store) GetDrepsPage(
 	countCTEs := ctes
 	amountSelect := ", 0 amount"
 	var amountArgs, adjustmentArgs []any
-	order := " ORDER BY first_seen_slot, id, predefined"
+	// Unregistered rows share id 0 and a NULL predefined, so the credential
+	// breaks their ties; without it pages may repeat or skip a credential.
+	order := " ORDER BY first_seen_slot, id, predefined, credential_tag, credential"
 	if page.Descending {
-		order = " ORDER BY first_seen_slot DESC, id DESC, predefined DESC"
+		order = " ORDER BY first_seen_slot DESC, id DESC, predefined DESC," +
+			" credential_tag DESC, credential DESC"
 	}
 	if page.OrderByAmount {
 		cast := s.pendingCreditCastType()
@@ -1540,8 +1726,10 @@ power_adjustments AS (
 		ctes += `),
 ranked AS (
     SELECT classified.*,
-           COALESCE(account_power.amount, predefined_power.amount, 0)
-             + COALESCE(SUM(power_adjustments.amount), 0) amount
+           CASE WHEN classified.unregistered THEN 0
+                ELSE COALESCE(account_power.amount, predefined_power.amount, 0)
+                       + COALESCE(SUM(power_adjustments.amount), 0)
+           END amount
     FROM classified
     -- Two equality joins rather than one OR join: an OR of the two
     -- shapes cannot be answered from an index, so every DRep would
@@ -1565,14 +1753,18 @@ ranked AS (
              classified.credential_tag, classified.last_activity_epoch,
              classified.expiry_epoch, classified.active,
              classified.first_seen_slot, classified.last_registration_slot,
-             classified.registration_epoch, classified.predefined,
+             classified.registration_epoch,
+             classified.retirement_epoch, classified.unregistered,
+             classified.predefined,
              classified.retired, classified.expired,
              account_power.amount, predefined_power.amount
 ) `
 		amountSelect = ", amount"
-		order = " ORDER BY amount, first_seen_slot, id, predefined"
+		order = " ORDER BY amount, first_seen_slot, id, predefined," +
+			" credential_tag, credential"
 		if page.Descending {
-			order = " ORDER BY amount DESC, first_seen_slot, id, predefined"
+			order = " ORDER BY amount DESC, first_seen_slot, id, predefined," +
+				" credential_tag, credential"
 		}
 	}
 
@@ -1591,7 +1783,7 @@ ranked AS (
 SELECT anchor_url, credential, anchor_hash, id, added_slot,
        credential_tag, last_activity_epoch, expiry_epoch, active,
        first_seen_slot, last_registration_slot, registration_epoch,
-       predefined`+amountSelect+`, COUNT(*) OVER () total_count
+       retirement_epoch, unregistered, predefined`+amountSelect+`, COUNT(*) OVER () total_count
 FROM `+from+where+order+" LIMIT ? OFFSET ?"),
 		pageArgs...,
 	)
@@ -1620,6 +1812,8 @@ FROM `+from+where+order+" LIMIT ? OFFSET ?"),
 			&row.FirstSeenSlot,
 			&row.LastRegistrationSlot,
 			&row.RegistrationEpoch,
+			&row.RetirementEpoch,
+			&row.Unregistered,
 			&predefined,
 			&amount,
 			&total,
@@ -1691,6 +1885,42 @@ SELECT drep_type, MIN(slot) AS slot FROM (
 		ret[uint64(drepType)] = uint64(slot)
 	}
 	return ret, rows.Err()
+}
+
+// IsDrepDelegationTarget reports whether any vote-delegation certificate
+// names the credential as its DRep. Each probe seeks the table's drep index.
+func (s *Store) IsDrepDelegationTarget(
+	credentialTag uint8,
+	credential []byte,
+	txn types.Txn,
+) (bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	const query = `
+SELECT CASE WHEN
+    EXISTS (SELECT 1 FROM vote_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM stake_vote_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM vote_registration_delegation
+            WHERE drep = ? AND drep_type = ?)
+ OR EXISTS (SELECT 1 FROM stake_vote_registration_delegation
+            WHERE drep = ? AND drep_type = ?)
+THEN 1 ELSE 0 END`
+	var found int
+	if err := db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(query),
+		credential, credentialTag,
+		credential, credentialTag,
+		credential, credentialTag,
+		credential, credentialTag,
+	).Scan(&found); err != nil {
+		return false, fmt.Errorf("check drep delegation target: %w", err)
+	}
+	return found == 1, nil
 }
 
 func (s *Store) DeactivateDreps(

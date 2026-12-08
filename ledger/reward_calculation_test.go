@@ -7694,7 +7694,7 @@ func settleRewardCredits(t *testing.T, ls *LedgerState) {
 	txn := ls.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		for _, ref := range credited {
-			if err := ls.foldRewardCreditFor(context.Background(), txn, ref.Tag, ref.Key); err != nil {
+			if err := ls.foldRewardCreditFor(context.Background(), txn, ref.Tag, ref.Key, 0); err != nil {
 				return err
 			}
 		}
@@ -9621,6 +9621,8 @@ func TestApplyStakeRewardsEpochZeroGenesisPerformance(t *testing.T) {
 		require.NoError(t, db.SetTip(ochainsync.Tip{
 			Point: ocommon.NewPoint(boundary, hash),
 		}, nil))
+		// The query is answered in the era the published state names.
+		ls.publishSnapshotsLocked()
 		result, err := ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
 		require.NoError(t, err)
 		dist := decodeStakeDistributionResult(t, result)
@@ -10945,6 +10947,8 @@ func TestApplyStakeRewardsConwayGenesisPerformance(t *testing.T) {
 		require.NoError(t, db.SetTip(ochainsync.Tip{
 			Point: ocommon.NewPoint(boundary, hash),
 		}, nil))
+		// The query is answered in the era the published state names.
+		ls.publishSnapshotsLocked()
 		result, err := ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
 		require.NoError(t, err)
 		dist := decodeStakeDistributionResult(t, result)

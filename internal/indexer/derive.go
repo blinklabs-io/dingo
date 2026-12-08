@@ -722,6 +722,11 @@ func (d *Deriver) transition(
 	newEpoch, boundary uint64,
 ) (lcommon.ProtocolParameters, eras.EraDesc, []uint, error) {
 	working, workingEra := pparams, from
+	// A source-era update can raise the major version at the same boundary
+	// as the era hop, so the change is measured from the parameters in force
+	// before that update, not from the updated ones. The update rewrites the
+	// parameters in place, so the version is copied out first.
+	priorMajor, priorErr := protocolVersionMajor(pparams)
 	if from.Id != eras.ByronEraDesc.Id {
 		if pparams == nil {
 			return nil, from, nil, fmt.Errorf(
@@ -752,11 +757,11 @@ func (d *Deriver) transition(
 			if err := d.setPParams(txn, translated, boundary, newEpoch, id); err != nil {
 				return nil, from, nil, err
 			}
-			if majorChanged(working, translated) {
-				if v, err := epochengine.GetProtocolVersion(translated); err == nil {
-					majors = append(majors, v.Major)
-				}
+			major, err := protocolVersionMajor(translated)
+			if err == nil && priorErr == nil && major != priorMajor {
+				majors = append(majors, major)
 			}
+			priorMajor, priorErr = major, err
 			working = translated
 		}
 		if err := d.translateGovernance(ctx, txn, workingEra.Id, id); err != nil {
@@ -844,6 +849,14 @@ func majorChanged(before, after lcommon.ProtocolParameters) bool {
 	a, errA := epochengine.GetProtocolVersion(before)
 	b, errB := epochengine.GetProtocolVersion(after)
 	return errA == nil && errB == nil && a.Major != b.Major
+}
+
+func protocolVersionMajor(pp lcommon.ProtocolParameters) (uint, error) {
+	v, err := epochengine.GetProtocolVersion(pp)
+	if err != nil {
+		return 0, err
+	}
+	return v.Major, nil
 }
 
 func protocolMajor(pp lcommon.ProtocolParameters) uint {

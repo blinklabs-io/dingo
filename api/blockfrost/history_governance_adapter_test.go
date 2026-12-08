@@ -1470,3 +1470,245 @@ FROM governance_vote WHERE id = ?`, voteID)
 		})
 	}
 }
+
+// A credential that was delegated to but never registered has no drep row.
+// It is served, as Blockfrost serves it, under the credential type the
+// delegation named, but not as active: the ledger never registered it.
+func TestNodeAdapterDRepDelegatedButNeverRegistered(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	hash := bytes32of(28, 0xd5)
+	_, err := fx.raw.Exec(
+		`INSERT INTO stake_vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 1, 100)`,
+		bytes32of(28, 0x01), hash,
+	)
+	require.NoError(t, err)
+
+	legacy := DRepCredential{ID: "drep1legacy", Hash: hash}
+	info, err := fx.adapter.DRep(ctx, legacy)
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1legacy", Hex: hexOf(hash), Amount: "0",
+		HasScript: true,
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1cip129", Hash: hash, CIP129: true,
+		CredentialTagKnown: true, HasScript: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "23"+hexOf(hash), info.Hex)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: hash, CredentialTagKnown: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the key DRep with this hash was never named")
+
+	updates, total, err := fx.adapter.DRepUpdates(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, updates)
+	votes, total, err := fx.adapter.DRepVotes(ctx, legacy, asc)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, votes)
+	_, err = fx.adapter.DRepMetadata(ctx, legacy)
+	assert.ErrorIs(t, err, ErrDRepNotFound)
+	delegators, total, err := fx.adapter.DRepDelegators(
+		ctx, legacy, asc,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, delegators)
+
+	keyHash := bytes32of(28, 0xd6)
+	_, err = fx.raw.Exec(
+		`INSERT INTO vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, 0, 100)`,
+		bytes32of(28, 0x02), keyHash,
+	)
+	require.NoError(t, err)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{ID: "drep1key", Hash: keyHash})
+	require.NoError(t, err)
+	assert.Equal(t, DRepInfo{
+		DRepID: "drep1key", Hex: hexOf(keyHash), Amount: "0",
+	}, info)
+	info, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "drep1keycip129", Hash: keyHash, CIP129: true,
+		CredentialTagKnown: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "22"+hexOf(keyHash), info.Hex)
+	assert.False(t, info.HasScript)
+	_, err = fx.adapter.DRep(ctx, DRepCredential{
+		ID: "x", Hash: keyHash, CredentialTagKnown: true, HasScript: true,
+	})
+	assert.ErrorIs(t, err, ErrDRepNotFound, "the script DRep with this hash was never named")
+}
+
+// A DRep that registered and later retired keeps its registration epoch as
+// active_epoch, while last_active_epoch is the epoch it retired in.
+func TestNodeAdapterDRepRetiredKeepsRegistrationEpoch(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	// Registered in epoch 0 (slot 100), retired in epoch 1 (slot 100000).
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 100000, "500000000")
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 100000,
+	}))
+	registration, err := fx.adapter.ledgerState.SlotToEpoch(100)
+	require.NoError(t, err)
+	retirement, err := fx.adapter.ledgerState.SlotToEpoch(100000)
+	require.NoError(t, err)
+	require.Less(t, registration.EpochId, retirement.EpochId)
+
+	info, err := fx.adapter.DRep(ctx, DRepCredential{ID: "drep1retired", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	assert.False(t, info.Active)
+	require.NotNil(t, info.ActiveEpoch)
+	assert.Equal(t, registration.EpochId, *info.ActiveEpoch)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, retirement.EpochId, *info.LastActiveEpoch)
+}
+
+// A DRep made inactive without a deregistration certificate, as Mithril
+// catch-up reconciliation does, has no retirement epoch: its drep row's
+// added_slot is its last registration or update, not a retirement.
+func TestNodeAdapterDRepDeactivatedWithoutCertificate(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+	// Registered in epoch 0 (slot 100), updated in epoch 1 (slot 100000),
+	// then deactivated with no deregistration certificate.
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	fx.addDRepCert(t, "update_drep", "credential", 0xe2, 100000, nil)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 100000,
+	}))
+	registration, err := fx.adapter.ledgerState.SlotToEpoch(100)
+	require.NoError(t, err)
+	update, err := fx.adapter.ledgerState.SlotToEpoch(100000)
+	require.NoError(t, err)
+	require.Less(t, registration.EpochId, update.EpochId)
+
+	info, err := fx.adapter.DRep(ctx, DRepCredential{ID: "drep1inactive", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.True(t, info.Retired)
+	require.NotNil(t, info.LastActiveEpoch)
+	assert.Equal(t, registration.EpochId, *info.LastActiveEpoch,
+		"the update slot is not a retirement")
+
+	items, _, err := fx.adapter.DReps(ctx, DRepListParams{
+		Pagination: PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	})
+	require.NoError(t, err)
+	var found bool
+	for _, item := range items {
+		if item.Hex != hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd1)...)) {
+			continue
+		}
+		found = true
+		require.NotNil(t, item.LastActiveEpoch)
+		assert.Equal(t, registration.EpochId, *item.LastActiveEpoch)
+	}
+	assert.True(t, found)
+}
+
+// setDRepCertAnchor gives the DRep certificate at slot in table an anchor.
+func setDRepCertAnchor(
+	t *testing.T,
+	raw *sql.DB,
+	table string,
+	slot uint64,
+	url string,
+	hash []byte,
+) {
+	t.Helper()
+	result, err := raw.Exec(
+		`UPDATE `+table+` SET anchor_url = ?, anchor_hash = ? WHERE added_slot = ?`,
+		url, hash, slot,
+	)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "the certificate row exists")
+}
+
+func TestNodeAdapterDRepMetadataFromCertificatesAndSiblingSources(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	meta := fx.adapter.db().Metadata()
+
+	// A retired DRep: the ledger row keeps no anchor, while its update
+	// certificate carried the anchor in force when it retired.
+	const retiredURL = "https://example.com/retired.json"
+	retiredDoc := []byte(`{"retired":true}`)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd1), Active: false, AddedSlot: 300,
+	}))
+	fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, "500000000")
+	setDRepCertAnchor(t, fx.raw, "registration_drep", 100,
+		"https://example.com/first.json", fill32(0x71))
+	fx.addDRepCert(t, "update_drep", "credential", 0xe2, 200, nil)
+	setDRepCertAnchor(t, fx.raw, "update_drep", 200, retiredURL, fill32(0x72))
+	fx.addDRepCert(t, "deregistration_drep", "drep_credential", 0xe3, 300, "500000000")
+
+	// An active DRep whose document was fetched under its registration
+	// certificate, while the same anchor's drep-source row failed.
+	const activeURL = "https://example.com/active.json"
+	activeDoc := []byte(`{"active":true}`)
+	require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+		Credential: bytes32of(28, 0xd4), Active: true, AddedSlot: 400,
+		AnchorURL: activeURL, AnchorHash: fill32(0x74),
+	}))
+	cert := fx.addCert(t, fill32(0xe4), 400, 0, 0xe4)
+	_, err := fx.raw.Exec(
+		`INSERT INTO registration_drep (drep_credential, credential_tag, certificate_id, added_slot, anchor_url, anchor_hash) VALUES (?, 0, ?, 400, ?, ?)`,
+		bytes32of(28, 0xd4), cert, activeURL, fill32(0x74),
+	)
+	require.NoError(t, err)
+
+	_, err = meta.EnsureOffchainMetadataPointers(ctx, time.Now(), nil)
+	require.NoError(t, err)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrepUpdate, retiredURL,
+		models.OffchainMetadataStatusFetched, "", retiredDoc)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrep, activeURL,
+		models.OffchainMetadataStatusFailed, models.OffchainFetchErrHashMismatch, nil)
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceDrepRegistration, activeURL,
+		models.OffchainMetadataStatusFetched, "", activeDoc)
+
+	retired, err := fx.adapter.DRepMetadata(ctx, DRepCredential{ID: "retired", Hash: bytes32of(28, 0xd1)})
+	require.NoError(t, err)
+	assert.Equal(t, retiredURL, retired.URL)
+	assert.Equal(t, hexOf(fill32(0x72)), retired.Hash)
+	assert.Nil(t, retired.Error)
+	require.NotNil(t, retired.Bytes)
+	assert.Equal(t, "\\x"+hexOf(retiredDoc), *retired.Bytes)
+
+	active, err := fx.adapter.DRepMetadata(ctx, DRepCredential{ID: "active", Hash: bytes32of(28, 0xd4)})
+	require.NoError(t, err)
+	assert.Nil(t, active.Error, "a fetched copy outranks the failed one")
+	require.NotNil(t, active.Bytes)
+	assert.Equal(t, "\\x"+hexOf(activeDoc), *active.Bytes)
+
+	items, _, err := fx.adapter.DReps(ctx, DRepListParams{
+		Pagination: PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	})
+	require.NoError(t, err)
+	byHex := map[string]*DRepMetadataInfo{}
+	for _, item := range items {
+		byHex[item.Hex] = item.Metadata
+	}
+	retiredItem := byHex[hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd1)...))]
+	require.NotNil(t, retiredItem)
+	assert.Equal(t, retiredURL, retiredItem.URL)
+	assert.JSONEq(t, string(retiredDoc), string(retiredItem.JSONMetadata))
+	activeItem := byHex[hexOf(append([]byte{cip129DRepHeader(false)}, bytes32of(28, 0xd4)...))]
+	require.NotNil(t, activeItem)
+	assert.Equal(t, activeURL, activeItem.URL)
+	assert.JSONEq(t, string(activeDoc), string(activeItem.JSONMetadata))
+}

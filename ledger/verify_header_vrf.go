@@ -80,6 +80,7 @@ func headerVrfKeyFromBodyCbor(
 func headerVrfResultFromBodyCbor(
 	header ledger.BlockHeader,
 ) (lcommon.VrfResult, bool, error) {
+	header = unwrapDijkstraHeader(header)
 	var (
 		bodyCbor []byte
 		index    int
@@ -152,6 +153,7 @@ func headerNonceVrfResultFromBodyCbor(
 }
 
 func headerBodyCbor(header ledger.BlockHeader) ([]byte, bool) {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *shelley.ShelleyBlockHeader:
 		return h.Body.Cbor(), true
@@ -268,6 +270,7 @@ func headerWithVrfKeyAndResult(
 	vrfKey []byte,
 	vrfResult lcommon.VrfResult,
 ) ledger.BlockHeader {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *shelley.ShelleyBlockHeader:
 		clone := *h
@@ -313,6 +316,7 @@ func headerWithNonceVrfResult(
 	header ledger.BlockHeader,
 	vrfResult lcommon.VrfResult,
 ) ledger.BlockHeader {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *shelley.ShelleyBlockHeader:
 		clone := *h

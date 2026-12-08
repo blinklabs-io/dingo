@@ -1563,7 +1563,7 @@ func validateLeiosEndorserBlockBinding(
 	header lcommon.BlockHeader,
 	data *leiosEndorserBlockData,
 ) error {
-	dijkstraHeader, ok := header.(*gdijkstra.DijkstraBlockHeader)
+	dijkstraHeader, ok := underlyingDijkstraHeader(header)
 	if !ok {
 		return fmt.Errorf(
 			"%w: header has no Leios announcement",

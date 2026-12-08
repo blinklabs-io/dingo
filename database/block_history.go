@@ -43,8 +43,8 @@ func BlockHistoryRetained(
 }
 
 // PoolBlockHistoryRetained is BlockHistoryRetained for a list of one stake
-// pool's blocks. A pool never produced a Byron block, so the Byron blocks a
-// backfill leaves unindexed do not make such a list incomplete; pruned and
+// pool's blocks. A pool never produced a Byron block, so Byron blocks missing
+// from block_nonce do not make such a list incomplete; pruned and
 // unbackfilled history still does.
 func PoolBlockHistoryRetained(
 	meta metadata.MetadataStore,
@@ -104,9 +104,10 @@ func blockHistoryRetained(
 		if startSlot >= floor {
 			return true, nil
 		}
-		// The backfill writes no row for Byron blocks, so a range reaching
-		// below the first indexed epoch cannot be told apart from one with
-		// no blocks and must not be reported as complete.
+		// A backfilled database can lack the rows of Byron blocks, which
+		// carry no nonce, so a range reaching below the first indexed epoch
+		// cannot be told apart from one with no blocks and must not be
+		// reported as complete.
 		if backfilled && !skipUnindexedByron {
 			return false, nil
 		}

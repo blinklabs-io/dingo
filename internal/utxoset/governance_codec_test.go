@@ -56,3 +56,42 @@ func TestGovernanceRowsDecodeAbsentBytesAsNil(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, vote.AnchorHash)
 }
+
+// A resignation row reads back with its anchor, an 8-byte row is one without
+// an anchor, and a value too long for a bare slot but too short for the
+// anchor's data hash is malformed.
+func TestResignRowsRoundTripTheirAnchor(t *testing.T) {
+	t.Parallel()
+	anchored := models.ResignCommitteeCold{
+		ColdCredentialTag: 1,
+		ColdCredential:    bytes.Repeat([]byte{0xc3}, 28),
+		AnchorURL:         "https://example.com/resign.txt",
+		AnchorHash:        bytes.Repeat([]byte{0x5a}, 32),
+		AddedSlot:         74_090,
+	}
+	key := resignRowKey(anchored)
+	value := encodeResign(anchored)
+	require.Len(t, value, 8+32+len(anchored.AnchorURL))
+	got, err := decodeResign(key, value)
+	require.NoError(t, err)
+	require.Equal(t, anchored, got)
+
+	bare := anchored
+	bare.AnchorURL, bare.AnchorHash = "", nil
+	value = encodeResign(bare)
+	require.Len(t, value, 8)
+	got, err = decodeResign(key, value)
+	require.NoError(t, err)
+	require.Equal(t, bare, got)
+
+	for n := 9; n < 8+32; n++ {
+		_, err := decodeResign(key, make([]byte, n))
+		require.ErrorIs(t, err, errMalformedCommittee, "length %d", n)
+	}
+	got, err = decodeResign(key, make([]byte, 8+32))
+	require.NoError(t, err)
+	require.Equal(t, make([]byte, 32), got.AnchorHash)
+	require.Empty(t, got.AnchorURL)
+	_, err = decodeResign(key[:1], value)
+	require.ErrorIs(t, err, errMalformedCommittee)
+}

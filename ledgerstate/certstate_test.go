@@ -1776,9 +1776,9 @@ func TestParseGovActionStateRequiresThirtyTwoByteAnchorHash(t *testing.T) {
 			}
 			data, err := cbor.Encode([]any{
 				[]any{bytes.Repeat([]byte{0x01}, 32), uint64(0)},
-				[]any{},
-				[]any{},
-				[]any{},
+				map[uint64]uint64{},
+				map[uint64]uint64{},
+				map[uint64]uint64{},
 				[]any{uint64(0), []byte{}, []any{uint64(6)}, anchor},
 				uint64(0),
 				uint64(0),

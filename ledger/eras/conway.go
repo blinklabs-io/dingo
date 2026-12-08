@@ -33,6 +33,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
@@ -150,13 +151,18 @@ func CalculateEtaVConway(
 		}
 		prevBlockNonce = tmpNonce
 	}
-	h, ok := block.Header().(*conway.ConwayBlockHeader)
-	if !ok {
+	var vrfOutput []byte
+	switch h := block.Header().(type) {
+	case *conway.ConwayBlockHeader:
+		vrfOutput = h.Body.VrfResult.Output
+	case *dijkstra.DijkstraBlockHeader:
+		vrfOutput = h.Body.VrfResult.Output
+	default:
 		return nil, errors.New("unexpected block type")
 	}
 	// Praos (Babbage+) uses domain separation + double hash,
 	// unlike TPraos which uses the raw VRF output directly.
-	vrfNonce := praosVRFNonceValue(h.Body.VrfResult.Output)
+	vrfNonce := praosVRFNonceValue(vrfOutput)
 	tmpNonce, err := CombineNonceBytes(
 		prevBlockNonce,
 		vrfNonce,
@@ -219,36 +225,41 @@ func ValidateTxConway(
 	// Validate TX through ledger validation rules (Phase-1).
 	// These must run even for isValid=false transactions, which still
 	// require valid structure, fees, and UTxO references for collateral.
-	errs := []error{}
+	var failures []rankedRuleFailure
 	for _, validationRule := range conwayValidationRules(ls) {
 		err = validationRule.validationFunc(tx, slot, ls, pp)
 		if err != nil {
-			errs = append(
-				errs,
-				semanticRuleValidationErrorFor(fmt.Errorf(
+			failures = append(failures, rankedRuleFailure{
+				rank: conwayRuleRank(validationRule.index),
+				err: fmt.Errorf(
 					"conway utxo validation rule %d: %w",
 					validationRule.index,
-					err,
-				)),
-			)
+					conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
+				),
+			})
 		}
 	}
 	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"conway parameter-change validation: %w", err,
-			)),
-		)
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(
+				lcommon.UtxoValidationRuleProposalProcedures,
+			),
+			err: fmt.Errorf("conway parameter-change validation: %w", err),
+		})
 	}
 	if err := ValidateTxFeeConway(tx, ls, tmpPparams); err != nil &&
-		(!isInputResolutionError(err) || len(errs) == 0) {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"conway fee validation: %w", err,
-			)),
-		)
+		(!isInputResolutionError(err) || len(failures) == 0) {
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(lcommon.UtxoValidationRuleFeeTooSmall),
+			err:  fmt.Errorf("conway fee validation: %w", err),
+		})
+	}
+	badInputs := badInputKeys(failures)
+	errs := make([]error, 0, len(failures))
+	for _, err := range sortRuleFailures(failures) {
+		if err = withoutReportedBadInputs(err, badInputs); err != nil {
+			errs = append(errs, semanticRuleValidationErrorFor(err))
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

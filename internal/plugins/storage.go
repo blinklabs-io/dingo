@@ -41,9 +41,12 @@ type StorageSelections struct {
 	// IndexerDB keeps a client/server API database in place as IndexerDB
 	// and selects the provider-owned consensus namespace beside it.
 	IndexerDB bool
-	Blob      plugin.Selection
-	Immutable plugin.Selection
-	Metadata  plugin.Selection
+	// IndexerProfile names a partial IndexerDB whose provider-owned namespace
+	// must remain separate from the full API and consensus stores.
+	IndexerProfile string
+	Blob           plugin.Selection
+	Immutable      plugin.Selection
+	Metadata       plugin.Selection
 }
 
 // ImmutableSelection returns the effective provider and its configuration.
@@ -256,8 +259,14 @@ func IndexerMetadataSelection(
 		delete(cfg, "dataDir")
 		if dataDir != "" {
 			indexerDir = filepath.Join(dataDir, IndexerDirName)
+			if selections.IndexerProfile != "" {
+				indexerDir = filepath.Join(
+					indexerDir,
+					selections.IndexerProfile,
+				)
+			}
 		}
-	} else if !selections.IndexerDB {
+	} else if !selections.IndexerDB && selections.IndexerProfile == "" {
 		return plugin.Selection{}, "", fmt.Errorf(
 			"the %s IndexerDB needs the consensus store in its own "+
 				"namespace: the storage selection does not select it",
@@ -282,6 +291,9 @@ func ResolveIndexerMetadata(
 	if err != nil {
 		return nil, err
 	}
+	if selections.IndexerProfile != "" {
+		ctx = metadata.WithIndexerProfile(ctx, selections.IndexerProfile)
+	}
 	store, err := plugin.Resolve[metadata.MetadataStore](
 		ctx,
 		host,
@@ -301,6 +313,13 @@ func ResolveIndexerMetadata(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("resolve indexer metadata storage: %w", err)
+	}
+	if selections.IndexerProfile != "" &&
+		!metadata.IndexerProfileAccepted(ctx) {
+		return nil, fmt.Errorf(
+			"metadata provider %q does not support IndexerDB profiles",
+			selection.Provider,
+		)
 	}
 	return store, nil
 }
@@ -348,6 +367,7 @@ func OpenIndexerDatabase(
 	cfg := *dbConfig
 	cfg.Role = database.RoleIndexer
 	cfg.StorageMode = "api"
+	cfg.IndexerProfile = selections.IndexerProfile
 	cfg.PromRegistry = deps.PromRegistry
 	blocks, err := database.NewIndexerBlobStore(consensus.Blob(), store)
 	if err != nil {

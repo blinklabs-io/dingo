@@ -1015,7 +1015,13 @@ type LedgerStateConfig struct {
 	Network string
 	// DijkstraBlsProofDomain selects the network's pool-registration proof
 	// domain. Zero retains the IETF proof domain.
-	DijkstraBlsProofDomain        lcommon.DijkstraBlsProofDomain
+	DijkstraBlsProofDomain lcommon.DijkstraBlsProofDomain
+	// DijkstraBlsKeyEncoding selects the network's pool-registration key
+	// encoding. Zero retains the current uncompressed encoding.
+	DijkstraBlsKeyEncoding lcommon.DijkstraBlsKeyEncoding
+	// DijkstraHeaderHashEncoding selects the network's Dijkstra header
+	// identity. Zero retains the current body-and-signature identity.
+	DijkstraHeaderHashEncoding    lcommon.DijkstraHeaderHashEncoding
 	BlockfetchRequestRangeFunc    BlockfetchRequestRangeFunc
 	RejectBlockDecodeCacheFunc    func(uint, []byte)
 	PeersWithBlockFunc            PeersWithBlockFunc
@@ -1282,6 +1288,16 @@ type LedgerStateConfig struct {
 	// instead of waiting for allowedQueuedHeaders. The header queue capacity
 	// (chain.MaxQueuedHeaders) is unchanged. Off by default.
 	BlockfetchLowWatermarkEnabled bool
+}
+
+// DijkstraHeaderHashEncoding returns the immutable block identity selected for
+// this chain to protocol consumers that decode headers before ledger views are
+// acquired.
+func (ls *LedgerState) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	if ls == nil {
+		return lcommon.DijkstraHeaderHashBodyAndSignature
+	}
+	return ls.config.DijkstraHeaderHashEncoding
 }
 
 // EndorserBlockProviderFunc returns the complete set of standalone
@@ -1885,6 +1901,12 @@ type LedgerState struct {
 	// true when the request's own terminal event released it, false when a
 	// teardown did and its terminal event is still to come.
 	blockfetchUnboundReleases map[chan struct{}]bool
+	// blockfetchPrefetchDispatching holds the entries of pre-queued requests
+	// whose dispatch is outside chainsyncBlockfetchMutex. Such a request is
+	// outstanding with the peer yet owned by no batch, so a teardown that
+	// finds no active request must leave its entry in place (see
+	// releaseBlockfetchRequestLocked).
+	blockfetchPrefetchDispatching map[chan struct{}]struct{}
 	// blockfetchReleasedRequestIds holds, per connection key, requests a
 	// teardown released while they were still outstanding with the peer.
 	// Each is removed when its own terminal event arrives, which then
@@ -13934,7 +13956,12 @@ func blockPrevHash(block models.Block) ([]byte, error) {
 	return prevHash, nil
 }
 
-// GetIntersectPoint returns the intersect between the specified points and the current chain
+// GetIntersectPoint returns the matching point with the highest slot among
+// points that is on the current chain, or nil when none is. The order of
+// points does not matter. The origin point matches only when no other point
+// does. On an empty chain it returns the origin for any points.
+//
+// ChainSync answers FindIntersect with GetFirstIntersectPoint instead.
 func (ls *LedgerState) GetIntersectPoint(
 	ctx context.Context,
 	points []ocommon.Point,
@@ -13948,10 +13975,9 @@ func (ls *LedgerState) GetIntersectPoint(
 		return &ret, nil
 	}
 	var ret ocommon.Point
-	var err error
 	foundOrigin := false
 	txn := ls.ledgerDB().Begin(ctx, false)
-	err = ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
 		for _, point := range points {
 			// Ignore points with a slot later than our current tip
 			if point.Slot > tip.Point.Slot {
@@ -13966,39 +13992,13 @@ func (ls *LedgerState) GetIntersectPoint(
 				foundOrigin = true
 				continue
 			}
-			// The point comes from an untrusted peer, so membership is
-			// resolved from the block's metadata key alone. A block read by
-			// point loads the whole body and can fall through to a Bark
-			// archive, which a peer could trigger once per point.
-			if _, err = database.BlockBlobKeyToPoint(
-				types.BlockBlobKey(point.Slot, point.Hash),
-			); err != nil {
-				return fmt.Errorf(
-					"failed to get block: parsing block key: %w", err,
-				)
-			}
-			blockID, err := database.BlockIDByPointMetadataTxn(
-				dbadapter.Unwrap(txn),
-				point,
-			)
+			onChain, err := ls.intersectPointOnChainTxn(txn, point)
 			if err != nil {
-				if errors.Is(err, models.ErrBlockNotFound) {
-					continue
-				}
-				return fmt.Errorf("failed to get block: %w", err)
+				return err
 			}
-			onPrimary, err := ls.primaryChainContainsBlockIDTxn(
-				blockID,
-				point,
-				txn,
-			)
-			if err != nil {
-				return fmt.Errorf("check block on primary chain: %w", err)
-			}
-			if !onPrimary {
+			if !onChain {
 				continue
 			}
-			// Update return value
 			ret.Slot = point.Slot
 			ret.Hash = point.Hash
 		}
@@ -14011,6 +14011,86 @@ func (ls *LedgerState) GetIntersectPoint(
 		return &ret, nil
 	}
 	return nil, nil
+}
+
+// GetFirstIntersectPoint returns the first point of points, in the caller's
+// order, that is on the current chain, or nil when none is. The origin point
+// is always on the chain. On an empty chain it returns the origin for any
+// points.
+//
+// This is the ChainSync FindIntersect rule of the reference node, whose
+// server moves its follower to the first listed point found on its chain
+// for node-to-node and node-to-client alike: a client that lists an older
+// point before a newer one intersects at the older one.
+func (ls *LedgerState) GetFirstIntersectPoint(
+	ctx context.Context,
+	points []ocommon.Point,
+) (*ocommon.Point, error) {
+	tip := ls.loadTipSnapshot().currentTip
+	if tip.Point.Slot == 0 && len(tip.Point.Hash) == 0 {
+		var ret ocommon.Point
+		return &ret, nil
+	}
+	var ret *ocommon.Point
+	txn := ls.ledgerDB().Begin(ctx, false)
+	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+		for _, point := range points {
+			if point.Slot > tip.Point.Slot {
+				continue
+			}
+			if point.Slot == 0 && len(point.Hash) == 0 {
+				ret = &ocommon.Point{}
+				return nil
+			}
+			onChain, err := ls.intersectPointOnChainTxn(txn, point)
+			if err != nil {
+				return err
+			}
+			if onChain {
+				ret = &ocommon.Point{Slot: point.Slot, Hash: point.Hash}
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ret, nil
+}
+
+// intersectPointOnChainTxn reports whether a non-origin point names a block
+// on the primary chain.
+func (ls *LedgerState) intersectPointOnChainTxn(
+	txn ledgerdb.Txn,
+	point ocommon.Point,
+) (bool, error) {
+	// The point comes from an untrusted peer, so membership is resolved
+	// from the block's metadata key alone. A block read by point loads the
+	// whole body and can fall through to a Bark archive, which a peer could
+	// trigger once per point.
+	if _, err := database.BlockBlobKeyToPoint(
+		types.BlockBlobKey(point.Slot, point.Hash),
+	); err != nil {
+		return false, fmt.Errorf(
+			"failed to get block: parsing block key: %w", err,
+		)
+	}
+	blockID, err := database.BlockIDByPointMetadataTxn(
+		dbadapter.Unwrap(txn),
+		point,
+	)
+	if err != nil {
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get block: %w", err)
+	}
+	onPrimary, err := ls.primaryChainContainsBlockIDTxn(blockID, point, txn)
+	if err != nil {
+		return false, fmt.Errorf("check block on primary chain: %w", err)
+	}
+	return onPrimary, nil
 }
 
 // GetChainFromPoint returns a ChainIterator starting at the specified point. If inclusive is true, the iterator

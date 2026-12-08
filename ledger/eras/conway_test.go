@@ -30,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -37,6 +39,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/blinklabs-io/plutigo/builtin"
@@ -46,6 +49,27 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCalculateEtaVConwayAcceptsLeiosDijkstraHeader(t *testing.T) {
+	raw := testutil.ExtendConwayHeaderWithLeios(
+		t,
+		testutil.BuildDecodableConwayBlockBytes(t, 42, 7),
+	)
+	block, err := models.DecodeConwayBlock(raw)
+	require.NoError(t, err)
+	prev := bytes.Repeat([]byte{0x42}, 32)
+
+	got, err := CalculateEtaVConway(nil, prev, block)
+	require.NoError(t, err)
+	want, err := CombineNonceBytes(
+		prev,
+		praosVRFNonceValue(
+			block.Header().(*dijkstra.DijkstraBlockHeader).Body.VrfResult.Output,
+		),
+	)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
 
 // The phase-2 fixtures supply script inputs and protocol parameters. Run the
 // production redeemer and execution checks without the other UTXOW rules.
@@ -3193,9 +3217,11 @@ func TestValidateTxConwayGenuinelyMissingReferenceInputStillRejected(
 		}(),
 	)
 	require.Error(t, err)
-	var referenceInput lcommon.ReferenceInputResolutionError
-	require.ErrorAs(t, err, &referenceInput)
-	assert.Contains(t, err.Error(), referenceID.String())
+	var badInputs shelley.BadInputsUtxoError
+	require.ErrorAs(t, err, &badInputs)
+	require.Len(t, badInputs.Inputs, 1)
+	assert.Equal(t, referenceID, badInputs.Inputs[0].Id())
+	assert.NotErrorIs(t, err, lcommon.ErrReferenceInputResolution)
 }
 
 // TestValidateTxConwayGenuinelyUnbalancedStillRejected is the negative case for

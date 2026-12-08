@@ -376,7 +376,29 @@ func (c *indexerMeshChain) Tip() ochainsync.Tip {
 // no UTxO, datum or transaction rows to read.
 func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 	if n.indexerDB == nil {
-		return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
+		datumEnabled := n.storageFeatureEnabled(
+			plugin.StorageFeatureDatumIndex,
+		)
+		txEnabled := n.storageFeatureEnabled(
+			plugin.StorageFeatureTxHistoryBackfill,
+		)
+		if !datumEnabled && !txEnabled {
+			return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
+		}
+		backfill := n.storageFeatureBackfill.Load()
+		ready := func(kind utxorpc.ReadinessKind) (bool, error) {
+			if backfill == nil {
+				return false, nil
+			}
+			return backfill.readiness(kind)
+		}
+		return utxorpc.NewFeatureLedgerQueryDatabase(
+			n.ledgerState,
+			n.datumIndexDB,
+			datumEnabled,
+			txEnabled,
+			ready,
+		)
 	}
 	return utxorpc.NewIndexerQueryDatabase(
 		n.indexerDB, n.indexerStore, n.apiReadiness(),

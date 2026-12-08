@@ -72,3 +72,10 @@ type OffchainMetadata struct {
 	FetchAttempts  uint
 	LastHTTPStatus uint
 }
+
+// OffchainMetadataPointer is an on-chain (URL, hash) pointer to an off-chain
+// document.
+type OffchainMetadataPointer struct {
+	URL  string
+	Hash []byte
+}
