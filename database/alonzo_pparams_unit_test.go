@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
@@ -403,40 +404,117 @@ func alonzoRowCbor(t *testing.T, dataDir string) []byte {
 	return stored
 }
 
-// TestRepairAlonzoPParamsUnitRefusesRowThatDoesNotRoundTrip pins the one
-// repair property the rest of the suite cannot observe: a row that decodes
-// as Alonzo, and whose key 17 holds exactly the lossy per-byte value the
-// repair is looking for, is still refused when re-encoding it does not
-// reproduce the stored bytes.
-//
-// The row here is the canonical encoding with key 17's minimal uint16 head
-// widened to a non-minimal uint32 one. That is a real shape -- the value
-// decodes unchanged, so every check before the round-trip gate passes -- and
-// rewriting it would silently re-serialize the whole struct, replacing bytes
-// this node never wrote and cannot prove equivalent. The gate exists to
-// refuse that, and without it this database would be rewritten and blessed.
-func TestRepairAlonzoPParamsUnitRefusesRowThatDoesNotRoundTrip(t *testing.T) {
+// TestRepairAlonzoPParamsUnitKeepsDefiniteCostModel stores an Alonzo row the
+// way releases before the ledger cost-model length rule wrote it: PlutusV1's
+// 166-item list with a definite-length head, which the current codec encodes
+// indefinite. The repair must still apply, and must change nothing in the
+// row but key 17, so the definite list survives byte for byte.
+func TestRepairAlonzoPParamsUnitKeepsDefiniteCostModel(t *testing.T) {
 	t.Parallel()
 
 	const genesisWord = 34482
-	canonical := alonzoPParamsCbor(t, genesisWord/8)
-	minimalHead := []byte{0x19, 0x10, 0xd6}
-	nonMinimalHead := []byte{0x1a, 0x00, 0x00, 0x10, 0xd6}
+	params := mockledger.NewMockAlonzoProtocolParams()
+	params.AdaPerUtxoByte = genesisWord / 8
+	require.Len(t, params.CostModels[0], 166)
+	canonical, err := cbor.Encode(&params)
+	require.NoError(t, err)
+	var items []cbor.RawMessage
+	_, err = cbor.Decode(canonical, &items)
+	require.NoError(t, err)
+	require.Len(t, items, 26)
+	definiteCostModels, err := cbor.Encode(params.CostModels)
+	require.NoError(t, err)
+	definiteHead := []byte{0x98, 0xa6}
+	require.True(
+		t,
+		bytes.Contains(definiteCostModels, definiteHead),
+		"the generic encoder must write the 166-item list definite",
+	)
+	require.False(
+		t,
+		bytes.Equal(definiteCostModels, items[19]),
+		"the current codec must encode this list differently for the row to test anything",
+	)
+	items[19] = definiteCostModels
+	stored, err := cbor.Encode(items)
+	require.NoError(t, err)
+
+	legacyHead := []byte{0x19, 0x10, 0xd6}
+	wordHead := []byte{0x19, 0x86, 0xb2}
 	require.Equal(
 		t,
 		1,
-		bytes.Count(canonical, minimalHead),
-		"key 17's minimal encoding must appear exactly once to widen it",
+		bytes.Count(stored, legacyHead),
+		"key 17's lossy encoding must appear exactly once to locate it",
 	)
-	stored := bytes.Replace(canonical, minimalHead, nonMinimalHead, 1)
-	var decoded alonzo.AlonzoProtocolParameters
-	_, err := cbor.Decode(stored, &decoded)
-	require.NoError(t, err, "the widened row must still decode as Alonzo")
+	want := bytes.Replace(stored, legacyHead, wordHead, 1)
+
+	dataDir := t.TempDir()
+	cfg := &Config{
+		DataDir:                   dataDir,
+		StorageMode:               "core",
+		Network:                   "preprod",
+		Role:                      RoleReleased,
+		AlonzoLovelacePerUtxoWord: genesisWord,
+	}
+	db, err := newTestDatabase(t, cfg)
+	require.NoError(t, err)
+	require.NoError(t, db.SetPParams(stored, 0, 0, alonzo.EraIdAlonzo, nil))
+	require.NoError(t, closeTestDatabase(db))
+	require.Equal(t, stored, alonzoRowCbor(t, dataDir))
+
+	setNodeSettingAt(t, dataDir,
+		nodesettings.AlonzoPParamsUnitGateName,
+		nodesettings.AlonzoPParamsUnitLegacyByteV0,
+	)
+
+	reopened, err := newTestDatabase(t, cfg)
+	require.NoError(t, err)
+	require.NoError(t, closeTestDatabase(reopened))
 	require.Equal(
 		t,
-		uint64(genesisWord/8),
-		decoded.AdaPerUtxoByte,
-		"the widened row must still hold the lossy per-byte value",
+		nodesettings.AlonzoPParamsUnitWordV1,
+		alonzoPParamsUnitMarkerAt(t, dataDir),
+	)
+	require.Equal(t, want, alonzoRowCbor(t, dataDir))
+}
+
+// TestRepairAlonzoPParamsUnitKeepsNonMinimalItems stores a row whose integer
+// heads are not the minimal ones the codec writes: MaxBlockHeaderSize and key
+// 17 itself are widened to uint32 heads. Both still decode unchanged. The
+// repair must keep the widened MaxBlockHeaderSize bytes this node cannot
+// prove it wrote, and replace only key 17's item with the corrected value.
+func TestRepairAlonzoPParamsUnitKeepsNonMinimalItems(t *testing.T) {
+	t.Parallel()
+
+	const genesisWord = 34482
+	params := mockledger.NewMockAlonzoProtocolParams()
+	params.AdaPerUtxoByte = genesisWord / 8
+	canonical, err := cbor.Encode(&params)
+	require.NoError(t, err)
+	headerSizeHead := []byte{0x19, 0x04, 0x4c}
+	wideHeaderSizeHead := []byte{0x1a, 0x00, 0x00, 0x04, 0x4c}
+	legacyHead := []byte{0x19, 0x10, 0xd6}
+	wideLegacyHead := []byte{0x1a, 0x00, 0x00, 0x10, 0xd6}
+	for _, head := range [][]byte{headerSizeHead, legacyHead} {
+		require.Equal(
+			t,
+			1,
+			bytes.Count(canonical, head),
+			"each minimal head must appear exactly once to widen it",
+		)
+	}
+	stored := bytes.Replace(canonical, headerSizeHead, wideHeaderSizeHead, 1)
+	stored = bytes.Replace(stored, legacyHead, wideLegacyHead, 1)
+	var decoded alonzo.AlonzoProtocolParameters
+	_, err = cbor.Decode(stored, &decoded)
+	require.NoError(t, err, "the widened row must still decode as Alonzo")
+	require.Equal(t, params, decoded)
+	want := bytes.Replace(
+		stored,
+		wideLegacyHead,
+		[]byte{0x19, 0x86, 0xb2},
+		1,
 	)
 
 	dataDir := t.TempDir()
@@ -463,12 +541,44 @@ func TestRepairAlonzoPParamsUnitRefusesRowThatDoesNotRoundTrip(t *testing.T) {
 		nodesettings.AlonzoPParamsUnitLegacyByteV0,
 	)
 
-	_, err = newTestDatabase(t, cfg)
-	require.ErrorContains(
+	reopened, err := newTestDatabase(t, cfg)
+	require.NoError(t, err)
+	require.NoError(t, closeTestDatabase(reopened))
+	require.Equal(
 		t,
-		err,
-		"does not round-trip through the Alonzo codec",
+		nodesettings.AlonzoPParamsUnitWordV1,
+		alonzoPParamsUnitMarkerAt(t, dataDir),
 	)
+	require.Equal(t, want, alonzoRowCbor(t, dataDir))
+}
+
+// TestRepairAlonzoPParamsUnitRefusesUndecodableRow pins the first refusal: a
+// row that does not decode as Alonzo parameters is never rewritten.
+func TestRepairAlonzoPParamsUnitRefusesUndecodableRow(t *testing.T) {
+	t.Parallel()
+
+	const genesisWord = 34482
+	stored := []byte{0xa0}
+	dataDir := t.TempDir()
+	cfg := &Config{
+		DataDir:                   dataDir,
+		StorageMode:               "core",
+		Network:                   "preprod",
+		Role:                      RoleReleased,
+		AlonzoLovelacePerUtxoWord: genesisWord,
+	}
+	db, err := newTestDatabase(t, cfg)
+	require.NoError(t, err)
+	require.NoError(t, db.SetPParams(stored, 0, 0, alonzo.EraIdAlonzo, nil))
+	require.NoError(t, closeTestDatabase(db))
+
+	setNodeSettingAt(t, dataDir,
+		nodesettings.AlonzoPParamsUnitGateName,
+		nodesettings.AlonzoPParamsUnitLegacyByteV0,
+	)
+
+	_, err = newTestDatabase(t, cfg)
+	require.ErrorContains(t, err, "does not decode as Alonzo")
 	require.ErrorContains(t, err, "resync from genesis")
 	require.Equal(
 		t,
