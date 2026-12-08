@@ -5053,9 +5053,9 @@ func (a *NodeAdapter) Transaction(
 // works while the sentinel is the outermost prefix.
 type TransactionRejectedError struct {
 	Cause error
-	// AllInputsSpent marks a Conway rejection in which none of the
-	// transaction's spending inputs exist, the case cardano-node reports as a
-	// mempool failure ahead of every ledger rule.
+	// AllInputsSpent marks a Conway rejection by the MEMPOOL rule: none of
+	// the transaction's spending inputs exist, and cardano-node reports that
+	// failure alone, ahead of every ledger rule.
 	AllInputsSpent bool
 }
 
@@ -5155,7 +5155,7 @@ func (a *NodeAdapter) TransactionSubmit(
 		}
 		return "", &TransactionRejectedError{
 			Cause:          err,
-			AllInputsSpent: allSpendInputsMissing(tx, err),
+			AllInputsSpent: allSpendInputsMissing(err),
 		}
 	}
 	return tx.Hash().String(), nil

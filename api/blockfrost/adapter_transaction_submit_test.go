@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -603,8 +604,9 @@ func (e eraTaggedErr) Unwrap() error       { return e.err }
 func (e eraTaggedErr) SubmissionEra() uint { return e.era }
 
 // cardano-node rejects a Conway transaction none of whose spending inputs
-// exist in its mempool rule, ahead of the ledger rules, so only that case
-// takes the mempool's message.
+// exist in its mempool rule, ahead of the ledger rules, so only that failure
+// takes the mempool's message; a LEDGER BadInputsUTxO, even for every input,
+// does not.
 func TestHandleTransactionSubmitAllInputsSpent(t *testing.T) {
 	t.Parallel()
 	tx, err := safedecode.Transaction(conway.EraIdConway, submitTestTxCbor(t))
@@ -615,24 +617,39 @@ func TestHandleTransactionSubmitAllInputsSpent(t *testing.T) {
 		`included\""],"kind":"ShelleyTxValidationError"},` +
 		`"tag":"TxValidationErrorInCardanoMode"},` +
 		`"tag":"TxCmdTxSubmitValidationError"},"tag":"TxSubmitFail"}`
+	mempoolFailure := &eras.AllInputsSpentError{}
+	badInputs := func(inputs []lcommon.TransactionInput) error {
+		return fmt.Errorf(
+			"conway utxo validation rule 0: %w",
+			shelley.BadInputsUtxoError{Inputs: inputs},
+		)
+	}
 	for _, tc := range []struct {
-		name      string
-		era       uint
-		badInputs []lcommon.TransactionInput
-		spent     bool
+		name  string
+		era   uint
+		cause error
+		spent bool
 	}{
-		{"all spending inputs", conway.EraIdConway, tx.Inputs(), true},
-		{"collateral only", conway.EraIdConway, tx.Collateral(), false},
-		{"before conway", babbage.EraIdBabbage, tx.Inputs(), false},
+		{"mempool failure", conway.EraIdConway, mempoolFailure, true},
+		{
+			"ledger bad inputs",
+			conway.EraIdConway,
+			badInputs(tx.Inputs()),
+			false,
+		},
+		{
+			"collateral only",
+			conway.EraIdConway,
+			badInputs(tx.Collateral()),
+			false,
+		},
+		{"before conway", babbage.EraIdBabbage, mempoolFailure, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			submitErr := fmt.Errorf("validate transaction: %w", eraTaggedErr{
 				era: tc.era,
-				err: errors.Join(fmt.Errorf(
-					"conway utxo validation rule 0: %w",
-					shelley.BadInputsUtxoError{Inputs: tc.badInputs},
-				)),
+				err: errors.Join(tc.cause),
 			})
 			b := newTestBlockfrost(&NodeAdapter{
 				submitter: &stubSubmitter{err: submitErr},

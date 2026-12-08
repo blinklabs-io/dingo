@@ -59,6 +59,25 @@ type ResolvingTxValidationSessionProvider interface {
 	) error) error
 }
 
+// ResolvingTxRevalidationSessionProvider is the session the pool opens to
+// revalidate pooled transactions when it needs isApplied. Revalidation must
+// not use a ResolvingTxValidationSessionProvider's session, whose validate may
+// apply admission-only rules. LedgerState implements it.
+type ResolvingTxRevalidationSessionProvider interface {
+	WithResolvingTxRevalidationSession(context.Context, func(
+		validate func(
+			tx gledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		resolve func(refs []models.UtxoId) ([]models.Utxo, error),
+		isApplied func(hash []byte) (bool, error),
+	) error) error
+}
+
 // addressIndex maps an address to the pool transactions that pay it or spend
 // one of its outputs. The pool's state lock guards it, and every mutation of
 // the pool's transaction list must be mirrored here.

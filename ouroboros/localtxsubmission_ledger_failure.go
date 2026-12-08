@@ -50,6 +50,10 @@ const ledgerLengthThreshold = 23
 // matched here, so it keeps the mempool-failure text rather than invented
 // data; ledger/eras attaches the missing fields where it can derive them.
 func conwayLedgerRuleFailure(cause error) (any, bool, error) {
+	if _, ok := errors.AsType[*eras.AllInputsSpentError](cause); ok {
+		return []any{conwayLedgerMempoolFailure, eras.AllInputsSpentMessage},
+			true, nil
+	}
 	if e, ok := errors.AsType[*eras.MissingVKeyWitnessesError](cause); ok {
 		return conwayUtxowMissingVKeyWitnesses(e.KeyHashes), true, nil
 	}
