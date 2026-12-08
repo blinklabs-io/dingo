@@ -10033,9 +10033,30 @@ registrations AS (
     FROM stake_registration r
     JOIN active a
       ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key
-    -- UNION ALL the same SELECT over registration,
-    -- stake_registration_delegation, vote_registration_delegation and
-    -- stake_vote_registration_delegation
+    UNION ALL
+    SELECT r.credential_tag, r.staking_key, r.added_slot, 1 AS kind, r.id,
+           r.deposit_amount
+    FROM registration r
+    JOIN active a
+      ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key
+    UNION ALL
+    SELECT r.credential_tag, r.staking_key, r.added_slot, 1 AS kind, r.id,
+           r.deposit_amount
+    FROM stake_registration_delegation r
+    JOIN active a
+      ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key
+    UNION ALL
+    SELECT r.credential_tag, r.staking_key, r.added_slot, 1 AS kind, r.id,
+           r.deposit_amount
+    FROM vote_registration_delegation r
+    JOIN active a
+      ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key
+    UNION ALL
+    SELECT r.credential_tag, r.staking_key, r.added_slot, 1 AS kind, r.id,
+           r.deposit_amount
+    FROM stake_vote_registration_delegation r
+    JOIN active a
+      ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key
     UNION ALL
     SELECT b.credential_tag, b.staking_key, b.added_slot, 0, 0,
            b.deposit_amount
