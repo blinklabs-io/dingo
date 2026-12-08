@@ -492,9 +492,10 @@ func (s drepPowerOps) rebuildDRepExpiringPendingAll(ctx context.Context, db quer
 // trackDRepPending runs fn, which writes reward_account_output rows of refs
 // only, and applies to drep_pending_credit the difference between the
 // credentials' pending credits before and after. Such a write leaves each
-// account's DRep, power and pool split as they were, so it reads only the
-// credentials whose account contributes to a DRep, and nothing more when
-// none does, as before any DRep delegation exists.
+// account's DRep, power and pool split as they were, so after reading each
+// credential's DRep key from account it reads the pending credits of only the
+// credentials whose account contributes to a DRep, and none when none does,
+// as before any DRep delegation exists.
 func (s drepPowerOps) trackDRepPending(
 	ctx context.Context,
 	db queryer,
