@@ -452,7 +452,7 @@ Rollback (`DeleteTransactionsAfterSlot`) deletes, for the transactions whose
 application row is above the rollback slot: it clears the spends they recorded,
 deletes their edges, their outputs (an imported output a rolled-back producer
 had adopted goes with it, as before), their detail rows (`certs`,
-`key_witness`, `plutus_data`, `redeemer`, `redeemer_script`,
+`key_witness`, `plutus_data`, `redeemer`, `redeemer_data`, `redeemer_script`,
 `witness_scripts`, `leios_transaction_context`) and their application rows, all
 explicitly rather than through cascades; the identity row is then deleted unless
 an output, a spend or an edge still names it. Deleting outputs
@@ -4902,7 +4902,8 @@ between any two leaves a node that starts and continues:
       cursor and is copied in one transaction, read and written 500 rows at
       a time. The copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
-      `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_script`,
+      `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_data`,
+      `redeemer_script`,
       `transaction_metadata_label`) and
       any table whose foreign keys reference one of those. Core mode writes no asset holdings, so the
       namespace holds none, as the store of a node that ran in core mode from
@@ -6053,7 +6054,7 @@ the stored blocks as they age past the window, as it does on any node.
 
 | Table | Columns | Keys / indexes | Relationships and notes |
 |---|---|---|---|
-| `transaction` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` (`idx_transaction_hash`, `NOT NULL`) | Identity table: one row per transaction hash the store knows, either applied (it has an `applied_transaction` row) or named only by an imported or recovered output (it has none). Everything else about a transaction lives in `applied_transaction`; child tables (`certs`, `key_witness`, `plutus_data`, `redeemer`, `redeemer_script`, `witness_scripts`, `leios_transaction_context`, `address_transaction`, `transaction_metadata_label`) keep their `transaction_id` column, which still names `transaction.id`. A Dijkstra batch has one row for each sub-transaction body followed by one for the enclosing body; each row uses that body's hash. |
+| `transaction` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` (`idx_transaction_hash`, `NOT NULL`) | Identity table: one row per transaction hash the store knows, either applied (it has an `applied_transaction` row) or named only by an imported or recovered output (it has none). Everything else about a transaction lives in `applied_transaction`; child tables (`certs`, `key_witness`, `plutus_data`, `redeemer`, `redeemer_data`, `redeemer_script`, `witness_scripts`, `leios_transaction_context`, `address_transaction`, `transaction_metadata_label`) keep their `transaction_id` column, which still names `transaction.id`. A Dijkstra batch has one row for each sub-transaction body followed by one for the enclosing body; each row uses that body's hash. |
 | `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are never deleted. Rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table, with the lookup and the insert in `hotStatements`. A batch accumulator keeps the ids it resolved for the rest of its SQL transaction, so a block is resolved once per batch however many transactions it holds, by its insert alone on SQLite and MySQL, whose drivers report the inserted id (a conflicting insert, the block applied again, falls back to the lookup); a historical replay batch resolves the blocks of a run of decoded blocks together (`ResolveBatchIdentities`). The accumulator keeps the ids across a flush and drops them with its prepared statement on every commit, rollback and reset, so a rolled-back insert leaves no stale id behind. |
 | `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata`, `cbor_offset` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. `cbor_offset` is IndexerDB only: the `DOFF` or `DTXP` CBOR offset of the transaction, written in the statement that writes the row, or NULL for a row the replay did not write; a replay of an applied row sets it when it carries one. |
 | `leios_transaction_context` | `transaction_id`, `slot` | PK and FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_leios_transaction_context_slot` on `slot` | Records the parent-ledger execution slot for Musashi closure transactions whose physical transaction slot remains the certifying ranking block's slot. The cascade removes context during rollback with its transaction. |
@@ -6075,6 +6076,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `script` | `id`, `hash`, `content`, `created_slot`, `type` | PK `id`; unique `hash` (`uni_script_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `type` | API-mode de-duplicated scripts by hash. `content` is the `DOFF` offset of the script's raw bytes in a block that carries it, the first one until that block expires, or a `DEXP` marker (see "Payload columns"). The type index is unused by live query predicates and is rebuilt by background maintenance. A write queues the row with the transaction's other detail rows, and the batch writes them with multi-row inserts that keep the first row of a hash, as `datum` does. |
 | `plutus_data` | `id`, `transaction_id`, `data` | PK `id`; index `transaction_id` | API-mode Plutus data from witness sets. Join to `transaction.id`. Its transaction-id index remains resident because SetTransaction clears Plutus data on replays. |
 | `redeemer` | `id`, `transaction_id`, `tag`, `index`, `data`, `ex_units_memory`, `ex_units_cpu` | PK `id`; indexes `transaction_id`, `tag`, `index` | API-mode redeemers. Join to `transaction.id`. The tag and index filters are deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears redeemers on replays. |
+| `redeemer_data` | `transaction_id`, `tag`, `index`, `hash` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_data_hash` (`hash`; `hash(255)` on MySQL, which cannot index a `VARBINARY` column without a prefix length), deferred during bulk import and rebuilt before API traffic | API-mode index of each redeemer's data by its Blake2b-256 hash, one row per `redeemer` row, written beside it and joined back to it on (`transaction_id`, `tag`, `index`); the data itself stays in `redeemer.data`. Serves the Blockfrost datum lookup for data carried only as a redeemer argument. Replays and rollbacks delete its rows with the transaction's `redeemer` rows. |
 | `datum` | `id`, `hash`, `raw_datum`, `added_slot` | PK `id`; unique `hash` (`uni_datum_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `added_slot` | API-mode datum hash index. `raw_datum` is the `DOFF` offset of the datum's CBOR in a block that carries it, as an inline output datum or a witness-set datum: the first one until that block expires, or a `DEXP` marker (see "Payload columns"). UTxOs can reference it with `utxo.datum_hash = datum.hash`. The `added_slot` index is deferred and rebuilt by background maintenance. |
 | `certs` | `id`, `transaction_id`, `cert_index`, `cert_type`, `certificate_id`, `slot`, `block_hash` | PK `id`; unique `(transaction_id, cert_index)`; indexes `transaction_id`, `certificate_id`, `cert_type`, `slot`, `block_hash` | Unified certificate index. `certificate_id` points to one specialized certificate table according to `cert_type`; this is logical, not DB-enforced. Normal and Mithril gap-closure transaction writes use the same idempotent certificate upsert, preserving `slot`, `block_hash`, `block_index` (through the transaction), and `cert_index` for position-ordered readers. The transaction-id index remains resident for import cleanup. The slot index is rebuilt before rollback; block-hash, certificate-id, and certificate-type indexes are rebuilt by background maintenance. |
 
@@ -7233,6 +7235,13 @@ Rerunning it finds no `NULL` names. `minted_asset` needs no repair: its writers
 already stored the empty name as a zero-length value. On a Preview IndexerDB
 (1.43M `asset_mint_burn` rows, 117,296 with a `NULL` name and no duplicates)
 the backfill took about 10 s on SQLite.
+
+Migration `redeemer-data-hash-index` (identifier derived from its name, after
+`asset-mint-burn-empty-name`, declared in `migration-manifests/`) creates
+`redeemer_data`. The backfill walks `redeemer` in batches of 5000 (cursor: last
+`id`), hashes each row's `data` and inserts its `redeemer_data` row, skipping
+one a writer already stored. The contract phase then builds
+`idx_redeemer_data_hash`, after the backfill rather than during it.
 
 #### Spend rows
 
@@ -10216,7 +10225,11 @@ fee and datum hash. `GetScriptReferenceUtxos` selects live `utxo` rows whose
 `CountScriptReferenceUtxos` counts them. Datum and script JSON/CBOR come from
 the bytes `datum.raw_datum` and `script.content` name: a Plutus script's `cbor` is those
 bytes and its `serialised_size` is their length, and a datum's JSON is the
-detailed Plutus data schema of the datum bytes.
+detailed Plutus data schema of the datum bytes. A hash with no `datum` row
+falls back to `GetRedeemerData`, which finds the hash in `redeemer_data` and
+returns the data of the redeemer that row names, as db-sync answers a datum
+hash from its own `redeemer_data` table: Plutus data a transaction passes only
+as a redeemer argument is never a datum.
 
 `GET /api/v0/addresses/{address}/total` sums every output ever paid to the
 address, spent or not, as `received_sum`, and the spent ones as `sent_sum`,

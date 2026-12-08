@@ -55,6 +55,7 @@ var coreCopyAPITables = []string{
 	"asset_holding",
 	"asset_identity",
 	"minted_asset",
+	"redeemer_data",
 	"redeemer_script",
 	"transaction_metadata_label",
 }
