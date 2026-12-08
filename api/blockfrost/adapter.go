@@ -3056,11 +3056,16 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 		0,
 		len(rows),
 	)
-	addressType := uint8(lcommon.AddressTypeKeyKey)
-	if credentialTag == 1 {
-		addressType = lcommon.AddressTypeKeyScript
-	}
 	for _, row := range rows {
+		addressType := uint8(lcommon.AddressTypeKeyKey)
+		switch {
+		case row.PaymentScript && credentialTag == 1:
+			addressType = lcommon.AddressTypeScriptScript
+		case row.PaymentScript:
+			addressType = lcommon.AddressTypeScriptKey
+		case credentialTag == 1:
+			addressType = lcommon.AddressTypeKeyScript
+		}
 		addr, err := lcommon.NewAddressFromParts(
 			addressType,
 			networkID,

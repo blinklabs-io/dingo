@@ -216,8 +216,10 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 
 	seen = nil
 	require.NoError(t, accountAssetRows(
-		ctx, recorder, 0, []byte{3}, true, "asc", 1000,
-		func(_, _ []byte, _ *big.Int, _ bool) error { return nil },
+		ctx, recorder, 0, []byte{3}, true, 1000,
+		func(_, _ []byte, _ *big.Int, _ utxoPosition, _ bool) error {
+			return nil
+		},
 	))
 	for i, statement := range seen {
 		plan(
