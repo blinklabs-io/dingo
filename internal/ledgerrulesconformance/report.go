@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/conformance"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -513,6 +514,12 @@ func runFixture(
 	if validationErr == nil {
 		return mismatch(id, expected, "transaction accepted")
 	}
+	if slices.Contains(
+		rulePredicates(tx, provider, validationErr),
+		expected.Predicate,
+	) {
+		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
+	}
 	if predicateMatches(validationErr, expected) {
 		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
 	}
@@ -602,6 +609,118 @@ func unregisteredDelegationPredicate(
 		}
 	}
 	return ""
+}
+
+// typedRulePredicates names the predicate that NDC lists for a rule failure
+// the ledger reports by error type alone.
+var typedRulePredicates = []struct {
+	predicate string
+	raised    func(error) bool
+}{
+	{"MaxTxSizeUTxO", isErrorType[shelley.MaxTxSizeUtxoError]},
+	{"ExUnitsTooBigUTxO", isErrorType[alonzo.ExUnitsTooBigUtxoError]},
+	{"ProposalProceduresFieldNotSupported", isErrorType[conway.ProposalProceduresWithPlutusV1V2Error]},
+	{"TreasuryDonationFieldNotSupported", isErrorType[conway.TreasuryDonationWithPlutusV1V2Error]},
+	{"VotingProceduresFieldNotSupported", isErrorType[conway.VotingProceduresWithPlutusV1V2Error]},
+	{"CurrentTreasuryFieldNotSupported", isErrorType[conway.CurrentTreasuryValueWithPlutusV1V2Error]},
+	{"InlineDatumsNotSupported", isErrorType[common.InlineDatumsNotSupportedError]},
+	{"PPViewHashesDontMatch", isErrorType[common.ScriptDataHashMismatchError]},
+	{"PPViewHashesDontMatch", isErrorType[common.MissingScriptDataHashError]},
+	{"PPViewHashesDontMatch", isErrorType[common.ExtraneousScriptDataHashError]},
+	{"MissingRedeemers", isErrorType[common.MissingRedeemerForScriptError]},
+	{"ExtraRedeemers", isErrorType[common.ExtraRedeemerError]},
+	{"ExtraRedeemers", isErrorType[common.ExtraneousRedeemerError]},
+	{"NotAllowedSupplementalDatums", isErrorType[common.NotAllowedSupplementalDatumsError]},
+	{"ScriptWitnessNotValidatingUTXOW", isErrorType[conway.NativeScriptFailedError]},
+	{"MissingCostModel", isErrorType[common.MissingCostModelError]},
+	{"MalformedProposal", isErrorType[conway.ProtocolParameterUpdateEmptyError]},
+	{"MalformedProposal", isErrorType[conway.ProtocolParameterUpdateFieldZeroError]},
+	{"MalformedProposal", isErrorType[conway.MalformedGovActionError]},
+	{"ExpirationEpochTooSmall", isErrorType[conway.CommitteeMemberAlreadyExpiredError]},
+	{"ConflictingCommitteeUpdate", isErrorType[conway.ConflictingCommitteeUpdateError]},
+	{"ProposalDepositIncorrect", isErrorType[conway.ProposalDepositIncorrectError]},
+	{"PoolMetadataHashTooBig", isErrorType[shelley.PoolMetadataHashTooBigError]},
+}
+
+func isErrorType[T error](err error) bool {
+	_, ok := errors.AsType[T](err)
+	return ok
+}
+
+// rulePredicates returns every predicate NDC lists for the rule failures in
+// err. The ledger raises several failures for one transaction, and the
+// scenario scores a report that names the expected one among them.
+//
+// Where the ledger has one error for rules NDC lists apart, the transaction
+// and ledger state decide which rule the error reports.
+func rulePredicates(
+	tx common.Transaction,
+	state common.LedgerState,
+	err error,
+) []string {
+	var predicates []string
+	for _, rule := range typedRulePredicates {
+		if rule.raised(err) {
+			predicates = append(predicates, rule.predicate)
+		}
+	}
+	// NDC lists no refund predicate: an incorrect refund is the deposit
+	// predicate of the certificate's kind.
+	if refundErr, ok := errors.AsType[conway.CertificateRefundIncorrectError](err); ok {
+		if refundErr.CertificateType == common.CertificateTypeDeregistrationDrep {
+			predicates = append(predicates, "IncorrectDepositDRep")
+		} else {
+			predicates = append(predicates, "IncorrectDepositDELEG")
+		}
+	}
+	// One error covers a Plutus V1/V2 script input with no datum hash and
+	// one whose datum hash has no witness datum.
+	if datumErr, ok := errors.AsType[common.MissingDatumForSpendingScriptError](err); ok {
+		predicates = append(predicates, missingDatumPredicate(state, datumErr))
+	}
+	// One error covers a return account and a treasury withdrawal account on
+	// the wrong network.
+	if networkErr, ok := errors.AsType[conway.WrongNetworkProposalAddressError](err); ok {
+		predicates = append(predicates, proposalNetworkPredicates(tx, networkErr)...)
+	}
+	return predicates
+}
+
+func missingDatumPredicate(
+	state common.LedgerState,
+	err common.MissingDatumForSpendingScriptError,
+) string {
+	utxo, lookupErr := state.UtxoById(err.Input)
+	if lookupErr == nil && utxo.Output != nil &&
+		utxo.Output.Datum() == nil && utxo.Output.DatumHash() == nil {
+		return "UnspendableUTxONoDatumHash"
+	}
+	return "MissingRequiredDatums"
+}
+
+func proposalNetworkPredicates(
+	tx common.Transaction,
+	err conway.WrongNetworkProposalAddressError,
+) []string {
+	var predicates []string
+	for _, proposal := range tx.ProposalProcedures() {
+		if proposal.RewardAccount().NetworkId() != err.NetId {
+			predicates = append(predicates, "ProposalProcedureNetworkIdMismatch")
+		}
+		action, ok := proposal.GovAction().(*common.TreasuryWithdrawalGovAction)
+		if !ok || action == nil {
+			continue
+		}
+		for account := range action.Withdrawals {
+			if account.NetworkId() != err.NetId {
+				predicates = append(
+					predicates,
+					"TreasuryWithdrawalsNetworkIdMismatch",
+				)
+			}
+		}
+	}
+	return predicates
 }
 
 func transactionFailsToDecode(transactionCBOR []byte) bool {
@@ -800,7 +919,16 @@ var ledgerPredicateErrorPatterns = map[string][]string{
 	"IncorrectTotalCollateralField": {
 		"incorrect total collateral field",
 	},
-	"InputSetEmptyUTxO":      {"input set empty"},
+	"ByronTxOutInContext": {
+		"cannot represent a Byron TxOut in Plutus context",
+	},
+	"InputSetEmptyUTxO": {"input set empty"},
+	"InvalidMetadata": {
+		"malformed auxiliary-data",
+	},
+	"ReferenceInputsNotDisjointFromInputs": {
+		"is also a regular input",
+	},
 	"InsufficientCollateral": {"insufficient collateral"},
 	"InvalidGuardrailsScriptHash": {
 		"invalid guardrails script hash",
@@ -847,9 +975,6 @@ var ledgerPredicateErrorPatterns = map[string][]string{
 	},
 	"ProposalReturnAccountDoesNotExist": {
 		"proposal return account does not exist",
-	},
-	"ProposalProcedureNetworkIdMismatch": {
-		"wrong network id in proposal address",
 	},
 	"ScriptsNotPaidUTxO": {
 		"collateral input must be key-locked",
