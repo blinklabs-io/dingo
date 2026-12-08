@@ -27,6 +27,11 @@ import (
 	"github.com/blinklabs-io/plutigo/data"
 )
 
+// ErrRedeemerScriptMissing is a RedeemerFailure's error when no Plutus script
+// in the transaction's witnesses or reference inputs matches the script hash
+// the redeemer's purpose names.
+var ErrRedeemerScriptMissing = errors.New("could not find needed script")
+
 // RedeemerFailure is a redeemer whose script could not be run or did not
 // succeed during transaction evaluation.
 type RedeemerFailure struct {

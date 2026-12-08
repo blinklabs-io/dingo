@@ -1822,7 +1822,7 @@ func evaluateTxConway(
 			failures.add(
 				redeemer.Tag,
 				redeemer.Index,
-				errors.New("could not find needed script"),
+				ErrRedeemerScriptMissing,
 			)
 			continue
 		}

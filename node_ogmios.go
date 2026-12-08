@@ -15,10 +15,13 @@
 package dingo
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/api/ogmios"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 func (n *Node) startOgmiosAPI() (bool, error) {
@@ -30,16 +33,44 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 	if !n.apiProviderEnabled(capability, selection, port) {
 		return false, nil
 	}
+	deps := ogmios.ProviderDependencies{
+		Host:               n.config.bindAddr,
+		Logger:             n.config.logger,
+		CORSAllowedOrigins: n.config.corsAllowedOrigins,
+		Listen:             n.config.apiListenerFactory,
+	}
+	// Typed nils would reach the API as non-nil interfaces.
+	if n.mempool != nil {
+		deps.Mempool = n.mempool
+	}
+	if n.ledgerState != nil {
+		deps.Ledger = ogmiosLedger{n.ledgerState}
+	}
 	if err := plugin.ResolveProvider(
 		n.ctx, n.pluginHost, capability, selection.Provider, selection.Config,
-		ogmios.ProviderDependencies{
-			Host:               n.config.bindAddr,
-			Logger:             n.config.logger,
-			CORSAllowedOrigins: n.config.corsAllowedOrigins,
-			Listen:             n.config.apiListenerFactory,
-		},
+		deps,
 	); err != nil {
 		return false, fmt.Errorf("start ogmios API: %w", err)
 	}
 	return true, nil
+}
+
+// ogmiosLedger adapts the ledger state to the Ogmios evaluation dependency.
+type ogmiosLedger struct {
+	*ledger.LedgerState
+}
+
+func (l ogmiosLedger) CurrentEra() (uint, error) {
+	return l.EraIDForEpoch(l.CurrentEpoch())
+}
+
+func (l ogmiosLedger) Output(
+	_ context.Context,
+	input lcommon.TransactionInput,
+) (lcommon.TransactionOutput, error) {
+	utxo, err := l.UtxoByRef(input.Id().Bytes(), input.Index())
+	if err != nil {
+		return nil, err
+	}
+	return utxo.Decode()
 }

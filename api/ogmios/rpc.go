@@ -30,6 +30,10 @@ type session struct {
 	release func()
 }
 
+// Error lets a method's helpers return an rpcError through the error
+// interface.
+func (e *rpcError) Error() string { return e.Message }
+
 type rpcMethod func(context.Context, json.RawMessage) (any, *rpcError)
 
 type rpcError struct {
