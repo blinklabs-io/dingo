@@ -909,3 +909,35 @@ func TestReencodeHeaderRequiresDefiniteRecords(t *testing.T) {
 		t.Fatal("indefinite header accepted")
 	}
 }
+
+// A certificate set is held to the same null rules as a lone certificate.
+func TestReencodeCertificatesRejectsNullFields(t *testing.T) {
+	t.Parallel()
+	hash := make([]byte, 28)
+	stakeVoteRegDeleg := func(coin any) []any {
+		return []any{13, []any{1, hash}, hash, []any{2}, coin}
+	}
+	encodeSet := func(certificate []any) []byte {
+		raw, err := cbor.Encode(
+			cbor.Tag{Number: 258, Content: []any{certificate}},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if _, err := reencode(
+		EraConway,
+		"certificates",
+		encodeSet(stakeVoteRegDeleg(2000000)),
+	); err != nil {
+		t.Fatalf("certificate set with a deposit rejected: %v", err)
+	}
+	if _, err := reencode(
+		EraConway,
+		"certificates",
+		encodeSet(stakeVoteRegDeleg(nil)),
+	); err == nil {
+		t.Fatal("certificate set with a null deposit accepted")
+	}
+}

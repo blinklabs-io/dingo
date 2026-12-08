@@ -161,6 +161,9 @@ func generateReport(
 	era Era,
 	datasetDir, datasetCommit, implementationCommit, expectedInventory string,
 ) (Report, error) {
+	if era != EraConway && era != EraDijkstra {
+		return Report{}, fmt.Errorf("unsupported era %q", era)
+	}
 	if err := validateCommit("dataset", datasetCommit); err != nil {
 		return Report{}, err
 	}
@@ -296,6 +299,9 @@ func evaluateSample(era Era, corpusRoot *os.Root, file sample) Result {
 		return Result(decodeCategory + "cannot read sample: " + err.Error())
 	}
 	reencoded, err := reencode(era, file.rule, input)
+	if errors.Is(err, errUnsupportedRule) {
+		return Result(decodeCategory + err.Error())
+	}
 	if file.expectation == mustReject {
 		if err != nil {
 			return ""

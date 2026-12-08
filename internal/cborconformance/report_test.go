@@ -779,3 +779,47 @@ func TestValidateConwayCostModelLanguageIDs(t *testing.T) {
 		t.Error("cost model with a null parameter list was accepted")
 	}
 }
+
+// A rule the decoder has no case for must fail its samples: rejecting an
+// invalid sample because the rule is unknown is not a decoder verdict.
+func TestEvaluateSampleFailsRulesWithoutADecoder(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(
+		filepath.Join(dir, "sample.cbor"),
+		[]byte{0x00},
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	for _, exp := range []expectation{mustDecode, mustReject} {
+		result := evaluateSample(EraConway, root, sample{
+			rule:        "no-such-rule",
+			key:         "no-such-rule/sample.cbor",
+			path:        "sample.cbor",
+			expectation: exp,
+		})
+		if result == "" {
+			t.Fatalf("expectation %v: a rule without a decoder passed", exp)
+		}
+	}
+}
+
+func TestGenerateReportRejectsUnknownEra(t *testing.T) {
+	t.Parallel()
+	_, err := generateReport(
+		Era("shelley"),
+		t.TempDir(),
+		strings.Repeat("a", 40),
+		strings.Repeat("b", 40),
+		"",
+	)
+	if err == nil || !strings.Contains(err.Error(), "shelley") {
+		t.Fatalf("generateReport accepted an unknown era: %v", err)
+	}
+}

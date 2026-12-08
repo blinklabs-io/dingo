@@ -305,6 +305,10 @@ func (s *cborValue) MarshalCBOR() ([]byte, error) {
 	return cbor.Encode([]any{s.Type, payload})
 }
 
+// errUnsupportedRule marks a rule the decoder has no case for. Its samples
+// fail whatever they expect, so an unknown rule never scores a rejection.
+var errUnsupportedRule = errors.New("no decoder for rule")
+
 func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	if _, err := cbor.DecodeExact(raw, new(cbor.RawMessage)); err != nil {
 		return nil, err
@@ -432,6 +436,15 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		certificates := decoded.Items()
 		if len(certificates) == 0 {
 			return nil, errors.New("certificates must not be empty")
+		}
+		var rawCertificates cbor.SetType[cbor.RawMessage]
+		if _, err := cbor.DecodeExact(raw, &rawCertificates); err != nil {
+			return nil, err
+		}
+		for _, rawCertificate := range rawCertificates.Items() {
+			if err := validateCertificateNulls(rawCertificate); err != nil {
+				return nil, err
+			}
 		}
 		if err := common.ValidateCertificateSet(certificates); err != nil {
 			return nil, err
@@ -846,7 +859,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	case "vkeywitness":
 		return reencodeTyped[common.VkeyWitness](raw)
 	default:
-		return nil, fmt.Errorf("unknown Conway rule %q", rule)
+		return nil, fmt.Errorf("%w %q", errUnsupportedRule, rule)
 	}
 }
 
