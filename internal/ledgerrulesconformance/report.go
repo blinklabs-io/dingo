@@ -492,11 +492,31 @@ func runFixture(
 			err,
 		)
 	}
-	if predicate := unregisteredDelegationPredicate(tx, provider, validationErr); validationErr != nil &&
+	return scoreRejection(id, expected, tx, provider, validationErr)
+}
+
+// scoreRejection scores the ledger's verdict on a fixture transaction against
+// the predicate NDC expects.
+func scoreRejection(
+	id string,
+	expected expectedDoc,
+	tx common.Transaction,
+	state common.LedgerState,
+	validationErr error,
+) (CaseOutcome, *Failure, error) {
+	if predicate := unregisteredDelegationPredicate(tx, state, validationErr); validationErr != nil &&
 		predicate != "" {
 		outcome := CaseOutcome{ID: id, Result: predicate}
 		if predicate == expected.Predicate {
 			return outcome, nil, nil
+		}
+		// The delegation failure is one of several the ledger can raise
+		// together; another of them may be the one NDC expects.
+		if expected.Predicate != "" && (slices.Contains(
+			rulePredicates(tx, state, validationErr),
+			expected.Predicate,
+		) || predicateMatches(validationErr, expected)) {
+			return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
 		}
 		_, failure, err := mismatch(
 			id,
@@ -515,7 +535,7 @@ func runFixture(
 		return mismatch(id, expected, "transaction accepted")
 	}
 	if slices.Contains(
-		rulePredicates(tx, provider, validationErr),
+		rulePredicates(tx, state, validationErr),
 		expected.Predicate,
 	) {
 		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil

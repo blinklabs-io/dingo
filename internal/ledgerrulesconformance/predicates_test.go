@@ -270,3 +270,45 @@ func mustOutput(t *testing.T, cborHex string) common.TransactionOutput {
 	}
 	return output
 }
+
+// A delegation failure names its own predicate, but the ledger reports other
+// failures beside it, and the report scores any one of them that NDC expects.
+func TestScoreRejectionMatchesExpectedBesideDelegationFailure(t *testing.T) {
+	t.Parallel()
+	credential := common.Credential{CredType: common.CredentialTypeAddrKeyHash}
+	tx := &conway.ConwayTransaction{}
+	tx.Body.TxCertificates = append(
+		tx.Body.TxCertificates,
+		common.CertificateWrapper{
+			Certificate: &common.VoteDelegationCertificate{
+				StakeCredential: credential,
+			},
+		},
+	)
+	state := mockledger.NewLedgerStateBuilder().Build()
+	validationErr := errors.Join(
+		conway.DelegateUnregisteredStakeCredentialError{Credential: credential},
+		shelley.MaxTxSizeUtxoError{},
+	)
+	for _, want := range []string{
+		"MaxTxSizeUTxO",
+		"StakeCredentialInvalidVoteDelegation",
+	} {
+		outcome, failure, err := scoreRejection(
+			"case",
+			expectedDoc{Predicate: want},
+			tx,
+			state,
+			validationErr,
+		)
+		if err != nil || failure != nil || outcome.Result != want {
+			t.Fatalf(
+				"expected %s: outcome %+v, failure %+v, err %v",
+				want,
+				outcome,
+				failure,
+				err,
+			)
+		}
+	}
+}
