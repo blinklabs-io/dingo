@@ -71,6 +71,61 @@ type headerOnlyBlock struct {
 	peerRelative bool
 }
 
+// headerLedgerView names the ledger state a header's ledger-view inputs are
+// read from: the electing stake snapshot, the producer's registered VRF key,
+// the genesis delegates and the block size limits. The zero value is the
+// selected chain's applied state. A fork header's view is the fork's
+// intersection with the selected chain, because whatever the selected chain
+// added after that point is not part of the fork.
+type headerLedgerView struct {
+	intersection ocommon.Point
+	fork         bool
+}
+
+func forkLedgerView(intersection ocommon.Point) headerLedgerView {
+	return headerLedgerView{
+		intersection: ocommon.Point{
+			Slot: intersection.Slot,
+			Hash: bytes.Clone(intersection.Hash),
+		},
+		fork: true,
+	}
+}
+
+// checkForecastHorizon defers a fork header that lies past the forecast
+// horizon of its intersection, as the reference ChainSync client does
+// (Shelley ledgerViewForecastAt: a forecast from a state whose tip is at slot
+// s covers the slots before s + 1 + stability window). Inside the horizon the
+// forecast is exact: the stake snapshot that elects the header was captured,
+// every genesis delegation in force was certified, and the header epoch's
+// protocol parameters were fixed at or before the intersection, so the
+// selected chain's state read as of the intersection is the fork's own. Past
+// the horizon the selected chain's later state says nothing about the fork,
+// so the header waits until its intersection advances.
+func (ls *LedgerState) checkForecastHorizon(
+	block ledger.Block,
+	view headerLedgerView,
+) error {
+	if !view.fork {
+		return nil
+	}
+	window := ls.calculateStabilityWindowForEra(uint(block.Era().Id))
+	limit := window
+	if view.intersection.Slot != 0 || len(view.intersection.Hash) != 0 {
+		limit = view.intersection.Slot + 1 + window
+	}
+	if block.SlotNumber() < limit {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: fork header at slot %d is past the forecast horizon "+
+			"of its intersection at slot %d",
+		errHeaderVerificationDeferred,
+		block.SlotNumber(),
+		view.intersection.Slot,
+	)
+}
+
 var (
 	errHeaderVerificationDeferred = errors.New(
 		"header verification deferred",
@@ -370,7 +425,7 @@ func (ls *LedgerState) validateChainSelectionHeaderCrypto(
 		if snapshot == nil {
 			return errHeaderVerificationContextUnavailable
 		}
-		epochNonce, epoch, fork, err := ls.peerChainSelectionEpochNonce(
+		epochNonce, epoch, intersection, fork, err := ls.peerChainSelectionEpochNonce(
 			ctx,
 			connId,
 			header,
@@ -417,6 +472,7 @@ func (ls *LedgerState) validateChainSelectionHeaderCrypto(
 				epoch.EpochId,
 				cache,
 				epochNonce,
+				intersection,
 			)
 		} else {
 			err = ls.verifyBlockHeaderCryptoWithEpochAdvance(
@@ -1238,12 +1294,31 @@ func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 	epochCache []models.Epoch,
 	allowStateDefer bool,
 ) error {
+	return ls.verifyBlockHeaderStateInView(
+		ctx,
+		block,
+		epochId,
+		epochCache,
+		allowStateDefer,
+		headerLedgerView{},
+	)
+}
+
+func (ls *LedgerState) verifyBlockHeaderStateInView(
+	ctx context.Context,
+	block ledger.Block,
+	epochId uint64,
+	epochCache []models.Epoch,
+	allowStateDefer bool,
+	view headerLedgerView,
+) error {
 	return ls.verifyBlockHeaderStateWithAuthorization(
 		ctx,
 		block,
 		epochId,
 		epochCache,
 		allowStateDefer,
+		view,
 		func(
 			ctx context.Context,
 			block ledger.Block,
@@ -1262,16 +1337,19 @@ func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 }
 
 // verifySelectedBlockHeaderStateWithCache applies the selected provider's
-// authorization to a candidate header whose fork-relative nonce was already
-// derived. Calling the ordinary provider entry point here would derive the
-// nonce again from the local chain and authorize the wrong fork context.
+// authorization to a fork header whose fork-relative nonce was already
+// derived, reading its ledger-view inputs as of the fork's intersection.
+// Calling the ordinary provider entry point here would derive the nonce again
+// from the local chain and authorize the wrong fork context.
 func (ls *LedgerState) verifySelectedBlockHeaderStateWithCache(
 	ctx context.Context,
 	block ledger.Block,
 	epochID uint64,
 	epochCache []models.Epoch,
 	epochNonce []byte,
+	intersection ocommon.Point,
 ) error {
+	view := forkLedgerView(intersection)
 	if ls.config.Consensus != nil &&
 		ls.config.Consensus.Name() == nodeconsensus.TachysProviderName {
 		return ls.verifyTachysHeaderStateWithCache(
@@ -1281,14 +1359,16 @@ func (ls *LedgerState) verifySelectedBlockHeaderStateWithCache(
 			epochCache,
 			true,
 			epochNonce,
+			view,
 		)
 	}
-	return ls.verifyBlockHeaderStateWithCache(
+	return ls.verifyBlockHeaderStateInView(
 		ctx,
 		block,
 		epochID,
 		epochCache,
 		true,
+		view,
 	)
 }
 
@@ -1306,10 +1386,20 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	epochId uint64,
 	epochCache []models.Epoch,
 	allowStateDefer bool,
+	view headerLedgerView,
 	authorize leaderAuthorizationFunc,
 ) error {
+	// Every check below reads ledger-view state, which is the fork's own
+	// only inside the forecast horizon of its intersection. In particular a
+	// genesis delegation takes effect a stability window after its slot, so
+	// within the horizon none that the selected chain certified after the
+	// intersection is in force.
+	if err := ls.checkForecastHorizon(block, view); err != nil {
+		return err
+	}
+	//nolint:contextcheck // the fork parameter forecast runs without a request context
 	if err := ls.verifyHeaderSizeLimits(
-		block, epochId, epochCache, allowStateDefer,
+		block, epochId, epochCache, allowStateDefer, view,
 	); err != nil {
 		return err
 	}
@@ -1325,6 +1415,7 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	// The VRF-key cutoff and the leader stake both come from the snapshot
 	// that elects the producer, so it is read once for the two checks below.
 	snap := ls.resolveElectingSnapshotForBlock(block, epochId, epochCache)
+	snap.view = view
 
 	// Bind the header's VRF key to the pool's on-chain registered VRF key.
 	// The crypto path above verifies the VRF proof only against the key carried
@@ -1333,8 +1424,9 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	if err := ls.verifyRegisteredVrfKeyFromSnapshot(
 		ctx, block, epochCache, snap,
 	); err != nil {
-		// ErrPoolNotFound comes from the live pool table, so it says nothing
-		// about the electing snapshot on its own. A pruned snapshot cannot
+		// ErrPoolNotFound comes from the pool table, live or as of a fork's
+		// intersection, so it says nothing about the electing snapshot on
+		// its own. A pruned snapshot cannot
 		// be evaluated, so the miss carries the same pruned sentinel the
 		// leader-stake check uses and chain selection defers it. A snapshot
 		// that has no row for the pool and still holds other pools is an
@@ -1442,19 +1534,47 @@ func (ls *LedgerState) poolAbsentFromPopulatedSnapshot(
 // requested. The limits come from the applied ledger's parameters, which are
 // authoritative only for the epoch the ledger tip is in; a header from a later
 // epoch may be governed by parameters that change at the boundary, so it
-// defers when the caller allows it. Byron sizes are checked on the full block.
+// defers when the caller allows it. A fork header can also come from an epoch
+// before the tip's, so it is held to its own epoch's parameters rather than
+// to parameters the selected chain enacted after the fork diverged. Byron
+// sizes are checked on the full block.
 func (ls *LedgerState) verifyHeaderSizeLimits(
 	block ledger.Block,
 	epochId uint64,
 	epochCache []models.Epoch,
 	allowStateDefer bool,
+	view headerLedgerView,
 ) error {
 	if block.Era().Id == byron.EraIdByron {
 		return nil
 	}
-	limits, ok := protocolBlockLimits(ls.GetCurrentPParams())
+	pparams := ls.GetCurrentPParams()
+	if view.fork {
+		// The epoch comes from the caller's captured cache, the same view
+		// the settled check below reads, so a publication racing this call
+		// cannot select another epoch's limits.
+		if epoch, ok := epochByIDInCache(epochCache, epochId); ok {
+			pparams = ls.genesisOverlayProtocolParamsForBlockInEpoch(
+				block, epoch,
+			)
+		} else {
+			pparams = ls.genesisOverlayProtocolParamsForBlock(block)
+		}
+	}
+	limits, ok := protocolBlockLimits(pparams)
 	if !ok || limits.maxBodySize == 0 || limits.maxHeaderSize == 0 {
-		// Parameters not loaded yet; a real limit is never zero.
+		// Parameters not loaded yet; a real limit is never zero. A fork
+		// header's own epoch parameters can be unresolvable while the
+		// current ones are loaded, as when a forecast fails, and passing it
+		// would skip a check its epoch's limits could still fail.
+		if view.fork && allowStateDefer &&
+			hasBlockSizeLimits(ls.GetCurrentPParams()) {
+			return fmt.Errorf(
+				"%w: block size limits for slot %d are not resolvable yet",
+				errHeaderVerificationDeferred,
+				block.SlotNumber(),
+			)
+		}
 		return nil
 	}
 	err := limits.checkHeaderSize(block.Header())
@@ -1468,7 +1588,11 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 		epochCache,
 		ls.loadTipSnapshot().currentTip.Point.Slot,
 	)
-	if allowStateDefer && (tipErr != nil || tipEpoch.EpochId != epochId) {
+	// A fork header from an epoch before the tip's was checked against its
+	// own epoch's persisted parameters, which no later boundary changes.
+	settled := view.fork && tipErr == nil && epochId < tipEpoch.EpochId
+	if allowStateDefer && !settled &&
+		(tipErr != nil || tipEpoch.EpochId != epochId) {
 		return fmt.Errorf(
 			"%w: block size limits for slot %d may change before the ledger apply cursor reaches it: %w",
 			errHeaderVerificationDeferred,
@@ -1477,6 +1601,13 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 		)
 	}
 	return err
+}
+
+// hasBlockSizeLimits reports whether pparams carry block size limits; a real
+// limit is never zero.
+func hasBlockSizeLimits(pparams lcommon.ProtocolParameters) bool {
+	limits, ok := protocolBlockLimits(pparams)
+	return ok && limits.maxBodySize != 0 && limits.maxHeaderSize != 0
 }
 
 func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
@@ -2188,12 +2319,21 @@ func activeSlotCoeffInverse(activeSlotsCoeff *big.Rat) uint64 {
 func (ls *LedgerState) genesisOverlayProtocolParamsForBlock(
 	block ledger.Block,
 ) lcommon.ProtocolParameters {
-	slot := block.SlotNumber()
-	epoch, err := ls.epochForSlot(slot)
+	epoch, err := ls.epochForSlot(block.SlotNumber())
 	if err != nil {
-		return ls.ProtocolParamsForSlot(slot)
+		return ls.ProtocolParamsForSlot(block.SlotNumber())
 	}
+	return ls.genesisOverlayProtocolParamsForBlockInEpoch(block, epoch)
+}
 
+// genesisOverlayProtocolParamsForBlockInEpoch is
+// genesisOverlayProtocolParamsForBlock for a block whose epoch the caller has
+// already resolved from its own captured epoch cache.
+func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
+	block ledger.Block,
+	epoch models.Epoch,
+) lcommon.ProtocolParameters {
+	slot := block.SlotNumber()
 	paramsEpoch := epoch.EpochId
 	paramsEraID := epoch.EraId
 	blockEraID := uint(block.Era().Id)
@@ -2637,6 +2777,9 @@ type electingSnapshot struct {
 	// row and rowErr are the GetPoolStakeSnapshot result.
 	row    *models.PoolStakeSnapshot
 	rowErr error
+	// view bounds the registration fallback used when the snapshot cannot
+	// place the producer's VRF key.
+	view headerLedgerView
 }
 
 // resolveElectingSnapshot decides which snapshot elects block and reads the
@@ -3124,12 +3267,59 @@ func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithTxn(
 			poolKeyHash[:],
 		)
 	}
+	if snap.view.fork {
+		return ls.registeredVrfKeyHashAtForkIntersection(
+			poolKeyHash,
+			snap.view.intersection.Slot,
+			txn,
+		)
+	}
 	pool, err := ls.ledgerDB().GetPoolVrfState(ctx, poolKeyHash, txn)
 	if err != nil {
 		return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
 	}
 	hash, ok, err := registeredPoolVrfKeyHash(pool)
 	return hash, ok, headerStateLookupErr(err)
+}
+
+// registeredVrfKeyHashAtForkIntersection resolves the VRF key hash of the
+// registration in force at a fork's intersection. The live pool row carries
+// the selected chain's latest registration, which may be a registration or
+// re-key the selected chain made after the fork diverged.
+func (ls *LedgerState) registeredVrfKeyHashAtForkIntersection(
+	poolKeyHash lcommon.PoolKeyHash,
+	intersectionSlot uint64,
+	txn ledgerdb.Txn,
+) (lcommon.Blake2b256, bool, error) {
+	vrfKeyHash, found, err := ls.ledgerDB().GetPoolVrfKeyHashAtSlot(
+		poolKeyHash[:],
+		intersectionSlot,
+		txn,
+	)
+	if err != nil {
+		return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
+	}
+	if !found {
+		return lcommon.Blake2b256{}, false, fmt.Errorf(
+			"%w: no registration for pool %x at fork intersection slot %d",
+			models.ErrPoolNotFound,
+			poolKeyHash[:],
+			intersectionSlot,
+		)
+	}
+	if len(vrfKeyHash) == 0 {
+		return lcommon.Blake2b256{}, false, nil
+	}
+	hash, err := lcommon.NewBlake2b256Checked(vrfKeyHash)
+	if err != nil {
+		return lcommon.Blake2b256{}, false, headerStateLookupErr(fmt.Errorf(
+			"VRF key hash at fork intersection slot %d for pool %x: %w",
+			intersectionSlot,
+			poolKeyHash[:],
+			err,
+		))
+	}
+	return hash, true, nil
 }
 
 // electingPoolParamsCutoffSlotFromSnapshot reports the last slot whose pool

@@ -931,6 +931,11 @@ var (
 	_ mempool.TxSizeLimitProvider         = (*ledger.LedgerState)(nil)
 )
 
+// Without the mempool session, revalidation would fall back to the forging
+// session and judge validity intervals at the wall-clock slot instead of the
+// slot after the applied tip.
+var _ mempool.MempoolTxValidationSessionProvider = (*ledger.LedgerState)(nil)
+
 // The mempool resolves confirmed input addresses for its address index
 // through the same validator's session, again by interface assertion; losing
 // the method would leave those inputs out of the index with no error.

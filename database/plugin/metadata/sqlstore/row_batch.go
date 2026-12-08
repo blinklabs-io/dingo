@@ -85,6 +85,11 @@ var (
 			`"index"`, "tag",
 		},
 	}
+	redeemerDataShape = rowShape{
+		name:    "InsertRedeemerDataBatch",
+		table:   "redeemer_data",
+		columns: []string{"transaction_id", "tag", `"index"`, "hash"},
+	}
 	redeemerScriptShape = rowShape{
 		name:  "InsertRedeemerScriptBatch",
 		table: "redeemer_script",

@@ -529,6 +529,7 @@ var transactionWitnessTables = []string{
 	"key_witness",
 	"witness_scripts",
 	"redeemer",
+	"redeemer_data",
 	"plutus_data",
 }
 
@@ -675,6 +676,13 @@ func queueTransactionWitnessRows(
 				uint64(max(0, value.ExUnits.Steps)),
 				key.Index,
 				uint8(key.Tag),
+			)
+			hash := lcommon.Blake2b256Hash(value.Data.Cbor())
+			rows.add(redeemerDataShape,
+				transactionID,
+				uint8(key.Tag),
+				key.Index,
+				hash.Bytes(),
 			)
 		}
 	}

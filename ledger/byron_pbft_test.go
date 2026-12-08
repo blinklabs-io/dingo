@@ -2174,6 +2174,92 @@ func TestValidateChainSelectionHeaderCryptoAcceptsFirstByronEbbAtOrigin(
 	})
 }
 
+// TestValidateChainSelectionHeaderCryptoForeignByronGenesisIsDefinitive covers
+// a peer on a chain with another Byron genesis: its first header is an epoch 0
+// EBB chained to that genesis, delivered peer-relative while our own chain
+// already holds blocks. The verdict is the genesis anchor mismatch, wrapped in
+// ErrByronGenesisMismatch, not "chain already has a block". A missing local
+// genesis hash is a local fault and carries no such verdict.
+func TestValidateChainSelectionHeaderCryptoForeignByronGenesisIsDefinitive(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	genesisHash := lcommon.Blake2b256Hash([]byte("configured genesis"))
+	foreignHeader := &byron.ByronEpochBoundaryBlockHeader{
+		PrevBlock: lcommon.Blake2b256Hash([]byte("foreign genesis")),
+	}
+	addBlock := func(t *testing.T, c *chain.Chain) {
+		t.Helper()
+		require.NoError(
+			t,
+			c.AddBlock(
+				context.Background(),
+				loadBoundaryBlock(
+					t,
+					"mainnet-byron-last-4492799.cbor",
+					gledger.BlockTypeByronMain,
+				),
+				nil,
+			),
+		)
+	}
+
+	t.Run("foreign genesis after a block", func(t *testing.T) {
+		t.Parallel()
+		ls, primaryChain := newByronGenesisAnchorTestLedger(
+			t,
+			genesisHash.String(),
+		)
+		addBlock(t, primaryChain)
+		err := ls.ValidateChainSelectionHeaderCrypto(foreignHeader)
+		require.ErrorIs(t, err, ErrByronGenesisMismatch)
+		require.ErrorContains(
+			t,
+			err,
+			"does not match configured Byron genesis hash",
+		)
+		require.NotContains(t, err.Error(), "chain already has a block")
+		err = ls.ValidateBlockHeaderCrypto(foreignHeader)
+		require.ErrorIs(t, err, ErrByronGenesisMismatch)
+	})
+
+	t.Run("foreign genesis at origin", func(t *testing.T) {
+		t.Parallel()
+		ls, _ := newByronGenesisAnchorTestLedger(t, genesisHash.String())
+		err := ls.ValidateChainSelectionHeaderCrypto(foreignHeader)
+		require.ErrorIs(t, err, ErrByronGenesisMismatch)
+	})
+
+	// An EBB after epoch 0 is not a first block, so a different previous hash
+	// is no evidence of a different genesis.
+	t.Run("later epoch is not a genesis verdict", func(t *testing.T) {
+		t.Parallel()
+		ls, primaryChain := newByronGenesisAnchorTestLedger(
+			t,
+			genesisHash.String(),
+		)
+		addBlock(t, primaryChain)
+		later := byronTestEbbHeader(t, 1, true).BlockHeader
+		err := ls.ValidateChainSelectionHeaderCrypto(later)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrByronGenesisMismatch)
+	})
+
+	// A local misconfiguration says nothing about the peer.
+	t.Run("unconfigured genesis is not a genesis verdict", func(t *testing.T) {
+		t.Parallel()
+		ls, primaryChain := newByronGenesisAnchorTestLedger(t, "")
+		addBlock(t, primaryChain)
+		err := ls.ValidateChainSelectionHeaderCrypto(foreignHeader)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrByronGenesisMismatch)
+		err = ls.validateByronGenesisAnchor(foreignHeader)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrByronGenesisMismatch)
+	})
+}
+
 // TestValidateByronPBFTHeaderCryptoRejectsNilHeaders calls the Byron header
 // validator with typed-nil headers, the shape a Byron block type can carry
 // in process. It must return an error rather than read through the header.

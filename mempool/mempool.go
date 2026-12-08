@@ -258,6 +258,24 @@ type TxValidationSessionProvider interface {
 	) error) error
 }
 
+// MempoolTxValidationSessionProvider optionally pins a batch of validations
+// to one coherent ledger snapshot, judged at the slot after the applied tip.
+// When a validator implements it, the mempool uses it in place of
+// TxValidationSessionProvider, whose session judges at the forging slot.
+// LedgerState implements it.
+type MempoolTxValidationSessionProvider interface {
+	WithMempoolTxValidationSession(context.Context, func(
+		validate func(
+			tx gledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+	) error) error
+}
+
 // TxSizeLimitProvider optionally reports the MaxTxSize ledger validation
 // applies to a transaction of a given era, so admission can refuse an
 // oversized submission before constructing the ledger transaction, taking the
@@ -298,7 +316,10 @@ type MempoolConfig struct {
 	// ConsumerCacheBytes bounds retained transaction body bytes per consumer.
 	// Zero uses one quarter of MempoolCapacity.
 	ConsumerCacheBytes int64
-	CurrentSlotFunc    func() uint64 // returns current slot for early TX rejection
+	// CurrentSlotFunc returns the current slot, the slot RemoveTxsByHash
+	// takes a confirming block to be at. Validity intervals are left to the
+	// validator, which judges them at the slot after its applied tip.
+	CurrentSlotFunc func() uint64
 	// MaxAPISubmissions sizes the validation-slot pool reserved for
 	// transactions submitted through an API (see WithAPISubmission). It is
 	// separate from the pool used by peer relay, so API load never takes
@@ -2389,14 +2410,39 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 			return fn(validate, stillCurrent, commitIfCurrent)
 		})
 	}
-	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
-		return provider.WithTxValidationSession(ctx, fn)
+	if withSession := m.plainTxValidationSession(); withSession != nil {
+		return withSession(ctx, fn)
 	}
 	return fn(
 		m.validator.ValidateTxWithOverlay,
 		func() bool { return true },
 		func(commit func() error) (bool, error) { return true, commit() },
 	)
+}
+
+// plainTxValidationSession returns the validator's session without a
+// resolver, preferring the one judged at the slot after the applied tip, or
+// nil when the validator offers no session.
+func (m *Mempool) plainTxValidationSession() func(
+	context.Context,
+	func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]lcommon.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+	) error,
+) error {
+	if provider, ok := m.validator.(MempoolTxValidationSessionProvider); ok {
+		return provider.WithMempoolTxValidationSession
+	}
+	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
+		return provider.WithTxValidationSession
+	}
+	return nil
 }
 
 // withResolvingTxValidationSession runs an admission's validation session,
@@ -2424,8 +2470,9 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 	if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
 		return provider.WithResolvingTxValidationSession(ctx, fn)
 	}
-	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
-		return provider.WithTxValidationSession(ctx, func(
+	withSession := m.plainTxValidationSession()
+	if withSession != nil {
+		return withSession(ctx, func(
 			validate func(
 				gledger.Transaction,
 				map[utxoref.Key]struct{},
@@ -2709,24 +2756,6 @@ func (m *Mempool) AddTransaction(
 		txHashRaw.Bytes(),
 		trace.WithTimestamp(received),
 	)
-	// Early reject TXs whose validity interval hasn't started yet.
-	// Compare against the current wall-clock slot rather than the last
-	// block slot. Quiet networks often have a tip that lags the current
-	// slot, and using the tip would incorrectly reject transactions that
-	// are already valid now.
-	if m.config.CurrentSlotFunc != nil {
-		if start := tmpTx.ValidityIntervalStart(); start > 0 {
-			currentSlot := m.config.CurrentSlotFunc()
-			if start > currentSlot {
-				invalidSubmission = true
-				return fmt.Errorf(
-					"transaction validity interval start %d is beyond current slot %d",
-					start,
-					currentSlot,
-				)
-			}
-		}
-	}
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event

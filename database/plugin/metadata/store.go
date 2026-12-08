@@ -1362,7 +1362,8 @@ type TransactionStore interface {
 		types.Txn,
 	) ([]models.Transaction, error)
 
-	// GetAddressesByCredential retrieves distinct address mappings for a stake credential.
+	// GetAddressesByCredential retrieves the distinct payment credentials of
+	// a stake credential, ordered by the first output paying each.
 	GetAddressesByCredential(
 		uint8, // credentialTag
 		[]byte, // stakingKey
@@ -2657,6 +2658,17 @@ type MetadataStore interface {
 	// delegators.
 	GetActivePoolStakeTotal(types.Txn) (uint64, error)
 
+	// GetActiveAccountDepositTotal returns the deposits the registered
+	// stake accounts hold: for each active account, the deposit of its most
+	// recent registration, a certificate in one of the five registering
+	// tables or its active import or genesis baseline. unknown counts the
+	// active accounts whose held deposit is not recorded (no registration,
+	// or a NULL deposit), which total leaves out rather than counting as
+	// zero.
+	GetActiveAccountDepositTotal(
+		types.Txn,
+	) (total uint64, unknown uint64, err error)
+
 	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
 	// reward balances of the active accounts delegated to that pool: the
 	// unwithdrawn rewards GetStakeByPools leaves out. A reward balance is
@@ -2888,6 +2900,15 @@ type MetadataStore interface {
 		lcommon.Blake2b256,
 		types.Txn,
 	) (*models.Datum, error)
+
+	// GetRedeemerData returns the CBOR of redeemer data by the hash of
+	// that data, or nil if no stored redeemer carries it. Plutus data a
+	// transaction passes only as a redeemer argument is in no datum row, so
+	// a datum lookup falls back to this. API storage mode only.
+	GetRedeemerData(
+		lcommon.Blake2b256,
+		types.Txn,
+	) ([]byte, error)
 
 	// GetActiveAccountCredentials returns the stake credentials (tag + key) of
 	// every currently active account. Used by Mithril v2 catch-up

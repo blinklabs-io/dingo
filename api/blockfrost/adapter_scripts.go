@@ -243,10 +243,19 @@ func (a *NodeAdapter) storedDatum(hash []byte) (*models.Datum, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get datum %x: %w", hash, err)
 	}
-	if datum == nil {
+	if datum != nil {
+		return datum, nil
+	}
+	// db-sync answers a datum hash from its redeemer_data table as well, so
+	// plutus data passed only as a redeemer argument is found too.
+	data, err := a.db().Metadata().GetRedeemerData(datumHash, nil)
+	if err != nil {
+		return nil, fmt.Errorf("get redeemer data %x: %w", hash, err)
+	}
+	if data == nil {
 		return nil, fmt.Errorf("datum %x: %w", hash, ErrDatumNotFound)
 	}
-	return datum, nil
+	return &models.Datum{Hash: datumHash.Bytes(), RawDatum: data}, nil
 }
 
 // DatumJSON returns the detailed-schema JSON of a datum.

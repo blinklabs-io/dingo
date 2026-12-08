@@ -242,10 +242,10 @@ var Manifest = []Index{
 	},
 	// Keyed by an address or a script hash, which arrive in random order, so
 	// each backfill insert would dirty an unrelated leaf page. None is a
-	// conflict target or read by backfill's write path: utxo_address and
-	// redeemer_script conflict on their primary keys and are cleared by
-	// transaction id or utxo id, which the primary key leads with. All serve
-	// API reads, so they are rebuilt before the API reports ready.
+	// conflict target or read by backfill's write path: utxo_address,
+	// redeemer_script and redeemer_data conflict on their primary keys and are
+	// cleared by transaction id or utxo id, which the primary key leads with.
+	// All serve API reads, so they are rebuilt before the API reports ready.
 	{
 		Name: "idx_utxo_address_order", Table: "utxo_address",
 		Columns: []string{
@@ -257,6 +257,11 @@ var Manifest = []Index{
 		Name: "idx_redeemer_script_position", Table: "redeemer_script",
 		Columns: []string{"script_hash", "slot", "tx_index", "tag", "index"},
 		Notes:   "Script redeemer count and listing", Critical: true,
+	},
+	{
+		Name: "idx_redeemer_data_hash", Table: "redeemer_data",
+		Columns: []string{"hash"},
+		Notes:   "Datum lookup by redeemer data hash", Critical: true,
 	},
 	{
 		Name: "idx_asset_mint_burn_slot", Table: "asset_mint_burn",

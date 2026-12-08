@@ -25,6 +25,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/blinklabs-io/plutigo/syn"
@@ -619,4 +620,34 @@ func TestEvaluateTxReportsFeeWhenRedeemersFail(t *testing.T) {
 			},
 		)
 	})
+}
+
+func TestKeyLockedSpendErrorNamesOnlyKeyLockedInputs(t *testing.T) {
+	t.Parallel()
+	hash := make([]byte, lcommon.AddressHashSize)
+	spend := func(addrType uint8) script.ScriptPurpose {
+		addr, err := lcommon.NewAddressFromParts(addrType, 0, hash, nil)
+		require.NoError(t, err)
+		input := shelleyInput(t)
+		return script.ScriptPurposeSpending{Input: lcommon.Utxo{
+			Id:     input,
+			Output: &babbage.BabbageTransactionOutput{OutputAddress: addr},
+		}}
+	}
+
+	err := keyLockedSpendError(spend(lcommon.AddressTypeKeyNone))
+	var notScript RedeemerInputNotScriptLockedError
+	require.ErrorAs(t, err, &notScript)
+	require.Equal(t, shelleyInput(t).String(), notScript.Input.String())
+	require.NoError(t, keyLockedSpendError(spend(lcommon.AddressTypeScriptNone)))
+	require.NoError(t, keyLockedSpendError(script.ScriptPurposeMinting{}))
+}
+
+func shelleyInput(t *testing.T) lcommon.TransactionInput {
+	t.Helper()
+	input, err := shelley.NewShelleyTransactionInput(
+		"0c07395aed88bdddc6de0518d1462dd0ec7e52e1e3a53599f7cdb24dc80237f8", 1,
+	)
+	require.NoError(t, err)
+	return input
 }
