@@ -28,20 +28,18 @@ import (
 func TestAccountHistoryBatchLookupsSeekTheCredentialIndex(t *testing.T) {
 	t.Parallel()
 	store := newFilePlannerStatsStore(t, nil)
-	for _, table := range []string{
-		"stake_registration", "stake_deregistration", "account_reward_delta",
-	} {
-		_, err := store.writeDB.Exec(`WITH RECURSIVE s(i) AS
- (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 20000)
-INSERT INTO ` + table + ` (staking_key, credential_tag, added_slot)
-SELECT randomblob(28), i % 10 = 0, i FROM s`)
-		if table == "account_reward_delta" {
-			_, err = store.writeDB.Exec(`WITH RECURSIVE s(i) AS
- (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 20000)
-INSERT INTO account_reward_delta
+	const rows = `WITH RECURSIVE s(i) AS
+ (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 20000) `
+	for _, insert := range []string{
+		`INSERT INTO stake_registration (staking_key, credential_tag, added_slot)
+SELECT randomblob(28), i % 10 = 0, i FROM s`,
+		`INSERT INTO stake_deregistration (staking_key, credential_tag, added_slot)
+SELECT randomblob(28), i % 10 = 0, i FROM s`,
+		`INSERT INTO account_reward_delta
  (staking_key, credential_tag, tx_hash, amount, added_slot)
-SELECT randomblob(28), i % 10 = 0, randomblob(32), '1', i FROM s`)
-		}
+SELECT randomblob(28), i % 10 = 0, randomblob(32), '1', i FROM s`,
+	} {
+		_, err := store.writeDB.Exec(rows + insert)
 		require.NoError(t, err)
 	}
 	_, err := store.OptimizePlannerStatsContext(
