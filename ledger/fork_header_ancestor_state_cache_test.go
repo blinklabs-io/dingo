@@ -184,7 +184,7 @@ func newPeerForkAncestorStateFixture(
 			snapshot.generation, snapshot.contextGeneration,
 		)
 		return ls.verifyPeerForkTargetEpochAncestors(t.Context(),
-			conn, headers, epoch, epochNonce, snapshot,
+			conn, headers, epoch, epochNonce, snapshot, anchorPoint,
 		)
 	}
 	return peerForkAncestorStateFixture{ls: ls, checks: checks, verify: verify}

@@ -355,6 +355,7 @@ func TestPeerForkAncestorCryptoCacheStillChecksStateAfterCryptoSuccess(
 		epoch,
 		badNonce,
 		ls.loadConsensusSnapshot(),
+		ocommon.Point{Slot: cached.ancestor.Slot, Hash: cached.ancestor.Hash},
 	)
 	require.Error(t, err)
 	require.False(t, IsHeaderVerificationDeferred(err))
