@@ -59,3 +59,15 @@ func TestCalculateMinFeeNegativePricesDoNotSaturate(t *testing.T) {
 	)
 	require.Equal(t, uint64(44*2000+155381), got)
 }
+
+func TestCeilRatPastUint64IsExact(t *testing.T) {
+	t.Parallel()
+	pow64 := new(big.Int).Lsh(big.NewInt(1), 64)
+	in := new(big.Rat).SetFrac(
+		new(big.Int).Add(pow64, big.NewInt(1)),
+		big.NewInt(1),
+	)
+	got := ceilRat(in)
+	want := new(big.Int).Add(pow64, big.NewInt(1))
+	require.Equal(t, 0, want.Cmp(got))
+}

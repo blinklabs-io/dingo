@@ -5597,3 +5597,31 @@ func TestValidateTxFeeSumsExUnitsPastInt64(t *testing.T) {
 		assert.Equal(t, 0, exactMin.Cmp(feeTooSmall.Min))
 	})
 }
+
+func TestTieredRefScriptFeeIsNotCappedAtUint64(t *testing.T) {
+	t.Parallel()
+	costPerByte := new(big.Rat).SetInt(
+		new(big.Int).SetUint64(math.MaxUint64),
+	)
+	got := calculateTieredRefScriptFeeBig(
+		2,
+		costPerByte,
+		25_600,
+		big.NewRat(1, 1),
+	)
+	want := new(big.Int).Mul(
+		new(big.Int).SetUint64(math.MaxUint64),
+		big.NewInt(2),
+	)
+	assert.Equal(t, 0, want.Cmp(got))
+	assert.Equal(
+		t,
+		uint64(math.MaxUint64),
+		calculateTieredRefScriptFee(
+			2,
+			costPerByte,
+			25_600,
+			big.NewRat(1, 1),
+		),
+	)
+}
