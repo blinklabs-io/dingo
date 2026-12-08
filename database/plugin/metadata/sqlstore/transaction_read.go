@@ -1075,7 +1075,18 @@ WITH account_rows AS (
          FIRST_VALUE(at.tx_index) OVER w AS first_tx_index,
          FIRST_VALUE(at.transaction_id) OVER w AS first_tx_id
   FROM address_transaction at
-  WHERE at.credential_tag = ? AND at.staking_key = ?
+  WHERE at.credential_tag = ? AND at.staking_key = ?`
+	args := []any{credentialTag, stakingKey}
+	// The upper bound applies before the window: a later row never changes
+	// a retained row's first appearance, so leaving it out of the window
+	// spares computing first-seen values for the rest of the history. The
+	// lower bound stays outside, because earlier rows decide first
+	// appearance.
+	if to != nil {
+		query += " AND (at.slot, at.tx_index) <= (?, ?)"
+		args = append(args, to.Slot, to.TxIndex)
+	}
+	query += `
   WINDOW w AS (
     PARTITION BY at.payment_key, at.payment_script
     ORDER BY at.slot ASC, at.tx_index ASC
@@ -1087,14 +1098,9 @@ FROM account_rows ar
 JOIN "transaction" th ON th.id = ar.transaction_id
 JOIN applied_transaction tx ON tx.tx_id = th.id
 WHERE 1 = 1`
-	args := []any{credentialTag, stakingKey}
 	if from != nil {
 		query += " AND (ar.slot, ar.tx_index) >= (?, ?)"
 		args = append(args, from.Slot, from.TxIndex)
-	}
-	if to != nil {
-		query += " AND (ar.slot, ar.tx_index) <= (?, ?)"
-		args = append(args, to.Slot, to.TxIndex)
 	}
 	query += `
 ORDER BY ar.slot ` + direction + `, ar.tx_index ` + direction +

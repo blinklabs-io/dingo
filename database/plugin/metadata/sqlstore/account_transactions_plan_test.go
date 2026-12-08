@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,9 +49,19 @@ func TestAccountTransactionsQueryPlansOnStakeIndex(t *testing.T) {
 	_, err = store.writeDB.Exec("ANALYZE sqlite_schema")
 	require.NoError(t, err)
 
-	for _, order := range []string{"asc", "desc"} {
+	bound := &models.AddressTransactionPosition{Slot: 100, TxIndex: 1}
+	for _, tc := range []struct {
+		order    string
+		from, to *models.AddressTransactionPosition
+	}{
+		{"asc", nil, nil},
+		{"desc", nil, nil},
+		{"asc", bound, bound},
+		{"desc", bound, bound},
+	} {
+		order := tc.order
 		query, args := accountTransactionsQuery(
-			1, make([]byte, 28), order, nil, nil,
+			1, make([]byte, 28), order, tc.from, tc.to,
 		)
 		plan := queryPlan(t, store.writeDB, query, args...)
 		require.NotContains(t, plan, "idx_addr_tx_payment_position",
