@@ -2341,6 +2341,26 @@ func TestParseDRepIdentifierHexIsAmbiguous(t *testing.T) {
 	assert.False(t, credential.CredentialTagKnown)
 }
 
+// TestParseDRepIdentifierLegacyIsKeyHash verifies a headerless "drep" bech32
+// identifier names a key-hash DRep, as Blockfrost reads it: a script DRep of
+// the same hash is reachable only through drep_script or a CIP-129 id.
+func TestParseDRepIdentifierLegacyIsKeyHash(t *testing.T) {
+	t.Parallel()
+
+	credential, err := parseDRepIdentifier(
+		"drep1wcl0w4np7rxceraptxne67dlaru6w6rchk407uq9nrhquq6gltn",
+	)
+	require.NoError(t, err)
+	want, err := hex.DecodeString(
+		"763ef75661f0cd8c8fa159a79d79bfe8f9a76878bdaaff700598ee0e",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, want, credential.Hash)
+	assert.False(t, credential.HasScript)
+	assert.True(t, credential.CredentialTagKnown)
+	assert.False(t, credential.CIP129)
+}
+
 func TestHandleDRepInvalidIdentifier(t *testing.T) {
 	t.Parallel()
 

@@ -29,9 +29,8 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// drepTags lists the credential tags an identifier may name. A legacy
-// hash-only identifier may name either a key or a script DRep, and the key
-// form is tried first.
+// drepTags lists the credential tags an identifier may name. A raw hex hash
+// may name either a key or a script DRep, and the key form is tried first.
 func drepTags(credential DRepCredential) []uint8 {
 	if !credential.CredentialTagKnown {
 		return []uint8{0, 1}
