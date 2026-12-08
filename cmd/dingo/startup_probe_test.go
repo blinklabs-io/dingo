@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
@@ -126,30 +128,24 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 
 	// The store is locked, so resolution is still running whenever this
 	// answers; the listener must come up inside that window.
-	deadline := time.Now().Add(10 * time.Second)
 	var live int
-	var getErr error
-	for time.Now().Before(deadline) {
+	var finished *result
+	testutil.WaitForCondition(t, func() bool {
 		select {
 		case r := <-done:
-			release()
-			require.NoError(t, r.err)
-			require.Fail(t, "settings resolution finished while the store was locked")
+			finished = &r
+			return true
 		default:
 		}
-		live, getErr = get(health.PathLive)
-		if getErr == nil {
-			break
-		}
-		<-time.After(20 * time.Millisecond)
-	}
-	if getErr != nil {
-		release()
-		<-done
-	}
-	require.NoError(
-		t, getErr,
+		code, err := get(health.PathLive)
+		live = code
+		return err == nil
+	}, testutil.AsyncWait,
 		"the health port must answer while settings resolution opens the store",
+	)
+	require.Nil(
+		t, finished,
+		"settings resolution finished while the store was locked",
 	)
 	require.Equal(t, http.StatusOK, live)
 	ready, err := get(health.PathReady)
@@ -157,12 +153,10 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, ready)
 
 	release()
-	var r result
-	select {
-	case r = <-done:
-	case <-time.After(60 * time.Second):
-		require.FailNow(t, "settings resolution did not finish after the lock was released")
-	}
+	r := testutil.RequireReceive(
+		t, done, testutil.AsyncWait,
+		"settings resolution did not finish after the lock was released",
+	)
 	require.NoError(t, r.err)
 	require.NotNil(t, r.probes)
 	t.Cleanup(func() { r.probes.shutdown(context.Background()) })
@@ -212,4 +206,63 @@ func TestResolveStartupSettingsBindsNothingWhenNotServing(t *testing.T) {
 		require.NoError(t, err, "%s must not hold the health port", mode)
 		require.NoError(t, ln.Close())
 	}
+}
+
+// Each named chain gets its own startup probe on its own port, keyed by the
+// name serveRun reads back from ChainConfigs. A probe serveRun cannot find
+// keeps its port while node.Run tries to bind it.
+//
+// Not t.Parallel: LoadConfig and settings resolution publish the
+// process-wide config snapshot.
+func TestResolveStartupSettingsHandsEachChainItsProbe(t *testing.T) {
+	saved := config.GetConfig()
+	t.Cleanup(func() { config.PublishConfig(saved) })
+
+	dir := t.TempDir()
+	ports := map[string]uint{
+		"cardano-a": freeLoopbackPort(t),
+		"cardano-b": freeLoopbackPort(t),
+	}
+	yaml := "chains:\n"
+	for _, name := range []string{"cardano-a", "cardano-b"} {
+		yaml += "  " + name + ":\n" +
+			"    bindAddr: 127.0.0.1\n" +
+			"    healthPort: " +
+			strconv.FormatUint(uint64(ports[name]), 10) + "\n" +
+			"    databasePath: " +
+			filepath.Join(dir, name, "absent") + "\n"
+	}
+	configFile := filepath.Join(dir, "dingo.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte(yaml), 0o600))
+	cfg, err := config.LoadConfig(configFile)
+	require.NoError(t, err)
+	require.True(t, cfg.HasNamedChains())
+
+	probes, err := resolveStartupSettings(
+		cfg, config.RunModeServe, slog.New(slog.DiscardHandler),
+	)
+	require.NoError(t, err)
+	require.NotNil(t, probes)
+	t.Cleanup(func() { probes.shutdown(context.Background()) })
+
+	chains := cfg.ChainConfigs()
+	require.Len(t, chains, len(ports))
+	for _, chain := range chains {
+		probe, found := probes.take(chain.Name)
+		require.True(t, found, chain.Name)
+		require.NotNil(t, probe, chain.Name)
+		require.Equal(
+			t,
+			net.JoinHostPort(
+				"127.0.0.1",
+				strconv.FormatUint(uint64(ports[chain.Name]), 10),
+			),
+			probe.listener.Addr().String(),
+			chain.Name,
+		)
+		require.NoError(t, serveHealthProbe(
+			slog.New(slog.DiscardHandler), "startup", probe,
+		).Shutdown(context.Background()))
+	}
+	require.Empty(t, probes.byChain, "every startup probe is handed over")
 }
