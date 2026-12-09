@@ -930,6 +930,16 @@ type UtxoStore interface {
 	// script-locked supply (blockfrost /network supply.locked).
 	GetScriptLockedSupply(types.Txn) (uint64, error)
 
+	// GetScriptLockedSupplyChange returns the lovelace of script-addressed
+	// outputs added in the slots after afterSlot through throughSlot, and of
+	// script-addressed outputs spent in those slots. The script-locked supply
+	// at throughSlot is the supply at afterSlot plus added less spent.
+	GetScriptLockedSupplyChange(
+		afterSlot uint64,
+		throughSlot uint64,
+		txn types.Txn,
+	) (added uint64, spent uint64, err error)
+
 	// GetUtxoBalanceByAddress returns the live-UTxO lovelace balance,
 	// per-asset balances (ordered by policy id then name), and live UTxO
 	// count for the given address. Payment-credential mode aggregates

@@ -2798,6 +2798,48 @@ SELECT amount FROM utxo
 WHERE payment_script = TRUE AND `+liveUtxo))
 }
 
+// GetScriptLockedSupplyChange reads the outputs a slot range added to and
+// spent from the script-locked supply through idx_utxo_added_slot and
+// idx_utxo_spend_slot, so it costs the range's outputs and spends rather than
+// every script-addressed output ever created.
+func (s *Store) GetScriptLockedSupplyChange(
+	afterSlot uint64,
+	throughSlot uint64,
+	txn types.Txn,
+) (uint64, uint64, error) {
+	if throughSlot <= afterSlot {
+		return 0, 0, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, 0, err
+	}
+	after, err := checkedInt64(afterSlot)
+	if err != nil {
+		return 0, 0, err
+	}
+	through := int64(math.MaxInt64)
+	if throughSlot < math.MaxInt64 {
+		through = int64(throughSlot)
+	}
+	added, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
+SELECT amount FROM utxo
+WHERE payment_script = TRUE AND added_slot > ? AND added_slot <= ?`),
+		after, through)
+	if err != nil {
+		return 0, 0, fmt.Errorf("sum script outputs added: %w", err)
+	}
+	spent, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
+SELECT u.amount FROM utxo_spend s
+JOIN utxo u ON u.id = s.utxo_id
+WHERE s.slot > ? AND s.slot <= ? AND u.payment_script = TRUE`),
+		after, through)
+	if err != nil {
+		return 0, 0, fmt.Errorf("sum script outputs spent: %w", err)
+	}
+	return added, spent, nil
+}
+
 func liveUtxosByAssetPolicyQuery() string {
 	return `-- name: GetLiveUtxosByAssetPolicy :many
 SELECT ` + utxoRowColumns + `

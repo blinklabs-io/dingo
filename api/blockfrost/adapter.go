@@ -185,6 +185,9 @@ type NodeAdapter struct {
 	// calidusKeys caches each pool's selected Calidus key registration per
 	// tip point.
 	calidusKeys tipCache[map[string]calidusRegistration]
+	// scriptLocked holds the script-locked supply at a slot no rollback can
+	// reach.
+	scriptLocked scriptLockedBase
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
@@ -1096,7 +1099,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	}
 	// Script-locked supply: lovelace held in live UTxOs whose payment
 	// credential is a script.
-	locked, err := meta.GetScriptLockedSupply(txn.Metadata())
+	locked, err := a.scriptLockedSupply(txn)
 	if err != nil {
 		return NetworkInfo{}, fmt.Errorf(
 			"get script-locked supply: %w",
