@@ -25,16 +25,22 @@ import (
 )
 
 // ProposalNetworkError is a Conway proposal network failure carrying every
-// account address the ledger rejects for naming another network:
-// ReturnAccounts holds one return account per offending proposal, and
-// TreasuryAccounts the offending withdrawal accounts of each treasury
-// withdrawal proposal that has any. Network is the ledger's network. Err is
-// the rule's own failure.
+// account address the ledger rejects for naming another network, in proposal
+// order: GOV checks each proposal's return account, then its treasury
+// withdrawal accounts, before moving to the next proposal. Network is the
+// ledger's network. Err is the rule's own failure.
 type ProposalNetworkError struct {
-	Network          uint
-	ReturnAccounts   []lcommon.Address
-	TreasuryAccounts [][]lcommon.Address
-	Err              error
+	Network   uint
+	Proposals []ProposalNetworkAccounts
+	Err       error
+}
+
+// ProposalNetworkAccounts are one proposal's accounts on another network:
+// its return account, or nil when that is on the ledger's network, and the
+// offending withdrawal accounts of a treasury withdrawal.
+type ProposalNetworkAccounts struct {
+	ReturnAccount    *lcommon.Address
+	TreasuryAccounts []lcommon.Address
 }
 
 func (e *ProposalNetworkError) Error() string { return e.Err.Error() }
@@ -71,27 +77,26 @@ func proposalNetworkDetail(
 		if proposal == nil {
 			return err
 		}
+		var accounts ProposalNetworkAccounts
 		if account := proposal.RewardAccount(); account.NetworkId() != network {
-			detail.ReturnAccounts = append(detail.ReturnAccounts, account)
+			accounts.ReturnAccount = &account
 		}
-		withdrawal, ok := proposal.GovAction().(*lcommon.TreasuryWithdrawalGovAction)
-		if !ok || withdrawal == nil {
-			continue
-		}
-		var accounts []lcommon.Address
-		for account := range withdrawal.Withdrawals {
-			if account == nil {
-				return err
-			}
-			if account.NetworkId() != network {
-				accounts = append(accounts, *account)
+		if withdrawal, ok := proposal.GovAction().(*lcommon.TreasuryWithdrawalGovAction); ok &&
+			withdrawal != nil {
+			for account := range withdrawal.Withdrawals {
+				if account == nil {
+					return err
+				}
+				if account.NetworkId() != network {
+					accounts.TreasuryAccounts = append(accounts.TreasuryAccounts, *account)
+				}
 			}
 		}
-		if len(accounts) > 0 {
-			detail.TreasuryAccounts = append(detail.TreasuryAccounts, accounts)
+		if accounts.ReturnAccount != nil || len(accounts.TreasuryAccounts) > 0 {
+			detail.Proposals = append(detail.Proposals, accounts)
 		}
 	}
-	if len(detail.ReturnAccounts) == 0 && len(detail.TreasuryAccounts) == 0 {
+	if len(detail.Proposals) == 0 {
 		return err
 	}
 	return detail

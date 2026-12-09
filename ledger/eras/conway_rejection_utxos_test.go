@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -91,4 +92,92 @@ func TestConwayRuleFailureDetail_Translation(t *testing.T) {
 	require.ErrorIs(t, detail, donation)
 	assert.Equal(t, 1, translation.Redeemers)
 	assert.Nil(t, translation.InlineDatumInput)
+}
+
+// The node's PlutusV1 and PlutusV2 contexts reject voting procedures,
+// proposal procedures, a treasury donation and a current treasury value, in
+// that order, before translating any input. A failure behind an earlier one
+// is not what the node reports, so it keeps no translation detail.
+func TestConwayRuleFailureDetail_TranslationYieldsToEarlierGuard(t *testing.T) {
+	t.Parallel()
+	v1Script := lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	scriptHash := v1Script.Hash()
+	scriptAddr := append([]byte{0x70}, scriptHash[:]...)
+	spent := rejectionTestInput(0x01)
+	inlineDatum, err := cbor.Encode(uint64(42))
+	require.NoError(t, err)
+	spentOutput, err := cbor.Encode(map[uint]any{
+		0: scriptAddr,
+		1: uint64(5_000_000),
+		2: []any{1, cbor.Tag{Number: 24, Content: inlineDatum}},
+	})
+	require.NoError(t, err)
+	out, err := babbage.NewBabbageTransactionOutputFromCbor(spentOutput)
+	require.NoError(t, err)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, out)
+	tx := func(extra map[uint]any) lcommon.Transaction {
+		body := map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{},
+			2: uint64(200_000),
+		}
+		maps.Copy(body, extra)
+		raw, err := cbor.Encode([]any{
+			body,
+			map[uint]any{
+				3: []any{[]byte(v1Script)},
+				5: []any{[]any{0, 0, uint64(0), []any{uint64(1), uint64(1)}}},
+			},
+			true,
+			nil,
+		})
+		require.NoError(t, err)
+		decoded, err := conway.NewConwayTransactionFromCbor(raw)
+		require.NoError(t, err)
+		return decoded
+	}
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 10
+	proposal := cbor.RawMessage(proposalTestProcedure(
+		t, proposalTestAccount(0xe0, 0x01), []any{6},
+	))
+	donation := conway.TreasuryDonationWithPlutusV1V2Error{
+		Donation:      7,
+		PlutusVersion: "PlutusV1",
+	}
+	inline := lcommon.InlineDatumsNotSupportedError{PlutusVersion: "PlutusV1"}
+	tests := map[string]struct {
+		cause error
+		extra map[uint]any
+	}{
+		"donation behind proposal procedures": {
+			donation,
+			map[uint]any{
+				20: cbor.NewSetType([]cbor.RawMessage{proposal}, true),
+				22: uint64(7),
+			},
+		},
+		"inline datum behind proposal procedures": {
+			inline,
+			map[uint]any{20: cbor.NewSetType([]cbor.RawMessage{proposal}, true)},
+		},
+		"inline datum behind donation": {
+			inline,
+			map[uint]any{22: uint64(7)},
+		},
+		"inline datum behind current treasury value": {
+			inline,
+			map[uint]any{21: uint64(0)},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			detail := conwayRuleFailureDetail(tc.cause, tx(tc.extra), 0, ls, pp)
+			var translation *TranslationError
+			assert.NotErrorAs(t, detail, &translation)
+			assert.ErrorIs(t, detail, tc.cause)
+		})
+	}
 }

@@ -434,23 +434,26 @@ func conwayGovFailure(cause error) ([]any, bool, error) {
 	return nil, false, nil
 }
 
-// conwayProposalNetworkFailures encodes a ProposalProcedureNetworkIdMismatch
-// for each return account and a TreasuryWithdrawalsNetworkIdMismatch for
-// each treasury withdrawal proposal, as GOV checks them proposal by proposal.
+// conwayProposalNetworkFailures encodes, proposal by proposal as GOV checks
+// them, a ProposalProcedureNetworkIdMismatch for the return account and a
+// TreasuryWithdrawalsNetworkIdMismatch for the withdrawal accounts.
 func conwayProposalNetworkFailures(e *eras.ProposalNetworkError) (any, bool, error) {
 	var failures ledgerFailures
-	for _, account := range e.ReturnAccounts {
-		raw, err := account.Bytes()
-		if err != nil {
-			return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
+	for _, proposal := range e.Proposals {
+		if proposal.ReturnAccount != nil {
+			raw, err := proposal.ReturnAccount.Bytes()
+			if err != nil {
+				return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
+			}
+			failures = append(failures, []any{
+				conwayLedgerGovFailure,
+				[]any{conwayGovProposalNetworkIdMismatch, raw, e.Network},
+			})
 		}
-		failures = append(failures, []any{
-			conwayLedgerGovFailure,
-			[]any{conwayGovProposalNetworkIdMismatch, raw, e.Network},
-		})
-	}
-	for _, accounts := range e.TreasuryAccounts {
-		sorted := slices.Clone(accounts)
+		if len(proposal.TreasuryAccounts) == 0 {
+			continue
+		}
+		sorted := slices.Clone(proposal.TreasuryAccounts)
 		slices.SortStableFunc(sorted, compareRewardAccount)
 		raws := make([]any, 0, len(sorted))
 		for _, account := range sorted {
@@ -469,6 +472,23 @@ func conwayProposalNetworkFailures(e *eras.ProposalNetworkError) (any, bool, err
 		return nil, false, nil
 	}
 	return failures, true, nil
+}
+
+// invalidPrevGovActionIdProposal returns the proposal an InvalidPrevGovActionId
+// failure names. GOV reports it at most once per proposal, when the proposal
+// cannot join its purpose's tree, but the hard fork and ancestry rules each
+// reject a hard fork whose predecessor does not exist.
+func invalidPrevGovActionIdProposal(failure any) (cbor.RawMessage, bool) {
+	ledger, ok := failure.([]any)
+	if !ok || len(ledger) != 2 || ledger[0] != any(conwayLedgerGovFailure) {
+		return nil, false
+	}
+	gov, ok := ledger[1].([]any)
+	if !ok || len(gov) != 2 || gov[0] != any(conwayGovInvalidPrevGovActionId) {
+		return nil, false
+	}
+	proposal, ok := gov[1].(cbor.RawMessage)
+	return proposal, ok
 }
 
 // conwayProposalFailure encodes a failure GOV attributes to one proposal.

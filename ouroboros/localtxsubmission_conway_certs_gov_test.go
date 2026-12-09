@@ -504,16 +504,32 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 	}{
 		"network mismatch": {
 			cause: &eras.ProposalNetworkError{
-				Network:        0,
-				ReturnAccounts: []lcommon.Address{returnAccount},
-				TreasuryAccounts: [][]lcommon.Address{
-					{keyAccount, scriptAccount},
-				},
+				Network: 0,
+				Proposals: []eras.ProposalNetworkAccounts{{
+					ReturnAccount:    &returnAccount,
+					TreasuryAccounts: []lcommon.Address{keyAccount, scriptAccount},
+				}},
 				Err: conway.WrongNetworkProposalAddressError{},
 			},
 			expected: []any{
 				ledgerTestGov(2, returnAccountRaw, 0),
 				ledgerTestGov(3, ledgerTestSet(scriptAccountRaw, keyAccountRaw), 0),
+			},
+		},
+		// GOV finishes one proposal before the next, so a treasury account
+		// of the first proposal precedes the return account of the second.
+		"network mismatch in proposal order": {
+			cause: &eras.ProposalNetworkError{
+				Network: 0,
+				Proposals: []eras.ProposalNetworkAccounts{
+					{TreasuryAccounts: []lcommon.Address{keyAccount}},
+					{ReturnAccount: &returnAccount},
+				},
+				Err: conway.WrongNetworkProposalAddressError{},
+			},
+			expected: []any{
+				ledgerTestGov(3, ledgerTestSet(keyAccountRaw), 0),
+				ledgerTestGov(2, returnAccountRaw, 0),
 			},
 		},
 		"malformed parameter change": {
@@ -536,6 +552,19 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 		},
 		"invalid predecessor": {
 			cause:    detail(conway.InvalidGovActionAncestorError{ActionId: prev}, nil),
+			expected: []any{ledgerTestGov(8, proposal)},
+		},
+		// The hard fork and ancestry rules both reject a hard fork whose
+		// predecessor does not exist; GOV reports the proposal once.
+		"invalid predecessor from two rules": {
+			cause: errors.Join(
+				fmt.Errorf("conway utxo validation rule 5: %w", detail(
+					conway.InvalidGovActionAncestorError{ActionId: prev}, nil,
+				)),
+				fmt.Errorf("conway utxo validation rule 6: %w", detail(
+					conway.InvalidGovActionAncestorError{ActionId: prev}, nil,
+				)),
+			),
 			expected: []any{ledgerTestGov(8, proposal)},
 		},
 		"hard fork cannot follow": {

@@ -56,6 +56,21 @@ func translationDetail(
 		return err
 	}
 	_, donation := errors.AsType[conway.TreasuryDonationWithPlutusV1V2Error](err)
+	// guardConwayFeaturesForPlutusV1V2 (Conway/TxInfo.hs) rejects voting
+	// procedures, proposal procedures, a donation and a current treasury
+	// value, in that order, before any input is translated. The node then
+	// reports the earlier feature, which carries no detail here.
+	if len(tx.VotingProcedures()) > 0 || len(tx.ProposalProcedures()) > 0 {
+		return err
+	}
+	if !donation {
+		if amount := tx.Donation(); amount != nil && amount.Sign() > 0 {
+			return err
+		}
+		if conwayCurrentTreasuryValuePresent(tx) {
+			return err
+		}
+	}
 	scriptInputs, resolveErr := resolveConwayScriptInputs(tx, ls, false)
 	if resolveErr != nil {
 		return err
