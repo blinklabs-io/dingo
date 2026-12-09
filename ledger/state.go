@@ -3135,8 +3135,15 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 			chainselection.ChainSwitchEventType,
 			ls.handleChainSwitchEvent,
 		)
-		ls.connClosedSubID = ls.config.EventBus.SubscribeFunc(
+		// A connection close is a one-shot transition with no replay: a
+		// detached subscriber would drop every later close, leaving dead
+		// peers selected for blockfetch and their requests unreleased. The
+		// handler takes chainsyncMutex, so nothing that holds or waits on
+		// it may publish on a path that waits for this subscriber.
+		ls.connClosedSubID = ls.config.EventBus.SubscribeFuncWithBufferPolicy(
 			ConnectionClosedEventType,
+			event.DefaultSubscriberBuffer,
+			event.SubscriberBackpressureBlock,
 			ls.handleConnectionClosedEvent,
 		)
 		ls.rewardPrecomputeSubID = ls.config.EventBus.SubscribeFunc(

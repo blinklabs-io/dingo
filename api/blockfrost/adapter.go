@@ -191,6 +191,9 @@ type NodeAdapter struct {
 	// assetList holds the asset count and listed quantities at a slot no
 	// rollback can reach.
 	assetList assetListBase
+	// epochActivity caches the block and transaction totals of epochs no
+	// rollback can reach.
+	epochActivity epochActivityCache
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
