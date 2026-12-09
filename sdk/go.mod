@@ -3,8 +3,8 @@ module github.com/blinklabs-io/dingo/sdk
 go 1.26.11
 
 require (
-	github.com/blinklabs-io/gouroboros v0.225.2
-	github.com/blinklabs-io/ouroboros-mock v0.22.0
+	github.com/blinklabs-io/gouroboros v0.225.3
+	github.com/blinklabs-io/ouroboros-mock v0.22.1
 	google.golang.org/grpc v1.84.0
 	google.golang.org/protobuf v1.36.12
 )

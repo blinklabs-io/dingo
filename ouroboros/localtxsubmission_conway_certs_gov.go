@@ -356,13 +356,6 @@ func conwayPoolFailure(cause error) ([]any, bool) {
 			e.VrfKeyHash.Bytes(),
 		}, true
 	}
-	if e, ok := errorValue[conway.DuplicateVrfKeyError](cause); ok {
-		return []any{
-			shelleyPoolVRFKeyHashAlreadyRegistered,
-			e.NewPoolId.Bytes(),
-			e.VrfKeyHash.Bytes(),
-		}, true
-	}
 	return nil, false
 }
 

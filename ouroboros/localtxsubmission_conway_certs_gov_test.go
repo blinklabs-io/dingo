@@ -226,14 +226,6 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 			},
 			expected: ledgerTestPool(6, pool[:], vrf[:]),
 		},
-		"pool vrf key in use in transaction": {
-			cause: conway.DuplicateVrfKeyError{
-				VrfKeyHash:     vrf,
-				NewPoolId:      pool,
-				ExistingPoolId: ledgerTestHash28(0x01),
-			},
-			expected: ledgerTestPool(6, pool[:], vrf[:]),
-		},
 		"proposal deposit incorrect": {
 			cause: conway.ProposalDepositIncorrectError{
 				Supplied: 3,

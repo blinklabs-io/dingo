@@ -185,7 +185,7 @@ func TestLocaltxmonitorProtocol_SnapshotHasTxNextTx(t *testing.T) {
 	capacity, size, count, err := client.GetSizes()
 	require.NoError(t, err)
 	require.Equal(t, uint32(1024*1024), capacity)
-	require.Equal(t, uint32(len(fixtures[0].body)), size)
+	require.Equal(t, uint32(mempoolTestTxSize(fixtures[0].body)), size)
 	require.Equal(t, uint32(1), count)
 
 	next, err := client.NextTx()

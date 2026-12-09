@@ -280,6 +280,15 @@ func measuresTestInput(
 	return input
 }
 
+// mempoolTestTxSize is the size the mempool monitor counts for a Conway
+// transaction: its length without the one-byte IsValid flag, which the ledger
+// size leaves out, plus the reference mempool's four-byte per-transaction
+// overhead.
+func mempoolTestTxSize(raw []byte) int {
+	const isValidFlagSize, perTxOverhead = 1, 4
+	return len(raw) - isValidFlagSize + perTxOverhead
+}
+
 // TestLocaltxmonitorProtocol_GetMeasures drives GetMeasures over a real
 // connection: each measure's size is summed over the snapshot's
 // transactions, and its capacity is derived from the current protocol
@@ -342,7 +351,9 @@ func TestLocaltxmonitorProtocol_GetMeasures(t *testing.T) {
 	require.Equal(t,
 		map[string]olocaltxmonitor.MeasureSizeAndCapacity{
 			olocaltxmonitor.MeasureTransactionBytes: {
-				Size:     uint64(len(parentRaw) + len(childRaw)),
+				Size: uint64(
+					mempoolTestTxSize(parentRaw) + mempoolTestTxSize(childRaw),
+				),
 				Capacity: 2 * previewBlockTxBytes,
 			},
 			olocaltxmonitor.MeasureExUnitsMemory: {
