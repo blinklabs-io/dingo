@@ -88,8 +88,10 @@ func encodeUtxoWholeResult(
 		if err != nil {
 			return nil, fmt.Errorf("encode whole UTxO key: %w", err)
 		}
+		// The stored bytes are the transaction's, which may write a large
+		// multi-asset map definite-length where the ledger does not.
 		value := txOut.Cbor()
-		if len(value) == 0 {
+		if len(value) == 0 || hasLedgerIndefiniteAssets(txOut) {
 			value, err = cbor.Encode(txOut)
 			if err != nil {
 				return nil, fmt.Errorf("encode whole UTxO output: %w", err)
@@ -106,14 +108,23 @@ func encodeUtxoWholeResult(
 		return bytes.Compare(entries[i].key, entries[j].key) < 0
 	})
 
+	// The ledger's encodeMap writes more than 23 entries indefinite-length.
+	indefinite := len(entries) > ledgerLengthThreshold
 	encoded := appendCborHead(nil, 4, 1)
-	encoded = appendCborHead(encoded, 5, uint64(len(entries)))
+	if indefinite {
+		encoded = append(encoded, 0xbf)
+	} else {
+		encoded = appendCborHead(encoded, 5, uint64(len(entries)))
+	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		encoded = append(encoded, entry.key...)
 		encoded = append(encoded, entry.value...)
+	}
+	if indefinite {
+		encoded = append(encoded, 0xff)
 	}
 	return encoded, nil
 }

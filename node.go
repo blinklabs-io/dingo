@@ -929,6 +929,7 @@ func (n *Node) ouroboros() *ouroborosPkg.Ouroboros {
 var (
 	_ mempool.TxValidationSessionProvider = (*ledger.LedgerState)(nil)
 	_ mempool.TxSizeLimitProvider         = (*ledger.LedgerState)(nil)
+	_ mempool.TxExUnitsLimitChecker       = (*ledger.LedgerState)(nil)
 )
 
 // Without the mempool session, revalidation would fall back to the forging

@@ -499,10 +499,15 @@ func TestQueryViewStakePoolParamsUsesFrozenEpoch(t *testing.T) {
 		wrapped, ok := got.([]any)
 		require.True(t, ok)
 		require.Len(t, wrapped, 1)
-		result, ok := wrapped[0].(map[gledger.PoolId]stakePoolParams)
-		require.True(t, ok)
+		result := decodeReplyItem[map[gledger.PoolId][]cbor.RawMessage](
+			t, wrapped[0],
+		)
 		require.Contains(t, result, id)
-		return result[id].Pledge
+		// The pledge is the third field of the ledger's StakePoolParams.
+		var pledge uint64
+		_, err := cbor.Decode(result[id][2], &pledge)
+		require.NoError(t, err)
+		return pledge
 	}
 
 	got, err := view.Query(t.Context(), stakePoolParamsQuery(pending), 0)
