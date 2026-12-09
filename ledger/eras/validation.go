@@ -403,7 +403,8 @@ func validateCommitteeCertificates(
 				if resignedInTx[key] {
 					if authorize {
 						return conway.ResignedCommitteeMemberHotKeyError{
-							ColdKey: credential.Credential,
+							ColdKey:        credential.Credential,
+							ColdCredential: credential,
 						}
 					}
 					return CommitteeMemberAlreadyResignedError{
@@ -416,15 +417,17 @@ func validateCommitteeCertificates(
 				continue
 			}
 			return conway.NotCommitteeMemberError{
-				Credential: credential.Credential,
-				Operation:  operation,
+				Credential:     credential.Credential,
+				ColdCredential: credential,
+				Operation:      operation,
 			}
 		}
 		resigned := member.Resigned || resignedInTx[key]
 		if resigned {
 			if authorize {
 				return conway.ResignedCommitteeMemberHotKeyError{
-					ColdKey: credential.Credential,
+					ColdKey:        credential.Credential,
+					ColdCredential: credential,
 				}
 			}
 			return CommitteeMemberAlreadyResignedError{
