@@ -2234,6 +2234,19 @@ func (f *BlockForger) checkAndForgeProduction(
 		}
 		return fmt.Errorf("failed to build block: %w", err)
 	}
+	// yieldedToIdenticalBlock settles a refused block whose identical copy
+	// the chain already holds as a shared-KES yield. Like the yield to an
+	// already-signed slot above, it counts no selection fallback result: the
+	// producer whose copy the chain adopted counts the slot.
+	yieldedToIdenticalBlock := func(refusal error) bool {
+		if !f.adoptedIdenticalBlock(block, refusal) {
+			return false
+		}
+		leaderSlotMissed = false
+		forgeOutcome = forgeTimingOutcomeSharedKESYielded
+		buildStats.fallbackResult = ""
+		return true
+	}
 	forgeOutcome = forgeTimingOutcomeForged
 	if buildStats.empty {
 		forgeOutcome = forgeTimingOutcomeEmpty
@@ -2268,6 +2281,14 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 		}
 		if validationErr != nil {
+			// Only a validation that reached no verdict can be the
+			// identical block's doing. A verdict judges these exact bytes
+			// against their parent, so the chain's identical copy is just
+			// as invalid and the slot is a failed forge.
+			if errors.Is(validationErr, ErrForgedBlockStateChanged) &&
+				yieldedToIdenticalBlock(validationErr) {
+				return nil
+			}
 			f.incCouldNotForge()
 			if errors.Is(validationErr, ErrForgedBlockStateChanged) {
 				if err := ctx.Err(); err != nil {
@@ -2383,6 +2404,9 @@ func (f *BlockForger) checkAndForgeProduction(
 	if altBlockContext != nil {
 		adopted, addErr := f.adoptSiblingBlockSafe(ctx, block, blockCbor)
 		if addErr != nil {
+			if yieldedToIdenticalBlock(addErr) {
+				return nil
+			}
 			f.incCouldNotForge()
 			return fmt.Errorf(
 				"failed to adopt alternative block: %w",
@@ -2404,6 +2428,9 @@ func (f *BlockForger) checkAndForgeProduction(
 			return nil
 		}
 	} else if addErr := f.addBlockSafe(ctx, block, blockCbor); addErr != nil {
+		if yieldedToIdenticalBlock(addErr) {
+			return nil
+		}
 		f.incCouldNotForge()
 		return fmt.Errorf("failed to add block: %w", addErr)
 	}
@@ -3287,7 +3314,9 @@ type forgeBuildStats struct {
 	// attempt, and when the fallback build itself failed -- that path is
 	// already counted where it happens, because no adoption follows it --
 	// except that a build refused because a shared KES signer already signed
-	// the slot is a yield to the signing producer and is counted nowhere.
+	// the slot is a yield to the signing producer and is counted nowhere. A
+	// refused block whose identical copy the chain holds is the same yield,
+	// so the caller clears its result.
 	fallbackResult string
 }
 
@@ -4366,6 +4395,44 @@ func (f *BlockForger) alternativeBlockContext(
 		BlockNumber: tip.BlockNumber,
 		Rival:       tip,
 	}, true
+}
+
+// adoptedIdenticalBlock reports whether this node's own block for the slot
+// reached the chain by another route after it was refused here: with a shared
+// KES signer, another producer of the pool builds the byte-identical block
+// (same hash), the signer signs that header for both, and the chain holds or
+// has queued the other producer's copy. The block counts as held when it is on
+// the primary chain or is the crypto-verified header frontier waiting for its
+// body. That is the pool's block for the slot, not a missed slot; a different
+// block at the slot does not qualify.
+func (f *BlockForger) adoptedIdenticalBlock(
+	block ledger.Block,
+	refusal error,
+) bool {
+	if !f.sharedKESSigner || block == nil {
+		return false
+	}
+	point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+	held := pointsEqual(f.slotClock.PrimaryChainTip(), point)
+	if !held {
+		if safety, ok := f.slotClock.(ForgeSafetyTipProvider); ok {
+			_, headerTip, _, onChain, err := safety.PrimaryChainTipRelationAndHeader(
+				point,
+			)
+			held = err == nil &&
+				(onChain || pointsEqual(headerTip.Point, point))
+		}
+	}
+	if !held {
+		return false
+	}
+	f.logger.Info(
+		"forge skip: identical block for this slot is already on the chain",
+		"slot", block.SlotNumber(),
+		"hash", hex.EncodeToString(point.Hash),
+		"refusal", refusal,
+	)
+	return true
 }
 
 // adoptSiblingBlockSafe offers a forged alternative to chain selection,

@@ -573,8 +573,8 @@ func (o *Ouroboros) csjRotateDynamo() {
 // it did. A disengaged peer has streamed to its tip, and an observer's await
 // still counts as idle for the Genesis exit; but a jumper that cannot claim a
 // slot is never elected, never streams, and so never becomes idle. Each call
-// demotes at most one peer, so the retry that follows is bounded by their
-// number.
+// demotes at most one peer and the freed slot is not handed to another root,
+// so the retry that follows is bounded by their number.
 func (o *Ouroboros) csjYieldDisengagedSlot() bool {
 	j := o.csj
 	if o.chainsyncState == nil {
@@ -596,7 +596,7 @@ func (o *Ouroboros) csjYieldDisengagedSlot() bool {
 		if !tracked || observer {
 			continue
 		}
-		if !o.chainsyncState.SetClientObservabilityOnly(id, true) {
+		if !o.chainsyncState.YieldClientSlot(id) {
 			continue
 		}
 		o.config.Logger.Info(
