@@ -30,7 +30,8 @@ import (
 // first of them. For an inline datum
 // under PlutusV1, InlineDatumInput names the first input spent or referenced
 // whose output holds one, or else InlineDatumOutput the index of the first
-// such output created. Err is the rule's own failure.
+// such output created; it is the first output the node fails to translate.
+// Err is the rule's own failure.
 type TranslationError struct {
 	Redeemers         int
 	InlineDatumInput  lcommon.TransactionInput
@@ -116,20 +117,45 @@ func translationDetail(
 			if lookupErr != nil || utxo.Output == nil {
 				return err
 			}
-			if utxo.Output.Datum() != nil {
+			if inline, failed := plutusV1TxOutFailure(utxo.Output); failed {
+				if !inline {
+					return err
+				}
 				detail.InlineDatumInput = input
 				return detail
 			}
 		}
 	}
 	for idx, output := range tx.Outputs() {
-		if output != nil && output.Datum() != nil {
+		if output == nil {
+			continue
+		}
+		if inline, failed := plutusV1TxOutFailure(output); failed {
+			if !inline {
+				return err
+			}
 			index := uint32(idx) // #nosec G115 -- outputs fit a TxIx
 			detail.InlineDatumOutput = &index
 			return detail
 		}
 	}
 	return err
+}
+
+// plutusV1TxOutFailure reports whether transTxOutV1 (Babbage/TxInfo.hs)
+// rejects an output, and whether for its inline datum: it checks for a
+// reference script, then an inline datum, then a Byron address.
+func plutusV1TxOutFailure(output lcommon.TransactionOutput) (inline, failed bool) {
+	if output.ScriptRef() != nil {
+		return false, true
+	}
+	if output.Datum() != nil {
+		return true, true
+	}
+	if output.Address().Type() == lcommon.AddressTypeByron {
+		return false, true
+	}
+	return false, false
 }
 
 func isTranslationFailure(err error) bool {

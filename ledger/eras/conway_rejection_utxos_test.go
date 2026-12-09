@@ -15,12 +15,14 @@
 package eras
 
 import (
+	"bytes"
 	"maps"
 	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/stretchr/testify/assert"
@@ -204,6 +206,96 @@ func TestConwayRuleFailureDetail_TranslationYieldsToEarlierGuard(t *testing.T) {
 			var translation *TranslationError
 			assert.NotErrorAs(t, detail, &translation)
 			assert.ErrorIs(t, detail, tc.cause)
+		})
+	}
+}
+
+// transTxOutV1 (Babbage/TxInfo.hs) rejects a reference script, then an
+// inline datum, then a Byron address, translating spent inputs before
+// created outputs. An earlier failure is not the inline datum the node
+// reports, so it keeps no translation detail.
+func TestConwayRuleFailureDetail_TranslationStopsAtEarlierOutput(t *testing.T) {
+	t.Parallel()
+	v1Script := lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	scriptHash := v1Script.Hash()
+	scriptAddr := append([]byte{0x70}, scriptHash[:]...)
+	inlineDatum, err := cbor.Encode(uint64(42))
+	require.NoError(t, err)
+	refScript, err := cbor.Encode([]any{1, []byte(v1Script)})
+	require.NoError(t, err)
+	output := func(addr []byte, datum, ref bool) *babbage.BabbageTransactionOutput {
+		fields := map[uint]any{0: addr, 1: uint64(5_000_000)}
+		if datum {
+			fields[2] = []any{1, cbor.Tag{Number: 24, Content: inlineDatum}}
+		}
+		if ref {
+			fields[3] = cbor.Tag{Number: 24, Content: refScript}
+		}
+		raw, err := cbor.Encode(fields)
+		require.NoError(t, err)
+		out, err := babbage.NewBabbageTransactionOutputFromCbor(raw)
+		require.NoError(t, err)
+		return out
+	}
+	byronAddr, err := lcommon.NewByronAddressFromParts(
+		lcommon.ByronAddressTypePubkey,
+		bytes.Repeat([]byte{0x55}, lcommon.AddressHashSize),
+		lcommon.ByronAddressAttributes{},
+	)
+	require.NoError(t, err)
+	keyAddr := append([]byte{0x60}, rejectionTestHash28(0x44).Bytes()...)
+	// earlier sorts before spent, so the node translates it first.
+	earlier := rejectionTestInput(0x00)
+	spent := rejectionTestInput(0x01)
+	tests := map[string]struct {
+		earlier lcommon.TransactionOutput
+		spent   lcommon.TransactionOutput
+	}{
+		"byron input before the inline datum": {
+			earlier: byron.ByronTransactionOutput{
+				OutputAddress: byronAddr,
+				OutputAmount:  2_000_000,
+			},
+			spent: output(scriptAddr, true, false),
+		},
+		"reference script before the inline datum": {
+			earlier: output(keyAddr, false, true),
+			spent:   output(scriptAddr, true, false),
+		},
+		"reference script beside the inline datum": {
+			earlier: output(keyAddr, false, false),
+			spent:   output(scriptAddr, true, true),
+		},
+	}
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 10
+	cause := lcommon.InlineDatumsNotSupportedError{PlutusVersion: "PlutusV1"}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ls := newMockLedgerState()
+			ls.addUtxo(earlier, tc.earlier)
+			ls.addUtxo(spent, tc.spent)
+			raw, err := cbor.Encode([]any{
+				map[uint]any{
+					0: rejectionTestInputSet(earlier, spent),
+					1: []any{},
+					2: uint64(200_000),
+				},
+				map[uint]any{
+					3: []any{[]byte(v1Script)},
+					5: []any{[]any{0, 1, uint64(0), []any{uint64(1), uint64(1)}}},
+				},
+				true,
+				nil,
+			})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			detail := conwayRuleFailureDetail(cause, tx, 0, ls, pp)
+			var translation *TranslationError
+			assert.NotErrorAs(t, detail, &translation)
+			assert.ErrorIs(t, detail, cause)
 		})
 	}
 }
