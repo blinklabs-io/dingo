@@ -1271,7 +1271,7 @@ func (s *State) DemoteStaleAdvertisingClients() []ouroboros.ConnectionId {
 	var demoted []ouroboros.ConnectionId
 	for _, c := range candidates {
 		if s.advertisedTipStale(c.tip) &&
-			s.setClientObservabilityOnly(c.connId, true, &c.seq) {
+			s.setClientObservabilityOnly(c.connId, true, &c.seq, true) {
 			demoted = append(demoted, c.connId)
 		}
 	}
@@ -1298,17 +1298,35 @@ func (s *State) SetClientObservabilityOnly(
 		}
 		judgedTipSeq = &seq
 	}
-	return s.setClientObservabilityOnly(connId, observabilityOnly, judgedTipSeq)
+	return s.setClientObservabilityOnly(
+		connId,
+		observabilityOnly,
+		judgedTipSeq,
+		true,
+	)
+}
+
+// YieldClientSlot demotes an eligible client to observability-only and leaves
+// the freed slot for the caller's own claimant. Unlike
+// SetClientObservabilityOnly it does not hand the slot to an observing root: a
+// caller yielding a slot for a specific peer would otherwise see the slot go
+// to another root, which can itself be one the caller must yield. It reports
+// whether the client is tracked and now observability-only.
+func (s *State) YieldClientSlot(connId ouroboros.ConnectionId) bool {
+	return s.setClientObservabilityOnly(connId, true, nil, false)
 }
 
 // setClientObservabilityOnly applies a role change. A non-nil judgedTipSeq
 // names the advertised tip the change was decided on, and the change is refused
 // if the client has since advertised another: the staleness judgement runs
-// outside clientConnIdMutex, so the tip can be replaced after the verdict.
+// outside clientConnIdMutex, so the tip can be replaced after the verdict. A
+// demotion hands its freed slot to an observing root only when promoteRoot is
+// set.
 func (s *State) setClientObservabilityOnly(
 	connId ouroboros.ConnectionId,
 	observabilityOnly bool,
 	judgedTipSeq *uint64,
+	promoteRoot bool,
 ) bool {
 	var notifyType event.EventType
 	var notify *event.Event
@@ -1376,7 +1394,7 @@ func (s *State) setClientObservabilityOnly(
 	if promoted {
 		s.promotionWaits.wake(connId)
 	}
-	if freedSlot {
+	if freedSlot && promoteRoot {
 		s.promoteObservedRoot(connId)
 	}
 	return ok
