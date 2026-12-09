@@ -271,6 +271,7 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 	if e.era == gledger.EraIdConway {
 		failures := make([]any, 0, 1)
 		causes := mergeMissingVKeyWitnesses(localTxSubmissionCauses(e.err))
+		invalidPrev := map[string]struct{}{}
 		for _, cause := range causes {
 			failure, ok, err := conwayLedgerFailure(cause)
 			if err != nil {
@@ -278,6 +279,16 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 			}
 			if !ok {
 				failure = []any{conwayLedgerMempoolFailure, cause.Error()}
+			}
+			if proposal, ok := invalidPrevGovActionIdProposal(failure); ok {
+				if _, seen := invalidPrev[string(proposal)]; seen {
+					continue
+				}
+				invalidPrev[string(proposal)] = struct{}{}
+			}
+			if several, ok := failure.(ledgerFailures); ok {
+				failures = append(failures, several...)
+				continue
 			}
 			failures = append(failures, failure)
 		}
