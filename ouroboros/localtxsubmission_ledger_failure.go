@@ -669,8 +669,9 @@ const (
 )
 
 // conwayCollectErrors encodes a script-context failure as the UTXOS
-// CollectErrors the node reports: one BadTranslation per redeemer whose
-// script cannot see the transaction.
+// CollectErrors the node reports: a single BadTranslation, since
+// scriptsWithContextFromLedgerTxInfoWithResult (Alonzo/Plutus/Evaluate.hs)
+// builds no further script context once one has failed.
 func conwayCollectErrors(e *eras.TranslationError) (any, bool) {
 	var contextError []any
 	if donation, ok := errorValue[conway.TreasuryDonationWithPlutusV1V2Error](e.Err); ok {
@@ -696,12 +697,11 @@ func conwayCollectErrors(e *eras.TranslationError) (any, bool) {
 	if e.Redeemers <= 0 {
 		return nil, false
 	}
-	errs := make([]any, 0, e.Redeemers)
-	for range e.Redeemers {
-		errs = append(errs, []any{collectErrorBadTranslation, contextError})
-	}
 	return conwayUtxoFailure([]any{
 		gledger.ConwayUtxoUtxosFailure,
-		[]any{conwayUtxosCollectErrors, ledgerList(errs)},
+		[]any{
+			conwayUtxosCollectErrors,
+			ledgerList([]any{[]any{collectErrorBadTranslation, contextError}}),
+		},
 	}), true
 }

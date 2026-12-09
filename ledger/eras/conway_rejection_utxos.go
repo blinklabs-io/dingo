@@ -25,8 +25,9 @@ import (
 )
 
 // TranslationError is a Conway Plutus script-context failure carrying what
-// cardano-node reports for it: a BadTranslation for each of Redeemers, the
-// redeemers whose script cannot see the transaction. For an inline datum
+// cardano-node reports for it: Redeemers counts the redeemers whose script
+// cannot see the transaction, and the node reports a BadTranslation for the
+// first of them. For an inline datum
 // under PlutusV1, InlineDatumInput names the first input spent or referenced
 // whose output holds one, or else InlineDatumOutput the index of the first
 // such output created. Err is the rule's own failure.

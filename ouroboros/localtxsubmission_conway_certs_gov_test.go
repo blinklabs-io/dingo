@@ -687,7 +687,8 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 }
 
 // UTXOS reports a script context that cannot be built as CollectErrors (1)
-// under UTXO's UtxosFailure (0): a BadTranslation (3) per redeemer, holding
+// under UTXO's UtxosFailure (0): one BadTranslation (3), however many
+// redeemers' scripts cannot see the transaction, holding
 // TreasuryDonationFieldNotSupported (14) or, under BabbageContextError (8),
 // InlineDatumsNotSupported (4) with the TxOutSource of the datum.
 func TestLocalTxSubmissionRejectReason_ConwayCollectErrorsWire(t *testing.T) {
@@ -712,7 +713,7 @@ func TestLocalTxSubmissionRejectReason_ConwayCollectErrorsWire(t *testing.T) {
 					Donation: 7, PlutusVersion: "PlutusV2",
 				},
 			},
-			expected: collect([]any{14, 7}, 2),
+			expected: collect([]any{14, 7}, 1),
 		},
 		"inline datum in spent input": {
 			cause: &eras.TranslationError{
