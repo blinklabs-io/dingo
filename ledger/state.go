@@ -15913,7 +15913,7 @@ func (ls *LedgerState) WithTxValidationSession(ctx context.Context,
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 ) error {
-	return ls.withTxValidationSession(ctx, nil, nil, false, false, nil, func(
+	return ls.withTxValidationSession(ctx, nil, nil, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -15980,7 +15980,7 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 ) error {
-	return ls.withTxValidationSession(ctx, nil, &slot, false, false, nil, func(
+	return ls.withTxValidationSession(ctx, nil, &slot, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16165,7 +16165,7 @@ func (ls *LedgerState) WithTxValidationSessionAtParent(ctx context.Context,
 		// parent is the empty hash.
 		parentHash = []byte{}
 	}
-	err := ls.withTxValidationSession(ctx, parentHash, nil, false, false, nil, func(
+	err := ls.withTxValidationSession(ctx, parentHash, nil, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16186,8 +16186,6 @@ func (ls *LedgerState) WithTxValidationSessionAtParent(ctx context.Context,
 func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 	expectedParentHash []byte,
 	referenceSlot *uint64,
-	readWrite bool,
-	leiosClosureSemantics bool,
 	validationBlock ledger.Block,
 	fn func(
 		validate func(
@@ -16205,8 +16203,8 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 		txValidationForge,
 		expectedParentHash,
 		referenceSlot,
-		readWrite,
-		leiosClosureSemantics,
+		false,
+		false,
 		validationBlock,
 		func(
 			validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,

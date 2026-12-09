@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -210,20 +211,29 @@ func TestTxValidationSessionAppliesDijkstraBatchLevels(t *testing.T) {
 	attachTestLiveSet(t, ls)
 	ls.publishSnapshotsLocked()
 
-	err := ls.withTxValidationSession(context.Background(), nil, nil, true, false, nil, func(
-		_ func(common.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]common.Utxo, *utxoref.StateOverlay) error,
-		_ func() bool,
-		_ func(func() error) (bool, error),
-		applyTx txValidationApplyFunc,
-	) error {
-		return applyTx(
-			tx,
-			0,
-			ocommon.Point{Slot: 1, Hash: bytes.Repeat([]byte{0x63}, 32)},
-			uint(dijkstra.EraIdDijkstra),
-			1,
-		)
-	})
+	err := ls.withResolvingTxValidationSession(
+		context.Background(), txValidationForge, nil, nil, true, false, nil, func(
+			_ func(
+				common.Transaction,
+				map[utxoref.Key]struct{},
+				map[utxoref.Key]common.Utxo,
+				*utxoref.StateOverlay,
+			) error,
+			_ func() bool,
+			_ func(func() error) (bool, error),
+			applyTx txValidationApplyFunc,
+			_ txValidationResolveFunc,
+			_ txValidationAppliedFunc,
+			_ forging.TxRefScriptSizeFunc,
+		) error {
+			return applyTx(
+				tx,
+				0,
+				ocommon.Point{Slot: 1, Hash: bytes.Repeat([]byte{0x63}, 32)},
+				uint(dijkstra.EraIdDijkstra),
+				1,
+			)
+		})
 	require.NoError(t, err)
 	// The session stages its writes and always rolls them back.
 	stored, err := ls.ledgerDB().GetTransactionByHash(
