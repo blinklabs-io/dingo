@@ -758,11 +758,12 @@ func (ls *LedgerState) submitBlockApplyDBTxn(
 			!pointMatches(currentTip.Point, expectedTip.Point) {
 			return errStaleChainIterator
 		}
-		if _, err := database.BlockByPoint(ctx, ls.db, candidateTip); err != nil {
-			if errors.Is(err, models.ErrBlockNotFound) {
-				return errStaleChainIterator
-			}
+		onChain, err := ls.primaryChainContainsPointLocal(candidateTip)
+		if err != nil {
 			return fmt.Errorf("check block-apply candidate tip: %w", err)
+		}
+		if !onChain {
+			return errStaleChainIterator
 		}
 		return ls.submitDBTxnOperation(ctx, func(txn ledgerdb.Txn) error {
 			durableTip, err := ls.ledgerDB().GetTip(txn)
@@ -5798,23 +5799,25 @@ func (ls *LedgerState) reportFailedLedgerRollbackAfterTruncation(
 // rows (database.BlockDeleteTxn, keyed by slot+hash+ID) the moment chain-
 // selection decides against it -- independent of how far behind the
 // ledger's own rollback/catch-up has gotten -- so a direct, uncached
-// database.BlockByPoint(ls.db, ls.currentTip.Point) lookup reliably
+// primaryChainContainsPointLocal lookup of ls.currentTip.Point reliably
 // answers "is ls.currentTip still on the canonical chain" even when the
-// chain has grown further since this rollback event was emitted. This
-// must go straight to the database rather than through
+// chain has grown further since this rollback event was emitted. It reads
+// local block metadata and the block index only: database.BlockByPoint
+// would fall through to a blob store's remote archive, which still serves
+// a retired block. This must go straight to the database rather than through
 // ls.chain.BlockByPoint: ChainManager.removeBlockByIndex deliberately
 // re-inserts the removed block into its own in-memory blockCache
 // ("in case other chains are using it", chain/manager.go) as part of
 // removal, so a chain-level lookup finds a just-deleted block right after
 // its removal and would defeat this check entirely.
 //
-//   - Found: ls.currentTip is still valid (an ancestor of, or equal to,
+//   - On chain: ls.currentTip is still valid (an ancestor of, or equal to,
 //     the current chain tip) -- this rollback event is moot, whatever
 //     triggered it has already been superseded. Skip ls.rollback (calling
 //     it here would wrongly discard still-valid, already-ledger-processed
 //     blocks added after point). The read iterator's own cursor may still
 //     need rewinding, though, so still request a pipeline restart.
-//   - Not found: ls.currentTip's block was removed -- it was on the
+//   - Not on chain: ls.currentTip's block was removed -- it was on the
 //     abandoned fork. point is the fork/rollback point chain-selection
 //     reported when it made that decision, so it's still the correct
 //     ancestor to roll back to even though the chain has since grown
@@ -5913,9 +5916,13 @@ func (ls *LedgerState) processChainIteratorRollback(
 	ls.RUnlock()
 
 	if stale {
-		_, err := database.BlockByPoint(ctx, ls.db, currentTip.Point)
+		onChain, err := ls.primaryChainContainsPointLocal(currentTip.Point)
 		switch {
-		case err == nil:
+		case err != nil:
+			return fmt.Errorf(
+				"check ledger tip against current chain: %w", err,
+			)
+		case onChain:
 			ls.config.Logger.Debug(
 				"stale chain iterator rollback superseded, ledger tip still valid, restarting ledger pipeline",
 				"component",
@@ -5930,7 +5937,7 @@ func (ls *LedgerState) processChainIteratorRollback(
 				hex.EncodeToString(chainTip.Point.Hash),
 			)
 			return errRestartLedgerPipeline
-		case errors.Is(err, models.ErrBlockNotFound):
+		default:
 			ls.config.Logger.Debug(
 				"stale chain iterator rollback, ledger tip was on abandoned fork, rolling back and restarting ledger pipeline",
 				"component",
@@ -5952,10 +5959,6 @@ func (ls *LedgerState) processChainIteratorRollback(
 				return err
 			}
 			return errRestartLedgerPipeline
-		default:
-			return fmt.Errorf(
-				"check ledger tip against current chain: %w", err,
-			)
 		}
 	}
 
@@ -13273,6 +13276,41 @@ func (ls *LedgerState) primaryChainContainsBlock(
 		return false, nil
 	}
 	return ls.primaryChainContainsBlockID(block.ID, point)
+}
+
+// primaryChainContainsPointLocal reports whether point is on the primary chain
+// using only retained local metadata. A block read by point can fall through
+// to an archive that still serves a block a rollback retired, and such a read
+// reports ID 0, so local presence alone proves nothing: the local metadata ID
+// must be nonzero and the block index must map it back to point. Expired
+// block bodies keep their metadata and index entry, so they stay on chain.
+// Both reads use one blob transaction. That is a snapshot only on badger: an
+// S3 or GCS read transaction reads the remote store live on each Get, so a
+// rollback between the two reads can report a block on chain as absent. Callers
+// treat absent as off chain, which restarts the iterator and, in the stale
+// rollback backstop, rolls back a tip that was still valid.
+func (ls *LedgerState) primaryChainContainsPointLocal(
+	point ocommon.Point,
+) (bool, error) {
+	if ls.db == nil {
+		return false, nil
+	}
+
+	txn := ls.db.BlobTxn(false)
+	defer txn.Rollback() //nolint:errcheck
+
+	metadata, err := database.BlockMetadataByPointLocalTxn(txn, point)
+	if err != nil {
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if metadata.ID == 0 {
+		return false, nil
+	}
+
+	return ls.primaryChainContainsBlockIDTxn(metadata.ID, point, txn)
 }
 
 func (ls *LedgerState) primaryChainContainsBlockID(
