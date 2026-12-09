@@ -10124,14 +10124,18 @@ WHERE payment_script = true
 ```
 
 The sum reads every script-addressed output ever created to find the live
-ones (about 12M rows for 0.56M live on Preview, 8-17 s), so `/network` runs it
-only once per process. The adapter keeps the supply as of a settled slot, more
-than a stability window behind the tip, which no rollback reaches, and adds
-the change since it from `GetScriptLockedSupplyChange`:
+ones (about 12M rows for 0.56M live on Preview, 8-17 s). `/network` keeps the
+supply as of a settled slot, the ledger's immutable point (k blocks behind its
+tip) or the IndexerDB tip of the request's snapshot when that is older, which
+no rollback reaches, and adds the change since it from
+`GetScriptLockedSupplyChange`:
 
 ```sql
 SELECT amount FROM utxo
-WHERE payment_script = TRUE AND added_slot > $1 AND added_slot <= $2;
+WHERE payment_script = TRUE AND added_slot > $1 AND added_slot <= $2
+  AND NOT EXISTS (
+    SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND s.slot IS NULL
+  );
 
 SELECT u.amount FROM utxo_spend s
 JOIN utxo u ON u.id = s.utxo_id
@@ -10139,10 +10143,13 @@ WHERE s.slot > $1 AND s.slot <= $2 AND u.payment_script = TRUE;
 ```
 
 The first reads `idx_utxo_added_slot` and the second `idx_utxo_spend_slot`, so
-both cost the outputs and spends of the range. A rollback deletes the rows of
-the slots it undoes, so the change read after one is that of the chain the
-snapshot holds. Once the tip is a further stability window ahead the adapter
-moves the settled slot forward by the change between the two settled slots.
+both cost the outputs and spends of the range. A spend with no recorded slot
+falls in no range, and the full sum counts it as spent, so the first leaves
+its output out. A rollback deletes the rows of the slots it undoes, so the
+change read after one is that of the chain the snapshot holds. The base
+follows the settled slot forward by the change between the two. The full sum
+runs only to build a base: on the first request, when the settled slot moves
+behind the base, and on every request while there is no immutable point.
 
 ### `GetActiveAccountDepositTotal`
 

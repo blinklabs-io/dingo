@@ -2801,7 +2801,9 @@ WHERE payment_script = TRUE AND `+liveUtxo))
 // GetScriptLockedSupplyChange reads the outputs a slot range added to and
 // spent from the script-locked supply through idx_utxo_added_slot and
 // idx_utxo_spend_slot, so it costs the range's outputs and spends rather than
-// every script-addressed output ever created.
+// every script-addressed output ever created. A spend with no recorded slot,
+// which GetScriptLockedSupply counts as spent, falls in no range, so an
+// output carrying one is left out of the added side too.
 func (s *Store) GetScriptLockedSupplyChange(
 	afterSlot uint64,
 	throughSlot uint64,
@@ -2824,7 +2826,10 @@ func (s *Store) GetScriptLockedSupplyChange(
 	}
 	added, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
 SELECT amount FROM utxo
-WHERE payment_script = TRUE AND added_slot > ? AND added_slot <= ?`),
+WHERE payment_script = TRUE AND added_slot > ? AND added_slot <= ?
+  AND NOT EXISTS (
+    SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND s.slot IS NULL
+  )`),
 		after, through)
 	if err != nil {
 		return 0, 0, fmt.Errorf("sum script outputs added: %w", err)

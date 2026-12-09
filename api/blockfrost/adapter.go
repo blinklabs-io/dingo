@@ -185,6 +185,9 @@ type NodeAdapter struct {
 	// calidusKeys caches each pool's selected Calidus key registration per
 	// tip point.
 	calidusKeys tipCache[map[string]calidusRegistration]
+	// immutablePoint, when set, replaces the ledger's immutable point; tests
+	// use it to fix the settled slot.
+	immutablePoint func(context.Context) (ocommon.Point, bool, error)
 	// scriptLocked holds the script-locked supply at a slot no rollback can
 	// reach.
 	scriptLocked scriptLockedBase
@@ -1099,7 +1102,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	}
 	// Script-locked supply: lovelace held in live UTxOs whose payment
 	// credential is a script.
-	locked, err := a.scriptLockedSupply(txn)
+	locked, err := a.scriptLockedSupply(ctx, txn)
 	if err != nil {
 		return NetworkInfo{}, fmt.Errorf(
 			"get script-locked supply: %w",

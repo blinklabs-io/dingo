@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -23,12 +24,11 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 )
 
-// scriptLockedBase is the script-locked supply as of a settled slot: one more
-// than a stability window behind the tip, so no rollback can change what the
-// slots up to it hold. Summing the supply reads every script-addressed output
-// ever created to find the live ones (about 12M rows for 0.56M live on
-// Preview, 8-17 s), while the outputs added and spent since a recent slot are
-// a few thousand rows.
+// scriptLockedBase is the script-locked supply as of a settled slot, one no
+// rollback can reach (see settledSlot). Summing the supply reads every
+// script-addressed output ever created to find the live ones (about 12M rows
+// for 0.56M live on Preview, 8-17 s), while the outputs added and spent since
+// a recent slot are a few thousand rows.
 type scriptLockedBase struct {
 	mu    sync.Mutex
 	valid bool
@@ -39,28 +39,28 @@ type scriptLockedBase struct {
 // scriptLockedSupply returns the lovelace held in live script-addressed
 // outputs in txn's snapshot: the settled base plus what the slots after it
 // added, less what they spent. A rollback deletes the rows of the slots it
-// undoes, and it never reaches the base, so the change read after one is that
-// of the chain the snapshot holds. The base moves forward once the tip is a
-// further stability window ahead, by the change between the two settled
-// slots, so the full sum runs only for the first request.
-func (a *NodeAdapter) scriptLockedSupply(txn *database.Txn) (uint64, error) {
+// undoes and never reaches the base, so the change read after one is that of
+// the chain the snapshot holds. The base follows the settled slot forward by
+// the change between the two, so the full sum runs only to build a base: on
+// the first request, after the settled slot moves back, or while there is no
+// settled slot at all.
+func (a *NodeAdapter) scriptLockedSupply(
+	ctx context.Context,
+	txn *database.Txn,
+) (uint64, error) {
 	meta := a.db().Metadata()
-	tip, err := a.dataTip()
+	settled, ok, err := a.settledSlot(ctx, txn)
 	if err != nil {
 		return 0, err
 	}
-	window := a.ledgerState.StabilityWindow()
-	if window == 0 || tip.Point.Slot <= window {
+	if !ok {
 		return meta.GetScriptLockedSupply(txn.Metadata())
 	}
-	settled := tip.Point.Slot - window
 	base := &a.scriptLocked
 	base.mu.Lock()
 	defer base.mu.Unlock()
 	switch {
 	case !base.valid || base.slot > settled:
-		// Without a base, or with one ahead of the settled slot after the
-		// tip moved back, derive the base from the full sum.
 		full, err := meta.GetScriptLockedSupply(txn.Metadata())
 		if err != nil {
 			return 0, err
@@ -76,7 +76,7 @@ func (a *NodeAdapter) scriptLockedSupply(txn *database.Txn) (uint64, error) {
 			return 0, err
 		}
 		base.valid, base.slot, base.total = true, settled, total
-	case settled-base.slot >= window:
+	case settled > base.slot:
 		added, spent, err := meta.GetScriptLockedSupplyChange(
 			base.slot, settled, txn.Metadata(),
 		)
