@@ -1034,3 +1034,35 @@ func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
 	assert.Equal(t, 0, total)
 	assert.Empty(t, poolStakes)
 }
+
+// A settled epoch's totals cannot change, so the summary reuses them rather
+// than re-aggregate every block, transaction and output of the epoch on each
+// request. An epoch a rollback can still reach is read again. The fixture's
+// tip is 501 slots past epoch 1 and well over a stability window past epoch 0.
+func TestNodeAdapterEpochReusesSettledEpochActivity(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+
+	settled, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "0", settled.Fees)
+	recent, err := fx.adapter.Epoch(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "35", recent.Fees)
+
+	for _, tx := range []*models.Transaction{
+		{Hash: fill32(6), Slot: 50000, Valid: true, Fee: 3, Outputs: []models.Utxo{{TxId: fill32(6), Amount: 30}}},
+		{Hash: fill32(7), Slot: 120000, Valid: true, Fee: 4, Outputs: []models.Utxo{{TxId: fill32(7), Amount: 40}}},
+	} {
+		insertAdapterTransaction(t, fx.raw, tx)
+	}
+
+	settled, err = fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "0", settled.Fees, "a settled epoch is not re-aggregated")
+	assert.Equal(t, "0", settled.Output)
+	recent, err = fx.adapter.Epoch(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "39", recent.Fees, "an epoch within the stability window is re-read")
+}

@@ -22,6 +22,7 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+	"sync"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -93,89 +94,32 @@ func (a *NodeAdapter) epochInfoFor(
 		}
 	}
 	meta := db.Metadata()
-	slotRanges, ok := meta.(metadata.SlotRangeStore)
-	if !ok {
-		return EpochInfo{}, errors.New(
-			"metadata store does not support slot-range statistics",
-		)
-	}
-	blockStats, err := slotRanges.GetBlockSlotRangeStats(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
+	activity, err := a.epochActivityFor(ctx, txn, epoch, endSlot, tipSlot)
 	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"count epoch blocks for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
+		return EpochInfo{}, err
 	}
-	blockCount := blockStats.Count
-	txCount, err := slotRanges.CountTransactionsInSlotRange(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
-	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"count epoch transactions for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
-	}
+	blockCount := activity.blocks.Count
 	firstBlockTime := int64(0)
 	lastBlockTime := int64(0)
 	if blockCount > 0 {
-		firstTime, err := a.ledgerState.SlotToTime(blockStats.FirstSlot)
+		firstTime, err := a.ledgerState.SlotToTime(activity.blocks.FirstSlot)
 		if err != nil {
 			return EpochInfo{}, fmt.Errorf(
 				"get first epoch block time for slot %d: %w",
-				blockStats.FirstSlot,
+				activity.blocks.FirstSlot,
 				err,
 			)
 		}
-		lastTime, err := a.ledgerState.SlotToTime(blockStats.LastSlot)
+		lastTime, err := a.ledgerState.SlotToTime(activity.blocks.LastSlot)
 		if err != nil {
 			return EpochInfo{}, fmt.Errorf(
 				"get last epoch block time for slot %d: %w",
-				blockStats.LastSlot,
+				activity.blocks.LastSlot,
 				err,
 			)
 		}
 		firstBlockTime = firstTime.Unix()
 		lastBlockTime = lastTime.Unix()
-	}
-
-	fees, err := meta.SumTransactionFeesInSlotRange(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
-	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"sum epoch fees for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
-	}
-	output, err := meta.SumTransactionOutputsInSlotRange(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
-	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"sum epoch outputs for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
-	}
-	if epoch.StartSlot == 0 {
-		genesisCount, genesisOutput, err := a.genesisTransactionTotals(
-			ctx, txn,
-		)
-		if err != nil {
-			return EpochInfo{}, err
-		}
-		txCount -= genesisCount
-		output.Sub(output, genesisOutput)
 	}
 	var activeStake *string
 	if label, ok := epochStakeLabel(epoch.EpochId); ok {
@@ -202,11 +146,147 @@ func (a *NodeAdapter) epochInfoFor(
 		FirstBlockTime: firstBlockTime,
 		LastBlockTime:  lastBlockTime,
 		BlockCount:     blockCount,
-		TxCount:        txCount,
-		Output:         output.String(),
-		Fees:           strconv.FormatUint(fees, 10),
+		TxCount:        activity.txCount,
+		Output:         activity.output,
+		Fees:           strconv.FormatUint(activity.fees, 10),
 		ActiveStake:    activeStake,
 	}, nil
+}
+
+// epochActivity is what an epoch's blocks and transactions contribute to its
+// summary: the block statistics, the transaction count, the fees and the
+// output, all read over the epoch's slots up to the tip.
+type epochActivity struct {
+	blocks  metadata.SlotRangeStats
+	txCount int
+	fees    uint64
+	output  string
+}
+
+// epochActivityCache holds the activity of epochs no rollback can reach.
+// Reading it re-aggregates every block, transaction and output of the epoch
+// (tens of milliseconds an epoch, a hundred epochs a page of
+// /epochs/{number}/next), and a settled epoch's totals never change.
+type epochActivityCache struct {
+	mu     sync.Mutex
+	epochs map[uint64]epochActivity
+}
+
+func (c *epochActivityCache) get(epoch uint64) (epochActivity, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	activity, ok := c.epochs[epoch]
+	return activity, ok
+}
+
+func (c *epochActivityCache) put(epoch uint64, activity epochActivity) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epochs == nil {
+		c.epochs = make(map[uint64]epochActivity)
+	}
+	c.epochs[epoch] = activity
+}
+
+// epochSettled reports whether no rollback can change what epoch's slots
+// hold: the epoch has ended and its last slot is more than a stability window
+// behind the tip. The current era's window is at least as long as any earlier
+// era's, so it bounds a rollback into any epoch.
+func (a *NodeAdapter) epochSettled(epoch models.Epoch, tipSlot uint64) bool {
+	if epoch.LengthInSlots == 0 {
+		return false
+	}
+	lastSlot := epoch.StartSlot + uint64(epoch.LengthInSlots) - 1
+	window := a.ledgerState.StabilityWindow()
+	return lastSlot < tipSlot && tipSlot-lastSlot > window
+}
+
+// epochActivityFor returns the activity of epoch over its slots through
+// endSlot, from the cache when the epoch is settled.
+func (a *NodeAdapter) epochActivityFor(
+	ctx context.Context,
+	txn *database.Txn,
+	epoch models.Epoch,
+	endSlot uint64,
+	tipSlot uint64,
+) (epochActivity, error) {
+	settled := a.epochSettled(epoch, tipSlot)
+	if settled {
+		if activity, ok := a.epochActivity.get(epoch.EpochId); ok {
+			return activity, nil
+		}
+	}
+	meta := a.db().Metadata()
+	slotRanges, ok := meta.(metadata.SlotRangeStore)
+	if !ok {
+		return epochActivity{}, errors.New(
+			"metadata store does not support slot-range statistics",
+		)
+	}
+	blockStats, err := slotRanges.GetBlockSlotRangeStats(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"count epoch blocks for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	txCount, err := slotRanges.CountTransactionsInSlotRange(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"count epoch transactions for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	fees, err := meta.SumTransactionFeesInSlotRange(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"sum epoch fees for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	output, err := meta.SumTransactionOutputsInSlotRange(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"sum epoch outputs for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	if epoch.StartSlot == 0 {
+		genesisCount, genesisOutput, err := a.genesisTransactionTotals(
+			ctx, txn,
+		)
+		if err != nil {
+			return epochActivity{}, err
+		}
+		txCount -= genesisCount
+		output.Sub(output, genesisOutput)
+	}
+	activity := epochActivity{
+		blocks:  blockStats,
+		txCount: txCount,
+		fees:    fees,
+		output:  output.String(),
+	}
+	if settled {
+		a.epochActivity.put(epoch.EpochId, activity)
+	}
+	return activity, nil
 }
 
 // genesisTransactionTotals returns the number and output of the genesis

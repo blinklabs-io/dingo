@@ -185,6 +185,9 @@ type NodeAdapter struct {
 	// calidusKeys caches each pool's selected Calidus key registration per
 	// tip point.
 	calidusKeys tipCache[map[string]calidusRegistration]
+	// epochActivity caches the block and transaction totals of epochs no
+	// rollback can reach.
+	epochActivity epochActivityCache
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
