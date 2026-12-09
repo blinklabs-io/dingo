@@ -83,16 +83,18 @@ func (a *NodeAdapter) listAssets(
 	defer txn.Release()
 	meta := db.Metadata()
 
-	settled, fromBase, err := a.settledSlot()
+	settled, fromBase, err := a.settledSlot(ctx, txn)
 	if err != nil {
 		return nil, 0, err
 	}
-	total := 0
-	if policyID != nil || !fromBase {
+	var total int
+	if policyID == nil && fromBase {
+		total, err = a.assetListCount(txn, settled)
+	} else {
 		total, err = meta.CountMintedAssets(policyID, txn.Metadata())
-		if err != nil {
-			return nil, 0, fmt.Errorf("count assets: %w", err)
-		}
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("count assets: %w", err)
 	}
 	// As in assetKnown, a policy exists if it has a mint or burn event or a
 	// retained holding: a database restored from a snapshot holds assets
@@ -110,10 +112,7 @@ func (a *NodeAdapter) listAssets(
 		return []AssetListItemInfo{}, 0, nil
 	}
 	offset, ok := paginationOffset(params)
-	if !ok {
-		return []AssetListItemInfo{}, total, nil
-	}
-	if !fromBase && offset >= total {
+	if !ok || offset >= total {
 		return []AssetListItemInfo{}, total, nil
 	}
 	assets, err := meta.ListMintedAssets(
@@ -133,14 +132,10 @@ func (a *NodeAdapter) listAssets(
 	}
 	var quantities []*big.Int
 	if fromBase {
-		state, err := a.assetListFromBase(txn, settled, assets)
+		quantities, err = a.assetListQuantities(txn, settled, assets)
 		if err != nil {
 			return nil, 0, err
 		}
-		if policyID == nil {
-			total = state.count
-		}
-		quantities = state.quantities
 	} else {
 		quantities, err = meta.GetAssetQuantitiesByPolicyAndName(
 			assets,

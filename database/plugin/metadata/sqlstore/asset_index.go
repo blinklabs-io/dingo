@@ -161,7 +161,9 @@ func (s *Store) CountMintedAssetsFirstIn(
 // GetAssetHoldingChange implements metadata.MetadataStore. The outputs come
 // from idx_utxo_added_slot and the spends from idx_utxo_spend_slot, and each
 // output's holdings from the asset_holding primary key, so the read costs the
-// range's outputs and spends.
+// range's outputs and spends. A spend with no recorded slot, which the full
+// quantity sum counts as spent, falls in no range, so an output carrying one
+// is left out of the added side too.
 func (s *Store) GetAssetHoldingChange(
 	afterSlot uint64,
 	throughSlot uint64,
@@ -187,7 +189,10 @@ func (s *Store) GetAssetHoldingChange(
 FROM utxo u
 JOIN asset_holding h ON h.utxo_id = u.id
 JOIN asset_identity i ON i.id = h.asset_id
-WHERE u.added_slot > ? AND u.added_slot <= ? AND h.amount IS NOT NULL`, 1},
+WHERE u.added_slot > ? AND u.added_slot <= ? AND h.amount IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM utxo_spend sp WHERE sp.utxo_id = u.id AND sp.slot IS NULL
+  )`, 1},
 		{`SELECT i.policy_id, i.name, h.amount
 FROM utxo_spend sp
 JOIN asset_holding h ON h.utxo_id = sp.utxo_id

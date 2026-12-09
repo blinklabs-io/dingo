@@ -29,146 +29,165 @@ import (
 const maxAssetListBaseEntries = 100_000
 
 // assetListBase is the asset count and the live quantities of the assets
-// listed so far, as of a settled slot: more than a stability window behind
-// the tip, so no rollback can change what the slots up to it hold. Counting
-// every minted asset and summing each listed asset's holdings reads the whole
-// history (on Preview 640k assets, and 1.2M holding rows for the first page),
-// while the assets first minted and the holdings added and spent since a
-// recent slot are a few thousand rows.
+// listed so far, as of a settled slot, one no rollback can reach (see
+// settledSlot). Counting every minted asset and summing each listed asset's
+// holdings reads the whole history (on Preview 640k assets, and 1.2M holding
+// rows for the first page), while the assets first minted and the holdings
+// added and spent since a recent slot are a few thousand rows.
 type assetListBase struct {
 	mu         sync.Mutex
 	valid      bool
 	slot       uint64
 	count      int
 	quantities map[string]*big.Int
+	// capacity, when set, replaces maxAssetListBaseEntries.
+	capacity int
 }
 
-// assetListState is the asset list's view of txn's snapshot: the asset count
-// and each listed asset's live quantity, from the settled base and the change
-// since it.
-type assetListState struct {
-	count      int
-	quantities []*big.Int
+func assetListKey(asset models.MintedAsset) string {
+	return string(asset.PolicyId) + string(asset.Name)
 }
 
-// settledSlot returns the slot more than a stability window behind the tip,
-// or false while the chain is younger than a window.
-func (a *NodeAdapter) settledSlot() (uint64, bool, error) {
-	tip, err := a.dataTip()
-	if err != nil {
-		return 0, false, err
-	}
-	window := a.ledgerState.StabilityWindow()
-	if window == 0 || tip.Point.Slot <= window {
-		return 0, false, nil
-	}
-	return tip.Point.Slot - window, true, nil
-}
-
-// assetListFromBase returns the unfiltered asset count and the live quantity
-// of each of assets. A rollback deletes the rows of the slots it undoes and
-// never reaches the base, so the change read after one is that of the chain
-// the snapshot holds. The base moves forward once the tip is a further
-// stability window ahead, by the change between the two settled slots.
-func (a *NodeAdapter) assetListFromBase(
+// settle brings the base to settled: it builds the base when there is none or
+// the settled slot moved behind it, and otherwise moves it forward by the
+// change between the two slots. The caller holds base.mu.
+func (a *NodeAdapter) settleAssetList(
 	txn *database.Txn,
 	settled uint64,
-	assets []models.MintedAsset,
-) (assetListState, error) {
+) error {
 	meta := a.db().Metadata()
-	window := a.ledgerState.StabilityWindow()
 	base := &a.assetList
-	base.mu.Lock()
-	defer base.mu.Unlock()
 	switch {
 	case !base.valid || base.slot > settled:
 		total, err := meta.CountMintedAssets(nil, txn.Metadata())
 		if err != nil {
-			return assetListState{}, fmt.Errorf("count assets: %w", err)
+			return fmt.Errorf("count assets: %w", err)
 		}
 		since, err := meta.CountMintedAssetsFirstIn(
 			settled, math.MaxUint64, txn.Metadata(),
 		)
 		if err != nil {
-			return assetListState{}, fmt.Errorf("count assets: %w", err)
+			return fmt.Errorf("count assets: %w", err)
 		}
 		base.valid, base.slot, base.count = true, settled, total-since
 		base.quantities = make(map[string]*big.Int)
-	case settled-base.slot >= window:
+	case settled > base.slot:
 		since, err := meta.CountMintedAssetsFirstIn(
 			base.slot, settled, txn.Metadata(),
 		)
 		if err != nil {
-			return assetListState{}, fmt.Errorf("count assets: %w", err)
+			return fmt.Errorf("count assets: %w", err)
 		}
-		change, err := meta.GetAssetHoldingChange(
-			base.slot, settled, txn.Metadata(),
-		)
-		if err != nil {
-			return assetListState{}, err
-		}
-		for key, quantity := range base.quantities {
-			if delta, ok := change[key]; ok {
-				quantity.Add(quantity, delta)
+		if len(base.quantities) > 0 {
+			change, err := meta.GetAssetHoldingChange(
+				base.slot, settled, txn.Metadata(),
+			)
+			if err != nil {
+				return err
+			}
+			for key, quantity := range base.quantities {
+				if delta, ok := change[key]; ok {
+					quantity.Add(quantity, delta)
+				}
 			}
 		}
 		base.slot, base.count = settled, base.count+since
 	}
-	since, err := meta.CountMintedAssetsFirstIn(
+	return nil
+}
+
+// assetListCount returns the unfiltered asset count in txn's snapshot: the
+// settled count plus the assets first minted after the settled slot. A
+// rollback deletes the rows of the slots it undoes and never reaches the base,
+// so the count read after one is that of the chain the snapshot holds.
+func (a *NodeAdapter) assetListCount(
+	txn *database.Txn,
+	settled uint64,
+) (int, error) {
+	base := &a.assetList
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	if err := a.settleAssetList(txn, settled); err != nil {
+		return 0, err
+	}
+	since, err := a.db().Metadata().CountMintedAssetsFirstIn(
 		base.slot, math.MaxUint64, txn.Metadata(),
 	)
 	if err != nil {
-		return assetListState{}, fmt.Errorf("count assets: %w", err)
+		return 0, fmt.Errorf("count assets: %w", err)
+	}
+	return base.count + since, nil
+}
+
+// assetListQuantities returns the live quantity of each of assets in txn's
+// snapshot: the settled quantity plus the holdings added after the settled
+// slot, less those spent. An asset not yet in the base is summed in full once.
+func (a *NodeAdapter) assetListQuantities(
+	txn *database.Txn,
+	settled uint64,
+	assets []models.MintedAsset,
+) ([]*big.Int, error) {
+	meta := a.db().Metadata()
+	base := &a.assetList
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	if err := a.settleAssetList(txn, settled); err != nil {
+		return nil, err
 	}
 	change, err := meta.GetAssetHoldingChange(
 		base.slot, math.MaxUint64, txn.Metadata(),
 	)
 	if err != nil {
-		return assetListState{}, err
+		return nil, err
 	}
-	key := func(asset models.MintedAsset) string {
-		return string(asset.PolicyId) + string(asset.Name)
-	}
-	var missing []models.MintedAsset
-	for _, asset := range assets {
-		if _, ok := base.quantities[key(asset)]; !ok {
-			missing = append(missing, asset)
+	missing := func() []models.MintedAsset {
+		var ret []models.MintedAsset
+		for _, asset := range assets {
+			if _, ok := base.quantities[assetListKey(asset)]; !ok {
+				ret = append(ret, asset)
+			}
 		}
+		return ret
 	}
-	if len(missing) > 0 {
-		if len(base.quantities)+len(missing) > maxAssetListBaseEntries {
-			base.quantities = make(map[string]*big.Int)
-		}
+	capacity := maxAssetListBaseEntries
+	if base.capacity > 0 {
+		capacity = base.capacity
+	}
+	absent := missing()
+	if len(absent) > 0 && len(base.quantities)+len(absent) > capacity {
+		// Clearing drops the page's cached assets too, so every asset on
+		// the page is summed again.
+		base.quantities = make(map[string]*big.Int)
+		absent = missing()
+	}
+	if len(absent) > 0 {
 		current, err := meta.GetAssetQuantitiesByPolicyAndName(
-			missing, txn.Metadata(),
+			absent, txn.Metadata(),
 		)
 		if err != nil {
-			return assetListState{}, fmt.Errorf("get asset quantities: %w", err)
+			return nil, fmt.Errorf("get asset quantities: %w", err)
 		}
-		for i, asset := range missing {
+		for i, asset := range absent {
 			quantity := new(big.Int).Set(current[i])
-			if delta, ok := change[key(asset)]; ok {
+			if delta, ok := change[assetListKey(asset)]; ok {
 				quantity.Sub(quantity, delta)
 			}
-			base.quantities[key(asset)] = quantity
+			base.quantities[assetListKey(asset)] = quantity
 		}
 	}
-	ret := assetListState{
-		count:      base.count + since,
-		quantities: make([]*big.Int, len(assets)),
-	}
+	ret := make([]*big.Int, len(assets))
 	for i, asset := range assets {
-		quantity := new(big.Int).Set(base.quantities[key(asset)])
-		if delta, ok := change[key(asset)]; ok {
+		quantity := new(big.Int).Set(base.quantities[assetListKey(asset)])
+		if delta, ok := change[assetListKey(asset)]; ok {
 			quantity.Add(quantity, delta)
 		}
 		if quantity.Sign() < 0 {
-			return assetListState{}, fmt.Errorf(
+			return nil, fmt.Errorf(
 				"asset %x%x quantity change leaves %s",
 				asset.PolicyId, asset.Name, quantity,
 			)
 		}
-		ret.quantities[i] = quantity
+		ret[i] = quantity
 	}
 	return ret, nil
 }

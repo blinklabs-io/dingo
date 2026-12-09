@@ -10286,18 +10286,23 @@ totals zero, and each total is exact as above.
 
 Summing a page's live holdings reads every holding of each asset ever written
 (1.2M holding rows for the first page on Preview), and `CountMintedAssets`
-counts every asset, so the asset listing reads both once per process. The
-adapter keeps the unfiltered count and the quantities of the assets it has
-listed as of a settled slot, more than a stability window behind the tip,
-which no rollback reaches, and adds the change since it:
-`CountMintedAssetsFirstIn` counts the assets whose first event lies in a slot
-range through `idx_minted_asset_first`, and `GetAssetHoldingChange` totals,
-per asset, the holdings of the outputs a range added (`idx_utxo_added_slot`)
-less those of the outputs it spent (`idx_utxo_spend_slot`), each output's
-holdings read by the `asset_holding` primary key. A rollback deletes the rows
-of the slots it undoes, so the change read after one is that of the chain the
-snapshot holds. Once the tip is a further stability window ahead the adapter
-moves the settled slot forward by the change between the two settled slots.
+counts every asset. The adapter keeps the unfiltered count and the
+quantities of the assets it has listed, up to 100,000 of them, as of a
+settled slot: the ledger's immutable point (k blocks behind its tip), or the
+IndexerDB tip of the request's snapshot when that is older, which no rollback
+reaches. It adds the change since it: `CountMintedAssetsFirstIn` counts the
+assets whose first event lies in a slot range through
+`idx_minted_asset_first`, and `GetAssetHoldingChange` totals, per asset, the
+holdings of the outputs a range added (`idx_utxo_added_slot`) less those of
+the outputs it spent (`idx_utxo_spend_slot`), each output's holdings read by
+the `asset_holding` primary key. A spend with no recorded slot falls in no
+range, and the full sum counts it as spent, so the added side leaves its
+output out. A rollback deletes the rows of the slots it undoes, so the change
+read after one is that of the chain the snapshot holds. The base follows the
+settled slot forward by the change between the two. The full count runs only
+to build a base (the first request, a settled slot behind the base, or no
+immutable point), and an asset's full sum when it is first listed or was
+dropped when the quantity cache filled.
 
 `GetAssetMintBurnInfo` (Blockfrost `/assets/{asset}` `initial_mint_tx_hash` and
 `mint_or_burn_count`) reads the mint/burn history rather than live holdings:
