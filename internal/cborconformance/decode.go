@@ -262,7 +262,10 @@ func (s *cborValue) UnmarshalCBOR(data []byte) error {
 		return fmt.Errorf("%d trailing bytes after script", len(data)-n)
 	}
 	if len(items) != 2 {
-		return fmt.Errorf("script must contain two array items, got %d", len(items))
+		return fmt.Errorf(
+			"script must contain two array items, got %d",
+			len(items),
+		)
 	}
 	if _, err := cbor.Decode(items[0], &s.Type); err != nil {
 		return fmt.Errorf("decode script type: %w", err)
@@ -282,7 +285,9 @@ func (s *cborValue) UnmarshalCBOR(data []byte) error {
 		); err != nil {
 			return fmt.Errorf("validate Conway native script: %w", err)
 		}
-	case common.ScriptRefTypePlutusV1, common.ScriptRefTypePlutusV2, common.ScriptRefTypePlutusV3:
+	case common.ScriptRefTypePlutusV1,
+		common.ScriptRefTypePlutusV2,
+		common.ScriptRefTypePlutusV3:
 		if _, err := cbor.Decode(items[1], &s.Script); err != nil {
 			return fmt.Errorf("decode Plutus script bytes: %w", err)
 		}
@@ -297,7 +302,9 @@ func (s *cborValue) MarshalCBOR() ([]byte, error) {
 	switch s.Type {
 	case common.ScriptRefTypeNativeScript:
 		payload = s.Native
-	case common.ScriptRefTypePlutusV1, common.ScriptRefTypePlutusV2, common.ScriptRefTypePlutusV3:
+	case common.ScriptRefTypePlutusV1,
+		common.ScriptRefTypePlutusV2,
+		common.ScriptRefTypePlutusV3:
 		payload = s.Script
 	default:
 		return nil, fmt.Errorf("unsupported Conway script type %d", s.Type)
@@ -314,7 +321,9 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(raw) == 0 || raw[0] == 0xf6 || raw[0] == 0xf7 {
-		return nil, errors.New("CBOR null and undefined are not valid rule values")
+		return nil, errors.New(
+			"CBOR null and undefined are not valid rule values",
+		)
 	}
 	if err := requireNoUndefined(raw); err != nil {
 		return nil, err
@@ -335,10 +344,16 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		}
 		metadata, err := decoded.Metadata()
 		if err != nil {
-			return nil, fmt.Errorf("decode Conway auxiliary-data metadata: %w", err)
+			return nil, fmt.Errorf(
+				"decode Conway auxiliary-data metadata: %w",
+				err,
+			)
 		}
 		if err := shelley.ValidateMetadataContent(metadata); err != nil {
-			return nil, fmt.Errorf("validate Conway auxiliary-data metadata: %w", err)
+			return nil, fmt.Errorf(
+				"validate Conway auxiliary-data metadata: %w",
+				err,
+			)
 		}
 		return storedEncoding(decoded)
 	case "auxiliary-data-array":
@@ -354,7 +369,11 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		}
 		for index, script := range rawScripts {
 			if err := validateConwayNativeScriptCBOR(script); err != nil {
-				return nil, fmt.Errorf("auxiliary native script %d: %w", index, err)
+				return nil, fmt.Errorf(
+					"auxiliary native script %d: %w",
+					index,
+					err,
+				)
 			}
 		}
 		return reencodeChecked[[]common.NativeScript](
@@ -482,7 +501,10 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		if err := validateConwayCostModelParameterTypes(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[map[uint][]int64](raw, validateConwayCostModelLanguageIDs)
+		return reencodeChecked[map[uint][]int64](
+			raw,
+			validateConwayCostModelLanguageIDs,
+		)
 	case "credential":
 		return reencodeTyped[common.Credential](raw)
 	case "data":
@@ -583,7 +605,11 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		}
 		return reencodeChecked[uint8](raw, func(value uint8) error {
 			if value > maxConwayMajorProtocolVersion {
-				return fmt.Errorf("major protocol version exceeds %d: %d", maxConwayMajorProtocolVersion, value)
+				return fmt.Errorf(
+					"major protocol version exceeds %d: %d",
+					maxConwayMajorProtocolVersion,
+					value,
+				)
 			}
 			return nil
 		})
@@ -594,13 +620,16 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		if err := validateMetadataMapKeys(raw); err != nil {
 			return nil, err
 		}
-		return reencodeChecked[common.ShelleyAuxiliaryData](raw, func(decoded common.ShelleyAuxiliaryData) error {
-			metadata, err := decoded.Metadata()
-			if err != nil {
-				return err
-			}
-			return shelley.ValidateMetadataContent(metadata)
-		})
+		return reencodeChecked[common.ShelleyAuxiliaryData](
+			raw,
+			func(decoded common.ShelleyAuxiliaryData) error {
+				metadata, err := decoded.Metadata()
+				if err != nil {
+					return err
+				}
+				return shelley.ValidateMetadataContent(metadata)
+			},
+		)
 	case "metadatum":
 		decoded, err := common.DecodeMetadatumRaw(raw)
 		if err != nil {
@@ -982,8 +1011,12 @@ func requireDefiniteCBORStrings(raw []byte) error {
 	}
 	var visit func(*cbor.DiagnosticNode) error
 	visit = func(node *cbor.DiagnosticNode) error {
-		if node.Indefinite && (node.Type == cbor.DiagTypeBytes || node.Type == cbor.DiagTypeText) {
-			return fmt.Errorf("indefinite-length byte or text string at offset %d", node.Offset)
+		if node.Indefinite &&
+			(node.Type == cbor.DiagTypeBytes || node.Type == cbor.DiagTypeText) {
+			return fmt.Errorf(
+				"indefinite-length byte or text string at offset %d",
+				node.Offset,
+			)
 		}
 		for index := range node.Children {
 			if err := visit(&node.Children[index]); err != nil {
@@ -1009,7 +1042,10 @@ func validateConwayBlockCBOR(raw []byte) error {
 		return err
 	}
 	if len(fields) != 4 && len(fields) != 5 {
-		return fmt.Errorf("conway block must contain four or five fields, got %d", len(fields))
+		return fmt.Errorf(
+			"conway block must contain four or five fields, got %d",
+			len(fields),
+		)
 	}
 	for index, majorType := range []byte{4, 4, 4, 5} {
 		if err := requireCBORMajorType(fields[index], majorType); err != nil {
@@ -1021,10 +1057,16 @@ func validateConwayBlockCBOR(raw []byte) error {
 		if len(invalidTransactions) > 0 && invalidTransactions[0]>>5 == 6 {
 			var set cbor.RawTag
 			if _, err := cbor.DecodeExact(invalidTransactions, &set); err != nil {
-				return fmt.Errorf("conway block invalid transaction set: %w", err)
+				return fmt.Errorf(
+					"conway block invalid transaction set: %w",
+					err,
+				)
 			}
 			if set.Number != cbor.CborTagSet {
-				return fmt.Errorf("conway block invalid transaction set has tag %d", set.Number)
+				return fmt.Errorf(
+					"conway block invalid transaction set has tag %d",
+					set.Number,
+				)
 			}
 			invalidTransactions = set.Content
 		}
@@ -1033,11 +1075,16 @@ func validateConwayBlockCBOR(raw []byte) error {
 		}
 		var indexes []uint64
 		if _, err := cbor.DecodeExact(invalidTransactions, &indexes); err != nil {
-			return fmt.Errorf("decode Conway block invalid transaction indexes: %w", err)
+			return fmt.Errorf(
+				"decode Conway block invalid transaction indexes: %w",
+				err,
+			)
 		}
 		for index := 1; index < len(indexes); index++ {
 			if indexes[index] <= indexes[index-1] {
-				return errors.New("conway block invalid transaction indexes must be strictly increasing")
+				return errors.New(
+					"conway block invalid transaction indexes must be strictly increasing",
+				)
 			}
 		}
 	}
@@ -1050,11 +1097,21 @@ func validateUnsignedArrayFields(raw []byte, name string, count int) error {
 		return err
 	}
 	if len(fields) != count {
-		return fmt.Errorf("%s must contain %d fields, got %d", name, count, len(fields))
+		return fmt.Errorf(
+			"%s must contain %d fields, got %d",
+			name,
+			count,
+			len(fields),
+		)
 	}
 	for index, field := range fields {
 		if err := requireCBORMajorType(field, 0); err != nil {
-			return fmt.Errorf("%s field %d must be an unsigned integer: %w", name, index, err)
+			return fmt.Errorf(
+				"%s field %d must be an unsigned integer: %w",
+				name,
+				index,
+				err,
+			)
 		}
 	}
 	return nil
@@ -1069,7 +1126,10 @@ func validateConwayHeaderBodyCBOR(raw []byte) error {
 		return err
 	}
 	if len(fields) != 10 {
-		return fmt.Errorf("conway header body must contain 10 fields, got %d", len(fields))
+		return fmt.Errorf(
+			"conway header body must contain 10 fields, got %d",
+			len(fields),
+		)
 	}
 	if err := requireCBORDefiniteMajorType(fields[5], 4); err != nil {
 		return fmt.Errorf("conway header body VRF result: %w", err)
@@ -1087,7 +1147,10 @@ func validateConwayTransactionBodyMap(raw []byte) error {
 	}
 	for key, value := range fields {
 		if len(value) == 0 || value[0] == 0xf6 || value[0] == 0xf7 {
-			return fmt.Errorf("transaction-body field %d cannot be null or undefined", key)
+			return fmt.Errorf(
+				"transaction-body field %d cannot be null or undefined",
+				key,
+			)
 		}
 	}
 	return nil
@@ -1120,7 +1183,9 @@ func validateConwayNativeScriptCBOR(raw []byte) error {
 func validateConwayNativeScriptNode(node *cbor.DiagnosticNode) error {
 	if node.Type != cbor.DiagTypeArray || len(node.Children) == 0 ||
 		node.Children[0].Type != cbor.DiagTypeUint {
-		return errors.New("native script must begin with an unsigned constructor")
+		return errors.New(
+			"native script must begin with an unsigned constructor",
+		)
 	}
 	constructor, ok := node.Children[0].Value.(uint64)
 	if !ok {
@@ -1130,7 +1195,9 @@ func validateConwayNativeScriptNode(node *cbor.DiagnosticNode) error {
 		if len(node.Children) != 3 ||
 			(node.Children[1].Type != cbor.DiagTypeUint &&
 				node.Children[1].Type != cbor.DiagTypeNint) {
-			return errors.New("native script n-of-k threshold must be an integer")
+			return errors.New(
+				"native script n-of-k threshold must be an integer",
+			)
 		}
 	}
 	if constructor < 1 || constructor > 3 {
@@ -1140,7 +1207,8 @@ func validateConwayNativeScriptNode(node *cbor.DiagnosticNode) error {
 	if constructor == 3 {
 		childrenIndex = 2
 	}
-	if len(node.Children) <= childrenIndex || node.Children[childrenIndex].Type != cbor.DiagTypeArray {
+	if len(node.Children) <= childrenIndex ||
+		node.Children[childrenIndex].Type != cbor.DiagTypeArray {
 		return errors.New("native script children must be an array")
 	}
 	for index := range node.Children[childrenIndex].Children {
@@ -1157,10 +1225,16 @@ func reencodeWrappedPlutusData(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if tag.Number != cbor.CborTagCbor {
-		return nil, fmt.Errorf("expected CBOR tag %d around Plutus data", cbor.CborTagCbor)
+		return nil, fmt.Errorf(
+			"expected CBOR tag %d around Plutus data",
+			cbor.CborTagCbor,
+		)
 	}
 	if err := requireCBORDefiniteMajorType(tag.Content, 2); err != nil {
-		return nil, fmt.Errorf("wrapped Plutus data must use a definite byte string: %w", err)
+		return nil, fmt.Errorf(
+			"wrapped Plutus data must use a definite byte string: %w",
+			err,
+		)
 	}
 	var wrapped cbor.WrappedCbor
 	if _, err := cbor.DecodeExact(raw, &wrapped); err != nil {
@@ -1179,7 +1253,10 @@ func validatePoolMetadataCBOR(raw []byte) error {
 		return err
 	}
 	if len(fields) != 2 {
-		return fmt.Errorf("pool metadata must contain two fields, got %d", len(fields))
+		return fmt.Errorf(
+			"pool metadata must contain two fields, got %d",
+			len(fields),
+		)
 	}
 	if err := requireCBORDefiniteMajorType(fields[0], 3); err != nil {
 		return fmt.Errorf("pool metadata URL: %w", err)
@@ -1196,11 +1273,18 @@ func validateOperationalCertCBOR(raw []byte) error {
 		return err
 	}
 	if len(fields) != 4 {
-		return fmt.Errorf("operational certificate must contain four fields, got %d", len(fields))
+		return fmt.Errorf(
+			"operational certificate must contain four fields, got %d",
+			len(fields),
+		)
 	}
 	for _, index := range []int{0, 3} {
 		if err := requireCBORDefiniteMajorType(fields[index], 2); err != nil {
-			return fmt.Errorf("operational certificate byte field %d: %w", index, err)
+			return fmt.Errorf(
+				"operational certificate byte field %d: %w",
+				index,
+				err,
+			)
 		}
 	}
 	return nil
@@ -1233,18 +1317,25 @@ func reencodeConwayAuxiliaryData(raw []byte, want string) ([]byte, error) {
 	if raw[0]>>5 != wantMajor {
 		return nil, fmt.Errorf("expected Conway auxiliary-data %s form", want)
 	}
-	decoded, err := common.DecodeAuxiliaryDataForEra(raw, common.AuxiliaryDataEraConway)
+	decoded, err := common.DecodeAuxiliaryDataForEra(
+		raw,
+		common.AuxiliaryDataEraConway,
+	)
 	if err != nil {
 		return nil, err
 	}
 	switch want {
 	case "array":
 		if _, ok := decoded.(*common.ShelleyMaAuxiliaryData); !ok {
-			return nil, errors.New("conway auxiliary-data array has an unexpected decoder type")
+			return nil, errors.New(
+				"conway auxiliary-data array has an unexpected decoder type",
+			)
 		}
 	case "map":
 		if _, ok := decoded.(*common.AlonzoAuxiliaryData); !ok {
-			return nil, errors.New("conway auxiliary-data map has an unexpected decoder type")
+			return nil, errors.New(
+				"conway auxiliary-data map has an unexpected decoder type",
+			)
 		}
 		if err := validateConwayAuxiliaryDataScripts(raw); err != nil {
 			return nil, err
@@ -1289,7 +1380,10 @@ func reencodeProtocolVersion(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(values) != 2 {
-		return nil, fmt.Errorf("protocol version must contain two fields, got %d", len(values))
+		return nil, fmt.Errorf(
+			"protocol version must contain two fields, got %d",
+			len(values),
+		)
 	}
 	if err := validateConwayProtocolVersion(values[0], values[1]); err != nil {
 		return nil, err
@@ -1329,14 +1423,20 @@ func validateConwayHardForkVersion(raw []byte) error {
 		return nil
 	}
 	if len(action) != 3 {
-		return fmt.Errorf("hard-fork initiation action must contain 3 fields, got %d", len(action))
+		return fmt.Errorf(
+			"hard-fork initiation action must contain 3 fields, got %d",
+			len(action),
+		)
 	}
 	var version []uint64
 	if _, err := cbor.DecodeExact(action[2], &version); err != nil {
 		return err
 	}
 	if len(version) != 2 {
-		return fmt.Errorf("protocol version must contain two fields, got %d", len(version))
+		return fmt.Errorf(
+			"protocol version must contain two fields, got %d",
+			len(version),
+		)
 	}
 	return validateConwayProtocolVersion(version[0], version[1])
 }
@@ -1348,14 +1448,23 @@ func validateConwayCostModelParameterTypes(raw []byte) error {
 	}
 	for language, rawParameters := range models {
 		if err := requireCBORMajorType(rawParameters, 4); err != nil {
-			return fmt.Errorf("cost-model language %d parameters: %w", language, err)
+			return fmt.Errorf(
+				"cost-model language %d parameters: %w",
+				language,
+				err,
+			)
 		}
 		var parameters []cbor.RawMessage
 		if _, err := cbor.DecodeExact(rawParameters, &parameters); err != nil {
-			return fmt.Errorf("cost-model language %d parameters: %w", language, err)
+			return fmt.Errorf(
+				"cost-model language %d parameters: %w",
+				language,
+				err,
+			)
 		}
 		for index, rawParameter := range parameters {
-			if len(rawParameter) == 0 || (rawParameter[0]>>5 != 0 && rawParameter[0]>>5 != 1) {
+			if len(rawParameter) == 0 ||
+				(rawParameter[0]>>5 != 0 && rawParameter[0]>>5 != 1) {
 				return fmt.Errorf(
 					"cost-model language %d parameter %d must be an integer",
 					language,
@@ -1383,7 +1492,10 @@ func validateWithdrawalAmounts(raw []byte) error {
 	}
 	for _, amount := range withdrawals {
 		if err := requireCBORMajorType(amount, 0); err != nil {
-			return fmt.Errorf("withdrawal amount must be an unsigned integer: %w", err)
+			return fmt.Errorf(
+				"withdrawal amount must be an unsigned integer: %w",
+				err,
+			)
 		}
 		var value uint64
 		if _, err := cbor.DecodeExact(amount, &value); err != nil {
@@ -1408,7 +1520,9 @@ func reencodeWithdrawals(raw []byte) ([]byte, error) {
 }
 
 // encodeRewardAccountMap preserves Cardano's ledger ordering for reward accounts.
-func encodeRewardAccountMap(withdrawals map[*common.Address]uint64) ([]byte, error) {
+func encodeRewardAccountMap(
+	withdrawals map[*common.Address]uint64,
+) ([]byte, error) {
 	encoded := appendCBORMapHeader(nil, uint64(len(withdrawals)))
 	for _, address := range common.SortRewardAccountAddresses(withdrawals) {
 		encodedAddress, err := cbor.Encode(address)
@@ -1463,7 +1577,10 @@ func validateConwayAuxiliaryDataScripts(raw []byte) error {
 		return err
 	}
 	if tagged.Number != cbor.CborTagMap {
-		return fmt.Errorf("expected CBOR tag %d for Conway auxiliary data", cbor.CborTagMap)
+		return fmt.Errorf(
+			"expected CBOR tag %d for Conway auxiliary data",
+			cbor.CborTagMap,
+		)
 	}
 	var fields map[uint]cbor.RawMessage
 	if _, err := cbor.DecodeExact(tagged.Content, &fields); err != nil {
@@ -1484,16 +1601,28 @@ func validateConwayAuxiliaryDataScripts(raw []byte) error {
 		for index, script := range scripts {
 			if key == 1 {
 				if _, err := reencodeConwayNativeScript(script); err != nil {
-					return fmt.Errorf("auxiliary-data native script %d: %w", index, err)
+					return fmt.Errorf(
+						"auxiliary-data native script %d: %w",
+						index,
+						err,
+					)
 				}
 				continue
 			}
 			if err := requireCBORMajorType(script, 2); err != nil {
-				return fmt.Errorf("auxiliary-data Plutus script %d: %w", index, err)
+				return fmt.Errorf(
+					"auxiliary-data Plutus script %d: %w",
+					index,
+					err,
+				)
 			}
 			var bytes []byte
 			if _, err := cbor.DecodeExact(script, &bytes); err != nil {
-				return fmt.Errorf("auxiliary-data Plutus script %d: %w", index, err)
+				return fmt.Errorf(
+					"auxiliary-data Plutus script %d: %w",
+					index,
+					err,
+				)
 			}
 		}
 	}
@@ -1507,7 +1636,10 @@ func validateBabbageTransactionOutputMap(raw []byte) error {
 	}
 	for _, key := range []uint{0, 1} {
 		if _, ok := fields[key]; !ok {
-			return fmt.Errorf("babbage transaction output map is missing required field %d", key)
+			return fmt.Errorf(
+				"babbage transaction output map is missing required field %d",
+				key,
+			)
 		}
 	}
 	return nil
@@ -1516,10 +1648,16 @@ func validateBabbageTransactionOutputMap(raw []byte) error {
 func validateConwayCostModelLanguageIDs(models map[uint][]int64) error {
 	for language, parameters := range models {
 		if language > 255 {
-			return fmt.Errorf("conway cost-model language id exceeds uint8: %d", language)
+			return fmt.Errorf(
+				"conway cost-model language id exceeds uint8: %d",
+				language,
+			)
 		}
 		if parameters == nil {
-			return fmt.Errorf("conway cost-model language %d parameters must be an array", language)
+			return fmt.Errorf(
+				"conway cost-model language %d parameters must be an array",
+				language,
+			)
 		}
 	}
 	return nil
@@ -1543,7 +1681,10 @@ func reencodeConwayRedeemer(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if decoded.Tag > common.RedeemerTagProposing {
-		return nil, fmt.Errorf("unsupported Conway redeemer tag %d", decoded.Tag)
+		return nil, fmt.Errorf(
+			"unsupported Conway redeemer tag %d",
+			decoded.Tag,
+		)
 	}
 	return cbor.Encode(&decoded)
 }
@@ -1583,7 +1724,9 @@ func validateConwayExUnitsNode(node *cbor.DiagnosticNode) error {
 	if node.Type != cbor.DiagTypeArray || len(node.Children) != 2 ||
 		node.Children[0].Type != cbor.DiagTypeUint ||
 		node.Children[1].Type != cbor.DiagTypeUint {
-		return errors.New("conway execution units must contain two unsigned integers")
+		return errors.New(
+			"conway execution units must contain two unsigned integers",
+		)
 	}
 	return nil
 }
@@ -1600,7 +1743,10 @@ func validateConwayRedeemersCBOR(raw []byte) error {
 			if redeemer.Type != cbor.DiagTypeArray ||
 				len(redeemer.Children) != 4 ||
 				redeemer.Children[0].Type != cbor.DiagTypeUint {
-				return fmt.Errorf("conway redeemer %d tag must be an unsigned integer", index)
+				return fmt.Errorf(
+					"conway redeemer %d tag must be an unsigned integer",
+					index,
+				)
 			}
 			if err := validateConwayExUnitsNode(&redeemer.Children[3]); err != nil {
 				return fmt.Errorf("conway redeemer %d: %w", index, err)
@@ -1608,18 +1754,24 @@ func validateConwayRedeemersCBOR(raw []byte) error {
 		}
 	case cbor.DiagTypeMap:
 		if len(node.Children)%2 != 0 {
-			return errors.New("conway redeemer map must contain key-value pairs")
+			return errors.New(
+				"conway redeemer map must contain key-value pairs",
+			)
 		}
 		for index := 0; index < len(node.Children); index += 2 {
 			key := &node.Children[index]
 			if key.Type != cbor.DiagTypeArray || len(key.Children) != 2 ||
 				key.Children[0].Type != cbor.DiagTypeUint ||
 				key.Children[1].Type != cbor.DiagTypeUint {
-				return errors.New("conway redeemer map key must contain an unsigned tag and index")
+				return errors.New(
+					"conway redeemer map key must contain an unsigned tag and index",
+				)
 			}
 			value := &node.Children[index+1]
 			if value.Type != cbor.DiagTypeArray || len(value.Children) != 2 {
-				return errors.New("conway redeemer map value must contain data and execution units")
+				return errors.New(
+					"conway redeemer map value must contain data and execution units",
+				)
 			}
 			if err := validateConwayExUnitsNode(&value.Children[1]); err != nil {
 				return fmt.Errorf("conway redeemer map value: %w", err)
@@ -1645,7 +1797,10 @@ func reencodeTyped[T any](raw []byte) ([]byte, error) {
 	return cbor.Encode(&decoded)
 }
 
-func reencodeChecked[T any](raw []byte, validate func(T) error) ([]byte, error) {
+func reencodeChecked[T any](
+	raw []byte,
+	validate func(T) error,
+) ([]byte, error) {
 	var decoded T
 	if _, err := cbor.DecodeExact(raw, &decoded); err != nil {
 		return nil, err
@@ -1660,7 +1815,11 @@ func reencodeBytes(raw []byte, min, max int) ([]byte, error) {
 	return reencodeByteString(raw, min, max, true)
 }
 
-func reencodeByteString(raw []byte, min, max int, definite bool) ([]byte, error) {
+func reencodeByteString(
+	raw []byte,
+	min, max int,
+	definite bool,
+) ([]byte, error) {
 	var err error
 	if definite {
 		err = requireCBORDefiniteMajorType(raw, 2)
@@ -1675,7 +1834,12 @@ func reencodeByteString(raw []byte, min, max int, definite bool) ([]byte, error)
 		return nil, err
 	}
 	if len(decoded) < min || len(decoded) > max {
-		return nil, fmt.Errorf("byte string length %d is outside %d..%d", len(decoded), min, max)
+		return nil, fmt.Errorf(
+			"byte string length %d is outside %d..%d",
+			len(decoded),
+			min,
+			max,
+		)
 	}
 	return cbor.Encode(decoded)
 }
@@ -1689,7 +1853,12 @@ func reencodeText(raw []byte, min, max int) ([]byte, error) {
 		return nil, err
 	}
 	if len(decoded) < min || len(decoded) > max {
-		return nil, fmt.Errorf("text string length %d is outside %d..%d", len(decoded), min, max)
+		return nil, fmt.Errorf(
+			"text string length %d is outside %d..%d",
+			len(decoded),
+			min,
+			max,
+		)
 	}
 	return cbor.Encode(decoded)
 }
@@ -1713,7 +1882,11 @@ func requireCBORMajorType(raw []byte, major byte) error {
 		return errors.New("empty CBOR value")
 	}
 	if raw[0]>>5 != major {
-		return fmt.Errorf("expected CBOR major type %d, got %d", major, raw[0]>>5)
+		return fmt.Errorf(
+			"expected CBOR major type %d, got %d",
+			major,
+			raw[0]>>5,
+		)
 	}
 	return nil
 }
@@ -1723,7 +1896,9 @@ func requireCBORDefiniteMajorType(raw []byte, major byte) error {
 		return err
 	}
 	if major >= 2 && major <= 5 && raw[0]&0x1f == 31 {
-		return errors.New("indefinite-length CBOR item is not valid for this rule")
+		return errors.New(
+			"indefinite-length CBOR item is not valid for this rule",
+		)
 	}
 	return nil
 }

@@ -303,7 +303,9 @@ func TestConwayPoolMetadataRejectsIndefiniteStrings(t *testing.T) {
 	if _, err := reencode(EraConway, "pool-metadata", indefiniteURL); err == nil {
 		t.Fatal("accepted an indefinite pool metadata URL")
 	}
-	indefiniteHash := append([]byte{0x82, 0x60, 0x5f, 0x58, 0x20}, make([]byte, 32)...)
+	indefiniteHash := append(
+		[]byte{0x82, 0x60, 0x5f, 0x58, 0x20},
+		make([]byte, 32)...)
 	indefiniteHash = append(indefiniteHash, 0xff)
 	if _, err := reencode(EraConway, "pool-metadata", indefiniteHash); err == nil {
 		t.Fatal("accepted an indefinite pool metadata hash")
@@ -354,14 +356,19 @@ func TestConwayBlockRejectsNullMapAndArrayFields(t *testing.T) {
 		t.Fatal("accepted null for the block invalid-transaction array")
 	}
 	if err := validateConwayBlockCBOR([]byte{0x84, 0x80, 0x80, 0x80, 0xa0}); err != nil {
-		t.Fatalf("rejected a block without optional invalid-transaction indices: %v", err)
+		t.Fatalf(
+			"rejected a block without optional invalid-transaction indices: %v",
+			err,
+		)
 	}
 }
 
 func TestConwayBlockRejectsUnorderedInvalidTransactionIndexes(t *testing.T) {
 	t.Parallel()
 	for _, indexes := range [][]uint64{{0, 0}, {1, 0}} {
-		raw, err := cbor.Encode([]any{[]any{}, []any{}, []any{}, map[uint]any{}, indexes})
+		raw, err := cbor.Encode(
+			[]any{[]any{}, []any{}, []any{}, map[uint]any{}, indexes},
+		)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -394,7 +401,9 @@ func TestConwayOperationalCertRejectsIndefiniteByteStrings(t *testing.T) {
 
 func TestConwayConstitutionRejectsIndefiniteScriptHash(t *testing.T) {
 	t.Parallel()
-	indefiniteHash := append([]byte{0x82, 0x82, 0x60, 0x58, 0x20}, make([]byte, 32)...)
+	indefiniteHash := append(
+		[]byte{0x82, 0x82, 0x60, 0x58, 0x20},
+		make([]byte, 32)...)
 	indefiniteHash = append(indefiniteHash, 0xff, 0x5f, 0x58, 0x1c)
 	indefiniteHash = append(indefiniteHash, make([]byte, 28)...)
 	indefiniteHash = append(indefiniteHash, 0xff)
@@ -551,10 +560,16 @@ func TestConwayWithdrawalsUseLedgerMapOrder(t *testing.T) {
 		expected = append(expected, encodedAmount...)
 	}
 	if !bytes.Equal(actual, expected) {
-		t.Fatalf("ledger-ordered withdrawal map = %x, want %x", actual, expected)
+		t.Fatalf(
+			"ledger-ordered withdrawal map = %x, want %x",
+			actual,
+			expected,
+		)
 	}
 	if bytes.Equal(actual, raw) {
-		t.Fatal("input already used ledger ordering; fixture does not distinguish encoders")
+		t.Fatal(
+			"input already used ledger ordering; fixture does not distinguish encoders",
+		)
 	}
 }
 
@@ -590,7 +605,9 @@ func TestConwayAuxiliaryDataMapRejectsNullScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := cbor.Encode(cbor.RawTag{Number: cbor.CborTagMap, Content: content})
+	raw, err := cbor.Encode(
+		cbor.RawTag{Number: cbor.CborTagMap, Content: content},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +652,9 @@ func TestConwayProposalProceduresRejectDuplicateElements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := cbor.Encode(cbor.RawTag{Number: cbor.CborTagSet, Content: setContent})
+	raw, err := cbor.Encode(
+		cbor.RawTag{Number: cbor.CborTagSet, Content: setContent},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,7 +748,9 @@ func TestConwayProposalProcedureSetsUseTag258(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := cbor.Encode(cbor.RawTag{Number: cbor.CborTagSet, Content: items})
+	want, err := cbor.Encode(
+		cbor.RawTag{Number: cbor.CborTagSet, Content: items},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

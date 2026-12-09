@@ -38,7 +38,10 @@ func NormalizeCBOR(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	if normalizer.off != len(data) {
-		return nil, fmt.Errorf("%d trailing bytes after the top-level CBOR item", len(data)-normalizer.off)
+		return nil, fmt.Errorf(
+			"%d trailing bytes after the top-level CBOR item",
+			len(data)-normalizer.off,
+		)
 	}
 	check := cborNormalizer{data: normalized}
 	secondPass, err := check.item(0)
@@ -66,8 +69,13 @@ func (n *cborNormalizer) item(depth int) ([]byte, error) {
 		}
 		return append([]byte(nil), n.data[start:n.off]...), nil
 	}
-	if head.indefinite && head.major != 2 && head.major != 3 && head.major != 4 && head.major != 5 {
-		return nil, fmt.Errorf("indefinite CBOR item has unsupported major type %d", head.major)
+	if head.indefinite && head.major != 2 && head.major != 3 &&
+		head.major != 4 &&
+		head.major != 5 {
+		return nil, fmt.Errorf(
+			"indefinite CBOR item has unsupported major type %d",
+			head.major,
+		)
 	}
 
 	switch head.major {
@@ -132,7 +140,9 @@ func (n *cborNormalizer) string(head cborHead, depth int) ([]byte, error) {
 				return nil, err
 			}
 			if chunk.major != head.major || chunk.indefinite {
-				return nil, errors.New("indefinite CBOR string has an invalid chunk")
+				return nil, errors.New(
+					"indefinite CBOR string has an invalid chunk",
+				)
 			}
 			part, err := n.readBytes(chunk.argument)
 			if err != nil {
@@ -268,7 +278,10 @@ func (n *cborNormalizer) readHead() (cborHead, error) {
 	case head.additional == 31:
 		head.indefinite = true
 	default:
-		return cborHead{}, fmt.Errorf("reserved CBOR additional information %d", head.additional)
+		return cborHead{}, fmt.Errorf(
+			"reserved CBOR additional information %d",
+			head.additional,
+		)
 	}
 	return head, nil
 }
@@ -297,7 +310,9 @@ func decodeDefiniteBytes(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	if head.major != 2 || head.indefinite {
-		return nil, errors.New("bignum magnitude must be a definite byte string")
+		return nil, errors.New(
+			"bignum magnitude must be a definite byte string",
+		)
 	}
 	value, err := n.readBytes(head.argument)
 	if err != nil {
@@ -317,7 +332,11 @@ func encodeHead(major byte, argument uint64) []byte {
 	case argument <= 0xff:
 		return []byte{prefix | 24, byte(argument)}
 	case argument <= 0xffff:
-		return []byte{prefix | 25, byte((argument >> 8) & 0xff), byte(argument & 0xff)}
+		return []byte{
+			prefix | 25,
+			byte((argument >> 8) & 0xff),
+			byte(argument & 0xff),
+		}
 	case argument <= 0xffffffff:
 		return []byte{
 			prefix | 26,
