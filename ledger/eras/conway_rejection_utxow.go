@@ -36,7 +36,7 @@ func (e *CollateralValueError) Unwrap() error { return e.Err }
 
 // collateralNonAdaDetail rebuilds the value validateCollateralContainsNonADA
 // (Babbage/Rules/Utxo.hs) reports: the collateral return's value when only it
-// holds tokens, otherwise the collateral inputs less the return.
+// holds tokens, otherwise the collateral inputs' value, not less the return.
 func collateralNonAdaDetail(
 	err error,
 	tx lcommon.Transaction,
@@ -47,7 +47,6 @@ func collateralNonAdaDetail(
 	}
 	coin := new(big.Int)
 	assets := newAssetTotals()
-	inputsAdaOnly := true
 	for _, input := range tx.Collateral() {
 		utxo, lookupErr := ls.UtxoById(input)
 		if lookupErr != nil || utxo.Output == nil {
@@ -56,49 +55,22 @@ func collateralNonAdaDetail(
 		if amount := utxo.Output.Amount(); amount != nil {
 			coin.Add(coin, amount)
 		}
-		if held := utxo.Output.Assets(); held != nil && held.PolicyCount() > 0 {
-			inputsAdaOnly = false
-		}
 		assets.add(utxo.Output.Assets())
 	}
-	if ret := tx.CollateralReturn(); ret != nil {
-		returned := newAssetTotals()
-		returned.add(ret.Assets())
+	if ret := tx.CollateralReturn(); ret != nil && len(assets) == 0 {
 		amount := ret.Amount()
 		if amount == nil {
 			amount = new(big.Int)
 		}
-		if inputsAdaOnly {
-			return &CollateralValueError{
-				Value: TxValue{
-					Coin:   new(big.Int).Set(amount),
-					Assets: returned.multiAsset(),
-				},
-				Err: err,
-			}
-		}
-		coin.Sub(coin, amount)
-		for policy, names := range returned {
-			for name, quantity := range names {
-				assets.addOne(policy, []byte(name), new(big.Int).Neg(quantity))
-			}
-		}
+		coin = new(big.Int).Set(amount)
+		assets = newAssetTotals()
+		assets.add(ret.Assets())
 	}
-	balance := newAssetTotals()
-	for policy, names := range assets {
-		for name, quantity := range names {
-			if quantity.Sign() < 0 {
-				// A negative balance is no ledger value.
-				return err
-			}
-			balance.addOne(policy, []byte(name), quantity)
-		}
-	}
-	if coin.Sign() < 0 || len(balance) == 0 {
+	if len(assets) == 0 {
 		return err
 	}
 	return &CollateralValueError{
-		Value: TxValue{Coin: coin, Assets: balance.multiAsset()},
+		Value: TxValue{Coin: coin, Assets: assets.multiAsset()},
 		Err:   err,
 	}
 }

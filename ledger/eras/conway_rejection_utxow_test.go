@@ -27,8 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The node reports the collateral inputs less the collateral return, or the
-// return's own value when only the return holds tokens.
+// The node reports the collateral inputs' value, or the return's own value
+// when only the return holds tokens (validateCollateralContainsNonADA).
 func TestConwayRuleFailureDetail_CollateralContainsNonAda(t *testing.T) {
 	t.Parallel()
 	policy := rejectionTestHash28(0x33)
@@ -62,13 +62,21 @@ func TestConwayRuleFailureDetail_CollateralContainsNonAda(t *testing.T) {
 		coin   int64
 		tokens int64
 	}{
-		"inputs less return": {
+		"inputs and return": {
 			tx: tx(
 				rejectionTestInputSet(withTokens),
 				rejectionTestOutputCbor(t, owner, 3_000_000, tokens(2)),
 			),
-			coin:   7_000_000,
-			tokens: 3,
+			coin:   10_000_000,
+			tokens: 5,
+		},
+		"return holds more tokens than inputs": {
+			tx: tx(
+				rejectionTestInputSet(withTokens),
+				rejectionTestOutputCbor(t, owner, 3_000_000, tokens(7)),
+			),
+			coin:   10_000_000,
+			tokens: 5,
 		},
 		"inputs without return": {
 			tx:     tx(rejectionTestInputSet(withTokens), nil),
