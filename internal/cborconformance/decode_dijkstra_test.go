@@ -1,0 +1,338 @@
+// Copyright 2026 Blink Labs Software
+
+package cborconformance
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
+)
+
+func TestReencodeHasDecoderForEveryRule(t *testing.T) {
+	t.Parallel()
+	for _, era := range []Era{EraConway, EraDijkstra} {
+		for _, rule := range era.rules() {
+			_, err := reencode(era, rule, []byte{0x00})
+			if errors.Is(err, errUnsupportedRule) {
+				t.Errorf("%s rule %s has no decoder", era, rule)
+			}
+		}
+	}
+}
+
+func TestReencodeReportsUnsupportedRuleBeforeCheckingBytes(t *testing.T) {
+	t.Parallel()
+	for _, raw := range [][]byte{
+		{0xf6},
+		{0xf7},
+		{0x81, 0xf7},
+		{0xff},
+		{},
+	} {
+		for _, era := range []Era{EraConway, EraDijkstra} {
+			_, err := reencode(era, "no-such-rule", raw)
+			if !errors.Is(err, errUnsupportedRule) {
+				t.Errorf(
+					"%s sample %x: error %v, want %v",
+					era,
+					raw,
+					err,
+					errUnsupportedRule,
+				)
+			}
+		}
+	}
+}
+
+func TestDijkstraEBAnnouncement(t *testing.T) {
+	t.Parallel()
+	hash := append([]byte{0x58, 0x20}, make([]byte, 32)...)
+	valid := append(append([]byte{0x82}, hash...), 0x1a, 0xff, 0xff, 0xff, 0xff)
+	if _, err := reencode(EraDijkstra, "eb-announcement", valid); err != nil {
+		t.Fatalf("rejected a valid announcement: %v", err)
+	}
+	chunked := append(append([]byte{0x82, 0x5f}, hash...), 0xff, 0x00)
+	if _, err := reencode(EraDijkstra, "eb-announcement", chunked); err != nil {
+		t.Fatalf("rejected an announcement with a chunked hash: %v", err)
+	}
+	for name, raw := range map[string][]byte{
+		"null": {0xf6},
+		"size above u32": append(
+			append([]byte{0x82}, hash...),
+			0x1b, 0, 0, 0, 1, 0, 0, 0, 0,
+		),
+		"short hash":  {0x82, 0x41, 0x00, 0x00},
+		"one element": append([]byte{0x81}, hash...),
+	} {
+		if _, err := reencode(EraDijkstra, "eb-announcement", raw); err == nil {
+			t.Errorf("accepted an invalid announcement: %s", name)
+		}
+	}
+}
+
+func dijkstraHeaderBodyFields(t *testing.T) []cbor.RawMessage {
+	t.Helper()
+	var fields []cbor.RawMessage
+	for _, field := range []any{
+		uint64(0),
+		uint64(0),
+		nil,
+		make([]byte, 32),
+		make([]byte, 32),
+		[]any{make([]byte, 64), make([]byte, 80)},
+		uint64(0),
+		make([]byte, 32),
+		[]any{make([]byte, 32), uint64(0), uint64(0), make([]byte, 64)},
+		[]any{uint64(12), uint64(0)},
+	} {
+		encoded, err := cbor.Encode(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields = append(fields, encoded)
+	}
+	return fields
+}
+
+func TestDijkstraHeaderBodyAcceptsLeiosExtension(t *testing.T) {
+	t.Parallel()
+	praos, err := cbor.Encode(dijkstraHeaderBodyFields(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leios, err := cbor.Encode(
+		append(
+			dijkstraHeaderBodyFields(t),
+			cbor.RawMessage{0xf4},
+			cbor.RawMessage{0xf6},
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indefinite := append([]byte{0x9f}, leios[1:]...)
+	indefinite = append(indefinite, 0xff)
+	for name, raw := range map[string][]byte{
+		"praos":      praos,
+		"leios":      leios,
+		"indefinite": indefinite,
+	} {
+		encoded, err := reencode(EraDijkstra, "header-body", raw)
+		if err != nil {
+			t.Errorf("%s: rejected a Dijkstra header body: %v", name, err)
+			continue
+		}
+		if !bytes.Equal(encoded, raw) {
+			t.Errorf("%s: re-encoding %x, want %x", name, encoded, raw)
+		}
+	}
+	if _, err := reencode(EraConway, "header-body", leios); err == nil {
+		t.Fatal("accepted a 12-field header body in Conway")
+	}
+	eleven, err := cbor.Encode(
+		append(dijkstraHeaderBodyFields(t), cbor.RawMessage{0xf4}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reencode(EraDijkstra, "header-body", eleven); err == nil {
+		t.Fatal("accepted an 11-field Dijkstra header body")
+	}
+}
+
+func TestDijkstraProposalProcedureReencodes(t *testing.T) {
+	t.Parallel()
+	rewardAccount := append([]byte{0xe0}, make([]byte, 28)...)
+	raw, err := cbor.Encode([]any{
+		uint64(1),
+		rewardAccount,
+		[]any{uint64(6)},
+		[]any{"https://example.com", make([]byte, 32)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := reencode(EraDijkstra, "proposal-procedure", raw)
+	if err != nil {
+		t.Fatalf("rejected a Dijkstra proposal procedure: %v", err)
+	}
+	if !bytes.Equal(encoded, raw) {
+		t.Fatalf("re-encoding %x, want %x", encoded, raw)
+	}
+}
+
+func TestDijkstraScriptsAcceptDijkstraForms(t *testing.T) {
+	t.Parallel()
+	guard, err := cbor.Encode(common.NativeScriptRequireGuard{
+		Type: 6,
+		Credential: common.Credential{
+			CredType:   common.CredentialTypeAddrKeyHash,
+			Credential: common.CredentialHash{0x01},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reencode(EraDijkstra, "native-script", guard); err != nil {
+		t.Fatalf("rejected a Dijkstra guard native script: %v", err)
+	}
+	if _, err := reencode(
+		EraDijkstra,
+		"native-script",
+		[]byte{0x81, 0x07},
+	); err == nil {
+		t.Fatal("accepted native script constructor 7")
+	}
+	wrappedGuard, err := cbor.Encode([]any{
+		common.ScriptRefTypeNativeScript,
+		cbor.RawMessage(guard),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plutusV4, err := cbor.Encode([]any{
+		common.ScriptRefTypePlutusV4,
+		[]byte{0x01, 0x02},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range map[string][]byte{
+		"guard native script": wrappedGuard,
+		"Plutus V4":           plutusV4,
+	} {
+		encoded, err := reencode(EraDijkstra, "script", raw)
+		if err != nil {
+			t.Errorf("%s: rejected a Dijkstra script: %v", name, err)
+			continue
+		}
+		if !bytes.Equal(encoded, raw) {
+			t.Errorf("%s: re-encoding %x, want %x", name, encoded, raw)
+		}
+	}
+	if _, err := reencode(EraConway, "script", plutusV4); err == nil {
+		t.Fatal("accepted a Plutus V4 script in Conway")
+	}
+	plutusV5, err := cbor.Encode([]any{uint(5), []byte{0x01}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reencode(EraDijkstra, "script", plutusV5); err == nil {
+		t.Fatal("accepted script type 5 in Dijkstra")
+	}
+}
+
+func TestDijkstraScriptContainersAcceptDijkstraForms(t *testing.T) {
+	t.Parallel()
+	guard, err := cbor.Encode(common.NativeScriptRequireGuard{
+		Type: 6,
+		Credential: common.Credential{
+			CredType:   common.CredentialTypeAddrKeyHash,
+			Credential: common.CredentialHash{0x01},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodeAuxiliaryData := func(fields map[uint]any) []byte {
+		encoded, err := cbor.Encode(
+			cbor.Tag{Number: cbor.CborTagMap, Content: fields},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	guardArray, err := cbor.Encode([]any{
+		map[uint]any{},
+		[]cbor.RawMessage{guard},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The auxiliary_scripts rule is a sequence of timelocks, which admit no
+	// require-guard script in either era.
+	auxiliaryScripts, err := cbor.Encode([]cbor.RawMessage{
+		append([]byte{0x82, 0x02, 0x81}, guard...),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, era := range []Era{EraConway, EraDijkstra} {
+		if _, err := reencode(era, "auxiliary-scripts", auxiliaryScripts); err == nil {
+			t.Errorf("%s accepted a require-guard auxiliary script", era)
+		}
+	}
+	indefiniteKeyHashScripts := append(
+		[]byte{0x81, 0x82, 0x00, 0x5f, 0x58, 0x1c},
+		make([]byte, 28)...,
+	)
+	indefiniteKeyHashScripts = append(indefiniteKeyHashScripts, 0xff)
+	for _, test := range []struct {
+		name string
+		rule string
+		raw  []byte
+	}{
+		{name: "Plutus V4 language", rule: "language", raw: []byte{0x03}},
+		{
+			name: "indefinite key hash in auxiliary script",
+			rule: "auxiliary-scripts",
+			raw:  indefiniteKeyHashScripts,
+		},
+		{
+			name: "guard in auxiliary-data array",
+			rule: "auxiliary-data-array",
+			raw:  guardArray,
+		},
+		{
+			name: "guard in auxiliary-data map",
+			rule: "auxiliary-data-map",
+			raw: encodeAuxiliaryData(map[uint]any{
+				1: []cbor.RawMessage{guard},
+			}),
+		},
+		{
+			name: "Plutus V4 in auxiliary-data map",
+			rule: "auxiliary-data-map",
+			raw: encodeAuxiliaryData(map[uint]any{
+				5: [][]byte{{0x01}},
+			}),
+		},
+		{
+			name: "Plutus V4 in auxiliary-data",
+			rule: "auxiliary-data",
+			raw: encodeAuxiliaryData(map[uint]any{
+				5: [][]byte{{0x01}},
+			}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := reencode(EraDijkstra, test.rule, test.raw); err != nil {
+				t.Fatalf("rejected in Dijkstra: %v", err)
+			}
+			if _, err := reencode(EraConway, test.rule, test.raw); err == nil {
+				t.Fatal("accepted in Conway")
+			}
+		})
+	}
+}
+
+func TestDijkstraTextRulesAcceptIndefiniteStrings(t *testing.T) {
+	t.Parallel()
+	chunked := []byte{0x7f, 0x61, 0x61, 0x61, 0x62, 0xff}
+	for _, rule := range []string{"dns-name", "url"} {
+		encoded, err := reencode(EraDijkstra, rule, chunked)
+		if err != nil {
+			t.Errorf("%s: rejected an indefinite text string: %v", rule, err)
+		} else if !bytes.Equal(encoded, []byte{0x62, 0x61, 0x62}) {
+			t.Errorf("%s: re-encoding %x, want 626162", rule, encoded)
+		}
+		if _, err := reencode(EraConway, rule, chunked); err == nil {
+			t.Errorf("%s: accepted an indefinite text string in Conway", rule)
+		}
+	}
+}

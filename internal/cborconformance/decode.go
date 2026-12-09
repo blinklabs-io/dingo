@@ -239,13 +239,6 @@ type storedCBOR interface {
 	Cbor() []byte
 }
 
-type cborValue struct {
-	cbor.StructAsArray
-	Type   uint
-	Native common.NativeScript
-	Script []byte
-}
-
 type rawVotingProcedures common.VotingProcedures
 
 type conwayConstitution struct {
@@ -254,69 +247,92 @@ type conwayConstitution struct {
 	ScriptHash []byte
 }
 
-func (s *cborValue) UnmarshalCBOR(data []byte) error {
+// scriptLimits are the script forms an era admits. Dijkstra adds the
+// require-guard native script (constructor 6) and Plutus V4 (script type 4,
+// language 3).
+type scriptLimits struct {
+	auxiliaryDataEra     common.AuxiliaryDataEra
+	maxNativeConstructor uint
+	maxScriptType        uint
+	maxLanguage          uint8
+}
+
+func (e Era) scriptLimits() scriptLimits {
+	if e == EraDijkstra {
+		return scriptLimits{
+			auxiliaryDataEra:     common.AuxiliaryDataEraDijkstra,
+			maxNativeConstructor: 6,
+			maxScriptType:        common.ScriptRefTypePlutusV4,
+			maxLanguage:          3,
+		}
+	}
+	return scriptLimits{
+		auxiliaryDataEra:     common.AuxiliaryDataEraConway,
+		maxNativeConstructor: 5,
+		maxScriptType:        common.ScriptRefTypePlutusV3,
+		maxLanguage:          2,
+	}
+}
+
+// reencodeWrappedScript decodes a [type, script] pair: a native script for
+// type 0 and Plutus script bytes for the other types the era admits.
+func reencodeWrappedScript(raw []byte, limits scriptLimits) ([]byte, error) {
 	var items []cbor.RawMessage
-	if n, err := cbor.Decode(data, &items); err != nil {
-		return err
-	} else if n != len(data) {
-		return fmt.Errorf("%d trailing bytes after script", len(data)-n)
+	if _, err := cbor.DecodeExact(raw, &items); err != nil {
+		return nil, err
 	}
 	if len(items) != 2 {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"script must contain two array items, got %d",
 			len(items),
 		)
 	}
-	if _, err := cbor.Decode(items[0], &s.Type); err != nil {
-		return fmt.Errorf("decode script type: %w", err)
+	var scriptType uint
+	if _, err := cbor.DecodeExact(items[0], &scriptType); err != nil {
+		return nil, fmt.Errorf("decode script type: %w", err)
 	}
-	s.Native = common.NativeScript{}
-	s.Script = nil
-	switch s.Type {
-	case common.ScriptRefTypeNativeScript:
-		if err := validateConwayNativeScriptCBOR(items[1]); err != nil {
-			return fmt.Errorf("validate Conway native script shape: %w", err)
-		}
-		if _, err := cbor.Decode(items[1], &s.Native); err != nil {
-			return fmt.Errorf("decode native script: %w", err)
-		}
-		if err := common.ValidateNativeScriptConstructors(
-			[]common.NativeScript{s.Native}, 5,
-		); err != nil {
-			return fmt.Errorf("validate Conway native script: %w", err)
-		}
-	case common.ScriptRefTypePlutusV1,
-		common.ScriptRefTypePlutusV2,
-		common.ScriptRefTypePlutusV3:
-		if _, err := cbor.Decode(items[1], &s.Script); err != nil {
-			return fmt.Errorf("decode Plutus script bytes: %w", err)
-		}
-	default:
-		return fmt.Errorf("unsupported Conway script type %d", s.Type)
-	}
-	return nil
-}
-
-func (s *cborValue) MarshalCBOR() ([]byte, error) {
 	var payload any
-	switch s.Type {
-	case common.ScriptRefTypeNativeScript:
-		payload = s.Native
-	case common.ScriptRefTypePlutusV1,
-		common.ScriptRefTypePlutusV2,
-		common.ScriptRefTypePlutusV3:
-		payload = s.Script
+	switch {
+	case scriptType == common.ScriptRefTypeNativeScript:
+		native, err := reencodeNativeScript(
+			items[1],
+			limits.maxNativeConstructor,
+		)
+		if err != nil {
+			return nil, err
+		}
+		payload = cbor.RawMessage(native)
+	case scriptType <= limits.maxScriptType:
+		var script []byte
+		if _, err := cbor.DecodeExact(items[1], &script); err != nil {
+			return nil, fmt.Errorf("decode Plutus script bytes: %w", err)
+		}
+		payload = script
 	default:
-		return nil, fmt.Errorf("unsupported Conway script type %d", s.Type)
+		return nil, fmt.Errorf("unsupported script type %d", scriptType)
 	}
-	return cbor.Encode([]any{s.Type, payload})
+	return cbor.Encode([]any{scriptType, payload})
 }
 
 // errUnsupportedRule marks a rule the decoder has no case for. Its samples
 // fail whatever they expect, so an unknown rule never scores a rejection.
 var errUnsupportedRule = errors.New("no decoder for rule")
 
+// unsupportedRuleProbe is a well-formed sample. A decoder may reject it, but
+// only an unsupported rule answers it with errUnsupportedRule.
+var unsupportedRuleProbe = []byte{0x00}
+
 func reencode(era Era, rule string, raw []byte) ([]byte, error) {
+	// Resolve the decoder before checking the sample: the checks below reject
+	// malformed bytes for every rule, which would score a rejection sample of
+	// an unsupported rule as passed.
+	if _, err := decodeRule(
+		era,
+		rule,
+		unsupportedRuleProbe,
+	); errors.Is(err, errUnsupportedRule) {
+		return nil, err
+	}
 	if _, err := cbor.DecodeExact(raw, new(cbor.RawMessage)); err != nil {
 		return nil, err
 	}
@@ -328,16 +344,23 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	if err := requireNoUndefined(raw); err != nil {
 		return nil, err
 	}
+	return decodeRule(era, rule, raw)
+}
+
+// decodeRule decodes and re-encodes a sample with the era's decoder for rule.
+// It returns errUnsupportedRule when there is none.
+func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 	if era == EraDijkstra {
 		if encoded, handled, err := reencodeDijkstra(rule, raw); handled {
 			return encoded, err
 		}
 	}
+	limits := era.scriptLimits()
 	switch rule {
 	case "auxiliary-data":
 		decoded, err := common.DecodeAuxiliaryDataForEra(
 			raw,
-			common.AuxiliaryDataEraConway,
+			limits.auxiliaryDataEra,
 		)
 		if err != nil {
 			return nil, err
@@ -345,23 +368,23 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 		metadata, err := decoded.Metadata()
 		if err != nil {
 			return nil, fmt.Errorf(
-				"decode Conway auxiliary-data metadata: %w",
+				"decode auxiliary-data metadata: %w",
 				err,
 			)
 		}
 		if err := shelley.ValidateMetadataContent(metadata); err != nil {
 			return nil, fmt.Errorf(
-				"validate Conway auxiliary-data metadata: %w",
+				"validate auxiliary-data metadata: %w",
 				err,
 			)
 		}
 		return storedEncoding(decoded)
 	case "auxiliary-data-array":
-		return reencodeConwayAuxiliaryData(raw, "array")
+		return reencodeAuxiliaryData(raw, "array", limits)
 	case "auxiliary-data-hash", "hash32", "script-data-hash", "transaction-id":
 		return reencodeBytes(raw, 32, 32)
 	case "auxiliary-data-map":
-		return reencodeConwayAuxiliaryData(raw, "map")
+		return reencodeAuxiliaryData(raw, "map", limits)
 	case "auxiliary-scripts":
 		var rawScripts []cbor.RawMessage
 		if _, err := cbor.DecodeExact(raw, &rawScripts); err != nil {
@@ -375,11 +398,21 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 					err,
 				)
 			}
+			if err := validateTimelockCBOR(script); err != nil {
+				return nil, fmt.Errorf(
+					"auxiliary native script %d: %w",
+					index,
+					err,
+				)
+			}
 		}
 		return reencodeChecked[[]common.NativeScript](
 			raw,
 			func(scripts []common.NativeScript) error {
-				return common.ValidateNativeScriptConstructors(scripts, 5)
+				return common.ValidateNativeScriptConstructors(
+					scripts,
+					limits.maxNativeConstructor,
+				)
 			},
 		)
 	case "addr-keyhash",
@@ -514,7 +547,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	case "datum-option":
 		return reencodeTyped[babbage.BabbageTransactionOutputDatumOption](raw)
 	case "dns-name":
-		return reencodeText(raw, 0, 128)
+		return reencodeText(raw, 0, 128, true)
 	case "drep":
 		return reencodeTyped[common.Drep](raw)
 	case "drep-voting-thresholds":
@@ -594,7 +627,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return reencodeChecked[uint8](raw, func(value uint8) error {
-			if value > 2 {
+			if value > limits.maxLanguage {
 				return fmt.Errorf("unsupported Plutus language %d", value)
 			}
 			return nil
@@ -662,7 +695,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 			},
 		)
 	case "native-script":
-		return reencodeConwayNativeScript(raw)
+		return reencodeNativeScript(raw, limits.maxNativeConstructor)
 	case "network-id":
 		if err := requireCBORMajorType(raw, 0); err != nil {
 			return nil, err
@@ -779,7 +812,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	case "reward-account":
 		return reencodeChecked[common.Address](raw, common.CheckAccountAddress)
 	case "script":
-		return reencodeTyped[cborValue](raw)
+		return reencodeWrappedScript(raw, limits)
 	case "signature":
 		return reencodeBytes(raw, 64, 64)
 	case "transaction":
@@ -820,7 +853,7 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 	case "unit-interval":
 		return reencodeInterval(raw, true)
 	case "url":
-		return reencodeText(raw, 0, 128)
+		return reencodeText(raw, 0, 128, true)
 	case "value":
 		var decoded mary.MaryTransactionOutputValue
 		if _, err := cbor.DecodeExact(raw, &decoded); err != nil {
@@ -1156,7 +1189,9 @@ func validateConwayTransactionBodyMap(raw []byte) error {
 	return nil
 }
 
-func reencodeConwayNativeScript(raw []byte) ([]byte, error) {
+// reencodeNativeScript decodes a native script whose constructors are at most
+// maxConstructor.
+func reencodeNativeScript(raw []byte, maxConstructor uint) ([]byte, error) {
 	if err := validateConwayNativeScriptCBOR(raw); err != nil {
 		return nil, err
 	}
@@ -1165,7 +1200,7 @@ func reencodeConwayNativeScript(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if err := common.ValidateNativeScriptConstructors(
-		[]common.NativeScript{decoded}, 5,
+		[]common.NativeScript{decoded}, maxConstructor,
 	); err != nil {
 		return nil, err
 	}
@@ -1214,6 +1249,50 @@ func validateConwayNativeScriptNode(node *cbor.DiagnosticNode) error {
 	for index := range node.Children[childrenIndex].Children {
 		if err := validateConwayNativeScriptNode(&node.Children[childrenIndex].Children[index]); err != nil {
 			return fmt.Errorf("native script child %d: %w", index, err)
+		}
+	}
+	return nil
+}
+
+// validateTimelockCBOR rejects a require-guard script anywhere in a native
+// script. The auxiliary_scripts rule is a sequence of Timelock values, which
+// have no require-guard constructor in any era. The era's constructor limit
+// cannot express this: the native script decoder accepts Dijkstra's
+// indefinite-length key hashes only when the limit admits the guard.
+func validateTimelockCBOR(raw []byte) error {
+	node, err := cbor.ParseDiagnostic(raw)
+	if err != nil {
+		return err
+	}
+	return validateTimelockNode(node)
+}
+
+func validateTimelockNode(node *cbor.DiagnosticNode) error {
+	if node.Type != cbor.DiagTypeArray || len(node.Children) == 0 {
+		return errors.New("timelock must be a non-empty array")
+	}
+	constructor, ok := node.Children[0].Value.(uint64)
+	if !ok {
+		return errors.New("timelock constructor is not uint64")
+	}
+	childrenIndex := 1
+	switch constructor {
+	case 1, 2:
+	case 3:
+		childrenIndex = 2
+	case 6:
+		return errors.New("require-guard script is not a timelock")
+	default:
+		return nil
+	}
+	if len(node.Children) <= childrenIndex {
+		return errors.New("timelock children must be an array")
+	}
+	for index := range node.Children[childrenIndex].Children {
+		if err := validateTimelockNode(
+			&node.Children[childrenIndex].Children[index],
+		); err != nil {
+			return fmt.Errorf("timelock child %d: %w", index, err)
 		}
 	}
 	return nil
@@ -1306,7 +1385,11 @@ func validateConwayConstitutionCBOR(raw []byte) error {
 	return nil
 }
 
-func reencodeConwayAuxiliaryData(raw []byte, want string) ([]byte, error) {
+func reencodeAuxiliaryData(
+	raw []byte,
+	want string,
+	limits scriptLimits,
+) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty auxiliary data")
 	}
@@ -1315,11 +1398,11 @@ func reencodeConwayAuxiliaryData(raw []byte, want string) ([]byte, error) {
 		wantMajor = 6
 	}
 	if raw[0]>>5 != wantMajor {
-		return nil, fmt.Errorf("expected Conway auxiliary-data %s form", want)
+		return nil, fmt.Errorf("expected auxiliary-data %s form", want)
 	}
 	decoded, err := common.DecodeAuxiliaryDataForEra(
 		raw,
-		common.AuxiliaryDataEraConway,
+		limits.auxiliaryDataEra,
 	)
 	if err != nil {
 		return nil, err
@@ -1328,20 +1411,20 @@ func reencodeConwayAuxiliaryData(raw []byte, want string) ([]byte, error) {
 	case "array":
 		if _, ok := decoded.(*common.ShelleyMaAuxiliaryData); !ok {
 			return nil, errors.New(
-				"conway auxiliary-data array has an unexpected decoder type",
+				"auxiliary-data array has an unexpected decoder type",
 			)
 		}
 	case "map":
 		if _, ok := decoded.(*common.AlonzoAuxiliaryData); !ok {
 			return nil, errors.New(
-				"conway auxiliary-data map has an unexpected decoder type",
+				"auxiliary-data map has an unexpected decoder type",
 			)
 		}
-		if err := validateConwayAuxiliaryDataScripts(raw); err != nil {
+		if err := validateAuxiliaryDataScripts(raw, limits); err != nil {
 			return nil, err
 		}
 	default:
-		return nil, fmt.Errorf("unknown Conway auxiliary-data form %q", want)
+		return nil, fmt.Errorf("unknown auxiliary-data form %q", want)
 	}
 	metadata, err := decoded.Metadata()
 	if err != nil {
@@ -1571,7 +1654,7 @@ func appendCBORMapHeader(dst []byte, length uint64) []byte {
 	}
 }
 
-func validateConwayAuxiliaryDataScripts(raw []byte) error {
+func validateAuxiliaryDataScripts(raw []byte, limits scriptLimits) error {
 	var tagged cbor.RawTag
 	if _, err := cbor.DecodeExact(raw, &tagged); err != nil {
 		return err
@@ -1600,7 +1683,10 @@ func validateConwayAuxiliaryDataScripts(raw []byte) error {
 		}
 		for index, script := range scripts {
 			if key == 1 {
-				if _, err := reencodeConwayNativeScript(script); err != nil {
+				if _, err := reencodeNativeScript(
+					script,
+					limits.maxNativeConstructor,
+				); err != nil {
 					return fmt.Errorf(
 						"auxiliary-data native script %d: %w",
 						index,
@@ -1844,8 +1930,18 @@ func reencodeByteString(
 	return cbor.Encode(decoded)
 }
 
-func reencodeText(raw []byte, min, max int) ([]byte, error) {
-	if err := requireCBORDefiniteMajorType(raw, 3); err != nil {
+func reencodeText(
+	raw []byte,
+	min, max int,
+	definite bool,
+) ([]byte, error) {
+	var err error
+	if definite {
+		err = requireCBORDefiniteMajorType(raw, 3)
+	} else {
+		err = requireCBORMajorType(raw, 3)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var decoded string
