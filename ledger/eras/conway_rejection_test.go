@@ -443,3 +443,46 @@ func TestConwayRuleFailureDetail_Withdrawals(t *testing.T) {
 		})
 	}
 }
+
+// A withdrawal that drains a registered account through the account's
+// address on another network passes the amount check, which matches
+// accounts by credential. The node still reports the account as missing
+// (withdrawalsThatDoNotDrainAccounts), beside the network failure.
+func TestValidateTxConwayReportsOtherNetworkWithdrawalMissing(t *testing.T) {
+	t.Parallel()
+	registered := rejectionTestHash28(0x01)
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.networkId = 0
+	ls.stakeRegistered = map[lcommon.Blake2b224]bool{registered: true}
+	ls.rewardBalances = map[lcommon.Blake2b224]uint64{registered: 500_000_000}
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	account := append([]byte{0xe1}, registered[:]...)
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{},
+		2: uint64(200_000),
+		5: map[cbor.ByteString]uint64{cbor.NewByteString(account): 500_000_000},
+	})
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 11
+	err := ValidateTxConway(tx, 0, ls, pp)
+	require.ErrorAs(t, err, new(shelley.WrongNetworkWithdrawalError))
+	var withdrawals *WithdrawalsError
+	require.ErrorAs(t, err, &withdrawals)
+	assert.Equal(t, uint(11), withdrawals.ProtocolMajor)
+	assert.Empty(t, withdrawals.Incomplete)
+	require.Len(t, withdrawals.Missing, 1)
+	raw, rawErr := withdrawals.Missing[0].Account.Bytes()
+	require.NoError(t, rawErr)
+	assert.Equal(t, account, raw)
+	assert.Equal(t, uint64(500_000_000), withdrawals.Missing[0].Amount)
+	count := 0
+	for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if errors.As(joined, new(*WithdrawalsError)) {
+			count++
+		}
+	}
+	assert.Equal(t, 1, count)
+}

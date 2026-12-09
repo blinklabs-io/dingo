@@ -190,6 +190,51 @@ func isWithdrawalFailure(err error) bool {
 	return ok
 }
 
+// errOtherNetworkWithdrawals stands for the withdrawal rule's failure when
+// only the network rule rejects a withdrawal.
+var errOtherNetworkWithdrawals = errors.New(
+	"conway withdrawal validation: withdrawal from an account on another network",
+)
+
+// otherNetworkWithdrawalsFailure reports the missing accounts the ledger
+// finds when the network rule rejects a withdrawal but the withdrawal rule,
+// which matches accounts by credential, raises nothing it can classify:
+// withdrawalsThatDoNotDrainAccounts (Cardano/Ledger/State/Account.hs) still
+// counts the account on another network as missing. Like the withdrawal
+// rule, it judges only a transaction whose scripts are expected to pass.
+func otherNetworkWithdrawalsFailure(
+	failures []rankedRuleFailure,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) (rankedRuleFailure, bool) {
+	if pp == nil || !tx.IsValid() {
+		return rankedRuleFailure{}, false
+	}
+	wrongNetwork := false
+	for _, failure := range failures {
+		if isWithdrawalFailure(failure.err) {
+			return rankedRuleFailure{}, false
+		}
+		if _, ok := errors.AsType[shelley.WrongNetworkWithdrawalError](failure.err); ok {
+			wrongNetwork = true
+		}
+	}
+	if !wrongNetwork {
+		return rankedRuleFailure{}, false
+	}
+	detail, ok := errors.AsType[*WithdrawalsError](withdrawalsDetail(
+		errOtherNetworkWithdrawals, tx, ls, pp.ProtocolVersion.Major,
+	))
+	if !ok {
+		return rankedRuleFailure{}, false
+	}
+	return rankedRuleFailure{
+		rank: conwayRuleIdRank(lcommon.UtxoValidationRuleWithdrawals),
+		err:  detail,
+	}, true
+}
+
 // withdrawalsDetail collects every withdrawal the ledger rejects, where the
 // rule stops at the first. As withdrawalsThatDoNotDrainAccounts
 // (Cardano/Ledger/State/Account.hs) does, an account address on another
