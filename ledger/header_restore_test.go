@@ -403,3 +403,64 @@ func TestTrustedBatchPrefixStoreRearmsFlush(t *testing.T) {
 		require.Equal(t, blockPoint(third), request.end)
 	})
 }
+
+// Trusted batches that each store one more prefix of the queued headers move
+// the armed flush's head every time. The tail was admitted under the first
+// arming, so it must be requested within queuedBlockfetchMaxWait of its
+// admission however often the head moves before then.
+func TestTrustedBatchPrefixStoresKeepFlushDeadline(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		// A successful chain batch commits through Badger's write loop, which
+		// must share the bubble with the test.
+		db, gate := newHeaderRestoreDatabase(t)
+		f := newHeaderRestoreFixture(t, db, gate)
+		blocks := f.blocks[:2:2]
+		for len(blocks) < 6 {
+			prev := blocks[len(blocks)-1]
+			blocks = append(blocks, rowBatchingBlock(
+				t, prev.SlotNumber()+2, prev.BlockNumber()+1, prev.Hash(),
+			))
+		}
+
+		for _, blk := range blocks {
+			require.NoError(t, f.ls.handleEventChainsyncBlockHeader(
+				ChainsyncEvent{
+					ConnectionId: f.conn,
+					Point:        blockPoint(blk),
+					BlockHeader:  blk.Header(),
+					Tip: ochainsync.Tip{
+						Point:       ocommon.NewPoint(100_000, []byte("tip")),
+						BlockNumber: 100_000,
+					},
+				},
+			))
+		}
+
+		// Each store comes before the idle cutoff of the arming before it, so
+		// only the first arming's deadline bounds the tail's wait.
+		const stores = 4
+		step := queuedBlockfetchMaxWait / (stores + 1)
+		for i := range stores {
+			time.Sleep(step)
+			require.NoError(t, f.ls.storeTrustedBatchBlocks(
+				t.Context(), ocommon.Point{}, blocks[:i+1],
+			))
+		}
+
+		require.Equal(t, len(blocks)-stores, f.ls.chain.HeaderCount(),
+			"each stored prefix pops its header")
+		require.Empty(t, f.requests,
+			"the flush stays within its first deadline while the head moves")
+
+		time.Sleep(queuedBlockfetchMaxWait - stores*step)
+		synctest.Wait()
+
+		require.Len(t, f.requests, 1,
+			"queued tail not requested within the first arming's deadline")
+		request := <-f.requests
+		require.Equal(t, blockPoint(blocks[stores]), request.start)
+		require.Equal(t, blockPoint(blocks[len(blocks)-1]), request.end)
+	})
+}

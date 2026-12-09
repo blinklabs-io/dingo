@@ -59,20 +59,29 @@ func (ls *LedgerState) armQueuedBlockfetchFlush() {
 	if ls.closed.Load() {
 		return
 	}
+	deadline := now.Add(queuedBlockfetchMaxWait)
 	if current := ls.queuedBlockfetchFlush; current != nil {
 		if pointMatches(current.head, head) {
 			current.lastHeader = now
 			return
 		}
 		current.timer.Stop()
+
+		// If a stored prefix moved the head, then keep the deadline, so that
+		// headers admitted under it are not postponed by every later prefix.
+		deadline = current.deadline
 	}
+
 	flush := &queuedBlockfetchFlush{
 		head:       head,
-		deadline:   now.Add(queuedBlockfetchMaxWait),
+		deadline:   deadline,
 		lastHeader: now,
 	}
 	ls.queuedBlockfetchFlush = flush
-	ls.scheduleQueuedBlockfetchFlushLocked(flush, queuedBlockfetchIdleWait)
+	ls.scheduleQueuedBlockfetchFlushLocked(
+		flush,
+		max(min(queuedBlockfetchIdleWait, deadline.Sub(now)), 0),
+	)
 }
 
 func (ls *LedgerState) scheduleQueuedBlockfetchFlushLocked(
