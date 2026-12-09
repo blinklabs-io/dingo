@@ -34,7 +34,7 @@ func (m *VoteManager) VoteValidationContext(
 	}
 	slotTimes, ok := m.slotProvider.(SlotTimeProvider)
 	if !ok || m.votingParamsProvider == nil {
-		return nil, nil, errors.New("Leios voting timing unavailable")
+		return nil, nil, errors.New("leios voting timing unavailable")
 	}
 	hdr, vote, err := m.votingParamsProvider.LeiosVotingParameters(epoch)
 	if err != nil {
@@ -59,8 +59,9 @@ func (m *VoteManager) VoteValidationContext(
 		return nil, nil, context.DeadlineExceeded
 	}
 	if m.votingRoundCtx == nil {
-		m.votingRoundCtx, m.votingRoundCancel =
-			context.WithCancel(context.Background())
+		m.votingRoundCtx, m.votingRoundCancel = context.WithCancel(
+			context.Background(),
+		)
 	}
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	stop := context.AfterFunc(m.votingRoundCtx, cancel)

@@ -1339,6 +1339,8 @@ func (o *Ouroboros) validateLeiosEndorserBlockForHeader(
 			)
 			if decodeErr == nil &&
 				slices.Equal(basis, ledger.LeiosEndorserBlockBasisHash(selected)) {
+				// Speculative work follows node and voting-round lifetimes.
+				//nolint:contextcheck // The availability probe does not own this worker.
 				o.scheduleLeiosEndorserBlockValidationForHeader(
 					data.point, data, selected,
 				)
