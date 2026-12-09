@@ -13277,6 +13277,11 @@ func (ls *LedgerState) primaryChainContainsBlock(
 // reports ID 0, so local presence alone proves nothing: the local metadata ID
 // must be nonzero and the block index must map it back to point. Expired
 // block bodies keep their metadata and index entry, so they stay on chain.
+// Both reads use one blob transaction. That is a snapshot only on badger: an
+// S3 or GCS read transaction reads the remote store live on each Get, so a
+// rollback between the two reads can report a block on chain as absent. Callers
+// treat absent as off chain, which restarts the iterator and, in the stale
+// rollback backstop, rolls back a tip that was still valid.
 func (ls *LedgerState) primaryChainContainsPointLocal(
 	point ocommon.Point,
 ) (bool, error) {
@@ -13298,7 +13303,7 @@ func (ls *LedgerState) primaryChainContainsPointLocal(
 		return false, nil
 	}
 
-	return ls.primaryChainContainsBlockID(metadata.ID, point)
+	return ls.primaryChainContainsBlockIDTxn(metadata.ID, point, txn)
 }
 
 func (ls *LedgerState) primaryChainContainsBlockID(
