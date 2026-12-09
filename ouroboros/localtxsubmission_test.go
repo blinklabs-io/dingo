@@ -28,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	gouroboros "github.com/blinklabs-io/gouroboros"
@@ -225,9 +226,13 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptDataHashMismatchWire(
 	computed := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x22}, 32))
 	reason := newLocalTxSubmissionRejectReason(
 		gledger.EraIdConway,
-		lcommon.ScriptDataHashMismatchError{
-			Declared: declared,
-			Computed: computed,
+		&eras.ScriptIntegrityHashMismatchError{
+			ProtocolMajor: 10,
+			Preimage:      []byte{0xa0, 0x80, 0xa0},
+			Err: lcommon.ScriptDataHashMismatchError{
+				Declared: declared,
+				Computed: computed,
+			},
 		},
 	)
 	var cborReason cborRejectReason
@@ -249,6 +254,85 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptDataHashMismatchWire(
 	}})
 	require.NoError(t, err)
 	assert.Equal(t, expected, wire)
+}
+
+func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProtocolVersion11(
+	t *testing.T,
+) {
+	t.Parallel()
+	declared := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x11}, 32))
+	computed := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x22}, 32))
+	preimage := []byte{0xa0, 0x81, 0x18, 0x2a, 0xa0}
+	mismatch := lcommon.ScriptDataHashMismatchError{
+		Declared: declared,
+		Computed: computed,
+	}
+	wire := func(t *testing.T, cause error) []byte {
+		t.Helper()
+		reason := newLocalTxSubmissionRejectReason(gledger.EraIdConway, cause)
+		var cborReason cborRejectReason
+		require.ErrorAs(t, reason, &cborReason)
+		raw, err := cborReason.MarshalCBOR()
+		require.NoError(t, err)
+		return raw
+	}
+	expectedFailure := func(t *testing.T, failure any) []byte {
+		t.Helper()
+		raw, err := cbor.Encode([]any{[]any{
+			gledger.EraIdConway,
+			[]any{failure},
+		}})
+		require.NoError(t, err)
+		return raw
+	}
+
+	t.Run("with preimage", func(t *testing.T) {
+		t.Parallel()
+		got := wire(t, &eras.ScriptIntegrityHashMismatchError{
+			ProtocolMajor: 11,
+			Preimage:      preimage,
+			Err:           mismatch,
+		})
+		// The Mismatch is one nested record here, then StrictMaybe
+		// ByteString for the expected preimage.
+		assert.Equal(t, expectedFailure(t, []any{
+			gledger.ConwayLedgerUtxowFailure,
+			[]any{
+				gledger.ConwayUtxowScriptIntegrityHashMismatch,
+				[]any{[]any{declared}, []any{computed}},
+				[]any{preimage},
+			},
+		}), got)
+	})
+	t.Run("without preimage keeps the text", func(t *testing.T) {
+		t.Parallel()
+		cause := &eras.ScriptIntegrityHashMismatchError{
+			ProtocolMajor: 11,
+			Err:           mismatch,
+		}
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			cause.Error(),
+		}), wire(t, cause))
+	})
+	t.Run("without protocol version keeps the text", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			mismatch.Error(),
+		}), wire(t, mismatch))
+	})
+	t.Run("zero protocol version keeps the text", func(t *testing.T) {
+		t.Parallel()
+		cause := &eras.ScriptIntegrityHashMismatchError{
+			Preimage: preimage,
+			Err:      mismatch,
+		}
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			cause.Error(),
+		}), wire(t, cause))
+	})
 }
 
 func TestLocalTxSubmissionRejectReason_ConwayUnrecognizedKeepsWrapperContext(
