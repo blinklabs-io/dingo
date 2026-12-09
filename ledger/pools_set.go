@@ -268,9 +268,8 @@ func (ls *LedgerState) stagePoolCertificate(
 // possession proof keep its epoch, unknown included, and any other key is
 // registered in the epoch after the transaction's. In Dijkstra, POOLUPDATE
 // dates a rotated key from its first Mark snapshot, one epoch later still.
-// The epoch stays unset when
-// the epoch history does not cover effective, the slot the transaction
-// executed in.
+// The epoch stays unset when the epoch history does not cover effective,
+// the slot the transaction executed in.
 func (ls *LedgerState) stampLeiosKeyRegistration(
 	txn ledgerdb.Txn,
 	reg *models.PoolRegistration,
