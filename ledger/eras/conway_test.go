@@ -579,23 +579,39 @@ func conwayOverlapProtocolParams(
 	}
 }
 
+// conwayExecutableUPLCVersion returns the UPLC program version a Plutus
+// language accepts at protocol major 10. lang.LanguageVersionV2 and V3 name
+// UPLC 1.1.0 and 1.2.0, which PV10 rejects at decode time for those
+// languages, before the script runs.
+func conwayExecutableUPLCVersion(
+	t *testing.T,
+	version lang.LanguageVersion,
+) lang.LanguageVersion {
+	t.Helper()
+	switch version {
+	case lang.LanguageVersionV1, lang.LanguageVersionV2:
+		return lang.LanguageVersionV1
+	case lang.LanguageVersionV3:
+		return lang.LanguageVersion{1, 1, 0}
+	}
+	t.Fatalf("unsupported Plutus language version %v", version)
+	return lang.LanguageVersion{}
+}
+
 func newConwayOverlapMintScript(
 	t *testing.T,
 	version lang.LanguageVersion,
 ) (lcommon.Script, uint) {
 	t.Helper()
-	uplcVersion := lang.LanguageVersionV1
+	uplcVersion := conwayExecutableUPLCVersion(t, version)
 	parameterCount := 2
 	costModelIndex := uint(0)
 	switch version {
 	case lang.LanguageVersionV2:
 		costModelIndex = 1
 	case lang.LanguageVersionV3:
-		uplcVersion = lang.LanguageVersion{1, 1, 0}
 		parameterCount = 1
 		costModelIndex = 2
-	default:
-		require.Equal(t, lang.LanguageVersionV1, version)
 	}
 	var term syn.Term[syn.DeBruijn] = &syn.Constant{Con: &syn.Unit{}}
 	for range parameterCount {
@@ -1092,10 +1108,10 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 		{
 			"execution error",
 			lcommon.ExUnits{Memory: 700_000, Steps: 900_000_000},
-			"",
+			"error explicitly called",
 			func(t *testing.T, version lang.LanguageVersion) []byte {
 				flatProgram, err := syn.Encode(&syn.Program[syn.DeBruijn]{
-					Version: version,
+					Version: conwayExecutableUPLCVersion(t, version),
 					Term:    &syn.Error{},
 				})
 				require.NoError(t, err)
