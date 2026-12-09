@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -265,7 +266,9 @@ func (ls *LedgerState) stagePoolCertificate(
 // registered pool's new parameters are adopted at the next boundary against
 // the key in effect, never against parameters still waiting: the same key and
 // possession proof keep its epoch, unknown included, and any other key is
-// registered in the epoch after the transaction's. The epoch stays unset when
+// registered in the epoch after the transaction's. In Dijkstra, POOLUPDATE
+// dates a rotated key from its first Mark snapshot, one epoch later still.
+// The epoch stays unset when
 // the epoch history does not cover effective, the slot the transaction
 // executed in.
 func (ls *LedgerState) stampLeiosKeyRegistration(
@@ -303,6 +306,9 @@ func (ls *LedgerState) stampLeiosKeyRegistration(
 	epoch := current.EpochId
 	if prev != nil {
 		epoch++
+		if current.EraId >= gdijkstra.EraIdDijkstra {
+			epoch++
+		}
 	}
 	reg.LeiosKeyRegistrationEpoch = &epoch
 	return nil

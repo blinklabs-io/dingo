@@ -22,6 +22,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
@@ -154,4 +155,23 @@ func TestGenesisPoolLeiosKeyIsRegisteredInTheInitialEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.NotNil(t, events[0].Registration.LeiosKeyRegistrationEpoch)
+}
+
+func TestDijkstraRotatedLeiosKeyAgeStartsAtItsFirstMarkSnapshot(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 360)
+	for epoch := uint64(0); epoch <= 3; epoch++ {
+		require.NoError(t, seedDB(t, ls.db).SetEpoch(epoch*100, epoch, nil, nil, nil, nil, gdijkstra.EraIdDijkstra, 1, 100, nil))
+	}
+	pool := repeatedBytes(28, 0x11)
+	tx, _ := stakePoolBlsRegistrationTx(t, pool, 0x66, 120)
+	fxApplyTx(t, ls.db, tx, fxPoint(120), 0, map[int]uint64{0: 500_000_000})
+	tx, _ = stakePoolBlsRegistrationTx(t, pool, 0x68, 260)
+	fxApplyTx(t, ls.db, tx, fxPoint(260), 0, nil)
+	state, err := ls.poolReader(nil).PoolState(pool)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), *state.Params.LeiosKeyRegistrationEpoch)
+	require.NotNil(t, state.Future)
+	require.Equal(t, uint64(4), *state.Future.LeiosKeyRegistrationEpoch)
 }
