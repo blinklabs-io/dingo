@@ -94,3 +94,40 @@ added_slot) VALUES (?, 0, ?, ?)`, key, certID, slot)
 	require.Equal(t, 1, joins,
 		"the three same-slot pairs resolve their positions in one read")
 }
+
+// A registration row that references no certificate, such as the slot-zero
+// row genesis writes with certificate ID zero or a row whose certificate ID
+// is null, is not a registration: the credential's state comes from its
+// account row.
+func TestAccountsActiveAtSlotIgnoreRegistrationsWithoutCertificate(
+	t *testing.T,
+) {
+	t.Parallel()
+	store, _ := newRecordingSQLiteStore(t)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := store.writeDB.ExecContext(context.Background(), query, args...)
+		require.NoError(t, err)
+	}
+	genesis := []byte(strings.Repeat("g", 28))
+	unlinked := []byte(strings.Repeat("n", 28))
+	exec(`INSERT INTO registration (staking_key, credential_tag,
+certificate_id, added_slot, deposit_amount) VALUES (?, 0, 0, 0, '0')`, genesis)
+	exec(`INSERT INTO stake_registration (staking_key, credential_tag,
+certificate_id, added_slot) VALUES (?, 0, NULL, 10)`, unlinked)
+	for _, key := range [][]byte{genesis, unlinked} {
+		exec(`INSERT INTO account (staking_key, credential_tag, active,
+added_slot, created_slot, drep_type) VALUES (?, 0, FALSE, 0, 0, 0)`, key)
+	}
+
+	active, err := store.GetAccountsActiveAtSlot(
+		[]models.StakeCredentialRef{
+			models.NewStakeCredentialRef(0, genesis),
+			models.NewStakeCredentialRef(0, unlinked),
+		},
+		200,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Empty(t, active)
+}

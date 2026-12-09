@@ -1072,13 +1072,17 @@ func mergeWitnessSlots(
 // staking_key), and with staking_key alone SQLite can reach that index only
 // by skip-scanning the tag, which costs tens of times more per key on a
 // large table and dominated the reward prefilter at each epoch boundary.
+// A row with no certificate ID, such as the slot-zero registration genesis
+// writes with ID zero, names no certificate and is skipped, so such a
+// credential's state comes from its account row.
 func accountCertificateSlotsSQL(table string, keys int) string {
 	return `
 SELECT credential_tag, staking_key, added_slot, certificate_id
 FROM ` + table + `
 WHERE credential_tag = ?
   AND staking_key IN (` + bindPlaceholders(keys) + `)
-  AND added_slot <= ?`
+  AND added_slot <= ?
+  AND certificate_id > 0`
 }
 
 // mergeAccountCertificateSlots keeps, for each requested credential, the
