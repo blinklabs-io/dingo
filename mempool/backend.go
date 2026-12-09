@@ -69,6 +69,25 @@ type Pool interface {
 	Consumer(connId ouroboros.ConnectionId) RelayConsumer
 }
 
+// SubmittedTxSizeChecker is an optional capability that refuses oversized
+// submitted transaction bytes before anything decodes them. FIFO implements
+// it.
+type SubmittedTxSizeChecker interface {
+	CheckSubmittedTxSize(txBytes []byte) error
+}
+
+// CheckSubmittedTxSize applies pool's SubmittedTxSizeChecker to txBytes, and
+// accepts them when pool does not implement it. An API calls it before its
+// first decode of a submission: determining the transaction type already
+// runs the era decoders.
+func CheckSubmittedTxSize(pool any, txBytes []byte) error {
+	checker, ok := pool.(SubmittedTxSizeChecker)
+	if !ok {
+		return nil
+	}
+	return checker.CheckSubmittedTxSize(txBytes)
+}
+
 // AdmissionHeadroom is an optional capability used by non-evicting backends to
 // pause network intake before requesting transaction bodies that cannot fit.
 type AdmissionHeadroom interface {

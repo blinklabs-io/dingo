@@ -195,3 +195,34 @@ func TestRejectOversizedRationalsThroughDeepNesting(t *testing.T) {
 		})
 	}
 }
+
+// TestArrayFirstItemRefusesBreakAsItem pins that a break byte where the first
+// element belongs is not returned as one: it ends an empty indefinite array,
+// and is malformed in a definite one.
+func TestArrayFirstItemRefusesBreakAsItem(t *testing.T) {
+	t.Parallel()
+	for _, data := range [][]byte{{0x81, 0xff}, {0x9f, 0xff}} {
+		_, _, ok := safedecode.ArrayFirstItem(data)
+		require.False(t, ok, "% x", data)
+	}
+	item, end, ok := safedecode.ArrayFirstItem([]byte{0x82, 0x01, 0x02})
+	require.True(t, ok)
+	require.Equal(t, []byte{0x01}, item)
+	require.Equal(t, 2, end)
+}
+
+// TestArrayFirstItemCopiesNothing pins that locating the first element does
+// not join the chunks of an indefinite byte string inside a tag-24 wrapper,
+// which only the rational check needs to read.
+//
+// Not t.Parallel: testing.AllocsPerRun takes a process-wide measurement.
+func TestArrayFirstItemCopiesNothing(t *testing.T) {
+	data := []byte{0x81, 0xd8, 0x18, 0x5f, 0x41, 0x00, 0x41, 0x00, 0xff}
+	allocs := testing.AllocsPerRun(100, func() {
+		_, end, ok := safedecode.ArrayFirstItem(data)
+		if !ok || end != len(data) {
+			t.Fatalf("first item not located: end %d ok %v", end, ok)
+		}
+	})
+	require.Zero(t, allocs)
+}

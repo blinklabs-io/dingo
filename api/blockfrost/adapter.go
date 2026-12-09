@@ -5275,6 +5275,9 @@ func (a *NodeAdapter) TransactionSubmit(
 	if a.submitter == nil {
 		return "", ErrMempoolUnavailable
 	}
+	if err := mempool.CheckSubmittedTxSize(a.submitter, txCbor); err != nil {
+		return "", &TransactionRejectedError{Cause: err}
+	}
 	txType, err := safedecode.TransactionType(txCbor)
 	if err != nil {
 		return "", fmt.Errorf(
