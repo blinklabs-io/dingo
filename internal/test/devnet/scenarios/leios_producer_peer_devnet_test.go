@@ -204,7 +204,7 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 			},
 		)
 		if err != nil {
-			return err
+			return fmt.Errorf("select canonical EB certification: %w", err)
 		}
 		defer func() {
 			if errors.Is(attemptErr, errLeiosReferenceRolledBack) {
@@ -220,6 +220,8 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 			Slot: announcingHeader.Slot,
 			Hash: bytes.Clone(announcingHeader.LeiosAnnouncementHash),
 		}
+		t.Logf("producer %s offered voted EB %x at slot %d",
+			offeringProducer, point.Hash, point.Slot)
 		referenceCurrent := func() bool {
 			return leiosReferenceOnCanonicalChain(
 				group.Snapshots(), relay.Name, certifyingHeader,
@@ -251,7 +253,10 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 			applyCtx, relayNtcAddr, cfg.NetworkMagic, bodies, referenceCurrent,
 		)
 		cancelApply()
-		return err
+		if err != nil {
+			return fmt.Errorf("apply canonical certified EB: %w", err)
+		}
+		return nil
 	})
 	require.NoError(t, err, "relay did not complete a canonical EB application")
 	t.Logf(
