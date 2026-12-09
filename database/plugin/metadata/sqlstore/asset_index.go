@@ -17,6 +17,8 @@ package sqlstore
 import (
 	"database/sql"
 	"fmt"
+	"math"
+	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -112,6 +114,120 @@ func (s *Store) CountMintedAssets(
 		return 0, fmt.Errorf("count minted assets: %w", err)
 	}
 	return count, nil
+}
+
+// slotRangeArgs binds the slots after afterSlot through throughSlot; a
+// throughSlot past int64 is the open end of the range.
+func slotRangeArgs(afterSlot, throughSlot uint64) (int64, int64, error) {
+	after, err := checkedInt64(afterSlot)
+	if err != nil {
+		return 0, 0, err
+	}
+	through := int64(math.MaxInt64)
+	if throughSlot < math.MaxInt64 {
+		through = int64(throughSlot)
+	}
+	return after, through, nil
+}
+
+// CountMintedAssetsFirstIn implements metadata.MetadataStore. It reads the
+// range of idx_minted_asset_first, so it costs the assets the range first
+// minted rather than every asset.
+func (s *Store) CountMintedAssetsFirstIn(
+	afterSlot uint64,
+	throughSlot uint64,
+	txn types.Txn,
+) (int, error) {
+	if throughSlot <= afterSlot {
+		return 0, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, err
+	}
+	after, through, err := slotRangeArgs(afterSlot, throughSlot)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, s.dialect.Rebind(
+		`SELECT COUNT(*) FROM minted_asset WHERE first_slot > ? AND first_slot <= ?`,
+	), after, through).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count minted assets in slot range: %w", err)
+	}
+	return count, nil
+}
+
+// GetAssetHoldingChange implements metadata.MetadataStore. The outputs come
+// from idx_utxo_added_slot and the spends from idx_utxo_spend_slot, and each
+// output's holdings from the asset_holding primary key, so the read costs the
+// range's outputs and spends.
+func (s *Store) GetAssetHoldingChange(
+	afterSlot uint64,
+	throughSlot uint64,
+	txn types.Txn,
+) (map[string]*big.Int, error) {
+	ret := make(map[string]*big.Int)
+	if throughSlot <= afterSlot {
+		return ret, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	after, through, err := slotRangeArgs(afterSlot, throughSlot)
+	if err != nil {
+		return nil, err
+	}
+	for _, read := range []struct {
+		query string
+		sign  int
+	}{
+		{`SELECT i.policy_id, i.name, h.amount
+FROM utxo u
+JOIN asset_holding h ON h.utxo_id = u.id
+JOIN asset_identity i ON i.id = h.asset_id
+WHERE u.added_slot > ? AND u.added_slot <= ? AND h.amount IS NOT NULL`, 1},
+		{`SELECT i.policy_id, i.name, h.amount
+FROM utxo_spend sp
+JOIN asset_holding h ON h.utxo_id = sp.utxo_id
+JOIN asset_identity i ON i.id = h.asset_id
+WHERE sp.slot > ? AND sp.slot <= ? AND h.amount IS NOT NULL`, -1},
+	} {
+		if err := func() error {
+			rows, err := db.QueryContext(
+				ctx, s.dialect.Rebind(read.query), after, through,
+			)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var policyID, name []byte
+				var raw sql.NullString
+				if err := rows.Scan(&policyID, &name, &raw); err != nil {
+					return err
+				}
+				amount, err := parseAssetQuantity(raw)
+				if err != nil {
+					return err
+				}
+				if read.sign < 0 {
+					amount.Neg(amount)
+				}
+				key := string(policyID) + string(name)
+				if total, ok := ret[key]; ok {
+					total.Add(total, amount)
+				} else {
+					ret[key] = amount
+				}
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, fmt.Errorf("read asset holding change: %w", err)
+		}
+	}
+	return ret, nil
 }
 
 // GetAssetMintBurnHistory implements metadata.MetadataStore.

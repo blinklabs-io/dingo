@@ -185,6 +185,9 @@ type NodeAdapter struct {
 	// calidusKeys caches each pool's selected Calidus key registration per
 	// tip point.
 	calidusKeys tipCache[map[string]calidusRegistration]
+	// assetList holds the asset count and listed quantities at a slot no
+	// rollback can reach.
+	assetList assetListBase
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
