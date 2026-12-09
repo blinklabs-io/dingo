@@ -637,8 +637,9 @@ type VoteManager struct {
 	validatedAnnouncements map[lcommon.Blake2b256]validatedAnnouncementRecord
 	announcementArrivals   map[lcommon.Blake2b256]announcementArrivalRecord
 	votedAnnouncements     map[lcommon.Blake2b256]struct{}
-	// Local signing history survives rollback and TTL pruning. Remembering
-	// only the newest emitted election bounds it to that committee's seats.
+	// Local signing history survives rollback and TTL pruning within this
+	// manager instance. Keeping only its newest emitted election bounds it
+	// to that committee's seats.
 	lastLocalVote *localVoteHistory
 	pendingVotes  map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote
 	// discardedArrivals is when the chain last discarded each header's
@@ -2587,11 +2588,15 @@ func (m *VoteManager) insertVote(
 			if last := m.lastLocalVote; last != nil && last.slot == vote.slotNo {
 				_, seatVoted = last.seats[vote.voterId]
 			}
-			if m.localVoteRoundConcludedLocked(
+			concluded := m.localVoteRoundConcludedLocked(
 				vote.slotNo, announcingRbHash,
-			) || seatVoted {
+			)
+			if concluded || seatVoted {
 				if expectedVoting != nil {
-					expectedVoting.rejection = voteNotEmittedRoundConcluded
+					expectedVoting.rejection = voteNotEmittedDuplicate
+					if concluded {
+						expectedVoting.rejection = voteNotEmittedRoundConcluded
+					}
 				}
 				m.mu.Unlock()
 				return false
