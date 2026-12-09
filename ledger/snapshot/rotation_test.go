@@ -589,9 +589,9 @@ func TestLeiosKeySnapshotUsesEraSpecificPoolRegistrationWindow(
 		{
 			name:            "Dijkstra",
 			protocolVersion: lcommon.ProtocolVersionDijkstra,
-			wantPublic:      0x52,
-			wantProof:       0x62,
-			wantEpoch:       8,
+			wantPublic:      0x51,
+			wantProof:       0x61,
+			wantEpoch:       7,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
