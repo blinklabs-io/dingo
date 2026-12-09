@@ -2268,6 +2268,11 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 		}
 		if validationErr != nil {
+			if f.adoptedIdenticalBlock(block, validationErr) {
+				leaderSlotMissed = false
+				forgeOutcome = forgeTimingOutcomeSharedKESYielded
+				return nil
+			}
 			f.incCouldNotForge()
 			if errors.Is(validationErr, ErrForgedBlockStateChanged) {
 				if err := ctx.Err(); err != nil {
@@ -2383,6 +2388,11 @@ func (f *BlockForger) checkAndForgeProduction(
 	if altBlockContext != nil {
 		adopted, addErr := f.adoptSiblingBlockSafe(ctx, block, blockCbor)
 		if addErr != nil {
+			if f.adoptedIdenticalBlock(block, addErr) {
+				leaderSlotMissed = false
+				forgeOutcome = forgeTimingOutcomeSharedKESYielded
+				return nil
+			}
 			f.incCouldNotForge()
 			return fmt.Errorf(
 				"failed to adopt alternative block: %w",
@@ -2404,6 +2414,11 @@ func (f *BlockForger) checkAndForgeProduction(
 			return nil
 		}
 	} else if addErr := f.addBlockSafe(ctx, block, blockCbor); addErr != nil {
+		if f.adoptedIdenticalBlock(block, addErr) {
+			leaderSlotMissed = false
+			forgeOutcome = forgeTimingOutcomeSharedKESYielded
+			return nil
+		}
 		f.incCouldNotForge()
 		return fmt.Errorf("failed to add block: %w", addErr)
 	}
@@ -4366,6 +4381,44 @@ func (f *BlockForger) alternativeBlockContext(
 		BlockNumber: tip.BlockNumber,
 		Rival:       tip,
 	}, true
+}
+
+// adoptedIdenticalBlock reports whether this node's own block for the slot
+// reached the chain by another route after it was refused here: with a shared
+// KES signer, another producer of the pool builds the byte-identical block
+// (same hash), the signer signs that header for both, and the chain holds or
+// has queued the other producer's copy. The block counts as held when it is on
+// the primary chain or is the crypto-verified header frontier waiting for its
+// body. That is the pool's block for the slot, not a missed slot; a different
+// block at the slot does not qualify.
+func (f *BlockForger) adoptedIdenticalBlock(
+	block ledger.Block,
+	refusal error,
+) bool {
+	if !f.sharedKESSigner || block == nil {
+		return false
+	}
+	point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+	held := pointsEqual(f.slotClock.PrimaryChainTip(), point)
+	if !held {
+		if safety, ok := f.slotClock.(ForgeSafetyTipProvider); ok {
+			_, headerTip, _, onChain, err := safety.PrimaryChainTipRelationAndHeader(
+				point,
+			)
+			held = err == nil &&
+				(onChain || pointsEqual(headerTip.Point, point))
+		}
+	}
+	if !held {
+		return false
+	}
+	f.logger.Info(
+		"forge skip: identical block for this slot is already on the chain",
+		"slot", block.SlotNumber(),
+		"hash", hex.EncodeToString(point.Hash),
+		"refusal", refusal,
+	)
+	return true
 }
 
 // adoptSiblingBlockSafe offers a forged alternative to chain selection,
