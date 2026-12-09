@@ -16,6 +16,7 @@ package eras
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"slices"
 
@@ -88,6 +89,43 @@ type MissingRedeemerError struct {
 
 func (e *MissingRedeemerError) Error() string { return e.Err.Error() }
 func (e *MissingRedeemerError) Unwrap() error { return e.Err }
+
+// missingRedeemerDetail names the purpose item of the upstream
+// required-redeemer rule's failure, which carries only its redeemer key. It
+// reruns dingo's own required-redeemer check and keeps the item only when
+// that check stops at the same script and key.
+func missingRedeemerDetail(
+	err error,
+	e lcommon.MissingRedeemerForScriptError,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error {
+	if ls == nil {
+		return err
+	}
+	plutusCtx, ctxErr := newConwayPlutusValidationContext(tx, ls)
+	if ctxErr != nil {
+		return err
+	}
+	found, ok := errors.AsType[*MissingRedeemerError](
+		validateConwayRequiredPlutusRedeemers(
+			tx,
+			plutusCtx.scriptInputs,
+			plutusCtx.inputs,
+			plutusCtx.assetMint,
+			plutusCtx.redeemers,
+		),
+	)
+	if !ok {
+		return err
+	}
+	rule, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](found.Err)
+	if !ok || rule.ScriptHash != e.ScriptHash || rule.Tag != e.Tag ||
+		rule.Index != e.Index {
+		return err
+	}
+	return &MissingRedeemerError{Tag: found.Tag, Item: found.Item, Err: err}
+}
 
 // rawItem returns an item's encoding as submitted, or nil when it has none.
 func rawItem(raw []byte) any {

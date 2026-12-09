@@ -284,3 +284,55 @@ func TestConwayRuleFailureDetail_SupplementalDatumsSpentByScriptKind(t *testing.
 		})
 	}
 }
+
+// The upstream required-redeemer rule runs in phase one and names no
+// purpose item; the detail adds the spent input it was needed for.
+func TestConwayRuleFailureDetail_MissingRedeemer(t *testing.T) {
+	t.Parallel()
+	plutusScript := lcommon.PlutusV2Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	scriptHash := plutusScript.Hash()
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestScriptOutput(t, scriptHash))
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{},
+			2: uint64(200_000),
+		},
+		map[uint]any{6: []any{[]byte(plutusScript)}},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	pp := &conway.ConwayProtocolParameters{}
+	cause := conway.UtxoValidateRequiredRedeemers(tx, 0, ls, pp)
+	require.ErrorAs(t, cause, new(conway.MissingRedeemerForScriptError))
+
+	detail := conwayRuleFailureDetail(cause, tx, 0, ls, pp)
+	var missing *MissingRedeemerError
+	require.ErrorAs(t, detail, &missing)
+	require.ErrorIs(t, detail, cause)
+	assert.Equal(t, lcommon.RedeemerTagSpend, missing.Tag)
+	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Item)
+
+	require.ErrorAs(t, ValidateTxConway(tx, 0, ls, pp), &missing)
+	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Item)
+}
+
+func rejectionTestScriptOutput(
+	t *testing.T,
+	scriptHash lcommon.ScriptHash,
+) *babbage.BabbageTransactionOutput {
+	t.Helper()
+	raw, err := cbor.Encode([]any{
+		append([]byte{0x70}, scriptHash[:]...),
+		uint64(5_000_000),
+	})
+	require.NoError(t, err)
+	out, err := babbage.NewBabbageTransactionOutputFromCbor(raw)
+	require.NoError(t, err)
+	return out
+}

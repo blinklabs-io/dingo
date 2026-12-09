@@ -170,6 +170,9 @@ func conwayRuleFailureDetail(
 	if _, ok := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](err); ok {
 		return supplementalDatumsDetail(err, tx, ls)
 	}
+	if e, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](err); ok {
+		return missingRedeemerDetail(err, e, tx, ls)
+	}
 	if _, ok := errors.AsType[alonzo.CollateralContainsNonAdaError](err); ok {
 		return collateralNonAdaDetail(err, tx, ls)
 	}
