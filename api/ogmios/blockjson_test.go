@@ -59,6 +59,7 @@ func byronPreprodBlock(t *testing.T, index int) gledger.Block {
 	require.NoError(t, err)
 	blocks, err := imm.BlocksInChunk(0)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocks.Close() })
 	for i := 0; ; i++ {
 		blk, err := blocks.Next()
 		require.NoError(t, err)
@@ -79,6 +80,11 @@ func assertEncodedBlock(t *testing.T, block gledger.Block, expected string) {
 	encoded, err := encodeBlock(block, byron.ByronSlotsPerEpoch)
 	require.NoError(t, err)
 	txs, ok := encoded["transactions"]
+	// Every block but a Byron epoch boundary carries its transactions, even
+	// when there are none.
+	require.Equal(
+		t, encoded["type"] != "ebb", ok, "the transactions key of the block",
+	)
 	if ok {
 		delete(encoded, "transactions")
 		var want []any
@@ -659,4 +665,14 @@ func TestEncodeAncestorIsGenesisWithoutPreviousHash(t *testing.T) {
 			1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 		}),
 	)
+}
+
+// A block implementation that is not a pointer must be refused, not panic on
+// the nil check.
+type valueBlock struct{ gledger.Block }
+
+func TestEncodeBlockRefusesAnUnsupportedBlockImplementation(t *testing.T) {
+	t.Parallel()
+	_, err := encodeBlock(valueBlock{}, byron.ByronSlotsPerEpoch)
+	require.Error(t, err)
 }

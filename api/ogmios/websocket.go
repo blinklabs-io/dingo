@@ -92,14 +92,17 @@ func (t *transport) runWebSocket(
 				return
 			}
 			response, _ := s.dispatch(ctx, body)
-			if s.finished != nil {
-				s.finished(requestMethod(body))
-			}
 			if ctx.Err() != nil {
 				return
 			}
+			// The request stays unanswered until its reply is written, and
+			// admission runs under the same lock, so a request that arrives
+			// once the reply is out sees it answered.
 			writeMu.Lock()
 			err := conn.WriteMessage(websocket.TextMessage, response)
+			if s.finished != nil {
+				s.finished(requestMethod(body))
+			}
 			writeMu.Unlock()
 			if err != nil {
 				cancel()
@@ -123,16 +126,20 @@ func (t *transport) runWebSocket(
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(readWait))
 			method := requestMethod(body)
-			if s.admit != nil {
-				if fault := s.admit(method); fault != nil {
-					writeMu.Lock()
-					err := conn.WriteMessage(
+			if s.admit != nil && s.wellFormed(body) {
+				writeMu.Lock()
+				fault := s.admit(method)
+				var err error
+				if fault != nil {
+					err = conn.WriteMessage(
 						websocket.TextMessage, refuse(body, method, fault),
 					)
-					writeMu.Unlock()
-					if err != nil {
-						return
-					}
+				}
+				writeMu.Unlock()
+				if err != nil {
+					return
+				}
+				if fault != nil {
 					continue
 				}
 			}

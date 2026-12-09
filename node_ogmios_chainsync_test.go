@@ -15,6 +15,7 @@
 package dingo
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"sync"
@@ -61,6 +62,8 @@ func (s *ogmiosTestChainState) apply(block gledger.Block) {
 	}
 }
 
+func (s *ogmiosTestChainState) Chain() *chain.Chain { return s.chain }
+
 func (s *ogmiosTestChainState) GetFirstIntersectPoint(
 	_ context.Context,
 	points []ocommon.Point,
@@ -93,6 +96,7 @@ func newOgmiosTestChain(
 	require.NoError(t, err)
 	blocks, err := imm.BlocksInChunk(0)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocks.Close() })
 	var added []gledger.Block
 	for len(added) < count {
 		entry, err := blocks.Next()
@@ -286,4 +290,85 @@ func TestOgmiosByronEpochSlotsFollowsTheByronGenesis(t *testing.T) {
 		require.NoError(t, err, network)
 		require.Equal(t, 10*k, ogmiosByronEpochSlots(cfg), network)
 	}
+}
+
+// The ledger must have applied the very block held, not another one at its
+// slot: a fork block can share the slot of the block the ledger applied.
+func TestOgmiosCursorAppliedNeedsTheHeldBlockNotAnother(t *testing.T) {
+	t.Parallel()
+	state, blocks := newOgmiosTestChain(t, 3)
+	cursor, err := ogmiosChain{state: state}.FromOrigin(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(cursor.Close)
+	held, ok := cursor.(*ogmiosCursor)
+	require.True(t, ok)
+	point := func(block gledger.Block) ocommon.Point {
+		return ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+	}
+
+	require.False(t, held.applied(point(blocks[0])), "nothing applied at origin")
+
+	state.apply(blocks[1])
+	require.True(t, held.applied(point(blocks[0])), "behind the tip")
+	require.True(t, held.applied(point(blocks[1])), "the tip itself")
+	require.False(t, held.applied(point(blocks[2])), "ahead of the tip")
+
+	forkAtTipSlot := ocommon.NewPoint(
+		blocks[1].SlotNumber(), bytes32(0xee),
+	)
+	require.False(
+		t, held.applied(forkAtTipSlot), "another block at the tip's slot",
+	)
+	// A block that shares its slot with its child, as a Byron epoch boundary
+	// block does, has been applied once the child is.
+	parentAtTipSlot := ocommon.NewPoint(
+		blocks[1].SlotNumber(), blocks[1].PrevHash().Bytes(),
+	)
+	require.True(t, held.applied(parentAtTipSlot), "the tip's parent")
+}
+
+func bytes32(value byte) []byte {
+	return bytes.Repeat([]byte{value}, 32)
+}
+
+func TestOgmiosCursorCloseEndsAWaitForTheLedger(t *testing.T) {
+	t.Parallel()
+	state, _ := newOgmiosTestChain(t, 1)
+	cursor, err := ogmiosChain{state: state}.FromOrigin(t.Context())
+	require.NoError(t, err)
+
+	// The block is ahead of the ledger and the request is still live.
+	done := nextEvent(t.Context(), cursor)
+	testutil.RequireNoReceive(
+		t, done, 100*time.Millisecond, "a block the ledger has not applied",
+	)
+	cursor.Close()
+	got := testutil.RequireReceive(
+		t, done, testutil.AsyncWait, "the wait after the cursor is closed",
+	)
+	require.Error(t, got.err)
+}
+
+func TestOgmiosChainIntersectOnAnEmptyChainNeedsTheOrigin(t *testing.T) {
+	t.Parallel()
+	state, _ := newOgmiosTestChain(t, 1)
+	// The ledger answers the origin for any points while it has applied
+	// nothing.
+	origin := ocommon.NewPointOrigin()
+	state.intersect = &origin
+	adapter := ogmiosChain{state: state}
+
+	for _, points := range [][]ogmios.ChainPoint{
+		{},
+		{{Slot: 5, ID: hex.EncodeToString(bytes32(1))}},
+	} {
+		_, _, _, err := adapter.Intersect(t.Context(), points)
+		require.ErrorIs(t, err, ogmios.ErrNoIntersection)
+	}
+	cursor, intersection, _, err := adapter.Intersect(
+		t.Context(), []ogmios.ChainPoint{{Origin: true}},
+	)
+	require.NoError(t, err)
+	t.Cleanup(cursor.Close)
+	require.Equal(t, ogmios.ChainPoint{Origin: true}, intersection)
 }

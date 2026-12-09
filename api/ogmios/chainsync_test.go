@@ -17,6 +17,7 @@ package ogmios
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ import (
 
 type fakeCursor struct {
 	events  chan ChainEvent
+	done    chan struct{}
+	once    sync.Once
 	mu      sync.Mutex
 	closed  bool
 	waiting int
@@ -45,15 +48,19 @@ func (c *fakeCursor) Next(ctx context.Context) (ChainEvent, error) {
 	select {
 	case event := <-c.events:
 		return event, nil
+	case <-c.done:
+		return ChainEvent{}, errors.New("cursor closed")
 	case <-ctx.Done():
 		return ChainEvent{}, ctx.Err()
 	}
 }
 
+// Close unblocks a pending Next, as ChainCursor requires.
 func (c *fakeCursor) Close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
+	c.mu.Unlock()
+	c.once.Do(func() { close(c.done) })
 }
 
 // hasWaited reports whether Next has been called, so a request is known to
@@ -83,7 +90,10 @@ type fakeChain struct {
 }
 
 func (f *fakeChain) newCursor() *fakeCursor {
-	cursor := &fakeCursor{events: make(chan ChainEvent, 8)}
+	cursor := &fakeCursor{
+		events: make(chan ChainEvent, 8),
+		done:   make(chan struct{}),
+	}
 	for _, event := range f.prefill {
 		cursor.events <- event
 	}
@@ -226,18 +236,28 @@ func TestChainSyncWithoutIntersectionStartsAtOrigin(t *testing.T) {
 			`"tip":{"slot":99,"id":"`+hashB+`","height":9}}`,
 	)
 
-	// A failed intersection leaves the connection where it was.
-	other := newChainSession(t, &fakeChain{tip: ChainTip{Origin: true}})
-	other.requireError(
-		"findIntersection",
-		`{"points":[]}`,
-		`{"code":1000,"message":"No intersection found.","data":{"tip":"origin"}}`,
-	)
+	// A failed intersection leaves the connection where it was: the cursor
+	// it already has keeps serving, and no new origin rollback is reported.
+	otherSource := &fakeChain{tip: ChainTip{Origin: true}}
+	other := newChainSession(t, otherSource)
 	other.requireResult(
 		"nextBlock",
 		"",
 		`{"direction":"backward","point":"origin","tip":"origin"}`,
 	)
+	other.requireError(
+		"findIntersection",
+		`{"points":[]}`,
+		`{"code":1000,"message":"No intersection found.","data":{"tip":"origin"}}`,
+	)
+	otherSource.cursors[0].events <- rollbackEvent(2)
+	other.requireResult(
+		"nextBlock",
+		"",
+		`{"direction":"backward","point":{"slot":2,"id":"`+hashA+`"},`+
+			`"tip":{"slot":99,"id":"`+hashB+`","height":9}}`,
+	)
+	require.Len(t, otherSource.cursors, 1)
 }
 
 // The expected messages are Ogmios v7.0.0's replies to the same requests; it
@@ -641,5 +661,99 @@ func TestChainSyncByronSlotsUseTheNetworksEpochLength(t *testing.T) {
 			t, id.Epoch*expected+id.Slot, reply.Result.Block.Slot,
 			"epoch length %d", length,
 		)
+	}
+}
+
+// valueBlock stands for a block that cannot be rendered.
+func TestChainSyncRetriesAnEventItCouldNotRender(t *testing.T) {
+	t.Parallel()
+	known := ChainPoint{Slot: 7, ID: hashA}
+	source := &fakeChain{
+		known: map[ChainPoint]struct{}{known: {}},
+		prefill: []ChainEvent{
+			{Block: valueBlock{}},
+			rollbackEvent(5),
+		},
+	}
+	s := newChainSession(t, source)
+	params := `{"points":[{"slot":7,"id":"` + hashA + `"}]}`
+	s.call("findIntersection", params)
+	s.call("nextBlock", "") // the initial roll-backward
+
+	// The client never received the block, so the cursor must not move on to
+	// the event behind it.
+	for range 2 {
+		body := s.call("nextBlock", "")
+		require.Contains(t, body, `"code":-32603`)
+		require.NotContains(t, body, `"direction"`)
+	}
+	require.Len(t, source.cursors[0].events, 1, "the rollback is not consumed")
+
+	// A new intersection starts over on a fresh cursor.
+	s.call("findIntersection", params)
+	s.call("nextBlock", "")
+	<-source.cursors[1].events // the event the first cursor failed on
+	s.requireResult(
+		"nextBlock",
+		"",
+		`{"direction":"backward","point":{"slot":5,"id":"`+hashA+`"},`+
+			`"tip":{"slot":99,"id":"`+hashB+`","height":9}}`,
+	)
+}
+
+func TestWebSocketFindIntersectionWithABadEnvelopeIsNotRefused(t *testing.T) {
+	t.Parallel()
+	source := &fakeChain{}
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	conn := waitingNextBlock(t, source, url)
+	// With a nextBlock pending, a request that dispatch would reject anyway
+	// gets that rejection, as it does on an idle connection, in lane order.
+	require.NoError(t, conn.WriteMessage(
+		websocket.TextMessage,
+		[]byte(`{"method":"findIntersection","params":{"points":[]},"id":9}`),
+	))
+	// The reader handles messages in order, so once the next method's reply
+	// is back, a refusal of the request above would already be on the wire.
+	require.NoError(t, conn.WriteMessage(
+		websocket.TextMessage,
+		[]byte(`{"jsonrpc":"2.0","method":"sizeOfMempool","id":3}`),
+	))
+	reply := readReply(t, conn)
+	require.JSONEq(t, `3`, string(reply["id"]), "no refusal ahead of it")
+	source.cursor(0).events <- rollbackEvent(4)
+	reply = readReply(t, conn)
+	require.JSONEq(t, `2`, string(reply["id"]))
+	reply = readReply(t, conn)
+	require.JSONEq(t, `9`, string(reply["id"]))
+	require.Contains(t, string(reply["error"]), "-32600")
+	require.NotContains(t, string(reply["error"]), "1001")
+}
+
+func TestWord64OfReadsOnlyTheNotation(t *testing.T) {
+	t.Parallel()
+	for literal, expected := range map[string]struct {
+		value uint64
+		ok    bool
+	}{
+		"0":                        {0, true},
+		"-0":                       {0, true},
+		"5":                        {5, true},
+		"5.0":                      {5, true},
+		"0.5e1":                    {5, true},
+		"50e-1":                    {5, true},
+		"18446744073709551615":     {18446744073709551615, true},
+		"1.8446744073709551615e19": {18446744073709551615, true},
+		"18446744073709551616":     {0, false},
+		"-1":                       {0, false},
+		"5.5":                      {0, false},
+		"1e-1":                     {0, false},
+		"1e20":                     {0, false},
+		"1e99999999999999999999":   {0, false},
+		"0e99999999999999999999":   {0, true},
+		"1e-99999999999999999999":  {0, false},
+	} {
+		value, ok := word64Of(literal)
+		require.Equal(t, expected.ok, ok, literal)
+		require.Equal(t, expected.value, value, literal)
 	}
 }

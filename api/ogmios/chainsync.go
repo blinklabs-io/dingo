@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -123,6 +122,10 @@ type chainSync struct {
 	unanswered atomic.Int32
 
 	cursor ChainCursor
+	// pending is an event the cursor produced that could not be rendered. The
+	// client did not receive it, so the next nextBlock tries it again rather
+	// than moving past it; a new intersection drops it.
+	pending *ChainEvent
 	// rollbackTo is the intersection the next nextBlock reports before the
 	// cursor's own events, as the ChainSync protocol answers the first
 	// request after an intersection with a roll-backward to it.
@@ -175,6 +178,7 @@ func (c *chainSync) release() {
 		c.cursor = nil
 	}
 	c.rollbackTo = nil
+	c.pending = nil
 }
 
 func (c *chainSync) findIntersection(
@@ -234,23 +238,28 @@ func (c *chainSync) nextBlock(
 			"tip":       encodeChainTip(c.source.Tip(ctx)),
 		}, nil
 	}
-	event, err := c.cursor.Next(ctx)
-	if err != nil {
-		return nil, internalError(err)
+	event := c.pending
+	if event == nil {
+		next, err := c.cursor.Next(ctx)
+		if err != nil {
+			return nil, internalError(err)
+		}
+		event = &next
 	}
 	if event.Block == nil {
+		c.pending = nil
 		return map[string]any{
 			"direction": "backward",
 			"point":     encodeChainPoint(event.RollBackTo),
 			"tip":       encodeChainTip(event.Tip),
 		}, nil
 	}
-	block, err := encodeBlock(
-		event.Block, event.byronEpochSlots(),
-	)
+	block, err := encodeBlock(event.Block, event.byronEpochSlots())
 	if err != nil {
+		c.pending = event
 		return nil, internalError(err)
 	}
+	c.pending = nil
 	return map[string]any{
 		"direction": "forward",
 		"block":     block,
@@ -343,15 +352,61 @@ func decodeWord64(raw json.RawMessage, where string) (uint64, *rpcError) {
 				"encountered " + jsonKind(raw),
 		)
 	}
-	value, ok := new(big.Rat).SetString(number.String())
-	if ok && value.IsInt() && value.Sign() >= 0 &&
-		value.Num().IsUint64() {
-		return value.Num().Uint64(), nil
+	if value, ok := word64Of(number.String()); ok {
+		return value, nil
 	}
 	return 0, paramsRejected(
 		where + ": parsing Word64 failed, value is either floating or " +
 			"will cause over or underflow " + showScientific(number.String()),
 	)
+}
+
+// decimalParts splits a JSON number into its sign, its significant digits
+// without leading or trailing zeros, and the power of ten they are scaled by.
+// It reads the notation only, so a huge exponent costs nothing.
+func decimalParts(literal string) (negative bool, digits string, scale int) {
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(literal), "e")
+	negative = strings.HasPrefix(mantissa, "-")
+	mantissa = strings.TrimPrefix(strings.TrimPrefix(mantissa, "-"), "+")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	scale = parseExponent(exponent)
+	scale -= len(fraction)
+	digits = strings.TrimLeft(whole+fraction, "0")
+	trimmed := strings.TrimRight(digits, "0")
+	scale += len(digits) - len(trimmed)
+	return negative, trimmed, scale
+}
+
+// parseExponent reads a number's exponent, bounded so that arithmetic on it
+// cannot overflow; a value that large is out of range for every caller.
+func parseExponent(text string) int {
+	const bound = 1_000_000_000
+	if text == "" {
+		return 0
+	}
+	value, err := strconv.Atoi(text)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return max(-bound, min(bound, value))
+}
+
+// word64Of returns the number as a uint64 when it is an integer in range.
+func word64Of(literal string) (uint64, bool) {
+	negative, digits, scale := decimalParts(literal)
+	if digits == "" {
+		return 0, true
+	}
+	if negative || scale < 0 || scale > 20 || len(digits)+scale > 20 {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(
+		digits+strings.Repeat("0", scale), 10, 64,
+	)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
 }
 
 // showScientific formats a JSON number as Haskell's Show instance for
@@ -361,10 +416,7 @@ func showScientific(literal string) string {
 	negative := strings.HasPrefix(mantissa, "-")
 	mantissa = strings.TrimPrefix(strings.TrimPrefix(mantissa, "-"), "+")
 	whole, fraction, _ := strings.Cut(mantissa, ".")
-	power := 0
-	if exponent != "" {
-		power, _ = strconv.Atoi(exponent)
-	}
+	power := parseExponent(exponent)
 	digits := strings.TrimLeft(whole+fraction, "0")
 	// The value is 0.digits * 10^place.
 	place := len(whole) + power - (len(whole+fraction) - len(digits))

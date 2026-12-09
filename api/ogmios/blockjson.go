@@ -50,7 +50,7 @@ func encodeBlock(
 	block gledger.Block,
 	byronEpochSlots uint64,
 ) (map[string]any, error) {
-	if block == nil || reflect.ValueOf(block).IsNil() {
+	if isNilBlock(block) {
 		return nil, errors.New("nil block")
 	}
 	switch b := block.(type) {
@@ -567,4 +567,26 @@ func encodeByronParametersUpdate(
 		}
 	}
 	return ret, nil
+}
+
+// isNilBlock reports a nil interface or a nil pointer inside one. Only the
+// kinds that can be nil are asked, as reflect panics on the rest.
+func isNilBlock(block gledger.Block) bool {
+	if block == nil {
+		return true
+	}
+	value := reflect.ValueOf(block)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func,
+		reflect.Interface, reflect.Chan:
+		return value.IsNil()
+	case reflect.Invalid, reflect.Bool, reflect.Int, reflect.Int8,
+		reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint,
+		reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Uintptr, reflect.Float32, reflect.Float64, reflect.Complex64,
+		reflect.Complex128, reflect.Array, reflect.String, reflect.Struct,
+		reflect.UnsafePointer:
+		return false
+	}
+	return false
 }

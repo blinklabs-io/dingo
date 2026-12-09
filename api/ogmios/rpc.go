@@ -55,6 +55,17 @@ func requestMethod(body []byte) string {
 	return method
 }
 
+// wellFormed reports whether body is a request dispatch would run: it names a
+// known method and carries a valid envelope.
+func (s session) wellFormed(body []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return false
+	}
+	_, fault := s.resolve(fields)
+	return fault == nil
+}
+
 // refuse answers a request with fault without running it.
 func refuse(body []byte, method string, fault *rpcError) []byte {
 	id := json.RawMessage("null")
