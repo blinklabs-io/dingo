@@ -38,6 +38,12 @@ type ProviderDependencies struct {
 	Logger             *slog.Logger
 	CORSAllowedOrigins []string
 	Listen             func(network, address string) (net.Listener, error)
+	// Mempool admits submitted transactions. Nil leaves submission
+	// answering an internal error.
+	Mempool Mempool
+	// Ledger evaluates transactions. Nil leaves evaluation answering an
+	// internal error.
+	Ledger Ledger
 }
 
 // RegisterProvider registers the built-in Ogmios transport.
@@ -71,11 +77,24 @@ func RegisterProvider(host *plugin.Host) error {
 					deps.Host,
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
-				tls:        tls,
-				origins:    deps.CORSAllowedOrigins,
-				newSession: func() session { return session{} },
+				tls:     tls,
+				origins: deps.CORSAllowedOrigins,
+				newSession: newSessionFactory(&txSubmission{
+					mempool: deps.Mempool,
+					ledger:  deps.Ledger,
+				}),
 			}
 			return server, server, nil
 		},
 	)
+}
+
+// newSessionFactory returns the constructor for a connection's session. The
+// transaction submission methods keep no state, so sessions share them.
+func newSessionFactory(txs *txSubmission) func() session {
+	return func() session {
+		methods := make(map[string]rpcMethod)
+		txs.register(methods)
+		return session{methods: methods}
+	}
 }

@@ -86,7 +86,9 @@ type Deriver struct {
 	cur      *models.Epoch
 	loaded   bool
 	// indexed is the newest block indexed in the batch, nil before the batch
-	// indexes one.
+	// indexes one. Ahead of a batch that crosses a boundary it is the
+	// batch's last block before that boundary, so the chunks run ahead of
+	// the batch judge the reward update window as the batch will.
 	indexed *ochainsync.Tip
 	// precompute is the reward round being computed ahead of the boundary
 	// that applies it.

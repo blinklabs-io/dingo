@@ -1699,7 +1699,7 @@ func ValidateTxFeeConway(
 	pp *conway.ConwayProtocolParameters,
 ) error {
 	txSize := TxSizeForFee(tx)
-	declaredEU, err := DeclaredExUnits(tx)
+	declaredMem, declaredSteps, err := declaredExUnitsBig(tx)
 	if err != nil {
 		return fmt.Errorf(
 			"calculating declared execution units: %w",
@@ -1724,9 +1724,10 @@ func ValidateTxFeeConway(
 	if pp.MinFeeRefScriptCostPerByte != nil {
 		refScriptCostPerByte = pp.MinFeeRefScriptCostPerByte.ToBigRat()
 	}
-	minFee := CalculateConwayMinFee(
+	minFee := calculateConwayMinFeeBig(
 		txSize,
-		declaredEU,
+		declaredMem,
+		declaredSteps,
 		pp.MinFeeA,
 		pp.MinFeeB,
 		pricesMem,
@@ -1738,19 +1739,18 @@ func ValidateTxFeeConway(
 	if txFee == nil {
 		txFee = new(big.Int)
 	}
-	minFeeBig := new(big.Int).SetUint64(minFee)
-	if txFee.Cmp(minFeeBig) >= 0 {
+	if txFee.Cmp(minFee) >= 0 {
 		return nil
 	}
 	return validationErrorWithCause{
 		message: fmt.Sprintf(
 			"transaction fee %d is less than the calculated minimum fee %d",
 			txFee,
-			minFeeBig,
+			minFee,
 		),
 		cause: shelley.FeeTooSmallUtxoError{
 			Provided: txFee,
-			Min:      minFeeBig,
+			Min:      minFee,
 		},
 	}
 }
@@ -1816,13 +1816,17 @@ func evaluateTxConway(
 			failures.addUnmatched(redeemer)
 			continue
 		}
+		if err := keyLockedSpendError(purpose); err != nil {
+			failures.add(redeemer.Tag, redeemer.Index, err)
+			continue
+		}
 		// Lookup script from redeemer purpose
 		tmpScript := redeemerScript(scriptInputs.scripts, purpose.ScriptHash())
 		if tmpScript == nil {
 			failures.add(
 				redeemer.Tag,
 				redeemer.Index,
-				errors.New("could not find needed script"),
+				ErrRedeemerScriptMissing,
 			)
 			continue
 		}

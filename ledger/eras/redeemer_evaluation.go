@@ -27,6 +27,41 @@ import (
 	"github.com/blinklabs-io/plutigo/data"
 )
 
+// ErrRedeemerScriptMissing is a RedeemerFailure's error when no available
+// Plutus script matches the script hash the redeemer's purpose names.
+var ErrRedeemerScriptMissing = errors.New("could not find needed script")
+
+// RedeemerInputNotScriptLockedError is a spending RedeemerFailure's error
+// when the input the redeemer points to is not locked by a script, so no
+// script can validate it.
+type RedeemerInputNotScriptLockedError struct {
+	// Input is the input the redeemer points to.
+	Input lcommon.TransactionInput
+}
+
+// Error names the input.
+func (e RedeemerInputNotScriptLockedError) Error() string {
+	return fmt.Sprintf(
+		"redeemer points to input %s, which is not locked by a script",
+		e.Input,
+	)
+}
+
+// keyLockedSpendError reports a spending purpose whose input is not locked
+// by a script. Its ScriptHash is then the payment key hash, which no script
+// matches, and cardano-ledger reports the redeemer's input rather than a
+// missing script.
+func keyLockedSpendError(purpose script.ScriptPurpose) error {
+	spend, ok := purpose.(script.ScriptPurposeSpending)
+	if !ok || spend.Input.Output == nil {
+		return nil
+	}
+	if _, ok := spend.Input.Output.Address().PayloadPayload().(lcommon.AddressPayloadScriptHash); ok {
+		return nil
+	}
+	return RedeemerInputNotScriptLockedError{Input: spend.Input.Id}
+}
+
 // RedeemerFailure is a redeemer whose script could not be run or did not
 // succeed during transaction evaluation.
 type RedeemerFailure struct {
