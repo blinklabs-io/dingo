@@ -418,10 +418,14 @@ const conwayScriptIntegrityProtocolMajor = 11
 // conwayScriptIntegrityFailure encodes a script integrity hash mismatch with
 // the constructor the protocol version selects. A failure without the
 // version, or at a version needing a preimage that is unavailable, is not
-// matched.
+// matched. A zero major version means the version is unknown, not that the
+// legacy constructor applies.
 func conwayScriptIntegrityFailure(cause error) (any, bool) {
 	detail, ok := errors.AsType[*eras.ScriptIntegrityHashMismatchError](cause)
 	if !ok {
+		return nil, false
+	}
+	if detail.ProtocolMajor == 0 {
 		return nil, false
 	}
 	mismatch, ok := errorValue[lcommon.ScriptDataHashMismatchError](detail)

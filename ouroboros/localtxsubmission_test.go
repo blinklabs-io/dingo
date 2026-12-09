@@ -322,6 +322,17 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProt
 			mismatch.Error(),
 		}), wire(t, mismatch))
 	})
+	t.Run("zero protocol version keeps the text", func(t *testing.T) {
+		t.Parallel()
+		cause := &eras.ScriptIntegrityHashMismatchError{
+			Preimage: preimage,
+			Err:      mismatch,
+		}
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			cause.Error(),
+		}), wire(t, cause))
+	})
 }
 
 func TestLocalTxSubmissionRejectReason_ConwayUnrecognizedKeepsWrapperContext(
