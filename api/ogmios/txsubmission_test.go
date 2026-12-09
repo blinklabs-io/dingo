@@ -151,7 +151,7 @@ func call(
 		"id":      1,
 	})
 	require.NoError(t, err)
-	wire, _ := newSessionFactory(txs)().dispatch(t.Context(), body)
+	wire, _ := newSessionFactory(txs, nil)().dispatch(t.Context(), body)
 	var ret response
 	require.NoError(t, json.Unmarshal(wire, &ret))
 	return ret
@@ -938,7 +938,7 @@ func TestCancelledRequestStopsAdmissionAndEvaluation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan []byte, 1)
 		go func() {
-			wire, _ := newSessionFactory(txs)().dispatch(ctx, body)
+			wire, _ := newSessionFactory(txs, nil)().dispatch(ctx, body)
 			done <- wire
 		}()
 		var nodeCtx context.Context
