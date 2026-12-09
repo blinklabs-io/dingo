@@ -191,6 +191,9 @@ type NodeAdapter struct {
 	// scriptLocked holds the script-locked supply at a slot no rollback can
 	// reach.
 	scriptLocked scriptLockedBase
+	// epochActivity caches the block and transaction totals of epochs no
+	// rollback can reach.
+	epochActivity epochActivityCache
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
