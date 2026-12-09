@@ -347,6 +347,7 @@ func TestLeiosNotifyClientContinuesAfterFirstNotification(t *testing.T) {
 		_, registered := sender.leiosEBLog.cursors[serverKey]
 		return registered
 	}, time.Second, "notification request to register the server cursor")
+	markLeiosRbAnnounced(sender.leiosEBLog, serverKey, lcommon.Blake2b256{})
 
 	for voterID := range uint64(4) {
 		vote := lcommon.LeiosPrototypeVote{
@@ -637,6 +638,13 @@ func TestLeiosNotifyRequestDuringInFlightSendServesNextEntry(t *testing.T) {
 		AnnouncingRbHash: lcommon.NewBlake2b256([]byte("second")),
 		VoterId:          2,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
+	}
+	for _, vote := range []lcommon.LeiosPrototypeVote{first, second} {
+		markLeiosRbAnnounced(
+			o.leiosEBLog,
+			leiosConnectionIdString(ctx.ConnectionId),
+			vote.AnnouncingRbHash,
+		)
 	}
 	o.EnqueueLeiosPrototypeVote(first)
 	o.EnqueueLeiosPrototypeVote(second)

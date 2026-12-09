@@ -70,7 +70,7 @@ func TestPeerNonceLookupClassifiesChangedContext(t *testing.T) {
 	f.stamp(0)
 	snapshot := f.ls.loadConsensusSnapshot()
 	f.ls.publishSnapshotsLocked()
-	_, _, _, err := f.ls.peerChainSelectionEpochNonce(t.Context(),
+	_, _, _, _, err := f.ls.peerChainSelectionEpochNonce(t.Context(),
 		ouroboros.ConnectionId{}, f.headers[1], snapshot,
 	)
 	require.ErrorIs(t, err, errHeaderVerificationDeferred)

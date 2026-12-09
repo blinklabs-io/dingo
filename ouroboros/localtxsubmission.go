@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -284,7 +285,10 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 	}
 
 	var failure []any
+	_, allInputsSpent := errors.AsType[*eras.AllInputsSpentError](e.err)
 	switch {
+	case allInputsSpent && e.era == gledger.EraIdDijkstra:
+		failure = []any{dijkstraMempoolAllInputsAreSpent}
 	case e.inputSetEmpty && e.era == gledger.EraIdDijkstra:
 		failure = []any{
 			dijkstraMempoolLedgerFailure,
@@ -476,6 +480,7 @@ const (
 	conwayTagMismatchFailedUnexpectedly = 1
 	conwayPlutusFailure                 = 1
 	dijkstraMempoolFailure              = 2
+	dijkstraMempoolAllInputsAreSpent    = 3
 	dijkstraMempoolLedgerFailure        = 1
 	dijkstraLedgerUtxowFailure          = 1
 )

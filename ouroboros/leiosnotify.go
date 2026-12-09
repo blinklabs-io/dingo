@@ -402,6 +402,14 @@ type leiosDeliveryReservation struct {
 	header bool
 }
 
+// leiosEvictedAnnouncement is an announcement whose log entry was evicted
+// while its delivery was reserved. The send can still complete, so the
+// announcement is kept to be recorded once it does.
+type leiosEvictedAnnouncement struct {
+	raw       []byte
+	expiresAt time.Time
+}
+
 type leiosForgedEBLogItem struct {
 	index int
 	entry leiosForgedEBEntry
@@ -413,8 +421,10 @@ type leiosForgedEBLogItem struct {
 // Head entries are pruned whenever every registered connection's cursor
 // has advanced past them, so memory scales with the largest per-connection
 // backlog rather than total uptime. When no connections are registered, the
-// log is empty unless a failed delivery is pinned for retry. A new connection
-// normally registers at the current tail, or at the oldest pinned retry.
+// log holds only failed deliveries pinned for retry and announcements that
+// are still relayable. A new connection normally registers at the current
+// tail, or at the oldest pinned retry, but first reads those retained
+// announcements, so it never receives a vote before its announcement.
 // Connections are removed via removeConn, which triggers an immediate prune.
 //
 // The wake channel is closed and replaced on every append so all server
@@ -440,6 +450,25 @@ type leiosForgedEBLog struct {
 	retryCursors map[string]int
 	wakeCh       chan struct{}
 	announced    map[string]map[string]time.Time
+	// announcedRbs holds, per connection, the ranking-block hashes of the
+	// announcements already sent on it. The reference node disconnects a
+	// peer that offers a vote whose ranking block that same peer has not
+	// announced to it (ExnLeiosVoteWithoutAnnouncement), so a vote is sent
+	// on a connection only when its ranking block is in this set.
+	announcedRbs map[string]map[lcommon.Blake2b256]time.Time
+	// evictedInFlight holds, per connection, the announcement whose reserved
+	// entry was evicted before the send completed. complete records it as
+	// announced only if that send succeeds.
+	evictedInFlight map[string]leiosEvictedAnnouncement
+	// backfillUntil marks, for a connection that started reading before its
+	// opening position to receive still-relayable announcements, the index
+	// it would otherwise have started at. Below it only announcements are
+	// sent: votes and offers from before the connection opened are not
+	// replayed.
+	backfillUntil map[string]int
+	// rbHashEncoding selects the chain's ranking-block identity, which is
+	// what a vote's AnnouncingRbHash names. Nil uses the default encoding.
+	rbHashEncoding func() lcommon.DijkstraHeaderHashEncoding
 	// offered holds the endorser-block parts already offered on each
 	// connection. A receiver ends the connection on a second offer of the
 	// same body or closure, and the same part can be queued again: a peer
@@ -484,7 +513,11 @@ func newLeiosForgedEBLog() *leiosForgedEBLog {
 		retryCursors: make(map[string]int),
 		wakeCh:       make(chan struct{}),
 		announced:    make(map[string]map[string]time.Time),
+		announcedRbs: make(map[string]map[lcommon.Blake2b256]time.Time),
 		offered:      make(map[string]map[leiosOfferedPart]struct{}),
+
+		backfillUntil:   make(map[string]int),
+		evictedInFlight: make(map[string]leiosEvictedAnnouncement),
 	}
 }
 
@@ -568,7 +601,8 @@ func (l *leiosForgedEBLog) evictOldestTransientLocked() {
 }
 
 func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
-	if !l.items[offset].entry.isEndorserBlockOffer() {
+	evicted := l.items[offset].entry
+	if !evicted.isEndorserBlockOffer() {
 		l.transientCount--
 	}
 	clear(l.items[offset : offset+1])
@@ -577,6 +611,16 @@ func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
 	for connKey, reservation := range l.reservations {
 		if reservation.index == index {
 			delete(l.reservations, connKey)
+			raw := evicted.announcement
+			if reservation.header {
+				raw = evicted.dependencyHeader
+			}
+			if len(raw) > 0 {
+				l.evictedInFlight[connKey] = leiosEvictedAnnouncement{
+					raw:       raw,
+					expiresAt: evicted.expiresAt,
+				}
+			}
 		}
 	}
 	for connKey, retry := range l.retryCursors {
@@ -639,8 +683,9 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 		delete(l.reservations, connKey)
 	}
 	if _, exists := l.cursors[connKey]; !exists {
-		// New connection: start at the current tail.
-		l.cursors[connKey] = l.tail
+		// New connection: start at the current tail, behind any
+		// announcements that are still relayable.
+		l.startCursorLocked(connKey, l.tail)
 	}
 	if l.skipExcludedLocked(connKey) {
 		l.pruneLocked()
@@ -649,6 +694,11 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 	for identity, expiry := range l.announced[connKey] {
 		if !expiry.IsZero() && !now.Before(expiry) {
 			delete(l.announced[connKey], identity)
+		}
+	}
+	for rbHash, expiry := range l.announcedRbs[connKey] {
+		if !expiry.IsZero() && !now.Before(expiry) {
+			delete(l.announcedRbs[connKey], rbHash)
 		}
 	}
 	cursor := l.cursors[connKey]
@@ -675,7 +725,9 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 			!l.announcedToLocked(connKey, item.entry.dependencyHeader)
 		if (len(item.entry.announcement) > 0 &&
 			l.announcedToLocked(connKey, item.entry.announcement)) ||
-			l.offeredToLocked(connKey, item.entry) {
+			l.offeredToLocked(connKey, item.entry) ||
+			l.voteUnannouncedToLocked(connKey, item.entry) ||
+			l.beforeConnectionOpenedLocked(connKey, item) {
 			cursor = item.index + 1
 			l.cursors[connKey] = cursor
 			if retry {
@@ -685,8 +737,13 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 				}
 				l.advanceRetryCursorLocked(connKey, cursor)
 			}
+			// An entry this connection originated must not be sent back to
+			// it, including one queued behind the entry just skipped.
+			l.skipExcludedLocked(connKey)
+			cursor = l.cursors[connKey]
 			continue
 		}
+		delete(l.evictedInFlight, connKey)
 		l.reservations[connKey] = leiosDeliveryReservation{
 			index:  cursor,
 			retry:  retry,
@@ -713,7 +770,79 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 		return &item.entry, l.wakeCh
 	}
 	l.cursors[connKey] = l.tail
+	delete(l.backfillUntil, connKey)
 	return nil, l.wakeCh
+}
+
+// voteUnannouncedToLocked reports whether entry is a vote for a ranking block
+// whose announcement has not been sent on connKey. Such a vote is dropped for
+// that connection rather than held: the reference node likewise relays only
+// votes for announcements it has relayed (NotAnnounced in VoteState.addVote),
+// and a held vote could reach the peer past its deadline, which the peer also
+// answers with a disconnect (ExnLeiosVoteTooLate).
+func (l *leiosForgedEBLog) voteUnannouncedToLocked(
+	connKey string,
+	entry leiosForgedEBEntry,
+) bool {
+	if entry.vote == nil {
+		return false
+	}
+	_, announced := l.announcedRbs[connKey][entry.vote.AnnouncingRbHash]
+	return !announced
+}
+
+// beforeConnectionOpenedLocked reports whether item precedes the position
+// connKey opened at and is not an announcement. Only announcements are
+// backfilled to a new connection.
+func (l *leiosForgedEBLog) beforeConnectionOpenedLocked(
+	connKey string,
+	item leiosForgedEBLogItem,
+) bool {
+	until, backfilling := l.backfillUntil[connKey]
+	if !backfilling {
+		return false
+	}
+	if item.index >= until {
+		delete(l.backfillUntil, connKey)
+		return false
+	}
+	return len(item.entry.announcement) == 0
+}
+
+// startCursorLocked places a new connection's cursor at opening, or at the
+// oldest retained announcement that is still relayable if that comes first,
+// so the connection is sent those announcements before any later vote for
+// their ranking blocks. The reference node starts every peer at the head of
+// its notification log for the same reason (NotifyLog.notifyLogStart).
+// Callers must hold l.mu.
+func (l *leiosForgedEBLog) startCursorLocked(connKey string, opening int) {
+	cursor := opening
+	now := time.Now()
+	for _, item := range l.items {
+		if item.index >= opening {
+			break
+		}
+		if l.retainedAnnouncementLocked(item, now) {
+			cursor = item.index
+			break
+		}
+	}
+	l.cursors[connKey] = cursor
+	if cursor < opening {
+		l.backfillUntil[connKey] = opening
+	}
+}
+
+// retainedAnnouncementLocked reports whether item is an announcement kept for
+// connections that open later: one with a relay deadline that has not passed.
+// An announcement without a deadline is not kept past the cursors reading it.
+func (l *leiosForgedEBLog) retainedAnnouncementLocked(
+	item leiosForgedEBLogItem,
+	now time.Time,
+) bool {
+	return len(item.entry.announcement) > 0 &&
+		!item.entry.expiresAt.IsZero() &&
+		now.Before(item.entry.expiresAt)
 }
 
 // complete commits a reserved cursor only after the LeiosNotify server has
@@ -731,6 +860,16 @@ func (l *leiosForgedEBLog) complete(
 	}
 	reserved, ok := l.reservations[connKey]
 	if !ok {
+		if evicted, found := l.evictedInFlight[connKey]; found {
+			delete(l.evictedInFlight, connKey)
+			if delivered {
+				l.rememberAnnouncementLocked(
+					connKey,
+					evicted.raw,
+					evicted.expiresAt,
+				)
+			}
+		}
 		return
 	}
 	delete(l.reservations, connKey)
@@ -833,6 +972,19 @@ func (l *leiosForgedEBLog) rememberAnnouncementLocked(
 		l.announced[connKey] = make(map[string]time.Time)
 	}
 	l.announced[connKey][leiosAnnouncementIdentity(raw)] = expiry
+	header, err := decodeLeiosAnnouncementHeader(raw)
+	if err != nil {
+		return
+	}
+	encoding := lcommon.DijkstraHeaderHashBodyAndSignature
+	if l.rbHashEncoding != nil {
+		encoding = l.rbHashEncoding()
+	}
+	if l.announcedRbs[connKey] == nil {
+		l.announcedRbs[connKey] = make(map[lcommon.Blake2b256]time.Time)
+	}
+	rbHash := dijkstraHeaderWithHashEncoding(header, encoding).Hash()
+	l.announcedRbs[connKey][rbHash] = expiry
 }
 
 func (l *leiosForgedEBLog) ownsReservation(
@@ -965,6 +1117,9 @@ func (l *leiosForgedEBLog) removeConnLocked(connKey string) {
 	}
 	delete(l.cursors, connKey)
 	delete(l.announced, connKey)
+	delete(l.announcedRbs, connKey)
+	delete(l.evictedInFlight, connKey)
+	delete(l.backfillUntil, connKey)
 	delete(l.offered, connKey)
 	delete(l.owners, connKey)
 	delete(l.retryCursors, connKey)
@@ -994,13 +1149,13 @@ func (l *leiosForgedEBLog) registerConn(
 		l.removeConnLocked(connKey)
 	}
 	if _, exists := l.cursors[connKey]; !exists {
-		cursor := l.tail
+		opening := l.tail
 		if retry, found := l.nextRetryLocked(connKey, l.base); found {
-			cursor = retry
+			opening = retry
 		}
-		l.cursors[connKey] = cursor
-		if l.retries[cursor] > 0 {
-			l.retryCursors[connKey] = cursor
+		l.startCursorLocked(connKey, opening)
+		if l.retries[opening] > 0 {
+			l.retryCursors[connKey] = opening
 		}
 	}
 	if owner != nil {
@@ -1057,8 +1212,10 @@ func (l *leiosForgedEBLog) pruneLocked() {
 	// cursor-based pruning, evict the excess from the head. Any cursor
 	// that falls behind the new base (e.g. a pre-registered idle peer)
 	// is advanced to the new base so it does not pin future entries.
-	if capped := len(l.items) - prunable - leiosEBLogMaxEntries; capped > 0 {
-		prunable += capped
+	capped := false
+	if excess := len(l.items) - prunable - leiosEBLogMaxEntries; excess > 0 {
+		capped = true
+		prunable += excess
 		newBase := l.tail
 		if prunable < len(l.items) {
 			newBase = l.items[prunable].index
@@ -1072,15 +1229,36 @@ func (l *leiosForgedEBLog) pruneLocked() {
 	if prunable <= 0 {
 		return
 	}
+	// Announcements that are still relayable stay for connections that open
+	// later (see startCursorLocked), unless the size cap is evicting. They
+	// count against the transient cap, so they stay bounded.
+	var kept []leiosForgedEBLogItem
+	if !capped {
+		now := time.Now()
+		for _, item := range l.items[:prunable] {
+			if l.retainedAnnouncementLocked(item, now) {
+				kept = append(kept, item)
+			}
+		}
+	}
+	if len(kept) == prunable {
+		return
+	}
 	for _, item := range l.items[:prunable] {
 		if !item.entry.isEndorserBlockOffer() {
 			l.transientCount--
 		}
 	}
+	l.transientCount += len(kept)
 	// Zero pruned slots so the GC can reclaim the point.Hash []byte
 	// backing arrays before the backing slice is eventually reallocated.
+	remaining := l.items[prunable:]
 	clear(l.items[:prunable])
-	l.items = l.items[prunable:]
+	if len(kept) > 0 {
+		l.items = append(kept, remaining...)
+	} else {
+		l.items = remaining
+	}
 	l.updateBaseLocked()
 	for retry := range l.retries {
 		if retry < l.base {

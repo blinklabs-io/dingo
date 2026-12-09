@@ -296,23 +296,36 @@ func loadDRepStakeDistribution(
 	if err != nil {
 		return nil, fmt.Errorf("active proposal deposit stake distribution: %w", err)
 	}
+	// A deposit is credited through its return account's delegation, so it
+	// marks its DRep delegated; a zero amount must not create an entry.
 	for key, amount := range deposits.Credential {
+		if amount == 0 {
+			continue
+		}
 		powers[key], err = addUint64(powers[key], amount)
 		if err != nil {
 			return nil, fmt.Errorf("drep stake distribution deposits: %w", err)
 		}
 	}
-	virtual[models.DrepTypeAlwaysAbstain], err = addUint64(
-		virtual[models.DrepTypeAlwaysAbstain], deposits.Abstain,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("abstain stake distribution deposits: %w", err)
-	}
-	virtual[models.DrepTypeAlwaysNoConfidence], err = addUint64(
-		virtual[models.DrepTypeAlwaysNoConfidence], deposits.NoConfidence,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("no-confidence stake distribution deposits: %w", err)
+	for _, credit := range []struct {
+		drepType uint64
+		amount   uint64
+	}{
+		{models.DrepTypeAlwaysAbstain, deposits.Abstain},
+		{models.DrepTypeAlwaysNoConfidence, deposits.NoConfidence},
+	} {
+		if credit.amount == 0 {
+			continue
+		}
+		virtual[credit.drepType], err = addUint64(
+			virtual[credit.drepType], credit.amount,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"predefined drep %d stake distribution deposits: %w",
+				credit.drepType, err,
+			)
+		}
 	}
 
 	ret := make([]models.DRepStakeDistributionEntry, 0, len(dreps)+2)
@@ -321,8 +334,12 @@ func loadDRepStakeDistribution(
 			drep.CredentialTag,
 			drep.Credential,
 		)
-		stake := powers[ref.MapKey()]
-		if stake == 0 {
+		// Presence, not stake, decides membership: the reference pulser
+		// inserts a DRep for every delegating account, adding its stake,
+		// so a DRep whose delegators hold nothing is listed at 0 and only
+		// one nobody delegates to is absent.
+		stake, delegated := powers[ref.MapKey()]
+		if !delegated {
 			continue
 		}
 		ret = append(ret, models.DRepStakeDistributionEntry{
@@ -338,13 +355,14 @@ func loadDRepStakeDistribution(
 		}
 		return bytes.Compare(ret[i].Credential, ret[j].Credential) < 0
 	})
-	if stake := virtual[models.DrepTypeAlwaysAbstain]; stake > 0 {
+	if stake, delegated := virtual[models.DrepTypeAlwaysAbstain]; delegated {
 		ret = append(ret, models.DRepStakeDistributionEntry{
 			DRepType: uint8(models.DrepTypeAlwaysAbstain), //nolint:gosec // protocol enum is 2
 			Stake:    stake,
 		})
 	}
-	if stake := virtual[models.DrepTypeAlwaysNoConfidence]; stake > 0 {
+	stake, delegated := virtual[models.DrepTypeAlwaysNoConfidence]
+	if delegated {
 		ret = append(ret, models.DRepStakeDistributionEntry{
 			DRepType: uint8(models.DrepTypeAlwaysNoConfidence), //nolint:gosec // protocol enum is 3
 			Stake:    stake,
@@ -650,6 +668,15 @@ type SPOVotingState struct {
 	proposalDepositsIncluded bool
 }
 
+// InPoolDistribution reports whether the pool of a mark snapshot row is in
+// the ledger's pool distribution, which calculatePoolDistr builds from the
+// delegations and so holds a pool only when a credential delegates to it,
+// at zero stake when its delegators hold nothing. A row with stake has a
+// delegator even when it carries no delegator count.
+func InPoolDistribution(row *models.PoolStakeSnapshot) bool {
+	return row != nil && (row.DelegatorCount > 0 || row.TotalStake > 0)
+}
+
 // LoadSPOVotingState reads the "mark" pool stake snapshot for stakeEpoch
 // and sums its total stake.
 func LoadSPOVotingState(
@@ -709,7 +736,7 @@ func includeActiveProposalDepositsInSPOVotingState(
 
 	rowsByPool := make(map[string]*models.PoolStakeSnapshot, len(state.Dist))
 	for _, row := range state.Dist {
-		if row == nil {
+		if !InPoolDistribution(row) {
 			continue
 		}
 		if _, ok := rowsByPool[string(row.PoolKeyHash)]; !ok {

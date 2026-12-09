@@ -486,6 +486,10 @@ func (b *Backfill) recoverNonce(point ocommon.Point) {
 // updates lastEpochId). The row is queued in acc and written
 // by FlushBatch; the running nonce is held in memory, so
 // nothing reads it back from the database within a batch.
+//
+// A block of an era without an evolving nonce (Byron) still gets a row,
+// with no nonce: block_nonce is the IndexerDB's index of the chain's blocks,
+// and the epoch block counts and lists read it, as the ledger's own rows do.
 func (b *Backfill) computeBlockNonce(
 	parsedBlock gledger.Block,
 	point ocommon.Point,
@@ -498,7 +502,17 @@ func (b *Backfill) computeBlockNonce(
 		return nil
 	}
 	era := eras.GetEraById(eraId)
-	if era == nil || era.CalculateEtaVFunc == nil {
+	if era == nil {
+		return nil
+	}
+	if era.CalculateEtaVFunc == nil {
+		if err := b.db.SetBlockNonceBatched(
+			point.Hash, point.Slot, nil, isCheckpoint, acc, txn,
+		); err != nil {
+			return fmt.Errorf(
+				"storing block at slot %d: %w", point.Slot, err,
+			)
+		}
 		return nil
 	}
 	nonce, err := era.CalculateEtaVFunc(

@@ -1576,7 +1576,7 @@ func parsePoolRegistration(
 //	6  pledge (coin)
 //	7  cost (coin)
 //	8  margin (unit interval)
-//	9  reserved: a small counter, unused here
+//	9  delegator count (spssNumDelegators), zero-stake delegators included
 //	10 reward account credential
 //
 // Pre-w32 records omit field 5 and therefore contain ten fields.
@@ -1640,6 +1640,7 @@ func parseSnapshotPoolParams(
 	pledgeIdx := 5 + leiosOffset
 	costIdx := 6 + leiosOffset
 	marginIdx := 7 + leiosOffset
+	delegatorsIdx := 8 + leiosOffset
 	rewardAccountIdx := 9 + leiosOffset
 
 	var vrfKeyHash []byte
@@ -1689,6 +1690,15 @@ func parseSnapshotPoolParams(
 		)
 	}
 
+	var numDelegators uint64
+	if _, err := cbor.Decode(
+		fields[delegatorsIdx], &numDelegators,
+	); err != nil {
+		return nil, fmt.Errorf(
+			"%w: decoding delegator count: %w", ErrNotPoolParams, err,
+		)
+	}
+
 	owners, err := parseSnapshotPoolOwners(fields[snapshotPoolOwnersIdx])
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1708,6 +1718,7 @@ func parseSnapshotPoolParams(
 		RewardAccountCredentialTag: uint8(rewardAccount.Type),
 		Owners:                     owners,
 		LeiosKeyRegistrationEpoch:  keyRegistrationEpoch,
+		NumDelegators:              &numDelegators,
 	}
 	if leiosKey != nil {
 		pool.LeiosKeyPublic = append([]byte(nil), leiosKey.PublicKey...)

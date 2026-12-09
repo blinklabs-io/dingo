@@ -848,7 +848,7 @@ func (s *Store) openRewardStakeInputSpansFor(
 // to a query only when the query states the index's WHERE term verbatim.
 // idx_reward_stake_input_span_open holds just the open spans, so the read
 // visits no closed span however much history a credential has. Without the
-// hint the planner can pick idx_reward_stake_input_span_last_first on the
+// hint the planner can pick idx_reward_stake_input_span_last_pool_first on the
 // sentinel and scan every open span instead of seeking the credentials.
 func (s *Store) openSpanReadSQL(predicate string) string {
 	table := "reward_stake_input_span"

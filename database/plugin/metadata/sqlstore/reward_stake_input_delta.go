@@ -371,6 +371,46 @@ func (s *Store) rewardStakeInputDeltaAfter(
 	return true, nil
 }
 
+// maxSpanRangeLastEpochs bounds the last_epoch values a pool-range read
+// names, the open sentinel included. A read of an epoch further behind the
+// newest closure scans the last_epoch range instead.
+const maxSpanRangeLastEpochs = 64
+
+// spanLastEpochsFrom returns every last_epoch value a span covering epoch can
+// hold: each closure epoch from epoch to the newest closed span, and the open
+// sentinel. Naming them lets idx_reward_stake_input_span_last_pool_first seek
+// a pool range under each value; a range on last_epoch would leave the pool
+// key unseekable and walk every span still current at the epoch. It returns
+// nil when there are more than maxSpanRangeLastEpochs values. The caller reads
+// the spans in the same snapshot: a capture committing in between closes open
+// spans at an epoch the list does not name.
+func (s *Store) spanLastEpochsFrom(
+	ctx context.Context,
+	db queryer,
+	epoch int64,
+) ([]any, error) {
+	var newest sql.NullInt64
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT MAX(last_epoch) FROM reward_stake_input_span WHERE last_epoch < ?`,
+		int64(rewardStakeInputOpenEpoch),
+	).Scan(&newest); err != nil {
+		return nil, fmt.Errorf("read newest closed stake input span: %w", err)
+	}
+	ret := []any{int64(rewardStakeInputOpenEpoch)}
+	if !newest.Valid || newest.Int64 < epoch {
+		return ret, nil
+	}
+	// The sentinel takes one of the values.
+	if newest.Int64-epoch >= maxSpanRangeLastEpochs-1 {
+		return nil, nil
+	}
+	for last := epoch; last <= newest.Int64; last++ {
+		ret = append(ret, last)
+	}
+	return ret, nil
+}
+
 // readRewardStakeInputDeltaSet returns the credentials of a delta epoch whose
 // pool key hash lies in [lo, hi], or all of them when lo and hi are nil, in
 // the order the full rows are read.
@@ -383,11 +423,25 @@ func (s *Store) readRewardStakeInputDeltaSet(
 ) ([]*models.RewardStakeInput, error) {
 	query := `SELECT id, pool_key_hash, staking_key, credential_tag, stake,
 owner, registered FROM reward_stake_input_span
-WHERE first_epoch <= ? AND last_epoch >= ?`
-	args := []any{epoch, epoch}
+WHERE first_epoch <= ? AND `
+	args := []any{epoch}
 	if lo != nil || hi != nil {
+		lasts, err := s.spanLastEpochsFrom(ctx, db, epoch)
+		if err != nil {
+			return nil, err
+		}
+		if lasts != nil {
+			query += "last_epoch IN (" + bindPlaceholders(len(lasts)) + ")"
+			args = append(args, lasts...)
+		} else {
+			query += "last_epoch >= ?"
+			args = append(args, epoch)
+		}
 		query += " AND pool_key_hash >= ? AND pool_key_hash <= ?"
 		args = append(args, lo, hi)
+	} else {
+		query += "last_epoch >= ?"
+		args = append(args, epoch)
 	}
 	query += " ORDER BY pool_key_hash ASC, credential_tag ASC, staking_key ASC"
 	rows, err := db.QueryContext(ctx, query, args...)

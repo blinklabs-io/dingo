@@ -26,6 +26,11 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	olocaltxmonitor "github.com/blinklabs-io/gouroboros/protocol/localtxmonitor"
 )
 
@@ -51,6 +56,9 @@ func (o *Ouroboros) localtxmonitorServerConnOpts(
 				o.localtxmonitorServerGetMempool,
 				track,
 			),
+		),
+		olocaltxmonitor.WithGetMempoolCapacityFunc(
+			o.localtxmonitorServerGetMempoolCapacity,
 		),
 		olocaltxmonitor.WithAwaitMempoolFunc(
 			o.instrumentLocaltxmonitorAwaitMempool(
@@ -127,8 +135,11 @@ func (o *Ouroboros) localtxmonitorServerGetMempool(
 	retTxs := make([]olocaltxmonitor.TxAndEraId, len(mempoolTxs))
 	for i := range mempoolTxs {
 		retTxs[i] = olocaltxmonitor.TxAndEraId{
-			EraId: mempoolTxs[i].Type,
-			Tx:    mempoolTxs[i].Cbor,
+			EraId:                 mempoolTxs[i].Type,
+			Tx:                    mempoolTxs[i].Cbor,
+			ExUnitsMemory:         mempoolTxs[i].ExUnitsMemory,
+			ExUnitsSteps:          mempoolTxs[i].ExUnitsSteps,
+			ReferenceScriptsBytes: mempoolTxs[i].ReferenceScriptsBytes,
 		}
 	}
 	return tip.Point.Slot, uint32(
@@ -218,4 +229,112 @@ func (o *Ouroboros) localtxmonitorHeldHashes(
 		hashes[i] = current[i].Hash
 	}
 	return hashes, false
+}
+
+// localtxmonitorServerGetMempoolCapacity answers the mempool's capacity in
+// the measures other than transaction bytes, derived from the current
+// protocol parameters and the mempool's byte capacity.
+func (o *Ouroboros) localtxmonitorServerGetMempoolCapacity(
+	olocaltxmonitor.CallbackContext,
+) (olocaltxmonitor.MempoolCapacity, error) {
+	if o.ledgerState == nil || o.mempool == nil {
+		return olocaltxmonitor.MempoolCapacity{}, errLocalTxMonitorUnavailable
+	}
+	return localtxmonitorMeasuresCapacity(
+		o.ledgerState.GetCurrentPParams(),
+		o.mempool.CapacityBytes(),
+	), nil
+}
+
+// blockFixedBodyOverhead is the part of a block body's size limit the
+// reference node does not count as room for transactions.
+const blockFixedBodyOverhead = 1024
+
+// localtxmonitorMeasuresCapacity derives the mempool's capacity in execution
+// units and reference-script bytes as the reference's computeMempoolCapacity
+// does. The mempool holds a whole number of capacity units, each one block's
+// limits (and, from Dijkstra, one endorser block's closure limits). The
+// byte capacity sets the number of units as an operator byte capacity does
+// for the reference node: rounded up to whole units of transaction bytes,
+// and at least one. Eras without a limit report zero.
+func localtxmonitorMeasuresCapacity(
+	pparams lcommon.ProtocolParameters,
+	capacityBytes int64,
+) olocaltxmonitor.MempoolCapacity {
+	var (
+		unitBytes  uint64
+		unit       olocaltxmonitor.MempoolCapacity
+		blockBytes = func(maxBlockBodySize uint) uint64 {
+			return uint64(max(maxBlockBodySize, blockFixedBodyOverhead)) -
+				blockFixedBodyOverhead
+		}
+		exUnits = func(units lcommon.ExUnits) (uint64, uint64) {
+			return uint64(max(units.Memory, 0)), uint64(max(units.Steps, 0))
+		}
+	)
+	switch pp := pparams.(type) {
+	case *alonzo.AlonzoProtocolParameters:
+		if pp == nil {
+			return olocaltxmonitor.MempoolCapacity{}
+		}
+		unitBytes = blockBytes(pp.MaxBlockBodySize)
+		unit.ExUnitsMemory, unit.ExUnitsSteps = exUnits(pp.MaxBlockExUnits)
+	case *babbage.BabbageProtocolParameters:
+		if pp == nil {
+			return olocaltxmonitor.MempoolCapacity{}
+		}
+		unitBytes = blockBytes(pp.MaxBlockBodySize)
+		unit.ExUnitsMemory, unit.ExUnitsSteps = exUnits(pp.MaxBlockExUnits)
+	case *conway.ConwayProtocolParameters:
+		if pp == nil {
+			return olocaltxmonitor.MempoolCapacity{}
+		}
+		unitBytes = blockBytes(pp.MaxBlockBodySize)
+		unit.ExUnitsMemory, unit.ExUnitsSteps = exUnits(pp.MaxBlockExUnits)
+		// Conway's per-block reference-script limit is a ledger constant,
+		// not a protocol parameter.
+		unit.ReferenceScriptsBytes = conway.MaxRefScriptSizePerBlock
+	case *dijkstra.DijkstraProtocolParameters:
+		if pp == nil {
+			return olocaltxmonitor.MempoolCapacity{}
+		}
+		blockMem, blockSteps := exUnits(pp.MaxBlockExUnits)
+		ebMem, ebSteps := exUnits(pp.MaxEndorserBlockExUnits)
+		unitBytes = blockBytes(pp.MaxBlockBodySize) +
+			uint64(pp.MaxEndorserBlockTxsSize)
+		unit = olocaltxmonitor.MempoolCapacity{
+			ExUnitsMemory: saturatingAddUint64(blockMem, ebMem),
+			ExUnitsSteps:  saturatingAddUint64(blockSteps, ebSteps),
+			ReferenceScriptsBytes: uint64(pp.MaxRefScriptSizePerBlock) +
+				uint64(pp.MaxRefScriptSizePerEndorserBlock),
+		}
+	default:
+		return olocaltxmonitor.MempoolCapacity{}
+	}
+	units := uint64(1)
+	if unitBytes > 0 && capacityBytes > 0 {
+		units = max(1, (uint64(capacityBytes)+unitBytes-1)/unitBytes)
+	}
+	return olocaltxmonitor.MempoolCapacity{
+		ExUnitsMemory: saturatingMulUint64(unit.ExUnitsMemory, units),
+		ExUnitsSteps:  saturatingMulUint64(unit.ExUnitsSteps, units),
+		ReferenceScriptsBytes: saturatingMulUint64(
+			unit.ReferenceScriptsBytes,
+			units,
+		),
+	}
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func saturatingMulUint64(a, b uint64) uint64 {
+	if a != 0 && b > math.MaxUint64/a {
+		return math.MaxUint64
+	}
+	return a * b
 }

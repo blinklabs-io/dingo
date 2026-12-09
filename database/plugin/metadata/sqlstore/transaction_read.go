@@ -604,17 +604,17 @@ JOIN utxo_collateral_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
 WHERE utxo_address.address = ?
 `
 
-// exactAddressTransactionCountQuery counts the address_transaction
-// candidates for the credential predicate that are applied and that touch an
-// output stored at address.
-func exactAddressTransactionCountQuery(
+// exactAddressTransactionRows selects the address_transaction candidates for
+// the credential predicate that are applied and that touch an output stored at
+// address, within the inclusive (slot, tx_index) range.
+func exactAddressTransactionRows(
 	predicate string,
 	keyArgs []any,
 	address []byte,
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
 ) (string, []any) {
-	query := `SELECT COUNT(DISTINCT transaction_id) FROM address_transaction
+	query := `address_transaction
 WHERE ` + predicate
 	args := append([]any{}, keyArgs...)
 	if from != nil {
@@ -636,6 +636,20 @@ WHERE ` + predicate
 		args = append(args, address)
 	}
 	return query, args
+}
+
+// exactAddressTransactionCountQuery counts the exact-address candidates.
+func exactAddressTransactionCountQuery(
+	predicate string,
+	keyArgs []any,
+	address []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) (string, []any) {
+	rows, args := exactAddressTransactionRows(
+		predicate, keyArgs, address, from, to,
+	)
+	return `SELECT COUNT(DISTINCT transaction_id) FROM ` + rows, args
 }
 
 func (s *Store) CountTransactionsByExactAddress(
@@ -669,6 +683,47 @@ func (s *Store) CountTransactionsByExactAddress(
 		return 0, fmt.Errorf("count txs by exact address: %w", err)
 	}
 	return int(count), nil
+}
+
+// GetTransactionsByExactAddress pages the transactions that
+// CountTransactionsByExactAddress counts. The page is cut from the ordered
+// candidate positions before any transaction is read, so a deep page costs an
+// index walk to its offset rather than hydrating every earlier transaction.
+func (s *Store) GetTransactionsByExactAddress(
+	address []byte,
+	paymentKey []byte,
+	credentialTag uint8,
+	stakingKey []byte,
+	limit int,
+	offset int,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn types.Txn,
+) ([]models.Transaction, error) {
+	predicate, keyArgs := addressTransactionPredicate(
+		paymentKey,
+		credentialTag,
+		stakingKey,
+	)
+	if predicate == "" || len(address) == 0 {
+		return []models.Transaction{}, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	rows, args := exactAddressTransactionRows(
+		predicate, keyArgs, address, from, to,
+	)
+	query, args := pagedTransactionPositionsQuery(
+		rows, args, order, limit, offset,
+	)
+	ret, err := s.queryTransactions(ctx, db, query, args)
+	if err != nil {
+		return nil, fmt.Errorf("get txs by exact address: %w", err)
+	}
+	return ret, nil
 }
 
 func (s *Store) GetTransactionsByAddress(
@@ -770,17 +825,36 @@ func (s *Store) CountTransactionsByPaymentKey(
 	return int(count), nil
 }
 
-// paymentKeyPageQuery pages the distinct (slot, tx_index, transaction_id) of
-// the rows in index order before joining the transactions, so a page reads
-// the index up to its offset plus limit and sorts nothing. A transaction with
+// pagedTransactionPositionsQuery pages the distinct
+// (slot, tx_index, transaction_id) of the address_transaction rows selected
+// by rows in index order before joining the transactions, so a page reads the
+// index up to its offset plus limit and sorts nothing. A transaction with
 // several rows (one per address form or input) has the same position in each,
-// so DISTINCT over the ordered key lists it once.
-func paymentKeyPageQuery(rows string, direction string) string {
-	return `SELECT ` + sqliteTransactionColumns + `
+// so DISTINCT over the ordered key lists it once. order is "asc" or anything
+// else for descending.
+func pagedTransactionPositionsQuery(
+	rows string,
+	args []any,
+	order string,
+	limit int,
+	offset int,
+) (string, []any) {
+	direction := "DESC"
+	if strings.EqualFold(order, "asc") {
+		direction = "ASC"
+	}
+	query, args := addLimitOffset(`SELECT `+sqliteTransactionColumns+`
 FROM (
-    SELECT DISTINCT slot, tx_index, transaction_id FROM ` + rows + `
-    ORDER BY slot ` + direction + `, tx_index ` + direction + `,
-             transaction_id ` + direction
+    SELECT DISTINCT slot, tx_index, transaction_id FROM `+rows+`
+    ORDER BY slot `+direction+`, tx_index `+direction+`,
+             transaction_id `+direction, args, limit, offset)
+	query += `
+) AS p
+JOIN "transaction" AS t ON t.id = p.transaction_id
+JOIN applied_transaction AS a ON a.tx_id = t.id
+ORDER BY p.slot ` + direction + `, p.tx_index ` + direction + `,
+         p.transaction_id ` + direction
+	return query, args
 }
 
 func (s *Store) GetTransactionsByPaymentKey(
@@ -799,20 +873,10 @@ func (s *Store) GetTransactionsByPaymentKey(
 	if err != nil {
 		return nil, err
 	}
-	direction := "DESC"
-	if strings.EqualFold(order, "asc") {
-		direction = "ASC"
-	}
 	rows, args := paymentKeyTransactionRows(paymentKey, from, to)
-	query, args := addLimitOffset(
-		paymentKeyPageQuery(rows, direction), args, limit, offset,
+	query, args := pagedTransactionPositionsQuery(
+		rows, args, order, limit, offset,
 	)
-	query += `
-) AS p
-JOIN "transaction" AS t ON t.id = p.transaction_id
-JOIN applied_transaction AS a ON a.tx_id = t.id
-ORDER BY p.slot ` + direction + `, p.tx_index ` + direction + `,
-         p.transaction_id ` + direction
 	ret, err := s.queryTransactions(ctx, db, query, args)
 	if err != nil {
 		return nil, fmt.Errorf("get txs by payment key: %w", err)
@@ -861,6 +925,12 @@ func (s *Store) GetTransactionsByMetadataLabel(
 	return ret, nil
 }
 
+// GetAddressesByCredential lists the payment credentials paired with a stake
+// credential in the order db-sync's Blockfrost query lists an account's
+// addresses: by the first output that paid each one, that is by slot,
+// transaction position in the block, then output index. An address enters
+// address_transaction through an output before any input can spend it, so
+// its earliest row is the transaction of that first output.
 func (s *Store) GetAddressesByCredential(
 	credentialTag uint8,
 	stakingKey []byte,
@@ -877,45 +947,89 @@ func (s *Store) GetAddressesByCredential(
 	if err != nil {
 		return nil, err
 	}
-	direction := "ASC"
-	if strings.EqualFold(order, "desc") {
-		direction = "DESC"
-	}
+	// A payment credential is a hash and its kind: Blockfrost lists a hash
+	// paid both as a key and as a script as two addresses. The innermost
+	// grouping finds each credential's first slot, the second keeps the
+	// lowest tx_index there, and the third its first row in that
+	// transaction. Only then does each credential probe its first
+	// transaction's outputs through utxo's (tx_id, output_idx) index, for
+	// the output index that orders credentials first paid by one
+	// transaction.
+	direction := orderDirectionFromString(order)
 	query := `
-SELECT MIN(id), payment_key, credential_tag, staking_key
-FROM address_transaction
-WHERE credential_tag = ? AND staking_key = ? AND LENGTH(payment_key) > 0
-GROUP BY payment_key, credential_tag, staking_key
-ORDER BY payment_key ` + direction
-	args := []any{credentialTag, stakingKey}
+SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
+       CASE WHEN q.payment_script THEN 1 ELSE 0 END
+FROM (
+  SELECT p.id, p.payment_key, p.payment_script, p.transaction_id, p.slot,
+         p.tx_index,
+         (SELECT MIN(u.output_idx) FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
+            AND u.staking_key = ? AND u.payment_key = p.payment_key
+            AND u.payment_script = p.payment_script
+         ) AS first_output
+  FROM (
+    SELECT f.payment_key, f.payment_script, f.slot, f.tx_index,
+           MIN(a.id) AS id, MIN(a.transaction_id) AS transaction_id
+    FROM (
+      SELECT g.payment_key, g.payment_script, g.slot,
+             MIN(b.tx_index) AS tx_index
+      FROM (
+        SELECT payment_key, payment_script, MIN(slot) AS slot
+        FROM address_transaction
+        WHERE credential_tag = ? AND staking_key = ?
+          AND LENGTH(payment_key) > 0
+        GROUP BY payment_key, payment_script
+      ) g
+      JOIN address_transaction b
+        ON b.credential_tag = ? AND b.staking_key = ?
+       AND b.slot = g.slot AND b.payment_key = g.payment_key
+       AND b.payment_script = g.payment_script
+      GROUP BY g.payment_key, g.payment_script, g.slot
+    ) f
+    JOIN address_transaction a
+      ON a.credential_tag = ? AND a.staking_key = ?
+     AND a.slot = f.slot AND a.tx_index = f.tx_index
+     AND a.payment_key = f.payment_key
+     AND a.payment_script = f.payment_script
+    GROUP BY f.payment_key, f.payment_script, f.slot, f.tx_index
+  ) p
+) q
+ORDER BY q.slot ` + direction + `, q.tx_index ` + direction +
+		`, COALESCE(q.first_output, 0) ` + direction +
+		`, q.payment_key ` + direction +
+		`, CASE WHEN q.payment_script THEN 1 ELSE 0 END ` + direction
+	args := make([]any, 0, 10)
+	for range 4 {
+		args = append(args, credentialTag, stakingKey)
+	}
 	query, args = addLimitOffset(query, args, limit, offset)
-	rows, err := db.QueryContext(
-		ctx,
-		s.dialect.Rebind(query),
-		args...,
-	)
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"get addresses by stake credential: %w",
-			err,
-		)
+		return nil, fmt.Errorf("get addresses by stake credential: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var row models.AddressTransaction
-		var tag int64
+		var (
+			row           models.AddressTransaction
+			paymentScript int64
+		)
 		if err := rows.Scan(
-			&row.ID,
-			&row.PaymentKey,
-			&tag,
-			&row.StakingKey,
+			&row.ID, &row.PaymentKey, &row.TransactionID, &row.Slot,
+			&row.TxIndex, &paymentScript,
 		); err != nil {
-			return nil, err
+			return nil, fmt.Errorf(
+				"get addresses by stake credential: %w", err,
+			)
 		}
-		row.CredentialTag = uint8(tag)
+		row.PaymentScript = paymentScript != 0
+		row.CredentialTag = credentialTag
+		row.StakingKey = stakingKey
 		ret = append(ret, row)
 	}
-	return ret, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("get addresses by stake credential: %w", err)
+	}
+	return ret, nil
 }
 
 func (s *Store) CountAddressesByCredential(
@@ -932,10 +1046,12 @@ func (s *Store) CountAddressesByCredential(
 	}
 	var count int64
 	err = db.QueryRowContext(ctx, `
-SELECT COUNT(DISTINCT payment_key)
-FROM address_transaction
-WHERE credential_tag = ? AND staking_key = ?
-  AND LENGTH(payment_key) > 0`,
+SELECT COUNT(*) FROM (
+  SELECT DISTINCT payment_key, payment_script
+  FROM address_transaction
+  WHERE credential_tag = ? AND staking_key = ?
+    AND LENGTH(payment_key) > 0
+) d`,
 		credentialTag,
 		stakingKey,
 	).Scan(&count)
@@ -966,17 +1082,9 @@ func (s *Store) GetAddressTransactionsByCredential(
 	if err != nil {
 		return nil, err
 	}
-	query, args := addressTransactionRangeQuery(
-		credentialTag,
-		stakingKey,
-		from,
-		to,
+	query, args := accountTransactionsQuery(
+		credentialTag, stakingKey, order, from, to,
 	)
-	if strings.EqualFold(order, "asc") {
-		query += " ORDER BY at.slot ASC, at.tx_index ASC, at.payment_key ASC"
-	} else {
-		query += " ORDER BY at.slot DESC, at.tx_index DESC, at.payment_key DESC"
-	}
 	query, args = addLimitOffset(query, args, limit, offset)
 	rows, err := db.QueryContext(
 		ctx,
@@ -998,6 +1106,7 @@ func (s *Store) GetAddressTransactionsByCredential(
 		)
 		if err := rows.Scan(
 			&row.PaymentKey,
+			&row.PaymentScript,
 			&row.TxHash,
 			&txSlot,
 			&txIndex,
@@ -1047,6 +1156,80 @@ func (s *Store) CountAddressTransactionsByCredential(
 		)
 	}
 	return count, nil
+}
+
+// accountTransactionsQuery returns the unpaged query for an account's
+// address-transaction rows in Blockfrost order.
+func accountTransactionsQuery(
+	credentialTag uint8,
+	stakingKey []byte,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) (string, []any) {
+	direction := "DESC"
+	if strings.EqualFold(order, "asc") {
+		direction = "ASC"
+	}
+	// Blockfrost orders the addresses of one transaction by db-sync's
+	// address id, that is by when each address was first paid: its first
+	// association row, then its output index in that transaction for
+	// addresses first paid together. A key and a script payment credential
+	// sharing hash bytes are distinct addresses, so payment_script is part of
+	// the address throughout. The window reads the account's rows once
+	// on idx_addr_tx_stake_position. Joining a first-seen row back by payment
+	// key instead lets the planner probe idx_addr_tx_payment_position, which
+	// for a script payment key reads every account staking under it. The
+	// output-index lookup filters utxo on tx_id alone and matches the address
+	// inside the aggregate for the same reason: an equality on payment_key or
+	// the staking columns lets the planner pick their indexes instead.
+	query := `
+WITH account_rows AS (
+  SELECT at.payment_key, at.payment_script, at.slot, at.tx_index,
+         at.transaction_id,
+         FIRST_VALUE(at.slot) OVER w AS first_slot,
+         FIRST_VALUE(at.tx_index) OVER w AS first_tx_index,
+         FIRST_VALUE(at.transaction_id) OVER w AS first_tx_id
+  FROM address_transaction at
+  WHERE at.credential_tag = ? AND at.staking_key = ?`
+	args := []any{credentialTag, stakingKey}
+	// The upper bound applies before the window: a later row never changes
+	// a retained row's first appearance, so leaving it out of the window
+	// spares computing first-seen values for the rest of the history. The
+	// lower bound stays outside, because earlier rows decide first
+	// appearance.
+	if to != nil {
+		query += " AND (at.slot, at.tx_index) <= (?, ?)"
+		args = append(args, to.Slot, to.TxIndex)
+	}
+	query += `
+  WINDOW w AS (
+    PARTITION BY at.payment_key, at.payment_script
+    ORDER BY at.slot ASC, at.tx_index ASC
+  )
+)
+SELECT ar.payment_key, ar.payment_script, th.hash, ar.slot, ar.tx_index, ` +
+		appliedBlockHashSQL("tx") + `
+FROM account_rows ar
+JOIN "transaction" th ON th.id = ar.transaction_id
+JOIN applied_transaction tx ON tx.tx_id = th.id
+WHERE 1 = 1`
+	if from != nil {
+		query += " AND (ar.slot, ar.tx_index) >= (?, ?)"
+		args = append(args, from.Slot, from.TxIndex)
+	}
+	query += `
+ORDER BY ar.slot ` + direction + `, ar.tx_index ` + direction +
+		`, ar.first_slot ` + direction + `, ar.first_tx_index ` + direction +
+		`, COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
+     AND u.staking_key = ? AND u.payment_key = ar.payment_key
+     AND u.payment_script = ar.payment_script
+     THEN u.output_idx END)
+   FROM utxo u WHERE u.tx_id = ar.first_tx_id), 0) ` +
+		direction + `, ar.payment_key ` + direction +
+		`, ar.payment_script ` + direction
+	args = append(args, credentialTag, stakingKey)
+	return query, args
 }
 
 func addressTransactionRangeQuery(

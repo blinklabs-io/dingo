@@ -931,10 +931,19 @@ var (
 	_ mempool.TxSizeLimitProvider         = (*ledger.LedgerState)(nil)
 )
 
+// Without the mempool session, revalidation would fall back to the forging
+// session and judge validity intervals at the wall-clock slot instead of the
+// slot after the applied tip.
+var _ mempool.MempoolTxValidationSessionProvider = (*ledger.LedgerState)(nil)
+
 // The mempool resolves confirmed input addresses for its address index
 // through the same validator's session, again by interface assertion; losing
 // the method would leave those inputs out of the index with no error.
 var _ mempool.ResolvingTxValidationSessionProvider = (*ledger.LedgerState)(nil)
+
+// Revalidation finds that session by interface assertion; without it,
+// revalidation would fall back to the admission session and its rules.
+var _ mempool.ResolvingTxRevalidationSessionProvider = (*ledger.LedgerState)(nil)
 
 // The mempool evicts a Leios certifying ranking block's certified closure as
 // confirmed (and restores it on rollback) through the same validator, again

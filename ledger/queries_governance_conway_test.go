@@ -739,3 +739,107 @@ func TestQueryShelleyDRepStateWireUsesLedgerOrder(t *testing.T) {
 			"8200581c"+strings.Repeat("a1", 28),
 	)
 }
+
+// TestQueryShelleySPOStakeDistrListsOnlyPoolsWithDelegators pins the pulser's
+// pool distribution to the ledger's calculatePoolDistr of the mark snapshot,
+// which holds a pool only when some credential delegates to it. A registered
+// pool nobody delegates to is left out, while a pool whose delegators hold
+// nothing stays at zero stake. A boundary distribution recorded before the
+// boundary left such pools out is read the same way.
+func TestQueryShelleySPOStakeDistrListsOnlyPoolsWithDelegators(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 5, StartSlot: 500})
+	staked := repeatedBytes(28, 0x11)
+	undelegated := repeatedBytes(28, 0x33)
+	emptyDelegators := repeatedBytes(28, 0x44)
+	for _, row := range []struct {
+		pool       []byte
+		stake      uint64
+		delegators uint64
+	}{
+		{staked, 2_000_000, 3},
+		{undelegated, 0, 0},
+		{emptyDelegators, 0, 2},
+	} {
+		require.NoError(t, fxSeedSnapshot(t, db,
+			&models.PoolStakeSnapshot{
+				Epoch:          5,
+				SnapshotType:   models.PoolStakeSnapshotTypeMark,
+				PoolKeyHash:    row.pool,
+				TotalStake:     dbtypes.Uint64(row.stake),
+				DelegatorCount: row.delegators,
+				CapturedSlot:   499,
+			},
+		))
+	}
+	recordGovStateBoundary(t, ls)
+	query := &olocalstatequery.ShelleySPOStakeDistrQuery{
+		PoolIds: cbor.NewSetType([]ledger.PoolId{}, true),
+	}
+	want := "81a2" +
+		"581c" + strings.Repeat("11", 28) + "1a001e8480" +
+		"581c" + strings.Repeat("44", 28) + "00"
+	require.Equal(t, want, queryWire(t, ls, query))
+
+	seedProposalAt(t, db, 0x41, 400)
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch:        5,
+			BoundarySlot: 500,
+			SPODistribution: &[]models.PoolStakeEntry{
+				{PoolKeyHash: staked, Stake: 2_000_000},
+				{PoolKeyHash: undelegated, Stake: 0},
+				{PoolKeyHash: emptyDelegators, Stake: 0},
+			},
+		},
+		nil,
+	))
+	require.Equal(t, want, queryWire(t, ls, query))
+}
+
+// TestQueryShelleySPOStakeDistrRecordedWithoutMarkRows answers a boundary
+// distribution recorded as the ledger's from the record alone, so a pool
+// whose delegators hold nothing stays listed when the epoch's mark rows are
+// gone. A distribution recorded when every registered pool was listed needs
+// those rows to tell such a pool from one nobody delegates to, and is
+// refused without them.
+func TestQueryShelleySPOStakeDistrRecordedWithoutMarkRows(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 5, StartSlot: 500})
+	staked := repeatedBytes(28, 0x11)
+	emptyDelegators := repeatedBytes(28, 0x44)
+	seedProposalAt(t, db, 0x41, 400)
+	record := func(delegated bool) {
+		t.Helper()
+		require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+			&models.GovernanceBoundarySnapshot{
+				Epoch:        5,
+				BoundarySlot: 500,
+				SPODistribution: &[]models.PoolStakeEntry{
+					{PoolKeyHash: staked, Stake: 2_000_000},
+					{PoolKeyHash: emptyDelegators, Stake: 0},
+				},
+				SPODistributionDelegated: delegated,
+			},
+			nil,
+		))
+	}
+	query := &olocalstatequery.ShelleySPOStakeDistrQuery{
+		PoolIds: cbor.NewSetType([]ledger.PoolId{}, true),
+	}
+
+	record(true)
+	require.Equal(t,
+		"81a2"+
+			"581c"+strings.Repeat("11", 28)+"1a001e8480"+
+			"581c"+strings.Repeat("44", 28)+"00",
+		queryWire(t, ls, query),
+	)
+
+	record(false)
+	err := queryErr(t, ls, query)
+	require.ErrorIs(t, err, ErrQueryNotAnswered)
+	require.ErrorContains(t, err, "GetSPOStakeDistr")
+}

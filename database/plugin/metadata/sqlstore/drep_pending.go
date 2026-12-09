@@ -488,3 +488,120 @@ func (s drepPowerOps) rebuildDRepExpiringPendingAll(ctx context.Context, db quer
 	}
 	return nil
 }
+
+// trackDRepPending runs fn, which writes reward_account_output rows of refs
+// only, and applies to drep_pending_credit the difference between the
+// credentials' pending credits before and after. Such a write leaves each
+// account's DRep, power and pool split as they were, so after reading each
+// credential's DRep key from account it reads the pending credits of only the
+// credentials whose account contributes to a DRep, and none when none does,
+// as before any DRep delegation exists.
+func (s drepPowerOps) trackDRepPending(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	fn func(context.Context) error,
+) error {
+	covered, _ := ctx.Value(trackedDRepPowerKey{}).(map[string]struct{})
+	uncovered := make([]models.StakeCredentialRef, 0, len(refs))
+	for _, ref := range uniqueRefs(refs) {
+		if _, ok := covered[ref.MapKey()]; !ok {
+			uncovered = append(uncovered, ref)
+		}
+	}
+	keys := map[string]drepPowerKey{}
+	var delegated []models.StakeCredentialRef
+	for _, part := range chunkByTag(uncovered, s.credentialChunk()) {
+		if err := s.readDRepKeyChunk(ctx, db, part, keys); err != nil {
+			return err
+		}
+	}
+	for _, ref := range uncovered {
+		if _, ok := keys[ref.MapKey()]; ok {
+			delegated = append(delegated, ref)
+		}
+	}
+	if len(delegated) == 0 {
+		return fn(ctx)
+	}
+	read := func() (map[string]accountPower, error) {
+		out := make(map[string]accountPower, len(delegated))
+		for _, ref := range delegated {
+			out[ref.MapKey()] = accountPower{ok: true, key: keys[ref.MapKey()]}
+		}
+		epochs, err := s.readUnfoldedCreditEpochs(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+		for _, part := range chunkByTag(delegated, s.credentialChunk()) {
+			if err := s.readPendingByEpoch(ctx, db, part, epochs, out); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	before, err := read()
+	if err != nil {
+		return err
+	}
+	if err := fn(ctx); err != nil {
+		return err
+	}
+	after, err := read()
+	if err != nil {
+		return err
+	}
+	pending := drepPendingBatch{}
+	for _, ref := range delegated {
+		k := ref.MapKey()
+		pending.addAll(keys[k], before[k].pending, -1)
+		pending.addAll(keys[k], after[k].pending, 1)
+	}
+	return s.flushDRepPending(ctx, db, pending)
+}
+
+// readDRepKeyChunk adds to out the contribution key of each account of refs,
+// which share one credential tag, that contributes to a DRep.
+func (s drepPowerOps) readDRepKeyChunk(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	out map[string]drepPowerKey,
+) error {
+	predicate, args := paddedCredentialRefsPredicate(
+		"credential_tag", "staking_key", refs, s.credentialChunk(),
+	)
+	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(`
+SELECT credential_tag, staking_key, drep, drep_type, active, expiration_epoch
+FROM account
+WHERE `+predicate+` AND active = TRUE AND drep_type IS NOT NULL`), args...,
+	)
+	if err != nil {
+		return fmt.Errorf("read account drep keys: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			tag      int64
+			stakeKey []byte
+			drep     []byte
+			drepType sql.NullInt64
+			active   sql.NullBool
+			expiry   sql.NullInt64
+		)
+		if err := rows.Scan(
+			&tag, &stakeKey, &drep, &drepType, &active, &expiry,
+		); err != nil {
+			return fmt.Errorf("read account drep keys: %w", err)
+		}
+		key, ok := drepPowerKeyOf(active, drepType, drep, expiry)
+		if !ok {
+			continue
+		}
+		out[models.NewStakeCredentialRef(uint8(tag), stakeKey).MapKey()] = key //nolint:gosec // stored from uint8
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read account drep keys: %w", err)
+	}
+	return rows.Close()
+}

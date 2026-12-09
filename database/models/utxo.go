@@ -62,11 +62,17 @@ var (
 // script (true) or key (false) payment credentials. Key and script hashes
 // share one 28-byte namespace, so a bare credential lookup needs it to keep
 // the two apart.
+//
+// DelegationTag, when set alongside DelegationPart, restricts the match to a
+// key (0) or script (1) stake credential, the utxo credential_tag. A stake
+// account is one credential of one kind, so an account lookup sets it to
+// keep a key account from matching a script account with the same hash.
 type UtxoAddressPattern struct {
 	ExactAddress   []byte
 	PaymentPart    []byte
 	DelegationPart []byte
 	PaymentScript  *bool
+	DelegationTag  *uint8
 }
 
 // ExactUtxoAddressPattern builds an exact pattern from a decoded address.
@@ -131,6 +137,12 @@ func MatchesUtxoAddressPatterns(
 		if len(pattern.DelegationPart) > 0 &&
 			!bytes.Equal(addr.StakeKeyHash().Bytes(), pattern.DelegationPart) {
 			continue
+		}
+		if len(pattern.DelegationPart) > 0 && pattern.DelegationTag != nil {
+			tag, ok := StakeCredentialTagFromAddress(addr)
+			if !ok || tag != *pattern.DelegationTag {
+				continue
+			}
 		}
 		return true, nil
 	}
@@ -197,6 +209,10 @@ func AppendUtxoAddressPatternOrBranch(
 		}
 		ands = append(ands, "utxo.staking_key = ?")
 		branchArgs = append(branchArgs, pattern.DelegationPart)
+		if pattern.DelegationTag != nil {
+			ands = append(ands, "utxo.credential_tag = ?")
+			branchArgs = append(branchArgs, *pattern.DelegationTag)
+		}
 	}
 	if len(ands) == 0 {
 		return ErrEmptyUtxoAddressPattern

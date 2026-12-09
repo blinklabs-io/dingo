@@ -1623,6 +1623,26 @@ func (d *Database) getTransactionsByExactAddress(
 	if err != nil {
 		return nil, err
 	}
+	indexed, err := d.ExactAddressIndexComplete(txn)
+	if err != nil {
+		return nil, err
+	}
+	if indexed {
+		return d.transactionStore().GetTransactionsByExactAddress(
+			[]byte(addr.String()),
+			paymentKey,
+			credentialTag,
+			stakingKey,
+			limit,
+			offset,
+			order,
+			from,
+			to,
+			txn.Metadata(),
+		)
+	}
+	// Without a complete utxo_address index, match each candidate's decoded
+	// outputs instead. This hydrates every candidate up to the page.
 	exactAddress, err := addr.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("encode exact transaction address: %w", err)
@@ -1653,6 +1673,12 @@ func (d *Database) getTransactionsByExactAddress(
 			)
 		}
 		for i := range candidates {
+			// Output CBOR is read from the blob store, which takes no
+			// context, so a caller-supplied transaction would otherwise keep
+			// the scan running after the caller's context ends.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			match, err := transactionContainsExactAddress(
 				&candidates[i],
 				exactAddress,

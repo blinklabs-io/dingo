@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gscript "github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -553,23 +555,24 @@ func (a *NodeAdapter) blockInfoWithDelegates(
 		return BlockInfo{}, err
 	}
 	return BlockInfo{
-		Hash:          hex.EncodeToString(block.Hash),
-		Slot:          block.Slot,
-		Height:        block.Number,
-		Epoch:         epoch.EpochId,
-		EpochSlot:     block.Slot - epoch.StartSlot,
-		Time:          slotTime.Unix(),
-		Size:          blockSize(block, decodedBlock),
-		TxCount:       transactionCount,
-		SlotLeader:    slotLeader,
-		PreviousBlock: a.previousBlockHash(block.PrevHash),
-		Confirmations: confirmations,
-		Output:        output,
-		Fees:          fees,
-		BlockVRF:      blockVRF,
-		OPCert:        opCert,
-		OPCertCounter: opCertCounter,
-		NextBlock:     nextBlock,
+		Hash:            hex.EncodeToString(block.Hash),
+		Slot:            block.Slot,
+		Height:          block.Number,
+		Epoch:           epoch.EpochId,
+		EpochSlot:       block.Slot - epoch.StartSlot,
+		Time:            slotTime.Unix(),
+		Size:            blockSize(block, decodedBlock),
+		TxCount:         transactionCount,
+		SlotLeader:      slotLeader,
+		IsEpochBoundary: block.Type == gledger.BlockTypeByronEbb,
+		PreviousBlock:   a.previousBlockHash(block.PrevHash),
+		Confirmations:   confirmations,
+		Output:          output,
+		Fees:            fees,
+		BlockVRF:        blockVRF,
+		OPCert:          opCert,
+		OPCertCounter:   opCertCounter,
+		NextBlock:       nextBlock,
 	}, nil
 }
 
@@ -922,6 +925,152 @@ func (a *NodeAdapter) EpochProtocolParams(
 	return info, nil
 }
 
+// circulatingSupply is Blockfrost's circulating supply, the live UTxOs plus
+// the unwithdrawn rewards, script-locked outputs included. Summing the UTxO
+// set per request would scan all of it, so it is the rest of total: every
+// lovelace outside the reserves is in the treasury, a UTxO, a reward balance,
+// a deposit, the fee pots (see feePots) or the current epoch's pending
+// donations.
+func (a *NodeAdapter) circulatingSupply(
+	txn *database.Txn,
+	total uint64,
+	treasury uint64,
+) (uint64, error) {
+	meta := a.db().Metadata()
+	held := treasury
+	add := func(name string, amount uint64) error {
+		if amount > math.MaxUint64-held {
+			return fmt.Errorf("%s overflows the held supply", name)
+		}
+		held += amount
+		return nil
+	}
+
+	accountDeposits, unknownDeposits, err := meta.GetActiveAccountDepositTotal(
+		txn.Metadata(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("get account deposits: %w", err)
+	}
+	if unknownDeposits > 0 {
+		// An import baseline written before deposits were preserved records
+		// none; the figure then includes those deposits.
+		slog.Warn(
+			"circulating supply includes account deposits that are not recorded",
+			"component", "blockfrost",
+			"accounts", unknownDeposits,
+		)
+	}
+	if err := add("account deposits", accountDeposits); err != nil {
+		return 0, err
+	}
+	poolHashes, err := meta.GetActivePoolKeyHashes(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get active pools: %w", err)
+	}
+	pools := make([]lcommon.PoolKeyHash, len(poolHashes))
+	for i, hash := range poolHashes {
+		pools[i] = lcommon.NewBlake2b224(hash)
+	}
+	poolDeposits, err := meta.GetPoolDepositsHeld(pools, txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get pool deposits: %w", err)
+	}
+	for _, deposit := range poolDeposits {
+		if err := add("pool deposits", deposit); err != nil {
+			return 0, err
+		}
+	}
+	drepDeposits, err := meta.GetDrepLastRegistrationDeposits(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get DRep deposits: %w", err)
+	}
+	for _, deposit := range drepDeposits {
+		if err := add("DRep deposits", deposit); err != nil {
+			return 0, err
+		}
+	}
+	proposals, err := meta.GetGovernanceProposalSet(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get governance proposals: %w", err)
+	}
+	for _, proposal := range proposals {
+		if err := add("proposal deposits", proposal.Deposit); err != nil {
+			return 0, err
+		}
+	}
+
+	current, err := meta.GetLatestEpoch(txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get latest epoch: %w", err)
+	}
+	if current != nil {
+		fees, err := a.feePots(txn, *current)
+		if err != nil {
+			return 0, err
+		}
+		if err := add("fee pots", fees); err != nil {
+			return 0, err
+		}
+		donations, err := meta.SumNetworkDonationsForEpoch(
+			current.EpochId, txn.Metadata(),
+		)
+		if err != nil {
+			return 0, fmt.Errorf("sum pending donations: %w", err)
+		}
+		if err := add("pending donations", donations); err != nil {
+			return 0, err
+		}
+	}
+	if held > total {
+		return 0, nil
+	}
+	return total - held, nil
+}
+
+// feePots is the fees held outside circulation during current: the fee pot
+// the boundary into current retained for the reward round it pays at the next
+// boundary, as stored in current's ADA pots row (fees carried through a
+// replayed round included), and the fees current has collected so far. Without
+// a pots row, the previous epoch's collected fees stand in for the retained
+// pot.
+func (a *NodeAdapter) feePots(
+	txn *database.Txn,
+	current models.Epoch,
+) (uint64, error) {
+	meta := a.db().Metadata()
+	ldb := dbadapter.New(a.db())
+	ltxn := dbadapter.Txn(txn)
+	pots, err := meta.GetRewardAdaPots(current.EpochId, txn.Metadata())
+	if err != nil {
+		return 0, fmt.Errorf("get ADA pots of epoch %d: %w", current.EpochId, err)
+	}
+	var retained uint64
+	switch {
+	case pots != nil:
+		retained = uint64(pots.Fees)
+	case current.EpochId > 0:
+		previous, err := meta.GetEpoch(current.EpochId-1, txn.Metadata())
+		if err != nil {
+			return 0, fmt.Errorf("get previous epoch: %w", err)
+		}
+		if previous != nil {
+			retained, err = epochengine.RewardEpochFees(ldb, ltxn, *previous)
+			if err != nil {
+				return 0, fmt.Errorf("sum previous epoch fees: %w", err)
+			}
+		}
+	}
+	collected, err := epochengine.RewardEpochFees(ldb, ltxn, current)
+	if err != nil {
+		return 0, fmt.Errorf("sum current epoch fees: %w", err)
+	}
+	if collected > math.MaxUint64-retained {
+		return 0, errors.New("fee pots overflow")
+	}
+	return retained + collected, nil
+}
+
 // Network returns current network supply and stake information.
 func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	nodeCfg := a.ledgerState.CardanoNodeConfig()
@@ -946,7 +1095,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 		reserves = uint64(state.Reserves)
 	}
 	// Script-locked supply: lovelace held in live UTxOs whose payment
-	// credential is a script. Subtracted from circulating supply below.
+	// credential is a script.
 	locked, err := meta.GetScriptLockedSupply(txn.Metadata())
 	if err != nil {
 		return NetworkInfo{}, fmt.Errorf(
@@ -958,9 +1107,9 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	if reserves <= maxSupply {
 		total = maxSupply - reserves
 	}
-	circulating := uint64(0)
-	if treasury+locked <= total {
-		circulating = total - treasury - locked
+	circulating, err := a.circulatingSupply(txn, total, treasury)
+	if err != nil {
+		return NetworkInfo{}, err
 	}
 
 	activeStakeEpoch := activeStakeLabel(a.ledgerState.CurrentEpoch())
@@ -2824,6 +2973,16 @@ func accountDrepID(credential []byte, drepType uint64) *string {
 	if len(credential) == 0 && drepType == models.DrepTypeAddrKeyHash {
 		return nil
 	}
+	// gouroboros renders these as drep_abstain/drep_no_confidence, which
+	// Blockfrost neither returns nor accepts.
+	switch drepType {
+	case models.DrepTypeAlwaysAbstain:
+		id := "drep_always_abstain"
+		return &id
+	case models.DrepTypeAlwaysNoConfidence:
+		id := "drep_always_no_confidence"
+		return &id
+	}
 	// DrepType is a small ledger enum (0-3); guard the narrowing
 	// conversion so gosec is satisfied and an out-of-range value
 	// degrades to "no DRep" rather than wrapping negative.
@@ -2897,11 +3056,16 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 		0,
 		len(rows),
 	)
-	addressType := uint8(lcommon.AddressTypeKeyKey)
-	if credentialTag == 1 {
-		addressType = lcommon.AddressTypeKeyScript
-	}
 	for _, row := range rows {
+		addressType := uint8(lcommon.AddressTypeKeyKey)
+		switch {
+		case row.PaymentScript && credentialTag == 1:
+			addressType = lcommon.AddressTypeScriptScript
+		case row.PaymentScript:
+			addressType = lcommon.AddressTypeScriptKey
+		case credentialTag == 1:
+			addressType = lcommon.AddressTypeKeyScript
+		}
 		addr, err := lcommon.NewAddressFromParts(
 			addressType,
 			networkID,
@@ -3113,24 +3277,32 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 		if err != nil {
 			return nil, 0, err
 		}
-		// This response has no representation for an unknown deposit, so a
-		// NULL keeps rendering as "0" rather than changing the Blockfrost
-		// wire format. The recorded-versus-unknown distinction matters to
-		// value conservation, not here.
-		var deposit uint64
-		if row.Deposit != nil {
-			deposit = *row.Deposit
-		}
 		ret = append(ret, AccountRegistrationHistoryInfo{
 			TxHash:      hex.EncodeToString(row.TxHash),
 			Action:      row.Action,
-			Deposit:     strconv.FormatUint(deposit, 10),
+			Deposit:     accountRegistrationDeposit(row.Action, row.Deposit),
 			TxSlot:      txSlot,
 			BlockTime:   blockTime,
 			BlockHeight: blockHeight,
 		})
 	}
 	return ret, total, nil
+}
+
+// accountRegistrationDeposit renders a registration history row's deposit.
+// Blockfrost reports null for every deregistration, including a Conway one
+// that states its refund. A registration whose deposit was not recorded
+// renders as "0": null on a registration row would read as a deregistration.
+func accountRegistrationDeposit(action string, deposit *uint64) *string {
+	if action == "deregistered" {
+		return nil
+	}
+	var amount uint64
+	if deposit != nil {
+		amount = *deposit
+	}
+	ret := strconv.FormatUint(amount, 10)
+	return &ret
 }
 
 // blockfrostRewardTypes is the allow-list of reward types dingo produces:
@@ -3256,7 +3428,9 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockSlotLeader names the issuer of a block as db-sync records it: a block
+// blockSlotLeader names the issuer of a block as db-sync records it. A Byron
+// block is named after the genesis key that issued it (byronSlotLeader) and
+// an epoch boundary block, which no key issued, by a fixed name. A block
 // issued by a Shelley genesis delegate rather than a pool is named
 // "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
 // hash. Only the eras with a decentralisation parameter, Shelley through
@@ -3267,6 +3441,14 @@ func (a *NodeAdapter) blockSlotLeader(
 	decoded gledger.Block,
 	delegates map[uint64][]lcommon.Blake2b224,
 ) (string, error) {
+	switch b := decoded.(type) {
+	case *byron.ByronEpochBoundaryBlock:
+		return epochBoundarySlotLeader, nil
+	case *byron.ByronMainBlock:
+		if b.BlockHeader != nil {
+			return byronSlotLeader(b.BlockHeader.ConsensusData.PubKey), nil
+		}
+	}
 	issuer := decoded.IssuerVkey()
 	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
 		return blockIssuer(issuer), nil
@@ -3280,6 +3462,21 @@ func (a *NodeAdapter) blockSlotLeader(
 		active = bySlot[block.Slot]
 	}
 	return slotLeaderName(issuer, active), nil
+}
+
+// epochBoundarySlotLeader is the slot_leader db-sync gives a Byron epoch
+// boundary block, which no key issued.
+const epochBoundarySlotLeader = "Epoch boundary slot leader"
+
+// byronSlotLeader names a Byron block's issuer as db-sync does: the genesis
+// key the header names, as "ByronGenesis-" and the first eight bytes of the
+// Blake2b-256 hash of that extended key's 32-byte public key.
+func byronSlotLeader(genesisKey []byte) string {
+	if len(genesisKey) < ed25519.PublicKeySize {
+		return ""
+	}
+	hash := lcommon.Blake2b256Hash(genesisKey[:ed25519.PublicKeySize])
+	return "ByronGenesis-" + hex.EncodeToString(hash[:8])
 }
 
 // genesisDelegateEra reports whether blocks of the type can be issued by a
@@ -4968,6 +5165,12 @@ func (a *NodeAdapter) Transaction(
 		outputs = []models.Utxo{*tx.CollateralReturn}
 	}
 	outputAmount := aggregateTransactionOutputAmount(outputs)
+	// A phase-2 invalid transaction pays its forfeited collateral, not its
+	// body fee.
+	fees := tx.Fee
+	if !tx.Valid {
+		fees = tx.CollateralFee
+	}
 	utxoCount := transactionUtxoCount(tx)
 	// Transaction types share era IDs; block types are one higher.
 	deposit, err := a.transactionDeposit(
@@ -4993,7 +5196,7 @@ func (a *NodeAdapter) Transaction(
 		BlockTime:          blockTime,
 		Index:              tx.BlockIndex,
 		OutputAmount:       outputAmount,
-		Fees:               strconv.FormatUint(uint64(tx.Fee), 10),
+		Fees:               strconv.FormatUint(uint64(fees), 10),
 		Deposit:            strconv.FormatUint(deposit, 10),
 		TreasuryDonation:   bigIntString(decodedTx.Donation()),
 		Size:               size,
@@ -5019,9 +5222,9 @@ func (a *NodeAdapter) Transaction(
 // works while the sentinel is the outermost prefix.
 type TransactionRejectedError struct {
 	Cause error
-	// AllInputsSpent marks a Conway rejection in which none of the
-	// transaction's spending inputs exist, the case cardano-node reports as a
-	// mempool failure ahead of every ledger rule.
+	// AllInputsSpent marks a Conway rejection by the MEMPOOL rule: none of
+	// the transaction's spending inputs exist, and cardano-node reports that
+	// failure alone, ahead of every ledger rule.
 	AllInputsSpent bool
 }
 
@@ -5124,7 +5327,7 @@ func (a *NodeAdapter) TransactionSubmit(
 		}
 		return "", &TransactionRejectedError{
 			Cause:          err,
-			AllInputsSpent: allSpendInputsMissing(tx, err),
+			AllInputsSpent: allSpendInputsMissing(err),
 		}
 	}
 	return tx.Hash().String(), nil
@@ -5190,6 +5393,13 @@ func (a *NodeAdapter) TransactionEvaluate(
 				err,
 			)
 		}
+		// Only a redeemer's script reads the resolved inputs, so Ogmios
+		// answers a transaction without redeemers with an empty result
+		// whether or not its inputs still exist. Any other resolution
+		// failure may be a storage fault and is still reported.
+		if !hasRedeemers(tx) && isMissingInputFailure(err) {
+			return TransactionEvaluationResponse{}, nil
+		}
 		return nil, fmt.Errorf(
 			"%w: %w",
 			ErrTransactionEvaluation,
@@ -5212,6 +5422,37 @@ func (a *NodeAdapter) TransactionEvaluate(
 		}
 	}
 	return result, nil
+}
+
+// hasRedeemers reports whether tx, or any of its Dijkstra sub-transactions,
+// carries a redeemer.
+func hasRedeemers(tx lcommon.Transaction) bool {
+	return witnessSetHasRedeemers(tx.Witnesses()) ||
+		slices.ContainsFunc(
+			lcommon.SubTransactionWitnessSetsFromTransaction(tx),
+			witnessSetHasRedeemers,
+		)
+}
+
+func witnessSetHasRedeemers(witnesses lcommon.TransactionWitnessSet) bool {
+	if witnesses == nil || witnesses.Redeemers() == nil {
+		return false
+	}
+	for range witnesses.Redeemers().Iter() {
+		return true
+	}
+	return false
+}
+
+// isMissingInputFailure reports an input that resolution found absent or
+// already spent, rather than one it could not read.
+func isMissingInputFailure(err error) bool {
+	if !errors.Is(err, lcommon.ErrInputResolution) &&
+		!errors.Is(err, lcommon.ErrReferenceInputResolution) {
+		return false
+	}
+	return errors.Is(err, database.ErrUtxoNotFound) ||
+		errors.Is(err, ledger.ErrUtxoAlreadyConsumed)
 }
 
 // TransactionCBOR returns raw signed transaction CBOR bytes for the requested
@@ -5414,7 +5655,7 @@ func collateralReturnOutputInfo(
 	inlineDatum, referenceScriptHash := utxoDatumAndScriptRef(output)
 	return TransactionOutputInfo{
 		Address:             output.Address().String(),
-		Amount:              addressAmountsFromUtxo(utxo),
+		Amount:              lovelaceAmount(utxo),
 		OutputIndex:         index,
 		DataHash:            dataHash,
 		InlineDatum:         inlineDatum,
@@ -5822,6 +6063,12 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	certSlot, err := poolCertificateSlot(db, txn, tx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get certificate slot for transaction %x: %w", hash, err,
+		)
+	}
 
 	networkID := a.networkID()
 	ret := []TransactionPoolUpdateInfo{}
@@ -5829,6 +6076,15 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		c, ok := cert.Certificate.(*lcommon.PoolRegistrationCertificate)
 		if !ok {
 			continue
+		}
+		pool, err := db.GetPool(ctx, c.Operator, true, txn)
+		if err != nil && !errors.Is(err, models.ErrPoolNotFound) {
+			return nil, fmt.Errorf(
+				"get pool for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
 		}
 		metadata, err := transactionPoolMetadata(db, txn, c.PoolMetadata)
 		if err != nil {
@@ -5873,8 +6129,22 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			)
 		}
 
+		history, err := poolRegistrationsBefore(
+			db, txn, pool, c.Operator, certSlot,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get pool registrations for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
+		}
+
 		ret = append(ret, TransactionPoolUpdateInfo{
-			ActiveEpoch:   epoch.EpochId + 2,
+			ActiveEpoch: poolRegistrationActiveEpoch(
+				history, certSlot, epoch.EpochId,
+			),
 			CertIndex:     cert.Index,
 			FixedCost:     strconv.FormatUint(c.Cost, 10),
 			MarginCost:    ratToFloat64(&c.Margin),
@@ -5888,6 +6158,104 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		})
 	}
 	return ret, nil
+}
+
+// poolCertificateSlot is the slot tx's pool certificates take effect at: the
+// ledger context slot of a certified Leios closure, which the stored
+// registrations carry and which precedes the slot tx was applied at, or else
+// that applied slot. Ranking the certificate's own registration against the
+// applied slot would count it as its own predecessor.
+func poolCertificateSlot(
+	db *database.Database,
+	txn *database.Txn,
+	tx *models.Transaction,
+) (uint64, error) {
+	slot, ok, err := db.Metadata().GetTransactionLedgerContextSlot(
+		tx.ID, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return slot, nil
+	}
+	return tx.Slot, nil
+}
+
+// poolRegistrationsBefore returns the pool's registration in effect just
+// before slot, and the retirements filed before slot, for
+// poolRegistrationActiveEpoch. GetPool carries only the latest registration, which for a pool's newest
+// certificate is that certificate itself, so an update would otherwise look
+// like a first registration.
+func poolRegistrationsBefore(
+	db *database.Database,
+	txn *database.Txn,
+	pool *models.Pool,
+	operator lcommon.PoolKeyHash,
+	slot uint64,
+) (*models.Pool, error) {
+	ret := &models.Pool{}
+	if pool == nil || slot == 0 {
+		return ret, nil
+	}
+	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
+		[]lcommon.PoolKeyHash{operator}, slot-1, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Registration = registrations
+	// The pool's own retirements are only its latest one, so a later
+	// retirement would hide an earlier one that ended the registration
+	// this certificate follows.
+	retirements, err := db.Metadata().GetPoolRetirementsBeforeSlot(
+		pool.ID, slot, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret.Retirement = retirements
+	return ret, nil
+}
+
+// poolRegistrationActiveEpoch is the epoch db-sync, and so Blockfrost,
+// reports a pool registration in a transaction at slot, in epoch, as taking
+// effect: two epochs on when the pool is not registered at that point, and
+// three for an update of a registered pool. The ledger applies a first
+// registration at once but defers a re-registration to the next epoch
+// boundary, and both then wait for the stake snapshot.
+//
+// The pool is registered when an earlier registration exists and no
+// retirement filed after the latest one has taken effect by epoch; a
+// re-registration cancels a pending retirement. Certificates are compared by
+// slot only, so a second registration of the pool in the same block counts as
+// a first one.
+func poolRegistrationActiveEpoch(
+	pool *models.Pool,
+	slot uint64,
+	epoch uint64,
+) uint64 {
+	if pool == nil {
+		return epoch + 2
+	}
+	var latest uint64
+	registered := false
+	for _, reg := range pool.Registration {
+		if reg.AddedSlot < slot && (!registered || reg.AddedSlot > latest) {
+			latest = reg.AddedSlot
+			registered = true
+		}
+	}
+	if !registered {
+		return epoch + 2
+	}
+	for _, ret := range pool.Retirement {
+		if ret.AddedSlot > latest && ret.AddedSlot < slot &&
+			ret.Epoch <= epoch {
+			return epoch + 2
+		}
+	}
+	return epoch + 3
 }
 
 // transactionPoolMetadata returns a pool registration certificate's metadata
@@ -6469,9 +6837,16 @@ func (a *NodeAdapter) transactionInputInfoFromUtxo(
 			inlineDatum, referenceScriptHash = utxoDatumAndScriptRef(output)
 		}
 	}
+	amount := addressAmountsFromUtxo(utxo)
+	// Blockfrost reads neither the native assets nor the reference script
+	// of an output pledged as collateral, only its lovelace.
+	if collateral {
+		amount = lovelaceAmount(utxo)
+		referenceScriptHash = nil
+	}
 	return TransactionInputInfo{
 		Address:             addr,
-		Amount:              addressAmountsFromUtxo(utxo),
+		Amount:              amount,
 		TxHash:              hex.EncodeToString(utxo.TxId),
 		OutputIndex:         utxo.OutputIdx,
 		DataHash:            optionalHexString(utxo.DatumHash),
@@ -7087,6 +7462,16 @@ func addressAmountsFromUtxo(
 		})
 	}
 	return ret
+}
+
+// lovelaceAmount lists only the lovelace of utxo. Blockfrost reads no native
+// assets for a collateral input or a collateral return output (db-sync keeps
+// the latter's assets only as a text description).
+func lovelaceAmount(utxo models.Utxo) []AddressAmountInfo {
+	return []AddressAmountInfo{{
+		Unit:     "lovelace",
+		Quantity: strconv.FormatUint(uint64(utxo.Amount), 10),
+	}}
 }
 
 func optionalHexString(data []byte) *string {

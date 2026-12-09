@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"sync"
@@ -507,11 +508,46 @@ func (b *Backfill) indexBlock(
 	// Rows and tip commit together, so no committed row can lie past the
 	// tip; consumed-input recovery is needed only for the first batch after
 	// the writer adopted rows from an interrupted backfill.
-	return b.processPreparedBlockTxs(
+	if err := b.processPreparedBlockTxs(
 		ctx, decoded.txs, decoded.prepared, point, epochId, txEraId, pp,
 		decoded.offsets, acc, txn,
 		b.indexBatches > 0,
-	)
+	); err != nil {
+		return err
+	}
+	return b.recordDonation(decoded.txs, blk.Slot, epochId, txn)
+}
+
+// recordDonation records the treasury donation of txs at slot in epoch, as
+// the ledger does for each block it applies. The IndexerDB derives its own
+// epoch boundaries, which move the ended epoch's recorded donations into the
+// treasury; without the row its treasury falls behind the ledger's.
+func (b *Backfill) recordDonation(
+	txs []lcommon.Transaction,
+	slot uint64,
+	epoch uint64,
+	txn *database.Txn,
+) error {
+	var total uint64
+	for _, tx := range txs {
+		donation, err := dledger.TransactionDonation(tx)
+		if err != nil {
+			return err
+		}
+		if donation > math.MaxUint64-total {
+			return errors.New("block treasury donations overflow")
+		}
+		total += donation
+	}
+	if total == 0 {
+		return nil
+	}
+	if err := b.db.Metadata().AddNetworkDonation(
+		slot, epoch, total, txn.Metadata(),
+	); err != nil {
+		return fmt.Errorf("recording treasury donation: %w", err)
+	}
+	return nil
 }
 
 // refreshEpochs re-reads the epoch list, which grows as the ledger crosses

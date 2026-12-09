@@ -138,8 +138,8 @@ func BuildEraParams(
 		// #nosec G115
 		SlotLength:    time.Duration(slotLenMs) * time.Millisecond,
 		SafeZoneSlots: safeZone,
-		// GenesisWindow is not yet tracked per era in dingo; defaulting to
-		// the safe-zone value mirrors the Haskell default for Shelley.
+		// Consensus gives every era a genesis window equal to its safe
+		// zone: 2k for Byron, the stability window ceil(3k/f) after it.
 		GenesisWindow: safeZone,
 	}, nil
 }

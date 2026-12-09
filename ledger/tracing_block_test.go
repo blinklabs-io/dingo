@@ -106,6 +106,7 @@ func TestCompleteForkObservationsSeparateValidationInstallationAndApplication(
 		lcommon.NewBlake2b256(fixture.ancestorTip.Point.Hash),
 		fixture.currentTip.Point.Slot+9, 1, 2)
 	require.NoError(t, err)
+	authorizeForkProducers(t, fixture, blocks)
 	recorder := testutil.RecordSpans(t)
 	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
 	tracing.SetNearTipFor(context.Background(), false)

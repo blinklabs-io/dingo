@@ -51,6 +51,9 @@ type crashBatchFixture struct {
 	Commits  int
 	Tip      *ocommon.Point
 	Batch    badgerutxo.LedgerBatch
+	// RollbackTo, when set, applies Batch to completion and then crashes the
+	// rollback to this point at its Commits'th Badger write.
+	RollbackTo *ocommon.Point
 }
 
 // crashBadgerWriter stops before the first write that should not commit.
@@ -93,10 +96,18 @@ func TestBadgerChunkCrashProcess(t *testing.T) {
 
 	// Each preceding synchronous request has synced its value log and
 	// memtable WAL before the caller can submit the next request.
-	logger.remaining.Store(int64(fixture.Commits + 1))
+	if fixture.RollbackTo == nil {
+		logger.remaining.Store(int64(fixture.Commits + 1))
+	}
 	_, err = s.ApplyLedgerBatch(fixture.Tip, fixture.Batch)
 	require.NoError(t, err)
-	t.Fatal("batch returned before reaching the targeted Badger write")
+	if fixture.RollbackTo == nil {
+		t.Fatal("batch returned before reaching the targeted Badger write")
+	}
+	logger.remaining.Store(int64(fixture.Commits + 1))
+	_, err = s.Rollback(*fixture.RollbackTo)
+	require.NoError(t, err)
+	t.Fatal("rollback returned before reaching the targeted Badger write")
 }
 
 func crashChunkBatch(
@@ -104,7 +115,27 @@ func crashChunkBatch(
 	tip *ocommon.Point, batch badgerutxo.LedgerBatch,
 ) {
 	t.Helper()
-	data, err := json.Marshal(crashBatchFixture{dir, memtable, commits, tip, batch})
+	runCrashFixture(t, crashBatchFixture{
+		Dir: dir, Memtable: memtable, Commits: commits, Tip: tip, Batch: batch,
+	})
+}
+
+// crashChunkRollback applies batch in full, then crashes the rollback to
+// target at its commits'th Badger write.
+func crashChunkRollback(
+	t *testing.T, dir string, memtable int64, commits int,
+	tip *ocommon.Point, batch badgerutxo.LedgerBatch, target ocommon.Point,
+) {
+	t.Helper()
+	runCrashFixture(t, crashBatchFixture{
+		Dir: dir, Memtable: memtable, Commits: commits, Tip: tip, Batch: batch,
+		RollbackTo: &target,
+	})
+}
+
+func runCrashFixture(t *testing.T, fixture crashBatchFixture) {
+	t.Helper()
+	data, err := json.Marshal(fixture)
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "batch.json")
 	require.NoError(t, os.WriteFile(path, data, 0o600))

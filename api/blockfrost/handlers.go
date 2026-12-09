@@ -2029,8 +2029,8 @@ func parseDRepIdentifier(
 	switch len(payload) {
 	case drepCredentialHashLen:
 		// A bare hash says what it hashes only through the prefix: CIP-105
-		// "drep_script" names a script, while legacy "drep" was used for
-		// both kinds.
+		// "drep_script" names a script and "drep" a key. Blockfrost never
+		// resolves the "drep" form to a script DRep of the same hash.
 		if hrp == "drep_script" {
 			// Blockfrost answers a drep_script identifier with the legacy
 			// drep form of the same hash.
@@ -2046,9 +2046,10 @@ func parseDRepIdentifier(
 			}, nil
 		}
 		return DRepCredential{
-			ID:        id,
-			Hash:      payload,
-			HasScript: false,
+			ID:                 id,
+			Hash:               payload,
+			HasScript:          false,
+			CredentialTagKnown: true,
 		}, nil
 	case drepCIP129PayloadLen:
 		if hrp == "drep_script" {
@@ -2205,7 +2206,11 @@ func blockResponse(info BlockInfo) BlockResponse {
 		fees = &info.Fees
 	}
 	var slot, epoch, epochSlot, height *uint64
-	if !info.IsGenesis {
+	switch {
+	case info.IsGenesis:
+	case info.IsEpochBoundary:
+		epoch = &info.Epoch
+	default:
 		slot, epoch, epochSlot, height = &info.Slot, &info.Epoch,
 			&info.EpochSlot, &info.Height
 	}

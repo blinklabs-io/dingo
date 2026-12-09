@@ -862,6 +862,18 @@ func (s *Store) GetDRepVotingPowerBatch(
 			ret[key] += amount
 		}
 	}
+	probes := make(map[string]drepPresenceProbe, len(credentials))
+	for i := range credentials {
+		probes[credentials[i].MapKey()] = drepPresenceProbe{
+			drepType: int64(credentials[i].Tag),
+			drep:     credentials[i].Key,
+		}
+	}
+	if err := keepDelegatedDReps(
+		s, ctx, db, ret, probes, expiryEpoch,
+	); err != nil {
+		return nil, err
+	}
 	return ret, nil
 }
 
@@ -958,7 +970,127 @@ func (s *Store) addPendingDRepTypeCredits(
 			ret[drepType] += amount
 		}
 	}
+	probes := make(map[uint64]drepPresenceProbe, len(drepTypes))
+	for _, drepType := range drepTypes {
+		probes[drepType] = drepPresenceProbe{drepType: int64(drepType)}
+	}
+	if err := keepDelegatedDReps(
+		s, ctx, db, ret, probes, expiryEpoch,
+	); err != nil {
+		return nil, err
+	}
 	return ret, nil
+}
+
+// drepPresenceProbe names a DRep to look for among the counted delegators:
+// a credential DRep by its credential tag and hash, a predefined one by its
+// type alone.
+type drepPresenceProbe struct {
+	drepType int64
+	drep     []byte
+}
+
+// drepPresenceChunk bounds the probes in one statement. SQLite rejects a
+// compound SELECT of more than 500 terms.
+const drepPresenceChunk = 100
+
+// keepDelegatedDReps makes each probed key present in ret exactly when an
+// active account counted under the CIP-0163 gate expiryEpoch (zero for off)
+// delegates to it, whatever its power. drep_voting_power keeps a row at zero
+// after its last delegator leaves, a delegator holding no stake adds nothing
+// to it, and pending credits or a stale row can leave power on a DRep nobody
+// counted delegates to, so neither the row nor its power tells whether the
+// DRep has a counted delegator; the ledger's DRep distribution lists one with
+// only zero-stake delegators at 0 and omits one with none.
+//
+// Each probe is its own LIMIT 1 subquery, so the index seeks one counted
+// delegator per DRep instead of visiting all of them; a tally asks for every
+// active DRep. The unary plus on drep_type keeps SQLite on
+// idx_account_drep_active_staking_key for a credential DRep; see the account
+// index notes in DATABASE.md.
+func keepDelegatedDReps[K comparable](
+	s *Store,
+	ctx context.Context,
+	db queryer,
+	ret map[K]uint64,
+	probes map[K]drepPresenceProbe,
+	expiryEpoch uint64,
+) error {
+	keys := make([]K, 0, len(probes))
+	for key := range probes {
+		keys = append(keys, key)
+	}
+	var gate string
+	var gateArgs []any
+	if expiryEpoch > 0 {
+		expiry, err := checkedInt64(expiryEpoch)
+		if err != nil {
+			return err
+		}
+		gate = " AND (COALESCE(expiration_epoch, 0) = 0" +
+			" OR expiration_epoch >= ?)"
+		gateArgs = []any{expiry}
+	}
+	chunkSize := max(1, min(
+		drepPresenceChunk, s.dialect.ParameterLimit()/(2+len(gateArgs)),
+	))
+	found := make(map[K]struct{}, len(keys))
+	for start := 0; start < len(keys); start += chunkSize {
+		chunk := keys[start:min(start+chunkSize, len(keys))]
+		var query strings.Builder
+		args := make([]any, 0, len(chunk)*(2+len(gateArgs)))
+		for i, key := range chunk {
+			probe := probes[key]
+			if i > 0 {
+				query.WriteString(" UNION ALL ")
+			}
+			fmt.Fprintf(&query,
+				"SELECT %d AS probe FROM (SELECT 1 AS hit FROM account"+
+					" WHERE active = TRUE", i)
+			if probe.drep != nil {
+				query.WriteString(" AND +drep_type = ? AND drep = ?")
+				args = append(args, probe.drepType, probe.drep)
+			} else {
+				query.WriteString(" AND drep_type = ?")
+				args = append(args, probe.drepType)
+			}
+			query.WriteString(gate)
+			args = append(args, gateArgs...)
+			fmt.Fprintf(&query, " LIMIT 1) AS p%d", i)
+		}
+		rows, err := db.QueryContext(
+			ctx, s.dialect.Rebind(query.String()), args...,
+		)
+		if err != nil {
+			return fmt.Errorf("get delegated dreps: %w", err)
+		}
+		for rows.Next() {
+			var index int
+			if err := rows.Scan(&index); err != nil {
+				rows.Close()
+				return err
+			}
+			if index < 0 || index >= len(chunk) {
+				rows.Close()
+				return fmt.Errorf("delegated drep probe %d out of range", index)
+			}
+			found[chunk[index]] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	for _, key := range keys {
+		if _, ok := found[key]; ok {
+			ret[key] += 0
+		} else {
+			delete(ret, key)
+		}
+	}
+	return nil
 }
 
 type drepLiveStakeTotals struct {

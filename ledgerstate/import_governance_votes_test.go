@@ -368,6 +368,7 @@ func TestImportGovStateRecordsThePulserSPODistribution(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, &[]models.PoolStakeEntry{{PoolKeyHash: pool, Stake: 42}},
 		snapshot.SPODistribution)
+	require.True(t, snapshot.SPODistributionDelegated)
 	require.Equal(t, drepState, snapshot.ImportedDRepState)
 }
 

@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 
@@ -239,3 +240,30 @@ func (s *Store) persistUtxoReferenceScript(
 const upsertUtxoReferenceScriptQuery = `-- name: UpsertUtxoReferenceScript :exec
 INSERT INTO utxo_reference_script (utxo_id, script_hash) VALUES (?, ?)
 ON CONFLICT (utxo_id) DO UPDATE SET script_hash = excluded.script_hash`
+
+// GetRedeemerData implements metadata.MetadataStore.
+func (s *Store) GetRedeemerData(
+	hash lcommon.Blake2b256,
+	txn types.Txn,
+) ([]byte, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	index := s.dialect.QuoteIdentifier("index")
+	query := `SELECT r.data
+FROM redeemer_data AS rd
+JOIN redeemer AS r ON r.transaction_id = rd.transaction_id
+	AND r.tag = rd.tag AND r.` + index + ` = rd.` + index + `
+WHERE rd.hash = ?
+LIMIT 1`
+	var data []byte
+	err = db.QueryRowContext(ctx, s.dialect.Rebind(query), hash[:]).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get redeemer data: %w", err)
+	}
+	return data, nil
+}

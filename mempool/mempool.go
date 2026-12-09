@@ -94,6 +94,17 @@ type MempoolTransaction struct {
 	Hash     string
 	Cbor     []byte
 	Type     uint
+	// ExUnitsMemory and ExUnitsSteps are the memory and step budgets the
+	// transaction's redeemers declare, summed over its witness sets.
+	ExUnitsMemory uint64
+	ExUnitsSteps  uint64
+	// ReferenceScriptsBytes is the size of the reference scripts in the
+	// outputs the transaction spends or references, counted per distinct
+	// input as the ledger's txNonDistinctRefScriptsSize counts them. It is
+	// measured from Conway on, as the reference mempool measures it, and
+	// counts only the outputs admission could resolve: pool outputs, and
+	// confirmed outputs when the validator resolves them.
+	ReferenceScriptsBytes uint64
 	// outputBytes is the CBOR the UTxO overlay retains with the decoded
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
@@ -247,6 +258,24 @@ type TxValidationSessionProvider interface {
 	) error) error
 }
 
+// MempoolTxValidationSessionProvider optionally pins a batch of validations
+// to one coherent ledger snapshot, judged at the slot after the applied tip.
+// When a validator implements it, the mempool uses it in place of
+// TxValidationSessionProvider, whose session judges at the forging slot.
+// LedgerState implements it.
+type MempoolTxValidationSessionProvider interface {
+	WithMempoolTxValidationSession(context.Context, func(
+		validate func(
+			tx gledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+	) error) error
+}
+
 // TxSizeLimitProvider optionally reports the MaxTxSize ledger validation
 // applies to a transaction of a given era, so admission can refuse an
 // oversized submission before constructing the ledger transaction, taking the
@@ -294,7 +323,10 @@ type MempoolConfig struct {
 	// ConsumerCacheBytes bounds retained transaction body bytes per consumer.
 	// Zero uses one quarter of MempoolCapacity.
 	ConsumerCacheBytes int64
-	CurrentSlotFunc    func() uint64 // returns current slot for early TX rejection
+	// CurrentSlotFunc returns the current slot, the slot RemoveTxsByHash
+	// takes a confirming block to be at. Validity intervals are left to the
+	// validator, which judges them at the slot after its applied tip.
+	CurrentSlotFunc func() uint64
 	// MaxAPISubmissions sizes the validation-slot pool reserved for
 	// transactions submitted through an API (see WithAPISubmission). It is
 	// separate from the pool used by peer relay, so API load never takes
@@ -2365,7 +2397,11 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 	appliedLookup *func([]byte) (bool, error),
 ) error {
 	if tracing.Complete() {
-		return m.withResolvingTxValidationSession(ctx, func(
+		withSession := m.withResolvingTxValidationSession
+		if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
+			withSession = provider.WithResolvingTxRevalidationSession
+		}
+		return withSession(ctx, func(
 			validate func(
 				gledger.Transaction,
 				map[utxoref.Key]struct{},
@@ -2381,14 +2417,39 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 			return fn(validate, stillCurrent, commitIfCurrent)
 		})
 	}
-	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
-		return provider.WithTxValidationSession(ctx, fn)
+	if withSession := m.plainTxValidationSession(); withSession != nil {
+		return withSession(ctx, fn)
 	}
 	return fn(
 		m.validator.ValidateTxWithOverlay,
 		func() bool { return true },
 		func(commit func() error) (bool, error) { return true, commit() },
 	)
+}
+
+// plainTxValidationSession returns the validator's session without a
+// resolver, preferring the one judged at the slot after the applied tip, or
+// nil when the validator offers no session.
+func (m *Mempool) plainTxValidationSession() func(
+	context.Context,
+	func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]lcommon.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+	) error,
+) error {
+	if provider, ok := m.validator.(MempoolTxValidationSessionProvider); ok {
+		return provider.WithMempoolTxValidationSession
+	}
+	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
+		return provider.WithTxValidationSession
+	}
+	return nil
 }
 
 // withResolvingTxValidationSession runs an admission's validation session,
@@ -2416,8 +2477,9 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 	if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
 		return provider.WithResolvingTxValidationSession(ctx, fn)
 	}
-	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
-		return provider.WithTxValidationSession(ctx, func(
+	withSession := m.plainTxValidationSession()
+	if withSession != nil {
+		return withSession(ctx, func(
 			validate func(
 				gledger.Transaction,
 				map[utxoref.Key]struct{},
@@ -2701,24 +2763,6 @@ func (m *Mempool) AddTransaction(
 		txHashRaw.Bytes(),
 		trace.WithTimestamp(received),
 	)
-	// Early reject TXs whose validity interval hasn't started yet.
-	// Compare against the current wall-clock slot rather than the last
-	// block slot. Quiet networks often have a tip that lags the current
-	// slot, and using the tip would incorrectly reject transactions that
-	// are already valid now.
-	if m.config.CurrentSlotFunc != nil {
-		if start := tmpTx.ValidityIntervalStart(); start > 0 {
-			currentSlot := m.config.CurrentSlotFunc()
-			if start > currentSlot {
-				invalidSubmission = true
-				return fmt.Errorf(
-					"transaction validity interval start %d is beyond current slot %d",
-					start,
-					currentSlot,
-				)
-			}
-		}
-	}
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
@@ -2996,11 +3040,27 @@ func (m *Mempool) addTransactionAttempt(
 		// Resolved after validation, under the gate and in the same
 		// session, so the lookup reads the snapshot the verdict was reached
 		// on and the overlay that verdict used.
-		inputAddrs, err := inputAddresses(tmpTx, validCreated, resolve)
+		resolved, err := resolveConfirmedOutputs(
+			admissionLookupInputs(tmpTx, txType),
+			validCreated,
+			resolve,
+		)
 		if err != nil {
 			return err
 		}
-		addresses := mergeAddresses(outputAddrs, inputAddrs)
+		addresses := mergeAddresses(
+			outputAddrs,
+			inputAddresses(tmpTx, validCreated, resolved),
+		)
+		measures, err := measureTransaction(
+			tmpTx,
+			txType,
+			validCreated,
+			resolved,
+		)
+		if err != nil {
+			return err
+		}
 
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
@@ -3020,13 +3080,16 @@ func (m *Mempool) addTransactionAttempt(
 				m.dag.add(applied)
 			}
 			tx := &MempoolTransaction{
-				Hash:        txHash,
-				Type:        txType,
-				Cbor:        txCbor,
-				LastSeen:    time.Now(),
-				outputBytes: outputBytes,
-				addresses:   addresses,
-				seq:         m.nextSeq,
+				Hash:                  txHash,
+				Type:                  txType,
+				Cbor:                  txCbor,
+				LastSeen:              time.Now(),
+				ExUnitsMemory:         measures.exUnitsMemory,
+				ExUnitsSteps:          measures.exUnitsSteps,
+				ReferenceScriptsBytes: measures.referenceScriptsBytes,
+				outputBytes:           outputBytes,
+				addresses:             addresses,
+				seq:                   m.nextSeq,
 			}
 			m.nextSeq++
 			m.transactions = append(m.transactions, tx)

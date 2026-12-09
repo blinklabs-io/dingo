@@ -914,7 +914,7 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 		len(p.inboundHostChurn) >= p.maxPeerListSize()
 	isTopologyMatch := peerIdx >= 0 && p.peers[peerIdx] != nil &&
 		p.isTopologyPeer(p.peers[peerIdx].Source)
-	if p.isDeniedLocked(normalized) ||
+	if p.isAddressDeniedLocked(normalized, isTopologyMatch) ||
 		(!isTopologyMatch &&
 			((hasHistory && now.Before(history.cooldownUntil)) ||
 				hostChurnCapacityFull ||
@@ -1338,12 +1338,21 @@ func (p *PeerGovernor) IsDenied(address string) bool {
 	hostnameNormalized := p.normalizeAddress(address)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.isDeniedLocked(normalized) || p.isDeniedLocked(hostnameNormalized) {
+	idx := p.peerIndexByAddress(address)
+	topology := idx != -1 && p.peers[idx] != nil &&
+		p.isTopologyPeer(p.peers[idx].Source)
+	if p.isAddressDeniedLocked(normalized, topology) ||
+		p.isAddressDeniedLocked(hostnameNormalized, topology) {
 		return true
 	}
-	if idx := p.peerIndexByAddress(address); idx != -1 && p.peers[idx] != nil {
-		return p.isDeniedLocked(p.peers[idx].NormalizedAddress) ||
-			p.isDeniedLocked(p.normalizeAddress(p.peers[idx].Address))
+	if idx != -1 && p.peers[idx] != nil {
+		return p.isAddressDeniedLocked(
+			p.peers[idx].NormalizedAddress,
+			topology,
+		) || p.isAddressDeniedLocked(
+			p.normalizeAddress(p.peers[idx].Address),
+			topology,
+		)
 	}
 	return false
 }
@@ -1351,6 +1360,26 @@ func (p *PeerGovernor) IsDenied(address string) bool {
 // isDeniedLocked checks if a peer is on the deny list.
 // This method assumes the mutex is already held by the caller.
 func (p *PeerGovernor) isDeniedLocked(address string) bool {
+	return p.isAddressDeniedLocked(address, false)
+}
+
+// isAddressDeniedLocked checks if address is on a deny list. A topology
+// peer (topology true) is exempt from different-chain denials, which are
+// keyed on endpoints that an operator's peer can share with a denied one.
+// This method assumes the mutex is already held by the caller.
+func (p *PeerGovernor) isAddressDeniedLocked(
+	address string,
+	topology bool,
+) bool {
+	if !topology {
+		if expiry, exists := p.differentChainDenyList[address]; exists {
+			if time.Now().After(expiry) {
+				delete(p.differentChainDenyList, address)
+			} else {
+				return true
+			}
+		}
+	}
 	if expiry, exists := p.networkMismatchDenyList[address]; exists {
 		if time.Now().After(expiry) {
 			// Expired, remove from the network-mismatch deny list.
@@ -1443,6 +1472,101 @@ func (p *PeerGovernor) denyNetworkMagicMismatch(
 	return true
 }
 
+// DenyDifferentChainPeer holds the peer behind connId out of dialing and
+// discovery for NetworkMismatchDenyDuration, because it proved to be on a
+// different chain than ours (a Byron genesis other than the configured one).
+// It reports whether a denial was recorded. Peers that came from the topology
+// (local root, public root, bootstrap) are the operator's choice and are never
+// denied this way, and a connection that maps to no known peer is left alone.
+// If the connection already closed, the peer at its remote address that holds
+// no connection is denied, so a redial already pending stops.
+// The denial is kept in its own list, which topology peers are exempt from
+// even when they share an endpoint with the denied peer.
+//
+// The peer stays in the known set, cold, so the close of its connection
+// follows the denied path and is not redialed. Callers must invoke this before
+// requesting the connection's recycle: the close handler reads the denial once.
+func (p *PeerGovernor) DenyDifferentChainPeer(
+	connId ouroboros.ConnectionId,
+) bool {
+	p.mu.Lock()
+	idx := p.peerIndexByConnId(connId)
+	if idx == -1 {
+		// The transport may have closed first, and the close handler
+		// cleared the peer's connection; its pending redial still checks
+		// the denial.
+		idx = p.peerIndexByClosedConnLocked(connId)
+	}
+	if idx == -1 || p.peers[idx] == nil ||
+		p.isTopologyPeer(p.peers[idx].Source) {
+		p.mu.Unlock()
+		return false
+	}
+	peer := p.peers[idx]
+	if p.differentChainDenyList == nil {
+		p.differentChainDenyList = make(map[string]time.Time)
+	}
+	expiry := time.Now().Add(p.config.NetworkMismatchDenyDuration)
+	keys := []string{peer.NormalizedAddress, p.normalizeAddress(peer.Address)}
+	// A ledger relay is also known by its on-chain hostname; without that key
+	// discovery re-adds it once the hostname resolves to a new address.
+	relayAddress := p.ledgerKnownAddrs[p.normalizeAddress(peer.Address)]
+	if relayAddress != "" {
+		keys = append(keys, relayAddress)
+	}
+	if peer.Connection != nil && peer.Connection.Id.RemoteAddr != nil {
+		remoteAddress := peer.Connection.Id.RemoteAddr.String()
+		keys = append(
+			keys,
+			connmanager.NormalizePeerAddr(remoteAddress),
+			p.normalizeAddress(remoteAddress),
+		)
+	}
+	for _, key := range keys {
+		if key != "" {
+			p.differentChainDenyList[key] = expiry
+		}
+	}
+	address := peer.Address
+	source := peer.Source
+	p.mu.Unlock()
+
+	p.config.Logger.Info(
+		"denying peer on a different chain",
+		"address", address,
+		"source", source.String(),
+		"deny_duration", p.config.NetworkMismatchDenyDuration,
+	)
+	return true
+}
+
+// peerIndexByClosedConnLocked finds the peer that held connId after the
+// close handler cleared its connection: a peer at the connection's remote
+// address that holds no connection. A peer that has already reconnected holds
+// a newer connection and is not matched. It returns -1 when there is none.
+// This method assumes the mutex is already held by the caller.
+func (p *PeerGovernor) peerIndexByClosedConnLocked(
+	connId ouroboros.ConnectionId,
+) int {
+	if connId.RemoteAddr == nil {
+		return -1
+	}
+	remoteAddress := connId.RemoteAddr.String()
+	remoteNormalized := connmanager.NormalizePeerAddr(remoteAddress)
+	remoteHostnameNormalized := p.normalizeAddress(remoteAddress)
+	for i, peer := range p.peers {
+		if peer == nil || peer.Connection != nil {
+			continue
+		}
+		if peer.NormalizedAddress == remoteNormalized ||
+			peer.NormalizedAddress == remoteHostnameNormalized ||
+			p.normalizeAddress(peer.Address) == remoteHostnameNormalized {
+			return i
+		}
+	}
+	return -1
+}
+
 func (p *PeerGovernor) addNetworkMismatchDenyKeysLocked(
 	peer *Peer,
 	expiry time.Time,
@@ -1519,17 +1643,24 @@ func (p *PeerGovernor) isPeerDeniedLocked(peer *Peer) bool {
 	if peer == nil {
 		return false
 	}
-	if p.isDeniedLocked(peer.NormalizedAddress) ||
-		p.isDeniedLocked(p.normalizeAddress(peer.Address)) {
+	topology := p.isTopologyPeer(peer.Source)
+	if p.isAddressDeniedLocked(peer.NormalizedAddress, topology) ||
+		p.isAddressDeniedLocked(p.normalizeAddress(peer.Address), topology) {
 		return true
 	}
-	if relayAddress := p.ledgerKnownAddrs[p.normalizeAddress(peer.Address)]; relayAddress != "" && p.isDeniedLocked(relayAddress) {
+	relayAddress := p.ledgerKnownAddrs[p.normalizeAddress(peer.Address)]
+	if relayAddress != "" && p.isAddressDeniedLocked(relayAddress, topology) {
 		return true
 	}
 	if peer.Connection != nil && peer.Connection.Id.RemoteAddr != nil {
 		remoteAddress := peer.Connection.Id.RemoteAddr.String()
-		return p.isDeniedLocked(connmanager.NormalizePeerAddr(remoteAddress)) ||
-			p.isDeniedLocked(p.normalizeAddress(remoteAddress))
+		return p.isAddressDeniedLocked(
+			connmanager.NormalizePeerAddr(remoteAddress),
+			topology,
+		) || p.isAddressDeniedLocked(
+			p.normalizeAddress(remoteAddress),
+			topology,
+		)
 	}
 	return false
 }
@@ -1546,16 +1677,22 @@ func (p *PeerGovernor) cleanupDenyList() {
 }
 
 // cleanupNetworkMismatchDenyList removes expired entries from the
-// network-mismatch deny list. Kept separate from cleanupDenyList so the two
-// lifecycles (ordinary dial-failure denials vs. proven wrong-network
-// denials, bounded by two different, independently configured durations)
-// stay independently readable and testable.
+// network-mismatch and different-chain deny lists, which share the
+// NetworkMismatchDenyDuration bound. Kept separate from cleanupDenyList so the
+// two lifecycles (ordinary dial-failure denials vs. proven wrong-network or
+// wrong-chain denials, bounded by two different, independently configured
+// durations) stay independently readable and testable.
 // This method assumes the mutex is already held by the caller.
 func (p *PeerGovernor) cleanupNetworkMismatchDenyList() {
 	now := time.Now()
 	for address, expiry := range p.networkMismatchDenyList {
 		if now.After(expiry) {
 			delete(p.networkMismatchDenyList, address)
+		}
+	}
+	for address, expiry := range p.differentChainDenyList {
+		if now.After(expiry) {
+			delete(p.differentChainDenyList, address)
 		}
 	}
 }

@@ -44,9 +44,9 @@ type rewardPrecompute struct {
 // fixed by then -- the Go snapshot, the pool parameters, the performance
 // epoch's blocks and the pots -- so the boundary only completes what the
 // chunks left, recomputes the eligibility of the credentials whose
-// registration changed, and registers the round. The chunks and the cursor
-// are rows of the same transaction as the blocks, so a failed batch or a
-// rollback removes them with the batch.
+// registration changed, and registers the round. A chunk and the cursor are
+// rows of the transaction that computes them, so a failed transaction
+// removes them with it.
 func (d *Deriver) PrecomputeRewards(
 	ctx context.Context,
 	txn *database.Txn,
@@ -99,6 +99,13 @@ func (d *Deriver) PrecomputeRewards(
 	return nil
 }
 
+// precomputePending reports whether the reward round of the current epoch
+// is resolved and has chunks left to compute.
+func (d *Deriver) precomputePending() bool {
+	return d.cur != nil && d.precompute.valid &&
+		d.precompute.epoch == d.cur.EpochId && !d.precompute.done
+}
+
 // rewardCreditFoldChunk bounds the credits one claim of a compaction pass
 // reads and writes at once.
 const rewardCreditFoldChunk = 5_000
@@ -123,6 +130,24 @@ func (d *Deriver) compactRewardCredits(
 	rounds, err := d.ldb.GetPendingRewardCreditRounds(txn)
 	if err != nil {
 		return fmt.Errorf("read credited reward rounds: %w", err)
+	}
+	if len(rounds) == 0 {
+		return nil
+	}
+	// A round credited straight to the accounts records no round, so the
+	// loop below never reaches its outputs.
+	direct, err := d.adapter.FoldUncreditedRewardOutputsBefore(
+		rounds[len(rounds)-1].SnapshotEpoch, txn,
+	)
+	if err != nil {
+		return fmt.Errorf("fold directly credited reward rounds: %w", err)
+	}
+	if direct > 0 {
+		d.cfg.Logger.Info(
+			"folded reward outputs of rounds credited directly to accounts",
+			"component", "indexer",
+			"epochs", direct,
+		)
 	}
 	if len(rounds) <= rewardCreditRoundsKeptUnfolded {
 		return nil

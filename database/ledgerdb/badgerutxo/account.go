@@ -319,6 +319,22 @@ func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool,
 	return r, err == nil, err
 }
 
+// AccountsAt calls fn with every account, active or not, as a rollback to
+// slot would leave it, in no particular order. It walks the state journal
+// once, however many accounts there are.
+func (s *Store) AccountsAt(slot uint64, fn func(AccountRow) error) error {
+	return s.view(func(txn *badger.Txn) error {
+		each := func(k, v []byte) error {
+			r, err := decodeAccount(k[1:], v)
+			if err != nil {
+				return err
+			}
+			return fn(r)
+		}
+		return s.eachRowAt(txn, []byte{AccountTag}, slot, each)
+	})
+}
+
 // eachAccountUnder calls fn with the account each secondary key under
 // prefix names.
 func (s *Store) eachAccountUnder(prefix []byte, fn func(AccountRow) error) error {

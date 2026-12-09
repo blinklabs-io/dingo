@@ -999,3 +999,38 @@ func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
 	assert.Equal(t, "59999998493362207", info.Output)
 	assert.Equal(t, "437793", info.Fees)
 }
+
+// Byron has no delegation, so the snapshot labelled by a Byron epoch, active
+// in the epoch after next, is an empty distribution rather than a missing
+// one, as is a captured snapshot with no delegators. Blockfrost lists no
+// stakes for such an epoch and reports its active stake as null.
+func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+
+	_, err := fx.raw.Exec(`UPDATE epoch_summary SET total_active_stake = '0', total_delegators = 0, total_pool_count = 0 WHERE epoch = 1`)
+	require.NoError(t, err)
+	info, err := fx.adapter.Epoch(ctx, 2)
+	require.NoError(t, err)
+	assert.Nil(t, info.ActiveStake)
+
+	_, err = fx.raw.Exec(`DELETE FROM epoch_summary WHERE epoch = 1`)
+	require.NoError(t, err)
+	_, err = fx.raw.Exec(`UPDATE epoch SET era_id = 0 WHERE epoch_id = 1`)
+	require.NoError(t, err)
+	stakes, total, err := fx.adapter.EpochStakes(
+		ctx, 2, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, stakes)
+	poolA, err := poolIDString(fx.poolA)
+	require.NoError(t, err)
+	poolStakes, total, err := fx.adapter.EpochPoolStakes(
+		ctx, 2, poolA, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, poolStakes)
+}

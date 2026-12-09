@@ -166,6 +166,17 @@ invalidates a cached verdict, so retained candidates must be checked against
 the current verification context before they are relied on again; a tip that
 only moves, including by rollback, leaves the context and its verdicts intact.
 
+A header on a competing fork takes its chain-dependent state, the epoch nonce
+and operational certificate counters, from the fork's own headers, and its
+ledger view from the selected chain as of the fork's intersection: the stake
+snapshot, registered VRF keys, genesis delegates and block size limits that
+the selected chain recorded after the intersection are not the fork's. That
+view is exact only within the forecast horizon of the intersection, one
+stability window past it, so a fork header beyond the horizon is deferred
+until its intersection advances. Fork candidate validation checks again, at
+the intersection, every non-Byron header whose admission verdict the switch
+keeps.
+
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
 preceding transactions. Parallel work must be discarded or restarted when a

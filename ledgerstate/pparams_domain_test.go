@@ -41,6 +41,10 @@ func TestValidatePParamsDataEnforcesCddlDomains(t *testing.T) {
 		wide    bool
 		mutate  func(*lconway.ConwayProtocolParameters)
 		wantErr string
+		// generic bypasses ConwayProtocolParameters.MarshalCBOR, which
+		// refuses to encode a language key above Word8, so the snapshot
+		// bytes still carry the out-of-domain value validation must reject.
+		generic bool
 	}{
 		{name: "baseline", mutate: func(*lconway.ConwayProtocolParameters) {}},
 		{
@@ -104,6 +108,7 @@ func TestValidatePParamsDataEnforcesCddlDomains(t *testing.T) {
 				p.CostModels[256] = []int64{0}
 			},
 			wantErr: "256",
+			generic: true,
 		},
 		{
 			name: "execution price below zero",
@@ -130,7 +135,12 @@ func TestValidatePParamsDataEnforcesCddlDomains(t *testing.T) {
 			}
 			pparams := testConwayPParams()
 			test.mutate(pparams)
-			data, err := cbor.Encode(pparams)
+			type genericConwayPParams lconway.ConwayProtocolParameters
+			var encodable any = pparams
+			if test.generic {
+				encodable = genericConwayPParams(*pparams)
+			}
+			data, err := cbor.Encode(encodable)
 			require.NoError(t, err)
 
 			err = validatePParamsData(EraConway, data)

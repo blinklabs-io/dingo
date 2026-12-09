@@ -568,10 +568,12 @@ type GovernanceStore interface {
 	) (map[string]uint64, error)
 
 	// GetDRepVotingPowerBatch is the batch form of GetDRepVotingPower.
-	// Returns a StakeCredentialRef.MapKey()-to-power map; credentials with
-	// no delegated stake are omitted. Use StakeCredentialRef to carry both
-	// the tag and hash so that key-hash and script-hash DReps sharing a
-	// 28-byte hash are tallied independently. expiryEpoch is the CIP-0163
+	// Returns a StakeCredentialRef.MapKey()-to-power map holding exactly the
+	// credentials a counted account delegates to, at 0 when those delegators
+	// hold no stake; a credential nobody delegates to is omitted. Use
+	// StakeCredentialRef to carry both the tag and hash so that key-hash
+	// and script-hash DReps sharing a 28-byte hash are tallied
+	// independently. expiryEpoch is the CIP-0163
 	// gate; see GetDRepVotingPower.
 	GetDRepVotingPowerBatch(
 		drepCredentials []models.StakeCredentialRef,
@@ -582,8 +584,9 @@ type GovernanceStore interface {
 	// GetDRepVotingPowerByType returns voting power grouped by DRep
 	// delegation type. This is used for predefined DRep options such
 	// as AlwaysAbstain and AlwaysNoConfidence, which do not have a
-	// credential hash. expiryEpoch is the CIP-0163 gate; see
-	// GetDRepVotingPower.
+	// credential hash. Like GetDRepVotingPowerBatch, a type is present
+	// exactly when a counted account delegates to it. expiryEpoch is the
+	// CIP-0163 gate; see GetDRepVotingPower.
 	GetDRepVotingPowerByType(
 		drepTypes []uint64,
 		expiryEpoch uint64,
@@ -1308,6 +1311,22 @@ type TransactionStore interface {
 		types.Txn,
 	) (int, error)
 
+	// GetTransactionsByExactAddress pages, in (slot, block index) order, the
+	// transactions CountTransactionsByExactAddress counts. It has the same
+	// utxo_address precondition.
+	GetTransactionsByExactAddress(
+		[]byte, // rendered address (Address.String())
+		[]byte, // paymentKey
+		uint8, // credentialTag
+		[]byte, // stakingKey
+		int, // limit
+		int, // offset
+		string, // order (asc|desc)
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) ([]models.Transaction, error)
+
 	// CountTransactionsByPaymentCred returns the total number of
 	// transactions involving the provided payment credential across every
 	// address that carries it, regardless of staking part. paymentScript
@@ -1343,7 +1362,8 @@ type TransactionStore interface {
 		types.Txn,
 	) ([]models.Transaction, error)
 
-	// GetAddressesByCredential retrieves distinct address mappings for a stake credential.
+	// GetAddressesByCredential retrieves the distinct payment credentials of
+	// a stake credential, ordered by the first output paying each.
 	GetAddressesByCredential(
 		uint8, // credentialTag
 		[]byte, // stakingKey
@@ -2258,6 +2278,15 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]lcommon.PoolRegistrationCertificate, error)
 
+	// HasPoolRegistrationByStakeCredential reports whether any retained pool
+	// registration names the stake credential as its reward account or, for
+	// a key credential, as an owner.
+	HasPoolRegistrationByStakeCredential(
+		uint8,
+		[]byte,
+		types.Txn,
+	) (bool, error)
+
 	// GetPool retrieves a pool by its key hash, optionally including inactive pools.
 	GetPool(
 		lcommon.PoolKeyHash,
@@ -2387,6 +2416,26 @@ type MetadataStore interface {
 		uint64, // slot
 		types.Txn,
 	) ([]models.PoolRegistration, error)
+
+	// GetTransactionLedgerContextSlot returns the ledger context slot of a
+	// certified Leios closure transaction, the slot its certificates take
+	// effect at, and false for any other transaction.
+	GetTransactionLedgerContextSlot(
+		uint, // transaction row ID
+		types.Txn,
+	) (uint64, bool, error)
+
+	// GetPoolRetirementsBeforeSlot returns the retirement certificates of the
+	// pool with the given row ID that take effect before slot, newest first.
+	// AddedSlot is the slot each takes effect at: a certified closure's
+	// ledger context slot, as the registration reads rank it. GetPool
+	// carries only a pool's latest retirement, which says nothing about the
+	// pool's state at an earlier certificate.
+	GetPoolRetirementsBeforeSlot(
+		uint, // pool row ID
+		uint64, // slot
+		types.Txn,
+	) ([]models.PoolRetirement, error)
 
 	// GetPoolRegistrationsEffectiveForEpoch retrieves the registration
 	// selected for each pool by the supplied epoch window. It considers the
@@ -2608,6 +2657,17 @@ type MetadataStore interface {
 	// for each active pool, so its cost does not grow with the number of
 	// delegators.
 	GetActivePoolStakeTotal(types.Txn) (uint64, error)
+
+	// GetActiveAccountDepositTotal returns the deposits the registered
+	// stake accounts hold: for each active account, the deposit of its most
+	// recent registration, a certificate in one of the five registering
+	// tables or its active import or genesis baseline. unknown counts the
+	// active accounts whose held deposit is not recorded (no registration,
+	// or a NULL deposit), which total leaves out rather than counting as
+	// zero.
+	GetActiveAccountDepositTotal(
+		types.Txn,
+	) (total uint64, unknown uint64, err error)
 
 	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
 	// reward balances of the active accounts delegated to that pool: the
@@ -2840,6 +2900,15 @@ type MetadataStore interface {
 		lcommon.Blake2b256,
 		types.Txn,
 	) (*models.Datum, error)
+
+	// GetRedeemerData returns the CBOR of redeemer data by the hash of
+	// that data, or nil if no stored redeemer carries it. Plutus data a
+	// transaction passes only as a redeemer argument is in no datum row, so
+	// a datum lookup falls back to this. API storage mode only.
+	GetRedeemerData(
+		lcommon.Blake2b256,
+		types.Txn,
+	) ([]byte, error)
 
 	// GetActiveAccountCredentials returns the stake credentials (tag + key) of
 	// every currently active account. Used by Mithril v2 catch-up
@@ -3316,6 +3385,12 @@ type MetadataStore interface {
 	// HasUnfoldedRewardCreditsThroughEpoch reports whether any applied round
 	// through snapshotEpoch has spendable, unguarded outputs not yet folded.
 	HasUnfoldedRewardCreditsThroughEpoch(uint64, types.Txn) (bool, error)
+
+	// FoldUncreditedRewardOutputsBefore marks folded the spendable, unguarded
+	// outputs of every epoch below beforeEpoch that has no applied round, and
+	// drops the epoch's DRep pending-credit rows. It returns how many epochs it
+	// folded.
+	FoldUncreditedRewardOutputsBefore(uint64, types.Txn) (int, error)
 
 	// AddAppliedRewardCreditRound registers an applied reward round in the
 	// caller's transaction.

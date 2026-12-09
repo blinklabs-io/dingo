@@ -32,7 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	ledgerbyron "github.com/blinklabs-io/gouroboros/ledger/byron"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -351,6 +351,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	}
 	if err := ls.validateForkCandidate(
 		ls.lifecycleContext(), candidate.ancestor, candidate.localTip, blocks,
+		candidate.path,
 	); err != nil {
 		outcome, observationErr = "validation_error", err
 		ls.config.Logger.Warn(
@@ -534,11 +535,13 @@ var errForkCandidateValidationComplete = errors.New(
 // validateForkCandidate validates a suffix against a rollback-only database
 // view rooted at ancestor. Returning the sentinel from the transaction keeps
 // both the honest suffix and the candidate effects out of durable state.
+// path holds the chainsync events of blocks, index for index.
 func (ls *LedgerState) validateForkCandidate(
 	ctx context.Context,
 	ancestor ocommon.Point,
 	localTip ochainsync.Tip,
 	blocks []gledger.Block,
+	path []ChainsyncEvent,
 ) error {
 	if len(blocks) == 0 {
 		return errors.New("fork candidate has no blocks")
@@ -636,7 +639,7 @@ func (ls *LedgerState) validateForkCandidate(
 			ls.setValidationConsensus(txn, &candidate)
 		}
 		stageConsensus()
-		for _, block := range blocks {
+		for i, block := range blocks {
 			if block.SlotNumber() >= currentEpoch.StartSlot+
 				uint64(currentEpoch.LengthInSlots) {
 				var transitionErr error
@@ -650,6 +653,29 @@ func (ls *LedgerState) validateForkCandidate(
 				}
 				epochCache = append(epochCache, currentEpoch)
 				stageConsensus()
+			}
+			// Installing the candidate keeps every admission verdict its
+			// headers carry, and a verdict may have been formed against state
+			// the selected chain added after the fork diverged. Check each such
+			// header again against the ledger view of the intersection.
+			if i < len(path) &&
+				path[i].HeaderCryptoVerificationGeneration != 0 &&
+				block.Era().Id != byron.EraIdByron {
+				if err := ls.verifySelectedBlockHeaderStateWithCache(
+					ctx,
+					block,
+					currentEpoch.EpochId,
+					epochCache,
+					currentEpoch.Nonce,
+					ancestor,
+				); err != nil {
+					return fmt.Errorf(
+						"verify candidate header at slot %d "+
+							"against its intersection: %w",
+						block.SlotNumber(),
+						err,
+					)
+				}
 			}
 			point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
 			var offsets *database.BlockIngestionResult
@@ -859,10 +885,13 @@ func (ls *LedgerState) tickForkCandidateEpoch(
 }
 
 // restampForkHeaderAfterRollback gives a fork header the authorization
-// generation the rollback published. Candidate validation verified the header
-// against the candidate's own state, which is stronger than re-checking it
-// against the rolled-back state, so the stale verdict is replaced rather than
-// recomputed. A header that carries no verdict stays unstamped.
+// generation the rollback published. A fork header's verdict was formed
+// against its fork-relative nonce and operational-certificate counters and
+// against the ledger view of its intersection with the selected chain, and
+// candidate validation repeats the ledger-view check for every fetched header
+// that carries one. The rollback restores that intersection, so the stale
+// verdict is replaced rather than recomputed. A header that carries no verdict
+// stays unstamped and is verified when its block is applied.
 func (ls *LedgerState) restampForkHeaderAfterRollback(
 	forkEvent ChainsyncEvent,
 ) ChainsyncEvent {
@@ -881,7 +910,7 @@ func (ls *LedgerState) recordForkCandidateBodySizes(path []ChainsyncEvent) {
 	sizes := make(map[string]uint64, len(path))
 	for _, event := range path {
 		header := event.BlockHeader
-		if header == nil || header.Era().Id == ledgerbyron.EraIdByron {
+		if header == nil || header.Era().Id == byron.EraIdByron {
 			continue
 		}
 		sizes[string(event.Point.Hash)] = header.BlockBodySize()

@@ -160,6 +160,15 @@ func TestMySQLDeferredIndexDDLUsesPrefixes(t *testing.T) {
 			[]string{"pool_key_hash", "sequence"},
 		),
 	)
+	require.Equal(
+		t,
+		"CREATE INDEX `idx_redeemer_data_hash` ON `redeemer_data` (`hash`(255))",
+		dialect.CreateIndexSQL(
+			"idx_redeemer_data_hash",
+			"redeemer_data",
+			[]string{"hash"},
+		),
+	)
 	require.False(t, dialect.CanDropIndex("idx_redeemer_transaction_id", "redeemer"))
 	require.True(t, dialect.CanDropIndex("idx_utxo_payment_key", "utxo"))
 }

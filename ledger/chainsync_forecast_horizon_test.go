@@ -1353,7 +1353,10 @@ func TestAwaitChainsyncHeaderAdmissionResyncsWhenNoWorkCanAdvanceForecast(
 		lcommon.NewBlake2b256(primary.Tip().Point.Hash),
 		"building",
 	)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	// A context that ends during the admission checks yields its own error,
+	// not the resync, so the deadline only bounds a hang and must not race
+	// the checks on a slow runner.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	got := testutil.RequireReceive(
 		t,
