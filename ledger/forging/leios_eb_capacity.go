@@ -15,6 +15,7 @@
 package forging
 
 import (
+	"errors"
 	"math"
 	"math/big"
 
@@ -271,4 +272,46 @@ func cborHeadSize(n uint64) uint64 {
 	default:
 		return 9
 	}
+}
+
+// LeiosEBCapacityValidator checks the protocol's whole endorser-block capacity.
+// Peer validation applies neither operator caps nor a forging capacity share.
+type LeiosEBCapacityValidator struct {
+	capacity leiosEBCapacity
+}
+
+// NewLeiosEBCapacityValidator creates a validator using the parameters of the
+// announcing block's ledger view.
+func NewLeiosEBCapacityValidator(
+	pparams lcommon.ProtocolParameters,
+) (*LeiosEBCapacityValidator, error) {
+	if _, err := extractPParamsLimits(pparams); err != nil {
+		return nil, errors.Join(eras.ErrIncompatibleProtocolParams, err)
+	}
+	caps, ok := effectiveLeiosEBCaps(leiosEBCaps{}, pparams)
+	if !ok {
+		return nil, errors.New("leios endorser-block capacity unavailable")
+	}
+	return &LeiosEBCapacityValidator{capacity: leiosEBCapacity{caps: caps}}, nil
+}
+
+// AddTransaction accounts for a transaction's serialized block-transaction
+// bytes, declared execution units (including sub-transactions), and resolved
+// top-level non-distinct reference-script bytes. A rejected transaction does
+// not change the running measure.
+func (v *LeiosEBCapacityValidator) AddTransaction(
+	txSize uint64,
+	tx lcommon.Transaction,
+	refScriptBytes uint64,
+) error {
+	exUnits, err := eras.DeclaredExUnits(tx)
+	if err != nil {
+		return err
+	}
+	if !v.capacity.admitMeasured(txSize, leiosEBMeasure{
+		exUnits: exUnits, refScriptBytes: refScriptBytes,
+	}) {
+		return errors.New("leios endorser block exceeds protocol capacity")
+	}
+	return nil
 }

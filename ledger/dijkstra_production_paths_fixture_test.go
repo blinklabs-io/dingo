@@ -729,6 +729,10 @@ func newPathProtocolParameters(
 		Memory: 50_000_000,
 	}
 	pparams.MaxBlockExUnits = pparams.MaxTxExUnits
+	pparams.MaxEndorserBlockTxsSize = 1_000_000
+	pparams.MaxEndorserBlockReferencesSize = 100_000
+	pparams.MaxEndorserBlockExUnits = pparams.MaxTxExUnits
+	pparams.MaxRefScriptSizePerEndorserBlock = 1_000_000
 	pparams.ExecutionCosts = lcommon.ExUnitPrice{
 		MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
 		StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},

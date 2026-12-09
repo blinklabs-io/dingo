@@ -264,6 +264,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			measure forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			var validated *preparedLeiosSelectionTransaction
 			var fault error
