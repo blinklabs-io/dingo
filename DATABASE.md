@@ -5322,7 +5322,17 @@ folds every credit of the credited rounds older than the newest two, 5000
 credits per claim (`compactRewardCredits`), which bounds the unfolded set the
 readers add to about two rounds. A batch can span most of an epoch where blocks
 are near-empty, so folding one chunk per batch would fall behind the credits
-each epoch adds. A rollback clears the folded flags and removes the journal rows of the
+each epoch adds. A round computed at the boundary is credited straight to the
+accounts and records no `reward_credit_round` row, so that fold never reaches
+its outputs; first, the same pass calls `FoldUncreditedRewardOutputsBefore`
+with the newest credited round's epoch. Rounds are applied in epoch order and
+recorded when applied, so an unrecorded epoch below a recorded one was
+credited directly, and the round precomputed for the next boundary is above
+every recorded one. For each such epoch it sets `folded` on the outputs and
+deletes the epoch's `drep_pending_credit` and `drep_expiring_pending_credit`
+rows, which no read adds; no balance changes. Without it those outputs stay
+unfolded for the rest of the chain, and every read that collects the epochs
+holding unfolded credits visits their epochs. A rollback clears the folded flags and removes the journal rows of the
 rounds it passes.
 
 `pparam_update`, certificates, transactions and UTxOs are derived by block

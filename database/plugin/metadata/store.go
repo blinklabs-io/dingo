@@ -3386,6 +3386,12 @@ type MetadataStore interface {
 	// through snapshotEpoch has spendable, unguarded outputs not yet folded.
 	HasUnfoldedRewardCreditsThroughEpoch(uint64, types.Txn) (bool, error)
 
+	// FoldUncreditedRewardOutputsBefore marks folded the spendable, unguarded
+	// outputs of every epoch below beforeEpoch that has no applied round, and
+	// drops the epoch's DRep pending-credit rows. It returns how many epochs it
+	// folded.
+	FoldUncreditedRewardOutputsBefore(uint64, types.Txn) (int, error)
+
 	// AddAppliedRewardCreditRound registers an applied reward round in the
 	// caller's transaction.
 	AddAppliedRewardCreditRound(models.RewardCreditRound, types.Txn) error
