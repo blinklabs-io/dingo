@@ -2234,6 +2234,19 @@ func (f *BlockForger) checkAndForgeProduction(
 		}
 		return fmt.Errorf("failed to build block: %w", err)
 	}
+	// yieldedToIdenticalBlock settles a refused block whose identical copy
+	// the chain already holds as a shared-KES yield. Like the yield to an
+	// already-signed slot above, it counts no selection fallback result: the
+	// producer whose copy the chain adopted counts the slot.
+	yieldedToIdenticalBlock := func(refusal error) bool {
+		if !f.adoptedIdenticalBlock(block, refusal) {
+			return false
+		}
+		leaderSlotMissed = false
+		forgeOutcome = forgeTimingOutcomeSharedKESYielded
+		buildStats.fallbackResult = ""
+		return true
+	}
 	forgeOutcome = forgeTimingOutcomeForged
 	if buildStats.empty {
 		forgeOutcome = forgeTimingOutcomeEmpty
@@ -2268,9 +2281,7 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 		}
 		if validationErr != nil {
-			if f.adoptedIdenticalBlock(block, validationErr) {
-				leaderSlotMissed = false
-				forgeOutcome = forgeTimingOutcomeSharedKESYielded
+			if yieldedToIdenticalBlock(validationErr) {
 				return nil
 			}
 			f.incCouldNotForge()
@@ -2388,9 +2399,7 @@ func (f *BlockForger) checkAndForgeProduction(
 	if altBlockContext != nil {
 		adopted, addErr := f.adoptSiblingBlockSafe(ctx, block, blockCbor)
 		if addErr != nil {
-			if f.adoptedIdenticalBlock(block, addErr) {
-				leaderSlotMissed = false
-				forgeOutcome = forgeTimingOutcomeSharedKESYielded
+			if yieldedToIdenticalBlock(addErr) {
 				return nil
 			}
 			f.incCouldNotForge()
@@ -2414,9 +2423,7 @@ func (f *BlockForger) checkAndForgeProduction(
 			return nil
 		}
 	} else if addErr := f.addBlockSafe(ctx, block, blockCbor); addErr != nil {
-		if f.adoptedIdenticalBlock(block, addErr) {
-			leaderSlotMissed = false
-			forgeOutcome = forgeTimingOutcomeSharedKESYielded
+		if yieldedToIdenticalBlock(addErr) {
 			return nil
 		}
 		f.incCouldNotForge()
@@ -3302,7 +3309,9 @@ type forgeBuildStats struct {
 	// attempt, and when the fallback build itself failed -- that path is
 	// already counted where it happens, because no adoption follows it --
 	// except that a build refused because a shared KES signer already signed
-	// the slot is a yield to the signing producer and is counted nowhere.
+	// the slot is a yield to the signing producer and is counted nowhere. A
+	// refused block whose identical copy the chain holds is the same yield,
+	// so the caller clears its result.
 	fallbackResult string
 }
 

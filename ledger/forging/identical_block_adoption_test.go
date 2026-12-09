@@ -110,6 +110,9 @@ type identicalBlockCase struct {
 	headerOnly bool
 	unshared   bool
 	wantMissed float64
+	// selectionAborts is how many builds abort on a chain move before one
+	// completes, so the slot holds a selection fallback result.
+	selectionAborts int
 }
 
 func identicalBlockCases(block ledger.Block) []identicalBlockCase {
@@ -162,7 +165,12 @@ func newIdenticalBlockForger(
 	return newRetryForger(
 		t,
 		clock.retryTestSlotClock,
-		&retryTestBuilder{block: block, cbor: block.cbor},
+		&retryTestBuilder{
+			block:     block,
+			cbor:      block.cbor,
+			failCount: tc.selectionAborts,
+			err:       errTxValidationSnapshotChanged,
+		},
 		&forgerTestBroadcaster{},
 		func(cfg *ForgerConfig) {
 			cfg.SlotClock = clock
@@ -246,6 +254,60 @@ func TestForgeValidationInterruptedByIdenticalBlockIsNotMissed(t *testing.T) {
 			require.Zero(t, broadcaster.calls, "dropped block was added")
 			requireIdenticalBlockOutcome(t, forger, tc, &logs)
 		})
+	}
+}
+
+// TestForgeRetriedIdenticalBlockCountsNoSelectionFallback covers a slot whose
+// selection was retried before its block was refused: a yield to the identical
+// block on the chain is counted on no selection fallback result, as with any
+// other shared-KES yield, while a rival block still counts the slot lost.
+func TestForgeRetriedIdenticalBlockCountsNoSelectionFallback(t *testing.T) {
+	t.Parallel()
+
+	block := newForgerTestBlock(10, 2)
+	for _, route := range []struct {
+		name      string
+		configure func(*ForgerConfig, landing)
+	}{
+		{
+			name: "add refused",
+			configure: func(cfg *ForgerConfig, land landing) {
+				cfg.BlockBroadcaster = &tipLandingBroadcaster{
+					landing: land,
+					err:     errors.New("chain rejected proposed block"),
+				}
+			},
+		},
+		{
+			name: "validation interrupted",
+			configure: func(cfg *ForgerConfig, land landing) {
+				cfg.BlockValidator = &tipLandingValidator{landing: land}
+			},
+		},
+	} {
+		for _, tc := range identicalBlockCases(block) {
+			tc.selectionAborts = 1
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				var logs bytes.Buffer
+				forger := newIdenticalBlockForger(t, block, tc, &logs,
+					route.configure,
+				)
+
+				_ = forger.checkAndForgeProduction(t.Context())
+
+				requireIdenticalBlockOutcome(t, forger, tc, &logs)
+				if tc.wantMissed == 0 {
+					requireNoFallbackCounted(t, forger)
+					return
+				}
+				require.Equal(t, float64(1), testutil.ToFloat64(
+					forger.metrics.forgeSelectionFallback.WithLabelValues(
+						forgeSelectionResultLost,
+					),
+				), "a slot taken by a rival block is lost")
+			})
+		}
 	}
 }
 
