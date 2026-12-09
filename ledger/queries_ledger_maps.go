@@ -23,8 +23,8 @@ import (
 )
 
 // ledgerMapsReply re-encodes each Go map in a reply with the ledger's map
-// header rule. It walks the []any nesting of the era result wrapper and
-// GetStakeSnapshots' result struct. It is only for maps whose keys, pool ids
+// header rule. It walks the []any nesting of the era result wrapper and the
+// GetStakeSnapshots and GetRewardInfoPools result structs. It is only for maps whose keys, pool ids
 // and UTxO ids, sort the same by encoded bytes, as deterministic CBOR writes
 // them, as by the ledger's Ord; credential-keyed maps need
 // encodeCredentialMap.
@@ -47,6 +47,13 @@ func ledgerMapsValue(value any) (any, error) {
 			ret[i] = conv
 		}
 		return ret, nil
+	case olocalstatequery.RewardInfoPoolsResult:
+		// The result type writes its own one-element era wrapper.
+		pools, err := ledgerMapsValue(v.Pools)
+		if err != nil {
+			return nil, err
+		}
+		return []any{[]any{v.Params, pools}}, nil
 	case olocalstatequery.StakeSnapshotsResult:
 		pools, err := ledgerMapsValue(v.PoolSnapshots)
 		if err != nil {

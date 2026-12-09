@@ -1638,7 +1638,7 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		if !ls.config.StakePoolStateQuery {
 			return nil, fmt.Errorf("unsupported query type: %T", q)
 		}
-		return ls.queryShelleyStakePoolState(ctx, q, txn)
+		return ledgerMapsReply(ls.queryShelleyStakePoolState(ctx, q, txn))
 	case *olocalstatequery.ShelleyLeiosCommitteeQuery:
 		// Only the Leios prototype answers GetLeiosCommittee; elsewhere it is
 		// unsupported like any other query dingo does not implement.
@@ -1653,7 +1653,7 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 	case *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery:
 		return ls.queryShelleyNonMyopicMemberRewards(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
-		return ls.queryShelleyRewardInfoPools(ctx, at, txn)
+		return ledgerMapsReply(ls.queryShelleyRewardInfoPools(ctx, at, txn))
 	case *olocalstatequery.ShelleyConstitutionQuery:
 		return ls.queryShelleyConstitution(ctx, at, txn)
 	case *olocalstatequery.ShelleyDRepStakeDistrQuery:
@@ -1740,19 +1740,6 @@ func (ls *LedgerState) queryShelleyCbor(ctx context.Context, q *olocalstatequery
 	// PoolDistr newtype, whose CBOR is the bare pool map, pinned by
 	// TestQueryShelleyStakeDistribution_ViaGetCBOR and
 	// TestQueryShelleyPoolDistr_ViaGetCBOR.
-	if info, ok := inner.(olocalstatequery.RewardInfoPoolsResult); ok {
-		// The result type marshals with its own one-element wrapper; the
-		// tag-24 content is the bare array(2) of reward params and pools.
-		encoded, err := cbor.Encode(struct {
-			cbor.StructAsArray
-			Params olocalstatequery.RewardParams
-			Pools  map[ledger.Blake2b224]olocalstatequery.RewardInfoPool
-		}{Params: info.Params, Pools: info.Pools})
-		if err != nil {
-			return nil, err
-		}
-		return []any{cbor.Tag{Number: cbor.CborTagCbor, Content: encoded}}, nil
-	}
 	values, ok := inner.([]any)
 	if !ok || len(values) == 0 {
 		return nil, fmt.Errorf(

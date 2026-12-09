@@ -293,3 +293,64 @@ func TestStakeSnapshotsReplyUsesLedgerMapHeader(t *testing.T) {
 	require.NoError(t, err)
 	requireLedgerMapHead(t, encodeReply(t, got), 2, n)
 }
+
+type rewardInfoPoolsRaw struct {
+	cbor.StructAsArray
+	Params cbor.RawMessage
+	Pools  cbor.RawMessage
+}
+
+// GetRewardInfoPools carries a pool-keyed map after its reward parameters,
+// direct and inside GetCBOR.
+func TestRewardInfoPoolsReplyUsesLedgerMapHeader(t *testing.T) {
+	t.Parallel()
+	f := newNonMyopicFixture(t, true)
+	n := ledgerLengthThreshold + 1
+	for _, pool := range poolHashes(n - 2) {
+		seedLiveStakeFixtureWithPledge(
+			t, f.db, pool, repeatedBytes(32, 0xCC), 1_000_000, 1, 0, 0,
+		)
+	}
+
+	got, err := f.ls.Query(t.Context(), rewardInfoPoolsQuery(), QueryPoint{})
+	require.NoError(t, err)
+	var direct []rewardInfoPoolsRaw
+	_, err = cbor.Decode(encodeReply(t, got), &direct)
+	require.NoError(t, err)
+	require.Len(t, direct, 1)
+	requireLedgerMapHead(t, direct[0].Pools, 0, n)
+	require.Len(t, decodeRewardInfoPools(t, got).Pools, n)
+
+	got, err = f.ls.Query(t.Context(), shelleyBlockQuery(
+		&olocalstatequery.ShelleyCborQuery{
+			Query: &olocalstatequery.ShelleyRewardInfoPoolsQuery{},
+		},
+	), QueryPoint{})
+	require.NoError(t, err)
+	values, ok := got.([]any)
+	require.True(t, ok)
+	tag, ok := values[0].(cbor.Tag)
+	require.True(t, ok)
+	content, ok := tag.Content.([]byte)
+	require.True(t, ok)
+	var bare rewardInfoPoolsRaw
+	_, err = cbor.Decode(content, &bare)
+	require.NoError(t, err)
+	requireLedgerMapHead(t, bare.Pools, 0, n)
+}
+
+// The Leios prototype's GetStakePoolState is keyed by pool id.
+func TestStakePoolStateReplyUsesLedgerMapHeader(t *testing.T) {
+	t.Parallel()
+	n := ledgerLengthThreshold + 1
+	ls := newStakePoolStateLedger(t)
+	for _, pool := range poolHashes(n) {
+		seedStakePoolParamsPool(t, ls, pool, 0)
+	}
+	got, err := ls.Query(
+		t.Context(), stakePoolStateQuery(false, nil), QueryPoint{},
+	)
+	require.NoError(t, err)
+	requireLedgerMapHead(t, encodeReply(t, got), 1, n)
+	require.Len(t, runStakePoolState(t, ls, stakePoolStateQuery(false, nil)), n)
+}
