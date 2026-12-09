@@ -64,8 +64,8 @@ func PrototypeVoteMessageBytes(announcingRbHash lcommon.Blake2b256) []byte {
 }
 
 // PrototypeCertificateMessages returns the bare announcing ranking-block hash
-// and its CBOR byte-string encoding. Historical certificate replay accepts
-// both encodings; live votes use only PrototypeVoteMessageBytes.
+// and its CBOR byte-string encoding. Certificate validation accepts both
+// encodings; live votes use only PrototypeVoteMessageBytes.
 func PrototypeCertificateMessages(
 	announcingRbHash lcommon.Blake2b256,
 ) [][]byte {
