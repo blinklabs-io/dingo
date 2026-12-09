@@ -579,23 +579,39 @@ func conwayOverlapProtocolParams(
 	}
 }
 
+// conwayExecutableUPLCVersion returns the UPLC program version a Plutus
+// language accepts at protocol major 10. lang.LanguageVersionV2 and V3 name
+// UPLC 1.1.0 and 1.2.0, which PV10 rejects at decode time for those
+// languages, before the script runs.
+func conwayExecutableUPLCVersion(
+	t *testing.T,
+	version lang.LanguageVersion,
+) lang.LanguageVersion {
+	t.Helper()
+	switch version {
+	case lang.LanguageVersionV1, lang.LanguageVersionV2:
+		return lang.LanguageVersionV1
+	case lang.LanguageVersionV3:
+		return lang.LanguageVersion{1, 1, 0}
+	}
+	t.Fatalf("unsupported Plutus language version %v", version)
+	return lang.LanguageVersion{}
+}
+
 func newConwayOverlapMintScript(
 	t *testing.T,
 	version lang.LanguageVersion,
 ) (lcommon.Script, uint) {
 	t.Helper()
-	uplcVersion := lang.LanguageVersionV1
+	uplcVersion := conwayExecutableUPLCVersion(t, version)
 	parameterCount := 2
 	costModelIndex := uint(0)
 	switch version {
 	case lang.LanguageVersionV2:
 		costModelIndex = 1
 	case lang.LanguageVersionV3:
-		uplcVersion = lang.LanguageVersion{1, 1, 0}
 		parameterCount = 1
 		costModelIndex = 2
-	default:
-		require.Equal(t, lang.LanguageVersionV1, version)
 	}
 	var term syn.Term[syn.DeBruijn] = &syn.Constant{Con: &syn.Unit{}}
 	for range parameterCount {
@@ -916,14 +932,19 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	_, err = cbor.Decode(reconstructionRecord[0], &protocolMajor)
 	require.NoError(t, err)
 	assert.Equal(t, uint(9), protocolMajor)
-	var reconstructedScript []byte
+	var reconstructedScript struct {
+		cbor.StructAsArray
+		Language uint
+		Script   []byte
+	}
 	_, err = cbor.Decode(reconstructionRecord[1], &reconstructedScript)
 	require.NoError(t, err)
-	assert.Equal(t, scriptBytes, reconstructedScript)
+	assert.Equal(t, uint(0), reconstructedScript.Language)
+	assert.Equal(t, scriptBytes, reconstructedScript.Script)
 	var reconstructedBudget []uint64
 	_, err = cbor.Decode(reconstructionRecord[3], &reconstructedBudget)
 	require.NoError(t, err)
-	assert.Equal(t, []uint64{1_000_000, 1_000_000}, reconstructedBudget)
+	assert.Equal(t, []uint64{0, 0}, reconstructedBudget)
 
 	t.Run(
 		"restrictive evaluation is capped by protocol transaction budget",
@@ -1023,6 +1044,161 @@ func (m *mockProducedValidityTx) Produced() []lcommon.Utxo {
 
 func (m *mockProducedValidityTx) IsValid() bool {
 	return m.valid
+}
+
+// cardano-ledger's PlutusFailure context carries the script in the ledger's
+// Plutus script encoding, [language, bytes], and the redeemer's declared ex
+// units, so a node-to-client client can decode and replay it under the same
+// budget. Both failure paths are covered for every language: a script that
+// errors, and one that succeeds but exceeds its declared budget. The declared
+// memory and steps differ, and both differ from the protocol maximum, so a
+// swapped or maximum budget is visible.
+//
+// Not t.Parallel: this test swaps the package-level Conway validation rule sets.
+func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *testing.T) {
+	origAll := conwayUtxoValidationRules
+	origPhase1 := conwayPhase1UtxoValidationRules
+	t.Cleanup(func() {
+		conwayUtxoValidationRules = origAll
+		conwayPhase1UtxoValidationRules = origPhase1
+	})
+	conwayUtxoValidationRules = nil
+	conwayPhase1UtxoValidationRules = nil
+
+	pp := &conway.ConwayProtocolParameters{
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{Major: 10},
+		MaxTxExUnits: lcommon.ExUnits{
+			Memory: 16_500_000,
+			Steps:  10_000_000_000,
+		},
+		CostModels: map[uint][]int64{
+			0: defaultMachineCostModel(t, lang.LanguageVersionV1),
+			1: defaultMachineCostModel(t, lang.LanguageVersionV2),
+			2: defaultMachineCostModel(t, lang.LanguageVersionV3),
+		},
+	}
+	cases := []struct {
+		name     string
+		version  lang.LanguageVersion
+		language uint
+		witness  func(*mockWitnessSet, []byte) lcommon.Script
+	}{
+		{"PlutusV1", lang.LanguageVersionV1, 0, func(w *mockWitnessSet, b []byte) lcommon.Script {
+			s := lcommon.PlutusV1Script(b)
+			w.plutusV1Scripts = []lcommon.PlutusV1Script{s}
+			return s
+		}},
+		{"PlutusV2", lang.LanguageVersionV2, 1, func(w *mockWitnessSet, b []byte) lcommon.Script {
+			s := lcommon.PlutusV2Script(b)
+			w.plutusV2Scripts = []lcommon.PlutusV2Script{s}
+			return s
+		}},
+		{"PlutusV3", lang.LanguageVersionV3, 2, func(w *mockWitnessSet, b []byte) lcommon.Script {
+			s := lcommon.PlutusV3Script(b)
+			w.plutusV3Scripts = []lcommon.PlutusV3Script{s}
+			return s
+		}},
+	}
+	failures := []struct {
+		name     string
+		declared lcommon.ExUnits
+		message  string
+		script   func(*testing.T, lang.LanguageVersion) []byte
+	}{
+		{
+			"execution error",
+			lcommon.ExUnits{Memory: 700_000, Steps: 900_000_000},
+			"error explicitly called",
+			func(t *testing.T, version lang.LanguageVersion) []byte {
+				flatProgram, err := syn.Encode(&syn.Program[syn.DeBruijn]{
+					Version: conwayExecutableUPLCVersion(t, version),
+					Term:    &syn.Error{},
+				})
+				require.NoError(t, err)
+				scriptBytes, err := cbor.Encode(flatProgram)
+				require.NoError(t, err)
+				return scriptBytes
+			},
+		},
+		{
+			"declared budget exceeded",
+			lcommon.ExUnits{Memory: 3, Steps: 5},
+			"script exceeded declared budget",
+			func(t *testing.T, version lang.LanguageVersion) []byte {
+				plutusScript, _ := newConwayOverlapMintScript(t, version)
+				return plutusScript.RawScriptBytes()
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, failure := range failures {
+			t.Run(tc.name+"/"+failure.name, func(t *testing.T) {
+				declared := failure.declared
+				scriptBytes := failure.script(t, tc.version)
+				witnesses := &mockWitnessSet{
+					redeemers: &mockRedeemers{
+						entries: []struct {
+							key lcommon.RedeemerKey
+							val lcommon.RedeemerValue
+						}{{
+							key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint},
+							val: lcommon.RedeemerValue{ExUnits: declared},
+						}},
+					},
+				}
+				plutusScript := tc.witness(witnesses, scriptBytes)
+				assetMint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
+					map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+						lcommon.Blake2b224(plutusScript.Hash()): {
+							cbor.NewByteString([]byte("asset")): big.NewInt(1),
+						},
+					},
+				)
+				tx := &mockConwayFeeTx{
+					mockFeeTx: mockFeeTx{
+						txType:    txTypeAlonzo,
+						witnesses: witnesses,
+					},
+					assetMint: &assetMint,
+				}
+
+				err := ValidateTxConway(tx, 0, newMockLedgerState(), pp)
+				var plutusErr conway.PlutusScriptFailedError
+				require.ErrorAs(t, err, &plutusErr)
+				assert.Contains(t, plutusErr.Err.Error(), failure.message)
+				var reconstructor interface {
+					PlutusFailureReconstruction() ([]byte, error)
+				}
+				require.ErrorAs(t, plutusErr.Err, &reconstructor)
+				reconstruction, err := reconstructor.PlutusFailureReconstruction()
+				require.NoError(t, err)
+				wire, err := base64.StdEncoding.DecodeString(string(reconstruction))
+				require.NoError(t, err)
+				var record []cbor.RawMessage
+				_, err = cbor.Decode(wire, &record)
+				require.NoError(t, err)
+				require.Len(t, record, 5)
+				var scriptField struct {
+					cbor.StructAsArray
+					Language uint
+					Script   []byte
+				}
+				_, err = cbor.Decode(record[1], &scriptField)
+				require.NoError(t, err, "script must be [language, bytes]")
+				assert.Equal(t, tc.language, scriptField.Language)
+				assert.Equal(t, scriptBytes, scriptField.Script)
+				var exUnits []int64
+				_, err = cbor.Decode(record[3], &exUnits)
+				require.NoError(t, err)
+				assert.Equal(
+					t,
+					[]int64{declared.Memory, declared.Steps},
+					exUnits,
+					"ex units must be the redeemer's declared [memory, steps]",
+				)
+			})
+		}
+	}
 }
 
 // TestInvalidPlutusTxInfoUsesBodyOutputs exercises production phase-2

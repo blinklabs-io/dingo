@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -351,4 +352,42 @@ func TestValidateTxConwayAttachesValueNotConservedDetail(t *testing.T) {
 	require.ErrorAs(t, err, &value)
 	assert.Equal(t, big.NewInt(10_000_000), value.Consumed.Coin)
 	assert.Equal(t, big.NewInt(12_200_000), value.Produced.Coin)
+}
+
+func TestValidateTxConwayAttachesScriptIntegrityPreimage(t *testing.T) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	// A witness datum with no redeemers: the preimage is the empty redeemer
+	// map, the datum list as submitted, and an empty language-view map.
+	datums := []byte{0x81, 0x18, 0x2a}
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{cbor.RawMessage(
+				rejectionTestOutputCbor(t, owner, 9_800_000, nil),
+			)},
+			2:  uint64(200_000),
+			11: bytes.Repeat([]byte{0x11}, 32),
+		},
+		map[uint]any{4: cbor.RawMessage(datums)},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 11
+	err = ValidateTxConway(tx, 0, ls, pp)
+	var mismatch lcommon.ScriptDataHashMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	var detail *ScriptIntegrityHashMismatchError
+	require.ErrorAs(t, err, &detail)
+	assert.Equal(t, uint(11), detail.ProtocolMajor)
+	expected := slices.Concat([]byte{0xa0}, datums, []byte{0xa0})
+	assert.Equal(t, expected, detail.Preimage)
+	assert.Equal(t, mismatch.Computed, lcommon.Blake2b256Hash(detail.Preimage))
 }

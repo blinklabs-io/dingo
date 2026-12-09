@@ -753,6 +753,69 @@ func (ls *LedgerState) CurrentTxSizeLimit() (uint, uint, bool) {
 	return eraID, maxSize, known
 }
 
+// CheckTxExUnits applies the current era's ExUnitsTooBigUTxO rule to tx with
+// the current protocol parameters, and returns that rule's failure alone. It
+// returns nil for a transaction of any other era, when the current era has no
+// transaction validator or Dijkstra validation is skipped, for an era before
+// Alonzo, and whenever the rule fails for another reason, such as parameters
+// of the wrong type, so the ledger reports those itself.
+func (ls *LedgerState) CheckTxExUnits(
+	txEraId uint,
+	tx lcommon.Transaction,
+) error {
+	consensusState := ls.loadConsensusSnapshot()
+	validationEra := consensusState.currentEra
+	if txEraId != validationEra.Id {
+		return nil
+	}
+	if validationEra.ValidateTxFunc == nil ||
+		ls.skipDijkstraTxValidation(validationEra.Id) {
+		return nil
+	}
+	var rule lcommon.UtxoValidationRuleFunc
+	switch validationEra.Id {
+	case alonzo.EraIdAlonzo:
+		rule = alonzo.UtxoValidateExUnitsTooBigUtxo
+	case babbage.EraIdBabbage:
+		rule = babbage.UtxoValidateExUnitsTooBigUtxo
+	case conway.EraIdConway:
+		rule = conway.UtxoValidateExUnitsTooBigUtxo
+	case dijkstra.EraIdDijkstra:
+		rule = dijkstra.UtxoValidateExUnitsTooBigUtxo
+	default:
+		return nil
+	}
+	pparams := consensusState.currentPParams
+	// A typed-nil value passes the rule's type assertion and the rule then
+	// dereferences it; leave such parameters for the ledger to report.
+	if typedNilExUnitsPParams(pparams) {
+		return nil
+	}
+	// The rule reads only tx and the parameters, not the slot or ledger state.
+	err := rule(tx, 0, nil, pparams)
+	if exErr, ok := errors.AsType[alonzo.ExUnitsTooBigUtxoError](err); ok {
+		return exErr
+	}
+	return nil
+}
+
+// typedNilExUnitsPParams reports whether pparams is a nil pointer of a type
+// an ExUnitsTooBigUTxO rule accepts.
+func typedNilExUnitsPParams(pparams lcommon.ProtocolParameters) bool {
+	switch pp := pparams.(type) {
+	case *alonzo.AlonzoProtocolParameters:
+		return pp == nil
+	case *babbage.BabbageProtocolParameters:
+		return pp == nil
+	case *conway.ConwayProtocolParameters:
+		return pp == nil
+	case *dijkstra.DijkstraProtocolParameters:
+		return pp == nil
+	default:
+		return false
+	}
+}
+
 // eraMaxTxSize returns MaxTxSize from pparams only when they are the type the
 // era's transaction validation accepts. Any other type fails that validation
 // before a size rule could accept the transaction, so no limit is reported.
