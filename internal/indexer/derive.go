@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"slices"
 	"strconv"
 
@@ -600,6 +601,7 @@ func (d *Deriver) successorEpoch(
 		DelegatorInactivityOn:    d.cfg.DelegatorInactivityEnabled,
 		CurrentBoundarySPOState:  spo,
 		DeferRatification:        true,
+		TallyUnevaluated:         true,
 		BoundarySPOStateDeferred: dijkstra,
 		PendingTreasuryDonations: donations,
 	})
@@ -616,6 +618,9 @@ func (d *Deriver) successorEpoch(
 			return err
 		}
 		if err := d.saveDRepStakeSnapshot(txn, decision); err != nil {
+			return err
+		}
+		if err := d.saveRatifyTallies(txn, out.Ratification, decision); err != nil {
 			return err
 		}
 		_, err = out.Ratification.Apply(ctx, decision, txn)
@@ -696,6 +701,72 @@ func (d *Deriver) successorEpoch(
 		return fmt.Errorf("capture epoch %d snapshot: %w", newEpoch, err)
 	}
 	return nil
+}
+
+// saveRatifyTallies records the tally of each active proposal at the
+// boundary and RATIFY's verdict on the ones it evaluated, which the LedgerDB
+// does not keep.
+func (d *Deriver) saveRatifyTallies(
+	txn *database.Txn,
+	plan *governance.RatificationPlan,
+	decision *governance.RatificationDecision,
+) error {
+	store, ok := d.adapterMetadata().(metadata.GovernanceRatifyTallyStore)
+	if !ok {
+		return errors.New("indexer metadata store cannot record ratify tallies")
+	}
+	tallies := make([]metadata.GovernanceRatifyTally, len(decision.Tallies))
+	for i, r := range decision.Tallies {
+		t, dec := r.Tally, r.Decision
+		tallies[i] = metadata.GovernanceRatifyTally{
+			ProposalID: r.ProposalID,
+			Evaluated:  r.Evaluated,
+			Accepted:   r.Accepted,
+			Reason:     r.Reason,
+			DRep: ratifyGroupTally(
+				t.DRepYesStake, t.DRepNoStake, t.DRepAbstainStake,
+				t.DRepTotalStake, dec.DRepThreshold, dec.DRepApproved,
+			),
+			SPO: ratifyGroupTally(
+				t.SPOYesStake, t.SPONoStake, t.SPOAbstainStake,
+				t.SPOTotalStake, dec.SPOThreshold, dec.SPOApproved,
+			),
+			CC: ratifyGroupTally(
+				nonNegative(t.CCYesCount), nonNegative(t.CCNoCount),
+				nonNegative(t.CCAbstainCount), nonNegative(t.CCTotalCount),
+				dec.CCThreshold, dec.CCApproved,
+			),
+		}
+	}
+	return store.SaveGovernanceRatifyTallies(
+		plan.Epoch(), plan.BoundarySlot(), tallies, txn.Metadata(),
+	)
+}
+
+// ratifyGroupTally is one voter group's tally row. The denominator is the
+// total less abstentions, saturating at zero as RATIFY's ratio does.
+func ratifyGroupTally(
+	yes, no, abstain, total uint64,
+	threshold *big.Rat,
+	met bool,
+) metadata.GovernanceRatifyGroupTally {
+	g := metadata.GovernanceRatifyGroupTally{
+		Yes: yes, No: no, Abstain: abstain, Met: met,
+	}
+	if total > abstain {
+		g.Denominator = total - abstain
+	}
+	if threshold != nil {
+		g.Threshold = threshold.RatString()
+	}
+	return g
+}
+
+func nonNegative(n int) uint64 {
+	if n < 0 {
+		return 0
+	}
+	return uint64(n)
 }
 
 // saveDRepStakeSnapshot records the DRep stake distribution the boundary's

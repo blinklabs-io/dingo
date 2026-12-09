@@ -125,6 +125,11 @@ type EpochInput struct {
 	// fallback reads mark[NewEpoch], which the boundary writes later in the
 	// same transaction, so a later read would see rows RATIFY must not.
 	DeferRatification bool
+	// TallyUnevaluated also tallies each active proposal RATIFY does not
+	// hold to its thresholds, for RatificationDecision.Tallies. RATIFY reads
+	// none of these tallies, so a caller that does not record them leaves
+	// it unset and pays nothing for them.
+	TallyUnevaluated bool
 	// BoundarySPOStateDeferred lets DeferRatification defer without
 	// CurrentBoundarySPOState: the caller computes mark[NewEpoch] after the
 	// boundary and sets it with RatificationPlan.SetBoundarySPOState before
@@ -652,8 +657,40 @@ type RatificationDecision struct {
 	Expired             []*models.GovernanceProposal
 	ActiveProposalCount int
 	BoundarySnapshot    *models.GovernanceBoundarySnapshot
-	activeProposals     []models.GovernanceProposal
+	// Tallies holds, in RATIFY's order, the tally and verdict of every
+	// proposal RATIFY held to its thresholds and, when
+	// EpochInput.TallyUnevaluated was set, the tally of every other active
+	// proposal with the reason RATIFY did not evaluate it.
+	Tallies         []ProposalRatification
+	activeProposals []models.GovernanceProposal
 }
+
+// ProposalRatification is one proposal's RATIFY evaluation at a boundary.
+type ProposalRatification struct {
+	ProposalID  uint
+	TxHash      []byte
+	ActionIndex uint32
+	Tally       ProposalTally
+	// Evaluated reports whether RATIFY held the proposal to its
+	// thresholds; Decision is the zero value when it did not.
+	Evaluated bool
+	Decision  RatifyDecision
+	// Accepted reports whether RATIFY accepted the proposal: the
+	// thresholds were met and its enactment precondition held.
+	Accepted bool
+	// Reason is why RATIFY did not accept the proposal, empty when it did.
+	Reason string
+}
+
+// Why RATIFY did not hold an active proposal to its thresholds.
+const (
+	RatifySkipParentNotRoot = "parent is not the purpose's enacted root"
+	RatifySkipUndecodable   = "governance action does not decode"
+	RatifySkipDelayed       = "delayed by an action accepted earlier at this boundary"
+	// RatifyEnactmentPrecondition is the reason for a proposal that met
+	// its thresholds but whose enactment precondition failed.
+	RatifyEnactmentPrecondition = "enactment precondition failed"
+)
 
 // decideRatification computes the RATIFY and EXPIRY verdicts for the boundary
 // into in.NewEpoch without writing: every read goes through in.Txn, so the
@@ -937,7 +974,27 @@ func decideRatification(
 		bootstrapped     bool
 		activeKeys       map[string]struct{}
 	)
-	for _, proposal := range stillActive {
+	recordUnevaluated := func(
+		proposal *models.GovernanceProposal,
+		reason string,
+	) error {
+		if !in.TallyUnevaluated {
+			return nil
+		}
+		tally, err := TallyProposal(ctx, tallyCtx, proposal)
+		if err != nil {
+			return fmt.Errorf("tally unevaluated proposal: %w", err)
+		}
+		verdicts.Tallies = append(verdicts.Tallies, ProposalRatification{
+			ProposalID:  proposal.ID,
+			TxHash:      slices.Clone(proposal.TxHash),
+			ActionIndex: proposal.ActionIndex,
+			Tally:       *tally,
+			Reason:      reason,
+		})
+		return nil
+	}
+	for i, proposal := range stillActive {
 		actionType := lcommon.GovActionType(proposal.ActionType)
 		purpose := govActionPurposeOf(actionType)
 
@@ -979,6 +1036,11 @@ func decideRatification(
 					}
 				}
 			}
+			if err := recordUnevaluated(
+				proposal, RatifySkipParentNotRoot,
+			); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -1012,6 +1074,11 @@ func decideRatification(
 					"governance",
 				)
 			}
+			if err := recordUnevaluated(
+				proposal, RatifySkipUndecodable,
+			); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		var parameterChange lcommon.ParameterChangeGovAction
@@ -1032,6 +1099,11 @@ func decideRatification(
 						"governance",
 					)
 				}
+				if err := recordUnevaluated(
+					proposal, RatifySkipUndecodable,
+				); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			parameterChange = a
@@ -1051,6 +1123,15 @@ func decideRatification(
 			CCQuorum:              ccQuorum,
 			MajorVersion:          majorVersion,
 			CommitteeNoConfidence: ccInNoConfidence,
+		})
+		verdicts.Tallies = append(verdicts.Tallies, ProposalRatification{
+			ProposalID:  proposal.ID,
+			TxHash:      slices.Clone(proposal.TxHash),
+			ActionIndex: proposal.ActionIndex,
+			Tally:       *tally,
+			Evaluated:   true,
+			Decision:    decision,
+			Reason:      decision.FailureReason,
 		})
 		if !decision.Ratified {
 			continue
@@ -1073,6 +1154,8 @@ func decideRatification(
 					"epoch", in.NewEpoch,
 				)
 			}
+			last := &verdicts.Tallies[len(verdicts.Tallies)-1]
+			last.Reason = RatifyEnactmentPrecondition
 			continue
 		}
 		// Per CIP-1694, the deposit is returned at enactment (or
@@ -1083,6 +1166,7 @@ func decideRatification(
 		proposal.RatifiedEpoch = &ratifiedEpoch
 		proposal.RatifiedSlot = &ratifiedSlot
 		verdicts.Ratified = append(verdicts.Ratified, proposal)
+		verdicts.Tallies[len(verdicts.Tallies)-1].Accepted = true
 		if purpose == purposeParameterChange {
 			ratificationPParams, err = stageRatifiedParameterChange(
 				ratificationPParams,
@@ -1123,6 +1207,13 @@ func decideRatification(
 		// pass; only non-delaying actions keep the pass going.
 		if isDelayingActionPurpose(purpose) {
 			verdicts.BoundarySnapshot.Delayed = true
+			for _, rest := range stillActive[i+1:] {
+				if err := recordUnevaluated(
+					rest, RatifySkipDelayed,
+				); err != nil {
+					return nil, err
+				}
+			}
 			break
 		}
 	}

@@ -41,6 +41,15 @@ type RatifyDecision struct {
 	SPOApproved   bool
 	CCApproved    bool
 	FailureReason string
+	// DRepThreshold, SPOThreshold and CCThreshold are the ratios each
+	// group's yes ratio was held to. A nil threshold means the group does
+	// not gate the action: it has no threshold for the action type, or, for
+	// DReps, bootstrap waives it. CCThreshold is the committee quorum
+	// whenever the action needs committee approval, including when the
+	// committee fails for being absent, in no confidence or undersized.
+	DRepThreshold *big.Rat
+	SPOThreshold  *big.Rat
+	CCThreshold   *big.Rat
 }
 
 // RatifyInputs is the decoded-action-aware shape callers pass to
@@ -133,6 +142,9 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 	drepThreshold := getDRepThreshold(
 		actionType, in.PParams, in.ParameterChange, committeePresent,
 	)
+	if !inBootstrap && drepThreshold != nil {
+		decision.DRepThreshold = drepThreshold
+	}
 	if inBootstrap || drepThreshold == nil || drepThreshold.Sign() == 0 {
 		decision.DRepApproved = true
 	} else {
@@ -146,6 +158,7 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 	spoThreshold := getSPOThreshold(
 		actionType, in.PParams, in.ParameterChange, committeePresent,
 	)
+	decision.SPOThreshold = spoThreshold
 	if spoThreshold == nil || spoThreshold.Sign() == 0 {
 		decision.SPOApproved = true
 	} else {
@@ -156,6 +169,9 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 	// CC approval: skipped entirely for NoConfidence and UpdateCommittee.
 	// For other actions, require the CC to be seated (!noConfidence),
 	// satisfy the minimum committee size, and meet quorum.
+	if needsCCApproval(actionType) {
+		decision.CCThreshold = in.CCQuorum
+	}
 	switch {
 	case !needsCCApproval(actionType):
 		decision.CCApproved = true
