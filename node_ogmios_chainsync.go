@@ -46,6 +46,9 @@ type ogmiosChainState interface {
 // ogmiosChain adapts the ledger state to Ogmios chain synchronization.
 type ogmiosChain struct {
 	state ogmiosChainState
+	// byronEpochSlots is the Byron epoch length of the network, or zero for
+	// the mainnet's.
+	byronEpochSlots uint64
 }
 
 // ogmiosAppliedPoll is how often a cursor re-checks whether the ledger has
@@ -103,6 +106,7 @@ func (c ogmiosChain) cursorFrom(
 	}
 	return &ogmiosCursor{
 		state: c.state, iter: iter, cancel: cancel, at: point,
+		byronEpochSlots: c.byronEpochSlots,
 	}, nil
 }
 
@@ -112,7 +116,8 @@ type ogmiosCursor struct {
 	cancel context.CancelFunc
 	// at is the last point the client was told of, or the point it started
 	// from. Its connection calls Next from one goroutine at a time.
-	at ocommon.Point
+	at              ocommon.Point
+	byronEpochSlots uint64
 }
 
 func (c *ogmiosCursor) Close() {
@@ -161,7 +166,11 @@ func (c *ogmiosCursor) Next(ctx context.Context) (ogmios.ChainEvent, error) {
 				"decode block at slot %d: %w", next.Point.Slot, err,
 			)
 		}
-		return ogmios.ChainEvent{Block: block, Tip: tip}, nil
+		return ogmios.ChainEvent{
+			Block:           block,
+			Tip:             tip,
+			ByronEpochSlots: c.byronEpochSlots,
+		}, nil
 	}
 }
 

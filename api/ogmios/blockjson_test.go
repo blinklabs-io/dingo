@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/immutable"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
@@ -75,7 +76,7 @@ func byronPreprodBlock(t *testing.T, index int) gledger.Block {
 // which must be the encoding of each block transaction in block order.
 func assertEncodedBlock(t *testing.T, block gledger.Block, expected string) {
 	t.Helper()
-	encoded, err := encodeBlock(block)
+	encoded, err := encodeBlock(block, byron.ByronSlotsPerEpoch)
 	require.NoError(t, err)
 	txs, ok := encoded["transactions"]
 	if ok {
@@ -618,7 +619,7 @@ func TestEncodeBlockDijkstraWithoutTransactions(t *testing.T) {
 	}`)
 }
 
-func TestEncodeBlockRefusesDijkstraTransactions(t *testing.T) {
+func TestEncodeBlockEncodesDijkstraTransactions(t *testing.T) {
 	t.Parallel()
 	tx := consensusGenTx(t, "GenTx_Dijkstra", dijkstra.EraIdDijkstra)
 	dtx, ok := tx.(*dijkstra.DijkstraTransaction)
@@ -627,16 +628,23 @@ func TestEncodeBlockRefusesDijkstraTransactions(t *testing.T) {
 		WithTransactions(*dtx).
 		Build()
 	require.NoError(t, err)
-	_, err = encodeBlock(block)
-	require.ErrorContains(t, err, "unsupported transaction era 7")
+	encoded, err := encodeBlock(block, byron.ByronSlotsPerEpoch)
+	require.NoError(t, err)
+	assertJSON(t, `[{
+	  "id": "3da9a3b38dce0e87ca4a88f3328caac7a970cf9ac40424cde2b675768d11f11b",
+	  "spends": "inputs",
+	  "inputs": [],
+	  "fee": {"ada": {"lovelace": 0}},
+	  "signatories": []
+	}]`, encoded["transactions"])
 }
 
 func TestEncodeBlockRejectsNil(t *testing.T) {
 	t.Parallel()
-	_, err := encodeBlock(nil)
+	_, err := encodeBlock(nil, byron.ByronSlotsPerEpoch)
 	require.Error(t, err)
 	var typedNil *conway.ConwayBlock
-	_, err = encodeBlock(typedNil)
+	_, err = encodeBlock(typedNil, byron.ByronSlotsPerEpoch)
 	require.Error(t, err)
 }
 

@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 )
 
 // ChainPoint is a point on the chain. The zero value is not a valid point:
@@ -52,10 +53,21 @@ type ChainTip struct {
 type ChainEvent struct {
 	// Block is set for a roll-forward.
 	Block gledger.Block
+	// ByronEpochSlots is the number of slots in a Byron epoch on this
+	// network, which a Byron block's slot is counted in. Zero means the
+	// mainnet length.
+	ByronEpochSlots uint64
 	// RollBackTo is the point a roll-backward returns to; it is read only
 	// when Block is nil.
 	RollBackTo ChainPoint
 	Tip        ChainTip
+}
+
+func (e ChainEvent) byronEpochSlots() uint64 {
+	if e.ByronEpochSlots == 0 {
+		return byron.ByronSlotsPerEpoch
+	}
+	return e.ByronEpochSlots
 }
 
 // ChainSource supplies chain cursors.
@@ -233,7 +245,9 @@ func (c *chainSync) nextBlock(
 			"tip":       encodeChainTip(event.Tip),
 		}, nil
 	}
-	block, err := encodeBlock(event.Block)
+	block, err := encodeBlock(
+		event.Block, event.byronEpochSlots(),
+	)
 	if err != nil {
 		return nil, internalError(err)
 	}

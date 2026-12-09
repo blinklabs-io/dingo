@@ -21,6 +21,7 @@ import (
 	"slices"
 
 	"github.com/blinklabs-io/dingo/api/ogmios"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -50,7 +51,10 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 	}
 	if n.ledgerState != nil {
 		deps.Ledger = ogmiosLedger{state: n.ledgerState}
-		deps.Chain = ogmiosChain{state: n.ledgerState}
+		deps.Chain = ogmiosChain{
+			state:           n.ledgerState,
+			byronEpochSlots: ogmiosByronEpochSlots(n.config.cardanoNodeConfig),
+		}
 	}
 	if n.mempool != nil && n.ledgerState != nil && n.eventBus != nil {
 		deps.MempoolMonitor = ogmiosMempool{
@@ -198,4 +202,17 @@ func sameMempoolSnapshot(a, b ogmios.MempoolSnapshot) bool {
 		b.Transactions,
 		func(x, y ogmios.MempoolTransaction) bool { return x.ID == y.ID },
 	)
+}
+
+// ogmiosByronEpochSlots is the Byron epoch length of a network, 10 * k from
+// its Byron genesis, or zero when it has none.
+func ogmiosByronEpochSlots(cfg *cardano.CardanoNodeConfig) uint64 {
+	if cfg == nil || cfg.ByronGenesis() == nil {
+		return 0
+	}
+	k := cfg.ByronGenesis().ProtocolConsts.K
+	if k <= 0 {
+		return 0
+	}
+	return uint64(k) * 10
 }

@@ -44,8 +44,12 @@ const byronBlockSignatureHeavy = 2
 
 // encodeBlock renders block as the Ogmios v7.0.0 `Block` schema
 // (cardano.json#/definitions/Block), key for key as Ogmios does. It returns an
-// error rather than an approximation for anything it cannot reproduce.
-func encodeBlock(block gledger.Block) (map[string]any, error) {
+// error rather than an approximation for anything it cannot reproduce. A Byron
+// main block's slot is counted in epochs of byronEpochSlots slots.
+func encodeBlock(
+	block gledger.Block,
+	byronEpochSlots uint64,
+) (map[string]any, error) {
 	if block == nil || reflect.ValueOf(block).IsNil() {
 		return nil, errors.New("nil block")
 	}
@@ -53,7 +57,7 @@ func encodeBlock(block gledger.Block) (map[string]any, error) {
 	case *byron.ByronEpochBoundaryBlock:
 		return encodeByronBoundaryBlock(b)
 	case *byron.ByronMainBlock:
-		return encodeByronMainBlock(b)
+		return encodeByronMainBlock(b, byronEpochSlots)
 	case *shelley.ShelleyBlock:
 		if b.BlockHeader == nil {
 			return nil, errors.New("block has no header")
@@ -250,6 +254,7 @@ func encodeByronBoundaryBlock(
 // block's CBOR.
 func encodeByronMainBlock(
 	block *byron.ByronMainBlock,
+	epochSlots uint64,
 ) (map[string]any, error) {
 	header := block.BlockHeader
 	if header == nil {
@@ -275,7 +280,7 @@ func encodeByronMainBlock(
 	if err != nil {
 		return nil, err
 	}
-	slot, err := header.SlotNumberWithEpochLength(byron.ByronSlotsPerEpoch)
+	slot, err := header.SlotNumberWithEpochLength(epochSlots)
 	if err != nil {
 		return nil, fmt.Errorf("byron slot: %w", err)
 	}

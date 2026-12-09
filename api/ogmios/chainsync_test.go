@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	"github.com/gorilla/websocket"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -601,4 +603,43 @@ func TestWebSocketFindIntersectionDuringNextBlockIsRefused(t *testing.T) {
 	reply = readReply(t, conn)
 	require.JSONEq(t, `5`, string(reply["id"]))
 	require.Contains(t, string(reply["result"]), "intersection")
+}
+
+// A Byron main block's slot is its epoch times the network's epoch length
+// plus its slot in the epoch.
+func TestChainSyncByronSlotsUseTheNetworksEpochLength(t *testing.T) {
+	t.Parallel()
+	block := gouroborosBlock(
+		t, "internal/testdata/byron_block.hex", gledger.BlockTypeByronMain,
+	)
+	byronBlock, ok := block.(*byron.ByronMainBlock)
+	require.True(t, ok)
+	id := byronBlock.BlockHeader.ConsensusData.SlotId
+	require.NotZero(t, id.Epoch, "a block past the first epoch tells the lengths apart")
+
+	for _, length := range []uint64{0, byron.ByronSlotsPerEpoch, 4320} {
+		source := &fakeChain{prefill: []ChainEvent{
+			{Block: block, ByronEpochSlots: length},
+		}}
+		s := newChainSession(t, source)
+		s.call("nextBlock", "") // the initial roll-backward
+		var reply struct {
+			Result struct {
+				Block struct {
+					Slot uint64 `json:"slot"`
+				} `json:"block"`
+			} `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(
+			[]byte(s.call("nextBlock", "")), &reply,
+		))
+		expected := length
+		if expected == 0 {
+			expected = byron.ByronSlotsPerEpoch
+		}
+		require.Equal(
+			t, id.Epoch*expected+id.Slot, reply.Result.Block.Slot,
+			"epoch length %d", length,
+		)
+	}
 }

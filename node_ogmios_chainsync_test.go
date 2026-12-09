@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/api/ogmios"
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -267,4 +268,22 @@ func TestOgmiosChainIntersect(t *testing.T) {
 	)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ogmios.ErrNoIntersection)
+}
+
+func TestOgmiosByronEpochSlotsFollowsTheByronGenesis(t *testing.T) {
+	t.Parallel()
+	require.Zero(t, ogmiosByronEpochSlots(nil), "no config")
+	for network, k := range map[string]uint64{
+		"mainnet": 2160,
+		"preprod": 2160,
+		"preview": 432,
+	} {
+		cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+			cardano.EmbeddedConfigPath(network),
+			network,
+			cardano.EmbeddedConfigFS,
+		)
+		require.NoError(t, err, network)
+		require.Equal(t, 10*k, ogmiosByronEpochSlots(cfg), network)
+	}
 }
