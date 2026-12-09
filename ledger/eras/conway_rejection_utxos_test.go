@@ -16,6 +16,7 @@ package eras
 
 import (
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -146,6 +147,17 @@ func TestConwayRuleFailureDetail_TranslationYieldsToEarlierGuard(t *testing.T) {
 	proposal := cbor.RawMessage(proposalTestProcedure(
 		t, proposalTestAccount(0xe0, 0x01), []any{6},
 	))
+	// A committee hot key voting yes on one action, built by hand because a
+	// CBOR map keyed by arrays has no Go map form.
+	voter, err := cbor.Encode([]any{0, rejectionTestHash28(0x66).Bytes()})
+	require.NoError(t, err)
+	actionId, err := cbor.Encode([]any{make([]byte, 32), uint64(0)})
+	require.NoError(t, err)
+	vote, err := cbor.Encode([]any{1, nil})
+	require.NoError(t, err)
+	votes := cbor.RawMessage(slices.Concat(
+		[]byte{0xa1}, voter, []byte{0xa1}, actionId, vote,
+	))
 	donation := conway.TreasuryDonationWithPlutusV1V2Error{
 		Donation:      7,
 		PlutusVersion: "PlutusV1",
@@ -155,6 +167,14 @@ func TestConwayRuleFailureDetail_TranslationYieldsToEarlierGuard(t *testing.T) {
 		cause error
 		extra map[uint]any
 	}{
+		"donation behind voting procedures": {
+			donation,
+			map[uint]any{19: votes, 22: uint64(7)},
+		},
+		"inline datum behind voting procedures": {
+			inline,
+			map[uint]any{19: votes},
+		},
 		"donation behind proposal procedures": {
 			donation,
 			map[uint]any{
