@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
 
@@ -56,6 +57,44 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 	}
 	if e, ok := errors.AsType[*eras.MissingVKeyWitnessesError](cause); ok {
 		return conwayUtxowMissingVKeyWitnesses(e.KeyHashes), true, nil
+	}
+	if e, ok := errors.AsType[*eras.TranslationError](cause); ok {
+		if failure, ok := conwayCollectErrors(e); ok {
+			return failure, true, nil
+		}
+	}
+	if e, ok := errors.AsType[*eras.SupplementalDatumsError](cause); ok {
+		if rejected, ok := errorValue[lcommon.NotAllowedSupplementalDatumsError](e.Err); ok {
+			// The rejected datum hashes, then the accepted ones.
+			return conwayUtxowFailure(
+				gledger.ConwayUtxowNotAllowedSupplementalDatums,
+				ledgerSet(datumHashItems(rejected.DatumHashes)),
+				ledgerSet(datumHashItems(e.Acceptable)),
+			), true, nil
+		}
+	}
+	if e, ok := errors.AsType[*eras.MissingRedeemerError](cause); ok {
+		if missing, ok := errorValue[lcommon.MissingRedeemerForScriptError](e.Err); ok {
+			// [(PlutusPurpose AsItem, ScriptHash)]: the purpose is its tag
+			// and item.
+			return conwayUtxowFailure(
+				gledger.ConwayUtxowMissingRedeemers,
+				ledgerList([]any{[]any{
+					[]any{uint(e.Tag), e.Item},
+					missing.ScriptHash.Bytes(),
+				}}),
+			), true, nil
+		}
+	}
+	if e, ok := errors.AsType[*eras.CollateralValueError](cause); ok {
+		value, err := ledgerValue(e.Value, "collateral value")
+		if err != nil {
+			return nil, true, err
+		}
+		return conwayUtxoFailure([]any{
+			gledger.ConwayUtxoCollateralContainsNonADA,
+			value,
+		}), true, nil
 	}
 	if e, ok := errors.AsType[*eras.ValueNotConservedError](cause); ok {
 		consumed, err := ledgerValue(e.Consumed, "consumed value")
@@ -255,7 +294,7 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			e.MaxSize,
 		}, true, nil
 	}
-	return nil, false, nil
+	return conwayCertsGovFailure(cause)
 }
 
 func conwayUtxowFailure(constructor int, fields ...any) []any {
@@ -604,4 +643,65 @@ func ledgerList(items []any) any {
 func ledgerSet(items []any) any {
 	set := cbor.NewSetType(items, true)
 	return &set
+}
+
+// datumHashItems returns datum hashes, already in ascending byte order, as
+// set items.
+func datumHashItems(hashes []lcommon.Blake2b256) []any {
+	items := make([]any, 0, len(hashes))
+	for _, hash := range hashes {
+		items = append(items, hash.Bytes())
+	}
+	return items
+}
+
+// Tags from Alonzo/Plutus/Context.hs (CollectError), Conway/TxInfo.hs
+// (ConwayContextError), Babbage/TxInfo.hs (BabbageContextError) and
+// Cardano/Ledger/Plutus/TxInfo.hs (TxOutSource).
+const (
+	conwayUtxosCollectErrors              = 1
+	collectErrorBadTranslation            = 3
+	conwayContextBabbageContextError      = 8
+	conwayContextTreasuryDonation         = 14
+	babbageContextInlineDatumsUnsupported = 4
+	txOutSourceInput                      = 0
+	txOutSourceOutput                     = 1
+)
+
+// conwayCollectErrors encodes a script-context failure as the UTXOS
+// CollectErrors the node reports: a single BadTranslation, since
+// scriptsWithContextFromLedgerTxInfoWithResult (Alonzo/Plutus/Evaluate.hs)
+// builds no further script context once one has failed.
+func conwayCollectErrors(e *eras.TranslationError) (any, bool) {
+	var contextError []any
+	if donation, ok := errorValue[conway.TreasuryDonationWithPlutusV1V2Error](e.Err); ok {
+		contextError = []any{conwayContextTreasuryDonation, donation.Donation}
+	} else {
+		var source []any
+		switch {
+		case e.InlineDatumInput != nil:
+			source = []any{
+				txOutSourceInput,
+				[]any{e.InlineDatumInput.Id().Bytes(), e.InlineDatumInput.Index()},
+			}
+		case e.InlineDatumOutput != nil:
+			source = []any{txOutSourceOutput, *e.InlineDatumOutput}
+		default:
+			return nil, false
+		}
+		contextError = []any{
+			conwayContextBabbageContextError,
+			[]any{babbageContextInlineDatumsUnsupported, source},
+		}
+	}
+	if e.Redeemers <= 0 {
+		return nil, false
+	}
+	return conwayUtxoFailure([]any{
+		gledger.ConwayUtxoUtxosFailure,
+		[]any{
+			conwayUtxosCollectErrors,
+			ledgerList([]any{[]any{collectErrorBadTranslation, contextError}}),
+		},
+	}), true
 }

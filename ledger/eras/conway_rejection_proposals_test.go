@@ -1,0 +1,171 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package eras
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func proposalTestAccount(header byte, b byte) []byte {
+	return append([]byte{header}, bytes.Repeat([]byte{b}, 28)...)
+}
+
+func proposalTestProcedure(t *testing.T, returnAccount []byte, action any) []byte {
+	t.Helper()
+	raw, err := cbor.Encode([]any{
+		uint64(100_000_000_000),
+		returnAccount,
+		action,
+		[]any{"https://example.com", bytes.Repeat([]byte{0x77}, 32)},
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// proposalTestTx returns a Conway transaction proposing an info action, a
+// treasury withdrawal of nothing to a mainnet account with a mainnet return
+// account, an empty parameter change, and a hard fork to 12.0 with no
+// predecessor, with each proposal procedure as the body encodes it.
+func proposalTestTx(t *testing.T) (*conway.ConwayTransaction, [][]byte) {
+	t.Helper()
+	mainnetAccount := cbor.NewByteString(proposalTestAccount(0xe1, 0x03))
+	proposals := [][]byte{
+		proposalTestProcedure(t, proposalTestAccount(0xe0, 0x01), []any{6}),
+		proposalTestProcedure(t, proposalTestAccount(0xe1, 0x02), []any{
+			2,
+			map[cbor.ByteString]uint64{mainnetAccount: 0},
+			nil,
+		}),
+		proposalTestProcedure(t, proposalTestAccount(0xe0, 0x01), []any{
+			0, nil, map[uint]any{}, nil,
+		}),
+		proposalTestProcedure(t, proposalTestAccount(0xe0, 0x01), []any{
+			1, nil, []any{12, 0},
+		}),
+	}
+	raws := make([]cbor.RawMessage, 0, len(proposals))
+	for _, proposal := range proposals {
+		raws = append(raws, proposal)
+	}
+	tx := rejectionTestTx(t, map[uint]any{
+		0:  rejectionTestInputSet(rejectionTestInput(0x01)),
+		1:  []any{},
+		2:  uint64(200_000),
+		20: cbor.NewSetType(raws, true),
+	})
+	return tx, proposals
+}
+
+func TestConwayRuleFailureDetail_ProposalNetwork(t *testing.T) {
+	t.Parallel()
+	tx, _ := proposalTestTx(t)
+	ls := newMockLedgerState()
+	ls.networkId = 0
+	cause := conway.WrongNetworkProposalAddressError{NetId: 0}
+	detail := conwayRuleFailureDetail(cause, tx, 0, ls, &conway.ConwayProtocolParameters{})
+	var network *ProposalNetworkError
+	require.ErrorAs(t, detail, &network)
+	require.ErrorAs(t, detail, new(conway.WrongNetworkProposalAddressError))
+	assert.Equal(t, uint(0), network.Network)
+	require.Len(t, network.Proposals, 1)
+	require.NotNil(t, network.Proposals[0].ReturnAccount)
+	raw, err := network.Proposals[0].ReturnAccount.Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, proposalTestAccount(0xe1, 0x02), raw)
+	require.Len(t, network.Proposals[0].TreasuryAccounts, 1)
+	raw, err = network.Proposals[0].TreasuryAccounts[0].Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, proposalTestAccount(0xe1, 0x03), raw)
+}
+
+// The rules stop at the first offending proposal without naming it; the
+// detail names it with its encoding in the transaction body.
+func TestProposalDetail_NamesOffendingProposal(t *testing.T) {
+	t.Parallel()
+	tx, proposals := proposalTestTx(t)
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 10
+	ls := newMockLedgerState()
+	govAction := func(proposal []byte) cbor.RawMessage {
+		var fields []cbor.RawMessage
+		_, err := cbor.Decode(proposal, &fields)
+		require.NoError(t, err)
+		return fields[2]
+	}
+	tests := map[string]struct {
+		rule     lcommon.UtxoValidationRuleFunc
+		proposal int
+	}{
+		"zero treasury withdrawal":   {conway.UtxoValidateEmptyTreasuryWithdrawals, 1},
+		"malformed parameter change": {conway.UtxoValidateProposalProcedures, 2},
+		"hard fork cannot follow":    {conway.UtxoValidateHardForkCanFollow, 3},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cause := tc.rule(tx, 0, ls, pp)
+			require.Error(t, cause)
+			require.True(t, isProposalFailure(cause), cause.Error())
+			detail := proposalDetail(cause, tc.rule, tx, 0, ls, pp)
+			var proposal *ProposalError
+			require.ErrorAs(t, detail, &proposal)
+			require.ErrorIs(t, detail, cause)
+			assert.Equal(t, cbor.RawMessage(proposals[tc.proposal]), proposal.Proposal)
+			assert.Equal(t, govAction(proposals[tc.proposal]), proposal.GovAction)
+			assert.Nil(t, proposal.PrevActionId)
+		})
+	}
+}
+
+func TestValidateTxConwayAttachesProposalDetail(t *testing.T) {
+	t.Parallel()
+	tx, proposals := proposalTestTx(t)
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 10
+	err := ValidateTxConway(tx, 0, newMockLedgerState(), pp)
+	var zero conway.ZeroTreasuryWithdrawalAmountError
+	require.ErrorAs(t, err, &zero)
+	found := false
+	walkErrors(err, func(e error) {
+		if detail, ok := e.(*ProposalError); ok && errors.As(detail, &zero) {
+			found = true
+			assert.Equal(t, cbor.RawMessage(proposals[1]), detail.Proposal)
+		}
+	})
+	assert.True(t, found, "no proposal detail on %v", err)
+}
+
+func walkErrors(err error, visit func(error)) {
+	if err == nil {
+		return
+	}
+	visit(err)
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range wrapped.Unwrap() {
+			walkErrors(child, visit)
+		}
+	case interface{ Unwrap() error }:
+		walkErrors(wrapped.Unwrap(), visit)
+	}
+}

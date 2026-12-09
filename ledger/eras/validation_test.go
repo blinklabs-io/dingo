@@ -1245,6 +1245,8 @@ func TestConwayCommitteeCertificateRulePreservesCredentialTag(t *testing.T) {
 	err := rule(tx, 0, state, &conway.ConwayProtocolParameters{})
 	var notMember conway.NotCommitteeMemberError
 	require.ErrorAs(t, err, &notMember)
+	assert.Equal(t, scriptCredential.CredType, notMember.ColdCredential.CredType)
+	assert.Equal(t, scriptCredential.Credential, notMember.ColdCredential.Credential)
 }
 
 func TestConwayUnknownVoterRulePreservesCredentialTag(t *testing.T) {
@@ -4906,10 +4908,12 @@ func TestConwayCommitteeCertificateRuleRejectsRepeatedResignation(
 			if tc.wantHotKeyErr {
 				var hotKeyErr conway.ResignedCommitteeMemberHotKeyError
 				require.ErrorAs(t, err, &hotKeyErr)
+				assert.Equal(t, credential.Credential, hotKeyErr.ColdCredential.Credential)
 				return
 			}
 			var resignedErr CommitteeMemberAlreadyResignedError
 			require.ErrorAs(t, err, &resignedErr)
+			assert.Equal(t, credential.Credential, resignedErr.ColdCredential.Credential)
 		})
 	}
 }
@@ -5024,6 +5028,7 @@ func TestConwayCommitteeCertificateRuleTracksResignationWhenStateUnavailable(
 		)
 		var hotKeyErr conway.ResignedCommitteeMemberHotKeyError
 		require.ErrorAs(t, err, &hotKeyErr)
+		assert.Equal(t, credential.Credential, hotKeyErr.ColdCredential.Credential)
 	})
 	t.Run("authorize then resign passes", func(t *testing.T) {
 		require.NoError(t, rule(
