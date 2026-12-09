@@ -73,10 +73,17 @@ type txSubmission struct {
 	ledger  Ledger
 }
 
-func (t *txSubmission) register(methods map[string]rpcMethod) {
+func (t *txSubmission) register(
+	methods map[string]rpcMethod,
+	protocols map[string]string,
+) {
 	methods["submitTransaction"] = t.submitTransaction
 	methods["evaluateTransaction"] = t.evaluateTransaction
+	protocols["submitTransaction"] = txSubmissionProtocol
+	protocols["evaluateTransaction"] = txSubmissionProtocol
 }
+
+const txSubmissionProtocol = "txSubmission"
 
 type transactionParams struct {
 	Transaction *struct {

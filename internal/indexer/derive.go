@@ -615,6 +615,9 @@ func (d *Deriver) successorEpoch(
 		if err != nil {
 			return err
 		}
+		if err := d.saveDRepStakeSnapshot(txn, decision); err != nil {
+			return err
+		}
 		_, err = out.Ratification.Apply(ctx, decision, txn)
 		return err
 	}
@@ -693,6 +696,26 @@ func (d *Deriver) successorEpoch(
 		return fmt.Errorf("capture epoch %d snapshot: %w", newEpoch, err)
 	}
 	return nil
+}
+
+// saveDRepStakeSnapshot records the DRep stake distribution the boundary's
+// RATIFY decision read, which the LedgerDB keeps only for the current epoch.
+func (d *Deriver) saveDRepStakeSnapshot(
+	txn *database.Txn,
+	decision *governance.RatificationDecision,
+) error {
+	snapshot := decision.BoundarySnapshot
+	if snapshot == nil {
+		return nil
+	}
+	store, ok := d.adapterMetadata().(metadata.DRepStakeSnapshotStore)
+	if !ok {
+		return errors.New("indexer metadata store cannot record drep stake")
+	}
+	return store.SaveDRepStakeSnapshot(
+		snapshot.Epoch, snapshot.BoundarySlot, snapshot.DRepDistribution,
+		txn.Metadata(),
+	)
 }
 
 // spoState is the pool stake the boundary's RATIFY tallies. It takes the

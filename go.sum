@@ -135,8 +135,8 @@ github.com/blinklabs-io/gouroboros v0.225.2 h1:NVr4Ylbwp76bbqb5Tgq1dgDuwN3HPgqrc
 github.com/blinklabs-io/gouroboros v0.225.2/go.mod h1:5lqy7DUfc7++oKz9D1jWcnLtu4zKoPddxp3hFV2E3q4=
 github.com/blinklabs-io/ouroboros-mock v0.22.0 h1:6UTNi4GqkChivTYnWTZqvcHuklZWrZZOnda2Yeb4ONA=
 github.com/blinklabs-io/ouroboros-mock v0.22.0/go.mod h1:EoyBqgubglcE7vIomBIEv4IXvK5qch0kEjUhfBI6Z80=
-github.com/blinklabs-io/plutigo v0.13.1 h1:tqgppo++dXubhDVaa7wsjS5NxEBLzQWDnUTJoAEqSFE=
-github.com/blinklabs-io/plutigo v0.13.1/go.mod h1:BOR44zd7mNB2ptWa8DDpV2+lMrzrLNh7D504ZgUKJCI=
+github.com/blinklabs-io/plutigo v0.13.2 h1:eWxk17aUtbsc3T5q8BxXPVNDnn+Z9OQEDwNRTIDYa8M=
+github.com/blinklabs-io/plutigo v0.13.2/go.mod h1:BOR44zd7mNB2ptWa8DDpV2+lMrzrLNh7D504ZgUKJCI=
 github.com/blockfrost/blockfrost-go v0.5.0 h1:I+qEQw5Re9UHolKZGJE0FtuQL3a7L0WqEYkEO4GisIw=
 github.com/blockfrost/blockfrost-go v0.5.0/go.mod h1:XdD+mryM/Rd/MqW1MfSQ0+Xfu2YnOGuwqMpLQa0jHvM=
 github.com/btcsuite/btcd/btcec/v2 v2.5.1 h1:zDnj4h0PTlFz69xIhoGGXYkkkYxPgTv/AfjBxQQLlnE=
