@@ -39,8 +39,10 @@ provides pluggable storage and client interfaces.
   `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` to enable WebSocket and HTTP
   JSON-RPC at `/`. The transport is available in both storage modes and
   uses the shared API TLS configuration. It serves transaction submission
-  and evaluation (`submitTransaction`, `evaluateTransaction`); the other
-  Cardano mini-protocol methods require their own implementations.
+  and evaluation (`submitTransaction`, `evaluateTransaction`) and mempool
+  monitoring (`acquireMempool`, `nextTransaction`, `hasTransaction`,
+  `sizeOfMempool`, `releaseMempool`); the other Cardano mini-protocol methods
+  require their own implementations.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin

@@ -234,10 +234,17 @@ func ValidateTxConway(
 				err: fmt.Errorf(
 					"conway utxo validation rule %d: %w",
 					validationRule.index,
-					conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
+					proposalDetail(
+						conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
+						validationRule.validationFunc,
+						tx, slot, ls, pp,
+					),
 				),
 			})
 		}
+	}
+	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
+		failures = append(failures, failure)
 	}
 	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
 		failures = append(failures, rankedRuleFailure{
@@ -805,9 +812,11 @@ func validateConwayRequiredPlutusRedeemers(
 			present[redeemerKey] = struct{}{}
 		}
 	}
+	// item is the purpose's item as PlutusPurpose AsItem encodes it.
 	checkRequired := func(
 		key lcommon.RedeemerKey,
 		purpose script.ScriptPurpose,
+		item any,
 	) error {
 		if purpose == nil {
 			return nil
@@ -828,11 +837,15 @@ func validateConwayRequiredPlutusRedeemers(
 		if _, ok := present[key]; ok {
 			return nil
 		}
-		return conway.MissingRedeemerForScriptError{
+		missing := conway.MissingRedeemerForScriptError{
 			ScriptHash: scriptHash,
 			Tag:        key.Tag,
 			Index:      key.Index,
 		}
+		if item == nil {
+			return missing
+		}
+		return &MissingRedeemerError{Tag: key.Tag, Item: item, Err: missing}
 	}
 	for idx, input := range inputs {
 		utxo, ok := scriptInputs.resolvedInputsMap[input.String()]
@@ -850,6 +863,7 @@ func validateConwayRequiredPlutusRedeemers(
 		if err := checkRequired(
 			key,
 			script.ScriptPurposeSpending{Input: utxo},
+			[]any{input.Id().Bytes(), input.Index()},
 		); err != nil {
 			return err
 		}
@@ -866,6 +880,7 @@ func validateConwayRequiredPlutusRedeemers(
 		if err := checkRequired(
 			key,
 			script.ScriptPurposeMinting{PolicyId: policy},
+			policy.Bytes(),
 		); err != nil {
 			return err
 		}
@@ -884,6 +899,7 @@ func validateConwayRequiredPlutusRedeemers(
 				Index:       uint32(idx),
 				Certificate: cert,
 			},
+			rawItem(cert.Cbor()),
 		); err != nil {
 			return err
 		}
@@ -903,6 +919,7 @@ func validateConwayRequiredPlutusRedeemers(
 			script.ScriptPurposeRewarding{
 				StakeCredential: stakeCredential,
 			},
+			addressItem(addr),
 		); err != nil {
 			return err
 		}
@@ -919,10 +936,12 @@ func validateConwayRequiredPlutusRedeemers(
 		if err := checkRequired(
 			key,
 			script.ScriptPurposeVoting{Voter: *voter},
+			[]any{voter.Type, bytes.Clone(voter.Hash[:])},
 		); err != nil {
 			return err
 		}
 	}
+	encodedProposals := txBodyProposalProcedures(tx)
 	for idx, proposal := range tx.ProposalProcedures() {
 		if proposal == nil || proposal.GovAction() == nil {
 			continue
@@ -937,6 +956,7 @@ func validateConwayRequiredPlutusRedeemers(
 				Index:             uint32(idx),
 				ProposalProcedure: proposal,
 			},
+			proposalItem(encodedProposals, idx),
 		); err != nil {
 			return err
 		}
@@ -1430,9 +1450,10 @@ func evaluateConwayPlutusScript(
 			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
+				plutusLanguageV3,
 				[]byte(s),
 				data.Normalize(ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1443,9 +1464,10 @@ func evaluateConwayPlutusScript(
 					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
 				),
 				protocolMajorVersion(pp),
+				plutusLanguageV3,
 				[]byte(s),
 				data.Normalize(ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1497,9 +1519,10 @@ func evaluateConwayPlutusScript(
 			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
+				plutusLanguageV2,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1510,9 +1533,10 @@ func evaluateConwayPlutusScript(
 					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
 				),
 				protocolMajorVersion(pp),
+				plutusLanguageV2,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1554,9 +1578,10 @@ func evaluateConwayPlutusScript(
 			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
+				plutusLanguageV1,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1567,9 +1592,10 @@ func evaluateConwayPlutusScript(
 					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
 				),
 				protocolMajorVersion(pp),
+				plutusLanguageV1,
 				[]byte(s),
 				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				pp.MaxTxExUnits,
+				budget,
 				costModel,
 			), nil
 		}
@@ -1581,6 +1607,13 @@ func evaluateConwayPlutusScript(
 		)
 	}
 }
+
+// Ledger Plutus language tags, as in cardano-ledger Plutus/Language.hs.
+const (
+	plutusLanguageV1 uint = 0
+	plutusLanguageV2 uint = 1
+	plutusLanguageV3 uint = 2
+)
 
 type plutusExecutionFailure struct {
 	err               error
@@ -1603,6 +1636,7 @@ func (e plutusExecutionFailure) PlutusFailureReconstruction() ([]byte, error) {
 func newPlutusExecutionFailure(
 	err error,
 	protocolMajor uint,
+	language uint,
 	plutusScript []byte,
 	args any,
 	budget lcommon.ExUnits,
@@ -1610,6 +1644,7 @@ func newPlutusExecutionFailure(
 ) plutusExecutionFailure {
 	reconstruction, reconstructionErr := plutusFailureReconstruction(
 		protocolMajor,
+		language,
 		plutusScript,
 		args,
 		budget,
@@ -1638,8 +1673,14 @@ func legacyPlutusArguments(
 	)
 }
 
+// plutusFailureReconstruction encodes the PlutusFailure debug context as
+// cardano-ledger's Plutus/Evaluate.hs does: the script in the ledger's Plutus
+// script encoding, [language, bytes], and the ex units the script ran under,
+// which for submission are the redeemer's declared budget. Its decoder needs
+// the language, and a replay runs with these ex units.
 func plutusFailureReconstruction(
 	protocolMajor uint,
+	language uint,
 	plutusScript []byte,
 	args any,
 	budget lcommon.ExUnits,
@@ -1647,7 +1688,7 @@ func plutusFailureReconstruction(
 ) ([]byte, error) {
 	wire, err := cbor.Encode([]any{
 		protocolMajor,
-		plutusScript,
+		[]any{language, plutusScript},
 		args,
 		[]any{budget.Memory, budget.Steps},
 		costModel,
