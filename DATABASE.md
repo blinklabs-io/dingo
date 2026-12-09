@@ -3497,7 +3497,9 @@ when a registration certificate is applied, as the reference ledger's
 `mkStakePoolState` does: a pool that is not registered registers the key in
 the transaction's epoch, and a registered pool's new parameters keep the epoch
 of the key in effect when the key and possession proof are unchanged and take
-the following epoch otherwise. A genesis pool's key is registered in epoch 0.
+the following epoch otherwise. Dijkstra dates a rotated key from its first
+Mark snapshot, two epochs after the transaction, because POOLUPDATE runs
+after SNAP. A genesis pool's key is registered in epoch 0.
 The epoch is part of the row, so a rollback restores it with the row, and the
 boundary snapshot reads the key's age from it.
 
