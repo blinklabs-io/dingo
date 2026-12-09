@@ -207,18 +207,11 @@ func TestConwaySPORatificationUsesBoundaryMarkAndEnactsNextEpoch(t *testing.T) {
 	require.NoError(t, submitGovernanceTransaction(
 		ntcAddr, cfg.NetworkMagic, noConfidenceTx,
 	))
-	waitForGovernance(
-		t,
-		query,
-		45*time.Second,
-		"no-confidence action enters the ledger",
-		func() (bool, error) {
-			proposals, err := query.proposals()
-			if err != nil {
-				return false, err
-			}
-			return hasGovAction(proposals, noConfidenceProposalID, 0), nil
-		},
+	// GetProposals answers with the proposals as the epoch began, so the new
+	// action cannot appear in it until the next boundary. Wait for the block
+	// that carries the transaction instead.
+	waitForGovernanceTransaction(
+		t, query, "no-confidence action is applied", noConfidenceProposalID,
 	)
 
 	delegationWallet, delegationUTxO, err := query.fundedWallet(paymentKeys, 0)
@@ -312,11 +305,20 @@ func TestConwaySPORatificationUsesBoundaryMarkAndEnactsNextEpoch(t *testing.T) {
 			return err == nil && epoch >= firstBoundaryEpoch, err
 		},
 	)
-	proposalsAfterRatification, err := query.proposals()
-	require.NoError(t, err)
-	require.True(t, hasGovAction(
-		proposalsAfterRatification, noConfidenceProposalID, 0,
-	))
+	waitForGovernance(
+		t,
+		query,
+		45*time.Second,
+		"no-confidence action and its votes are in the boundary proposals",
+		func() (bool, error) {
+			proposals, err := query.proposals()
+			if err != nil {
+				return false, err
+			}
+			proposal, ok := findGovAction(proposals, noConfidenceProposalID, 0)
+			return ok && len(proposal.SPOVotes) == len(poolKeys), nil
+		},
+	)
 
 	waitForGovernance(
 		t,
@@ -379,18 +381,11 @@ func TestConwaySPORatificationUsesBoundaryMarkAndEnactsNextEpoch(t *testing.T) {
 	require.NoError(t, submitGovernanceTransaction(
 		ntcAddr, cfg.NetworkMagic, committeeTx,
 	))
-	waitForGovernance(
+	waitForGovernanceTransaction(
 		t,
 		query,
-		45*time.Second,
-		"committee-update child enters the enacted no-confidence chain",
-		func() (bool, error) {
-			proposals, err := query.proposals()
-			if err != nil {
-				return false, err
-			}
-			return hasGovAction(proposals, committeeProposalID, 0), nil
-		},
+		"committee-update child is applied on the enacted no-confidence chain",
+		committeeProposalID,
 	)
 	submitGovernancePoolVotes(
 		t,
@@ -484,7 +479,7 @@ func submitGovernancePoolVotes(
 	for _, pool := range poolKeys {
 		voteWitnesses = append(voteWitnesses, pool)
 	}
-	voteTx, _, err := buildGovernanceTransaction(
+	voteTx, voteTxID, err := buildGovernanceTransaction(
 		voteBody,
 		voteUTxO.Output.OutputAmount.Amount,
 		0,
@@ -493,23 +488,8 @@ func submitGovernancePoolVotes(
 	)
 	require.NoError(t, err)
 	require.NoError(t, submitGovernanceTransaction(addr, magic, voteTx))
-	waitForGovernance(
-		t,
-		query,
-		45*time.Second,
-		"all three pool keys' votes enter the ledger",
-		func() (bool, error) {
-			proposals, err := query.proposals()
-			if err != nil {
-				return false, err
-			}
-			proposal, ok := findGovAction(
-				proposals,
-				common.Blake2b256(actionID.TransactionId),
-				uint32(actionID.GovActionIdx),
-			)
-			return ok && len(proposal.SPOVotes) == len(poolKeys), nil
-		},
+	waitForGovernanceTransaction(
+		t, query, "the pool keys' votes are applied", voteTxID,
 	)
 }
 
@@ -631,6 +611,39 @@ func (q *governanceLSQ) proposals() ([]olsq.GovActionState, error) {
 		return nil, err
 	}
 	return *proposals, nil
+}
+
+// transactionApplied reports whether the block chain holds the transaction,
+// read as its change output in the UTxO set. Every governance transaction
+// here has exactly one output.
+func (q *governanceLSQ) transactionApplied(
+	txID common.Blake2b256,
+) (bool, error) {
+	if err := q.Refresh(); err != nil {
+		return false, err
+	}
+	input, err := shelley.NewShelleyTransactionInput(txID.String(), 0)
+	if err != nil {
+		return false, err
+	}
+	result, err := q.client.GetUTxOByTxIn([]gledger.TransactionInput{input})
+	if err != nil {
+		return false, err
+	}
+	return len(result.Results) > 0, nil
+}
+
+func waitForGovernanceTransaction(
+	t *testing.T,
+	query *governanceLSQ,
+	description string,
+	txID common.Blake2b256,
+) {
+	t.Helper()
+	waitForGovernance(
+		t, query, 45*time.Second, description,
+		func() (bool, error) { return query.transactionApplied(txID) },
+	)
 }
 
 func (q *governanceLSQ) delegations(
