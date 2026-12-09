@@ -356,9 +356,9 @@ func (ls *LedgerState) ledgerTipPoint() ocommon.Point {
 // empty queue and is spent. A batch that stores only a prefix of the queued
 // headers also pops the armed flush's head, so the flush finds another head
 // and is spent with headers still queued. After AddBlocks returns, on success
-// or failure (a failure is returned only once it has restored), the flush is
-// therefore armed again: arming does nothing on an empty queue and keeps an
-// armed flush's first deadline. The flush still needs a live fetch peer.
+// or failure, the flush is therefore armed again: arming does nothing on an
+// empty queue and keeps an armed flush's first deadline. The flush still needs
+// a live fetch peer.
 func (ls *LedgerState) storeTrustedBatchBlocks(
 	ctx context.Context,
 	expected ocommon.Point,
