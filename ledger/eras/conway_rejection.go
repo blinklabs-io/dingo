@@ -22,6 +22,7 @@ import (
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -162,6 +163,18 @@ func conwayRuleFailureDetail(
 	}
 	if pp != nil && isCertificateDepositFailure(err) {
 		return &ProtocolVersionError{Major: pp.ProtocolVersion.Major, Err: err}
+	}
+	if pp != nil && isTranslationFailure(err) {
+		return translationDetail(err, tx, ls, pp)
+	}
+	if _, ok := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](err); ok {
+		return supplementalDatumsDetail(err, tx, ls)
+	}
+	if _, ok := errors.AsType[alonzo.CollateralContainsNonAdaError](err); ok {
+		return collateralNonAdaDetail(err, tx, ls)
+	}
+	if _, ok := errors.AsType[conway.WrongNetworkProposalAddressError](err); ok {
+		return proposalNetworkDetail(err, tx, ls)
 	}
 	return err
 }

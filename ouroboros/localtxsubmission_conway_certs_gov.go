@@ -65,11 +65,17 @@ const (
 	shelleyPoolWrongNetwork                = 4
 	shelleyPoolVRFKeyHashAlreadyRegistered = 6
 
+	conwayGovMalformedProposal            = 1
+	conwayGovProposalNetworkIdMismatch    = 2
+	conwayGovTreasuryNetworkIdMismatch    = 3
 	conwayGovProposalDepositIncorrect     = 4
 	conwayGovConflictingCommitteeUpdate   = 6
 	conwayGovExpirationEpochTooSmall      = 7
+	conwayGovInvalidPrevGovActionId       = 8
+	conwayGovProposalCantFollow           = 10
 	conwayGovInvalidGuardrailsScriptHash  = 11
 	conwayGovVotersDoNotExist             = 14
+	conwayGovZeroTreasuryWithdrawals      = 15
 	conwayGovProposalReturnAccountMissing = 16
 	conwayGovTreasuryAccountsMissing      = 17
 	conwayGovUnelectedCommitteeVoters     = 18
@@ -104,6 +110,14 @@ func conwayCertsGovFailure(cause error) (any, bool, error) {
 	}
 	if failure, ok := conwayPoolFailure(cause); ok {
 		return conwayCertFailure(conwayCertPoolFailure, failure), true, nil
+	}
+	if e, ok := errors.AsType[*eras.ProposalNetworkError](cause); ok {
+		return conwayProposalNetworkFailures(e)
+	}
+	if e, ok := errors.AsType[*eras.ProposalError](cause); ok {
+		if failure, ok := conwayProposalFailure(e); ok {
+			return []any{conwayLedgerGovFailure, failure}, true, nil
+		}
 	}
 	if failure, ok, err := conwayGovFailure(cause); ok || err != nil {
 		if err != nil {
@@ -418,6 +432,82 @@ func conwayGovFailure(cause error) ([]any, bool, error) {
 		}, true, nil
 	}
 	return nil, false, nil
+}
+
+// conwayProposalNetworkFailures encodes a ProposalProcedureNetworkIdMismatch
+// for each return account and a TreasuryWithdrawalsNetworkIdMismatch for
+// each treasury withdrawal proposal, as GOV checks them proposal by proposal.
+func conwayProposalNetworkFailures(e *eras.ProposalNetworkError) (any, bool, error) {
+	var failures ledgerFailures
+	for _, account := range e.ReturnAccounts {
+		raw, err := account.Bytes()
+		if err != nil {
+			return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
+		}
+		failures = append(failures, []any{
+			conwayLedgerGovFailure,
+			[]any{conwayGovProposalNetworkIdMismatch, raw, e.Network},
+		})
+	}
+	for _, accounts := range e.TreasuryAccounts {
+		sorted := slices.Clone(accounts)
+		slices.SortStableFunc(sorted, compareRewardAccount)
+		raws := make([]any, 0, len(sorted))
+		for _, account := range sorted {
+			raw, err := account.Bytes()
+			if err != nil {
+				return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
+			}
+			raws = append(raws, raw)
+		}
+		failures = append(failures, []any{
+			conwayLedgerGovFailure,
+			[]any{conwayGovTreasuryNetworkIdMismatch, ledgerSet(raws), e.Network},
+		})
+	}
+	if len(failures) == 0 {
+		return nil, false, nil
+	}
+	return failures, true, nil
+}
+
+// conwayProposalFailure encodes a failure GOV attributes to one proposal.
+// MalformedProposal and ZeroTreasuryWithdrawals carry its governance action,
+// InvalidPrevGovActionId the whole proposal procedure.
+func conwayProposalFailure(e *eras.ProposalError) ([]any, bool) {
+	if hardFork, ok := errorValue[conway.BadHardForkProtocolVersionError](e.Err); ok {
+		prev := []any{}
+		if e.PrevActionId != nil {
+			prev = []any{[]any{
+				bytes.Clone(e.PrevActionId.TransactionId[:]),
+				e.PrevActionId.GovActionIdx,
+			}}
+		}
+		// Mismatch with ToGroup: the proposed version, then the one it must
+		// follow, each a ProtVer.
+		return []any{
+			conwayGovProposalCantFollow,
+			prev,
+			[]any{hardFork.Supplied.Major, hardFork.Supplied.Minor},
+			[]any{hardFork.Expected.Major, hardFork.Expected.Minor},
+		}, true
+	}
+	if _, ok := errorValue[conway.InvalidGovActionAncestorError](e.Err); ok {
+		return []any{conwayGovInvalidPrevGovActionId, e.Proposal}, true
+	}
+	if _, ok := errorValue[conway.ZeroTreasuryWithdrawalAmountError](e.Err); ok {
+		return []any{conwayGovZeroTreasuryWithdrawals, e.GovAction}, true
+	}
+	if _, ok := errorValue[conway.EmptyTreasuryWithdrawalsError](e.Err); ok {
+		return []any{conwayGovZeroTreasuryWithdrawals, e.GovAction}, true
+	}
+	if _, ok := errorValue[conway.ProtocolParameterUpdateEmptyError](e.Err); ok {
+		return []any{conwayGovMalformedProposal, e.GovAction}, true
+	}
+	if _, ok := errorValue[conway.ProtocolParameterUpdateFieldZeroError](e.Err); ok {
+		return []any{conwayGovMalformedProposal, e.GovAction}, true
+	}
+	return nil, false
 }
 
 // ledgerCredential encodes a Credential as [0, key hash] or [1, script hash].

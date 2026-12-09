@@ -234,7 +234,11 @@ func ValidateTxConway(
 				err: fmt.Errorf(
 					"conway utxo validation rule %d: %w",
 					validationRule.index,
-					conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
+					proposalDetail(
+						conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
+						validationRule.validationFunc,
+						tx, slot, ls, pp,
+					),
 				),
 			})
 		}
@@ -805,9 +809,11 @@ func validateConwayRequiredPlutusRedeemers(
 			present[redeemerKey] = struct{}{}
 		}
 	}
+	// item is the purpose's item as PlutusPurpose AsItem encodes it.
 	checkRequired := func(
 		key lcommon.RedeemerKey,
 		purpose script.ScriptPurpose,
+		item any,
 	) error {
 		if purpose == nil {
 			return nil
@@ -828,11 +834,15 @@ func validateConwayRequiredPlutusRedeemers(
 		if _, ok := present[key]; ok {
 			return nil
 		}
-		return conway.MissingRedeemerForScriptError{
+		missing := conway.MissingRedeemerForScriptError{
 			ScriptHash: scriptHash,
 			Tag:        key.Tag,
 			Index:      key.Index,
 		}
+		if item == nil {
+			return missing
+		}
+		return &MissingRedeemerError{Tag: key.Tag, Item: item, Err: missing}
 	}
 	for idx, input := range inputs {
 		utxo, ok := scriptInputs.resolvedInputsMap[input.String()]
@@ -850,6 +860,7 @@ func validateConwayRequiredPlutusRedeemers(
 		if err := checkRequired(
 			key,
 			script.ScriptPurposeSpending{Input: utxo},
+			[]any{input.Id().Bytes(), input.Index()},
 		); err != nil {
 			return err
 		}
@@ -866,6 +877,7 @@ func validateConwayRequiredPlutusRedeemers(
 		if err := checkRequired(
 			key,
 			script.ScriptPurposeMinting{PolicyId: policy},
+			policy.Bytes(),
 		); err != nil {
 			return err
 		}
@@ -884,6 +896,7 @@ func validateConwayRequiredPlutusRedeemers(
 				Index:       uint32(idx),
 				Certificate: cert,
 			},
+			rawItem(cert.Cbor()),
 		); err != nil {
 			return err
 		}
@@ -903,6 +916,7 @@ func validateConwayRequiredPlutusRedeemers(
 			script.ScriptPurposeRewarding{
 				StakeCredential: stakeCredential,
 			},
+			addressItem(addr),
 		); err != nil {
 			return err
 		}
@@ -919,10 +933,12 @@ func validateConwayRequiredPlutusRedeemers(
 		if err := checkRequired(
 			key,
 			script.ScriptPurposeVoting{Voter: *voter},
+			[]any{voter.Type, bytes.Clone(voter.Hash[:])},
 		); err != nil {
 			return err
 		}
 	}
+	encodedProposals := txBodyProposalProcedures(tx)
 	for idx, proposal := range tx.ProposalProcedures() {
 		if proposal == nil || proposal.GovAction() == nil {
 			continue
@@ -937,6 +953,7 @@ func validateConwayRequiredPlutusRedeemers(
 				Index:             uint32(idx),
 				ProposalProcedure: proposal,
 			},
+			proposalItem(encodedProposals, idx),
 		); err != nil {
 			return err
 		}

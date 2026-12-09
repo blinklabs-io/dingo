@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -461,4 +463,242 @@ func TestLocalTxSubmissionRejectReason_ConwayWithdrawalsByVersion(
 	), ledgerTestRejectionWire(t, fmt.Errorf(
 		"conway utxo validation rule 51: %w", detail(10),
 	)))
+}
+
+// GOV reports a network mismatch per proposal: the return account at 2 and
+// the offending withdrawal accounts of a treasury withdrawal at 3, each with
+// the ledger's network. A failure about one proposal carries its governance
+// action (MalformedProposal at 1, ZeroTreasuryWithdrawals at 15), the whole
+// proposal procedure (InvalidPrevGovActionId at 8), or the hard fork's
+// predecessor and protocol versions (ProposalCantFollow at 10).
+func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 28) }
+	returnAccount, returnAccountRaw := ledgerTestRawAddress(t, []byte{0xe1}, hash(0x01))
+	keyAccount, keyAccountRaw := ledgerTestRawAddress(t, []byte{0xe1}, hash(0x02))
+	scriptAccount, scriptAccountRaw := ledgerTestRawAddress(t, []byte{0xf1}, hash(0x03))
+	proposal := cbor.RawMessage{0x84, 0x01, 0x02, 0x81, 0x06, 0x04}
+	govAction := cbor.RawMessage{0x81, 0x06}
+	prev := lcommon.GovActionId{GovActionIdx: 3}
+	prev.TransactionId[0] = 0xaa
+	detail := func(cause error, prevId *lcommon.GovActionId) error {
+		return &eras.ProposalError{
+			Proposal:     proposal,
+			GovAction:    govAction,
+			PrevActionId: prevId,
+			Err:          cause,
+		}
+	}
+	version := func(major, minor uint) lcommon.ProtocolParametersProtocolVersion {
+		return lcommon.ProtocolParametersProtocolVersion{Major: major, Minor: minor}
+	}
+	hardFork := conway.BadHardForkProtocolVersionError{
+		Supplied: version(12, 0),
+		Expected: version(10, 0),
+	}
+	tests := map[string]struct {
+		cause    error
+		expected []any
+	}{
+		"network mismatch": {
+			cause: &eras.ProposalNetworkError{
+				Network:        0,
+				ReturnAccounts: []lcommon.Address{returnAccount},
+				TreasuryAccounts: [][]lcommon.Address{
+					{keyAccount, scriptAccount},
+				},
+				Err: conway.WrongNetworkProposalAddressError{},
+			},
+			expected: []any{
+				ledgerTestGov(2, returnAccountRaw, 0),
+				ledgerTestGov(3, ledgerTestSet(scriptAccountRaw, keyAccountRaw), 0),
+			},
+		},
+		"malformed parameter change": {
+			cause:    detail(conway.ProtocolParameterUpdateEmptyError{}, nil),
+			expected: []any{ledgerTestGov(1, govAction)},
+		},
+		"zero parameter field": {
+			cause: detail(conway.ProtocolParameterUpdateFieldZeroError{
+				FieldName: "maxTxSize",
+			}, nil),
+			expected: []any{ledgerTestGov(1, govAction)},
+		},
+		"zero treasury withdrawal": {
+			cause:    detail(conway.ZeroTreasuryWithdrawalAmountError{}, nil),
+			expected: []any{ledgerTestGov(15, govAction)},
+		},
+		"empty treasury withdrawal": {
+			cause:    detail(conway.EmptyTreasuryWithdrawalsError{}, nil),
+			expected: []any{ledgerTestGov(15, govAction)},
+		},
+		"invalid predecessor": {
+			cause:    detail(conway.InvalidGovActionAncestorError{ActionId: prev}, nil),
+			expected: []any{ledgerTestGov(8, proposal)},
+		},
+		"hard fork cannot follow": {
+			cause: detail(hardFork, &prev),
+			expected: []any{ledgerTestGov(
+				10,
+				[]any{[]any{prev.TransactionId[:], 3}},
+				[]any{12, 0},
+				[]any{10, 0},
+			)},
+		},
+		"hard fork without predecessor": {
+			cause: detail(hardFork, nil),
+			expected: []any{ledgerTestGov(
+				10, []any{}, []any{12, 0}, []any{10, 0},
+			)},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(
+				t,
+				ledgerTestExpectedWire(t, tc.expected...),
+				ledgerTestRejectionWire(t, fmt.Errorf(
+					"conway utxo validation rule 60: %w", tc.cause,
+				)),
+			)
+		})
+	}
+}
+
+// UTXOW reports a missing redeemer as [(PlutusPurpose AsItem, ScriptHash)]
+// at 10 and supplemental datums as the rejected then the accepted hashes at
+// 12; UTXO reports collateral holding tokens with its value at 15.
+func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	script := ledgerTestHash28(0x0e)
+	account := bytes.Repeat([]byte{0x0f}, 29)
+	rejected := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x01}, 32))
+	accepted := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x02}, 32))
+	policy := ledgerTestHash28(0x33)
+	assets := lcommon.NewMultiAsset(map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput{
+		policy: {cbor.NewByteString([]byte("tok")): big.NewInt(3)},
+	})
+	tests := map[string]struct {
+		cause    error
+		expected any
+	}{
+		"missing redeemer": {
+			cause: &eras.MissingRedeemerError{
+				Tag:  lcommon.RedeemerTagReward,
+				Item: account,
+				Err: lcommon.MissingRedeemerForScriptError{
+					ScriptHash: lcommon.ScriptHash(script),
+					Tag:        lcommon.RedeemerTagReward,
+				},
+			},
+			expected: ledgerTestUtxow(10, []any{[]any{[]any{3, account}, script[:]}}),
+		},
+		"supplemental datums": {
+			cause: &eras.SupplementalDatumsError{
+				Acceptable: []lcommon.Blake2b256{accepted},
+				Err: lcommon.NotAllowedSupplementalDatumsError{
+					DatumHashes: []lcommon.Blake2b256{rejected},
+				},
+			},
+			expected: ledgerTestUtxow(
+				12, ledgerTestSet(rejected[:]), ledgerTestSet(accepted[:]),
+			),
+		},
+		"supplemental datums none accepted": {
+			cause: &eras.SupplementalDatumsError{
+				Acceptable: []lcommon.Blake2b256{},
+				Err: lcommon.NotAllowedSupplementalDatumsError{
+					DatumHashes: []lcommon.Blake2b256{rejected},
+				},
+			},
+			expected: ledgerTestUtxow(
+				12, ledgerTestSet(rejected[:]), cbor.Tag{Number: 258, Content: []any{}},
+			),
+		},
+		"collateral contains tokens": {
+			cause: &eras.CollateralValueError{
+				Value: eras.TxValue{Coin: big.NewInt(7_000_000), Assets: &assets},
+				Err:   alonzo.CollateralContainsNonAdaError{},
+			},
+			expected: ledgerTestUtxo(15, []any{7_000_000, &assets}),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(
+				t,
+				ledgerTestExpectedWire(t, tc.expected),
+				ledgerTestRejectionWire(t, fmt.Errorf(
+					"conway utxo validation rule 30: %w", tc.cause,
+				)),
+			)
+		})
+	}
+}
+
+// UTXOS reports a script context that cannot be built as CollectErrors (1)
+// under UTXO's UtxosFailure (0): a BadTranslation (3) per redeemer, holding
+// TreasuryDonationFieldNotSupported (14) or, under BabbageContextError (8),
+// InlineDatumsNotSupported (4) with the TxOutSource of the datum.
+func TestLocalTxSubmissionRejectReason_ConwayCollectErrorsWire(t *testing.T) {
+	t.Parallel()
+	input := ledgerTestTxIn(0x01, 2)
+	outputIndex := uint32(1)
+	collect := func(contextError any, count int) any {
+		errs := make([]any, 0, count)
+		for range count {
+			errs = append(errs, []any{3, contextError})
+		}
+		return ledgerTestUtxo(0, []any{1, errs})
+	}
+	tests := map[string]struct {
+		cause    error
+		expected any
+	}{
+		"treasury donation": {
+			cause: &eras.TranslationError{
+				Redeemers: 2,
+				Err: conway.TreasuryDonationWithPlutusV1V2Error{
+					Donation: 7, PlutusVersion: "PlutusV2",
+				},
+			},
+			expected: collect([]any{14, 7}, 2),
+		},
+		"inline datum in spent input": {
+			cause: &eras.TranslationError{
+				Redeemers:        1,
+				InlineDatumInput: input,
+				Err:              lcommon.InlineDatumsNotSupportedError{},
+			},
+			expected: collect(
+				[]any{8, []any{4, []any{0, []any{input.TxId[:], 2}}}}, 1,
+			),
+		},
+		"inline datum in created output": {
+			cause: &eras.TranslationError{
+				Redeemers:         1,
+				InlineDatumOutput: &outputIndex,
+				Err:               lcommon.InlineDatumsNotSupportedError{},
+			},
+			expected: collect([]any{8, []any{4, []any{1, 1}}}, 1),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(
+				t,
+				ledgerTestExpectedWire(t, tc.expected),
+				ledgerTestRejectionWire(t, fmt.Errorf(
+					"conway utxo validation rule 40: %w", tc.cause,
+				)),
+			)
+		})
+	}
 }

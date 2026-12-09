@@ -1,0 +1,94 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package eras
+
+import (
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// A PlutusV1 spend of an output holding an inline datum: the node reports a
+// BadTranslation for the redeemer, naming the spent input as the source.
+// A treasury donation instead hides the transaction from the script.
+func TestConwayRuleFailureDetail_Translation(t *testing.T) {
+	t.Parallel()
+	v1Script := lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	scriptHash := v1Script.Hash()
+	scriptAddr := append([]byte{0x70}, scriptHash[:]...)
+	spent := rejectionTestInput(0x01)
+	inlineDatum, err := cbor.Encode(uint64(42))
+	require.NoError(t, err)
+	spentOutput, err := cbor.Encode(map[uint]any{
+		0: scriptAddr,
+		1: uint64(5_000_000),
+		2: []any{1, cbor.Tag{Number: 24, Content: inlineDatum}},
+	})
+	require.NoError(t, err)
+	out, err := babbage.NewBabbageTransactionOutputFromCbor(spentOutput)
+	require.NoError(t, err)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, out)
+	tx := func(donation uint64) lcommon.Transaction {
+		body := map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{},
+			2: uint64(200_000),
+		}
+		if donation > 0 {
+			body[22] = donation
+		}
+		raw, err := cbor.Encode([]any{
+			body,
+			map[uint]any{
+				3: []any{[]byte(v1Script)},
+				5: []any{[]any{0, 0, uint64(0), []any{uint64(1), uint64(1)}}},
+			},
+			true,
+			nil,
+		})
+		require.NoError(t, err)
+		decoded, err := conway.NewConwayTransactionFromCbor(raw)
+		require.NoError(t, err)
+		return decoded
+	}
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 10
+
+	cause := lcommon.InlineDatumsNotSupportedError{PlutusVersion: "PlutusV1"}
+	detail := conwayRuleFailureDetail(cause, tx(0), 0, ls, pp)
+	var translation *TranslationError
+	require.ErrorAs(t, detail, &translation)
+	require.ErrorIs(t, detail, cause)
+	assert.Equal(t, 1, translation.Redeemers)
+	require.NotNil(t, translation.InlineDatumInput)
+	assert.Equal(t, spent.String(), translation.InlineDatumInput.String())
+	assert.Nil(t, translation.InlineDatumOutput)
+
+	donation := conway.TreasuryDonationWithPlutusV1V2Error{
+		Donation:      7,
+		PlutusVersion: "PlutusV1",
+	}
+	detail = conwayRuleFailureDetail(donation, tx(7), 0, ls, pp)
+	require.ErrorAs(t, detail, &translation)
+	require.ErrorIs(t, detail, donation)
+	assert.Equal(t, 1, translation.Redeemers)
+	assert.Nil(t, translation.InlineDatumInput)
+}
