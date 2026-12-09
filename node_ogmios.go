@@ -16,12 +16,17 @@ package dingo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/blinklabs-io/dingo/api/ogmios"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
 func (n *Node) startOgmiosAPI() (bool, error) {
@@ -45,6 +50,13 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 	}
 	if n.ledgerState != nil {
 		deps.Ledger = ogmiosLedger{state: n.ledgerState}
+	}
+	if n.mempool != nil && n.ledgerState != nil && n.eventBus != nil {
+		deps.MempoolMonitor = ogmiosMempool{
+			mempool: n.mempool,
+			tip:     n.ledgerState.Tip,
+			events:  n.eventBus,
+		}
 	}
 	if err := plugin.ResolveProvider(
 		n.ctx, n.pluginHost, capability, selection.Provider, selection.Config,
@@ -81,4 +93,108 @@ func (l ogmiosLedger) Output(
 		return nil, err
 	}
 	return utxo.Decode()
+}
+
+// ogmiosMempool adapts the mempool to Ogmios transaction monitoring.
+type ogmiosMempool struct {
+	mempool interface {
+		Transactions() []mempool.MempoolTransaction
+		CapacityBytes() int64
+	}
+	tip    func() ochainsync.Tip
+	events *event.EventBus
+}
+
+var errOgmiosMempoolNoChangeFeed = errors.New(
+	"mempool change events unavailable",
+)
+
+// MempoolSnapshot reads the transactions between two reads of the tip, so the
+// slot it reports is the one the transactions were validated for.
+func (m ogmiosMempool) MempoolSnapshot(
+	ctx context.Context,
+) (ogmios.MempoolSnapshot, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return ogmios.MempoolSnapshot{}, err
+		}
+		before := m.tip().Point
+		pending := m.mempool.Transactions()
+		after := m.tip().Point
+		if before.Slot != after.Slot ||
+			!slices.Equal(before.Hash, after.Hash) {
+			continue
+		}
+		capacity := m.mempool.CapacityBytes()
+		snapshot := ogmios.MempoolSnapshot{
+			Slot:          mempoolSlot(after.Slot, after.Hash),
+			CapacityBytes: uint64(max(capacity, 0)),
+			Transactions:  make([]ogmios.MempoolTransaction, len(pending)),
+		}
+		for i, tx := range pending {
+			snapshot.Transactions[i] = ogmios.MempoolTransaction{
+				ID:   tx.Hash,
+				Type: tx.Type,
+				CBOR: tx.Cbor,
+			}
+		}
+		return snapshot, nil
+	}
+}
+
+// mempoolSlot is the slot the mempool validates transactions for: the slot
+// after the ledger tip, or 0 at the origin.
+func mempoolSlot(tipSlot uint64, tipHash []byte) uint64 {
+	if len(tipHash) == 0 {
+		return 0
+	}
+	return tipSlot + 1
+}
+
+// AwaitMempoolChange subscribes before comparing, so a change between the
+// comparison and the wait still wakes it.
+func (m ogmiosMempool) AwaitMempoolChange(
+	ctx context.Context,
+	held ogmios.MempoolSnapshot,
+) (ogmios.MempoolSnapshot, error) {
+	wake := make(chan struct{}, 1)
+	signal := func(event.Event) {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	for _, eventType := range []event.EventType{
+		mempool.AddTransactionEventType,
+		mempool.RemoveTransactionEventType,
+		ledger.TipEventType,
+	} {
+		subID := m.events.SubscribeFunc(eventType, signal)
+		if subID == 0 {
+			return ogmios.MempoolSnapshot{}, errOgmiosMempoolNoChangeFeed
+		}
+		defer m.events.Unsubscribe(eventType, subID)
+	}
+	for {
+		current, err := m.MempoolSnapshot(ctx)
+		if err != nil {
+			return ogmios.MempoolSnapshot{}, err
+		}
+		if !sameMempoolSnapshot(held, current) {
+			return current, nil
+		}
+		select {
+		case <-ctx.Done():
+			return ogmios.MempoolSnapshot{}, ctx.Err()
+		case <-wake:
+		}
+	}
+}
+
+func sameMempoolSnapshot(a, b ogmios.MempoolSnapshot) bool {
+	return a.Slot == b.Slot && slices.EqualFunc(
+		a.Transactions,
+		b.Transactions,
+		func(x, y ogmios.MempoolTransaction) bool { return x.ID == y.ID },
+	)
 }

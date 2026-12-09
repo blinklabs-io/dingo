@@ -1,0 +1,338 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package eras
+
+import (
+	"maps"
+	"math/big"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The node reports the collateral inputs' value, or the return's own value
+// when only the return holds tokens (validateCollateralContainsNonADA).
+func TestConwayRuleFailureDetail_CollateralContainsNonAda(t *testing.T) {
+	t.Parallel()
+	policy := rejectionTestHash28(0x33)
+	owner := rejectionTestHash28(0x44)
+	tokens := func(n int64) map[lcommon.Blake2b224]map[string]int64 {
+		return map[lcommon.Blake2b224]map[string]int64{policy: {"tok": n}}
+	}
+	withTokens := rejectionTestInput(0x01)
+	adaOnly := rejectionTestInput(0x02)
+	// Each parallel case needs its own state: UtxoById counts lookups.
+	newLedgerState := func() *mockLedgerState {
+		ls := newMockLedgerState()
+		ls.addUtxo(withTokens, rejectionTestOutput(t, owner, 10_000_000, tokens(5)))
+		ls.addUtxo(adaOnly, rejectionTestOutput(t, owner, 4_000_000, nil))
+		return ls
+	}
+	tx := func(collateral any, ret []byte) lcommon.Transaction {
+		body := map[uint]any{
+			0:  rejectionTestInputSet(rejectionTestInput(0x09)),
+			1:  []any{},
+			2:  uint64(200_000),
+			13: collateral,
+		}
+		if ret != nil {
+			body[16] = cbor.RawMessage(ret)
+		}
+		return rejectionTestTx(t, body)
+	}
+	tests := map[string]struct {
+		tx     lcommon.Transaction
+		coin   int64
+		tokens int64
+	}{
+		"inputs and return": {
+			tx: tx(
+				rejectionTestInputSet(withTokens),
+				rejectionTestOutputCbor(t, owner, 3_000_000, tokens(2)),
+			),
+			coin:   10_000_000,
+			tokens: 5,
+		},
+		"return holds more tokens than inputs": {
+			tx: tx(
+				rejectionTestInputSet(withTokens),
+				rejectionTestOutputCbor(t, owner, 3_000_000, tokens(7)),
+			),
+			coin:   10_000_000,
+			tokens: 5,
+		},
+		"inputs without return": {
+			tx:     tx(rejectionTestInputSet(withTokens), nil),
+			coin:   10_000_000,
+			tokens: 5,
+		},
+		"tokens only in return": {
+			tx: tx(
+				rejectionTestInputSet(adaOnly),
+				rejectionTestOutputCbor(t, owner, 1_000_000, tokens(4)),
+			),
+			coin:   1_000_000,
+			tokens: 4,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cause := alonzo.CollateralContainsNonAdaError{}
+			detail := conwayRuleFailureDetail(
+				cause, tc.tx, 0, newLedgerState(), &conway.ConwayProtocolParameters{},
+			)
+			var collateral *CollateralValueError
+			require.ErrorAs(t, detail, &collateral)
+			require.ErrorIs(t, detail, cause)
+			assert.Equal(t, big.NewInt(tc.coin), collateral.Value.Coin)
+			require.NotNil(t, collateral.Value.Assets)
+			assert.Equal(t, big.NewInt(tc.tokens),
+				collateral.Value.Assets.Asset(policy, []byte("tok")))
+		})
+	}
+}
+
+// A missing redeemer names the purpose it was needed for by its item, here
+// the reward account the script withdrawal at redeemer index 0 draws from.
+func TestValidateConwayRequiredRedeemersNamesPurposeItem(t *testing.T) {
+	t.Parallel()
+	plutusScript := lcommon.PlutusV2Script([]byte{0x01, 0x02})
+	scriptHash := plutusScript.Hash()
+	keyHash := make([]byte, lcommon.AddressHashSize)
+	keyHash[0] = 0xaa
+	scriptReward := newConwayRewardAddress(
+		t, lcommon.AddressTypeNoneScript, scriptHash.Bytes(),
+	)
+	keyReward := newConwayRewardAddress(
+		t, lcommon.AddressTypeNoneKey, keyHash,
+	)
+	scriptRewardRaw, err := scriptReward.Bytes()
+	require.NoError(t, err)
+	tx := &mockConwayFeeTx{
+		mockFeeTx: mockFeeTx{
+			txType: txTypeAlonzo,
+			witnesses: &mockWitnessSet{
+				plutusV2Scripts: []lcommon.PlutusV2Script{plutusScript},
+			},
+		},
+		withdrawals: map[*lcommon.Address]*big.Int{
+			keyReward:    big.NewInt(1),
+			scriptReward: big.NewInt(1),
+		},
+	}
+	err = validateConwayPlutusFixture(
+		tx, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+	var missing *MissingRedeemerError
+	require.ErrorAs(t, err, &missing)
+	assert.Equal(t, lcommon.RedeemerTagReward, missing.Tag)
+	assert.Equal(t, scriptRewardRaw, missing.Item)
+	var rule conway.MissingRedeemerForScriptError
+	require.ErrorAs(t, err, &rule)
+	assert.Equal(t, scriptHash, rule.ScriptHash)
+}
+
+// Witness datums named by an output are accepted supplemental datums; one
+// named by a spent script output is not supplemental at all.
+func TestConwayRuleFailureDetail_SupplementalDatums(t *testing.T) {
+	t.Parallel()
+	datumCbor := func(n uint64) []byte {
+		raw, err := cbor.Encode(n)
+		require.NoError(t, err)
+		return raw
+	}
+	hashOf := func(raw []byte) lcommon.Blake2b256 {
+		return lcommon.Blake2b256Hash(raw)
+	}
+	spentDatum, outputDatum, strayDatum := datumCbor(1), datumCbor(2), datumCbor(3)
+	scriptHash := rejectionTestHash28(0x55)
+	scriptAddr := append([]byte{0x70}, scriptHash[:]...)
+	spent := rejectionTestInput(0x01)
+	spentHash := hashOf(spentDatum)
+	spentOutput, err := cbor.Encode([]any{scriptAddr, uint64(5_000_000), spentHash[:]})
+	require.NoError(t, err)
+	out, err := babbage.NewBabbageTransactionOutputFromCbor(spentOutput)
+	require.NoError(t, err)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, out)
+	outputHash := hashOf(outputDatum)
+	producedOutput, err := cbor.Encode([]any{scriptAddr, uint64(2_000_000), outputHash[:]})
+	require.NoError(t, err)
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{cbor.RawMessage(producedOutput)},
+			2: uint64(200_000),
+		},
+		map[uint]any{4: []any{
+			cbor.RawMessage(spentDatum),
+			cbor.RawMessage(outputDatum),
+			cbor.RawMessage(strayDatum),
+		}},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	cause := lcommon.NotAllowedSupplementalDatumsError{
+		DatumHashes: []lcommon.Blake2b256{hashOf(strayDatum)},
+	}
+	detail := conwayRuleFailureDetail(cause, tx, 0, ls, &conway.ConwayProtocolParameters{})
+	var supplemental *SupplementalDatumsError
+	require.ErrorAs(t, detail, &supplemental)
+	require.ErrorAs(t, detail, new(lcommon.NotAllowedSupplementalDatumsError))
+	assert.Equal(t, []lcommon.Blake2b256{outputHash}, supplemental.Acceptable)
+}
+
+// getInputDataHashesTxBody (Alonzo/UTxO.hs) counts a spent output's datum
+// hash only when the spending script resolves to a Plutus script, so a
+// native-script output's datum named by a new output is still supplemental.
+func TestConwayRuleFailureDetail_SupplementalDatumsSpentByScriptKind(t *testing.T) {
+	t.Parallel()
+	datumCbor := func(n uint64) []byte {
+		raw, err := cbor.Encode(n)
+		require.NoError(t, err)
+		return raw
+	}
+	shared, stray := datumCbor(1), datumCbor(2)
+	sharedHash := lcommon.Blake2b256Hash(shared)
+	strayHash := lcommon.Blake2b256Hash(stray)
+	plutusScript := lcommon.PlutusV2Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	nativeScriptCbor, err := cbor.Encode([]any{1, []any{}})
+	require.NoError(t, err)
+	var nativeScript lcommon.NativeScript
+	_, err = cbor.Decode(nativeScriptCbor, &nativeScript)
+	require.NoError(t, err)
+	tests := map[string]struct {
+		script     lcommon.ScriptHash
+		witnesses  map[uint]any
+		acceptable []lcommon.Blake2b256
+	}{
+		"native script": {
+			script:     nativeScript.Hash(),
+			witnesses:  map[uint]any{1: []any{cbor.RawMessage(nativeScriptCbor)}},
+			acceptable: []lcommon.Blake2b256{sharedHash},
+		},
+		"plutus script": {
+			script:     plutusScript.Hash(),
+			witnesses:  map[uint]any{6: []any{[]byte(plutusScript)}},
+			acceptable: []lcommon.Blake2b256{},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			scriptAddr := append([]byte{0x70}, tc.script[:]...)
+			witnesses := map[uint]any{
+				4: []any{cbor.RawMessage(shared), cbor.RawMessage(stray)},
+			}
+			maps.Copy(witnesses, tc.witnesses)
+			produced, err := cbor.Encode(
+				[]any{scriptAddr, uint64(2_000_000), sharedHash[:]},
+			)
+			require.NoError(t, err)
+			raw, err := cbor.Encode([]any{
+				map[uint]any{
+					0: rejectionTestInputSet(rejectionTestInput(0x01)),
+					1: []any{cbor.RawMessage(produced)},
+					2: uint64(200_000),
+				},
+				witnesses,
+				true,
+				nil,
+			})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			spentOutput, err := cbor.Encode(
+				[]any{scriptAddr, uint64(5_000_000), sharedHash[:]},
+			)
+			require.NoError(t, err)
+			out, err := babbage.NewBabbageTransactionOutputFromCbor(spentOutput)
+			require.NoError(t, err)
+			ls := newMockLedgerState()
+			ls.addUtxo(rejectionTestInput(0x01), out)
+			cause := lcommon.NotAllowedSupplementalDatumsError{
+				DatumHashes: []lcommon.Blake2b256{strayHash},
+			}
+			detail := conwayRuleFailureDetail(
+				cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+			)
+			var supplemental *SupplementalDatumsError
+			require.ErrorAs(t, detail, &supplemental)
+			assert.Equal(t, tc.acceptable, supplemental.Acceptable)
+		})
+	}
+}
+
+// The upstream required-redeemer rule runs in phase one and names no
+// purpose item; the detail adds the spent input it was needed for.
+func TestConwayRuleFailureDetail_MissingRedeemer(t *testing.T) {
+	t.Parallel()
+	plutusScript := lcommon.PlutusV2Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	scriptHash := plutusScript.Hash()
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestScriptOutput(t, scriptHash))
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{},
+			2: uint64(200_000),
+		},
+		map[uint]any{6: []any{[]byte(plutusScript)}},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	pp := &conway.ConwayProtocolParameters{}
+	cause := conway.UtxoValidateRequiredRedeemers(tx, 0, ls, pp)
+	require.ErrorAs(t, cause, new(conway.MissingRedeemerForScriptError))
+
+	detail := conwayRuleFailureDetail(cause, tx, 0, ls, pp)
+	var missing *MissingRedeemerError
+	require.ErrorAs(t, detail, &missing)
+	require.ErrorIs(t, detail, cause)
+	assert.Equal(t, lcommon.RedeemerTagSpend, missing.Tag)
+	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Item)
+
+	require.ErrorAs(t, ValidateTxConway(tx, 0, ls, pp), &missing)
+	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Item)
+}
+
+func rejectionTestScriptOutput(
+	t *testing.T,
+	scriptHash lcommon.ScriptHash,
+) *babbage.BabbageTransactionOutput {
+	t.Helper()
+	raw, err := cbor.Encode([]any{
+		append([]byte{0x70}, scriptHash[:]...),
+		uint64(5_000_000),
+	})
+	require.NoError(t, err)
+	out, err := babbage.NewBabbageTransactionOutputFromCbor(raw)
+	require.NoError(t, err)
+	return out
+}

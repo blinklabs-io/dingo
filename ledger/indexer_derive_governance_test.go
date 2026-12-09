@@ -96,6 +96,15 @@ func newGovernanceChain(epoch models.Epoch, major uint) *governanceChain {
 			Reward: types.Uint64((30 - 10*uint64(i)) * governanceAda),
 		})
 	}
+	for i, drepType := range []uint64{
+		models.DrepTypeAlwaysAbstain, models.DrepTypeAlwaysNoConfidence,
+	} {
+		c.accts = append(c.accts, &models.Account{
+			StakingKey: repeatByte(28, byte(0xe5+i)), DrepType: drepType,
+			AddedSlot: 1, Active: true,
+			Reward: types.Uint64((3 + uint64(i)) * governanceAda),
+		})
+	}
 	action := func(a any) []byte {
 		raw, err := cbor.Encode(a)
 		if err != nil {
@@ -532,7 +541,53 @@ func requireGovernanceEquality(
 			return store.ReadFactRows(t.Context(), table, boundaries[0], math.MaxInt64, cursor, 100, txn.Metadata())
 		}, name)
 	}
+	requireDRepStakeSnapshots(t, f, store, idx,
+		[]models.Epoch{first.NewCurrentEpoch, second.NewCurrentEpoch})
 	return facts
+}
+
+// requireDRepStakeSnapshots checks that the IndexerDB records, for each
+// boundary, the DRep stake distribution the ledger's RATIFY read there.
+func requireDRepStakeSnapshots(
+	t *testing.T,
+	f *treasuryRolloverFixture,
+	store metadata.FactRowStore,
+	idx *database.Database,
+	epochs []models.Epoch,
+) {
+	t.Helper()
+	var want []string
+	for _, epoch := range epochs {
+		snapshot, err := f.ls.GovernanceBoundarySnapshotAtSlot(epoch.StartSlot)
+		require.NoError(t, err)
+		require.NotNil(t, snapshot, "epoch %d", epoch.EpochId)
+		require.NotEmpty(t, snapshot.DRepDistribution, "epoch %d", epoch.EpochId)
+		predefined := map[uint8]bool{}
+		for _, e := range snapshot.DRepDistribution {
+			if uint64(e.DRepType) > models.DrepTypeScriptHash {
+				require.Empty(t, e.Credential, "epoch %d", epoch.EpochId)
+				predefined[e.DRepType] = true
+			}
+			want = append(want, fmt.Sprintf(
+				"amount=%d boundary_slot=%d drep=%x drep_type=%d epoch=%d",
+				e.Stake, snapshot.BoundarySlot, e.Credential, e.DRepType,
+				snapshot.Epoch,
+			))
+		}
+		require.Equal(t, map[uint8]bool{
+			uint8(models.DrepTypeAlwaysAbstain):      true,
+			uint8(models.DrepTypeAlwaysNoConfidence): true,
+		}, predefined, "epoch %d", epoch.EpochId)
+	}
+	slices.Sort(want)
+	got := readFactTable(t, func(
+		table metadata.FactTable, cursor int64,
+	) (metadata.FactRows, int64, error) {
+		txn := idx.MetadataTxn(t.Context(), false)
+		defer txn.Release()
+		return store.ReadFactRows(t.Context(), table, 0, math.MaxInt64, cursor, 100, txn.Metadata())
+	}, "drep_stake_snapshot")
+	require.Equal(t, want, got)
 }
 
 func TestDerivedGovernanceEqualsTheLedgers(t *testing.T) {

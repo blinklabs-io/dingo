@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -351,4 +352,176 @@ func TestValidateTxConwayAttachesValueNotConservedDetail(t *testing.T) {
 	require.ErrorAs(t, err, &value)
 	assert.Equal(t, big.NewInt(10_000_000), value.Consumed.Coin)
 	assert.Equal(t, big.NewInt(12_200_000), value.Produced.Coin)
+}
+
+func TestValidateTxConwayAttachesScriptIntegrityPreimage(t *testing.T) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	// A witness datum with no redeemers: the preimage is the empty redeemer
+	// map, the datum list as submitted, and an empty language-view map.
+	datums := []byte{0x81, 0x18, 0x2a}
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{cbor.RawMessage(
+				rejectionTestOutputCbor(t, owner, 9_800_000, nil),
+			)},
+			2:  uint64(200_000),
+			11: bytes.Repeat([]byte{0x11}, 32),
+		},
+		map[uint]any{4: cbor.RawMessage(datums)},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 11
+	err = ValidateTxConway(tx, 0, ls, pp)
+	var mismatch lcommon.ScriptDataHashMismatchError
+	require.ErrorAs(t, err, &mismatch)
+	var detail *ScriptIntegrityHashMismatchError
+	require.ErrorAs(t, err, &detail)
+	assert.Equal(t, uint(11), detail.ProtocolMajor)
+	expected := slices.Concat([]byte{0xa0}, datums, []byte{0xa0})
+	assert.Equal(t, expected, detail.Preimage)
+	assert.Equal(t, mismatch.Computed, lcommon.Blake2b256Hash(detail.Preimage))
+}
+
+func TestConwayRuleFailureDetail_DepositProtocolVersion(t *testing.T) {
+	t.Parallel()
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+	})
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 11
+	for _, cause := range []error{
+		conway.CertificateDepositIncorrectError{
+			CertificateType: lcommon.CertificateTypeRegistration,
+		},
+		conway.CertificateRefundIncorrectError{
+			CertificateType: lcommon.CertificateTypeDeregistration,
+		},
+	} {
+		detail := conwayRuleFailureDetail(cause, tx, 0, newMockLedgerState(), pp)
+		var versioned *ProtocolVersionError
+		require.ErrorAs(t, detail, &versioned)
+		require.ErrorIs(t, detail, cause)
+		assert.Equal(t, uint(11), versioned.Major)
+	}
+}
+
+func TestConwayRuleFailureDetail_Withdrawals(t *testing.T) {
+	t.Parallel()
+	registered := rejectionTestHash28(0x01)
+	unregistered := rejectionTestHash28(0x02)
+	drained := rejectionTestHash28(0x03)
+	ls := newMockLedgerState()
+	ls.networkId = 0
+	ls.stakeRegistered = map[lcommon.Blake2b224]bool{
+		registered: true,
+		drained:    true,
+	}
+	ls.rewardBalances = map[lcommon.Blake2b224]uint64{
+		registered: 500_000_000,
+		drained:    7,
+	}
+	account := func(header byte, hash lcommon.Blake2b224) []byte {
+		return append([]byte{header}, hash[:]...)
+	}
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+		5: map[cbor.ByteString]uint64{
+			cbor.NewByteString(account(0xe0, registered)):   1,
+			cbor.NewByteString(account(0xe1, registered)):   500_000_000,
+			cbor.NewByteString(account(0xe0, unregistered)): 2,
+			cbor.NewByteString(account(0xe0, drained)):      7,
+		},
+	})
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 11
+	causes := map[string]error{
+		"incorrect amount":     shelley.IncorrectWithdrawalAmountError{},
+		"unregistered account": shelley.WithdrawalFromUnregisteredRewardAccountError{},
+	}
+	for name, cause := range causes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			detail := conwayRuleFailureDetail(cause, tx, 0, ls, pp)
+			var withdrawals *WithdrawalsError
+			require.ErrorAs(t, detail, &withdrawals)
+			assert.Equal(t, cause, withdrawals.Err)
+			assert.Equal(t, uint(11), withdrawals.ProtocolMajor)
+
+			missing := map[string]uint64{}
+			for _, w := range withdrawals.Missing {
+				raw, err := w.Account.Bytes()
+				require.NoError(t, err)
+				missing[string(raw)] = w.Amount
+			}
+			// The mainnet form of a registered testnet account is missing,
+			// not matched to the account by credential.
+			assert.Equal(t, map[string]uint64{
+				string(account(0xe1, registered)):   500_000_000,
+				string(account(0xe0, unregistered)): 2,
+			}, missing)
+			require.Len(t, withdrawals.Incomplete, 1)
+			raw, err := withdrawals.Incomplete[0].Account.Bytes()
+			require.NoError(t, err)
+			assert.Equal(t, account(0xe0, registered), raw)
+			assert.Equal(t, uint64(1), withdrawals.Incomplete[0].Amount)
+			assert.Equal(t, uint64(500_000_000), withdrawals.Incomplete[0].Balance)
+		})
+	}
+}
+
+// A withdrawal that drains a registered account through the account's
+// address on another network passes the amount check, which matches
+// accounts by credential. The node still reports the account as missing
+// (withdrawalsThatDoNotDrainAccounts), beside the network failure.
+func TestValidateTxConwayReportsOtherNetworkWithdrawalMissing(t *testing.T) {
+	t.Parallel()
+	registered := rejectionTestHash28(0x01)
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.networkId = 0
+	ls.stakeRegistered = map[lcommon.Blake2b224]bool{registered: true}
+	ls.rewardBalances = map[lcommon.Blake2b224]uint64{registered: 500_000_000}
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	account := append([]byte{0xe1}, registered[:]...)
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{},
+		2: uint64(200_000),
+		5: map[cbor.ByteString]uint64{cbor.NewByteString(account): 500_000_000},
+	})
+	pp := &conway.ConwayProtocolParameters{}
+	pp.ProtocolVersion.Major = 11
+	err := ValidateTxConway(tx, 0, ls, pp)
+	require.ErrorAs(t, err, new(shelley.WrongNetworkWithdrawalError))
+	var withdrawals *WithdrawalsError
+	require.ErrorAs(t, err, &withdrawals)
+	assert.Equal(t, uint(11), withdrawals.ProtocolMajor)
+	assert.Empty(t, withdrawals.Incomplete)
+	require.Len(t, withdrawals.Missing, 1)
+	raw, rawErr := withdrawals.Missing[0].Account.Bytes()
+	require.NoError(t, rawErr)
+	assert.Equal(t, account, raw)
+	assert.Equal(t, uint64(500_000_000), withdrawals.Missing[0].Amount)
+	count := 0
+	for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if errors.As(joined, new(*WithdrawalsError)) {
+			count++
+		}
+	}
+	assert.Equal(t, 1, count)
 }

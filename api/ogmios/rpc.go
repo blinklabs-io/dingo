@@ -27,7 +27,27 @@ import (
 // WebSocket uses one session for its lifetime. Each HTTP POST gets a new one.
 type session struct {
 	methods map[string]rpcMethod
-	release func()
+	// protocols names the mini-protocol of each method that has one. A
+	// WebSocket connection answers each protocol's requests in order, and
+	// different protocols' requests independently.
+	protocols map[string]string
+	release   func()
+}
+
+// protocolOf returns the mini-protocol of the method a request names, or ""
+// for an unknown method or a malformed request.
+func (s session) protocolOf(body []byte) string {
+	// Read the key as resolve does: a struct field would also match "METHOD"
+	// and so route a request to a different lane than the one dispatch runs.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return ""
+	}
+	var method string
+	if json.Unmarshal(fields["method"], &method) != nil {
+		return ""
+	}
+	return s.protocols[method]
 }
 
 // Error lets a method's helpers return an rpcError through the error
@@ -40,6 +60,9 @@ type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    any    `json:"data,omitempty"`
+	// unmatched marks a request Ogmios could not route to a method, such as
+	// one whose params fail to decode. Its reply names no method.
+	unmatched bool
 }
 
 type envelope struct {
@@ -79,6 +102,9 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	reply.Method = method
 	result, fault := s.methods[method](ctx, fields["params"])
 	if fault != nil {
+		if fault.unmatched {
+			reply.Method = ""
+		}
 		reply.Error = fault
 		return encodeResponse(reply, id)
 	}
