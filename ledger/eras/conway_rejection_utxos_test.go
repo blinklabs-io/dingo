@@ -114,8 +114,12 @@ func TestConwayRuleFailureDetail_TranslationYieldsToEarlierGuard(t *testing.T) {
 	require.NoError(t, err)
 	out, err := babbage.NewBabbageTransactionOutputFromCbor(spentOutput)
 	require.NoError(t, err)
-	ls := newMockLedgerState()
-	ls.addUtxo(spent, out)
+	// Each parallel case needs its own state: UtxoById counts lookups.
+	newLedgerState := func() *mockLedgerState {
+		ls := newMockLedgerState()
+		ls.addUtxo(spent, out)
+		return ls
+	}
 	tx := func(extra map[uint]any) lcommon.Transaction {
 		body := map[uint]any{
 			0: rejectionTestInputSet(spent),
@@ -174,7 +178,9 @@ func TestConwayRuleFailureDetail_TranslationYieldsToEarlierGuard(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			detail := conwayRuleFailureDetail(tc.cause, tx(tc.extra), 0, ls, pp)
+			detail := conwayRuleFailureDetail(
+				tc.cause, tx(tc.extra), 0, newLedgerState(), pp,
+			)
 			var translation *TranslationError
 			assert.NotErrorAs(t, detail, &translation)
 			assert.ErrorIs(t, detail, tc.cause)

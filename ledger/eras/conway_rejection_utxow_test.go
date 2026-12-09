@@ -38,9 +38,13 @@ func TestConwayRuleFailureDetail_CollateralContainsNonAda(t *testing.T) {
 	}
 	withTokens := rejectionTestInput(0x01)
 	adaOnly := rejectionTestInput(0x02)
-	ls := newMockLedgerState()
-	ls.addUtxo(withTokens, rejectionTestOutput(t, owner, 10_000_000, tokens(5)))
-	ls.addUtxo(adaOnly, rejectionTestOutput(t, owner, 4_000_000, nil))
+	// Each parallel case needs its own state: UtxoById counts lookups.
+	newLedgerState := func() *mockLedgerState {
+		ls := newMockLedgerState()
+		ls.addUtxo(withTokens, rejectionTestOutput(t, owner, 10_000_000, tokens(5)))
+		ls.addUtxo(adaOnly, rejectionTestOutput(t, owner, 4_000_000, nil))
+		return ls
+	}
 	tx := func(collateral any, ret []byte) lcommon.Transaction {
 		body := map[uint]any{
 			0:  rejectionTestInputSet(rejectionTestInput(0x09)),
@@ -85,7 +89,7 @@ func TestConwayRuleFailureDetail_CollateralContainsNonAda(t *testing.T) {
 			t.Parallel()
 			cause := alonzo.CollateralContainsNonAdaError{}
 			detail := conwayRuleFailureDetail(
-				cause, tc.tx, 0, ls, &conway.ConwayProtocolParameters{},
+				cause, tc.tx, 0, newLedgerState(), &conway.ConwayProtocolParameters{},
 			)
 			var collateral *CollateralValueError
 			require.ErrorAs(t, detail, &collateral)
