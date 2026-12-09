@@ -1749,13 +1749,9 @@ func TestVoteManagerLateRollbackStillPrunesAbandonedChainState(t *testing.T) {
 	)
 }
 
-// TestVoteManagerInvalidationDropsDerivedVoteAndAllowsRevote covers a header
-// cleared *after* its endorser block arrived and the vote was emitted --
-// blockfetch startup failing on an admitted announcing header, for instance.
-// Leaving the vote, tally and dedup record behind would keep the (slot, voter)
-// vote id occupied, so the replacement chain's vote at the same slot would be
-// read as equivocation and dropped.
-func TestVoteManagerInvalidationDropsDerivedVoteAndAllowsRevote(t *testing.T) {
+// Header cleanup drops fork-specific serving and tally state while local
+// signing history still forbids a second vote in the abandoned election.
+func TestVoteManagerInvalidationPreservesLocalSigningHistory(t *testing.T) {
 	t.Parallel()
 
 	slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
@@ -1796,22 +1792,12 @@ func TestVoteManagerInvalidationDropsDerivedVoteAndAllowsRevote(t *testing.T) {
 	assert.Empty(t, fixture.mgr.tallies)
 	fixture.mgr.mu.Unlock()
 
-	// The vote id is free again, so the replacement chain's announcing
-	// block at the same slot is voted on rather than being read as
-	// equivocation.
 	replacementRb := lcommon.NewBlake2b256([]byte("replacement-rb"))
 	replacementEb := lcommon.NewBlake2b256([]byte("replacement-eb"))
-	revote := armAndVote(
-		t,
-		fixture,
-		emittedCh,
-		headerArmingRbSlot,
-		replacementRb,
-		replacementEb,
-		3,
-	)
-	assert.Equal(t, replacementRb, revote.Vote.AnnouncingRbHash)
-	assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}), 1)
+	publishHeaderAnnouncement(fixture, headerArmingRbSlot, replacementRb, replacementEb, 3)
+	waitForAnnouncement(t, fixture, replacementRb)
+	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, replacementRb, replacementEb)
+	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
 }
 
 // TestVoteManagerInvalidationKeepsUnrelatedAnnouncementState pins that the
@@ -1990,14 +1976,12 @@ func TestVoteManagerLocalBlockInvalidationDropsNamedAnnouncement(t *testing.T) {
 	assert.Empty(t, fixture.mgr.tallies)
 	fixture.mgr.mu.Unlock()
 
-	// The vote id is free, so the block that actually won the slot can be
-	// voted on.
 	localRb := lcommon.NewBlake2b256([]byte("local-rb"))
 	localEb := lcommon.NewBlake2b256([]byte("local-eb"))
-	revote := armAndVote(
-		t, fixture, emittedCh, headerArmingRbSlot, localRb, localEb, 3,
-	)
-	assert.Equal(t, localRb, revote.Vote.AnnouncingRbHash)
+	publishHeaderAnnouncement(fixture, headerArmingRbSlot, localRb, localEb, 3)
+	waitForAnnouncement(t, fixture, localRb)
+	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, localRb, localEb)
+	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
 }
 
 // TestVoteManagerLocalBlockInvalidationKeepsUnnamedAnnouncements pins that a
@@ -2020,10 +2004,10 @@ func TestVoteManagerLocalBlockInvalidationKeepsUnnamedAnnouncements(
 	keptEb := lcommon.NewBlake2b256([]byte("kept-eb"))
 	keptSlot := uint64(headerArmingRbSlot - 5)
 
+	armAndVote(t, fixture, emittedCh, keptSlot, keptRb, keptEb, 1)
 	armAndVote(
-		t, fixture, emittedCh, headerArmingRbSlot, discardedRb, discardedEb, 1,
+		t, fixture, emittedCh, headerArmingRbSlot, discardedRb, discardedEb, 2,
 	)
-	armAndVote(t, fixture, emittedCh, keptSlot, keptRb, keptEb, 2)
 	keptVoteId := lcommon.LeiosVoteId{
 		SlotNo:  keptSlot,
 		VoterId: headerArmingSeatedVoterId,
@@ -2058,18 +2042,9 @@ func TestVoteManagerLocalBlockInvalidationKeepsUnnamedAnnouncements(
 	assert.Contains(t, fixture.mgr.acquiredEbs, keptEb)
 }
 
-// TestVoteManagerSameSlotLocalForgeStillVotes is the regression test for the
-// competing same-slot forge. The node votes for a peer's announcing header at
-// slot S, occupying the (slot, voter) vote id; it then forges its own
-// announcing block at the same slot, which discards that peer header.
-//
-// Arming the forged block's announcement before the invalidation frees the id
-// gets its vote rejected as a duplicate, and nothing retries it -- the producer
-// silently misses its own vote. The chain therefore announces a forged block on
-// the ordered header stream immediately behind the invalidation, so the id is
-// always free by the time the announcement is armed. This test delivers the
-// two in that order and requires the local vote.
-func TestVoteManagerSameSlotLocalForgeStillVotes(t *testing.T) {
+// A locally forged replacement must not induce a second local vote in the
+// same election, even after the competing header's serving state is removed.
+func TestVoteManagerSameSlotLocalForgeDoesNotRevote(t *testing.T) {
 	t.Parallel()
 
 	slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
@@ -2122,39 +2097,24 @@ func TestVoteManagerSameSlotLocalForgeStillVotes(t *testing.T) {
 		fixture, headerArmingRbSlot, localRb, localEb, 3,
 	)
 
-	emitted := testutil.RequireReceive(
-		t,
-		emittedCh,
-		testutil.AsyncWait,
-		"the forged block's own vote is emitted once the id is freed",
-	)
-	local, ok := emitted.Data.(VoteEmittedEvent)
-	require.True(t, ok)
-	assert.Equal(t, localRb, local.Vote.AnnouncingRbHash)
-
-	// Exactly one vote, and it is the local one.
+	testutil.WaitForCondition(t, func() bool {
+		fixture.mgr.mu.Lock()
+		defer fixture.mgr.mu.Unlock()
+		return fixture.mgr.latestRbSeq >= 3
+	}, testutil.AsyncWait, "replacement announcement follows invalidation")
 	testutil.RequireNoReceive(
-		t,
-		emittedCh,
-		300*time.Millisecond,
-		"exactly one vote for the slot",
+		t, emittedCh, 300*time.Millisecond,
+		"an emitted vote cannot be contradicted by a local replacement",
 	)
-	raws := fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId})
-	require.Len(t, raws, 1)
-	var stored lcommon.LeiosVote
-	_, err := cbor.Decode(raws[0], &stored)
-	require.NoError(t, err)
-	assert.Equal(t, localRb, stored.AnnouncingRbHash)
-	retained := fixture.retainedVotes([]lcommon.LeiosVoteId{voteId})
-	require.Len(t, retained, 1)
-	assert.Equal(t, localEb, retained[0].ebHash)
+	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
+	assert.Empty(t, fixture.retainedVotes([]lcommon.LeiosVoteId{voteId}))
 
 	fixture.mgr.mu.Lock()
 	defer fixture.mgr.mu.Unlock()
 	assert.NotContains(t, fixture.mgr.announcements, peerRb)
 	assert.NotContains(t, fixture.mgr.acquiredEbs, peerEb)
 	assert.Contains(t, fixture.mgr.announcements, localRb)
-	assert.Contains(t, fixture.mgr.votedAnnouncements, localRb)
+	assert.NotContains(t, fixture.mgr.votedAnnouncements, localRb)
 	for key := range fixture.mgr.tallies {
 		assert.NotEqual(
 			t,
