@@ -35,6 +35,7 @@ import (
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	"github.com/blinklabs-io/dingo/internal/test/leiosclosurefixture"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -174,6 +175,7 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	}
 	require.NotEmpty(t, hashes)
 	last := blocks[len(blocks)-1]
+	setLiveSetTipForTest(t, set, ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()))
 	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
@@ -200,6 +202,7 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 				Index: first.ID, Slot: first.Slot, Hash: first.Hash,
 			},
 		},
+		0,
 	))
 
 	n := &Node{db: db, utxoSet: set, ledgerState: ls}
@@ -315,6 +318,7 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 		nil,
 	))
 	last := blocks[len(blocks)-1]
+	setLiveSetTipForTest(t, set, ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()))
 	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
@@ -388,6 +392,7 @@ func TestTransactionHistoryBackfillSkipsRepeatedLeiosClosureTransactions(
 		scenario.Certifying.SlotNumber(),
 		scenario.Certifying.Hash().Bytes(),
 	)
+	setLiveSetTipForTest(t, set, certifyingPoint)
 	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       certifyingPoint,
 		BlockNumber: scenario.Certifying.BlockNumber(),
@@ -492,6 +497,7 @@ func TestDatumBackfillStartsAfterExpiredBlocks(t *testing.T) {
 		nil,
 	))
 	last := blocks[len(blocks)-1]
+	setLiveSetTipForTest(t, set, ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()))
 	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber(),
@@ -544,6 +550,7 @@ func TestHistoryExpiryCeilingFollowsStorageFeatureBackfills(t *testing.T) {
 				Hash:  bytes.Repeat([]byte{0x40}, 32),
 			},
 		},
+		0,
 	))
 	n := &Node{db: db, datumIndexDB: datumDB, utxoSet: set}
 	m := &storageFeatureBackfill{
@@ -635,6 +642,7 @@ func TestHistoryExpiryResetsReadyStorageFeaturesBeforePruning(t *testing.T) {
 				Hash:  bytes.Repeat([]byte{0x40}, 32),
 			},
 		},
+		0,
 	))
 	n := &Node{db: db, datumIndexDB: datumDB, utxoSet: set}
 	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -748,6 +756,89 @@ func TestOpenStorageFeatureStoresReleasesPreviousStore(t *testing.T) {
 	require.Error(t, n.openStorageFeatureStores(t.Context()))
 	require.Nil(t, n.datumIndexDB, "previous store left open")
 	require.Nil(t, n.storageFeatureBackfill.Load(), "previous worker left running")
+}
+
+// The backfill writes no row for a block after the LedgerDB tip. Live apply
+// indexes such a block when the ledger applies it, and an endorser block's
+// transaction already indexed by the backfill it would skip as applied
+// (#7392). A block the ledger never applies, an orphan, must leave no row.
+func TestTransactionHistoryBackfillSkipsBlocksAfterLedgerDBTip(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	db, err := dbtest.NewDatabase(
+		t,
+		&database.Config{DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	bus := event.NewEventBus(nil, logger)
+	t.Cleanup(bus.Close)
+	cm, err := chain.NewManager(t.Context(), db, bus)
+	require.NoError(t, err)
+	set := livesettest.OpenLedgerDB(t, db)
+	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
+		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
+		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+
+	blocks, err := testfixtures.GenerateConwayChainWithTransactions(3)
+	require.NoError(t, err)
+	hashes := make([][][]byte, 0, len(blocks))
+	for _, block := range blocks {
+		require.NoError(t, db.BlockCreate(models.Block{
+			Hash:     block.Hash().Bytes(),
+			PrevHash: block.PrevHash().Bytes(),
+			Cbor:     block.Cbor(),
+			Slot:     block.SlotNumber(),
+			Number:   block.BlockNumber(),
+			Type:     uint(block.Type()),
+		}, nil))
+		blockHashes := make([][]byte, 0, len(block.Transactions()))
+		for _, tx := range block.Transactions() {
+			blockHashes = append(blockHashes, tx.Hash().Bytes())
+		}
+		require.NotEmpty(t, blockHashes)
+		hashes = append(hashes, blockHashes)
+	}
+	applied, last := blocks[0], blocks[len(blocks)-1]
+	setLiveSetTipForTest(
+		t, set, ocommon.NewPoint(applied.SlotNumber(), applied.Hash().Bytes()),
+	)
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
+		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
+		BlockNumber: last.BlockNumber(),
+	})
+
+	n := &Node{db: db, utxoSet: set, ledgerState: ls}
+	n.config.logger = logger
+	worker := &storageFeatureBackfill{node: n}
+	require.NoError(t, worker.backfillTransactions(t.Context()))
+
+	for i, blockHashes := range hashes {
+		for _, hash := range blockHashes {
+			entry, err := set.TxIndexEntry(hash)
+			require.NoError(t, err)
+			if i == 0 {
+				require.NotNil(t, entry, "applied block's transaction %x", hash)
+				continue
+			}
+			require.Nil(t, entry, "unapplied block's transaction %x", hash)
+		}
+	}
+	progress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.NotNil(t, progress.Lineage)
+	require.Equal(t, last.SlotNumber(), progress.Lineage.Slot)
+}
+
+// setLiveSetTipForTest moves the LedgerDB tip to point, as applying the blocks
+// up to it would. The transaction-history backfill writes rows only for
+// blocks at or before that tip.
+func setLiveSetTipForTest(t *testing.T, set *utxoset.Set, point ocommon.Point) {
+	t.Helper()
+	require.NoError(t, set.ApplyUtxoChanges(&point, nil))
 }
 
 // setLedgerTipForTest persists tip as the applied tip and reloads the
