@@ -1527,8 +1527,7 @@ func TestQuery_UtxoByTxIn_WiredThroughDispatch(t *testing.T) {
 	arr, ok := result.([]any)
 	require.True(t, ok)
 	require.Len(t, arr, 1)
-	m, ok := arr[0].(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
-	require.True(t, ok)
+	m := decodeReplyItem[map[olocalstatequery.UtxoId]cbor.RawMessage](t, arr[0])
 	require.Len(
 		t, m, 1,
 		"utxo created at slot 100 and spent at slot 500 must be live as "+

@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
@@ -88,6 +89,19 @@ type MissingVKeyWitnessesError struct {
 
 func (e *MissingVKeyWitnessesError) Error() string { return e.Err.Error() }
 func (e *MissingVKeyWitnessesError) Unwrap() error { return e.Err }
+
+// ScriptIntegrityHashMismatchError is a Conway script integrity hash failure
+// carrying the major protocol version it was checked under and the script
+// integrity preimage whose hash is the expected value. Preimage is nil when it
+// cannot be rebuilt to hash to that value. Err is the rule's own failure.
+type ScriptIntegrityHashMismatchError struct {
+	ProtocolMajor uint
+	Preimage      []byte
+	Err           error
+}
+
+func (e *ScriptIntegrityHashMismatchError) Error() string { return e.Err.Error() }
+func (e *ScriptIntegrityHashMismatchError) Unwrap() error { return e.Err }
 
 // ProtocolVersionError records the protocol major version a Conway rule
 // failure was judged under, for failures whose ledger encoding depends on it.
@@ -158,6 +172,13 @@ func conwayRuleFailureDetail(
 	if isMissingVKeyWitnessFailure(err) {
 		return missingVKeyWitnessesDetail(err, tx, ls)
 	}
+	if e, ok := errors.AsType[lcommon.ScriptDataHashMismatchError](err); ok {
+		return &ScriptIntegrityHashMismatchError{
+			ProtocolMajor: pp.ProtocolVersion.Major,
+			Preimage:      scriptIntegrityPreimage(e.Computed, tx, ls, pp),
+			Err:           err,
+		}
+	}
 	if pp != nil && isWithdrawalFailure(err) {
 		return withdrawalsDetail(err, tx, ls, pp.ProtocolVersion.Major)
 	}
@@ -180,6 +201,53 @@ func conwayRuleFailureDetail(
 		return proposalNetworkDetail(err, tx, ls)
 	}
 	return err
+}
+
+// scriptIntegrityPreimage rebuilds the bytes the script integrity hash is
+// taken over: the redeemers, the witness datums when there are any, and the
+// language views, each as the hash rule encodes them. It returns nil unless
+// they hash to computed, so a reported preimage is the one the rule hashed.
+func scriptIntegrityPreimage(
+	computed lcommon.Blake2b256,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) []byte {
+	conwayTx, ok := tx.(*conway.ConwayTransaction)
+	if !ok || pp == nil {
+		return nil
+	}
+	wits := &conwayTx.WitnessSet
+	redeemers := wits.WsRedeemers.Cbor()
+	if len(redeemers) == 0 {
+		if wits.WsRedeemers.Len() != 0 {
+			return nil
+		}
+		redeemers = []byte{0xa0}
+	}
+	var datums []byte
+	if len(wits.WsPlutusData.Items()) > 0 {
+		datums = wits.WsPlutusData.Cbor()
+		if len(datums) == 0 {
+			return nil
+		}
+	}
+	view, err := script.NewTxScriptView(tx, ls)
+	if err != nil {
+		return nil
+	}
+	langViews, err := lcommon.EncodeLangViews(
+		view.UsedPlutusVersions(),
+		pp.CostModels,
+	)
+	if err != nil {
+		return nil
+	}
+	preimage := slices.Concat(redeemers, datums, langViews)
+	if lcommon.Blake2b256Hash(preimage) != computed {
+		return nil
+	}
+	return preimage
 }
 
 func isWithdrawalFailure(err error) bool {

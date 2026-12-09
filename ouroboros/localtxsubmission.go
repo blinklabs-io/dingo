@@ -382,17 +382,8 @@ func conwayLedgerFailure(cause error) (any, bool, error) {
 			[]any{gledger.ConwayUtxoInputSetEmptyUTxO},
 		), true, nil
 	}
-	if mismatch, ok := errorValue[lcommon.ScriptDataHashMismatchError](cause); ok {
-		return []any{
-			gledger.ConwayLedgerUtxowFailure,
-			[]any{
-				gledger.ConwayUtxowPPViewHashesDontMatch,
-				// Mismatch (StrictMaybe ScriptIntegrityHash): each side is a
-				// zero- or one-element list, supplied before expected.
-				[]any{mismatch.Declared},
-				[]any{mismatch.Computed},
-			},
-		}, true, nil
+	if failure, ok := conwayScriptIntegrityFailure(cause); ok {
+		return failure, true, nil
 	}
 	if _, ok := errorValue[lcommon.UnexpectedPlutusScriptSuccessError](cause); ok {
 		return conwayUtxosFailure([]any{
@@ -427,6 +418,54 @@ func conwayLedgerFailure(cause error) (any, bool, error) {
 		}), true, nil
 	}
 	return conwayLedgerRuleFailure(cause)
+}
+
+// conwayScriptIntegrityProtocolMajor is the first major protocol version at
+// which the ledger reports a script integrity hash mismatch with the
+// constructor that carries the expected preimage (Alonzo Rules/Utxow.hs,
+// checkScriptIntegrityHash).
+const conwayScriptIntegrityProtocolMajor = 11
+
+// conwayScriptIntegrityFailure encodes a script integrity hash mismatch with
+// the constructor the protocol version selects. A failure without the
+// version, or at a version needing a preimage that is unavailable, is not
+// matched. A zero major version means the version is unknown, not that the
+// legacy constructor applies.
+func conwayScriptIntegrityFailure(cause error) (any, bool) {
+	detail, ok := errors.AsType[*eras.ScriptIntegrityHashMismatchError](cause)
+	if !ok {
+		return nil, false
+	}
+	if detail.ProtocolMajor == 0 {
+		return nil, false
+	}
+	mismatch, ok := errorValue[lcommon.ScriptDataHashMismatchError](detail)
+	if !ok {
+		return nil, false
+	}
+	// Mismatch (StrictMaybe ScriptIntegrityHash): each side is a zero- or
+	// one-element list, supplied before expected.
+	supplied := []any{mismatch.Declared}
+	expected := []any{mismatch.Computed}
+	if detail.ProtocolMajor < conwayScriptIntegrityProtocolMajor {
+		return []any{
+			gledger.ConwayLedgerUtxowFailure,
+			[]any{gledger.ConwayUtxowPPViewHashesDontMatch, supplied, expected},
+		}, true
+	}
+	if detail.Preimage == nil {
+		return nil, false
+	}
+	// This constructor encodes the Mismatch as one nested record rather
+	// than inline, then the preimage as StrictMaybe ByteString.
+	return []any{
+		gledger.ConwayLedgerUtxowFailure,
+		[]any{
+			gledger.ConwayUtxowScriptIntegrityHashMismatch,
+			[]any{supplied, expected},
+			[]any{detail.Preimage},
+		},
+	}, true
 }
 
 func isInputSetEmpty(cause error) bool {
