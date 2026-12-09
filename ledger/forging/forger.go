@@ -2281,7 +2281,12 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 		}
 		if validationErr != nil {
-			if yieldedToIdenticalBlock(validationErr) {
+			// Only a validation that reached no verdict can be the
+			// identical block's doing. A verdict judges these exact bytes
+			// against their parent, so the chain's identical copy is just
+			// as invalid and the slot is a failed forge.
+			if errors.Is(validationErr, ErrForgedBlockStateChanged) &&
+				yieldedToIdenticalBlock(validationErr) {
 				return nil
 			}
 			f.incCouldNotForge()

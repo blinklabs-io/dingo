@@ -104,6 +104,22 @@ func (v *tipLandingValidator) ValidateForgedBlock(
 	return fmt.Errorf("%w: applied tip moved", ErrForgedBlockStateChanged)
 }
 
+// ruleFailingLandingValidator lands the sibling's block, then judges this
+// producer's copy invalid against the parent state. The sibling's copy has
+// the same bytes, so it is invalid too.
+type ruleFailingLandingValidator struct {
+	landing
+}
+
+func (v *ruleFailingLandingValidator) ValidateForgedBlock(
+	_ context.Context,
+	block ledger.Block,
+	_ []byte,
+) error {
+	v.land(block.SlotNumber())
+	return errors.New("transaction input not found")
+}
+
 type identicalBlockCase struct {
 	name       string
 	landHash   []byte
@@ -308,6 +324,41 @@ func TestForgeRetriedIdenticalBlockCountsNoSelectionFallback(t *testing.T) {
 				), "a slot taken by a rival block is lost")
 			})
 		}
+	}
+}
+
+// TestForgeSelfValidationVerdictIsMissedDespiteIdenticalBlock covers a block
+// self-validation judged invalid against its parent: the identical copy at the
+// tip or the header frontier carries the same invalid body, so the slot is a
+// failed forge and is counted missed.
+func TestForgeSelfValidationVerdictIsMissedDespiteIdenticalBlock(t *testing.T) {
+	t.Parallel()
+
+	block := newForgerTestBlock(10, 2)
+	for _, tc := range identicalBlockCases(block) {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.wantMissed = 1
+			var logs bytes.Buffer
+			broadcaster := &forgerTestBroadcaster{}
+			forger := newIdenticalBlockForger(t, block, tc, &logs,
+				func(cfg *ForgerConfig, land landing) {
+					cfg.BlockBroadcaster = broadcaster
+					cfg.BlockValidator = &ruleFailingLandingValidator{
+						landing: land,
+					}
+				},
+			)
+
+			err := forger.checkAndForgeProduction(t.Context())
+
+			require.Error(t, err)
+			require.Zero(t, broadcaster.calls, "invalid block was added")
+			requireIdenticalBlockOutcome(t, forger, tc, &logs)
+			require.Equal(t, float64(1), testutil.ToFloat64(
+				forger.metrics.forgeValidationFailed,
+			), "self-validation failure")
+		})
 	}
 }
 
