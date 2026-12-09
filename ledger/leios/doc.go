@@ -25,8 +25,8 @@
 //
 // Votes carry a BLS12-381 MinSig signature (48-byte signatures in G1,
 // 96-byte public keys in G2). Normal votes sign the slot and endorser-block
-// hash; Musashi prototype votes sign the hash of the ranking block that
-// announced the endorser block. Collected votes meet quorum when their combined
+// hash; Musashi prototype votes sign the bare hash bytes of the ranking block
+// that announced the endorser block. Collected votes meet quorum when their combined
 // stake is at least the QuorumStakeThreshold protocol parameter (tau) times
 // total active stake. Quorum produces a certificate of the signers bitfield
 // plus one aggregated BLS signature.

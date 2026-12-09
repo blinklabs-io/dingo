@@ -783,7 +783,7 @@ func TestVoteManagerVotesFromHeaderArrivalBeforeRankingBlockApplies(
 	)
 	require.NoError(t, VerifyVoteSignature(
 		fixture.keys[headerArmingSeatedVoterId].PublicKey(),
-		PrototypeVoteMessageBytes(rbHash),
+		rbHash.Bytes(),
 		emitted.Vote.VoteSignature,
 	))
 
@@ -2787,19 +2787,26 @@ func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
 	t *testing.T,
 ) {
 	t.Parallel()
-	fixture := newManagerFixture(t, func(f *managerFixture, cfg *VoteManagerConfig) {
-		keys := make(map[string]*lcommon.LeiosKey, len(f.members))
-		for _, member := range f.members {
-			key := f.keys[member.VoterId]
-			proof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
-			require.NoError(t, err)
-			keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
-				PublicKey:       key.PublicKeyBytes(),
-				PossessionProof: proof,
+	fixture := newManagerFixture(
+		t,
+		func(f *managerFixture, cfg *VoteManagerConfig) {
+			keys := make(map[string]*lcommon.LeiosKey, len(f.members))
+			for _, member := range f.members {
+				key := f.keys[member.VoterId]
+				proof, err := signWithDST(
+					key,
+					key.PublicKeyBytes(),
+					LeiosPoPDST,
+				)
+				require.NoError(t, err)
+				keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
+					PublicKey:       key.PublicKeyBytes(),
+					PossessionProof: proof,
+				}
 			}
-		}
-		cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
-	})
+			cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
+		},
+	)
 	rbHash := lcommon.NewBlake2b256([]byte("announcing ranking block"))
 	otherHash := lcommon.NewBlake2b256([]byte("another ranking block"))
 	signers := make([]byte, lcommon.LeiosSignerBitfieldSize(10))
@@ -2819,7 +2826,8 @@ func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
 		return aggregate
 	}
 	bareSignature := certify(rbHash.Bytes())
-	cborSignature := certify(PrototypeVoteMessageBytes(rbHash))
+	cborMessage := append([]byte{0x58, 0x20}, rbHash.Bytes()...)
+	cborSignature := certify(cborMessage)
 
 	for name, signature := range map[string][]byte{
 		"bare": bareSignature,
@@ -2842,7 +2850,7 @@ func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
 		5,
 		signers,
 		bareSignature,
-		PrototypeVoteMessageBytes(rbHash),
+		cborMessage,
 	), ErrInvalidCertificate)
 	err := fixture.mgr.ValidateDijkstraCertificate(5, signers, bareSignature)
 	require.Error(t, err)
@@ -7146,4 +7154,81 @@ func (f *managerFixture) retainedVotes(
 		}
 	}
 	return ret
+}
+
+func TestVoteManagerAcceptsBareHashPrototypeVotes(t *testing.T) {
+	t.Parallel()
+	slots := &fakeSlotProvider{slot: 501}
+	fixture := newManagerFixture(
+		t,
+		withVoteRejectionMetrics,
+		func(_ *managerFixture, cfg *VoteManagerConfig) {
+			cfg.SlotProvider = slots
+		},
+	)
+	for i := range uint64(voteInvalidPeerLimit + 1) {
+		slot := uint64(501) + i
+		slots.setSlot(slot)
+		rbHash := lcommon.NewBlake2b256([]byte(fmt.Sprintf("bare-rb-%d", i)))
+		ebHash := lcommon.NewBlake2b256([]byte(fmt.Sprintf("bare-eb-%d", i)))
+		fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)
+		signature, err := SignVote(fixture.keys[3], rbHash.Bytes())
+		require.NoError(t, err)
+		require.NoError(
+			t,
+			fixture.mgr.HandlePrototypeVote(
+				"reference-peer",
+				lcommon.LeiosPrototypeVote{
+					AnnouncingRbHash: rbHash, VoterId: 3, VoteSignature: signature,
+				},
+			),
+		)
+		fixture.mgr.mu.Lock()
+		stored := fixture.mgr.votesById[lcommon.LeiosVoteId{SlotNo: slot, VoterId: 3}]
+		fixture.mgr.mu.Unlock()
+		require.NotNil(t, stored)
+		require.True(t, stored.verified)
+	}
+	require.Zero(t, fixture.rejectedSignatures())
+}
+
+func TestVoteManagerRejectsNoncanonicalPrototypeSignatures(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"cbor_hash", "wrong_hash", "wrong_key"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			fixture := newManagerFixture(t, withVoteRejectionMetrics)
+			rbHash := lcommon.NewBlake2b256([]byte("announcing block"))
+			ebHash := lcommon.NewBlake2b256([]byte("announced block"))
+			fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
+			key := fixture.keys[3]
+			msg := rbHash.Bytes()
+			switch kind {
+			case "cbor_hash":
+				msg = append([]byte{0x58, 0x20}, msg...)
+			case "wrong_hash":
+				msg = lcommon.NewBlake2b256([]byte("different block")).Bytes()
+			case "wrong_key":
+				key = fixture.keys[4]
+			}
+			signature, err := SignVote(key, msg)
+			require.NoError(t, err)
+			require.NoError(
+				t,
+				fixture.mgr.HandlePrototypeVote(
+					"peer",
+					lcommon.LeiosPrototypeVote{
+						AnnouncingRbHash: rbHash, VoterId: 3, VoteSignature: signature,
+					},
+				),
+			)
+			require.Empty(
+				t,
+				fixture.mgr.VotesByIds(
+					[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 3}},
+				),
+			)
+			require.Equal(t, float64(1), fixture.rejectedSignatures())
+		})
+	}
 }
