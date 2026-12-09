@@ -22,6 +22,7 @@ import (
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -102,6 +103,47 @@ type ScriptIntegrityHashMismatchError struct {
 func (e *ScriptIntegrityHashMismatchError) Error() string { return e.Err.Error() }
 func (e *ScriptIntegrityHashMismatchError) Unwrap() error { return e.Err }
 
+// ProtocolVersionError records the protocol major version a Conway rule
+// failure was judged under, for failures whose ledger encoding depends on it.
+// Err is the rule's own failure.
+type ProtocolVersionError struct {
+	Major uint
+	Err   error
+}
+
+func (e *ProtocolVersionError) Error() string { return e.Err.Error() }
+func (e *ProtocolVersionError) Unwrap() error { return e.Err }
+
+// Withdrawal is a reward account and the lovelace a transaction withdraws
+// from it.
+type Withdrawal struct {
+	Account lcommon.Address
+	Amount  uint64
+}
+
+// IncompleteWithdrawal is a withdrawal from a registered reward account that
+// does not withdraw the account's whole balance.
+type IncompleteWithdrawal struct {
+	Account lcommon.Address
+	Amount  uint64
+	Balance uint64
+}
+
+// WithdrawalsError is a Conway withdrawal failure carrying every withdrawal
+// the ledger rejects: Missing ones name an account that is not registered on
+// the ledger's network, Incomplete ones do not drain their account.
+// ProtocolMajor is the version the rule judged them under, which decides the
+// rule that reports them. Err is the rule's own failure.
+type WithdrawalsError struct {
+	ProtocolMajor uint
+	Missing       []Withdrawal
+	Incomplete    []IncompleteWithdrawal
+	Err           error
+}
+
+func (e *WithdrawalsError) Error() string { return e.Err.Error() }
+func (e *WithdrawalsError) Unwrap() error { return e.Err }
+
 // conwayRuleFailureDetail attaches the data cardano-node reports for a rule
 // failure whose gouroboros error does not carry it. It returns err unchanged
 // when the failure needs nothing more or the data cannot be derived.
@@ -136,6 +178,27 @@ func conwayRuleFailureDetail(
 			Preimage:      scriptIntegrityPreimage(e.Computed, tx, ls, pp),
 			Err:           err,
 		}
+	}
+	if pp != nil && isWithdrawalFailure(err) {
+		return withdrawalsDetail(err, tx, ls, pp.ProtocolVersion.Major)
+	}
+	if pp != nil && isCertificateDepositFailure(err) {
+		return &ProtocolVersionError{Major: pp.ProtocolVersion.Major, Err: err}
+	}
+	if pp != nil && isTranslationFailure(err) {
+		return translationDetail(err, tx, ls, pp)
+	}
+	if _, ok := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](err); ok {
+		return supplementalDatumsDetail(err, tx, ls)
+	}
+	if e, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](err); ok {
+		return missingRedeemerDetail(err, e, tx, ls)
+	}
+	if _, ok := errors.AsType[alonzo.CollateralContainsNonAdaError](err); ok {
+		return collateralNonAdaDetail(err, tx, ls)
+	}
+	if _, ok := errors.AsType[conway.WrongNetworkProposalAddressError](err); ok {
+		return proposalNetworkDetail(err, tx, ls)
 	}
 	return err
 }
@@ -185,6 +248,118 @@ func scriptIntegrityPreimage(
 		return nil
 	}
 	return preimage
+}
+
+func isWithdrawalFailure(err error) bool {
+	if _, ok := errors.AsType[shelley.WithdrawalFromUnregisteredRewardAccountError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[shelley.IncorrectWithdrawalAmountError](err)
+	return ok
+}
+
+// errOtherNetworkWithdrawals stands for the withdrawal rule's failure when
+// only the network rule rejects a withdrawal.
+var errOtherNetworkWithdrawals = errors.New(
+	"conway withdrawal validation: withdrawal from an account on another network",
+)
+
+// otherNetworkWithdrawalsFailure reports the missing accounts the ledger
+// finds when the network rule rejects a withdrawal but the withdrawal rule,
+// which matches accounts by credential, raises nothing it can classify:
+// withdrawalsThatDoNotDrainAccounts (Cardano/Ledger/State/Account.hs) still
+// counts the account on another network as missing. Like the withdrawal
+// rule, it judges only a transaction whose scripts are expected to pass.
+func otherNetworkWithdrawalsFailure(
+	failures []rankedRuleFailure,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) (rankedRuleFailure, bool) {
+	if pp == nil || !tx.IsValid() {
+		return rankedRuleFailure{}, false
+	}
+	wrongNetwork := false
+	for _, failure := range failures {
+		if isWithdrawalFailure(failure.err) {
+			return rankedRuleFailure{}, false
+		}
+		if _, ok := errors.AsType[shelley.WrongNetworkWithdrawalError](failure.err); ok {
+			wrongNetwork = true
+		}
+	}
+	if !wrongNetwork {
+		return rankedRuleFailure{}, false
+	}
+	detail, ok := errors.AsType[*WithdrawalsError](withdrawalsDetail(
+		errOtherNetworkWithdrawals, tx, ls, pp.ProtocolVersion.Major,
+	))
+	if !ok {
+		return rankedRuleFailure{}, false
+	}
+	return rankedRuleFailure{
+		rank: conwayRuleIdRank(lcommon.UtxoValidationRuleWithdrawals),
+		err:  detail,
+	}, true
+}
+
+// withdrawalsDetail collects every withdrawal the ledger rejects, where the
+// rule stops at the first. As withdrawalsThatDoNotDrainAccounts
+// (Cardano/Ledger/State/Account.hs) does, an account address on another
+// network is missing even when its credential is registered.
+func withdrawalsDetail(
+	err error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	protocolMajor uint,
+) error {
+	if ls == nil {
+		return err
+	}
+	detail := &WithdrawalsError{ProtocolMajor: protocolMajor, Err: err}
+	for addr, amount := range tx.Withdrawals() {
+		if addr == nil || amount == nil || !amount.IsUint64() {
+			return err
+		}
+		withdrawal := Withdrawal{Account: *addr, Amount: amount.Uint64()}
+		if addr.NetworkId() != ls.NetworkId() {
+			detail.Missing = append(detail.Missing, withdrawal)
+			continue
+		}
+		cred, credErr := addr.RewardAccountCredential()
+		if credErr != nil {
+			return err
+		}
+		balance, balanceErr := ls.RewardAccountBalance(cred)
+		if balanceErr != nil {
+			return err
+		}
+		switch {
+		case balance == nil:
+			detail.Missing = append(detail.Missing, withdrawal)
+		case *balance != withdrawal.Amount:
+			detail.Incomplete = append(detail.Incomplete, IncompleteWithdrawal{
+				Account: withdrawal.Account,
+				Amount:  withdrawal.Amount,
+				Balance: *balance,
+			})
+		}
+	}
+	if len(detail.Missing) == 0 && len(detail.Incomplete) == 0 {
+		return err
+	}
+	return detail
+}
+
+// isCertificateDepositFailure reports a wrong certificate deposit or refund.
+// From protocol version 11 the DELEG rule reports the supplied and expected
+// amounts; before it, the supplied amount alone.
+func isCertificateDepositFailure(err error) bool {
+	if _, ok := errors.AsType[conway.CertificateDepositIncorrectError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[conway.CertificateRefundIncorrectError](err)
+	return ok
 }
 
 // valueNotConservedDetail rebuilds the consumed and produced values as the

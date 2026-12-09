@@ -44,6 +44,9 @@ type ProviderDependencies struct {
 	// Ledger evaluates transactions. Nil leaves evaluation answering an
 	// internal error.
 	Ledger Ledger
+	// MempoolMonitor supplies mempool snapshots. Nil leaves acquireMempool
+	// answering an internal error.
+	MempoolMonitor MempoolMonitor
 }
 
 // RegisterProvider registers the built-in Ogmios transport.
@@ -79,10 +82,10 @@ func RegisterProvider(host *plugin.Host) error {
 				),
 				tls:     tls,
 				origins: deps.CORSAllowedOrigins,
-				newSession: newSessionFactory(&txSubmission{
-					mempool: deps.Mempool,
-					ledger:  deps.Ledger,
-				}),
+				newSession: newSessionFactory(
+					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
+					deps.MempoolMonitor,
+				),
 			}
 			return server, server, nil
 		},
@@ -90,11 +93,22 @@ func RegisterProvider(host *plugin.Host) error {
 }
 
 // newSessionFactory returns the constructor for a connection's session. The
-// transaction submission methods keep no state, so sessions share them.
-func newSessionFactory(txs *txSubmission) func() session {
+// transaction submission methods keep no state, so sessions share them; each
+// session holds its own mempool snapshot.
+func newSessionFactory(
+	txs *txSubmission,
+	mempool MempoolMonitor,
+) func() session {
 	return func() session {
 		methods := make(map[string]rpcMethod)
-		txs.register(methods)
-		return session{methods: methods}
+		protocols := make(map[string]string)
+		txs.register(methods, protocols)
+		monitor := &txMonitor{source: mempool}
+		monitor.register(methods, protocols)
+		return session{
+			methods:   methods,
+			protocols: protocols,
+			release:   monitor.release,
+		}
 	}
 }
