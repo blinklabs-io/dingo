@@ -101,6 +101,50 @@ func TestShouldRatifyReportsAppliedThresholds(t *testing.T) {
 	}
 }
 
+// An action RATIFY refuses on its own terms still reports the threshold each
+// group was held to, so the recorded row is never an evaluated one without
+// thresholds.
+func TestShouldRatifyReportsThresholdsOfRefusedActions(t *testing.T) {
+	t.Parallel()
+	pparams := conwayPParamsFixture(10)
+	pparams.CommitteeTermLimit = 5
+	update := func(expiry uint64) *lcommon.UpdateCommitteeGovAction {
+		return &lcommon.UpdateCommitteeGovAction{
+			Type: uint(lcommon.GovActionTypeUpdateCommittee),
+			CredEpochs: map[*lcommon.Credential]uint64{{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.NewBlake2b224(testBytes(28, 0x42)),
+			}: expiry},
+		}
+	}
+	tally := &ProposalTally{
+		ActionType:     uint8(lcommon.GovActionTypeUpdateCommittee),
+		DRepYesStake:   100,
+		DRepTotalStake: 100,
+		SPOYesStake:    100,
+		SPOTotalStake:  100,
+	}
+	in := ratifyInputs(tally, pparams, 10, 5, big.NewRat(2, 3), 10, false)
+	in.CurrentEpoch = 10
+
+	within := in
+	within.GovAction = update(15)
+	ok := ShouldRatify(within)
+	assert.True(t, ok.Ratified)
+
+	tooLong := in
+	tooLong.GovAction = update(16)
+	refused := ShouldRatify(tooLong)
+	assert.False(t, refused.Ratified)
+	assert.Equal(t, "committee member term exceeds limit", refused.FailureReason)
+	assert.Equal(t, ok.DRepThreshold, refused.DRepThreshold)
+	assert.Equal(t, ok.SPOThreshold, refused.SPOThreshold)
+	assert.NotNil(t, refused.DRepThreshold)
+	assert.NotNil(t, refused.SPOThreshold)
+	assert.True(t, refused.DRepApproved)
+	assert.True(t, refused.SPOApproved)
+}
+
 // The boundary decision keeps the tally and verdict of every proposal RATIFY
 // evaluated, in RATIFY's order. Asked to, it also tallies a proposal RATIFY
 // skipped, with the reason, without changing what RATIFY accepts.
@@ -175,6 +219,9 @@ func TestRatificationDecisionKeepsTallies(t *testing.T) {
 	assert.Equal(t, RatifySkipParentNotRoot, skipped.Reason)
 	assert.Equal(t, RatifyDecision{}, skipped.Decision)
 	// The skipped proposal's votes are tallied as the others' are.
+	assert.Equal(t, evaluated.Tallies[0].Tally.SPOYesStake, skipped.Tally.SPOYesStake)
+	assert.Equal(t, evaluated.Tallies[0].Tally.SPOTotalStake, skipped.Tally.SPOTotalStake)
+	assert.NotZero(t, skipped.Tally.SPOTotalStake)
 	assert.Equal(t, evaluated.Tallies[0].Tally.CCYesCount, skipped.Tally.CCYesCount)
 	assert.NotZero(t, skipped.Tally.CCTotalCount)
 	assert.Equal(t, evaluated.Ratified, all.Ratified)

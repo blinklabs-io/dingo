@@ -16,6 +16,7 @@ package governance
 
 import (
 	"bytes"
+	"cmp"
 	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -91,6 +92,10 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 		return decision
 	}
 
+	// An action-level rule that refuses the action is applied after the
+	// voter groups are, so a refused action still reports each group's
+	// threshold and approval.
+	var refusal string
 	inBootstrap := in.MajorVersion == bootstrapProtocolVersion
 	if inBootstrap {
 		// Conway validation admits only InfoAction, ParameterChange, and
@@ -107,27 +112,23 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 			lcommon.GovActionTypeUpdateCommittee,
 			lcommon.GovActionTypeNewConstitution,
 			lcommon.GovActionTypeInfo:
-			decision.FailureReason = "action is not eligible during bootstrap"
-			return decision
+			refusal = "action is not eligible during bootstrap"
 		default:
-			decision.FailureReason = "action is not eligible during bootstrap"
-			return decision
+			refusal = "action is not eligible during bootstrap"
 		}
 	}
 
 	if actionType == lcommon.GovActionTypeUpdateCommittee {
 		updateCommittee, ok := in.GovAction.(*lcommon.UpdateCommitteeGovAction)
-		if !ok || updateCommittee == nil {
-			decision.FailureReason = "missing update committee action"
-			return decision
-		}
-		if !committeeTermsWithinLimit(
+		switch {
+		case !ok || updateCommittee == nil:
+			refusal = cmp.Or(refusal, "missing update committee action")
+		case !committeeTermsWithinLimit(
 			updateCommittee,
 			in.CurrentEpoch,
 			in.PParams.CommitteeTermLimit,
-		) {
-			decision.FailureReason = "committee member term exceeds limit"
-			return decision
+		):
+			refusal = cmp.Or(refusal, "committee member term exceeds limit")
 		}
 	}
 
@@ -196,6 +197,11 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 
 	decision.Ratified = decision.DRepApproved && decision.SPOApproved &&
 		decision.CCApproved
+	if refusal != "" {
+		decision.Ratified = false
+		decision.FailureReason = refusal
+		return decision
+	}
 	if !decision.Ratified && decision.FailureReason == "" {
 		decision.FailureReason = "threshold not met"
 	}

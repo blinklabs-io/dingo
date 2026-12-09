@@ -120,8 +120,8 @@ func (s *Store) SaveGovernanceRatifyTallies(
 }
 
 // governanceRatifyGroupArgs returns a group's six column values in table
-// order, with a NULL threshold for a group that does not gate the action and
-// a NULL met for a proposal RATIFY did not evaluate.
+// order. A proposal RATIFY did not evaluate has a NULL threshold and met, and
+// so does a threshold for a group that does not gate the action.
 func governanceRatifyGroupArgs(
 	g metadata.GovernanceRatifyGroupTally,
 	evaluated bool,
@@ -135,7 +135,7 @@ func governanceRatifyGroupArgs(
 		values = append(values, n)
 	}
 	var threshold any
-	if g.Threshold != "" {
+	if evaluated && g.Threshold != "" {
 		threshold = g.Threshold
 	}
 	var met any
