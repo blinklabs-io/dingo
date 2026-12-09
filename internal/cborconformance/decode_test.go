@@ -581,11 +581,33 @@ func TestConwayProtocolVersionUsesSpecifiedIntegerWidths(t *testing.T) {
 		raw      []byte
 		wantFail bool
 	}{
-		{name: "maximum minor version", rule: "protocol-version", raw: []byte{0x82, 0x00, 0x1a, 0xff, 0xff, 0xff, 0xff}},
-		{name: "indefinite version array", rule: "protocol-version", raw: []byte{0x9f, 0x00, 0x01, 0xff}},
-		{name: "major version limit", rule: "major-protocol-version", raw: []byte{0x0d}},
-		{name: "major version above limit", rule: "major-protocol-version", raw: []byte{0x0e}, wantFail: true},
-		{name: "protocol major above limit", rule: "protocol-version", raw: []byte{0x82, 0x0e, 0x00}, wantFail: true},
+		{
+			name: "maximum minor version",
+			rule: "protocol-version",
+			raw:  []byte{0x82, 0x00, 0x1a, 0xff, 0xff, 0xff, 0xff},
+		},
+		{
+			name: "indefinite version array",
+			rule: "protocol-version",
+			raw:  []byte{0x9f, 0x00, 0x01, 0xff},
+		},
+		{
+			name: "major version limit",
+			rule: "major-protocol-version",
+			raw:  []byte{0x0d},
+		},
+		{
+			name:     "major version above limit",
+			rule:     "major-protocol-version",
+			raw:      []byte{0x0e},
+			wantFail: true,
+		},
+		{
+			name:     "protocol major above limit",
+			rule:     "protocol-version",
+			raw:      []byte{0x82, 0x0e, 0x00},
+			wantFail: true,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := reencode(EraConway, test.rule, test.raw)

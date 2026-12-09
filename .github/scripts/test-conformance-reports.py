@@ -35,10 +35,11 @@ case "$pkg" in
   [ -n "${DINGO_CONFORMANCE_REVISION:-}" ] || exit 1
   [ -n "${DINGO_CONFORMANCE_IMPLEMENTATION_COMMIT:-}" ] || exit 1
   case "$*" in
-  *TestWriteDijkstraConformanceReport*) protocol=12.0 ;;
-  *TestWriteConformanceReport*) protocol=11.0 ;;
+  *TestWriteDijkstraConformanceReport*) protocol=12.0 era=dijkstra ;;
+  *TestWriteConformanceReport*) protocol=11.0 era=conway ;;
   *) exit 1 ;;
   esac
+  [ "${DINGO_CONFORMANCE_ERA:-conway}" = "$era" ] || exit 1
   implementation='"implementation_commit":"'$DINGO_CONFORMANCE_IMPLEMENTATION_COMMIT'",'
   [ -z "${STUB_CBOR_BROKEN:-}" ] || implementation=
   cat >"$DINGO_CONFORMANCE_OUTPUT" <<JSON || exit 1

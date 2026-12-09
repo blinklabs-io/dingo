@@ -245,6 +245,7 @@ generate_cbor_report() {
   fi
   run_generator "$report" cbor-decoding "$CBOR_GENERATOR_TIMEOUT_SECONDS" \
     env DINGO_CONFORMANCE_INPUT="${CBOR_DATASET_DIR}/dataset/${era}" \
+    DINGO_CONFORMANCE_ERA="$era" \
     DINGO_CONFORMANCE_REVISION="$dataset_revision" \
     DINGO_CONFORMANCE_IMPLEMENTATION_COMMIT="$implementation_revision" \
     DINGO_CONFORMANCE_OUTPUT="$report" \
