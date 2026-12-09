@@ -40,14 +40,29 @@ import (
 // under test binds it.
 func freeLoopbackPort(t *testing.T) uint {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	_, port, err := net.SplitHostPort(ln.Addr().String())
-	require.NoError(t, err)
-	require.NoError(t, ln.Close())
-	parsed, err := strconv.ParseUint(port, 10, 16)
-	require.NoError(t, err)
-	return uint(parsed)
+	return freeLoopbackPorts(t, 1)[0]
+}
+
+// freeLoopbackPorts returns n distinct ports nothing holds. Every listener
+// stays open until all n are chosen, so no two calls return the same port.
+func freeLoopbackPorts(t *testing.T, n int) []uint {
+	t.Helper()
+	listeners := make([]net.Listener, 0, n)
+	ports := make([]uint, 0, n)
+	for range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		listeners = append(listeners, ln)
+		_, port, err := net.SplitHostPort(ln.Addr().String())
+		require.NoError(t, err)
+		parsed, err := strconv.ParseUint(port, 10, 16)
+		require.NoError(t, err)
+		ports = append(ports, uint(parsed))
+	}
+	for _, ln := range listeners {
+		require.NoError(t, ln.Close())
+	}
+	return ports
 }
 
 // lockMetadataStore holds the sqlite metadata file under an exclusive lock, so
@@ -224,9 +239,10 @@ func TestResolveStartupSettingsHandsEachChainItsProbe(t *testing.T) {
 	t.Cleanup(func() { config.PublishConfig(saved) })
 
 	dir := t.TempDir()
+	free := freeLoopbackPorts(t, 2)
 	ports := map[string]uint{
-		"cardano-a": freeLoopbackPort(t),
-		"cardano-b": freeLoopbackPort(t),
+		"cardano-a": free[0],
+		"cardano-b": free[1],
 	}
 	yaml := "chains:\n"
 	for _, name := range []string{"cardano-a", "cardano-b"} {
