@@ -6924,8 +6924,14 @@ backfill: each batch takes the next pools in key order that a registered
 `reward_live_stake` row delegates to (cursor: hex of the last pool key hash,
 200 pools per batch), sums their rows and their credentials' pending credits in
 Go, and replaces each pool's row, so a repeated batch is idempotent. A batch's
-cost follows its pools' delegators. `TestPoolLiveStakeBackfillSumsExistingRows`
-pins the backfill. Migration `pool-live-stake-funded` (after `pool-live-stake`)
+cost follows its pools' delegators. The pending credits are read only for the
+credited rounds that still hold an unfolded credit (on SQLite one seek per
+`reward_credit_round` row on `idx_reward_account_output_pending_round`); each
+such round drives a search of `idx_reward_account_output_credential_epoch` on
+`(credential, epoch)`, so a batch does not read its delegators' folded reward
+history. `TestPoolLiveStakeBackfillSumsExistingRows` pins the backfill,
+`TestPoolLiveStakeBackfillPendingRewardSeeksCreditedEpochs` its plan and
+`TestPoolLiveStakeBackfillPendingRewardSkipsFoldedRounds` its round set. Migration `pool-live-stake-funded` (after `pool-live-stake`)
 adds `funded` and fills it with a batched backfill over the same pool ranges,
 writing each pool's count so a repeated batch is idempotent. The backfill sums `reward_live_stake` as it stands, so the
 table keeps its invariant, but on a database written before every account
