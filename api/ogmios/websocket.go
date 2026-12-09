@@ -92,6 +92,9 @@ func (t *transport) runWebSocket(
 				return
 			}
 			response, _ := s.dispatch(ctx, body)
+			if s.finished != nil {
+				s.finished(requestMethod(body))
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -119,7 +122,21 @@ func (t *transport) runWebSocket(
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(readWait))
-			protocol := s.protocolOf(body)
+			method := requestMethod(body)
+			if s.admit != nil {
+				if fault := s.admit(method); fault != nil {
+					writeMu.Lock()
+					err := conn.WriteMessage(
+						websocket.TextMessage, refuse(body, method, fault),
+					)
+					writeMu.Unlock()
+					if err != nil {
+						return
+					}
+					continue
+				}
+			}
+			protocol := s.protocols[method]
 			inbox := lanes[protocol]
 			if inbox == nil {
 				inbox = &requestQueue{ready: sync.NewCond(&sync.Mutex{})}

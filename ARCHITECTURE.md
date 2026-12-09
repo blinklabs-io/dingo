@@ -678,7 +678,8 @@ session and each HTTP POST a fresh session. A connection answers each
 mini-protocol's requests in order and different mini-protocols' requests
 independently, so a request that waits, such as an acquired mempool snapshot
 awaiting a change, does not stall the connection's other protocols. A session
-holds its own mempool snapshot. Disconnecting or stopping the listener cancels
+holds its own mempool snapshot and chain cursor; the cursor serves a block only
+once the ledger has applied it. Disconnecting or stopping the listener cancels
 in-flight requests and releases the session.
 
 ### API restrictions

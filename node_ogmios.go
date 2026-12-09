@@ -50,6 +50,7 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 	}
 	if n.ledgerState != nil {
 		deps.Ledger = ogmiosLedger{state: n.ledgerState}
+		deps.Chain = ogmiosChain{state: n.ledgerState}
 	}
 	if n.mempool != nil && n.ledgerState != nil && n.eventBus != nil {
 		deps.MempoolMonitor = ogmiosMempool{

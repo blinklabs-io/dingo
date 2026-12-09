@@ -47,6 +47,9 @@ type ProviderDependencies struct {
 	// MempoolMonitor supplies mempool snapshots. Nil leaves acquireMempool
 	// answering an internal error.
 	MempoolMonitor MempoolMonitor
+	// Chain supplies chain cursors. Nil leaves chain synchronization
+	// answering an internal error.
+	Chain ChainSource
 }
 
 // RegisterProvider registers the built-in Ogmios transport.
@@ -85,6 +88,7 @@ func RegisterProvider(host *plugin.Host) error {
 				newSession: newSessionFactory(
 					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
 					deps.MempoolMonitor,
+					deps.Chain,
 				),
 			}
 			return server, server, nil
@@ -94,10 +98,11 @@ func RegisterProvider(host *plugin.Host) error {
 
 // newSessionFactory returns the constructor for a connection's session. The
 // transaction submission methods keep no state, so sessions share them; each
-// session holds its own mempool snapshot.
+// session holds its own mempool snapshot and chain cursor.
 func newSessionFactory(
 	txs *txSubmission,
 	mempool MempoolMonitor,
+	chain ChainSource,
 ) func() session {
 	return func() session {
 		methods := make(map[string]rpcMethod)
@@ -105,10 +110,17 @@ func newSessionFactory(
 		txs.register(methods, protocols)
 		monitor := &txMonitor{source: mempool}
 		monitor.register(methods, protocols)
+		sync := &chainSync{source: chain}
+		sync.register(methods, protocols)
 		return session{
 			methods:   methods,
 			protocols: protocols,
-			release:   monitor.release,
+			release: func() {
+				monitor.release()
+				sync.release()
+			},
+			admit:    sync.admit,
+			finished: sync.finished,
 		}
 	}
 }

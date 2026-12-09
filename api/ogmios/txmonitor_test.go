@@ -81,7 +81,7 @@ type monitorSession struct {
 }
 
 func newMonitorSession(t *testing.T, source MempoolMonitor) monitorSession {
-	return monitorSession{t, newSessionFactory(&txSubmission{}, source)()}
+	return monitorSession{t, newSessionFactory(&txSubmission{}, source, nil)()}
 }
 
 func (s monitorSession) call(method, params string) string {
@@ -231,7 +231,7 @@ func TestTxMonitorSessionsHoldSeparateSnapshots(t *testing.T) {
 		Slot:         5,
 		Transactions: []MempoolTransaction{tx},
 	}}
-	factory := newSessionFactory(&txSubmission{}, source)
+	factory := newSessionFactory(&txSubmission{}, source, nil)
 	first := monitorSession{t, factory()}
 	second := monitorSession{t, factory()}
 
@@ -438,16 +438,16 @@ func mustJSON(t *testing.T, value any) string {
 	return string(wire)
 }
 
-func TestProtocolOfReadsTheExactMethodKey(t *testing.T) {
+func TestRequestMethodReadsTheExactMethodKey(t *testing.T) {
 	t.Parallel()
-	s := newMonitorSession(t, &changingMempool{}).session
-	require.Equal(t, txMonitorProtocol, s.protocolOf(
+	require.Equal(t, "releaseMempool", requestMethod(
 		[]byte(`{"method":"releaseMempool"}`),
 	))
 	// dispatch runs the exact "method" key, so a differently-cased key must
-	// not pick the lane.
-	require.Equal(t, txMonitorProtocol, s.protocolOf(
+	// not pick the method that routes the request.
+	require.Equal(t, "releaseMempool", requestMethod(
 		[]byte(`{"method":"releaseMempool","METHOD":"submitTransaction"}`),
 	))
-	require.Empty(t, s.protocolOf([]byte(`{"METHOD":"releaseMempool"}`)))
+	require.Empty(t, requestMethod([]byte(`{"METHOD":"releaseMempool"}`)))
+	require.Empty(t, requestMethod([]byte(`[`)))
 }
