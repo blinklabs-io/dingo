@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -195,8 +196,20 @@ func TestTxMonitorReacquireWaitsForAChange(t *testing.T) {
 		`{"transaction":{"id":"`+held.Transactions[0].ID+`"}}`,
 	)
 
+	reply := make(chan string, 1)
+	go func() { reply <- s.call("acquireMempool", "") }()
+	testutil.RequireNoReceive(
+		t, reply, 100*time.Millisecond, "an acquire with no change",
+	)
 	source.changes <- changed
-	s.requireResult("acquireMempool", "", `{"acquired":"mempool","slot":11}`)
+	require.JSONEq(
+		t,
+		`{"jsonrpc":"2.0","method":"acquireMempool",`+
+			`"result":{"acquired":"mempool","slot":11},"id":1}`,
+		testutil.RequireReceive(
+			t, reply, testutil.AsyncWait, "the acquire after a change",
+		),
+	)
 	require.Equal(t, []MempoolSnapshot{held}, source.awaited)
 	// A new snapshot starts from its first transaction.
 	s.requireResult(
@@ -423,4 +436,18 @@ func mustJSON(t *testing.T, value any) string {
 	wire, err := json.Marshal(value)
 	require.NoError(t, err)
 	return string(wire)
+}
+
+func TestProtocolOfReadsTheExactMethodKey(t *testing.T) {
+	t.Parallel()
+	s := newMonitorSession(t, &changingMempool{}).session
+	require.Equal(t, txMonitorProtocol, s.protocolOf(
+		[]byte(`{"method":"releaseMempool"}`),
+	))
+	// dispatch runs the exact "method" key, so a differently-cased key must
+	// not pick the lane.
+	require.Equal(t, txMonitorProtocol, s.protocolOf(
+		[]byte(`{"method":"releaseMempool","METHOD":"submitTransaction"}`),
+	))
+	require.Empty(t, s.protocolOf([]byte(`{"METHOD":"releaseMempool"}`)))
 }

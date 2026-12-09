@@ -37,13 +37,17 @@ type session struct {
 // protocolOf returns the mini-protocol of the method a request names, or ""
 // for an unknown method or a malformed request.
 func (s session) protocolOf(body []byte) string {
-	var request struct {
-		Method string `json:"method"`
-	}
-	if json.Unmarshal(body, &request) != nil {
+	// Read the key as resolve does: a struct field would also match "METHOD"
+	// and so route a request to a different lane than the one dispatch runs.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
 		return ""
 	}
-	return s.protocols[request.Method]
+	var method string
+	if json.Unmarshal(fields["method"], &method) != nil {
+		return ""
+	}
+	return s.protocols[method]
 }
 
 // Error lets a method's helpers return an rpcError through the error

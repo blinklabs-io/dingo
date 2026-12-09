@@ -28,8 +28,8 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
-	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,7 +132,9 @@ func TestOgmiosMempoolAwaitsAChange(t *testing.T) {
 	held, err := adapter.MempoolSnapshot(t.Context())
 	require.NoError(t, err)
 	awaiting := func() bool {
-		return bus.HasSubscribers(mempool.AddTransactionEventType)
+		return bus.HasSubscribers(mempool.AddTransactionEventType) &&
+			bus.HasSubscribers(mempool.RemoveTransactionEventType) &&
+			bus.HasSubscribers(ledger.TipEventType)
 	}
 	await := func(ctx context.Context) chan error {
 		done := make(chan error, 1)
