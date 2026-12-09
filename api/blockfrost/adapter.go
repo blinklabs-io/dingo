@@ -185,6 +185,9 @@ type NodeAdapter struct {
 	// calidusKeys caches each pool's selected Calidus key registration per
 	// tip point.
 	calidusKeys tipCache[map[string]calidusRegistration]
+	// immutablePoint, when set, replaces the ledger's immutable point; tests
+	// use it to fix the settled slot.
+	immutablePoint func(context.Context) (ocommon.Point, bool, error)
 	// epochActivity caches the block and transaction totals of epochs no
 	// rollback can reach.
 	epochActivity epochActivityCache

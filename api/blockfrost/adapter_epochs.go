@@ -94,7 +94,7 @@ func (a *NodeAdapter) epochInfoFor(
 		}
 	}
 	meta := db.Metadata()
-	activity, err := a.epochActivityFor(ctx, txn, epoch, endSlot, tipSlot)
+	activity, err := a.epochActivityFor(ctx, txn, epoch, endSlot)
 	if err != nil {
 		return EpochInfo{}, err
 	}
@@ -188,29 +188,21 @@ func (c *epochActivityCache) put(epoch uint64, activity epochActivity) {
 	c.epochs[epoch] = activity
 }
 
-// epochSettled reports whether no rollback can change what epoch's slots
-// hold: the epoch has ended and its last slot is more than a stability window
-// behind the tip. The current era's window is at least as long as any earlier
-// era's, so it bounds a rollback into any epoch.
-func (a *NodeAdapter) epochSettled(epoch models.Epoch, tipSlot uint64) bool {
-	if epoch.LengthInSlots == 0 {
-		return false
-	}
-	lastSlot := epoch.StartSlot + uint64(epoch.LengthInSlots) - 1
-	window := a.ledgerState.StabilityWindow()
-	return lastSlot < tipSlot && tipSlot-lastSlot > window
-}
-
 // epochActivityFor returns the activity of epoch over its slots through
-// endSlot, from the cache when the epoch is settled.
+// endSlot, from the cache when the epoch is settled: it has ended at or before
+// the settled slot, so no rollback can change what its slots hold.
 func (a *NodeAdapter) epochActivityFor(
 	ctx context.Context,
 	txn *database.Txn,
 	epoch models.Epoch,
 	endSlot uint64,
-	tipSlot uint64,
 ) (epochActivity, error) {
-	settled := a.epochSettled(epoch, tipSlot)
+	settledSlot, ok, err := a.settledSlot(ctx, txn)
+	if err != nil {
+		return epochActivity{}, err
+	}
+	settled := ok && epoch.LengthInSlots > 0 &&
+		epoch.StartSlot+uint64(epoch.LengthInSlots)-1 <= settledSlot
 	if settled {
 		if activity, ok := a.epochActivity.get(epoch.EpochId); ok {
 			return activity, nil
