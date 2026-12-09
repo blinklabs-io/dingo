@@ -2394,16 +2394,17 @@ func translateSchemaSQLInSchema(
 				"DROP INDEX `idx_asset_fingerprint` ON `asset`",
 			)
 			for index, table := range map[string]string{
-				"idx_reward_live_stake_updated_slot":  "reward_live_stake",
-				"idx_account_reward_delta_tx_hash":    "account_reward_delta",
-				"idx_account_reward_delta_withdrawal": "account_reward_delta",
-				"idx_account_drep":                    "account",
-				"idx_datum_hash":                      "datum",
-				"idx_script_hash":                     "script",
-				"idx_applied_transaction_block_hash":  "applied_transaction",
-				"idx_utxo_address_address":            "utxo_address",
-				"idx_asset_holding_asset_id":          "asset_holding",
-				"idx_addr_tx_payment":                 "address_transaction",
+				"idx_reward_live_stake_updated_slot":     "reward_live_stake",
+				"idx_account_reward_delta_tx_hash":       "account_reward_delta",
+				"idx_account_reward_delta_withdrawal":    "account_reward_delta",
+				"idx_account_drep":                       "account",
+				"idx_datum_hash":                         "datum",
+				"idx_script_hash":                        "script",
+				"idx_applied_transaction_block_hash":     "applied_transaction",
+				"idx_utxo_address_address":               "utxo_address",
+				"idx_asset_holding_asset_id":             "asset_holding",
+				"idx_addr_tx_payment":                    "address_transaction",
+				"idx_reward_stake_input_span_last_first": "reward_stake_input_span",
 			} {
 				value = strings.ReplaceAll(
 					value,

@@ -92,6 +92,74 @@ SELECT EXISTS (
 	return exists, nil
 }
 
+// FoldUncreditedRewardOutputsBefore marks folded the spendable, unguarded
+// outputs of every epoch below beforeEpoch that has no reward_credit_round row,
+// and drops that epoch's drep_pending_credit and drep_expiring_pending_credit
+// rows, returning how many epochs it folded.
+//
+// A round the boundary credits straight to account.reward is never recorded in
+// reward_credit_round, so compaction, which folds recorded rounds, never folds
+// its outputs. No reader counts them, as readers add only recorded rounds, but
+// every read that collects the epochs holding unfolded credits visits them,
+// and the DRep pending-credit rows are kept for their epochs on every account
+// write. Rounds are applied in epoch order and a round is recorded when it is
+// applied, so an unrecorded epoch below a recorded one was credited directly;
+// the round precomputed for the next boundary is above every recorded round.
+// Folding them changes no balance.
+func (s *Store) FoldUncreditedRewardOutputsBefore(
+	beforeEpoch uint64,
+	txn types.Txn,
+) (int, error) {
+	before, err := checkedInt64(beforeEpoch)
+	if err != nil {
+		return 0, fmt.Errorf("fold uncredited reward outputs epoch: %w", err)
+	}
+	folded := 0
+	err = s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		credited := map[int64]struct{}{}
+		rounds, err := s.pendingRewardCreditRounds(ctx, db)
+		if err != nil {
+			return err
+		}
+		for _, round := range rounds {
+			credited[int64(round.SnapshotEpoch)] = struct{}{} //nolint:gosec // read back from an int64 column
+		}
+		probe := s.dialect.Rebind(unfoldedEpochProbeSQL)
+		after := int64(-1)
+		for {
+			var next sql.NullInt64
+			if err := db.QueryRowContext(ctx, probe, after).Scan(&next); err != nil {
+				return fmt.Errorf("find unfolded reward credit epoch: %w", err)
+			}
+			if !next.Valid || next.Int64 >= before {
+				return nil
+			}
+			after = next.Int64
+			if _, ok := credited[after]; ok {
+				continue
+			}
+			if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
+UPDATE reward_account_output SET folded = TRUE
+WHERE spendable = TRUE AND guarded = FALSE AND folded = FALSE AND epoch = ?`),
+				after,
+			); err != nil {
+				return fmt.Errorf("fold uncredited reward outputs: %w", err)
+			}
+			for _, table := range []string{
+				"drep_pending_credit", "drep_expiring_pending_credit",
+			} {
+				if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+					`DELETE FROM `+table+` WHERE epoch = ?`,
+				), after); err != nil && !missingTable(err) {
+					return fmt.Errorf("drop %s of uncredited epoch: %w", table, err)
+				}
+			}
+			folded++
+		}
+	})
+	return folded, err
+}
+
 func (s *Store) SetPendingRewardCreditRounds(
 	rounds []models.RewardCreditRound,
 	txn types.Txn,
@@ -425,7 +493,9 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 		}
 	}
 	chunk := max(1, s.dialect.ParameterLimit())
-	err = s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+	// Folding writes reward_account_output only; the claimed amounts reach
+	// account.reward through the caller's own bracketed write.
+	err = s.drepPower().trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
 		for start := 0; start < len(ret); start += chunk {
 			end := min(start+chunk, len(ret))
 			ids := make([]any, 0, end-start)

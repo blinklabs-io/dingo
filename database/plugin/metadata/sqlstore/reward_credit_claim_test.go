@@ -33,22 +33,55 @@ import (
 
 // statementRecorder collects every SQL text the connections it wraps prepare,
 // query or execute, with the values bound to each query or execution (none
-// for a prepare).
+// for a prepare). It separately collects every execution with its bound
+// values, including those of prepared statements, which never reach the
+// connection's own query and exec methods.
 type statementRecorder struct {
 	mu         sync.Mutex
 	statements []string
 	args       [][]any
+	executed   []recordedExecution
+}
+
+// recordedExecution is one query or exec, direct or through a prepared
+// statement, with the values bound to it.
+type recordedExecution struct {
+	query string
+	args  []any
+}
+
+func namedValues(args []driver.NamedValue) []any {
+	var values []any
+	for _, arg := range args {
+		values = append(values, arg.Value)
+	}
+	return values
 }
 
 func (r *statementRecorder) record(query string, args []driver.NamedValue) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var values []any
-	for _, arg := range args {
-		values = append(values, arg.Value)
-	}
 	r.statements = append(r.statements, query)
-	r.args = append(r.args, values)
+	r.args = append(r.args, namedValues(args))
+}
+
+func (r *statementRecorder) recordExecution(
+	query string,
+	args []driver.NamedValue,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.executed = append(r.executed, recordedExecution{
+		query: query,
+		args:  namedValues(args),
+	})
+}
+
+// executions returns every execution recorded so far, in order.
+func (r *statementRecorder) executions() []recordedExecution {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedExecution(nil), r.executed...)
 }
 
 func (r *statementRecorder) snapshot() []string {
@@ -97,7 +130,35 @@ func (c *recordingConn) PrepareContext(
 	query string,
 ) (driver.Stmt, error) {
 	c.recorder.record(query, nil)
-	return c.Conn.(driver.ConnPrepareContext).PrepareContext(ctx, query)
+	stmt, err := c.Conn.(driver.ConnPrepareContext).PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingStmt{Stmt: stmt, query: query, recorder: c.recorder}, nil
+}
+
+// recordingStmt records each execution of a prepared statement with its bound
+// values, then forwards to the modernc statement.
+type recordingStmt struct {
+	driver.Stmt
+	query    string
+	recorder *statementRecorder
+}
+
+func (s *recordingStmt) ExecContext(
+	ctx context.Context,
+	args []driver.NamedValue,
+) (driver.Result, error) {
+	s.recorder.recordExecution(s.query, args)
+	return s.Stmt.(driver.StmtExecContext).ExecContext(ctx, args)
+}
+
+func (s *recordingStmt) QueryContext(
+	ctx context.Context,
+	args []driver.NamedValue,
+) (driver.Rows, error) {
+	s.recorder.recordExecution(s.query, args)
+	return s.Stmt.(driver.StmtQueryContext).QueryContext(ctx, args)
 }
 
 func (c *recordingConn) QueryContext(
@@ -106,6 +167,7 @@ func (c *recordingConn) QueryContext(
 	args []driver.NamedValue,
 ) (driver.Rows, error) {
 	c.recorder.record(query, args)
+	c.recorder.recordExecution(query, args)
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 
@@ -115,6 +177,7 @@ func (c *recordingConn) ExecContext(
 	args []driver.NamedValue,
 ) (driver.Result, error) {
 	c.recorder.record(query, args)
+	c.recorder.recordExecution(query, args)
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
 }
 

@@ -19,6 +19,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -510,26 +512,37 @@ func (s *Store) AccountLastWitnessSlots(
 		return nil, err
 	}
 	requested := make(map[string]struct{}, len(refs))
-	keys := make([][]byte, 0, len(refs))
-	seen := make(map[string]struct{}, len(refs))
 	for _, ref := range refs {
 		requested[ref.MapKey()] = struct{}{}
-		if _, ok := seen[string(ref.Key)]; ok {
-			continue
-		}
-		seen[string(ref.Key)] = struct{}{}
-		keys = append(keys, ref.Key)
 	}
 	sources := append(append([]string{}, accountWitnessTables...),
 		"account_withdrawal_witness")
-	for start := 0; start < len(keys); start += 400 {
-		end := min(start+400, len(keys))
-		for _, table := range sources {
+	tags, keysByTag := credentialKeysByTag(refs)
+	for _, tag := range tags {
+		keys := keysByTag[tag]
+		for start := 0; start < len(keys); start += 400 {
+			end := min(start+400, len(keys))
+			for _, table := range sources {
+				if err := mergeWitnessSlots(
+					ctx,
+					db,
+					table,
+					false,
+					tag,
+					keys[start:end],
+					maxSlot,
+					requested,
+					ret,
+				); err != nil {
+					return nil, err
+				}
+			}
 			if err := mergeWitnessSlots(
 				ctx,
 				db,
-				table,
-				false,
+				"account_reward_delta",
+				true,
+				tag,
 				keys[start:end],
 				maxSlot,
 				requested,
@@ -537,18 +550,6 @@ func (s *Store) AccountLastWitnessSlots(
 			); err != nil {
 				return nil, err
 			}
-		}
-		if err := mergeWitnessSlots(
-			ctx,
-			db,
-			"account_reward_delta",
-			true,
-			keys[start:end],
-			maxSlot,
-			requested,
-			ret,
-		); err != nil {
-			return nil, err
 		}
 	}
 	return ret, nil
@@ -740,45 +741,47 @@ func (s *Store) GetAccountsActiveAtSlot(
 		return nil, err
 	}
 	requested := make(map[string]models.StakeCredentialRef, len(refs))
-	keys := make([][]byte, 0, len(refs))
-	seenKeys := make(map[string]struct{}, len(refs))
 	for _, ref := range refs {
 		requested[ref.MapKey()] = ref
-		if _, ok := seenKeys[string(ref.Key)]; ok {
-			continue
-		}
-		seenKeys[string(ref.Key)] = struct{}{}
-		keys = append(keys, ref.Key)
 	}
 	registrations := make(map[string]accountCertificateSlot, len(refs))
-	deregistrations := make(map[string]accountCertificateSlot, len(refs))
-	for start := 0; start < len(keys); start += 400 {
-		end := min(start+400, len(keys))
-		chunk := keys[start:end]
-		for _, table := range accountRegistrationStateTables {
-			if err := mergeAccountCertificateSlots(
-				ctx,
-				db,
-				table,
-				chunk,
-				slot,
-				requested,
-				registrations,
-			); err != nil {
-				return nil, err
+	deregistrations := make(
+		map[string]accountCertificateSlot,
+		len(refs),
+	)
+	tags, keysByTag := credentialKeysByTag(refs)
+	for _, tag := range tags {
+		keys := keysByTag[tag]
+		for start := 0; start < len(keys); start += 400 {
+			end := min(start+400, len(keys))
+			chunk := keys[start:end]
+			for _, table := range accountRegistrationStateTables {
+				if err := mergeAccountCertificateSlots(
+					ctx,
+					db,
+					table,
+					tag,
+					chunk,
+					slot,
+					requested,
+					registrations,
+				); err != nil {
+					return nil, err
+				}
 			}
-		}
-		for _, table := range accountDeregistrationStateTables {
-			if err := mergeAccountCertificateSlots(
-				ctx,
-				db,
-				table,
-				chunk,
-				slot,
-				requested,
-				deregistrations,
-			); err != nil {
-				return nil, err
+			for _, table := range accountDeregistrationStateTables {
+				if err := mergeAccountCertificateSlots(
+					ctx,
+					db,
+					table,
+					tag,
+					chunk,
+					slot,
+					requested,
+					deregistrations,
+				); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -999,31 +1002,46 @@ func addLimitOffset(
 	return query, args
 }
 
+// accountWitnessSlotsSQL selects the latest slot in table for keys of one
+// credential tag, binding the tag as accountCertificateSlotsSQL does.
+func accountWitnessSlotsSQL(
+	table string,
+	withdrawalsOnly bool,
+	keys int,
+) string {
+	withdrawal := ""
+	if withdrawalsOnly {
+		withdrawal = "withdrawal = TRUE AND "
+	}
+	return `
+SELECT credential_tag, staking_key, MAX(added_slot)
+FROM ` + table + `
+WHERE ` + withdrawal + `credential_tag = ?
+  AND staking_key IN (` + bindPlaceholders(keys) + `)
+  AND added_slot <= ?
+GROUP BY credential_tag, staking_key`
+}
+
 func mergeWitnessSlots(
 	ctx context.Context,
 	db queryer,
 	table string,
 	withdrawalsOnly bool,
+	tag uint8,
 	keys [][]byte,
 	maxSlot uint64,
 	requested map[string]struct{},
 	ret map[string]uint64,
 ) error {
-	args := make([]any, 0, len(keys)+1)
+	args := make([]any, 0, len(keys)+2)
+	args = append(args, tag)
 	for _, key := range keys {
 		args = append(args, key)
 	}
 	args = append(args, maxSlot)
-	withdrawal := ""
-	if withdrawalsOnly {
-		withdrawal = "withdrawal = TRUE AND "
-	}
-	rows, err := db.QueryContext(ctx, `
-SELECT credential_tag, staking_key, MAX(added_slot)
-FROM `+table+`
-WHERE `+withdrawal+`staking_key IN (`+bindPlaceholders(len(keys))+`)
-  AND added_slot <= ?
-GROUP BY credential_tag, staking_key`,
+	rows, err := db.QueryContext(
+		ctx,
+		accountWitnessSlotsSQL(table, withdrawalsOnly, len(keys)),
 		args...,
 	)
 	if err != nil {
@@ -1048,11 +1066,18 @@ GROUP BY credential_tag, staking_key`,
 	return rows.Err()
 }
 
+// accountCertificateSlotsSQL selects the slot and certificate of each
+// certificate in table for keys of one credential tag. The tag must be
+// bound: every certificate table is indexed on (credential_tag,
+// staking_key), and with staking_key alone SQLite can reach that index only
+// by skip-scanning the tag, which costs tens of times more per key on a
+// large table and dominated the reward prefilter at each epoch boundary.
 func accountCertificateSlotsSQL(table string, keys int) string {
 	return `
 SELECT credential_tag, staking_key, added_slot, certificate_id
 FROM ` + table + `
-WHERE staking_key IN (` + bindPlaceholders(keys) + `)
+WHERE credential_tag = ?
+  AND staking_key IN (` + bindPlaceholders(keys) + `)
   AND added_slot <= ?`
 }
 
@@ -1066,12 +1091,14 @@ func mergeAccountCertificateSlots(
 	ctx context.Context,
 	db queryer,
 	table string,
+	tag uint8,
 	keys [][]byte,
 	slot uint64,
 	requested map[string]models.StakeCredentialRef,
 	slots map[string]accountCertificateSlot,
 ) error {
-	args := make([]any, 0, len(keys)+1)
+	args := make([]any, 0, len(keys)+2)
+	args = append(args, tag)
 	for _, key := range keys {
 		args = append(args, key)
 	}
@@ -1112,6 +1139,27 @@ func mergeAccountCertificateSlots(
 		}
 	}
 	return rows.Err()
+}
+
+// credentialKeysByTag returns refs' keys grouped by credential tag, each key
+// once per tag, and the tags in ascending order. A batched lookup binds the
+// tag with its keys so it seeks the (credential_tag, staking_key) indexes
+// instead of skip-scanning them.
+func credentialKeysByTag(
+	refs []models.StakeCredentialRef,
+) ([]uint8, map[uint8][][]byte) {
+	keysByTag := make(map[uint8][][]byte)
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		mapKey := ref.MapKey()
+		if _, ok := seen[mapKey]; ok {
+			continue
+		}
+		seen[mapKey] = struct{}{}
+		keysByTag[ref.Tag] = append(keysByTag[ref.Tag], ref.Key)
+	}
+	tags := slices.Sorted(maps.Keys(keysByTag))
+	return tags, keysByTag
 }
 
 // sameSlotRegistrationWins reports, for each credential whose newest

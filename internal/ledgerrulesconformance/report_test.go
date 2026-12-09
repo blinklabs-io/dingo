@@ -526,7 +526,7 @@ func TestRecordLeavesAnUnmappedFixtureOutOfTheReport(t *testing.T) {
 
 func TestReportJSONIncludesTheDatasetCommit(t *testing.T) {
 	t.Parallel()
-	const commit = "53467f05047cd6f5c05a81adb56058826d2e05a2"
+	const commit = "d4d0be69feabfbfcd648223fac41e845650bef10"
 	data, err := json.Marshal(Report{
 		SchemaVersion: schemaVersion,
 		Scenario:      "ledger-rules",
