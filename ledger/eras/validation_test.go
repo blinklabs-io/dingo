@@ -5602,3 +5602,66 @@ func TestValidateTxFeeSumsExUnitsPastInt64(t *testing.T) {
 		assert.Equal(t, 0, exactMin.Cmp(feeTooSmall.Min))
 	})
 }
+
+func TestTieredRefScriptFeeIsNotCappedAtUint64(t *testing.T) {
+	t.Parallel()
+	costPerByte := new(big.Rat).SetInt(
+		new(big.Int).SetUint64(math.MaxUint64),
+	)
+	got := calculateTieredRefScriptFeeBig(
+		2,
+		costPerByte,
+		25_600,
+		big.NewRat(1, 1),
+	)
+	want := new(big.Int).Mul(
+		new(big.Int).SetUint64(math.MaxUint64),
+		big.NewInt(2),
+	)
+	assert.Equal(t, 0, want.Cmp(got))
+	assert.Equal(
+		t,
+		uint64(math.MaxUint64),
+		calculateTieredRefScriptFee(
+			2,
+			costPerByte,
+			25_600,
+			big.NewRat(1, 1),
+		),
+	)
+
+	maxU64 := new(big.Int).SetUint64(math.MaxUint64)
+	for _, tc := range []struct {
+		name       string
+		multiplier *big.Rat
+		want       *big.Int
+	}{
+		// MaxUint64 + 2*MaxUint64
+		{
+			"integer multiplier",
+			big.NewRat(2, 1),
+			new(big.Int).Mul(maxU64, big.NewInt(3)),
+		},
+		// floor(MaxUint64 + 3/2*MaxUint64); MaxUint64 is odd, so the
+		// total is fractional and must round down.
+		{
+			"fractional multiplier floors",
+			big.NewRat(3, 2),
+			new(big.Int).Div(
+				new(big.Int).Mul(maxU64, big.NewInt(5)),
+				big.NewInt(2),
+			),
+		},
+	} {
+		t.Run("two tiers "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := calculateTieredRefScriptFeeBig(
+				2,
+				costPerByte,
+				1,
+				tc.multiplier,
+			)
+			assert.Equal(t, 0, tc.want.Cmp(got), "got %s", got)
+		})
+	}
+}
