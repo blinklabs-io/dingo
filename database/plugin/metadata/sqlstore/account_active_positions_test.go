@@ -95,6 +95,62 @@ added_slot) VALUES (?, 0, ?, ?)`, key, certID, slot)
 		"the three same-slot pairs resolve their positions in one read")
 }
 
+// Rolling back transactions deletes their certs rows but not the rows that
+// name them in the certificate tables. Such a row is not a certificate: a
+// rolled-back registration must neither outrank an earlier deregistration nor
+// hide the registration that preceded it.
+func TestAccountsActiveAtSlotIgnoreRolledBackCertificates(t *testing.T) {
+	t.Parallel()
+	store, _ := newRecordingSQLiteStore(t)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := store.writeDB.ExecContext(context.Background(), query, args...)
+		require.NoError(t, err)
+	}
+	certID := int64(0)
+	cert := func(table string, key []byte, slot uint64) {
+		certID++
+		exec(`INSERT INTO applied_transaction (tx_id, slot, block_index)
+VALUES (?, ?, 0)`, certID, slot)
+		exec(`INSERT INTO certs (id, transaction_id, slot, cert_index)
+VALUES (?, ?, ?, 0)`, certID, certID, slot)
+		exec(`INSERT INTO `+table+` (staking_key, credential_tag, certificate_id,
+added_slot) VALUES (?, 0, ?, ?)`, key, certID, slot)
+	}
+	deregistered := []byte(strings.Repeat("d", 28))
+	registered := []byte(strings.Repeat("r", 28))
+	reregistered := []byte(strings.Repeat("e", 28))
+	cert("stake_registration", deregistered, 10)
+	cert("stake_deregistration", deregistered, 20)
+	cert("stake_registration", deregistered, 30)
+	cert("stake_registration", registered, 10)
+	cert("stake_deregistration", registered, 30)
+	cert("stake_registration", reregistered, 10)
+	cert("stake_registration", reregistered, 30)
+	require.NoError(t, store.DeleteTransactionsAfterSlot(25, nil))
+	var dangling int
+	require.NoError(t, store.writeDB.QueryRowContext(
+		context.Background(),
+		`SELECT COUNT(*) FROM stake_registration WHERE added_slot = 30`,
+	).Scan(&dangling))
+	require.Equal(t, 2, dangling, "rollback kept the certificate table row")
+
+	active, err := store.GetAccountsActiveAtSlot(
+		[]models.StakeCredentialRef{
+			models.NewStakeCredentialRef(0, deregistered),
+			models.NewStakeCredentialRef(0, registered),
+			models.NewStakeCredentialRef(0, reregistered),
+		},
+		40,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, map[string]struct{}{
+		models.NewStakeCredentialRef(0, registered).MapKey():   {},
+		models.NewStakeCredentialRef(0, reregistered).MapKey(): {},
+	}, active)
+}
+
 // A registration row that references no certificate, such as the slot-zero
 // row genesis writes with certificate ID zero or a row whose certificate ID
 // is null, is not a registration: the credential's state comes from its

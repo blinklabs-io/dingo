@@ -55,10 +55,13 @@ SELECT randomblob(28), i % 10 = 0, randomblob(32), '1', i FROM s`,
 	}
 	args = append(args, 1_000_000)
 	for name, query := range map[string]string{
-		"registration slots":   accountCertificateSlotsSQL("stake_registration", keys),
-		"deregistration slots": accountCertificateSlotsSQL("stake_deregistration", keys),
-		"witness slots":        accountWitnessSlotsSQL("stake_registration", false, keys),
-		"withdrawal slots":     accountWitnessSlotsSQL("account_reward_delta", true, keys),
+		"registration slots":   accountCertificateSlotsSQL("stake_registration", keys, false),
+		"deregistration slots": accountCertificateSlotsSQL("stake_deregistration", keys, false),
+		"surviving registration slots": accountCertificateSlotsSQL(
+			"stake_registration", keys, true,
+		),
+		"witness slots":    accountWitnessSlotsSQL("stake_registration", false, keys),
+		"withdrawal slots": accountWitnessSlotsSQL("account_reward_delta", true, keys),
 	} {
 		plan := explainQueryPlan(t, store, query, args...)
 		require.Contains(t, plan, "credential_tag=? AND staking_key=?",
