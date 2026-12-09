@@ -3503,6 +3503,13 @@ after SNAP. A genesis pool's key is registered in epoch 0.
 The epoch is part of the row, so a rollback restores it with the row, and the
 boundary snapshot reads the key's age from it.
 
+Dijkstra snapshots captured with future pool parameters promoted before SNAP
+can contain a rotated voting key one snapshot too early. A corrected binary
+does not rewrite those persisted keys or their registration epochs. Existing
+affected state requires repair from the historical registration records or
+replay from before the affected boundary; restamping its calculation version
+alone cannot correct the captured keys.
+
 Pool certificate history is kept beside the pool state, because consensus
 reads it as of earlier slots: the pool's VRF key at a slot
 (`GetPoolVrfKeyHashAtSlot`, `GetPoolEarliestVrfKeyHashAtSlot`,
