@@ -1794,9 +1794,13 @@ func TestVoteManagerInvalidationPreservesLocalSigningHistory(t *testing.T) {
 
 	replacementRb := lcommon.NewBlake2b256([]byte("replacement-rb"))
 	replacementEb := lcommon.NewBlake2b256([]byte("replacement-eb"))
-	publishHeaderAnnouncement(fixture, headerArmingRbSlot, replacementRb, replacementEb, 3)
+	publishHeaderAnnouncement(
+		fixture, headerArmingRbSlot, replacementRb, replacementEb, 3,
+	)
 	waitForAnnouncement(t, fixture, replacementRb)
-	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, replacementRb, replacementEb)
+	fixture.mgr.HandleValidatedEndorserBlock(
+		headerArmingRbSlot, replacementRb, replacementEb,
+	)
 	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
 }
 

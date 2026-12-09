@@ -27,7 +27,10 @@ import (
 
 func TestLocalVoteCannotReturnToConcludedElection(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"rollback", "header_rollback", "named_invalidation", "expiry", "restart"} {
+	kinds := []string{
+		"rollback", "header_rollback", "named_invalidation", "expiry", "restart",
+	}
+	for _, kind := range kinds {
 		for _, delta := range []uint64{0, 1} {
 			t.Run(
 				fmt.Sprintf("%s/slots_earlier_%d", kind, delta),
@@ -111,7 +114,8 @@ func TestLocalVoteCannotReturnToConcludedElection(t *testing.T) {
 								},
 							},
 						),
-						"a local signer must not vote again in the same or an earlier election after rollback",
+						"a local signer must not vote again in the same or "+
+							"an earlier election after rollback",
 					)
 					select {
 					case <-ch:
