@@ -768,12 +768,35 @@ func (ls *LedgerState) CheckTxExUnits(
 	default:
 		return nil
 	}
+	pparams := consensusState.currentPParams
+	// A typed-nil value passes the rule's type assertion and the rule then
+	// dereferences it; leave such parameters for the ledger to report.
+	if typedNilExUnitsPParams(pparams) {
+		return nil
+	}
 	// The rule reads only tx and the parameters, not the slot or ledger state.
-	err := rule(tx, 0, nil, consensusState.currentPParams)
+	err := rule(tx, 0, nil, pparams)
 	if exErr, ok := errors.AsType[alonzo.ExUnitsTooBigUtxoError](err); ok {
 		return exErr
 	}
 	return nil
+}
+
+// typedNilExUnitsPParams reports whether pparams is a nil pointer of a type
+// an ExUnitsTooBigUTxO rule accepts.
+func typedNilExUnitsPParams(pparams lcommon.ProtocolParameters) bool {
+	switch pp := pparams.(type) {
+	case *alonzo.AlonzoProtocolParameters:
+		return pp == nil
+	case *babbage.BabbageProtocolParameters:
+		return pp == nil
+	case *conway.ConwayProtocolParameters:
+		return pp == nil
+	case *dijkstra.DijkstraProtocolParameters:
+		return pp == nil
+	default:
+		return false
+	}
 }
 
 // eraMaxTxSize returns MaxTxSize from pparams only when they are the type the

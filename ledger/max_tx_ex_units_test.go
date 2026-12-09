@@ -119,6 +119,14 @@ func TestLedgerStateCheckTxExUnitsDefersWhenLedgerSkipsRule(t *testing.T) {
 	ls.publishSnapshotsLocked()
 	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, over))
 
+	// Typed-nil parameters of the era's own type.
+	ls = &LedgerState{
+		currentEra:     conwayEra,
+		currentPParams: (*conway.ConwayProtocolParameters)(nil),
+	}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, over))
+
 	// Parameters of another era's type fail Conway validation first.
 	ls = &LedgerState{
 		currentEra: conwayEra,
@@ -152,6 +160,15 @@ func TestLedgerStateCheckTxExUnitsDefersWhenLedgerSkipsRule(t *testing.T) {
 		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
 		currentPParams: dpp,
 		config:         LedgerStateConfig{SkipDijkstraTxValidation: true},
+	}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, ls.CheckTxExUnits(dijkstra.EraIdDijkstra, over))
+
+	// Typed-nil Dijkstra parameters.
+	ls = &LedgerState{
+		activeEras:     active,
+		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
+		currentPParams: (*dijkstra.DijkstraProtocolParameters)(nil),
 	}
 	ls.publishSnapshotsLocked()
 	require.NoError(t, ls.CheckTxExUnits(dijkstra.EraIdDijkstra, over))
