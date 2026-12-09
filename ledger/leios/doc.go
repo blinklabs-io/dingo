@@ -25,11 +25,18 @@
 //
 // Votes carry a BLS12-381 MinSig signature (48-byte signatures in G1,
 // 96-byte public keys in G2). Normal votes sign the slot and endorser-block
-// hash; Musashi prototype votes sign the hash of the ranking block that
-// announced the endorser block. Collected votes meet quorum when their combined
-// stake is at least the QuorumStakeThreshold protocol parameter (tau) times
-// total active stake. Quorum produces a certificate of the signers bitfield
-// plus one aggregated BLS signature.
+// hash; Musashi prototype votes sign the bare hash bytes of the ranking block
+// that announced the endorser block. Collected votes meet quorum when their
+// combined stake is at least the QuorumStakeThreshold protocol parameter
+// (tau) times total active stake. Quorum produces a certificate of the
+// signers bitfield plus one aggregated BLS signature.
+//
+// A manager retains the newest election it emitted a local vote in, its
+// announcing ranking-block hash and voted seats. This bounded signing
+// history survives rollback and TTL cleanup: the manager never emits a
+// competing announcement in that election or returns to an earlier one.
+// Multiple configured keys may still vote for distinct seats of the same
+// announcement.
 //
 // All state is in-memory: the committee is a pure function of the persisted
 // stake snapshots and is recomputed on demand; votes live in a TTL-bounded

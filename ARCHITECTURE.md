@@ -432,7 +432,9 @@ Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
 closure may contribute ledger effects. Pending work and rollback handling
 must preserve the association between an endorser block and the ranking
-chain that made it applicable.
+chain that made it applicable. A voting manager keeps its local signing
+history independently of rollback-pruned vote and certificate state, so
+rollback cannot reopen an election for a competing local vote.
 
 Background voting validation follows a monotonic local round floor: a newer
 admitted ranking header makes earlier rounds obsolete even if no vote was

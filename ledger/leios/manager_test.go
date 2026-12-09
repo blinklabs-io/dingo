@@ -783,7 +783,7 @@ func TestVoteManagerVotesFromHeaderArrivalBeforeRankingBlockApplies(
 	)
 	require.NoError(t, VerifyVoteSignature(
 		fixture.keys[headerArmingSeatedVoterId].PublicKey(),
-		PrototypeVoteMessageBytes(rbHash),
+		rbHash.Bytes(),
 		emitted.Vote.VoteSignature,
 	))
 
@@ -1749,13 +1749,9 @@ func TestVoteManagerLateRollbackStillPrunesAbandonedChainState(t *testing.T) {
 	)
 }
 
-// TestVoteManagerInvalidationDropsDerivedVoteAndAllowsRevote covers a header
-// cleared *after* its endorser block arrived and the vote was emitted --
-// blockfetch startup failing on an admitted announcing header, for instance.
-// Leaving the vote, tally and dedup record behind would keep the (slot, voter)
-// vote id occupied, so the replacement chain's vote at the same slot would be
-// read as equivocation and dropped.
-func TestVoteManagerInvalidationDropsDerivedVoteAndAllowsRevote(t *testing.T) {
+// Header cleanup drops fork-specific serving and tally state while local
+// signing history still forbids a second vote in the abandoned election.
+func TestVoteManagerInvalidationPreservesLocalSigningHistory(t *testing.T) {
 	t.Parallel()
 
 	slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
@@ -1796,22 +1792,12 @@ func TestVoteManagerInvalidationDropsDerivedVoteAndAllowsRevote(t *testing.T) {
 	assert.Empty(t, fixture.mgr.tallies)
 	fixture.mgr.mu.Unlock()
 
-	// The vote id is free again, so the replacement chain's announcing
-	// block at the same slot is voted on rather than being read as
-	// equivocation.
 	replacementRb := lcommon.NewBlake2b256([]byte("replacement-rb"))
 	replacementEb := lcommon.NewBlake2b256([]byte("replacement-eb"))
-	revote := armAndVote(
-		t,
-		fixture,
-		emittedCh,
-		headerArmingRbSlot,
-		replacementRb,
-		replacementEb,
-		3,
-	)
-	assert.Equal(t, replacementRb, revote.Vote.AnnouncingRbHash)
-	assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}), 1)
+	publishHeaderAnnouncement(fixture, headerArmingRbSlot, replacementRb, replacementEb, 3)
+	waitForAnnouncement(t, fixture, replacementRb)
+	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, replacementRb, replacementEb)
+	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
 }
 
 // TestVoteManagerInvalidationKeepsUnrelatedAnnouncementState pins that the
@@ -1990,14 +1976,12 @@ func TestVoteManagerLocalBlockInvalidationDropsNamedAnnouncement(t *testing.T) {
 	assert.Empty(t, fixture.mgr.tallies)
 	fixture.mgr.mu.Unlock()
 
-	// The vote id is free, so the block that actually won the slot can be
-	// voted on.
 	localRb := lcommon.NewBlake2b256([]byte("local-rb"))
 	localEb := lcommon.NewBlake2b256([]byte("local-eb"))
-	revote := armAndVote(
-		t, fixture, emittedCh, headerArmingRbSlot, localRb, localEb, 3,
-	)
-	assert.Equal(t, localRb, revote.Vote.AnnouncingRbHash)
+	publishHeaderAnnouncement(fixture, headerArmingRbSlot, localRb, localEb, 3)
+	waitForAnnouncement(t, fixture, localRb)
+	fixture.mgr.HandleValidatedEndorserBlock(headerArmingRbSlot, localRb, localEb)
+	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
 }
 
 // TestVoteManagerLocalBlockInvalidationKeepsUnnamedAnnouncements pins that a
@@ -2058,18 +2042,9 @@ func TestVoteManagerLocalBlockInvalidationKeepsUnnamedAnnouncements(
 	assert.Contains(t, fixture.mgr.acquiredEbs, keptEb)
 }
 
-// TestVoteManagerSameSlotLocalForgeStillVotes is the regression test for the
-// competing same-slot forge. The node votes for a peer's announcing header at
-// slot S, occupying the (slot, voter) vote id; it then forges its own
-// announcing block at the same slot, which discards that peer header.
-//
-// Arming the forged block's announcement before the invalidation frees the id
-// gets its vote rejected as a duplicate, and nothing retries it -- the producer
-// silently misses its own vote. The chain therefore announces a forged block on
-// the ordered header stream immediately behind the invalidation, so the id is
-// always free by the time the announcement is armed. This test delivers the
-// two in that order and requires the local vote.
-func TestVoteManagerSameSlotLocalForgeStillVotes(t *testing.T) {
+// A locally forged replacement must not induce a second local vote in the
+// same election, even after the competing header's serving state is removed.
+func TestVoteManagerSameSlotLocalForgeDoesNotRevote(t *testing.T) {
 	t.Parallel()
 
 	slots := &fakeSlotProvider{slot: headerArmingEbAcquiredAt}
@@ -2122,39 +2097,24 @@ func TestVoteManagerSameSlotLocalForgeStillVotes(t *testing.T) {
 		fixture, headerArmingRbSlot, localRb, localEb, 3,
 	)
 
-	emitted := testutil.RequireReceive(
-		t,
-		emittedCh,
-		testutil.AsyncWait,
-		"the forged block's own vote is emitted once the id is freed",
-	)
-	local, ok := emitted.Data.(VoteEmittedEvent)
-	require.True(t, ok)
-	assert.Equal(t, localRb, local.Vote.AnnouncingRbHash)
-
-	// Exactly one vote, and it is the local one.
+	testutil.WaitForCondition(t, func() bool {
+		fixture.mgr.mu.Lock()
+		defer fixture.mgr.mu.Unlock()
+		return fixture.mgr.latestRbSeq >= 3
+	}, testutil.AsyncWait, "replacement announcement follows invalidation")
 	testutil.RequireNoReceive(
-		t,
-		emittedCh,
-		300*time.Millisecond,
-		"exactly one vote for the slot",
+		t, emittedCh, 300*time.Millisecond,
+		"an emitted vote cannot be contradicted by a local replacement",
 	)
-	raws := fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId})
-	require.Len(t, raws, 1)
-	var stored lcommon.LeiosVote
-	_, err := cbor.Decode(raws[0], &stored)
-	require.NoError(t, err)
-	assert.Equal(t, localRb, stored.AnnouncingRbHash)
-	retained := fixture.retainedVotes([]lcommon.LeiosVoteId{voteId})
-	require.Len(t, retained, 1)
-	assert.Equal(t, localEb, retained[0].ebHash)
+	assert.Empty(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{voteId}))
+	assert.Empty(t, fixture.retainedVotes([]lcommon.LeiosVoteId{voteId}))
 
 	fixture.mgr.mu.Lock()
 	defer fixture.mgr.mu.Unlock()
 	assert.NotContains(t, fixture.mgr.announcements, peerRb)
 	assert.NotContains(t, fixture.mgr.acquiredEbs, peerEb)
 	assert.Contains(t, fixture.mgr.announcements, localRb)
-	assert.Contains(t, fixture.mgr.votedAnnouncements, localRb)
+	assert.NotContains(t, fixture.mgr.votedAnnouncements, localRb)
 	for key := range fixture.mgr.tallies {
 		assert.NotEqual(
 			t,
@@ -2787,19 +2747,26 @@ func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
 	t *testing.T,
 ) {
 	t.Parallel()
-	fixture := newManagerFixture(t, func(f *managerFixture, cfg *VoteManagerConfig) {
-		keys := make(map[string]*lcommon.LeiosKey, len(f.members))
-		for _, member := range f.members {
-			key := f.keys[member.VoterId]
-			proof, err := signWithDST(key, key.PublicKeyBytes(), LeiosPoPDST)
-			require.NoError(t, err)
-			keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
-				PublicKey:       key.PublicKeyBytes(),
-				PossessionProof: proof,
+	fixture := newManagerFixture(
+		t,
+		func(f *managerFixture, cfg *VoteManagerConfig) {
+			keys := make(map[string]*lcommon.LeiosKey, len(f.members))
+			for _, member := range f.members {
+				key := f.keys[member.VoterId]
+				proof, err := signWithDST(
+					key,
+					key.PublicKeyBytes(),
+					LeiosPoPDST,
+				)
+				require.NoError(t, err)
+				keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
+					PublicKey:       key.PublicKeyBytes(),
+					PossessionProof: proof,
+				}
 			}
-		}
-		cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
-	})
+			cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
+		},
+	)
 	rbHash := lcommon.NewBlake2b256([]byte("announcing ranking block"))
 	otherHash := lcommon.NewBlake2b256([]byte("another ranking block"))
 	signers := make([]byte, lcommon.LeiosSignerBitfieldSize(10))
@@ -2819,7 +2786,8 @@ func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
 		return aggregate
 	}
 	bareSignature := certify(rbHash.Bytes())
-	cborSignature := certify(PrototypeVoteMessageBytes(rbHash))
+	cborMessage := append([]byte{0x58, 0x20}, rbHash.Bytes()...)
+	cborSignature := certify(cborMessage)
 
 	for name, signature := range map[string][]byte{
 		"bare": bareSignature,
@@ -2842,7 +2810,7 @@ func TestVoteManagerAcceptsCertificateOverBareOrCborRankingBlockHash(
 		5,
 		signers,
 		bareSignature,
-		PrototypeVoteMessageBytes(rbHash),
+		cborMessage,
 	), ErrInvalidCertificate)
 	err := fixture.mgr.ValidateDijkstraCertificate(5, signers, bareSignature)
 	require.Error(t, err)
@@ -7146,4 +7114,81 @@ func (f *managerFixture) retainedVotes(
 		}
 	}
 	return ret
+}
+
+func TestVoteManagerAcceptsBareHashPrototypeVotes(t *testing.T) {
+	t.Parallel()
+	slots := &fakeSlotProvider{slot: 501}
+	fixture := newManagerFixture(
+		t,
+		withVoteRejectionMetrics,
+		func(_ *managerFixture, cfg *VoteManagerConfig) {
+			cfg.SlotProvider = slots
+		},
+	)
+	for i := range uint64(voteInvalidPeerLimit + 1) {
+		slot := uint64(501) + i
+		slots.setSlot(slot)
+		rbHash := lcommon.NewBlake2b256([]byte(fmt.Sprintf("bare-rb-%d", i)))
+		ebHash := lcommon.NewBlake2b256([]byte(fmt.Sprintf("bare-eb-%d", i)))
+		fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)
+		signature, err := SignVote(fixture.keys[3], rbHash.Bytes())
+		require.NoError(t, err)
+		require.NoError(
+			t,
+			fixture.mgr.HandlePrototypeVote(
+				"reference-peer",
+				lcommon.LeiosPrototypeVote{
+					AnnouncingRbHash: rbHash, VoterId: 3, VoteSignature: signature,
+				},
+			),
+		)
+		fixture.mgr.mu.Lock()
+		stored := fixture.mgr.votesById[lcommon.LeiosVoteId{SlotNo: slot, VoterId: 3}]
+		fixture.mgr.mu.Unlock()
+		require.NotNil(t, stored)
+		require.True(t, stored.verified)
+	}
+	require.Zero(t, fixture.rejectedSignatures())
+}
+
+func TestVoteManagerRejectsNoncanonicalPrototypeSignatures(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"cbor_hash", "wrong_hash", "wrong_key"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			fixture := newManagerFixture(t, withVoteRejectionMetrics)
+			rbHash := lcommon.NewBlake2b256([]byte("announcing block"))
+			ebHash := lcommon.NewBlake2b256([]byte("announced block"))
+			fixture.mgr.ObserveAnnouncement(577, rbHash, ebHash)
+			key := fixture.keys[3]
+			msg := rbHash.Bytes()
+			switch kind {
+			case "cbor_hash":
+				msg = append([]byte{0x58, 0x20}, msg...)
+			case "wrong_hash":
+				msg = lcommon.NewBlake2b256([]byte("different block")).Bytes()
+			case "wrong_key":
+				key = fixture.keys[4]
+			}
+			signature, err := SignVote(key, msg)
+			require.NoError(t, err)
+			require.NoError(
+				t,
+				fixture.mgr.HandlePrototypeVote(
+					"peer",
+					lcommon.LeiosPrototypeVote{
+						AnnouncingRbHash: rbHash, VoterId: 3, VoteSignature: signature,
+					},
+				),
+			)
+			require.Empty(
+				t,
+				fixture.mgr.VotesByIds(
+					[]lcommon.LeiosVoteId{{SlotNo: 577, VoterId: 3}},
+				),
+			)
+			require.Equal(t, float64(1), fixture.rejectedSignatures())
+		})
+	}
 }
