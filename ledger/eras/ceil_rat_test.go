@@ -41,7 +41,7 @@ func TestCeilRatToUint64DistinguishesUnderflowFromOverflow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, ceilRatToUint64(tc.in))
+			require.Equal(t, tc.want, saturateUint64(ceilRat(tc.in)))
 		})
 	}
 }

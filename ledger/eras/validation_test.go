@@ -5494,3 +5494,106 @@ func TestTxHasRedeemers(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, txHasRedeemers(withoutRedeemer))
 }
+
+func TestValidateTxFeeSumsExUnitsPastInt64(t *testing.T) {
+	t.Parallel()
+	redeemer := func() struct {
+		key lcommon.RedeemerKey
+		val lcommon.RedeemerValue
+	} {
+		return struct {
+			key lcommon.RedeemerKey
+			val lcommon.RedeemerValue
+		}{
+			val: lcommon.RedeemerValue{
+				ExUnits: lcommon.ExUnits{
+					Memory: math.MaxInt64,
+					Steps:  math.MaxInt64,
+				},
+			},
+		}
+	}
+	newTx := func(fee *big.Int) *mockFeeTx {
+		return &mockFeeTx{
+			cbor: make([]byte, 100),
+			fee:  fee,
+			witnesses: &mockWitnessSet{
+				redeemers: &mockRedeemers{
+					entries: []struct {
+						key lcommon.RedeemerKey
+						val lcommon.RedeemerValue
+					}{redeemer(), redeemer()},
+				},
+			},
+		}
+	}
+	price := big.NewRat(1, 1)
+	totalMem := new(big.Int).Mul(big.NewInt(math.MaxInt64), big.NewInt(2))
+
+	t.Run("small fee is rejected as fee too small", func(t *testing.T) {
+		t.Parallel()
+		err := ValidateTxFee(newTx(big.NewInt(1_000_000)), 0, 0, price, price)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrExUnitsOverflow)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+	})
+	t.Run("minimum fee uses the exact sum", func(t *testing.T) {
+		t.Parallel()
+		half := big.NewRat(1, 2)
+		// ceil(0.5*total mem + 0.5*total steps) = 2*MaxInt64 fits uint64.
+		minFee := new(big.Int).Set(totalMem)
+		require.True(t, minFee.IsUint64())
+		require.NoError(
+			t,
+			ValidateTxFee(newTx(new(big.Int).Set(minFee)), 0, 0, half, half),
+		)
+		err := ValidateTxFee(
+			newTx(new(big.Int).Sub(minFee, big.NewInt(1))),
+			0, 0, half, half,
+		)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+	})
+	t.Run("conway rejects a small fee as fee too small", func(t *testing.T) {
+		t.Parallel()
+		tx := &mockConwayFeeTx{mockFeeTx: *newTx(big.NewInt(1_000_000))}
+		pp := &conway.ConwayProtocolParameters{
+			ExecutionCosts: lcommon.ExUnitPrice{
+				MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
+				StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
+			},
+		}
+		err := ValidateTxFeeConway(tx, newMockLedgerState(), pp)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrExUnitsOverflow)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+	})
+	// The exact minimum is 4*MaxInt64, past the uint64 range a fee can take,
+	// so even the largest encodable fee is too small.
+	exactMin := new(big.Int).Mul(totalMem, big.NewInt(2))
+	require.False(t, exactMin.IsUint64())
+	maxFee := new(big.Int).SetUint64(math.MaxUint64)
+	t.Run("minimum fee past uint64 rejects the largest fee", func(t *testing.T) {
+		t.Parallel()
+		err := ValidateTxFee(newTx(new(big.Int).Set(maxFee)), 0, 0, price, price)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+		assert.Equal(t, 0, exactMin.Cmp(feeTooSmall.Min))
+	})
+	t.Run("conway minimum fee past uint64 rejects the largest fee", func(t *testing.T) {
+		t.Parallel()
+		tx := &mockConwayFeeTx{mockFeeTx: *newTx(new(big.Int).Set(maxFee))}
+		pp := &conway.ConwayProtocolParameters{
+			ExecutionCosts: lcommon.ExUnitPrice{
+				MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
+				StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
+			},
+		}
+		err := ValidateTxFeeConway(tx, newMockLedgerState(), pp)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+		assert.Equal(t, 0, exactMin.Cmp(feeTooSmall.Min))
+	})
+}

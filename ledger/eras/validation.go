@@ -1139,8 +1139,8 @@ func conwayScriptDataHashCborMissing(tx *conway.ConwayTransaction) bool {
 //
 // Note: a single ceiling is applied over the sum of
 // both components, NOT ceil of each added together.
-// Script fee arithmetic uses big.Rat to prevent
-// overflow and preserve exact rational arithmetic.
+// The fee is computed exactly and saturates at the
+// largest uint64 value.
 func CalculateMinFee(
 	txSize uint64,
 	exUnits lcommon.ExUnits,
@@ -1149,33 +1149,48 @@ func CalculateMinFee(
 	pricesMem *big.Rat,
 	pricesSteps *big.Rat,
 ) uint64 {
-	// baseFee = minFeeA * txSize + minFeeB
-	a := uint64(minFeeA)
-	b := uint64(minFeeB)
-	var baseFee uint64
-	if a != 0 && txSize > (math.MaxUint64-b)/a {
-		baseFee = math.MaxUint64
-	} else {
-		baseFee = a*txSize + b
-	}
+	return saturateUint64(calculateMinFeeBig(
+		txSize,
+		big.NewInt(exUnits.Memory),
+		big.NewInt(exUnits.Steps),
+		minFeeA,
+		minFeeB,
+		pricesMem,
+		pricesSteps,
+	))
+}
 
-	var scriptFee uint64
+// calculateMinFeeBig is CalculateMinFee over arbitrary-precision execution
+// unit totals, returning the exact fee: the reference ledger sums both as
+// naturals, so a minimum past the uint64 range must not saturate to a value
+// that the largest encodable fee would satisfy.
+func calculateMinFeeBig(
+	txSize uint64,
+	mem, steps *big.Int,
+	minFeeA uint,
+	minFeeB uint,
+	pricesMem *big.Rat,
+	pricesSteps *big.Rat,
+) *big.Int {
+	// fee = minFeeA * txSize + minFeeB
+	fee := new(big.Int).Mul(
+		new(big.Int).SetUint64(uint64(minFeeA)),
+		new(big.Int).SetUint64(txSize),
+	)
+	fee.Add(fee, new(big.Int).SetUint64(uint64(minFeeB)))
 	if pricesMem != nil && pricesSteps != nil {
-		// Compute exact rational sum:
-		// sum = pricesMem * mem + pricesSteps * steps
+		// Exact rational sum, then a single ceiling.
 		memCost := new(big.Rat).Mul(
 			pricesMem,
-			new(big.Rat).SetInt64(exUnits.Memory),
+			new(big.Rat).SetInt(mem),
 		)
 		stepCost := new(big.Rat).Mul(
 			pricesSteps,
-			new(big.Rat).SetInt64(exUnits.Steps),
+			new(big.Rat).SetInt(steps),
 		)
-		sum := new(big.Rat).Add(memCost, stepCost)
-		scriptFee = ceilRatToUint64(sum)
+		fee.Add(fee, ceilRat(new(big.Rat).Add(memCost, stepCost)))
 	}
-
-	return saturatedAddUint64(baseFee, scriptFee)
+	return fee
 }
 
 func saturatedAddUint64(a, b uint64) uint64 {
@@ -1185,42 +1200,43 @@ func saturatedAddUint64(a, b uint64) uint64 {
 	return a + b
 }
 
-func ceilRatToUint64(val *big.Rat) uint64 {
-	if val == nil {
+// saturateUint64 clamps val to the uint64 range: negative to zero and overflow
+// to the largest value.
+func saturateUint64(val *big.Int) uint64 {
+	if val.Sign() < 0 {
 		return 0
 	}
-	num := val.Num()
-	denom := val.Denom()
-	q, r := new(big.Int).DivMod(
-		num,
-		denom,
-		new(big.Int),
-	)
+	if !val.IsUint64() {
+		return math.MaxUint64
+	}
+	return val.Uint64()
+}
+
+// ceilRat returns the ceiling of val, with nil and negative values as zero.
+func ceilRat(val *big.Rat) *big.Int {
+	if val == nil {
+		return new(big.Int)
+	}
+	q, r := new(big.Int).DivMod(val.Num(), val.Denom(), new(big.Int))
 	if r.Sign() > 0 {
 		q.Add(q, big.NewInt(1))
 	}
-	// Only overflow saturates: a negative result is not the largest value.
 	if q.Sign() < 0 {
-		return 0
+		return new(big.Int)
 	}
-	if !q.IsUint64() {
-		return math.MaxUint64
-	}
-	return q.Uint64()
+	return q
 }
 
-func floorRatToUint64(val *big.Rat) uint64 {
+// floorRat returns the floor of val, with nil and negative values as zero.
+func floorRat(val *big.Rat) *big.Int {
 	if val == nil {
-		return 0
+		return new(big.Int)
 	}
 	q := new(big.Int).Div(val.Num(), val.Denom())
 	if q.Sign() < 0 {
-		return 0
+		return new(big.Int)
 	}
-	if !q.IsUint64() {
-		return math.MaxUint64
-	}
-	return q.Uint64()
+	return q
 }
 
 func calculateTieredRefScriptFee(
@@ -1229,8 +1245,22 @@ func calculateTieredRefScriptFee(
 	stride uint64,
 	multiplier *big.Rat,
 ) uint64 {
+	return saturateUint64(calculateTieredRefScriptFeeBig(
+		refScriptSize,
+		costPerByte,
+		stride,
+		multiplier,
+	))
+}
+
+func calculateTieredRefScriptFeeBig(
+	refScriptSize uint64,
+	costPerByte *big.Rat,
+	stride uint64,
+	multiplier *big.Rat,
+) *big.Int {
 	if refScriptSize == 0 || costPerByte == nil || stride == 0 {
-		return 0
+		return new(big.Int)
 	}
 	if multiplier == nil {
 		multiplier = big.NewRat(1, 1)
@@ -1250,7 +1280,7 @@ func calculateTieredRefScriptFee(
 		remaining -= chunkSize
 		currentCostPerByte.Mul(currentCostPerByte, multiplier)
 	}
-	return floorRatToUint64(total)
+	return floorRat(total)
 }
 
 func CalculateConwayRefScriptFee(
@@ -1265,29 +1295,33 @@ func CalculateConwayRefScriptFee(
 	)
 }
 
-func CalculateConwayMinFee(
+// calculateConwayMinFeeBig is the exact Conway minimum fee: the base and
+// execution fee plus the tiered reference-script fee.
+func calculateConwayMinFeeBig(
 	txSize uint64,
-	exUnits lcommon.ExUnits,
+	mem, steps *big.Int,
 	minFeeA uint,
 	minFeeB uint,
 	pricesMem *big.Rat,
 	pricesSteps *big.Rat,
 	refScriptSize uint64,
 	refScriptCostPerByte *big.Rat,
-) uint64 {
-	baseAndExecutionFee := CalculateMinFee(
+) *big.Int {
+	fee := calculateMinFeeBig(
 		txSize,
-		exUnits,
+		mem,
+		steps,
 		minFeeA,
 		minFeeB,
 		pricesMem,
 		pricesSteps,
 	)
-	refScriptFee := CalculateConwayRefScriptFee(
+	return fee.Add(fee, calculateTieredRefScriptFeeBig(
 		refScriptSize,
 		refScriptCostPerByte,
-	)
-	return saturatedAddUint64(baseAndExecutionFee, refScriptFee)
+		conwayRefScriptCostStride,
+		big.NewRat(6, 5),
+	))
 }
 
 func ReferencedScriptSize(
@@ -1376,7 +1410,26 @@ func referencedScriptUtxos(
 func DeclaredExUnits(
 	tx lcommon.Transaction,
 ) (lcommon.ExUnits, error) {
-	var total lcommon.ExUnits
+	mem, steps, err := declaredExUnitsBig(tx)
+	if err != nil {
+		return lcommon.ExUnits{}, err
+	}
+	if !mem.IsInt64() || !steps.IsInt64() {
+		return lcommon.ExUnits{}, fmt.Errorf(
+			"summing redeemer execution units: %w: memory %s, steps %s",
+			ErrExUnitsOverflow,
+			mem,
+			steps,
+		)
+	}
+	return lcommon.ExUnits{Memory: mem.Int64(), Steps: steps.Int64()}, nil
+}
+
+// declaredExUnitsBig sums the declared redeemer execution units without an
+// upper bound, matching the reference ledger's natural-number sum.
+func declaredExUnitsBig(tx lcommon.Transaction) (*big.Int, *big.Int, error) {
+	mem := new(big.Int)
+	steps := new(big.Int)
 	addWitnessSet := func(wits lcommon.TransactionWitnessSet) error {
 		if wits == nil {
 			return nil
@@ -1386,30 +1439,34 @@ func DeclaredExUnits(
 			return nil
 		}
 		for _, val := range redeemers.Iter() {
-			var err error
-			total, err = SafeAddExUnits(total, val.ExUnits)
-			if err != nil {
-				return err
+			if val.ExUnits.Memory < 0 || val.ExUnits.Steps < 0 {
+				return fmt.Errorf(
+					"%w: negative execution units %d, %d",
+					ErrExUnitsOverflow,
+					val.ExUnits.Memory,
+					val.ExUnits.Steps,
+				)
 			}
+			mem.Add(mem, big.NewInt(val.ExUnits.Memory))
+			steps.Add(steps, big.NewInt(val.ExUnits.Steps))
 		}
 		return nil
 	}
-
 	if err := addWitnessSet(tx.Witnesses()); err != nil {
-		return lcommon.ExUnits{}, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"summing redeemer execution units: %w",
 			err,
 		)
 	}
 	for _, wits := range lcommon.SubTransactionWitnessSetsFromTransaction(tx) {
 		if err := addWitnessSet(wits); err != nil {
-			return lcommon.ExUnits{}, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"summing redeemer execution units: %w",
 				err,
 			)
 		}
 	}
-	return total, nil
+	return mem, steps, nil
 }
 
 // ValidateTxFee checks that the fee declared in the
@@ -1436,16 +1493,17 @@ func ValidateTxFee(
 	pricesSteps *big.Rat,
 ) error {
 	txSize := TxSizeForFee(tx)
-	declaredEU, err := DeclaredExUnits(tx)
+	declaredMem, declaredSteps, err := declaredExUnitsBig(tx)
 	if err != nil {
 		return fmt.Errorf(
 			"calculating declared execution units: %w",
 			err,
 		)
 	}
-	minFee := CalculateMinFee(
+	minFee := calculateMinFeeBig(
 		txSize,
-		declaredEU,
+		declaredMem,
+		declaredSteps,
 		minFeeA,
 		minFeeB,
 		pricesMem,
@@ -1455,8 +1513,7 @@ func ValidateTxFee(
 	if txFee == nil {
 		txFee = new(big.Int)
 	}
-	minFeeBig := new(big.Int).SetUint64(minFee)
-	if txFee.Cmp(minFeeBig) >= 0 {
+	if txFee.Cmp(minFee) >= 0 {
 		return nil
 	}
 	return validationErrorWithCause{
@@ -1464,11 +1521,11 @@ func ValidateTxFee(
 			"transaction fee %d is less than the calculated "+
 				"minimum fee %d",
 			txFee,
-			minFeeBig,
+			minFee,
 		),
 		cause: shelley.FeeTooSmallUtxoError{
 			Provided: txFee,
-			Min:      minFeeBig,
+			Min:      minFee,
 		},
 	}
 }
