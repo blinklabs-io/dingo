@@ -878,3 +878,45 @@ func TestNodeStopWarnsOnDeadlineOverrunWhenStorageCloseFails(t *testing.T) {
 		require.Contains(t, logs.String(), "storage close finished after the shutdown deadline")
 	})
 }
+
+// The peer governor's drain may use only part of the remaining shutdown
+// deadline, so a worker that never drains cannot leave the stops after it,
+// the IndexerDB writer among them, with no time.
+func TestPeerGovernorStopContextLeavesPartOfTheDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancelParent := context.WithTimeout(
+			context.Background(), 30*time.Second,
+		)
+		defer cancelParent()
+		time.Sleep(10 * time.Second) // 20s of the deadline remain
+
+		stopCtx, cancel := peerGovernorStopContext(parent)
+		defer cancel()
+		deadline, ok := stopCtx.Deadline()
+		require.True(t, ok)
+		assert.Equal(t, 10*time.Second, time.Until(deadline),
+			"the governor gets half of what remains")
+
+		cancelParent()
+		assert.ErrorIs(t, stopCtx.Err(), context.Canceled,
+			"the parent's cancellation still reaches the governor's stop")
+
+		_, ok = func() (context.Context, bool) {
+			c, cancel := peerGovernorStopContext(context.Background())
+			defer cancel()
+			_, ok := c.Deadline()
+			return c, ok
+		}()
+		assert.False(t, ok, "with no deadline there is nothing to apportion")
+
+		expired, cancelExpired := context.WithTimeout(
+			context.Background(), time.Second,
+		)
+		defer cancelExpired()
+		time.Sleep(2 * time.Second)
+		late, cancelLate := peerGovernorStopContext(expired)
+		defer cancelLate()
+		assert.Error(t, late.Err(), "no time left leaves the governor none")
+	})
+}

@@ -357,7 +357,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		}
 	}
 	if n.peerGov != nil {
-		if stopErr := n.peerGov.Stop(ctx); stopErr != nil {
+		if stopErr := stopPeerGovernor(ctx, n.peerGov); stopErr != nil {
 			err = errors.Join(
 				err,
 				fmt.Errorf("peer governor shutdown: %w", stopErr),
