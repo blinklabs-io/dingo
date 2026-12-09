@@ -98,6 +98,10 @@ var FactTables = []FactTable{
 		Paged: true,
 	},
 	{
+		Name: "drep_stake_snapshot", SlotColumns: []string{"boundary_slot"},
+		Paged: true,
+	},
+	{
 		Name:        "reward_ada_pots",
 		SlotColumns: []string{"captured_slot"},
 		Paged:       true,

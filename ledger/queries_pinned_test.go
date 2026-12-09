@@ -336,9 +336,9 @@ func stakeSnapshotsResult(
 	result any,
 ) olocalstatequery.StakeSnapshotsResult {
 	t.Helper()
-	got, ok := result.([]any)[0].(olocalstatequery.StakeSnapshotsResult)
-	require.True(t, ok)
-	return got
+	return decodeReplyItem[olocalstatequery.StakeSnapshotsResult](
+		t, result.([]any)[0],
+	)
 }
 
 func TestQueryShelleyStakeSnapshots_PinnedPointReadsItsEpoch(t *testing.T) {
@@ -463,9 +463,9 @@ func TestQuery_PinnedPointReachesUtxoByAddressAccountStateAndStakeSnapshots(
 		at,
 	)
 	require.NoError(t, err)
-	reply := result.([]any)[0]
-	utxos, ok := reply.(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
-	require.True(t, ok)
+	utxos := decodeReplyItem[map[olocalstatequery.UtxoId]cbor.RawMessage](
+		t, result.([]any)[0],
+	)
 	require.Len(t, utxos, 1, "the output spent at 600 was live at 550")
 
 	result, err = ls.Query(

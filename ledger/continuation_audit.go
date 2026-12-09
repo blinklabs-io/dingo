@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -656,6 +657,7 @@ func (ls *LedgerState) auditContinuationBlock(
 	inputsAudited := 0
 	endorserBudget := continuationAuditMaxEndorserBlocksPerBlock
 	for _, tx := range txs {
+		var spenderApplied, spenderChecked bool
 		for _, input := range collectReferencedInputs(tx) {
 			if inputsAudited >= continuationAuditMaxInputsPerBlock {
 				return
@@ -691,6 +693,34 @@ func (ls *LedgerState) auditContinuationBlock(
 				resolved = window.hasProducer(
 					string(input.Id().Bytes()),
 				)
+			}
+			// The ledger pipeline wakes on chain insertion, not on the
+			// audit, so it can apply this block before the probe above
+			// runs. The spent output is then consumed, and a producer that
+			// predates the imported ledger state has no transaction record
+			// either. A spender the ledger applied in this block under strict
+			// UTxO validation is not evidence of a missing producer: the
+			// ledger found the input when it applied it.
+			if !resolved {
+				if !spenderChecked {
+					var spenderErr error
+					spenderApplied, spenderErr = ls.continuationSpenderApplied(
+						tx,
+						e.Point,
+					)
+					if spenderErr != nil {
+						ls.config.Logger.Debug(
+							"cross-fork continuation audit could not resolve spender",
+							"component", "ledger",
+							"error", spenderErr,
+							"slot", e.Point.Slot,
+							"tx_hash", tx.Hash().String(),
+						)
+						continue
+					}
+					spenderChecked = true
+				}
+				resolved = spenderApplied
 			}
 			if resolved {
 				ls.countContinuationAuditOutcome(
@@ -934,6 +964,30 @@ func (ls *LedgerState) continuationInputHasProducer(
 		return false, err
 	}
 	return producerTx != nil, nil
+}
+
+// continuationSpenderApplied reports whether the ledger applied tx in the block
+// at point, as the transaction index records it, while strict UTxO validation
+// was on. The read sees the same committed batches the UTxO probe sees, so a
+// spend visible in one is visible in the other. Without strict UTxO validation
+// the ledger skips an input it cannot find, so applying the spender proves
+// nothing about its inputs.
+func (ls *LedgerState) continuationSpenderApplied(
+	tx lcommon.Transaction,
+	point ocommon.Point,
+) (bool, error) {
+	if !ls.db.Config().StrictUtxoValidation {
+		return false, nil
+	}
+	applied, err := ls.ledgerDB().GetTransactionByHash(
+		ls.lifecycleContext(),
+		tx.Hash().Bytes(),
+		nil,
+	)
+	if err != nil {
+		return false, err
+	}
+	return applied != nil && bytes.Equal(applied.BlockHash, point.Hash), nil
 }
 
 // recordContinuationAuditProducers adds producer transaction ids to the

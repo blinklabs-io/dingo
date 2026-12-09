@@ -83,9 +83,9 @@ func utxoMapLen(t *testing.T, result any) int {
 	arr, ok := result.([]any)
 	require.True(t, ok, "expected []any result, got %T", result)
 	require.NotEmpty(t, arr)
-	m, ok := arr[len(arr)-1].(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
-	require.True(t, ok, "expected UtxoId map, got %T", arr[len(arr)-1])
-	return len(m)
+	return len(decodeReplyItem[map[olocalstatequery.UtxoId]cbor.RawMessage](
+		t, arr[len(arr)-1],
+	))
 }
 
 // TestQueryViewIsolatedFromLaterCommits proves a view answers from the state
@@ -441,8 +441,7 @@ func TestQueryViewStakeSnapshotsUseFrozenEpoch(t *testing.T) {
 	query := shelleyBlockQuery(&olocalstatequery.ShelleyStakeSnapshotsQuery{})
 	markStake := func(result any) uint64 {
 		t.Helper()
-		snapshots, ok := result.([]any)[0].(olocalstatequery.StakeSnapshotsResult)
-		require.True(t, ok)
+		snapshots := stakeSnapshotsResult(t, result)
 		snapshot, ok := snapshots.PoolSnapshots[lcommon.NewBlake2b224(pool)]
 		require.True(t, ok)
 		return snapshot.StakeMark
@@ -713,12 +712,12 @@ func TestQueryViewStakeSnapshotsOmitZeroPoolsUsesFrozenProtocolVersion(
 	})
 	liveResult, err := ls.Query(context.Background(), query, QueryPoint{})
 	require.NoError(t, err)
-	require.Empty(t, liveResult.([]any)[0].(olocalstatequery.StakeSnapshotsResult).PoolSnapshots)
+	require.Empty(t, stakeSnapshotsResult(t, liveResult).PoolSnapshots)
 
 	viewed, err := view.Query(t.Context(), query, 0)
 	require.NoError(t, err)
 	require.Contains(t,
-		viewed.([]any)[0].(olocalstatequery.StakeSnapshotsResult).PoolSnapshots,
+		stakeSnapshotsResult(t, viewed).PoolSnapshots,
 		poolID,
 	)
 }
