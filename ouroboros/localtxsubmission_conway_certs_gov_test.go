@@ -169,6 +169,19 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 			cause:    conway.ResignedCommitteeMemberError{ColdCredential: keyCred},
 			expected: ledgerTestGovCert(3, ledgerTestCredentialWire(0, 0x0a)),
 		},
+		"committee previously resigned before resigning": {
+			cause:    eras.CommitteeMemberAlreadyResignedError{ColdCredential: scriptCred},
+			expected: ledgerTestGovCert(3, ledgerTestCredentialWire(1, 0x0b)),
+		},
+		// The node checks a resignation before membership, for a hot key
+		// authorization as for another resignation.
+		"committee previously resigned before authorizing": {
+			cause: conway.ResignedCommitteeMemberHotKeyError{
+				ColdKey:        scriptCred.Credential,
+				ColdCredential: scriptCred,
+			},
+			expected: ledgerTestGovCert(3, ledgerTestCredentialWire(1, 0x0b)),
+		},
 		"drep incorrect refund": {
 			cause: conway.CertificateRefundIncorrectError{
 				CertificateType: lcommon.CertificateTypeDeregistrationDrep,

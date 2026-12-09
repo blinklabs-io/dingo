@@ -315,7 +315,16 @@ func conwayGovCertFailure(cause error) ([]any, bool) {
 		isDRepCertificate(e.CertificateType) {
 		return []any{conwayGovCertDRepIncorrectRefund, e.Supplied, e.Expected}, true
 	}
+	// checkAndOverwriteCommitteeMemberState (Conway/Rules/GovCert.hs) reports
+	// a resigned member before membership, for a hot key authorization as
+	// for a resignation.
 	if e, ok := errorValue[conway.ResignedCommitteeMemberError](cause); ok {
+		return []any{conwayGovCertCommitteeResigned, ledgerCredential(e.ColdCredential)}, true
+	}
+	if e, ok := errorValue[eras.CommitteeMemberAlreadyResignedError](cause); ok {
+		return []any{conwayGovCertCommitteeResigned, ledgerCredential(e.ColdCredential)}, true
+	}
+	if e, ok := errorValue[conway.ResignedCommitteeMemberHotKeyError](cause); ok {
 		return []any{conwayGovCertCommitteeResigned, ledgerCredential(e.ColdCredential)}, true
 	}
 	if e, ok := errorValue[conway.NotCommitteeMemberError](cause); ok {
