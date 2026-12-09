@@ -257,6 +257,13 @@ type scriptLimits struct {
 	maxLanguage          uint8
 }
 
+// definiteOnly reports whether the era's rules refuse the indefinite-length
+// form of a string, array or map where this package checks for one. Conway's
+// do; the Dijkstra reference decoders accept either form.
+func (e Era) definiteOnly() bool {
+	return e != EraDijkstra
+}
+
 func (e Era) scriptLimits() scriptLimits {
 	if e == EraDijkstra {
 		return scriptLimits{
@@ -356,6 +363,7 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 		}
 	}
 	limits := era.scriptLimits()
+	definite := era.definiteOnly()
 	switch rule {
 	case "auxiliary-data":
 		decoded, err := common.DecodeAuxiliaryDataForEra(
@@ -423,7 +431,7 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 		"script-hash":
 		return reencodeBytes(raw, 28, 28)
 	case "address":
-		if err := requireCBORDefiniteMajorType(raw, 2); err != nil {
+		if err := requireCBORMajorTypeForm(raw, 2, definite); err != nil {
 			return nil, err
 		}
 		return reencodeChecked[common.Address](
@@ -512,8 +520,10 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 		"stake-credential":
 		return reencodeTyped[common.Credential](raw)
 	case "constitution":
-		if err := validateConwayConstitutionCBOR(raw); err != nil {
-			return nil, err
+		if definite {
+			if err := validateConwayConstitutionCBOR(raw); err != nil {
+				return nil, err
+			}
 		}
 		return reencodeChecked[conwayConstitution](
 			raw,
@@ -541,7 +551,7 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 	case "credential":
 		return reencodeTyped[common.Credential](raw)
 	case "data":
-		return reencodeWrappedPlutusData(raw)
+		return reencodeWrappedPlutusData(raw, definite)
 	case "constr-plutus-data":
 		return reencodeStored[common.Datum](raw)
 	case "datum-option":
@@ -676,8 +686,10 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 		if err := requireCBORMajorType(raw, 5); err != nil {
 			return nil, err
 		}
-		if err := requireDefiniteCBORStrings(raw); err != nil {
-			return nil, err
+		if definite {
+			if err := requireDefiniteCBORStrings(raw); err != nil {
+				return nil, err
+			}
 		}
 		return reencodeChecked[common.MultiAsset[*big.Int]](
 			raw,
@@ -716,7 +728,7 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 			return nil
 		})
 	case "operational-cert":
-		if err := validateOperationalCertCBOR(raw); err != nil {
+		if err := validateOperationalCertCBOR(raw, definite); err != nil {
 			return nil, err
 		}
 		return reencodeChecked[babbage.BabbageOpCert](
@@ -759,7 +771,7 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 		if err := requireCBORMajorType(raw, 4); err != nil {
 			return nil, err
 		}
-		if err := validatePoolMetadataCBOR(raw); err != nil {
+		if err := validatePoolMetadataCBOR(raw, definite); err != nil {
 			return nil, err
 		}
 		return reencodeChecked[common.PoolMetadata](
@@ -896,8 +908,10 @@ func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 		if err := requireCBORMajorType(raw, 5); err != nil {
 			return nil, err
 		}
-		if err := requireDefiniteCBORStrings(raw); err != nil {
-			return nil, err
+		if definite {
+			if err := requireDefiniteCBORStrings(raw); err != nil {
+				return nil, err
+			}
 		}
 		return reencodeChecked[common.MultiAsset[uint64]](
 			raw,
@@ -1298,7 +1312,7 @@ func validateTimelockNode(node *cbor.DiagnosticNode) error {
 	return nil
 }
 
-func reencodeWrappedPlutusData(raw []byte) ([]byte, error) {
+func reencodeWrappedPlutusData(raw []byte, definite bool) ([]byte, error) {
 	var tag cbor.RawTag
 	if _, err := cbor.DecodeExact(raw, &tag); err != nil {
 		return nil, err
@@ -1309,9 +1323,9 @@ func reencodeWrappedPlutusData(raw []byte) ([]byte, error) {
 			cbor.CborTagCbor,
 		)
 	}
-	if err := requireCBORDefiniteMajorType(tag.Content, 2); err != nil {
+	if err := requireCBORMajorTypeForm(tag.Content, 2, definite); err != nil {
 		return nil, fmt.Errorf(
-			"wrapped Plutus data must use a definite byte string: %w",
+			"wrapped Plutus data must be a byte string: %w",
 			err,
 		)
 	}
@@ -1326,7 +1340,7 @@ func reencodeWrappedPlutusData(raw []byte) ([]byte, error) {
 	return cbor.Encode(cbor.WrappedCbor(datum.Cbor()))
 }
 
-func validatePoolMetadataCBOR(raw []byte) error {
+func validatePoolMetadataCBOR(raw []byte, definite bool) error {
 	var fields []cbor.RawMessage
 	if _, err := cbor.DecodeExact(raw, &fields); err != nil {
 		return err
@@ -1337,16 +1351,16 @@ func validatePoolMetadataCBOR(raw []byte) error {
 			len(fields),
 		)
 	}
-	if err := requireCBORDefiniteMajorType(fields[0], 3); err != nil {
+	if err := requireCBORMajorTypeForm(fields[0], 3, definite); err != nil {
 		return fmt.Errorf("pool metadata URL: %w", err)
 	}
-	if err := requireCBORDefiniteMajorType(fields[1], 2); err != nil {
+	if err := requireCBORMajorTypeForm(fields[1], 2, definite); err != nil {
 		return fmt.Errorf("pool metadata hash: %w", err)
 	}
 	return nil
 }
 
-func validateOperationalCertCBOR(raw []byte) error {
+func validateOperationalCertCBOR(raw []byte, definite bool) error {
 	var fields []cbor.RawMessage
 	if _, err := cbor.DecodeExact(raw, &fields); err != nil {
 		return err
@@ -1358,7 +1372,11 @@ func validateOperationalCertCBOR(raw []byte) error {
 		)
 	}
 	for _, index := range []int{0, 3} {
-		if err := requireCBORDefiniteMajorType(fields[index], 2); err != nil {
+		if err := requireCBORMajorTypeForm(
+			fields[index],
+			2,
+			definite,
+		); err != nil {
 			return fmt.Errorf(
 				"operational certificate byte field %d: %w",
 				index,
@@ -1906,13 +1924,7 @@ func reencodeByteString(
 	min, max int,
 	definite bool,
 ) ([]byte, error) {
-	var err error
-	if definite {
-		err = requireCBORDefiniteMajorType(raw, 2)
-	} else {
-		err = requireCBORMajorType(raw, 2)
-	}
-	if err != nil {
+	if err := requireCBORMajorTypeForm(raw, 2, definite); err != nil {
 		return nil, err
 	}
 	var decoded []byte
@@ -1935,13 +1947,7 @@ func reencodeText(
 	min, max int,
 	definite bool,
 ) ([]byte, error) {
-	var err error
-	if definite {
-		err = requireCBORDefiniteMajorType(raw, 3)
-	} else {
-		err = requireCBORMajorType(raw, 3)
-	}
-	if err != nil {
+	if err := requireCBORMajorTypeForm(raw, 3, definite); err != nil {
 		return nil, err
 	}
 	var decoded string
@@ -1985,6 +1991,15 @@ func requireCBORMajorType(raw []byte, major byte) error {
 		)
 	}
 	return nil
+}
+
+// requireCBORMajorTypeForm checks the major type of raw and, when definite is
+// set, that a string, array or map is not in its indefinite-length form.
+func requireCBORMajorTypeForm(raw []byte, major byte, definite bool) error {
+	if definite {
+		return requireCBORDefiniteMajorType(raw, major)
+	}
+	return requireCBORMajorType(raw, major)
 }
 
 func requireCBORDefiniteMajorType(raw []byte, major byte) error {

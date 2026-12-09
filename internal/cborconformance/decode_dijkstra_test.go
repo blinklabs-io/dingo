@@ -336,3 +336,67 @@ func TestDijkstraTextRulesAcceptIndefiniteStrings(t *testing.T) {
 		}
 	}
 }
+
+func TestDijkstraRulesAcceptIndefiniteForms(t *testing.T) {
+	t.Parallel()
+	join := func(parts ...[]byte) []byte {
+		return bytes.Join(parts, nil)
+	}
+	zeros := func(n int) []byte {
+		return make([]byte, n)
+	}
+	// A one-asset multiasset whose asset name is a chunked byte string.
+	chunkedAssetName := join(
+		[]byte{0xa1, 0x58, 0x1c},
+		zeros(28),
+		[]byte{0xa1, 0x5f, 0x41, 0x61, 0xff, 0x01},
+	)
+	for _, test := range []struct {
+		rule string
+		raw  []byte
+	}{
+		{rule: "mint", raw: chunkedAssetName},
+		{rule: "multiasset-positive-coin", raw: chunkedAssetName},
+		{
+			rule: "data",
+			raw:  []byte{0xd8, 0x18, 0x5f, 0x42, 0x9f, 0xff, 0xff},
+		},
+		{
+			rule: "pool-metadata",
+			raw: join(
+				[]byte{0x82, 0x61, 0x61, 0x5f, 0x58, 0x20},
+				zeros(32),
+				[]byte{0xff},
+			),
+		},
+		{
+			rule: "operational-cert",
+			raw: join(
+				[]byte{0x84, 0x5f, 0x58, 0x20},
+				zeros(32),
+				[]byte{0xff, 0x00, 0x00, 0x58, 0x40},
+				zeros(64),
+			),
+		},
+		{
+			rule: "constitution",
+			raw: join(
+				[]byte{0x82, 0x82, 0x61, 0x61, 0x58, 0x20},
+				zeros(32),
+				[]byte{0x5f, 0x58, 0x1c},
+				zeros(28),
+				[]byte{0xff},
+			),
+		},
+	} {
+		t.Run(test.rule, func(t *testing.T) {
+			t.Parallel()
+			if _, err := reencode(EraDijkstra, test.rule, test.raw); err != nil {
+				t.Fatalf("rejected in Dijkstra: %v", err)
+			}
+			if _, err := reencode(EraConway, test.rule, test.raw); err == nil {
+				t.Fatal("accepted in Conway")
+			}
+		})
+	}
+}
