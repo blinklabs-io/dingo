@@ -294,7 +294,7 @@ type TxSizeLimitProvider interface {
 // mutation gate or any other ledger rule. The reference mempool measures a
 // transaction before applying the ledger rules and rejects one over the limit
 // with that single failure. LedgerState implements it; validators that do not
-// skip the early check and rely on the ledger's own rule.
+// implement it skip the early check and rely on the ledger's own rule.
 type TxExUnitsLimitChecker interface {
 	// CheckTxExUnits returns the ledger's ExUnitsTooBigUTxO error for tx of
 	// era txType, or nil. It must return nil whenever the ledger rule would
