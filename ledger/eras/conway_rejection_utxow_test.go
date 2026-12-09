@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"maps"
 	"math/big"
 	"testing"
 
@@ -201,4 +202,85 @@ func TestConwayRuleFailureDetail_SupplementalDatums(t *testing.T) {
 	require.ErrorAs(t, detail, &supplemental)
 	require.ErrorAs(t, detail, new(lcommon.NotAllowedSupplementalDatumsError))
 	assert.Equal(t, []lcommon.Blake2b256{outputHash}, supplemental.Acceptable)
+}
+
+// getInputDataHashesTxBody (Alonzo/UTxO.hs) counts a spent output's datum
+// hash only when the spending script resolves to a Plutus script, so a
+// native-script output's datum named by a new output is still supplemental.
+func TestConwayRuleFailureDetail_SupplementalDatumsSpentByScriptKind(t *testing.T) {
+	t.Parallel()
+	datumCbor := func(n uint64) []byte {
+		raw, err := cbor.Encode(n)
+		require.NoError(t, err)
+		return raw
+	}
+	shared, stray := datumCbor(1), datumCbor(2)
+	sharedHash := lcommon.Blake2b256Hash(shared)
+	strayHash := lcommon.Blake2b256Hash(stray)
+	plutusScript := lcommon.PlutusV2Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	nativeScriptCbor, err := cbor.Encode([]any{1, []any{}})
+	require.NoError(t, err)
+	var nativeScript lcommon.NativeScript
+	_, err = cbor.Decode(nativeScriptCbor, &nativeScript)
+	require.NoError(t, err)
+	tests := map[string]struct {
+		script     lcommon.ScriptHash
+		witnesses  map[uint]any
+		acceptable []lcommon.Blake2b256
+	}{
+		"native script": {
+			script:     nativeScript.Hash(),
+			witnesses:  map[uint]any{1: []any{cbor.RawMessage(nativeScriptCbor)}},
+			acceptable: []lcommon.Blake2b256{sharedHash},
+		},
+		"plutus script": {
+			script:     plutusScript.Hash(),
+			witnesses:  map[uint]any{6: []any{[]byte(plutusScript)}},
+			acceptable: []lcommon.Blake2b256{},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			scriptAddr := append([]byte{0x70}, tc.script[:]...)
+			witnesses := map[uint]any{
+				4: []any{cbor.RawMessage(shared), cbor.RawMessage(stray)},
+			}
+			maps.Copy(witnesses, tc.witnesses)
+			produced, err := cbor.Encode(
+				[]any{scriptAddr, uint64(2_000_000), sharedHash[:]},
+			)
+			require.NoError(t, err)
+			raw, err := cbor.Encode([]any{
+				map[uint]any{
+					0: rejectionTestInputSet(rejectionTestInput(0x01)),
+					1: []any{cbor.RawMessage(produced)},
+					2: uint64(200_000),
+				},
+				witnesses,
+				true,
+				nil,
+			})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			spentOutput, err := cbor.Encode(
+				[]any{scriptAddr, uint64(5_000_000), sharedHash[:]},
+			)
+			require.NoError(t, err)
+			out, err := babbage.NewBabbageTransactionOutputFromCbor(spentOutput)
+			require.NoError(t, err)
+			ls := newMockLedgerState()
+			ls.addUtxo(rejectionTestInput(0x01), out)
+			cause := lcommon.NotAllowedSupplementalDatumsError{
+				DatumHashes: []lcommon.Blake2b256{strayHash},
+			}
+			detail := conwayRuleFailureDetail(
+				cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+			)
+			var supplemental *SupplementalDatumsError
+			require.ErrorAs(t, detail, &supplemental)
+			assert.Equal(t, tc.acceptable, supplemental.Acceptable)
+		})
+	}
 }

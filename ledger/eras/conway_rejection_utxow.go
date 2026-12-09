@@ -21,6 +21,7 @@ import (
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 )
 
 // CollateralValueError is a Conway collateral failure carrying the value
@@ -128,7 +129,8 @@ func (e *SupplementalDatumsError) Unwrap() error { return e.Err }
 
 // supplementalDatumsDetail rebuilds the accepted supplemental datums of
 // babbageUtxowTransition's NotAllowedSupplementalDatums: witness datums
-// that no spent script output names, but an output, a reference input or the
+// that no spent output locked by a provided Plutus script names
+// (getInputDataHashesTxBody), but an output, a reference input or the
 // collateral return does (getBabbageSupplementalDataHashes).
 func supplementalDatumsDetail(
 	err error,
@@ -139,29 +141,30 @@ func supplementalDatumsDetail(
 	if ls == nil || witnesses == nil {
 		return err
 	}
+	scriptInputs, resolveErr := resolveConwayScriptInputs(tx, ls, false)
+	if resolveErr != nil {
+		return err
+	}
 	datumHash := func(output lcommon.TransactionOutput) *lcommon.Blake2b256 {
 		if output == nil || output.Datum() != nil {
 			return nil
 		}
 		return output.DatumHash()
 	}
-	resolve := func(input lcommon.TransactionInput) (lcommon.TransactionOutput, bool) {
-		utxo, lookupErr := ls.UtxoById(input)
-		if lookupErr != nil || utxo.Output == nil {
-			return nil, false
-		}
-		return utxo.Output, true
-	}
 	spent := map[lcommon.Blake2b256]struct{}{}
-	for _, input := range tx.Inputs() {
-		output, ok := resolve(input)
-		if !ok {
+	for _, utxo := range scriptInputs.resolvedInputs {
+		if utxo.Output == nil {
 			return err
 		}
-		if output.Address().Type()&lcommon.AddressTypeScriptBit == 0 {
+		if utxo.Output.Address().Type()&lcommon.AddressTypeScriptBit == 0 {
 			continue
 		}
-		if hash := datumHash(output); hash != nil {
+		spending := script.ScriptPurposeSpending{Input: utxo}
+		if s, ok := scriptInputs.scripts[spending.ScriptHash()]; !ok ||
+			!isConwayPlutusScript(s) {
+			continue
+		}
+		if hash := datumHash(utxo.Output); hash != nil {
 			spent[*hash] = struct{}{}
 		}
 	}
@@ -174,12 +177,11 @@ func supplementalDatumsDetail(
 	for _, output := range tx.Outputs() {
 		addAllowed(output)
 	}
-	for _, input := range tx.ReferenceInputs() {
-		output, ok := resolve(input)
-		if !ok {
+	for _, utxo := range scriptInputs.resolvedReferenceInputs {
+		if utxo.Output == nil {
 			return err
 		}
-		addAllowed(output)
+		addAllowed(utxo.Output)
 	}
 	addAllowed(tx.CollateralReturn())
 	acceptable := []lcommon.Blake2b256{}
