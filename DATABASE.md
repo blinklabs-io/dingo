@@ -12512,3 +12512,24 @@ DRep maps by their value encodings. Empty DState maps do not claim a DRep
 registry, and resignation maps cannot create DRep rows. Imported pool block
 counts reject a recorded empty Mithril boundary; only an absent boundary
 means no snapshot was imported.
+
+### Local Leios signing state
+
+`leios-signing-state` in the node data directory holds operational BLS voting
+history, outside ledger metadata and LeiosDB. Each canonical network identity
+and BLS public key maps to one fixed-size state file and one lock file. State
+contains a version, identity digest, latest election slot and announcing
+ranking block hash, followed by a checksum. It retains no per-vote history.
+A vote plan reserves all selected credentials before signing any of them.
+Replacement files sync before rename with at most four writes in flight, then
+one directory sync confirms the batch. Operating-system file locks acquired
+in credential order serialize independent store instances.
+A corrupt record or failed durability step refuses local signing. An identical
+message may be signed again after a restart; a conflicting same-slot message
+or an earlier election is refused.
+
+These files must not be pruned with chain data or restored from a snapshot.
+Live restore preserves the current node's files in both the new data directory
+and the old directory retained for rollback. Replaying or truncating the ledger
+cannot lower a credential's signing floor. Old credentials retain their fixed
+record so reactivating a former key does not forget its signing decisions.

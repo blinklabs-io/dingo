@@ -436,6 +436,17 @@ chain that made it applicable. A voting manager keeps its local signing
 history independently of rollback-pruned vote and certificate state, so
 rollback cannot reopen an election for a competing local vote.
 
+Local BLS signing reserves a credential's latest election in operational
+state before creating a signature. The state belongs to the local signer,
+not the selected chain: rollback, replay and chain restoration cannot lower
+its floor. Network genesis and credential identities separate unrelated
+signers and network respins. Persistence failure prevents local signing.
+Live restore preserves this node's signing state in both replacement and
+rollback directories rather than importing a snapshot's signing history.
+Manager shutdown drains reservation I/O separately from committee or signing
+work; a node shutdown deadline that expires during that drain aborts restore
+without replacing or reopening storage.
+
 Leios storage and committee state have their own ownership, but transaction
 execution still uses the ledger's ordered state transition path. Protocol
 construction and voting rules belong with [the Leios implementation](ledger/leios/doc.go).

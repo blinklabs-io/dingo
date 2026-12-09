@@ -1972,6 +1972,9 @@ func (n *Node) swapInRestoredDataDir(
 	if err := lifecycle.RemoveRestoreWorkDir(backupDir); err != nil {
 		return "", fmt.Errorf("clear pre-restore backup: %w", err)
 	}
+	if err := preserveLeiosSigningState(dataDir, stagingDir); err != nil {
+		return "", fmt.Errorf("preserve leios signing state: %w", err)
+	}
 	if err := os.Rename(dataDir, backupDir); err != nil {
 		return "", fmt.Errorf("move aside current data directory: %w", err)
 	}
