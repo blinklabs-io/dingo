@@ -114,12 +114,12 @@ func TestLedgerStateCheckTxExUnitsDefersWhenLedgerSkipsRule(t *testing.T) {
 	require.NoError(t, ls.CheckTxExUnits(babbage.EraIdBabbage, over))
 
 	// Unknown parameters.
-	ls = &LedgerState{}
+	conwayEra := eraDesc(t, eras.Eras, conway.EraIdConway)
+	ls = &LedgerState{currentEra: conwayEra}
 	ls.publishSnapshotsLocked()
 	require.NoError(t, ls.CheckTxExUnits(conway.EraIdConway, over))
 
 	// Parameters of another era's type fail Conway validation first.
-	conwayEra := eraDesc(t, eras.Eras, conway.EraIdConway)
 	ls = &LedgerState{
 		currentEra: conwayEra,
 		currentPParams: &babbage.BabbageProtocolParameters{
