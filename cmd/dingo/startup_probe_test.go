@@ -170,9 +170,14 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 		require.True(t, found)
 		require.NotNil(t, probe)
 		require.Equal(t, addr, probe.listener.Addr().String())
-		require.NotNil(t, serveHealthProbe(
+		served := serveHealthProbe(
 			slog.New(slog.DiscardHandler), "startup", probe,
-		), "the preflight serves the bound socket, it does not rebind")
+		)
+		require.NotNil(
+			t, served,
+			"the preflight serves the bound socket, it does not rebind",
+		)
+		t.Cleanup(func() { _ = served.Shutdown(context.Background()) })
 	}
 	_, found := r.probes.take("missing")
 	require.False(t, found)
