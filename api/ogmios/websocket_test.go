@@ -200,7 +200,8 @@ func TestPipelinedRequestsCancelOnShutdown(t *testing.T) {
 }
 
 func TestProviderRestartsTLSListenerOnSamePort(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: it binds again the port it just released, which another
+	// test's listener on port 0 could take in between.
 	certPath, keyPath := testutil.GenerateTestTLSCertKey(t)
 	cert, err := os.ReadFile(certPath)
 	require.NoError(t, err)

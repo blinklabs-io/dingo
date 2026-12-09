@@ -56,6 +56,7 @@ func (t *transport) runWebSocket(
 	conn *websocket.Conn,
 ) {
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	s := t.newSession()
 	if s.release != nil {
@@ -73,13 +74,44 @@ func (t *transport) runWebSocket(
 		return conn.SetReadDeadline(time.Now().Add(readWait))
 	})
 
-	// Keep the socket reader running while a protocol request is waiting. The
-	// reader can observe client disconnects and cancel the in-flight request.
-	inbox := requestQueue{ready: sync.NewCond(&sync.Mutex{})}
+	// Each protocol answers its requests in arrival order on its own worker,
+	// as Ogmios runs one client per mini-protocol: a request that waits, such
+	// as acquireMempool waiting for the mempool to change, must not hold up
+	// another protocol's requests on the same connection, which may be the
+	// very submission it waits for. The reader keeps running meanwhile, so it
+	// still observes disconnects and cancels in-flight requests.
+	var (
+		writeMu sync.Mutex
+		workers sync.WaitGroup
+		lanes   = make(map[string]*requestQueue)
+	)
+	serveLane := func(inbox *requestQueue) {
+		for {
+			body, ok := inbox.pop()
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			response, _ := s.dispatch(ctx, body)
+			if ctx.Err() != nil {
+				return
+			}
+			writeMu.Lock()
+			err := conn.WriteMessage(websocket.TextMessage, response)
+			writeMu.Unlock()
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
-		defer inbox.close()
+		defer func() {
+			for _, inbox := range lanes {
+				inbox.close()
+			}
+		}()
 		defer cancel()
 		for {
 			_, body, err := conn.ReadMessage()
@@ -87,6 +119,13 @@ func (t *transport) runWebSocket(
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(readWait))
+			protocol := s.protocolOf(body)
+			inbox := lanes[protocol]
+			if inbox == nil {
+				inbox = &requestQueue{ready: sync.NewCond(&sync.Mutex{})}
+				lanes[protocol] = inbox
+				workers.Go(func() { serveLane(inbox) })
+			}
 			inbox.push(body)
 		}
 	}()
@@ -110,30 +149,16 @@ func (t *transport) runWebSocket(
 			}
 		}
 	}()
-	defer func() {
-		cancel()
-		_ = conn.Close()
-		stopClose()
-		<-readDone
-		<-pingDone
-	}()
-
-	for {
-		body, ok := inbox.pop()
-		if !ok || ctx.Err() != nil {
-			return
-		}
-		response, _ := s.dispatch(ctx, body)
-		if ctx.Err() != nil ||
-			conn.WriteMessage(websocket.TextMessage, response) != nil {
-			return
-		}
-	}
+	<-ctx.Done()
+	_ = conn.Close()
+	stopClose()
+	<-readDone
+	workers.Wait()
+	<-pingDone
 }
 
-// A single consumer dispatches messages in arrival order. The reader
-// independently handles control frames and detects disconnects, even if
-// earlier protocol requests are still pending.
+// requestQueue holds one protocol's requests for its worker, which takes
+// them in arrival order.
 type requestQueue struct {
 	ready  *sync.Cond
 	fifo   [][]byte
