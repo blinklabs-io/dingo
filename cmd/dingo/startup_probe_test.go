@@ -184,7 +184,6 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 		probe, found := r.probes.take(chain)
 		require.True(t, found)
 		require.NotNil(t, probe)
-		require.Equal(t, addr, probe.listener.Addr().String())
 		served := serveHealthProbe(
 			slog.New(slog.DiscardHandler), "startup", probe,
 		)
@@ -193,6 +192,7 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 			"the preflight serves the bound socket, it does not rebind",
 		)
 		t.Cleanup(func() { _ = served.Shutdown(context.Background()) })
+		require.Equal(t, addr, probe.listener.Addr().String())
 	}
 	_, found := r.probes.take("missing")
 	require.False(t, found)
@@ -272,6 +272,9 @@ func TestResolveStartupSettingsHandsEachChainItsProbe(t *testing.T) {
 		probe, found := probes.take(chain.Name)
 		require.True(t, found, chain.Name)
 		require.NotNil(t, probe, chain.Name)
+		require.NoError(t, serveHealthProbe(
+			slog.New(slog.DiscardHandler), "startup", probe,
+		).Shutdown(context.Background()))
 		require.Equal(
 			t,
 			net.JoinHostPort(
@@ -281,9 +284,6 @@ func TestResolveStartupSettingsHandsEachChainItsProbe(t *testing.T) {
 			probe.listener.Addr().String(),
 			chain.Name,
 		)
-		require.NoError(t, serveHealthProbe(
-			slog.New(slog.DiscardHandler), "startup", probe,
-		).Shutdown(context.Background()))
 	}
 	require.Empty(t, probes.byChain, "every startup probe is handed over")
 }
