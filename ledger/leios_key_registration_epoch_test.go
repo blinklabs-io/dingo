@@ -157,7 +157,7 @@ func TestGenesisPoolLeiosKeyIsRegisteredInTheInitialEpoch(t *testing.T) {
 	require.NotNil(t, events[0].Registration.LeiosKeyRegistrationEpoch)
 }
 
-func TestDijkstraRotatedLeiosKeyAgeStartsAtItsFirstMarkSnapshot(t *testing.T) {
+func TestDijkstraRotatedLeiosKeyIsStampedTwoEpochsAfterItsTransaction(t *testing.T) {
 	t.Parallel()
 	ls := newStakePoolStateLedger(t)
 	placeStakePoolStateTip(t, ls, 360)
