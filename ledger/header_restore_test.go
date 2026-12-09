@@ -106,6 +106,75 @@ func (s heldCommitBlobStore) SetTx(
 	return s.BlobStore.SetTx(unwrapHeldCommitTxn(txn), txHash, offsetData)
 }
 
+func (s heldCommitBlobStore) GetBlock(
+	txn dbtypes.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, dbtypes.BlockMetadata, error) {
+	return s.BlobStore.GetBlock(unwrapHeldCommitTxn(txn), slot, hash)
+}
+
+func (s heldCommitBlobStore) DeleteBlock(
+	txn dbtypes.Txn,
+	slot uint64,
+	hash []byte,
+	id uint64,
+) error {
+	return s.BlobStore.DeleteBlock(unwrapHeldCommitTxn(txn), slot, hash, id)
+}
+
+func (s heldCommitBlobStore) TombstoneBlock(
+	txn dbtypes.Txn,
+	slot uint64,
+	hash []byte,
+) error {
+	return s.BlobStore.TombstoneBlock(unwrapHeldCommitTxn(txn), slot, hash)
+}
+
+func (s heldCommitBlobStore) GetBlockURL(
+	ctx context.Context,
+	txn dbtypes.Txn,
+	point ocommon.Point,
+) (dbtypes.SignedURL, dbtypes.BlockMetadata, error) {
+	return s.BlobStore.GetBlockURL(ctx, unwrapHeldCommitTxn(txn), point)
+}
+
+func (s heldCommitBlobStore) SetUtxo(
+	txn dbtypes.Txn,
+	txId []byte,
+	outputIdx uint32,
+	cbor []byte,
+) error {
+	return s.BlobStore.SetUtxo(unwrapHeldCommitTxn(txn), txId, outputIdx, cbor)
+}
+
+func (s heldCommitBlobStore) GetUtxo(
+	txn dbtypes.Txn,
+	txId []byte,
+	outputIdx uint32,
+) ([]byte, error) {
+	return s.BlobStore.GetUtxo(unwrapHeldCommitTxn(txn), txId, outputIdx)
+}
+
+func (s heldCommitBlobStore) DeleteUtxo(
+	txn dbtypes.Txn,
+	txId []byte,
+	outputIdx uint32,
+) error {
+	return s.BlobStore.DeleteUtxo(unwrapHeldCommitTxn(txn), txId, outputIdx)
+}
+
+func (s heldCommitBlobStore) GetTx(
+	txn dbtypes.Txn,
+	txHash []byte,
+) ([]byte, error) {
+	return s.BlobStore.GetTx(unwrapHeldCommitTxn(txn), txHash)
+}
+
+func (s heldCommitBlobStore) DeleteTx(txn dbtypes.Txn, txHash []byte) error {
+	return s.BlobStore.DeleteTx(unwrapHeldCommitTxn(txn), txHash)
+}
+
 // heldCommitGate is shared by the store's copies. entered and release are
 // made inside the synctest bubble, so a held commit blocks durably.
 type heldCommitGate struct {
@@ -463,4 +532,87 @@ func TestTrustedBatchPrefixStoresKeepFlushDeadline(t *testing.T) {
 		require.Equal(t, blockPoint(blocks[stores]), request.start)
 		require.Equal(t, blockPoint(blocks[len(blocks)-1]), request.end)
 	})
+}
+
+// Every BlobStore method that takes a transaction must reach the wrapped
+// store with the real one, or Badger rejects the held transaction's wrapper.
+func TestHeldCommitBlobStoreUnwrapsTxn(t *testing.T) {
+	t.Parallel()
+
+	base, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(base)) })
+
+	var (
+		hash   = []byte("block-hash")
+		txHash = []byte("tx-hash")
+	)
+	for _, tc := range []struct {
+		name string
+		call func(blob.BlobStore, dbtypes.Txn) error
+	}{
+		{
+			name: "GetBlock",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				_, _, err := s.GetBlock(txn, 1, hash)
+				return err
+			},
+		},
+		{
+			name: "DeleteBlock",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				return s.DeleteBlock(txn, 1, hash, 1)
+			},
+		},
+		{
+			name: "TombstoneBlock",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				return s.TombstoneBlock(txn, 1, hash)
+			},
+		},
+		{
+			name: "GetUtxo",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				_, err := s.GetUtxo(txn, txHash, 0)
+				return err
+			},
+		},
+		{
+			name: "DeleteUtxo",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				return s.DeleteUtxo(txn, txHash, 0)
+			},
+		},
+		{
+			name: "GetTx",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				_, err := s.GetTx(txn, txHash)
+				return err
+			},
+		},
+		{
+			name: "DeleteTx",
+			call: func(s blob.BlobStore, txn dbtypes.Txn) error {
+				return s.DeleteTx(txn, txHash)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &heldCommitGate{}
+			gate.armed.Store(true)
+			store := heldCommitBlobStore{BlobStore: base.Blob(), gate: gate}
+			txn := store.NewTransaction(true)
+			defer func() { _ = txn.Rollback() }()
+
+			require.IsType(t, &heldCommitBlobTxn{}, txn)
+			require.NoError(
+				t,
+				store.SetBlock(txn, 1, hash, []byte{0x80}, 1, 0, 1, nil),
+			)
+			require.NoError(t, store.SetUtxo(txn, txHash, 0, []byte{0x80}))
+			require.NoError(t, store.SetTx(txn, txHash, []byte{0x80}))
+
+			require.NoError(t, tc.call(store, txn))
+		})
+	}
 }
