@@ -131,7 +131,12 @@ func (ls *LedgerState) flushQueuedBlockfetchAfterWait(
 		ls.queuedBlockfetchFlush = nil
 	}
 	ls.queuedBlockfetchFlushMu.Unlock()
-	if !current || ls.closed.Load() || ls.ctx == nil || ls.ctx.Err() != nil ||
+
+	// If ingest is held, then fetch nothing, so that no block-fetch goes out
+	// under a hold; its release discards the queue. The flag is read under
+	// chainsyncMutex, which the hold takes for its discard after setting it.
+	if !current || ls.NetworkIngestHeld() ||
+		ls.closed.Load() || ls.ctx == nil || ls.ctx.Err() != nil ||
 		ls.chainsyncBlockfetchReadyChan != nil ||
 		ls.blockfetchContinuationPending {
 		return
