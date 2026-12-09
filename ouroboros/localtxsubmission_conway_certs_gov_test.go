@@ -300,7 +300,9 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 			cause: conway.TreasuryWithdrawalReturnAccountsDoNotExistError{
 				Addresses: []lcommon.Address{rewardAddr, otherRewardAddr},
 			},
-			expected: ledgerTestGov(17, []any{rewardAddrRaw, otherRewardAddrRaw}),
+			// gouroboros orders the key account first; the node's
+			// Map.keys puts the script account first.
+			expected: ledgerTestGov(17, []any{otherRewardAddrRaw, rewardAddrRaw}),
 		},
 		"unelected committee voter": {
 			cause: conway.UnelectedCommitteeVoterError{Voter: lcommon.Voter{

@@ -415,8 +415,12 @@ func conwayGovFailure(cause error) ([]any, bool, error) {
 		if len(e.Addresses) == 0 {
 			return nil, false, nil
 		}
-		accounts := make([]any, 0, len(e.Addresses))
-		for _, addr := range e.Addresses {
+		// The node lists Map.keys of the withdrawals, in AccountAddress
+		// order.
+		addresses := slices.Clone(e.Addresses)
+		slices.SortStableFunc(addresses, compareRewardAccount)
+		accounts := make([]any, 0, len(addresses))
+		for _, addr := range addresses {
 			account, err := addr.Bytes()
 			if err != nil {
 				return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
