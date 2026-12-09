@@ -729,6 +729,36 @@ func TestWebSocketFindIntersectionWithABadEnvelopeIsNotRefused(t *testing.T) {
 	require.NotContains(t, string(reply["error"]), "1001")
 }
 
+func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) {
+	t.Parallel()
+	source := &fakeChain{}
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	conn := waitingNextBlock(t, source, url)
+	// A nextBlock without jsonrpc is never admitted, so answering it must
+	// not count against the pending one. It queues behind that one.
+	require.NoError(t, conn.WriteMessage(
+		websocket.TextMessage, []byte(`{"method":"nextBlock","id":7}`),
+	))
+	source.cursor(0).events <- rollbackEvent(4)
+	reply := readReply(t, conn)
+	require.JSONEq(t, `2`, string(reply["id"]))
+	reply = readReply(t, conn)
+	require.JSONEq(t, `7`, string(reply["id"]))
+	require.Contains(t, string(reply["error"]), "-32600")
+	// A genuine nextBlock is pending again; the malformed one is answered.
+	require.NoError(t, conn.WriteMessage(
+		websocket.TextMessage, []byte(`{"jsonrpc":"2.0","method":"nextBlock","id":8}`),
+	))
+	require.NoError(t, conn.WriteMessage(
+		websocket.TextMessage,
+		[]byte(`{"jsonrpc":"2.0","method":"findIntersection","params":`+
+			`{"points":[{"slot":7,"id":"`+hashA+`"}]},"id":9}`),
+	))
+	reply = readReply(t, conn)
+	require.JSONEq(t, `9`, string(reply["id"]))
+	require.Contains(t, string(reply["error"]), "1001")
+}
+
 func TestWord64OfReadsOnlyTheNotation(t *testing.T) {
 	t.Parallel()
 	for literal, expected := range map[string]struct {

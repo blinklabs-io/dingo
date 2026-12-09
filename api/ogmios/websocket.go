@@ -97,10 +97,11 @@ func (t *transport) runWebSocket(
 			}
 			// The request stays unanswered until its reply is written, and
 			// admission runs under the same lock, so a request that arrives
-			// once the reply is out sees it answered.
+			// once the reply is out sees it answered. Only requests the reader
+			// admitted are finished, and wellFormed is the reader's test.
 			writeMu.Lock()
 			err := conn.WriteMessage(websocket.TextMessage, response)
-			if s.finished != nil {
+			if s.finished != nil && s.wellFormed(body) {
 				s.finished(requestMethod(body))
 			}
 			writeMu.Unlock()
