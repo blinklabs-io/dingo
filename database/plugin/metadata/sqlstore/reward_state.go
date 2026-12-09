@@ -1157,7 +1157,7 @@ func (s *Store) saveRewardAccountOutputChunk(
 		refs[i] = models.NewStakeCredentialRef(uint8(p.CredentialTag), p.StakingKey) //nolint:gosec // stored from uint8
 	}
 	var ids []int64
-	err := s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+	err := s.drepPower().trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
 		var err error
 		ids, err = s.insertRewardAccountOutputChunk(ctx, db, params)
 		return err
