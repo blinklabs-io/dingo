@@ -409,29 +409,37 @@ func TestConwayRuleFailureDetail_Withdrawals(t *testing.T) {
 	})
 	pp := &conway.ConwayProtocolParameters{}
 	pp.ProtocolVersion.Major = 11
-	cause := shelley.IncorrectWithdrawalAmountError{}
-	detail := conwayRuleFailureDetail(cause, tx, 0, ls, pp)
-	var withdrawals *WithdrawalsError
-	require.ErrorAs(t, detail, &withdrawals)
-	require.ErrorAs(t, detail, new(shelley.IncorrectWithdrawalAmountError))
-	assert.Equal(t, uint(11), withdrawals.ProtocolMajor)
-
-	missing := map[string]uint64{}
-	for _, w := range withdrawals.Missing {
-		raw, err := w.Account.Bytes()
-		require.NoError(t, err)
-		missing[string(raw)] = w.Amount
+	causes := map[string]error{
+		"incorrect amount":     shelley.IncorrectWithdrawalAmountError{},
+		"unregistered account": shelley.WithdrawalFromUnregisteredRewardAccountError{},
 	}
-	// The mainnet form of a registered testnet account is missing, not
-	// matched to the account by credential.
-	assert.Equal(t, map[string]uint64{
-		string(account(0xe1, registered)):   500_000_000,
-		string(account(0xe0, unregistered)): 2,
-	}, missing)
-	require.Len(t, withdrawals.Incomplete, 1)
-	raw, err := withdrawals.Incomplete[0].Account.Bytes()
-	require.NoError(t, err)
-	assert.Equal(t, account(0xe0, registered), raw)
-	assert.Equal(t, uint64(1), withdrawals.Incomplete[0].Amount)
-	assert.Equal(t, uint64(500_000_000), withdrawals.Incomplete[0].Balance)
+	for name, cause := range causes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			detail := conwayRuleFailureDetail(cause, tx, 0, ls, pp)
+			var withdrawals *WithdrawalsError
+			require.ErrorAs(t, detail, &withdrawals)
+			assert.Equal(t, cause, withdrawals.Err)
+			assert.Equal(t, uint(11), withdrawals.ProtocolMajor)
+
+			missing := map[string]uint64{}
+			for _, w := range withdrawals.Missing {
+				raw, err := w.Account.Bytes()
+				require.NoError(t, err)
+				missing[string(raw)] = w.Amount
+			}
+			// The mainnet form of a registered testnet account is missing,
+			// not matched to the account by credential.
+			assert.Equal(t, map[string]uint64{
+				string(account(0xe1, registered)):   500_000_000,
+				string(account(0xe0, unregistered)): 2,
+			}, missing)
+			require.Len(t, withdrawals.Incomplete, 1)
+			raw, err := withdrawals.Incomplete[0].Account.Bytes()
+			require.NoError(t, err)
+			assert.Equal(t, account(0xe0, registered), raw)
+			assert.Equal(t, uint64(1), withdrawals.Incomplete[0].Amount)
+			assert.Equal(t, uint64(500_000_000), withdrawals.Incomplete[0].Balance)
+		})
+	}
 }
