@@ -82,21 +82,36 @@ WHERE registered = TRUE AND pool_key_hash IN (`+in+`)`,
 		}, sums); err != nil {
 		return BatchResult{}, err
 	}
-	if err := addPoolLiveStakeRows(ctx, batch, `
-SELECT r.pool_key_hash, rao.amount
-FROM reward_live_stake r
-JOIN reward_account_output rao
-  ON rao.credential_tag = r.credential_tag
- AND rao.staking_key = r.staking_key
-JOIN reward_credit_round rcr ON rcr.snapshot_epoch = rao.epoch
-WHERE r.registered = TRUE AND r.pool_key_hash IN (`+in+`)
-  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded`,
-		args, func(sum *poolLiveStakeSums, values []int64) error {
-			var err error
-			sum.pending, err = addInt64(sum.pending, values[0])
-			return err
-		}, sums); err != nil {
+	rounds, err := poolLiveStakePendingRounds(ctx, batch)
+	if err != nil {
 		return BatchResult{}, err
+	}
+	if len(rounds) > 0 {
+		// The pending rounds drive the join (CROSS JOIN fixes SQLite's join
+		// order), so each delegator's rows are probed by credential and epoch
+		// instead of reading every historic row of the credential.
+		pendingArgs := make([]any, 0, len(rounds)+len(args))
+		pendingArgs = append(pendingArgs, rounds...)
+		pendingArgs = append(pendingArgs, args...)
+		roundIn := strings.TrimSuffix(strings.Repeat("?, ", len(rounds)), ", ")
+		if err := addPoolLiveStakeRows(ctx, batch, `
+SELECT r.pool_key_hash, rao.amount
+FROM reward_credit_round rcr
+CROSS JOIN reward_live_stake r
+CROSS JOIN reward_account_output rao
+WHERE rcr.snapshot_epoch IN (`+roundIn+`)
+  AND rao.credential_tag = r.credential_tag
+  AND rao.staking_key = r.staking_key
+  AND rao.epoch = rcr.snapshot_epoch
+  AND r.registered = TRUE AND r.pool_key_hash IN (`+in+`)
+  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded`,
+			pendingArgs, func(sum *poolLiveStakeSums, values []int64) error {
+				var err error
+				sum.pending, err = addInt64(sum.pending, values[0])
+				return err
+			}, sums); err != nil {
+			return BatchResult{}, err
+		}
 	}
 	for _, pool := range pools {
 		sum := sums[string(pool)]
@@ -118,6 +133,42 @@ INSERT INTO pool_live_stake (
 		Cursor: hex.EncodeToString(pools[len(pools)-1]),
 		Rows:   int64(len(pools)),
 	}, nil
+}
+
+// poolLiveStakePendingRounds returns the epochs of the credited rounds that
+// still hold a spendable, unguarded, unfolded output. A round stays in
+// reward_credit_round after compaction folds its outputs, and a folded round
+// still matches each delegator's output of its epoch, so only these rounds
+// drive the pending reward query. A round with no pending output adds nothing
+// to any sum.
+func poolLiveStakePendingRounds(
+	ctx context.Context,
+	batch Batch,
+) ([]any, error) {
+	rows, err := batch.Tx.QueryContext(ctx, batch.Rebind(`
+SELECT rcr.snapshot_epoch FROM reward_credit_round rcr
+WHERE EXISTS (
+    SELECT 1 FROM reward_account_output rao
+    WHERE rao.spendable = TRUE AND rao.guarded = FALSE
+      AND rao.folded = FALSE AND rao.epoch = rcr.snapshot_epoch
+)
+ORDER BY rcr.snapshot_epoch`))
+	if err != nil {
+		return nil, fmt.Errorf("read pool live stake pending rounds: %w", err)
+	}
+	defer rows.Close()
+	var rounds []any
+	for rows.Next() {
+		var epoch int64
+		if err := rows.Scan(&epoch); err != nil {
+			return nil, fmt.Errorf("scan pool live stake pending round: %w", err)
+		}
+		rounds = append(rounds, epoch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pool live stake pending rounds: %w", err)
+	}
+	return rounds, nil
 }
 
 // poolLiveStakeBatchKeys returns the next pool key hashes after last that a

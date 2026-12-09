@@ -43,6 +43,11 @@ func serveRun(
 	if len(chains) == 0 {
 		return errors.New("no chain configurations")
 	}
+	// Health listeners bound while settings resolution ran; release any a
+	// failed start leaves behind.
+	startup := startupProbesFrom(cmd.Context())
+	defer startup.shutdown(cmd.Context())
+
 	logger, err := commonRun(cmd.Context(), cfg, chains[0].Config)
 	if err != nil {
 		return err
@@ -59,7 +64,10 @@ func serveRun(
 				return serveMigrationError(cmd.Context(), chain.Name, err)
 			}
 		}
-		probe := bindServeHealthProbe(chain.Config, chainLogger)
+		probe, found := startup.take(chain.Name)
+		if !found {
+			probe = bindServeHealthProbe(chain.Config, chainLogger)
+		}
 		if err := runServePreflight(
 			cmd.Context(), chain.Config, chainLogger, probe,
 		); err != nil {
