@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/internal/txresponse"
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -39,6 +40,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const (
@@ -1491,7 +1493,49 @@ func (o *Ouroboros) validateLeiosEndorserBlock(
 	defer o.rerunLeiosValidationRetry(retryGen)
 	defer o.scheduleDeferredLeiosEndorserBlockValidations()
 	defer func() { <-o.leiosValidationSlots }()
-	err := validateLeiosEndorserBlockBinding(header, &data)
+	started := time.Now()
+	attrs := append(tracing.ChainInstanceAttributes(o.tracingContext()),
+		tracing.Uint64("block.slot", header.SlotNumber()),
+		attribute.Int("leios.validation.transactions_total", len(data.txsRaw)),
+		attribute.Int("leios.validation.transactions_completed", 0),
+		attribute.Int("leios.validation.transactions_reused", 0))
+	ctx, span := tracing.Start(o.leiosValidationCtx,
+		"leios.vote_validation", attrs...)
+	var err error
+	if o.leiosMetrics != nil {
+		o.leiosMetrics.voteValidationStarted.Inc()
+		o.leiosMetrics.voteValidationActive.Inc()
+	}
+	o.config.Logger.Debug("starting Leios vote validation",
+		"slot", header.SlotNumber(), "transactions", len(data.txsRaw))
+	defer func() {
+		outcome := leiosVoteValidationOutcome(err)
+		duration := time.Since(started)
+		span.SetAttributes(
+			attribute.String("leios.validation.outcome", outcome),
+		)
+		tracing.End(span, err)
+		if o.leiosMetrics != nil {
+			o.leiosMetrics.voteValidationActive.Dec()
+			o.leiosMetrics.voteValidationSeconds.WithLabelValues(outcome).
+				Observe(duration.Seconds())
+		}
+		o.config.Logger.Debug("finished Leios vote validation",
+			"slot", header.SlotNumber(), "outcome", outcome,
+			"duration", duration, "transactions", len(data.txsRaw))
+	}()
+	if rounds, ok := o.leiosVotes.(LeiosVoteValidationProvider); ok {
+		var cancel context.CancelFunc
+		ctx, cancel, err = rounds.VoteValidationContext(ctx,
+			header.SlotNumber(), dijkstraHeaderWithHashEncoding(
+				header, o.dijkstraHeaderHashEncoding()).Hash())
+		if cancel != nil {
+			defer cancel()
+		}
+	}
+	if err == nil {
+		err = validateLeiosEndorserBlockBinding(header, &data)
+	}
 	var txCbors [][]byte
 	if err == nil {
 		txCbors = make([][]byte, len(data.txsRaw))
@@ -1510,14 +1554,14 @@ func (o *Ouroboros) validateLeiosEndorserBlock(
 	}
 	if err == nil {
 		err = o.leiosAnnouncementLedger.ValidateLeiosEndorserBlockTransactions(
-			o.leiosValidationCtx,
+			ctx,
 			header,
 			data.semanticValidationParent,
 			txCbors,
 		)
 	}
-	if o.leiosValidationCtx.Err() != nil {
-		err = o.leiosValidationCtx.Err()
+	if ctx != nil && ctx.Err() != nil {
+		err = ctx.Err()
 	}
 	status := leiosEBValidationUnknown
 	switch {

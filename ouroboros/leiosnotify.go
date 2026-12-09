@@ -3683,6 +3683,7 @@ func (o *Ouroboros) subscribeLeiosAnnouncementRetries() {
 	}
 	o.subscribeTracked(chain.ChainUpdateEventType, retry)
 	o.subscribeTracked(event.EpochTransitionEventType, retry)
+	o.subscribeTracked(event.LeiosVotingRoundChangedEventType, retry)
 	// An endorser block validates once its announcing block is the applied
 	// ledger tip, which these triggers can precede. The ledger notifies
 	// through LedgerStateConfig.LeiosAnnouncementAtTip after that apply

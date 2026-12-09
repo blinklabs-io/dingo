@@ -434,6 +434,14 @@ closure may contribute ledger effects. Pending work and rollback handling
 must preserve the association between an endorser block and the ranking
 chain that made it applicable.
 
+Background voting validation follows a monotonic local round floor: a newer
+admitted ranking header makes earlier rounds obsolete even if no vote was
+emitted. Processing an admission publishes `leios.voting_round_changed`, so
+networking retries closures whose validation arrived before local voting
+processed that header. Its context ends on supersession, rollback, shutdown or the voting
+deadline. Certificate and ledger-application validation keep their independent
+caller-owned lifecycles, including validation of expired cached closures.
+
 Leios storage and committee state have their own ownership, but transaction
 execution still uses the ledger's ordered state transition path. Protocol
 construction and voting rules belong with [the Leios implementation](ledger/leios/doc.go).

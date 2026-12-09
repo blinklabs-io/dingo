@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"context"
 	"time"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -64,4 +65,12 @@ type LeiosVoteHandler interface {
 	)
 	// RemoveConnection drops per-connection vote serving state.
 	RemoveConnection(connKey string)
+}
+
+// LeiosVoteValidationProvider optionally bounds background vote validation.
+// Synchronous certificate and ledger application validation do not use it.
+type LeiosVoteValidationProvider interface {
+	VoteValidationContext(context.Context, uint64, lcommon.Blake2b256) (
+		context.Context, context.CancelFunc, error,
+	)
 }

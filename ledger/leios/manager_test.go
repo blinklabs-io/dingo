@@ -2020,10 +2020,10 @@ func TestVoteManagerLocalBlockInvalidationKeepsUnnamedAnnouncements(
 	keptEb := lcommon.NewBlake2b256([]byte("kept-eb"))
 	keptSlot := uint64(headerArmingRbSlot - 5)
 
+	armAndVote(t, fixture, emittedCh, keptSlot, keptRb, keptEb, 1)
 	armAndVote(
-		t, fixture, emittedCh, headerArmingRbSlot, discardedRb, discardedEb, 1,
+		t, fixture, emittedCh, headerArmingRbSlot, discardedRb, discardedEb, 2,
 	)
-	armAndVote(t, fixture, emittedCh, keptSlot, keptRb, keptEb, 2)
 	keptVoteId := lcommon.LeiosVoteId{
 		SlotNo:  keptSlot,
 		VoterId: headerArmingSeatedVoterId,

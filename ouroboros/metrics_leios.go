@@ -24,6 +24,9 @@ import (
 // leiosMetrics tracks how the NtC chainsync server resolves the endorser
 // block transaction closure for certifying ranking blocks (CertRBs).
 type leiosMetrics struct {
+	voteValidationStarted prometheus.Counter
+	voteValidationActive  prometheus.Gauge
+	voteValidationSeconds *prometheus.HistogramVec
 	// certRbOutcomes counts CertRBs handled over NtC by outcome:
 	//   merged            - closure was cached, spliced without waiting
 	//   merged_after_wait - closure arrived during the bounded wait
@@ -47,6 +50,19 @@ type leiosMetrics struct {
 func (o *Ouroboros) initLeiosMetrics() {
 	factory := promauto.With(o.registerer)
 	o.leiosMetrics = &leiosMetrics{
+		voteValidationStarted: factory.NewCounter(prometheus.CounterOpts{
+			Name: "dingo_leios_vote_validation_started_total",
+			Help: "Background Leios voting validation attempts started",
+		}),
+		voteValidationActive: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_leios_vote_validation_active",
+			Help: "Background Leios voting validation attempts in progress",
+		}),
+		voteValidationSeconds: factory.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "dingo_leios_vote_validation_seconds",
+			Help:    "Background Leios voting validation duration by outcome",
+			Buckets: prometheus.ExponentialBuckets(0.001, 4, 10),
+		}, []string{"outcome"}),
 		pinWalkFailures: factory.NewCounter(prometheus.CounterOpts{
 			Name: "dingo_leios_pin_walk_failures_total",
 			Help: "Leios collection passes skipped because pinning certified endorser blocks failed",
