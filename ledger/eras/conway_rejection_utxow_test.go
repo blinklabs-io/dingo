@@ -600,8 +600,8 @@ func TestValidateTxConwayReportsUnspendableNoDatumHash(t *testing.T) {
 
 // missingRequiredDatums reports UnspendableUTxONoDatumHash for every input
 // with no datum hash whatever else fails beside it, so the inputs come from
-// the transaction, not from the input the gouroboros rule stopped at: here
-// the rule stops at a datum-hash input whose witness datum is missing.
+// the transaction: the gouroboros rule reports the first input of each datum
+// failure kind, and here it finds one of each.
 func TestValidateTxConwayReportsUnspendableBesideMissingWitnessDatum(
 	t *testing.T,
 ) {
@@ -635,9 +635,19 @@ func TestValidateTxConwayReportsUnspendableBesideMissingWitnessDatum(
 	tx, err := conway.NewConwayTransactionFromCbor(raw)
 	require.NoError(t, err)
 	cause := lcommon.ValidateRequiredSpendingDatums(tx, ls)
-	stopped, ok := errors.AsType[lcommon.MissingDatumForSpendingScriptError](cause)
+	joined, ok := cause.(interface{ Unwrap() []error })
 	require.True(t, ok, "%v", cause)
-	require.Equal(t, withHash.String(), stopped.Input.String())
+	var reported []string
+	for _, failure := range joined.Unwrap() {
+		missing, ok := failure.(lcommon.MissingDatumForSpendingScriptError)
+		require.True(t, ok, "%v", failure)
+		reported = append(reported, missing.Input.String())
+	}
+	require.ElementsMatch(
+		t,
+		[]string{noHash.String(), withHash.String()},
+		reported,
+	)
 
 	err = ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
 	var unspendable *UnspendableNoDatumHashError

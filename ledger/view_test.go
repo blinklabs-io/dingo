@@ -2463,6 +2463,34 @@ func governanceProposalTestTx(
 	}
 }
 
+// seedGovernanceTestDRepVoter registers the DRep that governanceVoteTestTx
+// names for a DRep key-hash voter. The voting rules skip the votes of a voter
+// that does not exist.
+func seedGovernanceTestDRepVoter(t *testing.T, db *database.Database) {
+	t.Helper()
+	tag, err := models.CredentialTagFromUint(lcommon.CredentialTypeAddrKeyHash)
+	require.NoError(t, err)
+	require.NoError(t, seedCreateDrep(
+		t, db, context.Background(), nil, &models.Drep{
+			CredentialTag: tag,
+			Credential:    make([]byte, len(lcommon.Blake2b224{})),
+			Active:        true,
+		},
+	))
+}
+
+// seedGovernanceTestPoolVoter registers the pool that governanceVoteTestTx
+// names for a stake pool voter.
+func seedGovernanceTestPoolVoter(t *testing.T, db *database.Database) {
+	t.Helper()
+	seedPoolRegistrationAtSlot(
+		t, db,
+		make([]byte, len(lcommon.Blake2b224{})),
+		make([]byte, len(lcommon.Blake2b256{})),
+		0,
+	)
+}
+
 func governanceVoteTestTx(
 	id lcommon.GovActionId,
 	voterType uint8,
@@ -2549,6 +2577,7 @@ func TestLedgerViewGovernanceActionExpiryIsInclusive(t *testing.T) {
 
 	pparams := &conway.ConwayProtocolParameters{}
 	lv, db := governanceTestView(t, pparams)
+	seedGovernanceTestDRepVoter(t, db)
 	require.NoError(t, seedDB(t, db).SetEpoch(
 		1_000, 10, nil, nil, nil, nil, 0, 1, 100, nil,
 	))
@@ -2666,6 +2695,7 @@ func TestLedgerViewGovernanceActionContentDrivesRules(t *testing.T) {
 			},
 		}
 		lv, db := governanceTestView(t, pparams)
+		seedGovernanceTestDRepVoter(t, db)
 		require.NoError(t, seedDB(t, db).SetEpoch(
 			0, 0, nil, nil, nil, nil, 0, 1, 1_000, nil,
 		))
@@ -2730,6 +2760,7 @@ func TestLedgerViewGovernanceActionContentDrivesRules(t *testing.T) {
 			},
 		}
 		lv, db := governanceTestView(t, pparams)
+		seedGovernanceTestPoolVoter(t, db)
 		require.NoError(t, seedDB(t, db).SetEpoch(
 			0, 0, nil, nil, nil, nil, 0, 1, 1_000, nil,
 		))
@@ -4295,6 +4326,7 @@ func TestProposalSetKeepsExpiredActionUntilItIsDropped(t *testing.T) {
 
 	pparams := proposalSetTestPParams()
 	lv, db := governanceTestView(t, pparams)
+	seedGovernanceTestDRepVoter(t, db)
 	for epoch := uint64(10); epoch <= 12; epoch++ {
 		require.NoError(t, seedDB(t, db).SetEpoch(
 			epoch*100, epoch, nil, nil, nil, nil, 0, 1, 100, nil,

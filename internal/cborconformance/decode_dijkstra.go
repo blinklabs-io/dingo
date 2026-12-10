@@ -141,13 +141,16 @@ type ebAnnouncement struct {
 
 // reencodeDijkstraHeaderBody decodes a header body with the Dijkstra header
 // decoder, which accepts the ten Praos fields alone or followed by the two
-// Leios fields. The body is wrapped in a header with an empty signature, and
-// the decoder keeps the body's original bytes.
+// Leios fields. The body is wrapped in a header with a zeroed signature of the
+// fixed length the header decoder demands, and the decoder keeps the body's
+// original bytes.
 func reencodeDijkstraHeaderBody(raw []byte) ([]byte, error) {
-	wrapped := make([]byte, 0, len(raw)+2)
+	// A 448-byte string: major type 2 with a two-byte length.
+	signature := append([]byte{0x59, 0x01, 0xc0}, make([]byte, 448)...)
+	wrapped := make([]byte, 0, len(raw)+1+len(signature))
 	wrapped = append(wrapped, 0x82)
 	wrapped = append(wrapped, raw...)
-	wrapped = append(wrapped, 0x40)
+	wrapped = append(wrapped, signature...)
 	header, err := dijkstra.NewDijkstraBlockHeaderFromCbor(wrapped)
 	if err != nil {
 		return nil, err
