@@ -575,18 +575,55 @@ func (ls *LedgerState) accountsAt(
 	if rr == nil {
 		return nil, ls.unavailableAsOf("reward outputs")
 	}
-	out := make(map[string]*models.Account, len(refs))
+	// Each read below walks the state journal after slot once for all of
+	// refs: read per account, a point before an epoch boundary walks the
+	// boundary's entry for every account once per account.
+	accounts, err := r.AccountsByCredentialAt(refs, slot)
+	if err != nil {
+		return nil, err
+	}
+	// Each account is credited its pending rewards once, however often refs
+	// names it.
+	active := make([]models.StakeCredentialRef, 0, len(accounts))
+	seen := make(map[string]struct{}, len(accounts))
 	for _, ref := range refs {
-		a, err := r.AccountAt(ref.Tag, ref.Key, slot)
-		if err != nil {
-			return nil, err
+		a := accounts[ref.MapKey()]
+		if _, dup := seen[ref.MapKey()]; dup || a == nil || !a.Active {
+			continue
 		}
-		if a == nil || !a.Active {
+		seen[ref.MapKey()] = struct{}{}
+		active = append(active, ref)
+	}
+	outputs, err := rr.CredentialRewardOutputsAt(active, slot)
+	if err != nil {
+		return nil, err
+	}
+	var rounds map[uint64]models.RewardCreditRound
+	round := func(epoch uint64) (models.RewardCreditRound, bool, error) {
+		if rounds == nil {
+			all, err := rr.RewardRounds(&slot)
+			if err != nil {
+				return models.RewardCreditRound{}, false, err
+			}
+			rounds = make(map[uint64]models.RewardCreditRound, len(all))
+			for _, rd := range all {
+				rounds[rd.SnapshotEpoch] = rd
+			}
+		}
+		rd, ok := rounds[epoch]
+		return rd, ok, nil
+	}
+	out := make(map[string]*models.Account, len(active))
+	for _, ref := range active {
+		a := accounts[ref.MapKey()]
+		if a == nil {
 			continue
 		}
 		// The journaled row lacks the credits of rounds not yet folded
 		// into it, which the metadata store's answer adds.
-		pending, err := pendingRewardCreditAt(rr, ref.Tag, ref.Key, slot)
+		pending, err := creditedRewardOutputsAt(
+			outputs[ref.MapKey()], slot, ref.Key, round,
+		)
 		if err != nil {
 			return nil, err
 		}

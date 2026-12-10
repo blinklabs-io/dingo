@@ -319,6 +319,37 @@ func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool,
 	return r, err == nil, err
 }
 
+// Credential names one stake credential's account.
+type Credential struct {
+	Tag uint8
+	Key []byte
+}
+
+// AccountsAtKeys calls fn with the account of each (tag, key) of creds that
+// exists as a rollback to slot would leave it, active or not, in the order of
+// creds. It walks the state journal once, however many accounts it reads.
+func (s *Store) AccountsAtKeys(
+	creds []Credential,
+	slot uint64,
+	fn func(AccountRow) error,
+) error {
+	prefixes := make([][]byte, len(creds))
+	for i, c := range creds {
+		prefixes[i] = accountKey(c.Tag, c.Key)
+	}
+	return s.RowsAtPrefixes(prefixes, slot, func(i int, k, v []byte) error {
+		// A longer key of another credential is under this one's prefix.
+		if len(k) != len(prefixes[i]) {
+			return nil
+		}
+		r, err := decodeAccount(k[1:], v)
+		if err != nil {
+			return err
+		}
+		return fn(r)
+	})
+}
+
 // AccountsAt calls fn with every account, active or not, as a rollback to
 // slot would leave it, in no particular order. It walks the state journal
 // once, however many accounts there are.

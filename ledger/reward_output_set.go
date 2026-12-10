@@ -99,6 +99,14 @@ type RewardOutputReader interface {
 		key []byte,
 		ceiling *uint64,
 	) ([]models.RewardAccountOutput, error)
+	// CredentialRewardOutputsAt returns every output row of each of refs as
+	// a rollback to slot would leave them, keyed by
+	// StakeCredentialRef.MapKey(), reading the state journal once for all of
+	// them rather than once per credential.
+	CredentialRewardOutputsAt(
+		refs []models.StakeCredentialRef,
+		slot uint64,
+	) (map[string][]models.RewardAccountOutput, error)
 	// RewardOutputEpochs returns the epochs that have an output row.
 	RewardOutputEpochs(ceiling *uint64) ([]uint64, error)
 	// EpochRewardOutputs returns up to limit outputs of epoch.
@@ -380,16 +388,30 @@ func pendingRewardCreditAt(
 	if err != nil {
 		return 0, err
 	}
+	return creditedRewardOutputsAt(rows, slot, key,
+		func(epoch uint64) (models.RewardCreditRound, bool, error) {
+			return r.RewardRound(epoch, &slot)
+		})
+}
+
+// creditedRewardOutputsAt totals the rows of one credential whose round,
+// as round reads it, was credited at or before slot.
+func creditedRewardOutputsAt(
+	rows []models.RewardAccountOutput,
+	slot uint64,
+	key []byte,
+	round func(epoch uint64) (models.RewardCreditRound, bool, error),
+) (uint64, error) {
 	var total uint64
 	credited := make(map[uint64]bool)
 	for _, o := range rows {
 		in, seen := credited[o.Epoch]
 		if !seen {
-			round, ok, err := r.RewardRound(o.Epoch, &slot)
+			r, ok, err := round(o.Epoch)
 			if err != nil {
 				return 0, err
 			}
-			in = ok && round.BoundarySlot <= slot
+			in = ok && r.BoundarySlot <= slot
 			credited[o.Epoch] = in
 		}
 		if !in {

@@ -257,24 +257,53 @@ func (s *Set) CredentialRewardOutputs(
 	err := s.eachRewardRow(
 		badgerutxo.RewardCredentialPrefix(tag, key), ceiling,
 		func(k, v []byte) error {
-			ref, err := badgerutxo.DecodeRewardOutputRowKey(k)
-			if err != nil {
-				return err
-			}
-			amount, captured, boundary, err := badgerutxo.DecodeRewardOutputValue(v)
-			if err != nil {
-				return err
-			}
-			out = append(out, models.RewardAccountOutput{
-				StakingKey: ref.Key, PoolKeyHash: ref.Pool, RewardType: ref.Type,
-				Epoch: ref.Epoch, CredentialTag: ref.Tag,
-				Amount: types.Uint64(amount), Spendable: true,
-				CapturedSlot: captured, BoundarySlot: boundary,
-			})
-			return nil
+			o, err := decodeRewardOutputRow(k, v)
+			out = append(out, o)
+			return err
 		},
 	)
 	return out, err
+}
+
+// CredentialRewardOutputsAt returns every output row of each of refs as a
+// rollback to slot would leave them, keyed by StakeCredentialRef.MapKey(). It
+// walks the state journal once, however many credentials it reads.
+func (s *Set) CredentialRewardOutputsAt(
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) (map[string][]models.RewardAccountOutput, error) {
+	prefixes := make([][]byte, len(refs))
+	for i, ref := range refs {
+		prefixes[i] = badgerutxo.RewardCredentialPrefix(ref.Tag, ref.Key)
+	}
+	out := make(map[string][]models.RewardAccountOutput)
+	err := s.store.RowsAtPrefixes(prefixes, slot, func(i int, k, v []byte) error {
+		o, err := decodeRewardOutputRow(k, v)
+		if err != nil {
+			return err
+		}
+		key := refs[i].MapKey()
+		out[key] = append(out[key], o)
+		return nil
+	})
+	return out, err
+}
+
+func decodeRewardOutputRow(k, v []byte) (models.RewardAccountOutput, error) {
+	ref, err := badgerutxo.DecodeRewardOutputRowKey(k)
+	if err != nil {
+		return models.RewardAccountOutput{}, err
+	}
+	amount, captured, boundary, err := badgerutxo.DecodeRewardOutputValue(v)
+	if err != nil {
+		return models.RewardAccountOutput{}, err
+	}
+	return models.RewardAccountOutput{
+		StakingKey: ref.Key, PoolKeyHash: ref.Pool, RewardType: ref.Type,
+		Epoch: ref.Epoch, CredentialTag: ref.Tag,
+		Amount: types.Uint64(amount), Spendable: true,
+		CapturedSlot: captured, BoundarySlot: boundary,
+	}, nil
 }
 
 // RewardOutputEpochs returns the epochs that have an output row.

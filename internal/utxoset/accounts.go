@@ -224,6 +224,27 @@ func (s *Set) AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, er
 	return accountModel(r), nil
 }
 
+// AccountsByCredentialAt returns the account of each of refs that exists as
+// a rollback to slot would leave it, active or not, keyed by
+// StakeCredentialRef.MapKey(). It walks the state journal once, however many
+// accounts it reads.
+func (s *Set) AccountsByCredentialAt(
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) (map[string]*models.Account, error) {
+	creds := make([]badgerutxo.Credential, len(refs))
+	for i, ref := range refs {
+		creds[i] = badgerutxo.Credential{Tag: ref.Tag, Key: ref.Key}
+	}
+	out := make(map[string]*models.Account, len(refs))
+	err := s.store.AccountsAtKeys(creds, slot, func(r badgerutxo.AccountRow) error {
+		a := accountModel(r)
+		out[models.NewStakeCredentialRef(a.CredentialTag, a.StakingKey).MapKey()] = a
+		return nil
+	})
+	return out, err
+}
+
 // AccountsAt calls fn with every account, active or not, as a rollback to
 // slot would leave it, in no particular order.
 func (s *Set) AccountsAt(slot uint64, fn func(*models.Account) error) error {

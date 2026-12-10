@@ -4752,8 +4752,10 @@ The `k` journal and the rows it covers answer a read as of a past slot as a
 rollback to that slot would leave them: `Store.RowAt` and `Store.RowsAt` take
 a row's value before its first change after the slot, else its current value.
 `RowAt` walks the journal after the slot for its one row, so a reader of many
-rows uses `RowsAt`, or `Store.AccountsAt` for every account, which walk it
-once; `Store.JournalEntriesVisited` counts the entries these reads step over.
+rows uses `RowsAt`, `Store.RowsAtPrefixes` for the rows under several
+prefixes, `Store.AccountsAtKeys` for chosen accounts, or `Store.AccountsAt`
+for every account, which walk it once; `Store.JournalEntriesVisited` counts
+the entries these reads step over.
 `Store.StateReachesSlot(slot)` says whether that is exact: the UTxO journal
 reaches the slot, and `slot + 1` is at least `mjfloor`. A slot at or past the
 tip always is. The ledger checks it before and after reading, since pruning
@@ -4767,7 +4769,8 @@ slot in one pass, not the `l` links),
 left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,
 which are never pruned), `GetRetiringPoolsAtSlot` and
 `GetPoolDepositsHeldAtSlot` (the `w` rows) and
-`GetAccountsByCredentialAtSlot` (the `c` rows). The votes need no history rows
+`GetAccountsByCredentialAtSlot` (the requested `c` rows and their reward
+output rows, each family read in one pass). The votes need no history rows
 of their own: a vote's `V` row and its `k` entries give its value at every
 slot inside the journal window, including a vote deleted with its DRep and cast
 again, which the metadata store's `governance_vote` row loses because the

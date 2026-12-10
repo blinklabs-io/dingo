@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -1925,4 +1926,70 @@ func TestQueryShelleyStakeSnapshots_EmptyEpochKeepsLabelSnapshots(
 	require.Equal(t, uint64(500), snapshot.StakeMark)
 	require.Equal(t, uint64(400), snapshot.StakeSet)
 	require.Equal(t, uint64(300), snapshot.StakeGo)
+}
+
+// TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce bounds
+// the work of an account read at a pinned point. Every account changed after
+// the point has its earlier state in the set's journal, and reading that state
+// one account at a time walks the journal after the point once per account:
+// quadratic in the changes since the point, which after an epoch boundary
+// include a reward credit for every account.
+func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const accounts = 300
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	pool := repeatedBytes(28, 0xa5)
+	key := func(i int) []byte {
+		k := make([]byte, 28)
+		k[0] = 0xa0
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		return k
+	}
+	account := func(i int, slot uint64, reward uint64) AccountChange {
+		return AccountChange{Slot: slot, Account: models.Account{
+			StakingKey: key(i), Active: true, Pool: pool,
+			CreatedSlot: 10, AddedSlot: slot,
+			Reward: dbtypes.Uint64(reward),
+		}}
+	}
+	var seeded, changed LedgerChanges
+	creds := make([]olocalstatequery.StakeCredential, 0, accounts)
+	for i := range accounts {
+		seeded.Accounts = append(seeded.Accounts, account(i, 10, 1))
+		changed.Accounts = append(changed.Accounts, account(i, 110, 2))
+		creds = append(creds, stakeQueryCred(key(i)))
+	}
+	fxSeed(t, db, seeded)
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	before := counter.JournalEntriesVisited()
+	result, err := ls.queryShelleyFilteredDelegationAndRewardAccounts(
+		t.Context(), creds, QueryPoint{Slot: 100}, nil,
+	)
+	require.NoError(t, err)
+	visited := counter.JournalEntriesVisited() - before
+
+	delegations, rewards := delegationsAndRewards(t, result)
+	require.Len(t, delegations, accounts)
+	require.Len(t, rewards, accounts)
+	for _, cred := range creds {
+		require.Equal(t, uint64(1), rewards[cred],
+			"the reward balance as of the pinned point")
+	}
+	// A handful of reads as of the point each walk the journal once; one
+	// walk per account would visit about accounts*accounts entries.
+	require.LessOrEqual(t, visited, uint64(10*accounts),
+		"a pinned account read walked the state journal once per account")
 }
