@@ -73,6 +73,7 @@ import (
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // snapshotGenerationCounter gives every publication in this process a unique
@@ -1629,6 +1630,7 @@ type LedgerState struct {
 	// database connection.
 	txValidationCommitMutex sync.RWMutex
 	txValidationTransitions atomic.Int64
+	leiosValidationPrefixes leiosValidationPrefixCache
 	leiosSelectionMu        sync.Mutex
 	leiosSelections         map[*leiosSelectionCancellation]struct{}
 
@@ -16478,6 +16480,37 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 		pparams lcommon.ProtocolParameters,
 	) error,
 ) error {
+	return ls.withReusableResolvingTxValidationSession(
+		ctx, mode, expectedParentHash, referenceSlot, readWrite,
+		leiosClosureSemantics, validationBlock, nil, fn,
+	)
+}
+
+func (ls *LedgerState) withReusableResolvingTxValidationSession(
+	ctx context.Context,
+	mode txValidationMode,
+	expectedParentHash []byte,
+	referenceSlot *uint64,
+	readWrite bool,
+	leiosClosureSemantics bool,
+	validationBlock ledger.Block,
+	reuse *leiosValidationReuse,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		applyTx txValidationApplyFunc,
+		resolve txValidationResolveFunc,
+		isApplied txValidationAppliedFunc,
+		refScriptSize forging.TxRefScriptSizeFunc,
+		pparams lcommon.ProtocolParameters,
+	) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -16555,6 +16588,13 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				return storageFaultOrErr(lv, err)
 			}
 		}
+		validatedPrefix := 0
+		if reuse != nil {
+			validatedPrefix = ls.leiosValidationPrefixes.prefix(
+				snapshot.generation, reuse.key,
+			)
+		}
+		validationIndex := 0
 		validate := func(
 			tx ledger.Transaction,
 			consumedUtxos map[utxoref.Key]struct{},
@@ -16571,6 +16611,12 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				); err != nil {
 					return fmt.Errorf("load TX input state: %w", err)
 				}
+			}
+			index := validationIndex
+			validationIndex++
+			if reuse != nil && index < validatedPrefix {
+				reuse.reused++
+				return nil
 			}
 			validationEra, pp, err := snapshot.validationContext(tx)
 			if err != nil {
@@ -16647,6 +16693,11 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 					return &semanticTxValidationError{err: validationErr}
 				}
 				return validationErr
+			}
+			if reuse != nil {
+				ls.leiosValidationPrefixes.record(
+					snapshot.generation, reuse.key, index+1,
+				)
 			}
 			return nil
 		}
@@ -16801,17 +16852,19 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 		ctx = context.Background() //nolint:contextcheck // literal-nil fallback
 	}
 	slot := header.SlotNumber()
+	reuse := newLeiosValidationReuse(header, basis, txs)
 	basisIsCurrentTip := func() bool {
 		_, currentTip := ls.loadStateSnapshots()
 		return bytes.Equal(currentTip.currentTip.Point.Hash, basis)
 	}
-	return ls.withResolvingTxValidationSession(ctx,
+	return ls.withReusableResolvingTxValidationSession(ctx,
 		txValidationForge,
 		basis,
 		&slot,
 		true,
 		true,
 		nil,
+		reuse,
 		func(
 			validate func(
 				tx ledger.Transaction,
@@ -16908,6 +16961,14 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 						applyErr,
 					)
 				}
+				trace.SpanFromContext(ctx).SetAttributes(
+					attribute.Int(
+						"leios.validation.transactions_completed", i+1,
+					),
+					attribute.Int(
+						"leios.validation.transactions_reused", reuse.reused,
+					),
+				)
 				for _, utxo := range tx.Produced() {
 					created[utxoref.ForUtxo(utxo)] = utxo
 				}

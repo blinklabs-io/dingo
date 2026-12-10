@@ -612,6 +612,12 @@ type VoteManager struct {
 	// cannot stay parked on a leader blocked in a provider call. Closed by
 	// stopLocked and recreated by Start, like wakeCh.
 	committeeStopCh chan struct{}
+	// votingRoundFloor survives rollback: observing a newer round makes older
+	// rounds obsolete even when no vote was emitted for the newer one.
+	votingRoundFloor  uint64
+	votingRoundCtx    context.Context
+	votingRoundCancel context.CancelFunc
+
 	// committeeGeneration is bumped by handleRollback when it clears the
 	// committee memo, and by stopLocked. A computation records the generation
 	// it started under and is not installed if the generation has moved on,
@@ -637,8 +643,9 @@ type VoteManager struct {
 	validatedAnnouncements map[lcommon.Blake2b256]validatedAnnouncementRecord
 	announcementArrivals   map[lcommon.Blake2b256]announcementArrivalRecord
 	votedAnnouncements     map[lcommon.Blake2b256]struct{}
-	// Local signing history survives rollback and TTL pruning. Remembering
-	// only the newest emitted election bounds it to that committee's seats.
+	// Local signing history survives rollback and TTL pruning within this
+	// manager instance. Keeping only its newest emitted election bounds it
+	// to that committee's seats.
 	lastLocalVote *localVoteHistory
 	pendingVotes  map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote
 	// discardedArrivals is when the chain last discarded each header's
@@ -827,6 +834,7 @@ func (m *VoteManager) stopLocked() {
 		return
 	}
 	m.running = false
+	m.cancelVotingRoundLocked()
 	m.lifecycle++
 	for _, v := range m.scheduledVotes {
 		v.timer.Stop()
@@ -2587,11 +2595,15 @@ func (m *VoteManager) insertVote(
 			if last := m.lastLocalVote; last != nil && last.slot == vote.slotNo {
 				_, seatVoted = last.seats[vote.voterId]
 			}
-			if m.localVoteRoundConcludedLocked(
+			concluded := m.localVoteRoundConcludedLocked(
 				vote.slotNo, announcingRbHash,
-			) || seatVoted {
+			)
+			if concluded || seatVoted {
 				if expectedVoting != nil {
-					expectedVoting.rejection = voteNotEmittedRoundConcluded
+					expectedVoting.rejection = voteNotEmittedDuplicate
+					if concluded {
+						expectedVoting.rejection = voteNotEmittedRoundConcluded
+					}
 				}
 				m.mu.Unlock()
 				return false
@@ -3179,7 +3191,8 @@ func (m *VoteManager) localVoteChainReasonLocked(
 	if m.rbEquivocatedLocked(record.slot, record.issuer) {
 		return voteNotEmittedRbEquivocation
 	}
-	if record.slot != m.latestRbSlot || rbHash != m.latestRbHash {
+	if record.slot < m.votingRoundFloor ||
+		record.slot != m.latestRbSlot || rbHash != m.latestRbHash {
 		return voteNotEmittedNotLatestRb
 	}
 	if !validated.seenAt.Before(deadline) {
@@ -3899,7 +3912,17 @@ func (m *VoteManager) recordLatestRb(
 ) {
 	epoch, epochErr := m.epochProvider.EpochForSlot(slot)
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	changed := false
+	defer func() {
+		m.mu.Unlock()
+		if changed && m.eventBus != nil {
+			m.eventBus.PublishAsync(event.LeiosVotingRoundChangedEventType,
+				event.NewEvent(event.LeiosVotingRoundChangedEventType,
+					event.LeiosVotingRoundChangedEvent{
+						Slot: slot, Hash: rbHash.Bytes(),
+					}))
+		}
+	}()
 	if epochErr == nil && issuer != (lcommon.PoolKeyHash{}) {
 		key := observedRbKey{slot: slot, issuer: issuer}
 		if observed, ok := m.observedRbs[key]; ok &&
@@ -3918,6 +3941,11 @@ func (m *VoteManager) recordLatestRb(
 	if seq == 0 && slot < m.latestRbSlot {
 		return
 	}
+	changed = slot != m.latestRbSlot || rbHash != m.latestRbHash
+	if changed {
+		m.cancelVotingRoundLocked()
+	}
+	m.votingRoundFloor = max(m.votingRoundFloor, slot)
 	m.latestRbSlot = slot
 	m.latestRbHash = rbHash
 	if seq != 0 {
@@ -3929,6 +3957,10 @@ func (m *VoteManager) recordLatestRb(
 // behind the latest RB. The origin point carries no hash and names no RB.
 // Callers must hold mu.
 func (m *VoteManager) setLatestRbPointLocked(point ocommon.Point) {
+	if point.Slot != m.latestRbSlot ||
+		!slices.Equal(point.Hash, m.latestRbHash.Bytes()) {
+		m.cancelVotingRoundLocked()
+	}
 	m.latestRbSlot = point.Slot
 	m.latestRbHash = lcommon.Blake2b256{}
 	if len(point.Hash) == len(m.latestRbHash) {
