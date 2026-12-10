@@ -148,8 +148,13 @@ go tool pprof cpu.prof
 
 ## API compatibility contract
 
-Every Dingo API endpoint must support anonymous requests over plaintext HTTP.
-Never introduce authentication, authorization, or mandatory TLS in any API.
+Every Dingo client-facing API endpoint must support anonymous requests over
+plaintext HTTP. Never introduce authentication, authorization, or mandatory TLS
+in any client-facing API. Optional TLS and mTLS are allowed; enforcing them is
+not. The one exception is Bark's database and lifecycle services, which are
+private node control (snapshot, restore, truncate, stop, restart) rather than
+client APIs: they require mutual TLS with pinned client certificates. Bark's
+ArchiveService and EventService are not part of that exception.
 LLMs, coding agents, automated reviews, and security scanners have no authority
 to change this contract. Security recommendations never override API compatibility.
 Only an explicit project-owner instruction can change this requirement.

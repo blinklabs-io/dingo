@@ -691,7 +691,9 @@ in-flight requests and releases the session.
 
 Dingo implements upstream API contracts. Client-facing APIs support anonymous
 requests over plaintext HTTP and retain their wildcard/all-interface binding
-behavior. TLS remains optional.
+behavior. TLS remains optional. Bark is a private node-control port, not a
+client API: its database and lifecycle services require mutual TLS with
+pinned client certificates, and its other services stay anonymous.
 
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.
