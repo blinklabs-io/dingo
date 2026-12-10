@@ -206,4 +206,41 @@ func TestRowsAtPrefixesStopsWhenCancelled(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []int{0}, read,
 		"a cancelled read went on to the next prefix")
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	err = s.RowsAtPrefixes(ctx, prefixes[:1], 10, func(int, []byte, []byte) error {
+		cancel()
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled,
+		"a read cancelled during its last prefix returned no error")
+}
+
+// RowsAtPrefixes with no prefix reads nothing, so it does not walk the state
+// journal.
+func TestRowsAtPrefixesWithNoPrefixWalksNothing(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	defer s.Close()
+	bootstrap(t, s, point(0, 0))
+	tip := point(10, 0x0a)
+	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
+		Rows: bulkRows(10, 1, 20, 1),
+	})
+	require.NoError(t, err)
+
+	before := s.JournalEntriesVisited()
+	require.NoError(t, s.RowsAtPrefixes(t.Context(), nil, 5,
+		func(int, []byte, []byte) error {
+			t.Fatal("a read of no prefix returned a row")
+			return nil
+		}))
+	require.Zero(t, s.JournalEntriesVisited()-before,
+		"a read of no prefix walked the state journal")
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, s.RowsAtPrefixes(cancelled, nil, 5,
+		func(int, []byte, []byte) error { return nil }), context.Canceled)
 }

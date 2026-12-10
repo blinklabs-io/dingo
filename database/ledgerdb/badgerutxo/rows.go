@@ -643,15 +643,18 @@ const journalCancelCheckEvery = 1024
 
 // RowsAtPrefixes is RowsAt for each of prefixes in turn, calling fn with the
 // index of the prefix the row is under. It walks the state journal after slot
-// once for all of them, where RowsAt for each walks it once per prefix. It
-// stops with ctx's error once ctx is done, checking during the walk and
-// before each prefix.
+// once for all of them, where RowsAt for each walks it once per prefix, and
+// not at all for no prefix. It returns ctx's error once ctx is done, checking
+// during the walk, before each prefix and after the last.
 func (s *Store) RowsAtPrefixes(
 	ctx context.Context,
 	prefixes [][]byte,
 	slot uint64,
 	fn func(i int, k, v []byte) error,
 ) error {
+	if len(prefixes) == 0 {
+		return ctx.Err()
+	}
 	return s.view(func(txn *badger.Txn) error {
 		journals, err := s.readJournalAfterPrefixes(ctx, txn, prefixes, slot)
 		if err != nil {
@@ -667,7 +670,7 @@ func (s *Store) RowsAtPrefixes(
 				return err
 			}
 		}
-		return nil
+		return ctx.Err()
 	})
 }
 
