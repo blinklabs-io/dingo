@@ -110,7 +110,9 @@ func (e *NoRedeemerError) Unwrap() error { return e.Err }
 // collect the inputs of the transaction's Plutus scripts: Errs holds each
 // *NoRedeemerError, then any *TranslationError, in the order cardano-node
 // lists them. It unwraps to the rule failure behind the first of them, not to
-// the collect errors, so it stays one failure.
+// the collect errors, so it stays one failure: the LocalTxSubmission encoder
+// reports each error an Unwrap() []error yields as a separate ledger failure,
+// which would split the single CollectErrors list. Read Errs for the others.
 type CollectErrorsError struct {
 	Errs []error
 }
