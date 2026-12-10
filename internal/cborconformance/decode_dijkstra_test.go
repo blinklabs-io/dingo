@@ -337,6 +337,36 @@ func TestDijkstraTextRulesAcceptIndefiniteStrings(t *testing.T) {
 	}
 }
 
+func TestDijkstraByteRulesAcceptIndefiniteStrings(t *testing.T) {
+	t.Parallel()
+	for rule, bounds := range dijkstraByteRules {
+		// The shortest valid value, split into two chunks when it has bytes.
+		value := bytes.Repeat([]byte{0x01}, bounds[0])
+		chunked := []byte{0x5f}
+		for _, chunk := range [][]byte{value[:len(value)/2], value[len(value)/2:]} {
+			head, err := cbor.Encode(chunk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunked = append(chunked, head...)
+		}
+		chunked = append(chunked, 0xff)
+		want, err := cbor.Encode(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := reencode(EraDijkstra, rule, chunked)
+		if err != nil {
+			t.Errorf("%s: rejected an indefinite byte string: %v", rule, err)
+		} else if !bytes.Equal(encoded, want) {
+			t.Errorf("%s: re-encoding %x, want %x", rule, encoded, want)
+		}
+		if _, err := reencode(EraConway, rule, chunked); err == nil {
+			t.Errorf("%s: accepted an indefinite byte string in Conway", rule)
+		}
+	}
+}
+
 func TestDijkstraRulesAcceptIndefiniteForms(t *testing.T) {
 	t.Parallel()
 	join := func(parts ...[]byte) []byte {
@@ -355,6 +385,15 @@ func TestDijkstraRulesAcceptIndefiniteForms(t *testing.T) {
 		rule string
 		raw  []byte
 	}{
+		{
+			// An enterprise address as one 29-byte chunk.
+			rule: "address",
+			raw: join(
+				[]byte{0x5f, 0x58, 0x1d, 0x61},
+				zeros(28),
+				[]byte{0xff},
+			),
+		},
 		{rule: "mint", raw: chunkedAssetName},
 		{rule: "multiasset-positive-coin", raw: chunkedAssetName},
 		{
