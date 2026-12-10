@@ -235,8 +235,12 @@ func ValidateTxConway(
 		if detail == nil {
 			continue
 		}
+		rank := conwayRuleRank(validationRule.index)
+		if _, ok := errors.AsType[*TranslationError](detail); ok {
+			rank = collectErrorsRank()
+		}
 		failures = append(failures, rankedRuleFailure{
-			rank: conwayRuleRank(validationRule.index),
+			rank: rank,
 			err: fmt.Errorf(
 				"conway utxo validation rule %d: %w",
 				validationRule.index,

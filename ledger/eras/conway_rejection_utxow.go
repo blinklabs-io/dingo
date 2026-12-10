@@ -265,7 +265,6 @@ func collectErrorsFailure(
 	for _, e := range noRedeemers {
 		collect.Errs = append(collect.Errs, e.err)
 	}
-	rank := conwayRuleIdRank(lcommon.UtxoValidationRuleInlineDatumsWithPlutusV1)
 	translated := false
 	ret := make([]rankedRuleFailure, 0, len(failures)+1)
 	for _, failure := range failures {
@@ -281,10 +280,18 @@ func collectErrorsFailure(
 			) {
 			collect.Errs = append(collect.Errs, translation)
 			translated = true
-			rank = failure.rank
 		}
 	}
-	return append(ret, rankedRuleFailure{rank: rank, err: collect})
+	return append(ret, rankedRuleFailure{rank: collectErrorsRank(), err: collect})
+}
+
+// collectErrorsRank ranks a CollectErrors failure, or a BadTranslation
+// reported alone, where collectTwoPhaseScriptInputs reports it: in UTXOS,
+// after every UTXO check, whichever gouroboros rule found it. gouroboros
+// finds a donation hidden from a PlutusV1 or PlutusV2 script in its
+// value-conservation rule, a UTXO check.
+func collectErrorsRank() int {
+	return conwayRuleIdRank(lcommon.UtxoValidationRuleInlineDatumsWithPlutusV1)
 }
 
 // unspendableNoDatumHashDetail collects the spent inputs that

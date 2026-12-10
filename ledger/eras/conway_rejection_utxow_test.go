@@ -642,3 +642,98 @@ func TestValidateTxConwayReportsUnspendableBesideMissingWitnessDatum(
 	require.Len(t, unspendable.Inputs, 1)
 	assert.Equal(t, noHash.String(), unspendable.Inputs[0].String())
 }
+
+// UTXOS collects the Plutus script inputs after every UTXO check, so the
+// CollectErrors failure follows OutputTooSmall even when gouroboros finds its
+// BadTranslation, the donation hidden from a PlutusV1 script, in the
+// value-conservation rule.
+func TestValidateTxConwayCollectErrorsAfterUtxoFailures(t *testing.T) {
+	t.Parallel()
+	v1Script := lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	v3Script := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x03})
+	policy := v3Script.Hash()
+	v1Hash := v1Script.Hash()
+	datum, err := cbor.Encode(uint64(42))
+	require.NoError(t, err)
+	spentRaw, err := cbor.Encode(map[uint]any{
+		0: append([]byte{0x70}, v1Hash[:]...),
+		1: uint64(5_000_000),
+		2: []any{1, cbor.Tag{Number: 24, Content: datum}},
+	})
+	require.NoError(t, err)
+	spentOut, err := babbage.NewBabbageTransactionOutputFromCbor(spentRaw)
+	require.NoError(t, err)
+	spent := rejectionTestInput(0x01)
+	owner := rejectionTestHash28(0x44)
+	tests := map[string]struct {
+		mint    bool
+		collect bool
+	}{
+		// The V3 mint has no redeemer: one CollectErrors list holds the
+		// BadTranslation and the NoRedeemer.
+		"merged with a missing redeemer": {mint: true, collect: true},
+		"alone":                          {},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ls := newMockLedgerState()
+			ls.addUtxo(spent, spentOut)
+			witnesses := map[uint]any{
+				3: []any{[]byte(v1Script)},
+				5: []any{[]any{0, 0, uint64(0), []any{uint64(1), uint64(1)}}},
+			}
+			body := map[uint]any{
+				0: rejectionTestInputSet(spent),
+				// Below the minimum coin, and balanced with the fee and
+				// the donation.
+				1:  []any{cbor.RawMessage(rejectionTestOutputCbor(t, owner, 1, nil))},
+				2:  uint64(200_000),
+				22: uint64(4_799_999),
+			}
+			if tc.mint {
+				witnesses[7] = []any{[]byte(v3Script)}
+				body[9] = map[cbor.ByteString]map[cbor.ByteString]int64{
+					cbor.NewByteString(policy[:]): {
+						cbor.NewByteString([]byte("tok")): 1,
+					},
+				}
+				body[1] = []any{cbor.RawMessage(rejectionTestOutputCbor(
+					t, owner, 1,
+					map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 1}},
+				))}
+			}
+			raw, err := cbor.Encode([]any{body, witnesses, true, nil})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			pp := &conway.ConwayProtocolParameters{AdaPerUtxoByte: 4_310}
+			pp.ProtocolVersion.Major = 10
+			err = ValidateTxConway(tx, 0, ls, pp)
+			require.Error(t, err)
+			smallIdx, translationIdx := -1, -1
+			for idx, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+				if _, ok := errors.AsType[*OutputTooSmallError](joined); ok {
+					smallIdx = idx
+				}
+				var translation error
+				if c, ok := errors.AsType[*CollectErrorsError](joined); ok {
+					require.True(t, tc.collect, "unexpected CollectErrors: %v", err)
+					require.NotEmpty(t, c.Errs)
+					translation = c.Errs[len(c.Errs)-1]
+				} else if e, ok := errors.AsType[*TranslationError](joined); ok {
+					translation = e
+				}
+				if translation == nil {
+					continue
+				}
+				_, ok := errors.AsType[conway.TreasuryDonationWithPlutusV1V2Error](translation)
+				require.True(t, ok, "not the donation translation: %v", translation)
+				translationIdx = idx
+			}
+			require.NotEqual(t, -1, smallIdx, "no OutputTooSmall: %v", err)
+			require.NotEqual(t, -1, translationIdx, "no donation translation: %v", err)
+			assert.Less(t, smallIdx, translationIdx, "failures: %v", err)
+		})
+	}
+}
