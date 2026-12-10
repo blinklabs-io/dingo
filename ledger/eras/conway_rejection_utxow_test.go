@@ -593,3 +593,51 @@ func TestValidateTxConwayReportsUnspendableNoDatumHash(t *testing.T) {
 		})
 	}
 }
+
+// missingRequiredDatums reports UnspendableUTxONoDatumHash for every input
+// with no datum hash whatever else fails beside it, so the inputs come from
+// the transaction, not from the input the gouroboros rule stopped at: here
+// the rule stops at a datum-hash input whose witness datum is missing.
+func TestValidateTxConwayReportsUnspendableBesideMissingWitnessDatum(
+	t *testing.T,
+) {
+	t.Parallel()
+	script := lcommon.PlutusV2Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x02})
+	scriptHash := script.Hash()
+	datumHash := lcommon.Blake2b256Hash([]byte{0x01})
+	hashedRaw, err := cbor.Encode([]any{
+		append([]byte{0x70}, scriptHash[:]...),
+		uint64(5_000_000),
+		datumHash[:],
+	})
+	require.NoError(t, err)
+	hashed, err := babbage.NewBabbageTransactionOutputFromCbor(hashedRaw)
+	require.NoError(t, err)
+	withHash, noHash := rejectionTestInput(0x01), rejectionTestInput(0x02)
+	ls := newMockLedgerState()
+	ls.addUtxo(withHash, hashed)
+	ls.addUtxo(noHash, rejectionTestScriptOutput(t, scriptHash))
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(withHash, noHash),
+			1: []any{},
+			2: uint64(200_000),
+		},
+		map[uint]any{6: []any{[]byte(script)}},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	cause := lcommon.ValidateRequiredSpendingDatums(tx, ls)
+	stopped, ok := errors.AsType[lcommon.MissingDatumForSpendingScriptError](cause)
+	require.True(t, ok, "%v", cause)
+	require.Equal(t, withHash.String(), stopped.Input.String())
+
+	err = ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
+	var unspendable *UnspendableNoDatumHashError
+	require.ErrorAs(t, err, &unspendable)
+	require.Len(t, unspendable.Inputs, 1)
+	assert.Equal(t, noHash.String(), unspendable.Inputs[0].String())
+}
