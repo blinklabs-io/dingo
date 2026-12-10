@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -154,16 +155,14 @@ func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
 	}
 }
 
-// A vote cast before a boundary Dingo computed and changed within the epoch
-// keeps its boundary value in GetGovState and GetProposals once the journal
-// is pruned past the boundary: the boundary recorded the votes on every
-// pending proposal, so their value as the epoch began needs no read of the
-// set as of the slot before it.
-func TestQueryShelleyGovStateAnswersAVoteChangedInTheEpochAfterTheJournalPassesTheBoundary(
+// rollOverAChangedVote gives f's epoch a proposal with a DRep's No vote,
+// rolls over the boundary after it and changes the vote to Yes within the
+// new epoch, then journals a later block, and returns the fixture, the
+// rollover's result and the DRep's credential.
+func rollOverAChangedVote(
 	t *testing.T,
-) {
-	t.Parallel()
-
+) (*treasuryRolloverFixture, *EpochRolloverResult, []byte) {
+	t.Helper()
 	ctx := context.Background()
 	f := newTreasuryRolloverFixture(t, 100)
 	drep, _ := seedJournalBoundaryDRep(t, f)
@@ -200,6 +199,21 @@ func TestQueryShelleyGovStateAnswersAVoteChangedInTheEpochAfterTheJournalPassesT
 	commitTestLedgerChanges(
 		t, f.ls, ochainsync.Tip{Point: later}, LedgerChanges{},
 	)
+	return f, result, drep
+}
+
+// A vote cast before a boundary Dingo computed and changed within the epoch
+// keeps its boundary value in GetGovState and GetProposals once the journal
+// is pruned past the boundary: the boundary recorded the votes on every
+// pending proposal, so their value as the epoch began needs no read of the
+// set as of the slot before it.
+func TestQueryShelleyGovStateAnswersAVoteChangedInTheEpochAfterTheJournalPassesTheBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f, result, drep := rollOverAChangedVote(t)
 	wantVotes := drepVoteMap(drep, models.VoteNo)
 	govState, err := f.ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
 	require.NoError(t, err)
@@ -221,4 +235,49 @@ func TestQueryShelleyGovStateAnswersAVoteChangedInTheEpochAfterTheJournalPassesT
 	require.True(t, ok)
 	require.Len(t, got, 1)
 	require.Equal(t, wantVotes, got[0].DRepVotes)
+}
+
+// GetRatifyState carries an enacted action's votes as the epoch began, so a
+// vote changed within the epoch keeps its boundary value there too once the
+// journal is pruned past a boundary Dingo computed.
+func TestQueryShelleyRatifyStateAnswersAVoteChangedInTheEpochAfterTheJournalPassesTheBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f, result, drep := rollOverAChangedVote(t)
+	// The fixture's lone DRep cannot ratify a withdrawal, so the boundary's
+	// outcome is set to one that did, keeping the votes it recorded.
+	snapshot, err := f.ls.GovernanceBoundarySnapshotAtSlot(
+		result.NewCurrentEpoch.StartSlot,
+	)
+	require.NoError(t, err)
+	require.NotEmpty(t, snapshot.ProposalVotes)
+	ratified := *snapshot
+	ratified.Ratified = []models.GovernanceActionRef{{
+		TxHash:      snapshot.ProposalVotes[0].TxHash,
+		ActionIndex: snapshot.ProposalVotes[0].ActionIndex,
+	}}
+	require.NoError(t, f.ls.saveGovernanceBoundarySnapshot(&ratified, nil))
+
+	inWindow, err := f.ls.queryShelleyRatifyState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+
+	// k blocks into the epoch the journal no longer reaches the boundary.
+	fxPruneJournal(t, f.ls, result.NewCurrentEpoch.StartSlot+45)
+	reply, err := f.ls.queryShelleyRatifyState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, inWindow, reply)
+	wrapped, ok := reply.([]any)
+	require.True(t, ok)
+	raw, ok := wrapped[0].(cbor.RawMessage)
+	require.True(t, ok)
+	var state olocalstatequery.RatifyStateResult
+	_, err = cbor.Decode(raw, &state)
+	require.NoError(t, err)
+	require.Len(t, state.Enacted, 1)
+	require.Equal(t,
+		drepVoteMap(drep, models.VoteNo), state.Enacted[0].DRepVotes,
+	)
 }
