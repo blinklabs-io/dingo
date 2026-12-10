@@ -380,7 +380,7 @@ func ledgerExUnits(units lcommon.ExUnits) []any {
 	return []any{units.Memory, units.Steps}
 }
 
-func strictMaybe(value *uint64) []any {
+func strictMaybe[T any](value *T) []any {
 	if value == nil {
 		return []any{}
 	}
