@@ -3720,11 +3720,20 @@ func TestSharedSQLStoreGetTransactionBlockHashes(t *testing.T) {
 		`INSERT INTO "transaction" (hash) VALUES (?)`, identityOnly,
 	)
 	require.NoError(t, err)
+	// An applied transaction whose block_id is NULL is present with an empty
+	// block hash, which is distinct from an absent one.
+	noBlock := bytes.Repeat([]byte{0xe7}, 32)
+	_, err = raw.Exec(`INSERT INTO "transaction" (hash) VALUES (?)`, noBlock)
+	require.NoError(t, err)
+	_, err = raw.Exec(`INSERT INTO applied_transaction (tx_id, block_id)
+SELECT id, NULL FROM "transaction" WHERE hash = ?`, noBlock)
+	require.NoError(t, err)
 	unknown := bytes.Repeat([]byte{0xe5}, 32)
 
 	got, err := store.GetTransactionBlockHashes(
 		[][]byte{
-			txA.hash.Bytes(), unknown, identityOnly, unknown, txB.hash.Bytes(),
+			txA.hash.Bytes(), unknown, identityOnly, noBlock, unknown,
+			txB.hash.Bytes(),
 		},
 		nil,
 	)
@@ -3732,7 +3741,10 @@ func TestSharedSQLStoreGetTransactionBlockHashes(t *testing.T) {
 	require.Equal(t, map[string][]byte{
 		string(txA.hash.Bytes()): blockA,
 		string(txB.hash.Bytes()): blockB,
+		string(noBlock):          nil,
 	}, got)
+	require.Contains(t, got, string(noBlock))
+	require.NotContains(t, got, string(identityOnly))
 
 	empty, err := store.GetTransactionBlockHashes(nil, nil)
 	require.NoError(t, err)
