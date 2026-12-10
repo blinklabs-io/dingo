@@ -483,7 +483,7 @@ func TestLocalTxSubmissionRejectReason_ConwayWithdrawalsByVersion(
 // LEDGER reports withdrawal accounts with no DRep delegation as
 // ConwayWdrlNotDelegatedToDRep (4), a list of their key hashes in withdrawal
 // map order, before the withdrawals that do not drain their accounts at 8
-// and 9 from protocol version 11, and before CERTS at 10.
+// and 9 from protocol version 11, and before CERTS at 2 below version 11.
 func TestLocalTxSubmissionRejectReason_ConwayUndelegatedWithdrawals(
 	t *testing.T,
 ) {
