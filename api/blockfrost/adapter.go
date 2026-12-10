@@ -168,6 +168,9 @@ type NodeAdapter struct {
 	// paramsCache holds the prepared current protocol parameters for one
 	// ledger consensus context.
 	paramsCache atomic.Pointer[currentParamsEntry]
+	// paramsMu serializes conversion on a cache miss, so concurrent first
+	// requests for a new generation share one entry and one encoded body.
+	paramsMu sync.Mutex
 	// indexer is the IndexerDB the API rows are read from.
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
@@ -827,8 +830,12 @@ type currentParamsEntry struct {
 // then sees the newer generation and converts again.
 func (a *NodeAdapter) currentParams() (*currentParamsEntry, error) {
 	generation := a.ledgerState.ConsensusContextGeneration()
-	if cached := a.paramsCache.Load(); generation != 0 &&
-		cached != nil && cached.generation == generation {
+	if cached := a.cachedParams(generation); cached != nil {
+		return cached, nil
+	}
+	a.paramsMu.Lock()
+	defer a.paramsMu.Unlock()
+	if cached := a.cachedParams(generation); cached != nil {
 		return cached, nil
 	}
 	// The IndexerDB's epoch row can lag the ledger across a rollover, so the
@@ -854,6 +861,14 @@ func (a *NodeAdapter) currentParams() (*currentParamsEntry, error) {
 		a.paramsCache.Store(entry)
 	}
 	return entry, nil
+}
+
+func (a *NodeAdapter) cachedParams(generation uint64) *currentParamsEntry {
+	cached := a.paramsCache.Load()
+	if generation == 0 || cached == nil || cached.generation != generation {
+		return nil
+	}
+	return cached
 }
 
 // LatestProtocolParamsJSON returns the response body of

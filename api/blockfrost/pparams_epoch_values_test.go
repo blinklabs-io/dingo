@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -390,6 +391,27 @@ func TestCurrentProtocolParamsAreConvertedOncePerConsensusContext(
 	again, err := fx.adapter.LatestProtocolParamsJSON()
 	require.NoError(t, err)
 	assert.Same(t, &body[0], &again[0], "the body must be encoded once")
+
+	// Concurrent first requests for a new context share one conversion.
+	fx.adapter.paramsCache.Store(nil)
+	const readers = 16
+	pointers := make([]uintptr, readers)
+	bodies := make([][]byte, readers)
+	var wg sync.WaitGroup
+	for i := range readers {
+		wg.Go(func() {
+			info, err := fx.adapter.CurrentProtocolParams()
+			assert.NoError(t, err)
+			pointers[i] = reflect.ValueOf(info.CostModels).Pointer()
+			bodies[i], err = fx.adapter.LatestProtocolParamsJSON()
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
+	for i := 1; i < readers; i++ {
+		assert.Equal(t, pointers[0], pointers[i])
+		assert.Same(t, &bodies[0][0], &bodies[i][0])
+	}
 
 	// An entry from another consensus context must not be served.
 	stale := &currentParamsEntry{
