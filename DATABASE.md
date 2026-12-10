@@ -710,7 +710,13 @@ Blockfrost asset-holder pages aggregate live quantities in metadata storage,
 and historical Mesh balances aggregate address balances without materializing
 the matching UTxOs. Blockfrost address-list pages use the exact address index
 for SQL ordering and offset after API-mode startup backfill, avoiding CBOR scans
-of earlier outputs on deep pages. The page does not count the address: its total
+of earlier outputs on deep pages. The same read sums an exact address's balance.
+It tests liveness on `utxo_address.utxo_id`, so SQLite probes `utxo_spend` from
+each index entry and reads the `utxo` row only of a live output. A busy address
+is mostly spent outputs: on Preview, one script address with 456,523 rows and 44
+live ones read in 0.23-0.27 s instead of 0.74-1.14 s when every `utxo` row was
+read before the spend probe. The probe per historical row remains. The page does
+not count the address: its total
 is exact only when the page reaches the end of the address. If that index is not
 available, address listing retains the CBOR candidate scan. Historical
 balance queries sum every matching row; they return `ErrTooManyUtxoResults`

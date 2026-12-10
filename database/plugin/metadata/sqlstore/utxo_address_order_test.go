@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -207,6 +208,17 @@ func TestIndexedAddressPageStatementAvoidsSort(t *testing.T) {
 			plan := queryPlan(t, fx.store.writeDB, statement, args...)
 			require.Contains(t, plan, "idx_utxo_address_order")
 			require.NotContains(t, plan, "TEMP B-TREE")
+			// A spent output must be rejected by its utxo_spend row before
+			// its utxo row is read.
+			spendProbe := strings.Index(
+				plan, "SEARCH s USING INTEGER PRIMARY KEY",
+			)
+			utxoRead := strings.Index(
+				plan, "SEARCH utxo USING INTEGER PRIMARY KEY",
+			)
+			require.NotEqual(t, -1, spendProbe, plan)
+			require.NotEqual(t, -1, utxoRead, plan)
+			require.Less(t, spendProbe, utxoRead, plan)
 		})
 	}
 }

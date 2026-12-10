@@ -2050,7 +2050,13 @@ func utxoOrderingClauses(
 		}
 		from = "utxo_address " + join + " utxo ON utxo.id = utxo_address.utxo_id" +
 			utxoSpendJoin
-		predicate += " AND utxo_address.address = ?"
+		// Liveness is tested on utxo_address.utxo_id, not through the spend
+		// join, so SQLite probes utxo_spend from the index entry before it
+		// reads the utxo row. A busy address holds few live outputs among
+		// many spent ones, and reading the utxo row of every spent one cost
+		// more than half the scan.
+		predicate = liveUtxoOf("utxo_address.utxo_id") +
+			" AND utxo_address.address = ?"
 		slotExpr = utxoAddressSlotExpr
 		blockIndexExpr = utxoAddressBlockIndexExpr
 		args = append(args, query.IndexedExactAddress)
