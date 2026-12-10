@@ -38,6 +38,19 @@ type session struct {
 	// admitted this way has been answered.
 	admit    func(method string) *rpcError
 	finished func(method string)
+	// websocketOnly names the methods that keep state between requests. An
+	// HTTP POST ends its session with the response, so these are not served
+	// over HTTP rather than reporting state the next request would not find.
+	websocketOnly []string
+}
+
+// forHTTP removes the methods that need a connection to keep their state.
+func (s session) forHTTP() session {
+	for _, name := range s.websocketOnly {
+		delete(s.methods, name)
+		delete(s.protocols, name)
+	}
+	return s
 }
 
 // requestMethod returns the method a request names, or "" for a malformed

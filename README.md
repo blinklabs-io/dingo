@@ -42,8 +42,9 @@ provides pluggable storage and client interfaces.
   and evaluation (`submitTransaction`, `evaluateTransaction`) and mempool
   monitoring (`acquireMempool`, `nextTransaction`, `hasTransaction`,
   `sizeOfMempool`, `releaseMempool`) and chain synchronization
-  (`findIntersection`, `nextBlock`); the ledger-state query methods require
-  their own implementation.
+  (`findIntersection`, `nextBlock`, WebSocket only because a cursor needs a
+  connection to live in); the ledger-state query methods require their own
+  implementation.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin

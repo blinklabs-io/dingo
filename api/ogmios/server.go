@@ -133,7 +133,7 @@ func (t *transport) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	s := t.newSession()
+	s := t.newSession().forHTTP()
 	if s.release != nil {
 		defer s.release()
 	}

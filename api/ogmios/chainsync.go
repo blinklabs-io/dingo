@@ -132,6 +132,9 @@ type chainSync struct {
 	rollbackTo *ChainPoint
 }
 
+// chainSyncMethods are the methods that hold a cursor between requests.
+var chainSyncMethods = []string{"findIntersection", "nextBlock"}
+
 func (c *chainSync) register(
 	methods map[string]rpcMethod,
 	protocols map[string]string,

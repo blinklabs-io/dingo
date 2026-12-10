@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -757,6 +759,27 @@ func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) 
 	reply = readReply(t, conn)
 	require.JSONEq(t, `9`, string(reply["id"]))
 	require.Contains(t, string(reply["error"]), "1001")
+}
+
+// An HTTP POST ends its session with the response, so a cursor opened by
+// findIntersection would be gone before the next nextBlock.
+func TestChainSyncIsNotServedOverHTTP(t *testing.T) {
+	t.Parallel()
+	source := &fakeChain{}
+	transport := &transport{
+		newSession: newSessionFactory(&txSubmission{}, nil, source),
+	}
+	for _, method := range []string{"findIntersection", "nextBlock"} {
+		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
+			`{"jsonrpc":"2.0","method":"`+method+`","params":`+
+				`{"points":[{"slot":7,"id":"`+hashA+`"}]},"id":1}`,
+		))
+		response := httptest.NewRecorder()
+		transport.serve(response, request)
+		require.Contains(t, response.Body.String(), "unknown method", method)
+		require.NotContains(t, response.Body.String(), `"result"`, method)
+	}
+	require.Zero(t, source.cursorCount(), "no cursor was opened")
 }
 
 func TestWord64OfReadsOnlyTheNotation(t *testing.T) {

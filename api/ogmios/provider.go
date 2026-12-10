@@ -119,8 +119,9 @@ func newSessionFactory(
 				monitor.release()
 				sync.release()
 			},
-			admit:    sync.admit,
-			finished: sync.finished,
+			admit:         sync.admit,
+			finished:      sync.finished,
+			websocketOnly: chainSyncMethods,
 		}
 	}
 }
