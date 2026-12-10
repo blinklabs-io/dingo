@@ -529,7 +529,7 @@ func scoreRejection(
 		if validationErr == nil {
 			return CaseOutcome{ID: id, Result: "pass"}, nil, nil
 		}
-		return mismatch(id, expected, "rejected: "+validationErr.Error())
+		return rejectionMismatch(id, expected, tx, state, validationErr)
 	}
 	if validationErr == nil {
 		return mismatch(id, expected, "transaction accepted")
@@ -543,7 +543,7 @@ func scoreRejection(
 	if predicateMatches(validationErr, expected) {
 		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
 	}
-	return mismatch(id, expected, "rejected: "+validationErr.Error())
+	return rejectionMismatch(id, expected, tx, state, validationErr)
 }
 
 // applyFixtureReferenceScriptLimit applies the configurable limit carried by
@@ -726,14 +726,25 @@ func rulePredicates(
 			predicates = append(predicates, rule.predicate)
 		}
 	}
-	// NDC lists no refund predicate: an incorrect refund is the deposit
-	// predicate of the certificate's kind.
+	// The ledger raises one deposit error for every registration certificate
+	// and one refund error for every deregistration; NDC lists a predicate for
+	// DRep certificates and one for the rest. It lists no refund predicate: an
+	// incorrect refund is the deposit predicate of the certificate's kind.
+	if depositErr, ok := errors.AsType[conway.CertificateDepositIncorrectError](err); ok {
+		predicates = append(
+			predicates,
+			depositPredicate(
+				depositErr.CertificateType == common.CertificateTypeRegistrationDrep,
+			),
+		)
+	}
 	if refundErr, ok := errors.AsType[conway.CertificateRefundIncorrectError](err); ok {
-		if refundErr.CertificateType == common.CertificateTypeDeregistrationDrep {
-			predicates = append(predicates, "IncorrectDepositDRep")
-		} else {
-			predicates = append(predicates, "IncorrectDepositDELEG")
-		}
+		predicates = append(
+			predicates,
+			depositPredicate(
+				refundErr.CertificateType == common.CertificateTypeDeregistrationDrep,
+			),
+		)
 	}
 	// One error covers a Plutus V1/V2 script input with no datum hash and
 	// one whose datum hash has no witness datum.
@@ -748,6 +759,42 @@ func rulePredicates(
 			proposalNetworkPredicates(tx, networkErr)...)
 	}
 	return predicates
+}
+
+func depositPredicate(drep bool) string {
+	if drep {
+		return "IncorrectDepositDRep"
+	}
+	return "IncorrectDepositDELEG"
+}
+
+// rejectionMismatch is mismatch for a ledger rejection. A deposit failure is
+// named by its certificate type: its message text is the same for DRep and
+// stake credential certificates, so the text cannot tell the predicates apart.
+func rejectionMismatch(
+	id string,
+	expected expectedDoc,
+	tx common.Transaction,
+	state common.LedgerState,
+	validationErr error,
+) (CaseOutcome, *Failure, error) {
+	outcome, failure, err := mismatch(
+		id,
+		expected,
+		"rejected: "+validationErr.Error(),
+	)
+	if err != nil {
+		return outcome, failure, err
+	}
+	if _, ok := errors.AsType[conway.CertificateDepositIncorrectError](validationErr); ok {
+		for _, predicate := range rulePredicates(tx, state, validationErr) {
+			if predicate == "IncorrectDepositDRep" ||
+				predicate == "IncorrectDepositDELEG" {
+				outcome.Result = predicate
+			}
+		}
+	}
+	return outcome, failure, nil
 }
 
 func missingDatumPredicate(
@@ -973,15 +1020,6 @@ var ledgerPredicateErrorPatterns = map[string][]string{
 	"ExtraneousScriptWitnessesUTXOW": {"extraneous script witness"},
 	"FeeTooSmallUTxO": {
 		"less than the calculated minimum fee",
-	},
-	"IncorrectDepositDELEG": {
-		"incorrect deposit for certificate type",
-	},
-	// The ledger reports one deposit error for every registration
-	// certificate. NDC names the DRep registration (certificate type 16)
-	// separately, and the longer pattern wins over the generic one above.
-	"IncorrectDepositDRep": {
-		"incorrect deposit for certificate type 16:",
 	},
 	"IncorrectTotalCollateralField": {
 		"incorrect total collateral field",
