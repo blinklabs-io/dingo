@@ -60,6 +60,16 @@ func (c *Chain) batchSnapshotLocked() chainBatchSnapshot {
 }
 
 func (c *Chain) restoreBatchBlocksLocked(snapshot chainBatchSnapshot) {
+	// The bump is spurious when the failed add inserted nothing, and the ledger
+	// refuses an in-flight blockfetch batch on any bump. On the node's chain
+	// that cannot cost a batch, because these restores never run there with
+	// one in flight:
+	//   - the node's only bulk adds come from ApplyTrustedBatch, whose caller
+	//     first holds network ingest, which discards the in-flight batch and
+	//     queued headers, dispatches none while held, and resets the pipeline
+	//     on release;
+	//   - load and adopt bulk-add to a chain of their own, whose counter no
+	//     batch was stamped with.
 	finishWithdrawal := c.beginBlockWithdrawalLocked()
 	defer finishWithdrawal()
 	c.currentTip = snapshot.tip

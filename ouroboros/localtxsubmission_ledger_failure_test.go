@@ -591,3 +591,67 @@ func TestLocalTxSubmissionRejectReason_ConwayAddressSetOrder(t *testing.T) {
 		})
 	}
 }
+
+// UTXO OutputTooBigUTxO (11) lists (size, limit, output) triples; UTXOW
+// ScriptWitnessNotValidatingUTXOW (4) holds the set of failing script
+// hashes and InvalidWitnessesUTXOW (1) the list of failing vkeys.
+func TestLocalTxSubmissionRejectReason_ConwayOutputScriptAndSignatureWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	out, outRaw := ledgerTestOutput(t)
+	scriptLow := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x01}, 28))
+	scriptHigh := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x02}, 28))
+	vkeyA := bytes.Repeat([]byte{0x0a}, 32)
+	vkeyB := bytes.Repeat([]byte{0x0b}, 32)
+	tests := map[string]struct {
+		cause    error
+		expected any
+	}{
+		"output too big": {
+			cause: &eras.OutputTooBigError{
+				Outputs:      []eras.OutputValueSize{{Output: out, Size: 7039}},
+				MaxValueSize: 5000,
+				Err: mary.OutputTooBigUtxoError{
+					Outputs: []lcommon.TransactionOutput{out},
+				},
+			},
+			expected: ledgerTestUtxo(
+				11, []any{[]any{7039, 5000, cbor.RawMessage(outRaw)}},
+			),
+		},
+		"native scripts failed": {
+			cause: &eras.NativeScriptsFailedError{
+				ScriptHashes: []lcommon.ScriptHash{scriptLow, scriptHigh},
+				Err:          allegra.NativeScriptFailedError{ScriptHash: scriptLow},
+			},
+			expected: ledgerTestUtxow(
+				4, ledgerTestSet(scriptLow[:], scriptHigh[:]),
+			),
+		},
+		"invalid witnesses": {
+			cause: &eras.InvalidWitnessesError{
+				VKeys: [][]byte{vkeyB, vkeyA},
+				Err: lcommon.NewValidationError(
+					lcommon.ValidationErrorTypeTransaction,
+					"invalid vkey signature",
+					nil,
+					nil,
+				),
+			},
+			expected: ledgerTestUtxow(1, []any{vkeyB, vkeyA}),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(
+				t,
+				ledgerTestExpectedWire(t, tc.expected),
+				ledgerTestRejectionWire(t, fmt.Errorf(
+					"conway utxo validation rule 37: %w", tc.cause,
+				)),
+			)
+		})
+	}
+}

@@ -945,7 +945,8 @@ func (a Adapter) GetActivePoolKeyHashesAtSlot(
 	if err := a.requireMetadata(nodesettings.FamilyPoolsHistory); err != nil {
 		return nil, err
 	}
-	return a.db.Metadata().GetActivePoolKeyHashesAtSlot(slot, metaTxn(txn))
+	return a.db.Metadata().
+		GetActivePoolKeyHashesAppliedAtSlot(slot, metaTxn(txn))
 }
 
 func (a Adapter) GetActivePoolRelays(
@@ -1131,7 +1132,7 @@ func (a Adapter) GetPoolRegistrationsAtSlot(
 		return nil, err
 	}
 	return a.db.Metadata().
-		GetPoolRegistrationsAtSlot(poolKeyHashes, slot, metaTxn(txn))
+		GetPoolRegistrationsAppliedAtSlot(poolKeyHashes, slot, metaTxn(txn))
 }
 
 func (a Adapter) GetPoolRegistrationsEffectiveForEpoch(

@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -1925,4 +1926,140 @@ func TestQueryShelleyStakeSnapshots_EmptyEpochKeepsLabelSnapshots(
 	require.Equal(t, uint64(500), snapshot.StakeMark)
 	require.Equal(t, uint64(400), snapshot.StakeSet)
 	require.Equal(t, uint64(300), snapshot.StakeGo)
+}
+
+// TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce bounds
+// the work of an account read at a pinned point. Every account changed after
+// the point has its earlier state in the set's journal, and reading that state
+// one account at a time walks the journal after the point once per account:
+// quadratic in the changes since the point, which after an epoch boundary
+// include a reward credit for every account. The accounts, their reward
+// outputs and the credited rounds those outputs belong to are all read in
+// the one walk.
+func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const accounts = 300
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	pool := repeatedBytes(28, 0xa5)
+	key := func(i int) []byte {
+		k := make([]byte, 28)
+		k[0] = 0xa0
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		return k
+	}
+	account := func(i int, slot uint64, reward uint64) AccountChange {
+		return AccountChange{Slot: slot, Account: models.Account{
+			StakingKey: key(i), Active: true, Pool: pool,
+			CreatedSlot: 10, AddedSlot: slot,
+			Reward: dbtypes.Uint64(reward),
+		}}
+	}
+	// Each account has an output of a round credited at slot 50 that the
+	// boundary at slot 110 folds into its balance, so the pinned answer is
+	// the balance before the fold plus the output.
+	output := func(i int) models.RewardAccountOutput {
+		return models.RewardAccountOutput{
+			StakingKey: key(i), PoolKeyHash: pool, RewardType: "member",
+			Epoch: 0, Amount: 5, Spendable: true,
+			CapturedSlot: 40, BoundarySlot: 50,
+		}
+	}
+	seeded := LedgerChanges{RewardRounds: []RewardRoundChange{{
+		Round: models.RewardCreditRound{SnapshotEpoch: 0, BoundarySlot: 50},
+	}}}
+	var changed LedgerChanges
+	creds := make([]olocalstatequery.StakeCredential, 0, accounts)
+	for i := range accounts {
+		seeded.Accounts = append(seeded.Accounts, account(i, 10, 1))
+		seeded.RewardOutputs = append(seeded.RewardOutputs, RewardOutputChange{
+			Kind: RewardOutputPut, Slot: 40, Output: output(i),
+		})
+		changed.Accounts = append(changed.Accounts, account(i, 110, 6))
+		changed.RewardOutputs = append(changed.RewardOutputs, RewardOutputChange{
+			Kind: RewardOutputDelete, Slot: 110, Output: output(i),
+		})
+		creds = append(creds, stakeQueryCred(key(i)))
+	}
+	fxSeed(t, db, seeded)
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	before := counter.JournalEntriesVisited()
+	result, err := ls.queryShelleyFilteredDelegationAndRewardAccounts(
+		t.Context(), creds, QueryPoint{Slot: 100}, nil,
+	)
+	require.NoError(t, err)
+	visited := counter.JournalEntriesVisited() - before
+
+	delegations, rewards := delegationsAndRewards(t, result)
+	require.Len(t, delegations, accounts)
+	require.Len(t, rewards, accounts)
+	for _, cred := range creds {
+		require.Equal(t, uint64(6), rewards[cred],
+			"the reward balance as of the pinned point")
+	}
+	// The journal after the point holds, for each account, an entry for its
+	// account row and one for each of its output's row and epoch index row,
+	// so one walk visits about 3*accounts entries.
+	require.LessOrEqual(t, visited, uint64(3*accounts+accounts/10),
+		"a pinned account read walked the state journal more than once")
+}
+
+// A pinned account read stops when its request is cancelled, rather than
+// walking the set's state journal for a client that has gone away.
+func TestGetAccountsByCredentialAtSlot_CancelledRequestStopsTheJournalWalk(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const accounts = 50
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	pool := repeatedBytes(28, 0xa5)
+	var seeded, changed LedgerChanges
+	refs := make([]models.StakeCredentialRef, 0, accounts)
+	for i := range accounts {
+		k := make([]byte, 28)
+		k[0] = 0xa1
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		account := func(slot uint64) AccountChange {
+			return AccountChange{Slot: slot, Account: models.Account{
+				StakingKey: k, Active: true, Pool: pool,
+				CreatedSlot: 10, AddedSlot: slot, Reward: 1,
+			}}
+		}
+		seeded.Accounts = append(seeded.Accounts, account(10))
+		changed.Accounts = append(changed.Accounts, account(110))
+		refs = append(refs, models.NewStakeCredentialRef(0, k))
+	}
+	fxSeed(t, db, seeded)
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0c))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	before := counter.JournalEntriesVisited()
+	_, err := ls.ledgerDB().GetAccountsByCredentialAtSlot(ctx, refs, 100, nil)
+	require.ErrorIs(t, err, context.Canceled,
+		"a cancelled pinned account read returned an answer")
+	require.Zero(t, counter.JournalEntriesVisited()-before,
+		"a cancelled pinned account read walked the state journal")
 }

@@ -447,6 +447,10 @@ Manager shutdown drains reservation I/O separately from committee or signing
 work; a node shutdown deadline that expires during that drain aborts restore
 without replacing or reopening storage.
 
+Before voting, the ledger bounds the complete ordered closure against the whole
+protocol capacity of the announcing ledger view, using the same capacity
+validation as local forging.
+
 Leios storage and committee state have their own ownership, but transaction
 execution still uses the ledger's ordered state transition path. Protocol
 construction and voting rules belong with [the Leios implementation](ledger/leios/doc.go).

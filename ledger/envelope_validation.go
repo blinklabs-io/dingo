@@ -724,7 +724,15 @@ func protocolBlockLimits(
 // Dijkstra validation is skipped, or the parameters are unknown or have the
 // wrong type.
 func (ls *LedgerState) MaxTxSize(txEraId uint) (uint, bool) {
-	consensusState := ls.loadConsensusSnapshot()
+	return ls.maxTxSizeIn(ls.loadConsensusSnapshot(), txEraId)
+}
+
+// maxTxSizeIn is MaxTxSize read from one consensus snapshot, so an era
+// transition between two reads cannot make a caller's era look stale.
+func (ls *LedgerState) maxTxSizeIn(
+	consensusState *consensusSnapshot,
+	txEraId uint,
+) (uint, bool) {
 	validationEra := consensusState.currentEra
 	if txEraId != validationEra.Id {
 		return 0, false
@@ -734,6 +742,15 @@ func (ls *LedgerState) MaxTxSize(txEraId uint) (uint, bool) {
 		return 0, false
 	}
 	return eraMaxTxSize(validationEra.Id, consensusState.currentPParams)
+}
+
+// CurrentTxSizeLimit returns the current era's transaction type and the
+// MaxTxSize ledger validation applies to it, as MaxTxSize reports it.
+func (ls *LedgerState) CurrentTxSizeLimit() (uint, uint, bool) {
+	consensusState := ls.loadConsensusSnapshot()
+	eraID := consensusState.currentEra.Id
+	maxSize, known := ls.maxTxSizeIn(consensusState, eraID)
+	return eraID, maxSize, known
 }
 
 // CheckTxExUnits applies the current era's ExUnitsTooBigUTxO rule to tx with

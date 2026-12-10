@@ -344,15 +344,18 @@ func registrationAtEffectiveSlot(e *PoolEvent) *models.PoolRegistration {
 	return &c
 }
 
-// latestPoolRegistrationEffectiveAt is the registration
-// GetPoolRegistrationsAtSlot selects (sqlstore/pool.go:2988): the newest by
-// effective order among those whose effective slot is at or before slot.
+// latestPoolRegistrationEffectiveAt is the registration the metadata store's
+// GetPoolRegistrationsAppliedAtSlot selects: the newest by effective order
+// among those applied and in effect at or before slot. A Leios closure takes
+// effect at its context slot, before the slot it is applied at; between the
+// two the ledger as of slot has not applied it, so it is not yet the
+// registration.
 func latestPoolRegistrationEffectiveAt(
 	events []PoolEvent,
 	slot uint64,
 ) *models.PoolRegistration {
 	for _, e := range slices.Backward(byEffectiveSlot(events)) {
-		if e.Registration != nil && e.effective() <= slot {
+		if e.Registration != nil && e.Slot <= slot && e.effective() <= slot {
 			return registrationAtEffectiveSlot(&e)
 		}
 	}

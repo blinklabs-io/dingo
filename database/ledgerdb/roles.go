@@ -672,6 +672,10 @@ type PoolStore interface {
 	//    c. A registration occurred AFTER the most recent retirement (re-registration
 	//       cancels a pending retirement)
 	//
+	// A certified Leios closure's certificate ranks at its context slot but
+	// counts only once slot reaches the slot it was added at, as a rollback to
+	// slot would leave the ledger.
+	//
 	// When determining order of events in the same slot, block_index
 	// (transaction index within block) and cert_index (certificate index within
 	// transaction) are used as tie-breakers since cert_index resets per
@@ -833,10 +837,13 @@ type PoolStore interface {
 		poolKeyHash lcommon.PoolKeyHash,
 		txn Txn,
 	) ([]lcommon.PoolRegistrationCertificate, error)
-	// GetPoolRegistrationsAtSlot retrieves the latest registration for each
-	// requested pool at or before the supplied slot. Same-slot ordering must
-	// use block_index and cert_index so reward inputs reflect the historical
-	// epoch boundary, not the current denormalized pool row.
+	// GetPoolRegistrationsAtSlot retrieves the registration of each requested
+	// pool in the ledger as of the supplied slot: the latest among those added
+	// and in effect at or before it, so a Leios closure's registration applied
+	// after the slot is excluded even when its context slot precedes it.
+	// Same-slot ordering must use block_index and cert_index so reward inputs
+	// reflect the historical epoch boundary, not the current denormalized pool
+	// row.
 	GetPoolRegistrationsAtSlot(
 		poolKeyHashes []lcommon.PoolKeyHash,
 		slot uint64,

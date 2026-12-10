@@ -17,6 +17,7 @@ package eras
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"math/big"
 	"slices"
 	"testing"
@@ -524,4 +525,318 @@ func TestValidateTxConwayReportsOtherNetworkWithdrawalMissing(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, count)
+}
+
+// drepLedgerState answers the DRep delegation query the PV10/PV11
+// withdrawal rule asks; a credential absent from delegated has none.
+type drepLedgerState struct {
+	*mockLedgerState
+	delegated map[lcommon.Blake2b224]bool
+}
+
+func (m *drepLedgerState) DRepDelegation(
+	cred lcommon.Credential,
+) (*lcommon.Drep, error) {
+	if !m.delegated[cred.Credential] {
+		return nil, nil
+	}
+	return &lcommon.Drep{Type: lcommon.DrepTypeAbstain}, nil
+}
+
+// validateTxConwayWithdrawals returns the one WithdrawalsError ValidateTxConway
+// reports, failing when a withdrawal failure is reported outside it.
+func validateTxConwayWithdrawals(
+	t *testing.T,
+	err error,
+) *WithdrawalsError {
+	t.Helper()
+	require.Error(t, err)
+	var found *WithdrawalsError
+	for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if withdrawals, ok := errors.AsType[*WithdrawalsError](joined); ok {
+			require.Nil(t, found, "withdrawals reported twice: %v", err)
+			found = withdrawals
+			continue
+		}
+		require.False(
+			t,
+			errors.As(joined, new(conway.WithdrawalNotDelegatedToDRepError)),
+			"DRep delegation failure reported apart from the withdrawals: %v", err,
+		)
+	}
+	require.NotNil(t, found, "no withdrawals failure: %v", err)
+	return found
+}
+
+// From PV10 the LEDGER rule reports withdrawal accounts with no DRep
+// delegation (validateWithdrawalsDelegated in Conway/Rules/Ledger.hs) beside
+// the missing and incomplete withdrawals, not only when the withdrawals
+// themselves pass. An unregistered account has no delegation either.
+func TestValidateTxConwayReportsUndelegatedWithdrawalsWithAccountFailures(
+	t *testing.T,
+) {
+	t.Parallel()
+	registered := rejectionTestHash28(0x01)
+	unregistered := rejectionTestHash28(0x02)
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	account := func(header byte, hash lcommon.Blake2b224) []byte {
+		return append([]byte{header}, hash[:]...)
+	}
+	tests := map[string]struct {
+		account    []byte
+		amount     uint64
+		delegated  bool
+		major      uint
+		missing    bool
+		incomplete bool
+		undeleg    bool
+	}{
+		"unregistered account, zero amount": {
+			account: account(0xe0, unregistered), amount: 0,
+			major: 11, missing: true, undeleg: true,
+		},
+		"registered account, partial amount": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			major: 11, incomplete: true, undeleg: true,
+		},
+		"registered account, whole balance": {
+			account: account(0xe0, registered), amount: 500_000_000,
+			major: 11, undeleg: true,
+		},
+		"mainnet form of a registered account, partial amount": {
+			account: account(0xe1, registered), amount: 1_000_000,
+			major: 11, missing: true, undeleg: true,
+		},
+		"mainnet form of a registered account, whole balance": {
+			account: account(0xe1, registered), amount: 500_000_000,
+			major: 11, missing: true, undeleg: true,
+		},
+		"protocol version 10": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			major: 10, incomplete: true, undeleg: true,
+		},
+		"delegated account, partial amount": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			delegated: true, major: 11, incomplete: true,
+		},
+		"bootstrap phase": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			major: 9, incomplete: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := newMockLedgerState()
+			base.networkId = 0
+			base.stakeRegistered = map[lcommon.Blake2b224]bool{registered: true}
+			base.rewardBalances = map[lcommon.Blake2b224]uint64{
+				registered: 500_000_000,
+			}
+			base.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+			ls := &drepLedgerState{
+				mockLedgerState: base,
+				delegated:       map[lcommon.Blake2b224]bool{registered: tc.delegated},
+			}
+			tx := rejectionTestTx(t, map[uint]any{
+				0: rejectionTestInputSet(spent),
+				1: []any{},
+				2: uint64(200_000),
+				5: map[cbor.ByteString]uint64{
+					cbor.NewByteString(tc.account): tc.amount,
+				},
+			})
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = tc.major
+			withdrawals := validateTxConwayWithdrawals(
+				t, ValidateTxConway(tx, 0, ls, pp),
+			)
+			assert.Equal(t, tc.major, withdrawals.ProtocolMajor)
+			accounts := func(addrs []lcommon.Address) [][]byte {
+				ret := [][]byte{}
+				for _, addr := range addrs {
+					raw, err := addr.Bytes()
+					require.NoError(t, err)
+					ret = append(ret, raw)
+				}
+				return ret
+			}
+			missing := []lcommon.Address{}
+			for _, w := range withdrawals.Missing {
+				missing = append(missing, w.Account)
+			}
+			incomplete := []lcommon.Address{}
+			for _, w := range withdrawals.Incomplete {
+				incomplete = append(incomplete, w.Account)
+			}
+			expected := func(want bool) [][]byte {
+				if want {
+					return [][]byte{tc.account}
+				}
+				return [][]byte{}
+			}
+			assert.Equal(t, expected(tc.missing), accounts(missing), "missing")
+			assert.Equal(t, expected(tc.incomplete), accounts(incomplete), "incomplete")
+			assert.Equal(t, expected(tc.undeleg), accounts(withdrawals.NotDelegated), "not delegated")
+		})
+	}
+}
+
+// checkScriptIntegrityHash (Alonzo Rules/Utxow.hs) compares the optional
+// body hash with the optional expected one, so an absent hash on either side
+// is the same mismatch as two hashes that differ. The expected integrity is
+// absent only when the transaction has no redeemers, no witness datums and no
+// Plutus language in use (mkScriptIntegrity, Alonzo Tx.hs).
+func TestValidateTxConwayReportsAbsentScriptIntegrityHashAsMismatch(
+	t *testing.T,
+) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	supplied := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x11}, 32))
+	v3Script := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	policy := v3Script.Hash()
+	costModels := map[uint][]int64{2: {1, 2, 3}}
+	v3LangViews, err := lcommon.EncodeLangViews(
+		map[uint]struct{}{2: {}}, costModels,
+	)
+	require.NoError(t, err)
+	datums := []byte{0x81, 0x18, 0x2a}
+	redeemers := []byte{0xa1, 0x82, 0x01, 0x00, 0x82, 0x00, 0x82, 0x00, 0x00}
+	mint := map[cbor.ByteString]map[cbor.ByteString]int64{
+		cbor.NewByteString(policy[:]): {cbor.NewByteString([]byte("tok")): 1},
+	}
+	output := []any{cbor.RawMessage(
+		rejectionTestOutputCbor(t, owner, 9_800_000, nil),
+	)}
+	tests := map[string]struct {
+		body      map[uint]any
+		witnesses map[uint]any
+		supplied  *lcommon.Blake2b256
+		preimage  []byte
+	}{
+		"hash added to a payment with no scripts": {
+			body:      map[uint]any{11: supplied[:]},
+			witnesses: map[uint]any{},
+			supplied:  &supplied,
+		},
+		"hash missing beside a witness datum": {
+			witnesses: map[uint]any{4: cbor.RawMessage(datums)},
+			preimage:  slices.Concat([]byte{0xa0}, datums, []byte{0xa0}),
+		},
+		"hash missing from a V3 mint": {
+			body: map[uint]any{9: mint},
+			witnesses: map[uint]any{
+				5: cbor.RawMessage(redeemers),
+				7: []any{[]byte(v3Script)},
+			},
+			preimage: slices.Concat(redeemers, v3LangViews),
+		},
+		"redeemer removed from a V3 mint": {
+			body:      map[uint]any{9: mint, 11: supplied[:]},
+			witnesses: map[uint]any{7: []any{[]byte(v3Script)}},
+			supplied:  &supplied,
+			preimage:  slices.Concat([]byte{0xa0}, v3LangViews),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ls := newMockLedgerState()
+			ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+			body := map[uint]any{
+				0: rejectionTestInputSet(spent),
+				1: output,
+				2: uint64(200_000),
+			}
+			maps.Copy(body, tc.body)
+			raw, err := cbor.Encode([]any{body, tc.witnesses, true, nil})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			pp := &conway.ConwayProtocolParameters{CostModels: costModels}
+			pp.ProtocolVersion.Major = 11
+
+			err = ValidateTxConway(tx, 0, ls, pp)
+			require.Error(t, err)
+			joined, ok := err.(interface{ Unwrap() []error })
+			require.True(t, ok, "%T: %v", err, err)
+			var details []*ScriptIntegrityHashMismatchError
+			for _, failure := range joined.Unwrap() {
+				if detail, ok := errors.AsType[*ScriptIntegrityHashMismatchError](failure); ok {
+					details = append(details, detail)
+				}
+				assert.NotErrorAs(
+					t, failure,
+					new(lcommon.MissingRedeemersForScriptDataHashError),
+					"the integrity mismatch already reports this hash",
+				)
+			}
+			require.Len(t, details, 1, "%v", err)
+			detail := details[0]
+			assert.Equal(t, uint(11), detail.ProtocolMajor)
+			assert.Equal(t, tc.supplied, detail.Supplied)
+			assert.Equal(t, tc.preimage, detail.Preimage)
+			if tc.preimage == nil {
+				assert.Nil(t, detail.Expected)
+				return
+			}
+			require.NotNil(t, detail.Expected)
+			assert.Equal(
+				t, lcommon.Blake2b256Hash(tc.preimage), *detail.Expected,
+			)
+		})
+	}
+}
+
+// A Plutus language in use makes mkScriptIntegrity (Alonzo Tx.hs) expect a
+// hash even with no redeemers and no witness datums, so a body hash over the
+// empty redeemers and that language view passes checkScriptIntegrityHash
+// (Alonzo Rules/Utxow.hs). The transaction still fails, but only for the
+// redeemer the V3 mint lacks.
+func TestValidateTxConwayAcceptsLanguageOnlyScriptIntegrityHash(
+	t *testing.T,
+) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	v3Script := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	policy := v3Script.Hash()
+	costModels := map[uint][]int64{2: {1, 2, 3}}
+	v3LangViews, err := lcommon.EncodeLangViews(
+		map[uint]struct{}{2: {}}, costModels,
+	)
+	require.NoError(t, err)
+	expected := lcommon.Blake2b256Hash(slices.Concat([]byte{0xa0}, v3LangViews))
+	mint := map[cbor.ByteString]map[cbor.ByteString]int64{
+		cbor.NewByteString(policy[:]): {cbor.NewByteString([]byte("tok")): 1},
+	}
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	body := map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{cbor.RawMessage(
+			rejectionTestOutputCbor(t, owner, 9_800_000, nil),
+		)},
+		2:  uint64(200_000),
+		9:  mint,
+		11: expected[:],
+	}
+	witnesses := map[uint]any{7: []any{[]byte(v3Script)}}
+	raw, err := cbor.Encode([]any{body, witnesses, true, nil})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	pp := &conway.ConwayProtocolParameters{CostModels: costModels}
+	pp.ProtocolVersion.Major = 11
+
+	err = ValidateTxConway(tx, 0, ls, pp)
+	require.Error(t, err)
+	assert.ErrorAs(t, err, new(lcommon.MissingRedeemerForScriptError))
+	assert.NotErrorAs(t, err, new(*ScriptIntegrityHashMismatchError))
+	assert.NotErrorAs(t, err, new(lcommon.ExtraneousScriptDataHashError))
+	assert.NotErrorAs(
+		t, err, new(lcommon.MissingRedeemersForScriptDataHashError),
+	)
 }

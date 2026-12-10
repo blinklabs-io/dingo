@@ -78,3 +78,51 @@ func TestRewardWriteLargerThanAStoreTransactionIsApplied(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, outputs, "every output has its index row")
 }
+
+// AccountsWithRewardOutputsAt reads a credential that refs names more than
+// once only once, so its output rows are not repeated.
+func TestAccountsWithRewardOutputsAtReadsARepeatedCredentialOnce(t *testing.T) {
+	t.Parallel()
+	set, err := utxoset.Open(utxoset.Config{Dir: t.TempDir()})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = set.Close() })
+
+	key := bytes.Repeat([]byte{0xd2}, 28)
+	require.NoError(t, set.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		Accounts: []ledger.AccountChange{{Slot: 10, Account: models.Account{
+			StakingKey: key, Active: true, Reward: 1, CreatedSlot: 10, AddedSlot: 10,
+		}}},
+		RewardOutputs: []ledger.RewardOutputChange{{
+			Kind: ledger.RewardOutputPut, Slot: 10,
+			Output: models.RewardAccountOutput{
+				Epoch: 5, StakingKey: key, PoolKeyHash: bytes.Repeat([]byte{0xd3}, 28),
+				RewardType: "member", Amount: 3, Spendable: true,
+				CapturedSlot: 10, BoundarySlot: 20,
+			},
+		}},
+		RewardRounds: []ledger.RewardRoundChange{{
+			Round: models.RewardCreditRound{SnapshotEpoch: 5, BoundarySlot: 20},
+		}},
+	}))
+
+	ref := models.NewStakeCredentialRef(0, key)
+	accounts, outputs, rounds, err := set.AccountsWithRewardOutputsAt(
+		t.Context(), []models.StakeCredentialRef{ref, ref}, 30,
+	)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, types.Uint64(1), accounts[ref.MapKey()].Reward)
+	require.Len(t, outputs[ref.MapKey()], 1,
+		"a repeated credential's output rows were read once per mention")
+	require.Equal(t, map[uint64]models.RewardCreditRound{
+		5: {SnapshotEpoch: 5, BoundarySlot: 20},
+	}, rounds)
+
+	before := set.JournalEntriesVisited()
+	accounts, outputs, _, err = set.AccountsWithRewardOutputsAt(t.Context(), nil, 5)
+	require.NoError(t, err)
+	require.Empty(t, accounts)
+	require.Empty(t, outputs)
+	require.Zero(t, set.JournalEntriesVisited()-before,
+		"a read of no credential walked the state journal")
+}

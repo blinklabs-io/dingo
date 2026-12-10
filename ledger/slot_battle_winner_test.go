@@ -71,6 +71,7 @@ func newSlotBattleHarness(t *testing.T) *slotBattleHarness {
 // deliver hands a block to the chain the way blockfetch does.
 func (h *slotBattleHarness) deliver(t *testing.T, block gledger.Block) {
 	t.Helper()
+	h.f.ls.blockfetchBatchChainWithdrawals = h.f.ls.chain.BlockWithdrawalGeneration()
 	h.f.ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(BlockfetchEvent{
 		Block: block,
 		Point: ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()),
