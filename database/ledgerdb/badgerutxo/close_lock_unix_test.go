@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -133,37 +134,55 @@ func TestFailedOpenWaitsForInheritedDirLock(t *testing.T) {
 	require.NoError(t, s.Close())
 }
 
-// TestEmptyMemtableRetryDuringConcurrentExec covers the retry inside Open,
-// which no test can reach with an inherited descriptor, by starting children
-// while it runs. Without the wait it fails within ten reopens.
-func TestEmptyMemtableRetryDuringConcurrentExec(t *testing.T) {
+// TestEmptyMemtableRetryWaitsForInheritedDirLock covers the retry inside Open,
+// which the other tests cannot reach: the first attempt fails and closes its
+// directory descriptor, and a child forked while that descriptor was open
+// still holds the flock when the second attempt starts. A watcher starts that
+// child the moment Badger's descriptor appears, so the second attempt meets
+// the held lock on every run rather than only when an unrelated fork happens
+// to land in the window; without the wait in Open it fails, with or without
+// the race detector.
+func TestEmptyMemtableRetryWaitsForInheritedDirLock(t *testing.T) {
 	t.Parallel()
-	require.NotEmpty(t, os.Args)
-
-	stop := make(chan struct{})
-	var spawner sync.WaitGroup
-	spawner.Go(func() {
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			// -test.run=^$ makes the child exit without running tests.
-			_ = exec.Command(os.Args[0], "-test.run=^$").Run()
-		}
-	})
-	defer func() {
-		close(stop)
-		spawner.Wait()
-	}()
 
 	dir := t.TempDir()
-	for i := range 10 {
-		empty := filepath.Join(dir, "00099.mem")
-		require.NoError(t, os.WriteFile(empty, nil, 0o600))
+	for i := range 3 {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "00099.mem"), nil, 0o600))
+
+		// The watcher ends when it has started a holder, so the child holds
+		// the lock Badger's first attempt took. Open cannot return before the
+		// second attempt, so the watcher's result is read after it.
+		var (
+			holder  *exec.Cmd
+			holdErr error
+			caught  = make(chan struct{})
+			stop    = make(chan struct{})
+		)
+		go func() {
+			defer close(caught)
+			for {
+				select {
+				case <-stop:
+					holdErr = fmt.Errorf("no descriptor on %s seen", dir)
+					return
+				default:
+				}
+				if cmd, err := holdDirLock(dir); err == nil {
+					holder = cmd
+					return
+				}
+				runtime.Gosched()
+			}
+		}()
+
 		s, err := badgerutxo.Open(dir)
+		close(stop)
+		<-caught
+		require.NoError(t, holdErr, "open %d", i)
+		require.NotNil(t, holder, "open %d: no holder started", i)
 		require.NoError(t, err, "open %d with an empty memtable", i)
 		require.NoError(t, s.Close())
+		require.NoError(t, holder.Wait())
 	}
 }
