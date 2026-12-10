@@ -15,9 +15,12 @@
 package ledger
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -28,7 +31,8 @@ import (
 )
 
 // missingBoundaryVote is what GetProposals reports for a vote changed within
-// the epoch once the state journal no longer reaches the epoch's start.
+// the epoch whose boundary snapshot did not record its value, once the state
+// journal no longer reaches the epoch's start.
 const missingBoundaryVote = "the value a vote changed within the epoch had " +
 	"when the epoch began, which the state journal no longer reaches"
 
@@ -42,10 +46,10 @@ const missingBoundaryVote = "the value a vote changed within the epoch had " +
 //
 // A proposal's lifecycle slots and each vote's cast, change and removal slots
 // place them before or after the boundary. A vote changed within the epoch
-// carries only its latest value, so its boundary value is read as of the last
-// slot before the epoch; when the state journal no longer reaches that slot
-// the query fails with ErrQueryNotAnswered rather than report the later
-// value.
+// carries only its latest value, so its boundary value is the one the
+// boundary snapshot recorded, or else is read as of the last slot before the
+// epoch; when neither holds it the query fails with ErrQueryNotAnswered
+// rather than report the later value.
 func (ls *LedgerState) queryShelleyGetProposals(
 	ctx context.Context,
 	actionIds []lcommon.GovActionId,
@@ -84,7 +88,12 @@ func (ls *LedgerState) queryShelleyGetProposals(
 		selected = append(selected, proposal)
 		ids = append(ids, id)
 	}
-	votes, err := ls.boundaryVotes(ctx, selected, epoch.StartSlot, txn)
+	votes, err := ls.boundaryVotes(
+		ctx, selected, epoch.StartSlot, txn,
+		func() (*models.GovernanceBoundarySnapshot, error) {
+			return ls.recordedBoundarySnapshot(epoch, at)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -146,13 +155,44 @@ func (ls *LedgerState) boundaryProposals(
 	return out, nil
 }
 
+// recordedBoundarySnapshot returns the boundary snapshot of epoch as the
+// query point at sees it, or nil when none is stored for it.
+func (ls *LedgerState) recordedBoundarySnapshot(
+	epoch models.Epoch,
+	at QueryPoint,
+) (*models.GovernanceBoundarySnapshot, error) {
+	r := ls.governanceBoundaryReader()
+	if r == nil {
+		return nil, nil
+	}
+	var asOf *uint64
+	if at.pinned() {
+		asOf = &at.Slot
+	}
+	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, asOf)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"read governance boundary snapshot of epoch %d: %w",
+			epoch.EpochId, err,
+		)
+	}
+	if !ok || snapshot == nil || snapshot.Epoch != epoch.EpochId {
+		return nil, nil
+	}
+	return snapshot, nil
+}
+
 // boundaryVotes returns the votes on each proposal, keyed by govKey, as they
-// stood when the epoch beginning at slot start began.
+// stood when the epoch beginning at slot start began. A vote changed within
+// the epoch holds only its latest value, so the proposal's votes are those
+// the epoch's boundary snapshot recorded, which boundary returns and is read
+// only for such a vote, or else are read as of the slot before start.
 func (ls *LedgerState) boundaryVotes(
 	ctx context.Context,
 	proposals []*models.GovernanceProposal,
 	start uint64,
 	txn ledgerdb.Txn,
+	boundary func() (*models.GovernanceBoundarySnapshot, error),
 ) (map[string][]*models.GovernanceVote, error) {
 	out := make(map[string][]*models.GovernanceVote, len(proposals))
 	if len(proposals) == 0 {
@@ -187,7 +227,21 @@ func (ls *LedgerState) boundaryVotes(
 			}
 		}
 	}
+	var recorded map[string][]*models.GovernanceVote
+	if len(changed) > 0 {
+		snapshot, err := boundary()
+		if err != nil {
+			return nil, err
+		}
+		if snapshot != nil {
+			recorded = recordedProposalVotes(snapshot.ProposalVotes)
+		}
+	}
 	for key, proposal := range changed {
+		if votes, ok := recorded[key]; ok {
+			out[key] = votes
+			continue
+		}
 		votes, err := ls.ledgerDB().GetGovernanceVotesAtSlot(
 			ctx, proposal.ID, start-1, txn,
 		)
@@ -200,6 +254,83 @@ func (ls *LedgerState) boundaryVotes(
 			return nil, err
 		}
 		out[key] = votes
+	}
+	return out, nil
+}
+
+// recordedProposalVotes keys the votes a boundary snapshot recorded by
+// govKey.
+func recordedProposalVotes(
+	recorded []models.GovernanceBoundaryProposalVotes,
+) map[string][]*models.GovernanceVote {
+	out := make(map[string][]*models.GovernanceVote, len(recorded))
+	for _, proposal := range recorded {
+		votes := make([]*models.GovernanceVote, 0, len(proposal.Votes))
+		for _, vote := range proposal.Votes {
+			votes = append(votes, &models.GovernanceVote{
+				VoterType:          vote.VoterType,
+				VoterCredentialTag: vote.VoterCredentialTag,
+				VoterCredential:    vote.VoterCredential,
+				Vote:               vote.Vote,
+			})
+		}
+		out[govKey(proposal.TxHash, proposal.ActionIndex)] = votes
+	}
+	return out
+}
+
+// boundaryProposalVotes reads the live votes on every live proposal, for a
+// boundary snapshot to record before the boundary changes any of them. It
+// returns nil when no proposal is live.
+func (ls *LedgerState) boundaryProposalVotes(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+) ([]models.GovernanceBoundaryProposalVotes, error) {
+	proposals, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
+	if err != nil {
+		return nil, err
+	}
+	if len(proposals) == 0 {
+		return nil, nil
+	}
+	out := make([]models.GovernanceBoundaryProposalVotes, 0, len(proposals))
+	for _, proposal := range proposals {
+		if proposal == nil {
+			continue
+		}
+		rows, err := ls.governanceVoteRows(
+			txn, proposal.TxHash, proposal.ActionIndex,
+		)
+		if err != nil {
+			return nil, err
+		}
+		// Not nil, so a proposal without votes reads back the same.
+		votes := make([]models.GovernanceBoundaryVote, 0, len(rows))
+		for _, vote := range rows {
+			if vote.DeletedSlot != nil {
+				continue
+			}
+			votes = append(votes, models.GovernanceBoundaryVote{
+				VoterType:          vote.VoterType,
+				VoterCredentialTag: vote.VoterCredentialTag,
+				VoterCredential:    vote.VoterCredential,
+				Vote:               vote.Vote,
+			})
+		}
+		// The set lists votes in no fixed order, and a replayed boundary
+		// must record the same row as the live one.
+		slices.SortFunc(votes, func(a, b models.GovernanceBoundaryVote) int {
+			return cmp.Or(
+				cmp.Compare(a.VoterType, b.VoterType),
+				cmp.Compare(a.VoterCredentialTag, b.VoterCredentialTag),
+				bytes.Compare(a.VoterCredential, b.VoterCredential),
+			)
+		})
+		out = append(out, models.GovernanceBoundaryProposalVotes{
+			TxHash:      proposal.TxHash,
+			ActionIndex: proposal.ActionIndex,
+			Votes:       votes,
+		})
 	}
 	return out, nil
 }

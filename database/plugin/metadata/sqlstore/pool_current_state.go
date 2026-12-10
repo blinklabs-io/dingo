@@ -704,18 +704,25 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 }
 
 // registrationAtSlot answers the at-slot query for the pool: the first stored
-// registration whose effective slot is at or before slot. covered is false
-// when slot precedes the row's horizon, where the newest registration at or
-// before slot may be one the row dropped.
+// registration whose effective slot is at or before slot and, with applied
+// set, whose added slot is too. covered is false when slot precedes the row's
+// horizon, where the newest registration at or before slot may be one the row
+// dropped, and when applied excludes the one registration the row keeps below
+// its horizon, because an older one it dropped may then be the answer.
 func (p poolCurrentPool) registrationAtSlot(
 	slot uint64,
+	applied bool,
 ) (id uint, found bool, covered bool) {
 	if slot < p.horizon {
 		return 0, false, false
 	}
 	for i := range p.registrations {
-		if p.registrations[i].effectiveSlot <= slot {
-			return p.registrations[i].id, true, true
+		reg := p.registrations[i]
+		if reg.effectiveSlot <= slot && (!applied || reg.addedSlot <= slot) {
+			return reg.id, true, true
+		}
+		if reg.effectiveSlot < p.horizon {
+			return 0, false, false
 		}
 	}
 	return 0, false, true
@@ -729,6 +736,27 @@ func (p poolCurrentPool) registrationAtSlot(
 func (s *Store) GetPoolRegistrationsAtSlot(
 	poolKeyHashes []lcommon.PoolKeyHash,
 	slot uint64,
+	txn types.Txn,
+) ([]models.PoolRegistration, error) {
+	return s.getPoolRegistrationsAtSlot(poolKeyHashes, slot, false, txn)
+}
+
+// GetPoolRegistrationsAppliedAtSlot is GetPoolRegistrationsAtSlot over the
+// registrations also added at or before slot: a Leios closure's registration
+// takes effect at its context slot but is not in the ledger as of a slot
+// before the one it was applied at.
+func (s *Store) GetPoolRegistrationsAppliedAtSlot(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	slot uint64,
+	txn types.Txn,
+) ([]models.PoolRegistration, error) {
+	return s.getPoolRegistrationsAtSlot(poolKeyHashes, slot, true, txn)
+}
+
+func (s *Store) getPoolRegistrationsAtSlot(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	slot uint64,
+	applied bool,
 	txn types.Txn,
 ) ([]models.PoolRegistration, error) {
 	if len(poolKeyHashes) == 0 {
@@ -757,7 +785,7 @@ func (s *Store) GetPoolRegistrationsAtSlot(
 			if !ok {
 				continue
 			}
-			id, found, covered := state.registrationAtSlot(slot)
+			id, found, covered := state.registrationAtSlot(slot, applied)
 			switch {
 			case !covered:
 				fallback = append(fallback, poolKeyHash)
@@ -772,7 +800,7 @@ func (s *Store) GetPoolRegistrationsAtSlot(
 	}
 	if len(fallback) > 0 {
 		rest, err := s.getPoolRegistrationsAtSlotFromHistory(
-			fallback, slot, txn,
+			fallback, slot, applied, txn,
 		)
 		if err != nil {
 			return nil, err

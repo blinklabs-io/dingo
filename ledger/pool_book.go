@@ -301,17 +301,27 @@ func poolActiveAt(events []PoolEvent, slot, epoch uint64) bool {
 }
 
 // poolActiveEffectiveAt is the active-pool rule of the metadata store's
-// activePoolKeyHashesAtSlotCTE (sqlstore/pool.go:2539): over the events whose
-// effective slot is at or before slot (<=, lines 2557 and 2574), the newest
-// registration in effective order is active when no retirement follows it in
-// that order or the newest retirement is for an epoch after epoch.
-func poolActiveEffectiveAt(events []PoolEvent, slot, epoch uint64) bool {
+// activePoolKeyHashesAtSlotCTE: over the events whose effective slot is at or
+// before slot, the newest registration in effective order is active when no
+// retirement follows it in that order or the newest retirement is for an
+// epoch after epoch. With applied set it is activePoolKeyHashesAppliedAtSlotCTE,
+// which also leaves out the events applied after slot: a Leios closure's
+// certificate takes effect at its context slot but is not in the ledger as of
+// a slot before the one it was applied at.
+func poolActiveEffectiveAt(
+	events []PoolEvent,
+	slot, epoch uint64,
+	applied bool,
+) bool {
 	var reg, ret *PoolEvent
 	ordered := byEffectiveSlot(events)
 	for i := range ordered {
 		e := &ordered[i]
 		if e.effective() > slot {
 			break
+		}
+		if applied && e.Slot > slot {
+			continue
 		}
 		if e.Registration != nil {
 			reg = e
@@ -580,10 +590,13 @@ func (b *poolBook) keyActive(
 
 // activeAt is the active pools at slot with retirements compared against
 // epoch.
-func (b *poolBook) activeAt(slot, epoch uint64) ([][]byte, error) {
+func (b *poolBook) activeAt(
+	slot, epoch uint64,
+	applied bool,
+) ([][]byte, error) {
 	out := [][]byte{}
 	err := b.withEvents(func(pool []byte, events []PoolEvent) error {
-		if poolActiveEffectiveAt(events, slot, epoch) {
+		if poolActiveEffectiveAt(events, slot, epoch, applied) {
 			out = append(out, pool)
 		}
 		return nil
@@ -600,7 +613,7 @@ func (b *poolBook) active() ([][]byte, error) {
 	if !ok {
 		return [][]byte{}, nil
 	}
-	return b.activeAt(math.MaxUint64, cur)
+	return b.activeAt(math.MaxUint64, cur, false)
 }
 
 // activeAtSlot is GetActivePoolKeyHashesAtSlot.
@@ -613,7 +626,7 @@ func (b *poolBook) activeAtSlot(slot uint64) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.activeAt(slot, epoch)
+	return b.activeAt(slot, epoch, true)
 }
 
 // relays is GetActivePoolRelays: the relays of each active pool's newest

@@ -319,6 +319,20 @@ func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool,
 	return r, err == nil, err
 }
 
+// AccountRowKey is the key of the account of (tag, key).
+func AccountRowKey(tag uint8, key []byte) []byte {
+	return accountKey(tag, key)
+}
+
+// DecodeAccountRow decodes the account row of key k, as AccountRowKey builds
+// it, and value v.
+func DecodeAccountRow(k, v []byte) (AccountRow, error) {
+	if len(k) < 1 || k[0] != AccountTag {
+		return AccountRow{}, errMalformedAccount
+	}
+	return decodeAccount(k[1:], v)
+}
+
 // AccountsAt calls fn with every account, active or not, as a rollback to
 // slot would leave it, in no particular order. It walks the state journal
 // once, however many accounts there are.

@@ -54,6 +54,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
 const (
@@ -9594,23 +9595,47 @@ type boundaryReplay struct {
 }
 
 // saveBoundarySnapshot hands the boundary snapshot RATIFY produced to the
-// live UTxO set, or to replay when the rollover is a boundary replay.
+// live UTxO set, or to replay when the rollover is a boundary replay. dreps
+// are the DRep registrations the boundary's pulser captured and votes the
+// votes on each pending proposal, both read before the boundary changed
+// anything; nil records none.
 func (ls *LedgerState) saveBoundarySnapshot(
 	replay *boundaryReplay,
 	validationOnly bool,
+	dreps olocalstatequery.DRepStateResult,
+	votes []models.GovernanceBoundaryProposalVotes,
 ) func(context.Context, *models.GovernanceBoundarySnapshot, ledgerdb.Txn) error {
 	return func(
 		_ context.Context,
 		snapshot *models.GovernanceBoundarySnapshot,
 		txn ledgerdb.Txn,
 	) error {
-		if replay != nil {
-			replay.snapshot = snapshot
-			return nil
-		}
-		if validationOnly {
+		if validationOnly && replay == nil {
 			// Validation discards its transaction, so the row is never
 			// retained.
+			return nil
+		}
+		if snapshot != nil && dreps != nil &&
+			snapshot.DormantDRepEpochs != nil {
+			enc, ok, err := encodePulserDRepState(
+				dreps, *snapshot.DormantDRepEpochs,
+			)
+			if err != nil {
+				return fmt.Errorf("encode boundary DRep state: %w", err)
+			}
+			if ok {
+				recorded := *snapshot
+				recorded.DRepState = enc
+				snapshot = &recorded
+			}
+		}
+		if snapshot != nil && votes != nil {
+			recorded := *snapshot
+			recorded.ProposalVotes = votes
+			snapshot = &recorded
+		}
+		if replay != nil {
+			replay.snapshot = snapshot
 			return nil
 		}
 		// The row reaches the set after the commit, under the ledger
@@ -10174,6 +10199,29 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			"sum donations for epoch %d: %w", currentEpoch.EpochId, err,
 		)
 	}
+	// GetGovState answers with the DRep registrations and the votes the
+	// pulser captured for the whole epoch, but the UTxO set's journal stops
+	// reaching the slot before the boundary k blocks in, so they are read
+	// now, before governance extends the dormant expiries or removes a
+	// vote.
+	var (
+		pulserDReps olocalstatequery.DRepStateResult
+		pulserVotes []models.GovernanceBoundaryProposalVotes
+	)
+	if (!validationOnly || replay != nil) &&
+		currentEra.Id >= eras.ConwayEraDesc.Id {
+		reply, err := ls.queryShelleyDRepState(ctx, nil, QueryPoint{}, txn)
+		if err == nil {
+			pulserDReps, err = drepStateFromReply(reply)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read boundary DRep state: %w", err)
+		}
+		pulserVotes, err = ls.boundaryProposalVotes(ctx, txn)
+		if err != nil {
+			return nil, fmt.Errorf("read boundary votes: %w", err)
+		}
+	}
 	var govOut *governance.EpochOutput
 	if err := timePhase(
 		currentEpoch.EpochId+1, "governance", func() error {
@@ -10195,7 +10243,9 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 				BoundarySPOStateDeferred: snapDeferred || validationOnly ||
 					currentEra.Id >= eras.DijkstraEraDesc.Id,
 				PendingTreasuryDonations: pendingDonations,
-				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay, validationOnly),
+				SaveBoundarySnapshot: ls.saveBoundarySnapshot(
+					replay, validationOnly, pulserDReps, pulserVotes,
+				),
 			})
 			return err
 		},
