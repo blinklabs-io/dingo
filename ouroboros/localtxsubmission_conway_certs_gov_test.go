@@ -480,6 +480,60 @@ func TestLocalTxSubmissionRejectReason_ConwayWithdrawalsByVersion(
 	)))
 }
 
+// LEDGER reports withdrawal accounts with no DRep delegation as
+// ConwayWdrlNotDelegatedToDRep (4), a list of their key hashes in withdrawal
+// map order, before the withdrawals that do not drain their accounts at 8
+// and 9 from protocol version 11, and before CERTS at 10.
+func TestLocalTxSubmissionRejectReason_ConwayUndelegatedWithdrawals(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 28) }
+	mainnetKey, mainnetKeyRaw := ledgerTestRawAddress(t, []byte{0xe1}, hash(0x01))
+	unregistered, unregisteredRaw := ledgerTestRawAddress(t, []byte{0xe0}, hash(0x05))
+	incomplete, incompleteRaw := ledgerTestRawAddress(t, []byte{0xe0}, hash(0x04))
+	detail := func(major uint, missing bool) error {
+		e := &eras.WithdrawalsError{
+			ProtocolMajor: major,
+			NotDelegated:  []lcommon.Address{mainnetKey, unregistered, incomplete},
+			Err:           conway.WithdrawalNotDelegatedToDRepError{},
+		}
+		if missing {
+			e.Missing = []eras.Withdrawal{
+				{Account: mainnetKey, Amount: 10},
+				{Account: unregistered, Amount: 0},
+			}
+			e.Incomplete = []eras.IncompleteWithdrawal{
+				{Account: incomplete, Amount: 1, Balance: 500},
+			}
+			e.Err = shelley.WithdrawalFromUnregisteredRewardAccountError{}
+		}
+		return fmt.Errorf("conway utxo validation rule 51: %w", e)
+	}
+	notDelegated := []any{4, []any{hash(0x04), hash(0x05), hash(0x01)}}
+	assert.Equal(t, ledgerTestExpectedWire(
+		t,
+		notDelegated,
+		[]any{8, ledgerTestRawMap(t, unregisteredRaw, 0, mainnetKeyRaw, 10)},
+		[]any{9, ledgerTestRawMap(t, incompleteRaw, []any{1, 500})},
+	), ledgerTestRejectionWire(t, detail(11, true)))
+	assert.Equal(t, ledgerTestExpectedWire(
+		t,
+		notDelegated,
+		[]any{2, []any{0, ledgerTestRawMap(
+			t,
+			incompleteRaw, 1,
+			unregisteredRaw, 0,
+			mainnetKeyRaw, 10,
+		)}},
+	), ledgerTestRejectionWire(t, detail(10, true)))
+	assert.Equal(
+		t,
+		ledgerTestExpectedWire(t, notDelegated),
+		ledgerTestRejectionWire(t, detail(11, false)),
+	)
+}
+
 // GOV reports a network mismatch per proposal: the return account at 2 and
 // the offending withdrawal accounts of a treasury withdrawal at 3, each with
 // the ledger's network. A failure about one proposal carries its governance
@@ -641,6 +695,33 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 				},
 			},
 			expected: ledgerTestUtxow(10, []any{[]any{[]any{3, account}, script[:]}}),
+		},
+		"no redeemer": {
+			cause: &eras.NoRedeemerError{
+				Tag:  lcommon.RedeemerTagMint,
+				Item: script[:],
+				Err: lcommon.MissingRedeemerForScriptError{
+					ScriptHash: lcommon.ScriptHash(script),
+					Tag:        lcommon.RedeemerTagMint,
+				},
+			},
+			// UTXOS CollectErrors (1) holding NoRedeemer (0) with the
+			// purpose's tag and item.
+			expected: ledgerTestUtxo(0, []any{1, []any{[]any{0, []any{1, script[:]}}}}),
+		},
+		"unspendable without datum hash": {
+			cause: &eras.UnspendableNoDatumHashError{
+				Inputs: []lcommon.TransactionInput{
+					ledgerTestTxIn(0x02, 0), ledgerTestTxIn(0x01, 3),
+				},
+				Err: lcommon.MissingDatumForSpendingScriptError{
+					ScriptHash: lcommon.ScriptHash(script),
+					Input:      ledgerTestTxIn(0x01, 3),
+				},
+			},
+			expected: ledgerTestUtxow(14, ledgerTestSet(
+				ledgerTestTxInWire(0x01, 3), ledgerTestTxInWire(0x02, 0),
+			)),
 		},
 		"supplemental datums": {
 			cause: &eras.SupplementalDatumsError{

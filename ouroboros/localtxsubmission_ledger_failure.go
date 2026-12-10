@@ -73,6 +73,21 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			), true, nil
 		}
 	}
+	if e, ok := errors.AsType[*eras.NoRedeemerError](cause); ok {
+		return conwayUtxosFailure([]any{
+			conwayUtxosCollectErrors,
+			ledgerList([]any{[]any{
+				collectErrorNoRedeemer,
+				[]any{uint(e.Tag), e.Item},
+			}}),
+		}), true, nil
+	}
+	if e, ok := errors.AsType[*eras.UnspendableNoDatumHashError](cause); ok {
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowUnspendableUTxONoDatumHash,
+			ledgerSet(sortedTxIns(e.Inputs)),
+		), true, nil
+	}
 	if e, ok := errors.AsType[*eras.MissingRedeemerError](cause); ok {
 		if missing, ok := errorValue[lcommon.MissingRedeemerForScriptError](e.Err); ok {
 			// [(PlutusPurpose AsItem, ScriptHash)]: the purpose is its tag
@@ -660,6 +675,7 @@ func datumHashItems(hashes []lcommon.Blake2b256) []any {
 // Cardano/Ledger/Plutus/TxInfo.hs (TxOutSource).
 const (
 	conwayUtxosCollectErrors              = 1
+	collectErrorNoRedeemer                = 0
 	collectErrorBadTranslation            = 3
 	conwayContextBabbageContextError      = 8
 	conwayContextTreasuryDonation         = 14

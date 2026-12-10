@@ -243,6 +243,7 @@ func ValidateTxConway(
 			})
 		}
 	}
+	failures = missingRedeemerFailures(failures)
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
 		failures = append(failures, failure)
 	}

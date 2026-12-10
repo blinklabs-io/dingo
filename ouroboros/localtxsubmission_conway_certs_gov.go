@@ -126,14 +126,10 @@ func conwayCertsGovFailure(cause error) (any, bool, error) {
 		return []any{conwayLedgerGovFailure, failure}, true, nil
 	}
 	if e, ok := errorValue[conway.WithdrawalNotDelegatedToDRepError](cause); ok {
-		keyHash, ok := e.RewardAddress.StakingPayload().(lcommon.AddressPayloadKeyHash)
-		if !ok {
-			return nil, false, nil
-		}
-		return []any{
-			conwayLedgerWdrlNotDelegatedToDRep,
-			[]any{keyHash.Hash.Bytes()},
-		}, true, nil
+		failure, ok := conwayWdrlNotDelegatedToDRep(
+			[]lcommon.Address{e.RewardAddress},
+		)
+		return failure, ok, nil
 	}
 	if e, ok := errorValue[lcommon.MissingScriptWitnessesError](cause); ok {
 		return conwayUtxowFailure(
@@ -196,8 +192,28 @@ func conwayStakeDepositFailure(cause error) ([]any, bool) {
 	), true
 }
 
+// conwayWdrlNotDelegatedToDRep encodes ConwayWdrlNotDelegatedToDRep: the key
+// hashes of the withdrawal accounts with no DRep delegation, as a list in
+// the withdrawal map's account order with one entry per account, so a
+// credential withdrawn through two network forms appears twice.
+func conwayWdrlNotDelegatedToDRep(accounts []lcommon.Address) ([]any, bool) {
+	accounts = slices.Clone(accounts)
+	slices.SortStableFunc(accounts, compareRewardAccount)
+	hashes := make([]any, 0, len(accounts))
+	for _, account := range accounts {
+		keyHash, ok := account.StakingPayload().(lcommon.AddressPayloadKeyHash)
+		if !ok {
+			return nil, false
+		}
+		hashes = append(hashes, keyHash.Hash.Bytes())
+	}
+	return []any{conwayLedgerWdrlNotDelegatedToDRep, ledgerList(hashes)}, true
+}
+
 // conwayWithdrawalsFailure encodes withdrawals that do not drain their
-// accounts. Withdrawals is a map keyed by account address in its Ord order.
+// accounts, after the accounts with no DRep delegation, which LEDGER checks
+// first (conwayLedgerTransition in Conway/Rules/Ledger.hs). Withdrawals is a
+// map keyed by account address in its Ord order.
 func conwayWithdrawalsFailure(e *eras.WithdrawalsError) (any, bool, error) {
 	type entry struct {
 		account lcommon.Address
@@ -217,6 +233,14 @@ func conwayWithdrawalsFailure(e *eras.WithdrawalsError) (any, bool, error) {
 		}
 		return ledgerMap(pairs)
 	}
+	var failures ledgerFailures
+	if len(e.NotDelegated) > 0 {
+		failure, ok := conwayWdrlNotDelegatedToDRep(e.NotDelegated)
+		if !ok {
+			return nil, false, nil
+		}
+		failures = append(failures, failure)
+	}
 	missing := make([]entry, 0, len(e.Missing))
 	for _, w := range e.Missing {
 		missing = append(missing, entry{w.Account, w.Amount})
@@ -227,16 +251,21 @@ func conwayWithdrawalsFailure(e *eras.WithdrawalsError) (any, bool, error) {
 		for _, w := range e.Incomplete {
 			missing = append(missing, entry{w.Account, w.Amount})
 		}
-		withdrawals, err := encode(missing)
-		if err != nil {
-			return nil, true, err
+		if len(missing) > 0 {
+			withdrawals, err := encode(missing)
+			if err != nil {
+				return nil, true, err
+			}
+			failures = append(failures, []any{
+				conwayLedgerCertsFailure,
+				[]any{conwayCertsWithdrawalsNotInRewards, withdrawals},
+			})
 		}
-		return []any{
-			conwayLedgerCertsFailure,
-			[]any{conwayCertsWithdrawalsNotInRewards, withdrawals},
-		}, true, nil
+		if len(failures) == 0 {
+			return nil, false, nil
+		}
+		return failures, true, nil
 	}
-	var failures ledgerFailures
 	if len(missing) > 0 {
 		withdrawals, err := encode(missing)
 		if err != nil {

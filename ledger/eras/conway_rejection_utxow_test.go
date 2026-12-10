@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"errors"
 	"maps"
 	"math/big"
 	"testing"
@@ -335,4 +336,134 @@ func rejectionTestScriptOutput(
 	out, err := babbage.NewBabbageTransactionOutputFromCbor(raw)
 	require.NoError(t, err)
 	return out
+}
+
+// A Plutus mint with no redeemer fails twice in the ledger: UTXOW reports
+// MissingRedeemers once (hasExactSetOfRedeemers in Alonzo/Rules/Utxow.hs),
+// and UTXOS, collecting the script inputs, reports NoRedeemer for the same
+// purpose (scriptsWithContextFromLedgerTxInfoWithResult in
+// Alonzo/Plutus/Evaluate.hs). Two gouroboros rules find the missing redeemer.
+func TestValidateTxConwayReportsMissingRedeemerOnceAndNoRedeemer(t *testing.T) {
+	t.Parallel()
+	plutusScript := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	policy := plutusScript.Hash()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{},
+			2: uint64(200_000),
+			9: map[cbor.ByteString]map[cbor.ByteString]int64{
+				cbor.NewByteString(policy[:]): {
+					cbor.NewByteString([]byte("tok")): 1,
+				},
+			},
+		},
+		map[uint]any{7: []any{[]byte(plutusScript)}},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	err = ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
+	require.Error(t, err)
+	var (
+		missing       []*MissingRedeemerError
+		noRedeemer    *NoRedeemerError
+		missingIdx    = -1
+		noRedeemerIdx = -1
+	)
+	for idx, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if m, ok := errors.AsType[*MissingRedeemerError](joined); ok {
+			missing = append(missing, m)
+			missingIdx = idx
+		}
+		if n, ok := errors.AsType[*NoRedeemerError](joined); ok {
+			require.Nil(t, noRedeemer, "NoRedeemer reported twice: %v", err)
+			noRedeemer = n
+			noRedeemerIdx = idx
+		}
+	}
+	require.Len(t, missing, 1, "missing redeemers: %v", err)
+	assert.Equal(t, lcommon.RedeemerTagMint, missing[0].Tag)
+	assert.Equal(t, policy.Bytes(), missing[0].Item)
+	require.NotNil(t, noRedeemer, "no NoRedeemer collect failure: %v", err)
+	assert.Equal(t, lcommon.RedeemerTagMint, noRedeemer.Tag)
+	assert.Equal(t, missing[0].Item, noRedeemer.Item)
+	assert.Greater(t, noRedeemerIdx, missingIdx, "UTXOS reports after UTXOW")
+}
+
+// A Plutus V1 or V2 script output with neither a datum nor a datum hash
+// cannot be spent: UTXOW reports the input as UnspendableUTxONoDatumHash
+// (missingRequiredDatums in Alonzo/Rules/Utxow.hs). A V3 script needs no
+// datum.
+func TestValidateTxConwayReportsUnspendableNoDatumHash(t *testing.T) {
+	t.Parallel()
+	datum, err := cbor.Encode(uint64(1))
+	require.NoError(t, err)
+	tests := map[string]struct {
+		script    lcommon.Script
+		witnesses map[uint]any
+		want      bool
+	}{
+		"plutus v1": {
+			script: lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x01}),
+			want:   true,
+		},
+		"plutus v2": {
+			script: lcommon.PlutusV2Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x02}),
+			want:   true,
+		},
+		"plutus v3": {
+			script: lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x03}),
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var witnessKey uint
+			var scriptBytes []byte
+			switch s := tc.script.(type) {
+			case lcommon.PlutusV1Script:
+				witnessKey, scriptBytes = 3, s
+			case lcommon.PlutusV2Script:
+				witnessKey, scriptBytes = 6, s
+			case lcommon.PlutusV3Script:
+				witnessKey, scriptBytes = 7, s
+			}
+			spent := rejectionTestInput(0x01)
+			ls := newMockLedgerState()
+			ls.addUtxo(spent, rejectionTestScriptOutput(t, tc.script.Hash()))
+			raw, err := cbor.Encode([]any{
+				map[uint]any{
+					0: rejectionTestInputSet(spent),
+					1: []any{},
+					2: uint64(200_000),
+				},
+				map[uint]any{
+					witnessKey: []any{scriptBytes},
+					4:          []any{cbor.RawMessage(datum)},
+				},
+				true,
+				nil,
+			})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			err = ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
+			require.Error(t, err)
+			var unspendable *UnspendableNoDatumHashError
+			if !tc.want {
+				assert.False(t, errors.As(err, &unspendable), "%v", err)
+				return
+			}
+			require.ErrorAs(t, err, &unspendable)
+			require.Len(t, unspendable.Inputs, 1)
+			assert.Equal(t, spent.String(), unspendable.Inputs[0].String())
+		})
+	}
 }

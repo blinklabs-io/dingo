@@ -90,6 +90,32 @@ type MissingRedeemerError struct {
 func (e *MissingRedeemerError) Error() string { return e.Err.Error() }
 func (e *MissingRedeemerError) Unwrap() error { return e.Err }
 
+// NoRedeemerError is the failure the UTXOS rule reports, collecting the
+// inputs of the transaction's Plutus scripts, for a script purpose with no
+// redeemer. Tag and Item name the purpose as MissingRedeemerError does. Err
+// is the rule failure that found the redeemer missing.
+type NoRedeemerError struct {
+	Tag  lcommon.RedeemerTag
+	Item any
+	Err  error
+}
+
+func (e *NoRedeemerError) Error() string {
+	return "collect Plutus script inputs: no redeemer: " + e.Err.Error()
+}
+func (e *NoRedeemerError) Unwrap() error { return e.Err }
+
+// UnspendableNoDatumHashError is a Conway witness failure carrying every
+// spent input locked by a Plutus V1 or V2 script whose output has neither a
+// datum nor a datum hash. Err is the rule's own failure.
+type UnspendableNoDatumHashError struct {
+	Inputs []lcommon.TransactionInput
+	Err    error
+}
+
+func (e *UnspendableNoDatumHashError) Error() string { return e.Err.Error() }
+func (e *UnspendableNoDatumHashError) Unwrap() error { return e.Err }
+
 // missingRedeemerDetail names the purpose item of the upstream
 // required-redeemer rule's failure, which carries only its redeemer key. It
 // reruns dingo's own required-redeemer check and keeps the item only when
@@ -125,6 +151,103 @@ func missingRedeemerDetail(
 		return err
 	}
 	return &MissingRedeemerError{Tag: found.Tag, Item: found.Item, Err: err}
+}
+
+// missingRedeemerFailures reports each missing redeemer once, at the later
+// of the ranks it was found at, since two gouroboros rules find it and the
+// ledger reports it once, after the datum checks (hasExactSetOfRedeemers in
+// Alonzo/Rules/Utxow.hs). For each it adds the NoRedeemer failure UTXOS
+// reports collecting the script's inputs (scriptsWithContextFromLedgerTxInfo
+// in Alonzo/Plutus/Evaluate.hs), ranked with the other collect failures.
+func missingRedeemerFailures(
+	failures []rankedRuleFailure,
+) []rankedRuleFailure {
+	type redeemerKey struct {
+		key    lcommon.RedeemerKey
+		script lcommon.ScriptHash
+	}
+	seen := map[redeemerKey]int{}
+	ret := make([]rankedRuleFailure, 0, len(failures))
+	var collect []rankedRuleFailure
+	for _, failure := range failures {
+		missing, ok := errors.AsType[*MissingRedeemerError](failure.err)
+		if !ok {
+			ret = append(ret, failure)
+			continue
+		}
+		rule, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](
+			missing.Err,
+		)
+		if !ok {
+			ret = append(ret, failure)
+			continue
+		}
+		key := redeemerKey{
+			key:    lcommon.RedeemerKey{Tag: rule.Tag, Index: rule.Index},
+			script: rule.ScriptHash,
+		}
+		if idx, dup := seen[key]; dup {
+			if failure.rank > ret[idx].rank {
+				ret[idx] = failure
+			}
+			continue
+		}
+		seen[key] = len(ret)
+		ret = append(ret, failure)
+		collect = append(collect, rankedRuleFailure{
+			rank: conwayRuleIdRank(
+				lcommon.UtxoValidationRuleInlineDatumsWithPlutusV1,
+			),
+			err: &NoRedeemerError{
+				Tag:  missing.Tag,
+				Item: missing.Item,
+				Err:  rule,
+			},
+		})
+	}
+	return append(ret, collect...)
+}
+
+// unspendableNoDatumHashDetail collects the spent inputs that
+// missingRequiredDatums (Alonzo/Rules/Utxow.hs) reports as
+// UnspendableUTxONoDatumHash: those locked by a provided Plutus V1 or V2
+// script whose output has neither a datum nor a datum hash. The rule stops at
+// the first such input, or reports a datum hash with no witness datum, which
+// is a different failure; it returns err unchanged when no input qualifies.
+func unspendableNoDatumHashDetail(
+	err error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error {
+	if ls == nil {
+		return err
+	}
+	scriptInputs, resolveErr := resolveConwayScriptInputs(tx, ls, false)
+	if resolveErr != nil {
+		return err
+	}
+	var inputs []lcommon.TransactionInput
+	for _, utxo := range scriptInputs.resolvedInputs {
+		if utxo.Output == nil {
+			return err
+		}
+		if utxo.Output.Address().Type()&lcommon.AddressTypeScriptBit == 0 ||
+			utxo.Output.Datum() != nil || utxo.Output.DatumHash() != nil {
+			continue
+		}
+		spending := script.ScriptPurposeSpending{Input: utxo}
+		version, isPlutus := lcommon.PlutusScriptVersion(
+			scriptInputs.scripts[spending.ScriptHash()],
+		)
+		// PlutusScriptVersion counts from 0 for V1.
+		if isPlutus && version <= 1 {
+			inputs = append(inputs, utxo.Id)
+		}
+	}
+	if len(inputs) == 0 {
+		return err
+	}
+	return &UnspendableNoDatumHashError{Inputs: inputs, Err: err}
 }
 
 // rawItem returns an item's encoding as submitted, or nil when it has none.

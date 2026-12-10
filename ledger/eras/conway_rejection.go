@@ -131,13 +131,16 @@ type IncompleteWithdrawal struct {
 
 // WithdrawalsError is a Conway withdrawal failure carrying every withdrawal
 // the ledger rejects: Missing ones name an account that is not registered on
-// the ledger's network, Incomplete ones do not drain their account.
-// ProtocolMajor is the version the rule judged them under, which decides the
-// rule that reports them. Err is the rule's own failure.
+// the ledger's network, Incomplete ones do not drain their account, and
+// NotDelegated holds, in no particular order, the key-hash accounts whose
+// credential has no DRep delegation, which the ledger rejects from protocol
+// version 10 to 11. ProtocolMajor is the version the rule judged them under,
+// which decides the rule that reports them. Err is the rule's own failure.
 type WithdrawalsError struct {
 	ProtocolMajor uint
 	Missing       []Withdrawal
 	Incomplete    []IncompleteWithdrawal
+	NotDelegated  []lcommon.Address
 	Err           error
 }
 
@@ -190,6 +193,9 @@ func conwayRuleFailureDetail(
 	}
 	if _, ok := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](err); ok {
 		return supplementalDatumsDetail(err, tx, ls)
+	}
+	if _, ok := errors.AsType[lcommon.MissingDatumForSpendingScriptError](err); ok {
+		return unspendableNoDatumHashDetail(err, tx, ls)
 	}
 	if e, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](err); ok {
 		return missingRedeemerDetail(err, e, tx, ls)
@@ -252,6 +258,9 @@ func scriptIntegrityPreimage(
 
 func isWithdrawalFailure(err error) bool {
 	if _, ok := errors.AsType[shelley.WithdrawalFromUnregisteredRewardAccountError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[conway.WithdrawalNotDelegatedToDRepError](err); ok {
 		return true
 	}
 	_, ok := errors.AsType[shelley.IncorrectWithdrawalAmountError](err)
@@ -345,10 +354,53 @@ func withdrawalsDetail(
 			})
 		}
 	}
-	if len(detail.Missing) == 0 && len(detail.Incomplete) == 0 {
+	detail.NotDelegated = undelegatedWithdrawals(tx, ls, protocolMajor)
+	if len(detail.Missing) == 0 && len(detail.Incomplete) == 0 &&
+		len(detail.NotDelegated) == 0 {
 		return err
 	}
 	return detail
+}
+
+// undelegatedWithdrawals returns the key-hash withdrawal accounts whose
+// credential has no DRep delegation, which validateWithdrawalsDelegated
+// (Conway/Rules/Ledger.hs) rejects whether or not the withdrawal itself is
+// valid; the gouroboros rule checks them only once the withdrawals pass. An
+// unregistered credential has no delegation. The check matches the account
+// by credential alone, so it ignores the address's network. It returns none
+// when the ledger state cannot answer the delegation query.
+func undelegatedWithdrawals(
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	protocolMajor uint,
+) []lcommon.Address {
+	if protocolMajor < lcommon.ProtocolVersionPlomin ||
+		protocolMajor >= lcommon.ProtocolVersionDijkstra {
+		return nil
+	}
+	var (
+		state lcommon.DRepDelegationState
+		ret   []lcommon.Address
+	)
+	for addr := range tx.Withdrawals() {
+		cred, ok := addr.StakeCredential()
+		if !ok || cred.CredType != lcommon.CredentialTypeAddrKeyHash {
+			continue
+		}
+		if state == nil {
+			if state, ok = lcommon.DRepDelegationStateFor(ls); !ok {
+				return nil
+			}
+		}
+		delegation, err := state.DRepDelegation(cred)
+		if err != nil {
+			return nil
+		}
+		if delegation == nil {
+			ret = append(ret, *addr)
+		}
+	}
+	return ret
 }
 
 // isCertificateDepositFailure reports a wrong certificate deposit or refund.
