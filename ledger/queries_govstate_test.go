@@ -194,8 +194,8 @@ func TestQueryShelleyGovStateNoConfidenceReportsNoCommittee(t *testing.T) {
 }
 
 // TestQueryShelleyGovStateRefusesPinnedPointWithoutEpochRecord pins that a
-// point behind the tip no epoch record covers is refused as unavailable
-// historical state.
+// pinned point no epoch record covers is refused as unavailable historical
+// state.
 func TestQueryShelleyGovStateRefusesPinnedPointWithoutEpochRecord(
 	t *testing.T,
 ) {

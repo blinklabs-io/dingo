@@ -185,8 +185,26 @@ func TestQueryShelleyConstitutionAnswersAcquiredPointBehindTheTip(
 		ratify.EnactState.Constitution.Anchor.Url,
 	)
 
-	_, err = g.ls.queryShelleyFuturePParams(ctx, g.point, nil)
+	// Only the tip's boundary recorded a parameter update for the next
+	// epoch, so the acquired point has none.
+	update, err := cbor.Encode([]any{uint64(1), uint64(7)})
 	require.NoError(t, err)
+	dormant := uint64(0)
+	require.NoError(t, g.ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch:             2,
+			BoundarySlot:      200,
+			DormantDRepEpochs: &dormant,
+			FuturePParams:     update,
+		},
+		nil,
+	))
+	future, err := g.ls.queryShelleyFuturePParams(ctx, g.point, nil)
+	require.NoError(t, err)
+	require.Equal(t, []any{[]any{}}, future)
+	future, err = g.ls.queryShelleyFuturePParams(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []any{[]any{cbor.RawMessage{0x07}}}, future)
 }
 
 // TestQueryShelleyGovStateAnswersAcquiredPointBehindTheTip pins GetGovState
@@ -431,6 +449,9 @@ func TestQueryShelleyGovStateReadsDormancyAtAcquiredPoint(t *testing.T) {
 		{Slot: 250, Epochs: 0},
 	}})
 
+	// A proposal live where the counter is read leaves the streak unknown
+	// and refuses the query, so answering at all shows the proposal
+	// submitted since is not counted.
 	reply, err := g.ls.queryShelleyGovState(
 		t.Context(), QueryPoint{Slot: 110, Hash: hash}, nil,
 	)
