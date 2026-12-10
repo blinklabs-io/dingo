@@ -2411,6 +2411,15 @@ type MetadataStore interface {
 		types.Txn,
 	) (map[string]uint64, uint64, error)
 
+	// CountPoolBlocksByPoolInSlotRange is CountPoolBlocksInSlotRange without
+	// the total over every pool.
+	CountPoolBlocksByPoolInSlotRange(
+		[]lcommon.PoolKeyHash,
+		uint64, // startSlot
+		uint64, // endSlot
+		types.Txn,
+	) (map[string]uint64, error)
+
 	// GetPools retrieves pools by key hash in batch.
 	GetPools(
 		[]lcommon.PoolKeyHash,

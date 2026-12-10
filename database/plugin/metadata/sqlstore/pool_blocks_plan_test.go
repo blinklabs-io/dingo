@@ -15,8 +15,11 @@
 package sqlstore
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -74,4 +77,43 @@ FROM block_nonce WHERE id <= 2000`,
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
 	require.Equal(t, want, hashes)
+}
+
+// A pool's lifetime block count reads only that pool's index range. The
+// network-wide total CountPoolBlocksInSlotRange also returns ranges the slot
+// index over every block ever minted, which the pool detail never uses.
+func TestCountPoolBlocksByPoolSkipsNetworkTotal(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	pool := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x01}, 28))
+	other := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x02}, 28))
+	for slot := uint64(1); slot <= 9; slot++ {
+		issuer := pool
+		if slot%3 == 0 {
+			issuer = other
+		}
+		require.NoError(t, store.UpdatePoolOpCertSequence(issuer, 1, slot, nil))
+	}
+	missing := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x03}, 28))
+	pools := []lcommon.PoolKeyHash{pool, missing}
+
+	want, total, err := store.CountPoolBlocksInSlotRange(pools, 2, 8, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), total)
+	require.Equal(t, map[string]uint64{
+		string(pool.Bytes()): 5, string(missing.Bytes()): 0,
+	}, want)
+
+	mark := len(recorder.snapshot())
+	got, err := store.CountPoolBlocksByPoolInSlotRange(pools, 2, 8, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	var statements []string
+	for _, s := range recorder.snapshot()[mark:] {
+		if strings.Contains(s, "FROM pool_opcert_sequence") {
+			statements = append(statements, s)
+		}
+	}
+	require.Len(t, statements, 1, "expected only the per-pool count")
+	require.Contains(t, statements[0], "pool_key_hash IN")
 }

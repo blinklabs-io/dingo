@@ -1749,6 +1749,33 @@ func (s *Store) CountPoolBlocksInSlotRange(
 	endSlot uint64,
 	txn types.Txn,
 ) (map[string]uint64, uint64, error) {
+	return s.countPoolBlocksInSlotRange(
+		poolKeyHashes, startSlot, endSlot, true, txn,
+	)
+}
+
+// CountPoolBlocksByPoolInSlotRange is CountPoolBlocksInSlotRange without the
+// network-wide total, which over a pool's lifetime ranges the slot index
+// across every block.
+func (s *Store) CountPoolBlocksByPoolInSlotRange(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	startSlot uint64,
+	endSlot uint64,
+	txn types.Txn,
+) (map[string]uint64, error) {
+	counts, _, err := s.countPoolBlocksInSlotRange(
+		poolKeyHashes, startSlot, endSlot, false, txn,
+	)
+	return counts, err
+}
+
+func (s *Store) countPoolBlocksInSlotRange(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	startSlot uint64,
+	endSlot uint64,
+	withTotal bool,
+	txn types.Txn,
+) (map[string]uint64, uint64, error) {
 	counts := make(map[string]uint64, len(poolKeyHashes))
 	for _, poolKeyHash := range poolKeyHashes {
 		counts[string(poolKeyHash.Bytes())] = 0
@@ -1768,13 +1795,15 @@ func (s *Store) CountPoolBlocksInSlotRange(
 		return counts, 0, nil
 	}
 	var total int64
-	if err := db.QueryRowContext(ctx, `
+	if withTotal {
+		if err := db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM pool_opcert_sequence
 WHERE slot >= ? AND slot <= ?`,
-		startSlot,
-		endSlot,
-	).Scan(&total); err != nil {
-		return nil, 0, err
+			startSlot,
+			endSlot,
+		).Scan(&total); err != nil {
+			return nil, 0, err
+		}
 	}
 	if len(poolKeyHashes) == 0 {
 		return counts, uint64(total), nil
