@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -33,8 +34,10 @@ import (
 // the node, so every call to them needs a client certificate that the
 // configured client CA verified and whose fingerprint is pinned. Pinning is
 // required, not optional: trusting a CA alone would admit every certificate
-// it ever issued, which for a public CA is everyone. ArchiveService, health
-// and reflection on the same listener never ask for a certificate.
+// it ever issued, which for a public CA is everyone. The listener asks every
+// client for a certificate and verifies one that is presented, but only these
+// two services require it: ArchiveService, EventService, health and
+// reflection accept a client that presents none.
 
 // peerIdentity is what peerCertContextMiddleware records about the client
 // certificate of a request.
@@ -125,8 +128,31 @@ func loadClientCAPool(path string) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Parse every block rather than AppendCertsFromPEM, which skips a block
+	// it cannot parse: a CA dropped that way would fail its clients' handshakes
+	// with nothing reported at startup.
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
+	count := 0
+	for rest := pemBytes; ; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf(
+				"%s holds a %q block; only certificates are allowed",
+				path, block.Type,
+			)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("%s: certificate %d: %w", path, count+1, err)
+		}
+		pool.AddCert(cert)
+		count++
+	}
+	if count == 0 {
 		return nil, fmt.Errorf("%s holds no PEM certificate", path)
 	}
 	return pool, nil

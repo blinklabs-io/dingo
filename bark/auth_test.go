@@ -18,10 +18,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -249,7 +252,8 @@ func TestPrivilegedServicesRequirePinnedCertificatesOverTLS(t *testing.T) {
 	require.NoError(t, b.Start(t.Context()))
 	t.Cleanup(func() { _ = b.Stop(context.Background()) })
 
-	listSnapshots := func(certPath, keyPath string) error {
+	listSnapshots := func(t *testing.T, certPath, keyPath string) error {
+		t.Helper()
 		client := databaseconnect.NewDatabaseServiceClient(
 			mtlsHTTPClient(t, certPath, keyPath), "https://"+b.Addr(),
 		)
@@ -261,21 +265,21 @@ func TestPrivilegedServicesRequirePinnedCertificatesOverTLS(t *testing.T) {
 	}
 
 	t.Run("anonymous client is unauthenticated", func(t *testing.T) {
-		err := listSnapshots("", "")
+		err := listSnapshots(t, "", "")
 		require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
 	})
 	t.Run("verified but unpinned certificate is denied", func(t *testing.T) {
-		err := listSnapshots(unpinnedCert, unpinnedKey)
+		err := listSnapshots(t, unpinnedCert, unpinnedKey)
 		require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
 	})
 	t.Run("certificate from another CA never reaches the handler",
 		func(t *testing.T) {
 			// The handshake may reject the chain, or the client may go on
 			// without presenting it and be treated as anonymous.
-			require.Error(t, listSnapshots(foreignCert, foreignKey))
+			require.Error(t, listSnapshots(t, foreignCert, foreignKey))
 		})
 	t.Run("pinned certificate is served", func(t *testing.T) {
-		require.NoError(t, listSnapshots(pinnedCert, pinnedKey))
+		require.NoError(t, listSnapshots(t, pinnedCert, pinnedKey))
 	})
 	t.Run("ArchiveService stays anonymous", func(t *testing.T) {
 		client := archiveconnect.NewArchiveServiceClient(
@@ -285,8 +289,43 @@ func TestPrivilegedServicesRequirePinnedCertificatesOverTLS(t *testing.T) {
 			t.Context(),
 			connect.NewRequest(&archivev1alpha1.FetchBlockRequest{}),
 		)
-		code := connect.CodeOf(err)
-		require.NotEqual(t, connect.CodeUnauthenticated, code)
-		require.NotEqual(t, connect.CodePermissionDenied, code)
+		// The handler itself answers: an empty request is invalid. An
+		// unmounted service would say Unimplemented instead.
+		require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err), err)
 	})
+}
+
+// TestLoadClientCAPoolRejectsMalformedCertificates pins that every block in
+// the CA bundle must be a parseable certificate. A block the pool silently
+// skipped would leave clients signed by that CA failing the handshake with no
+// error at startup.
+func TestLoadClientCAPoolRejectsMalformedCertificates(t *testing.T) {
+	t.Parallel()
+	_, _, goodPath := writeTestCA(t)
+	good, err := os.ReadFile(goodPath)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, data, 0o600))
+		return p
+	}
+
+	pool, err := loadClientCAPool(goodPath)
+	require.NoError(t, err)
+	require.NotNil(t, pool)
+
+	badCert := pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: []byte("not a certificate"),
+	})
+	for name, data := range map[string][]byte{
+		"good then malformed": append(append([]byte{}, good...), badCert...),
+		"wrong block type": append(append([]byte{}, good...), pem.EncodeToMemory(
+			&pem.Block{Type: "PUBLIC KEY", Bytes: []byte{1}},
+		)...),
+		"no PEM": []byte("plain text"),
+	} {
+		_, err := loadClientCAPool(write(strings.ReplaceAll(name, " ", "-"), data))
+		require.Error(t, err, name)
+	}
 }

@@ -1154,8 +1154,8 @@ type Config struct {
 	BarkHost string `yaml:"barkHost"                                     envconfig:"DINGO_BARK_HOST"`
 	// BarkClientCAFilePath is a PEM bundle of the CAs that may sign client
 	// certificates for Bark's database and lifecycle services, which require
-	// it along with tlsCertFilePath/tlsKeyFilePath. Other Bark services do
-	// not ask for a certificate.
+	// it along with tlsCertFilePath/tlsKeyFilePath. Other Bark services
+	// accept a client that presents no certificate.
 	BarkClientCAFilePath string `yaml:"barkClientCaFilePath"                         envconfig:"DINGO_BARK_CLIENT_CA_FILE_PATH"`
 	// BarkArchiveMaxConcurrentFetches optionally bounds how many
 	// ArchiveService FetchBlock requests Bark serves at once; a request over
