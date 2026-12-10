@@ -3938,9 +3938,8 @@ boundary slot is left out. `GetActivePoolKeyHashes` and
 `GetActivePoolKeyHashesAtSlot` are the registered pools whose retirement
 epoch is after the latest epoch's; `GetActivePoolKeyHashesAtSlot` counts only
 the certificates applied at or before its slot. The reads come from the
-certificate
-history (`PoolEvent.EffectiveSlot`, see the pools-history family below),
-which keeps the slot each certificate takes effect at, a certified
+certificate history (`PoolEvent.EffectiveSlot`, see the pools-history family
+below), which keeps the slot each certificate takes effect at, a certified
 registration's or retirement's closure context slot included, and the
 boundary active-pool read serves from it too. The set gives these lists
 ordered by pool key hash.
