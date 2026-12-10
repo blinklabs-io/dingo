@@ -7011,7 +7011,7 @@ naming columns they do not change.
 | `idx_reward_stake_input_span_cred_first` | kept | Unique key and per-account stake history of delta epochs. |
 | `idx_reward_stake_input_span_owner_last` `(owner, last_epoch)` | kept | The credentials the stored set marks as pool owners, which the incremental capture re-reads. |
 | `idx_reward_stake_input_span_first`, `idx_reward_stake_input_span_last_pool_first` | kept | Removal of the epochs from some epoch up, reopening closed spans, the spans covering one epoch, and one pool-key-hash range of them. |
-| `idx_reward_stake_input_span_pool_first_last` | kept | One pool's spans covering an epoch, which `GetEpochStakes` counts for the pool history and the pool's epoch stakes, and `GetPoolEpochStakesInSlices` reads for a pool's page of a settled snapshot. Spans are written only when a capture closes or opens them. |
+| `idx_reward_stake_input_span_pool_first_last` | kept | One pool's spans covering an epoch, which `GetEpochStakes` counts for the pool history and the pool's epoch stakes, and `GetPoolEpochStakesInSlices` reads for a pool's page of a settled delta epoch. Spans are written only when a capture closes or opens them. |
 | `idx_reward_stake_input_span_open` | added (SQLite and PostgreSQL) | The open spans of the credentials the incremental capture re-reads, without the closed history of each credential. |
 | `idx_account_reward_delta_tx_hash`, `idx_account_reward_delta_withdrawal` | dropped | Complete-key credit probes need neither single-column index. |
 | `idx_account_reward_delta_w_tx_s_slot`, `idx_account_reward_delta_credential` | dropped | Migration 72 replaces both with one credential-leading unique index, so replay does not maintain the same random credential entry twice. |

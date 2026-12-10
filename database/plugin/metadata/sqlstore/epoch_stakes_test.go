@@ -224,6 +224,7 @@ func TestPoolEpochStakesInSlicesMatchGetEpochStakes(t *testing.T) {
 			for _, page := range [][2]int{
 				{0, 0}, {2, 0}, {100, 0}, {7, 600}, {100, 640},
 				{100, 1300}, {3, poolTotal - 1}, {5, poolTotal}, {1, 1 << 30},
+				{2, -5}, {0, -5},
 			} {
 				msg := fmt.Sprintf("%s pool %x page %v", name, pool[0], page)
 				want, wantTotal, err := store.GetEpochStakes(
