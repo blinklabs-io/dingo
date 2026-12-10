@@ -748,13 +748,15 @@ func rulePredicates(
 // predicate for DRep certificates and one for the rest, and none for refunds:
 // an incorrect refund is the deposit predicate of the certificate's kind.
 func depositPredicates(err error) []string {
-	var predicates []string
-	for _, depositErr := range allErrorsAs[conway.CertificateDepositIncorrectError](err) {
+	deposits := allErrorsAs[conway.CertificateDepositIncorrectError](err)
+	refunds := allErrorsAs[conway.CertificateRefundIncorrectError](err)
+	predicates := make([]string, 0, len(deposits)+len(refunds))
+	for _, depositErr := range deposits {
 		predicates = append(predicates, depositPredicate(
 			depositErr.CertificateType == common.CertificateTypeRegistrationDrep,
 		))
 	}
-	for _, refundErr := range allErrorsAs[conway.CertificateRefundIncorrectError](err) {
+	for _, refundErr := range refunds {
 		predicates = append(predicates, depositPredicate(
 			refundErr.CertificateType == common.CertificateTypeDeregistrationDrep,
 		))
@@ -778,10 +780,10 @@ func allErrorsAs[T error](err error) []T {
 		if err == nil {
 			return
 		}
-		if value, ok := err.(T); ok {
+		if value, ok := err.(T); ok { //nolint:errorlint // walks the whole tree; errors.As stops at the first match
 			found = append(found, value)
 		}
-		switch wrapped := err.(type) {
+		switch wrapped := err.(type) { //nolint:errorlint // walks the whole tree; errors.As stops at the first match
 		case interface{ Unwrap() []error }:
 			for _, inner := range wrapped.Unwrap() {
 				walk(inner)
