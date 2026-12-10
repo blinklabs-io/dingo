@@ -46,7 +46,8 @@ type EpochStakeSet struct {
 	// Rows counts the stored rows: a delta set's recorded row count, or the
 	// registered full rows.
 	Rows uint64
-	// LastID is the highest registered full-row id; zero for a delta set.
+	// LastID is the highest registered full-row id, or the highest id of
+	// the spans a delta set opened.
 	LastID uint64
 	// Delta reports whether the rows are stored as a delta set.
 	Delta bool

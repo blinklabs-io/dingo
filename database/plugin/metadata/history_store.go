@@ -94,17 +94,18 @@ type HistoryStore interface {
 		txn types.Txn,
 	) (models.EpochStakeSet, bool, error)
 
-	// GetEpochStakeSliceStarts returns the first row of each slice of the
-	// GetEpochStakes order of every pool's rows of the snapshot labelled
-	// epoch, in that order. Rows sort by credential tag descending, then
-	// staking key, then pool key hash.
+	// GetEpochStakeSliceStarts returns the first-ranked row of each slice of
+	// every pool's rows of the snapshot labelled epoch, in rank order. The
+	// rank sorts rows by credential tag descending, then staking key, then
+	// pool key hash; GetEpochStakes lists each slice of that rank in reverse,
+	// so a start is the last row of its slice in a page.
 	GetEpochStakeSliceStarts(
 		epoch uint64,
 		txn types.Txn,
 	) ([]models.EpochStakeKey, error)
 
 	// GetPoolEpochStakesInSlices returns the page GetEpochStakes returns for
-	// a non-nil poolKeyHash, reading only that pool's rows. starts must be
+	// a non-empty poolKeyHash, reading only that pool's rows. starts must be
 	// what GetEpochStakeSliceStarts returns for the same stored rows.
 	GetPoolEpochStakesInSlices(
 		epoch uint64,

@@ -419,7 +419,10 @@ func epochStakeOrderedPage(from string, withPool bool) string {
 
 // GetEpochStakeSet identifies the stake rows stored for the snapshot
 // labelled epoch. A delta set is identified by its reward_stake_input_epoch
-// mark; full rows by their registered count and highest id, which
+// mark and the highest id of the spans it opened: it can be stored again only
+// while it is the newest delta set, and storing it with any credential, pool
+// or registration changed opens a span, whose AUTOINCREMENT id is new. Full
+// rows are identified by their registered count and highest id, which
 // idx_reward_stake_input_epoch_registered_id serves without reading a row.
 func (s *Store) GetEpochStakeSet(
 	epoch uint64,
@@ -444,10 +447,25 @@ func (s *Store) GetEpochStakeSet(
 				"reward stake input epoch %d has a negative mark", epoch,
 			)
 		}
+		var lastSpan int64
+		if err := db.QueryRowContext(
+			ctx,
+			"SELECT COALESCE(MAX(id), 0) FROM reward_stake_input_span"+
+				" WHERE first_epoch = ?",
+			sqlEpoch,
+		).Scan(&lastSpan); err != nil {
+			return ret, false, fmt.Errorf("identify epoch stakes: %w", err)
+		}
+		if lastSpan < 0 {
+			return ret, false, fmt.Errorf(
+				"reward stake input span id %d is negative", lastSpan,
+			)
+		}
 		ret.Delta = true
 		ret.CapturedSlot = uint64(mark.capturedSlot)
 		ret.BoundarySlot = uint64(mark.boundarySlot)
 		ret.Rows = uint64(mark.rowCount)
+		ret.LastID = uint64(lastSpan)
 		return ret, true, nil
 	}
 	var rows, lastID int64
@@ -631,6 +649,8 @@ func (s *Store) GetPoolEpochStakesInSlices(
 	}
 	total := len(all)
 	ret := []models.EpochStakeRow{}
+	// A negative offset starts at the first row, as GetEpochStakes does.
+	offset = max(offset, 0)
 	if offset >= total {
 		return ret, total, nil
 	}
@@ -648,7 +668,7 @@ func (s *Store) GetPoolEpochStakesInSlices(
 	if limit > 0 {
 		end = min(offset+limit, total)
 	}
-	for _, r := range all[max(offset, 0):end] {
+	for _, r := range all[offset:end] {
 		ret = append(ret, r.row)
 	}
 	return ret, total, nil

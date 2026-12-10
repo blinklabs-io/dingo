@@ -180,7 +180,7 @@ func sliceTestInputs(epoch uint64, sharedKey bool) []*models.RewardStakeInput {
 		key[25], key[26], key[27] = byte(n>>16), byte(n>>8), byte(n)
 		inputs = append(inputs, &models.RewardStakeInput{
 			Epoch: epoch, CredentialTag: uint8(n % 7 / 6), StakingKey: key,
-			PoolKeyHash:  pools[n*n%5%3],
+			PoolKeyHash:  pools[(n+n/7)%len(pools)],
 			Stake:        types.Uint64(uint64(n) + 1),
 			Registered:   n%997 != 3,
 			CapturedSlot: epoch * 100, BoundarySlot: epoch*100 + 10,
@@ -277,7 +277,22 @@ func TestGetEpochStakeSet(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.True(t, set.Delta)
-	require.Zero(t, set.LastID)
+	require.NotZero(t, set.LastID)
 	require.Equal(t, uint64(700), set.CapturedSlot)
 	require.Equal(t, uint64(710), set.BoundarySlot)
+
+	// Storing the newest delta set again with the same slots and row count
+	// but one credential under another pool is a different set.
+	moved := sliceTestInputs(7, false)[:20]
+	moved[5].PoolKeyHash = bytesRepeat(0xd4, 28)
+	require.NoError(t, delta.DeleteRewardInputsForEpoch(7, nil))
+	require.NoError(t, delta.SaveRewardStakeInputSet(7, moved, nil))
+	again, found, err = delta.GetEpochStakeSet(7, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, again.Delta)
+	require.Equal(t, set.Rows, again.Rows)
+	require.Equal(t, set.CapturedSlot, again.CapturedSlot)
+	require.Equal(t, set.BoundarySlot, again.BoundarySlot)
+	require.NotEqual(t, set, again)
 }
