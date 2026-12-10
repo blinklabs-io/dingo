@@ -136,16 +136,23 @@ func (w *poolCurrentWorkload) checkStatus(step int, op string) (compared int) {
 		slots = append(slots, key[0], key[0]+1)
 	}
 	for _, slot := range slots {
-		fast, err := w.store.GetPoolRegistrationsAtSlot(w.pools, slot, nil)
-		require.NoError(w.t, err)
-		history, err := w.store.getPoolRegistrationsAtSlotFromHistory(
-			w.pools, slot, nil,
-		)
-		require.NoError(w.t, err)
-		require.Equal(
-			w.t, registrationIDs(history), registrationIDs(fast),
-			"step %d (%s): registrations at slot %d", step, op, slot,
-		)
+		for _, applied := range []bool{true, false} {
+			read := w.store.GetPoolRegistrationsAtSlot
+			if applied {
+				read = w.store.GetPoolRegistrationsAppliedAtSlot
+			}
+			fast, err := read(w.pools, slot, nil)
+			require.NoError(w.t, err)
+			history, err := w.store.getPoolRegistrationsAtSlotFromHistory(
+				w.pools, slot, applied, nil,
+			)
+			require.NoError(w.t, err)
+			require.Equal(
+				w.t, registrationIDs(history), registrationIDs(fast),
+				"step %d (%s): registrations at slot %d (applied %t)",
+				step, op, slot, applied,
+			)
+		}
 	}
 	epochStart := w.slot + 1
 	committeeEpoch := epochStart / 1000

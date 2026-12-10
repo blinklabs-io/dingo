@@ -2500,7 +2500,18 @@ func (s *Store) GetActivePoolKeyHashesAtSlot(
 	slot uint64,
 	txn types.Txn,
 ) ([][]byte, error) {
-	return s.getActivePoolKeyHashesAtSlots(slot, slot, txn)
+	return s.getActivePoolKeyHashesAtSlots(slot, slot, false, txn)
+}
+
+// GetActivePoolKeyHashesAppliedAtSlot is GetActivePoolKeyHashesAtSlot over
+// the certificates also added at or before slot: a Leios closure's
+// certificate takes effect at its context slot but is not in the ledger as of
+// a slot before the one it was applied at.
+func (s *Store) GetActivePoolKeyHashesAppliedAtSlot(
+	slot uint64,
+	txn types.Txn,
+) ([][]byte, error) {
+	return s.getActivePoolKeyHashesAtSlots(slot, slot, true, txn)
 }
 
 func (s *Store) GetEpochBoundaryActivePoolKeyHashes(
@@ -2519,10 +2530,17 @@ func (s *Store) GetEpochBoundaryActivePoolKeyHashes(
 	if afterEnactment {
 		epochSlot = boundarySlot
 	}
-	return s.getActivePoolKeyHashesAtSlots(slot, epochSlot, txn)
+	return s.getActivePoolKeyHashesAtSlots(slot, epochSlot, false, txn)
 }
 
-const activePoolKeyHashesAtSlotCTE = `
+// activePoolLatestRegSQL and activePoolLatestRetSQL rank each pool's
+// registrations and retirements whose effective slot is at or before the
+// first bind. activePoolKeyHashesAtSlotCTE closes them as they stand;
+// activePoolKeyHashesAppliedAtSlotCTE also binds a second slot the
+// certificate's added slot must be at or before, because a Leios closure's
+// certificate takes effect at its context slot but is not in the ledger
+// before the slot it was applied at.
+const activePoolLatestRegSQL = `
 WITH latest_reg AS (
     SELECT pr.pool_id, COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = t.tx_id), pr.added_slot) AS added_slot, pr.added_slot AS ownership_slot,
            COALESCE(t.block_index, 0) blk_idx,
@@ -2537,9 +2555,9 @@ WITH latest_reg AS (
     FROM pool_registration pr
     LEFT JOIN certs c ON c.id = pr.certificate_id
     LEFT JOIN applied_transaction t ON t.tx_id = c.transaction_id
-    WHERE COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = pr.certificate_id), pr.added_slot) <= ?
-),
-latest_ret AS (
+    WHERE COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = pr.certificate_id), pr.added_slot) <= ?`
+
+const activePoolLatestRetSQL = `latest_ret AS (
     SELECT rt.pool_id, COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = t.tx_id), rt.added_slot) AS added_slot, rt.added_slot AS ownership_slot, rt.epoch,
            CASE WHEN rt.certificate_id = 0 THEN 1 ELSE 0 END synthetic_ret,
            COALESCE(t.block_index, 0) blk_idx,
@@ -2554,7 +2572,19 @@ latest_ret AS (
     FROM pool_retirement rt
     LEFT JOIN certs c ON c.id = rt.certificate_id
     LEFT JOIN applied_transaction t ON t.tx_id = c.transaction_id
-    WHERE COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = rt.certificate_id), rt.added_slot) <= ?
+    WHERE COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = rt.certificate_id), rt.added_slot) <= ?`
+
+const activePoolKeyHashesAtSlotCTE = activePoolLatestRegSQL + `
+),
+` + activePoolLatestRetSQL + `
+)
+`
+
+const activePoolKeyHashesAppliedAtSlotCTE = activePoolLatestRegSQL + `
+      AND pr.added_slot <= ?
+),
+` + activePoolLatestRetSQL + `
+      AND rt.added_slot <= ?
 )
 `
 
@@ -2616,6 +2646,7 @@ LIMIT 1`, epochSlot).Scan(&epochID, &startSlot, &length)
 
 func (s *Store) getActivePoolKeyHashesAtSlots(
 	slot, epochSlot uint64,
+	applied bool,
 	txn types.Txn,
 ) ([][]byte, error) {
 	db, ctx, err := s.readDBFromTxn(txn)
@@ -2629,13 +2660,16 @@ func (s *Store) getActivePoolKeyHashesAtSlots(
 	if err != nil {
 		return nil, err
 	}
+	cte := activePoolKeyHashesAtSlotCTE
+	args := []any{slot, slot, epochID}
+	if applied {
+		cte = activePoolKeyHashesAppliedAtSlotCTE
+		args = []any{slot, slot, slot, slot, epochID}
+	}
 	rows, err := db.QueryContext(
 		ctx,
-		activePoolKeyHashesAtSlotCTE+"SELECT p.pool_key_hash "+
-			activePoolKeyHashesAtSlotFromSQL,
-		slot,
-		slot,
-		epochID,
+		cte+"SELECT p.pool_key_hash "+activePoolKeyHashesAtSlotFromSQL,
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -3093,11 +3127,15 @@ WHERE account.active = TRUE AND `+liveUtxo+`
 
 // getPoolRegistrationsAtSlotFromHistory ranks the certificate history of every
 // requested pool. It is the definition of the result:
-// GetPoolRegistrationsAtSlot answers from pool_current_state wherever that
-// provably gives the same answer and calls this for the rest.
+// GetPoolRegistrationsAtSlot and GetPoolRegistrationsAppliedAtSlot answer
+// from pool_current_state wherever that provably gives the same answer and
+// call this for the rest. With applied set, a certificate also needs its
+// added slot at or before slot: a Leios closure's certificate takes effect at
+// its context slot but is not in the ledger before the slot it was applied at.
 func (s *Store) getPoolRegistrationsAtSlotFromHistory(
 	poolKeyHashes []lcommon.PoolKeyHash,
 	slot uint64,
+	applied bool,
 	txn types.Txn,
 ) ([]models.PoolRegistration, error) {
 	ret := []models.PoolRegistration{}
@@ -3115,6 +3153,11 @@ func (s *Store) getPoolRegistrationsAtSlotFromHistory(
 			args = append(args, poolKeyHash.Bytes())
 		}
 		args = append(args, slot)
+		appliedFilter := ""
+		if applied {
+			appliedFilter = " AND pr.added_slot <= ?"
+			args = append(args, slot)
+		}
 		rows, err := db.QueryContext(ctx, `
 WITH ranked AS (
     SELECT pr.id,
@@ -3132,7 +3175,7 @@ WITH ranked AS (
     WHERE pr.pool_key_hash IN (`+
 			bindPlaceholders(
 				end-start,
-			)+`) AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = pr.certificate_id), pr.added_slot) <= ?
+			)+`) AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = pr.certificate_id), pr.added_slot) <= ?`+appliedFilter+`
 )
 SELECT pr.margin, pr.metadata_url, pr.vrf_key_hash, pr.pool_key_hash,
        pr.reward_account, pr.reward_account_credential_tag, pr.metadata_hash,

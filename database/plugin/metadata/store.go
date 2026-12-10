@@ -2417,6 +2417,18 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]models.PoolRegistration, error)
 
+	// GetPoolRegistrationsAppliedAtSlot is GetPoolRegistrationsAtSlot over
+	// the registrations also added at or before the slot: the ledger as of
+	// the slot, as a rollback to it would leave it. A certified Leios
+	// closure's registration takes effect at its context slot, before the
+	// slot it was added at, and GetPoolRegistrationsAtSlot counts it from the
+	// context slot.
+	GetPoolRegistrationsAppliedAtSlot(
+		[]lcommon.PoolKeyHash,
+		uint64, // slot
+		types.Txn,
+	) ([]models.PoolRegistration, error)
+
 	// GetTransactionLedgerContextSlot returns the ledger context slot of a
 	// certified Leios closure transaction, the slot its certificates take
 	// effect at, and false for any other transaction.
@@ -2576,6 +2588,14 @@ type MetadataStore interface {
 	// Returns types.ErrNoEpochData (wrapped) if epoch data has not been synced
 	// for the requested slot. Callers should use errors.Is() to check.
 	GetActivePoolKeyHashesAtSlot(uint64, types.Txn) ([][]byte, error)
+
+	// GetActivePoolKeyHashesAppliedAtSlot is GetActivePoolKeyHashesAtSlot
+	// over the certificates also added at or before the slot: the ledger as
+	// of the slot, as a rollback to it would leave it. A certified Leios
+	// closure's certificate takes effect at its context slot, before the slot
+	// it was added at, and GetActivePoolKeyHashesAtSlot counts it from the
+	// context slot.
+	GetActivePoolKeyHashesAppliedAtSlot(uint64, types.Txn) ([][]byte, error)
 
 	// GetEpochBoundaryActivePoolKeyHashes excludes boundary retirements in
 	// Dijkstra, while retaining the pre-boundary transaction certificate cut.

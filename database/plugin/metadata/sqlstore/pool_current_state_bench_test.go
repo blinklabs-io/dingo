@@ -260,7 +260,7 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 			"AtSlot",
 			func() ([]models.PoolRegistration, error) {
 				return store.getPoolRegistrationsAtSlotFromHistory(
-					pools, tipSlot, nil,
+					pools, tipSlot, true, nil,
 				)
 			},
 			func() ([]models.PoolRegistration, error) {
@@ -303,7 +303,7 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 			"AtSlot",
 			func(int) error {
 				_, err := store.getPoolRegistrationsAtSlotFromHistory(
-					pools, tipSlot, nil,
+					pools, tipSlot, true, nil,
 				)
 				return err
 			},
