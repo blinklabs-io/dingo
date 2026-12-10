@@ -352,6 +352,29 @@ func (p *spanPlan) open(in *models.RewardStakeInput) error {
 	return nil
 }
 
+// puts returns the planned puts. A credential that moves to a pool sorting
+// before its old one has its new span opened before the old one is closed, so
+// the close's delete of the open-span index row must not follow the open's put
+// of it.
+func (p *spanPlan) puts() []badgerutxo.RowPut {
+	written := make(map[string]struct{})
+	for _, r := range p.out {
+		if !r.Delete {
+			written[string(r.Key)] = struct{}{}
+		}
+	}
+	out := p.out[:0]
+	for _, r := range p.out {
+		if r.Delete && len(r.Key) > 0 && r.Key[0] == badgerutxo.OpenSpanTag {
+			if _, ok := written[string(r.Key)]; ok {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func (p *spanPlan) closeSpan(k []byte, sp stakeSpan) {
 	p.out = append(p.out, badgerutxo.RowPut{
 		Slot: p.slot, Key: badgerutxo.OpenSpanKey(sp.tag, sp.cred),
@@ -440,7 +463,7 @@ func (b *rewardInputRows) planSpans(
 			return nil, nil, false, err
 		}
 	}
-	return plan.out, plan.closed, true, nil
+	return plan.puts(), plan.closed, true, nil
 }
 
 // stakeDelta stores the stake set of c.Epoch as the spans of the set of
@@ -582,7 +605,7 @@ func (b *rewardInputRows) stakeDelta(c ledger.RewardInputChange) error {
 	if rows < 0 {
 		return fmt.Errorf("utxoset: stake delta of epoch %d leaves %d rows", epoch, rows)
 	}
-	b.rows = append(b.rows, plan.out...)
+	b.rows = append(b.rows, plan.puts()...)
 	b.closed = append(b.closed, plan.closed...)
 	mark := stakeMark{
 		live: true, captured: c.CapturedSlot, boundary: c.BoundarySlot,
