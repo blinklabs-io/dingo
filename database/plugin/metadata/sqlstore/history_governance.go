@@ -402,6 +402,22 @@ JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
 JOIN "transaction" txh ON txh.id = tx.tx_id
 WHERE item.credential_tag = ? AND item.credential = ?`
 
+// unattributedCommitteeVotesQuery finds a committee voter no authorization
+// maps to a cold credential. SQLite runs the EXCEPT as a merge of two
+// covering indexes read in order; a correlated NOT EXISTS probes the
+// authorization index once per vote. A NULL authorized credential matches
+// no voter, as every vote column is NOT NULL, yet MySQL 8.4's EXCEPT lets a
+// NULL on its right remove a row from its left; the IS NOT NULL keeps that
+// row out of the comparison.
+const unattributedCommitteeVotesQuery = `SELECT 1 FROM (
+SELECT voter_credential_tag, voter_credential FROM governance_vote
+WHERE voter_type = ?
+EXCEPT
+SELECT hot_credential_tag, host_credential FROM auth_committee_hot
+WHERE host_credential IS NOT NULL
+) unattributed
+LIMIT 1`
+
 func (s *Store) HasUnattributedCommitteeVotes(
 	txn types.Txn,
 ) (bool, error) {
@@ -410,12 +426,9 @@ func (s *Store) HasUnattributedCommitteeVotes(
 		return false, err
 	}
 	var found int
-	err = db.QueryRowContext(ctx, `SELECT 1 FROM governance_vote v
-WHERE v.voter_type = ?
-  AND NOT EXISTS (SELECT 1 FROM auth_committee_hot a
-    WHERE a.hot_credential_tag = v.voter_credential_tag
-      AND a.host_credential = v.voter_credential)
-LIMIT 1`, models.VoterTypeCC).Scan(&found)
+	err = db.QueryRowContext(
+		ctx, unattributedCommitteeVotesQuery, models.VoterTypeCC,
+	).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

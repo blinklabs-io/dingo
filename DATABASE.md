@@ -7615,7 +7615,12 @@ the votes its hot key cast. The table then grows by one row per certificate
 (648,758 rows on preprod at the slot above). A database that pruned the table
 before this rule applied can hold votes whose hot key no row maps to a cold
 credential (`HasUnattributedCommitteeVotes`); while one exists the
-cold-credential vote list answers "not retained" rather than omit them.
+cold-credential vote list answers "not retained" rather than omit them. The
+check is an `EXCEPT` of the committee voters and the authorized hot
+credentials, which SQLite merges from the covering indexes
+`idx_vote_voter` and `idx_auth_committee_hot_hot_credential_identity`; a
+correlated `NOT EXISTS` probed the authorization index once per vote (3,243,798
+preprod committee votes: 2.3 s, against 0.48 s merged, through the Go driver).
 
 Retention rule, applied per `(cold_credential_tag, cold_credential)`: keep every
 row with `added_slot` above the horizon, plus the single newest row at or below
