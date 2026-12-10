@@ -145,8 +145,9 @@ func TestValidateConwayRequiredRedeemersNamesPurposeItem(t *testing.T) {
 	)
 	var missing *MissingRedeemerError
 	require.ErrorAs(t, err, &missing)
-	assert.Equal(t, lcommon.RedeemerTagReward, missing.Tag)
-	assert.Equal(t, scriptRewardRaw, missing.Item)
+	require.Len(t, missing.Purposes, 1)
+	assert.Equal(t, lcommon.RedeemerTagReward, missing.Purposes[0].Tag)
+	assert.Equal(t, scriptRewardRaw, missing.Purposes[0].Item)
 	var rule conway.MissingRedeemerForScriptError
 	require.ErrorAs(t, err, &rule)
 	assert.Equal(t, scriptHash, rule.ScriptHash)
@@ -316,11 +317,13 @@ func TestConwayRuleFailureDetail_MissingRedeemer(t *testing.T) {
 	var missing *MissingRedeemerError
 	require.ErrorAs(t, detail, &missing)
 	require.ErrorIs(t, detail, cause)
-	assert.Equal(t, lcommon.RedeemerTagSpend, missing.Tag)
-	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Item)
+	require.Len(t, missing.Purposes, 1)
+	assert.Equal(t, lcommon.RedeemerTagSpend, missing.Purposes[0].Tag)
+	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Purposes[0].Item)
 
 	require.ErrorAs(t, ValidateTxConway(tx, 0, ls, pp), &missing)
-	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Item)
+	require.Len(t, missing.Purposes, 1)
+	assert.Equal(t, []any{spent.Id().Bytes(), spent.Index()}, missing.Purposes[0].Item)
 }
 
 func rejectionTestScriptOutput(
@@ -397,14 +400,15 @@ func TestValidateTxConwayReportsMissingRedeemerOnceAndNoRedeemer(t *testing.T) {
 		}
 	}
 	require.Len(t, missing, 1, "missing redeemers: %v", err)
-	assert.Equal(t, lcommon.RedeemerTagMint, missing[0].Tag)
-	assert.Equal(t, policy.Bytes(), missing[0].Item)
+	require.Len(t, missing[0].Purposes, 1)
+	assert.Equal(t, lcommon.RedeemerTagMint, missing[0].Purposes[0].Tag)
+	assert.Equal(t, policy.Bytes(), missing[0].Purposes[0].Item)
 	require.NotNil(t, collect, "no CollectErrors failure: %v", err)
 	require.Len(t, collect.Errs, 1)
 	noRedeemer, ok := collect.Errs[0].(*NoRedeemerError)
 	require.True(t, ok, "collect error %T is not NoRedeemer", collect.Errs[0])
 	assert.Equal(t, lcommon.RedeemerTagMint, noRedeemer.Tag)
-	assert.Equal(t, missing[0].Item, noRedeemer.Item)
+	assert.Equal(t, missing[0].Purposes[0].Item, noRedeemer.Item)
 	// UTXOW reports its own checks in reverse, after the UTXO subtree.
 	assert.Less(t, collectIdx, missingIdx, "UTXOS reports before UTXOW")
 	// hasExactSetOfRedeemers runs after missingRequiredDatums.

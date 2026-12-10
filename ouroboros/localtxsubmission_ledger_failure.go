@@ -100,18 +100,21 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			ledgerSet(sortedTxIns(e.Inputs)),
 		), true, nil
 	}
-	if e, ok := errors.AsType[*eras.MissingRedeemerError](cause); ok {
-		if missing, ok := errorValue[lcommon.MissingRedeemerForScriptError](e.Err); ok {
-			// [(PlutusPurpose AsItem, ScriptHash)]: the purpose is its tag
-			// and item.
-			return conwayUtxowFailure(
-				gledger.ConwayUtxowMissingRedeemers,
-				ledgerList([]any{[]any{
-					[]any{uint(e.Tag), e.Item},
-					missing.ScriptHash.Bytes(),
-				}}),
-			), true, nil
+	if e, ok := errors.AsType[*eras.MissingRedeemerError](cause); ok &&
+		len(e.Purposes) > 0 {
+		// [(PlutusPurpose AsItem, ScriptHash)]: the purpose is its tag
+		// and item.
+		missing := make([]any, 0, len(e.Purposes))
+		for _, purpose := range e.Purposes {
+			missing = append(missing, []any{
+				[]any{uint(purpose.Tag), purpose.Item},
+				purpose.ScriptHash.Bytes(),
+			})
 		}
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowMissingRedeemers,
+			ledgerList(missing),
+		), true, nil
 	}
 	if e, ok := errors.AsType[*eras.CollateralValueError](cause); ok {
 		value, err := ledgerValue(e.Value, "collateral value")

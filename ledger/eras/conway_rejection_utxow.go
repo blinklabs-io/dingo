@@ -78,14 +78,22 @@ func collateralNonAdaDetail(
 	}
 }
 
+// RedeemerPurpose is a Plutus script purpose: Tag and Index are its
+// redeemer key, Item its item as PlutusPurpose AsItem encodes it, a value
+// ready for CBOR encoding, and ScriptHash the script it runs.
+type RedeemerPurpose struct {
+	Tag        lcommon.RedeemerTag
+	Index      uint32
+	Item       any
+	ScriptHash lcommon.ScriptHash
+}
+
 // MissingRedeemerError is a Conway required-redeemer failure carrying the
-// purpose the missing redeemer was needed for: Tag is its redeemer tag and
-// Item its item as PlutusPurpose AsItem encodes it, a value ready for CBOR
-// encoding. Err is the rule's own failure.
+// purposes with no redeemer, in the order hasExactSetOfRedeemers
+// (Alonzo/Rules/Utxow.hs) lists them. Err is the rule's own failure.
 type MissingRedeemerError struct {
-	Tag  lcommon.RedeemerTag
-	Item any
-	Err  error
+	Purposes []RedeemerPurpose
+	Err      error
 }
 
 func (e *MissingRedeemerError) Error() string { return e.Err.Error() }
@@ -93,8 +101,8 @@ func (e *MissingRedeemerError) Unwrap() error { return e.Err }
 
 // NoRedeemerError is the failure the UTXOS rule reports, collecting the
 // inputs of the transaction's Plutus scripts, for a script purpose with no
-// redeemer. Tag and Item name the purpose as MissingRedeemerError does. Err
-// is the rule failure that found the redeemer missing.
+// redeemer. Tag and Item name the purpose as RedeemerPurpose does. Err is a
+// rule failure naming the missing redeemer.
 type NoRedeemerError struct {
 	Tag  lcommon.RedeemerTag
 	Item any
@@ -143,10 +151,12 @@ type UnspendableNoDatumHashError struct {
 func (e *UnspendableNoDatumHashError) Error() string { return e.Err.Error() }
 func (e *UnspendableNoDatumHashError) Unwrap() error { return e.Err }
 
-// missingRedeemerDetail names the purpose item of the upstream
-// required-redeemer rule's failure, which carries only its redeemer key. It
-// reruns dingo's own required-redeemer check and keeps the item only when
-// that check stops at the same script and key.
+// missingRedeemerDetail lists every purpose with no redeemer, where the
+// upstream required-redeemer rule stops at the first and carries only its
+// redeemer key. It reruns dingo's own required-redeemer check over every
+// purpose, skipping those with no script, which hasExactSetOfRedeemers
+// leaves to the missing-scripts check. It keeps the list only when it holds
+// the upstream rule's script and key and names every item.
 func missingRedeemerDetail(
 	err error,
 	e lcommon.MissingRedeemerForScriptError,
@@ -160,74 +170,90 @@ func missingRedeemerDetail(
 	if ctxErr != nil {
 		return err
 	}
-	found, ok := errors.AsType[*MissingRedeemerError](
-		validateConwayRequiredPlutusRedeemers(
-			tx,
-			plutusCtx.scriptInputs,
-			plutusCtx.inputs,
-			plutusCtx.assetMint,
-			plutusCtx.redeemers,
-		),
-	)
-	if !ok {
+	var purposes []RedeemerPurpose
+	reported := false
+	for _, failure := range conwayRequiredPlutusRedeemerErrors(
+		tx,
+		plutusCtx.scriptInputs,
+		plutusCtx.inputs,
+		plutusCtx.assetMint,
+		plutusCtx.redeemers,
+	) {
+		if _, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](failure); !ok {
+			continue
+		}
+		found, ok := errors.AsType[*MissingRedeemerError](failure)
+		if !ok {
+			return err
+		}
+		for _, purpose := range found.Purposes {
+			if purpose.ScriptHash == e.ScriptHash && purpose.Tag == e.Tag &&
+				purpose.Index == e.Index {
+				reported = true
+			}
+			purposes = append(purposes, purpose)
+		}
+	}
+	if !reported {
 		return err
 	}
-	rule, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](found.Err)
-	if !ok || rule.ScriptHash != e.ScriptHash || rule.Tag != e.Tag ||
-		rule.Index != e.Index {
-		return err
-	}
-	return &MissingRedeemerError{Tag: found.Tag, Item: found.Item, Err: err}
+	slices.SortStableFunc(purposes, func(a, b RedeemerPurpose) int {
+		switch {
+		case collectOrderLess(a.key(), b.key()):
+			return -1
+		case collectOrderLess(b.key(), a.key()):
+			return 1
+		}
+		return 0
+	})
+	return &MissingRedeemerError{Purposes: purposes, Err: err}
 }
 
-// missingRedeemerFailures reports each missing redeemer once, since two
-// gouroboros rules find it and the ledger reports it once, from
-// hasExactSetOfRedeemers (Alonzo/Rules/Utxow.hs). It adds the UTXOS
-// CollectErrors failure collecting the scripts' inputs reports for them
-// (collectErrorsFailure).
+func (p RedeemerPurpose) key() lcommon.RedeemerKey {
+	return lcommon.RedeemerKey{Tag: p.Tag, Index: p.Index}
+}
+
+// missingRedeemerFailures reports the missing redeemers once, since two
+// gouroboros rules find them and the ledger reports them in one
+// MissingRedeemers, from hasExactSetOfRedeemers (Alonzo/Rules/Utxow.hs).
+// Each rule's failure lists every missing redeemer (missingRedeemerDetail),
+// so the first is kept. It adds the UTXOS CollectErrors failure collecting
+// the scripts' inputs reports for them (collectErrorsFailure).
 func missingRedeemerFailures(
 	failures []rankedRuleFailure,
 ) []rankedRuleFailure {
-	type redeemerKey struct {
-		key    lcommon.RedeemerKey
-		script lcommon.ScriptHash
-	}
-	seen := map[redeemerKey]struct{}{}
 	ret := make([]rankedRuleFailure, 0, len(failures))
 	var noRedeemers []collectNoRedeemer
+	reported := false
 	for _, failure := range failures {
 		missing, ok := errors.AsType[*MissingRedeemerError](failure.err)
 		if !ok {
 			ret = append(ret, failure)
 			continue
 		}
-		rule, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](
-			missing.Err,
-		)
-		if !ok {
-			ret = append(ret, failure)
+		if reported {
 			continue
 		}
-		key := redeemerKey{
-			key:    lcommon.RedeemerKey{Tag: rule.Tag, Index: rule.Index},
-			script: rule.ScriptHash,
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
+		reported = true
 		failure.rank = conwayRuleIdRank(
 			lcommon.UtxoValidationRuleRequiredRedeemers,
 		)
 		ret = append(ret, failure)
-		noRedeemers = append(noRedeemers, collectNoRedeemer{
-			key: key.key,
-			err: &NoRedeemerError{
-				Tag:  missing.Tag,
-				Item: missing.Item,
-				Err:  rule,
-			},
-		})
+		for _, purpose := range missing.Purposes {
+			noRedeemers = append(noRedeemers, collectNoRedeemer{
+				key: purpose.key(),
+				err: &NoRedeemerError{
+					Tag:  purpose.Tag,
+					Item: purpose.Item,
+					Err: lcommon.MissingRedeemerForScriptError{
+						ScriptHash:  purpose.ScriptHash,
+						Tag:         purpose.Tag,
+						Index:       purpose.Index,
+						RedeemerKey: purpose.key(),
+					},
+				},
+			})
+		}
 	}
 	if len(noRedeemers) == 0 {
 		return ret

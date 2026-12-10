@@ -713,8 +713,11 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 	}{
 		"missing redeemer": {
 			cause: &eras.MissingRedeemerError{
-				Tag:  lcommon.RedeemerTagReward,
-				Item: account,
+				Purposes: []eras.RedeemerPurpose{{
+					Tag:        lcommon.RedeemerTagReward,
+					Item:       account,
+					ScriptHash: lcommon.ScriptHash(script),
+				}},
 				Err: lcommon.MissingRedeemerForScriptError{
 					ScriptHash: lcommon.ScriptHash(script),
 					Tag:        lcommon.RedeemerTagReward,

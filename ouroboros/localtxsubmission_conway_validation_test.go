@@ -428,6 +428,106 @@ func TestLocalTxSubmissionConwayMissingRedeemerWire(t *testing.T) {
 	assert.Less(t, collectIdx, missingIdx, "failures: %v", failures)
 }
 
+// TestLocalTxSubmissionConwayMissingRedeemersWire validates two Plutus V3
+// mints with no redeemer. cardano-node lists both purposes in one UTXOW
+// MissingRedeemers, in scripts-needed order, and both in one UTXOS
+// CollectErrors, last first.
+func TestLocalTxSubmissionConwayMissingRedeemersWire(t *testing.T) {
+	t.Parallel()
+	good := conwayRejectionTestInput(0x01)
+	ls := conwayRejectionTestLedger(
+		t,
+		conwayRejectionTestUtxo{input: good, coin: 10_000_000},
+	)
+	scripts := []lcommon.PlutusV3Script{
+		lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00}),
+		lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x01}),
+	}
+	policies := []lcommon.ScriptHash{scripts[0].Hash(), scripts[1].Hash()}
+	if bytes.Compare(policies[0][:], policies[1][:]) > 0 {
+		policies[0], policies[1] = policies[1], policies[0]
+	}
+	mint := map[cbor.ByteString]map[cbor.ByteString]int64{}
+	for _, policy := range policies {
+		mint[cbor.NewByteString(policy[:])] = map[cbor.ByteString]int64{
+			cbor.NewByteString([]byte("tok")): 1,
+		}
+	}
+	inputs := cbor.NewSetType([]shelley.ShelleyTransactionInput{good}, true)
+	bodyRaw, err := cbor.Encode(map[uint]any{
+		0:  inputs,
+		1:  []any{cbor.RawMessage(conwayRejectionTestOutput(t, 0, 9_500_000))},
+		2:  uint64(500_000),
+		9:  mint,
+		13: inputs,
+	})
+	require.NoError(t, err)
+	bodyHash := lcommon.Blake2b256Hash(bodyRaw)
+	raw, err := cbor.Encode([]any{
+		cbor.RawMessage(bodyRaw),
+		map[uint]any{
+			0: []any{[]any{
+				[]byte(conwayRejectionTestKey.Public().(ed25519.PublicKey)),
+				ed25519.Sign(conwayRejectionTestKey, bodyHash[:]),
+			}},
+			7: []any{[]byte(scripts[0]), []byte(scripts[1])},
+		},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+
+	var reply []any
+	_, err = cbor.Decode(conwayRejectionTestWire(t, tx, ls), &reply)
+	require.NoError(t, err)
+	require.Len(t, reply, 1)
+	eraFailures, ok := reply[0].([]any)
+	require.True(t, ok)
+	require.Len(t, eraFailures, 2)
+	failures, ok := eraFailures[1].([]any)
+	require.True(t, ok)
+	purpose := func(policy lcommon.ScriptHash) []any {
+		return []any{uint64(1), policy.Bytes()}
+	}
+	collectErrors := ledgerTestUtxo(0, []any{uint64(1), []any{
+		[]any{uint64(0), purpose(policies[1])},
+		[]any{uint64(0), purpose(policies[0])},
+	}})
+	missingRedeemers := ledgerTestUtxow(uint64(10), []any{
+		[]any{purpose(policies[0]), policies[0].Bytes()},
+		[]any{purpose(policies[1]), policies[1].Bytes()},
+	})
+	normalize := func(v any) string {
+		encoded, err := cbor.Encode(v)
+		require.NoError(t, err)
+		return hex.EncodeToString(encoded)
+	}
+	// isMissingRedeemers matches UTXOW (1) MissingRedeemers (10).
+	isMissingRedeemers := func(failure any) bool {
+		outer, ok := failure.([]any)
+		if !ok || len(outer) != 2 || outer[0] != uint64(1) {
+			return false
+		}
+		inner, ok := outer[1].([]any)
+		return ok && len(inner) == 2 && inner[0] == uint64(10)
+	}
+	var collect, missing []int
+	for idx, failure := range failures {
+		if isMissingRedeemers(failure) {
+			missing = append(missing, idx)
+		}
+		if normalize(failure) == normalize(collectErrors) {
+			collect = append(collect, idx)
+		}
+	}
+	require.Len(t, collect, 1, "CollectErrors with both purposes: %v", failures)
+	require.Len(t, missing, 1, "one MissingRedeemers with both purposes: %v", failures)
+	assert.Equal(t, normalize(missingRedeemers), normalize(failures[missing[0]]))
+	assert.Less(t, collect[0], missing[0], "failures: %v", failures)
+}
+
 // TestLocalTxSubmissionConwayAllInputsSpentWire pins the reply cardano-node
 // gives a transaction none of whose spending inputs is in the UTxO: the
 // MEMPOOL rule's single ConwayMempoolFailure, with no LEDGER failure beside
