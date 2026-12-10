@@ -41,8 +41,10 @@ provides pluggable storage and client interfaces.
   uses the shared API TLS configuration. It serves transaction submission
   and evaluation (`submitTransaction`, `evaluateTransaction`) and mempool
   monitoring (`acquireMempool`, `nextTransaction`, `hasTransaction`,
-  `sizeOfMempool`, `releaseMempool`); the other Cardano mini-protocol methods
-  require their own implementations.
+  `sizeOfMempool`, `releaseMempool`) and chain synchronization
+  (`findIntersection`, `nextBlock`, WebSocket only because a cursor needs a
+  connection to live in); the ledger-state query methods require their own
+  implementation.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin

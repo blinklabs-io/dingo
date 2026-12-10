@@ -95,8 +95,15 @@ func (t *transport) runWebSocket(
 			if ctx.Err() != nil {
 				return
 			}
+			// The request stays unanswered until its reply is written, and
+			// admission runs under the same lock, so a request that arrives
+			// once the reply is out sees it answered. Only requests the reader
+			// admitted are finished, and wellFormed is the reader's test.
 			writeMu.Lock()
 			err := conn.WriteMessage(websocket.TextMessage, response)
+			if s.finished != nil && s.wellFormed(body) {
+				s.finished(requestMethod(body))
+			}
 			writeMu.Unlock()
 			if err != nil {
 				cancel()
@@ -119,7 +126,25 @@ func (t *transport) runWebSocket(
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(readWait))
-			protocol := s.protocolOf(body)
+			method := requestMethod(body)
+			if s.admit != nil && s.wellFormed(body) {
+				writeMu.Lock()
+				fault := s.admit(method)
+				var err error
+				if fault != nil {
+					err = conn.WriteMessage(
+						websocket.TextMessage, refuse(body, method, fault),
+					)
+				}
+				writeMu.Unlock()
+				if err != nil {
+					return
+				}
+				if fault != nil {
+					continue
+				}
+			}
+			protocol := s.protocols[method]
 			inbox := lanes[protocol]
 			if inbox == nil {
 				inbox = &requestQueue{ready: sync.NewCond(&sync.Mutex{})}
