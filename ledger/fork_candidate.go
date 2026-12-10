@@ -511,10 +511,13 @@ func (ls *LedgerState) installForkCandidate(
 		}
 	}
 	supersededChain := ls.blockfetchBatchChainGeneration
+	supersededWithdrawals := ls.blockfetchBatchChainWithdrawals
 	defer func() {
 		ls.blockfetchBatchChainGeneration = supersededChain
+		ls.blockfetchBatchChainWithdrawals = supersededWithdrawals
 	}()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
+	ls.blockfetchBatchChainWithdrawals = ls.chain.BlockWithdrawalGeneration()
 	ls.pendingBlockfetchEvents = slices.Grow(ls.pendingBlockfetchEvents, len(candidate.blocks))
 	for _, block := range candidate.blocks {
 		ls.pendingBlockfetchEvents = append(ls.pendingBlockfetchEvents, pendingBlockfetchEvent{

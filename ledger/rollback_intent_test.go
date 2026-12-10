@@ -1101,6 +1101,7 @@ func TestRecoverRollbackIntentAdvancesRollbackGeneration(t *testing.T) {
 		ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
 	))
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
+	ls.blockfetchBatchChainWithdrawals = ls.chain.BlockWithdrawalGeneration()
 	require.True(t, ls.blockfetchBatchStillCurrent())
 
 	require.NoError(t, ls.recoverRollbackIntent(ctx))

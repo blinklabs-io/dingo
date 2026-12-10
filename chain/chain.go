@@ -250,6 +250,21 @@ func (c *Chain) WithdrawalGeneration() uint64 {
 	return c.withdrawalGeneration.Load()
 }
 
+// BlockWithdrawalGeneration returns a counter that advances, under the chain
+// mutex, before and after each operation that removes a block from the chain:
+// rollbacks and the restores that undo a failed add. It never moves back.
+//
+// A caller that reads it before reading the chain's blocks or queued headers,
+// and compares it again under the chain mutex, as an admission predicate does,
+// learns whether a block has been removed since: the comparison and the
+// removal are serialized by the same lock.
+func (c *Chain) BlockWithdrawalGeneration() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.blockWithdrawalGeneration.Load()
+}
+
 func (c *Chain) beginWithdrawalLocked() func() {
 	c.withdrawalGeneration.Add(1)
 	return func() { c.withdrawalGeneration.Add(1) }

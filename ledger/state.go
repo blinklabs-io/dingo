@@ -1975,6 +1975,16 @@ type LedgerState struct {
 	// discarded rather than applied. Guarded by
 	// chainsyncBlockfetchMutex, like the rest of the per-batch state.
 	blockfetchBatchChainGeneration uint64
+	// blockfetchBatchChainWithdrawals is the chain's BlockWithdrawalGeneration
+	// when the current batch was requested, read before its header range.
+	// Some rewinds truncate the chain without chainsyncBlockfetchMutex (the
+	// reconciliation of the primary chain with the ledger tip, the recovery of
+	// a rollback intent), so no rollback generation they publish is atomic
+	// with their truncation. The chain advances this counter under its own
+	// mutex, which the admission check also runs under, so a batch requested
+	// against blocks any truncation removed is refused. Guarded by
+	// chainsyncBlockfetchMutex, like the rest of the per-batch state.
+	blockfetchBatchChainWithdrawals uint64
 	// blockfetchDiscardConnId identifies an abandoned request whose late
 	// blocks and BatchDone must be ignored until the replacement request
 	// starts. blockfetchDiscardBatchesRemaining counts how many outstanding
@@ -2003,7 +2013,9 @@ type LedgerState struct {
 	// reader that has observed a rollback's effect on the chain always observes
 	// the new value; a validation refusal restores the previous value under the
 	// blockfetch mutex. Written by rollback paths and read by blockfetch paths,
-	// so it is atomic.
+	// so it is atomic. It also covers rollbacks that only drop queued headers;
+	// a truncation by a rewind that does not hold the blockfetch mutex is
+	// covered by blockfetchBatchChainWithdrawals instead.
 	chainRollbackGeneration atomic.Uint64
 	// Failures to obtain one specific queued header range, keyed by its
 	// start point and counting both a NoBlocks reply and a batch that
