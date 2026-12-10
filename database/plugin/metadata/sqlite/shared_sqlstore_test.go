@@ -3698,3 +3698,33 @@ INSERT INTO resign_committee_cold (
 		},
 	}, got)
 }
+
+func TestSharedSQLStoreGetTransactionBlockHashes(t *testing.T) {
+	t.Parallel()
+	store, _ := newSharedSQLStore(t)
+	blockA := bytes.Repeat([]byte{0xe1}, 32)
+	blockB := bytes.Repeat([]byte{0xe2}, 32)
+	txA := &mockTransaction{hash: lcommon.Blake2b256{0xe3}, isValid: true}
+	txB := &mockTransaction{hash: lcommon.Blake2b256{0xe4}, isValid: true}
+	require.NoError(t, store.SetTransaction(
+		txA, ocommon.Point{Slot: 10, Hash: blockA}, 0, nil, false, nil, 0,
+	))
+	require.NoError(t, store.SetTransaction(
+		txB, ocommon.Point{Slot: 20, Hash: blockB}, 0, nil, false, nil, 0,
+	))
+	unknown := bytes.Repeat([]byte{0xe5}, 32)
+
+	got, err := store.GetTransactionBlockHashes(
+		[][]byte{txA.hash.Bytes(), txB.hash.Bytes(), unknown},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]byte{
+		string(txA.hash.Bytes()): blockA,
+		string(txB.hash.Bytes()): blockB,
+	}, got)
+
+	empty, err := store.GetTransactionBlockHashes(nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}

@@ -1262,6 +1262,14 @@ type TransactionStore interface {
 		types.Txn,
 	) ([]models.Transaction, error)
 
+	// GetTransactionBlockHashes maps each applied transaction hash to the
+	// hash of its block without loading the transactions' associations.
+	// Keys are the raw transaction hash bytes as a string.
+	GetTransactionBlockHashes(
+		[][]byte, // hashes
+		types.Txn,
+	) (map[string][]byte, error)
+
 	// GetTransactionsByBlockHash retrieves all transactions
 	// for a given block hash, ordered by block_index.
 	GetTransactionsByBlockHash(

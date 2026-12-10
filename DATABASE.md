@@ -9471,6 +9471,22 @@ consumed before returning; only the numeric total and owned error text survive.
 The caller's transaction and cancellation still govern the query. PostgreSQL
 and MySQL retain per-row unsigned validation in Go. No schema change.
 
+### `GetTransactionBlockHashes`
+
+```sql
+SELECT t.hash, bi.hash
+FROM "transaction" t
+JOIN applied_transaction a ON a.tx_id = t.id
+LEFT JOIN block_identity bi ON bi.id = a.block_id
+WHERE t.hash IN (...);
+```
+
+Returns the block hash of each applied transaction and loads none of its
+associations, for callers that need only the block a transaction landed in
+(`/addresses/{address}/utxos` pages). A hash with no applied transaction is
+absent from the result. The hashes are read in chunks of the dialect's
+parameter limit. No schema change.
+
 ### `GetTransactionsByBlockHash`
 
 ```sql

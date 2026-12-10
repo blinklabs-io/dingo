@@ -271,6 +271,60 @@ FROM `+appliedTransactionFrom+` WHERE t.hash IN (`+bindPlaceholders(len(chunk))+
 	return ret, nil
 }
 
+// GetTransactionBlockHashes maps each applied transaction hash to the hash of
+// the block that applied it. It reads two identity columns and none of the
+// transaction's associations. A hash with no applied transaction is absent
+// from the result.
+func (s *Store) GetTransactionBlockHashes(
+	hashes [][]byte,
+	txn types.Txn,
+) (map[string][]byte, error) {
+	ret := make(map[string][]byte, len(hashes))
+	if len(hashes) == 0 {
+		return ret, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	for start := 0; start < len(hashes); start += s.dialect.ParameterLimit() {
+		end := min(start+s.dialect.ParameterLimit(), len(hashes))
+		chunk := hashes[start:end]
+		args := make([]any, len(chunk))
+		for i := range chunk {
+			args[i] = chunk[i]
+		}
+		rows, err := db.QueryContext(
+			ctx,
+			s.dialect.Rebind(
+				`SELECT t.hash, bi.hash
+FROM `+appliedTransactionFrom+`
+LEFT JOIN block_identity AS bi ON bi.id = a.block_id
+WHERE t.hash IN (`+bindPlaceholders(len(chunk))+`)`,
+			),
+			args...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("get tx block hashes: %w", err)
+		}
+		for rows.Next() {
+			var txHash, blockHash []byte
+			if err := rows.Scan(&txHash, &blockHash); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan tx block hash: %w", err)
+			}
+			ret[string(txHash)] = blockHash
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ret, nil
+}
+
 func (s *Store) GetTransactionHashesAfterSlot(
 	slot uint64,
 	txn types.Txn,
