@@ -228,20 +228,25 @@ func ValidateTxConway(
 	var failures []rankedRuleFailure
 	for _, validationRule := range conwayValidationRules(ls) {
 		err = validationRule.validationFunc(tx, slot, ls, pp)
-		if err != nil {
-			failures = append(failures, rankedRuleFailure{
-				rank: conwayRuleRank(validationRule.index),
-				err: fmt.Errorf(
-					"conway utxo validation rule %d: %w",
-					validationRule.index,
-					proposalDetail(
-						conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams),
-						validationRule.validationFunc,
-						tx, slot, ls, pp,
-					),
-				),
-			})
+		if err == nil {
+			continue
 		}
+		detail := conwayRuleFailureDetail(err, tx, slot, ls, tmpPparams)
+		if detail == nil {
+			continue
+		}
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleRank(validationRule.index),
+			err: fmt.Errorf(
+				"conway utxo validation rule %d: %w",
+				validationRule.index,
+				proposalDetail(
+					detail,
+					validationRule.validationFunc,
+					tx, slot, ls, pp,
+				),
+			),
+		})
 	}
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
 		failures = append(failures, failure)

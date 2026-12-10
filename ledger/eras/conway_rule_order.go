@@ -242,18 +242,22 @@ func unresolvedInput(err error) (lcommon.TransactionInput, bool) {
 }
 
 // withoutRedundantScriptDataHashFailures drops the redeemer-witness rule's
-// complaint that a script data hash has no redeemers once a script integrity
-// hash mismatch is reported. The ledger has no such failure: the hash it
-// names is wrong because it covers redeemers the transaction does not carry,
-// which is the mismatch already reported.
+// complaint that a script data hash has no redeemers. The ledger has no such
+// failure: checkScriptIntegrityHash (Alonzo Rules/Utxow.hs) alone judges that
+// hash, as a mismatch when it covers redeemers the transaction does not
+// carry, or not at all when a Plutus language in use makes it the expected
+// hash. The complaint is kept only while an integrity failure remains that
+// could not be judged against the ledger's expected hash.
 func withoutRedundantScriptDataHashFailures(
 	failures []rankedRuleFailure,
 ) []rankedRuleFailure {
-	mismatch := slices.ContainsFunc(failures, func(f rankedRuleFailure) bool {
-		_, ok := errors.AsType[*ScriptIntegrityHashMismatchError](f.err)
-		return ok
+	unjudged := slices.ContainsFunc(failures, func(f rankedRuleFailure) bool {
+		if _, ok := errors.AsType[*ScriptIntegrityHashMismatchError](f.err); ok {
+			return false
+		}
+		return isScriptIntegrityFailure(f.err)
 	})
-	if !mismatch {
+	if unjudged {
 		return failures
 	}
 	return slices.DeleteFunc(failures, func(f rankedRuleFailure) bool {

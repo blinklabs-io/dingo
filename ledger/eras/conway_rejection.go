@@ -151,7 +151,8 @@ func (e *WithdrawalsError) Unwrap() error { return e.Err }
 
 // conwayRuleFailureDetail attaches the data cardano-node reports for a rule
 // failure whose gouroboros error does not carry it. It returns err unchanged
-// when the failure needs nothing more or the data cannot be derived.
+// when the failure needs nothing more or the data cannot be derived, and nil
+// when the ledger raises no failure for it.
 func conwayRuleFailureDetail(
 	err error,
 	tx lcommon.Transaction,
@@ -223,7 +224,7 @@ func isScriptIntegrityFailure(err error) bool {
 // decides whether a hash is needed from the redeemers and witness datums
 // alone, so for a missing or unneeded hash the expected side is rebuilt here
 // with the languages in use counted too. It returns err unchanged when that
-// cannot be done, or when the ledger would find no mismatch.
+// cannot be done, and nil when the ledger would find no mismatch.
 func scriptIntegrityDetail(
 	err error,
 	tx lcommon.Transaction,
@@ -258,10 +259,10 @@ func scriptIntegrityDetail(
 	}
 	switch {
 	case detail.Supplied == nil && detail.Expected == nil:
-		return err
+		return nil
 	case detail.Supplied != nil && detail.Expected != nil &&
 		*detail.Supplied == *detail.Expected:
-		return err
+		return nil
 	}
 	return detail
 }

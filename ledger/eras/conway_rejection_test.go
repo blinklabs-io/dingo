@@ -633,3 +633,54 @@ func TestValidateTxConwayReportsAbsentScriptIntegrityHashAsMismatch(
 		})
 	}
 }
+
+// A Plutus language in use makes mkScriptIntegrity (Alonzo Tx.hs) expect a
+// hash even with no redeemers and no witness datums, so a body hash over the
+// empty redeemers and that language view passes checkScriptIntegrityHash
+// (Alonzo Rules/Utxow.hs). The transaction still fails, but only for the
+// redeemer the V3 mint lacks.
+func TestValidateTxConwayAcceptsLanguageOnlyScriptIntegrityHash(
+	t *testing.T,
+) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	v3Script := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	policy := v3Script.Hash()
+	costModels := map[uint][]int64{2: {1, 2, 3}}
+	v3LangViews, err := lcommon.EncodeLangViews(
+		map[uint]struct{}{2: {}}, costModels,
+	)
+	require.NoError(t, err)
+	expected := lcommon.Blake2b256Hash(slices.Concat([]byte{0xa0}, v3LangViews))
+	mint := map[cbor.ByteString]map[cbor.ByteString]int64{
+		cbor.NewByteString(policy[:]): {cbor.NewByteString([]byte("tok")): 1},
+	}
+	ls := newMockLedgerState()
+	ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+	body := map[uint]any{
+		0: rejectionTestInputSet(spent),
+		1: []any{cbor.RawMessage(
+			rejectionTestOutputCbor(t, owner, 9_800_000, nil),
+		)},
+		2:  uint64(200_000),
+		9:  mint,
+		11: expected[:],
+	}
+	witnesses := map[uint]any{7: []any{[]byte(v3Script)}}
+	raw, err := cbor.Encode([]any{body, witnesses, true, nil})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	pp := &conway.ConwayProtocolParameters{CostModels: costModels}
+	pp.ProtocolVersion.Major = 11
+
+	err = ValidateTxConway(tx, 0, ls, pp)
+	require.Error(t, err)
+	assert.ErrorAs(t, err, new(lcommon.MissingRedeemerForScriptError))
+	assert.NotErrorAs(t, err, new(*ScriptIntegrityHashMismatchError))
+	assert.NotErrorAs(t, err, new(lcommon.ExtraneousScriptDataHashError))
+	assert.NotErrorAs(
+		t, err, new(lcommon.MissingRedeemersForScriptDataHashError),
+	)
+}
