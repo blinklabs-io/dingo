@@ -85,7 +85,7 @@ func (ls *LedgerState) queryShelleyGovState(
 	if err != nil {
 		return nil, err
 	}
-	proposals, err := ls.liveGovActionStates(ctx, txn, at)
+	proposals, err := ls.govActionStatesAt(ctx, txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -119,9 +119,9 @@ func (ls *LedgerState) queryShelleyGovState(
 	}}, nil
 }
 
-// liveGovActionStates returns the Conway proposals set at the query point,
+// govActionStatesAt returns the Conway proposals set at the query point,
 // each with its votes there.
-func (ls *LedgerState) liveGovActionStates(
+func (ls *LedgerState) govActionStatesAt(
 	ctx context.Context,
 	txn ledgerdb.Txn,
 	at QueryPoint,
