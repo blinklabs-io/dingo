@@ -267,8 +267,12 @@ func (s *Store) DataBytes() int64 {
 // Close closes the store. Closing a Snapshot releases the snapshot and
 // leaves the database open.
 //
-// Close returns once the directory lock is free, so the directory can be
-// reopened at once; see closeDB.
+// Closing the database waits up to dirlock.ReleaseTimeout for its directory
+// lock to be released, even when the close fails, so that an in-process
+// reopen is not refused by a lock a forked child inherited. The wait is
+// best-effort: a lock still held after the timeout is logged rather than
+// returned as an error, and the next Open of the directory then fails with
+// Badger's lock error. See closeDB.
 func (s *Store) Close() error {
 	if s.snap != nil {
 		s.snap.release()
