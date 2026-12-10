@@ -14606,6 +14606,20 @@ func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameter
 	)
 }
 
+// ConsensusContextGeneration identifies the published epoch, epoch nonce, era
+// and protocol parameters that CurrentEpochNonceAndPParamsForReporting
+// reports. It stays the same across publications that only move the applied
+// tip and changes when any of those inputs does, so a caller can reuse a
+// result derived from them while the value is unchanged. Zero means no
+// snapshot has been published.
+func (ls *LedgerState) ConsensusContextGeneration() uint64 {
+	snapshot := ls.loadConsensusSnapshot()
+	if snapshot == nil {
+		return 0
+	}
+	return snapshot.contextGeneration
+}
+
 // CurrentEpochNonceAndPParamsForReporting returns the current epoch, its
 // epoch nonce and the reporting view of its protocol parameters (see
 // GetCurrentPParamsForReporting), all read from one published consensus

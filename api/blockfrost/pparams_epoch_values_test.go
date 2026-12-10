@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -332,4 +333,72 @@ VALUES (?, ?, ?, ?)`,
 		require.NotNil(t, info.CostModelsRaw)
 		assert.Equal(t, want, *info.CostModelsRaw, "epoch %d", epoch)
 	}
+}
+
+// TestCurrentProtocolParamsAreConvertedOncePerConsensusContext requires
+// repeated reads of an unchanged context to share the converted cost models
+// and the encoded response body, and a changed context to rebuild them.
+func TestCurrentProtocolParamsAreConvertedOncePerConsensusContext(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	fx := newAdapterFixtureWithLedgerConfig(t, dbtest.IndexerOptions{},
+		ledger.LedgerStateConfig{
+			CardanoNodeConfig:     nodeConfig,
+			ManualBlockProcessing: true,
+		},
+	)
+	require.NoError(t, fx.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		Epochs: []models.Epoch{{
+			EraId:         babbage.EraIdBabbage,
+			LengthInSlots: uint(nodeConfig.ShelleyGenesis().EpochLength),
+			SlotLength:    1_000,
+			Nonce:         bytes.Repeat([]byte{0x1a}, 32),
+		}},
+	}))
+	startAdapterLedgerWithPParams(t, fx.adapter, babbage.EraIdBabbage,
+		&babbage.BabbageProtocolParameters{
+			AdaPerUtxoByte: 4310,
+			CostModels:     map[uint][]int64{0: {1, 2, 3}},
+		},
+	)
+
+	first, err := fx.adapter.CurrentProtocolParams()
+	require.NoError(t, err)
+	second, err := fx.adapter.CurrentProtocolParams()
+	require.NoError(t, err)
+	require.NotEmpty(t, first.CostModels)
+	assert.Equal(
+		t,
+		reflect.ValueOf(first.CostModels).Pointer(),
+		reflect.ValueOf(second.CostModels).Pointer(),
+		"an unchanged context must not rebuild the cost-model view",
+	)
+
+	body, err := fx.adapter.LatestProtocolParamsJSON()
+	require.NoError(t, err)
+	var want bytes.Buffer
+	require.NoError(t, json.NewEncoder(&want).Encode(
+		protocolParamsResponse(first),
+	))
+	assert.Equal(t, want.Bytes(), body)
+	again, err := fx.adapter.LatestProtocolParamsJSON()
+	require.NoError(t, err)
+	assert.Same(t, &body[0], &again[0], "the body must be encoded once")
+
+	// An entry from another consensus context must not be served.
+	stale := &currentParamsEntry{
+		generation: fx.adapter.ledgerState.ConsensusContextGeneration() + 1,
+		info:       ProtocolParamsInfo{Epoch: 9999},
+	}
+	fx.adapter.paramsCache.Store(stale)
+	rebuilt, err := fx.adapter.CurrentProtocolParams()
+	require.NoError(t, err)
+	assert.Equal(t, first.Epoch, rebuilt.Epoch)
+	assert.Equal(t, "4310", rebuilt.MinUtxo)
 }
