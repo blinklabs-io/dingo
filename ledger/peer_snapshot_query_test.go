@@ -122,6 +122,7 @@ func TestQueryLedgerPeerSnapshotEmptyAtOrigin(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.NoError(t, err)
@@ -148,6 +149,7 @@ func TestQueryLedgerPeerSnapshotRealSlotZero(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.NoError(t, err)
@@ -710,6 +712,7 @@ func TestLedgerPeerSnapshotExportedMatchesTheQuery(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.NoError(t, err)

@@ -1585,7 +1585,7 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 			ls.queryShelleyStakeDelegDeposits(ctx, q.Creds.Items(), at, txn),
 		)
 	case *olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery:
-		return ls.queryLedgerPeerSnapshot(ctx, q, txn)
+		return ls.queryLedgerPeerSnapshot(ctx, q, at, txn)
 	case *olocalstatequery.ShelleyStakePoolsQuery:
 		return ls.queryShelleyStakePools(ctx, at, txn)
 	case *olocalstatequery.ShelleyDRepStateQuery:

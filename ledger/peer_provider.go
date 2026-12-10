@@ -113,7 +113,7 @@ func NewPoolRelayProvider(
 		}
 		txn, release := ledgerState.readTxn(ctx, nil)
 		defer release()
-		distribution, err := ledgerState.ledgerPeerPoolStake(txn)
+		distribution, err := ledgerState.ledgerPeerPoolStake(txn, QueryPoint{})
 		if err != nil {
 			return nil, err
 		}

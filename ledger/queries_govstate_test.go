@@ -193,7 +193,12 @@ func TestQueryShelleyGovStateNoConfidenceReportsNoCommittee(t *testing.T) {
 	assert.Nil(t, state.Constitution.ScriptHash)
 }
 
-func TestQueryShelleyGovStateRefusesPinnedPoint(t *testing.T) {
+// TestQueryShelleyGovStateRefusesPinnedPointWithoutEpochRecord pins that a
+// point behind the tip no epoch record covers is refused as unavailable
+// historical state.
+func TestQueryShelleyGovStateRefusesPinnedPointWithoutEpochRecord(
+	t *testing.T,
+) {
 	t.Parallel()
 
 	db := newTestDB(t)
@@ -314,7 +319,7 @@ func TestQueryShelleyGovStateSeatsGenesisCommitteeWithoutEnactedQuorum(
 		}}, nil),
 	)
 
-	committee, err := ls.govStateCommittee(ctx, nil)
+	committee, err := ls.govStateCommittee(ctx, nil, QueryPoint{})
 	require.NoError(t, err)
 	require.NotNil(t, committee)
 	assert.Len(t, committee.Members, 1)
@@ -389,6 +394,8 @@ func TestQueryShelleyGovStateAnswersPinnedPointAtTheTip(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// Behind the tip the state is read at the point, whose epoch no record
+	// covers here.
 	_, err = ls.queryShelleyGovState(
 		context.Background(),
 		QueryPoint{Slot: tip.Slot - 1, Hash: tip.Hash},

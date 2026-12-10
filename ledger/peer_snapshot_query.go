@@ -58,12 +58,13 @@ var bigLedgerPeerQuota = big.NewRat(9, 10)
 // for big ledger peers or version 3 for all ledger peers, both of which also
 // carry the tip's block hash and the network magic.
 //
-// Point-in-time behavior: the snapshot reads through txn, so inside a
-// QueryView it describes the tip the view was acquired at; without one it
-// describes the current tip. The reported slot is that tip's slot.
+// Point-in-time behavior: the snapshot describes the query point, the tip of
+// txn when the query names none. Inside a QueryView the tip is the one the
+// view was acquired at. The reported slot is that point's slot.
 func (ls *LedgerState) queryLedgerPeerSnapshot(
 	ctx context.Context,
 	q *olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery,
+	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
 	var magic uint32
@@ -77,14 +78,23 @@ func (ls *LedgerState) queryLedgerPeerSnapshot(
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
 
-	// Read the tip from the same read transaction as the pool/stake data so
-	// the reported snapshot slot describes the exact point the relays and
-	// stake were observed at, even under a concurrent block apply or rollback.
-	tip, err := ls.ledgerDB().GetTip(txn)
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
-		return nil, fmt.Errorf("GetLedgerPeerSnapshot: get tip: %w", err)
+		return nil, err
 	}
-	result, err := ls.ledgerPeerSnapshotAtTip(ctx, q.PeerKind, tip.Point, txn)
+	point := ocommon.NewPoint(at.Slot, at.Hash)
+	if !at.pinned() {
+		// Read the tip from the same read transaction as the pool/stake
+		// data so the reported snapshot slot describes the exact point the
+		// relays and stake were observed at, even under a concurrent block
+		// apply or rollback.
+		tip, err := ls.ledgerDB().GetTip(txn)
+		if err != nil {
+			return nil, fmt.Errorf("GetLedgerPeerSnapshot: get tip: %w", err)
+		}
+		point = tip.Point
+	}
+	result, err := ls.ledgerPeerSnapshotAt(ctx, q.PeerKind, at, point, txn)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +104,7 @@ func (ls *LedgerState) queryLedgerPeerSnapshot(
 	return forLedgerPeerSnapshotV23(
 		result,
 		q.PeerKind,
-		tip.Point,
+		point,
 		magic,
 	)
 }
@@ -119,8 +129,8 @@ func (ls *LedgerState) LedgerPeerSnapshot(
 			"ledger peer snapshot: get tip: %w", err,
 		)
 	}
-	return ls.ledgerPeerSnapshotAtTip(
-		ctx, olocalstatequery.LedgerPeerKindAll, tip.Point, txn,
+	return ls.ledgerPeerSnapshotAt(
+		ctx, olocalstatequery.LedgerPeerKindAll, QueryPoint{}, tip.Point, txn,
 	)
 }
 
@@ -173,19 +183,27 @@ func forLedgerPeerSnapshotV23(
 	return result, nil
 }
 
-// ledgerPeerSnapshotAtTip reads the pool distribution, the active pools and
-// their relays through txn and assembles the version-agnostic snapshot for
-// the tip.
-func (ls *LedgerState) ledgerPeerSnapshotAtTip(
+// ledgerPeerSnapshotAt reads the pool distribution, the active pools and
+// their relays at the query point at through txn and assembles the
+// version-agnostic snapshot for point, the chain point at names or, when at
+// is not pinned, the tip.
+func (ls *LedgerState) ledgerPeerSnapshotAt(
 	ctx context.Context,
 	peerKind olocalstatequery.LedgerPeerKind,
-	tipPoint ocommon.Point,
+	at QueryPoint,
+	point ocommon.Point,
 	txn ledgerdb.Txn,
 ) (olocalstatequery.LedgerPeerSnapshotResult, error) {
-	slot := withOriginSlot(tipPoint)
+	slot := withOriginSlot(point)
 	empty := emptyLedgerPeerSnapshot(slot)
 
-	pkhBytes, err := ls.ledgerDB().GetActivePoolKeyHashes(ctx, txn)
+	var pkhBytes [][]byte
+	var err error
+	if at.pinned() {
+		pkhBytes, err = ls.ledgerDB().GetActivePoolKeyHashesAtSlot(at.Slot, txn)
+	} else {
+		pkhBytes, err = ls.ledgerDB().GetActivePoolKeyHashes(ctx, txn)
+	}
 	if err != nil {
 		// Epoch data may not be synced yet for the current tip (early sync);
 		// there are simply no ledger peers to report at that point.
@@ -205,7 +223,7 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 		return empty, err
 	}
 
-	stakeByPool, err := ls.ledgerPeerPoolStake(txn)
+	stakeByPool, err := ls.ledgerPeerPoolStake(txn, at)
 	if err != nil {
 		if errors.Is(err, types.ErrNoEpochData) {
 			return empty, nil
@@ -227,7 +245,7 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	if len(pkhs) == 0 {
 		return empty, nil
 	}
-	pools, err := ls.ledgerDB().GetPools(ctx, pkhs, txn)
+	pools, err := ls.ledgerPeerPools(ctx, pkhs, at, txn)
 	if err != nil {
 		return empty, fmt.Errorf(
 			"GetLedgerPeerSnapshot: get pools: %w",
@@ -238,8 +256,33 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	return assembleLedgerPeerSnapshot(slot, stakeByPool, pools, peerKind), nil
 }
 
+// ledgerPeerPools returns the pools with the relays of the registration in
+// effect at the query point.
+func (ls *LedgerState) ledgerPeerPools(
+	ctx context.Context,
+	pkhs []lcommon.PoolKeyHash,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]models.Pool, error) {
+	if !at.pinned() {
+		return ls.ledgerDB().GetPools(ctx, pkhs, txn)
+	}
+	regs, err := ls.ledgerDB().GetPoolRegistrationsAtSlot(pkhs, at.Slot, txn)
+	if err != nil {
+		return nil, historicalAsOf(err, "the pool registrations", at.Slot)
+	}
+	pools := make([]models.Pool, 0, len(regs))
+	for _, reg := range regs {
+		pools = append(pools, models.Pool{
+			PoolKeyHash:  reg.PoolKeyHash,
+			Registration: []models.PoolRegistration{reg},
+		})
+	}
+	return pools, nil
+}
+
 // ledgerPeerPoolStake returns the stake of each pool in the ledger's pool
-// distribution at txn's tip, keyed by string(poolKeyHash): the snapshot
+// distribution at the query point, keyed by string(poolKeyHash): the snapshot
 // leader election and GetPoolDistr2 read, holding only pools with at least
 // one delegator. It is the reference node's set snapshot (nesPd): dingo
 // persists only mark rows, and the mark row LeaderStakeSnapshotEpoch names
@@ -251,10 +294,14 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 // drops hold none.
 func (ls *LedgerState) ledgerPeerPoolStake(
 	txn ledgerdb.Txn,
+	at QueryPoint,
 ) (map[string]uint64, error) {
-	epoch, _, err := ls.resolveAsOfEpoch(txn, QueryPoint{})
+	epoch, found, err := ls.resolveAsOfEpoch(txn, at)
 	if err != nil {
 		return nil, err
+	}
+	if !found && at.pinned() {
+		return nil, errEpochNotResolved(at)
 	}
 	snapshotEpoch, err := ls.leaderStakeSnapshotEpochInTxn(txn, epoch)
 	if err != nil {
