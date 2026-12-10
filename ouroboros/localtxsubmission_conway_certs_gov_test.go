@@ -534,6 +534,32 @@ func TestLocalTxSubmissionRejectReason_ConwayUndelegatedWithdrawals(
 	)
 }
 
+// A withdrawal failure the ledger reports for several accounts carries them
+// all, though the rule failure it wraps names only the first account and is
+// encodable on its own.
+func TestLocalTxSubmissionRejectReason_ConwayUndelegatedWithdrawalsAggregate(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 28) }
+	first, _ := ledgerTestRawAddress(t, []byte{0xe0}, hash(0x02))
+	second, _ := ledgerTestRawAddress(t, []byte{0xe0}, hash(0x01))
+	cause := fmt.Errorf(
+		"conway utxo validation rule 51: %w",
+		&eras.WithdrawalsError{
+			ProtocolMajor: 11,
+			NotDelegated:  []lcommon.Address{first, second},
+			Err:           conway.WithdrawalNotDelegatedToDRepError{RewardAddress: first},
+		},
+	)
+	expected := ledgerTestExpectedWire(
+		t,
+		[]any{4, []any{hash(0x01), hash(0x02)}},
+	)
+	assert.Equal(t, expected, ledgerTestRejectionWire(t, cause))
+	assert.Equal(t, expected, ledgerTestRejectionWire(t, errors.Join(cause)))
+}
+
 // GOV reports a network mismatch per proposal: the return account at 2 and
 // the offending withdrawal accounts of a treasury withdrawal at 3, each with
 // the ledger's network. A failure about one proposal carries its governance

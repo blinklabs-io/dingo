@@ -338,17 +338,31 @@ func localTxSubmissionCauses(err error) []error {
 		}
 		return causes
 	}
-	// Descend before matching: conwayLedgerFailure matches through wrappers,
-	// so matching first would collapse a wrapped join into its first
-	// recognized cause. Keep the wrapper itself when nothing below it is
-	// recognized, so the mempool-failure text retains its context.
-	if cause := errors.Unwrap(err); cause != nil {
+	// Descend only to reach a join: conwayLedgerFailure matches through
+	// wrappers, so matching first would collapse a wrapped join into its
+	// first recognized cause. Without a join below, keep the whole chain: a
+	// ledger/eras failure detail may wrap a rule failure that is encodable
+	// on its own but carries less, such as one account of several. Keep the
+	// wrapper itself when nothing below it is recognized, so the
+	// mempool-failure text retains its context.
+	if cause := errors.Unwrap(err); cause != nil && wrapsJoin(cause) {
 		causes := localTxSubmissionCauses(cause)
 		if slices.ContainsFunc(causes, isConwayLedgerFailure) {
 			return causes
 		}
 	}
 	return []error{err}
+}
+
+// wrapsJoin reports whether err, or an error its single-error Unwrap chain
+// reaches, joins several errors.
+func wrapsJoin(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, ok := err.(joinedErrors); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func isConwayLedgerFailure(cause error) bool {
