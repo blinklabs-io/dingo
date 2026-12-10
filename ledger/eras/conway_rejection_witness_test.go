@@ -318,3 +318,103 @@ func TestConwayRuleFailureDetail_InvalidWitnessesVKeysBeforeBootstrap(
 		t, [][]byte{[]byte(vkey), []byte(bootstrap)}, invalid.VKeys,
 	)
 }
+
+// ruleFailureIndex returns the position in a joined validation error of the
+// first failure matching match, or -1.
+func ruleFailureIndex(t *testing.T, err error, match func(error) bool) int {
+	t.Helper()
+	joined, ok := err.(interface{ Unwrap() []error })
+	require.True(t, ok, "validation error is not joined: %v", err)
+	for i, failure := range joined.Unwrap() {
+		if match(failure) {
+			return i
+		}
+	}
+	return -1
+}
+
+// A transaction whose only witness is a bootstrap witness with a bad
+// signature is rejected with InvalidWitnessesUTXOW naming that key, after
+// the metadata failure, as for a vkey witness.
+func TestValidateTxConwayReportsInvalidBootstrapWitness(t *testing.T) {
+	t.Parallel()
+	bootstrap, bootstrapKey := witnessTestKey(0x21)
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(rejectionTestInput(0x01)),
+			1: []any{},
+			2: uint64(200_000),
+			7: bytes.Repeat([]byte{0x11}, 32),
+		},
+		map[uint]any{
+			2: []any{[]any{
+				[]byte(bootstrap),
+				ed25519.Sign(bootstrapKey, []byte("not the body")),
+				bytes.Repeat([]byte{0x33}, 32),
+				[]byte{0xa0},
+			}},
+		},
+		true,
+		map[uint]any{1: "metadata"},
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+
+	err = ValidateTxConway(
+		tx, 0, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+
+	signatureAt := ruleFailureIndex(t, err, func(failure error) bool {
+		_, ok := errors.AsType[*InvalidWitnessesError](failure)
+		return ok
+	})
+	require.GreaterOrEqual(t, signatureAt, 0, "no signature failure in %v", err)
+	invalid, _ := errors.AsType[*InvalidWitnessesError](err)
+	require.NotNil(t, invalid)
+	assert.Equal(t, [][]byte{[]byte(bootstrap)}, invalid.VKeys)
+	metadataAt := ruleFailureIndex(t, err, func(failure error) bool {
+		_, ok := errors.AsType[lcommon.ConflictingMetadataHashError](failure)
+		return ok
+	})
+	require.GreaterOrEqual(t, metadataAt, 0, "no metadata failure in %v", err)
+	assert.Less(t, metadataAt, signatureAt)
+}
+
+// cardano-node reports UTXOW's own failures in reverse check order, and
+// validateNeededWitnesses runs before validateMetadata, so a missing
+// required signer is listed after ConflictingMetadataHash.
+func TestValidateTxConwayReportsMissingVKeyWitnessesAfterMetadata(
+	t *testing.T,
+) {
+	t.Parallel()
+	vkey, key := witnessTestKey(0x01)
+	tx := witnessTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+		7: bytes.Repeat([]byte{0x11}, 32),
+		14: cbor.NewSetType(
+			[]lcommon.Blake2b224{rejectionTestHash28(0x05)},
+			true,
+		),
+	}, map[uint]any{1: "metadata"}, []ed25519.PublicKey{vkey},
+		func(hash []byte, _ int) []byte { return ed25519.Sign(key, hash) },
+	)
+
+	err := ValidateTxConway(
+		tx, 0, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+
+	metadataAt := ruleFailureIndex(t, err, func(failure error) bool {
+		_, ok := errors.AsType[lcommon.ConflictingMetadataHashError](failure)
+		return ok
+	})
+	missingAt := ruleFailureIndex(t, err, func(failure error) bool {
+		_, ok := errors.AsType[*MissingVKeyWitnessesError](failure)
+		return ok
+	})
+	require.GreaterOrEqual(t, metadataAt, 0, "no metadata failure in %v", err)
+	require.GreaterOrEqual(t, missingAt, 0, "no missing-witness failure in %v", err)
+	assert.Less(t, metadataAt, missingAt)
+}

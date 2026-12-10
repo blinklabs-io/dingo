@@ -71,10 +71,14 @@ var conwayLedgerRuleOrder = []lcommon.UtxoValidationRuleId{
 	lcommon.UtxoValidationRuleSupplementalDatums,
 	lcommon.UtxoValidationRuleRequiredRedeemers,
 	lcommon.UtxoValidationRuleExtraneousRedeemers,
-	lcommon.UtxoValidationRuleSignatures,
+	// The ledger checks verified, then needed, witnesses before metadata,
+	// but cardano-node lists UTXOW's own failures in reverse check order
+	// (small-steps prepends them), so it reports ConflictingMetadataHash
+	// before MissingVKeyWitnessesUTXOW, and that before InvalidWitnessesUTXOW.
+	lcommon.UtxoValidationRuleMetadata,
 	lcommon.UtxoValidationRuleRequiredVKeyWitnesses,
 	lcommon.UtxoValidationRuleCollateralVKeyWitnesses,
-	lcommon.UtxoValidationRuleMetadata,
+	lcommon.UtxoValidationRuleSignatures,
 	lcommon.UtxoValidationRuleMalformedReferenceScripts,
 	lcommon.UtxoValidationRuleScriptDataHash,
 	// UTXO
@@ -146,42 +150,14 @@ func conwayRuleIdRank(id lcommon.UtxoValidationRuleId) int {
 
 type rankedRuleFailure struct {
 	rank int
-	// late sorts the failure after the others at its rank.
-	late bool
 	err  error
-}
-
-// conwayRuleFailure ranks the failure of the upstream rule with the given
-// index. gouroboros verifies witness signatures in its Signatures rule, which
-// also reports a key-locked input without a witness; cardano-node lists the
-// resulting InvalidWitnessesUTXOW after the metadata failures, so a signature
-// failure ranks just after the metadata rule.
-func conwayRuleFailure(index int, err error) rankedRuleFailure {
-	if isInvalidSignatureFailure(err) {
-		return rankedRuleFailure{
-			rank: conwayRuleIdRank(lcommon.UtxoValidationRuleMetadata),
-			late: true,
-			err:  err,
-		}
-	}
-	return rankedRuleFailure{rank: conwayRuleRank(index), err: err}
 }
 
 // sortRuleFailures orders failures by ledger position, keeping the order
 // they were found in within one position.
 func sortRuleFailures(failures []rankedRuleFailure) []error {
 	slices.SortStableFunc(failures, func(a, b rankedRuleFailure) int {
-		if a.rank != b.rank {
-			return a.rank - b.rank
-		}
-		switch {
-		case a.late == b.late:
-			return 0
-		case a.late:
-			return 1
-		default:
-			return -1
-		}
+		return a.rank - b.rank
 	})
 	ret := make([]error, 0, len(failures))
 	for _, failure := range failures {
