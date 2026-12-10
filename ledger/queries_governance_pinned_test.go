@@ -445,3 +445,23 @@ func TestQueryShelleyGovStateReadsDormancyAtAcquiredPoint(t *testing.T) {
 	// The boundary's extension of the streak of three is not yet in it.
 	require.Equal(t, uint64(3), state.Expiry)
 }
+
+// TestQueryLedgerPeerSnapshotRefusesPinnedPointWithoutEpochRecord pins that
+// GetLedgerPeerSnapshot refuses an acquired point no epoch record covers as
+// unavailable historical state rather than reporting no ledger peers there.
+func TestQueryLedgerPeerSnapshotRefusesPinnedPointWithoutEpochRecord(
+	t *testing.T,
+) {
+	t.Parallel()
+	g := newPinnedGovernance(t)
+	hash := repeatedBytes(32, 0x5e)
+	seedBlockAtSlot(t, g.ls, 50, hash)
+	_, err := g.ls.queryLedgerPeerSnapshot(t.Context(),
+		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
+			WithPeerKind: true,
+			PeerKind:     olocalstatequery.LedgerPeerKindAll,
+		},
+		QueryPoint{Slot: 50, Hash: hash}, nil,
+	)
+	require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
+}

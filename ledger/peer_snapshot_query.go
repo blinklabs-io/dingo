@@ -206,8 +206,12 @@ func (ls *LedgerState) ledgerPeerSnapshotAt(
 	}
 	if err != nil {
 		// Epoch data may not be synced yet for the current tip (early sync);
-		// there are simply no ledger peers to report at that point.
+		// there are simply no ledger peers to report at that point. A pinned
+		// point is past that, so no epoch covering it means its state is gone.
 		if errors.Is(err, types.ErrNoEpochData) {
+			if at.pinned() {
+				return empty, errEpochNotResolved(at)
+			}
 			return empty, nil
 		}
 		return empty, fmt.Errorf(
