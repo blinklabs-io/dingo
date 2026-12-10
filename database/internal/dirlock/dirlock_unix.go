@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package badger
+package dirlock
 
 import (
 	"errors"
@@ -24,12 +24,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	dirLockReleasePoll    = 2 * time.Millisecond
-	dirLockReleaseTimeout = 5 * time.Second
-)
+const releasePoll = 2 * time.Millisecond
 
-// waitForDirLockRelease blocks until the flock Badger held on dir is free, or
+// WaitRelease blocks until the flock Badger held on dir is free, or
 // timeout passes. It reports false only on timeout; a directory it cannot open
 // holds no lock to wait for.
 //
@@ -43,7 +40,7 @@ const (
 // The wait is bounded because a lock still held after an exec's worth of time
 // is most likely another process's, which no wait here can release; the next
 // open then reports it.
-func waitForDirLockRelease(dir string, timeout time.Duration) bool {
+func WaitRelease(dir string, timeout time.Duration) bool {
 	f, err := os.Open(dir)
 	if err != nil {
 		return true
@@ -65,6 +62,6 @@ func waitForDirLockRelease(dir string, timeout time.Duration) bool {
 		if time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(dirLockReleasePoll)
+		time.Sleep(releasePoll)
 	}
 }

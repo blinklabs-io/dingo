@@ -7764,18 +7764,31 @@ blob provider's `memTableSize` setting overrides the selected default.
 
 ### Badger Close and the Directory Lock
 
-Badger holds an exclusive `flock` on its `blob` directory and releases it only
-by closing the descriptor. A child process forked while that descriptor is open
+Badger holds an exclusive `flock` on its directory and releases it only by
+closing the descriptor. A child process forked while that descriptor is open
 holds a copy until its exec completes, so on Unix a concurrent `os/exec` call
 can keep the directory locked briefly after `badger.DB.Close` returns. Restore,
-truncate, and startup preflight reopen the same directory in process, so
-`BlobStoreBadger.CloseContext` does not signal completion until
-`waitForDirLockRelease` (`dirlock_unix.go`) has either acquired and explicitly
-unlocked the directory or reached its five-second bound. Completion therefore
-does not guarantee a free lock: one held past the bound most likely belongs to
-another process, so `Close` logs a warning and returns, and the next open
-reports the lock. Windows children do not inherit the handle,
-so the wait is a no-op there.
+truncate, and startup preflight reopen the `blob` directory in process, and
+restore reopens the UTxO set directory, so each close that closes the
+database waits in `dirlock.WaitRelease` (`database/internal/dirlock`):
+
+- `badgerutxo.Store.Close` on an owning store returns only after the wait,
+  including when `badger.DB.Close` fails. Closing a snapshot store leaves the
+  database open and does not wait.
+- `BlobStoreBadger.Closed` is closed only after the wait, which runs after a
+  successful `badger.DB.Close`. `CloseContext` returns early if its context
+  ends first, so a caller that reopens the directory waits on `Closed`.
+- `badgerutxo.Open` waits the same way after closing a store it failed to
+  open, and `badgermem.Open` before retrying an empty memtable.
+
+The wait ends when the probe has acquired and explicitly unlocked the directory,
+at its five-second bound, or at once when the directory cannot be opened or
+`flock` fails with an error other than "would block" or an interrupt. The two
+close paths log the bound; the badgermem.Open retry wait logs nothing.
+Completion therefore does not guarantee a free lock: one held past the bound
+most likely belongs to another process, so the close logs a warning and returns
+without an error, and the next open reports the lock. Windows children do not
+inherit the handle, so the wait is a no-op there.
 
 ### Empty Memtable Files After a Hard Kill
 
