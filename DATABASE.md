@@ -3987,7 +3987,11 @@ pool, one nobody delegates to at 0; the queries drop such a zero entry unless
 the epoch's `mark` row shows a delegator, and are refused once that epoch's
 `mark` rows are no longer held); and the DRep dormancy streak
 before the boundary extended it, which the stored DRep expiries count and the
-ledger's DRep registrations do not. The proposal action bodies complete the
+ledger's DRep registrations do not; and the pulser's DRep registrations as the
+ledger encodes them (`drep_state`), read before the boundary changed anything
+and with that streak taken out of each expiry, since reading them later as of
+the slot before the boundary needs the state journal, which is pruned k blocks
+into the epoch. The proposal action bodies complete the
 staged enact state. A ledger-state import writes the imported pulser's DRep
 and pool distributions (the pool distribution marked
 `spo_distribution_delegated`, as the ledger's), its DRep registrations as the
