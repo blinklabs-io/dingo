@@ -30,6 +30,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -163,6 +165,12 @@ type transactionEvaluator interface {
 // implement the BlockfrostNode interface.
 type NodeAdapter struct {
 	ledgerState *ledger.LedgerState
+	// paramsCache holds the prepared current protocol parameters for one
+	// ledger consensus context.
+	paramsCache atomic.Pointer[currentParamsEntry]
+	// paramsMu serializes conversion on a cache miss, so concurrent first
+	// requests for a new generation share one entry and one encoded body.
+	paramsMu sync.Mutex
 	// indexer is the IndexerDB the API rows are read from.
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
@@ -799,6 +807,40 @@ func (a *NodeAdapter) CurrentEpoch(
 func (a *NodeAdapter) CurrentProtocolParams() (
 	ProtocolParamsInfo, error,
 ) {
+	entry, err := a.currentParams()
+	if err != nil {
+		return ProtocolParamsInfo{}, err
+	}
+	return entry.info, nil
+}
+
+// currentParamsEntry is the current protocol parameters converted for
+// reporting, with the JSON body of GET /epochs/latest/parameters built the
+// first time it is asked for. Entries are immutable once published: readers
+// share the cost-model maps and the body.
+type currentParamsEntry struct {
+	generation uint64
+	info       ProtocolParamsInfo
+	bodyOnce   sync.Once
+	body       []byte
+	bodyErr    error
+}
+
+// currentParams returns the entry for the ledger's current consensus context,
+// converting the parameters only when that context has changed since the last
+// call. The generation is read before the parameters, so a publication in
+// between stores newer parameters under the older generation; the next call
+// then sees the newer generation and converts again.
+func (a *NodeAdapter) currentParams() (*currentParamsEntry, error) {
+	generation := a.ledgerState.ConsensusContextGeneration()
+	if cached := a.cachedParams(generation); cached != nil {
+		return cached, nil
+	}
+	a.paramsMu.Lock()
+	defer a.paramsMu.Unlock()
+	if cached := a.cachedParams(generation); cached != nil {
+		return cached, nil
+	}
 	// The IndexerDB's epoch row can lag the ledger across a rollover, so the
 	// epoch, its nonce and its parameters all come from one ledger snapshot.
 	epoch, nonce, pparams := a.ledgerState.
@@ -807,17 +849,46 @@ func (a *NodeAdapter) CurrentProtocolParams() (
 		// A Byron prefix has no protocol-parameter CBOR to report. Surface
 		// the sentinel so the handler can answer "not found" rather than
 		// reporting a node fault for an expected stage of a genesis sync.
-		return ProtocolParamsInfo{}, ErrProtocolParamsUnavailable
+		return nil, ErrProtocolParamsUnavailable
 	}
 	info, err := protocolParamsInfoFromNative(pparams, epoch)
 	if err != nil {
-		return ProtocolParamsInfo{}, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"convert current protocol parameters: %w",
 			err,
 		)
 	}
 	info.Nonce = hex.EncodeToString(nonce)
-	return info, nil
+	entry := &currentParamsEntry{generation: generation, info: info}
+	if generation != 0 {
+		a.paramsCache.Store(entry)
+	}
+	return entry, nil
+}
+
+func (a *NodeAdapter) cachedParams(generation uint64) *currentParamsEntry {
+	cached := a.paramsCache.Load()
+	if generation == 0 || cached == nil || cached.generation != generation {
+		return nil
+	}
+	return cached
+}
+
+// LatestProtocolParamsJSON returns the response body of
+// GET /epochs/latest/parameters, encoded once per consensus context.
+func (a *NodeAdapter) LatestProtocolParamsJSON() ([]byte, error) {
+	entry, err := a.currentParams()
+	if err != nil {
+		return nil, err
+	}
+	entry.bodyOnce.Do(func() {
+		var buf bytes.Buffer
+		entry.bodyErr = json.NewEncoder(&buf).Encode(
+			protocolParamsResponse(entry.info),
+		)
+		entry.body = buf.Bytes()
+	})
+	return entry.body, entry.bodyErr
 }
 
 // EpochProtocolParams returns protocol parameters for the
