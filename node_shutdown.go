@@ -139,11 +139,24 @@ func (n *Node) configuredShutdownTimeout() time.Duration {
 const peerGovernorShutdownShare = 2
 
 // stopPeerGovernor stops pg, waiting for its workers for at most
-// 1/peerGovernorShutdownShare of what remains of ctx's deadline.
+// 1/peerGovernorShutdownShare of what remains of ctx's deadline. A wait that
+// runs out leaves a worker running, and governor workers read ledger state, so
+// that failure is marked errStorageDrainUnconfirmed.
 func stopPeerGovernor(ctx context.Context, pg *peergov.PeerGovernor) error {
+	return stopPeerGovernorWith(ctx, pg.Stop)
+}
+
+func stopPeerGovernorWith(
+	ctx context.Context,
+	stop func(context.Context) error,
+) error {
 	stopCtx, cancel := peerGovernorStopContext(ctx)
 	defer cancel()
-	return pg.Stop(stopCtx)
+	err := stop(stopCtx)
+	if err != nil && stopCtx.Err() != nil {
+		return errors.Join(errStorageDrainUnconfirmed, err)
+	}
+	return err
 }
 
 // peerGovernorStopContext derives the context the peer governor's Stop waits
@@ -316,6 +329,9 @@ func (n *Node) shutdown() error {
 
 	if n.peerGov != nil {
 		if stopErr := stopPeerGovernor(ctx, n.peerGov); stopErr != nil {
+			if errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				storageDrainConfirmed = false
+			}
 			err = errors.Join(
 				err,
 				fmt.Errorf("peer governor shutdown: %w", stopErr),

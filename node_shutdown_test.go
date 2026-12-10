@@ -920,3 +920,33 @@ func TestPeerGovernorStopContextLeavesPartOfTheDeadline(t *testing.T) {
 		assert.Error(t, late.Err(), "no time left leaves the governor none")
 	})
 }
+
+func TestStopPeerGovernorMarksAnUnfinishedWaitUnconfirmed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithTimeout(
+			context.Background(), 20*time.Second,
+		)
+		defer cancel()
+
+		err := stopPeerGovernorWith(parent, func(ctx context.Context) error {
+			<-ctx.Done()
+			return fmt.Errorf("waiting for background workers: %w", ctx.Err())
+		})
+		require.ErrorIs(t, err, errStorageDrainUnconfirmed,
+			"a worker still running may be reading the database")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		other := errors.New("unsubscribe failed")
+		err = stopPeerGovernorWith(parent, func(context.Context) error {
+			return other
+		})
+		require.ErrorIs(t, err, other)
+		require.NotErrorIs(t, err, errStorageDrainUnconfirmed,
+			"a stop that finished in time is not an unconfirmed drain")
+
+		require.NoError(t, stopPeerGovernorWith(
+			parent, func(context.Context) error { return nil },
+		))
+	})
+}
