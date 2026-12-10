@@ -1993,3 +1993,51 @@ func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
 	require.LessOrEqual(t, visited, uint64(10*accounts),
 		"a pinned account read walked the state journal once per account")
 }
+
+// A pinned account read stops when its request is cancelled, rather than
+// walking the set's state journal for a client that has gone away.
+func TestGetAccountsByCredentialAtSlot_CancelledRequestStopsTheJournalWalk(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const accounts = 50
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	pool := repeatedBytes(28, 0xa5)
+	var seeded, changed LedgerChanges
+	refs := make([]models.StakeCredentialRef, 0, accounts)
+	for i := range accounts {
+		k := make([]byte, 28)
+		k[0] = 0xa1
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		account := func(slot uint64) AccountChange {
+			return AccountChange{Slot: slot, Account: models.Account{
+				StakingKey: k, Active: true, Pool: pool,
+				CreatedSlot: 10, AddedSlot: slot, Reward: 1,
+			}}
+		}
+		seeded.Accounts = append(seeded.Accounts, account(10))
+		changed.Accounts = append(changed.Accounts, account(110))
+		refs = append(refs, models.NewStakeCredentialRef(0, k))
+	}
+	fxSeed(t, db, seeded)
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0c))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	before := counter.JournalEntriesVisited()
+	_, err := ls.ledgerDB().GetAccountsByCredentialAtSlot(ctx, refs, 100, nil)
+	require.ErrorIs(t, err, context.Canceled,
+		"a cancelled pinned account read returned an answer")
+	require.Zero(t, counter.JournalEntriesVisited()-before,
+		"a cancelled pinned account read walked the state journal")
+}

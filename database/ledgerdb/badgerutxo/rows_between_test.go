@@ -16,6 +16,7 @@ package badgerutxo_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"testing"
 
@@ -152,7 +153,7 @@ func TestRowsAtPrefixesIsTheRowsAtOfEachPrefix(t *testing.T) {
 			got[i] = map[string]byte{}
 		}
 		before := s.JournalEntriesVisited()
-		require.NoError(t, s.RowsAtPrefixes(prefixes, slot,
+		require.NoError(t, s.RowsAtPrefixes(t.Context(), prefixes, slot,
 			func(i int, k, v []byte) error {
 				got[i][string(k)] = v[0]
 				return nil
@@ -164,4 +165,45 @@ func TestRowsAtPrefixesIsTheRowsAtOfEachPrefix(t *testing.T) {
 		require.Equal(t, s.JournalEntriesVisited()-before, visited,
 			"slot %d: one walk of the journal for every prefix", slot)
 	}
+}
+
+// RowsAtPrefixes stops when its context is cancelled: before the journal
+// walk, and between prefixes once it has started calling fn.
+func TestRowsAtPrefixesStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	defer s.Close()
+	bootstrap(t, s, point(0, 0))
+	tip := point(10, 0x0a)
+	var rows []badgerutxo.RowPut
+	for i := range uint32(20) {
+		rows = append(rows, badgerutxo.RowPut{
+			Slot: 10, Key: binary.BigEndian.AppendUint32([]byte{'Z', 1}, i),
+			Value: []byte{1},
+		})
+	}
+	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{Rows: rows})
+	require.NoError(t, err)
+	prefixes := [][]byte{rows[0].Key, rows[1].Key, rows[2].Key}
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	before := s.JournalEntriesVisited()
+	err = s.RowsAtPrefixes(cancelled, prefixes, 5,
+		func(int, []byte, []byte) error { return nil })
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, s.JournalEntriesVisited()-before,
+		"a cancelled read walked the state journal")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var read []int
+	err = s.RowsAtPrefixes(ctx, prefixes, 10, func(i int, _, _ []byte) error {
+		read = append(read, i)
+		cancel()
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int{0}, read,
+		"a cancelled read went on to the next prefix")
 }

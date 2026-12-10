@@ -16,6 +16,7 @@ package badgerutxo
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -327,8 +328,10 @@ type Credential struct {
 
 // AccountsAtKeys calls fn with the account of each (tag, key) of creds that
 // exists as a rollback to slot would leave it, active or not, in the order of
-// creds. It walks the state journal once, however many accounts it reads.
+// creds. It walks the state journal once, however many accounts it reads,
+// and stops with ctx's error once ctx is done.
 func (s *Store) AccountsAtKeys(
+	ctx context.Context,
 	creds []Credential,
 	slot uint64,
 	fn func(AccountRow) error,
@@ -337,7 +340,7 @@ func (s *Store) AccountsAtKeys(
 	for i, c := range creds {
 		prefixes[i] = accountKey(c.Tag, c.Key)
 	}
-	return s.RowsAtPrefixes(prefixes, slot, func(i int, k, v []byte) error {
+	return s.RowsAtPrefixes(ctx, prefixes, slot, func(i int, k, v []byte) error {
 		// A longer key of another credential is under this one's prefix.
 		if len(k) != len(prefixes[i]) {
 			return nil

@@ -16,6 +16,7 @@ package badgerutxo
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -551,8 +552,10 @@ func (s *Store) readJournalAfter(
 // readJournalAfterPrefixes is readJournalAfter for each of prefixes, walking
 // the state journal after slot once for all of them: the journal after a slot
 // before an epoch boundary holds an entry for every account the boundary
-// credited, so a walk per prefix costs that many entries for each one.
+// credited, so a walk per prefix costs that many entries for each one. It
+// stops with ctx's error once ctx is done.
 func (s *Store) readJournalAfterPrefixes(
+	ctx context.Context,
 	txn *badger.Txn,
 	prefixes [][]byte,
 	slot uint64,
@@ -581,7 +584,14 @@ func (s *Store) readJournalAfterPrefixes(
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
+	var walked uint
 	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+		if walked%journalCancelCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		walked++
 		s.journalEntriesVisited.Add(1)
 		k := it.Item().Key()
 		if len(k) < 10 {
@@ -627,20 +637,30 @@ func (s *Store) readJournalAfterPrefixes(
 	return out, nil
 }
 
+// journalCancelCheckEvery is how many journal entries a cancellable walk
+// visits between checks of its context.
+const journalCancelCheckEvery = 1024
+
 // RowsAtPrefixes is RowsAt for each of prefixes in turn, calling fn with the
 // index of the prefix the row is under. It walks the state journal after slot
-// once for all of them, where RowsAt for each walks it once per prefix.
+// once for all of them, where RowsAt for each walks it once per prefix. It
+// stops with ctx's error once ctx is done, checking during the walk and
+// before each prefix.
 func (s *Store) RowsAtPrefixes(
+	ctx context.Context,
 	prefixes [][]byte,
 	slot uint64,
 	fn func(i int, k, v []byte) error,
 ) error {
 	return s.view(func(txn *badger.Txn) error {
-		journals, err := s.readJournalAfterPrefixes(txn, prefixes, slot)
+		journals, err := s.readJournalAfterPrefixes(ctx, txn, prefixes, slot)
 		if err != nil {
 			return err
 		}
 		for i, p := range prefixes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			err := rowsWithJournal(txn, p, nil, nil, journals[i],
 				func(k, v []byte) error { return fn(i, k, v) })
 			if err != nil {

@@ -561,8 +561,10 @@ func (s stagingLedgerDB) GetPoolDepositsHeldAtSlot(
 }
 
 // accountsAt is GetAccountsByCredentialAtSlot from the set: the accounts among
-// refs that were active as of slot.
+// refs that were active as of slot. It stops with ctx's error once ctx is
+// done.
 func (ls *LedgerState) accountsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	refs []models.StakeCredentialRef,
 	slot uint64,
@@ -578,7 +580,7 @@ func (ls *LedgerState) accountsAt(
 	// Each read below walks the state journal after slot once for all of
 	// refs: read per account, a point before an epoch boundary walks the
 	// boundary's entry for every account once per account.
-	accounts, err := r.AccountsByCredentialAt(refs, slot)
+	accounts, err := r.AccountsByCredentialAt(ctx, refs, slot)
 	if err != nil {
 		return nil, err
 	}
@@ -594,7 +596,7 @@ func (ls *LedgerState) accountsAt(
 		seen[ref.MapKey()] = struct{}{}
 		active = append(active, ref)
 	}
-	outputs, err := rr.CredentialRewardOutputsAt(active, slot)
+	outputs, err := rr.CredentialRewardOutputsAt(ctx, active, slot)
 	if err != nil {
 		return nil, err
 	}
@@ -652,7 +654,7 @@ func (s stagingLedgerDB) GetAccountsByCredentialAtSlot(
 		what:   fmt.Sprintf("accounts at slot %d", slot),
 		serves: func() bool { return s.ls.accountServing(txn) != nil },
 		fromSet: func() (map[string]*models.Account, error) {
-			return s.ls.accountsAt(txn, refs, slot)
+			return s.ls.accountsAt(ctx, txn, refs, slot)
 		},
 	})
 }

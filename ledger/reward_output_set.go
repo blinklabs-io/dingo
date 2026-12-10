@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -102,8 +103,10 @@ type RewardOutputReader interface {
 	// CredentialRewardOutputsAt returns every output row of each of refs as
 	// a rollback to slot would leave them, keyed by
 	// StakeCredentialRef.MapKey(), reading the state journal once for all of
-	// them rather than once per credential.
+	// them rather than once per credential. It stops with ctx's error once
+	// ctx is done.
 	CredentialRewardOutputsAt(
+		ctx context.Context,
 		refs []models.StakeCredentialRef,
 		slot uint64,
 	) (map[string][]models.RewardAccountOutput, error)

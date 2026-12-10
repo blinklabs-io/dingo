@@ -267,8 +267,10 @@ func (s *Set) CredentialRewardOutputs(
 
 // CredentialRewardOutputsAt returns every output row of each of refs as a
 // rollback to slot would leave them, keyed by StakeCredentialRef.MapKey(). It
-// walks the state journal once, however many credentials it reads.
+// walks the state journal once, however many credentials it reads, and stops
+// with ctx's error once ctx is done.
 func (s *Set) CredentialRewardOutputsAt(
+	ctx context.Context,
 	refs []models.StakeCredentialRef,
 	slot uint64,
 ) (map[string][]models.RewardAccountOutput, error) {
@@ -277,7 +279,7 @@ func (s *Set) CredentialRewardOutputsAt(
 		prefixes[i] = badgerutxo.RewardCredentialPrefix(ref.Tag, ref.Key)
 	}
 	out := make(map[string][]models.RewardAccountOutput)
-	err := s.store.RowsAtPrefixes(prefixes, slot, func(i int, k, v []byte) error {
+	err := s.store.RowsAtPrefixes(ctx, prefixes, slot, func(i int, k, v []byte) error {
 		o, err := decodeRewardOutputRow(k, v)
 		if err != nil {
 			return err

@@ -43,8 +43,10 @@ type AccountReader interface {
 	// AccountsByCredentialAt returns the account of each of refs as a
 	// rollback to slot would leave it, active or not, keyed by
 	// StakeCredentialRef.MapKey(), reading the state journal once for all of
-	// them rather than once per account as AccountAt does.
+	// them rather than once per account as AccountAt does. It stops with
+	// ctx's error once ctx is done.
 	AccountsByCredentialAt(
+		ctx context.Context,
 		refs []models.StakeCredentialRef,
 		slot uint64,
 	) (map[string]*models.Account, error)

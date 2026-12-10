@@ -4770,7 +4770,8 @@ left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,
 which are never pruned), `GetRetiringPoolsAtSlot` and
 `GetPoolDepositsHeldAtSlot` (the `w` rows) and
 `GetAccountsByCredentialAtSlot` (the requested `c` rows and their reward
-output rows, each family read in one pass). The votes need no history rows
+output rows, each family read in one pass, which stops with the request's
+context error once the request is cancelled). The votes need no history rows
 of their own: a vote's `V` row and its `k` entries give its value at every
 slot inside the journal window, including a vote deleted with its DRep and cast
 again, which the metadata store's `governance_vote` row loses because the
