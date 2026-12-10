@@ -719,10 +719,9 @@ func defaultAPIPort(capability plugin.Capability) uint {
 // empty-Host default ("0.0.0.0") expose them on every interface; with none of
 // these mounted, "" is returned unchanged so bark's own existing default
 // behavior (all interfaces) is preserved for deployments only using it for the
-// read-only Archive service. Bark serves every RPC and event to anonymous
-// callers, so the bind address is the only exposure control: a caller that can
-// reach the listener can invoke the lifecycle RPCs or subscribe to events,
-// which is why these default to loopback.
+// read-only Archive service. The database and lifecycle services also require
+// a pinned client certificate, but the EventService serves anonymous callers,
+// so loopback remains the default whenever any of them is mounted.
 func effectiveBarkHost(configuredHost string, lifecycleEnabled bool) string {
 	if configuredHost != "" {
 		return configuredHost
