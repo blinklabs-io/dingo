@@ -638,6 +638,7 @@ func TestValidateTxConwayReportsUnspendableBesideMissingWitnessDatum(
 	err = ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
 	var unspendable *UnspendableNoDatumHashError
 	require.ErrorAs(t, err, &unspendable)
+	require.NotNil(t, unspendable)
 	require.Len(t, unspendable.Inputs, 1)
 	assert.Equal(t, noHash.String(), unspendable.Inputs[0].String())
 }
