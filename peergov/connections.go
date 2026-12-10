@@ -518,8 +518,8 @@ func (p *PeerGovernor) createOutboundConnection(
 			if peerIdx == -1 {
 				p.mu.Unlock()
 				// Peer was removed while connecting, close connection
-				closeConnAndLog(
-					p.config.Logger,
+				p.closeUnlessStopping(
+					stopCh,
 					connmanager.OuroborosCloser{Conn: conn},
 					"outbound: error closing connection for removed peer",
 					"address", peer.Address,
@@ -546,8 +546,8 @@ func (p *PeerGovernor) createOutboundConnection(
 					released = true
 				}
 				p.mu.Unlock()
-				closeConnAndLog(
-					p.config.Logger,
+				p.closeUnlessStopping(
+					stopCh,
 					connmanager.OuroborosCloser{Conn: conn},
 					"outbound: error closing superseded connection",
 					"address", peer.Address,
@@ -560,8 +560,8 @@ func (p *PeerGovernor) createOutboundConnection(
 			}
 			if p.isPeerDeniedLocked(currentPeer) {
 				p.mu.Unlock()
-				closeConnAndLog(
-					p.config.Logger,
+				p.closeUnlessStopping(
+					stopCh,
 					connmanager.OuroborosCloser{Conn: conn},
 					"outbound: error closing connection for denied peer",
 					"address", peer.Address,

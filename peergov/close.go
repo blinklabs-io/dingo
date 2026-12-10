@@ -88,7 +88,56 @@ func (p *PeerGovernor) deferCloseLocked(
 // closeDeferred closes connections queued by deferCloseLocked. Call without
 // p.mu held.
 func (p *PeerGovernor) closeDeferred(closes []deferredClose) {
-	for _, c := range closes {
-		closeConnAndLog(p.config.Logger, c.conn, c.msg, "address", c.address)
+	stop := p.shutdownSignal()
+	for i, c := range closes {
+		if !p.closeUnlessStopping(stop, c.conn, c.msg, "address", c.address) {
+			// The pass stopped waiting: close the rest without waiting too.
+			for _, rest := range closes[i+1:] {
+				go closeConnAndLog(
+					p.config.Logger, rest.conn, rest.msg,
+					"address", rest.address,
+				)
+			}
+			return
+		}
+	}
+}
+
+// shutdownSignal returns a channel that closes when the governor is stopped,
+// or nil before it has started.
+func (p *PeerGovernor) shutdownSignal() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx == nil {
+		return nil
+	}
+	return p.ctx.Done()
+}
+
+// closeUnlessStopping closes conn and waits for the close, unless stop closes
+// first. It reports whether the close finished.
+//
+// A connection's Close waits for its running protocol callbacks, which the
+// governor does not control, so a worker that waited for it unconditionally
+// could hold up Stop for as long as a callback takes. Once the governor is
+// stopping the close is left to finish on its own and the worker returns: it
+// holds no governor state, and the connection manager closes any connection
+// still open when it stops. Call without p.mu held.
+func (p *PeerGovernor) closeUnlessStopping(
+	stop <-chan struct{},
+	conn io.Closer,
+	msg string,
+	attrs ...any,
+) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		closeConnAndLog(p.config.Logger, conn, msg, attrs...)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-stop:
+		return false
 	}
 }

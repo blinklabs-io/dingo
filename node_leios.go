@@ -323,10 +323,15 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 	paramsAdapter := &leiosCommitteeParamsAdapter{
 		ledgerState: n.ledgerState,
 	}
+	signingState, err := n.newLeiosSigningState(ctx)
+	if err != nil {
+		return fmt.Errorf("configure leios signing state: %w", err)
+	}
 	mgr, err := leios.NewVoteManager(leios.VoteManagerConfig{
-		Logger:        n.config.logger,
-		EventBus:      n.eventBus,
-		StakeProvider: stakeAdapter,
+		LocalVoteSafety: signingState,
+		Logger:          n.config.logger,
+		EventBus:        n.eventBus,
+		StakeProvider:   stakeAdapter,
 		KeyProvider: &leiosKeyProviderAdapter{
 			ledgerState: n.ledgerState,
 		},

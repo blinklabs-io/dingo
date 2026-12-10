@@ -54,12 +54,18 @@ import (
 // could-not-confirm signal POSIX's fsyncdir_other.go already gives it,
 // not a Windows-only silent "success" that defeats that gate entirely.
 func Sync(path string) error {
-	pathPtr, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return fmt.Errorf("encode %q for directory sync: %w", path, err)
-	}
-	handle, err := windows.CreateFile(
-		pathPtr,
+	return syncDirectory(path, false)
+}
+
+// SyncStrict confirms directory-entry durability without accepting the
+// best-effort fallback used by Sync when a writable handle is unavailable.
+func SyncStrict(path string) error {
+	return syncDirectory(path, true)
+}
+
+var openDirectoryForSync = func(path *uint16) (windows.Handle, error) {
+	return windows.CreateFile(
+		path,
 		windows.GENERIC_READ|windows.GENERIC_WRITE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
@@ -67,14 +73,19 @@ func Sync(path string) error {
 		windows.FILE_FLAG_BACKUP_SEMANTICS,
 		0,
 	)
+}
+
+func syncDirectory(path string, strict bool) error {
+	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		// A genuinely missing path is the caller's own mistake, not a
-		// platform durability gap -- propagate it like the POSIX
-		// implementation's os.Open would. Anything else here (most
-		// commonly access-denied on a filesystem/OS combination that
-		// won't grant write access to a directory handle at all) falls
-		// back to best-effort instead (see doc comment).
-		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		return fmt.Errorf("encode %q for directory sync: %w", path, err)
+	}
+	handle, err := openDirectoryForSync(pathPtr)
+	if err != nil {
+		// Strict callers must observe an unconfirmed open. The legacy
+		// fallback remains available for callers that accept best effort;
+		// a missing path is always an error.
+		if strict || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
 			errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 			return fmt.Errorf("open %q for directory sync: %w", path, err)
 		}
