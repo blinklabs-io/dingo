@@ -91,11 +91,16 @@ func (e *MissingVKeyWitnessesError) Error() string { return e.Err.Error() }
 func (e *MissingVKeyWitnessesError) Unwrap() error { return e.Err }
 
 // ScriptIntegrityHashMismatchError is a Conway script integrity hash failure
-// carrying the major protocol version it was checked under and the script
-// integrity preimage whose hash is the expected value. Preimage is nil when it
-// cannot be rebuilt to hash to that value. Err is the rule's own failure.
+// carrying the major protocol version it was checked under, the hash the
+// transaction body supplies and the hash the ledger expects, and the script
+// integrity preimage whose hash is the expected value. A nil Supplied or
+// Expected is a hash that is absent on that side. Preimage is nil when no
+// hash is expected, or when it cannot be rebuilt to hash to Expected. Err is
+// the rule's own failure.
 type ScriptIntegrityHashMismatchError struct {
 	ProtocolMajor uint
+	Supplied      *lcommon.Blake2b256
+	Expected      *lcommon.Blake2b256
 	Preimage      []byte
 	Err           error
 }
@@ -172,12 +177,8 @@ func conwayRuleFailureDetail(
 	if isMissingVKeyWitnessFailure(err) {
 		return missingVKeyWitnessesDetail(err, tx, ls)
 	}
-	if e, ok := errors.AsType[lcommon.ScriptDataHashMismatchError](err); ok {
-		return &ScriptIntegrityHashMismatchError{
-			ProtocolMajor: pp.ProtocolVersion.Major,
-			Preimage:      scriptIntegrityPreimage(e.Computed, tx, ls, pp),
-			Err:           err,
-		}
+	if isScriptIntegrityFailure(err) {
+		return scriptIntegrityDetail(err, tx, ls, pp)
 	}
 	if pp != nil && isWithdrawalFailure(err) {
 		return withdrawalsDetail(err, tx, ls, pp.ProtocolVersion.Major)
@@ -203,25 +204,88 @@ func conwayRuleFailureDetail(
 	return err
 }
 
-// scriptIntegrityPreimage rebuilds the bytes the script integrity hash is
-// taken over: the redeemers, the witness datums when there are any, and the
-// language views, each as the hash rule encodes them. It returns nil unless
-// they hash to computed, so a reported preimage is the one the rule hashed.
-func scriptIntegrityPreimage(
-	computed lcommon.Blake2b256,
+// isScriptIntegrityFailure reports a gouroboros failure that the ledger
+// reports as a script integrity hash mismatch: two hashes that differ, or a
+// hash present on only one side.
+func isScriptIntegrityFailure(err error) bool {
+	if _, ok := errors.AsType[lcommon.ScriptDataHashMismatchError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[lcommon.MissingScriptDataHashError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[lcommon.ExtraneousScriptDataHashError](err)
+	return ok
+}
+
+// scriptIntegrityDetail pairs the hash the body supplies with the one
+// checkScriptIntegrityHash (Alonzo Rules/Utxow.hs) expects. gouroboros
+// decides whether a hash is needed from the redeemers and witness datums
+// alone, so for a missing or unneeded hash the expected side is rebuilt here
+// with the languages in use counted too. It returns err unchanged when that
+// cannot be done, or when the ledger would find no mismatch.
+func scriptIntegrityDetail(
+	err error,
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
 	pp *conway.ConwayProtocolParameters,
-) []byte {
+) error {
+	if pp == nil {
+		return err
+	}
+	detail := &ScriptIntegrityHashMismatchError{
+		ProtocolMajor: pp.ProtocolVersion.Major,
+		Supplied:      tx.ScriptDataHash(),
+		Err:           err,
+	}
+	preimage, ok := scriptIntegrityPreimage(tx, ls, pp)
+	if e, isMismatch := errors.AsType[lcommon.ScriptDataHashMismatchError](err); isMismatch {
+		detail.Supplied = &e.Declared
+		detail.Expected = &e.Computed
+		if ok && preimage != nil &&
+			lcommon.Blake2b256Hash(preimage) == e.Computed {
+			detail.Preimage = preimage
+		}
+		return detail
+	}
+	if !ok {
+		return err
+	}
+	if preimage != nil {
+		expected := lcommon.Blake2b256Hash(preimage)
+		detail.Expected = &expected
+		detail.Preimage = preimage
+	}
+	switch {
+	case detail.Supplied == nil && detail.Expected == nil:
+		return err
+	case detail.Supplied != nil && detail.Expected != nil &&
+		*detail.Supplied == *detail.Expected:
+		return err
+	}
+	return detail
+}
+
+// scriptIntegrityPreimage rebuilds the bytes the script integrity hash is
+// taken over, as mkScriptIntegrity (Alonzo Tx.hs) does: the redeemers, the
+// witness datums when there are any, and the language views, each as the
+// hash rule encodes them. It returns nil when there are no redeemers, no
+// witness datums and no languages in use, where the ledger expects no hash,
+// and false when the bytes cannot be rebuilt.
+func scriptIntegrityPreimage(
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) ([]byte, bool) {
 	conwayTx, ok := tx.(*conway.ConwayTransaction)
 	if !ok || pp == nil {
-		return nil
+		return nil, false
 	}
 	wits := &conwayTx.WitnessSet
 	redeemers := wits.WsRedeemers.Cbor()
 	if len(redeemers) == 0 {
 		if wits.WsRedeemers.Len() != 0 {
-			return nil
+			return nil, false
 		}
 		redeemers = []byte{0xa0}
 	}
@@ -229,25 +293,22 @@ func scriptIntegrityPreimage(
 	if len(wits.WsPlutusData.Items()) > 0 {
 		datums = wits.WsPlutusData.Cbor()
 		if len(datums) == 0 {
-			return nil
+			return nil, false
 		}
 	}
 	view, err := script.NewTxScriptView(tx, ls)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	langViews, err := lcommon.EncodeLangViews(
-		view.UsedPlutusVersions(),
-		pp.CostModels,
-	)
+	languages := view.UsedPlutusVersions()
+	if wits.WsRedeemers.Len() == 0 && datums == nil && len(languages) == 0 {
+		return nil, true
+	}
+	langViews, err := lcommon.EncodeLangViews(languages, pp.CostModels)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	preimage := slices.Concat(redeemers, datums, langViews)
-	if lcommon.Blake2b256Hash(preimage) != computed {
-		return nil
-	}
-	return preimage
+	return slices.Concat(redeemers, datums, langViews), true
 }
 
 func isWithdrawalFailure(err error) bool {

@@ -246,6 +246,7 @@ func ValidateTxConway(
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
 		failures = append(failures, failure)
 	}
+	failures = withoutRedundantScriptDataHashFailures(failures)
 	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
 		failures = append(failures, rankedRuleFailure{
 			rank: conwayRuleIdRank(

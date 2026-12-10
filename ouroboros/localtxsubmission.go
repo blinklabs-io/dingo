@@ -428,33 +428,36 @@ const conwayScriptIntegrityProtocolMajor = 11
 
 // conwayScriptIntegrityFailure encodes a script integrity hash mismatch with
 // the constructor the protocol version selects. A failure without the
-// version, or at a version needing a preimage that is unavailable, is not
-// matched. A zero major version means the version is unknown, not that the
-// legacy constructor applies.
+// version or without a hash on either side, or at a version needing a
+// preimage that is unavailable, is not matched. A zero major version means
+// the version is unknown, not that the legacy constructor applies.
 func conwayScriptIntegrityFailure(cause error) (any, bool) {
 	detail, ok := errors.AsType[*eras.ScriptIntegrityHashMismatchError](cause)
 	if !ok {
 		return nil, false
 	}
-	if detail.ProtocolMajor == 0 {
-		return nil, false
-	}
-	mismatch, ok := errorValue[lcommon.ScriptDataHashMismatchError](detail)
-	if !ok {
+	if detail.ProtocolMajor == 0 ||
+		(detail.Supplied == nil && detail.Expected == nil) {
 		return nil, false
 	}
 	// Mismatch (StrictMaybe ScriptIntegrityHash): each side is a zero- or
 	// one-element list, supplied before expected.
-	supplied := []any{mismatch.Declared}
-	expected := []any{mismatch.Computed}
+	supplied := strictMaybe(detail.Supplied)
+	expected := strictMaybe(detail.Expected)
 	if detail.ProtocolMajor < conwayScriptIntegrityProtocolMajor {
 		return []any{
 			gledger.ConwayLedgerUtxowFailure,
 			[]any{gledger.ConwayUtxowPPViewHashesDontMatch, supplied, expected},
 		}, true
 	}
-	if detail.Preimage == nil {
-		return nil, false
+	// The preimage is absent exactly when the expected hash is; with an
+	// expected hash and no preimage, the preimage is unknown.
+	preimage := []any{}
+	if detail.Expected != nil {
+		if detail.Preimage == nil {
+			return nil, false
+		}
+		preimage = []any{detail.Preimage}
 	}
 	// This constructor encodes the Mismatch as one nested record rather
 	// than inline, then the preimage as StrictMaybe ByteString.
@@ -463,7 +466,7 @@ func conwayScriptIntegrityFailure(cause error) (any, bool) {
 		[]any{
 			gledger.ConwayUtxowScriptIntegrityHashMismatch,
 			[]any{supplied, expected},
-			[]any{detail.Preimage},
+			preimage,
 		},
 	}, true
 }
