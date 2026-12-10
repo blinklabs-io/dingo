@@ -3701,7 +3701,9 @@ INSERT INTO resign_committee_cold (
 
 func TestSharedSQLStoreGetTransactionBlockHashes(t *testing.T) {
 	t.Parallel()
-	store, _ := newSharedSQLStore(t)
+	// A limit of two splits the five requested hashes over three chunks, so
+	// results from every chunk, including the last short one, must be kept.
+	store, raw := newSharedSQLStoreWithParameterLimit(t, 2)
 	blockA := bytes.Repeat([]byte{0xe1}, 32)
 	blockB := bytes.Repeat([]byte{0xe2}, 32)
 	txA := &mockTransaction{hash: lcommon.Blake2b256{0xe3}, isValid: true}
@@ -3712,10 +3714,18 @@ func TestSharedSQLStoreGetTransactionBlockHashes(t *testing.T) {
 	require.NoError(t, store.SetTransaction(
 		txB, ocommon.Point{Slot: 20, Hash: blockB}, 0, nil, false, nil, 0,
 	))
+	// A transaction identity with no applied record has no block.
+	identityOnly := bytes.Repeat([]byte{0xe6}, 32)
+	_, err := raw.Exec(
+		`INSERT INTO "transaction" (hash) VALUES (?)`, identityOnly,
+	)
+	require.NoError(t, err)
 	unknown := bytes.Repeat([]byte{0xe5}, 32)
 
 	got, err := store.GetTransactionBlockHashes(
-		[][]byte{txA.hash.Bytes(), txB.hash.Bytes(), unknown},
+		[][]byte{
+			txA.hash.Bytes(), unknown, identityOnly, unknown, txB.hash.Bytes(),
+		},
 		nil,
 	)
 	require.NoError(t, err)

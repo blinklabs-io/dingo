@@ -9484,8 +9484,9 @@ WHERE t.hash IN (...);
 Returns the block hash of each applied transaction and loads none of its
 associations, for callers that need only the block a transaction landed in
 (`/addresses/{address}/utxos` pages). A hash with no applied transaction is
-absent from the result. The hashes are read in chunks of the dialect's
-parameter limit. No schema change.
+absent from the result, as is one whose identity row has no applied record. An
+applied transaction with no block maps to an empty block hash. The hashes are
+read in chunks of the dialect's parameter limit. No schema change.
 
 ### `GetTransactionsByBlockHash`
 
