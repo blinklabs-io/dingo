@@ -282,11 +282,14 @@ func (s *Store) Close() error {
 // descriptor was open keeps the lock until its exec completes. A lock still
 // held after dirlock.ReleaseTimeout is logged and left for the next Open to
 // report.
+//
+// The wait runs even when DB.Close fails: Badger closes its lock descriptor
+// even when another step of the close fails, so a close error does not mean
+// the lock is still Badger's.
 func closeDB(db *badger.DB, log *slog.Logger) error {
 	dir := db.Opts().Dir
-	if err := db.Close(); err != nil {
-		return err
-	}
+	err := db.Close()
+
 	if !dirlock.WaitRelease(dir, dirlock.ReleaseTimeout) {
 		log.Warn(
 			"badger directory lock still held after close",
@@ -294,7 +297,8 @@ func closeDB(db *badger.DB, log *slog.Logger) error {
 			"waited", dirlock.ReleaseTimeout,
 		)
 	}
-	return nil
+
+	return err
 }
 
 func utxoKey(r Ref) []byte {

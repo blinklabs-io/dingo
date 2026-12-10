@@ -81,6 +81,29 @@ func TestStoreCloseWaitsForInheritedDirLock(t *testing.T) {
 	require.NoError(t, s.Close())
 }
 
+// TestFailedCloseWaitsForInheritedDirLock pins that a Close that reports an
+// error still waits: Badger closes its lock descriptor on every path, so a
+// close error does not mean the lock is still Badger's.
+func TestFailedCloseWaitsForInheritedDirLock(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := badgerutxo.Open(dir)
+	require.NoError(t, err)
+	holder, err := holdDirLock(dir)
+	require.NoError(t, err)
+	defer func() { _ = holder.Wait() }()
+
+	// Badger removes its LOCK pid file and then closes the lock descriptor
+	// even when the removal failed, so a missing file makes Close report an
+	// error with Badger's descriptor already closed.
+	require.NoError(t, os.Remove(filepath.Join(dir, "LOCK")))
+
+	require.ErrorContains(t, s.Close(), "DB.Close")
+	s, err = badgerutxo.Open(dir)
+	require.NoError(t, err, "reopen after a failed Close")
+	require.NoError(t, s.Close())
+}
+
 func TestFailedOpenWaitsForInheritedDirLock(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
