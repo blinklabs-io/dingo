@@ -7,6 +7,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -163,4 +164,38 @@ func TestVotingRoundAdmissionRetriesEarlierValidation(t *testing.T) {
 			event.LeiosVotingRoundChangedEvent{Slot: data.point.Slot}))
 	testutil.RequireReceive(t, done, 2*time.Second,
 		"round admission retries earlier speculative validation")
+}
+
+func TestVotingRoundRetrySubscriptionSurvivesBackpressure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		bus := event.NewEventBus(nil, nil)
+		defer bus.Close()
+		o := newOuroboros(OuroborosConfig{EventBus: bus})
+		defer func() { require.NoError(t, o.Close()) }()
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		defer close(release)
+		o.subscribeTrackedLossless(event.LeiosVotingRoundChangedEventType,
+			func(event.Event) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+			})
+		notification := event.NewEvent(event.LeiosVotingRoundChangedEventType, nil)
+		bus.Publish(event.LeiosVotingRoundChangedEventType, notification)
+		<-started
+		for range event.DefaultSubscriberBuffer {
+			bus.Publish(event.LeiosVotingRoundChangedEventType, notification)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- bus.PublishBlocking(
+				event.LeiosVotingRoundChangedEventType, notification)
+		}()
+		<-time.After(event.RemoteDeliverTimeout + time.Second)
+		require.Empty(t, done, "round retry must not detach after a slow handler")
+	})
 }

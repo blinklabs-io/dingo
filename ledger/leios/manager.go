@@ -3916,7 +3916,7 @@ func (m *VoteManager) recordLatestRb(
 	defer func() {
 		m.mu.Unlock()
 		if changed && m.eventBus != nil {
-			m.eventBus.Publish(event.LeiosVotingRoundChangedEventType,
+			m.eventBus.PublishAsync(event.LeiosVotingRoundChangedEventType,
 				event.NewEvent(event.LeiosVotingRoundChangedEventType,
 					event.LeiosVotingRoundChangedEvent{
 						Slot: slot, Hash: rbHash.Bytes(),

@@ -21,11 +21,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// leiosMetrics tracks how the NtC chainsync server resolves the endorser
-// block transaction closure for certifying ranking blocks (CertRBs).
+// leiosMetrics tracks background voting validation and NtC chainsync
+// resolution of endorser-block closures for certifying ranking blocks.
 type leiosMetrics struct {
+	// voteValidationStarted counts attempts, including rounds already obsolete
+	// when their worker starts; voteValidationActive counts workers still running.
 	voteValidationStarted prometheus.Counter
 	voteValidationActive  prometheus.Gauge
+	// voteValidationSeconds separates valid, invalid, deadline, cancelled,
+	// parent_unavailable, parent_superseded and local_error outcomes.
 	voteValidationSeconds *prometheus.HistogramVec
 	// certRbOutcomes counts CertRBs handled over NtC by outcome:
 	//   merged            - closure was cached, spliced without waiting

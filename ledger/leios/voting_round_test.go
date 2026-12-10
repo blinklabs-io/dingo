@@ -129,3 +129,23 @@ func TestVotingRoundNotificationFollowsAdmission(t *testing.T) {
 	f.mgr.recordLatestRb(600, hash, lcommon.PoolKeyHash{}, 1)
 	require.Empty(t, changes, "repeated admission must not restart validation")
 }
+
+func TestVotingRoundAdmissionDoesNotWaitForRetrySubscriber(t *testing.T) {
+	t.Parallel()
+	f := newCIP164TimingFixture(t, time.Now(), 600)
+	id, _ := f.eventBus.SubscribeWithBufferPolicy(
+		event.LeiosVotingRoundChangedEventType, 1,
+		event.SubscriberBackpressureBlock,
+	)
+	defer f.eventBus.Unsubscribe(event.LeiosVotingRoundChangedEventType, id)
+	f.eventBus.Publish(event.LeiosVotingRoundChangedEventType,
+		event.NewEvent(event.LeiosVotingRoundChangedEventType, nil))
+	done := make(chan struct{})
+	go func() {
+		f.mgr.recordLatestRb(600, lcommon.Blake2b256Hash([]byte("round")),
+			lcommon.PoolKeyHash{}, 1)
+		close(done)
+	}()
+	testutil.RequireReceive(t, done, time.Second,
+		"slow networking retry must not block admitted header processing")
+}
