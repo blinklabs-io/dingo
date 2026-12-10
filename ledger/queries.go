@@ -292,8 +292,7 @@ func (ls *LedgerState) shelleyEpochNo(ctx context.Context, at QueryPoint,
 }
 
 // VerifyPointQueryable checks that at, once Acquired, is guaranteed to be
-// answerable by every point-aware query type below (ShelleyGovStateQuery is
-// tip-only and not covered) -- not just that it is
+// answerable by every point-aware query type below -- not just that it is
 // still on this node's chain (verifyPointOnChain), but that it is not older
 // than the strictest per-query-type retention floor (the live UTxO journal
 // via liveUtxoView,
@@ -322,9 +321,7 @@ func (ls *LedgerState) shelleyEpochNo(ctx context.Context, at QueryPoint,
 // a successful Acquire there already guarantees every query answers.
 // Checking every one of Dingo's independent, differently-sized retention
 // windows here, upfront, gives Dingo that same guarantee instead of
-// discovering the gap mid-query. ShelleyGovStateQuery is the exception: it
-// answers only the current tip, so a point that acquires can still fail it, and
-// the failure cannot be checked here because the query is not known yet.
+// discovering the gap mid-query.
 // The cost is symmetric: a connection that only ever intended to ask a
 // genuinely unbounded query (queryShelleyEpochNo) at a point older than UTxO's
 // or stake distribution's own floor is now also refused at Acquire, even
@@ -481,9 +478,7 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 // query type below shares one fork-safety check rather than repeating it.
 // at reaches every query type that reads ledger or consensus state, each of
 // which answers as of at; queryShelleyLeaf's doc comment audits every case,
-// and only genesis config and the ledger peer snapshot are live by design.
-// ShelleyGovStateQuery is the exception: it answers a pinned point only when
-// that point is the current tip, and refuses any other.
+// and only genesis config is live by design.
 //
 // Query reads current state on every call, so successive calls may observe
 // different blocks. A session that needs consistent reads across calls uses
@@ -1516,9 +1511,8 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 //
 // Intentionally live-only, not a gap: ShelleyGenesisConfigQuery
 // (genesis is an immutable chain-wide constant with no historical variant),
-// ShelleyGetLedgerPeerSnapshotQuery (peer/networking bootstrap data, not
-// ledger state at all), ShelleyRewardProvenanceQuery (a constant: the
-// reference answers the ledger's default provenance whatever the state).
+// ShelleyRewardProvenanceQuery (a constant: the reference answers the
+// ledger's default provenance whatever the state).
 //
 // Not point-aware, real gap: ShelleyStakePoolStateQuery reads live pool
 // registration and delegation rows, and delegations carry no per-point
@@ -1529,15 +1523,17 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // state. They answer at the acquired point when that history is complete and
 // fail with ErrQueryNotAnswered when it is not.
 //
-// Answers only the tip: ShelleyGovStateQuery (queryShelleyGovState),
-// ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
+// Read as a rollback to at would leave the live UTxO set: ShelleyGovStateQuery
+// (queryShelleyGovState), ShelleyConstitutionQuery, ShelleyGetRatifyStateQuery,
 // ShelleyFuturePParamsQuery, ShelleyCommitteeMembersStateQuery and, when it
-// lists every registered account, ShelleyDRepDelegationsQuery. A pinned
-// point is answered when it is the current tip, which is what a reopened view
-// names while the chain has not advanced, and any other point is refused with
-// ErrHistoricalStateUnavailable: the committee, constitution and roots are read
-// as they stand at the tip, so the reply is never read from the tip for a
-// point that is not the tip.
+// lists every registered account, ShelleyDRepDelegationsQuery. The committee,
+// constitution, enacted roots, DRep dormancy counter and accounts are read
+// through the set's state journal (readSetAsOf), and a point the journal no
+// longer reaches is refused with ErrHistoricalStateUnavailable. The proposals
+// are read from their lifecycle slots and the votes as GetProposals reads
+// them. At the current tip the live state answers. ShelleyGetLedgerPeerSnapshotQuery
+// (queryLedgerPeerSnapshot) reports at with the pools active at at.Slot, their
+// registrations effective there and the pool distribution of at's epoch.
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
