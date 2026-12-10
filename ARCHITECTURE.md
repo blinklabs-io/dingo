@@ -436,6 +436,17 @@ chain that made it applicable. A voting manager keeps its local signing
 history independently of rollback-pruned vote and certificate state, so
 rollback cannot reopen an election for a competing local vote.
 
+Local BLS signing reserves a credential's latest election in operational
+state before creating a signature. The state belongs to the local signer,
+not the selected chain: rollback, replay and chain restoration cannot lower
+its floor. Network genesis and credential identities separate unrelated
+signers and network respins. Persistence failure prevents local signing.
+Live restore preserves this node's signing state in both replacement and
+rollback directories rather than importing a snapshot's signing history.
+Manager shutdown drains reservation I/O separately from committee or signing
+work; a node shutdown deadline that expires during that drain aborts restore
+without replacing or reopening storage.
+
 Before voting, the ledger bounds the complete ordered closure against the whole
 protocol capacity of the announcing ledger view, using the same capacity
 validation as local forging.
