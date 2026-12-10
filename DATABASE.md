@@ -7587,14 +7587,14 @@ database waits in `dirlock.WaitRelease` (`database/internal/dirlock`):
 - `badgerutxo.Open` waits the same way after closing a store it failed to
   open, and `badgermem.Open` before retrying an empty memtable.
 
-The wait ends when the probe has acquired and explicitly unlocked the
-directory, at its five-second bound, or at once when the directory cannot be
-opened or `flock` fails with an error other than "would block" or an
-interrupt. Only the bound is logged. Completion therefore does not guarantee a
-free lock: one held past the bound most likely belongs to another process, so
-the close logs a warning and returns without an error, and the next open
-reports the lock. Windows children do not inherit the handle, so the wait is a
-no-op there.
+The wait ends when the probe has acquired and explicitly unlocked the directory,
+at its five-second bound, or at once when the directory cannot be opened or
+`flock` fails with an error other than "would block" or an interrupt. The two
+close paths log the bound; the badgermem.Open retry wait logs nothing.
+Completion therefore does not guarantee a free lock: one held past the bound
+most likely belongs to another process, so the close logs a warning and returns
+without an error, and the next open reports the lock. Windows children do not
+inherit the handle, so the wait is a no-op there.
 
 ### Empty Memtable Files After a Hard Kill
 
