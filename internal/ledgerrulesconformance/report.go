@@ -529,7 +529,7 @@ func scoreRejection(
 		if validationErr == nil {
 			return CaseOutcome{ID: id, Result: "pass"}, nil, nil
 		}
-		return rejectionMismatch(id, expected, tx, state, validationErr)
+		return rejectionMismatch(id, expected, validationErr)
 	}
 	if validationErr == nil {
 		return mismatch(id, expected, "transaction accepted")
@@ -543,7 +543,7 @@ func scoreRejection(
 	if predicateMatches(validationErr, expected) {
 		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
 	}
-	return rejectionMismatch(id, expected, tx, state, validationErr)
+	return rejectionMismatch(id, expected, validationErr)
 }
 
 // applyFixtureReferenceScriptLimit applies the configurable limit carried by
@@ -726,26 +726,7 @@ func rulePredicates(
 			predicates = append(predicates, rule.predicate)
 		}
 	}
-	// The ledger raises one deposit error for every registration certificate
-	// and one refund error for every deregistration; NDC lists a predicate for
-	// DRep certificates and one for the rest. It lists no refund predicate: an
-	// incorrect refund is the deposit predicate of the certificate's kind.
-	if depositErr, ok := errors.AsType[conway.CertificateDepositIncorrectError](err); ok {
-		predicates = append(
-			predicates,
-			depositPredicate(
-				depositErr.CertificateType == common.CertificateTypeRegistrationDrep,
-			),
-		)
-	}
-	if refundErr, ok := errors.AsType[conway.CertificateRefundIncorrectError](err); ok {
-		predicates = append(
-			predicates,
-			depositPredicate(
-				refundErr.CertificateType == common.CertificateTypeDeregistrationDrep,
-			),
-		)
-	}
+	predicates = append(predicates, depositPredicates(err)...)
 	// One error covers a Plutus V1/V2 script input with no datum hash and
 	// one whose datum hash has no witness datum.
 	if datumErr, ok := errors.AsType[common.MissingDatumForSpendingScriptError](err); ok {
@@ -761,6 +742,26 @@ func rulePredicates(
 	return predicates
 }
 
+// depositPredicates names the predicate of every deposit and refund failure
+// in err. The ledger raises one deposit error for every registration
+// certificate and one refund error for every deregistration; NDC lists a
+// predicate for DRep certificates and one for the rest, and none for refunds:
+// an incorrect refund is the deposit predicate of the certificate's kind.
+func depositPredicates(err error) []string {
+	var predicates []string
+	for _, depositErr := range allErrorsAs[conway.CertificateDepositIncorrectError](err) {
+		predicates = append(predicates, depositPredicate(
+			depositErr.CertificateType == common.CertificateTypeRegistrationDrep,
+		))
+	}
+	for _, refundErr := range allErrorsAs[conway.CertificateRefundIncorrectError](err) {
+		predicates = append(predicates, depositPredicate(
+			refundErr.CertificateType == common.CertificateTypeDeregistrationDrep,
+		))
+	}
+	return predicates
+}
+
 func depositPredicate(drep bool) string {
 	if drep {
 		return "IncorrectDepositDRep"
@@ -768,14 +769,37 @@ func depositPredicate(drep bool) string {
 	return "IncorrectDepositDELEG"
 }
 
-// rejectionMismatch is mismatch for a ledger rejection. A deposit failure is
-// named by its certificate type: its message text is the same for DRep and
-// stake credential certificates, so the text cannot tell the predicates apart.
+// allErrorsAs returns every error of type T in err's tree, where errors.As
+// stops at the first.
+func allErrorsAs[T error](err error) []T {
+	var found []T
+	var walk func(error)
+	walk = func(err error) {
+		if err == nil {
+			return
+		}
+		if value, ok := err.(T); ok {
+			found = append(found, value)
+		}
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			for _, inner := range wrapped.Unwrap() {
+				walk(inner)
+			}
+		case interface{ Unwrap() error }:
+			walk(wrapped.Unwrap())
+		}
+	}
+	walk(err)
+	return found
+}
+
+// rejectionMismatch is mismatch for a ledger rejection. A deposit or refund
+// failure is named by its certificate type, which the message pattern for the
+// stake credential predicate also matched for DRep certificates.
 func rejectionMismatch(
 	id string,
 	expected expectedDoc,
-	tx common.Transaction,
-	state common.LedgerState,
 	validationErr error,
 ) (CaseOutcome, *Failure, error) {
 	outcome, failure, err := mismatch(
@@ -786,13 +810,8 @@ func rejectionMismatch(
 	if err != nil {
 		return outcome, failure, err
 	}
-	if _, ok := errors.AsType[conway.CertificateDepositIncorrectError](validationErr); ok {
-		for _, predicate := range rulePredicates(tx, state, validationErr) {
-			if predicate == "IncorrectDepositDRep" ||
-				predicate == "IncorrectDepositDELEG" {
-				outcome.Result = predicate
-			}
-		}
+	if predicates := depositPredicates(validationErr); len(predicates) > 0 {
+		outcome.Result = predicates[0]
 	}
 	return outcome, failure, nil
 }
