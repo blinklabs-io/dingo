@@ -3991,7 +3991,13 @@ ledger's DRep registrations do not; and the pulser's DRep registrations as the
 ledger encodes them (`drep_state`), read before the boundary changed anything
 and with that streak taken out of each expiry, since reading them later as of
 the slot before the boundary needs the state journal, which is pruned k blocks
-into the epoch. The proposal action bodies complete the
+into the epoch; and the votes on every live proposal as the boundary found
+them (`proposal_votes`: each proposal's transaction hash and action index with
+its live votes' voter type, credential and value), for the same reason: a vote
+changed within the epoch keeps only its latest value, so GetGovState,
+GetProposals and GetRatifyState take its boundary value from this list and
+read it as of the slot before the boundary only for a row without one. The
+proposal action bodies complete the
 staged enact state. A ledger-state import writes the imported pulser's DRep
 and pool distributions (the pool distribution marked
 `spo_distribution_delegated`, as the ledger's), its DRep registrations as the

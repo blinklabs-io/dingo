@@ -454,7 +454,12 @@ func (ls *LedgerState) govStatePulsingState(
 	if err != nil {
 		return nil, err
 	}
-	votes, err := ls.boundaryVotes(ctx, proposals, epoch.StartSlot, txn)
+	votes, err := ls.boundaryVotes(
+		ctx, proposals, epoch.StartSlot, txn,
+		func() (*models.GovernanceBoundarySnapshot, error) {
+			return snapshot, nil
+		},
+	)
 	if err != nil {
 		return nil, err
 	}

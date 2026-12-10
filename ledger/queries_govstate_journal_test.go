@@ -20,25 +20,24 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
 )
 
-// A boundary Dingo computed itself keeps answering GetGovState once the UTxO
-// set's journal is pruned past it, as it is k blocks into every epoch: the
-// pulser's DRep registrations are those the boundary captured, not a read of
-// the set as of the slot before it.
-func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
+// seedJournalBoundaryDRep gives f a constitution and one DRep with one
+// delegator, and returns the DRep's and the delegator's credentials.
+func seedJournalBoundaryDRep(
 	t *testing.T,
-) {
-	t.Parallel()
-
+	f *treasuryRolloverFixture,
+) ([]byte, []byte) {
+	t.Helper()
 	ctx := context.Background()
-	f := newTreasuryRolloverFixture(t, 100)
 	require.NoError(t, seedDB(t, f.db).SetConstitution(&models.Constitution{
 		AnchorURL:  "https://example.com/constitution.txt",
 		AnchorHash: repeatedBytes(32, 0x62),
@@ -59,7 +58,18 @@ func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
 		Active:     true,
 		AddedSlot:  520,
 	})
+	return drep, delegator
+}
 
+// rollOverJournalBoundary journals the last block of f's epoch and the
+// boundary after it, so the set's journal reaches the slot before the
+// boundary until it is pruned, and returns the rollover's result.
+func rollOverJournalBoundary(
+	t *testing.T,
+	f *treasuryRolloverFixture,
+) *EpochRolloverResult {
+	t.Helper()
+	ctx := context.Background()
 	last := ocommon.NewPoint(
 		f.currentEpoch.StartSlot+uint64(f.currentEpoch.LengthInSlots)-1,
 		bytes.Repeat([]byte{0x93}, lcommon.Blake2b256Size),
@@ -88,6 +98,22 @@ func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
 	))
 	f.ls.currentEpoch = result.NewCurrentEpoch
 	f.ls.publishSnapshotsLocked()
+	return result
+}
+
+// A boundary Dingo computed itself keeps answering GetGovState once the UTxO
+// set's journal is pruned past it, as it is k blocks into every epoch: the
+// pulser's DRep registrations are those the boundary captured, not a read of
+// the set as of the slot before it.
+func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f := newTreasuryRolloverFixture(t, 100)
+	drep, delegator := seedJournalBoundaryDRep(t, f)
+	result := rollOverJournalBoundary(t, f)
 
 	later := ocommon.NewPoint(
 		result.NewCurrentEpoch.StartSlot+50,
@@ -126,4 +152,73 @@ func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
 		require.Len(t, entry.Delegators, 1)
 		require.Equal(t, delegator, entry.Delegators[0].Bytes.Bytes())
 	}
+}
+
+// A vote cast before a boundary Dingo computed and changed within the epoch
+// keeps its boundary value in GetGovState and GetProposals once the journal
+// is pruned past the boundary: the boundary recorded the votes on every
+// pending proposal, so their value as the epoch began needs no read of the
+// set as of the slot before it.
+func TestQueryShelleyGovStateAnswersAVoteChangedInTheEpochAfterTheJournalPassesTheBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ctx := context.Background()
+	f := newTreasuryRolloverFixture(t, 100)
+	drep, _ := seedJournalBoundaryDRep(t, f)
+	destination, destinationReturn, _ := f.rewardAddress(t, 0x91)
+	proposal := f.addProposal(
+		t, 0x92, f.currentEpoch.StartSlot+20,
+		map[*lcommon.Address]uint64{destination: 1},
+		destinationReturn, 1, false,
+	)
+	cast := f.currentEpoch.StartSlot + 30
+	addDRepVote(t, f, proposal, drep, models.VoteNo, cast)
+	result := rollOverJournalBoundary(t, f)
+
+	recast := ocommon.NewPoint(
+		result.NewCurrentEpoch.StartSlot+40,
+		bytes.Repeat([]byte{0x96}, lcommon.Blake2b256Size),
+	)
+	fxBlock(t, f.ls, recast,
+		func(ldb ledgerdb.LedgerDB, txn ledgerdb.Txn) error {
+			return ldb.SetGovernanceVote(ctx, &models.GovernanceVote{
+				ProposalID:      proposal.ID,
+				VoterType:       models.VoterTypeDRep,
+				VoterCredential: drep,
+				Vote:            models.VoteYes,
+				AddedSlot:       cast,
+				VoteUpdatedSlot: &recast.Slot,
+			}, txn)
+		},
+	)
+	later := ocommon.NewPoint(
+		result.NewCurrentEpoch.StartSlot+50,
+		bytes.Repeat([]byte{0x95}, lcommon.Blake2b256Size),
+	)
+	commitTestLedgerChanges(
+		t, f.ls, ochainsync.Tip{Point: later}, LedgerChanges{},
+	)
+	wantVotes := drepVoteMap(drep, models.VoteNo)
+	govState, err := f.ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	proposals, err := f.ls.queryShelleyGetProposals(ctx, nil, QueryPoint{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, wantVotes, proposalsAt(t, f.ls, QueryPoint{})[0x92])
+
+	// k blocks into the epoch the journal no longer reaches the boundary.
+	fxPruneJournal(t, f.ls, result.NewCurrentEpoch.StartSlot+45)
+	afterGovState, err := f.ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, govState, afterGovState)
+	afterProposals, err := f.ls.queryShelleyGetProposals(
+		ctx, nil, QueryPoint{}, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, proposals, afterProposals)
+	got, ok := afterProposals.([]any)[0].(olocalstatequery.ProposalsResult)
+	require.True(t, ok)
+	require.Len(t, got, 1)
+	require.Equal(t, wantVotes, got[0].DRepVotes)
 }

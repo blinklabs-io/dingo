@@ -246,6 +246,30 @@ type GovernanceBoundarySnapshot struct {
 	// is pruned k blocks into the epoch. Nil when the boundary did not
 	// record them.
 	DRepState []byte `json:"drep_state,omitempty"`
+	// ProposalVotes are the votes on every proposal pending as the boundary
+	// began, as they stood then. A vote cast before the boundary and changed
+	// within the epoch keeps only its latest value, and reading its earlier
+	// one as of the slot before the boundary needs the UTxO set's journal,
+	// which is pruned k blocks into the epoch. Nil when the boundary did not
+	// record them; a proposal missing from a recorded list was not pending.
+	ProposalVotes []GovernanceBoundaryProposalVotes `json:"proposal_votes,omitempty"`
+}
+
+// GovernanceBoundaryProposalVotes is the votes on one governance action as a
+// boundary began.
+type GovernanceBoundaryProposalVotes struct {
+	TxHash      []byte                   `json:"tx_hash"`
+	ActionIndex uint32                   `json:"action_index"`
+	Votes       []GovernanceBoundaryVote `json:"votes"`
+}
+
+// GovernanceBoundaryVote is one voter's vote on a governance action. Its
+// fields are those of GovernanceVote that the ledger's vote maps hold.
+type GovernanceBoundaryVote struct {
+	VoterType          uint8  `json:"voter_type"`
+	VoterCredentialTag uint8  `json:"voter_credential_tag,omitempty"`
+	VoterCredential    []byte `json:"voter_credential"`
+	Vote               uint8  `json:"vote"`
 }
 
 // PoolStakeEntry is one pool's stake in a recorded distribution.
