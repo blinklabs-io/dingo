@@ -27,6 +27,7 @@ import (
 	"slices"
 
 	"github.com/blinklabs-io/dingo/internal/fsyncdir"
+	"github.com/blinklabs-io/dingo/keystore"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"golang.org/x/sync/errgroup"
 )
@@ -37,8 +38,14 @@ var ErrLocalVoteConflict = errors.New(
 	"local leios vote conflicts with signing history",
 )
 
+var errLocalVoteBatchUnsupported = errors.New(
+	"local leios signing state cannot reserve several seats at once",
+)
+
 // LocalVoteSafetyStore reserves a decision durably before a signature can
 // escape. Repeating the same message is safe; rollback must never undo it.
+// A plan holding more than one local seat signs only through a store that
+// also provides ReserveBatch([][]byte, uint64, lcommon.Blake2b256) error.
 type LocalVoteSafetyStore interface {
 	Reserve(publicKey []byte, slot uint64, rbHash lcommon.Blake2b256) error
 }
@@ -189,8 +196,11 @@ func prepareLocalVoteState(
 	return data, nil
 }
 
+// readLocalVoteState refuses a symlink rather than following it: a dangling
+// link would otherwise read as absent state and reset the credential's floor.
+// The open is nonblocking, so a FIFO is rejected instead of stalling Stop.
 func readLocalVoteState(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := keystore.OpenRegularFileNoFollow(path)
 	if err != nil {
 		return nil, err
 	}

@@ -15,6 +15,7 @@
 package dingo
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,20 +39,40 @@ func (unavailableLeiosSigningState) Reserve(
 	)
 }
 
-func (n *Node) newLeiosSigningState() (leios.LocalVoteSafetyStore, error) {
+func (n *Node) newLeiosSigningState(
+	ctx context.Context,
+) (leios.LocalVoteSafetyStore, error) {
 	if n.config.dataDir == "" || n.config.cardanoNodeConfig == nil ||
 		n.config.cardanoNodeConfig.ShelleyGenesisHash == "" {
 		return unavailableLeiosSigningState{}, nil
 	}
 	cfg := n.config.cardanoNodeConfig
-	identity, err := json.Marshal([]any{
-		n.config.networkMagic,
-		strings.ToLower(cfg.ByronGenesisHash),
-		strings.ToLower(cfg.ShelleyGenesisHash),
-		strings.ToLower(cfg.AlonzoGenesisHash),
-		strings.ToLower(cfg.ConwayGenesisHash),
-		strings.ToLower(cfg.DijkstraGenesisHash),
-	})
+	hashes := []struct{ gate, value string }{
+		{"byron_genesis_hash", cfg.ByronGenesisHash},
+		{"shelley_genesis_hash", cfg.ShelleyGenesisHash},
+		{"alonzo_genesis_hash", cfg.AlonzoGenesisHash},
+		{"conway_genesis_hash", cfg.ConwayGenesisHash},
+		{"dijkstra_genesis_hash", cfg.DijkstraGenesisHash},
+	}
+	// Node settings accept a restart that omits a genesis file the database
+	// already recorded. The identity must still use the recorded hash, or the
+	// credential's previous floor lands under another path and is skipped.
+	if n.db != nil {
+		persisted, err := n.db.NodeSettingsGates(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read persisted genesis hashes: %w", err)
+		}
+		for i := range hashes {
+			if hashes[i].value == "" {
+				hashes[i].value = persisted[hashes[i].gate]
+			}
+		}
+	}
+	identityFields := []any{n.config.networkMagic}
+	for _, hash := range hashes {
+		identityFields = append(identityFields, strings.ToLower(hash.value))
+	}
+	identity, err := json.Marshal(identityFields)
 	if err != nil {
 		return nil, err
 	}

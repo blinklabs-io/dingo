@@ -12587,14 +12587,18 @@ means no snapshot was imported.
 
 `leios-signing-state` in the node data directory holds operational BLS voting
 history, outside ledger metadata and LeiosDB. Each canonical network identity
-and BLS public key maps to one fixed-size state file and one lock file. State
+and BLS public key maps to one fixed-size state file and one lock file. The
+network identity takes any genesis hash the configuration omits from the
+database's node settings, so a restart without a genesis file keeps the same
+state path. State
 contains a version, identity digest, latest election slot and announcing
 ranking block hash, followed by a checksum. It retains no per-vote history.
 A vote plan reserves all selected credentials before signing any of them.
 Replacement files sync before rename with at most four writes in flight, then
 one directory sync confirms the batch. Operating-system file locks acquired
 in credential order prevent concurrent store writes; contention fails closed.
-A corrupt record or failed durability step refuses local signing. Directory
+A corrupt record, a state pathname that is a symlink or not a regular file,
+or a failed durability step refuses local signing. Directory
 flushes are strict even on filesystems where ordinary snapshots permit a
 best-effort fallback. An identical message may be signed again after restart;
 a conflicting same-slot message or an earlier election is refused.

@@ -323,7 +323,7 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 	paramsAdapter := &leiosCommitteeParamsAdapter{
 		ledgerState: n.ledgerState,
 	}
-	signingState, err := n.newLeiosSigningState()
+	signingState, err := n.newLeiosSigningState(ctx)
 	if err != nil {
 		return fmt.Errorf("configure leios signing state: %w", err)
 	}

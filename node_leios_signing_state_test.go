@@ -131,7 +131,7 @@ func TestNodeLeiosSigningIdentity(t *testing.T) {
 		)
 		cfg.dataDir = dir
 		n := &Node{config: cfg}
-		store, err := n.newLeiosSigningState()
+		store, err := n.newLeiosSigningState(t.Context())
 		require.NoError(t, err)
 		return store
 	}
@@ -145,7 +145,7 @@ func TestNodeLeiosSigningIdentity(t *testing.T) {
 	require.NoError(t, build("ccdd", 1).Reserve(key.PublicKeyBytes(), 1, rb))
 	require.Error(t, build("", 1).Reserve(key.PublicKeyBytes(), 1, rb))
 	n := &Node{config: NewConfig()}
-	missing, err := n.newLeiosSigningState()
+	missing, err := n.newLeiosSigningState(t.Context())
 	require.NoError(t, err)
 	require.Error(t, missing.Reserve(key.PublicKeyBytes(), 1, rb))
 }

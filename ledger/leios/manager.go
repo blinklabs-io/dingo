@@ -3273,6 +3273,7 @@ type localVoteCandidate struct {
 // reject votes whose deadline, chain, configuration or lifecycle changed.
 type localVotePlan struct {
 	safetyReserved bool
+	safetyFailed   bool
 	rbHash         lcommon.Blake2b256
 	record         announcementRecord
 	lifecycle      uint64
@@ -3298,9 +3299,16 @@ func (m *VoteManager) emitPrototypeVoteLocked(
 			m.noteVoteNotEmitted(voteNotEmittedSuperseded)
 			return
 		}
-		if sig, ok := m.signLocalVote(&plan, candidate); ok {
-			m.commitLocalVote(&plan, candidate, sig)
+		sig, ok := m.signLocalVote(&plan, candidate)
+		if !ok {
+			// A failed reservation covers every seat in the plan; retrying
+			// it per candidate could let a later seat vote alone.
+			if plan.safetyFailed {
+				return
+			}
+			continue
 		}
+		m.commitLocalVote(&plan, candidate, sig)
 	}
 }
 
@@ -3503,10 +3511,16 @@ func (m *VoteManager) reserveLocalVotePlan(
 	if !current {
 		return ErrVoteManagerStopped
 	}
-	var err error
-	if batch, ok := m.localVoteSafety.(interface {
+	batch, batchOK := m.localVoteSafety.(interface {
 		ReserveBatch([][]byte, uint64, lcommon.Blake2b256) error
-	}); ok && len(plan.candidates) > 1 {
+	})
+	if len(plan.candidates) > 1 && !batchOK {
+		// Reserving seat by seat could publish one vote before a later
+		// seat's reservation fails.
+		return errLocalVoteBatchUnsupported
+	}
+	var err error
+	if len(plan.candidates) > 1 {
 		keys := make([][]byte, 0, len(plan.candidates))
 		for _, seat := range plan.candidates {
 			keys = append(keys, seat.key.PublicKeyBytes())
@@ -3528,6 +3542,7 @@ func (m *VoteManager) signLocalVote(
 	if m.localVoteSafety != nil && !plan.safetyReserved {
 		err := m.reserveLocalVotePlan(plan, candidate)
 		if err != nil {
+			plan.safetyFailed = true
 			if errors.Is(err, ErrVoteManagerStopped) {
 				m.noteVoteNotEmitted(voteNotEmittedSuperseded)
 				return nil, false
