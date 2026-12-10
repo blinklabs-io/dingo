@@ -16,10 +16,13 @@
 package sqlstore
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -412,4 +415,241 @@ func epochStakeOrderedPage(from string, withPool bool) string {
 	}
 	return query + " ORDER BY pos - pos % " +
 		strconv.Itoa(epochStakeSliceSize) + " ASC, pos DESC"
+}
+
+// GetEpochStakeSet identifies the stake rows stored for the snapshot
+// labelled epoch. A delta set is identified by its reward_stake_input_epoch
+// mark; full rows by their registered count and highest id, which
+// idx_reward_stake_input_epoch_registered_id serves without reading a row.
+func (s *Store) GetEpochStakeSet(
+	epoch uint64,
+	txn types.Txn,
+) (models.EpochStakeSet, bool, error) {
+	var ret models.EpochStakeSet
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return ret, false, err
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return ret, false, err
+	}
+	mark, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	if err != nil {
+		return ret, false, err
+	}
+	if delta {
+		if mark.capturedSlot < 0 || mark.boundarySlot < 0 || mark.rowCount < 0 {
+			return ret, false, fmt.Errorf(
+				"reward stake input epoch %d has a negative mark", epoch,
+			)
+		}
+		ret.Delta = true
+		ret.CapturedSlot = uint64(mark.capturedSlot)
+		ret.BoundarySlot = uint64(mark.boundarySlot)
+		ret.Rows = uint64(mark.rowCount)
+		return ret, true, nil
+	}
+	var rows, lastID int64
+	if err := db.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*), COALESCE(MAX(id), 0)"+epochStakesFrom,
+		sqlEpoch,
+	).Scan(&rows, &lastID); err != nil {
+		return ret, false, fmt.Errorf("identify epoch stakes: %w", err)
+	}
+	if rows <= 0 || lastID <= 0 {
+		return ret, false, nil
+	}
+	var capturedSlot, boundarySlot int64
+	if err := db.QueryRowContext(
+		ctx,
+		"SELECT captured_slot, boundary_slot FROM reward_stake_input"+
+			" WHERE id = ?",
+		lastID,
+	).Scan(&capturedSlot, &boundarySlot); err != nil {
+		return ret, false, fmt.Errorf("identify epoch stakes: %w", err)
+	}
+	if capturedSlot < 0 || boundarySlot < 0 {
+		return ret, false, fmt.Errorf(
+			"reward stake input %d has a negative slot", lastID,
+		)
+	}
+	ret.CapturedSlot = uint64(capturedSlot)
+	ret.BoundarySlot = uint64(boundarySlot)
+	ret.Rows = uint64(rows)
+	ret.LastID = uint64(lastID)
+	return ret, true, nil
+}
+
+// epochStakeSliceStartsQuery selects the row at the start of each slice of
+// the epochStakeOrderedPage ranking.
+func epochStakeSliceStartsQuery(from string) string {
+	return "SELECT pool_key_hash, credential_tag, staking_key" +
+		" FROM (SELECT pool_key_hash, credential_tag, staking_key," +
+		" ROW_NUMBER() OVER (" +
+		"ORDER BY credential_tag DESC, staking_key ASC, pool_key_hash ASC)" +
+		" - 1 AS pos" +
+		from + ") ranked" +
+		" WHERE pos % " + strconv.Itoa(epochStakeSliceSize) + " = 0" +
+		" ORDER BY pos ASC"
+}
+
+// GetEpochStakeSliceStarts returns the first row of each slice of the
+// epoch's ranked stake rows. It reads the whole epoch, as one GetEpochStakes
+// page does.
+func (s *Store) GetEpochStakeSliceStarts(
+	epoch uint64,
+	txn types.Txn,
+) ([]models.EpochStakeKey, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return nil, err
+	}
+	_, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	if err != nil {
+		return nil, err
+	}
+	query, args := epochStakeSliceStartsQuery(epochStakesFrom), []any{sqlEpoch}
+	if delta {
+		query = epochStakeSliceStartsQuery(epochStakeDeltaFrom)
+		args = []any{sqlEpoch, sqlEpoch}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query epoch stake slices: %w", err)
+	}
+	defer rows.Close()
+	ret := []models.EpochStakeKey{}
+	for rows.Next() {
+		var key models.EpochStakeKey
+		if err := rows.Scan(
+			&key.PoolKeyHash, &key.CredentialTag, &key.StakingKey,
+		); err != nil {
+			return nil, err
+		}
+		ret = append(ret, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ret, nil
+}
+
+// compareEpochStakeKeys orders keys as the epochStakeOrderedPage ranking
+// does. Byte slices compare as the stores compare blobs.
+func compareEpochStakeKeys(a, b models.EpochStakeKey) int {
+	if a.CredentialTag != b.CredentialTag {
+		if a.CredentialTag > b.CredentialTag {
+			return -1
+		}
+		return 1
+	}
+	if c := bytes.Compare(a.StakingKey, b.StakingKey); c != 0 {
+		return c
+	}
+	return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
+}
+
+// GetPoolEpochStakesInSlices pages one pool's stake rows of epoch in the
+// GetEpochStakes order. It reads the pool's rows in ranking order and places
+// each in the slice whose start is the last at or before it, so the epoch is
+// not ranked. Within a slice rows run in reverse, as in GetEpochStakes.
+func (s *Store) GetPoolEpochStakesInSlices(
+	epoch uint64,
+	poolKeyHash []byte,
+	starts []models.EpochStakeKey,
+	limit int,
+	offset int,
+	txn types.Txn,
+) ([]models.EpochStakeRow, int, error) {
+	if len(poolKeyHash) == 0 {
+		return nil, 0, errors.New("pool epoch stakes need a pool key hash")
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return nil, 0, err
+	}
+	_, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	if err != nil {
+		return nil, 0, err
+	}
+	query, args := epochStakesWhere(true), []any{sqlEpoch, poolKeyHash}
+	if delta {
+		query = epochStakeDeltaWhere(true)
+		args = []any{sqlEpoch, sqlEpoch, poolKeyHash}
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		"SELECT pool_key_hash, credential_tag, staking_key, stake"+query+
+			" ORDER BY credential_tag DESC, staking_key ASC,"+
+			" pool_key_hash ASC",
+		args...,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query pool epoch stakes: %w", err)
+	}
+	defer rows.Close()
+	type sliced struct {
+		row   models.EpochStakeRow
+		slice int
+	}
+	all := []sliced{}
+	for rows.Next() {
+		var row models.EpochStakeRow
+		var stake string
+		if err := rows.Scan(
+			&row.PoolKeyHash, &row.CredentialTag, &row.StakingKey, &stake,
+		); err != nil {
+			return nil, 0, err
+		}
+		row.Stake, err = parseUint64("epoch stake", stake)
+		if err != nil {
+			return nil, 0, err
+		}
+		key := models.EpochStakeKey{
+			PoolKeyHash:   row.PoolKeyHash,
+			StakingKey:    row.StakingKey,
+			CredentialTag: row.CredentialTag,
+		}
+		// The number of starts at or before the row, less one.
+		slice := sort.Search(len(starts), func(i int) bool {
+			return compareEpochStakeKeys(starts[i], key) > 0
+		}) - 1
+		all = append(all, sliced{row: row, slice: max(slice, 0)})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	total := len(all)
+	ret := []models.EpochStakeRow{}
+	if offset >= total {
+		return ret, total, nil
+	}
+	// Rows arrive in ranking order, so slices are already ascending; reverse
+	// each slice's run.
+	for lo := 0; lo < len(all); {
+		hi := lo
+		for hi < len(all) && all[hi].slice == all[lo].slice {
+			hi++
+		}
+		slices.Reverse(all[lo:hi])
+		lo = hi
+	}
+	end := total
+	if limit > 0 {
+		end = min(offset+limit, total)
+	}
+	for _, r := range all[max(offset, 0):end] {
+		ret = append(ret, r.row)
+	}
+	return ret, total, nil
 }

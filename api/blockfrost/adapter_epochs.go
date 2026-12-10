@@ -516,11 +516,24 @@ func (a *NodeAdapter) epochStakeRows(
 			"stake distribution of epoch %d: %w", epoch, ErrHistoryNotRetained,
 		)
 	}
-	rows, total, err := db.Metadata().GetEpochStakes(
-		label, poolKeyHash, params.Count, offset, txn.Metadata(),
-	)
-	if err != nil {
-		return nil, 0, fmt.Errorf("get epoch %d stakes: %w", epoch, err)
+	var rows []models.EpochStakeRow
+	var total int
+	served := false
+	if len(poolKeyHash) > 0 {
+		rows, total, served, err = a.settledPoolEpochStakes(
+			ctx, txn, label, poolKeyHash, params.Count, offset,
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get epoch %d stakes: %w", epoch, err)
+		}
+	}
+	if !served {
+		rows, total, err = db.Metadata().GetEpochStakes(
+			label, poolKeyHash, params.Count, offset, txn.Metadata(),
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get epoch %d stakes: %w", epoch, err)
+		}
 	}
 	if total == 0 {
 		if err := a.checkStakeHistoryRetained(
