@@ -3089,6 +3089,22 @@ type MetadataStore interface {
 	// ListMintedAssets would list for the same policy filter. API storage
 	// mode only: core mode records no mint/burn history and returns zero.
 	CountMintedAssets(policyID []byte, txn types.Txn) (int, error)
+	// CountMintedAssetsFirstIn counts the assets whose first recorded mint
+	// or burn lies in the slots after afterSlot through throughSlot.
+	CountMintedAssetsFirstIn(
+		afterSlot uint64,
+		throughSlot uint64,
+		txn types.Txn,
+	) (int, error)
+	// GetAssetHoldingChange returns, keyed by policy ID followed by asset
+	// name, the quantity of each asset in outputs added in the slots after
+	// afterSlot through throughSlot less its quantity in outputs spent in
+	// those slots: the change to its live holdings over the range.
+	GetAssetHoldingChange(
+		afterSlot uint64,
+		throughSlot uint64,
+		txn types.Txn,
+	) (map[string]*big.Int, error)
 
 	// GetAssetMintBurnHistory returns the mint and burn events of one asset
 	// in chain order (oldest first, or newest first when descending). A limit

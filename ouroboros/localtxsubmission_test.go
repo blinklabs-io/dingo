@@ -228,6 +228,8 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptDataHashMismatchWire(
 		gledger.EraIdConway,
 		&eras.ScriptIntegrityHashMismatchError{
 			ProtocolMajor: 10,
+			Supplied:      &declared,
+			Expected:      &computed,
 			Preimage:      []byte{0xa0, 0x80, 0xa0},
 			Err: lcommon.ScriptDataHashMismatchError{
 				Declared: declared,
@@ -290,6 +292,8 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProt
 		t.Parallel()
 		got := wire(t, &eras.ScriptIntegrityHashMismatchError{
 			ProtocolMajor: 11,
+			Supplied:      &declared,
+			Expected:      &computed,
 			Preimage:      preimage,
 			Err:           mismatch,
 		})
@@ -308,6 +312,8 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProt
 		t.Parallel()
 		cause := &eras.ScriptIntegrityHashMismatchError{
 			ProtocolMajor: 11,
+			Supplied:      &declared,
+			Expected:      &computed,
 			Err:           mismatch,
 		}
 		assert.Equal(t, expectedFailure(t, []any{
@@ -325,6 +331,8 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProt
 	t.Run("zero protocol version keeps the text", func(t *testing.T) {
 		t.Parallel()
 		cause := &eras.ScriptIntegrityHashMismatchError{
+			Supplied: &declared,
+			Expected: &computed,
 			Preimage: preimage,
 			Err:      mismatch,
 		}
@@ -333,6 +341,81 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProt
 			cause.Error(),
 		}), wire(t, cause))
 	})
+}
+
+// An absent hash on either side of the script integrity check is a
+// Mismatch whose side is the empty StrictMaybe, and an absent expected
+// integrity has no preimage either.
+func TestLocalTxSubmissionRejectReason_ConwayAbsentScriptIntegrityHashWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x11}, 32))
+	preimage := []byte{0xa0, 0x81, 0x18, 0x2a, 0xa0}
+	tests := map[string]struct {
+		cause    *eras.ScriptIntegrityHashMismatchError
+		expected any
+	}{
+		"hash missing": {
+			cause: &eras.ScriptIntegrityHashMismatchError{
+				ProtocolMajor: 11,
+				Expected:      &hash,
+				Preimage:      preimage,
+				Err:           lcommon.MissingScriptDataHashError{},
+			},
+			expected: []any{
+				gledger.ConwayUtxowScriptIntegrityHashMismatch,
+				[]any{[]any{}, []any{hash}},
+				[]any{preimage},
+			},
+		},
+		"hash not needed": {
+			cause: &eras.ScriptIntegrityHashMismatchError{
+				ProtocolMajor: 11,
+				Supplied:      &hash,
+				Err: lcommon.ExtraneousScriptDataHashError{
+					Provided: hash,
+				},
+			},
+			expected: []any{
+				gledger.ConwayUtxowScriptIntegrityHashMismatch,
+				[]any{[]any{hash}, []any{}},
+				[]any{},
+			},
+		},
+		"hash not needed before protocol version 11": {
+			cause: &eras.ScriptIntegrityHashMismatchError{
+				ProtocolMajor: 10,
+				Supplied:      &hash,
+				Err: lcommon.ExtraneousScriptDataHashError{
+					Provided: hash,
+				},
+			},
+			expected: []any{
+				gledger.ConwayUtxowPPViewHashesDontMatch,
+				[]any{hash},
+				[]any{},
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			reason := newLocalTxSubmissionRejectReason(
+				gledger.EraIdConway, tc.cause,
+			)
+			var cborReason cborRejectReason
+			require.ErrorAs(t, reason, &cborReason)
+			wire, err := cborReason.MarshalCBOR()
+			require.NoError(t, err)
+			expected, err := cbor.Encode([]any{[]any{
+				gledger.EraIdConway,
+				[]any{[]any{gledger.ConwayLedgerUtxowFailure, tc.expected}},
+			}})
+			require.NoError(t, err)
+			assert.Equal(t, expected, wire)
+		})
+	}
 }
 
 func TestLocalTxSubmissionRejectReason_ConwayUnrecognizedKeepsWrapperContext(

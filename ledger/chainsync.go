@@ -54,6 +54,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
 const (
@@ -7263,9 +7264,9 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 	ls.noteBatchBlockArrivalLocked(e.ConnectionId, len(e.RawBlock))
 	// Range progress is noted where the block actually extends the chain,
 	// not here. Arrival alone is not progress: a block from a batch a
-	// rollback has superseded is discarded unapplied, and one that no
-	// longer fits the tip is declined, yet either would clear the failure
-	// record for the range that is stuck. See
+	// rollback or a block withdrawal has superseded is discarded unapplied,
+	// and one that no longer fits the tip is declined, yet either would
+	// clear the failure record for the range that is stuck. See
 	// flushPendingBlockfetchBlocksDeferred.
 	if len(ls.pendingBlockfetchEvents) >= blockfetchCommitBatchSize {
 		if err := ls.flushPendingBlockfetchBlocksDeferred(pubs); err != nil {
@@ -7942,6 +7943,7 @@ func (ls *LedgerState) startQueuedBlockfetchLockedWithWaitSignal(
 	ls.resetBatchDeliveryLocked()
 	ls.batchBlocksApplied = 0
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
+	ls.blockfetchBatchChainWithdrawals = ls.chain.BlockWithdrawalGeneration()
 	ls.activeBlockfetchStart = time.Now()
 	ls.firstBlockReceived = false
 	// claimedHeaders is how many queued headers this dispatch covers: the
@@ -8260,30 +8262,45 @@ func (ls *LedgerState) startQueuedBlockfetchFromEventLocked(
 
 // blockfetchBatchStillCurrent reports whether the batch the pending blockfetch
 // events belong to was requested against the chain segment and header queue the
-// chain still holds. The chain rollback generation advances before truncation
-// and is restored if rollback preflight refuses.
+// chain still holds. Two counters must both be unchanged since the request:
+//   - the chain rollback generation, which a rollback holding
+//     chainsyncBlockfetchMutex advances before it changes the chain and
+//     restores if its preflight refuses;
+//   - the chain's block-withdrawal generation, which every truncation advances
+//     under the chain mutex, including rewinds that cannot hold
+//     chainsyncBlockfetchMutex across the truncation because they publish
+//     chain.update inline.
 //
 // It is passed to the chain as an admission predicate so the comparison and
 // the tip mutation it guards happen under one lock; it is also used directly
 // as a fast path, to drop a whole superseded batch without offering any of it
 // to the chain. Callers must hold chainsyncBlockfetchMutex, which is what
-// guards blockfetchBatchChainGeneration; the chain calls it while holding
-// its own mutex, and takes neither of the ledger's.
+// guards the batch's stamps; the chain calls it while holding its own mutex,
+// and takes neither of the ledger's.
 func (ls *LedgerState) blockfetchBatchStillCurrent() bool {
 	return ls.blockfetchBatchChainGeneration ==
-		ls.chainRollbackGeneration.Load()
+		ls.chainRollbackGeneration.Load() &&
+		ls.blockfetchBatchChainWithdrawals ==
+			ls.chain.BlockWithdrawalGeneration()
 }
 
-// discardStaleBlockfetchBatch drops blocks delivered for a batch that a
-// rollback has since superseded, releasing the deferred-header-validation
-// bookkeeping each of them registered on arrival. It performs the same cleanup
-// the flush does for a block the chain declines, minus the add.
+// discardStaleBlockfetchBatch drops blocks delivered for a batch that
+// blockfetchBatchStillCurrent no longer accepts, releasing the
+// deferred-header-validation bookkeeping each of them registered on arrival.
+// It performs the same cleanup the flush does for a block the chain declines,
+// minus the add.
 //
-// Nothing is lost by dropping them: the rollback cleared the queued headers
-// these blocks were fetched against, so the chain would reject every one of
-// them anyway (their parent is no longer on the chain), and any block still
-// wanted after the rollback is re-offered by chainsync and re-fetched by the
-// next batch.
+// The batch is stale when either stamp moved since it was requested:
+//   - the rollback generation: a rollback cleared the queued headers these
+//     blocks were fetched against, so the chain would reject every one of them
+//     anyway (their parent is no longer on the chain);
+//   - the chain's block-withdrawal generation: a block the request was built
+//     on was removed, by a rewind that may have left the queued headers in
+//     place, so a block admitted now could land on a parent the chain no
+//     longer holds.
+//
+// Nothing is lost by dropping them: any block still wanted is re-offered by
+// chainsync and re-fetched by the next batch.
 //
 // The blockfetch range-failure record is deliberately left alone. These blocks
 // never reached the chain, so they are not evidence that the range which is
@@ -8295,11 +8312,13 @@ func (ls *LedgerState) discardStaleBlockfetchBatch(
 ) error {
 	err := ls.discardBlockfetchCopies(pending)
 	ls.config.Logger.Warn(
-		"discarding blockfetch blocks fetched before a chain rollback",
+		"discarding blockfetch blocks fetched before a chain rollback or block withdrawal",
 		"component", "ledger",
 		"block_count", len(pending),
 		"batch_generation", ls.blockfetchBatchChainGeneration,
 		"rollback_generation", ls.chainRollbackGeneration.Load(),
+		"batch_withdrawals", ls.blockfetchBatchChainWithdrawals,
+		"chain_withdrawals", ls.chain.BlockWithdrawalGeneration(),
 	)
 	return err
 }
@@ -8356,12 +8375,10 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 	}
 	pending := ls.pendingBlockfetchEvents
 	ls.pendingBlockfetchEvents = ls.pendingBlockfetchEvents[:0]
-	// A rollback published a newer generation after this batch was
-	// requested, so these blocks were fetched for a chain segment that no
-	// longer exists. Discard them rather than offering them to the chain:
-	// the batch was requested against the abandoned segment's queued
-	// headers, which the rollback cleared, and the winner that replaced it
-	// is already on the chain. See chainRollbackGeneration.
+	// If a rollback or a block withdrawal moved either of the batch's stamps
+	// since it was requested, then discard its blocks rather than offer them
+	// to the chain, so that none lands on a chain segment the batch was not
+	// requested against. See blockfetchBatchStillCurrent.
 	if !ls.blockfetchBatchStillCurrent() {
 		if err := ls.discardStaleBlockfetchBatch(pending); err != nil {
 			return err
@@ -8383,10 +8400,13 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 			ls.blockfetchBatchStillCurrent,
 		)
 		if errors.Is(addBlockErr, chain.ErrBlockAddNotAdmitted) {
-			// A rollback superseded this batch after the fast path let it
-			// through. Every event still unprocessed belongs to that same
-			// batch, so drop the remainder in one go instead of offering
-			// each one to a chain that will decline it for the same reason.
+			// A rollback or a block withdrawal superseded this batch after
+			// the fast path let it through: a reconcile or recovery rewind
+			// runs without chainsyncBlockfetchMutex, so it can move the
+			// withdrawal generation at any point. Every event still
+			// unprocessed belongs to that same batch, so drop the remainder
+			// in one go instead of offering each one to a chain that will
+			// decline it for the same reason.
 			return ls.discardStaleBlockfetchBatch(pending[i:])
 		}
 		if addBlockErr == nil {
@@ -9575,23 +9595,47 @@ type boundaryReplay struct {
 }
 
 // saveBoundarySnapshot hands the boundary snapshot RATIFY produced to the
-// live UTxO set, or to replay when the rollover is a boundary replay.
+// live UTxO set, or to replay when the rollover is a boundary replay. dreps
+// are the DRep registrations the boundary's pulser captured and votes the
+// votes on each pending proposal, both read before the boundary changed
+// anything; nil records none.
 func (ls *LedgerState) saveBoundarySnapshot(
 	replay *boundaryReplay,
 	validationOnly bool,
+	dreps olocalstatequery.DRepStateResult,
+	votes []models.GovernanceBoundaryProposalVotes,
 ) func(context.Context, *models.GovernanceBoundarySnapshot, ledgerdb.Txn) error {
 	return func(
 		_ context.Context,
 		snapshot *models.GovernanceBoundarySnapshot,
 		txn ledgerdb.Txn,
 	) error {
-		if replay != nil {
-			replay.snapshot = snapshot
-			return nil
-		}
-		if validationOnly {
+		if validationOnly && replay == nil {
 			// Validation discards its transaction, so the row is never
 			// retained.
+			return nil
+		}
+		if snapshot != nil && dreps != nil &&
+			snapshot.DormantDRepEpochs != nil {
+			enc, ok, err := encodePulserDRepState(
+				dreps, *snapshot.DormantDRepEpochs,
+			)
+			if err != nil {
+				return fmt.Errorf("encode boundary DRep state: %w", err)
+			}
+			if ok {
+				recorded := *snapshot
+				recorded.DRepState = enc
+				snapshot = &recorded
+			}
+		}
+		if snapshot != nil && votes != nil {
+			recorded := *snapshot
+			recorded.ProposalVotes = votes
+			snapshot = &recorded
+		}
+		if replay != nil {
+			replay.snapshot = snapshot
 			return nil
 		}
 		// The row reaches the set after the commit, under the ledger
@@ -10155,6 +10199,29 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			"sum donations for epoch %d: %w", currentEpoch.EpochId, err,
 		)
 	}
+	// GetGovState answers with the DRep registrations and the votes the
+	// pulser captured for the whole epoch, but the UTxO set's journal stops
+	// reaching the slot before the boundary k blocks in, so they are read
+	// now, before governance extends the dormant expiries or removes a
+	// vote.
+	var (
+		pulserDReps olocalstatequery.DRepStateResult
+		pulserVotes []models.GovernanceBoundaryProposalVotes
+	)
+	if (!validationOnly || replay != nil) &&
+		currentEra.Id >= eras.ConwayEraDesc.Id {
+		reply, err := ls.queryShelleyDRepState(ctx, nil, QueryPoint{}, txn)
+		if err == nil {
+			pulserDReps, err = drepStateFromReply(reply)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read boundary DRep state: %w", err)
+		}
+		pulserVotes, err = ls.boundaryProposalVotes(ctx, txn)
+		if err != nil {
+			return nil, fmt.Errorf("read boundary votes: %w", err)
+		}
+	}
 	var govOut *governance.EpochOutput
 	if err := timePhase(
 		currentEpoch.EpochId+1, "governance", func() error {
@@ -10176,7 +10243,9 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 				BoundarySPOStateDeferred: snapDeferred || validationOnly ||
 					currentEra.Id >= eras.DijkstraEraDesc.Id,
 				PendingTreasuryDonations: pendingDonations,
-				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay, validationOnly),
+				SaveBoundarySnapshot: ls.saveBoundarySnapshot(
+					replay, validationOnly, pulserDReps, pulserVotes,
+				),
 			})
 			return err
 		},

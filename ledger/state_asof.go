@@ -561,32 +561,50 @@ func (s stagingLedgerDB) GetPoolDepositsHeldAtSlot(
 }
 
 // accountsAt is GetAccountsByCredentialAtSlot from the set: the accounts among
-// refs that were active as of slot.
+// refs that were active as of slot. It stops with ctx's error once ctx is
+// done.
 func (ls *LedgerState) accountsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	refs []models.StakeCredentialRef,
 	slot uint64,
 ) (map[string]*models.Account, error) {
-	r := ls.accountReader(txn)
-	if r == nil {
+	if ls.accountReader(txn) == nil {
 		return nil, ls.unavailableAsOf("accounts")
 	}
 	rr := ls.rewardOutputReader(txn)
 	if rr == nil {
 		return nil, ls.unavailableAsOf("reward outputs")
 	}
-	out := make(map[string]*models.Account, len(refs))
+	// One walk of the state journal after slot for every account: read per
+	// account, a point before an epoch boundary walks the boundary's entry
+	// for every account once per account.
+	accounts, outputs, rounds, err := rr.AccountsWithRewardOutputsAt(
+		ctx, refs, slot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	round := func(epoch uint64) (models.RewardCreditRound, bool, error) {
+		rd, ok := rounds[epoch]
+		return rd, ok, nil
+	}
+	out := make(map[string]*models.Account, len(accounts))
 	for _, ref := range refs {
-		a, err := r.AccountAt(ref.Tag, ref.Key, slot)
-		if err != nil {
-			return nil, err
-		}
+		a := accounts[ref.MapKey()]
 		if a == nil || !a.Active {
+			continue
+		}
+		// Each account is credited its pending rewards once, however often
+		// refs names it.
+		if _, done := out[ref.MapKey()]; done {
 			continue
 		}
 		// The journaled row lacks the credits of rounds not yet folded
 		// into it, which the metadata store's answer adds.
-		pending, err := pendingRewardCreditAt(rr, ref.Tag, ref.Key, slot)
+		pending, err := creditedRewardOutputsAt(
+			outputs[ref.MapKey()], slot, ref.Key, round,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -615,7 +633,7 @@ func (s stagingLedgerDB) GetAccountsByCredentialAtSlot(
 		what:   fmt.Sprintf("accounts at slot %d", slot),
 		serves: func() bool { return s.ls.accountServing(txn) != nil },
 		fromSet: func() (map[string]*models.Account, error) {
-			return s.ls.accountsAt(txn, refs, slot)
+			return s.ls.accountsAt(ctx, txn, refs, slot)
 		},
 	})
 }
