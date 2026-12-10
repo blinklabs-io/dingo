@@ -362,9 +362,10 @@ func (c *Chain) finishCallerTxnAdd(txn *database.Txn) {
 			)
 			break
 		}
-		// Only an add with a caller-supplied transaction reaches here; the
-		// ledger's blockfetch ingest adds without one, so this bump never
-		// refuses a batch it has in flight.
+		// Only an add with a caller-supplied transaction reaches here. Every
+		// production caller passes a nil transaction, so this bump never
+		// refuses a blockfetch batch the ledger has in flight; a caller that
+		// adds with its own transaction and rolls it back would.
 		finishWithdrawal := c.beginBlockWithdrawalLocked()
 		c.currentTip = add.tip
 		c.tipBlockIndex = add.tipIndex
