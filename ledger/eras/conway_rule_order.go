@@ -71,10 +71,14 @@ var conwayLedgerRuleOrder = []lcommon.UtxoValidationRuleId{
 	lcommon.UtxoValidationRuleSupplementalDatums,
 	lcommon.UtxoValidationRuleRequiredRedeemers,
 	lcommon.UtxoValidationRuleExtraneousRedeemers,
-	lcommon.UtxoValidationRuleSignatures,
+	// The ledger checks verified, then needed, witnesses before metadata,
+	// but cardano-node lists UTXOW's own failures in reverse check order
+	// (small-steps prepends them), so it reports ConflictingMetadataHash
+	// before MissingVKeyWitnessesUTXOW, and that before InvalidWitnessesUTXOW.
+	lcommon.UtxoValidationRuleMetadata,
 	lcommon.UtxoValidationRuleRequiredVKeyWitnesses,
 	lcommon.UtxoValidationRuleCollateralVKeyWitnesses,
-	lcommon.UtxoValidationRuleMetadata,
+	lcommon.UtxoValidationRuleSignatures,
 	lcommon.UtxoValidationRuleMalformedReferenceScripts,
 	lcommon.UtxoValidationRuleScriptDataHash,
 	// UTXO

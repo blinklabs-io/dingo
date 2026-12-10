@@ -58,6 +58,22 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 	if e, ok := errors.AsType[*eras.MissingVKeyWitnessesError](cause); ok {
 		return conwayUtxowMissingVKeyWitnesses(e.KeyHashes), true, nil
 	}
+	if e, ok := errors.AsType[*eras.NativeScriptsFailedError](cause); ok {
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowScriptWitnessNotValidating,
+			ledgerSet(sortedHashes(e.ScriptHashes)),
+		), true, nil
+	}
+	if e, ok := errors.AsType[*eras.InvalidWitnessesError](cause); ok {
+		vkeys := make([]any, 0, len(e.VKeys))
+		for _, vkey := range e.VKeys {
+			vkeys = append(vkeys, vkey)
+		}
+		return conwayUtxowFailure(
+			gledger.ConwayUtxowInvalidWitnesses,
+			ledgerList(vkeys),
+		), true, nil
+	}
 	if e, ok := errors.AsType[*eras.TranslationError](cause); ok {
 		if failure, ok := conwayCollectErrors(e); ok {
 			return failure, true, nil
@@ -125,6 +141,20 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 		}
 		return conwayUtxoFailure([]any{
 			gledger.ConwayUtxoBabbageOutputTooSmallUTxO,
+			ledgerList(entries),
+		}), true, nil
+	}
+	if e, ok := errors.AsType[*eras.OutputTooBigError](cause); ok {
+		entries := make([]any, 0, len(e.Outputs))
+		for _, entry := range e.Outputs {
+			out, err := ledgerTxOut(entry.Output)
+			if err != nil {
+				return nil, true, err
+			}
+			entries = append(entries, []any{entry.Size, e.MaxValueSize, out})
+		}
+		return conwayUtxoFailure([]any{
+			gledger.ConwayUtxoOutputTooBigUTxO,
 			ledgerList(entries),
 		}), true, nil
 	}
