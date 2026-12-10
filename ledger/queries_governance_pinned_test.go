@@ -465,3 +465,22 @@ func TestQueryLedgerPeerSnapshotRefusesPinnedPointWithoutEpochRecord(
 	)
 	require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
 }
+
+// TestVerifyPointQueryableRefusesPointBelowStateJournal pins that Acquire
+// refuses a point the UTxO journal reaches but the state journal does not,
+// since the governance queries read through the state journal and could not
+// answer there.
+func TestVerifyPointQueryableRefusesPointBelowStateJournal(t *testing.T) {
+	t.Parallel()
+	g := newPinnedGovernance(t)
+	require.NoError(t, seedDB(t, g.ls.db).SetNetworkState(0, 0, 0, nil))
+	require.NoError(t, g.ls.VerifyPointQueryable(t.Context(), nil, g.point))
+
+	g.ls.config.UtxoSet = StateFloorForTest(g.ls.config.UtxoSet, 200)
+	_, err := g.ls.queryShelleyGovState(t.Context(), g.point, nil)
+	require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
+	require.ErrorIs(t,
+		g.ls.VerifyPointQueryable(t.Context(), nil, g.point),
+		ErrHistoricalStateUnavailable,
+	)
+}

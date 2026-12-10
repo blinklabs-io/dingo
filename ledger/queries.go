@@ -295,7 +295,8 @@ func (ls *LedgerState) shelleyEpochNo(ctx context.Context, at QueryPoint,
 // answerable by every point-aware query type below -- not just that it is
 // still on this node's chain (verifyPointOnChain), but that it is not older
 // than the strictest per-query-type retention floor (the live UTxO journal
-// via liveUtxoView,
+// via liveUtxoView, the state journal the governance queries read through
+// readSetAsOf via StateReachesSlot,
 // stake and pool distribution via PoolStakeDistribution's own recency check,
 // current protocol parameters
 // via queryShelleyCurrentProtocolParams's persisted-row lookup, current era
@@ -379,6 +380,13 @@ func (ls *LedgerState) VerifyPointQueryable(
 	}
 	if utxoView != nil {
 		utxoView.Close()
+	}
+	// A row load raises the state journal's floor without pruning the UTxO
+	// journal, so the governance reads can be refused where UTxO reads are not.
+	if h, ok := ls.readSet(txn).(StateHistory); ok {
+		if err := h.StateReachesSlot(at.Slot); err != nil {
+			return historicalAsOf(err, "the ledger state", at.Slot)
+		}
 	}
 	if err := ls.verifyStakeDistributionRetentionOnly(txn, at); err != nil {
 		return err
