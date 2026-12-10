@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -99,6 +100,25 @@ type RewardOutputReader interface {
 		key []byte,
 		ceiling *uint64,
 	) ([]models.RewardAccountOutput, error)
+	// AccountsWithRewardOutputsAt returns, as a rollback to slot would
+	// leave them, the account of each distinct credential of refs that has
+	// one, active or not, and the credential's output rows, both keyed by
+	// StakeCredentialRef.MapKey(), and every credited round keyed by its
+	// snapshot epoch. A credential refs names more than once is read once.
+	// It reads nothing for no credential, when it returns no rounds. It
+	// reads the state journal once for all of them, where AccountAt,
+	// CredentialRewardOutputs and RewardRounds each read it once per call,
+	// and returns ctx's error once ctx is done.
+	AccountsWithRewardOutputsAt(
+		ctx context.Context,
+		refs []models.StakeCredentialRef,
+		slot uint64,
+	) (
+		accounts map[string]*models.Account,
+		outputs map[string][]models.RewardAccountOutput,
+		rounds map[uint64]models.RewardCreditRound,
+		err error,
+	)
 	// RewardOutputEpochs returns the epochs that have an output row.
 	RewardOutputEpochs(ceiling *uint64) ([]uint64, error)
 	// EpochRewardOutputs returns up to limit outputs of epoch.
@@ -380,16 +400,30 @@ func pendingRewardCreditAt(
 	if err != nil {
 		return 0, err
 	}
+	return creditedRewardOutputsAt(rows, slot, key,
+		func(epoch uint64) (models.RewardCreditRound, bool, error) {
+			return r.RewardRound(epoch, &slot)
+		})
+}
+
+// creditedRewardOutputsAt totals the rows of one credential whose round,
+// as round reads it, was credited at or before slot.
+func creditedRewardOutputsAt(
+	rows []models.RewardAccountOutput,
+	slot uint64,
+	key []byte,
+	round func(epoch uint64) (models.RewardCreditRound, bool, error),
+) (uint64, error) {
 	var total uint64
 	credited := make(map[uint64]bool)
 	for _, o := range rows {
 		in, seen := credited[o.Epoch]
 		if !seen {
-			round, ok, err := r.RewardRound(o.Epoch, &slot)
+			r, ok, err := round(o.Epoch)
 			if err != nil {
 				return 0, err
 			}
-			in = ok && round.BoundarySlot <= slot
+			in = ok && r.BoundarySlot <= slot
 			credited[o.Epoch] = in
 		}
 		if !in {

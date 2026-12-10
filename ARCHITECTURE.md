@@ -436,6 +436,10 @@ chain that made it applicable. A voting manager keeps its local signing
 history independently of rollback-pruned vote and certificate state, so
 rollback cannot reopen an election for a competing local vote.
 
+Before voting, the ledger bounds the complete ordered closure against the whole
+protocol capacity of the announcing ledger view, using the same capacity
+validation as local forging.
+
 Background voting validation follows a monotonic local round floor: a newer
 admitted ranking header makes earlier rounds obsolete even if no vote was
 emitted. Processing an admission publishes `leios.voting_round_changed`, so

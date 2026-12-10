@@ -247,3 +247,44 @@ func leiosCertifiedObservationSnapshots(
 		}},
 	}}
 }
+
+func TestLeiosProducerObservationsSkipAbandonedCandidates(t *testing.T) {
+	t.Parallel()
+	observations := newLeiosProducerObservations()
+	snapshot := devnet.ChainSnapshot{Node: "relay"}
+	for _, slot := range []uint64{10, 20} {
+		rb, eb := leiosObservationHashes(slot)
+		observations.addOffer("producer", pcommon.NewPoint(slot, eb.Bytes()))
+		observations.addVote("producer", lcommon.LeiosPrototypeVote{
+			AnnouncingRbHash: rb,
+		})
+		snapshot.Headers = append(snapshot.Headers,
+			devnet.ObservedHeader{
+				Slot: slot, Hash: rb.Bytes(),
+				LeiosAnnouncementHash: eb.Bytes(),
+				LeiosAnnouncementSize: 1,
+			},
+			devnet.ObservedHeader{
+				Slot: slot + 1, Hash: eb.Bytes(), PrevHash: rb.Bytes(),
+				LeiosCertified: true,
+			},
+		)
+	}
+	snapshots := []devnet.ChainSnapshot{snapshot}
+	_, selected, _, ok := observations.canonicalCertifiedTriple(
+		snapshots, "relay",
+	)
+	require.True(t, ok)
+	require.Equal(t, uint64(21), selected.Slot)
+	rejected := map[string]struct{}{string(selected.Hash): {}}
+	_, next, _, ok := observations.canonicalCertifiedTripleExcept(
+		snapshots, "relay", rejected,
+	)
+	require.True(t, ok)
+	require.Equal(t, uint64(11), next.Slot)
+	rejected[string(next.Hash)] = struct{}{}
+	_, _, _, ok = observations.canonicalCertifiedTripleExcept(
+		snapshots, "relay", rejected,
+	)
+	require.False(t, ok)
+}

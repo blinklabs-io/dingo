@@ -229,3 +229,34 @@ func TestQueuedHeaderBlockNumber(t *testing.T) {
 	)
 	require.False(t, ok)
 }
+
+// zeroBodyHeader declares an empty body, which no valid block has.
+type zeroBodyHeader struct {
+	lcommon.BlockHeader
+}
+
+func (zeroBodyHeader) BlockBodySize() uint64 { return 0 }
+
+// A queued header's declared body size is found by its hash, a declared zero
+// included, so that zero bounds every block fetched under the header; a hash
+// the queue does not hold is not found.
+func TestQueuedHeaderBodySize(t *testing.T) {
+	t.Parallel()
+
+	blocks, err := fixtures.GenerateConwayChainWithTransactions(3)
+	require.NoError(t, err)
+	c := queueBlockHeaders(t, blocks[:1])
+	require.NoError(t, c.AddBlockHeader(
+		context.Background(),
+		zeroBodyHeader{blocks[1].Header()},
+	))
+
+	size, ok := c.QueuedHeaderBodySize(blocks[0].Hash().Bytes())
+	require.True(t, ok)
+	require.Equal(t, blocks[0].BlockBodySize(), size)
+	size, ok = c.QueuedHeaderBodySize(blocks[1].Hash().Bytes())
+	require.True(t, ok)
+	require.Zero(t, size)
+	_, ok = c.QueuedHeaderBodySize(blocks[2].Hash().Bytes())
+	require.False(t, ok)
+}

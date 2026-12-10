@@ -943,6 +943,16 @@ func (s *Server) handleConstructionSubmit(
 		return
 	}
 
+	if err := mempool.CheckSubmittedTxSize(
+		s.config.Mempool, txBytes,
+	); err != nil {
+		writeError(w, wrapErr(
+			ErrSubmitFailed,
+			fmt.Errorf("mempool submit: %w", err),
+		))
+		return
+	}
+
 	txType, err := safedecode.TransactionType(
 		txBytes,
 	)

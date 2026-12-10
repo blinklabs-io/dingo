@@ -48,8 +48,10 @@ type ProtocolLedger interface {
 	AwaitObserverHeaderHorizon(context.Context, ledger.ChainsyncEvent) error
 	BlockByHash(context.Context, []byte) (models.Block, error)
 	BlockfetchRangeExpectedBytes(ocommon.Point, ocommon.Point) uint64
+	ByronBlockSizeLimit(boundary bool) (uint64, bool)
 	Chain() *chain.Chain
 	Database() *database.Database
+	DeclaredBodySize(hash []byte) (uint64, bool)
 	EndorserBlockWaitDuration() time.Duration
 	EpochBoundaryJobPending() bool
 	GetBlock(ocommon.Point) (models.Block, error)

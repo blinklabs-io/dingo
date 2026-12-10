@@ -1065,7 +1065,7 @@ func (ls *LedgerState) boundaryActivePools(
 		if err != nil {
 			return nil, ls.unavailableAsOf("pool certificate history")
 		}
-		return book.activeAt(slot, epoch)
+		return book.activeAt(slot, epoch, false)
 	}
 	out := [][]byte{}
 	keep := func(st *PoolState) {

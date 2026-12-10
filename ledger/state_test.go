@@ -5767,6 +5767,7 @@ func TestLeiosValidationSessionRollsBackStagedCertificateWrites(t *testing.T) {
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return applyTx(
 				tx,

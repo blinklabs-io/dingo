@@ -83,7 +83,16 @@ func (a *NodeAdapter) listAssets(
 	defer txn.Release()
 	meta := db.Metadata()
 
-	total, err := meta.CountMintedAssets(policyID, txn.Metadata())
+	settled, fromBase, err := a.settledSlot(ctx, txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if policyID == nil && fromBase {
+		total, err = a.assetListCount(txn, settled)
+	} else {
+		total, err = meta.CountMintedAssets(policyID, txn.Metadata())
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("count assets: %w", err)
 	}
@@ -121,12 +130,20 @@ func (a *NodeAdapter) listAssets(
 			return nil, 0, fmt.Errorf("stored asset policy ID: %w", err)
 		}
 	}
-	quantities, err := meta.GetAssetQuantitiesByPolicyAndName(
-		assets,
-		txn.Metadata(),
-	)
-	if err != nil {
-		return nil, 0, fmt.Errorf("get asset quantities: %w", err)
+	var quantities []*big.Int
+	if fromBase {
+		quantities, err = a.assetListQuantities(txn, settled, assets)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		quantities, err = meta.GetAssetQuantitiesByPolicyAndName(
+			assets,
+			txn.Metadata(),
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get asset quantities: %w", err)
+		}
 	}
 	ret := make([]AssetListItemInfo, 0, len(assets))
 	for i, asset := range assets {

@@ -225,6 +225,7 @@ func TestTxValidationSessionAppliesDijkstraBatchLevels(t *testing.T) {
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ common.ProtocolParameters,
 		) error {
 			return applyTx(
 				tx,

@@ -17,6 +17,7 @@ package ledger
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -47,7 +48,7 @@ func (ls *LedgerState) queryShelleyCommitteeMembersState(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	at, err := ls.tipQueryPoint(txn, at, "the committee members state")
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +58,7 @@ func (ls *LedgerState) queryShelleyCommitteeMembersState(
 	if err != nil {
 		return nil, err
 	}
-	committee, err := ls.govStateCommittee(ctx, txn)
+	committee, err := ls.govStateCommittee(ctx, txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +70,7 @@ func (ls *LedgerState) queryShelleyCommitteeMembersState(
 	if err != nil {
 		return nil, err
 	}
-	credState, err := ls.committeeCredStates(ctx, txn, epoch)
+	credState, err := ls.committeeCredStates(ctx, txn, at, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -250,11 +251,12 @@ func (ls *LedgerState) nextEpochCommittee(
 func (ls *LedgerState) committeeCredStates(
 	ctx context.Context,
 	txn ledgerdb.Txn,
+	at QueryPoint,
 	epoch models.Epoch,
 ) (map[olocalstatequery.StakeCredential]committeeCredState, error) {
-	members, err := ls.ledgerDB().GetCommitteeMembers(ctx, txn)
+	members, auths, resignations, err := ls.committeeCertRows(ctx, txn, at)
 	if err != nil {
-		return nil, fmt.Errorf("get committee members: %w", err)
+		return nil, err
 	}
 	floors := make(map[olocalstatequery.StakeCredential]uint64, len(members))
 	for _, member := range members {
@@ -277,10 +279,6 @@ func (ls *LedgerState) committeeCredStates(
 		return epoch.StartSlot
 	}
 	out := map[olocalstatequery.StakeCredential]committeeCredState{}
-	auths, err := ls.ledgerDB().GetCommitteeHotAuthorizationsSince(ctx, 0, txn)
-	if err != nil {
-		return nil, fmt.Errorf("get committee hot authorizations: %w", err)
-	}
 	for _, auth := range auths {
 		if auth == nil {
 			continue
@@ -302,10 +300,6 @@ func (ls *LedgerState) committeeCredStates(
 			CredType:   uint(auth.HotCredentialTag),
 			Credential: hot,
 		}}
-	}
-	resignations, err := ls.ledgerDB().LatestCommitteeResignations(ctx, txn)
-	if err != nil {
-		return nil, fmt.Errorf("get committee resignations: %w", err)
 	}
 	for _, resignation := range resignations {
 		if resignation == nil {
@@ -333,6 +327,48 @@ func (ls *LedgerState) committeeCredStates(
 		out[cold] = state
 	}
 	return out, nil
+}
+
+// committeeCertRows returns the seated committee members and each cold
+// credential's latest hot key authorization and resignation at the query
+// point.
+func (ls *LedgerState) committeeCertRows(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	at QueryPoint,
+) (
+	[]*models.CommitteeMember,
+	[]*models.AuthCommitteeHot,
+	[]*models.ResignCommitteeCold,
+	error,
+) {
+	if at.pinned() {
+		st, err := ls.committeeStateAt(txn, at)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return pointersTo(st.SeatedMembers()),
+			pointersTo(st.AuthsSince(0)),
+			pointersTo(slices.Clone(st.Resigns)),
+			nil
+	}
+	members, err := ls.ledgerDB().GetCommitteeMembers(ctx, txn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("get committee members: %w", err)
+	}
+	auths, err := ls.ledgerDB().GetCommitteeHotAuthorizationsSince(ctx, 0, txn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf(
+			"get committee hot authorizations: %w", err,
+		)
+	}
+	resignations, err := ls.ledgerDB().LatestCommitteeResignations(ctx, txn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf(
+			"get committee resignations: %w", err,
+		)
+	}
+	return members, auths, resignations, nil
 }
 
 func committeeStakeCredential(
