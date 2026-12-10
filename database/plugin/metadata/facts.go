@@ -102,6 +102,10 @@ var FactTables = []FactTable{
 		Paged: true,
 	},
 	{
+		Name: "governance_ratify_tally", SlotColumns: []string{"boundary_slot"},
+		Paged: true,
+	},
+	{
 		Name:        "reward_ada_pots",
 		SlotColumns: []string{"captured_slot"},
 		Paged:       true,

@@ -283,7 +283,7 @@ func (c *governanceChain) seedBasis(
 // LedgerDB keeps no DRep history.
 var governanceHistoryTables = []string{
 	"drep_expiry_history", "drep_dormancy_history", "drep_expiry_epoch_event",
-	"account_drep_clear",
+	"account_drep_clear", "governance_ratify_tally",
 }
 
 func optEpoch(v *uint64) string {
@@ -603,6 +603,24 @@ func TestDerivedGovernanceEqualsTheLedgers(t *testing.T) {
 	require.Len(t, facts["network_donation"], 1)
 	require.Len(t, facts["drep_expiry_history"], 2)
 	require.NotEmpty(t, facts["drep_dormancy_history"])
+	// RATIFY accepts the motion of no confidence, a delaying action, and so
+	// evaluates nothing after it: the info action is tallied but has no
+	// threshold or verdict. AlwaysNoConfidence's stake is yes on the motion
+	// and no on the info action, AlwaysAbstain's leaves both denominators,
+	// and the motion has no committee threshold.
+	require.Equal(t, []string{
+		"accepted=0 boundary_slot=600 " +
+			"cc_abstain=0 cc_denominator=0 cc_met=<nil> cc_no=0 cc_threshold=<nil> cc_yes=0 " +
+			"drep_abstain=3000000 drep_denominator=54000000 drep_met=<nil> drep_no=4000000 drep_threshold=<nil> drep_yes=0 " +
+			"epoch=6 evaluated=0 evaluation_order=1 proposal_id=2 " +
+			"reason=delayed by an action accepted earlier at this boundary " +
+			"spo_abstain=0 spo_denominator=0 spo_met=<nil> spo_no=0 spo_threshold=<nil> spo_yes=0",
+		"accepted=1 boundary_slot=600 " +
+			"cc_abstain=0 cc_denominator=0 cc_met=1 cc_no=0 cc_threshold=<nil> cc_yes=0 " +
+			"drep_abstain=3000000 drep_denominator=54000000 drep_met=1 drep_no=0 drep_threshold=0 drep_yes=54000000 " +
+			"epoch=6 evaluated=1 evaluation_order=0 proposal_id=1 reason= " +
+			"spo_abstain=0 spo_denominator=0 spo_met=1 spo_no=0 spo_threshold=0 spo_yes=0",
+	}, facts["governance_ratify_tally"])
 }
 
 // Enacting protocol version 10 clears the delegations to DReps that are not
@@ -854,6 +872,16 @@ func TestDerivedPostEnactmentRatificationEqualsTheLedgers(t *testing.T) {
 	proposals := strings.Join(facts["governance_proposal"], "\n")
 	require.Contains(t, proposals, "ratified_epoch=6")
 	require.Contains(t, proposals, "enacted_epoch=7")
+	// The tally records the thresholds the post-enactment parameters set
+	// and the pool stake left once the no-vote pool retired.
+	require.Len(t, facts["governance_ratify_tally"], 2)
+	tally := facts["governance_ratify_tally"][1]
+	for _, want := range []string{
+		"accepted=1 ", "evaluated=1 ", "drep_threshold=1/2 ", "spo_threshold=7/10 ",
+		"spo_yes=6000000000", "spo_denominator=6000000000 ", "spo_met=1 ",
+	} {
+		require.Contains(t, tally, want)
+	}
 }
 
 // syncBuffer is a bytes.Buffer safe for concurrent writes.

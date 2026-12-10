@@ -257,24 +257,103 @@ func (s *Set) CredentialRewardOutputs(
 	err := s.eachRewardRow(
 		badgerutxo.RewardCredentialPrefix(tag, key), ceiling,
 		func(k, v []byte) error {
-			ref, err := badgerutxo.DecodeRewardOutputRowKey(k)
-			if err != nil {
-				return err
-			}
-			amount, captured, boundary, err := badgerutxo.DecodeRewardOutputValue(v)
-			if err != nil {
-				return err
-			}
-			out = append(out, models.RewardAccountOutput{
-				StakingKey: ref.Key, PoolKeyHash: ref.Pool, RewardType: ref.Type,
-				Epoch: ref.Epoch, CredentialTag: ref.Tag,
-				Amount: types.Uint64(amount), Spendable: true,
-				CapturedSlot: captured, BoundarySlot: boundary,
-			})
-			return nil
+			o, err := decodeRewardOutputRow(k, v)
+			out = append(out, o)
+			return err
 		},
 	)
 	return out, err
+}
+
+// AccountsWithRewardOutputsAt returns, as a rollback to slot would leave
+// them, the account of each distinct credential of refs that has one, active
+// or not, and the credential's reward output rows, both keyed by
+// StakeCredentialRef.MapKey(), and every credited round keyed by its snapshot
+// epoch. A credential refs names more than once is read once. It walks the
+// state journal once for all of them, and not at all for no credential, when
+// it returns no rounds, and returns ctx's error once ctx is done.
+func (s *Set) AccountsWithRewardOutputsAt(
+	ctx context.Context,
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) (
+	accounts map[string]*models.Account,
+	outputs map[string][]models.RewardAccountOutput,
+	rounds map[uint64]models.RewardCreditRound,
+	err error,
+) {
+	distinct := make([]models.StakeCredentialRef, 0, len(refs))
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if _, dup := seen[ref.MapKey()]; dup {
+			continue
+		}
+		seen[ref.MapKey()] = struct{}{}
+		distinct = append(distinct, ref)
+	}
+	if len(distinct) == 0 {
+		return nil, nil, nil, ctx.Err()
+	}
+	// Prefix 2n is credential n's account row and 2n+1 its output rows; the
+	// rounds' prefix is last.
+	prefixes := make([][]byte, 0, 2*len(distinct)+1)
+	for _, ref := range distinct {
+		prefixes = append(prefixes,
+			badgerutxo.AccountRowKey(ref.Tag, ref.Key),
+			badgerutxo.RewardCredentialPrefix(ref.Tag, ref.Key),
+		)
+	}
+	prefixes = append(prefixes, badgerutxo.RewardRoundPrefix())
+	accounts = make(map[string]*models.Account, len(distinct))
+	outputs = make(map[string][]models.RewardAccountOutput)
+	rounds = make(map[uint64]models.RewardCreditRound)
+	err = s.store.RowsAtPrefixes(ctx, prefixes, slot, func(i int, k, v []byte) error {
+		switch {
+		case i == len(prefixes)-1:
+			r, err := decodeRewardRound(k, v)
+			if err != nil {
+				return err
+			}
+			rounds[r.SnapshotEpoch] = r
+		case i%2 == 0:
+			// A longer key of another credential is under this one's
+			// account row key.
+			if len(k) != len(prefixes[i]) {
+				return nil
+			}
+			r, err := badgerutxo.DecodeAccountRow(k, v)
+			if err != nil {
+				return err
+			}
+			accounts[distinct[i/2].MapKey()] = accountModel(r)
+		default:
+			o, err := decodeRewardOutputRow(k, v)
+			if err != nil {
+				return err
+			}
+			key := distinct[i/2].MapKey()
+			outputs[key] = append(outputs[key], o)
+		}
+		return nil
+	})
+	return accounts, outputs, rounds, err
+}
+
+func decodeRewardOutputRow(k, v []byte) (models.RewardAccountOutput, error) {
+	ref, err := badgerutxo.DecodeRewardOutputRowKey(k)
+	if err != nil {
+		return models.RewardAccountOutput{}, err
+	}
+	amount, captured, boundary, err := badgerutxo.DecodeRewardOutputValue(v)
+	if err != nil {
+		return models.RewardAccountOutput{}, err
+	}
+	return models.RewardAccountOutput{
+		StakingKey: ref.Key, PoolKeyHash: ref.Pool, RewardType: ref.Type,
+		Epoch: ref.Epoch, CredentialTag: ref.Tag,
+		Amount: types.Uint64(amount), Spendable: true,
+		CapturedSlot: captured, BoundarySlot: boundary,
+	}, nil
 }
 
 // RewardOutputEpochs returns the epochs that have an output row.

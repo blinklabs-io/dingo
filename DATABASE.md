@@ -3987,18 +3987,26 @@ pool, one nobody delegates to at 0; the queries drop such a zero entry unless
 the epoch's `mark` row shows a delegator, and are refused once that epoch's
 `mark` rows are no longer held); and the DRep dormancy streak
 before the boundary extended it, which the stored DRep expiries count and the
-ledger's DRep registrations do not. The proposal action bodies complete the
-staged enact state. A ledger-state import writes the imported pulser's DRep
-and pool distributions (the pool distribution marked
-`spo_distribution_delegated`, as the ledger's), its DRep registrations as the
-ledger encodes them
-(`imported_drep_state`, since the imported expiries count the tip's dormancy
-streak rather than the boundary's), encoded RatifyState and protocol
-parameters instead. Only the
-set holds these rows; the metadata store and the IndexerDB have no copy. The
-node-to-client governance queries that answer from the DRep pulser
-(`GetDRepStakeDistr`, `GetSPOStakeDistr`, `GetRatifyState`,
-`GetFuturePParams`, `GetGovState`) read them.
+ledger's DRep registrations do not; and the pulser's DRep registrations as the
+ledger encodes them (`drep_state`), read before the boundary changed anything
+and with that streak taken out of each expiry, since reading them later as of
+the slot before the boundary needs the state journal, which is pruned k blocks
+into the epoch; and the votes on every live proposal as the boundary found
+them (`proposal_votes`: each proposal's transaction hash and action index with
+its live votes' voter type, credential tag, credential and value), for the same
+reason: a vote changed within the epoch keeps only its latest value, so
+GetGovState, GetProposals and GetRatifyState take its boundary value from this
+list and read it as of the slot before the boundary only for a row without one.
+The proposal action bodies complete the staged enact state. A ledger-state
+import writes the imported pulser's DRep and pool distributions (the pool
+distribution marked `spo_distribution_delegated`, as the ledger's), its DRep
+registrations as the ledger encodes them (`imported_drep_state`, since the
+imported expiries count the tip's dormancy streak rather than the boundary's),
+encoded RatifyState and protocol parameters instead. Only the set holds these
+rows; the metadata store and the IndexerDB have no copy. The node-to-client
+governance queries that answer from the DRep pulser (`GetDRepStakeDistr`,
+`GetSPOStakeDistr`, `GetRatifyState`, `GetFuturePParams`, `GetGovState`) read
+them.
 
 The row is written in the batch of the commit that applies RATIFY, which for
 a deferred RATIFY is a commit after the boundary, and is journaled at the
@@ -4752,8 +4760,10 @@ The `k` journal and the rows it covers answer a read as of a past slot as a
 rollback to that slot would leave them: `Store.RowAt` and `Store.RowsAt` take
 a row's value before its first change after the slot, else its current value.
 `RowAt` walks the journal after the slot for its one row, so a reader of many
-rows uses `RowsAt`, or `Store.AccountsAt` for every account, which walk it
-once; `Store.JournalEntriesVisited` counts the entries these reads step over.
+rows uses `RowsAt`, `Store.RowsAtPrefixes` for the rows under several
+prefixes (no walk for no prefix), or `Store.AccountsAt` for every account,
+which walk it once; `Store.JournalEntriesVisited` counts the entries these
+reads step over.
 `Store.StateReachesSlot(slot)` says whether that is exact: the UTxO journal
 reaches the slot, and `slot + 1` is at least `mjfloor`. A slot at or past the
 tip always is. The ledger checks it before and after reading, since pruning
@@ -4767,7 +4777,9 @@ slot in one pass, not the `l` links),
 left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,
 which are never pruned), `GetRetiringPoolsAtSlot` and
 `GetPoolDepositsHeldAtSlot` (the `w` rows) and
-`GetAccountsByCredentialAtSlot` (the `c` rows). The votes need no history rows
+`GetAccountsByCredentialAtSlot` (the requested `c` rows, their reward
+output rows and the credited rounds, all read in one pass, which stops with
+the request's context error once the request is cancelled). The votes need no history rows
 of their own: a vote's `V` row and its `k` entries give its value at every
 slot inside the journal window, including a vote deleted with its DRep and cast
 again, which the metadata store's `governance_vote` row loses because the
@@ -6556,6 +6568,7 @@ updates preserve the previous activity and expiry epochs.
 | `governance_proposal_order` | `proposal_id`, `tx_index` | PK `proposal_id` | Companion table recording a proposal's position in Conway submission order within its `added_slot`: the transaction's index in its block, or for a proposal imported from a ledger-state snapshot, its position in the snapshot's proposal sequence (all proposals of one epoch share that epoch's anchor slot). RATIFY and ENACT reads order equal-slot proposals by it, then by `action_index`. A companion table for the same reason as `governance_proposal_drop`. FK `proposal_id` references `governance_proposal.id` with cascade deletion, and `DeleteGovernanceProposalsAfterSlot` also deletes the rows of the proposals it removes explicitly. `SetGovernanceProposal` writes the row only when the caller supplies a position, so rewriting a loaded proposal without one keeps the stored position. The v33 migration backfills rows from each proposal's stored `transaction.block_index`; a proposal without a stored transaction (one imported before v33) has no row and keeps the pre-v33 `tx_hash` order until it leaves the proposal set, or until the database is rebuilt from a fresh import. |
 | `governance_proposal_drop` | `proposal_id`, `dropped_epoch`, `dropped_slot` | PK `proposal_id`; indexes `dropped_epoch`, `dropped_slot` | Companion table recording when an expired proposal's deposit was actually returned and the proposal reached final consideration. cardano-ledger does not refund an expired action's deposit in the same epoch it is marked expired -- that happens one full epoch later, the same one-epoch delay ratification has before enactment. A separate table rather than columns on `governance_proposal` avoids widening a table v16 (`governance-proposal-optional-anchor`) already rebuilds via rename-and-recreate with an unqualified `SELECT *`, which cannot tolerate columns added after it. FK `proposal_id` references `governance_proposal.id` with cascade deletion. A row's absence means the proposal, if expired, is still awaiting its drop. The v17 backfill stamps every proposal an upgraded database had already expired, because the pre-v17 tick refunded at expiry; without it the new drop step would return each of those deposits a second time at the first boundary after the upgrade. |
 | `governance_proposal_ratification_history` | `id`, `proposal_id`, `transition_slot`, `ratified_epoch`, `ratified_slot` | PK `id`; indexes `transition_slot`, `(proposal_id, transition_slot, id)` | Rollback journal for proposal ratification lifecycle. A paired epoch/slot records ratification; NULL marker values record an explicit return to pending. FK `proposal_id` references `governance_proposal.id` with cascade deletion. Rollback deletes transitions above the target and restores the latest remaining state, with `id` breaking ties between transitions at the same slot. |
+| `governance_ratify_tally` | `id`, `epoch`, `boundary_slot`, `proposal_id`, `evaluation_order`, `evaluated`, `accepted`, `reason`, and for each of `drep`, `spo` and `cc`: `<group>_yes`, `<group>_no`, `<group>_abstain`, `<group>_denominator`, `<group>_threshold`, `<group>_met` | PK `id`; unique `(epoch, proposal_id)`; indexes `(proposal_id, epoch)`, `boundary_slot` | IndexerDB-only record of RATIFY at each boundary: one row per proposal active at the boundary that opens `epoch`, in RATIFY's priority order (`evaluation_order`). DRep and SPO columns are lovelace and `cc_*` count committee members; a group's `_denominator` is its active total less its abstentions, the divisor of its yes ratio. `evaluated` is whether RATIFY held the proposal to its thresholds. For one it did, `_threshold` is the reduced fraction the group's yes ratio was held to (`67/100`), NULL when the group does not gate the action (no threshold for the action type, the DRep threshold during bootstrap, the committee for NoConfidence and UpdateCommittee), and `_met` is the group's approval. RATIFY does not evaluate a proposal whose parent is not its purpose's enacted root, one whose action does not decode, or any proposal after an accepted delaying action; such a row carries the tally the votes give, NULL thresholds and `_met`, and the reason in `reason`. `accepted` is whether RATIFY accepted the proposal, which also needs its enactment precondition to hold; `reason` is empty when it did, and otherwise RATIFY's failure reason, the failed precondition, or why it was not evaluated. Written by the deriver for every Conway-or-later boundary, in the transaction that crosses it; deriving a boundary again replaces the epoch's rows. `proposal_id` is `governance_proposal.id`, without a foreign key: every boundary that tallied a proposal is after the proposal's `added_slot`, so a rollback that removes the proposal removes its tallies too. A rollback deletes the rows whose `boundary_slot` is after its target (`metadata.FactTables`). |
 | `governance_vote` | `id`, `proposal_id`, `voter_type`, `voter_credential_tag`, `voter_credential`, `vote`, `anchor_url`, `anchor_hash`, `added_slot`, `vote_updated_slot`, `deleted_slot` | PK `id`; unique `(proposal_id, voter_type, voter_credential_tag, voter_credential)`; indexes proposal/voter/lifecycle slots | Vote on a governance proposal. `voter_type`: 0 committee, 1 DRep, 2 SPO. `voter_credential_tag`: 0 key hash, 1 script hash for committee/DRep voters; 0 for SPO key hashes. `vote`: 0 No, 1 Yes, 2 Abstain. `SetGovernanceVote` upserts by the unique voter/proposal key, so a replaced vote overwrites `vote`/`anchor_url`/`anchor_hash`/`vote_updated_slot` in place; `governance_vote_history` is what lets rollback recover the value that predated a replacement. Ledger-state snapshot import writes each proposal's votes from its `GovActionState`, without anchors, since the snapshot records none and no cast slot: a vote the DRep pulser's epoch-start snapshot holds with the same value is dated with its proposal's `added_slot`; one cast or changed within the imported epoch gets the epoch's start slot as `vote_updated_slot` (and as `added_slot` when it is new in that epoch); and a vote the epoch-start snapshot holds that the proposal no longer does is written with `deleted_slot` at the epoch's start. A catch-up import also soft-deletes each stored live vote on an imported proposal that neither the proposal nor the epoch-start snapshot holds, as a DRep deregistration leaves its votes: one whose last change precedes the imported epoch gets `deleted_slot` at the slot before the epoch's start, since a vote deleted at the start slot was still held at the boundary, and one changed within the epoch gets the snapshot tip. |
 | `governance_vote_history` | `id`, `vote_id`, `transition_slot`, `vote`, `anchor_url`, `anchor_hash`, `tx_hash`, `cert_index`, `deleted` | PK `id`; indexes `transition_slot`, `(vote_id, transition_slot, id)` | Rollback journal for vote replacement, mirroring `governance_proposal_ratification_history`'s pattern. `SetGovernanceVote` appends a row here for every cast located by its transaction (`tx_hash`, and `cert_index`, the procedure's position among the voter's own procedures in it; migration v48), skipping one whose `(vote_id, tx_hash, cert_index)` is already recorded so a replayed block adds nothing, and for a write without that position only when the effective `vote`/`anchor_url`/`anchor_hash` changes, including a voter's first cast, keyed by the slot the new value took effect (`vote_updated_slot`, falling back to `added_slot` on a first cast). FK `vote_id` references `governance_vote.id` with cascade deletion, so a vote created after the rollback target is removed along with its own history. For a vote that existed before the rollback target but was later replaced, rollback restores `vote`/`anchor_url`/`anchor_hash`/`vote_updated_slot` from the latest surviving history entry (`transition_slot` at or before the target) rather than deleting the row outright -- the prior behavior lost the vote entirely when a rollback landed between two replacements, since the row itself carries only the current value. `deleted` marks a deletion entry written when a DRep deregistration soft-deletes the vote (migration v66). Migration `v22` backfills one history row per pre-existing vote from its current value; a replacement that happened before the upgrade cannot be reconstructed, matching `v6`'s ratification-history backfill limitation. A vote whose only surviving history is that single backfilled row, if a rollback deletes it, has no history left to restore from; rollback falls back to deleting that vote outright (the pre-history behavior) instead of writing `NULL` into `vote`'s `NOT NULL` column. |
 | `constitution` | `id`, `anchor_url`, `anchor_hash`, `policy_hash`, `added_slot`, `deleted_slot` | PK `id`; unique `added_slot`; index `deleted_slot` | Current or historical constitution references. |
@@ -7317,6 +7330,13 @@ creates `drep_stake_snapshot` and its indexes, with no backfill: an existing
 IndexerDB has no record of earlier boundaries' distributions, so its rows start
 at the next boundary it derives. The SQL is the translated SQLite form on every
 engine.
+
+Migration `governance-ratify-tally` (identifier derived from its name, after
+`drep-stake-snapshot`, declared in `migration-manifests/`) creates
+`governance_ratify_tally` and its indexes, with no backfill: RATIFY's tallies
+of earlier boundaries were not kept, so an existing IndexerDB's rows start at
+the next boundary it derives. The SQL is the translated SQLite form on every
+engine; its `numeric` columns are `BOOLEAN` on Postgres and MySQL.
 
 #### Spend rows
 
@@ -10317,6 +10337,26 @@ its unique index for the grouping order. Each pair binds two parameters, so a
 page wider than half the dialect's parameter limit is split into chunks. The
 result is aligned with the requested assets; an asset with no live holding
 totals zero, and each total is exact as above.
+
+Summing a page's live holdings reads every holding of each asset ever written
+(1.2M holding rows for the first page on Preview), and `CountMintedAssets`
+counts every asset. The adapter keeps the unfiltered count and the
+quantities of the assets it has listed, up to 100,000 of them, as of a
+settled slot: the ledger's immutable point (k blocks behind its tip), or the
+IndexerDB tip of the request's snapshot when that is older, which no rollback
+reaches. It adds the change since it: `CountMintedAssetsFirstIn` counts the
+assets whose first event lies in a slot range through
+`idx_minted_asset_first`, and `GetAssetHoldingChange` totals, per asset, the
+holdings of the outputs a range added (`idx_utxo_added_slot`) less those of
+the outputs it spent (`idx_utxo_spend_slot`), each output's holdings read by
+the `asset_holding` primary key. A spend with no recorded slot falls in no
+range, and the full sum counts it as spent, so the added side leaves its
+output out. A rollback deletes the rows of the slots it undoes, so the change
+read after one is that of the chain the snapshot holds. The base follows the
+settled slot forward by the change between the two. The full count runs only
+to build a base (the first request, a settled slot behind the base, or no
+immutable point), and an asset's full sum when it is first listed or was
+dropped when the quantity cache filled.
 
 `GetAssetMintBurnInfo` (Blockfrost `/assets/{asset}` `initial_mint_tx_hash` and
 `mint_or_burn_count`) reads the mint/burn history rather than live holdings:

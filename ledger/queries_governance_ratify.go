@@ -120,7 +120,12 @@ func (ls *LedgerState) epochRatifyOutcome(
 		}
 		ratified = append(ratified, proposal)
 	}
-	votes, err := ls.boundaryVotes(ctx, ratified, epoch.StartSlot, txn)
+	votes, err := ls.boundaryVotes(
+		ctx, ratified, epoch.StartSlot, txn,
+		func() (*models.GovernanceBoundarySnapshot, error) {
+			return snapshot, nil
+		},
+	)
 	if err != nil {
 		return nil, err
 	}

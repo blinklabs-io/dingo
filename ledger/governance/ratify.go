@@ -16,6 +16,7 @@ package governance
 
 import (
 	"bytes"
+	"cmp"
 	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -41,6 +42,15 @@ type RatifyDecision struct {
 	SPOApproved   bool
 	CCApproved    bool
 	FailureReason string
+	// DRepThreshold, SPOThreshold and CCThreshold are the ratios each
+	// group's yes ratio was held to. A nil threshold means the group does
+	// not gate the action: it has no threshold for the action type, or, for
+	// DReps, bootstrap waives it. CCThreshold is the committee quorum
+	// whenever the action needs committee approval, including when the
+	// committee fails for being absent, in no confidence or undersized.
+	DRepThreshold *big.Rat
+	SPOThreshold  *big.Rat
+	CCThreshold   *big.Rat
 }
 
 // RatifyInputs is the decoded-action-aware shape callers pass to
@@ -82,6 +92,10 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 		return decision
 	}
 
+	// An action-level rule that refuses the action is applied after the
+	// voter groups are, so a refused action still reports each group's
+	// threshold and approval.
+	var refusal string
 	inBootstrap := in.MajorVersion == bootstrapProtocolVersion
 	if inBootstrap {
 		// Conway validation admits only InfoAction, ParameterChange, and
@@ -98,27 +112,23 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 			lcommon.GovActionTypeUpdateCommittee,
 			lcommon.GovActionTypeNewConstitution,
 			lcommon.GovActionTypeInfo:
-			decision.FailureReason = "action is not eligible during bootstrap"
-			return decision
+			refusal = "action is not eligible during bootstrap"
 		default:
-			decision.FailureReason = "action is not eligible during bootstrap"
-			return decision
+			refusal = "action is not eligible during bootstrap"
 		}
 	}
 
 	if actionType == lcommon.GovActionTypeUpdateCommittee {
 		updateCommittee, ok := in.GovAction.(*lcommon.UpdateCommitteeGovAction)
-		if !ok || updateCommittee == nil {
-			decision.FailureReason = "missing update committee action"
-			return decision
-		}
-		if !committeeTermsWithinLimit(
+		switch {
+		case !ok || updateCommittee == nil:
+			refusal = cmp.Or(refusal, "missing update committee action")
+		case !committeeTermsWithinLimit(
 			updateCommittee,
 			in.CurrentEpoch,
 			in.PParams.CommitteeTermLimit,
-		) {
-			decision.FailureReason = "committee member term exceeds limit"
-			return decision
+		):
+			refusal = cmp.Or(refusal, "committee member term exceeds limit")
 		}
 	}
 
@@ -133,6 +143,9 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 	drepThreshold := getDRepThreshold(
 		actionType, in.PParams, in.ParameterChange, committeePresent,
 	)
+	if !inBootstrap && drepThreshold != nil {
+		decision.DRepThreshold = drepThreshold
+	}
 	if inBootstrap || drepThreshold == nil || drepThreshold.Sign() == 0 {
 		decision.DRepApproved = true
 	} else {
@@ -146,6 +159,7 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 	spoThreshold := getSPOThreshold(
 		actionType, in.PParams, in.ParameterChange, committeePresent,
 	)
+	decision.SPOThreshold = spoThreshold
 	if spoThreshold == nil || spoThreshold.Sign() == 0 {
 		decision.SPOApproved = true
 	} else {
@@ -156,6 +170,9 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 	// CC approval: skipped entirely for NoConfidence and UpdateCommittee.
 	// For other actions, require the CC to be seated (!noConfidence),
 	// satisfy the minimum committee size, and meet quorum.
+	if needsCCApproval(actionType) {
+		decision.CCThreshold = in.CCQuorum
+	}
 	switch {
 	case !needsCCApproval(actionType):
 		decision.CCApproved = true
@@ -180,6 +197,11 @@ func ShouldRatify(in RatifyInputs) RatifyDecision {
 
 	decision.Ratified = decision.DRepApproved && decision.SPOApproved &&
 		decision.CCApproved
+	if refusal != "" {
+		decision.Ratified = false
+		decision.FailureReason = refusal
+		return decision
+	}
 	if !decision.Ratified && decision.FailureReason == "" {
 		decision.FailureReason = "threshold not met"
 	}

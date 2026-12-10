@@ -536,7 +536,12 @@ func (ls *LedgerState) govStatePulsingState(
 	if err != nil {
 		return nil, err
 	}
-	votes, err := ls.boundaryVotes(ctx, proposals, epoch.StartSlot, txn)
+	votes, err := ls.boundaryVotes(
+		ctx, proposals, epoch.StartSlot, txn,
+		func() (*models.GovernanceBoundarySnapshot, error) {
+			return snapshot, nil
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -619,6 +624,9 @@ func (ls *LedgerState) boundaryDRepState(
 	if len(snapshot.ImportedDRepState) > 0 {
 		return cbor.RawMessage(snapshot.ImportedDRepState), nil
 	}
+	if len(snapshot.DRepState) > 0 {
+		return cbor.RawMessage(snapshot.DRepState), nil
+	}
 	reply, err := ls.queryShelleyDRepStateAt(
 		ctx, nil, govStateBoundarySlot(epoch), txn,
 	)
@@ -650,17 +658,39 @@ func (ls *LedgerState) boundaryDRepState(
 			dormant = count - 1
 		}
 	}
-	for cred, state := range states {
-		if state.Expiry == 0 {
-			continue
-		}
-		if state.Expiry < dormant {
-			return nil, queryNotAnswered("GetGovState", missingDormantEpochs)
-		}
-		state.Expiry -= dormant
-		states[cred] = state
+	enc, ok, err := encodePulserDRepState(states, dormant)
+	if err != nil {
+		return nil, err
 	}
-	return encodeDRepStateMap(states)
+	if !ok {
+		return nil, queryNotAnswered("GetGovState", missingDormantEpochs)
+	}
+	return enc, nil
+}
+
+// encodePulserDRepState encodes the DRep registrations states, read before a
+// boundary's dormancy extension, as the pulser holds them: each expiry less
+// the dormancy streak at that point. ok is false when an expiry is below the
+// streak, which the stored expiries cannot hold if they count it.
+func encodePulserDRepState(
+	states olocalstatequery.DRepStateResult,
+	dormant uint64,
+) (cbor.RawMessage, bool, error) {
+	adjusted := make(olocalstatequery.DRepStateResult, len(states))
+	for cred, state := range states {
+		if state.Expiry != 0 {
+			if state.Expiry < dormant {
+				return nil, false, nil
+			}
+			state.Expiry -= dormant
+		}
+		adjusted[cred] = state
+	}
+	enc, err := encodeDRepStateMap(adjusted)
+	if err != nil {
+		return nil, false, err
+	}
+	return enc, true, nil
 }
 
 // encodeEnactState encodes the enact state a completed ratification pass

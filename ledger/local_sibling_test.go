@@ -79,6 +79,7 @@ func stageInFlightBlockfetchBatch(
 	t.Helper()
 	point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
+	ls.blockfetchBatchChainWithdrawals = ls.chain.BlockWithdrawalGeneration()
 	ls.blockfetchRangeFailure = blockfetchRangeFailureState{
 		slot:  point.Slot,
 		hash:  string(point.Hash),
@@ -227,6 +228,7 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 			continuation.Hash().Bytes(),
 		)
 		f.ls.blockfetchBatchChainGeneration = f.ls.chainRollbackGeneration.Load()
+		f.ls.blockfetchBatchChainWithdrawals = f.ls.chain.BlockWithdrawalGeneration()
 		require.True(
 			t,
 			f.ls.blockfetchBatchStillCurrent(),

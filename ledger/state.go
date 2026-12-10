@@ -1980,6 +1980,16 @@ type LedgerState struct {
 	// discarded rather than applied. Guarded by
 	// chainsyncBlockfetchMutex, like the rest of the per-batch state.
 	blockfetchBatchChainGeneration uint64
+	// blockfetchBatchChainWithdrawals is the chain's BlockWithdrawalGeneration
+	// when the current batch was requested, read before its header range.
+	// Some rewinds truncate the chain without chainsyncBlockfetchMutex (the
+	// reconciliation of the primary chain with the ledger tip, the recovery of
+	// a rollback intent), so no rollback generation they publish is atomic
+	// with their truncation. The chain advances this counter under its own
+	// mutex, which the admission check also runs under, so a batch requested
+	// against blocks any truncation removed is refused. Guarded by
+	// chainsyncBlockfetchMutex, like the rest of the per-batch state.
+	blockfetchBatchChainWithdrawals uint64
 	// blockfetchDiscardConnId identifies an abandoned request whose late
 	// blocks and BatchDone must be ignored until the replacement request
 	// starts. blockfetchDiscardBatchesRemaining counts how many outstanding
@@ -2008,7 +2018,9 @@ type LedgerState struct {
 	// reader that has observed a rollback's effect on the chain always observes
 	// the new value; a validation refusal restores the previous value under the
 	// blockfetch mutex. Written by rollback paths and read by blockfetch paths,
-	// so it is atomic.
+	// so it is atomic. It also covers rollbacks that only drop queued headers;
+	// a truncation by a rewind that does not hold the blockfetch mutex is
+	// covered by blockfetchBatchChainWithdrawals instead.
 	chainRollbackGeneration atomic.Uint64
 	// Failures to obtain one specific queued header range, keyed by its
 	// start point and counting both a NoBlocks reply and a batch that
@@ -15962,7 +15974,7 @@ func (ls *LedgerState) WithTxValidationSession(ctx context.Context,
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 ) error {
-	return ls.withTxValidationSession(ctx, nil, nil, false, false, nil, func(
+	return ls.withTxValidationSession(ctx, nil, nil, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16003,6 +16015,7 @@ func (ls *LedgerState) WithMempoolTxValidationSession(ctx context.Context,
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return fn(validate, stillCurrent, commitIfCurrent)
 		},
@@ -16029,7 +16042,7 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 ) error {
-	return ls.withTxValidationSession(ctx, nil, &slot, false, false, nil, func(
+	return ls.withTxValidationSession(ctx, nil, &slot, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16119,6 +16132,7 @@ func (ls *LedgerState) withMempoolTxValidationSession(ctx context.Context,
 			resolve txValidationResolveFunc,
 			isApplied txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			if tracing.Complete() {
 				originalValidate := validate
@@ -16176,6 +16190,7 @@ func (ls *LedgerState) WithLeiosSelectionSession(ctx context.Context,
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return fn(validate, refScriptSize, stillCurrent)
 		},
@@ -16214,7 +16229,7 @@ func (ls *LedgerState) WithTxValidationSessionAtParent(ctx context.Context,
 		// parent is the empty hash.
 		parentHash = []byte{}
 	}
-	err := ls.withTxValidationSession(ctx, parentHash, nil, false, false, nil, func(
+	err := ls.withTxValidationSession(ctx, parentHash, nil, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16235,8 +16250,6 @@ func (ls *LedgerState) WithTxValidationSessionAtParent(ctx context.Context,
 func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 	expectedParentHash []byte,
 	referenceSlot *uint64,
-	readWrite bool,
-	leiosClosureSemantics bool,
 	validationBlock ledger.Block,
 	fn func(
 		validate func(
@@ -16254,8 +16267,8 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 		txValidationForge,
 		expectedParentHash,
 		referenceSlot,
-		readWrite,
-		leiosClosureSemantics,
+		false,
+		false,
 		validationBlock,
 		func(
 			validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
@@ -16265,6 +16278,7 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return fn(validate, stillCurrent, commitIfCurrent, applyTx)
 		},
@@ -16461,6 +16475,7 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 		resolve txValidationResolveFunc,
 		isApplied txValidationAppliedFunc,
 		refScriptSize forging.TxRefScriptSizeFunc,
+		pparams lcommon.ProtocolParameters,
 	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -16721,6 +16736,7 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 			validate, stillCurrent, commitIfCurrent, applyTx, resolve,
 			isApplied,
 			refScriptSize,
+			snapshot.currentPParams,
 		); err != nil {
 			return err
 		}
@@ -16789,7 +16805,8 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 		_, currentTip := ls.loadStateSnapshots()
 		return bytes.Equal(currentTip.currentTip.Point.Hash, basis)
 	}
-	return ls.withTxValidationSession(ctx,
+	return ls.withResolvingTxValidationSession(ctx,
+		txValidationForge,
 		basis,
 		&slot,
 		true,
@@ -16805,7 +16822,15 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			stillCurrent func() bool,
 			_ func(func() error) (bool, error),
 			applyTx txValidationApplyFunc,
+			_ txValidationResolveFunc,
+			_ txValidationAppliedFunc,
+			refScriptSize forging.TxRefScriptSizeFunc,
+			pparams lcommon.ProtocolParameters,
 		) error {
+			capacity, err := forging.NewLeiosEBCapacityValidator(pparams)
+			if err != nil {
+				return err
+			}
 			consumed := make(map[utxoref.Key]struct{}, len(txs)*2)
 			created := make(map[utxoref.Key]lcommon.Utxo, len(txs)*4)
 			for i, txCbor := range txs {
@@ -16853,6 +16878,18 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 						i,
 						slot,
 						err,
+					)
+				}
+				refBytes, err := refScriptSize(tx, consumed, created)
+				if err != nil {
+					return err
+				}
+				if err := capacity.AddTransaction(
+					uint64(len(txCbor)), tx, refBytes,
+				); err != nil {
+					return fmt.Errorf(
+						"%w: transaction %d: %w",
+						ErrInvalidLeiosEndorserBlockTransactions, i, err,
 					)
 				}
 				// Match block application order so later transactions validate
@@ -17014,6 +17051,7 @@ func (ls *LedgerState) validateTxWithOverlay(
 					_ txValidationResolveFunc,
 					_ txValidationAppliedFunc,
 					_ forging.TxRefScriptSizeFunc,
+					_ lcommon.ProtocolParameters,
 				) error {
 					return validate(tx, consumedUtxos, createdUtxos, accounts)
 				},
