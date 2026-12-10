@@ -7175,6 +7175,25 @@ the `last_epoch` range.
 Every other span read constrains `last_epoch` first and finds `first_epoch` in
 the same index. `TestStakeInputPoolRangeReadSeeksThePoolRange` pins the plan.
 
+An epoch-wide `GetEpochStakes` page of a delta epoch adds no index. No index
+orders spans by the epochs they cover, so the read walks either the spans
+opened at or before the epoch (`idx_reward_stake_input_span_first`, fetching
+each row to test `last_epoch`) or the spans ending at or after it
+(`idx_reward_stake_input_span_last_pool_first`, testing `first_epoch` in the
+index). SQLite cannot size either side and skip-scanned
+`idx_reward_stake_input_span_cred_first` instead, fetching every span. The
+read names the side with `INDEXED BY`, sizing each from the span ids,
+which captures allocate in epoch order; a wrong guess costs time, not rows.
+The page then ranks only the slices it touches: the rows up to the end of its
+last slice are taken in rank order with `LIMIT`/`OFFSET` and only that run of
+whole slices is ranked and reversed. On Preview (11.6 million spans) the count
+and a 100-row page of epoch 1500 (79,802 delegators) fell from 42 s to about
+0.3 s for the first page and 0.7 s for the last, and of epoch 520 from about
+2.3 s to 0.3-0.7 s. Epochs in the middle of the history, where both sides
+hold millions of spans, still take about 1-2 s.
+`TestEpochStakesSpanReadChoosesTheSmallerSide` pins the plans and
+`TestGetEpochStakesSlicedPagesKeepTheOrder` the order.
+
 Migration `reward-stake-input-span-pool-epoch-index` (identifier derived from
 its name, after `reward-stake-input-span-pool-range-index`, declared in
 `migration-manifests/`) adds `idx_reward_stake_input_span_pool_first_last`
