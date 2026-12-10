@@ -359,7 +359,7 @@ func (p *spanPlan) open(in *models.RewardStakeInput) error {
 func (p *spanPlan) puts() []badgerutxo.RowPut {
 	written := make(map[string]struct{})
 	for _, r := range p.out {
-		if !r.Delete {
+		if !r.Delete && len(r.Key) > 0 && r.Key[0] == badgerutxo.OpenSpanTag {
 			written[string(r.Key)] = struct{}{}
 		}
 	}
