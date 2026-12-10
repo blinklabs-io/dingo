@@ -1933,7 +1933,9 @@ func TestQueryShelleyStakeSnapshots_EmptyEpochKeepsLabelSnapshots(
 // the point has its earlier state in the set's journal, and reading that state
 // one account at a time walks the journal after the point once per account:
 // quadratic in the changes since the point, which after an epoch boundary
-// include a reward credit for every account.
+// include a reward credit for every account. The accounts, their reward
+// outputs and the credited rounds those outputs belong to are all read in
+// the one walk.
 func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
 	t *testing.T,
 ) {
@@ -1958,11 +1960,30 @@ func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
 			Reward: dbtypes.Uint64(reward),
 		}}
 	}
-	var seeded, changed LedgerChanges
+	// Each account has an output of a round credited at slot 50 that the
+	// boundary at slot 110 folds into its balance, so the pinned answer is
+	// the balance before the fold plus the output.
+	output := func(i int) models.RewardAccountOutput {
+		return models.RewardAccountOutput{
+			StakingKey: key(i), PoolKeyHash: pool, RewardType: "member",
+			Epoch: 0, Amount: 5, Spendable: true,
+			CapturedSlot: 40, BoundarySlot: 50,
+		}
+	}
+	seeded := LedgerChanges{RewardRounds: []RewardRoundChange{{
+		Round: models.RewardCreditRound{SnapshotEpoch: 0, BoundarySlot: 50},
+	}}}
+	var changed LedgerChanges
 	creds := make([]olocalstatequery.StakeCredential, 0, accounts)
 	for i := range accounts {
 		seeded.Accounts = append(seeded.Accounts, account(i, 10, 1))
-		changed.Accounts = append(changed.Accounts, account(i, 110, 2))
+		seeded.RewardOutputs = append(seeded.RewardOutputs, RewardOutputChange{
+			Kind: RewardOutputPut, Slot: 40, Output: output(i),
+		})
+		changed.Accounts = append(changed.Accounts, account(i, 110, 6))
+		changed.RewardOutputs = append(changed.RewardOutputs, RewardOutputChange{
+			Kind: RewardOutputDelete, Slot: 110, Output: output(i),
+		})
 		creds = append(creds, stakeQueryCred(key(i)))
 	}
 	fxSeed(t, db, seeded)
@@ -1985,13 +2006,14 @@ func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
 	require.Len(t, delegations, accounts)
 	require.Len(t, rewards, accounts)
 	for _, cred := range creds {
-		require.Equal(t, uint64(1), rewards[cred],
+		require.Equal(t, uint64(6), rewards[cred],
 			"the reward balance as of the pinned point")
 	}
-	// A handful of reads as of the point each walk the journal once; one
-	// walk per account would visit about accounts*accounts entries.
-	require.LessOrEqual(t, visited, uint64(10*accounts),
-		"a pinned account read walked the state journal once per account")
+	// The journal after the point holds, for each account, an entry for its
+	// account row and one for each of its output's row and epoch index row,
+	// so one walk visits about 3*accounts entries.
+	require.LessOrEqual(t, visited, uint64(3*accounts+accounts/10),
+		"a pinned account read walked the state journal more than once")
 }
 
 // A pinned account read stops when its request is cancelled, rather than

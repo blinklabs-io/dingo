@@ -16,7 +16,6 @@ package badgerutxo
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -320,37 +319,18 @@ func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool,
 	return r, err == nil, err
 }
 
-// Credential names one stake credential's account.
-type Credential struct {
-	Tag uint8
-	Key []byte
+// AccountRowKey is the key of the account of (tag, key).
+func AccountRowKey(tag uint8, key []byte) []byte {
+	return accountKey(tag, key)
 }
 
-// AccountsAtKeys calls fn with the account of each (tag, key) of creds that
-// exists as a rollback to slot would leave it, active or not, in the order of
-// creds. It walks the state journal once, however many accounts it reads,
-// and stops with ctx's error once ctx is done.
-func (s *Store) AccountsAtKeys(
-	ctx context.Context,
-	creds []Credential,
-	slot uint64,
-	fn func(AccountRow) error,
-) error {
-	prefixes := make([][]byte, len(creds))
-	for i, c := range creds {
-		prefixes[i] = accountKey(c.Tag, c.Key)
+// DecodeAccountRow decodes the account row of key k, as AccountRowKey builds
+// it, and value v.
+func DecodeAccountRow(k, v []byte) (AccountRow, error) {
+	if len(k) < 1 || k[0] != AccountTag {
+		return AccountRow{}, errMalformedAccount
 	}
-	return s.RowsAtPrefixes(ctx, prefixes, slot, func(i int, k, v []byte) error {
-		// A longer key of another credential is under this one's prefix.
-		if len(k) != len(prefixes[i]) {
-			return nil
-		}
-		r, err := decodeAccount(k[1:], v)
-		if err != nil {
-			return err
-		}
-		return fn(r)
-	})
+	return decodeAccount(k[1:], v)
 }
 
 // AccountsAt calls fn with every account, active or not, as a rollback to

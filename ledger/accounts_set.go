@@ -40,16 +40,6 @@ type AccountReader interface {
 	// AccountAt returns the account of (tag, key) as a rollback to slot
 	// would leave it, or nil.
 	AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, error)
-	// AccountsByCredentialAt returns the account of each of refs as a
-	// rollback to slot would leave it, active or not, keyed by
-	// StakeCredentialRef.MapKey(), reading the state journal once for all of
-	// them rather than once per account as AccountAt does. It stops with
-	// ctx's error once ctx is done.
-	AccountsByCredentialAt(
-		ctx context.Context,
-		refs []models.StakeCredentialRef,
-		slot uint64,
-	) (map[string]*models.Account, error)
 	// HasRewardRecord reports whether the reader applied r.
 	HasRewardRecord(r RewardRecord) (bool, error)
 	// AccountsByPool returns the active accounts delegating to pool.

@@ -100,16 +100,25 @@ type RewardOutputReader interface {
 		key []byte,
 		ceiling *uint64,
 	) ([]models.RewardAccountOutput, error)
-	// CredentialRewardOutputsAt returns every output row of each of refs as
-	// a rollback to slot would leave them, keyed by
-	// StakeCredentialRef.MapKey(), reading the state journal once for all of
-	// them rather than once per credential. It stops with ctx's error once
-	// ctx is done.
-	CredentialRewardOutputsAt(
+	// AccountsWithRewardOutputsAt returns, as a rollback to slot would
+	// leave them, the account of each distinct credential of refs that has
+	// one, active or not, and the credential's output rows, both keyed by
+	// StakeCredentialRef.MapKey(), and every credited round keyed by its
+	// snapshot epoch. A credential refs names more than once is read once.
+	// It reads nothing for no credential, when it returns no rounds. It
+	// reads the state journal once for all of them, where AccountAt,
+	// CredentialRewardOutputs and RewardRounds each read it once per call,
+	// and returns ctx's error once ctx is done.
+	AccountsWithRewardOutputsAt(
 		ctx context.Context,
 		refs []models.StakeCredentialRef,
 		slot uint64,
-	) (map[string][]models.RewardAccountOutput, error)
+	) (
+		accounts map[string]*models.Account,
+		outputs map[string][]models.RewardAccountOutput,
+		rounds map[uint64]models.RewardCreditRound,
+		err error,
+	)
 	// RewardOutputEpochs returns the epochs that have an output row.
 	RewardOutputEpochs(ceiling *uint64) ([]uint64, error)
 	// EpochRewardOutputs returns up to limit outputs of epoch.

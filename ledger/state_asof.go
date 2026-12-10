@@ -569,56 +569,35 @@ func (ls *LedgerState) accountsAt(
 	refs []models.StakeCredentialRef,
 	slot uint64,
 ) (map[string]*models.Account, error) {
-	r := ls.accountReader(txn)
-	if r == nil {
+	if ls.accountReader(txn) == nil {
 		return nil, ls.unavailableAsOf("accounts")
 	}
 	rr := ls.rewardOutputReader(txn)
 	if rr == nil {
 		return nil, ls.unavailableAsOf("reward outputs")
 	}
-	// Each read below walks the state journal after slot once for all of
-	// refs: read per account, a point before an epoch boundary walks the
-	// boundary's entry for every account once per account.
-	accounts, err := r.AccountsByCredentialAt(ctx, refs, slot)
+	// One walk of the state journal after slot for every account: read per
+	// account, a point before an epoch boundary walks the boundary's entry
+	// for every account once per account.
+	accounts, outputs, rounds, err := rr.AccountsWithRewardOutputsAt(
+		ctx, refs, slot,
+	)
 	if err != nil {
 		return nil, err
 	}
-	// Each account is credited its pending rewards once, however often refs
-	// names it.
-	active := make([]models.StakeCredentialRef, 0, len(accounts))
-	seen := make(map[string]struct{}, len(accounts))
-	for _, ref := range refs {
-		a := accounts[ref.MapKey()]
-		if _, dup := seen[ref.MapKey()]; dup || a == nil || !a.Active {
-			continue
-		}
-		seen[ref.MapKey()] = struct{}{}
-		active = append(active, ref)
-	}
-	outputs, err := rr.CredentialRewardOutputsAt(ctx, active, slot)
-	if err != nil {
-		return nil, err
-	}
-	var rounds map[uint64]models.RewardCreditRound
 	round := func(epoch uint64) (models.RewardCreditRound, bool, error) {
-		if rounds == nil {
-			all, err := rr.RewardRounds(&slot)
-			if err != nil {
-				return models.RewardCreditRound{}, false, err
-			}
-			rounds = make(map[uint64]models.RewardCreditRound, len(all))
-			for _, rd := range all {
-				rounds[rd.SnapshotEpoch] = rd
-			}
-		}
 		rd, ok := rounds[epoch]
 		return rd, ok, nil
 	}
-	out := make(map[string]*models.Account, len(active))
-	for _, ref := range active {
+	out := make(map[string]*models.Account, len(accounts))
+	for _, ref := range refs {
 		a := accounts[ref.MapKey()]
-		if a == nil {
+		if a == nil || !a.Active {
+			continue
+		}
+		// Each account is credited its pending rewards once, however often
+		// refs names it.
+		if _, done := out[ref.MapKey()]; done {
 			continue
 		}
 		// The journaled row lacks the credits of rounds not yet folded
