@@ -26,6 +26,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
 
@@ -162,6 +163,15 @@ func conwayRuleFailureDetail(
 	}
 	if e, ok := errors.AsType[shelley.OutputTooSmallUtxoError](err); ok {
 		return outputTooSmallDetail(err, e, pp)
+	}
+	if e, ok := errors.AsType[mary.OutputTooBigUtxoError](err); ok {
+		return outputTooBigDetail(err, e, pp)
+	}
+	if _, ok := errors.AsType[allegra.NativeScriptFailedError](err); ok {
+		return nativeScriptsFailedDetail(err, tx, slot, ls)
+	}
+	if isInvalidSignatureFailure(err) {
+		return invalidWitnessesDetail(err, tx)
 	}
 	if _, ok := errors.AsType[allegra.OutsideValidityIntervalUtxoError](err); ok {
 		return validityIntervalDetail(err, tx, slot)

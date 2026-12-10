@@ -1,0 +1,320 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package eras
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/allegra"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// validateOutputTooBigUTxO (Alonzo/Rules/Utxo.hs) folds the offending
+// outputs onto the front of a list, so the node reports the last one first,
+// each with its value's serialized size and the limit.
+func TestConwayRuleFailureDetail_OutputTooBig(t *testing.T) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	// Serialized values: 1_000_000 is 5 bytes, 5_000_000_000 is 9 bytes.
+	first := rejectionTestOutput(t, owner, 1_000_000, nil)
+	second := rejectionTestOutput(t, owner, 5_000_000_000, nil)
+	tx := rejectionTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+	})
+	pp := &conway.ConwayProtocolParameters{MaxValueSize: 4}
+	cause := mary.OutputTooBigUtxoError{
+		Outputs: []lcommon.TransactionOutput{first, second},
+	}
+
+	detail := conwayRuleFailureDetail(cause, tx, 0, newMockLedgerState(), pp)
+
+	var tooBig *OutputTooBigError
+	require.ErrorAs(t, detail, &tooBig)
+	var rule mary.OutputTooBigUtxoError
+	require.ErrorAs(t, detail, &rule)
+	assert.Equal(t, uint64(4), tooBig.MaxValueSize)
+	assert.Equal(t, []OutputValueSize{
+		{Output: second, Size: 9},
+		{Output: first, Size: 5},
+	}, tooBig.Outputs)
+}
+
+// validateFailedBabbageScripts (Babbage/Rules/Utxow.hs) reports the hash of
+// every needed native script that does not validate; the rule stops at the
+// first.
+func TestConwayRuleFailureDetail_NativeScriptsFailed(t *testing.T) {
+	t.Parallel()
+	failingA := []any{0, rejectionTestHash28(0x01).Bytes()}
+	failingB := []any{0, rejectionTestHash28(0x02).Bytes()}
+	passing := []any{1, []any{}}
+	scripts := []any{failingA, failingB, passing}
+	hashes := make([]lcommon.ScriptHash, 0, len(scripts))
+	for _, nativeScript := range scripts {
+		raw, err := cbor.Encode(nativeScript)
+		require.NoError(t, err)
+		var decoded lcommon.NativeScript
+		require.NoError(t, decoded.UnmarshalCBOR(raw))
+		hashes = append(hashes, decoded.Hash())
+	}
+	mint := map[cbor.ByteString]map[cbor.ByteString]int64{}
+	for _, hash := range hashes {
+		mint[cbor.NewByteString(hash.Bytes())] = map[cbor.ByteString]int64{
+			cbor.NewByteString([]byte("tok")): 1,
+		}
+	}
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(rejectionTestInput(0x01)),
+			1: []any{},
+			2: uint64(200_000),
+			9: mint,
+		},
+		map[uint]any{
+			0: []any{[]any{
+				bytes.Repeat([]byte{0x55}, 32),
+				bytes.Repeat([]byte{0x99}, 64),
+			}},
+			1: scripts,
+		},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	ls := newMockLedgerState()
+	ls.addUtxo(
+		rejectionTestInput(0x01),
+		rejectionTestOutput(t, rejectionTestHash28(0x44), 10_000_000, nil),
+	)
+	cause := allegra.NativeScriptFailedError{ScriptHash: hashes[1]}
+
+	detail := conwayRuleFailureDetail(
+		cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+	)
+
+	var failed *NativeScriptsFailedError
+	require.ErrorAs(t, detail, &failed)
+	require.ErrorIs(t, detail, cause)
+	expected := []lcommon.ScriptHash{hashes[0], hashes[1]}
+	slices.SortFunc(expected, func(a, b lcommon.ScriptHash) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	assert.Equal(t, expected, failed.ScriptHashes)
+}
+
+// witnessTestKey returns a deterministic ed25519 key pair.
+func witnessTestKey(seed byte) (ed25519.PublicKey, ed25519.PrivateKey) {
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
+	return key.Public().(ed25519.PublicKey), key
+}
+
+// witnessTestTx decodes a Conway transaction whose vkey witnesses are signed
+// by sign, which receives the transaction body hash and the witness index.
+func witnessTestTx(
+	t *testing.T,
+	body map[uint]any,
+	auxData any,
+	vkeys []ed25519.PublicKey,
+	sign func(hash []byte, index int) []byte,
+) *conway.ConwayTransaction {
+	t.Helper()
+	encode := func(signatures [][]byte) *conway.ConwayTransaction {
+		witnesses := make([]any, 0, len(vkeys))
+		for i, vkey := range vkeys {
+			witnesses = append(witnesses, []any{[]byte(vkey), signatures[i]})
+		}
+		raw, err := cbor.Encode([]any{
+			body, map[uint]any{0: witnesses}, true, auxData,
+		})
+		require.NoError(t, err)
+		tx, err := conway.NewConwayTransactionFromCbor(raw)
+		require.NoError(t, err)
+		return tx
+	}
+	placeholder := make([][]byte, len(vkeys))
+	for i := range placeholder {
+		placeholder[i] = bytes.Repeat([]byte{0x99}, ed25519.SignatureSize)
+	}
+	hash := encode(placeholder).Hash()
+	signatures := make([][]byte, len(vkeys))
+	for i := range signatures {
+		signatures[i] = sign(hash.Bytes(), i)
+	}
+	return encode(signatures)
+}
+
+// validateVerifiedWits (Shelley/Rules/Utxow.hs) reports every vkey whose
+// signature fails, in the witness set's order (by key hash); the rule stops
+// at the first.
+func TestConwayRuleFailureDetail_InvalidWitnesses(t *testing.T) {
+	t.Parallel()
+	vkeys := make([]ed25519.PublicKey, 0, 3)
+	keys := make([]ed25519.PrivateKey, 0, 3)
+	for _, seed := range []byte{0x01, 0x02, 0x03} {
+		vkey, key := witnessTestKey(seed)
+		vkeys = append(vkeys, vkey)
+		keys = append(keys, key)
+	}
+	// The witness at index 1 signs correctly; the others sign other bytes.
+	tx := witnessTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+	}, nil, vkeys, func(hash []byte, index int) []byte {
+		if index == 1 {
+			return ed25519.Sign(keys[index], hash)
+		}
+		return ed25519.Sign(keys[index], []byte("not the body"))
+	})
+	cause := lcommon.NewValidationError(
+		lcommon.ValidationErrorTypeTransaction,
+		"invalid vkey signature",
+		nil,
+		errors.New("signature verification failed"),
+	)
+
+	detail := conwayRuleFailureDetail(
+		cause, tx, 0, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+
+	var invalid *InvalidWitnessesError
+	require.ErrorAs(t, detail, &invalid)
+	require.ErrorIs(t, detail, cause)
+	expected := [][]byte{vkeys[0], vkeys[2]}
+	slices.SortFunc(expected, func(a, b []byte) int {
+		hashA := lcommon.Blake2b224Hash(a)
+		hashB := lcommon.Blake2b224Hash(b)
+		return bytes.Compare(hashA[:], hashB[:])
+	})
+	assert.Equal(t, expected, invalid.VKeys)
+}
+
+// cardano-node lists InvalidWitnessesUTXOW after the metadata failures:
+// a transaction with a bad signature and a conflicting metadata hash is
+// rejected with ConflictingMetadataHash first.
+func TestValidateTxConwayReportsInvalidWitnessesAfterMetadata(t *testing.T) {
+	t.Parallel()
+	vkey, key := witnessTestKey(0x01)
+	tx := witnessTestTx(t, map[uint]any{
+		0: rejectionTestInputSet(rejectionTestInput(0x01)),
+		1: []any{},
+		2: uint64(200_000),
+		7: bytes.Repeat([]byte{0x11}, 32),
+	}, map[uint]any{1: "metadata"}, []ed25519.PublicKey{vkey},
+		func([]byte, int) []byte {
+			return ed25519.Sign(key, []byte("not the body"))
+		},
+	)
+
+	err := ValidateTxConway(
+		tx, 0, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+
+	joined, ok := err.(interface{ Unwrap() []error })
+	require.True(t, ok, "validation error is not joined: %v", err)
+	metadataAt, signatureAt := -1, -1
+	for i, failure := range joined.Unwrap() {
+		if _, ok := errors.AsType[lcommon.ConflictingMetadataHashError](failure); ok {
+			metadataAt = i
+		}
+		if _, ok := errors.AsType[*InvalidWitnessesError](failure); ok {
+			signatureAt = i
+		}
+	}
+	require.GreaterOrEqual(t, metadataAt, 0, "no metadata failure in %v", err)
+	require.GreaterOrEqual(t, signatureAt, 0, "no signature failure in %v", err)
+	assert.Less(t, metadataAt, signatureAt)
+}
+
+// validateVerifiedWits lists the failing vkey witnesses before the failing
+// bootstrap witnesses, each group in its own set order, so a bootstrap key
+// whose hash sorts first still follows every vkey.
+func TestConwayRuleFailureDetail_InvalidWitnessesVKeysBeforeBootstrap(
+	t *testing.T,
+) {
+	t.Parallel()
+	vkey, key := witnessTestKey(0x01)
+	vkeyHash := lcommon.Blake2b224Hash(vkey)
+	chainCode := bytes.Repeat([]byte{0x33}, 32)
+	attributes := []byte{0xa0}
+	var bootstrap ed25519.PublicKey
+	var bootstrapKey ed25519.PrivateKey
+	for seed := byte(0x10); seed < 0xff; seed++ {
+		candidate, candidateKey := witnessTestKey(seed)
+		hash, err := lcommon.BootstrapWitness{
+			PublicKey:  candidate,
+			ChainCode:  chainCode,
+			Attributes: attributes,
+		}.KeyHash()
+		require.NoError(t, err)
+		if bytes.Compare(hash[:], vkeyHash[:]) < 0 {
+			bootstrap, bootstrapKey = candidate, candidateKey
+			break
+		}
+	}
+	require.NotNil(t, bootstrap, "no bootstrap key hash sorts first")
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: rejectionTestInputSet(rejectionTestInput(0x01)),
+			1: []any{},
+			2: uint64(200_000),
+		},
+		map[uint]any{
+			0: []any{[]any{
+				[]byte(vkey),
+				ed25519.Sign(key, []byte("not the body")),
+			}},
+			2: []any{[]any{
+				[]byte(bootstrap),
+				ed25519.Sign(bootstrapKey, []byte("not the body")),
+				chainCode,
+				attributes,
+			}},
+		},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	tx, err := conway.NewConwayTransactionFromCbor(raw)
+	require.NoError(t, err)
+	cause := lcommon.NewValidationError(
+		lcommon.ValidationErrorTypeTransaction,
+		"invalid vkey signature",
+		nil,
+		errors.New("signature verification failed"),
+	)
+
+	detail := conwayRuleFailureDetail(
+		cause, tx, 0, newMockLedgerState(), &conway.ConwayProtocolParameters{},
+	)
+
+	var invalid *InvalidWitnessesError
+	require.ErrorAs(t, detail, &invalid)
+	assert.Equal(
+		t, [][]byte{[]byte(vkey), []byte(bootstrap)}, invalid.VKeys,
+	)
+}
