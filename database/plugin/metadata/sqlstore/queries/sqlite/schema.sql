@@ -684,3 +684,5 @@ CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_first`
     ON `reward_stake_input_span`(`first_epoch`);
 CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_last_pool_first`
     ON `reward_stake_input_span`(`last_epoch`,`pool_key_hash`,`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_pool_first_last`
+    ON `reward_stake_input_span`(`pool_key_hash`,`first_epoch`,`last_epoch`);

@@ -59,20 +59,29 @@ func (ls *LedgerState) armQueuedBlockfetchFlush() {
 	if ls.closed.Load() {
 		return
 	}
+	deadline := now.Add(queuedBlockfetchMaxWait)
 	if current := ls.queuedBlockfetchFlush; current != nil {
 		if pointMatches(current.head, head) {
 			current.lastHeader = now
 			return
 		}
 		current.timer.Stop()
+
+		// If a stored prefix moved the head, then keep the deadline, so that
+		// headers admitted under it are not postponed by every later prefix.
+		deadline = current.deadline
 	}
+
 	flush := &queuedBlockfetchFlush{
 		head:       head,
-		deadline:   now.Add(queuedBlockfetchMaxWait),
+		deadline:   deadline,
 		lastHeader: now,
 	}
 	ls.queuedBlockfetchFlush = flush
-	ls.scheduleQueuedBlockfetchFlushLocked(flush, queuedBlockfetchIdleWait)
+	ls.scheduleQueuedBlockfetchFlushLocked(
+		flush,
+		max(min(queuedBlockfetchIdleWait, deadline.Sub(now)), 0),
+	)
 }
 
 func (ls *LedgerState) scheduleQueuedBlockfetchFlushLocked(
@@ -131,7 +140,12 @@ func (ls *LedgerState) flushQueuedBlockfetchAfterWait(
 		ls.queuedBlockfetchFlush = nil
 	}
 	ls.queuedBlockfetchFlushMu.Unlock()
-	if !current || ls.closed.Load() || ls.ctx == nil || ls.ctx.Err() != nil ||
+
+	// If ingest is held, then fetch nothing, so that no block-fetch goes out
+	// under a hold; its release discards the queue. The flag is read under
+	// chainsyncMutex, which the hold takes for its discard after setting it.
+	if !current || ls.NetworkIngestHeld() ||
+		ls.closed.Load() || ls.ctx == nil || ls.ctx.Err() != nil ||
 		ls.chainsyncBlockfetchReadyChan != nil ||
 		ls.blockfetchContinuationPending {
 		return

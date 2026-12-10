@@ -32,7 +32,6 @@ import (
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/node"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
-	"github.com/blinklabs-io/dingo/internal/settingsresolve"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/mithril"
@@ -530,7 +529,9 @@ Database Workers:
 		StringVar(&configFile, "config", "", "path to config file")
 	config.RegisterFlags(rootCmd)
 
-	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+	rootCmd.PersistentPreRunE = func(
+		cmd *cobra.Command, args []string,
+	) (retErr error) {
 		top := topLevelCommand(cmd)
 
 		// The informational commands (version, list, help, completion)
@@ -559,13 +560,17 @@ Database Workers:
 		// bare `dingo` resumes the network and storage mode it was created
 		// with. This must precede ApplyDefaults, Validate, and topology
 		// loading, all of which derive from Network.
-		if err := cfg.UpdateChainConfigs(func(
-			_ string, chainCfg *config.Config,
-		) error {
-			return settingsresolve.Apply(chainCfg)
-		}); err != nil {
+		startup, err := resolveStartupSettings(
+			cfg, effectiveRunMode(cmd, cfg), slog.Default(),
+		)
+		if err != nil {
 			return fmt.Errorf("resolving persisted node settings: %w", err)
 		}
+		defer func() {
+			if retErr != nil {
+				startup.shutdown(cmd.Context())
+			}
+		}()
 		// settingsresolve publishes the config it resolves. Named resolution
 		// visits children, so restore the aggregate process snapshot afterward.
 		config.PublishConfig(cfg)
@@ -657,7 +662,9 @@ Database Workers:
 			}
 		}
 
-		cmd.SetContext(config.WithContext(cmd.Context(), cfg))
+		cmd.SetContext(withStartupProbes(
+			config.WithContext(cmd.Context(), cfg), startup,
+		))
 		return nil
 	}
 

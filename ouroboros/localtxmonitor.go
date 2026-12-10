@@ -123,7 +123,7 @@ func (o *Ouroboros) localtxmonitorServerGetMempool(
 	if o.ledgerState == nil || o.mempool == nil {
 		return 0, 0, nil, errLocalTxMonitorUnavailable
 	}
-	tip := o.ledgerTip()
+	slot := o.localtxmonitorSnapshotSlot()
 	capacity := o.mempool.CapacityBytes()
 	if capacity < 0 || capacity > math.MaxUint32 {
 		return 0, 0, nil, fmt.Errorf(
@@ -142,9 +142,21 @@ func (o *Ouroboros) localtxmonitorServerGetMempool(
 			ReferenceScriptsBytes: mempoolTxs[i].ReferenceScriptsBytes,
 		}
 	}
-	return tip.Point.Slot, uint32(
+	return slot, uint32(
 		capacity,
 	), retTxs, nil // #nosec G115 -- range checked above
+}
+
+// localtxmonitorSnapshotSlot returns the slot a snapshot is taken at: the slot
+// after the ledger tip, or 0 at origin. The reference node reports the slot
+// its mempool ledger state is ticked to, which is this slot, and Dingo's
+// mempool validates transactions at it too.
+func (o *Ouroboros) localtxmonitorSnapshotSlot() uint64 {
+	tip := o.ledgerTip()
+	if tip.Point.Slot == 0 && len(tip.Point.Hash) == 0 {
+		return 0
+	}
+	return tip.Point.Slot + 1
 }
 
 // localtxmonitorServerAwaitMempool serves an Acquire sent while a snapshot is
@@ -196,7 +208,7 @@ func (o *Ouroboros) localtxmonitorServerAwaitMempool(
 			return ctx.Err()
 		case <-wake:
 		}
-		changed = o.ledgerTip().Point.Slot != slotNo
+		changed = o.localtxmonitorSnapshotSlot() != slotNo
 		if !changed {
 			current, _ := o.mempool.TransactionHashes(0)
 			changed = !slices.Equal(current, heldHashes)
@@ -213,7 +225,7 @@ func (o *Ouroboros) localtxmonitorHeldHashes(
 	slotNo uint64,
 	held []olocaltxmonitor.TxAndEraId,
 ) ([]string, bool) {
-	if o.ledgerTip().Point.Slot != slotNo {
+	if o.localtxmonitorSnapshotSlot() != slotNo {
 		return nil, true
 	}
 	current := o.mempool.Transactions()

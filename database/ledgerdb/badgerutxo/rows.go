@@ -16,6 +16,7 @@ package badgerutxo
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -548,6 +549,131 @@ func (s *Store) readJournalAfter(
 	return j, nil
 }
 
+// readJournalAfterPrefixes is readJournalAfter for each of prefixes, walking
+// the state journal after slot once for all of them: the journal after a slot
+// before an epoch boundary holds an entry for every account the boundary
+// credited, so a walk per prefix costs that many entries for each one. It
+// stops with ctx's error once ctx is done.
+func (s *Store) readJournalAfterPrefixes(
+	ctx context.Context,
+	txn *badger.Txn,
+	prefixes [][]byte,
+	slot uint64,
+) ([]journalAfter, error) {
+	out := make([]journalAfter, len(prefixes))
+	// owners finds the prefixes an entry's key is under with one lookup per
+	// distinct prefix length; sorted finds whether a tombstone's key is a
+	// prefix of one, which an entry under no prefix may still be.
+	owners := make(map[int]map[string][]int)
+	sorted := make([][]byte, 0, len(prefixes))
+	for i, p := range prefixes {
+		out[i] = journalAfter{restored: make(map[string]rowBefore)}
+		if owners[len(p)] == nil {
+			owners[len(p)] = make(map[string][]int)
+		}
+		owners[len(p)][string(p)] = append(owners[len(p)][string(p)], i)
+		sorted = append(sorted, p)
+	}
+	slices.SortFunc(sorted, bytes.Compare)
+	coversPrefix := func(pk []byte) bool {
+		i, _ := slices.BinarySearchFunc(sorted, pk, bytes.Compare)
+		return i < len(sorted) && bytes.HasPrefix(sorted[i], pk)
+	}
+	var under []int
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = []byte{StateJournalTag}
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	var walked uint
+	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+		if walked%journalCancelCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		walked++
+		s.journalEntriesVisited.Add(1)
+		k := it.Item().Key()
+		if len(k) < 10 {
+			continue
+		}
+		pk := k[9:]
+		under = under[:0]
+		for n, m := range owners {
+			if len(pk) >= n {
+				under = append(under, m[string(pk[:n])]...)
+			}
+		}
+		if len(under) == 0 && !coversPrefix(pk) {
+			continue
+		}
+		v, err := it.Item().ValueCopy(nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(v) < 1 {
+			return nil, errors.New(
+				"badgerutxo: malformed state journal entry",
+			)
+		}
+		if v[0] == tombstoneMark {
+			// readJournalAfter keeps a tombstone under or above its prefix.
+			for i, p := range prefixes {
+				if bytes.HasPrefix(pk, p) || bytes.HasPrefix(p, pk) {
+					out[i].tombstones = append(
+						out[i].tombstones, bytes.Clone(pk),
+					)
+				}
+			}
+			continue
+		}
+		for _, i := range under {
+			if _, seen := out[i].restored[string(pk)]; seen {
+				continue
+			}
+			out[i].restored[string(pk)] = rowBefore{v[1:], v[0] == 1}
+		}
+	}
+	return out, nil
+}
+
+// journalCancelCheckEvery is how many journal entries a cancellable walk
+// visits between checks of its context.
+const journalCancelCheckEvery = 1024
+
+// RowsAtPrefixes is RowsAt for each of prefixes in turn, calling fn with the
+// index of the prefix the row is under. It walks the state journal after slot
+// once for all of them, where RowsAt for each walks it once per prefix, and
+// not at all for no prefix. It returns ctx's error once ctx is done, checking
+// during the walk, before each prefix and after the last.
+func (s *Store) RowsAtPrefixes(
+	ctx context.Context,
+	prefixes [][]byte,
+	slot uint64,
+	fn func(i int, k, v []byte) error,
+) error {
+	if len(prefixes) == 0 {
+		return ctx.Err()
+	}
+	return s.view(func(txn *badger.Txn) error {
+		journals, err := s.readJournalAfterPrefixes(ctx, txn, prefixes, slot)
+		if err != nil {
+			return err
+		}
+		for i, p := range prefixes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err := rowsWithJournal(txn, p, nil, nil, journals[i],
+				func(k, v []byte) error { return fn(i, k, v) })
+			if err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+}
+
 // rowsAt calls fn, in key order, with every row under prefix as a rollback
 // to slot would leave it: a row's value before its first change after slot,
 // else its current value.
@@ -561,9 +687,19 @@ func (s *Store) rowsAt(
 	if err != nil {
 		return err
 	}
+	return rowsWithJournal(txn, prefix, from, to, j, fn)
+}
+
+// rowsWithJournal is rowsAt with the journal after the slot already read.
+func rowsWithJournal(
+	txn *badger.Txn,
+	prefix, from, to []byte,
+	j journalAfter,
+	fn func(k, v []byte) error,
+) error {
 	type row struct{ k, v []byte }
 	rows := make([]row, 0, len(j.restored))
-	err = eachBetween(txn, prefix, from, to, func(k, v []byte) error {
+	err := eachBetween(txn, prefix, from, to, func(k, v []byte) error {
 		if _, ok := j.restored[string(k)]; !ok && !j.tombstoned(k) {
 			rows = append(rows, row{k, v})
 		}

@@ -52,34 +52,6 @@ const cborTagSet = 258
 // sets with more entries get an indefinite-length header.
 const ledgerLengthThreshold = 23
 
-// tipQueryPoint returns the point a query reading state at the tip answers
-// for. A pinned point is answered only when it is the current tip, which is
-// what a reopened view names while the chain has not advanced; the live state
-// is then the state at that point.
-func (ls *LedgerState) tipQueryPoint(
-	txn ledgerdb.Txn,
-	at QueryPoint,
-	what string,
-) (QueryPoint, error) {
-	if !at.pinned() {
-		return at, nil
-	}
-	tip, err := ls.ledgerDB().GetTip(txn)
-	if err != nil {
-		return QueryPoint{}, fmt.Errorf("get chain tip: %w", err)
-	}
-	if tip.Point.Slot != at.Slot || !bytes.Equal(tip.Point.Hash, at.Hash) {
-		return QueryPoint{}, fmt.Errorf(
-			"%w: %s as of slot %d cannot be reconstructed -- it is read "+
-				"at the tip",
-			ErrHistoricalStateUnavailable,
-			what,
-			at.Slot,
-		)
-	}
-	return QueryPoint{}, nil
-}
-
 // epochBoundarySnapshot returns the epoch of the query point and the
 // governance boundary snapshot the boundary that opened it recorded, as the
 // chain stood at the point.
@@ -118,7 +90,7 @@ func (ls *LedgerState) epochBoundarySnapshot(
 }
 
 // queryShelleyConstitution answers GetConstitution with the constitution in
-// force at the tip.
+// force at the query point.
 func (ls *LedgerState) queryShelleyConstitution(
 	ctx context.Context,
 	at QueryPoint,
@@ -126,10 +98,11 @@ func (ls *LedgerState) queryShelleyConstitution(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	if _, err := ls.tipQueryPoint(txn, at, "the constitution"); err != nil {
+	at, err := ls.stateQueryPoint(txn, at)
+	if err != nil {
 		return nil, err
 	}
-	constitution, err := ls.govStateConstitution(txn)
+	constitution, err := ls.govStateConstitution(txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +335,7 @@ func (ls *LedgerState) queryShelleyRatifyState(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	at, err := ls.tipQueryPoint(txn, at, "the ratify state")
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +369,7 @@ func (ls *LedgerState) queryShelleyFuturePParams(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	at, err := ls.tipQueryPoint(txn, at, "the future protocol parameters")
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -617,63 +590,82 @@ func (ls *LedgerState) registeredDRepDelegators(
 	return out, nil
 }
 
-// accountDRepDelegators groups every registered account with a voting
-// delegation by its DRep, keeping the DReps in filter when it is not empty.
-// The registered accounts are listed as they stand, so a pinned point is
-// answered only at the tip.
+// accountDRepDelegators groups every account registered at the query point
+// with a voting delegation by its DRep, keeping the DReps in filter when it
+// is not empty.
 func (ls *LedgerState) accountDRepDelegators(
 	ctx context.Context,
 	filter []lcommon.Drep,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) ([]drepDelegators, error) {
-	if _, err := ls.tipQueryPoint(txn, at, "the DRep delegations"); err != nil {
-		return nil, err
-	}
-	refs, err := ls.ledgerDB().GetActiveAccountCredentials(txn)
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
 		return nil, err
 	}
 	byDRep := make(map[string]*drepDelegators)
-	for start := 0; start < len(refs); start += allDRepDelegatorsBatchSize {
-		batch := refs[start:min(start+allDRepDelegatorsBatchSize, len(refs))]
-		accounts, err := ls.ledgerDB().GetAccountsByCredential(
-			ctx, batch, false, txn,
-		)
+	add := func(ref models.StakeCredentialRef, account *models.Account) error {
+		if account == nil || account.DrepType > models.DrepTypeAlwaysNoConfidence {
+			return nil
+		}
+		drep := lcommon.Drep{Type: int(account.DrepType)} //nolint:gosec // at most 3
+		if account.DrepType <= models.DrepTypeScriptHash {
+			if len(account.Drep) == 0 {
+				return nil
+			}
+			drep.Credential = account.Drep
+		}
+		if len(filter) > 0 && !slices.ContainsFunc(filter, func(d lcommon.Drep) bool {
+			return sameDRep(d, drep)
+		}) {
+			return nil
+		}
+		credential, err := lcommon.NewBlake2b224Checked(ref.Key)
+		if err != nil {
+			return fmt.Errorf("drep delegator: %w", err)
+		}
+		key := string(append([]byte{byte(drep.Type & 0x3)}, drep.Credential...))
+		entry := byDRep[key]
+		if entry == nil {
+			entry = &drepDelegators{drep: drep}
+			byDRep[key] = entry
+		}
+		entry.delegators = append(entry.delegators, olocalstatequery.StakeCredential{
+			Tag:   uint64(ref.Tag),
+			Bytes: credential,
+		})
+		return nil
+	}
+	if at.pinned() {
+		err = ls.accountsAsOf(txn, at, func(account *models.Account) error {
+			if !account.Active {
+				return nil
+			}
+			return add(models.NewStakeCredentialRef(
+				account.CredentialTag, account.StakingKey,
+			), account)
+		})
 		if err != nil {
 			return nil, err
 		}
-		for _, ref := range batch {
-			account := accounts[ref.MapKey()]
-			if account == nil || account.DrepType > models.DrepTypeAlwaysNoConfidence {
-				continue
-			}
-			drep := lcommon.Drep{Type: int(account.DrepType)} //nolint:gosec // at most 3
-			if account.DrepType <= models.DrepTypeScriptHash {
-				if len(account.Drep) == 0 {
-					continue
-				}
-				drep.Credential = account.Drep
-			}
-			if len(filter) > 0 && !slices.ContainsFunc(filter, func(d lcommon.Drep) bool {
-				return sameDRep(d, drep)
-			}) {
-				continue
-			}
-			credential, err := lcommon.NewBlake2b224Checked(ref.Key)
+	} else {
+		refs, err := ls.ledgerDB().GetActiveAccountCredentials(txn)
+		if err != nil {
+			return nil, err
+		}
+		for start := 0; start < len(refs); start += allDRepDelegatorsBatchSize {
+			batch := refs[start:min(start+allDRepDelegatorsBatchSize, len(refs))]
+			accounts, err := ls.ledgerDB().GetAccountsByCredential(
+				ctx, batch, false, txn,
+			)
 			if err != nil {
-				return nil, fmt.Errorf("drep delegator: %w", err)
+				return nil, err
 			}
-			key := string(append([]byte{byte(drep.Type & 0x3)}, drep.Credential...))
-			entry := byDRep[key]
-			if entry == nil {
-				entry = &drepDelegators{drep: drep}
-				byDRep[key] = entry
+			for _, ref := range batch {
+				if err := add(ref, accounts[ref.MapKey()]); err != nil {
+					return nil, err
+				}
 			}
-			entry.delegators = append(entry.delegators, olocalstatequery.StakeCredential{
-				Tag:   uint64(ref.Tag),
-				Bytes: credential,
-			})
 		}
 	}
 	out := make([]drepDelegators, 0, len(byDRep))

@@ -37,6 +37,8 @@ type TranslationError struct {
 	InlineDatumInput  lcommon.TransactionInput
 	InlineDatumOutput *uint32
 	Err               error
+	// first is the failing redeemer the node's collect step reaches first.
+	first lcommon.RedeemerKey
 }
 
 func (e *TranslationError) Error() string { return e.Err.Error() }
@@ -88,12 +90,21 @@ func translationDetail(
 		}
 		switch redeemerScript(scriptInputs.scripts, redeemer.purpose.ScriptHash()).(type) {
 		case lcommon.PlutusV1Script:
-			detail.Redeemers++
 		case lcommon.PlutusV2Script:
-			if donation {
-				detail.Redeemers++
+			if !donation {
+				continue
 			}
+		default:
+			continue
 		}
+		key := lcommon.RedeemerKey{
+			Tag:   redeemer.redeemer.Tag,
+			Index: redeemer.redeemer.Index,
+		}
+		if detail.Redeemers == 0 || collectOrderLess(key, detail.first) {
+			detail.first = key
+		}
+		detail.Redeemers++
 	}
 	if detail.Redeemers == 0 {
 		return err
@@ -164,4 +175,30 @@ func isTranslationFailure(err error) bool {
 	}
 	_, ok := errors.AsType[lcommon.InlineDatumsNotSupportedError](err)
 	return ok
+}
+
+// collectOrderLess reports whether collectPlutusScriptsWithContext reaches
+// the script of redeemer a before that of b: it follows getConwayScriptsNeeded
+// (Conway/UTxO.hs), which lists spending, withdrawal, certificate, minting,
+// voting and proposing scripts, each in redeemer index order.
+func collectOrderLess(a, b lcommon.RedeemerKey) bool {
+	rank := func(tag lcommon.RedeemerTag) int {
+		if rank, ok := collectTagOrder[tag]; ok {
+			return rank
+		}
+		return int(tag)
+	}
+	if rank(a.Tag) != rank(b.Tag) {
+		return rank(a.Tag) < rank(b.Tag)
+	}
+	return a.Index < b.Index
+}
+
+var collectTagOrder = map[lcommon.RedeemerTag]int{
+	lcommon.RedeemerTagSpend:     0,
+	lcommon.RedeemerTagReward:    1,
+	lcommon.RedeemerTagCert:      2,
+	lcommon.RedeemerTagMint:      3,
+	lcommon.RedeemerTagVoting:    4,
+	lcommon.RedeemerTagProposing: 5,
 }

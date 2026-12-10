@@ -350,6 +350,52 @@ func TestEndorsementAndAdoption(t *testing.T) {
 	assert.Equal(t, v0, state.Tick(testConfig, 99).AdoptedVersion())
 }
 
+// TestMaxBlockSizeBound pins the Byron block size bound a fetched block is
+// checked against before it is decoded: a held candidate can raise it, and an
+// adoption that lowers the limit does not, since a fork that left the chain
+// before that adoption is still governed by the larger limit.
+func TestMaxBlockSizeBound(t *testing.T) {
+	t.Parallel()
+	delegates := newDelegates(t, 7)
+	env := testEnv(delegates)
+	state, _ := newCandidateState(t, delegates, env)
+	require.True(t, state.Complete())
+	withCandidateMaxBlock := func(size int64) State {
+		ret := state.clone()
+		params := ret.candidates[0].Params.Clone()
+		params.MaxBlockSize = big.NewInt(size)
+		ret.candidates[0].Params = params
+		return ret
+	}
+	genesis := testGenesisParams().MaxBlockSize
+
+	assert.Equal(t, 0, genesis.Cmp(state.MaxBlockSizeBound()))
+	raised := withCandidateMaxBlock(3_000_000)
+	assert.Equal(t, int64(3_000_000), raised.MaxBlockSizeBound().Int64())
+	adopted := raised.Tick(testConfig, 100)
+	require.Empty(t, adopted.candidates)
+	assert.Equal(t, int64(3_000_000), adopted.MaxBlockSizeBound().Int64())
+
+	lowered := withCandidateMaxBlock(1_000_000).Tick(testConfig, 100)
+	require.Equal(t, int64(1_000_000), lowered.AdoptedParams().MaxBlockSize.Int64())
+	assert.Equal(t, 0, genesis.Cmp(lowered.MaxBlockSizeBound()))
+
+	fromTrustedStart := NewState(
+		testGenesisParams(),
+	).Advance(4_492_799, 4_490_510)
+	assert.Nil(t, fromTrustedStart.MaxBlockSizeBound())
+}
+
+// TestNewStateOwnsGenesisBlockSize pins that the bound does not follow a
+// later change to the caller's genesis parameters.
+func TestNewStateOwnsGenesisBlockSize(t *testing.T) {
+	t.Parallel()
+	params := testGenesisParams()
+	state := NewState(params)
+	params.MaxBlockSize.SetInt64(1)
+	assert.Equal(t, int64(2_000_000), state.MaxBlockSizeBound().Int64())
+}
+
 func TestShelleyTransitionEpoch(t *testing.T) {
 	t.Parallel()
 	delegates := newDelegates(t, 7)

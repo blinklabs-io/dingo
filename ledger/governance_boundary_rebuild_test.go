@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -609,6 +610,69 @@ func TestRebuildGovernanceBoundarySnapshotDRepExpiryRenewed(t *testing.T) {
 
 	sc := newDRepRebuildScenario(t, drepScenarioOptions{renewLapsed: true})
 	require.NotEmpty(t, sc.rows[0].Ratified)
+	requireRebuiltRowsMatchLive(t, sc)
+}
+
+// TestRebuildGovernanceBoundarySnapshotVoteChangedAfterBoundary changes a
+// DRep's vote after the first boundary. The first row must record the vote
+// as the boundary found it, and the replayed boundary must record the same.
+func TestRebuildGovernanceBoundarySnapshotVoteChangedAfterBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	voter := repeatByte(28, 0xd1)
+	var proposalID uint
+	sc := newRebuildScenarioWith(t, rebuildOptions{
+		prepare: func(
+			t *testing.T,
+			f *treasuryRolloverFixture,
+			withdrawal *models.GovernanceProposal,
+		) {
+			proposalID = withdrawal.ID
+			addDRepVote(
+				t, f, withdrawal, voter, models.VoteYes,
+				f.currentEpoch.StartSlot+30,
+			)
+		},
+		afterBoundary: func(
+			t *testing.T,
+			f *treasuryRolloverFixture,
+			i int,
+			epoch models.Epoch,
+		) {
+			if i != 0 {
+				return
+			}
+			changed := epoch.StartSlot + 40
+			fxBlock(t, f.ls,
+				ocommon.NewPoint(changed, repeatByte(32, 0xc7)),
+				func(ldb ledgerdb.LedgerDB, txn ledgerdb.Txn) error {
+					return ldb.SetGovernanceVote(
+						context.Background(), &models.GovernanceVote{
+							ProposalID:      proposalID,
+							VoterType:       models.VoterTypeDRep,
+							VoterCredential: voter,
+							Vote:            models.VoteNo,
+							AddedSlot:       f.currentEpoch.StartSlot + 30,
+							VoteUpdatedSlot: &changed,
+						}, txn,
+					)
+				},
+			)
+		},
+	})
+	votes := recordedProposalVotes(sc.rows[0].ProposalVotes)[govKey(
+		sc.withdrawal.TxHash, sc.withdrawal.ActionIndex,
+	)]
+	var drepVote *models.GovernanceVote
+	for _, vote := range votes {
+		if vote.VoterType == models.VoterTypeDRep {
+			drepVote = vote
+		}
+	}
+	require.NotNil(t, drepVote)
+	require.Equal(t, uint8(models.VoteYes), drepVote.Vote)
 	requireRebuiltRowsMatchLive(t, sc)
 }
 

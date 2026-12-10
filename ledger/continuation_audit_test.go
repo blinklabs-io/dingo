@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
@@ -1408,6 +1410,134 @@ func TestContinuationAuditCarriesAPermanentEndorserHole(t *testing.T) {
 				"cross-fork continuation audit inconclusive: certified endorser block not fetched yet",
 			)
 			assert.Equal(t, float64(60), record["block_slot"])
+		})
+	}
+}
+
+// stageAuditTxIndex indexes the transaction with hash as applied in the block
+// at point, as the block loop does once the block's transaction commits.
+func stageAuditTxIndex(
+	t *testing.T,
+	ls *LedgerState,
+	point ocommon.Point,
+	hash []byte,
+) {
+	t.Helper()
+	require.NoError(t, ls.db.Transaction(context.Background(), true).Do(
+		func(txn *database.Txn) error {
+			ls.stageTxIndex(dbadapter.Txn(txn), hash, point, 0, 6, true)
+			ls.stageUtxoSet(dbadapter.Txn(txn), &point)
+			return nil
+		},
+	))
+}
+
+// TestContinuationAuditIgnoresInputsOfAppliedTransactions covers a block the
+// ledger applies between its insertion into the chain, which wakes the ledger's
+// chain iterator, and the audit that runs right after. By then the ledger has
+// consumed the spent output and the transaction index holds the spender, but not
+// the producer when it predates a Mithril snapshot. The audit must not report
+// that input. The same input is still a missing producer when the spender was
+// not applied, was applied in another block, or was applied while strict UTxO
+// validation was off, which lets the ledger skip an input it cannot find.
+func TestContinuationAuditIgnoresInputsOfAppliedTransactions(t *testing.T) {
+	t.Parallel()
+
+	const (
+		notApplied = iota
+		appliedInBlock
+		appliedElsewhere
+	)
+	tests := []struct {
+		name    string
+		applied int
+		strict  bool
+		missing float64
+	}{
+		{name: "applied spender", applied: appliedInBlock, strict: true},
+		{
+			name:    "unapplied spender",
+			applied: notApplied,
+			strict:  true,
+			missing: 1,
+		},
+		{
+			name:    "spender applied in another block",
+			applied: appliedElsewhere,
+			strict:  true,
+			missing: 1,
+		},
+		{
+			name:    "spender applied without strict UTxO validation",
+			applied: appliedInBlock,
+			strict:  false,
+			missing: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLeiosAuditFixture(t)
+			f.ls.db.Config().StrictUtxoValidation = tc.strict
+			f.ls.armContinuationAudit(
+				context.Background(), f.ancestorTip.Point, "test rollback",
+			)
+			input := mustSpliceAuditInput(
+				t, testHashBytes(tc.name+"-pre-snapshot-producer"), 0,
+			)
+			tx := mustSpliceAuditTx(
+				t,
+				testHashBytes(tc.name+"-tx"),
+				[]lcommon.TransactionInput{input},
+			)
+			body := &spliceAuditBlock{
+				slot: 50,
+				hash: lcommon.NewBlake2b256(testHashBytes(tc.name + "-block")),
+				txs:  []lcommon.Transaction{tx},
+			}
+			point := ocommon.NewPoint(body.slot, body.hash.Bytes())
+			switch tc.applied {
+			case appliedInBlock:
+				stageAuditTxIndex(t, f.ls, point, tx.Hash().Bytes())
+			case appliedElsewhere:
+				stageAuditTxIndex(
+					t,
+					f.ls,
+					ocommon.NewPoint(
+						body.slot,
+						testHashBytes(tc.name+"-other-block"),
+					),
+					tx.Hash().Bytes(),
+				)
+			}
+			f.ls.auditContinuationBlock(BlockfetchEvent{
+				ConnectionId: f.connId,
+				Block:        body,
+				Point:        point,
+			}, true)
+			assert.Equal(
+				t,
+				tc.missing,
+				promtestutil.ToFloat64(
+					f.ls.metrics.continuationAuditOutcomes.WithLabelValues(
+						continuationAuditResultMissingProducer,
+					),
+				),
+			)
+			assert.Equal(
+				t,
+				tc.missing,
+				promtestutil.ToFloat64(f.ls.metrics.continuationInputUnresolved),
+			)
+			assert.Equal(
+				t,
+				1-tc.missing,
+				promtestutil.ToFloat64(
+					f.ls.metrics.continuationAuditOutcomes.WithLabelValues(
+						continuationAuditResultClean,
+					),
+				),
+			)
 		})
 	}
 }

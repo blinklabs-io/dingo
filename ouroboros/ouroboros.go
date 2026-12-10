@@ -261,6 +261,11 @@ type Ouroboros struct {
 	// decoder runs. Nil derives them from ledgerState. Tests override it
 	// without a LedgerState.
 	decodeLimits func(txType uint) peerDecodeLimits
+	// declaredBodySize and byronBlockSizeLimit bound a fetched block before
+	// it is decoded. Nil reads them from ledgerState. Tests override them
+	// without a LedgerState.
+	declaredBodySize    func(hash []byte) (uint64, bool)
+	byronBlockSizeLimit func(boundary bool) (uint64, bool)
 	// leiosImmutableSlot returns the slot of the selected chain's immutable
 	// point, k blocks behind the applied tip. found is false while the chain is
 	// too short to have one. It is nil without a ledger, which disables every

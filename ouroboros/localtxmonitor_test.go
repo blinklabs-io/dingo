@@ -110,12 +110,37 @@ func TestLocaltxmonitorServerGetMempoolListsTransactions(t *testing.T) {
 		olocaltxmonitor.CallbackContext{},
 	)
 	require.NoError(t, err)
-	require.Equal(t, uint64(77), slot)
+	require.Equal(t, uint64(78), slot)
 	require.Len(t, txs, len(fixtures))
 	for i, fixture := range fixtures {
 		assert.Equal(t, uint(txsubmissionRelayTestEraId), txs[i].EraId)
 		assert.Equal(t, fixture.body, txs[i].Tx)
 	}
+}
+
+// TestLocaltxmonitorServerGetMempoolReportsSlotAfterTip proves the snapshot
+// slot is the one the reference mempool is ticked to: the slot after the
+// ledger tip, or 0 while the ledger is at origin.
+func TestLocaltxmonitorServerGetMempoolReportsSlotAfterTip(t *testing.T) {
+	t.Parallel()
+
+	o, _ := newTxSubmissionTestOuroboros(t)
+	installTestLedger(o, newTestLedgerState(t))
+	require.Empty(t, o.ledgerTip().Point.Hash, "the ledger must start at origin")
+	slot, _, _, err := o.localtxmonitorServerGetMempool(
+		olocaltxmonitor.CallbackContext{},
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), slot, "snapshot slot at origin")
+
+	publishTestAppliedTip(t, testLedgerState(t, o), ochainsync.Tip{
+		Point: ocommon.NewPoint(130116088, bytes.Repeat([]byte{8}, 32)),
+	})
+	slot, _, _, err = o.localtxmonitorServerGetMempool(
+		olocaltxmonitor.CallbackContext{},
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(130116089), slot, "snapshot slot after the tip")
 }
 
 // TestLocaltxmonitorServerGetMempoolRequiresDependencies covers the
@@ -398,6 +423,56 @@ func TestLocaltxmonitorProtocol_AwaitAcquireEndsWhenConnectionCloses(
 		testutil.AsyncWait,
 		"the wait must end and unsubscribe when the connection closes",
 	)
+}
+
+// TestLocaltxmonitorServerAwaitMempoolPastOrigin proves a snapshot taken
+// past origin, whose slot is the one after the tip, is not judged stale while
+// the tip and mempool stay as they were, and that a mempool change still ends
+// the wait.
+func TestLocaltxmonitorServerAwaitMempoolPastOrigin(t *testing.T) {
+	t.Parallel()
+
+	o, bus := newLocaltxmonitorAwaitTestOuroboros(t)
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(130116137, bytes.Repeat([]byte{9}, 32)),
+		BlockNumber: 1,
+	}
+	setTestLedgerTip(t, o, tip)
+	fixtures := txsubmissionTestFixtures(t)
+	addTxSubmissionTestFixtures(t, o.mempool, fixtures[0])
+	slot, _, held, err := o.localtxmonitorServerGetMempool(
+		olocaltxmonitor.CallbackContext{},
+	)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- o.localtxmonitorServerAwaitMempool(
+			t.Context(), olocaltxmonitor.CallbackContext{}, slot, held,
+		)
+	}()
+	testutil.WaitForCondition(
+		t,
+		func() bool { return len(done) > 0 || localtxmonitorAwaiting(bus) },
+		testutil.AsyncWait,
+		"the wait neither returned nor started",
+	)
+	bus.Publish(ledger.TipEventType, event.NewEvent(
+		ledger.TipEventType,
+		ledger.TipEvent{Tip: tip},
+	))
+	require.Never(
+		t,
+		func() bool { return len(done) > 0 },
+		100*time.Millisecond,
+		10*time.Millisecond,
+		"an unchanged snapshot past origin must keep waiting",
+	)
+
+	addTxSubmissionTestFixtures(t, o.mempool, fixtures[1])
+	require.NoError(t, testutil.RequireReceive(
+		t, done, testutil.AsyncWait, "the wait after a mempool change",
+	))
 }
 
 // TestLocaltxmonitorServerAwaitMempoolKeepsPublishersMoving holds the mempool

@@ -26,6 +26,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
@@ -1033,4 +1034,73 @@ func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, total)
 	assert.Empty(t, poolStakes)
+}
+
+// A settled epoch's totals cannot change, so the summary reuses them rather
+// than re-aggregate every block, transaction and output of the epoch on each
+// request. The immutable point is set at slot 100000: epoch 0 (slots 0-86399)
+// ends before it and is settled, epoch 1 (slots 86400-172799) does not. A
+// block and a transaction added to each epoch after the first read stand for
+// rows a settled epoch cannot gain; only the unsettled epoch shows them.
+func TestNodeAdapterEpochReusesSettledEpochActivity(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.immutablePoint = func(context.Context) (ocommon.Point, bool, error) {
+		return ocommon.Point{Slot: 100000, Hash: fill32(0xab)}, true, nil
+	}
+
+	settled, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	recent, err := fx.adapter.Epoch(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "35", recent.Fees)
+	assert.Equal(t, 3, recent.BlockCount)
+	assert.Equal(t, 3, recent.TxCount)
+	settledBlocks, settledTxs := settled.BlockCount, settled.TxCount
+
+	addEpochActivity(t, fx, 0x60, 50000, 3)
+	addEpochActivity(t, fx, 0x61, 120000, 4)
+
+	settled, err = fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "0", settled.Fees, "a settled epoch is not re-aggregated")
+	assert.Equal(t, "0", settled.Output)
+	assert.Equal(t, settledBlocks, settled.BlockCount)
+	assert.Equal(t, settledTxs, settled.TxCount)
+	recent, err = fx.adapter.Epoch(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "39", recent.Fees, "an unsettled epoch is re-read")
+	assert.Equal(t, 4, recent.BlockCount)
+	assert.Equal(t, 4, recent.TxCount)
+}
+
+// Without an immutable point nothing is settled, so every epoch is read.
+func TestNodeAdapterEpochWithoutImmutablePointRereadsActivity(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.immutablePoint = func(context.Context) (ocommon.Point, bool, error) {
+		return ocommon.Point{}, false, nil
+	}
+	_, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	addEpochActivity(t, fx, 0x62, 50000, 3)
+	settled, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "3", settled.Fees)
+}
+
+// addEpochActivity adds a block and a transaction paying fee at slot.
+func addEpochActivity(t *testing.T, fx *epochFixture, hash byte, slot uint64, fee types.Uint64) {
+	t.Helper()
+	insertAdapterTransaction(t, fx.raw, &models.Transaction{
+		Hash: fill32(hash), Slot: slot, Valid: true, Fee: fee,
+		Outputs: []models.Utxo{{TxId: fill32(hash), Amount: 10}},
+	})
+	_, err := fx.raw.Exec(
+		`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, ?, FALSE)`,
+		fill32(hash), fill32(0x00), slot,
+	)
+	require.NoError(t, err)
 }

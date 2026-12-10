@@ -432,7 +432,13 @@ Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
 closure may contribute ledger effects. Pending work and rollback handling
 must preserve the association between an endorser block and the ranking
-chain that made it applicable.
+chain that made it applicable. A voting manager keeps its local signing
+history independently of rollback-pruned vote and certificate state, so
+rollback cannot reopen an election for a competing local vote.
+
+Before voting, the ledger bounds the complete ordered closure against the whole
+protocol capacity of the announcing ledger view, using the same capacity
+validation as local forging.
 
 Leios storage and committee state have their own ownership, but transaction
 execution still uses the ledger's ordered state transition path. Protocol

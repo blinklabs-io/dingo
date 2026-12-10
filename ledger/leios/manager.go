@@ -136,6 +136,8 @@ const (
 	// already emitted. Expected -- an announcement is armed from the header
 	// and again when the block applies.
 	voteNotEmittedDuplicate = "duplicate"
+	// Rollback cannot reopen an election in which this node emitted a vote.
+	voteNotEmittedRoundConcluded = "round_concluded"
 	// voteNotEmittedNoKey: local vote emission is not configured (no pool
 	// key hash or no signing key).
 	voteNotEmittedNoKey = "no_key"
@@ -181,6 +183,7 @@ const (
 // can be materialized at startup.
 var voteNotEmittedReasons = []string{
 	voteNotEmittedDuplicate,
+	voteNotEmittedRoundConcluded,
 	voteNotEmittedNoKey,
 	voteNotEmittedSlotWindow,
 	voteNotEmittedLateHeader,
@@ -634,7 +637,10 @@ type VoteManager struct {
 	validatedAnnouncements map[lcommon.Blake2b256]validatedAnnouncementRecord
 	announcementArrivals   map[lcommon.Blake2b256]announcementArrivalRecord
 	votedAnnouncements     map[lcommon.Blake2b256]struct{}
-	pendingVotes           map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote
+	// Local signing history survives rollback and TTL pruning. Remembering
+	// only the newest emitted election bounds it to that committee's seats.
+	lastLocalVote *localVoteHistory
+	pendingVotes  map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote
 	// discardedArrivals is when the chain last discarded each header's
 	// announcement or arrival stamp. An arrival report received before then
 	// belongs to the discarded admission and is ignored; see
@@ -2577,6 +2583,19 @@ func (m *VoteManager) insertVote(
 					return false
 				}
 			}
+			seatVoted := false
+			if last := m.lastLocalVote; last != nil && last.slot == vote.slotNo {
+				_, seatVoted = last.seats[vote.voterId]
+			}
+			if m.localVoteRoundConcludedLocked(
+				vote.slotNo, announcingRbHash,
+			) || seatVoted {
+				if expectedVoting != nil {
+					expectedVoting.rejection = voteNotEmittedRoundConcluded
+				}
+				m.mu.Unlock()
+				return false
+			}
 			// A key set votes for several seats of one announcement, so
 			// the first committed seat must not refuse the others; the
 			// per-seat dedup against voteRecords below still holds.
@@ -2642,6 +2661,13 @@ func (m *VoteManager) insertVote(
 	}
 	if originConn == "" && announcingRbHash != (lcommon.Blake2b256{}) {
 		m.votedAnnouncements[announcingRbHash] = struct{}{}
+		if m.lastLocalVote == nil || vote.slotNo > m.lastLocalVote.slot {
+			m.lastLocalVote = &localVoteHistory{
+				slot: vote.slotNo, rbHash: announcingRbHash,
+				seats: make(map[uint64]struct{}),
+			}
+		}
+		m.lastLocalVote.seats[vote.voterId] = struct{}{}
 	}
 	m.voteRecords[voteId] = voteRecord{
 		ebHash:           vote.ebHash,
@@ -3199,6 +3225,22 @@ func (m *VoteManager) declineLocalVote(
 	)
 }
 
+type localVoteHistory struct {
+	slot   uint64
+	rbHash lcommon.Blake2b256
+	seats  map[uint64]struct{}
+}
+
+// localVoteRoundConcludedLocked refuses an older election or a competing
+// announcement in the newest election this node voted in. Callers hold mu.
+func (m *VoteManager) localVoteRoundConcludedLocked(
+	slot uint64, rbHash lcommon.Blake2b256,
+) bool {
+	last := m.lastLocalVote
+	return last != nil && (slot < last.slot ||
+		(slot == last.slot && rbHash != last.rbHash))
+}
+
 // localVoteCandidate is one committee seat this node may vote for with one
 // of its keys.
 type localVoteCandidate struct {
@@ -3262,9 +3304,14 @@ func (m *VoteManager) prepareLocalVote(
 	keySet := slices.Clone(m.votingKeys)
 	keySetGeneration := m.votingKeysGeneration
 	_, alreadyVoted := m.votedAnnouncements[rbHash]
+	concluded := m.localVoteRoundConcludedLocked(record.slot, rbHash)
 	m.mu.Unlock()
 	if alreadyVoted {
 		m.noteVoteNotEmitted(voteNotEmittedDuplicate)
+		return localVotePlan{}, false
+	}
+	if concluded {
+		m.noteVoteNotEmitted(voteNotEmittedRoundConcluded)
 		return localVotePlan{}, false
 	}
 	poolBound := len(votingPool) != 0 && votingKey != nil
@@ -3764,7 +3811,8 @@ func (m *VoteManager) registerReplacementHeaderSubscription(
 // two are delivered on independent channels, so neither may depend on running
 // before the other; both are therefore idempotent, and handleRollback is
 // additionally sequence-guarded so it cannot undo what this handler has
-// already let through.
+// already let through. Local signing history is independent of both sweeps:
+// neither rollback nor expiry makes an emitted vote safe to contradict.
 func (m *VoteManager) handleChainHeaderInvalidation(
 	evt chain.ChainHeaderInvalidationEvent,
 ) {
@@ -4354,8 +4402,7 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 	// fork headers. Everything below is keyed by slot, and the replacement
 	// chain occupies the same slots, so an unguarded sweep would delete the
 	// replacement chain's announcement, its vote, its tally and its dedup
-	// record, leaving the node unable to re-vote for a slot it had already
-	// voted on correctly.
+	// record, losing serving and certificate inputs for a surviving vote.
 	//
 	// Protect exactly the state whose announcement the header stream armed
 	// after this rollback. An unsequenced rollback (Seq 0) supersedes

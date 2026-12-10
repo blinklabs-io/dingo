@@ -1100,12 +1100,16 @@ func TestRecoverRollbackIntentAdvancesRollbackGeneration(t *testing.T) {
 	require.NoError(t, persistRollbackIntent(
 		ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
 	))
-	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
-	require.True(t, ls.blockfetchBatchStillCurrent())
+	before := ls.chainRollbackGeneration.Load()
 
 	require.NoError(t, ls.recoverRollbackIntent(ctx))
-	require.False(
-		t, ls.blockfetchBatchStillCurrent(),
-		"a batch requested before the recovery rewind must be stale",
+
+	// The rewind also advances the chain's block-withdrawal generation, which
+	// would make a batch stale on its own, so the rollback generation is
+	// checked directly: it is what refuses a batch whose stamp predates the
+	// rewind on every path, including rewinds that remove no block.
+	require.Greater(
+		t, ls.chainRollbackGeneration.Load(), before,
+		"recovering a rollback intent must advance the rollback generation",
 	)
 }

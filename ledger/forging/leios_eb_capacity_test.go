@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
@@ -400,4 +401,22 @@ func TestMissingEBCapacityStillForgesRankingBlock(t *testing.T) {
 		"missing EB capacity must not lose the ranking block",
 	)
 	require.Zero(t, validator.validateCalls)
+}
+
+func TestLeiosPeerCapacityRequiresDijkstraParameters(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		pparams lcommon.ProtocolParameters
+	}{
+		{name: "nil"},
+		{name: "typed nil", pparams: (*dijkstra.DijkstraProtocolParameters)(nil)},
+		{name: "Conway", pparams: &conway.ConwayProtocolParameters{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewLeiosEBCapacityValidator(tc.pparams)
+			require.ErrorIs(t, err, eras.ErrIncompatibleProtocolParams)
+		})
+	}
 }

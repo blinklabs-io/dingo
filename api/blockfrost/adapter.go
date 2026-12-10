@@ -185,6 +185,15 @@ type NodeAdapter struct {
 	// calidusKeys caches each pool's selected Calidus key registration per
 	// tip point.
 	calidusKeys tipCache[map[string]calidusRegistration]
+	// immutablePoint, when set, replaces the ledger's immutable point; tests
+	// use it to fix the settled slot.
+	immutablePoint func(context.Context) (ocommon.Point, bool, error)
+	// assetList holds the asset count and listed quantities at a slot no
+	// rollback can reach.
+	assetList assetListBase
+	// epochActivity caches the block and transaction totals of epochs no
+	// rollback can reach.
+	epochActivity epochActivityCache
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
@@ -5268,6 +5277,9 @@ func (a *NodeAdapter) TransactionSubmit(
 ) (string, error) {
 	if a.submitter == nil {
 		return "", ErrMempoolUnavailable
+	}
+	if err := mempool.CheckSubmittedTxSize(a.submitter, txCbor); err != nil {
+		return "", &TransactionRejectedError{Cause: err}
 	}
 	txType, err := safedecode.TransactionType(txCbor)
 	if err != nil {
