@@ -599,6 +599,10 @@ func TestValidateTxConwayReportsUndelegatedWithdrawalsWithAccountFailures(
 			account: account(0xe0, registered), amount: 1_000_000,
 			major: 11, incomplete: true, undeleg: true,
 		},
+		"registered account, whole balance": {
+			account: account(0xe0, registered), amount: 500_000_000,
+			major: 11, undeleg: true,
+		},
 		"mainnet form of a registered account, partial amount": {
 			account: account(0xe1, registered), amount: 1_000_000,
 			major: 11, missing: true, undeleg: true,
