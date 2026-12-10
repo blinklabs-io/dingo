@@ -235,8 +235,12 @@ func ValidateTxConway(
 		if detail == nil {
 			continue
 		}
+		rank := conwayRuleRank(validationRule.index)
+		if _, ok := errors.AsType[*TranslationError](detail); ok {
+			rank = collectErrorsRank()
+		}
 		failures = append(failures, rankedRuleFailure{
-			rank: conwayRuleRank(validationRule.index),
+			rank: rank,
 			err: fmt.Errorf(
 				"conway utxo validation rule %d: %w",
 				validationRule.index,
@@ -248,6 +252,7 @@ func ValidateTxConway(
 			),
 		})
 	}
+	failures = missingRedeemerFailures(failures)
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
 		failures = append(failures, failure)
 	}
@@ -812,6 +817,27 @@ func validateConwayRequiredPlutusRedeemers(
 	assetMint lcommon.MultiAsset[lcommon.MultiAssetTypeMint],
 	redeemers lcommon.TransactionWitnessRedeemers,
 ) error {
+	errs := conwayRequiredPlutusRedeemerErrors(
+		tx, scriptInputs, inputs, assetMint, redeemers,
+	)
+	if len(errs) == 0 {
+		return nil
+	}
+	return errs[0]
+}
+
+// conwayRequiredPlutusRedeemerErrors checks every script purpose of the
+// transaction for its script and, when that is a Plutus script, its
+// redeemer. It returns one failure per purpose that fails, in the order
+// validateConwayRequiredPlutusRedeemers reports the first of them.
+func conwayRequiredPlutusRedeemerErrors(
+	tx lcommon.Transaction,
+	scriptInputs conwayScriptInputs,
+	inputs []lcommon.TransactionInput,
+	assetMint lcommon.MultiAsset[lcommon.MultiAssetTypeMint],
+	redeemers lcommon.TransactionWitnessRedeemers,
+) []error {
+	var errs []error
 	present := make(map[lcommon.RedeemerKey]struct{})
 	if redeemers != nil {
 		for redeemerKey := range redeemers.Iter() {
@@ -851,7 +877,15 @@ func validateConwayRequiredPlutusRedeemers(
 		if item == nil {
 			return missing
 		}
-		return &MissingRedeemerError{Tag: key.Tag, Item: item, Err: missing}
+		return &MissingRedeemerError{
+			Purposes: []RedeemerPurpose{{
+				Tag:        key.Tag,
+				Index:      key.Index,
+				Item:       item,
+				ScriptHash: scriptHash,
+			}},
+			Err: missing,
+		}
 	}
 	for idx, input := range inputs {
 		utxo, ok := scriptInputs.resolvedInputsMap[input.String()]
@@ -871,7 +905,7 @@ func validateConwayRequiredPlutusRedeemers(
 			script.ScriptPurposeSpending{Input: utxo},
 			[]any{input.Id().Bytes(), input.Index()},
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	policies := assetMint.Policies()
@@ -888,7 +922,7 @@ func validateConwayRequiredPlutusRedeemers(
 			script.ScriptPurposeMinting{PolicyId: policy},
 			policy.Bytes(),
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	for idx, cert := range tx.Certificates() {
@@ -907,7 +941,7 @@ func validateConwayRequiredPlutusRedeemers(
 			},
 			rawItem(cert.Cbor()),
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	withdrawalAddrs := sortedConwayWithdrawalAddresses(tx.Withdrawals())
@@ -927,7 +961,7 @@ func validateConwayRequiredPlutusRedeemers(
 			},
 			addressItem(addr),
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	voters := sortedConwayVoters(tx.VotingProcedures())
@@ -944,7 +978,7 @@ func validateConwayRequiredPlutusRedeemers(
 			script.ScriptPurposeVoting{Voter: *voter},
 			[]any{voter.Type, bytes.Clone(voter.Hash[:])},
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	encodedProposals := txBodyProposalProcedures(tx)
@@ -964,10 +998,10 @@ func validateConwayRequiredPlutusRedeemers(
 			},
 			proposalItem(encodedProposals, idx),
 		); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errs
 }
 
 func conwayCertificateRequiresScriptRedeemer(

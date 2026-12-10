@@ -527,6 +527,162 @@ func TestValidateTxConwayReportsOtherNetworkWithdrawalMissing(t *testing.T) {
 	assert.Equal(t, 1, count)
 }
 
+// drepLedgerState answers the DRep delegation query the PV10/PV11
+// withdrawal rule asks; a credential absent from delegated has none.
+type drepLedgerState struct {
+	*mockLedgerState
+	delegated map[lcommon.Blake2b224]bool
+}
+
+func (m *drepLedgerState) DRepDelegation(
+	cred lcommon.Credential,
+) (*lcommon.Drep, error) {
+	if !m.delegated[cred.Credential] {
+		return nil, nil
+	}
+	return &lcommon.Drep{Type: lcommon.DrepTypeAbstain}, nil
+}
+
+// validateTxConwayWithdrawals returns the one WithdrawalsError ValidateTxConway
+// reports, failing when a withdrawal failure is reported outside it.
+func validateTxConwayWithdrawals(
+	t *testing.T,
+	err error,
+) *WithdrawalsError {
+	t.Helper()
+	require.Error(t, err)
+	var found *WithdrawalsError
+	for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if withdrawals, ok := errors.AsType[*WithdrawalsError](joined); ok {
+			require.Nil(t, found, "withdrawals reported twice: %v", err)
+			found = withdrawals
+			continue
+		}
+		require.False(
+			t,
+			errors.As(joined, new(conway.WithdrawalNotDelegatedToDRepError)),
+			"DRep delegation failure reported apart from the withdrawals: %v", err,
+		)
+	}
+	require.NotNil(t, found, "no withdrawals failure: %v", err)
+	return found
+}
+
+// From PV10 the LEDGER rule reports withdrawal accounts with no DRep
+// delegation (validateWithdrawalsDelegated in Conway/Rules/Ledger.hs) beside
+// the missing and incomplete withdrawals, not only when the withdrawals
+// themselves pass. An unregistered account has no delegation either.
+func TestValidateTxConwayReportsUndelegatedWithdrawalsWithAccountFailures(
+	t *testing.T,
+) {
+	t.Parallel()
+	registered := rejectionTestHash28(0x01)
+	unregistered := rejectionTestHash28(0x02)
+	owner := rejectionTestHash28(0x44)
+	spent := rejectionTestInput(0x01)
+	account := func(header byte, hash lcommon.Blake2b224) []byte {
+		return append([]byte{header}, hash[:]...)
+	}
+	tests := map[string]struct {
+		account    []byte
+		amount     uint64
+		delegated  bool
+		major      uint
+		missing    bool
+		incomplete bool
+		undeleg    bool
+	}{
+		"unregistered account, zero amount": {
+			account: account(0xe0, unregistered), amount: 0,
+			major: 11, missing: true, undeleg: true,
+		},
+		"registered account, partial amount": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			major: 11, incomplete: true, undeleg: true,
+		},
+		"registered account, whole balance": {
+			account: account(0xe0, registered), amount: 500_000_000,
+			major: 11, undeleg: true,
+		},
+		"mainnet form of a registered account, partial amount": {
+			account: account(0xe1, registered), amount: 1_000_000,
+			major: 11, missing: true, undeleg: true,
+		},
+		"mainnet form of a registered account, whole balance": {
+			account: account(0xe1, registered), amount: 500_000_000,
+			major: 11, missing: true, undeleg: true,
+		},
+		"protocol version 10": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			major: 10, incomplete: true, undeleg: true,
+		},
+		"delegated account, partial amount": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			delegated: true, major: 11, incomplete: true,
+		},
+		"bootstrap phase": {
+			account: account(0xe0, registered), amount: 1_000_000,
+			major: 9, incomplete: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := newMockLedgerState()
+			base.networkId = 0
+			base.stakeRegistered = map[lcommon.Blake2b224]bool{registered: true}
+			base.rewardBalances = map[lcommon.Blake2b224]uint64{
+				registered: 500_000_000,
+			}
+			base.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000, nil))
+			ls := &drepLedgerState{
+				mockLedgerState: base,
+				delegated:       map[lcommon.Blake2b224]bool{registered: tc.delegated},
+			}
+			tx := rejectionTestTx(t, map[uint]any{
+				0: rejectionTestInputSet(spent),
+				1: []any{},
+				2: uint64(200_000),
+				5: map[cbor.ByteString]uint64{
+					cbor.NewByteString(tc.account): tc.amount,
+				},
+			})
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = tc.major
+			withdrawals := validateTxConwayWithdrawals(
+				t, ValidateTxConway(tx, 0, ls, pp),
+			)
+			assert.Equal(t, tc.major, withdrawals.ProtocolMajor)
+			accounts := func(addrs []lcommon.Address) [][]byte {
+				ret := [][]byte{}
+				for _, addr := range addrs {
+					raw, err := addr.Bytes()
+					require.NoError(t, err)
+					ret = append(ret, raw)
+				}
+				return ret
+			}
+			missing := []lcommon.Address{}
+			for _, w := range withdrawals.Missing {
+				missing = append(missing, w.Account)
+			}
+			incomplete := []lcommon.Address{}
+			for _, w := range withdrawals.Incomplete {
+				incomplete = append(incomplete, w.Account)
+			}
+			expected := func(want bool) [][]byte {
+				if want {
+					return [][]byte{tc.account}
+				}
+				return [][]byte{}
+			}
+			assert.Equal(t, expected(tc.missing), accounts(missing), "missing")
+			assert.Equal(t, expected(tc.incomplete), accounts(incomplete), "incomplete")
+			assert.Equal(t, expected(tc.undeleg), accounts(withdrawals.NotDelegated), "not delegated")
+		})
+	}
+}
+
 // checkScriptIntegrityHash (Alonzo Rules/Utxow.hs) compares the optional
 // body hash with the optional expected one, so an absent hash on either side
 // is the same mismatch as two hashes that differ. The expected integrity is
