@@ -44,6 +44,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gconway "github.com/blinklabs-io/gouroboros/ledger/conway"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2046,4 +2047,53 @@ func TestGetBlock_AcceptsArchiveNotFoundWithDifferentHashCase(t *testing.T) {
 
 	_, _, err := store.GetBlock(rTxn, slot, hash[:])
 	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+}
+
+// TestRetiredBlockServedByArchiveIsNotLocal covers a block that a rollback
+// retired from the local chain while the archive still holds it. A by-point
+// read falls through to the archive and finds the block with ID 0, so it
+// cannot answer whether the block is on the chain; the local-only read refuses
+// it. The ledger's apply check and ledger-tip backstop rely on the local read.
+func TestRetiredBlockServedByArchiveIsNotLocal(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	block := archiveBlockFixtures(t, 2)[1]
+	blockHash := block.Hash()
+	point := ocommon.NewPoint(block.SlotNumber(), blockHash[:])
+
+	require.NoError(t, db.BlockCreate(models.Block{
+		Slot:     point.Slot,
+		Hash:     point.Hash,
+		Cbor:     block.Cbor(),
+		Type:     gledger.BlockTypeConway,
+		Number:   block.BlockNumber(),
+		PrevHash: block.PrevHash().Bytes(),
+	}, nil))
+
+	stored, err := database.BlockByPoint(t.Context(), db, point)
+	require.NoError(t, err)
+	require.NotZero(t, stored.ID)
+
+	// The archive keeps serving the block after the local chain drops it,
+	// as a remote archive that never saw this node's rollback does.
+	blocks, configure := serveArchiveBlock(t, block)
+	baseURL, archiveSrv, httpClient := startFakeArchive(t, blocks)
+	configure(archiveSrv)
+	db.SetBlobStore(newBarkBlobStoreForTest(t, db, baseURL, httpClient))
+
+	// Retire the block as a peer rollback's chain half does.
+	txn := db.BlockBlobTxn()
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return database.BlockRetireTxn(txn, stored)
+	}))
+
+	retired, err := database.BlockByPoint(t.Context(), db, point)
+	require.NoError(t, err)
+	require.Zero(t, retired.ID,
+		"the archive serves the retired block without a local ID")
+
+	_, err = database.BlockIDByPointLocal(db, point)
+	require.ErrorIs(t, err, models.ErrBlockNotFound,
+		"a block the local chain retired must not be found locally")
 }

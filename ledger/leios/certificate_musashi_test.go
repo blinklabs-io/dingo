@@ -160,7 +160,7 @@ func TestValidateDijkstraCertificateMusashiVector(t *testing.T) {
 			8,
 			signers,
 			signature,
-			PrototypeVoteMessageBytes(hash),
+			PrototypeCertificateMessages(hash)...,
 		), "certificate for announcing block %s", cert.announcingRbHash)
 	}
 
@@ -171,7 +171,7 @@ func TestValidateDijkstraCertificateMusashiVector(t *testing.T) {
 		8,
 		signers,
 		signature,
-		PrototypeVoteMessageBytes(firstHash),
+		PrototypeCertificateMessages(firstHash)...,
 	), ErrInvalidCertificate)
 }
 
@@ -187,6 +187,6 @@ func TestValidateDijkstraCertificateMusashiVectorRejectsMissingSignerKey(
 		8,
 		signers,
 		signature,
-		PrototypeVoteMessageBytes(hash),
+		PrototypeCertificateMessages(hash)...,
 	), ErrInvalidCertificate)
 }

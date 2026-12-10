@@ -36,7 +36,8 @@ var errRewardInputEpochUnavailable = errors.New(
 )
 
 // PoolRegistrationSnapshotWindow selects the pool registration state frozen
-// by SNAP.
+// by SNAP. Future parameters are adopted after SNAP, including in Dijkstra;
+// only pools being reaped use their future parameters before that point.
 func PoolRegistrationSnapshotWindow(
 	evt event.EpochTransitionEvent,
 	previousEpochStartSlot uint64,
@@ -48,11 +49,6 @@ func poolRegistrationSnapshotWindow(
 	evt event.EpochTransitionEvent,
 	previousEpochStartSlot uint64,
 ) (uint64, uint64) {
-	if evt.ProtocolVersion >= lcommon.ProtocolVersionDijkstra {
-		// Dijkstra promotes pool parameters before SNAP, so the new epoch's
-		// boundary window represents the registration state being captured.
-		return evt.BoundarySlot, evt.NewEpoch
-	}
 	return previousEpochStartSlot, evt.PreviousEpoch
 }
 

@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // Querier is the subset of database/sql the derivation reads through. The
@@ -59,6 +61,17 @@ func unsigned(value int64) (uint64, error) {
 		return 0, fmt.Errorf("negative unsigned SQL value %d", value)
 	}
 	return uint64(value), nil
+}
+
+// rotationEpoch is the epoch a key rotated by parameters staged in epoch
+// staged is registered in. POOLREAP adopts them at the next boundary. Dijkstra
+// runs POOLUPDATE after SNAP, so the rotated key is first captured by the Mark
+// snapshot one boundary later and is dated from that epoch.
+func rotationEpoch(staged uint64, era uint) uint64 {
+	if era >= gdijkstra.EraIdDijkstra {
+		return staged + 2
+	}
+	return staged + 1
 }
 
 // GenesisEpoch is the epoch the ledger registers genesis pools' BLS
@@ -124,7 +137,9 @@ func (r retirementRow) after(registration registrationRow) bool {
 // BLS state) (libs/cardano-ledger-core/src/Cardano/Ledger/State/
 // StakePool.hs:288): a key equal to the active one keeps its registration
 // epoch, and any other key, including one added to a pool that had none, is
-// registered in e, the epoch after the transaction's. BlsKey equality covers
+// registered in e, the epoch after the transaction's. Dijkstra runs
+// POOLUPDATE after SNAP, so it dates such a key from its first Mark snapshot,
+// one epoch later (rotationEpoch). BlsKey equality covers
 // the public key and the possession proof. A retirement naming epoch e reaps
 // the pool at the boundary into e, after the staged parameters are adopted.
 // Dijkstra has no NEWEPOCH rule of its own: Era.hs:202 sets EraRule
@@ -171,7 +186,7 @@ func Registration(
 	public []byte,
 	proof []byte,
 ) (epoch *uint64, ageUnknown bool, err error) {
-	current, start, ok, err := epochAtSlot(ctx, db, executionSlot)
+	current, start, era, ok, err := epochAtSlot(ctx, db, executionSlot)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -207,7 +222,7 @@ func Registration(
 		return nil, false, err
 	}
 	if !active.sameKey(public, proof) {
-		value := current + 1
+		value := rotationEpoch(current, era)
 		return &value, false, nil
 	}
 	if active.epoch == nil {
@@ -290,11 +305,11 @@ func effectiveState(
 	if len(row.stored.public) == 0 {
 		return keyState{}, true, nil
 	}
-	imported, _, ok, err := epochAtSlot(ctx, db, row.executionSlot)
+	imported, _, era, ok, err := epochAtSlot(ctx, db, row.executionSlot)
 	if err != nil || !ok {
 		return keyState{}, false, err
 	}
-	adopted := imported + 1
+	adopted := rotationEpoch(imported, era)
 	return keyState{
 		public: row.stored.public,
 		proof:  row.stored.proof,
@@ -719,45 +734,54 @@ func positionPredicate(
   )`, args
 }
 
-// epochAtSlot resolves the persisted epoch containing slot and the slot it
-// starts at. It reports resolved=false rather than an error when the epoch
-// table cannot place the slot, because a pool registration write must not fail
-// on missing epoch bookkeeping.
+// epochAtSlot resolves the persisted epoch containing slot, the slot it
+// starts at, and its era. It reports resolved=false rather than an error when
+// the epoch table cannot place the slot, because a pool registration write
+// must not fail on missing epoch bookkeeping.
 func epochAtSlot(
 	ctx context.Context,
 	db Querier,
 	slot uint64,
-) (epoch uint64, start uint64, resolved bool, err error) {
-	var epochID, startSlot, length sql.NullInt64
+) (epoch uint64, start uint64, era uint, resolved bool, err error) {
+	var epochID, startSlot, length, eraID sql.NullInt64
 	err = db.QueryRowContext(ctx, `-- name: LeiosKeyEpochAtSlot
-SELECT epoch_id, start_slot, length_in_slots
+SELECT epoch_id, start_slot, length_in_slots, era_id
 FROM epoch
 WHERE start_slot <= ?
 ORDER BY start_slot DESC
 LIMIT 1`,
 		slot,
-	).Scan(&epochID, &startSlot, &length)
+	).Scan(&epochID, &startSlot, &length, &eraID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("epoch at slot %d: %w", slot, err)
+		return 0, 0, 0, false, fmt.Errorf("epoch at slot %d: %w", slot, err)
 	}
 	if !epochID.Valid || !startSlot.Valid || !length.Valid {
-		return 0, 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 	end, err := unsigned(startSlot.Int64 + length.Int64)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("epoch at slot %d: %w", slot, err)
+		return 0, 0, 0, false, fmt.Errorf("epoch at slot %d: %w", slot, err)
 	}
 	if slot >= end {
-		return 0, 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 	if epoch, err = unsigned(epochID.Int64); err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, false, err
 	}
 	if start, err = unsigned(startSlot.Int64); err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, false, err
 	}
-	return epoch, start, true, nil
+	// A NULL era reads as zero, as the ledger's epoch rows do, so it never
+	// selects the Dijkstra offset.
+	if eraID.Valid {
+		eraValue, err := unsigned(eraID.Int64)
+		if err != nil {
+			return 0, 0, 0, false, err
+		}
+		era = uint(eraValue)
+	}
+	return epoch, start, era, true, nil
 }

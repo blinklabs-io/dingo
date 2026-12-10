@@ -56,40 +56,27 @@ var negG2Gen = func() bls12381.G2Affine {
 // fixed here, so the header is a constant and the encoding cannot fail.
 const prototypeRbHashCborHeader = "\x58\x20"
 
-// PrototypeVoteMessageBytes returns the current prototype's signed message:
-// the hash of the ranking block that announced the endorser block, encoded
-// as a CBOR byte string.
-//
-// The reference signs the RbHash SignableRepresentation, which is
-// toStrictByteString (encodeRbHash h) == CBOR.encodeBytes of the hash, so
-// the signed preimage is the 34-byte CBOR encoding rather than the bare
-// 32 hash bytes. Signing the bare hash hashes a different preimage to the
-// curve and every pairing check fails, even with a correct key.
+// PrototypeVoteMessageBytes returns the bare announcing ranking-block hash,
+// the reference's SignableRepresentation for RankingBlockHash. CBOR framing
+// changes the BLS preimage and makes otherwise valid votes fail verification.
 func PrototypeVoteMessageBytes(announcingRbHash lcommon.Blake2b256) []byte {
-	msg := make(
+	return announcingRbHash.Bytes()
+}
+
+// PrototypeCertificateMessages returns the bare announcing ranking-block hash
+// and its CBOR byte-string encoding. Certificate validation accepts both
+// encodings; live votes use only PrototypeVoteMessageBytes.
+func PrototypeCertificateMessages(
+	announcingRbHash lcommon.Blake2b256,
+) [][]byte {
+	encoded := make(
 		[]byte,
 		0,
 		len(prototypeRbHashCborHeader)+lcommon.Blake2b256Size,
 	)
-	msg = append(msg, prototypeRbHashCborHeader...)
-	return append(msg, announcingRbHash.Bytes()...)
-}
-
-// PrototypeCertificateMessages returns the messages a prototype certificate's
-// aggregate signature may cover for the ranking block that announced the
-// endorser block: the CBOR byte-string encoding that PrototypeVoteMessageBytes
-// returns, then the bare 32-byte hash. The Musashi chain's early epochs
-// certify the bare hash, while the CBOR encoding is the reference's
-// SignableRepresentation for RbHash, so a node replaying the chain from
-// genesis must accept both. Either way the signature covers the same ranking
-// block hash.
-func PrototypeCertificateMessages(
-	announcingRbHash lcommon.Blake2b256,
-) [][]byte {
-	return [][]byte{
-		PrototypeVoteMessageBytes(announcingRbHash),
-		announcingRbHash.Bytes(),
-	}
+	encoded = append(encoded, prototypeRbHashCborHeader...)
+	encoded = append(encoded, announcingRbHash.Bytes()...)
+	return [][]byte{PrototypeVoteMessageBytes(announcingRbHash), encoded}
 }
 
 // VoteMessageBytes returns the signed message of a vote in the earlier

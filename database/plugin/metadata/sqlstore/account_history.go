@@ -121,6 +121,15 @@ type accountCertificatePosition struct {
 	certIndex  uint64
 }
 
+// accountCertificateSlot is the newest slot of a credential's certificates
+// in one direction, registering or deregistering, and the certificates it
+// holds there. Their block and certificate indexes are read only when the
+// other direction has a certificate in the same slot.
+type accountCertificateSlot struct {
+	slot           uint64
+	certificateIDs []int64
+}
+
 var accountRegistrationStateTables = []string{
 	"stake_registration",
 	"stake_registration_delegation",
@@ -735,46 +744,45 @@ func (s *Store) GetAccountsActiveAtSlot(
 	for _, ref := range refs {
 		requested[ref.MapKey()] = ref
 	}
-	registrations := make(map[string]accountCertificatePosition, len(refs))
+	registrations := make(map[string]accountCertificateSlot, len(refs))
 	deregistrations := make(
-		map[string]accountCertificatePosition,
+		map[string]accountCertificateSlot,
 		len(refs),
 	)
-	tags, keysByTag := credentialKeysByTag(refs)
-	for _, tag := range tags {
-		keys := keysByTag[tag]
-		for start := 0; start < len(keys); start += 400 {
-			end := min(start+400, len(keys))
-			chunk := keys[start:end]
-			for _, table := range accountRegistrationStateTables {
-				if err := mergeAccountCertificatePositions(
-					ctx,
-					db,
-					table,
-					tag,
-					chunk,
-					slot,
-					requested,
-					registrations,
-				); err != nil {
-					return nil, err
-				}
-			}
-			for _, table := range accountDeregistrationStateTables {
-				if err := mergeAccountCertificatePositions(
-					ctx,
-					db,
-					table,
-					tag,
-					chunk,
-					slot,
-					requested,
-					deregistrations,
-				); err != nil {
-					return nil, err
-				}
-			}
-		}
+	if err := mergeAccountCertificateSlotsForRefs(
+		ctx,
+		db,
+		accountRegistrationStateTables,
+		refs,
+		slot,
+		requested,
+		registrations,
+		false,
+	); err != nil {
+		return nil, err
+	}
+	if err := mergeAccountCertificateSlotsForRefs(
+		ctx,
+		db,
+		accountDeregistrationStateTables,
+		refs,
+		slot,
+		requested,
+		deregistrations,
+		false,
+	); err != nil {
+		return nil, err
+	}
+	if err := dropRolledBackCertificates(
+		ctx, db, slot, requested, registrations, deregistrations,
+	); err != nil {
+		return nil, err
+	}
+	registrationWins, err := sameSlotRegistrationWins(
+		ctx, db, registrations, deregistrations,
+	)
+	if err != nil {
+		return nil, err
 	}
 	fallback := make([]models.StakeCredentialRef, 0)
 	for _, ref := range refs {
@@ -785,9 +793,13 @@ func (s *Store) GetAccountsActiveAtSlot(
 			continue
 		}
 		deregistration, hasDeregistration := deregistrations[key]
-		if !hasDeregistration ||
-			compareCertificatePosition(registration, deregistration) > 0 {
+		switch {
+		case !hasDeregistration, registration.slot > deregistration.slot:
 			ret[key] = struct{}{}
+		case registration.slot == deregistration.slot:
+			if registrationWins[key] {
+				ret[key] = struct{}{}
+			}
 		}
 	}
 	if len(fallback) == 0 {
@@ -984,7 +996,7 @@ func addLimitOffset(
 }
 
 // accountWitnessSlotsSQL selects the latest slot in table for keys of one
-// credential tag, binding the tag as accountCertificatePositionsSQL does.
+// credential tag, binding the tag as accountCertificateSlotsSQL does.
 func accountWitnessSlotsSQL(
 	table string,
 	withdrawalsOnly bool,
@@ -1047,25 +1059,38 @@ func mergeWitnessSlots(
 	return rows.Err()
 }
 
-// accountCertificatePositionsSQL selects the certificates in table for keys
-// of one credential tag. The tag must be bound: every certificate table is
-// indexed on (credential_tag, staking_key), and with staking_key alone SQLite
-// can reach that index only by skip-scanning the tag, which costs tens of
-// times more per key on a large table and dominated the reward prefilter at
-// each epoch boundary.
-func accountCertificatePositionsSQL(table string, keys int) string {
-	return `
-SELECT source.credential_tag, source.staking_key, source.added_slot,
-       COALESCE(tx.block_index, 0), COALESCE(c.cert_index, 0)
+// accountCertificateSlotsSQL selects the slot and certificate of each
+// certificate in table for keys of one credential tag. The tag must be
+// bound: every certificate table is indexed on (credential_tag,
+// staking_key), and with staking_key alone SQLite can reach that index only
+// by skip-scanning the tag, which costs tens of times more per key on a
+// large table and dominated the reward prefilter at each epoch boundary.
+// A row with no certificate ID, such as the slot-zero registration genesis
+// writes with ID zero, names no certificate and is skipped, so such a
+// credential's state comes from its account row. With requireCert the read
+// also skips rows whose certs row is gone; see dropRolledBackCertificates.
+func accountCertificateSlotsSQL(table string, keys int, requireCert bool) string {
+	query := `
+SELECT credential_tag, staking_key, added_slot, certificate_id
 FROM ` + table + ` source
-JOIN certs c ON c.id = source.certificate_id
-LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
-WHERE source.credential_tag = ?
-  AND source.staking_key IN (` + bindPlaceholders(keys) + `)
-  AND source.added_slot <= ?`
+WHERE credential_tag = ?
+  AND staking_key IN (` + bindPlaceholders(keys) + `)
+  AND added_slot <= ?
+  AND certificate_id > 0`
+	if requireCert {
+		query += `
+  AND EXISTS (SELECT 1 FROM certs c WHERE c.id = source.certificate_id)`
+	}
+	return query
 }
 
-func mergeAccountCertificatePositions(
+// mergeAccountCertificateSlots keeps, for each requested credential, the
+// newest slot of its certificates in table and the certificates in that
+// slot. It reads no certificate position: joining certs and
+// applied_transaction for every row cost two random lookups into tables far
+// larger than the certificate tables, for an order only a same-slot pair
+// needs.
+func mergeAccountCertificateSlots(
 	ctx context.Context,
 	db queryer,
 	table string,
@@ -1073,7 +1098,8 @@ func mergeAccountCertificatePositions(
 	keys [][]byte,
 	slot uint64,
 	requested map[string]models.StakeCredentialRef,
-	positions map[string]accountCertificatePosition,
+	slots map[string]accountCertificateSlot,
+	requireCert bool,
 ) error {
 	args := make([]any, 0, len(keys)+2)
 	args = append(args, tag)
@@ -1083,7 +1109,7 @@ func mergeAccountCertificatePositions(
 	args = append(args, slot)
 	rows, err := db.QueryContext(
 		ctx,
-		accountCertificatePositionsSQL(table, len(keys)),
+		accountCertificateSlotsSQL(table, len(keys), requireCert),
 		args...,
 	)
 	if err != nil {
@@ -1093,26 +1119,161 @@ func mergeAccountCertificatePositions(
 	for rows.Next() {
 		var tag uint8
 		var key []byte
-		var position accountCertificatePosition
-		if err := rows.Scan(
-			&tag,
-			&key,
-			&position.slot,
-			&position.blockIndex,
-			&position.certIndex,
-		); err != nil {
+		var addedSlot uint64
+		var certificateID int64
+		if err := rows.Scan(&tag, &key, &addedSlot, &certificateID); err != nil {
 			return err
 		}
 		mapKey := models.NewStakeCredentialRef(tag, key).MapKey()
 		if _, ok := requested[mapKey]; !ok {
 			continue
 		}
-		if current, ok := positions[mapKey]; !ok ||
-			compareCertificatePosition(position, current) > 0 {
-			positions[mapKey] = position
+		current, ok := slots[mapKey]
+		switch {
+		case !ok || addedSlot > current.slot:
+			slots[mapKey] = accountCertificateSlot{
+				slot:           addedSlot,
+				certificateIDs: []int64{certificateID},
+			}
+		case addedSlot == current.slot:
+			current.certificateIDs = append(
+				current.certificateIDs, certificateID,
+			)
+			slots[mapKey] = current
 		}
 	}
 	return rows.Err()
+}
+
+// mergeAccountCertificateSlotsForRefs runs mergeAccountCertificateSlots
+// over tables for refs, in batches of keys sharing a credential tag.
+func mergeAccountCertificateSlotsForRefs(
+	ctx context.Context,
+	db queryer,
+	tables []string,
+	refs []models.StakeCredentialRef,
+	slot uint64,
+	requested map[string]models.StakeCredentialRef,
+	slots map[string]accountCertificateSlot,
+	requireCert bool,
+) error {
+	tags, keysByTag := credentialKeysByTag(refs)
+	for _, tag := range tags {
+		keys := keysByTag[tag]
+		for start := 0; start < len(keys); start += 400 {
+			chunk := keys[start:min(start+400, len(keys))]
+			for _, table := range tables {
+				if err := mergeAccountCertificateSlots(
+					ctx,
+					db,
+					table,
+					tag,
+					chunk,
+					slot,
+					requested,
+					slots,
+					requireCert,
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// dropRolledBackCertificates removes from registrations and deregistrations
+// the certificates whose certs row is gone. Rolling back transactions
+// deletes their certs rows but not the certificate table rows that name
+// them, and the slot reads do not join certs. Only the certificates in each
+// credential's newest slot are checked, in one batched read; a credential
+// left with none there is read again requiring the certs row, which finds
+// its newest surviving slot.
+func dropRolledBackCertificates(
+	ctx context.Context,
+	db queryer,
+	slot uint64,
+	requested map[string]models.StakeCredentialRef,
+	registrations map[string]accountCertificateSlot,
+	deregistrations map[string]accountCertificateSlot,
+) error {
+	var ids []int64
+	for _, slots := range []map[string]accountCertificateSlot{
+		registrations, deregistrations,
+	} {
+		for _, entry := range slots {
+			ids = append(ids, entry.certificateIDs...)
+		}
+	}
+	existing := make(map[int64]struct{}, len(ids))
+	for start := 0; start < len(ids); start += 400 {
+		chunk := ids[start:min(start+400, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := db.QueryContext(ctx, `
+SELECT id FROM certs WHERE id IN (`+bindPlaceholders(len(chunk))+`)`,
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			existing[id] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	for _, direction := range []struct {
+		tables []string
+		slots  map[string]accountCertificateSlot
+	}{
+		{accountRegistrationStateTables, registrations},
+		{accountDeregistrationStateTables, deregistrations},
+	} {
+		var stale []models.StakeCredentialRef
+		for key, entry := range direction.slots {
+			kept := entry.certificateIDs[:0]
+			for _, id := range entry.certificateIDs {
+				if _, ok := existing[id]; ok {
+					kept = append(kept, id)
+				}
+			}
+			if len(kept) == 0 {
+				delete(direction.slots, key)
+				stale = append(stale, requested[key])
+				continue
+			}
+			entry.certificateIDs = kept
+			direction.slots[key] = entry
+		}
+		if len(stale) == 0 {
+			continue
+		}
+		if err := mergeAccountCertificateSlotsForRefs(
+			ctx,
+			db,
+			direction.tables,
+			stale,
+			slot,
+			requested,
+			direction.slots,
+			true,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // credentialKeysByTag returns refs' keys grouped by credential tag, each key
@@ -1134,6 +1295,86 @@ func credentialKeysByTag(
 	}
 	tags := slices.Sorted(maps.Keys(keysByTag))
 	return tags, keysByTag
+}
+
+// sameSlotRegistrationWins reports, for each credential whose newest
+// registration and deregistration share a slot, whether the registration
+// comes later in block order.
+func sameSlotRegistrationWins(
+	ctx context.Context,
+	db queryer,
+	registrations map[string]accountCertificateSlot,
+	deregistrations map[string]accountCertificateSlot,
+) (map[string]bool, error) {
+	var ids []int64
+	for key, registration := range registrations {
+		deregistration, ok := deregistrations[key]
+		if !ok || deregistration.slot != registration.slot {
+			continue
+		}
+		ids = append(ids, registration.certificateIDs...)
+		ids = append(ids, deregistration.certificateIDs...)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	positions := make(map[int64]accountCertificatePosition, len(ids))
+	for start := 0; start < len(ids); start += 400 {
+		chunk := ids[start:min(start+400, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := db.QueryContext(ctx, `
+SELECT c.id, COALESCE(tx.block_index, 0), COALESCE(c.cert_index, 0)
+FROM certs c
+LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
+WHERE c.id IN (`+bindPlaceholders(len(chunk))+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			var position accountCertificatePosition
+			if err := rows.Scan(
+				&id, &position.blockIndex, &position.certIndex,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			positions[id] = position
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	newest := func(slot accountCertificateSlot) accountCertificatePosition {
+		ret := accountCertificatePosition{slot: slot.slot}
+		for _, id := range slot.certificateIDs {
+			position := positions[id]
+			position.slot = slot.slot
+			if compareCertificatePosition(position, ret) > 0 {
+				ret = position
+			}
+		}
+		return ret
+	}
+	wins := make(map[string]bool)
+	for key, registration := range registrations {
+		deregistration, ok := deregistrations[key]
+		if !ok || deregistration.slot != registration.slot {
+			continue
+		}
+		wins[key] = compareCertificatePosition(
+			newest(registration), newest(deregistration),
+		) > 0
+	}
+	return wins, nil
 }
 
 func compareCertificatePosition(

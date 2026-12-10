@@ -766,6 +766,14 @@ func newLeiosApplyTestLedger(
 }
 
 func initializeLeiosApplyTestState(ls *LedgerState) {
+	ls.currentPParams = &dijkstra.DijkstraProtocolParameters{
+		MaxEndorserBlockTxsSize:        1_000_000,
+		MaxEndorserBlockReferencesSize: 100_000,
+		MaxEndorserBlockExUnits: lcommon.ExUnits{
+			Memory: 50_000_000, Steps: 50_000_000,
+		},
+		MaxRefScriptSizePerEndorserBlock: 1_000_000,
+	}
 	ls.activeEras = []eras.EraDesc{{Id: dijkstra.EraIdDijkstra}}
 	ls.currentEra = eras.EraDesc{Id: dijkstra.EraIdDijkstra}
 	ls.currentEpoch = models.Epoch{

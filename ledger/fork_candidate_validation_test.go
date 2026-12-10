@@ -254,6 +254,67 @@ func TestForkCandidateKeepsInFlightCandidateWhenExtended(t *testing.T) {
 	assert.Equal(t, 2, requests)
 }
 
+// zeroBodyHeader declares an empty body, which no valid block has.
+type zeroBodyHeader struct {
+	common.BlockHeader
+}
+
+func (zeroBodyHeader) BlockBodySize() uint64 { return 0 }
+
+// TestForkCandidateDeclaresBodySizes pins that the bodies a fork candidate
+// fetches can be bounded before they are decoded: the body size each header
+// on its path declares is known by that header's hash, a declared zero
+// included.
+func TestForkCandidateDeclaresBodySizes(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	blocks, err := fixtures.GenerateAlonzoChain(
+		fixture.ancestorTip.BlockNumber+1,
+		common.NewBlake2b256(fixture.ancestorTip.Point.Hash),
+		fixture.currentTip.Point.Slot+9,
+		1,
+		3,
+	)
+	require.NoError(t, err)
+	events := make([]ChainsyncEvent, len(blocks))
+	for i, block := range blocks {
+		events[i] = ChainsyncEvent{
+			ConnectionId: fixture.connId,
+			Point: ocommon.NewPoint(
+				block.SlotNumber(), block.Hash().Bytes(),
+			),
+			BlockHeader: block.Header(),
+			Type:        uint(block.Type()),
+		}
+	}
+	fixture.ls.config.BlockfetchRequestRangeFunc = func(
+		ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
+	) (uint64, error) {
+		return 17, nil
+	}
+	t.Cleanup(func() {
+		fixture.ls.chainsyncBlockfetchMutex.Lock()
+		fixture.ls.discardForkCandidateLocked()
+		fixture.ls.chainsyncBlockfetchMutex.Unlock()
+	})
+
+	events[2].BlockHeader = zeroBodyHeader{events[2].BlockHeader}
+
+	require.NoError(t, fixture.ls.startForkCandidateValidation(
+		fixture.connId, fixture.ancestorTip.Point, fixture.currentTip, events,
+	))
+	for _, block := range blocks[:2] {
+		require.NotZero(t, block.BlockBodySize())
+		size, ok := fixture.ls.DeclaredBodySize(block.Hash().Bytes())
+		require.True(t, ok, "slot %d", block.SlotNumber())
+		assert.Equal(t, block.BlockBodySize(), size)
+	}
+	size, ok := fixture.ls.DeclaredBodySize(blocks[2].Hash().Bytes())
+	require.True(t, ok)
+	assert.Zero(t, size)
+}
+
 // TestForkCandidateInstallFailureRequestsResync fails the install after the
 // rollback to the ancestor. The peer does not resend the dropped suffix, so
 // the ledger must clear the queue and re-intersect with it.

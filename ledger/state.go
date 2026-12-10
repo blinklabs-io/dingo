@@ -758,11 +758,12 @@ func (ls *LedgerState) submitBlockApplyDBTxn(
 			!pointMatches(currentTip.Point, expectedTip.Point) {
 			return errStaleChainIterator
 		}
-		if _, err := database.BlockByPoint(ctx, ls.db, candidateTip); err != nil {
-			if errors.Is(err, models.ErrBlockNotFound) {
-				return errStaleChainIterator
-			}
+		onChain, err := ls.primaryChainContainsPointLocal(candidateTip)
+		if err != nil {
 			return fmt.Errorf("check block-apply candidate tip: %w", err)
+		}
+		if !onChain {
+			return errStaleChainIterator
 		}
 		return ls.submitDBTxnOperation(ctx, func(txn ledgerdb.Txn) error {
 			durableTip, err := ls.ledgerDB().GetTip(txn)
@@ -1611,6 +1612,11 @@ type LedgerState struct {
 	persistedBlockSizeMu     sync.Mutex
 	persistedBlockSize       uint64
 	persistedBlockSizeLoaded bool
+	// forkCandidateBodySizes maps each header hash on the latest fork
+	// candidate path to the body size it declares. It is read without
+	// chainsyncBlockfetchMutex by the block-fetch decoder, which can run while
+	// that mutex's holder waits on the same fetch.
+	forkCandidateBodySizes atomic.Pointer[map[string]uint64]
 	// snapshotGeneration is assigned while writers are serialized by Lock.
 	// It lets readers that need both snapshots reject adjacent publications and
 	// generation-tagged work reject snapshots from another LedgerState instance.
@@ -5798,23 +5804,25 @@ func (ls *LedgerState) reportFailedLedgerRollbackAfterTruncation(
 // rows (database.BlockDeleteTxn, keyed by slot+hash+ID) the moment chain-
 // selection decides against it -- independent of how far behind the
 // ledger's own rollback/catch-up has gotten -- so a direct, uncached
-// database.BlockByPoint(ls.db, ls.currentTip.Point) lookup reliably
+// primaryChainContainsPointLocal lookup of ls.currentTip.Point reliably
 // answers "is ls.currentTip still on the canonical chain" even when the
-// chain has grown further since this rollback event was emitted. This
-// must go straight to the database rather than through
+// chain has grown further since this rollback event was emitted. It reads
+// local block metadata and the block index only: database.BlockByPoint
+// would fall through to a blob store's remote archive, which still serves
+// a retired block. This must go straight to the database rather than through
 // ls.chain.BlockByPoint: ChainManager.removeBlockByIndex deliberately
 // re-inserts the removed block into its own in-memory blockCache
 // ("in case other chains are using it", chain/manager.go) as part of
 // removal, so a chain-level lookup finds a just-deleted block right after
 // its removal and would defeat this check entirely.
 //
-//   - Found: ls.currentTip is still valid (an ancestor of, or equal to,
+//   - On chain: ls.currentTip is still valid (an ancestor of, or equal to,
 //     the current chain tip) -- this rollback event is moot, whatever
 //     triggered it has already been superseded. Skip ls.rollback (calling
 //     it here would wrongly discard still-valid, already-ledger-processed
 //     blocks added after point). The read iterator's own cursor may still
 //     need rewinding, though, so still request a pipeline restart.
-//   - Not found: ls.currentTip's block was removed -- it was on the
+//   - Not on chain: ls.currentTip's block was removed -- it was on the
 //     abandoned fork. point is the fork/rollback point chain-selection
 //     reported when it made that decision, so it's still the correct
 //     ancestor to roll back to even though the chain has since grown
@@ -5913,9 +5921,13 @@ func (ls *LedgerState) processChainIteratorRollback(
 	ls.RUnlock()
 
 	if stale {
-		_, err := database.BlockByPoint(ctx, ls.db, currentTip.Point)
+		onChain, err := ls.primaryChainContainsPointLocal(currentTip.Point)
 		switch {
-		case err == nil:
+		case err != nil:
+			return fmt.Errorf(
+				"check ledger tip against current chain: %w", err,
+			)
+		case onChain:
 			ls.config.Logger.Debug(
 				"stale chain iterator rollback superseded, ledger tip still valid, restarting ledger pipeline",
 				"component",
@@ -5930,7 +5942,7 @@ func (ls *LedgerState) processChainIteratorRollback(
 				hex.EncodeToString(chainTip.Point.Hash),
 			)
 			return errRestartLedgerPipeline
-		case errors.Is(err, models.ErrBlockNotFound):
+		default:
 			ls.config.Logger.Debug(
 				"stale chain iterator rollback, ledger tip was on abandoned fork, rolling back and restarting ledger pipeline",
 				"component",
@@ -5952,10 +5964,6 @@ func (ls *LedgerState) processChainIteratorRollback(
 				return err
 			}
 			return errRestartLedgerPipeline
-		default:
-			return fmt.Errorf(
-				"check ledger tip against current chain: %w", err,
-			)
 		}
 	}
 
@@ -13275,6 +13283,41 @@ func (ls *LedgerState) primaryChainContainsBlock(
 	return ls.primaryChainContainsBlockID(block.ID, point)
 }
 
+// primaryChainContainsPointLocal reports whether point is on the primary chain
+// using only retained local metadata. A block read by point can fall through
+// to an archive that still serves a block a rollback retired, and such a read
+// reports ID 0, so local presence alone proves nothing: the local metadata ID
+// must be nonzero and the block index must map it back to point. Expired
+// block bodies keep their metadata and index entry, so they stay on chain.
+// Both reads use one blob transaction. That is a snapshot only on badger: an
+// S3 or GCS read transaction reads the remote store live on each Get, so a
+// rollback between the two reads can report a block on chain as absent. Callers
+// treat absent as off chain, which restarts the iterator and, in the stale
+// rollback backstop, rolls back a tip that was still valid.
+func (ls *LedgerState) primaryChainContainsPointLocal(
+	point ocommon.Point,
+) (bool, error) {
+	if ls.db == nil {
+		return false, nil
+	}
+
+	txn := ls.db.BlobTxn(false)
+	defer txn.Rollback() //nolint:errcheck
+
+	metadata, err := database.BlockMetadataByPointLocalTxn(txn, point)
+	if err != nil {
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if metadata.ID == 0 {
+		return false, nil
+	}
+
+	return ls.primaryChainContainsBlockIDTxn(metadata.ID, point, txn)
+}
+
 func (ls *LedgerState) primaryChainContainsBlockID(
 	blockID uint64,
 	point ocommon.Point,
@@ -15484,6 +15527,52 @@ func (ls *LedgerState) ByronProtocolParameters() (
 	return params, nil
 }
 
+// ByronBlockSizeLimit returns the largest serialized Byron block that a
+// fetched block of its kind can validly be. An epoch boundary block is bounded
+// by the fixed byronMaxEbbSize; a main block by
+// byronupdate.State.MaxBlockSizeBound. It reports false for a main block while
+// the update state is not built, or does not hold the chain's whole history,
+// since an adoption it never saw could have raised the limit.
+func (ls *LedgerState) ByronBlockSizeLimit(boundary bool) (uint64, bool) {
+	if boundary {
+		return byronMaxEbbSize, true
+	}
+	if ls == nil {
+		return 0, false
+	}
+	ls.RLock()
+	state := ls.byronPBFT.state
+	initialized := ls.byronPBFT.initialized
+	ls.RUnlock()
+	if !initialized || !state.update.Initialized() {
+		return ls.byronGenesisBlockSizeLimitAtOrigin()
+	}
+	bound := state.update.MaxBlockSizeBound()
+	if bound == nil || !bound.IsUint64() {
+		return 0, false
+	}
+	return bound.Uint64(), true
+}
+
+// byronGenesisBlockSizeLimitAtOrigin returns the genesis maxBlockSize while
+// the ledger has applied no block, before the update state is built. From the
+// origin every block within the forecast horizon is governed by it: an
+// adoption needs a candidate 4k slots before its epoch, and no block has made
+// one. After a restart the update state is rebuilt from the chain, so until
+// then no limit is known.
+func (ls *LedgerState) byronGenesisBlockSizeLimitAtOrigin() (uint64, bool) {
+	if tip := ls.loadTipSnapshot(); tip == nil ||
+		len(tip.currentTip.Point.Hash) != 0 {
+		return 0, false
+	}
+	params, err := ls.byronGenesisProtocolParameters()
+	if err != nil || params == nil || params.MaxBlockSize == nil ||
+		!params.MaxBlockSize.IsUint64() {
+		return 0, false
+	}
+	return params.MaxBlockSize.Uint64(), true
+}
+
 // UtxoByRef returns a single UTxO by reference
 func (ls *LedgerState) UtxoByRef(
 	txId []byte,
@@ -15873,7 +15962,7 @@ func (ls *LedgerState) WithTxValidationSession(ctx context.Context,
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 ) error {
-	return ls.withTxValidationSession(ctx, nil, nil, false, false, nil, func(
+	return ls.withTxValidationSession(ctx, nil, nil, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -15914,6 +16003,7 @@ func (ls *LedgerState) WithMempoolTxValidationSession(ctx context.Context,
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return fn(validate, stillCurrent, commitIfCurrent)
 		},
@@ -15940,7 +16030,7 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 ) error {
-	return ls.withTxValidationSession(ctx, nil, &slot, false, false, nil, func(
+	return ls.withTxValidationSession(ctx, nil, &slot, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16030,6 +16120,7 @@ func (ls *LedgerState) withMempoolTxValidationSession(ctx context.Context,
 			resolve txValidationResolveFunc,
 			isApplied txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			if tracing.Complete() {
 				originalValidate := validate
@@ -16087,6 +16178,7 @@ func (ls *LedgerState) WithLeiosSelectionSession(ctx context.Context,
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return fn(validate, refScriptSize, stillCurrent)
 		},
@@ -16125,7 +16217,7 @@ func (ls *LedgerState) WithTxValidationSessionAtParent(ctx context.Context,
 		// parent is the empty hash.
 		parentHash = []byte{}
 	}
-	err := ls.withTxValidationSession(ctx, parentHash, nil, false, false, nil, func(
+	err := ls.withTxValidationSession(ctx, parentHash, nil, nil, func(
 		validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
@@ -16146,8 +16238,6 @@ func (ls *LedgerState) WithTxValidationSessionAtParent(ctx context.Context,
 func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 	expectedParentHash []byte,
 	referenceSlot *uint64,
-	readWrite bool,
-	leiosClosureSemantics bool,
 	validationBlock ledger.Block,
 	fn func(
 		validate func(
@@ -16165,8 +16255,8 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 		txValidationForge,
 		expectedParentHash,
 		referenceSlot,
-		readWrite,
-		leiosClosureSemantics,
+		false,
+		false,
 		validationBlock,
 		func(
 			validate func(ledger.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
@@ -16176,6 +16266,7 @@ func (ls *LedgerState) withTxValidationSession(ctx context.Context,
 			_ txValidationResolveFunc,
 			_ txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			return fn(validate, stillCurrent, commitIfCurrent, applyTx)
 		},
@@ -16372,6 +16463,7 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 		resolve txValidationResolveFunc,
 		isApplied txValidationAppliedFunc,
 		refScriptSize forging.TxRefScriptSizeFunc,
+		pparams lcommon.ProtocolParameters,
 	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -16632,6 +16724,7 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 			validate, stillCurrent, commitIfCurrent, applyTx, resolve,
 			isApplied,
 			refScriptSize,
+			snapshot.currentPParams,
 		); err != nil {
 			return err
 		}
@@ -16700,7 +16793,8 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 		_, currentTip := ls.loadStateSnapshots()
 		return bytes.Equal(currentTip.currentTip.Point.Hash, basis)
 	}
-	return ls.withTxValidationSession(ctx,
+	return ls.withResolvingTxValidationSession(ctx,
+		txValidationForge,
 		basis,
 		&slot,
 		true,
@@ -16716,7 +16810,15 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			stillCurrent func() bool,
 			_ func(func() error) (bool, error),
 			applyTx txValidationApplyFunc,
+			_ txValidationResolveFunc,
+			_ txValidationAppliedFunc,
+			refScriptSize forging.TxRefScriptSizeFunc,
+			pparams lcommon.ProtocolParameters,
 		) error {
+			capacity, err := forging.NewLeiosEBCapacityValidator(pparams)
+			if err != nil {
+				return err
+			}
 			consumed := make(map[utxoref.Key]struct{}, len(txs)*2)
 			created := make(map[utxoref.Key]lcommon.Utxo, len(txs)*4)
 			for i, txCbor := range txs {
@@ -16764,6 +16866,18 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 						i,
 						slot,
 						err,
+					)
+				}
+				refBytes, err := refScriptSize(tx, consumed, created)
+				if err != nil {
+					return err
+				}
+				if err := capacity.AddTransaction(
+					uint64(len(txCbor)), tx, refBytes,
+				); err != nil {
+					return fmt.Errorf(
+						"%w: transaction %d: %w",
+						ErrInvalidLeiosEndorserBlockTransactions, i, err,
 					)
 				}
 				// Match block application order so later transactions validate
@@ -16925,6 +17039,7 @@ func (ls *LedgerState) validateTxWithOverlay(
 					_ txValidationResolveFunc,
 					_ txValidationAppliedFunc,
 					_ forging.TxRefScriptSizeFunc,
+					_ lcommon.ProtocolParameters,
 				) error {
 					return validate(tx, consumedUtxos, createdUtxos, accounts)
 				},

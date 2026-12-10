@@ -27,6 +27,7 @@ package byronupdate
 
 import (
 	"maps"
+	"math/big"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -122,6 +123,10 @@ func (c Config) epochSlots() uint64 {
 type State struct {
 	adoptedVersion ProtocolVersion
 	adoptedParams  *eras.ByronProtocolParameters
+	// largestAdoptedBlockSize is the largest maxBlockSize ever adopted,
+	// genesis included. A fork that left this chain before a later adoption
+	// lowered the limit is still governed by the larger one.
+	largestAdoptedBlockSize *big.Int
 	// candidates is ordered newest first.
 	candidates        []Candidate
 	appVersions       map[string]applicationVersion
@@ -149,10 +154,14 @@ type State struct {
 // NewState returns the initial state: protocol version 0.0.0 with the
 // genesis parameters.
 func NewState(genesisParams *eras.ByronProtocolParameters) State {
-	return State{
+	ret := State{
 		adoptedParams: genesisParams.Clone(),
 		initialized:   true,
 	}
+	if ret.adoptedParams != nil {
+		ret.largestAdoptedBlockSize = ret.adoptedParams.MaxBlockSize
+	}
+	return ret
 }
 
 // Initialized reports whether s came from NewState.
@@ -204,6 +213,46 @@ func (s State) Candidates() []Candidate {
 		}
 	}
 	return ret
+}
+
+// MaxBlockSizeBound returns the largest maxBlockSize that can govern a block
+// within a forecast horizon of this state's tip, on its chain or on a fork of
+// it: the largest value ever adopted, or a held candidate's. It is nil when
+// none is known, and when the state misses updates adopted before its first
+// block.
+//
+// Tick adopts only a candidate stable for 4k slots by the new epoch's first
+// slot. A Byron forecast horizon, measured from the tip or from a fork's
+// anchor below it, ends with the epoch that holds the anchor plus 2k slots, so
+// any adoption at a boundary within it comes from a candidate at least 2k
+// slots below the anchor: one already held, or already adopted.
+func (s State) MaxBlockSizeBound() *big.Int {
+	if s.hasTip && !s.complete {
+		return nil
+	}
+	bound := s.largestAdoptedBlockSize
+	for _, candidate := range s.candidates {
+		bound = largerBlockSize(bound, candidate.Params)
+	}
+	if bound == nil {
+		return nil
+	}
+	return new(big.Int).Set(bound)
+}
+
+// largerBlockSize returns the larger of size and params' maxBlockSize.
+// Parameters are never mutated in place, so the result may be shared.
+func largerBlockSize(
+	size *big.Int,
+	params *eras.ByronProtocolParameters,
+) *big.Int {
+	if params == nil || params.MaxBlockSize == nil {
+		return size
+	}
+	if size == nil || params.MaxBlockSize.Cmp(size) > 0 {
+		return params.MaxBlockSize
+	}
+	return size
 }
 
 // clone returns a copy that shares nothing mutable with s. Parameters are
@@ -272,6 +321,10 @@ func (s State) Tick(config Config, slot uint64) State {
 		ret := s.clone()
 		ret.adoptedVersion = candidate.Version
 		ret.adoptedParams = candidate.Params
+		ret.largestAdoptedBlockSize = largerBlockSize(
+			s.largestAdoptedBlockSize,
+			candidate.Params,
+		)
 		ret.candidates = nil
 		ret.protocolProposals = make(map[UpId]protocolUpdateProposal)
 		ret.softwareProposals = make(map[UpId]softwareUpdateProposal)

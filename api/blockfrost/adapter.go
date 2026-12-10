@@ -191,6 +191,9 @@ type NodeAdapter struct {
 	// scriptLocked holds the script-locked supply at a slot no rollback can
 	// reach.
 	scriptLocked scriptLockedBase
+	// assetList holds the asset count and listed quantities at a slot no
+	// rollback can reach.
+	assetList assetListBase
 	// epochActivity caches the block and transaction totals of epochs no
 	// rollback can reach.
 	epochActivity epochActivityCache
@@ -5277,6 +5280,9 @@ func (a *NodeAdapter) TransactionSubmit(
 ) (string, error) {
 	if a.submitter == nil {
 		return "", ErrMempoolUnavailable
+	}
+	if err := mempool.CheckSubmittedTxSize(a.submitter, txCbor); err != nil {
+		return "", &TransactionRejectedError{Cause: err}
 	}
 	txType, err := safedecode.TransactionType(txCbor)
 	if err != nil {
