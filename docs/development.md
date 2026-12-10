@@ -78,15 +78,15 @@ and scenario counts. The [conformance
 tests](../internal/test/conformance/README.md) document what each profile proves
 and excludes.
 
-The Linux tag workflow generates four conformance reports and uploads them as
-dated JSON release assets: Conway CBOR decoding, ledger rules, UPLC
-conformance and UPLC turbo performance. The CBOR dataset and ledger fixtures
-are pinned by commit; the UPLC and Turbo archives used by NDC are pinned by
+The Linux tag workflow generates five conformance reports and uploads them as
+dated JSON release assets: Conway CBOR decoding, Dijkstra CBOR decoding,
+ledger rules, UPLC conformance and UPLC turbo performance. The CBOR dataset
+and ledger fixtures are pinned by commit; the UPLC and Turbo archives used by NDC are pinned by
 SHA-256. A report that records failures is still uploaded; the release step
-requires all four reports to exist. Report generation never stops a release:
+requires all five reports to exist. Report generation never stops a release:
 when a generator crashes or its inputs cannot be prepared, an `error` report
 naming the scenario and the cause is uploaded in its place. Generator and
-corpus preparation deadlines leave time to write all four reports and compress
+corpus preparation deadlines leave time to write all five reports and compress
 them within the 60-minute report step. The Linux release job has a 90-minute
 limit for setup and asset publishing. The turbo report measures every program
 in NDC's curated corpus by default; `TURBO_MAX_PROGRAMS` can select an evenly
