@@ -585,24 +585,27 @@ FROM address_transaction WHERE `+predicate),
 // collateral return, inputs or collateral include an output stored at the
 // bound rendered address. A transaction that only references such an output
 // is not one: db-sync's address history leaves reference inputs out. It
-// binds that address four times.
+// binds that address exactAddressTouchedBinds times.
+//
+// The producers come from utxo_address.tx_id, the copy of utxo.tx_id every
+// utxo_address writer stores with the row, so they are read from
+// idx_utxo_address_order without visiting a utxo row. A collateral return's
+// collateral_return_for_tx_id equals its tx_id, so the producers already
+// include it.
 const exactAddressTouchedTransactions = `
-SELECT utxo.tx_id FROM utxo_address
-JOIN utxo ON utxo.id = utxo_address.utxo_id
-WHERE utxo_address.address = ? AND utxo.tx_id IS NOT NULL
+SELECT utxo_address.tx_id FROM utxo_address
+WHERE utxo_address.address = ? AND utxo_address.tx_id IS NOT NULL
 UNION
 SELECT s.spender_tx_id FROM utxo_address
 JOIN utxo_spend AS s ON s.utxo_id = utxo_address.utxo_id
 WHERE utxo_address.address = ? AND s.spender_tx_id IS NOT NULL
 UNION
-SELECT utxo.collateral_return_for_tx_id FROM utxo_address
-JOIN utxo ON utxo.id = utxo_address.utxo_id
-WHERE utxo_address.address = ? AND utxo.collateral_return_for_tx_id IS NOT NULL
-UNION
 SELECT edge.tx_id FROM utxo_address
 JOIN utxo_collateral_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
 WHERE utxo_address.address = ?
 `
+
+const exactAddressTouchedBinds = 3
 
 // exactAddressTransactionRows selects the address_transaction candidates for
 // the credential predicate that are applied and that touch an output stored at
@@ -632,7 +635,7 @@ WHERE ` + predicate
   )
   AND transaction_id IN (` + exactAddressTouchedTransactions + `
 )`
-	for range 4 {
+	for range exactAddressTouchedBinds {
 		args = append(args, address)
 	}
 	return query, args
@@ -1176,59 +1179,84 @@ func accountTransactionsQuery(
 	// association row, then its output index in that transaction for
 	// addresses first paid together. A key and a script payment credential
 	// sharing hash bytes are distinct addresses, so payment_script is part of
-	// the address throughout. The window reads the account's rows once
-	// on idx_addr_tx_stake_position. Joining a first-seen row back by payment
-	// key instead lets the planner probe idx_addr_tx_payment_position, which
-	// for a script payment key reads every account staking under it. The
-	// output-index lookup filters utxo on tx_id alone and matches the address
-	// inside the aggregate for the same reason: an equality on payment_key or
-	// the staking columns lets the planner pick their indexes instead.
+	// the address throughout.
+	//
+	// Those keys belong to the address, not the row, so address_order
+	// computes them once per address of the account, over its whole history:
+	// a range bound cannot change a retained row's first appearance, which is
+	// never later than the row. Its GROUP BY keeps the planner from inlining
+	// it into the row loop, which would recompute the lookups for every row.
+	// The page then reads the account's rows in (slot, tx_index) order on
+	// idx_addr_tx_stake_position and sorts only the rows of one position, so
+	// it stops after its offset plus its limit instead of ordering the whole
+	// history. The first-row lookups seek the stake index by slot and match
+	// the address inside the aggregate: an equality on payment_key lets the
+	// planner probe idx_addr_tx_payment_position, which for a script payment
+	// key reads every account staking under it. The output-index lookup
+	// filters utxo on tx_id alone for the same reason.
 	query := `
-WITH account_rows AS (
-  SELECT at.payment_key, at.payment_script, at.slot, at.tx_index,
-         at.transaction_id,
-         FIRST_VALUE(at.slot) OVER w AS first_slot,
-         FIRST_VALUE(at.tx_index) OVER w AS first_tx_index,
-         FIRST_VALUE(at.transaction_id) OVER w AS first_tx_id
-  FROM address_transaction at
-  WHERE at.credential_tag = ? AND at.staking_key = ?`
-	args := []any{credentialTag, stakingKey}
-	// The upper bound applies before the window: a later row never changes
-	// a retained row's first appearance, so leaving it out of the window
-	// spares computing first-seen values for the rest of the history. The
-	// lower bound stays outside, because earlier rows decide first
-	// appearance.
+WITH first_slots AS (
+  SELECT payment_key, payment_script, MIN(slot) AS first_slot
+  FROM address_transaction
+  WHERE credential_tag = ? AND staking_key = ?
+  GROUP BY payment_key, payment_script
+), first_positions AS (
+  SELECT g.payment_key, g.payment_script, g.first_slot,
+         (SELECT MIN(CASE WHEN b.payment_key = g.payment_key
+                           AND b.payment_script = g.payment_script
+                     THEN b.tx_index END)
+          FROM address_transaction b
+          WHERE b.credential_tag = ? AND b.staking_key = ?
+            AND b.slot = g.first_slot) AS first_tx_index
+  FROM first_slots g
+), first_seen AS (
+  SELECT f.payment_key, f.payment_script, f.first_slot, f.first_tx_index,
+         (SELECT MIN(CASE WHEN c.payment_key = f.payment_key
+                           AND c.payment_script = f.payment_script
+                           AND c.tx_index = f.first_tx_index
+                     THEN c.transaction_id END)
+          FROM address_transaction c
+          WHERE c.credential_tag = ? AND c.staking_key = ?
+            AND c.slot = f.first_slot) AS first_tx_id
+  FROM first_positions f
+), address_order AS (
+  SELECT s.payment_key, s.payment_script, s.first_slot, s.first_tx_index,
+         COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
+                                AND u.staking_key = ?
+                                AND u.payment_key = s.payment_key
+                                AND u.payment_script = s.payment_script
+                              THEN u.output_idx END)
+                   FROM utxo u WHERE u.tx_id = s.first_tx_id), 0)
+           AS first_output
+  FROM first_seen s
+  GROUP BY s.payment_key, s.payment_script, s.first_slot, s.first_tx_index,
+           s.first_tx_id
+)
+SELECT at.payment_key, at.payment_script, th.hash, at.slot, at.tx_index, ` +
+		appliedBlockHashSQL("tx") + `
+FROM address_transaction at
+JOIN address_order ao ON ao.payment_key = at.payment_key
+ AND ao.payment_script = at.payment_script
+JOIN "transaction" th ON th.id = at.transaction_id
+JOIN applied_transaction tx ON tx.tx_id = th.id
+WHERE at.credential_tag = ? AND at.staking_key = ?`
+	args := make([]any, 0, 14)
+	for range 5 {
+		args = append(args, credentialTag, stakingKey)
+	}
+	if from != nil {
+		query += " AND (at.slot, at.tx_index) >= (?, ?)"
+		args = append(args, from.Slot, from.TxIndex)
+	}
 	if to != nil {
 		query += " AND (at.slot, at.tx_index) <= (?, ?)"
 		args = append(args, to.Slot, to.TxIndex)
 	}
 	query += `
-  WINDOW w AS (
-    PARTITION BY at.payment_key, at.payment_script
-    ORDER BY at.slot ASC, at.tx_index ASC
-  )
-)
-SELECT ar.payment_key, ar.payment_script, th.hash, ar.slot, ar.tx_index, ` +
-		appliedBlockHashSQL("tx") + `
-FROM account_rows ar
-JOIN "transaction" th ON th.id = ar.transaction_id
-JOIN applied_transaction tx ON tx.tx_id = th.id
-WHERE 1 = 1`
-	if from != nil {
-		query += " AND (ar.slot, ar.tx_index) >= (?, ?)"
-		args = append(args, from.Slot, from.TxIndex)
-	}
-	query += `
-ORDER BY ar.slot ` + direction + `, ar.tx_index ` + direction +
-		`, ar.first_slot ` + direction + `, ar.first_tx_index ` + direction +
-		`, COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
-     AND u.staking_key = ? AND u.payment_key = ar.payment_key
-     AND u.payment_script = ar.payment_script
-     THEN u.output_idx END)
-   FROM utxo u WHERE u.tx_id = ar.first_tx_id), 0) ` +
-		direction + `, ar.payment_key ` + direction +
-		`, ar.payment_script ` + direction
-	args = append(args, credentialTag, stakingKey)
+ORDER BY at.slot ` + direction + `, at.tx_index ` + direction +
+		`, ao.first_slot ` + direction + `, ao.first_tx_index ` + direction +
+		`, ao.first_output ` + direction + `, at.payment_key ` + direction +
+		`, at.payment_script ` + direction
 	return query, args
 }
 

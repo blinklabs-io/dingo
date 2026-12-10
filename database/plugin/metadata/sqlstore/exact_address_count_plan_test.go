@@ -37,9 +37,10 @@ SELECT id,id,0 FROM "transaction"`,
 		`INSERT INTO utxo(tx_id,output_idx,added_slot,amount)
 SELECT id,0,id,'1' FROM "transaction"`,
 		// One output in 2,000 is at the counted address; the rest are at a
-		// pointer sibling sharing its payment key.
-		`INSERT INTO utxo_address(utxo_id,address)
-SELECT id, CASE WHEN id % 2000 = 0 THEN x'01' ELSE x'02' END FROM utxo`,
+		// pointer sibling sharing its payment key. Every writer copies the
+		// producer's id onto the row.
+		`INSERT INTO utxo_address(utxo_id,address,tx_id)
+SELECT id, CASE WHEN id % 2000 = 0 THEN x'01' ELSE x'02' END, tx_id FROM utxo`,
 		`INSERT INTO address_transaction(
     payment_key,payment_script,staking_key,credential_tag,
     transaction_id,slot,tx_index)
@@ -61,6 +62,9 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 		require.Contains(t, plan,
 			"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address=?)")
 		require.Contains(t, plan, "SEARCH address_transaction USING")
+		// The producers are read from the index's copy of utxo.tx_id: a utxo
+		// row per output at the address is a random read per output.
+		require.NotContains(t, plan, "SEARCH utxo USING", "analyzed=%v", analyzed)
 		for _, table := range []string{
 			"address_transaction", "utxo", "utxo_address", "applied_transaction",
 		} {
@@ -104,6 +108,8 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 				"SEARCH address_transaction USING INDEX idx_address_transaction_transaction_id (transaction_id=?)",
 				"%s analyzed=%v", order, analyzed)
 			require.NotContains(t, plan, "idx_addr_tx_payment_position",
+				"%s analyzed=%v", order, analyzed)
+			require.NotContains(t, plan, "SEARCH utxo USING",
 				"%s analyzed=%v", order, analyzed)
 			// The IN list's UNION orders its own branches. Outside it, the
 			// only sort is the DISTINCT over the address's candidates: none

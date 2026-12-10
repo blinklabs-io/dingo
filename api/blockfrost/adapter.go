@@ -4960,14 +4960,33 @@ func (a *NodeAdapter) AddressTransactions(
 	if isPaymentCred {
 		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
 	}
-
-	total, err := a.db().CountTransactionsByAddress(
-		ctx,
-		addr,
-		from,
-		to,
-		nil,
+	return a.exactAddressTransactions(
+		ctx, address, addr, params.Pagination, from, to,
 	)
+}
+
+// exactAddressTransactions pages the transactions of an exact address. Count
+// and page share one read transaction so they agree, and the page query is
+// skipped when the offset is at or past the total, since it can only return
+// no rows.
+//
+// The history is in a strict order, so a page nearer its far end is the same
+// rows as the page counted from that end in the opposite order, reversed.
+// Reading that page instead skips the fewer rows: the page query walks every
+// row before its offset, so the last page of a long history in either order
+// would otherwise read the whole history.
+func (a *NodeAdapter) exactAddressTransactions(
+	ctx context.Context,
+	address string,
+	addr lcommon.Address,
+	params PaginationParams,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) ([]AddressTransactionInfo, int, error) {
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	total, err := db.CountTransactionsByAddress(ctx, addr, from, to, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"count address transactions for %q: %w",
@@ -4975,16 +4994,22 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-
-	txs, err := a.db().GetTransactionsByAddressWithOrder(
-		ctx,
-		addr,
-		params.Pagination.Count,
-		(params.Pagination.Page-1)*params.Pagination.Count,
-		params.Pagination.Order,
-		from,
-		to,
-		nil,
+	offset, ok := paginationOffset(params)
+	if !ok || offset >= total {
+		return []AddressTransactionInfo{}, total, nil
+	}
+	end := min(offset+params.Count, total)
+	limit, order := params.Count, params.Order
+	reversed := total-end < offset
+	if reversed {
+		offset, limit = total-end, end-offset
+		order = PaginationOrderAsc
+		if strings.EqualFold(params.Order, PaginationOrderAsc) {
+			order = PaginationOrderDesc
+		}
+	}
+	txs, err := db.GetTransactionsByAddressWithOrder(
+		ctx, addr, limit, offset, order, from, to, txn,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -4993,7 +5018,9 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-
+	if reversed {
+		slices.Reverse(txs)
+	}
 	ret, err := a.transactionPositionInfos(ctx, txs)
 	if err != nil {
 		return nil, 0, err
