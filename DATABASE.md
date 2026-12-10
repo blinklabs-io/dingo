@@ -3993,22 +3993,20 @@ and with that streak taken out of each expiry, since reading them later as of
 the slot before the boundary needs the state journal, which is pruned k blocks
 into the epoch; and the votes on every live proposal as the boundary found
 them (`proposal_votes`: each proposal's transaction hash and action index with
-its live votes' voter type, credential and value), for the same reason: a vote
-changed within the epoch keeps only its latest value, so GetGovState,
-GetProposals and GetRatifyState take its boundary value from this list and
-read it as of the slot before the boundary only for a row without one. The
-proposal action bodies complete the
-staged enact state. A ledger-state import writes the imported pulser's DRep
-and pool distributions (the pool distribution marked
-`spo_distribution_delegated`, as the ledger's), its DRep registrations as the
-ledger encodes them
-(`imported_drep_state`, since the imported expiries count the tip's dormancy
-streak rather than the boundary's), encoded RatifyState and protocol
-parameters instead. Only the
-set holds these rows; the metadata store and the IndexerDB have no copy. The
-node-to-client governance queries that answer from the DRep pulser
-(`GetDRepStakeDistr`, `GetSPOStakeDistr`, `GetRatifyState`,
-`GetFuturePParams`, `GetGovState`) read them.
+its live votes' voter type, credential tag, credential and value), for the same
+reason: a vote changed within the epoch keeps only its latest value, so
+GetGovState, GetProposals and GetRatifyState take its boundary value from this
+list and read it as of the slot before the boundary only for a row without one.
+The proposal action bodies complete the staged enact state. A ledger-state
+import writes the imported pulser's DRep and pool distributions (the pool
+distribution marked `spo_distribution_delegated`, as the ledger's), its DRep
+registrations as the ledger encodes them (`imported_drep_state`, since the
+imported expiries count the tip's dormancy streak rather than the boundary's),
+encoded RatifyState and protocol parameters instead. Only the set holds these
+rows; the metadata store and the IndexerDB have no copy. The node-to-client
+governance queries that answer from the DRep pulser (`GetDRepStakeDistr`,
+`GetSPOStakeDistr`, `GetRatifyState`, `GetFuturePParams`, `GetGovState`) read
+them.
 
 The row is written in the batch of the commit that applies RATIFY, which for
 a deferred RATIFY is a commit after the boundary, and is journaled at the

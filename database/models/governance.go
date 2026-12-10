@@ -239,11 +239,11 @@ type GovernanceBoundarySnapshot struct {
 	// the boundary's streak, so an imported boundary carries the
 	// registrations themselves.
 	ImportedDRepState []byte `json:"imported_drep_state,omitempty"`
-	// DRepState is the DRep pulser's DRep registrations as a boundary Dingo
-	// computed captured them, vsDReps in the ledger's encoding with the
-	// dormancy streak already taken out of each expiry. Reading them later
-	// as of the slot before the boundary needs the UTxO set's journal, which
-	// is pruned k blocks into the epoch. Nil when the boundary did not
+	// DRepState is the DRep pulser's DRep registrations as captured at a
+	// boundary Dingo computed itself, vsDReps in the ledger's encoding with
+	// the dormancy streak already taken out of each expiry. Reading them
+	// later as of the slot before the boundary needs the UTxO set's journal,
+	// which is pruned k blocks into the epoch. Nil when the boundary did not
 	// record them.
 	DRepState []byte `json:"drep_state,omitempty"`
 	// ProposalVotes are the votes on every proposal pending as the boundary
