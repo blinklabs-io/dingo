@@ -249,3 +249,57 @@ func TestLiveRestoreAbortsWithPendingLeiosSigningReservation(t *testing.T) {
 	)
 	require.NoError(t, mgr.Stop())
 }
+
+func TestInterruptedRestoreRetainsLocalSigningFloor(t *testing.T) {
+	t.Parallel()
+	for _, betweenRenames := range []bool{false, true} {
+		name := "both_directories_present"
+		if betweenRenames {
+			name = "between_renames"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			current := filepath.Join(parent, "data")
+			staging := filepath.Join(parent, "staging")
+			require.NoError(t, os.Mkdir(current, 0o700))
+			require.NoError(t, os.Mkdir(staging, 0o700))
+			key, err := leios.ParseVoteSigningKey(
+				"0000000000000000000000000000000000000000000000000000000000000001",
+			)
+			require.NoError(t, err)
+			rb := lcommon.NewBlake2b256([]byte("rb"))
+			makeStore := func() *leios.FileLocalVoteSafety {
+				store, err := leios.NewFileLocalVoteSafety(
+					filepath.Join(current, leiosSigningStateDir),
+					[]byte("genesis"),
+				)
+				require.NoError(t, err)
+				return store
+			}
+			require.NoError(
+				t,
+				makeStore().Reserve(key.PublicKeyBytes(), 600, rb),
+			)
+			n := newSwapTestNode(t, current)
+			_, err = n.swapInRestoredDataDir(staging)
+			require.NoError(t, err)
+			floor := uint64(601)
+			if betweenRenames {
+				require.NoError(t, os.RemoveAll(current))
+				floor = 600
+			} else {
+				require.NoError(t, makeStore().Reserve(key.PublicKeyBytes(), floor, rb))
+			}
+			require.NoError(t, n.reconcileInterruptedLiveRestoreSwap())
+			require.ErrorIs(
+				t,
+				makeStore().Reserve(key.PublicKeyBytes(), floor-1, rb),
+				leios.ErrLocalVoteConflict,
+			)
+			require.NoError(
+				t,
+				makeStore().Reserve(key.PublicKeyBytes(), floor, rb),
+			)
+		})
+	}
+}

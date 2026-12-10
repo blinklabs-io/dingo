@@ -45,7 +45,8 @@ type LocalVoteSafetyStore interface {
 
 // FileLocalVoteSafety stores one fixed-size latest election per network and
 // BLS credential. It is not ledger data and must survive chain restoration.
-// Independent instances serialize through an operating-system file lock.
+// Independent instances use nonblocking operating-system file locks;
+// contention fails closed rather than waiting for another writer.
 type FileLocalVoteSafety struct {
 	dir           string
 	network       []byte
@@ -66,7 +67,7 @@ func NewFileLocalVoteSafety(
 	return &FileLocalVoteSafety{
 		dir:           dir,
 		network:       bytes.Clone(network),
-		syncDirectory: fsyncdir.Sync,
+		syncDirectory: fsyncdir.SyncStrict,
 	}, nil
 }
 

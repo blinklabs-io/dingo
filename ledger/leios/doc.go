@@ -39,8 +39,10 @@
 // announcement.
 //
 // Committees are recomputed from persisted stake snapshots; collected votes
-// live in a TTL-bounded memory store. Local signing decisions additionally
-// reserve an operational durable floor before signing. That history belongs
-// to a network genesis and BLS credential and survives rollback and manager
-// reconstruction; failure to persist prevents local signing.
+// live in a TTL-bounded memory store. A configured LocalVoteSafetyStore
+// additionally reserves a durable floor before local signing. Its history
+// belongs to a network genesis and BLS credential and survives rollback and
+// manager
+// reconstruction; persistence failure prevents local signing when configured.
+// Node composition configures a store; nil is the in-memory test seam.
 package leios

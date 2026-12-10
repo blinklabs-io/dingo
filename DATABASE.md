@@ -12523,10 +12523,11 @@ ranking block hash, followed by a checksum. It retains no per-vote history.
 A vote plan reserves all selected credentials before signing any of them.
 Replacement files sync before rename with at most four writes in flight, then
 one directory sync confirms the batch. Operating-system file locks acquired
-in credential order serialize independent store instances.
-A corrupt record or failed durability step refuses local signing. An identical
-message may be signed again after a restart; a conflicting same-slot message
-or an earlier election is refused.
+in credential order prevent concurrent store writes; contention fails closed.
+A corrupt record or failed durability step refuses local signing. Directory
+flushes are strict even on filesystems where ordinary snapshots permit a
+best-effort fallback. An identical message may be signed again after restart;
+a conflicting same-slot message or an earlier election is refused.
 
 These files must not be pruned with chain data or restored from a snapshot.
 Live restore preserves the current node's files in both the new data directory

@@ -554,10 +554,10 @@ type committeeResult struct {
 // VoteManager collects, validates, serves, and emits Leios votes. It
 // memoizes per-epoch voting committees from stake snapshots, tallies vote
 // stake per endorser block, and builds a certificate when verified votes
-// meet the stake quorum. All state is in-memory: raw votes live in a
-// TTL- and size-bounded serving store, dedup/tally accounting lives in a
-// separate record ledger pruned in lockstep with tallies (see
-// voteRecord), and committees are recomputed on demand.
+// meet the stake quorum. Raw votes live in a TTL- and size-bounded memory
+// store, dedup/tally accounting is pruned with tallies (see voteRecord), and
+// committees are recomputed on demand. Configured LocalVoteSafetyStore
+// retains authoritative local signing decisions outside rollbackable state.
 type VoteManager struct {
 	localVoteSafety        LocalVoteSafetyStore
 	localVoteReservationMu sync.Mutex

@@ -107,8 +107,34 @@ func preserveLeiosSigningState(dataDir, stagingDir string) error {
 			return err
 		}
 	}
-	if err := fsyncdir.Sync(dst); err != nil {
+	if err := fsyncdir.SyncStrict(dst); err != nil {
 		return err
 	}
-	return fsyncdir.Sync(stagingDir)
+	return fsyncdir.SyncStrict(stagingDir)
+}
+
+// A live restore can replace the directory entry that owns signing state.
+// Its parent must receive the same strict durability guarantee as each vote.
+func syncRestoreDataParent(parent string, dataDirs ...string) error {
+	present, err := hasLeiosSigningState(dataDirs...)
+	if err != nil {
+		return err
+	}
+	if present {
+		return fsyncdir.SyncStrict(parent)
+	}
+	return fsyncdir.Sync(parent)
+}
+
+func hasLeiosSigningState(dataDirs ...string) (bool, error) {
+	for _, dir := range dataDirs {
+		_, err := os.Stat(filepath.Join(dir, leiosSigningStateDir))
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
 }
