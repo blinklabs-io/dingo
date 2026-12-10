@@ -312,3 +312,127 @@ func TestScoreRejectionMatchesExpectedBesideDelegationFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestDepositFailuresAreScoredByCertificateType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		certType common.CertificateType
+		want     string
+		other    string
+	}{
+		{
+			"stake registration",
+			common.CertificateTypeStakeRegistration,
+			"IncorrectDepositDELEG",
+			"IncorrectDepositDRep",
+		},
+		{
+			"conway stake registration",
+			common.CertificateTypeRegistration,
+			"IncorrectDepositDELEG",
+			"IncorrectDepositDRep",
+		},
+		{
+			"DRep registration",
+			common.CertificateTypeRegistrationDrep,
+			"IncorrectDepositDRep",
+			"IncorrectDepositDELEG",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := fmt.Errorf("conway utxo validation rule 1: %w",
+				conway.CertificateDepositIncorrectError{
+					CertificateType: tc.certType,
+					Supplied:        1,
+					Expected:        2,
+				})
+			tx := &conway.ConwayTransaction{}
+			state := mockledger.NewLedgerStateBuilder().Build()
+			if got := rulePredicates(tx, state, err); !slices.Equal(
+				got,
+				[]string{tc.want},
+			) {
+				t.Fatalf("rulePredicates = %v, want [%s]", got, tc.want)
+			}
+			outcome, failure, scoreErr := scoreRejection(
+				"case",
+				expectedDoc{Predicate: tc.want},
+				tx,
+				state,
+				err,
+			)
+			if scoreErr != nil || failure != nil || outcome.Result != tc.want {
+				t.Fatalf(
+					"expected %s: outcome %q, failure %v, err %v",
+					tc.want, outcome.Result, failure, scoreErr,
+				)
+			}
+			outcome, failure, scoreErr = scoreRejection(
+				"case",
+				expectedDoc{Predicate: tc.other},
+				tx,
+				state,
+				err,
+			)
+			if scoreErr != nil || failure == nil || outcome.Result != tc.want {
+				t.Fatalf(
+					"expected %s: outcome %q, failure %v, err %v; want a failure reporting %s",
+					tc.other, outcome.Result, failure, scoreErr, tc.want,
+				)
+			}
+		})
+	}
+}
+
+func TestDepositPredicatesCoverEveryFailure(t *testing.T) {
+	t.Parallel()
+	err := errors.Join(
+		conway.CertificateDepositIncorrectError{
+			CertificateType: common.CertificateTypeStakeRegistration,
+		},
+		fmt.Errorf("wrapped: %w", conway.CertificateDepositIncorrectError{
+			CertificateType: common.CertificateTypeRegistrationDrep,
+		}),
+		conway.CertificateRefundIncorrectError{
+			CertificateType: common.CertificateTypeDeregistrationDrep,
+		},
+	)
+	want := []string{
+		"IncorrectDepositDELEG",
+		"IncorrectDepositDRep",
+		"IncorrectDepositDRep",
+	}
+	if got := depositPredicates(err); !slices.Equal(got, want) {
+		t.Fatalf("depositPredicates = %v, want %v", got, want)
+	}
+	state := mockledger.NewLedgerStateBuilder().Build()
+	got := rulePredicates(&conway.ConwayTransaction{}, state, err)
+	for _, predicate := range []string{"IncorrectDepositDELEG", "IncorrectDepositDRep"} {
+		if !slices.Contains(got, predicate) {
+			t.Fatalf("rulePredicates = %v, want %s", got, predicate)
+		}
+	}
+}
+
+func TestRefundMismatchReportsCertificateTypePredicate(t *testing.T) {
+	t.Parallel()
+	err := conway.CertificateRefundIncorrectError{
+		CertificateType: common.CertificateTypeDeregistrationDrep,
+	}
+	outcome, failure, scoreErr := scoreRejection(
+		"case",
+		expectedDoc{Predicate: "IncorrectDepositDELEG"},
+		&conway.ConwayTransaction{},
+		mockledger.NewLedgerStateBuilder().Build(),
+		err,
+	)
+	if scoreErr != nil || failure == nil ||
+		outcome.Result != "IncorrectDepositDRep" {
+		t.Fatalf(
+			"outcome %q, failure %v, err %v; want a failure reporting IncorrectDepositDRep",
+			outcome.Result, failure, scoreErr,
+		)
+	}
+}
