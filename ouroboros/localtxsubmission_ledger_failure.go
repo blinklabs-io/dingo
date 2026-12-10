@@ -58,8 +58,13 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 	if e, ok := errors.AsType[*eras.MissingVKeyWitnessesError](cause); ok {
 		return conwayUtxowMissingVKeyWitnesses(e.KeyHashes), true, nil
 	}
+	if e, ok := errors.AsType[*eras.CollectErrorsError](cause); ok {
+		if failure, ok := conwayCollectErrorsList(e.Errs); ok {
+			return failure, true, nil
+		}
+	}
 	if e, ok := errors.AsType[*eras.TranslationError](cause); ok {
-		if failure, ok := conwayCollectErrors(e); ok {
+		if failure, ok := conwayCollectErrorsList([]error{e}); ok {
 			return failure, true, nil
 		}
 	}
@@ -72,15 +77,6 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 				ledgerSet(datumHashItems(e.Acceptable)),
 			), true, nil
 		}
-	}
-	if e, ok := errors.AsType[*eras.NoRedeemerError](cause); ok {
-		return conwayUtxosFailure([]any{
-			conwayUtxosCollectErrors,
-			ledgerList([]any{[]any{
-				collectErrorNoRedeemer,
-				[]any{uint(e.Tag), e.Item},
-			}}),
-		}), true, nil
 	}
 	if e, ok := errors.AsType[*eras.UnspendableNoDatumHashError](cause); ok {
 		return conwayUtxowFailure(
@@ -684,11 +680,43 @@ const (
 	txOutSourceOutput                     = 1
 )
 
-// conwayCollectErrors encodes a script-context failure as the UTXOS
-// CollectErrors the node reports: a single BadTranslation, since
+// conwayCollectErrorsList encodes the UTXOS CollectErrors the node reports,
+// one entry per *eras.NoRedeemerError or *eras.TranslationError in order. A
+// translation failure is a single BadTranslation, since
 // scriptsWithContextFromLedgerTxInfoWithResult (Alonzo/Plutus/Evaluate.hs)
 // builds no further script context once one has failed.
-func conwayCollectErrors(e *eras.TranslationError) (any, bool) {
+func conwayCollectErrorsList(errs []error) (any, bool) {
+	entries := make([]any, 0, len(errs))
+	for _, err := range errs {
+		if e, ok := errors.AsType[*eras.NoRedeemerError](err); ok {
+			entries = append(entries, []any{
+				collectErrorNoRedeemer,
+				[]any{uint(e.Tag), e.Item},
+			})
+			continue
+		}
+		e, ok := errors.AsType[*eras.TranslationError](err)
+		if !ok {
+			return nil, false
+		}
+		entry, ok := conwayBadTranslation(e)
+		if !ok {
+			return nil, false
+		}
+		entries = append(entries, entry)
+	}
+	if len(entries) == 0 {
+		return nil, false
+	}
+	return conwayUtxosFailure([]any{
+		conwayUtxosCollectErrors,
+		ledgerList(entries),
+	}), true
+}
+
+// conwayBadTranslation encodes a script-context failure as a CollectError
+// BadTranslation.
+func conwayBadTranslation(e *eras.TranslationError) (any, bool) {
 	var contextError []any
 	if donation, ok := errorValue[conway.TreasuryDonationWithPlutusV1V2Error](e.Err); ok {
 		contextError = []any{conwayContextTreasuryDonation, donation.Donation}
@@ -713,11 +741,5 @@ func conwayCollectErrors(e *eras.TranslationError) (any, bool) {
 	if e.Redeemers <= 0 {
 		return nil, false
 	}
-	return conwayUtxoFailure([]any{
-		gledger.ConwayUtxoUtxosFailure,
-		[]any{
-			conwayUtxosCollectErrors,
-			ledgerList([]any{[]any{collectErrorBadTranslation, contextError}}),
-		},
-	}), true
+	return []any{collectErrorBadTranslation, contextError}, true
 }

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"math/big"
 	"slices"
+	"strings"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -105,6 +106,30 @@ func (e *NoRedeemerError) Error() string {
 }
 func (e *NoRedeemerError) Unwrap() error { return e.Err }
 
+// CollectErrorsError is the failure the UTXOS rule reports when it cannot
+// collect the inputs of the transaction's Plutus scripts: Errs holds each
+// *NoRedeemerError, then any *TranslationError, in the order cardano-node
+// lists them. It unwraps to the rule failure behind the first of them, not to
+// the collect errors, so it stays one failure.
+type CollectErrorsError struct {
+	Errs []error
+}
+
+func (e *CollectErrorsError) Error() string {
+	msgs := make([]string, 0, len(e.Errs))
+	for _, err := range e.Errs {
+		msgs = append(msgs, err.Error())
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e *CollectErrorsError) Unwrap() error {
+	if len(e.Errs) == 0 {
+		return nil
+	}
+	return errors.Unwrap(e.Errs[0])
+}
+
 // UnspendableNoDatumHashError is a Conway witness failure carrying every
 // spent input locked by a Plutus V1 or V2 script whose output has neither a
 // datum nor a datum hash. Err is the rule's own failure.
@@ -153,12 +178,11 @@ func missingRedeemerDetail(
 	return &MissingRedeemerError{Tag: found.Tag, Item: found.Item, Err: err}
 }
 
-// missingRedeemerFailures reports each missing redeemer once, at the later
-// of the ranks it was found at, since two gouroboros rules find it and the
-// ledger reports it once, after the datum checks (hasExactSetOfRedeemers in
-// Alonzo/Rules/Utxow.hs). For each it adds the NoRedeemer failure UTXOS
-// reports collecting the script's inputs (scriptsWithContextFromLedgerTxInfo
-// in Alonzo/Plutus/Evaluate.hs), ranked with the other collect failures.
+// missingRedeemerFailures reports each missing redeemer once, since two
+// gouroboros rules find it and the ledger reports it once, from
+// hasExactSetOfRedeemers (Alonzo/Rules/Utxow.hs). It adds the UTXOS
+// CollectErrors failure collecting the scripts' inputs reports for them
+// (collectErrorsFailure).
 func missingRedeemerFailures(
 	failures []rankedRuleFailure,
 ) []rankedRuleFailure {
@@ -166,9 +190,9 @@ func missingRedeemerFailures(
 		key    lcommon.RedeemerKey
 		script lcommon.ScriptHash
 	}
-	seen := map[redeemerKey]int{}
+	seen := map[redeemerKey]struct{}{}
 	ret := make([]rankedRuleFailure, 0, len(failures))
-	var collect []rankedRuleFailure
+	var noRedeemers []collectNoRedeemer
 	for _, failure := range failures {
 		missing, ok := errors.AsType[*MissingRedeemerError](failure.err)
 		if !ok {
@@ -186,18 +210,16 @@ func missingRedeemerFailures(
 			key:    lcommon.RedeemerKey{Tag: rule.Tag, Index: rule.Index},
 			script: rule.ScriptHash,
 		}
-		if idx, dup := seen[key]; dup {
-			if failure.rank > ret[idx].rank {
-				ret[idx] = failure
-			}
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		seen[key] = len(ret)
+		seen[key] = struct{}{}
+		failure.rank = conwayRuleIdRank(
+			lcommon.UtxoValidationRuleRequiredRedeemers,
+		)
 		ret = append(ret, failure)
-		collect = append(collect, rankedRuleFailure{
-			rank: conwayRuleIdRank(
-				lcommon.UtxoValidationRuleInlineDatumsWithPlutusV1,
-			),
+		noRedeemers = append(noRedeemers, collectNoRedeemer{
+			key: key.key,
 			err: &NoRedeemerError{
 				Tag:  missing.Tag,
 				Item: missing.Item,
@@ -205,7 +227,62 @@ func missingRedeemerFailures(
 			},
 		})
 	}
-	return append(ret, collect...)
+	if len(noRedeemers) == 0 {
+		return ret
+	}
+	return collectErrorsFailure(ret, noRedeemers)
+}
+
+// collectNoRedeemer is a NoRedeemer collect error with its redeemer key.
+type collectNoRedeemer struct {
+	key lcommon.RedeemerKey
+	err *NoRedeemerError
+}
+
+// collectErrorsFailure replaces a translation failure among the failures
+// with the single CollectErrors list collectPlutusScriptsWithContext
+// (Alonzo/Plutus/Evaluate.hs) reports. It walks the scripts in collect
+// order and, from the first that has no redeemer or fails translation,
+// prepends each failure; once one has failed it translates no other script.
+// So the list holds the scripts with no redeemer, last first, then the
+// BadTranslation only when its script comes before all of them.
+func collectErrorsFailure(
+	failures []rankedRuleFailure,
+	noRedeemers []collectNoRedeemer,
+) []rankedRuleFailure {
+	slices.SortStableFunc(noRedeemers, func(a, b collectNoRedeemer) int {
+		switch {
+		case collectOrderLess(a.key, b.key):
+			return 1
+		case collectOrderLess(b.key, a.key):
+			return -1
+		}
+		return 0
+	})
+	collect := &CollectErrorsError{Errs: make([]error, 0, len(noRedeemers)+1)}
+	for _, e := range noRedeemers {
+		collect.Errs = append(collect.Errs, e.err)
+	}
+	rank := conwayRuleIdRank(lcommon.UtxoValidationRuleInlineDatumsWithPlutusV1)
+	translated := false
+	ret := make([]rankedRuleFailure, 0, len(failures)+1)
+	for _, failure := range failures {
+		translation, ok := errors.AsType[*TranslationError](failure.err)
+		if !ok {
+			ret = append(ret, failure)
+			continue
+		}
+		if !translated &&
+			collectOrderLess(
+				translation.first,
+				noRedeemers[len(noRedeemers)-1].key,
+			) {
+			collect.Errs = append(collect.Errs, translation)
+			translated = true
+			rank = failure.rank
+		}
+	}
+	return append(ret, rankedRuleFailure{rank: rank, err: collect})
 }
 
 // unspendableNoDatumHashDetail collects the spent inputs that

@@ -697,17 +697,43 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 			expected: ledgerTestUtxow(10, []any{[]any{[]any{3, account}, script[:]}}),
 		},
 		"no redeemer": {
-			cause: &eras.NoRedeemerError{
-				Tag:  lcommon.RedeemerTagMint,
-				Item: script[:],
-				Err: lcommon.MissingRedeemerForScriptError{
-					ScriptHash: lcommon.ScriptHash(script),
-					Tag:        lcommon.RedeemerTagMint,
+			cause: &eras.CollectErrorsError{Errs: []error{
+				&eras.NoRedeemerError{
+					Tag:  lcommon.RedeemerTagMint,
+					Item: script[:],
+					Err: lcommon.MissingRedeemerForScriptError{
+						ScriptHash: lcommon.ScriptHash(script),
+						Tag:        lcommon.RedeemerTagMint,
+					},
 				},
-			},
+			}},
 			// UTXOS CollectErrors (1) holding NoRedeemer (0) with the
 			// purpose's tag and item.
 			expected: ledgerTestUtxo(0, []any{1, []any{[]any{0, []any{1, script[:]}}}}),
+		},
+		"no redeemer and bad translation": {
+			cause: &eras.CollectErrorsError{Errs: []error{
+				&eras.NoRedeemerError{
+					Tag:  lcommon.RedeemerTagMint,
+					Item: script[:],
+					Err: lcommon.MissingRedeemerForScriptError{
+						ScriptHash: lcommon.ScriptHash(script),
+						Tag:        lcommon.RedeemerTagMint,
+					},
+				},
+				&eras.TranslationError{
+					Redeemers:        1,
+					InlineDatumInput: ledgerTestTxIn(0x01, 2),
+					Err:              lcommon.InlineDatumsNotSupportedError{},
+				},
+			}},
+			// One CollectErrors list: NoRedeemer (0), then BadTranslation
+			// (3) of a Babbage context error (8) for an inline datum (4) in
+			// a spent input (0).
+			expected: ledgerTestUtxo(0, []any{1, []any{
+				[]any{0, []any{1, script[:]}},
+				[]any{3, []any{8, []any{4, []any{0, ledgerTestTxInWire(0x01, 2)}}}},
+			}}),
 		},
 		"unspendable without datum hash": {
 			cause: &eras.UnspendableNoDatumHashError{

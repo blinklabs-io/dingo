@@ -24,11 +24,16 @@ import (
 )
 
 // conwayLedgerRuleOrder lists the gouroboros Conway rules in the order
-// cardano-ledger checks the conditions they implement, so a rejection lists
-// its failures as cardano-node does. The ledger collects every failure rather
-// than stopping at the first, so this order is the order of the reported
-// list. The LEDGER rule (eras/conway/impl/src/Cardano/Ledger/Conway/Rules/
-// Ledger.hs) runs its own checks, then CERTS, then GOV, then UTXOW. UTXOW
+// cardano-node reports the failures of the conditions they implement. The
+// ledger collects every failure rather than stopping at the first. Each rule
+// in small-steps (applyRuleInternal in libs/small-steps/src/Control/State/
+// Transition/Extended.hs) prepends its own failures and prepends a sub-rule's
+// list element by element, which reverses that list. Conway applies MEMPOOL,
+// which runs LEDGER, so the failures LEDGER and UTXO check come out in check
+// order, while UTXOW's come out in reverse, after the whole UTXO subtree.
+//
+// LEDGER (eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs) runs
+// its own checks, then CERTS, then GOV, then UTXOW. UTXOW
 // (babbageUtxowTransition in eras/babbage/impl/src/Cardano/Ledger/Babbage/
 // Rules/Utxow.hs) checks scripts, datums, redeemers, witnesses, metadata and
 // the script integrity hash, then runs UTXO. UTXO (babbageUtxoValidation in
@@ -64,20 +69,7 @@ var conwayLedgerRuleOrder = []lcommon.UtxoValidationRuleId{
 	lcommon.UtxoValidationRuleCCVotingRestrictions,
 	lcommon.UtxoValidationRuleUnelectedCommitteeVoters,
 	lcommon.UtxoValidationRuleUnknownVoters,
-	// UTXOW
-	lcommon.UtxoValidationRuleNativeScripts,
-	lcommon.UtxoValidationRuleScriptWitnesses,
-	lcommon.UtxoValidationRuleRedeemerAndScriptWitnesses,
-	lcommon.UtxoValidationRuleSupplementalDatums,
-	lcommon.UtxoValidationRuleRequiredRedeemers,
-	lcommon.UtxoValidationRuleExtraneousRedeemers,
-	lcommon.UtxoValidationRuleSignatures,
-	lcommon.UtxoValidationRuleRequiredVKeyWitnesses,
-	lcommon.UtxoValidationRuleCollateralVKeyWitnesses,
-	lcommon.UtxoValidationRuleMetadata,
-	lcommon.UtxoValidationRuleMalformedReferenceScripts,
-	lcommon.UtxoValidationRuleScriptDataHash,
-	// UTXO
+	// UTXOW's subtree first. UTXO, in check order:
 	lcommon.UtxoValidationRuleDisjointRefInputs,
 	lcommon.UtxoValidationRuleOutsideValidityInterval,
 	lcommon.UtxoValidationRuleOutsideForecast,
@@ -107,6 +99,22 @@ var conwayLedgerRuleOrder = []lcommon.UtxoValidationRuleId{
 	lcommon.UtxoValidationRuleInlineDatumsWithPlutusV1,
 	lcommon.UtxoValidationRuleConwayFeaturesWithPlutusV1V2,
 	lcommon.UtxoValidationRulePlutusScripts,
+	// UTXOW's own checks, in reverse: the integrity hash, well-formed
+	// scripts, metadata, needed then verified witnesses,
+	// hasExactSetOfRedeemers (extra, then missing), datums, missing scripts,
+	// native scripts.
+	lcommon.UtxoValidationRuleScriptDataHash,
+	lcommon.UtxoValidationRuleMalformedReferenceScripts,
+	lcommon.UtxoValidationRuleMetadata,
+	lcommon.UtxoValidationRuleRequiredVKeyWitnesses,
+	lcommon.UtxoValidationRuleCollateralVKeyWitnesses,
+	lcommon.UtxoValidationRuleSignatures,
+	lcommon.UtxoValidationRuleRequiredRedeemers,
+	lcommon.UtxoValidationRuleExtraneousRedeemers,
+	lcommon.UtxoValidationRuleSupplementalDatums,
+	lcommon.UtxoValidationRuleRedeemerAndScriptWitnesses,
+	lcommon.UtxoValidationRuleScriptWitnesses,
+	lcommon.UtxoValidationRuleNativeScripts,
 }
 
 // conwayRuleRanks maps each upstream rule index to its position in

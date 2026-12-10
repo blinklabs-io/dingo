@@ -362,7 +362,11 @@ func TestValidateTxConwayReportsMissingRedeemerOnceAndNoRedeemer(t *testing.T) {
 				},
 			},
 		},
-		map[uint]any{7: []any{[]byte(plutusScript)}},
+		// The witness datum is supplemental and not allowed.
+		map[uint]any{
+			4: []any{uint64(7)},
+			7: []any{[]byte(plutusScript)},
+		},
 		true,
 		nil,
 	})
@@ -372,29 +376,151 @@ func TestValidateTxConwayReportsMissingRedeemerOnceAndNoRedeemer(t *testing.T) {
 	err = ValidateTxConway(tx, 0, ls, &conway.ConwayProtocolParameters{})
 	require.Error(t, err)
 	var (
-		missing       []*MissingRedeemerError
-		noRedeemer    *NoRedeemerError
-		missingIdx    = -1
-		noRedeemerIdx = -1
+		missing         []*MissingRedeemerError
+		collect         *CollectErrorsError
+		missingIdx      = -1
+		collectIdx      = -1
+		supplementalIdx = -1
 	)
 	for idx, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+		if _, ok := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](joined); ok {
+			supplementalIdx = idx
+		}
 		if m, ok := errors.AsType[*MissingRedeemerError](joined); ok {
 			missing = append(missing, m)
 			missingIdx = idx
 		}
-		if n, ok := errors.AsType[*NoRedeemerError](joined); ok {
-			require.Nil(t, noRedeemer, "NoRedeemer reported twice: %v", err)
-			noRedeemer = n
-			noRedeemerIdx = idx
+		if c, ok := errors.AsType[*CollectErrorsError](joined); ok {
+			require.Nil(t, collect, "CollectErrors reported twice: %v", err)
+			collect = c
+			collectIdx = idx
 		}
 	}
 	require.Len(t, missing, 1, "missing redeemers: %v", err)
 	assert.Equal(t, lcommon.RedeemerTagMint, missing[0].Tag)
 	assert.Equal(t, policy.Bytes(), missing[0].Item)
-	require.NotNil(t, noRedeemer, "no NoRedeemer collect failure: %v", err)
+	require.NotNil(t, collect, "no CollectErrors failure: %v", err)
+	require.Len(t, collect.Errs, 1)
+	noRedeemer, ok := collect.Errs[0].(*NoRedeemerError)
+	require.True(t, ok, "collect error %T is not NoRedeemer", collect.Errs[0])
 	assert.Equal(t, lcommon.RedeemerTagMint, noRedeemer.Tag)
 	assert.Equal(t, missing[0].Item, noRedeemer.Item)
-	assert.Greater(t, noRedeemerIdx, missingIdx, "UTXOS reports after UTXOW")
+	// UTXOW reports its own checks in reverse, after the UTXO subtree.
+	assert.Less(t, collectIdx, missingIdx, "UTXOS reports before UTXOW")
+	// hasExactSetOfRedeemers runs after missingRequiredDatums.
+	require.NotEqual(t, -1, supplementalIdx, "no supplemental datums: %v", err)
+	assert.Less(t, missingIdx, supplementalIdx, "failures: %v", err)
+}
+
+// collectPlutusScriptsWithContext (Alonzo/Plutus/Evaluate.hs) reports one
+// CollectErrors list: from the first script, in spending, withdrawal,
+// certificate, minting order, that has no redeemer or fails translation, it
+// keeps each later script with no redeemer, last found first. A script that
+// fails translation after an earlier failure is not translated.
+func TestValidateTxConwayMergesCollectErrors(t *testing.T) {
+	t.Parallel()
+	v1Script := lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
+	v3Script := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x03})
+	inlineDatum, err := cbor.Encode(uint64(42))
+	require.NoError(t, err)
+	inlineOutput := func(script lcommon.ScriptHash) lcommon.TransactionOutput {
+		raw, err := cbor.Encode(map[uint]any{
+			0: append([]byte{0x70}, script[:]...),
+			1: uint64(5_000_000),
+			2: []any{1, cbor.Tag{Number: 24, Content: inlineDatum}},
+		})
+		require.NoError(t, err)
+		out, err := babbage.NewBabbageTransactionOutputFromCbor(raw)
+		require.NoError(t, err)
+		return out
+	}
+	spent := rejectionTestInput(0x01)
+	tests := map[string]struct {
+		spendScript lcommon.Script
+		mintScript  lcommon.Script
+		redeemer    []any
+		want        []lcommon.RedeemerTag
+		translation bool
+	}{
+		// The V1 spend fails translation first; the mint has no redeemer.
+		"translation first": {
+			spendScript: v1Script,
+			mintScript:  v3Script,
+			redeemer:    []any{0, 0, uint64(0), []any{uint64(1), uint64(1)}},
+			want:        []lcommon.RedeemerTag{lcommon.RedeemerTagMint},
+			translation: true,
+		},
+		// The V3 spend has no redeemer, so the V1 mint is not translated.
+		"no redeemer first": {
+			spendScript: v3Script,
+			mintScript:  v1Script,
+			redeemer:    []any{1, 0, uint64(0), []any{uint64(1), uint64(1)}},
+			want:        []lcommon.RedeemerTag{lcommon.RedeemerTagSpend},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			policy := tc.mintScript.Hash()
+			ls := newMockLedgerState()
+			ls.addUtxo(spent, inlineOutput(tc.spendScript.Hash()))
+			witnesses := map[uint]any{5: []any{tc.redeemer}}
+			for _, script := range []lcommon.Script{tc.spendScript, tc.mintScript} {
+				switch s := script.(type) {
+				case lcommon.PlutusV1Script:
+					witnesses[3] = []any{[]byte(s)}
+				case lcommon.PlutusV3Script:
+					witnesses[7] = []any{[]byte(s)}
+				}
+			}
+			raw, err := cbor.Encode([]any{
+				map[uint]any{
+					0: rejectionTestInputSet(spent),
+					1: []any{},
+					2: uint64(200_000),
+					9: map[cbor.ByteString]map[cbor.ByteString]int64{
+						cbor.NewByteString(policy[:]): {
+							cbor.NewByteString([]byte("tok")): 1,
+						},
+					},
+				},
+				witnesses,
+				true,
+				nil,
+			})
+			require.NoError(t, err)
+			tx, err := conway.NewConwayTransactionFromCbor(raw)
+			require.NoError(t, err)
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = 10
+			err = ValidateTxConway(tx, 0, ls, pp)
+			require.Error(t, err)
+			var collect []*CollectErrorsError
+			for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
+				if c, ok := errors.AsType[*CollectErrorsError](joined); ok {
+					collect = append(collect, c)
+				}
+				_, translation := errors.AsType[*TranslationError](joined)
+				assert.False(t, translation, "translation outside CollectErrors: %v", joined)
+			}
+			require.Len(t, collect, 1, "CollectErrors failures: %v", err)
+			var tags []lcommon.RedeemerTag
+			translation := false
+			for idx, e := range collect[0].Errs {
+				switch e := e.(type) {
+				case *NoRedeemerError:
+					tags = append(tags, e.Tag)
+				case *TranslationError:
+					assert.Equal(t, len(collect[0].Errs)-1, idx, "BadTranslation is listed last")
+					translation = true
+				default:
+					t.Fatalf("unexpected collect error %T", e)
+				}
+			}
+			assert.Equal(t, tc.want, tags)
+			assert.Equal(t, tc.translation, translation)
+		})
+	}
 }
 
 // A Plutus V1 or V2 script output with neither a datum nor a datum hash
