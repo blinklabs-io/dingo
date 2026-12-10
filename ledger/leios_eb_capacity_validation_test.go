@@ -109,7 +109,7 @@ func TestLeiosPeerEndorserBlockZeroCapacity(t *testing.T) {
 				f.originHash,
 				[][]byte{leiosBasisEndorserTx(t, f.txs[0])},
 			)
-			require.Error(t, err)
+			require.ErrorContains(t, err, "capacity unavailable")
 		})
 	}
 }

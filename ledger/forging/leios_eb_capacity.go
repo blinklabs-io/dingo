@@ -16,6 +16,7 @@ package forging
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 
@@ -281,12 +282,16 @@ type LeiosEBCapacityValidator struct {
 }
 
 // NewLeiosEBCapacityValidator creates a validator using the parameters of the
-// announcing block's ledger view.
+// announcing block's Dijkstra ledger view. Earlier-era parameters cannot
+// establish the capacity of the Dijkstra transactions the peer path decodes.
 func NewLeiosEBCapacityValidator(
 	pparams lcommon.ProtocolParameters,
 ) (*LeiosEBCapacityValidator, error) {
-	if _, err := extractPParamsLimits(pparams); err != nil {
-		return nil, errors.Join(eras.ErrIncompatibleProtocolParams, err)
+	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); !ok || pp == nil {
+		return nil, fmt.Errorf(
+			"%w: leios endorser-block capacity requires Dijkstra parameters",
+			eras.ErrIncompatibleProtocolParams,
+		)
 	}
 	caps, ok := effectiveLeiosEBCaps(leiosEBCaps{}, pparams)
 	if !ok {

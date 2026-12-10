@@ -434,11 +434,9 @@ closure may contribute ledger effects. Pending work and rollback handling
 must preserve the association between an endorser block and the ranking
 chain that made it applicable.
 
-Before voting, the ledger bounds the complete ordered closure by the announcing
-view's protocol capacity, using the same aggregate measure as local forging:
-transaction and manifest bytes, declared execution units, and top-level
-non-distinct reference-script bytes. Forging may select a smaller capacity
-share; peer validation uses the whole protocol capacity.
+Before voting, the ledger bounds the complete ordered closure against the whole
+protocol capacity of the announcing ledger view, using the same capacity
+validation as local forging.
 
 Leios storage and committee state have their own ownership, but transaction
 execution still uses the ledger's ordered state transition path. Protocol

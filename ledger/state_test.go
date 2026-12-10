@@ -5753,24 +5753,33 @@ func TestLeiosValidationSessionRollsBackStagedCertificateWrites(t *testing.T) {
 	fxAttachLedgerDB(t, ls)
 	publishGovernanceTestEpoch(ls, 0, eras.ConwayEraDesc)
 
-	err = ls.withResolvingTxValidationSession(context.Background(), txValidationForge, nil, nil, true, false, nil, func(
-		_ func(lcommon.Transaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo, *utxoref.StateOverlay) error,
-		_ func() bool,
-		_ func(func() error) (bool, error),
-		applyTx txValidationApplyFunc,
-		_ txValidationResolveFunc,
-		_ txValidationAppliedFunc,
-		_ forging.TxRefScriptSizeFunc,
-		_ lcommon.ProtocolParameters,
-	) error {
-		return applyTx(
-			tx,
-			0,
-			ocommon.Point{Slot: 1, Hash: bytes.Repeat([]byte{0x63}, lcommon.Blake2b256Size)},
-			uint(conway.EraIdConway),
-			1,
-		)
-	})
+	err = ls.withResolvingTxValidationSession(
+		context.Background(), txValidationForge, nil, nil, true, false, nil, func(
+			_ func(
+				lcommon.Transaction,
+				map[utxoref.Key]struct{},
+				map[utxoref.Key]lcommon.Utxo,
+				*utxoref.StateOverlay,
+			) error,
+			_ func() bool,
+			_ func(func() error) (bool, error),
+			applyTx txValidationApplyFunc,
+			_ txValidationResolveFunc,
+			_ txValidationAppliedFunc,
+			_ forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
+		) error {
+			return applyTx(
+				tx,
+				0,
+				ocommon.Point{
+					Slot: 1,
+					Hash: bytes.Repeat([]byte{0x63}, lcommon.Blake2b256Size),
+				},
+				uint(conway.EraIdConway),
+				1,
+			)
+		})
 	require.NoError(t, err)
 
 	_, err = seedDB(t, db).GetDrepByCredential(context.Background(), 0, credential, true, nil)
