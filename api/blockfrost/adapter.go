@@ -6553,15 +6553,15 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 		hashes = append(hashes, utxo.TxId)
 	}
 
-	txs, err := a.db().GetTransactionsByHashes(ctx, hashes, nil)
+	blockHashes, err := a.db().GetTransactionBlockHashes(ctx, hashes, nil)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"get transactions for address UTxO block mapping: %w",
+			"get transaction block hashes for address UTxO block mapping: %w",
 			err,
 		)
 	}
-	for _, tx := range txs {
-		ret[hex.EncodeToString(tx.Hash)] = hex.EncodeToString(tx.BlockHash)
+	for txHash, blockHash := range blockHashes {
+		ret[hex.EncodeToString([]byte(txHash))] = hex.EncodeToString(blockHash)
 	}
 	return ret, nil
 }

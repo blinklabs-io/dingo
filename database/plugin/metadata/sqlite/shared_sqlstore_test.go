@@ -3698,3 +3698,55 @@ INSERT INTO resign_committee_cold (
 		},
 	}, got)
 }
+
+func TestSharedSQLStoreGetTransactionBlockHashes(t *testing.T) {
+	t.Parallel()
+	// A limit of two splits the five requested hashes over three chunks, so
+	// results from every chunk, including the last short one, must be kept.
+	store, raw := newSharedSQLStoreWithParameterLimit(t, 2)
+	blockA := bytes.Repeat([]byte{0xe1}, 32)
+	blockB := bytes.Repeat([]byte{0xe2}, 32)
+	txA := &mockTransaction{hash: lcommon.Blake2b256{0xe3}, isValid: true}
+	txB := &mockTransaction{hash: lcommon.Blake2b256{0xe4}, isValid: true}
+	require.NoError(t, store.SetTransaction(
+		txA, ocommon.Point{Slot: 10, Hash: blockA}, 0, nil, false, nil, 0,
+	))
+	require.NoError(t, store.SetTransaction(
+		txB, ocommon.Point{Slot: 20, Hash: blockB}, 0, nil, false, nil, 0,
+	))
+	// A transaction identity with no applied record has no block.
+	identityOnly := bytes.Repeat([]byte{0xe6}, 32)
+	_, err := raw.Exec(
+		`INSERT INTO "transaction" (hash) VALUES (?)`, identityOnly,
+	)
+	require.NoError(t, err)
+	// An applied transaction whose block_id is NULL is present with an empty
+	// block hash, which is distinct from an absent one.
+	noBlock := bytes.Repeat([]byte{0xe7}, 32)
+	_, err = raw.Exec(`INSERT INTO "transaction" (hash) VALUES (?)`, noBlock)
+	require.NoError(t, err)
+	_, err = raw.Exec(`INSERT INTO applied_transaction (tx_id, block_id)
+SELECT id, NULL FROM "transaction" WHERE hash = ?`, noBlock)
+	require.NoError(t, err)
+	unknown := bytes.Repeat([]byte{0xe5}, 32)
+
+	got, err := store.GetTransactionBlockHashes(
+		[][]byte{
+			txA.hash.Bytes(), unknown, identityOnly, noBlock, unknown,
+			txB.hash.Bytes(),
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]byte{
+		string(txA.hash.Bytes()): blockA,
+		string(txB.hash.Bytes()): blockB,
+		string(noBlock):          nil,
+	}, got)
+	require.Contains(t, got, string(noBlock))
+	require.NotContains(t, got, string(identityOnly))
+
+	empty, err := store.GetTransactionBlockHashes(nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}
