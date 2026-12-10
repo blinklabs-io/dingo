@@ -133,7 +133,7 @@ func TestQueryShelleyGovStateAnswersAfterTheJournalPassesTheBoundary(
 	asOf := *snapshot
 	asOf.DRepState = nil
 	readAsOf, err := f.ls.boundaryDRepState(
-		ctx, nil, result.NewCurrentEpoch, &asOf, false,
+		ctx, nil, QueryPoint{}, result.NewCurrentEpoch, &asOf, false,
 	)
 	require.NoError(t, err)
 	require.Equal(t, []byte(readAsOf), snapshot.DRepState)

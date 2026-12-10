@@ -52,7 +52,7 @@ type ratifyOutcome struct {
 // epochRatifyOutcome completes the pulser of epoch from the boundary
 // snapshot: the pass starts from the enact state the epoch began with, whose
 // committee, constitution, roots and protocol parameters change only at a
-// boundary and so are read at the tip, and applies each ratified action's
+// boundary and so are read at the query point, and applies each ratified action's
 // body in ratification order, as ENACT does. Each enacted action is reported
 // with the votes it had when the epoch began, the snapshot the pulser
 // ratified it from.
@@ -69,13 +69,13 @@ func (ls *LedgerState) epochRatifyOutcome(
 		delayed:     snapshot.Delayed,
 	}
 	var err error
-	if out.roots, err = ls.govStateRoots(ctx, txn); err != nil {
+	if out.roots, err = ls.govStateRoots(ctx, txn, at); err != nil {
 		return nil, err
 	}
-	if out.committee, err = ls.govStateCommittee(ctx, txn); err != nil {
+	if out.committee, err = ls.govStateCommittee(ctx, txn, at); err != nil {
 		return nil, err
 	}
-	if out.constitution, err = ls.govStateConstitution(txn); err != nil {
+	if out.constitution, err = ls.govStateConstitution(txn, at); err != nil {
 		return nil, err
 	}
 	reply, err := ls.queryShelleyCurrentProtocolParams(ctx, at, txn)

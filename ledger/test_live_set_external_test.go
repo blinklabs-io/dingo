@@ -16,6 +16,7 @@ package ledger_test
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -34,6 +35,11 @@ func init() {
 	}
 	ledger.DRepSumForbiddenForTest = func(set ledger.UtxoSetWriter) ledger.UtxoSetWriter {
 		return &noDRepSumSet{Set: set.(*utxoset.Set)}
+	}
+	ledger.StateFloorForTest = func(
+		set ledger.UtxoSetWriter, floor uint64,
+	) ledger.UtxoSetWriter {
+		return &stateFloorSet{Set: set.(*utxoset.Set), floor: floor}
 	}
 	ledger.LiveSetOfForTest = func(db *database.Database) (ledger.UtxoSetWriter, bool) {
 		set, ok := livesettest.LedgerDBOf(db)
@@ -107,6 +113,32 @@ func (s *observedLedgerSet) ApplyLedgerChanges(
 	}
 	s.afterCommit()
 	return nil
+}
+
+// stateFloorSet reports the state journal as not reaching a slot below floor.
+type stateFloorSet struct {
+	*utxoset.Set
+	floor uint64
+}
+
+func (s *stateFloorSet) Inner() *utxoset.Set { return s.Set }
+
+func (s *stateFloorSet) StateReachesSlot(slot uint64) error {
+	if slot+1 < s.floor {
+		return fmt.Errorf(
+			"%w: state journal floor %d", ledger.ErrLedgerStateAsOfUnavailable,
+			s.floor,
+		)
+	}
+	return s.Set.StateReachesSlot(slot)
+}
+
+func (s *stateFloorSet) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
+	view, release, err := s.Set.SnapshotUtxoSet()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &stateFloorSet{Set: view.(*utxoset.Set), floor: s.floor}, release, nil
 }
 
 // noDRepSumSet fails the read a DRep power sum makes of the delegators of a

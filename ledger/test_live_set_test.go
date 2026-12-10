@@ -57,6 +57,12 @@ var LiveSetOfForTest func(db *database.Database) (UtxoSetWriter, bool)
 // summed from the delegators instead of answered from the maintained totals.
 var DRepSumForbiddenForTest func(UtxoSetWriter) UtxoSetWriter
 
+// StateFloorForTest is installed by the external tests. It returns a set,
+// and the views of it a transaction pins, whose state journal no longer holds
+// the changes at slots below floor, as after a row load, while its UTxO
+// journal still reaches them.
+var StateFloorForTest func(set UtxoSetWriter, floor uint64) UtxoSetWriter
+
 // WithholdBoundaryWritesForTest observes live rollover snapshots while
 // leaving their rows absent in the otherwise up-to-date ledger store.
 var WithholdBoundaryWritesForTest func(

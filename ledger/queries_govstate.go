@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -39,19 +40,14 @@ import (
 // withdrawals enacted in that pass change.
 const enactStateTreasury uint64 = 0
 
-// queryShelleyGovState answers GetGovState with the Conway governance state:
-// the live proposals with their live votes, the committee, constitution,
-// roots and protocol parameters at the tip, the parameters the next boundary
-// adopts, and the DRep pulser the boundary that opened the epoch started,
-// completed. The pulser's snapshot holds the proposals and votes as the epoch
-// began, the DRep distribution and DRep registrations of the boundary and the
-// pool distribution with the pending proposal deposits; its ratify state is
-// the outcome Dingo decides at that boundary.
-//
-// A pinned point is answered only when it is the current tip, which is what a
-// reopened view names while the chain has not advanced; the live state is then
-// the state at that point. Any other point is refused, because the committee,
-// constitution and roots are read as they stand at the tip.
+// queryShelleyGovState answers GetGovState with the Conway governance state
+// at the query point: the proposals with their votes, the committee,
+// constitution, roots and protocol parameters, the parameters the next
+// boundary adopts, and the DRep pulser the boundary that opened the epoch
+// started, completed. The pulser's snapshot holds the proposals and votes as
+// the epoch began, the DRep distribution and DRep registrations of the
+// boundary and the pool distribution with the pending proposal deposits; its
+// ratify state is the outcome Dingo decides at that boundary.
 func (ls *LedgerState) queryShelleyGovState(
 	ctx context.Context,
 	at QueryPoint,
@@ -59,7 +55,7 @@ func (ls *LedgerState) queryShelleyGovState(
 ) (any, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
-	at, err := ls.tipQueryPoint(txn, at, "the governance state")
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -67,11 +63,11 @@ func (ls *LedgerState) queryShelleyGovState(
 	if err != nil {
 		return nil, err
 	}
-	roots, err := ls.govStateRoots(ctx, txn)
+	roots, err := ls.govStateRoots(ctx, txn, at)
 	if err != nil {
 		return nil, err
 	}
-	committee, err := ls.govStateCommittee(ctx, txn)
+	committee, err := ls.govStateCommittee(ctx, txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +75,7 @@ func (ls *LedgerState) queryShelleyGovState(
 	if err != nil {
 		return nil, fmt.Errorf("encode committee: %w", err)
 	}
-	constitution, err := ls.govStateConstitution(txn)
+	constitution, err := ls.govStateConstitution(txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +85,7 @@ func (ls *LedgerState) queryShelleyGovState(
 	if err != nil {
 		return nil, err
 	}
-	proposals, err := ls.liveGovActionStates(ctx, txn)
+	proposals, err := ls.govActionStatesAt(ctx, txn, at)
 	if err != nil {
 		return nil, err
 	}
@@ -101,12 +97,12 @@ func (ls *LedgerState) queryShelleyGovState(
 			return nil, err
 		}
 	}
-	future, err := ls.govStateFuturePParams(txn, epoch, snapshot, outcome)
+	future, err := ls.govStateFuturePParams(txn, at, epoch, snapshot, outcome)
 	if err != nil {
 		return nil, err
 	}
 	pulsing, err := ls.govStatePulsingState(
-		ctx, txn, epoch, snapshot, outcome,
+		ctx, txn, at, epoch, snapshot, outcome,
 	)
 	if err != nil {
 		return nil, err
@@ -123,15 +119,16 @@ func (ls *LedgerState) queryShelleyGovState(
 	}}, nil
 }
 
-// liveGovActionStates returns the Conway proposals set as it stands, each
-// with its live votes.
-func (ls *LedgerState) liveGovActionStates(
+// govActionStatesAt returns the Conway proposals set at the query point,
+// each with its votes there.
+func (ls *LedgerState) govActionStatesAt(
 	ctx context.Context,
 	txn ledgerdb.Txn,
+	at QueryPoint,
 ) ([]olocalstatequery.GovActionState, error) {
-	proposals, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
+	proposals, err := ls.proposalSetAt(ctx, txn, at)
 	if err != nil {
-		return nil, fmt.Errorf("get governance proposal set: %w", err)
+		return nil, err
 	}
 	out := make([]olocalstatequery.GovActionState, 0, len(proposals))
 	for _, proposal := range proposals {
@@ -142,7 +139,15 @@ func (ls *LedgerState) liveGovActionStates(
 		if err != nil {
 			return nil, err
 		}
-		votes, err := ls.ledgerDB().GetGovernanceVotes(ctx, proposal.ID, txn)
+		var votes []*models.GovernanceVote
+		if at.pinned() {
+			votes, err = ls.ledgerDB().GetGovernanceVotesAtSlot(
+				ctx, proposal.ID, at.Slot, txn,
+			)
+			err = historicalAsOf(err, "the governance votes", at.Slot)
+		} else {
+			votes, err = ls.ledgerDB().GetGovernanceVotes(ctx, proposal.ID, txn)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -155,14 +160,40 @@ func (ls *LedgerState) liveGovActionStates(
 	return out, nil
 }
 
+// proposalSetAt returns the Conway proposals set at the query point.
+func (ls *LedgerState) proposalSetAt(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	at QueryPoint,
+) ([]*models.GovernanceProposal, error) {
+	if at.pinned() {
+		proposals, err := ls.ledgerDB().GetGovernanceProposalSetAtSlot(
+			ctx, at.Slot, txn,
+		)
+		if err != nil {
+			return nil, historicalAsOf(
+				fmt.Errorf("get governance proposal set: %w", err),
+				"the governance proposals", at.Slot,
+			)
+		}
+		return proposals, nil
+	}
+	proposals, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
+	if err != nil {
+		return nil, fmt.Errorf("get governance proposal set: %w", err)
+	}
+	return proposals, nil
+}
+
 // govStateFuturePParams encodes the ledger's FuturePParams. The boundary sets
 // it to a potential update, the parameters of the enact state the epoch's
-// ratification outcome leaves when they changed. Once the chain passes the
-// slot two stability windows before the next epoch, the tick makes the
+// ratification outcome leaves when they changed. Once the query point passes
+// the slot two stability windows before the next epoch, the tick makes the
 // prediction definite: a potential update of nothing becomes no update and
 // one of parameters a definite update.
 func (ls *LedgerState) govStateFuturePParams(
 	txn ledgerdb.Txn,
+	at QueryPoint,
 	epoch models.Epoch,
 	snapshot *models.GovernanceBoundarySnapshot,
 	outcome *ratifyOutcome,
@@ -201,12 +232,16 @@ func (ls *LedgerState) govStateFuturePParams(
 	if err != nil {
 		return nil, queryNotAnswered("GetGovState", missingStabilityWindow)
 	}
-	tip, err := ls.ledgerDB().GetTip(txn)
-	if err != nil {
-		return nil, fmt.Errorf("get chain tip: %w", err)
+	slot := at.Slot
+	if !at.pinned() {
+		tip, err := ls.ledgerDB().GetTip(txn)
+		if err != nil {
+			return nil, fmt.Errorf("get chain tip: %w", err)
+		}
+		slot = tip.Point.Slot
 	}
 	nextEpochStart := epoch.StartSlot + uint64(epoch.LengthInSlots)
-	if tip.Point.Slot+2*window >= nextEpochStart {
+	if slot+2*window >= nextEpochStart {
 		if predicted == nil {
 			return cbor.Encode([]any{uint64(0)})
 		}
@@ -228,12 +263,26 @@ func govStateBoundarySlot(epoch models.Epoch) uint64 {
 	return epoch.StartSlot - 1
 }
 
-// govStateRoots returns the latest enacted action of each purpose.
+// govStateRoots returns the latest action of each purpose enacted by the
+// query point.
 func (ls *LedgerState) govStateRoots(
 	ctx context.Context,
 	txn ledgerdb.Txn,
+	at QueryPoint,
 ) (olocalstatequery.PrevGovActionIds, error) {
 	var roots olocalstatequery.PrevGovActionIds
+	lastEnacted := func(types []uint8) (*models.GovernanceProposal, error) {
+		return ls.ledgerDB().GetLastEnactedGovernanceProposal(ctx, types, txn)
+	}
+	if at.pinned() {
+		all, err := ls.proposalsAt(txn, at)
+		if err != nil {
+			return roots, err
+		}
+		lastEnacted = func(types []uint8) (*models.GovernanceProposal, error) {
+			return lastEnactedProposal(all, types), nil
+		}
+	}
 	purposes := []struct {
 		actionType uint8
 		root       **lcommon.GovActionId
@@ -244,10 +293,8 @@ func (ls *LedgerState) govStateRoots(
 		{uint8(lcommon.GovActionTypeNewConstitution), &roots.Constitution},
 	}
 	for _, purpose := range purposes {
-		proposal, err := ls.ledgerDB().GetLastEnactedGovernanceProposal(
-			ctx,
+		proposal, err := lastEnacted(
 			governancePurposeActionTypes(purpose.actionType),
-			txn,
 		)
 		if err != nil {
 			return roots, fmt.Errorf("get enacted governance root: %w", err)
@@ -267,17 +314,34 @@ func (ls *LedgerState) govStateRoots(
 	return roots, nil
 }
 
-// govStateCommittee returns the seated committee, or nil when none is seated
-// or the committee has been dissolved by a NoConfidence action, which leaves
-// no active members. The quorum is the enacted one, else the Conway genesis
-// threshold the genesis committee was seated with.
+// govStateCommittee returns the committee seated at the query point, or nil
+// when none is seated or the committee has been dissolved by a NoConfidence
+// action, which leaves no active members. The quorum is the enacted one, else
+// the Conway genesis threshold the genesis committee was seated with.
 func (ls *LedgerState) govStateCommittee(
 	ctx context.Context,
 	txn ledgerdb.Txn,
+	at QueryPoint,
 ) (*olocalstatequery.Committee, error) {
-	members, err := ls.ledgerDB().GetCommitteeMembers(ctx, txn)
-	if err != nil {
-		return nil, fmt.Errorf("get committee members: %w", err)
+	var members []*models.CommitteeMember
+	// The pinned point's enacted quorum, if any; the live one is read
+	// through the LedgerDB.
+	var enacted *big.Rat
+	db := ls.ledgerDB()
+	if at.pinned() {
+		st, err := ls.committeeStateAt(txn, at)
+		if err != nil {
+			return nil, err
+		}
+		members = pointersTo(st.SeatedMembers())
+		enacted = st.LatestQuorum()
+		db = nil
+	} else {
+		var err error
+		members, err = db.GetCommitteeMembers(ctx, txn)
+		if err != nil {
+			return nil, fmt.Errorf("get committee members: %w", err)
+		}
 	}
 	if len(members) == 0 {
 		return nil, nil
@@ -286,11 +350,17 @@ func (ls *LedgerState) govStateCommittee(
 	if cfg := ls.config.CardanoNodeConfig; cfg != nil {
 		genesis = cfg.ConwayGenesis()
 	}
-	quorum, err := governance.EffectiveCommitteeQuorum(
-		ctx, ls.ledgerDB(), txn, genesis,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("get committee quorum: %w", err)
+	quorum := enacted
+	if quorum != nil {
+		quorum = new(big.Rat).Set(quorum)
+	} else {
+		var err error
+		quorum, err = governance.EffectiveCommitteeQuorum(
+			ctx, db, txn, genesis,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("get committee quorum: %w", err)
+		}
 	}
 	committee := &olocalstatequery.Committee{
 		Members: make(
@@ -312,14 +382,25 @@ func (ls *LedgerState) govStateCommittee(
 	return committee, nil
 }
 
-// govStateConstitution returns the current constitution.
+// govStateConstitution returns the constitution in force at the query point.
 func (ls *LedgerState) govStateConstitution(
 	txn ledgerdb.Txn,
+	at QueryPoint,
 ) (olocalstatequery.ConstitutionResult, error) {
-	constitution, err := ls.ledgerDB().GetConstitution(txn)
-	if err != nil {
-		return olocalstatequery.ConstitutionResult{},
-			fmt.Errorf("get constitution: %w", err)
+	var constitution *models.Constitution
+	if at.pinned() {
+		st, err := ls.committeeStateAt(txn, at)
+		if err != nil {
+			return olocalstatequery.ConstitutionResult{}, err
+		}
+		constitution = st.CurrentConstitution()
+	} else {
+		var err error
+		constitution, err = ls.ledgerDB().GetConstitution(txn)
+		if err != nil {
+			return olocalstatequery.ConstitutionResult{},
+				fmt.Errorf("get constitution: %w", err)
+		}
 	}
 	if constitution == nil {
 		return olocalstatequery.ConstitutionResult{},
@@ -446,6 +527,7 @@ func encodeWrappedReply(reply any) (cbor.RawMessage, error) {
 func (ls *LedgerState) govStatePulsingState(
 	ctx context.Context,
 	txn ledgerdb.Txn,
+	at QueryPoint,
 	epoch models.Epoch,
 	snapshot *models.GovernanceBoundarySnapshot,
 	outcome *ratifyOutcome,
@@ -486,7 +568,7 @@ func (ls *LedgerState) govStatePulsingState(
 		return nil, err
 	}
 	drepState, err := ls.boundaryDRepState(
-		ctx, txn, epoch, snapshot, len(proposals) > 0,
+		ctx, txn, at, epoch, snapshot, len(proposals) > 0,
 	)
 	if err != nil {
 		return nil, err
@@ -528,11 +610,13 @@ func (ls *LedgerState) govStatePulsingState(
 // registrations only when a proposal ends it. The boundary records the
 // streak; for one that did not, a proposal pending at the boundary had ended
 // any streak, and otherwise the streak is the count now less the boundary's
-// extension unless a proposal submitted since reset it. An imported boundary
-// carries the pulser's registrations, which answer as they are.
+// extension unless a proposal submitted since reset it, the count and the
+// proposals being read at the query point. An imported boundary carries the
+// pulser's registrations, which answer as they are.
 func (ls *LedgerState) boundaryDRepState(
 	ctx context.Context,
 	txn ledgerdb.Txn,
+	at QueryPoint,
 	epoch models.Epoch,
 	snapshot *models.GovernanceBoundarySnapshot,
 	pending bool,
@@ -559,16 +643,16 @@ func (ls *LedgerState) boundaryDRepState(
 		dormant = *snapshot.DormantDRepEpochs
 	case pending || epoch.StartSlot == 0:
 	default:
-		live, err := ls.ledgerDB().GetGovernanceProposalSet(ctx, txn)
+		live, err := ls.proposalSetAt(ctx, txn, at)
 		if err != nil {
-			return nil, fmt.Errorf("get governance proposal set: %w", err)
+			return nil, err
 		}
 		if len(live) > 0 {
 			return nil, queryNotAnswered("GetGovState", missingDormantEpochs)
 		}
-		count, err := ls.ledgerDB().GetDormantDRepEpochs(ctx, txn)
+		count, err := ls.dormantDRepEpochsAt(ctx, txn, at)
 		if err != nil {
-			return nil, fmt.Errorf("get dormant DRep epochs: %w", err)
+			return nil, err
 		}
 		if count > 0 {
 			dormant = count - 1

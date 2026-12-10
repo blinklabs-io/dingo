@@ -435,9 +435,9 @@ func (ls *LedgerState) poolHistoryServes(txn ledgerdb.Txn) PoolHistoryReader {
 }
 
 // poolRegistrationsAt is GetPoolRegistrationsAtSlot from the pool history:
-// each pool's newest registration certificate at or before slot, without the
-// metadata store's row IDs. A Leios certified registration takes effect at
-// its effective slot, which the history keeps.
+// each pool's newest registration certificate applied and in effect at or
+// before slot, without the metadata store's row IDs. A Leios certified
+// registration ranks by its effective slot, which the history keeps.
 func (ls *LedgerState) poolRegistrationsAt(
 	txn ledgerdb.Txn,
 	pools []lcommon.PoolKeyHash,

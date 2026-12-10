@@ -228,7 +228,7 @@ func TestLedgerPeerPoolStakeReadsSnapshotEpochFromTxn(t *testing.T) {
 
 	txn, release := ls.readTxn(t.Context(), nil)
 	defer release()
-	stake, err := ls.ledgerPeerPoolStake(txn)
+	stake, err := ls.ledgerPeerPoolStake(txn, QueryPoint{})
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{
 		string(current.Bytes()): 5_000_000,
