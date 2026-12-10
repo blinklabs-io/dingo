@@ -239,11 +239,11 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 		bodies, err = devnet.FetchLeiosEndorserBlock(
 			ctx, relay.Address, cfg.NetworkMagic, point,
 		)
-		if !referenceCurrent() {
-			return errLeiosReferenceRolledBack
-		}
 		if err != nil {
 			return fmt.Errorf("fetch EB manifest and bodies: %w", err)
+		}
+		if !referenceCurrent() {
+			return errLeiosReferenceRolledBack
 		}
 		if len(bodies) == 0 {
 			return errors.New("relay served an EB without transaction bodies")
