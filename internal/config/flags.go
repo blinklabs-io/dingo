@@ -577,7 +577,7 @@ var flagSpecs = []flagSpec{
 		"BarkClientCAFilePath",
 		"bark-client-ca-file-path",
 		"",
-		"legacy compatibility setting; ignored",
+		"PEM CA bundle for client certificates of the Bark database and lifecycle services",
 	),
 	intFlag(
 		"BarkArchiveMaxConcurrentFetches",
@@ -597,7 +597,7 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
-		"legacy compatibility setting; ignored",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark database service",
 	),
 	boolFlag(
 		"BarkLifecycleEnabled",
@@ -638,7 +638,7 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkLifecycleOperatorCertificateFingerprints",
 		"bark-lifecycle-operator-certificate-fingerprints",
-		"legacy compatibility setting; ignored",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service",
 	),
 
 	// History expiry

@@ -1,0 +1,292 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package bark
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"connectrpc.com/connect"
+	archivev1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/archive"
+	archiveconnect "github.com/blinklabs-io/bark/proto/v1alpha1/archive/archivev1alpha1connect"
+	databasev1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/database"
+	databaseconnect "github.com/blinklabs-io/bark/proto/v1alpha1/database/databasev1alpha1connect"
+	"github.com/stretchr/testify/require"
+)
+
+func TestStartRequiresPinnedClientCertificatesForPrivilegedServices(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	serverCert, serverKey := writeTestTLSCertKey(t)
+	_, _, caCert := writeTestCA(t)
+	pin := []string{strings.Repeat("ab", 32)}
+
+	tests := []struct {
+		name    string
+		cfg     func(*testing.T) BarkConfig
+		wantErr string
+	}{
+		{
+			name: "database service without a client CA",
+			cfg: func(t *testing.T) BarkConfig {
+				return BarkConfig{
+					Lifecycle:                       newTestLifecycleService(t),
+					SnapshotDir:                     t.TempDir(),
+					TlsCertFilePath:                 serverCert,
+					TlsKeyFilePath:                  serverKey,
+					OperatorCertificateFingerprints: pin,
+				}
+			},
+			wantErr: "TlsClientCAFilePath",
+		},
+		{
+			name: "database service without a server certificate",
+			cfg: func(t *testing.T) BarkConfig {
+				return BarkConfig{
+					Lifecycle:                       newTestLifecycleService(t),
+					SnapshotDir:                     t.TempDir(),
+					TlsClientCAFilePath:             caCert,
+					OperatorCertificateFingerprints: pin,
+				}
+			},
+			wantErr: "TlsCertFilePath and TlsKeyFilePath",
+		},
+		{
+			name: "database service without pinned certificates",
+			cfg: func(t *testing.T) BarkConfig {
+				return BarkConfig{
+					Lifecycle:           newTestLifecycleService(t),
+					SnapshotDir:         t.TempDir(),
+					TlsCertFilePath:     serverCert,
+					TlsKeyFilePath:      serverKey,
+					TlsClientCAFilePath: caCert,
+				}
+			},
+			wantErr: "OperatorCertificateFingerprints",
+		},
+		{
+			name: "lifecycle service without pinned certificates",
+			cfg: func(t *testing.T) BarkConfig {
+				return BarkConfig{
+					Node:                &fakeNode{},
+					TlsCertFilePath:     serverCert,
+					TlsKeyFilePath:      serverKey,
+					TlsClientCAFilePath: caCert,
+				}
+			},
+			wantErr: "LifecycleOperatorCertificateFingerprints",
+		},
+		{
+			name: "client CA without a server certificate",
+			cfg: func(t *testing.T) BarkConfig {
+				return BarkConfig{TlsClientCAFilePath: caCert}
+			},
+			wantErr: "TlsClientCAFilePath requires",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.cfg(t)
+			cfg.DB = newTestDB(t)
+			cfg.Host = "127.0.0.1"
+			b, err := NewBark(cfg)
+			require.NoError(t, err)
+			err = b.Start(t.Context())
+			if err == nil {
+				_ = b.Stop(context.Background())
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestNewBarkNormalizesOperatorCertificateFingerprints(t *testing.T) {
+	t.Parallel()
+
+	b, err := NewBark(BarkConfig{
+		DB: newTestDB(t),
+		OperatorCertificateFingerprints: []string{
+			strings.Repeat("AB:", 31) + "AB",
+		},
+		LifecycleOperatorCertificateFingerprints: []string{
+			" " + strings.Repeat("CD", 32) + " ",
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, b.operatorFingerprints, strings.Repeat("ab", 32))
+	require.Contains(
+		t, b.lifecycleOperatorFingerprints, strings.Repeat("cd", 32),
+	)
+
+	_, err = NewBark(BarkConfig{
+		DB:                              newTestDB(t),
+		OperatorCertificateFingerprints: []string{"invalid"},
+	})
+	require.ErrorContains(t, err, "invalid operator certificate fingerprint")
+
+	_, err = NewBark(BarkConfig{
+		DB:                                       newTestDB(t),
+		LifecycleOperatorCertificateFingerprints: []string{"abcd"},
+	})
+	require.ErrorContains(
+		t, err, "invalid lifecycle operator certificate fingerprint",
+	)
+}
+
+// TestPeerCertContextMiddlewareKeysOffVerifiedChains pins that only a chain
+// the server verified counts: PeerCertificates holds whatever the client
+// sent, verified or not.
+func TestPeerCertContextMiddlewareKeysOffVerifiedChains(t *testing.T) {
+	t.Parallel()
+
+	leaf, _, _ := writeTestCA(t)
+	interceptor := &pinnedClientCertInterceptor{
+		logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		pinned: map[string]struct{}{certFingerprint(leaf): {}},
+	}
+
+	cases := []struct {
+		name         string
+		tlsState     *tls.ConnectionState
+		wantVerified bool
+	}{
+		{name: "plaintext connection"},
+		{
+			name: "certificate presented but not verified",
+			tlsState: &tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{leaf},
+			},
+		},
+		{
+			name: "certificate presented and verified",
+			tlsState: &tls.ConnectionState{
+				PeerCertificates: []*x509.Certificate{leaf},
+				VerifiedChains:   [][]*x509.Certificate{{leaf}},
+			},
+			wantVerified: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotCtx context.Context
+			next := http.HandlerFunc(
+				func(_ http.ResponseWriter, r *http.Request) {
+					gotCtx = r.Context()
+				},
+			)
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req.TLS = tc.tlsState
+			peerCertContextMiddleware(next).ServeHTTP(
+				httptest.NewRecorder(), req,
+			)
+
+			id := peerIdentityFromContext(gotCtx)
+			require.Equal(t, tc.wantVerified, id.Verified)
+			err := interceptor.authorize(
+				gotCtx, databaseconnect.DatabaseServiceRestoreProcedure,
+			)
+			if tc.wantVerified {
+				require.NoError(t, err)
+				return
+			}
+			require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
+		})
+	}
+}
+
+// TestPrivilegedServicesRequirePinnedCertificatesOverTLS drives a real
+// listener: the database service answers only a certificate that the client
+// CA verified and that is pinned, while ArchiveService on the same listener
+// still answers an anonymous client.
+func TestPrivilegedServicesRequirePinnedCertificatesOverTLS(t *testing.T) {
+	t.Parallel()
+
+	serverCert, serverKey := writeTestTLSCertKey(t)
+	ca, caKey, caCert := writeTestCA(t)
+	pinnedCert, pinnedKey := writeTestClientCert(t, ca, caKey, "pinned")
+	unpinnedCert, unpinnedKey := writeTestClientCert(t, ca, caKey, "unpinned")
+	otherCA, otherCAKey, _ := writeTestCA(t)
+	foreignCert, foreignKey := writeTestClientCert(
+		t, otherCA, otherCAKey, "foreign",
+	)
+
+	b, err := NewBark(BarkConfig{
+		DB:                  newTestDB(t),
+		Lifecycle:           newTestLifecycleService(t),
+		SnapshotDir:         t.TempDir(),
+		Host:                "127.0.0.1",
+		TlsCertFilePath:     serverCert,
+		TlsKeyFilePath:      serverKey,
+		TlsClientCAFilePath: caCert,
+		OperatorCertificateFingerprints: []string{
+			testCertificateFingerprint(t, pinnedCert),
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, b.Start(t.Context()))
+	t.Cleanup(func() { _ = b.Stop(context.Background()) })
+
+	listSnapshots := func(certPath, keyPath string) error {
+		client := databaseconnect.NewDatabaseServiceClient(
+			mtlsHTTPClient(t, certPath, keyPath), "https://"+b.Addr(),
+		)
+		_, err := client.ListSnapshots(
+			t.Context(),
+			connect.NewRequest(&databasev1alpha1.ListSnapshotsRequest{}),
+		)
+		return err
+	}
+
+	t.Run("anonymous client is unauthenticated", func(t *testing.T) {
+		err := listSnapshots("", "")
+		require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
+	})
+	t.Run("verified but unpinned certificate is denied", func(t *testing.T) {
+		err := listSnapshots(unpinnedCert, unpinnedKey)
+		require.Equal(t, connect.CodePermissionDenied, connect.CodeOf(err))
+	})
+	t.Run("certificate from another CA never reaches the handler",
+		func(t *testing.T) {
+			// The handshake may reject the chain, or the client may go on
+			// without presenting it and be treated as anonymous.
+			require.Error(t, listSnapshots(foreignCert, foreignKey))
+		})
+	t.Run("pinned certificate is served", func(t *testing.T) {
+		require.NoError(t, listSnapshots(pinnedCert, pinnedKey))
+	})
+	t.Run("ArchiveService stays anonymous", func(t *testing.T) {
+		client := archiveconnect.NewArchiveServiceClient(
+			mtlsHTTPClient(t, "", ""), "https://"+b.Addr(),
+		)
+		_, err := client.FetchBlock(
+			t.Context(),
+			connect.NewRequest(&archivev1alpha1.FetchBlockRequest{}),
+		)
+		code := connect.CodeOf(err)
+		require.NotEqual(t, connect.CodeUnauthenticated, code)
+		require.NotEqual(t, connect.CodePermissionDenied, code)
+	})
+}
