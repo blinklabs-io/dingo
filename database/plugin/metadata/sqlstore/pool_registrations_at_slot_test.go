@@ -28,7 +28,7 @@ import (
 // it. The scenario store's pool_current_state horizon is slot 3,000: the
 // cases cover the history ranking below it, the stored rows above it, and a
 // row whose only kept registration below the horizon is such a closure.
-// GetPoolRegistrationsAtSlot keeps the effective-slot selection.
+// noAppliedBound keeps the effective-slot selection.
 func TestPoolRegistrationsAppliedAtSlotExcludeClosureAppliedLater(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -68,8 +68,8 @@ func TestPoolRegistrationsAppliedAtSlotExcludeClosureAppliedLater(t *testing.T) 
 					"slot %d", slot)
 			}
 
-			regs, err := w.store.GetPoolRegistrationsAtSlot(
-				w.pools, tc.query, nil,
+			regs, err := w.store.GetPoolRegistrationsAppliedAtSlot(
+				w.pools, tc.query, noAppliedBound, nil,
 			)
 			require.NoError(t, err)
 			require.Len(t, regs, 1)

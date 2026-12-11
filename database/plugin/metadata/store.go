@@ -2434,22 +2434,14 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]models.Pool, error)
 
-	// GetPoolRegistrationsAtSlot retrieves the latest registration for each
-	// requested pool at or before the supplied slot. Same-slot ordering must
-	// use block_index and cert_index so reward inputs reflect the historical
-	// epoch boundary, not the current denormalized pool row.
-	GetPoolRegistrationsAtSlot(
-		[]lcommon.PoolKeyHash,
-		uint64, // slot
-		types.Txn,
-	) ([]models.PoolRegistration, error)
-
-	// GetPoolRegistrationsAppliedAtSlot is GetPoolRegistrationsAtSlot over
-	// the registrations also added at or before appliedSlot. With both slots
-	// equal it is the ledger as of the slot, as a rollback to it would leave
-	// it. A certified Leios closure's registration takes effect at its
-	// context slot, before the slot it was added at, and
-	// GetPoolRegistrationsAtSlot counts it from the context slot.
+	// GetPoolRegistrationsAppliedAtSlot retrieves the latest registration
+	// for each requested pool whose effective slot is at or before slot and
+	// that was added at or before appliedSlot. Same-slot ordering must use
+	// block_index and cert_index, not the current denormalized pool row.
+	// With both slots equal it is the ledger as of the slot, as a rollback to
+	// it would leave it: a certified Leios closure's registration takes
+	// effect at its context slot, before the slot it was added at. An
+	// appliedSlot of math.MaxUint64 ranks by effective slot alone.
 	GetPoolRegistrationsAppliedAtSlot(
 		[]lcommon.PoolKeyHash,
 		uint64, // slot

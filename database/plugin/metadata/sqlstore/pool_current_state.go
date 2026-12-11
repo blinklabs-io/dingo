@@ -789,35 +789,16 @@ func (p poolCurrentPool) registrationAtSlot(
 	return 0, false, true
 }
 
-// GetPoolRegistrationsAtSlot returns the latest registration for every
-// requested pool at or before slot, ranked by effective slot, added slot,
-// certificate position and row ID. It answers from pool_current_state for a
-// slot at or after the pool's horizon and ranks the certificate history for a
-// pool whose horizon is later than slot.
-func (s *Store) GetPoolRegistrationsAtSlot(
-	poolKeyHashes []lcommon.PoolKeyHash,
-	slot uint64,
-	txn types.Txn,
-) ([]models.PoolRegistration, error) {
-	return s.getPoolRegistrationsAtSlot(
-		poolKeyHashes, slot, noAppliedBound, txn,
-	)
-}
-
-// GetPoolRegistrationsAppliedAtSlot is GetPoolRegistrationsAtSlot over the
-// registrations also added at or before appliedSlot: a Leios closure's
-// registration takes effect at its context slot but is not in the ledger as
-// of a slot before the one it was applied at.
+// GetPoolRegistrationsAppliedAtSlot returns the latest registration for every
+// requested pool whose effective slot is at or before slot and whose added
+// slot is at or before appliedSlot, ranked by effective slot, added slot,
+// certificate position and row ID; noAppliedBound ranks by effective slot
+// alone. A Leios closure's registration takes effect at its context slot but
+// is not in the ledger as of a slot before the one it was applied at. It
+// answers from pool_current_state for a slot at or after the pool's horizon
+// and ranks the certificate history for a pool whose horizon is later than
+// slot.
 func (s *Store) GetPoolRegistrationsAppliedAtSlot(
-	poolKeyHashes []lcommon.PoolKeyHash,
-	slot uint64,
-	appliedSlot uint64,
-	txn types.Txn,
-) ([]models.PoolRegistration, error) {
-	return s.getPoolRegistrationsAtSlot(poolKeyHashes, slot, appliedSlot, txn)
-}
-
-func (s *Store) getPoolRegistrationsAtSlot(
 	poolKeyHashes []lcommon.PoolKeyHash,
 	slot uint64,
 	appliedSlot uint64,

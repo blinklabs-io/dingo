@@ -265,7 +265,9 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 				)
 			},
 			func() ([]models.PoolRegistration, error) {
-				return store.GetPoolRegistrationsAtSlot(pools, tipSlot, nil)
+				return store.GetPoolRegistrationsAppliedAtSlot(
+					pools, tipSlot, tipSlot, nil,
+				)
 			},
 		},
 	} {
@@ -310,7 +312,9 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 				return err
 			},
 			func(int) error {
-				_, err := store.GetPoolRegistrationsAtSlot(pools, tipSlot, nil)
+				_, err := store.GetPoolRegistrationsAppliedAtSlot(
+					pools, tipSlot, tipSlot, nil,
+				)
 				return err
 			},
 		},

@@ -140,17 +140,9 @@ func (w *poolCurrentWorkload) checkStatus(step int, op string) (compared int) {
 		// registrations in effect before a closure's context slot that were
 		// applied by its own, later, slot.
 		for _, appliedSlot := range []uint64{noAppliedBound, slot, slot + 300} {
-			var fast []models.PoolRegistration
-			var err error
-			if appliedSlot == noAppliedBound {
-				fast, err = w.store.GetPoolRegistrationsAtSlot(
-					w.pools, slot, nil,
-				)
-			} else {
-				fast, err = w.store.GetPoolRegistrationsAppliedAtSlot(
-					w.pools, slot, appliedSlot, nil,
-				)
-			}
+			fast, err := w.store.GetPoolRegistrationsAppliedAtSlot(
+				w.pools, slot, appliedSlot, nil,
+			)
 			require.NoError(w.t, err)
 			history, err := w.store.getPoolRegistrationsAtSlotFromHistory(
 				w.pools, slot, appliedSlot, nil,
@@ -393,7 +385,9 @@ func TestPoolStatusAndAtSlotReadNoHistory(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, new(uint64(9)), w.status(pool).RetirementEpoch)
-	regs, err := w.store.GetPoolRegistrationsAtSlot(w.pools, 5_000, nil)
+	regs, err := w.store.GetPoolRegistrationsAppliedAtSlot(
+		w.pools, 5_000, noAppliedBound, nil,
+	)
 	require.NoError(t, err)
 	require.Len(t, regs, 1)
 	require.Equal(t, uint64(1_000), regs[0].AddedSlot)

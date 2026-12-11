@@ -3156,9 +3156,8 @@ WHERE account.active = TRUE AND `+liveUtxo+`
 
 // getPoolRegistrationsAtSlotFromHistory ranks the certificate history of every
 // requested pool. It is the definition of the result:
-// GetPoolRegistrationsAtSlot and GetPoolRegistrationsAppliedAtSlot answer
-// from pool_current_state wherever that provably gives the same answer and
-// call this for the rest. A certificate also needs its added slot at or
+// GetPoolRegistrationsAppliedAtSlot answers from pool_current_state wherever
+// that provably gives the same answer and calls this for the rest. A certificate also needs its added slot at or
 // before appliedSlot, unless that is noAppliedBound: a Leios closure's
 // certificate takes effect at its context slot but is not in the ledger
 // before the slot it was applied at.
@@ -3222,7 +3221,7 @@ WHERE r.rn = 1`,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"GetPoolRegistrationsAtSlot: query registrations: %w",
+				"GetPoolRegistrationsAppliedAtSlot: query registrations: %w",
 				err,
 			)
 		}
