@@ -14588,17 +14588,6 @@ func (ls *LedgerState) Phase2ResultCache() *eras.Phase2ResultCache {
 	return ls.phase2Results
 }
 
-// GetCurrentPParamsForReporting returns the current protocol parameters with
-// HardForkBabbage's fabricated PlutusV2 cost model omitted for as long as it
-// hasn't been replaced by real governance/protocol-update data -- matching
-// what a real cardano-node reports. This is for
-// external reporting surfaces only: LocalStateQuery's GetCurrentProtocolParams
-// (ledger/queries.go), and the Blockfrost/UTXORPC/Mesh API adapters that
-// separately surface protocol parameters. Every other caller (script
-// validation, block-building limits, Leios committee parameters, governance
-// proposal decoding) must keep calling GetCurrentPParams: internal logic
-// needs the real fabricated default unconditionally, since a genuine PlutusV2
-// script can arrive before the real update lands.
 // CurrentPParamsForReportingAndTip returns GetCurrentPParamsForReporting's
 // parameters and the ledger tip from one snapshot publication. Read apart, an
 // epoch boundary published between the two reads pairs one epoch's parameters
@@ -14615,6 +14604,17 @@ func (ls *LedgerState) CurrentPParamsForReportingAndTip() (
 	), cloneTip(tip.currentTip)
 }
 
+// GetCurrentPParamsForReporting returns the current protocol parameters with
+// HardForkBabbage's fabricated PlutusV2 cost model omitted for as long as it
+// hasn't been replaced by real governance/protocol-update data -- matching
+// what a real cardano-node reports. This is for external reporting surfaces
+// only: LocalStateQuery's GetCurrentProtocolParams (ledger/queries.go), the
+// Blockfrost and Mesh API adapters, and UTxO RPC through
+// CurrentPParamsForReportingAndTip. Every other caller (script validation,
+// block-building limits, Leios committee parameters, governance proposal
+// decoding) must keep calling GetCurrentPParams: internal logic
+// needs the real fabricated default unconditionally, since a genuine PlutusV2
+// script can arrive before the real update lands.
 func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameters {
 	snapshot := ls.loadConsensusSnapshot()
 	return withoutSyntheticV2CostModel(
