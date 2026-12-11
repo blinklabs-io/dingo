@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -75,6 +76,8 @@ type boundaryStake struct {
 	// then, for a past boundary.
 	sums     map[string]uint64
 	postSnap map[string]uint64
+	// pastReads holds readPast's reads by slot, for a past boundary.
+	pastReads map[uint64]*pastRead
 	// withdrawn holds the lovelace withdrawn at the boundary slot per
 	// credential (tag then key), for a past boundary.
 	withdrawn map[string]uint64
@@ -311,9 +314,88 @@ func (b *boundaryStake) account(
 	slot uint64,
 ) (*models.Account, error) {
 	if b.past {
-		return b.ar.AccountAt(ref.Tag, ref.Key, min(slot, b.slot))
+		return b.pastAccount(ref, min(slot, b.slot))
 	}
 	return b.ls.accountView(b.ar, b.txn, ref.Tag, ref.Key)
+}
+
+// pastRead is what readPast read as of one slot.
+type pastRead struct {
+	// accounts has an entry for every credential read, nil for one with no
+	// account then.
+	accounts map[string]*models.Account
+	// pending is each credential's reward credits not yet in its balance;
+	// nil when the set holds no reward rows, which have none.
+	pending map[string]uint64
+}
+
+// readPast reads the accounts of refs, and the reward credits pending on
+// them, as of slot in one walk of the set's state journal, for account and
+// reward to look up. Read one credential at a time, each walks the journal
+// after slot once, which is quadratic in the changes since slot: a point a few
+// hundred blocks behind the tip took minutes. A later read of the same slot
+// keeps the first one's credentials, which delegations reads for every
+// candidate before reward reads the delegated ones among them.
+func (b *boundaryStake) readPast(
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) error {
+	if !b.past || b.pastReads[slot] != nil {
+		return nil
+	}
+	read := &pastRead{
+		accounts: make(map[string]*models.Account, len(refs)),
+	}
+	if b.rr != nil {
+		// The boundary reads take no context, so neither does this one.
+		accounts, outputs, rounds, err := b.rr.AccountsWithRewardOutputsAt(
+			context.Background(), refs, slot,
+		)
+		if err != nil {
+			return err
+		}
+		round := func(epoch uint64) (models.RewardCreditRound, bool, error) {
+			rd, ok := rounds[epoch]
+			return rd, ok, nil
+		}
+		read.pending = make(map[string]uint64, len(refs))
+		for _, ref := range refs {
+			read.accounts[ref.MapKey()] = accounts[ref.MapKey()]
+			pending, err := creditedRewardOutputsAt(
+				outputs[ref.MapKey()], slot, ref.Key, round,
+			)
+			if err != nil {
+				return err
+			}
+			read.pending[ref.MapKey()] = pending
+		}
+	} else {
+		ah, ok := b.ar.(AccountsAsOfReader)
+		if !ok {
+			// Without a bulk reader account reads each credential.
+			return nil
+		}
+		for _, ref := range refs {
+			read.accounts[ref.MapKey()] = nil
+		}
+		err := ah.AccountsAt(slot, func(a *models.Account) error {
+			key := models.NewStakeCredentialRef(
+				a.CredentialTag, a.StakingKey,
+			).MapKey()
+			if _, ok := read.accounts[key]; ok {
+				read.accounts[key] = a
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if b.pastReads == nil {
+		b.pastReads = make(map[uint64]*pastRead)
+	}
+	b.pastReads[slot] = read
+	return nil
 }
 
 // boundaryDelegation is an account registered and delegated at the boundary.
@@ -331,6 +413,9 @@ func (b *boundaryStake) delegations() ([]boundaryDelegation, error) {
 	}
 	refs, err := b.candidateRefs()
 	if err != nil {
+		return nil, err
+	}
+	if err := b.readPast(refs, b.slot); err != nil {
 		return nil, err
 	}
 	out := make([]boundaryDelegation, 0, len(refs))
@@ -598,7 +683,26 @@ func (b *boundaryStake) pendingCredits(
 	if !b.past {
 		return b.ls.pendingRewardCreditView(b.rr, b.txn, ref.Tag, ref.Key)
 	}
+	if r := b.pastReads[slot]; r != nil {
+		if pending, ok := r.pending[ref.MapKey()]; ok {
+			return pending, nil
+		}
+	}
 	return pendingRewardCreditAt(b.rr, ref.Tag, ref.Key, slot)
+}
+
+// pastAccount is ref's account as of slot, from readPast when it read ref
+// then.
+func (b *boundaryStake) pastAccount(
+	ref models.StakeCredentialRef,
+	slot uint64,
+) (*models.Account, error) {
+	if r := b.pastReads[slot]; r != nil {
+		if a, ok := r.accounts[ref.MapKey()]; ok {
+			return a, nil
+		}
+	}
+	return b.ar.AccountAt(ref.Tag, ref.Key, slot)
 }
 
 // withdrawnAtBoundary returns the lovelace withdrawn at the boundary slot per
@@ -630,7 +734,7 @@ func (b *boundaryStake) reward(d boundaryDelegation) (uint64, error) {
 	acct := d.acct
 	if b.past {
 		var err error
-		if acct, err = b.ar.AccountAt(d.ref.Tag, d.ref.Key, rs); err != nil {
+		if acct, err = b.pastAccount(d.ref, rs); err != nil {
 			return 0, err
 		}
 	}
@@ -695,6 +799,17 @@ func (b *boundaryStake) inputs(
 	delegs, err := b.delegations()
 	if err != nil {
 		return nil, err
+	}
+	if b.past {
+		refs := make([]models.StakeCredentialRef, 0, len(delegs))
+		for _, d := range delegs {
+			if _, ok := wanted[string(d.pool)]; ok {
+				refs = append(refs, d.ref)
+			}
+		}
+		if err := b.readPast(refs, b.rewardSlot()); err != nil {
+			return nil, err
+		}
 	}
 	var pointers map[string]uint64
 	if b.pointerCounted(incomingEraID) {

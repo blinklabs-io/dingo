@@ -292,6 +292,9 @@ func (b *boundaryStake) leiosDelegations() ([]boundaryDelegation, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.readPast(refs, b.slot); err != nil {
+		return nil, err
+	}
 	out := make([]boundaryDelegation, 0, len(refs))
 	for _, ref := range refs {
 		d, err := b.leiosDelegation(ref, rh, dh, book)
