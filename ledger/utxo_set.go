@@ -1673,7 +1673,7 @@ func utxosByAddressInView(
 			if err != nil {
 				return nil, fmt.Errorf("address index body: %w", err)
 			}
-			bodies = append(bodies, body)
+			bodies = addIndexBody(bodies, body)
 		}
 		utxos, err := utxosByAddressFrom(
 			addrs, 0,

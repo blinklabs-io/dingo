@@ -21,18 +21,22 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
 )
 
 // scanCountingSet passes a live set through, counting the walks of every
-// output that the views it opens make. With notIndexed set, its views report
-// an output index that is not built yet.
+// output that the views it opens make and, when bodyReads is set, the index
+// bodies their indexed reads open. With notIndexed set, its views report an
+// output index that is not built yet.
 type scanCountingSet struct {
 	UtxoSetWriter
 	scans      *atomic.Int32
+	bodyReads  *atomic.Int32
 	notIndexed bool
 }
 
@@ -48,6 +52,7 @@ func (s scanCountingSet) UtxoSetAt(point ocommon.Point) (UtxoSetView, error) {
 	return scanCountingView{
 		UtxoSetView: v,
 		scans:       s.scans,
+		bodyReads:   s.bodyReads,
 		notIndexed:  s.notIndexed,
 	}, nil
 }
@@ -55,6 +60,7 @@ func (s scanCountingSet) UtxoSetAt(point ocommon.Point) (UtxoSetView, error) {
 type scanCountingView struct {
 	UtxoSetView
 	scans      *atomic.Int32
+	bodyReads  *atomic.Int32
 	notIndexed bool
 }
 
@@ -72,6 +78,9 @@ func (v scanCountingView) EachIndexedUtxo(
 	idx, ok := v.UtxoSetView.(UtxoSetIndexedView)
 	if !ok || v.notIndexed {
 		return fmt.Errorf("index build pending: %w", ErrUtxoSetNotIndexed)
+	}
+	if v.bodyReads != nil {
+		v.bodyReads.Add(int32(len(bodies)))
 	}
 	return idx.EachIndexedUtxo(bodies, fn)
 }
@@ -123,6 +132,14 @@ func TestQueryShelleyUtxoByAddress_PinnedReadsTheOutputIndex(t *testing.T) {
 		500: {{Removed: []models.UtxoId{{Hash: spentLater}}}},
 		600: {{Added: added(createdLater)}},
 	})
+	// The set's last commit is the configured tip, so a query acquired at
+	// the tip reads the set's current snapshot and its index rows as they are.
+	tip := ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B))
+	createdAtTip := seedAddressUtxoAt(t, db, wallet, 0x16, 6_000_000)
+	require.NoError(t, set.ApplyUtxoChanges(&tip, []UtxoEvent{{
+		Point: tip,
+		Added: added(createdAtTip),
+	}}))
 	var scans atomic.Int32
 	ls.config.UtxoSet = scanCountingSet{UtxoSetWriter: set, scans: &scans}
 	t.Cleanup(func() { ls.config.UtxoSet = set })
@@ -138,6 +155,14 @@ func TestQueryShelleyUtxoByAddress_PinnedReadsTheOutputIndex(t *testing.T) {
 		t,
 		[]uint64{1_000_000, 5_000_000},
 		utxoByAddressAmounts(t, ls, wallet, QueryPoint{Slot: 700}),
+	)
+	require.ElementsMatch(
+		t,
+		[]uint64{1_000_000, 5_000_000, 6_000_000},
+		utxoByAddressAmounts(
+			t, ls, wallet, QueryPoint{Slot: tip.Slot, Hash: tip.Hash},
+		),
+		"a query acquired at the tip sees the output created there",
 	)
 	require.Empty(t, utxoByAddressAmounts(
 		t, ls, baseAddr(0xB3, 0xC3), QueryPoint{Slot: 300},
@@ -197,4 +222,153 @@ func TestQueryShelleyUtxoByAddress_PinnedWithoutIndexWalksTheView(t *testing.T) 
 		utxoByAddressAmounts(t, ls, wallet, QueryPoint{Slot: 300}),
 	)
 	require.Equal(t, int32(1), scans.Load())
+}
+
+// Distinct addresses can share an index body: base addresses with one payment
+// credential and different stake credentials are filed under the same one. A
+// pinned query naming several of them reads that body's index rows once.
+func TestQueryShelleyUtxoByAddress_PinnedReadsASharedBodyOnce(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
+	}, nil))
+	baseAddr := func(stake byte) lcommon.Address {
+		addr, err := lcommon.NewAddressFromParts(
+			lcommon.AddressTypeKeyKey,
+			lcommon.AddressNetworkTestnet,
+			bytes.Repeat([]byte{0xB1}, lcommon.AddressHashSize),
+			bytes.Repeat([]byte{stake}, lcommon.AddressHashSize),
+		)
+		require.NoError(t, err)
+		return addr
+	}
+	wallet, sibling, unnamed := baseAddr(0xC1), baseAddr(0xC2), baseAddr(0xC3)
+	var outs []UtxoOutput
+	for i, a := range []lcommon.Address{wallet, sibling, unnamed} {
+		txID := seedAddressUtxoAt(t, db, a, byte(0x31+i), uint64(i+1)*1_000_000)
+		outs = append(outs, UtxoOutput{
+			Ref:  models.UtxoId{Hash: txID},
+			Cbor: queryTestOutputCBOR(t, db, txID, 0),
+		})
+	}
+	set := attachQueryUtxoHistory(t, ls, map[uint64][]UtxoEvent{
+		100: {{Added: outs}},
+	})
+	var scans, bodyReads atomic.Int32
+	ls.config.UtxoSet = scanCountingSet{
+		UtxoSetWriter: set,
+		scans:         &scans,
+		bodyReads:     &bodyReads,
+	}
+	t.Cleanup(func() { ls.config.UtxoSet = set })
+
+	result, err := ls.queryShelleyUtxoByAddress(
+		[]ledger.Address{wallet, sibling, wallet}, QueryPoint{Slot: 300}, nil,
+	)
+	require.NoError(t, err)
+	m, ok := result.([]any)[0].(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	require.True(t, ok)
+	amounts := make([]uint64, 0, len(m))
+	for _, out := range m {
+		amounts = append(amounts, out.Amount().Uint64())
+	}
+	require.ElementsMatch(t, []uint64{1_000_000, 2_000_000}, amounts)
+	require.Equal(
+		t, int32(1), bodyReads.Load(),
+		"addresses sharing one index body read its rows once",
+	)
+	// The reply is a map, so check the outputs read for it directly.
+	view, err := ls.liveUtxoView(QueryPoint{Slot: 300}, nil)
+	require.NoError(t, err)
+	defer view.Close()
+	utxos, err := utxosByAddressInView(
+		[]ledger.Address{wallet, sibling, wallet}, view,
+	)
+	require.NoError(t, err)
+	require.Len(t, utxos, 2, "each output is returned once")
+	require.Zero(t, scans.Load())
+}
+
+// bodyCountingIndex passes a live set's output index through, counting the
+// index bodies its indexed reads open.
+type bodyCountingIndex struct {
+	UtxoSetWriter
+	bodyReads *atomic.Int32
+}
+
+func (s bodyCountingIndex) AddressIndexed() (bool, error) {
+	return s.UtxoSetWriter.(UtxoSetIndex).AddressIndexed()
+}
+
+func (s bodyCountingIndex) EachIndexedUtxo(
+	bodies [][]byte,
+	after *models.UtxoId,
+	fn func(txID []byte, index uint32, cbor []byte) (bool, error),
+) error {
+	s.bodyReads.Add(int32(len(bodies)))
+	return s.UtxoSetWriter.(UtxoSetIndex).EachIndexedUtxo(bodies, after, fn)
+}
+
+func (s bodyCountingIndex) EachUtxoAfter(
+	after *models.UtxoId,
+	fn func(txID []byte, index uint32, cbor []byte) (bool, error),
+) error {
+	return s.UtxoSetWriter.(UtxoSetIndex).EachUtxoAfter(after, fn)
+}
+
+// Address patterns that resolve to one index body, here two exact base
+// addresses and their shared payment credential, read its rows once.
+func TestUtxosByAddressBoundedPage_ReadsASharedBodyOnce(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	payment := bytes.Repeat([]byte{0xB1}, lcommon.AddressHashSize)
+	baseAddr := func(stake byte) lcommon.Address {
+		addr, err := lcommon.NewAddressFromParts(
+			lcommon.AddressTypeKeyKey,
+			lcommon.AddressNetworkTestnet,
+			payment,
+			bytes.Repeat([]byte{stake}, lcommon.AddressHashSize),
+		)
+		require.NoError(t, err)
+		return addr
+	}
+	addrs := []lcommon.Address{baseAddr(0xC1), baseAddr(0xC2), baseAddr(0xC3)}
+	var outs []UtxoOutput
+	for i, a := range addrs {
+		txID := seedAddressUtxoAt(t, db, a, byte(0x41+i), uint64(i+1)*1_000_000)
+		outs = append(outs, UtxoOutput{
+			Ref:  models.UtxoId{Hash: txID},
+			Cbor: queryTestOutputCBOR(t, db, txID, 0),
+		})
+	}
+	set := attachQueryUtxoHistory(t, ls, map[uint64][]UtxoEvent{
+		100: {{Added: outs}},
+	})
+	var bodyReads atomic.Int32
+	ls.config.UtxoSet = bodyCountingIndex{UtxoSetWriter: set, bodyReads: &bodyReads}
+	t.Cleanup(func() { ls.config.UtxoSet = set })
+
+	var patterns []models.UtxoAddressPattern
+	for _, a := range addrs[:2] {
+		p, err := models.ExactUtxoAddressPattern(a)
+		require.NoError(t, err)
+		patterns = append(patterns, p)
+	}
+	patterns = append(patterns, models.UtxoAddressPattern{PaymentPart: payment})
+	page, err := ls.UtxosByAddressBoundedPage(
+		t.Context(),
+		&models.UtxoWithOrderingQuery{AddressPatterns: patterns, Limit: 10},
+		0, 0,
+	)
+	require.NoError(t, err)
+	require.Len(t, page.Utxos, 3, "each output is returned once")
+	require.Equal(
+		t, int32(1), bodyReads.Load(),
+		"patterns sharing one index body read its rows once",
+	)
 }
