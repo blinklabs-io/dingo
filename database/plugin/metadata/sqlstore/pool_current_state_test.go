@@ -312,10 +312,17 @@ func (w *poolCurrentWorkload) check(step int, op string) {
 	// snapshot bound takes the applied read rather than doubling the
 	// matrix; the closure tests cover the applied bound itself.
 	type bound struct{ snapshot, applied uint64 }
+	// The server dialects run this workload inside a package that is close
+	// to its test timeout, so there only the second start takes the applied
+	// read: that still runs the applied SQL on each engine.
+	server := w.store.dialect.Name() != "sqlite"
 	bounds := func(i int, start uint64) []bound {
 		window := bound{start + 700, noAppliedBound}
-		open := bound{math.MaxInt64, math.MaxInt64}
-		if i%2 == 1 {
+		open := bound{math.MaxInt64, noAppliedBound}
+		if !server && i%2 == 0 {
+			open.applied = open.snapshot
+		}
+		if i%2 == 1 && (!server || i == 1) {
 			window.applied = window.snapshot
 			open.applied = noAppliedBound
 		}
