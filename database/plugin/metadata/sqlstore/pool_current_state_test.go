@@ -307,15 +307,19 @@ func (w *poolCurrentWorkload) check(step int, op string) {
 	}
 	// Each bound is a snapshot slot and an applied slot: noAppliedBound is
 	// GetPoolRegistrationsEffectiveForEpoch, an applied slot equal to the
-	// snapshot is GetPoolRegistrationsAppliedEffectiveForEpoch.
+	// snapshot is GetPoolRegistrationsAppliedEffectiveForEpoch. The two
+	// entry points share their SQL, so successive starts alternate which
+	// snapshot bound takes the applied read rather than doubling the
+	// matrix; the closure tests cover the applied bound itself.
 	type bound struct{ snapshot, applied uint64 }
-	bounds := func(start uint64) []bound {
-		return []bound{
-			{start + 700, noAppliedBound},
-			{start + 700, start + 700},
-			{math.MaxInt64, noAppliedBound},
-			{math.MaxInt64, math.MaxInt64},
+	bounds := func(i int, start uint64) []bound {
+		window := bound{start + 700, noAppliedBound}
+		open := bound{math.MaxInt64, math.MaxInt64}
+		if i%2 == 1 {
+			window.applied = window.snapshot
+			open.applied = noAppliedBound
 		}
+		return []bound{window, open}
 	}
 	if poolCurrentRaceBuild {
 		// The detector multiplies this SQL-only comparison about eighteen
@@ -326,9 +330,11 @@ func (w *poolCurrentWorkload) check(step int, op string) {
 		endeds = func(start uint64) []uint64 { return []uint64{start/1000 + 3} }
 	}
 	for i, start := range starts {
-		bs := bounds(start)
+		bs := bounds(i, start)
 		if poolCurrentRaceBuild {
-			bs = []bound{bs[i%len(bs)]}
+			// Starts alternate the applied read, so taking a bound every
+			// second start still reaches all four snapshot and applied pairs.
+			bs = []bound{bs[(i/2)%len(bs)]}
 		}
 		for _, ended := range endeds(start) {
 			for _, b := range bs {
