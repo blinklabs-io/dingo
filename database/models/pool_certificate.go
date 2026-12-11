@@ -175,6 +175,12 @@ func (r PoolRegistrationRelay) LedgerRelay() (lcommon.PoolRelay, error) {
 		port := uint32(r.Port)
 		ret.Port = &port
 	}
+	// A row written before the relay-type migration has no type and infers
+	// it: an address relay from an address, else a name relay from a
+	// non-empty hostname, SingleHostName with a port and MultiHostName
+	// otherwise, which never carries one (multi_host_name = (2, dns_name)).
+	// A SingleHostName with a null port (port / nil) wrote the same untyped
+	// row, so PortPresenceKnown reports that row as unknown.
 	switch {
 	case r.Type != nil:
 		ret.Type = *r.Type

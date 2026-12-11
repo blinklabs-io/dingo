@@ -228,6 +228,56 @@ func TestPoolRegistrationReadsLegacyRowsWithoutPresence(t *testing.T) {
 	require.Equal(t, []byte{0x01}, []byte(certs[0].PoolMetadata.Hash))
 }
 
+// TestPoolRegistrationRebuildsUntypedLegacyHostnameRelays pins the relay a
+// row written before the relay-type migration (relay_type NULL, no backfill)
+// rebuilds to: a hostname with a port is a SingleHostName, one without is a
+// MultiHostName, which never carries a port (conway.cddl multi_host_name =
+// (2, dns_name)). A SingleHostName registered with a null port wrote the same
+// row, so the registration's presence reads as unknown.
+func TestPoolRegistrationRebuildsUntypedLegacyHostnameRelays(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	pkh := lcommon.PoolKeyHash{0x64}
+	_, err := store.writeDB.Exec(
+		`INSERT INTO pool (id,pool_key_hash) VALUES (1,?)`, pkh.Bytes(),
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO pool_registration (id,pool_id,pool_key_hash,certificate_id,added_slot,registration_index,vrf_key_hash,reward_account,margin,metadata_url,metadata_hash) VALUES (1,1,?,0,10,0,zeroblob(32),zeroblob(28),'1/2','u',X'')`,
+		pkh.Bytes(),
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO pool_registration_relay (relay_type,hostname,pool_registration_id,pool_id,port) VALUES (NULL,'a.example',1,1,3001), (NULL,'b.example',1,1,0)`,
+	)
+	require.NoError(t, err)
+
+	pool, err := store.GetPool(pkh, true, nil)
+	require.NoError(t, err)
+	require.NotNil(t, pool)
+	require.Len(t, pool.Registration, 1)
+	require.False(t, pool.Registration[0].PresenceKnown())
+
+	certs, err := store.GetPoolRegistrations(pkh, nil)
+	require.NoError(t, err)
+	require.Len(t, certs, 1)
+	require.Len(t, certs[0].Relays, 2)
+	for _, relay := range certs[0].Relays {
+		require.NotNil(t, relay.Hostname)
+		switch *relay.Hostname {
+		case "a.example":
+			require.Equal(t, lcommon.PoolRelayTypeSingleHostName, relay.Type)
+			require.NotNil(t, relay.Port)
+			require.Equal(t, uint32(3001), *relay.Port)
+		case "b.example":
+			require.Equal(t, lcommon.PoolRelayTypeMultiHostName, relay.Type)
+			require.Nil(t, relay.Port)
+		default:
+			require.Failf(t, "unexpected relay", "got %q", *relay.Hostname)
+		}
+	}
+}
+
 // TestPoolRegistrationReplayRecordsPresenceOnLegacyRow pins that writing a
 // registration again, by import or by certificate replay, over a row written
 // before the presence migration records the now-known metadata presence on
