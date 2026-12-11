@@ -30,7 +30,10 @@ import (
 // Transition/Extended.hs) prepends its own failures and prepends a sub-rule's
 // list element by element, which reverses that list. Conway applies MEMPOOL,
 // which runs LEDGER, so the failures LEDGER and UTXO check come out in check
-// order, while UTXOW's come out in reverse, after the whole UTXO subtree.
+// order, while UTXOW's and GOV's come out in reverse, UTXOW's after the
+// whole UTXO subtree. A cardano-ledger built after small-steps stopped
+// inverting predicate failures sends every rule's failures in check order;
+// this order follows cardano-node 11.2.1.
 //
 // LEDGER (eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs) runs
 // its own checks, then CERTS, then GOV, then UTXOW. UTXOW
@@ -51,24 +54,27 @@ var conwayLedgerRuleOrder = []lcommon.UtxoValidationRuleId{
 	lcommon.UtxoValidationRuleCertificateDeposits,
 	lcommon.UtxoValidationRuleCommitteeCertificates,
 	lcommon.UtxoValidationRulePoolCertificates,
-	// GOV: proposals, then votes.
-	lcommon.UtxoValidationRuleProposalProcedures,
-	lcommon.UtxoValidationRuleGovActionWellFormedness,
-	lcommon.UtxoValidationRuleHardForkCanFollow,
-	lcommon.UtxoValidationRuleProposalAncestry,
-	lcommon.UtxoValidationRuleProposalDeposit,
-	lcommon.UtxoValidationRuleProposalNetworkIds,
-	lcommon.UtxoValidationRuleProposalReturnAccounts,
-	lcommon.UtxoValidationRuleProposalReturnAddressShape,
-	lcommon.UtxoValidationRuleEmptyTreasuryWithdrawals,
-	lcommon.UtxoValidationRuleBootstrapAllowedGovActions,
-	lcommon.UtxoValidationRuleUnknownGovActionIds,
-	lcommon.UtxoValidationRuleVotingOnExpiredGovAction,
-	lcommon.UtxoValidationRuleBootstrapVotingRestrictions,
+	// GOV, in reverse: the vote checks, then the proposal checks, then the
+	// unelected committee voters GOV checks before any proposal.
 	lcommon.UtxoValidationRuleStakePoolVotingRestrictions,
 	lcommon.UtxoValidationRuleCCVotingRestrictions,
-	lcommon.UtxoValidationRuleUnelectedCommitteeVoters,
+	lcommon.UtxoValidationRuleVotingOnExpiredGovAction,
+	lcommon.UtxoValidationRuleBootstrapVotingRestrictions,
+	lcommon.UtxoValidationRuleUnknownGovActionIds,
 	lcommon.UtxoValidationRuleUnknownVoters,
+	lcommon.UtxoValidationRuleProposalAncestry,
+	lcommon.UtxoValidationRuleEmptyTreasuryWithdrawals,
+	// The guardrails script hash and committee update checks.
+	lcommon.UtxoValidationRuleGovActionWellFormedness,
+	lcommon.UtxoValidationRuleProposalNetworkIds,
+	lcommon.UtxoValidationRuleProposalDeposit,
+	lcommon.UtxoValidationRuleProposalReturnAccounts,
+	lcommon.UtxoValidationRuleProposalReturnAddressShape,
+	// actionWellFormed.
+	lcommon.UtxoValidationRuleProposalProcedures,
+	lcommon.UtxoValidationRuleHardForkCanFollow,
+	lcommon.UtxoValidationRuleBootstrapAllowedGovActions,
+	lcommon.UtxoValidationRuleUnelectedCommitteeVoters,
 	// UTXOW's subtree first. UTXO, in check order:
 	lcommon.UtxoValidationRuleDisjointRefInputs,
 	lcommon.UtxoValidationRuleOutsideValidityInterval,
@@ -272,4 +278,20 @@ func withoutRedundantScriptDataHashFailures(
 		_, ok := errors.AsType[lcommon.MissingRedeemersForScriptDataHashError](f.err)
 		return ok
 	})
+}
+
+// conwayFailureRank returns the ledger position of a failure the upstream
+// rule with the given index found. Two gouroboros rules each bundle GOV
+// proposal checks the ledger runs apart (conwayGovTransition in Conway/
+// Rules/Gov.hs): GovActionWellFormedness sits where GOV checks the guardrails
+// script hash and committee updates, ProposalProcedures where it runs
+// actionWellFormed, and each failure ranks with the check that finds it.
+func conwayFailureRank(index int, err error) int {
+	if _, ok := errors.AsType[conway.CommitteeMemberAlreadyExpiredError](err); ok {
+		return conwayRuleIdRank(lcommon.UtxoValidationRuleGovActionWellFormedness)
+	}
+	if _, ok := errors.AsType[conway.MalformedGovActionError](err); ok {
+		return conwayRuleIdRank(lcommon.UtxoValidationRuleProposalProcedures)
+	}
+	return conwayRuleRank(index)
 }

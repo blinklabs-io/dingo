@@ -554,7 +554,8 @@ func TestLocalTxSubmissionRejectReason_ConwayUndelegatedWithdrawalsAggregate(
 
 // GOV reports a network mismatch per proposal: the return account at 2 and
 // the offending withdrawal accounts of a treasury withdrawal at 3, each with
-// the ledger's network. A failure about one proposal carries its governance
+// the ledger's network, in reverse check order as cardano-node 11.2.1 sends
+// GOV's failures. A failure about one proposal carries its governance
 // action (MalformedProposal at 1, ZeroTreasuryWithdrawals at 15), the whole
 // proposal procedure (InvalidPrevGovActionId at 8), or the hard fork's
 // predecessor and protocol versions (ProposalCantFollow at 10).
@@ -599,13 +600,14 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 				Err: conway.WrongNetworkProposalAddressError{},
 			},
 			expected: []any{
-				ledgerTestGov(2, returnAccountRaw, 0),
 				ledgerTestGov(3, ledgerTestSet(scriptAccountRaw, keyAccountRaw), 0),
+				ledgerTestGov(2, returnAccountRaw, 0),
 			},
 		},
-		// GOV finishes one proposal before the next, so a treasury account
-		// of the first proposal precedes the return account of the second.
-		"network mismatch in proposal order": {
+		// GOV finishes one proposal before the next and the node sends its
+		// failures in reverse, so the return account of the second proposal
+		// precedes a treasury account of the first.
+		"network mismatch in reverse proposal order": {
 			cause: &eras.ProposalNetworkError{
 				Network: 0,
 				Proposals: []eras.ProposalNetworkAccounts{
@@ -615,8 +617,8 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 				Err: conway.WrongNetworkProposalAddressError{},
 			},
 			expected: []any{
-				ledgerTestGov(3, ledgerTestSet(keyAccountRaw), 0),
 				ledgerTestGov(2, returnAccountRaw, 0),
+				ledgerTestGov(3, ledgerTestSet(keyAccountRaw), 0),
 			},
 		},
 		"malformed parameter change": {

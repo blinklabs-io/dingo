@@ -169,3 +169,84 @@ func walkErrors(err error, visit func(error)) {
 		walkErrors(wrapped.Unwrap(), visit)
 	}
 }
+
+// GOV checks a proposal's return account, deposit, return account network,
+// then its action's withdrawal account network and amounts or committee
+// update, and cardano-node 11.2.1 sends GOV's failures in reverse check
+// order.
+func TestValidateTxConwayReportsProposalFailuresInNodeOrder(t *testing.T) {
+	t.Parallel()
+	mainnetAccount := cbor.NewByteString(proposalTestAccount(0xe1, 0x03))
+	// {[0, key hash]: 1}: a committee member expiring in epoch 1.
+	expiredMember := cbor.RawMessage(append(
+		append([]byte{0xa1, 0x82, 0x00, 0x58, 0x1c}, bytes.Repeat([]byte{0x04}, 28)...),
+		0x01,
+	))
+	tests := map[string]struct {
+		action any
+		ls     lcommon.LedgerState
+		want   []string
+	}{
+		"treasury withdrawal": {
+			action: []any{2, map[cbor.ByteString]uint64{mainnetAccount: 0}, nil},
+			ls:     newMockLedgerState(),
+			want: []string{
+				"ZeroTreasuryWithdrawals",
+				"NetworkIdMismatch",
+				"ProposalDepositIncorrect",
+				"ProposalReturnAccountDoesNotExist",
+			},
+		},
+		"committee update": {
+			action: []any{
+				4,
+				nil,
+				cbor.NewSetType([]any{}, true),
+				expiredMember,
+				cbor.Tag{Number: 30, Content: []any{1, 2}},
+			},
+			ls: &mockCommitteeEpochState{
+				mockLedgerState: newMockLedgerState(),
+				epoch:           5,
+			},
+			want: []string{
+				"ExpirationEpochTooSmall",
+				"NetworkIdMismatch",
+				"ProposalDepositIncorrect",
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			proposal := proposalTestProcedure(t, proposalTestAccount(0xe1, 0x02), tc.action)
+			tx := rejectionTestTx(t, map[uint]any{
+				0:  rejectionTestInputSet(rejectionTestInput(0x01)),
+				1:  []any{},
+				2:  uint64(200_000),
+				20: cbor.NewSetType([]cbor.RawMessage{proposal}, true),
+			})
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = 10
+			err := ValidateTxConway(tx, 0, tc.ls, pp)
+			joined, ok := err.(interface{ Unwrap() []error })
+			require.True(t, ok, "not a joined rejection: %v", err)
+			var got []string
+			for _, failure := range joined.Unwrap() {
+				switch {
+				case errors.As(failure, new(conway.ZeroTreasuryWithdrawalAmountError)):
+					got = append(got, "ZeroTreasuryWithdrawals")
+				case errors.As(failure, new(conway.CommitteeMemberAlreadyExpiredError)):
+					got = append(got, "ExpirationEpochTooSmall")
+				case errors.As(failure, new(*ProposalNetworkError)):
+					got = append(got, "NetworkIdMismatch")
+				case errors.As(failure, new(conway.ProposalDepositIncorrectError)):
+					got = append(got, "ProposalDepositIncorrect")
+				case errors.As(failure, new(conway.ProposalReturnAccountDoesNotExistError)):
+					got = append(got, "ProposalReturnAccountDoesNotExist")
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
