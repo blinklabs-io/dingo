@@ -477,6 +477,27 @@
 # CLI: --bark-host
 # barkHost: ""
 
+# Bark's database and lifecycle services (snapshot, restore, truncate, stop,
+# restart) require mutual TLS: tlsCertFilePath/tlsKeyFilePath, a client CA
+# bundle, and the SHA-256 fingerprints of the client certificates allowed to
+# call each service. Dingo refuses to start either service without them.
+# Pinning is required so that a CA alone, which may be a public one, never
+# authorizes every certificate it issued. The listener then serves TLS and
+# asks every client for a certificate, but only these two services require
+# one: ArchiveService and EventService still accept anonymous callers. Bark is
+# meant for private networks; to offer ArchiveService publicly, put a proxy in
+# front that forwards only it.
+# Can be overridden with DINGO_BARK_CLIENT_CA_FILE_PATH
+# CLI: --bark-client-ca-file-path
+# barkClientCaFilePath: ""
+# Hex SHA-256 of each client certificate's DER bytes, colons optional.
+# Can be overridden with DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-operator-certificate-fingerprints
+# barkOperatorCertificateFingerprints: []
+# Can be overridden with DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-lifecycle-operator-certificate-fingerprints
+# barkLifecycleOperatorCertificateFingerprints: []
+
 # Optional: maximum ArchiveService FetchBlock requests Bark serves at once. A
 # request over the limit is refused rather than queued. 0 (the default) is
 # unlimited.
@@ -501,8 +522,8 @@
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool
 # and connection events) to subscribers. Disabled by default. Requires a
-# non-zero barkPort. Bark does not authenticate callers, so Bark binds to
-# loopback unless barkHost says otherwise.
+# non-zero barkPort. The EventService does not authenticate callers, so Bark
+# binds to loopback unless barkHost says otherwise.
 # Can be overridden with DINGO_BARK_EVENT_ENABLED
 # CLI: --bark-event-enabled
 # barkEventEnabled: false
