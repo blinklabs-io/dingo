@@ -4370,7 +4370,12 @@ after the point read at its state before the oldest such change. A point with
 a slot and no hash instead reads the set as it stood after the last commit at
 or before that slot, which the epoch-boundary stake reads use for a boundary
 slot that holds no block. It answers pinned LocalStateQuery UTxO queries when
-the set is the only copy.
+the set is the only copy. `AsOf.EachIndexed` reads the output index through
+the same snapshot, skipping each output the point changed and matching its
+restored CBOR against the bodies instead, so a pinned `GetUTxOByAddress` reads
+only the outputs filed under each address's index body rather than every
+output of the set. A store without a complete index returns
+`ErrAddressIndexUnavailable` and the query walks the view instead.
 
 ### Ledger state in the LedgerDB
 
@@ -10210,8 +10215,7 @@ chunk that filled to exactly that limit on WHERE-clause args alone would
 otherwise produce a statement with one more bound parameter than the
 dialect allows once the `LIMIT ?` placeholder is appended.
 
-`GetUtxosByAddressAsOf` is the point-pinned form, used by `GetUTxOByAddress`
-when the LocalStateQuery session has an acquired point. It shares
+`GetUtxosByAddressAsOf` is the point-pinned form. It shares
 `GetUtxosByAddress`'s chunking and `maxResults` bound but replaces
 the live test with as-of bounds. It keeps rows created by that slot if they
 have no spend row or have a recorded spend after the slot. Its two slot

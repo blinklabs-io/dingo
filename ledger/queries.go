@@ -1470,8 +1470,8 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // to move during the walk before this closed the gap -- confirmed live against
 // a real Preview cardano-node, every flagged row's own AddedSlot was strictly
 // after the pinned slot), ShelleyUtxoByAddressQuery
-// (queryShelleyUtxoByAddress, the same predicate and retention floor through
-// GetUtxosByAddressAsOf), ShelleyAccountStateQuery (queryShelleyAccountState,
+// (queryShelleyUtxoByAddress, the live UTxO set's view as of at, read through
+// its output index), ShelleyAccountStateQuery (queryShelleyAccountState,
 // the network_state row in effect at at.Slot), ShelleyStakeSnapshotsQuery
 // (queryShelleyStakeSnapshots, the mark/set/go rows of at's epoch, rejected
 // once the go snapshot leaves the pool-snapshot retention window, with the
@@ -2916,9 +2916,7 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	}
 	if view != nil {
 		defer view.Close()
-		utxos, err = utxosByAddressFrom(
-			addrs, 0, eachInView(view),
-		)
+		utxos, err = utxosByAddressInView(addrs, view)
 	} else if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
 	} else {

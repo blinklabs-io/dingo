@@ -1531,6 +1531,21 @@ func (a asOfView) EachUtxo(
 	})
 }
 
+// EachIndexedUtxo implements ledger.UtxoSetIndexedView.
+func (a asOfView) EachIndexedUtxo(
+	bodies [][]byte,
+	fn func(txID []byte, index uint32, cbor []byte) error,
+) error {
+	err := a.v.EachIndexed(bodies, func(o badgerutxo.Output) error {
+		id := refID(o.Ref)
+		return fn(id.Hash, id.Idx, o.Cbor)
+	})
+	if errors.Is(err, badgerutxo.ErrAddressIndexUnavailable) {
+		return fmt.Errorf("%w: %w", ledger.ErrUtxoSetNotIndexed, err)
+	}
+	return err
+}
+
 func (a asOfView) Close() { a.v.Close() }
 
 // EachSum implements ledger.UtxoSetSums.

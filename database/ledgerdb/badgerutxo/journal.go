@@ -1108,6 +1108,8 @@ type AsOf struct {
 	// changed holds each output whose state at the point differs from the
 	// snapshot's: its CBOR, or nil when it was not live.
 	changed map[Ref][]byte
+	// indexer is the store's, for matching restored outputs to index bodies.
+	indexer Indexer
 }
 
 // AsOf opens a view of the set as of point. A point at or past the tip sees
@@ -1137,7 +1139,7 @@ func (s *Store) AsOf(point ocommon.Point) (*AsOf, error) {
 			release()
 		}
 	}()
-	a, err := asOfIn(txn, point)
+	a, err := asOfIn(txn, point, s.indexer)
 	if err != nil {
 		return nil, err
 	}
@@ -1147,7 +1149,11 @@ func (s *Store) AsOf(point ocommon.Point) (*AsOf, error) {
 }
 
 // asOfIn builds the view of point over txn, which the view then owns.
-func asOfIn(txn *badger.Txn, point ocommon.Point) (*AsOf, error) {
+func asOfIn(
+	txn *badger.Txn,
+	point ocommon.Point,
+	indexer Indexer,
+) (*AsOf, error) {
 	if err := checkBootstrapComplete(txn); err != nil {
 		return nil, err
 	}
@@ -1162,7 +1168,12 @@ func asOfIn(txn *badger.Txn, point ocommon.Point) (*AsOf, error) {
 	for _, r := range res.Removed {
 		changed[r] = nil
 	}
-	return &AsOf{txn: txn, changed: changed, release: txn.Discard}, nil
+	return &AsOf{
+		txn:     txn,
+		changed: changed,
+		indexer: indexer,
+		release: txn.Discard,
+	}, nil
 }
 
 // Close releases the view's snapshot.
@@ -1230,6 +1241,58 @@ func (a *AsOf) Each(fn func(Output) error) error {
 		}
 	}
 	return nil
+}
+
+// EachIndexed calls fn for the outputs live at the view's point that are found
+// under any of bodies, in reference order and each once. The snapshot's index
+// rows describe the snapshot, so an output the point changed is matched from
+// its restored CBOR instead. It returns ErrAddressIndexUnavailable when the
+// store keeps no complete output index.
+func (a *AsOf) EachIndexed(bodies [][]byte, fn func(Output) error) error {
+	if a.indexer == nil {
+		return ErrAddressIndexUnavailable
+	}
+	var restored []Output
+	for r, c := range a.changed {
+		if c != nil && anyBody(a.indexer(c), bodies) {
+			restored = append(restored, Output{Ref: r, Cbor: c})
+		}
+	}
+	slices.SortFunc(restored, func(x, y Output) int {
+		return bytes.Compare(x.Ref[:], y.Ref[:])
+	})
+	err := eachIndexedIn(a.txn, bodies, nil, func(o Output) (bool, error) {
+		if _, ok := a.changed[o.Ref]; ok {
+			return false, nil
+		}
+		for len(restored) > 0 && bytes.Compare(restored[0].Ref[:], o.Ref[:]) < 0 {
+			if err := fn(restored[0]); err != nil {
+				return true, err
+			}
+			restored = restored[1:]
+		}
+		return false, fn(o)
+	})
+	if err != nil {
+		return err
+	}
+	for _, o := range restored {
+		if err := fn(o); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func anyBody(have, want [][]byte) bool {
+	for _, h := range have {
+		for _, w := range want {
+			if bytes.Equal(h, w) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ErrRollbackPending reports a batch refused while a rollback is part done.
