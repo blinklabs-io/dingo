@@ -2054,6 +2054,16 @@ func TestHandleEpochParams_ByronEpochNotFoundNotLoggedAsError(t *testing.T) {
 			b.handleEpochParams(w, req)
 
 			assert.Equal(t, http.StatusNotFound, w.Code)
+			var resp ErrorResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			assert.Equal(t, "Not Found", resp.Error)
+			// Blockfrost answers a Byron epoch with its generic not-found
+			// body, the same as an epoch it does not hold.
+			assert.Equal(
+				t,
+				"The requested component has not been found.",
+				resp.Message,
+			)
 			assert.NotContains(
 				t,
 				buf.String(),
