@@ -37,9 +37,10 @@ SELECT id,id,0 FROM "transaction"`,
 		`INSERT INTO utxo(tx_id,output_idx,added_slot,amount)
 SELECT id,0,id,'1' FROM "transaction"`,
 		// One output in 2,000 is at the counted address; the rest are at a
-		// pointer sibling sharing its payment key.
-		`INSERT INTO utxo_address(utxo_id,address)
-SELECT id, CASE WHEN id % 2000 = 0 THEN x'01' ELSE x'02' END FROM utxo`,
+		// pointer sibling sharing its payment key. Every writer copies the
+		// producer's id onto the row.
+		`INSERT INTO utxo_address(utxo_id,address,tx_id)
+SELECT id, CASE WHEN id % 2000 = 0 THEN x'01' ELSE x'02' END, tx_id FROM utxo`,
 		`INSERT INTO address_transaction(
     payment_key,payment_script,staking_key,credential_tag,
     transaction_id,slot,tx_index)
