@@ -7256,38 +7256,39 @@ func transactionCertificateCounts(
 	return ret
 }
 
+// aggregateTransactionOutputAmount lists the summed lovelace of outputs, then
+// one entry per output holding each asset, sorted by unit. Blockfrost does not
+// sum an asset across outputs, so a unit held by several outputs repeats.
 func aggregateTransactionOutputAmount(
 	outputs []models.Utxo,
 ) []AddressAmountInfo {
-	amounts := map[string]uint64{}
+	if len(outputs) == 0 {
+		return []AddressAmountInfo{}
+	}
+	var lovelace uint64
+	var assets []AddressAmountInfo
 	for _, output := range outputs {
-		amounts["lovelace"] += uint64(output.Amount)
+		lovelace += uint64(output.Amount)
 		for _, asset := range output.Assets {
-			unit := hex.EncodeToString(asset.PolicyId) +
-				hex.EncodeToString(asset.Name)
-			amounts[unit] += uint64(asset.Amount)
+			assets = append(assets, AddressAmountInfo{
+				Unit: hex.EncodeToString(asset.PolicyId) +
+					hex.EncodeToString(asset.Name),
+				Quantity: strconv.FormatUint(uint64(asset.Amount), 10),
+			})
 		}
 	}
-	ret := make([]AddressAmountInfo, 0, len(amounts))
-	if lovelace, ok := amounts["lovelace"]; ok {
-		ret = append(ret, AddressAmountInfo{
-			Unit:     "lovelace",
-			Quantity: strconv.FormatUint(lovelace, 10),
-		})
-		delete(amounts, "lovelace")
-	}
-	keys := make([]string, 0, len(amounts))
-	for unit := range amounts {
-		keys = append(keys, unit)
-	}
-	slices.Sort(keys)
-	for _, unit := range keys {
-		ret = append(ret, AddressAmountInfo{
-			Unit:     unit,
-			Quantity: strconv.FormatUint(amounts[unit], 10),
-		})
-	}
-	return ret
+	// Blockfrost orders the entries by unit alone, so the order of one unit's
+	// entries is whatever its database query happens to produce; output order
+	// is the stable choice.
+	slices.SortStableFunc(assets, func(a, b AddressAmountInfo) int {
+		return strings.Compare(a.Unit, b.Unit)
+	})
+	ret := make([]AddressAmountInfo, 0, len(assets)+1)
+	ret = append(ret, AddressAmountInfo{
+		Unit:     "lovelace",
+		Quantity: strconv.FormatUint(lovelace, 10),
+	})
+	return append(ret, assets...)
 }
 
 func (a *NodeAdapter) transactionDeposit(

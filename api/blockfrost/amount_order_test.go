@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"encoding/hex"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -52,4 +53,41 @@ func TestAddressAmountsFromUtxoCanonicalOrder(t *testing.T) {
 	}, units)
 	// The caller's slice is not reordered.
 	require.Equal(t, p2, utxo.Assets[0].PolicyId)
+}
+
+// A transaction's output_amount keeps one entry per output holding a unit,
+// sorted by unit, rather than summing a unit across outputs; only lovelace
+// is summed. Entries for one unit keep output order.
+func TestAggregateTransactionOutputAmountKeepsRepeatedUnits(t *testing.T) {
+	t.Parallel()
+	p1 := make([]byte, 28)
+	p2 := make([]byte, 28)
+	p1[0], p2[0] = 0x01, 0x02
+	outputs := []models.Utxo{
+		{
+			Amount: types.Uint64(3_000_000),
+			Assets: []models.Asset{
+				{PolicyId: p2, Name: []byte("a"), Amount: 965226586806074},
+			},
+		},
+		{Amount: types.Uint64(2_000_000)},
+		{
+			Amount: types.Uint64(1_905_020),
+			Assets: []models.Asset{
+				{PolicyId: p2, Name: []byte("b"), Amount: 7},
+				{PolicyId: p2, Name: []byte("a"), Amount: 899844563},
+				{PolicyId: p1, Name: []byte("a"), Amount: 5},
+			},
+		},
+	}
+	unit := func(policy []byte, name string) string {
+		return hex.EncodeToString(policy) + hex.EncodeToString([]byte(name))
+	}
+	require.Equal(t, []AddressAmountInfo{
+		{Unit: "lovelace", Quantity: "6905020"},
+		{Unit: unit(p1, "a"), Quantity: "5"},
+		{Unit: unit(p2, "a"), Quantity: "965226586806074"},
+		{Unit: unit(p2, "a"), Quantity: "899844563"},
+		{Unit: unit(p2, "b"), Quantity: "7"},
+	}, aggregateTransactionOutputAmount(outputs))
 }
