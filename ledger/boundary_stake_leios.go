@@ -297,6 +297,9 @@ func (b *boundaryStake) leiosDelegations() ([]boundaryDelegation, error) {
 	}
 	out := make([]boundaryDelegation, 0, len(refs))
 	for _, ref := range refs {
+		if err := b.ctx.Err(); err != nil {
+			return nil, err
+		}
 		d, err := b.leiosDelegation(ref, rh, dh, book)
 		if err != nil {
 			return nil, err

@@ -61,6 +61,9 @@ type PointerRegistrationReader interface {
 // as of that slot and UTxO stake from the outputs live then.
 type boundaryStake struct {
 	liveStakeSource
+	// ctx is the request the read is made for; the read stops with its
+	// error once it is done.
+	ctx      context.Context
 	slot     uint64
 	boundary uint64
 	// after says SNAP follows the boundary's enactment, so delegations to
@@ -261,6 +264,7 @@ func latestPParamsAt(
 
 // boundaryStakeFor returns the source for the boundary at slot and boundary.
 func (ls *LedgerState) boundaryStakeFor(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	slot, boundary uint64,
 	past bool,
@@ -279,6 +283,7 @@ func (ls *LedgerState) boundaryStakeFor(
 	}
 	return &boundaryStake{
 		liveStakeSource: src,
+		ctx:             ctx,
 		slot:            slot,
 		boundary:        boundary,
 		after:           after,
@@ -347,9 +352,8 @@ func (b *boundaryStake) readPast(
 		accounts: make(map[string]*models.Account, len(refs)),
 	}
 	if b.rr != nil {
-		// The boundary reads take no context, so neither does this one.
 		accounts, outputs, rounds, err := b.rr.AccountsWithRewardOutputsAt(
-			context.Background(), refs, slot,
+			b.ctx, refs, slot,
 		)
 		if err != nil {
 			return err
@@ -379,6 +383,9 @@ func (b *boundaryStake) readPast(
 			read.accounts[ref.MapKey()] = nil
 		}
 		err := ah.AccountsAt(slot, func(a *models.Account) error {
+			if err := b.ctx.Err(); err != nil {
+				return err
+			}
 			key := models.NewStakeCredentialRef(
 				a.CredentialTag, a.StakingKey,
 			).MapKey()
@@ -424,6 +431,9 @@ func (b *boundaryStake) delegations() ([]boundaryDelegation, error) {
 	// enactment removes them by the pool's retirement, as the store does.
 	var book *poolBook
 	for _, ref := range refs {
+		if err := b.ctx.Err(); err != nil {
+			return nil, err
+		}
 		a, err := b.account(ref, b.stateSlot())
 		if err != nil {
 			return nil, err
@@ -473,6 +483,9 @@ func (b *boundaryStake) pastSums() (map[string]uint64, error) {
 	defer view.Close()
 	sums := make(map[string]uint64)
 	err = view.EachUtxo(func(_ []byte, _ uint32, cbor []byte) error {
+		if err := b.ctx.Err(); err != nil {
+			return err
+		}
 		key, lovelace, ok := UtxoStakeOf(cbor)
 		if !ok {
 			return nil
@@ -822,6 +835,9 @@ func (b *boundaryStake) inputs(
 		if _, ok := wanted[string(d.pool)]; !ok {
 			continue
 		}
+		if err := b.ctx.Err(); err != nil {
+			return nil, err
+		}
 		if b.leios {
 			if err := b.leiosWitnessGuard(d, expiryEpoch); err != nil {
 				return nil, err
@@ -886,6 +902,11 @@ func boundaryStakeRead[T any](
 	fromSet func(b *boundaryStake) (T, error),
 	boundary uint64,
 ) (T, error) {
+	ctx := s.requestContext()
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
 	leios := s.ls.leiosCertifies()
 	return answerAsOf(s.ls, txn, slot, asOfRead[T]{
 		what:    what,
@@ -898,7 +919,7 @@ func boundaryStakeRead[T any](
 			return err == nil
 		},
 		fromSet: func() (T, error) {
-			b, err := s.ls.boundaryStakeFor(txn, slot, boundary, !current)
+			b, err := s.ls.boundaryStakeFor(ctx, txn, slot, boundary, !current)
 			if err != nil {
 				var zero T
 				return zero, err
@@ -1133,6 +1154,9 @@ func (s stagingLedgerDB) GetEpochBoundaryActivePoolKeyHashes(
 	slot, boundarySlot uint64,
 	txn ledgerdb.Txn,
 ) ([][]byte, error) {
+	if err := s.requestContext().Err(); err != nil {
+		return nil, err
+	}
 	current := s.ls.boundaryCurrent(txn, slot)
 	return answerAsOf(s.ls, txn, slot, asOfRead[[][]byte]{
 		what:    fmt.Sprintf("epoch boundary active pools at slot %d", slot),

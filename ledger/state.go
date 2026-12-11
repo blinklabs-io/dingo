@@ -18020,6 +18020,18 @@ func (ls *LedgerState) ledgerDB() ledgerdb.LedgerDB {
 	return stagingLedgerDB{LedgerDB: dbadapter.New(ls.db), ls: ls}
 }
 
+// ledgerDBContext is ledgerDB for a read made for ctx: its epoch-boundary
+// stake reconstructions stop with ctx's error once ctx is done, so a query
+// whose connection closed does not read on.
+func (ls *LedgerState) ledgerDBContext(ctx context.Context) ledgerdb.LedgerDB {
+	db := ls.ledgerDB()
+	if s, ok := db.(stagingLedgerDB); ok {
+		s.ctx = ctx
+		return s
+	}
+	return db
+}
+
 // rewardLikelihoodDB returns the store of the non-myopic likelihood state,
 // which only the LedgerDB set keeps.
 func (ls *LedgerState) rewardLikelihoodDB() ledgerdb.RewardLikelihoodStore {

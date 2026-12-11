@@ -15,12 +15,15 @@
 package ledger
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -84,7 +87,7 @@ func TestBoundaryStakePastSlotWalksTheJournalOnce(t *testing.T) {
 	t.Run("no reward rows", func(t *testing.T) {
 		t.Parallel()
 		ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
-		b, err := ls.boundaryStakeFor(nil, 100, 0, true)
+		b, err := ls.boundaryStakeFor(context.Background(), nil, 100, 0, true)
 		require.NoError(t, err)
 		b.rr = nil
 		before := visited()
@@ -100,18 +103,70 @@ func TestBoundaryStakePastSlotWalksTheJournalOnce(t *testing.T) {
 	})
 }
 
+// TestBoundaryStakePastSlotStopsWhenCancelled checks that the stake
+// reconstruction GetStakeDistribution2 and GetRewardInfoPools make at a slot
+// behind the tip returns once the query's context is cancelled, as it is when
+// the client's connection closes, rather than reading on for a reply nothing
+// will receive.
+func TestBoundaryStakePastSlotStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
+
+	const accounts = 300
+	at := QueryPoint{Slot: 100, Hash: repeatedBytes(32, 0x0a)}
+	cancelled := func() context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+
+	t.Run("stake distribution", func(t *testing.T) {
+		t.Parallel()
+		ls, _, visited := newPastBoundaryStakeLedger(t, accounts)
+		before := visited()
+		_, err := ls.liveStakeDistribution(cancelled(), at, nil)
+		require.Zero(t, visited()-before, "a cancelled read walked the journal")
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("reward info pools", func(t *testing.T) {
+		t.Parallel()
+		ls, _, visited := newPastBoundaryStakeLedger(t, accounts)
+		before := visited()
+		_, err := ls.nonMyopicState(cancelled(), at, nil)
+		require.Zero(t, visited()-before, "a cancelled read walked the journal")
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	// The set's reads stop as well, not only the calls into them.
+	for _, rewardRows := range []bool{true, false} {
+		t.Run(fmt.Sprintf("set read reward rows %t", rewardRows), func(t *testing.T) {
+			t.Parallel()
+			ls, pool, _ := newPastBoundaryStakeLedger(t, accounts)
+			b, err := ls.boundaryStakeFor(cancelled(), nil, 100, 0, true)
+			require.NoError(t, err)
+			if !rewardRows {
+				b.rr = nil
+			}
+			_, err = b.inputs(poolSet([][]byte{pool}), 0, 0, nil)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
 // newPastBoundaryStakeLedger returns a ledger whose accounts all delegate to
-// pool, with a reward balance of 1 at slot 10 and of 6 from slot 110, the tip,
+// pool, registered at slot 10, with a reward balance of 1 at slot 10 and of 6 from slot 110, the tip,
 // and a counter of the state journal entries the live set's reads visit.
 func newPastBoundaryStakeLedger(
 	t *testing.T,
 	accounts int,
 ) (*LedgerState, []byte, func() uint64) {
 	t.Helper()
-	ls, db := newGovStateLedger(t, models.Epoch{
+	epoch := models.Epoch{
 		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
 		EraId: eras.ConwayEraDesc.Id,
-	})
+	}
+	ls, db := newGovStateLedger(t, epoch)
+	ls.currentPParams.(*conway.ConwayProtocolParameters).NOpt = 150
 	pool := repeatedBytes(28, 0xa5)
 	key := func(i int) []byte {
 		k := make([]byte, 28)
@@ -126,12 +181,25 @@ func newPastBoundaryStakeLedger(
 			Reward: dbtypes.Uint64(reward),
 		}}
 	}
-	var seeded, changed LedgerChanges
+	seeded := LedgerChanges{
+		Epochs: []models.Epoch{epoch},
+		NetworkStates: []models.NetworkState{{
+			Treasury: 1_000, Reserves: 1_000_000, Slot: 10,
+		}},
+	}
+	var changed LedgerChanges
 	for i := range accounts {
 		seeded.Accounts = append(seeded.Accounts, account(i, 10, 1))
 		changed.Accounts = append(changed.Accounts, account(i, 110, 6))
 	}
 	fxSeed(t, db, seeded)
+	poolSeedRegistered(t, db, pool, &models.PoolRegistration{
+		PoolKeyHash: pool,
+		VrfKeyHash:  repeatedBytes(32, 0xa6),
+		AddedSlot:   10,
+		Pledge:      dbtypes.Uint64(1),
+		Cost:        dbtypes.Uint64(1),
+	})
 	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
 	fxCommitAt(t, db, tip, changed)
 	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
