@@ -413,7 +413,8 @@ func TestChainsyncAwaitEagernessDelegatesToChainSelector(t *testing.T) {
 // it declined. So while the cap is active (Genesis mode), the tip and rollback
 // hooks must observe synchronously even with corroboration disabled;
 // otherwise a new peer's first headers pass before its asynchronous tip event
-// registers it.
+// registers it. The rollback hook is synchronous in Praos mode too, so it stays
+// ordered before the roll-forwards staged after it.
 func TestChainsyncObserveHooksAreSynchronousInGenesisModeWithoutCorroboration(
 	t *testing.T,
 ) {
@@ -445,15 +446,15 @@ func TestChainsyncObserveHooksAreSynchronousInGenesisModeWithoutCorroboration(
 				Tip:          tip,
 			},
 		)
+		assert.True(t, rolledBack, "rollback observation must be synchronous")
 		if !genesis {
 			assert.Equal(t, chainselection.PeerTipUpdateUnhandled, disposition,
-				"Praos mode keeps the async path")
-			assert.False(t, rolledBack, "Praos mode keeps the async path")
-			assert.Equal(t, 0, n.chainSelector.PeerCount())
+				"Praos mode keeps the async path for an unadmitted tip")
+			assert.Equal(t, 1, n.chainSelector.PeerCount(),
+				"the rollback registers the peer")
 			continue
 		}
 		assert.Equal(t, chainselection.PeerTipUpdateAccepted, disposition)
-		assert.True(t, rolledBack, "rollback observation must be synchronous")
 		assert.Equal(t, 1, n.chainSelector.PeerCount(),
 			"the peer must be tracked before the eagerness wait")
 	}
