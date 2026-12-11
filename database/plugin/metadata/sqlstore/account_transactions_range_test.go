@@ -16,6 +16,9 @@ package sqlstore
 
 import (
 	"bytes"
+	"database/sql"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -173,4 +176,138 @@ INSERT INTO address_transaction (
 		"\xf2\xb0", "\xf2\xb1", "\x03\xb1", "\xf2\xb2", "\x03\xb2", "\x7a\xb2",
 		"\x7a\xb3", "\xf2\xb4", "\x7a\xb4",
 	}, list("asc", 0, 0))
+}
+
+// Rows written before payment_script existed hold NULL there, and a payment
+// key can be NULL too. The account's rows group NULLs into one address, as a
+// window partition does, so such rows keep their place and their first
+// appearance. Two addresses first paid by one transaction order by output
+// index, whatever their key bytes. Every page, in either order, is the
+// matching slice of the whole listing, including pages that cut that
+// transaction.
+func TestAccountTransactionsKeepNullCredentialsAndOutputOrder(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	stake := bytes.Repeat([]byte{0x92}, 28)
+	type address struct {
+		key    []byte
+		script any
+		name   string
+	}
+	a := address{bytes.Repeat([]byte{0xf2}, 28), false, "A"}
+	nullKey := address{nil, false, "K"}
+	x := address{bytes.Repeat([]byte{0xe0}, 28), false, "X"}
+	y := address{bytes.Repeat([]byte{0x05}, 28), false, "Y"}
+	nullScript := address{bytes.Repeat([]byte{0x7a}, 28), nil, "S"}
+	for i, tx := range []struct {
+		addresses []address
+		outputs   []address
+	}{
+		{addresses: []address{a}},
+		{addresses: []address{nullKey, a}},
+		// X and Y are first paid here; Y's key sorts first but X is
+		// output 0.
+		{addresses: []address{y, x}, outputs: []address{x, y}},
+		{addresses: []address{nullScript, x, a}},
+		{addresses: []address{y, nullKey}},
+	} {
+		slot := uint64(10 * (i + 1))
+		res, err := store.writeDB.Exec(
+			`INSERT INTO "transaction" (hash) VALUES (?)`,
+			bytes.Repeat([]byte{byte(0xc0 + i)}, 32),
+		)
+		require.NoError(t, err)
+		txID, err := res.LastInsertId()
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(
+			`INSERT INTO applied_transaction (tx_id, slot, block_index, valid) VALUES (?, ?, ?, TRUE)`,
+			txID, slot, i,
+		)
+		require.NoError(t, err)
+		for _, addr := range tx.addresses {
+			_, err = store.writeDB.Exec(`
+INSERT INTO address_transaction (
+    payment_key, payment_script, staking_key, credential_tag,
+    transaction_id, slot, tx_index
+) VALUES (?, ?, ?, 0, ?, ?, ?)`,
+				addr.key, addr.script, stake, txID, slot, i,
+			)
+			require.NoError(t, err)
+		}
+		for idx, addr := range tx.outputs {
+			_, err = store.writeDB.Exec(`
+INSERT INTO utxo (
+    tx_id, output_idx, added_slot, amount, payment_key, payment_script,
+    staking_key, credential_tag
+) VALUES (?, ?, ?, '1', ?, ?, ?, 0)`,
+				txID, idx, slot, addr.key, addr.script, stake,
+			)
+			require.NoError(t, err)
+		}
+	}
+
+	names := map[string]string{}
+	for _, addr := range []address{a, nullKey, x, y, nullScript} {
+		names[fmt.Sprintf("%x/%v", addr.key, addr.script)] = addr.name
+	}
+	list := func(order string, limit, offset int) []string {
+		query, args := accountTransactionsQuery(0, stake, order, nil, nil)
+		query, args = addLimitOffset(query, args, limit, offset)
+		rows, err := store.writeDB.Query(query, args...)
+		require.NoError(t, err)
+		defer rows.Close()
+		ret := []string{}
+		for rows.Next() {
+			var (
+				key, hash, blockHash []byte
+				script               sql.NullBool
+				slot, index          int64
+			)
+			require.NoError(t, rows.Scan(
+				&key, &script, &hash, &slot, &index, &blockHash,
+			))
+			var scriptValue any
+			if script.Valid {
+				scriptValue = script.Bool
+			}
+			name := names[fmt.Sprintf("%x/%v", key, scriptValue)]
+			ret = append(ret, fmt.Sprintf("%s%x", name, hash[0]&0x0f))
+		}
+		require.NoError(t, rows.Err())
+		return ret
+	}
+	want := []string{
+		"A0", "A1", "K1", "X2", "Y2", "A3", "X3", "S3", "K4", "Y4",
+	}
+	require.Equal(t, want, list("asc", 0, 0))
+	reversed := slices.Clone(want)
+	slices.Reverse(reversed)
+	require.Equal(t, reversed, list("desc", 0, 0))
+	for _, order := range []string{"asc", "desc"} {
+		whole := list(order, 0, 0)
+		for limit := 1; limit <= len(whole); limit++ {
+			for offset := 0; offset <= len(whole); offset++ {
+				require.Equal(t,
+					whole[offset:min(offset+limit, len(whole))],
+					list(order, limit, offset),
+					"order=%s limit=%d offset=%d", order, limit, offset,
+				)
+			}
+		}
+	}
+
+	// A page holding the NULL payment_script row cannot be returned as a
+	// key-or-script address; the pages around it are unaffected by it.
+	_, err := store.GetAddressTransactionsByCredential(
+		0, stake, 1, 7, "asc", nil, nil, nil,
+	)
+	require.Error(t, err)
+	rows, err := store.GetAddressTransactionsByCredential(
+		0, stake, 3, 3, "asc", nil, nil, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	require.Equal(t, x.key, rows[0].PaymentKey)
+	require.Equal(t, y.key, rows[1].PaymentKey)
+	require.Equal(t, a.key, rows[2].PaymentKey)
 }

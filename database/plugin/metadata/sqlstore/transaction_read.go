@@ -1179,7 +1179,11 @@ func accountTransactionsQuery(
 	// association row, then its output index in that transaction for
 	// addresses first paid together. A key and a script payment credential
 	// sharing hash bytes are distinct addresses, so payment_script is part of
-	// the address throughout.
+	// the address throughout. Rows written before payment_script existed
+	// hold NULL there, and the account's rows group NULLs together as one
+	// address, so the address comparisons match NULL to NULL. The output-index
+	// lookup keeps plain equality: a NULL never matches an output there and
+	// orders as output 0.
 	//
 	// Those keys belong to the address, not the row, so address_order
 	// computes them once per address of the account, over its whole history:
@@ -1202,8 +1206,7 @@ WITH first_slots AS (
   GROUP BY payment_key, payment_script
 ), first_positions AS (
   SELECT g.payment_key, g.payment_script, g.first_slot,
-         (SELECT MIN(CASE WHEN b.payment_key = g.payment_key
-                           AND b.payment_script = g.payment_script
+         (SELECT MIN(CASE WHEN ` + sameAddressSQL("b", "g") + `
                      THEN b.tx_index END)
           FROM address_transaction b
           WHERE b.credential_tag = ? AND b.staking_key = ?
@@ -1211,8 +1214,7 @@ WITH first_slots AS (
   FROM first_slots g
 ), first_seen AS (
   SELECT f.payment_key, f.payment_script, f.first_slot, f.first_tx_index,
-         (SELECT MIN(CASE WHEN c.payment_key = f.payment_key
-                           AND c.payment_script = f.payment_script
+         (SELECT MIN(CASE WHEN ` + sameAddressSQL("c", "f") + `
                            AND c.tx_index = f.first_tx_index
                      THEN c.transaction_id END)
           FROM address_transaction c
@@ -1227,7 +1229,8 @@ WITH first_slots AS (
                                 AND u.payment_script = s.payment_script
                               THEN u.output_idx END)
                    FROM utxo u WHERE u.tx_id = s.first_tx_id), 0)
-           AS first_output
+           AS first_output,
+         ` + addressNullCodeSQL("s") + ` AS null_code
   FROM first_seen s
   GROUP BY s.payment_key, s.payment_script, s.first_slot, s.first_tx_index,
            s.first_tx_id
@@ -1235,8 +1238,9 @@ WITH first_slots AS (
 SELECT at.payment_key, at.payment_script, th.hash, at.slot, at.tx_index, ` +
 		appliedBlockHashSQL("tx") + `
 FROM address_transaction at
-JOIN address_order ao ON ao.payment_key = at.payment_key
- AND ao.payment_script = at.payment_script
+JOIN address_order ao ON ao.null_code = ` + addressNullCodeSQL("at") + `
+ AND (ao.payment_key = at.payment_key OR ao.payment_key IS NULL)
+ AND (ao.payment_script = at.payment_script OR ao.payment_script IS NULL)
 JOIN "transaction" th ON th.id = at.transaction_id
 JOIN applied_transaction tx ON tx.tx_id = th.id
 WHERE at.credential_tag = ? AND at.staking_key = ?`
@@ -1258,6 +1262,24 @@ ORDER BY at.slot ` + direction + `, at.tx_index ` + direction +
 		`, ao.first_output ` + direction + `, at.payment_key ` + direction +
 		`, at.payment_script ` + direction
 	return query, args
+}
+
+// sameAddressSQL compares the payment_key and payment_script of two row
+// aliases, a NULL matching a NULL as it does within one GROUP BY group.
+func sameAddressSQL(a, b string) string {
+	return `(` + a + `.payment_key = ` + b + `.payment_key
+       OR (` + a + `.payment_key IS NULL AND ` + b + `.payment_key IS NULL))
+   AND (` + a + `.payment_script = ` + b + `.payment_script
+       OR (` + a + `.payment_script IS NULL AND ` + b + `.payment_script IS NULL))`
+}
+
+// addressNullCodeSQL encodes which of an alias's payment_key and
+// payment_script are NULL. Equal codes leave only the non-NULL columns to
+// compare, and the equality lets the planner index the small address_order
+// result once instead of re-reading it for every row.
+func addressNullCodeSQL(alias string) string {
+	return `(CASE WHEN ` + alias + `.payment_key IS NULL THEN 1 ELSE 0 END
+          + CASE WHEN ` + alias + `.payment_script IS NULL THEN 2 ELSE 0 END)`
 }
 
 func addressTransactionRangeQuery(
