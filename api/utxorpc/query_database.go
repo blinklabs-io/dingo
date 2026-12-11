@@ -273,17 +273,21 @@ var errIndexerNotReady = errors.New("indexer is not ready for this endpoint")
 // outputs of the ledger's UTxO set by reference, by address and by inline
 // datum, and the ledger tip.
 type QueryLedger interface {
+	// UtxosByRefsBounded returns the live outputs of refs and the ledger tip
+	// of the state they were read from.
 	UtxosByRefsBounded(
 		ctx context.Context,
 		refs []models.UtxoId,
 		maxBytes int64,
-	) ([]models.Utxo, error)
-	UtxosByAddressBoundedPage(
+	) ([]models.Utxo, ochainsync.Tip, error)
+	// UtxosByAddressBoundedPageAtTip returns a page of the live outputs
+	// matching q and the ledger tip of the state it was read from.
+	UtxosByAddressBoundedPageAtTip(
 		ctx context.Context,
 		q *models.UtxoWithOrderingQuery,
 		maxCandidates int,
 		maxBytes int64,
-	) (models.UtxoAddressPage, error)
+	) (models.UtxoAddressPage, ochainsync.Tip, error)
 	InlineDatums(ctx context.Context, hashes [][]byte) ([]*models.Datum, error)
 	Tip() ochainsync.Tip
 }
@@ -406,35 +410,23 @@ func (q *ledgerQueryDatabase) TransactionByHash(
 	return nil, needsAPIStorage()
 }
 
-// UtxosByRefsBounded reads the ledger tip after the outputs, as the ledger
-// offers no snapshot spanning both.
 func (q *ledgerQueryDatabase) UtxosByRefsBounded(
 	ctx context.Context,
 	refs []models.UtxoId,
 	maxBytes int64,
 ) ([]models.Utxo, ochainsync.Tip, error) {
-	utxos, err := q.ledger.UtxosByRefsBounded(ctx, refs, maxBytes)
-	if err != nil {
-		return nil, ochainsync.Tip{}, err
-	}
-	return utxos, q.ledger.Tip(), nil
+	return q.ledger.UtxosByRefsBounded(ctx, refs, maxBytes)
 }
 
-// UtxosByAddressBoundedPage reads the ledger tip after the page, as
-// UtxosByRefsBounded does.
 func (q *ledgerQueryDatabase) UtxosByAddressBoundedPage(
 	ctx context.Context,
 	query *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
 ) (models.UtxoAddressPage, ochainsync.Tip, error) {
-	page, err := q.ledger.UtxosByAddressBoundedPage(
+	return q.ledger.UtxosByAddressBoundedPageAtTip(
 		ctx, query, maxCandidates, maxBytes,
 	)
-	if err != nil {
-		return page, ochainsync.Tip{}, err
-	}
-	return page, q.ledger.Tip(), nil
 }
 
 // UtxoByRefIncludingSpent is refused: the live UTxO set keeps no spent

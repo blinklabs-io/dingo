@@ -70,7 +70,12 @@ type UtxorpcLedgerState interface {
 		inclusive bool,
 	) (*chain.ChainIterator, error)
 	GetCurrentPParams() lcommon.ProtocolParameters
-	GetCurrentPParamsForReporting() lcommon.ProtocolParameters
+	// CurrentPParamsForReportingAndTip returns the reported protocol
+	// parameters and the ledger tip from one snapshot of the ledger.
+	CurrentPParamsForReportingAndTip() (
+		lcommon.ProtocolParameters,
+		ochainsync.Tip,
+	)
 	GetEpochs() ([]models.Epoch, error)
 	GetIntersectPoint(
 		ctx context.Context,

@@ -171,17 +171,17 @@ func (*datumFallbackLedger) UtxosByRefsBounded(
 	context.Context,
 	[]models.UtxoId,
 	int64,
-) ([]models.Utxo, error) {
-	return nil, nil
+) ([]models.Utxo, ochainsync.Tip, error) {
+	return nil, ochainsync.Tip{}, nil
 }
 
-func (*datumFallbackLedger) UtxosByAddressBoundedPage(
+func (*datumFallbackLedger) UtxosByAddressBoundedPageAtTip(
 	context.Context,
 	*models.UtxoWithOrderingQuery,
 	int,
 	int64,
-) (models.UtxoAddressPage, error) {
-	return models.UtxoAddressPage{}, nil
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	return models.UtxoAddressPage{}, ochainsync.Tip{}, nil
 }
 
 func (l *datumFallbackLedger) InlineDatums(

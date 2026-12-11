@@ -14599,6 +14599,22 @@ func (ls *LedgerState) Phase2ResultCache() *eras.Phase2ResultCache {
 // proposal decoding) must keep calling GetCurrentPParams: internal logic
 // needs the real fabricated default unconditionally, since a genuine PlutusV2
 // script can arrive before the real update lands.
+// CurrentPParamsForReportingAndTip returns GetCurrentPParamsForReporting's
+// parameters and the ledger tip from one snapshot publication. Read apart, an
+// epoch boundary published between the two reads pairs one epoch's parameters
+// with the tip of the other.
+func (ls *LedgerState) CurrentPParamsForReportingAndTip() (
+	lcommon.ProtocolParameters,
+	ochainsync.Tip,
+) {
+	snapshot, tip := ls.loadStateSnapshots()
+	return withoutSyntheticV2CostModel(
+		snapshot.currentPParams,
+		snapshot.syntheticV2CostModelInEffect,
+		ls.config.Logger,
+	), cloneTip(tip.currentTip)
+}
+
 func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameters {
 	snapshot := ls.loadConsensusSnapshot()
 	return withoutSyntheticV2CostModel(
@@ -15639,16 +15655,75 @@ func (ls *LedgerState) UtxosByRefs(
 
 // UtxosByRefsBounded is UtxosByRefs for query.ReadUtxos: it observes ctx and
 // stops loading CBOR once maxBytes is exceeded, returning
-// database.ErrUtxoBytesExceeded.
+// database.ErrUtxoBytesExceeded. It also returns the ledger tip of the state
+// the outputs were read from, so a block committed during the call is in
+// both or in neither.
 func (ls *LedgerState) UtxosByRefsBounded(
 	ctx context.Context,
+	refs []models.UtxoId,
+	maxBytes int64,
+) ([]models.Utxo, ochainsync.Tip, error) {
+	var utxos []models.Utxo
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		utxos, err = ls.utxosByRefsBounded(ctx, txn, refs, maxBytes)
+		return err
+	})
+	if err != nil {
+		return nil, ochainsync.Tip{}, err
+	}
+	return utxos, tip, nil
+}
+
+// readLiveAtTip runs read in a read transaction that pins the live UTxO set
+// at one commit boundary and returns the ledger tip of that boundary. A block
+// commits its UTxO changes and its tip together, but the set applies them and
+// the tip is published only after the commit, so outputs read unpinned and a
+// separately read tip can each hold a block the other does not.
+func (ls *LedgerState) readLiveAtTip(
+	ctx context.Context,
+	read func(ledgerdb.Txn) error,
+) (ochainsync.Tip, error) {
+	for {
+		txn, tip, err := database.NewReadSnapshotWithAnchorContext(
+			ctx, ls.db, func(txn *database.Txn) error {
+				return ls.pinSetReadsResult(txn, true)
+			},
+		)
+		if errors.Is(err, errQueryViewSetPending) {
+			// The set is applying a committed batch, which the anchor cannot
+			// wait for while it holds the commit barrier.
+			select {
+			case <-ctx.Done():
+				return ochainsync.Tip{}, fmt.Errorf(
+					"wait for live ledger changes: %w", ctx.Err(),
+				)
+			case <-time.After(5 * time.Millisecond):
+				continue
+			}
+		}
+		if err != nil {
+			return ochainsync.Tip{}, err
+		}
+		defer txn.Release()
+		if err := read(txn); err != nil {
+			return ochainsync.Tip{}, err
+		}
+		return tip, nil
+	}
+}
+
+// utxosByRefsBounded is UtxosByRefsBounded's read, as txn sees the live set.
+func (ls *LedgerState) utxosByRefsBounded(
+	ctx context.Context,
+	txn ledgerdb.Txn,
 	refs []models.UtxoId,
 	maxBytes int64,
 ) ([]models.Utxo, error) {
 	if len(refs) == 0 {
 		return []models.Utxo{}, nil
 	}
-	r, ok := ls.utxoSetReader()
+	r, ok := ls.utxoSetReaderFor(txn)
 	if !ok {
 		return nil, ErrUtxoSetUnserved
 	}
@@ -15658,7 +15733,7 @@ func (ls *LedgerState) UtxosByRefsBounded(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cbor, live, err := ls.utxoSetGet(r, nil, ref.Hash, ref.Idx)
+		cbor, live, err := ls.utxoSetGet(r, txn, ref.Hash, ref.Idx)
 		if err != nil {
 			return nil, err
 		}

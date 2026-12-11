@@ -265,17 +265,17 @@ func (s *queryServiceServer) ReadParams(
 	)
 	resp := &query.ReadParamsResponse{}
 
-	// GetCurrentPParamsForReporting omits any synthetic (not-yet-real)
-	// PlutusV2 cost model from this reporting reply, matching what a real
-	// cardano-node reports.
-	protoParams := s.utxorpc.config.LedgerState.GetCurrentPParamsForReporting()
+	// The reporting parameters omit any synthetic (not-yet-real) PlutusV2
+	// cost model, matching what a real cardano-node reports. The tip comes
+	// from the same snapshot, so it names the epoch they are current in.
+	protoParams, tip := s.utxorpc.config.LedgerState.CurrentPParamsForReportingAndTip()
 	if protoParams == nil {
 		// Byron carries no protocol-parameter CBOR, so a genuine Byron
 		// prefix reaches this during a from-genesis sync. FailedPrecondition
 		// tells the caller the chain is not yet in a state that can answer,
 		// which is the truth; Unavailable would invite a retry loop across
-		// what can be days of synchronization. Return before the tip lookup:
-		// there is no useful tip to pair with an absent parameter set.
+		// what can be days of synchronization. Report no tip: there is no
+		// useful tip to pair with an absent parameter set.
 		return nil, connect.NewError(
 			connect.CodeFailedPrecondition,
 			ErrByronProtocolParams,
@@ -283,7 +283,7 @@ func (s *queryServiceServer) ReadParams(
 	}
 
 	// Get chain point (slot, hash, and height)
-	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(tip)
 	if err != nil {
 		return nil, err
 	}
