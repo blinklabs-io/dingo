@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"bytes"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -27,10 +28,12 @@ import (
 )
 
 // scanCountingSet passes a live set through, counting the walks of every
-// output that the views it opens make.
+// output that the views it opens make. With notIndexed set, its views report
+// an output index that is not built yet.
 type scanCountingSet struct {
 	UtxoSetWriter
-	scans *atomic.Int32
+	scans      *atomic.Int32
+	notIndexed bool
 }
 
 func (s scanCountingSet) UtxoSetAt(point ocommon.Point) (UtxoSetView, error) {
@@ -42,12 +45,17 @@ func (s scanCountingSet) UtxoSetAt(point ocommon.Point) (UtxoSetView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scanCountingView{UtxoSetView: v, scans: s.scans}, nil
+	return scanCountingView{
+		UtxoSetView: v,
+		scans:       s.scans,
+		notIndexed:  s.notIndexed,
+	}, nil
 }
 
 type scanCountingView struct {
 	UtxoSetView
-	scans *atomic.Int32
+	scans      *atomic.Int32
+	notIndexed bool
 }
 
 func (v scanCountingView) EachUtxo(
@@ -62,8 +70,8 @@ func (v scanCountingView) EachIndexedUtxo(
 	fn func(txID []byte, index uint32, cbor []byte) error,
 ) error {
 	idx, ok := v.UtxoSetView.(UtxoSetIndexedView)
-	if !ok {
-		return ErrUtxoSetNotIndexed
+	if !ok || v.notIndexed {
+		return fmt.Errorf("index build pending: %w", ErrUtxoSetNotIndexed)
 	}
 	return idx.EachIndexedUtxo(bodies, fn)
 }
@@ -138,4 +146,55 @@ func TestQueryShelleyUtxoByAddress_PinnedReadsTheOutputIndex(t *testing.T) {
 		t, scans.Load(),
 		"a pinned address query walked the whole live UTxO set",
 	)
+}
+
+// A set whose output index is still being built answers a pinned address
+// query by walking the view, with the same outputs.
+func TestQueryShelleyUtxoByAddress_PinnedWithoutIndexWalksTheView(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
+	}, nil))
+	addr := func(payment byte) lcommon.Address {
+		a, err := lcommon.NewAddressFromParts(
+			lcommon.AddressTypeKeyNone,
+			lcommon.AddressNetworkTestnet,
+			bytes.Repeat([]byte{payment}, lcommon.AddressHashSize),
+			nil,
+		)
+		require.NoError(t, err)
+		return a
+	}
+	wallet := addr(0xB1)
+	held := seedAddressUtxoAt(t, db, wallet, 0x21, 1_000_000)
+	other := seedAddressUtxoAt(t, db, addr(0xB2), 0x22, 2_000_000)
+	set := attachQueryUtxoHistory(t, ls, map[uint64][]UtxoEvent{
+		100: {{Added: []UtxoOutput{
+			{
+				Ref:  models.UtxoId{Hash: held},
+				Cbor: queryTestOutputCBOR(t, db, held, 0),
+			},
+			{
+				Ref:  models.UtxoId{Hash: other},
+				Cbor: queryTestOutputCBOR(t, db, other, 0),
+			},
+		}}},
+	})
+	var scans atomic.Int32
+	ls.config.UtxoSet = scanCountingSet{
+		UtxoSetWriter: set,
+		scans:         &scans,
+		notIndexed:    true,
+	}
+	t.Cleanup(func() { ls.config.UtxoSet = set })
+
+	require.Equal(
+		t,
+		[]uint64{1_000_000},
+		utxoByAddressAmounts(t, ls, wallet, QueryPoint{Slot: 300}),
+	)
+	require.Equal(t, int32(1), scans.Load())
 }
