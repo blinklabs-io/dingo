@@ -450,6 +450,17 @@ func wideRational() []byte {
 	return append(raw, denominator...)
 }
 
+// rationalArray encodes count rationals, the first being first and the rest
+// rest.
+func rationalArray(count int, first, rest []byte) []byte {
+	raw := []byte{0x80 | byte(count)}
+	raw = append(raw, first...)
+	for range count - 1 {
+		raw = append(raw, rest...)
+	}
+	return raw
+}
+
 func TestDijkstraRationalsBoundRawComponentsToWord64(t *testing.T) {
 	t.Parallel()
 	wide := wideRational()
@@ -464,6 +475,16 @@ func TestDijkstraRationalsBoundRawComponentsToWord64(t *testing.T) {
 			"ex-unit-prices",
 			append([]byte{0x82}, append(append([]byte{}, wide...), narrow...)...),
 			append([]byte{0x82}, append(append([]byte{}, narrow...), narrow...)...),
+		},
+		"drep-voting-thresholds": {
+			"drep-voting-thresholds",
+			rationalArray(10, wide, narrow),
+			rationalArray(10, narrow, narrow),
+		},
+		"pool-voting-thresholds": {
+			"pool-voting-thresholds",
+			rationalArray(5, wide, narrow),
+			rationalArray(5, narrow, narrow),
 		},
 	} {
 		if _, err := reencode(EraDijkstra, test.rule, test.valid); err != nil {
