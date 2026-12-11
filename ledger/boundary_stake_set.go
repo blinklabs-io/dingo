@@ -1219,7 +1219,11 @@ func (ls *LedgerState) boundaryActivePools(
 		}
 	}
 	if past {
-		err = r.(PoolAsOfReader).PoolStatesAt(ctx, slot, func(st *PoolState) error {
+		ah, ok := r.(PoolAsOfReader)
+		if !ok {
+			return nil, ls.unavailableAsOf("pool states as of a slot")
+		}
+		err = ah.PoolStatesAt(ctx, slot, func(st *PoolState) error {
 			keep(st)
 			return nil
 		})

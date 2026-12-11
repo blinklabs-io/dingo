@@ -340,3 +340,30 @@ func TestBoundaryStakePastSlotQueriesWalkTheJournalOnce(t *testing.T) {
 			"GetRewardInfoPools behind the tip walked the journal once per account")
 	})
 }
+
+// A set that cannot read every pool's state as of a slot cannot answer a past
+// active pool read; it says so rather than failing a type assertion.
+func TestBoundaryActivePoolsPastSlotNeedsPoolStatesAt(t *testing.T) {
+	t.Parallel()
+
+	ls, _, _ := newPastBoundaryStakeLedger(t, 1)
+	set, ok := LiveSetOfForTest(ls.db)
+	require.True(t, ok)
+	ls.config.UtxoSet = struct {
+		poolReaderOnlySet
+		EpochStateReader
+	}{
+		poolReaderOnlySet: poolReaderOnlySet{
+			UtxoSetWriter: set,
+			UtxoSetReader: set.(UtxoSetReader),
+			AccountReader: set.(AccountReader),
+			PoolReader:    set.(PoolReader),
+			StateHistory:  set.(StateHistory),
+		},
+		EpochStateReader: set.(EpochStateReader),
+	}
+	require.NotPanics(t, func() {
+		_, err := ls.ledgerDB().GetEpochBoundaryActivePoolKeyHashes(100, 0, nil)
+		require.ErrorIs(t, err, ErrLedgerStateAsOfUnavailable)
+	})
+}
