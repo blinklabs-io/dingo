@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -49,6 +50,16 @@ type indexerOffsetStore interface {
 	// SetTransactionCborOffset writes the entry of an applied transaction
 	// and clears it when data is nil.
 	SetTransactionCborOffset(txn types.Txn, txHash []byte, data []byte) error
+}
+
+// utxoOffsetBatchStore is an indexerOffsetStore that also reads the entries of
+// many outputs together.
+type utxoOffsetBatchStore interface {
+	// GetUtxoCborOffsets returns the entry of each listed output that has
+	// one, in one read per chunk of transaction hashes, and omits the rest.
+	GetUtxoCborOffsets(
+		txn types.Txn, refs []models.UtxoId,
+	) ([]models.UtxoCborEntry, error)
 }
 
 // indexerBlobStore is the blob store of an IndexerDB. Block reads pass
@@ -307,6 +318,51 @@ func (s *indexerBlobStore) GetUtxo(
 		return nil, types.ErrBlobKeyNotFound
 	}
 	return data, nil
+}
+
+// GetUtxos returns the entry of each listed output that has one. It reads
+// them together when the metadata store can and otherwise one output at a
+// time through GetUtxo. An output with no row or no entry is absent from the
+// result, as GetUtxo reports it with types.ErrBlobKeyNotFound.
+func (s *indexerBlobStore) GetUtxos(
+	txn types.Txn,
+	refs []UtxoRef,
+) (map[UtxoRef][]byte, error) {
+	t, err := s.unwrap(txn)
+	if err != nil {
+		return nil, err
+	}
+	ret := make(map[UtxoRef][]byte, len(refs))
+	batch, ok := s.offsets.(utxoOffsetBatchStore)
+	if !ok {
+		for _, ref := range refs {
+			data, err := s.GetUtxo(txn, ref.TxId[:], ref.OutputIdx)
+			if errors.Is(err, types.ErrBlobKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			ret[ref] = data
+		}
+		return ret, nil
+	}
+	ids := make([]models.UtxoId, len(refs))
+	for i := range refs {
+		ids[i] = models.UtxoId{Hash: refs[i].TxId[:], Idx: refs[i].OutputIdx}
+	}
+	entries, err := batch.GetUtxoCborOffsets(t.meta, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		ref := UtxoRef{OutputIdx: entry.Idx}
+		if copy(ref.TxId[:], entry.Hash) != len(ref.TxId) {
+			continue
+		}
+		ret[ref] = entry.Data
+	}
+	return ret, nil
 }
 
 func (s *indexerBlobStore) DeleteUtxo(
