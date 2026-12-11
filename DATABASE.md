@@ -3917,7 +3917,13 @@ pools of a Leios certifying node come from the pool certificate history, which
 keeps each certified certificate's effective slot. The stake reads of such a
 node are derived in effective order from the certificate histories and
 closure output effects (`ledger/boundary_stake_leios.go`). A read the
-journals do not reach fails with `ErrLedgerStateAsOfUnavailable`.
+journals do not reach fails with `ErrLedgerStateAsOfUnavailable`. Past the
+snapshot slot, the accounts and pending credits of every credential a read
+needs are read in one walk of the state journal, not one walk per credential.
+`GetStakeDistribution2` and `GetRewardInfoPools` make these reads on a
+LedgerDB handle bound to the request (`LedgerState.ledgerDBContext`), so they
+stop with the request's context error once the request is cancelled, as it is
+when the client's connection closes.
 
 A block at the boundary slot follows the rollover that opens the epoch, and the
 journals cannot tell the rollover's changes at that slot from the block's.
@@ -4791,7 +4797,7 @@ slot in one pass, not the `l` links),
 `GetGovernanceVotesAtSlot` (the `V` rows of the proposal, soft-deleted ones
 left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,
 which are never pruned), `GetRetiringPoolsAtSlot` and
-`GetPoolDepositsHeldAtSlot` (the `w` rows) and
+`GetPoolDepositsHeldAtSlot` (every `w` row read as of the slot in one pass) and
 `GetAccountsByCredentialAtSlot` (the requested `c` rows, their reward
 output rows and the credited rounds, all read in one pass, which stops with
 the request's context error once the request is cancelled). The votes need no history rows
