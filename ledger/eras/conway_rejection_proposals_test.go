@@ -343,3 +343,31 @@ func TestValidateTxConwayReportsFailuresOfSeveralProposalsInNodeOrder(t *testing
 		})
 	}
 }
+
+// A transaction can carry hundreds of certificates or proposals, and every
+// rule run on a prefix reads the ledger again, so finding the offending
+// item must not rerun the rule once per item.
+func TestFirstFailingPrefix_RunsLogarithmicallyManyPrefixes(t *testing.T) {
+	t.Parallel()
+	const count = 1024
+	for _, offending := range []int{0, 1, 511, 512, count - 1} {
+		runs := 0
+		run := func(n int) error {
+			runs++
+			if n > offending {
+				return fmt.Errorf("item %d", offending)
+			}
+			return nil
+		}
+		index, ok := firstFailingPrefix(run(count), count, run)
+		require.True(t, ok)
+		assert.Equal(t, offending, index)
+		assert.LessOrEqual(t, runs, 12, "offending item %d", offending)
+	}
+	index, ok := firstFailingPrefix(
+		errors.New("other"), count,
+		func(int) error { return errors.New("different") },
+	)
+	assert.False(t, ok)
+	assert.Zero(t, index)
+}

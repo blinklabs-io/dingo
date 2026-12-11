@@ -17,6 +17,7 @@ package eras
 import (
 	"bytes"
 	"errors"
+	"sort"
 	"strings"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -220,18 +221,23 @@ func offendingCertificate(
 }
 
 // firstFailingPrefix returns the index of the last item of the shortest
-// prefix of count items that fails with err.
+// prefix of count items that fails with err. A rule stops at the first item
+// it rejects, so every prefix that reaches that item fails with err and no
+// shorter one does, and a binary search finds it. Scanning prefixes in turn
+// would rerun the rule, and its ledger reads, once per item, for a
+// transaction anyone can submit with hundreds of certificates.
 func firstFailingPrefix(err error, count int, run func(n int) error) (int, bool) {
 	if err == nil {
 		return 0, false
 	}
-	for index := range count {
+	index := sort.Search(count, func(index int) bool {
 		prefixErr := run(index + 1)
-		if prefixErr != nil && prefixErr.Error() == err.Error() {
-			return index, true
-		}
+		return prefixErr != nil && prefixErr.Error() == err.Error()
+	})
+	if index == count {
+		return 0, false
 	}
-	return 0, false
+	return index, true
 }
 
 // txBodyProposalProcedures returns the transaction body's proposal
