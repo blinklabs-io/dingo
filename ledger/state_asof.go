@@ -544,6 +544,10 @@ func (ls *LedgerState) poolDepositsAt(
 	pools []lcommon.PoolKeyHash,
 	slot uint64,
 ) (map[string]uint64, error) {
+	// A set that is not a PoolAsOfReader reads each pool without ctx.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r := ls.poolReader(txn)
 	if r == nil {
 		return nil, ls.unavailableAsOf("pool deposits")

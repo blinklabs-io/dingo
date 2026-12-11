@@ -163,6 +163,50 @@ func TestPoolDepositsAt_OnePoolStopsDuringTheWalk(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+// TestPoolDepositsAt_CancelledRequestReadsNothing checks that
+// GetPoolDepositsHeldAtSlot for a request already cancelled reads no pool
+// state, including from a set that reads pool states as of a slot only one
+// pool at a time.
+func TestPoolDepositsAt_CancelledRequestReadsNothing(t *testing.T) {
+	t.Parallel()
+
+	ls, key, _ := newPastPoolStateLedger(t, 2)
+	set, ok := LiveSetOfForTest(ls.db)
+	require.True(t, ok)
+	ls.config.UtxoSet = poolReaderOnlySet{
+		UtxoSetWriter: set,
+		UtxoSetReader: set.(UtxoSetReader),
+		AccountReader: set.(AccountReader),
+		PoolReader:    set.(PoolReader),
+		StateHistory:  set.(StateHistory),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, n := range []int{1, 2} {
+		pools := make([]lcommon.PoolKeyHash, 0, n)
+		for i := range n {
+			pools = append(pools,
+				lcommon.PoolKeyHash(lcommon.NewBlake2b224(key(i))))
+		}
+		held, err := ls.ledgerDBContext(ctx).GetPoolDepositsHeldAtSlot(
+			pools, 130, nil,
+		)
+		require.ErrorIs(t, err, context.Canceled,
+			"a cancelled deposit read of %d pools read on", n)
+		require.Nil(t, held)
+	}
+}
+
+// poolReaderOnlySet is a live set that reads pool states as of a slot only
+// one pool at a time: it is not a PoolAsOfReader.
+type poolReaderOnlySet struct {
+	UtxoSetWriter
+	UtxoSetReader
+	AccountReader
+	PoolReader
+	StateHistory
+}
+
 // newPastPoolStateLedger returns a ledger with pools pools registered at slot
 // 5 with a deposit of 100 that is 300 from slot 150, the tip being slot 160,
 // the key of the i-th pool, and a counter of the state journal entries the
