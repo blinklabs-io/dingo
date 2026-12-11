@@ -218,88 +218,98 @@ func (s *Store) EachIndexed(
 	fn func(Output) (stop bool, err error),
 ) error {
 	return s.view(func(txn *badger.Txn) error {
-		if err := checkAddressIndexed(txn); err != nil {
-			return err
+		return eachIndexedIn(txn, bodies, after, fn)
+	})
+}
+
+// eachIndexedIn is EachIndexed over txn's snapshot.
+func eachIndexedIn(
+	txn *badger.Txn,
+	bodies [][]byte,
+	after *Ref,
+	fn func(Output) (stop bool, err error),
+) error {
+	if err := checkAddressIndexed(txn); err != nil {
+		return err
+	}
+	type cursor struct {
+		it     *badger.Iterator
+		prefix []byte
+		ref    Ref
+		ok     bool
+	}
+	cursors := make([]*cursor, 0, len(bodies))
+	defer func() {
+		for _, c := range cursors {
+			c.it.Close()
 		}
-		type cursor struct {
-			it     *badger.Iterator
-			prefix []byte
-			ref    Ref
-			ok     bool
-		}
-		cursors := make([]*cursor, 0, len(bodies))
-		defer func() {
-			for _, c := range cursors {
-				c.it.Close()
-			}
-		}()
-		// load settles c on its next row of the right length, past after.
-		load := func(c *cursor) {
-			c.ok = false
-			for ; c.it.Valid(); c.it.Next() {
-				k := c.it.Item().Key()
-				if len(k) != len(c.prefix)+refLen {
-					continue
-				}
-				copy(c.ref[:], k[len(c.prefix):])
-				if after != nil && bytes.Compare(c.ref[:], after[:]) <= 0 {
-					continue
-				}
-				c.ok = true
-				return
-			}
-		}
-		for _, b := range bodies {
-			prefix := append(bytes.Clone(addressIndexPrefix), b...)
-			c := &cursor{
-				it: txn.NewIterator(badger.IteratorOptions{
-					Prefix: prefix,
-				}),
-				prefix: prefix,
-			}
-			cursors = append(cursors, c)
-			if after != nil {
-				c.it.Seek(append(bytes.Clone(prefix), after[:]...))
-			} else {
-				c.it.Rewind()
-			}
-			load(c)
-		}
-		for {
-			var next *cursor
-			for _, c := range cursors {
-				if c.ok && (next == nil ||
-					bytes.Compare(c.ref[:], next.ref[:]) < 0) {
-					next = c
-				}
-			}
-			if next == nil {
-				return nil
-			}
-			ref := next.ref
-			for _, c := range cursors {
-				if c.ok && c.ref == ref {
-					c.it.Next()
-					load(c)
-				}
-			}
-			item, err := txn.Get(utxoKey(ref))
-			if errors.Is(err, badger.ErrKeyNotFound) {
+	}()
+	// load settles c on its next row of the right length, past after.
+	load := func(c *cursor) {
+		c.ok = false
+		for ; c.it.Valid(); c.it.Next() {
+			k := c.it.Item().Key()
+			if len(k) != len(c.prefix)+refLen {
 				continue
 			}
-			if err != nil {
-				return err
+			copy(c.ref[:], k[len(c.prefix):])
+			if after != nil && bytes.Compare(c.ref[:], after[:]) <= 0 {
+				continue
 			}
-			v, err := item.ValueCopy(nil)
-			if err != nil {
-				return err
-			}
-			stop, err := fn(Output{Ref: ref, Cbor: v})
-			if err != nil || stop {
-				return err
+			c.ok = true
+			return
+		}
+	}
+	for _, b := range bodies {
+		prefix := append(bytes.Clone(addressIndexPrefix), b...)
+		c := &cursor{
+			it: txn.NewIterator(badger.IteratorOptions{
+				Prefix: prefix,
+			}),
+			prefix: prefix,
+		}
+		cursors = append(cursors, c)
+		if after != nil {
+			c.it.Seek(append(bytes.Clone(prefix), after[:]...))
+		} else {
+			c.it.Rewind()
+		}
+		load(c)
+	}
+	for {
+		var next *cursor
+		for _, c := range cursors {
+			if c.ok && (next == nil ||
+				bytes.Compare(c.ref[:], next.ref[:]) < 0) {
+				next = c
 			}
 		}
-	})
+		if next == nil {
+			return nil
+		}
+		ref := next.ref
+		for _, c := range cursors {
+			if c.ok && c.ref == ref {
+				c.it.Next()
+				load(c)
+			}
+		}
+		item, err := txn.Get(utxoKey(ref))
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		v, err := item.ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		stop, err := fn(Output{Ref: ref, Cbor: v})
+		if err != nil || stop {
+			return err
+		}
+	}
 }
 
 // EachAfter calls fn for every live output after the output after, or from
