@@ -1109,6 +1109,13 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 		return false, fmt.Errorf("read transaction-history guard: %w", err)
 	}
 	raw, err := iterator.NextRaw()
+	if errors.Is(err, database.ErrCanonicalBlockRemoved) {
+		// A rollback removed a block the iterator had already scanned. The
+		// rollback event that invalidates this pass is delivered
+		// asynchronously and can arrive after the read fails, so restart
+		// here instead of publishing a failure.
+		return false, errStorageFeatureBackfillReset
+	}
 	if err != nil {
 		return false, fmt.Errorf("iterate transaction-history blocks: %w", err)
 	}
