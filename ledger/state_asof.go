@@ -523,7 +523,9 @@ func (s stagingLedgerDB) GetRetiringPoolsAtSlot(
 }
 
 // poolDepositsAt is GetPoolDepositsHeldAtSlot from the pool states as of
-// slot.
+// slot. They are read in one walk of the set's state journal: read one pool
+// at a time, each walks the journal after slot once, which is quadratic in
+// the changes since slot.
 func (ls *LedgerState) poolDepositsAt(
 	txn ledgerdb.Txn,
 	pools []lcommon.PoolKeyHash,
@@ -534,6 +536,19 @@ func (ls *LedgerState) poolDepositsAt(
 		return nil, ls.unavailableAsOf("pool deposits")
 	}
 	out := make(map[string]uint64, len(pools))
+	if ah, ok := r.(PoolAsOfReader); ok {
+		wanted := make(map[string]struct{}, len(pools))
+		for _, pkh := range pools {
+			wanted[string(pkh[:])] = struct{}{}
+		}
+		err := ah.PoolStatesAt(slot, func(st *PoolState) error {
+			if _, ok := wanted[string(st.Pool)]; ok && st.DepositHeld != nil {
+				out[string(st.Pool)] = *st.DepositHeld
+			}
+			return nil
+		})
+		return out, err
+	}
 	for _, pkh := range pools {
 		st, err := r.PoolStateAt(pkh[:], slot)
 		if err != nil {

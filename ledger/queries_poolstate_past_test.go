@@ -1,0 +1,97 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledger
+
+import (
+	"encoding/binary"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
+	"github.com/stretchr/testify/require"
+)
+
+// TestQueryPoolState_PastPointWalksTheJournalOnce bounds the work of
+// GetPoolState for every pool at a point behind the tip. Every pool whose
+// state changed after the point has its earlier state in the set's journal,
+// and reading that state one pool at a time walks the journal after the point
+// once per pool: quadratic in the changes since the point.
+func TestQueryPoolState_PastPointWalksTheJournalOnce(t *testing.T) {
+	t.Parallel()
+
+	const pools = 200
+	// The journal after the point holds one entry per pool. The query walks
+	// it a bounded number of times; one walk per pool would visit about
+	// pools*pools entries.
+	const bound = uint64(10 * pools)
+
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	seedBlockAtSlot(t, ls, 130, repeatedBytes(32, 130))
+	key := func(i int) []byte {
+		k := make([]byte, 28)
+		k[0] = 0xb0
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		return k
+	}
+	var changed LedgerChanges
+	for i := range pools {
+		pool := key(i)
+		reg := &models.PoolRegistration{
+			PoolKeyHash:   pool,
+			VrfKeyHash:    repeatedBytes(32, 0xaa),
+			RewardAccount: repeatedBytes(28, 0x22),
+			AddedSlot:     5,
+		}
+		require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+			PoolKeyHash:   pool,
+			VrfKeyHash:    reg.VrfKeyHash,
+			RewardAccount: reg.RewardAccount,
+		}, reg))
+		fxPoolDeposit(t, ls.db, pool, 5, 100)
+		later := uint64(300)
+		changed.Pools = append(changed.Pools, PoolChange{Slot: 150, State: PoolState{
+			Pool: pool, Params: CleanPoolRegistration(reg), DepositHeld: &later,
+		}})
+	}
+	fxCommitAt(t, ls.db, ocommon.NewPoint(150, repeatedBytes(32, 150)), changed)
+	set, ok := LiveSetOfForTest(ls.db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	before := counter.JournalEntriesVisited()
+	got, err := ls.Query(t.Context(), poolStateQuery(nil), poolStateAt(130))
+	require.NoError(t, err)
+	n := counter.JournalEntriesVisited() - before
+
+	wire, err := cbor.Encode(got)
+	require.NoError(t, err)
+	var wrapped []olocalstatequery.PoolStateResult
+	_, err = cbor.Decode(wire, &wrapped)
+	require.NoError(t, err)
+	require.Len(t, wrapped, 1)
+	// The deposits as of the point are the seeded ones, not the tip's.
+	want := make(map[gledger.Blake2b224]uint64, pools)
+	for i := range pools {
+		want[gledger.NewBlake2b224(key(i))] = 100
+	}
+	require.Equal(t, want, wrapped[0].Deposits)
+	require.LessOrEqual(t, n, bound,
+		"GetPoolState behind the tip walked the state journal once per pool")
+}
