@@ -550,3 +550,25 @@ func TestValidateTxConwayReportsInlineDatumBehindDonationOnce(t *testing.T) {
 		})
 	}
 }
+
+// For one script, apply (Alonzo/Plutus/Evaluate.hs) looks up the cost model
+// before it builds the context, so NoCostModel wins over a BadTranslation for
+// the same script whichever rule gouroboros found each in.
+func TestCollectErrorsFailureCostModelBeforeTranslation(t *testing.T) {
+	t.Parallel()
+	spend := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend}
+	noCostModel := &NoCostModelError{
+		Err:   lcommon.MissingCostModelError{Version: 0},
+		first: spend,
+	}
+	translation := &TranslationError{
+		Err:   conway.TreasuryDonationWithPlutusV1V2Error{PlutusVersion: "PlutusV1"},
+		first: spend,
+	}
+	got := collectErrorsFailure([]rankedRuleFailure{
+		{rank: collectErrorsRank(), err: translation},
+		{rank: collectErrorsRank(), err: noCostModel},
+	}, nil)
+	require.Len(t, got, 1)
+	assert.Same(t, noCostModel, got[0].err)
+}
