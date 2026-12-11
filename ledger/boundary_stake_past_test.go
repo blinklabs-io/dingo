@@ -36,6 +36,78 @@ func TestBoundaryStakePastSlotWalksTheJournalOnce(t *testing.T) {
 	t.Parallel()
 
 	const accounts = 300
+	// The journal after the slot holds one entry per account. Each read
+	// walks it a bounded number of times; one walk per account would visit
+	// about accounts*accounts entries.
+	const bound = uint64(10 * accounts)
+	const msg = "a stake read behind the tip walked the state journal once per account"
+
+	t.Run("snapshot slot", func(t *testing.T) {
+		t.Parallel()
+		ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
+		before := visited()
+		stakes, delegators, err := ls.ledgerDB().GetEpochBoundaryStakeByPools(
+			[][]byte{pool}, 100, 0, nil, 0, 0, nil,
+		)
+		require.NoError(t, err)
+		inputs, err := ls.ledgerDB().GetEpochBoundaryRewardStakeInputsForPools(
+			[][]byte{pool}, 100, 0, nil, 0, 0, nil,
+		)
+		require.NoError(t, err)
+		n := visited() - before
+
+		// The balance as of slot 100 is the seeded one, not the one at the tip.
+		require.Equal(t, uint64(accounts), stakes[string(pool)])
+		require.Equal(t, uint64(accounts), delegators[string(pool)])
+		requireUnitStakeInputs(t, inputs, accounts)
+		require.LessOrEqual(t, n, bound, msg)
+	})
+
+	// The reward balances count at the boundary slot, a second slot
+	// behind the tip.
+	t.Run("boundary slot", func(t *testing.T) {
+		t.Parallel()
+		ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
+		before := visited()
+		inputs, err := ls.ledgerDB().GetEpochBoundaryRewardStakeInputsForPools(
+			[][]byte{pool}, 100, 105, nil, 0, 0, nil,
+		)
+		require.NoError(t, err)
+		n := visited() - before
+
+		requireUnitStakeInputs(t, inputs, accounts)
+		require.LessOrEqual(t, n, bound, msg)
+	})
+
+	// A set that has not loaded its reward rows serves no pending credits,
+	// so the accounts are read without them.
+	t.Run("no reward rows", func(t *testing.T) {
+		t.Parallel()
+		ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
+		b, err := ls.boundaryStakeFor(nil, 100, 0, true)
+		require.NoError(t, err)
+		b.rr = nil
+		before := visited()
+		rows, err := b.inputs(poolSet([][]byte{pool}), 0, 0, nil)
+		require.NoError(t, err)
+		n := visited() - before
+
+		require.Len(t, rows, accounts)
+		for _, in := range rows {
+			require.Equal(t, uint64(1), in.stake)
+		}
+		require.LessOrEqual(t, n, bound, msg)
+	})
+}
+
+// newPastBoundaryStakeLedger returns a ledger whose accounts all delegate to
+// pool, with a reward balance of 1 at slot 10 and of 6 from slot 110, the tip,
+// and a counter of the state journal entries the live set's reads visit.
+func newPastBoundaryStakeLedger(
+	t *testing.T,
+	accounts int,
+) (*LedgerState, []byte, func() uint64) {
+	t.Helper()
 	ls, db := newGovStateLedger(t, models.Epoch{
 		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
 		EraId: eras.ConwayEraDesc.Id,
@@ -67,28 +139,19 @@ func TestBoundaryStakePastSlotWalksTheJournalOnce(t *testing.T) {
 	require.True(t, ok)
 	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
 	require.True(t, ok, "the set counts the journal entries it reads")
+	return ls, pool, counter.JournalEntriesVisited
+}
 
-	before := counter.JournalEntriesVisited()
-	stakes, delegators, err := ls.ledgerDB().GetEpochBoundaryStakeByPools(
-		[][]byte{pool}, 100, 0, nil, 0, 0, nil,
-	)
-	require.NoError(t, err)
-	inputs, err := ls.ledgerDB().GetEpochBoundaryRewardStakeInputsForPools(
-		[][]byte{pool}, 100, 0, nil, 0, 0, nil,
-	)
-	require.NoError(t, err)
-	visited := counter.JournalEntriesVisited() - before
-
-	// The balance as of slot 100 is the seeded one, not the one at the tip.
-	require.Equal(t, uint64(accounts), stakes[string(pool)])
-	require.Equal(t, uint64(accounts), delegators[string(pool)])
-	require.Len(t, inputs, accounts)
+// requireUnitStakeInputs checks that inputs holds n credentials of stake 1:
+// the balance before the tip's change.
+func requireUnitStakeInputs(
+	t *testing.T,
+	inputs []*models.RewardStakeInput,
+	n int,
+) {
+	t.Helper()
+	require.Len(t, inputs, n)
 	for _, in := range inputs {
 		require.Equal(t, dbtypes.Uint64(1), in.Stake)
 	}
-	// The journal after the slot holds one entry per account. Each read
-	// walks it a bounded number of times; one walk per account would visit
-	// about accounts*accounts entries.
-	require.LessOrEqual(t, visited, uint64(10*accounts),
-		"a stake read behind the tip walked the state journal once per account")
 }
