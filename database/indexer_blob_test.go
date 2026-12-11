@@ -17,6 +17,7 @@ package database
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -226,7 +227,11 @@ func (c *countingOffsets) GetUtxoCborOffsets(
 	txn types.Txn, refs []models.UtxoId,
 ) ([]models.UtxoCborEntry, error) {
 	c.batch.Add(1)
-	return c.indexerOffsetStore.GetUtxoCborOffsets(txn, refs)
+	batch, ok := c.indexerOffsetStore.(utxoOffsetBatchStore)
+	if !ok {
+		return nil, errors.New("offset store has no batch read")
+	}
+	return batch.GetUtxoCborOffsets(txn, refs)
 }
 
 // TestIndexerDBReadsUtxoOffsetsTogether pins that a batch of outputs costs one
@@ -255,6 +260,30 @@ func TestIndexerDBReadsUtxoOffsetsTogether(t *testing.T) {
 	require.Equal(t, want, got[known])
 	_, err = store.GetUtxo(txn, unknown.TxId[:], 0)
 	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+}
+
+// singleOffsets hides the batch read of the store it wraps.
+type singleOffsets struct{ indexerOffsetStore }
+
+// TestIndexerDBReadsUtxoOffsetsOneByOneWithoutBatchSupport pins that a
+// metadata store with no batch read still serves GetUtxos.
+func TestIndexerDBReadsUtxoOffsetsOneByOneWithoutBatchSupport(t *testing.T) {
+	t.Parallel()
+	fixture, _, candidate := indexedConsumer(t)
+	txHash := candidate.consumerTx.Hash().Bytes()
+	store := &indexerBlobStore{
+		offsets: singleOffsets{indexerOffsets(t, fixture.indexer)},
+	}
+	txn := &indexerBlobTxn{}
+	var known, unknown UtxoRef
+	copy(known.TxId[:], txHash)
+	copy(unknown.TxId[:], bytes.Repeat([]byte{0x77}, 32))
+
+	got, err := store.GetUtxos(txn, []UtxoRef{known, unknown})
+	require.NoError(t, err)
+	want, err := store.GetUtxo(txn, txHash, 0)
+	require.NoError(t, err)
+	require.Equal(t, map[UtxoRef][]byte{known: want}, got)
 }
 
 // TestIndexerDBResolvesUtxoCborBatch resolves a cold batch through the cache

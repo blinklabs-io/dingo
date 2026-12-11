@@ -82,7 +82,8 @@ func (s *Store) GetUtxoCborOffsets(
 		return nil, fmt.Errorf("get cbor offsets: %w", err)
 	}
 	// SQLite starts the join from the transaction hash index only when CROSS
-	// JOIN fixes the loop order; PostgreSQL and MySQL do not accept it.
+	// JOIN fixes the loop order; PostgreSQL does not accept CROSS JOIN with
+	// ON and plans the lookup from the hash index on its own.
 	join := "JOIN"
 	if s.dialect.Name() == "sqlite" {
 		join = "CROSS JOIN"
