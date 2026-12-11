@@ -131,16 +131,16 @@ func (d *recordingQueryDB) TransactionByHash(
 
 func (d *recordingQueryDB) UtxosByRefsBounded(
 	context.Context, []models.UtxoId, int64,
-) ([]models.Utxo, error) {
+) ([]models.Utxo, ochainsync.Tip, error) {
 	d.refs++
-	return nil, nil
+	return nil, d.tip, d.tipErr
 }
 
 func (d *recordingQueryDB) UtxosByAddressBoundedPage(
 	context.Context, *models.UtxoWithOrderingQuery, int, int64,
-) (models.UtxoAddressPage, error) {
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
 	d.searches++
-	return models.UtxoAddressPage{}, nil
+	return models.UtxoAddressPage{}, d.tip, d.tipErr
 }
 
 func (d *recordingQueryDB) UtxoByRefIncludingSpent(
@@ -230,12 +230,13 @@ func (s stubQueryDatabase) TransactionByHash(
 
 func (s stubQueryDatabase) UtxosByRefsBounded(
 	ctx context.Context, refs []models.UtxoId, maxBytes int64,
-) ([]models.Utxo, error) {
-	return s.ls.(interface {
+) ([]models.Utxo, ochainsync.Tip, error) {
+	utxos, err := s.ls.(interface {
 		UtxosByRefsBounded(
 			context.Context, []models.UtxoId, int64,
 		) ([]models.Utxo, error)
 	}).UtxosByRefsBounded(ctx, refs, maxBytes)
+	return utxos, s.ls.Tip(), err
 }
 
 func (s stubQueryDatabase) UtxosByAddressBoundedPage(
@@ -243,12 +244,13 @@ func (s stubQueryDatabase) UtxosByAddressBoundedPage(
 	q *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
-) (models.UtxoAddressPage, error) {
-	return s.ls.(interface {
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	page, err := s.ls.(interface {
 		UtxosByAddressBoundedPage(
 			context.Context, *models.UtxoWithOrderingQuery, int, int64,
 		) (models.UtxoAddressPage, error)
 	}).UtxosByAddressBoundedPage(ctx, q, maxCandidates, maxBytes)
+	return page, s.ls.Tip(), err
 }
 
 // UtxoByRefIncludingSpent finds nothing: the ledger stub, which input

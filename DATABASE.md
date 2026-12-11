@@ -1425,7 +1425,8 @@ Use the Go APIs when code runs inside Dingo:
   CBOR, and it checks cancellation between SQL, blob, and decode steps. A
   query's `OutputFilter` is applied to each decoded candidate after the address
   check; the cursor advances over the candidates it rejects, as over coarse
-  address siblings.
+  address siblings. A caller's transaction may be passed so the page shares
+  its read snapshot.
   `UtxosByAddressPage` shares the same scan without a byte cap for internal
   callers that impose their own output bound. `database.ScanUtxosByAddress` runs
   the same bounded pages to exhaustion inside one read transaction, calling a
@@ -4424,7 +4425,7 @@ Readers outside the ledger's LedgerDB:
 | `internal/koiosparity` | `DatabaseSource` reads current ledger state through the ledger's LedgerDB, and the reward tables and transaction sample from the IndexerDB when the node has one. |
 | `api/blockfrost` | Reads the IndexerDB, and protocol parameters through `Database.GetPParamRows`. |
 | `api/mesh` | Reads blocks, address UTxOs and transaction history from the IndexerDB through `mesh.MeshDatabase`, which the node builds over it. |
-| `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB. On a core node, UTxOs by reference and address come from the live UTxO set. Without the optional plugin SDK indexes, `utxorpc.NewLedgerQueryDatabase` reads inline datums from that set and refuses transaction lookup with `ErrQueryNeedsAPIStorage`. With them, `utxorpc.NewFeatureLedgerQueryDatabase` reads datums from the `datum_index` IndexerDB profile and transaction locations from the LedgerDB `tx_history_backfill` index after each feature reports ready. |
+| `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB, and `ReadUtxos` and `SearchUtxos` read their outputs and the `ledger_tip` they report in one read snapshot of it, so the tip never names a block whose outputs the response lacks. On a core node, UTxOs by reference and address come from the live UTxO set. Without the optional plugin SDK indexes, `utxorpc.NewLedgerQueryDatabase` reads inline datums from that set and refuses transaction lookup with `ErrQueryNeedsAPIStorage`. With them, `utxorpc.NewFeatureLedgerQueryDatabase` reads datums from the `datum_index` IndexerDB profile and transaction locations from the LedgerDB `tx_history_backfill` index after each feature reports ready. |
 
 #### Epoch-boundary stake capture from changed credentials
 
