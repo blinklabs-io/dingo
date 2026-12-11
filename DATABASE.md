@@ -5139,6 +5139,12 @@ directly from the IndexerDB sees offsets. The MCP `sqlite_query` tool is such SQ
 bytes, and the db-sync cheatsheet resource says so; `resolve_datum_or_script`
 reads the datum or script bytes through the resolver.
 
+`ResolveUtxoCborBatch` reads the offsets of every cache miss from the IndexerDB's
+`utxo.cbor_offset` column in one query per chunk of transaction hashes
+(`GetUtxoCborOffsets`), not one per output, before grouping them by block. The
+query reads every output row of the named transactions and keeps the requested
+ones, and an output with no row or no entry is left out of the batch result.
+
 When an offset names a block whose history has expired, an active output is
 still readable: the node installs the ledger's live UTxO set on the IndexerDB's
 `Database` as a read-only `types.LiveOutputReader` (`Database.SetLiveOutputs`).

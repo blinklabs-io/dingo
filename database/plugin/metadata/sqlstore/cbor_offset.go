@@ -15,10 +15,12 @@
 package sqlstore
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 )
 
@@ -46,6 +48,108 @@ func (s *Store) GetUtxoCborOffset(
 	outputIdx uint32,
 ) ([]byte, bool, error) {
 	return s.readCborOffset(txn, getUtxoCborOffsetSQL, txId, int64(outputIdx))
+}
+
+// GetUtxoCborOffsets returns the CBOR entry of each requested output that has
+// one, in a read per chunk of transaction hashes rather than one per output.
+// An output with no row or no entry is absent from the result. Rows of the
+// named transactions that were not requested are read and dropped, so the
+// cost follows the outputs of the transactions, which a page of references
+// bounds.
+func (s *Store) GetUtxoCborOffsets(
+	txn types.Txn,
+	refs []models.UtxoId,
+) ([]models.UtxoCborEntry, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	type key struct {
+		hash string
+		idx  uint32
+	}
+	wanted := make(map[key]struct{}, len(refs))
+	hashes := make([][]byte, 0, len(refs))
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		wanted[key{string(ref.Hash), ref.Idx}] = struct{}{}
+		if _, ok := seen[string(ref.Hash)]; !ok {
+			seen[string(ref.Hash)] = struct{}{}
+			hashes = append(hashes, ref.Hash)
+		}
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, fmt.Errorf("get cbor offsets: %w", err)
+	}
+	// SQLite starts the join from the transaction hash index only when CROSS
+	// JOIN fixes the loop order; PostgreSQL and MySQL do not accept it.
+	join := "JOIN"
+	if s.dialect.Name() == "sqlite" {
+		join = "CROSS JOIN"
+	}
+	limit := s.dialect.ParameterLimit()
+	entries := make([]models.UtxoCborEntry, 0, len(refs))
+	for start := 0; start < len(hashes); start += limit {
+		chunk := hashes[start:min(start+limit, len(hashes))]
+		args := make([]any, len(chunk))
+		for i := range chunk {
+			args[i] = chunk[i]
+		}
+		chunkEntries, err := s.queryUtxoCborOffsets(
+			ctx, db, join, chunk, args, func(hash []byte, idx uint32) bool {
+				_, ok := wanted[key{string(hash), idx}]
+				return ok
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, chunkEntries...)
+	}
+	return entries, nil
+}
+
+// queryUtxoCborOffsets reads the entries of every output of the transactions
+// in chunk and returns those keep accepts.
+func (s *Store) queryUtxoCborOffsets(
+	ctx context.Context,
+	db queryer,
+	join string,
+	chunk [][]byte,
+	args []any,
+	keep func(hash []byte, idx uint32) bool,
+) ([]models.UtxoCborEntry, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		s.dialect.Rebind(
+			`SELECT t.hash, u.output_idx, u.cbor_offset
+FROM "transaction" AS t `+join+` utxo AS u ON u.tx_id = t.id
+WHERE t.hash IN (`+bindPlaceholders(len(chunk))+`)`,
+		),
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get cbor offsets: %w", err)
+	}
+	defer rows.Close()
+	var entries []models.UtxoCborEntry
+	for rows.Next() {
+		var hash, data []byte
+		var idx uint32
+		if err := rows.Scan(&hash, &idx, &data); err != nil {
+			return nil, fmt.Errorf("scan cbor offset: %w", err)
+		}
+		if len(data) == 0 || !keep(hash, idx) {
+			continue
+		}
+		entries = append(entries, models.UtxoCborEntry{
+			Hash: hash, Idx: idx, Data: data,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("get cbor offsets: %w", err)
+	}
+	return entries, nil
 }
 
 // SetUtxoCborOffset sets the CBOR entry of output outputIdx of transaction

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -38,6 +39,11 @@ type indexerOffsetStore interface {
 	GetUtxoCborOffset(
 		txn types.Txn, txId []byte, outputIdx uint32,
 	) ([]byte, bool, error)
+	// GetUtxoCborOffsets returns the entry of each listed output that has
+	// one in a single read, and omits the rest.
+	GetUtxoCborOffsets(
+		txn types.Txn, refs []models.UtxoId,
+	) ([]models.UtxoCborEntry, error)
 	// SetUtxoCborOffset writes the entry of an existing row and clears it
 	// when data is nil.
 	SetUtxoCborOffset(
@@ -307,6 +313,37 @@ func (s *indexerBlobStore) GetUtxo(
 		return nil, types.ErrBlobKeyNotFound
 	}
 	return data, nil
+}
+
+// GetUtxos returns the entry of each listed output that has one, reading them
+// together where GetUtxo reads one output per call. An output with no row or
+// no entry is absent from the result, as GetUtxo reports it with
+// types.ErrBlobKeyNotFound.
+func (s *indexerBlobStore) GetUtxos(
+	txn types.Txn,
+	refs []UtxoRef,
+) (map[UtxoRef][]byte, error) {
+	t, err := s.unwrap(txn)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]models.UtxoId, len(refs))
+	for i := range refs {
+		ids[i] = models.UtxoId{Hash: refs[i].TxId[:], Idx: refs[i].OutputIdx}
+	}
+	entries, err := s.offsets.GetUtxoCborOffsets(t.meta, ids)
+	if err != nil {
+		return nil, err
+	}
+	ret := make(map[UtxoRef][]byte, len(entries))
+	for _, entry := range entries {
+		ref := UtxoRef{OutputIdx: entry.Idx}
+		if copy(ref.TxId[:], entry.Hash) != len(ref.TxId) {
+			continue
+		}
+		ret[ref] = entry.Data
+	}
+	return ret, nil
 }
 
 func (s *indexerBlobStore) DeleteUtxo(

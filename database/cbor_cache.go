@@ -535,6 +535,12 @@ func (c *TieredCborCache) ResolveTxCbor(
 	return cbor, nil
 }
 
+// utxoBatchReader is a blob store that reads the entries of many outputs in
+// one call. An output it does not return has no entry.
+type utxoBatchReader interface {
+	GetUtxos(txn types.Txn, refs []UtxoRef) (map[UtxoRef][]byte, error)
+}
+
 // ResolveUtxoCborBatch resolves multiple UTxO CBOR entries in a single batch.
 // It groups requests by block to minimize blob store fetches.
 func (c *TieredCborCache) ResolveUtxoCborBatch(
@@ -588,8 +594,31 @@ func (c *TieredCborCache) ResolveUtxoCborBatch(
 	}
 	blockGroups := make(map[blockKey]*blockGroup)
 
+	// An IndexerDB keeps each entry in its output's row, so it reads the
+	// misses together instead of querying once per output.
+	var entries map[UtxoRef][]byte
+	batch, batched := blob.(utxoBatchReader)
+	if batched {
+		var err error
+		entries, err = batch.GetUtxos(txn, misses)
+		if err != nil {
+			return result, fmt.Errorf("get utxos: %w", err)
+		}
+	}
+
 	for _, ref := range misses {
-		utxoData, err := blob.GetUtxo(txn, ref.TxId[:], ref.OutputIdx)
+		var (
+			utxoData []byte
+			err      error
+		)
+		if batched {
+			var found bool
+			if utxoData, found = entries[ref]; !found {
+				continue
+			}
+		} else {
+			utxoData, err = blob.GetUtxo(txn, ref.TxId[:], ref.OutputIdx)
+		}
 		if err != nil {
 			// Skip UTxOs that can't be found, propagate other errors
 			if errors.Is(err, types.ErrBlobKeyNotFound) {
