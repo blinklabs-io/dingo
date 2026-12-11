@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/stretchr/testify/require"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	query "github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
@@ -108,7 +109,7 @@ func (d *fullScanCountingDB) UtxosByAddressBoundedPage(
 	q *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
-) (models.UtxoAddressPage, error) {
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
 	if q.MatchAllAddresses && !q.FilterByAsset && len(q.AnyAsset) == 0 {
 		d.fullScans.Add(1)
 	}
