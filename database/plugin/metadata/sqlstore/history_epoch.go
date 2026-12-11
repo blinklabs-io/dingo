@@ -316,7 +316,7 @@ func (s *Store) GetEpochStakes(
 	if withPool {
 		args = append(args, poolKeyHash)
 	}
-	_, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	mark, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -332,7 +332,7 @@ func (s *Store) GetEpochStakes(
 		countQuery = epochStakeDeltaCountQuery(withPool)
 		pageQuery = epochStakeDeltaPageQuery(withPool)
 		if !withPool {
-			from, err = s.epochStakeSpanFrom(ctx, db, sqlEpoch)
+			from, err = s.epochStakeSpanFrom(ctx, db, sqlEpoch, mark.rowCount)
 			if err != nil {
 				return nil, 0, err
 			}

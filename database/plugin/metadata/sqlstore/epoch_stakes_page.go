@@ -28,12 +28,15 @@ import (
 // testing first_epoch in the index). The planner cannot size either side and
 // otherwise skip-scans idx_reward_stake_input_span_cred_first, fetching every
 // span of the table. Captures open spans in epoch order, so AUTOINCREMENT ids
-// split the table at the epoch; the split only chooses the index, never the
-// rows.
+// split the table at the epoch: the first side is the spans below the split,
+// the last side the spans above it plus the spans covering the epoch, which
+// number covering (the epoch mark's row_count). The sizes only choose the
+// index, never the rows.
 func (s *Store) epochStakeSpanFrom(
 	ctx context.Context,
 	db queryer,
 	epoch int64,
+	covering int64,
 ) (string, error) {
 	if s.dialect.Name() != "sqlite" {
 		return epochStakeDeltaFrom, nil
@@ -56,7 +59,7 @@ func (s *Store) epochStakeSpanFrom(
 			split = after.Int64
 		}
 		// An entry read through the first_epoch index also fetches its row.
-		if 2*(split-lowest.Int64) < highest.Int64+1-split {
+		if 2*(split-lowest.Int64) < highest.Int64+1-split+covering {
 			index = "idx_reward_stake_input_span_first"
 		}
 	}

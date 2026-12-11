@@ -7181,9 +7181,13 @@ opened at or before the epoch (`idx_reward_stake_input_span_first`, fetching
 each row to test `last_epoch`) or the spans ending at or after it
 (`idx_reward_stake_input_span_last_pool_first`, testing `first_epoch` in the
 index). SQLite cannot size either side and skip-scanned
-`idx_reward_stake_input_span_cred_first` instead, fetching every span. The
-read names the side with `INDEXED BY`, sizing each from the span ids,
-which captures allocate in epoch order; a wrong guess costs time, not rows.
+`idx_reward_stake_input_span_cred_first` instead, fetching every span. On
+SQLite only, the read names the side with `INDEXED BY`, sizing each from the
+span ids, which captures allocate in epoch order: the first side is the spans
+opened at or before the epoch, the last side the spans opened after it plus
+the epoch's covering spans (the mark's `row_count`). A wrong guess costs time,
+not rows. PostgreSQL and MySQL keep the unhinted query and their planners'
+choice.
 The page then ranks only the slices it touches: the rows up to the end of its
 last slice are taken in rank order with `LIMIT`/`OFFSET` and only that run of
 whole slices is ranked and reversed. On Preview (11.6 million spans) the count

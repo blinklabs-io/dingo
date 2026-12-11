@@ -169,3 +169,43 @@ func TestEpochStakesSpanReadChoosesTheSmallerSide(t *testing.T) {
 		require.Equal(t, 2, read, "epoch %d: count and page reads", epoch)
 	}
 }
+
+// TestEpochStakesSpanReadCountsLongLivedSpans reads the first delta epoch of
+// a history in which most credentials never change, so their spans stay open
+// and every later epoch opens spans only for the churning minority. The spans
+// ending at or after the first epoch are the later ones plus the whole set
+// still covering it; counting only the later ones makes that side look
+// smaller than the spans opened at or before the epoch.
+func TestEpochStakesSpanReadCountsLongLivedSpans(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	const stable, churn, epochs = 400, 200, 6
+	for epoch := uint64(1); epoch <= epochs; epoch++ {
+		var inputs []*models.RewardStakeInput
+		for i := range stable + churn {
+			stake := uint64(i) + 1
+			if i >= stable {
+				stake += epoch * 1000
+			}
+			inputs = append(inputs, &models.RewardStakeInput{
+				Epoch: epoch, StakingKey: deltaCredKey(i),
+				PoolKeyHash: deltaPoolKey(i % 3), Stake: types.Uint64(stake),
+				Registered: true, CapturedSlot: epoch * 100,
+				BoundarySlot: epoch*100 + 10,
+			})
+		}
+		require.NoError(t, store.SaveRewardStakeInputSet(epoch, inputs, nil))
+	}
+	start := len(recorder.snapshot())
+	_, total, err := store.GetEpochStakes(1, nil, 100, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, stable+churn, total)
+	statements := recorder.snapshot()[start:]
+	var count string
+	for _, query := range statements {
+		if strings.HasPrefix(query, "SELECT COUNT(*) FROM reward_stake_input_span") {
+			count = query
+		}
+	}
+	require.Contains(t, count, "INDEXED BY idx_reward_stake_input_span_first ")
+}
