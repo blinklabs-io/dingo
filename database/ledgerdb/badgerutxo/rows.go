@@ -443,8 +443,10 @@ func rowsAfterExceed(
 }
 
 // rowAt returns the row under pk as a rollback to slot would leave it: its
-// value before its first change after slot, or its current value.
+// value before its first change after slot, or its current value. It stops
+// with done's error once done returns one, checking during the walk.
 func (s *Store) rowAt(
+	done func() error,
 	txn *badger.Txn,
 	pk []byte,
 	slot uint64,
@@ -453,7 +455,14 @@ func (s *Store) rowAt(
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
+	var walked uint
 	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+		if walked%journalCancelCheckEvery == 0 {
+			if err := done(); err != nil {
+				return nil, false, err
+			}
+		}
+		walked++
 		s.journalEntriesVisited.Add(1)
 		k := it.Item().Key()
 		if len(k) < 9 || !bytes.HasPrefix(pk, k[9:]) {
@@ -809,11 +818,29 @@ func (s *Store) Row(pk []byte) ([]byte, bool, error) {
 
 // RowAt returns the row under pk as a rollback to slot would leave it.
 func (s *Store) RowAt(pk []byte, slot uint64) ([]byte, bool, error) {
+	return s.rowAtView(func() error { return nil }, pk, slot)
+}
+
+// RowAtContext is RowAt that returns ctx's error once ctx is done, checking
+// during its walk of the state journal.
+func (s *Store) RowAtContext(
+	ctx context.Context,
+	pk []byte,
+	slot uint64,
+) ([]byte, bool, error) {
+	return s.rowAtView(ctx.Err, pk, slot)
+}
+
+func (s *Store) rowAtView(
+	done func() error,
+	pk []byte,
+	slot uint64,
+) ([]byte, bool, error) {
 	var v []byte
 	var ok bool
 	err := s.view(func(txn *badger.Txn) error {
 		var err error
-		v, ok, err = s.rowAt(txn, pk, slot)
+		v, ok, err = s.rowAt(done, txn, pk, slot)
 		return err
 	})
 	return v, ok, err
@@ -834,6 +861,7 @@ func (s *Store) RowKeysChangedAfter(
 		it := txn.NewIterator(opts)
 		var tombstones [][]byte
 		for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+			s.journalEntriesVisited.Add(1)
 			k := it.Item().Key()
 			if len(k) <= 9 {
 				continue
@@ -939,9 +967,9 @@ func (s *Store) RangeRowsVisited() uint64 {
 }
 
 // JournalEntriesVisited returns how many state journal entries the readers
-// of rows as of a past slot have stepped over since the store opened. It
-// exists to show that such a read walks the journal a bounded number of
-// times, not once per row it returns.
+// of rows as of a past slot, and RowKeysChangedAfter, have stepped over since
+// the store opened. It exists to show that such a read walks the journal a
+// bounded number of times, not once per row it returns.
 func (s *Store) JournalEntriesVisited() uint64 {
 	return s.journalEntriesVisited.Load()
 }
