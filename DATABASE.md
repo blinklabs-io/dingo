@@ -3917,10 +3917,11 @@ pools of a Leios certifying node come from the pool certificate history, which
 keeps each certified certificate's effective slot. The stake reads of such a
 node are derived in effective order from the certificate histories and
 closure output effects (`ledger/boundary_stake_leios.go`). A read the
-journals do not reach fails with `ErrLedgerStateAsOfUnavailable`. Past the
-snapshot slot, the accounts and pending credits of every credential a read
-needs are read in one walk of the state journal, not one walk per credential.
-`GetStakeDistribution2` and `GetRewardInfoPools` make these reads on a
+journals do not reach fails with `ErrLedgerStateAsOfUnavailable`. For a
+snapshot slot behind the tip, the accounts and pending credits of every
+credential a read needs are read in one walk of the state journal, not one
+walk per credential. `GetStakeDistribution`, `GetStakeDistribution2`,
+`GetRewardInfoPools` and the non-myopic member rewards query make these reads on a
 LedgerDB handle bound to the request (`LedgerState.ledgerDBContext`), so they
 stop with the request's context error once the request is cancelled, as it is
 when the client's connection closes.
