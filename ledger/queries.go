@@ -1733,6 +1733,17 @@ func (ls *LedgerState) queryShelleyCbor(ctx context.Context, q *olocalstatequery
 			Content: bounded.bareResult(),
 		}}, nil
 	}
+	// The snapshot handler answers with the bare snapshot, which the server
+	// wraps for the direct reply, so it is already GetCBOR's tag-24 content.
+	// The server's SRV-relay filter for NtC before v22 does not apply here:
+	// consensus encodes a GetCBOR result at the newest NtC version.
+	if snapshot, ok := inner.(olocalstatequery.LedgerPeerSnapshotResult); ok {
+		encoded, err := cbor.Encode(snapshot)
+		if err != nil {
+			return nil, err
+		}
+		return []any{cbor.Tag{Number: cbor.CborTagCbor, Content: encoded}}, nil
+	}
 	// A handler's []any{value} is the one-element era result wrapper of the
 	// direct reply; GetCBOR's tag-24 content is the bare result inside it,
 	// so a single value is unwrapped. GetStakeSnapshots is pinned to
