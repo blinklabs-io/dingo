@@ -1132,7 +1132,7 @@ func (a Adapter) GetPoolRegistrationsAtSlot(
 		return nil, err
 	}
 	return a.db.Metadata().
-		GetPoolRegistrationsAppliedAtSlot(poolKeyHashes, slot, metaTxn(txn))
+		GetPoolRegistrationsAppliedAtSlot(poolKeyHashes, slot, slot, metaTxn(txn))
 }
 
 func (a Adapter) GetPoolRegistrationsEffectiveForEpoch(
@@ -1147,6 +1147,20 @@ func (a Adapter) GetPoolRegistrationsEffectiveForEpoch(
 	}
 	return a.db.Metadata().
 		GetPoolRegistrationsEffectiveForEpoch(poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, metaTxn(txn))
+}
+
+func (a Adapter) GetPoolRegistrationsAppliedEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	if err := a.requireMetadata(nodesettings.FamilyPoolsHistory); err != nil {
+		return nil, err
+	}
+	return a.db.Metadata().
+		GetPoolRegistrationsAppliedEffectiveForEpoch(poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, metaTxn(txn))
 }
 
 func (a Adapter) GetPoolVrfKeyHashAtSlot(

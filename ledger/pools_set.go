@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -455,6 +456,22 @@ func (s stagingLedgerDB) GetPoolRegistrationsEffectiveForEpoch(
 	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRegistration, error) {
 		return b.effective(
 			poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+			math.MaxUint64,
+		)
+	})
+}
+
+func (s stagingLedgerDB) GetPoolRegistrationsAppliedEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRegistration, error) {
+		return b.effective(
+			poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+			snapshotSlot,
 		)
 	})
 }

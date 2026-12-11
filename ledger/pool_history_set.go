@@ -382,10 +382,12 @@ func earliestPoolRegistrationAt(
 // [epochStart, snapshotSlot] for the fresh registration: the newest of the
 // registrations and the latest retirement, when its epoch has ended, before
 // epochStart decides, and a retirement or no event there leaves the oldest
-// registration in [epochStart, snapshotSlot].
+// registration in [epochStart, snapshotSlot]. Only the events applied at or
+// before appliedSlot count, as GetPoolRegistrationsAppliedEffectiveForEpoch
+// selects with appliedSlot at snapshotSlot.
 func effectivePoolRegistration(
 	events []PoolEvent,
-	epochStart, endedEpoch, snapshotSlot uint64,
+	epochStart, endedEpoch, snapshotSlot, appliedSlot uint64,
 ) *models.PoolRegistration {
 	var reg, ret *PoolEvent
 	ordered := byEffectiveSlot(events)
@@ -393,6 +395,9 @@ func effectivePoolRegistration(
 		e := &ordered[i]
 		if e.effective() >= epochStart {
 			break
+		}
+		if e.Slot > appliedSlot {
+			continue
 		}
 		if e.Registration != nil {
 			reg = e
@@ -410,7 +415,7 @@ func effectivePoolRegistration(
 	// slot lies in the window.
 	for _, e := range events {
 		if e.Registration != nil && e.effective() >= epochStart &&
-			e.effective() <= snapshotSlot {
+			e.effective() <= snapshotSlot && e.Slot <= appliedSlot {
 			return registrationAtEffectiveSlot(&e)
 		}
 	}

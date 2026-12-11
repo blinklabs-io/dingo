@@ -520,3 +520,59 @@ func TestQueryViewStakePoolParamsUsesFrozenEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(2_000_000), pledge(live))
 }
+
+// TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater answers the block
+// at slot 130 without a pool first registered by a Leios closure applied at
+// slot 150 with context slot 120: a rollback to 130 would not hold the
+// closure, although its context slot precedes 130. GetPoolState and
+// GetStakePoolParams both answer the pool at the tip.
+func TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	seedBlockAtSlot(t, ls, 130, repeatedBytes(32, 130))
+	pool := repeatedBytes(28, 0x11)
+	fxSeed(t, ls.db, LedgerChanges{PoolEvents: []PoolEventChange{{
+		Pool: pool,
+		Event: PoolEvent{
+			Slot:          150,
+			EffectiveSlot: 120,
+			Registration: &models.PoolRegistration{
+				PoolKeyHash:   pool,
+				VrfKeyHash:    repeatedBytes(32, 0xAA),
+				RewardAccount: repeatedBytes(28, 0x22),
+				AddedSlot:     150,
+			},
+		},
+	}}})
+	decode := func(at QueryPoint) olocalstatequery.PoolStateResult {
+		t.Helper()
+		got, err := ls.Query(t.Context(), poolStateQuery([][]byte{pool}), at)
+		require.NoError(t, err)
+		wire, err := cbor.Encode(got)
+		require.NoError(t, err)
+		var wrapped []olocalstatequery.PoolStateResult
+		_, err = cbor.Decode(wire, &wrapped)
+		require.NoError(t, err)
+		require.Len(t, wrapped, 1)
+		return wrapped[0]
+	}
+	id := gledger.NewBlake2b224(pool)
+
+	require.Empty(t, decode(poolStateAt(130)).PState)
+	require.Contains(t, decode(QueryPoint{}).PState, id)
+
+	params := func(at QueryPoint) map[gledger.PoolId][]cbor.RawMessage {
+		t.Helper()
+		got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), at)
+		require.NoError(t, err)
+		wrapped, ok := got.([]any)
+		require.True(t, ok)
+		require.Len(t, wrapped, 1)
+		return decodeReplyItem[map[gledger.PoolId][]cbor.RawMessage](
+			t, wrapped[0],
+		)
+	}
+	require.Empty(t, params(poolStateAt(130)))
+	require.Contains(t, params(QueryPoint{}), gledger.PoolId(id))
+}

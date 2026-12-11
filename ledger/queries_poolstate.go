@@ -125,7 +125,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
 
-	effective, err := ldb.GetPoolRegistrationsEffectiveForEpoch(
+	effective, err := ldb.GetPoolRegistrationsAppliedEffectiveForEpoch(
 		keyHashes,
 		epoch.StartSlot,
 		epoch.EpochId,

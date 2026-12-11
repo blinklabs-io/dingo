@@ -864,6 +864,18 @@ type PoolStore interface {
 		snapshotSlot uint64,
 		txn Txn,
 	) ([]models.PoolRegistration, error)
+	// GetPoolRegistrationsAppliedEffectiveForEpoch is
+	// GetPoolRegistrationsEffectiveForEpoch over the registrations and
+	// retirements also added at or before snapshotSlot, the selection of the
+	// ledger as of snapshotSlot: a Leios closure's certificate applied after
+	// snapshotSlot is excluded even when its context slot precedes it.
+	GetPoolRegistrationsAppliedEffectiveForEpoch(
+		poolKeyHashes []lcommon.PoolKeyHash,
+		epochStartSlot uint64,
+		endedEpoch uint64,
+		snapshotSlot uint64,
+		txn Txn,
+	) ([]models.PoolRegistration, error)
 	// GetPoolVrfKeyHashAtSlot returns the VRF key hash the pool had
 	// registered as of a slot, using the same latest-certificate-wins
 	// ordering as GetActivePoolKeyHashesAtSlot. The bool reports whether any
