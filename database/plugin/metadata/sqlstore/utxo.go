@@ -2256,8 +2256,8 @@ func utxoOrderingRowColumns(slotExpr, blockIndexExpr string) string {
 }
 
 // utxoOrderingRefColumns selects only the output's reference. The ordering
-// expressions stay in ORDER BY, so a page of references reads neither the
-// output's value columns nor its position.
+// expressions stay in ORDER BY, so the position orders the page but is not
+// selected, and the output's value columns are not read.
 func utxoOrderingRefColumns(_, _ string) string {
 	return `(SELECT p.hash FROM "transaction" AS p WHERE p.id = utxo.tx_id), ` +
 		"utxo.output_idx"
