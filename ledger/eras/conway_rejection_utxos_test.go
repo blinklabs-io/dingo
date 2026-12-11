@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -305,9 +306,9 @@ func TestConwayRuleFailureDetail_TranslationStopsAtEarlierOutput(t *testing.T) {
 
 // collectErrorLists describes each CollectErrors list among a ValidateTxConway
 // failure's rule failures, a NoCostModel or BadTranslation reported alone
-// counting as a list of one. It fails the test on a cost-model or inline-datum
-// failure reported outside one.
-func collectErrorLists(t *testing.T, err error) [][]string {
+// counting as a list of one, and every other failure but those
+// collectErrorsFixtureFailure skips.
+func collectErrorLists(t *testing.T, err error) (lists [][]string, others []string) {
 	t.Helper()
 	require.Error(t, err)
 	describe := func(e error) string {
@@ -325,7 +326,6 @@ func collectErrorLists(t *testing.T, err error) [][]string {
 		t.Fatalf("unexpected collect error %T", e)
 		return ""
 	}
-	var lists [][]string
 	for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
 		if c, ok := errors.AsType[*CollectErrorsError](joined); ok {
 			var list []string
@@ -343,17 +343,37 @@ func collectErrorLists(t *testing.T, err error) [][]string {
 			lists = append(lists, []string{describe(e)})
 			continue
 		}
-		_, noCostModel := errors.AsType[lcommon.MissingCostModelError](joined)
-		assert.False(t, noCostModel, "cost model failure outside CollectErrors: %v", joined)
-		_, inline := errors.AsType[lcommon.InlineDatumsNotSupportedError](joined)
-		assert.False(t, inline, "inline datum failure outside CollectErrors: %v", joined)
+		if m, ok := errors.AsType[*MissingRedeemerError](joined); ok {
+			for _, purpose := range m.Purposes {
+				others = append(others, fmt.Sprintf("MissingRedeemer %d", purpose.Tag))
+			}
+			continue
+		}
+		if !collectErrorsFixtureFailure(joined) {
+			others = append(others, joined.Error())
+		}
 	}
-	return lists
+	return lists, others
+}
+
+// collectErrorsFixtureFailure reports whether err is one the collect-errors
+// fixtures cause by design: their scripts are not valid flat programs, and
+// they carry no collateral or script data hash.
+func collectErrorsFixtureFailure(err error) bool {
+	if _, ok := errors.AsType[alonzo.NoCollateralInputsError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[lcommon.MissingScriptDataHashError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[lcommon.MalformedScriptWitnessesError](err)
+	return ok
 }
 
 // collectErrorsTestTx builds a Conway transaction spending spent, locked by
 // spendScript, and minting one token under mintScript when it is not nil,
-// with the given redeemers and treasury donation.
+// with the given redeemers and treasury donation. Its one output balances
+// the spent input and the mint against the fee and the donation.
 func collectErrorsTestTx(
 	t *testing.T,
 	spent shelley.ShelleyTransactionInput,
@@ -362,14 +382,15 @@ func collectErrorsTestTx(
 	donation uint64,
 ) lcommon.Transaction {
 	t.Helper()
+	const fee = 200_000
 	body := map[uint]any{
 		0: rejectionTestInputSet(spent),
-		1: []any{},
-		2: uint64(200_000),
+		2: uint64(fee),
 	}
 	if donation > 0 {
 		body[22] = donation
 	}
+	var minted map[lcommon.Blake2b224]map[string]int64
 	witnesses := map[uint]any{}
 	if len(redeemers) > 0 {
 		witnesses[5] = redeemers
@@ -392,7 +413,11 @@ func collectErrorsTestTx(
 		body[9] = map[cbor.ByteString]map[cbor.ByteString]int64{
 			cbor.NewByteString(policy[:]): {cbor.NewByteString([]byte("tok")): 1},
 		}
+		minted = map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 1}}
 	}
+	body[1] = []any{cbor.RawMessage(rejectionTestOutputCbor(
+		t, rejectionTestHash28(0x44), collectErrorsTestSpent-fee-donation, minted,
+	))}
 	raw, err := cbor.Encode([]any{body, witnesses, true, nil})
 	require.NoError(t, err)
 	tx, err := conway.NewConwayTransactionFromCbor(raw)
@@ -405,6 +430,22 @@ func witnessList(v any) []any {
 		return list
 	}
 	return nil
+}
+
+// collectErrorsTestSpent is the coin held by collectErrorsTestLedger's output.
+const collectErrorsTestSpent = 5_000_000
+
+// collectErrorsTestPparams has cost models for the given languages and
+// limits that no test transaction reaches.
+func collectErrorsTestPparams(costModels map[uint][]int64) *conway.ConwayProtocolParameters {
+	pp := &conway.ConwayProtocolParameters{
+		CostModels:   costModels,
+		MaxTxSize:    16_384,
+		MaxValueSize: 5_000,
+		MaxTxExUnits: lcommon.ExUnits{Memory: 1_000_000, Steps: 1_000_000},
+	}
+	pp.ProtocolVersion.Major = 10
+	return pp
 }
 
 // collectErrorsTestLedger holds spent, an output locked by script with an
@@ -420,7 +461,7 @@ func collectErrorsTestLedger(
 	hash := script.Hash()
 	raw, err := cbor.Encode(map[uint]any{
 		0: append([]byte{0x70}, hash[:]...),
-		1: uint64(5_000_000),
+		1: uint64(collectErrorsTestSpent),
 		2: []any{1, cbor.Tag{Number: 24, Content: inlineDatum}},
 	})
 	require.NoError(t, err)
@@ -450,6 +491,7 @@ func TestValidateTxConwayReportsNoCostModelInCollectErrors(t *testing.T) {
 		redeemers   []any
 		costModels  map[uint][]int64
 		want        [][]string
+		others      []string
 	}{
 		"alone": {
 			spendScript: v3Script,
@@ -461,16 +503,24 @@ func TestValidateTxConwayReportsNoCostModelInCollectErrors(t *testing.T) {
 			mintScript:  v3Script,
 			redeemers:   []any{spendRedeemer},
 			want:        [][]string{{"NoRedeemer 1", "NoCostModel 2"}},
+			others:      []string{"MissingRedeemer 1"},
 		},
 		"behind a missing redeemer": {
 			spendScript: v3Script,
 			mintScript:  v3Script,
 			redeemers:   []any{mintRedeemer},
 			want:        [][]string{{"NoRedeemer 0"}},
+			others:      []string{"MissingRedeemer 0"},
 		},
+		// gouroboros also reports a Plutus witness in a transaction with
+		// no redeemers as extraneous.
 		"script without a redeemer": {
 			spendScript: v3Script,
 			want:        [][]string{{"NoRedeemer 0"}},
+			others: []string{
+				"MissingRedeemer 0",
+				"conway utxo validation rule 17: extraneous Plutus script witnesses",
+			},
 		},
 		// The spend comes first, whichever language gouroboros reports.
 		"first script's language": {
@@ -507,9 +557,11 @@ func TestValidateTxConwayReportsNoCostModelInCollectErrors(t *testing.T) {
 			tx := collectErrorsTestTx(
 				t, spent, tc.spendScript, tc.mintScript, tc.redeemers, 0,
 			)
-			pp := &conway.ConwayProtocolParameters{CostModels: tc.costModels}
-			pp.ProtocolVersion.Major = 10
-			assert.Equal(t, tc.want, collectErrorLists(t, ValidateTxConway(tx, 0, ls, pp)))
+			lists, others := collectErrorLists(
+				t, ValidateTxConway(tx, 0, ls, collectErrorsTestPparams(tc.costModels)),
+			)
+			assert.Equal(t, tc.want, lists)
+			assert.Equal(t, tc.others, others)
 		})
 	}
 }
@@ -526,6 +578,7 @@ func TestValidateTxConwayReportsInlineDatumBehindDonationOnce(t *testing.T) {
 	tests := map[string]struct {
 		mintScript lcommon.Script
 		want       [][]string
+		others     []string
 	}{
 		"alone": {
 			want: [][]string{{"BadTranslation donation"}},
@@ -533,6 +586,7 @@ func TestValidateTxConwayReportsInlineDatumBehindDonationOnce(t *testing.T) {
 		"with a missing redeemer": {
 			mintScript: v3Script,
 			want:       [][]string{{"NoRedeemer 1", "BadTranslation donation"}},
+			others:     []string{"MissingRedeemer 1"},
 		},
 	}
 	for name, tc := range tests {
@@ -542,11 +596,10 @@ func TestValidateTxConwayReportsInlineDatumBehindDonationOnce(t *testing.T) {
 			tx := collectErrorsTestTx(
 				t, spent, v1Script, tc.mintScript, []any{spendRedeemer}, 7,
 			)
-			pp := &conway.ConwayProtocolParameters{
-				CostModels: map[uint][]int64{0: {1}, 2: {1}},
-			}
-			pp.ProtocolVersion.Major = 10
-			assert.Equal(t, tc.want, collectErrorLists(t, ValidateTxConway(tx, 0, ls, pp)))
+			pp := collectErrorsTestPparams(map[uint][]int64{0: {1}, 2: {1}})
+			lists, others := collectErrorLists(t, ValidateTxConway(tx, 0, ls, pp))
+			assert.Equal(t, tc.want, lists)
+			assert.Equal(t, tc.others, others)
 		})
 	}
 }

@@ -425,107 +425,43 @@ func TestValidateTxConwayMergesCollectErrors(t *testing.T) {
 	t.Parallel()
 	v1Script := lcommon.PlutusV1Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x00})
 	v3Script := lcommon.PlutusV3Script([]byte{0x4e, 0x4d, 0x01, 0x00, 0x03})
-	inlineDatum, err := cbor.Encode(uint64(42))
-	require.NoError(t, err)
-	inlineOutput := func(script lcommon.ScriptHash) lcommon.TransactionOutput {
-		raw, err := cbor.Encode(map[uint]any{
-			0: append([]byte{0x70}, script[:]...),
-			1: uint64(5_000_000),
-			2: []any{1, cbor.Tag{Number: 24, Content: inlineDatum}},
-		})
-		require.NoError(t, err)
-		out, err := babbage.NewBabbageTransactionOutputFromCbor(raw)
-		require.NoError(t, err)
-		return out
-	}
 	spent := rejectionTestInput(0x01)
 	tests := map[string]struct {
 		spendScript lcommon.Script
 		mintScript  lcommon.Script
 		redeemer    []any
-		want        []lcommon.RedeemerTag
-		translation bool
+		want        [][]string
+		others      []string
 	}{
 		// The V1 spend fails translation first; the mint has no redeemer.
 		"translation first": {
 			spendScript: v1Script,
 			mintScript:  v3Script,
 			redeemer:    []any{0, 0, uint64(0), []any{uint64(1), uint64(1)}},
-			want:        []lcommon.RedeemerTag{lcommon.RedeemerTagMint},
-			translation: true,
+			want:        [][]string{{"NoRedeemer 1", "BadTranslation inline datum"}},
+			others:      []string{"MissingRedeemer 1"},
 		},
 		// The V3 spend has no redeemer, so the V1 mint is not translated.
 		"no redeemer first": {
 			spendScript: v3Script,
 			mintScript:  v1Script,
 			redeemer:    []any{1, 0, uint64(0), []any{uint64(1), uint64(1)}},
-			want:        []lcommon.RedeemerTag{lcommon.RedeemerTagSpend},
+			want:        [][]string{{"NoRedeemer 0"}},
+			others:      []string{"MissingRedeemer 0"},
 		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			policy := tc.mintScript.Hash()
-			ls := newMockLedgerState()
-			ls.addUtxo(spent, inlineOutput(tc.spendScript.Hash()))
-			witnesses := map[uint]any{5: []any{tc.redeemer}}
-			for _, script := range []lcommon.Script{tc.spendScript, tc.mintScript} {
-				switch s := script.(type) {
-				case lcommon.PlutusV1Script:
-					witnesses[3] = []any{[]byte(s)}
-				case lcommon.PlutusV3Script:
-					witnesses[7] = []any{[]byte(s)}
-				}
-			}
-			raw, err := cbor.Encode([]any{
-				map[uint]any{
-					0: rejectionTestInputSet(spent),
-					1: []any{},
-					2: uint64(200_000),
-					9: map[cbor.ByteString]map[cbor.ByteString]int64{
-						cbor.NewByteString(policy[:]): {
-							cbor.NewByteString([]byte("tok")): 1,
-						},
-					},
-				},
-				witnesses,
-				true,
-				nil,
-			})
-			require.NoError(t, err)
-			tx, err := conway.NewConwayTransactionFromCbor(raw)
-			require.NoError(t, err)
+			ls := collectErrorsTestLedger(t, spent, tc.spendScript)
+			tx := collectErrorsTestTx(
+				t, spent, tc.spendScript, tc.mintScript, []any{tc.redeemer}, 0,
+			)
 			// Every language has a cost model, so no NoCostModel comes first.
-			pp := &conway.ConwayProtocolParameters{
-				CostModels: map[uint][]int64{0: {1}, 2: {1}},
-			}
-			pp.ProtocolVersion.Major = 10
-			err = ValidateTxConway(tx, 0, ls, pp)
-			require.Error(t, err)
-			var collect []*CollectErrorsError
-			for _, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
-				if c, ok := errors.AsType[*CollectErrorsError](joined); ok {
-					collect = append(collect, c)
-				}
-				_, translation := errors.AsType[*TranslationError](joined)
-				assert.False(t, translation, "translation outside CollectErrors: %v", joined)
-			}
-			require.Len(t, collect, 1, "CollectErrors failures: %v", err)
-			var tags []lcommon.RedeemerTag
-			translation := false
-			for idx, e := range collect[0].Errs {
-				switch e := e.(type) {
-				case *NoRedeemerError:
-					tags = append(tags, e.Tag)
-				case *TranslationError:
-					assert.Equal(t, len(collect[0].Errs)-1, idx, "BadTranslation is listed last")
-					translation = true
-				default:
-					t.Fatalf("unexpected collect error %T", e)
-				}
-			}
-			assert.Equal(t, tc.want, tags)
-			assert.Equal(t, tc.translation, translation)
+			pp := collectErrorsTestPparams(map[uint][]int64{0: {1}, 2: {1}})
+			lists, others := collectErrorLists(t, ValidateTxConway(tx, 0, ls, pp))
+			assert.Equal(t, tc.want, lists)
+			assert.Equal(t, tc.others, others)
 		})
 	}
 }
@@ -725,17 +661,21 @@ func TestValidateTxConwayCollectErrorsAfterUtxoFailures(t *testing.T) {
 			tx, err := conway.NewConwayTransactionFromCbor(raw)
 			require.NoError(t, err)
 			// Every language has a cost model, so no NoCostModel comes first.
-			pp := &conway.ConwayProtocolParameters{
-				AdaPerUtxoByte: 4_310,
-				CostModels:     map[uint][]int64{0: {1}, 2: {1}},
-			}
-			pp.ProtocolVersion.Major = 10
+			pp := collectErrorsTestPparams(map[uint][]int64{0: {1}, 2: {1}})
+			pp.AdaPerUtxoByte = 4_310
 			err = ValidateTxConway(tx, 0, ls, pp)
 			require.Error(t, err)
 			smallIdx, translationIdx := -1, -1
 			for idx, joined := range err.(interface{ Unwrap() []error }).Unwrap() {
 				if _, ok := errors.AsType[*OutputTooSmallError](joined); ok {
 					smallIdx = idx
+					continue
+				}
+				if m, ok := errors.AsType[*MissingRedeemerError](joined); ok {
+					require.True(t, tc.mint, "unexpected MissingRedeemer: %v", err)
+					require.Len(t, m.Purposes, 1)
+					assert.Equal(t, lcommon.RedeemerTagMint, m.Purposes[0].Tag)
+					continue
 				}
 				var translation error
 				if c, ok := errors.AsType[*CollectErrorsError](joined); ok {
@@ -746,6 +686,7 @@ func TestValidateTxConwayCollectErrorsAfterUtxoFailures(t *testing.T) {
 					translation = e
 				}
 				if translation == nil {
+					require.True(t, collectErrorsFixtureFailure(joined), "unexpected failure: %v", joined)
 					continue
 				}
 				_, ok := errors.AsType[conway.TreasuryDonationWithPlutusV1V2Error](translation)
