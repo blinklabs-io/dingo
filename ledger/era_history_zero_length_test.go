@@ -86,12 +86,12 @@ func eraHistoryForRowsWithConfig(
 	return list
 }
 
-// eraHistoryBound decodes one [relTime, slot, epoch] bound.
+// eraHistoryBound decodes one [relTime, slot, epoch, perasRound] bound.
 func eraHistoryBound(t *testing.T, raw any) (string, uint64, uint64) {
 	t.Helper()
 	bound, ok := raw.([]any)
 	require.True(t, ok, "bound is %T", raw)
-	require.Len(t, bound, 3)
+	require.Len(t, bound, 4)
 	rel, ok := bound[0].(*big.Int)
 	require.True(t, ok, "relTime is %T", bound[0])
 	slot, ok := bound[1].(uint64)
@@ -243,4 +243,38 @@ func TestQueryHardForkEraHistory_SkippedEraScheduledWithNextIsZeroLength(t *test
 	_, slot, epoch := eraHistoryBound(t, maryStart)
 	assert.Equal(t, uint64(3*432_000), slot)
 	assert.Equal(t, uint64(3), epoch)
+}
+
+// TestQueryHardForkEraHistory_BoundsCarryPerasRound pins the wire form of
+// every Bound to cardano-node's: [relTime, slot, epoch, perasRound], with
+// the round 0 while Peras is not enabled. The reference decoder still accepts
+// a 3-field bound, so a client round-trip would not catch the shorter form.
+func TestQueryHardForkEraHistory_BoundsCarryPerasRound(t *testing.T) {
+	t.Parallel()
+	const epochLen = uint(432_000)
+	list := eraHistoryForRows(t, eras.ConwayEraDesc, 2*432_000+100, []eraHistoryRow{
+		{eras.AlonzoEraDesc.Id, 0, 0, 1_000, epochLen},
+		{eras.BabbageEraDesc.Id, 1, 432_000, 1_000, epochLen},
+		{eras.ConwayEraDesc.Id, 2, 2 * 432_000, 1_000, epochLen},
+	})
+	require.Len(t, list, 7, "Byron through Conway")
+
+	encoded, err := cbor.Encode(list)
+	require.NoError(t, err)
+	var decoded []any
+	_, err = cbor.Decode(encoded, &decoded)
+	require.NoError(t, err)
+	require.Len(t, decoded, 7)
+	for i, raw := range decoded {
+		summary, ok := raw.([]any)
+		require.True(t, ok, "summary %d is %T", i, raw)
+		require.Len(t, summary, 3, "summary %d", i)
+		for j, name := range []string{"start", "end"} {
+			bound, ok := summary[j].([]any)
+			require.True(t, ok, "summary %d %s is %T", i, name, summary[j])
+			require.Len(t, bound, 4, "summary %d %s", i, name)
+			assert.Equal(t, uint64(0), bound[3],
+				"summary %d %s Peras round", i, name)
+		}
+	}
 }

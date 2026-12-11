@@ -1138,11 +1138,23 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		if data.start == nil {
 			continue
 		}
+		var end any
+		if bound, ok := data.end.([]any); ok {
+			end = boundCBOR(bound)
+		}
 		retData = append(retData, []any{
-			data.start, data.end, tmpParams,
+			boundCBOR(data.start), end, tmpParams,
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
+}
+
+// boundCBOR encodes a [relTime, slot, epoch] bound as consensus serialises
+// Bound: [relTime, slot, epoch, perasRound]. The round is 0 while Peras is not
+// enabled. The reference decoder still accepts three fields, but the node
+// writes four.
+func boundCBOR(bound []any) []any {
+	return append(slices.Clone(bound), uint64(0))
 }
 
 // fillZeroLengthEras bounds each era without epoch rows that the chain went
