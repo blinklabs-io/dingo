@@ -142,6 +142,7 @@ func (c *featureChain) seedTxIndex(t *testing.T) ledger.TxIndexBackfillProgress 
 		}
 		require.NoError(t, c.node.utxoSet.MergeTxIndexBackfill(
 			c.txEntries(t, i), progress,
+			0,
 		))
 	}
 	return progress
@@ -231,6 +232,7 @@ func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+	setLiveSetTipForTest(t, set, ocommon.NewPoint(tail.Slot, tail.Hash))
 	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point: ocommon.NewPoint(tail.Slot, tail.Hash), BlockNumber: tail.Number,
 	})
@@ -324,7 +326,7 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 	}
 	require.NoError(t, c.node.utxoSet.MergeTxIndexBackfill(nil, ledger.TxIndexBackfillProgress{
 		Cursor: gone + 1, Floor: progress.Floor, Complete: true, Lineage: lineage,
-	}))
+	}, 0))
 	setDatumFeatureProgress(t, c.node.datumIndexDB, gone, lineage.Slot, c.blocks[0].Slot, true)
 
 	stored, err := c.node.utxoSet.TxIndexBackfillProgress()

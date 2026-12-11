@@ -641,11 +641,21 @@ func (s *Store) Rollback(point ocommon.Point) (RollbackResult, error) {
 	}); err != nil {
 		return RollbackResult{}, err
 	}
-	return s.rollback(point, false)
+	res, err := s.rollback(point, false)
+	if err != nil {
+		return res, err
+	}
+	if err := s.sweepTxIndexBackfillAboveTip(); err != nil {
+		return RollbackResult{}, fmt.Errorf(
+			"badgerutxo: rollback to slot %d: %w", point.Slot, err,
+		)
+	}
+	return res, nil
 }
 
 // ResumeRollback finishes a rollback a crash or an error stopped between its
-// transactions, and reports whether there was one.
+// transactions, and reports whether there was one. It also removes backfill
+// rows a rollback left above the tip when it stopped before removing them.
 func (s *Store) ResumeRollback() (bool, error) {
 	var (
 		target  ocommon.Point
@@ -661,13 +671,15 @@ func (s *Store) ResumeRollback() (bool, error) {
 	}); err != nil {
 		return false, fmt.Errorf("badgerutxo: resume rollback: %w", err)
 	}
-	if !pending {
-		return false, nil
+	if pending {
+		if _, err := s.rollback(target, true); err != nil {
+			return false, err
+		}
 	}
-	if _, err := s.rollback(target, true); err != nil {
-		return false, err
+	if err := s.sweepTxIndexBackfillAboveTip(); err != nil {
+		return false, fmt.Errorf("badgerutxo: resume rollback: %w", err)
 	}
-	return true, nil
+	return pending, nil
 }
 
 func readPendingRollback(txn *badger.Txn) (ocommon.Point, bool, error) {

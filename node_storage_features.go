@@ -1102,6 +1102,12 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 	if generation != m.txGen.Load() {
 		return false, errStorageFeatureBackfillReset
 	}
+	// The guard is read before the block so that a rollback after it, which
+	// can take the block off the chain, makes the merge refuse its rows.
+	guard, err := m.node.utxoSet.TxIndexBackfillGuard()
+	if err != nil {
+		return false, fmt.Errorf("read transaction-history guard: %w", err)
+	}
 	raw, err := iterator.NextRaw()
 	if err != nil {
 		return false, fmt.Errorf("iterate transaction-history blocks: %w", err)
@@ -1110,20 +1116,26 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 		return true, nil
 	}
 	block := retainedBlock(raw)
-	transactions, err := m.node.ledgerState.BlockTransactions(ctx, block)
-	if err != nil {
-		return false, err
-	}
-	entries, err := ledger.TxIndexEntriesForBlock(
-		ocommon.NewPoint(block.Slot, block.Hash),
-		transactions,
-	)
-	if err != nil {
-		return false, err
-	}
-	entries, err = m.unindexedTxBackfillEntries(ctx, entries)
-	if err != nil {
-		return false, err
+	var entries []ledger.TxIndexEntry
+	// A block after the LedgerDB tip gets no rows: live apply indexes it if
+	// the ledger applies it, and would skip as already applied an endorser
+	// block's transactions it found indexed. The cursor still moves past it.
+	if txBackfillBlockApplied(guard, block.Slot, block.Hash) {
+		transactions, err := m.node.ledgerState.BlockTransactions(ctx, block)
+		if err != nil {
+			return false, err
+		}
+		entries, err = ledger.TxIndexEntriesForBlock(
+			ocommon.NewPoint(block.Slot, block.Hash),
+			transactions,
+		)
+		if err != nil {
+			return false, err
+		}
+		entries, err = m.unindexedTxBackfillEntries(ctx, entries)
+		if err != nil {
+			return false, err
+		}
 	}
 	*blocksScanned++
 	*transactionsIndexed += uint64(len(entries))
@@ -1141,10 +1153,41 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 			Hash:  bytes.Clone(block.Hash),
 		},
 	}
-	if err := m.node.utxoSet.MergeTxIndexBackfill(entries, **progress); err != nil {
-		return false, err
+	return false, m.mergeTxBackfill(entries, **progress, guard.RollbackSeq)
+}
+
+// txBackfillBlockApplied reports whether a canonical block is at or before the
+// LedgerDB tip in the guard. A block at the tip's slot under another hash is
+// not the applied one.
+func txBackfillBlockApplied(
+	guard ledger.TxIndexBackfillGuard,
+	slot uint64,
+	hash []byte,
+) bool {
+	if !guard.HasTip || slot > guard.Tip.Slot {
+		return false
 	}
-	return false, nil
+	return slot < guard.Tip.Slot || bytes.Equal(hash, guard.Tip.Hash)
+}
+
+// mergeTxBackfill merges a block's rows, and turns a refusal because the
+// block was read before a rollback or a concurrent write into a new pass,
+// which reads the block again.
+func (m *storageFeatureBackfill) mergeTxBackfill(
+	entries []ledger.TxIndexEntry,
+	progress ledger.TxIndexBackfillProgress,
+	rollbackSeq uint64,
+) error {
+	err := m.node.utxoSet.MergeTxIndexBackfill(entries, progress, rollbackSeq)
+	if errors.Is(err, ledger.ErrTxIndexBackfillStale) {
+		m.node.config.logger.Debug(
+			"transaction-history backfill block changed under it, restarting the pass",
+			"slot", progress.Lineage.Slot,
+			"error", err,
+		)
+		return errStorageFeatureBackfillReset
+	}
+	return err
 }
 
 // unindexedTxBackfillEntries keeps the first occurrence of each transaction
@@ -1218,7 +1261,8 @@ func (m *storageFeatureBackfill) finishTransactionBackfill(
 	}
 	progress.Floor = floor
 	progress.Complete = true
-	if err := m.node.utxoSet.MergeTxIndexBackfill(nil, *progress); err != nil {
+	// No rows, so the rollback counter is not checked.
+	if err := m.mergeTxBackfill(nil, *progress, 0); err != nil {
 		return err
 	}
 	number, err := m.blockNumberAtIndex(progress.Lineage.Index)
@@ -1290,8 +1334,8 @@ func (m *storageFeatureBackfill) txResume(
 		return 0, nil, 0, false, fmt.Errorf("rewind transaction index: %w", err)
 	}
 	if ok {
-		// Rows near the tip come from live apply, which rolls them back
-		// itself, so only the lineage moves.
+		// Live apply rolls its own rows back, and the LedgerDB rollback
+		// removes backfill rows after its point, so only the lineage moves.
 		rewound := ledger.TxIndexBackfillProgress{
 			Cursor:   index + 1,
 			Floor:    progress.Floor,

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -172,12 +173,29 @@ func (s *Set) TxIndexBackfillProgress() (
 	return ret, nil
 }
 
+// TxIndexBackfillGuard returns the rollback counter and tip a backfill reads
+// before a block.
+func (s *Set) TxIndexBackfillGuard() (ledger.TxIndexBackfillGuard, error) {
+	g, err := s.store.TxIndexBackfillGuard()
+	if err != nil {
+		return ledger.TxIndexBackfillGuard{}, err
+	}
+	return ledger.TxIndexBackfillGuard{
+		RollbackSeq: g.RollbackSeq,
+		Tip:         g.Tip,
+		HasTip:      g.HasTip,
+	}, nil
+}
+
 // MergeTxIndexBackfill atomically merges historical transaction locations and
 // advances the durable backfill progress. Existing live rows are preserved and
-// must name the same location.
+// must name the same location. It writes nothing and returns
+// ledger.ErrTxIndexBackfillStale when entries are given and a rollback has
+// run since the guard that returned rollbackSeq.
 func (s *Set) MergeTxIndexBackfill(
 	entries []ledger.TxIndexEntry,
 	progress ledger.TxIndexBackfillProgress,
+	rollbackSeq uint64,
 ) error {
 	rows := make([]badgerutxo.TxIndexBackfillRow, 0, len(entries))
 	for _, entry := range entries {
@@ -202,7 +220,11 @@ func (s *Set) MergeTxIndexBackfill(
 			Hash:  bytes.Clone(progress.Lineage.Hash),
 		}
 	}
-	return s.store.MergeTxIndexBackfill(rows, storedProgress)
+	err := s.store.MergeTxIndexBackfill(rows, storedProgress, rollbackSeq)
+	if errors.Is(err, badgerutxo.ErrTxIndexBackfillStale) {
+		return fmt.Errorf("%w: %w", ledger.ErrTxIndexBackfillStale, err)
+	}
+	return err
 }
 
 // AdjustTxIndexBackfill replaces the durable progress and, when expired is
@@ -283,3 +305,5 @@ func (s *Set) EachTxIndexEntry(fn func(ledger.TxIndexEntry) error) error {
 func (s *Set) TxHashesAfterSlot(_ types.Txn, slot uint64) ([][]byte, error) {
 	return s.store.TxHashesChangedAfter(slot)
 }
+
+var _ ledger.TxIndexBackfillWriter = (*Set)(nil)
