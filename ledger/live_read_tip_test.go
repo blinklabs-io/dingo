@@ -264,3 +264,93 @@ func TestLiveUtxoReadsReturnTheTipOfTheirState(t *testing.T) {
 		})
 	}
 }
+
+// A block committed after a live UTxO read opened its snapshot, and before it
+// reads a ref the block spends, must not reach the outputs: the tip returned
+// names the state before the block, so the outputs must show that state too.
+func TestLiveUtxoReadsDoNotSeeABlockCommittedAfterTheirTip(t *testing.T) {
+	t.Parallel()
+	ls, db := newDiskTestLedger(t)
+	first := seedBabbageUtxo(
+		t, db, 0x74, 0, queryViewTestAddress(t), 2_000_000,
+	)
+	second := seedBabbageUtxo(
+		t, db, 0x75, 0, queryViewTestAddress(t), 3_000_000,
+	)
+	outputs := committedUtxoSet{}
+	for _, id := range [][]byte{first, second} {
+		row, err := ls.UtxoByRef(id, 0)
+		require.NoError(t, err)
+		outputs[string(id)+string(rune(0))] = bytes.Clone(row.Cbor)
+	}
+	set := newCommitDuringReadSet(outputs)
+	ls.config.UtxoSet = set
+
+	oldTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, bytes.Repeat([]byte{0xaa}, 32)),
+		BlockNumber: 10,
+	}
+	newTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(101, bytes.Repeat([]byte{0xbb}, 32)),
+		BlockNumber: 11,
+	}
+	commitTip := func(tip ochainsync.Tip, spend bool, committed func()) error {
+		return db.Transaction(context.Background(), true).Do(
+			func(txn *database.Txn) error {
+				if committed != nil {
+					txn.AfterCommit(committed)
+				}
+				if err := ls.ledgerDB().SetTip(tip, txn); err != nil {
+					return err
+				}
+				if spend {
+					ls.stageUtxoSet(txn, &tip.Point, UtxoEvent{
+						Removed: []models.UtxoId{{Hash: second, Idx: 0}},
+					})
+				}
+				return nil
+			},
+		)
+	}
+	publish := func(tip ochainsync.Tip) {
+		ls.Lock()
+		ls.currentTip = tip
+		ls.publishSnapshotsLocked()
+		ls.Unlock()
+	}
+	require.NoError(t, commitTip(oldTip, false, nil))
+	publish(oldTip)
+
+	// The block commits while the first ref is read, so the second ref is
+	// read after it.
+	done := make(chan error, 1)
+	*set.onRead = func() {
+		published := make(chan struct{})
+		go func() {
+			done <- commitTip(newTip, true, func() {
+				publish(newTip)
+				close(published)
+			})
+		}()
+		testutil.RequireReceive(t, published, 5*time.Second, "block committed")
+	}
+	set.armed.Store(true)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	refs := []models.UtxoId{{Hash: first, Idx: 0}, {Hash: second, Idx: 0}}
+	utxos, tip, err := ls.UtxosByRefsBounded(ctx, refs, 0)
+	require.NoError(t, err)
+	require.False(t, set.armed.Load(), "the block was not committed")
+	require.NoError(t, testutil.RequireReceive(
+		t, done, 5*time.Second, "block commit",
+	))
+	if len(utxos) == len(refs) {
+		require.Equal(t, oldTip, tip)
+	} else {
+		require.Equal(
+			t, newTip, tip,
+			"the outputs show the spend of a block the tip does not name",
+		)
+	}
+}
