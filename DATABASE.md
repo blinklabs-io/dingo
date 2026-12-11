@@ -4784,7 +4784,8 @@ export. It is not a bootstrap artifact; no Dingo path restarts a node from it.
 The `k` journal and the rows it covers answer a read as of a past slot as a
 rollback to that slot would leave them: `Store.RowAt` and `Store.RowsAt` take
 a row's value before its first change after the slot, else its current value.
-`RowAt` walks the journal after the slot for its one row, so a reader of many
+`RowAt` walks the journal after the slot for its one row (`Store.RowAtContext`
+stops that walk once its context is done), so a reader of many
 rows uses `RowsAt`, `Store.RowsAtPrefixes` for the rows under several
 prefixes (no walk for no prefix), or `Store.AccountsAt` for every account,
 which walk it once; `Store.JournalEntriesVisited` counts the entries these

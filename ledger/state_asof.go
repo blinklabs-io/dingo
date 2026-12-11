@@ -70,7 +70,7 @@ type DRepDepositAsOfReader interface {
 	) error
 }
 
-// PoolAsOfReader lists registered pool states as a rollback to slot would
+// PoolAsOfReader reads registered pool states as a rollback to slot would
 // leave them, stopping with ctx's error once ctx is done.
 type PoolAsOfReader interface {
 	PoolStatesAt(
@@ -78,6 +78,11 @@ type PoolAsOfReader interface {
 		slot uint64,
 		fn func(*PoolState) error,
 	) error
+	PoolStateAtContext(
+		ctx context.Context,
+		pool []byte,
+		slot uint64,
+	) (*PoolState, error)
 }
 
 // PoolKeyAsOfReader names the pools whose state as of a slot may differ from
@@ -544,21 +549,27 @@ func (ls *LedgerState) poolDepositsAt(
 		return nil, ls.unavailableAsOf("pool deposits")
 	}
 	out := make(map[string]uint64, len(pools))
-	if ah, ok := r.(PoolAsOfReader); ok && len(pools) > 1 {
-		wanted := make(map[string]struct{}, len(pools))
-		for _, pkh := range pools {
-			wanted[string(pkh[:])] = struct{}{}
-		}
-		err := ah.PoolStatesAt(ctx, slot, func(st *PoolState) error {
-			if _, ok := wanted[string(st.Pool)]; ok && st.DepositHeld != nil {
-				out[string(st.Pool)] = *st.DepositHeld
+	stateAt := r.PoolStateAt
+	if ah, ok := r.(PoolAsOfReader); ok {
+		if len(pools) > 1 {
+			wanted := make(map[string]struct{}, len(pools))
+			for _, pkh := range pools {
+				wanted[string(pkh[:])] = struct{}{}
 			}
-			return nil
-		})
-		return out, err
+			err := ah.PoolStatesAt(ctx, slot, func(st *PoolState) error {
+				if _, ok := wanted[string(st.Pool)]; ok && st.DepositHeld != nil {
+					out[string(st.Pool)] = *st.DepositHeld
+				}
+				return nil
+			})
+			return out, err
+		}
+		stateAt = func(pool []byte, slot uint64) (*PoolState, error) {
+			return ah.PoolStateAtContext(ctx, pool, slot)
+		}
 	}
 	for _, pkh := range pools {
-		st, err := r.PoolStateAt(pkh[:], slot)
+		st, err := stateAt(pkh[:], slot)
 		if err != nil {
 			return nil, err
 		}

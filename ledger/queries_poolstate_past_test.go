@@ -130,6 +130,39 @@ func TestPoolDepositsAt_FewPoolsReadNoMoreThanEachPool(t *testing.T) {
 		"deposits for one pool walked more of the state journal than its state read")
 }
 
+// TestPoolDepositsAt_OnePoolStopsDuringTheWalk checks that
+// GetPoolDepositsHeldAtSlot for one pool behind the tip stops partway through
+// its walk of the state journal when the query is cancelled during it. A pool
+// with no change after the slot walks the whole journal after it.
+func TestPoolDepositsAt_OnePoolStopsDuringTheWalk(t *testing.T) {
+	t.Parallel()
+
+	// The journal after the slot holds one entry per pool, more than a walk
+	// visits between two checks of its context.
+	const pools = 3000
+	ls, key, visited := newPastPoolStateLedger(t, pools)
+	unchanged := []lcommon.PoolKeyHash{
+		lcommon.PoolKeyHash(lcommon.NewBlake2b224(key(pools))),
+	}
+	before := visited()
+	held, err := ls.ledgerDB().GetPoolDepositsHeldAtSlot(unchanged, 130, nil)
+	require.NoError(t, err)
+	require.Empty(t, held)
+	full := visited() - before
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	before = visited()
+	_, err = ls.ledgerDBContext(cancelOnceWalking{
+		Context: ctx,
+		cancel:  cancel,
+		walking: func() bool { return visited() > before },
+	}).GetPoolDepositsHeldAtSlot(unchanged, 130, nil)
+	require.Less(t, visited()-before, full,
+		"a one-pool deposit read cancelled during its journal walk walked on")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 // newPastPoolStateLedger returns a ledger with pools pools registered at slot
 // 5 with a deposit of 100 that is 300 from slot 150, the tip being slot 160,
 // the key of the i-th pool, and a counter of the state journal entries the
