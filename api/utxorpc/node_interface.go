@@ -71,7 +71,9 @@ type UtxorpcLedgerState interface {
 	) (*chain.ChainIterator, error)
 	GetCurrentPParams() lcommon.ProtocolParameters
 	// CurrentPParamsForReportingAndTip returns the reported protocol
-	// parameters and the ledger tip from one snapshot of the ledger.
+	// parameters and the ledger tip from one snapshot of the ledger. The
+	// parameters are nil while the ledger is in a Byron prefix, which has
+	// none.
 	CurrentPParamsForReportingAndTip() (
 		lcommon.ProtocolParameters,
 		ochainsync.Tip,
