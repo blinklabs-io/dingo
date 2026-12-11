@@ -3925,6 +3925,9 @@ walk per credential. `GetStakeDistribution`, `GetStakeDistribution2`,
 and the active pool read, on a LedgerDB handle bound to the request
 (`LedgerState.ledgerDBContext`), so they stop with the request's context error
 once the request is cancelled, as it is when the client's connection closes.
+`GetPoolState` makes its pool reads on such a handle too, so its journal walks
+for `GetRetiringPoolsAtSlot` and `GetPoolDepositsHeldAtSlot` stop the same
+way.
 
 A block at the boundary slot follows the rollover that opens the epoch, and the
 journals cannot tell the rollover's changes at that slot from the block's.

@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"context"
 	"encoding/binary"
 	"testing"
 
@@ -62,6 +63,32 @@ func TestQueryPoolState_PastPointWalksTheJournalOnce(t *testing.T) {
 	require.Equal(t, want, wrapped[0].Deposits)
 	require.LessOrEqual(t, n, bound,
 		"GetPoolState behind the tip walked the state journal once per pool")
+}
+
+// TestQueryPoolState_PastPointStopsWhenCancelled checks that GetPoolState for
+// every pool at a point behind the tip stops reading once the query's context
+// is cancelled, as it is when the client's connection closes, rather than
+// walking the state journal on for a reply nothing will receive.
+func TestQueryPoolState_PastPointStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
+
+	ls, _, visited := newPastPoolStateLedger(t, 200)
+	before := visited()
+	_, err := ls.Query(t.Context(), poolStateQuery(nil), poolStateAt(130))
+	require.NoError(t, err)
+	full := visited() - before
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	before = visited()
+	_, err = ls.Query(cancelOnceWalking{
+		Context: ctx,
+		cancel:  cancel,
+		walking: func() bool { return visited() > before },
+	}, poolStateQuery(nil), poolStateAt(130))
+	require.Less(t, visited()-before, full,
+		"GetPoolState cancelled during its reads walked the state journal on")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // TestPoolDepositsAt_FewPoolsReadNoMoreThanEachPool checks that
