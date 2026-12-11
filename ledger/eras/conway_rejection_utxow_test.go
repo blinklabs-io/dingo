@@ -495,7 +495,10 @@ func TestValidateTxConwayMergesCollectErrors(t *testing.T) {
 			require.NoError(t, err)
 			tx, err := conway.NewConwayTransactionFromCbor(raw)
 			require.NoError(t, err)
-			pp := &conway.ConwayProtocolParameters{}
+			// Every language has a cost model, so no NoCostModel comes first.
+			pp := &conway.ConwayProtocolParameters{
+				CostModels: map[uint][]int64{0: {1}, 2: {1}},
+			}
 			pp.ProtocolVersion.Major = 10
 			err = ValidateTxConway(tx, 0, ls, pp)
 			require.Error(t, err)
@@ -721,7 +724,11 @@ func TestValidateTxConwayCollectErrorsAfterUtxoFailures(t *testing.T) {
 			require.NoError(t, err)
 			tx, err := conway.NewConwayTransactionFromCbor(raw)
 			require.NoError(t, err)
-			pp := &conway.ConwayProtocolParameters{AdaPerUtxoByte: 4_310}
+			// Every language has a cost model, so no NoCostModel comes first.
+			pp := &conway.ConwayProtocolParameters{
+				AdaPerUtxoByte: 4_310,
+				CostModels:     map[uint][]int64{0: {1}, 2: {1}},
+			}
 			pp.ProtocolVersion.Major = 10
 			err = ValidateTxConway(tx, 0, ls, pp)
 			require.Error(t, err)

@@ -236,7 +236,7 @@ func ValidateTxConway(
 			continue
 		}
 		rank := conwayRuleRank(validationRule.index)
-		if _, ok := errors.AsType[*TranslationError](detail); ok {
+		if _, ok := collectAppliedFailureOf(detail); ok {
 			rank = collectErrorsRank()
 		}
 		failures = append(failures, rankedRuleFailure{

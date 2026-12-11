@@ -756,6 +756,36 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 				[]any{3, []any{8, []any{4, []any{0, ledgerTestTxInWire(0x01, 2)}}}},
 			}}),
 		},
+		"no cost model": {
+			cause: &eras.NoCostModelError{
+				Language: 2,
+				Err:      lcommon.MissingCostModelError{Version: 2},
+			},
+			// UTXOS CollectErrors (1) holding NoCostModel (2) for PlutusV3.
+			expected: ledgerTestUtxo(0, []any{1, []any{[]any{2, 2}}}),
+		},
+		"no redeemer and no cost model": {
+			cause: &eras.CollectErrorsError{Errs: []error{
+				&eras.NoRedeemerError{
+					Tag:  lcommon.RedeemerTagMint,
+					Item: script[:],
+					Err: lcommon.MissingRedeemerForScriptError{
+						ScriptHash: lcommon.ScriptHash(script),
+						Tag:        lcommon.RedeemerTagMint,
+					},
+				},
+				&eras.NoCostModelError{
+					Language: 0,
+					Err:      lcommon.MissingCostModelError{Version: 0},
+				},
+			}},
+			// One CollectErrors list: NoRedeemer (0), then NoCostModel (2)
+			// for PlutusV1.
+			expected: ledgerTestUtxo(0, []any{1, []any{
+				[]any{0, []any{1, script[:]}},
+				[]any{2, 0},
+			}}),
+		},
 		"unspendable without datum hash": {
 			cause: &eras.UnspendableNoDatumHashError{
 				Inputs: []lcommon.TransactionInput{
