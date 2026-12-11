@@ -932,7 +932,8 @@ RETURNING id`,
 	}
 	var metadataURL string
 	var metadataHash []byte
-	if cert.PoolMetadata != nil {
+	metadataPresent := cert.PoolMetadata != nil
+	if metadataPresent {
 		metadataURL = cert.PoolMetadata.Url
 		metadataHash = cert.PoolMetadata.Hash[:]
 	}
@@ -991,6 +992,7 @@ SELECT lc.slot FROM leios_transaction_context lc JOIN certs ON certs.transaction
 		nullBytes(leiosKeyPoP),
 		leiosKeyAgeUnknown,
 		leiosKeyEpoch,
+		metadataPresent,
 	}, poolID, slot, certificateID, 0)
 	if err != nil {
 		return 0, err
@@ -1028,7 +1030,8 @@ INSERT INTO pool_registration_owner (
 		relayType := relay.Type
 		var port uint
 		var hostname string
-		if relay.Port != nil {
+		portPresent := relay.Port != nil
+		if portPresent {
 			port = uint(*relay.Port)
 		}
 		if relay.Hostname != nil {
@@ -1036,8 +1039,9 @@ INSERT INTO pool_registration_owner (
 		}
 		if _, err := db.ExecContext(ctx, `-- name: InsertPoolRegistrationRelay :exec
 INSERT INTO pool_registration_relay (
-    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port
-) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port,
+    port_present
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			netIPValue(relay.Ipv4),
 			netIPValue(relay.Ipv6),
 			&relayType,
@@ -1045,6 +1049,7 @@ INSERT INTO pool_registration_relay (
 			registrationID,
 			poolID,
 			port,
+			portPresent,
 		); err != nil {
 			return 0, err
 		}

@@ -1207,7 +1207,9 @@ func poolRegistrationCertificate(
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
-	if reg.MetadataUrl != "" {
+	// The ledger allows metadata with an empty URL and an empty hash, so
+	// the stored presence flag, not the values, tells it from none.
+	if reg.HasMetadata() {
 		cert.PoolMetadata = &lcommon.PoolMetadata{
 			Url:  reg.MetadataUrl,
 			Hash: lcommon.PoolMetadataHash(reg.MetadataHash),

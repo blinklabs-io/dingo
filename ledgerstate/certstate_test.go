@@ -672,7 +672,8 @@ func TestParsePStateSelectsUTxOHDPoolMap(t *testing.T) {
 	if len(pool.Owners) != 1 || !bytes.Equal(pool.Owners[0], ownerHash) {
 		t.Fatalf("owners mismatch: %#v", pool.Owners)
 	}
-	if len(pool.Relays) != 1 || pool.Relays[0].Port != 3001 {
+	if len(pool.Relays) != 1 || pool.Relays[0].Port == nil ||
+		*pool.Relays[0].Port != 3001 {
 		t.Fatalf("relays mismatch: %#v", pool.Relays)
 	}
 	if pool.MetadataUrl != "https://pool.example" ||

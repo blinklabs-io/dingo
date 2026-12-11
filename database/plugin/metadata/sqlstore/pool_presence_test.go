@@ -1,0 +1,148 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlstore
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/big"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/stretchr/testify/require"
+)
+
+// TestPoolRegistrationKeepsRelayPortAndMetadataPresence pins that a stored
+// registration keeps a relay port 0 apart from an absent port, and metadata
+// with an empty URL and an empty hash apart from absent metadata, through the
+// certificate and the import write paths and both registration loaders. The
+// ledger allows both (conway.cddl port = uint .le 65535 inside port / nil;
+// pool_metadata = [url, bytes] with url text .size (0 .. 128)).
+func TestPoolRegistrationKeepsRelayPortAndMetadataPresence(t *testing.T) {
+	t.Parallel()
+	zero := uint32(0)
+	hostname := "relay.example"
+	emptyMetadata := &lcommon.PoolMetadata{Hash: lcommon.PoolMetadataHash{}}
+	for _, path := range []string{"certificate", "import"} {
+		for _, port := range []*uint32{&zero, nil} {
+			for _, metadata := range []*lcommon.PoolMetadata{emptyMetadata, nil} {
+				name := fmt.Sprintf(
+					"%s/port=%t/metadata=%t", path, port != nil, metadata != nil,
+				)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					store := newManagementTestStore(t)
+					pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(
+						bytes.Repeat([]byte{0x61}, 28),
+					))
+					cert := &lcommon.PoolRegistrationCertificate{
+						CertType: uint(lcommon.CertificateTypePoolRegistration),
+						Operator: pkh,
+						VrfKeyHash: lcommon.VrfKeyHash(lcommon.NewBlake2b256(
+							bytes.Repeat([]byte{0x62}, 32),
+						)),
+						Pledge: 1,
+						Cost:   2,
+						Margin: cbor.Rat{Rat: big.NewRat(1, 2)},
+						RewardAccount: lcommon.AddrKeyHash(lcommon.NewBlake2b224(
+							bytes.Repeat([]byte{0x63}, 28),
+						)),
+						Relays: []lcommon.PoolRelay{{
+							Type:     lcommon.PoolRelayTypeSingleHostName,
+							Port:     port,
+							Hostname: &hostname,
+						}},
+						PoolMetadata: metadata,
+					}
+					switch path {
+					case "certificate":
+						_, err := applyPoolRegistrationCertificate(
+							context.Background(), store.writeDB, cert, 0,
+							poolCertPosition{slot: 10}, nil,
+						)
+						require.NoError(t, err)
+					case "import":
+						reg, err := models.PoolRegistrationFromCertificate(cert, 10)
+						require.NoError(t, err)
+						require.NoError(t, store.ImportPool(
+							&models.Pool{
+								PoolKeyHash: pkh[:],
+								VrfKeyHash:  cert.VrfKeyHash[:],
+							},
+							&reg, nil,
+						))
+					}
+					check := func(reg models.PoolRegistration) {
+						t.Helper()
+						require.NotNil(t, reg.MetadataPresent)
+						require.Equal(t, metadata != nil, reg.HasMetadata())
+						require.Len(t, reg.Relays, 1)
+						require.NotNil(t, reg.Relays[0].PortPresent)
+						require.Equal(t, port != nil, reg.Relays[0].HasPort())
+					}
+					pool, err := store.GetPool(pkh, true, nil)
+					require.NoError(t, err)
+					require.NotNil(t, pool)
+					require.Len(t, pool.Registration, 1)
+					check(pool.Registration[0])
+					regs, err := store.GetPoolRegistrationsEffectiveForEpoch(
+						[]lcommon.PoolKeyHash{pkh}, 1000, 0, 1<<62, nil,
+					)
+					require.NoError(t, err)
+					require.Len(t, regs, 1)
+					check(regs[0])
+				})
+			}
+		}
+	}
+}
+
+// TestPoolRegistrationReadsLegacyRowsWithoutPresence pins that rows written
+// before the presence migration, with NULL flags, read back as unknown and
+// infer the presence from the stored values as before.
+func TestPoolRegistrationReadsLegacyRowsWithoutPresence(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	pkh := lcommon.PoolKeyHash{0x61}
+	_, err := store.writeDB.Exec(
+		`INSERT INTO pool (id,pool_key_hash) VALUES (1,?)`, pkh.Bytes(),
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO pool_registration (id,pool_id,pool_key_hash,certificate_id,added_slot,registration_index,metadata_url,metadata_hash) VALUES (1,1,?,0,10,0,'',X'')`,
+		pkh.Bytes(),
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO pool_registration_relay (relay_type,hostname,pool_registration_id,pool_id,port) VALUES (1,'a.example',1,1,3001), (2,'b.example',1,1,0)`,
+	)
+	require.NoError(t, err)
+
+	pool, err := store.GetPool(pkh, true, nil)
+	require.NoError(t, err)
+	require.NotNil(t, pool)
+	require.Len(t, pool.Registration, 1)
+	reg := pool.Registration[0]
+	require.Nil(t, reg.MetadataPresent)
+	require.False(t, reg.HasMetadata())
+	require.Len(t, reg.Relays, 2)
+	require.Nil(t, reg.Relays[0].PortPresent)
+	require.True(t, reg.Relays[0].HasPort())
+	require.Nil(t, reg.Relays[1].PortPresent)
+	require.False(t, reg.Relays[1].HasPort())
+}
