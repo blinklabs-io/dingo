@@ -182,7 +182,7 @@ func TestPoolDepositsAt_CancelledRequestReadsNothing(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	for _, n := range []int{1, 2} {
+	for _, n := range []int{0, 1, 2} {
 		pools := make([]lcommon.PoolKeyHash, 0, n)
 		for i := range n {
 			pools = append(pools,
