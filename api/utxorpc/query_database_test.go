@@ -231,6 +231,15 @@ func (s stubQueryDatabase) TransactionByHash(
 func (s stubQueryDatabase) UtxosByRefsBounded(
 	ctx context.Context, refs []models.UtxoId, maxBytes int64,
 ) ([]models.Utxo, ochainsync.Tip, error) {
+	// A real ledger reports the tip it read at; a stub that answers without
+	// one is read at its Tip.
+	if l, ok := s.ls.(interface {
+		UtxosByRefsBounded(
+			context.Context, []models.UtxoId, int64,
+		) ([]models.Utxo, ochainsync.Tip, error)
+	}); ok {
+		return l.UtxosByRefsBounded(ctx, refs, maxBytes)
+	}
 	utxos, err := s.ls.(interface {
 		UtxosByRefsBounded(
 			context.Context, []models.UtxoId, int64,
@@ -245,6 +254,13 @@ func (s stubQueryDatabase) UtxosByAddressBoundedPage(
 	maxCandidates int,
 	maxBytes int64,
 ) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	if l, ok := s.ls.(interface {
+		UtxosByAddressBoundedPageAtTip(
+			context.Context, *models.UtxoWithOrderingQuery, int, int64,
+		) (models.UtxoAddressPage, ochainsync.Tip, error)
+	}); ok {
+		return l.UtxosByAddressBoundedPageAtTip(ctx, q, maxCandidates, maxBytes)
+	}
 	page, err := s.ls.(interface {
 		UtxosByAddressBoundedPage(
 			context.Context, *models.UtxoWithOrderingQuery, int, int64,
@@ -758,4 +774,42 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	rawDatum, err := data.Encode(datum)
 	require.NoError(t, err)
 	require.Equal(t, rawDatum, gotDatum.GetOriginalCbor())
+}
+
+// tipReportingLedger answers the UTxO reads with the ledger tip they were read
+// at, as ledger.LedgerState does; its Tip is deliberately elsewhere.
+type tipReportingLedger struct {
+	UtxorpcLedgerState
+	readTip ochainsync.Tip
+}
+
+func (l tipReportingLedger) UtxosByRefsBounded(
+	context.Context, []models.UtxoId, int64,
+) ([]models.Utxo, ochainsync.Tip, error) {
+	return nil, l.readTip, nil
+}
+
+func (l tipReportingLedger) UtxosByAddressBoundedPageAtTip(
+	context.Context, *models.UtxoWithOrderingQuery, int, int64,
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	return models.UtxoAddressPage{}, l.readTip, nil
+}
+
+// stubQueryDB serves a ledger whose UTxO reads report their own tip, as the
+// real ledger does, and passes that tip through.
+func TestStubQueryDBServesLedgerReadsAtTheirTip(t *testing.T) {
+	t.Parallel()
+	readTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(42, []byte{0x42}),
+		BlockNumber: 7,
+	}
+	db := stubQueryDB(tipReportingLedger{readTip: readTip})
+	_, tip, err := db.UtxosByRefsBounded(t.Context(), nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, readTip, tip)
+	_, tip, err = db.UtxosByAddressBoundedPage(
+		t.Context(), &models.UtxoWithOrderingQuery{}, 1, 0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, readTip, tip)
 }

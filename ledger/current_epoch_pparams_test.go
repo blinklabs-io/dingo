@@ -79,15 +79,13 @@ func TestCurrentPParamsForReportingAndTipReadOnePublication(t *testing.T) {
 		pparams, tip := ls.CurrentPParamsForReportingAndTip()
 		got <- result{pparams, tip}
 	}()
-	select {
-	case r := <-got:
-		t.Fatalf(
-			"returned generation 2 parameters with the tip at slot %d before "+
-				"generation 2's tip was published",
-			r.tip.Point.Slot,
-		)
-	case <-time.After(50 * time.Millisecond):
-	}
+	// The window has to outlast the reader goroutine's start: one that has
+	// not loaded the consensus snapshot when the tip below is stored reads a
+	// matched pair and proves nothing.
+	testutil.RequireNoReceive(
+		t, got, 500*time.Millisecond,
+		"returned generation 2 parameters before generation 2's tip was published",
+	)
 	ls.tip.Store(&tipSnapshot{generation: 2, currentTip: secondTip})
 	r := testutil.RequireReceive(t, got, 5*time.Second, "published pair")
 	require.Same(t, second, r.pparams)
