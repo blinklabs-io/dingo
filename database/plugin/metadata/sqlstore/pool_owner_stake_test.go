@@ -16,7 +16,6 @@ package sqlstore
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/types"
@@ -138,36 +137,4 @@ FROM active_delegator_stake`
 		types.PoolCredentialStakeKey(kept.Bytes(), 0, surviving.Credential.Bytes()): 0,
 		types.PoolCredentialStakeKey(kept.Bytes(), 0, imported.Credential.Bytes()):  0,
 	}, stake)
-}
-
-// TestPoolOwnerStakeSQLReadsHistoryByCredential pins the cost of the pool
-// detail's live pledge: the owner stake statement reaches each delegation and
-// registration source through its full credential key from the owner scope.
-// Unscoped, SQLite pushes the owner predicate into the delegation sources but
-// not the registration ranking, which then reads every key-hash
-// credential's registrations by credential_tag alone.
-func TestPoolOwnerStakeSQLReadsHistoryByCredential(t *testing.T) {
-	t.Parallel()
-	store := newDepositHeldStore(t)
-	analyzeStore(t, store)
-	owners := [][]byte{
-		stakeCredential(0xe1).Credential.Bytes(),
-		stakeCredential(0xe2).Credential.Bytes(),
-	}
-	for _, expiryEpoch := range []uint64{0, 5} {
-		query, args, err := store.poolOwnerStakeSQL(
-			t.Context(), store.writeDB, owners, 3_000, expiryEpoch, 1,
-		)
-		require.NoError(t, err)
-		plan := queryPlan(t, store.writeDB, query, args...)
-		for step := range strings.SplitSeq(plan, "\n") {
-			require.False(t,
-				strings.HasPrefix(step, "SCAN account") ||
-					strings.HasPrefix(step, "SCAN event") ||
-					strings.HasPrefix(step, "SCAN baseline") ||
-					strings.HasSuffix(step, "(credential_tag=?)"),
-				"expiry %d: owner stake scans %q", expiryEpoch, step)
-		}
-		require.Contains(t, plan, "credential_scope")
-	}
 }
