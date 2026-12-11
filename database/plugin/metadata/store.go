@@ -2445,14 +2445,15 @@ type MetadataStore interface {
 	) ([]models.PoolRegistration, error)
 
 	// GetPoolRegistrationsAppliedAtSlot is GetPoolRegistrationsAtSlot over
-	// the registrations also added at or before the slot: the ledger as of
-	// the slot, as a rollback to it would leave it. A certified Leios
-	// closure's registration takes effect at its context slot, before the
-	// slot it was added at, and GetPoolRegistrationsAtSlot counts it from the
-	// context slot.
+	// the registrations also added at or before appliedSlot. With both slots
+	// equal it is the ledger as of the slot, as a rollback to it would leave
+	// it. A certified Leios closure's registration takes effect at its
+	// context slot, before the slot it was added at, and
+	// GetPoolRegistrationsAtSlot counts it from the context slot.
 	GetPoolRegistrationsAppliedAtSlot(
 		[]lcommon.PoolKeyHash,
 		uint64, // slot
+		uint64, // appliedSlot
 		types.Txn,
 	) ([]models.PoolRegistration, error)
 
@@ -2465,14 +2466,16 @@ type MetadataStore interface {
 	) (uint64, bool, error)
 
 	// GetPoolRetirementsBeforeSlot returns the retirement certificates of the
-	// pool with the given row ID that take effect before slot, newest first.
-	// AddedSlot is the slot each takes effect at: a certified closure's
-	// ledger context slot, as the registration reads rank it. GetPool
-	// carries only a pool's latest retirement, which says nothing about the
-	// pool's state at an earlier certificate.
+	// pool with the given row ID that take effect before slot and were added
+	// at or before appliedSlot, newest first. AddedSlot is the slot each
+	// takes effect at: a certified closure's ledger context slot, as the
+	// registration reads rank it. GetPool carries only a pool's latest
+	// retirement, which says nothing about the pool's state at an earlier
+	// certificate.
 	GetPoolRetirementsBeforeSlot(
 		uint, // pool row ID
 		uint64, // slot
+		uint64, // appliedSlot
 		types.Txn,
 	) ([]models.PoolRetirement, error)
 
@@ -2485,6 +2488,21 @@ type MetadataStore interface {
 	// set epochStartSlot to the incoming boundary so registrations from the
 	// just-ended epoch are included in the pre-epoch selection.
 	GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash,
+		uint64, // epochStartSlot
+		uint64, // endedEpoch
+		uint64, // snapshotSlot
+		types.Txn,
+	) ([]models.PoolRegistration, error)
+
+	// GetPoolRegistrationsAppliedEffectiveForEpoch is
+	// GetPoolRegistrationsEffectiveForEpoch over the registrations and
+	// retirements also added at or before snapshotSlot: the selection the
+	// ledger as of snapshotSlot makes, as a rollback to it would leave it. A
+	// certified Leios closure's certificate takes effect at its context slot,
+	// before the slot it was added at, and
+	// GetPoolRegistrationsEffectiveForEpoch counts it from the context slot.
+	GetPoolRegistrationsAppliedEffectiveForEpoch(
 		[]lcommon.PoolKeyHash,
 		uint64, // epochStartSlot
 		uint64, // endedEpoch

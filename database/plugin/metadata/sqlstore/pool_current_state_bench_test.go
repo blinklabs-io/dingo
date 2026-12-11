@@ -223,7 +223,7 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 		}
 		_, err = store.getPoolRegistrationsEffectiveForEpochFromHistory(
 			[]lcommon.PoolKeyHash{pool}, tipStart, benchEpochs-1,
-			math.MaxInt64, nil,
+			math.MaxInt64, noAppliedBound, nil,
 		)
 		return err
 	}
@@ -247,7 +247,8 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 			"EpochBoundary",
 			func() ([]models.PoolRegistration, error) {
 				return store.getPoolRegistrationsEffectiveForEpochFromHistory(
-					pools, boundaryStart, benchEpochs-2, tipStart-1, nil,
+					pools, boundaryStart, benchEpochs-2, tipStart-1,
+					noAppliedBound, nil,
 				)
 			},
 			func() ([]models.PoolRegistration, error) {
@@ -260,7 +261,7 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 			"AtSlot",
 			func() ([]models.PoolRegistration, error) {
 				return store.getPoolRegistrationsAtSlotFromHistory(
-					pools, tipSlot, true, nil,
+					pools, tipSlot, tipSlot, nil,
 				)
 			},
 			func() ([]models.PoolRegistration, error) {
@@ -288,7 +289,8 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 			"EpochBoundary",
 			func(int) error {
 				_, err := store.getPoolRegistrationsEffectiveForEpochFromHistory(
-					pools, boundaryStart, benchEpochs-2, tipStart-1, nil,
+					pools, boundaryStart, benchEpochs-2, tipStart-1,
+					noAppliedBound, nil,
 				)
 				return err
 			},
@@ -303,7 +305,7 @@ func BenchmarkPoolCurrentStateReads(b *testing.B) {
 			"AtSlot",
 			func(int) error {
 				_, err := store.getPoolRegistrationsAtSlotFromHistory(
-					pools, tipSlot, true, nil,
+					pools, tipSlot, tipSlot, nil,
 				)
 				return err
 			},

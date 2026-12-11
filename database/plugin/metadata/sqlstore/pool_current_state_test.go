@@ -253,14 +253,26 @@ func (w *poolCurrentWorkload) hashes() [][]byte {
 
 func (w *poolCurrentWorkload) effective(
 	fromHistory bool,
-	start, ended, snapshot uint64,
+	start, ended, snapshot, appliedSlot uint64,
 ) map[string]uint {
 	w.t.Helper()
-	fn := w.store.GetPoolRegistrationsEffectiveForEpoch
-	if fromHistory {
-		fn = w.store.getPoolRegistrationsEffectiveForEpochFromHistory
+	var regs []models.PoolRegistration
+	var err error
+	switch {
+	case fromHistory:
+		regs, err = w.store.getPoolRegistrationsEffectiveForEpochFromHistory(
+			w.pools, start, ended, snapshot, appliedSlot, nil,
+		)
+	case appliedSlot == noAppliedBound:
+		regs, err = w.store.GetPoolRegistrationsEffectiveForEpoch(
+			w.pools, start, ended, snapshot, nil,
+		)
+	default:
+		require.Equal(w.t, snapshot, appliedSlot)
+		regs, err = w.store.GetPoolRegistrationsAppliedEffectiveForEpoch(
+			w.pools, start, ended, snapshot, nil,
+		)
 	}
-	regs, err := fn(w.pools, start, ended, snapshot, nil)
 	require.NoError(w.t, err)
 	out := map[string]uint{}
 	for _, reg := range regs {
@@ -307,13 +319,16 @@ func (w *poolCurrentWorkload) check(step int, op string) {
 	for _, start := range starts {
 		for _, ended := range endeds(start) {
 			for _, snapshot := range snapshots(start) {
-				require.Equal(
-					w.t,
-					w.effective(true, start, ended, snapshot),
-					w.effective(false, start, ended, snapshot),
-					"step %d (%s): epochStart=%d ended=%d snapshot=%d",
-					step, op, start, ended, snapshot,
-				)
+				for _, applied := range []uint64{noAppliedBound, snapshot} {
+					require.Equal(
+						w.t,
+						w.effective(true, start, ended, snapshot, applied),
+						w.effective(false, start, ended, snapshot, applied),
+						"step %d (%s): epochStart=%d ended=%d snapshot=%d"+
+							" applied=%d",
+						step, op, start, ended, snapshot, applied,
+					)
+				}
 			}
 		}
 	}

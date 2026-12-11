@@ -6240,7 +6240,7 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		}
 
 		history, err := poolRegistrationsBefore(
-			db, txn, pool, c.Operator, certSlot,
+			db, txn, pool, c.Operator, certSlot, tx.Slot,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -6294,7 +6294,11 @@ func poolCertificateSlot(
 
 // poolRegistrationsBefore returns the pool's registration in effect just
 // before slot, and the retirements filed before slot, for
-// poolRegistrationActiveEpoch. GetPool carries only the latest registration, which for a pool's newest
+// poolRegistrationActiveEpoch, counting only the certificates applied at or
+// before appliedSlot, the slot of the certificate's own transaction. A
+// certified closure applied after that transaction was not in the ledger when
+// the certificate applied, even when its context slot precedes slot. GetPool
+// carries only the latest registration, which for a pool's newest
 // certificate is that certificate itself, so an update would otherwise look
 // like a first registration.
 func poolRegistrationsBefore(
@@ -6303,13 +6307,14 @@ func poolRegistrationsBefore(
 	pool *models.Pool,
 	operator lcommon.PoolKeyHash,
 	slot uint64,
+	appliedSlot uint64,
 ) (*models.Pool, error) {
 	ret := &models.Pool{}
 	if pool == nil || slot == 0 {
 		return ret, nil
 	}
-	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
-		[]lcommon.PoolKeyHash{operator}, slot-1, txn.Metadata(),
+	registrations, err := db.Metadata().GetPoolRegistrationsAppliedAtSlot(
+		[]lcommon.PoolKeyHash{operator}, slot-1, appliedSlot, txn.Metadata(),
 	)
 	if err != nil {
 		return nil, err
@@ -6319,7 +6324,7 @@ func poolRegistrationsBefore(
 	// retirement would hide an earlier one that ended the registration
 	// this certificate follows.
 	retirements, err := db.Metadata().GetPoolRetirementsBeforeSlot(
-		pool.ID, slot, txn.Metadata(),
+		pool.ID, slot, appliedSlot, txn.Metadata(),
 	)
 	if err != nil {
 		return nil, err

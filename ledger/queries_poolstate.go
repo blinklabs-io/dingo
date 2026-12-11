@@ -124,13 +124,14 @@ func (ls *LedgerState) queryShelleyPoolState(
 	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
 
-	effective, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
-		keyHashes,
-		epoch.StartSlot,
-		epoch.EpochId,
-		slot,
-		txn,
-	)
+	effective, err := ls.ledgerDB().
+		GetPoolRegistrationsAppliedEffectiveForEpoch(
+			keyHashes,
+			epoch.StartSlot,
+			epoch.EpochId,
+			slot,
+			txn,
+		)
 	if err != nil {
 		return nil, err
 	}

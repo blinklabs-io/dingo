@@ -87,7 +87,7 @@ func (w *poolCurrentWorkload) oracle(
 	ret.active = true
 	regs, err := w.store.getPoolRegistrationsEffectiveForEpochFromHistory(
 		[]lcommon.PoolKeyHash{pkh}, epochStart, committeeEpoch,
-		math.MaxInt64, nil,
+		math.MaxInt64, noAppliedBound, nil,
 	)
 	require.NoError(w.t, err)
 	if len(regs) > 0 {
@@ -136,21 +136,30 @@ func (w *poolCurrentWorkload) checkStatus(step int, op string) (compared int) {
 		slots = append(slots, key[0], key[0]+1)
 	}
 	for _, slot := range slots {
-		for _, applied := range []bool{true, false} {
-			read := w.store.GetPoolRegistrationsAtSlot
-			if applied {
-				read = w.store.GetPoolRegistrationsAppliedAtSlot
+		// A bound past slot is the Blockfrost pool update read: the
+		// registrations in effect before a closure's context slot that were
+		// applied by its own, later, slot.
+		for _, appliedSlot := range []uint64{noAppliedBound, slot, slot + 300} {
+			var fast []models.PoolRegistration
+			var err error
+			if appliedSlot == noAppliedBound {
+				fast, err = w.store.GetPoolRegistrationsAtSlot(
+					w.pools, slot, nil,
+				)
+			} else {
+				fast, err = w.store.GetPoolRegistrationsAppliedAtSlot(
+					w.pools, slot, appliedSlot, nil,
+				)
 			}
-			fast, err := read(w.pools, slot, nil)
 			require.NoError(w.t, err)
 			history, err := w.store.getPoolRegistrationsAtSlotFromHistory(
-				w.pools, slot, applied, nil,
+				w.pools, slot, appliedSlot, nil,
 			)
 			require.NoError(w.t, err)
 			require.Equal(
 				w.t, registrationIDs(history), registrationIDs(fast),
-				"step %d (%s): registrations at slot %d (applied %t)",
-				step, op, slot, applied,
+				"step %d (%s): registrations at slot %d (applied by %d)",
+				step, op, slot, appliedSlot,
 			)
 		}
 	}

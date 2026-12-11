@@ -46,8 +46,8 @@ func (w *poolCurrentWorkload) answer(
 	history = w.store.poolCurrentHistoryPools.Load() - history0
 	require.Equal(
 		w.t,
-		w.effective(true, start, ended, snapshot),
-		w.effective(false, start, ended, snapshot),
+		w.effective(true, start, ended, snapshot, noAppliedBound),
+		w.effective(false, start, ended, snapshot, noAppliedBound),
 	)
 	slots = map[string]uint64{}
 	for _, reg := range regs {
