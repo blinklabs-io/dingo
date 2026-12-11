@@ -407,6 +407,20 @@ func (s *Set) PoolStateAt(pool []byte, slot uint64) (*ledger.PoolState, error) {
 	return decodePoolState(pool, v)
 }
 
+// PoolStateAtContext is PoolStateAt that returns ctx's error once ctx is
+// done, checking during its walk of the state journal.
+func (s *Set) PoolStateAtContext(
+	ctx context.Context,
+	pool []byte,
+	slot uint64,
+) (*ledger.PoolState, error) {
+	v, ok, err := s.store.RowAtContext(ctx, poolKey(pool), slot)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return decodePoolState(pool, v)
+}
+
 // PoolStates calls fn with every registered pool's state.
 func (s *Set) PoolStates(fn func(*ledger.PoolState) error) error {
 	return s.store.Rows([]byte{badgerutxo.PoolTag}, func(k, v []byte) error {

@@ -257,6 +257,7 @@ func TestTxIndexBackfillPersistsRowsAndProgressWithoutJournal(t *testing.T) {
 	require.NoError(t, set.MergeTxIndexBackfill(
 		[]ledger.TxIndexEntry{first},
 		progress,
+		0,
 	))
 	changed, err := set.TxHashesAfterSlot(nil, 0)
 	require.NoError(t, err)
@@ -280,7 +281,7 @@ func TestTxIndexBackfillPersistsRowsAndProgressWithoutJournal(t *testing.T) {
 	require.Positive(t, set.DataBytes())
 
 	progress.Complete = true
-	require.NoError(t, set.MergeTxIndexBackfill(nil, progress))
+	require.NoError(t, set.MergeTxIndexBackfill(nil, progress, 0))
 	gotProgress, err = set.TxIndexBackfillProgress()
 	require.NoError(t, err)
 	require.True(t, gotProgress.Complete)
@@ -310,6 +311,7 @@ func TestTxIndexBackfillPreservesLiveRowsAndRejectsConflictsAtomically(
 	require.NoError(t, set.MergeTxIndexBackfill(
 		[]ledger.TxIndexEntry{live},
 		firstProgress,
+		0,
 	))
 	gotLive, err := set.TxIndexEntry(liveHash)
 	require.NoError(t, err)
@@ -327,7 +329,7 @@ func TestTxIndexBackfillPreservesLiveRowsAndRejectsConflictsAtomically(
 			Type: 7, Valid: true,
 		},
 		conflict,
-	}, nextProgress)
+	}, nextProgress, 0)
 	require.ErrorIs(t, err, badgerutxo.ErrTxIndexBackfillConflict)
 
 	notCommitted, err := set.TxIndexEntry(newHash)
@@ -367,6 +369,7 @@ func TestTxIndexBackfillResetPreservesLiveRows(t *testing.T) {
 	require.NoError(t, set.MergeTxIndexBackfill(
 		[]ledger.TxIndexEntry{entry, live},
 		progress,
+		0,
 	))
 
 	require.NoError(t, set.ResetTxIndexBackfill())
@@ -397,6 +400,7 @@ func TestLiveTxIndexWriteTakesOwnershipFromBackfill(t *testing.T) {
 	require.NoError(t, set.MergeTxIndexBackfill(
 		[]ledger.TxIndexEntry{entry},
 		progress,
+		0,
 	))
 	require.NoError(t, set.ApplyLedgerChanges(
 		&point,
@@ -434,6 +438,7 @@ func TestLiveTxIndexOwnershipRollsBackToBackfill(t *testing.T) {
 	require.NoError(t, set.MergeTxIndexBackfill(
 		[]ledger.TxIndexEntry{entry},
 		progress,
+		0,
 	))
 	require.NoError(t, set.ApplyLedgerChanges(
 		&point,
@@ -456,7 +461,7 @@ func TestTxIndexBackfillRejectsStaleProgress(t *testing.T) {
 	progress := txIndexBackfillProgress(
 		5, 10, 4, 30, txIndexHash(0xf4), false,
 	)
-	require.NoError(t, set.MergeTxIndexBackfill(nil, progress))
+	require.NoError(t, set.MergeTxIndexBackfill(nil, progress, 0))
 
 	for name, stale := range map[string]ledger.TxIndexBackfillProgress{
 		"cursor moved backwards": txIndexBackfillProgress(
@@ -471,7 +476,7 @@ func TestTxIndexBackfillRejectsStaleProgress(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Error(t, set.MergeTxIndexBackfill(nil, stale))
+			require.Error(t, set.MergeTxIndexBackfill(nil, stale, 0))
 		})
 	}
 }

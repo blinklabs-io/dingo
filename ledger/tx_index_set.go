@@ -61,13 +61,37 @@ type TxIndexBackfillProgress struct {
 	Lineage  *TxIndexBackfillLineage
 }
 
+// ErrTxIndexBackfillStale reports a backfill merge that wrote nothing
+// because a rollback ran, or a concurrent write committed, after the caller
+// read the block. The caller reads the block again.
+var ErrTxIndexBackfillStale = errors.New(
+	"transaction index changed after the backfill read its block",
+)
+
+// TxIndexBackfillGuard is what a backfill reads before it reads a block: the
+// LedgerDB's rollback counter, which its merge must still find, and its tip.
+// The ledger has applied no block after the tip, and a backfill row for such
+// a block would make the ledger skip an endorser block's transactions as
+// already applied when it applies a block certifying it.
+type TxIndexBackfillGuard struct {
+	RollbackSeq uint64
+	Tip         ocommon.Point
+	HasTip      bool
+}
+
 // TxIndexBackfillWriter merges historical transaction locations into the
 // LedgerDB without replacing rows written by live ledger application.
 type TxIndexBackfillWriter interface {
 	TxIndexBackfillProgress() (*TxIndexBackfillProgress, error)
+	TxIndexBackfillGuard() (TxIndexBackfillGuard, error)
+	// MergeTxIndexBackfill writes entries only while the rollback counter is
+	// still rollbackSeq, read from TxIndexBackfillGuard before the block, and
+	// returns ErrTxIndexBackfillStale otherwise. A rollback removes the rows
+	// of blocks after its point.
 	MergeTxIndexBackfill(
 		entries []TxIndexEntry,
 		progress TxIndexBackfillProgress,
+		rollbackSeq uint64,
 	) error
 	// ResetTxIndexBackfill clears progress, then removes only rows owned by the
 	// historical worker. An interrupted reset remains unavailable and resumable.

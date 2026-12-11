@@ -165,6 +165,51 @@ func TestIndexedAddressPageOrder(t *testing.T) {
 // TestIndexedAddressPageFollowsLaterApplication checks that applying a
 // transaction after its output was stored moves the output to the applied
 // position.
+// TestIndexedAddressRefsMatchRowPage pins that the reference-only query
+// returns exactly the references of the full-row query, in the same order,
+// for both directions, offsets, limits and a keyset bound.
+func TestIndexedAddressRefsMatchRowPage(t *testing.T) {
+	t.Parallel()
+	fx := seedAddressOrderStore(t)
+	first, err := fx.store.GetUtxosByAddressWithOrdering(
+		&models.UtxoWithOrderingQuery{
+			IndexedExactAddress: fx.addr, Limit: 2, SkipAssets: true,
+		}, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, first, 2)
+	after := &models.UtxoOrderingCursor{
+		Slot:       first[1].TxSlot,
+		BlockIndex: first[1].TxBlockIndex,
+		TxId:       first[1].TxId,
+		OutputIdx:  first[1].OutputIdx,
+	}
+	for name, query := range map[string]models.UtxoWithOrderingQuery{
+		"all":        {},
+		"descending": {Descending: true},
+		"offset":     {Offset: 3, Limit: 4},
+		"desc limit": {Descending: true, Limit: 3, Offset: 1},
+		"past end":   {Offset: 50, Limit: 4},
+		"keyset":     {After: after, Limit: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			query.IndexedExactAddress = fx.addr
+			query.SkipAssets = true
+			rows, err := fx.store.GetUtxosByAddressWithOrdering(&query, nil)
+			require.NoError(t, err)
+			want := make([]models.UtxoId, len(rows))
+			for i, row := range rows {
+				want[i] = models.UtxoId{Hash: row.TxId, Idx: row.OutputIdx}
+			}
+			got, err := fx.store.GetUtxoRefsByAddressWithOrdering(&query, nil)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+	_, err = fx.store.GetUtxoRefsByAddressWithOrdering(nil, nil)
+	require.ErrorIs(t, err, models.ErrNilUtxoWithOrderingQuery)
+}
+
 func TestIndexedAddressPageFollowsLaterApplication(t *testing.T) {
 	t.Parallel()
 	fx := seedAddressOrderStore(t)

@@ -975,6 +975,15 @@ type UtxoStore interface {
 		types.Txn,
 	) ([]models.UtxoWithOrdering, error)
 
+	// GetUtxoRefsByAddressWithOrdering returns the references of the UTxOs
+	// GetUtxosByAddressWithOrdering would return for q, in the same order
+	// and under the same bounds, reading no value columns or assets. q must
+	// be non-nil.
+	GetUtxoRefsByAddressWithOrdering(
+		*models.UtxoWithOrderingQuery,
+		types.Txn,
+	) ([]models.UtxoId, error)
+
 	// GetUtxosWithHistory returns both live and spent UTxOs matching q,
 	// including their producing transaction position and producing/spending
 	// block hashes. Snapshot-imported outputs without a producing transaction

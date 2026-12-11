@@ -79,6 +79,11 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			ledgerList(vkeys),
 		), true, nil
 	}
+	if e, ok := errors.AsType[*eras.NoCostModelError](cause); ok {
+		if failure, ok := conwayCollectErrorsList([]error{e}); ok {
+			return failure, true, nil
+		}
+	}
 	if e, ok := errors.AsType[*eras.TranslationError](cause); ok {
 		if failure, ok := conwayCollectErrorsList([]error{e}); ok {
 			return failure, true, nil
@@ -87,11 +92,23 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 	if e, ok := errors.AsType[*eras.SupplementalDatumsError](cause); ok {
 		if rejected, ok := errorValue[lcommon.NotAllowedSupplementalDatumsError](e.Err); ok {
 			// The rejected datum hashes, then the accepted ones.
-			return conwayUtxowFailure(
+			supplemental := conwayUtxowFailure(
 				gledger.ConwayUtxowNotAllowedSupplementalDatums,
 				ledgerSet(datumHashItems(rejected.DatumHashes)),
 				ledgerSet(datumHashItems(e.Acceptable)),
-			), true, nil
+			)
+			// One UTXOW pass reports both datum failures, supplemental
+			// datums first, and ledger/eras attaches both to one error.
+			if u, ok := errors.AsType[*eras.UnspendableNoDatumHashError](cause); ok {
+				return ledgerFailures{
+					supplemental,
+					conwayUtxowFailure(
+						gledger.ConwayUtxowUnspendableUTxONoDatumHash,
+						ledgerSet(sortedTxIns(u.Inputs)),
+					),
+				}, true, nil
+			}
+			return supplemental, true, nil
 		}
 	}
 	if e, ok := errors.AsType[*eras.UnspendableNoDatumHashError](cause); ok {
@@ -705,6 +722,7 @@ func datumHashItems(hashes []lcommon.Blake2b256) []any {
 const (
 	conwayUtxosCollectErrors              = 1
 	collectErrorNoRedeemer                = 0
+	collectErrorNoCostModel               = 2
 	collectErrorBadTranslation            = 3
 	conwayContextBabbageContextError      = 8
 	conwayContextTreasuryDonation         = 14
@@ -714,10 +732,11 @@ const (
 )
 
 // conwayCollectErrorsList encodes the UTXOS CollectErrors the node reports,
-// one entry per *eras.NoRedeemerError or *eras.TranslationError in order. A
-// translation failure is a single BadTranslation, since
-// scriptsWithContextFromLedgerTxInfoWithResult (Alonzo/Plutus/Evaluate.hs)
-// builds no further script context once one has failed.
+// one entry per *eras.NoRedeemerError, *eras.NoCostModelError or
+// *eras.TranslationError in order. A translation failure is a single
+// BadTranslation, since scriptsWithContextFromLedgerTxInfoWithResult
+// (Alonzo/Plutus/Evaluate.hs) builds no further script context once one has
+// failed.
 func conwayCollectErrorsList(errs []error) (any, bool) {
 	entries := make([]any, 0, len(errs))
 	for _, err := range errs {
@@ -726,6 +745,11 @@ func conwayCollectErrorsList(errs []error) (any, bool) {
 				collectErrorNoRedeemer,
 				[]any{uint(e.Tag), e.Item},
 			})
+			continue
+		}
+		if e, ok := errors.AsType[*eras.NoCostModelError](err); ok {
+			// The Language, counted from 0 for PlutusV1.
+			entries = append(entries, []any{collectErrorNoCostModel, e.Language})
 			continue
 		}
 		e, ok := errors.AsType[*eras.TranslationError](err)

@@ -70,10 +70,19 @@ type DRepDepositAsOfReader interface {
 	) error
 }
 
-// PoolAsOfReader lists registered pool states as a rollback to slot would
-// leave them.
+// PoolAsOfReader reads registered pool states as a rollback to slot would
+// leave them, stopping with ctx's error once ctx is done.
 type PoolAsOfReader interface {
-	PoolStatesAt(slot uint64, fn func(*PoolState) error) error
+	PoolStatesAt(
+		ctx context.Context,
+		slot uint64,
+		fn func(*PoolState) error,
+	) error
+	PoolStateAtContext(
+		ctx context.Context,
+		pool []byte,
+		slot uint64,
+	) (*PoolState, error)
 }
 
 // PoolKeyAsOfReader names the pools whose state as of a slot may differ from
@@ -482,6 +491,7 @@ func (s stagingLedgerDB) GetPoolRegistrationsAtSlot(
 // retiringPoolsAt is GetRetiringPoolsAtSlot from the pool states as of slot:
 // the registered pools whose pending retirement is after currentEpoch.
 func (ls *LedgerState) retiringPoolsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	currentEpoch, slot uint64,
 ) ([]models.PoolRetiringRow, error) {
@@ -490,7 +500,7 @@ func (ls *LedgerState) retiringPoolsAt(
 		return nil, ls.unavailableAsOf("retiring pools")
 	}
 	out := []models.PoolRetiringRow{}
-	err := r.PoolStatesAt(slot, func(st *PoolState) error {
+	err := r.PoolStatesAt(ctx, slot, func(st *PoolState) error {
 		if st.RetiringEpoch != nil && *st.RetiringEpoch > currentEpoch {
 			out = append(out, models.PoolRetiringRow{
 				PoolKeyHash: bytes.Clone(st.Pool),
@@ -517,25 +527,53 @@ func (s stagingLedgerDB) GetRetiringPoolsAtSlot(
 		what:   fmt.Sprintf("retiring pools at slot %d", slot),
 		serves: func() bool { return s.ls.poolServing(txn) != nil },
 		fromSet: func() ([]models.PoolRetiringRow, error) {
-			return s.ls.retiringPoolsAt(txn, currentEpoch, slot)
+			return s.ls.retiringPoolsAt(
+				s.requestContext(), txn, currentEpoch, slot,
+			)
 		},
 	})
 }
 
 // poolDepositsAt is GetPoolDepositsHeldAtSlot from the pool states as of
-// slot.
+// slot. More than one pool is read in one walk of the set's state journal
+// after slot, which decodes every registered pool; one pool is read on its
+// own, which walks no more of the journal and decodes only that pool.
 func (ls *LedgerState) poolDepositsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	pools []lcommon.PoolKeyHash,
 	slot uint64,
 ) (map[string]uint64, error) {
+	// A set that is not a PoolAsOfReader reads each pool without ctx.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r := ls.poolReader(txn)
 	if r == nil {
 		return nil, ls.unavailableAsOf("pool deposits")
 	}
 	out := make(map[string]uint64, len(pools))
+	stateAt := r.PoolStateAt
+	if ah, ok := r.(PoolAsOfReader); ok {
+		if len(pools) > 1 {
+			wanted := make(map[string]struct{}, len(pools))
+			for _, pkh := range pools {
+				wanted[string(pkh[:])] = struct{}{}
+			}
+			err := ah.PoolStatesAt(ctx, slot, func(st *PoolState) error {
+				if _, ok := wanted[string(st.Pool)]; ok && st.DepositHeld != nil {
+					out[string(st.Pool)] = *st.DepositHeld
+				}
+				return nil
+			})
+			return out, err
+		}
+		stateAt = func(pool []byte, slot uint64) (*PoolState, error) {
+			return ah.PoolStateAtContext(ctx, pool, slot)
+		}
+	}
 	for _, pkh := range pools {
-		st, err := r.PoolStateAt(pkh[:], slot)
+		st, err := stateAt(pkh[:], slot)
 		if err != nil {
 			return nil, err
 		}
@@ -555,7 +593,7 @@ func (s stagingLedgerDB) GetPoolDepositsHeldAtSlot(
 		what:   fmt.Sprintf("pool deposits at slot %d", slot),
 		serves: func() bool { return s.ls.poolServing(txn) != nil },
 		fromSet: func() (map[string]uint64, error) {
-			return s.ls.poolDepositsAt(txn, pools, slot)
+			return s.ls.poolDepositsAt(s.requestContext(), txn, pools, slot)
 		},
 	})
 }

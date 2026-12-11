@@ -200,6 +200,9 @@ func conwayRuleFailureDetail(
 	if pp != nil && isCertificateDepositFailure(err) {
 		return &ProtocolVersionError{Major: pp.ProtocolVersion.Major, Err: err}
 	}
+	if _, ok := errors.AsType[lcommon.MissingCostModelError](err); ok {
+		return noCostModelDetail(err, tx, ls, pp)
+	}
 	if pp != nil && isTranslationFailure(err) {
 		return translationDetail(err, tx, ls, pp)
 	}
