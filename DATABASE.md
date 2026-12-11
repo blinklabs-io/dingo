@@ -10692,7 +10692,10 @@ page reaches the end of the address, and otherwise is reported as unknown, so
 the route omits its `X-Pagination-*` headers on a page short of the end.
 The page query drives from `utxo_address` and reads `idx_utxo_address_order`
 in order (ascending or descending) while filtering to live outputs, so it stops
-at the page bound instead of sorting the address's live set;
+at the page bound instead of sorting the address's live set. It selects only
+each output's producing transaction hash and output index
+(`GetUtxoRefsByAddressWithOrdering`), so the page reads no value columns, and
+the caller's later fetch by reference is the only read of the full rows.
 
 `TestIndexedAddressPageOrder` pins the order, including keyset and offset
 bounds. Spent outputs of the address stay in the index and are skipped, so a
