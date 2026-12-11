@@ -42,7 +42,7 @@ func govActionRefFromParts(
 		return GovActionRef{}, false, "params/cert_index must be integer"
 	}
 	hash, err := hex.DecodeString(txHash)
-	if err != nil || len(hash) != 32 {
+	if err != nil || len(hash) != 32 || hasUpperCaseHex(txHash) {
 		return GovActionRef{}, false, ""
 	}
 	parsed, err := strconv.ParseUint(index, 10, 32)
