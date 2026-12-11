@@ -287,6 +287,9 @@ func TestValidateTxConwayReportsCertificateFailuresInNodeOrder(t *testing.T) {
 					got = append(got, "StakePoolNotRegisteredOnKey")
 				case errors.As(failure, new(conway.CommitteeMemberLookupError)):
 					got = append(got, "CommitteeMemberLookup")
+				case isTxFixtureFailure(failure):
+				default:
+					t.Errorf("unexpected failure: %v", failure)
 				}
 			}
 			assert.Equal(t, tc.want, got)

@@ -23,6 +23,8 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -209,7 +211,7 @@ func TestValidateTxConwayReportsProposalFailuresInNodeOrder(t *testing.T) {
 				cbor.Tag{Number: 30, Content: []any{1, 2}},
 			},
 			ls: &mockCommitteeEpochState{
-				mockLedgerState: newMockLedgerState(),
+				mockLedgerState: committeeUpdateLedgerState(),
 				epoch:           5,
 			},
 			want: []string{
@@ -247,6 +249,9 @@ func TestValidateTxConwayReportsProposalFailuresInNodeOrder(t *testing.T) {
 					got = append(got, "ProposalDepositIncorrect")
 				case errors.As(failure, new(conway.ProposalReturnAccountDoesNotExistError)):
 					got = append(got, "ProposalReturnAccountDoesNotExist")
+				case isTxFixtureFailure(failure):
+				default:
+					t.Errorf("unexpected failure: %v", failure)
 				}
 			}
 			assert.Equal(t, tc.want, got)
@@ -337,6 +342,9 @@ func TestValidateTxConwayReportsFailuresOfSeveralProposalsInNodeOrder(t *testing
 					))
 				case errors.As(failure, new(conway.ProposalReturnAccountDoesNotExistError)):
 					got = append(got, "ProposalReturnAccountDoesNotExist")
+				case isTxFixtureFailure(failure):
+				default:
+					t.Errorf("unexpected failure: %v", failure)
 				}
 			}
 			assert.Equal(t, tc.want, got)
@@ -370,4 +378,25 @@ func TestFirstFailingPrefix_RunsLogarithmicallyManyPrefixes(t *testing.T) {
 	)
 	assert.False(t, ok)
 	assert.Zero(t, index)
+}
+
+// committeeUpdateLedgerState has empty governance purpose roots, so a
+// committee update with no previous action passes the roots check.
+func committeeUpdateLedgerState() *mockLedgerState {
+	ls := newMockLedgerState()
+	ls.governanceState = mockledger.NewLedgerStateBuilder().
+		WithGovPurposeRootsValue(&lcommon.GovPurposeRoots{}).
+		Build()
+	return ls
+}
+
+// isTxFixtureFailure reports the UTXO and UTXOW failures the minimal test
+// transactions always raise: their input is unknown, they do not balance,
+// the protocol parameters allow no size, and they carry no witnesses. The
+// ordering tests skip only these, so any other failure fails the test.
+func isTxFixtureFailure(err error) bool {
+	return errors.As(err, new(shelley.BadInputsUtxoError)) ||
+		errors.As(err, new(*ValueNotConservedError)) ||
+		errors.As(err, new(shelley.MaxTxSizeUtxoError)) ||
+		errors.As(err, new(*MissingVKeyWitnessesError))
 }
