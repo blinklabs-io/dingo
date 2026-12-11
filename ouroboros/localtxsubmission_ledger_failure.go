@@ -87,11 +87,23 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 	if e, ok := errors.AsType[*eras.SupplementalDatumsError](cause); ok {
 		if rejected, ok := errorValue[lcommon.NotAllowedSupplementalDatumsError](e.Err); ok {
 			// The rejected datum hashes, then the accepted ones.
-			return conwayUtxowFailure(
+			supplemental := conwayUtxowFailure(
 				gledger.ConwayUtxowNotAllowedSupplementalDatums,
 				ledgerSet(datumHashItems(rejected.DatumHashes)),
 				ledgerSet(datumHashItems(e.Acceptable)),
-			), true, nil
+			)
+			// One UTXOW pass reports both datum failures, supplemental
+			// datums first, and ledger/eras attaches both to one error.
+			if u, ok := errors.AsType[*eras.UnspendableNoDatumHashError](cause); ok {
+				return ledgerFailures{
+					supplemental,
+					conwayUtxowFailure(
+						gledger.ConwayUtxowUnspendableUTxONoDatumHash,
+						ledgerSet(sortedTxIns(u.Inputs)),
+					),
+				}, true, nil
+			}
+			return supplemental, true, nil
 		}
 	}
 	if e, ok := errors.AsType[*eras.UnspendableNoDatumHashError](cause); ok {

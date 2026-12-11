@@ -814,6 +814,49 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 	}
 }
 
+// A Plutus V1 or V2 spend of an output with no datum, beside a witness datum
+// nothing names, fails both datum checks of one UTXOW pass: the node reports
+// NotAllowedSupplementalDatums (12), then UnspendableUTxONoDatumHash (14).
+func TestLocalTxSubmissionRejectReason_ConwaySupplementalAndUnspendableWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	script := ledgerTestHash28(0x0e)
+	rejected := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x01}, 32))
+	input := ledgerTestTxIn(0x02, 0)
+	joined := errors.Join(
+		lcommon.MissingDatumForSpendingScriptError{
+			ScriptHash: lcommon.ScriptHash(script),
+			Input:      input,
+		},
+		lcommon.NotAllowedSupplementalDatumsError{
+			DatumHashes: []lcommon.Blake2b256{rejected},
+		},
+	)
+	cause := &eras.UnspendableNoDatumHashError{
+		Inputs: []lcommon.TransactionInput{input},
+		Err: &eras.SupplementalDatumsError{
+			Acceptable: []lcommon.Blake2b256{},
+			Err:        joined,
+		},
+	}
+	assert.Equal(
+		t,
+		ledgerTestExpectedWire(
+			t,
+			ledgerTestUtxow(
+				12,
+				ledgerTestSet(rejected[:]),
+				cbor.Tag{Number: 258, Content: []any{}},
+			),
+			ledgerTestUtxow(14, ledgerTestSet(ledgerTestTxInWire(0x02, 0))),
+		),
+		ledgerTestRejectionWire(t, fmt.Errorf(
+			"conway utxo validation rule 30: %w", cause,
+		)),
+	)
+}
+
 // UTXOS reports a script context that cannot be built as CollectErrors (1)
 // under UTXO's UtxosFailure (0): one BadTranslation (3), however many
 // redeemers' scripts cannot see the transaction, holding
