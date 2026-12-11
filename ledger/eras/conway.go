@@ -239,18 +239,9 @@ func ValidateTxConway(
 		if _, ok := errors.AsType[*TranslationError](detail); ok {
 			rank = collectErrorsRank()
 		}
-		failures = append(failures, rankedRuleFailure{
-			rank: rank,
-			err: fmt.Errorf(
-				"conway utxo validation rule %d: %w",
-				validationRule.index,
-				proposalDetail(
-					detail,
-					validationRule.validationFunc,
-					tx, slot, ls, pp,
-				),
-			),
-		})
+		failures = append(failures, conwayRuleFailures(
+			rank, validationRule, err, detail, tx, slot, ls, pp,
+		)...)
 	}
 	failures = missingRedeemerFailures(failures)
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {

@@ -15,11 +15,13 @@
 package eras
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -203,4 +205,91 @@ func TestConwayGovFailuresRankInNodeOrder(t *testing.T) {
 		got = append(got, err.Error())
 	}
 	assert.Equal(t, want, got)
+}
+
+// CERTS runs the certificates before the last one as a nested CERTS, then
+// the last one, so each level of nesting reverses the failures beneath it:
+// cardano-node 11.2.1 sends the last certificate's failures in reverse check
+// order, then every second certificate before it the same way, then the rest
+// from the first, each in check order (conwayCertsTransition in
+// Conway/Rules/Certs.hs).
+func TestValidateTxConwayReportsCertificateFailuresInNodeOrder(t *testing.T) {
+	t.Parallel()
+	keyHash := func(b byte) []byte { return bytes.Repeat([]byte{b}, 28) }
+	// Delegation to an unregistered pool.
+	delegation := []any{2, []any{0, keyHash(0x11)}, keyHash(0x12)}
+	// Registration with the wrong deposit.
+	registration := []any{7, []any{0, keyHash(0x13)}, 5}
+	// Retirement of an unregistered pool.
+	retirement := []any{4, keyHash(0x14), 100}
+	// Registration with the wrong deposit, delegating to an unregistered
+	// pool: DELEG checks the deposit before the delegatee.
+	registrationDelegation := []any{11, []any{0, keyHash(0x15)}, keyHash(0x16), 5}
+	// Hot key authorization, which needs committee state the mock lacks.
+	hotKeyAuthorization := []any{14, []any{0, keyHash(0x17)}, []any{0, keyHash(0x18)}}
+	tests := map[string]struct {
+		certs []any
+		want  []string
+	}{
+		"one certificate": {
+			certs: []any{registrationDelegation},
+			want:  []string{"DelegateToUnregisteredPool", "CertificateDepositIncorrect"},
+		},
+		"two certificates": {
+			certs: []any{registrationDelegation, retirement},
+			want: []string{
+				"StakePoolNotRegisteredOnKey",
+				"CertificateDepositIncorrect",
+				"DelegateToUnregisteredPool",
+			},
+		},
+		"three certificates": {
+			certs: []any{delegation, registration, retirement},
+			want: []string{
+				"StakePoolNotRegisteredOnKey",
+				"DelegateToUnregisteredPool",
+				"CertificateDepositIncorrect",
+			},
+		},
+		"four certificates": {
+			certs: []any{delegation, registration, retirement, hotKeyAuthorization},
+			want: []string{
+				"CommitteeMemberLookup",
+				"CertificateDepositIncorrect",
+				"DelegateToUnregisteredPool",
+				"StakePoolNotRegisteredOnKey",
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tx := rejectionTestTx(t, map[uint]any{
+				0: rejectionTestInputSet(rejectionTestInput(0x01)),
+				1: []any{},
+				2: uint64(200_000),
+				4: cbor.NewSetType(tc.certs, true),
+			})
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = 10
+			pp.KeyDeposit = 2
+			err := ValidateTxConway(tx, 0, newMockLedgerState(), pp)
+			joined, ok := err.(interface{ Unwrap() []error })
+			require.True(t, ok, "not a joined rejection: %v", err)
+			var got []string
+			for _, failure := range joined.Unwrap() {
+				switch {
+				case errors.As(failure, new(shelley.DelegateToUnregisteredPoolError)):
+					got = append(got, "DelegateToUnregisteredPool")
+				case errors.As(failure, new(conway.CertificateDepositIncorrectError)):
+					got = append(got, "CertificateDepositIncorrect")
+				case errors.As(failure, new(shelley.StakePoolNotRegisteredOnKeyError)):
+					got = append(got, "StakePoolNotRegisteredOnKey")
+				case errors.As(failure, new(conway.CommitteeMemberLookupError)):
+					got = append(got, "CommitteeMemberLookup")
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

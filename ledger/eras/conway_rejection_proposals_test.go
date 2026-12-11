@@ -17,6 +17,7 @@ package eras
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -126,7 +127,9 @@ func TestProposalDetail_NamesOffendingProposal(t *testing.T) {
 			cause := tc.rule(tx, 0, ls, pp)
 			require.Error(t, cause)
 			require.True(t, isProposalFailure(cause), cause.Error())
-			detail := proposalDetail(cause, tc.rule, tx, 0, ls, pp)
+			index, ok := offendingProposal(cause, tc.rule, tx, 0, ls, pp)
+			require.True(t, ok)
+			detail := proposalDetailAt(cause, tx, index)
 			var proposal *ProposalError
 			require.ErrorAs(t, detail, &proposal)
 			require.ErrorIs(t, detail, cause)
@@ -242,6 +245,96 @@ func TestValidateTxConwayReportsProposalFailuresInNodeOrder(t *testing.T) {
 					got = append(got, "NetworkIdMismatch")
 				case errors.As(failure, new(conway.ProposalDepositIncorrectError)):
 					got = append(got, "ProposalDepositIncorrect")
+				case errors.As(failure, new(conway.ProposalReturnAccountDoesNotExistError)):
+					got = append(got, "ProposalReturnAccountDoesNotExist")
+				}
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// GOV checks each proposal in full before the next, so with several
+// proposals cardano-node 11.2.1 sends the last proposal's failures first,
+// whichever checks find them.
+func TestValidateTxConwayReportsFailuresOfSeveralProposalsInNodeOrder(t *testing.T) {
+	t.Parallel()
+	const deposit = 100_000_000_000
+	procedure := func(deposit uint64, returnAccount []byte) cbor.RawMessage {
+		raw, err := cbor.Encode([]any{
+			deposit,
+			returnAccount,
+			[]any{6},
+			[]any{"https://example.com", bytes.Repeat([]byte{0x77}, 32)},
+		})
+		require.NoError(t, err)
+		return raw
+	}
+	network := func(b byte) string {
+		return fmt.Sprintf("NetworkIdMismatch %x", proposalTestAccount(0xe1, b))
+	}
+	tests := map[string]struct {
+		proposals []cbor.RawMessage
+		want      []string
+	}{
+		// The first proposal's return account names another network and is
+		// not registered; the second carries the wrong deposit.
+		"different checks": {
+			proposals: []cbor.RawMessage{
+				procedure(deposit, proposalTestAccount(0xe1, 0x02)),
+				procedure(deposit+1, proposalTestAccount(0xe0, 0x05)),
+			},
+			want: []string{
+				"ProposalDepositIncorrect 100000000001",
+				network(0x02),
+				"ProposalReturnAccountDoesNotExist",
+			},
+		},
+		// Both return accounts name another network.
+		"network mismatch in both": {
+			proposals: []cbor.RawMessage{
+				procedure(deposit, proposalTestAccount(0xe1, 0x02)),
+				procedure(deposit+1, proposalTestAccount(0xe1, 0x05)),
+			},
+			want: []string{
+				network(0x05),
+				"ProposalDepositIncorrect 100000000001",
+				network(0x02),
+				"ProposalReturnAccountDoesNotExist",
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tx := rejectionTestTx(t, map[uint]any{
+				0:  rejectionTestInputSet(rejectionTestInput(0x01)),
+				1:  []any{},
+				2:  uint64(200_000),
+				20: cbor.NewSetType(tc.proposals, true),
+			})
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = 10
+			pp.GovActionDeposit = deposit
+			err := ValidateTxConway(tx, 0, newMockLedgerState(), pp)
+			joined, ok := err.(interface{ Unwrap() []error })
+			require.True(t, ok, "not a joined rejection: %v", err)
+			var got []string
+			for _, failure := range joined.Unwrap() {
+				var network *ProposalNetworkError
+				var depositErr conway.ProposalDepositIncorrectError
+				switch {
+				case errors.As(failure, &network):
+					for _, proposal := range network.Proposals {
+						require.NotNil(t, proposal.ReturnAccount)
+						raw, err := proposal.ReturnAccount.Bytes()
+						require.NoError(t, err)
+						got = append(got, fmt.Sprintf("NetworkIdMismatch %x", raw))
+					}
+				case errors.As(failure, &depositErr):
+					got = append(got, fmt.Sprintf(
+						"ProposalDepositIncorrect %d", depositErr.Supplied,
+					))
 				case errors.As(failure, new(conway.ProposalReturnAccountDoesNotExistError)):
 					got = append(got, "ProposalReturnAccountDoesNotExist")
 				}

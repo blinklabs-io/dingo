@@ -41,6 +41,8 @@ type ProposalNetworkError struct {
 type ProposalNetworkAccounts struct {
 	ReturnAccount    *lcommon.Address
 	TreasuryAccounts []lcommon.Address
+	// index is the proposal's position in the transaction.
+	index int
 }
 
 func (e *ProposalNetworkError) Error() string { return e.Err.Error() }
@@ -73,11 +75,11 @@ func proposalNetworkDetail(
 	}
 	network := ls.NetworkId()
 	detail := &ProposalNetworkError{Network: network, Err: err}
-	for _, proposal := range tx.ProposalProcedures() {
+	for index, proposal := range tx.ProposalProcedures() {
 		if proposal == nil {
 			return err
 		}
-		var accounts ProposalNetworkAccounts
+		accounts := ProposalNetworkAccounts{index: index}
 		if account := proposal.RewardAccount(); account.NetworkId() != network {
 			accounts.ReturnAccount = &account
 		}
@@ -138,54 +140,98 @@ func (t proposalPrefixTx) ProposalProcedures() []lcommon.ProposalProcedure {
 	return t.proposals
 }
 
-// proposalDetail finds the proposal a failure is about. The rule stops at
-// the first offending proposal and does not name it, so the rule is rerun
-// on growing prefixes of the proposals: the first prefix that fails the same
-// way ends with it. Prefixes keep each proposal's view of the earlier ones,
-// which the ancestor and hard fork checks depend on.
-func proposalDetail(
+// proposalDetailAt attaches the proposal at index, as the transaction body
+// encodes it, to a failure about it.
+func proposalDetailAt(err error, tx lcommon.Transaction, index int) error {
+	proposals := tx.ProposalProcedures()
+	encoded := txBodyProposalProcedures(tx)
+	if len(encoded) != len(proposals) || index < 0 || index >= len(proposals) {
+		return err
+	}
+	var fields []cbor.RawMessage
+	if _, decodeErr := cbor.Decode(encoded[index], &fields); decodeErr != nil ||
+		len(fields) != 4 {
+		return err
+	}
+	detail := &ProposalError{
+		Proposal:  encoded[index],
+		GovAction: fields[2],
+		Err:       err,
+	}
+	if hardFork, ok := proposals[index].GovAction().(*lcommon.HardForkInitiationGovAction); ok &&
+		hardFork != nil {
+		detail.PrevActionId = hardFork.ActionId
+	}
+	return detail
+}
+
+// offendingProposal returns the index of the proposal a rule failure is
+// about. The rule stops at the first offending proposal and does not name
+// it, so the rule is rerun on growing prefixes of the proposals: the first
+// prefix that fails the same way ends with it. Prefixes keep each proposal's
+// view of the earlier ones, which the ancestor and hard fork checks depend
+// on.
+func offendingProposal(
 	err error,
 	rule lcommon.UtxoValidationRuleFunc,
 	tx lcommon.Transaction,
 	slot uint64,
 	ls lcommon.LedgerState,
 	pp lcommon.ProtocolParameters,
-) error {
-	if rule == nil || !isProposalFailure(err) {
-		return err
-	}
+) (int, bool) {
 	proposals := tx.ProposalProcedures()
-	encoded := txBodyProposalProcedures(tx)
-	if len(encoded) != len(proposals) {
-		return err
-	}
-	for idx := range proposals {
-		prefixErr := rule(
-			proposalPrefixTx{Transaction: tx, proposals: proposals[:idx+1]},
-			slot,
-			ls,
-			pp,
+	return firstFailingPrefix(err, len(proposals), func(n int) error {
+		return rule(
+			proposalPrefixTx{Transaction: tx, proposals: proposals[:n]},
+			slot, ls, pp,
 		)
-		if prefixErr == nil || prefixErr.Error() != err.Error() {
-			continue
-		}
-		var fields []cbor.RawMessage
-		if _, decodeErr := cbor.Decode(encoded[idx], &fields); decodeErr != nil ||
-			len(fields) != 4 {
-			return err
-		}
-		detail := &ProposalError{
-			Proposal:  encoded[idx],
-			GovAction: fields[2],
-			Err:       err,
-		}
-		if hardFork, ok := proposals[idx].GovAction().(*lcommon.HardForkInitiationGovAction); ok &&
-			hardFork != nil {
-			detail.PrevActionId = hardFork.ActionId
-		}
-		return detail
+	})
+}
+
+// certificatePrefixTx is a transaction whose certificates are cut to a
+// prefix of its own.
+type certificatePrefixTx struct {
+	lcommon.Transaction
+	certificates []lcommon.Certificate
+}
+
+func (t certificatePrefixTx) Certificates() []lcommon.Certificate {
+	return t.certificates
+}
+
+// offendingCertificate returns the index of the certificate a rule failure
+// is about, the way offendingProposal finds a proposal. Prefixes keep the
+// registrations and deregistrations of the earlier certificates.
+func offendingCertificate(
+	err error,
+	rule lcommon.UtxoValidationRuleFunc,
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) (int, bool) {
+	certificates := tx.Certificates()
+	return firstFailingPrefix(err, len(certificates), func(n int) error {
+		return rule(
+			certificatePrefixTx{Transaction: tx, certificates: certificates[:n]},
+			slot, ls, pp,
+		)
+	})
+}
+
+// firstFailingPrefix returns the index of the last item of the shortest
+// prefix of count items that fails with err.
+func firstFailingPrefix(err error, count int, run func(n int) error) (int, bool) {
+	if err == nil {
+		return 0, false
 	}
-	return err
+	for index := range count {
+		prefixErr := run(index + 1)
+		if prefixErr != nil && prefixErr.Error() == err.Error() {
+			return index, true
+		}
+	}
+	return 0, false
 }
 
 // txBodyProposalProcedures returns the transaction body's proposal
