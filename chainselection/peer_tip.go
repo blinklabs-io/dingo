@@ -47,6 +47,14 @@ type PeerChainTip struct {
 	// it as a peer implausibly far behind and skip it until its next
 	// MsgRollForward. Cleared by the first delivered header.
 	awaitingFirstHeader bool
+	// rollbackBlockUnknown marks a tracked peer whose latest rollback landed
+	// on a point outside its delivered-header history that the local chain
+	// could not supply a block number for, so ObservedTip carries the point
+	// with block number 0 meaning "unknown". Unlike awaitingFirstHeader the
+	// peer has delivered headers on this connection. Cleared by the next
+	// delivered header, a later rollback to a known block, or
+	// restoreRollbackBlockNumber.
+	rollbackBlockUnknown bool
 	// eagernessPaused counts AwaitEagernessLimit calls holding this peer's
 	// header stream at the Limit on Eagerness. Guarded by the selector mutex.
 	eagernessPaused int
@@ -182,6 +190,7 @@ func (p *PeerChainTip) UpdateTipWithObservedPraosView(
 	p.ObservedTip = observedTip
 	p.observedTipSet = true
 	p.awaitingFirstHeader = false
+	p.rollbackBlockUnknown = false
 	p.idling = false
 	p.VRFOutput = vrfOutput
 	p.PraosView = praosView
@@ -198,6 +207,7 @@ func (p *PeerChainTip) ApplyRollback(
 		return
 	}
 	p.trimAdmittedTipHistory(point)
+	p.rollbackBlockUnknown = false
 	previousObservedTip := p.ObservedTip
 	p.Tip = tip
 	p.ObservedTip = ochainsync.Tip{Point: clonePoint(point)}
@@ -228,6 +238,7 @@ func (p *PeerChainTip) ApplyRollback(
 			// point with a conservative zero block number instead of promoting
 			// the peer's untrusted advertised tip.
 			p.observedTipHistory = nil
+			p.rollbackBlockUnknown = true
 		}
 	}
 	p.VRFOutput = nil
@@ -284,6 +295,7 @@ func (p *PeerChainTip) restoreRollbackBlockNumber(
 		return
 	}
 	p.ObservedTip.BlockNumber = blockNumber
+	p.rollbackBlockUnknown = false
 	p.observedTipHistory = []ochainsync.Tip{cloneObservedTip(p.ObservedTip)}
 }
 
@@ -725,6 +737,13 @@ func (p *PeerChainTip) AwaitingFirstHeader() bool {
 		return false
 	}
 	return p.awaitingFirstHeader
+}
+
+// frontierUnknown reports whether SelectionTip carries a block number of 0 that
+// means "not known" rather than "at block 0": the peer is awaiting its first
+// header, or it rolled back to a point whose block number nothing could supply.
+func (p *PeerChainTip) frontierUnknown() bool {
+	return p != nil && (p.awaitingFirstHeader || p.rollbackBlockUnknown)
 }
 
 // Touch marks the peer as recently active without changing its advertised tip.

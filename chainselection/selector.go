@@ -3666,7 +3666,9 @@ func (cs *ChainSelector) isPeerSelectableWithBestKnownBlockLocked(
 	}
 	selectionTip := peerTip.SelectionTip()
 	// The two behind-filters below compare delivered block numbers. A peer
-	// registered from a rollback has not delivered a header yet, so its
+	// registered from a rollback has not delivered a header yet, and a tracked
+	// peer may roll back to a point whose block number the local chain cannot
+	// supply (a header queued ahead of the applied tip). Either way its
 	// delivered block number is 0 meaning "unknown", not "at block 0"; reading
 	// it as a block number would skip the peer until its next MsgRollForward,
 	// which is exactly the post-recycle chain-selection stall this exemption
@@ -3680,11 +3682,11 @@ func (cs *ChainSelector) isPeerSelectableWithBestKnownBlockLocked(
 	// advertisement passes this check, but it never becomes the selection
 	// frontier: selection compares the delivered block number, and each
 	// delivered header is bounded by checkPeerTipPlausibleLocked.
-	if peerTip.awaitingFirstHeader {
+	if peerTip.frontierUnknown() {
 		if cs.tipBlockFarBehindLocalLocked(peerTip.Tip.BlockNumber) {
 			if logSkip {
 				cs.config.Logger.Debug(
-					"skipping rollback-registered peer advertising a tip "+
+					"skipping unknown-frontier peer advertising a tip "+
 						"far behind local tip",
 					"connection_id", connId.String(),
 					"advertised_block_number", peerTip.Tip.BlockNumber,
