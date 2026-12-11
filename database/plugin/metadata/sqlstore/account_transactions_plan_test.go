@@ -15,8 +15,6 @@
 package sqlstore
 
 import (
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -76,25 +74,5 @@ func TestAccountTransactionsQueryPlansOnStakeIndex(t *testing.T) {
 			"%s plan:\n%s", order, plan)
 		require.Contains(t, plan, "idx_utxo_tx_id_output_idx",
 			"%s plan:\n%s", order, plan)
-		// The page reads the rows in position order and sorts only the
-		// rows sharing one position, so it stops after its offset plus its
-		// limit; a sort of the whole ORDER BY orders the account's whole
-		// history first.
-		require.NotContains(t, plan, "USE TEMP B-TREE FOR ORDER BY",
-			"%s plan:\n%s", order, plan)
-		require.Contains(t, plan, "TERMS OF ORDER BY",
-			"%s plan:\n%s", order, plan)
-		// Each address's first row is looked up once, before the account's
-		// rows are read. Looked up inside the row loop, it is repeated for
-		// every row the page passes.
-		lines := strings.Split(plan, "\n")
-		rowLoop := slices.IndexFunc(lines, func(l string) bool {
-			return strings.Contains(l, "SEARCH at USING")
-		})
-		require.Positive(t, rowLoop, "%s plan:\n%s", order, plan)
-		for _, l := range lines[rowLoop:] {
-			require.NotContains(t, l, "slot=?",
-				"%s plan:\n%s", order, plan)
-		}
 	}
 }

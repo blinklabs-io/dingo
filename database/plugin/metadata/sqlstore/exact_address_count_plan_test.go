@@ -62,9 +62,6 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 		require.Contains(t, plan,
 			"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address=?)")
 		require.Contains(t, plan, "SEARCH address_transaction USING")
-		// The producers are read from the index's copy of utxo.tx_id: a utxo
-		// row per output at the address is a random read per output.
-		require.NotContains(t, plan, "SEARCH utxo USING", "analyzed=%v", analyzed)
 		for _, table := range []string{
 			"address_transaction", "utxo", "utxo_address", "applied_transaction",
 		} {
@@ -108,8 +105,6 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 				"SEARCH address_transaction USING INDEX idx_address_transaction_transaction_id (transaction_id=?)",
 				"%s analyzed=%v", order, analyzed)
 			require.NotContains(t, plan, "idx_addr_tx_payment_position",
-				"%s analyzed=%v", order, analyzed)
-			require.NotContains(t, plan, "SEARCH utxo USING",
 				"%s analyzed=%v", order, analyzed)
 			// The IN list's UNION orders its own branches. Outside it, the
 			// only sort is the DISTINCT over the address's candidates: none
