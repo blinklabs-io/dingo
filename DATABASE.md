@@ -7195,7 +7195,8 @@ and a 100-row page of epoch 1500 (79,802 delegators) fell from 42 s to about
 0.3 s for the first page and 0.7 s for the last, and of epoch 520 from about
 2.3 s to 0.3-0.7 s. Epochs in the middle of the history, where both sides
 hold millions of spans, still take about 1-2 s.
-`TestEpochStakesSpanReadChoosesTheSmallerSide` pins the plans and
+`TestEpochStakesSpanReadChoosesTheSmallerSide` and
+`TestEpochStakesSpanReadCountsLongLivedSpans` pin the index the read names and
 `TestGetEpochStakesSlicedPagesKeepTheOrder` the order.
 
 Migration `reward-stake-input-span-pool-epoch-index` (identifier derived from

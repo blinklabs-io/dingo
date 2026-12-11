@@ -130,10 +130,11 @@ func TestGetEpochStakesSlicedPagesKeepTheOrder(t *testing.T) {
 }
 
 // TestEpochStakesSpanReadChoosesTheSmallerSide reads the first page of the
-// first and last delta epochs. Without statistics the planner reads every
-// span opened at or before the epoch, which for the newest epoch is the whole
-// table; that side only suits an epoch near the start of the history, and the
-// spans ending at or after the epoch suit the rest.
+// first and last delta epochs, where every stake changes each epoch. Spans
+// opened at or before the first epoch are a sixth of the table, so its count
+// and page name the first_epoch index; at the last epoch every span was opened
+// before it and only its own set ends at or after it, so they name the
+// last_epoch index. The page binds a rank run of the first slice alone.
 func TestEpochStakesSpanReadChoosesTheSmallerSide(t *testing.T) {
 	t.Parallel()
 	store, recorder := newRecordingSQLiteStore(t)
@@ -142,31 +143,38 @@ func TestEpochStakesSpanReadChoosesTheSmallerSide(t *testing.T) {
 			epoch, slicedStakeInputs(epoch), nil,
 		))
 	}
-	for epoch, side := range map[uint64]string{
-		1:                 "idx_reward_stake_input_span_first (first_epoch<?)",
-		slicedStakeEpochs: "idx_reward_stake_input_span_last_pool_first (last_epoch>?)",
+	for epoch, index := range map[uint64]string{
+		1:                 "idx_reward_stake_input_span_first",
+		slicedStakeEpochs: "idx_reward_stake_input_span_last_pool_first",
 	} {
 		start := len(recorder.snapshot())
 		_, _, err := store.GetEpochStakes(epoch, nil, 100, 0, nil)
 		require.NoError(t, err)
 		statements := recorder.snapshot()[start:]
 		args := recorder.boundArgs()[start:]
-		var read int
+		var count, page int
 		for i, query := range statements {
 			if !strings.Contains(query, "FROM reward_stake_input_span") ||
 				!strings.Contains(query, "last_epoch >= ?") || args[i] == nil {
 				continue
 			}
-			read++
-			if strings.HasPrefix(query, "SELECT pool_key_hash") {
-				// The page ranks only the first slice, not the epoch.
-				require.Contains(t, query, " LIMIT ? OFFSET ?) run", epoch)
-				require.Equal(t, []any{int64(epoch), int64(epoch), int64(epochStakeSliceSize), int64(0), int64(100)}, args[i], epoch)
+			require.Contains(t, query,
+				" FROM reward_stake_input_span INDEXED BY "+index+" WHERE ",
+				"epoch %d", epoch)
+			if strings.HasPrefix(query, "SELECT COUNT(*)") {
+				count++
+				continue
 			}
-			plan := explainQueryPlan(t, store, query, args[i]...)
-			require.Contains(t, plan, side, "epoch %d: %s\n%s", epoch, query, plan)
+			page++
+			// Epoch, epoch, the run of rank rows (one slice from rank 0),
+			// then the page within the run.
+			require.Equal(t, []any{
+				int64(epoch), int64(epoch),
+				int64(epochStakeSliceSize), int64(0), int64(100),
+			}, args[i], "epoch %d", epoch)
 		}
-		require.Equal(t, 2, read, "epoch %d: count and page reads", epoch)
+		require.Equal(t, 1, count, "epoch %d count reads", epoch)
+		require.Equal(t, 1, page, "epoch %d page reads", epoch)
 	}
 }
 
