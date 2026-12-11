@@ -223,3 +223,48 @@ func requireUnitStakeInputs(
 		require.Equal(t, dbtypes.Uint64(1), in.Stake)
 	}
 }
+
+// TestBoundaryStakePastSlotQueriesWalkTheJournalOnce bounds the journal walks
+// of the whole GetStakeDistribution2 and GetRewardInfoPools reconstructions at
+// a point behind the tip, not only of the LedgerDB reads they are built from.
+func TestBoundaryStakePastSlotQueriesWalkTheJournalOnce(t *testing.T) {
+	t.Parallel()
+
+	const accounts = 300
+	const bound = uint64(10 * accounts)
+	at := QueryPoint{Slot: 100, Hash: repeatedBytes(32, 0x0a)}
+
+	t.Run("stake distribution", func(t *testing.T) {
+		t.Parallel()
+		ls, _, visited := newPastBoundaryStakeLedger(t, accounts)
+		before := visited()
+		live, err := ls.liveStakeDistribution(t.Context(), at, nil)
+		require.NoError(t, err)
+		require.Len(t, live.pools, 1)
+		require.Equal(t, uint64(accounts), live.pools[0].stake)
+		require.LessOrEqual(t, visited()-before, bound,
+			"GetStakeDistribution2 behind the tip walked the journal once per account")
+	})
+
+	t.Run("reward info pools", func(t *testing.T) {
+		t.Parallel()
+		ls, _, visited := newPastBoundaryStakeLedger(t, accounts)
+		require.NoError(t, ls.rewardLikelihoodDB().SaveRewardLikelihoodState(
+			&models.RewardLikelihoodState{
+				Epoch: 0, RewardPot: 1, CapturedSlot: 40, BoundarySlot: 50,
+				Complete: true,
+			},
+			nil, nil,
+		))
+		before := visited()
+		state, err := ls.nonMyopicState(t.Context(), at, nil)
+		require.NoError(t, err)
+		// The balances as of the point are the seeded ones, not the tip's.
+		require.Len(t, state.credentialStake, accounts)
+		for _, stake := range state.credentialStake {
+			require.Equal(t, uint64(1), stake)
+		}
+		require.LessOrEqual(t, visited()-before, bound,
+			"GetRewardInfoPools behind the tip walked the journal once per account")
+	})
+}
