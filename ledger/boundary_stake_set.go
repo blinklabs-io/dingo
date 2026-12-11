@@ -336,17 +336,19 @@ type pastRead struct {
 
 // readPast reads the accounts of refs, and the reward credits pending on
 // them, as of slot in one walk of the set's state journal, for account and
-// reward to look up. Read one credential at a time, each walks the journal
-// after slot once, which is quadratic in the changes since slot: a point a few
-// hundred blocks behind the tip took minutes. A later read of the same slot
-// keeps the first one's credentials, which delegations reads for every
-// candidate before reward reads the delegated ones among them.
+// reward to look up; a read per credential would walk the journal once per
+// credential. A later read of the same slot keeps the first one's
+// credentials, which delegations reads for every candidate before reward reads
+// the delegated ones among them. It returns b.ctx's error once b.ctx is done.
 func (b *boundaryStake) readPast(
 	refs []models.StakeCredentialRef,
 	slot uint64,
 ) error {
 	if !b.past || b.pastReads[slot] != nil {
 		return nil
+	}
+	if err := b.ctx.Err(); err != nil {
+		return err
 	}
 	read := &pastRead{
 		accounts: make(map[string]*models.Account, len(refs)),
@@ -1163,15 +1165,19 @@ func (s stagingLedgerDB) GetEpochBoundaryActivePoolKeyHashes(
 		current: func() bool { return current },
 		serves:  func() bool { return s.ls.poolServing(txn) != nil },
 		fromSet: func() ([][]byte, error) {
-			return s.ls.boundaryActivePools(txn, slot, boundarySlot, !current)
+			return s.ls.boundaryActivePools(
+				s.requestContext(), txn, slot, boundarySlot, !current,
+			)
 		},
 	})
 }
 
 // boundaryActivePools is GetEpochBoundaryActivePoolKeyHashes from the pool
 // states: a registered pool whose pending retirement falls after the epoch
-// the snapshot compares against.
+// the snapshot compares against. A past read stops with ctx's error once ctx
+// is done.
 func (ls *LedgerState) boundaryActivePools(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	slot, boundary uint64,
 	past bool,
@@ -1213,7 +1219,7 @@ func (ls *LedgerState) boundaryActivePools(
 		}
 	}
 	if past {
-		err = r.(PoolAsOfReader).PoolStatesAt(slot, func(st *PoolState) error {
+		err = r.(PoolAsOfReader).PoolStatesAt(ctx, slot, func(st *PoolState) error {
 			keep(st)
 			return nil
 		})

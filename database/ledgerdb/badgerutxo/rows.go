@@ -834,6 +834,7 @@ func (s *Store) RowKeysChangedAfter(
 		it := txn.NewIterator(opts)
 		var tombstones [][]byte
 		for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
+			s.journalEntriesVisited.Add(1)
 			k := it.Item().Key()
 			if len(k) <= 9 {
 				continue
@@ -939,9 +940,9 @@ func (s *Store) RangeRowsVisited() uint64 {
 }
 
 // JournalEntriesVisited returns how many state journal entries the readers
-// of rows as of a past slot have stepped over since the store opened. It
-// exists to show that such a read walks the journal a bounded number of
-// times, not once per row it returns.
+// of rows as of a past slot, and RowKeysChangedAfter, have stepped over since
+// the store opened. It exists to show that such a read walks the journal a
+// bounded number of times, not once per row it returns.
 func (s *Store) JournalEntriesVisited() uint64 {
 	return s.journalEntriesVisited.Load()
 }

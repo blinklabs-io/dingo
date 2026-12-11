@@ -141,16 +141,88 @@ func TestBoundaryStakePastSlotStopsWhenCancelled(t *testing.T) {
 	for _, rewardRows := range []bool{true, false} {
 		t.Run(fmt.Sprintf("set read reward rows %t", rewardRows), func(t *testing.T) {
 			t.Parallel()
-			ls, pool, _ := newPastBoundaryStakeLedger(t, accounts)
+			ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
 			b, err := ls.boundaryStakeFor(cancelled(), nil, 100, 0, true)
 			require.NoError(t, err)
 			if !rewardRows {
 				b.rr = nil
 			}
+			before := visited()
 			_, err = b.inputs(poolSet([][]byte{pool}), 0, 0, nil)
+			require.Zero(t, visited()-before, "a cancelled read walked the journal")
 			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
+
+	// Cancelled during the walk that lists the candidate credentials, the
+	// read stops before it walks the journal again for their accounts.
+	t.Run("set read cancelled listing credentials", func(t *testing.T) {
+		t.Parallel()
+		ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		before := visited()
+		b, err := ls.boundaryStakeFor(cancelOnceWalking{
+			Context: ctx,
+			cancel:  cancel,
+			walking: func() bool { return visited() > before },
+		}, nil, 100, 0, true)
+		require.NoError(t, err)
+		b.rr = nil
+		_, err = b.inputs(poolSet([][]byte{pool}), 0, 0, nil)
+		// The journal after the slot holds one entry per account.
+		require.LessOrEqual(t, visited()-before, uint64(accounts),
+			"a read cancelled listing its credentials walked the journal again")
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+// TestBoundaryActivePoolsPastSlotStopsDuringTheWalk checks that the active
+// pool read GetStakeDistribution2 and GetRewardInfoPools make at a slot behind
+// the tip stops partway through its walk of the state journal when the query
+// is cancelled during it, not only when it is cancelled before the read.
+func TestBoundaryActivePoolsPastSlotStopsDuringTheWalk(t *testing.T) {
+	t.Parallel()
+
+	// The journal after the slot holds one entry per account, more than a
+	// walk visits between two checks of its context.
+	const accounts = 3000
+	ls, pool, visited := newPastBoundaryStakeLedger(t, accounts)
+	before := visited()
+	active, err := ls.ledgerDB().GetEpochBoundaryActivePoolKeyHashes(100, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{pool}, active)
+	full := visited() - before
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	before = visited()
+	walking := cancelOnceWalking{
+		Context: ctx,
+		cancel:  cancel,
+		walking: func() bool { return visited() > before },
+	}
+	_, err = ls.ledgerDBContext(walking).GetEpochBoundaryActivePoolKeyHashes(
+		100, 0, nil,
+	)
+	require.Less(t, visited()-before, full,
+		"an active pool read cancelled during its journal walk walked on")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// cancelOnceWalking is a context that is cancelled the first time it is
+// checked after walking reports that a journal walk has started.
+type cancelOnceWalking struct {
+	context.Context
+	cancel  context.CancelFunc
+	walking func() bool
+}
+
+func (c cancelOnceWalking) Err() error {
+	if c.walking() {
+		c.cancel()
+	}
+	return c.Context.Err()
 }
 
 // newPastBoundaryStakeLedger returns a ledger whose accounts all delegate to

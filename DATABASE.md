@@ -3921,10 +3921,10 @@ journals do not reach fails with `ErrLedgerStateAsOfUnavailable`. For a
 snapshot slot behind the tip, the accounts and pending credits of every
 credential a read needs are read in one walk of the state journal, not one
 walk per credential. `GetStakeDistribution`, `GetStakeDistribution2`,
-`GetRewardInfoPools` and the non-myopic member rewards query make these reads on a
-LedgerDB handle bound to the request (`LedgerState.ledgerDBContext`), so they
-stop with the request's context error once the request is cancelled, as it is
-when the client's connection closes.
+`GetRewardInfoPools` and the non-myopic member rewards query make these reads,
+and the active pool read, on a LedgerDB handle bound to the request
+(`LedgerState.ledgerDBContext`), so they stop with the request's context error
+once the request is cancelled, as it is when the client's connection closes.
 
 A block at the boundary slot follows the rollover that opens the epoch, and the
 journals cannot tell the rollover's changes at that slot from the block's.
@@ -4785,7 +4785,7 @@ a row's value before its first change after the slot, else its current value.
 rows uses `RowsAt`, `Store.RowsAtPrefixes` for the rows under several
 prefixes (no walk for no prefix), or `Store.AccountsAt` for every account,
 which walk it once; `Store.JournalEntriesVisited` counts the entries these
-reads step over.
+reads and `RowKeysChangedAfter` step over.
 `Store.StateReachesSlot(slot)` says whether that is exact: the UTxO journal
 reaches the slot, and `slot + 1` is at least `mjfloor`. A slot at or past the
 tip always is. The ledger checks it before and after reading, since pruning
@@ -4798,7 +4798,8 @@ slot in one pass, not the `l` links),
 `GetGovernanceVotesAtSlot` (the `V` rows of the proposal, soft-deleted ones
 left out), `GetPoolRegistrationsAtSlot` (the pool's `y` certificate events,
 which are never pruned), `GetRetiringPoolsAtSlot` and
-`GetPoolDepositsHeldAtSlot` (every `w` row read as of the slot in one pass) and
+`GetPoolDepositsHeldAtSlot` (for more than one pool every `w` row read as of
+the slot in one pass, for one pool its own row) and
 `GetAccountsByCredentialAtSlot` (the requested `c` rows, their reward
 output rows and the credited rounds, all read in one pass, which stops with
 the request's context error once the request is cancelled). The votes need no history rows

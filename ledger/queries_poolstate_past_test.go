@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
@@ -40,6 +41,77 @@ func TestQueryPoolState_PastPointWalksTheJournalOnce(t *testing.T) {
 	// pools*pools entries.
 	const bound = uint64(10 * pools)
 
+	ls, key, visited := newPastPoolStateLedger(t, pools)
+
+	before := visited()
+	got, err := ls.Query(t.Context(), poolStateQuery(nil), poolStateAt(130))
+	require.NoError(t, err)
+	n := visited() - before
+
+	wire, err := cbor.Encode(got)
+	require.NoError(t, err)
+	var wrapped []olocalstatequery.PoolStateResult
+	_, err = cbor.Decode(wire, &wrapped)
+	require.NoError(t, err)
+	require.Len(t, wrapped, 1)
+	// The deposits as of the point are the seeded ones, not the tip's.
+	want := make(map[gledger.Blake2b224]uint64, pools)
+	for i := range pools {
+		want[gledger.NewBlake2b224(key(i))] = 100
+	}
+	require.Equal(t, want, wrapped[0].Deposits)
+	require.LessOrEqual(t, n, bound,
+		"GetPoolState behind the tip walked the state journal once per pool")
+}
+
+// TestPoolDepositsAt_FewPoolsReadNoMoreThanEachPool checks that
+// GetPoolDepositsHeldAtSlot behind the tip reads no more of the state journal
+// for no pool or one pool than reading that pool's state does: the walk that
+// reads every pool state at once pays off only for more than one pool.
+func TestPoolDepositsAt_FewPoolsReadNoMoreThanEachPool(t *testing.T) {
+	t.Parallel()
+
+	ls, key, visited := newPastPoolStateLedger(t, 200)
+	set, ok := LiveSetOfForTest(ls.db)
+	require.True(t, ok)
+	r, ok := set.(interface {
+		PoolStateAt(pool []byte, slot uint64) (*PoolState, error)
+	})
+	require.True(t, ok)
+
+	before := visited()
+	held, err := ls.ledgerDB().GetPoolDepositsHeldAtSlot(nil, 130, nil)
+	require.NoError(t, err)
+	require.Empty(t, held)
+	require.Zero(t, visited()-before,
+		"deposits for no pool walked the state journal")
+
+	pool := key(0)
+	before = visited()
+	st, err := r.PoolStateAt(pool, 130)
+	require.NoError(t, err)
+	require.NotNil(t, st)
+	one := visited() - before
+	before = visited()
+	held, err = ls.ledgerDB().GetPoolDepositsHeldAtSlot(
+		[]lcommon.PoolKeyHash{lcommon.PoolKeyHash(lcommon.NewBlake2b224(pool))},
+		130, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{string(pool): 100}, held)
+	require.LessOrEqual(t, visited()-before, one,
+		"deposits for one pool walked more of the state journal than its state read")
+}
+
+// newPastPoolStateLedger returns a ledger with pools pools registered at slot
+// 5 with a deposit of 100 that is 300 from slot 150, the tip being slot 160,
+// the key of the i-th pool, and a counter of the state journal entries the
+// live set's reads visit.
+func newPastPoolStateLedger(
+	t *testing.T,
+	pools int,
+) (*LedgerState, func(int) []byte, func() uint64) {
+	t.Helper()
 	ls := newStakePoolStateLedger(t)
 	placeStakePoolStateTip(t, ls, 160)
 	seedBlockAtSlot(t, ls, 130, repeatedBytes(32, 130))
@@ -74,24 +146,6 @@ func TestQueryPoolState_PastPointWalksTheJournalOnce(t *testing.T) {
 	require.True(t, ok)
 	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
 	require.True(t, ok, "the set counts the journal entries it reads")
+	return ls, key, counter.JournalEntriesVisited
 
-	before := counter.JournalEntriesVisited()
-	got, err := ls.Query(t.Context(), poolStateQuery(nil), poolStateAt(130))
-	require.NoError(t, err)
-	n := counter.JournalEntriesVisited() - before
-
-	wire, err := cbor.Encode(got)
-	require.NoError(t, err)
-	var wrapped []olocalstatequery.PoolStateResult
-	_, err = cbor.Decode(wire, &wrapped)
-	require.NoError(t, err)
-	require.Len(t, wrapped, 1)
-	// The deposits as of the point are the seeded ones, not the tip's.
-	want := make(map[gledger.Blake2b224]uint64, pools)
-	for i := range pools {
-		want[gledger.NewBlake2b224(key(i))] = 100
-	}
-	require.Equal(t, want, wrapped[0].Deposits)
-	require.LessOrEqual(t, n, bound,
-		"GetPoolState behind the tip walked the state journal once per pool")
 }
