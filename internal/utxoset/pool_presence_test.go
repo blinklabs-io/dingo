@@ -83,14 +83,36 @@ func TestPoolStateKeepsRelayPortAndMetadataPresence(t *testing.T) {
 						Slot:  10,
 						State: ledger.PoolState{Pool: pool, Params: reg},
 					}},
+					PoolEvents: []ledger.PoolEventChange{{
+						Pool: pool,
+						Event: ledger.PoolEvent{
+							Slot:         10,
+							Position:     ledger.PoolEventPosition(0, 0),
+							Registration: reg,
+						},
+					}},
 				}))
+				checkReg := func(r *models.PoolRegistration) {
+					t.Helper()
+					require.NotNil(t, r)
+					require.NotNil(t, r.MetadataPresent)
+					require.Equal(t, metadata != nil, r.HasMetadata())
+					require.Len(t, r.Relays, 1)
+					require.NotNil(t, r.Relays[0].PortPresent)
+					require.Equal(t, port != nil, r.Relays[0].HasPort())
+				}
+				// The first read decodes the history rows; the second is
+				// served from the history memo's copies.
+				for range 2 {
+					events, err := set.PoolHistory(pool)
+					require.NoError(t, err)
+					require.Len(t, events, 1)
+					checkReg(events[0].Registration)
+				}
 				check := func(state *ledger.PoolState) {
 					t.Helper()
 					require.NotNil(t, state)
-					require.NotNil(t, state.Params)
-					require.Len(t, state.Params.Relays, 1)
-					require.Equal(t, port != nil, state.Params.Relays[0].HasPort())
-					require.Equal(t, metadata != nil, state.Params.HasMetadata())
+					checkReg(state.Params)
 				}
 				state, err := set.PoolState(pool)
 				require.NoError(t, err)

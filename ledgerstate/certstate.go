@@ -1943,6 +1943,8 @@ func parsePoolMetadata(
 		return err
 	}
 	if len(meta) == 0 {
+		absent := false
+		pool.MetadataPresent = &absent
 		return nil
 	}
 	if len(meta) == 1 {
@@ -1965,7 +1967,8 @@ func parsePoolMetadata(
 	}
 	pool.MetadataUrl = url
 	pool.MetadataHash = hash
-	pool.MetadataPresent = true
+	present := true
+	pool.MetadataPresent = &present
 	return nil
 }
 
