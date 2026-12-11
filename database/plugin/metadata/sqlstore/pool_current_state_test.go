@@ -305,30 +305,41 @@ func (w *poolCurrentWorkload) check(step int, op string) {
 	endeds := func(start uint64) []uint64 {
 		return []uint64{0, start / 1000, start/1000 + 3}
 	}
-	snapshots := func(start uint64) []uint64 {
-		return []uint64{start + 700, math.MaxInt64}
+	// Each bound is a snapshot slot and an applied slot: noAppliedBound is
+	// GetPoolRegistrationsEffectiveForEpoch, an applied slot equal to the
+	// snapshot is GetPoolRegistrationsAppliedEffectiveForEpoch.
+	type bound struct{ snapshot, applied uint64 }
+	bounds := func(start uint64) []bound {
+		return []bound{
+			{start + 700, noAppliedBound},
+			{start + 700, start + 700},
+			{math.MaxInt64, noAppliedBound},
+			{math.MaxInt64, math.MaxInt64},
+		}
 	}
 	if poolCurrentRaceBuild {
 		// The detector multiplies this SQL-only comparison about eighteen
-		// times and finds nothing in it: -race keeps the ended-epoch and
-		// snapshot bounds that decide a retirement and the window, one value
-		// of each, and the un-instrumented check job runs the full matrix.
+		// times and finds nothing in it: -race keeps the ended-epoch bound
+		// that decides a retirement and one snapshot and applied bound per
+		// start, taken in turn so both entry points and the applied bound
+		// still run, and the un-instrumented check job runs the full matrix.
 		endeds = func(start uint64) []uint64 { return []uint64{start/1000 + 3} }
-		snapshots = func(uint64) []uint64 { return []uint64{math.MaxInt64} }
 	}
-	for _, start := range starts {
+	for i, start := range starts {
+		bs := bounds(start)
+		if poolCurrentRaceBuild {
+			bs = []bound{bs[i%len(bs)]}
+		}
 		for _, ended := range endeds(start) {
-			for _, snapshot := range snapshots(start) {
-				for _, applied := range []uint64{noAppliedBound, snapshot} {
-					require.Equal(
-						w.t,
-						w.effective(true, start, ended, snapshot, applied),
-						w.effective(false, start, ended, snapshot, applied),
-						"step %d (%s): epochStart=%d ended=%d snapshot=%d"+
-							" applied=%d",
-						step, op, start, ended, snapshot, applied,
-					)
-				}
+			for _, b := range bs {
+				require.Equal(
+					w.t,
+					w.effective(true, start, ended, b.snapshot, b.applied),
+					w.effective(false, start, ended, b.snapshot, b.applied),
+					"step %d (%s): epochStart=%d ended=%d snapshot=%d"+
+						" applied=%d",
+					step, op, start, ended, b.snapshot, b.applied,
+				)
 			}
 		}
 	}

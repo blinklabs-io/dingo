@@ -562,7 +562,17 @@ func TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater(t *testing.T) {
 	require.Empty(t, decode(poolStateAt(130)).PState)
 	require.Contains(t, decode(QueryPoint{}).PState, id)
 
-	params := stakePoolParamsQuery(pool)
-	require.Equal(t, "81a0", runPoolStateHex(t, ls, params, poolStateAt(130)))
-	require.NotEqual(t, "81a0", runPoolStateHex(t, ls, params, QueryPoint{}))
+	params := func(at QueryPoint) map[gledger.PoolId][]cbor.RawMessage {
+		t.Helper()
+		got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), at)
+		require.NoError(t, err)
+		wrapped, ok := got.([]any)
+		require.True(t, ok)
+		require.Len(t, wrapped, 1)
+		return decodeReplyItem[map[gledger.PoolId][]cbor.RawMessage](
+			t, wrapped[0],
+		)
+	}
+	require.Empty(t, params(poolStateAt(130)))
+	require.Contains(t, params(QueryPoint{}), gledger.PoolId(id))
 }
