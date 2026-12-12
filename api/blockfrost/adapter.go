@@ -205,6 +205,8 @@ type NodeAdapter struct {
 	// epochActivity caches the block and transaction totals of epochs no
 	// rollback can reach.
 	epochActivity epochActivityCache
+	// epochStakeSlices caches the slice starts of settled stake snapshots.
+	epochStakeSlices epochStakeSliceCache
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
