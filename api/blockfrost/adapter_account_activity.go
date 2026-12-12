@@ -251,13 +251,20 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
 	if _, err := a.accountByCredential(
-		ctx, credentialTag, stakeKey, nil,
+		ctx, credentialTag, stakeKey, txn,
 	); err != nil {
 		return nil, 0, err
 	}
-
-	from, fromSatisfiable, err := a.resolveBlockRangeBound(ctx, params.From, true)
+	from, fromSatisfiable, err := a.resolveBlockRangeBound(
+		ctx, txn, params.From, true,
+	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"resolve account transactions from range: %w",
@@ -267,7 +274,9 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if !fromSatisfiable {
 		return []AccountTransactionInfo{}, 0, nil
 	}
-	to, toSatisfiable, err := a.resolveBlockRangeBound(ctx, params.To, false)
+	to, toSatisfiable, err := a.resolveBlockRangeBound(
+		ctx, txn, params.To, false,
+	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"resolve account transactions to range: %w",
@@ -279,14 +288,14 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	}
 
 	offset := (params.Pagination.Page - 1) * params.Pagination.Count
-	total, err := a.db().
+	total, err := db.
 		CountAddressTransactionsByCredential(
 			ctx,
 			credentialTag,
 			stakeKey,
 			from,
 			to,
-			nil,
+			txn,
 		)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -298,7 +307,7 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if offset >= total {
 		return []AccountTransactionInfo{}, total, nil
 	}
-	rows, err := a.db().
+	rows, err := db.
 		GetAddressTransactionsByCredential(
 			ctx,
 			credentialTag,
@@ -308,7 +317,7 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 			params.Pagination.Order,
 			from,
 			to,
-			nil,
+			txn,
 		)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -395,11 +404,18 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 //     block is used. If there is no preceding block, the range is empty.
 //     A bound beyond the latest block resolves to the latest block.
 //
+// The lookup runs in txn, which the caller also uses for the row queries the
+// bound filters, so both see one chain state across a rollback. A rollback
+// removes a block's metadata with its block index entry, so while the
+// IndexerDB tip names a block the ledger rolled back, the tip lookup fails
+// rather than resolving the bound on another chain.
+//
 // An explicit ":index" sub-position is honored only when the exact block
 // was found; a gap-fallback ignores it and defaults to the start (from)
 // or end (to) of the resolved block, since the requested index was
 // scoped to a block that does not exist.
 func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
+	txn *database.Txn,
 	pos *BlockRangePosition,
 	lower bool,
 ) (*models.AddressTransactionPosition, bool, error) {
@@ -409,11 +425,7 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Rollback() //nolint:errcheck
-
-	tip, err := db.GetTip(txn)
+	tip, err := a.db().GetTip(txn)
 	if err != nil {
 		return nil, false, fmt.Errorf("get chain tip for block range: %w", err)
 	}
@@ -440,7 +452,9 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 	bound := database.BlockNumberBound{
 		HighestID: tipID, HighestNumber: tip.BlockNumber, Resolved: true,
 	}
-	block, err := database.BlockNumberBoundaryTxn(ctx, txn, blockNumber, bound, lower)
+	block, err := database.BlockNumberBoundaryTxn(
+		ctx, txn, blockNumber, bound, lower,
+	)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, false, cancelErr
 	}
@@ -466,4 +480,17 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 			err,
 		)
 	}
+}
+
+// openRangeSnapshot opens the read snapshot a block-range listing resolves its
+// bounds and reads its rows in. The block store and the metadata store views
+// are fixed together, so a commit cannot land between them.
+func (a *NodeAdapter) openRangeSnapshot(
+	ctx context.Context,
+) (*database.Txn, error) {
+	txn, _, err := database.NewReadSnapshotContext(ctx, a.db())
+	if err != nil {
+		return nil, fmt.Errorf("open block range snapshot: %w", err)
+	}
+	return txn, nil
 }

@@ -4934,8 +4934,13 @@ func (a *NodeAdapter) AddressTransactions(
 		return nil, 0, err
 	}
 
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -4947,7 +4952,7 @@ func (a *NodeAdapter) AddressTransactions(
 		return []AddressTransactionInfo{}, 0, nil
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -4960,17 +4965,20 @@ func (a *NodeAdapter) AddressTransactions(
 	}
 
 	if isPaymentCred {
-		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
+		return a.paymentCredTransactions(
+			ctx, txn, addr, params.Pagination, from, to,
+		)
 	}
 	return a.exactAddressTransactions(
-		ctx, address, addr, params.Pagination, from, to,
+		ctx, txn, address, addr, params.Pagination, from, to,
 	)
 }
 
 // exactAddressTransactions pages the transactions of an exact address. Count
-// and page share one read transaction so they agree, and the page query is
-// skipped when the offset is at or past the total, since it can only return
-// no rows.
+// and page run in the caller's read transaction, the one that resolved the
+// range bounds, so they agree with each other and with those bounds. The page
+// query is skipped when the offset is at or past the total, since it can only
+// return no rows.
 //
 // The history is in a strict order, so a page nearer its far end is the same
 // rows as the page counted from that end in the opposite order, reversed.
@@ -4979,6 +4987,7 @@ func (a *NodeAdapter) AddressTransactions(
 // would otherwise read the whole history.
 func (a *NodeAdapter) exactAddressTransactions(
 	ctx context.Context,
+	txn *database.Txn,
 	address string,
 	addr lcommon.Address,
 	params PaginationParams,
@@ -4986,8 +4995,6 @@ func (a *NodeAdapter) exactAddressTransactions(
 	to *models.AddressTransactionPosition,
 ) ([]AddressTransactionInfo, int, error) {
 	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	total, err := db.CountTransactionsByAddress(ctx, addr, from, to, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -5031,17 +5038,18 @@ func (a *NodeAdapter) exactAddressTransactions(
 }
 
 // paymentCredTransactions pages the transactions of a bare payment
-// credential. Count and page share one read transaction so they agree.
+// credential. Count and page run in the caller's read transaction, the one
+// that resolved the range bounds, so they agree with each other and with those
+// bounds.
 func (a *NodeAdapter) paymentCredTransactions(
 	ctx context.Context,
+	txn *database.Txn,
 	addr lcommon.Address,
 	params PaginationParams,
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
 ) ([]AddressTransactionInfo, int, error) {
 	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	paymentKey := addr.PaymentKeyHash().Bytes()
 	total, err := db.CountTransactionsByPaymentKey(
 		ctx, paymentKey, from, to, txn,

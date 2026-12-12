@@ -1569,7 +1569,7 @@ func TestResolveBlockRangeUpperBoundInSparseChain(t *testing.T) {
 		BlockNumber: 3,
 	})
 
-	bound, ok, err := adapter.resolveBlockRangeBound(
+	bound, ok, err := adapter.resolveBoundInOwnTxn(
 		context.Background(), &BlockRangePosition{Block: 2}, false,
 	)
 	require.NoError(t, err)
@@ -1578,7 +1578,7 @@ func TestResolveBlockRangeUpperBoundInSparseChain(t *testing.T) {
 	require.Equal(t, uint64(10), bound.Slot)
 	require.Equal(t, uint32(math.MaxUint32), bound.TxIndex)
 
-	bound, ok, err = adapter.resolveBlockRangeBound(
+	bound, ok, err = adapter.resolveBoundInOwnTxn(
 		context.Background(), &BlockRangePosition{Block: 0}, false,
 	)
 	require.NoError(t, err)
