@@ -349,7 +349,8 @@ func removeRestoreRecoveryMarkers(dirs []string, operationID string) error {
 // process holds is removed at once, because its restore exited without
 // cleaning up. Every other unheld directory, and on Windows every directory,
 // is removed only once it is older than a week, since a recent one may belong
-// to another active operation.
+// to another active operation. On Unix, a directory owned by any user other
+// than the effective user is skipped, neither opened nor removed.
 func CleanStaleRestoreWorkDirs(parentDir string) error {
 	parent, err := os.OpenRoot(parentDir)
 	if err != nil {
