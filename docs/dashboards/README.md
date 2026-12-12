@@ -216,7 +216,7 @@ until activated:
 | `dingo_leader_next_slot` | Forging is enabled; absolute slot of the next scheduled leader slot, 0 when the cached schedules hold none |
 | `dingo_forge_slot_battle_outcomes_total` | Forging is enabled; `result="won"` or `"lost"` when a slot battle settles, a security parameter of blocks after it was detected, for the pool that forged the block |
 | `dingo_forge_remote_kes_signer_not_ready_total` | Forging is enabled; increments when the remote KES signer cannot be prepared ahead of a scheduled leader slot |
-| `dingo_database_size_bytes` | Database stores are initialized |
+| `dingo_database_size_bytes` | Database stores are initialized; one series per `store`: `blob`, `metadata`, `utxoset`, `utxoset_checkpoint`, and `immutable` (0 without chunk files). The `utxoset` figure is Badger's LSM plus value-log size |
 | `database_blob_*` | Badger blob store is active |
 | `dingo_metrics_leios_*` other than `dingo_metrics_leios_eb_wait_*` | Leios is active: the network is Musashi, `runMode` is `leios`, or the node starts in the Dijkstra era. The `eb_wait` series exist on every node and stay at zero without Leios |
 | `dingo_metrics_leios_forge_eb_*`, `dingo_forge_eb_*` | The node runs as a block producer. They exist at zero on every block producer, with or without Leios, and are absent on relays |
