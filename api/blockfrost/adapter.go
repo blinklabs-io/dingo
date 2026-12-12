@@ -7298,30 +7298,29 @@ func (a *NodeAdapter) transactionDeposit(
 		txn:          txn,
 		slot:         slot,
 		storedBefore: slot,
-		preceding:    bodiesAppliedBefore(earlierInBlock, tx),
+		preceding:    bodiesAppliedBefore(earlierInBlock),
 	})
 }
 
 // bodiesAppliedBefore returns the transaction bodies the ledger applies
-// before tx's own body: every level of the earlier transactions, then tx's
-// Dijkstra sub-transactions, each in ledger apply order.
+// before tx: every level of the earlier transactions, in ledger apply order.
 func bodiesAppliedBefore(
 	earlier []lcommon.Transaction,
-	tx lcommon.Transaction,
 ) []lcommon.Transaction {
-	var ret []lcommon.Transaction
+	ret := make([]lcommon.Transaction, 0, len(earlier))
 	for _, e := range earlier {
 		ret = append(ret, ledger.TransactionLevelsForApply(e)...)
 	}
-	levels := ledger.TransactionLevelsForApply(tx)
-	return append(ret, levels[:len(levels)-1]...)
+	return ret
 }
 
 // transactionDepositFrom nets the deposits tx pays against the refunds it
 // collects, under the rules of era eraID, an era ID rather than a block type,
 // with the protocol parameters stored in db. pools is the pool registration
-// state tx is validated against. The result is negative when the refunds
-// exceed the deposits.
+// state before tx. A Dijkstra transaction's sub-transactions have no /txs
+// entry of their own and the enclosing body balances the whole batch, so
+// every level counts, each seeing the state the levels before it left. The
+// result is negative when the refunds exceed the deposits.
 func (a *NodeAdapter) transactionDepositFrom(
 	db *database.Database,
 	ctx context.Context,
@@ -7365,14 +7364,38 @@ func (a *NodeAdapter) transactionDepositFrom(
 		return nil, err
 	}
 	total := new(big.Int)
-	for _, proposal := range tx.ProposalProcedures() {
+	for _, level := range ledger.TransactionLevelsForApply(tx) {
+		levelTotal, err := levelDeposit(era, pparams, level, stake, pools)
+		if err != nil {
+			if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
+				return new(big.Int), nil
+			}
+			return nil, err
+		}
+		total.Add(total, levelTotal)
+		pools.preceding = append(pools.preceding, level)
+	}
+	return total, nil
+}
+
+// levelDeposit nets the deposits one transaction level pays against the
+// refunds it collects, recording its stake registrations in stake.
+func levelDeposit(
+	era *eras.EraDesc,
+	pparams lcommon.ProtocolParameters,
+	level lcommon.Transaction,
+	stake *stakeDepositsBefore,
+	pools *poolStateBefore,
+) (*big.Int, error) {
+	total := new(big.Int)
+	for _, proposal := range level.ProposalProcedures() {
 		total.Add(total, new(big.Int).SetUint64(proposal.Deposit()))
 	}
 	// The ledger charges a pool registration's deposit at most once per pool
-	// in a transaction, and only when the pool is not registered before it;
+	// in a body, and only when the pool is not registered before it;
 	// re-registering a registered pool updates its parameters for free.
 	seenPools := make(map[lcommon.PoolKeyHash]struct{})
-	for _, cert := range tx.Certificates() {
+	for _, cert := range level.Certificates() {
 		// A pool retirement refunds its deposit at the epoch boundary that
 		// reaps the pool, not in the transaction.
 		switch c := cert.(type) {
@@ -7394,9 +7417,6 @@ func (a *NodeAdapter) transactionDepositFrom(
 		}
 		deposit, err := era.CertDepositFunc(cert, pparams)
 		if err != nil {
-			if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
-				return new(big.Int), nil
-			}
 			return nil, err
 		}
 		if cred, ok := stakeRegistrationCredential(cert); ok {

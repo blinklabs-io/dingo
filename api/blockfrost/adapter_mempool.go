@@ -181,7 +181,7 @@ func (a *NodeAdapter) mempoolDeposit(
 		txn:          txn,
 		slot:         slot,
 		storedBefore: math.MaxUint64,
-		preceding:    bodiesAppliedBefore(nil, tx),
+		preceding:    nil,
 	})
 }
 

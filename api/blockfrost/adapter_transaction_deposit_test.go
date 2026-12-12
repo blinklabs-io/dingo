@@ -451,9 +451,7 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 					db:           adapter.db(),
 					slot:         blockSlot,
 					storedBefore: blockSlot,
-					preceding: bodiesAppliedBefore(
-						txs[:len(txs)-1], txs[len(txs)-1],
-					),
+					preceding:    bodiesAppliedBefore(txs[:len(txs)-1]),
 				}
 				reg, retiring, err := state.PoolCurrentState(operator)
 				require.NoError(t, err)
@@ -467,7 +465,8 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 
 // A Dijkstra sub-transaction is applied before its enclosing body, so a pool
 // it registers is registered for the bodies after it in the block, including
-// the enclosing body itself.
+// the enclosing body itself. The enclosing transaction reports the deposits
+// of its sub-transactions.
 func TestNodeAdapterTransactionPoolDepositReplaysSubTransactions(
 	t *testing.T,
 ) {
@@ -518,17 +517,25 @@ func TestNodeAdapterTransactionPoolDepositReplaysSubTransactions(
 		name    string
 		earlier []lcommon.Transaction
 		tx      lcommon.Transaction
+		want    string
 	}{
 		{
 			name: "sub-transaction of an earlier transaction",
 			earlier: []lcommon.Transaction{
 				dijkstraTx(2, nil, registration),
 			},
-			tx: dijkstraTx(1, registration, nil),
+			tx:   dijkstraTx(1, registration, nil),
+			want: "0",
 		},
 		{
 			name: "sub-transaction of the transaction",
 			tx:   dijkstraTx(1, registration, registration),
+			want: strconv.FormatUint(depositTestPoolDeposit, 10),
+		},
+		{
+			name: "only a sub-transaction registers",
+			tx:   dijkstraTx(1, nil, registration),
+			want: strconv.FormatUint(depositTestPoolDeposit, 10),
 		},
 	}
 	for _, tc := range tests {
@@ -564,7 +571,7 @@ func TestNodeAdapterTransactionPoolDepositReplaysSubTransactions(
 				blockSlot, tc.earlier,
 			)
 			require.NoError(t, err)
-			require.Equal(t, "0", got.String())
+			require.Equal(t, tc.want, got.String())
 		})
 	}
 }
