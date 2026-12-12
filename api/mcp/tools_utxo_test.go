@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -111,7 +110,7 @@ func TestGetUtxosByAsset(t *testing.T) {
 	)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -350,7 +349,7 @@ func TestGetAssetInfo(t *testing.T) {
 	)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -583,7 +582,7 @@ func TestGetUtxosWithMetadataSchema(t *testing.T) {
 	)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)

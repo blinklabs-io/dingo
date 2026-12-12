@@ -36,8 +36,9 @@ type Server struct {
 	tls        apiconfig.EffectiveTLS
 	origins    []string
 	newSession func() session
-	// heartbeat is the WebSocket ping interval; zero selects the default.
-	heartbeat time.Duration
+	// heartbeat delivers the WebSocket ping ticks; nil selects a ticker at
+	// the default interval.
+	heartbeat <-chan time.Time
 	// maxRequestBytes bounds one JSON-RPC request, an HTTP body or a
 	// WebSocket message. Zero or less is unlimited; the provider default is
 	// DefaultMaxRequestBytes.
@@ -98,7 +99,7 @@ type transport struct {
 	handler    http.Handler
 	cancel     context.CancelFunc
 	newSession func() session
-	heartbeat  time.Duration
+	heartbeat  <-chan time.Time
 	// maxRequestBytes is Server.maxRequestBytes.
 	maxRequestBytes int64
 

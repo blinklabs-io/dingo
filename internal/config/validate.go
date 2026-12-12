@@ -313,7 +313,7 @@ func ValidateBarkEventSources(sources []BarkEventSource) []error {
 		if err != nil || u.Host == "" ||
 			(u.Scheme != "http" && u.Scheme != "https") {
 			errs = append(errs, fmt.Errorf(
-				"%s: url must be an http or https URL, got %q", key, src.URL,
+				"%s: url must be an http or https URL", key,
 			))
 		}
 	}

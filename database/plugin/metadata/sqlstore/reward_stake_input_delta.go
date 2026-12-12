@@ -449,7 +449,12 @@ WHERE first_epoch <= ? AND `
 		return nil, fmt.Errorf("read reward stake input delta set: %w", err)
 	}
 	defer rows.Close()
-	ret := make([]*models.RewardStakeInput, 0, mark.rowCount)
+	capacity := mark.rowCount
+	if lo != nil || hi != nil {
+		// The epoch mark counts all pools; a range often contains only one pool.
+		capacity = min(capacity, 1024)
+	}
+	ret := make([]*models.RewardStakeInput, 0, capacity)
 	for rows.Next() {
 		var id, tag int64
 		var stake string

@@ -54,6 +54,9 @@ const (
 	// logURLOrPath redacts HTTP(S) URL credentials while preserving an
 	// ordinary filesystem path byte for byte.
 	logURLOrPath
+	// logHTTPURL renders an HTTP(S) URL with its whole userinfo and its
+	// credential parameters removed. Any other shape is redacted.
+	logHTTPURL
 	// logHostOnly renders an HTTP(S) URL as scheme, host, and port only.
 	// The path is dropped as well as the credentials, because a mirror can
 	// carry a capability token in it. Any other shape is redacted.
@@ -94,7 +97,6 @@ var logURIConfigFields = []string{
 	"BarkBaseUrl",
 	"BarkBlockDownloadHosts",
 	"DatabaseLifecycle.SnapshotCloudDestination",
-	"KoiosParity.BaseURL",
 	"Mithril.AggregatorURL",
 	"Mithril.Server.ArtifactStore",
 	"Mithril.Server.PublicBaseURL",
@@ -116,8 +118,17 @@ var logEventSourcesConfigFields = []string{
 	"BarkEventSources",
 }
 
+// logURLOrPathConfigFields are Config field paths holding an HTTP(S) URL whose
+// userinfo is removed whole, because its username can itself be the
+// credential, or a filesystem path that is rendered as is.
 var logURLOrPathConfigFields = []string{
 	"ImmutableDbPath",
+}
+
+// logHTTPURLConfigFields are Config field paths that must hold an HTTP(S)
+// URL whose username can itself be the credential.
+var logHTTPURLConfigFields = []string{
+	"KoiosParity.BaseURL",
 }
 
 // logProviderConfigFields are Config field paths holding a plugin
@@ -431,6 +442,7 @@ var configLogClasses = sync.OnceValue(func() map[string]logClass {
 		logSecret:         logSecretConfigFields,
 		logURI:            logURIConfigFields,
 		logURLOrPath:      logURLOrPathConfigFields,
+		logHTTPURL:        logHTTPURLConfigFields,
 		logHostOnly:       logHostOnlyConfigFields,
 		logProviderConfig: logProviderConfigFields,
 		logSelectionMap:   logSelectionMapConfigFields,
@@ -605,6 +617,8 @@ func classedValue(v reflect.Value, class logClass) slog.Value {
 		return mappedValue(v, redactURICredentials, redactedValue)
 	case logURLOrPath:
 		return mappedValue(v, redactURLCredentialsOrPath, redactedValue)
+	case logHTTPURL:
+		return mappedValue(v, redactHTTPURLCredentials, redactedValue)
 	case logHostOnly:
 		return mappedValue(v, redactURLToHost, redactedValue)
 	case logPlain:
@@ -707,7 +721,7 @@ func eventSourcesValue(v reflect.Value) slog.Value {
 		attrs = append(attrs, slog.Group(
 			strconv.Itoa(i),
 			"name", src.Name,
-			"url", redactURICredentials(src.URL),
+			"url", redactHTTPURLCredentials(src.URL),
 			"eventTypes", src.EventTypes,
 			"originNodeIds", src.OriginNodeIDs,
 		))
@@ -860,7 +874,16 @@ func redactURICredentials(s string) string {
 	if s == "" {
 		return s
 	}
-	return redactURIUserinfo(redactCredentialParams(s))
+	redacted := redactURIUserinfo(redactCredentialParams(s))
+	// With no '@' there is no userinfo to cut the password from, so a
+	// password whose '@' was dropped sits where the port belongs. Database
+	// URLs that net/url rejects ("mysql://user:pw@tcp(db:3306)/x") are kept
+	// when they carry an '@', because everything before it is redacted.
+	if value := strings.TrimSpace(redacted); hasURLScheme(value) &&
+		userinfoEnd(value) < 0 && !parsesAsURL(value, false) {
+		return redactedPlaceholder
+	}
+	return redacted
 }
 
 // redactURLToHost reduces an HTTP(S) URL to scheme, host, and port. A value
@@ -879,6 +902,24 @@ func redactURLToHost(s string) string {
 	return u.Scheme + "://" + u.Host
 }
 
+// redactHTTPURLCredentials removes the whole userinfo and every credential
+// parameter from an HTTP(S) URL. Any other value is replaced rather than
+// echoed: it is not a value the field accepts, so no part of it is known to
+// be safe to log.
+func redactHTTPURLCredentials(s string) string {
+	if s == "" {
+		return s
+	}
+	value := strings.ToLower(strings.TrimSpace(s))
+	if !strings.HasPrefix(value, "http://") &&
+		!strings.HasPrefix(value, "https://") {
+		return redactedPlaceholder
+	}
+	// redactURLCredentialsOrPath replaces an HTTP(S) URL that does not
+	// parse once its credentials are removed.
+	return redactURLCredentialsOrPath(s)
+}
+
 func redactURLCredentialsOrPath(s string) string {
 	leading := len(s) - len(strings.TrimLeftFunc(s, unicode.IsSpace))
 	value := s[leading:]
@@ -886,26 +927,74 @@ func redactURLCredentialsOrPath(s string) string {
 		!strings.HasPrefix(strings.ToLower(value), "https://") {
 		return s
 	}
-	return s[:leading] + redactURLUserinfo(redactCredentialParams(value))
+	redacted := redactURLUserinfo(redactCredentialParams(value))
+	if !parsesAsURL(redacted, true) {
+		return redactedPlaceholder
+	}
+	return s[:leading] + redacted
 }
 
 // redactURLUserinfo removes the entire userinfo component. Unlike generic
 // database DSNs, an ImmutableDB URL's username can itself be a credential.
+// The userinfo ends at the last '@' after the scheme (see userinfoEnd).
 func redactURLUserinfo(s string) string {
 	start := strings.Index(s, "://")
 	if start < 0 {
 		return s
 	}
 	start += len("://")
-	end := len(s)
-	if i := strings.IndexAny(s[start:], "/?#"); i >= 0 {
-		end = start + i
-	}
-	at := strings.LastIndex(s[start:end], "@")
+	at := userinfoEnd(s[start:])
 	if at < 0 {
 		return s
 	}
 	return s[:start] + redactedPlaceholder + s[start+at:]
+}
+
+// userinfoEnd returns the index of the '@' that ends the userinfo in s, the
+// text after a URL's "://" or a whole schemeless DSN, or -1 when s has none.
+//
+// It is the last '@' in s, not the last one before the first '/', '?' or
+// '#'. An operator commonly leaves those bytes unencoded in a password, and
+// cutting the search at one of them leaves the '@' unreachable, so the whole
+// password would be logged. An '@' that belongs to a path or query instead
+// makes the host part of the redacted span: the log loses detail, never a
+// secret.
+func userinfoEnd(s string) int {
+	return strings.LastIndex(s, "@")
+}
+
+// hasURLScheme reports whether s begins with "scheme://".
+func hasURLScheme(s string) bool {
+	i := strings.Index(s, "://")
+	if i <= 0 || !isLowerByte(s[0]|0x20) {
+		return false
+	}
+	for j := 1; j < i; j++ {
+		b := s[j]
+		if !isKeyWordByte(b) && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// parsesAsURL reports whether s, a URL whose credentials were already
+// removed, parses as a hierarchical URL. With httpOnly it must also be an
+// absolute HTTP(S) URL naming a host. A value that fails is redacted whole
+// by its callers: net/url rejecting it means its authority holds something
+// other than a host and port -- "http://db:secret", a password whose '@'
+// was dropped, puts the password where the port belongs.
+func parsesAsURL(s string, httpOnly bool) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Opaque != "" {
+		return false
+	}
+	if !httpOnly {
+		return true
+	}
+	return u.Host != "" &&
+		(strings.EqualFold(u.Scheme, "http") ||
+			strings.EqualFold(u.Scheme, "https"))
 }
 
 // redactCredentialParams redacts the value of every credential-named
@@ -1120,11 +1209,7 @@ func redactURIUserinfo(s string) string {
 	if i := strings.Index(s, "://"); i >= 0 {
 		start = i + len("://")
 	}
-	end := len(s)
-	if i := strings.IndexAny(s[start:], "/?#"); i >= 0 {
-		end = start + i
-	}
-	at := strings.LastIndex(s[start:end], "@")
+	at := userinfoEnd(s[start:])
 	if at < 0 {
 		return s
 	}
@@ -1387,9 +1472,22 @@ var urlInTextPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 // RedactCredentialsInText removes credentials from every http(s) URL in
 // free text such as an error message: the whole userinfo component and the
 // value of each credential-named query or fragment parameter. Text outside
-// URLs is returned unchanged.
+// URLs is returned unchanged, unless a URL in it does not parse once its
+// credentials are removed. Then the whole text is replaced, because net/url
+// quotes the offending part of such a URL a second time in its error
+// (invalid port ":secret" after host), outside the URL itself.
 func RedactCredentialsInText(s string) string {
-	return urlInTextPattern.ReplaceAllStringFunc(s, func(u string) string {
-		return redactURLUserinfo(redactCredentialParams(u))
+	malformed := false
+	out := urlInTextPattern.ReplaceAllStringFunc(s, func(u string) string {
+		redacted := redactURLUserinfo(redactCredentialParams(u))
+		// Punctuation that follows a URL in prose is not part of it.
+		if !parsesAsURL(strings.TrimRight(redacted, `.,;:!?)]}\`), true) {
+			malformed = true
+		}
+		return redacted
 	})
+	if malformed {
+		return redactedPlaceholder
+	}
+	return out
 }

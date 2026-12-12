@@ -450,6 +450,25 @@ func TestValidateChainResourcesRejectsSharedSnapshotCloudDestination(
 			secondBase:  "s3://snapshots/shared/cardano/",
 		},
 		{
+			name:         "second destination nested in first",
+			firstBase:    "s3://snapshots/shared",
+			firstPrefix:  "cardano",
+			secondBase:   "s3://snapshots/shared/cardano/nested",
+			secondPrefix: "",
+		},
+		{
+			name:         "first destination nested in second",
+			firstBase:    "s3://snapshots/shared/cardano/nested",
+			firstPrefix:  "",
+			secondBase:   "s3://snapshots/shared",
+			secondPrefix: "cardano",
+		},
+		{
+			name:       "bucket root contains every destination",
+			firstBase:  "gcs://snapshots",
+			secondBase: "gcs://snapshots/other",
+		},
+		{
 			name:         "ignored URI fields and normalized path",
 			firstBase:    "s3://first:secret@snapshots/root//stage/..",
 			firstPrefix:  "cardano",
@@ -538,6 +557,11 @@ func TestValidateChainResourcesAllowsDistinctSnapshotCloudDestination(
 			name:       "path",
 			firstBase:  "s3://snapshots/first",
 			secondBase: "s3://snapshots/second",
+		},
+		{
+			name:       "sibling sharing a string prefix",
+			firstBase:  "s3://snapshots/first",
+			secondBase: "s3://snapshots/first2",
 		},
 	}
 	config := func(databasePath, base, prefix string) *Config {

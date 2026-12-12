@@ -1547,3 +1547,23 @@ func TestLoad_BarkMaxRequestBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBarkEventSourcesErrorsOmitTheURL(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-BARK-URL-SECRET"
+	for _, raw := range []string{
+		"ftp://dingo:" + secret + "@host.example",
+		"://dingo:" + secret + "@broken",
+		"https://host.example/%zz?api_key=" + secret,
+		secret,
+	} {
+		errs := ValidateBarkEventSources([]BarkEventSource{
+			{Name: "a", URL: raw},
+		})
+		require.NotEmpty(t, errs, "url %q must be rejected", raw)
+		for _, err := range errs {
+			assert.NotContains(t, err.Error(), secret)
+		}
+	}
+}

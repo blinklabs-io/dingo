@@ -15,6 +15,8 @@
 package sqlstore
 
 import (
+	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -162,4 +164,136 @@ func TestGetEpochStakesOrder(t *testing.T) {
 		keyCred(0), script,
 		keyCred(epochStakeSliceSize), keyCred(epochStakeSliceSize - 1),
 	}, keys(rows))
+}
+
+// sliceTestInputs is an epoch of more than two slices across three pools:
+// script and key credentials, a deregistered credential in each slice, and,
+// when sharedKey is set, one key credential delegated under two pools, which
+// only full rows can hold.
+func sliceTestInputs(epoch uint64, sharedKey bool) []*models.RewardStakeInput {
+	pools := [][]byte{
+		bytesRepeat(0xd1, 28), bytesRepeat(0xd2, 28), bytesRepeat(0xd3, 28),
+	}
+	var inputs []*models.RewardStakeInput
+	for n := range 2*epochStakeSliceSize + 517 {
+		key := bytesRepeat(0xd0, 28)
+		key[25], key[26], key[27] = byte(n>>16), byte(n>>8), byte(n)
+		inputs = append(inputs, &models.RewardStakeInput{
+			Epoch: epoch, CredentialTag: uint8(n % 7 / 6), StakingKey: key,
+			PoolKeyHash:  pools[(n+n/7)%len(pools)],
+			Stake:        types.Uint64(uint64(n) + 1),
+			Registered:   n%997 != 3,
+			CapturedSlot: epoch * 100, BoundarySlot: epoch*100 + 10,
+		})
+	}
+	if sharedKey {
+		shared := *inputs[1500]
+		shared.PoolKeyHash = pools[0]
+		if bytes.Equal(inputs[1500].PoolKeyHash, pools[0]) {
+			shared.PoolKeyHash = pools[1]
+		}
+		inputs = append(inputs, &shared)
+	}
+	return inputs
+}
+
+// TestPoolEpochStakesInSlicesMatchGetEpochStakes pins that a pool's page
+// read from the slice starts is the page GetEpochStakes returns, for full
+// rows and a delta set of an epoch spanning several slices.
+func TestPoolEpochStakesInSlicesMatchGetEpochStakes(t *testing.T) {
+	t.Parallel()
+	full := newManagementTestStore(t)
+	require.NoError(t, full.SaveRewardStakeInputs(sliceTestInputs(7, true), nil))
+	delta := newManagementTestStore(t)
+	require.NoError(t, delta.SaveRewardStakeInputSet(
+		7, sliceTestInputs(7, false), nil,
+	))
+	for name, store := range map[string]*Store{"full": full, "delta": delta} {
+		starts, err := store.GetEpochStakeSliceStarts(7, nil)
+		require.NoError(t, err, name)
+		_, epochTotal, err := store.GetEpochStakes(7, nil, 1, 0, nil)
+		require.NoError(t, err, name)
+		require.Len(t, starts,
+			(epochTotal+epochStakeSliceSize-1)/epochStakeSliceSize, name)
+		for _, pool := range [][]byte{
+			bytesRepeat(0xd1, 28), bytesRepeat(0xd2, 28),
+			bytesRepeat(0xd3, 28), bytesRepeat(0xd4, 28),
+		} {
+			_, poolTotal, err := store.GetEpochStakes(7, pool, 1, 0, nil)
+			require.NoError(t, err, name)
+			for _, page := range [][2]int{
+				{0, 0}, {2, 0}, {100, 0}, {7, 600}, {100, 640},
+				{100, 1300}, {3, poolTotal - 1}, {5, poolTotal}, {1, 1 << 30},
+				{2, -5}, {0, -5},
+			} {
+				msg := fmt.Sprintf("%s pool %x page %v", name, pool[0], page)
+				want, wantTotal, err := store.GetEpochStakes(
+					7, pool, page[0], page[1], nil,
+				)
+				require.NoError(t, err, msg)
+				got, gotTotal, err := store.GetPoolEpochStakesInSlices(
+					7, pool, starts, page[0], page[1], nil,
+				)
+				require.NoError(t, err, msg)
+				require.Equal(t, wantTotal, gotTotal, msg)
+				require.Equal(t, want, got, msg)
+			}
+		}
+	}
+}
+
+// TestGetEpochStakeSet covers the identity of each storage form: storing an
+// epoch's full rows again changes it, and an epoch with no rows has none.
+func TestGetEpochStakeSet(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	_, found, err := store.GetEpochStakeSet(7, nil)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	inputs := sliceTestInputs(7, false)[:20]
+	require.NoError(t, store.SaveRewardStakeInputs(inputs, nil))
+	first, found, err := store.GetEpochStakeSet(7, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.False(t, first.Delta)
+	// Input 3 is deregistered.
+	require.Equal(t, uint64(19), first.Rows)
+	require.Equal(t, uint64(700), first.CapturedSlot)
+	require.Equal(t, uint64(710), first.BoundarySlot)
+	require.NotZero(t, first.LastID)
+
+	require.NoError(t, store.DeleteRewardInputsForEpoch(7, nil))
+	require.NoError(t, store.SaveRewardStakeInputs(
+		sliceTestInputs(7, false)[:20], nil,
+	))
+	again, found, err := store.GetEpochStakeSet(7, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotEqual(t, first, again)
+
+	delta := newManagementTestStore(t)
+	require.NoError(t, delta.SaveRewardStakeInputSet(7, inputs, nil))
+	set, found, err := delta.GetEpochStakeSet(7, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, set.Delta)
+	require.NotZero(t, set.LastID)
+	require.Equal(t, uint64(700), set.CapturedSlot)
+	require.Equal(t, uint64(710), set.BoundarySlot)
+
+	// Storing the newest delta set again with the same slots and row count
+	// but one credential under another pool is a different set.
+	moved := sliceTestInputs(7, false)[:20]
+	moved[5].PoolKeyHash = bytesRepeat(0xd4, 28)
+	require.NoError(t, delta.DeleteRewardInputsForEpoch(7, nil))
+	require.NoError(t, delta.SaveRewardStakeInputSet(7, moved, nil))
+	again, found, err = delta.GetEpochStakeSet(7, nil)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, again.Delta)
+	require.Equal(t, set.Rows, again.Rows)
+	require.Equal(t, set.CapturedSlot, again.CapturedSlot)
+	require.Equal(t, set.BoundarySlot, again.BoundarySlot)
+	require.NotEqual(t, set, again)
 }

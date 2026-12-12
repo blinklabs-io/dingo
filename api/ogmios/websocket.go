@@ -18,13 +18,14 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-// defaultHeartbeat is the ping interval. A peer that answers nothing for
-// missedHeartbeats intervals is treated as disconnected.
+// defaultHeartbeat is the ping interval. A peer that sends no frame between
+// missedHeartbeats consecutive pings is treated as disconnected.
 const (
 	defaultHeartbeat = 30 * time.Second
 	missedHeartbeats = 3
@@ -62,19 +63,17 @@ func (t *transport) runWebSocket(
 	if s.release != nil {
 		defer s.release()
 	}
-	heartbeat := t.heartbeat
-	if heartbeat <= 0 {
-		heartbeat = defaultHeartbeat
-	}
 	if t.maxRequestBytes > 0 {
 		conn.SetReadLimit(t.maxRequestBytes)
 	}
-	// Any frame from the peer, including a pong, extends the deadline, so a
-	// silently dead connection fails the read and releases the session.
-	readWait := missedHeartbeats * heartbeat
-	_ = conn.SetReadDeadline(time.Now().Add(readWait))
+	// Any frame from the peer, including a pong, clears the count of pings
+	// sent since the peer last spoke, so a silently dead connection is
+	// dropped once missedHeartbeats pings have gone unanswered and its
+	// session is released.
+	var unanswered atomic.Int32
 	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(readWait))
+		unanswered.Store(0)
+		return nil
 	})
 
 	// Each protocol answers its requests in arrival order on its own worker,
@@ -128,7 +127,7 @@ func (t *transport) runWebSocket(
 			if err != nil {
 				return
 			}
-			_ = conn.SetReadDeadline(time.Now().Add(readWait))
+			unanswered.Store(0)
 			method := requestMethod(body)
 			if s.admit != nil && s.wellFormed(body) {
 				writeMu.Lock()
@@ -160,13 +159,21 @@ func (t *transport) runWebSocket(
 	pingDone := make(chan struct{})
 	go func() {
 		defer close(pingDone)
-		ticker := time.NewTicker(heartbeat)
-		defer ticker.Stop()
+		beats := t.heartbeat
+		if beats == nil {
+			ticker := time.NewTicker(defaultHeartbeat)
+			defer ticker.Stop()
+			beats = ticker.C
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-beats:
+				if unanswered.Add(1) > missedHeartbeats {
+					cancel()
+					return
+				}
 				err := conn.WriteControl(
 					websocket.PingMessage, nil, time.Now().Add(time.Second),
 				)

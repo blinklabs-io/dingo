@@ -634,11 +634,11 @@ func TestQueryHardForkEraHistory_OmitsAbsentEras(t *testing.T) {
 
 		start, ok := era[0].([]any)
 		require.True(t, ok, "entry %d start is not []any", i)
-		require.Len(t, start, 3, "entry %d start must be 3-tuple", i)
+		require.Len(t, start, 4, "entry %d start must be 4-tuple", i)
 
 		end, ok := era[1].([]any)
 		require.True(t, ok, "entry %d end is not []any", i)
-		require.Len(t, end, 3, "entry %d end must be 3-tuple", i)
+		require.Len(t, end, 4, "entry %d end must be 4-tuple", i)
 
 		params, ok := era[2].([]any)
 		require.True(t, ok, "entry %d params is not []any", i)
@@ -817,7 +817,7 @@ func testQueryHardForkEraHistoryAtEpochOverride(
 	require.Len(t, byronEra, 3)
 	byronEnd, ok := byronEra[1].([]any)
 	require.True(t, ok)
-	require.Len(t, byronEnd, 3, "EraEnd is [relTime, slot, epoch]")
+	require.Len(t, byronEnd, 4, "EraEnd is [relTime, slot, epoch, perasRound]")
 
 	endEpoch, ok := byronEnd[2].(uint64)
 	require.True(t, ok, "EraEnd epoch must be uint64, got %T", byronEnd[2])
@@ -1038,7 +1038,7 @@ func TestQueryHardForkEraHistory_TransitionImpossibleReturnsConfirmedEpochEnd(
 	era := eraList[0].([]any)
 	end, ok := era[1].([]any)
 	require.True(t, ok, "confirmed current-epoch end must be finite")
-	require.Len(t, end, 3)
+	require.Len(t, end, 4)
 	expectedEndTime := new(big.Int).SetUint64(
 		uint64(epochLen) * uint64(slotLenMs) * 1_000_000_000,
 	)
@@ -1057,6 +1057,7 @@ func TestQueryHardForkEraHistory_TransitionImpossibleReturnsConfirmedEpochEnd(
 		expectedEndTime.Uint64(),
 		uint64(epochStartSlot + uint64(epochLen)),
 		uint64(epochId + 1),
+		uint64(0),
 	}, decodedEra[1],
 		"confirmed current-epoch end must encode as a finite bound")
 }
@@ -2757,7 +2758,7 @@ func TestQueryHardForkEraHistory_TransitionKnown(t *testing.T) {
 
 	eraEnd, ok := lastEra[1].([]any)
 	require.True(t, ok, "EraEnd should be []any")
-	require.Len(t, eraEnd, 3, "EraEnd should be [relTime, slot, epoch]")
+	require.Len(t, eraEnd, 4, "EraEnd should be [relTime, slot, epoch, perasRound]")
 
 	actualSlot, ok := eraEnd[1].(uint64)
 	require.True(t, ok, "EraEnd slot should be uint64")

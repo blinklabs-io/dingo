@@ -31,9 +31,10 @@ file is only what isn't derivable.
 ## Testing
 
 - No `time.Sleep()` for sync. Use `internal/test/testutil/`:
-  - `WaitForCondition` / `require.Eventually` — 2–5s timeout, 5–10ms interval,
-    lock shared state inside the condition fn
-  - `RequireReceive` / `RequireNoReceive` for channel assertions
+  - `WaitForCondition` / `require.Eventually` — `testutil.AsyncWait` timeout,
+    5–10ms interval, lock shared state inside the condition fn
+  - `RequireReceive` / `RequireNoReceive` for channel assertions; a wait's
+    timeout is a failure bound only, never what makes the test pass
   - `context.WithTimeout` for graceful shutdown
 - Top-level tests call `t.Parallel()` in most packages, including every one that
   dominates the suite; new tests there should too. Keep a test sequential — with

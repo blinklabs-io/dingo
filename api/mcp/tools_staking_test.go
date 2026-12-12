@@ -21,8 +21,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"testing"
-	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -87,7 +87,7 @@ func TestGetPoolPerformance(t *testing.T) {
 	)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)

@@ -406,7 +406,7 @@ func TestWebSocketWaitingProtocolLeavesOthersServed(t *testing.T) {
 			conn.WriteMessage(websocket.TextMessage, []byte(request)),
 		)
 	}
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.AsyncWait)))
 	// Waking the first request races with answering the second, so the two
 	// replies arrive in either order.
 	replies := map[string]string{}
