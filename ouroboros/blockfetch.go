@@ -236,7 +236,7 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 				if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
 					return err
 				}
-				return o.rejectOversizedBlockRationals(blockType, raw)
+				return rejectOversizedBlockRationals(blockType, raw)
 			},
 		),
 		// RangeDoneFunc replaces BatchDoneFunc: with RequestPipelining
@@ -356,19 +356,16 @@ func blockWithinDeclaredSize(
 // whose decode cost is quadratic in its size, before any decoder runs. Peer
 // bytes are decoded before the body is compared with the header's body hash
 // and before the block is matched to a requested range, so this must run from
-// the pre-decode callback as well as ahead of dingo's own decode. Only the
-// Dijkstra wire format carries the raw width rule; a Conway-format block is
-// validated under Conway rules whatever version the ledger reports.
-func (o *Ouroboros) rejectOversizedBlockRationals(
-	blockType uint,
-	raw []byte,
-) error {
+// the pre-decode callback as well as ahead of dingo's own decode. The width
+// follows the block's wire format, never the local ledger's protocol version:
+// see rationalWidthForTxType.
+func rejectOversizedBlockRationals(blockType uint, raw []byte) error {
 	if blockType != gledger.BlockTypeDijkstra {
 		return nil
 	}
 	return safedecode.RejectOversizedRationals(
 		raw,
-		o.peerDecodeLimits(gledger.TxTypeDijkstra).rationalWidth,
+		rationalWidthForTxType(gledger.TxTypeDijkstra),
 	)
 }
 
@@ -387,7 +384,7 @@ func (o *Ouroboros) decodeBlockfetchBlock(
 	if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
 		return nil, err
 	}
-	if err := o.rejectOversizedBlockRationals(blockType, raw); err != nil {
+	if err := rejectOversizedBlockRationals(blockType, raw); err != nil {
 		return nil, err
 	}
 	defer func() {

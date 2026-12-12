@@ -72,12 +72,14 @@ func withLimits(t *testing.T, limits peerDecodeLimits) *Ouroboros {
 	return o
 }
 
-// From protocol version 12 the ledger requires each rational component of a
-// Dijkstra-format value to fit a Word64 as written, so peer bytes that break it
-// are refused before the quadratic decode, on both peer decode paths.
-func TestPeerDecodersRefuseWideRationalsFromVersion12(t *testing.T) {
+// The Dijkstra wire format requires each rational component to fit a Word64 as
+// written, so peer bytes that break it are refused before the quadratic decode
+// on both peer decode paths. The rule does not depend on the local ledger: a
+// node catching up to a chain already past the hard fork, or one with no
+// ledger at all as here, still applies it.
+func TestPeerDecodersRefuseWideRationalsInDijkstraFormat(t *testing.T) {
 	t.Parallel()
-	o := withLimits(t, peerDecodeLimits{rationalWidth: safedecode.Word64Bytes})
+	o := newMusashiOuroboros(t, nil)
 
 	t.Run("txsubmission", func(t *testing.T) {
 		t.Parallel()
@@ -96,12 +98,13 @@ func TestPeerDecodersRefuseWideRationalsFromVersion12(t *testing.T) {
 	})
 }
 
-// A network such as Musashi reports protocol version 12 while its early blocks
-// are Conway format, which the ledger validates under Conway rules. Those
-// accept a margin of 2^64/2^65, so the Word64 bound must not apply to them.
-func TestPeerDecodersAcceptWideRationalsInConwayFormatAtVersion12(t *testing.T) {
+// Conway rules bound the reduced rational, so a margin of 2^64/2^65 (nine-byte
+// components, reduced 1/2) is valid whatever protocol version the ledger
+// reports. That includes a network such as Musashi, which runs version 12
+// while its early blocks are still Conway format.
+func TestPeerDecodersAcceptWideRationalsInConwayFormat(t *testing.T) {
 	t.Parallel()
-	o := withLimits(t, peerDecodeLimits{rationalWidth: safedecode.Word64Bytes})
+	o := newMusashiOuroboros(t, nil)
 	two64 := append([]byte{0xc2, 0x49, 0x01}, make([]byte, 8)...)
 	two65 := append([]byte{0xc2, 0x49, 0x02}, make([]byte, 8)...)
 	margin := append(append([]byte{0xd8, 0x1e, 0x82}, two64...), two65...)
@@ -120,27 +123,6 @@ func TestPeerDecodersAcceptWideRationalsInConwayFormatAtVersion12(t *testing.T) 
 		_, err := o.decodeBlockfetchBlock(blockType, oversizedRationalPayload())
 		require.NotErrorIs(t, err, safedecode.ErrOversizedRational)
 	}
-}
-
-// Below protocol version 12 the ledger bounds the reduced rational, so a
-// margin of 2^64/2^65 (nine-byte components, reduced 1/2) is a valid
-// transaction and must still decode.
-func TestPeerDecodersAcceptWideRationalsBeforeVersion12(t *testing.T) {
-	t.Parallel()
-	o := withLimits(t, peerDecodeLimits{})
-	two64 := append([]byte{0xc2, 0x49, 0x01}, make([]byte, 8)...)
-	two65 := append([]byte{0xc2, 0x49, 0x02}, make([]byte, 8)...)
-	margin := append(append([]byte{0xd8, 0x1e, 0x82}, two64...), two65...)
-
-	tx, err := o.decodeTxsubmissionTx(
-		gledger.TxTypeConway,
-		conwayPoolRegistrationTx(t, margin),
-	)
-	require.NoError(t, err)
-	require.Len(t, tx.Certificates(), 1)
-
-	_, err = o.decodeBlockfetchBlock(gledger.TxTypeConway, oversizedRationalPayload())
-	require.NotErrorIs(t, err, safedecode.ErrOversizedRational)
 }
 
 // A transaction larger than the ledger's MaxTxSize is invalid whatever it
@@ -169,21 +151,14 @@ func rationalCbor(numerator byte, magnitude []byte) []byte {
 	return append(out, magnitude...)
 }
 
-func TestRationalWidthForVersion(t *testing.T) {
-	t.Parallel()
-	require.Zero(t, rationalWidthForVersion(10))
-	require.Zero(t, rationalWidthForVersion(11))
-	require.Equal(t, safedecode.Word64Bytes, rationalWidthForVersion(12))
-	require.Equal(t, safedecode.Word64Bytes, rationalWidthForVersion(13))
-}
-
 // The block-fetch client decodes a block before it matches the block to a
 // requested range, so the pre-decode callback is the only check that runs
 // ahead of that decode. It must refuse a wide rational in a Dijkstra block,
-// and only there.
+// with no ledger to report a protocol version, and admit the same bytes in a
+// Conway block.
 func TestBlockfetchPreDecodeRefusesWideRationals(t *testing.T) {
 	t.Parallel()
-	o := withLimits(t, peerDecodeLimits{rationalWidth: safedecode.Word64Bytes})
+	o := newMusashiOuroboros(t, nil)
 	cfg, err := blockfetch.NewConfig(o.blockfetchClientConnOpts()...)
 	require.NoError(t, err)
 	require.NotNil(t, cfg.BlockPreDecodeFunc)
@@ -196,10 +171,9 @@ func TestBlockfetchPreDecodeRefusesWideRationals(t *testing.T) {
 	err = preDecode(gledger.BlockTypeDijkstra, oversizedRationalPayload())
 	require.ErrorIs(t, err, safedecode.ErrOversizedRational)
 
-	require.NotErrorIs(
+	require.NoError(
 		t,
 		preDecode(gledger.BlockTypeConway, oversizedRationalPayload()),
-		safedecode.ErrOversizedRational,
 	)
 
 	atLimit := []byte{0x81, 0xd8, 0x1e, 0x82, 0x01, 0xc2, 0x48}
