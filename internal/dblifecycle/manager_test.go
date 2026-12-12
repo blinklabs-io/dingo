@@ -1920,7 +1920,7 @@ func TestManagerWarnsWhenCloudDestinationConfiguredWithoutPrefix(t *testing.T) {
 		SnapshotEnabled:          true,
 		SnapshotDir:              snapshotDir,
 		SnapshotEveryNEpochs:     1,
-		SnapshotCloudDestination: "managerfaketest://user:secret@bucket/prefix?token=private#fragment",
+		SnapshotCloudDestination: "managerfaketest://uri-user-sentinel:uri-password-sentinel@bucket/prefix?token=uri-token-sentinel#uri-fragment-sentinel",
 		SnapshotTrustKeyFile:     testSnapshotTrustKeyFile(t),
 	}, testManagerBlobPlugin, "sqlite", testDestinationRegistry, logger)
 	require.NoError(t, m.Start(context.Background()))
@@ -1932,7 +1932,14 @@ func TestManagerWarnsWhenCloudDestinationConfiguredWithoutPrefix(t *testing.T) {
 		"snapshotCloudDestinationPrefix",
 		"must warn when a cloud destination is configured without a distinguishing per-node prefix",
 	)
-	for _, secret := range []string{"user", "secret", "private", "fragment"} {
+	// Distinctive values: the log also carries temp paths, which can hold
+	// ordinary words such as "private" (macOS /private/tmp).
+	for _, secret := range []string{
+		"uri-user-sentinel",
+		"uri-password-sentinel",
+		"uri-token-sentinel",
+		"uri-fragment-sentinel",
+	} {
 		require.NotContains(t, logBuf.String(), secret)
 	}
 }
@@ -1990,7 +1997,7 @@ func TestManagerPruningKeepsLocalCopyUntilCloudDeleteSucceeds(t *testing.T) {
 	snapshotDir := t.TempDir()
 	cloudBackingDir := t.TempDir()
 	setFlakyDeleteCloudBackingDir(t, cloudBackingDir)
-	const cloudDest = "managerfaketest-flakydelete://user:secret@bucket/prefix?token=private#fragment"
+	const cloudDest = "managerfaketest-flakydelete://uri-user-sentinel:uri-password-sentinel@bucket/prefix?token=uri-token-sentinel#uri-fragment-sentinel"
 	cloudPrefixDir := filepath.Join(cloudBackingDir, "prefix")
 
 	m := dblifecycle.NewManager(db, eb, config.DatabaseLifecycleConfig{
@@ -2055,7 +2062,14 @@ func TestManagerPruningKeepsLocalCopyUntilCloudDeleteSucceeds(t *testing.T) {
 		"once the cloud outage clears, a later pruning pass must finish "+
 			"removing both the local and cloud copies of the retried epoch",
 	)
-	for _, secret := range []string{"user", "secret", "private", "fragment"} {
+	// Distinctive values: the log also carries temp paths, which can hold
+	// ordinary words such as "private" (macOS /private/tmp).
+	for _, secret := range []string{
+		"uri-user-sentinel",
+		"uri-password-sentinel",
+		"uri-token-sentinel",
+		"uri-fragment-sentinel",
+	} {
 		require.NotContains(t, logBuf.String(), secret)
 	}
 }

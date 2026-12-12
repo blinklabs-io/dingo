@@ -285,7 +285,16 @@ func (b *Blockfrost) handleLatestEpochParams(
 	w http.ResponseWriter,
 	_ *http.Request,
 ) {
-	info, err := b.node.CurrentProtocolParams()
+	var (
+		info ProtocolParamsInfo
+		body []byte
+		err  error
+	)
+	if encoder, ok := b.node.(latestProtocolParamsEncoder); ok {
+		body, err = encoder.LatestProtocolParamsJSON()
+	} else {
+		info, err = b.node.CurrentProtocolParams()
+	}
 	if err != nil {
 		// A Byron prefix carries no protocol parameters, which is an
 		// expected stage of a from-genesis sync rather than a node fault.
@@ -317,7 +326,21 @@ func (b *Blockfrost) handleLatestEpochParams(
 		)
 		return
 	}
+	if body != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(body); err != nil {
+			b.logger.Error("failed to write protocol params", "error", err)
+		}
+		return
+	}
 	writeJSON(w, http.StatusOK, protocolParamsResponse(info))
+}
+
+// latestProtocolParamsEncoder is implemented by a node that keeps the encoded
+// body of GET /epochs/latest/parameters between requests.
+type latestProtocolParamsEncoder interface {
+	LatestProtocolParamsJSON() ([]byte, error)
 }
 
 // handleEpochParams handles GET /api/v0/epochs/{number}/parameters and

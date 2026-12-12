@@ -277,8 +277,9 @@ func (s *Store) blockHashesInSlotRange(
 // idx_reward_stake_input_epoch_registered_id, whose key leads with its
 // equality terms, so it reads only matching index entries. A single pool's
 // count is served by the unique (epoch, pool_key_hash, credential_tag,
-// staking_key) index. Pages rank the whole epoch (see epochStakeOrderedPage),
-// so they sort every row of it.
+// staking_key) index. A pool's page ranks the whole epoch (see
+// epochStakeOrderedPage); an epoch-wide page ranks only the slices it touches
+// (epochStakeSlicesPage), though both read every row of the epoch.
 const epochStakesFrom = " FROM reward_stake_input" +
 	" WHERE epoch = ? AND registered = TRUE"
 
@@ -318,12 +319,13 @@ func (s *Store) GetEpochStakes(
 	if withPool {
 		args = append(args, poolKeyHash)
 	}
-	_, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	mark, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
 	if err != nil {
 		return nil, 0, err
 	}
 	countQuery, pageQuery := epochStakesCountQuery(withPool),
 		epochStakesPageQuery(withPool)
+	from := epochStakesFrom
 	if delta {
 		// The delta set of an epoch is the spans covering it.
 		args = []any{sqlEpoch, sqlEpoch}
@@ -332,6 +334,13 @@ func (s *Store) GetEpochStakes(
 		}
 		countQuery = epochStakeDeltaCountQuery(withPool)
 		pageQuery = epochStakeDeltaPageQuery(withPool)
+		if !withPool {
+			from, err = s.epochStakeSpanFrom(ctx, db, sqlEpoch, mark.rowCount)
+			if err != nil {
+				return nil, 0, err
+			}
+			countQuery = "SELECT COUNT(*)" + from
+		}
 	}
 	var total int
 	if err := db.QueryRowContext(
@@ -345,6 +354,11 @@ func (s *Store) GetEpochStakes(
 		return ret, total, nil
 	}
 	query, queryArgs := addLimitOffset(pageQuery, args, limit, offset)
+	if !withPool && limit > 0 {
+		query, queryArgs = epochStakeSlicesPage(
+			from, args, total, limit, max(offset, 0),
+		)
+	}
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("query epoch stakes: %w", err)

@@ -63,8 +63,9 @@ INSERT INTO pool_registration (
     certificate_id, registration_index, pool_id, added_slot,
     deposit_amount, deposit_held,
     leios_key_public, leios_key_possession_proof,
-    leios_key_registration_age_unknown, leios_key_registration_epoch
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    leios_key_registration_age_unknown, leios_key_registration_epoch,
+    metadata_present
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (pool_id, added_slot, certificate_id, registration_index) DO NOTHING
 RETURNING id`
 
@@ -73,7 +74,10 @@ RETURNING id`
 // the unique (pool, slot, certificate, registration index) key; a duplicate
 // returns the existing row ID. Synthetic imports use certificate zero and
 // stable indexes for current and staged parameters, so replay resolves each
-// row separately.
+// row separately. The one exception is metadata_present: a duplicate whose
+// metadataPresent is known records it on an existing row written before the
+// presence migration, whose flag is NULL, as both callers rewrite the row's
+// relays with their port presence. A known stored flag is never changed.
 func insertPoolRegistration(
 	ctx context.Context,
 	db queryer,
@@ -82,14 +86,26 @@ func insertPoolRegistration(
 	slot uint64,
 	certificateID uint,
 	registrationIndex uint,
+	metadataPresent *bool,
 ) (int64, error) {
 	id, err := queryReturnedID(ctx, db, poolRegistrationInsertSQL, values...)
-	if errors.Is(err, sql.ErrNoRows) {
-		return poolRegistrationID(
-			ctx, db, poolID, slot, certificateID, registrationIndex,
-		)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return id, err
 	}
-	return id, err
+	id, err = poolRegistrationID(
+		ctx, db, poolID, slot, certificateID, registrationIndex,
+	)
+	if err != nil || metadataPresent == nil {
+		return id, err
+	}
+	if _, err := db.ExecContext(ctx, `-- name: SetPoolRegistrationMetadataPresent :exec
+UPDATE pool_registration SET metadata_present = ?
+WHERE id = ? AND metadata_present IS NULL`,
+		*metadataPresent, id,
+	); err != nil {
+		return 0, fmt.Errorf("record pool registration metadata presence: %w", err)
+	}
+	return id, nil
 }
 
 // poolCertPosition is a pool certificate's position on the chain: the slot it
@@ -457,8 +473,10 @@ RETURNING id`,
 				nullBytes(registration.LeiosKeyPossessionProof),
 				registration.LeiosKeyRegistrationAgeUnknown,
 				registration.LeiosKeyRegistrationEpoch,
+				registration.MetadataPresent,
 			}, int64(registration.PoolID), registration.AddedSlot,
-				registration.CertificateID, registration.RegistrationIndex)
+				registration.CertificateID, registration.RegistrationIndex,
+				registration.MetadataPresent)
 			if err != nil {
 				return fmt.Errorf("import pool registration: %w", err)
 			}
@@ -503,8 +521,9 @@ INSERT INTO pool_registration_owner (
 				relay.PoolRegistrationID = registration.ID
 				relayID, err := queryReturnedID(ctx, db, `
 INSERT INTO pool_registration_relay (
-    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port
-) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port,
+    port_present
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
 					netIPValue(relay.Ipv4),
 					netIPValue(relay.Ipv6),
 					relay.Type,
@@ -512,6 +531,7 @@ INSERT INTO pool_registration_relay (
 					relay.PoolRegistrationID,
 					relay.PoolID,
 					relay.Port,
+					relay.PortPresent,
 				)
 				if err != nil {
 					return err
@@ -1749,6 +1769,33 @@ func (s *Store) CountPoolBlocksInSlotRange(
 	endSlot uint64,
 	txn types.Txn,
 ) (map[string]uint64, uint64, error) {
+	return s.countPoolBlocksInSlotRange(
+		poolKeyHashes, startSlot, endSlot, true, txn,
+	)
+}
+
+// CountPoolBlocksByPoolInSlotRange is CountPoolBlocksInSlotRange without the
+// network-wide total, which over a pool's lifetime ranges the slot index
+// across every block.
+func (s *Store) CountPoolBlocksByPoolInSlotRange(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	startSlot uint64,
+	endSlot uint64,
+	txn types.Txn,
+) (map[string]uint64, error) {
+	counts, _, err := s.countPoolBlocksInSlotRange(
+		poolKeyHashes, startSlot, endSlot, false, txn,
+	)
+	return counts, err
+}
+
+func (s *Store) countPoolBlocksInSlotRange(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	startSlot uint64,
+	endSlot uint64,
+	withTotal bool,
+	txn types.Txn,
+) (map[string]uint64, uint64, error) {
 	counts := make(map[string]uint64, len(poolKeyHashes))
 	for _, poolKeyHash := range poolKeyHashes {
 		counts[string(poolKeyHash.Bytes())] = 0
@@ -1768,13 +1815,15 @@ func (s *Store) CountPoolBlocksInSlotRange(
 		return counts, 0, nil
 	}
 	var total int64
-	if err := db.QueryRowContext(ctx, `
+	if withTotal {
+		if err := db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM pool_opcert_sequence
 WHERE slot >= ? AND slot <= ?`,
-		startSlot,
-		endSlot,
-	).Scan(&total); err != nil {
-		return nil, 0, err
+			startSlot,
+			endSlot,
+		).Scan(&total); err != nil {
+			return nil, 0, err
+		}
 	}
 	if len(poolKeyHashes) == 0 {
 		return counts, uint64(total), nil
@@ -3127,15 +3176,15 @@ WHERE account.active = TRUE AND `+liveUtxo+`
 
 // getPoolRegistrationsAtSlotFromHistory ranks the certificate history of every
 // requested pool. It is the definition of the result:
-// GetPoolRegistrationsAtSlot and GetPoolRegistrationsAppliedAtSlot answer
-// from pool_current_state wherever that provably gives the same answer and
-// call this for the rest. With applied set, a certificate also needs its
-// added slot at or before slot: a Leios closure's certificate takes effect at
-// its context slot but is not in the ledger before the slot it was applied at.
+// GetPoolRegistrationsAppliedAtSlot answers from pool_current_state wherever
+// that provably gives the same answer and calls this for the rest. A certificate also needs its added slot at or
+// before appliedSlot, unless that is noAppliedBound: a Leios closure's
+// certificate takes effect at its context slot but is not in the ledger
+// before the slot it was applied at.
 func (s *Store) getPoolRegistrationsAtSlotFromHistory(
 	poolKeyHashes []lcommon.PoolKeyHash,
 	slot uint64,
-	applied bool,
+	appliedSlot uint64,
 	txn types.Txn,
 ) ([]models.PoolRegistration, error) {
 	ret := []models.PoolRegistration{}
@@ -3154,9 +3203,9 @@ func (s *Store) getPoolRegistrationsAtSlotFromHistory(
 		}
 		args = append(args, slot)
 		appliedFilter := ""
-		if applied {
+		if appliedSlot != noAppliedBound {
 			appliedFilter = " AND pr.added_slot <= ?"
-			args = append(args, slot)
+			args = append(args, appliedSlot)
 		}
 		rows, err := db.QueryContext(ctx, `
 WITH ranked AS (
@@ -3184,7 +3233,8 @@ SELECT pr.margin, pr.metadata_url, pr.vrf_key_hash, pr.pool_key_hash,
        pr.leios_key_possession_proof,
        pr.leios_key_registration_age_unknown,
        pr.leios_key_registration_epoch,
-       pr.registration_index
+       pr.registration_index,
+       pr.metadata_present
 FROM ranked r
 JOIN pool_registration pr ON pr.id = r.id
 WHERE r.rn = 1`,
@@ -3192,7 +3242,7 @@ WHERE r.rn = 1`,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"GetPoolRegistrationsAtSlot: query registrations: %w",
+				"GetPoolRegistrationsAppliedAtSlot: query registrations: %w",
 				err,
 			)
 		}
@@ -3225,11 +3275,14 @@ WHERE r.rn = 1`,
 // history of every requested pool. It is the definition of the result:
 // GetPoolRegistrationsEffectiveForEpoch answers from pool_current_state
 // wherever that provably gives the same answer and calls this for the rest.
+// Only the certificates added at or before appliedSlot count, unless that is
+// noAppliedBound.
 func (s *Store) getPoolRegistrationsEffectiveForEpochFromHistory(
 	poolKeyHashes []lcommon.PoolKeyHash,
 	epochStartSlot uint64,
 	endedEpoch uint64,
 	snapshotSlot uint64,
+	appliedSlot uint64,
 	txn types.Txn,
 ) ([]models.PoolRegistration, error) {
 	ret := []models.PoolRegistration{}
@@ -3240,21 +3293,34 @@ func (s *Store) getPoolRegistrationsEffectiveForEpochFromHistory(
 	if err != nil {
 		return nil, err
 	}
+	applied := appliedSlot != noAppliedBound
+	registrationApplied, retirementApplied := "", ""
+	if applied {
+		registrationApplied = "\n      AND registration.added_slot <= ?"
+		retirementApplied = "\n          AND retirement.added_slot <= ?"
+	}
 	preEpochRegistrationIDs := []uint{}
 	freshPools := [][]byte{}
 	for start := 0; start < len(poolKeyHashes); start += 200 {
 		end := min(start+200, len(poolKeyHashes))
 		hashes := make([][]byte, end-start)
-		args := make([]any, 0, 2*len(hashes)+3)
+		args := make([]any, 0, 2*len(hashes)+5)
 		for i, poolKeyHash := range poolKeyHashes[start:end] {
 			hashes[i] = poolKeyHash.Bytes()
 			args = append(args, hashes[i])
 		}
 		args = append(args, epochStartSlot)
+		if applied {
+			args = append(args, appliedSlot)
+		}
 		for _, hash := range hashes {
 			args = append(args, hash)
 		}
-		args = append(args, epochStartSlot, endedEpoch)
+		args = append(args, epochStartSlot)
+		if applied {
+			args = append(args, appliedSlot)
+		}
+		args = append(args, endedEpoch)
 		rows, err := db.QueryContext(ctx, `
 WITH events AS (
     SELECT registration.pool_key_hash, registration.id registration_id,
@@ -3269,7 +3335,7 @@ WITH events AS (
     LEFT JOIN applied_transaction tx ON tx.tx_id = certs.transaction_id
     WHERE registration.pool_key_hash IN (`+
 			bindPlaceholders(len(hashes))+`)
-      AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = registration.certificate_id), registration.added_slot) < ?
+      AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = registration.certificate_id), registration.added_slot) < ?`+registrationApplied+`
     UNION ALL
     -- Only the pool's latest retirement counts: a later one replaces the
     -- earlier schedule (POOL), so filtering on epoch before picking the
@@ -3297,7 +3363,7 @@ WITH events AS (
         LEFT JOIN applied_transaction tx ON tx.tx_id = certs.transaction_id
         WHERE retirement.pool_key_hash IN (`+
 			bindPlaceholders(len(hashes))+`)
-          AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = retirement.certificate_id), retirement.added_slot) < ?
+          AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = retirement.certificate_id), retirement.added_slot) < ?`+retirementApplied+`
     ) latest_retirement
     WHERE rn = 1 AND epoch <= ?
 ),
@@ -3362,11 +3428,14 @@ FROM ranked WHERE rn = 1`,
 	registrationIDs := append([]uint{}, preEpochRegistrationIDs...)
 	for start := 0; start < len(freshPools); start += 400 {
 		end := min(start+400, len(freshPools))
-		args := make([]any, 0, end-start+2)
+		args := make([]any, 0, end-start+3)
 		for _, hash := range freshPools[start:end] {
 			args = append(args, hash)
 		}
 		args = append(args, epochStartSlot, snapshotSlot)
+		if applied {
+			args = append(args, appliedSlot)
+		}
 		rows, err := db.QueryContext(ctx, `
 WITH ranked AS (
     SELECT registration.id,
@@ -3384,7 +3453,7 @@ WITH ranked AS (
     WHERE registration.pool_key_hash IN (`+
 			bindPlaceholders(end-start)+`)
       AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = registration.certificate_id), registration.added_slot) >= ?
-      AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = registration.certificate_id), registration.added_slot) <= ?
+      AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = registration.certificate_id), registration.added_slot) <= ?`+registrationApplied+`
 )
 SELECT id FROM ranked WHERE rn = 1`,
 			args...,
@@ -3438,7 +3507,8 @@ SELECT p.margin, p.metadata_url, p.vrf_key_hash, p.pool_key_hash, p.reward_accou
        p.leios_key_public, p.leios_key_possession_proof,
        p.leios_key_registration_age_unknown,
        p.leios_key_registration_epoch,
-       p.registration_index
+       p.registration_index,
+       p.metadata_present
 FROM pool_registration p
 WHERE p.id IN (`+bindPlaceholders(len(args))+`)`,
 			args...,
@@ -3478,7 +3548,8 @@ const poolRegistrationsSQL = `
 	       p.leios_key_public, p.leios_key_possession_proof,
 	       p.leios_key_registration_age_unknown,
 	       p.leios_key_registration_epoch,
-	       p.registration_index
+	       p.registration_index,
+	       p.metadata_present
 FROM pool_registration p
 LEFT JOIN certs c ON c.id = p.certificate_id
 LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
@@ -3651,7 +3722,9 @@ func (s *Store) GetPoolRegistrations(
 			}
 			certificate.Relays = append(certificate.Relays, converted)
 		}
-		if registration.MetadataUrl != "" {
+		// The ledger allows metadata with an empty URL and an empty hash, so
+		// the stored presence flag, not the values, tells it from none.
+		if registration.HasMetadata() {
 			certificate.PoolMetadata = &lcommon.PoolMetadata{
 				Url:  registration.MetadataUrl,
 				Hash: lcommon.PoolMetadataHash(registration.MetadataHash),
@@ -3718,7 +3791,7 @@ latest_ret AS (
 )
 SELECT relay.ipv4, relay.ipv6, relay.relay_type, relay.hostname, relay.id,
        relay.pool_registration_id, relay.pool_id, relay.port,
-       pool.pool_key_hash
+       relay.port_present, pool.pool_key_hash
 FROM latest_reg reg
 LEFT JOIN latest_ret ret ON ret.pool_id = reg.pool_id AND ret.rn = 1
 JOIN pool_registration_relay relay ON relay.pool_registration_id = reg.id
@@ -3755,6 +3828,7 @@ ORDER BY relay.id`,
 			&relay.PoolRegistrationID,
 			&relay.PoolID,
 			&relay.Port,
+			&relay.PortPresent,
 			&relay.PoolKeyHash,
 		); err != nil {
 			return nil, err
@@ -4321,7 +4395,8 @@ SELECT p.margin, p.metadata_url, p.vrf_key_hash, p.pool_key_hash, p.reward_accou
        p.leios_key_public, p.leios_key_possession_proof,
        p.leios_key_registration_age_unknown,
        p.leios_key_registration_epoch,
-       p.registration_index
+       p.registration_index,
+       p.metadata_present
 FROM pool_registration p
 LEFT JOIN certs c ON c.id = p.certificate_id
 LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
@@ -4440,7 +4515,8 @@ SELECT p.margin, p.metadata_url, p.vrf_key_hash, p.pool_key_hash, p.reward_accou
        p.leios_key_public, p.leios_key_possession_proof,
        p.leios_key_registration_age_unknown,
        p.leios_key_registration_epoch,
-       p.registration_index
+       p.registration_index,
+       p.metadata_present
 FROM pool_registration p
 LEFT JOIN certs c ON c.id = p.certificate_id
 LEFT JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
@@ -4685,6 +4761,7 @@ func scanPoolRegistration(
 		&registration.LeiosKeyRegistrationAgeUnknown,
 		&registration.LeiosKeyRegistrationEpoch,
 		&registration.RegistrationIndex,
+		&registration.MetadataPresent,
 	)
 	if err != nil {
 		return nil, err
@@ -4754,7 +4831,8 @@ WHERE pool_registration_id = ?`,
 		return err
 	}
 	rows, err = db.QueryContext(ctx, `-- name: GetPoolRegistrationRelays :many
-SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port
+SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port,
+       port_present
 FROM pool_registration_relay
 WHERE pool_registration_id = ?`,
 		registration.ID,
@@ -4775,6 +4853,7 @@ WHERE pool_registration_id = ?`,
 			&relay.PoolRegistrationID,
 			&relay.PoolID,
 			&relay.Port,
+			&relay.PortPresent,
 		); err != nil {
 			rows.Close()
 			return err
@@ -4837,7 +4916,8 @@ ORDER BY id`, ids[start:end]...)
 			return err
 		}
 		rows, err = db.QueryContext(ctx, `
-SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port
+SELECT ipv4, ipv6, relay_type, hostname, id, pool_registration_id, pool_id, port,
+       port_present
 FROM pool_registration_relay
 WHERE pool_registration_id IN (`+bindPlaceholders(end-start)+`)
 ORDER BY id`, ids[start:end]...)
@@ -4847,7 +4927,7 @@ ORDER BY id`, ids[start:end]...)
 		for rows.Next() {
 			var relay models.PoolRegistrationRelay
 			var ipv4, ipv6 []byte
-			if err := rows.Scan(&ipv4, &ipv6, &relay.Type, &relay.Hostname, &relay.ID, &relay.PoolRegistrationID, &relay.PoolID, &relay.Port); err != nil {
+			if err := rows.Scan(&ipv4, &ipv6, &relay.Type, &relay.Hostname, &relay.ID, &relay.PoolRegistrationID, &relay.PoolID, &relay.Port, &relay.PortPresent); err != nil {
 				rows.Close()
 				return err
 			}
@@ -5052,11 +5132,13 @@ SELECT pool_key_hash, held FROM (
 }
 
 // GetPoolRetirementsBeforeSlot returns the retirement certificates of the pool
-// with row ID poolID that take effect before slot, newest first, each with
-// AddedSlot set to the slot it takes effect at.
+// with row ID poolID that take effect before slot and were added at or before
+// appliedSlot, newest first, each with AddedSlot set to the slot it takes
+// effect at.
 func (s *Store) GetPoolRetirementsBeforeSlot(
 	poolID uint,
 	slot uint64,
+	appliedSlot uint64,
 	txn types.Txn,
 ) ([]models.PoolRetirement, error) {
 	db, ctx, err := s.readDBFromTxn(txn)
@@ -5073,13 +5155,13 @@ WITH r AS (
                    JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id
                    WHERE lc_cert.id = pr.certificate_id), pr.added_slot) AS effective_slot
   FROM pool_retirement pr
-  WHERE pr.pool_id = ?
+  WHERE pr.pool_id = ? AND pr.added_slot <= ?
 )
 SELECT pool_key_hash, certificate_id, id, pool_id, epoch, effective_slot
 FROM r
 WHERE effective_slot < ?
 ORDER BY effective_slot DESC, id DESC`,
-		poolID, slot,
+		poolID, appliedSlot, slot,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get pool retirements before slot: %w", err)

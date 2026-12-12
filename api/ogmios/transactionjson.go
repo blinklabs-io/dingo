@@ -36,6 +36,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
@@ -65,6 +66,8 @@ func encodeTransaction(tx gledger.Transaction) (map[string]any, error) {
 	case shelley.EraIdShelley, allegra.EraIdAllegra, mary.EraIdMary,
 		alonzo.EraIdAlonzo, babbage.EraIdBabbage, conway.EraIdConway:
 		return encodeShelleyFamilyTransaction(tx, uint(era))
+	case dijkstra.EraIdDijkstra:
+		return encodeDijkstraTransaction(tx)
 	}
 	return nil, fmt.Errorf("unsupported transaction era %d", era)
 }
@@ -207,12 +210,36 @@ func encodeValidityIntervalField(
 		ret["validityInterval"] = map[string]any{"invalidAfter": ttl}
 		return nil
 	}
+	return setValidityInterval(
+		ret,
+		env,
+		tx.TTL(),
+		tx.ValidityIntervalStart(),
+		era == alonzo.EraIdAlonzo,
+	)
+}
+
+// setValidityInterval writes the validity interval from the raw body keys,
+// which keep an explicit zero bound apart from an absent one. The decoded
+// values only cross-check them. The object is omitted when neither bound is
+// set unless always is true.
+func setValidityInterval(
+	ret map[string]any,
+	env txEnvelope,
+	decodedTTL uint64,
+	decodedStart uint64,
+	always bool,
+) error {
+	ttl, hasTTL, err := env.bodyUint(bodyKeyTTL)
+	if err != nil {
+		return err
+	}
 	start, hasStart, err := env.bodyUint(bodyKeyValidityStart)
 	if err != nil {
 		return err
 	}
-	if hasTTL && ttl != tx.TTL() ||
-		hasStart && start != tx.ValidityIntervalStart() {
+	if hasTTL && ttl != decodedTTL ||
+		hasStart && start != decodedStart {
 		return errors.New("validity interval disagrees with decoded body")
 	}
 	interval := map[string]any{}
@@ -222,7 +249,7 @@ func encodeValidityIntervalField(
 	if hasTTL {
 		interval["invalidAfter"] = ttl
 	}
-	if len(interval) > 0 || era == alonzo.EraIdAlonzo {
+	if len(interval) > 0 || always {
 		ret["validityInterval"] = interval
 	}
 	return nil
@@ -240,19 +267,8 @@ func encodeAlonzoBodyFields(
 	if signers := sortedHashes(tx.RequiredSigners()); len(signers) > 0 {
 		ret["requiredExtraSignatories"] = signers
 	}
-	network, hasNetwork, err := env.bodyUint(bodyKeyNetwork)
-	if err != nil {
+	if err := setNetwork(ret, env); err != nil {
 		return err
-	}
-	if hasNetwork {
-		switch network {
-		case 0:
-			ret["network"] = "testnet"
-		case 1:
-			ret["network"] = "mainnet"
-		default:
-			return fmt.Errorf("unknown network id %d", network)
-		}
 	}
 	if hash := tx.ScriptDataHash(); hash != nil {
 		ret["scriptIntegrityHash"] = hash.String()
@@ -276,6 +292,50 @@ func encodeAlonzoBodyFields(
 	}
 	if hasTotal {
 		ret["totalCollateral"] = lovelaceUint(total)
+	}
+	return nil
+}
+
+func setNetwork(ret map[string]any, env txEnvelope) error {
+	network, hasNetwork, err := env.bodyUint(bodyKeyNetwork)
+	if err != nil {
+		return err
+	}
+	if !hasNetwork {
+		return nil
+	}
+	switch network {
+	case 0:
+		ret["network"] = "testnet"
+	case 1:
+		ret["network"] = "mainnet"
+	default:
+		return fmt.Errorf("unknown network id %d", network)
+	}
+	return nil
+}
+
+// setTreasury writes the treasury object from the raw current-treasury-value
+// key, which keeps an explicit zero apart from an absent value, and the
+// donation.
+func setTreasury(
+	ret map[string]any,
+	env txEnvelope,
+	donation *big.Int,
+) error {
+	treasury := map[string]any{}
+	value, hasValue, err := env.bodyUint(bodyKeyCurrentTreasuryValue)
+	if err != nil {
+		return err
+	}
+	if hasValue {
+		treasury["value"] = lovelaceUint(value)
+	}
+	if donation != nil && donation.Sign() != 0 {
+		treasury["donation"] = lovelace(donation)
+	}
+	if len(treasury) > 0 {
+		ret["treasury"] = treasury
 	}
 	return nil
 }
@@ -314,21 +374,7 @@ func encodeConwayBodyFields(
 	if len(votes) > 0 {
 		ret["votes"] = votes
 	}
-	treasury := map[string]any{}
-	value, hasValue, err := env.bodyUint(bodyKeyCurrentTreasuryValue)
-	if err != nil {
-		return err
-	}
-	if hasValue {
-		treasury["value"] = lovelaceUint(value)
-	}
-	if donation := tx.Donation(); donation != nil && donation.Sign() != 0 {
-		treasury["donation"] = lovelace(donation)
-	}
-	if len(treasury) > 0 {
-		ret["treasury"] = treasury
-	}
-	return nil
+	return setTreasury(ret, env, tx.Donation())
 }
 
 // encodePreConwayBodyFields writes certificates and the Shelley update
@@ -416,7 +462,15 @@ func encodeAuxiliaryData(
 		}
 		hash = *declared
 	}
-	aux := tx.AuxiliaryData()
+	return writeAuxiliaryData(ret, hash, tx.AuxiliaryData(), era)
+}
+
+func writeAuxiliaryData(
+	ret map[string]any,
+	hash lcommon.Blake2b256,
+	aux lcommon.AuxiliaryData,
+	era uint,
+) (map[lcommon.ScriptHash]lcommon.Script, error) {
 	if aux == nil {
 		return nil, errors.New("auxiliary data present but not decoded")
 	}
@@ -459,6 +513,13 @@ func encodeAuxiliaryData(
 	for _, script := range v3 {
 		scripts[script.Hash()] = script
 	}
+	v4, err := aux.PlutusV4Scripts()
+	if err != nil {
+		return nil, fmt.Errorf("decode auxiliary scripts: %w", err)
+	}
+	for _, script := range v4 {
+		scripts[script.Hash()] = script
+	}
 	if era >= allegra.EraIdAllegra && len(scripts) > 0 {
 		ret["requiredExtraScripts"] = sortedHashes(
 			slices.Collect(func(yield func(lcommon.Blake2b224) bool) {
@@ -482,7 +543,15 @@ func encodeWitnessSet(
 	era uint,
 	auxScripts map[lcommon.ScriptHash]lcommon.Script,
 ) error {
-	wits := tx.Witnesses()
+	return writeWitnessSet(ret, tx.Witnesses(), era, auxScripts)
+}
+
+func writeWitnessSet(
+	ret map[string]any,
+	wits lcommon.TransactionWitnessSet,
+	era uint,
+	auxScripts map[lcommon.ScriptHash]lcommon.Script,
+) error {
 	if wits == nil {
 		return errors.New("transaction has no witness set")
 	}
@@ -539,6 +608,13 @@ func encodeWitnessSet(
 	}
 	for _, s := range wits.PlutusV3Scripts() {
 		witnessScripts = append(witnessScripts, s)
+	}
+	if v4, ok := wits.(interface {
+		PlutusV4Scripts() []lcommon.PlutusV4Script
+	}); ok {
+		for _, s := range v4.PlutusV4Scripts() {
+			witnessScripts = append(witnessScripts, s)
+		}
 	}
 	for _, s := range witnessScripts {
 		if err := add(s); err != nil {
@@ -610,6 +686,9 @@ func encodeWitnessSet(
 }
 
 func conwayMaxRedeemerTag(era uint) lcommon.RedeemerTag {
+	if era >= dijkstra.EraIdDijkstra {
+		return lcommon.RedeemerTagGuarding
+	}
 	if era >= conway.EraIdConway {
 		return lcommon.RedeemerTagProposing
 	}
@@ -1461,6 +1540,20 @@ func withAncestor(ret map[string]any, id *lcommon.GovActionId) map[string]any {
 
 func encodeGovAction(action lcommon.GovAction) (map[string]any, error) {
 	switch a := action.(type) {
+	case *dijkstra.DijkstraParameterChangeGovAction:
+		params, err := encodeDijkstraPParamsUpdate(&a.ParamUpdate)
+		if err != nil {
+			return nil, err
+		}
+		rails, err := guardrails(a.PolicyHash)
+		if err != nil {
+			return nil, err
+		}
+		return withAncestor(map[string]any{
+			"type":       "protocolParametersUpdate",
+			"parameters": params,
+			"guardrails": rails,
+		}, a.ActionId), nil
 	case *conway.ConwayParameterChangeGovAction:
 		params, err := encodeConwayPParamsUpdate(&a.ParamUpdate)
 		if err != nil {
@@ -1926,6 +2019,8 @@ func encodeCostModels(
 ) (map[string]any, error) {
 	known := uint(1)
 	switch {
+	case era >= dijkstra.EraIdDijkstra:
+		known = 4
 	case era >= conway.EraIdConway:
 		known = 3
 	case era >= babbage.EraIdBabbage:
@@ -2241,4 +2336,553 @@ func encodeByronWitness(raw cbor.RawMessage) (map[string]any, error) {
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported witness kind %d", kind)
+}
+
+// dijkstraBody is the part of a top-level or sub-transaction body that
+// Ogmios encodes alike.
+type dijkstraBody interface {
+	Inputs() []lcommon.TransactionInput
+	ReferenceInputs() []lcommon.TransactionInput
+	Outputs() []lcommon.TransactionOutput
+	Certificates() []lcommon.Certificate
+	Withdrawals() map[*lcommon.Address]*big.Int
+	AssetMint() *lcommon.MultiAsset[lcommon.MultiAssetTypeMint]
+	RequiredSigners() []lcommon.Blake2b224
+	GuardingCredentials() []lcommon.Credential
+	ScriptDataHash() *lcommon.Blake2b256
+	ProposalProcedures() []lcommon.ProposalProcedure
+	VotingProcedures() lcommon.VotingProcedures
+	Donation() *big.Int
+	TTL() uint64
+	ValidityIntervalStart() uint64
+}
+
+// decodeDijkstraEnvelope splits a Dijkstra transaction into its body map and
+// auxiliary data. A top-level transaction is [body, witnesses, auxiliary
+// data], optionally with the is_valid flag before the auxiliary data (as
+// submitted) or after it (as in a block); a sub-transaction never has one.
+func decodeDijkstraEnvelope(raw []byte, topLevel bool) (txEnvelope, error) {
+	if len(raw) == 0 {
+		return txEnvelope{}, errors.New("transaction has no CBOR encoding")
+	}
+	var items []cbor.RawMessage
+	if _, err := cbor.Decode(raw, &items); err != nil {
+		return txEnvelope{}, fmt.Errorf("decode transaction envelope: %w", err)
+	}
+	if len(items) != 3 && (!topLevel || len(items) != 4) {
+		return txEnvelope{}, fmt.Errorf(
+			"transaction envelope has %d items",
+			len(items),
+		)
+	}
+	aux := items[2]
+	if len(items) == 4 {
+		switch {
+		case isCborBool(items[3]):
+		case isCborBool(items[2]):
+			aux = items[3]
+		default:
+			return txEnvelope{}, errors.New("transaction has no is_valid flag")
+		}
+	}
+	var env txEnvelope
+	if _, err := cbor.Decode(items[0], &env.body); err != nil {
+		return txEnvelope{}, fmt.Errorf("decode transaction body: %w", err)
+	}
+	if !bytes.Equal(aux, []byte{0xf6}) {
+		env.auxData = aux
+	}
+	return env, nil
+}
+
+func isCborBool(raw cbor.RawMessage) bool {
+	return len(raw) == 1 && (raw[0] == 0xf4 || raw[0] == 0xf5)
+}
+
+func encodeDijkstraTransaction(
+	tx gledger.Transaction,
+) (map[string]any, error) {
+	var dtx *dijkstra.DijkstraTransaction
+	switch t := tx.(type) {
+	case *dijkstra.DijkstraTransaction:
+		dtx = t
+	case dijkstra.DijkstraTransaction:
+		dtx = &t
+	}
+	if dtx == nil {
+		return nil, fmt.Errorf("unsupported Dijkstra transaction %T", tx)
+	}
+	env, err := decodeDijkstraEnvelope(dtx.Cbor(), true)
+	if err != nil {
+		return nil, err
+	}
+	body := &dtx.Body
+	// Ogmios encodes neither field of a top-level body.
+	if len(body.TxRequiredTopLevelGuards) > 0 {
+		return nil, errors.New(
+			"top-level transaction body has required top-level guards",
+		)
+	}
+	if len(body.TxStartingBalanceIntervals) > 0 {
+		return nil, errors.New(
+			"top-level transaction body has starting balance intervals",
+		)
+	}
+	ret := map[string]any{
+		"id":     dtx.Hash().String(),
+		"spends": "inputs",
+	}
+	if !dtx.IsValid() {
+		ret["spends"] = "collaterals"
+	}
+	if err := encodeDijkstraSharedBody(
+		ret,
+		env,
+		body,
+		body.TxDirectDeposits,
+		body.TxBalanceIntervals,
+	); err != nil {
+		return nil, err
+	}
+	if collaterals := sortedInputs(body.Collateral()); len(collaterals) > 0 {
+		ret["collaterals"] = encodeOutputReferences(collaterals)
+	}
+	if output := body.CollateralReturn(); output != nil {
+		encoded, err := encodeTxOutput(output)
+		if err != nil {
+			return nil, err
+		}
+		ret["collateralReturn"] = encoded
+	}
+	total, hasTotal, err := env.bodyUint(bodyKeyTotalCollateral)
+	if err != nil {
+		return nil, err
+	}
+	if hasTotal {
+		ret["totalCollateral"] = lovelaceUint(total)
+	}
+	ret["fee"] = lovelace(body.Fee())
+	subs := body.TxSubTransactions.Items()
+	encodedSubs := make([]any, 0, len(subs))
+	for i := range subs {
+		encoded, err := encodeDijkstraSubTransaction(&subs[i])
+		if err != nil {
+			return nil, fmt.Errorf("sub-transaction %d: %w", i, err)
+		}
+		encodedSubs = append(encodedSubs, encoded)
+	}
+	if len(encodedSubs) > 0 {
+		ret["subTransactions"] = encodedSubs
+	}
+	auxScripts, err := encodeDijkstraAuxiliaryData(
+		ret,
+		env,
+		dtx.AuxiliaryData(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeWitnessSet(
+		ret,
+		dtx.Witnesses(),
+		dijkstra.EraIdDijkstra,
+		auxScripts,
+	); err != nil {
+		return nil, err
+	}
+	return ret, nil
+}
+
+// encodeDijkstraSubTransaction has no spends, fee or collateral fields, and
+// carries the required top-level guards a top-level body cannot.
+func encodeDijkstraSubTransaction(
+	sub *dijkstra.DijkstraSubTransaction,
+) (map[string]any, error) {
+	raw, err := sub.MarshalCBOR()
+	if err != nil {
+		return nil, fmt.Errorf("encode sub-transaction: %w", err)
+	}
+	env, err := decodeDijkstraEnvelope(raw, false)
+	if err != nil {
+		return nil, err
+	}
+	body := &sub.Body
+	ret := map[string]any{"id": body.Id().String()}
+	if err := encodeDijkstraSharedBody(
+		ret,
+		env,
+		body,
+		body.TxDirectDeposits,
+		body.TxAccountBalanceIntervals,
+	); err != nil {
+		return nil, err
+	}
+	guards, err := encodeRequiredTopLevelGuards(body.TxRequiredTopLevelGuards)
+	if err != nil {
+		return nil, err
+	}
+	if len(guards) > 0 {
+		ret["topLevelGuards"] = guards
+	}
+	var aux lcommon.AuxiliaryData
+	if env.auxData != nil {
+		aux, err = lcommon.DecodeAuxiliaryDataForEra(
+			env.auxData,
+			lcommon.AuxiliaryDataEraDijkstra,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("decode auxiliary data: %w", err)
+		}
+	}
+	auxScripts, err := encodeDijkstraAuxiliaryData(ret, env, aux)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeWitnessSet(
+		ret,
+		sub.WitnessSet,
+		dijkstra.EraIdDijkstra,
+		auxScripts,
+	); err != nil {
+		return nil, err
+	}
+	return ret, nil
+}
+
+func encodeDijkstraAuxiliaryData(
+	ret map[string]any,
+	env txEnvelope,
+	aux lcommon.AuxiliaryData,
+) (map[lcommon.ScriptHash]lcommon.Script, error) {
+	if env.auxData == nil {
+		return nil, nil
+	}
+	return writeAuxiliaryData(
+		ret,
+		lcommon.Blake2b256Hash(env.auxData),
+		aux,
+		dijkstra.EraIdDijkstra,
+	)
+}
+
+// encodeDijkstraSharedBody writes the body fields Ogmios encodes for both
+// transaction levels. Guards replace required signers: the key-hash guards
+// are the extra signatories and the script-hash ones are listed apart.
+func encodeDijkstraSharedBody(
+	ret map[string]any,
+	env txEnvelope,
+	body dijkstraBody,
+	deposits dijkstra.DijkstraDirectDeposits,
+	intervals dijkstra.DijkstraAccountBalanceIntervals,
+) error {
+	ret["inputs"] = encodeOutputReferences(sortedInputs(body.Inputs()))
+	if refs := sortedInputs(body.ReferenceInputs()); len(refs) > 0 {
+		ret["references"] = encodeOutputReferences(refs)
+	}
+	if outputs := body.Outputs(); len(outputs) > 0 {
+		encoded, err := encodeTxOutputs(outputs)
+		if err != nil {
+			return err
+		}
+		ret["outputs"] = encoded
+	}
+	var certs []any
+	for _, cert := range body.Certificates() {
+		encoded, err := encodeConwayCertificate(cert)
+		if err != nil {
+			return err
+		}
+		certs = append(certs, encoded...)
+	}
+	if len(certs) > 0 {
+		ret["certificates"] = certs
+	}
+	withdrawals, err := encodeWithdrawals(body.Withdrawals())
+	if err != nil {
+		return err
+	}
+	if len(withdrawals) > 0 {
+		ret["withdrawals"] = withdrawals
+	}
+	credits, err := encodeDirectDeposits(deposits)
+	if err != nil {
+		return err
+	}
+	if len(credits) > 0 {
+		ret["credits"] = credits
+	}
+	if mint := encodeMint(body.AssetMint()); len(mint) > 0 {
+		ret["mint"] = mint
+	}
+	if signers := sortedHashes(body.RequiredSigners()); len(signers) > 0 {
+		ret["requiredExtraSignatories"] = signers
+	}
+	var guardScripts []lcommon.Blake2b224
+	for _, guard := range body.GuardingCredentials() {
+		if guard.CredType == lcommon.CredentialTypeScriptHash {
+			guardScripts = append(guardScripts, guard.Credential)
+		}
+	}
+	if scripts := sortedHashes(guardScripts); len(scripts) > 0 {
+		ret["guards"] = scripts
+	}
+	if err := setNetwork(ret, env); err != nil {
+		return err
+	}
+	if hash := body.ScriptDataHash(); hash != nil {
+		ret["scriptIntegrityHash"] = hash.String()
+	}
+	if err := setValidityInterval(
+		ret,
+		env,
+		body.TTL(),
+		body.ValidityIntervalStart(),
+		false,
+	); err != nil {
+		return err
+	}
+	var proposals []any
+	for _, proposal := range body.ProposalProcedures() {
+		encoded, err := encodeProposalProcedure(proposal)
+		if err != nil {
+			return err
+		}
+		proposals = append(proposals, encoded)
+	}
+	if len(proposals) > 0 {
+		ret["proposals"] = proposals
+	}
+	votes, err := encodeVotingProcedures(body.VotingProcedures())
+	if err != nil {
+		return err
+	}
+	if len(votes) > 0 {
+		ret["votes"] = votes
+	}
+	if err := setTreasury(ret, env, body.Donation()); err != nil {
+		return err
+	}
+	encodedIntervals, err := encodeAccountBalanceIntervals(intervals)
+	if err != nil {
+		return err
+	}
+	if len(encodedIntervals) > 0 {
+		ret["accountBalanceIntervals"] = encodedIntervals
+	}
+	return nil
+}
+
+func encodeDirectDeposits(
+	deposits dijkstra.DijkstraDirectDeposits,
+) (map[string]any, error) {
+	ret := make(map[string]any, len(deposits))
+	for key, amount := range deposits {
+		account, err := lcommon.NewAddressFromBytes(key.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("direct deposit account: %w", err)
+		}
+		ret[account.String()] = lovelaceUint(amount)
+	}
+	return ret, nil
+}
+
+// encodeAccountBalanceIntervals lists the intervals in the ledger's Map
+// order, by credential with script hashes first. Ogmios drops the network of
+// each account, so the order of accounts on different networks is not
+// reproducible and they are refused, as is the exact-balance form that the
+// Ogmios interval type has no constructor for.
+func encodeAccountBalanceIntervals(
+	intervals dijkstra.DijkstraAccountBalanceIntervals,
+) ([]any, error) {
+	type entry struct {
+		credential lcommon.Credential
+		interval   *dijkstra.DijkstraAccountBalanceInterval
+	}
+	entries := make([]entry, 0, len(intervals))
+	var network uint
+	for key, interval := range intervals {
+		account, err := lcommon.NewAddressFromBytes(key.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("account balance interval account: %w", err)
+		}
+		credential, err := account.RewardAccountCredential()
+		if err != nil {
+			return nil, fmt.Errorf("account balance interval account: %w", err)
+		}
+		if len(entries) > 0 && account.NetworkId() != network {
+			return nil, errors.New(
+				"account balance intervals span several networks",
+			)
+		}
+		network = account.NetworkId()
+		if interval == nil || interval.Exact != nil ||
+			interval.LowerBound == nil && interval.UpperBound == nil {
+			return nil, errors.New(
+				"account balance interval is not a lower or upper bound",
+			)
+		}
+		entries = append(entries, entry{credential, interval})
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		return compareCredentials(a.credential, b.credential)
+	})
+	ret := make([]any, 0, len(entries))
+	for _, e := range entries {
+		encoded := encodeCredentialField("credential", e.credential)
+		if e.interval.LowerBound != nil {
+			encoded["atLeast"] = lovelaceUint(*e.interval.LowerBound)
+		}
+		if e.interval.UpperBound != nil {
+			encoded["atMost"] = lovelaceUint(*e.interval.UpperBound)
+		}
+		ret = append(ret, encoded)
+	}
+	return ret, nil
+}
+
+func encodeRequiredTopLevelGuards(
+	required dijkstra.DijkstraRequiredTopLevelGuards,
+) ([]any, error) {
+	type entry struct {
+		credential lcommon.Credential
+		datum      *lcommon.Datum
+	}
+	entries := make([]entry, 0, len(required))
+	for credential, datum := range required {
+		if credential == nil {
+			return nil, errors.New("nil required top-level guard")
+		}
+		entries = append(entries, entry{*credential, datum})
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		return compareCredentials(a.credential, b.credential)
+	})
+	ret := make([]any, 0, len(entries))
+	for _, e := range entries {
+		encoded := encodeCredentialField("credential", e.credential)
+		if e.datum != nil {
+			raw := e.datum.Cbor()
+			if len(raw) == 0 {
+				return nil, errors.New(
+					"required top-level guard datum has no CBOR encoding",
+				)
+			}
+			encoded["datum"] = hex.EncodeToString(raw)
+		}
+		ret = append(ret, encoded)
+	}
+	return ret, nil
+}
+
+// encodeDijkstraPParamsUpdate renders a Dijkstra parameter update. Ogmios
+// knows only the parameters it lists, so an update that sets any other one is
+// refused. The reference-script fee is three independent optional keys here,
+// not the Conway constants.
+func encodeDijkstraPParamsUpdate(
+	u *dijkstra.DijkstraProtocolParameterUpdate,
+) (map[string]any, error) {
+	if u.ProtocolVersion != nil {
+		return nil, errors.New(
+			"dijkstra parameter change sets the protocol version",
+		)
+	}
+	if u.MaxPledgeLeverage != nil || u.MaxPledgeLeverageSet ||
+		u.MinPoolMargin != nil ||
+		u.LeiosAnnouncementPeriodLength != nil ||
+		u.LeiosVotePeriodLength != nil ||
+		u.LeiosDiffusionPeriodLength != nil ||
+		u.LeiosCommitteeSize != nil ||
+		u.LeiosQuorumStakeThreshold != nil ||
+		u.MaxEndorserBlockReferencesSize != nil ||
+		u.MaxEndorserBlockTxsSize != nil ||
+		u.MaxEndorserBlockExUnits != nil ||
+		u.MaxRefScriptSizePerEndorserBlock != nil ||
+		u.PerasMinCandidateBlockAge != nil ||
+		u.PerasHealingFactor != nil ||
+		u.PerasCertBoost != nil ||
+		u.PerasTargetCommitteeSize != nil ||
+		u.PerasBootstrapRound != nil || u.PerasBootstrapRoundSet ||
+		u.PerasQuorumThresholdSafetyMargin != nil ||
+		u.RefInputsCostPerMultiAssetByte != nil ||
+		u.RefInputsCostPerDatumByte != nil {
+		return nil, errors.New(
+			"dijkstra parameter change sets a parameter Ogmios cannot encode",
+		)
+	}
+	shared := &conway.ConwayProtocolParameterUpdate{
+		MinFeeA:                 u.MinFeeA,
+		MinFeeB:                 u.MinFeeB,
+		MaxBlockBodySize:        u.MaxBlockBodySize,
+		MaxTxSize:               u.MaxTxSize,
+		MaxBlockHeaderSize:      u.MaxBlockHeaderSize,
+		KeyDeposit:              u.KeyDeposit,
+		PoolDeposit:             u.PoolDeposit,
+		MaxEpoch:                u.MaxEpoch,
+		NOpt:                    u.NOpt,
+		A0:                      u.A0,
+		Rho:                     u.Rho,
+		Tau:                     u.Tau,
+		MinPoolCost:             u.MinPoolCost,
+		AdaPerUtxoByte:          u.AdaPerUtxoByte,
+		ExecutionCosts:          u.ExecutionCosts,
+		MaxTxExUnits:            u.MaxTxExUnits,
+		MaxBlockExUnits:         u.MaxBlockExUnits,
+		MaxValueSize:            u.MaxValueSize,
+		CollateralPercentage:    u.CollateralPercentage,
+		MaxCollateralInputs:     u.MaxCollateralInputs,
+		PoolVotingThresholds:    u.PoolVotingThresholds,
+		DRepVotingThresholds:    u.DRepVotingThresholds,
+		MinCommitteeSize:        u.MinCommitteeSize,
+		CommitteeTermLimit:      u.CommitteeTermLimit,
+		GovActionValidityPeriod: u.GovActionValidityPeriod,
+		GovActionDeposit:        u.GovActionDeposit,
+		DRepDeposit:             u.DRepDeposit,
+		DRepInactivityPeriod:    u.DRepInactivityPeriod,
+	}
+	params, err := encodeConwayPParamsUpdate(shared)
+	if err != nil {
+		return nil, err
+	}
+	if u.CostModels != nil {
+		models, err := encodeCostModels(u.CostModels, dijkstra.EraIdDijkstra)
+		if err != nil {
+			return nil, err
+		}
+		params["plutusCostModels"] = models
+	}
+	fee := map[string]any{}
+	if r := u.MinFeeRefScriptCostPerByte; r != nil {
+		if r.Rat == nil {
+			return nil, errors.New("missing reference script fee")
+		}
+		fee["base"] = haskellDouble{r.Rat}
+	}
+	if u.RefScriptCostStride != nil {
+		if *u.RefScriptCostStride == 0 {
+			return nil, errors.New("reference script cost stride is zero")
+		}
+		fee["range"] = *u.RefScriptCostStride
+	}
+	if r := u.RefScriptCostMultiplier; r != nil {
+		if r.Rat == nil || r.Sign() <= 0 {
+			return nil, errors.New(
+				"reference script cost multiplier is not positive",
+			)
+		}
+		fee["multiplier"] = haskellDouble{r.Rat}
+	}
+	if len(fee) > 0 {
+		params["minFeeReferenceScripts"] = fee
+	}
+	if u.MaxRefScriptSizePerBlock != nil {
+		params["maxReferenceScriptsSizePerBlock"] = map[string]any{
+			"bytes": *u.MaxRefScriptSizePerBlock,
+		}
+	}
+	if u.MaxRefScriptSizePerTx != nil {
+		params["maxReferenceScriptsSizePerTransaction"] = map[string]any{
+			"bytes": *u.MaxRefScriptSizePerTx,
+		}
+	}
+	return params, nil
 }

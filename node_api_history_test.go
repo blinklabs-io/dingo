@@ -126,7 +126,7 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 	tx, err := queryDB.TransactionByHash(ctx, txHashes[0])
 	require.NoError(t, err)
 	require.NotNil(t, tx, "UTxO RPC ReadTx")
-	page, err := queryDB.UtxosByAddressBoundedPage(
+	page, _, err := queryDB.UtxosByAddressBoundedPage(
 		ctx,
 		&models.UtxoWithOrderingQuery{
 			AddressPatterns: []models.UtxoAddressPattern{pattern},

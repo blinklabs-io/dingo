@@ -87,6 +87,9 @@ func (ls *LedgerState) witnessEachReader(txn ledgerdb.Txn) WitnessEachReader {
 // accounts and, under Leios, the credentials with a delegation certificate,
 // whose account row holds only the delegation applied last.
 func (b *boundaryStake) candidateRefs() ([]models.StakeCredentialRef, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
 	refs, err := b.ar.ActiveAccountRefs()
 	if err != nil {
 		return nil, err
@@ -292,8 +295,14 @@ func (b *boundaryStake) leiosDelegations() ([]boundaryDelegation, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.readPast(refs, b.slot); err != nil {
+		return nil, err
+	}
 	out := make([]boundaryDelegation, 0, len(refs))
 	for _, ref := range refs {
+		if err := b.ctx.Err(); err != nil {
+			return nil, err
+		}
 		d, err := b.leiosDelegation(ref, rh, dh, book)
 		if err != nil {
 			return nil, err

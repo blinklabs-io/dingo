@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -80,6 +81,7 @@ func CleanPoolRegistration(
 		RewardAccount:              r.RewardAccount,
 		RewardAccountCredentialTag: r.RewardAccountCredentialTag,
 		MetadataHash:               r.MetadataHash,
+		MetadataPresent:            r.MetadataPresent,
 		LeiosKeyPublic:             r.LeiosKeyPublic,
 		LeiosKeyPossessionProof:    r.LeiosKeyPossessionProof,
 		LeiosKeyRegistrationEpoch:  r.LeiosKeyRegistrationEpoch,
@@ -98,7 +100,8 @@ func CleanPoolRegistration(
 	for _, rl := range r.Relays {
 		c.Relays = append(c.Relays, models.PoolRegistrationRelay{
 			Ipv4: rl.Ipv4, Ipv6: rl.Ipv6, Type: rl.Type,
-			Hostname: rl.Hostname, Port: rl.Port,
+			PortPresent: rl.PortPresent,
+			Hostname:    rl.Hostname, Port: rl.Port,
 		})
 	}
 	return &c
@@ -423,6 +426,7 @@ func samePoolRegistration(a, b *models.PoolRegistration) bool {
 		!bytes.Equal(a.RewardAccount, b.RewardAccount) ||
 		a.RewardAccountCredentialTag != b.RewardAccountCredentialTag ||
 		a.MetadataUrl != b.MetadataUrl || !bytes.Equal(a.MetadataHash, b.MetadataHash) ||
+		a.HasMetadata() != b.HasMetadata() ||
 		len(a.Owners) != len(b.Owners) {
 		return false
 	}
@@ -455,6 +459,22 @@ func (s stagingLedgerDB) GetPoolRegistrationsEffectiveForEpoch(
 	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRegistration, error) {
 		return b.effective(
 			poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+			math.MaxUint64,
+		)
+	})
+}
+
+func (s stagingLedgerDB) GetPoolRegistrationsAppliedEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRegistration, error) {
+		return b.effective(
+			poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+			snapshotSlot,
 		)
 	})
 }

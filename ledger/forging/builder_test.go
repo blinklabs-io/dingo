@@ -647,12 +647,16 @@ func bodyBudgetEncodedSize(
 	bodies := []cbor.RawMessage{}
 	witnesses := []cbor.RawMessage{}
 	metadata := map[uint]cbor.RawMessage{}
+	invalid := []uint{}
 	for index, transaction := range transactions {
 		var parts []cbor.RawMessage
 		_, err := cbor.Decode(transaction.Cbor, &parts)
 		require.NoError(t, err)
 		bodies = append(bodies, parts[0])
 		witnesses = append(witnesses, parts[1])
+		if era >= eraAlonzo && bytes.Equal(parts[2], []byte{0xf4}) {
+			invalid = append(invalid, uint(index))
+		}
 		auxiliary := parts[len(parts)-1]
 		if !bytes.Equal(auxiliary, []byte{0xf6}) {
 			metadata[uint(index)] = auxiliary
@@ -660,9 +664,13 @@ func bodyBudgetEncodedSize(
 	}
 	components := []any{bodies, witnesses, metadata}
 	if era == eraAlonzo {
-		components = append(components, cbor.IndefLengthList{})
+		list := make(cbor.IndefLengthList, len(invalid))
+		for i, index := range invalid {
+			list[i] = index
+		}
+		components = append(components, list)
 	} else if era > eraAlonzo {
-		components = append(components, []uint{})
+		components = append(components, invalid)
 	}
 	var size uint64
 	for _, component := range components {

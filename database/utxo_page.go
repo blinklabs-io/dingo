@@ -47,14 +47,19 @@ func (d *Database) UtxosByAddressPage(
 
 // UtxosByAddressBoundedPage scans an ordered page while bounding both the
 // number of candidate rows examined and the CBOR retained for matches. A zero
-// or negative limit leaves that dimension unbounded.
+// or negative limit leaves that dimension unbounded. A nil txn reads in a
+// transaction of its own.
 func (d *Database) UtxosByAddressBoundedPage(
 	ctx context.Context,
 	q *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
+	txn *Txn,
 ) (models.UtxoAddressPage, error) {
-	return d.utxosByAddressPage(ctx, q, maxCandidates, maxBytes)
+	if txn == nil {
+		return d.utxosByAddressPage(ctx, q, maxCandidates, maxBytes)
+	}
+	return d.utxosByAddressPageTxn(ctx, txn, q, maxCandidates, maxBytes)
 }
 
 // ScanUtxosByAddress visits every UTxO matching q's exact address patterns

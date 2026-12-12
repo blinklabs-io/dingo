@@ -235,6 +235,11 @@ func encodeNativeScript(
 		return map[string]any{"clause": "after", "slot": item.Slot}, nil
 	case *lcommon.NativeScriptInvalidHereafter:
 		return map[string]any{"clause": "before", "slot": item.Slot}, nil
+	case *lcommon.NativeScriptRequireGuard:
+		return map[string]any{
+			"clause": "guard",
+			"from":   item.Credential.Credential.String(),
+		}, nil
 	}
 	return nil, fmt.Errorf(
 		"unsupported native script clause %T",

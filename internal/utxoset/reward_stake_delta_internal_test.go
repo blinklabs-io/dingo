@@ -928,3 +928,41 @@ func BenchmarkStakeCapture(b *testing.B) {
 		}
 	}
 }
+
+// A credential that moves to a pool sorting before its old one keeps an
+// open-span index row naming its new span.
+func TestStakeSpansIndexSurvivesMoveToLowerPool(t *testing.T) {
+	t.Parallel()
+	set := openStakeSet(t, t.TempDir())
+	w := newStakeWorld(3, 4)
+	cred := uint32(0)
+	apply := func(epoch uint64) {
+		tip := stakePoint(stakeSlot(epoch))
+		require.NoError(t, set.ApplyLedgerChanges(
+			&tip, ledger.LedgerChanges{RewardInputs: []ledger.RewardInputChange{
+				{Kind: ledger.RewardInputReplace, Epoch: epoch},
+				{
+					Kind: ledger.RewardInputStakes, Epoch: epoch,
+					Stakes: w.rows(epoch), Complete: true,
+				},
+			}},
+		))
+	}
+	c := w.creds[cred]
+	c.pool = 9
+	w.creds[cred] = c
+	apply(10)
+	c.pool = 2
+	w.creds[cred] = c
+	apply(11)
+
+	key := make([]byte, 28)
+	binary.BigEndian.PutUint32(key, cred)
+	idx, ok, err := set.store.Row(badgerutxo.OpenSpanKey(uint8(cred%2), key)) //nolint:gosec // 0 or 1
+	require.NoError(t, err)
+	require.True(t, ok, "the open span of the credential has no index row")
+	pool, first, err := badgerutxo.DecodeOpenSpan(idx)
+	require.NoError(t, err)
+	require.Equal(t, stakePoolHash(2), pool)
+	require.Equal(t, uint64(11), first)
+}

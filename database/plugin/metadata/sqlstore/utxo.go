@@ -2050,7 +2050,13 @@ func utxoOrderingClauses(
 		}
 		from = "utxo_address " + join + " utxo ON utxo.id = utxo_address.utxo_id" +
 			utxoSpendJoin
-		predicate += " AND utxo_address.address = ?"
+		// Liveness is tested on utxo_address.utxo_id, not through the spend
+		// join, so SQLite probes utxo_spend from the index entry before it
+		// reads the utxo row. A busy address holds few live outputs among
+		// many spent ones, and reading the utxo row of every spent one cost
+		// more than half the scan.
+		predicate = liveUtxoOf("utxo_address.utxo_id") +
+			" AND utxo_address.address = ?"
 		slotExpr = utxoAddressSlotExpr
 		blockIndexExpr = utxoAddressBlockIndexExpr
 		args = append(args, query.IndexedExactAddress)
@@ -2244,17 +2250,32 @@ func countUtxosOrderingStatement(
 	return "SELECT COUNT(*) FROM " + from + " WHERE " + predicate, args, nil
 }
 
-// utxoOrderingStatement builds the page query over the FROM source and WHERE
-// predicate of utxoOrderingClauses. afterTxID is the row id of
-// query.After.TxId when a keyset bound is set. An exact-address page orders
-// by the position copied onto utxo_address, so its order is read from
-// idx_utxo_address_order instead of sorted.
-func utxoOrderingStatement(
+// utxoOrderingRowColumns selects the output's full row and its position.
+func utxoOrderingRowColumns(slotExpr, blockIndexExpr string) string {
+	return utxoRowColumns + ",\n       " + slotExpr + ", " + blockIndexExpr
+}
+
+// utxoOrderingRefColumns selects only the output's reference. The ordering
+// expressions stay in ORDER BY, so the position orders the page but is not
+// selected, and the output's value columns are not read.
+func utxoOrderingRefColumns(_, _ string) string {
+	return `(SELECT p.hash FROM "transaction" AS p WHERE p.id = utxo.tx_id), ` +
+		"utxo.output_idx"
+}
+
+// utxoOrderingStatementColumns builds the page query over the FROM source and
+// WHERE predicate of utxoOrderingClauses, with the select list chosen by
+// columns from the slot and block index expressions of the page order.
+// afterTxID is the row id of query.After.TxId when a keyset bound is set. An
+// exact-address page orders by the position copied onto utxo_address, so its
+// order is read from idx_utxo_address_order instead of sorted.
+func utxoOrderingStatementColumns(
 	query *models.UtxoWithOrderingQuery,
 	from string,
 	predicate string,
 	args []any,
 	afterTxID any,
+	columns func(slotExpr, blockIndexExpr string) string,
 ) (string, []any) {
 	indexed := len(query.IndexedExactAddress) > 0
 	slotExpr := utxoOrderingSlotExpr
@@ -2309,8 +2330,7 @@ func utxoOrderingStatement(
 		orderDir = "DESC"
 	}
 	statement := `
-SELECT ` + utxoRowColumns + `,
-       ` + slotExpr + `, ` + blockIndexExpr + `
+SELECT ` + columns(slotExpr, blockIndexExpr) + `
 FROM ` + from + `
 WHERE ` + predicate + `
 ORDER BY ` + slotExpr + ` ` + orderDir + `, ` + blockIndexExpr + ` ` + orderDir + `,
@@ -2318,55 +2338,70 @@ ORDER BY ` + slotExpr + ` ` + orderDir + `, ` + blockIndexExpr + ` ` + orderDir 
 	return addLimitOffset(statement, args, query.Limit, query.Offset)
 }
 
-func (s *Store) GetUtxosByAddressWithOrdering(
+// utxoOrderingPageStatement validates query and builds its page statement
+// with the select list columns chooses. name labels errors with the calling
+// method.
+func (s *Store) utxoOrderingPageStatement(
+	name string,
 	query *models.UtxoWithOrderingQuery,
 	txn types.Txn,
-) ([]models.UtxoWithOrdering, error) {
+	columns func(slotExpr, blockIndexExpr string) string,
+) (queryer, context.Context, string, []any, error) {
 	if query == nil {
-		return nil, fmt.Errorf(
-			"GetUtxosByAddressWithOrdering: %w",
-			models.ErrNilUtxoWithOrderingQuery,
+		return nil, nil, "", nil, fmt.Errorf(
+			"%s: %w", name, models.ErrNilUtxoWithOrderingQuery,
 		)
 	}
 	if query.OutputFilter != nil {
-		return nil, fmt.Errorf(
-			"GetUtxosByAddressWithOrdering: %w",
-			models.ErrOutputFilterRequiresPage,
+		return nil, nil, "", nil, fmt.Errorf(
+			"%s: %w", name, models.ErrOutputFilterRequiresPage,
 		)
 	}
 	if query.After != nil && query.Offset > 0 {
-		return nil, fmt.Errorf(
-			"GetUtxosByAddressWithOrdering: %w",
-			models.ErrOffsetKeysetUnsupported,
+		return nil, nil, "", nil, fmt.Errorf(
+			"%s: %w", name, models.ErrOffsetKeysetUnsupported,
 		)
 	}
 	if query.Offset > 0 &&
 		models.RequiresExactAddressFilter(query.AddressPatterns) {
-		return nil, fmt.Errorf(
-			"GetUtxosByAddressWithOrdering: %w",
-			models.ErrOffsetRequiresCoarseMatch,
+		return nil, nil, "", nil, fmt.Errorf(
+			"%s: %w", name, models.ErrOffsetRequiresCoarseMatch,
 		)
 	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
-		return nil, err
+		return nil, nil, "", nil, err
 	}
 	from, predicate, args, err := utxoOrderingClauses(
 		query, utxoOrderingCrossJoin(s.dialect.Name(), query),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("GetUtxosByAddressWithOrdering: %w", err)
+		return nil, nil, "", nil, fmt.Errorf("%s: %w", name, err)
 	}
 	var afterTxID any
 	if query.After != nil {
 		afterTxID, err = s.cursorTxID(ctx, db, query.After.TxId)
 		if err != nil {
-			return nil, err
+			return nil, nil, "", nil, err
 		}
 	}
-	statement, args := utxoOrderingStatement(
-		query, from, predicate, args, afterTxID,
+	statement, args := utxoOrderingStatementColumns(
+		query, from, predicate, args, afterTxID, columns,
 	)
+	return db, ctx, statement, args, nil
+}
+
+func (s *Store) GetUtxosByAddressWithOrdering(
+	query *models.UtxoWithOrderingQuery,
+	txn types.Txn,
+) ([]models.UtxoWithOrdering, error) {
+	db, ctx, statement, args, err := s.utxoOrderingPageStatement(
+		"GetUtxosByAddressWithOrdering", query, txn,
+		utxoOrderingRowColumns,
+	)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := db.QueryContext(
 		ctx,
 		s.dialect.Rebind(statement),
@@ -2398,6 +2433,42 @@ func (s *Store) GetUtxosByAddressWithOrdering(
 		return nil, err
 	}
 	return ret, nil
+}
+
+// GetUtxoRefsByAddressWithOrdering returns the references of the live UTxOs
+// GetUtxosByAddressWithOrdering would return for query, in the same order and
+// with the same Limit, Offset and After bounds, without reading the outputs'
+// value columns or assets. query.SkipAssets is implied.
+func (s *Store) GetUtxoRefsByAddressWithOrdering(
+	query *models.UtxoWithOrderingQuery,
+	txn types.Txn,
+) ([]models.UtxoId, error) {
+	db, ctx, statement, args, err := s.utxoOrderingPageStatement(
+		"GetUtxoRefsByAddressWithOrdering", query, txn,
+		utxoOrderingRefColumns,
+	)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(statement), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	refs := []models.UtxoId{}
+	for rows.Next() {
+		var ref models.UtxoId
+		var idx sql.NullInt64
+		if err := rows.Scan(&ref.Hash, &idx); err != nil {
+			return nil, err
+		}
+		ref.Idx = uint32(idx.Int64)
+		refs = append(refs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return refs, nil
 }
 
 // GetUtxosWithHistory returns the retained lifecycle of matching outputs,
@@ -2796,6 +2867,53 @@ func (s *Store) GetScriptLockedSupply(txn types.Txn) (uint64, error) {
 	return sumUint64Rows(ctx, db, s.dialect.Rebind(`
 SELECT amount FROM utxo
 WHERE payment_script = TRUE AND `+liveUtxo))
+}
+
+// GetScriptLockedSupplyChange reads the outputs a slot range added to and
+// spent from the script-locked supply through idx_utxo_added_slot and
+// idx_utxo_spend_slot, so it costs the range's outputs and spends rather than
+// every script-addressed output ever created. A spend with no recorded slot,
+// which GetScriptLockedSupply counts as spent, falls in no range, so an
+// output carrying one is left out of the added side too.
+func (s *Store) GetScriptLockedSupplyChange(
+	afterSlot uint64,
+	throughSlot uint64,
+	txn types.Txn,
+) (uint64, uint64, error) {
+	if throughSlot <= afterSlot {
+		return 0, 0, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, 0, err
+	}
+	after, err := checkedInt64(afterSlot)
+	if err != nil {
+		return 0, 0, err
+	}
+	through := int64(math.MaxInt64)
+	if throughSlot < math.MaxInt64 {
+		through = int64(throughSlot)
+	}
+	added, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
+SELECT amount FROM utxo
+WHERE payment_script = TRUE AND added_slot > ? AND added_slot <= ?
+  AND NOT EXISTS (
+    SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND s.slot IS NULL
+  )`),
+		after, through)
+	if err != nil {
+		return 0, 0, fmt.Errorf("sum script outputs added: %w", err)
+	}
+	spent, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
+SELECT u.amount FROM utxo_spend s
+JOIN utxo u ON u.id = s.utxo_id
+WHERE s.slot > ? AND s.slot <= ? AND u.payment_script = TRUE`),
+		after, through)
+	if err != nil {
+		return 0, 0, fmt.Errorf("sum script outputs spent: %w", err)
+	}
+	return added, spent, nil
 }
 
 func liveUtxosByAssetPolicyQuery() string {

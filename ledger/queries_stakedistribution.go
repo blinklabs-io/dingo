@@ -168,7 +168,7 @@ func (ls *LedgerState) liveStakeDistribution(
 		return nil, errEpochNotResolved(at)
 	}
 
-	calc := snapshot.NewCalculator(ls.ledgerDB(), ls.config.Logger)
+	calc := snapshot.NewCalculator(ls.ledgerDBContext(ctx), ls.config.Logger)
 	live, err := calc.CalculateStakeDistributionInTxn(
 		ctx, txn, targetSlot,
 	)

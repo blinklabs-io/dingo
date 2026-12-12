@@ -39,7 +39,7 @@ func TestSegmentedBodySizeSparseMetadata(t *testing.T) {
 				if index == count-1 {
 					metadata = parts[3]
 				}
-				size = size.withTransaction(parts[0], parts[1], metadata)
+				size = size.withTransaction(parts[0], parts[1], metadata, true)
 			}
 			require.Equal(t, bodyBudgetEncodedSize(t, eraConway, transactions),
 				size.size(eraConway))
@@ -55,7 +55,7 @@ func TestSegmentedBodySizeCandidateDoesNotAllocate(t *testing.T) {
 	allocations := testing.AllocsPerRun(100, func() {
 		size = segmentedBodySize{}
 		for range 1024 {
-			size = size.withTransaction(body, witnesses, metadata)
+			size = size.withTransaction(body, witnesses, metadata, true)
 		}
 	})
 	require.Equal(t, float64(0), allocations)
@@ -72,7 +72,7 @@ func BenchmarkSegmentedBodySize(b *testing.B) {
 			for b.Loop() {
 				var size segmentedBodySize
 				for range count {
-					size = size.withTransaction(body, witnesses, metadata)
+					size = size.withTransaction(body, witnesses, metadata, true)
 					if size.size(eraConway) == 0 {
 						b.Fatal("empty candidate size")
 					}

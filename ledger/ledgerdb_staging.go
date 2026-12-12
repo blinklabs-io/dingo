@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"context"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -35,6 +36,19 @@ type stagingLedgerDB struct {
 	// poolShare keeps the committed pool histories of one LedgerView's
 	// reads, for the reads made in its transaction.
 	poolShare *poolHistoryShare
+	// ctx, when set, is the request the epoch-boundary stake reads are made
+	// for: they return its error once it is done. The LedgerDB read methods
+	// take no context, so a read that can run for minutes is bound to its
+	// request through the handle it is made on.
+	ctx context.Context
+}
+
+// requestContext is the request s's reads are made for.
+func (s stagingLedgerDB) requestContext() context.Context {
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
 }
 
 func (s stagingLedgerDB) SavePoolStakeSnapshots(

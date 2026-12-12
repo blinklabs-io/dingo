@@ -14,12 +14,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package badger
+package leios
 
-import "time"
+import (
+	"os"
 
-const dirLockReleaseTimeout = 5 * time.Second
+	"golang.org/x/sys/windows"
+)
 
-// waitForDirLockRelease is a no-op on Windows: os/exec passes a child only the
-// handles it lists explicitly, so no child can inherit Badger's lock handle.
-func waitForDirLockRelease(string, time.Duration) bool { return true }
+func lockLocalVoteFile(f *os.File) error {
+	return windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, &windows.Overlapped{},
+	)
+}

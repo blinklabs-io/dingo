@@ -1287,12 +1287,11 @@ func (d *Database) UtxoRefsByIndexedAddressPage(
 		Limit:               limit + 1,
 		Offset:              offset,
 		Descending:          descending,
-		SkipAssets:          true,
 	}
 	if err := d.requireStore("UtxoRefsByIndexedAddressPage"); err != nil {
 		return nil, 0, false, err
 	}
-	rows, err := d.utxoStore().GetUtxosByAddressWithOrdering(
+	refs, err := d.utxoStore().GetUtxoRefsByAddressWithOrdering(
 		query,
 		txn.Metadata(),
 	)
@@ -1303,14 +1302,10 @@ func (d *Database) UtxoRefsByIndexedAddressPage(
 		return nil, 0, false, err
 	}
 	total := -1
-	if len(rows) > limit {
-		rows = rows[:limit]
-	} else if len(rows) > 0 || offset == 0 {
-		total = offset + len(rows)
-	}
-	refs := make([]models.UtxoId, len(rows))
-	for i := range rows {
-		refs[i] = models.UtxoId{Hash: rows[i].TxId, Idx: rows[i].OutputIdx}
+	if len(refs) > limit {
+		refs = refs[:limit]
+	} else if len(refs) > 0 || offset == 0 {
+		total = offset + len(refs)
 	}
 	return refs, total, true, nil
 }

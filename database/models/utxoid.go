@@ -19,3 +19,10 @@ type UtxoId struct {
 	Hash []byte
 	Idx  uint32
 }
+
+// UtxoCborEntry is the CBOR entry kept in the row of one output.
+type UtxoCborEntry struct {
+	Hash []byte
+	Idx  uint32
+	Data []byte
+}

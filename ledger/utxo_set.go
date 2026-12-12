@@ -1646,6 +1646,55 @@ type UtxoSetView interface {
 	Close()
 }
 
+// UtxoSetIndexedView is a UtxoSetView that reads the set's output index, so a
+// read of one address walks only the outputs filed under its index body.
+type UtxoSetIndexedView interface {
+	// EachIndexedUtxo calls fn for the outputs live at the view's point that
+	// are found under any of bodies, each once. It returns an error wrapping
+	// ErrUtxoSetNotIndexed, before calling fn, when the set keeps no
+	// complete output index.
+	EachIndexedUtxo(
+		bodies [][]byte,
+		fn func(txID []byte, index uint32, cbor []byte) error,
+	) error
+}
+
+// utxosByAddressInView returns the outputs of v that pay to one of addrs,
+// read through the output index when v keeps one and by walking every output
+// of v otherwise.
+func utxosByAddressInView(
+	addrs []gledger.Address,
+	v UtxoSetView,
+) ([]models.Utxo, error) {
+	if idx, ok := v.(UtxoSetIndexedView); ok {
+		bodies := make([][]byte, 0, len(addrs))
+		for _, addr := range addrs {
+			body, err := addressIndexBody(addr)
+			if err != nil {
+				return nil, fmt.Errorf("address index body: %w", err)
+			}
+			bodies = addIndexBody(bodies, body)
+		}
+		utxos, err := utxosByAddressFrom(
+			addrs, 0,
+			func(fn func(*models.Utxo) error) error {
+				return idx.EachIndexedUtxo(
+					bodies,
+					func(txID []byte, index uint32, cbor []byte) error {
+						return fn(&models.Utxo{
+							TxId: txID, OutputIdx: index, Cbor: cbor,
+						})
+					},
+				)
+			},
+		)
+		if !errors.Is(err, ErrUtxoSetNotIndexed) {
+			return utxos, err
+		}
+	}
+	return utxosByAddressFrom(addrs, 0, eachInView(v))
+}
+
 // liveUtxoView opens the transaction's live set snapshot as of at. An unpinned
 // query returns nil and reads the transaction's current set instead.
 func (ls *LedgerState) liveUtxoView(at QueryPoint, txn ledgerdb.Txn) (UtxoSetView, error) {

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
+	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
 )
 
@@ -129,6 +130,50 @@ func (n *Node) configuredShutdownTimeout() time.Duration {
 	return 30 * time.Second
 }
 
+// peerGovernorShutdownShare is the part of the remaining shutdown deadline
+// that stopping the peer governor may use: the governor waits for its workers
+// until its context is done, and the stops after it, the IndexerDB writer
+// among them, share the same deadline. A drain that never finishes would
+// otherwise leave them none, and a storage stop that cannot confirm leaves the
+// database open.
+const peerGovernorShutdownShare = 2
+
+// stopPeerGovernor stops pg, waiting for its workers for at most
+// 1/peerGovernorShutdownShare of what remains of ctx's deadline. A wait that
+// runs out leaves a worker running, and governor workers read ledger state, so
+// that failure is marked errStorageDrainUnconfirmed.
+func stopPeerGovernor(ctx context.Context, pg *peergov.PeerGovernor) error {
+	return stopPeerGovernorWith(ctx, pg.Stop)
+}
+
+func stopPeerGovernorWith(
+	ctx context.Context,
+	stop func(context.Context) error,
+) error {
+	stopCtx, cancel := peerGovernorStopContext(ctx)
+	defer cancel()
+	err := stop(stopCtx)
+	if err != nil && stopCtx.Err() != nil {
+		return errors.Join(errStorageDrainUnconfirmed, err)
+	}
+	return err
+}
+
+// peerGovernorStopContext derives the context the peer governor's Stop waits
+// on. Without a deadline there is nothing to apportion.
+func peerGovernorStopContext(
+	ctx context.Context,
+) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(
+		ctx,
+		max(time.Until(deadline), 0)/peerGovernorShutdownShare,
+	)
+}
+
 func closeOuroborosForShutdown(ouro *ouroborosPkg.Ouroboros) error {
 	err := ouro.Close()
 	if errors.Is(err, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
@@ -160,9 +205,9 @@ func closeOuroborosForShutdown(ouro *ouroborosPkg.Ouroboros) error {
 // storage must equally stop before phase 3 closes it here, and a component
 // added to one list cannot then be missed by the other. None of them depends
 // on n.chainSelector or n.peerGov still running, and quiesce already stops
-// them before n.peerGov. n.chainSelector.Stop and n.peerGov.Stop(ctx) stay
-// direct calls after this list (chainSelector.Stop only cancels and does not
-// wait; peerGov.Stop already honors ctx).
+// them before n.peerGov. n.chainSelector.Stop and the peer governor's stop
+// stay direct calls after this list (chainSelector.Stop only cancels and does
+// not wait; the governor's wait is bounded by stopPeerGovernor).
 func (n *Node) shutdownPhase1ComponentStops() []namedStop {
 	return append([]namedStop{
 		{
@@ -283,7 +328,10 @@ func (n *Node) shutdown() error {
 	}
 
 	if n.peerGov != nil {
-		if stopErr := n.peerGov.Stop(ctx); stopErr != nil {
+		if stopErr := stopPeerGovernor(ctx, n.peerGov); stopErr != nil {
+			if errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				storageDrainConfirmed = false
+			}
 			err = errors.Join(
 				err,
 				fmt.Errorf("peer governor shutdown: %w", stopErr),

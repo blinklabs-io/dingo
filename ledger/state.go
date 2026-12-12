@@ -73,6 +73,7 @@ import (
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // snapshotGenerationCounter gives every publication in this process a unique
@@ -1629,6 +1630,7 @@ type LedgerState struct {
 	// database connection.
 	txValidationCommitMutex sync.RWMutex
 	txValidationTransitions atomic.Int64
+	leiosValidationPrefixes leiosValidationPrefixCache
 	leiosSelectionMu        sync.Mutex
 	leiosSelections         map[*leiosSelectionCancellation]struct{}
 
@@ -14586,15 +14588,31 @@ func (ls *LedgerState) Phase2ResultCache() *eras.Phase2ResultCache {
 	return ls.phase2Results
 }
 
+// CurrentPParamsForReportingAndTip returns GetCurrentPParamsForReporting's
+// parameters and the ledger tip from one snapshot publication. Read apart, an
+// epoch boundary published between the two reads pairs one epoch's parameters
+// with the tip of the other.
+func (ls *LedgerState) CurrentPParamsForReportingAndTip() (
+	lcommon.ProtocolParameters,
+	ochainsync.Tip,
+) {
+	snapshot, tip := ls.loadStateSnapshots()
+	return withoutSyntheticV2CostModel(
+		snapshot.currentPParams,
+		snapshot.syntheticV2CostModelInEffect,
+		ls.config.Logger,
+	), cloneTip(tip.currentTip)
+}
+
 // GetCurrentPParamsForReporting returns the current protocol parameters with
 // HardForkBabbage's fabricated PlutusV2 cost model omitted for as long as it
 // hasn't been replaced by real governance/protocol-update data -- matching
-// what a real cardano-node reports. This is for
-// external reporting surfaces only: LocalStateQuery's GetCurrentProtocolParams
-// (ledger/queries.go), and the Blockfrost/UTXORPC/Mesh API adapters that
-// separately surface protocol parameters. Every other caller (script
-// validation, block-building limits, Leios committee parameters, governance
-// proposal decoding) must keep calling GetCurrentPParams: internal logic
+// what a real cardano-node reports. This is for external reporting surfaces
+// only: LocalStateQuery's GetCurrentProtocolParams (ledger/queries.go), the
+// Blockfrost and Mesh API adapters, and UTxO RPC through
+// CurrentPParamsForReportingAndTip. Every other caller (script validation,
+// block-building limits, Leios committee parameters, governance proposal
+// decoding) must keep calling GetCurrentPParams: internal logic
 // needs the real fabricated default unconditionally, since a genuine PlutusV2
 // script can arrive before the real update lands.
 func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameters {
@@ -14604,6 +14622,20 @@ func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameter
 		snapshot.syntheticV2CostModelInEffect,
 		ls.config.Logger,
 	)
+}
+
+// ConsensusContextGeneration identifies the published epoch, epoch nonce, era
+// and protocol parameters that CurrentEpochNonceAndPParamsForReporting
+// reports. It stays the same across publications that only move the applied
+// tip and changes when any of those inputs does, so a caller can reuse a
+// result derived from them while the value is unchanged. Zero means no
+// snapshot has been published.
+func (ls *LedgerState) ConsensusContextGeneration() uint64 {
+	snapshot := ls.loadConsensusSnapshot()
+	if snapshot == nil {
+		return 0
+	}
+	return snapshot.contextGeneration
 }
 
 // CurrentEpochNonceAndPParamsForReporting returns the current epoch, its
@@ -15623,16 +15655,75 @@ func (ls *LedgerState) UtxosByRefs(
 
 // UtxosByRefsBounded is UtxosByRefs for query.ReadUtxos: it observes ctx and
 // stops loading CBOR once maxBytes is exceeded, returning
-// database.ErrUtxoBytesExceeded.
+// database.ErrUtxoBytesExceeded. It also returns the ledger tip of the state
+// the outputs were read from, so a block committed during the call is in
+// both or in neither.
 func (ls *LedgerState) UtxosByRefsBounded(
 	ctx context.Context,
+	refs []models.UtxoId,
+	maxBytes int64,
+) ([]models.Utxo, ochainsync.Tip, error) {
+	var utxos []models.Utxo
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		utxos, err = ls.utxosByRefsBounded(ctx, txn, refs, maxBytes)
+		return err
+	})
+	if err != nil {
+		return nil, ochainsync.Tip{}, err
+	}
+	return utxos, tip, nil
+}
+
+// readLiveAtTip runs read in a read transaction that pins the live UTxO set
+// at one commit boundary and returns the ledger tip of that boundary. A block
+// commits its UTxO changes and its tip together, but the set applies them and
+// the tip is published only after the commit, so outputs read unpinned and a
+// separately read tip can each hold a block the other does not.
+func (ls *LedgerState) readLiveAtTip(
+	ctx context.Context,
+	read func(ledgerdb.Txn) error,
+) (ochainsync.Tip, error) {
+	for {
+		txn, tip, err := database.NewReadSnapshotWithAnchorContext(
+			ctx, ls.db, func(txn *database.Txn) error {
+				return ls.pinSetReadsResult(txn, true)
+			},
+		)
+		if errors.Is(err, errQueryViewSetPending) {
+			// The set is applying a committed batch, which the anchor cannot
+			// wait for while it holds the commit barrier.
+			select {
+			case <-ctx.Done():
+				return ochainsync.Tip{}, fmt.Errorf(
+					"wait for live ledger changes: %w", ctx.Err(),
+				)
+			case <-time.After(5 * time.Millisecond):
+				continue
+			}
+		}
+		if err != nil {
+			return ochainsync.Tip{}, err
+		}
+		defer txn.Release()
+		if err := read(txn); err != nil {
+			return ochainsync.Tip{}, err
+		}
+		return tip, nil
+	}
+}
+
+// utxosByRefsBounded is UtxosByRefsBounded's read, as txn sees the live set.
+func (ls *LedgerState) utxosByRefsBounded(
+	ctx context.Context,
+	txn ledgerdb.Txn,
 	refs []models.UtxoId,
 	maxBytes int64,
 ) ([]models.Utxo, error) {
 	if len(refs) == 0 {
 		return []models.Utxo{}, nil
 	}
-	r, ok := ls.utxoSetReader()
+	r, ok := ls.utxoSetReaderFor(txn)
 	if !ok {
 		return nil, ErrUtxoSetUnserved
 	}
@@ -15642,7 +15733,7 @@ func (ls *LedgerState) UtxosByRefsBounded(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		cbor, live, err := ls.utxoSetGet(r, nil, ref.Hash, ref.Idx)
+		cbor, live, err := ls.utxoSetGet(r, txn, ref.Hash, ref.Idx)
 		if err != nil {
 			return nil, err
 		}
@@ -16478,6 +16569,37 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 		pparams lcommon.ProtocolParameters,
 	) error,
 ) error {
+	return ls.withReusableResolvingTxValidationSession(
+		ctx, mode, expectedParentHash, referenceSlot, readWrite,
+		leiosClosureSemantics, validationBlock, nil, fn,
+	)
+}
+
+func (ls *LedgerState) withReusableResolvingTxValidationSession(
+	ctx context.Context,
+	mode txValidationMode,
+	expectedParentHash []byte,
+	referenceSlot *uint64,
+	readWrite bool,
+	leiosClosureSemantics bool,
+	validationBlock ledger.Block,
+	reuse *leiosValidationReuse,
+	fn func(
+		validate func(
+			tx ledger.Transaction,
+			consumedUtxos map[utxoref.Key]struct{},
+			createdUtxos map[utxoref.Key]lcommon.Utxo,
+			accounts *utxoref.StateOverlay,
+		) error,
+		stillCurrent func() bool,
+		commitIfCurrent func(func() error) (bool, error),
+		applyTx txValidationApplyFunc,
+		resolve txValidationResolveFunc,
+		isApplied txValidationAppliedFunc,
+		refScriptSize forging.TxRefScriptSizeFunc,
+		pparams lcommon.ProtocolParameters,
+	) error,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -16555,6 +16677,13 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				return storageFaultOrErr(lv, err)
 			}
 		}
+		validatedPrefix := 0
+		if reuse != nil {
+			validatedPrefix = ls.leiosValidationPrefixes.prefix(
+				snapshot.generation, reuse.key,
+			)
+		}
+		validationIndex := 0
 		validate := func(
 			tx ledger.Transaction,
 			consumedUtxos map[utxoref.Key]struct{},
@@ -16571,6 +16700,12 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				); err != nil {
 					return fmt.Errorf("load TX input state: %w", err)
 				}
+			}
+			index := validationIndex
+			validationIndex++
+			if reuse != nil && index < validatedPrefix {
+				reuse.reused++
+				return nil
 			}
 			validationEra, pp, err := snapshot.validationContext(tx)
 			if err != nil {
@@ -16647,6 +16782,11 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 					return &semanticTxValidationError{err: validationErr}
 				}
 				return validationErr
+			}
+			if reuse != nil {
+				ls.leiosValidationPrefixes.record(
+					snapshot.generation, reuse.key, index+1,
+				)
 			}
 			return nil
 		}
@@ -16801,17 +16941,19 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 		ctx = context.Background() //nolint:contextcheck // literal-nil fallback
 	}
 	slot := header.SlotNumber()
+	reuse := newLeiosValidationReuse(header, basis, txs)
 	basisIsCurrentTip := func() bool {
 		_, currentTip := ls.loadStateSnapshots()
 		return bytes.Equal(currentTip.currentTip.Point.Hash, basis)
 	}
-	return ls.withResolvingTxValidationSession(ctx,
+	return ls.withReusableResolvingTxValidationSession(ctx,
 		txValidationForge,
 		basis,
 		&slot,
 		true,
 		true,
 		nil,
+		reuse,
 		func(
 			validate func(
 				tx ledger.Transaction,
@@ -16908,6 +17050,14 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 						applyErr,
 					)
 				}
+				trace.SpanFromContext(ctx).SetAttributes(
+					attribute.Int(
+						"leios.validation.transactions_completed", i+1,
+					),
+					attribute.Int(
+						"leios.validation.transactions_reused", reuse.reused,
+					),
+				)
 				for _, utxo := range tx.Produced() {
 					created[utxoref.ForUtxo(utxo)] = utxo
 				}
@@ -17943,6 +18093,18 @@ func (ls *LedgerState) ledgerDB() ledgerdb.LedgerDB {
 		return ls.ldb
 	}
 	return stagingLedgerDB{LedgerDB: dbadapter.New(ls.db), ls: ls}
+}
+
+// ledgerDBContext is ledgerDB for a read made for ctx: its epoch-boundary
+// stake reconstructions stop with ctx's error once ctx is done, so a query
+// whose connection closed does not read on.
+func (ls *LedgerState) ledgerDBContext(ctx context.Context) ledgerdb.LedgerDB {
+	db := ls.ledgerDB()
+	if s, ok := db.(stagingLedgerDB); ok {
+		s.ctx = ctx
+		return s
+	}
+	return db
 }
 
 // rewardLikelihoodDB returns the store of the non-myopic likelihood state,

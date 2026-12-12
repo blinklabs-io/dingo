@@ -30,6 +30,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -163,6 +165,12 @@ type transactionEvaluator interface {
 // implement the BlockfrostNode interface.
 type NodeAdapter struct {
 	ledgerState *ledger.LedgerState
+	// paramsCache holds the prepared current protocol parameters for one
+	// ledger consensus context.
+	paramsCache atomic.Pointer[currentParamsEntry]
+	// paramsMu serializes conversion on a cache miss, so concurrent first
+	// requests for a new generation share one entry and one encoded body.
+	paramsMu sync.Mutex
 	// indexer is the IndexerDB the API rows are read from.
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
@@ -188,6 +196,9 @@ type NodeAdapter struct {
 	// immutablePoint, when set, replaces the ledger's immutable point; tests
 	// use it to fix the settled slot.
 	immutablePoint func(context.Context) (ocommon.Point, bool, error)
+	// scriptLocked holds the script-locked supply at a slot no rollback can
+	// reach.
+	scriptLocked scriptLockedBase
 	// assetList holds the asset count and listed quantities at a slot no
 	// rollback can reach.
 	assetList assetListBase
@@ -798,6 +809,40 @@ func (a *NodeAdapter) CurrentEpoch(
 func (a *NodeAdapter) CurrentProtocolParams() (
 	ProtocolParamsInfo, error,
 ) {
+	entry, err := a.currentParams()
+	if err != nil {
+		return ProtocolParamsInfo{}, err
+	}
+	return entry.info, nil
+}
+
+// currentParamsEntry is the current protocol parameters converted for
+// reporting, with the JSON body of GET /epochs/latest/parameters built the
+// first time it is asked for. Entries are immutable once published: readers
+// share the cost-model maps and the body.
+type currentParamsEntry struct {
+	generation uint64
+	info       ProtocolParamsInfo
+	bodyOnce   sync.Once
+	body       []byte
+	bodyErr    error
+}
+
+// currentParams returns the entry for the ledger's current consensus context,
+// converting the parameters only when that context has changed since the last
+// call. The generation is read before the parameters, so a publication in
+// between stores newer parameters under the older generation; the next call
+// then sees the newer generation and converts again.
+func (a *NodeAdapter) currentParams() (*currentParamsEntry, error) {
+	generation := a.ledgerState.ConsensusContextGeneration()
+	if cached := a.cachedParams(generation); cached != nil {
+		return cached, nil
+	}
+	a.paramsMu.Lock()
+	defer a.paramsMu.Unlock()
+	if cached := a.cachedParams(generation); cached != nil {
+		return cached, nil
+	}
 	// The IndexerDB's epoch row can lag the ledger across a rollover, so the
 	// epoch, its nonce and its parameters all come from one ledger snapshot.
 	epoch, nonce, pparams := a.ledgerState.
@@ -806,17 +851,46 @@ func (a *NodeAdapter) CurrentProtocolParams() (
 		// A Byron prefix has no protocol-parameter CBOR to report. Surface
 		// the sentinel so the handler can answer "not found" rather than
 		// reporting a node fault for an expected stage of a genesis sync.
-		return ProtocolParamsInfo{}, ErrProtocolParamsUnavailable
+		return nil, ErrProtocolParamsUnavailable
 	}
 	info, err := protocolParamsInfoFromNative(pparams, epoch)
 	if err != nil {
-		return ProtocolParamsInfo{}, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"convert current protocol parameters: %w",
 			err,
 		)
 	}
 	info.Nonce = hex.EncodeToString(nonce)
-	return info, nil
+	entry := &currentParamsEntry{generation: generation, info: info}
+	if generation != 0 {
+		a.paramsCache.Store(entry)
+	}
+	return entry, nil
+}
+
+func (a *NodeAdapter) cachedParams(generation uint64) *currentParamsEntry {
+	cached := a.paramsCache.Load()
+	if generation == 0 || cached == nil || cached.generation != generation {
+		return nil
+	}
+	return cached
+}
+
+// LatestProtocolParamsJSON returns the response body of
+// GET /epochs/latest/parameters, encoded once per consensus context.
+func (a *NodeAdapter) LatestProtocolParamsJSON() ([]byte, error) {
+	entry, err := a.currentParams()
+	if err != nil {
+		return nil, err
+	}
+	entry.bodyOnce.Do(func() {
+		var buf bytes.Buffer
+		entry.bodyErr = json.NewEncoder(&buf).Encode(
+			protocolParamsResponse(entry.info),
+		)
+		entry.body = buf.Bytes()
+	})
+	return entry.body, entry.bodyErr
 }
 
 // EpochProtocolParams returns protocol parameters for the
@@ -1107,7 +1181,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	}
 	// Script-locked supply: lovelace held in live UTxOs whose payment
 	// credential is a script.
-	locked, err := meta.GetScriptLockedSupply(txn.Metadata())
+	locked, err := a.scriptLockedSupply(ctx, txn)
 	if err != nil {
 		return NetworkInfo{}, fmt.Errorf(
 			"get script-locked supply: %w",
@@ -4888,14 +4962,33 @@ func (a *NodeAdapter) AddressTransactions(
 	if isPaymentCred {
 		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
 	}
-
-	total, err := a.db().CountTransactionsByAddress(
-		ctx,
-		addr,
-		from,
-		to,
-		nil,
+	return a.exactAddressTransactions(
+		ctx, address, addr, params.Pagination, from, to,
 	)
+}
+
+// exactAddressTransactions pages the transactions of an exact address. Count
+// and page share one read transaction so they agree, and the page query is
+// skipped when the offset is at or past the total, since it can only return
+// no rows.
+//
+// The history is in a strict order, so a page nearer its far end is the same
+// rows as the page counted from that end in the opposite order, reversed.
+// Reading that page instead skips the fewer rows: the page query walks every
+// row before its offset, so the last page of a long history in either order
+// would otherwise read the whole history.
+func (a *NodeAdapter) exactAddressTransactions(
+	ctx context.Context,
+	address string,
+	addr lcommon.Address,
+	params PaginationParams,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) ([]AddressTransactionInfo, int, error) {
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	total, err := db.CountTransactionsByAddress(ctx, addr, from, to, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"count address transactions for %q: %w",
@@ -4903,16 +4996,22 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-
-	txs, err := a.db().GetTransactionsByAddressWithOrder(
-		ctx,
-		addr,
-		params.Pagination.Count,
-		(params.Pagination.Page-1)*params.Pagination.Count,
-		params.Pagination.Order,
-		from,
-		to,
-		nil,
+	offset, ok := paginationOffset(params)
+	if !ok || offset >= total {
+		return []AddressTransactionInfo{}, total, nil
+	}
+	end := min(offset+params.Count, total)
+	limit, order := params.Count, params.Order
+	reversed := total-end < offset
+	if reversed {
+		offset, limit = total-end, end-offset
+		order = PaginationOrderAsc
+		if strings.EqualFold(params.Order, PaginationOrderAsc) {
+			order = PaginationOrderDesc
+		}
+	}
+	txs, err := db.GetTransactionsByAddressWithOrder(
+		ctx, addr, limit, offset, order, from, to, txn,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -4921,7 +5020,9 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-
+	if reversed {
+		slices.Reverse(txs)
+	}
 	ret, err := a.transactionPositionInfos(ctx, txs)
 	if err != nil {
 		return nil, 0, err
@@ -6141,7 +6242,7 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		}
 
 		history, err := poolRegistrationsBefore(
-			db, txn, pool, c.Operator, certSlot,
+			db, txn, pool, c.Operator, certSlot, tx.Slot,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -6195,7 +6296,11 @@ func poolCertificateSlot(
 
 // poolRegistrationsBefore returns the pool's registration in effect just
 // before slot, and the retirements filed before slot, for
-// poolRegistrationActiveEpoch. GetPool carries only the latest registration, which for a pool's newest
+// poolRegistrationActiveEpoch, counting only the certificates applied at or
+// before appliedSlot, the slot of the certificate's own transaction. A
+// certified closure applied after that transaction was not in the ledger when
+// the certificate applied, even when its context slot precedes slot. GetPool
+// carries only the latest registration, which for a pool's newest
 // certificate is that certificate itself, so an update would otherwise look
 // like a first registration.
 func poolRegistrationsBefore(
@@ -6204,13 +6309,14 @@ func poolRegistrationsBefore(
 	pool *models.Pool,
 	operator lcommon.PoolKeyHash,
 	slot uint64,
+	appliedSlot uint64,
 ) (*models.Pool, error) {
 	ret := &models.Pool{}
 	if pool == nil || slot == 0 {
 		return ret, nil
 	}
-	registrations, err := db.Metadata().GetPoolRegistrationsAtSlot(
-		[]lcommon.PoolKeyHash{operator}, slot-1, txn.Metadata(),
+	registrations, err := db.Metadata().GetPoolRegistrationsAppliedAtSlot(
+		[]lcommon.PoolKeyHash{operator}, slot-1, appliedSlot, txn.Metadata(),
 	)
 	if err != nil {
 		return nil, err
@@ -6220,7 +6326,7 @@ func poolRegistrationsBefore(
 	// retirement would hide an earlier one that ended the registration
 	// this certificate follows.
 	retirements, err := db.Metadata().GetPoolRetirementsBeforeSlot(
-		pool.ID, slot, txn.Metadata(),
+		pool.ID, slot, appliedSlot, txn.Metadata(),
 	)
 	if err != nil {
 		return nil, err
@@ -6481,15 +6587,15 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 		hashes = append(hashes, utxo.TxId)
 	}
 
-	txs, err := a.db().GetTransactionsByHashes(ctx, hashes, nil)
+	blockHashes, err := a.db().GetTransactionBlockHashes(ctx, hashes, nil)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"get transactions for address UTxO block mapping: %w",
+			"get transaction block hashes for address UTxO block mapping: %w",
 			err,
 		)
 	}
-	for _, tx := range txs {
-		ret[hex.EncodeToString(tx.Hash)] = hex.EncodeToString(tx.BlockHash)
+	for txHash, blockHash := range blockHashes {
+		ret[hex.EncodeToString([]byte(txHash))] = hex.EncodeToString(blockHash)
 	}
 	return ret, nil
 }

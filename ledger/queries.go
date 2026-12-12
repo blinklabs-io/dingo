@@ -1470,8 +1470,8 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // to move during the walk before this closed the gap -- confirmed live against
 // a real Preview cardano-node, every flagged row's own AddedSlot was strictly
 // after the pinned slot), ShelleyUtxoByAddressQuery
-// (queryShelleyUtxoByAddress, the same predicate and retention floor through
-// GetUtxosByAddressAsOf), ShelleyAccountStateQuery (queryShelleyAccountState,
+// (queryShelleyUtxoByAddress, the live UTxO set's view as of at, read through
+// its output index), ShelleyAccountStateQuery (queryShelleyAccountState,
 // the network_state row in effect at at.Slot), ShelleyStakeSnapshotsQuery
 // (queryShelleyStakeSnapshots, the mark/set/go rows of at's epoch, rejected
 // once the go snapshot leaves the pool-snapshot retention window, with the
@@ -1732,6 +1732,17 @@ func (ls *LedgerState) queryShelleyCbor(ctx context.Context, q *olocalstatequery
 			Number:  cbor.CborTagCbor,
 			Content: bounded.bareResult(),
 		}}, nil
+	}
+	// The snapshot handler answers with the bare snapshot, which the server
+	// wraps for the direct reply, so it is already GetCBOR's tag-24 content.
+	// The server's SRV-relay filter for NtC before v22 does not apply here:
+	// consensus encodes a GetCBOR result at the newest NtC version.
+	if snapshot, ok := inner.(olocalstatequery.LedgerPeerSnapshotResult); ok {
+		encoded, err := cbor.Encode(snapshot)
+		if err != nil {
+			return nil, err
+		}
+		return []any{cbor.Tag{Number: cbor.CborTagCbor, Content: encoded}}, nil
 	}
 	// A handler's []any{value} is the one-element era result wrapper of the
 	// direct reply; GetCBOR's tag-24 content is the bare result inside it,
@@ -2916,9 +2927,7 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	}
 	if view != nil {
 		defer view.Close()
-		utxos, err = utxosByAddressFrom(
-			addrs, 0, eachInView(view),
-		)
+		utxos, err = utxosByAddressInView(addrs, view)
 	} else if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
 	} else {

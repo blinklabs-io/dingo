@@ -930,6 +930,16 @@ type UtxoStore interface {
 	// script-locked supply (blockfrost /network supply.locked).
 	GetScriptLockedSupply(types.Txn) (uint64, error)
 
+	// GetScriptLockedSupplyChange returns the lovelace of script-addressed
+	// outputs added in the slots after afterSlot through throughSlot, and of
+	// script-addressed outputs spent in those slots. The script-locked supply
+	// at throughSlot is the supply at afterSlot plus added less spent.
+	GetScriptLockedSupplyChange(
+		afterSlot uint64,
+		throughSlot uint64,
+		txn types.Txn,
+	) (added uint64, spent uint64, err error)
+
 	// GetUtxoBalanceByAddress returns the live-UTxO lovelace balance,
 	// per-asset balances (ordered by policy id then name), and live UTxO
 	// count for the given address. Payment-credential mode aggregates
@@ -964,6 +974,15 @@ type UtxoStore interface {
 		*models.UtxoWithOrderingQuery,
 		types.Txn,
 	) ([]models.UtxoWithOrdering, error)
+
+	// GetUtxoRefsByAddressWithOrdering returns the references of the UTxOs
+	// GetUtxosByAddressWithOrdering would return for q, in the same order
+	// and under the same bounds, reading no value columns or assets. q must
+	// be non-nil.
+	GetUtxoRefsByAddressWithOrdering(
+		*models.UtxoWithOrderingQuery,
+		types.Txn,
+	) ([]models.UtxoId, error)
 
 	// GetUtxosWithHistory returns both live and spent UTxOs matching q,
 	// including their producing transaction position and producing/spending
@@ -1261,6 +1280,14 @@ type TransactionStore interface {
 		[][]byte, // hashes
 		types.Txn,
 	) ([]models.Transaction, error)
+
+	// GetTransactionBlockHashes maps each applied transaction hash to the
+	// hash of its block without loading the transactions' associations.
+	// Keys are the raw transaction hash bytes as a string.
+	GetTransactionBlockHashes(
+		[][]byte, // hashes
+		types.Txn,
+	) (map[string][]byte, error)
 
 	// GetTransactionsByBlockHash retrieves all transactions
 	// for a given block hash, ordered by block_index.
@@ -2401,31 +2428,33 @@ type MetadataStore interface {
 		types.Txn,
 	) (map[string]uint64, uint64, error)
 
+	// CountPoolBlocksByPoolInSlotRange is CountPoolBlocksInSlotRange without
+	// the total over every pool.
+	CountPoolBlocksByPoolInSlotRange(
+		[]lcommon.PoolKeyHash,
+		uint64, // startSlot
+		uint64, // endSlot
+		types.Txn,
+	) (map[string]uint64, error)
+
 	// GetPools retrieves pools by key hash in batch.
 	GetPools(
 		[]lcommon.PoolKeyHash,
 		types.Txn,
 	) ([]models.Pool, error)
 
-	// GetPoolRegistrationsAtSlot retrieves the latest registration for each
-	// requested pool at or before the supplied slot. Same-slot ordering must
-	// use block_index and cert_index so reward inputs reflect the historical
-	// epoch boundary, not the current denormalized pool row.
-	GetPoolRegistrationsAtSlot(
-		[]lcommon.PoolKeyHash,
-		uint64, // slot
-		types.Txn,
-	) ([]models.PoolRegistration, error)
-
-	// GetPoolRegistrationsAppliedAtSlot is GetPoolRegistrationsAtSlot over
-	// the registrations also added at or before the slot: the ledger as of
-	// the slot, as a rollback to it would leave it. A certified Leios
-	// closure's registration takes effect at its context slot, before the
-	// slot it was added at, and GetPoolRegistrationsAtSlot counts it from the
-	// context slot.
+	// GetPoolRegistrationsAppliedAtSlot retrieves the latest registration
+	// for each requested pool whose effective slot is at or before slot and
+	// that was added at or before appliedSlot. Same-slot ordering must use
+	// block_index and cert_index, not the current denormalized pool row.
+	// With both slots equal it is the ledger as of the slot, as a rollback to
+	// it would leave it: a certified Leios closure's registration takes
+	// effect at its context slot, before the slot it was added at. An
+	// appliedSlot of math.MaxUint64 ranks by effective slot alone.
 	GetPoolRegistrationsAppliedAtSlot(
 		[]lcommon.PoolKeyHash,
 		uint64, // slot
+		uint64, // appliedSlot
 		types.Txn,
 	) ([]models.PoolRegistration, error)
 
@@ -2438,14 +2467,16 @@ type MetadataStore interface {
 	) (uint64, bool, error)
 
 	// GetPoolRetirementsBeforeSlot returns the retirement certificates of the
-	// pool with the given row ID that take effect before slot, newest first.
-	// AddedSlot is the slot each takes effect at: a certified closure's
-	// ledger context slot, as the registration reads rank it. GetPool
-	// carries only a pool's latest retirement, which says nothing about the
-	// pool's state at an earlier certificate.
+	// pool with the given row ID that take effect before slot and were added
+	// at or before appliedSlot, newest first. AddedSlot is the slot each
+	// takes effect at: a certified closure's ledger context slot, as the
+	// registration reads rank it. GetPool carries only a pool's latest
+	// retirement, which says nothing about the pool's state at an earlier
+	// certificate.
 	GetPoolRetirementsBeforeSlot(
 		uint, // pool row ID
 		uint64, // slot
+		uint64, // appliedSlot
 		types.Txn,
 	) ([]models.PoolRetirement, error)
 
@@ -2458,6 +2489,21 @@ type MetadataStore interface {
 	// set epochStartSlot to the incoming boundary so registrations from the
 	// just-ended epoch are included in the pre-epoch selection.
 	GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash,
+		uint64, // epochStartSlot
+		uint64, // endedEpoch
+		uint64, // snapshotSlot
+		types.Txn,
+	) ([]models.PoolRegistration, error)
+
+	// GetPoolRegistrationsAppliedEffectiveForEpoch is
+	// GetPoolRegistrationsEffectiveForEpoch over the registrations and
+	// retirements also added at or before snapshotSlot: the selection the
+	// ledger as of snapshotSlot makes, as a rollback to it would leave it. A
+	// certified Leios closure's certificate takes effect at its context slot,
+	// before the slot it was added at, and
+	// GetPoolRegistrationsEffectiveForEpoch counts it from the context slot.
+	GetPoolRegistrationsAppliedEffectiveForEpoch(
 		[]lcommon.PoolKeyHash,
 		uint64, // epochStartSlot
 		uint64, // endedEpoch

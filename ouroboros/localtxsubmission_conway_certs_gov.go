@@ -385,13 +385,6 @@ func conwayPoolFailure(cause error) ([]any, bool) {
 			e.VrfKeyHash.Bytes(),
 		}, true
 	}
-	if e, ok := errorValue[conway.DuplicateVrfKeyError](cause); ok {
-		return []any{
-			shelleyPoolVRFKeyHashAlreadyRegistered,
-			e.NewPoolId.Bytes(),
-			e.VrfKeyHash.Bytes(),
-		}, true
-	}
 	return nil, false
 }
 
@@ -476,12 +469,30 @@ func conwayGovFailure(cause error) ([]any, bool, error) {
 	return nil, false, nil
 }
 
-// conwayProposalNetworkFailures encodes, proposal by proposal as GOV checks
-// them, a ProposalProcedureNetworkIdMismatch for the return account and a
-// TreasuryWithdrawalsNetworkIdMismatch for the withdrawal accounts.
+// conwayProposalNetworkFailures encodes a ProposalProcedureNetworkIdMismatch
+// for each return account and a TreasuryWithdrawalsNetworkIdMismatch for each
+// treasury withdrawal's accounts. GOV checks them proposal by proposal, the
+// return account first, and cardano-node 11.2.1 sends GOV's failures in
+// reverse check order.
 func conwayProposalNetworkFailures(e *eras.ProposalNetworkError) (any, bool, error) {
 	var failures ledgerFailures
-	for _, proposal := range e.Proposals {
+	for _, proposal := range slices.Backward(e.Proposals) {
+		if len(proposal.TreasuryAccounts) > 0 {
+			sorted := slices.Clone(proposal.TreasuryAccounts)
+			slices.SortStableFunc(sorted, compareRewardAccount)
+			raws := make([]any, 0, len(sorted))
+			for _, account := range sorted {
+				raw, err := account.Bytes()
+				if err != nil {
+					return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
+				}
+				raws = append(raws, raw)
+			}
+			failures = append(failures, []any{
+				conwayLedgerGovFailure,
+				[]any{conwayGovTreasuryNetworkIdMismatch, ledgerSet(raws), e.Network},
+			})
+		}
 		if proposal.ReturnAccount != nil {
 			raw, err := proposal.ReturnAccount.Bytes()
 			if err != nil {
@@ -492,23 +503,6 @@ func conwayProposalNetworkFailures(e *eras.ProposalNetworkError) (any, bool, err
 				[]any{conwayGovProposalNetworkIdMismatch, raw, e.Network},
 			})
 		}
-		if len(proposal.TreasuryAccounts) == 0 {
-			continue
-		}
-		sorted := slices.Clone(proposal.TreasuryAccounts)
-		slices.SortStableFunc(sorted, compareRewardAccount)
-		raws := make([]any, 0, len(sorted))
-		for _, account := range sorted {
-			raw, err := account.Bytes()
-			if err != nil {
-				return nil, true, fmt.Errorf("local-tx-submission: encode address: %w", err)
-			}
-			raws = append(raws, raw)
-		}
-		failures = append(failures, []any{
-			conwayLedgerGovFailure,
-			[]any{conwayGovTreasuryNetworkIdMismatch, ledgerSet(raws), e.Network},
-		})
 	}
 	if len(failures) == 0 {
 		return nil, false, nil

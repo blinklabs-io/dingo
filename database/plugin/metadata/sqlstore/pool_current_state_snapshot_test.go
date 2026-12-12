@@ -124,7 +124,9 @@ func TestPoolRegistrationReadsHoldOneSnapshotWithoutTxn(t *testing.T) {
 			call: func(
 				s *Store, pools []lcommon.PoolKeyHash,
 			) ([]models.PoolRegistration, error) {
-				return s.GetPoolRegistrationsAtSlot(pools, 5_000, nil)
+				return s.GetPoolRegistrationsAppliedAtSlot(
+					pools, 5_000, noAppliedBound, nil,
+				)
 			},
 		},
 		{

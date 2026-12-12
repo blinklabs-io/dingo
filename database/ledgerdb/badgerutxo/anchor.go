@@ -84,7 +84,7 @@ func (s *Store) AnchorView() (*AsOf, error) {
 			ErrRollbackBeyondJournal,
 		)
 	}
-	a, err := asOfIn(txn, anchor)
+	a, err := asOfIn(txn, anchor, s.indexer)
 	if err != nil {
 		txn.Discard()
 		return nil, err

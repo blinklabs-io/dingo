@@ -344,10 +344,13 @@ func localTxSubmissionCauses(err error) []error {
 	// ledger/eras failure detail may wrap a rule failure that is encodable
 	// on its own but carries less, such as one account of several. Keep the
 	// wrapper itself when nothing below it is recognized, so the
-	// mempool-failure text retains its context.
+	// mempool-failure text retains its context. A descent that splits
+	// nothing ends at a wrapper inside this chain, so keep the whole chain:
+	// ledger/eras may stack details for failures the join reports together.
 	if cause := errors.Unwrap(err); cause != nil && wrapsJoin(cause) {
 		causes := localTxSubmissionCauses(cause)
-		if slices.ContainsFunc(causes, isConwayLedgerFailure) {
+		if len(causes) > 1 &&
+			slices.ContainsFunc(causes, isConwayLedgerFailure) {
 			return causes
 		}
 	}

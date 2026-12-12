@@ -99,7 +99,7 @@ func CountPoolBlocksLifetime(
 	poolKeys []lcommon.PoolKeyHash,
 	endSlot uint64,
 ) (map[string]uint64, error) {
-	counts, _, err := meta.CountPoolBlocksInSlotRange(
+	counts, err := meta.CountPoolBlocksByPoolInSlotRange(
 		poolKeys, 0, endSlot, metaTxn,
 	)
 	if err != nil {

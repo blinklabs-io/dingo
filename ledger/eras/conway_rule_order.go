@@ -16,6 +16,8 @@ package eras
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"slices"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -30,7 +32,10 @@ import (
 // Transition/Extended.hs) prepends its own failures and prepends a sub-rule's
 // list element by element, which reverses that list. Conway applies MEMPOOL,
 // which runs LEDGER, so the failures LEDGER and UTXO check come out in check
-// order, while UTXOW's come out in reverse, after the whole UTXO subtree.
+// order, while UTXOW's and GOV's come out in reverse, UTXOW's after the
+// whole UTXO subtree. A cardano-ledger built after small-steps stopped
+// inverting predicate failures sends every rule's failures in check order;
+// this order follows cardano-node 11.2.1.
 //
 // LEDGER (eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs) runs
 // its own checks, then CERTS, then GOV, then UTXOW. UTXOW
@@ -51,24 +56,27 @@ var conwayLedgerRuleOrder = []lcommon.UtxoValidationRuleId{
 	lcommon.UtxoValidationRuleCertificateDeposits,
 	lcommon.UtxoValidationRuleCommitteeCertificates,
 	lcommon.UtxoValidationRulePoolCertificates,
-	// GOV: proposals, then votes.
-	lcommon.UtxoValidationRuleProposalProcedures,
-	lcommon.UtxoValidationRuleGovActionWellFormedness,
-	lcommon.UtxoValidationRuleHardForkCanFollow,
-	lcommon.UtxoValidationRuleProposalAncestry,
-	lcommon.UtxoValidationRuleProposalDeposit,
-	lcommon.UtxoValidationRuleProposalNetworkIds,
-	lcommon.UtxoValidationRuleProposalReturnAccounts,
-	lcommon.UtxoValidationRuleProposalReturnAddressShape,
-	lcommon.UtxoValidationRuleEmptyTreasuryWithdrawals,
-	lcommon.UtxoValidationRuleBootstrapAllowedGovActions,
-	lcommon.UtxoValidationRuleUnknownGovActionIds,
-	lcommon.UtxoValidationRuleVotingOnExpiredGovAction,
-	lcommon.UtxoValidationRuleBootstrapVotingRestrictions,
+	// GOV, in reverse: the vote checks, then the proposal checks, then the
+	// unelected committee voters GOV checks before any proposal.
 	lcommon.UtxoValidationRuleStakePoolVotingRestrictions,
 	lcommon.UtxoValidationRuleCCVotingRestrictions,
-	lcommon.UtxoValidationRuleUnelectedCommitteeVoters,
+	lcommon.UtxoValidationRuleVotingOnExpiredGovAction,
+	lcommon.UtxoValidationRuleBootstrapVotingRestrictions,
+	lcommon.UtxoValidationRuleUnknownGovActionIds,
 	lcommon.UtxoValidationRuleUnknownVoters,
+	lcommon.UtxoValidationRuleProposalAncestry,
+	lcommon.UtxoValidationRuleEmptyTreasuryWithdrawals,
+	// The guardrails script hash and committee update checks.
+	lcommon.UtxoValidationRuleGovActionWellFormedness,
+	lcommon.UtxoValidationRuleProposalNetworkIds,
+	lcommon.UtxoValidationRuleProposalDeposit,
+	lcommon.UtxoValidationRuleProposalReturnAccounts,
+	lcommon.UtxoValidationRuleProposalReturnAddressShape,
+	// actionWellFormed.
+	lcommon.UtxoValidationRuleProposalProcedures,
+	lcommon.UtxoValidationRuleHardForkCanFollow,
+	lcommon.UtxoValidationRuleBootstrapAllowedGovActions,
+	lcommon.UtxoValidationRuleUnelectedCommitteeVoters,
 	// UTXOW's subtree first. UTXO, in check order:
 	lcommon.UtxoValidationRuleDisjointRefInputs,
 	lcommon.UtxoValidationRuleOutsideValidityInterval,
@@ -155,13 +163,36 @@ func conwayRuleIdRank(id lcommon.UtxoValidationRuleId) int {
 type rankedRuleFailure struct {
 	rank int
 	err  error
+	// item, when set, places a failure about one of several proposals or
+	// certificates among the failures about the others.
+	item *ruleFailureItem
 }
 
-// sortRuleFailures orders failures by ledger position, keeping the order
-// they were found in within one position.
+// ruleFailureItem orders the failures GOV or CERTS reports about several
+// proposals or certificates: by sequence, the item's place in the order the
+// node sends the items in, then by within, the failure's place among that
+// item's failures. segment is the rank the block of them takes.
+type ruleFailureItem struct {
+	segment  int
+	sequence int
+	within   int
+}
+
+func (f rankedRuleFailure) sortKey() [3]int {
+	if f.item != nil {
+		return [3]int{f.item.segment, f.item.sequence, f.item.within}
+	}
+	// A failure not placed by item sorts after the placed ones at its rank.
+	return [3]int{f.rank, math.MaxInt, 0}
+}
+
+// sortRuleFailures orders failures by ledger position, and the failures
+// about several proposals or certificates by item, keeping the order they
+// were found in otherwise.
 func sortRuleFailures(failures []rankedRuleFailure) []error {
 	slices.SortStableFunc(failures, func(a, b rankedRuleFailure) int {
-		return a.rank - b.rank
+		aKey, bKey := a.sortKey(), b.sortKey()
+		return slices.Compare(aKey[:], bKey[:])
 	})
 	ret := make([]error, 0, len(failures))
 	for _, failure := range failures {
@@ -272,4 +303,168 @@ func withoutRedundantScriptDataHashFailures(
 		_, ok := errors.AsType[lcommon.MissingRedeemersForScriptDataHashError](f.err)
 		return ok
 	})
+}
+
+// conwayFailureRank returns the ledger position of a failure the upstream
+// rule with the given index found. Two gouroboros rules each bundle GOV
+// proposal checks the ledger runs apart (conwayGovTransition in Conway/
+// Rules/Gov.hs): GovActionWellFormedness sits where GOV checks the guardrails
+// script hash and committee updates, ProposalProcedures where it runs
+// actionWellFormed, and each failure ranks with the check that finds it.
+func conwayFailureRank(index int, err error) int {
+	if _, ok := errors.AsType[conway.CommitteeMemberAlreadyExpiredError](err); ok {
+		return conwayRuleIdRank(lcommon.UtxoValidationRuleGovActionWellFormedness)
+	}
+	if _, ok := errors.AsType[conway.MalformedGovActionError](err); ok {
+		return conwayRuleIdRank(lcommon.UtxoValidationRuleProposalProcedures)
+	}
+	return conwayRuleRank(index)
+}
+
+// conwayProposalRules are the rules that check one proposal at a time
+// within GOV, and conwayCertificateRules those that check one certificate at
+// a time within CERTS. Each stops at the first proposal or certificate it
+// rejects.
+var (
+	conwayProposalRules = []lcommon.UtxoValidationRuleId{
+		lcommon.UtxoValidationRuleProposalAncestry,
+		lcommon.UtxoValidationRuleEmptyTreasuryWithdrawals,
+		lcommon.UtxoValidationRuleGovActionWellFormedness,
+		lcommon.UtxoValidationRuleProposalNetworkIds,
+		lcommon.UtxoValidationRuleProposalDeposit,
+		lcommon.UtxoValidationRuleProposalReturnAccounts,
+		lcommon.UtxoValidationRuleProposalReturnAddressShape,
+		lcommon.UtxoValidationRuleProposalProcedures,
+		lcommon.UtxoValidationRuleHardForkCanFollow,
+		lcommon.UtxoValidationRuleBootstrapAllowedGovActions,
+	}
+	conwayCertificateRules = []lcommon.UtxoValidationRuleId{
+		lcommon.UtxoValidationRuleDelegation,
+		lcommon.UtxoValidationRuleCertificateDeposits,
+		lcommon.UtxoValidationRuleCommitteeCertificates,
+		lcommon.UtxoValidationRulePoolCertificates,
+	}
+)
+
+// conwayRuleId returns the Id of the upstream rule with the given index.
+func conwayRuleId(index int) (lcommon.UtxoValidationRuleId, bool) {
+	descriptors := conway.UtxoValidationRuleDescriptors()
+	if index < 0 || index >= len(descriptors) {
+		return "", false
+	}
+	return descriptors[index].Id, true
+}
+
+// minRuleRank returns the lowest ledger position among rules.
+func minRuleRank(rules []lcommon.UtxoValidationRuleId) int {
+	lowest := len(conwayLedgerRuleOrder)
+	for _, rule := range rules {
+		lowest = min(lowest, conwayRuleIdRank(rule))
+	}
+	return lowest
+}
+
+// proposalFailureItem places a failure about proposal index of count. GOV
+// checks each proposal in full before the next, and cardano-node 11.2.1
+// sends GOV's failures in reverse check order: the last proposal's first,
+// each proposal's in the reverse order the ledger position gives.
+func proposalFailureItem(rank, index, count int) *ruleFailureItem {
+	return &ruleFailureItem{
+		segment:  minRuleRank(conwayProposalRules),
+		sequence: count - 1 - index,
+		within:   rank,
+	}
+}
+
+// certificateFailureItem places a failure about certificate index of count.
+// CERTS (conwayCertsTransition in Conway/Rules/Certs.hs) runs the
+// certificates before the last as a nested CERTS and then the last one, and
+// small-steps reverses a sub-rule's failures at each level. The node so
+// sends the failures of the last certificate, and of every second one before
+// it, from the last, each in reverse check order; then those of the others
+// from the first, each in check order. The ledger positions of the CERTS
+// rules are in reverse check order.
+func certificateFailureItem(rank, index, count int) *ruleFailureItem {
+	fromLast := count - 1 - index
+	if fromLast%2 == 0 {
+		return &ruleFailureItem{
+			segment:  minRuleRank(conwayCertificateRules),
+			sequence: fromLast,
+			within:   rank,
+		}
+	}
+	return &ruleFailureItem{
+		segment:  minRuleRank(conwayCertificateRules),
+		sequence: 2*count - fromLast,
+		within:   -rank,
+	}
+}
+
+// conwayRuleFailures returns the failures for err, which rule found, with
+// detail the data the node reports for it. A failure about one of several
+// proposals or certificates is placed among the failures about the others,
+// and a network failure naming several proposals becomes one per proposal.
+func conwayRuleFailures(
+	rank int,
+	rule indexedUtxoValidationRule,
+	err error,
+	detail error,
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) []rankedRuleFailure {
+	wrap := func(e error) error {
+		return fmt.Errorf("conway utxo validation rule %d: %w", rule.index, e)
+	}
+	id, _ := conwayRuleId(rule.index)
+	switch {
+	case slices.Contains(conwayProposalRules, id) || isProposalFailure(err):
+		count := len(tx.ProposalProcedures())
+		if network, ok := errors.AsType[*ProposalNetworkError](detail); ok && count > 1 {
+			ret := make([]rankedRuleFailure, 0, len(network.Proposals))
+			for _, proposal := range network.Proposals {
+				ret = append(ret, rankedRuleFailure{
+					rank: rank,
+					err: wrap(&ProposalNetworkError{
+						Network:   network.Network,
+						Proposals: []ProposalNetworkAccounts{proposal},
+						Err:       network.Err,
+					}),
+					item: proposalFailureItem(rank, proposal.index, count),
+				})
+			}
+			return ret
+		}
+		if rule.validationFunc == nil || (count < 2 && !isProposalFailure(err)) {
+			break
+		}
+		index, ok := offendingProposal(err, rule.validationFunc, tx, slot, ls, pp)
+		if !ok {
+			break
+		}
+		if isProposalFailure(err) {
+			detail = proposalDetailAt(detail, tx, index)
+		}
+		failure := rankedRuleFailure{rank: rank, err: wrap(detail)}
+		if count > 1 {
+			failure.item = proposalFailureItem(rank, index, count)
+		}
+		return []rankedRuleFailure{failure}
+	case slices.Contains(conwayCertificateRules, id):
+		count := len(tx.Certificates())
+		if count < 2 || rule.validationFunc == nil {
+			break
+		}
+		index, ok := offendingCertificate(err, rule.validationFunc, tx, slot, ls, pp)
+		if !ok {
+			break
+		}
+		return []rankedRuleFailure{{
+			rank: rank,
+			err:  wrap(detail),
+			item: certificateFailureItem(rank, index, count),
+		}}
+	}
+	return []rankedRuleFailure{{rank: rank, err: wrap(detail)}}
 }

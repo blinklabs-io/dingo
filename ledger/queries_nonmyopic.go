@@ -296,7 +296,7 @@ func (ls *LedgerState) nonMyopicState(
 	if pp, ok := pparams.(interface{ MinPoolCostValue() uint64 }); ok {
 		minPoolCost = pp.MinPoolCostValue()
 	}
-	calc := snapshot.NewCalculator(ls.ledgerDB(), ls.config.Logger)
+	calc := snapshot.NewCalculator(ls.ledgerDBContext(ctx), ls.config.Logger)
 	distribution, err := calc.CalculateStakeDistributionWithInputsInTxn(
 		ctx,
 		txn,

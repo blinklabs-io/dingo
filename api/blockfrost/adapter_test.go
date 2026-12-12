@@ -1044,10 +1044,12 @@ INSERT INTO utxo (
 		require.NoError(t, err)
 	}
 	if len(utxo.Address) > 0 {
+		// Writers copy the producing transaction onto the row.
 		_, err = raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
-			utxoID,
+INSERT INTO utxo_address (utxo_id, address, tx_id)
+SELECT id, ?, tx_id FROM utxo WHERE id = ?`,
 			utxo.Address,
+			utxoID,
 		)
 		require.NoError(t, err)
 	}
@@ -1629,10 +1631,11 @@ func TestAddressTransactionsApplyResolvedBoundsToCountAndPage(t *testing.T) {
 		}
 		insertAdapterTransaction(t, raw, tx)
 		storePointerOutputCbor(t, db, block.txHash, 0, addr, 1_000_000)
-		// An API-mode writer stores the rendered address with the output.
+		// An API-mode writer stores the rendered address and the producing
+		// transaction with the output.
 		_, err := raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
+INSERT INTO utxo_address (utxo_id, address, tx_id)
+SELECT id, ?, tx_id FROM utxo WHERE tx_id = ? AND output_idx = 0`,
 			[]byte(addr.String()), tx.ID)
 		require.NoError(t, err)
 		_, err = raw.Exec(`

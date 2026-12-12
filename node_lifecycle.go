@@ -357,7 +357,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		}
 	}
 	if n.peerGov != nil {
-		if stopErr := n.peerGov.Stop(ctx); stopErr != nil {
+		if stopErr := stopPeerGovernor(ctx, n.peerGov); stopErr != nil {
 			err = errors.Join(
 				err,
 				fmt.Errorf("peer governor shutdown: %w", stopErr),
@@ -1972,10 +1972,13 @@ func (n *Node) swapInRestoredDataDir(
 	if err := lifecycle.RemoveRestoreWorkDir(backupDir); err != nil {
 		return "", fmt.Errorf("clear pre-restore backup: %w", err)
 	}
+	if err := preserveLeiosSigningState(dataDir, stagingDir); err != nil {
+		return "", fmt.Errorf("preserve leios signing state: %w", err)
+	}
 	if err := os.Rename(dataDir, backupDir); err != nil {
 		return "", fmt.Errorf("move aside current data directory: %w", err)
 	}
-	if err := fsyncdir.Sync(parentDir); err != nil {
+	if err := syncRestoreDataParent(parentDir, dataDir, backupDir); err != nil {
 		// dataDir was already renamed to backupDir above -- unlike the
 		// rename itself failing, dataDir is NOT left in place here, so
 		// the caller's usual "swap failed, dataDir still holds the
@@ -1992,7 +1995,11 @@ func (n *Node) swapInRestoredDataDir(
 		cause := fmt.Errorf("activate restored data directory: %w", err)
 		return "", rollbackRestoreSwap(dataDir, backupDir, stagingDir, cause)
 	}
-	return confirmRestoreSwap(parentDir, backupDir, fsyncdir.Sync(parentDir))
+	return confirmRestoreSwap(
+		parentDir,
+		backupDir,
+		syncRestoreDataParent(parentDir, dataDir, backupDir),
+	)
 }
 
 // rollbackRestoreSwap reinstates the original directory after its rename has
@@ -2005,7 +2012,7 @@ func rollbackRestoreSwap(dataDir, backupDir, preservedDir string, cause error) e
 		)
 	}
 	parentDir := filepath.Dir(dataDir)
-	if err := fsyncdir.Sync(parentDir); err != nil {
+	if err := syncRestoreDataParent(parentDir, dataDir, backupDir); err != nil {
 		return fmt.Errorf(
 			"%w (rolled back, but sync %q after rollback failed: %w)",
 			cause, parentDir, err,
@@ -2103,7 +2110,9 @@ func (n *Node) reconcileInterruptedLiveRestoreSwap() error {
 				backupDir, dataDir, err,
 			)
 		}
-		if err := fsyncdir.Sync(filepath.Dir(dataDir)); err != nil {
+		if err := syncRestoreDataParent(
+			filepath.Dir(dataDir), dataDir, backupDir,
+		); err != nil {
 			return fmt.Errorf(
 				"sync %q after rolling back interrupted restore swap: %w",
 				filepath.Dir(dataDir), err,
@@ -2114,6 +2123,13 @@ func (n *Node) reconcileInterruptedLiveRestoreSwap() error {
 	case dataErr != nil:
 		return fmt.Errorf("stat data directory %q: %w", dataDir, dataErr)
 	default:
+		if present, err := hasLeiosSigningState(dataDir, backupDir); err != nil {
+			return err
+		} else if present {
+			if err := fsyncdir.SyncStrict(filepath.Dir(dataDir)); err != nil {
+				return err
+			}
+		}
 		n.config.logger.Warn(
 			"found a completed live restore swap whose pre-restore backup "+
 				"was never confirmed and removed; starting on the restored "+
