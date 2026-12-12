@@ -72,7 +72,7 @@ func TestAccountBalance(t *testing.T) {
 		t, lcommon.AddressTypeKeyNone, paymentKey, nil,
 	)
 	tipHash := testHash(0x99)
-	deps.chain.tip = ochainsync.Tip{
+	deps.database.scanTip = ochainsync.Tip{
 		Point:       ocommon.NewPoint(500, tipHash),
 		BlockNumber: 25,
 	}
@@ -338,7 +338,7 @@ func TestAccountBalanceHistoricalEmptyIdentifier(t *testing.T) {
 	addr := testAddress(
 		t, lcommon.AddressTypeKeyNone, testKeyHash(0x36), nil,
 	)
-	deps.chain.tip = ochainsync.Tip{
+	deps.database.scanTip = ochainsync.Tip{
 		Point:       ocommon.NewPoint(70, testHash(0x37)),
 		BlockNumber: 7,
 	}

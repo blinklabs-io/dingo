@@ -81,7 +81,8 @@ type ServerConfig struct {
 	CORSAllowedOrigins []string
 	TLS                apiconfig.EffectiveTLS
 	// accountCoinsPageSize, accountCoinsPageCandidates and
-	// accountCoinsPageBytes bound one streamed /account/coins page. They are
+	// accountCoinsPageBytes bound one page of the current account UTxO
+	// scan for /account/coins and /account/balance. They are
 	// unexported so paging stays a server invariant rather than part of the
 	// Mesh wire contract.
 	accountCoinsPageSize       int

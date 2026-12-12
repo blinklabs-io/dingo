@@ -124,6 +124,17 @@ func convertTransaction(
 ) *Transaction {
 	txHash := hex.EncodeToString(tx.Hash)
 	status := txStatus(tx.Valid)
+	// A phase-2 failure still spends collateral and creates its return.
+	// The store also lists the spent collateral among Inputs, so use the
+	// collateral edges alone for these successful balance changes.
+	if !tx.Valid && (len(tx.Collateral) > 0 || tx.CollateralReturn != nil) {
+		tx.Inputs = tx.Collateral
+		tx.Outputs = nil
+		if tx.CollateralReturn != nil {
+			tx.Outputs = []models.Utxo{*tx.CollateralReturn}
+		}
+		status = txStatus(true)
+	}
 
 	ops := make(
 		[]*Operation,

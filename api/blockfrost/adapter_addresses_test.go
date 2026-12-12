@@ -681,6 +681,12 @@ func TestNodeAdapterAddressBatchedBalanceIsExact(t *testing.T) {
 			Quantity: "18446744073709551616",
 		},
 	}, got.Amount)
+
+	cred := testBech32(t, "addr_vkh", addr.PaymentKeyHash().Bytes())
+	byCred, err := adapter.Address(t.Context(), cred)
+	require.NoError(t, err)
+	require.Equal(t, "19000000", byCred.Amount[0].Quantity)
+	require.Equal(t, got.Amount[1:], byCred.Amount[1:])
 }
 
 func TestNodeAdapterAddressReadBudget(t *testing.T) {

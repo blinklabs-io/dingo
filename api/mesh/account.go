@@ -15,14 +15,15 @@
 package mesh
 
 import (
-	"cmp"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net/http"
 	"slices"
-	"strconv"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	dledger "github.com/blinklabs-io/dingo/ledger"
@@ -61,30 +62,32 @@ func (s *Server) handleAccountBalance(
 		return
 	}
 
-	var balances []*Amount
+	filter, meshErr := requestedCurrencies(req.Currencies)
+	if meshErr != nil {
+		writeError(w, meshErr)
+		return
+	}
+	var balance models.AddressBalance
+	var err error
 	if point.historical {
-		historical, err := s.config.Database.
+		balance, err = s.config.Database.
 			UtxoBalanceByAddressAtSlot(r.Context(), addr, point.slot)
-		if err != nil {
-			s.writeAccountBalanceError(w, r, req, point, err)
-			return
-		}
-		balances = aggregateAddressBalance(historical)
 	} else {
-		utxos, err := s.config.Database.UtxosByAddress(
-			r.Context(),
-			[]ledger.Address{addr},
-		)
-		if err != nil {
-			s.writeAccountBalanceError(w, r, req, point, err)
+		pattern, patternErr := models.ExactUtxoAddressPattern(addr)
+		if patternErr != nil {
+			writeError(w, wrapErr(ErrInvalidRequest, patternErr))
 			return
 		}
-		balances = aggregateBalances(utxos)
+		balance, point.blockID, err = s.currentBalance(r.Context(), pattern)
+	}
+	if err != nil {
+		s.writeAccountBalanceError(w, r, req, point, err)
+		return
 	}
 
 	writeJSON(w, http.StatusOK, &AccountBalanceResponse{
 		BlockIdentifier: point.blockID,
-		Balances:        balances,
+		Balances:        aggregateAddressBalance(balance, filter),
 	})
 }
 
@@ -154,15 +157,8 @@ func (s *Server) resolveBalancePoint(
 	hasHash := id != nil && id.Hash != nil && *id.Hash != ""
 	hasIndex := id != nil && id.Index != nil
 	if !hasHash && !hasIndex {
-		tip := s.config.Chain.Tip()
-		blockID, err := s.tipBlockID(tip)
-		if err != nil {
-			return balancePoint{}, wrapErr(ErrInternal, err)
-		}
-		return balancePoint{
-			blockID: blockID,
-			slot:    tip.Point.Slot,
-		}, nil
+		// The current point comes from the same snapshot as its UTxOs.
+		return balancePoint{}, nil
 	}
 
 	block, meshErr := s.lookupBlock(ctx, id)
@@ -180,76 +176,156 @@ func (s *Server) resolveBalancePoint(
 	}, nil
 }
 
-// aggregateBalances sums ADA and native asset amounts
-// across all UTxOs into Mesh Amount entries.
-func aggregateBalances(utxos []models.Utxo) []*Amount {
-	var totalLovelace uint64
-	type assetKey struct {
-		policyHex string
-		nameHex   string
-	}
-	assetTotals := make(map[assetKey]uint64)
-
-	for i := range utxos {
-		totalLovelace += uint64(utxos[i].Amount)
-		for j := range utxos[i].Assets {
-			asset := &utxos[i].Assets[j]
-			key := assetKey{
-				policyHex: hex.EncodeToString(
-					asset.PolicyId,
-				),
-				nameHex: hex.EncodeToString(
-					asset.Name,
-				),
+// scanAccount returns the tip of the snapshot that supplied every page.
+func (s *Server) scanAccount(
+	ctx context.Context,
+	pattern models.UtxoAddressPattern,
+	visit func([]models.Utxo) error,
+) (*BlockIdentifier, error) {
+	tip, err := s.config.Database.ScanUtxosByAddress(
+		ctx,
+		&models.UtxoWithOrderingQuery{
+			AddressPatterns: []models.UtxoAddressPattern{pattern},
+			Limit:           s.config.accountCoinsPageSize,
+		},
+		s.config.accountCoinsPageCandidates,
+		s.config.accountCoinsPageBytes,
+		func(page []models.UtxoWithOrdering) error {
+			utxos := make([]models.Utxo, len(page))
+			for i := range page {
+				utxo := &utxos[i]
+				*utxo = page[i].Utxo
+				// The scan carries output CBOR without separate asset rows.
+				if len(utxo.Assets) == 0 && len(utxo.Cbor) > 0 {
+					assets, err := outputAssets(utxo)
+					if err != nil {
+						return fmt.Errorf(
+							"decode assets of %x#%d: %w",
+							utxo.TxId, utxo.OutputIdx, err,
+						)
+					}
+					utxo.Assets = assets
+				}
 			}
-			assetTotals[key] += uint64(asset.Amount)
-		}
-	}
-
-	balances := make(
-		[]*Amount, 1, 1+len(assetTotals),
+			return visit(utxos)
+		},
 	)
-	balances[0] = convertAmount(totalLovelace)
-
-	// Sort asset keys for deterministic ordering.
-	keys := make([]assetKey, 0, len(assetTotals))
-	for k := range assetTotals {
-		keys = append(keys, k)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(keys, func(a, b assetKey) int {
-		if c := cmp.Compare(
-			a.policyHex, b.policyHex,
-		); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.nameHex, b.nameHex)
-	})
-	for _, key := range keys {
-		balances = append(balances, &Amount{
-			Value: strconv.FormatUint(
-				assetTotals[key], 10,
-			),
-			Currency: nativeAssetCurrency(
-				key.policyHex,
-				key.nameHex,
-			),
-		})
-	}
-	return balances
+	return s.tipBlockID(tip)
 }
 
-func aggregateAddressBalance(balance models.AddressBalance) []*Amount {
-	balances := make([]*Amount, 1, len(balance.Assets)+1)
-	balances[0] = convertAmount(balance.Lovelace)
+func (s *Server) currentBalance(
+	ctx context.Context,
+	pattern models.UtxoAddressPattern,
+) (models.AddressBalance, *BlockIdentifier, error) {
+	var balance models.AddressBalance
+	type assetKey struct{ policy, name string }
+	totals := make(map[assetKey]*big.Int)
+	blockID, err := s.scanAccount(
+		ctx,
+		pattern,
+		func(utxos []models.Utxo) error {
+			for i := range utxos {
+				u := &utxos[i]
+				if uint64(u.Amount) > math.MaxUint64-balance.Lovelace {
+					return errors.New("UTxO balance overflow")
+				}
+				balance.Lovelace += uint64(u.Amount)
+				for j := range u.Assets {
+					asset := &u.Assets[j]
+					key := assetKey{string(asset.PolicyId), string(asset.Name)}
+					total := totals[key]
+					if total == nil {
+						total = new(big.Int)
+						totals[key] = total
+					}
+					total.Add(
+						total,
+						new(big.Int).SetUint64(uint64(asset.Amount)),
+					)
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return models.AddressBalance{}, nil, err
+	}
+	balance.Assets = make([]models.AssetBalance, 0, len(totals))
+	for key, total := range totals {
+		balance.Assets = append(balance.Assets, models.AssetBalance{
+			PolicyId: []byte(key.policy), Name: []byte(key.name), Amount: total,
+		})
+	}
+	slices.SortFunc(balance.Assets, func(a, b models.AssetBalance) int {
+		if c := bytes.Compare(a.PolicyId, b.PolicyId); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.Name, b.Name)
+	})
+	return balance, blockID, nil
+}
+
+// A native asset's symbol is its hex name, which can recur under other policies.
+type currencyKey struct {
+	symbol   string
+	decimals int32
+	policy   string
+}
+
+type currencyFilter map[currencyKey]struct{}
+
+func requestedCurrencies(currencies []*Currency) (currencyFilter, *Error) {
+	if len(currencies) == 0 {
+		return nil, nil
+	}
+	filter := make(currencyFilter, len(currencies))
+	for _, c := range currencies {
+		if c == nil || c.Decimals < 0 {
+			return nil, ErrInvalidRequest
+		}
+		policy, ok := c.Metadata["policyId"].(string)
+		if !ok && c.Metadata["policyId"] != nil {
+			return nil, ErrInvalidRequest
+		}
+		if name, ok := c.Metadata["assetName"]; ok && name != c.Symbol {
+			return nil, ErrInvalidRequest
+		}
+		filter[currencyKey{c.Symbol, c.Decimals, policy}] = struct{}{}
+	}
+	return filter, nil
+}
+
+func (f currencyFilter) matches(c *Currency) bool {
+	if f == nil {
+		return true
+	}
+	policy, _ := c.Metadata["policyId"].(string)
+	_, ok := f[currencyKey{c.Symbol, c.Decimals, policy}]
+	return ok
+}
+
+func aggregateAddressBalance(
+	balance models.AddressBalance,
+	filter currencyFilter,
+) []*Amount {
+	balances := make([]*Amount, 0, len(balance.Assets)+1)
+	if filter.matches(adaCurrency()) {
+		balances = append(balances, convertAmount(balance.Lovelace))
+	}
 	for i := range balance.Assets {
 		asset := &balance.Assets[i]
-		balances = append(balances, &Amount{
-			Value: strconv.FormatUint(asset.Amount, 10),
-			Currency: nativeAssetCurrency(
-				hex.EncodeToString(asset.PolicyId),
-				hex.EncodeToString(asset.Name),
-			),
-		})
+		currency := nativeAssetCurrency(
+			hex.EncodeToString(asset.PolicyId),
+			hex.EncodeToString(asset.Name),
+		)
+		if filter.matches(currency) {
+			balances = append(balances, &Amount{
+				Value: asset.Amount.String(), Currency: currency,
+			})
+		}
 	}
 	return balances
 }

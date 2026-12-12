@@ -10116,8 +10116,10 @@ summary reads live outputs in keyset pages from the rendered-address index
 once its backfill is complete. While the index is incomplete, the summary
 reads coarse credential candidates and compares decoded addresses. Both paths
 fold the matched outputs into big-integer sums and count the rows they read
-against the configured budget. The bare-credential aggregate sums text amounts
-in Go with `uint64` overflow checks.
+against the configured budget. The bare-credential and historical
+address queries check each quantity against the `uint64` output range and
+accumulate native asset totals as `*big.Int` in `models.AssetBalance.Amount`.
+Lovelace totals retain their `uint64` overflow check.
 
 `models.AddressBalanceLimits` bounds the read: `MaxUtxos` adds a `LIMIT` of one
 row past the limit to the lovelace scan, and `MaxAssets` stops the asset scan
@@ -10187,8 +10189,9 @@ arbitrary-precision parsing. Step and inverse operations share those rules.
 SQL branches into a single query, mirroring `GetUtxosByAddressWithOrdering`. The
 coordinated `Database.UtxosByAddress` builds one exact-address pattern per input
 address and applies the same exact-address CBOR filtering as the single-address
-case. Mesh's current-tip `/account/balance` reads it from the IndexerDB
-through `MeshDatabase.UtxosByAddress`.
+case. Mesh reads current balances and coins with
+`MeshDatabase.ScanUtxosByAddress`. The scan takes the outputs and block
+identifier from one IndexerDB snapshot and visits the outputs in pages.
 
 `GetUtxosByAddress` (and `Database.UtxosByAddress`) take an optional
 `maxResults` bound for a caller that cannot afford an unbounded result: a

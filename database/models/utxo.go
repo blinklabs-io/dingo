@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/types"
@@ -667,7 +668,8 @@ type AddressBalance struct {
 type AssetBalance struct {
 	PolicyId []byte
 	Name     []byte
-	Amount   uint64
+	// Amount can exceed uint64 even when each output fits.
+	Amount *big.Int
 }
 
 // UtxoSlot allows providing a slot number with a ledger.Utxo object

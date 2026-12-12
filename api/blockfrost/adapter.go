@@ -4379,7 +4379,7 @@ func (a *NodeAdapter) addressSummary(
 			amounts = append(amounts, AddressAmountInfo{
 				Unit: hex.EncodeToString(asset.PolicyId) +
 					hex.EncodeToString(asset.Name),
-				Quantity: strconv.FormatUint(asset.Amount, 10),
+				Quantity: asset.Amount.String(),
 			})
 		}
 	}
