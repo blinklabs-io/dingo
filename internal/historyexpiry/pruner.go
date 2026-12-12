@@ -77,7 +77,10 @@ type metrics struct {
 	held    prometheus.Gauge
 }
 
-func newMetrics(reg prometheus.Registerer) *metrics {
+// newMetrics registers the pruner's series on reg. A registration failure
+// other than a collector already on reg is logged, and the pruner runs with
+// unregistered series.
+func newMetrics(reg prometheus.Registerer, logger *slog.Logger) *metrics {
 	if reg == nil {
 		return &metrics{
 			cursor:  prometheus.NewGauge(prometheus.GaugeOpts{}),
@@ -106,9 +109,10 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 				"payload still in use names them.",
 		})),
 	}
-	if r.Err() != nil {
+	if err := r.Err(); err != nil {
 		r.Rollback()
-		return newMetrics(nil)
+		logger.Error("history expiry: failed to register metrics", "error", err)
+		return newMetrics(nil, logger)
 	}
 	return m
 }
@@ -137,7 +141,7 @@ func NewPruner(cfg PrunerConfig) *Pruner {
 		logger:      cfg.Logger,
 		ledgerState: cfg.LedgerState,
 		db:          cfg.DB,
-		metrics:     newMetrics(cfg.Registerer),
+		metrics:     newMetrics(cfg.Registerer, cfg.Logger),
 	}
 }
 
@@ -484,7 +488,7 @@ func (p *Pruner) Start(ctx context.Context) error {
 	ctx, p.cancel = context.WithCancel(ctx) //nolint:gosec
 
 	p.metrics.cursor.Set(float64(p.loadCursor()))
-	if held, err := p.db.HistoryExpiryHeld(); err == nil {
+	if held, ok := p.loadHeld(); ok {
 		p.metrics.held.Set(float64(len(held)))
 	}
 	p.wg.Go(func() {

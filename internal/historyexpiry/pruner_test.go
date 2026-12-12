@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -813,4 +814,75 @@ func TestPrunerReportsExpiryMetrics(t *testing.T) {
 		2,
 		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
 	)
+}
+
+// TestPrunerCountsOnlyBlocksItExpires requires the expired counter to skip a
+// held block that is no longer stored, as after a rollback removed it.
+func TestPrunerCountsOnlyBlocksItExpires(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	freeHash := insertTestBlock(t, db, 9, 0x09)
+	require.NoError(t, db.SetHistoryExpiryHeld([]database.HeldBlock{
+		{Slot: 8, Hash: bytes.Repeat([]byte{0x08}, 32)},
+	}))
+	reg := prometheus.NewRegistry()
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Registerer:  reg,
+		Held: func(context.Context, uint64, []byte) (bool, error) {
+			return false, nil
+		},
+	})
+
+	pruner.prune(context.Background())
+
+	require.True(t, blockIsExpired(t, db, 9, freeHash))
+	assert.EqualValues(
+		t,
+		1,
+		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
+	)
+}
+
+// TestPrunerLogsMetricsRegistrationFailure requires a registration failure
+// other than a reused collector to be logged rather than dropped.
+func TestPrunerLogsMetricsRegistrationFailure(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "dingo_history_expiry_cursor_slot",
+		Help: "a conflicting help string",
+	})))
+	var logs bytes.Buffer
+	NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+		DB:          newTestDB(t),
+		Logger:      slog.New(slog.NewTextHandler(&logs, nil)),
+		Frequency:   time.Hour,
+		Registerer:  reg,
+	})
+	assert.Contains(t, logs.String(), "failed to register metrics")
+}
+
+// TestPrunerStartLogsUnreadableHeldBlocks requires Start to log a failure to
+// read the held blocks it reports.
+func TestPrunerStartLogsUnreadableHeldBlocks(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryHeldKey, "not-a-held-entry", nil,
+	))
+	var logs bytes.Buffer
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+		DB:          db,
+		Logger:      slog.New(slog.NewTextHandler(&logs, nil)),
+		Frequency:   time.Hour,
+		Registerer:  prometheus.NewRegistry(),
+	})
+	require.NoError(t, pruner.Start(context.Background()))
+	require.NoError(t, pruner.Stop(context.Background()))
+	assert.Contains(t, logs.String(), "failed to read held blocks")
 }
