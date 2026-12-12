@@ -121,13 +121,15 @@ type Parameters struct {
 	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee).
 	// When non-nil, a pool's effective margin in the reward split is
 	// max(pool.Margin, MinPoolMargin), so a pool registered below the floor is
-	// paid out as if it registered at the floor. It is the enacted Dijkstra
-	// parameter; nil (before Dijkstra, or unset) reproduces the pre-CIP-23
-	// split byte-for-byte. Must be in [0, 1] when set.
+	// paid out as if it registered at the floor. It is the enacted parameter
+	// of a reward round at protocol major version 12 or later; nil (earlier,
+	// or unset) reproduces the pre-CIP-23 split byte-for-byte. Must be in
+	// [0, 1] when set.
 	MinPoolMargin *big.Rat
 	// MinPoolCost is the enacted minimum pool cost (minimum fixed fee). A
 	// pool's effective cost in the reward split is max(pool.Cost, MinPoolCost).
-	// Zero (before Dijkstra) leaves every declared cost unchanged.
+	// Zero (before protocol major version 12) leaves every declared cost
+	// unchanged.
 	MinPoolCost uint64
 	// PledgeLeverageEnabled turns on the CIP-50 pledge-leverage cap. It is a
 	// consensus-affecting feature gate that defaults off; enable it only on a

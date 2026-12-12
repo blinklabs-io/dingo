@@ -3833,17 +3833,21 @@ func (e *Engine) SaveRewardAdaPotsForEpoch(
 	return nil
 }
 
-// ApplyPoolMinimaPParams copies the enacted Dijkstra minimum pool margin and
-// minimum pool cost onto the reward parameters. Dijkstra reward calculation
-// pays each pool as if it declared max(declared, minimum). Parameters from
-// earlier eras leave both minima unset, so their split is unchanged.
+// ApplyPoolMinimaPParams copies the enacted minimum pool margin and minimum
+// pool cost from the reward round's protocol parameters onto the reward
+// parameters, so the split pays each pool as if it declared
+// max(declared, minimum). The reference applies that clamp only when the
+// parameters' protocol major version is at least 12; Conway parameters
+// translated into Dijkstra keep their earlier version and leave both minima
+// unset, as do parameters from every earlier era.
 func ApplyPoolMinimaPParams(
 	params *rewards.Parameters,
 	pparams lcommon.ProtocolParameters,
 ) {
 	params.MinPoolMargin = nil
 	params.MinPoolCost = 0
-	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); ok {
+	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); ok &&
+		pp.ProtocolVersion.Major >= dijkstra.MinProtocolVersionDijkstra {
 		params.MinPoolMargin = CloneCBORRat(pp.MinPoolMargin)
 		params.MinPoolCost = pp.MinPoolCost
 	}
@@ -3957,9 +3961,8 @@ func (e *Engine) RewardParameters(
 	// At the first Dijkstra reward round, the performance epoch still carries
 	// Conway parameters, while the reference's prevPParams has already been
 	// upgraded by Dijkstra enactment. Use the calculation epoch's enacted value
-	// for CIP-50 and the pool minima at that boundary; other reward inputs
-	// remain performance-era.
-	enactedRulePParams := performancePParams
+	// for CIP-50 at that boundary; other reward inputs remain performance-era.
+	pledgeLeveragePParams := performancePParams
 	calculationEraDesc, ok := e.host.EraByID(calculationEpochRow.EraId)
 	if !ok || calculationEraDesc == nil {
 		return nil, rewards.Parameters{}, fmt.Errorf(
@@ -3969,7 +3972,7 @@ func (e *Engine) RewardParameters(
 	}
 	if calculationEraDesc.Id == eras.DijkstraEraDesc.Id &&
 		performanceEraDesc.Id != eras.DijkstraEraDesc.Id {
-		enactedRulePParams, err = e.loadPersistedRewardProtocolParameters(
+		pledgeLeveragePParams, err = e.loadPersistedRewardProtocolParameters(
 			calculationEpoch, *calculationEraDesc, txn,
 		)
 		if err != nil {
@@ -3978,7 +3981,7 @@ func (e *Engine) RewardParameters(
 				calculationEpoch, err,
 			)
 		}
-		if enactedRulePParams == nil {
+		if pledgeLeveragePParams == nil {
 			return nil, rewards.Parameters{}, fmt.Errorf(
 				"missing Dijkstra pparams for reward calculation epoch %d",
 				calculationEpoch,
@@ -3987,10 +3990,11 @@ func (e *Engine) RewardParameters(
 	}
 	// Before Dijkstra, retain the experimental operator setting. In Dijkstra,
 	// the enacted chain value (including nil) is authoritative.
-	ApplyPledgeLeveragePParams(&params, enactedRulePParams, e.config)
-	// Dijkstra's reward split pays max(declared, enacted minimum) for pool cost
-	// and margin; the enacted values come from the same parameter set.
-	ApplyPoolMinimaPParams(&params, enactedRulePParams)
+	ApplyPledgeLeveragePParams(&params, pledgeLeveragePParams, e.config)
+	// The minima clamp reads prevPParams (startStep's pr) and is gated on its
+	// protocol version, which at the first Dijkstra round is still Conway's,
+	// so the minima come from the performance epoch with no boundary override.
+	ApplyPoolMinimaPParams(&params, performancePParams)
 	// CIP-0163: overlay the operator-configured full-pot feature gate onto the
 	// on-chain-derived parameters. This is the single chokepoint feeding both
 	// the boundary apply and the async precompute path, so both agree.

@@ -5950,6 +5950,7 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	performancePParams := &performancePParamsValue
 	calculationConway := mockledger.NewMockConwayProtocolParams()
 	calculationConway.MinPoolCost = 340_000_000
+	calculationConway.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 12}
 	calculationPParams := &dijkstra.DijkstraProtocolParameters{
 		ConwayProtocolParameters:  calculationConway,
 		RefScriptCostMultiplier:   rewardCalcRat(1, 1),
@@ -5976,10 +5977,11 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, params.PledgeLeverageEnabled)
 	require.Equal(t, big.NewRat(1, 2), params.PledgeLeverage)
-	// The enacted Dijkstra minima are authoritative at the first Dijkstra
-	// round, while the performance epoch still carries Conway parameters.
-	require.Equal(t, big.NewRat(1, 20), params.MinPoolMargin)
-	require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+	// The pool minima clamp is gated on the performance epoch's protocol
+	// version, which at the first Dijkstra round is still Conway's, so the
+	// calculation epoch's enacted minima do not apply yet.
+	require.Nil(t, params.MinPoolMargin)
+	require.Zero(t, params.MinPoolCost)
 }
 
 // Past the first Dijkstra round, the minima come from the performance epoch's
@@ -5997,6 +5999,7 @@ func TestRewardParametersPoolMinimaFollowPerformanceEpoch(t *testing.T) {
 		conwayParams.Rho = rewardCalcRat(1, 100)
 		conwayParams.Tau = rewardCalcRat(0, 1)
 		conwayParams.MinPoolCost = minCost
+		conwayParams.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 12}
 		return &dijkstra.DijkstraProtocolParameters{
 			ConwayProtocolParameters:  conwayParams,
 			RefScriptCostMultiplier:   rewardCalcRat(1, 1),
@@ -7342,6 +7345,7 @@ func TestApplyPoolMinimaPParams(t *testing.T) {
 		MinPoolMargin:            rewardCalcRat(3, 200),
 	}
 	dijkstraParams.MinPoolCost = 340_000_000
+	dijkstraParams.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 12}
 
 	t.Run("dijkstra copies enacted values", func(t *testing.T) {
 		t.Parallel()
@@ -7362,6 +7366,19 @@ func TestApplyPoolMinimaPParams(t *testing.T) {
 		epochengine.ApplyPoolMinimaPParams(&params, &withoutMargin)
 		require.Nil(t, params.MinPoolMargin)
 		require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+	})
+
+	// The reference clamps only when the reward round's protocol major version
+	// is at least 12. Conway parameters translated into Dijkstra keep their
+	// earlier version, so they carry the minima without applying them.
+	t.Run("dijkstra below version 12 leaves minima unset", func(t *testing.T) {
+		t.Parallel()
+		translated := *dijkstraParams
+		translated.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 11}
+		params := rewards.Parameters{}
+		epochengine.ApplyPoolMinimaPParams(&params, &translated)
+		require.Nil(t, params.MinPoolMargin)
+		require.Zero(t, params.MinPoolCost)
 	})
 
 	t.Run("conway leaves minima unset", func(t *testing.T) {
