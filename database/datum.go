@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -83,6 +84,22 @@ func (d *Database) GetDatums(
 ) ([]*models.Datum, error) {
 	txn := d.TransactionContext(ctx, false)
 	defer txn.Release()
+	return d.GetDatumsTxn(ctx, hashes, txn)
+}
+
+// GetDatumsTxn is GetDatums in the caller's snapshot, so that other reads
+// in the same transaction see exactly the chain that supplied the datums.
+func (d *Database) GetDatumsTxn(
+	ctx context.Context,
+	hashes [][]byte,
+	txn *Txn,
+) ([]*models.Datum, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if txn == nil || txn.Metadata() == nil {
+		return nil, types.ErrNilTxn
+	}
 	out := make([]*models.Datum, len(hashes))
 	for i, hash := range hashes {
 		if err := ctx.Err(); err != nil {

@@ -15,6 +15,7 @@
 package utxorpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,11 +35,17 @@ import (
 // transaction-history indexes. Sync, watch, submit and evaluation stay on the
 // ledger.
 type QueryDatabase interface {
-	Datums(ctx context.Context, hashes [][]byte) ([]*models.Datum, error)
+	// Datums returns the datums in request order and the tip they cover.
+	Datums(
+		ctx context.Context,
+		hashes [][]byte,
+	) ([]*models.Datum, ochainsync.Tip, error)
+	// TransactionByHash returns the transaction and the tip of the
+	// snapshot that placed it in its block.
 	TransactionByHash(
 		ctx context.Context,
 		hash []byte,
-	) (*models.Transaction, error)
+	) (*models.Transaction, ochainsync.Tip, error)
 	// UtxosByRefsBounded returns the live outputs of refs and the tip of the
 	// state they were read from, so that a block committed during the call is
 	// either wholly reflected in both or in neither.
@@ -108,15 +115,27 @@ func NewIndexerQueryDatabase(
 func (q *indexerQueryDatabase) Datums(
 	ctx context.Context,
 	hashes [][]byte,
-) ([]*models.Datum, error) {
-	return q.db.GetDatums(ctx, hashes)
+) ([]*models.Datum, ochainsync.Tip, error) {
+	var datums []*models.Datum
+	tip, err := q.readAtTip(ctx, func(txn *database.Txn) error {
+		var err error
+		datums, err = q.db.GetDatumsTxn(ctx, hashes, txn)
+		return err
+	})
+	return datums, tip, err
 }
 
 func (q *indexerQueryDatabase) TransactionByHash(
 	ctx context.Context,
 	hash []byte,
-) (*models.Transaction, error) {
-	return q.db.GetTransactionByHash(ctx, hash, nil)
+) (*models.Transaction, ochainsync.Tip, error) {
+	var tx *models.Transaction
+	tip, err := q.readAtTip(ctx, func(txn *database.Txn) error {
+		var err error
+		tx, err = q.db.GetTransactionByHash(ctx, hash, txn)
+		return err
+	})
+	return tx, tip, err
 }
 
 func (q *indexerQueryDatabase) UtxosByRefsBounded(
@@ -288,7 +307,10 @@ type QueryLedger interface {
 		maxCandidates int,
 		maxBytes int64,
 	) (models.UtxoAddressPage, ochainsync.Tip, error)
-	InlineDatums(ctx context.Context, hashes [][]byte) ([]*models.Datum, error)
+	InlineDatumsAtTip(
+		ctx context.Context,
+		hashes [][]byte,
+	) ([]*models.Datum, ochainsync.Tip, error)
 	Tip() ochainsync.Tip
 }
 
@@ -348,66 +370,81 @@ func needsAPIStorage() error {
 func (q *ledgerQueryDatabase) Datums(
 	ctx context.Context,
 	hashes [][]byte,
-) ([]*models.Datum, error) {
-	if q.datumEnabled {
-		if q.datumDB == nil {
-			return nil, errors.New("datum index is unavailable")
-		}
-		indexed, err := q.datumDB.GetDatums(ctx, hashes)
-		if err != nil {
-			return nil, err
-		}
-		if len(indexed) != len(hashes) {
-			return nil, fmt.Errorf(
-				"datum index returned %d results for %d hashes",
-				len(indexed),
-				len(hashes),
-			)
-		}
-		var missing [][]byte
-		var missingIndexes []int
-		for i, datum := range indexed {
-			if datum == nil {
-				missing = append(missing, hashes[i])
-				missingIndexes = append(missingIndexes, i)
-			}
-		}
-		if len(missing) == 0 {
-			return indexed, nil
-		}
-		live, err := q.ledger.InlineDatums(ctx, missing)
-		if err != nil {
-			return nil, err
-		}
-		if len(live) != len(missingIndexes) {
-			return nil, fmt.Errorf(
-				"inline datum lookup returned %d results for %d hashes",
-				len(live),
-				len(missingIndexes),
-			)
-		}
-		for i, datum := range live {
-			indexed[missingIndexes[i]] = datum
-		}
-		return indexed, nil
+) ([]*models.Datum, ochainsync.Tip, error) {
+	if !q.datumEnabled {
+		return q.ledger.InlineDatumsAtTip(ctx, hashes)
 	}
-	return q.ledger.InlineDatums(ctx, hashes)
+	if q.datumDB == nil {
+		return nil, ochainsync.Tip{}, errors.New("datum index is unavailable")
+	}
+
+	// The optional datum index is backfilled in a separate database. Use
+	// its rows only if the ledger stayed at the same point across the read
+	// and a rollback has not invalidated the index in the meantime.
+	before := q.ledger.Tip()
+	indexed, err := q.datumDB.GetDatums(ctx, hashes)
+	if err != nil {
+		return nil, ochainsync.Tip{}, err
+	}
+	if len(indexed) != len(hashes) {
+		return nil, ochainsync.Tip{}, fmt.Errorf(
+			"datum index returned %d results for %d hashes",
+			len(indexed),
+			len(hashes),
+		)
+	}
+	var missing [][]byte
+	var missingIndexes []int
+	for i, datum := range indexed {
+		if datum == nil {
+			missing = append(missing, hashes[i])
+			missingIndexes = append(missingIndexes, i)
+		}
+	}
+	live, tip, err := q.ledger.InlineDatumsAtTip(ctx, missing)
+	if err != nil {
+		return nil, ochainsync.Tip{}, err
+	}
+	if len(live) != len(missingIndexes) {
+		return nil, ochainsync.Tip{}, fmt.Errorf(
+			"inline datum lookup returned %d results for %d hashes",
+			len(live),
+			len(missingIndexes),
+		)
+	}
+	ready, err := q.ReadyFeature(ReadinessDatumIndex)
+	if err != nil || !ready || before.BlockNumber != tip.BlockNumber ||
+		before.Point.Slot != tip.Point.Slot ||
+		!bytes.Equal(before.Point.Hash, tip.Point.Hash) {
+		return nil, ochainsync.Tip{}, connect.NewError(
+			connect.CodeUnavailable,
+			errIndexerNotReady,
+		)
+	}
+	for i, datum := range live {
+		indexed[missingIndexes[i]] = datum
+	}
+	return indexed, tip, nil
 }
 
 func (q *ledgerQueryDatabase) TransactionByHash(
 	ctx context.Context,
 	hash []byte,
-) (*models.Transaction, error) {
-	if q.txEnabled {
-		ledger, ok := q.ledger.(interface {
-			TransactionByHash(context.Context, []byte) (*models.Transaction, error)
-		})
-		if !ok {
-			return nil, errors.New("ledger transaction index is unavailable")
-		}
-		return ledger.TransactionByHash(ctx, hash)
+) (*models.Transaction, ochainsync.Tip, error) {
+	if !q.txEnabled {
+		return nil, ochainsync.Tip{}, needsAPIStorage()
 	}
-	return nil, needsAPIStorage()
+	ledger, ok := q.ledger.(interface {
+		TransactionByHashAtTip(
+			context.Context, []byte,
+		) (*models.Transaction, ochainsync.Tip, error)
+	})
+	if !ok {
+		return nil, ochainsync.Tip{}, errors.New(
+			"ledger transaction index is unavailable",
+		)
+	}
+	return ledger.TransactionByHashAtTip(ctx, hash)
 }
 
 func (q *ledgerQueryDatabase) UtxosByRefsBounded(

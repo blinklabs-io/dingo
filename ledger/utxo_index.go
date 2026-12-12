@@ -548,6 +548,30 @@ func (ls *LedgerState) InlineDatums(
 	ctx context.Context,
 	hashes [][]byte,
 ) ([]*models.Datum, error) {
+	datums, _, err := ls.InlineDatumsAtTip(ctx, hashes)
+	return datums, err
+}
+
+// InlineDatumsAtTip returns the live inline datums and the tip of their
+// snapshot. A spend between two hash lookups must not mix two live sets.
+func (ls *LedgerState) InlineDatumsAtTip(
+	ctx context.Context,
+	hashes [][]byte,
+) ([]*models.Datum, ochainsync.Tip, error) {
+	var datums []*models.Datum
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		datums, err = ls.inlineDatums(ctx, hashes, txn)
+		return err
+	})
+	return datums, tip, err
+}
+
+func (ls *LedgerState) inlineDatums(
+	ctx context.Context,
+	hashes [][]byte,
+	txn ledgerdb.Txn,
+) ([]*models.Datum, error) {
 	found := make([]*models.Datum, len(hashes))
 	for i, hash := range hashes {
 		if err := ctx.Err(); err != nil {
@@ -555,7 +579,7 @@ func (ls *LedgerState) InlineDatums(
 		}
 		body := indexBody(utxoIndexDatum, hash)
 		err := ls.scanLive(
-			nil, [][]byte{body}, false, nil,
+			txn, [][]byte{body}, false, nil,
 			func(u models.Utxo) (bool, error) {
 				out, err := u.Decode()
 				if err != nil {
