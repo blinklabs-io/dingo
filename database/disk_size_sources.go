@@ -44,13 +44,17 @@ func (d *Database) immutableDiskSize() (int64, error) {
 type extraDiskSize struct {
 	gauge  prometheus.Gauge
 	source func() (int64, error)
+	// gen counts the store's registrations. A sample keeps its figure only
+	// when gen is unchanged since it read the source, so a read of a replaced
+	// source never overwrites the gauge.
+	gen uint64
 }
 
 // RegisterDiskSizeSource reports source's figure as
 // dingo_database_size_bytes{store="<store>"}, sampled with the blob and
 // metadata stores' sizes, and once when it is registered. It does nothing
 // without a Prometheus registry, and registering a store again replaces its
-// source.
+// source; a sample of the replaced source still in progress is discarded.
 func (d *Database) RegisterDiskSizeSource(
 	store string,
 	source func() (int64, error),
@@ -59,27 +63,28 @@ func (d *Database) RegisterDiskSizeSource(
 	if reg == nil || source == nil {
 		return
 	}
-	gauge := d.registerDiskSizeGauge(reg, store, source)
-	if gauge == nil {
+	entry, gen := d.registerDiskSizeSource(reg, store, source)
+	if entry == nil {
 		return
 	}
 	// The source runs outside extraDiskMu, so a slow one does not hold the
 	// lock; it still runs synchronously and delays the caller.
 	if size, err := source(); err == nil {
-		gauge.Set(float64(size))
+		d.setDiskSize(entry, gen, size)
 	}
 }
 
-func (d *Database) registerDiskSizeGauge(
+func (d *Database) registerDiskSizeSource(
 	reg prometheus.Registerer,
 	store string,
 	source func() (int64, error),
-) prometheus.Gauge {
+) (*extraDiskSize, uint64) {
 	d.extraDiskMu.Lock()
 	defer d.extraDiskMu.Unlock()
 	if cur, ok := d.extraDiskSizes[store]; ok {
 		cur.source = source
-		return cur.gauge
+		cur.gen++
+		return cur, cur.gen
 	}
 	gauge := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name:        "dingo_database_size_bytes",
@@ -89,35 +94,48 @@ func (d *Database) registerDiskSizeGauge(
 	if err := reg.Register(gauge); err != nil {
 		are, ok := errors.AsType[prometheus.AlreadyRegisteredError](err)
 		if !ok {
-			return nil
+			return nil, 0
 		}
 		gauge, ok = are.ExistingCollector.(prometheus.Gauge)
 		if !ok {
-			return nil
+			return nil, 0
 		}
 	}
 	if d.extraDiskSizes == nil {
 		d.extraDiskSizes = map[string]*extraDiskSize{}
 	}
-	d.extraDiskSizes[store] = &extraDiskSize{gauge: gauge, source: source}
-	return gauge
+	entry := &extraDiskSize{gauge: gauge, source: source}
+	d.extraDiskSizes[store] = entry
+	return entry, entry.gen
 }
 
-// sampleExtraDiskSizes refreshes the gauges RegisterDiskSizeSource added.
+// setDiskSize sets entry's gauge to size, read from the source registered as
+// generation gen, unless the store has been registered again since.
+func (d *Database) setDiskSize(entry *extraDiskSize, gen uint64, size int64) {
+	d.extraDiskMu.Lock()
+	defer d.extraDiskMu.Unlock()
+	if entry.gen == gen {
+		entry.gauge.Set(float64(size))
+	}
+}
+
+// sampleExtraDiskSizes refreshes the gauges RegisterDiskSizeSource added. The
+// sources run outside extraDiskMu.
 func (d *Database) sampleExtraDiskSizes() {
 	type sample struct {
-		gauge  prometheus.Gauge
+		entry  *extraDiskSize
 		source func() (int64, error)
+		gen    uint64
 	}
 	d.extraDiskMu.Lock()
 	samples := make([]sample, 0, len(d.extraDiskSizes))
 	for _, e := range d.extraDiskSizes {
-		samples = append(samples, sample{e.gauge, e.source})
+		samples = append(samples, sample{e, e.source, e.gen})
 	}
 	d.extraDiskMu.Unlock()
-	for _, e := range samples {
-		if size, err := e.source(); err == nil {
-			e.gauge.Set(float64(size))
+	for _, s := range samples {
+		if size, err := s.source(); err == nil {
+			d.setDiskSize(s.entry, s.gen, size)
 		}
 	}
 }
