@@ -42,6 +42,7 @@ import (
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
+	"google.golang.org/protobuf/proto"
 )
 
 // submitServiceServer implements the SubmitService API
@@ -517,14 +518,28 @@ func compareRedeemerKeys(a, b lcommon.RedeemerKey) int {
 	)
 }
 
+// maxEvalTraceBytes caps the encoded trace bytes one EvalTx response returns.
+// The Plutus trace builtin costs the same whatever its string's size, and a
+// script can trace one large string many times, so a script within the
+// protocol's execution limits can emit hundreds of MB of traces.
+const maxEvalTraceBytes = 1 << 20
+
 // evalTraces lists the scripts' trace messages in redeemer order, each
 // redeemer's in emission order. The v1alpha EvalTrace has only a message; a
 // v1beta service also sets the trace's purpose and index, which a guarding
-// redeemer lacks, as redeemerEvalErrors does for errors.
+// redeemer lacks, as redeemerEvalErrors does for errors. The list is cut
+// before the first trace that would take it past maxEvalTraceBytes, or past
+// MaxResponseBytes when that is smaller, so it stays an ordered prefix and
+// never drops a trace from the middle.
 func (s *submitServiceServer) evalTraces(
 	logs map[lcommon.RedeemerKey][]string,
 ) ([]*cardano.EvalTrace, error) {
+	limit := int64(maxEvalTraceBytes)
+	if m := s.utxorpc.config.MaxResponseBytes; m > 0 && m < limit {
+		limit = m
+	}
 	var ret []*cardano.EvalTrace
+	var used int64
 	for _, key := range slices.SortedFunc(maps.Keys(logs), compareRedeemerKeys) {
 		purpose, purposeErr := betaRedeemerPurpose(key.Tag)
 		for _, msg := range logs[key] {
@@ -536,6 +551,15 @@ func (s *submitServiceServer) evalTraces(
 				}); err != nil {
 					return nil, fmt.Errorf("v1beta eval trace fields: %w", err)
 				}
+			}
+			used += int64(proto.Size(trace))
+			if used > limit {
+				s.utxorpc.config.Logger.Warn(
+					"Truncated EvalTx script traces",
+					"returned", len(ret),
+					"limit_bytes", limit,
+				)
+				return ret, nil
 			}
 			ret = append(ret, trace)
 		}

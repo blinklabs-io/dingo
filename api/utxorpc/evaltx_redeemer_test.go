@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -220,15 +221,26 @@ func evalTxWithStub(
 	stub *evalTxLedgerStub,
 ) (*cardano.TxEval, *betacardano.TxEval) {
 	t.Helper()
+	return evalTxWithLimit(t, stub, 0)
+}
+
+// evalTxWithLimit is evalTxWithStub under a MaxResponseBytes limit.
+func evalTxWithLimit(
+	t *testing.T,
+	stub *evalTxLedgerStub,
+	maxResponseBytes int64,
+) (*cardano.TxEval, *betacardano.TxEval) {
+	t.Helper()
 	txCbor, _ := buildThreeSpendRedeemerTx(t)
 	var alpha *cardano.TxEval
 	var beta *betacardano.TxEval
 	for _, version := range []wireVersion{wireV1Alpha, wireV1Beta} {
 		srv := &submitServiceServer{
 			utxorpc: NewUtxorpc(UtxorpcConfig{
-				Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
-				LedgerState:   stub,
-				QueryDatabase: stubQueryDB(stub),
+				Logger:           slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				LedgerState:      stub,
+				QueryDatabase:    stubQueryDB(stub),
+				MaxResponseBytes: maxResponseBytes,
 			}),
 			version: version,
 		}
@@ -501,4 +513,70 @@ func TestEvalTxReturnsScriptTraces(t *testing.T) {
 			require.Equal(t, tc.want, betaTraces)
 		})
 	}
+}
+
+// Plutus trace has a constant cost, so a small script can emit traces whose
+// total size dwarfs the request. EvalTx returns an ordered prefix of them that
+// stays within maxEvalTraceBytes, and within MaxResponseBytes when it is set.
+func TestEvalTxBoundsScriptTraceBytes(t *testing.T) {
+	t.Parallel()
+	spend := func(i uint32) lcommon.RedeemerKey {
+		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: i}
+	}
+	big := func(c byte) string {
+		return strings.Repeat(string(c), maxEvalTraceBytes*2/5)
+	}
+	stub := &evalTxLedgerStub{
+		redeemers: map[lcommon.RedeemerKey]lcommon.ExUnits{
+			spend(0): {Memory: 1, Steps: 1},
+			spend(1): {Memory: 1, Steps: 1},
+		},
+		traces: map[lcommon.RedeemerKey][]string{
+			spend(0): {big('a'), big('b'), big('c')},
+			spend(1): {"tail"},
+		},
+	}
+	for _, tc := range []struct {
+		name             string
+		maxResponseBytes int64
+		limit            int
+		want             []string
+	}{
+		{
+			name:  "internal cap",
+			limit: maxEvalTraceBytes,
+			want:  []string{big('a'), big('b')},
+		},
+		{
+			name:             "response limit",
+			maxResponseBytes: maxEvalTraceBytes / 2,
+			limit:            maxEvalTraceBytes / 2,
+			want:             []string{big('a')},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			alpha, beta := evalTxWithLimit(t, stub, tc.maxResponseBytes)
+			for _, traces := range [][]string{
+				traceMsgs(alpha.GetTraces()),
+				traceMsgs(beta.GetTraces()),
+			} {
+				total := 0
+				for _, msg := range traces {
+					total += len(msg)
+				}
+				require.LessOrEqual(t, total, tc.limit)
+				require.Len(t, traces, len(tc.want))
+				require.Equal(t, tc.want, traces)
+			}
+		})
+	}
+}
+
+func traceMsgs[T interface{ GetMsg() string }](traces []T) []string {
+	ret := make([]string, 0, len(traces))
+	for _, tr := range traces {
+		ret = append(ret, tr.GetMsg())
+	}
+	return ret
 }
