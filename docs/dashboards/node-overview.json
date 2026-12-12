@@ -734,7 +734,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "sum by (instance) (dingo_database_size_bytes{store=~\"blob|immutable\",network=\"$network\",instance=~\"$instance\"}) or sum by (instance) (dingo_database_size_bytes{store=~\"blob|immutable\",job=~\".*dingo.*\",instance=~\"$instance\"})",
+          "expr": "sum by (instance) (max by (instance, store, role) (dingo_database_size_bytes{store=~\"blob|immutable\",network=\"$network\",instance=~\"$instance\"})) or sum by (instance) (max by (instance, store, role) (dingo_database_size_bytes{store=~\"blob|immutable\",job=~\".*dingo.*\",instance=~\"$instance\"}))",
           "instant": true,
           "legendFormat": "",
           "range": false,
@@ -745,7 +745,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "sum by (instance) ({__name__=~\"(indexer_)?dingo_database_size_bytes\",store!~\"blob|immutable\",network=\"$network\",instance=~\"$instance\"}) or sum by (instance) ({__name__=~\"(indexer_)?dingo_database_size_bytes\",store!~\"blob|immutable\",job=~\".*dingo.*\",instance=~\"$instance\"})",
+          "expr": "sum by (instance) (max by (instance, store, role) ({__name__=~\"(indexer_)?dingo_database_size_bytes\",store!~\"blob|immutable\",network=\"$network\",instance=~\"$instance\"})) or sum by (instance) (max by (instance, store, role) ({__name__=~\"(indexer_)?dingo_database_size_bytes\",store!~\"blob|immutable\",job=~\".*dingo.*\",instance=~\"$instance\"}))",
           "instant": true,
           "legendFormat": "",
           "range": false,
