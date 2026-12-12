@@ -104,6 +104,7 @@ func TestConfigLogClassesAreUnambiguous(t *testing.T) {
 		logSecretConfigFields,
 		logURIConfigFields,
 		logURLOrPathConfigFields,
+		logHTTPURLConfigFields,
 		logHostOnlyConfigFields,
 		logProviderConfigFields,
 		logEventSourcesConfigFields,
@@ -905,6 +906,7 @@ func TestConfigFieldClassesAgreeWithClassifier(t *testing.T) {
 		logPlainConfigFields,
 		logURIConfigFields,
 		logURLOrPathConfigFields,
+		logHTTPURLConfigFields,
 		logHostOnlyConfigFields,
 		logProviderConfigFields,
 	) {
@@ -1188,7 +1190,7 @@ func TestClassedValueURIShapeFailsClosed(t *testing.T) {
 func TestKoiosParityBaseURLIsRedactedAsURI(t *testing.T) {
 	t.Parallel()
 
-	if !slices.Contains(logURLOrPathConfigFields, "KoiosParity.BaseURL") {
+	if !slices.Contains(logHTTPURLConfigFields, "KoiosParity.BaseURL") {
 		t.Fatal("KoiosParity.BaseURL must be classified as a URL field")
 	}
 	if slices.Contains(logPlainConfigFields, "KoiosParity.BaseURL") {
@@ -1322,6 +1324,31 @@ func TestConfigLogValueOmitsHTTPUsernameCredentials(t *testing.T) {
 	for _, host := range []string{"koios.example", "relay.example"} {
 		if !strings.Contains(rendered, host) {
 			t.Errorf("config log dropped host %s: %s", host, rendered)
+		}
+	}
+}
+
+// TestConfigLogValueRedactsMalformedHTTPURLs covers Koios and Bark event
+// source URLs that are not absolute HTTP(S) URLs. The Koios base URL is
+// validated only when its client is built, after the startup configuration
+// log, so such a value must not reach the log.
+func TestConfigLogValueRedactsMalformedHTTPURLs(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-MALFORMED-URL"
+	for _, raw := range []string{
+		"ftp://dingo:" + secret + "@koios.example/api/v1",
+		"dingo:" + secret + "@koios.example/api/v1",
+		"http:/dingo:" + secret + "@koios.example",
+		secret + "@koios.example/api/v1",
+	} {
+		cfg := Config{
+			BarkEventSources: []BarkEventSource{{Name: "relay", URL: raw}},
+		}
+		cfg.KoiosParity.BaseURL = raw
+		rendered := fmt.Sprint(cfg.LogValue())
+		if strings.Contains(rendered, secret) {
+			t.Errorf("config log leaks %q: %s", raw, rendered)
 		}
 	}
 }

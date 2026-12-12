@@ -54,6 +54,9 @@ const (
 	// logURLOrPath redacts HTTP(S) URL credentials while preserving an
 	// ordinary filesystem path byte for byte.
 	logURLOrPath
+	// logHTTPURL renders an HTTP(S) URL with its whole userinfo and its
+	// credential parameters removed. Any other shape is redacted.
+	logHTTPURL
 	// logHostOnly renders an HTTP(S) URL as scheme, host, and port only.
 	// The path is dropped as well as the credentials, because a mirror can
 	// carry a capability token in it. Any other shape is redacted.
@@ -120,6 +123,11 @@ var logEventSourcesConfigFields = []string{
 // credential, or a filesystem path that is rendered as is.
 var logURLOrPathConfigFields = []string{
 	"ImmutableDbPath",
+}
+
+// logHTTPURLConfigFields are Config field paths that must hold an HTTP(S)
+// URL whose username can itself be the credential.
+var logHTTPURLConfigFields = []string{
 	"KoiosParity.BaseURL",
 }
 
@@ -433,6 +441,7 @@ var configLogClasses = sync.OnceValue(func() map[string]logClass {
 		logSecret:         logSecretConfigFields,
 		logURI:            logURIConfigFields,
 		logURLOrPath:      logURLOrPathConfigFields,
+		logHTTPURL:        logHTTPURLConfigFields,
 		logHostOnly:       logHostOnlyConfigFields,
 		logProviderConfig: logProviderConfigFields,
 		logSelectionMap:   logSelectionMapConfigFields,
@@ -607,6 +616,8 @@ func classedValue(v reflect.Value, class logClass) slog.Value {
 		return mappedValue(v, redactURICredentials, redactedValue)
 	case logURLOrPath:
 		return mappedValue(v, redactURLCredentialsOrPath, redactedValue)
+	case logHTTPURL:
+		return mappedValue(v, redactHTTPURLCredentials, redactedValue)
 	case logHostOnly:
 		return mappedValue(v, redactURLToHost, redactedValue)
 	case logPlain:
@@ -709,7 +720,7 @@ func eventSourcesValue(v reflect.Value) slog.Value {
 		attrs = append(attrs, slog.Group(
 			strconv.Itoa(i),
 			"name", src.Name,
-			"url", redactURLCredentialsOrPath(src.URL),
+			"url", redactHTTPURLCredentials(src.URL),
 			"eventTypes", src.EventTypes,
 			"originNodeIds", src.OriginNodeIDs,
 		))
@@ -879,6 +890,22 @@ func redactURLToHost(s string) string {
 		return redactedPlaceholder
 	}
 	return u.Scheme + "://" + u.Host
+}
+
+// redactHTTPURLCredentials removes the whole userinfo and every credential
+// parameter from an HTTP(S) URL. Any other value is replaced rather than
+// echoed: it is not a value the field accepts, so no part of it is known to
+// be safe to log.
+func redactHTTPURLCredentials(s string) string {
+	if s == "" {
+		return s
+	}
+	value := strings.ToLower(strings.TrimSpace(s))
+	if !strings.HasPrefix(value, "http://") &&
+		!strings.HasPrefix(value, "https://") {
+		return redactedPlaceholder
+	}
+	return redactURLCredentialsOrPath(s)
 }
 
 func redactURLCredentialsOrPath(s string) string {
