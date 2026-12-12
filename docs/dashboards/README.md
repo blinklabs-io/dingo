@@ -34,8 +34,9 @@ Before you begin, make sure you have:
   content ready** JavaScript independently of this setting, and the header HTML
   does not require the sanitizer bypass.
 - **[prometheus-node-exporter](https://github.com/prometheus/node_exporter)** —
-  required only by the Resource Usage dashboard for host-level CPU, memory, and
-  disk metrics
+  required by the Resource Usage dashboard for host-level CPU, memory, and
+  disk metrics, and by the header to recognise a Raspberry Pi host (see
+  [Raspberry Pi header logo](#raspberry-pi-header-logo))
 
 ## Quick start
 
@@ -192,6 +193,20 @@ carries over only to a dashboard that defines one with the same name, such as
 `$datasource`. Grafana lists the menu by title, so each title starts with a
 number that orders the suite: the Dingo node dashboards 01 to 07, the
 dingo-operator dashboards 08 to 10 and the Bursa KES agent dashboard 11.
+
+## Raspberry Pi header logo
+
+The header shows a Raspberry Pi variant of the Dingo logo when the selected
+node runs on a Raspberry Pi. It reads `node_uname_info` from node_exporter and
+matches a kernel `release` containing `raspi` (Ubuntu) or `rpi` (Raspberry Pi
+OS).
+
+The match is tied to the selected `$instance` by host: the port is stripped
+from the `instance` label of `node_uname_info` and of `dingo_build_info`, and
+the two must be equal. Scrape Dingo and node_exporter under the same host name
+(for example `localhost:12798` and `localhost:9100`). Without node_exporter,
+with a different host name, or on a kernel named otherwise, the header keeps
+the standard logo.
 
 ## Dormant metrics
 
