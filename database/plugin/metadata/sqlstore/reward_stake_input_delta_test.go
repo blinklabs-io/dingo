@@ -154,6 +154,19 @@ func requireSameStakeInputReaders(
 				require.NoError(t, err)
 				require.Equal(t, ta, tb, msg)
 				require.Equal(t, ra, rb, msg)
+				if pool == nil {
+					continue
+				}
+				for _, s := range []*Store{full, delta} {
+					starts, err := s.GetEpochStakeSliceStarts(e, nil)
+					require.NoError(t, err)
+					rc, tc, err := s.GetPoolEpochStakesInSlices(
+						e, pool, starts, page[0], page[1], nil,
+					)
+					require.NoError(t, err)
+					require.Equal(t, ta, tc, msg)
+					require.Equal(t, ra, rc, msg)
+				}
 			}
 		}
 	}
