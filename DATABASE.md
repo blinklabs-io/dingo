@@ -1826,9 +1826,13 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   PostgreSQL/MySQL metadata changes before that rename, so live restore also
   fsyncs a recovery record beside the staging directory before mutation. Startup
   uses that record and the live/backup directory state to compensate an
-  incomplete swap or finish cleanup after an activated swap. Any metadata reset
-  or restore failure, final consistency failure, or cancellation after mutation
-  restores the original metadata backup under `context.WithoutCancel`. Rollback
+  incomplete swap or finish cleanup after an activated swap. On Unix it refuses
+  a recovery or work directory owned by neither the node's user nor root.
+  Accepting an S3 or GCS blob record, which deletes the superseded namespace,
+  requires the operation marker the restore wrote, as rollback does. Any
+  metadata reset or restore failure, final consistency failure, or cancellation
+  after mutation restores the original metadata backup under
+  `context.WithoutCancel`. Rollback
   errors are joined with the original restore error as
   `ErrRestoreRollbackPending`, while a retryable `RestoreRecovery` handle and
   the backup directory named in the error remain available. Offline restore
@@ -2739,6 +2743,8 @@ directories may belong to another active operation. On Unix, a populated
 staging, payload-copy, or cloud-download directory left by a restore that exited
 without cleaning up is removed at once, since no process holds its lock. Windows
 directory handles take no such lock, so there only the seven-day cutoff applies.
+On Unix, a matching directory owned by another user is skipped rather than
+opened or removed.
 Bark snapshot verification authenticates and inspects the manifest before
 resolving storage providers and supports only Badger plus SQLite, whose complete
 restore fits inside the temporary local target. It rejects PostgreSQL/MySQL

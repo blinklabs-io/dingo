@@ -1066,6 +1066,65 @@ func TestCloudRestoreCommitPreservesNewNamespaceAfterLegacyStore(t *testing.T) {
 	)
 }
 
+func TestInterruptedCloudRestoreAcceptRequiresOperationMarker(t *testing.T) {
+	t.Parallel()
+
+	ctx := metadata.AllowResetOfPopulatedTarget(context.Background())
+	remoteDir := filepath.Join(t.TempDir(), "remote")
+	activeDir := filepath.Join(t.TempDir(), "active")
+	oldNamespace := strings.Repeat("2", 32)
+	require.NoError(t, blob.WriteNamespace(activeDir, oldNamespace))
+	original := openRemoteTestDatabaseInNamespace(t, remoteDir, oldNamespace)
+	require.NoError(t, original.db.BlockCreate(testBlock(1, 0x22), nil))
+	originalBlobs := readBlobContents(t, original.db)
+	original.close(t)
+
+	snapshotDir, _ := makeCloudRestoreSnapshot(t, 0x99)
+	targetDir := filepath.Join(t.TempDir(), "target")
+	host := newRemoteRestoreHostWithBlobName(
+		t, remoteDir, &remoteBlobRestoreControl{}, "s3", true,
+	)
+	_, recovery, err := lifecycle.RestoreRecoverable(
+		ctx,
+		host,
+		nil,
+		snapshotDir,
+		targetDir,
+		nil,
+		lifecycle.RestoreStorageConfig{
+			ActiveDataDir: activeDir,
+		}, // restoreconfig:zero-value-required
+	)
+	require.NoError(t, err)
+	require.NoError(t, host.Stop(context.Background()))
+
+	// A record that no restore of this node wrote has no marker in the
+	// active data directory.
+	require.NoError(t, os.Remove(
+		filepath.Join(activeDir, ".dingo-restore-operation"),
+	))
+	recoveryHost := newRemoteRestoreHostWithBlobName(
+		t, remoteDir, &remoteBlobRestoreControl{}, "s3", true,
+	)
+	err = lifecycle.RecoverInterruptedRestore(
+		ctx,
+		recoveryHost,
+		recovery.BackupDir(),
+		activeDir,
+		lifecycle.RestoreStorageConfig{
+			ActiveDataDir: activeDir,
+		}, // restoreconfig:zero-value-required
+		true,
+	)
+	require.ErrorContains(t, err, "not bound to the active restore operation")
+	require.Equal(
+		t,
+		originalBlobs,
+		readRemoteBlobNamespace(t, remoteDir, oldNamespace),
+	)
+	require.DirExists(t, recovery.BackupDir())
+}
+
 func TestInterruptedCloudRestoreCanRecoverOriginalPair(t *testing.T) {
 	t.Parallel()
 
