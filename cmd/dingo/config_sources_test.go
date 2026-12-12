@@ -20,9 +20,95 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMergeConfigSourcesNetworkMagic(t *testing.T) {
+	// Not t.Parallel: configuration and the environment are process-global.
+	for _, tc := range []struct {
+		name, yaml, env string
+		flags           []string
+		network         string
+		magic           uint32
+	}{
+		{
+			name: "YAML", yaml: "networkMagic: 3311\n",
+			network: "prime-testnet", magic: 3311,
+		},
+		{
+			name: "environment overrides YAML", yaml: "networkMagic: 3311\n",
+			env: "1", network: "preprod", magic: 1,
+		},
+		{
+			name: "flag overrides environment", env: "1",
+			flags:   []string{"--network-magic=3311"},
+			network: "prime-testnet", magic: 3311,
+		},
+		{
+			name: "explicit preview", yaml: "network: preview\n",
+			flags:   []string{"--network-magic=3311"},
+			network: "preview", magic: 2,
+		},
+		{
+			name:    "explicit name with shared magic",
+			yaml:    "network: prime-mainnet\nnetworkMagic: 764824073\n",
+			network: "prime-mainnet", magic: 764824073,
+		},
+		{
+			name: "explicit empty name", yaml: "networkMagic: 1\n",
+			flags: []string{"--network="}, magic: 1,
+		},
+		{
+			name: "unknown magic", yaml: "networkMagic: 9999\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := config.GetConfig()
+			t.Cleanup(func() { config.PublishConfig(previous) })
+			for _, key := range []string{
+				"CARDANO_NETWORK", "CARDANO_NETWORK_MAGIC",
+				"CARDANO_CONFIG", "CONFIG", "CARDANO_TOPOLOGY",
+				"CARDANO_MIDNIGHT_CNIGHTPOLICYID",
+			} {
+				t.Setenv(key, "")
+				require.NoError(t, os.Unsetenv(key))
+			}
+			if tc.env != "" {
+				t.Setenv("CARDANO_NETWORK_MAGIC", tc.env)
+			}
+			path := filepath.Join(t.TempDir(), "dingo.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o600))
+			cmd := &cobra.Command{Use: "dingo"}
+			config.RegisterFlags(cmd)
+			require.NoError(t, cmd.ParseFlags(tc.flags))
+			cfg, err := mergeConfigSources(cmd, path)
+			require.NoError(t, err)
+			cfg.ApplyDefaults()
+			genesis, err := nodestorage.LoadNodeConfig(cfg)
+			if tc.magic == 0 {
+				require.ErrorContains(t, err, "network magic 9999")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.magic, genesis.ShelleyGenesis().NetworkMagic)
+			require.Equal(t, tc.network, cfg.Network)
+			require.Equal(t, tc.network, config.GetConfig().Network)
+			if tc.network == "preprod" || tc.network == "prime-testnet" {
+				require.False(t, cfg.Provenance().IsExplicit("Network"))
+				require.True(t, cfg.Provenance().IsExplicit("NetworkMagic"))
+				require.Empty(t, cfg.Midnight.CNightPolicyID)
+			}
+			if tc.network == "preprod" {
+				topology, err := config.LoadTopologyConfigFor(cfg)
+				require.NoError(t, err)
+				require.NotNil(t, topology.PeerSnapshot)
+				require.Equal(t, tc.magic, topology.PeerSnapshot.NetworkMagic)
+			}
+		})
+	}
+}
 
 func TestMergeConfigSourcesReadsSecretFiles(t *testing.T) {
 	// Not t.Parallel: LoadConfig and ApplyFlags publish process-global
