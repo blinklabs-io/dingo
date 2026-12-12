@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -54,4 +55,43 @@ func TestRetainedBlockBeforeSlotOnForkMatchesBlockBeforeSlot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Equal(t, blocks[2].Hash().Bytes(), got.Hash)
+}
+
+// TestRetainedBlockBeforeSlotOnForkReadsExpiredSharedPrefix: a fork resolves
+// blocks at or below its common index from the database, so a shared-prefix
+// block whose body history expiry removed is returned from its metadata.
+func TestRetainedBlockBeforeSlotOnForkReadsExpiredSharedPrefix(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
+	cm, err := NewManager(ctx, db, nil)
+	require.NoError(t, err)
+	primary := cm.PrimaryChain()
+	blocks, err := testfixtures.GenerateConwayChain(3)
+	require.NoError(t, err)
+	for _, block := range blocks {
+		require.NoError(t, primary.AddBlock(ctx, block, nil))
+	}
+	fork, err := cm.NewChainFromIntersect(ctx, []ocommon.Point{
+		ocommon.NewPoint(blocks[2].SlotNumber(), blocks[2].Hash().Bytes()),
+	})
+	require.NoError(t, err)
+	require.False(t, fork.persistent)
+	for _, block := range blocks {
+		_, err := db.PruneBlock(
+			ctx, block.SlotNumber(), block.Hash().Bytes(),
+		)
+		require.NoError(t, err)
+	}
+
+	slot := blocks[2].SlotNumber() + 1
+	_, err = fork.BlockBeforeSlot(ctx, slot)
+	require.ErrorIs(t, err, dbtypes.ErrHistoryExpired)
+	got, err := fork.RetainedBlockBeforeSlot(ctx, slot)
+	require.NoError(t, err)
+	require.Equal(t, blocks[2].Hash().Bytes(), got.Hash)
+	require.Equal(t, blocks[2].PrevHash().Bytes(), got.PrevHash)
+	require.Empty(t, got.Cbor)
 }

@@ -3760,14 +3760,16 @@ func (c *Chain) blockByIndexLocked(
 	return tmpBlock, nil
 }
 
-// retainedBlockByIndexLocked is blockByIndexLocked for a persistent chain,
-// tolerating a block whose body history expiry has removed. A chain with an
-// in-memory buffer reads as blockByIndexLocked does.
+// retainedBlockByIndexLocked is blockByIndexLocked tolerating a block whose
+// body history expiry has removed. Blocks the database holds, every block of a
+// persistent chain and a fork's shared prefix, are read from their retained
+// metadata; a fork's buffered blocks read as blockByIndexLocked does.
 func (c *Chain) retainedBlockByIndexLocked(
 	ctx context.Context,
 	blockIndex uint64,
 ) (models.Block, error) {
-	if c.persistent && c.manager.db != nil {
+	if (c.persistent || blockIndex <= c.lastCommonBlockIndex) &&
+		c.manager.db != nil {
 		return c.manager.db.RetainedBlockByIndex(blockIndex, nil)
 	}
 	return c.blockByIndexLocked(ctx, blockIndex)
