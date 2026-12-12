@@ -204,9 +204,16 @@ func TestUtxoSetSizeIsReported(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dbtest.CloseDatabase(db) })
-	set, err := utxoset.Open(utxoset.Config{Dir: t.TempDir()})
+	// Badger sizes its files when it opens, so a set reopened after its
+	// first close reports the tables that close flushed.
+	dir := t.TempDir()
+	first, err := utxoset.Open(utxoset.Config{Dir: dir})
+	require.NoError(t, err)
+	require.NoError(t, first.Close())
+	set, err := utxoset.Open(utxoset.Config{Dir: dir})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = set.Close() })
+	require.Positive(t, set.DataBytes())
 	n := &Node{db: db}
 
 	n.registerUtxoSetDiskSizes(set)
@@ -229,4 +236,5 @@ func TestUtxoSetSizeIsReported(t *testing.T) {
 	require.Contains(t, got, "utxoset")
 	require.Contains(t, got, "utxoset_checkpoint")
 	require.Equal(t, float64(set.DataBytes()), got["utxoset"])
+	require.Positive(t, got["utxoset"])
 }
