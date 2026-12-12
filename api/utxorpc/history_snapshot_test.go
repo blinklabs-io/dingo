@@ -35,8 +35,9 @@ import (
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
 )
 
-// A rollback between the history lookup and the tip lookup must not leave
-// a transaction or datum in a response whose tip predates its block.
+// The rollback commits after the read snapshot opens, just before the
+// IndexerDB tip lookup. Both the tip and the subsequent history lookup
+// must still see the state before the rollback.
 func TestQueryHistoryTipSurvivesConcurrentRollback(t *testing.T) {
 	t.Parallel()
 	for _, method := range []string{"ReadData", "ReadTx"} {
@@ -152,7 +153,7 @@ func TestCoreQueryHistoryUsesCommittedTip(t *testing.T) {
 		numBlocks: 40,
 		tune: func(cfg *UtxorpcConfig) {
 			cfg.QueryDatabase = NewFeatureLedgerQueryDatabase(
-				cfg.LedgerState.(QueryLedger), nil, false, true, nil,
+				cfg.LedgerState.(QueryLedger), nil, nil, true, nil,
 			)
 		},
 	})

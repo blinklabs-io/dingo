@@ -40,8 +40,8 @@ type QueryDatabase interface {
 		ctx context.Context,
 		hashes [][]byte,
 	) ([]*models.Datum, ochainsync.Tip, error)
-	// TransactionByHash returns the transaction and the tip of the
-	// snapshot that placed it in its block.
+	// TransactionByHash returns the transaction, or nil if absent, and
+	// the tip of the snapshot searched.
 	TransactionByHash(
 		ctx context.Context,
 		hash []byte,
@@ -323,11 +323,11 @@ var ErrQueryNeedsAPIStorage = errors.New(
 
 // ledgerQueryDatabase serves a core-tier node's QueryService from the ledger.
 type ledgerQueryDatabase struct {
-	ledger       QueryLedger
-	datumDB      *database.Database
-	datumEnabled bool
-	txEnabled    bool
-	ready        func(ReadinessKind) (bool, error)
+	ledger          QueryLedger
+	datumDB         *database.Database
+	datumGeneration func() (uint64, bool)
+	txEnabled       bool
+	ready           func(ReadinessKind) (bool, error)
 }
 
 // NewLedgerQueryDatabase returns the QueryDatabase of a node without an
@@ -341,22 +341,23 @@ func NewLedgerQueryDatabase(ledger QueryLedger) QueryDatabase {
 }
 
 // NewFeatureLedgerQueryDatabase returns the core QueryService database with
-// independently gated datum and transaction-history indexes. Disabled
-// features retain the ordinary core behavior even when stale rows remain on
-// disk from an earlier run.
+// independently gated datum and transaction-history indexes. A nil
+// datumGeneration disables the datum index even if stale rows are present.
+// Otherwise it returns the generation and whether the index is readable.
+// Invalidating the index must change the generation before it can be read again.
 func NewFeatureLedgerQueryDatabase(
 	ledger QueryLedger,
 	datumDB *database.Database,
-	datumEnabled bool,
+	datumGeneration func() (uint64, bool),
 	txEnabled bool,
 	ready func(ReadinessKind) (bool, error),
 ) QueryDatabase {
 	return &ledgerQueryDatabase{
-		ledger:       ledger,
-		datumDB:      datumDB,
-		datumEnabled: datumEnabled,
-		txEnabled:    txEnabled,
-		ready:        ready,
+		ledger:          ledger,
+		datumDB:         datumDB,
+		datumGeneration: datumGeneration,
+		txEnabled:       txEnabled,
+		ready:           ready,
 	}
 }
 
@@ -371,16 +372,21 @@ func (q *ledgerQueryDatabase) Datums(
 	ctx context.Context,
 	hashes [][]byte,
 ) ([]*models.Datum, ochainsync.Tip, error) {
-	if !q.datumEnabled {
+	if q.datumGeneration == nil {
 		return q.ledger.InlineDatumsAtTip(ctx, hashes)
 	}
 	if q.datumDB == nil {
 		return nil, ochainsync.Tip{}, errors.New("datum index is unavailable")
 	}
 
-	// The optional datum index is backfilled in a separate database. Use
-	// its rows only if the ledger stayed at the same point across the read
-	// and a rollback has not invalidated the index in the meantime.
+	// A rollback and a new backfill can restore both the ledger tip and
+	// readiness while the query still holds rows from the discarded index.
+	generation, readable := q.datumGeneration()
+	if !readable {
+		return nil, ochainsync.Tip{}, connect.NewError(
+			connect.CodeUnavailable, errIndexerNotReady,
+		)
+	}
 	before := q.ledger.Tip()
 	indexed, err := q.datumDB.GetDatums(ctx, hashes)
 	if err != nil {
@@ -401,28 +407,41 @@ func (q *ledgerQueryDatabase) Datums(
 			missingIndexes = append(missingIndexes, i)
 		}
 	}
-	live, tip, err := q.ledger.InlineDatumsAtTip(ctx, missing)
-	if err != nil {
-		return nil, ochainsync.Tip{}, err
-	}
-	if len(live) != len(missingIndexes) {
-		return nil, ochainsync.Tip{}, fmt.Errorf(
-			"inline datum lookup returned %d results for %d hashes",
-			len(live),
-			len(missingIndexes),
-		)
+	var tip ochainsync.Tip
+	if len(missing) == 0 {
+		// No live data is needed, but the index read must still be
+		// bracketed by matching ledger tips.
+		if err := ctx.Err(); err != nil {
+			return nil, ochainsync.Tip{}, err
+		}
+		tip = q.ledger.Tip()
+	} else {
+		var live []*models.Datum
+		live, tip, err = q.ledger.InlineDatumsAtTip(ctx, missing)
+		if err != nil {
+			return nil, ochainsync.Tip{}, err
+		}
+		if len(live) != len(missingIndexes) {
+			return nil, ochainsync.Tip{}, fmt.Errorf(
+				"inline datum lookup returned %d results for %d hashes",
+				len(live),
+				len(missingIndexes),
+			)
+		}
+		for i, datum := range live {
+			indexed[missingIndexes[i]] = datum
+		}
 	}
 	ready, err := q.ReadyFeature(ReadinessDatumIndex)
-	if err != nil || !ready || before.BlockNumber != tip.BlockNumber ||
+	after, readable := q.datumGeneration()
+	if err != nil || !ready || !readable || generation != after ||
+		before.BlockNumber != tip.BlockNumber ||
 		before.Point.Slot != tip.Point.Slot ||
 		!bytes.Equal(before.Point.Hash, tip.Point.Hash) {
 		return nil, ochainsync.Tip{}, connect.NewError(
 			connect.CodeUnavailable,
 			errIndexerNotReady,
 		)
-	}
-	for i, datum := range live {
-		indexed[missingIndexes[i]] = datum
 	}
 	return indexed, tip, nil
 }

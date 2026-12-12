@@ -15468,7 +15468,7 @@ func (ls *LedgerState) TransactionByHash(ctx context.Context,
 }
 
 // TransactionByHashAtTip returns a transaction location and the tip of the
-// snapshot in which that transaction was applied.
+// snapshot searched. If the transaction is absent, the location is nil.
 func (ls *LedgerState) TransactionByHashAtTip(
 	ctx context.Context,
 	hash []byte,

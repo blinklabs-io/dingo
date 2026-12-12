@@ -19,6 +19,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -61,4 +62,20 @@ func TestGetDatumsCanceledContext(t *testing.T) {
 		bytes.Repeat([]byte{0x01}, lcommon.Blake2b256Size),
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestGetDatumsTxnRequiresMetadataStore(t *testing.T) {
+	t.Parallel()
+	db := newIndexerTestDB(t, nil)
+	ctx := t.Context()
+	txn := db.ledger.Transaction(ctx, false)
+	defer txn.Release()
+	hashes := [][]byte{bytes.Repeat([]byte{1}, lcommon.Blake2b256Size)}
+
+	_, err := db.ledger.GetDatumsTxn(ctx, hashes, txn)
+	require.ErrorIs(t, err, ErrNoMetadataStore)
+	_, err = db.indexer.GetDatumsTxn(ctx, hashes, nil)
+	require.ErrorIs(t, err, types.ErrNilTxn)
+	_, err = db.indexer.GetDatumsTxn(ctx, hashes, txn)
+	require.ErrorIs(t, err, types.ErrNilTxn)
 }

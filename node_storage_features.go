@@ -320,6 +320,17 @@ func (m *storageFeatureBackfill) run(
 	}
 }
 
+// Sample readiness and generation under the same lock as invalidation.
+// A missing worker leaves an enabled index unavailable during startup.
+func (m *storageFeatureBackfill) datumReadGeneration() (uint64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.datumGen.Load(), m.datumReady.Load() && !m.stopping
+}
+
 // generation returns the feature's current rollback and expiry generation.
 func (m *storageFeatureBackfill) generation(
 	feature plugin.StorageFeature,

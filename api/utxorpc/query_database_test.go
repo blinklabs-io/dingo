@@ -165,6 +165,8 @@ type datumFallbackLedger struct {
 	datums       map[string]*models.Datum
 	requested    [][]byte
 	extraResults int
+	inlineReads  int
+	tip          func() ochainsync.Tip
 }
 
 func (*datumFallbackLedger) UtxosByRefsBounded(
@@ -188,6 +190,7 @@ func (l *datumFallbackLedger) InlineDatumsAtTip(
 	_ context.Context,
 	hashes [][]byte,
 ) ([]*models.Datum, ochainsync.Tip, error) {
+	l.inlineReads++
 	out := make([]*models.Datum, len(hashes)+l.extraResults)
 	for i, hash := range hashes {
 		l.requested = append(l.requested, bytes.Clone(hash))
@@ -196,7 +199,12 @@ func (l *datumFallbackLedger) InlineDatumsAtTip(
 	return out, l.Tip(), nil
 }
 
-func (*datumFallbackLedger) Tip() ochainsync.Tip { return ochainsync.Tip{} }
+func (l *datumFallbackLedger) Tip() ochainsync.Tip {
+	if l.tip != nil {
+		return l.tip()
+	}
+	return ochainsync.Tip{}
+}
 
 func (d *featureRecordingQueryDB) ReadyFeature(
 	kind ReadinessKind,
@@ -434,6 +442,10 @@ func TestQueryServiceGatesDatumAndTransactionBackfillsIndependently(
 	require.Equal(t, 1, db.txs)
 }
 
+func stableDatumGeneration() (uint64, bool) {
+	return 1, true
+}
+
 func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
 	t.Parallel()
 	core, err := dbtest.NewDatabase(t, &database.Config{})
@@ -462,7 +474,7 @@ func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
 	db := NewFeatureLedgerQueryDatabase(
 		ledger,
 		datumDB,
-		true,
+		stableDatumGeneration,
 		false,
 		nil,
 	)
@@ -493,7 +505,7 @@ func TestFeatureQueryDatabaseRejectsMismatchedLiveDatumResults(t *testing.T) {
 	db := NewFeatureLedgerQueryDatabase(
 		ledger,
 		datumDB,
-		true,
+		stableDatumGeneration,
 		false,
 		nil,
 	)

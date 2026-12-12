@@ -97,6 +97,9 @@ func (d *Database) GetDatumsTxn(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := d.requireStore("GetDatumsTxn"); err != nil {
+		return nil, err
+	}
 	if txn == nil || txn.Metadata() == nil {
 		return nil, types.ErrNilTxn
 	}
