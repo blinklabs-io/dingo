@@ -899,8 +899,7 @@ func (ls *LedgerState) queryEraStart(
 		return nil, err
 	}
 	if era < uint(len(perEra)) && perEra[era].start != nil {
-		start := perEra[era].start
-		return []any{[]any{start[0], start[1], start[2], uint64(0)}}, nil
+		return []any{boundCBOR(perEra[era].start)}, nil
 	}
 	// An earlier era has a start, but this node may not hold its history,
 	// as below a ledger state import, and Nothing would claim it never began.
@@ -929,8 +928,12 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		if data.start == nil {
 			continue
 		}
+		end := data.end
+		if bound, ok := data.end.([]any); ok {
+			end = boundCBOR(bound)
+		}
 		retData = append(retData, []any{
-			data.start, data.end, tmpParams,
+			boundCBOR(data.start), end, tmpParams,
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
@@ -1209,6 +1212,14 @@ func (ls *LedgerState) eraHistoryBounds(
 
 	fillZeroLengthEras(perEra[:currentIdx+1])
 	return perEra, currentIdx, nil
+}
+
+// boundCBOR encodes a [relTime, slot, epoch] bound as consensus serialises
+// Bound: [relTime, slot, epoch, perasRound]. The round is 0 while Peras is not
+// enabled. The reference decoder still accepts three fields, but the node
+// writes four.
+func boundCBOR(bound []any) []any {
+	return append(slices.Clone(bound), uint64(0))
 }
 
 // fillZeroLengthEras bounds each era without epoch rows that the chain went
