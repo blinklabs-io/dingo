@@ -32,7 +32,9 @@ import (
 )
 
 // lookupBlockBeforeSlot finds the highest-slot block before slot in
-// the blob store, optionally inside a database transaction.
+// the blob store, optionally inside a database transaction. Its callers read
+// only slot, hash, number, and previous hash, so a block whose body history
+// expiry has removed is returned from its retained metadata with an empty Cbor.
 func lookupBlockBeforeSlot(
 	ctx context.Context,
 	db *database.Database,
@@ -40,9 +42,11 @@ func lookupBlockBeforeSlot(
 	slot uint64,
 ) (models.Block, error) {
 	if txn != nil {
-		return database.BlockBeforeSlotTxn(dbadapter.Unwrap(txn), slot)
+		return database.RetainedBlockBeforeSlotTxn(
+			dbadapter.Unwrap(txn), slot,
+		)
 	}
-	return database.BlockBeforeSlot(ctx, db, slot)
+	return database.RetainedBlockBeforeSlot(ctx, db, slot)
 }
 
 // ancestorBeforeSlot returns the last block below bound on tip's own chain,
