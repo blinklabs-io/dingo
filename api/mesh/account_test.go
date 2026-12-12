@@ -439,7 +439,10 @@ func TestAccountBalanceHistoricalLedgerError(t *testing.T) {
 	) ([]models.Utxo, error) {
 		return nil, errors.New("historical read failed")
 	}
-	h := newTestHandler(t, deps)
+	var logs bytes.Buffer
+	h := newTestHandler(t, deps, func(c *ServerConfig) {
+		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
 
 	req := balanceRequest(addr)
 	req.BlockIdentifier = byIndex(4)
@@ -449,6 +452,10 @@ func TestAccountBalanceHistoricalLedgerError(t *testing.T) {
 		t, rec, ErrInternal, http.StatusInternalServerError,
 	)
 	require.Nil(t, got.Details)
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+	require.Equal(t, true, entry["historical"])
+	require.Equal(t, float64(40), entry["slot"])
 }
 
 func TestAccountBalanceHistoricalBudgetErrorIsInvalidRequest(t *testing.T) {
@@ -529,7 +536,10 @@ func TestAccountBalanceLedgerError(t *testing.T) {
 	) ([]models.Utxo, error) {
 		return nil, errors.New("ledger unavailable")
 	}
-	h := newTestHandler(t, deps)
+	var logs bytes.Buffer
+	h := newTestHandler(t, deps, func(c *ServerConfig) {
+		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
 
 	rec := postJSON(t, h, "/account/balance", balanceRequest(addr))
 
@@ -537,6 +547,10 @@ func TestAccountBalanceLedgerError(t *testing.T) {
 		t, rec, ErrInternal, http.StatusInternalServerError,
 	)
 	require.Nil(t, got.Details)
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+	require.Equal(t, false, entry["historical"])
+	require.NotContains(t, entry, "slot")
 }
 
 func TestAccountCoins(t *testing.T) {

@@ -16,6 +16,7 @@ package mesh
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -115,10 +116,16 @@ func TestAccountCurrencyFilters(t *testing.T) {
 	key := testKeyHash(1)
 	addr := testAddress(t, lcommon.AddressTypeKeyNone, key, nil)
 	token := nativeAssetCurrency(hexString(testKeyHash(3)), "78")
+	policy := hexString(testKeyHash(0xab))
+	canonical := nativeAssetCurrency(policy, "fa")
+	upper := nativeAssetCurrency(strings.ToUpper(policy), "FA")
+	mixed := nativeAssetCurrency(policy, "fa")
+	mixed.Metadata["assetName"] = "Fa"
 	utxos := []models.Utxo{
 		testUtxo(testHash(4), 0, 1_000_000, key, []models.Asset{
 			testAsset(testKeyHash(2), []byte("x"), 3),
 			testAsset(testKeyHash(3), []byte("x"), 7),
+			testAsset(testKeyHash(0xab), []byte{0xfa}, 11),
 		}),
 	}
 	deps.database.utxos = func([]lcommon.Address) ([]models.Utxo, error) {
@@ -138,6 +145,8 @@ func TestAccountCurrencyFilters(t *testing.T) {
 	}{
 		{"ADA", adaCurrency(), []*Amount{{Currency: adaCurrency(), Value: "1000000"}}},
 		{"policy", token, []*Amount{{Currency: token, Value: "7"}}},
+		{"uppercase hex", upper, []*Amount{{Currency: canonical, Value: "11"}}},
+		{"mixed case asset name", mixed, []*Amount{{Currency: canonical, Value: "11"}}},
 		{"different decimals", &Currency{Symbol: "ADA", Decimals: 3}, []*Amount{}},
 	} {
 		for name, id := range map[string]*PartialBlockIdentifier{

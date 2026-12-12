@@ -24,6 +24,7 @@ import (
 	"math/big"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	dledger "github.com/blinklabs-io/dingo/ledger"
@@ -103,10 +104,13 @@ func (s *Server) writeAccountBalanceError(
 		s.logger.Debug("account balance read canceled", "error", err)
 		return
 	}
-	s.logger.Error(
+	logger := s.logger
+	if point.historical {
+		logger = logger.With("slot", point.slot)
+	}
+	logger.Error(
 		"failed to query account balance",
 		"address", req.AccountIdentifier.Address,
-		"slot", point.slot,
 		"historical", point.historical,
 		"error", err,
 	)
@@ -290,10 +294,19 @@ func requestedCurrencies(currencies []*Currency) (currencyFilter, *Error) {
 		if !ok && c.Metadata["policyId"] != nil {
 			return nil, ErrInvalidRequest
 		}
-		if name, ok := c.Metadata["assetName"]; ok && name != c.Symbol {
-			return nil, ErrInvalidRequest
+		symbol := c.Symbol
+		if raw, exists := c.Metadata["assetName"]; exists && raw != symbol {
+			name, ok := raw.(string)
+			if !ok || policy == "" || !strings.EqualFold(name, symbol) {
+				return nil, ErrInvalidRequest
+			}
 		}
-		filter[currencyKey{c.Symbol, c.Decimals, policy}] = struct{}{}
+		// Only native asset symbols are hex. Responses use lowercase hex.
+		if policy != "" {
+			symbol = strings.ToLower(symbol)
+			policy = strings.ToLower(policy)
+		}
+		filter[currencyKey{symbol, c.Decimals, policy}] = struct{}{}
 	}
 	return filter, nil
 }

@@ -641,9 +641,9 @@ func TestNodeAdapterAddressStopsOnCancelledContext(t *testing.T) {
 	require.Equal(t, "4000000", info.Amount[0].Quantity)
 }
 
-// Batches smaller than the UTxO set must give the totals one unbounded read
-// would, including sums past the int64 range and the (policy id, name)
-// asset order, and must not count outputs at sibling address forms.
+// Batching must preserve exact totals and (policy ID, name) order. A full
+// address excludes sibling addresses, while addr_vkh includes all addresses
+// that share its payment credential.
 func TestNodeAdapterAddressBatchedBalanceIsExact(t *testing.T) {
 	t.Parallel()
 	adapter, raw, db := newDBBackedAdapter(t)
