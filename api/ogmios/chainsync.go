@@ -290,7 +290,8 @@ func decodeFindIntersectionParams(
 	}
 	points := make([]ChainPoint, len(entries))
 	for i, entry := range entries {
-		point, fault := decodeChainPoint(entry, fmt.Sprintf("invalid item [%d]", i))
+		item := fmt.Sprintf("invalid item [%d]", i)
+		point, fault := decodeChainPoint(entry, item)
 		if fault != nil {
 			return nil, fault
 		}
@@ -305,7 +306,10 @@ func decodeFindIntersectionParams(
 // item names the point's place in the request, as in "invalid item [0]" for an
 // element of a list. Empty means the point is the one field its request's
 // params hold, which Ogmios words differently.
-func decodeChainPoint(raw json.RawMessage, item string) (ChainPoint, *rpcError) {
+func decodeChainPoint(
+	raw json.RawMessage,
+	item string,
+) (ChainPoint, *rpcError) {
 	prefix, notFound := "", `field "%s" not found`
 	slotAt, idAt := "Error in $.slot", "Error in $.id"
 	if item != "" {

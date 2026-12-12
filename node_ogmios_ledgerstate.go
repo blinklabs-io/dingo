@@ -44,7 +44,10 @@ type ogmiosQueryView interface {
 
 // ogmiosLedgerBackend opens ledger query views.
 type ogmiosLedgerBackend interface {
-	AcquireQueryView(context.Context, ledger.QueryPoint) (ogmiosQueryView, error)
+	AcquireQueryView(
+		context.Context,
+		ledger.QueryPoint,
+	) (ogmiosQueryView, error)
 	// PinAcquiredPoint keeps pruning off slot until the returned function
 	// runs.
 	PinAcquiredPoint(slot uint64) func()
@@ -119,11 +122,20 @@ func (s ogmiosLedgerStates) Acquire(
 	}
 	if point == nil {
 		// A state acquired at the tip answers for the tip it froze, so a
-		// reopened view answers the same.
-		state.at = state.tipPoint(ctx)
+		// reopened view answers the same. The tip is pinned like any
+		// acquired point, or pruning could take it before the lifetime ends.
+		tip, err := state.tipPoint(ctx)
+		if err != nil {
+			view.Close()
+			return nil, fmt.Errorf("read the tip a state froze: %w", err)
+		}
+		state.at = tip
+		if len(tip.Hash) > 0 {
+			state.releasePin = s.backend.PinAcquiredPoint(tip.Slot)
+		}
 	}
 	state.mu.Lock()
-	state.timer = time.AfterFunc(state.lifetime, state.expire)
+	state.startTimer()
 	state.mu.Unlock()
 	return state, nil
 }
@@ -159,10 +171,13 @@ type ogmiosLedgerState struct {
 	releasePin func()
 	lifetime   time.Duration
 
-	mu     sync.Mutex
-	view   ogmiosQueryView
-	timer  *time.Timer
-	closed bool
+	mu    sync.Mutex
+	view  ogmiosQueryView
+	timer *time.Timer
+	// generation counts the views the state has held, so a lifetime timer
+	// that fires after its view was replaced does not close the new one.
+	generation uint64
+	closed     bool
 	// lapsed is set when the lifetime closed view, so the next query opens
 	// another at the same point.
 	lapsed bool
@@ -170,24 +185,41 @@ type ogmiosLedgerState struct {
 
 // tipPoint reads the chain point a view at the tip froze. The origin, for a
 // chain with no block, is the unpinned point.
-func (s *ogmiosLedgerState) tipPoint(ctx context.Context) ledger.QueryPoint {
+func (s *ogmiosLedgerState) tipPoint(
+	ctx context.Context,
+) (ledger.QueryPoint, error) {
 	result, err := s.view.Query(ctx, &olocalstatequery.ChainPointQuery{}, 0)
 	if err != nil {
-		return ledger.QueryPoint{}
+		return ledger.QueryPoint{}, err
 	}
 	tip, ok := result.(ocommon.Point)
-	if !ok || len(tip.Hash) == 0 {
-		return ledger.QueryPoint{}
+	if !ok {
+		return ledger.QueryPoint{}, fmt.Errorf(
+			"chain point query answered %T", result,
+		)
 	}
-	return ledger.QueryPoint{Slot: tip.Slot, Hash: tip.Hash}
+	if len(tip.Hash) == 0 {
+		return ledger.QueryPoint{}, nil
+	}
+	return ledger.QueryPoint{Slot: tip.Slot, Hash: tip.Hash}, nil
+}
+
+// startTimer arms the lifetime of the current view. The caller holds mu.
+func (s *ogmiosLedgerState) startTimer() {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.generation++
+	generation := s.generation
+	s.timer = time.AfterFunc(s.lifetime, func() { s.expire(generation) })
 }
 
 // expire closes the view when its lifetime ends. It keeps the pin, which
 // holds the point until Close, so the view can be opened again.
-func (s *ogmiosLedgerState) expire() {
+func (s *ogmiosLedgerState) expire(generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.lapsed {
+	if s.closed || s.lapsed || generation != s.generation {
 		return
 	}
 	s.view.Close()
@@ -217,15 +249,35 @@ func (s *ogmiosLedgerState) query(
 	ctx context.Context,
 	query any,
 ) (any, error) {
+	for attempt := 0; ; attempt++ {
+		view, err := s.openView(ctx)
+		if err != nil {
+			return nil, err
+		}
+		result, err := view.Query(ctx, query, 0)
+		// The lifetime can end between taking the view and asking it. The
+		// state is then lapsed, so one more pass reopens it.
+		if errors.Is(err, ledger.ErrQueryViewClosed) && attempt == 0 &&
+			s.lapsedView(view) {
+			continue
+		}
+		return result, err
+	}
+}
+
+// openView returns the view to ask, opening it again at the state's point if
+// its lifetime closed it.
+func (s *ogmiosLedgerState) openView(
+	ctx context.Context,
+) (ogmiosQueryView, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return nil, ledger.ErrQueryViewClosed
 	}
 	if s.lapsed {
 		view, err := s.backend.AcquireQueryView(ctx, s.at)
 		if err != nil {
-			s.mu.Unlock()
 			if refusal := acquireRefusal(err); refusal != nil {
 				return nil, fmt.Errorf(
 					"%w: %w", ogmios.ErrLedgerStateExpired, refusal,
@@ -235,14 +287,22 @@ func (s *ogmiosLedgerState) query(
 		}
 		s.view = view
 		s.lapsed = false
-		s.timer.Reset(s.lifetime)
+		s.startTimer()
 	}
-	view := s.view
-	s.mu.Unlock()
-	return view.Query(ctx, query, 0)
+	return s.view, nil
 }
 
-func (s *ogmiosLedgerState) Point(ctx context.Context) (ogmios.ChainPoint, error) {
+// lapsedView reports whether view is the current view and the state has let it
+// go, which is what a query that found it closed needs to know.
+func (s *ogmiosLedgerState) lapsedView(view ogmiosQueryView) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.lapsed && s.view == view
+}
+
+func (s *ogmiosLedgerState) Point(
+	ctx context.Context,
+) (ogmios.ChainPoint, error) {
 	result, err := s.query(ctx, &olocalstatequery.ChainPointQuery{})
 	if err != nil {
 		return ogmios.ChainPoint{}, err

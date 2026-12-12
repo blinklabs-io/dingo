@@ -37,6 +37,8 @@ const ogmiosTestHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 // ogmiosTestView answers a ledger query view's queries from a table of fixed
 // replies and records what it was asked.
 type ogmiosTestView struct {
+	// during runs inside a query, before it answers.
+	during  func() error
 	mu      sync.Mutex
 	replies map[string]any
 	asked   []any
@@ -49,9 +51,23 @@ func (v *ogmiosTestView) Query(
 	_ uint16,
 ) (any, error) {
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	v.asked = append(v.asked, query)
-	return v.replies[ogmiosQueryName(query)], nil
+	during := v.during
+	v.mu.Unlock()
+	if during != nil {
+		if err := during(); err != nil {
+			return nil, err
+		}
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	name := ogmiosQueryName(query)
+	reply, ok := v.replies[name]
+	if !ok && name == "point" {
+		// A view with no scripted tip is one over an empty chain.
+		return ocommon.NewPoint(0, nil), nil
+	}
+	return reply, nil
 }
 
 func (v *ogmiosTestView) Close() {
@@ -64,6 +80,27 @@ func (v *ogmiosTestView) closes() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.closed
+}
+
+// failingQueryView answers no query.
+type failingQueryView struct{ closed int }
+
+func (v *failingQueryView) Query(context.Context, any, uint16) (any, error) {
+	return nil, errors.New("view broke")
+}
+
+func (v *failingQueryView) Close() { v.closed++ }
+
+type failingQueryBackend struct {
+	*ogmiosTestBackend
+	view *failingQueryView
+}
+
+func (b *failingQueryBackend) AcquireQueryView(
+	context.Context,
+	ledger.QueryPoint,
+) (ogmiosQueryView, error) {
+	return b.view, nil
 }
 
 func ogmiosQueryName(query any) string {
@@ -146,7 +183,11 @@ func newOgmiosTestBackend(replies map[string]any) *ogmiosTestBackend {
 // ogmiosEraHistory is an era history as the ledger answers it: a Byron era
 // and an open Shelley era, whose summary starts where Byron's ends.
 func ogmiosEraHistory() cbor.IndefLengthList {
-	byronEnd := []any{big.NewInt(1_728_000_000_000_000), uint64(86400), uint64(4)}
+	byronEnd := []any{
+		big.NewInt(1_728_000_000_000_000),
+		uint64(86400),
+		uint64(4),
+	}
 	return cbor.IndefLengthList{
 		[]any{
 			[]any{big.NewInt(0), uint64(0), uint64(0)},
@@ -165,7 +206,9 @@ func ogmiosEraHistory() cbor.IndefLengthList {
 	}
 }
 
-func TestOgmiosLedgerStateAcquireAtAPointPinsItAndClosingReleasesIt(t *testing.T) {
+func TestOgmiosLedgerStateAcquireAtAPointPinsItAndClosingReleasesIt(
+	t *testing.T,
+) {
 	t.Parallel()
 	backend := newOgmiosTestBackend(nil)
 	states := ogmiosLedgerStates{backend: backend}
@@ -206,7 +249,9 @@ func bytesOf(t *testing.T, hexText string) []byte {
 	return out
 }
 
-func TestOgmiosLedgerStateAcquireAtTheTipDoesNotPin(t *testing.T) {
+func TestOgmiosLedgerStateAcquireAtTheTipOpensLiveAndPinsWhatItFroze(
+	t *testing.T,
+) {
 	t.Parallel()
 	tip := ocommon.NewPoint(42, bytesOf(t, ogmiosTestHash))
 	backend := newOgmiosTestBackend(map[string]any{"point": tip})
@@ -215,9 +260,9 @@ func TestOgmiosLedgerStateAcquireAtTheTipDoesNotPin(t *testing.T) {
 	state, err := states.Acquire(t.Context(), nil)
 	require.NoError(t, err)
 	defer state.Close()
-	pinned, _ := backend.pins()
-	require.Zero(t, pinned)
-	require.Equal(t, []ledger.QueryPoint{{}}, backend.opened)
+	require.Equal(t, []uint64{42}, backend.pinned)
+	require.Equal(t, []ledger.QueryPoint{{}}, backend.opened,
+		"the view itself opens at the live tip")
 
 	point, err := state.Point(t.Context())
 	require.NoError(t, err)
@@ -350,7 +395,12 @@ func TestOgmiosLedgerStateEpoch(t *testing.T) {
 			"era":   eras.ConwayEraDesc.Id,
 			"epoch": []any{uint64(12)},
 		})
-		state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+		state, err := ogmiosLedgerStates{
+			backend: backend,
+		}.Acquire(
+			t.Context(),
+			nil,
+		)
 		require.NoError(t, err)
 		defer state.Close()
 		epoch, err := state.Epoch(t.Context())
@@ -367,7 +417,12 @@ func TestOgmiosLedgerStateEpoch(t *testing.T) {
 		backend := newOgmiosTestBackend(map[string]any{
 			"era": eras.ByronEraDesc.Id,
 		})
-		state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+		state, err := ogmiosLedgerStates{
+			backend: backend,
+		}.Acquire(
+			t.Context(),
+			nil,
+		)
 		require.NoError(t, err)
 		defer state.Close()
 		_, err = state.Epoch(t.Context())
@@ -418,7 +473,12 @@ func TestOgmiosLedgerStateEraStartIsTheCurrentErasStart(t *testing.T) {
 			"era":     eras.ShelleyEraDesc.Id,
 			"history": history,
 		})
-		state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+		state, err := ogmiosLedgerStates{
+			backend: backend,
+		}.Acquire(
+			t.Context(),
+			nil,
+		)
 		require.NoError(t, err)
 		defer state.Close()
 		start, err := state.EraStart(t.Context())
@@ -432,7 +492,12 @@ func TestOgmiosLedgerStateEraStartIsTheCurrentErasStart(t *testing.T) {
 			"era":     eras.ConwayEraDesc.Id,
 			"history": history,
 		})
-		state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+		state, err := ogmiosLedgerStates{
+			backend: backend,
+		}.Acquire(
+			t.Context(),
+			nil,
+		)
 		require.NoError(t, err)
 		defer state.Close()
 		_, err = state.EraStart(t.Context())
@@ -465,7 +530,12 @@ func TestOgmiosLedgerStateEraStartAcrossAHardFork(t *testing.T) {
 			"era":     era,
 			"history": history,
 		})
-		state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+		state, err := ogmiosLedgerStates{
+			backend: backend,
+		}.Acquire(
+			t.Context(),
+			nil,
+		)
 		require.NoError(t, err)
 		start, err := state.EraStart(t.Context())
 		state.Close()
@@ -513,4 +583,102 @@ func TestOgmiosLedgerStateAcquireOfARolledBackPoint(t *testing.T) {
 	require.ErrorIs(t, err, ogmios.ErrLedgerPointNotOnChain)
 	pinned, released := backend.pins()
 	require.Equal(t, pinned, released, "a refused acquire leaves no pin")
+}
+
+func TestOgmiosLedgerStateAtTheTipIsPinnedUntilClosed(t *testing.T) {
+	t.Parallel()
+	tip := ocommon.NewPoint(42, bytesOf(t, ogmiosTestHash))
+	backend := newOgmiosTestBackend(map[string]any{"point": tip})
+	state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{42}, backend.pinned)
+	_, released := backend.pins()
+	require.Zero(t, released)
+	state.Close()
+	_, released = backend.pins()
+	require.Equal(t, 1, released)
+}
+
+func TestOgmiosLedgerStateAtAnEmptyChainIsNotPinned(t *testing.T) {
+	t.Parallel()
+	backend := newOgmiosTestBackend(map[string]any{
+		"point": ocommon.NewPoint(0, nil),
+	})
+	state, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	defer state.Close()
+	require.Empty(t, backend.pinned)
+}
+
+// A view that cannot say where the tip is leaves nothing to reopen at, so the
+// acquisition fails rather than answering later from whatever the tip is then.
+func TestOgmiosLedgerStateAtTheTipFailsWhenTheTipIsUnreadable(t *testing.T) {
+	t.Parallel()
+	view := &failingQueryView{}
+	backend := &failingQueryBackend{
+		ogmiosTestBackend: newOgmiosTestBackend(nil), view: view,
+	}
+	_, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
+	require.ErrorContains(t, err, "view broke")
+	require.Equal(t, 1, view.closed, "the view is closed")
+	pinned, released := backend.pins()
+	require.Equal(t, pinned, released)
+}
+
+// A lifetime timer that fires after its view was replaced belongs to the old
+// view and must leave the new one open.
+func TestOgmiosLedgerStateStaleLifetimeLeavesTheReopenedViewOpen(t *testing.T) {
+	t.Parallel()
+	point := ocommon.NewPoint(7, bytesOf(t, ogmiosTestHash))
+	backend := newOgmiosTestBackend(map[string]any{"point": point})
+	acquired, err := ogmiosLedgerStates{
+		backend: backend, lifetime: 20 * time.Millisecond,
+	}.Acquire(t.Context(), &ogmios.ChainPoint{Slot: 7, ID: ogmiosTestHash})
+	require.NoError(t, err)
+	state, ok := acquired.(*ogmiosLedgerState)
+	require.True(t, ok)
+	defer state.Close()
+	testutil.WaitForCondition(t, func() bool {
+		return backend.view(0).closes() == 1
+	}, 5*time.Second, "the lifetime closes the view")
+
+	_, err = state.Point(t.Context())
+	require.NoError(t, err)
+	require.Len(t, backend.opened, 2)
+	state.mu.Lock()
+	current := state.generation
+	state.mu.Unlock()
+	state.expire(current - 1)
+	require.Zero(t, backend.view(1).closes(), "the reopened view stays open")
+}
+
+// The lifetime can close the view after a query took it and before the query
+// reached it. That reopens the state rather than failing the query.
+func TestOgmiosLedgerStateReopensWhenTheLifetimeEndsMidQuery(t *testing.T) {
+	t.Parallel()
+	point := ocommon.NewPoint(7, bytesOf(t, ogmiosTestHash))
+	backend := newOgmiosTestBackend(map[string]any{"point": point})
+	acquired, err := ogmiosLedgerStates{
+		backend: backend, lifetime: time.Hour,
+	}.Acquire(t.Context(), &ogmios.ChainPoint{Slot: 7, ID: ogmiosTestHash})
+	require.NoError(t, err)
+	state, ok := acquired.(*ogmiosLedgerState)
+	require.True(t, ok)
+	defer state.Close()
+
+	first := backend.view(0)
+	first.mu.Lock()
+	first.during = func() error {
+		state.mu.Lock()
+		generation := state.generation
+		state.mu.Unlock()
+		state.expire(generation)
+		return ledger.ErrQueryViewClosed
+	}
+	first.mu.Unlock()
+	got, err := state.Point(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), got.Slot)
+	require.Len(t, backend.opened, 2)
+	require.Equal(t, backend.opened[0], backend.opened[1])
 }
