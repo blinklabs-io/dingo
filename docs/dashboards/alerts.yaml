@@ -33,11 +33,13 @@ groups:
   # read on its own, so a stall is diagnosable without cross-referencing
   # metrics after the fact.
   #
-  # The SQL series exist only where a metadata SQL store is open: the
-  # indexer database of an API-mode node, whose collectors carry the
+  # The SQL series exist only where a metadata SQL store is open: an
+  # indexer database, which an API-mode node opens and so does a node with
+  # the datum index storage feature enabled, whose collectors carry the
   # indexer_ name prefix (indexer_dingo_database_sql_*), and releases before
   # the ledger moved into the live UTxO set, which exposed them unprefixed.
-  # A core-mode node has neither, so those two rules never evaluate there.
+  # A node with neither has no SQL series, so those two rules never fire
+  # there.
   - name: dingo-database
     rules:
       - alert: DingoWritePoolContention

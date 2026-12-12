@@ -6,9 +6,6 @@
 # DingoBlockfetchDelayHigh cases replay the shape of a metadata VACUUM stall:
 # the write pool's cumulative wait jumps while the WAL grows by gigabytes and
 # the blockfetch delay ring reports a single block minutes late.
-# The indexer_ case shows the same rules reading an API-mode node's indexer
-# database, and the UTxO set cases cover DingoUtxoSetMissingInputs,
-# DingoUtxoSetDuplicateOutputs and DingoUtxoSetCheckpointSkipped.
 rule_files:
   - alerts.yaml
 
@@ -101,9 +98,8 @@ tests:
         alertname: DingoBlockfetchDelayHigh
         exp_alerts: []
 
-  # An API-mode node's SQL store registers its series with the indexer_
-  # prefix and role="indexer"; the rules read them as well as the
-  # unprefixed names.
+  # An indexer database registers its SQL series with the indexer_ prefix
+  # and role="indexer"; the rules read them as well as the unprefixed names.
   - interval: 1m
     name: the indexer database series trigger the stall rules
     input_series:
