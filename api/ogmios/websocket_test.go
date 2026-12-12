@@ -100,7 +100,7 @@ func TestDisconnectReleasesInFlightWebSocketSession(t *testing.T) {
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(
 		`{"jsonrpc":"2.0","method":"wait","id":42}`,
 	)))
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	requireClosed(t, ctx, entered)
 	require.NoError(t, conn.Close())
@@ -142,7 +142,7 @@ func TestPipelinedRequestsCancelOnShutdown(t *testing.T) {
 			conn.WriteMessage(websocket.TextMessage, []byte(request)),
 		)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	requireEntry := func(want string) {
 		t.Helper()
@@ -163,7 +163,7 @@ func TestPipelinedRequestsCancelOnShutdown(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, conn.WriteControl(
-		websocket.PingMessage, nil, time.Now().Add(time.Second),
+		websocket.PingMessage, nil, time.Time{},
 	))
 	type readResult struct {
 		messageType int
@@ -209,7 +209,7 @@ func TestProviderRestartsTLSListenerOnSamePort(t *testing.T) {
 	roots := x509.NewCertPool()
 	require.True(t, roots.AppendCertsFromPEM(cert))
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
+		HandshakeTimeout: testutil.AsyncWait,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    roots,
@@ -217,7 +217,7 @@ func TestProviderRestartsTLSListenerOnSamePort(t *testing.T) {
 	}
 	host := plugin.NewHost()
 	require.NoError(t, RegisterProvider(host))
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	address := "127.0.0.1:0"
 	for range 2 {
@@ -240,7 +240,7 @@ func TestProviderRestartsTLSListenerOnSamePort(t *testing.T) {
 		conn, _, err := dialer.DialContext(ctx, "wss://"+address+"/", nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.AsyncWait)))
 		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(
 			`{"jsonrpc":"2.0","method":"unknown","id":1}`,
 		)))
@@ -288,7 +288,7 @@ func startTestServerWithHeartbeat(
 	}
 	require.NoError(t, server.Start(t.Context()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, server.Stop(ctx))
 	})
@@ -298,7 +298,7 @@ func startTestServerWithHeartbeat(
 func dialWebSocket(t *testing.T, url string) *websocket.Conn {
 	t.Helper()
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 5 * time.Second,
+		HandshakeTimeout: testutil.AsyncWait,
 		WriteBufferSize:  16,
 	}
 	conn, _, err := dialer.DialContext(t.Context(), url, http.Header{
@@ -306,7 +306,7 @@ func dialWebSocket(t *testing.T, url string) *websocket.Conn {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.AsyncWait)))
 	return conn
 }
 
@@ -327,105 +327,153 @@ func requireClosed(t *testing.T, ctx context.Context, ch <-chan struct{}) {
 	}
 }
 
-// sendBeats delivers n heartbeat ticks. The channel is unbuffered, so each
-// send returns only once the server's ping loop has taken the tick, and the
-// loop handles ticks one at a time. A session released first has stopped
-// taking ticks, so that fails the test rather than blocking it.
-func sendBeats(
-	t *testing.T,
-	beats chan<- time.Time,
-	released <-chan struct{},
-	n int,
-) {
+// heartbeatPeer is a client of a server whose pings are driven by beats.
+type heartbeatPeer struct {
+	conn     *websocket.Conn
+	beats    chan time.Time
+	released chan struct{}
+	// pings is signalled after the client's ping handler has run, and pongs
+	// for each pong the client receives.
+	pings    chan struct{}
+	pongs    chan struct{}
+	messages chan []byte
+}
+
+// dialHeartbeatPeer dials a server whose pings come from the returned
+// peer's beats. The client answers pings only when answer is set.
+func dialHeartbeatPeer(t *testing.T, answer bool) *heartbeatPeer {
 	t.Helper()
-	for range n {
+	p := &heartbeatPeer{
+		beats:    make(chan time.Time),
+		released: make(chan struct{}),
+		pings:    make(chan struct{}),
+		pongs:    make(chan struct{}),
+		messages: make(chan []byte),
+	}
+	_, url := startTestServerWithHeartbeat(t, func() session {
+		return session{release: func() { close(p.released) }}
+	}, p.beats)
+	p.conn = dialWebSocket(t, url)
+	// The reader runs for the whole test, so it has no deadline.
+	require.NoError(t, p.conn.SetReadDeadline(time.Time{}))
+	signal := func(ch chan<- struct{}) {
 		select {
-		case beats <- time.Time{}:
-		case <-released:
-			t.Fatal("session released before every tick was delivered")
+		case ch <- struct{}{}:
 		case <-t.Context().Done():
-			t.Fatal(t.Context().Err())
 		}
 	}
-}
-
-func TestUnresponsiveWebSocketPeerIsDropped(t *testing.T) {
-	t.Parallel()
-	released := make(chan struct{})
-	beats := make(chan time.Time)
-	_, url := startTestServerWithHeartbeat(t, func() session {
-		return session{release: func() { close(released) }}
-	}, beats)
-	// The client never reads, so it never answers pings.
-	dialWebSocket(t, url)
-	sendBeats(t, beats, released, missedHeartbeats+1)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	requireClosed(t, ctx, released)
-}
-
-func TestResponsiveWebSocketPeerSurvivesHeartbeats(t *testing.T) {
-	t.Parallel()
-	released := make(chan struct{})
-	beats := make(chan time.Time)
-	_, url := startTestServerWithHeartbeat(t, func() session {
-		return session{release: func() { close(released) }}
-	}, beats)
-	conn := dialWebSocket(t, url)
-	pings := make(chan struct{}, 1)
-	defaultPing := conn.PingHandler()
-	conn.SetPingHandler(func(data string) error {
-		err := defaultPing(data)
-		pings <- struct{}{}
+	p.conn.SetPingHandler(func(data string) error {
+		var err error
+		if answer {
+			err = p.conn.WriteControl(
+				websocket.PongMessage, []byte(data), time.Time{},
+			)
+		}
+		signal(p.pings)
 		return err
 	})
-	// The client answers each ping with a pong only while it reads.
-	type frame struct {
-		body []byte
-		err  error
-	}
-	frames := make(chan frame)
+	p.conn.SetPongHandler(func(string) error {
+		signal(p.pongs)
+		return nil
+	})
+	// Control frames are handled only while the client reads.
 	go func() {
 		for {
-			_, body, err := conn.ReadMessage()
-			select {
-			case frames <- frame{body, err}:
-			case <-t.Context().Done():
+			_, body, err := p.conn.ReadMessage()
+			if err != nil {
 				return
 			}
-			if err != nil {
+			select {
+			case p.messages <- body:
+			case <-t.Context().Done():
 				return
 			}
 		}
 	}()
-	// Run well past the number of missed pings that drops a peer. A request
-	// sent after the pong is read by the server after it, so its answer
-	// shows the connection survived that tick.
-	for id := 1; id <= 3*missedHeartbeats; id++ {
-		sendBeats(t, beats, released, 1)
-		select {
-		case <-pings:
-		case <-released:
-			t.Fatal("responsive peer was dropped")
-		case <-t.Context().Done():
-			t.Fatal(t.Context().Err())
-		}
-		require.NoError(t, conn.WriteMessage(websocket.TextMessage, fmt.Appendf(nil,
-			`{"jsonrpc":"2.0","method":"unknown","id":%d}`, id,
-		)))
-		select {
-		case f := <-frames:
-			require.NoError(t, f.err, "responsive peer was dropped")
-			require.Contains(t, string(f.body), fmt.Sprintf(`"id":%d`, id))
-		case <-released:
-			t.Fatal("responsive peer was dropped")
-		case <-t.Context().Done():
-			t.Fatal(t.Context().Err())
-		}
-	}
+	return p
+}
+
+// beat delivers one heartbeat tick. The channel is unbuffered, so the send
+// returns only once the server's ping loop has taken the tick, and the loop
+// handles ticks one at a time.
+func (p *heartbeatPeer) beat(t *testing.T) {
+	t.Helper()
 	select {
-	case <-released:
-		t.Fatal("responsive peer was dropped")
-	default:
+	case p.beats <- time.Time{}:
+	case <-p.released:
+		t.Fatal("live peer was dropped")
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+}
+
+// await waits for an event of the live connection, failing the test if the
+// server releases the session first.
+func await[T any](t *testing.T, p *heartbeatPeer, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-p.released:
+		t.Fatal("live peer was dropped")
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	var zero T
+	return zero
+}
+
+func TestUnresponsiveWebSocketPeerIsDropped(t *testing.T) {
+	t.Parallel()
+	p := dialHeartbeatPeer(t, false)
+	for range missedHeartbeats {
+		p.beat(t)
+		await(t, p, p.pings)
+	}
+	// The tick after missedHeartbeats unanswered pings drops the peer, and
+	// the ping loop takes no tick after that one.
+	p.beat(t)
+	select {
+	case p.beats <- time.Time{}:
+		t.Fatal("ping loop kept running after the peer was dropped")
+	case <-p.released:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+}
+
+func TestResponsiveWebSocketPeerSurvivesHeartbeats(t *testing.T) {
+	t.Parallel()
+	p := dialHeartbeatPeer(t, true)
+	// The client's ping follows its pong on the connection, and the server
+	// reads frames in order on one goroutine, so the server's pong answering
+	// it shows the client's pong was handled before the next tick. A ping
+	// does not itself count as an answer.
+	for range 3 * missedHeartbeats {
+		p.beat(t)
+		await(t, p, p.pings)
+		require.NoError(t, p.conn.WriteControl(
+			websocket.PingMessage, nil, time.Time{},
+		))
+		await(t, p, p.pongs)
+	}
+}
+
+func TestRequestingWebSocketPeerSurvivesHeartbeats(t *testing.T) {
+	t.Parallel()
+	p := dialHeartbeatPeer(t, false)
+	// The client never answers a ping, so only its requests show it is
+	// alive. A request written after a ping arrived is read by the server
+	// after it sent that ping.
+	for id := 1; id <= 3*missedHeartbeats; id++ {
+		p.beat(t)
+		await(t, p, p.pings)
+		require.NoError(t, p.conn.WriteMessage(
+			websocket.TextMessage,
+			fmt.Appendf(nil, `{"jsonrpc":"2.0","method":"unknown","id":%d}`, id),
+		))
+		require.Contains(
+			t, string(await(t, p, p.messages)), fmt.Sprintf(`"id":%d`, id),
+		)
 	}
 }
