@@ -58,6 +58,24 @@ func eraHistoryForRowsWithConfig(
 	rows []eraHistoryRow,
 ) cbor.IndefLengthList {
 	t.Helper()
+	ls := eraHistoryLedgerState(t, cfg, current, tipSlot, rows)
+	result, err := ls.queryHardForkEraHistory(t.Context(), nil)
+	require.NoError(t, err)
+	list, ok := result.(cbor.IndefLengthList)
+	require.True(t, ok)
+	return list
+}
+
+// eraHistoryLedgerState builds a ledger state at tipSlot in era current whose
+// database holds rows.
+func eraHistoryLedgerState(
+	t *testing.T,
+	cfg *cardano.CardanoNodeConfig,
+	current eras.EraDesc,
+	tipSlot uint64,
+	rows []eraHistoryRow,
+) *LedgerState {
+	t.Helper()
 	db := newTestDB(t)
 	for _, row := range rows {
 		require.NoError(t, seedDB(t, db).SetEpoch(
@@ -79,11 +97,7 @@ func eraHistoryForRowsWithConfig(
 	}
 	fxAttachLedgerDB(t, ls)
 	ls.publishSnapshotsLocked()
-	result, err := ls.queryHardForkEraHistory(t.Context(), nil)
-	require.NoError(t, err)
-	list, ok := result.(cbor.IndefLengthList)
-	require.True(t, ok)
-	return list
+	return ls
 }
 
 // eraHistoryBound decodes one [relTime, slot, epoch] bound.
