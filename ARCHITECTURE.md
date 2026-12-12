@@ -718,8 +718,13 @@ behavior. TLS remains optional.
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.
 Any supported operator limit is an explicit opt-in, with zero or unset
-meaning unlimited. Protocol correctness limits and node-to-node peer
-protections are separate concerns.
+meaning unlimited. The exception is the request body or message size limit
+of the Blockfrost, Kupo, Mesh, Ogmios, UTxO RPC and Bark servers. Each
+defaults to a value derived from protocol maxima (transaction, block and
+header sizes and the encoding each API applies) with headroom over any
+legitimate request, and an operator can raise it, lower it, or set 0 for
+unlimited. Protocol correctness limits and node-to-node peer protections
+are separate concerns.
 
 ### API security
 

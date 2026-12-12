@@ -209,3 +209,48 @@ func TestHTTPBodyLimit(t *testing.T) {
 		})
 	}
 }
+
+// legitimateRequestBytes is the largest request the derivation of
+// DefaultMaxRequestBytes allows: a 16384 byte transaction as hex, 455 UTxOs
+// of 16 KiB of JSON each, and 200 KiB of reference scripts as hex.
+const legitimateRequestBytes = 2*16384 + 455*16<<10 + 2*200<<10
+
+func TestDefaultHTTPBodyLimit(t *testing.T) {
+	t.Parallel()
+	require.Greater(t, DefaultMaxRequestBytes, int64(legitimateRequestBytes))
+	for _, tc := range []struct {
+		name       string
+		size       int64
+		wantStatus int
+	}{
+		{"legitimate request", legitimateRequestBytes, http.StatusBadRequest},
+		{"at the default", DefaultMaxRequestBytes, http.StatusBadRequest},
+		{
+			"one byte over the default", DefaultMaxRequestBytes + 1,
+			http.StatusRequestEntityTooLarge,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &transport{
+				maxRequestBytes: DefaultMaxRequestBytes,
+				newSession:      func() session { return session{} },
+			}
+			body := &countingReader{remaining: tc.size}
+			response := httptest.NewRecorder()
+
+			transport.serve(
+				response, httptest.NewRequest(http.MethodPost, "/", body),
+			)
+
+			// A zero-filled body is not JSON, so one within the limit is
+			// answered 400 by the dispatcher after being read in full.
+			require.Equal(t, tc.wantStatus, response.Code)
+			if tc.wantStatus == http.StatusBadRequest {
+				require.Equal(t, tc.size, body.read)
+			} else {
+				require.LessOrEqual(t, body.read, DefaultMaxRequestBytes+1)
+			}
+		})
+	}
+}

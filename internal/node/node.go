@@ -990,6 +990,7 @@ func buildDingoConfig(
 			cfg.BarkEventMaxSubscribers,
 			cfg.BarkEventMaxSubscribersPerClient,
 		),
+		dingo.WithBarkMaxRequestBytes(cfg.BarkMaxRequestBytes),
 		dingo.WithBarkEventNodeID(cfg.BarkEventNodeID),
 		dingo.WithBarkEventSources(cfg.BarkEventSources...),
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),

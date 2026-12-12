@@ -37,8 +37,8 @@ type ProviderConfig struct {
 	MaxConcurrentMutationsPerClient uint   `yaml:"maxConcurrentMutationsPerClient"`
 	MaxConcurrentPoolLists          uint   `yaml:"maxConcurrentPoolLists"`
 	MaxConcurrentPoolListsPerClient uint   `yaml:"maxConcurrentPoolListsPerClient"`
-	// MaxRequestBodyBytes bounds a request body. Zero or unset is
-	// unlimited.
+	// MaxRequestBodyBytes bounds a request body. The default is
+	// DefaultMaxRequestBodyBytes and zero is unlimited.
 	MaxRequestBodyBytes int64               `yaml:"maxRequestBodyBytes"`
 	TLS                 apiconfig.TLSPolicy `yaml:"tls"`
 }
@@ -55,12 +55,23 @@ type ProviderDependencies struct {
 	Ready apiready.Check
 }
 
+// DefaultMaxRequestBodyBytes is the default request body bound: 16 MiB.
+// The largest legitimate body is an evaluation request. A transaction is at
+// most 16384 bytes (the mainnet maxTxSize), so 32 KiB as hex, and at 36 bytes
+// per input it spends or references at most 455 UTxOs. Describing each as
+// JSON takes under 16 KiB (a value is at most 5000 bytes, at most three times
+// that as JSON), and reference scripts add at most 200 KiB of script, 400 KiB
+// as hex. That totals about 7.5 MiB; the default doubles it. Transaction
+// submission is raw CBOR of at most 16 KiB.
+const DefaultMaxRequestBodyBytes int64 = 16 << 20
+
 // DefaultProviderConfig returns the secure defaults for the built-in
 // Blockfrost provider.
 func DefaultProviderConfig() ProviderConfig {
 	return ProviderConfig{
-		Port: 3000,
-		Host: defaultListenHost,
+		Port:                3000,
+		Host:                defaultListenHost,
+		MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
 	}
 }
 

@@ -122,3 +122,57 @@ func TestReadEvaluationBodyLimit(t *testing.T) {
 		require.LessOrEqual(t, body.read, int64(bodyLimit)+1)
 	})
 }
+
+// legitimateEvaluationBytes is the largest evaluation request the derivation
+// of DefaultMaxRequestBodyBytes allows: a 16384 byte transaction as hex, 455
+// UTxOs of 16 KiB of JSON each, and 200 KiB of reference scripts as hex.
+const legitimateEvaluationBytes = 2*16384 + 455*16<<10 + 2*200<<10
+
+func TestDefaultBodyLimitAdmitsLegitimateEvaluationAndRefusesOver(t *testing.T) {
+	t.Parallel()
+	limit := DefaultProviderConfig().MaxRequestBodyBytes
+	require.Equal(t, DefaultMaxRequestBodyBytes, limit)
+	require.Greater(t, limit, int64(legitimateEvaluationBytes))
+
+	t.Run("legitimate evaluation is read", func(t *testing.T) {
+		t.Parallel()
+		b := newBodyLimitedBlockfrost(limit, &stubSubmitter{})
+		body := &zeroBody{remaining: legitimateEvaluationBytes}
+		req := httptest.NewRequest(http.MethodPost, "/api/v0/utils/txs/evaluate", body)
+		rec := httptest.NewRecorder()
+
+		got, ok := b.readEvaluationBody(rec, req)
+
+		require.True(t, ok, rec.Body.String())
+		require.Len(t, got, legitimateEvaluationBytes)
+	})
+	t.Run("one byte over the default is refused", func(t *testing.T) {
+		t.Parallel()
+		submitter := &stubSubmitter{}
+		b := newBodyLimitedBlockfrost(limit, submitter)
+		body := &zeroBody{remaining: limit + 1}
+		req := httptest.NewRequest(http.MethodPost, "/api/v0/tx/submit", body)
+		req.Header.Set("Content-Type", "application/cbor")
+		rec := httptest.NewRecorder()
+
+		b.handleTransactionSubmit(rec, req)
+
+		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code, rec.Body.String())
+		require.Zero(t, submitter.calls)
+		require.LessOrEqual(t, body.read, limit+1)
+	})
+}
+
+func TestBodyLimitLargerThanDefaultApplies(t *testing.T) {
+	t.Parallel()
+	limit := DefaultMaxRequestBodyBytes + 1024
+	b := newBodyLimitedBlockfrost(limit, &stubSubmitter{})
+	body := &zeroBody{remaining: DefaultMaxRequestBodyBytes + 512}
+	req := httptest.NewRequest(http.MethodPost, "/api/v0/utils/txs/evaluate", body)
+	rec := httptest.NewRecorder()
+
+	got, ok := b.readEvaluationBody(rec, req)
+
+	require.True(t, ok, rec.Body.String())
+	require.Len(t, got, int(DefaultMaxRequestBodyBytes+512))
+}

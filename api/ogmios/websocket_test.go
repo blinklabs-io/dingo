@@ -425,3 +425,58 @@ func TestWebSocketMessageLimit(t *testing.T) {
 		}
 	})
 }
+
+// dialLargeWebSocket is dialWebSocket with the default write buffer, so a
+// message of megabytes is not written 16 bytes at a time.
+func dialLargeWebSocket(t *testing.T, url string) *websocket.Conn {
+	t.Helper()
+	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+	conn, _, err := dialer.DialContext(t.Context(), url, http.Header{
+		"Origin": {"https://wallet.example"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(30*time.Second)))
+	return conn
+}
+
+func TestWebSocketDefaultMessageLimit(t *testing.T) {
+	t.Parallel()
+	newSession := func() session {
+		return session{methods: map[string]rpcMethod{
+			"test": func(context.Context, json.RawMessage) (any, *rpcError) {
+				return 1, nil
+			},
+		}}
+	}
+	// A JSON-RPC request padded with whitespace to the requested size.
+	request := func(size int) []byte {
+		prefix := `{"jsonrpc":"2.0","method":"test"}`
+		return append([]byte(prefix), bytes.Repeat([]byte(" "), size-len(prefix))...)
+	}
+
+	t.Run("legitimate request is served", func(t *testing.T) {
+		t.Parallel()
+		_, url := startTestServerWithLimit(t, newSession, 0, DefaultMaxRequestBytes)
+		conn := dialLargeWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(
+			websocket.TextMessage, request(legitimateRequestBytes),
+		))
+		requireResponse(
+			t, conn, `{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
+		)
+	})
+	t.Run("one byte over the default closes the connection", func(t *testing.T) {
+		t.Parallel()
+		_, url := startTestServerWithLimit(t, newSession, 0, DefaultMaxRequestBytes)
+		conn := dialLargeWebSocket(t, url)
+		_ = conn.WriteMessage(
+			websocket.TextMessage, request(int(DefaultMaxRequestBytes)+1),
+		)
+		_, _, err := conn.ReadMessage()
+		require.Error(t, err)
+		if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok {
+			require.Equal(t, websocket.CloseMessageTooBig, closeErr.Code)
+		}
+	})
+}

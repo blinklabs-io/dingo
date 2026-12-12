@@ -1510,3 +1510,40 @@ func TestLoad_GenesisChainSyncJumpingEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cfg.GenesisBootstrap.ChainSyncJumping)
 }
+
+// Not t.Parallel: LoadConfig reads and resets the package-level config and
+// the process environment.
+func TestLoad_BarkMaxRequestBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		env  string
+		want int
+	}{
+		{"default", "", "", DefaultBarkMaxRequestBytes},
+		{"yaml zero is unlimited", "barkMaxRequestBytes: 0\n", "", 0},
+		{"yaml smaller", "barkMaxRequestBytes: 4096\n", "", 4096},
+		{
+			"yaml larger", "barkMaxRequestBytes: 1073741824\n", "",
+			1 << 30,
+		},
+		{"environment zero is unlimited", "", "0", 0},
+		{"environment overrides yaml", "barkMaxRequestBytes: 4096\n", "8192", 8192},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The production defaults, which resetGlobalConfig does not copy.
+			globalConfig = newDefaultConfig()
+			t.Setenv("HOME", t.TempDir())
+			if tc.env != "" {
+				t.Setenv("DINGO_BARK_MAX_REQUEST_BYTES", tc.env)
+			}
+			configFile := filepath.Join(t.TempDir(), "dingo.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.yaml), 0o600))
+
+			cfg, err := LoadConfig(configFile)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.BarkMaxRequestBytes)
+		})
+	}
+}

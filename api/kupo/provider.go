@@ -30,6 +30,9 @@ import (
 type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	// MaxRequestBodyBytes bounds a request body. The default is
+	// DefaultMaxRequestBodyBytes and zero is unlimited.
+	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
 // ProviderDependencies are supplied by node composition.
@@ -58,7 +61,12 @@ func RegisterProvider(host *plugin.Host) error {
 				Features: []plugin.StorageFeature{plugin.StorageFeatureKupo},
 			},
 		},
-		func() ProviderConfig { return ProviderConfig{Port: 1442} },
+		func() ProviderConfig {
+			return ProviderConfig{
+				Port:                1442,
+				MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
+			}
+		},
 		func(
 			_ context.Context,
 			cfg ProviderConfig,
@@ -74,8 +82,9 @@ func RegisterProvider(host *plugin.Host) error {
 					deps.Host,
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
-				CORSAllowedOrigins: deps.CORSAllowedOrigins,
-				TLS:                tls,
+				CORSAllowedOrigins:  deps.CORSAllowedOrigins,
+				TLS:                 tls,
+				MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			}, deps.Node, deps.Logger)
 			server.ready = deps.Ready
 			return server, server, nil

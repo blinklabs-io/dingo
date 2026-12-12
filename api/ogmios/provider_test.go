@@ -49,3 +49,36 @@ func TestProviderPropagatesMaxRequestBytesFromEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(4096), srv.maxRequestBytes)
 }
+
+func TestProviderMaxRequestBytesDefaultAndExplicitValues(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		config map[string]any
+		want   int64
+	}{
+		{"default", nil, DefaultMaxRequestBytes},
+		{"explicit zero is unlimited", map[string]any{"maxRequestBytes": 0}, 0},
+		{"larger than default", map[string]any{
+			"maxRequestBytes": 4 * DefaultMaxRequestBytes,
+		}, 4 * DefaultMaxRequestBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := plugin.NewHost()
+			require.NoError(t, RegisterProvider(host))
+			t.Cleanup(func() {
+				require.NoError(t, host.Stop(context.Background()))
+			})
+
+			srv, err := plugin.Resolve[*Server](
+				t.Context(), host, plugin.CapabilityAPIOgmios, "builtin",
+				tc.config, ProviderDependencies{Host: "127.0.0.1"},
+			)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, srv.maxRequestBytes)
+		})
+	}
+}

@@ -43,7 +43,8 @@ type BlockfrostConfig struct {
 	// address. Zero (the default) is unlimited.
 	MaxConcurrentPoolListsPerClient uint
 	// MaxRequestBodyBytes bounds a request body: a transaction submission or
-	// an evaluation request. Zero (the default) is unlimited.
+	// an evaluation request. Zero is unlimited; the provider default is
+	// DefaultMaxRequestBodyBytes.
 	MaxRequestBodyBytes int64
 	// CORSAllowedOrigins configures Access-Control-Allow-Origin.
 	// Empty disables CORS.

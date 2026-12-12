@@ -175,8 +175,10 @@
       # config:
         # port: 3000
         # Largest accepted request body in bytes (transaction submission and
-        # evaluation); larger bodies get 413. 0 or unset is unlimited.
-        # maxRequestBodyBytes: 0
+        # evaluation); larger bodies get 413. The default, 16777216 (16 MiB),
+        # is about twice the largest legitimate evaluation request. 0 is
+        # unlimited.
+        # maxRequestBodyBytes: 16777216
         # Per-provider override of the shared api.tls default below
         # (uncomment to use). Any field left unset here inherits the
         # corresponding api.tls field; mode: disabled explicitly keeps this
@@ -189,20 +191,26 @@
       # provider: "builtin"
       # config:
         # port: 1442
+        # Largest accepted request body in bytes (pattern changes); larger
+        # bodies are refused. The default is 4194304 (4 MiB), about 29000
+        # patterns. 0 is unlimited.
+        # maxRequestBodyBytes: 4194304
     # mesh:
       # provider: "builtin"
       # config:
         # port: 8080
-        # Largest accepted request body in bytes. 0 or unset is unlimited.
-        # maxRequestBodyBytes: 0
+        # Largest accepted request body in bytes. The default, 16777216
+        # (16 MiB), is about twice the largest legitimate construction
+        # request. 0 is unlimited.
+        # maxRequestBodyBytes: 16777216
     # utxorpc:
       # provider: "builtin"
       # config:
         # port: 9090
         # Largest accepted request message in bytes, compressed and
-        # decompressed; larger messages get ResourceExhausted. 0 or unset is
-        # unlimited.
-        # maxRequestBody: 0
+        # decompressed; larger messages get ResourceExhausted. The default,
+        # 8388608 (8 MiB), holds about 190000 ReadUtxos keys. 0 is unlimited.
+        # maxRequestBody: 8388608
         # Persist a datum-only IndexerDB profile for ReadData. In core mode,
         # false keeps datum reads on the live UTxO set and opens no profile
         # database; API mode reads the full IndexerDB either way.
@@ -222,8 +230,10 @@
       # config:
         # port: 0
         # Largest accepted request in bytes, an HTTP body (413) or a
-        # WebSocket message (connection closed). 0 or unset is unlimited.
-        # maxRequestBytes: 0
+        # WebSocket message (connection closed). The default, 16777216
+        # (16 MiB), is about twice the largest legitimate evaluation request.
+        # 0 is unlimited.
+        # maxRequestBytes: 16777216
 
 # Shared optional TLS default for every selected plugins.api.* provider
 # (Blockfrost, Kupo, Mesh, UTxO RPC, MCP, Ogmios). Each field resolves independently:
@@ -509,6 +519,13 @@
 # Can be overridden with DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND
 # CLI: --bark-archive-caller-lookups-per-second
 # barkArchiveCallerLookupsPerSecond: 0
+
+# Largest Bark request message in bytes, compressed and decompressed; a larger
+# message is refused with RESOURCE_EXHAUSTED. The default, 16777216 (16 MiB),
+# holds an EventService PublishBatch of about 170 blocks. 0 is unlimited.
+# Can be overridden with DINGO_BARK_MAX_REQUEST_BYTES
+# CLI: --bark-max-request-bytes
+# barkMaxRequestBytes: 16777216
 
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool

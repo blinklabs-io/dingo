@@ -30,9 +30,18 @@ type ProviderConfig struct {
 	TLS        apiconfig.TLSPolicy `yaml:"tls"`
 	DatumIndex bool                `yaml:"datumIndex"`
 	// MaxRequestBody caps each Connect request message, compressed and
-	// decompressed. Zero or unset is unlimited.
+	// decompressed. The default is DefaultMaxRequestBody and zero is
+	// unlimited.
 	MaxRequestBody int `yaml:"maxRequestBody"`
 }
+
+// DefaultMaxRequestBody is the default bound on one Connect request message:
+// 8 MiB. SubmitTx and EvalTx carry one transaction of at most 16384 bytes
+// (the mainnet maxTxSize). The largest legitimate message is ReadUtxos, which
+// lists TxoRefs of about 42 bytes each, so 8 MiB holds about 190000 of them,
+// far more than the 455 UTxOs one transaction can spend. Decompression is
+// bounded by the same value.
+const DefaultMaxRequestBody = 8 << 20
 
 type ProviderDependencies struct {
 	// Listen transfers a socket to the server. Nil uses net.Listen.
@@ -66,7 +75,10 @@ func RegisterProvider(host *plugin.Host) error {
 			},
 		},
 		func() ProviderConfig {
-			return ProviderConfig{Port: 9090, Host: defaultListenHost}
+			return ProviderConfig{
+				Port: 9090, Host: defaultListenHost,
+				MaxRequestBody: DefaultMaxRequestBody,
+			}
 		},
 		func(_ context.Context, cfg ProviderConfig, deps ProviderDependencies) (*Utxorpc, plugin.Instance, error) {
 			tls, err := cfg.TLS.Resolve("plugins.api.utxorpc.config.tls")

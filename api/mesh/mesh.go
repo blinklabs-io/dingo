@@ -81,7 +81,8 @@ type ServerConfig struct {
 	// Empty disables CORS.
 	CORSAllowedOrigins []string
 	TLS                apiconfig.EffectiveTLS
-	// MaxRequestBodyBytes bounds a request body. Zero or less is unlimited.
+	// MaxRequestBodyBytes bounds a request body. Zero or less is unlimited;
+	// the provider default is DefaultMaxRequestBodyBytes.
 	MaxRequestBodyBytes int64
 	// accountCoinsPageSize, accountCoinsPageCandidates and
 	// accountCoinsPageBytes bound one streamed /account/coins page. They are

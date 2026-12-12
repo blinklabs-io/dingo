@@ -113,3 +113,48 @@ func TestProviderPropagatesMaxRequestBodyFromEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 4096, srv.config.MaxRequestBody)
 }
+
+// providerDefaultMaxRequestBody resolves the provider with no request-size
+// setting and returns the limit the server was built with.
+func providerDefaultMaxRequestBody(t *testing.T) int {
+	t.Helper()
+	srv, err := plugin.Resolve[*Utxorpc](
+		t.Context(),
+		newProviderHost(t),
+		plugin.CapabilityAPIUtxorpc,
+		"builtin",
+		map[string]any{"port": freeLoopbackPort(t)},
+		providerDeps(t),
+	)
+	require.NoError(t, err)
+	return srv.config.MaxRequestBody
+}
+
+func TestProviderMaxRequestBodyExplicitValues(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		value int
+	}{
+		{"explicit zero is unlimited", 0},
+		{"larger than default", 4 * DefaultMaxRequestBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, err := plugin.Resolve[*Utxorpc](
+				t.Context(),
+				newProviderHost(t),
+				plugin.CapabilityAPIUtxorpc,
+				"builtin",
+				map[string]any{
+					"port":           freeLoopbackPort(t),
+					"maxRequestBody": tc.value,
+				},
+				providerDeps(t),
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.value, srv.config.MaxRequestBody)
+		})
+	}
+}

@@ -1039,6 +1039,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		"barkEventBufferSize":              c.BarkEventBufferSize,
 		"barkEventMaxSubscribers":          c.BarkEventMaxSubscribers,
 		"barkEventMaxSubscribersPerClient": c.BarkEventMaxSubscribersPerClient,
+		"barkMaxRequestBytes":              c.BarkMaxRequestBytes,
 	} {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf(

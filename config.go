@@ -739,6 +739,7 @@ func (n *Node) configValidate() error {
 		"barkEventBufferSize":              n.config.cfg.BarkEventBufferSize,
 		"barkEventMaxSubscribers":          n.config.cfg.BarkEventMaxSubscribers,
 		"barkEventMaxSubscribersPerClient": n.config.cfg.BarkEventMaxSubscribersPerClient,
+		"barkMaxRequestBytes":              n.config.cfg.BarkMaxRequestBytes,
 	} {
 		if v < 0 {
 			return fmt.Errorf("invalid %s %d: must not be negative", name, v)
@@ -929,6 +930,7 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 			TracingServiceName:       "dingo",
 			TracingSampleRatio:       1,
 			TracingTransportCapacity: 65536,
+			BarkMaxRequestBytes:      internalconfig.DefaultBarkMaxRequestBytes,
 			// Fail closed: self-validate locally-forged blocks before
 			// adoption and diffusion unless an operator explicitly opts
 			// out. Mirrors internalconfig's own package-level default
@@ -2507,6 +2509,15 @@ func WithBarkEventService(
 		c.cfg.BarkEventBufferSize = bufferSize
 		c.cfg.BarkEventMaxSubscribers = maxSubscribers
 		c.cfg.BarkEventMaxSubscribersPerClient = maxSubscribersPerClient
+	}
+}
+
+// WithBarkMaxRequestBytes sets the largest request message Bark reads,
+// compressed and decompressed. NewConfig defaults it to
+// internalconfig.DefaultBarkMaxRequestBytes and zero is unlimited.
+func WithBarkMaxRequestBytes(maxBytes int) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkMaxRequestBytes = maxBytes
 	}
 }
 

@@ -188,6 +188,10 @@ type BarkConfig struct {
 	// an allowance. Zero, the default, is unlimited; a negative value is
 	// invalid.
 	ArchiveCallerLookupsPerSecond int
+	// MaxRequestBytes bounds each Connect request message, compressed and
+	// decompressed. Zero is unlimited; a negative value is invalid. The node
+	// supplies internal/config.DefaultBarkMaxRequestBytes by default.
+	MaxRequestBytes int
 	// EventBus, when set, mounts the EventService over the node's internal
 	// events. Leaving it nil keeps the service off.
 	EventBus *event.EventBus
@@ -330,6 +334,11 @@ func NewBark(cfg BarkConfig) (*Bark, error) {
 			"bark: ArchiveCallerLookupsPerSecond must not be negative",
 		)
 	}
+	if cfg.MaxRequestBytes < 0 {
+		return nil, errors.New(
+			"bark: MaxRequestBytes must not be negative",
+		)
+	}
 	if cfg.Host == "" {
 		cfg.Host = "0.0.0.0"
 	}
@@ -362,9 +371,16 @@ func (b *Bark) Start(ctx context.Context) error {
 	}
 
 	mux := http.NewServeMux()
-	commonHandlerOptions := connect.WithOptions(
+	handlerOptions := []connect.Option{
 		connect.WithCompressMinBytes(1024),
-	)
+	}
+	if b.config.MaxRequestBytes > 0 {
+		handlerOptions = append(
+			handlerOptions,
+			connect.WithReadMaxBytes(b.config.MaxRequestBytes),
+		)
+	}
+	commonHandlerOptions := connect.WithOptions(handlerOptions...)
 
 	serviceNames := []string{archiveconnect.ArchiveServiceName}
 

@@ -2646,6 +2646,14 @@ func TestValidateRejectsNegativeBarkArchiveLookupRates(t *testing.T) {
 	)
 
 	cfg = validTestConfig()
+	cfg.BarkMaxRequestBytes = -1
+	require.ErrorContains(
+		t,
+		cfg.validate(RunModeServe, minUnprivilegedPort),
+		"invalid barkMaxRequestBytes -1",
+	)
+
+	cfg = validTestConfig()
 	require.NoError(t, cfg.validate(RunModeServe, minUnprivilegedPort))
 }
 

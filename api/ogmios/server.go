@@ -39,7 +39,8 @@ type Server struct {
 	// heartbeat is the WebSocket ping interval; zero selects the default.
 	heartbeat time.Duration
 	// maxRequestBytes bounds one JSON-RPC request, an HTTP body or a
-	// WebSocket message. Zero or less is unlimited.
+	// WebSocket message. Zero or less is unlimited; the provider default is
+	// DefaultMaxRequestBytes.
 	maxRequestBytes int64
 }
 

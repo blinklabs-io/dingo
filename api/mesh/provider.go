@@ -33,17 +33,29 @@ const defaultProviderPort uint = 8080
 type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
-	// MaxRequestBodyBytes bounds a request body. Zero or unset is
-	// unlimited.
+	// MaxRequestBodyBytes bounds a request body. The default is
+	// DefaultMaxRequestBodyBytes and zero is unlimited.
 	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
+
+// DefaultMaxRequestBodyBytes is the default request body bound: 16 MiB. The
+// largest legitimate bodies are construction requests that describe a
+// transaction's operations. A transaction is at most 16384 bytes (the mainnet
+// maxTxSize), so at 36 bytes per input it has at most 455 inputs. An input
+// operation carries its UTxO's value, at most 5000 bytes and under 16 KiB as
+// Mesh JSON, so the inputs total about 7.1 MiB. A signed transaction is hex
+// of at most 32 KiB. The default is about twice that.
+const DefaultMaxRequestBodyBytes int64 = 16 << 20
 
 // providerDefaults returns the configuration the plugin host applies
 // before decoding the node's own settings over it. RegisterProvider
 // hands this to plugin.Register, so it is the single definition of the
 // Mesh provider's defaults.
 func providerDefaults() ProviderConfig {
-	return ProviderConfig{Port: defaultProviderPort}
+	return ProviderConfig{
+		Port:                defaultProviderPort,
+		MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
+	}
 }
 
 type ProviderDependencies struct {

@@ -22,6 +22,8 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query/queryconnect"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 )
@@ -120,6 +122,67 @@ func TestRequestBodyLimit(t *testing.T) {
 	t.Run("set refuses before the handler", func(t *testing.T) {
 		t.Parallel()
 		err := send(t, size/2)
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err), err)
+	})
+}
+
+// legitimateReadUtxosKeys is the largest ReadUtxos key list the derivation of
+// DefaultMaxRequestBody covers: far more than the 455 UTxOs one transaction
+// can spend.
+const legitimateReadUtxosKeys = 100000
+
+func TestDefaultRequestBodyLimit(t *testing.T) {
+	t.Parallel()
+	limit := providerDefaultMaxRequestBody(t)
+	require.Equal(t, DefaultMaxRequestBody, limit)
+
+	t.Run("legitimate ReadUtxos reaches the handler", func(t *testing.T) {
+		t.Parallel()
+		// MaxUtxoKeys refuses the list in the handler, which proves the
+		// whole message was decoded.
+		u := NewUtxorpc(UtxorpcConfig{
+			Logger:         discardLogger(),
+			MaxRequestBody: limit,
+			MaxUtxoKeys:    1,
+		})
+		srv := httptest.NewServer(u.newServeMux())
+		t.Cleanup(srv.Close)
+		keys := make([]*query.TxoRef, legitimateReadUtxosKeys)
+		for i := range keys {
+			keys[i] = &query.TxoRef{Hash: make([]byte, 32), Index: uint32(i)}
+		}
+
+		_, err := queryconnect.NewQueryServiceClient(
+			srv.Client(), srv.URL,
+		).ReadUtxos(
+			context.Background(),
+			connect.NewRequest(&query.ReadUtxosRequest{Keys: keys}),
+		)
+
+		require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err), err)
+		require.Contains(t, err.Error(), "too many UTxO keys")
+	})
+	t.Run("oversized message is refused", func(t *testing.T) {
+		t.Parallel()
+		u := NewUtxorpc(UtxorpcConfig{
+			Logger:         discardLogger(),
+			Mempool:        newBoundsRecordingMempool(0),
+			MaxRequestBody: limit,
+		})
+		srv := httptest.NewServer(u.newServeMux())
+		t.Cleanup(srv.Close)
+
+		_, err := submitconnect.NewSubmitServiceClient(
+			srv.Client(), srv.URL,
+		).SubmitTx(
+			context.Background(),
+			connect.NewRequest(&submit.SubmitTxRequest{
+				Tx: &submit.AnyChainTx{Type: &submit.AnyChainTx_Raw{
+					Raw: make([]byte, limit),
+				}},
+			}),
+		)
+
 		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err), err)
 	})
 }

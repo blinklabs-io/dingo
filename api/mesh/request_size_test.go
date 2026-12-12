@@ -149,3 +149,61 @@ func TestDecodeRequestBodyLimit(t *testing.T) {
 		require.Empty(t, deps.mempool.submissions())
 	})
 }
+
+// legitimateRequestBytes is the largest request the derivation of
+// DefaultMaxRequestBodyBytes allows: 455 input operations of 16 KiB of JSON
+// each and a signed transaction of 16384 bytes as hex.
+const legitimateRequestBytes = 455*16<<10 + 2*16384
+
+func TestDefaultBodyLimitAdmitsLegitimateRequestAndRefusesOver(t *testing.T) {
+	t.Parallel()
+	submitPrefix := `{"network_identifier":{"blockchain":"cardano","network":"` +
+		testNetwork + `"},"signed_transaction":"`
+	require.Greater(t, DefaultMaxRequestBodyBytes, int64(legitimateRequestBytes))
+	newHandler := func(deps *testDeps, limit int64) http.Handler {
+		return newTestHandler(t, deps, func(c *ServerConfig) {
+			c.MaxRequestBodyBytes = limit
+		})
+	}
+
+	t.Run("legitimate request is read in full", func(t *testing.T) {
+		t.Parallel()
+		h := newHandler(newTestDeps(), providerDefaults().MaxRequestBodyBytes)
+		body := newRepeatingBody(submitPrefix, '0', legitimateRequestBytes)
+
+		rec := postBody(h, "/construction/submit", body)
+
+		got := requireMeshError(
+			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+		)
+		require.NotContains(t, got.Details["error"], "request body too large")
+		require.Greater(t, body.served, int64(legitimateRequestBytes))
+	})
+	t.Run("one byte over the default is refused", func(t *testing.T) {
+		t.Parallel()
+		limit := providerDefaults().MaxRequestBodyBytes
+		h := newHandler(newTestDeps(), limit)
+		body := newRepeatingBody(submitPrefix, '0', limit)
+
+		rec := postBody(h, "/construction/submit", body)
+
+		got := requireMeshError(
+			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+		)
+		require.Contains(t, got.Details["error"], "request body too large")
+		require.LessOrEqual(t, body.served, limit+1)
+	})
+	t.Run("limit larger than the default applies", func(t *testing.T) {
+		t.Parallel()
+		limit := DefaultMaxRequestBodyBytes + 4096
+		h := newHandler(newTestDeps(), limit)
+		body := newRepeatingBody(submitPrefix, '0', DefaultMaxRequestBodyBytes)
+
+		rec := postBody(h, "/construction/submit", body)
+
+		got := requireMeshError(
+			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+		)
+		require.NotContains(t, got.Details["error"], "request body too large")
+	})
+}

@@ -31,9 +31,18 @@ type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
 	// MaxRequestBytes bounds one request, an HTTP body or a WebSocket
-	// message. Zero or unset is unlimited.
+	// message. The default is DefaultMaxRequestBytes and zero is unlimited.
 	MaxRequestBytes int64 `yaml:"maxRequestBytes"`
 }
+
+// DefaultMaxRequestBytes is the default request bound: 16 MiB. The largest
+// legitimate request is evaluateTransaction with additionalUtxo. A
+// transaction is at most 16384 bytes (the mainnet maxTxSize), so 32 KiB as
+// hex, and at 36 bytes per input it spends or references at most 455 UTxOs.
+// Each is under 16 KiB of JSON (a value is at most 5000 bytes, at most three
+// times that as JSON), and reference scripts add at most 200 KiB of script,
+// 400 KiB as hex. That totals about 7.5 MiB; the default doubles it.
+const DefaultMaxRequestBytes int64 = 16 << 20
 
 // ProviderDependencies are supplied by node composition.
 type ProviderDependencies struct {
@@ -68,7 +77,9 @@ func RegisterProvider(host *plugin.Host) error {
 				Features: []plugin.StorageFeature{plugin.StorageFeatureOgmios},
 			},
 		},
-		func() ProviderConfig { return ProviderConfig{} },
+		func() ProviderConfig {
+			return ProviderConfig{MaxRequestBytes: DefaultMaxRequestBytes}
+		},
 		func(
 			_ context.Context,
 			cfg ProviderConfig,
