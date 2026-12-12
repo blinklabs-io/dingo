@@ -131,7 +131,9 @@ func TestQASQLCancellationRestoresConnection(t *testing.T) {
 	defer cancel()
 	_, err = db.ExecContext(ctx, "CREATE TABLE after_cancel(n INTEGER)")
 	require.NoError(t, err)
-	callTool(t, cs, "sqlite_query", map[string]any{"query": "SELECT 42"}, false)
+	// Recovery must not inherit the intentionally short cancellation deadline.
+	recovered := newToolSession(t, db, 10)
+	callTool(t, recovered, "sqlite_query", map[string]any{"query": "SELECT 42"}, false)
 }
 
 func TestQAQueryLengthBoundary(t *testing.T) {
