@@ -1117,6 +1117,17 @@ func EvaluateTxDijkstra(
 		tmpPparams.MaxTxExUnits,
 	)
 	if err != nil {
+		if failure, ok := errors.AsType[lcommon.PlutusScriptFailedError](err); ok &&
+			isTopLevelDijkstraRedeemer(
+				dijkstraTx,
+				lcommon.RedeemerKey{Tag: failure.Tag, Index: failure.Index},
+			) {
+			RecordScriptTraces(
+				evaluationContext(ls),
+				lcommon.RedeemerKey{Tag: failure.Tag, Index: failure.Index},
+				failure.Logs,
+			)
+		}
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	var total lcommon.ExUnits
@@ -1145,6 +1156,36 @@ func EvaluateTxDijkstra(
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	return fee, total, redeemers, nil
+}
+
+// isTopLevelDijkstraRedeemer reports whether key names a redeemer of tx
+// itself. A failed script's error carries only its redeemer key, which a
+// sub-transaction's redeemer may share, so a key that any sub-transaction also
+// carries cannot be attributed to the top-level transaction.
+func isTopLevelDijkstraRedeemer(
+	tx *gdijkstra.DijkstraTransaction,
+	key lcommon.RedeemerKey,
+) bool {
+	hasKey := func(redeemers lcommon.TransactionWitnessRedeemers) bool {
+		if redeemers == nil {
+			return false
+		}
+		for k := range redeemers.Iter() {
+			if k.Tag == key.Tag && k.Index == key.Index {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasKey(tx.WitnessSet.Redeemers()) {
+		return false
+	}
+	for _, sub := range tx.Body.TxSubTransactions.Items() {
+		if hasKey(sub.WitnessSet.Redeemers()) {
+			return false
+		}
+	}
+	return true
 }
 
 // dijkstraEvaluationFee is the Dijkstra minimum fee for tx, sized as txSize,

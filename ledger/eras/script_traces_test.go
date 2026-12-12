@@ -187,3 +187,53 @@ func TestEvaluateTxDijkstraRecordsScriptTraces(t *testing.T) {
 		traces.Logs(),
 	)
 }
+
+// A failing Dijkstra redeemer's traces travel on its PlutusScriptFailedError.
+// They are recorded when the failure belongs to the top-level transaction,
+// and not when it belongs to a sub-transaction, whose redeemer keys the
+// top-level transaction's keys would collide with.
+func TestEvaluateTxDijkstraRecordsFailedScriptTraces(t *testing.T) {
+	// Not t.Parallel: withoutDijkstraPhase1 replaces a package-level rule list.
+	withoutDijkstraPhase1(t)
+	params := dijkstraEvaluateTestParams(t)
+	_, fail := traceSpendScripts(t, "1.1.0", 1)
+	for _, tc := range []struct {
+		name  string
+		level v4TestLevel
+		want  map[lcommon.RedeemerKey][]string
+	}{
+		{
+			name:  "top level",
+			level: v4TopLevelMint,
+			want: map[lcommon.RedeemerKey][]string{
+				{Tag: lcommon.RedeemerTagMint, Index: 0}: {"boom-trace"},
+			},
+		},
+		{
+			name:  "sub-transaction",
+			level: v4ChildLevel,
+			want:  map[lcommon.RedeemerKey][]string{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := newDijkstraPlutusLevelTx(
+				t,
+				tc.level,
+				lcommon.PlutusV4Script(fail),
+				lcommon.ExUnits{},
+			)
+			ctx, traces := WithScriptTraces(context.Background())
+			_, _, _, err := EvaluateTxDijkstra(
+				tx,
+				&activeEvaluationLedgerState{
+					mockLedgerState: newMockLedgerState(),
+					ctx:             ctx,
+				},
+				params,
+			)
+			_, ok := errors.AsType[lcommon.PlutusScriptFailedError](err)
+			require.True(t, ok, "want PlutusScriptFailedError, got %T: %v", err, err)
+			require.Equal(t, tc.want, traces.Logs())
+		})
+	}
+}
