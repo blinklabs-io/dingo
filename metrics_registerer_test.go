@@ -167,3 +167,29 @@ func TestRetainedComponentPromRegistryBypassesRebuildableWrapper(t *testing.T) {
 		prometheus.GaugeOpts{Name: "test_retained_component_gauge"},
 	)))
 }
+
+// TestHistoryExpirySeriesSurviveLiveRebuild requires the history expiry
+// series to stay registered through the unregister that precedes a live
+// restore or truncate rebuild, so the rebuilt pruner reuses them and the
+// expired counter keeps counting from node start.
+func TestHistoryExpirySeriesSurviveLiveRebuild(t *testing.T) {
+	t.Parallel()
+
+	real := prometheus.NewRegistry()
+	n := &Node{config: NewConfig()}
+	n.rebuildableMetrics = newRebuildableRegisterer(real)
+	n.config.promRegistry = n.rebuildableMetrics
+
+	n.newHistoryExpiryPruner()
+	n.rebuildableMetrics.unregisterAll()
+
+	families, err := real.Gather()
+	require.NoError(t, err)
+	names := map[string]bool{}
+	for _, mf := range families {
+		names[mf.GetName()] = true
+	}
+	require.True(t, names["dingo_history_expiry_blocks_expired_total"])
+	require.True(t, names["dingo_history_expiry_cursor_slot"])
+	require.True(t, names["dingo_history_expiry_held_blocks"])
+}
