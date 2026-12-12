@@ -1,0 +1,151 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mesh
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// repeatingBody serves prefix followed by n copies of fill and counts the
+// bytes handed to its reader.
+type repeatingBody struct {
+	prefix io.Reader
+	fill   byte
+	n      int64
+	served int64
+}
+
+func newRepeatingBody(prefix string, fill byte, n int64) *repeatingBody {
+	return &repeatingBody{prefix: strings.NewReader(prefix), fill: fill, n: n}
+}
+
+func (b *repeatingBody) Read(p []byte) (int, error) {
+	if b.prefix != nil {
+		n, err := b.prefix.Read(p)
+		b.served += int64(n)
+		if err == io.EOF {
+			b.prefix = nil
+			err = nil
+		}
+		return n, err
+	}
+	if b.n <= 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), b.n)
+	copy(p[:n], bytes.Repeat([]byte{b.fill}, int(n)))
+	b.n -= n
+	b.served += n
+	return int(n), nil
+}
+
+func (b *repeatingBody) Close() error { return nil }
+
+func postBody(h http.Handler, path string, body io.ReadCloser) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, body)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func networkRequestJSON(t *testing.T) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"network_identifier": testNetworkID(),
+	})
+	require.NoError(t, err)
+	return string(raw)
+}
+
+// tailBytes is a trailing value far larger than any unrejected read.
+const tailBytes = 1 << 20
+
+func TestDecodeRequestRejectsTrailingValueWithoutReadingIt(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t, newTestDeps())
+	body := newRepeatingBody(
+		networkRequestJSON(t)+` "`, 'a', tailBytes,
+	)
+
+	rec := postBody(h, "/network/list", body)
+
+	requireMeshError(
+		t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+	)
+	require.Less(
+		t, body.served, int64(64<<10),
+		"trailing value was read instead of rejected at its first byte",
+	)
+}
+
+func TestDecodeRequestAcceptsTrailingWhitespace(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t, newTestDeps())
+
+	rec := postBody(
+		h, "/network/list",
+		io.NopCloser(strings.NewReader(networkRequestJSON(t)+" \r\n\t ")),
+	)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+func TestDecodeRequestBodyLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 4096
+	submitPrefix := `{"network_identifier":{"blockchain":"cardano","network":"` +
+		testNetwork + `"},"signed_transaction":"`
+	t.Run("unset admits a large body", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHandler(t, newTestDeps())
+		body := newRepeatingBody(submitPrefix, '0', 8*limit)
+
+		rec := postBody(h, "/construction/submit", body)
+
+		// The body is read in full and refused as an undecodable
+		// transaction, not as an oversized request.
+		got := requireMeshError(
+			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+		)
+		require.Contains(t, got.Details["error"], "unexpected EOF")
+		require.Greater(t, body.served, int64(8*limit))
+	})
+	t.Run("set refuses an oversized body", func(t *testing.T) {
+		t.Parallel()
+		deps := newTestDeps()
+		h := newTestHandler(t, deps, func(c *ServerConfig) {
+			c.MaxRequestBodyBytes = limit
+		})
+		body := newRepeatingBody(submitPrefix, '0', 8*limit)
+
+		rec := postBody(h, "/construction/submit", body)
+
+		got := requireMeshError(
+			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+		)
+		require.Contains(t, got.Details["error"], "request body too large")
+		require.LessOrEqual(t, body.served, int64(limit)+1)
+		require.Empty(t, deps.mempool.submissions())
+	})
+}

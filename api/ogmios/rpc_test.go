@@ -17,6 +17,7 @@ package ogmios
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -146,4 +147,65 @@ func TestUnsupportedHTTPMethodListsAllowedMethods(t *testing.T) {
 	transport.serve(response, request)
 	require.Equal(t, http.StatusMethodNotAllowed, response.Code)
 	require.Equal(t, "GET, POST, OPTIONS", response.Header().Get("Allow"))
+}
+
+// countingReader serves n zero bytes and records how many were read.
+type countingReader struct {
+	remaining int64
+	read      int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), c.remaining)
+	clear(p[:n])
+	c.remaining -= n
+	c.read += n
+	return int(n), nil
+}
+
+func TestHTTPBodyLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 1024
+	for _, tc := range []struct {
+		name       string
+		limit      int64
+		size       int64
+		wantStatus int
+		wantRead   func(int64) bool
+	}{
+		{
+			name: "unset admits a large body", limit: 0, size: 4 * limit,
+			wantStatus: http.StatusBadRequest,
+			wantRead:   func(read int64) bool { return read == 4*limit },
+		},
+		{
+			name: "at the limit", limit: limit, size: limit,
+			wantStatus: http.StatusBadRequest,
+			wantRead:   func(read int64) bool { return read == limit },
+		},
+		{
+			name: "over the limit", limit: limit, size: 4 * limit,
+			wantStatus: http.StatusRequestEntityTooLarge,
+			wantRead:   func(read int64) bool { return read <= limit+1 },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &transport{
+				maxRequestBytes: tc.limit,
+				newSession:      func() session { return session{} },
+			}
+			body := &countingReader{remaining: tc.size}
+			request := httptest.NewRequest(http.MethodPost, "/", body)
+			response := httptest.NewRecorder()
+			transport.serve(response, request)
+			// A zero-filled body is not JSON, so a body that gets through
+			// the limit is answered 400 by the dispatcher.
+			require.Equal(t, tc.wantStatus, response.Code)
+			require.True(t, tc.wantRead(body.read), "read %d", body.read)
+		})
+	}
 }

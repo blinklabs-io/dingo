@@ -38,6 +38,9 @@ type Server struct {
 	newSession func() session
 	// heartbeat is the WebSocket ping interval; zero selects the default.
 	heartbeat time.Duration
+	// maxRequestBytes bounds one JSON-RPC request, an HTTP body or a
+	// WebSocket message. Zero or less is unlimited.
+	maxRequestBytes int64
 }
 
 // Start binds the API socket and starts serving on the listener.
@@ -50,10 +53,11 @@ func (s *Server) Start(ctx context.Context) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	transport := &transport{
-		cancel:     cancel,
-		drained:    make(chan struct{}),
-		newSession: s.newSession,
-		heartbeat:  s.heartbeat,
+		cancel:          cancel,
+		drained:         make(chan struct{}),
+		newSession:      s.newSession,
+		heartbeat:       s.heartbeat,
+		maxRequestBytes: s.maxRequestBytes,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", transport.serve)
@@ -94,6 +98,8 @@ type transport struct {
 	cancel     context.CancelFunc
 	newSession func() session
 	heartbeat  time.Duration
+	// maxRequestBytes is Server.maxRequestBytes.
+	maxRequestBytes int64
 
 	mu      sync.Mutex
 	active  int
@@ -124,8 +130,16 @@ func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (t *transport) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
+	reader := io.Reader(r.Body)
+	if t.maxRequestBytes > 0 {
+		reader = http.MaxBytesReader(w, r.Body, t.maxRequestBytes)
+	}
+	body, err := io.ReadAll(reader)
 	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}

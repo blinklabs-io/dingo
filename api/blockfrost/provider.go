@@ -30,14 +30,17 @@ import (
 
 type ProviderConfig struct {
 	// AuthToken is ignored; API requests do not require authentication.
-	AuthToken                       string              `yaml:"authToken"`
-	Port                            uint                `yaml:"port"`
-	Host                            string              `yaml:"host"`
-	MaxConcurrentMutations          uint                `yaml:"maxConcurrentMutations"`
-	MaxConcurrentMutationsPerClient uint                `yaml:"maxConcurrentMutationsPerClient"`
-	MaxConcurrentPoolLists          uint                `yaml:"maxConcurrentPoolLists"`
-	MaxConcurrentPoolListsPerClient uint                `yaml:"maxConcurrentPoolListsPerClient"`
-	TLS                             apiconfig.TLSPolicy `yaml:"tls"`
+	AuthToken                       string `yaml:"authToken"`
+	Port                            uint   `yaml:"port"`
+	Host                            string `yaml:"host"`
+	MaxConcurrentMutations          uint   `yaml:"maxConcurrentMutations"`
+	MaxConcurrentMutationsPerClient uint   `yaml:"maxConcurrentMutationsPerClient"`
+	MaxConcurrentPoolLists          uint   `yaml:"maxConcurrentPoolLists"`
+	MaxConcurrentPoolListsPerClient uint   `yaml:"maxConcurrentPoolListsPerClient"`
+	// MaxRequestBodyBytes bounds a request body. Zero or unset is
+	// unlimited.
+	MaxRequestBodyBytes int64               `yaml:"maxRequestBodyBytes"`
+	TLS                 apiconfig.TLSPolicy `yaml:"tls"`
 }
 
 type ProviderDependencies struct {
@@ -110,6 +113,7 @@ func RegisterProvider(host *plugin.Host) error {
 				MaxConcurrentMutationsPerClient: cfg.MaxConcurrentMutationsPerClient,
 				MaxConcurrentPoolLists:          cfg.MaxConcurrentPoolLists,
 				MaxConcurrentPoolListsPerClient: cfg.MaxConcurrentPoolListsPerClient,
+				MaxRequestBodyBytes:             cfg.MaxRequestBodyBytes,
 				CORSAllowedOrigins:              deps.CORSAllowedOrigins,
 				TLS:                             tls,
 			}, deps.Node, deps.Logger)

@@ -202,3 +202,15 @@ func TestProviderRejectsPartialTLSPair(t *testing.T) {
 	require.ErrorContains(t, err, "plugins.api.mesh.config.tls")
 	require.ErrorContains(t, err, "must both be set")
 }
+
+func TestProviderPropagatesMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+
+	host := newProviderHost(t)
+	srv := resolveOnFreePortWithConfig(
+		t, host, providerDeps(newTestDeps()),
+		map[string]any{"maxRequestBodyBytes": 4096},
+	)
+
+	require.Equal(t, int64(4096), srv.config.MaxRequestBodyBytes)
+}

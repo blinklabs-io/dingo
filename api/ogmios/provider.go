@@ -30,6 +30,9 @@ import (
 type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	// MaxRequestBytes bounds one request, an HTTP body or a WebSocket
+	// message. Zero or unset is unlimited.
+	MaxRequestBytes int64 `yaml:"maxRequestBytes"`
 }
 
 // ProviderDependencies are supplied by node composition.
@@ -83,8 +86,9 @@ func RegisterProvider(host *plugin.Host) error {
 					deps.Host,
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
-				tls:     tls,
-				origins: deps.CORSAllowedOrigins,
+				tls:             tls,
+				origins:         deps.CORSAllowedOrigins,
+				maxRequestBytes: cfg.MaxRequestBytes,
 				newSession: newSessionFactory(
 					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
 					deps.MempoolMonitor,

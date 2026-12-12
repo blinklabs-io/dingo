@@ -183,3 +183,14 @@ func TestProviderRejectsPoolListClientLimitAboveShared(t *testing.T) {
 		t, err, "maxConcurrentPoolListsPerClient must not exceed",
 	)
 }
+
+func TestProviderPropagatesMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+
+	host := newProviderHost(t)
+	srv := resolveOnFreePortWithConfig(t, host, map[string]any{
+		"maxRequestBodyBytes": 4096,
+	})
+
+	require.Equal(t, int64(4096), srv.config.MaxRequestBodyBytes)
+}

@@ -33,6 +33,9 @@ const defaultProviderPort uint = 8080
 type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	// MaxRequestBodyBytes bounds a request body. Zero or unset is
+	// unlimited.
+	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
 // providerDefaults returns the configuration the plugin host applies
@@ -89,9 +92,10 @@ func RegisterProvider(host *plugin.Host) error {
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
 				Network: deps.Network, NetworkMagic: deps.NetworkMagic,
-				GenesisHash:        deps.GenesisHash,
-				CORSAllowedOrigins: deps.CORSAllowedOrigins,
-				TLS:                tls,
+				GenesisHash:         deps.GenesisHash,
+				CORSAllowedOrigins:  deps.CORSAllowedOrigins,
+				TLS:                 tls,
+				MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			})
 			if err != nil {
 				return nil, nil, err

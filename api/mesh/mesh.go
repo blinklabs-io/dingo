@@ -15,6 +15,7 @@
 package mesh
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -80,6 +81,8 @@ type ServerConfig struct {
 	// Empty disables CORS.
 	CORSAllowedOrigins []string
 	TLS                apiconfig.EffectiveTLS
+	// MaxRequestBodyBytes bounds a request body. Zero or less is unlimited.
+	MaxRequestBodyBytes int64
 	// accountCoinsPageSize, accountCoinsPageCandidates and
 	// accountCoinsPageBytes bound one streamed /account/coins page. They are
 	// unexported so paging stays a server invariant rather than part of the
@@ -392,24 +395,38 @@ func writeError(w http.ResponseWriter, meshErr *Error) {
 }
 
 // decodeRequest decodes a JSON request body into dst, requiring the body to
-// hold exactly one JSON value.
+// hold exactly one JSON value. A trailing value is rejected at its first byte
+// rather than decoded, and the body is capped at MaxRequestBodyBytes when that
+// is set.
 func (s *Server) decodeRequest(
-	_ http.ResponseWriter,
+	w http.ResponseWriter,
 	r *http.Request,
 	dst any,
 ) error {
 	body := r.Body
+	if s.config.MaxRequestBodyBytes > 0 {
+		body = http.MaxBytesReader(w, r.Body, s.config.MaxRequestBodyBytes)
+	}
 	defer body.Close()
 	decoder := json.NewDecoder(body)
 	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+	rest := bufio.NewReader(io.MultiReader(decoder.Buffered(), body))
+	for {
+		b, err := rest.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		return errors.New("request body must contain only one JSON value")
+		switch b {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return errors.New(
+				"request body must contain only one JSON value",
+			)
+		}
 	}
-	return nil
 }

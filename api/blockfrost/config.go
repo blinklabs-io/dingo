@@ -42,6 +42,9 @@ type BlockfrostConfig struct {
 	// MaxConcurrentPoolListsPerClient bounds those requests from one remote
 	// address. Zero (the default) is unlimited.
 	MaxConcurrentPoolListsPerClient uint
+	// MaxRequestBodyBytes bounds a request body: a transaction submission or
+	// an evaluation request. Zero (the default) is unlimited.
+	MaxRequestBodyBytes int64
 	// CORSAllowedOrigins configures Access-Control-Allow-Origin.
 	// Empty disables CORS.
 	CORSAllowedOrigins []string

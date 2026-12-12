@@ -16,12 +16,14 @@ package utxorpc
 
 import (
 	"context"
+	"net/http/httptest"
 	"testing"
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 )
 
 // sizeRefusingMempool refuses every submission at the size check that runs
@@ -56,4 +58,68 @@ func TestSubmitTxChecksSizeBeforeDecode(t *testing.T) {
 
 	var sizeErr shelley.MaxTxSizeUtxoError
 	require.ErrorAs(t, err, &sizeErr)
+}
+
+// TestEvalTxChecksSizeBeforeDecode mirrors the submit check: an oversized,
+// undecodable transaction is refused for its size, not its encoding.
+func TestEvalTxChecksSizeBeforeDecode(t *testing.T) {
+	t.Parallel()
+	u := NewUtxorpc(UtxorpcConfig{
+		Logger:  discardLogger(),
+		Mempool: sizeRefusingMempool{newBoundsRecordingMempool(0)},
+	})
+	srv := &submitServiceServer{utxorpc: u}
+
+	_, err := srv.EvalTx(
+		context.Background(),
+		connect.NewRequest(&submit.EvalTxRequest{
+			Tx: &submit.AnyChainTx{
+				Type: &submit.AnyChainTx_Raw{Raw: []byte{0x84, 0xff}},
+			},
+		}),
+	)
+
+	var sizeErr shelley.MaxTxSizeUtxoError
+	require.ErrorAs(t, err, &sizeErr)
+}
+
+// TestRequestBodyLimit sends a message through the real routes. With a limit
+// set, Connect refuses it while reading, before the handler sees the decoded
+// message; unset, the message reaches the handler.
+func TestRequestBodyLimit(t *testing.T) {
+	t.Parallel()
+	const size = 8192
+	send := func(t *testing.T, limit int) error {
+		t.Helper()
+		u := NewUtxorpc(UtxorpcConfig{
+			Logger:         discardLogger(),
+			Mempool:        newBoundsRecordingMempool(0),
+			MaxRequestBody: limit,
+		})
+		srv := httptest.NewServer(u.newServeMux())
+		t.Cleanup(srv.Close)
+		cli := submitconnect.NewSubmitServiceClient(srv.Client(), srv.URL)
+		_, err := cli.SubmitTx(
+			context.Background(),
+			connect.NewRequest(&submit.SubmitTxRequest{
+				Tx: &submit.AnyChainTx{
+					Type: &submit.AnyChainTx_Raw{Raw: make([]byte, size)},
+				},
+			}),
+		)
+		return err
+	}
+
+	t.Run("unset reaches the handler", func(t *testing.T) {
+		t.Parallel()
+		err := send(t, 0)
+		require.Error(t, err)
+		require.NotEqual(t, connect.CodeResourceExhausted, connect.CodeOf(err), err)
+		require.Contains(t, err.Error(), "failed decoding tx")
+	})
+	t.Run("set refuses before the handler", func(t *testing.T) {
+		t.Parallel()
+		err := send(t, size/2)
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err), err)
+	})
 }

@@ -29,6 +29,9 @@ type ProviderConfig struct {
 	Host       string              `yaml:"host"`
 	TLS        apiconfig.TLSPolicy `yaml:"tls"`
 	DatumIndex bool                `yaml:"datumIndex"`
+	// MaxRequestBody caps each Connect request message, compressed and
+	// decompressed. Zero or unset is unlimited.
+	MaxRequestBody int `yaml:"maxRequestBody"`
 }
 
 type ProviderDependencies struct {
@@ -81,6 +84,7 @@ func RegisterProvider(host *plugin.Host) error {
 				QueryDatabase: deps.QueryDatabase,
 				Host:          listenHost, Port: cfg.Port,
 				TLS:                tls,
+				MaxRequestBody:     cfg.MaxRequestBody,
 				CORSAllowedOrigins: deps.CORSAllowedOrigins,
 			})
 			return server, server, nil

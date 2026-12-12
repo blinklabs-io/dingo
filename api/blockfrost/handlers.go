@@ -1302,18 +1302,13 @@ func (b *Blockfrost) handleTransactionSubmit(
 		return
 	}
 
-	txCbor, err := readRequestBody(r)
+	txCbor, err := b.readRequestBody(w, r)
 	if err != nil {
 		b.logger.Error(
 			"failed to read transaction submit body",
 			"error", err,
 		)
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"failed to read transaction body",
-		)
+		writeBodyReadError(w, err)
 		return
 	}
 	if len(txCbor) == 0 {

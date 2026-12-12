@@ -66,6 +66,9 @@ func (t *transport) runWebSocket(
 	if heartbeat <= 0 {
 		heartbeat = defaultHeartbeat
 	}
+	if t.maxRequestBytes > 0 {
+		conn.SetReadLimit(t.maxRequestBytes)
+	}
 	// Any frame from the peer, including a pong, extends the deadline, so a
 	// silently dead connection fails the read and releases the session.
 	readWait := missedHeartbeats * heartbeat
