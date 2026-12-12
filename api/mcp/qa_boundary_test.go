@@ -121,7 +121,7 @@ func TestQASQLCancellationRestoresConnection(t *testing.T) {
 	// its outcome depends on the connection being restored, not on how fast
 	// the host runs it.
 	expiring := newToolSessionWithTimeout(t, db, 10, time.Millisecond)
-	cs := newToolSessionWithTimeout(t, db, 10, time.Hour)
+	cs := newToolSessionWithTimeout(t, db, 10, testutil.AsyncWait)
 	result := callTool(
 		t,
 		expiring,
@@ -135,7 +135,7 @@ func TestQASQLCancellationRestoresConnection(t *testing.T) {
 	// With one connection, this blocks until the cancelled query releases it.
 	// The bound only turns a leaked connection into a failure instead of a
 	// hang; a restored connection returns at once.
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	_, err = db.ExecContext(ctx, "CREATE TABLE after_cancel(n INTEGER)")
 	require.NoError(t, err)

@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,7 +100,7 @@ func TestExactAddressCursorBudgetAndResume(t *testing.T) {
 		return nil
 	}))
 	cs := newToolSessionWithLookup(
-		t, nil, 100, time.Minute,
+		t, nil, 100, testutil.AsyncWait,
 		func(
 			ctx context.Context,
 			q *models.UtxoWithOrderingQuery,
@@ -252,14 +253,20 @@ func TestExactAddressInterruptedPageResumes(t *testing.T) {
 			requestCtx, cancelRequest := context.WithCancel(t.Context())
 			defer cancelRequest()
 			queryCtx := requestCtx
+			expiring := &expiringContext{
+				Context: requestCtx,
+				done:    make(chan struct{}),
+			}
 			if deadline {
-				var cancel context.CancelFunc
-				queryCtx, cancel = context.WithTimeout(requestCtx, time.Second)
-				defer cancel()
+				queryCtx = expiring
 			}
 			original := db.Blob()
+			// The interruption lands once the first row is loaded, whatever
+			// the time.
 			paused := &pauseAddressBlob{BlobStore: original, onSecond: func() {
-				if !deadline {
+				if deadline {
+					expiring.expire()
+				} else {
 					cancelRequest()
 				}
 				<-queryCtx.Done()
@@ -362,8 +369,30 @@ func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	}, addressCandidateBudget)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Zero(t, page.Scanned)
-	require.Less(t, time.Since(start), 5*time.Second)
+	// Only a statement left running to completion takes this long.
+	require.Less(t, time.Since(start), testutil.AsyncWait)
 }
+
+// expiringContext reports context.DeadlineExceeded once expire is called, so
+// a test chooses the moment its deadline passes.
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expiringContext) expire() { c.once.Do(func() { close(c.done) }) }
 
 func TestExactAddressFiltersBeforePagination(t *testing.T) {
 	t.Parallel()

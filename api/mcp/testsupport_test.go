@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
@@ -142,7 +143,7 @@ func newToolSession(
 	nodeDB ...*database.Database,
 ) *mcp.ClientSession {
 	t.Helper()
-	return newToolSessionWithTimeout(t, db, maxRows, time.Second, nodeDB...)
+	return newToolSessionWithTimeout(t, db, maxRows, testutil.AsyncWait, nodeDB...)
 }
 
 func newToolSessionWithTimeout(
@@ -195,7 +196,7 @@ func callTool(
 	wantError bool,
 ) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	result, err := cs.CallTool(
 		ctx,
