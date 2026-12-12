@@ -5523,9 +5523,7 @@ func TestValidateTxDijkstraAllowsReuseOfSupersededFutureKey(
 	// must not fire. This deliberately minimal transaction (unresolvable
 	// input, no witnesses, mismatched network) trips other, unrelated
 	// Dijkstra UTxO validation rules; ValidateTxDijkstra joins all rule
-	// errors, and this test only asserts on the VRF-duplicate substring,
-	// the same pattern TestValidateTxDijkstraAcceptsAtOrAboveFloorPoolMarginThroughLedgerView
-	// uses for its own companion negative assertion.
+	// errors, and this test only asserts on the VRF-duplicate substring.
 	reuseTx := newUnwrittenDijkstraPoolRegistrationTx(t, 0x04, poolP, keyB)
 	err := eras.ValidateTxDijkstra(
 		reuseTx,
