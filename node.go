@@ -1949,7 +1949,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			ArchiveMaxConcurrentFetches:              n.config.barkArchiveMaxConcurrentFetches,
 			ArchiveLookupsPerSecond:                  n.config.barkArchiveLookupsPerSecond,
 			ArchiveCallerLookupsPerSecond:            n.config.barkArchiveCallerLookupsPerSecond,
-			MaxRequestBytes:                          n.config.cfg.BarkMaxRequestBytes,
+			MaxRequestBytes:                          n.config.BarkMaxRequestBytes(),
 		}
 		if remoteLifecycleEnabled {
 			barkConfig.Node = n

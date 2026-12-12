@@ -917,6 +917,30 @@ func TestBuildDingoConfigForwardsBlockProducerPools(t *testing.T) {
 	}
 }
 
+// TestBuildDingoConfigWiresBarkMaxRequestBytes pins the loaded Bark request
+// size limit through to the root configuration, including an explicit zero
+// (unlimited), which must not fall back to the built-in default.
+func TestBuildDingoConfigWiresBarkMaxRequestBytes(t *testing.T) {
+	t.Parallel()
+
+	for _, want := range []int{4096, 0} {
+		built := buildDingoConfig(
+			&config.Config{BarkMaxRequestBytes: want},
+			slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+			nil,
+			nil,
+			false,
+			dingo.StorageModeCore,
+			30*time.Second,
+			chainsync.DefaultStallTimeout,
+			chainsync.HeaderSyncStrategyPrimary,
+		)
+		if got := built.BarkMaxRequestBytes(); got != want {
+			t.Fatalf("expected Bark max request bytes %d, got %d", want, got)
+		}
+	}
+}
+
 // TestBuildDingoConfigWiresBarkOperatorFingerprints pins the production
 // composition boundary between loaded YAML/env/CLI configuration and the root
 // configuration that Run passes to dingo.New and, in turn, Bark.

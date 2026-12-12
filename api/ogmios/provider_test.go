@@ -82,3 +82,20 @@ func TestProviderMaxRequestBytesDefaultAndExplicitValues(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderRejectsNegativeMaxRequestBytes(t *testing.T) {
+	t.Parallel()
+	host := plugin.NewHost()
+	require.NoError(t, RegisterProvider(host))
+	t.Cleanup(func() {
+		require.NoError(t, host.Stop(context.Background()))
+	})
+
+	_, err := plugin.Resolve[*Server](
+		t.Context(), host, plugin.CapabilityAPIOgmios, "builtin",
+		map[string]any{"maxRequestBytes": -1},
+		ProviderDependencies{Host: "127.0.0.1"},
+	)
+
+	require.ErrorContains(t, err, "plugins.api.ogmios.config.maxRequestBytes")
+}

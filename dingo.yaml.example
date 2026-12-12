@@ -175,10 +175,10 @@
       # config:
         # port: 3000
         # Largest accepted request body in bytes (transaction submission and
-        # evaluation); larger bodies get 413. The default, 16777216 (16 MiB),
-        # is about twice the largest legitimate evaluation request. 0 is
+        # evaluation); larger bodies get 413. The default, 134217728 (128 MiB),
+        # is more than twice the largest legitimate evaluation request. 0 is
         # unlimited.
-        # maxRequestBodyBytes: 16777216
+        # maxRequestBodyBytes: 134217728
         # Per-provider override of the shared api.tls default below
         # (uncomment to use). Any field left unset here inherits the
         # corresponding api.tls field; mode: disabled explicitly keeps this
@@ -200,8 +200,10 @@
       # config:
         # port: 8080
         # Largest accepted request body in bytes. The default, 16777216
-        # (16 MiB), is about twice the largest legitimate construction
-        # request. 0 is unlimited.
+        # (16 MiB), is far above the largest legitimate construction request.
+        # 0 is unlimited. Transaction submission is also refused, before the
+        # transaction is decoded, once its body is too large to hold a
+        # transaction within the current maxTxSize.
         # maxRequestBodyBytes: 16777216
     # utxorpc:
       # provider: "builtin"
@@ -230,10 +232,10 @@
       # config:
         # port: 0
         # Largest accepted request in bytes, an HTTP body (413) or a
-        # WebSocket message (connection closed). The default, 16777216
-        # (16 MiB), is about twice the largest legitimate evaluation request.
-        # 0 is unlimited.
-        # maxRequestBytes: 16777216
+        # WebSocket message (connection closed). The default, 33554432
+        # (32 MiB), is more than twice the largest legitimate evaluation
+        # request. 0 is unlimited.
+        # maxRequestBytes: 33554432
 
 # Shared optional TLS default for every selected plugins.api.* provider
 # (Blockfrost, Kupo, Mesh, UTxO RPC, MCP, Ogmios). Each field resolves independently:

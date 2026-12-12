@@ -16,6 +16,7 @@ package utxorpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -30,8 +31,8 @@ type ProviderConfig struct {
 	TLS        apiconfig.TLSPolicy `yaml:"tls"`
 	DatumIndex bool                `yaml:"datumIndex"`
 	// MaxRequestBody caps each Connect request message, compressed and
-	// decompressed. The default is DefaultMaxRequestBody and zero is
-	// unlimited.
+	// decompressed. The default is DefaultMaxRequestBody, zero is unlimited
+	// and a negative value is rejected.
 	MaxRequestBody int `yaml:"maxRequestBody"`
 }
 
@@ -81,6 +82,11 @@ func RegisterProvider(host *plugin.Host) error {
 			}
 		},
 		func(_ context.Context, cfg ProviderConfig, deps ProviderDependencies) (*Utxorpc, plugin.Instance, error) {
+			if cfg.MaxRequestBody < 0 {
+				return nil, nil, errors.New(
+					"utxorpc: plugins.api.utxorpc.config.maxRequestBody must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.utxorpc.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("utxorpc: %w", err)

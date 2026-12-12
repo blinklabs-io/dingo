@@ -15,12 +15,19 @@
 package blockfrost
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/stretchr/testify/require"
 )
 
@@ -123,21 +130,70 @@ func TestReadEvaluationBodyLimit(t *testing.T) {
 	})
 }
 
-// legitimateEvaluationBytes is the largest evaluation request the derivation
-// of DefaultMaxRequestBodyBytes allows: a 16384 byte transaction as hex, 455
-// UTxOs of 16 KiB of JSON each, and 200 KiB of reference scripts as hex.
-const legitimateEvaluationBytes = 2*16384 + 455*16<<10 + 2*200<<10
+// largestAdditionalUtxo returns the largest additionalUtxoSet entry a mainnet
+// output can produce, as far as JSON size goes: as many assets as the ledger's
+// compact value representation admits, with one-byte names so that every
+// asset key repeats its policy ID, and an inline datum filling the rest of an
+// output a 16384 byte transaction can create. The entry must parse, and its
+// output must respect maxValSize and fit such a transaction.
+func largestAdditionalUtxo(t *testing.T) []byte {
+	t.Helper()
+	assets := map[string]uint64{}
+	for p := range 6 {
+		policy := hex.EncodeToString(bytes.Repeat([]byte{byte(p + 1)}, 28))
+		assets[policy] = 1
+		for name := range 246 {
+			assets[policy+"."+hex.EncodeToString([]byte{byte(name)})] = 1
+		}
+	}
+	chunks := make([][]byte, 165)
+	for i := range chunks {
+		chunks[i] = bytes.Repeat([]byte{0xab}, 64)
+	}
+	datum, err := cbor.Encode(chunks)
+	require.NoError(t, err)
+	addr, err := lcommon.NewAddressFromBytes(
+		append([]byte{0x01}, bytes.Repeat([]byte{0xcd}, 56)...),
+	)
+	require.NoError(t, err)
+	entry, err := json.Marshal([]any{
+		map[string]any{"txId": strings.Repeat("ef", 32), "index": 0},
+		map[string]any{
+			"address": addr.String(),
+			"value":   map[string]any{"coins": 1000000, "assets": assets},
+			"datum":   hex.EncodeToString(datum),
+		},
+	})
+	require.NoError(t, err)
+
+	utxo, err := parseAdditionalUtxo(entry)
+	require.NoError(t, err)
+	value, err := cbor.Encode(mary.MaryTransactionOutputValue{
+		Amount: utxo.Output.Amount().Uint64(),
+		Assets: utxo.Output.Assets(),
+	})
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(value), 5000, "value exceeds maxValSize")
+	require.LessOrEqual(
+		t, len(utxo.Output.Cbor()), 16000,
+		"output does not fit a 16384 byte transaction",
+	)
+	return entry
+}
 
 func TestDefaultBodyLimitAdmitsLegitimateEvaluationAndRefusesOver(t *testing.T) {
 	t.Parallel()
 	limit := DefaultProviderConfig().MaxRequestBodyBytes
 	require.Equal(t, DefaultMaxRequestBodyBytes, limit)
+	// A 16384 byte transaction as hex and 455 of the largest UTxOs, each
+	// followed by a comma.
+	legitimateEvaluationBytes := 2*16384 + 455*(len(largestAdditionalUtxo(t))+1)
 	require.Greater(t, limit, int64(legitimateEvaluationBytes))
 
 	t.Run("legitimate evaluation is read", func(t *testing.T) {
 		t.Parallel()
 		b := newBodyLimitedBlockfrost(limit, &stubSubmitter{})
-		body := &zeroBody{remaining: legitimateEvaluationBytes}
+		body := &zeroBody{remaining: int64(legitimateEvaluationBytes)}
 		req := httptest.NewRequest(http.MethodPost, "/api/v0/utils/txs/evaluate", body)
 		rec := httptest.NewRecorder()
 

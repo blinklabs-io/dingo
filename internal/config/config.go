@@ -1111,11 +1111,12 @@ func DefaultDMQConfig() DMQConfig {
 }
 
 // DefaultBarkMaxRequestBytes is the default bound on one Bark request
-// message: 16 MiB. Archive, database and lifecycle requests are small, and
-// FetchBlock lists at most 100 references. The largest legitimate message is
-// an EventService PublishBatch. An event carries at most one block, under
-// 92 KiB (the mainnet maxBlockBodySize of 90112 bytes plus a maxBlockHeaderSize
-// of 1100), so 16 MiB holds a batch of about 170 blocks. It equals the bound
+// message: 16 MiB. Archive, database and lifecycle requests are small: a
+// FetchBlock reference is under 100 bytes, so 16 MiB holds over 160000 of
+// them. The largest legitimate message is an EventService PublishBatch. An
+// event carries at most one block, under 92 KiB (the mainnet maxBlockBodySize
+// of 90112 bytes plus a maxBlockHeaderSize of 1100), so 16 MiB holds a batch
+// of about 170 blocks; a publisher splits a larger batch. It equals the bound
 // a Bark client applies to each message it reads.
 const DefaultBarkMaxRequestBytes = 16 << 20
 

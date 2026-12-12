@@ -216,3 +216,20 @@ func TestProviderMaxRequestBodyBytesDefaultAndExplicitValues(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderRejectsNegativeMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+
+	_, err := plugin.Resolve[*Blockfrost](
+		t.Context(),
+		newProviderHost(t),
+		plugin.CapabilityAPIBlockfrost,
+		"builtin",
+		map[string]any{"port": freeLoopbackPort(t), "maxRequestBodyBytes": -1},
+		ProviderDependencies{Node: &mockNode{}, Host: "127.0.0.1"},
+	)
+
+	require.ErrorContains(
+		t, err, "plugins.api.blockfrost.config.maxRequestBodyBytes",
+	)
+}

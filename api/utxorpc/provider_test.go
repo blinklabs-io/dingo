@@ -158,3 +158,18 @@ func TestProviderMaxRequestBodyExplicitValues(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderRejectsNegativeMaxRequestBody(t *testing.T) {
+	t.Parallel()
+
+	_, err := plugin.Resolve[*Utxorpc](
+		t.Context(),
+		newProviderHost(t),
+		plugin.CapabilityAPIUtxorpc,
+		"builtin",
+		map[string]any{"port": freeLoopbackPort(t), "maxRequestBody": -1},
+		providerDeps(t),
+	)
+
+	require.ErrorContains(t, err, "plugins.api.utxorpc.config.maxRequestBody")
+}

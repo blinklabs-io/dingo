@@ -16,6 +16,7 @@ package kupo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -31,7 +32,8 @@ type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
 	// MaxRequestBodyBytes bounds a request body. The default is
-	// DefaultMaxRequestBodyBytes and zero is unlimited.
+	// DefaultMaxRequestBodyBytes, zero is unlimited and a negative value is
+	// rejected.
 	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
@@ -72,6 +74,11 @@ func RegisterProvider(host *plugin.Host) error {
 			cfg ProviderConfig,
 			deps ProviderDependencies,
 		) (*Server, plugin.Instance, error) {
+			if cfg.MaxRequestBodyBytes < 0 {
+				return nil, nil, errors.New(
+					"kupo: plugins.api.kupo.config.maxRequestBodyBytes must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.kupo.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("kupo: %w", err)

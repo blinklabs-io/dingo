@@ -150,10 +150,9 @@ func TestDecodeRequestBodyLimit(t *testing.T) {
 	})
 }
 
-// legitimateRequestBytes is the largest request the derivation of
-// DefaultMaxRequestBodyBytes allows: 455 input operations of 16 KiB of JSON
-// each and a signed transaction of 16384 bytes as hex.
-const legitimateRequestBytes = 455*16<<10 + 2*16384
+// legitimateRequestBytes bounds the largest request the derivation of
+// DefaultMaxRequestBodyBytes allows: 6 MiB of asset operations.
+const legitimateRequestBytes = 6 << 20
 
 func TestDefaultBodyLimitAdmitsLegitimateRequestAndRefusesOver(t *testing.T) {
 	t.Parallel()
@@ -205,5 +204,58 @@ func TestDefaultBodyLimitAdmitsLegitimateRequestAndRefusesOver(t *testing.T) {
 			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
 		)
 		require.NotContains(t, got.Details["error"], "request body too large")
+	})
+}
+
+// txSizeLimitedLedger reports a current MaxTxSize, as the node's ledger does.
+type txSizeLimitedLedger struct {
+	*fakeLedgerState
+	maxTxSize uint
+}
+
+func (l txSizeLimitedLedger) CurrentTxSizeLimit() (uint, uint, bool) {
+	return 6, l.maxTxSize, true
+}
+
+func TestSubmitRefusesBodyBeyondMaxTxSizeBeforeDecoding(t *testing.T) {
+	t.Parallel()
+	const maxTxSize = 16384
+	submitPrefix := `{"network_identifier":{"blockchain":"cardano","network":"` +
+		testNetwork + `"},"signed_transaction":"`
+	newHandler := func(deps *testDeps) http.Handler {
+		return newTestHandler(t, deps, func(c *ServerConfig) {
+			c.LedgerState = txSizeLimitedLedger{deps.ledger, maxTxSize}
+			c.MaxRequestBodyBytes = providerDefaults().MaxRequestBodyBytes
+		})
+	}
+
+	t.Run("far beyond the limit is refused unread", func(t *testing.T) {
+		t.Parallel()
+		deps := newTestDeps()
+		body := newRepeatingBody(submitPrefix, '0', 1<<20)
+
+		rec := postBody(newHandler(deps), "/construction/submit", body)
+
+		got := requireMeshError(
+			t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+		)
+		require.Contains(t, got.Details["error"], "request body too large")
+		require.Less(t, body.served, int64(128<<10))
+		require.Empty(t, deps.mempool.submissions())
+	})
+	t.Run("just over the limit reaches the size check", func(t *testing.T) {
+		t.Parallel()
+		deps := newTestDeps()
+		// One byte over MaxTxSize as hex, closed so the body is complete.
+		body := newRepeatingBody(
+			submitPrefix+strings.Repeat("00", maxTxSize+1)+`"}`, 0, 0,
+		)
+
+		rec := postBody(newHandler(deps), "/construction/submit", body)
+
+		require.NotContains(t, rec.Body.String(), "request body too large")
+		require.Equal(
+			t, int64(len(submitPrefix)+2*(maxTxSize+1)+2), body.served,
+		)
 	})
 }

@@ -3019,6 +3019,12 @@ func (c *Config) BarkArchiveLookupsPerSecond() int {
 	return c.barkArchiveLookupsPerSecond
 }
 
+// BarkMaxRequestBytes returns the largest request message Bark reads; zero
+// means unlimited.
+func (c *Config) BarkMaxRequestBytes() int {
+	return c.cfg.BarkMaxRequestBytes
+}
+
 // BarkArchiveCallerLookupsPerSecond returns the configured per-caller
 // ArchiveService lookup rate; zero means Bark's default.
 func (c *Config) BarkArchiveCallerLookupsPerSecond() int {

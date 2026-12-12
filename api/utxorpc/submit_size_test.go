@@ -91,7 +91,7 @@ func TestEvalTxChecksSizeBeforeDecode(t *testing.T) {
 func TestRequestBodyLimit(t *testing.T) {
 	t.Parallel()
 	const size = 8192
-	send := func(t *testing.T, limit int) error {
+	send := func(t *testing.T, limit int, opts ...connect.ClientOption) error {
 		t.Helper()
 		u := NewUtxorpc(UtxorpcConfig{
 			Logger:         discardLogger(),
@@ -100,7 +100,9 @@ func TestRequestBodyLimit(t *testing.T) {
 		})
 		srv := httptest.NewServer(u.newServeMux())
 		t.Cleanup(srv.Close)
-		cli := submitconnect.NewSubmitServiceClient(srv.Client(), srv.URL)
+		cli := submitconnect.NewSubmitServiceClient(
+			srv.Client(), srv.URL, opts...,
+		)
 		_, err := cli.SubmitTx(
 			context.Background(),
 			connect.NewRequest(&submit.SubmitTxRequest{
@@ -122,6 +124,13 @@ func TestRequestBodyLimit(t *testing.T) {
 	t.Run("set refuses before the handler", func(t *testing.T) {
 		t.Parallel()
 		err := send(t, size/2)
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err), err)
+	})
+	// The zero-filled message compresses far below the limit, so only a
+	// bound on the decompressed size refuses it.
+	t.Run("set bounds the decompressed size", func(t *testing.T) {
+		t.Parallel()
+		err := send(t, size/2, connect.WithSendGzip())
 		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err), err)
 	})
 }

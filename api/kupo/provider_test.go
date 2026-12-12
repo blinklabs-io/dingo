@@ -64,3 +64,25 @@ func TestProviderMaxRequestBodyBytesDefaultAndExplicitValues(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderRejectsNegativeMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+	host := plugin.NewHost()
+	require.NoError(t, RegisterProvider(host))
+	t.Cleanup(func() {
+		require.NoError(t, host.Stop(context.Background()))
+	})
+
+	_, err := plugin.Resolve[*Server](
+		t.Context(), host, plugin.CapabilityAPIKupo, "builtin",
+		map[string]any{"maxRequestBodyBytes": -1},
+		ProviderDependencies{
+			Node: &mockNode{}, Host: "127.0.0.1",
+			Listen: func(network, _ string) (net.Listener, error) {
+				return net.Listen(network, "127.0.0.1:0")
+			},
+		},
+	)
+
+	require.ErrorContains(t, err, "plugins.api.kupo.config.maxRequestBodyBytes")
+}

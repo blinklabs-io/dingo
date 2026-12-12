@@ -238,3 +238,18 @@ func TestProviderMaxRequestBodyBytesDefaultAndExplicitValues(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderRejectsNegativeMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+
+	_, err := plugin.Resolve[*Server](
+		t.Context(),
+		newProviderHost(t),
+		plugin.CapabilityAPIMesh,
+		"builtin",
+		map[string]any{"port": freeLoopbackPort(t), "maxRequestBodyBytes": -1},
+		providerDeps(newTestDeps()),
+	)
+
+	require.ErrorContains(t, err, "plugins.api.mesh.config.maxRequestBodyBytes")
+}

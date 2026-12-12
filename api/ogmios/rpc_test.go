@@ -15,7 +15,9 @@
 package ogmios
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -23,6 +25,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/stretchr/testify/require"
 )
 
@@ -210,20 +215,73 @@ func TestHTTPBodyLimit(t *testing.T) {
 	}
 }
 
-// legitimateRequestBytes is the largest request the derivation of
-// DefaultMaxRequestBytes allows: a 16384 byte transaction as hex, 455 UTxOs
-// of 16 KiB of JSON each, and 200 KiB of reference scripts as hex.
-const legitimateRequestBytes = 2*16384 + 455*16<<10 + 2*200<<10
+// largestAdditionalUtxo returns the largest additionalUtxo entry a mainnet
+// output can produce, as far as JSON size goes: as many assets as the
+// ledger's compact value representation admits, with one-byte names, and an
+// inline datum filling the rest of an output a 16384 byte transaction can
+// create. The entry must parse, and its output must respect maxValSize and
+// fit such a transaction.
+func largestAdditionalUtxo(t *testing.T) []byte {
+	t.Helper()
+	value := map[string]any{"ada": map[string]any{"lovelace": 1000000}}
+	for p := range 6 {
+		names := map[string]any{"": 1}
+		for name := range 246 {
+			names[hex.EncodeToString([]byte{byte(name)})] = 1
+		}
+		value[hex.EncodeToString(bytes.Repeat([]byte{byte(p + 1)}, 28))] = names
+	}
+	chunks := make([][]byte, 165)
+	for i := range chunks {
+		chunks[i] = bytes.Repeat([]byte{0xab}, 64)
+	}
+	datum, err := cbor.Encode(chunks)
+	require.NoError(t, err)
+	addr, err := lcommon.NewAddressFromBytes(
+		append([]byte{0x01}, bytes.Repeat([]byte{0xcd}, 56)...),
+	)
+	require.NoError(t, err)
+	entry, err := json.Marshal(map[string]any{
+		"transaction": map[string]any{"id": strings.Repeat("ef", 32)},
+		"index":       0,
+		"address":     addr.String(),
+		"value":       value,
+		"datum":       hex.EncodeToString(datum),
+	})
+	require.NoError(t, err)
+
+	utxo, err := parseAdditionalUtxoEntry(entry)
+	require.NoError(t, err)
+	encodedValue, err := cbor.Encode(mary.MaryTransactionOutputValue{
+		Amount: utxo.Output.Amount().Uint64(),
+		Assets: utxo.Output.Assets(),
+	})
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(encodedValue), 5000, "value exceeds maxValSize")
+	require.LessOrEqual(
+		t, len(utxo.Output.Cbor()), 16000,
+		"output does not fit a 16384 byte transaction",
+	)
+	return entry
+}
+
+// legitimateRequestBytes is a 16384 byte transaction as hex and 455 of the
+// largest additionalUtxo entries, each followed by a comma.
+func legitimateRequestBytes(t *testing.T) int {
+	t.Helper()
+	return 2*16384 + 455*(len(largestAdditionalUtxo(t))+1)
+}
 
 func TestDefaultHTTPBodyLimit(t *testing.T) {
 	t.Parallel()
-	require.Greater(t, DefaultMaxRequestBytes, int64(legitimateRequestBytes))
+	legitimate := int64(legitimateRequestBytes(t))
+	require.Greater(t, DefaultMaxRequestBytes, legitimate)
 	for _, tc := range []struct {
 		name       string
 		size       int64
 		wantStatus int
 	}{
-		{"legitimate request", legitimateRequestBytes, http.StatusBadRequest},
+		{"legitimate request", legitimate, http.StatusBadRequest},
 		{"at the default", DefaultMaxRequestBytes, http.StatusBadRequest},
 		{
 			"one byte over the default", DefaultMaxRequestBytes + 1,

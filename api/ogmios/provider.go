@@ -16,6 +16,7 @@ package ogmios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -31,18 +32,21 @@ type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
 	// MaxRequestBytes bounds one request, an HTTP body or a WebSocket
-	// message. The default is DefaultMaxRequestBytes and zero is unlimited.
+	// message. The default is DefaultMaxRequestBytes, zero is unlimited and a
+	// negative value is rejected.
 	MaxRequestBytes int64 `yaml:"maxRequestBytes"`
 }
 
-// DefaultMaxRequestBytes is the default request bound: 16 MiB. The largest
-// legitimate request is evaluateTransaction with additionalUtxo. A
-// transaction is at most 16384 bytes (the mainnet maxTxSize), so 32 KiB as
-// hex, and at 36 bytes per input it spends or references at most 455 UTxOs.
-// Each is under 16 KiB of JSON (a value is at most 5000 bytes, at most three
-// times that as JSON), and reference scripts add at most 200 KiB of script,
-// 400 KiB as hex. That totals about 7.5 MiB; the default doubles it.
-const DefaultMaxRequestBytes int64 = 16 << 20
+// DefaultMaxRequestBytes is the default request bound: 32 MiB. The largest
+// legitimate request is evaluateTransaction with additionalUtxo describing
+// every UTxO the transaction spends or references. A transaction is at most
+// 16384 bytes (the mainnet maxTxSize), so at 36 bytes per input it names at
+// most 455 UTxOs. Each of those outputs was created by a transaction of at
+// most 16384 bytes, and its JSON is at most about two and a half times its
+// CBOR: an inline datum or script doubles as hex, and a value of at most 5000
+// bytes (maxValSize) grows a little more. At about 33 KB per UTxO a request
+// reaches about 14 MiB, and the default is more than twice that.
+const DefaultMaxRequestBytes int64 = 32 << 20
 
 // ProviderDependencies are supplied by node composition.
 type ProviderDependencies struct {
@@ -85,6 +89,11 @@ func RegisterProvider(host *plugin.Host) error {
 			cfg ProviderConfig,
 			deps ProviderDependencies,
 		) (*Server, plugin.Instance, error) {
+			if cfg.MaxRequestBytes < 0 {
+				return nil, nil, errors.New(
+					"ogmios: plugins.api.ogmios.config.maxRequestBytes must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.ogmios.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("ogmios: %w", err)

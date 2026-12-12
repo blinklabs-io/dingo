@@ -460,7 +460,7 @@ func TestWebSocketDefaultMessageLimit(t *testing.T) {
 		_, url := startTestServerWithLimit(t, newSession, 0, DefaultMaxRequestBytes)
 		conn := dialLargeWebSocket(t, url)
 		require.NoError(t, conn.WriteMessage(
-			websocket.TextMessage, request(legitimateRequestBytes),
+			websocket.TextMessage, request(legitimateRequestBytes(t)),
 		))
 		requireResponse(
 			t, conn, `{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
