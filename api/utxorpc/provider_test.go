@@ -86,3 +86,30 @@ func TestProviderRejectsPartialTLSPair(t *testing.T) {
 	require.ErrorContains(t, err, "plugins.api.utxorpc.config.tls")
 	require.ErrorContains(t, err, "must both be set")
 }
+
+func TestProviderPropagatesMaxRequestBodyFromEnvironment(t *testing.T) {
+	t.Parallel()
+
+	host := newProviderHost(t)
+	selection := plugin.Selection{
+		Provider: "builtin",
+		Config:   map[string]any{"port": freeLoopbackPort(t)},
+	}
+	require.NoError(t, plugin.ApplyEnvironment(
+		plugin.CapabilityAPIUtxorpc,
+		&selection,
+		[]string{"DINGO_PLUGINS_API_UTXORPC_CONFIG_MAX_REQUEST_BODY=4096"},
+	))
+
+	srv, err := plugin.Resolve[*Utxorpc](
+		t.Context(),
+		host,
+		plugin.CapabilityAPIUtxorpc,
+		selection.Provider,
+		selection.Config,
+		providerDeps(t),
+	)
+
+	require.NoError(t, err)
+	require.Equal(t, 4096, srv.config.MaxRequestBody)
+}

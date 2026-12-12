@@ -1,0 +1,51 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ogmios
+
+import (
+	"context"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/plugin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestProviderPropagatesMaxRequestBytesFromEnvironment(t *testing.T) {
+	t.Parallel()
+
+	host := plugin.NewHost()
+	require.NoError(t, RegisterProvider(host))
+	t.Cleanup(func() {
+		require.NoError(t, host.Stop(context.Background()))
+	})
+	selection := plugin.Selection{Provider: "builtin"}
+	require.NoError(t, plugin.ApplyEnvironment(
+		plugin.CapabilityAPIOgmios,
+		&selection,
+		[]string{"DINGO_PLUGINS_API_OGMIOS_CONFIG_MAX_REQUEST_BYTES=4096"},
+	))
+
+	srv, err := plugin.Resolve[*Server](
+		t.Context(),
+		host,
+		plugin.CapabilityAPIOgmios,
+		selection.Provider,
+		selection.Config,
+		ProviderDependencies{Host: "127.0.0.1"},
+	)
+
+	require.NoError(t, err)
+	require.Equal(t, int64(4096), srv.maxRequestBytes)
+}
