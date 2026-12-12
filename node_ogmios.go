@@ -55,6 +55,10 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 			state:           n.ledgerState,
 			byronEpochSlots: ogmiosByronEpochSlots(n.config.cardanoNodeConfig),
 		}
+		deps.LedgerState = ogmiosLedgerStates{
+			backend:  ogmiosLedgerViews{state: n.ledgerState},
+			lifetime: n.config.LocalStateQueryViewMaxLifetimeDuration(),
+		}
 	}
 	if n.mempool != nil && n.ledgerState != nil && n.eventBus != nil {
 		deps.MempoolMonitor = ogmiosMempool{

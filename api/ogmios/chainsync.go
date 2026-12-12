@@ -290,7 +290,7 @@ func decodeFindIntersectionParams(
 	}
 	points := make([]ChainPoint, len(entries))
 	for i, entry := range entries {
-		point, fault := decodeChainPoint(entry, i)
+		point, fault := decodeChainPoint(entry, fmt.Sprintf("invalid item [%d]", i))
 		if fault != nil {
 			return nil, fault
 		}
@@ -301,8 +301,17 @@ func decodeFindIntersectionParams(
 
 // decodeChainPoint reads a point as Ogmios does: the string "origin", or an
 // object with a slot and a block hash. The messages are Ogmios v7.0.0's.
-func decodeChainPoint(raw json.RawMessage, index int) (ChainPoint, *rpcError) {
-	item := fmt.Sprintf("invalid item [%d]", index)
+//
+// item names the point's place in the request, as in "invalid item [0]" for an
+// element of a list. Empty means the point is the one field its request's
+// params hold, which Ogmios words differently.
+func decodeChainPoint(raw json.RawMessage, item string) (ChainPoint, *rpcError) {
+	prefix, notFound := "", `field "%s" not found`
+	slotAt, idAt := "Error in $.slot", "Error in $.id"
+	if item != "" {
+		prefix, notFound = item+": ", `key "%s" not found`
+		slotAt, idAt = item+".slot", item+".id"
+	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil && text == "origin" {
 		return ChainPoint{Origin: true}, nil
@@ -310,33 +319,37 @@ func decodeChainPoint(raw json.RawMessage, index int) (ChainPoint, *rpcError) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return ChainPoint{}, paramsRejected(
-			item + ": parsing Point failed, expected Object, but " +
+			prefix + "parsing Point failed, expected Object, but " +
 				"encountered " + jsonKind(raw),
 		)
 	}
 	slotRaw, ok := fields["slot"]
 	if !ok {
-		return ChainPoint{}, paramsRejected(item + `: key "slot" not found`)
+		return ChainPoint{}, paramsRejected(
+			prefix + fmt.Sprintf(notFound, "slot"),
+		)
 	}
 	idRaw, ok := fields["id"]
 	if !ok {
-		return ChainPoint{}, paramsRejected(item + `: key "id" not found`)
+		return ChainPoint{}, paramsRejected(
+			prefix + fmt.Sprintf(notFound, "id"),
+		)
 	}
-	slot, fault := decodeWord64(slotRaw, item+".slot")
+	slot, fault := decodeWord64(slotRaw, slotAt)
 	if fault != nil {
 		return ChainPoint{}, fault
 	}
 	var id string
 	if jsonKind(idRaw) != "String" || json.Unmarshal(idRaw, &id) != nil {
 		return ChainPoint{}, paramsRejected(
-			item + ".id: parsing Text failed, expected String, but " +
+			idAt + ": parsing Text failed, expected String, but " +
 				"encountered " + jsonKind(idRaw),
 		)
 	}
 	hash, err := hex.DecodeString(id)
 	if err != nil || len(hash) != 32 {
 		return ChainPoint{}, paramsRejected(
-			item + ": cannot decode given hash digest from base16 text",
+			prefix + "cannot decode given hash digest from base16 text",
 		)
 	}
 	return ChainPoint{Slot: slot, ID: hex.EncodeToString(hash)}, nil
