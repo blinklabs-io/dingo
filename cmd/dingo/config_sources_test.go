@@ -38,6 +38,11 @@ func TestMergeConfigSourcesNetworkMagic(t *testing.T) {
 			network: "prime-testnet", magic: 3311,
 		},
 		{
+			name:    "empty Midnight override",
+			yaml:    "networkMagic: 3311\nmidnight:\n  cnightPolicyId: \"\"\n",
+			network: "prime-testnet", magic: 3311,
+		},
+		{
 			name: "environment overrides YAML", yaml: "networkMagic: 3311\n",
 			env: "1", network: "preprod", magic: 1,
 		},

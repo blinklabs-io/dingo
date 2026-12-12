@@ -2184,36 +2184,49 @@ func applyMidnightNetworkDefaults(cfg *Config) {
 	if !ok {
 		return
 	}
-	if cfg.Midnight.CNightPolicyID == "" {
-		cfg.Midnight.CNightPolicyID = defaults.CNightPolicyID
+	// A blank YAML value receives a default and must follow later network
+	// changes. Only nonempty overrides belong to the configured network.
+	apply := func(key string, field *string, value string) {
+		if *field == "" {
+			delete(cfg.midnightYAMLFields, key)
+			*field = value
+		}
 	}
-	if cfg.Midnight.CNightAssetName == "" {
-		cfg.Midnight.CNightAssetName = defaults.CNightAssetName
-	}
-	if cfg.Midnight.MappingValidatorAddress == "" {
-		cfg.Midnight.MappingValidatorAddress = defaults.MappingValidatorAddress
-	}
-	if cfg.Midnight.AuthTokenAssetName == "" {
-		cfg.Midnight.AuthTokenAssetName = defaults.AuthTokenAssetName
-	}
-	if cfg.Midnight.CommitteeCandidateAddress == "" {
-		cfg.Midnight.CommitteeCandidateAddress = defaults.CommitteeCandidateAddress
-	}
-	if cfg.Midnight.TechnicalCommitteeAddress == "" {
-		cfg.Midnight.TechnicalCommitteeAddress = defaults.TechnicalCommitteeAddress
-	}
-	if cfg.Midnight.TechnicalCommitteePolicyID == "" {
-		cfg.Midnight.TechnicalCommitteePolicyID = defaults.TechnicalCommitteePolicyID
-	}
-	if cfg.Midnight.CouncilAddress == "" {
-		cfg.Midnight.CouncilAddress = defaults.CouncilAddress
-	}
-	if cfg.Midnight.CouncilPolicyID == "" {
-		cfg.Midnight.CouncilPolicyID = defaults.CouncilPolicyID
-	}
-	if cfg.Midnight.PermissionedCandidatePolicy == "" {
-		cfg.Midnight.PermissionedCandidatePolicy = defaults.PermissionedCandidatePolicy
-	}
+	midnight := &cfg.Midnight
+	apply("cnightPolicyId", &midnight.CNightPolicyID, defaults.CNightPolicyID)
+	apply("cnightAssetName", &midnight.CNightAssetName, defaults.CNightAssetName)
+	apply(
+		"mappingValidatorAddress",
+		&midnight.MappingValidatorAddress,
+		defaults.MappingValidatorAddress,
+	)
+	apply(
+		"authTokenAssetName",
+		&midnight.AuthTokenAssetName,
+		defaults.AuthTokenAssetName,
+	)
+	apply(
+		"committeeCandidateAddress",
+		&midnight.CommitteeCandidateAddress,
+		defaults.CommitteeCandidateAddress,
+	)
+	apply(
+		"technicalCommitteeAddress",
+		&midnight.TechnicalCommitteeAddress,
+		defaults.TechnicalCommitteeAddress,
+	)
+	apply(
+		"technicalCommitteePolicyId",
+		&midnight.TechnicalCommitteePolicyID,
+		defaults.TechnicalCommitteePolicyID,
+	)
+	apply("councilAddress", &midnight.CouncilAddress, defaults.CouncilAddress)
+	apply("councilPolicyId", &midnight.CouncilPolicyID, defaults.CouncilPolicyID)
+	apply(
+		"permissionedCandidatePolicy",
+		&midnight.PermissionedCandidatePolicy,
+		defaults.PermissionedCandidatePolicy,
+	)
 }
 
 func clearMidnightNetworkDefaults(cfg *Config, network string) {
