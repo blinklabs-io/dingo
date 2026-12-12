@@ -353,8 +353,11 @@ func (s *submitServiceServer) EvalTx(
 		return nil, errors.New("decoded transaction is nil")
 	}
 	// Evaluate TX
-	fee, totalExUnits, redeemerExUnits, err := s.utxorpc.config.LedgerState.EvaluateTxContext(
+	evalCtx, traces := eras.WithScriptTraces(
 		ledger.WithEvaluationSource(ctx, req.Peer().Addr),
+	)
+	fee, totalExUnits, redeemerExUnits, err := s.utxorpc.config.LedgerState.EvaluateTxContext(
+		evalCtx,
 		tx,
 	)
 	if errors.Is(err, ledger.ErrEvaluationBusy) {
@@ -378,12 +381,7 @@ func (s *submitServiceServer) EvalTx(
 	// the map alone would order them differently on every call.
 	redeemerKeys := slices.SortedFunc(
 		maps.Keys(redeemerExUnits),
-		func(a, b lcommon.RedeemerKey) int {
-			return cmp.Or(
-				cmp.Compare(a.Tag, b.Tag),
-				cmp.Compare(a.Index, b.Index),
-			)
-		},
+		compareRedeemerKeys,
 	)
 	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerKeys))
 	for _, key := range redeemerKeys {
@@ -427,6 +425,9 @@ func (s *submitServiceServer) EvalTx(
 		}
 		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
 		txEval.Errors = evalErrors
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	case err != nil:
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
@@ -437,6 +438,9 @@ func (s *submitServiceServer) EvalTx(
 		}
 	default:
 		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	}
 	resp.Report = &submit.AnyChainEval{
 		Chain: &submit.AnyChainEval_Cardano{
@@ -500,6 +504,41 @@ func (s *submitServiceServer) redeemerEvalErrors(
 			}
 		}
 		ret = append(ret, evalErr)
+	}
+	return ret, nil
+}
+
+// compareRedeemerKeys orders redeemers by purpose, then index, as
+// cardano-node lists them.
+func compareRedeemerKeys(a, b lcommon.RedeemerKey) int {
+	return cmp.Or(
+		cmp.Compare(a.Tag, b.Tag),
+		cmp.Compare(a.Index, b.Index),
+	)
+}
+
+// evalTraces lists the scripts' trace messages in redeemer order, each
+// redeemer's in emission order. The v1alpha EvalTrace has only a message; a
+// v1beta service also sets the trace's purpose and index, which a guarding
+// redeemer lacks, as redeemerEvalErrors does for errors.
+func (s *submitServiceServer) evalTraces(
+	logs map[lcommon.RedeemerKey][]string,
+) ([]*cardano.EvalTrace, error) {
+	var ret []*cardano.EvalTrace
+	for _, key := range slices.SortedFunc(maps.Keys(logs), compareRedeemerKeys) {
+		purpose, purposeErr := betaRedeemerPurpose(key.Tag)
+		for _, msg := range logs[key] {
+			trace := &cardano.EvalTrace{Msg: msg}
+			if s.version == wireV1Beta && purposeErr == nil {
+				if err := addUnknown(trace, &betacardano.EvalReport{
+					Purpose: purpose,
+					Index:   key.Index,
+				}); err != nil {
+					return nil, fmt.Errorf("v1beta eval trace fields: %w", err)
+				}
+			}
+			ret = append(ret, trace)
+		}
 	}
 	return ret, nil
 }

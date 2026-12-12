@@ -38,13 +38,18 @@ type evalTxLedgerStub struct {
 	UtxorpcLedgerState
 
 	redeemers map[lcommon.RedeemerKey]lcommon.ExUnits
-	err       error
+	// traces are recorded as the evaluated scripts' trace messages.
+	traces map[lcommon.RedeemerKey][]string
+	err    error
 }
 
 func (s *evalTxLedgerStub) EvaluateTxContext(
-	context.Context,
-	lcommon.Transaction,
+	ctx context.Context,
+	_ lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	for key, logs := range s.traces {
+		eras.RecordScriptTraces(ctx, key, logs)
+	}
 	if s.err != nil {
 		return 0, lcommon.ExUnits{}, nil, s.err
 	}
@@ -205,8 +210,17 @@ func evalTxWithError(
 	evalErr error,
 ) (*cardano.TxEval, *betacardano.TxEval) {
 	t.Helper()
+	return evalTxWithStub(t, &evalTxLedgerStub{err: evalErr})
+}
+
+// evalTxWithStub evaluates a transaction against stub over v1alpha and
+// v1beta and returns each version's report.
+func evalTxWithStub(
+	t *testing.T,
+	stub *evalTxLedgerStub,
+) (*cardano.TxEval, *betacardano.TxEval) {
+	t.Helper()
 	txCbor, _ := buildThreeSpendRedeemerTx(t)
-	stub := &evalTxLedgerStub{err: evalErr}
 	var alpha *cardano.TxEval
 	var beta *betacardano.TxEval
 	for _, version := range []wireVersion{wireV1Alpha, wireV1Beta} {
@@ -402,4 +416,89 @@ func TestEvalTxNonRedeemerErrorHasNoFee(t *testing.T) {
 	require.Nil(t, alpha.GetExUnits())
 	require.Nil(t, beta.GetFee())
 	require.Nil(t, beta.GetExUnits())
+}
+
+// cardano-node returns each redeemer's trace messages, in (purpose, index)
+// order and then in emission order, whether its script succeeded or failed.
+func TestEvalTxReturnsScriptTraces(t *testing.T) {
+	t.Parallel()
+	spend := func(i uint32) lcommon.RedeemerKey {
+		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: i}
+	}
+	mint := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint, Index: 0}
+	type trace struct {
+		msg     string
+		purpose betacardano.RedeemerPurpose
+		index   uint32
+	}
+	betaSpend := betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND
+	betaMint := betacardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT
+	for _, tc := range []struct {
+		name string
+		stub *evalTxLedgerStub
+		want []trace
+	}{
+		{
+			name: "succeeded",
+			stub: &evalTxLedgerStub{
+				redeemers: map[lcommon.RedeemerKey]lcommon.ExUnits{
+					spend(0): {Memory: 1, Steps: 1},
+					spend(2): {Memory: 1, Steps: 1},
+				},
+				traces: map[lcommon.RedeemerKey][]string{
+					spend(2): {"third"},
+					spend(0): {"first", "second"},
+				},
+			},
+			want: []trace{
+				{"first", betaSpend, 0},
+				{"second", betaSpend, 0},
+				{"third", betaSpend, 2},
+			},
+		},
+		{
+			name: "failed",
+			stub: &evalTxLedgerStub{
+				traces: map[lcommon.RedeemerKey][]string{
+					mint:     {"boom-trace"},
+					spend(1): {"hello-trace"},
+				},
+				err: &eras.RedeemerEvaluationError{
+					Failures: []eras.RedeemerFailure{{
+						Key: mint,
+						Err: errors.New("execute script: error explicitly called"),
+					}},
+					Evaluated: map[lcommon.RedeemerKey]lcommon.ExUnits{
+						spend(1): {Memory: 500, Steps: 64100},
+					},
+				},
+			},
+			want: []trace{
+				{"hello-trace", betaSpend, 1},
+				{"boom-trace", betaMint, 0},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			alpha, beta := evalTxWithStub(t, tc.stub)
+			alphaMsgs := make([]string, 0, len(alpha.GetTraces()))
+			for _, tr := range alpha.GetTraces() {
+				alphaMsgs = append(alphaMsgs, tr.GetMsg())
+			}
+			betaTraces := make([]trace, 0, len(beta.GetTraces()))
+			wantMsgs := make([]string, 0, len(tc.want))
+			for _, tr := range beta.GetTraces() {
+				betaTraces = append(
+					betaTraces,
+					trace{tr.GetMsg(), tr.GetPurpose(), tr.GetIndex()},
+				)
+			}
+			for _, tr := range tc.want {
+				wantMsgs = append(wantMsgs, tr.msg)
+			}
+			require.Equal(t, wantMsgs, alphaMsgs)
+			require.Equal(t, tc.want, betaTraces)
+		})
+	}
 }

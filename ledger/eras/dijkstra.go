@@ -1131,6 +1131,7 @@ func EvaluateTxDijkstra(
 		}
 		if result.SubTransactionIndex == nil {
 			redeemers[result.Key] = result.ExUnits
+			RecordScriptTraces(evaluationContext(ls), result.Key, result.Logs)
 		}
 	}
 	fee, err := dijkstraEvaluationFee(
