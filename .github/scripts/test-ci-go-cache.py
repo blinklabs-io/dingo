@@ -44,8 +44,9 @@ def build_cache_step(job, action):
 
 
 # Flags that change no compile action ID: they select tests, set a time
-# limit, format output, or only affect the link.
-IGNORED_VALUE_FLAGS = {"-run", "-timeout", "-count", "-ldflags", "-o", "-f"}
+# limit or how many programs run at once, format output, or only affect the
+# link.
+IGNORED_VALUE_FLAGS = {"-run", "-timeout", "-count", "-p", "-ldflags", "-o", "-f"}
 IGNORED_FLAGS = {"-v", "-json"}
 VALUE_FLAGS = IGNORED_VALUE_FLAGS | {"-tags", "-gcflags", "-asmflags"}
 COMPILE_ENV = ("GOFLAGS", "CGO_ENABLED", "GOOS", "GOARCH")
