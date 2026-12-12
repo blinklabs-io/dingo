@@ -233,7 +233,10 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 		// reaching any decoder.
 		blockfetch.WithBlockPreDecodeFunc(
 			func(_ blockfetch.CallbackContext, blockType uint, raw []byte) error {
-				return o.fetchedBlockWithinLimit(blockType, raw)
+				if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
+					return err
+				}
+				return o.rejectOversizedBlockRationals(blockType, raw)
 			},
 		),
 		// RangeDoneFunc replaces BatchDoneFunc: with RequestPipelining
@@ -349,6 +352,26 @@ func blockWithinDeclaredSize(
 	return nil
 }
 
+// rejectOversizedBlockRationals refuses a rational the ledger would refuse,
+// whose decode cost is quadratic in its size, before any decoder runs. Peer
+// bytes are decoded before the body is compared with the header's body hash
+// and before the block is matched to a requested range, so this must run from
+// the pre-decode callback as well as ahead of dingo's own decode. Only the
+// Dijkstra wire format carries the raw width rule; a Conway-format block is
+// validated under Conway rules whatever version the ledger reports.
+func (o *Ouroboros) rejectOversizedBlockRationals(
+	blockType uint,
+	raw []byte,
+) error {
+	if blockType != gledger.BlockTypeDijkstra {
+		return nil
+	}
+	return safedecode.RejectOversizedRationals(
+		raw,
+		o.peerDecodeLimits(gledger.TxTypeDijkstra).rationalWidth,
+	)
+}
+
 // decodeBlockfetchBlock decodes a fetched block, choosing the decoder by block
 // type. On the Musashi prototype network, blocks tagged Conway (block type 7)
 // carry the Leios header extension (leios_certified/leios_announcement) in a
@@ -364,19 +387,7 @@ func (o *Ouroboros) decodeBlockfetchBlock(
 	if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
 		return nil, err
 	}
-	// Peer bytes are decoded before the body is compared with the header's
-	// body hash, so refuse a rational the ledger would refuse, whose decode
-	// cost is quadratic in its size, before any decoder runs. Only Dijkstra
-	// wire format carries the raw width rule; a Conway-format block is
-	// validated under Conway rules whatever version the ledger reports.
-	rationalWidth := 0
-	if blockType == gledger.BlockTypeDijkstra {
-		rationalWidth = o.peerDecodeLimits(gledger.TxTypeDijkstra).rationalWidth
-	}
-	if err := safedecode.RejectOversizedRationals(
-		raw,
-		rationalWidth,
-	); err != nil {
+	if err := o.rejectOversizedBlockRationals(blockType, raw); err != nil {
 		return nil, err
 	}
 	defer func() {

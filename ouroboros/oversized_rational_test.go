@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -174,4 +175,34 @@ func TestRationalWidthForVersion(t *testing.T) {
 	require.Zero(t, rationalWidthForVersion(11))
 	require.Equal(t, safedecode.Word64Bytes, rationalWidthForVersion(12))
 	require.Equal(t, safedecode.Word64Bytes, rationalWidthForVersion(13))
+}
+
+// The block-fetch client decodes a block before it matches the block to a
+// requested range, so the pre-decode callback is the only check that runs
+// ahead of that decode. It must refuse a wide rational in a Dijkstra block,
+// and only there.
+func TestBlockfetchPreDecodeRefusesWideRationals(t *testing.T) {
+	t.Parallel()
+	o := withLimits(t, peerDecodeLimits{rationalWidth: safedecode.Word64Bytes})
+	cfg, err := blockfetch.NewConfig(o.blockfetchClientConnOpts()...)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.BlockPreDecodeFunc)
+	preDecode := func(blockType uint, raw []byte) error {
+		return cfg.BlockPreDecodeFunc(
+			blockfetch.CallbackContext{}, blockType, raw,
+		)
+	}
+
+	err = preDecode(gledger.BlockTypeDijkstra, oversizedRationalPayload())
+	require.ErrorIs(t, err, safedecode.ErrOversizedRational)
+
+	require.NotErrorIs(
+		t,
+		preDecode(gledger.BlockTypeConway, oversizedRationalPayload()),
+		safedecode.ErrOversizedRational,
+	)
+
+	atLimit := []byte{0x81, 0xd8, 0x1e, 0x82, 0x01, 0xc2, 0x48}
+	atLimit = append(atLimit, bytes.Repeat([]byte{0x01}, 8)...)
+	require.NoError(t, preDecode(gledger.BlockTypeDijkstra, atLimit))
 }
