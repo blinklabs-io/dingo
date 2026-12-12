@@ -873,7 +873,16 @@ func redactURICredentials(s string) string {
 	if s == "" {
 		return s
 	}
-	return redactURIUserinfo(redactCredentialParams(s))
+	redacted := redactURIUserinfo(redactCredentialParams(s))
+	// With no '@' there is no userinfo to cut the password from, so a
+	// password whose '@' was dropped sits where the port belongs. Database
+	// URLs that net/url rejects ("mysql://user:pw@tcp(db:3306)/x") are kept
+	// when they carry an '@', because everything before it is redacted.
+	if value := strings.TrimSpace(redacted); hasURLScheme(value) &&
+		userinfoEnd(value) < 0 && !parsesAsURL(value, false) {
+		return redactedPlaceholder
+	}
+	return redacted
 }
 
 // redactURLToHost reduces an HTTP(S) URL to scheme, host, and port. A value
@@ -905,6 +914,8 @@ func redactHTTPURLCredentials(s string) string {
 		!strings.HasPrefix(value, "https://") {
 		return redactedPlaceholder
 	}
+	// redactURLCredentialsOrPath replaces an HTTP(S) URL that does not
+	// parse once its credentials are removed.
 	return redactURLCredentialsOrPath(s)
 }
 
@@ -915,26 +926,74 @@ func redactURLCredentialsOrPath(s string) string {
 		!strings.HasPrefix(strings.ToLower(value), "https://") {
 		return s
 	}
-	return s[:leading] + redactURLUserinfo(redactCredentialParams(value))
+	redacted := redactURLUserinfo(redactCredentialParams(value))
+	if !parsesAsURL(redacted, true) {
+		return redactedPlaceholder
+	}
+	return s[:leading] + redacted
 }
 
 // redactURLUserinfo removes the entire userinfo component. Unlike generic
 // database DSNs, an ImmutableDB URL's username can itself be a credential.
+// The userinfo ends at the last '@' after the scheme (see userinfoEnd).
 func redactURLUserinfo(s string) string {
 	start := strings.Index(s, "://")
 	if start < 0 {
 		return s
 	}
 	start += len("://")
-	end := len(s)
-	if i := strings.IndexAny(s[start:], "/?#"); i >= 0 {
-		end = start + i
-	}
-	at := strings.LastIndex(s[start:end], "@")
+	at := userinfoEnd(s[start:])
 	if at < 0 {
 		return s
 	}
 	return s[:start] + redactedPlaceholder + s[start+at:]
+}
+
+// userinfoEnd returns the index of the '@' that ends the userinfo in s, the
+// text after a URL's "://" or a whole schemeless DSN, or -1 when s has none.
+//
+// It is the last '@' in s, not the last one before the first '/', '?' or
+// '#'. An operator commonly leaves those bytes unencoded in a password, and
+// cutting the search at one of them leaves the '@' unreachable, so the whole
+// password would be logged. An '@' that belongs to a path or query instead
+// makes the host part of the redacted span: the log loses detail, never a
+// secret.
+func userinfoEnd(s string) int {
+	return strings.LastIndex(s, "@")
+}
+
+// hasURLScheme reports whether s begins with "scheme://".
+func hasURLScheme(s string) bool {
+	i := strings.Index(s, "://")
+	if i <= 0 || !isLowerByte(s[0]|0x20) {
+		return false
+	}
+	for j := 1; j < i; j++ {
+		b := s[j]
+		if !isKeyWordByte(b) && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// parsesAsURL reports whether s, a URL whose credentials were already
+// removed, parses as a hierarchical URL. With httpOnly it must also be an
+// absolute HTTP(S) URL naming a host. A value that fails is redacted whole
+// by its callers: net/url rejecting it means its authority holds something
+// other than a host and port -- "http://db:secret", a password whose '@'
+// was dropped, puts the password where the port belongs.
+func parsesAsURL(s string, httpOnly bool) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Opaque != "" {
+		return false
+	}
+	if !httpOnly {
+		return true
+	}
+	return u.Host != "" &&
+		(strings.EqualFold(u.Scheme, "http") ||
+			strings.EqualFold(u.Scheme, "https"))
 }
 
 // redactCredentialParams redacts the value of every credential-named
@@ -1146,18 +1205,10 @@ func skipParamSpace(s string, i int) int {
 // and the schemeless MySQL DSN form "user:password@tcp(host:3306)/db".
 func redactURIUserinfo(s string) string {
 	start := 0
-	end := len(s)
 	if i := strings.Index(s, "://"); i >= 0 {
 		start = i + len("://")
-		if j := strings.IndexAny(s[start:], "/?#"); j >= 0 {
-			end = start + j
-		}
-	} else if j := strings.LastIndex(s, "/"); j >= 0 {
-		// A schemeless MySQL DSN may carry '/' in its password; the
-		// database name follows the last '/'.
-		end = j
 	}
-	at := strings.LastIndex(s[start:end], "@")
+	at := userinfoEnd(s[start:])
 	if at < 0 {
 		return s
 	}
@@ -1420,9 +1471,22 @@ var urlInTextPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 // RedactCredentialsInText removes credentials from every http(s) URL in
 // free text such as an error message: the whole userinfo component and the
 // value of each credential-named query or fragment parameter. Text outside
-// URLs is returned unchanged.
+// URLs is returned unchanged, unless a URL in it does not parse once its
+// credentials are removed. Then the whole text is replaced, because net/url
+// quotes the offending part of such a URL a second time in its error
+// (invalid port ":secret" after host), outside the URL itself.
 func RedactCredentialsInText(s string) string {
-	return urlInTextPattern.ReplaceAllStringFunc(s, func(u string) string {
-		return redactURLUserinfo(redactCredentialParams(u))
+	malformed := false
+	out := urlInTextPattern.ReplaceAllStringFunc(s, func(u string) string {
+		redacted := redactURLUserinfo(redactCredentialParams(u))
+		// Punctuation that follows a URL in prose is not part of it.
+		if !parsesAsURL(strings.TrimRight(redacted, `.,;:!?)]}\`), true) {
+			malformed = true
+		}
+		return redacted
 	})
+	if malformed {
+		return redactedPlaceholder
+	}
+	return out
 }

@@ -18,6 +18,7 @@ package postgres
 
 import (
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -26,13 +27,8 @@ import (
 // dsnPlaceholder stands in for the connection string in a parse error.
 const dsnPlaceholder = "***redacted***"
 
-// keywordValueFailure is the text pgconn reports for a keyword/value DSN it
-// cannot tokenize, once the connection string is replaced.
-const keywordValueFailure = "cannot parse `" + dsnPlaceholder +
-	"`: failed to parse as keyword/value"
-
-// redactedDSNError carries a pgconn.ParseConfigError with a message that no
-// longer quotes the connection string. errors.As still reaches the original.
+// redactedDSNError carries a DSN parse error with a message that no longer
+// quotes the connection string. errors.As still reaches the original.
 type redactedDSNError struct {
 	err  error
 	text string
@@ -43,30 +39,58 @@ func (e *redactedDSNError) Error() string { return e.text }
 func (e *redactedDSNError) Unwrap() error { return e.err }
 
 // redactDSNError rewrites the message of an error carrying a
-// pgconn.ParseConfigError. pgconn masks only the password shapes its
-// patterns recognize, so "password = secret" (libpq allows spaces around
-// '=') reaches its message verbatim. Its keyword/value tokenizer also quotes
-// the token it stopped at, which for an unquoted password containing a space
-// is part of the password, so that cause is dropped.
+// pgconn.ParseConfigError or a net/url error, the two parsers a DSN passes
+// through.
+//
+// pgconn masks only the password shapes its patterns recognize, so
+// "password = secret" (libpq allows spaces around '=') reaches its message
+// verbatim; its connection string is replaced. The parser error it wraps is
+// dropped whole: both of its parsers quote the token they stopped at, and
+// which part of the DSN that token came from depends on the same malformed
+// input -- an unencoded '/' in a URL password makes the rest of the password
+// the database name, which is then quoted. Only pgconn's own reason is kept.
+//
+// net/url quotes the whole URL in its error, and the reason after it can
+// quote the port, which is where a password whose '@' was dropped sits, so
+// both are replaced.
 func redactDSNError(err error) error {
-	var parseErr *pgconn.ParseConfigError
-	if !errors.As(err, &parseErr) {
-		return err
-	}
-	// ConnString is the only field Error reads that holds the DSN, so a copy
-	// with it replaced keeps pgconn's reason for the failure.
-	safe := *parseErr
-	safe.ConnString = dsnPlaceholder
-	reason := safe.Error()
-	if strings.HasPrefix(reason, keywordValueFailure) {
-		reason = keywordValueFailure
+	if err == nil {
+		return nil
 	}
 	text := err.Error()
-	original := parseErr.Error()
-	if strings.Contains(text, original) {
-		text = strings.Replace(text, original, reason, 1)
-	} else {
-		text = reason
+	changed := false
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		safe := *parseErr
+		safe.ConnString = dsnPlaceholder
+		reason := safe.Error()
+		if cause := parseErr.Unwrap(); cause != nil {
+			reason = strings.TrimSuffix(reason, " ("+cause.Error()+")")
+		}
+		text = replaceErrorText(text, parseErr.Error(), reason)
+		changed = true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		text = replaceErrorText(
+			text,
+			urlErr.Error(),
+			urlErr.Op+" `"+dsnPlaceholder+"`: malformed URL",
+		)
+		changed = true
+	}
+	if !changed {
+		return err
 	}
 	return &redactedDSNError{err: err, text: text}
+}
+
+// replaceErrorText replaces original, the text of an error wrapped in the
+// error whose text is text, with reason. A wrapper that does not quote its
+// cause verbatim may still hold part of it, so text is then dropped too.
+func replaceErrorText(text, original, reason string) string {
+	if strings.Contains(text, original) {
+		return strings.Replace(text, original, reason, 1)
+	}
+	return reason
 }

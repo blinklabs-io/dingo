@@ -1352,3 +1352,157 @@ func TestConfigLogValueRedactsMalformedHTTPURLs(t *testing.T) {
 		}
 	}
 }
+
+// TestRedactionFailsClosedOnAmbiguousUserinfo covers values whose userinfo
+// an operator wrote without percent-encoding, or whose authority does not
+// parse at all. A '/', '?' or '#' in a password must not end the userinfo
+// search before its '@', and a scheme URL that still does not parse once
+// its credentials are removed is replaced whole: its authority cannot be
+// told apart from a credential.
+func TestRedactionFailsClosedOnAmbiguousUserinfo(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINELPW"
+	redactors := map[string]func(string) string{
+		"http":        redactHTTPURLCredentials,
+		"url or path": redactURLCredentialsOrPath,
+		"uri":         redactURICredentials,
+	}
+	tests := []struct {
+		name string
+		in   string
+		want map[string]string
+	}{
+		{
+			name: "no at and a password in the port",
+			in:   "http://db:" + secret,
+			want: map[string]string{
+				"http":        redactedPlaceholder,
+				"url or path": redactedPlaceholder,
+				"uri":         redactedPlaceholder,
+			},
+		},
+		{
+			name: "no at and a password in the port before a path",
+			in:   "https://db:" + secret + "/api/v1",
+			want: map[string]string{
+				"http":        redactedPlaceholder,
+				"url or path": redactedPlaceholder,
+				"uri":         redactedPlaceholder,
+			},
+		},
+		{
+			name: "slash in the password",
+			in:   "http://user:pa/" + secret + "@host.example/path",
+			want: map[string]string{
+				"http":        "http://" + redactedPlaceholder + "@host.example/path",
+				"url or path": "http://" + redactedPlaceholder + "@host.example/path",
+				"uri":         "http://user:" + redactedPlaceholder + "@host.example/path",
+			},
+		},
+		{
+			name: "question mark in the password",
+			in:   "https://user:pa?" + secret + "@host.example/path",
+			want: map[string]string{
+				"http":        "https://" + redactedPlaceholder + "@host.example/path",
+				"url or path": "https://" + redactedPlaceholder + "@host.example/path",
+				"uri":         "https://user:" + redactedPlaceholder + "@host.example/path",
+			},
+		},
+		{
+			name: "hash in the password",
+			in:   "https://user:pa#" + secret + "@host.example/path",
+			want: map[string]string{
+				"http":        "https://" + redactedPlaceholder + "@host.example/path",
+				"url or path": "https://" + redactedPlaceholder + "@host.example/path",
+				"uri":         "https://user:" + redactedPlaceholder + "@host.example/path",
+			},
+		},
+		{
+			name: "at and slash in the password",
+			in:   "http://user:p@a/" + secret + "@host.example",
+			want: map[string]string{
+				"http":        "http://" + redactedPlaceholder + "@host.example",
+				"url or path": "http://" + redactedPlaceholder + "@host.example",
+				"uri":         "http://user:" + redactedPlaceholder + "@host.example",
+			},
+		},
+		{
+			name: "slash in a username credential",
+			in:   "https://to/" + secret + "@host.example/api",
+			want: map[string]string{
+				"http":        "https://" + redactedPlaceholder + "@host.example/api",
+				"url or path": "https://" + redactedPlaceholder + "@host.example/api",
+			},
+		},
+		{
+			name: "database URL with a slash in the password",
+			in:   "postgres://dingo:pa/" + secret + "@db.example:5432/dingo",
+			want: map[string]string{
+				"uri": "postgres://dingo:" + redactedPlaceholder +
+					"@db.example:5432/dingo",
+			},
+		},
+		{
+			name: "schemeless DSN without a database segment",
+			in:   "dingo:pa/" + secret + "@tcp(db.example:3306)",
+			want: map[string]string{
+				"uri": "dingo:" + redactedPlaceholder + "@tcp(db.example:3306)",
+			},
+		},
+		{
+			name: "schemeless DSN with a trailing slash in the password",
+			in:   "dingo:" + secret + "/@tcp(db.example:3306)",
+			want: map[string]string{
+				"uri": "dingo:" + redactedPlaceholder + "@tcp(db.example:3306)",
+			},
+		},
+		{
+			name: "well formed URL is unchanged",
+			in:   "https://koios.example/api/v1?network=preview",
+			want: map[string]string{
+				"http":        "https://koios.example/api/v1?network=preview",
+				"url or path": "https://koios.example/api/v1?network=preview",
+				"uri":         "https://koios.example/api/v1?network=preview",
+			},
+		},
+	}
+	for _, tc := range tests {
+		for name, redact := range redactors {
+			want, ok := tc.want[name]
+			if !ok {
+				continue
+			}
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+
+				got := redact(tc.in)
+				require.NotContains(t, got, secret)
+				require.Equal(t, want, got)
+			})
+		}
+	}
+}
+
+// TestRedactCredentialsInTextFailsClosed covers URLs in free text that do
+// not parse once their credentials are removed. net/url describes the
+// offending part of such a URL in a second quoted fragment, so the whole
+// text is replaced.
+func TestRedactCredentialsInTextFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINELPW"
+	for _, in := range []string{
+		`parse "http://db:` + secret + `": invalid port ":` + secret +
+			`" after host`,
+		"Get https://user:pa/" + secret + "@agg.example/x: timeout",
+		"Get https://user:pa?" + secret + "@agg.example/x: timeout",
+	} {
+		got := RedactCredentialsInText(in)
+		require.NotContains(t, got, secret, "input %q", in)
+	}
+	require.Equal(t,
+		"dial https://agg.example:443, refused",
+		RedactCredentialsInText("dial https://agg.example:443, refused"),
+	)
+}

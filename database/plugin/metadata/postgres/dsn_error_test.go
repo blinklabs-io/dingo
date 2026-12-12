@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/url"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
@@ -29,8 +30,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestOpenProviderParseErrorOmitsPassword covers keyword/value DSNs whose
-// password pgconn's own ParseConfigError text does not mask. None of them
+// TestOpenProviderParseErrorOmitsPassword covers DSNs whose password
+// pgconn's own ParseConfigError text, or the parser error it wraps, quotes. None of them
 // parse, so no connection is attempted.
 func TestOpenProviderParseErrorOmitsPassword(t *testing.T) {
 	t.Parallel()
@@ -43,6 +44,12 @@ func TestOpenProviderParseErrorOmitsPassword(t *testing.T) {
 			secret + "' sslmode=bogus",
 		"unquoted space in password": "host=127.0.0.1 user=dingo password=x " +
 			secret + " sslmode=disable",
+		// pgconn finds no userinfo before the '/', so the rest of the
+		// password is parsed, and quoted, as the database name.
+		"slash in URL password": "postgres://dingo:pa/" + secret +
+			"%zz@127.0.0.1/dingo",
+		"URL parameter without separator": "postgres://dingo@127.0.0.1/dingo?" +
+			secret,
 	}
 	paths := map[string]func() (context.Context, metadata.ProviderDependencies){
 		"configured": func() (context.Context, metadata.ProviderDependencies) {
@@ -84,5 +91,38 @@ func TestOpenProviderParseErrorOmitsPassword(t *testing.T) {
 					"the pgconn error must stay reachable: %v", err)
 			})
 		}
+	}
+}
+
+// TestCoreDSNURLErrorOmitsPassword covers a URL DSN that pgconn accepts and
+// net/url rejects. The net/url error quotes the whole DSN.
+func TestCoreDSNURLErrorOmitsPassword(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINELPGPASS"
+	_, err := coreDSN(
+		"postgres://dingo:pa["+secret+"@127.0.0.1/dingo",
+		"core",
+	)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+	var urlErr *url.Error
+	assert.True(t, errors.As(err, &urlErr),
+		"the net/url error must stay reachable: %v", err)
+}
+
+// TestConnEnvParseErrorOmitsPassword covers the backup and restore path,
+// which parses the DSN again.
+func TestConnEnvParseErrorOmitsPassword(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINELPGPASS"
+	for _, dsn := range []string{
+		"host=127.0.0.1 user=dingo password = " + secret + " sslmode=bogus",
+		"postgres://dingo:pa/" + secret + "%zz@127.0.0.1/dingo",
+	} {
+		_, _, err := connEnv(dsn)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret)
 	}
 }
