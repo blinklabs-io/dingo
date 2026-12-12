@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -719,4 +722,167 @@ func TestPrunerRechecksCeilingUnderExpireGuard(t *testing.T) {
 	require.True(t, blockIsExpired(t, db, 5, first))
 	require.False(t, blockIsExpired(t, db, 7, second))
 	require.GreaterOrEqual(t, calls.Load(), int32(3))
+}
+
+// historyExpiryMetrics returns the dingo_history_expiry_* series in reg by
+// name; the pruner's metrics have no labels.
+func historyExpiryMetrics(
+	t *testing.T,
+	reg *prometheus.Registry,
+) map[string]float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	out := map[string]float64{}
+	for _, mf := range families {
+		if !strings.HasPrefix(mf.GetName(), "dingo_history_expiry_") {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			switch {
+			case m.GetGauge() != nil:
+				out[mf.GetName()] = m.GetGauge().GetValue()
+			case m.GetCounter() != nil:
+				out[mf.GetName()] = m.GetCounter().GetValue()
+			}
+		}
+	}
+	return out
+}
+
+// TestPrunerReportsExpiryMetrics requires a pruner with a registerer to
+// expose how far it has scanned, how many blocks it expired, and how many a
+// payload in use holds back.
+func TestPrunerReportsExpiryMetrics(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	insertTestBlock(t, db, 7, 0x07)
+	insertTestBlock(t, db, 8, 0x08)
+	insertTestBlock(t, db, 9, 0x09)
+	insertTestBlock(t, db, 12, 0x0c)
+	reg := prometheus.NewRegistry()
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Registerer:  reg,
+		Held: func(_ context.Context, slot uint64, _ []byte) (bool, error) {
+			return slot == 8, nil
+		},
+	})
+	assert.Equal(t, map[string]float64{
+		"dingo_history_expiry_cursor_slot":          0,
+		"dingo_history_expiry_blocks_expired_total": 0,
+		"dingo_history_expiry_held_blocks":          0,
+	}, historyExpiryMetrics(t, reg), "present before the first round")
+
+	pruner.prune(context.Background())
+
+	assert.Equal(t, map[string]float64{
+		"dingo_history_expiry_cursor_slot":          9,
+		"dingo_history_expiry_blocks_expired_total": 2,
+		"dingo_history_expiry_held_blocks":          1,
+	}, historyExpiryMetrics(t, reg))
+
+	// A pruner started on a fresh registry, as after a restart, reports the
+	// saved cursor before its first round.
+	reg2 := prometheus.NewRegistry()
+	again := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Registerer:  reg2,
+	})
+	require.NoError(t, again.Start(context.Background()))
+	require.NoError(t, again.Stop(context.Background()))
+	assert.EqualValues(
+		t, 9, historyExpiryMetrics(t, reg2)["dingo_history_expiry_cursor_slot"],
+	)
+
+	// A second pruner on the same registry, as after a live restore, shares
+	// the series instead of failing to register them.
+	require.NotPanics(t, func() {
+		_ = NewPruner(PrunerConfig{
+			LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+			DB:          db,
+			Frequency:   time.Hour,
+			Registerer:  reg,
+		})
+	})
+	assert.EqualValues(
+		t,
+		2,
+		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
+	)
+}
+
+// TestPrunerCountsOnlyBlocksItExpires requires the expired counter to skip a
+// held block that is no longer stored, as after a rollback removed it.
+func TestPrunerCountsOnlyBlocksItExpires(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	freeHash := insertTestBlock(t, db, 9, 0x09)
+	require.NoError(t, db.SetHistoryExpiryHeld([]database.HeldBlock{
+		{Slot: 8, Hash: bytes.Repeat([]byte{0x08}, 32)},
+	}))
+	reg := prometheus.NewRegistry()
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Registerer:  reg,
+		Held: func(context.Context, uint64, []byte) (bool, error) {
+			return false, nil
+		},
+	})
+
+	pruner.prune(context.Background())
+
+	require.True(t, blockIsExpired(t, db, 9, freeHash))
+	assert.EqualValues(
+		t,
+		1,
+		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
+	)
+}
+
+// TestPrunerLogsMetricsRegistrationFailure requires a registration failure
+// other than a reused collector to be logged rather than dropped.
+func TestPrunerLogsMetricsRegistrationFailure(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "dingo_history_expiry_cursor_slot",
+		Help: "a conflicting help string",
+	})))
+	var logs bytes.Buffer
+	NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+		DB:          newTestDB(t),
+		Logger:      slog.New(slog.NewTextHandler(&logs, nil)),
+		Frequency:   time.Hour,
+		Registerer:  reg,
+	})
+	assert.Contains(t, logs.String(), "failed to register metrics")
+}
+
+// TestPrunerStartLogsUnreadableHeldBlocks requires Start to log a failure to
+// read the held blocks it reports.
+func TestPrunerStartLogsUnreadableHeldBlocks(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryHeldKey, "not-a-held-entry", nil,
+	))
+	var logs bytes.Buffer
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 15, stabilityWindow: 5},
+		DB:          db,
+		Logger:      slog.New(slog.NewTextHandler(&logs, nil)),
+		Frequency:   time.Hour,
+		Registerer:  prometheus.NewRegistry(),
+	})
+	require.NoError(t, pruner.Start(context.Background()))
+	require.NoError(t, pruner.Stop(context.Background()))
+	assert.Contains(t, logs.String(), "failed to read held blocks")
 }

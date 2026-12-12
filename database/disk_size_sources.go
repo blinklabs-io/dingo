@@ -17,8 +17,29 @@ package database
 import (
 	"errors"
 
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+// immutableDiskSize is the bytes of the chunk, primary, secondary and archive
+// files in the ImmutableDB's local directory; a provider that publishes chunks
+// elsewhere keeps only its staged files there. It lists that one directory
+// instead of walking it and takes no database lock. It is 0 without an
+// ImmutableDB or before its directory exists.
+func (d *Database) immutableDiskSize() (int64, error) {
+	if d.immutableDB == nil {
+		return 0, nil
+	}
+	files, err := immutable.ListFiles(d.immutableDB.Dir())
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, f := range files {
+		total += f.Size
+	}
+	return total, nil
+}
 
 type extraDiskSize struct {
 	gauge  prometheus.Gauge
@@ -27,8 +48,9 @@ type extraDiskSize struct {
 
 // RegisterDiskSizeSource reports source's figure as
 // dingo_database_size_bytes{store="<store>"}, sampled with the blob and
-// metadata stores' sizes. It does nothing without a Prometheus registry, and
-// registering a store again replaces its source.
+// metadata stores' sizes, and once when it is registered. It does nothing
+// without a Prometheus registry, and registering a store again replaces its
+// source.
 func (d *Database) RegisterDiskSizeSource(
 	store string,
 	source func() (int64, error),
@@ -37,11 +59,27 @@ func (d *Database) RegisterDiskSizeSource(
 	if reg == nil || source == nil {
 		return
 	}
+	gauge := d.registerDiskSizeGauge(reg, store, source)
+	if gauge == nil {
+		return
+	}
+	// The source runs outside extraDiskMu, so a slow one does not hold the
+	// lock; it still runs synchronously and delays the caller.
+	if size, err := source(); err == nil {
+		gauge.Set(float64(size))
+	}
+}
+
+func (d *Database) registerDiskSizeGauge(
+	reg prometheus.Registerer,
+	store string,
+	source func() (int64, error),
+) prometheus.Gauge {
 	d.extraDiskMu.Lock()
 	defer d.extraDiskMu.Unlock()
 	if cur, ok := d.extraDiskSizes[store]; ok {
 		cur.source = source
-		return
+		return cur.gauge
 	}
 	gauge := prometheus.NewGauge(prometheus.GaugeOpts{
 		Name:        "dingo_database_size_bytes",
@@ -51,17 +89,18 @@ func (d *Database) RegisterDiskSizeSource(
 	if err := reg.Register(gauge); err != nil {
 		are, ok := errors.AsType[prometheus.AlreadyRegisteredError](err)
 		if !ok {
-			return
+			return nil
 		}
 		gauge, ok = are.ExistingCollector.(prometheus.Gauge)
 		if !ok {
-			return
+			return nil
 		}
 	}
 	if d.extraDiskSizes == nil {
 		d.extraDiskSizes = map[string]*extraDiskSize{}
 	}
 	d.extraDiskSizes[store] = &extraDiskSize{gauge: gauge, source: source}
+	return gauge
 }
 
 // sampleExtraDiskSizes refreshes the gauges RegisterDiskSizeSource added.

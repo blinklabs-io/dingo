@@ -150,6 +150,7 @@ func (n *Node) newHistoryExpiryPrunerConfig(
 		DB:          n.db,
 		Logger:      n.config.logger,
 		Frequency:   prunerFreq,
+		Registerer:  n.config.promRegistry,
 		Ceiling: func(ctx context.Context) (uint64, bool, error) {
 			return n.historyExpiryCeilingWithManager(ctx, backfill)
 		},

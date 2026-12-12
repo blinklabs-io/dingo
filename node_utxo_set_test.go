@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -191,4 +192,49 @@ func TestCloseUtxoSetStopsARunningCheckpointCopy(t *testing.T) {
 	}
 	require.False(t, n.launchUtxoSetCheckpoint(t.Context(), set, func() {}),
 		"a copy started after the set closed")
+}
+
+// TestUtxoSetSizeIsReported requires dingo_database_size_bytes to carry the
+// live UTxO set's data bytes as store="utxoset".
+func TestUtxoSetSizeIsReported(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	db, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(), PromRegistry: reg,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbtest.CloseDatabase(db) })
+	// Badger sizes its files when it opens, so a set reopened after its
+	// first close reports the tables that close flushed.
+	dir := t.TempDir()
+	first, err := utxoset.Open(utxoset.Config{Dir: dir})
+	require.NoError(t, err)
+	require.NoError(t, first.Close())
+	set, err := utxoset.Open(utxoset.Config{Dir: dir})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = set.Close() })
+	require.Positive(t, set.DataBytes())
+	n := &Node{db: db}
+
+	n.registerUtxoSetDiskSizes(set)
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != "dingo_database_size_bytes" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "store" {
+					got[l.GetValue()] = m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	require.Contains(t, got, "utxoset")
+	require.Contains(t, got, "utxoset_checkpoint")
+	require.Equal(t, float64(set.DataBytes()), got["utxoset"])
+	require.Positive(t, got["utxoset"])
 }

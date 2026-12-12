@@ -4726,7 +4726,8 @@ Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
 times the set's size, and a write needs the free space of one more while it is
 in progress. `dingo_database_size_bytes{store="utxoset_checkpoint"}` reports
-the directory's size, sampled with the blob and metadata sizes.
+the directory's size, and `{store="utxoset"}` the set's own Badger LSM and
+value-log files, both sampled with the blob and metadata sizes.
 
 The set is a directory locked by its Badger handle. An offline `database
 snapshot` or `truncate` opens it from `<dataDir>/ledger/utxo` when it exists
@@ -9060,7 +9061,9 @@ On every node without history expiry, block bodies more than k blocks behind the
 tip move out of the blob store into cardano-node compatible chunk files.
 Local nodes keep them under `<dataDir>/immutable`; ephemeral nodes use a
 temporary directory, with no free-space check, and S3/GCS nodes use the
-selected object store. Only the body moves. A database written by a release without the ImmutableDB
+selected object store. `dingo_database_size_bytes{store="immutable"}`
+reports the chunk files in the local directory, which for S3/GCS holds only
+the files not yet released after upload. Only the body moves. A database written by a release without the ImmutableDB
 moves its block bodies the same way at startup; each step first checks the
 volume has the free space it needs (the blob store's size scaled by the share
 of blocks the step promotes, plus 64 MiB) and is refused with the figures when

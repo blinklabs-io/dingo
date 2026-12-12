@@ -28,6 +28,8 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/promutil"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // LedgerWindow exposes the ledger-derived slot horizon used to decide when
@@ -42,6 +44,8 @@ type PrunerConfig struct {
 	DB          *database.Database
 	Logger      *slog.Logger
 	Frequency   time.Duration
+	// Registerer, when set, receives the pruner's metrics.
+	Registerer prometheus.Registerer
 	// Ceiling, when set, bounds the highest slot a round may expire, for a
 	// reader such as the IndexerDB writer that has yet to read older block
 	// bodies. ok false means no block may be expired yet.
@@ -65,11 +69,60 @@ type PrunerConfig struct {
 	) (release func(), err error)
 }
 
+// metrics are the pruner's series. They are registered only for a pruner, so
+// their presence on a node means history expiry is enabled.
+type metrics struct {
+	cursor  prometheus.Gauge
+	expired prometheus.Counter
+	held    prometheus.Gauge
+}
+
+// newMetrics registers the pruner's series on reg. A registration failure
+// other than a collector already on reg is logged, and the pruner runs with
+// unregistered series.
+func newMetrics(reg prometheus.Registerer, logger *slog.Logger) *metrics {
+	if reg == nil {
+		return &metrics{
+			cursor:  prometheus.NewGauge(prometheus.GaugeOpts{}),
+			expired: prometheus.NewCounter(prometheus.CounterOpts{}),
+			held:    prometheus.NewGauge(prometheus.GaugeOpts{}),
+		}
+	}
+	r := promutil.NewRegistration(reg)
+	m := &metrics{
+		cursor: promutil.Register(r, prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_history_expiry_cursor_slot",
+			Help: "Slot the history expiry scan has passed: every earlier " +
+				"block has been expired or recorded as held.",
+		})),
+		expired: promutil.Register(
+			r,
+			prometheus.NewCounter(prometheus.CounterOpts{
+				Name: "dingo_history_expiry_blocks_expired_total",
+				Help: "Blocks whose bodies history expiry has expired since " +
+					"the node started.",
+			}),
+		),
+		held: promutil.Register(r, prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "dingo_history_expiry_held_blocks",
+			Help: "Blocks history expiry is holding back because a " +
+				"payload still in use names them.",
+		})),
+	}
+	if err := r.Err(); err != nil {
+		r.Rollback()
+		logger.Error("history expiry: failed to register metrics", "error", err)
+		return newMetrics(nil, logger)
+	}
+	return m
+}
+
 type Pruner struct {
 	config      PrunerConfig
 	logger      *slog.Logger
 	ledgerState LedgerWindow
 	db          *database.Database
+	metrics     *metrics
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
@@ -88,6 +141,7 @@ func NewPruner(cfg PrunerConfig) *Pruner {
 		logger:      cfg.Logger,
 		ledgerState: cfg.LedgerState,
 		db:          cfg.DB,
+		metrics:     newMetrics(cfg.Registerer, cfg.Logger),
 	}
 }
 
@@ -121,6 +175,7 @@ func (p *Pruner) pruneBlock(
 	if _, err := p.db.PruneBlock(ctx, next.Slot, next.Hash); err != nil {
 		return fmt.Errorf("history expiry: %w", err)
 	}
+	p.metrics.expired.Inc()
 	return nil
 }
 
@@ -153,7 +208,9 @@ func (p *Pruner) saveCursor(cursor uint64) {
 		nil,
 	); err != nil {
 		p.logger.Error("history expiry: failed to save cursor", "error", err)
+		return
 	}
+	p.metrics.cursor.Set(float64(cursor))
 }
 
 // refreshRetainedBound recomputes the start of retained history that
@@ -299,6 +356,7 @@ func (p *Pruner) prune(ctx context.Context) {
 	heldBefore := len(held)
 	heldChanged := false
 	defer func() {
+		p.metrics.held.Set(float64(len(held)))
 		// The held blocks are saved before the cursor passes them, so a failed
 		// save leaves the cursor behind and the blocks inside the next scan.
 		if (heldChanged || len(held) != heldBefore) && !p.saveHeld(held) {
@@ -429,6 +487,10 @@ func (p *Pruner) Start(ctx context.Context) error {
 
 	ctx, p.cancel = context.WithCancel(ctx) //nolint:gosec
 
+	p.metrics.cursor.Set(float64(p.loadCursor()))
+	if held, ok := p.loadHeld(); ok {
+		p.metrics.held.Set(float64(len(held)))
+	}
 	p.wg.Go(func() {
 		p.run(ctx)
 	})
