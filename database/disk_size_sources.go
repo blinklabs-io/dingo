@@ -63,7 +63,8 @@ func (d *Database) RegisterDiskSizeSource(
 	if gauge == nil {
 		return
 	}
-	// The source runs outside extraDiskMu so a slow one blocks nothing.
+	// The source runs outside extraDiskMu, so a slow one does not hold the
+	// lock; it still runs synchronously and delays the caller.
 	if size, err := source(); err == nil {
 		gauge.Set(float64(size))
 	}
