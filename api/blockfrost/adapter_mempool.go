@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 
@@ -157,9 +158,9 @@ func (a *NodeAdapter) confirmedInputAddresses(
 func (a *NodeAdapter) mempoolDeposit(
 	ctx context.Context,
 	tx lcommon.Transaction,
-) (uint64, error) {
-	if len(tx.Certificates()) == 0 {
-		return 0, nil
+) (*big.Int, error) {
+	if len(tx.Certificates()) == 0 && len(tx.ProposalProcedures()) == 0 {
+		return new(big.Int), nil
 	}
 	db := a.ledgerDB()
 	slot := a.ledgerState.Tip().Point.Slot
@@ -167,10 +168,10 @@ func (a *NodeAdapter) mempoolDeposit(
 	defer txn.Release()
 	epoch, err := db.GetEpochBySlot(slot, txn)
 	if err != nil {
-		return 0, fmt.Errorf("get epoch for slot %d: %w", slot, err)
+		return nil, fmt.Errorf("get epoch for slot %d: %w", slot, err)
 	}
 	if epoch == nil {
-		return 0, nil
+		return new(big.Int), nil
 	}
 	// Every stored row is at or before the tip, so all of them precede a
 	// transaction that has not been included yet.
@@ -349,7 +350,7 @@ func (a *NodeAdapter) MempoolTransaction(
 		}
 	}
 	var invalidBefore, invalidHereafter *string
-	if v := tx.ValidityIntervalStart(); v != 0 {
+	if v, ok := lcommon.TransactionValidityIntervalLowerBound(tx); ok {
 		encoded := strconv.FormatUint(v, 10)
 		invalidBefore = &encoded
 	}
@@ -382,7 +383,7 @@ func (a *NodeAdapter) MempoolTransaction(
 			Hash:               tx.Hash().String(),
 			OutputAmount:       aggregateTransactionOutputAmount(outputUtxos),
 			Fees:               tx.Fee().String(),
-			Deposit:            strconv.FormatUint(deposit, 10),
+			Deposit:            deposit.String(),
 			Size:               len(entry.Cbor),
 			InvalidBefore:      invalidBefore,
 			InvalidHereafter:   invalidHereafter,

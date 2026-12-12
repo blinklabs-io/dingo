@@ -5259,7 +5259,9 @@ func (a *NodeAdapter) Transaction(
 	}
 
 	var invalidBefore *string
-	if v := decodedTx.ValidityIntervalStart(); v != 0 {
+	if v, ok := lcommon.TransactionValidityIntervalLowerBound(
+		decodedTx,
+	); ok {
 		ret := strconv.FormatUint(v, 10)
 		invalidBefore = &ret
 	}
@@ -5307,7 +5309,7 @@ func (a *NodeAdapter) Transaction(
 		Index:              tx.BlockIndex,
 		OutputAmount:       outputAmount,
 		Fees:               strconv.FormatUint(uint64(fees), 10),
-		Deposit:            strconv.FormatUint(deposit, 10),
+		Deposit:            deposit.String(),
 		TreasuryDonation:   bigIntString(decodedTx.Donation()),
 		Size:               size,
 		UtxoCount:          utxoCount,
@@ -7286,7 +7288,7 @@ func (a *NodeAdapter) transactionDeposit(
 	eraID uint,
 	slot uint64,
 	earlierInBlock []lcommon.Transaction,
-) (uint64, error) {
+) (*big.Int, error) {
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
@@ -7315,9 +7317,11 @@ func bodiesAppliedBefore(
 	return append(ret, levels[:len(levels)-1]...)
 }
 
-// transactionDepositFrom prices the deposits of tx under the rules of era
-// eraID, an era ID rather than a block type, with the protocol parameters
-// stored in db. pools is the pool registration state tx is validated against.
+// transactionDepositFrom nets the deposits tx pays against the refunds it
+// collects, under the rules of era eraID, an era ID rather than a block type,
+// with the protocol parameters stored in db. pools is the pool registration
+// state tx is validated against. The result is negative when the refunds
+// exceed the deposits.
 func (a *NodeAdapter) transactionDepositFrom(
 	db *database.Database,
 	ctx context.Context,
@@ -7325,33 +7329,78 @@ func (a *NodeAdapter) transactionDepositFrom(
 	eraID uint,
 	slot uint64,
 	pools *poolStateBefore,
-) (uint64, error) {
+) (*big.Int, error) {
 	era := eras.GetEraById(eraID)
 	if era == nil || era.CertDepositFunc == nil {
-		return 0, nil
+		return new(big.Int), nil
 	}
 	// A transaction that fails phase-2 validation applies only its
 	// collateral: the ledger stages none of its certificates and charges no
 	// deposit.
 	if !tx.IsValid() {
-		return 0, nil
+		return new(big.Int), nil
 	}
 	pparams, err := a.protocolParamsForSlotFrom(db, ctx, slot)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var total uint64
+	keyDeposit, err := era.CertDepositFunc(
+		&lcommon.StakeRegistrationCertificate{}, pparams,
+	)
+	if err != nil {
+		if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
+			return new(big.Int), nil
+		}
+		return nil, err
+	}
+	stake := &stakeDepositsBefore{
+		state:      pools,
+		keyDeposit: keyDeposit,
+		deposits:   make(map[stakeDepositKey]*uint64),
+	}
+	if err := stake.replay(era, pparams); err != nil {
+		if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
+			return new(big.Int), nil
+		}
+		return nil, err
+	}
+	total := new(big.Int)
+	for _, proposal := range tx.ProposalProcedures() {
+		total.Add(total, new(big.Int).SetUint64(proposal.Deposit()))
+	}
 	// The ledger charges a pool registration's deposit at most once per pool
 	// in a transaction, and only when the pool is not registered before it;
 	// re-registering a registered pool updates its parameters for free.
 	seenPools := make(map[lcommon.PoolKeyHash]struct{})
 	for _, cert := range tx.Certificates() {
+		// A pool retirement refunds its deposit at the epoch boundary that
+		// reaps the pool, not in the transaction.
+		switch c := cert.(type) {
+		case *lcommon.StakeDeregistrationCertificate:
+			refund, err := stake.held(c.StakeCredential)
+			if err != nil {
+				return nil, err
+			}
+			stake.set(c.StakeCredential, nil)
+			total.Sub(total, new(big.Int).SetUint64(refund))
+			continue
+		case *lcommon.DeregistrationCertificate:
+			stake.set(c.StakeCredential, nil)
+			total.Sub(total, new(big.Int).SetUint64(c.Amount))
+			continue
+		case *lcommon.DeregistrationDrepCertificate:
+			total.Sub(total, new(big.Int).SetUint64(c.Amount))
+			continue
+		}
 		deposit, err := era.CertDepositFunc(cert, pparams)
 		if err != nil {
 			if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
-				return 0, nil
+				return new(big.Int), nil
 			}
-			return 0, err
+			return nil, err
+		}
+		if cred, ok := stakeRegistrationCredential(cert); ok {
+			stake.set(cred, &deposit)
 		}
 		if reg, ok := cert.(*lcommon.PoolRegistrationCertificate); ok &&
 			deposit > 0 {
@@ -7363,7 +7412,7 @@ func (a *NodeAdapter) transactionDepositFrom(
 				pools, pools.slot, reg.Operator,
 			)
 			if err != nil {
-				return 0, fmt.Errorf(
+				return nil, fmt.Errorf(
 					"pool %x registration deposit: %w",
 					reg.Operator.Bytes(),
 					err,
@@ -7373,9 +7422,156 @@ func (a *NodeAdapter) transactionDepositFrom(
 				continue
 			}
 		}
-		total += deposit
+		total.Add(total, new(big.Int).SetUint64(deposit))
 	}
 	return total, nil
+}
+
+// stakeDepositKey identifies a stake credential.
+type stakeDepositKey struct {
+	credType uint
+	hash     lcommon.CredentialHash
+}
+
+// stakeDepositsBefore resolves the refund of a legacy stake deregistration
+// as gouroboros' conwayValueConservationDeposits prices it: the deposit the
+// credential's live registration paid, the key deposit when that was not
+// recorded, and nothing for a credential that is not registered. It reads the
+// stored registration history before state.storedBefore, then the
+// certificates of state.preceding and of the transaction's own earlier
+// certificates, which deposits records.
+type stakeDepositsBefore struct {
+	state      *poolStateBefore
+	keyDeposit uint64
+	// deposits maps a credential certificates in the block have touched to
+	// the deposit its registration paid, or to nil once deregistered.
+	deposits map[stakeDepositKey]*uint64
+}
+
+func stakeDepositKeyOf(cred lcommon.Credential) stakeDepositKey {
+	return stakeDepositKey{credType: cred.CredType, hash: cred.Credential}
+}
+
+func (s *stakeDepositsBefore) set(cred lcommon.Credential, deposit *uint64) {
+	s.deposits[stakeDepositKeyOf(cred)] = deposit
+}
+
+// stakeRegistrationCredential returns the credential a certificate registers,
+// for the certificates that pay a key deposit.
+func stakeRegistrationCredential(
+	cert lcommon.Certificate,
+) (lcommon.Credential, bool) {
+	switch c := cert.(type) {
+	case *lcommon.StakeRegistrationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.RegistrationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.StakeRegistrationDelegationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.StakeVoteRegistrationDelegationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.VoteRegistrationDelegationCertificate:
+		return c.StakeCredential, true
+	}
+	return lcommon.Credential{}, false
+}
+
+// replay applies the stake registrations and deregistrations of the bodies
+// applied before the transaction. They share its block, so the deposit a
+// registration among them paid is the one era prices under pparams.
+func (s *stakeDepositsBefore) replay(
+	era *eras.EraDesc,
+	pparams lcommon.ProtocolParameters,
+) error {
+	for _, body := range s.state.preceding {
+		if !body.IsValid() {
+			continue
+		}
+		for _, cert := range body.Certificates() {
+			switch c := cert.(type) {
+			case *lcommon.StakeDeregistrationCertificate:
+				s.set(c.StakeCredential, nil)
+				continue
+			case *lcommon.DeregistrationCertificate:
+				s.set(c.StakeCredential, nil)
+				continue
+			}
+			cred, ok := stakeRegistrationCredential(cert)
+			if !ok {
+				continue
+			}
+			deposit, err := era.CertDepositFunc(cert, pparams)
+			if err != nil {
+				return err
+			}
+			s.set(cred, &deposit)
+		}
+	}
+	return nil
+}
+
+// held returns the refund a legacy stake deregistration of cred collects.
+func (s *stakeDepositsBefore) held(cred lcommon.Credential) (uint64, error) {
+	if deposit, ok := s.deposits[stakeDepositKeyOf(cred)]; ok {
+		if deposit == nil {
+			return 0, nil
+		}
+		return *deposit, nil
+	}
+	registered, deposit, err := s.stored(cred)
+	if err != nil {
+		return 0, fmt.Errorf(
+			"stake credential %s deposit: %w",
+			cred.Hash().String(),
+			err,
+		)
+	}
+	if !registered {
+		return 0, nil
+	}
+	if deposit == nil {
+		return s.keyDeposit, nil
+	}
+	return *deposit, nil
+}
+
+// stored reports whether cred is registered in the stored rows before
+// state.storedBefore, and the deposit its registration recorded, choosing
+// between the newest registration certificate and the snapshot import
+// baseline as ledger.stakeRegistrationAsOf does.
+func (s *stakeDepositsBefore) stored(
+	cred lcommon.Credential,
+) (bool, *uint64, error) {
+	if s.state.storedBefore == 0 {
+		return false, nil, nil
+	}
+	credentialTag, err := models.CredentialTagFromUint(cred.CredType)
+	if err != nil {
+		return false, nil, err
+	}
+	at := min(s.state.storedBefore-1, uint64(math.MaxInt64))
+	latest, err := s.state.db.GetLatestAccountRegistrationAtOrBefore(
+		s.state.ctx, credentialTag, cred.Credential[:], at, s.state.txn,
+	)
+	if err != nil {
+		return false, nil, err
+	}
+	imported, err := s.state.db.GetAccountImportRegistrationByCredential(
+		s.state.ctx, credentialTag, cred.Credential[:], s.state.txn,
+	)
+	if err != nil {
+		return false, nil, err
+	}
+	switch {
+	case imported != nil && imported.AddedSlot <= at &&
+		(latest == nil || imported.AddedSlot > latest.AddedSlot ||
+			(imported.AddedSlot == latest.AddedSlot &&
+				latest.Action == "registered")):
+		return true, imported.Deposit, nil
+	case latest != nil && latest.Action == "registered":
+		return true, latest.Deposit, nil
+	}
+	return false, nil, nil
 }
 
 // poolStateBefore is the pool registration state immediately before a
