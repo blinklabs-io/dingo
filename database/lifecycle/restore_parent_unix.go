@@ -18,6 +18,9 @@ package lifecycle
 
 import (
 	"fmt"
+	"io/fs"
+	"os"
+	"syscall"
 )
 
 func validateRestoreWorkParent(path string) error {
@@ -26,4 +29,19 @@ func validateRestoreWorkParent(path string) error {
 		return fmt.Errorf("validate restore work parent %q: %w", path, err)
 	}
 	return nil
+}
+
+// restoreEntryOwnedByCurrentUser reports whether the entry belongs to the
+// effective user. A shared work parent lets other users create entries with
+// restore work-directory names; those are never this process's to open or
+// delete.
+func restoreEntryOwnedByCurrentUser(info fs.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int64(stat.Uid) == int64(os.Geteuid())
+}
+
+// requireTrustedRestoreDirOwner refuses a restore directory owned by neither
+// the effective user nor root.
+func requireTrustedRestoreDirOwner(path string, info fs.FileInfo) error {
+	return requireTrustedSnapshotOwner(path, info)
 }

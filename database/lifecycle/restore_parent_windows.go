@@ -31,3 +31,13 @@ func validateRestoreWorkParent(path string) error {
 	}
 	return nil
 }
+
+// restoreEntryOwnedByCurrentUser always reports true: Windows ownership is
+// ACL based and the work parent is private to the user's profile.
+func restoreEntryOwnedByCurrentUser(os.FileInfo) bool {
+	return true
+}
+
+func requireTrustedRestoreDirOwner(string, os.FileInfo) error {
+	return nil
+}
