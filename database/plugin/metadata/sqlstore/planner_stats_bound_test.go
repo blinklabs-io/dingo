@@ -226,7 +226,7 @@ type cancelOnAnalyze struct {
 func (c cancelOnAnalyze) ExecContext(
 	ctx context.Context, query string, args ...any,
 ) (sql.Result, error) {
-	if query == "ANALYZE" {
+	if query == "ANALYZE main.sqlite_schema" {
 		c.cancel()
 		return nil, context.Canceled
 	}

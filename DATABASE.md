@@ -188,9 +188,27 @@ outputs as before -- from taking an id below a queued one.
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
 indexes by shape alone. `Store.OptimizePlannerStatsContext` runs a
-bounded `ANALYZE` (`analysis_limit` of 1000 rows per index, the connection's own
-limit restored afterwards) on the write connection, outside any transaction, at startup,
-and after each epoch rollover commits. There is no timer between rollovers. An
+bounded sample analysis on the write connection, outside the caller's transaction,
+at startup and after each epoch rollover commits. SQLite's `analysis_limit`
+does not bound preliminary B-tree counts. Databases of at most 4 MiB retain
+native analysis of the main schema under a write lock, with the byte cap
+rechecked after locking. Attached databases are not included.
+Larger databases instead copy at most
+1000 rows (and approximately 16 MiB of values) per rowid table into an in-memory
+database with the original table and index definitions. Row counts use SQLite's
+physical B-tree estimate: the first leaf's cell count multiplied by ancestor
+fanout, read through `sqlite_dbpage` in at most 20 page lookups per object.
+Skipped AUTOINCREMENT values and deleted rowids are not counted as rows.
+Prefix estimates combine sampled distinct-value frequencies with up to eight
+covered-index group probes per prefix, each limited to 1024 entries. A partial
+index missed by the table sample still receives its physical cardinality and
+bounded group probes; unresolved prefix counts remain conservative. Expression
+keys use native analysis of the bounded scratch rows, preserving expression
+and collation semantics; repeated prefix averages scale conservatively while
+prefixes unique across multiple sampled rows remain at one. Singleton and
+unsampled expression indexes conservatively use one group. Statistics publish in one savepoint, stale STAT4 samples are dropped, and explicit full
+`ANALYZE` is unchanged. A smaller existing connection analysis limit also limits
+the row sample and is restored afterwards. There is no timer between rollovers. An
 epoch pass is skipped until some table's highest rowid (`MAX(rowid)`, one
 b-tree descent per table) has grown by 25%, and by at least 1000 rows, since the
 last completed pass, because a pass re-analyzes every table and holds the only
@@ -207,8 +225,7 @@ other planner-statistics passes but not WAL checkpoints, which keep the WAL boun
 it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
 in its row count, leaving a steadily growing table with stale statistics. The
-pass holds one write connection throughout, because `analysis_limit` is per
-connection.
+pass holds one write connection throughout to publish the statistics atomically.
 
 The IndexerDB catches up from genesis behind a ledger already at its tip, so
 its tables grow by orders of magnitude with no epoch rollover to refresh their
@@ -218,9 +235,10 @@ catch-up pass. It is gated on growth like an epoch pass, measured from the last
 pass of either kind, and it runs no full `ANALYZE`: a full pass holds the write
 connection, and on a catch-up IndexerDB of a few gigabytes each took minutes,
 long enough to stall the writer for most of the catch-up. For each
-table that grew past its statistics it multiplies the `sqlite_stat1` entry
-counts by the table's highest rowid over its largest recorded entry count, so
-a partial index keeps its share. It scales by the same factor the average
+table or index that grew past its statistics, it scales the `sqlite_stat1`
+entry count to its current physical B-tree estimate. Highest rowids trigger
+maintenance but are not row counts; each partial index uses its own estimate.
+It scales by the same factor the average
 rows per value of an index prefix that held between 2 and 16 distinct values
 when analyzed, such as `account.active`, since such a column keeps its few
 values as the table grows; it keeps every other average, including that of a
