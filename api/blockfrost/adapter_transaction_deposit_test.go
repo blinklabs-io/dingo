@@ -564,7 +564,7 @@ func TestNodeAdapterTransactionPoolDepositReplaysSubTransactions(
 				blockSlot, tc.earlier,
 			)
 			require.NoError(t, err)
-			require.Zero(t, got.Sign())
+			require.Equal(t, "0", got.String())
 		})
 	}
 }
