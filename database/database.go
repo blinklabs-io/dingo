@@ -788,7 +788,11 @@ func New(
 	if err := db.initImmutable(); err != nil {
 		return db, err
 	}
-	db.RegisterDiskSizeSource("immutable", db.immutableDiskSize)
+	// An IndexerDB reads blocks through the ledger database and keeps no
+	// ImmutableDB of its own.
+	if !db.isIndexer() {
+		db.RegisterDiskSizeSource("immutable", db.immutableDiskSize)
+	}
 	if err := db.init(ctx); err != nil {
 		// Database is available for recovery, so return it with error
 		return db, err

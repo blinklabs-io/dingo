@@ -107,3 +107,22 @@ func TestImmutableStoreSizeIsZeroWithoutChunks(t *testing.T) {
 	require.True(t, ok, "no store=immutable series")
 	require.Zero(t, got)
 }
+
+// TestIndexerHasNoImmutableStoreSize keeps store="immutable" off an IndexerDB,
+// which reads blocks through the ledger database and has no ImmutableDB.
+func TestIndexerHasNoImmutableStoreSize(t *testing.T) {
+	t.Parallel()
+	consensus, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbtest.CloseDatabase(consensus) })
+	reg := prometheus.NewRegistry()
+	_, err = dbtest.NewIndexerDatabase(
+		t, consensus, dbtest.IndexerOptions{PromRegistry: reg},
+	)
+	require.NoError(t, err)
+	got := sizeSeries(t, reg)
+	require.Contains(t, got, "blob", "the indexer registers its size series")
+	require.NotContains(t, got, "immutable")
+}
