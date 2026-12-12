@@ -94,7 +94,6 @@ var logURIConfigFields = []string{
 	"BarkBaseUrl",
 	"BarkBlockDownloadHosts",
 	"DatabaseLifecycle.SnapshotCloudDestination",
-	"KoiosParity.BaseURL",
 	"Mithril.AggregatorURL",
 	"Mithril.Server.ArtifactStore",
 	"Mithril.Server.PublicBaseURL",
@@ -116,8 +115,12 @@ var logEventSourcesConfigFields = []string{
 	"BarkEventSources",
 }
 
+// logURLOrPathConfigFields are Config field paths holding an HTTP(S) URL whose
+// userinfo is removed whole, because its username can itself be the
+// credential, or a filesystem path that is rendered as is.
 var logURLOrPathConfigFields = []string{
 	"ImmutableDbPath",
+	"KoiosParity.BaseURL",
 }
 
 // logProviderConfigFields are Config field paths holding a plugin
@@ -706,7 +709,7 @@ func eventSourcesValue(v reflect.Value) slog.Value {
 		attrs = append(attrs, slog.Group(
 			strconv.Itoa(i),
 			"name", src.Name,
-			"url", redactURICredentials(src.URL),
+			"url", redactURLCredentialsOrPath(src.URL),
 			"eventTypes", src.EventTypes,
 			"originNodeIds", src.OriginNodeIDs,
 		))
@@ -1116,12 +1119,16 @@ func skipParamSpace(s string, i int) int {
 // and the schemeless MySQL DSN form "user:password@tcp(host:3306)/db".
 func redactURIUserinfo(s string) string {
 	start := 0
+	end := len(s)
 	if i := strings.Index(s, "://"); i >= 0 {
 		start = i + len("://")
-	}
-	end := len(s)
-	if i := strings.IndexAny(s[start:], "/?#"); i >= 0 {
-		end = start + i
+		if j := strings.IndexAny(s[start:], "/?#"); j >= 0 {
+			end = start + j
+		}
+	} else if j := strings.LastIndex(s, "/"); j >= 0 {
+		// A schemeless MySQL DSN may carry '/' in its password; the
+		// database name follows the last '/'.
+		end = j
 	}
 	at := strings.LastIndex(s[start:end], "@")
 	if at < 0 {

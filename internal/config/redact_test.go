@@ -1188,8 +1188,8 @@ func TestClassedValueURIShapeFailsClosed(t *testing.T) {
 func TestKoiosParityBaseURLIsRedactedAsURI(t *testing.T) {
 	t.Parallel()
 
-	if !slices.Contains(logURIConfigFields, "KoiosParity.BaseURL") {
-		t.Fatal("KoiosParity.BaseURL must be classified as a URI field")
+	if !slices.Contains(logURLOrPathConfigFields, "KoiosParity.BaseURL") {
+		t.Fatal("KoiosParity.BaseURL must be classified as a URL field")
 	}
 	if slices.Contains(logPlainConfigFields, "KoiosParity.BaseURL") {
 		t.Fatal("KoiosParity.BaseURL must not also be a plain field")
@@ -1263,5 +1263,65 @@ func TestRedactCredentialsInText(t *testing.T) {
 				require.Equal(t, tt.want, got)
 			}
 		})
+	}
+}
+
+func TestRedactSchemelessMySQLDSNWithSlashInPassword(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct{ name, in, want string }{
+		{
+			name: "slash in password",
+			in:   "dingo:SENTINEL/PASS@tcp(db.example:3306)/dingo",
+			want: "dingo:" + redactedPlaceholder +
+				"@tcp(db.example:3306)/dingo",
+		},
+		{
+			name: "slash in password with params",
+			in:   "dingo:SENTINEL/PA/SS@tcp(db.example:3306)/dingo?parseTime=true",
+			want: "dingo:" + redactedPlaceholder +
+				"@tcp(db.example:3306)/dingo?parseTime=true",
+		},
+		{
+			name: "no slash is unchanged in shape",
+			in:   "dingo:SENTINEL@tcp(db.example:3306)/dingo",
+			want: "dingo:" + redactedPlaceholder +
+				"@tcp(db.example:3306)/dingo",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := redactURICredentials(tc.in); got != tc.want {
+				t.Errorf("redactURICredentials(%q) = %q, want %q",
+					tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigLogValueOmitsHTTPUsernameCredentials(t *testing.T) {
+	t.Parallel()
+
+	cfg := Config{
+		BarkEventSources: []BarkEventSource{{
+			Name: "relay",
+			URL:  "https://SENTINEL-EVENT-USER@relay.example:9090",
+		}},
+	}
+	cfg.KoiosParity.BaseURL = "https://SENTINEL-KOIOS-USER@koios.example/api/v1"
+	rendered := fmt.Sprint(cfg.LogValue())
+	for _, secret := range []string{
+		"SENTINEL-KOIOS-USER", "SENTINEL-EVENT-USER",
+	} {
+		if strings.Contains(rendered, secret) {
+			t.Errorf("config log leaks %s: %s", secret, rendered)
+		}
+	}
+	for _, host := range []string{"koios.example", "relay.example"} {
+		if !strings.Contains(rendered, host) {
+			t.Errorf("config log dropped host %s: %s", host, rendered)
+		}
 	}
 }
