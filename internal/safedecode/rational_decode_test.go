@@ -62,6 +62,39 @@ func TestDecodersRefuseWideRationalsBeforeDecoding(t *testing.T) {
 	})
 }
 
+// transactionWithGuards is a four-element transaction whose body carries
+// guards under key 14 and margin under key 22, a key earlier eras share, so
+// only the guards can make era detection try the Dijkstra decoder.
+func transactionWithGuards(guards, margin []byte) []byte {
+	out := []byte{0x84, 0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x0e}
+	out = append(out, guards...)
+	out = append(out, 0x16)
+	out = append(out, margin...)
+	return append(out, 0xa0, 0xf5, 0xf6)
+}
+
+// Guards given as credentials exist only in Dijkstra, so detection tries the
+// Dijkstra decoder on them and the wide rational is refused first. Guards
+// given as key hashes are also valid Conway required signers, which detection
+// prefers, so the wider Conway range still applies.
+func TestTransactionTypeRefusesWideRationalBesideCredentialGuards(t *testing.T) {
+	t.Parallel()
+	hash := append([]byte{0x58, 0x1c}, bytes.Repeat([]byte{0x07}, 28)...)
+	credentialGuards := append([]byte{0x81, 0x82, 0x00}, hash...)
+	keyHashGuards := append([]byte{0x81}, hash...)
+	wide := rational([]byte{0x01}, bignum(safedecode.Word64Bytes+1))
+
+	_, err := safedecode.TransactionType(
+		transactionWithGuards(credentialGuards, wide),
+	)
+	require.ErrorIs(t, err, safedecode.ErrOversizedRational)
+
+	_, err = safedecode.TransactionType(
+		transactionWithGuards(keyHashGuards, wide),
+	)
+	require.NotErrorIs(t, err, safedecode.ErrOversizedRational)
+}
+
 // A component that fits a Word64 is not refused by the precheck, and a
 // Conway transaction keeps the wider range its own rules allow.
 func TestDecodersAdmitRationalsWithinLimit(t *testing.T) {
@@ -76,7 +109,6 @@ func TestDecodersAdmitRationalsWithinLimit(t *testing.T) {
 	require.NotErrorIs(t, err, safedecode.ErrOversizedRational)
 	_, err = safedecode.DijkstraBlockTransaction(atLimit)
 	require.NotErrorIs(t, err, safedecode.ErrOversizedRational)
-
 }
 
 // A Conway transaction may carry a rational whose components are wider than a
