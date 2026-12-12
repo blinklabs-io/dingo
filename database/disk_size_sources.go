@@ -22,9 +22,10 @@ import (
 )
 
 // immutableDiskSize is the bytes of the chunk, primary, secondary and archive
-// files in the ImmutableDB's directory. It lists that one directory instead
-// of walking it and takes no database lock. It is 0 without an ImmutableDB or
-// before its directory exists.
+// files in the ImmutableDB's local directory; a provider that publishes chunks
+// elsewhere keeps only its staged files there. It lists that one directory
+// instead of walking it and takes no database lock. It is 0 without an
+// ImmutableDB or before its directory exists.
 func (d *Database) immutableDiskSize() (int64, error) {
 	if d.immutableDB == nil {
 		return 0, nil
