@@ -27,13 +27,14 @@ import (
 // MultiHostName unless the parsed type is stored with it.
 func TestPoolImportModelsKeepsRelayType(t *testing.T) {
 	t.Parallel()
+	port := uint16(3001)
 	pool := ParsedPool{
 		PoolKeyHash: make([]byte, lcommon.Blake2b224Size),
 		VrfKeyHash:  make([]byte, lcommon.Blake2b256Size),
 		Relays: []ParsedRelay{
 			{Type: lcommon.PoolRelayTypeSingleHostName, Hostname: "single.example"},
 			{Type: lcommon.PoolRelayTypeMultiHostName, Hostname: "multi.example"},
-			{Type: lcommon.PoolRelayTypeSingleHostAddress, Port: 3001, IPv4: []byte{10, 0, 0, 1}},
+			{Type: lcommon.PoolRelayTypeSingleHostAddress, Port: &port, IPv4: []byte{10, 0, 0, 1}},
 		},
 	}
 	_, reg := poolImportModels(pool, 1)
@@ -54,13 +55,13 @@ func TestPoolImportModelsKeepsRelayType(t *testing.T) {
 // same empty name rather than being rejected for a missing hostname.
 func TestPoolImportModelsEmptyRelayHostname(t *testing.T) {
 	t.Parallel()
-	port := uint32(3001)
+	port := uint16(3001)
 	pool := ParsedPool{
 		PoolKeyHash: make([]byte, lcommon.Blake2b224Size),
 		VrfKeyHash:  make([]byte, lcommon.Blake2b256Size),
 		Relays: []ParsedRelay{
 			{Type: lcommon.PoolRelayTypeSingleHostName},
-			{Type: lcommon.PoolRelayTypeSingleHostName, Port: uint16(port)},
+			{Type: lcommon.PoolRelayTypeSingleHostName, Port: &port},
 			{Type: lcommon.PoolRelayTypeMultiHostName},
 		},
 	}

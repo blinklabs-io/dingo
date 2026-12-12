@@ -23,11 +23,13 @@ import (
 	"math"
 	"slices"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
 // Index body kinds. A live UTxO set that keeps an output index files each
@@ -162,17 +164,19 @@ type overlayRow struct {
 
 // scanLive calls fn for the live outputs found under any of bodies, or for
 // every live output when all is set, each once in ascending reference order
-// after the output after, until fn returns true. It reads the set as an
-// unpinned reader does: the set's applied state with the changes of every
-// committed transaction not yet applied over it, so an output spent by such
-// a transaction is not returned and one it created is.
+// after the output after, until fn returns true. It reads the set as txn
+// does. A nil txn reads it unpinned: the set's applied state with the changes
+// of every committed transaction not yet applied over it, so an output spent
+// by such a transaction is not returned and one it created is. A pinned txn
+// reads its pin's snapshot under the batches committed at the pin.
 func (ls *LedgerState) scanLive(
+	txn ledgerdb.Txn,
 	bodies [][]byte,
 	all bool,
 	after *models.UtxoId,
 	fn func(models.Utxo) (bool, error),
 ) error {
-	idx, ok := ls.readSet(nil).(UtxoSetIndex)
+	idx, ok := ls.readSet(txn).(UtxoSetIndex)
 	if !ok {
 		return fmt.Errorf("%w: the live UTxO set keeps no output index", ErrUtxoSetUnserved)
 	}
@@ -189,7 +193,7 @@ func (ls *LedgerState) scanLive(
 	// The overlay is taken before the set is read, so a batch applied in
 	// between is seen in both and read once, from the overlay.
 	ls.utxoSetApplyMu.RLock()
-	batches := ls.utxoSetBatchesSeenBy(nil, nil)
+	batches := ls.utxoSetBatchesSeenBy(ls.pinOf(txn), nil)
 	overlay := make(map[utxoref.Key]utxoSetOverlayEntry)
 	ls.utxoSetMu.Lock()
 	for _, b := range batches {
@@ -292,6 +296,18 @@ func overlayAfter(k utxoref.Key, after *models.UtxoId) bool {
 	return compareUtxoKeys(k, utxoSetKey(after.Hash, after.Idx)) > 0
 }
 
+// addIndexBody appends body to bodies unless it is there already. Distinct
+// addresses can share a body, base addresses with one payment credential, and
+// an indexed read opens a cursor over the rows of every body it is given.
+func addIndexBody(bodies [][]byte, body []byte) [][]byte {
+	if slices.ContainsFunc(bodies, func(b []byte) bool {
+		return bytes.Equal(b, body)
+	}) {
+		return bodies
+	}
+	return append(bodies, body)
+}
+
 func hasAnyBody(have, want [][]byte) bool {
 	for _, h := range have {
 		for _, w := range want {
@@ -313,6 +329,41 @@ func hasAnyBody(have, want [][]byte) bool {
 // set's outputs in reference order, bounded the same way.
 func (ls *LedgerState) UtxosByAddressBoundedPage(
 	ctx context.Context,
+	q *models.UtxoWithOrderingQuery,
+	maxCandidates int,
+	maxBytes int64,
+) (models.UtxoAddressPage, error) {
+	return ls.utxosByAddressBoundedPage(ctx, nil, q, maxCandidates, maxBytes)
+}
+
+// UtxosByAddressBoundedPageAtTip is UtxosByAddressBoundedPage that also
+// returns the ledger tip of the state the page was read from, as
+// UtxosByRefsBounded does.
+func (ls *LedgerState) UtxosByAddressBoundedPageAtTip(
+	ctx context.Context,
+	q *models.UtxoWithOrderingQuery,
+	maxCandidates int,
+	maxBytes int64,
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	var page models.UtxoAddressPage
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		page, err = ls.utxosByAddressBoundedPage(
+			ctx, txn, q, maxCandidates, maxBytes,
+		)
+		return err
+	})
+	if err != nil {
+		return page, ochainsync.Tip{}, err
+	}
+	return page, tip, nil
+}
+
+// utxosByAddressBoundedPage is UtxosByAddressBoundedPage as txn sees the live
+// set; a nil txn reads it unpinned.
+func (ls *LedgerState) utxosByAddressBoundedPage(
+	ctx context.Context,
+	txn ledgerdb.Txn,
 	q *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
@@ -349,7 +400,7 @@ func (ls *LedgerState) UtxosByAddressBoundedPage(
 			if err != nil {
 				return page, err
 			}
-			bodies = append(bodies, body)
+			bodies = addIndexBody(bodies, body)
 		}
 	}
 	var after *models.UtxoId
@@ -362,7 +413,7 @@ func (ls *LedgerState) UtxosByAddressBoundedPage(
 	var retained int64
 	stopped := false
 	err := ls.scanLive(
-		bodies, q.MatchAllAddresses, after,
+		txn, bodies, q.MatchAllAddresses, after,
 		func(u models.Utxo) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return true, err
@@ -516,7 +567,7 @@ func (ls *LedgerState) InlineDatums(
 		}
 		body := indexBody(utxoIndexDatum, hash)
 		err := ls.scanLive(
-			[][]byte{body}, false, nil,
+			nil, [][]byte{body}, false, nil,
 			func(u models.Utxo) (bool, error) {
 				out, err := u.Decode()
 				if err != nil {

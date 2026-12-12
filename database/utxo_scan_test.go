@@ -252,7 +252,9 @@ func TestUtxosByAddressBoundedPageAppliesOutputFilter(t *testing.T) {
 		var got []string
 		for pages := 0; ; pages++ {
 			require.Less(t, pages, 20, "paging did not end")
-			page, err := f.db.UtxosByAddressBoundedPage(t.Context(), q, 3, 0)
+			page, err := f.db.UtxosByAddressBoundedPage(
+				t.Context(), q, 3, 0, nil,
+			)
 			require.NoError(t, err)
 			require.LessOrEqual(t, len(page.Utxos), q.Limit)
 			for i := range page.Utxos {

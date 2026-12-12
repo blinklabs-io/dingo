@@ -620,6 +620,8 @@ func (ls *LedgerState) queryBlock(ctx context.Context, query *olocalstatequery.B
 	switch q := query.Query.(type) {
 	case *olocalstatequery.HardForkQuery:
 		return ls.queryHardForkWithTransition(ctx, q, at, txn, transitionInfo)
+	case *olocalstatequery.AnytimeQuery:
+		return ls.queryAnytime(ctx, q, txn, transitionInfo)
 	case *olocalstatequery.ShelleyQuery:
 		return ls.queryShelley(ctx, q, at, txn, protocolVersion)
 	default:
@@ -862,13 +864,92 @@ type eraBoundData struct {
 	end any
 }
 
+// queryAnytime answers the hard-fork combinator's QueryAnytime, which asks
+// about one era whatever the current one is.
+func (ls *LedgerState) queryAnytime(
+	ctx context.Context,
+	query *olocalstatequery.AnytimeQuery,
+	txn ledgerdb.Txn,
+	transitionInfo *hardfork.TransitionInfo,
+) (any, error) {
+	switch q := query.Query.(type) {
+	case *olocalstatequery.AnytimeEraStartQuery:
+		return ls.queryEraStart(ctx, query.Era, txn, transitionInfo)
+	default:
+		return nil, fmt.Errorf("unsupported query type: %T", q)
+	}
+}
+
+// queryEraStart answers GetEraStart, a Maybe Bound: Just the era's start, or
+// Nothing for an era the chain has not entered and whose start is not yet
+// known. Consensus encodes every Bound with its Peras round, which is zero
+// before the Peras era.
+func (ls *LedgerState) queryEraStart(
+	ctx context.Context,
+	era uint,
+	txn ledgerdb.Txn,
+	transitionInfo *hardfork.TransitionInfo,
+) (any, error) {
+	var acquired []hardfork.TransitionInfo
+	if transitionInfo != nil {
+		acquired = append(acquired, *transitionInfo)
+	}
+	perEra, currentIdx, err := ls.eraHistoryBounds(ctx, txn, acquired...)
+	if err != nil {
+		return nil, err
+	}
+	if era < uint(len(perEra)) && perEra[era].start != nil {
+		return []any{boundCBOR(perEra[era].start)}, nil
+	}
+	// An earlier era has a start, but this node may not hold its history,
+	// as below a ledger state import, and Nothing would claim it never began.
+	if era <= uint(currentIdx) { // #nosec G115 -- currentIdx is a slice index
+		return nil, fmt.Errorf(
+			"%w: start of era %d is not held", ErrHistoricalStateUnavailable, era,
+		)
+	}
+	return []any{}, nil
+}
+
 func (ls *LedgerState) queryHardForkEraHistory(
 	ctx context.Context,
 	txn ledgerdb.Txn,
 	acquiredTransition ...hardfork.TransitionInfo,
 ) (any, error) {
-	if err := ctx.Err(); err != nil {
+	perEra, _, err := ls.eraHistoryBounds(ctx, txn, acquiredTransition...)
+	if err != nil {
 		return nil, err
+	}
+	shape := ls.eraShape()
+	retData := make([]any, 0, len(perEra))
+	for i, data := range perEra {
+		entry := shape.Eras[i]
+		tmpParams := eraParamsCBOR(entry.Params)
+		if data.start == nil {
+			continue
+		}
+		end := data.end
+		if bound, ok := data.end.([]any); ok {
+			end = boundCBOR(bound)
+		}
+		retData = append(retData, []any{
+			boundCBOR(data.start), end, tmpParams,
+		})
+	}
+	return cbor.IndefLengthList(retData), nil
+}
+
+// eraHistoryBounds computes the bounds of each era up to the current one and,
+// when its transition is known, its successor, indexed by era position in the
+// shape. An era left with a nil start is not in the history. It also returns
+// the current era's position.
+func (ls *LedgerState) eraHistoryBounds(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	acquiredTransition ...hardfork.TransitionInfo,
+) ([]eraBoundData, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 
 	// Read the tip, current era, and transition info from the lock-free
@@ -886,12 +967,12 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		// forecast is captured by QueryView because it has no stored form.
 		tip, err := ls.ledgerDB().GetTip(txn)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		tipSlot = tip.Point.Slot
 		row, err := ls.snapshotEpoch(txn, QueryPoint{})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if row != nil {
 			currentEraId = row.EraId
@@ -900,11 +981,11 @@ func (ls *LedgerState) queryHardForkEraHistory(
 
 	shape := ls.eraShape()
 	if len(shape.Eras) == 0 {
-		return nil, errors.New("era history: shape unavailable")
+		return nil, 0, errors.New("era history: shape unavailable")
 	}
 	activeEras := ls.eraList()
 	if len(shape.Eras) != len(activeEras) {
-		return nil, fmt.Errorf(
+		return nil, 0, fmt.Errorf(
 			"era history: shape has %d eras, active era table has %d",
 			len(shape.Eras), len(activeEras),
 		)
@@ -912,7 +993,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 
 	currentIdx, ok := shape.EraIndex(currentEraId)
 	if !ok {
-		return nil, fmt.Errorf(
+		return nil, 0, fmt.Errorf(
 			"era history: current era %d is absent from shape",
 			currentEraId,
 		)
@@ -932,13 +1013,13 @@ func (ls *LedgerState) queryHardForkEraHistory(
 	// the transition epoch, so that every End equals the next era's Start.
 	allEpochs, dbErr := ls.ledgerDB().GetEpochs(txn)
 	if dbErr != nil {
-		return nil, dbErr
+		return nil, 0, dbErr
 	}
 	eraEpochs := make([][]models.Epoch, currentIdx+1)
 	for i, entry := range shape.Eras[:currentIdx+1] {
 		epochs, dbErr := ls.ledgerDB().GetEpochsByEra(entry.EraID, txn)
 		if dbErr != nil {
-			return nil, dbErr
+			return nil, 0, dbErr
 		}
 		eraEpochs[i] = epochs
 	}
@@ -986,7 +1067,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			uint64(lastEp.LengthInSlots),
 		)
 		if slotErr != nil {
-			return nil, fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"epoch %d (start=%d, length=%d): %w",
 				lastEp.EpochId, lastEp.StartSlot, lastEp.LengthInSlots, slotErr,
 			)
@@ -1008,7 +1089,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			}
 			transition, tErr := eraTransitionEpoch(shape, nil, before, next[0])
 			if tErr != nil {
-				return nil, tErr
+				return nil, 0, tErr
 			}
 			epPc := epochPicoseconds(lastEp.SlotLength, lastEp.LengthInSlots)
 			timespan.Add(timespan, new(big.Int).Mul(
@@ -1071,7 +1152,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 				lastEp.EpochId, eraDesc, txn,
 			)
 			if ppErr != nil {
-				return nil, fmt.Errorf(
+				return nil, 0, fmt.Errorf(
 					"getting pparams for epoch %d: %w", lastEp.EpochId, ppErr,
 				)
 			}
@@ -1080,7 +1161,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			}
 			ver, verErr := GetProtocolVersion(pp)
 			if verErr != nil {
-				return nil, fmt.Errorf(
+				return nil, 0, fmt.Errorf(
 					"extracting protocol version for epoch %d: %w",
 					lastEp.EpochId, verErr,
 				)
@@ -1108,14 +1189,14 @@ func (ls *LedgerState) queryHardForkEraHistory(
 			shape, perEra[currentIdx], currentIdx, tipSlot, transitionInfo,
 		)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		perEra[currentIdx].end = end
 
 		if hasKnownSuccessor {
 			boundedEnd, ok := end.([]any)
 			if !ok {
-				return nil, errors.New(
+				return nil, 0, errors.New(
 					"hardfork: known transition has unbounded current era",
 				)
 			}
@@ -1123,30 +1204,14 @@ func (ls *LedgerState) queryHardForkEraHistory(
 				shape, currentIdx+1, boundedEnd, tipSlot,
 			)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			perEra[currentIdx+1] = successor
 		}
 	}
 
 	fillZeroLengthEras(perEra[:currentIdx+1])
-
-	retData := make([]any, 0, len(perEra))
-	for i, data := range perEra {
-		entry := shape.Eras[i]
-		tmpParams := eraParamsCBOR(entry.Params)
-		if data.start == nil {
-			continue
-		}
-		var end any
-		if bound, ok := data.end.([]any); ok {
-			end = boundCBOR(bound)
-		}
-		retData = append(retData, []any{
-			boundCBOR(data.start), end, tmpParams,
-		})
-	}
-	return cbor.IndefLengthList(retData), nil
+	return perEra, currentIdx, nil
 }
 
 // boundCBOR encodes a [relTime, slot, epoch] bound as consensus serialises
@@ -1482,8 +1547,8 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // to move during the walk before this closed the gap -- confirmed live against
 // a real Preview cardano-node, every flagged row's own AddedSlot was strictly
 // after the pinned slot), ShelleyUtxoByAddressQuery
-// (queryShelleyUtxoByAddress, the same predicate and retention floor through
-// GetUtxosByAddressAsOf), ShelleyAccountStateQuery (queryShelleyAccountState,
+// (queryShelleyUtxoByAddress, the live UTxO set's view as of at, read through
+// its output index), ShelleyAccountStateQuery (queryShelleyAccountState,
 // the network_state row in effect at at.Slot), ShelleyStakeSnapshotsQuery
 // (queryShelleyStakeSnapshots, the mark/set/go rows of at's epoch, rejected
 // once the go snapshot leaves the pool-snapshot retention window, with the
@@ -1744,6 +1809,17 @@ func (ls *LedgerState) queryShelleyCbor(ctx context.Context, q *olocalstatequery
 			Number:  cbor.CborTagCbor,
 			Content: bounded.bareResult(),
 		}}, nil
+	}
+	// The snapshot handler answers with the bare snapshot, which the server
+	// wraps for the direct reply, so it is already GetCBOR's tag-24 content.
+	// The server's SRV-relay filter for NtC before v22 does not apply here:
+	// consensus encodes a GetCBOR result at the newest NtC version.
+	if snapshot, ok := inner.(olocalstatequery.LedgerPeerSnapshotResult); ok {
+		encoded, err := cbor.Encode(snapshot)
+		if err != nil {
+			return nil, err
+		}
+		return []any{cbor.Tag{Number: cbor.CborTagCbor, Content: encoded}}, nil
 	}
 	// A handler's []any{value} is the one-element era result wrapper of the
 	// direct reply; GetCBOR's tag-24 content is the bare result inside it,
@@ -2928,9 +3004,7 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	}
 	if view != nil {
 		defer view.Close()
-		utxos, err = utxosByAddressFrom(
-			addrs, 0, eachInView(view),
-		)
+		utxos, err = utxosByAddressInView(addrs, view)
 	} else if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
 	} else {

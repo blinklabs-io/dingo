@@ -55,11 +55,11 @@ func TestUtxosByRefsBoundedReadsTheSetAndEnforcesByteLimit(t *testing.T) {
 
 	// The first output is returned even when it alone exceeds the byte cap;
 	// adding another output past the cap fails without returning partial data.
-	got, err := ls.UtxosByRefsBounded(context.Background(), []models.UtxoId{first}, 1)
+	got, err := ls.utxosByRefsBounded(context.Background(), nil, []models.UtxoId{first}, 1)
 	require.NoError(t, err)
 	require.Equal(t, []models.Utxo{{TxId: first.Hash, OutputIdx: first.Idx, Cbor: firstCBOR}}, got)
-	_, err = ls.UtxosByRefsBounded(
-		context.Background(), []models.UtxoId{first, second}, int64(len(firstCBOR)+len(secondCBOR)-1),
+	_, err = ls.utxosByRefsBounded(
+		context.Background(), nil, []models.UtxoId{first, second}, int64(len(firstCBOR)+len(secondCBOR)-1),
 	)
 	require.True(t, errors.Is(err, database.ErrUtxoBytesExceeded), "got %v", err)
 }

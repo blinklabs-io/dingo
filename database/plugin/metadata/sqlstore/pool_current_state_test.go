@@ -253,14 +253,26 @@ func (w *poolCurrentWorkload) hashes() [][]byte {
 
 func (w *poolCurrentWorkload) effective(
 	fromHistory bool,
-	start, ended, snapshot uint64,
+	start, ended, snapshot, appliedSlot uint64,
 ) map[string]uint {
 	w.t.Helper()
-	fn := w.store.GetPoolRegistrationsEffectiveForEpoch
-	if fromHistory {
-		fn = w.store.getPoolRegistrationsEffectiveForEpochFromHistory
+	var regs []models.PoolRegistration
+	var err error
+	switch {
+	case fromHistory:
+		regs, err = w.store.getPoolRegistrationsEffectiveForEpochFromHistory(
+			w.pools, start, ended, snapshot, appliedSlot, nil,
+		)
+	case appliedSlot == noAppliedBound:
+		regs, err = w.store.GetPoolRegistrationsEffectiveForEpoch(
+			w.pools, start, ended, snapshot, nil,
+		)
+	default:
+		require.Equal(w.t, snapshot, appliedSlot)
+		regs, err = w.store.GetPoolRegistrationsAppliedEffectiveForEpoch(
+			w.pools, start, ended, snapshot, nil,
+		)
 	}
-	regs, err := fn(w.pools, start, ended, snapshot, nil)
 	require.NoError(w.t, err)
 	out := map[string]uint{}
 	for _, reg := range regs {
@@ -293,26 +305,53 @@ func (w *poolCurrentWorkload) check(step int, op string) {
 	endeds := func(start uint64) []uint64 {
 		return []uint64{0, start / 1000, start/1000 + 3}
 	}
-	snapshots := func(start uint64) []uint64 {
-		return []uint64{start + 700, math.MaxInt64}
+	// Each bound is a snapshot slot and an applied slot: noAppliedBound is
+	// GetPoolRegistrationsEffectiveForEpoch, an applied slot equal to the
+	// snapshot is GetPoolRegistrationsAppliedEffectiveForEpoch. The two
+	// entry points share their SQL, so successive starts alternate which
+	// snapshot bound takes the applied read rather than doubling the
+	// matrix; the closure tests cover the applied bound itself.
+	type bound struct{ snapshot, applied uint64 }
+	// The server dialects run this workload inside a package that is close
+	// to its test timeout, so there only the second start takes the applied
+	// read: that still runs the applied SQL on each engine.
+	server := w.store.dialect.Name() != "sqlite"
+	bounds := func(i int, start uint64) []bound {
+		window := bound{start + 700, noAppliedBound}
+		open := bound{math.MaxInt64, noAppliedBound}
+		if !server && i%2 == 0 {
+			open.applied = open.snapshot
+		}
+		if i%2 == 1 && (!server || i == 1) {
+			window.applied = window.snapshot
+			open.applied = noAppliedBound
+		}
+		return []bound{window, open}
 	}
 	if poolCurrentRaceBuild {
 		// The detector multiplies this SQL-only comparison about eighteen
-		// times and finds nothing in it: -race keeps the ended-epoch and
-		// snapshot bounds that decide a retirement and the window, one value
-		// of each, and the un-instrumented check job runs the full matrix.
+		// times and finds nothing in it: -race keeps the ended-epoch bound
+		// that decides a retirement and one snapshot and applied bound per
+		// start, taken in turn so both entry points and the applied bound
+		// still run, and the un-instrumented check job runs the full matrix.
 		endeds = func(start uint64) []uint64 { return []uint64{start/1000 + 3} }
-		snapshots = func(uint64) []uint64 { return []uint64{math.MaxInt64} }
 	}
-	for _, start := range starts {
+	for i, start := range starts {
+		bs := bounds(i, start)
+		if poolCurrentRaceBuild {
+			// Starts alternate the applied read, so taking a bound every
+			// second start still reaches all four snapshot and applied pairs.
+			bs = []bound{bs[(i/2)%len(bs)]}
+		}
 		for _, ended := range endeds(start) {
-			for _, snapshot := range snapshots(start) {
+			for _, b := range bs {
 				require.Equal(
 					w.t,
-					w.effective(true, start, ended, snapshot),
-					w.effective(false, start, ended, snapshot),
-					"step %d (%s): epochStart=%d ended=%d snapshot=%d",
-					step, op, start, ended, snapshot,
+					w.effective(true, start, ended, b.snapshot, b.applied),
+					w.effective(false, start, ended, b.snapshot, b.applied),
+					"step %d (%s): epochStart=%d ended=%d snapshot=%d"+
+						" applied=%d",
+					step, op, start, ended, b.snapshot, b.applied,
 				)
 			}
 		}

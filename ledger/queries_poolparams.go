@@ -241,7 +241,7 @@ func (ls *LedgerState) stakePoolParams(
 	for _, poolId := range poolIds {
 		keyHashes = append(keyHashes, lcommon.PoolKeyHash(poolId))
 	}
-	regs, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+	regs, err := ls.ledgerDB().GetPoolRegistrationsAppliedEffectiveForEpoch(
 		keyHashes,
 		epoch.StartSlot,
 		epoch.EpochId,

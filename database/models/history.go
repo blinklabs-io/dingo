@@ -28,6 +28,31 @@ type EpochStakeRow struct {
 	Stake         uint64
 }
 
+// EpochStakeKey is the position of one row in an epoch's stake rows: the
+// credential and the pool it is delegated to.
+type EpochStakeKey struct {
+	PoolKeyHash   []byte
+	StakingKey    []byte
+	CredentialTag uint8
+}
+
+// EpochStakeSet identifies the stored stake rows of one snapshot label.
+// Storing the rows again, in either form, changes it.
+type EpochStakeSet struct {
+	// BoundarySlot is the epoch-boundary slot the snapshot was captured at.
+	BoundarySlot uint64
+	// CapturedSlot is the slot the snapshot was read at.
+	CapturedSlot uint64
+	// Rows counts the stored rows: a delta set's recorded row count, or the
+	// registered full rows.
+	Rows uint64
+	// LastID is the highest registered full-row id, or the highest id of
+	// the spans a delta set opened.
+	LastID uint64
+	// Delta reports whether the rows are stored as a delta set.
+	Delta bool
+}
+
 // PoolHistoryRow is one epoch of a pool's history: the stake distribution
 // snapshot labelled Epoch joined with the epoch totals and the reward outputs
 // calculated from it. RewardsCalculated is false while the snapshot's rewards
