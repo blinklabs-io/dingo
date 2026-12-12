@@ -334,6 +334,14 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 
 	stored, err := c.node.utxoSet.TxIndexBackfillProgress()
 	require.NoError(t, err)
+	txFeature := plugin.StorageFeatureTxHistoryBackfill
+	txGen := c.worker.generation(txFeature)
+	require.True(t, c.worker.publishResult(txFeature, txGen, nil))
+	_, _, _, _, err = c.worker.txResume(t.Context(), stored)
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+	require.False(t, c.worker.txReady.Load())
+	require.Greater(t, c.worker.generation(txFeature), txGen)
+	require.Equal(t, gone, stored.Lineage.Index)
 	start, previous, floor, empty, err := c.worker.txResume(t.Context(), stored)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -355,6 +363,16 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 		datumIndexBackfillPhase, nil,
 	)
 	require.NoError(t, err)
+	// The worker can detect a fork before the rollback event arrives.
+	feature := plugin.StorageFeatureDatumIndex
+	generation := c.worker.generation(feature)
+	require.True(t, c.worker.publishResult(feature, generation, nil))
+	_, _, _, _, err = c.worker.datumResume(t.Context(), cp)
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+	after, ready := c.worker.datumReadGeneration()
+	require.False(t, ready)
+	require.Greater(t, after, generation)
+	require.Equal(t, gone, *cp.LastIndexID)
 	start, previous, floor, empty, err = c.worker.datumResume(t.Context(), cp)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -469,6 +487,16 @@ func TestDatumReadRejectsRebuiltIndexAtSameTip(t *testing.T) {
 	q := c.node.utxorpcQueryDatabase()
 	rows, _, err := q.Datums(t.Context(), keys)
 	require.Greater(t, c.worker.generation(feature), generation)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Nil(t, rows)
+
+	resolver.SetPayloadResolver(datumReadHook{archive, func() {
+		gen := c.worker.generation(feature)
+		require.True(t, c.worker.publishResult(feature, gen, io.ErrUnexpectedEOF))
+		gen = c.worker.generation(feature)
+		require.True(t, c.worker.publishResult(feature, gen, nil))
+	}})
+	rows, _, err = q.Datums(t.Context(), keys)
 	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
 	require.Nil(t, rows)
 
