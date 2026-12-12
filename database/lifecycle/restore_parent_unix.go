@@ -36,12 +36,31 @@ func validateRestoreWorkParent(path string) error {
 // restore work-directory names; those are never this process's to open or
 // delete.
 func restoreEntryOwnedByCurrentUser(info fs.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && int64(stat.Uid) == int64(os.Geteuid())
+	uid, ok := restoreEntryOwner(info)
+	return ok && int64(uid) == int64(os.Geteuid())
 }
 
 // requireTrustedRestoreDirOwner refuses a restore directory owned by neither
-// the effective user nor root.
+// the effective user nor root. Root already controls every path, so a
+// root-owned directory grants no other user a hold over the restore.
 func requireTrustedRestoreDirOwner(path string, info fs.FileInfo) error {
-	return requireTrustedSnapshotOwner(path, info)
+	uid, ok := restoreEntryOwner(info)
+	if !ok {
+		return fmt.Errorf("inspect owner of %q", path)
+	}
+	if int64(uid) != int64(os.Geteuid()) && uid != 0 {
+		return fmt.Errorf("%q is owned by UID %d", path, uid)
+	}
+	return nil
+}
+
+// restoreEntryOwner returns the owner UID of a restore work entry. It is a
+// variable because an unprivileged test cannot create a directory another
+// user owns; tests replace it to present one.
+var restoreEntryOwner = func(info fs.FileInfo) (uint32, bool) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return stat.Uid, true
 }

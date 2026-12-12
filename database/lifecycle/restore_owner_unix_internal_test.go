@@ -17,8 +17,11 @@
 package lifecycle
 
 import (
+	"context"
+	"encoding/json"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -51,5 +54,94 @@ func TestRestoreEntryOwnershipPredicates(t *testing.T) {
 	require.False(t, restoreEntryOwnedByCurrentUser(ownedInfo{uid: foreign}))
 	require.NoError(t, requireTrustedRestoreDirOwner("p", ownedInfo{uid: self}))
 	require.NoError(t, requireTrustedRestoreDirOwner("p", ownedInfo{uid: 0}))
-	require.Error(t, requireTrustedRestoreDirOwner("p", ownedInfo{uid: foreign}))
+	require.Error(
+		t,
+		requireTrustedRestoreDirOwner("p", ownedInfo{uid: foreign}),
+	)
+}
+
+// presentForeignOwner makes restoreEntryOwner report path as owned by another
+// user, which an unprivileged test cannot arrange on disk.
+func presentForeignOwner(t *testing.T, path string) {
+	t.Helper()
+	target, err := os.Lstat(path)
+	require.NoError(t, err)
+	foreign := uint32(os.Geteuid()) + 1
+	if foreign == 0 {
+		foreign = 2
+	}
+	original := restoreEntryOwner
+	t.Cleanup(func() { restoreEntryOwner = original })
+	restoreEntryOwner = func(info fs.FileInfo) (uint32, bool) {
+		if os.SameFile(info, target) {
+			return foreign, true
+		}
+		return original(info)
+	}
+}
+
+// Not t.Parallel: replaces the package-level restoreEntryOwner seam.
+func TestCleanStaleRestoreWorkDirsSkipsForeignEntry(t *testing.T) {
+	parent := t.TempDir()
+	foreign := filepath.Join(parent, ".dingo-restore-staging-a-foreign")
+	own := filepath.Join(parent, ".dingo-restore-staging-b-own")
+	for _, dir := range []string{foreign, own} {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"), []byte("partial"), 0o600,
+		))
+	}
+	// Another user's mode 0700 directory is unreadable to this process.
+	require.NoError(t, os.Chmod(foreign, 0))
+	t.Cleanup(func() { _ = os.Chmod(foreign, 0o700) })
+	presentForeignOwner(t, foreign)
+
+	require.NoError(t, CleanStaleRestoreWorkDirs(parent))
+
+	require.DirExists(t, foreign)
+	require.NoError(t, os.Chmod(foreign, 0o700))
+	require.FileExists(t, filepath.Join(foreign, "metadata.sqlite"))
+	_, err := os.Lstat(own)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// Not t.Parallel: replaces the package-level restoreEntryOwner seam.
+func TestRemoveRestoreWorkDirRefusesForeignDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data.pre-restore")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	content := filepath.Join(dir, "content")
+	require.NoError(t, os.WriteFile(content, []byte("kept"), 0o600))
+	presentForeignOwner(t, dir)
+
+	err := RemoveRestoreWorkDir(dir)
+
+	require.ErrorContains(t, err, "restore directory ownership")
+	require.FileExists(t, content)
+}
+
+// Not t.Parallel: replaces the package-level restoreEntryOwner seam.
+func TestRecoverInterruptedRestoreRefusesForeignRecoveryDir(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "data")
+	recoveryDir := RestoreRecoveryDir(target)
+	require.NoError(t, os.Mkdir(recoveryDir, 0o700))
+	record, err := json.Marshal(restoreRecoveryRecord{
+		BlobPlugin:     "badger",
+		MetadataPlugin: "sqlite",
+	})
+	require.NoError(t, err)
+	recordPath := filepath.Join(recoveryDir, restoreRecoveryFileName)
+	require.NoError(t, os.WriteFile(recordPath, record, 0o600))
+	presentForeignOwner(t, recoveryDir)
+
+	err = RecoverInterruptedRestore(
+		context.Background(),
+		nil,
+		recoveryDir,
+		target,
+		RestoreStorageConfig{},
+		true,
+	)
+
+	require.ErrorContains(t, err, "restore directory ownership")
+	require.FileExists(t, recordPath)
 }
