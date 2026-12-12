@@ -383,46 +383,52 @@ func BlockDeleteTxn(txn *Txn, block models.Block) error {
 }
 
 // tombstoneBlockTxn expires retained block content and updates the maintained
-// block inventory in the same blob transaction.
+// block inventory in the same blob transaction. It reports whether a retained
+// body was replaced: an already expired or absent body, which a wrapping
+// store such as an archive proxy can still serve, was counted out of the
+// inventory before and is not counted again.
 func (d *Database) tombstoneBlockTxn(
 	txn *Txn,
 	slot uint64,
 	hash []byte,
-) error {
+) (bool, error) {
 	if txn == nil || txn.Blob() == nil {
-		return types.ErrNilTxn
+		return false, types.ErrNilTxn
 	}
 	store := txn.BlobStore()
 	if store == nil {
-		return types.ErrBlobStoreUnavailable
+		return false, types.ErrBlobStoreUnavailable
 	}
 	if err := txn.holdBlockInventory(); err != nil {
-		return err
+		return false, err
 	}
 	existing, existingErr := rawBlobStore(store).Get(
 		txn.Blob(), types.BlockBlobKey(slot, hash),
 	)
-	retained := existingErr == nil
 	if existingErr != nil &&
 		!errors.Is(existingErr, types.ErrBlobKeyNotFound) &&
 		!errors.Is(existingErr, types.ErrHistoryExpired) {
-		return fmt.Errorf("check tombstoned block for inventory: %w", existingErr)
+		return false, fmt.Errorf(
+			"check tombstoned block for inventory: %w", existingErr,
+		)
 	}
+	// The raw read returns an expiry marker as a value.
+	retained := existingErr == nil && !types.IsBlockTombstone(existing)
 	if retained && types.IsImmutableMarker(existing) {
 		// A promoted body lives in the chunk files; overwriting its marker
 		// would orphan those bytes and lose the block.
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"%w: block at slot %d is stored in the ImmutableDB",
 			ErrRollbackBelowImmutableTip, slot,
 		)
 	}
 	if err := store.TombstoneBlock(txn.Blob(), slot, hash); err != nil {
-		return err
+		return false, err
 	}
 	if retained {
-		return removeRetainedBlock(store, txn, slot, hash)
+		return true, removeRetainedBlock(store, txn, slot, hash)
 	}
-	return nil
+	return false, nil
 }
 
 func BlockByPoint(

@@ -172,10 +172,14 @@ func (p *Pruner) pruneBlock(
 			return fmt.Errorf("history expiry: %w", err)
 		}
 	}
-	if _, err := p.db.PruneBlock(ctx, next.Slot, next.Hash); err != nil {
+	_, expired, err := p.db.PruneBlock(ctx, next.Slot, next.Hash)
+	if err != nil {
 		return fmt.Errorf("history expiry: %w", err)
 	}
-	p.metrics.expired.Inc()
+	// A block whose local body had already expired is not counted again.
+	if expired {
+		p.metrics.expired.Inc()
+	}
 	return nil
 }
 

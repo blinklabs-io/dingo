@@ -45,7 +45,7 @@ func TestMigratePayloadOffsetsFetchesExpiredBlocksThroughTheArchive(
 		Type: uint(gledger.BlockTypeConway), Hash: hash[:],
 		PrevHash: block.PrevHash().Bytes(), Cbor: cbor,
 	}, nil))
-	_, err = ledger.PruneBlock(t.Context(), block.SlotNumber(), hash[:])
+	_, _, err = ledger.PruneBlock(t.Context(), block.SlotNumber(), hash[:])
 	require.NoError(t, err)
 
 	raw, err := dbtest.RawSQLiteMetadata(t, indexer)

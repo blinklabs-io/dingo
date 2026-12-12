@@ -146,7 +146,7 @@ func TestPrunerSkipsAlreadyExpiredBlocks(t *testing.T) {
 	firstHash := insertTestBlock(t, db, 1, 0x01)
 	secondHash := insertTestBlock(t, db, 2, 0x02)
 
-	_, err := db.PruneBlock(context.Background(), 1, firstHash)
+	_, _, err := db.PruneBlock(context.Background(), 1, firstHash)
 	require.NoError(t, err)
 
 	pruner := NewPruner(PrunerConfig{
@@ -438,7 +438,7 @@ func TestPruneBlockOfTheLedgerReadsNoSQL(t *testing.T) {
 	hash := insertTestBlock(t, db, 9, 0x09)
 	guard.Arm()
 
-	_, err = db.PruneBlock(context.Background(), 9, hash)
+	_, _, err = db.PruneBlock(context.Background(), 9, hash)
 	require.NoError(t, err)
 	require.True(t, blockIsExpired(t, db, 9, hash))
 }
@@ -885,4 +885,107 @@ func TestPrunerStartLogsUnreadableHeldBlocks(t *testing.T) {
 	require.NoError(t, pruner.Start(context.Background()))
 	require.NoError(t, pruner.Stop(context.Background()))
 	assert.Contains(t, logs.String(), "failed to read held blocks")
+}
+
+// archiveFallbackStore serves a body for a block the store reports expired or
+// missing, as an archive proxy wrapped around the local store does.
+type archiveFallbackStore struct {
+	blob.BlobStore
+}
+
+func (s *archiveFallbackStore) Unwrap() blob.BlobStore { return s.BlobStore }
+
+func (s *archiveFallbackStore) GetBlock(
+	txn types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	cbor, meta, err := s.BlobStore.GetBlock(txn, slot, hash)
+	if errors.Is(err, types.ErrHistoryExpired) ||
+		errors.Is(err, types.ErrBlobKeyNotFound) {
+		return []byte{0x82, hash[0]}, meta, nil
+	}
+	return cbor, meta, err
+}
+
+func installArchiveFallback(t *testing.T, db *database.Database) {
+	t.Helper()
+	store := &archiveFallbackStore{BlobStore: db.Blob()}
+	_, drain := db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := db.SetBlobStore(store.BlobStore)
+		drain()
+	})
+}
+
+// TestPrunerCountsArchivedBlocksOnce requires a rescan below the cursor, as
+// after a rollback lowers it, to leave the expired counter alone for blocks
+// whose bodies now read back from an archive.
+func TestPrunerCountsArchivedBlocksOnce(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	first := insertTestBlock(t, db, 7, 0x07)
+	second := insertTestBlock(t, db, 9, 0x09)
+	// A block inside the stability window keeps one block retained.
+	insertTestBlock(t, db, 18, 0x12)
+	reg := prometheus.NewRegistry()
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Registerer:  reg,
+	})
+	pruner.prune(context.Background())
+	require.True(t, blockIsExpired(t, db, 7, first))
+	require.True(t, blockIsExpired(t, db, 9, second))
+
+	installArchiveFallback(t, db)
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryCursorKey, "0", nil,
+	))
+	pruner.prune(context.Background())
+
+	assert.EqualValues(
+		t,
+		2,
+		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
+	)
+}
+
+// TestPrunerCountsArchivedHeldBlockOnce requires a recheck of a held block
+// that already expired, as after a failed save of the held blocks, to leave
+// the expired counter alone when its body reads back from an archive.
+func TestPrunerCountsArchivedHeldBlockOnce(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hash := insertTestBlock(t, db, 8, 0x08)
+	NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+	}).prune(context.Background())
+	require.True(t, blockIsExpired(t, db, 8, hash))
+	require.NoError(t, db.SetHistoryExpiryHeld([]database.HeldBlock{
+		{Slot: 8, Hash: hash},
+	}))
+	installArchiveFallback(t, db)
+	reg := prometheus.NewRegistry()
+	NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Registerer:  reg,
+		Held: func(context.Context, uint64, []byte) (bool, error) {
+			return false, nil
+		},
+	}).prune(context.Background())
+
+	assert.Zero(
+		t,
+		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
+	)
+	held, err := db.HistoryExpiryHeld()
+	require.NoError(t, err)
+	assert.Empty(t, held)
 }

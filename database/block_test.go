@@ -286,7 +286,7 @@ func TestCountBlocksAndOldestSlot_ExcludesTombstonedBlocks(t *testing.T) {
 
 	txn := db.BlobTxn(true)
 	require.NoError(t, txn.Do(func(txn *Txn) error {
-		return db.tombstoneBlockTxn(txn, 100, oldestHash)
+		return tombstoneBlock(db, txn, 100, oldestHash)
 	}))
 
 	count, oldestSlot, err := db.CountBlocksAndOldestSlot(nil)

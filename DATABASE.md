@@ -8650,7 +8650,11 @@ retained block count and oldest retained slot from the checksummed
 ordered retained-block membership index before the database becomes available,
 scanning legacy block content once only when the record is absent. Block insert,
 delete, history-expiry tombstone, rollback, truncate, and orphan cleanup paths
-update both in the same blob transaction as the block mutation. Stores without
+update both in the same blob transaction as the block mutation. A history-expiry
+tombstone over a value that is already an expiry marker, which a later prune
+reaches when a wrapping archive proxy serves the expired body, leaves both
+unchanged, and `Database.PruneBlock` reports that it replaced no retained body,
+so the history expiry pruner does not count the block again. Stores without
 optimistic write-conflict detection serialize block-inventory mutations before
 opening backend transactions; conflict-detecting stores rely on backend write
 conflicts to prevent lost updates. Deleting or tombstoning the current oldest
