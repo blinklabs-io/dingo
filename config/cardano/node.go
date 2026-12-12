@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -812,6 +813,15 @@ func (c *CardanoNodeConfig) LoadByronGenesisFromReader(r io.Reader) error {
 // ShelleyGenesis returns the Shelley genesis config specified in the cardano-node config
 func (c *CardanoNodeConfig) ShelleyGenesis() *shelley.ShelleyGenesis {
 	return c.shelleyGenesis
+}
+
+// IsPrimeMainnet identifies Apex Fusion Prime by its verified Shelley genesis.
+// Its network magic and address network ID are shared with Cardano mainnet.
+func (c *CardanoNodeConfig) IsPrimeMainnet() bool {
+	const primeShelleyHash = "4fad52e08057e9cbfe71411719205c14c2e61e4dd4123541d0b6fa92971c89b0"
+	return c != nil && c.shelleyGenesis != nil &&
+		c.shelleyGenesis.NetworkMagic == ouroboros.NetworkPrimeMainnet.NetworkMagic &&
+		c.ShelleyGenesisHash == primeShelleyHash
 }
 
 // LoadShelleyGenesisFromReader loads a Shelley genesis config from an io.Reader

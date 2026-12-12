@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/config"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
 // MigrateReleased returns the StorageDependencies.MigrateReleased of the
@@ -73,14 +74,25 @@ func MigrateReleased(
 	}
 }
 
-// LoadNodeConfig loads the Cardano node configuration cfg names, the
-// embedded one of its network (preview when none) when it names no file.
+// LoadNodeConfig loads the explicit Cardano configuration or selects the
+// embedded configuration by network name, then magic. Only a caller with
+// neither identity gets Preview.
 func LoadNodeConfig(cfg *config.Config) (*cardano.CardanoNodeConfig, error) {
 	path := cfg.CardanoConfig
 	network := cfg.Network
 	if path == "" {
+		if network == "" && cfg.NetworkMagic != 0 {
+			known, ok := ouroboros.NetworkByNetworkMagic(cfg.NetworkMagic)
+			if !ok {
+				return nil, fmt.Errorf(
+					"no embedded configuration for network magic %d: set cardanoConfig",
+					cfg.NetworkMagic,
+				)
+			}
+			network = known.Name
+		}
 		if network == "" {
-			network = "preview"
+			network = ouroboros.NetworkCardanoPreview.Name
 		}
 		path = cardano.EmbeddedConfigPath(network)
 	}

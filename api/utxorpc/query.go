@@ -1116,11 +1116,15 @@ func (s *queryServiceServer) ReadGenesis(
 		return nil, err
 	}
 
+	chainID := caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic())
+	if nodeConfig.IsPrimeMainnet() {
+		chainID = "cardano:" + ouroboros.NetworkPrimeMainnet.Name
+	}
 	resp := &query.ReadGenesisResponse{
 		Config: &query.ReadGenesisResponse_Cardano{
 			Cardano: cardanoGenesis,
 		},
-		Caip2: caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic()),
+		Caip2: chainID,
 	}
 
 	// Decode the hex if shelley genesis hash is configured

@@ -19,6 +19,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -153,4 +154,43 @@ func TestNodeAdapterAccountReportsStakeAddressForCredentialForm(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, newRewardHistoryStakeAddress(t, stakingKey), got.StakeAddress)
+}
+
+func TestNodeAdapterStakeNetwork(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]uint8{
+		"mainnet":       lcommon.AddressNetworkMainnet,
+		"prime-mainnet": lcommon.AddressNetworkMainnet,
+		"preprod":       lcommon.AddressNetworkTestnet,
+		"preview":       lcommon.AddressNetworkTestnet,
+		"prime-testnet": lcommon.AddressNetworkTestnet,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+				cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath(name),
+			)
+			require.NoError(t, err)
+			adapter, _, _ := newDBBackedAdapter(t, cfg)
+			hash := bytes.Repeat([]byte{0x31}, lcommon.AddressHashSize)
+			for _, kind := range []uint8{lcommon.AddressTypeNoneKey, lcommon.AddressTypeNoneScript} {
+				for _, network := range []uint8{lcommon.AddressNetworkMainnet, lcommon.AddressNetworkTestnet} {
+					addr, err := lcommon.NewAddressFromParts(
+						kind,
+						network,
+						nil,
+						hash,
+					)
+					require.NoError(t, err)
+					_, _, key, err := adapter.parseStakeAddress(addr.String())
+					if network == want {
+						require.NoError(t, err)
+						require.Equal(t, hash, key)
+					} else {
+						require.ErrorIs(t, err, ErrInvalidStakeAddress)
+					}
+				}
+			}
+		})
+	}
 }
