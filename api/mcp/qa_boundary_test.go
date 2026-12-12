@@ -116,10 +116,15 @@ func TestQASQLCancellationRestoresConnection(t *testing.T) {
 	require.NoError(t, err)
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	cs := newToolSessionWithTimeout(t, db, 10, 20*time.Millisecond)
+	// The recursive query never finishes, so any deadline expires it. A
+	// second session with a generous timeout runs the follow-up query, so
+	// its outcome depends on the connection being restored, not on how fast
+	// the host runs it.
+	expiring := newToolSessionWithTimeout(t, db, 10, time.Millisecond)
+	cs := newToolSessionWithTimeout(t, db, 10, time.Hour)
 	result := callTool(
 		t,
-		cs,
+		expiring,
 		"sqlite_query",
 		map[string]any{
 			"query": "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x) SELECT sum(n) FROM x",
@@ -127,7 +132,10 @@ func TestQASQLCancellationRestoresConnection(t *testing.T) {
 		true,
 	)
 	require.Contains(t, result, "context deadline exceeded")
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	// With one connection, this blocks until the cancelled query releases it.
+	// The bound only turns a leaked connection into a failure instead of a
+	// hang; a restored connection returns at once.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, err = db.ExecContext(ctx, "CREATE TABLE after_cancel(n INTEGER)")
 	require.NoError(t, err)
