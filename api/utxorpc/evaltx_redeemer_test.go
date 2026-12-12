@@ -33,6 +33,8 @@ import (
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 	betasubmit "github.com/utxorpc/go-codegen/utxorpc/v1beta/submit"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 type evalTxLedgerStub struct {
@@ -490,6 +492,20 @@ func TestEvalTxReturnsScriptTraces(t *testing.T) {
 				{"boom-trace", betaMint, 0},
 			},
 		},
+		{
+			// Dijkstra reports a failed script, and a fee that cannot be
+			// computed after evaluation, as a plain error.
+			name: "evaluation error",
+			stub: &evalTxLedgerStub{
+				traces: map[lcommon.RedeemerKey][]string{
+					mint: {"boom-trace"},
+				},
+				err: errors.New("plutus script failed"),
+			},
+			want: []trace{
+				{"boom-trace", betaMint, 0},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -516,61 +532,101 @@ func TestEvalTxReturnsScriptTraces(t *testing.T) {
 }
 
 // Plutus trace has a constant cost, so a small script can emit traces whose
-// total size dwarfs the request. EvalTx returns an ordered prefix of them that
-// stays within maxEvalTraceBytes, and within MaxResponseBytes when it is set.
+// total size dwarfs the request. With MaxResponseBytes unset EvalTx returns
+// every trace; with it set EvalTx returns the longest ordered prefix whose
+// encoding within the report fits the limit, counting each list element's tag
+// and length prefix as well as its message.
 func TestEvalTxBoundsScriptTraceBytes(t *testing.T) {
 	t.Parallel()
 	spend := func(i uint32) lcommon.RedeemerKey {
 		return lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: i}
 	}
-	big := func(c byte) string {
-		return strings.Repeat(string(c), maxEvalTraceBytes*2/5)
-	}
-	stub := &evalTxLedgerStub{
-		redeemers: map[lcommon.RedeemerKey]lcommon.ExUnits{
-			spend(0): {Memory: 1, Steps: 1},
-			spend(1): {Memory: 1, Steps: 1},
-		},
-		traces: map[lcommon.RedeemerKey][]string{
-			spend(0): {big('a'), big('b'), big('c')},
-			spend(1): {"tail"},
-		},
-	}
+	const bigSize = 400 << 10
+	big := func(c byte) string { return strings.Repeat(string(c), bigSize) }
+	bigTraces := [][]string{{big('a'), big('b'), big('c')}, {"tail"}}
+	// Empty messages encode to nothing but their tag and length prefix.
+	emptyTraces := [][]string{make([]string, 100), {"tail"}}
 	for _, tc := range []struct {
 		name             string
+		traces           [][]string
 		maxResponseBytes int64
-		limit            int
-		want             []string
+		// wantLen is the number of v1alpha and of v1beta traces returned.
+		wantLen [2]int
 	}{
 		{
-			name:  "internal cap",
-			limit: maxEvalTraceBytes,
-			want:  []string{big('a'), big('b')},
+			name:    "unset limit returns every trace",
+			traces:  bigTraces,
+			wantLen: [2]int{4, 4},
 		},
 		{
 			name:             "response limit",
-			maxResponseBytes: maxEvalTraceBytes / 2,
-			limit:            maxEvalTraceBytes / 2,
-			want:             []string{big('a')},
+			traces:           bigTraces,
+			maxResponseBytes: bigSize * 3 / 2,
+			wantLen:          [2]int{1, 1},
+		},
+		{
+			name:             "list encoding overhead",
+			traces:           emptyTraces,
+			maxResponseBytes: 100,
+			// A v1alpha trace with an empty message is 2 bytes, its tag and
+			// length; a v1beta one adds 2 bytes for its spend purpose.
+			wantLen: [2]int{50, 25},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			alpha, beta := evalTxWithLimit(t, stub, tc.maxResponseBytes)
-			for _, traces := range [][]string{
-				traceMsgs(alpha.GetTraces()),
-				traceMsgs(beta.GetTraces()),
-			} {
-				total := 0
-				for _, msg := range traces {
-					total += len(msg)
-				}
-				require.LessOrEqual(t, total, tc.limit)
-				require.Len(t, traces, len(tc.want))
-				require.Equal(t, tc.want, traces)
+			stub := &evalTxLedgerStub{
+				redeemers: map[lcommon.RedeemerKey]lcommon.ExUnits{},
+				traces:    map[lcommon.RedeemerKey][]string{},
 			}
+			var all []string
+			for i, logs := range tc.traces {
+				key := spend(uint32(i)) // nolint:gosec
+				stub.redeemers[key] = lcommon.ExUnits{Memory: 1, Steps: 1}
+				stub.traces[key] = logs
+				all = append(all, logs...)
+			}
+			alpha, beta := evalTxWithLimit(t, stub, tc.maxResponseBytes)
+			for _, report := range []proto.Message{alpha, beta} {
+				requireTracePrefixWithin(t, report, all, tc.maxResponseBytes)
+			}
+			require.Len(t, alpha.GetTraces(), tc.wantLen[0])
+			require.Len(t, beta.GetTraces(), tc.wantLen[1])
 		})
 	}
+}
+
+// requireTracePrefixWithin requires that report's traces are an ordered
+// prefix of all, every one of them when limit is unset, and otherwise that
+// their encoding as the report's traces field fits within limit.
+func requireTracePrefixWithin(
+	t *testing.T,
+	report proto.Message,
+	all []string,
+	limit int64,
+) {
+	t.Helper()
+	field := report.ProtoReflect().Descriptor().Fields().ByName("traces")
+	traces := report.ProtoReflect().Get(field).List()
+	require.LessOrEqual(t, traces.Len(), len(all))
+	encodedSize := func(n int) int64 {
+		size := 0
+		for i := range n {
+			elem := traces.Get(i).Message().Interface()
+			size += protowire.SizeTag(field.Number()) +
+				protowire.SizeBytes(proto.Size(elem))
+		}
+		return int64(size)
+	}
+	for i := range traces.Len() {
+		msg := traces.Get(i).Message().Interface().(interface{ GetMsg() string })
+		require.Equal(t, all[i], msg.GetMsg(), "trace %d", i)
+	}
+	if limit <= 0 {
+		require.Equal(t, len(all), traces.Len())
+		return
+	}
+	require.LessOrEqual(t, encodedSize(traces.Len()), limit)
 }
 
 func traceMsgs[T interface{ GetMsg() string }](traces []T) []string {
