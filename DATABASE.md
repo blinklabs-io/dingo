@@ -4435,7 +4435,7 @@ Readers outside the ledger's LedgerDB:
 | `internal/koiosparity` | `DatabaseSource` reads current ledger state through the ledger's LedgerDB, and the reward tables and transaction sample from the IndexerDB when the node has one. |
 | `api/blockfrost` | Reads the IndexerDB, and protocol parameters through `Database.GetPParamRows`. |
 | `api/mesh` | Reads blocks, address UTxOs and transaction history from the IndexerDB through `mesh.MeshDatabase`, which the node builds over it. |
-| `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB, and the outputs `ReadUtxos` and `SearchUtxos` return and the `ledger_tip` they report come from one read snapshot of it, so a block committed during the call is reflected in both or in neither. On a core node, UTxOs by reference and address come from the live UTxO set, read with the ledger tip through a read snapshot that pins the set at one commit boundary, as a LocalStateQuery view does. `ReadParams` takes the protocol parameters and its `ledger_tip` from one ledger snapshot publication. Without the optional plugin SDK indexes, `utxorpc.NewLedgerQueryDatabase` reads inline datums from that set and refuses transaction lookup with `ErrQueryNeedsAPIStorage`. With them, `utxorpc.NewFeatureLedgerQueryDatabase` reads datums from the `datum_index` IndexerDB profile and transaction locations from the LedgerDB `tx_history_backfill` index after each feature reports ready. |
+| `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB, where `ReadUtxos`, `SearchUtxos`, `ReadData` and `ReadTx` each read their rows and `ledger_tip` from one snapshot. On a core node, a read snapshot pins the live UTxO set, inline datums and transaction locations at the same commit boundary as the ledger tip, as a LocalStateQuery view does. `ReadParams` takes the protocol parameters and its `ledger_tip` from one ledger snapshot publication. Without the optional plugin SDK indexes, `utxorpc.NewLedgerQueryDatabase` reads inline datums from that set and refuses transaction lookup with `ErrQueryNeedsAPIStorage`. With them, `utxorpc.NewFeatureLedgerQueryDatabase` reads datums from the `datum_index` IndexerDB profile and transaction locations from the LedgerDB `tx_history_backfill` index after each feature reports ready. A datum query checks the ledger tip and the index generation across the read. It refuses the result if either changes or the index loses readiness, even when a rollback and rebuild restore the same tip. Only hashes missing from the index require a live UTxO snapshot. |
 
 #### Epoch-boundary stake capture from changed credentials
 
@@ -10148,8 +10148,10 @@ summary reads live outputs in keyset pages from the rendered-address index
 once its backfill is complete. While the index is incomplete, the summary
 reads coarse credential candidates and compares decoded addresses. Both paths
 fold the matched outputs into big-integer sums and count the rows they read
-against the configured budget. The bare-credential aggregate sums text amounts
-in Go with `uint64` overflow checks.
+against the configured budget. The bare-credential and historical
+address queries check each quantity against the `uint64` output range and
+accumulate native asset totals as `*big.Int` in `models.AssetBalance.Amount`.
+Lovelace totals retain their `uint64` overflow check.
 
 `models.AddressBalanceLimits` bounds the read: `MaxUtxos` adds a `LIMIT` of one
 row past the limit to the lovelace scan, and `MaxAssets` stops the asset scan
@@ -10219,8 +10221,9 @@ arbitrary-precision parsing. Step and inverse operations share those rules.
 SQL branches into a single query, mirroring `GetUtxosByAddressWithOrdering`. The
 coordinated `Database.UtxosByAddress` builds one exact-address pattern per input
 address and applies the same exact-address CBOR filtering as the single-address
-case. Mesh's current-tip `/account/balance` reads it from the IndexerDB
-through `MeshDatabase.UtxosByAddress`.
+case. Mesh reads current balances and coins with
+`MeshDatabase.ScanUtxosByAddress`. The scan takes the outputs and block
+identifier from one IndexerDB snapshot and visits the outputs in pages.
 
 `GetUtxosByAddress` (and `Database.UtxosByAddress`) take an optional
 `maxResults` bound for a caller that cannot afford an unbounded result: a

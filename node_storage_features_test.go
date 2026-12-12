@@ -133,6 +133,44 @@ func setDatumFeatureProgress(
 	))
 }
 
+func TestStorageFeatureResumePreservesProgressOnBlockReadError(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 2)
+	progress := c.seedTxIndex(t)
+	require.NoError(t, c.worker.backfillDatums(t.Context()))
+	last := c.blocks[1]
+	db := c.node.db
+	// An unreadable index entry does not establish that the block rolled back.
+	require.NoError(t, db.BlockBlobTxn().Do(func(txn *database.Txn) error {
+		return db.Blob().Set(
+			txn.Blob(), types.BlockBlobIndexKey(last.ID), []byte{1},
+		)
+	}))
+	_, readErr := db.BlockByIndex(last.ID, nil)
+	require.Error(t, readErr)
+
+	t.Run("transactions", func(t *testing.T) {
+		_, _, _, _, err := c.worker.txResume(t.Context(), &progress)
+		require.ErrorContains(t, err, readErr.Error())
+		stored, err := c.node.utxoSet.TxIndexBackfillProgress()
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		require.NotNil(t, stored.Lineage)
+		require.Equal(t, last.ID, stored.Lineage.Index)
+	})
+	t.Run("datums", func(t *testing.T) {
+		meta := c.node.datumIndexDB.Metadata()
+		cp, err := meta.GetBackfillCheckpoint(datumIndexBackfillPhase, nil)
+		require.NoError(t, err)
+		_, _, _, _, err = c.worker.datumResume(t.Context(), cp)
+		require.ErrorContains(t, err, readErr.Error())
+		stored, err := meta.GetBackfillCheckpoint(datumIndexBackfillPhase, nil)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		require.Equal(t, &last.ID, stored.LastIndexID)
+	})
+}
+
 // A Mithril-shaped store has retained blocks before its imported live-state
 // anchor but no transaction-index rows for them. The feature resumes after an
 // already committed block and fills the remainder without ledger replay.

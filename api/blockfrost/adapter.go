@@ -3643,6 +3643,16 @@ const stakeCredentialKeyLen = 32
 func (a *NodeAdapter) parseStakeAddress(
 	stakeAddress string,
 ) (lcommon.Address, uint8, []byte, error) {
+	addr, tag, key, err := a.decodeStakeAddress(stakeAddress)
+	if err != nil || addr.NetworkId() != uint(a.networkID()) {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	return addr, tag, key, nil
+}
+
+func (a *NodeAdapter) decodeStakeAddress(
+	stakeAddress string,
+) (lcommon.Address, uint8, []byte, error) {
 	hrp, data, err := bech32.Decode(stakeAddress)
 	if err != nil {
 		return parseStakeAddress(stakeAddress)
@@ -4369,7 +4379,7 @@ func (a *NodeAdapter) addressSummary(
 			amounts = append(amounts, AddressAmountInfo{
 				Unit: hex.EncodeToString(asset.PolicyId) +
 					hex.EncodeToString(asset.Name),
-				Quantity: strconv.FormatUint(asset.Amount, 10),
+				Quantity: asset.Amount.String(),
 			})
 		}
 	}

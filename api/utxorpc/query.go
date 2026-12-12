@@ -867,26 +867,31 @@ func (s *queryServiceServer) ReadData(
 		seen[string(key)] = struct{}{}
 		unique = append(unique, key)
 	}
-	datums := []*models.Datum{}
-	if len(unique) > 0 {
-		found, err := s.utxorpc.queryDB().Datums(ctx, unique)
+	var datums []*models.Datum
+	var tip ochainsync.Tip
+	if len(unique) == 0 {
+		tip, err = s.queryTip()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		datums, tip, err = s.utxorpc.queryDB().Datums(ctx, unique)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, readStateContextError(ctxErr)
 			}
 			return nil, fmt.Errorf("get datums: %w", err)
 		}
-		if len(found) != len(unique) {
+		if len(datums) != len(unique) {
 			return nil, fmt.Errorf(
 				"get datums: got %d results for %d hashes",
-				len(found),
+				len(datums),
 				len(unique),
 			)
 		}
-		datums = found
 	}
-	for i, key := range unique {
-		datum := datums[i]
+	for i, datum := range datums {
+		key := unique[i]
 		if datum == nil {
 			return nil, connect.NewError(
 				connect.CodeNotFound,
@@ -914,22 +919,9 @@ func (s *queryServiceServer) ReadData(
 		resp.Values = append(resp.Values, acd)
 	}
 
-	// Get chain point (slot, hash, and height)
-	tip, err := s.queryTip()
+	resp.LedgerTip, err = s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
-	}
-	br, err := s.utxorpc.blockRefFromTip(tip)
-	if err != nil {
-		return nil, err
-	}
-
-	// Set up response utxos
-	resp.LedgerTip = &query.ChainPoint{
-		Slot:      br.Slot,
-		Hash:      br.Hash,
-		Height:    br.Height,
-		Timestamp: br.Timestamp,
 	}
 
 	applyEach(mask, resp.GetValues())
@@ -970,8 +962,7 @@ func (s *queryServiceServer) ReadTx(
 	}
 	defer release()
 
-	// Resolve the transaction metadata to find it's containing block.
-	txRecord, err := s.utxorpc.queryDB().TransactionByHash(ctx, hash)
+	txRecord, tip, err := s.utxorpc.queryDB().TransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, fmt.Errorf("lookup transaction: %w", err)
 	}
@@ -1062,26 +1053,11 @@ func (s *queryServiceServer) ReadTx(
 		},
 	}
 
-	// Get chain point (slot, hash, and height)
-	tip, err := s.queryTip()
+	point, err := s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
 	}
-	br, err := s.utxorpc.blockRefFromTip(tip)
-	if err != nil {
-		return nil, err
-	}
-
-	// Set up response utxos
-	resp := &query.ReadTxResponse{
-		Tx: anyTx,
-		LedgerTip: &query.ChainPoint{
-			Slot:      br.Slot,
-			Hash:      br.Hash,
-			Height:    br.Height,
-			Timestamp: br.Timestamp,
-		},
-	}
+	resp := &query.ReadTxResponse{Tx: anyTx, LedgerTip: point}
 
 	mask.apply(resp)
 	return connect.NewResponse(resp), nil
@@ -1116,11 +1092,15 @@ func (s *queryServiceServer) ReadGenesis(
 		return nil, err
 	}
 
+	chainID := caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic())
+	if nodeConfig.IsPrimeMainnet() {
+		chainID = "cardano:" + ouroboros.NetworkPrimeMainnet.Name
+	}
 	resp := &query.ReadGenesisResponse{
 		Config: &query.ReadGenesisResponse_Cardano{
 			Cardano: cardanoGenesis,
 		},
-		Caip2: caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic()),
+		Caip2: chainID,
 	}
 
 	// Decode the hex if shelley genesis hash is configured

@@ -18,10 +18,12 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	"github.com/stretchr/testify/require"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
 )
 
 func loadEmbeddedGenesis(
@@ -256,4 +258,37 @@ func TestAddByronGenesisBalancesCanonical(t *testing.T) {
 		NonAvvmBalances: map[string]string{"a": "lots"},
 	})
 	require.Error(t, err)
+}
+
+type genesisLedger struct {
+	UtxorpcLedgerState
+	cfg *cardano.CardanoNodeConfig
+}
+
+func (l genesisLedger) CardanoNodeConfig() *cardano.CardanoNodeConfig {
+	return l.cfg
+}
+
+func TestReadGenesisChainIdentity(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"mainnet", "prime-mainnet", "prime-testnet"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+				cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath(name),
+			)
+			require.NoError(t, err)
+			srv := newByronQueryServer(t, genesisLedger{cfg: cfg})
+			resp, err := srv.ReadGenesis(
+				t.Context(), connect.NewRequest(&query.ReadGenesisRequest{}),
+			)
+			require.NoError(t, err)
+			require.Equal(t, "cardano:"+name, resp.Msg.GetCaip2())
+			require.Equal(
+				t,
+				mustHex(t, cfg.ShelleyGenesisHash),
+				resp.Msg.GetGenesis(),
+			)
+		})
+	}
 }

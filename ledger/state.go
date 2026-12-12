@@ -15467,6 +15467,21 @@ func (ls *LedgerState) TransactionByHash(ctx context.Context,
 	return ls.ledgerDB().GetTransactionByHash(ctx, hash, nil)
 }
 
+// TransactionByHashAtTip returns a transaction location and the tip of the
+// snapshot searched. If the transaction is absent, the location is nil.
+func (ls *LedgerState) TransactionByHashAtTip(
+	ctx context.Context,
+	hash []byte,
+) (*models.Transaction, ochainsync.Tip, error) {
+	var tx *models.Transaction
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		tx, err = ls.ledgerDB().GetTransactionByHash(ctx, hash, txn)
+		return err
+	})
+	return tx, tip, err
+}
+
 // ExistingTransactionHashes returns the subset of hashes the ledger has
 // applied on its chain, each once, in the order given. It reads the
 // LedgerDB's transaction index, so a transaction is reported from the commit

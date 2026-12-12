@@ -199,6 +199,11 @@ func (m *storageFeatureBackfill) wake() {
 // invalidate withdraws a feature's readiness, discards any outstanding result,
 // and wakes the worker. A new block only wakes the worker.
 func (m *storageFeatureBackfill) invalidate(feature plugin.StorageFeature) {
+	m.withdrawReadiness(feature)
+	m.wakeFeature(feature)
+}
+
+func (m *storageFeatureBackfill) withdrawReadiness(feature plugin.StorageFeature) {
 	m.mu.Lock()
 	switch feature {
 	case plugin.StorageFeatureDatumIndex:
@@ -220,7 +225,6 @@ func (m *storageFeatureBackfill) invalidate(feature plugin.StorageFeature) {
 	default:
 	}
 	m.mu.Unlock()
-	m.wakeFeature(feature)
 }
 
 func (m *storageFeatureBackfill) wakeFeature(feature plugin.StorageFeature) {
@@ -320,7 +324,18 @@ func (m *storageFeatureBackfill) run(
 	}
 }
 
-// generation returns the feature's current rollback and expiry generation.
+// Sample readiness and generation under the same lock as invalidation.
+// A missing worker leaves an enabled index unavailable during startup.
+func (m *storageFeatureBackfill) datumReadGeneration() (uint64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.datumGen.Load(), m.datumReady.Load() && !m.stopping
+}
+
+// generation changes when a feature loses readiness or advances its floor.
 func (m *storageFeatureBackfill) generation(
 	feature plugin.StorageFeature,
 ) uint64 {
@@ -363,9 +378,16 @@ func (m *storageFeatureBackfill) publishResult(
 	switch feature {
 	case plugin.StorageFeatureDatumIndex:
 		m.datumErr = err
+		// A successful retry can hide a failed pass from an in-flight read.
+		if !ready && m.datumReady.Load() {
+			m.datumGen.Add(1)
+		}
 		m.datumReady.Store(ready)
 	case plugin.StorageFeatureTxHistoryBackfill:
 		m.txErr = err
+		if !ready && m.txReady.Load() {
+			m.txGen.Add(1)
+		}
 		m.txReady.Store(ready)
 	case plugin.StorageFeatureBark,
 		plugin.StorageFeatureBlockfrost,
@@ -870,6 +892,28 @@ func (m *storageFeatureBackfill) finishDatumBackfill(
 	return nil
 }
 
+// Only a missing, expired or replaced block warrants discarding progress.
+// A storage error leaves the checkpoint intact for a retry.
+func (m *storageFeatureBackfill) checkResumePoint(
+	floor, index, slot uint64,
+	hash []byte,
+) (matches, floorExpired bool, err error) {
+	if oldest, ok := m.node.db.OldestRetainedSlot(); ok && oldest > floor {
+		return false, true, nil
+	}
+	block, err := m.node.db.BlockByIndex(index, nil)
+	if errors.Is(err, models.ErrBlockNotFound) ||
+		errors.Is(err, dbtypes.ErrHistoryExpired) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf(
+			"read backfill checkpoint block %d: %w", index, err,
+		)
+	}
+	return block.Slot == slot && bytes.Equal(block.Hash, hash), false, nil
+}
+
 func (m *storageFeatureBackfill) datumResume(
 	ctx context.Context,
 	cp *models.BackfillCheckpoint,
@@ -889,18 +933,28 @@ func (m *storageFeatureBackfill) datumResume(
 	if err != nil {
 		return 0, nil, 0, false, fmt.Errorf("parse datum-index floor: %w", err)
 	}
-	if oldest, ok := m.node.db.OldestRetainedSlot(); ok && oldest > floor {
+	matches, expired, err := m.checkResumePoint(
+		floor, *cp.LastIndexID, cp.LastSlot, cp.LastBlockHash,
+	)
+	if err != nil {
+		return 0, nil, 0, false, err
+	}
+	if matches {
+		point := ocommon.NewPoint(cp.LastSlot, cp.LastBlockHash)
+		return *cp.LastIndexID + 1, &point, floor, false, nil
+	}
+	// The worker can observe a rollback before the event subscriber.
+	// Restart in a new generation before deleting any rows.
+	if m.datumReady.Load() {
+		m.withdrawReadiness(plugin.StorageFeatureDatumIndex)
+		return 0, nil, 0, false, errStorageFeatureBackfillReset
+	}
+	if expired {
 		if err := m.resetDatumIndex(ctx, cp); err != nil {
 			return 0, nil, 0, false, fmt.Errorf("expire datum index: %w", err)
 		}
 		start, empty, err := m.firstRetainedIndex(ctx)
 		return start, nil, 0, empty, err
-	}
-	block, err := m.node.db.BlockByIndex(*cp.LastIndexID, nil)
-	if err == nil && block.Slot == cp.LastSlot &&
-		bytes.Equal(block.Hash, cp.LastBlockHash) {
-		point := ocommon.NewPoint(cp.LastSlot, cp.LastBlockHash)
-		return *cp.LastIndexID + 1, &point, floor, false, nil
 	}
 	if start, previous, ok, err := m.rewindDatumIndex(ctx, cp, floor); err != nil {
 		return 0, nil, 0, false, fmt.Errorf("rewind datum index: %w", err)
@@ -1309,8 +1363,21 @@ func (m *storageFeatureBackfill) txResume(
 		return start, nil, 0, empty, err
 	}
 	lineage := progress.Lineage
-	if oldest, ok := m.node.db.OldestRetainedSlot(); ok &&
-		oldest > progress.Floor {
+	matches, expired, err := m.checkResumePoint(
+		progress.Floor, lineage.Index, lineage.Slot, lineage.Hash,
+	)
+	if err != nil {
+		return 0, nil, 0, false, err
+	}
+	if matches {
+		point := ocommon.NewPoint(lineage.Slot, lineage.Hash)
+		return progress.Cursor, &point, progress.Floor, false, nil
+	}
+	if m.txReady.Load() {
+		m.withdrawReadiness(plugin.StorageFeatureTxHistoryBackfill)
+		return 0, nil, 0, false, errStorageFeatureBackfillReset
+	}
+	if expired {
 		if err := m.node.utxoSet.ResetTxIndexBackfill(); err != nil {
 			return 0, nil, 0, false, fmt.Errorf(
 				"expire transaction index: %w",
@@ -1320,12 +1387,6 @@ func (m *storageFeatureBackfill) txResume(
 		*progress = ledger.TxIndexBackfillProgress{}
 		start, empty, err := m.firstRetainedIndex(ctx)
 		return start, nil, 0, empty, err
-	}
-	block, err := m.node.db.BlockByIndex(lineage.Index, nil)
-	if err == nil && block.Slot == lineage.Slot &&
-		bytes.Equal(block.Hash, lineage.Hash) {
-		point := ocommon.NewPoint(lineage.Slot, lineage.Hash)
-		return progress.Cursor, &point, progress.Floor, false, nil
 	}
 	index, point, ok, err := m.rollbackRewindTarget(
 		ctx, lineage.Index, progress.Floor,

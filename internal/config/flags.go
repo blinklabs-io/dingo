@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -1509,10 +1510,18 @@ func applyChangedFlags(flags *pflag.FlagSet, cfg *Config) error {
 	if err := applySecretFileFlags(flags, cfg); err != nil {
 		return err
 	}
-	if cfg.Network != previousNetwork {
-		clearMidnightNetworkDefaults(cfg, previousNetwork)
+	// Preview is only a default. Resolve a supplied magic after merging
+	// all sources, before topology and genesis use the name. Leave its
+	// provenance implicit so an existing database can still supply it.
+	if cfg.Network == ouroboros.NetworkCardanoPreview.Name &&
+		!cfg.provenance.IsExplicit("Network") &&
+		cfg.provenance.IsExplicit("NetworkMagic") && cfg.NetworkMagic != 0 {
+		cfg.Network = ""
+		if known, ok := ouroboros.NetworkByNetworkMagic(cfg.NetworkMagic); ok {
+			cfg.Network = known.Name
+		}
 	}
-	applyMidnightNetworkDefaults(cfg)
+	ReapplyMidnightNetworkDefaults(cfg, previousNetwork)
 	return nil
 }
 

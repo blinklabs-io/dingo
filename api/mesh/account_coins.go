@@ -27,7 +27,7 @@ import (
 
 // handleAccountCoins handles POST /account/coins.
 //
-// Mesh defines the response as the account's complete coin set: a client
+// Mesh requires every coin in the requested currencies: a client
 // treats an omitted coin as absent, so the response has no pagination and no
 // size refusal. The UTxOs are read in bounded pages from one database
 // snapshot and each page is encoded and flushed before the next is read, so
@@ -58,23 +58,17 @@ func (s *Server) handleAccountCoins(
 		writeError(w, wrapErr(ErrInvalidRequest, err))
 		return
 	}
-	stream := &coinStream{w: w, rc: http.NewResponseController(w)}
-	tip, err := s.config.Database.ScanUtxosByAddress(
-		r.Context(),
-		&models.UtxoWithOrderingQuery{
-			AddressPatterns: []models.UtxoAddressPattern{pattern},
-			Limit:           s.config.accountCoinsPageSize,
-		},
-		s.config.accountCoinsPageCandidates,
-		s.config.accountCoinsPageBytes,
-		stream.writePage,
-	)
+	filter, meshErr := requestedCurrencies(req.Currencies)
+	if meshErr != nil {
+		writeError(w, meshErr)
+		return
+	}
+	stream := &coinStream{
+		w: w, rc: http.NewResponseController(w), filter: filter,
+	}
+	blockID, err := s.scanAccount(r.Context(), pattern, stream.writePage)
 	if err == nil {
-		var blockID *BlockIdentifier
-		blockID, err = s.tipBlockID(tip)
-		if err == nil {
-			err = stream.finish(blockID)
-		}
+		err = stream.finish(blockID)
 	}
 	if err == nil {
 		return
@@ -107,6 +101,7 @@ func (s *Server) handleAccountCoins(
 // opens with the first page and the document closes only in finish, after
 // the scan has succeeded.
 type coinStream struct {
+	filter  currencyFilter
 	w       http.ResponseWriter
 	rc      *http.ResponseController
 	started bool
@@ -126,28 +121,12 @@ func (c *coinStream) start() {
 
 // writePage encodes one page of UTxOs and flushes it to the client before
 // the scan reads the next page. It retains nothing from the page.
-func (c *coinStream) writePage(page []models.UtxoWithOrdering) error {
+func (c *coinStream) writePage(utxos []models.Utxo) error {
 	c.start()
-	utxos := make([]models.Utxo, 0, len(page))
-	for i := range page {
-		utxo := page[i].Utxo
-		// The page carries output CBOR but not the asset table; the output
-		// holds the same native assets.
-		if len(utxo.Assets) == 0 && len(utxo.Cbor) > 0 {
-			assets, err := outputAssets(&utxo)
-			if err != nil {
-				return fmt.Errorf(
-					"decode assets of %x#%d: %w",
-					utxo.TxId,
-					utxo.OutputIdx,
-					err,
-				)
-			}
-			utxo.Assets = assets
-		}
-		utxos = append(utxos, utxo)
-	}
 	for _, coin := range utxosToCoins(utxos) {
+		if !c.filter.matches(coin.Amount.Currency) {
+			continue
+		}
 		raw, err := json.Marshal(coin)
 		if err != nil {
 			return err

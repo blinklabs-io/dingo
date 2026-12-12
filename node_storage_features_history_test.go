@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/api/utxorpc"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
@@ -31,9 +32,11 @@ import (
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	"github.com/blinklabs-io/dingo/internal/test/leiosclosurefixture"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -331,6 +334,14 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 
 	stored, err := c.node.utxoSet.TxIndexBackfillProgress()
 	require.NoError(t, err)
+	txFeature := plugin.StorageFeatureTxHistoryBackfill
+	txGen := c.worker.generation(txFeature)
+	require.True(t, c.worker.publishResult(txFeature, txGen, nil))
+	_, _, _, _, err = c.worker.txResume(t.Context(), stored)
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+	require.False(t, c.worker.txReady.Load())
+	require.Greater(t, c.worker.generation(txFeature), txGen)
+	require.Equal(t, gone, stored.Lineage.Index)
 	start, previous, floor, empty, err := c.worker.txResume(t.Context(), stored)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -352,6 +363,16 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 		datumIndexBackfillPhase, nil,
 	)
 	require.NoError(t, err)
+	// The worker can detect a fork before the rollback event arrives.
+	feature := plugin.StorageFeatureDatumIndex
+	generation := c.worker.generation(feature)
+	require.True(t, c.worker.publishResult(feature, generation, nil))
+	_, _, _, _, err = c.worker.datumResume(t.Context(), cp)
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+	after, ready := c.worker.datumReadGeneration()
+	require.False(t, ready)
+	require.Greater(t, after, generation)
+	require.Equal(t, gone, *cp.LastIndexID)
 	start, previous, floor, empty, err = c.worker.datumResume(t.Context(), cp)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -416,6 +437,75 @@ func TestStorageFeatureReadinessTracksRollbackLineage(t *testing.T) {
 	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
 	require.NoError(t, err)
 	require.True(t, ready, "the rolled-back tip agrees with the indexed point")
+}
+
+type datumReadHook struct {
+	types.PayloadResolver
+	onRead func()
+}
+
+func (h datumReadHook) ResolvePayload(offset []byte) ([]byte, error) {
+	data, err := h.PayloadResolver.ResolvePayload(offset)
+	h.onRead()
+	return data, err
+}
+
+func TestDatumReadRejectsRebuiltIndexAtSameTip(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 2)
+	feature := plugin.StorageFeatureDatumIndex
+	c.node.config.storageFeatures = []plugin.StorageFeature{feature}
+	c.node.storageFeatureBackfill.Store(c.worker)
+	last := c.blocks[1]
+	c.worker.setTip(
+		feature,
+		ocommon.NewPoint(last.Slot, last.Hash),
+		last.Number,
+	)
+	generation := c.worker.generation(feature)
+	require.True(t, c.worker.publishResult(feature, generation, nil))
+
+	db := c.node.datumIndexDB
+	archive := testutil.NewPayloadArchive()
+	body := []byte{0x01}
+	keys := [][]byte{lcommon.Blake2b256Hash(body).Bytes()}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			txn.Metadata().(types.PayloadLocatorSetter).SetPayloadLocator(
+				archive,
+			)
+			return db.SetDatum(body, last.Slot, txn)
+		},
+	))
+	resolver := db.Metadata().(types.PayloadResolverSetter)
+	resolver.SetPayloadResolver(datumReadHook{archive, func() {
+		// The worker can finish a fresh pass before the reader checks
+		// readiness again. Both the ledger point and readiness match.
+		c.worker.invalidate(feature)
+		c.worker.publishResult(feature, c.worker.generation(feature), nil)
+	}})
+	q := c.node.utxorpcQueryDatabase()
+	rows, _, err := q.Datums(t.Context(), keys)
+	require.Greater(t, c.worker.generation(feature), generation)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Nil(t, rows)
+
+	resolver.SetPayloadResolver(datumReadHook{archive, func() {
+		gen := c.worker.generation(feature)
+		require.True(t, c.worker.publishResult(feature, gen, io.ErrUnexpectedEOF))
+		gen = c.worker.generation(feature)
+		require.True(t, c.worker.publishResult(feature, gen, nil))
+	}})
+	rows, _, err = q.Datums(t.Context(), keys)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Nil(t, rows)
+
+	resolver.SetPayloadResolver(archive)
+	rows, _, err = q.Datums(t.Context(), keys)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0])
+	require.Equal(t, body, rows[0].RawDatum)
 }
 
 func TestStorageFeatureReadinessDiscardsInvalidatedResults(t *testing.T) {

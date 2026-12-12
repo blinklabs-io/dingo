@@ -16,6 +16,9 @@ package sqlstore
 
 import (
 	"bytes"
+	"fmt"
+	"math"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -43,11 +46,9 @@ func balanceLimitsUtxo(
 	txByte byte,
 ) models.Utxo {
 	t.Helper()
-	addrBytes, err := addr.Bytes()
-	require.NoError(t, err)
 	return models.Utxo{
 		TxId:          bytes.Repeat([]byte{txByte}, 32),
-		Address:       addrBytes,
+		Address:       []byte(addr.String()),
 		PaymentKey:    addr.PaymentKeyHash().Bytes(),
 		PaymentScript: models.PaymentScriptFromAddress(addr),
 		AddedSlot:     uint64(txByte),
@@ -165,8 +166,51 @@ func TestGetUtxoBalanceByAddressWithinLimits(t *testing.T) {
 		Lovelace:  2_000_000,
 		UtxoCount: 2,
 		Assets: []models.AssetBalance{
-			{PolicyId: policy, Name: []byte("a"), Amount: 1},
-			{PolicyId: policy, Name: []byte("b"), Amount: 5},
+			{PolicyId: policy, Name: []byte("a"), Amount: big.NewInt(1)},
+			{PolicyId: policy, Name: []byte("b"), Amount: big.NewInt(5)},
 		},
 	}, got)
+}
+
+func TestAddressAssetTotalsBeyondUint64(t *testing.T) {
+	t.Parallel()
+	store := withAPIStorage(newMigratedSQLiteStore(t))
+	addr := balanceLimitsAddress(t, 0x63)
+	policy := bytes.Repeat([]byte{0x52}, lcommon.AddressHashSize)
+	var outputs []models.Utxo
+	for i, amount := range []types.Uint64{math.MaxInt64, math.MaxInt64, 2, 7} {
+		output := balanceLimitsUtxo(t, addr, byte(i+1))
+		output.Assets = []models.Asset{
+			{PolicyId: policy, Name: []byte("a"), Amount: amount},
+		}
+		outputs = append(outputs, output)
+	}
+	require.NoError(t, store.ImportUtxos(outputs, nil))
+	t.Run("current", func(t *testing.T) {
+		live, err := store.GetUtxoBalanceByAddress(
+			addr,
+			models.UtxoAddressMatchPaymentCred,
+			models.AddressBalanceLimits{},
+			nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, live.Assets, 1)
+		require.Equal(
+			t,
+			"18446744073709551623",
+			fmt.Sprint(live.Assets[0].Amount),
+		)
+	})
+	t.Run("historical", func(t *testing.T) {
+		historical, err := store.GetUtxoBalanceByAddressAtSlot(
+			[]byte(addr.String()), 3, 0, nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, historical.Assets, 1)
+		require.Equal(
+			t,
+			"18446744073709551616",
+			fmt.Sprint(historical.Assets[0].Amount),
+		)
+	})
 }
