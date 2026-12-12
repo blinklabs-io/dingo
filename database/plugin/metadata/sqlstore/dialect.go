@@ -260,15 +260,8 @@ func SQLiteDialect() Dialect {
 			return &sql.TxOptions{ReadOnly: readOnly}
 		},
 		analyze: execStatements("ANALYZE"),
-		// A bounded ANALYZE of every table rather than PRAGMA optimize:
-		// optimize re-analyzes a table only once its row count has moved by
-		// a large factor, so on tables growing steadily through a sync the
-		// statistics lagged far behind and steered queries to indexes that
-		// were selective only when the table was small. analysis_limit
-		// samples each index instead of reading it whole, which keeps the
-		// sole write connection's pause short, and the connection's own
-		// limit is restored afterwards so an explicit full ANALYZE stays
-		// exact.
+		// SQLite's analysis_limit does not bound preliminary B-tree counts.
+		// Sample rowid strata into a bounded in-memory database instead.
 		optimize:       sqliteBoundedAnalyze,
 		updateFromJoin: standardUpdateFromJoinSQL,
 	}
@@ -405,12 +398,11 @@ func (d dialect) SupportsReturning() bool {
 	return d.name != "mysql"
 }
 
-// sqliteAnalysisLimit is the rows per index a bounded ANALYZE samples.
+// sqliteAnalysisLimit bounds the rowid sample copied from each table.
 const sqliteAnalysisLimit = 1000
 
-// sqliteBoundedAnalyze runs ANALYZE under analysis_limit, then restores the
-// connection's previous limit, which it can read only from an executor that
-// also queries.
+// sqliteBoundedAnalyze respects a smaller connection analysis_limit without
+// changing the behavior of an explicit full ANALYZE.
 func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
 	return sqliteBoundedAnalyzeTarget(ctx, exec, "")
 }
@@ -437,11 +429,11 @@ func sqliteBoundedAnalyzeTarget(
 	if _, err := exec.ExecContext(ctx, fmt.Sprintf("PRAGMA analysis_limit = %d", limit)); err != nil {
 		return err
 	}
-	statement := "ANALYZE"
-	if target != "" {
-		statement += ` "` + strings.ReplaceAll(target, `"`, `""`) + `"`
+
+	done, err := sqliteSmallNativeAnalyze(ctx, exec, target)
+	if err == nil && !done {
+		err = sqliteSampledAnalyze(ctx, exec, target, limit)
 	}
-	_, err := exec.ExecContext(ctx, statement)
 	// Restore even when ctx was canceled mid-pass: a limit left behind would
 	// sample every later explicit ANALYZE on this connection.
 	if _, rerr := exec.ExecContext(

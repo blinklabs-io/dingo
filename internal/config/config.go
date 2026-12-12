@@ -1628,11 +1628,12 @@ type Config struct {
 	DatabaseLifecycle DatabaseLifecycleConfig `yaml:"databaseLifecycle"`
 
 	// PlannerStatsRefreshEnabled runs SQLite's incremental planner-statistics
-	// maintenance (a bounded ANALYZE) when the node starts and after each
+	// maintenance when the node starts and after each
 	// epoch rollover once some table has grown enough since the
 	// last run. A database that never ran ANALYZE has no sqlite_stat1, and
 	// without it some queries scan most of a large table instead of seeking an
-	// index. Each run samples at most 1000 rows per index.
+	// index. Each run copies at most 1000 rows per table into a bounded scratch
+	// database, with additional bounded index-prefix probes.
 	// Enabled by default; this is an escape hatch, not a tuning knob. Other
 	// metadata backends are unaffected.
 	PlannerStatsRefreshEnabled bool `yaml:"plannerStatsRefreshEnabled" envconfig:"DINGO_PLANNER_STATS_REFRESH_ENABLED"`
