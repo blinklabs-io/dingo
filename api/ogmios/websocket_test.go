@@ -398,26 +398,30 @@ func dialHeartbeatPeer(t *testing.T, answer bool) *heartbeatPeer {
 // handles ticks one at a time.
 func (p *heartbeatPeer) beat(t *testing.T) {
 	t.Helper()
+	stuck := time.NewTimer(testutil.AsyncWait)
+	defer stuck.Stop()
 	select {
 	case p.beats <- time.Time{}:
 	case <-p.released:
 		t.Fatal("live peer was dropped")
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
+	case <-stuck.C:
+		t.Fatal("ping loop never took the tick")
 	}
 }
 
 // await waits for an event of the live connection, failing the test if the
-// server releases the session first.
+// server releases the session first or the event never arrives.
 func await[T any](t *testing.T, p *heartbeatPeer, ch <-chan T) T {
 	t.Helper()
+	stuck := time.NewTimer(testutil.AsyncWait)
+	defer stuck.Stop()
 	select {
 	case v := <-ch:
 		return v
 	case <-p.released:
 		t.Fatal("live peer was dropped")
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
+	case <-stuck.C:
+		t.Fatal("connection event never arrived")
 	}
 	var zero T
 	return zero
@@ -433,12 +437,14 @@ func TestUnresponsiveWebSocketPeerIsDropped(t *testing.T) {
 	// The tick after missedHeartbeats unanswered pings drops the peer, and
 	// the ping loop takes no tick after that one.
 	p.beat(t)
+	stuck := time.NewTimer(testutil.AsyncWait)
+	defer stuck.Stop()
 	select {
 	case p.beats <- time.Time{}:
 		t.Fatal("ping loop kept running after the peer was dropped")
 	case <-p.released:
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
+	case <-stuck.C:
+		t.Fatal("unresponsive peer was never dropped")
 	}
 }
 

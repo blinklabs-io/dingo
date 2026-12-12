@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -591,21 +592,19 @@ func TestReviewEvaluationReceivesRequestCancellation(t *testing.T) {
 	)
 }
 
+// deadlineObservingEvaluator reports the deadline of the context it is
+// given and fails the evaluation.
 type deadlineObservingEvaluator struct {
-	observed chan error
+	observed chan time.Time
 }
 
 func (e *deadlineObservingEvaluator) EvaluateTxContext(
 	ctx context.Context,
 	_ lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
-	select {
-	case <-ctx.Done():
-		e.observed <- ctx.Err()
-	case <-time.After(testutil.AsyncWait):
-		e.observed <- nil
-	}
-	return 0, lcommon.ExUnits{}, nil, ctx.Err()
+	deadline, _ := ctx.Deadline()
+	e.observed <- deadline
+	return 0, lcommon.ExUnits{}, nil, errors.New("evaluation observed")
 }
 
 func TestReviewEvaluateTxToolPassesQueryTimeoutToLedger(t *testing.T) {
@@ -614,8 +613,8 @@ func TestReviewEvaluateTxToolPassesQueryTimeoutToLedger(t *testing.T) {
 		&mcp.Implementation{Name: "test", Version: "1"},
 		nil,
 	)
-	evaluator := &deadlineObservingEvaluator{observed: make(chan error, 1)}
-	registerEvaluateTxTool(server, evaluator, 50*time.Millisecond)
+	evaluator := &deadlineObservingEvaluator{observed: make(chan time.Time, 1)}
+	registerEvaluateTxTool(server, evaluator, testutil.AsyncWait)
 	cs := reviewSession(t, server)
 	txHex := "84a700818258200c07395aed88bdddc6de0518d1462dd0ec7e52e1" +
 		"e3a53599f7cdb24dc80237f8010181a20058390073a817bb425cbe179af824529d96ce" +
@@ -629,17 +628,21 @@ func TestReviewEvaluateTxToolPassesQueryTimeoutToLedger(t *testing.T) {
 		"a928a064ff9f795110bdcb8ab05d2a7a023dd15ebc42044f102ce366c0c9077024c795" +
 		"1c2d63584b7d2eea7bf1da4a7453bde4c99dd083889c1e2e2e3db804048119077a0581" +
 		"840000187b820a0a06814746010000222601f4f6"
+	// The deadline is set between these two instants, so it lies within the
+	// query timeout of them however slowly the call runs.
+	before := time.Now()
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "evaluate_tx",
 		Arguments: map[string]any{"cbor": txHex},
 	})
+	after := time.Now()
 	require.NoError(t, err)
 	require.True(t, res.IsError)
-	require.ErrorIs(
-		t,
-		testutil.RequireReceive(t, evaluator.observed, testutil.AsyncWait, "ledger evaluation"),
-		context.DeadlineExceeded,
+	deadline := testutil.RequireReceive(
+		t, evaluator.observed, testutil.AsyncWait, "ledger evaluation",
 	)
+	require.False(t, deadline.Before(before.Add(testutil.AsyncWait)))
+	require.False(t, deadline.After(after.Add(testutil.AsyncWait)))
 }
 
 func TestTableResourcesRegisteredWhenEnumerationExceedsQueryTimeout(

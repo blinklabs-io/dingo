@@ -325,6 +325,10 @@ func TestExactAddressInterruptedPageResumes(t *testing.T) {
 
 func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	t.Parallel()
+	// The deadline passes once the candidate scan is running, so it lands on
+	// that statement however slowly the host reaches it.
+	ctx := &expiringContext{Context: t.Context(), done: make(chan struct{})}
+	onSQLiteCall(t, "qa_expire_candidate_scan", ctx.expire)
 	consensus, err := dbtest.NewDatabase(
 		t, &database.Config{DataDir: t.TempDir()},
 	)
@@ -348,7 +352,8 @@ func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	_, err = raw.Exec(`ALTER TABLE utxo RENAME TO stored_utxo;
  CREATE VIEW utxo AS
  WITH RECURSIVE candidates(n) AS (
-  VALUES(1) UNION ALL SELECT n+1 FROM candidates WHERE n<1000000000
+  VALUES(1) UNION ALL
+  SELECT n+1+qa_expire_candidate_scan() FROM candidates WHERE n<1000000000
  )
  SELECT stored_utxo.*, candidates.n AS candidate FROM stored_utxo CROSS JOIN candidates;`)
 	require.NoError(t, err)
@@ -361,8 +366,6 @@ func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	require.NoError(t, err)
 	pattern, err := models.ExactUtxoAddressPattern(address)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
 	start := time.Now()
 	page, err := db.UtxosByAddressPage(ctx, &models.UtxoWithOrderingQuery{
 		AddressPatterns: []models.UtxoAddressPattern{pattern}, Limit: 100,
