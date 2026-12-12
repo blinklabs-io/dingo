@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -240,4 +241,89 @@ func TestImportedBlockCountRollbackRemovesBothTables(t *testing.T) {
 	).Scan(&rolledRows))
 	require.Zero(t, rolledRows,
 		"per-pool rows captured above the rollback slot are deleted too")
+}
+
+// lookupRewardDialect exercises the portable fallback without a MySQL server.
+type lookupRewardDialect struct{ Dialect }
+
+func (lookupRewardDialect) SupportsReturning() bool { return false }
+
+func TestSaveRewardAccountOutputsMixedInsertUpdate(t *testing.T) {
+	t.Parallel()
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			if fallback {
+				store.dialect = lookupRewardDialect{store.dialect}
+			}
+			output := func(key byte, amount uint64) *models.RewardAccountOutput {
+				return &models.RewardAccountOutput{
+					Epoch:       414,
+					StakingKey:  []byte{key},
+					PoolKeyHash: []byte{2},
+					RewardType:  "member",
+					Amount:      types.Uint64(amount),
+				}
+			}
+			old := output(2, 10)
+			require.NoError(
+				t,
+				store.SaveRewardAccountOutputs(
+					[]*models.RewardAccountOutput{old},
+					nil,
+				),
+			)
+			oldID := old.ID
+			rows := []*models.RewardAccountOutput{
+				output(3, 30),
+				output(2, 20),
+				output(1, 40),
+				output(2, 50),
+			}
+			require.NoError(t, store.SaveRewardAccountOutputs(rows, nil))
+			require.Equal(t, oldID, rows[1].ID)
+			require.Equal(t, oldID, rows[3].ID)
+			require.NotEqual(t, rows[0].ID, rows[2].ID)
+			saved, err := store.GetRewardAccountOutputs(414, nil)
+			require.NoError(t, err)
+			require.Len(t, saved, 3)
+			byKey := make(map[string]*models.RewardAccountOutput, len(saved))
+			for _, row := range saved {
+				byKey[string(row.StakingKey)] = row
+			}
+			for _, row := range rows {
+				require.NotNil(t, byKey[string(row.StakingKey)])
+				require.Equal(t, byKey[string(row.StakingKey)].ID, row.ID)
+			}
+			require.Equal(t, types.Uint64(50), byKey[string([]byte{2})].Amount)
+		})
+	}
+}
+
+func BenchmarkRewardAccountOutputUpsert(b *testing.B) {
+	for _, fallback := range []bool{false, true} {
+		b.Run(fmt.Sprintf("fallback=%t", fallback), func(b *testing.B) {
+			store := newBenchmarkStore(b)
+			if fallback {
+				store.dialect = lookupRewardDialect{store.dialect}
+			}
+			rows := make([]*models.RewardAccountOutput, 1000)
+			for i := range rows {
+				rows[i] = &models.RewardAccountOutput{
+					Epoch:       414,
+					StakingKey:  deltaCredKey(i),
+					PoolKeyHash: deltaPoolKey(i % 4),
+					RewardType:  "member",
+					Amount:      100,
+				}
+			}
+			require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
+			}
+		})
+	}
 }
