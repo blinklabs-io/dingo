@@ -1211,6 +1211,9 @@ boundary_slot = excluded.boundary_slot`
 		// Return natural keys too: SQLite does not promise RETURNING row order.
 		rows, err = db.QueryContext(ctx, s.dialect.Rebind(query+`
 RETURNING id, epoch, credential_tag, staking_key, pool_key_hash, reward_type`), args...)
+		if err != nil {
+			return nil, fmt.Errorf("insert reward account output batch: %w", err)
+		}
 	} else {
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {
 			return nil, fmt.Errorf("insert reward account output batch: %w", err)
@@ -1233,15 +1236,6 @@ RETURNING id, epoch, credential_tag, staking_key, pool_key_hash, reward_type`), 
 			// See saveRewardStakeInputChunk: an uncast parameter takes the
 			// connection character set and loses hash bytes above 0x7f.
 			rowSelectTemplate = "SELECT ? AS epoch, ? AS credential_tag, CAST(? AS BINARY) AS staking_key, CAST(? AS BINARY) AS pool_key_hash, ? AS reward_type"
-		}
-		if s.dialect.Name() == "postgres" {
-			// See GetAccountsByCredential's identical cast for why: an otherwise
-			// untyped derived-table parameter resolves to text on Postgres rather
-			// than being inferred from the joined columns, which fails the join
-			// once compared against epoch/credential_tag (BIGINT) or
-			// staking_key/pool_key_hash (BYTEA). reward_type (VARCHAR) needs no
-			// cast: Postgres's text default already matches it.
-			rowSelectTemplate = "SELECT CAST(? AS BIGINT) AS epoch, CAST(? AS BIGINT) AS credential_tag, CAST(? AS BYTEA) AS staking_key, CAST(? AS BYTEA) AS pool_key_hash, ? AS reward_type"
 		}
 		rowSelects := make([]string, len(params))
 		lookupArgs := make([]any, 0, len(params)*5)
@@ -1267,12 +1261,12 @@ RETURNING id, epoch, credential_tag, staking_key, pool_key_hash, reward_type`), 
 	   o.reward_type = v.reward_type`,
 		)
 		rows, err = db.QueryContext(ctx, lookupQuery, lookupArgs...)
-	}
-	if err != nil {
-		return nil, fmt.Errorf(
-			"lookup reward account output batch IDs: %w",
-			err,
-		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"lookup reward account output batch IDs: %w",
+				err,
+			)
+		}
 	}
 	defer rows.Close()
 	ids := make(map[rewardAccountOutputKey]int64, len(params))

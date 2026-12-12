@@ -386,13 +386,14 @@ func BenchmarkRewardStakeInputPoolRange(b *testing.B) {
 		}
 	}
 	require.NoError(b, store.SaveRewardStakeInputSet(414, rows, nil))
+	poolKey := deltaPoolKey(1)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		got, err := store.GetRewardStakeInputsInPoolKeyHashRange(
 			414,
-			deltaPoolKey(1),
-			deltaPoolKey(1),
+			poolKey,
+			poolKey,
 			nil,
 		)
 		require.NoError(b, err)

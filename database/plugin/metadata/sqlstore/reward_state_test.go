@@ -16,10 +16,14 @@ package sqlstore
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -297,6 +301,49 @@ func TestSaveRewardAccountOutputsMixedInsertUpdate(t *testing.T) {
 				require.Equal(t, byKey[string(row.StakingKey)].ID, row.ID)
 			}
 			require.Equal(t, types.Uint64(50), byKey[string([]byte{2})].Amount)
+		})
+	}
+}
+
+// failingWriteQueryer fails every statement, as a rejected upsert does.
+type failingWriteQueryer struct{ queryer }
+
+var errRewardOutputWrite = errors.New("reward output write rejected")
+
+func (failingWriteQueryer) ExecContext(
+	context.Context, string, ...any,
+) (sql.Result, error) {
+	return nil, errRewardOutputWrite
+}
+
+func (failingWriteQueryer) QueryContext(
+	context.Context, string, ...any,
+) (*sql.Rows, error) {
+	return nil, errRewardOutputWrite
+}
+
+func TestInsertRewardAccountOutputChunkLabelsWriteFailure(t *testing.T) {
+	t.Parallel()
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			if fallback {
+				store.dialect = lookupRewardDialect{store.dialect}
+			}
+			_, err := store.insertRewardAccountOutputChunk(
+				t.Context(),
+				failingWriteQueryer{},
+				[]sqlitequery.SaveRewardAccountOutputParams{{
+					Epoch:       414,
+					StakingKey:  []byte{1},
+					PoolKeyHash: []byte{2},
+					RewardType:  "member",
+				}},
+			)
+			require.ErrorIs(t, err, errRewardOutputWrite)
+			require.ErrorContains(t, err, "insert reward account output batch")
+			require.NotContains(t, err.Error(), "lookup")
 		})
 	}
 }
