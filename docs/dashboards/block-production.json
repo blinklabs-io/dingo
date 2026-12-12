@@ -3045,7 +3045,7 @@
     {
       "type": "stat",
       "title": "Leader Schedule",
-      "description": "Epoch of the cached leader schedule and its scheduled leader slots, the scheduled slots the slot clock has reached since forging started, the slots until the next scheduled leader slot (1 second each on the public networks), and leader slots in 24h that did not end with an adopted block of this node's own (red above 0). n/a on a node that does not forge.",
+      "description": "Epoch of the cached leader schedule and its scheduled leader slots, the scheduled slots the slot clock has reached since forging started, the absolute slot number of the next scheduled leader slot after the slot clock's last reading, and leader slots in 24h that did not end with an adopted block of this node's own (red above 0). n/a on a node that does not forge.",
       "transparent": true,
       "datasource": {
         "type": "prometheus",
@@ -3094,8 +3094,8 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "(dingo_leader_next_slot{network=\"$network\",instance=~\"$instance\"} > 0) - on (instance, network) group_left () (cardano_node_metrics_slotNum_int{network=\"$network\",instance=~\"$instance\"} + dingo_tip_gap_slots{network=\"$network\",instance=~\"$instance\"})",
-          "legendFormat": "{{instance}} next leader slot in {{pool_id}}",
+          "expr": "dingo_leader_next_slot{network=\"$network\",instance=~\"$instance\"} > 0",
+          "legendFormat": "{{instance}} next leader slot {{pool_id}}",
           "range": false,
           "instant": true,
           "refId": "D"
@@ -3140,7 +3140,7 @@
             "properties": [
               {
                 "id": "unit",
-                "value": "suffix: slots"
+                "value": "none"
               }
             ]
           },
@@ -3341,8 +3341,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Next Leader Slot Countdown",
-      "description": "Slots until the next scheduled leader slot, falling by one per slot and resetting when it passes, with the leader slots scheduled in the current epoch on the right axis. Empty where the cached schedules hold no further leader slot.",
+      "title": "Next Leader Slot",
+      "description": "Absolute slot number of the next scheduled leader slot after the slot clock's last reading, stepping up when that slot passes, beside the applied tip slot, with the leader slots scheduled in the current epoch on the right axis. The gap between the two lines is measured from the applied tip, which can trail the wall-clock slot, not from the current slot. Empty where the cached schedules hold no further leader slot.",
       "transparent": true,
       "datasource": {
         "type": "prometheus",
@@ -3355,8 +3355,8 @@
             "uid": "$datasource"
           },
           "editorMode": "code",
-          "expr": "(dingo_leader_next_slot{network=\"$network\",instance=~\"$instance\"} > 0) - on (instance, network) group_left () (cardano_node_metrics_slotNum_int{network=\"$network\",instance=~\"$instance\"} + dingo_tip_gap_slots{network=\"$network\",instance=~\"$instance\"})",
-          "legendFormat": "{{instance}} slots until next leader slot {{pool_id}}",
+          "expr": "dingo_leader_next_slot{network=\"$network\",instance=~\"$instance\"} > 0",
+          "legendFormat": "{{instance}} next leader slot {{pool_id}}",
           "range": true,
           "instant": false,
           "refId": "A"
@@ -3372,6 +3372,18 @@
           "range": true,
           "instant": false,
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "$datasource"
+          },
+          "editorMode": "code",
+          "expr": "cardano_node_metrics_slotNum_int{network=\"$network\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} applied tip slot",
+          "range": true,
+          "instant": false,
+          "refId": "C"
         }
       ],
       "fieldConfig": {
