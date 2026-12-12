@@ -260,8 +260,11 @@ func SQLiteDialect() Dialect {
 			return &sql.TxOptions{ReadOnly: readOnly}
 		},
 		analyze: execStatements("ANALYZE"),
-		// SQLite's analysis_limit does not bound preliminary B-tree counts.
-		// Sample rowid strata into a bounded in-memory database instead.
+		// analysis_limit does not bound preliminary B-tree counts. Small
+		// databases retain native analysis under a byte cap; larger ones
+		// use bounded rowid samples and physical B-tree estimates.
+		// PRAGMA optimize's coarse growth threshold leaves steadily growing
+		// catch-up tables with stale plans.
 		optimize:       sqliteBoundedAnalyze,
 		updateFromJoin: standardUpdateFromJoinSQL,
 	}

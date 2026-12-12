@@ -202,8 +202,11 @@ Skipped AUTOINCREMENT values and deleted rowids are not counted as rows.
 Prefix estimates combine sampled distinct-value frequencies with up to eight
 covered-index group probes per prefix, each limited to 1024 entries. A partial
 index missed by the table sample still receives its physical cardinality and
-bounded group probes; unresolved prefix counts remain conservative. Statistics
-publish in one savepoint, stale STAT4 samples are dropped, and explicit full
+bounded group probes; unresolved prefix counts remain conservative. Expression
+keys use native analysis of the bounded scratch rows, preserving expression
+and collation semantics; repeated prefix averages scale conservatively while
+prefixes unique across multiple sampled rows remain at one. Singleton and
+unsampled expression indexes conservatively use one group. Statistics publish in one savepoint, stale STAT4 samples are dropped, and explicit full
 `ANALYZE` is unchanged. A smaller existing connection analysis limit also limits
 the row sample and is restored afterwards. There is no timer between rollovers. An
 epoch pass is skipped until some table's highest rowid (`MAX(rowid)`, one

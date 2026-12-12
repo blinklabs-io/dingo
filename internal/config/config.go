@@ -1632,7 +1632,8 @@ type Config struct {
 	// epoch rollover once some table has grown enough since the
 	// last run. A database that never ran ANALYZE has no sqlite_stat1, and
 	// without it some queries scan most of a large table instead of seeking an
-	// index. Each run copies at most 1000 rows per table into a bounded scratch
+	// index. Small databases use native ANALYZE under a byte cap. Large
+	// databases copy at most 1000 rows per table into a bounded scratch
 	// database, with additional bounded index-prefix probes.
 	// Enabled by default; this is an escape hatch, not a tuning knob. Other
 	// metadata backends are unaffected.

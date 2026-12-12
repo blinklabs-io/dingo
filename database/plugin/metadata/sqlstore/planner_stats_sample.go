@@ -405,6 +405,7 @@ func sqliteSampleIndexStat(
 		return "", err
 	}
 	var keys []string
+	hasExpression := false
 	defer rows.Close()
 	for rows.Next() {
 		var name sql.NullString
@@ -414,8 +415,9 @@ func sqliteSampleIndexStat(
 			return "", err
 		}
 		if !name.Valid {
-			rows.Close()
-			return "", fmt.Errorf("cannot estimate expression index %s", index)
+			hasExpression = true
+			keys = append(keys, "")
+			continue
 		}
 		keys = append(keys, quote(name.String)+" COLLATE "+quote(coll))
 	}
@@ -426,6 +428,9 @@ func sqliteSampleIndexStat(
 	}
 	if entries == 0 {
 		return strings.TrimSpace(strings.Repeat("0 ", len(keys)+1)), nil
+	}
+	if hasExpression {
+		return sqliteExpressionSampleStat(ctx, db, index, entries, len(keys))
 	}
 	var definition sql.NullString
 	if err = db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=?", index).Scan(&definition); err != nil {
@@ -776,4 +781,71 @@ func sqliteSmallNativeAnalyze(
 	}
 	committed = true
 	return true, nil
+}
+
+// SQLite does not expose expression text through index_xinfo. Analyze those
+// keys on the bounded scratch database to retain native expression/collation
+// semantics. Repeated prefix averages scale conservatively; unique prefixes
+// across multiple sampled rows stay at one. Singleton and unsampled indexes
+// are treated as one group because their distinctness is unknown.
+func sqliteExpressionSampleStat(
+	ctx context.Context,
+	sample *sql.DB,
+	index string,
+	entries int64,
+	keyCount int,
+) (string, error) {
+	quote := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+	// The scratch database owns no caller settings and needs no STAT4 payloads.
+	if _, err := sample.ExecContext(ctx, "PRAGMA analysis_limit = "+strconv.Itoa(sqliteAnalysisLimit)); err != nil {
+		return "", err
+	}
+	if _, err := sample.ExecContext(ctx, "ANALYZE main."+quote(index)); err != nil {
+		return "", err
+	}
+	fields := make([]string, keyCount+1)
+	for i := range fields {
+		fields[i] = strconv.FormatInt(entries, 10)
+	}
+	var stat string
+	err := sample.QueryRowContext(ctx, "SELECT stat FROM main.sqlite_stat1 WHERE idx=?", index).
+		Scan(&stat)
+	if errors.Is(err, sql.ErrNoRows) {
+		return strings.Join(fields, " "), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	native := strings.Fields(stat)
+	if len(native) < keyCount+1 {
+		return "", fmt.Errorf("incomplete expression statistics for %s", index)
+	}
+	count, err := strconv.ParseInt(native[0], 10, 64)
+	if err != nil {
+		return "", err
+	}
+	if count == 0 {
+		return strings.Join(fields, " "), nil
+	}
+	previous := entries
+	for i := range keyCount {
+		average, err := strconv.ParseInt(native[i+1], 10, 64)
+		if err != nil {
+			return "", err
+		}
+		scaled := int64(1)
+		if average >= count {
+			scaled = entries
+		} else if average > 1 {
+			scaled = max(1, int64(math.Ceil(float64(average)*float64(entries)/float64(count))))
+		}
+		scaled = min(scaled, previous)
+		previous = scaled
+		fields[i+1] = strconv.FormatInt(scaled, 10)
+	}
+	result := strings.Join(fields, " ")
+	if len(native) > keyCount+1 {
+		result += " " + strings.Join(native[keyCount+1:], " ")
+	}
+	return result, nil
 }

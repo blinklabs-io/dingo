@@ -234,3 +234,64 @@ func TestPlannerCatchUpDoesNotRescaleUnchangedSparseTable(t *testing.T) {
 		"another table's growth must not count skipped IDs as new rows",
 	)
 }
+
+func TestBoundedAnalyzeSupportsExpressionIndexes(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	_, err := store.writeDB.ExecContext(
+		ctx,
+		`CREATE TABLE expression_probe(id INTEGER PRIMARY KEY,k TEXT);
+ CREATE INDEX expression_lower ON expression_probe(lower(k) COLLATE NOCASE DESC);
+ CREATE INDEX expression_compound ON expression_probe(length(k),lower(k),id DESC) WHERE k IS NOT NULL;
+ CREATE INDEX expression_empty ON expression_probe(upper(k)) WHERE k='absent';
+ CREATE INDEX expression_plain ON expression_probe(k);
+ WITH RECURSIVE n(x) AS(SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+ INSERT INTO expression_probe SELECT x,CASE x%4 WHEN 0 THEN 'ALPHA' WHEN 1 THEN 'BETA' WHEN 2 THEN 'GAMMA' ELSE 'DELTA' END FROM n;`,
+	)
+	require.NoError(t, err)
+	conn, err := store.writeDB.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, sqliteSampledAnalyze(ctx, conn, "", 1000))
+	var lower string
+	require.NoError(
+		t,
+		conn.QueryRowContext(ctx, "SELECT stat FROM main.sqlite_stat1 WHERE idx='expression_lower'").
+			Scan(&lower),
+	)
+	var count, average int
+	_, err = fmt.Sscan(lower, &count, &average)
+	require.NoError(t, err)
+	require.InDelta(t, 10000, count, 3000)
+	require.InDelta(t, 2500, average, 750)
+	var compound string
+	require.NoError(
+		t,
+		conn.QueryRowContext(ctx, "SELECT stat FROM main.sqlite_stat1 WHERE idx='expression_compound'").
+			Scan(&compound),
+	)
+	var byLength, byLower, byID int
+	_, err = fmt.Sscan(compound, &count, &byLength, &byLower, &byID)
+	require.NoError(t, err)
+	require.Greater(t, byLength, byLower)
+	require.Equal(t, 1, byID, "the unique full prefix must remain selective")
+	var empty string
+	require.NoError(
+		t,
+		conn.QueryRowContext(ctx, "SELECT stat FROM main.sqlite_stat1 WHERE idx='expression_empty'").
+			Scan(&empty),
+	)
+	require.Equal(t, "0 0", empty)
+	var plain string
+	require.NoError(
+		t,
+		conn.QueryRowContext(ctx, "SELECT stat FROM main.sqlite_stat1 WHERE idx='expression_plain'").
+			Scan(&plain),
+	)
+	require.NotEmpty(
+		t,
+		plain,
+		"an expression index must not abort other statistics",
+	)
+}
