@@ -6,6 +6,9 @@
 # DingoBlockfetchDelayHigh cases replay the shape of a metadata VACUUM stall:
 # the write pool's cumulative wait jumps while the WAL grows by gigabytes and
 # the blockfetch delay ring reports a single block minutes late.
+# The indexer_ case shows the same rules reading an API-mode node's indexer
+# database, and the UTxO set cases cover DingoUtxoSetMissingInputs,
+# DingoUtxoSetDuplicateOutputs and DingoUtxoSetCheckpointSkipped.
 rule_files:
   - alerts.yaml
 
@@ -72,7 +75,7 @@ tests:
               instance: n1:12798
             exp_annotations:
               summary: "Dingo write pool is contended on n1:12798"
-              description: "Node n1:12798: callers waited more than 5 seconds in total for the metadata write connection in the last 5 minutes. A long write transaction or maintenance job is holding it and ledger writes are queueing."
+              description: "Node n1:12798: callers waited more than 5 seconds in total for the metadata write connection in the last 5 minutes. A long write transaction or maintenance job is holding it and writes to that database are queueing."
       - eval_time: 14m
         alertname: DingoWALBytesHigh
         exp_alerts:
@@ -96,4 +99,120 @@ tests:
       # The latest value in the delay ring returned to normal.
       - eval_time: 25m
         alertname: DingoBlockfetchDelayHigh
+        exp_alerts: []
+
+  # An API-mode node's SQL store registers its series with the indexer_
+  # prefix and role="indexer"; the rules read them as well as the
+  # unprefixed names.
+  - interval: 1m
+    name: the indexer database series trigger the stall rules
+    input_series:
+      - series: 'indexer_dingo_database_sql_pool_wait_duration_seconds_total{pool="write",role="indexer",job="dingo",instance="n1:12798"}'
+        values: '0+0x10 167+0x20'
+      - series: 'indexer_dingo_database_sql_wal_bytes{role="indexer",job="dingo",instance="n1:12798"}'
+        values: '8600000+0x10 11520000000+0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DingoWritePoolContention
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              pool: write
+              role: indexer
+              job: dingo
+              instance: n1:12798
+            exp_annotations:
+              summary: "Dingo write pool is contended on n1:12798"
+              description: "Node n1:12798: callers waited more than 5 seconds in total for the metadata write connection in the last 5 minutes. A long write transaction or maintenance job is holding it and writes to that database are queueing."
+      - eval_time: 14m
+        alertname: DingoWALBytesHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              role: indexer
+              job: dingo
+              instance: n1:12798
+            exp_annotations:
+              summary: "Dingo SQLite WAL is oversized on n1:12798"
+              description: "Node n1:12798: the metadata WAL file has stayed above 500 MiB for 1 minute. A bulk rewrite such as VACUUM, or a checkpoint blocked by a long-lived reader, is in progress."
+
+  # A healthy node keeps every live UTxO set counter flat, however many
+  # changes it applies; counters materialized at 0 do not alert.
+  - interval: 1m
+    name: a healthy live UTxO set does not alert
+    input_series:
+      - series: 'dingo_utxo_set_changes_applied_total{network="mainnet",job="dingo",instance="n1:12798"}'
+        values: '0+500x40'
+      - series: 'dingo_utxo_set_missing_inputs_total{network="mainnet",job="dingo",instance="n1:12798"}'
+        values: '0+0x40'
+      - series: 'dingo_utxo_set_duplicate_outputs_total{network="mainnet",job="dingo",instance="n1:12798"}'
+        values: '0+0x40'
+      - series: 'dingo_utxo_set_checkpoints_skipped_total{network="mainnet",job="dingo",instance="n1:12798"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DingoUtxoSetMissingInputs
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DingoUtxoSetDuplicateOutputs
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DingoUtxoSetCheckpointSkipped
+        exp_alerts: []
+
+  # Spent inputs the set did not hold, outputs it already held and a skipped
+  # checkpoint each fire their own rule, then clear once the counter stops
+  # rising.
+  - interval: 1m
+    name: set and ledger disagreement and a skipped checkpoint fire their rules
+    input_series:
+      - series: 'dingo_utxo_set_missing_inputs_total{network="mainnet",job="dingo",instance="n1:12798"}'
+        values: '0+0x10 3+0x40'
+      - series: 'dingo_utxo_set_duplicate_outputs_total{network="mainnet",job="dingo",instance="n2:12798"}'
+        values: '0+0x10 2+0x40'
+      - series: 'dingo_utxo_set_checkpoints_skipped_total{network="mainnet",job="dingo",instance="n3:12798"}'
+        values: '0+0x10 1+0x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DingoUtxoSetMissingInputs
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              network: mainnet
+              job: dingo
+              instance: n1:12798
+            exp_annotations:
+              summary: "Dingo live UTxO set is missing spent inputs on n1:12798"
+              description: "Node n1:12798: blocks spent outputs the live UTxO set did not hold in the last 10 minutes. The set and the ledger disagree."
+      - eval_time: 12m
+        alertname: DingoUtxoSetDuplicateOutputs
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              network: mainnet
+              job: dingo
+              instance: n2:12798
+            exp_annotations:
+              summary: "Dingo live UTxO set has duplicate outputs on n2:12798"
+              description: "Node n2:12798: blocks created outputs the live UTxO set already held in the last 10 minutes. The set and the ledger disagree."
+      - eval_time: 12m
+        alertname: DingoUtxoSetCheckpointSkipped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              network: mainnet
+              job: dingo
+              instance: n3:12798
+            exp_annotations:
+              summary: "Dingo live UTxO set checkpoint skipped on n3:12798"
+              description: "Node n3:12798: a live UTxO set checkpoint was not written in the last hour because the disk lacked space for the copy."
+      # The counters stopped rising longer ago than their windows.
+      - eval_time: 35m
+        alertname: DingoUtxoSetMissingInputs
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: DingoUtxoSetDuplicateOutputs
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: DingoUtxoSetCheckpointSkipped
         exp_alerts: []
