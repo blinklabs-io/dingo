@@ -92,15 +92,18 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			Help: "Slot the history expiry scan has passed: every earlier " +
 				"block has been expired or recorded as held.",
 		})),
-		expired: promutil.Register(r, prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "dingo_history_expiry_blocks_expired_total",
-			Help: "Blocks whose bodies history expiry has expired since " +
-				"the node started.",
-		})),
+		expired: promutil.Register(
+			r,
+			prometheus.NewCounter(prometheus.CounterOpts{
+				Name: "dingo_history_expiry_blocks_expired_total",
+				Help: "Blocks whose bodies history expiry has expired since " +
+					"the node started.",
+			}),
+		),
 		held: promutil.Register(r, prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "dingo_history_expiry_held_blocks",
-			Help: "Blocks history expiry is holding back because a datum " +
-				"or script a live output names is still in use.",
+			Help: "Blocks history expiry is holding back because a " +
+				"payload still in use names them.",
 		})),
 	}
 	if r.Err() != nil {

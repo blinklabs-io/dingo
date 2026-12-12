@@ -809,6 +809,8 @@ func TestPrunerReportsExpiryMetrics(t *testing.T) {
 		})
 	})
 	assert.EqualValues(
-		t, 2, historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
+		t,
+		2,
+		historyExpiryMetrics(t, reg)["dingo_history_expiry_blocks_expired_total"],
 	)
 }
