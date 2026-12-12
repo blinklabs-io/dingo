@@ -882,8 +882,8 @@ func (ls *LedgerState) queryAnytime(
 
 // queryEraStart answers GetEraStart, a Maybe Bound: Just the era's start, or
 // Nothing for an era the chain has not entered and whose start is not yet
-// known. Unlike the era history, consensus encodes this Bound with its Peras
-// round, which is zero before the Peras era.
+// known. Consensus encodes every Bound with its Peras round, which is zero
+// before the Peras era.
 func (ls *LedgerState) queryEraStart(
 	ctx context.Context,
 	era uint,
