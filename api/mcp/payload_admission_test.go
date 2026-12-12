@@ -22,7 +22,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -87,7 +86,7 @@ func evaluateTxSession(
 		&mcp.Implementation{Name: "test", Version: "1"},
 		nil,
 	)
-	registerEvaluateTxTool(server, evaluator, 5*time.Second)
+	registerEvaluateTxTool(server, evaluator, testutil.AsyncWait)
 	return reviewSession(t, server)
 }
 
@@ -98,7 +97,7 @@ func minUtxoSession(t *testing.T, limits *readLimits) *mcp.ClientSession {
 		nil,
 	)
 	registerCardanoTools(
-		server, nil, nil, nil, "preview", 5*time.Second, limits,
+		server, nil, nil, nil, "preview", testutil.AsyncWait, limits,
 		indexerReads{},
 	)
 	return reviewSession(t, server)
@@ -240,11 +239,11 @@ func TestRunAdmittedHoldsSlotUntilWorkReturns(t *testing.T) {
 		)
 		done <- err
 	}()
-	testutil.RequireReceive(t, entered, time.Second, "work start")
+	testutil.RequireReceive(t, entered, testutil.AsyncWait, "work start")
 	cancel()
 	require.ErrorIs(
 		t,
-		testutil.RequireReceive(t, done, time.Second, "canceled call"),
+		testutil.RequireReceive(t, done, testutil.AsyncWait, "canceled call"),
 		context.Canceled,
 	)
 
@@ -265,7 +264,7 @@ func TestRunAdmittedHoldsSlotUntilWorkReturns(t *testing.T) {
 	testutil.WaitForCondition(
 		t,
 		func() bool { return len(gate) == 0 },
-		time.Second,
+		testutil.AsyncWait,
 		"slot release",
 	)
 }
