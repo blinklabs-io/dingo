@@ -191,8 +191,8 @@ list of upstream `gouroboros` rule functions. Nothing in that path reaches
 `ValidateTxDijkstra` -- which is what the node runs against live transactions
 and which differs from the upstream list (Conway and Dijkstra substitute Dingo
 implementations for the committee-certificate, unknown-voter, Plutus, fee and
-PlutusV1/V2 feature rules; the pre-Alonzo eras replace the upstream fee and
-max-size rules outright).
+PlutusV1/V2 feature rules, and Dijkstra also wraps the pool-certificate rule;
+the pre-Alonzo eras replace the upstream fee and max-size rules outright).
 
 The pinned `ouroboros-mock v0.20.5-0.20261002194245-6bfd701ae86c` corpus
 contains 2,574 Blueprint vectors and one synthetic rollback fixture. A complete
