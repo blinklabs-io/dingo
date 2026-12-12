@@ -9892,25 +9892,35 @@ bytes above `0x7f`.
 
 ### `SaveRewardAccountOutputs` ID resolution
 
-Resolving the generated IDs after a multi-row upsert into
-`reward_account_output` (multi-row upserts do not expose all generated IDs
-portably) pushes the lookup rows into a `UNION ALL`-of-literal-selects
-derived table and inner-joins it against `reward_account_output`, rather
-than an OR-chain of five-way `(epoch = ? AND credential_tag = ? AND
-staking_key = ? AND pool_key_hash = ? AND reward_type = ?)` predicates:
-`idx_reward_account_output_epoch_pool_cred_type` exists on exactly these
-five columns, but SQLite's query planner cannot reliably compile a long
-OR-chain over it into per-term index seeks, and this runs on every epoch
-boundary for every account earning a reward. The derived-table join, by
-contrast, is planned as an indexed seek per row via that index by SQLite,
-PostgreSQL, and MySQL alike. On PostgreSQL the derived-table row selects
-cast `epoch`/`credential_tag` to `BIGINT` and `staking_key`/`pool_key_hash`
-to `BYTEA`, since Postgres resolves an otherwise-untyped select-list
-parameter to `text` rather than inferring it from the joined column's real
-type, which fails the join with `operator does not exist: bytea = text`;
-`reward_type` (`VARCHAR`) needs no cast, since Postgres's untyped-parameter
-default of `text` already matches it. SQLite and MySQL infer the bound
-value's type from the join context instead and need no casts at all.
+Outputs repeating a natural key `(epoch, credential_tag, staking_key,
+pool_key_hash, reward_type)` are first collapsed to the latest one, since
+PostgreSQL rejects a multi-row upsert that targets one unique key twice. Each
+chunk of the remaining outputs is one multi-row upsert into
+`reward_account_output`, conflicting on that key. Its IDs are
+resolved one of two ways, chosen by the dialect's `SupportsReturning`:
+
+- SQLite and PostgreSQL append `RETURNING id, epoch, credential_tag,
+  staking_key, pool_key_hash, reward_type` to the upsert, so one statement
+  writes the rows and yields the ID of every inserted or updated row. SQLite
+  does not promise `RETURNING` row order, so each returned ID is matched to its
+  input by the five natural-key columns rather than by position. A failure of
+  this statement is the upsert's failure and is reported as an insert error.
+- MySQL has no `RETURNING`, and a multi-row upsert does not expose every
+  generated ID there. It runs the upsert alone, then looks the IDs up by natural
+  key in a second query: the chunk's keys form a `UNION ALL`-of-literal-selects
+  derived table inner-joined against `reward_account_output`, rather than an
+  OR-chain of five-way `(epoch = ? AND credential_tag = ? AND staking_key = ? AND
+  pool_key_hash = ? AND reward_type = ?)` predicates.
+  `idx_reward_account_output_epoch_pool_cred_type` exists on exactly these five
+  columns, but a planner cannot reliably compile a long OR-chain over it into
+  per-term index seeks, while the derived-table join is planned as an indexed
+  seek per row. The derived-table selects cast `staking_key` and
+  `pool_key_hash` to `BINARY`, since an uncast parameter takes the connection
+  character set and loses hash bytes above `0x7f`.
+
+Both paths fail the chunk if any input key has no matching row. IDs are
+assigned to the caller's outputs, every repeat of a collapsed key included, only
+after the whole save succeeds.
 
 ### `GetTransactionsByAddress` and `CountTransactionsByAddress`
 
