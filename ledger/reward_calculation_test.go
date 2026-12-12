@@ -4082,6 +4082,33 @@ func TestPrecomputedRewardAccountAmountsMatchInputs(t *testing.T) {
 		rewards.Parameters{},
 	))
 
+	// A pool declaring a cost below the enacted minimum validates against the
+	// member amounts derived from the minimum.
+	poolInputs[0].Margin = &types.Rat{Rat: new(big.Rat)}
+	const minPoolCost = uint64(100)
+	wantMinCostA := (poolReward - minPoolCost) * stakeA / delegated
+	wantMinCostB := (poolReward - minPoolCost) * stakeB / delegated
+	require.NotEqual(t, wantA, wantMinCostA)
+	minCostOutputs := []*models.RewardAccountOutput{
+		leaderOut(leaderReward),
+		memberOut(memberA, wantMinCostA),
+		memberOut(memberB, wantMinCostB),
+	}
+	require.True(t, epochengine.PrecomputedRewardAccountAmountsMatchInputs(
+		poolInputs,
+		poolOutputs,
+		stakeInputs,
+		minCostOutputs,
+		rewards.Parameters{MinPoolCost: minPoolCost},
+	))
+	require.False(t, epochengine.PrecomputedRewardAccountAmountsMatchInputs(
+		poolInputs,
+		poolOutputs,
+		stakeInputs,
+		minCostOutputs,
+		rewards.Parameters{},
+	))
+
 	// Guard the invariant this fix relies on: the pre-existing membership check
 	// accepts the redistributed set, so the amount check is the only gate that
 	// catches it.
@@ -4189,6 +4216,45 @@ func TestPrecomputedRewardPoolRewardsMatchInputs(t *testing.T) {
 
 	// A missing pool output for an input pool is rejected.
 	require.False(t, check(nil))
+
+	// An enacted minimum above the declared cost raises the operator share the
+	// stored leader reward must carry.
+	params.MinPoolCost = 5_000
+	minCostPool := rewards.Pool{
+		ID:             poolID,
+		Margin:         big.NewRat(1, 10),
+		Pledge:         500,
+		Cost:           1_000,
+		DelegatedStake: 1_000,
+		OwnerStake:     500,
+		BlocksProduced: totalBlocks,
+		TotalBlocks:    totalBlocks,
+	}
+	atMinimum, err := rewards.CalculatePoolReward(
+		minCostPool,
+		availableRewards,
+		totalActiveStake,
+		totalCirculation,
+		totalBlocks,
+		params,
+	)
+	require.NoError(t, err)
+	require.Equal(t, expected.PoolReward, atMinimum.PoolReward)
+	require.Greater(t, atMinimum.LeaderReward, expected.LeaderReward)
+	require.True(t, check([]*models.RewardPoolOutput{
+		{
+			PoolKeyHash:  poolKey,
+			TotalReward:  types.Uint64(atMinimum.PoolReward),
+			LeaderReward: types.Uint64(atMinimum.LeaderReward),
+		},
+	}))
+	require.False(t, check([]*models.RewardPoolOutput{
+		{
+			PoolKeyHash:  poolKey,
+			TotalReward:  types.Uint64(expected.PoolReward),
+			LeaderReward: types.Uint64(expected.LeaderReward),
+		},
+	}))
 }
 
 // TestPrecomputedStakeRewardsRejectPoolRewardMismatch proves the pool-reward
@@ -5875,7 +5941,6 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	)
 	ls.config.PledgeLeverageEnabled = true
 	ls.config.PledgeLeverage = 100
-	ls.config.MinPoolMargin = 250
 	performancePParamsValue := mockledger.NewMockConwayProtocolParams()
 	performancePParamsValue.NOpt = 10
 	performancePParamsValue.A0 = rewardCalcRat(1, 2)
@@ -5883,8 +5948,10 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	performancePParamsValue.Tau = rewardCalcRat(0, 1)
 	performancePParamsValue.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 9}
 	performancePParams := &performancePParamsValue
+	calculationConway := mockledger.NewMockConwayProtocolParams()
+	calculationConway.MinPoolCost = 340_000_000
 	calculationPParams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters:  mockledger.NewMockConwayProtocolParams(),
+		ConwayProtocolParameters:  calculationConway,
 		RefScriptCostMultiplier:   rewardCalcRat(1, 1),
 		MaxPledgeLeverage:         rewardCalcRat(1, 2),
 		MinPoolMargin:             rewardCalcRat(1, 20),
@@ -5909,7 +5976,92 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, params.PledgeLeverageEnabled)
 	require.Equal(t, big.NewRat(1, 2), params.PledgeLeverage)
-	require.Equal(t, big.NewRat(1, 40), params.MinPoolMargin)
+	// The enacted Dijkstra minima are authoritative at the first Dijkstra
+	// round, while the performance epoch still carries Conway parameters.
+	require.Equal(t, big.NewRat(1, 20), params.MinPoolMargin)
+	require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+}
+
+// Past the first Dijkstra round, the minima come from the performance epoch's
+// enacted parameters, like every other pool input, and a Conway round carries
+// none.
+func TestRewardParametersPoolMinimaFollowPerformanceEpoch(t *testing.T) {
+	t.Parallel()
+
+	dijkstraPParams := func(
+		minCost uint64, margin *big.Rat,
+	) *dijkstra.DijkstraProtocolParameters {
+		conwayParams := mockledger.NewMockConwayProtocolParams()
+		conwayParams.NOpt = 10
+		conwayParams.A0 = rewardCalcRat(1, 2)
+		conwayParams.Rho = rewardCalcRat(1, 100)
+		conwayParams.Tau = rewardCalcRat(0, 1)
+		conwayParams.MinPoolCost = minCost
+		return &dijkstra.DijkstraProtocolParameters{
+			ConwayProtocolParameters:  conwayParams,
+			RefScriptCostMultiplier:   rewardCalcRat(1, 1),
+			MinPoolMargin:             &cbor.Rat{Rat: margin},
+			LeiosQuorumStakeThreshold: rewardCalcRat(1, 2),
+			CommitteeStakeCoverage:    rewardCalcRat(1, 2),
+			QuorumStakeThreshold:      rewardCalcRat(1, 2),
+		}
+	}
+
+	t.Run("dijkstra performance epoch", func(t *testing.T) {
+		t.Parallel()
+		ls, db := newRewardCalculationTestLedger(t)
+		ls.activeEras = append(
+			append([]eras.EraDesc(nil), eras.Eras...),
+			eras.DijkstraEraDesc,
+		)
+		performanceCBOR, err := cbor.Encode(
+			dijkstraPParams(170_000_000, big.NewRat(1, 100)),
+		)
+		require.NoError(t, err)
+		calculationCBOR, err := cbor.Encode(
+			dijkstraPParams(340_000_000, big.NewRat(1, 20)),
+		)
+		require.NoError(t, err)
+		require.NoError(t, seedDB(t, db).SetEpoch(100, 2, nil, nil, nil, nil, eras.DijkstraEraDesc.Id, 1, 100, nil))
+		require.NoError(t, seedDB(t, db).SetEpoch(200, 3, nil, nil, nil, nil, eras.DijkstraEraDesc.Id, 1, 1_000, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(performanceCBOR, 100, 2, eras.DijkstraEraDesc.Id, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(calculationCBOR, 200, 3, eras.DijkstraEraDesc.Id, nil))
+
+		txn := db.Transaction(context.Background(), false)
+		defer func() { _ = txn.Rollback() }()
+		_, params, err := ls.engine().RewardParameters(
+			txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
+		)
+		require.NoError(t, err)
+		require.Equal(t, big.NewRat(1, 100), params.MinPoolMargin)
+		require.Equal(t, uint64(170_000_000), params.MinPoolCost)
+	})
+
+	t.Run("conway rounds carry no minima", func(t *testing.T) {
+		t.Parallel()
+		ls, db := newRewardCalculationTestLedger(t)
+		conwayParams := mockledger.NewMockConwayProtocolParams()
+		conwayParams.NOpt = 10
+		conwayParams.A0 = rewardCalcRat(1, 2)
+		conwayParams.Rho = rewardCalcRat(1, 100)
+		conwayParams.Tau = rewardCalcRat(0, 1)
+		conwayParams.MinPoolCost = 170_000_000
+		conwayCBOR, err := cbor.Encode(&conwayParams)
+		require.NoError(t, err)
+		require.NoError(t, seedDB(t, db).SetEpoch(100, 2, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 100, nil))
+		require.NoError(t, seedDB(t, db).SetEpoch(200, 3, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 1_000, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(conwayCBOR, 100, 2, eras.ConwayEraDesc.Id, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(conwayCBOR, 200, 3, eras.ConwayEraDesc.Id, nil))
+
+		txn := db.Transaction(context.Background(), false)
+		defer func() { _ = txn.Rollback() }()
+		_, params, err := ls.engine().RewardParameters(
+			txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
+		)
+		require.NoError(t, err)
+		require.Nil(t, params.MinPoolMargin)
+		require.Zero(t, params.MinPoolCost)
+	})
 }
 
 func TestRewardParametersBabbageDefaultsDecentralizationAndForgoesPrefilter(
@@ -7178,58 +7330,49 @@ func rewardCalcSeedStakeCert(
 	}
 }
 
-// --- CIP-23 minimum pool margin wiring ---
+// --- Dijkstra pool minima wiring ---
 
-func TestMinPoolMarginRat(t *testing.T) {
+// ApplyPoolMinimaPParams copies the enacted minima from Dijkstra parameters and
+// leaves them unset for every earlier era.
+func TestApplyPoolMinimaPParams(t *testing.T) {
 	t.Parallel()
 
-	require.Nil(t, epochengine.MinPoolMarginRat(0))
-	require.Zero(t, big.NewRat(150, 10_000).Cmp(epochengine.MinPoolMarginRat(150)))
-	require.Zero(t, big.NewRat(1, 1).Cmp(epochengine.MinPoolMarginRat(10_000)))
-}
-
-// epochengine.ApplyMinPoolMarginConfig sets the floor only when the value is nonzero AND the
-// calculation era is Dijkstra or later; otherwise it leaves the field nil.
-func TestApplyMinPoolMarginConfig(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		bp      uint
-		eraID   uint
-		wantRat *big.Rat // nil => expect nil
-	}{
-		{name: "disabled zero at dijkstra", bp: 0, eraID: eras.DijkstraEraDesc.Id},
-		{name: "pre-dijkstra ignored", bp: 150, eraID: eras.ConwayEraDesc.Id},
-		{
-			name:    "dijkstra sets rat",
-			bp:      150,
-			eraID:   eras.DijkstraEraDesc.Id,
-			wantRat: big.NewRat(150, 10_000),
-		},
-		{
-			name:    "post-dijkstra sets rat",
-			bp:      500,
-			eraID:   eras.DijkstraEraDesc.Id + 1,
-			wantRat: big.NewRat(500, 10_000),
-		},
+	dijkstraParams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: mockledger.NewMockConwayProtocolParams(),
+		MinPoolMargin:            rewardCalcRat(3, 200),
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			params := rewards.Parameters{ProtocolMajorVersion: 9}
-			epochengine.ApplyMinPoolMarginConfig(
-				&params,
-				epochengine.Config{MinPoolMargin: tt.bp},
-				tt.eraID,
-			)
-			if tt.wantRat == nil {
-				require.Nil(t, params.MinPoolMargin)
-				return
-			}
-			require.NotNil(t, params.MinPoolMargin)
-			require.Zero(t, tt.wantRat.Cmp(params.MinPoolMargin))
-		})
-	}
+	dijkstraParams.MinPoolCost = 340_000_000
+
+	t.Run("dijkstra copies enacted values", func(t *testing.T) {
+		t.Parallel()
+		params := rewards.Parameters{}
+		epochengine.ApplyPoolMinimaPParams(&params, dijkstraParams)
+		require.Equal(t, big.NewRat(3, 200), params.MinPoolMargin)
+		require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+		// The parameters own their copy of the enacted margin.
+		params.MinPoolMargin.SetInt64(1)
+		require.Equal(t, big.NewRat(3, 200), dijkstraParams.MinPoolMargin.Rat)
+	})
+
+	t.Run("dijkstra without enacted margin", func(t *testing.T) {
+		t.Parallel()
+		withoutMargin := *dijkstraParams
+		withoutMargin.MinPoolMargin = nil
+		params := rewards.Parameters{MinPoolMargin: big.NewRat(1, 2)}
+		epochengine.ApplyPoolMinimaPParams(&params, &withoutMargin)
+		require.Nil(t, params.MinPoolMargin)
+		require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+	})
+
+	t.Run("conway leaves minima unset", func(t *testing.T) {
+		t.Parallel()
+		conwayParams := mockledger.NewMockConwayProtocolParams()
+		conwayParams.MinPoolCost = 170_000_000
+		params := rewards.Parameters{}
+		epochengine.ApplyPoolMinimaPParams(&params, &conwayParams)
+		require.Nil(t, params.MinPoolMargin)
+		require.Zero(t, params.MinPoolCost)
+	})
 }
 
 // --- CIP-0163 full-pot reward distribution -------------------------------

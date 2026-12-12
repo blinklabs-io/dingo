@@ -1036,9 +1036,10 @@ func (e *Engine) rewardPrecomputeInputFingerprint(
 		writeRatFingerprint(h, r)
 	}
 	fmt.Fprintf(
-		h, "params;%d;%d;%d;%d;%t;%t;%t;%d;",
+		h, "params;%d;%d;%d;%d;%d;%t;%t;%t;%d;",
 		params.OptimalPoolCount, params.EpochLength, params.MaxLovelaceSupply,
-		params.ProtocolMajorVersion, params.PledgeLeverageEnabled,
+		params.ProtocolMajorVersion, params.MinPoolCost,
+		params.PledgeLeverageEnabled,
 		params.FullPotRewardsEnabled, e.config.DelegatorInactivityEnabled,
 		e.config.DelegatorInactivity,
 	)

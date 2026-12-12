@@ -223,14 +223,17 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 		delegatorsPerPool int
 		fullPot           bool
 		pledgeLeverage    bool
+		poolMinima        bool
 	}{
-		{"single_pool_few_delegators", 1, 5, false, false},
-		{"few_pools_many_delegators", 7, 200, false, false},
-		{"many_small_pools", 60, 3, false, false},
-		{"full_pot_enabled", 15, 40, true, false},
-		{"pledge_leverage_enabled", 15, 40, false, true},
-		{"full_pot_and_pledge_leverage", 25, 25, true, true},
-		{"zero_stake_pools_mixed_in", 20, 0, false, false},
+		{"single_pool_few_delegators", 1, 5, false, false, false},
+		{"few_pools_many_delegators", 7, 200, false, false, false},
+		{"many_small_pools", 60, 3, false, false, false},
+		{"full_pot_enabled", 15, 40, true, false, false},
+		{"pledge_leverage_enabled", 15, 40, false, true, false},
+		{"full_pot_and_pledge_leverage", 25, 25, true, true, false},
+		{"zero_stake_pools_mixed_in", 20, 0, false, false, false},
+		{"pool_minima", 15, 40, false, false, true},
+		{"pool_minima_full_pot", 15, 40, true, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -266,6 +269,12 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 			if tc.pledgeLeverage {
 				params.PledgeLeverageEnabled = true
 				params.PledgeLeverage = big.NewRat(3, 1)
+			}
+			if tc.poolMinima {
+				// Declared costs run from 100 to 1099 and margins below the
+				// floor occur, so both clamps bind for some pools.
+				params.MinPoolCost = 600
+				params.MinPoolMargin = big.NewRat(1, 4)
 			}
 			pots := Pots{
 				Reserves: 13_000_000_000_000_000,
