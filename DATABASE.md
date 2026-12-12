@@ -6134,6 +6134,17 @@ absent, not tombstoned: their `bi`, `bh` and `bp` keys were never written, and
 the first stored block takes block index 1. History expiry then tombstones
 the stored blocks as they age past the window, as it does on any node.
 
+A tombstoned block keeps its `bi`, `bh` and `bp` metadata, so its slot, hash,
+number, type and previous hash stay readable. `database.RetainedBlockBeforeSlot`,
+`Database.RetainedBlockByIndex` and `Chain.RetainedBlockBeforeSlot` return such a
+block with an empty `Cbor` instead of failing with `types.ErrHistoryExpired`,
+reading local data only. A tombstoned synthetic blob keeps its ID 0 metadata
+and is skipped like an unexpired one; a tombstone whose metadata is missing
+still fails. The epoch nonce computation uses them because it needs the last
+block's slot, hash and previous hash, and reads the nonce itself from
+`block_nonce`. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
+`BlockByPoint`) still fail on an expired body.
+
 ### Transactions, UTxO, and API Indexes
 
 | Table | Columns | Keys / indexes | Relationships and notes |
@@ -8867,10 +8878,11 @@ rolling back that ranking block removes the effects. A blob left behind by a
 crash or rollback is harmless and is overwritten on reprocessing. Epoch nonce
 code derives `last_epoch_block_nonce` from the previous epoch's last ranking
 block's `PrevHash` through `canonicalBlockBeforeSlot`: when a chain index is
-attached it uses `chain.BlockBeforeSlot`; startup helpers, tests, and tooling
-that construct a ledger without a chain fall back to
-`BlockBeforeSlotTxn`/`BlockBeforeSlot`. That fallback still excludes synthetic
-`ID=0` blobs, but it is not a canonical fork filter in databases that retain
+attached it uses `Chain.RetainedBlockBeforeSlot`; startup helpers, tests, and
+tooling that construct a ledger without a chain fall back to
+`RetainedBlockBeforeSlotTxn`/`RetainedBlockBeforeSlot`. Both read a
+history-expired block from its retained metadata. That fallback still excludes
+synthetic `ID=0` blobs, expired or not, but it is not a canonical fork filter in databases that retain
 same-slot fork blobs, so production ledger paths attach the chain index before
 using this lookup. The IndexerDB deriver resolves the boundary block by
 walking parent links back from its latest indexed block, so a fork blob a
@@ -9425,7 +9437,9 @@ reads the block's metadata for `PrevHash`, then the `bh` entry for the parent's
 block's own chain, which a slot scan of the `bp` keyspace does not, since the
 store keeps blocks rollback abandoned. A parent the index does not hold is
 `ErrAncestorMissing`, unless no block lies below the child at all (a chain's
-first block names the genesis hash), which ends the walk. On a database whose
+first block names the genesis hash), which ends the walk. A history-expired
+block below the child still counts as a block there; a synthetic `ID=0` blob,
+expired or not, does not. On a database whose
 index was never backfilled the walk therefore stops at the first pre-index
 block; its one caller, the `GetChainDepState` nonce fold, walks only within the
 acquired block's epoch.
