@@ -141,7 +141,9 @@ func validatePostgresBackup(ctx context.Context, srcPath string) error {
 func connEnv(dsn string) (env []string, database string, err error) {
 	cfg, err := pgconn.ParseConfig(dsn)
 	if err != nil {
-		return nil, "", fmt.Errorf("parse connection string: %w", err)
+		return nil, "", redactDSNError(
+			fmt.Errorf("parse connection string: %w", err),
+		)
 	}
 	sslmode, err := postgresSSLMode(cfg.TLSConfig)
 	if err != nil {
