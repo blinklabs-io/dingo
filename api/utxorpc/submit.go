@@ -228,28 +228,16 @@ func (s *submitServiceServer) waitForTx(
 	// commits during the lookup is queued by the event callback. Both paths use
 	// queueConfirmation so the same reference is emitted only once. Preserve
 	// first-request order for references that are already committed.
-	// All references are looked up in one read transaction, so a stream
-	// costs one database transaction however many references it carries.
-	if !isNilInterface(s.utxorpc.config.LedgerState) {
-		committed, err := s.utxorpc.config.LedgerState.ExistingTransactionHashes(
-			waitCtx,
-			uniqueRefs,
-		)
-		if err != nil {
-			if waitCtx.Err() != nil {
-				return waitForTxStopError(ctx, serverTimeout)
-			}
-			return fmt.Errorf("lookup committed transactions: %w", err)
+	found, err := s.utxorpc.committedTransactionHashes(waitCtx, uniqueRefs)
+	if err != nil {
+		if waitCtx.Err() != nil {
+			return waitForTxStopError(ctx, serverTimeout)
 		}
-		found := make(map[string]struct{}, len(committed))
-		for _, h := range committed {
-			found[hex.EncodeToString(h)] = struct{}{}
-		}
-		for _, r := range uniqueRefs {
-			hash := hex.EncodeToString(r)
-			if _, ok := found[hash]; ok {
-				queueConfirmation(hash)
-			}
+		return fmt.Errorf("lookup committed transactions: %w", err)
+	}
+	for _, r := range uniqueRefs {
+		if _, ok := found[string(r)]; ok {
+			queueConfirmation(hex.EncodeToString(r))
 		}
 	}
 
@@ -295,6 +283,62 @@ func (s *submitServiceServer) waitForTx(
 		}
 	}
 	return nil
+}
+
+// committedTransactionHashes returns, keyed by raw hash bytes, the refs
+// already applied on chain. Each store is read in one read transaction, so a
+// stream costs at most two however many references it carries.
+//
+// The ledger's transaction index starts where the ledger did: one loaded from
+// imported ledger state holds no transaction at or below the boundary, and in
+// api storage mode nothing backfills it. The IndexerDB holds that history, so
+// refs the ledger lacks are looked up there too, but only at or below the
+// boundary. Above it the ledger applied every block itself, so an IndexerDB
+// row the ledger's index lacks is from a block the ledger rolled back and the
+// indexer has not yet: confirming it would report a transaction that is not on
+// chain, and a confirmation cannot be withdrawn.
+func (u *Utxorpc) committedTransactionHashes(
+	ctx context.Context,
+	refs [][]byte,
+) (map[string]struct{}, error) {
+	found := make(map[string]struct{}, len(refs))
+	if isNilInterface(u.config.LedgerState) {
+		return found, nil
+	}
+	committed, err := u.config.LedgerState.ExistingTransactionHashes(
+		ctx,
+		refs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range committed {
+		found[string(h)] = struct{}{}
+	}
+	history, ok := u.queryDB().(committedTransactionLookup)
+	if !ok || len(found) == len(refs) {
+		return found, nil
+	}
+	boundary := u.config.LedgerState.ImportedLedgerStateBoundarySlot()
+	if boundary == 0 {
+		return found, nil
+	}
+	missing := make([][]byte, 0, len(refs)-len(found))
+	for _, r := range refs {
+		if _, ok := found[string(r)]; !ok {
+			missing = append(missing, r)
+		}
+	}
+	slots, err := history.CommittedTransactionSlots(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	for h, slot := range slots {
+		if slot <= boundary {
+			found[h] = struct{}{}
+		}
+	}
+	return found, nil
 }
 
 func validateWaitForTxReferenceCount(count, maxRefs int) error {
