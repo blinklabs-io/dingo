@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,11 +32,12 @@ import (
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 )
 
-// ledgerIndexAfterHistory is a ledger whose transaction index starts after
-// every fixture transaction, as a ledger bootstrapped from a Mithril snapshot
-// does, while the IndexerDB still holds the full history.
+// ledgerIndexAfterHistory is a ledger loaded from imported ledger state at
+// boundary, as one bootstrapped from a Mithril snapshot is, whose transaction
+// index holds none of the fixture transactions the IndexerDB holds.
 type ledgerIndexAfterHistory struct {
 	UtxorpcLedgerState
+	boundary *atomic.Uint64
 }
 
 func (ledgerIndexAfterHistory) ExistingTransactionHashes(
@@ -44,17 +47,26 @@ func (ledgerIndexAfterHistory) ExistingTransactionHashes(
 	return nil, nil
 }
 
+func (l ledgerIndexAfterHistory) ImportedLedgerStateBoundarySlot() uint64 {
+	return l.boundary.Load()
+}
+
 // WaitForTx confirms a transaction that ReadTx on the same api-mode node
 // finds in the IndexerDB, even when the ledger's own transaction index
 // starts after it.
 func TestConnect_WaitForTx_ConfirmsTransactionOnlyInIndexerDB(t *testing.T) {
 	t.Parallel()
 
+	boundary := new(atomic.Uint64)
+	boundary.Store(math.MaxUint64)
 	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
 		numBlocks:     40,
 		serverTimeout: 2 * time.Second,
 		tune: func(cfg *UtxorpcConfig) {
-			cfg.LedgerState = ledgerIndexAfterHistory{cfg.LedgerState}
+			cfg.LedgerState = ledgerIndexAfterHistory{
+				UtxorpcLedgerState: cfg.LedgerState,
+				boundary:           boundary,
+			}
 		},
 	})
 	require.NotEmpty(t, h.IndexedTxHashes)
@@ -86,15 +98,77 @@ func TestConnect_WaitForTx_ConfirmsTransactionOnlyInIndexerDB(t *testing.T) {
 	require.Equal(t, txHash, result.resp.GetRef())
 }
 
+// An IndexerDB row above the ledger's boundary names a block the ledger
+// applied, so a transaction there that the ledger's index lacks was rolled
+// back and the indexer has yet to apply the rollback. WaitForTx confirms the
+// transaction below the boundary and leaves the one above it pending.
+func TestConnect_WaitForTx_IgnoresIndexerDBRowAboveLedgerBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	boundary := new(atomic.Uint64)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks:     40,
+		serverTimeout: time.Second,
+		tune: func(cfg *UtxorpcConfig) {
+			cfg.LedgerState = ledgerIndexAfterHistory{
+				UtxorpcLedgerState: cfg.LedgerState,
+				boundary:           boundary,
+			}
+		},
+	})
+	require.GreaterOrEqual(t, len(h.IndexedTxHashes), 2)
+	historical := h.IndexedTxHashes[0]
+	rolledBack := h.IndexedTxHashes[len(h.IndexedTxHashes)-1]
+	historicalSlot, ok, err := h.IndexerDB.GetTransactionSlotByHash(
+		t.Context(), historical, nil,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	rolledBackSlot, ok, err := h.IndexerDB.GetTransactionSlotByHash(
+		t.Context(), rolledBack, nil,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Less(t, historicalSlot, rolledBackSlot)
+	// The boundary block itself was loaded, not applied, so a transaction at
+	// the boundary slot is historical too.
+	boundary.Store(historicalSlot)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	submitCli := submitconnect.NewSubmitServiceClient(
+		h.Client, h.Server.URL, connect.WithGRPC(),
+	)
+	events := receiveWaitForTxStream(
+		ctx,
+		submitCli,
+		&submit.WaitForTxRequest{Ref: [][]byte{rolledBack, historical}},
+	)
+	var confirmed [][]byte
+	var terminal error
+	for evt := range events {
+		if evt.terminal {
+			terminal = evt.err
+			break
+		}
+		require.Equal(t, submit.Stage_STAGE_CONFIRMED, evt.resp.GetStage())
+		confirmed = append(confirmed, evt.resp.GetRef())
+	}
+	require.Equal(t, [][]byte{historical}, confirmed)
+	require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(terminal))
+}
+
 type failingCommittedLookupDB struct {
 	QueryDatabase
 	err error
 }
 
-func (f failingCommittedLookupDB) CommittedTransactionHashes(
+func (f failingCommittedLookupDB) CommittedTransactionSlots(
 	context.Context,
 	[][]byte,
-) ([][]byte, error) {
+) (map[string]uint64, error) {
 	return nil, f.err
 }
 
@@ -105,10 +179,15 @@ func TestWaitForTxIndexerLookupError(t *testing.T) {
 
 	eb := newControlledWaitForTxEventBus()
 	lookupErr := errors.New("indexer lookup failed")
-	ledgerState := &waitForTxLedgerStub{
-		transactionByHash: func([]byte) (*models.Transaction, error) {
-			return nil, nil
+	boundary := new(atomic.Uint64)
+	boundary.Store(math.MaxUint64)
+	ledgerState := ledgerIndexAfterHistory{
+		UtxorpcLedgerState: &waitForTxLedgerStub{
+			transactionByHash: func([]byte) (*models.Transaction, error) {
+				return nil, nil
+			},
 		},
+		boundary: boundary,
 	}
 	server := &submitServiceServer{
 		utxorpc: NewUtxorpc(UtxorpcConfig{
