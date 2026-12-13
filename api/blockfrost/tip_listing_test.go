@@ -15,12 +15,14 @@
 package blockfrost
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -65,11 +67,23 @@ func TestAbsentIndexerTipIsUnavailableForBlockNextBlock(t *testing.T) {
 	require.ErrorIs(t, err, ErrTipBlockUnavailable)
 }
 
-func TestAbsentIndexerTipIsUnavailableForBlockRangeBound(t *testing.T) {
+func TestAbsentIndexerTipIsUnavailableForBlockRangeListing(t *testing.T) {
 	t.Parallel()
 	adapter := seedChainWithAbsentIndexerTip(t)
-	_, _, err := adapter.resolveBlockRangeBound(
-		context.Background(), &BlockRangePosition{Block: 1}, true,
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x88}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		context.Background(), addr.String(), TransactionRangeParams{
+			Pagination: PaginationParams{
+				Count: 10, Page: 1, Order: PaginationOrderAsc,
+			},
+			From: &BlockRangePosition{Block: 1},
+		},
 	)
 	require.ErrorIs(t, err, ErrTipBlockUnavailable)
 }
