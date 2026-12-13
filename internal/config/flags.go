@@ -1175,7 +1175,7 @@ var flagSpecs = []flagSpec{
 	uintFlag(
 		"MinPoolMargin",
 		"min-pool-margin",
-		"no effect; Dijkstra uses the enacted minPoolMargin and minPoolCost protocol parameters",
+		"no effect on validation or rewards (Dijkstra uses the enacted minPoolMargin and minPoolCost protocol parameters); still a startup gate, so changing it on an existing database fails startup",
 	),
 	// CIP-0163 full-pot reward distribution (consensus-affecting; default off)
 	boolFlag(

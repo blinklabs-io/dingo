@@ -273,6 +273,7 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 			if tc.poolMinima {
 				// Declared costs run from 100 to 1099 and margins below the
 				// floor occur, so both clamps bind for some pools.
+				params.ProtocolMajorVersion = 12
 				params.MinPoolCost = 600
 				params.MinPoolMargin = big.NewRat(1, 4)
 			}
@@ -284,6 +285,19 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 
 			reference, err := Calculate(pots, snapshot, params)
 			require.NoError(t, err)
+			if tc.poolMinima {
+				unclamped := params
+				unclamped.MinPoolCost = 0
+				unclamped.MinPoolMargin = nil
+				without, err := Calculate(pots, snapshot, unclamped)
+				require.NoError(t, err)
+				require.NotEqual(
+					t,
+					rewardsToMap(without.AccountRewards),
+					rewardsToMap(reference.AccountRewards),
+					"the minima must bind for the case to prove the clamp",
+				)
+			}
 			refRewards := rewardsToMap(reference.AccountRewards)
 			refPoolRewards := poolRewardsToMap(reference.PoolRewards)
 

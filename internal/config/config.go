@@ -1551,9 +1551,10 @@ type Config struct {
 	// CIP0203Enabled adds the build version to forged block identifiers.
 	CIP0203Enabled bool `yaml:"cip0203Enabled" envconfig:"DINGO_CIP0203_ENABLED"`
 
-	// MinPoolMargin is accepted for compatibility and has no effect. Dijkstra
-	// validation and rewards use the enacted minPoolMargin and minPoolCost
-	// protocol parameters.
+	// MinPoolMargin is accepted for compatibility. It is validated to
+	// [0, 10000] and persisted as a startup gate, but does not affect Dijkstra
+	// validation or rewards, which use the enacted minPoolMargin and
+	// minPoolCost protocol parameters.
 	MinPoolMargin uint `yaml:"minPoolMargin"                          envconfig:"DINGO_MIN_POOL_MARGIN"`
 	// Experimental pre-Dijkstra CIP-50 override. Dijkstra rewards use the
 	// enacted MaxPledgeLeverage protocol parameter instead. This setting is

@@ -129,9 +129,10 @@ func dijkstraPoolMinimaParameters() *gdijkstra.DijkstraProtocolParameters {
 	return pp
 }
 
-// A Dijkstra pool registration below the enacted minima is accepted through
-// the *LedgerView that validation receives at runtime.
-func TestValidateTxDijkstraAcceptsPoolRegistrationBelowMinimaThroughLedgerView(
+// A Dijkstra pool registration below the enacted minima draws no minima
+// rejection through the *LedgerView that validation receives at runtime.
+// Full acceptance is asserted in ledger/eras on a valid transaction.
+func TestValidateTxDijkstraDoesNotRejectPoolMinimaThroughLedgerView(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -148,7 +149,7 @@ func TestValidateTxDijkstraAcceptsPoolRegistrationBelowMinimaThroughLedgerView(
 
 // The same holds for the state a validation sees while earlier pending
 // transactions are layered over the view.
-func TestValidateTxDijkstraAcceptsPoolRegistrationBelowMinimaWithPendingState(
+func TestValidateTxDijkstraDoesNotRejectPoolMinimaWithPendingState(
 	t *testing.T,
 ) {
 	t.Parallel()

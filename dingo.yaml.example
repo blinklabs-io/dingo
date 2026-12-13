@@ -1548,12 +1548,15 @@
 
 
 # ---
-# Minimum pool margin (accepted for compatibility, no effect)
+# Minimum pool margin (accepted for compatibility; no effect on ledger rules)
 #
-# Dijkstra validation and reward calculation use the minPoolMargin and
-# minPoolCost protocol parameters enacted on chain, so this setting changes
-# nothing. A pool registration is never rejected for a margin or cost below
-# the minimums; the reward split uses max(declared, minimum) for both.
+# Dijkstra reward calculation uses the minPoolMargin and minPoolCost protocol
+# parameters enacted on chain, so this setting affects neither validation nor
+# rewards. A pool registration is never rejected for a margin or cost below
+# the minimums. From protocol major version 12 the reward split uses
+# max(declared, minimum) for both; the first Dijkstra round, whose previous
+# parameters are still Conway's, applies neither. The value is still persisted
+# as a startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin
 # Env: DINGO_MIN_POOL_MARGIN

@@ -3960,8 +3960,9 @@ func (e *Engine) RewardParameters(
 	}
 	// At the first Dijkstra reward round, the performance epoch still carries
 	// Conway parameters, while the reference's prevPParams has already been
-	// upgraded by Dijkstra enactment. Use the calculation epoch's enacted value
-	// for CIP-50 at that boundary; other reward inputs remain performance-era.
+	// translated to the Dijkstra shape (keeping Conway's protocol version).
+	// Use the calculation epoch's enacted value for CIP-50 at that boundary;
+	// other reward inputs remain performance-era.
 	pledgeLeveragePParams := performancePParams
 	calculationEraDesc, ok := e.host.EraByID(calculationEpochRow.EraId)
 	if !ok || calculationEraDesc == nil {
@@ -3992,8 +3993,9 @@ func (e *Engine) RewardParameters(
 	// the enacted chain value (including nil) is authoritative.
 	ApplyPledgeLeveragePParams(&params, pledgeLeveragePParams, e.config)
 	// The minima clamp reads prevPParams (startStep's pr) and is gated on its
-	// protocol version, which at the first Dijkstra round is still Conway's,
-	// so the minima come from the performance epoch with no boundary override.
+	// protocol version. At the first Dijkstra round prevPParams is translated
+	// but keeps Conway's version, so no clamp applies; the minima come from
+	// the performance epoch with no calculation-epoch override.
 	ApplyPoolMinimaPParams(&params, performancePParams)
 	// CIP-0163: overlay the operator-configured full-pot feature gate onto the
 	// on-chain-derived parameters. This is the single chokepoint feeding both
