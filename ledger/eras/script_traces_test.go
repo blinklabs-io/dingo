@@ -15,14 +15,20 @@
 package eras
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math/big"
+	"slices"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/stretchr/testify/require"
 )
@@ -236,4 +242,182 @@ func TestEvaluateTxDijkstraRecordsFailedScriptTraces(t *testing.T) {
 			require.Equal(t, tc.want, traces.Logs())
 		})
 	}
+}
+
+// dijkstraMintLevel returns a mint of one token under each script's policy and
+// a witness set carrying the scripts and one mint redeemer per script. keys[i]
+// is the redeemer key of scripts[i], whose index is its policy's position in
+// byte order.
+func dijkstraMintLevel(
+	t *testing.T,
+	scripts ...lcommon.Script,
+) (
+	*lcommon.MultiAsset[lcommon.MultiAssetTypeMint],
+	gdijkstra.DijkstraTransactionWitnessSet,
+	[]lcommon.RedeemerKey,
+) {
+	t.Helper()
+	policies := make([]lcommon.Blake2b224, 0, len(scripts))
+	assets := make(
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint,
+		len(scripts),
+	)
+	var v3 []lcommon.PlutusV3Script
+	var v4 []lcommon.PlutusV4Script
+	for _, script := range scripts {
+		policies = append(policies, script.Hash())
+		assets[script.Hash()] = map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+			cbor.NewByteString([]byte("t")): big.NewInt(1),
+		}
+		switch s := script.(type) {
+		case lcommon.PlutusV3Script:
+			v3 = append(v3, s)
+		case lcommon.PlutusV4Script:
+			v4 = append(v4, s)
+		default:
+			t.Fatalf("unsupported script type %T", script)
+		}
+	}
+	sorted := slices.Clone(policies)
+	slices.SortFunc(sorted, func(a, b lcommon.Blake2b224) int {
+		return bytes.Compare(a.Bytes(), b.Bytes())
+	})
+	keys := make([]lcommon.RedeemerKey, len(scripts))
+	redeemers := make(map[lcommon.RedeemerKey]lcommon.RedeemerValue)
+	for i, policy := range policies {
+		keys[i] = lcommon.RedeemerKey{
+			Tag:   lcommon.RedeemerTagMint,
+			Index: uint32(slices.Index(sorted, policy)), //nolint:gosec // test fixture holds a handful of policies
+		}
+		redeemers[keys[i]] = lcommon.RedeemerValue{
+			Data: lcommon.Datum{Data: data.NewConstr(0)},
+		}
+	}
+	ws := gdijkstra.DijkstraTransactionWitnessSet{
+		WsRedeemers: gdijkstra.DijkstraRedeemers{Redeemers: redeemers},
+	}
+	if len(v3) > 0 {
+		ws.WsPlutusV3Scripts = cbor.NewSetType(v3, false)
+	}
+	if len(v4) > 0 {
+		ws.WsPlutusV4Scripts = cbor.NewSetType(v4, false)
+	}
+	mint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](assets)
+	return &mint, ws, keys
+}
+
+// dijkstraSubTransaction is a sub-transaction minting under each script's
+// policy, with the scripts' redeemer keys.
+func dijkstraSubTransaction(
+	t *testing.T,
+	scripts ...lcommon.Script,
+) (gdijkstra.DijkstraSubTransaction, []lcommon.RedeemerKey) {
+	t.Helper()
+	mint, ws, keys := dijkstraMintLevel(t, scripts...)
+	return gdijkstra.DijkstraSubTransaction{
+		Body:       gdijkstra.DijkstraSubTransactionBody{TxMint: mint},
+		WitnessSet: ws,
+	}, keys
+}
+
+// When a Dijkstra script fails, the traces of the top-level scripts that
+// succeeded before it are recorded with its own, and no sub-transaction's
+// traces are: a sub-transaction's redeemer keys can equal the top-level
+// transaction's, and evaluation runs every sub-transaction before the
+// top-level transaction.
+func TestEvaluateTxDijkstraRecordsTracesBeforeFailure(t *testing.T) {
+	// Not t.Parallel: withoutDijkstraPhase1 replaces a package-level rule list.
+	withoutDijkstraPhase1(t)
+	params := dijkstraEvaluateTestParams(t)
+	passSource, failSource := traceSpendScripts(t, "1.1.0", 1)
+	passV3 := lcommon.PlutusV3Script(passSource)
+	passV4 := lcommon.PlutusV4Script(passSource)
+	failV4 := lcommon.PlutusV4Script(failSource)
+	mintKey0 := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint, Index: 0}
+
+	evaluate := func(
+		t *testing.T,
+		tx *gdijkstra.DijkstraTransaction,
+	) (map[lcommon.RedeemerKey][]string, error) {
+		t.Helper()
+		ctx, traces := WithScriptTraces(context.Background())
+		_, _, _, err := EvaluateTxDijkstra(
+			tx,
+			&activeEvaluationLedgerState{
+				mockLedgerState: newMockLedgerState(),
+				ctx:             ctx,
+			},
+			params,
+		)
+		return traces.Logs(), err
+	}
+	requireLevelFailure := func(t *testing.T, err error, subTx *uint32) {
+		t.Helper()
+		failure, ok := errors.AsType[gdijkstra.PlutusScriptLevelFailedError](err)
+		require.True(
+			t,
+			ok,
+			"want PlutusScriptLevelFailedError, got %T: %v",
+			err,
+			err,
+		)
+		require.Equal(t, subTx, failure.SubTransactionIndex)
+	}
+
+	t.Run("top-level success then top-level failure", func(t *testing.T) {
+		// The V1-V3 scripts of a level run before its V4 scripts.
+		mint, ws, keys := dijkstraMintLevel(t, passV3, failV4)
+		logs, err := evaluate(t, &gdijkstra.DijkstraTransaction{
+			Body:       gdijkstra.DijkstraTransactionBody{TxMint: mint},
+			WitnessSet: ws,
+			TxIsValid:  true,
+		})
+		requireLevelFailure(t, err, nil)
+		require.Equal(t, map[lcommon.RedeemerKey][]string{
+			keys[0]: {"hello-trace"},
+			keys[1]: {"boom-trace"},
+		}, logs)
+	})
+
+	t.Run("top-level failure sharing a sub-transaction key", func(t *testing.T) {
+		sub, subKeys := dijkstraSubTransaction(t, passV4)
+		mint, ws, keys := dijkstraMintLevel(t, failV4)
+		require.Equal(t, []lcommon.RedeemerKey{mintKey0}, subKeys)
+		require.Equal(t, []lcommon.RedeemerKey{mintKey0}, keys)
+		logs, err := evaluate(t, &gdijkstra.DijkstraTransaction{
+			Body: gdijkstra.DijkstraTransactionBody{
+				TxMint: mint,
+				TxSubTransactions: cbor.NewSetType(
+					[]gdijkstra.DijkstraSubTransaction{sub},
+					false,
+				),
+			},
+			WitnessSet: ws,
+			TxIsValid:  true,
+		})
+		requireLevelFailure(t, err, nil)
+		require.Equal(t, map[lcommon.RedeemerKey][]string{
+			mintKey0: {"boom-trace"},
+		}, logs)
+	})
+
+	t.Run("sub-transaction failure after a sub-transaction success", func(t *testing.T) {
+		passed, _ := dijkstraSubTransaction(t, passV4)
+		failed, _ := dijkstraSubTransaction(t, failV4)
+		mint, ws, keys := dijkstraMintLevel(t, passV3)
+		require.Equal(t, []lcommon.RedeemerKey{mintKey0}, keys)
+		logs, err := evaluate(t, &gdijkstra.DijkstraTransaction{
+			Body: gdijkstra.DijkstraTransactionBody{
+				TxMint: mint,
+				TxSubTransactions: cbor.NewSetType(
+					[]gdijkstra.DijkstraSubTransaction{passed, failed},
+					false,
+				),
+			},
+			WitnessSet: ws,
+			TxIsValid:  true,
+		})
+		requireLevelFailure(t, err, new(uint32(1)))
+		require.Empty(t, logs)
+	})
 }

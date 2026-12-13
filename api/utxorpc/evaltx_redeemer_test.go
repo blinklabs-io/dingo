@@ -15,11 +15,14 @@
 package utxorpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
@@ -27,7 +30,12 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	pdata "github.com/blinklabs-io/plutigo/data"
+	"github.com/blinklabs-io/plutigo/lang"
+	"github.com/blinklabs-io/plutigo/syn"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
@@ -44,12 +52,17 @@ type evalTxLedgerStub struct {
 	// traces are recorded as the evaluated scripts' trace messages.
 	traces map[lcommon.RedeemerKey][]string
 	err    error
+	// evaluate, when set, replaces the canned results with a real evaluation.
+	evaluate func(context.Context) error
 }
 
 func (s *evalTxLedgerStub) EvaluateTxContext(
 	ctx context.Context,
 	_ lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	if s.evaluate != nil {
+		return 0, lcommon.ExUnits{}, nil, s.evaluate(ctx)
+	}
 	for key, logs := range s.traces {
 		eras.RecordScriptTraces(ctx, key, logs)
 	}
@@ -447,6 +460,7 @@ func TestEvalTxReturnsScriptTraces(t *testing.T) {
 	}
 	betaSpend := betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND
 	betaMint := betacardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT
+	dijkstraEvaluate, dijkstraKeys := dijkstraTracingFailureEval(t)
 	for _, tc := range []struct {
 		name string
 		stub *evalTxLedgerStub
@@ -493,17 +507,13 @@ func TestEvalTxReturnsScriptTraces(t *testing.T) {
 			},
 		},
 		{
-			// Dijkstra reports a failed script, and a fee that cannot be
-			// computed after evaluation, as a plain error.
-			name: "evaluation error",
-			stub: &evalTxLedgerStub{
-				traces: map[lcommon.RedeemerKey][]string{
-					mint: {"boom-trace"},
-				},
-				err: errors.New("plutus script failed"),
-			},
+			// Dijkstra reports a failed script as a plain error, after the
+			// scripts that succeeded before it.
+			name: "dijkstra failure",
+			stub: &evalTxLedgerStub{evaluate: dijkstraEvaluate},
 			want: []trace{
-				{"boom-trace", betaMint, 0},
+				{"first", betaMint, dijkstraKeys[0].Index},
+				{"boom", betaMint, dijkstraKeys[1].Index},
 			},
 		},
 	} {
@@ -635,4 +645,125 @@ func traceMsgs[T interface{ GetMsg() string }](traces []T) []string {
 		ret = append(ret, tr.GetMsg())
 	}
 	return ret
+}
+
+// tracingMintScript is a minting policy, as a Plutus V3 or V4 script, that
+// traces msg and then succeeds or fails.
+func tracingMintScript(
+	t *testing.T,
+	msg string,
+	fail bool,
+	v4 bool,
+) lcommon.Script {
+	t.Helper()
+	body := `[(force (builtin trace)) (con string "` + msg + `") (con unit ())]`
+	if fail {
+		body = `(force [(force (builtin trace)) (con string "` + msg +
+			`") (delay (error))])`
+	}
+	named, err := syn.Parse("(program 1.1.0 (lam ctx " + body + "))")
+	require.NoError(t, err)
+	program, err := syn.NameToDeBruijn(named)
+	require.NoError(t, err)
+	flat, err := syn.Encode(program)
+	require.NoError(t, err)
+	encoded, err := cbor.Encode(flat)
+	require.NoError(t, err)
+	if v4 {
+		return lcommon.PlutusV4Script(encoded)
+	}
+	return lcommon.PlutusV3Script(encoded)
+}
+
+type evaluationContextLedgerState struct {
+	*mockledger.MockLedgerState
+	ctx context.Context
+}
+
+func (ls evaluationContextLedgerState) EvaluationContext() context.Context {
+	return ls.ctx
+}
+
+// dijkstraTracingFailureEval returns an evaluation, through
+// eras.EvaluateTxDijkstra, of a Dijkstra transaction whose top-level V3 mint
+// policy traces "first" and succeeds and whose top-level V4 mint policy then
+// traces "boom" and fails, with the two policies' redeemer keys.
+func dijkstraTracingFailureEval(
+	t *testing.T,
+) (func(context.Context) error, [2]lcommon.RedeemerKey) {
+	t.Helper()
+	scripts := [2]lcommon.Script{
+		tracingMintScript(t, "first", false, false),
+		tracingMintScript(t, "boom", true, true),
+	}
+	sorted := []lcommon.Blake2b224{scripts[0].Hash(), scripts[1].Hash()}
+	slices.SortFunc(sorted, func(a, b lcommon.Blake2b224) int {
+		return bytes.Compare(a.Bytes(), b.Bytes())
+	})
+	var keys [2]lcommon.RedeemerKey
+	assets := map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{}
+	redeemers := map[lcommon.RedeemerKey]lcommon.RedeemerValue{}
+	for i, script := range scripts {
+		keys[i] = lcommon.RedeemerKey{
+			Tag:   lcommon.RedeemerTagMint,
+			Index: uint32(slices.Index(sorted, script.Hash())), //nolint:gosec // two policies
+		}
+		assets[script.Hash()] = map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+			cbor.NewByteString([]byte("t")): big.NewInt(1),
+		}
+		redeemers[keys[i]] = lcommon.RedeemerValue{
+			Data: lcommon.Datum{Data: pdata.NewConstr(0)},
+		}
+	}
+	mint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](assets)
+	tx := &gdijkstra.DijkstraTransaction{
+		Body: gdijkstra.DijkstraTransactionBody{TxMint: &mint},
+		WitnessSet: gdijkstra.DijkstraTransactionWitnessSet{
+			WsRedeemers: gdijkstra.DijkstraRedeemers{Redeemers: redeemers},
+			WsPlutusV3Scripts: cbor.NewSetType(
+				[]lcommon.PlutusV3Script{scripts[0].(lcommon.PlutusV3Script)},
+				false,
+			),
+			WsPlutusV4Scripts: cbor.NewSetType(
+				[]lcommon.PlutusV4Script{scripts[1].(lcommon.PlutusV4Script)},
+				false,
+			),
+		},
+		TxIsValid: true,
+	}
+	costModels := map[uint][]int64{}
+	for key, version := range map[uint]lang.LanguageVersion{
+		2: lang.LanguageVersionV3,
+		3: lang.LanguageVersionV4,
+	} {
+		// Every cost is a small constant, well within the budget below.
+		model := make([]int64, len(lang.GetParamNamesForVersion(version)))
+		for i := range model {
+			model[i] = 100
+		}
+		costModels[key] = model
+	}
+	pp := &gdijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: gdijkstra.MinProtocolVersionDijkstra,
+			},
+			CostModels:   costModels,
+			MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 10_000_000},
+		},
+	}
+	return func(ctx context.Context) error {
+		_, _, _, err := eras.EvaluateTxDijkstra(
+			tx,
+			evaluationContextLedgerState{
+				MockLedgerState: mockledger.NewLedgerStateBuilder().Build(),
+				ctx:             ctx,
+			},
+			pp,
+		)
+		if err == nil {
+			return errors.New("want a script failure")
+		}
+		return err
+	}, keys
 }
