@@ -346,12 +346,16 @@ func TestValidateMithrilPublicBaseURL(t *testing.T) {
 func TestValidateMithrilPublicBaseURLMalformedErrorOmitsValue(t *testing.T) {
 	t.Parallel()
 
-	const secret = "SENTINEL-PUBLIC-BASE-SECRET"
+	const (
+		username = "SENTINEL-PUBLIC-BASE-USERNAME"
+		secret   = "SENTINEL-PUBLIC-BASE-SECRET"
+	)
 	err := ValidateMithrilPublicBaseURL(
-		"https://user:" + secret + "/x@snapshots.example.org",
+		"https://" + username + ":" + secret + "/x@snapshots.example.org",
 	)
 
 	require.Error(t, err)
+	require.NotContains(t, err.Error(), username)
 	require.NotContains(t, err.Error(), secret)
 }
 

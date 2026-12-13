@@ -137,9 +137,11 @@ func validateRemoteSource(src RemoteEventSource) error {
 	u, err := url.Parse(src.URL)
 	if err != nil || u.Host == "" ||
 		(u.Scheme != "http" && u.Scheme != "https") {
+		// The URL is not echoed: its userinfo can be a credential, and an
+		// unescaped '/' in a password leaves it in the host or path.
 		return fmt.Errorf(
-			"remote events: source %q needs an http or https URL, got %q",
-			src.Name, src.URL,
+			"remote events: source %q needs an http or https URL",
+			src.Name,
 		)
 	}
 	return nil

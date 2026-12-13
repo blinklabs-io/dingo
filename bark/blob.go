@@ -84,16 +84,16 @@ func archiveDownloadOrigin(rawURL string) (string, error) {
 func normalizeArchiveOrigin(rawURL string) (string, string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid URL: %w", err)
+		// The *url.Error quotes rawURL, which may carry credentials.
+		return "", "", errors.New("invalid URL")
 	}
 	if u.User != nil {
 		return "", "", errors.New("URL must not contain embedded credentials")
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
-		return "", "", fmt.Errorf(
-			"URL must use HTTP or HTTPS, got scheme %q",
-			u.Scheme,
-		)
+		// A schemeless "user:secret@host" entry parses its username as
+		// the scheme, so the parsed scheme is not echoed.
+		return "", "", errors.New("URL must use HTTP or HTTPS")
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
@@ -109,7 +109,8 @@ func normalizeArchiveOrigin(rawURL string) (string, string, error) {
 	}
 	portNumber, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || portNumber == 0 {
-		return "", "", fmt.Errorf("URL has invalid port %q", port)
+		// With an unescaped '/' in a password the "port" is part of it.
+		return "", "", errors.New("URL has invalid port")
 	}
 	port = strconv.FormatUint(portNumber, 10)
 	return u.Scheme + "://" + net.JoinHostPort(host, port), u.Scheme, nil
@@ -141,29 +142,40 @@ func archiveDownloadOrigins(
 		if !strings.Contains(value, "://") {
 			value = "https://" + value
 		}
-		// The entry is named by its position and parsed scheme and host
-		// only. Its userinfo, query, or unparseable text can be a
-		// credential, and this error is printed when startup fails.
-		parsed, err := url.Parse(value)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"invalid archive download origin at index %d: invalid URL",
-				i,
-			)
-		}
 		origin, err := archiveDownloadOrigin(value)
 		if err != nil {
-			return nil, fmt.Errorf(
-				"invalid archive download origin at index %d (%s://%s): %w",
-				i,
-				parsed.Scheme,
-				parsed.Host,
-				err,
-			)
+			return nil, archiveOriginEntryError(i, value, err)
 		}
 		origins[origin] = struct{}{}
 	}
 	return origins, nil
+}
+
+// archiveOriginEntryError names a rejected allowlist entry by position. The
+// error is printed when startup fails and the entry may hold credentials, so
+// scheme and host are added only when the entry has no '@' and its scheme is
+// HTTP(S): without an '@' there is no userinfo for the parser to misplace
+// into the host, and a schemeless "user:secret@host" would otherwise parse
+// its username as the scheme. Anything else is reported by index and the
+// cause, which never echoes the entry.
+func archiveOriginEntryError(i int, value string, cause error) error {
+	parsed, err := url.Parse(value)
+	if err != nil || strings.Contains(value, "@") ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" {
+		return fmt.Errorf(
+			"invalid archive download origin at index %d: %w",
+			i,
+			cause,
+		)
+	}
+	return fmt.Errorf(
+		"invalid archive download origin at index %d (%s://%s): %w",
+		i,
+		parsed.Scheme,
+		parsed.Host,
+		cause,
+	)
 }
 
 type archiveDialer struct {

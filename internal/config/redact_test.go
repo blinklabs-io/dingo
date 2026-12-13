@@ -150,6 +150,7 @@ var sentinelSecrets = []string{
 	// access[-_]?key pattern cannot reach past the "Id" suffix.
 	"AKIAEXAMPLE",
 	"SENTINEL-SCALAR-AUTH-SECTION",
+	"SENTINEL-HTTP-USERNAME-ONLY",
 }
 
 // sentinelSecretConfig plants a sentinel in every secret-bearing field and
@@ -184,6 +185,8 @@ func sentinelSecretConfig() *Config {
 			AggregatorURL: "https://aggregator.example/aggregator" +
 				"?apiKey='prefix'SENTINEL-MITHRIL-KEY&network=preview",
 			Server: MithrilServerConfig{
+				PublicBaseURL: "https://SENTINEL-HTTP-USERNAME-ONLY" +
+					"@public.example",
 				ArtifactStore: "s3://producer:SENTINEL-ARTIFACT-STORE-PASSWORD" +
 					"@snapshots.example/dingo?network=preview",
 			},
@@ -1410,6 +1413,51 @@ func TestConfigLogValueOmitsUsernameOnlyURLCredentials(t *testing.T) {
 			}
 			if !strings.Contains(rendered, tc.host) {
 				t.Errorf("%s dropped host %s: %s", tc.name, tc.host, rendered)
+			}
+		})
+	}
+}
+
+// TestConfigLogValueOmitsUsernameBeforeCredentialParams covers a
+// credential-named parameter that follows the userinfo: scanning it first
+// would consume the '@' that ends the userinfo and leave the username
+// looking like a host.
+func TestConfigLogValueOmitsUsernameBeforeCredentialParams(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-USER-BEFORE-PARAMS"
+	for _, raw := range []string{
+		"https://" + secret + "&token=x@bark.example",
+		"https://" + secret + "?apiKey=x@bark.example",
+		"https://" + secret + ";password=x@bark.example",
+		"https://" + secret + "&token=x&password=y@bark.example",
+		"HTTPS://" + secret + "&token=x@bark.example",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			t.Parallel()
+
+			for name, set := range map[string]func(*Config, string){
+				"BarkBaseUrl": func(c *Config, v string) { c.BarkBaseUrl = v },
+				"BarkBlockDownloadHosts": func(c *Config, v string) {
+					c.BarkBlockDownloadHosts = []string{v}
+				},
+				"BarkBlockDownloadHosts without scheme": func(c *Config, v string) {
+					c.BarkBlockDownloadHosts = []string{
+						strings.TrimPrefix(strings.TrimPrefix(v, "HTTPS://"), "https://"),
+					}
+				},
+				"Mithril.AggregatorURL": func(c *Config, v string) {
+					c.Mithril.AggregatorURL = v
+				},
+			} {
+				var cfg Config
+				set(&cfg, raw)
+				if rendered := fmt.Sprint(cfg.LogValue()); strings.Contains(rendered, secret) {
+					t.Errorf("%s leaks its username: %s", name, rendered)
+				}
+			}
+			if got := RedactCredentialsInText("fetch " + raw + " failed"); strings.Contains(got, secret) {
+				t.Errorf("RedactCredentialsInText leaks its username: %s", got)
 			}
 		})
 	}

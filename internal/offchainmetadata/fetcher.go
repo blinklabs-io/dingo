@@ -714,7 +714,12 @@ func resolveIPFSFetchURL(
 	if err != nil {
 		// The *url.Error quotes the gateway URL, whose userinfo can be a
 		// credential the parse failure left in another component.
-		return "", errors.New("parse IPFS gateway URL: malformed URL")
+		// registryRequestError keeps the cause out of the message but
+		// reachable through Unwrap.
+		return "", &registryRequestError{
+			operation: "parse IPFS gateway URL",
+			cause:     err,
+		}
 	}
 	if err := validateURL(gatewayRaw, allowPrivate); err != nil {
 		return "", fmt.Errorf("IPFS gateway URL: %w", err)

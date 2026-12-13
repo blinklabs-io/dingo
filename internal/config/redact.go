@@ -952,11 +952,19 @@ func redactURLCredentialsOrPath(s string) string {
 		!strings.HasPrefix(strings.ToLower(value), "https://") {
 		return s
 	}
-	redacted := redactURLUserinfo(redactCredentialParams(value))
+	redacted := redactURLSecrets(value)
 	if !parsesAsURL(redacted, true) {
 		return redactedPlaceholder
 	}
 	return s[:leading] + redacted
+}
+
+// redactURLSecrets removes the userinfo and every credential parameter from
+// a URL. The userinfo goes first: a credential-named parameter such as
+// "&token=x@host" would otherwise consume the '@' that ends the userinfo,
+// and the username before it would then be kept as if it were a host.
+func redactURLSecrets(s string) string {
+	return redactCredentialParams(redactURLUserinfo(s))
 }
 
 // redactURLUserinfo removes the entire userinfo component. Unlike generic
@@ -1492,7 +1500,7 @@ func isLowerByte(b byte) bool { return b >= 'a' && b <= 'z' }
 
 func isUpperByte(b byte) bool { return b >= 'A' && b <= 'Z' }
 
-var urlInTextPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+var urlInTextPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 
 // RedactCredentialsInText removes credentials from every http(s) URL in
 // free text such as an error message: the whole userinfo component and the
@@ -1504,7 +1512,7 @@ var urlInTextPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 func RedactCredentialsInText(s string) string {
 	malformed := false
 	out := urlInTextPattern.ReplaceAllStringFunc(s, func(u string) string {
-		redacted := redactURLUserinfo(redactCredentialParams(u))
+		redacted := redactURLSecrets(u)
 		// Punctuation that follows a URL in prose is not part of it.
 		if !parsesAsURL(strings.TrimRight(redacted, `.,;:!?)]}\`), true) {
 			malformed = true

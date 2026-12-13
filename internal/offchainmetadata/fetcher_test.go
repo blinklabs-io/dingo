@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -832,15 +833,22 @@ func TestResolveIPFSURLRejectsPathTraversal(t *testing.T) {
 func TestResolveIPFSURLMalformedGatewayErrorOmitsGateway(t *testing.T) {
 	t.Parallel()
 
-	const secret = "SENTINEL-GATEWAY-SECRET"
+	const (
+		username = "SENTINEL-GATEWAY-USER"
+		secret   = "SENTINEL-GATEWAY-SECRET"
+	)
 	_, err := resolveFetchURL(
 		"ipfs://bafkqaaa",
-		"https://user:"+secret+"/x@gateway.example/ipfs/",
+		"https://"+username+":"+secret+"/x@gateway.example/ipfs/",
 		false,
 	)
 
 	require.Error(t, err)
+	require.NotContains(t, err.Error(), username)
 	require.NotContains(t, err.Error(), secret)
+	// The cause stays reachable for callers that classify it.
+	var parseErr *url.Error
+	require.ErrorAs(t, err, &parseErr)
 }
 
 func TestResolveFetchURLRejectsBroadcastIPv4(t *testing.T) {
