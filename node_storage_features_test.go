@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -862,13 +863,18 @@ func devnetNodeConfigForTest(t *testing.T) *cardano.CardanoNodeConfig {
 	return cfg
 }
 
-// A rollback that removes blocks after the iterator has scanned its batch of
-// canonical index keys makes the later index read miss. That is a removal, not
-// corruption: the pass must restart, and the restarted pass must finish.
-func TestTransactionHistoryBackfillRestartsWhenRollbackRemovesScannedBlocks(
-	t *testing.T,
+// newBackfillStepFixture builds a node holding three canonical blocks and runs
+// one transaction-history backfill step, so the iterator has scanned the index
+// keys of the remaining blocks. It returns the database, the live set, the
+// blocks, the worker, and a function that runs the next step.
+func newBackfillStepFixture(t *testing.T) (
+	*database.Database,
+	*utxoset.Set,
+	[]gledger.Block,
+	*storageFeatureBackfill,
+	func() (bool, error),
 ) {
-	t.Parallel()
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	db, err := dbtest.NewDatabase(
 		t,
@@ -933,6 +939,17 @@ func TestTransactionHistoryBackfillRestartsWhenRollbackRemovesScannedBlocks(
 	done, err := step()
 	require.NoError(t, err)
 	require.False(t, done)
+	return db, set, blocks, worker, step
+}
+
+// A rollback that removes blocks after the iterator has scanned its batch of
+// canonical index keys makes the later index read miss. That is a removal, not
+// corruption: the pass must restart, and the restarted pass must finish.
+func TestTransactionHistoryBackfillRestartsWhenRollbackRemovesScannedBlocks(
+	t *testing.T,
+) {
+	t.Parallel()
+	db, set, blocks, worker, step := newBackfillStepFixture(t)
 
 	// Remove the two blocks after the first the way a rollback does, while
 	// the iterator still holds their scanned index keys.
@@ -949,7 +966,7 @@ func TestTransactionHistoryBackfillRestartsWhenRollbackRemovesScannedBlocks(
 		))
 	}
 
-	_, err = step()
+	_, err := step()
 	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
 
 	// The restarted pass sees only the surviving block and finishes.
@@ -958,4 +975,29 @@ func TestTransactionHistoryBackfillRestartsWhenRollbackRemovesScannedBlocks(
 	require.NoError(t, err)
 	require.NotNil(t, final.Lineage)
 	require.Equal(t, blocks[0].SlotNumber(), final.Lineage.Slot)
+}
+
+// A block genuinely missing from the store while its canonical index entry is
+// still present is corruption, not a rollback: the pass must report it rather
+// than restart.
+func TestTransactionHistoryBackfillErrorsWhenIndexedBlockBodyIsMissing(
+	t *testing.T,
+) {
+	t.Parallel()
+	db, _, blocks, _, step := newBackfillStepFixture(t)
+
+	missing := blocks[1]
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return txn.BlobStore().Delete(
+				txn.Blob(),
+				types.BlockBlobKey(missing.SlotNumber(), missing.Hash().Bytes()),
+			)
+		},
+	))
+
+	_, err := step()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errStorageFeatureBackfillReset)
+	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
 }
