@@ -17,9 +17,12 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -252,4 +255,186 @@ func TestBoundedAnalyzeRestoresLimitWhenCanceled(t *testing.T) {
 		t.Context(), "PRAGMA analysis_limit",
 	).Scan(&limit))
 	require.Zero(t, limit, "the temporary limit must not outlive the pass")
+}
+
+// writerQueuedDialect is the SQLite dialect whose planner pass first queues a
+// write on writeDB, waits until the pool reports it waiting, then runs the
+// pass and reports whether that write committed before the pass returned.
+func writerQueuedDialect(
+	t *testing.T,
+	writeDB *sql.DB,
+	writerDone chan<- error,
+	committedDuringPass *atomic.Bool,
+) Dialect {
+	d := SQLiteDialect().(dialect)
+	inner := d.optimize
+	d.optimize = func(ctx context.Context, exec Execer) error {
+		waits := writeDB.Stats().WaitCount
+		go func() {
+			_, err := writeDB.ExecContext(
+				ctx, "INSERT INTO planner_writer_marker (id) VALUES (1)",
+			)
+			writerDone <- err
+		}()
+		require.Eventually(t, func() bool {
+			return writeDB.Stats().WaitCount > waits
+		}, 10*time.Second, time.Millisecond,
+			"the writer never queued for the write connection")
+		if err := inner(ctx, exec); err != nil {
+			return err
+		}
+		// The pass's connection, so the marker's absence is not a stale
+		// snapshot: the writer either committed before handing the
+		// connection back or has not run.
+		var rows int
+		if err := exec.(sqliteStatsQueryer).QueryRowContext(
+			ctx, "SELECT COUNT(*) FROM planner_writer_marker",
+		).Scan(&rows); err != nil {
+			return err
+		}
+		committedDuringPass.Store(rows == 1)
+		return nil
+	}
+	return d
+}
+
+// A planner pass over a database too large for native analysis must hand the
+// single write connection back between tables. Held for the whole pass, it
+// kept the IndexerDB writer, and every read of what it writes, minutes behind
+// the tip at each epoch boundary.
+func TestOptimizePlannerStatsLetsWritersRunBetweenTables(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	_, err := store.writeDB.Exec(
+		"CREATE TABLE planner_writer_marker (id INTEGER PRIMARY KEY)",
+	)
+	require.NoError(t, err)
+	// Past the 4 MiB native-analysis cap, so the pass samples table by table.
+	_, err = store.writeDB.Exec(
+		"CREATE TABLE planner_writer_bulk (id INTEGER PRIMARY KEY, payload BLOB)",
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s " +
+			"WHERE i < 6000) INSERT INTO planner_writer_bulk (payload) " +
+			"SELECT randomblob(1024) FROM s",
+	)
+	require.NoError(t, err)
+
+	writerDone := make(chan error, 1)
+	var committedDuringPass atomic.Bool
+	store.dialect = writerQueuedDialect(
+		t, store.writeDB, writerDone, &committedDuringPass,
+	)
+	result, err := store.OptimizePlannerStatsContext(
+		t.Context(), PlannerStatsTriggerEpoch,
+	)
+	require.NoError(t, err)
+	require.True(t, result.Supported)
+	require.NoError(t, <-writerDone)
+	require.True(t, committedDuringPass.Load(),
+		"a writer queued on the write connection waited for the whole "+
+			"planner pass instead of running between tables")
+}
+
+// A sampled pass publishes each table as it finishes it. When a later table
+// fails, the read pool has not loaded what the pass published, so the next
+// pass must reload it even when it finds the statistics unchanged.
+func TestOptimizePlannerStatsReloadsAfterAPartialPass(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	// Past the 4 MiB native-analysis cap, so the pass samples table by table.
+	_, err := store.writeDB.Exec(
+		"CREATE TABLE planner_partial_bulk (id INTEGER PRIMARY KEY, payload BLOB)",
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s " +
+			"WHERE i < 6000) INSERT INTO planner_partial_bulk (payload) " +
+			"SELECT randomblob(1024) FROM s",
+	)
+	require.NoError(t, err)
+	// Sorts last, so every other table is published before the pass fails on
+	// it.
+	_, err = store.writeDB.Exec(
+		"CREATE TABLE zz_planner_partial_last (id INTEGER PRIMARY KEY)",
+	)
+	require.NoError(t, err)
+
+	failing := SQLiteDialect().(dialect)
+	inner := failing.optimize
+	failing.optimize = func(ctx context.Context, exec Execer) error {
+		waits := store.writeDB.Stats().WaitCount
+		dropped := make(chan error, 1)
+		go func() {
+			_, err := store.writeDB.ExecContext(
+				ctx, "DROP TABLE zz_planner_partial_last",
+			)
+			dropped <- err
+		}()
+		require.Eventually(t, func() bool {
+			return store.writeDB.Stats().WaitCount > waits
+		}, 10*time.Second, time.Millisecond,
+			"the writer never queued for the write connection")
+		err := inner(ctx, exec)
+		require.NoError(t, <-dropped)
+		return err
+	}
+	store.dialect = failing
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.ErrorContains(t, err, "zz_planner_partial_last")
+	_, published, err := store.plannerStatsFingerprint(ctx)
+	require.NoError(t, err)
+	require.NotZero(t, published, "the failed pass must have published tables")
+
+	// A pass that finds every statistic as the failed one left it.
+	unchanged := SQLiteDialect().(dialect)
+	unchanged.optimize = func(context.Context, Execer) error { return nil }
+	store.dialect = unchanged
+	result, err := store.OptimizePlannerStatsContext(
+		ctx, PlannerStatsTriggerStartup,
+	)
+	require.NoError(t, err)
+	require.True(t, result.Changed,
+		"statistics a failed pass published were never reloaded")
+}
+
+// An epoch pass is skipped while no table has grown, but a failed pass can
+// leave published statistics unloaded with nothing grown since the last
+// completed pass. The skip must not strand them until some table grows.
+func TestOptimizePlannerStatsEpochPassReloadsAfterAFailedPass(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	_, err := store.writeDB.Exec(
+		"CREATE TABLE planner_epoch_reload (id INTEGER PRIMARY KEY)",
+	)
+	require.NoError(t, err)
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+
+	failing := SQLiteDialect().(dialect)
+	inner := failing.optimize
+	failing.optimize = func(ctx context.Context, exec Execer) error {
+		if err := inner(ctx, exec); err != nil {
+			return err
+		}
+		return errors.New("planner pass failed after publishing")
+	}
+	store.dialect = failing
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.ErrorContains(t, err, "failed after publishing")
+
+	unchanged := SQLiteDialect().(dialect)
+	unchanged.optimize = func(context.Context, Execer) error { return nil }
+	store.dialect = unchanged
+	result, err := store.OptimizePlannerStatsContext(
+		ctx, PlannerStatsTriggerEpoch,
+	)
+	require.NoError(t, err)
+	require.False(t, result.Skipped,
+		"an epoch pass was skipped with a reload still due")
+	require.True(t, result.Changed,
+		"statistics a failed pass published were never reloaded")
 }
