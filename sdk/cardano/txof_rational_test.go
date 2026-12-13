@@ -80,7 +80,50 @@ func TestTxOfRefusesWideDijkstraRational(t *testing.T) {
 		chain.TxView{Type: gledger.TxTypeDijkstra}, raw,
 	))
 	if !errors.Is(err, ErrNotTx) || !errors.Is(err, errOversizedRational) {
-		t.Fatalf("TxOf error = %v; want ErrNotTx wrapping the width refusal", err)
+		t.Fatalf(
+			"TxOf error = %v; want ErrNotTx wrapping the width refusal",
+			err,
+		)
+	}
+}
+
+// BlockOf decodes a whole block, so a Dijkstra block whose transaction carries
+// a wide rational is refused by the same width check before the block decoder
+// runs, while a Conway-typed block is left to its own decoder.
+func TestBlockOfRefusesWideDijkstraRational(t *testing.T) {
+	t.Parallel()
+
+	tx := poolRegistrationTxBytes(t, rationalOf(1, word64Bytes+1))
+	// The scan runs over the whole encoding before the decoder reads its
+	// shape, so a header and body pair carrying the transaction is enough.
+	raw, err := cbor.Encode([]any{[]any{}, []any{cbor.RawMessage(tx)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = BlockOf(chain.NewPayload(
+		chain.BlockView{HeaderView: chain.HeaderView{
+			Type: gledger.BlockTypeDijkstra,
+		}},
+		raw,
+	))
+	if !errors.Is(err, ErrNotBlock) || !errors.Is(err, errOversizedRational) {
+		t.Fatalf(
+			"BlockOf error = %v; want ErrNotBlock wrapping the width refusal",
+			err,
+		)
+	}
+
+	_, err = BlockOf(chain.NewPayload(
+		chain.BlockView{HeaderView: chain.HeaderView{
+			Type: gledger.BlockTypeConway,
+		}},
+		raw,
+	))
+	if errors.Is(err, errOversizedRational) {
+		t.Fatalf(
+			"BlockOf error = %v; Conway blocks have no raw width rule",
+			err,
+		)
 	}
 }
 
