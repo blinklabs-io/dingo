@@ -23,8 +23,8 @@ import (
 	"math/big"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -47,7 +47,7 @@ func TestGetProtocolParameters(t *testing.T) {
 	)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)
@@ -81,7 +81,7 @@ func TestDecodeAddress(t *testing.T) {
 	)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)
@@ -147,7 +147,7 @@ func TestCalculateMinUtxo(t *testing.T) {
 	)
 
 	clTr, srvTr := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, srvTr, nil)

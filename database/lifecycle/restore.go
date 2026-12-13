@@ -349,7 +349,8 @@ func removeRestoreRecoveryMarkers(dirs []string, operationID string) error {
 // process holds is removed at once, because its restore exited without
 // cleaning up. Every other unheld directory, and on Windows every directory,
 // is removed only once it is older than a week, since a recent one may belong
-// to another active operation.
+// to another active operation. On Unix, a directory owned by any user other
+// than the effective user is skipped, neither opened nor removed.
 func CleanStaleRestoreWorkDirs(parentDir string) error {
 	parent, err := os.OpenRoot(parentDir)
 	if err != nil {
@@ -386,6 +387,11 @@ func CleanStaleRestoreWorkDirs(parentDir string) error {
 				entry.Name(),
 				err,
 			)
+		}
+		// A directory another user created in a shared parent is not this
+		// process's work; it is neither opened nor removed.
+		if !restoreEntryOwnedByCurrentUser(info) {
+			continue
 		}
 		if err := cleanStaleRestoreEntry(parent, parentDir, entry.Name(), info, cutoff); err != nil {
 			return err
@@ -1896,9 +1902,11 @@ func RecoverInterruptedRestore(
 		storageConfig,
 		targetDataDir,
 	)
-	// Only an external-store reset needs the marker binding; accepting a
-	// completed restore just disposes of the record.
-	if !accept {
+	// A rollback resets the external stores, and accepting a cloud-blob
+	// restore deletes the prior blob namespace the record names; both need
+	// the record bound to an operation this node started. Accepting any
+	// other record only disposes of it.
+	if !accept || rollback.cloudBlob {
 		if err := rollback.authenticate(); err != nil {
 			return err
 		}

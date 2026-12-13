@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -104,7 +105,7 @@ func TestGetMempoolInfo(t *testing.T) {
 	)
 
 	clTrNil, srvTrNil := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := serverNil.Connect(ctx, srvTrNil, nil)
@@ -144,7 +145,7 @@ func TestGetMempoolInfo(t *testing.T) {
 				Hash:     "bbbbccccddddeeee0000111122223333444455556666777788889999bbbbcccc",
 				Type:     6,
 				Cbor:     make([]byte, 1024),
-				LastSeen: time.Now().Add(-5 * time.Second),
+				LastSeen: time.Now().Add(-testutil.AsyncWait),
 			},
 		},
 	}
@@ -248,7 +249,7 @@ func TestGetMempoolInfoSummaryIsBounded(t *testing.T) {
 				sizeBytes: aggregateBytes,
 			}
 			ctx, cancel := context.WithTimeout(
-				context.Background(), 5*time.Second,
+				context.Background(), testutil.AsyncWait,
 			)
 			defer cancel()
 			server := newTestMCPServer(

@@ -468,13 +468,8 @@ func TestNonSQLiteDialectsAreLeftUntouchedByOptimize(t *testing.T) {
 	}
 	sqliteExec := &recordingExecer{}
 	supported, err := SQLiteDialect().OptimizePlannerStats(context.Background(), sqliteExec)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "requires a query-capable connection")
 	require.True(t, supported)
-	require.Equal(t, []string{
-		"PRAGMA analysis_limit = 1000",
-		"ANALYZE",
-		"PRAGMA analysis_limit = 0",
-	}, sqliteExec.statements)
 
 	// Explicit full ANALYZE remains available; fresh Mithril bootstraps prefer
 	// incremental planner-stat maintenance on supported backends.

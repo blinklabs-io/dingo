@@ -1091,6 +1091,86 @@ func TestNodeAdapterEpochWithoutImmutablePointRereadsActivity(t *testing.T) {
 	assert.Equal(t, "3", settled.Fees)
 }
 
+// A pool's page of a settled snapshot is read from the snapshot's slice
+// starts, which are kept until the stored rows change.
+func TestNodeAdapterEpochPoolStakesUseSettledSliceStarts(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.immutablePoint = func(context.Context) (ocommon.Point, bool, error) {
+		return ocommon.Point{Slot: 100000, Hash: fill32(0xab)}, true, nil
+	}
+	poolA, err := poolIDString(fx.poolA)
+	require.NoError(t, err)
+	address := func(tag uint8, key byte) string {
+		addr, err := fx.adapter.stakeAddressFromTag(tag, bytes32of(28, key))
+		require.NoError(t, err)
+		return addr
+	}
+	page := PaginationParams{Count: 100, Page: 1}
+
+	stakes, total, err := fx.adapter.EpochPoolStakes(ctx, 1, poolA, page)
+	require.NoError(t, err)
+	assert.Equal(t, 2, total)
+	assert.Equal(t, []EpochPoolStakeInfo{
+		{StakeAddress: address(0, 0x01), Amount: "700"},
+		{StakeAddress: address(1, 0x02), Amount: "200"},
+	}, stakes)
+	first, ok := fx.adapter.epochStakeSlices.byLabel[0]
+	require.True(t, ok, "a settled snapshot keeps its slice starts")
+	require.Len(t, first.starts, 1)
+
+	// Another stored row changes the set, so the starts are found again and
+	// the row is listed in its place.
+	_, err = fx.raw.Exec(
+		`INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch, credential_tag, stake, owner, registered, captured_slot, boundary_slot) VALUES (?, ?, 0, 0, '300', FALSE, TRUE, 0, 0)`,
+		fx.poolA, bytes32of(28, 0x05),
+	)
+	require.NoError(t, err)
+	stakes, total, err = fx.adapter.EpochPoolStakes(ctx, 1, poolA, page)
+	require.NoError(t, err)
+	assert.Equal(t, 3, total)
+	assert.Equal(t, []EpochPoolStakeInfo{
+		{StakeAddress: address(0, 0x05), Amount: "300"},
+		{StakeAddress: address(0, 0x01), Amount: "700"},
+		{StakeAddress: address(1, 0x02), Amount: "200"},
+	}, stakes)
+	again, ok := fx.adapter.epochStakeSlices.byLabel[0]
+	require.True(t, ok)
+	assert.NotEqual(t, first.set, again.set)
+}
+
+// A snapshot captured after the settled slot can still be rolled back, and
+// without an immutable point nothing is settled: neither keeps its starts.
+func TestNodeAdapterEpochPoolStakesSkipUnsettledSnapshots(t *testing.T) {
+	t.Parallel()
+	for name, point := range map[string]func(context.Context) (ocommon.Point, bool, error){
+		"captured after the settled slot": func(context.Context) (ocommon.Point, bool, error) {
+			return ocommon.Point{Slot: 100000, Hash: fill32(0xab)}, true, nil
+		},
+		"no immutable point": func(context.Context) (ocommon.Point, bool, error) {
+			return ocommon.Point{}, false, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fx := newEpochFixture(t)
+			fx.adapter.immutablePoint = point
+			_, err := fx.raw.Exec(`UPDATE reward_stake_input SET boundary_slot = 120000 WHERE epoch = 0`)
+			require.NoError(t, err)
+			poolA, err := poolIDString(fx.poolA)
+			require.NoError(t, err)
+			stakes, total, err := fx.adapter.EpochPoolStakes(
+				context.Background(), 1, poolA, PaginationParams{Count: 100, Page: 1},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, 2, total)
+			assert.Len(t, stakes, 2)
+			assert.Empty(t, fx.adapter.epochStakeSlices.byLabel)
+		})
+	}
+}
+
 // addEpochActivity adds a block and a transaction paying fee at slot.
 func addEpochActivity(t *testing.T, fx *epochFixture, hash byte, slot uint64, fee types.Uint64) {
 	t.Helper()

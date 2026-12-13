@@ -214,7 +214,7 @@ func TestClientLimiterEvictsIdleEntries(t *testing.T) {
 			_, ok := limiter.entries["old"]
 			return !ok
 		},
-		time.Second,
+		testutil.AsyncWait,
 		"idle limiter eviction without another request",
 	)
 	require.NotSame(t, first, limiter.getLimiter("old"))

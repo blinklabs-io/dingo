@@ -264,9 +264,9 @@ func openStore(
 	// configured database can be created before Store.Start pings it.
 	provisionDatabase := cfg.DSN == ""
 	if cfg.DSN != "" {
-		parsed, parseErr := mysqldriver.ParseDSN(dsn)
+		parsed, parseErr := parseDSN(dsn)
 		if parseErr != nil {
-			return nil, fmt.Errorf("parse MySQL DSN: %w", parseErr)
+			return nil, parseErr
 		}
 		// An explicit schema in the DSN is authoritative and should be
 		// provisioned. A DSN without a schema is intentionally left alone;
@@ -391,9 +391,9 @@ func ensureDatabaseExists(
 	ctx context.Context,
 	dsn, configuredName string,
 ) error {
-	driverConfig, err := mysqldriver.ParseDSN(dsn)
+	driverConfig, err := parseDSN(dsn)
 	if err != nil {
-		return fmt.Errorf("parse MySQL DSN: %w", err)
+		return err
 	}
 	// An explicit DSN is authoritative for the schema name. Provider config
 	// carries a default database (currently "dingo"), so preferring it here
