@@ -42,6 +42,13 @@ type EpochStateReader interface {
 		typ string,
 		limit int,
 	) ([]*models.PoolStakeSnapshot, error)
+	// PoolStakeSnapshot returns epoch's snapshot row of typ for one pool,
+	// or nil when the reader holds none, without reading the other rows.
+	PoolStakeSnapshot(
+		epoch uint64,
+		typ string,
+		poolKeyHash []byte,
+	) (*models.PoolStakeSnapshot, error)
 }
 
 // epochStateOps is what one staged batch does to the epoch state, in the
@@ -315,6 +322,33 @@ func (ls *LedgerState) snapshotViewLocked(
 	for _, s := range rows {
 		view[string(s.PoolKeyHash)] = s
 	}
+	applyStagedSnapshotOps(view, ops, starts, epoch, typ, nil)
+	out := make([]*models.PoolStakeSnapshot, 0, len(view))
+	for _, s := range view {
+		out = append(out, s)
+	}
+	slices.SortFunc(out, func(a, b *models.PoolStakeSnapshot) int {
+		return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// applyStagedSnapshotOps applies the staged batches' snapshot changes for
+// epoch and typ to view, in the order the set applies them. starts maps the
+// epochs the set holds to their start slots when a rollback is staged. A
+// non-nil poolKeyHash keeps only that pool's row, so a view seeded with one
+// pool's row ends as that pool's entry of the full view.
+func applyStagedSnapshotOps(
+	view map[string]*models.PoolStakeSnapshot,
+	ops []epochStateOps,
+	starts map[uint64]uint64,
+	epoch uint64,
+	typ string,
+	poolKeyHash []byte,
+) {
 	for _, o := range ops {
 		if o.rollbackTo != nil {
 			// The rollback leaves the epochs that start at or before it;
@@ -330,7 +364,10 @@ func (ls *LedgerState) snapshotViewLocked(
 		for _, c := range o.snapshots {
 			switch c.Kind {
 			case SnapshotSave:
-				if c.Snapshot.Epoch == epoch && c.Snapshot.SnapshotType == typ {
+				if c.Snapshot.Epoch == epoch &&
+					c.Snapshot.SnapshotType == typ &&
+					(poolKeyHash == nil ||
+						bytes.Equal(c.Snapshot.PoolKeyHash, poolKeyHash)) {
 					s := *c.Snapshot
 					view[string(s.PoolKeyHash)] = &s
 				}
@@ -345,17 +382,36 @@ func (ls *LedgerState) snapshotViewLocked(
 			}
 		}
 	}
-	out := make([]*models.PoolStakeSnapshot, 0, len(view))
-	for _, s := range view {
-		out = append(out, s)
+}
+
+// snapshotRowViewLocked is one pool's row of snapshotViewLocked's view, read
+// without the other rows. The caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) snapshotRowViewLocked(
+	r EpochStateReader,
+	txn ledgerdb.Txn,
+	epoch uint64,
+	typ string,
+	poolKeyHash []byte,
+) (*models.PoolStakeSnapshot, error) {
+	ops := ls.stagedEpochStateOps(txn)
+	row, err := r.PoolStakeSnapshot(epoch, typ, poolKeyHash)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(out, func(a, b *models.PoolStakeSnapshot) int {
-		return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
-	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	starts, err := stagedRollbackEpochStarts(r, ops)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	view := make(map[string]*models.PoolStakeSnapshot, 1)
+	if row != nil {
+		view[string(poolKeyHash)] = row
+	}
+	if poolKeyHash == nil {
+		// A nil filter keeps every staged pool.
+		poolKeyHash = []byte{}
+	}
+	applyStagedSnapshotOps(view, ops, starts, epoch, typ, poolKeyHash)
+	return view[string(poolKeyHash)], nil
 }
 
 // epochStateReader returns the set's epoch state reader and the read mode,
@@ -557,13 +613,17 @@ func (s stagingLedgerDB) GetPoolStakeSnapshot(
 	poolKeyHash []byte,
 	txn ledgerdb.Txn,
 ) (*models.PoolStakeSnapshot, error) {
-	got, err := s.snapshotsWhere(txn, epoch, snapshotType, func(sn *models.PoolStakeSnapshot) bool {
-		return bytes.Equal(sn.PoolKeyHash, poolKeyHash)
-	})
-	if err != nil || len(got) == 0 {
-		return nil, err
+	r, mode := s.ls.epochStateReader(txn)
+	if !mode || r == nil {
+		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyEpochs)
 	}
-	return got[0], nil
+	// Header verification reads one pool's row for every header a peer
+	// delivers, so this must not cost a read of the whole snapshot.
+	s.ls.utxoSetApplyMu.RLock()
+	defer s.ls.utxoSetApplyMu.RUnlock()
+	return s.ls.snapshotRowViewLocked(
+		r, txn, epoch, snapshotType, poolKeyHash,
+	)
 }
 
 func (s stagingLedgerDB) snapshotsWhere(

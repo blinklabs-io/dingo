@@ -100,6 +100,16 @@ func (ls *LedgerState) summaryViewLocked(
 	return row, nil
 }
 
+// summaryAnswersTotalActiveStake reports whether sm alone answers a total
+// active stake query of snapshotType, so the snapshot rows need not be read.
+func summaryAnswersTotalActiveStake(
+	sm *models.EpochSummary,
+	snapshotType string,
+) bool {
+	return snapshotType == models.PoolStakeSnapshotTypeMark &&
+		sm != nil && sm.SnapshotReady
+}
+
 // totalActiveStakeFrom answers GetTotalActiveStake from a summary row and the
 // snapshot rows of the queried epoch and type, as the metadata store does:
 // a ready summary answers a mark query, and the rows' sum answers the rest.
@@ -108,8 +118,7 @@ func totalActiveStakeFrom(
 	snapshotType string,
 	snapshots []*models.PoolStakeSnapshot,
 ) (uint64, error) {
-	if snapshotType == models.PoolStakeSnapshotTypeMark &&
-		sm != nil && sm.SnapshotReady {
+	if summaryAnswersTotalActiveStake(sm, snapshotType) {
 		return uint64(sm.TotalActiveStake), nil
 	}
 	var total uint64
@@ -159,6 +168,11 @@ func (s stagingLedgerDB) GetTotalActiveStake(
 		sm, err := s.ls.summaryViewLocked(er, sr, txn, epoch)
 		if err != nil {
 			return 0, err
+		}
+		if summaryAnswersTotalActiveStake(sm, snapshotType) {
+			// The rows are not part of the answer, and header
+			// verification asks for every header a peer delivers.
+			return totalActiveStakeFrom(sm, snapshotType, nil)
 		}
 		rows, err := s.ls.snapshotViewLocked(er, txn, epoch, snapshotType, 0)
 		if err != nil {

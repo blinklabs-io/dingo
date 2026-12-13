@@ -706,6 +706,22 @@ func sqliteBtreeCardinality(
 	)
 }
 
+// sqliteFitsNativeAnalyze reports whether the main database is small enough,
+// at most 4 MiB, for sqliteSmallNativeAnalyze to analyze it natively.
+func sqliteFitsNativeAnalyze(
+	ctx context.Context,
+	source sqliteStatsQueryer,
+) (bool, error) {
+	var pages, size int64
+	if err := source.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
+		return false, err
+	}
+	if err := source.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size); err != nil {
+		return false, err
+	}
+	return size > 0 && pages <= (4<<20)/size, nil
+}
+
 // sqliteSmallNativeAnalyze keeps native statistics for small databases. The
 // byte cap bounds exact page-count work; acquiring a write lock and checking
 // again prevents another connection growing the database past that cap.
@@ -720,16 +736,7 @@ func sqliteSmallNativeAnalyze(
 			"sampled SQLite analysis requires a query-capable connection",
 		)
 	}
-	small := func() (bool, error) {
-		var pages, size int64
-		if err := source.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
-			return false, err
-		}
-		if err := source.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size); err != nil {
-			return false, err
-		}
-		return size > 0 && pages <= (4<<20)/size, nil
-	}
+	small := func() (bool, error) { return sqliteFitsNativeAnalyze(ctx, source) }
 	fits, err := small()
 	if err != nil || !fits {
 		return false, err

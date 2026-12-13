@@ -206,13 +206,13 @@ bounded group probes; unresolved prefix counts remain conservative. Expression
 keys use native analysis of the bounded scratch rows, preserving expression
 and collation semantics; repeated prefix averages scale conservatively while
 prefixes unique across multiple sampled rows remain at one. Singleton and
-unsampled expression indexes conservatively use one group. Statistics publish in one savepoint, stale STAT4 samples are dropped, and explicit full
+unsampled expression indexes conservatively use one group. Each table's statistics publish in one savepoint, stale STAT4 samples are dropped, and explicit full
 `ANALYZE` is unchanged. A smaller existing connection analysis limit also limits
 the row sample and is restored afterwards. There is no timer between rollovers. An
 epoch pass is skipped until some table's highest rowid (`MAX(rowid)`, one
 b-tree descent per table) has grown by 25%, and by at least 1000 rows, since the
 last completed pass, because a pass re-analyzes every table and holds the only
-write connection while most tables barely change between epochs. A table whose
+write connection while it analyzes each one, yet most tables barely change between epochs. A table whose
 highest rowid falls, after a rollback or a vacuum that renumbers rowids, is
 measured from the lower value: one recorded at 10000 and seen at 5000 passes
 again at 6250, though that is still below the last completed pass. The
@@ -224,8 +224,16 @@ are held in memory, since a restart runs a startup pass. A pass excludes
 other planner-statistics passes but not WAL checkpoints, which keep the WAL bounded while
 it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
-in its row count, leaving a steadily growing table with stale statistics. The
-pass holds one write connection throughout to publish the statistics atomically.
+in its row count, leaving a steadily growing table with stale statistics. A
+sampled pass analyzes and publishes one table at a time, and returns the write
+connection to its pool between tables, so the IndexerDB writer waits for one
+table rather than the whole pass, which on a large database takes minutes.
+Statistics are therefore not published atomically across tables: between two
+tables some carry new statistics and the rest their previous ones. A pass that
+fails after publishing some tables leaves the read-pool reload due, so the next
+pass of any kind runs even when no table has grown, and reloads even when it
+finds the statistics unchanged. A
+database small enough for native analysis is analyzed in one step.
 
 The IndexerDB catches up from genesis behind a ledger already at its tip, so
 its tables grow by orders of magnitude with no epoch rollover to refresh their
@@ -263,9 +271,7 @@ passes follow because statistics recorded at startup can understate tables that 
 fills (a node bootstrapped from Mithril records `transaction` and `certs` at
 almost no rows), and every query that reaches `transaction` through `certs` then
 plans a full scan per lookup until the next run. Every pass that runs
-re-analyzes every table, and sampling bounds the index work of each. The write
-pool has one connection, so writers still wait
-for the run. Sampled analysis updates
+re-analyzes every table, and sampling bounds the index work of each. Sampled analysis updates
 `sqlite_stat1` and does not compute full `sqlite_stat4` histograms; explicit
 full `ANALYZE` remains available for completed backfills. PostgreSQL and MySQL
 report the operation unsupported.
@@ -3373,6 +3379,11 @@ finishes, so an interrupted migration resumes safely.
 Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
 transactions bounded by the store's batch size, so a large prefix uses several.
 
+`GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
+the transaction sees, without reading the epoch's other rows. Header
+verification makes that read for every header it checks, so its cost must not
+grow with the number of pools.
+
 **Stake input spans.** The epoch-boundary capture saves the epoch's complete
 stake set (`RewardInputChange.Complete`), and the set keeps it as the change
 from the epoch before instead of one `I` row per delegator. A capture compares
@@ -6161,14 +6172,18 @@ the stored blocks as they age past the window, as it does on any node.
 
 A tombstoned block keeps its `bi`, `bh` and `bp` metadata, so its slot, hash,
 number, type and previous hash stay readable. `database.RetainedBlockBeforeSlot`,
-`Database.RetainedBlockByIndex` and `Chain.RetainedBlockBeforeSlot` return such a
+`database.RetainedFirstBlockAtOrAfterSlotTxn`, `Database.RetainedBlockByIndex`
+and `Chain.RetainedBlockBeforeSlot` return such a
 block with an empty `Cbor` instead of failing with `types.ErrHistoryExpired`,
 reading local data only. A tombstoned synthetic blob keeps its ID 0 metadata
 and is skipped like an unexpired one; a tombstone whose metadata is missing
 still fails. The epoch nonce computation uses them because it needs the last
 block's slot, hash and previous hash, and reads the nonce itself from
-`block_nonce`. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
-`BlockByPoint`) still fail on an expired body.
+`block_nonce`. The stake-reward replay decision at an epoch boundary uses
+`RetainedFirstBlockAtOrAfterSlotTxn` because it needs only the slot of the
+first block of an epoch, so a node that expires block bodies decides as one
+that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
+`BlockByPoint`, `FirstBlockAtOrAfterSlot`) still fail on an expired body.
 
 ### Transactions, UTxO, and API Indexes
 
@@ -8123,7 +8138,7 @@ snapshot held open through `readDB`.
 
 TRUNCATE also needs an instant with no write transaction open. The IndexerDB
 catch-up writer runs one write transaction after another, and a
-planner-statistics ANALYZE keeps `writeDB`'s connection for minutes, so a
+planner-statistics pass keeps `writeDB`'s connection while it analyzes each table, so a
 truncate that only tried found the writer lock held at every tick: PASSIVE
 copied every frame (`checkpointed_frames` equal to `wal_frames`), the truncate
 reported busy, and the WAL grew for the whole catch-up. The truncate attempt
@@ -8131,8 +8146,8 @@ therefore takes `writeDB`'s connection (`holdWriteConnection`) before it runs
 and gives it back as soon as the attempt returns. While it holds the
 connection no transaction is open on it, and the writer's next transaction
 begins after the attempt. The pool hands a released connection to a randomly
-chosen waiter, so the attempt is granted after a few transactions, or when
-ANALYZE ends, rather than waiting for a gap. PASSIVE still runs before the
+chosen waiter, so the attempt is granted after a few transactions, or between
+two tables of a planner-statistics pass, rather than waiting for a gap. PASSIVE still runs before the
 hold, so the hold covers only the frames committed since. A reader that uses
 the WAL at that instant still makes the attempt busy, and a busy attempt is
 retried at the next truncate tick.
