@@ -40,8 +40,9 @@ func TestObserverAutomaticallyRecoversErrorEpochWithoutNewEvent(t *testing.T) {
 			srv := newFakeKoiosServer(t, map[uint64]*fakeEpochRef{
 				5: {activeStake: "1000000", treasury: "10", reserves: "20", fees: "30", endTimeUnix: time.Now().Add(-time.Hour).Unix()},
 			})
-			results := make(chan *EpochCompareResult, 32)
-			o, err := NewObserver(ObserverConfig{Network: "preview", CachePath: filepath.Join(t.TempDir(), "cache.db"), Source: source, BaseURL: srv.URL, AllowInsecureHTTP: true, AllowPrivateAddresses: true, Strict: true, GraceHours: 24, AccountsEnabled: accounts, ErrorRetryDelay: 100 * time.Millisecond, OnResult: func(r *EpochCompareResult) { results <- r }})
+			feed := newResultFeed()
+			results := feed.ch
+			o, err := NewObserver(ObserverConfig{Network: "preview", CachePath: filepath.Join(t.TempDir(), "cache.db"), Source: source, BaseURL: srv.URL, AllowInsecureHTTP: true, AllowPrivateAddresses: true, Strict: true, GraceHours: 24, AccountsEnabled: accounts, ErrorRetryDelay: 100 * time.Millisecond, OnResult: feed.onResult})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, o.Stop(context.Background())) })
 			require.NoError(t, o.Start(context.Background()))
@@ -49,7 +50,7 @@ func TestObserverAutomaticallyRecoversErrorEpochWithoutNewEvent(t *testing.T) {
 			t.Cleanup(eb.Stop)
 			eb.SubscribeFunc(event.EpochTransitionEventType, o.HandleEpochTransitionEvent)
 			publishEpochTransition(eb, 5)
-			first := testutil.RequireReceive(t, results, 5*time.Second, "initial reference lag")
+			first := testutil.RequireReceive(t, results, testutil.AsyncWait, "initial reference lag")
 			require.Equal(t, StatusError, first.Status)
 			require.True(t, referenceLagOnly(first.Mismatches))
 			require.False(t, o.stopping())
@@ -58,25 +59,22 @@ func TestObserverAutomaticallyRecoversErrorEpochWithoutNewEvent(t *testing.T) {
 				require.NoError(t, e)
 				require.Len(t, statuses, 1)
 				require.Equal(t, CountSignificant(first.Mismatches), statuses[0].SignificantMismatchCount)
-				select {
-				case unexpected := <-results:
-					t.Fatalf("retry occurred before minimum delay: %s", unexpected.Status)
-				case <-time.After(o.cfg.ErrorRetryDelay / 2):
-				}
 			}
 
 			seedDingoEpochAggregate(t, source, 5, 1_000_000, 10, 20, 30)
-			testutil.WaitForCondition(t, func() bool {
+			if accounts {
+				feed.awaitStatuses(t, o, "error must recover without another event or reference refresh", func(statuses []CheckEpochStatus) bool {
+					return len(statuses) == 1 && statuses[0].Status == StatusPass && statuses[0].AccountStatus == StatusPass
+				})
+			} else {
+				// The result is emitted after its row commits, so the row is
+				// already PASS once the result is received; draining up to it
+				// also leaves the channel empty for the absence check below.
+				feed.await(t, "automatic successful recheck", func(r *EpochCompareResult) bool { return r.Status == StatusPass })
 				statuses, e := o.cache.GetStatusSummary("preview")
-				return e == nil && len(statuses) == 1 && statuses[0].Status == StatusPass && (!accounts || statuses[0].AccountStatus == StatusPass)
-			}, 5*time.Second, "error must recover without another event or reference refresh")
-			if !accounts {
-				for {
-					r := testutil.RequireReceive(t, results, 5*time.Second, "automatic successful recheck")
-					if r.Status == StatusPass {
-						break
-					}
-				}
+				require.NoError(t, e)
+				require.Len(t, statuses, 1)
+				require.Equal(t, StatusPass, statuses[0].Status)
 				select {
 				case unexpected := <-results:
 					t.Fatalf("healthy epoch retried without event: %s", unexpected.Status)
@@ -85,6 +83,44 @@ func TestObserverAutomaticallyRecoversErrorEpochWithoutNewEvent(t *testing.T) {
 			}
 			require.NoError(t, o.Stop(context.Background()))
 		})
+	}
+}
+
+// TestObserverSchedulesErrorRetryAfterMinimumDelay pins the due time directly:
+// asserting that no retry result arrives early would need a window of silence
+// that a slow host can overrun.
+func TestObserverSchedulesErrorRetryAfterMinimumDelay(t *testing.T) {
+	t.Parallel()
+
+	source, err := NewDatabaseSource(newTestDatabaseSourceDB(t))
+	require.NoError(t, err)
+	o, err := NewObserver(ObserverConfig{
+		Network:         "preview",
+		CachePath:       filepath.Join(t.TempDir(), "cache.db"),
+		Source:          source,
+		ErrorRetryDelay: time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, o.Stop(context.Background())) })
+
+	for _, accounts := range []bool{false, true} {
+		retry := o.retry
+		if accounts {
+			retry = o.retryAccounts
+		}
+		before := time.Now()
+		o.scheduleErrorRetry(5, accounts, StatusError)
+		o.mu.Lock()
+		due, queued := retry[5]
+		o.mu.Unlock()
+		require.True(t, queued, "an ERROR result must schedule a retry (accounts=%t)", accounts)
+		require.GreaterOrEqual(t, due.Sub(before), o.cfg.ErrorRetryDelay)
+
+		o.scheduleErrorRetry(5, accounts, StatusPass)
+		o.mu.Lock()
+		_, queued = retry[5]
+		o.mu.Unlock()
+		require.False(t, queued, "a settled epoch must not stay scheduled (accounts=%t)", accounts)
 	}
 }
 
