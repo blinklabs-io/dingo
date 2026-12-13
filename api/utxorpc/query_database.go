@@ -87,6 +87,17 @@ type QueryFeatureReadiness interface {
 	ReadyFeature(kind ReadinessKind) (bool, error)
 }
 
+// committedTransactionLookup is implemented by a QueryDatabase that holds
+// transaction history the ledger's own transaction index may lack.
+type committedTransactionLookup interface {
+	// CommittedTransactionHashes returns the subset of hashes the store holds
+	// as applied transactions, in the order given.
+	CommittedTransactionHashes(
+		ctx context.Context,
+		hashes [][]byte,
+	) ([][]byte, error)
+}
+
 // indexerQueryDatabase reads UTxOs, datums and transactions from the
 // IndexerDB db, reporting store's tip and ready's readiness.
 type indexerQueryDatabase struct {
@@ -117,6 +128,23 @@ func (q *indexerQueryDatabase) TransactionByHash(
 	hash []byte,
 ) (*models.Transaction, error) {
 	return q.db.GetTransactionByHash(ctx, hash, nil)
+}
+
+func (q *indexerQueryDatabase) CommittedTransactionHashes(
+	ctx context.Context,
+	hashes [][]byte,
+) ([][]byte, error) {
+	blockHashes, err := q.db.GetTransactionBlockHashes(ctx, hashes, nil)
+	if err != nil {
+		return nil, err
+	}
+	found := make([][]byte, 0, len(blockHashes))
+	for _, hash := range hashes {
+		if _, ok := blockHashes[string(hash)]; ok {
+			found = append(found, hash)
+		}
+	}
+	return found, nil
 }
 
 func (q *indexerQueryDatabase) UtxosByRefsBounded(
