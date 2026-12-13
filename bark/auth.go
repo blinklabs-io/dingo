@@ -31,13 +31,15 @@ import (
 )
 
 // Bark's database and lifecycle services restore, truncate, stop and restart
-// the node, so every call to them needs a client certificate that the
-// configured client CA verified and whose fingerprint is pinned. Pinning is
-// required, not optional: trusting a CA alone would admit every certificate
-// it ever issued, which for a public CA is everyone. The listener asks every
-// client for a certificate and verifies one that is presented, but only these
-// two services require it: ArchiveService, EventService, health and
-// reflection accept a client that presents none.
+// the node. By default they serve anonymous callers like every other Bark
+// service. An operator who lists client certificate fingerprints for one of
+// them opts that service into mutual TLS: every call to it then needs a
+// client certificate that the configured client CA verified and whose
+// fingerprint is listed. The CA alone never authorizes a caller: trusting it
+// would admit every certificate it ever issued, which for a public CA is
+// everyone. The listener asks every client for a certificate and verifies one
+// that is presented, but only an opted-in service requires it: ArchiveService,
+// EventService, health and reflection accept a client that presents none.
 
 // peerIdentity is what peerCertContextMiddleware records about the client
 // certificate of a request.
@@ -89,7 +91,7 @@ func peerCertContextMiddleware(next http.Handler) http.Handler {
 }
 
 var errAnonymousPrivilegedCall = errors.New(
-	"bark database and lifecycle RPCs require a verified client certificate",
+	"this bark service requires a verified client certificate",
 )
 
 var errUnpinnedClientCertificate = errors.New(
@@ -235,35 +237,50 @@ func (i *pinnedClientCertInterceptor) WrapStreamingHandler(
 	}
 }
 
-// checkPrivilegedServiceTLS reports a missing setting that a mounted
-// database or lifecycle service needs.
-func (b *Bark) checkPrivilegedServiceTLS() error {
-	if b.config.Lifecycle == nil && b.config.Node == nil {
+// pinsDatabaseService and pinsLifecycleService report whether the operator
+// opted the mounted service into pinned client certificates.
+func (b *Bark) pinsDatabaseService() bool {
+	return b.config.Lifecycle != nil && len(b.operatorFingerprints) > 0
+}
+
+func (b *Bark) pinsLifecycleService() bool {
+	return b.config.Node != nil && len(b.lifecycleOperatorFingerprints) > 0
+}
+
+// checkPinnedClientCertTLS reports a setting that pinned client certificates
+// need and the operator left out. Nothing is required of a node that pins no
+// certificate: its services stay anonymous.
+func (b *Bark) checkPinnedClientCertTLS() error {
+	if !b.pinsDatabaseService() && !b.pinsLifecycleService() {
 		return nil
 	}
 	if b.config.TlsCertFilePath == "" || b.config.TlsKeyFilePath == "" {
 		return errors.New(
-			"bark: TlsCertFilePath and TlsKeyFilePath are required to serve " +
-				"the database or lifecycle service",
+			"bark: TlsCertFilePath and TlsKeyFilePath are required when " +
+				"operator certificate fingerprints are set",
 		)
 	}
 	if b.config.TlsClientCAFilePath == "" {
 		return errors.New(
-			"bark: TlsClientCAFilePath is required to serve the database " +
-				"or lifecycle service",
-		)
-	}
-	if b.config.Lifecycle != nil && len(b.operatorFingerprints) == 0 {
-		return errors.New(
-			"bark: at least one of OperatorCertificateFingerprints is " +
-				"required to serve the database service",
-		)
-	}
-	if b.config.Node != nil && len(b.lifecycleOperatorFingerprints) == 0 {
-		return errors.New(
-			"bark: at least one of LifecycleOperatorCertificateFingerprints " +
-				"is required to serve the lifecycle service",
+			"bark: TlsClientCAFilePath is required when operator " +
+				"certificate fingerprints are set",
 		)
 	}
 	return nil
+}
+
+// pinnedClientCertOptions returns the handler options that enforce pinned
+// client certificates, or none when the operator pinned no certificate.
+func (b *Bark) pinnedClientCertOptions(
+	pinned map[string]struct{},
+) []connect.HandlerOption {
+	if len(pinned) == 0 {
+		return nil
+	}
+	return []connect.HandlerOption{
+		connect.WithInterceptors(&pinnedClientCertInterceptor{
+			logger: b.config.Logger,
+			pinned: pinned,
+		}),
+	}
 }

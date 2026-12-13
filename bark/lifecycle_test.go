@@ -16,6 +16,7 @@ package bark
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -72,44 +73,21 @@ func TestLifecycleServiceOverRealHTTP(t *testing.T) {
 	t.Parallel()
 
 	node := &fakeNode{deadline: time.Unix(1_700_000_000, 0)}
-	serverCert, serverKey := writeTestTLSCertKey(t)
-	ca, caKey, caCert := writeTestCA(t)
-	clientCert, clientKey := writeTestClientCert(t, ca, caKey, "operator")
-	b, err := NewBark(BarkConfig{
-		DB:                  newTestDB(t),
-		Node:                node,
-		Host:                "127.0.0.1",
-		TlsCertFilePath:     serverCert,
-		TlsKeyFilePath:      serverKey,
-		TlsClientCAFilePath: caCert,
-		LifecycleOperatorCertificateFingerprints: []string{
-			testCertificateFingerprint(t, clientCert),
-		},
-	})
+	b, err := NewBark(
+		BarkConfig{DB: newTestDB(t), Node: node, Host: "127.0.0.1"},
+	)
 	require.NoError(t, err)
 	require.NoError(t, b.Start(t.Context()))
 	defer func() { _ = b.Stop(context.Background()) }()
-	newClientWith := func(
-		certPath, keyPath string,
-	) lifecycleconnect.LifecycleServiceClient {
-		return lifecycleconnect.NewLifecycleServiceClient(
-			mtlsHTTPClient(t, certPath, keyPath),
-			"https://"+b.Addr(),
-		)
-	}
 	newClient := func() lifecycleconnect.LifecycleServiceClient {
-		return newClientWith(clientCert, clientKey)
+		return lifecycleconnect.NewLifecycleServiceClient(
+			http.DefaultClient,
+			"http://"+b.Addr(),
+		)
 	}
 	ctx := context.Background()
 
-	t.Run("anonymous client cannot reach the service", func(t *testing.T) {
-		_, err := newClientWith("", "").Stop(ctx, connect.NewRequest(
-			&lifecyclev1alpha1.StopRequest{}))
-		require.Equal(t, connect.CodeUnauthenticated, connect.CodeOf(err))
-		require.Empty(t, node.recorded())
-	})
-
-	t.Run("status reports the node state", func(t *testing.T) {
+	t.Run("anonymous status reports the node state", func(t *testing.T) {
 		status, err := newClient().GetStatus(ctx, connect.NewRequest(
 			&lifecyclev1alpha1.GetStatusRequest{}))
 		require.NoError(t, err)

@@ -72,7 +72,8 @@ type Bark struct {
 	// archiveBudget rations the storage lookups FetchBlock performs.
 	archiveBudget *archiveBudget
 	// operatorFingerprints and lifecycleOperatorFingerprints pin the client
-	// certificates the database and lifecycle services accept.
+	// certificates the database and lifecycle services accept. An empty set
+	// leaves that service anonymous.
 	operatorFingerprints          map[string]struct{}
 	lifecycleOperatorFingerprints map[string]struct{}
 }
@@ -162,11 +163,12 @@ type BarkConfig struct {
 	TlsCertFilePath     string
 	TlsKeyFilePath      string
 	// TlsClientCAFilePath is a PEM bundle of the CAs that may sign client
-	// certificates. The database and lifecycle services require it, and
-	// admit only a verified certificate pinned in
-	// OperatorCertificateFingerprints (database) or
-	// LifecycleOperatorCertificateFingerprints (lifecycle), each a hex
-	// SHA-256 of the certificate's DER bytes. Other services never ask for a
+	// certificates. OperatorCertificateFingerprints (database service) and
+	// LifecycleOperatorCertificateFingerprints (lifecycle service) are each
+	// a list of hex SHA-256 of a certificate's DER bytes. A service whose
+	// list is empty serves anonymous callers. A service whose list is set
+	// admits only a certificate the CA verified and the list names, and
+	// then needs the CA and a TLS key pair. Other services never require a
 	// certificate.
 	TlsClientCAFilePath                      string
 	OperatorCertificateFingerprints          []string
@@ -389,7 +391,7 @@ func (b *Bark) Start(ctx context.Context) error {
 	if b.server != nil {
 		return errors.New("server already started")
 	}
-	if err := b.checkPrivilegedServiceTLS(); err != nil {
+	if err := b.checkPinnedClientCertTLS(); err != nil {
 		return err
 	}
 
@@ -412,10 +414,9 @@ func (b *Bark) Start(ctx context.Context) error {
 			connect.WithOptions(
 				commonHandlerOptions,
 			),
-			connect.WithInterceptors(&pinnedClientCertInterceptor{
-				logger: b.config.Logger,
-				pinned: b.operatorFingerprints,
-			}),
+			connect.WithHandlerOptions(
+				b.pinnedClientCertOptions(b.operatorFingerprints)...,
+			),
 		)
 		mux.Handle(databasePath, databaseHandler)
 		serviceNames = append(serviceNames, databaseconnect.DatabaseServiceName)
@@ -427,10 +428,9 @@ func (b *Bark) Start(ctx context.Context) error {
 			connect.WithOptions(
 				commonHandlerOptions,
 			),
-			connect.WithInterceptors(&pinnedClientCertInterceptor{
-				logger: b.config.Logger,
-				pinned: b.lifecycleOperatorFingerprints,
-			}),
+			connect.WithHandlerOptions(
+				b.pinnedClientCertOptions(b.lifecycleOperatorFingerprints)...,
+			),
 		)
 		mux.Handle(lifecyclePath, lifecycleHandler)
 		serviceNames = append(
@@ -560,9 +560,11 @@ func (b *Bark) startServer(server *http.Server) error {
 	}
 	useTLS := b.config.TlsCertFilePath != "" && b.config.TlsKeyFilePath != ""
 	if b.config.TlsClientCAFilePath != "" && !useTLS {
-		return errors.New(
-			"failed to start bark gRPC server: TlsClientCAFilePath requires " +
-				"tls cert and key to also be set",
+		// Without TLS no client can present a certificate. Fingerprints
+		// were refused above, so nothing depends on the CA here.
+		b.config.Logger.Warn(
+			"bark client CA is ignored without a TLS cert and key",
+			"component", "bark",
 		)
 	}
 	serverType := "non-TLS"

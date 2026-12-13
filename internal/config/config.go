@@ -1153,9 +1153,10 @@ type Config struct {
 	// purpose.
 	BarkHost string `yaml:"barkHost"                                     envconfig:"DINGO_BARK_HOST"`
 	// BarkClientCAFilePath is a PEM bundle of the CAs that may sign client
-	// certificates for Bark's database and lifecycle services, which require
-	// it along with tlsCertFilePath/tlsKeyFilePath. Other Bark services
-	// accept a client that presents no certificate.
+	// certificates for Bark. It is required, along with
+	// tlsCertFilePath/tlsKeyFilePath, once certificate fingerprints are set
+	// for the database or lifecycle service. Every other Bark service
+	// accepts a client that presents no certificate.
 	BarkClientCAFilePath string `yaml:"barkClientCaFilePath"                         envconfig:"DINGO_BARK_CLIENT_CA_FILE_PATH"`
 	// BarkArchiveMaxConcurrentFetches optionally bounds how many
 	// ArchiveService FetchBlock requests Bark serves at once; a request over
@@ -1176,7 +1177,7 @@ type Config struct {
 	BarkArchiveCallerLookupsPerSecond int `yaml:"barkArchiveCallerLookupsPerSecond"            envconfig:"DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND"`
 	// BarkOperatorCertificateFingerprints pins the client certificates, as
 	// hex SHA-256 of their DER bytes, that may call Bark's database service.
-	// At least one is required when the database service is mounted.
+	// Empty (the default) leaves the service open to anonymous callers.
 	BarkOperatorCertificateFingerprints []string `yaml:"barkOperatorCertificateFingerprints"          envconfig:"DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	// BarkLifecycleEnabled explicitly mounts Bark's remote node lifecycle
 	// service. It defaults to false.
@@ -1208,7 +1209,8 @@ type Config struct {
 	BarkEventSources []BarkEventSource `yaml:"barkEventSources" ignored:"true"`
 	// BarkLifecycleOperatorCertificateFingerprints pins the client
 	// certificates, as hex SHA-256 of their DER bytes, that may call Bark's
-	// lifecycle service. At least one is required when it is mounted.
+	// lifecycle service. Empty (the default) leaves it open to anonymous
+	// callers.
 	BarkLifecycleOperatorCertificateFingerprints []string `yaml:"barkLifecycleOperatorCertificateFingerprints" envconfig:"DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	CORSAllowedOrigins                           []string `yaml:"corsAllowedOrigins"                           envconfig:"DINGO_CORS_ALLOWED_ORIGINS"`
 	// MetricsBindAddr is the interface used by the unauthenticated
