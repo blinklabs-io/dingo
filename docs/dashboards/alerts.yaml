@@ -32,25 +32,33 @@ groups:
   # write transaction holding the write connection). Each one is cheap to
   # read on its own, so a stall is diagnosable without cross-referencing
   # metrics after the fact.
+  #
+  # The SQL series exist only where a metadata SQL store is open: an
+  # indexer database, which an API-mode node opens and so does a node with
+  # the datum index storage feature enabled, whose collectors carry the
+  # indexer_ name prefix (indexer_dingo_database_sql_*), and releases before
+  # the ledger moved into the live UTxO set, which exposed them unprefixed.
+  # A node with neither has no SQL series, so those two rules never fire
+  # there.
   - name: dingo-database
     rules:
       - alert: DingoWritePoolContention
-        # The write pool holds a single connection, so ledger writers never
-        # wait for it on a healthy node and the counter stays flat at 0. The
+        # The write pool holds a single connection, so writers never wait
+        # for it on a healthy node and the counter stays flat at 0. The
         # 5 second floor ignores a brief, expected overlap of two writers.
-        expr: increase(dingo_database_sql_pool_wait_duration_seconds_total{pool="write"}[5m]) > 5
+        expr: increase({__name__=~"(indexer_)?dingo_database_sql_pool_wait_duration_seconds_total",pool="write"}[5m]) > 5
         for: 0m
         labels:
           severity: warning
         annotations:
           summary: "Dingo write pool is contended on {{ $labels.instance }}"
-          description: "Node {{ $labels.instance }}: callers waited more than 5 seconds in total for the metadata write connection in the last 5 minutes. A long write transaction or maintenance job is holding it and ledger writes are queueing."
+          description: "Node {{ $labels.instance }}: callers waited more than 5 seconds in total for the metadata write connection in the last 5 minutes. A long write transaction or maintenance job is holding it and writes to that database are queueing."
 
       - alert: DingoWALBytesHigh
         # A healthy WAL sits at the checkpoint floor (tens of MiB). Hundreds
         # of MiB means a bulk rewrite is in progress or a long-lived reader
         # is preventing the TRUNCATE checkpoint from shrinking the file.
-        expr: dingo_database_sql_wal_bytes > 524288000
+        expr: '{__name__=~"(indexer_)?dingo_database_sql_wal_bytes"} > 524288000'
         for: 1m
         labels:
           severity: warning
@@ -69,3 +77,38 @@ groups:
         annotations:
           summary: "Dingo block propagation is delayed on {{ $labels.instance }}"
           description: "Node {{ $labels.instance }}: one of the latest 16 fetched blocks arrived more than 10 seconds after its slot time."
+
+  # The live UTxO set holds the ledger's UTxO state. A removed output it did
+  # not hold, or an added output it already held, means the set and the
+  # ledger disagree; a healthy node keeps both counters flat at 0. The set
+  # does not count them while a startup resume rolls the ledger back to its
+  # tip, and a rebuild or a startup rollback of the set does not apply
+  # changes, so a restart needs no uptime guard.
+  - name: dingo-utxo-set
+    rules:
+      - alert: DingoUtxoSetMissingInputs
+        expr: increase(dingo_utxo_set_missing_inputs_total{network=~".+"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dingo live UTxO set is missing spent inputs on {{ $labels.instance }}"
+          description: "Node {{ $labels.instance }}: blocks spent outputs the live UTxO set did not hold in the last 10 minutes. The set and the ledger disagree."
+
+      - alert: DingoUtxoSetDuplicateOutputs
+        expr: increase(dingo_utxo_set_duplicate_outputs_total{network=~".+"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dingo live UTxO set has duplicate outputs on {{ $labels.instance }}"
+          description: "Node {{ $labels.instance }}: blocks created outputs the live UTxO set already held in the last 10 minutes. The set and the ledger disagree."
+
+      - alert: DingoUtxoSetCheckpointSkipped
+        expr: increase(dingo_utxo_set_checkpoints_skipped_total{network=~".+"}[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dingo live UTxO set checkpoint skipped on {{ $labels.instance }}"
+          description: "Node {{ $labels.instance }}: a live UTxO set checkpoint was not written in the last hour because the disk lacked space for the copy."

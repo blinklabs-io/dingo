@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -944,19 +945,19 @@ func TestCancelledRequestStopsAdmissionAndEvaluation(t *testing.T) {
 		var nodeCtx context.Context
 		select {
 		case nodeCtx = <-test.entered:
-		case <-time.After(5 * time.Second):
+		case <-time.After(testutil.AsyncWait):
 			t.Fatalf("%s never reached the node", test.method)
 		}
 		cancel()
 		select {
 		case <-nodeCtx.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(testutil.AsyncWait):
 			t.Fatalf("%s node work outlived the request", test.method)
 		}
 		var wire []byte
 		select {
 		case wire = <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(testutil.AsyncWait):
 			t.Fatalf("%s did not return after cancellation", test.method)
 		}
 		var got response

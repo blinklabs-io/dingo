@@ -17,14 +17,47 @@ package mcp
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"modernc.org/sqlite"
 )
+
+// sqliteHooks maps each SQL function registered by onSQLiteCall to the
+// callback of the test now using it.
+var sqliteHooks sync.Map
+
+// onSQLiteCall makes the SQL function name, which takes no arguments and
+// returns 0, run fn each time a statement evaluates it, so a test acts at a
+// point it knows a statement has reached rather than after a delay. The
+// driver offers a function only to connections opened after it is first
+// registered, and registers a name once per process, so call this before
+// opening the database and give each test its own name.
+func onSQLiteCall(t *testing.T, name string, fn func()) {
+	t.Helper()
+	hook, loaded := sqliteHooks.LoadOrStore(name, new(atomic.Pointer[func()]))
+	callback := hook.(*atomic.Pointer[func()])
+	callback.Store(&fn)
+	if loaded {
+		return
+	}
+	require.NoError(t, sqlite.RegisterScalarFunction(
+		name,
+		0,
+		func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			(*callback.Load())()
+			return int64(0), nil
+		},
+	))
+}
 
 func newFixtureDB(t *testing.T) *sql.DB {
 	t.Helper()
@@ -142,7 +175,7 @@ func newToolSession(
 	nodeDB ...*database.Database,
 ) *mcp.ClientSession {
 	t.Helper()
-	return newToolSessionWithTimeout(t, db, maxRows, time.Second, nodeDB...)
+	return newToolSessionWithTimeout(t, db, maxRows, testutil.AsyncWait, nodeDB...)
 }
 
 func newToolSessionWithTimeout(
@@ -195,7 +228,7 @@ func callTool(
 	wantError bool,
 ) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	result, err := cs.CallTool(
 		ctx,

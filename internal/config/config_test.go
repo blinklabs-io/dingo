@@ -1510,3 +1510,23 @@ func TestLoad_GenesisChainSyncJumpingEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, cfg.GenesisBootstrap.ChainSyncJumping)
 }
+
+func TestValidateBarkEventSourcesErrorsOmitTheURL(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-BARK-URL-SECRET"
+	for _, raw := range []string{
+		"ftp://dingo:" + secret + "@host.example",
+		"://dingo:" + secret + "@broken",
+		"https://host.example/%zz?api_key=" + secret,
+		secret,
+	} {
+		errs := ValidateBarkEventSources([]BarkEventSource{
+			{Name: "a", URL: raw},
+		})
+		require.NotEmpty(t, errs, "url %q must be rejected", raw)
+		for _, err := range errs {
+			assert.NotContains(t, err.Error(), secret)
+		}
+	}
+}

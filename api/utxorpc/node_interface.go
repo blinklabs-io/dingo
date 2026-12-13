@@ -54,6 +54,9 @@ type UtxorpcLedgerState interface {
 		ctx context.Context,
 		tx lcommon.Transaction,
 	) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error)
+	// ImportedLedgerStateBoundarySlot returns the slot below which the
+	// ledger applied no block, as ledger.LedgerState documents, or 0.
+	ImportedLedgerStateBoundarySlot() uint64
 	ExistingTransactionHashes(
 		ctx context.Context,
 		hashes [][]byte,

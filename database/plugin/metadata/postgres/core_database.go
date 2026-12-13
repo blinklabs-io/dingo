@@ -42,7 +42,7 @@ func coreDSN(dsn, schema string) (string, error) {
 		strings.HasPrefix(dsn, "postgresql://") {
 		u, err := url.Parse(dsn)
 		if err != nil {
-			return "", err
+			return "", redactDSNError(err)
 		}
 		q := u.Query()
 		q.Set("search_path", schema)

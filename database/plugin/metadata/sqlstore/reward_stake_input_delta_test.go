@@ -154,6 +154,19 @@ func requireSameStakeInputReaders(
 				require.NoError(t, err)
 				require.Equal(t, ta, tb, msg)
 				require.Equal(t, ra, rb, msg)
+				if pool == nil {
+					continue
+				}
+				for _, s := range []*Store{full, delta} {
+					starts, err := s.GetEpochStakeSliceStarts(e, nil)
+					require.NoError(t, err)
+					rc, tc, err := s.GetPoolEpochStakesInSlices(
+						e, pool, starts, page[0], page[1], nil,
+					)
+					require.NoError(t, err)
+					require.Equal(t, ta, tc, msg)
+					require.Equal(t, ra, rc, msg)
+				}
 			}
 		}
 	}
@@ -369,4 +382,34 @@ func newBenchmarkStore(b *testing.B) *Store {
 	require.NoError(b, store.Start(context.Background()))
 	b.Cleanup(func() { require.NoError(b, store.Close()) })
 	return store
+}
+
+func BenchmarkRewardStakeInputPoolRange(b *testing.B) {
+	store := newBenchmarkStore(b)
+	// A snapshot mark counts every delegator, even when reading one pool.
+	const total = 100_000
+	rows := make([]*models.RewardStakeInput, total)
+	for i := range rows {
+		rows[i] = &models.RewardStakeInput{
+			Epoch:       414,
+			StakingKey:  deltaCredKey(i),
+			PoolKeyHash: deltaPoolKey(i % 100),
+			Stake:       1000,
+			Registered:  true,
+		}
+	}
+	require.NoError(b, store.SaveRewardStakeInputSet(414, rows, nil))
+	poolKey := deltaPoolKey(1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, err := store.GetRewardStakeInputsInPoolKeyHashRange(
+			414,
+			poolKey,
+			poolKey,
+			nil,
+		)
+		require.NoError(b, err)
+		require.Len(b, got, total/100)
+	}
 }

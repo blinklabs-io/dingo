@@ -452,6 +452,9 @@ func (s *Store) rowAt(
 	slot uint64,
 ) ([]byte, bool, error) {
 	opts := badger.DefaultIteratorOptions
+	// The walk reads a value only for an entry under the key it wants; a
+	// prefetched value starts a goroutine for every entry it passes.
+	opts.PrefetchValues = false
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
@@ -524,6 +527,9 @@ func (s *Store) readJournalAfter(
 	}
 	j := journalAfter{restored: make(map[string]rowBefore)}
 	opts := badger.DefaultIteratorOptions
+	// The walk reads a value only for an entry under the key it wants; a
+	// prefetched value starts a goroutine for every entry it passes.
+	opts.PrefetchValues = false
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
@@ -590,6 +596,9 @@ func (s *Store) readJournalAfterPrefixes(
 	}
 	var under []int
 	opts := badger.DefaultIteratorOptions
+	// The walk reads a value only for an entry under the key it wants; a
+	// prefetched value starts a goroutine for every entry it passes.
+	opts.PrefetchValues = false
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
