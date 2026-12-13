@@ -326,6 +326,124 @@ func TestArchiveDownloadOriginsAllowsAuthenticatedServiceURL(t *testing.T) {
 	)
 }
 
+// TestArchiveDownloadOriginsErrorOmitsEntrySecrets covers rejected
+// allowlist entries: the startup error must name the entry by position
+// without echoing any part of it that could be a credential. Scheme and
+// host are shown only for an entry with no '@'.
+func TestArchiveDownloadOriginsErrorOmitsEntrySecrets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		user   = "SENTINEL-ORIGIN-USER"
+		secret = "SENTINEL-ORIGIN-SECRET"
+	)
+	tests := []struct {
+		name  string
+		entry string
+		host  string
+	}{
+		{
+			name:  "username without scheme",
+			entry: secret + "@blocks.example:8443",
+		},
+		{
+			name:  "user and password",
+			entry: "https://" + user + ":" + secret + "@blocks.example",
+		},
+		{
+			name:  "uppercase scheme",
+			entry: "HTTPS://" + user + ":" + secret + "@blocks.example",
+		},
+		{
+			name:  "multiple at signs",
+			entry: "https://" + user + "@" + secret + "@blocks.example",
+		},
+		{
+			name:  "encoded at sign",
+			entry: "https://" + user + "%40x:" + secret + "@blocks.example",
+		},
+		{
+			name:  "ipv6 host",
+			entry: "https://" + user + ":" + secret + "@[::1]:8443",
+		},
+		{
+			name:  "slash in password ends authority",
+			entry: "https://" + user + ":" + secret + "/x@blocks.example",
+		},
+		{
+			name:  "numeric password ends authority at slash",
+			entry: "https://" + user + ":70000/x@blocks.example",
+		},
+		{
+			name:  "schemeless with scheme separator in query",
+			entry: user + ":" + secret + "@blocks.example/?next=https://y",
+		},
+		{
+			name:  "schemeless host and port with separator in query",
+			entry: "blocks.example:8443/?next=http://" + secret,
+		},
+		{
+			name:  "separator in path",
+			entry: user + ":" + secret + "@blocks.example/a://b",
+		},
+		{
+			name:  "plain HTTP with query",
+			entry: "http://blocks.example/?token=" + secret,
+			host:  "blocks.example",
+		},
+		{
+			name:  "unparseable",
+			entry: "https://" + user + ":" + secret + "@blocks .example",
+		},
+		{
+			name:  "control character",
+			entry: "https://" + user + ":" + secret + "@blocks\x7f.example",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := archiveDownloadOrigins(
+				"https://archive.example.com/api",
+				[]string{"https://ok.example", tc.entry},
+			)
+			require.Error(t, err)
+			// A parsed scheme is lowercased, so compare folded.
+			message := strings.ToLower(err.Error())
+			assert.NotContains(t, message, strings.ToLower(secret))
+			assert.NotContains(t, message, strings.ToLower(user))
+			assert.NotContains(t, message, "70000")
+			assert.Contains(t, err.Error(), "index 1")
+			if tc.host != "" {
+				assert.Contains(t, err.Error(), tc.host)
+			}
+		})
+	}
+}
+
+// TestArchiveDownloadOriginsBaseURLErrorOmitsSecrets covers the base URL,
+// whose rejection reaches the same startup error.
+func TestArchiveDownloadOriginsBaseURLErrorOmitsSecrets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		user   = "SENTINEL-BASE-USER"
+		secret = "SENTINEL-BASE-SECRET"
+	)
+	for _, base := range []string{
+		"https://" + user + ":" + secret + "/x@archive.example.com",
+		"https://" + user + ":" + secret + "@archive.example.com:99999",
+		"https://" + user + ":70000/x@archive.example.com",
+		"https://" + user + ":" + secret + "@archive .example.com",
+	} {
+		_, err := archiveDownloadOrigins(base, nil)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret)
+		assert.NotContains(t, err.Error(), user)
+	}
+}
+
 func TestArchiveDownloadOriginsAnchorsHTTPServiceAtHTTPS(t *testing.T) {
 	t.Parallel()
 

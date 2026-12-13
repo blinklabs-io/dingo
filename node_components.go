@@ -150,6 +150,9 @@ func (n *Node) newHistoryExpiryPrunerConfig(
 		DB:          n.db,
 		Logger:      n.config.logger,
 		Frequency:   prunerFreq,
+		// The series outlive a live restore or truncate, which rebuilds the
+		// pruner, so the expired counter counts from node start.
+		Registerer: n.retainedComponentPromRegistry(),
 		Ceiling: func(ctx context.Context) (uint64, bool, error) {
 			return n.historyExpiryCeilingWithManager(ctx, backfill)
 		},

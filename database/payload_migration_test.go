@@ -256,7 +256,7 @@ func TestMigratePayloadOffsetsDropsPayloadsOfExpiredBlocksWithoutAnArchive(
 	}
 	require.NoError(t, pair.ledger.BlockCreate(expired, nil))
 	require.NoError(t, pair.ledger.BlockCreate(kept, nil))
-	_, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
+	_, _, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
 	require.NoError(t, err)
 
 	raw := rawSQLiteMetadataFixture(t, pair.indexer)
@@ -385,7 +385,7 @@ func TestMigratePayloadOffsetsMarksAnOrphanWhoseCarrierMayHaveExpired(
 		Cbor: bytes.Join([][]byte{[]byte("old"), script}, []byte{'|'}),
 	}
 	require.NoError(t, pair.ledger.BlockCreate(expired, nil))
-	_, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
+	_, _, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
 	require.NoError(t, err)
 	raw := rawSQLiteMetadataFixture(t, pair.indexer)
 	scriptHash := bytes.Repeat([]byte{0x22}, 28)
