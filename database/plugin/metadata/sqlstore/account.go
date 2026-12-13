@@ -1964,6 +1964,34 @@ func (s *Store) addAccountRewardCreditBatch(
 	db queryer,
 	credits []models.AccountRewardCredit,
 	txn types.Txn,
+) (err error) {
+	if s.dialect.SupportsReturning() {
+		// The insert identifies fresh credits before validating their accounts.
+		// Restore that insert on error even when the caller owns the transaction.
+		const savepoint = "reward_credit_batch"
+		if _, err := db.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				_, rollbackErr := db.ExecContext(
+					ctx,
+					"ROLLBACK TO SAVEPOINT "+savepoint,
+				)
+				err = errors.Join(err, rollbackErr)
+			}
+			_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
+			err = errors.Join(err, releaseErr)
+		}()
+	}
+	return s.applyAccountRewardCreditBatch(ctx, db, credits, txn)
+}
+
+func (s *Store) applyAccountRewardCreditBatch(
+	ctx context.Context,
+	db queryer,
+	credits []models.AccountRewardCredit,
+	txn types.Txn,
 ) error {
 	type pendingCredit struct {
 		key    rewardCreditJournalKey
@@ -1999,9 +2027,19 @@ func (s *Store) addAccountRewardCreditBatch(
 	for _, item := range pending {
 		candidates = append(candidates, item.credit)
 	}
-	applied, err := s.appliedRewardCreditKeys(ctx, db, candidates)
+	// RETURNING identifies only newly journaled credits, avoiding a second
+	// lookup of every key in the history-sized journal index. MySQL retains
+	// the pre-read because it cannot return the inserted natural keys.
+	returning := s.dialect.SupportsReturning()
+	var selected map[rewardCreditJournalKey]struct{}
+	var err error
+	if returning {
+		selected, err = s.journalRewardCredits(ctx, db, candidates, true)
+	} else {
+		selected, err = s.appliedRewardCreditKeys(ctx, db, candidates)
+	}
 	if err != nil {
-		return fmt.Errorf("look up applied reward credits: %w", err)
+		return fmt.Errorf("identify fresh reward credits: %w", err)
 	}
 
 	type accountCredit struct {
@@ -2013,7 +2051,8 @@ func (s *Store) addAccountRewardCreditBatch(
 	order := make([]string, 0, len(pending))
 	fresh := pending[:0]
 	for _, item := range pending {
-		if _, ok := applied[item.key]; ok {
+		_, selectedKey := selected[item.key]
+		if selectedKey != returning {
 			continue
 		}
 		fresh = append(fresh, item)
@@ -2094,7 +2133,13 @@ WHERE credential_tag = ? AND active = TRUE
 				exp: expirationOf(expiration),
 			}
 			row.drep, row.counts = drepPowerKeyOf(
-				sql.NullBool{Bool: true, Valid: true}, drepType, drep, expiration,
+				sql.NullBool{
+					Bool:  true,
+					Valid: true,
+				},
+				drepType,
+				drep,
+				expiration,
 			)
 			accounts[mapKey] = row
 		}
@@ -2119,34 +2164,14 @@ WHERE credential_tag = ? AND active = TRUE
 		}
 	}
 
-	values := make([]string, len(fresh))
-	insertArgs := make([]any, 0, len(fresh)*5)
-	for index, item := range fresh {
-		slot, err := checkedInt64(item.credit.Slot)
-		if err != nil {
+	if !returning {
+		freshCredits := make([]models.AccountRewardCredit, 0, len(fresh))
+		for _, item := range fresh {
+			freshCredits = append(freshCredits, item.credit)
+		}
+		if _, err := s.journalRewardCredits(ctx, db, freshCredits, false); err != nil {
 			return err
 		}
-		values[index] = "(?, ?, ?, ?, NULL, ?, FALSE)"
-		insertArgs = append(
-			insertArgs,
-			item.credit.StakingKey,
-			item.credit.CredentialTag,
-			item.credit.SourceHash,
-			strconv.FormatUint(item.credit.Amount, 10),
-			slot,
-		)
-	}
-	if _, err := db.ExecContext(ctx, `
-INSERT INTO account_reward_delta (
-    staking_key, credential_tag, tx_hash, amount, previous_reward,
-    added_slot, withdrawal
-) VALUES `+strings.Join(values, ", ")+`
-ON CONFLICT (
-    withdrawal, tx_hash, credential_tag, staking_key, added_slot
-) DO NOTHING`,
-		insertArgs...,
-	); err != nil {
-		return fmt.Errorf("journal reward credits: %w", err)
 	}
 	updates := make([]rewardCreditAccountUpdate, 0, len(order))
 	for _, mapKey := range order {
@@ -2166,6 +2191,64 @@ ON CONFLICT (
 		})
 	}
 	return s.applyRewardCreditUpdates(ctx, db, txn, updates)
+}
+
+// journalRewardCredits writes the replay journal in the account transaction.
+// Returned keys are matched by their full identity, never by result order.
+func (s *Store) journalRewardCredits(
+	ctx context.Context,
+	db queryer,
+	credits []models.AccountRewardCredit,
+	returning bool,
+) (map[rewardCreditJournalKey]struct{}, error) {
+	values := make([]string, len(credits))
+	args := make([]any, 0, len(credits)*rewardCreditJournalInsertArgsPerRow)
+	for i, credit := range credits {
+		slot, err := checkedInt64(credit.Slot)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = "(?, ?, ?, ?, NULL, ?, FALSE)"
+		args = append(args, credit.StakingKey, credit.CredentialTag,
+			credit.SourceHash, strconv.FormatUint(credit.Amount, 10), slot)
+	}
+	query := `INSERT INTO account_reward_delta (
+    staking_key, credential_tag, tx_hash, amount, previous_reward,
+    added_slot, withdrawal
+) VALUES ` + strings.Join(values, ", ") + `
+ON CONFLICT (
+    withdrawal, tx_hash, credential_tag, staking_key, added_slot
+) DO NOTHING`
+	if !returning {
+		_, err := db.ExecContext(ctx, query, args...)
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query+
+		" RETURNING tx_hash, credential_tag, staking_key, added_slot", args...)
+	if err != nil {
+		return nil, fmt.Errorf("journal reward credits: %w", err)
+	}
+	defer rows.Close()
+	inserted := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	for rows.Next() {
+		var hash, key []byte
+		var tag uint8
+		var slot uint64
+		if err := rows.Scan(&hash, &tag, &key, &slot); err != nil {
+			return nil, err
+		}
+		inserted[rewardCreditJournalKey{
+			sourceHash: string(hash), credentialTag: tag,
+			stakingKey: string(key), slot: slot,
+		}] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return inserted, nil
 }
 
 // refreshRewardLiveStakeAfterCredit updates ref's reward_live_stake row after

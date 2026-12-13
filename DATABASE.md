@@ -9850,20 +9850,25 @@ of one `AddAccountRewardByCredential` call per credit, in order: a credit whose
 row exists is skipped, a repeated credit in the batch counts once, every other
 credit is journaled and added to its account's `reward`, and each credited
 credential's `reward_live_stake` row is refreshed. Credits run in batches of
-200: one `tx_hash IN (...)` lookup of existing journal rows, one
-`staking_key IN (...)` lookup per credential tag of the active accounts, one
-multi-row journal insert, then one account update, one read of the stored
-live-stake rows per credential tag and one multi-row upsert of the refreshed
-rows, with the `pool_live_stake` and `drep_voting_power` differences of all
-the batches written once per call. A missing or inactive account fails the batch with
-`models.ErrAccountNotFound` before anything is written. The epoch-boundary
+200 (or fewer when the dialect's parameter limit requires it). SQLite and
+PostgreSQL identify fresh credits with a multi-row journal insert that returns
+its inserted natural keys; result order is irrelevant. A savepoint rolls back
+that insert if account validation or the batch update fails, including within
+a caller-owned transaction. MySQL first looks up the complete journal keys,
+then inserts the fresh credits after validating their accounts. Each path uses
+one `staking_key IN (...)` lookup per credential tag of the active accounts,
+one account update, one read of the stored live-stake rows per credential tag
+and one multi-row upsert of the refreshed rows, with the `pool_live_stake` and
+`drep_voting_power` differences of all batches written once per call. A missing
+or inactive account fails with `models.ErrAccountNotFound` and leaves no
+journal entry for that batch. The epoch-boundary
 reward round credits through it when it writes account rows, and a withdrawal
 folds a credited round's credits through it.
 
 ### `RewardCreditsAlreadyApplied`
 
-Reports, per credit, whether its journal row exists, with the same
-`tx_hash IN (...)` lookup.
+Reports, per credit, whether its complete journal key exists, using bounded
+batches of exact-key lookups.
 
 ### `GetRewardAccountOutputsForCredential`, `GetRewardAccountOutputsInPoolKeyHashRange`, `FoldRewardAccountOutputs`
 

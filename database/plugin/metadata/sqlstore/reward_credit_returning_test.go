@@ -1,0 +1,258 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlstore
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/stretchr/testify/require"
+)
+
+type rewardCreditNoReturningDialect struct{ Dialect }
+
+func (rewardCreditNoReturningDialect) SupportsReturning() bool { return false }
+
+func TestRewardCreditJournalUsesSingleConflictProbe(t *testing.T) {
+	t.Parallel()
+	for _, returning := range []bool{true, false} {
+		name := "returning"
+		if !returning {
+			name = "portable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			if !returning {
+				store.dialect = rewardCreditNoReturningDialect{store.dialect}
+			}
+			key := bytesRepeat(0x73, 28)
+			for tag := range uint8(2) {
+				require.NoError(
+					t,
+					store.CreateAccount(
+						nil,
+						&models.Account{
+							StakingKey:    key,
+							CredentialTag: tag,
+							Active:        true,
+						},
+					),
+				)
+			}
+			old := models.AccountRewardCredit{
+				StakingKey:    key,
+				CredentialTag: 0,
+				SourceHash:    []byte("a"),
+				Amount:        7,
+				Slot:          10,
+			}
+			require.NoError(
+				t,
+				store.AddAccountRewardsByCredential(
+					[]models.AccountRewardCredit{old},
+					nil,
+				),
+			)
+			credits := []models.AccountRewardCredit{
+				{
+					StakingKey:    key,
+					CredentialTag: 1,
+					SourceHash:    []byte("a"),
+					Amount:        11,
+					Slot:          10,
+				},
+				old,
+				{
+					StakingKey:    key,
+					CredentialTag: 0,
+					SourceHash:    []byte("a"),
+					Amount:        13,
+					Slot:          11,
+				},
+				{
+					StakingKey:    key,
+					CredentialTag: 0,
+					SourceHash:    []byte("b"),
+					Amount:        17,
+					Slot:          10,
+				},
+				{StakingKey: key, CredentialTag: 0, Amount: 19, Slot: 12},
+				old,
+				{StakingKey: key, CredentialTag: 0, Amount: 0, Slot: 13},
+			}
+			var seen []recordedStatement
+			require.NoError(
+				t,
+				store.withWriteTransaction(
+					nil,
+					func(db queryer, ctx context.Context) error {
+						recorder := planRecorder{queryer: db, seen: &seen}
+						return store.withDRepPowerBatch(
+							ctx,
+							recorder,
+							func(ctx context.Context) error {
+								return store.addAccountRewardCreditBatch(
+									ctx,
+									recorder,
+									credits,
+									nil,
+								)
+							},
+						)
+					},
+				),
+			)
+			reads := 0
+			for _, stmt := range seen {
+				query := strings.ToLower(strings.TrimSpace(stmt.query))
+				if strings.HasPrefix(query, "select") &&
+					strings.Contains(query, "from account_reward_delta") {
+					reads++
+				}
+			}
+			if returning {
+				require.Zero(
+					t,
+					reads,
+					"new credits must not probe the replay journal twice",
+				)
+			} else {
+				require.Equal(t, 1, reads)
+			}
+			for tag, want := range map[uint8]uint64{0: 56, 1: 11} {
+				account, err := store.GetAccountByCredential(
+					tag,
+					key,
+					true,
+					nil,
+				)
+				require.NoError(t, err)
+				require.Equal(t, want, uint64(account.Reward))
+			}
+			require.NoError(
+				t,
+				store.AddAccountRewardsByCredential(credits, nil),
+			)
+			account, err := store.GetAccountByCredential(0, key, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, uint64(56), uint64(account.Reward))
+		})
+	}
+}
+
+func TestRewardCreditJournalRollsBackFailedAccountUpdate(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"missing", "overflow", "inactive"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			key := bytesRepeat(0x74, 28)
+			if failure != "missing" {
+				require.NoError(
+					t,
+					store.CreateAccount(
+						nil,
+						&models.Account{
+							StakingKey: key,
+							Active:     failure != "inactive",
+							Reward:     types.Uint64(^uint64(0)),
+						},
+					),
+				)
+			}
+			credit := models.AccountRewardCredit{
+				StakingKey: key,
+				SourceHash: []byte("failed"),
+				Amount:     1,
+				Slot:       10,
+			}
+			txn := store.Transaction(t.Context())
+			require.Error(
+				t,
+				store.AddAccountRewardsByCredential(
+					[]models.AccountRewardCredit{credit},
+					txn,
+				),
+			)
+			require.NoError(t, txn.Commit())
+			var count int
+			require.NoError(
+				t,
+				store.readDB.QueryRow("SELECT COUNT(*) FROM account_reward_delta WHERE tx_hash = ?", credit.SourceHash).
+					Scan(&count),
+			)
+			require.Zero(
+				t,
+				count,
+				"a failed credit must not leave a journal entry even when its caller commits",
+			)
+		})
+	}
+}
+
+func BenchmarkRewardCreditJournalHistory(b *testing.B) {
+	for _, returning := range []bool{false, true} {
+		name := "portable"
+		if returning {
+			name = "returning"
+		}
+		b.Run(name, func(b *testing.B) {
+			store := newMigratedSQLiteStore(b)
+			if !returning {
+				store.dialect = rewardCreditNoReturningDialect{store.dialect}
+			}
+			const accounts = 199
+			credits := make([]models.AccountRewardCredit, accounts)
+			for i := range accounts {
+				key := make([]byte, 28)
+				key[26], key[27] = byte(i>>8), byte(i)
+				require.NoError(
+					b,
+					store.CreateAccount(
+						nil,
+						&models.Account{StakingKey: key, Active: true},
+					),
+				)
+				credits[i] = models.AccountRewardCredit{
+					StakingKey: key,
+					SourceHash: []byte("new-round"),
+					Amount:     1,
+					Slot:       100001,
+				}
+			}
+			_, err := store.writeDB.Exec(`WITH RECURSIVE n(i) AS (
+SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 503
+) INSERT INTO account_reward_delta
+(staking_key, credential_tag, tx_hash, amount, previous_reward, added_slot, withdrawal)
+SELECT a.staking_key, a.credential_tag, randomblob(32), '1', NULL, n.i, FALSE
+FROM n CROSS JOIN account a LIMIT 100000`)
+			require.NoError(b, err)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				txn := store.Transaction(b.Context())
+				require.NoError(
+					b,
+					store.AddAccountRewardsByCredential(credits, txn),
+				)
+				require.NoError(b, txn.Rollback())
+			}
+		})
+	}
+}
