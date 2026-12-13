@@ -15,7 +15,6 @@
 package mesh
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -413,16 +412,19 @@ func (s *Server) decodeRequest(
 	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
-	rest := bufio.NewReader(io.MultiReader(decoder.Buffered(), body))
+	// One byte per read: a buffered reader would pull up to its buffer size
+	// of the rejected value off the connection before it is inspected.
+	rest := io.MultiReader(decoder.Buffered(), body)
+	var one [1]byte
 	for {
-		b, err := rest.ReadByte()
+		_, err := io.ReadFull(rest, one[:])
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		switch b {
+		switch one[0] {
 		case ' ', '\t', '\r', '\n':
 		default:
 			return errors.New(

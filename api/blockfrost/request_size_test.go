@@ -101,6 +101,26 @@ func TestTransactionSubmitBodyLimit(t *testing.T) {
 	}
 }
 
+func TestTransactionSubmitOversizedBodyIsNotLoggedAsError(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	b := newBodyLimitedBlockfrost(bodyLimit, &stubSubmitter{})
+	b.logger = slog.New(slog.NewTextHandler(
+		&logs, &slog.HandlerOptions{Level: slog.LevelInfo},
+	))
+	req := httptest.NewRequest(
+		http.MethodPost, "/api/v0/tx/submit",
+		&zeroBody{remaining: 8 * bodyLimit},
+	)
+	req.Header.Set("Content-Type", "application/cbor")
+	rec := httptest.NewRecorder()
+
+	b.handleTransactionSubmit(rec, req)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	require.Empty(t, logs.String(), "client-caused rejection logged at Info or above")
+}
+
 func TestReadEvaluationBodyLimit(t *testing.T) {
 	t.Parallel()
 	t.Run("unset admits a large body", func(t *testing.T) {

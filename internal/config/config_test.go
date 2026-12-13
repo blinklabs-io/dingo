@@ -1534,6 +1534,11 @@ func TestLoad_BarkMaxRequestBytes(t *testing.T) {
 			// The production defaults, which resetGlobalConfig does not copy.
 			globalConfig = newDefaultConfig()
 			t.Setenv("HOME", t.TempDir())
+			// envconfig looks up the CARDANO_-prefixed name first and the
+			// bare name second; an inherited value of either overrides the
+			// default and YAML cases.
+			unsetEnv(t, "CARDANO_DINGO_BARK_MAX_REQUEST_BYTES")
+			unsetEnv(t, "DINGO_BARK_MAX_REQUEST_BYTES")
 			if tc.env != "" {
 				t.Setenv("DINGO_BARK_MAX_REQUEST_BYTES", tc.env)
 			}

@@ -1320,7 +1320,13 @@ func (b *Blockfrost) handleTransactionSubmit(
 
 	txCbor, err := b.readRequestBody(w, r)
 	if err != nil {
-		b.logger.Error(
+		// An oversized body is a client error, not a node fault.
+		level := slog.LevelError
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			level = slog.LevelDebug
+		}
+		b.logger.Log(
+			r.Context(), level,
 			"failed to read transaction submit body",
 			"error", err,
 		)

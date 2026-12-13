@@ -99,6 +99,23 @@ func TestDecodeRequestRejectsTrailingValueWithoutReadingIt(t *testing.T) {
 	)
 }
 
+func TestDecodeRequestRejectionReadsOnlyOneByteBeyondWhitespace(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t, newTestDeps())
+	prefix := networkRequestJSON(t) + strings.Repeat(" ", 2000)
+	body := newRepeatingBody(prefix, 'a', tailBytes)
+
+	rec := postBody(h, "/network/list", body)
+
+	requireMeshError(
+		t, rec, ErrInvalidRequest, http.StatusInternalServerError,
+	)
+	require.LessOrEqual(
+		t, body.served, int64(len(prefix))+1,
+		"bytes past the first rejected byte were read",
+	)
+}
+
 func TestDecodeRequestAcceptsTrailingWhitespace(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t, newTestDeps())
