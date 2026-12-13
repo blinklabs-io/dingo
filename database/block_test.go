@@ -1000,6 +1000,84 @@ func TestFirstBlockAtOrAfterSlot(t *testing.T) {
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
 
+// TestRetainedFirstBlockAtOrAfterSlotReturnsExpiredBlockMetadata verifies the
+// metadata-only lookup resolves a block whose body history expiry removed to
+// the same slot and hash the unexpired lookup gave, skips an expired synthetic
+// blob, and that the body-reading lookup keeps reporting the expiry.
+func TestRetainedFirstBlockAtOrAfterSlotReturnsExpiredBlockMetadata(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	blocks := []models.Block{
+		{
+			ID: 1, Slot: 100, Hash: bytes.Repeat([]byte{0xa1}, 32),
+			Cbor: []byte{0x80}, Number: 1, Type: 6,
+		},
+		{
+			ID: 2, Slot: 200, Hash: bytes.Repeat([]byte{0xa2}, 32),
+			PrevHash: bytes.Repeat([]byte{0xa1}, 32),
+			Cbor:     []byte{0x80}, Number: 2, Type: 6,
+		},
+		{
+			ID: 3, Slot: 300, Hash: bytes.Repeat([]byte{0xa3}, 32),
+			Cbor: []byte{0x80}, Number: 3, Type: 6,
+		},
+	}
+	for _, b := range blocks {
+		require.NoError(t, db.BlockCreate(b, nil))
+	}
+	syntheticHash := bytes.Repeat([]byte{0xcc}, 32)
+	require.NoError(t, db.SetGenesisCbor(150, syntheticHash, []byte{0x80}, nil))
+	lookup := func(slot uint64) (models.Block, error) {
+		var got models.Block
+		err := db.Transaction(ctx, false).Do(func(txn *Txn) error {
+			var err error
+			got, err = RetainedFirstBlockAtOrAfterSlotTxn(txn, slot)
+			return err
+		})
+		return got, err
+	}
+
+	want := make(map[uint64]models.Block)
+	for _, slot := range []uint64{0, 101, 201} {
+		got, err := lookup(slot)
+		require.NoError(t, err)
+		want[slot] = got
+	}
+	require.Equal(t, blocks[0].Hash, want[0].Hash)
+	require.Equal(t, blocks[1].Hash, want[101].Hash, "synthetic blob skipped")
+	require.Equal(t, blocks[2].Hash, want[201].Hash)
+
+	for _, b := range blocks {
+		_, err := db.PruneBlock(ctx, b.Slot, b.Hash)
+		require.NoError(t, err)
+	}
+	_, err := db.PruneBlock(ctx, 150, syntheticHash)
+	require.NoError(t, err)
+
+	for slot, unexpired := range want {
+		got, err := lookup(slot)
+		require.NoError(t, err, "query %d", slot)
+		require.Equal(t, unexpired.Slot, got.Slot, "query %d", slot)
+		require.Equal(t, unexpired.Hash, got.Hash, "query %d", slot)
+		require.Equal(t, unexpired.ID, got.ID, "query %d", slot)
+		require.Empty(t, got.Cbor, "query %d", slot)
+	}
+	got, err := lookup(101)
+	require.NoError(t, err)
+	require.Equal(t, blocks[1].PrevHash, got.PrevHash)
+	require.Equal(t, blocks[1].Number, got.Number)
+
+	_, err = lookup(301)
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+	_, err = FirstBlockAtOrAfterSlot(ctx, db, 0)
+	require.ErrorIs(t, err, types.ErrHistoryExpired,
+		"callers that read the body must still see the expiry")
+}
+
 // reverseIteratorCountingStore records reverse blob iterators opened through
 // it. The s3 and gcs plugins implement reverse iteration by listing every key
 // under the prefix into a temporary file before the seek runs, so a reverse
