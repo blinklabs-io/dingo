@@ -19,7 +19,9 @@ import (
 	"database/sql"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -252,4 +254,84 @@ func TestBoundedAnalyzeRestoresLimitWhenCanceled(t *testing.T) {
 		t.Context(), "PRAGMA analysis_limit",
 	).Scan(&limit))
 	require.Zero(t, limit, "the temporary limit must not outlive the pass")
+}
+
+// writerQueuedDialect is the SQLite dialect whose planner pass first queues a
+// write on writeDB, waits until the pool reports it waiting, then runs the
+// pass and reports whether that write committed before the pass returned.
+func writerQueuedDialect(
+	t *testing.T,
+	writeDB *sql.DB,
+	writerDone chan<- error,
+	committedDuringPass *atomic.Bool,
+) Dialect {
+	d := SQLiteDialect().(dialect)
+	inner := d.optimize
+	d.optimize = func(ctx context.Context, exec Execer) error {
+		waits := writeDB.Stats().WaitCount
+		go func() {
+			_, err := writeDB.ExecContext(
+				ctx, "INSERT INTO planner_writer_marker (id) VALUES (1)",
+			)
+			writerDone <- err
+		}()
+		require.Eventually(t, func() bool {
+			return writeDB.Stats().WaitCount > waits
+		}, 10*time.Second, time.Millisecond,
+			"the writer never queued for the write connection")
+		if err := inner(ctx, exec); err != nil {
+			return err
+		}
+		// The pass's connection, so the marker's absence is not a stale
+		// snapshot: the writer either committed before handing the
+		// connection back or has not run.
+		var rows int
+		if err := exec.(sqliteStatsQueryer).QueryRowContext(
+			ctx, "SELECT COUNT(*) FROM planner_writer_marker",
+		).Scan(&rows); err != nil {
+			return err
+		}
+		committedDuringPass.Store(rows == 1)
+		return nil
+	}
+	return d
+}
+
+// A planner pass over a database too large for native analysis must hand the
+// single write connection back between tables. Held for the whole pass, it
+// kept the IndexerDB writer, and every read of what it writes, minutes behind
+// the tip at each epoch boundary.
+func TestOptimizePlannerStatsLetsWritersRunBetweenTables(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	_, err := store.writeDB.Exec(
+		"CREATE TABLE planner_writer_marker (id INTEGER PRIMARY KEY)",
+	)
+	require.NoError(t, err)
+	// Past the 4 MiB native-analysis cap, so the pass samples table by table.
+	_, err = store.writeDB.Exec(
+		"CREATE TABLE planner_writer_bulk (id INTEGER PRIMARY KEY, payload BLOB)",
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s " +
+			"WHERE i < 6000) INSERT INTO planner_writer_bulk (payload) " +
+			"SELECT randomblob(1024) FROM s",
+	)
+	require.NoError(t, err)
+
+	writerDone := make(chan error, 1)
+	var committedDuringPass atomic.Bool
+	store.dialect = writerQueuedDialect(
+		t, store.writeDB, writerDone, &committedDuringPass,
+	)
+	result, err := store.OptimizePlannerStatsContext(
+		t.Context(), PlannerStatsTriggerEpoch,
+	)
+	require.NoError(t, err)
+	require.True(t, result.Supported)
+	require.NoError(t, <-writerDone)
+	require.True(t, committedDuringPass.Load(),
+		"a writer queued on the write connection waited for the whole "+
+			"planner pass instead of running between tables")
 }

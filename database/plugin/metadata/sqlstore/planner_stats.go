@@ -42,7 +42,7 @@ const (
 	// plannerStatsGrowthNumerator and plannerStatsGrowthDenominator express
 	// the growth threshold, 25%, as a fraction, and plannerStatsMinGrowthRows
 	// is the least a table must grow by. A pass re-analyzes every table and
-	// holds the only write connection, yet
+	// holds the only write connection while it analyzes each one, yet
 	// between epochs most tables barely change and the statistics barely
 	// move. An epoch or catch-up pass therefore runs only once some table's highest rowid
 	// has grown by the fraction, and by the minimum, since the last completed
@@ -154,8 +154,9 @@ func (m sqlitePlannerStatsMetrics) observe(
 // statements so no connection keeps planning with the old numbers. Backends
 // without an incremental form report Supported=false and are left alone.
 //
-// The run holds one write connection for its duration and so pauses
-// writers; it never runs inside a transaction. An epoch or catch-up run is
+// The run takes the write connection and so pauses writers, though on a
+// large SQLite database only for one table at a time; it never runs inside a
+// transaction. An epoch or catch-up run is
 // skipped until a table has grown by
 // plannerStatsGrowthNumerator/plannerStatsGrowthDenominator, and at least
 // plannerStatsMinGrowthRows, since the last completed run; a startup run
@@ -197,13 +198,15 @@ func (s *Store) OptimizePlannerStatsContext(
 	if err != nil {
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
-	// One connection for the whole pass: SQLite's optimize sets and restores
-	// a per-connection limit around ANALYZE, which a pooled writeDB (the
-	// in-memory topology) would otherwise spread over several connections.
-	conn, err := s.writeDB.Conn(ctx)
+	// A held connection rather than writeDB: SQLite's optimize sets and
+	// restores a per-connection limit around each ANALYZE, which a pooled
+	// writeDB (the in-memory topology) would otherwise spread over several
+	// connections.
+	held, err := s.writeDB.Conn(ctx)
 	if err != nil {
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
+	conn := &plannerStatsConn{Conn: held, db: s.writeDB}
 	supported, err := s.dialect.OptimizePlannerStats(ctx, conn)
 	if cerr := conn.Close(); err == nil {
 		err = cerr
@@ -304,12 +307,23 @@ func (s *Store) readTableSizes(
 }
 
 func (s *Store) sqliteRowidTables(ctx context.Context) ([]string, error) {
-	rows, err := s.writeDB.QueryContext(
+	return sqliteListRowidTables(ctx, s.writeDB)
+}
+
+// sqliteListRowidTables lists the main schema's ordinary rowid tables, the
+// ones a sampled pass analyzes.
+func sqliteListRowidTables(
+	ctx context.Context,
+	source interface {
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	},
+) ([]string, error) {
+	rows, err := source.QueryContext(
 		ctx,
 		"SELECT name FROM main.sqlite_schema WHERE type = 'table' "+
 			"AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "+
 			"AND sql NOT LIKE 'CREATE VIRTUAL%' "+
-			"AND sql NOT LIKE '%WITHOUT ROWID%'",
+			"AND sql NOT LIKE '%WITHOUT ROWID%' ORDER BY name",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list tables: %w", err)
@@ -327,6 +341,35 @@ func (s *Store) sqliteRowidTables(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("list tables: %w", err)
 	}
 	return tables, nil
+}
+
+// plannerStatsConn is the write connection a full planner pass runs on. The
+// SQLite pass hands it back to its pool between tables (yield), so a writer
+// waiting on the single write connection runs there instead of after the
+// whole pass.
+type plannerStatsConn struct {
+	*sql.Conn
+	db *sql.DB
+}
+
+// yield returns the connection to the pool, which hands it to a request
+// already waiting, such as the writer's, and then takes a connection again.
+func (c *plannerStatsConn) yield(ctx context.Context) error {
+	err := c.Conn.Close()
+	c.Conn = nil
+	if err != nil {
+		return err
+	}
+	c.Conn, err = c.db.Conn(ctx)
+	return err
+}
+
+// Close returns the connection held now, if a failed yield left one.
+func (c *plannerStatsConn) Close() error {
+	if c.Conn == nil {
+		return nil
+	}
+	return c.Conn.Close()
 }
 
 // plannerStatsGrown reports whether any table has outgrown its size in
