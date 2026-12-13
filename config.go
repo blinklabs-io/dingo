@@ -2444,8 +2444,9 @@ func WithBarkHost(host string) ConfigOptionFunc {
 	}
 }
 
-// WithBarkClientCAFilePath retains the legacy input.
-// It does not enable authentication or authorization.
+// WithBarkClientCAFilePath sets the PEM bundle of CAs that may sign Bark
+// client certificates. It restricts no caller on its own; a service checks
+// certificates only once fingerprints are set for it.
 func WithBarkClientCAFilePath(path string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.BarkClientCAFilePath = path
@@ -2482,8 +2483,8 @@ func WithBarkArchiveCallerLookupsPerSecond(rate int) ConfigOptionFunc {
 	}
 }
 
-// WithBarkOperatorCertificateFingerprints retains the legacy input.
-// It does not enable authentication or authorization.
+// WithBarkOperatorCertificateFingerprints pins the client certificates that
+// may call Bark's database service. Empty leaves the service anonymous.
 func WithBarkOperatorCertificateFingerprints(
 	fingerprints []string,
 ) ConfigOptionFunc {
@@ -2528,8 +2529,9 @@ func WithBarkLifecycleEnabled(enabled bool) ConfigOptionFunc {
 	}
 }
 
-// WithBarkLifecycleOperatorCertificateFingerprints retains the legacy input.
-// It does not enable authentication or authorization.
+// WithBarkLifecycleOperatorCertificateFingerprints pins the client
+// certificates that may call Bark's lifecycle service. Empty leaves the
+// service anonymous.
 func WithBarkLifecycleOperatorCertificateFingerprints(
 	fingerprints []string,
 ) ConfigOptionFunc {
@@ -2994,8 +2996,8 @@ func (c *Config) BarkBlockDownloadAllowPrivateAddresses() bool {
 	return c.cfg.BarkBlockDownloadAllowPrivateAddresses
 }
 
-// BarkOperatorCertificateFingerprints retains the legacy input.
-// It does not enable authentication or authorization.
+// BarkOperatorCertificateFingerprints returns the client certificates pinned
+// for Bark's database service.
 func (c *Config) BarkOperatorCertificateFingerprints() []string {
 	return slices.Clone(c.cfg.BarkOperatorCertificateFingerprints)
 }
@@ -3044,8 +3046,8 @@ func cloneBarkEventSources(sources []BarkEventSource) []BarkEventSource {
 	return out
 }
 
-// BarkLifecycleOperatorCertificateFingerprints retains the legacy input.
-// It does not enable authentication or authorization.
+// BarkLifecycleOperatorCertificateFingerprints returns the client
+// certificates pinned for Bark's lifecycle service.
 func (c *Config) BarkLifecycleOperatorCertificateFingerprints() []string {
 	return slices.Clone(c.cfg.BarkLifecycleOperatorCertificateFingerprints)
 }
