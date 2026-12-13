@@ -3379,6 +3379,11 @@ finishes, so an interrupted migration resumes safely.
 Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
 transactions bounded by the store's batch size, so a large prefix uses several.
 
+`GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
+the transaction sees, without reading the epoch's other rows. Header
+verification makes that read for every header it checks, so its cost must not
+grow with the number of pools.
+
 **Stake input spans.** The epoch-boundary capture saves the epoch's complete
 stake set (`RewardInputChange.Complete`), and the set keeps it as the change
 from the epoch before instead of one `I` row per delegator. A capture compares

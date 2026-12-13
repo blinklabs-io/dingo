@@ -283,3 +283,17 @@ func (s *Set) PoolStakeSnapshots(
 	}
 	return out, nil
 }
+
+// PoolStakeSnapshot returns epoch's snapshot row of typ for one pool, or nil
+// when the set holds none. It reads that one row.
+func (s *Set) PoolStakeSnapshot(
+	epoch uint64,
+	typ string,
+	poolKeyHash []byte,
+) (*models.PoolStakeSnapshot, error) {
+	row, err := s.store.SnapshotRowFor(epoch, typ, poolKeyHash)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return decodeSnapshot(*row)
+}
