@@ -64,7 +64,7 @@ func pruneHarnessBlock(
 	hash []byte,
 ) {
 	t.Helper()
-	_, err := h.DB.PruneBlock(context.Background(), slot, hash)
+	_, _, err := h.DB.PruneBlock(context.Background(), slot, hash)
 	require.NoError(t, err)
 }
 

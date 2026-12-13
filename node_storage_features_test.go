@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -310,7 +311,7 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	}
 	first, err := db.BlockAtOrAfterIndex(database.BlockInitialIndex, nil)
 	require.NoError(t, err)
-	_, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
+	_, _, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
 	require.NoError(t, err)
 	require.NoError(t, db.SetChainState(
 		database.HistoryExpiryCursorKey,
@@ -489,7 +490,7 @@ func TestDatumBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	}
 	first, err := db.BlockAtOrAfterIndex(database.BlockInitialIndex, nil)
 	require.NoError(t, err)
-	_, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
+	_, _, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
 	require.NoError(t, err)
 	require.NoError(t, db.SetChainState(
 		database.HistoryExpiryCursorKey,
@@ -860,4 +861,143 @@ func devnetNodeConfigForTest(t *testing.T) *cardano.CardanoNodeConfig {
 	)
 	require.NoError(t, err)
 	return cfg
+}
+
+// newBackfillStepFixture builds a node holding three canonical blocks and runs
+// one transaction-history backfill step, so the iterator has scanned the index
+// keys of the remaining blocks. It returns the database, the live set, the
+// blocks, the worker, and a function that runs the next step.
+func newBackfillStepFixture(t *testing.T) (
+	*database.Database,
+	*utxoset.Set,
+	[]gledger.Block,
+	*storageFeatureBackfill,
+	func() (bool, error),
+) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	db, err := dbtest.NewDatabase(
+		t,
+		&database.Config{DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	bus := event.NewEventBus(nil, logger)
+	t.Cleanup(bus.Close)
+	cm, err := chain.NewManager(t.Context(), db, bus)
+	require.NoError(t, err)
+	set := livesettest.OpenLedgerDB(t, db)
+	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
+		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
+		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+		CardanoNodeConfig: devnetNodeConfigForTest(t),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+
+	blocks, err := testfixtures.GenerateConwayChainWithTransactions(3)
+	require.NoError(t, err)
+	for _, block := range blocks {
+		require.NoError(t, db.BlockCreate(models.Block{
+			Hash:     block.Hash().Bytes(),
+			PrevHash: block.PrevHash().Bytes(),
+			Cbor:     block.Cbor(),
+			Slot:     block.SlotNumber(),
+			Number:   block.BlockNumber(),
+			Type:     uint(block.Type()),
+		}, nil))
+	}
+	last := blocks[len(blocks)-1]
+	lastPoint := ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes())
+	setLiveSetTipForTest(t, set, lastPoint)
+	setLedgerTipForTest(t, ls, ochainsync.Tip{
+		Point: lastPoint, BlockNumber: last.BlockNumber(),
+	})
+
+	n := &Node{db: db, utxoSet: set, ledgerState: ls}
+	n.config.logger = logger
+	worker := &storageFeatureBackfill{node: n}
+
+	endSlot := last.SlotNumber()
+	iterator, err := db.CanonicalBlocksFromIndex(
+		t.Context(), database.BlockInitialIndex, nil, &endSlot,
+	)
+	require.NoError(t, err)
+	t.Cleanup(iterator.Close)
+	var (
+		progress            *ledger.TxIndexBackfillProgress
+		floor               uint64
+		floorSet            bool
+		blocksScanned       uint64
+		transactionsIndexed uint64
+	)
+	step := func() (bool, error) {
+		return worker.backfillTransactionStep(
+			t.Context(), iterator, &progress, &floor, &floorSet,
+			false, worker.txGen.Load(), &blocksScanned, &transactionsIndexed,
+		)
+	}
+	done, err := step()
+	require.NoError(t, err)
+	require.False(t, done)
+	return db, set, blocks, worker, step
+}
+
+// A rollback that removes blocks after the iterator has scanned its batch of
+// canonical index keys makes the later index read miss. That is a removal, not
+// corruption: the pass must restart, and the restarted pass must finish.
+func TestTransactionHistoryBackfillRestartsWhenRollbackRemovesScannedBlocks(
+	t *testing.T,
+) {
+	t.Parallel()
+	db, set, blocks, worker, step := newBackfillStepFixture(t)
+
+	// Remove the two blocks after the first the way a rollback does, while
+	// the iterator still holds their scanned index keys.
+	for _, block := range blocks[1:] {
+		removed, err := database.BlockByPoint(
+			t.Context(), db,
+			ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()),
+		)
+		require.NoError(t, err)
+		require.NoError(t, db.Transaction(t.Context(), true).Do(
+			func(txn *database.Txn) error {
+				return database.BlockDeleteTxn(txn, removed)
+			},
+		))
+	}
+
+	_, err := step()
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+
+	// The restarted pass sees only the surviving block and finishes.
+	require.NoError(t, worker.backfillTransactions(t.Context()))
+	final, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.NotNil(t, final.Lineage)
+	require.Equal(t, blocks[0].SlotNumber(), final.Lineage.Slot)
+}
+
+// A block genuinely missing from the store while its canonical index entry is
+// still present is corruption, not a rollback: the pass must report it rather
+// than restart.
+func TestTransactionHistoryBackfillErrorsWhenIndexedBlockBodyIsMissing(
+	t *testing.T,
+) {
+	t.Parallel()
+	db, _, blocks, _, step := newBackfillStepFixture(t)
+
+	missing := blocks[1]
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return txn.BlobStore().Delete(
+				txn.Blob(),
+				types.BlockBlobKey(missing.SlotNumber(), missing.Hash().Bytes()),
+			)
+		},
+	))
+
+	_, err := step()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errStorageFeatureBackfillReset)
+	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
 }

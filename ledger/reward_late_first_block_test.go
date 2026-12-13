@@ -423,7 +423,7 @@ func expireLateFirstBlockBlocks(
 		if !slices.Contains(slots, block.Slot) {
 			continue
 		}
-		_, err = db.PruneBlock(context.Background(), block.Slot, block.Hash)
+		_, _, err = db.PruneBlock(context.Background(), block.Slot, block.Hash)
 		require.NoError(t, err)
 	}
 }
