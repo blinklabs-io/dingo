@@ -212,7 +212,7 @@ func (m *VoteManager) voteWindowCountedAtEnd(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	window, ok := m.voteWindows[rbHash]
-	return ok && window.countedAtEnd &&
+	return ok && window != nil && window.countedAtEnd &&
 		window.slot == record.slot && window.ebHash == record.ebHash
 }
 
