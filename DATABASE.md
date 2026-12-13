@@ -212,7 +212,7 @@ the row sample and is restored afterwards. There is no timer between rollovers. 
 epoch pass is skipped until some table's highest rowid (`MAX(rowid)`, one
 b-tree descent per table) has grown by 25%, and by at least 1000 rows, since the
 last completed pass, because a pass re-analyzes every table and holds the only
-write connection while it analyzes each one, while most tables barely change between epochs. A table whose
+write connection while it analyzes each one, yet most tables barely change between epochs. A table whose
 highest rowid falls, after a rollback or a vacuum that renumbers rowids, is
 measured from the lower value: one recorded at 10000 and seen at 5000 passes
 again at 6250, though that is still below the last completed pass. The
@@ -229,8 +229,10 @@ sampled pass analyzes and publishes one table at a time, and returns the write
 connection to its pool between tables, so the IndexerDB writer waits for one
 table rather than the whole pass, which on a large database takes minutes.
 Statistics are therefore not published atomically across tables: between two
-tables some carry new statistics and the rest their previous ones. A database
-small enough for native analysis is analyzed in one step.
+tables some carry new statistics and the rest their previous ones. A pass that
+fails after publishing some tables leaves the read-pool reload due, so the next
+pass of either kind reloads even when it finds the statistics unchanged. A
+database small enough for native analysis is analyzed in one step.
 
 The IndexerDB catches up from genesis behind a ledger already at its tip, so
 its tables grow by orders of magnitude with no epoch rollover to refresh their

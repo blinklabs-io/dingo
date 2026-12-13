@@ -335,3 +335,66 @@ func TestOptimizePlannerStatsLetsWritersRunBetweenTables(t *testing.T) {
 		"a writer queued on the write connection waited for the whole "+
 			"planner pass instead of running between tables")
 }
+
+// A sampled pass publishes each table as it finishes it. When a later table
+// fails, the read pool has not loaded what the pass published, so the next
+// pass must reload it even when it finds the statistics unchanged.
+func TestOptimizePlannerStatsReloadsAfterAPartialPass(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	// Past the 4 MiB native-analysis cap, so the pass samples table by table.
+	_, err := store.writeDB.Exec(
+		"CREATE TABLE planner_partial_bulk (id INTEGER PRIMARY KEY, payload BLOB)",
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s " +
+			"WHERE i < 6000) INSERT INTO planner_partial_bulk (payload) " +
+			"SELECT randomblob(1024) FROM s",
+	)
+	require.NoError(t, err)
+	// Sorts last, so every other table is published before the pass fails on
+	// it.
+	_, err = store.writeDB.Exec(
+		"CREATE TABLE zz_planner_partial_last (id INTEGER PRIMARY KEY)",
+	)
+	require.NoError(t, err)
+
+	failing := SQLiteDialect().(dialect)
+	inner := failing.optimize
+	failing.optimize = func(ctx context.Context, exec Execer) error {
+		waits := store.writeDB.Stats().WaitCount
+		dropped := make(chan error, 1)
+		go func() {
+			_, err := store.writeDB.ExecContext(
+				ctx, "DROP TABLE zz_planner_partial_last",
+			)
+			dropped <- err
+		}()
+		require.Eventually(t, func() bool {
+			return store.writeDB.Stats().WaitCount > waits
+		}, 10*time.Second, time.Millisecond,
+			"the writer never queued for the write connection")
+		err := inner(ctx, exec)
+		require.NoError(t, <-dropped)
+		return err
+	}
+	store.dialect = failing
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.ErrorContains(t, err, "zz_planner_partial_last")
+	_, published, err := store.plannerStatsFingerprint(ctx)
+	require.NoError(t, err)
+	require.NotZero(t, published, "the failed pass must have published tables")
+
+	// A pass that finds every statistic as the failed one left it.
+	unchanged := SQLiteDialect().(dialect)
+	unchanged.optimize = func(context.Context, Execer) error { return nil }
+	store.dialect = unchanged
+	result, err := store.OptimizePlannerStatsContext(
+		ctx, PlannerStatsTriggerStartup,
+	)
+	require.NoError(t, err)
+	require.True(t, result.Changed,
+		"statistics a failed pass published were never reloaded")
+}

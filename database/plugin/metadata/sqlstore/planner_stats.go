@@ -216,10 +216,15 @@ func (s *Store) OptimizePlannerStatsContext(
 	}
 	result.Supported = true
 	if err != nil {
+		// A sampled pass publishes each table as it finishes it, so one that
+		// fails part way has committed statistics no reader has loaded, and
+		// the next pass may find them unchanged.
+		s.plannerStatsReloadDue = true
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
 	after, rows, err := s.plannerStatsFingerprint(ctx)
 	if err != nil {
+		s.plannerStatsReloadDue = true
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
 	// The sizes read before the pass, not after: growth during the pass
@@ -227,12 +232,14 @@ func (s *Store) OptimizePlannerStatsContext(
 	s.plannerStatsSizes = sizes
 	s.plannerStatsScaledSizes = maps.Clone(sizes)
 	result.Stat1Rows = rows
-	result.Changed = before != after
+	result.Changed = before != after || s.plannerStatsReloadDue
 	if result.Changed {
+		s.plannerStatsReloadDue = true
 		if err := s.refreshReadPool(ctx); err != nil {
 			return s.plannerStatsFailed(trigger, started, result, err)
 		}
 		s.reprepareHotStatements(ctx)
+		s.plannerStatsReloadDue = false
 	}
 	result.Duration = time.Since(started)
 	outcome := "unchanged"
