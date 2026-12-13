@@ -133,7 +133,7 @@ func archiveDownloadOrigins(
 		return nil, fmt.Errorf("invalid bark base URL: %w", err)
 	}
 	origins[baseOrigin] = struct{}{}
-	for _, value := range allowlist {
+	for i, value := range allowlist {
 		value = strings.TrimSpace(value)
 		if value == "" {
 			continue
@@ -141,11 +141,23 @@ func archiveDownloadOrigins(
 		if !strings.Contains(value, "://") {
 			value = "https://" + value
 		}
+		// The entry is named by its position and parsed scheme and host
+		// only. Its userinfo, query, or unparseable text can be a
+		// credential, and this error is printed when startup fails.
+		parsed, err := url.Parse(value)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"invalid archive download origin at index %d: invalid URL",
+				i,
+			)
+		}
 		origin, err := archiveDownloadOrigin(value)
 		if err != nil {
 			return nil, fmt.Errorf(
-				"invalid archive download origin %q: %w",
-				value,
+				"invalid archive download origin at index %d (%s://%s): %w",
+				i,
+				parsed.Scheme,
+				parsed.Host,
 				err,
 			)
 		}

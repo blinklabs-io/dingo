@@ -326,6 +326,56 @@ func TestArchiveDownloadOriginsAllowsAuthenticatedServiceURL(t *testing.T) {
 	)
 }
 
+// TestArchiveDownloadOriginsErrorOmitsEntrySecrets covers rejected
+// allowlist entries: the startup error must name the entry without
+// echoing its userinfo, query, or unparseable text.
+func TestArchiveDownloadOriginsErrorOmitsEntrySecrets(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-ORIGIN-SECRET"
+	tests := []struct {
+		name  string
+		entry string
+		host  string
+	}{
+		{
+			name:  "username without scheme",
+			entry: secret + "@blocks.example:8443",
+			host:  "blocks.example:8443",
+		},
+		{
+			name:  "password",
+			entry: "https://user:" + secret + "@blocks.example",
+			host:  "blocks.example",
+		},
+		{
+			name:  "plain HTTP with query",
+			entry: "http://blocks.example/?token=" + secret,
+			host:  "blocks.example",
+		},
+		{
+			name:  "unparseable",
+			entry: "https://" + secret + "@blocks .example",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := archiveDownloadOrigins(
+				"https://archive.example.com/api",
+				[]string{"https://ok.example", tc.entry},
+			)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), secret)
+			assert.Contains(t, err.Error(), "index 1")
+			if tc.host != "" {
+				assert.Contains(t, err.Error(), tc.host)
+			}
+		})
+	}
+}
+
 func TestArchiveDownloadOriginsAnchorsHTTPServiceAtHTTPS(t *testing.T) {
 	t.Parallel()
 

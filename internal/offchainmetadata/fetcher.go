@@ -712,7 +712,9 @@ func resolveIPFSFetchURL(
 	}
 	gateway, err := url.Parse(gatewayRaw)
 	if err != nil {
-		return "", fmt.Errorf("parse IPFS gateway URL: %w", err)
+		// The *url.Error quotes the gateway URL, whose userinfo can be a
+		// credential the parse failure left in another component.
+		return "", errors.New("parse IPFS gateway URL: malformed URL")
 	}
 	if err := validateURL(gatewayRaw, allowPrivate); err != nil {
 		return "", fmt.Errorf("IPFS gateway URL: %w", err)
