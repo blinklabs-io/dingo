@@ -124,6 +124,69 @@ func TestObserverSchedulesErrorRetryAfterMinimumDelay(t *testing.T) {
 	}
 }
 
+// TestRunQueueRetriesOnlyDueEntries drives runQueue's tick gate: of two
+// retry entries, only the one whose due time has passed may be processed.
+// Both are evaluated under one lock hold and processed in one sorted batch,
+// so a future-due epoch wrongly promoted would run before runQueue next
+// blocks. Sending on wake returns only once it has blocked again.
+func TestRunQueueRetriesOnlyDueEntries(t *testing.T) {
+	t.Parallel()
+
+	source, err := NewDatabaseSource(newTestDatabaseSourceDB(t))
+	require.NoError(t, err)
+	o, err := NewObserver(ObserverConfig{
+		Network:         "preview",
+		CachePath:       filepath.Join(t.TempDir(), "cache.db"),
+		Source:          source,
+		ErrorRetryDelay: time.Millisecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, o.Stop(context.Background())) })
+
+	const dueEpoch, futureEpoch = 1, 2
+	retry := map[uint64]time.Time{
+		dueEpoch:    time.Now().Add(-time.Hour),
+		futureEpoch: time.Now().Add(time.Hour),
+	}
+	pending := map[uint64]struct{}{}
+	wake := make(chan struct{})
+	processed := make(chan uint64, 8)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		o.runQueue(ctx, pending, retry, wake, func(_ context.Context, epoch uint64) {
+			processed <- epoch
+		})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	select {
+	case epoch := <-processed:
+		require.Equal(t, uint64(dueEpoch), epoch)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("the overdue retry was never processed")
+	}
+	select {
+	case wake <- struct{}{}:
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("runQueue did not return to its wait after the batch")
+	}
+	select {
+	case epoch := <-processed:
+		t.Fatalf("epoch %d was processed before its retry was due", epoch)
+	default:
+	}
+	o.mu.Lock()
+	_, queued := retry[futureEpoch]
+	o.mu.Unlock()
+	require.True(t, queued, "a not-yet-due retry must stay scheduled")
+}
+
 func TestSignificantCountsSurviveIndependentPhaseWrites(t *testing.T) {
 	t.Parallel()
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)

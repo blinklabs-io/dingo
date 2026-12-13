@@ -172,7 +172,7 @@ func TestOpenCacheLegacyColumnMigrationDoesNotDeadlock(t *testing.T) {
 		}
 	case <-time.After(testutil.AsyncWait):
 		t.Fatal(
-			"OpenCache did not return within 30s against a cache.db carrying " +
+			"OpenCache did not return within the async bound against a cache.db carrying " +
 				"legacy columns: createCacheSchema's DROP COLUMN Exec is " +
 				"waiting for a second connection while its pragma_table_info " +
 				"rows still hold the only one",
