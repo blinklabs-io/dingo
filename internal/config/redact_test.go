@@ -105,6 +105,7 @@ func TestConfigLogClassesAreUnambiguous(t *testing.T) {
 		logURIConfigFields,
 		logURLOrPathConfigFields,
 		logHTTPURLConfigFields,
+		logOriginConfigFields,
 		logHostOnlyConfigFields,
 		logProviderConfigFields,
 		logEventSourcesConfigFields,
@@ -573,9 +574,12 @@ func TestRedactURICredentials(t *testing.T) {
 			want: "https://aggregator.example/aggregator",
 		},
 		{
-			name: "username without password is not a credential",
-			in:   "https://dingo@bark.example/api",
-			want: "https://dingo@bark.example/api",
+			// A database username is an identifier worth logging. HTTP(S)
+			// URL fields strip the whole userinfo instead, see
+			// TestConfigLogValueOmitsUsernameOnlyURLCredentials.
+			name: "database username without password is kept",
+			in:   "postgres://dingo@db.example/dingo",
+			want: "postgres://dingo@db.example/dingo",
 		},
 		{
 			name: "ipv6 host without userinfo is unchanged",
@@ -907,6 +911,7 @@ func TestConfigFieldClassesAgreeWithClassifier(t *testing.T) {
 		logURIConfigFields,
 		logURLOrPathConfigFields,
 		logHTTPURLConfigFields,
+		logOriginConfigFields,
 		logHostOnlyConfigFields,
 		logProviderConfigFields,
 	) {
@@ -1325,6 +1330,88 @@ func TestConfigLogValueOmitsHTTPUsernameCredentials(t *testing.T) {
 		if !strings.Contains(rendered, host) {
 			t.Errorf("config log dropped host %s: %s", host, rendered)
 		}
+	}
+}
+
+// TestConfigLogValueOmitsUsernameOnlyURLCredentials covers URL fields whose
+// username alone can carry a credential, because net/http sends userinfo as
+// Basic authentication.
+func TestConfigLogValueOmitsUsernameOnlyURLCredentials(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-USERNAME-ONLY"
+	setHosts := func(c *Config, v string) {
+		c.BarkBlockDownloadHosts = []string{v}
+	}
+	tests := []struct {
+		name string
+		set  func(*Config, string)
+		url  string
+		host string
+	}{
+		{
+			"BarkBaseUrl",
+			func(c *Config, v string) { c.BarkBaseUrl = v },
+			"https://" + secret + "@bark.example/api",
+			"bark.example",
+		},
+		{
+			"BarkBlockDownloadHosts",
+			setHosts,
+			"https://" + secret + "@blocks.example",
+			"blocks.example",
+		},
+		{
+			"BarkBlockDownloadHosts without scheme",
+			setHosts,
+			secret + "@blocks.example:8443",
+			"blocks.example:8443",
+		},
+		{
+			"Mithril.AggregatorURL",
+			func(c *Config, v string) { c.Mithril.AggregatorURL = v },
+			"https://" + secret + "@aggregator.example/aggregator",
+			"aggregator.example",
+		},
+		{
+			"Mithril.Server.PublicBaseURL",
+			func(c *Config, v string) { c.Mithril.Server.PublicBaseURL = v },
+			"https://" + secret + "@public.example",
+			"public.example",
+		},
+		{
+			"Mithril.Server.RedirectBaseURL",
+			func(c *Config, v string) { c.Mithril.Server.RedirectBaseURL = v },
+			"https://" + secret + "@cdn.example/base",
+			"cdn.example",
+		},
+		{
+			"OffchainMetadata.IPFSGatewayURL",
+			func(c *Config, v string) { c.OffchainMetadata.IPFSGatewayURL = v },
+			"https://" + secret + "@ipfs.example/ipfs/",
+			"ipfs.example",
+		},
+		{
+			"TracingEndpoint",
+			func(c *Config, v string) { c.TracingEndpoint = v },
+			"http://" + secret + "@collector.example:4318",
+			"collector.example",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var cfg Config
+			tc.set(&cfg, tc.url)
+			rendered := fmt.Sprint(cfg.LogValue())
+			if strings.Contains(rendered, secret) {
+				t.Errorf("%s leaks its username: %s", tc.name, rendered)
+			}
+			if !strings.Contains(rendered, tc.host) {
+				t.Errorf("%s dropped host %s: %s", tc.name, tc.host, rendered)
+			}
+		})
 	}
 }
 

@@ -57,6 +57,9 @@ const (
 	// logHTTPURL renders an HTTP(S) URL with its whole userinfo and its
 	// credential parameters removed. Any other shape is redacted.
 	logHTTPURL
+	// logOrigin is logHTTPURL for a value that may omit its scheme
+	// ("host:port"), which is read as HTTPS.
+	logOrigin
 	// logHostOnly renders an HTTP(S) URL as scheme, host, and port only.
 	// The path is dropped as well as the credentials, because a mirror can
 	// carry a capability token in it. Any other shape is redacted.
@@ -94,15 +97,8 @@ var logSecretConfigFields = []string{
 // ("scheme://user:password@host") or as a credential-shaped query
 // parameter.
 var logURIConfigFields = []string{
-	"BarkBaseUrl",
-	"BarkBlockDownloadHosts",
 	"DatabaseLifecycle.SnapshotCloudDestination",
-	"Mithril.AggregatorURL",
 	"Mithril.Server.ArtifactStore",
-	"Mithril.Server.PublicBaseURL",
-	"Mithril.Server.RedirectBaseURL",
-	"OffchainMetadata.IPFSGatewayURL",
-	"TracingEndpoint",
 }
 
 // logHostOnlyConfigFields are Config field paths holding an operator-chosen
@@ -128,7 +124,19 @@ var logURLOrPathConfigFields = []string{
 // logHTTPURLConfigFields are Config field paths that must hold an HTTP(S)
 // URL whose username can itself be the credential.
 var logHTTPURLConfigFields = []string{
+	"BarkBaseUrl",
 	"KoiosParity.BaseURL",
+	"Mithril.AggregatorURL",
+	"Mithril.Server.PublicBaseURL",
+	"Mithril.Server.RedirectBaseURL",
+	"OffchainMetadata.IPFSGatewayURL",
+	"TracingEndpoint",
+}
+
+// logOriginConfigFields are Config field paths holding HTTP(S) origins that
+// may omit the scheme, whose username can itself be the credential.
+var logOriginConfigFields = []string{
+	"BarkBlockDownloadHosts",
 }
 
 // logProviderConfigFields are Config field paths holding a plugin
@@ -442,6 +450,7 @@ var configLogClasses = sync.OnceValue(func() map[string]logClass {
 		logURI:            logURIConfigFields,
 		logURLOrPath:      logURLOrPathConfigFields,
 		logHTTPURL:        logHTTPURLConfigFields,
+		logOrigin:         logOriginConfigFields,
 		logHostOnly:       logHostOnlyConfigFields,
 		logProviderConfig: logProviderConfigFields,
 		logSelectionMap:   logSelectionMapConfigFields,
@@ -618,6 +627,8 @@ func classedValue(v reflect.Value, class logClass) slog.Value {
 		return mappedValue(v, redactURLCredentialsOrPath, redactedValue)
 	case logHTTPURL:
 		return mappedValue(v, redactHTTPURLCredentials, redactedValue)
+	case logOrigin:
+		return mappedValue(v, redactOriginCredentials, redactedValue)
 	case logHostOnly:
 		return mappedValue(v, redactURLToHost, redactedValue)
 	case logPlain:
@@ -917,6 +928,21 @@ func redactHTTPURLCredentials(s string) string {
 	// redactURLCredentialsOrPath replaces an HTTP(S) URL that does not
 	// parse once its credentials are removed.
 	return redactURLCredentialsOrPath(s)
+}
+
+// redactOriginCredentials is redactHTTPURLCredentials for a value whose
+// scheme may be omitted. The scheme is supplied before redaction so a
+// schemeless "token@host" loses its userinfo, and removed again afterwards.
+func redactOriginCredentials(s string) string {
+	if s == "" || hasURLScheme(strings.TrimSpace(s)) {
+		return redactHTTPURLCredentials(s)
+	}
+	const assumed = "https://"
+	redacted := redactHTTPURLCredentials(assumed + strings.TrimSpace(s))
+	if redacted == redactedPlaceholder {
+		return redacted
+	}
+	return strings.TrimPrefix(redacted, assumed)
 }
 
 func redactURLCredentialsOrPath(s string) string {
