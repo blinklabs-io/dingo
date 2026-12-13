@@ -74,19 +74,6 @@ func (a *meshDatabaseAdapter) GetTransactionByHash(ctx context.Context,
 	return a.db.GetTransactionByHash(ctx, hash, nil)
 }
 
-func (a *meshDatabaseAdapter) GetTransactionsByBlockHash(ctx context.Context,
-	hash []byte,
-) ([]models.Transaction, error) {
-	return a.db.GetTransactionsByBlockHash(ctx, hash, nil)
-}
-
-func (a *meshDatabaseAdapter) UtxosByAddress(
-	ctx context.Context,
-	addrs []lcommon.Address,
-) ([]models.Utxo, error) {
-	return a.db.UtxosByAddress(ctx, addrs, 0, nil)
-}
-
 func (a *meshDatabaseAdapter) ScanUtxosByAddress(
 	ctx context.Context,
 	q *models.UtxoWithOrderingQuery,
@@ -97,14 +84,84 @@ func (a *meshDatabaseAdapter) ScanUtxosByAddress(
 	return a.db.ScanUtxosByAddress(ctx, q, maxCandidates, maxBytes, visit)
 }
 
-func (a *meshDatabaseAdapter) UtxoBalanceByAddressAtSlot(
+// ReadSnapshot opens one coordinated read snapshot of the IndexerDB and hands
+// a view over it to fn.
+func (a *meshDatabaseAdapter) ReadSnapshot(
+	ctx context.Context,
+	fn func(context.Context, MeshSnapshot) error,
+) error {
+	txn, tip, err := database.NewReadSnapshotContext(ctx, a.db)
+	if err != nil {
+		return fmt.Errorf("open Mesh read snapshot: %w", err)
+	}
+	defer txn.Release()
+	return fn(ctx, &meshSnapshot{db: a.db, txn: txn, tip: tip})
+}
+
+// meshSnapshot reads every value through one read transaction.
+type meshSnapshot struct {
+	db  *database.Database
+	txn *database.Txn
+	tip ochainsync.Tip
+}
+
+func (s *meshSnapshot) Tip() ochainsync.Tip { return s.tip }
+
+func (s *meshSnapshot) BlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
+	if err := ctx.Err(); err != nil {
+		return models.Block{}, err
+	}
+	block, err := database.BlockByHashTxn(s.txn, hash)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return models.Block{}, cancelErr
+	}
+	return block, err
+}
+
+func (s *meshSnapshot) BlockByIndex(
+	ctx context.Context,
+	height uint64,
+) (models.Block, error) {
+	if height > math.MaxInt64 {
+		return models.Block{}, fmt.Errorf(
+			"block height %d exceeds the Mesh index range: %w",
+			height,
+			models.ErrBlockNotFound,
+		)
+	}
+	if err := ctx.Err(); err != nil {
+		return models.Block{}, err
+	}
+	block, err := database.BlockByNumberTxn(s.txn, height)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return models.Block{}, cancelErr
+	}
+	return block, err
+}
+
+func (s *meshSnapshot) GetTransactionsByBlockHash(
+	ctx context.Context,
+	hash []byte,
+) ([]models.Transaction, error) {
+	return s.db.GetTransactionsByBlockHash(ctx, hash, s.txn)
+}
+
+func (s *meshSnapshot) UtxosByAddress(
+	ctx context.Context,
+	addrs []lcommon.Address,
+) ([]models.Utxo, error) {
+	return s.db.UtxosByAddress(ctx, addrs, 0, s.txn)
+}
+
+func (s *meshSnapshot) UtxoBalanceByAddressAtSlot(
 	ctx context.Context,
 	addr lcommon.Address,
 	slot uint64,
 ) (models.AddressBalance, error) {
-	txn := database.NewTxnContext(ctx, a.db, false)
-	defer txn.Release()
-	return a.db.UtxoBalanceByAddressAtSlot(ctx, addr, slot, txn)
+	return s.db.UtxoBalanceByAddressAtSlot(ctx, addr, slot, s.txn)
 }
 
 // boundedDatabase hides the blocks above a tip: with an IndexerDB the
@@ -151,6 +208,54 @@ func (b *boundedDatabase) BlockByIndex(
 	height uint64,
 ) (models.Block, error) {
 	block, err := b.MeshDatabase.BlockByIndex(ctx, height)
+	if err != nil {
+		return block, err
+	}
+	return b.bound(block)
+}
+
+// ReadSnapshot bounds the snapshot's blocks by the tip the snapshot itself
+// was anchored at, not by a separate read of the tip.
+func (b *boundedDatabase) ReadSnapshot(
+	ctx context.Context,
+	fn func(context.Context, MeshSnapshot) error,
+) error {
+	return b.MeshDatabase.ReadSnapshot(
+		ctx,
+		func(ctx context.Context, snap MeshSnapshot) error {
+			return fn(ctx, &boundedSnapshot{MeshSnapshot: snap})
+		},
+	)
+}
+
+// boundedSnapshot hides the blocks above the snapshot's own tip.
+type boundedSnapshot struct {
+	MeshSnapshot
+}
+
+func (b *boundedSnapshot) bound(block models.Block) (models.Block, error) {
+	if block.Slot > b.Tip().Point.Slot {
+		return models.Block{}, models.ErrBlockNotFound
+	}
+	return block, nil
+}
+
+func (b *boundedSnapshot) BlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
+	block, err := b.MeshSnapshot.BlockByHash(ctx, hash)
+	if err != nil {
+		return block, err
+	}
+	return b.bound(block)
+}
+
+func (b *boundedSnapshot) BlockByIndex(
+	ctx context.Context,
+	height uint64,
+) (models.Block, error) {
+	block, err := b.MeshSnapshot.BlockByIndex(ctx, height)
 	if err != nil {
 		return block, err
 	}

@@ -42,20 +42,31 @@ func (s *Server) handleBlock(
 		return
 	}
 
-	block, meshErr := s.lookupBlock(r.Context(),
-		req.BlockIdentifier,
+	// The block and its transactions are read in one snapshot: a rollback
+	// between two separate reads would report a block without the
+	// transactions it held.
+	var (
+		block   models.Block
+		txs     []models.Transaction
+		meshErr *Error
+		txsErr  error
+	)
+	snapErr := s.config.Database.ReadSnapshot(
+		r.Context(),
+		func(ctx context.Context, snap MeshSnapshot) error {
+			block, meshErr = s.lookupBlock(ctx, snap, req.BlockIdentifier)
+			if meshErr != nil {
+				return nil
+			}
+			txs, txsErr = snap.GetTransactionsByBlockHash(ctx, block.Hash)
+			return nil
+		},
 	)
 	if meshErr != nil {
 		writeError(w, meshErr)
 		return
 	}
-
-	txs, err := s.config.Database.
-		GetTransactionsByBlockHash(
-			r.Context(),
-			block.Hash,
-		)
-	if err != nil {
+	if err := errors.Join(txsErr, snapErr); err != nil {
 		s.logger.Error(
 			"failed to get block transactions",
 			"error", err,
@@ -167,9 +178,16 @@ func (s *Server) handleBlockTransaction(
 	)
 }
 
+// blockReader is the block lookup lookupBlock reads through.
+type blockReader interface {
+	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
+	BlockByIndex(ctx context.Context, height uint64) (models.Block, error)
+}
+
 // lookupBlock resolves a PartialBlockIdentifier to a
 // database Block by hash or index.
 func (s *Server) lookupBlock(ctx context.Context,
+	db blockReader,
 	id *PartialBlockIdentifier,
 ) (models.Block, *Error) {
 	var (
@@ -187,17 +205,13 @@ func (s *Server) lookupBlock(ctx context.Context,
 				ErrInvalidRequest, decErr,
 			)
 		}
-		block, err = s.config.Database.BlockByHash(ctx,
-			hashBytes,
-		)
+		block, err = db.BlockByHash(ctx, hashBytes)
 	case id.Index != nil:
 		if *id.Index < 0 {
 			return block, ErrInvalidRequest
 		}
 		// #nosec G115 -- validated non-negative
-		block, err = s.config.Database.BlockByIndex(ctx,
-			uint64(*id.Index),
-		)
+		block, err = db.BlockByIndex(ctx, uint64(*id.Index))
 	default:
 		return block, ErrInvalidRequest
 	}

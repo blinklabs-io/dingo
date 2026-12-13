@@ -41,11 +41,6 @@ type MeshDatabase interface {
 	// the implementation's responsibility -- see NewMeshDatabase.
 	BlockByIndex(ctx context.Context, height uint64) (models.Block, error)
 	GetTransactionByHash(ctx context.Context, hash []byte) (*models.Transaction, error)
-	GetTransactionsByBlockHash(ctx context.Context, hash []byte) ([]models.Transaction, error)
-	UtxosByAddress(
-		ctx context.Context,
-		addrs []lcommon.Address,
-	) ([]models.Utxo, error)
 	// ScanUtxosByAddress visits every UTxO matching q's exact address
 	// patterns in bounded pages from one snapshot and returns the tip stored
 	// in that snapshot.
@@ -56,8 +51,28 @@ type MeshDatabase interface {
 		maxBytes int64,
 		visit func([]models.UtxoWithOrdering) error,
 	) (ochainsync.Tip, error)
-	// UtxoBalanceByAddressAtSlot aggregates balances for outputs held at a
-	// historical point without materializing the matching UTxOs.
+	// ReadSnapshot runs fn against one consistent view of the IndexerDB.
+	// Every read made through the view sees the same chain state, so a
+	// rollback that commits while fn runs cannot pair a block with rows
+	// from a different chain. fn receives ctx.
+	ReadSnapshot(
+		ctx context.Context,
+		fn func(context.Context, MeshSnapshot) error,
+	) error
+}
+
+// MeshSnapshot is a MeshDatabase read view that is fixed when it is opened.
+// It is valid only inside the ReadSnapshot callback that received it.
+type MeshSnapshot interface {
+	// Tip is the IndexerDB tip the view was anchored at.
+	Tip() ochainsync.Tip
+	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
+	BlockByIndex(ctx context.Context, height uint64) (models.Block, error)
+	GetTransactionsByBlockHash(ctx context.Context, hash []byte) ([]models.Transaction, error)
+	UtxosByAddress(
+		ctx context.Context,
+		addrs []lcommon.Address,
+	) ([]models.Utxo, error)
 	UtxoBalanceByAddressAtSlot(
 		ctx context.Context,
 		addr lcommon.Address,

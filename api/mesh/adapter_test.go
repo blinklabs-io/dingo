@@ -131,11 +131,17 @@ func TestMeshDatabaseAdapterEmptyDatabaseLookups(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, tx)
 
-		txs, err := meshDB.GetTransactionsByBlockHash(
-			context.Background(), testHash(0x5d),
-		)
-		require.NoError(t, err)
-		require.Empty(t, txs)
+		require.NoError(t, meshDB.ReadSnapshot(
+			context.Background(),
+			func(ctx context.Context, snap MeshSnapshot) error {
+				txs, err := snap.GetTransactionsByBlockHash(
+					ctx, testHash(0x5d),
+				)
+				require.NoError(t, err)
+				require.Empty(t, txs)
+				return nil
+			},
+		))
 	})
 
 	t.Run("cancelled context", func(t *testing.T) {
@@ -148,7 +154,10 @@ func TestMeshDatabaseAdapterEmptyDatabaseLookups(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		_, err = adapter.GetTransactionByHash(ctx, make([]byte, 32))
 		require.ErrorIs(t, err, context.Canceled)
-		_, err = adapter.GetTransactionsByBlockHash(ctx, make([]byte, 32))
+		err = adapter.ReadSnapshot(ctx, func(context.Context, MeshSnapshot) error {
+			t.Fatal("a cancelled context must not open a snapshot")
+			return nil
+		})
 		require.ErrorIs(t, err, context.Canceled)
 	})
 }

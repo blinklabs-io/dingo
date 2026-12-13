@@ -42,50 +42,72 @@ func (s *Server) handleAccountBalance(
 		return
 	}
 
+	// The reported block and the balance are read in one snapshot: a
+	// rollback that commits between two separate reads would otherwise
+	// pair a block with a balance from a different chain.
+	var (
+		point    balancePoint
+		balances []*Amount
+		meshErr  *Error
+		readErr  error
+	)
+	snapErr := s.config.Database.ReadSnapshot(
+		r.Context(),
+		func(ctx context.Context, snap MeshSnapshot) error {
+			point, balances, meshErr, readErr = s.readAccountBalance(
+				ctx, snap, &req,
+			)
+			return nil
+		},
+	)
+	switch {
+	case meshErr != nil:
+		writeError(w, meshErr)
+	case readErr != nil:
+		s.writeAccountBalanceError(w, r, req, point, readErr)
+	case snapErr != nil:
+		s.writeAccountBalanceError(w, r, req, point, snapErr)
+	default:
+		writeJSON(w, http.StatusOK, &AccountBalanceResponse{
+			BlockIdentifier: point.blockID,
+			Balances:        balances,
+		})
+	}
+}
+
+// readAccountBalance resolves the balance point and reads the balance from
+// snap. A client error is returned as the *Error; any other failure is the
+// final error.
+func (s *Server) readAccountBalance(
+	ctx context.Context,
+	snap MeshSnapshot,
+	req *AccountBalanceRequest,
+) (balancePoint, []*Amount, *Error, error) {
 	// Resolve the point before reading any UTxO: a balance pinned
 	// to a block the node cannot resolve must fail rather than fall
 	// back to another point.
-	point, meshErr := s.resolveBalancePoint(r.Context(),
-		req.BlockIdentifier,
-	)
+	point, meshErr := s.resolveBalancePoint(ctx, snap, req.BlockIdentifier)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return point, nil, meshErr, nil
 	}
-
-	addr, meshErr := s.parseAccountAddress(
-		req.AccountIdentifier,
-	)
+	addr, meshErr := s.parseAccountAddress(req.AccountIdentifier)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return point, nil, meshErr, nil
 	}
-
-	var balances []*Amount
 	if point.historical {
-		historical, err := s.config.Database.
-			UtxoBalanceByAddressAtSlot(r.Context(), addr, point.slot)
-		if err != nil {
-			s.writeAccountBalanceError(w, r, req, point, err)
-			return
-		}
-		balances = aggregateAddressBalance(historical)
-	} else {
-		utxos, err := s.config.Database.UtxosByAddress(
-			r.Context(),
-			[]ledger.Address{addr},
+		historical, err := snap.UtxoBalanceByAddressAtSlot(
+			ctx, addr, point.slot,
 		)
 		if err != nil {
-			s.writeAccountBalanceError(w, r, req, point, err)
-			return
+			return point, nil, nil, err
 		}
-		balances = aggregateBalances(utxos)
+		return point, aggregateAddressBalance(historical), nil, nil
 	}
-
-	writeJSON(w, http.StatusOK, &AccountBalanceResponse{
-		BlockIdentifier: point.blockID,
-		Balances:        balances,
-	})
+	utxos, err := snap.UtxosByAddress(ctx, []ledger.Address{addr})
+	if err != nil {
+		return point, nil, nil, err
+	}
+	return point, aggregateBalances(utxos), nil, nil
 }
 
 func (s *Server) writeAccountBalanceError(
@@ -146,15 +168,17 @@ type balancePoint struct {
 // treated as the current tip -- clients commonly send the field
 // unconditionally. Anything else is resolved through the same block
 // lookup /block uses, so an unknown or rolled-back point fails with
-// block-not-found instead of silently answering from the tip.
+// block-not-found instead of silently answering from the tip. The tip is the
+// one snap was anchored at, so it matches the rows read from snap.
 func (s *Server) resolveBalancePoint(
 	ctx context.Context,
+	snap MeshSnapshot,
 	id *PartialBlockIdentifier,
 ) (balancePoint, *Error) {
 	hasHash := id != nil && id.Hash != nil && *id.Hash != ""
 	hasIndex := id != nil && id.Index != nil
 	if !hasHash && !hasIndex {
-		tip := s.config.Chain.Tip()
+		tip := snap.Tip()
 		blockID, err := s.tipBlockID(tip)
 		if err != nil {
 			return balancePoint{}, wrapErr(ErrInternal, err)
@@ -165,7 +189,7 @@ func (s *Server) resolveBalancePoint(
 		}, nil
 	}
 
-	block, meshErr := s.lookupBlock(ctx, id)
+	block, meshErr := s.lookupBlock(ctx, snap, id)
 	if meshErr != nil {
 		return balancePoint{}, meshErr
 	}
