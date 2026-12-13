@@ -1964,26 +1964,7 @@ func (s *Store) addAccountRewardCreditBatch(
 	db queryer,
 	credits []models.AccountRewardCredit,
 	txn types.Txn,
-) (err error) {
-	if s.dialect.SupportsReturning() {
-		// The insert identifies fresh credits before validating their accounts.
-		// Restore that insert on error even when the caller owns the transaction.
-		const savepoint = "reward_credit_batch"
-		if _, err := db.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
-			return err
-		}
-		defer func() {
-			if err != nil {
-				_, rollbackErr := db.ExecContext(
-					ctx,
-					"ROLLBACK TO SAVEPOINT "+savepoint,
-				)
-				err = errors.Join(err, rollbackErr)
-			}
-			_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
-			err = errors.Join(err, releaseErr)
-		}()
-	}
+) error {
 	return s.applyAccountRewardCreditBatch(ctx, db, credits, txn)
 }
 
@@ -2051,8 +2032,11 @@ func (s *Store) applyAccountRewardCreditBatch(
 	order := make([]string, 0, len(pending))
 	fresh := pending[:0]
 	for _, item := range pending {
-		_, selectedKey := selected[item.key]
-		if selectedKey != returning {
+		// With RETURNING, selected holds the keys the insert journaled (the
+		// fresh credits); otherwise it holds the keys already journaled.
+		_, inSelected := selected[item.key]
+		isFresh := inSelected == returning
+		if !isFresh {
 			continue
 		}
 		fresh = append(fresh, item)

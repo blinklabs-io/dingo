@@ -206,6 +206,74 @@ func TestRewardCreditJournalRollsBackFailedAccountUpdate(t *testing.T) {
 	}
 }
 
+type rewardCreditSmallBatchDialect struct{ Dialect }
+
+func (rewardCreditSmallBatchDialect) ParameterLimit() int {
+	return 2 * rewardCreditJournalInsertArgsPerRow
+}
+
+func TestRewardCreditCallRollsBackEarlierChunks(t *testing.T) {
+	t.Parallel()
+	for _, returning := range []bool{true, false} {
+		name := "returning"
+		if !returning {
+			name = "portable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			store.dialect = rewardCreditSmallBatchDialect{store.dialect}
+			if !returning {
+				store.dialect = rewardCreditNoReturningDialect{store.dialect}
+			}
+			good := bytesRepeat(0x75, 28)
+			require.NoError(
+				t,
+				store.CreateAccount(
+					nil,
+					&models.Account{StakingKey: good, Active: true},
+				),
+			)
+			// Two credits per chunk: the first chunk succeeds, the second
+			// names an account that does not exist.
+			credits := []models.AccountRewardCredit{
+				{StakingKey: good, SourceHash: []byte("a"), Amount: 5, Slot: 10},
+				{StakingKey: good, SourceHash: []byte("b"), Amount: 6, Slot: 10},
+				{
+					StakingKey: bytesRepeat(0x76, 28),
+					SourceHash: []byte("c"),
+					Amount:     7,
+					Slot:       10,
+				},
+			}
+			txn := store.Transaction(t.Context())
+			require.Error(
+				t,
+				store.AddAccountRewardsByCredential(credits, txn),
+			)
+			require.NoError(t, txn.Commit())
+			var count int
+			require.NoError(
+				t,
+				store.readDB.QueryRow("SELECT COUNT(*) FROM account_reward_delta").
+					Scan(&count),
+			)
+			require.Zero(
+				t,
+				count,
+				"an earlier chunk's journal rows must not survive a later chunk's failure",
+			)
+			account, err := store.GetAccountByCredential(0, good, true, nil)
+			require.NoError(t, err)
+			require.Zero(
+				t,
+				uint64(account.Reward),
+				"an earlier chunk's balance must not survive a later chunk's failure",
+			)
+		})
+	}
+}
+
 func BenchmarkRewardCreditJournalHistory(b *testing.B) {
 	for _, returning := range []bool{false, true} {
 		name := "portable"

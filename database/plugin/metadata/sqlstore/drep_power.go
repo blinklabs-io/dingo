@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -185,14 +186,34 @@ func collectorOf(ctx context.Context) *drepPowerCollector {
 // calls add their DRep differences to, and writes them as one multi-row
 // upsert when fn returns. A writer called outside it writes its own
 // difference.
+//
+// The call is all-or-nothing inside a caller-owned transaction: the writes
+// reach the collector before they are flushed, so an error after some of them
+// would otherwise leave rows whose power differences were dropped. A savepoint
+// restores every write fn and the flush made when either fails.
 func (s drepPowerOps) withDRepPowerBatch(
 	ctx context.Context,
 	db queryer,
 	fn func(context.Context) error,
-) error {
+) (err error) {
 	if collectorOf(ctx) != nil {
 		return fn(ctx)
 	}
+	const savepoint = "drep_power_batch"
+	if _, err := db.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_, rollbackErr := db.ExecContext(
+				ctx,
+				"ROLLBACK TO SAVEPOINT "+savepoint,
+			)
+			err = errors.Join(err, rollbackErr)
+		}
+		_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
+		err = errors.Join(err, releaseErr)
+	}()
 	collector := &drepPowerCollector{
 		batch: drepPowerBatch{},
 		dirty: stakeDirtyBatch{},

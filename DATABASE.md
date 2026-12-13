@@ -9852,9 +9852,10 @@ credit is journaled and added to its account's `reward`, and each credited
 credential's `reward_live_stake` row is refreshed. Credits run in batches of
 200 (or fewer when the dialect's parameter limit requires it). SQLite and
 PostgreSQL identify fresh credits with a multi-row journal insert that returns
-its inserted natural keys; result order is irrelevant. A savepoint rolls back
-that insert if account validation or the batch update fails, including within
-a caller-owned transaction. MySQL first looks up the complete journal keys,
+its inserted natural keys; result order is irrelevant. The call is
+all-or-nothing, including within a caller-owned transaction: a savepoint around
+the whole call (every batch and the power flush) rolls back all journal rows and
+balances if any batch fails. MySQL first looks up the complete journal keys,
 then inserts the fresh credits after validating their accounts. Each path uses
 one `staking_key IN (...)` lookup per credential tag of the active accounts,
 one account update, one read of the stored live-stake rows per credential tag
