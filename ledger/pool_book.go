@@ -777,10 +777,10 @@ func (b *poolBook) deposits(
 }
 
 // effective is GetPoolRegistrationsEffectiveForEpoch over the history, for any
-// snapshot slot.
+// snapshot slot, counting the events applied at or before appliedSlot.
 func (b *poolBook) effective(
 	pkhs []lcommon.PoolKeyHash,
-	epochStartSlot, endedEpoch, snapshotSlot uint64,
+	epochStartSlot, endedEpoch, snapshotSlot, appliedSlot uint64,
 ) ([]models.PoolRegistration, error) {
 	out := []models.PoolRegistration{}
 	seen := make(map[string]struct{}, len(pkhs))
@@ -794,7 +794,7 @@ func (b *poolBook) effective(
 			return nil, err
 		}
 		if reg := effectivePoolRegistration(
-			events, epochStartSlot, endedEpoch, snapshotSlot,
+			events, epochStartSlot, endedEpoch, snapshotSlot, appliedSlot,
 		); reg != nil {
 			c := *CleanPoolRegistration(reg)
 			c.PoolKeyHash = bytes.Clone(pkh[:])

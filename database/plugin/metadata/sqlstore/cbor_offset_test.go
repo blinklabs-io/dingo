@@ -72,6 +72,30 @@ func requireCborOffsetColumns(t *testing.T, store *Store) {
 	require.True(t, found)
 	require.Equal(t, txOffset, got)
 
+	// The batch read returns the entry of each requested output with one,
+	// and leaves out an unrequested sibling, an absent row and an unknown
+	// transaction.
+	entries, err := store.GetUtxoCborOffsets(txn, []models.UtxoId{
+		{Hash: hash, Idx: 1},
+		{Hash: hash, Idx: 7},
+		{Hash: bytes.Repeat([]byte{0x63}, 32), Idx: 0},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []models.UtxoCborEntry{
+		{Hash: hash, Idx: 1, Data: utxoOffset},
+	}, entries)
+	entries, err = store.GetUtxoCborOffsets(txn, []models.UtxoId{
+		{Hash: hash, Idx: 0}, {Hash: hash, Idx: 1}, {Hash: hash, Idx: 0},
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []models.UtxoCborEntry{
+		{Hash: hash, Idx: 0, Data: utxoOffset},
+		{Hash: hash, Idx: 1, Data: utxoOffset},
+	}, entries)
+	entries, err = store.GetUtxoCborOffsets(txn, nil)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
 	raw := []byte{0x82, 0x01, 0x02}
 	require.NoError(t, store.SetUtxoCborOffset(txn, hash, 0, raw))
 	got, found, err = store.GetUtxoCborOffset(txn, hash, 0)
@@ -82,6 +106,13 @@ func requireCborOffsetColumns(t *testing.T, store *Store) {
 	_, found, err = store.GetUtxoCborOffset(txn, hash, 0)
 	require.NoError(t, err)
 	require.False(t, found, "a cleared entry is absent")
+	entries, err = store.GetUtxoCborOffsets(txn, []models.UtxoId{
+		{Hash: hash, Idx: 0}, {Hash: hash, Idx: 1},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []models.UtxoCborEntry{
+		{Hash: hash, Idx: 1, Data: utxoOffset},
+	}, entries, "a cleared entry is not returned")
 	require.NoError(t, store.SetTransactionCborOffset(txn, hash, nil))
 	_, found, err = store.GetTransactionCborOffset(txn, hash)
 	require.NoError(t, err)

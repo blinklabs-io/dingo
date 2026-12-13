@@ -48,12 +48,12 @@ import (
 //   - major == 11 (vanRossem, intra-era within Conway):
 //     ProtocolVersionVanRossem gates three transaction-validation rules
 //     in gouroboros — UtxoValidateDisjointRefInputs (with a PlutusV1/V2
-//     skip), PoolValidateVrfKeyUniqueness, and
-//     UtxoValidateCCVotingRestrictions. They activate automatically
-//     through conway.UtxoValidationRules once pparams.Major reaches 11.
-//     PoolValidateVrfKeyUniqueness reads existing pool registrations
-//     live via LedgerState.IsVrfKeyInUse, so no boundary index needs
-//     to be populated.
+//     skip), UtxoValidatePoolCertificates' VRF key
+//     uniqueness check, and UtxoValidateCCVotingRestrictions. They
+//     activate automatically through conway.UtxoValidationRules once
+//     pparams.Major reaches 11. The VRF check reads existing pool
+//     registrations live via LedgerState.IsVrfKeyInUse, so no boundary
+//     index needs to be populated.
 //
 //   - major == 12 (Dijkstra): full ledger era after Conway. The era
 //     transition is handled by eras.DijkstraEraDesc when the

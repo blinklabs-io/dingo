@@ -720,3 +720,71 @@ func TestLedgerPeerSnapshotExportedMatchesTheQuery(t *testing.T) {
 	assert.True(t, got.Slot.HasSlot)
 	assert.Equal(t, uint64(4242), got.Slot.Slot)
 }
+
+// TestQueryLedgerPeerSnapshotViaGetCBOR pins GetLedgerPeerSnapshot wrapped in
+// GetCBOR to cardano-node's reply: the era result wrapper holding tag 24 over
+// the bare snapshot bytes, the direct reply's snapshot without its wrapper.
+func TestQueryLedgerPeerSnapshotViaGetCBOR(t *testing.T) {
+	t.Parallel()
+
+	tipHash := bytes.Repeat([]byte{0xEF}, 32)
+	hashHex := hex.EncodeToString(tipHash)
+	viaGetCBOR := func(q *olocalstatequery.BlockQuery) *olocalstatequery.BlockQuery {
+		inner := q.Query.(*olocalstatequery.ShelleyQuery)
+		return &olocalstatequery.BlockQuery{Query: &olocalstatequery.ShelleyQuery{
+			Era:   inner.Era,
+			Query: &olocalstatequery.ShelleyCborQuery{Query: inner.Query},
+		}}
+	}
+	tests := []struct {
+		name    string
+		query   *olocalstatequery.BlockQuery
+		wantHex string
+	}{
+		{"big", peerSnapshotV23Query(olocalstatequery.LedgerPeerKindBig),
+			"81" + "d818" + "582d" + "820283" + "8301191092" + "5820" +
+				hashHex + "02" + "9fff"},
+		{"all", peerSnapshotV23Query(olocalstatequery.LedgerPeerKindAll),
+			"81" + "d818" + "582d" + "820383" + "8301191092" + "5820" +
+				hashHex + "02" + "9fff"},
+		{"legacy form", &olocalstatequery.BlockQuery{
+			Query: &olocalstatequery.ShelleyQuery{
+				Era: testQueryEra,
+				Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
+					Type: olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
+				},
+			},
+		}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ls := peerSnapshotV23Ledger(t)
+			require.NoError(t, ls.db.SetTip(
+				ochainsync.Tip{Point: ocommon.NewPoint(4242, tipHash)},
+				nil,
+			))
+			direct, err := ls.Query(t.Context(), tc.query, QueryPoint{})
+			require.NoError(t, err)
+			snapshotHex := encodePeerSnapshotReply(t, direct)
+
+			result, err := ls.Query(t.Context(), viaGetCBOR(tc.query), QueryPoint{})
+			require.NoError(t, err, "GetCBOR-wrapped GetLedgerPeerSnapshot must not error")
+			encoded, err := cbor.Encode(result)
+			require.NoError(t, err)
+
+			arr, ok := result.([]any)
+			require.True(t, ok, "expected the []any result wrapper, got %T", result)
+			require.Len(t, arr, 1)
+			tag, ok := arr[0].(cbor.Tag)
+			require.True(t, ok, "expected a tag-24 cbor.Tag, got %T", arr[0])
+			require.EqualValues(t, cbor.CborTagCbor, tag.Number)
+			content, ok := tag.Content.([]byte)
+			require.True(t, ok, "tag content must be raw CBOR bytes, got %T", tag.Content)
+			assert.Equal(t, snapshotHex, hex.EncodeToString(content))
+			if tc.wantHex != "" {
+				assert.Equal(t, tc.wantHex, hex.EncodeToString(encoded))
+			}
+		})
+	}
+}

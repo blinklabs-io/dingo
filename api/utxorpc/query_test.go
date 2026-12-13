@@ -68,9 +68,12 @@ func (s *byronLedgerStub) GetCurrentPParams() lcommon.ProtocolParameters {
 	return nil
 }
 
-func (s *byronLedgerStub) GetCurrentPParamsForReporting() lcommon.ProtocolParameters {
+func (s *byronLedgerStub) CurrentPParamsForReportingAndTip() (
+	lcommon.ProtocolParameters,
+	ochainsync.Tip,
+) {
 	s.pparamsCalls++
-	return nil
+	return nil, s.tip
 }
 
 func (s *byronLedgerStub) Tip() ochainsync.Tip {
@@ -179,9 +182,12 @@ func (s *shelleyLedgerStub) GetCurrentPParams() lcommon.ProtocolParameters {
 	return s.pparams
 }
 
-func (s *shelleyLedgerStub) GetCurrentPParamsForReporting() lcommon.ProtocolParameters {
+func (s *shelleyLedgerStub) CurrentPParamsForReportingAndTip() (
+	lcommon.ProtocolParameters,
+	ochainsync.Tip,
+) {
 	s.pparamsCalls++
-	return s.pparams
+	return s.pparams, s.tip
 }
 
 func (s *shelleyLedgerStub) GetBlock(

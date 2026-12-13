@@ -200,14 +200,24 @@ func conwayRuleFailureDetail(
 	if pp != nil && isCertificateDepositFailure(err) {
 		return &ProtocolVersionError{Major: pp.ProtocolVersion.Major, Err: err}
 	}
+	if _, ok := errors.AsType[lcommon.MissingCostModelError](err); ok {
+		return noCostModelDetail(err, tx, ls, pp)
+	}
 	if pp != nil && isTranslationFailure(err) {
 		return translationDetail(err, tx, ls, pp)
 	}
-	if _, ok := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](err); ok {
-		return supplementalDatumsDetail(err, tx, ls)
+	// gouroboros joins the datum failures of one UTXOW pass into a single
+	// error, so the supplemental-datum check must not return before the
+	// unspendable-input check has seen the same error.
+	_, supplemental := errors.AsType[lcommon.NotAllowedSupplementalDatumsError](err)
+	if supplemental {
+		err = supplementalDatumsDetail(err, tx, ls)
 	}
 	if _, ok := errors.AsType[lcommon.MissingDatumForSpendingScriptError](err); ok {
 		return unspendableNoDatumHashDetail(err, tx, ls)
+	}
+	if supplemental {
+		return err
 	}
 	if e, ok := errors.AsType[lcommon.MissingRedeemerForScriptError](err); ok {
 		return missingRedeemerDetail(err, e, tx, ls)

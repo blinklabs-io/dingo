@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 )
 
 // CollateralValueError is a Conway collateral failure carrying the value
@@ -116,11 +117,12 @@ func (e *NoRedeemerError) Unwrap() error { return e.Err }
 
 // CollectErrorsError is the failure the UTXOS rule reports when it cannot
 // collect the inputs of the transaction's Plutus scripts: Errs holds each
-// *NoRedeemerError, then any *TranslationError, in the order cardano-node
-// lists them. It unwraps to the rule failure behind the first of them, not to
-// the collect errors, so it stays one failure: the LocalTxSubmission encoder
-// reports each error an Unwrap() []error yields as a separate ledger failure,
-// which would split the single CollectErrors list. Read Errs for the others.
+// *NoRedeemerError, then any *NoCostModelError or *TranslationError, in the
+// order cardano-node lists them. It unwraps to the rule failure behind the
+// first of them, not to the collect errors, so it stays one failure: the
+// LocalTxSubmission encoder reports each error an Unwrap() []error yields as
+// a separate ledger failure, which would split the single CollectErrors
+// list. Read Errs for the others.
 type CollectErrorsError struct {
 	Errs []error
 }
@@ -218,7 +220,8 @@ func (p RedeemerPurpose) key() lcommon.RedeemerKey {
 // MissingRedeemers, from hasExactSetOfRedeemers (Alonzo/Rules/Utxow.hs).
 // Each rule's failure lists every missing redeemer (missingRedeemerDetail),
 // so the first is kept. It adds the UTXOS CollectErrors failure collecting
-// the scripts' inputs reports for them (collectErrorsFailure).
+// the scripts' inputs reports for them, with any NoCostModel or
+// BadTranslation failure (collectErrorsFailure).
 func missingRedeemerFailures(
 	failures []rankedRuleFailure,
 ) []rankedRuleFailure {
@@ -255,9 +258,6 @@ func missingRedeemerFailures(
 			})
 		}
 	}
-	if len(noRedeemers) == 0 {
-		return ret
-	}
 	return collectErrorsFailure(ret, noRedeemers)
 }
 
@@ -267,17 +267,55 @@ type collectNoRedeemer struct {
 	err *NoRedeemerError
 }
 
-// collectErrorsFailure replaces a translation failure among the failures
-// with the single CollectErrors list collectPlutusScriptsWithContext
-// (Alonzo/Plutus/Evaluate.hs) reports. It walks the scripts in collect
-// order and, from the first that has no redeemer or fails translation,
-// prepends each failure; once one has failed it translates no other script.
-// So the list holds the scripts with no redeemer, last first, then the
-// BadTranslation only when its script comes before all of them.
+// collectErrorsFailure reports the failures collecting the Plutus scripts'
+// inputs finds as the single CollectErrors list
+// collectPlutusScriptsWithContext (Alonzo/Plutus/Evaluate.hs) returns. It
+// walks the scripts in collect order and prepends each failure: a NoRedeemer
+// for a script with no redeemer and, only while nothing has failed, a
+// NoCostModel or else a BadTranslation for a script with a redeemer, whose
+// cost model it looks up before building its context. So the list holds the
+// scripts with no redeemer, last first, then the earliest NoCostModel or
+// BadTranslation only when its script comes before all of them. Without a
+// missing redeemer that failure stays a failure of its own, which the
+// LocalTxSubmission encoder reports as a list of one.
 func collectErrorsFailure(
 	failures []rankedRuleFailure,
 	noRedeemers []collectNoRedeemer,
 ) []rankedRuleFailure {
+	var apply *rankedRuleFailure
+	var applied collectAppliedFailure
+	donation := false
+	ret := make([]rankedRuleFailure, 0, len(failures)+1)
+	for _, failure := range failures {
+		found, ok := collectAppliedFailureOf(failure.err)
+		if !ok {
+			ret = append(ret, failure)
+			continue
+		}
+		if _, ok := errors.AsType[conway.TreasuryDonationWithPlutusV1V2Error](found.err); ok {
+			donation = true
+		}
+		if apply == nil || collectOrderLess(found.first, applied.first) ||
+			(found.first == applied.first && found.costModel && !applied.costModel) {
+			apply = &failure
+			applied = found
+		}
+	}
+	if donation {
+		// guardConwayFeaturesForPlutusV1V2 (Conway/TxInfo.hs) rejects the
+		// donation before a PlutusV1 context translates any input, so the
+		// node never reaches an inline datum gouroboros reports beside it.
+		ret = slices.DeleteFunc(ret, func(failure rankedRuleFailure) bool {
+			_, ok := errors.AsType[lcommon.InlineDatumsNotSupportedError](failure.err)
+			return ok
+		})
+	}
+	if len(noRedeemers) == 0 {
+		if apply != nil {
+			ret = append(ret, *apply)
+		}
+		return ret
+	}
 	slices.SortStableFunc(noRedeemers, func(a, b collectNoRedeemer) int {
 		switch {
 		case collectOrderLess(a.key, b.key):
@@ -291,28 +329,37 @@ func collectErrorsFailure(
 	for _, e := range noRedeemers {
 		collect.Errs = append(collect.Errs, e.err)
 	}
-	translated := false
-	ret := make([]rankedRuleFailure, 0, len(failures)+1)
-	for _, failure := range failures {
-		translation, ok := errors.AsType[*TranslationError](failure.err)
-		if !ok {
-			ret = append(ret, failure)
-			continue
-		}
-		if !translated &&
-			collectOrderLess(
-				translation.first,
-				noRedeemers[len(noRedeemers)-1].key,
-			) {
-			collect.Errs = append(collect.Errs, translation)
-			translated = true
-		}
+	if apply != nil &&
+		collectOrderLess(applied.first, noRedeemers[len(noRedeemers)-1].key) {
+		collect.Errs = append(collect.Errs, applied.err)
 	}
 	return append(ret, rankedRuleFailure{rank: collectErrorsRank(), err: collect})
 }
 
-// collectErrorsRank ranks a CollectErrors failure, or a BadTranslation
-// reported alone, where collectTwoPhaseScriptInputs reports it: in UTXOS,
+// collectAppliedFailure is a NoCostModel or BadTranslation failure, which
+// the collect step reports when it applies a script with a redeemer, with
+// that script's redeemer. For one script the cost model is looked up first.
+type collectAppliedFailure struct {
+	err       error
+	first     lcommon.RedeemerKey
+	costModel bool
+}
+
+// collectAppliedFailureOf returns the NoCostModel or BadTranslation failure
+// err holds.
+func collectAppliedFailureOf(err error) (collectAppliedFailure, bool) {
+	if e, ok := errors.AsType[*NoCostModelError](err); ok {
+		return collectAppliedFailure{err: e, first: e.first, costModel: true}, true
+	}
+	if e, ok := errors.AsType[*TranslationError](err); ok {
+		return collectAppliedFailure{err: e, first: e.first}, true
+	}
+	return collectAppliedFailure{}, false
+}
+
+// collectErrorsRank ranks a CollectErrors failure, or a NoCostModel or
+// BadTranslation reported alone, where collectTwoPhaseScriptInputs reports
+// it: in UTXOS,
 // after every UTXO check, whichever gouroboros rule found it. gouroboros
 // finds a donation hidden from a PlutusV1 or PlutusV2 script in its
 // value-conservation rule, a UTXO check.

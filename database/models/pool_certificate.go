@@ -128,7 +128,9 @@ func PoolRegistrationFromCertificate(
 		Cost:                       types.Uint64(cert.Cost),
 		AddedSlot:                  slot,
 	}
-	if cert.PoolMetadata != nil {
+	metadataPresent := cert.PoolMetadata != nil
+	reg.MetadataPresent = &metadataPresent
+	if metadataPresent {
 		reg.MetadataUrl = cert.PoolMetadata.Url
 		reg.MetadataHash = cert.PoolMetadata.Hash[:]
 	}
@@ -143,8 +145,9 @@ func PoolRegistrationFromCertificate(
 	}
 	for _, relay := range cert.Relays {
 		relayType := relay.Type
-		r := PoolRegistrationRelay{Type: &relayType}
-		if relay.Port != nil {
+		portPresent := relay.Port != nil
+		r := PoolRegistrationRelay{Type: &relayType, PortPresent: &portPresent}
+		if portPresent {
 			r.Port = uint(*relay.Port)
 		}
 		if relay.Hostname != nil {
@@ -163,19 +166,27 @@ func PoolRegistrationFromCertificate(
 // no stored type has its constructor inferred from which fields are set.
 func (r PoolRegistrationRelay) LedgerRelay() (lcommon.PoolRelay, error) {
 	ret := lcommon.PoolRelay{}
-	if r.Port != 0 {
+	// The ledger's port may be 0, so the stored presence flag, not the
+	// value, tells a port 0 from none.
+	if r.HasPort() {
 		if r.Port > math.MaxUint32 {
 			return ret, fmt.Errorf("pool relay port out of range: %d", r.Port)
 		}
 		port := uint32(r.Port)
 		ret.Port = &port
 	}
+	// A row written before the relay-type migration has no type and infers
+	// it: an address relay from an address, else a name relay from a
+	// non-empty hostname, SingleHostName with a port and MultiHostName
+	// otherwise, which never carries one (multi_host_name = (2, dns_name)).
+	// A SingleHostName with a null port (port / nil) wrote the same untyped
+	// row, so PortPresenceKnown reports that row as unknown.
 	switch {
 	case r.Type != nil:
 		ret.Type = *r.Type
 	case r.Ipv4 != nil || r.Ipv6 != nil:
 		ret.Type = lcommon.PoolRelayTypeSingleHostAddress
-	case r.Hostname != "" && r.Port != 0:
+	case r.Hostname != "" && r.HasPort():
 		ret.Type = lcommon.PoolRelayTypeSingleHostName
 	case r.Hostname != "":
 		ret.Type = lcommon.PoolRelayTypeMultiHostName

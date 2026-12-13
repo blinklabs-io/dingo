@@ -437,7 +437,10 @@ WHERE epoch = ? AND snapshot_type = ?`, sqlEpoch, snapshotType,
 		return "", 0, fmt.Errorf("get reward seed failure slot: %w", err)
 	}
 	if slot < 0 {
-		return "", 0, fmt.Errorf("reward seed failure slot %d is negative", slot)
+		return "", 0, fmt.Errorf(
+			"reward seed failure slot %d is negative",
+			slot,
+		)
 	}
 	return reason, uint64(slot), nil
 }
@@ -1154,14 +1157,18 @@ func (s *Store) saveRewardAccountOutputChunk(
 ) ([]int64, error) {
 	refs := make([]models.StakeCredentialRef, len(params))
 	for i, p := range params {
-		refs[i] = models.NewStakeCredentialRef(uint8(p.CredentialTag), p.StakingKey) //nolint:gosec // stored from uint8
+		refs[i] = models.NewStakeCredentialRef(
+			uint8(p.CredentialTag),
+			p.StakingKey,
+		) //nolint:gosec // stored from uint8
 	}
 	var ids []int64
-	err := s.drepPower().trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
-		var err error
-		ids, err = s.insertRewardAccountOutputChunk(ctx, db, params)
-		return err
-	})
+	err := s.drepPower().
+		trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
+			var err error
+			ids, err = s.insertRewardAccountOutputChunk(ctx, db, params)
+			return err
+		})
 	return ids, err
 }
 
@@ -1198,66 +1205,68 @@ ON CONFLICT (epoch, credential_tag, staking_key, pool_key_hash, reward_type)
 DO UPDATE SET amount = excluded.amount, spendable = excluded.spendable,
 guarded = excluded.guarded, captured_slot = excluded.captured_slot,
 boundary_slot = excluded.boundary_slot`
-	if _, err := db.ExecContext(ctx, query, args...); err != nil {
-		return nil, fmt.Errorf("insert reward account output batch: %w", err)
-	}
+	var rows *sql.Rows
+	var err error
+	if s.dialect.SupportsReturning() {
+		// Return natural keys too: SQLite does not promise RETURNING row order.
+		rows, err = db.QueryContext(ctx, s.dialect.Rebind(query+`
+RETURNING id, epoch, credential_tag, staking_key, pool_key_hash, reward_type`), args...)
+		if err != nil {
+			return nil, fmt.Errorf("insert reward account output batch: %w", err)
+		}
+	} else {
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			return nil, fmt.Errorf("insert reward account output batch: %w", err)
+		}
 
-	// Multi-row upserts do not expose all generated IDs portably. Resolve them
-	// by their natural key in one bounded query and assign IDs only after the
-	// write succeeds.
-	//
-	// Looked up via a join against a derived table of literal
-	// (epoch, credential_tag, staking_key, pool_key_hash, reward_type) rows,
-	// not an OR-chain of five-way equality predicates -- the same
-	// GetAccountsByCredential planner limitation applies here:
-	// idx_reward_account_output_epoch_pool_cred_type exists on exactly these
-	// five columns, but a long OR-chain over it is not reliably compiled into
-	// per-term index seeks, and this runs on every epoch boundary for every
-	// account earning a reward.
-	rowSelectTemplate := "SELECT ? AS epoch, ? AS credential_tag, ? AS staking_key, ? AS pool_key_hash, ? AS reward_type"
-	if s.dialect.Name() == "mysql" {
-		// See saveRewardStakeInputChunk: an uncast parameter takes the
-		// connection character set and loses hash bytes above 0x7f.
-		rowSelectTemplate = "SELECT ? AS epoch, ? AS credential_tag, CAST(? AS BINARY) AS staking_key, CAST(? AS BINARY) AS pool_key_hash, ? AS reward_type"
-	}
-	if s.dialect.Name() == "postgres" {
-		// See GetAccountsByCredential's identical cast for why: an otherwise
-		// untyped derived-table parameter resolves to text on Postgres rather
-		// than being inferred from the joined columns, which fails the join
-		// once compared against epoch/credential_tag (BIGINT) or
-		// staking_key/pool_key_hash (BYTEA). reward_type (VARCHAR) needs no
-		// cast: Postgres's text default already matches it.
-		rowSelectTemplate = "SELECT CAST(? AS BIGINT) AS epoch, CAST(? AS BIGINT) AS credential_tag, CAST(? AS BYTEA) AS staking_key, CAST(? AS BYTEA) AS pool_key_hash, ? AS reward_type"
-	}
-	rowSelects := make([]string, len(params))
-	lookupArgs := make([]any, 0, len(params)*5)
-	for index, value := range params {
-		rowSelects[index] = rowSelectTemplate
-		lookupArgs = append(
-			lookupArgs,
-			value.Epoch,
-			value.CredentialTag,
-			value.StakingKey,
-			value.PoolKeyHash,
-			value.RewardType,
+		// Multi-row upserts do not expose all generated IDs portably. Resolve them
+		// by their natural key in one bounded query and assign IDs only after the
+		// write succeeds.
+		//
+		// Looked up via a join against a derived table of literal
+		// (epoch, credential_tag, staking_key, pool_key_hash, reward_type) rows,
+		// not an OR-chain of five-way equality predicates -- the same
+		// GetAccountsByCredential planner limitation applies here:
+		// idx_reward_account_output_epoch_pool_cred_type exists on exactly these
+		// five columns, but a long OR-chain over it is not reliably compiled into
+		// per-term index seeks, and this runs on every epoch boundary for every
+		// account earning a reward.
+		rowSelectTemplate := "SELECT ? AS epoch, ? AS credential_tag, ? AS staking_key, ? AS pool_key_hash, ? AS reward_type"
+		if s.dialect.Name() == "mysql" {
+			// See saveRewardStakeInputChunk: an uncast parameter takes the
+			// connection character set and loses hash bytes above 0x7f.
+			rowSelectTemplate = "SELECT ? AS epoch, ? AS credential_tag, CAST(? AS BINARY) AS staking_key, CAST(? AS BINARY) AS pool_key_hash, ? AS reward_type"
+		}
+		rowSelects := make([]string, len(params))
+		lookupArgs := make([]any, 0, len(params)*5)
+		for index, value := range params {
+			rowSelects[index] = rowSelectTemplate
+			lookupArgs = append(
+				lookupArgs,
+				value.Epoch,
+				value.CredentialTag,
+				value.StakingKey,
+				value.PoolKeyHash,
+				value.RewardType,
+			)
+		}
+		lookupQuery := s.dialect.Rebind(
+			`SELECT o.id, o.epoch, o.credential_tag, o.staking_key, o.pool_key_hash, o.reward_type
+	FROM reward_account_output o JOIN (` + strings.Join(
+				rowSelects,
+				" UNION ALL ",
+			) + `) v
+	ON o.epoch = v.epoch AND o.credential_tag = v.credential_tag AND
+	   o.staking_key = v.staking_key AND o.pool_key_hash = v.pool_key_hash AND
+	   o.reward_type = v.reward_type`,
 		)
-	}
-	lookupQuery := s.dialect.Rebind(
-		`SELECT o.id, o.epoch, o.credential_tag, o.staking_key, o.pool_key_hash, o.reward_type
-FROM reward_account_output o JOIN (` + strings.Join(
-			rowSelects,
-			" UNION ALL ",
-		) + `) v
-ON o.epoch = v.epoch AND o.credential_tag = v.credential_tag AND
-   o.staking_key = v.staking_key AND o.pool_key_hash = v.pool_key_hash AND
-   o.reward_type = v.reward_type`,
-	)
-	rows, err := db.QueryContext(ctx, lookupQuery, lookupArgs...)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"lookup reward account output batch IDs: %w",
-			err,
-		)
+		rows, err = db.QueryContext(ctx, lookupQuery, lookupArgs...)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"lookup reward account output batch IDs: %w",
+				err,
+			)
+		}
 	}
 	defer rows.Close()
 	ids := make(map[rewardAccountOutputKey]int64, len(params))
@@ -1736,9 +1745,13 @@ func (s *Store) DeleteRewardStateBeforeEpoch(
 	if len(staleEpochs) == 0 {
 		return nil
 	}
-	return s.withWriteTransactionContext(ctx, txn, func(db queryer, ctx context.Context) error {
-		return s.drepPower().rebuildDRepPendingEpochs(ctx, db, staleEpochs)
-	})
+	return s.withWriteTransactionContext(
+		ctx,
+		txn,
+		func(db queryer, ctx context.Context) error {
+			return s.drepPower().rebuildDRepPendingEpochs(ctx, db, staleEpochs)
+		},
+	)
 }
 
 // DeleteRewardStakeInputBeforeEpoch prunes reward_stake_input below epoch,

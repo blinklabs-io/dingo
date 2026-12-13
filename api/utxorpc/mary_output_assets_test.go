@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/stretchr/testify/require"
 	query "github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
 )
@@ -35,8 +36,8 @@ type singleUtxoQueryDB struct {
 
 func (d singleUtxoQueryDB) UtxosByRefsBounded(
 	context.Context, []models.UtxoId, int64,
-) ([]models.Utxo, error) {
-	return []models.Utxo{d.utxo}, nil
+) ([]models.Utxo, ochainsync.Tip, error) {
+	return []models.Utxo{d.utxo}, d.tip, nil
 }
 
 // An array-encoded output with a multi-asset value decodes as a Mary output,

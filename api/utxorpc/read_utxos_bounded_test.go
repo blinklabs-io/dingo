@@ -159,23 +159,23 @@ func TestUtxosByRefsBounded_StopsLoadingPastTheLimit(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	got, err := h.LS.UtxosByRefsBounded(ctx, refs, 0)
+	got, _, err := h.LS.UtxosByRefsBounded(ctx, refs, 0)
 	require.NoError(t, err, "no limit loads everything")
 	require.Len(t, got, len(refs))
 
-	got, err = h.LS.UtxosByRefsBounded(ctx, refs, total)
+	got, _, err = h.LS.UtxosByRefsBounded(ctx, refs, total)
 	require.NoError(t, err, "a total exactly at the limit is allowed")
 	require.Len(t, got, len(refs))
 
-	_, err = h.LS.UtxosByRefsBounded(ctx, refs, total-1)
+	_, _, err = h.LS.UtxosByRefsBounded(ctx, refs, total-1)
 	require.ErrorIs(t, err, database.ErrUtxoBytesExceeded)
 
-	got, err = h.LS.UtxosByRefsBounded(ctx, refs[:1], 1)
+	got, _, err = h.LS.UtxosByRefsBounded(ctx, refs[:1], 1)
 	require.NoError(t, err, "a single output over the limit is kept")
 	require.Len(t, got, 1)
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = h.LS.UtxosByRefsBounded(canceled, refs, 0)
+	_, _, err = h.LS.UtxosByRefsBounded(canceled, refs, 0)
 	require.ErrorIs(t, err, context.Canceled)
 }

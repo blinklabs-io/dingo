@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -193,4 +194,59 @@ func TestRestoreBuildsTheIndex(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []badgerutxo.Ref{ref(0xAA, 0)}, indexed(t, s, 0xAA, nil))
 	require.Equal(t, []badgerutxo.Ref{ref(0xBB, 0)}, indexed(t, s, 0xBB, nil))
+}
+
+// A view as of an earlier point reads the output index too: the snapshot's
+// indexed outputs the point left alone, merged in reference order with the
+// ones the journal restored, and none created after the point.
+func TestAsOfEachIndexedReadsTheSetAtThePoint(t *testing.T) {
+	t.Parallel()
+	s, err := openIndexed(t, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(10, 0x01), out(0xAA, 0), out(0xAA, 2), out(0xBB, 0))
+	tip := point(20, 0x02)
+	_, err = s.ApplyBatch(&tip, []badgerutxo.Change{{
+		Point:   tip,
+		Added:   []badgerutxo.Output{out(0xAA, 1), out(0xAA, 3)},
+		Removed: []badgerutxo.Ref{ref(0xAA, 0), ref(0xBB, 0)},
+	}})
+	require.NoError(t, err)
+
+	asOf := func(p ocommon.Point, bodies ...[]byte) []badgerutxo.Ref {
+		t.Helper()
+		v, err := s.AsOf(p)
+		require.NoError(t, err)
+		defer v.Close()
+		var got []badgerutxo.Ref
+		require.NoError(t, v.EachIndexed(bodies, func(o badgerutxo.Output) error {
+			got = append(got, o.Ref)
+			return nil
+		}))
+		return got
+	}
+	require.Equal(t, []badgerutxo.Ref{ref(0xAA, 0), ref(0xAA, 2)},
+		asOf(point(10, 0x01), []byte{'t', 0xAA}))
+	require.Equal(
+		t,
+		[]badgerutxo.Ref{ref(0xAA, 0), ref(0xAA, 2), ref(0xBB, 0)},
+		asOf(point(10, 0x01), []byte{'t', 0xAA}, []byte{'t', 0xBB}),
+	)
+	require.Equal(t, []badgerutxo.Ref{ref(0xAA, 1), ref(0xAA, 2), ref(0xAA, 3)},
+		asOf(tip, []byte{'t', 0xAA}))
+	require.Empty(t, asOf(tip, []byte{'t', 0xBB}))
+}
+
+func TestAsOfEachIndexedWithoutAnIndex(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(10, 0x01), out(0xAA, 0))
+	v, err := s.AsOf(point(10, 0x01))
+	require.NoError(t, err)
+	defer v.Close()
+	err = v.EachIndexed([][]byte{{'t', 0xAA}}, func(badgerutxo.Output) error {
+		return nil
+	})
+	require.ErrorIs(t, err, badgerutxo.ErrAddressIndexUnavailable)
 }

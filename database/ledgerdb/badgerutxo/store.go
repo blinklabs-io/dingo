@@ -39,6 +39,7 @@ import (
 	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
@@ -173,43 +174,43 @@ func Open(dir string, options ...Option) (*Store, error) {
 		}
 		return txn.Set(formatKey, []byte{formatVersion})
 	}); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	if err := s.ensureAddressIndex(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	if err := s.migrateLayout(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: migrate %s: %w", dir, err)
 	}
 	// A store that cannot maintain the DRep power rows must not leave rows
 	// that a later writer would let go stale. A partial bootstrap holds none.
 	if partial, err := s.BootstrapIncomplete(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	} else if partial {
 		return s, nil
 	}
 	if !s.powerEnabled() {
 		if err := s.invalidateDRepPower(); err != nil {
-			_ = db.Close()
+			_ = closeDB(db, s.logger())
 			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 		}
 		if err := s.InvalidatePoolStake(); err != nil {
-			_ = db.Close()
+			_ = closeDB(db, s.logger())
 			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 		}
 	} else if err := s.EnsureDRepPower(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	} else if err := s.EnsurePoolStake(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	if err := s.EnsureSpanIndex(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	return s, nil
@@ -268,12 +269,43 @@ func (s *Store) DataBytes() int64 {
 
 // Close closes the store. Closing a Snapshot releases the snapshot and
 // leaves the database open.
+//
+// Closing the database waits up to dirlock.ReleaseTimeout for its directory
+// lock to be released, even when the close fails, so that an in-process
+// reopen is not refused by a lock a forked child inherited. The wait is
+// best-effort: a lock still held after the timeout is logged rather than
+// returned as an error, and the next Open of the directory then fails with
+// Badger's lock error. See closeDB.
 func (s *Store) Close() error {
 	if s.snap != nil {
 		s.snap.release()
 		return nil
 	}
-	return s.db.Close()
+	return closeDB(s.db, s.logger())
+}
+
+// closeDB closes db and waits until its directory lock is free. Badger
+// releases that lock by closing its descriptor, and a child forked while the
+// descriptor was open keeps the lock until its exec completes. A lock still
+// held after dirlock.ReleaseTimeout is logged and left for the next Open to
+// report.
+//
+// The wait runs even when DB.Close fails: Badger closes its lock descriptor
+// even when another step of the close fails, so a close error does not mean
+// the lock is still Badger's.
+func closeDB(db *badger.DB, log *slog.Logger) error {
+	dir := db.Opts().Dir
+	err := db.Close()
+
+	if !dirlock.WaitRelease(dir, dirlock.ReleaseTimeout) {
+		log.Warn(
+			"badger directory lock still held after close",
+			"dir", dir,
+			"waited", dirlock.ReleaseTimeout,
+		)
+	}
+
+	return err
 }
 
 func utxoKey(r Ref) []byte {

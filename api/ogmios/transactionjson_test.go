@@ -15,6 +15,7 @@
 package ogmios
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -258,11 +259,16 @@ func TestEncodeTransactionMatchesOgmiosForConway(t *testing.T) {
 	assertJSON(t, expectedConwayGolden, actual)
 }
 
-func TestEncodeTransactionRefusesDijkstra(t *testing.T) {
+func TestEncodeTransactionDijkstraGenTx(t *testing.T) {
 	t.Parallel()
 	tx := consensusGenTx(t, "GenTx_Dijkstra", dijkstra.EraIdDijkstra)
-	_, err := encodeTransaction(tx)
-	require.ErrorContains(t, err, "unsupported transaction era 7")
+	assertJSON(t, `{
+	  "id": "3da9a3b38dce0e87ca4a88f3328caac7a970cf9ac40424cde2b675768d11f11b",
+	  "spends": "inputs",
+	  "inputs": [],
+	  "fee": {"ada": {"lovelace": 0}},
+	  "signatories": []
+	}`, encodedJSON(t, tx))
 }
 
 func TestEncodeMetadataLabels(t *testing.T) {
@@ -2911,3 +2917,566 @@ const (
  }
 }`
 )
+
+func hashBytes(n int, fill byte) []byte {
+	return bytes.Repeat([]byte{fill}, n)
+}
+
+// credCbor is a stake or payment credential, [kind, hash]: 0 for a key hash,
+// 1 for a script hash.
+func credCbor(kind byte, fill byte) []byte {
+	return append([]byte{0x82, kind, 0x58, 0x1c}, hashBytes(28, fill)...)
+}
+
+func cborMapOf(pairs ...[]byte) cbor.RawMessage {
+	if len(pairs)%2 != 0 || len(pairs) >= 48 {
+		panic("cborMapOf takes up to 23 key/value pairs")
+	}
+	out := []byte{0xa0 + byte(len(pairs)/2)}
+	for _, p := range pairs {
+		out = append(out, p...)
+	}
+	return out
+}
+
+func mustCbor(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := cbor.Encode(v)
+	require.NoError(t, err)
+	return raw
+}
+
+func accountBytes(header byte, fill byte) []byte {
+	return append([]byte{header}, hashBytes(28, fill)...)
+}
+
+func addressString(t *testing.T, raw []byte) string {
+	t.Helper()
+	addr, err := lcommon.NewAddressFromBytes(raw)
+	require.NoError(t, err)
+	return addr.String()
+}
+
+// dijkstraTransaction decodes [body, witnesses, is_valid, auxiliary data]
+// the way a node receives a Dijkstra transaction, and returns the body's
+// bytes, whose hash is the transaction id.
+func dijkstraTransaction(
+	t *testing.T,
+	body map[uint]any,
+	wits map[uint]any,
+	aux any,
+) (*dijkstra.DijkstraTransaction, []byte) {
+	t.Helper()
+	bodyRaw := mustCbor(t, body)
+	raw := mustCbor(t, []any{
+		cbor.RawMessage(bodyRaw),
+		wits,
+		true,
+		aux,
+	})
+	tx, err := dijkstra.NewDijkstraTransactionFromCbor(raw)
+	require.NoError(t, err)
+	return tx, bodyRaw
+}
+
+func expectJSON(t *testing.T, template string, vars map[string]string, actual any) {
+	t.Helper()
+	pairs := make([]string, 0, len(vars)*2)
+	for k, v := range vars {
+		pairs = append(pairs, "{{"+k+"}}", v)
+	}
+	assertJSON(t, strings.NewReplacer(pairs...).Replace(template), actual)
+}
+
+func hex28(fill byte) string { return hex.EncodeToString(hashBytes(28, fill)) }
+func hex32(fill byte) string { return hex.EncodeToString(hashBytes(32, fill)) }
+
+func TestEncodeTransactionDijkstraTopLevel(t *testing.T) {
+	t.Parallel()
+	enterprise := append([]byte{0x60}, hashBytes(28, 0x31)...)
+	policy := hashBytes(28, 0x35)
+	guardScript := mustCbor(t, []any{6, cbor.RawMessage(credCbor(0, 0x77))})
+	witnessScript := append([]byte{0x82, 0x06}, credCbor(1, 0x78)...)
+	auxScript := append([]byte{0x82, 0x06}, credCbor(1, 0x42)...)
+	v4Script := []byte{0x01, 0x02, 0x03}
+	aux := mustCbor(t, cbor.Tag{
+		Number: 259,
+		Content: map[uint]any{
+			0: map[uint]any{674: "hi"},
+			1: []any{cbor.RawMessage(auxScript)},
+		},
+	})
+	scriptRef := mustCbor(t, cbor.Tag{
+		Number:  24,
+		Content: mustCbor(t, []any{0, cbor.RawMessage(guardScript)}),
+	})
+	body := map[uint]any{
+		0: []any{
+			[]any{hashBytes(32, 0x11), 1},
+			[]any{hashBytes(32, 0x11), 0},
+			[]any{hashBytes(32, 0x0f), 2},
+		},
+		1: []any{
+			map[uint]any{
+				0: enterprise,
+				1: []any{5000000, map[cbor.ByteString]map[cbor.ByteString]int{
+					cbor.NewByteString(policy): {cbor.NewByteString([]byte("ab")): 3},
+				}},
+			},
+			map[uint]any{
+				0: enterprise,
+				1: 1000000,
+				3: cbor.RawMessage(scriptRef),
+			},
+		},
+		2: 170000,
+		3: 1000,
+		4: []any{
+			[]any{7, cbor.RawMessage(credCbor(0, 0x51)), 2000000},
+			[]any{8, cbor.RawMessage(credCbor(1, 0x52)), 2000000},
+			[]any{11, cbor.RawMessage(credCbor(0, 0x53)), hashBytes(28, 0x61), 2000000},
+			[]any{2, cbor.RawMessage(credCbor(0, 0x54)), hashBytes(28, 0x61)},
+		},
+		5: map[cbor.ByteString]uint64{
+			cbor.NewByteString(accountBytes(0xe0, 0x55)): 12,
+		},
+		7: lcommon.Blake2b256Hash(aux).Bytes(),
+		8: 500,
+		9: map[cbor.ByteString]map[cbor.ByteString]int{
+			cbor.NewByteString(policy): {cbor.NewByteString([]byte("ab")): 3},
+		},
+		11: hashBytes(32, 0x71),
+		13: []any{[]any{hashBytes(32, 0x81), 0}},
+		14: []any{
+			cbor.RawMessage(credCbor(0, 0x43)),
+			cbor.RawMessage(credCbor(1, 0x42)),
+			cbor.RawMessage(credCbor(0, 0x41)),
+			cbor.RawMessage(credCbor(1, 0x40)),
+		},
+		15: 0,
+		16: map[uint]any{0: enterprise, 1: 1000000},
+		17: 300000,
+		18: []any{[]any{hashBytes(32, 0x91), 3}},
+		20: []any{[]any{
+			100,
+			accountBytes(0xe0, 0x56),
+			[]any{6},
+			[]any{"https://example.com/anchor", hashBytes(32, 0x72)},
+		}},
+		21: 1000000,
+		22: 5,
+		25: map[cbor.ByteString]uint64{
+			cbor.NewByteString(accountBytes(0xe0, 0x57)): 9,
+			cbor.NewByteString(accountBytes(0xf0, 0x58)): 10,
+		},
+		26: map[cbor.ByteString]any{
+			cbor.NewByteString(accountBytes(0xe0, 0x5b)): []any{1, 9},
+			cbor.NewByteString(accountBytes(0xe0, 0x5a)): []any{nil, 8},
+			cbor.NewByteString(accountBytes(0xf0, 0x59)): []any{5, nil},
+		},
+	}
+	wits := map[uint]any{
+		0: []any{[]any{hashBytes(32, 0xa1), hashBytes(64, 0xb1)}},
+		1: []any{cbor.RawMessage(witnessScript)},
+		4: []any{0},
+		8: []any{v4Script},
+	}
+	// The redeemer keys are arrays, which a Go map cannot hold, so the map is
+	// spelled out in CBOR: {[6, 0]: [0, [10, 20]], [0, 1]: [1, [1, 2]]}.
+	wits[5] = cbor.RawMessage([]byte{
+		0xa2,
+		0x82, 0x06, 0x00, 0x82, 0x00, 0x82, 0x0a, 0x14,
+		0x82, 0x00, 0x01, 0x82, 0x01, 0x82, 0x01, 0x02,
+	})
+	tx, bodyRaw := dijkstraTransaction(t, body, wits, cbor.RawMessage(aux))
+	v4Hash := tx.Witnesses().(dijkstra.DijkstraTransactionWitnessSet).
+		PlutusV4Scripts()[0].Hash().String()
+	vars := map[string]string{
+		"ID":             lcommon.Blake2b256Hash(bodyRaw).String(),
+		"ADDRESS":        addressString(t, enterprise),
+		"POLICY":         hex.EncodeToString(policy),
+		"POOL":           lcommon.PoolId(lcommon.NewBlake2b224(hashBytes(28, 0x61))).String(),
+		"WITHDRAWAL":     addressString(t, accountBytes(0xe0, 0x55)),
+		"RETURN":         addressString(t, accountBytes(0xe0, 0x56)),
+		"CREDIT_KEY":     addressString(t, accountBytes(0xe0, 0x57)),
+		"CREDIT_SCRIPT":  addressString(t, accountBytes(0xf0, 0x58)),
+		"AUX_HASH":       lcommon.Blake2b256Hash(aux).String(),
+		"AUX_SCRIPT":     lcommon.Blake2b224Hash(append([]byte{0}, auxScript...)).String(),
+		"WITNESS_SCRIPT": lcommon.Blake2b224Hash(append([]byte{0}, witnessScript...)).String(),
+		"DATUM":          lcommon.Blake2b256Hash([]byte{0}).String(),
+		"V4":             v4Hash,
+	}
+	for fill := byte(0x40); fill <= 0x78; fill++ {
+		vars[fmt.Sprintf("H%02x", fill)] = hex28(fill)
+	}
+	expectJSON(t, `{
+	  "id": "{{ID}}",
+	  "spends": "inputs",
+	  "inputs": [
+	    {"transaction": {"id": "`+hex32(0x0f)+`"}, "index": 2},
+	    {"transaction": {"id": "`+hex32(0x11)+`"}, "index": 0},
+	    {"transaction": {"id": "`+hex32(0x11)+`"}, "index": 1}
+	  ],
+	  "references": [{"transaction": {"id": "`+hex32(0x91)+`"}, "index": 3}],
+	  "outputs": [
+	    {
+	      "address": "{{ADDRESS}}",
+	      "value": {"ada": {"lovelace": 5000000}, "{{POLICY}}": {"6162": 3}}
+	    },
+	    {
+	      "address": "{{ADDRESS}}",
+	      "value": {"ada": {"lovelace": 1000000}},
+	      "script": {
+	        "language": "native",
+	        "json": {"clause": "guard", "from": "`+hex28(0x77)+`"}
+	      }
+	    }
+	  ],
+	  "certificates": [
+	    {"type": "stakeCredentialRegistration", "from": "verificationKey", "credential": "{{H51}}", "deposit": {"ada": {"lovelace": 2000000}}},
+	    {"type": "stakeCredentialDeregistration", "from": "script", "credential": "{{H52}}", "deposit": {"ada": {"lovelace": 2000000}}},
+	    {"type": "stakeCredentialRegistration", "from": "verificationKey", "credential": "{{H53}}", "deposit": {"ada": {"lovelace": 2000000}}},
+	    {"type": "stakeDelegation", "from": "verificationKey", "credential": "{{H53}}", "stakePool": {"id": "{{POOL}}"}},
+	    {"type": "stakeDelegation", "from": "verificationKey", "credential": "{{H54}}", "stakePool": {"id": "{{POOL}}"}}
+	  ],
+	  "withdrawals": {"{{WITHDRAWAL}}": {"ada": {"lovelace": 12}}},
+	  "credits": {
+	    "{{CREDIT_KEY}}": {"ada": {"lovelace": 9}},
+	    "{{CREDIT_SCRIPT}}": {"ada": {"lovelace": 10}}
+	  },
+	  "mint": {"{{POLICY}}": {"6162": 3}},
+	  "requiredExtraSignatories": ["{{H41}}", "{{H43}}"],
+	  "requiredExtraScripts": ["{{AUX_SCRIPT}}"],
+	  "guards": ["{{H40}}", "{{H42}}"],
+	  "network": "testnet",
+	  "scriptIntegrityHash": "`+hex32(0x71)+`",
+	  "validityInterval": {"invalidBefore": 500, "invalidAfter": 1000},
+	  "proposals": [
+	    {
+	      "deposit": {"ada": {"lovelace": 100}},
+	      "returnAccount": "{{RETURN}}",
+	      "metadata": {"url": "https://example.com/anchor", "hash": "`+hex32(0x72)+`"},
+	      "action": {"type": "information"}
+	    }
+	  ],
+	  "treasury": {
+	    "value": {"ada": {"lovelace": 1000000}},
+	    "donation": {"ada": {"lovelace": 5}}
+	  },
+	  "accountBalanceIntervals": [
+	    {"from": "script", "credential": "{{H59}}", "atLeast": {"ada": {"lovelace": 5}}},
+	    {"from": "verificationKey", "credential": "{{H5a}}", "atMost": {"ada": {"lovelace": 8}}},
+	    {"from": "verificationKey", "credential": "{{H5b}}", "atLeast": {"ada": {"lovelace": 1}}, "atMost": {"ada": {"lovelace": 9}}}
+	  ],
+	  "collaterals": [{"transaction": {"id": "`+hex32(0x81)+`"}, "index": 0}],
+	  "collateralReturn": {"address": "{{ADDRESS}}", "value": {"ada": {"lovelace": 1000000}}},
+	  "totalCollateral": {"ada": {"lovelace": 300000}},
+	  "fee": {"ada": {"lovelace": 170000}},
+	  "metadata": {
+	    "hash": "{{AUX_HASH}}",
+	    "labels": {"674": {"json": "hi"}}
+	  },
+	  "signatories": [
+	    {"key": "`+hex32(0xa1)+`", "signature": "`+hex.EncodeToString(hashBytes(64, 0xb1))+`"}
+	  ],
+	  "scripts": {
+	    "{{WITNESS_SCRIPT}}": {"language": "native", "json": {"clause": "guard", "from": "{{H78}}"}},
+	    "{{AUX_SCRIPT}}": {"language": "native", "json": {"clause": "guard", "from": "{{H42}}"}},
+	    "{{V4}}": {"language": "plutus:v4", "cbor": "010203"}
+	  },
+	  "datums": {"{{DATUM}}": "00"},
+	  "redeemers": [
+	    {"validator": {"purpose": "spend", "index": 1}, "redeemer": "01", "executionUnits": {"memory": 1, "cpu": 2}},
+	    {"validator": {"purpose": "guard", "index": 0}, "redeemer": "00", "executionUnits": {"memory": 10, "cpu": 20}}
+	  ]
+	}`, vars, encodedJSON(t, tx))
+}
+
+func TestEncodeTransactionDijkstraSubTransactions(t *testing.T) {
+	t.Parallel()
+	enterprise := append([]byte{0x60}, hashBytes(28, 0x31)...)
+	aux := mustCbor(t, cbor.Tag{
+		Number:  259,
+		Content: map[uint]any{0: map[uint]any{1: "x"}},
+	})
+	subBody := map[uint]any{
+		0: []any{[]any{hashBytes(32, 0x21), 0}},
+		1: []any{map[uint]any{0: enterprise, 1: 5000000}},
+		3: 2000,
+		4: []any{[]any{7, cbor.RawMessage(credCbor(0, 0x51)), 2000000}},
+		5: map[cbor.ByteString]uint64{
+			cbor.NewByteString(accountBytes(0xe1, 0x65)): 3,
+		},
+		7:  lcommon.Blake2b256Hash(aux).Bytes(),
+		8:  100,
+		14: []any{cbor.RawMessage(credCbor(0, 0x41)), cbor.RawMessage(credCbor(1, 0x42))},
+		15: 1,
+		18: []any{[]any{hashBytes(32, 0x91), 3}},
+		21: 500,
+		22: 4,
+		24: cborMapOf(credCbor(1, 0x42), []byte{0xf6}, credCbor(0, 0x41), []byte{0x01}),
+		25: map[cbor.ByteString]uint64{
+			cbor.NewByteString(accountBytes(0xe1, 0x66)): 7,
+		},
+		26: map[cbor.ByteString]any{
+			cbor.NewByteString(accountBytes(0xe1, 0x67)): []any{100, nil},
+		},
+	}
+	subBodyRaw := mustCbor(t, subBody)
+	otherBody := map[uint]any{
+		0: []any{[]any{hashBytes(32, 0x22), 1}},
+		1: []any{map[uint]any{0: enterprise, 1: 1}},
+	}
+	otherBodyRaw := mustCbor(t, otherBody)
+	first := []any{
+		cbor.RawMessage(subBodyRaw),
+		map[uint]any{
+			0: []any{[]any{hashBytes(32, 0xa1), hashBytes(64, 0xb1)}},
+			5: cbor.RawMessage([]byte{0xa1, 0x82, 0x06, 0x00, 0x82, 0x01, 0x82, 0x0a, 0x14}),
+		},
+		cbor.RawMessage(aux),
+	}
+	second := []any{cbor.RawMessage(otherBodyRaw), map[uint]any{}, nil}
+	topBody := map[uint]any{
+		0:  []any{[]any{hashBytes(32, 0x11), 0}},
+		1:  []any{map[uint]any{0: enterprise, 1: 1}},
+		2:  170000,
+		23: []any{second, first},
+	}
+	topBodyRaw := mustCbor(t, topBody)
+	raw := mustCbor(t, []any{cbor.RawMessage(topBodyRaw), map[uint]any{}, nil})
+	tx, err := dijkstra.NewDijkstraTransactionFromCbor(raw)
+	require.NoError(t, err)
+	vars := map[string]string{
+		"TOP":      lcommon.Blake2b256Hash(topBodyRaw).String(),
+		"FIRST":    lcommon.Blake2b256Hash(subBodyRaw).String(),
+		"SECOND":   lcommon.Blake2b256Hash(otherBodyRaw).String(),
+		"ADDRESS":  addressString(t, enterprise),
+		"WITHDRAW": addressString(t, accountBytes(0xe1, 0x65)),
+		"CREDIT":   addressString(t, accountBytes(0xe1, 0x66)),
+		"AUX_HASH": lcommon.Blake2b256Hash(aux).String(),
+		"H41":      hex28(0x41),
+		"H42":      hex28(0x42),
+		"H51":      hex28(0x51),
+		"H67":      hex28(0x67),
+	}
+	// Sub-transactions keep the order the transaction lists them in, and have
+	// no spends, fee, collateral or sub-transaction fields of their own.
+	expectJSON(t, `{
+	  "id": "{{TOP}}",
+	  "spends": "inputs",
+	  "inputs": [{"transaction": {"id": "`+hex32(0x11)+`"}, "index": 0}],
+	  "outputs": [{"address": "{{ADDRESS}}", "value": {"ada": {"lovelace": 1}}}],
+	  "fee": {"ada": {"lovelace": 170000}},
+	  "signatories": [],
+	  "subTransactions": [
+	    {
+	      "id": "{{SECOND}}",
+	      "inputs": [{"transaction": {"id": "`+hex32(0x22)+`"}, "index": 1}],
+	      "outputs": [{"address": "{{ADDRESS}}", "value": {"ada": {"lovelace": 1}}}],
+	      "signatories": []
+	    },
+	    {
+	      "id": "{{FIRST}}",
+	      "inputs": [{"transaction": {"id": "`+hex32(0x21)+`"}, "index": 0}],
+	      "references": [{"transaction": {"id": "`+hex32(0x91)+`"}, "index": 3}],
+	      "outputs": [{"address": "{{ADDRESS}}", "value": {"ada": {"lovelace": 5000000}}}],
+	      "certificates": [
+	        {"type": "stakeCredentialRegistration", "from": "verificationKey", "credential": "{{H51}}", "deposit": {"ada": {"lovelace": 2000000}}}
+	      ],
+	      "withdrawals": {"{{WITHDRAW}}": {"ada": {"lovelace": 3}}},
+	      "credits": {"{{CREDIT}}": {"ada": {"lovelace": 7}}},
+	      "requiredExtraSignatories": ["{{H41}}"],
+	      "guards": ["{{H42}}"],
+	      "network": "mainnet",
+	      "validityInterval": {"invalidBefore": 100, "invalidAfter": 2000},
+	      "treasury": {"value": {"ada": {"lovelace": 500}}, "donation": {"ada": {"lovelace": 4}}},
+	      "accountBalanceIntervals": [
+	        {"from": "verificationKey", "credential": "{{H67}}", "atLeast": {"ada": {"lovelace": 100}}}
+	      ],
+	      "topLevelGuards": [
+	        {"from": "script", "credential": "{{H42}}"},
+	        {"from": "verificationKey", "credential": "{{H41}}", "datum": "01"}
+	      ],
+	      "metadata": {"hash": "{{AUX_HASH}}", "labels": {"1": {"json": "x"}}},
+	      "signatories": [
+	        {"key": "`+hex32(0xa1)+`", "signature": "`+hex.EncodeToString(hashBytes(64, 0xb1))+`"}
+	      ],
+	      "redeemers": [
+	        {"validator": {"purpose": "guard", "index": 0}, "redeemer": "01", "executionUnits": {"memory": 10, "cpu": 20}}
+	      ]
+	    }
+	  ]
+	}`, vars, encodedJSON(t, tx))
+}
+
+// A block carries [body, witnesses, auxiliary data, is_valid], and an
+// invalid transaction spends its collateral.
+func TestEncodeTransactionDijkstraInvalidBlockTransaction(t *testing.T) {
+	t.Parallel()
+	bodyRaw := mustCbor(t, map[uint]any{
+		0:  []any{[]any{hashBytes(32, 0x11), 0}},
+		1:  []any{map[uint]any{0: append([]byte{0x60}, hashBytes(28, 0x31)...), 1: 1}},
+		2:  1,
+		13: []any{[]any{hashBytes(32, 0x81), 0}},
+	})
+	txRaw := mustCbor(t, []any{cbor.RawMessage(bodyRaw), map[uint]any{}, nil, false})
+	var blockBody dijkstra.DijkstraBlockBody
+	_, err := cbor.Decode(
+		mustCbor(t, []any{[]any{cbor.RawMessage(txRaw)}, nil, nil}),
+		&blockBody,
+	)
+	require.NoError(t, err)
+	require.Len(t, blockBody.Transactions, 1)
+	assertJSON(t, `{
+	  "id": "`+lcommon.Blake2b256Hash(bodyRaw).String()+`",
+	  "spends": "collaterals",
+	  "inputs": [{"transaction": {"id": "`+hex32(0x11)+`"}, "index": 0}],
+	  "outputs": [{"address": "`+addressString(t, append([]byte{0x60}, hashBytes(28, 0x31)...))+`", "value": {"ada": {"lovelace": 1}}}],
+	  "collaterals": [{"transaction": {"id": "`+hex32(0x81)+`"}, "index": 0}],
+	  "fee": {"ada": {"lovelace": 1}},
+	  "signatories": []
+	}`, encodedJSON(t, &blockBody.Transactions[0]))
+}
+
+func TestEncodeTransactionDijkstraParameterUpdate(t *testing.T) {
+	t.Parallel()
+	account := accountBytes(0xe0, 0x56)
+	anchor := []any{"https://example.com/anchor", hashBytes(32, 0x72)}
+	rational := func(num, den int) cbor.Tag {
+		return cbor.Tag{Number: 30, Content: []any{num, den}}
+	}
+	body := map[uint]any{
+		0: []any{[]any{hashBytes(32, 0x11), 0}},
+		1: []any{map[uint]any{0: append([]byte{0x60}, hashBytes(28, 0x31)...), 1: 1}},
+		2: 1,
+		20: []any{
+			[]any{100, account, []any{0, nil, map[uint]any{
+				0:  44,
+				18: map[uint][]int64{3: {4, 5}},
+				33: rational(15, 2),
+				34: 1000,
+				35: 2000,
+				36: 25600,
+				37: rational(3, 2),
+			}, nil}, anchor},
+			[]any{100, account, []any{0, nil, map[uint]any{36: 25600}, hashBytes(28, 0x73)}, anchor},
+		},
+	}
+	tx, bodyRaw := dijkstraTransaction(t, body, map[uint]any{}, nil)
+	metadata := `{"url": "https://example.com/anchor", "hash": "` + hex32(0x72) + `"}`
+	expectJSON(t, `{
+	  "id": "{{ID}}",
+	  "spends": "inputs",
+	  "inputs": [{"transaction": {"id": "`+hex32(0x11)+`"}, "index": 0}],
+	  "outputs": [{"address": "`+addressString(t, append([]byte{0x60}, hashBytes(28, 0x31)...))+`", "value": {"ada": {"lovelace": 1}}}],
+	  "fee": {"ada": {"lovelace": 1}},
+	  "signatories": [],
+	  "proposals": [
+	    {
+	      "deposit": {"ada": {"lovelace": 100}},
+	      "returnAccount": "{{RETURN}}",
+	      "metadata": `+metadata+`,
+	      "action": {
+	        "type": "protocolParametersUpdate",
+	        "guardrails": null,
+	        "parameters": {
+	          "minFeeCoefficient": 44,
+	          "minFeeReferenceScripts": {"base": 7.5, "range": 25600, "multiplier": 1.5},
+	          "maxReferenceScriptsSizePerBlock": {"bytes": 1000},
+	          "maxReferenceScriptsSizePerTransaction": {"bytes": 2000},
+	          "plutusCostModels": {"plutus:v4": [4, 5]}
+	        }
+	      }
+	    },
+	    {
+	      "deposit": {"ada": {"lovelace": 100}},
+	      "returnAccount": "{{RETURN}}",
+	      "metadata": `+metadata+`,
+	      "action": {
+	        "type": "protocolParametersUpdate",
+	        "guardrails": {"hash": "`+hex28(0x73)+`"},
+	        "parameters": {"minFeeReferenceScripts": {"range": 25600}}
+	      }
+	    }
+	  ]
+	}`, map[string]string{
+		"ID":     lcommon.Blake2b256Hash(bodyRaw).String(),
+		"RETURN": addressString(t, account),
+	}, encodedJSON(t, tx))
+}
+
+func TestEncodeTransactionDijkstraRefusesWhatOgmiosCannotRender(t *testing.T) {
+	t.Parallel()
+	account := func(header, fill byte) cbor.ByteString {
+		return cbor.NewByteString(accountBytes(header, fill))
+	}
+	proposal := func(update map[uint]any) []any {
+		return []any{[]any{
+			100,
+			accountBytes(0xe0, 0x56),
+			[]any{0, nil, update, nil},
+			[]any{"https://example.com/anchor", hashBytes(32, 0x72)},
+		}}
+	}
+	tests := []struct {
+		name  string
+		field uint
+		value any
+		err   string
+	}{
+		{
+			name:  "required top-level guards on a top-level body",
+			field: 24,
+			value: cborMapOf(credCbor(1, 0x42), []byte{0xf6}),
+			err:   "required top-level guards",
+		},
+		{
+			name:  "starting balance intervals",
+			field: 27,
+			value: map[cbor.ByteString]any{account(0xe0, 0x52): []any{1, nil}},
+			err:   "starting balance intervals",
+		},
+		{
+			name:  "exact account balance",
+			field: 26,
+			value: map[cbor.ByteString]any{account(0xe0, 0x52): 5},
+			err:   "not a lower or upper bound",
+		},
+		{
+			name:  "intervals on several networks",
+			field: 26,
+			value: map[cbor.ByteString]any{
+				account(0xe0, 0x52): []any{1, nil},
+				account(0xe1, 0x53): []any{1, nil},
+			},
+			err: "several networks",
+		},
+		{
+			name:  "unknown parameter",
+			field: 20,
+			value: proposal(map[uint]any{55: 1}),
+			err:   "cannot encode",
+		},
+		{
+			name:  "leios parameter",
+			field: 20,
+			value: proposal(map[uint]any{40: 1}),
+			err:   "cannot encode",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := map[uint]any{
+				0:        []any{[]any{hashBytes(32, 0x11), 0}},
+				1:        []any{map[uint]any{0: append([]byte{0x60}, hashBytes(28, 0x31)...), 1: 1}},
+				2:        1,
+				tc.field: tc.value,
+			}
+			tx, _ := dijkstraTransaction(t, body, map[uint]any{}, nil)
+			_, err := encodeTransaction(tx)
+			require.ErrorContains(t, err, tc.err)
+		})
+	}
+}

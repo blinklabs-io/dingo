@@ -511,8 +511,8 @@ func TestValidateTxDijkstraSubTransactionCommitteeVoterEligibility(
 			if tc.elected {
 				require.NoError(t, err)
 			} else {
-				var unknown conway.UnknownVoterError
-				require.ErrorAs(t, err, &unknown, "%v", err)
+				var unelected conway.UnelectedCommitteeVoterError
+				require.ErrorAs(t, err, &unelected, "%v", err)
 			}
 		})
 	}

@@ -39,17 +39,22 @@ type QueryDatabase interface {
 		ctx context.Context,
 		hash []byte,
 	) (*models.Transaction, error)
+	// UtxosByRefsBounded returns the live outputs of refs and the tip of the
+	// state they were read from, so that a block committed during the call is
+	// either wholly reflected in both or in neither.
 	UtxosByRefsBounded(
 		ctx context.Context,
 		refs []models.UtxoId,
 		maxBytes int64,
-	) ([]models.Utxo, error)
+	) ([]models.Utxo, ochainsync.Tip, error)
+	// UtxosByAddressBoundedPage returns a page of the live outputs matching q
+	// and the tip of the state it was read from, as UtxosByRefsBounded does.
 	UtxosByAddressBoundedPage(
 		ctx context.Context,
 		q *models.UtxoWithOrderingQuery,
 		maxCandidates int,
 		maxBytes int64,
-	) (models.UtxoAddressPage, error)
+	) (models.UtxoAddressPage, ochainsync.Tip, error)
 	// UtxoByRefIncludingSpent returns the output txId#outputIdx whether or
 	// not it has been spent, or database.ErrUtxoNotFound when the store holds
 	// no row for it.
@@ -80,6 +85,18 @@ const (
 // this extension retain the shared indexerdb.KindHistory readiness gate.
 type QueryFeatureReadiness interface {
 	ReadyFeature(kind ReadinessKind) (bool, error)
+}
+
+// committedTransactionLookup is implemented by a QueryDatabase that holds
+// transaction history the ledger's own transaction index may lack.
+type committedTransactionLookup interface {
+	// CommittedTransactionSlots maps each of hashes the store holds as an
+	// applied transaction, as a string of its raw bytes, to its slot. It
+	// reads one read transaction.
+	CommittedTransactionSlots(
+		ctx context.Context,
+		hashes [][]byte,
+	) (map[string]uint64, error)
 }
 
 // indexerQueryDatabase reads UTxOs, datums and transactions from the
@@ -114,12 +131,37 @@ func (q *indexerQueryDatabase) TransactionByHash(
 	return q.db.GetTransactionByHash(ctx, hash, nil)
 }
 
+func (q *indexerQueryDatabase) CommittedTransactionSlots(
+	ctx context.Context,
+	hashes [][]byte,
+) (map[string]uint64, error) {
+	slots := make(map[string]uint64, len(hashes))
+	txn := q.db.Transaction(ctx, false)
+	defer txn.Release()
+	for _, hash := range hashes {
+		slot, ok, err := q.db.GetTransactionSlotByHash(ctx, hash, txn)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			slots[string(hash)] = slot
+		}
+	}
+	return slots, nil
+}
+
 func (q *indexerQueryDatabase) UtxosByRefsBounded(
 	ctx context.Context,
 	refs []models.UtxoId,
 	maxBytes int64,
-) ([]models.Utxo, error) {
-	return q.db.UtxosByRefsBounded(ctx, refs, maxBytes, nil)
+) ([]models.Utxo, ochainsync.Tip, error) {
+	var utxos []models.Utxo
+	tip, err := q.readAtTip(ctx, func(txn *database.Txn) error {
+		var err error
+		utxos, err = q.db.UtxosByRefsBounded(ctx, refs, maxBytes, txn)
+		return err
+	})
+	return utxos, tip, err
 }
 
 func (q *indexerQueryDatabase) UtxosByAddressBoundedPage(
@@ -127,8 +169,49 @@ func (q *indexerQueryDatabase) UtxosByAddressBoundedPage(
 	query *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
-) (models.UtxoAddressPage, error) {
-	return q.db.UtxosByAddressBoundedPage(ctx, query, maxCandidates, maxBytes)
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	var page models.UtxoAddressPage
+	tip, err := q.readAtTip(ctx, func(txn *database.Txn) error {
+		var err error
+		page, err = q.db.UtxosByAddressBoundedPage(
+			ctx, query, maxCandidates, maxBytes, txn,
+		)
+		return err
+	})
+	return page, tip, err
+}
+
+// readAtTip runs read in one read snapshot of the IndexerDB and returns the
+// tip recorded in that snapshot. The writer commits a block's rows and the
+// tip together, so separate reads could pair rows from before a block with
+// the tip after it.
+func (q *indexerQueryDatabase) readAtTip(
+	ctx context.Context,
+	read func(*database.Txn) error,
+) (ochainsync.Tip, error) {
+	txn, _, err := database.NewReadSnapshotContext(ctx, q.db)
+	if err != nil {
+		return ochainsync.Tip{}, err
+	}
+	defer txn.Release()
+	tip, err := q.store.Tip(txn)
+	if err != nil {
+		return ochainsync.Tip{}, connect.NewError(
+			connect.CodeUnavailable,
+			errIndexerNotReady,
+		)
+	}
+	if err := read(txn); err != nil {
+		return ochainsync.Tip{}, err
+	}
+	return indexerChainTip(tip), nil
+}
+
+func indexerChainTip(tip indexerdb.Tip) ochainsync.Tip {
+	return ochainsync.Tip{
+		Point:       ocommon.NewPoint(tip.Slot, tip.Hash),
+		BlockNumber: tip.BlockNumber,
+	}
 }
 
 // UtxoByRefIncludingSpent reads the IndexerDB's output row, which a spend
@@ -155,10 +238,7 @@ func (q *indexerQueryDatabase) Tip() (ochainsync.Tip, error) {
 	if err != nil {
 		return ochainsync.Tip{}, err
 	}
-	return ochainsync.Tip{
-		Point:       ocommon.NewPoint(tip.Slot, tip.Hash),
-		BlockNumber: tip.BlockNumber,
-	}, nil
+	return indexerChainTip(tip), nil
 }
 
 func (q *indexerQueryDatabase) Ready(kind indexerdb.Kind) (bool, error) {
@@ -224,17 +304,21 @@ var errIndexerNotReady = errors.New("indexer is not ready for this endpoint")
 // outputs of the ledger's UTxO set by reference, by address and by inline
 // datum, and the ledger tip.
 type QueryLedger interface {
+	// UtxosByRefsBounded returns the live outputs of refs and the ledger tip
+	// of the state they were read from.
 	UtxosByRefsBounded(
 		ctx context.Context,
 		refs []models.UtxoId,
 		maxBytes int64,
-	) ([]models.Utxo, error)
-	UtxosByAddressBoundedPage(
+	) ([]models.Utxo, ochainsync.Tip, error)
+	// UtxosByAddressBoundedPageAtTip returns a page of the live outputs
+	// matching q and the ledger tip of the state it was read from.
+	UtxosByAddressBoundedPageAtTip(
 		ctx context.Context,
 		q *models.UtxoWithOrderingQuery,
 		maxCandidates int,
 		maxBytes int64,
-	) (models.UtxoAddressPage, error)
+	) (models.UtxoAddressPage, ochainsync.Tip, error)
 	InlineDatums(ctx context.Context, hashes [][]byte) ([]*models.Datum, error)
 	Tip() ochainsync.Tip
 }
@@ -361,7 +445,7 @@ func (q *ledgerQueryDatabase) UtxosByRefsBounded(
 	ctx context.Context,
 	refs []models.UtxoId,
 	maxBytes int64,
-) ([]models.Utxo, error) {
+) ([]models.Utxo, ochainsync.Tip, error) {
 	return q.ledger.UtxosByRefsBounded(ctx, refs, maxBytes)
 }
 
@@ -370,8 +454,8 @@ func (q *ledgerQueryDatabase) UtxosByAddressBoundedPage(
 	query *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
-) (models.UtxoAddressPage, error) {
-	return q.ledger.UtxosByAddressBoundedPage(
+) (models.UtxoAddressPage, ochainsync.Tip, error) {
+	return q.ledger.UtxosByAddressBoundedPageAtTip(
 		ctx, query, maxCandidates, maxBytes,
 	)
 }

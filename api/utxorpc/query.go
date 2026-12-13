@@ -37,6 +37,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	query "github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query/queryconnect"
@@ -264,17 +265,17 @@ func (s *queryServiceServer) ReadParams(
 	)
 	resp := &query.ReadParamsResponse{}
 
-	// GetCurrentPParamsForReporting omits any synthetic (not-yet-real)
-	// PlutusV2 cost model from this reporting reply, matching what a real
-	// cardano-node reports.
-	protoParams := s.utxorpc.config.LedgerState.GetCurrentPParamsForReporting()
+	// The reporting parameters omit any synthetic (not-yet-real) PlutusV2
+	// cost model, matching what a real cardano-node reports. The tip comes
+	// from the same snapshot, so it names the epoch they are current in.
+	protoParams, tip := s.utxorpc.config.LedgerState.CurrentPParamsForReportingAndTip()
 	if protoParams == nil {
 		// Byron carries no protocol-parameter CBOR, so a genuine Byron
 		// prefix reaches this during a from-genesis sync. FailedPrecondition
 		// tells the caller the chain is not yet in a state that can answer,
 		// which is the truth; Unavailable would invite a retry loop across
-		// what can be days of synchronization. Return before the tip lookup:
-		// there is no useful tip to pair with an absent parameter set.
+		// what can be days of synchronization. Report no tip: there is no
+		// useful tip to pair with an absent parameter set.
 		return nil, connect.NewError(
 			connect.CodeFailedPrecondition,
 			ErrByronProtocolParams,
@@ -282,7 +283,7 @@ func (s *queryServiceServer) ReadParams(
 	}
 
 	// Get chain point (slot, hash, and height)
-	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(tip)
 	if err != nil {
 		return nil, err
 	}
@@ -490,7 +491,7 @@ func (s *queryServiceServer) ReadUtxos(
 	for i, txo := range keys {
 		refs[i] = models.UtxoId{Hash: txo.GetHash(), Idx: txo.GetIndex()}
 	}
-	utxos, err := s.utxorpc.queryDB().UtxosByRefsBounded(
+	utxos, tip, err := s.utxorpc.queryDB().UtxosByRefsBounded(
 		ctx,
 		refs,
 		s.version.storedBytesLimit(budget.limit),
@@ -557,22 +558,9 @@ func (s *queryServiceServer) ReadUtxos(
 		resp.Items = append(resp.Items, &aud)
 	}
 
-	// Get chain point (slot, hash, and height)
-	tip, err := s.queryTip()
+	resp.LedgerTip, err = s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
-	}
-	br, err := s.utxorpc.blockRefFromTip(tip)
-	if err != nil {
-		return nil, err
-	}
-
-	// Set up response utxos
-	resp.LedgerTip = &query.ChainPoint{
-		Slot:      br.Slot,
-		Hash:      br.Hash,
-		Height:    br.Height,
-		Timestamp: br.Timestamp,
 	}
 
 	applyEach(mask, resp.GetItems())
@@ -585,6 +573,13 @@ func (s *queryServiceServer) searchUtxosLedgerTip() (*query.ChainPoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.ledgerTipPoint(tip)
+}
+
+// ledgerTipPoint is tip as the ledger_tip of a query response.
+func (s *queryServiceServer) ledgerTipPoint(
+	tip ochainsync.Tip,
+) (*query.ChainPoint, error) {
 	br, err := s.utxorpc.blockRefFromTip(tip)
 	if err != nil {
 		return nil, err
@@ -750,7 +745,7 @@ func (s *queryServiceServer) SearchUtxos(
 		OutputFilter:      outputFilter,
 	}
 
-	page, err := s.utxorpc.queryDB().UtxosByAddressBoundedPage(
+	page, tip, err := s.utxorpc.queryDB().UtxosByAddressBoundedPage(
 		ctx,
 		utxoQ,
 		int(maxAllowed)+1,
@@ -781,7 +776,7 @@ func (s *queryServiceServer) SearchUtxos(
 		)
 	}
 
-	resp.LedgerTip, err = s.searchUtxosLedgerTip()
+	resp.LedgerTip, err = s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
 	}

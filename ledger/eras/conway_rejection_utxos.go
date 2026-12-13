@@ -44,6 +44,68 @@ type TranslationError struct {
 func (e *TranslationError) Error() string { return e.Err.Error() }
 func (e *TranslationError) Unwrap() error { return e.Err }
 
+// NoCostModelError is the NoCostModel failure the UTXOS rule reports when
+// collecting the inputs of the transaction's Plutus scripts: Language, counted
+// from 0 for PlutusV1, is the language of the first script with a redeemer
+// that has no cost model. Err is the rule's own failure.
+type NoCostModelError struct {
+	Language uint
+	Err      error
+	// first is the redeemer of the script the node's collect step fails at.
+	first lcommon.RedeemerKey
+}
+
+func (e *NoCostModelError) Error() string { return e.Err.Error() }
+func (e *NoCostModelError) Unwrap() error { return e.Err }
+
+// noCostModelDetail names the language collectPlutusScriptsWithContext
+// (Alonzo/Plutus/Evaluate.hs) reports NoCostModel for: that of the first
+// script, in collect order, with a redeemer and no cost model. gouroboros
+// reports any one missing language, including one only a script with no
+// redeemer uses, which the node never looks up; it returns nil then.
+func noCostModelDetail(
+	err error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	pp *conway.ConwayProtocolParameters,
+) error {
+	if ls == nil || pp == nil {
+		return err
+	}
+	scriptInputs, resolveErr := resolveConwayScriptInputs(tx, ls, false)
+	if resolveErr != nil {
+		return err
+	}
+	var detail *NoCostModelError
+	for _, redeemer := range evaluationRedeemers(
+		tx,
+		scriptInputs.resolvedInputsMap,
+		pp.ProtocolVersion.Major,
+	) {
+		if redeemer.purpose == nil {
+			continue
+		}
+		language, isPlutus := lcommon.PlutusScriptVersion(
+			redeemerScript(scriptInputs.scripts, redeemer.purpose.ScriptHash()),
+		)
+		// The same test as gouroboros's UtxoValidateCostModelsPresent.
+		if !isPlutus || len(pp.CostModels[language]) > 0 {
+			continue
+		}
+		key := lcommon.RedeemerKey{
+			Tag:   redeemer.redeemer.Tag,
+			Index: redeemer.redeemer.Index,
+		}
+		if detail == nil || collectOrderLess(key, detail.first) {
+			detail = &NoCostModelError{Language: language, Err: err, first: key}
+		}
+	}
+	if detail == nil {
+		return nil
+	}
+	return detail
+}
+
 // translationDetail counts the redeemers whose script language cannot see
 // the transaction, as collectPlutusScriptsWithContext
 // (Alonzo/Plutus/Evaluate.hs) builds one context per needed script and

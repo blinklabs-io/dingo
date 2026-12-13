@@ -226,14 +226,6 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 			},
 			expected: ledgerTestPool(6, pool[:], vrf[:]),
 		},
-		"pool vrf key in use in transaction": {
-			cause: conway.DuplicateVrfKeyError{
-				VrfKeyHash:     vrf,
-				NewPoolId:      pool,
-				ExistingPoolId: ledgerTestHash28(0x01),
-			},
-			expected: ledgerTestPool(6, pool[:], vrf[:]),
-		},
 		"proposal deposit incorrect": {
 			cause: conway.ProposalDepositIncorrectError{
 				Supplied: 3,
@@ -562,7 +554,8 @@ func TestLocalTxSubmissionRejectReason_ConwayUndelegatedWithdrawalsAggregate(
 
 // GOV reports a network mismatch per proposal: the return account at 2 and
 // the offending withdrawal accounts of a treasury withdrawal at 3, each with
-// the ledger's network. A failure about one proposal carries its governance
+// the ledger's network, in reverse check order as cardano-node 11.2.1 sends
+// GOV's failures. A failure about one proposal carries its governance
 // action (MalformedProposal at 1, ZeroTreasuryWithdrawals at 15), the whole
 // proposal procedure (InvalidPrevGovActionId at 8), or the hard fork's
 // predecessor and protocol versions (ProposalCantFollow at 10).
@@ -607,13 +600,14 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 				Err: conway.WrongNetworkProposalAddressError{},
 			},
 			expected: []any{
-				ledgerTestGov(2, returnAccountRaw, 0),
 				ledgerTestGov(3, ledgerTestSet(scriptAccountRaw, keyAccountRaw), 0),
+				ledgerTestGov(2, returnAccountRaw, 0),
 			},
 		},
-		// GOV finishes one proposal before the next, so a treasury account
-		// of the first proposal precedes the return account of the second.
-		"network mismatch in proposal order": {
+		// GOV finishes one proposal before the next and the node sends its
+		// failures in reverse, so the return account of the second proposal
+		// precedes a treasury account of the first.
+		"network mismatch in reverse proposal order": {
 			cause: &eras.ProposalNetworkError{
 				Network: 0,
 				Proposals: []eras.ProposalNetworkAccounts{
@@ -623,8 +617,8 @@ func TestLocalTxSubmissionRejectReason_ConwayProposalFailuresWire(
 				Err: conway.WrongNetworkProposalAddressError{},
 			},
 			expected: []any{
-				ledgerTestGov(3, ledgerTestSet(keyAccountRaw), 0),
 				ledgerTestGov(2, returnAccountRaw, 0),
+				ledgerTestGov(3, ledgerTestSet(keyAccountRaw), 0),
 			},
 		},
 		"malformed parameter change": {
@@ -764,6 +758,36 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 				[]any{3, []any{8, []any{4, []any{0, ledgerTestTxInWire(0x01, 2)}}}},
 			}}),
 		},
+		"no cost model": {
+			cause: &eras.NoCostModelError{
+				Language: 2,
+				Err:      lcommon.MissingCostModelError{Version: 2},
+			},
+			// UTXOS CollectErrors (1) holding NoCostModel (2) for PlutusV3.
+			expected: ledgerTestUtxo(0, []any{1, []any{[]any{2, 2}}}),
+		},
+		"no redeemer and no cost model": {
+			cause: &eras.CollectErrorsError{Errs: []error{
+				&eras.NoRedeemerError{
+					Tag:  lcommon.RedeemerTagMint,
+					Item: script[:],
+					Err: lcommon.MissingRedeemerForScriptError{
+						ScriptHash: lcommon.ScriptHash(script),
+						Tag:        lcommon.RedeemerTagMint,
+					},
+				},
+				&eras.NoCostModelError{
+					Language: 0,
+					Err:      lcommon.MissingCostModelError{Version: 0},
+				},
+			}},
+			// One CollectErrors list: NoRedeemer (0), then NoCostModel (2)
+			// for PlutusV1.
+			expected: ledgerTestUtxo(0, []any{1, []any{
+				[]any{0, []any{1, script[:]}},
+				[]any{2, 0},
+			}}),
+		},
 		"unspendable without datum hash": {
 			cause: &eras.UnspendableNoDatumHashError{
 				Inputs: []lcommon.TransactionInput{
@@ -820,6 +844,49 @@ func TestLocalTxSubmissionRejectReason_ConwayWitnessAndCollateralWire(
 			)
 		})
 	}
+}
+
+// A Plutus V1 or V2 spend of an output with no datum, beside a witness datum
+// nothing names, fails both datum checks of one UTXOW pass: the node reports
+// NotAllowedSupplementalDatums (12), then UnspendableUTxONoDatumHash (14).
+func TestLocalTxSubmissionRejectReason_ConwaySupplementalAndUnspendableWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	script := ledgerTestHash28(0x0e)
+	rejected := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x01}, 32))
+	input := ledgerTestTxIn(0x02, 0)
+	joined := errors.Join(
+		lcommon.MissingDatumForSpendingScriptError{
+			ScriptHash: lcommon.ScriptHash(script),
+			Input:      input,
+		},
+		lcommon.NotAllowedSupplementalDatumsError{
+			DatumHashes: []lcommon.Blake2b256{rejected},
+		},
+	)
+	cause := &eras.UnspendableNoDatumHashError{
+		Inputs: []lcommon.TransactionInput{input},
+		Err: &eras.SupplementalDatumsError{
+			Acceptable: []lcommon.Blake2b256{},
+			Err:        joined,
+		},
+	}
+	assert.Equal(
+		t,
+		ledgerTestExpectedWire(
+			t,
+			ledgerTestUtxow(
+				12,
+				ledgerTestSet(rejected[:]),
+				cbor.Tag{Number: 258, Content: []any{}},
+			),
+			ledgerTestUtxow(14, ledgerTestSet(ledgerTestTxInWire(0x02, 0))),
+		),
+		ledgerTestRejectionWire(t, fmt.Errorf(
+			"conway utxo validation rule 30: %w", cause,
+		)),
+	)
 }
 
 // UTXOS reports a script context that cannot be built as CollectErrors (1)

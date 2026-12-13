@@ -383,46 +383,52 @@ func BlockDeleteTxn(txn *Txn, block models.Block) error {
 }
 
 // tombstoneBlockTxn expires retained block content and updates the maintained
-// block inventory in the same blob transaction.
+// block inventory in the same blob transaction. It reports whether a retained
+// body was replaced: an already expired or absent body, which a wrapping
+// store such as an archive proxy can still serve, was counted out of the
+// inventory before and is not counted again.
 func (d *Database) tombstoneBlockTxn(
 	txn *Txn,
 	slot uint64,
 	hash []byte,
-) error {
+) (bool, error) {
 	if txn == nil || txn.Blob() == nil {
-		return types.ErrNilTxn
+		return false, types.ErrNilTxn
 	}
 	store := txn.BlobStore()
 	if store == nil {
-		return types.ErrBlobStoreUnavailable
+		return false, types.ErrBlobStoreUnavailable
 	}
 	if err := txn.holdBlockInventory(); err != nil {
-		return err
+		return false, err
 	}
 	existing, existingErr := rawBlobStore(store).Get(
 		txn.Blob(), types.BlockBlobKey(slot, hash),
 	)
-	retained := existingErr == nil
 	if existingErr != nil &&
 		!errors.Is(existingErr, types.ErrBlobKeyNotFound) &&
 		!errors.Is(existingErr, types.ErrHistoryExpired) {
-		return fmt.Errorf("check tombstoned block for inventory: %w", existingErr)
+		return false, fmt.Errorf(
+			"check tombstoned block for inventory: %w", existingErr,
+		)
 	}
+	// The raw read returns an expiry marker as a value.
+	retained := existingErr == nil && !types.IsBlockTombstone(existing)
 	if retained && types.IsImmutableMarker(existing) {
 		// A promoted body lives in the chunk files; overwriting its marker
 		// would orphan those bytes and lose the block.
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"%w: block at slot %d is stored in the ImmutableDB",
 			ErrRollbackBelowImmutableTip, slot,
 		)
 	}
 	if err := store.TombstoneBlock(txn.Blob(), slot, hash); err != nil {
-		return err
+		return false, err
 	}
 	if retained {
-		return removeRetainedBlock(store, txn, slot, hash)
+		return true, removeRetainedBlock(store, txn, slot, hash)
 	}
-	return nil
+	return false, nil
 }
 
 func BlockByPoint(
@@ -572,7 +578,10 @@ func BlockParentPointTxn(
 		if !errors.Is(err, types.ErrBlobKeyNotFound) {
 			return ocommon.Point{}, false, err
 		}
-		if _, belowErr := BlockBeforeSlotTxn(txn, point.Slot); errors.Is(
+		// The probe reads no body, so an expired block below still counts.
+		if _, belowErr := RetainedBlockBeforeSlotTxn(
+			txn, point.Slot,
+		); errors.Is(
 			belowErr, models.ErrBlockNotFound,
 		) {
 			return ocommon.Point{}, false, nil
@@ -1537,6 +1546,48 @@ func BlockURL(
 }
 
 func blockByKey(txn *Txn, blockKey []byte) (models.Block, error) {
+	return readBlockByKey(txn, blockKey, false)
+}
+
+// retainedBlockByKey is blockByKey for callers that read only the slot, hash,
+// number, type, and previous hash. A block whose body history expiry has
+// removed is returned from its retained metadata with an empty Cbor instead of
+// failing with types.ErrHistoryExpired. An expired synthetic blob keeps its ID
+// 0, so callers skip it as they skip an unexpired one; an expired entry whose
+// metadata is missing still fails, since nothing identifies it. It reads local
+// data only, so an archive proxy is never asked for a body the caller will not
+// use.
+func retainedBlockByKey(txn *Txn, blockKey []byte) (models.Block, error) {
+	return readBlockByKey(txn, blockKey, true)
+}
+
+// syntheticBlockMetadataExists reports whether blockKey has a stored metadata
+// entry with ID 0, which SetGenesisCbor writes for a synthetic blob. A real
+// block's metadata always carries its block index, which is never 0.
+func syntheticBlockMetadataExists(
+	store blob.BlobStore,
+	txn *Txn,
+	blockKey []byte,
+) (bool, error) {
+	raw, err := store.Get(txn.Blob(), types.BlockBlobMetadataKey(blockKey))
+	if err != nil {
+		if errors.Is(err, types.ErrBlobKeyNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read block metadata: %w", err)
+	}
+	var metadata types.BlockMetadata
+	if _, err := cbor.Decode(raw, &metadata); err != nil {
+		return false, fmt.Errorf("decode block metadata: %w", err)
+	}
+	return metadata.ID == 0, nil
+}
+
+func readBlockByKey(
+	txn *Txn,
+	blockKey []byte,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -1549,16 +1600,44 @@ func blockByKey(txn *Txn, blockKey []byte) (models.Block, error) {
 			"parsing block key: %w", err,
 		)
 	}
-	blob := txn.BlobStore()
-	if blob == nil {
+	store := txn.BlobStore()
+	if store == nil {
 		return models.Block{}, types.ErrBlobStoreUnavailable
 	}
-	cborData, metadata, err := blob.GetBlock(txn.Blob(), point.Slot, point.Hash)
+	var (
+		cborData []byte
+		metadata types.BlockMetadata
+	)
+	if reader, ok := store.(blob.LocalBlockReader); ok && retained {
+		cborData, metadata, err = reader.GetBlockLocal(
+			txn.Blob(), point.Slot, point.Hash,
+		)
+	} else {
+		cborData, metadata, err = store.GetBlock(
+			txn.Blob(), point.Slot, point.Hash,
+		)
+	}
 	if err != nil {
 		if errors.Is(err, types.ErrBlobKeyNotFound) {
 			return models.Block{}, models.ErrBlockNotFound
 		}
-		return models.Block{}, err
+		if !retained || !errors.Is(err, types.ErrHistoryExpired) {
+			return models.Block{}, err
+		}
+		if metadata.ID == 0 {
+			// A synthetic blob stores metadata with ID 0; a tombstone whose
+			// metadata is missing reads back the same zero metadata.
+			synthetic, mdErr := syntheticBlockMetadataExists(
+				store, txn, blockKey,
+			)
+			if mdErr != nil {
+				return models.Block{}, mdErr
+			}
+			if !synthetic {
+				return models.Block{}, err
+			}
+		}
+		cborData = nil
 	}
 	ret := models.Block{
 		Slot:     point.Slot,
@@ -1865,6 +1944,24 @@ func (d *Database) BlockByIndex(
 	return blockByKey(txn, blockKey)
 }
 
+// RetainedBlockByIndex is BlockByIndex for callers that read only the slot,
+// hash, number, type, and previous hash: a block whose body history expiry has
+// removed is returned from its retained metadata with an empty Cbor.
+func (d *Database) RetainedBlockByIndex(
+	blockIndex uint64,
+	txn *Txn,
+) (models.Block, error) {
+	if txn == nil {
+		txn = d.BlobTxn(false)
+		defer txn.Rollback() //nolint:errcheck
+	}
+	blockKey, err := d.blockKeyByIndex(blockIndex, txn)
+	if err != nil {
+		return models.Block{}, err
+	}
+	return retainedBlockByKey(txn, blockKey)
+}
+
 // BlockAtOrAfterIndex returns the first block whose chain index is greater
 // than or equal to blockIndex. It seeks the ordered block-index keys so sparse
 // imported chains do not require one lookup and transaction per missing index.
@@ -2083,6 +2180,43 @@ func BlockBeforeSlot(
 }
 
 func BlockBeforeSlotTxn(txn *Txn, slotNumber uint64) (models.Block, error) {
+	return blockBeforeSlotTxn(txn, slotNumber, false)
+}
+
+// RetainedBlockBeforeSlot is BlockBeforeSlot for callers that read only the
+// slot, hash, number, type, and previous hash. A block whose body history
+// expiry has removed is returned from its retained metadata with an empty Cbor
+// instead of failing with types.ErrHistoryExpired. Callers that read the body
+// must use BlockBeforeSlot.
+func RetainedBlockBeforeSlot(
+	ctx context.Context,
+	db *Database,
+	slotNumber uint64,
+) (models.Block, error) {
+	var ret models.Block
+	txn := db.Transaction(ctx, false)
+	err := txn.Do(func(txn *Txn) error {
+		var err error
+		ret, err = RetainedBlockBeforeSlotTxn(txn, slotNumber)
+		return err
+	})
+	return ret, err
+}
+
+// RetainedBlockBeforeSlotTxn is RetainedBlockBeforeSlot inside the caller's
+// transaction.
+func RetainedBlockBeforeSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+) (models.Block, error) {
+	return blockBeforeSlotTxn(txn, slotNumber, true)
+}
+
+func blockBeforeSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -2128,7 +2262,13 @@ func BlockBeforeSlotTxn(txn *Txn, slotNumber uint64) (models.Block, error) {
 		if strings.HasSuffix(string(k), types.BlockBlobMetadataKeySuffix) {
 			continue
 		}
-		blk, blkErr := blockByKey(txn, k)
+		var blk models.Block
+		var blkErr error
+		if retained {
+			blk, blkErr = retainedBlockByKey(txn, k)
+		} else {
+			blk, blkErr = blockByKey(txn, k)
+		}
 		if blkErr != nil {
 			return models.Block{}, blkErr
 		}
@@ -2174,6 +2314,28 @@ func FirstBlockAtOrAfterSlotTxn(
 	txn *Txn,
 	slotNumber uint64,
 ) (models.Block, error) {
+	return firstBlockAtOrAfterSlotTxn(txn, slotNumber, false)
+}
+
+// RetainedFirstBlockAtOrAfterSlotTxn is FirstBlockAtOrAfterSlotTxn for callers
+// that read only the slot, hash, number, type, and previous hash. A block whose
+// body history expiry has removed is returned from its retained metadata with
+// an empty Cbor instead of failing with types.ErrHistoryExpired, so the answer
+// is the one a node that keeps every body gives. A tombstoned synthetic blob is
+// skipped as an unexpired one is; a tombstone whose metadata is missing still
+// fails. Callers that read the body must use FirstBlockAtOrAfterSlotTxn.
+func RetainedFirstBlockAtOrAfterSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+) (models.Block, error) {
+	return firstBlockAtOrAfterSlotTxn(txn, slotNumber, true)
+}
+
+func firstBlockAtOrAfterSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -2204,7 +2366,13 @@ func FirstBlockAtOrAfterSlotTxn(
 			strings.HasSuffix(string(k), types.BlockBlobMetadataKeySuffix) {
 			continue
 		}
-		blk, err := blockByKey(txn, k)
+		var blk models.Block
+		var err error
+		if retained {
+			blk, err = retainedBlockByKey(txn, k)
+		} else {
+			blk, err = blockByKey(txn, k)
+		}
 		if err != nil {
 			return models.Block{}, err
 		}

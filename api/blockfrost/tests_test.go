@@ -1620,6 +1620,44 @@ func TestHandleLatestEpochParams_ByronEraNotFound(t *testing.T) {
 	assert.Equal(t, "Not Found", resp["error"])
 }
 
+// encodedParamsNode is a node that serves the latest parameters from a
+// prepared body.
+type encodedParamsNode struct {
+	*mockNode
+	body []byte
+	err  error
+}
+
+func (n *encodedParamsNode) LatestProtocolParamsJSON() ([]byte, error) {
+	return n.body, n.err
+}
+
+func TestHandleLatestEpochParams_ServesPreparedBody(t *testing.T) {
+	t.Parallel()
+
+	node := &encodedParamsNode{
+		// CurrentProtocolParams fails, so only the prepared body can answer.
+		mockNode: &mockNode{paramsErr: assert.AnError},
+		body:     []byte("{\"epoch\":7}\n"),
+	}
+	b := newTestBlockfrost(node)
+	w := httptest.NewRecorder()
+	b.handleLatestEpochParams(w, httptest.NewRequest(
+		http.MethodGet, "/api/v0/epochs/latest/parameters", nil,
+	))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assert.Equal(t, "{\"epoch\":7}\n", w.Body.String())
+
+	node.body, node.err = nil, ErrProtocolParamsUnavailable
+	w = httptest.NewRecorder()
+	b.handleLatestEpochParams(w, httptest.NewRequest(
+		http.MethodGet, "/api/v0/epochs/latest/parameters", nil,
+	))
+	assert.Equal(t, http.StatusNotFound, w.Code)
+}
+
 // TestHandleLatestEpochParams_OtherErrorsStillInternal keeps the Byron carve-
 // out narrow: a genuine conversion or storage failure must still be a 500.
 func TestHandleLatestEpochParams_OtherErrorsStillInternal(t *testing.T) {
@@ -2016,6 +2054,16 @@ func TestHandleEpochParams_ByronEpochNotFoundNotLoggedAsError(t *testing.T) {
 			b.handleEpochParams(w, req)
 
 			assert.Equal(t, http.StatusNotFound, w.Code)
+			var resp ErrorResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			assert.Equal(t, "Not Found", resp.Error)
+			// Blockfrost answers a Byron epoch with its generic not-found
+			// body, the same as an epoch it does not hold.
+			assert.Equal(
+				t,
+				"The requested component has not been found.",
+				resp.Message,
+			)
 			assert.NotContains(
 				t,
 				buf.String(),

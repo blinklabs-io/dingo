@@ -235,22 +235,13 @@ func ValidateTxConway(
 		if detail == nil {
 			continue
 		}
-		rank := conwayRuleRank(validationRule.index)
-		if _, ok := errors.AsType[*TranslationError](detail); ok {
+		rank := conwayFailureRank(validationRule.index, detail)
+		if _, ok := collectAppliedFailureOf(detail); ok {
 			rank = collectErrorsRank()
 		}
-		failures = append(failures, rankedRuleFailure{
-			rank: rank,
-			err: fmt.Errorf(
-				"conway utxo validation rule %d: %w",
-				validationRule.index,
-				proposalDetail(
-					detail,
-					validationRule.validationFunc,
-					tx, slot, ls, pp,
-				),
-			),
-		})
+		failures = append(failures, conwayRuleFailures(
+			rank, validationRule, err, detail, tx, slot, ls, pp,
+		)...)
 	}
 	failures = missingRedeemerFailures(failures)
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
@@ -1442,6 +1433,8 @@ func evaluateConwayPlutusScript(
 	if restrictive {
 		evalBudget = pp.MaxTxExUnits
 	}
+	// Restrictive validation runs under the background context, so only an
+	// evaluation records its scripts' traces into a ScriptTraces.
 	machineCtx := context.Background()
 	if !restrictive {
 		machineCtx = evaluationContext(txInfos.ls)
@@ -1480,11 +1473,16 @@ func evaluateConwayPlutusScript(
 				fmt.Errorf("build evaluation context: %w", err),
 			)
 		}
-		usedBudget, err := s.EvaluateContext(
+		usedBudget, logs, err := s.EvaluateContextWithLogs(
 			machineCtx,
 			ctx.ToPlutusData(),
 			evalBudget,
 			evalContext,
+		)
+		RecordScriptTraces(
+			machineCtx,
+			lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+			logs,
 		)
 		if err != nil {
 			return usedBudget, newPlutusExecutionFailure(
@@ -1547,13 +1545,18 @@ func evaluateConwayPlutusScript(
 				fmt.Errorf("build evaluation context: %w", err),
 			)
 		}
-		usedBudget, err := s.EvaluateContext(
+		usedBudget, logs, err := s.EvaluateContextWithLogs(
 			machineCtx,
 			datum,
 			redeemer.Data,
 			ctx.ToPlutusData(),
 			evalBudget,
 			evalContext,
+		)
+		RecordScriptTraces(
+			machineCtx,
+			lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+			logs,
 		)
 		if err != nil {
 			return usedBudget, newPlutusExecutionFailure(
@@ -1606,13 +1609,18 @@ func evaluateConwayPlutusScript(
 				fmt.Errorf("build evaluation context: %w", err),
 			)
 		}
-		usedBudget, err := s.EvaluateContext(
+		usedBudget, logs, err := s.EvaluateContextWithLogs(
 			machineCtx,
 			datum,
 			redeemer.Data,
 			ctx.ToPlutusData(),
 			evalBudget,
 			evalContext,
+		)
+		RecordScriptTraces(
+			machineCtx,
+			lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+			logs,
 		)
 		if err != nil {
 			return usedBudget, newPlutusExecutionFailure(

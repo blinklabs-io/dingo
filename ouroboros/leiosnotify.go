@@ -3683,6 +3683,10 @@ func (o *Ouroboros) subscribeLeiosAnnouncementRetries() {
 	}
 	o.subscribeTracked(chain.ChainUpdateEventType, retry)
 	o.subscribeTracked(event.EpochTransitionEventType, retry)
+	// Losing this notification can strand a closure that preceded admission.
+	o.subscribeTrackedLossless(
+		event.LeiosVotingRoundChangedEventType, retry,
+	)
 	// An endorser block validates once its announcing block is the applied
 	// ledger tip, which these triggers can precede. The ledger notifies
 	// through LedgerStateConfig.LeiosAnnouncementAtTip after that apply

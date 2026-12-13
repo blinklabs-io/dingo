@@ -32,13 +32,31 @@ type session struct {
 	// different protocols' requests independently.
 	protocols map[string]string
 	release   func()
+	// admit runs on a WebSocket's reader before a request joins its
+	// protocol's queue; a fault answers the request at once, ahead of any
+	// queued one, and the method does not run. finished runs when a request
+	// admitted this way has been answered.
+	admit    func(method string) *rpcError
+	finished func(method string)
+	// websocketOnly names the methods that keep state between requests. An
+	// HTTP POST ends its session with the response, so these are not served
+	// over HTTP rather than reporting state the next request would not find.
+	websocketOnly []string
 }
 
-// protocolOf returns the mini-protocol of the method a request names, or ""
-// for an unknown method or a malformed request.
-func (s session) protocolOf(body []byte) string {
-	// Read the key as resolve does: a struct field would also match "METHOD"
-	// and so route a request to a different lane than the one dispatch runs.
+// forHTTP removes the methods that need a connection to keep their state.
+func (s session) forHTTP() session {
+	for _, name := range s.websocketOnly {
+		delete(s.methods, name)
+		delete(s.protocols, name)
+	}
+	return s
+}
+
+// requestMethod returns the method a request names, or "" for a malformed
+// request. It reads the key as resolve does: a struct field would also match
+// "METHOD" and so route a request to a different lane than dispatch runs.
+func requestMethod(body []byte) string {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(body, &fields) != nil {
 		return ""
@@ -47,7 +65,33 @@ func (s session) protocolOf(body []byte) string {
 	if json.Unmarshal(fields["method"], &method) != nil {
 		return ""
 	}
-	return s.protocols[method]
+	return method
+}
+
+// wellFormed reports whether body is a request dispatch would run: it names a
+// known method and carries a valid envelope.
+func (s session) wellFormed(body []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return false
+	}
+	_, fault := s.resolve(fields)
+	return fault == nil
+}
+
+// refuse answers a request with fault without running it.
+func refuse(body []byte, method string, fault *rpcError) []byte {
+	id := json.RawMessage("null")
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) == nil {
+		if value, ok := fields["id"]; ok {
+			id = value
+		}
+	}
+	wire, _ := encodeResponse(
+		envelope{JSONRPC: "2.0", Method: method, Error: fault}, id,
+	)
+	return wire
 }
 
 // Error lets a method's helpers return an rpcError through the error
@@ -128,6 +172,9 @@ func (s session) resolve(
 		return "", invalidRequest(
 			"unknown method in 'method' (beware names are case-sensitive)",
 		)
+	}
+	if _, ok := fields["jsonrpc"]; !ok {
+		return "", invalidRequest("missing required field 'jsonrpc'")
 	}
 	var version string
 	if json.Unmarshal(fields["jsonrpc"], &version) != nil || version != "2.0" {

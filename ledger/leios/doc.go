@@ -38,7 +38,11 @@
 // Multiple configured keys may still vote for distinct seats of the same
 // announcement.
 //
-// All state is in-memory: the committee is a pure function of the persisted
-// stake snapshots and is recomputed on demand; votes live in a TTL-bounded
-// store.
+// Committees are recomputed from persisted stake snapshots; collected votes
+// live in a TTL-bounded memory store. A configured LocalVoteSafetyStore
+// additionally reserves a durable floor before local signing. Its history
+// belongs to a network genesis and BLS credential and survives rollback and
+// manager
+// reconstruction; persistence failure prevents local signing when configured.
+// Node composition configures a store; nil is the in-memory test seam.
 package leios

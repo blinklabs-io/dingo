@@ -33,6 +33,9 @@ const (
 	txIndexBackfillFixedLen   = 1 + 1 + 8 + 8 + 1
 	txIndexBackfillLineageLen = 8 + 8 + hashLen
 	txIndexBackfillResetBatch = 256
+	// txIndexBackfillSweepRetries bounds the retries of a sweep batch that
+	// conflicts with a concurrent backfill merge.
+	txIndexBackfillSweepRetries = 8
 )
 
 // ErrTxIndexBackfillConflict reports a historical transaction whose stored
@@ -40,6 +43,37 @@ const (
 var ErrTxIndexBackfillConflict = errors.New(
 	"badgerutxo: transaction index backfill conflicts with an existing row",
 )
+
+// ErrTxIndexBackfillStale reports a backfill merge that wrote nothing
+// because a rollback ran, or a concurrent write committed, after the caller
+// read its block. The block may no longer be one the ledger applied; the
+// caller reads it again.
+var ErrTxIndexBackfillStale = errors.New(
+	"badgerutxo: the transaction index changed after the backfill read its block",
+)
+
+// TxIndexBackfillGuard is what a backfill reads before a block: the rollback
+// counter its merge must still find, and the tip, after which the ledger has
+// applied no block.
+type TxIndexBackfillGuard struct {
+	RollbackSeq uint64
+	Tip         ocommon.Point
+	HasTip      bool
+}
+
+// TxIndexBackfillGuard reads the rollback counter and the tip together.
+func (s *Store) TxIndexBackfillGuard() (TxIndexBackfillGuard, error) {
+	var g TxIndexBackfillGuard
+	err := s.view(func(txn *badger.Txn) error {
+		var err error
+		if g.RollbackSeq, err = readRollbackSeq(txn); err != nil {
+			return err
+		}
+		g.Tip, g.HasTip, err = readTip(txn)
+		return err
+	})
+	return g, err
+}
 
 // TxIndexBackfillLineage identifies the last canonical block committed by a
 // transaction-index backfill.
@@ -78,6 +112,13 @@ func txIndexBackfillOwnedKey(hash, value []byte) []byte {
 		binary.BigEndian.Uint64(value), value[TxIndexValueHeaderLen:],
 	)
 	return append(prefix, hash...)
+}
+
+// txIndexBackfillOwnedBlock returns the slot and block hash of a well-formed
+// ownership marker.
+func txIndexBackfillOwnedBlock(marker []byte) (uint64, []byte) {
+	rest := marker[len(txIndexBackfillOwnedPrefix):]
+	return binary.BigEndian.Uint64(rest), rest[8 : 8+hashLen]
 }
 
 func txIndexBackfillOwnedHash(marker []byte) ([]byte, error) {
@@ -268,9 +309,17 @@ func (s *Store) TxIndexBackfillProgress() (*TxIndexBackfillProgress, error) {
 // MergeTxIndexBackfill atomically merges historical rows and advances the
 // durable cursor. It preserves identical live rows and refuses a conflicting
 // location. Historical rows are outside the live rollback journal.
+//
+// rollbackSeq is the rollback counter (TxIndexBackfillGuard) the caller read
+// before it read the rows' block. When rows are given and the counter has
+// moved since, or a concurrent write conflicts, the merge writes nothing and
+// returns ErrTxIndexBackfillStale: the block may have been rolled back, and a
+// row for it would make the ledger skip an endorser block's transactions as
+// already applied when it applies a block certifying that endorser block.
 func (s *Store) MergeTxIndexBackfill(
 	rows []TxIndexBackfillRow,
 	progress TxIndexBackfillProgress,
+	rollbackSeq uint64,
 ) error {
 	if s.snap != nil {
 		return ErrSnapshotReadOnly
@@ -301,13 +350,24 @@ func (s *Store) MergeTxIndexBackfill(
 		}
 		seen[key] = row.Value
 	}
-	return s.update(func(txn *badger.Txn) error {
+	err = s.update(func(txn *badger.Txn) error {
 		old, err := readTxIndexBackfillProgress(txn)
 		if err != nil {
 			return err
 		}
 		if err := validateTxIndexBackfillAdvance(old, progress); err != nil {
 			return err
+		}
+		if len(seen) > 0 {
+			// Reading the counter in this transaction also makes a rollback
+			// that commits concurrently fail this merge with a conflict.
+			seq, err := readRollbackSeq(txn)
+			if err != nil {
+				return err
+			}
+			if seq != rollbackSeq {
+				return ErrTxIndexBackfillStale
+			}
 		}
 		for key := range seen {
 			row := TxIndexBackfillRow{Key: []byte(key), Value: seen[key]}
@@ -335,6 +395,10 @@ func (s *Store) MergeTxIndexBackfill(
 		}
 		return txn.Set(txIndexBackfillKey, encodedProgress)
 	})
+	if errors.Is(err, badger.ErrConflict) {
+		return fmt.Errorf("%w: %w", ErrTxIndexBackfillStale, err)
+	}
+	return err
 }
 
 // ResetTxIndexBackfill clears durable readiness, then deletes only rows the
@@ -472,4 +536,110 @@ func expireTxIndexBackfillBlock(txn *badger.Txn, point ocommon.Point) error {
 		}
 	}
 	return nil
+}
+
+// sweepTxIndexBackfillAboveTip deletes the backfill rows of blocks the ledger
+// has not applied: those after the tip, and those at the tip's slot under
+// another hash. Live apply writes no such row. A backfill merge can, for a
+// block of a fork the chain switched to before the ledger rolled back to it,
+// and the ledger would then skip that block's endorser-block transactions as
+// already applied. A rollback runs this once its tip has moved back, and a
+// store resumes it after a crash. A row live apply has since replaced loses
+// only its ownership marker.
+func (s *Store) sweepTxIndexBackfillAboveTip() error {
+	for {
+		var (
+			swept int
+			err   error
+		)
+		for range txIndexBackfillSweepRetries {
+			swept, err = s.sweepTxIndexBackfillBatch()
+			if !errors.Is(err, badger.ErrConflict) {
+				break
+			}
+		}
+		if err != nil {
+			return fmt.Errorf(
+				"badgerutxo: remove backfill rows above the tip: %w", err,
+			)
+		}
+		if swept < txIndexBackfillResetBatch {
+			return nil
+		}
+	}
+}
+
+func (s *Store) sweepTxIndexBackfillBatch() (int, error) {
+	// A read first keeps the common case, nothing to remove, free of writes.
+	var pending bool
+	if err := s.view(func(txn *badger.Txn) error {
+		markers, err := txIndexBackfillMarkersAboveTip(txn, 1)
+		pending = len(markers) > 0
+		return err
+	}); err != nil || !pending {
+		return 0, err
+	}
+	var swept int
+	err := s.update(func(txn *badger.Txn) error {
+		markers, err := txIndexBackfillMarkersAboveTip(
+			txn, txIndexBackfillResetBatch,
+		)
+		if err != nil {
+			return err
+		}
+		for _, marker := range markers {
+			hash, _ := txIndexBackfillOwnedHash(marker)
+			slot, blockHash := txIndexBackfillOwnedBlock(marker)
+			rowKey := TxIndexKey(hash)
+			value, found, err := getRow(txn, rowKey)
+			if err != nil {
+				return err
+			}
+			if found && len(value) == TxIndexValueHeaderLen+hashLen &&
+				binary.BigEndian.Uint64(value) == slot &&
+				bytes.Equal(value[TxIndexValueHeaderLen:], blockHash) {
+				if err := txn.Delete(rowKey); err != nil {
+					return err
+				}
+			}
+			if err := txn.Delete(marker); err != nil {
+				return err
+			}
+		}
+		swept = len(markers)
+		return nil
+	})
+	return swept, err
+}
+
+// txIndexBackfillMarkersAboveTip returns up to limit ownership markers of
+// blocks after the tip or at its slot under another hash.
+func txIndexBackfillMarkersAboveTip(
+	txn *badger.Txn, limit int,
+) ([][]byte, error) {
+	tip, ok, err := readTip(txn)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var markers [][]byte
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = txIndexBackfillOwnedPrefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	start := binary.BigEndian.AppendUint64(
+		bytes.Clone(txIndexBackfillOwnedPrefix), tip.Slot,
+	)
+	for it.Seek(start); it.Valid() && len(markers) < limit; it.Next() {
+		marker := it.Item().KeyCopy(nil)
+		if _, err := txIndexBackfillOwnedHash(marker); err != nil {
+			return nil, err
+		}
+		slot, blockHash := txIndexBackfillOwnedBlock(marker)
+		if slot == tip.Slot && bytes.Equal(blockHash, tip.Hash) {
+			continue
+		}
+		markers = append(markers, marker)
+	}
+	return markers, nil
 }

@@ -399,7 +399,7 @@ func TestValidateTxParameterChangeDijkstraDomains(t *testing.T) {
 		{
 			"tag47-negative",
 			map[uint]any{ppuKeyMaxEBExUnits: exUnits(-1, 0)},
-			"cannot unmarshal negative integer",
+			"execution units must be an unsigned integer",
 			true,
 		},
 		{
@@ -429,13 +429,13 @@ func TestValidateTxParameterChangeDijkstraDomains(t *testing.T) {
 		{
 			"tag20-negative",
 			map[uint]any{20: exUnits(-1, 0)},
-			"cannot unmarshal negative integer",
+			"execution units must be an unsigned integer",
 			true,
 		},
 		{
 			"tag21-negative",
 			map[uint]any{21: exUnits(0, -1)},
-			"cannot unmarshal negative integer",
+			"execution units must be an unsigned integer",
 			true,
 		},
 		{

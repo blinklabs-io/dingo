@@ -1341,7 +1341,7 @@ func TestUntickedPoolRegistrationUsesContextAtBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, registrations, 1)
 	require.Equal(t, uint64(990), registrations[0].AddedSlot, "key age resolves in the unticked epoch")
-	registrations, err = db.Metadata().GetPoolRegistrationsAtSlot([]lcommon.PoolKeyHash{pool}, 999, nil)
+	registrations, err = db.Metadata().GetPoolRegistrationsAppliedAtSlot([]lcommon.PoolKeyHash{pool}, 999, math.MaxUint64, nil)
 	require.NoError(t, err)
 	require.Len(t, registrations, 1)
 	require.Equal(t, uint64(990), registrations[0].AddedSlot)

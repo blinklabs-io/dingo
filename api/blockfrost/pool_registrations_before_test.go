@@ -15,11 +15,15 @@
 package blockfrost
 
 import (
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	gcbor "github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,11 +60,11 @@ func TestPoolRegistrationsBeforeReadsStoreHistory(t *testing.T) {
 	latest, err := db.GetPool(t.Context(), operator, true, txn)
 	require.NoError(t, err)
 
-	update, err := poolRegistrationsBefore(db, txn, latest, operator, 500)
+	update, err := poolRegistrationsBefore(db, txn, latest, operator, 500, 500)
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), poolRegistrationActiveEpoch(update, 500, 5))
 
-	first, err := poolRegistrationsBefore(db, txn, latest, operator, 10)
+	first, err := poolRegistrationsBefore(db, txn, latest, operator, 10, 10)
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), poolRegistrationActiveEpoch(first, 10, 1))
 }
@@ -109,7 +113,9 @@ func TestPoolRegistrationsBeforeReadsEarlierRetirement(t *testing.T) {
 	latest, err := db.GetPool(t.Context(), operator, true, txn)
 	require.NoError(t, err)
 
-	registration, err := poolRegistrationsBefore(db, txn, latest, operator, 500)
+	registration, err := poolRegistrationsBefore(
+		db, txn, latest, operator, 500, 500,
+	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), poolRegistrationActiveEpoch(registration, 500, 5))
 }
@@ -142,8 +148,10 @@ func TestPoolCertificateSlotUsesClosureContext(t *testing.T) {
 }
 
 // A certified closure's retirement takes effect at the closure's ledger
-// context slot. Applied after a later registration but effective before it,
-// it still ends the registration that one follows.
+// context slot. Effective before a later registration and applied by the
+// registration's own transaction, it ends the registration that one follows;
+// applied after that transaction, it was not in the ledger when the
+// registration applied.
 func TestPoolRegistrationsBeforeReadsClosureRetirementAtContextSlot(t *testing.T) {
 	t.Parallel()
 	fx := newEpochFixture(t)
@@ -194,7 +202,78 @@ func TestPoolRegistrationsBeforeReadsClosureRetirementAtContextSlot(t *testing.T
 	latest, err := db.GetPool(t.Context(), operator, true, txn)
 	require.NoError(t, err)
 
-	registration, err := poolRegistrationsBefore(db, txn, latest, operator, 500)
+	registration, err := poolRegistrationsBefore(
+		db, txn, latest, operator, 500, 700,
+	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), poolRegistrationActiveEpoch(registration, 500, 5))
+
+	registration, err = poolRegistrationsBefore(
+		db, txn, latest, operator, 500, 500,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(8), poolRegistrationActiveEpoch(registration, 500, 5))
+}
+
+// A certified closure's registration takes effect at the closure's ledger
+// context slot. Effective before a pool's first registration but applied
+// after that registration's transaction, it was not in the ledger when the
+// registration applied, so it does not make it an update.
+func TestPoolRegistrationsBeforeSkipsClosureRegistrationAppliedLater(
+	t *testing.T,
+) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	db := fx.adapter.db()
+	pool := &models.Pool{
+		PoolKeyHash:   fx.poolA,
+		VrfKeyHash:    bytes32of(32, 0x77),
+		RewardAccount: bytes32of(28, 0x66),
+		Pledge:        types.Uint64(1),
+		Cost:          types.Uint64(2),
+	}
+	require.NoError(t, db.Metadata().ImportPool(pool, &models.PoolRegistration{
+		PoolKeyHash:   fx.poolA,
+		VrfKeyHash:    pool.VrfKeyHash,
+		RewardAccount: pool.RewardAccount,
+		Pledge:        pool.Pledge,
+		Cost:          pool.Cost,
+		AddedSlot:     500,
+	}, nil))
+	operator := lcommon.PoolKeyHash(lcommon.NewBlake2b224(fx.poolA))
+	closureHash := fill32(0x5e)
+	closure := mockledger.NewTransactionBuilder().WithCertificates(
+		&lcommon.PoolRegistrationCertificate{
+			CertType: uint(lcommon.CertificateTypePoolRegistration),
+			Operator: operator,
+			VrfKeyHash: lcommon.VrfKeyHash(
+				lcommon.NewBlake2b256(pool.VrfKeyHash),
+			),
+			Pledge: 1,
+			Cost:   2,
+			Margin: gcbor.Rat{Rat: big.NewRat(1, 100)},
+			RewardAccount: lcommon.AddrKeyHash(
+				lcommon.NewBlake2b224(pool.RewardAccount),
+			),
+		},
+	)
+	closure.WithId(closureHash)
+	closure.WithValid(true)
+	require.NoError(t, db.Metadata().SetTransactionLeiosClosureInContext(
+		closure, ocommon.Point{Slot: 700, Hash: closureHash}, 0,
+		map[int]uint64{0: 500}, true, 100, nil, 0,
+	))
+
+	txn := db.Transaction(t.Context(), false)
+	defer txn.Release()
+	latest, err := db.GetPool(t.Context(), operator, true, txn)
+	require.NoError(t, err)
+
+	first, err := poolRegistrationsBefore(db, txn, latest, operator, 500, 500)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), poolRegistrationActiveEpoch(first, 500, 5))
+
+	update, err := poolRegistrationsBefore(db, txn, latest, operator, 500, 700)
+	require.NoError(t, err)
+	require.Equal(t, uint64(8), poolRegistrationActiveEpoch(update, 500, 5))
 }

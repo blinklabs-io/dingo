@@ -85,10 +85,11 @@ func (ls *LedgerState) queryShelleyPoolState(
 		return nil, errEpochNotResolved(at)
 	}
 	slot := tip.Point.Slot
+	ldb := ls.ledgerDBContext(ctx)
 
 	var keyHashes []lcommon.PoolKeyHash
 	if all {
-		active, err := ls.ledgerDB().GetActivePoolKeyHashesAtSlot(slot, txn)
+		active, err := ldb.GetActivePoolKeyHashesAtSlot(slot, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -124,7 +125,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
 
-	effective, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+	effective, err := ldb.GetPoolRegistrationsAppliedEffectiveForEpoch(
 		keyHashes,
 		epoch.StartSlot,
 		epoch.EpochId,
@@ -143,7 +144,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 			lcommon.NewBlake2b224(effective[i].PoolKeyHash),
 		))
 	}
-	latest, err := ls.ledgerDB().GetPoolRegistrationsAtSlot(
+	latest, err := ldb.GetPoolRegistrationsAtSlot(
 		registered,
 		slot,
 		txn,
@@ -155,7 +156,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	for i := range latest {
 		latestByPool[string(latest[i].PoolKeyHash)] = &latest[i]
 	}
-	held, err := ls.ledgerDB().GetPoolDepositsHeldAtSlot(
+	held, err := ldb.GetPoolDepositsHeldAtSlot(
 		registered,
 		slot,
 		txn,
@@ -163,7 +164,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	if err != nil {
 		return nil, err
 	}
-	retiringRows, err := ls.ledgerDB().GetRetiringPoolsAtSlot(
+	retiringRows, err := ldb.GetRetiringPoolsAtSlot(
 		epoch.EpochId,
 		slot,
 		txn,

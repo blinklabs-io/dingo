@@ -824,9 +824,6 @@ func encodeCertificateFailure(
 	if e, ok := asValue[shelley.VrfKeyHashAlreadyRegisteredError](err); ok {
 		return vrfKeyAlreadyRegistered(e.PoolKeyHash, e.VrfKeyHash), true
 	}
-	if e, ok := asValue[conway.DuplicateVrfKeyError](err); ok {
-		return vrfKeyAlreadyRegistered(e.NewPoolId, e.VrfKeyHash), true
-	}
 	return submitFailure{}, false
 }
 

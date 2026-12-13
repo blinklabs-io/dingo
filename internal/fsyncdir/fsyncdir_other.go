@@ -41,3 +41,9 @@ func Sync(path string) error {
 	}
 	return nil
 }
+
+// SyncStrict confirms directory-entry durability or returns an error. On
+// platforms without a best-effort Sync fallback it has identical behavior.
+func SyncStrict(path string) error {
+	return Sync(path)
+}

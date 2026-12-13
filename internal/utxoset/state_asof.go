@@ -16,6 +16,7 @@ package utxoset
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 
@@ -136,15 +137,18 @@ func (s *Set) DRepDepositsAt(
 }
 
 // PoolStatesAt calls fn with every registered pool's state as a rollback to
-// slot would leave it.
+// slot would leave it. It returns ctx's error once ctx is done, checking
+// during its walk of the state journal.
 func (s *Set) PoolStatesAt(
+	ctx context.Context,
 	slot uint64,
 	fn func(*ledger.PoolState) error,
 ) error {
-	return s.store.RowsAt(
-		[]byte{badgerutxo.PoolTag},
+	return s.store.RowsAtPrefixes(
+		ctx,
+		[][]byte{{badgerutxo.PoolTag}},
 		slot,
-		func(k, v []byte) error {
+		func(_ int, k, v []byte) error {
 			st, err := decodePoolState(k[1:], v)
 			if err != nil {
 				return err

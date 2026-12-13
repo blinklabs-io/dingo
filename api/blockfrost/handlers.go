@@ -285,7 +285,16 @@ func (b *Blockfrost) handleLatestEpochParams(
 	w http.ResponseWriter,
 	_ *http.Request,
 ) {
-	info, err := b.node.CurrentProtocolParams()
+	var (
+		info ProtocolParamsInfo
+		body []byte
+		err  error
+	)
+	if encoder, ok := b.node.(latestProtocolParamsEncoder); ok {
+		body, err = encoder.LatestProtocolParamsJSON()
+	} else {
+		info, err = b.node.CurrentProtocolParams()
+	}
 	if err != nil {
 		// A Byron prefix carries no protocol parameters, which is an
 		// expected stage of a from-genesis sync rather than a node fault.
@@ -317,7 +326,21 @@ func (b *Blockfrost) handleLatestEpochParams(
 		)
 		return
 	}
+	if body != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(body); err != nil {
+			b.logger.Error("failed to write protocol params", "error", err)
+		}
+		return
+	}
 	writeJSON(w, http.StatusOK, protocolParamsResponse(info))
+}
+
+// latestProtocolParamsEncoder is implemented by a node that keeps the encoded
+// body of GET /epochs/latest/parameters between requests.
+type latestProtocolParamsEncoder interface {
+	LatestProtocolParamsJSON() ([]byte, error)
 }
 
 // handleEpochParams handles GET /api/v0/epochs/{number}/parameters and
@@ -346,8 +369,7 @@ func (b *Blockfrost) handleEpochParams(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"Protocol parameters are not available for the "+
-					"requested epoch.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1262,6 +1284,23 @@ func transactionRejectionReason(err error) string {
 	)
 }
 
+// submitUnsupportedMediaTypeMessage returns the message Blockfrost gives
+// when tx/submit refuses a content type. Blockfrost names the refused type
+// only for the types its server has a body parser for (JSON, plain text and
+// multipart form data) and gives the bare phrase for every other type,
+// including a missing or unparseable header.
+func submitUnsupportedMediaTypeMessage(mediaType string, err error) string {
+	const msg = "Unsupported Media Type"
+	if err != nil {
+		return msg
+	}
+	switch mediaType {
+	case "application/json", "text/plain", "multipart/form-data":
+		return msg + ": " + mediaType
+	}
+	return msg
+}
+
 // handleTransactionSubmit handles POST /api/v0/tx/submit and submits raw
 // signed transaction CBOR to the mempool.
 func (b *Blockfrost) handleTransactionSubmit(
@@ -1274,7 +1313,7 @@ func (b *Blockfrost) handleTransactionSubmit(
 			w,
 			http.StatusUnsupportedMediaType,
 			"Unsupported Media Type",
-			"Content-Type must be application/cbor.",
+			submitUnsupportedMediaTypeMessage(mediaType, err),
 		)
 		return
 	}

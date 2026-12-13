@@ -693,6 +693,65 @@ FROM active_delegator_stake`,
 	return stakes, delegators, nil
 }
 
+// ownerCredentialScopeSQL selects the key-hash credentials among ownerArgs
+// that some delegation source of activeDelegationScopedSQL holds a row for.
+// A credential with none of those rows has no active delegation, so the
+// scoped active_delegation keeps every owner row the unscoped one has. The
+// scope reads the sources rather than binding the keys as literals because
+// PostgreSQL types a bare select-list parameter as text, not bytea.
+func ownerCredentialScopeSQL(ownerArgs []any) (string, []any) {
+	tables := make([]string, 0, len(historicalDelegationSources)+2)
+	for _, source := range historicalDelegationSources {
+		tables = append(tables, source.table)
+	}
+	tables = append(tables, "account_import_baseline", "account")
+	parts := make([]string, 0, len(tables))
+	args := make([]any, 0, len(tables)*len(ownerArgs))
+	for _, table := range tables {
+		parts = append(parts, `
+ SELECT credential_tag, staking_key FROM `+table+`
+ WHERE credential_tag = 0 AND staking_key IN (`+
+			bindPlaceholders(len(ownerArgs))+`)`)
+		args = append(args, ownerArgs...)
+	}
+	return strings.Join(parts, "\n UNION"), args
+}
+
+// poolOwnerStakeSQL is the statement GetPoolOwnerStakeAtSlot runs for one
+// chunk of owner key hashes: each owner's delegated UTxO stake rows.
+func (s *Store) poolOwnerStakeSQL(
+	ctx context.Context,
+	db queryer,
+	ownerKeys [][]byte,
+	slot uint64,
+	expiryEpoch uint64,
+	inactivityPeriod uint64,
+) (string, []any, error) {
+	ownerArgs := byteSliceArgs(ownerKeys)
+	scopeSQL, scopeArgs := ownerCredentialScopeSQL(ownerArgs)
+	query, args, err := s.historicalStakeScopedCTE(
+		ctx,
+		db,
+		slot,
+		0,
+		nil,
+		expiryEpoch,
+		inactivityPeriod,
+		scopeSQL,
+		scopeArgs,
+		"active_delegation.credential_tag = 0 AND "+
+			"active_delegation.staking_key IN ("+
+			bindPlaceholders(len(ownerKeys))+")",
+		ownerArgs,
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	return query + `
+SELECT pool_key_hash, staking_key, credential_tag, utxo_amount
+FROM active_delegator_stake`, args, nil
+}
+
 func (s *Store) GetPoolOwnerStakeAtSlot(
 	ownerKeys [][]byte,
 	slot uint64,
@@ -710,27 +769,13 @@ func (s *Store) GetPoolOwnerStakeAtSlot(
 	}
 	for start := 0; start < len(ownerKeys); start += 400 {
 		end := min(start+400, len(ownerKeys))
-		query, args, err := s.historicalStakeCTE(
-			ctx,
-			db,
-			slot,
-			0,
-			nil,
-			expiryEpoch,
-			inactivityPeriod,
-			"active_delegation.credential_tag = 0 AND "+
-				"active_delegation.staking_key IN ("+
-				bindPlaceholders(end-start)+")",
-			byteSliceArgs(ownerKeys[start:end]),
+		query, args, err := s.poolOwnerStakeSQL(
+			ctx, db, ownerKeys[start:end], slot, expiryEpoch, inactivityPeriod,
 		)
 		if err != nil {
 			return nil, err
 		}
-		rows, err := db.QueryContext(ctx, query+`
-SELECT pool_key_hash, staking_key, credential_tag, utxo_amount
-FROM active_delegator_stake`,
-			args...,
-		)
+		rows, err := db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -970,6 +1015,29 @@ func (s *Store) historicalStakeCTE(
 	predicate string,
 	predicateArgs []any,
 ) (string, []any, error) {
+	return s.historicalStakeScopedCTE(
+		ctx, db, slot, boundarySlot, incomingEraID, expiryEpoch,
+		inactivityPeriod, "", nil, predicate, predicateArgs,
+	)
+}
+
+// historicalStakeScopedCTE is historicalStakeCTE with active_delegation
+// restricted to the credentials scopeSQL selects (see
+// activeDelegationScopedSQL). It gives the same rows only when predicate
+// itself admits no credential outside that scope.
+func (s *Store) historicalStakeScopedCTE(
+	ctx context.Context,
+	db queryer,
+	slot uint64,
+	boundarySlot uint64,
+	incomingEraID *uint,
+	expiryEpoch uint64,
+	inactivityPeriod uint64,
+	scopeSQL string,
+	scopeArgs []any,
+	predicate string,
+	predicateArgs []any,
+) (string, []any, error) {
 	reapSlot := slot
 	afterEnactment, err := boundarySnapshotAfterEnactment(ctx, db, boundarySlot)
 	if err != nil {
@@ -978,7 +1046,15 @@ func (s *Store) historicalStakeCTE(
 	if afterEnactment {
 		reapSlot = boundarySlot
 	}
-	query, args := activeDelegationSQL(slot, reapSlot)
+	var query string
+	var args []any
+	if scopeSQL == "" {
+		query, args = activeDelegationSQL(slot, reapSlot)
+	} else {
+		query, args = activeDelegationScopedSQL(
+			slot, reapSlot, scopeSQL, scopeArgs,
+		)
+	}
 	live := s.liveUtxo != nil
 	if live {
 		// Without utxo rows the UTxO side is the live set as this

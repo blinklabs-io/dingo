@@ -3462,6 +3462,26 @@ func (c *Chain) BlockBeforeSlot(
 	ctx context.Context,
 	slotNumber uint64,
 ) (models.Block, error) {
+	return c.blockBeforeSlot(ctx, slotNumber, false)
+}
+
+// RetainedBlockBeforeSlot is BlockBeforeSlot for callers that read only the
+// slot, hash, number, type, and previous hash. A block whose body history
+// expiry has removed is returned from its retained metadata with an empty Cbor
+// instead of failing with the expiry error. Callers that read the body must use
+// BlockBeforeSlot.
+func (c *Chain) RetainedBlockBeforeSlot(
+	ctx context.Context,
+	slotNumber uint64,
+) (models.Block, error) {
+	return c.blockBeforeSlot(ctx, slotNumber, true)
+}
+
+func (c *Chain) blockBeforeSlot(
+	ctx context.Context,
+	slotNumber uint64,
+	retained bool,
+) (models.Block, error) {
 	if c == nil {
 		return models.Block{}, errors.New("chain is nil")
 	}
@@ -3491,7 +3511,15 @@ func (c *Chain) BlockBeforeSlot(
 	)
 	for lo <= hi {
 		mid := lo + (hi-lo)/2
-		block, err := c.blockByIndexLocked(ctx, mid)
+		var (
+			block models.Block
+			err   error
+		)
+		if retained {
+			block, err = c.retainedBlockByIndexLocked(ctx, mid)
+		} else {
+			block, err = c.blockByIndexLocked(ctx, mid)
+		}
 		if err != nil {
 			return models.Block{}, err
 		}
@@ -3730,6 +3758,21 @@ func (c *Chain) blockByIndexLocked(
 		return models.Block{}, err
 	}
 	return tmpBlock, nil
+}
+
+// retainedBlockByIndexLocked is blockByIndexLocked tolerating a block whose
+// body history expiry has removed. Blocks the database holds, every block of a
+// persistent chain and a fork's shared prefix, are read from their retained
+// metadata; a fork's buffered blocks read as blockByIndexLocked does.
+func (c *Chain) retainedBlockByIndexLocked(
+	ctx context.Context,
+	blockIndex uint64,
+) (models.Block, error) {
+	if (c.persistent || blockIndex <= c.lastCommonBlockIndex) &&
+		c.manager.db != nil {
+		return c.manager.db.RetainedBlockByIndex(blockIndex, nil)
+	}
+	return c.blockByIndexLocked(ctx, blockIndex)
 }
 
 func chainIteratorPreviousPoint(iter *ChainIterator) ocommon.Point {

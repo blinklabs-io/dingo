@@ -21,9 +21,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
@@ -72,11 +72,11 @@ func TestResolveDatumOrScriptResolvesStoredOffsets(t *testing.T) {
 	limits := newReadLimits()
 	limits.payloads = fixedPayloads{payload: datumCbor}
 	registerCardanoTools(
-		server, db, nil, nil, "preview", 5*time.Second, limits,
+		server, db, nil, nil, "preview", testutil.AsyncWait, limits,
 		indexerReads{},
 	)
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	_, err = server.Connect(ctx, serverTransport, nil)
 	require.NoError(t, err)

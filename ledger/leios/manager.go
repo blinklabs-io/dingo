@@ -169,6 +169,9 @@ const (
 	// voteNotEmittedKeyMismatch: the configured key no longer matches the
 	// public key resolved for this pool.
 	voteNotEmittedKeyMismatch = "key_mismatch"
+	// A safety refusal and a storage failure have different operator actions.
+	voteNotEmittedSigningHistory     = "signing_history"
+	voteNotEmittedSigningStateFailed = "signing_state_failed"
 	// voteNotEmittedSigningFailed: signing the vote failed.
 	voteNotEmittedSigningFailed = "signing_failed"
 	// voteNotEmittedNotInserted: the signed vote was refused by the store
@@ -182,6 +185,8 @@ const (
 // voteNotEmittedReasons is every label the counter can carry, so all of them
 // can be materialized at startup.
 var voteNotEmittedReasons = []string{
+	voteNotEmittedSigningHistory,
+	voteNotEmittedSigningStateFailed,
 	voteNotEmittedDuplicate,
 	voteNotEmittedRoundConcluded,
 	voteNotEmittedNoKey,
@@ -326,6 +331,9 @@ type VotingParamsProvider interface {
 
 // VoteManagerConfig configures a VoteManager.
 type VoteManagerConfig struct {
+	// LocalVoteSafety reserves signing decisions outside rollbackable state.
+	// Nil is the private in-memory test seam.
+	LocalVoteSafety      LocalVoteSafetyStore
 	Logger               *slog.Logger
 	EventBus             *event.EventBus
 	StakeProvider        StakeDistributionProvider
@@ -546,20 +554,22 @@ type committeeResult struct {
 // VoteManager collects, validates, serves, and emits Leios votes. It
 // memoizes per-epoch voting committees from stake snapshots, tallies vote
 // stake per endorser block, and builds a certificate when verified votes
-// meet the stake quorum. All state is in-memory: raw votes live in a
-// TTL- and size-bounded serving store, dedup/tally accounting lives in a
-// separate record ledger pruned in lockstep with tallies (see
-// voteRecord), and committees are recomputed on demand.
+// meet the stake quorum. Raw votes live in a TTL- and size-bounded memory
+// store, dedup/tally accounting is pruned with tallies (see voteRecord), and
+// committees are recomputed on demand. Configured LocalVoteSafetyStore
+// retains authoritative local signing decisions outside rollbackable state.
 type VoteManager struct {
-	logger               *slog.Logger
-	eventBus             *event.EventBus
-	stakeProvider        StakeDistributionProvider
-	epochProvider        EpochProvider
-	paramsProvider       CommitteeParamsProvider
-	votingParamsProvider VotingParamsProvider
-	keyProvider          LeiosKeyProvider
-	keyProofDomain       lcommon.DijkstraBlsProofDomain
-	slotProvider         SlotProvider
+	localVoteSafety        LocalVoteSafetyStore
+	localVoteReservationMu sync.Mutex
+	logger                 *slog.Logger
+	eventBus               *event.EventBus
+	stakeProvider          StakeDistributionProvider
+	epochProvider          EpochProvider
+	paramsProvider         CommitteeParamsProvider
+	votingParamsProvider   VotingParamsProvider
+	keyProvider            LeiosKeyProvider
+	keyProofDomain         lcommon.DijkstraBlsProofDomain
+	slotProvider           SlotProvider
 	// certifyByDeadlineSlots is the past bound for peer vote acceptance.
 	// Relayed votes remain useful after local vote production closes, while
 	// the pipeline can still build and accept a certificate.
@@ -612,6 +622,12 @@ type VoteManager struct {
 	// cannot stay parked on a leader blocked in a provider call. Closed by
 	// stopLocked and recreated by Start, like wakeCh.
 	committeeStopCh chan struct{}
+	// votingRoundFloor survives rollback: observing a newer round makes older
+	// rounds obsolete even when no vote was emitted for the newer one.
+	votingRoundFloor  uint64
+	votingRoundCtx    context.Context
+	votingRoundCancel context.CancelFunc
+
 	// committeeGeneration is bumped by handleRollback when it clears the
 	// committee memo, and by stopLocked. A computation records the generation
 	// it started under and is not installed if the generation has moved on,
@@ -637,8 +653,9 @@ type VoteManager struct {
 	validatedAnnouncements map[lcommon.Blake2b256]validatedAnnouncementRecord
 	announcementArrivals   map[lcommon.Blake2b256]announcementArrivalRecord
 	votedAnnouncements     map[lcommon.Blake2b256]struct{}
-	// Local signing history survives rollback and TTL pruning. Remembering
-	// only the newest emitted election bounds it to that committee's seats.
+	// Local signing history survives rollback and TTL pruning within this
+	// manager instance. Keeping only its newest emitted election bounds it
+	// to that committee's seats.
 	lastLocalVote *localVoteHistory
 	pendingVotes  map[lcommon.Blake2b256]map[uint64][]pendingPrototypeVote
 	// discardedArrivals is when the chain last discarded each header's
@@ -710,6 +727,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		certifyByDeadlineSlots = DefaultPipelineTiming().CertifyByDeadlineSlots
 	}
 	m := &VoteManager{
+		localVoteSafety:        cfg.LocalVoteSafety,
 		logger:                 logger.With("component", "leios"),
 		eventBus:               cfg.EventBus,
 		stakeProvider:          cfg.StakeProvider,
@@ -827,6 +845,7 @@ func (m *VoteManager) stopLocked() {
 		return
 	}
 	m.running = false
+	m.cancelVotingRoundLocked()
 	m.lifecycle++
 	for _, v := range m.scheduledVotes {
 		v.timer.Stop()
@@ -861,16 +880,19 @@ func (m *VoteManager) stopLocked() {
 	m.committeeGeneration++
 }
 
-// Stop stops the vote manager and unblocks any NextVotes waiters.
+// Stop stops the vote manager, drains local signing-state reservations,
+// and unblocks any NextVotes waiters.
 func (m *VoteManager) Stop() error {
 	m.mu.Lock()
 	if !m.running {
 		m.mu.Unlock()
+		m.drainLocalVoteReservations()
 		return nil
 	}
 	m.stopping = true
 	m.stopLocked()
 	m.mu.Unlock()
+	m.drainLocalVoteReservations()
 
 	// Wait outside the lock so the event loop's cleanup path can
 	// re-acquire it.
@@ -2587,11 +2609,15 @@ func (m *VoteManager) insertVote(
 			if last := m.lastLocalVote; last != nil && last.slot == vote.slotNo {
 				_, seatVoted = last.seats[vote.voterId]
 			}
-			if m.localVoteRoundConcludedLocked(
+			concluded := m.localVoteRoundConcludedLocked(
 				vote.slotNo, announcingRbHash,
-			) || seatVoted {
+			)
+			if concluded || seatVoted {
 				if expectedVoting != nil {
-					expectedVoting.rejection = voteNotEmittedRoundConcluded
+					expectedVoting.rejection = voteNotEmittedDuplicate
+					if concluded {
+						expectedVoting.rejection = voteNotEmittedRoundConcluded
+					}
 				}
 				m.mu.Unlock()
 				return false
@@ -3179,7 +3205,8 @@ func (m *VoteManager) localVoteChainReasonLocked(
 	if m.rbEquivocatedLocked(record.slot, record.issuer) {
 		return voteNotEmittedRbEquivocation
 	}
-	if record.slot != m.latestRbSlot || rbHash != m.latestRbHash {
+	if record.slot < m.votingRoundFloor ||
+		record.slot != m.latestRbSlot || rbHash != m.latestRbHash {
 		return voteNotEmittedNotLatestRb
 	}
 	if !validated.seenAt.Before(deadline) {
@@ -3258,12 +3285,14 @@ type localVoteCandidate struct {
 // localVotePlan carries the eligibility decision across signing, so commit can
 // reject votes whose deadline, chain, configuration or lifecycle changed.
 type localVotePlan struct {
-	rbHash     lcommon.Blake2b256
-	record     announcementRecord
-	lifecycle  uint64
-	deadline   time.Time
-	entry      *epochEntry
-	candidates []localVoteCandidate
+	safetyReserved bool
+	safetyFailed   bool
+	rbHash         lcommon.Blake2b256
+	record         announcementRecord
+	lifecycle      uint64
+	deadline       time.Time
+	entry          *epochEntry
+	candidates     []localVoteCandidate
 }
 
 func (m *VoteManager) emitPrototypeVoteLocked(
@@ -3283,9 +3312,16 @@ func (m *VoteManager) emitPrototypeVoteLocked(
 			m.noteVoteNotEmitted(voteNotEmittedSuperseded)
 			return
 		}
-		if sig, ok := m.signLocalVote(&plan, candidate); ok {
-			m.commitLocalVote(&plan, candidate, sig)
+		sig, ok := m.signLocalVote(&plan, candidate)
+		if !ok {
+			// A failed reservation covers every seat in the plan; retrying
+			// it per candidate could let a later seat vote alone.
+			if plan.safetyFailed {
+				return
+			}
+			continue
 		}
+		m.commitLocalVote(&plan, candidate, sig)
 	}
 }
 
@@ -3469,10 +3505,73 @@ func (m *VoteManager) keySetVoteCandidates(
 	return candidates
 }
 
+// Stop drains only disk reservations, not a provider lookup or BLS work.
+// Once stopped, work queued behind this gate cannot touch the old data path.
+func (m *VoteManager) drainLocalVoteReservations() {
+	m.localVoteReservationMu.Lock()
+	//nolint:staticcheck // Joining the in-flight reservation is the barrier.
+	m.localVoteReservationMu.Unlock()
+}
+
+func (m *VoteManager) reserveLocalVotePlan(
+	plan *localVotePlan, candidate localVoteCandidate,
+) error {
+	m.localVoteReservationMu.Lock()
+	defer m.localVoteReservationMu.Unlock()
+	m.mu.Lock()
+	current := m.running && m.lifecycle == plan.lifecycle
+	m.mu.Unlock()
+	if !current {
+		return ErrVoteManagerStopped
+	}
+	batch, batchOK := m.localVoteSafety.(interface {
+		ReserveBatch([][]byte, uint64, lcommon.Blake2b256) error
+	})
+	if len(plan.candidates) > 1 && !batchOK {
+		// Reserving seat by seat could publish one vote before a later
+		// seat's reservation fails.
+		return errLocalVoteBatchUnsupported
+	}
+	var err error
+	if len(plan.candidates) > 1 {
+		keys := make([][]byte, 0, len(plan.candidates))
+		for _, seat := range plan.candidates {
+			keys = append(keys, seat.key.PublicKeyBytes())
+		}
+		err = batch.ReserveBatch(keys, plan.record.slot, plan.rbHash)
+		plan.safetyReserved = err == nil
+	} else {
+		err = m.localVoteSafety.Reserve(
+			candidate.key.PublicKeyBytes(), plan.record.slot, plan.rbHash,
+		)
+	}
+	return err
+}
+
 func (m *VoteManager) signLocalVote(
 	plan *localVotePlan,
 	candidate localVoteCandidate,
 ) ([]byte, bool) {
+	if m.localVoteSafety != nil && !plan.safetyReserved {
+		err := m.reserveLocalVotePlan(plan, candidate)
+		if err != nil {
+			plan.safetyFailed = true
+			if errors.Is(err, ErrVoteManagerStopped) {
+				m.noteVoteNotEmitted(voteNotEmittedSuperseded)
+				return nil, false
+			}
+			reason := voteNotEmittedSigningStateFailed
+			if errors.Is(err, ErrLocalVoteConflict) {
+				reason = voteNotEmittedSigningHistory
+			}
+			m.noteVoteNotEmitted(reason)
+			m.logger.Error(
+				"cannot reserve local leios signing decision",
+				"slot", plan.record.slot, "error", err,
+			)
+			return nil, false
+		}
+	}
 	msg := PrototypeVoteMessageBytes(plan.rbHash)
 	sig, err := SignVote(candidate.key, msg)
 	if err != nil {
@@ -3899,7 +3998,17 @@ func (m *VoteManager) recordLatestRb(
 ) {
 	epoch, epochErr := m.epochProvider.EpochForSlot(slot)
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	changed := false
+	defer func() {
+		m.mu.Unlock()
+		if changed && m.eventBus != nil {
+			m.eventBus.PublishAsync(event.LeiosVotingRoundChangedEventType,
+				event.NewEvent(event.LeiosVotingRoundChangedEventType,
+					event.LeiosVotingRoundChangedEvent{
+						Slot: slot, Hash: rbHash.Bytes(),
+					}))
+		}
+	}()
 	if epochErr == nil && issuer != (lcommon.PoolKeyHash{}) {
 		key := observedRbKey{slot: slot, issuer: issuer}
 		if observed, ok := m.observedRbs[key]; ok &&
@@ -3918,6 +4027,11 @@ func (m *VoteManager) recordLatestRb(
 	if seq == 0 && slot < m.latestRbSlot {
 		return
 	}
+	changed = slot != m.latestRbSlot || rbHash != m.latestRbHash
+	if changed {
+		m.cancelVotingRoundLocked()
+	}
+	m.votingRoundFloor = max(m.votingRoundFloor, slot)
 	m.latestRbSlot = slot
 	m.latestRbHash = rbHash
 	if seq != 0 {
@@ -3929,6 +4043,10 @@ func (m *VoteManager) recordLatestRb(
 // behind the latest RB. The origin point carries no hash and names no RB.
 // Callers must hold mu.
 func (m *VoteManager) setLatestRbPointLocked(point ocommon.Point) {
+	if point.Slot != m.latestRbSlot ||
+		!slices.Equal(point.Hash, m.latestRbHash.Bytes()) {
+		m.cancelVotingRoundLocked()
+	}
 	m.latestRbSlot = point.Slot
 	m.latestRbHash = lcommon.Blake2b256{}
 	if len(point.Hash) == len(m.latestRbHash) {

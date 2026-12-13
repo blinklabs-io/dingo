@@ -1528,6 +1528,33 @@ func (d *Database) GetTransactionsByHashes(
 	return txs, nil
 }
 
+// GetTransactionBlockHashes maps each applied transaction hash, as a string of
+// its raw bytes, to its block hash. It loads no transaction associations.
+func (d *Database) GetTransactionBlockHashes(
+	ctx context.Context,
+	hashes [][]byte,
+	txn *Txn,
+) (map[string][]byte, error) {
+	if len(hashes) == 0 {
+		return map[string][]byte{}, nil
+	}
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("GetTransactionBlockHashes"); err != nil {
+		return nil, err
+	}
+	blockHashes, err := d.transactionStore().GetTransactionBlockHashes(
+		hashes,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get tx block hashes: %w", err)
+	}
+	return blockHashes, nil
+}
+
 // GetTransactionsByBlockHash returns all transactions for a given
 // block hash, ordered by their position within the block.
 func (d *Database) GetTransactionsByBlockHash(

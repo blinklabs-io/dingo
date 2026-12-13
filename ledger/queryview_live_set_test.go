@@ -107,6 +107,14 @@ func (*querySnapshotSet) PoolStakeSnapshots(
 	return nil, nil
 }
 
+func (*querySnapshotSet) PoolStakeSnapshot(
+	uint64,
+	string,
+	[]byte,
+) (*models.PoolStakeSnapshot, error) {
+	return nil, nil
+}
+
 func TestQueryViewSnapshotPanicReleasesApplyLock(t *testing.T) {
 	t.Parallel()
 	ls, _ := newDiskTestLedger(t)

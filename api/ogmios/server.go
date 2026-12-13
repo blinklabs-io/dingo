@@ -36,8 +36,9 @@ type Server struct {
 	tls        apiconfig.EffectiveTLS
 	origins    []string
 	newSession func() session
-	// heartbeat is the WebSocket ping interval; zero selects the default.
-	heartbeat time.Duration
+	// heartbeat delivers the WebSocket ping ticks; nil selects a ticker at
+	// the default interval.
+	heartbeat <-chan time.Time
 }
 
 // Start binds the API socket and starts serving on the listener.
@@ -93,7 +94,7 @@ type transport struct {
 	handler    http.Handler
 	cancel     context.CancelFunc
 	newSession func() session
-	heartbeat  time.Duration
+	heartbeat  <-chan time.Time
 
 	mu      sync.Mutex
 	active  int
@@ -133,7 +134,7 @@ func (t *transport) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	s := t.newSession()
+	s := t.newSession().forHTTP()
 	if s.release != nil {
 		defer s.release()
 	}

@@ -998,6 +998,12 @@ func (lv *LedgerView) PoolCurrentState(
 // epoch is already in force and has nothing pending, and a registration added
 // after the epoch-effective one is pending. Registrations are told apart by
 // their added slot because the in-memory pool set carries no row identity.
+//
+// The Dijkstra owner-witness rule compares a re-registration with these
+// parameters, or with the epoch-effective ones when none are pending. It
+// fails closed, with an error that is not a storage fault, when the
+// parameters it would compare with come from a row whose relay port or
+// metadata presence is unknown (models.PoolRegistration.PresenceKnown).
 func (lv *LedgerView) PoolPendingParameters(
 	pkh lcommon.PoolKeyHash,
 ) (*lcommon.PoolRegistrationCertificate, error) {
@@ -1014,9 +1020,6 @@ func (lv *LedgerView) PoolPendingParameters(
 		return nil, nil
 	}
 	latest, _, _, ok := latestPoolRegistration(pool)
-	if !ok || latest.AddedSlot < lv.epochStartSlot {
-		return nil, nil
-	}
 	effective, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
 		[]lcommon.PoolKeyHash{pkh},
 		lv.epochStartSlot,
@@ -1029,8 +1032,13 @@ func (lv *LedgerView) PoolPendingParameters(
 			"get epoch-effective pool registration: %w", err,
 		)
 	}
-	if len(effective) == 0 || latest.AddedSlot < effective[0].AddedSlot {
+	if len(effective) == 0 {
 		return nil, nil
+	}
+	if !ok || latest.AddedSlot < lv.epochStartSlot ||
+		latest.AddedSlot < effective[0].AddedSlot {
+		// The rule compares the certificate with the current parameters.
+		return nil, effectivePresenceError(pkh, &effective[0])
 	}
 	cert, err := poolRegistrationCertificate(
 		&models.Pool{PoolKeyHash: pkh.Bytes()}, latest,
@@ -1048,7 +1056,12 @@ func (lv *LedgerView) PoolPendingParameters(
 	if latest.AddedSlot == effective[0].AddedSlot {
 		// Registrations in one slot cannot be ordered by slot, and the epoch
 		// query's row carries no certificate order. The latest row is pending
-		// only when it is not the row in force.
+		// only when it is not the row in force. Rows are not treated as one
+		// when either one's presence is unknown: a content comparison cannot
+		// tell them apart then, as with a snapshot's current and staged rows
+		// at one slot, and a known pending row must be the one compared. A
+		// single row of unknown presence fails closed whichever branch it
+		// takes.
 		inForce, err := poolRegistrationCertificate(
 			&models.Pool{PoolKeyHash: pkh.Bytes()}, &effective[0],
 		)
@@ -1070,11 +1083,43 @@ func (lv *LedgerView) PoolPendingParameters(
 				errors.Join(pendingErr, inForceErr),
 			)
 		}
-		if bytes.Equal(pendingCbor, inForceCbor) {
+		if bytes.Equal(pendingCbor, inForceCbor) &&
+			latest.PresenceKnown() && effective[0].PresenceKnown() {
+			// The rule compares the certificate with the current parameters.
 			return nil, nil
 		}
 	}
+	if !latest.PresenceKnown() {
+		return nil, poolPresenceUnknownError(pkh)
+	}
 	return cert, nil
+}
+
+// effectivePresenceError is poolPresenceUnknownError when the epoch-effective
+// registration the owner-witness rule compares with has an unknown presence,
+// and nil otherwise.
+func effectivePresenceError(
+	pkh lcommon.PoolKeyHash,
+	effective *models.PoolRegistration,
+) error {
+	if !effective.PresenceKnown() {
+		return poolPresenceUnknownError(pkh)
+	}
+	return nil
+}
+
+// poolPresenceUnknownError reports that the parameters the owner-witness
+// rule would compare with come from a row written before the presence
+// migration that cannot tell a relay port 0 from no port, or metadata with an
+// empty URL and an empty hash from none. The rebuilt parameters may then
+// differ from the registered ones, so the comparison cannot be established
+// from stored data. It is not a storage fault: gouroboros' rule treats any
+// error as requiring the owner witnesses, which is the safe verdict.
+func poolPresenceUnknownError(pkh lcommon.PoolKeyHash) error {
+	return fmt.Errorf(
+		"pool %x: stored parameters do not record relay port or metadata presence",
+		pkh[:],
+	)
 }
 
 // restoreRegistrationFields sets what poolRegistrationCertificate leaves out
@@ -1207,7 +1252,9 @@ func poolRegistrationCertificate(
 		}
 		cert.Relays = append(cert.Relays, r)
 	}
-	if reg.MetadataUrl != "" {
+	// The ledger allows metadata with an empty URL and an empty hash, so
+	// the stored presence flag, not the values, tells it from none.
+	if reg.HasMetadata() {
 		cert.PoolMetadata = &lcommon.PoolMetadata{
 			Url:  reg.MetadataUrl,
 			Hash: lcommon.PoolMetadataHash(reg.MetadataHash),

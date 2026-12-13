@@ -142,6 +142,7 @@ func (c *featureChain) seedTxIndex(t *testing.T) ledger.TxIndexBackfillProgress 
 		}
 		require.NoError(t, c.node.utxoSet.MergeTxIndexBackfill(
 			c.txEntries(t, i), progress,
+			0,
 		))
 	}
 	return progress
@@ -231,6 +232,7 @@ func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+	setLiveSetTipForTest(t, set, ocommon.NewPoint(tail.Slot, tail.Hash))
 	setLedgerTipForTest(t, ls, ochainsync.Tip{
 		Point: ocommon.NewPoint(tail.Slot, tail.Hash), BlockNumber: tail.Number,
 	})
@@ -246,7 +248,7 @@ func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
 		require.Equal(t, certifier.Hash, got.BlockHash)
 	}
 	require.NoError(t, worker.prepareBlockExpiry(ctx, parent.Slot, parent.Hash))
-	_, err = db.PruneBlock(ctx, parent.Slot, parent.Hash)
+	_, _, err = db.PruneBlock(ctx, parent.Slot, parent.Hash)
 	require.NoError(t, err)
 	parentPoint := ocommon.NewPoint(parent.Slot, parent.Hash)
 	_, err = database.BlockByPoint(ctx, db, parentPoint)
@@ -259,7 +261,7 @@ func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
 	require.NoError(
 		t, worker.prepareBlockExpiry(ctx, certifier.Slot, certifier.Hash),
 	)
-	_, err = db.PruneBlock(ctx, certifier.Slot, certifier.Hash)
+	_, _, err = db.PruneBlock(ctx, certifier.Slot, certifier.Hash)
 	require.NoError(t, err)
 	for _, tx := range scenario.Txs {
 		got, err := set.TxIndexEntry(tx.Hash().Bytes())
@@ -287,7 +289,7 @@ func TestHistoryExpiryDeletesTransactionsOfReleasedHeldBlock(t *testing.T) {
 	// The pruner can pass a held block and return once its payloads are no
 	// longer in use.
 	require.NoError(t, c.worker.prepareBlockExpiry(ctx, middle.Slot, middle.Hash))
-	_, err := c.node.db.PruneBlock(ctx, middle.Slot, middle.Hash)
+	_, _, err := c.node.db.PruneBlock(ctx, middle.Slot, middle.Hash)
 	require.NoError(t, err)
 	for _, entry := range heldEntries {
 		got, err := c.node.utxoSet.TxIndexEntry(entry.Hash)
@@ -295,7 +297,7 @@ func TestHistoryExpiryDeletesTransactionsOfReleasedHeldBlock(t *testing.T) {
 		require.NotNil(t, got)
 	}
 	require.NoError(t, c.worker.prepareBlockExpiry(ctx, held.Slot, held.Hash))
-	_, err = c.node.db.PruneBlock(ctx, held.Slot, held.Hash)
+	_, _, err = c.node.db.PruneBlock(ctx, held.Slot, held.Hash)
 	require.NoError(t, err)
 	for _, entry := range heldEntries {
 		got, err := c.node.utxoSet.TxIndexEntry(entry.Hash)
@@ -324,7 +326,7 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 	}
 	require.NoError(t, c.node.utxoSet.MergeTxIndexBackfill(nil, ledger.TxIndexBackfillProgress{
 		Cursor: gone + 1, Floor: progress.Floor, Complete: true, Lineage: lineage,
-	}))
+	}, 0))
 	setDatumFeatureProgress(t, c.node.datumIndexDB, gone, lineage.Slot, c.blocks[0].Slot, true)
 
 	stored, err := c.node.utxoSet.TxIndexBackfillProgress()

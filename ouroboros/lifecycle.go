@@ -121,6 +121,29 @@ func (o *Ouroboros) subscribeTracked(
 	o.subscriptionsMu.Unlock()
 }
 
+// Recovery notifications must remain subscribed when their handler stalls;
+// Close still owns removal and releases blocked publishers.
+func (o *Ouroboros) subscribeTrackedLossless(
+	eventType event.EventType,
+	handler event.EventHandlerFunc,
+) {
+	if o.eventBus == nil {
+		return
+	}
+	id := o.eventBus.SubscribeFuncWithBufferPolicy(
+		eventType,
+		event.DefaultSubscriberBuffer,
+		event.SubscriberBackpressureBlock,
+		handler,
+	)
+	o.subscriptionsMu.Lock()
+	o.subscriptions = append(
+		o.subscriptions,
+		subscription{eventType: eventType, id: id},
+	)
+	o.subscriptionsMu.Unlock()
+}
+
 // Close releases everything this Ouroboros owns that outlives it: EventBus
 // subscriptions, Prometheus collectors, in-flight Leios endorser-block writes
 // and the optional persistence GC worker, and the ledger snapshots held by
