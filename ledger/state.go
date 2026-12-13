@@ -15482,6 +15482,15 @@ func (ls *LedgerState) TransactionByHashAtTip(
 	return tx, tip, err
 }
 
+// ImportedLedgerStateBoundarySlot returns the slot of the ledger state this
+// ledger was loaded from without replaying the blocks at or below it, or 0
+// when it replayed from genesis. The ledger applied no block at or below the
+// boundary, so its transaction index holds their transactions only where a
+// backfill added them.
+func (ls *LedgerState) ImportedLedgerStateBoundarySlot() uint64 {
+	return ls.mithrilLedgerSlotSnapshot()
+}
+
 // ExistingTransactionHashes returns the subset of hashes the ledger has
 // applied on its chain, each once, in the order given. It reads the
 // LedgerDB's transaction index, so a transaction is reported from the commit

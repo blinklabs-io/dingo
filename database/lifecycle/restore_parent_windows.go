@@ -27,7 +27,21 @@ func validateRestoreWorkParent(path string) error {
 		return fmt.Errorf("inspect restore work parent %q: %w", path, err)
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("restore work parent %q is not a real directory", path)
+		return fmt.Errorf(
+			"restore work parent %q is not a real directory",
+			path,
+		)
 	}
+	return nil
+}
+
+// restoreEntryOwnedByCurrentUser always reports true. Windows access is
+// governed by ACLs rather than a POSIX owner, and validateRestoreWorkParent
+// applies no ownership rule to the parent on Windows either.
+func restoreEntryOwnedByCurrentUser(os.FileInfo) bool {
+	return true
+}
+
+func requireTrustedRestoreDirOwner(string, os.FileInfo) error {
 	return nil
 }

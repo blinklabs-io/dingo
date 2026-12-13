@@ -698,6 +698,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		transactionBodies      = []cbor.RawMessage{}
 		transactionWitnessSets = []cbor.RawMessage{}
 		transactionMetadataSet = make(map[uint]cbor.RawMessage)
+		invalidTransactions    = []uint{}
 		blockSize              uint64
 		encodedBodySize        segmentedBodySize
 		// dijkstraBodySize is the exact encoded size of the Dijkstra
@@ -1084,7 +1085,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			}
 			if limits.era != eraDijkstra {
 				candidateSize := encodedBodySize.withTransaction(
-					bodyBytes, witnessBytes, metadataCbor,
+					bodyBytes, witnessBytes, metadataCbor, fullTx.IsValid(),
 				)
 				if candidateSize.size(limits.era) > maxBlockSize {
 					b.logger.Debug(
@@ -1096,6 +1097,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 					break
 				}
 				encodedBodySize = candidateSize
+			}
+			if limits.era != eraDijkstra && limits.era.hasInvalidTxs() && !fullTx.IsValid() {
+				invalidTransactions = append(invalidTransactions, uint(len(transactionBodies)))
 			}
 			transactionBodies = append(transactionBodies, bodyBytes)
 			transactionWitnessSets = append(
@@ -1247,7 +1251,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		transactionBodies,
 		transactionWitnessSets,
 		metadataSet,
-		[]uint{},
+		invalidTransactions,
 		leiosCert,
 	)
 	if err != nil {
@@ -1556,6 +1560,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		transactionBodies,
 		transactionWitnessSets,
 		metadataSet,
+		invalidTransactions,
 		leiosCert,
 	)
 	if err != nil {
@@ -2056,6 +2061,7 @@ func encodeBlockCbor(
 	txBodies []cbor.RawMessage,
 	witnessSets []cbor.RawMessage,
 	metadataSet lcommon.TransactionMetadataSet,
+	invalidTxs []uint,
 	leiosCert *dijkstra.DijkstraLeiosCertificate,
 ) ([]byte, error) {
 	if era == eraDijkstra {
@@ -2085,7 +2091,7 @@ func encodeBlockCbor(
 			TransactionBodies:      txBodies,
 			TransactionWitnessSets: witnessSets,
 			TransactionMetadataSet: metadataSet,
-			InvalidTransactions:    cbor.IndefLengthList{},
+			InvalidTransactions:    invalidTransactionIndexesIndef(invalidTxs),
 		})
 	}
 	return cbor.Encode(rawBabbageEraBlock{
@@ -2093,7 +2099,7 @@ func encodeBlockCbor(
 		TransactionBodies:      txBodies,
 		TransactionWitnessSets: witnessSets,
 		TransactionMetadataSet: metadataSet,
-		InvalidTransactions:    []uint{},
+		InvalidTransactions:    invalidTxs,
 	})
 }
 
@@ -2146,4 +2152,12 @@ func encodeCborNull(field string) (cbor.RawMessage, error) {
 		return nil, fmt.Errorf("failed to encode null %s: %w", field, err)
 	}
 	return cbor.RawMessage(raw), nil
+}
+
+func invalidTransactionIndexesIndef(indexes []uint) cbor.IndefLengthList {
+	list := make(cbor.IndefLengthList, len(indexes))
+	for i, index := range indexes {
+		list[i] = index
+	}
+	return list
 }

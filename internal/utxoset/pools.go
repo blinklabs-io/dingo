@@ -42,6 +42,50 @@ type poolRelayEnc struct {
 	Port     uint64
 	Ipv4     []byte
 	Ipv6     []byte
+	// PortPresent holds whether the relay carried a port, which may be 0. It
+	// is empty when that is not known.
+	PortPresent []bool
+}
+
+type legacyPoolRelayEnc struct {
+	cbor.StructAsArray
+	Type     int64
+	Hostname string
+	Port     uint64
+	Ipv4     []byte
+	Ipv6     []byte
+}
+
+// The fixed-array encoding grew by appending PortPresent. Accept the old
+// length so a node can restart on a live set written before that field
+// existed; such a relay's port presence is inferred from its value.
+func (e *poolRelayEnc) UnmarshalCBOR(data []byte) error {
+	var fields []cbor.RawMessage
+	if _, err := cbor.Decode(data, &fields); err != nil {
+		return err
+	}
+	switch len(fields) {
+	case 5:
+		var legacy legacyPoolRelayEnc
+		if _, err := cbor.Decode(data, &legacy); err != nil {
+			return err
+		}
+		*e = poolRelayEnc{
+			Type: legacy.Type, Hostname: legacy.Hostname, Port: legacy.Port,
+			Ipv4: legacy.Ipv4, Ipv6: legacy.Ipv6,
+		}
+		return nil
+	case 6:
+		type currentPoolRelayEnc poolRelayEnc
+		var current currentPoolRelayEnc
+		if _, err := cbor.Decode(data, &current); err != nil {
+			return err
+		}
+		*e = poolRelayEnc(current)
+		return nil
+	default:
+		return fmt.Errorf("utxoset: pool relay has %d fields", len(fields))
+	}
 }
 
 type poolRegEnc struct {
@@ -61,6 +105,30 @@ type poolRegEnc struct {
 	AddedSlot    uint64
 	// LeiosKeyEpochs is the epoch the Leios key was registered in, empty
 	// when it is not known. LeiosAgeUnknown marks a key imported without one.
+	LeiosKeyEpochs  []uint64
+	LeiosAgeUnknown bool
+	// MetadataPresent holds whether the registration carried pool metadata,
+	// which may have an empty URL and an empty hash. It is empty when that
+	// is not known.
+	MetadataPresent []bool
+}
+
+// leiosPoolRegEnc is the encoding before MetadataPresent was appended.
+type leiosPoolRegEnc struct {
+	cbor.StructAsArray
+	Vrf             []byte
+	Reward          []byte
+	RewardTag       uint8
+	MetadataURL     string
+	MetadataHash    []byte
+	LeiosPublic     []byte
+	LeiosProof      []byte
+	Owners          [][]byte
+	Relays          []poolRelayEnc
+	Pledge          uint64
+	Cost            uint64
+	Margin          string
+	AddedSlot       uint64
 	LeiosKeyEpochs  []uint64
 	LeiosAgeUnknown bool
 }
@@ -83,8 +151,9 @@ type legacyPoolRegEnc struct {
 }
 
 // The fixed-array encoding grew by appending LeiosKeyEpochs and
-// LeiosAgeUnknown. Accept the old length so a node can restart on a live set
-// written before those fields existed.
+// LeiosAgeUnknown, then MetadataPresent. Accept the old lengths so a node can
+// restart on a live set written before those fields existed; such a
+// registration's metadata presence is inferred from its URL and hash.
 func (e *poolRegEnc) UnmarshalCBOR(data []byte) error {
 	var fields []cbor.RawMessage
 	if _, err := cbor.Decode(data, &fields); err != nil {
@@ -106,6 +175,21 @@ func (e *poolRegEnc) UnmarshalCBOR(data []byte) error {
 		}
 		return nil
 	case 15:
+		var leios leiosPoolRegEnc
+		if _, err := cbor.Decode(data, &leios); err != nil {
+			return err
+		}
+		*e = poolRegEnc{
+			Vrf: leios.Vrf, Reward: leios.Reward,
+			RewardTag: leios.RewardTag, MetadataURL: leios.MetadataURL,
+			MetadataHash: leios.MetadataHash, LeiosPublic: leios.LeiosPublic,
+			LeiosProof: leios.LeiosProof, Owners: leios.Owners,
+			Relays: leios.Relays, Pledge: leios.Pledge, Cost: leios.Cost,
+			Margin: leios.Margin, AddedSlot: leios.AddedSlot,
+			LeiosKeyEpochs: leios.LeiosKeyEpochs, LeiosAgeUnknown: leios.LeiosAgeUnknown,
+		}
+		return nil
+	case 16:
 		type currentPoolRegEnc poolRegEnc
 		var current currentPoolRegEnc
 		if _, err := cbor.Decode(data, &current); err != nil {
@@ -151,6 +235,9 @@ func encodePoolReg(r *models.PoolRegistration) []poolRegEnc {
 	if r.LeiosKeyRegistrationEpoch != nil {
 		e.LeiosKeyEpochs = []uint64{*r.LeiosKeyRegistrationEpoch}
 	}
+	if r.MetadataPresent != nil {
+		e.MetadataPresent = []bool{*r.MetadataPresent}
+	}
 	if r.Margin != nil && r.Margin.Rat != nil {
 		e.Margin = r.Margin.String()
 	}
@@ -164,6 +251,9 @@ func encodePoolReg(r *models.PoolRegistration) []poolRegEnc {
 		}
 		if rl.Type != nil {
 			re.Type = int64(*rl.Type)
+		}
+		if rl.PortPresent != nil {
+			re.PortPresent = []bool{*rl.PortPresent}
 		}
 		e.Relays = append(e.Relays, re)
 	}
@@ -186,6 +276,10 @@ func decodePoolReg(pool []byte, es []poolRegEnc) (*models.PoolRegistration, erro
 	if len(e.LeiosKeyEpochs) > 0 {
 		r.LeiosKeyRegistrationEpoch = &e.LeiosKeyEpochs[0]
 	}
+	if len(e.MetadataPresent) > 0 {
+		present := e.MetadataPresent[0]
+		r.MetadataPresent = &present
+	}
 	if e.Margin != "" {
 		rat, ok := new(big.Rat).SetString(e.Margin)
 		if !ok {
@@ -201,6 +295,10 @@ func decodePoolReg(pool []byte, es []poolRegEnc) (*models.PoolRegistration, erro
 		if re.Type >= 0 {
 			t := int(re.Type)
 			rl.Type = &t
+		}
+		if len(re.PortPresent) > 0 {
+			present := re.PortPresent[0]
+			rl.PortPresent = &present
 		}
 		if re.Ipv4 != nil {
 			ip := net.IP(re.Ipv4)

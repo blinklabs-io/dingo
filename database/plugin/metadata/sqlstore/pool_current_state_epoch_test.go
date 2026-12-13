@@ -353,6 +353,7 @@ func TestPoolCurrentStateWritersRefresh(t *testing.T) {
 		"genesis_remove.go DELETE FROM applied_transaction: genesis transaction, which carries no certificate",
 		"pool.go INSERT INTO pool_registration: insertPoolRegistration callers ImportPool, applyPoolRegistrationCertificate",
 		"pool.go INSERT INTO pool_retirement: RetirePools",
+		"pool.go UPDATE pool_registration: metadata_present on an existing row whose flag is NULL, not a ranking key",
 		"transaction_certificates.go INSERT INTO certs: certificate rows hold no pool ranking key until a registration or retirement row refers to them",
 		"transaction_certificates.go INSERT INTO pool_retirement: applyPoolRetirementCertificate",
 		"transaction_certificates.go UPDATE certs: certificate_id back-reference, not a ranking key",

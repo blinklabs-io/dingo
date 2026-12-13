@@ -369,8 +369,7 @@ func (b *Blockfrost) handleEpochParams(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"Protocol parameters are not available for the "+
-					"requested epoch.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1285,6 +1284,23 @@ func transactionRejectionReason(err error) string {
 	)
 }
 
+// submitUnsupportedMediaTypeMessage returns the message Blockfrost gives
+// when tx/submit refuses a content type. Blockfrost names the refused type
+// only for the types its server has a body parser for (JSON, plain text and
+// multipart form data) and gives the bare phrase for every other type,
+// including a missing or unparseable header.
+func submitUnsupportedMediaTypeMessage(mediaType string, err error) string {
+	const msg = "Unsupported Media Type"
+	if err != nil {
+		return msg
+	}
+	switch mediaType {
+	case "application/json", "text/plain", "multipart/form-data":
+		return msg + ": " + mediaType
+	}
+	return msg
+}
+
 // handleTransactionSubmit handles POST /api/v0/tx/submit and submits raw
 // signed transaction CBOR to the mempool.
 func (b *Blockfrost) handleTransactionSubmit(
@@ -1297,7 +1313,7 @@ func (b *Blockfrost) handleTransactionSubmit(
 			w,
 			http.StatusUnsupportedMediaType,
 			"Unsupported Media Type",
-			"Content-Type must be application/cbor.",
+			submitUnsupportedMediaTypeMessage(mediaType, err),
 		)
 		return
 	}

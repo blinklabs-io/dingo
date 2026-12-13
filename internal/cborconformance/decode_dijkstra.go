@@ -4,11 +4,34 @@ package cborconformance
 
 import (
 	"fmt"
+	"math/big"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
+)
+
+// dijkstraProtocolVersion is the protocol version whose decoders the Dijkstra
+// rules follow.
+const dijkstraProtocolVersion = 12
+
+// dijkstraRationalRules are the rules whose value is one tag-30 rational, and
+// dijkstraRationalArrayRules those whose value is an array of them. Dijkstra
+// bounds the raw numerator and denominator to Word64, where the earlier eras
+// reduce the fraction first, so a wider pair that reduces to a small one is
+// valid in Conway and not in Dijkstra.
+var (
+	dijkstraRationalRules = map[string]struct{}{
+		"nonnegative-interval": {},
+		"unit-interval":        {},
+	}
+	dijkstraRationalArrayRules = map[string]struct{}{
+		"drep-voting-thresholds": {},
+		"ex-unit-prices":         {},
+		"pool-voting-thresholds": {},
+	}
 )
 
 // dijkstraByteRules are the byte-string rules and their length bounds. The
@@ -54,11 +77,52 @@ func reencodeDijkstra(rule string, raw []byte) ([]byte, bool, error) {
 		encoded, err := reencodeText(raw, bounds[0], bounds[1], false)
 		return encoded, true, err
 	}
+	if _, ok := dijkstraRationalRules[rule]; ok {
+		if err := common.ValidateNonNegativeBoundedRatCBORForVersion(
+			raw, dijkstraProtocolVersion,
+		); err != nil {
+			return nil, true, fmt.Errorf("%s: %w", rule, err)
+		}
+		return nil, false, nil
+	}
+	if _, ok := dijkstraRationalArrayRules[rule]; ok {
+		if err := common.ValidateNonNegativeBoundedRatArrayCBORForVersion(
+			raw, dijkstraProtocolVersion,
+		); err != nil {
+			return nil, true, fmt.Errorf("%s: %w", rule, err)
+		}
+		return nil, false, nil
+	}
 	var (
 		encoded []byte
 		err     error
 	)
 	switch rule {
+	case "bootstrap-witness":
+		// The 32-byte chain code is enforced by the witness set decoder, so
+		// the witness goes through it before the shared decoder re-encodes it.
+		err = checkDijkstraBootstrapWitness(raw)
+		if err == nil {
+			return nil, false, nil
+		}
+	case "babbage-transaction-output", "transaction-output":
+		// The Dijkstra output decoder also refuses an empty multiasset map.
+		var output dijkstra.DijkstraTransactionOutput
+		_, err = cbor.DecodeExact(raw, &output)
+		if err == nil {
+			return nil, false, nil
+		}
+	case "multiasset-positive-coin":
+		// Conway accepts an empty outer map; Dijkstra does not.
+		err = checkNonEmptyMultiAsset[uint64](raw)
+		if err == nil {
+			return nil, false, nil
+		}
+	case "value":
+		err = checkNonEmptyValue(raw)
+		if err == nil {
+			return nil, false, nil
+		}
 	case "block":
 		var block ledger.Block
 		block, err = ledger.NewBlockFromCbor(
@@ -156,4 +220,33 @@ func reencodeDijkstraHeaderBody(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	return storedEncoding(&header.Body)
+}
+
+// checkDijkstraBootstrapWitness decodes raw as the only bootstrap witness of a
+// Dijkstra transaction witness set.
+func checkDijkstraBootstrapWitness(raw []byte) error {
+	set := append([]byte{0xa1, 0x02, 0x81}, raw...)
+	var witnesses dijkstra.DijkstraTransactionWitnessSet
+	if _, err := cbor.DecodeExact(set, &witnesses); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkNonEmptyMultiAsset rejects an empty multiasset map the way the
+// Dijkstra transaction body decoder does.
+func checkNonEmptyMultiAsset[T int64 | uint64 | *big.Int](raw []byte) error {
+	var assets common.MultiAsset[T]
+	if _, err := cbor.DecodeExact(raw, &assets); err != nil {
+		return err
+	}
+	return assets.CheckForEmptyMultiAsset()
+}
+
+func checkNonEmptyValue(raw []byte) error {
+	var value mary.MaryTransactionOutputValue
+	if _, err := cbor.DecodeExact(raw, &value); err != nil {
+		return err
+	}
+	return value.Assets.CheckForEmptyMultiAsset()
 }

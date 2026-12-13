@@ -439,3 +439,109 @@ func TestDijkstraRulesAcceptIndefiniteForms(t *testing.T) {
 		})
 	}
 }
+
+// wideRational is the tag-30 rational (2^64)/(2^65). Reduced it is 1/2, which
+// the earlier eras accept; Dijkstra bounds the raw numerator and denominator
+// to Word64, which a bignum is not.
+func wideRational() []byte {
+	numerator := append([]byte{0xc2, 0x49, 0x01}, make([]byte, 8)...)
+	denominator := append([]byte{0xc2, 0x49, 0x02}, make([]byte, 8)...)
+	raw := append([]byte{0xd8, 0x1e, 0x82}, numerator...)
+	return append(raw, denominator...)
+}
+
+// rationalArray encodes count rationals, the first being first and the rest
+// rest.
+func rationalArray(count int, first, rest []byte) []byte {
+	raw := []byte{0x80 | byte(count)}
+	raw = append(raw, first...)
+	for range count - 1 {
+		raw = append(raw, rest...)
+	}
+	return raw
+}
+
+func TestDijkstraRationalsBoundRawComponentsToWord64(t *testing.T) {
+	t.Parallel()
+	wide := wideRational()
+	narrow := []byte{0xd8, 0x1e, 0x82, 0x01, 0x02}
+	for name, test := range map[string]struct {
+		rule        string
+		wide, valid []byte
+	}{
+		"unit-interval":        {"unit-interval", wide, narrow},
+		"nonnegative-interval": {"nonnegative-interval", wide, narrow},
+		"ex-unit-prices": {
+			"ex-unit-prices",
+			append([]byte{0x82}, append(append([]byte{}, wide...), narrow...)...),
+			append([]byte{0x82}, append(append([]byte{}, narrow...), narrow...)...),
+		},
+		"drep-voting-thresholds": {
+			"drep-voting-thresholds",
+			rationalArray(10, wide, narrow),
+			rationalArray(10, narrow, narrow),
+		},
+		"pool-voting-thresholds": {
+			"pool-voting-thresholds",
+			rationalArray(5, wide, narrow),
+			rationalArray(5, narrow, narrow),
+		},
+	} {
+		if _, err := reencode(EraDijkstra, test.rule, test.valid); err != nil {
+			t.Errorf("%s: rejected a Word64 rational: %v", name, err)
+		}
+		if _, err := reencode(EraConway, test.rule, test.wide); err != nil {
+			t.Errorf("%s: Conway rejected a reducible rational: %v", name, err)
+		}
+		if _, err := reencode(EraDijkstra, test.rule, test.wide); err == nil {
+			t.Errorf("%s: Dijkstra accepted a numerator wider than Word64", name)
+		}
+	}
+}
+
+func TestDijkstraRejectsEmptyMultiAssetMap(t *testing.T) {
+	t.Parallel()
+	// A post-Alonzo array output: [address, [coin, {}]].
+	outputWithEmptyAssets := append([]byte{0x82, 0x58, 0x1d, 0x61},
+		append(make([]byte, 28), 0x82, 0x00, 0xa0)...)
+	for name, test := range map[string]struct {
+		rule string
+		raw  []byte
+	}{
+		"multiasset-positive-coin": {"multiasset-positive-coin", []byte{0xa0}},
+		"value":                    {"value", []byte{0x82, 0x00, 0xa0}},
+		"babbage-transaction-output": {
+			"babbage-transaction-output", outputWithEmptyAssets,
+		},
+		"transaction-output": {"transaction-output", outputWithEmptyAssets},
+	} {
+		if _, err := reencode(EraConway, test.rule, test.raw); err != nil {
+			t.Errorf("%s: Conway rejected an empty multiasset map: %v", name, err)
+		}
+		if _, err := reencode(EraDijkstra, test.rule, test.raw); err == nil {
+			t.Errorf("%s: Dijkstra accepted an empty multiasset map", name)
+		}
+	}
+}
+
+func TestDijkstraBootstrapWitnessChainCodeIs32Bytes(t *testing.T) {
+	t.Parallel()
+	witness := func(chainCode int) []byte {
+		raw := []byte{0x84, 0x58, 0x20}
+		raw = append(raw, make([]byte, 32)...)
+		raw = append(raw, 0x58, 0x40)
+		raw = append(raw, make([]byte, 64)...)
+		raw = append(raw, 0x58, byte(chainCode))
+		raw = append(raw, make([]byte, chainCode)...)
+		return append(raw, 0x40)
+	}
+	if _, err := reencode(EraDijkstra, "bootstrap-witness", witness(32)); err != nil {
+		t.Errorf("rejected a 32-byte chain code: %v", err)
+	}
+	if _, err := reencode(EraConway, "bootstrap-witness", witness(33)); err != nil {
+		t.Errorf("Conway rejected a 33-byte chain code: %v", err)
+	}
+	if _, err := reencode(EraDijkstra, "bootstrap-witness", witness(33)); err == nil {
+		t.Error("Dijkstra accepted a 33-byte chain code")
+	}
+}

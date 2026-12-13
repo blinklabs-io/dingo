@@ -31,7 +31,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
-	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // runMysqldump writes the dump to the staging path.
@@ -84,9 +83,9 @@ func runMysqlRestore(
 // password -- kept out of argv so it never appears in ps/procfs the way a
 // "-p<password>" flag would.
 func connArgs(dsn string) (env, args []string, database string, err error) {
-	cfg, err := mysqldriver.ParseDSN(dsn)
+	cfg, err := parseDSN(dsn)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("parse connection string: %w", err)
+		return nil, nil, "", err
 	}
 	// tcp4/tcp6 (Go's net.Dial address-family-restricted variants, which
 	// the driver's own Config.Net accepts same as the metadata store's own

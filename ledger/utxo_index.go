@@ -296,6 +296,18 @@ func overlayAfter(k utxoref.Key, after *models.UtxoId) bool {
 	return compareUtxoKeys(k, utxoSetKey(after.Hash, after.Idx)) > 0
 }
 
+// addIndexBody appends body to bodies unless it is there already. Distinct
+// addresses can share a body, base addresses with one payment credential, and
+// an indexed read opens a cursor over the rows of every body it is given.
+func addIndexBody(bodies [][]byte, body []byte) [][]byte {
+	if slices.ContainsFunc(bodies, func(b []byte) bool {
+		return bytes.Equal(b, body)
+	}) {
+		return bodies
+	}
+	return append(bodies, body)
+}
+
 func hasAnyBody(have, want [][]byte) bool {
 	for _, h := range have {
 		for _, w := range want {
@@ -388,7 +400,7 @@ func (ls *LedgerState) utxosByAddressBoundedPage(
 			if err != nil {
 				return page, err
 			}
-			bodies = append(bodies, body)
+			bodies = addIndexBody(bodies, body)
 		}
 	}
 	var after *models.UtxoId

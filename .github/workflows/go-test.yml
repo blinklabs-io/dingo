@@ -338,15 +338,23 @@ jobs:
         # checkptr off for modernc.org alone leaves the race detector on in
         # every package, SQLite included, and checkptr on in the rest.
         #
-        # ./ledger runs alone first: under -race it peaks near 12 GiB, and
-        # beside the other large packages ./... runs concurrently it exhausts
-        # the runner's memory and the runner is lost.
+        # The four packages whose test binaries peak above 3.5 GiB under
+        # -race run first, one at a time (-p 1): ./ledger 5.7 GiB,
+        # ./ouroboros 4.5, ./internal/node 3.7 and
+        # ./database/ledgerdb/badgerutxo 3.6. Beside each other and the rest
+        # of ./... at the default -p they can exhaust the runner's memory and
+        # the runner is lost. Every other package peaks below 3.5 GiB, the
+        # four largest of them (./internal/utxoset 3.3, ./mithril 2.6,
+        # ./api/blockfrost 2.4, ./database/plugin/blob/badger 2.4) together
+        # about 11 GiB, so the second command runs them at the default -p.
+        # Each package runs once.
         run: >-
           go test -v -tags dingo_extra_plugins -ldflags="-s -w" -race
           -gcflags='modernc.org/...=-d=checkptr=0'
-          -timeout 40m ./ledger
+          -timeout 40m -p 1 ./ledger ./ouroboros ./internal/node
+          ./database/ledgerdb/badgerutxo
           && go list -tags dingo_extra_plugins ./...
-          | grep -vx 'github.com/blinklabs-io/dingo/ledger'
+          | grep -vxE 'github.com/blinklabs-io/dingo/(ledger|ouroboros|internal/node|database/ledgerdb/badgerutxo)'
           | xargs go test -v -tags dingo_extra_plugins -ldflags="-s -w" -race
           -gcflags='modernc.org/...=-d=checkptr=0' -timeout 60m
       - name: go-test-race (sdk)

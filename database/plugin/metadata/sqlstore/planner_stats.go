@@ -42,7 +42,7 @@ const (
 	// plannerStatsGrowthNumerator and plannerStatsGrowthDenominator express
 	// the growth threshold, 25%, as a fraction, and plannerStatsMinGrowthRows
 	// is the least a table must grow by. A pass re-analyzes every table and
-	// holds the only write connection, yet
+	// holds the only write connection while it analyzes each one, yet
 	// between epochs most tables barely change and the statistics barely
 	// move. An epoch or catch-up pass therefore runs only once some table's highest rowid
 	// has grown by the fraction, and by the minimum, since the last completed
@@ -154,12 +154,13 @@ func (m sqlitePlannerStatsMetrics) observe(
 // statements so no connection keeps planning with the old numbers. Backends
 // without an incremental form report Supported=false and are left alone.
 //
-// The run holds one write connection for its duration and so pauses
-// writers; it never runs inside a transaction. An epoch or catch-up run is
+// The run takes the write connection and so pauses writers, though on a
+// large SQLite database only for one table at a time; it never runs inside a
+// transaction. An epoch or catch-up run is
 // skipped until a table has grown by
 // plannerStatsGrowthNumerator/plannerStatsGrowthDenominator, and at least
-// plannerStatsMinGrowthRows, since the last completed run; a startup run
-// always executes. The table sizes of the last run are kept in
+// plannerStatsMinGrowthRows, since the last completed run, unless a failed
+// run left the read-pool reload due; a startup run always executes. The table sizes of the last run are kept in
 // memory only: a restart runs a startup pass anyway, so nothing needs to
 // survive one.
 func (s *Store) OptimizePlannerStatsContext(
@@ -185,7 +186,10 @@ func (s *Store) OptimizePlannerStatsContext(
 	if trigger == PlannerStatsTriggerCatchUp {
 		return s.rescalePlannerStats(ctx, trigger, started, sizes)
 	}
-	if trigger == PlannerStatsTriggerEpoch &&
+	// A reload left due by a failed pass is not skipped: that pass may have
+	// published statistics after the sizes it is measured from were recorded,
+	// so no growth may ever follow to load them.
+	if trigger == PlannerStatsTriggerEpoch && !s.plannerStatsReloadDue &&
 		s.plannerStatsSizes != nil &&
 		!plannerStatsGrown(s.plannerStatsSizes, sizes) {
 		result.Supported = true
@@ -197,13 +201,15 @@ func (s *Store) OptimizePlannerStatsContext(
 	if err != nil {
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
-	// One connection for the whole pass: SQLite's optimize sets and restores
-	// a per-connection limit around ANALYZE, which a pooled writeDB (the
-	// in-memory topology) would otherwise spread over several connections.
-	conn, err := s.writeDB.Conn(ctx)
+	// A held connection rather than writeDB: SQLite's optimize sets and
+	// restores a per-connection limit around each ANALYZE, which a pooled
+	// writeDB (the in-memory topology) would otherwise spread over several
+	// connections.
+	held, err := s.writeDB.Conn(ctx)
 	if err != nil {
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
+	conn := &plannerStatsConn{Conn: held, db: s.writeDB}
 	supported, err := s.dialect.OptimizePlannerStats(ctx, conn)
 	if cerr := conn.Close(); err == nil {
 		err = cerr
@@ -213,10 +219,15 @@ func (s *Store) OptimizePlannerStatsContext(
 	}
 	result.Supported = true
 	if err != nil {
+		// A sampled pass publishes each table as it finishes it, so one that
+		// fails part way has committed statistics no reader has loaded, and
+		// the next pass may find them unchanged.
+		s.plannerStatsReloadDue = true
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
 	after, rows, err := s.plannerStatsFingerprint(ctx)
 	if err != nil {
+		s.plannerStatsReloadDue = true
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
 	// The sizes read before the pass, not after: growth during the pass
@@ -224,12 +235,14 @@ func (s *Store) OptimizePlannerStatsContext(
 	s.plannerStatsSizes = sizes
 	s.plannerStatsScaledSizes = maps.Clone(sizes)
 	result.Stat1Rows = rows
-	result.Changed = before != after
+	result.Changed = before != after || s.plannerStatsReloadDue
 	if result.Changed {
+		s.plannerStatsReloadDue = true
 		if err := s.refreshReadPool(ctx); err != nil {
 			return s.plannerStatsFailed(trigger, started, result, err)
 		}
 		s.reprepareHotStatements(ctx)
+		s.plannerStatsReloadDue = false
 	}
 	result.Duration = time.Since(started)
 	outcome := "unchanged"
@@ -263,7 +276,7 @@ func (s *Store) sqliteTableSizes(
 		terms := make([]string, 0, len(part))
 		args := make([]any, 0, len(part))
 		for _, table := range part {
-			terms = append(terms, `SELECT ?, COALESCE(MAX(rowid), 0) FROM "`+
+			terms = append(terms, `SELECT ?, COALESCE(MAX(rowid), 0) FROM main."`+
 				strings.ReplaceAll(table, `"`, `""`)+`"`)
 			args = append(args, table)
 		}
@@ -304,12 +317,23 @@ func (s *Store) readTableSizes(
 }
 
 func (s *Store) sqliteRowidTables(ctx context.Context) ([]string, error) {
-	rows, err := s.writeDB.QueryContext(
+	return sqliteListRowidTables(ctx, s.writeDB)
+}
+
+// sqliteListRowidTables lists the main schema's ordinary rowid tables, the
+// ones a sampled pass analyzes.
+func sqliteListRowidTables(
+	ctx context.Context,
+	source interface {
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	},
+) ([]string, error) {
+	rows, err := source.QueryContext(
 		ctx,
-		"SELECT name FROM sqlite_schema WHERE type = 'table' "+
+		"SELECT name FROM main.sqlite_schema WHERE type = 'table' "+
 			"AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "+
 			"AND sql NOT LIKE 'CREATE VIRTUAL%' "+
-			"AND sql NOT LIKE '%WITHOUT ROWID%'",
+			"AND sql NOT LIKE '%WITHOUT ROWID%' ORDER BY name",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list tables: %w", err)
@@ -327,6 +351,35 @@ func (s *Store) sqliteRowidTables(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("list tables: %w", err)
 	}
 	return tables, nil
+}
+
+// plannerStatsConn is the write connection a full planner pass runs on. The
+// SQLite pass hands it back to its pool between tables (yield), so a writer
+// waiting on the single write connection runs there instead of after the
+// whole pass.
+type plannerStatsConn struct {
+	*sql.Conn
+	db *sql.DB
+}
+
+// yield returns the connection to the pool, which hands it to a request
+// already waiting, such as the writer's, and then takes a connection again.
+func (c *plannerStatsConn) yield(ctx context.Context) error {
+	err := c.Conn.Close()
+	c.Conn = nil
+	if err != nil {
+		return err
+	}
+	c.Conn, err = c.db.Conn(ctx)
+	return err
+}
+
+// Close returns the connection held now, if a failed yield left one.
+func (c *plannerStatsConn) Close() error {
+	if c.Conn == nil {
+		return nil
+	}
+	return c.Conn.Close()
 }
 
 // plannerStatsGrown reports whether any table has outgrown its size in
@@ -362,18 +415,13 @@ func (s *Store) plannerStatsFailed(
 	return result, fmt.Errorf("planner statistics: %w", err)
 }
 
-// rescalePlannerStats is the catch-up pass. A catch-up grows the IndexerDB's
-// tables by orders of magnitude between epoch passes, and a full pass, which
-// holds the only write connection, took minutes each time on a catch-up
-// IndexerDB of a few gigabytes. Plans fail on stale statistics through their
-// counts: a table held at a few rows is scanned, and a flag held at a few
-// rows per value looks selective. So this pass multiplies each grown table's
-// sqlite_stat1 entry counts, and the averages of its few-valued prefixes
-// (scaleStat1), by the table's growth, drops its sqlite_stat4 samples, which
-// are counted at the old size, then reloads the statistics. The growth is the
-// table's highest rowid over its largest recorded index count, so a partial
-// index keeps its share. It reads no index and costs one statement per
-// sqlite_stat1 row. Callers hold plannerStatsMu.
+// rescalePlannerStats refreshes entry counts during catch-up without scanning
+// persisted B-trees. A table's highest rowid triggers maintenance, but is not
+// its cardinality: deletes and AUTOINCREMENT conflicts leave gaps. Each table
+// and index instead uses a bounded physical B-tree estimate, preserving a
+// partial index's own growth rather than assuming it follows the table.
+// Low-cardinality prefix averages grow with their index (scaleStat1), and
+// stale STAT4 samples are dropped. Callers hold plannerStatsMu.
 func (s *Store) rescalePlannerStats(
 	ctx context.Context,
 	trigger string,
@@ -436,8 +484,8 @@ type stat1Row struct {
 	rest  string
 }
 
-// sqliteRescaleStat1 scales the sqlite_stat1 entry counts of every table that
-// has grown past them to sizes, in one transaction on conn, and reports
+// sqliteRescaleStat1 scales each sqlite_stat1 entry count to its current
+// physical B-tree estimate, in one transaction on conn, and reports
 // whether any changed and how many sqlite_stat1 rows there are. A zero count,
 // which SQLite records for an index or table that was empty when analyzed,
 // stays zero under any scale, and the planner keeps treating the index as
@@ -451,7 +499,7 @@ func sqliteRescaleStat1(
 	var present int
 	if err := conn.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM sqlite_schema WHERE name = 'sqlite_stat1'",
+		"SELECT COUNT(*) FROM main.sqlite_schema WHERE name = 'sqlite_stat1'",
 	).Scan(&present); err != nil {
 		return false, 0, fmt.Errorf("probe sqlite_stat1: %w", err)
 	}
@@ -462,10 +510,6 @@ func sqliteRescaleStat1(
 	if err != nil {
 		return false, 0, err
 	}
-	largest := make(map[string]int64)
-	for _, row := range stat1 {
-		largest[row.tbl] = max(largest[row.tbl], row.count)
-	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return false, 0, fmt.Errorf("begin statistics rescale: %w", err)
@@ -474,26 +518,37 @@ func sqliteRescaleStat1(
 	var stat4 int
 	if err := tx.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM sqlite_schema WHERE name = 'sqlite_stat4'",
+		"SELECT COUNT(*) FROM main.sqlite_schema WHERE name = 'sqlite_stat4'",
 	).Scan(&stat4); err != nil {
 		return false, 0, fmt.Errorf("probe sqlite_stat4: %w", err)
 	}
 	scaled := make(map[string]bool)
+	physical := make(map[string]int64)
 	var empty []string
 	for _, row := range stat1 {
-		top, ref := sizes[row.tbl], largest[row.tbl]
+		top, ref := sizes[row.tbl], row.count
 		if row.count == 0 {
 			if top > 0 {
 				empty = append(empty, cmp.Or(row.idx, row.tbl))
 			}
 			continue
 		}
+		name := cmp.Or(row.idx, row.tbl)
+		estimate, ok := physical[name]
+		if !ok {
+			estimate, _, err = sqliteBtreeCardinality(ctx, tx, name)
+			if err != nil {
+				return false, 0, fmt.Errorf("estimate cardinality of %s: %w", name, err)
+			}
+			physical[name] = estimate
+		}
+		top = estimate
 		if top <= ref {
 			continue
 		}
 		if _, err := tx.ExecContext(
 			ctx,
-			"UPDATE sqlite_stat1 SET stat = ? WHERE rowid = ?",
+			"UPDATE main.sqlite_stat1 SET stat = ? WHERE rowid = ?",
 			scaleStat1(row, float64(top)/float64(ref)), row.rowid,
 		); err != nil {
 			return false, 0, fmt.Errorf("rescale statistics of %s: %w", row.tbl, err)
@@ -510,7 +565,7 @@ func sqliteRescaleStat1(
 	if stat4 > 0 {
 		for tbl := range scaled {
 			if _, err := tx.ExecContext(
-				ctx, "DELETE FROM sqlite_stat4 WHERE tbl = ?", tbl,
+				ctx, "DELETE FROM main.sqlite_stat4 WHERE tbl = ?", tbl,
 			); err != nil {
 				return false, 0, fmt.Errorf("drop samples of %s: %w", tbl, err)
 			}
@@ -564,12 +619,32 @@ func analyzeEmptyStat1(
 	conn *sql.Conn,
 	names []string,
 ) (bool, error) {
-	for i, name := range names {
-		if err := sqliteBoundedAnalyzeTarget(ctx, conn, name); err != nil {
-			return i > 0, fmt.Errorf("analyze %s: %w", name, err)
+	analyzed := false
+	for _, name := range names {
+		count, _, err := sqliteBtreeCardinality(ctx, conn, name)
+		if err != nil {
+			return analyzed, fmt.Errorf("inspect %s: %w", name, err)
 		}
+		// A still-empty index has valid zero statistics; copying its whole
+		// owner table cannot improve them. A prior target may also have
+		// refreshed every index belonging to that table already.
+		if count == 0 {
+			continue
+		}
+		var recorded int64
+		err = conn.QueryRowContext(ctx, "SELECT CAST(stat AS INTEGER) FROM main.sqlite_stat1 WHERE idx=? OR (idx IS NULL AND tbl=?) LIMIT 1", name, name).Scan(&recorded)
+		if err != nil {
+			return analyzed, fmt.Errorf("read statistics of %s: %w", name, err)
+		}
+		if recorded > 0 {
+			continue
+		}
+		if err = sqliteBoundedAnalyzeTarget(ctx, conn, name); err != nil {
+			return analyzed, fmt.Errorf("analyze %s: %w", name, err)
+		}
+		analyzed = true
 	}
-	return len(names) > 0, nil
+	return analyzed, nil
 }
 
 // readStat1 reads the sqlite_stat1 rows whose stat starts with an entry
@@ -578,7 +653,7 @@ func readStat1(ctx context.Context, conn *sql.Conn) ([]stat1Row, error) {
 	rows, err := conn.QueryContext(
 		ctx,
 		"SELECT rowid, tbl, COALESCE(idx, ''), COALESCE(stat, '') "+
-			"FROM sqlite_stat1",
+			"FROM main.sqlite_stat1",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("read sqlite_stat1: %w", err)
@@ -619,7 +694,7 @@ func (s *Store) plannerStatsFingerprint(
 	var present int
 	if err := s.writeDB.QueryRowContext(
 		ctx,
-		"SELECT COUNT(*) FROM sqlite_schema WHERE name = 'sqlite_stat1'",
+		"SELECT COUNT(*) FROM main.sqlite_schema WHERE name = 'sqlite_stat1'",
 	).Scan(&present); err != nil {
 		return 0, 0, fmt.Errorf("probe sqlite_stat1: %w", err)
 	}
@@ -629,7 +704,7 @@ func (s *Store) plannerStatsFingerprint(
 	rows, err := s.writeDB.QueryContext(
 		ctx,
 		"SELECT tbl, COALESCE(idx, ''), COALESCE(stat, '') "+
-			"FROM sqlite_stat1 ORDER BY tbl, idx, stat",
+			"FROM main.sqlite_stat1 ORDER BY tbl, idx, stat",
 	)
 	if err != nil {
 		return 0, 0, fmt.Errorf("read sqlite_stat1: %w", err)
@@ -683,7 +758,7 @@ func (s *Store) refreshReadPool(ctx context.Context) error {
 }
 
 func reloadStatistics(ctx context.Context, conn *sql.Conn) error {
-	if _, err := conn.ExecContext(ctx, "ANALYZE sqlite_schema"); err != nil {
+	if _, err := conn.ExecContext(ctx, "ANALYZE main.sqlite_schema"); err != nil {
 		return fmt.Errorf("reload statistics: %w", err)
 	}
 	return nil
