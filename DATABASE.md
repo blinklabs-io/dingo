@@ -231,7 +231,8 @@ table rather than the whole pass, which on a large database takes minutes.
 Statistics are therefore not published atomically across tables: between two
 tables some carry new statistics and the rest their previous ones. A pass that
 fails after publishing some tables leaves the read-pool reload due, so the next
-pass of either kind reloads even when it finds the statistics unchanged. A
+pass of any kind runs even when no table has grown, and reloads even when it
+finds the statistics unchanged. A
 database small enough for native analysis is analyzed in one step.
 
 The IndexerDB catches up from genesis behind a ledger already at its tip, so
@@ -270,9 +271,7 @@ passes follow because statistics recorded at startup can understate tables that 
 fills (a node bootstrapped from Mithril records `transaction` and `certs` at
 almost no rows), and every query that reaches `transaction` through `certs` then
 plans a full scan per lookup until the next run. Every pass that runs
-re-analyzes every table, and sampling bounds the index work of each. The write
-pool has one connection, so writers still wait
-for the run. Sampled analysis updates
+re-analyzes every table, and sampling bounds the index work of each. Sampled analysis updates
 `sqlite_stat1` and does not compute full `sqlite_stat4` histograms; explicit
 full `ANALYZE` remains available for completed backfills. PostgreSQL and MySQL
 report the operation unsupported.

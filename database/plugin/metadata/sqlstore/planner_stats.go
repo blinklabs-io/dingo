@@ -159,8 +159,8 @@ func (m sqlitePlannerStatsMetrics) observe(
 // transaction. An epoch or catch-up run is
 // skipped until a table has grown by
 // plannerStatsGrowthNumerator/plannerStatsGrowthDenominator, and at least
-// plannerStatsMinGrowthRows, since the last completed run; a startup run
-// always executes. The table sizes of the last run are kept in
+// plannerStatsMinGrowthRows, since the last completed run, unless a failed
+// run left the read-pool reload due; a startup run always executes. The table sizes of the last run are kept in
 // memory only: a restart runs a startup pass anyway, so nothing needs to
 // survive one.
 func (s *Store) OptimizePlannerStatsContext(
@@ -186,7 +186,10 @@ func (s *Store) OptimizePlannerStatsContext(
 	if trigger == PlannerStatsTriggerCatchUp {
 		return s.rescalePlannerStats(ctx, trigger, started, sizes)
 	}
-	if trigger == PlannerStatsTriggerEpoch &&
+	// A reload left due by a failed pass is not skipped: that pass may have
+	// published statistics after the sizes it is measured from were recorded,
+	// so no growth may ever follow to load them.
+	if trigger == PlannerStatsTriggerEpoch && !s.plannerStatsReloadDue &&
 		s.plannerStatsSizes != nil &&
 		!plannerStatsGrown(s.plannerStatsSizes, sizes) {
 		result.Supported = true

@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -395,6 +396,45 @@ func TestOptimizePlannerStatsReloadsAfterAPartialPass(t *testing.T) {
 		ctx, PlannerStatsTriggerStartup,
 	)
 	require.NoError(t, err)
+	require.True(t, result.Changed,
+		"statistics a failed pass published were never reloaded")
+}
+
+// An epoch pass is skipped while no table has grown, but a failed pass can
+// leave published statistics unloaded with nothing grown since the last
+// completed pass. The skip must not strand them until some table grows.
+func TestOptimizePlannerStatsEpochPassReloadsAfterAFailedPass(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	_, err := store.writeDB.Exec(
+		"CREATE TABLE planner_epoch_reload (id INTEGER PRIMARY KEY)",
+	)
+	require.NoError(t, err)
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+
+	failing := SQLiteDialect().(dialect)
+	inner := failing.optimize
+	failing.optimize = func(ctx context.Context, exec Execer) error {
+		if err := inner(ctx, exec); err != nil {
+			return err
+		}
+		return errors.New("planner pass failed after publishing")
+	}
+	store.dialect = failing
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.ErrorContains(t, err, "failed after publishing")
+
+	unchanged := SQLiteDialect().(dialect)
+	unchanged.optimize = func(context.Context, Execer) error { return nil }
+	store.dialect = unchanged
+	result, err := store.OptimizePlannerStatsContext(
+		ctx, PlannerStatsTriggerEpoch,
+	)
+	require.NoError(t, err)
+	require.False(t, result.Skipped,
+		"an epoch pass was skipped with a reload still due")
 	require.True(t, result.Changed,
 		"statistics a failed pass published were never reloaded")
 }
