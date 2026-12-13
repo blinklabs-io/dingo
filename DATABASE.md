@@ -6171,14 +6171,18 @@ the stored blocks as they age past the window, as it does on any node.
 
 A tombstoned block keeps its `bi`, `bh` and `bp` metadata, so its slot, hash,
 number, type and previous hash stay readable. `database.RetainedBlockBeforeSlot`,
-`Database.RetainedBlockByIndex` and `Chain.RetainedBlockBeforeSlot` return such a
+`database.RetainedFirstBlockAtOrAfterSlotTxn`, `Database.RetainedBlockByIndex`
+and `Chain.RetainedBlockBeforeSlot` return such a
 block with an empty `Cbor` instead of failing with `types.ErrHistoryExpired`,
 reading local data only. A tombstoned synthetic blob keeps its ID 0 metadata
 and is skipped like an unexpired one; a tombstone whose metadata is missing
 still fails. The epoch nonce computation uses them because it needs the last
 block's slot, hash and previous hash, and reads the nonce itself from
-`block_nonce`. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
-`BlockByPoint`) still fail on an expired body.
+`block_nonce`. The stake-reward replay decision at an epoch boundary uses
+`RetainedFirstBlockAtOrAfterSlotTxn` because it needs only the slot of the
+first block of an epoch, so a node that expires block bodies decides as one
+that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
+`BlockByPoint`, `FirstBlockAtOrAfterSlot`) still fail on an expired body.
 
 ### Transactions, UTxO, and API Indexes
 

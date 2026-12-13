@@ -2308,6 +2308,28 @@ func FirstBlockAtOrAfterSlotTxn(
 	txn *Txn,
 	slotNumber uint64,
 ) (models.Block, error) {
+	return firstBlockAtOrAfterSlotTxn(txn, slotNumber, false)
+}
+
+// RetainedFirstBlockAtOrAfterSlotTxn is FirstBlockAtOrAfterSlotTxn for callers
+// that read only the slot, hash, number, type, and previous hash. A block whose
+// body history expiry has removed is returned from its retained metadata with
+// an empty Cbor instead of failing with types.ErrHistoryExpired, so the answer
+// is the one a node that keeps every body gives. A tombstoned synthetic blob is
+// skipped as an unexpired one is; a tombstone whose metadata is missing still
+// fails. Callers that read the body must use FirstBlockAtOrAfterSlotTxn.
+func RetainedFirstBlockAtOrAfterSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+) (models.Block, error) {
+	return firstBlockAtOrAfterSlotTxn(txn, slotNumber, true)
+}
+
+func firstBlockAtOrAfterSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -2338,7 +2360,13 @@ func FirstBlockAtOrAfterSlotTxn(
 			strings.HasSuffix(string(k), types.BlockBlobMetadataKeySuffix) {
 			continue
 		}
-		blk, err := blockByKey(txn, k)
+		var blk models.Block
+		var err error
+		if retained {
+			blk, err = retainedBlockByKey(txn, k)
+		} else {
+			blk, err = blockByKey(txn, k)
+		}
 		if err != nil {
 			return models.Block{}, err
 		}
