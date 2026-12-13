@@ -207,6 +207,7 @@ func (p *PeerChainTip) ApplyRollback(
 		return
 	}
 	p.trimAdmittedTipHistory(point)
+	previouslyUnknown := p.rollbackBlockUnknown
 	p.rollbackBlockUnknown = false
 	previousObservedTip := p.ObservedTip
 	p.Tip = tip
@@ -220,6 +221,10 @@ func (p *PeerChainTip) ApplyRollback(
 		if previousObservedTip.Point.Slot == point.Slot &&
 			bytes.Equal(previousObservedTip.Point.Hash, point.Hash) {
 			p.ObservedTip = cloneObservedTip(previousObservedTip)
+			// A repeat of an unresolved rollback matches the zero block
+			// number the previous one left behind, which is still unknown.
+			p.rollbackBlockUnknown = previouslyUnknown &&
+				previousObservedTip.BlockNumber == 0
 			found = true
 		}
 		for i := len(p.observedTipHistory) - 1; !found && i >= 0; i-- {

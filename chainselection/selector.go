@@ -4509,8 +4509,9 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 //   - the incumbent is no longer selectable (gone/disconnected/ineligible/
 //     stale/implausible).
 //   - the incumbent was registered from a rollback and has not delivered a
-//     header yet (awaitingFirstHeader) — it has no head to micro-fork from, so
-//     a real delivered frontier always replaces it.
+//     header yet (awaitingFirstHeader), or rolled back to a point whose block
+//     number is unknown (rollbackBlockUnknown) — it has no known head to
+//     micro-fork from, so a real delivered frontier always replaces it.
 //   - the applied local tip has stalled past catchUpPinStallTimeout
 //     (progress-aware escape — cannot pin to a dead peer forever).
 //   - the challenger is genuinely ahead of the incumbent by more than
@@ -4548,7 +4549,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 	// longer-chain escape below cannot do that on its own, because the
 	// incumbent's selection block number is 0 ("nothing delivered yet"), so
 	// every challenger within catchUpPinHeadMargin of genesis still pins.
-	if incumbentTip.awaitingFirstHeader {
+	if incumbentTip.frontierUnknown() {
 		return false
 	}
 	// Release if the incumbent is no longer a viable selection target.

@@ -129,3 +129,85 @@ func TestTrackedPeerKnownFrontierFarBehindStaysUnselectable(t *testing.T) {
 		assert.Nil(t, cs.SelectBestChain())
 	})
 }
+
+// Repeating a rollback to the same unresolved point must not turn its unknown
+// block number into a delivered frontier at block 0: the peer stays measured
+// by its advertised tip rather than being skipped as implausibly behind.
+func TestRepeatedRollbackToUnknownBlockKeepsFrontierUnknown(t *testing.T) {
+	t.Parallel()
+	const k = 10
+	const localBlock = 1000
+	cs := NewChainSelector(ChainSelectorConfig{SecurityParam: k})
+	local := ochainsync.Tip{
+		Point:       ocommon.Point{Slot: localBlock, Hash: []byte("local")},
+		BlockNumber: localBlock,
+	}
+	cs.SetLocalTip(local)
+	conn := newTestConnectionId(1)
+	require.True(t, cs.UpdatePeerTip(conn, local, nil))
+	point := ocommon.Point{Slot: 990, Hash: []byte("queued-header")}
+	advertised := ochainsync.Tip{
+		Point:       ocommon.Point{Slot: 9000, Hash: []byte("network")},
+		BlockNumber: 5000,
+	}
+
+	for range 2 {
+		cs.HandlePeerRollbackEvent(newRollbackEvent(conn, point, advertised))
+		require.True(t, cs.peerTips[conn].frontierUnknown())
+		require.Equal(t, uint64(0), cs.peerTips[conn].SelectionTip().BlockNumber)
+		best := cs.SelectBestChain()
+		require.NotNil(t, best, "unknown frontier must not read as block 0")
+		assert.Equal(t, conn, *best)
+	}
+}
+
+// An incumbent whose frontier is unknown after a rollback has no delivered
+// head to micro-fork from, so a peer with a real delivered frontier must be
+// able to take the pipeline from it.
+func TestUnknownFrontierIncumbentDoesNotPinOutDeliveredChallenger(
+	t *testing.T,
+) {
+	t.Parallel()
+	const k = 10
+	cs := NewChainSelector(ChainSelectorConfig{
+		SecurityParam:             k,
+		DisableEventSubscriptions: true,
+	})
+	local := ochainsync.Tip{
+		Point:       ocommon.Point{Slot: 1, Hash: []byte("local")},
+		BlockNumber: 1,
+	}
+	cs.SetLocalTip(local)
+	rollbackConn := newTestConnectionId(1)
+	deliveredConn := newTestConnectionId(2)
+	require.True(t, cs.UpdatePeerTip(rollbackConn, local, nil))
+	cs.HandlePeerRollbackEvent(newRollbackEvent(
+		rollbackConn,
+		ocommon.Point{Slot: 1, Hash: []byte("unresolved")},
+		ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 4, Hash: []byte("advertised")},
+			BlockNumber: 4,
+		},
+	))
+	incumbent := cs.GetPeerTip(rollbackConn)
+	require.NotNil(t, incumbent)
+	require.False(t, incumbent.awaitingFirstHeader)
+	require.True(t, incumbent.frontierUnknown())
+	best := cs.GetBestPeer()
+	require.NotNil(t, best)
+	require.Equal(t, rollbackConn, *best)
+
+	require.True(t, cs.UpdatePeerTip(
+		deliveredConn,
+		ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 2, Hash: []byte("delivered")},
+			BlockNumber: 2,
+		},
+		nil,
+	))
+	cs.EvaluateAndSwitch()
+
+	best = cs.GetBestPeer()
+	require.NotNil(t, best)
+	assert.Equal(t, deliveredConn, *best)
+}
