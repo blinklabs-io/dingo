@@ -3732,7 +3732,15 @@ func (m *VoteManager) runScheduledVote(
 	id uint64,
 ) {
 	if !m.takeScheduledVote(rbHash, id) {
-		// Cancelled by Stop, a rollback or pruning after it fired.
+		// Cancelled by Stop, a rollback or pruning after it fired. Hold
+		// localEmissionMu, as closeVoteWindow does, so the window cannot
+		// end between this count and the decision, and count nothing if
+		// it already ended with a counted reason.
+		m.localEmissionMu.Lock()
+		defer m.localEmissionMu.Unlock()
+		if m.voteWindowCountedAtEnd(rbHash, record) {
+			return
+		}
 		m.noteVoteNotEmitted(voteNotEmittedSuperseded)
 		m.decideVoteWindow(rbHash, record, lifecycle)
 		return
@@ -4400,7 +4408,7 @@ func (m *VoteManager) observeIssuedAnnouncement(
 	}
 	m.announcements[rbHash] = record
 	if windowOpen {
-		m.openVoteWindowLocked(rbHash, record, window, seenAt)
+		m.openVoteWindowLocked(rbHash, record, window)
 	}
 	validated, ok := m.validatedAnnouncements[rbHash]
 	ready := ok && validated.ebHash == ebHash

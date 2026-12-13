@@ -152,7 +152,6 @@ func (m *VoteManager) openVoteWindowLocked(
 	rbHash lcommon.Blake2b256,
 	record announcementRecord,
 	timing voteWindowTiming,
-	now time.Time,
 ) {
 	if !m.running {
 		return
@@ -177,7 +176,10 @@ func (m *VoteManager) openVoteWindowLocked(
 		lifecycle:      m.lifecycle,
 		headerDeadline: timing.headerDeadline,
 		deadline:       timing.deadline,
-		timer: time.AfterFunc(timing.deadline.Sub(now), func() {
+		// The delay is taken now, not from when the announcement was
+		// stamped seen, so the parameter lookup and the wait for mu do not
+		// move the window's end past its deadline.
+		timer: time.AfterFunc(time.Until(timing.deadline), func() {
 			m.closeVoteWindow(rbHash, id)
 		}),
 	}
@@ -256,10 +258,11 @@ func (m *VoteManager) closeVoteWindow(rbHash lcommon.Blake2b256, id uint64) {
 // decided ends its window without a vote. It applies the emission path's
 // checks in that path's first-match order, against the state at the
 // window's end, and stops short of the committee lookup: an announcement
-// that reaches the end of its window with no validation result for its
-// endorser block is counted as not_validated, at the point where emission
-// would count an endorser block that validated too late as
-// validation_deadline, before it asks for seats. Callers must hold mu.
+// whose endorser block validated is counted as validation_deadline or
+// too_late, as emission would count it after the deadline, and one that
+// reaches the end of its window with no validation result for its endorser
+// block is counted as not_validated at that same point, before emission
+// asks for seats. Callers must hold mu.
 func (m *VoteManager) voteWindowEndReasonLocked(
 	rbHash lcommon.Blake2b256,
 	window *voteWindowRecord,
@@ -291,6 +294,17 @@ func (m *VoteManager) voteWindowEndReasonLocked(
 	if record.slot < m.votingRoundFloor ||
 		record.slot != m.latestRbSlot || rbHash != m.latestRbHash {
 		return voteNotEmittedNotLatestRb
+	}
+	if validated, ok := m.validatedAnnouncements[rbHash]; ok &&
+		validated.ebHash == window.ebHash {
+		// The endorser block validated, but no emission attempt ran
+		// before the window ended -- one was queued behind another local
+		// emission. Count it as that attempt would after the deadline
+		// (localVoteChainReasonLocked, localVoteReadiness).
+		if !validated.seenAt.Before(window.deadline) {
+			return voteNotEmittedValidationDeadline
+		}
+		return voteNotEmittedTooLate
 	}
 	return voteNotEmittedNotValidated
 }

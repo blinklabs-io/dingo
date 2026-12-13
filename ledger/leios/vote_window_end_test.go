@@ -233,3 +233,130 @@ func TestVoteManagerVoteWindowsAreBounded(t *testing.T) {
 		})
 	})
 }
+
+// An endorser block that validated inside the window, but whose emission
+// attempt had not run when the window ended -- it was queued behind another
+// local emission -- is counted as emission would count it after the
+// deadline: too_late when it validated before the deadline, and
+// validation_deadline when it validated at or after it. Neither is
+// not_validated, and the queued attempt counts nothing more.
+func TestVoteManagerWindowEndCountsValidatedButUnemittedAnnouncement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("validated before the deadline", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newVoteWindowHarness(t, onTimeVoteTiming, nil)
+			h.observe()
+			time.Sleep(time.Until(h.onset.Add(voteWindowOpens)))
+			// Validation is recorded; its emission attempt waits.
+			record, lifecycle, ready := h.fixture.mgr.recordValidatedEndorserBlock(
+				headerArmingRbSlot, voteWindowRbHash, voteWindowEbHash,
+			)
+			require.True(t, ready)
+			h.untilWindowEnd(t, 0)
+
+			assert.Equal(t, float64(1), h.notEmitted(voteNotEmittedTooLate))
+			assert.Zero(t, h.notEmitted(voteNotEmittedNotValidated),
+				"the endorser block validated")
+
+			// The queued attempt runs after the window ended.
+			h.fixture.mgr.emitPrototypeVote(voteWindowRbHash, record, lifecycle)
+			assert.False(t, h.voted())
+			assert.Equal(t, float64(1), h.notEmittedTotal(),
+				"exactly one reason for the announcement")
+		})
+	})
+
+	t.Run("validated at the deadline", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newVoteWindowHarness(t, onTimeVoteTiming, nil)
+			h.observe()
+			// Hold the window's end so validation lands at the deadline
+			// before the end is processed.
+			mgr := h.fixture.mgr
+			mgr.mu.Lock()
+			window := mgr.voteWindows[voteWindowRbHash]
+			stopped := window.timer.Stop()
+			id := window.id
+			mgr.mu.Unlock()
+			require.True(t, stopped)
+			time.Sleep(time.Until(h.onset.Add(voteWindowDeadline)))
+			_, _, ready := mgr.recordValidatedEndorserBlock(
+				headerArmingRbSlot, voteWindowRbHash, voteWindowEbHash,
+			)
+			require.True(t, ready)
+			mgr.closeVoteWindow(voteWindowRbHash, id)
+
+			assert.Equal(t, float64(1),
+				h.notEmitted(voteNotEmittedValidationDeadline))
+			assert.Equal(t, float64(1), h.notEmittedTotal())
+		})
+	})
+}
+
+// A scheduled attempt whose timer fired as a rollback cancelled it, and that
+// only reaches its claim after the window ended, counts nothing: the window's
+// end already counted the announcement as superseded.
+func TestVoteManagerCancelledScheduledVoteAfterWindowEndCountsOnce(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newVoteWindowHarness(t, onTimeVoteTiming, nil)
+		time.Sleep(time.Until(h.onset.Add(time.Second)))
+		h.announce()
+		scheduled, fired := h.pendingVote()
+		require.NotNil(t, scheduled.timer)
+		h.fixture.mgr.handleChainHeaderInvalidation(
+			chain.ChainHeaderInvalidationEvent{
+				Point:    ocommon.Point{Slot: headerArmingRbSlot - 1},
+				RbHashes: []lcommon.Blake2b256{voteWindowRbHash},
+				Reason:   "test",
+			},
+		)
+		h.untilWindowEnd(t, 0)
+		require.Equal(t, float64(1), h.notEmitted(voteNotEmittedSuperseded))
+
+		// The cancelled timer's callback, delayed past the window's end.
+		fired()
+		assert.Equal(t, float64(1), h.notEmitted(voteNotEmittedSuperseded))
+		assert.Equal(t, float64(1), h.notEmittedTotal(),
+			"exactly one reason for the announcement")
+	})
+}
+
+// slowVoteTiming is onTimeVoteTiming whose first lookup takes lag, as a
+// protocol-parameter read can.
+type slowVoteTiming struct {
+	lag   time.Duration
+	calls int
+}
+
+func (s *slowVoteTiming) LeiosVotingParameters(
+	epoch uint64,
+) (time.Duration, time.Duration, error) {
+	s.calls++
+	if s.calls == 1 {
+		time.Sleep(s.lag)
+	}
+	return onTimeVoteTiming.LeiosVotingParameters(epoch)
+}
+
+// The window ends at its deadline even when arming it took time after the
+// announcement was stamped seen.
+func TestVoteManagerWindowEndsAtDeadlineDespiteSlowArming(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newVoteWindowHarness(t, onTimeVoteTiming, nil)
+		// Set before any manager goroutine reads it.
+		h.fixture.mgr.votingParamsProvider = &slowVoteTiming{lag: time.Second}
+		h.observe()
+		h.untilWindowEnd(t, 0)
+
+		assert.Equal(t, float64(1),
+			h.notEmitted(voteNotEmittedNotValidated),
+			"the window ended at its deadline")
+	})
+}
