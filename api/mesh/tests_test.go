@@ -719,6 +719,8 @@ type fakeDatabase struct {
 	// opened with, as a real snapshot keeps the rows it was opened over.
 	afterAnchor    func()
 	afterBlockRead func()
+	// snapshotErr fails opening a read snapshot.
+	snapshotErr error
 }
 
 // fakeSnapshot is a MeshSnapshot over the lookups a fakeDatabase held when
@@ -736,6 +738,9 @@ func (f *fakeDatabase) ReadSnapshot(
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if f.snapshotErr != nil {
+		return f.snapshotErr
 	}
 	frozen := *f
 	snap := &fakeSnapshot{fakeDatabase: &frozen}

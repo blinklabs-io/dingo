@@ -5569,9 +5569,10 @@ The Blockfrost network and network eras routes read the IndexerDB and are gated
 as current state. Transaction submit and evaluation, the mempool and health
 routes are served from the ledger and are never gated. Mesh reports the
 IndexerDB tip, hides blocks above it, and gates its account, block and network
-status routes the same way. Mesh reads the block a block or balance response
-reports and the rows it pairs with it in one IndexerDB read snapshot. The block
-index is written by the ledger's commits, which that snapshot does not hold
+status routes the same way. Mesh resolves the block that `/block` and
+historical `/account/balance` requests report, and reads the rows it pairs with
+it, in one IndexerDB read snapshot; a current-tip balance uses that snapshot's
+tip. The block index is written by the ledger's commits, which that snapshot does not hold
 off, so while a ledger rollback has removed the IndexerDB tip block from the
 block index, Mesh refuses block lookups with a retriable unavailable error
 rather than pair a block of the new chain with rows of the old one. A

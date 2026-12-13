@@ -122,9 +122,15 @@ func (s *Server) writeAccountBalanceError(
 		s.logger.Debug("account balance read canceled", "error", err)
 		return
 	}
+	// A snapshot that fails to open is reported before the account is
+	// validated, so the identifier may be absent.
+	var address string
+	if req.AccountIdentifier != nil {
+		address = req.AccountIdentifier.Address
+	}
 	s.logger.Error(
 		"failed to query account balance",
-		"address", req.AccountIdentifier.Address,
+		"address", address,
 		"slot", point.slot,
 		"historical", point.historical,
 		"error", err,
