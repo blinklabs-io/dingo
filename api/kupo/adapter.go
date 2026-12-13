@@ -347,6 +347,9 @@ func (i *nodeMatchIterator) loadPage() error {
 		}
 		i.txn = txn
 		if err := i.checkSameChain(tip.Point); err != nil {
+			// A snapshot left in place would make a retried Next skip the
+			// check and serve rows from the chain that was just refused.
+			i.releaseSnapshot()
 			return err
 		}
 	}

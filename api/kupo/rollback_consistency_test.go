@@ -139,6 +139,35 @@ func TestMatchStreamEndsWhenTheChainChangesBetweenPages(t *testing.T) {
 	}
 }
 
+// TestMatchStreamRefusesRetryAfterChainChange pins that a rejected page
+// snapshot is released and that a retried Next checks the chain again instead
+// of reading rows through the refused snapshot.
+func TestMatchStreamRefusesRetryAfterChainChange(t *testing.T) {
+	t.Parallel()
+
+	enterprise := historyFixtureEnterprise(t)
+	adapter, db, _ := newHistoryFixture(
+		t,
+		func(int) lcommon.Address { return enterprise },
+		0,
+	)
+	iter := openMatchesAtPageBoundary(t, adapter)
+	setIndexerTip(t, adapter, db, indexerdb.Tip{
+		Slot:        historyFixtureSlots - 2,
+		BlockNumber: historyFixtureSlots - 2,
+		Hash:        bytes.Repeat([]byte{0xcc}, 32),
+	})
+
+	_, _, err := iter.Next()
+	require.ErrorIs(t, err, ErrChainChanged)
+	require.Nil(t, iter.(*nodeMatchIterator).txn,
+		"a refused page snapshot must be released")
+
+	_, ok, err := iter.Next()
+	require.ErrorIs(t, err, ErrChainChanged)
+	require.False(t, ok)
+}
+
 // TestMatchStreamContinuesWhenTheOriginalTipRemainsCanonical is the control:
 // a later snapshot whose tip is newer, with the first snapshot's tip block
 // still canonical, is the same chain and the stream completes.
