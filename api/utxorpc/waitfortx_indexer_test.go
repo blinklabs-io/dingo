@@ -15,11 +15,14 @@
 package utxorpc
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query/queryconnect"
@@ -81,4 +84,52 @@ func TestConnect_WaitForTx_ConfirmsTransactionOnlyInIndexerDB(t *testing.T) {
 	require.NotNil(t, result.resp)
 	require.Equal(t, submit.Stage_STAGE_CONFIRMED, result.resp.GetStage())
 	require.Equal(t, txHash, result.resp.GetRef())
+}
+
+type failingCommittedLookupDB struct {
+	QueryDatabase
+	err error
+}
+
+func (f failingCommittedLookupDB) CommittedTransactionHashes(
+	context.Context,
+	[][]byte,
+) ([][]byte, error) {
+	return nil, f.err
+}
+
+// A failed IndexerDB lookup ends the stream with the error rather than
+// leaving the client to wait out its deadline.
+func TestWaitForTxIndexerLookupError(t *testing.T) {
+	t.Parallel()
+
+	eb := newControlledWaitForTxEventBus()
+	lookupErr := errors.New("indexer lookup failed")
+	ledgerState := &waitForTxLedgerStub{
+		transactionByHash: func([]byte) (*models.Transaction, error) {
+			return nil, nil
+		},
+	}
+	server := &submitServiceServer{
+		utxorpc: NewUtxorpc(UtxorpcConfig{
+			EventBus:    eb,
+			LedgerState: ledgerState,
+			QueryDatabase: failingCommittedLookupDB{
+				QueryDatabase: stubQueryDB(ledgerState),
+				err:           lookupErr,
+			},
+			ServerTimeout: time.Second,
+		}),
+	}
+
+	err := server.waitForTx(
+		t.Context(),
+		[][]byte{bytes.Repeat([]byte{0xc4}, 32)},
+		func(*submit.WaitForTxResponse) error {
+			t.Fatal("a failed durable lookup must not confirm the transaction")
+			return nil
+		},
+	)
+	require.ErrorIs(t, err, lookupErr)
+	require.ErrorContains(t, err, "lookup committed transactions")
 }
