@@ -15,7 +15,9 @@
 package badgerutxo_test
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"runtime/metrics"
 	"testing"
 
@@ -125,4 +127,45 @@ func TestRollbackDoesNotRescanFromTheTop(t *testing.T) {
 			)
 		})
 	}
+}
+
+// A read of a row as of an earlier slot walks the state journal after that
+// slot and reads a value only for an entry under the key it wants. Badger's
+// value prefetch starts a goroutine for every entry the walk passes, so n
+// unrelated entries must not start n goroutines in any of the three walks.
+func TestRowsAsOfASlotStartNoPrefetchGoroutines(t *testing.T) {
+	// Not t.Parallel: the assertion is a delta of the process-wide
+	// goroutines-created counter, which a concurrent test would move.
+	const n = 300
+	s := smallRollbackStore(t, t.TempDir())
+	defer s.Close()
+	bootstrap(t, s, point(0, 0))
+	tip := point(10, 0x0a)
+	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
+		Rows: journaledRows(tip.Slot, 7, n, 9),
+	})
+	require.NoError(t, err)
+	// Every journal entry is under {'Z', 7}; none is under what is read.
+	other := []byte{'Q', 1}
+	before := goroutinesCreated()
+	_, ok, err := s.RowAt(other, 0)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.NoError(t, s.RowsAt(other, 0, func(_, _ []byte) error {
+		return errors.New("no row is under the prefix")
+	}))
+	require.NoError(t, s.RowsAtPrefixes(
+		context.Background(), [][]byte{other}, 0,
+		func(int, []byte, []byte) error {
+			return errors.New("no row is under the prefix")
+		},
+	))
+	created := goroutinesCreated() - before
+	// Prefetch costs one goroutine per entry walked, ~3*n over the three
+	// walks, and ~n for any one of them; the reads' own bookkeeping stays far
+	// below n/2.
+	require.Less(
+		t, created, uint64(n/2),
+		"three walks of %d journal entries started %d goroutines", n, created,
+	)
 }
