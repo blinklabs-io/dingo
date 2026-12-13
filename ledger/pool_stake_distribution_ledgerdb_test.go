@@ -72,11 +72,16 @@ type countingSnapshotSet struct {
 }
 
 func (s *countingSnapshotSet) PoolStakeSnapshots(
-	_ uint64,
-	_ string,
+	epoch uint64,
+	typ string,
 	limit int,
 ) ([]*models.PoolStakeSnapshot, error) {
-	rows := s.rows
+	var rows []*models.PoolStakeSnapshot
+	for _, r := range s.rows {
+		if r.Epoch == epoch && r.SnapshotType == typ {
+			rows = append(rows, r)
+		}
+	}
 	if limit > 0 && len(rows) > limit {
 		rows = rows[:limit]
 	}
@@ -85,12 +90,13 @@ func (s *countingSnapshotSet) PoolStakeSnapshots(
 }
 
 func (s *countingSnapshotSet) PoolStakeSnapshot(
-	_ uint64,
-	_ string,
+	epoch uint64,
+	typ string,
 	poolKeyHash []byte,
 ) (*models.PoolStakeSnapshot, error) {
 	for _, r := range s.rows {
-		if bytes.Equal(r.PoolKeyHash, poolKeyHash) {
+		if r.Epoch == epoch && r.SnapshotType == typ &&
+			bytes.Equal(r.PoolKeyHash, poolKeyHash) {
 			s.maxRead = max(s.maxRead, 1)
 			return r, nil
 		}
@@ -149,11 +155,11 @@ func TestTotalActiveStakeFromReadySummaryReadsNoRows(t *testing.T) {
 			2: {Epoch: 2, TotalActiveStake: dbtypes.Uint64(900)},
 		},
 	}}
-	for _, epoch := range []uint64{1, 2} {
+	for i, epoch := range []uint64{1, 2, 2} {
 		set.rows = append(set.rows, &models.PoolStakeSnapshot{
 			Epoch:        epoch,
 			SnapshotType: snapshotTypeMark,
-			PoolKeyHash:  repeatedBytes(28, byte(epoch)),
+			PoolKeyHash:  repeatedBytes(28, byte(i+1)),
 			TotalStake:   dbtypes.Uint64(7),
 		})
 	}
@@ -164,7 +170,8 @@ func TestTotalActiveStakeFromReadySummaryReadsNoRows(t *testing.T) {
 	require.Equal(t, uint64(500), total)
 	require.Zero(t, set.maxRead)
 
-	// A summary that is not ready does not answer: the rows are summed.
+	// A summary that is not ready does not answer: that epoch's rows are
+	// summed.
 	total, err = ls.ledgerDB().GetTotalActiveStake(2, snapshotTypeMark, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(14), total)
