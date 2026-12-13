@@ -57,6 +57,9 @@ const (
 	// logHTTPURL renders an HTTP(S) URL with its whole userinfo and its
 	// credential parameters removed. Any other shape is redacted.
 	logHTTPURL
+	// logOrigin is logHTTPURL for a value that may omit its scheme
+	// ("host:port"), which is read as HTTPS.
+	logOrigin
 	// logHostOnly renders an HTTP(S) URL as scheme, host, and port only.
 	// The path is dropped as well as the credentials, because a mirror can
 	// carry a capability token in it. Any other shape is redacted.
@@ -94,15 +97,8 @@ var logSecretConfigFields = []string{
 // ("scheme://user:password@host") or as a credential-shaped query
 // parameter.
 var logURIConfigFields = []string{
-	"BarkBaseUrl",
-	"BarkBlockDownloadHosts",
 	"DatabaseLifecycle.SnapshotCloudDestination",
-	"Mithril.AggregatorURL",
 	"Mithril.Server.ArtifactStore",
-	"Mithril.Server.PublicBaseURL",
-	"Mithril.Server.RedirectBaseURL",
-	"OffchainMetadata.IPFSGatewayURL",
-	"TracingEndpoint",
 }
 
 // logHostOnlyConfigFields are Config field paths holding an operator-chosen
@@ -128,7 +124,19 @@ var logURLOrPathConfigFields = []string{
 // logHTTPURLConfigFields are Config field paths that must hold an HTTP(S)
 // URL whose username can itself be the credential.
 var logHTTPURLConfigFields = []string{
+	"BarkBaseUrl",
 	"KoiosParity.BaseURL",
+	"Mithril.AggregatorURL",
+	"Mithril.Server.PublicBaseURL",
+	"Mithril.Server.RedirectBaseURL",
+	"OffchainMetadata.IPFSGatewayURL",
+	"TracingEndpoint",
+}
+
+// logOriginConfigFields are Config field paths holding HTTP(S) origins that
+// may omit the scheme, whose username can itself be the credential.
+var logOriginConfigFields = []string{
+	"BarkBlockDownloadHosts",
 }
 
 // logProviderConfigFields are Config field paths holding a plugin
@@ -442,6 +450,7 @@ var configLogClasses = sync.OnceValue(func() map[string]logClass {
 		logURI:            logURIConfigFields,
 		logURLOrPath:      logURLOrPathConfigFields,
 		logHTTPURL:        logHTTPURLConfigFields,
+		logOrigin:         logOriginConfigFields,
 		logHostOnly:       logHostOnlyConfigFields,
 		logProviderConfig: logProviderConfigFields,
 		logSelectionMap:   logSelectionMapConfigFields,
@@ -618,6 +627,8 @@ func classedValue(v reflect.Value, class logClass) slog.Value {
 		return mappedValue(v, redactURLCredentialsOrPath, redactedValue)
 	case logHTTPURL:
 		return mappedValue(v, redactHTTPURLCredentials, redactedValue)
+	case logOrigin:
+		return mappedValue(v, redactOriginCredentials, redactedValue)
 	case logHostOnly:
 		return mappedValue(v, redactURLToHost, redactedValue)
 	case logPlain:
@@ -919,6 +930,21 @@ func redactHTTPURLCredentials(s string) string {
 	return redactURLCredentialsOrPath(s)
 }
 
+// redactOriginCredentials is redactHTTPURLCredentials for a value whose
+// scheme may be omitted. The scheme is supplied before redaction so a
+// schemeless "token@host" loses its userinfo, and removed again afterwards.
+func redactOriginCredentials(s string) string {
+	if s == "" || hasURLScheme(strings.TrimSpace(s)) {
+		return redactHTTPURLCredentials(s)
+	}
+	const assumed = "https://"
+	redacted := redactHTTPURLCredentials(assumed + strings.TrimSpace(s))
+	if redacted == redactedPlaceholder {
+		return redacted
+	}
+	return strings.TrimPrefix(redacted, assumed)
+}
+
 func redactURLCredentialsOrPath(s string) string {
 	leading := len(s) - len(strings.TrimLeftFunc(s, unicode.IsSpace))
 	value := s[leading:]
@@ -926,11 +952,19 @@ func redactURLCredentialsOrPath(s string) string {
 		!strings.HasPrefix(strings.ToLower(value), "https://") {
 		return s
 	}
-	redacted := redactURLUserinfo(redactCredentialParams(value))
+	redacted := redactURLSecrets(value)
 	if !parsesAsURL(redacted, true) {
 		return redactedPlaceholder
 	}
 	return s[:leading] + redacted
+}
+
+// redactURLSecrets removes the userinfo and every credential parameter from
+// a URL. The userinfo goes first: a credential-named parameter such as
+// "&token=x@host" would otherwise consume the '@' that ends the userinfo,
+// and the username before it would then be kept as if it were a host.
+func redactURLSecrets(s string) string {
+	return redactCredentialParams(redactURLUserinfo(s))
 }
 
 // redactURLUserinfo removes the entire userinfo component. Unlike generic
@@ -1466,7 +1500,7 @@ func isLowerByte(b byte) bool { return b >= 'a' && b <= 'z' }
 
 func isUpperByte(b byte) bool { return b >= 'A' && b <= 'Z' }
 
-var urlInTextPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+var urlInTextPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 
 // RedactCredentialsInText removes credentials from every http(s) URL in
 // free text such as an error message: the whole userinfo component and the
@@ -1478,7 +1512,7 @@ var urlInTextPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 func RedactCredentialsInText(s string) string {
 	malformed := false
 	out := urlInTextPattern.ReplaceAllStringFunc(s, func(u string) string {
-		redacted := redactURLUserinfo(redactCredentialParams(u))
+		redacted := redactURLSecrets(u)
 		// Punctuation that follows a URL in prose is not part of it.
 		if !parsesAsURL(strings.TrimRight(redacted, `.,;:!?)]}\`), true) {
 			malformed = true

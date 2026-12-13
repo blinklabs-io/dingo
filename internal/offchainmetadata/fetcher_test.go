@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -824,6 +825,30 @@ func TestResolveIPFSURLRejectsPathTraversal(t *testing.T) {
 	)
 
 	require.ErrorContains(t, err, "invalid IPFS path segment")
+}
+
+// TestResolveIPFSURLMalformedGatewayErrorOmitsGateway covers a gateway URL
+// that does not parse. url.Parse quotes its whole input, and a '/' in a
+// password ends the authority early, so the error must not quote it.
+func TestResolveIPFSURLMalformedGatewayErrorOmitsGateway(t *testing.T) {
+	t.Parallel()
+
+	const (
+		username = "SENTINEL-GATEWAY-USER"
+		secret   = "SENTINEL-GATEWAY-SECRET"
+	)
+	_, err := resolveFetchURL(
+		"ipfs://bafkqaaa",
+		"https://"+username+":"+secret+"/x@gateway.example/ipfs/",
+		false,
+	)
+
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), username)
+	require.NotContains(t, err.Error(), secret)
+	// The cause stays reachable for callers that classify it.
+	var parseErr *url.Error
+	require.ErrorAs(t, err, &parseErr)
 }
 
 func TestResolveFetchURLRejectsBroadcastIPv4(t *testing.T) {

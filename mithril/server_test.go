@@ -625,3 +625,21 @@ func TestServerKeepsMultipartRangesOnLocalStores(t *testing.T) {
 	assert.Contains(t, resp.Header.Get("Content-Type"), "multipart/byteranges")
 	_ = getBody(t, resp)
 }
+
+// TestParsePublicBaseURLErrorOmitsValue covers a value that does not parse:
+// url.Parse quotes its whole input, which may carry credentials.
+func TestParsePublicBaseURLErrorOmitsValue(t *testing.T) {
+	t.Parallel()
+
+	const (
+		user   = "SENTINEL-PUBLIC-USER"
+		secret = "SENTINEL-PUBLIC-SECRET"
+	)
+	_, err := parsePublicBaseURL(
+		"https://" + user + ":" + secret + "/x@snapshots.example.org",
+	)
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), user)
+	assert.NotContains(t, err.Error(), secret)
+}

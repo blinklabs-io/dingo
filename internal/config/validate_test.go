@@ -340,6 +340,25 @@ func TestValidateMithrilPublicBaseURL(t *testing.T) {
 	}
 }
 
+// TestValidateMithrilPublicBaseURLMalformedErrorOmitsValue covers a value
+// that does not parse: url.Parse quotes its whole input, and a '/' in a
+// password ends the authority early, so the error must not quote it.
+func TestValidateMithrilPublicBaseURLMalformedErrorOmitsValue(t *testing.T) {
+	t.Parallel()
+
+	const (
+		username = "SENTINEL-PUBLIC-BASE-USERNAME"
+		secret   = "SENTINEL-PUBLIC-BASE-SECRET"
+	)
+	err := ValidateMithrilPublicBaseURL(
+		"https://" + username + ":" + secret + "/x@snapshots.example.org",
+	)
+
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), username)
+	require.NotContains(t, err.Error(), secret)
+}
+
 func TestValidate(t *testing.T) {
 	tests := []struct {
 		name    string
