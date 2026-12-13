@@ -286,7 +286,7 @@ func TestCountBlocksAndOldestSlot_ExcludesTombstonedBlocks(t *testing.T) {
 
 	txn := db.BlobTxn(true)
 	require.NoError(t, txn.Do(func(txn *Txn) error {
-		return db.tombstoneBlockTxn(txn, 100, oldestHash)
+		return tombstoneBlock(db, txn, 100, oldestHash)
 	}))
 
 	count, oldestSlot, err := db.CountBlocksAndOldestSlot(nil)
@@ -639,7 +639,7 @@ func TestRetainedBlockBeforeSlotReturnsExpiredBlockMetadata(t *testing.T) {
 	require.NoError(t, db.SetGenesisCbor(
 		210, bytes.Repeat([]byte{0xcc}, 32), []byte{0x80}, nil,
 	))
-	_, err := db.PruneBlock(ctx, expired.Slot, expired.Hash)
+	_, _, err := db.PruneBlock(ctx, expired.Slot, expired.Hash)
 	require.NoError(t, err)
 
 	_, err = BlockBeforeSlot(ctx, db, 300)
@@ -711,7 +711,7 @@ func TestRetainedBlockBeforeSlotSkipsExpiredSyntheticBlob(t *testing.T) {
 	ctx := context.Background()
 	synthetic := bytes.Repeat([]byte{0xcd}, 32)
 	require.NoError(t, db.SetGenesisCbor(0, synthetic, []byte{0x80}, nil))
-	_, err := db.PruneBlock(ctx, 0, synthetic)
+	_, _, err := db.PruneBlock(ctx, 0, synthetic)
 	require.NoError(t, err)
 
 	_, err = RetainedBlockBeforeSlot(ctx, db, 100)
@@ -723,12 +723,12 @@ func TestRetainedBlockBeforeSlotSkipsExpiredSyntheticBlob(t *testing.T) {
 		Number: 5, Type: 6,
 	}
 	require.NoError(t, db.BlockCreate(expired, nil))
-	_, err = db.PruneBlock(ctx, expired.Slot, expired.Hash)
+	_, _, err = db.PruneBlock(ctx, expired.Slot, expired.Hash)
 	require.NoError(t, err)
 	require.NoError(t, db.SetGenesisCbor(
 		250, bytes.Repeat([]byte{0xd0}, 32), []byte{0x80}, nil,
 	))
-	_, err = db.PruneBlock(ctx, 250, bytes.Repeat([]byte{0xd0}, 32))
+	_, _, err = db.PruneBlock(ctx, 250, bytes.Repeat([]byte{0xd0}, 32))
 	require.NoError(t, err)
 
 	got, err := RetainedBlockBeforeSlot(ctx, db, 300)
@@ -748,7 +748,7 @@ func TestBlockParentPointFirstBlockOverExpiredSyntheticBlob(t *testing.T) {
 	ctx := context.Background()
 	synthetic := bytes.Repeat([]byte{0xd1}, 32)
 	require.NoError(t, db.SetGenesisCbor(0, synthetic, []byte{0x80}, nil))
-	_, err := db.PruneBlock(ctx, 0, synthetic)
+	_, _, err := db.PruneBlock(ctx, 0, synthetic)
 	require.NoError(t, err)
 	first := models.Block{
 		ID: 1, Slot: 400, Hash: bytes.Repeat([]byte{0xd2}, 32),
@@ -1052,10 +1052,10 @@ func TestRetainedFirstBlockAtOrAfterSlotReturnsExpiredBlockMetadata(
 	require.Equal(t, blocks[2].Hash, want[201].Hash)
 
 	for _, b := range blocks {
-		_, err := db.PruneBlock(ctx, b.Slot, b.Hash)
+		_, _, err := db.PruneBlock(ctx, b.Slot, b.Hash)
 		require.NoError(t, err)
 	}
-	_, err := db.PruneBlock(ctx, 150, syntheticHash)
+	_, _, err := db.PruneBlock(ctx, 150, syntheticHash)
 	require.NoError(t, err)
 
 	for slot, unexpired := range want {

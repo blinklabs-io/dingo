@@ -135,7 +135,7 @@ func TestBlockInventoryTracksCommittedMutations(t *testing.T) {
 
 	txn = db.BlobTxn(true)
 	t.Cleanup(txn.Release)
-	require.NoError(t, db.tombstoneBlockTxn(txn, second.Slot, second.Hash))
+	require.NoError(t, tombstoneBlock(db, txn, second.Slot, second.Hash))
 	require.NoError(t, txn.Commit())
 	count, oldest, err = db.CountBlocksAndOldestSlot(nil)
 	require.NoError(t, err)
@@ -662,7 +662,7 @@ func TestBlockInventoryBoundsSequentialOldestRemovalWork(t *testing.T) {
 		txn := db.BlockBlobTxn()
 		t.Cleanup(txn.Release)
 		if i%2 == 0 {
-			require.NoError(t, db.tombstoneBlockTxn(txn, block.Slot, block.Hash))
+			require.NoError(t, tombstoneBlock(db, txn, block.Slot, block.Hash))
 		} else {
 			require.NoError(t, BlockDeleteTxn(txn, block))
 		}

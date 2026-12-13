@@ -311,7 +311,7 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	}
 	first, err := db.BlockAtOrAfterIndex(database.BlockInitialIndex, nil)
 	require.NoError(t, err)
-	_, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
+	_, _, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
 	require.NoError(t, err)
 	require.NoError(t, db.SetChainState(
 		database.HistoryExpiryCursorKey,
@@ -490,7 +490,7 @@ func TestDatumBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	}
 	first, err := db.BlockAtOrAfterIndex(database.BlockInitialIndex, nil)
 	require.NoError(t, err)
-	_, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
+	_, _, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
 	require.NoError(t, err)
 	require.NoError(t, db.SetChainState(
 		database.HistoryExpiryCursorKey,
