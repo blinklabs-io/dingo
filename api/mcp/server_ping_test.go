@@ -57,6 +57,8 @@ func TestPingOpenedUsesOnlyCallerContext(t *testing.T) {
 	err := <-result
 	require.ErrorContains(t, err, "open read-only SQLite")
 	require.ErrorIs(t, err, context.Canceled)
-	// The failed pool is closed.
-	require.Error(t, db.PingContext(t.Context()))
+	// The failed pool is closed. The caller's context is already cancelled, so
+	// a pool left open would report cancellation instead of closure, and the
+	// probe connector is never asked to block.
+	require.ErrorContains(t, db.PingContext(ctx), "database is closed")
 }
