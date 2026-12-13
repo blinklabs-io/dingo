@@ -531,9 +531,14 @@ type ebTally struct {
 // quorum threshold, not the snapshot's. onChainKeys holds only
 // keys whose proof verified under the manager's KeyProofDomain; a member
 // absent from it has no usable on-chain key for the epoch and is keyless.
+//
+// tauFinal records that the entry was built once the epoch had begun, when its
+// parameters were enacted. An entry built for a future epoch carries the
+// threshold in force before enactment, so handleEpochTransition evicts it.
 type epochEntry struct {
 	committee   *Committee
 	tau         *big.Rat
+	tauFinal    bool
 	onChainKeys map[string]*bls12381.G2Affine
 }
 
@@ -1746,6 +1751,9 @@ func (m *VoteManager) computeCommitteeEntry(
 	// the snapshot committee with the quorum threshold of the ledger view of
 	// the epoch being validated, so a threshold change applies to an epoch
 	// whose committee was seated from an earlier snapshot.
+	// Read before the threshold: an epoch that begins after this read leaves
+	// the entry non-final, so the transition evicts it.
+	tauFinal := epoch <= m.epochProvider.CurrentEpoch()
 	tau, err := m.paramsProvider.LeiosQuorumThreshold(epoch)
 	if err != nil {
 		return nil, snapshotEpoch, fmt.Errorf(
@@ -1805,6 +1813,7 @@ func (m *VoteManager) computeCommitteeEntry(
 	return &epochEntry{
 		committee:   committee,
 		tau:         tau,
+		tauFinal:    tauFinal,
 		onChainKeys: onChainKeys,
 	}, snapshotEpoch, nil
 }
@@ -4439,11 +4448,16 @@ func (m *VoteManager) handleEpochTransition(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prunePrototypeStateLocked(time.Now())
-	for epoch := range m.committees {
-		if epoch < keepFrom {
+	// An entry computed before its epoch began holds the previous epoch's
+	// carried-forward threshold, not the one enacted at this boundary. Bumping
+	// the generation also stops a computation that read the old threshold
+	// from installing after this eviction.
+	for epoch, entry := range m.committees {
+		if epoch < keepFrom || (!entry.tauFinal && epoch >= evt.NewEpoch) {
 			delete(m.committees, epoch)
 		}
 	}
+	m.committeeGeneration++
 	m.filterVotesLocked(func(sv *storedVote) bool {
 		return sv.epoch >= keepFrom
 	})

@@ -16,8 +16,10 @@ package leios
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -150,6 +152,12 @@ func TestCertificateQuorumKeepsMembershipFromSnapshotEpoch(t *testing.T) {
 		tauByEpoch: map[uint64]*big.Rat{5: big.NewRat(11, 20)},
 	})
 
+	// The stake distribution exists only for the snapshot epoch, so a lookup
+	// at the certificate epoch fails rather than silently succeeding.
+	fixture.mgr.stakeProvider = &snapshotOnlyStakeProvider{
+		inner:         fixture.committee.stake,
+		snapshotEpoch: snapshotEpoch,
+	}
 	require.NoError(t, fixture.validate(t, quorumJustOver55Percent...))
 
 	committee, err := fixture.mgr.CommitteeForEpoch(5)
@@ -179,4 +187,94 @@ func TestCertificateQuorumRejectionNamesEpochsStakeAndThreshold(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "signer stake 310 of total stake 550")
 	require.ErrorContains(t, err, "threshold 3/4")
+}
+
+type advancingEpochProvider struct {
+	fakeEpochProvider
+	current atomic.Uint64
+}
+
+func (p *advancingEpochProvider) CurrentEpoch() uint64 {
+	return p.current.Load()
+}
+
+func TestCertificateQuorumEnactedAtBoundaryReplacesEarlyEntry(t *testing.T) {
+	t.Parallel()
+
+	params := &fakeParamsProvider{tau: big.NewRat(11, 20)}
+	fixture := newQuorumCertificateFixture(t, params)
+	epoch := fixture.committee.committee.Epoch
+	epochs := &advancingEpochProvider{}
+	epochs.current.Store(epoch - 1)
+	fixture.mgr.epochProvider = epochs
+
+	// An early vote seats epoch 5 before it begins, under the threshold
+	// carried forward from epoch 4.
+	_, err := fixture.mgr.CommitteeForEpoch(epoch)
+	require.NoError(t, err)
+
+	// Epoch 5 begins and enacts a higher threshold.
+	params.mu.Lock()
+	params.tauByEpoch = map[uint64]*big.Rat{epoch: big.NewRat(3, 4)}
+	params.mu.Unlock()
+	epochs.current.Store(epoch)
+	fixture.mgr.handleEpochTransition(event.EpochTransitionEvent{
+		PreviousEpoch: epoch - 1,
+		NewEpoch:      epoch,
+	})
+
+	err = fixture.validate(t, quorumJustOver55Percent...)
+	require.ErrorIs(t, err, ErrQuorumNotMet)
+	require.ErrorContains(t, err, "threshold 3/4")
+}
+
+func TestCertificateQuorumEntryBuiltInEpochSurvivesBoundary(t *testing.T) {
+	t.Parallel()
+
+	params := &fakeParamsProvider{tau: big.NewRat(11, 20)}
+	fixture := newQuorumCertificateFixture(t, params)
+	epoch := fixture.committee.committee.Epoch
+
+	_, err := fixture.mgr.CommitteeForEpoch(epoch)
+	require.NoError(t, err)
+	fixture.mgr.handleEpochTransition(event.EpochTransitionEvent{
+		PreviousEpoch: epoch - 1,
+		NewEpoch:      epoch,
+	})
+	require.NoError(t, fixture.validate(t, quorumJustOver55Percent...))
+
+	params.mu.Lock()
+	defer params.mu.Unlock()
+	require.Equal(t, []uint64{epoch}, params.tauEpochs)
+}
+
+type snapshotOnlyStakeProvider struct {
+	inner         *fakeStakeProvider
+	snapshotEpoch uint64
+}
+
+func (p *snapshotOnlyStakeProvider) GetStakeDistribution(
+	epoch uint64,
+) (map[string]uint64, uint64, error) {
+	if epoch != p.snapshotEpoch {
+		return nil, 0, fmt.Errorf(
+			"stake distribution requested for epoch %d, want snapshot epoch %d",
+			epoch,
+			p.snapshotEpoch,
+		)
+	}
+	return p.inner.GetStakeDistribution(epoch)
+}
+
+func TestCertificateQuorumOutOfRangeThresholdIsRejected(t *testing.T) {
+	t.Parallel()
+
+	for _, tau := range []*big.Rat{big.NewRat(3, 2), big.NewRat(-1, 2)} {
+		fixture := newQuorumCertificateFixture(t, &fakeParamsProvider{tau: tau})
+
+		// Every voter signs, so only the threshold can refuse the certificate.
+		err := fixture.validate(t, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+
+		require.ErrorIs(t, err, ErrInvalidQuorumStakeThreshold, "tau=%v", tau)
+	}
 }
