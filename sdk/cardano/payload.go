@@ -148,6 +148,14 @@ func TxOf(p chain.Tx) (lcommon.Transaction, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotTx, err)
 	}
+	// Only the Dijkstra wire format carries the raw width rule; earlier eras
+	// bound the reduced rational and accept wider components. The decoder
+	// builds a big.Rat from each component before it checks the width.
+	if p.View().Type == gledger.TxTypeDijkstra {
+		if err := rejectOversizedRationals(raw, word64Bytes); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrNotTx, err)
+		}
+	}
 	tx, err := gledger.NewTransactionFromCbor(p.View().Type, raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotTx, err)
