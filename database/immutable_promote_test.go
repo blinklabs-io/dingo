@@ -1065,7 +1065,7 @@ func TestImmutablePromotionCoversLegacyExpiredHistory(t *testing.T) {
 		require.NoError(t, legacy.BlockCreate(blocks[i], nil))
 	}
 	tombstoned, missing := blocks[0], blocks[1]
-	_, err = legacy.PruneBlock(t.Context(), tombstoned.Slot, tombstoned.Hash)
+	_, _, err = legacy.PruneBlock(t.Context(), tombstoned.Slot, tombstoned.Hash)
 	require.NoError(t, err)
 	txn := legacy.BlobTxn(true)
 	require.NoError(t, legacy.Blob().Delete(

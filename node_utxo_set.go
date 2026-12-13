@@ -49,11 +49,22 @@ func (n *Node) openUtxoSet() error {
 	n.utxoSet = set
 	n.anchoredUtxoSet.Store(set)
 	n.installLedgerReimport(set)
-	n.db.RegisterDiskSizeSource("utxoset_checkpoint", set.CheckpointBytes)
+	n.registerUtxoSetDiskSizes(set)
 	set.SetCheckpointBarrier(func(ctx context.Context) (func(), error) {
 		return n.db.PauseCommitsContext(ctx)
 	})
 	return nil
+}
+
+// registerUtxoSetDiskSizes reports the live UTxO set's disk under
+// dingo_database_size_bytes: its data files, as the sum of Badger's LSM and
+// value-log file sizes the way the blob store's figure is taken (a file's
+// length, not the blocks the filesystem has allocated), and its checkpoints.
+func (n *Node) registerUtxoSetDiskSizes(set *utxoset.Set) {
+	n.db.RegisterDiskSizeSource("utxoset", func() (int64, error) {
+		return set.DataBytes(), nil
+	})
+	n.db.RegisterDiskSizeSource("utxoset_checkpoint", set.CheckpointBytes)
 }
 
 func (n *Node) utxoSetConfig() nodestorage.UtxoSetConfig {

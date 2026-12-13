@@ -235,7 +235,8 @@ func callTool(
 		&mcp.CallToolParams{Name: name, Arguments: args},
 	)
 	require.NoError(t, err)
-	require.Equal(t, wantError, result.IsError, "%v", result.Content)
 	require.NotEmpty(t, result.Content)
-	return result.Content[0].(*mcp.TextContent).Text
+	content := result.Content[0].(*mcp.TextContent)
+	require.Equal(t, wantError, result.IsError, "%s", content.Text)
+	return content.Text
 }

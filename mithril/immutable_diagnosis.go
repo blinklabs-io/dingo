@@ -180,9 +180,13 @@ func (e *ImmutableArchiveError) Unwrap() error {
 // outright. Neither belongs in an error an operator is asked to paste into a
 // bug report, while scheme+host+path is exactly what identifies the replica.
 // A URI that will not parse or has no host is reported as "unparsable location".
+// So is one with an '@' but no parsed userinfo: an unescaped '/' in a password
+// ends the authority early, leaving the username and password in the host
+// and path.
 func redactLocationURI(raw string) string {
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" ||
+		(parsed.User == nil && strings.Contains(raw, "@")) {
 		return "unparsable location"
 	}
 	redacted := url.URL{

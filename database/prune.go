@@ -241,17 +241,22 @@ func (d *Database) lowerHistoryExpiryCursor(slot uint64, txn *Txn) error {
 // offset references) is materialized so CBOR resolution survives the
 // expired block without requiring a wrapping archive proxy.
 //
-// Returns the number of UTxOs that were materialized.
+// Returns the number of UTxOs that were materialized, and whether a retained
+// local body was expired. A block whose local body had already expired or was
+// absent, as when an archive proxy serves its bytes, reports false.
 func (d *Database) PruneBlock(
 	ctx context.Context,
 	slot uint64,
 	hash []byte,
-) (int, error) {
+) (int, bool, error) {
 	utxoRefs, err := d.offsetUtxoRefsAtSlot(ctx, slot)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	var materialized int
+	var (
+		materialized int
+		expired      bool
+	)
 	blobTxn := d.BlockBlobTxn()
 	if err := blobTxn.Do(func(txn *Txn) error {
 		n, err := d.materializeUtxosTxn(ctx, txn, slot, hash, utxoRefs)
@@ -262,19 +267,21 @@ func (d *Database) PruneBlock(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := d.tombstoneBlockTxn(txn, slot, hash); err != nil {
+		replaced, err := d.tombstoneBlockTxn(txn, slot, hash)
+		if err != nil {
 			return fmt.Errorf(
 				"prune block (slot=%d): expire block: %w",
 				slot,
 				err,
 			)
 		}
+		expired = replaced
 		d.retainedBlockRemoved(txn, slot)
 		return nil
 	}); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return materialized, nil
+	return materialized, expired, nil
 }
 
 // offsetUtxoRefsAtSlot lists the UTxOs added at slot whose blob entries may

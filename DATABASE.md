@@ -3379,6 +3379,11 @@ finishes, so an interrupted migration resumes safely.
 Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
 transactions bounded by the store's batch size, so a large prefix uses several.
 
+`GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
+the transaction sees, without reading the epoch's other rows. Header
+verification makes that read for every header it checks, so its cost must not
+grow with the number of pools.
+
 **Stake input spans.** The epoch-boundary capture saves the epoch's complete
 stake set (`RewardInputChange.Complete`), and the set keeps it as the change
 from the epoch before instead of one `I` row per delegator. A capture compares
@@ -4756,7 +4761,8 @@ Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
 times the set's size, and a write needs the free space of one more while it is
 in progress. `dingo_database_size_bytes{store="utxoset_checkpoint"}` reports
-the directory's size, sampled with the blob and metadata sizes.
+the directory's size, and `{store="utxoset"}` the set's own Badger LSM and
+value-log files, both sampled with the blob and metadata sizes.
 
 The set is a directory locked by its Badger handle. An offline `database
 snapshot` or `truncate` opens it from `<dataDir>/ledger/utxo` when it exists
@@ -6166,14 +6172,18 @@ the stored blocks as they age past the window, as it does on any node.
 
 A tombstoned block keeps its `bi`, `bh` and `bp` metadata, so its slot, hash,
 number, type and previous hash stay readable. `database.RetainedBlockBeforeSlot`,
-`Database.RetainedBlockByIndex` and `Chain.RetainedBlockBeforeSlot` return such a
+`database.RetainedFirstBlockAtOrAfterSlotTxn`, `Database.RetainedBlockByIndex`
+and `Chain.RetainedBlockBeforeSlot` return such a
 block with an empty `Cbor` instead of failing with `types.ErrHistoryExpired`,
 reading local data only. A tombstoned synthetic blob keeps its ID 0 metadata
 and is skipped like an unexpired one; a tombstone whose metadata is missing
 still fails. The epoch nonce computation uses them because it needs the last
 block's slot, hash and previous hash, and reads the nonce itself from
-`block_nonce`. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
-`BlockByPoint`) still fail on an expired body.
+`block_nonce`. The stake-reward replay decision at an epoch boundary uses
+`RetainedFirstBlockAtOrAfterSlotTxn` because it needs only the slot of the
+first block of an epoch, so a node that expires block bodies decides as one
+that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
+`BlockByPoint`, `FirstBlockAtOrAfterSlot`) still fail on an expired body.
 
 ### Transactions, UTxO, and API Indexes
 
@@ -8715,7 +8725,11 @@ retained block count and oldest retained slot from the checksummed
 ordered retained-block membership index before the database becomes available,
 scanning legacy block content once only when the record is absent. Block insert,
 delete, history-expiry tombstone, rollback, truncate, and orphan cleanup paths
-update both in the same blob transaction as the block mutation. Stores without
+update both in the same blob transaction as the block mutation. A history-expiry
+tombstone over a value that is already an expiry marker, which a later prune
+reaches when a wrapping archive proxy serves the expired body, leaves both
+unchanged, and `Database.PruneBlock` reports that it replaced no retained body,
+so the history expiry pruner does not count the block again. Stores without
 optimistic write-conflict detection serialize block-inventory mutations before
 opening backend transactions; conflict-detecting stores rely on backend write
 conflicts to prevent lost updates. Deleting or tombstoning the current oldest
@@ -9127,7 +9141,9 @@ On every node without history expiry, block bodies more than k blocks behind the
 tip move out of the blob store into cardano-node compatible chunk files.
 Local nodes keep them under `<dataDir>/immutable`; ephemeral nodes use a
 temporary directory, with no free-space check, and S3/GCS nodes use the
-selected object store. Only the body moves. A database written by a release without the ImmutableDB
+selected object store. `dingo_database_size_bytes{store="immutable"}`
+reports the chunk files in the local directory, which for S3/GCS holds only
+the files not yet released after upload. Only the body moves. A database written by a release without the ImmutableDB
 moves its block bodies the same way at startup; each step first checks the
 volume has the free space it needs (the blob store's size scaled by the share
 of blocks the step promotes, plus 64 MiB) and is refused with the figures when
