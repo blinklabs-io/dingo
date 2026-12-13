@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1117,6 +1118,7 @@ func EvaluateTxDijkstra(
 		tmpPparams.MaxTxExUnits,
 	)
 	if err != nil {
+		recordDijkstraFailureTraces(evaluationContext(ls), results, err)
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	var total lcommon.ExUnits
@@ -1131,6 +1133,7 @@ func EvaluateTxDijkstra(
 		}
 		if result.SubTransactionIndex == nil {
 			redeemers[result.Key] = result.ExUnits
+			RecordScriptTraces(evaluationContext(ls), result.Key, result.Logs)
 		}
 	}
 	fee, err := dijkstraEvaluationFee(
@@ -1144,6 +1147,34 @@ func EvaluateTxDijkstra(
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	return fee, total, redeemers, nil
+}
+
+// recordDijkstraFailureTraces records the trace messages of a failed Dijkstra
+// evaluation: those of the top-level scripts that succeeded before the
+// failure, and the failing script's when it belongs to the top-level
+// transaction. A sub-transaction's redeemer keys can equal the top-level
+// transaction's, so its traces would be misattributed and are left out.
+func recordDijkstraFailureTraces(
+	ctx context.Context,
+	results []gdijkstra.PlutusRedeemerEvaluation,
+	err error,
+) {
+	for _, result := range results {
+		if result.SubTransactionIndex == nil {
+			RecordScriptTraces(ctx, result.Key, result.Logs)
+		}
+	}
+	level, ok := errors.AsType[gdijkstra.PlutusScriptLevelFailedError](err)
+	if !ok || level.SubTransactionIndex != nil {
+		return
+	}
+	if failure, ok := errors.AsType[lcommon.PlutusScriptFailedError](level.Err); ok {
+		RecordScriptTraces(
+			ctx,
+			lcommon.RedeemerKey{Tag: failure.Tag, Index: failure.Index},
+			failure.Logs,
+		)
+	}
 }
 
 // dijkstraEvaluationFee is the Dijkstra minimum fee for tx, sized as txSize,

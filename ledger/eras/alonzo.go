@@ -497,13 +497,18 @@ func EvaluateTxAlonzo(
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.EvaluateContext(
+			usedBudget, logs, err := s.EvaluateContextWithLogs(
 				evaluationContext(ls),
 				datum,
 				redeemer.Data,
 				sc.ToPlutusData(),
 				remainingExUnits(tmpPparams.MaxTxExUnits, retTotalExUnits),
 				evalContext,
+			)
+			RecordScriptTraces(
+				evaluationContext(ls),
+				lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+				logs,
 			)
 			if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 				return 0, lcommon.ExUnits{}, nil, cancelErr

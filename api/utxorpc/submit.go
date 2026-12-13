@@ -42,6 +42,8 @@ import (
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // submitServiceServer implements the SubmitService API
@@ -397,8 +399,11 @@ func (s *submitServiceServer) EvalTx(
 		return nil, errors.New("decoded transaction is nil")
 	}
 	// Evaluate TX
-	fee, totalExUnits, redeemerExUnits, err := s.utxorpc.config.LedgerState.EvaluateTxContext(
+	evalCtx, traces := eras.WithScriptTraces(
 		ledger.WithEvaluationSource(ctx, req.Peer().Addr),
+	)
+	fee, totalExUnits, redeemerExUnits, err := s.utxorpc.config.LedgerState.EvaluateTxContext(
+		evalCtx,
 		tx,
 	)
 	if errors.Is(err, ledger.ErrEvaluationBusy) {
@@ -422,12 +427,7 @@ func (s *submitServiceServer) EvalTx(
 	// the map alone would order them differently on every call.
 	redeemerKeys := slices.SortedFunc(
 		maps.Keys(redeemerExUnits),
-		func(a, b lcommon.RedeemerKey) int {
-			return cmp.Or(
-				cmp.Compare(a.Tag, b.Tag),
-				cmp.Compare(a.Index, b.Index),
-			)
-		},
+		compareRedeemerKeys,
 	)
 	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerKeys))
 	for _, key := range redeemerKeys {
@@ -471,6 +471,9 @@ func (s *submitServiceServer) EvalTx(
 		}
 		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
 		txEval.Errors = evalErrors
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	case err != nil:
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
@@ -479,8 +482,14 @@ func (s *submitServiceServer) EvalTx(
 				},
 			},
 		}
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	default:
 		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	}
 	resp.Report = &submit.AnyChainEval{
 		Chain: &submit.AnyChainEval_Cardano{
@@ -544,6 +553,61 @@ func (s *submitServiceServer) redeemerEvalErrors(
 			}
 		}
 		ret = append(ret, evalErr)
+	}
+	return ret, nil
+}
+
+// compareRedeemerKeys orders redeemers by purpose, then index, as
+// cardano-node lists them.
+func compareRedeemerKeys(a, b lcommon.RedeemerKey) int {
+	return cmp.Or(
+		cmp.Compare(a.Tag, b.Tag),
+		cmp.Compare(a.Index, b.Index),
+	)
+}
+
+// evalTraceFieldNumber is the field number of TxEval's traces, which the
+// v1alpha and v1beta messages share.
+var evalTraceFieldNumber = (&cardano.TxEval{}).ProtoReflect().Descriptor().
+	Fields().ByName("traces").Number()
+
+// evalTraces lists the scripts' trace messages in redeemer order, each
+// redeemer's in emission order. The v1alpha EvalTrace has only a message; a
+// v1beta service also sets the trace's purpose and index, which a guarding
+// redeemer lacks, as redeemerEvalErrors does for errors. When MaxResponseBytes
+// is set, the list is cut before the first trace whose encoding within the
+// report would take it past that limit, so it stays an ordered prefix and
+// never drops a trace from the middle.
+func (s *submitServiceServer) evalTraces(
+	logs map[lcommon.RedeemerKey][]string,
+) ([]*cardano.EvalTrace, error) {
+	limit := s.utxorpc.responseByteLimit()
+	var ret []*cardano.EvalTrace
+	var used int64
+	for _, key := range slices.SortedFunc(maps.Keys(logs), compareRedeemerKeys) {
+		purpose, purposeErr := betaRedeemerPurpose(key.Tag)
+		for _, msg := range logs[key] {
+			trace := &cardano.EvalTrace{Msg: msg}
+			if s.version == wireV1Beta && purposeErr == nil {
+				if err := addUnknown(trace, &betacardano.EvalReport{
+					Purpose: purpose,
+					Index:   key.Index,
+				}); err != nil {
+					return nil, fmt.Errorf("v1beta eval trace fields: %w", err)
+				}
+			}
+			used += int64(protowire.SizeTag(evalTraceFieldNumber) +
+				protowire.SizeBytes(proto.Size(trace)))
+			if used > limit {
+				s.utxorpc.config.Logger.Warn(
+					"Truncated EvalTx script traces",
+					"returned", len(ret),
+					"limit_bytes", limit,
+				)
+				return ret, nil
+			}
+			ret = append(ret, trace)
+		}
 	}
 	return ret, nil
 }
