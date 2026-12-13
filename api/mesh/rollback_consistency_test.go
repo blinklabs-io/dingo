@@ -16,8 +16,11 @@ package mesh
 
 import (
 	"context"
+	"net/http"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -155,22 +158,102 @@ func TestMeshSnapshotIsFixedWhenOpened(t *testing.T) {
 	}, nil))
 	second := testHash(0x72)
 
-	err := meshDB.ReadSnapshot(ctx, func(ctx context.Context, snap MeshSnapshot) error {
-		block, err := snap.BlockByHash(ctx, first)
-		require.NoError(t, err)
-		require.Equal(t, first, block.Hash)
+	err := meshDB.ReadSnapshot(
+		ctx,
+		func(ctx context.Context, snap MeshSnapshot) error {
+			block, err := snap.BlockByHash(ctx, first)
+			require.NoError(t, err)
+			require.Equal(t, first, block.Hash)
 
-		require.NoError(t, db.BlockCreate(models.Block{
-			Hash: second, PrevHash: first, Number: 2, Slot: 20,
-		}, nil))
-		_, err = snap.BlockByHash(ctx, second)
-		require.ErrorIs(t, err, models.ErrBlockNotFound)
-		_, err = snap.BlockByIndex(ctx, 2)
-		require.ErrorIs(t, err, models.ErrBlockNotFound)
-		return nil
-	})
+			require.NoError(t, db.BlockCreate(models.Block{
+				Hash: second, PrevHash: first, Number: 2, Slot: 20,
+			}, nil))
+			_, err = snap.BlockByHash(ctx, second)
+			require.ErrorIs(t, err, models.ErrBlockNotFound)
+			_, err = snap.BlockByIndex(ctx, 2)
+			require.ErrorIs(t, err, models.ErrBlockNotFound)
+			return nil
+		},
+	)
 	require.NoError(t, err)
 
-	_, err = meshDB.BlockByHash(ctx, second)
-	require.NoError(t, err, "a read outside the snapshot sees the new block")
+	_, err = snapshotBlockByHash(meshDB, second)
+	require.NoError(t, err, "a later snapshot sees the new block")
+}
+
+// The block index lives in the block store the ledger writes, under the
+// ledger's own commits, while the rows a response pairs with a block come
+// from the IndexerDB. After a ledger rollback, and before the IndexerDB rolls
+// back, a block at a height or hash the IndexerDB tip covers can belong to the
+// new chain while the IndexerDB rows still describe the old one. The snapshot
+// must not hand out such a block.
+func TestMeshSnapshotRefusesBlocksWhileIndexerTipIsOffChain(t *testing.T) {
+	t.Parallel()
+
+	db, indexerDB := newAdapterDatabase(t)
+	ctx := context.Background()
+	for number := uint64(1); number <= 3; number++ {
+		var prev []byte
+		if number > 1 {
+			prev = testHash(byte(0x80 + number - 1))
+		}
+		require.NoError(t, db.BlockCreate(models.Block{
+			Hash: testHash(byte(0x80 + number)), PrevHash: prev,
+			Number: number, Slot: number * 10, Cbor: []byte{byte(number)},
+		}, nil))
+	}
+	store, err := indexerdb.NewStore(indexerDB, indexerDB, 0)
+	require.NoError(t, err)
+	require.NoError(t, indexerDB.Transaction(ctx, true).Do(
+		func(txn *database.Txn) error {
+			return store.SetTip(indexerdb.Tip{
+				Slot: 30, BlockNumber: 3, Hash: testHash(0x83),
+			}, txn)
+		},
+	))
+	meshDB := NewBoundedDatabase(NewMeshDatabase(indexerDB))
+
+	readBlocks := func() (byIndex, byHash error) {
+		require.NoError(t, meshDB.ReadSnapshot(ctx,
+			func(ctx context.Context, snap MeshSnapshot) error {
+				_, byIndex = snap.BlockByIndex(ctx, 3)
+				_, byHash = snap.BlockByHash(ctx, testHash(0x7c))
+				return nil
+			},
+		))
+		return byIndex, byHash
+	}
+	byIndex, _ := readBlocks()
+	require.NoError(t, byIndex, "control: the tip block is served")
+
+	// The ledger rolls block 3 back and adopts a new block 3 in a lower slot
+	// the IndexerDB tip still covers.
+	old, err := database.BlockByHash(ctx, db, testHash(0x83))
+	require.NoError(t, err)
+	require.NoError(t, db.BlockBlobTxn().Do(func(txn *database.Txn) error {
+		return database.BlockRetireTxn(txn, old)
+	}))
+	require.NoError(t, db.BlockCreate(models.Block{
+		Hash: testHash(0x7c), PrevHash: testHash(0x82),
+		Number: 3, Slot: 25, Cbor: []byte{0x7c},
+	}, nil))
+
+	byIndex, byHash := readBlocks()
+	require.ErrorIs(t, byIndex, errIndexerTipOffChain)
+	require.ErrorIs(t, byHash, errIndexerTipOffChain)
+}
+
+// A block lookup refused because the IndexerDB has not caught up with a
+// rollback is a retriable condition, not a missing block.
+func TestBlockLookupWhileIndexerTipIsOffChainIsRetriable(t *testing.T) {
+	t.Parallel()
+
+	deps := newTestDeps()
+	deps.database.blockByIndex = func(uint64) (models.Block, error) {
+		return models.Block{}, errIndexerTipOffChain
+	}
+	h := newTestHandler(t, deps)
+
+	rec := postJSON(t, h, "/block", blockRequest(byIndex(3)))
+	requireMeshError(t, rec, ErrUnavailable, http.StatusInternalServerError)
 }

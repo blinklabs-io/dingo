@@ -5569,7 +5569,14 @@ The Blockfrost network and network eras routes read the IndexerDB and are gated
 as current state. Transaction submit and evaluation, the mempool and health
 routes are served from the ledger and are never gated. Mesh reports the
 IndexerDB tip, hides blocks above it, and gates its account, block and network
-status routes the same way. The UTxO RPC query service reads UTxOs, datums and transactions from the
+status routes the same way. Mesh reads the block a block or balance response
+reports and the rows it pairs with it in one IndexerDB read snapshot. The block
+index is written by the ledger's commits, which that snapshot does not hold
+off, so while a ledger rollback has removed the IndexerDB tip block from the
+block index, Mesh refuses block lookups with a retriable unavailable error
+rather than pair a block of the new chain with rows of the old one. A
+Blockfrost route that needs the IndexerDB or ledger tip block answers 503 with
+`Retry-After` while the block store no longer holds it. The UTxO RPC query service reads UTxOs, datums and transactions from the
 IndexerDB and answers `Unavailable` while it is not ready; sync, watch, submit
 and evaluation read the ledger.
 
@@ -10278,7 +10285,8 @@ SQL branches into a single query, mirroring `GetUtxosByAddressWithOrdering`. The
 coordinated `Database.UtxosByAddress` builds one exact-address pattern per input
 address and applies the same exact-address CBOR filtering as the single-address
 case. Mesh's current-tip `/account/balance` reads it from the IndexerDB
-through `MeshDatabase.UtxosByAddress`.
+through `MeshSnapshot.UtxosByAddress`, in the read snapshot whose tip the
+response reports.
 
 `GetUtxosByAddress` (and `Database.UtxosByAddress`) take an optional
 `maxResults` bound for a caller that cannot afford an unbounded result: a

@@ -220,6 +220,9 @@ func (s *Server) lookupBlock(ctx context.Context,
 		if errors.Is(err, models.ErrBlockNotFound) {
 			return block, ErrBlockNotFound
 		}
+		if errors.Is(err, errIndexerTipOffChain) {
+			return block, wrapErr(ErrUnavailable, err)
+		}
 		s.logger.Error(
 			"failed to look up block",
 			"error", err,

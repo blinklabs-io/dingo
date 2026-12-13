@@ -45,6 +45,41 @@ func newAdapterDatabase(
 	return consensus, indexerDB
 }
 
+// snapshotBlockByIndex looks a block up by height in a read snapshot of its
+// own.
+func snapshotBlockByIndex(
+	meshDB MeshDatabase,
+	height uint64,
+) (models.Block, error) {
+	var block models.Block
+	err := meshDB.ReadSnapshot(
+		context.Background(),
+		func(ctx context.Context, snap MeshSnapshot) error {
+			var err error
+			block, err = snap.BlockByIndex(ctx, height)
+			return err
+		},
+	)
+	return block, err
+}
+
+// snapshotBlockByHash looks a block up by hash in a read snapshot of its own.
+func snapshotBlockByHash(
+	meshDB MeshDatabase,
+	hash []byte,
+) (models.Block, error) {
+	var block models.Block
+	err := meshDB.ReadSnapshot(
+		context.Background(),
+		func(ctx context.Context, snap MeshSnapshot) error {
+			var err error
+			block, err = snap.BlockByHash(ctx, hash)
+			return err
+		},
+	)
+	return block, err
+}
+
 func TestMeshDatabaseAdapterBlockByIndexUsesChainHeight(t *testing.T) {
 	t.Parallel()
 
@@ -67,7 +102,7 @@ func TestMeshDatabaseAdapterBlockByIndexUsesChainHeight(t *testing.T) {
 	}
 
 	for height := range uint64(3) {
-		block, err := meshDB.BlockByIndex(context.Background(), height)
+		block, err := snapshotBlockByIndex(meshDB, height)
 
 		require.NoError(t, err, "height %d", height)
 		require.Equal(
@@ -95,13 +130,13 @@ func TestMeshDatabaseAdapterBlockByHash(t *testing.T) {
 		Slot:   410,
 	}, nil))
 
-	block, err := meshDB.BlockByHash(context.Background(), hash)
+	block, err := snapshotBlockByHash(meshDB, hash)
 
 	require.NoError(t, err)
 	require.Equal(t, hash, block.Hash)
 	require.Equal(t, uint64(41), block.Number)
 
-	_, err = meshDB.BlockByHash(context.Background(), testHash(0x5b))
+	_, err = snapshotBlockByHash(meshDB, testHash(0x5b))
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
 
@@ -115,12 +150,12 @@ func TestMeshDatabaseAdapterEmptyDatabaseLookups(t *testing.T) {
 	meshDB := NewMeshDatabase(indexerDB)
 
 	t.Run("block by index not found", func(t *testing.T) {
-		_, err := meshDB.BlockByIndex(context.Background(), 9999)
+		_, err := snapshotBlockByIndex(meshDB, 9999)
 		require.ErrorIs(t, err, models.ErrBlockNotFound)
 	})
 
 	t.Run("block index overflow", func(t *testing.T) {
-		_, err := meshDB.BlockByIndex(context.Background(), math.MaxUint64)
+		_, err := snapshotBlockByIndex(meshDB, math.MaxUint64)
 		require.ErrorIs(t, err, models.ErrBlockNotFound)
 	})
 
@@ -148,16 +183,25 @@ func TestMeshDatabaseAdapterEmptyDatabaseLookups(t *testing.T) {
 		adapter := &meshDatabaseAdapter{db: indexerDB}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err := adapter.BlockByHash(ctx, make([]byte, 32))
+		require.NoError(t, adapter.ReadSnapshot(
+			t.Context(),
+			func(_ context.Context, snap MeshSnapshot) error {
+				_, err := snap.BlockByHash(ctx, make([]byte, 32))
+				require.ErrorIs(t, err, context.Canceled)
+				_, err = snap.BlockByIndex(ctx, 0)
+				require.ErrorIs(t, err, context.Canceled)
+				return nil
+			},
+		))
+		_, err := adapter.GetTransactionByHash(ctx, make([]byte, 32))
 		require.ErrorIs(t, err, context.Canceled)
-		_, err = adapter.BlockByIndex(ctx, 0)
-		require.ErrorIs(t, err, context.Canceled)
-		_, err = adapter.GetTransactionByHash(ctx, make([]byte, 32))
-		require.ErrorIs(t, err, context.Canceled)
-		err = adapter.ReadSnapshot(ctx, func(context.Context, MeshSnapshot) error {
-			t.Fatal("a cancelled context must not open a snapshot")
-			return nil
-		})
+		err = adapter.ReadSnapshot(
+			ctx,
+			func(context.Context, MeshSnapshot) error {
+				t.Fatal("a cancelled context must not open a snapshot")
+				return nil
+			},
+		)
 		require.ErrorIs(t, err, context.Canceled)
 	})
 }
@@ -180,7 +224,7 @@ func TestMeshHeightWithBoundaryBlockStorageOffset(t *testing.T) {
 			),
 		)
 	}
-	block, err := NewMeshDatabase(indexerDB).BlockByIndex(context.Background(), 2)
+	block, err := snapshotBlockByIndex(NewMeshDatabase(indexerDB), 2)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), block.Number)
 	require.Equal(t, testHash(3), block.Hash)
@@ -198,8 +242,8 @@ func TestMeshRetainsUnsupportedHeightBoundary(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(math.MaxUint64), block.Number)
-	_, err = NewMeshDatabase(indexerDB).BlockByIndex(
-		context.Background(), math.MaxUint64,
+	_, err = snapshotBlockByIndex(
+		NewMeshDatabase(indexerDB), math.MaxUint64,
 	)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
@@ -216,11 +260,11 @@ func TestMeshHeightBoundaryIsSignedInt64(t *testing.T) {
 		Cbor: []byte{0x80},
 	}, nil))
 	meshDB := NewMeshDatabase(indexerDB)
-	block, err := meshDB.BlockByIndex(context.Background(), math.MaxInt64)
+	block, err := snapshotBlockByIndex(meshDB, math.MaxInt64)
 	require.NoError(t, err)
 	require.Equal(t, testHash(0xaa), block.Hash)
-	_, err = meshDB.BlockByIndex(
-		context.Background(), uint64(math.MaxInt64)+1,
+	_, err = snapshotBlockByIndex(
+		meshDB, uint64(math.MaxInt64)+1,
 	)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }

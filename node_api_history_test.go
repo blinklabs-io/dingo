@@ -102,7 +102,10 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		utxos   []models.Utxo
 		balance models.AddressBalance
 	)
-	require.NoError(t, meshDB.ReadSnapshot(ctx, func(ctx context.Context, snap mesh.MeshSnapshot) error {
+	require.NoError(t, meshDB.ReadSnapshot(ctx, func(
+		ctx context.Context,
+		snap mesh.MeshSnapshot,
+	) error {
 		var err error
 		txs, err = snap.GetTransactionsByBlockHash(ctx, lastHash)
 		if err != nil {

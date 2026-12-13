@@ -342,10 +342,7 @@ func (n *Node) meshChain() mesh.MeshChain {
 // Blocks above the IndexerDB's tip are hidden, since their transactions are
 // not indexed yet.
 func (n *Node) meshDatabase() mesh.MeshDatabase {
-	db := mesh.NewMeshDatabase(n.indexerDB)
-	return mesh.NewBoundedDatabase(db, (&indexerMeshChain{
-		store: n.indexerStore,
-	}).tip)
+	return mesh.NewBoundedDatabase(mesh.NewMeshDatabase(n.indexerDB))
 }
 
 // indexerMeshChain reports the IndexerDB's tip as the Mesh chain tip.

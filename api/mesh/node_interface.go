@@ -31,15 +31,9 @@ type MeshChain interface {
 
 // MeshDatabase is the subset of database.Database needed by the Mesh server:
 // blocks, transactions and the address UTxO reads, all served from the
-// IndexerDB. All calls implicitly use a nil transaction (auto-transaction per
-// method).
+// IndexerDB. A read that pairs a block with other rows goes through
+// ReadSnapshot; the other methods each read in a transaction of their own.
 type MeshDatabase interface {
-	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
-	// BlockByIndex looks up a block by its Cardano block height, which is
-	// the numbering the Mesh API exposes as block_identifier.index.
-	// Translating that height to the storage layer's own block index is
-	// the implementation's responsibility -- see NewMeshDatabase.
-	BlockByIndex(ctx context.Context, height uint64) (models.Block, error)
 	GetTransactionByHash(ctx context.Context, hash []byte) (*models.Transaction, error)
 	// ScanUtxosByAddress visits every UTxO matching q's exact address
 	// patterns in bounded pages from one snapshot and returns the tip stored
@@ -67,8 +61,15 @@ type MeshSnapshot interface {
 	// Tip is the IndexerDB tip the view was anchored at.
 	Tip() ochainsync.Tip
 	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
+	// BlockByIndex looks up a block by its Cardano block height, which is
+	// the numbering the Mesh API exposes as block_identifier.index.
+	// Translating that height to the storage layer's own block index is
+	// the implementation's responsibility.
 	BlockByIndex(ctx context.Context, height uint64) (models.Block, error)
-	GetTransactionsByBlockHash(ctx context.Context, hash []byte) ([]models.Transaction, error)
+	GetTransactionsByBlockHash(
+		ctx context.Context,
+		hash []byte,
+	) ([]models.Transaction, error)
 	UtxosByAddress(
 		ctx context.Context,
 		addrs []lcommon.Address,
