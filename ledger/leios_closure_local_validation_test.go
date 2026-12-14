@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/ledger/forging"
-	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
@@ -52,7 +51,7 @@ func pathWithdrawal(withdrawn uint64) pathTx {
 
 // leiosClosureSelectionVerdict is the verdict of the forger's selection pass
 // on tx: the real selection session on the parent state, seeded with the
-// closure's effects exactly as the forger seeds it.
+// closure's effects by the forger's own seeding.
 func leiosClosureSelectionVerdict(
 	t *testing.T,
 	f *leiosCertApplyFixture,
@@ -70,18 +69,9 @@ func leiosClosureSelectionVerdict(
 			_ forging.TxRefScriptSizeFunc,
 			_ func() bool,
 		) error {
-			consumed := make(map[utxoref.Key]struct{})
-			created := make(map[utxoref.Key]lcommon.Utxo)
-			accounts := utxoref.NewStateOverlay()
-			for _, tx := range closure {
-				for _, input := range tx.Consumed() {
-					consumed[utxoref.ForInput(input)] = struct{}{}
-				}
-				for _, utxo := range tx.Produced() {
-					created[utxoref.ForUtxo(utxo)] = utxo
-				}
-				accounts.Apply(tx)
-			}
+			consumed, created, accounts := forging.LeiosCertifiedClosureOverlays(
+				closure,
+			)
 			valid = validate(candidate, consumed, created, accounts) == nil
 			return nil
 		},

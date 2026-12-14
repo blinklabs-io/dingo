@@ -5141,10 +5141,11 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 //
 // basis.closure is the certified closure the announcing ranking block applies
 // ahead of the endorser block. Its transactions are already applied in the
-// state the endorser block extends, so they are never selected, and the inputs
-// they consume are seeded into the overlay so that no transaction conflicting
-// with them is selected either. Their account effects (withdrawals,
-// certificates) seed the account overlay the same way.
+// state the endorser block extends, so they are never selected, and their
+// effects seed the selection overlays (LeiosCertifiedClosureOverlays): a
+// candidate conflicting with an input they consume is rejected, one spending
+// an output they create is admitted, and candidates see the account state
+// they leave.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5169,9 +5170,7 @@ func selectValidLeiosTransactions(ctx context.Context,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
 		) error {
-			consumed := basis.closure.consumedOverlay()
-			created := basis.closure.createdOverlay()
-			accounts := basis.closure.accountsOverlay()
+			consumed, created, accounts := basis.closure.overlays()
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
 			preparation.expired = limits.expired
@@ -5278,15 +5277,13 @@ type leiosSelectionBasis struct {
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
-// selection: the ids of its transactions, every input they consume, and the
-// transactions themselves in closure order, whose reward withdrawals,
-// certificates and other account effects are part of the state the new
-// endorser block extends.
+// selection: the ids of its transactions, and the transactions themselves in
+// closure order, whose spent inputs, created outputs and account effects are
+// part of the state the new endorser block extends.
 type leiosCertifiedClosure struct {
-	txIDs    map[string]struct{}
-	consumed map[utxoref.Key]struct{}
-	txs      []lcommon.Transaction
-	raw      [][]byte
+	txIDs map[string]struct{}
+	txs   []lcommon.Transaction
+	raw   [][]byte
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5295,9 +5292,8 @@ type leiosCertifiedClosure struct {
 // taken from the decoded transactions, never from the manifest.
 func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 	closure := &leiosCertifiedClosure{
-		txIDs:    make(map[string]struct{}, len(rawTxs)),
-		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
-		raw:      rawTxs,
+		txIDs: make(map[string]struct{}, len(rawTxs)),
+		raw:   rawTxs,
 	}
 	for i, raw := range rawTxs {
 		tx, err := safedecode.DijkstraBlockTransaction(raw)
@@ -5310,9 +5306,6 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
 		closure.txs = append(closure.txs, tx)
-		for _, input := range tx.Consumed() {
-			closure.consumed[utxoref.ForInput(input)] = struct{}{}
-		}
 	}
 	return closure, nil
 }
@@ -5326,47 +5319,44 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	return ok
 }
 
-// consumedOverlay returns a fresh consumed-input overlay seeded with the
-// inputs the closure spends.
-func (c *leiosCertifiedClosure) consumedOverlay() map[utxoref.Key]struct{} {
+// overlays returns fresh selection overlays seeded with the closure's
+// effects; see LeiosCertifiedClosureOverlays.
+func (c *leiosCertifiedClosure) overlays() (
+	map[utxoref.Key]struct{},
+	map[utxoref.Key]lcommon.Utxo,
+	*utxoref.StateOverlay,
+) {
 	if c == nil {
-		return make(map[utxoref.Key]struct{})
+		return LeiosCertifiedClosureOverlays(nil)
 	}
-	overlay := make(map[utxoref.Key]struct{}, len(c.consumed))
-	for key := range c.consumed {
-		overlay[key] = struct{}{}
-	}
-	return overlay
+	return LeiosCertifiedClosureOverlays(c.txs)
 }
 
-// createdOverlay returns a fresh created-output overlay holding the outputs
-// the closure produces, which the state the new endorser block extends
-// contains and the parent state does not.
-func (c *leiosCertifiedClosure) createdOverlay() map[utxoref.Key]lcommon.Utxo {
-	overlay := make(map[utxoref.Key]lcommon.Utxo)
-	if c == nil {
-		return overlay
-	}
-	for _, tx := range c.txs {
-		for _, utxo := range tx.Produced() {
-			overlay[utxoref.ForUtxo(utxo)] = utxo
+// LeiosCertifiedClosureOverlays returns fresh selection overlays holding the
+// effects of a certified closure's transactions, given in closure order: the
+// inputs they consume, the outputs they create, and their account effects
+// (reward withdrawals, certificates). An endorser block announced by the
+// ranking block that certifies the closure extends its parent's state with
+// these effects, so its candidates are validated against the parent state
+// folded with these overlays.
+func LeiosCertifiedClosureOverlays(txs []lcommon.Transaction) (
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+	accounts *utxoref.StateOverlay,
+) {
+	consumed = make(map[utxoref.Key]struct{}, len(txs)*2)
+	created = make(map[utxoref.Key]lcommon.Utxo, len(txs)*2)
+	accounts = utxoref.NewStateOverlay()
+	for _, tx := range txs {
+		for _, input := range tx.Consumed() {
+			consumed[utxoref.ForInput(input)] = struct{}{}
 		}
+		for _, utxo := range tx.Produced() {
+			created[utxoref.ForUtxo(utxo)] = utxo
+		}
+		accounts.Apply(tx)
 	}
-	return overlay
-}
-
-// accountsOverlay returns a fresh account-state overlay holding the closure's
-// transactions in order, so candidates are validated against the reward
-// balances, registrations and delegations the closure leaves.
-func (c *leiosCertifiedClosure) accountsOverlay() *utxoref.StateOverlay {
-	overlay := utxoref.NewStateOverlay()
-	if c == nil {
-		return overlay
-	}
-	for _, tx := range c.txs {
-		overlay.Apply(tx)
-	}
-	return overlay
+	return consumed, created, accounts
 }
 
 // leiosEBTxMeasure measures tx against the aggregate bounds. It measures
