@@ -407,7 +407,7 @@ func TestProviderStopWaitsForValueLogGCPastDeadline(t *testing.T) {
 	go store.blobGc(gcTicks, store.gcStopCh)
 	gcTicks <- time.Time{}
 	testutil.RequireReceive(
-		t, gcStarted, 5*time.Second,
+		t, gcStarted, testutil.AsyncWait,
 		"value-log GC did not start",
 	)
 
@@ -420,31 +420,24 @@ func TestProviderStopWaitsForValueLogGCPastDeadline(t *testing.T) {
 	go func() { stopDone <- host.Stop(ctx) }()
 
 	// The store close is durable: Stop must keep waiting for the in-flight
-	// value-log rewrite and the close after its context has expired.
+	// value-log rewrite and the close after its context has expired. The
+	// non-arrival checks below can only fail early, never because of load.
 	<-ctx.Done()
+	_ = testutil.RequireReceive(
+		t, store.gcStopCh, testutil.AsyncWait,
+		"provider stop did not signal value-log GC to stop",
+	)
 	select {
 	case err := <-stopDone:
 		t.Fatalf("provider stop abandoned the close at its deadline: %v", err)
+	case <-store.Closed():
+		t.Fatal("store closed while the value-log GC was still running")
 	case <-time.After(100 * time.Millisecond):
 	}
-	require.Eventually(
-		t,
-		func() bool {
-			select {
-			case <-store.gcStopCh:
-				return true
-			default:
-				return false
-			}
-		},
-		5*time.Second,
-		10*time.Millisecond,
-		"provider stop did not signal value-log GC to stop",
-	)
 	require.False(t, store.DB().IsClosed())
 	release()
 	require.NoError(t, testutil.RequireReceive(
-		t, stopDone, 5*time.Second,
+		t, stopDone, testutil.AsyncWait,
 		"provider stop did not finish after value-log GC drained",
 	))
 	require.Equal(t, int32(1), attempts.Load())
