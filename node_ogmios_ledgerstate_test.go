@@ -690,6 +690,42 @@ func TestOgmiosLedgerStateReopensWhenTheLifetimeEndsMidQuery(t *testing.T) {
 	require.Equal(t, backend.opened[0], backend.opened[1])
 }
 
+// A query still holding a view its lifetime closed may find that another query
+// already reopened the state. The acquisition is open, so it asks the new view.
+func TestOgmiosLedgerStateQueryOutlivedByAConcurrentReopenRetries(
+	t *testing.T,
+) {
+	t.Parallel()
+	point := ocommon.NewPoint(7, bytesOf(t, ogmiosTestHash))
+	backend := newOgmiosTestBackend(map[string]any{"point": point})
+	acquired, err := ogmiosLedgerStates{
+		backend: backend, lifetime: time.Hour,
+	}.Acquire(t.Context(), &ogmios.ChainPoint{Slot: 7, ID: ogmiosTestHash})
+	require.NoError(t, err)
+	state, ok := acquired.(*ogmiosLedgerState)
+	require.True(t, ok)
+	defer state.Close()
+
+	first := backend.view(0)
+	first.mu.Lock()
+	first.during = func() error {
+		state.mu.Lock()
+		generation := state.generation
+		state.mu.Unlock()
+		state.expire(generation)
+		if _, err := state.openView(t.Context()); err != nil {
+			return err
+		}
+		return ledger.ErrQueryViewClosed
+	}
+	first.mu.Unlock()
+	got, err := state.Point(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), got.Slot)
+	require.Len(t, backend.opened, 2, "the concurrent reopen is reused")
+	require.NotEmpty(t, backend.view(1).asked, "the new view answered")
+}
+
 // A state acquired on an empty chain froze the origin. Once the chain has a
 // block a reopened view would answer for it, so the state expires instead.
 func TestOgmiosLedgerStateFrozenAtTheOriginExpiresOnceTheChainMovesOn(

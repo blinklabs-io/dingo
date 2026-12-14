@@ -275,16 +275,17 @@ func (s *ogmiosLedgerState) query(
 	ctx context.Context,
 	query any,
 ) (any, error) {
-	for attempt := 0; ; attempt++ {
+	for {
 		view, err := s.openView(ctx)
 		if err != nil {
 			return nil, err
 		}
 		result, err := view.Query(ctx, query, 0)
-		// The lifetime can end between taking the view and asking it. The
-		// state is then lapsed, so one more pass reopens it.
-		if errors.Is(err, ledger.ErrQueryViewClosed) && attempt == 0 &&
-			s.lapsedView(view) {
+		// The lifetime can end between taking the view and asking it, and a
+		// concurrent query may already have replaced it. Either way the
+		// acquisition is still open, so the next pass asks its current view.
+		// Each pass needs another lifetime to end, so this cannot spin.
+		if errors.Is(err, ledger.ErrQueryViewClosed) && s.retiredView(view) {
 			continue
 		}
 		return result, err
@@ -333,12 +334,12 @@ func (s *ogmiosLedgerState) openView(
 	return s.view, nil
 }
 
-// lapsedView reports whether view is the current view and the state has let it
-// go, which is what a query that found it closed needs to know.
-func (s *ogmiosLedgerState) lapsedView(view ogmiosQueryView) bool {
+// retiredView reports whether the open state has let view go, by its lifetime
+// or by replacing it, which is what a query that found it closed needs to know.
+func (s *ogmiosLedgerState) retiredView(view ogmiosQueryView) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.closed && s.lapsed && s.view == view
+	return !s.closed && (s.lapsed || s.view != view)
 }
 
 func (s *ogmiosLedgerState) Point(
