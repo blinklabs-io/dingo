@@ -1074,32 +1074,41 @@ func TestObserverStrictModeDoesNotFatalOnReferenceLagOnly(t *testing.T) {
 	for _, accounts := range []bool{false, true} {
 		t.Run(fmt.Sprintf("accounts=%t", accounts), func(t *testing.T) {
 			t.Parallel()
-			fatalCount, o := runStrictUnseededEpoch5(
+			run := runStrictUnseededEpoch5(
 				t,
 				time.Now().Add(-time.Hour).Unix(),
 				accounts,
 			)
-			testutil.WaitForCondition(t, func() bool {
-				statuses, err := o.cache.GetStatusSummary("preview")
-				return err == nil && len(statuses) == 2
-			}, 5*time.Second,
-				"strict mode must still validate epoch 7 after epoch 5's "+
-					"reference_lag result")
+			fatalCount, o := run.fatalCount, run.o
+			// Each queue reports epochs 5 and 7 once, and processes them in
+			// that order, so receiving both of a queue's results proves it
+			// did not stop on epoch 5. The account queue is the second
+			// reporter only when accounts are enabled. Results are emitted
+			// after the check's commit, so the cache reads below need no
+			// polling.
+			wantResults := []uint64{5, 7}
 			if accounts {
-				// The account queue sorts 5 before 7, so an account phase
-				// for epoch 7 proves that queue did not stop on epoch 5.
-				testutil.WaitForCondition(t, func() bool {
-					statuses, err := o.cache.GetStatusSummary("preview")
-					if err != nil {
-						return false
+				wantResults = []uint64{5, 5, 7, 7}
+			}
+			gotResults := make([]uint64, 0, len(wantResults))
+			for range wantResults {
+				gotResults = append(gotResults, run.awaitResult(t).Epoch)
+			}
+			require.ElementsMatch(t, wantResults, gotResults)
+			if accounts {
+				statuses, err := o.cache.GetStatusSummary("preview")
+				require.NoError(t, err)
+				var accountPhase7 bool
+				for _, s := range statuses {
+					if s.Epoch == 7 && s.AccountStatus != "" {
+						accountPhase7 = true
 					}
-					for _, s := range statuses {
-						if s.Epoch == 7 && s.AccountStatus != "" {
-							return true
-						}
-					}
-					return false
-				}, 5*time.Second, "account queue must still validate epoch 7")
+				}
+				require.True(
+					t,
+					accountPhase7,
+					"account queue must still validate epoch 7",
+				)
 			}
 
 			statuses, err := o.cache.GetStatusSummary("preview")
@@ -1143,18 +1152,59 @@ func TestObserverStrictModeDoesNotFatalOnReferenceLagOnly(t *testing.T) {
 func TestObserverStrictModeFatalsOnDBMissingPastGrace(t *testing.T) {
 	t.Parallel()
 
-	fatalCount, o := runStrictUnseededEpoch5(t, 0, false)
-	testutil.WaitForCondition(t, func() bool {
-		return fatalCount.Load() == 1
-	}, 5*time.Second,
+	run := runStrictUnseededEpoch5(t, 0, false)
+	o, fatalCount := run.o, run.fatalCount
+	// No result is awaited because the fatal call is the event under test.
+	testutil.RequireReceive(
+		t,
+		run.fatal,
+		testutil.AsyncWait,
 		"strict mode must call FatalFunc on dingo_db_missing past the "+
-			"grace window")
+			"grace window",
+	)
+	require.Equal(
+		t,
+		int32(1),
+		fatalCount.Load(),
+		"strict mode must call FatalFunc on dingo_db_missing past the "+
+			"grace window",
+	)
 
 	mismatches, err := o.cache.GetMismatches("preview", 5, "")
 	require.NoError(t, err)
 	require.NotEmpty(t, mismatches)
 	for _, m := range mismatches {
 		require.Equal(t, CategoryDBMissing, m.Category, "field %s", m.Field)
+	}
+}
+
+// strictRun is a started strict observer from runStrictUnseededEpoch5 together
+// with the events it reports, so a test can block on them rather than poll the
+// cache against a deadline.
+type strictRun struct {
+	o          *Observer
+	fatalCount *atomic.Int32
+	// results receives every result the observer emits.
+	results chan *EpochCompareResult
+	// fatal receives once per FatalFunc call.
+	fatal chan error
+}
+
+// awaitResult blocks for the next emitted result. A FatalFunc call fails the
+// test at once, since the queues stop after it and no further result would
+// ever arrive. testutil.AsyncWait only turns a stuck observer into a named
+// failure; the receive is what makes the test pass.
+func (r *strictRun) awaitResult(t *testing.T) *EpochCompareResult {
+	t.Helper()
+	select {
+	case res := <-r.results:
+		return res
+	case err := <-r.fatal:
+		require.FailNow(t, "FatalFunc called", "%v", err)
+		return nil
+	case <-time.After(testutil.AsyncWait):
+		require.FailNow(t, "timeout waiting for an observer result")
+		return nil
 	}
 }
 
@@ -1166,7 +1216,7 @@ func runStrictUnseededEpoch5(
 	t *testing.T,
 	endTimeUnix int64,
 	accountsEnabled bool,
-) (*atomic.Int32, *Observer) {
+) *strictRun {
 	t.Helper()
 
 	db := newTestDatabaseSourceDB(t)
@@ -1185,6 +1235,8 @@ func runStrictUnseededEpoch5(
 	})
 
 	fatalCount := &atomic.Int32{}
+	results := make(chan *EpochCompareResult, 8)
+	fatal := make(chan error, 8)
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -1193,7 +1245,11 @@ func runStrictUnseededEpoch5(
 		Source: source, Strict: true, GraceHours: 24,
 		AccountsEnabled: accountsEnabled,
 		Logger:          slog.New(slog.DiscardHandler),
-		FatalFunc:       func(error) { fatalCount.Add(1) },
+		OnResult:        func(r *EpochCompareResult) { results <- r },
+		FatalFunc: func(err error) {
+			fatalCount.Add(1)
+			fatal <- err
+		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
@@ -1208,7 +1264,7 @@ func runStrictUnseededEpoch5(
 	seedDingoEpochAggregate(t, source, 7, 2_000_000, 11, 21, 31)
 	publishEpochTransition(eb, 5)
 	publishEpochTransition(eb, 7)
-	return fatalCount, o
+	return &strictRun{o: o, fatalCount: fatalCount, results: results, fatal: fatal}
 }
 
 // TestObserverCancellationStopsPromptly confirms cancelling the context
