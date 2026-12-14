@@ -135,6 +135,9 @@ func TestRejectOversizedRationals(t *testing.T) {
 		{"small integer under self-describe", rational(selfDescribe(small), small), false},
 		{"wide bignum under self-describe outside a rational", nest(selfDescribe(bignum(200))), false},
 		{"oversized bignum in a third item of an indefinite array", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01, 0x01}, pastLimit...), 0xff), false},
+		{"oversized denominator of an indefinite array of three", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01}, pastLimit...), 0x01, 0xff), false},
+		{"oversized numerator of an indefinite array of three", append(append([]byte{0xd8, 0x1e, 0x9f}, pastLimit...), 0x01, 0x01, 0xff), false},
+		{"oversized numerator of an indefinite array of one", append(append([]byte{0xd8, 0x1e, 0x9f}, pastLimit...), 0xff), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

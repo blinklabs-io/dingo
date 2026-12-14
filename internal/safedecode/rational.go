@@ -207,28 +207,39 @@ func (s scanner) rational(data []byte, pos int, depth int) (int, error) {
 	pos = next
 	if !indefinite {
 		for range 2 {
-			end, err := s.component(data, pos, depth+1)
+			end, wide, err := s.component(data, pos, depth+1)
 			if err != nil {
 				return 0, err
+			}
+			if wide {
+				return 0, ErrOversizedRational
 			}
 			pos = end
 		}
 		return pos, nil
 	}
-	// The first two items are components. Any further item makes the decoder
-	// refuse the array, so it is walked as ordinary data from where the
-	// components ended: starting over would scan each component twice, and a
-	// rational nested in a component would then be scanned twice per level.
+	// The first two items are components. Any further item, or a break after
+	// fewer than two, makes the decoder refuse the array, so it is walked as
+	// ordinary data from where the components ended: starting over would scan
+	// each component twice, and a rational nested in a component would then be
+	// scanned twice per level. A wide component is only reported once the
+	// break shows the array holds exactly two items.
+	wide := false
 	for i := 0; ; i++ {
 		if pos >= len(data) {
 			return 0, errScanMalformed
 		}
 		if data[pos] == 0xff {
+			if wide && i == 2 {
+				return 0, ErrOversizedRational
+			}
 			return pos + 1, nil
 		}
 		var end int
 		if i < 2 {
-			end, err = s.component(data, pos, depth+1)
+			var w bool
+			end, w, err = s.component(data, pos, depth+1)
+			wide = wide || w
 		} else {
 			end, err = s.item(data, pos, depth+1)
 		}
@@ -243,13 +254,18 @@ func (s scanner) rational(data []byte, pos int, depth int) (int, error) {
 // Word64's width; a bignum (tag 2 or 3) is measured by its significant bytes.
 // The decoder strips any stack of self-describe tags from a component before
 // it reads the bignum, so the stack is skipped here and cannot hide a wide
-// magnitude.
-func (s scanner) component(data []byte, pos int, depth int) (int, error) {
+// magnitude. wide reports a bignum past the limit; the item is still walked to
+// its end so the caller decides whether the width matters.
+func (s scanner) component(
+	data []byte,
+	pos int,
+	depth int,
+) (int, bool, error) {
 	start := pos
 	for pos < len(data) && data[pos]>>5 == 6 {
 		tag, next, _, err := readHead(data, pos, data[pos]&0x1f)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if tag == cborTagSelfDescribe {
 			pos = next
@@ -260,14 +276,12 @@ func (s scanner) component(data []byte, pos int, depth int) (int, error) {
 		}
 		significant, end, err := significantBytes(data, next)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		if significant > s.limit {
-			return 0, ErrOversizedRational
-		}
-		return end, nil
+		return end, significant > s.limit, nil
 	}
-	return s.item(data, start, depth)
+	end, err := s.item(data, start, depth)
+	return end, false, err
 }
 
 // significantBytes returns the number of bytes in the byte string at pos once
