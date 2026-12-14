@@ -15,6 +15,7 @@
 package badgerutxo
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -815,8 +816,9 @@ func (s *Store) DeleteRawForTest(key []byte) error {
 	})
 }
 
-// StoredSlotsForTest returns the slot of every version Badger still stores
-// under tag, deleted or not, in key order.
+// StoredSlotsForTest returns the slot of every key Badger still stores a
+// version of under tag, deleted or not, in key order. A key too short to hold
+// a slot is reported as the largest slot.
 func (s *Store) StoredSlotsForTest(tag byte) ([]uint64, error) {
 	var out []uint64
 	err := s.db.View(func(txn *badger.Txn) error {
@@ -826,8 +828,13 @@ func (s *Store) StoredSlotsForTest(tag byte) ([]uint64, error) {
 		opts.AllVersions = true
 		it := txn.NewIterator(opts)
 		defer it.Close()
+		var last []byte
 		for it.Rewind(); it.Valid(); it.Next() {
 			k := it.Item().Key()
+			if last != nil && bytes.Equal(k, last) {
+				continue
+			}
+			last = append(last[:0], k...)
 			if len(k) < 9 {
 				// A key too short to hold a slot is not a row.
 				out = append(out, ^uint64(0))
@@ -841,12 +848,24 @@ func (s *Store) StoredSlotsForTest(tag byte) ([]uint64, error) {
 }
 
 // BeginReclaimForTest leaves the store as a reclaim of the ranges of tag
-// holding slots does when it stops before dropping them.
-func (s *Store) BeginReclaimForTest(tag byte, slots ...uint64) error {
-	f := reclaimedFamily{tag, reclaimSlotBits}
+// holding positions does when it stops before dropping them.
+func (s *Store) BeginReclaimForTest(tag byte, positions ...uint64) error {
+	var f reclaimedFamily
+	for _, g := range reclaimedFamilies {
+		if g.tag == tag {
+			f = g
+		}
+	}
+	if f.tag != tag {
+		return fmt.Errorf("no reclaimed family %q", tag)
+	}
 	var prefixes [][]byte
-	for _, slot := range slots {
-		prefixes = append(prefixes, f.prefix(slot>>f.bits))
+	for _, pos := range positions {
+		prefixes = append(prefixes, f.prefix(pos>>f.bits))
+	}
+	v, err := encodeReclaimPrefixes(prefixes)
+	if err != nil {
+		return err
 	}
 	return s.db.Update(func(txn *badger.Txn) error {
 		for _, p := range prefixes {
@@ -854,12 +873,28 @@ func (s *Store) BeginReclaimForTest(tag byte, slots ...uint64) error {
 				return err
 			}
 		}
-		v, err := encodeReclaimPrefixes(prefixes)
-		if err != nil {
-			return err
-		}
 		return txn.Set(reclaimKey, v)
 	})
+}
+
+// SkipDropPrefixForTest makes the reclaim's DropPrefix a no-op that reports
+// success, as badger's does when its level 0 compaction fails, until restore
+// is called.
+func SkipDropPrefixForTest() (restore func()) {
+	prev := dropPrefixes
+	dropPrefixes = func(*badger.DB, ...[]byte) error { return nil }
+	return func() { dropPrefixes = prev }
+}
+
+// ReclaimPrefixForTest is the placeholder key a reclaim writes for the range
+// of tag holding pos.
+func ReclaimPrefixForTest(tag byte, pos uint64) []byte {
+	for _, f := range reclaimedFamilies {
+		if f.tag == tag {
+			return f.prefix(pos >> f.bits)
+		}
+	}
+	return nil
 }
 
 // ReclaimPendingForTest reports whether a reclaim is recorded as under way.
@@ -869,3 +904,6 @@ func (s *Store) ReclaimPendingForTest() (bool, error) {
 
 // ReclaimRangeSlotsForTest is the number of slots in one reclaimed range.
 const ReclaimRangeSlotsForTest = uint64(1) << reclaimSlotBits
+
+// MaxBatchCountForTest is the most writes one badger transaction holds.
+func (s *Store) MaxBatchCountForTest() int64 { return s.db.MaxBatchCount() }

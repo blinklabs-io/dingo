@@ -24,17 +24,6 @@ import (
 	"github.com/dgraph-io/badger/v4"
 )
 
-// PruneJournal deletes the journal families from their lowest keys upward. Badger keeps a delete marker, and the version it covers, until a
-// compaction rewrites their table, and nothing writes to a pruned key range
-// again, so its tables stay where they are and the store grows with every
-// prune. Opening a store drops the pruned ranges with DB.DropPrefix, which
-// removes a table that lies wholly inside a prefix and rewrites the ones at
-// its edges.
-//
-// It runs while the store opens because DropPrefix flushes the memtable,
-// compacts level 0 and fails every commit that arrives meanwhile, which a
-// store that is applying blocks cannot afford.
-
 // reclaimedFamily is a pruned family whose keys are its tag followed by a
 // big-endian position: a slot, or a batch sequence number for the UTxO
 // journal. A reclaim drops the family in ranges of 1<<bits positions, the
@@ -74,15 +63,14 @@ func firstSlots(txn *badger.Txn, tag byte) (stored, live uint64, ok bool) {
 		opts.AllVersions = allVersions
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		it.Rewind()
-		if !it.Valid() {
-			return 0, false
+		// A key too short to hold a position is a placeholder, or the
+		// delete marker of one, that an earlier reclaim left.
+		for it.Rewind(); it.Valid(); it.Next() {
+			if k := it.Item().Key(); len(k) >= 9 {
+				return binary.BigEndian.Uint64(k[1:9]), true
+			}
 		}
-		k := it.Item().Key()
-		if len(k) < 9 {
-			return 0, false
-		}
-		return binary.BigEndian.Uint64(k[1:9]), true
+		return 0, false
 	}
 	if live, ok = slotOf(false); !ok {
 		return 0, 0, false
@@ -91,8 +79,22 @@ func firstSlots(txn *badger.Txn, tag byte) (stored, live uint64, ok bool) {
 	return stored, live, ok
 }
 
+// dropPrefixes is DB.DropPrefix, replaced in tests.
+var dropPrefixes = (*badger.DB).DropPrefix
+
 // reclaimPruned drops the ranges of the pruned families that lie wholly below
 // each family's lowest live key.
+//
+// PruneJournal deletes those families from their lowest keys upward. Badger
+// keeps a delete marker, and the version it covers, until a compaction
+// rewrites their table, and nothing writes to a pruned key range again, so its
+// tables stay where they are and the store grows with every prune.
+// DB.DropPrefix removes a table that lies wholly inside a prefix and rewrites
+// the ones at its edges.
+//
+// It runs while the store opens because DropPrefix flushes the memtable,
+// compacts level 0 and fails every commit that arrives meanwhile, which a
+// store that is applying blocks cannot afford.
 func (s *Store) reclaimPruned() error {
 	// A reclaim that stopped part way left the ranges it was dropping
 	// recorded: finish it first, since its placeholder keys are not rows.
@@ -149,32 +151,73 @@ func (s *Store) reclaimPruned() error {
 }
 
 // dropRanges drops every key under prefixes, none of which holds a live row.
+//
 // DropPrefix skips a prefix no live key carries, so each gets a placeholder
-// key first, recorded under reclaimKey in the same transaction: a store that
-// stops before the drop finishes drops the same ranges when it next opens,
-// and no reader ever sees a placeholder.
+// key, the bare prefix. reclaimKey records the prefixes before the first
+// placeholder is written and is deleted after the last one is: a store that
+// stops in between drops the same ranges when it next opens, and no reader
+// ever sees a placeholder. DropPrefix reports success when its level 0
+// compaction fails (badger levels.go, dropPrefixes), so a placeholder still
+// live after the drop is deleted, and its range is left for a later open. Writes are split into transactions badger
+// accepts.
 func (s *Store) dropRanges(prefixes [][]byte) error {
+	record, err := encodeReclaimPrefixes(prefixes)
+	if err != nil {
+		return err
+	}
 	if err := s.db.Update(func(txn *badger.Txn) error {
-		for _, p := range prefixes {
-			if err := txn.Set(p, []byte{1}); err != nil {
-				return err
-			}
-		}
-		v, err := encodeReclaimPrefixes(prefixes)
-		if err != nil {
-			return err
-		}
-		return txn.Set(reclaimKey, v)
+		return txn.Set(reclaimKey, record)
 	}); err != nil {
 		return fmt.Errorf("record ranges: %w", err)
 	}
-	if err := s.db.DropPrefix(prefixes...); err != nil {
+	if err := s.eachPlaceholderBatch(prefixes, func(txn *badger.Txn, p []byte) error {
+		return txn.Set(p, []byte{1})
+	}); err != nil {
+		return fmt.Errorf("write placeholders: %w", err)
+	}
+	if err := dropPrefixes(s.db, prefixes...); err != nil {
 		return fmt.Errorf("drop ranges: %w", err)
+	}
+	if err := s.eachPlaceholderBatch(prefixes, func(txn *badger.Txn, p []byte) error {
+		_, err := txn.Get(p)
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return txn.Delete(p)
+	}); err != nil {
+		return fmt.Errorf("delete placeholders: %w", err)
 	}
 	if err := s.db.Update(func(txn *badger.Txn) error {
 		return txn.Delete(reclaimKey)
 	}); err != nil {
 		return fmt.Errorf("clear ranges: %w", err)
+	}
+	return nil
+}
+
+// eachPlaceholderBatch calls fn for each of prefixes, committing a
+// transaction for every half of badger's batch count.
+func (s *Store) eachPlaceholderBatch(
+	prefixes [][]byte,
+	fn func(txn *badger.Txn, p []byte) error,
+) error {
+	batch := max(int(s.db.MaxBatchCount()/2), 1)
+	for len(prefixes) > 0 {
+		n := min(batch, len(prefixes))
+		if err := s.db.Update(func(txn *badger.Txn) error {
+			for _, p := range prefixes[:n] {
+				if err := fn(txn, p); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		prefixes = prefixes[n:]
 	}
 	return nil
 }

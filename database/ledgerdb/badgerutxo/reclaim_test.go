@@ -146,11 +146,9 @@ func TestOpenKeepsAFamilyWithNoLiveEntry(t *testing.T) {
 	pending, err := s.ReclaimPendingForTest()
 	require.NoError(t, err)
 	require.False(t, pending)
-	ok, err := s.HasKeyForTest(
-		badgerutxo.StateJournalKeyForTest(10, []byte("row")),
-	)
+	stored, err := s.StoredSlotsForTest(badgerutxo.StateJournalTag)
 	require.NoError(t, err)
-	require.False(t, ok)
+	require.Equal(t, []uint64{10}, stored, "pruned entry of a family with no live key is kept")
 }
 
 // A reclaim that stopped before it dropped its ranges is finished by the next
@@ -176,4 +174,67 @@ func TestOpenFinishesAReclaimThatStopped(t *testing.T) {
 	pending, err := s.ReclaimPendingForTest()
 	require.NoError(t, err)
 	require.False(t, pending)
+}
+
+// A store with more ranges to drop than one badger transaction holds splits
+// the placeholder writes and still drops them all.
+func TestOpenDropsMoreRangesThanOneTransactionHolds(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// The smallest memtable badger opens with its default value threshold;
+	// the UTxO journal below spans twice as many ranges of 256 batches as
+	// one transaction holds writes.
+	opt := badgerutxo.WithMemTableSize(8 << 20)
+	s, err := badgerutxo.Open(dir, opt)
+	require.NoError(t, err)
+	key := func(pos uint64) []byte {
+		return binary.BigEndian.AppendUint64([]byte{badgerutxo.JournalTag}, pos)
+	}
+	live := 2 * uint64(s.MaxBatchCountForTest()) * 256
+	require.NoError(t, s.PutRawForTest(key(3), []byte{0}))
+	require.NoError(t, s.DeleteRawForTest(key(3)))
+	require.NoError(t, s.PutRawForTest(key(live), []byte{0}))
+	require.NoError(t, s.Close())
+
+	s, err = badgerutxo.Open(dir, opt)
+	require.NoError(t, err)
+	defer s.Close()
+	stored, err := s.StoredSlotsForTest(badgerutxo.JournalTag)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{live}, stored)
+}
+
+// DropPrefix reports success when its level 0 compaction fails, leaving the
+// placeholder keys in place. The reclaim deletes them before it clears its
+// record, so no placeholder is left for a reader, and the ranges stay for a
+// later open.
+func TestOpenDeletesPlaceholdersADropLeft(t *testing.T) {
+	// Not t.Parallel: replaces the package-level DropPrefix seam.
+	const span = badgerutxo.ReclaimRangeSlotsForTest
+	dir := t.TempDir()
+	s := open(t, dir)
+	journalRowAt(t, s, 10, true)
+	journalRowAt(t, s, span+5, false)
+	require.NoError(t, s.Close())
+
+	restore := badgerutxo.SkipDropPrefixForTest()
+	s = open(t, dir)
+	restore()
+	placeholder := badgerutxo.ReclaimPrefixForTest(badgerutxo.StateJournalTag, 10)
+	ok, err := s.HasKeyForTest(placeholder)
+	require.NoError(t, err)
+	require.False(t, ok, "placeholder left live")
+	pending, err := s.ReclaimPendingForTest()
+	require.NoError(t, err)
+	require.False(t, pending)
+	stored, err := s.StoredSlotsForTest(badgerutxo.StateJournalTag)
+	require.NoError(t, err)
+	require.Contains(t, stored, uint64(10), "nothing was dropped")
+	require.NoError(t, s.Close())
+
+	s = open(t, dir)
+	defer s.Close()
+	stored, err = s.StoredSlotsForTest(badgerutxo.StateJournalTag)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{span + 5}, stored, "a later open drops the range")
 }
