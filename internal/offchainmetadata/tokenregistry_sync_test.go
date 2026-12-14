@@ -26,12 +26,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
 	"os"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -1340,6 +1342,84 @@ func TestNewTokenRegistrySyncPrefersExplicitSourceURL(t *testing.T) {
 	)
 }
 
+// gateProbeContext reports the first time SyncOnce selects on its Done
+// channel, which is the point where a call that cannot get the sync slot is
+// about to wait for it.
+type gateProbeContext struct {
+	context.Context
+	reached chan struct{}
+	once    sync.Once
+	cancel  context.CancelFunc
+}
+
+func (c *gateProbeContext) withCancel() context.CancelFunc {
+	c.Context, c.cancel = context.WithCancel(c.Context)
+	return c.cancel
+}
+
+func (c *gateProbeContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.reached) })
+	return c.Context.Done()
+}
+
+// stopWarnHandler reports the warning Stop logs once its context has expired
+// and it is still waiting for the worker: the point at which Stop is known to
+// be committed to the wait.
+type stopWarnHandler struct {
+	warned chan struct{}
+	once   sync.Once
+}
+
+func (h *stopWarnHandler) Enabled(context.Context, slog.Level) bool {
+	return true
+}
+
+func (h *stopWarnHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn &&
+		strings.Contains(r.Message, "stop context expired") {
+		h.once.Do(func() { close(h.warned) })
+	}
+	return nil
+}
+
+func (h *stopWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *stopWarnHandler) WithGroup(string) slog.Handler { return h }
+
+// startLabeled starts the worker under a pprof label unique to the test so the
+// goroutine it spawns inherits it and can be told apart from every other
+// goroutine in the process.
+func startLabeled(t *testing.T, s *TokenRegistrySync) {
+	t.Helper()
+	var err error
+	pprof.Do(
+		t.Context(),
+		pprof.Labels("tokenregistrytest", t.Name()),
+		func(ctx context.Context) { err = s.Start(ctx) },
+	)
+	require.NoError(t, err)
+}
+
+// requireLabeledGoroutineIn blocks until a goroutine carrying this test's
+// label has frame on its stack. While another call holds the sync slot, a
+// worker inside SyncOnce can only be waiting for that slot.
+func requireLabeledGoroutineIn(t *testing.T, frame, msg string) {
+	t.Helper()
+	testutil.WaitForCondition(t, func() bool {
+		var buf bytes.Buffer
+		if err := pprof.Lookup("goroutine").WriteTo(&buf, 1); err != nil {
+			return false
+		}
+		for group := range strings.SplitSeq(buf.String(), "\n\n") {
+			if strings.Contains(group, `"`+t.Name()+`"`) &&
+				strings.Contains(group, frame) {
+				return true
+			}
+		}
+		return false
+	}, testutil.AsyncWait, msg)
+}
+
 func TestTokenRegistrySyncStartStop(t *testing.T) {
 	t.Parallel()
 
@@ -1362,7 +1442,7 @@ func TestTokenRegistrySyncStartStop(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		return len(store.snapshot()) == 1
-	}, 5*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1464,14 +1544,19 @@ func TestTokenRegistrySyncStopWaitsForWorkerAfterContextExpiry(t *testing.T) {
 		close(entered)
 		<-release
 	}
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseWorker()
+	warnings := &stopWarnHandler{warned: make(chan struct{})}
 	sync := newTestSync(t, store, server.URL, func(c *TokenRegistryConfig) {
 		c.Interval = time.Hour
+		c.Logger = slog.New(warnings)
 	})
 	require.NoError(t, sync.Start(t.Context()))
 	testutil.RequireReceive(
 		t,
 		entered,
-		5*time.Second,
+		testutil.AsyncWait,
 		"worker did not reach the store write",
 	)
 
@@ -1480,20 +1565,27 @@ func TestTokenRegistrySyncStopWaitsForWorkerAfterContextExpiry(t *testing.T) {
 	stopped := make(chan error, 1)
 	go func() { stopped <- sync.Stop(expired) }()
 
-	testutil.RequireNoReceive(
+	// Stop has seen the expired context and is committed to the wait; the
+	// worker is still parked in the store write, so it must not return yet.
+	testutil.RequireReceive(
 		t,
-		stopped,
-		100*time.Millisecond,
-		"Stop returned while the worker was still running",
+		warnings.warned,
+		testutil.AsyncWait,
+		"Stop did not report waiting on the worker",
 	)
-
-	close(release)
 	select {
 	case err := <-stopped:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Stop did not return after the worker drained")
+		t.Fatalf("Stop returned (%v) while the worker was still running", err)
+	default:
 	}
+
+	releaseWorker()
+	require.NoError(t, testutil.RequireReceive(
+		t,
+		stopped,
+		testutil.AsyncWait,
+		"Stop did not return after the worker drained",
+	))
 	// The worker goroutine has actually exited, not merely been signaled.
 	select {
 	case <-sync.done:
@@ -2229,6 +2321,9 @@ func TestTokenRegistrySyncSerializesConcurrentCalls(t *testing.T) {
 			<-release
 		})
 	}
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFirst()
 	sync := newTestSync(t, store, server.URL, nil)
 
 	firstDone := make(chan error, 1)
@@ -2236,35 +2331,54 @@ func TestTokenRegistrySyncSerializesConcurrentCalls(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		entered,
-		5*time.Second,
+		testutil.AsyncWait,
 		"first sync did not reach the store write",
 	)
 	requestsDuringFirst := server.requestCount()
 
+	// The second call, queued behind the first, is abandoned by cancelling
+	// its context once it has reached the slot. A serialized call returns the
+	// bare context error having issued no request; one that did not wait for
+	// the slot proceeds into the fetch and fails with a wrapped request error.
+	secondCtx := &gateProbeContext{
+		Context: t.Context(),
+		reached: make(chan struct{}),
+	}
+	cancelSecond := secondCtx.withCancel()
 	secondDone := make(chan error, 1)
-	go func() { _, err := sync.SyncOnce(t.Context()); secondDone <- err }()
-
-	// The second call must not begin fetching while the first holds the sync.
-	testutil.RequireNoReceive(
+	go func() { _, err := sync.SyncOnce(secondCtx); secondDone <- err }()
+	testutil.RequireReceive(
 		t,
-		secondDone,
-		150*time.Millisecond,
-		"second SyncOnce completed while the first was still running",
+		secondCtx.reached,
+		testutil.AsyncWait,
+		"second sync did not reach the sync slot",
+	)
+	cancelSecond()
+	require.Equal(
+		t,
+		context.Canceled,
+		testutil.RequireReceive(
+			t,
+			secondDone,
+			testutil.AsyncWait,
+			"second sync did not abandon its wait for the slot",
+		),
+		"an overlapping SyncOnce must wait for the slot, not start its own sync",
 	)
 	require.Equal(
 		t,
 		requestsDuringFirst,
 		server.requestCount(),
-		"an overlapping SyncOnce must not issue its own fetch until the first finishes",
+		"an overlapping SyncOnce must not issue its own fetch while the first runs",
 	)
 
-	close(release)
+	// The slot is released once the first sync finishes, so a later call runs.
+	releaseFirst()
 	require.NoError(t, testutil.RequireReceive(
-		t, firstDone, 5*time.Second, "first sync did not finish",
+		t, firstDone, testutil.AsyncWait, "first sync did not finish",
 	))
-	require.NoError(t, testutil.RequireReceive(
-		t, secondDone, 5*time.Second, "second sync did not finish",
-	))
+	_, err := sync.SyncOnce(t.Context())
+	require.NoError(t, err)
 	require.Contains(t, store.snapshot(), syncSubjectNut)
 }
 
@@ -2292,6 +2406,9 @@ func TestTokenRegistrySyncStopNotBlockedByExternalSync(t *testing.T) {
 			<-release
 		})
 	}
+	var releaseOnce sync.Once
+	releaseExternal := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseExternal()
 	registrySync := newTestSync(
 		t,
 		store,
@@ -2310,26 +2427,33 @@ func TestTokenRegistrySyncStopNotBlockedByExternalSync(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		entered,
-		5*time.Second,
+		testutil.AsyncWait,
 		"external sync did not reach the store write",
 	)
 
-	// The worker starts and immediately queues behind the external call.
-	require.NoError(t, registrySync.Start(t.Context()))
+	// The worker starts and queues behind the external call. Until it is
+	// waiting for the slot, Stop could cancel it before it ever reaches the
+	// wait this test is about.
+	startLabeled(t, registrySync)
+	requireLabeledGoroutineIn(
+		t,
+		"(*TokenRegistrySync).SyncOnce",
+		"worker did not queue behind the external sync",
+	)
 
 	stopped := make(chan error, 1)
 	go func() { stopped <- registrySync.Stop(context.Background()) }()
 
-	select {
-	case err := <-stopped:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("Stop blocked behind an external SyncOnce")
-	}
-
-	close(release)
 	require.NoError(t, testutil.RequireReceive(
-		t, external, 5*time.Second, "external sync did not finish",
+		t,
+		stopped,
+		testutil.AsyncWait,
+		"Stop blocked behind an external SyncOnce",
+	))
+
+	releaseExternal()
+	require.NoError(t, testutil.RequireReceive(
+		t, external, testutil.AsyncWait, "external sync did not finish",
 	))
 }
 
