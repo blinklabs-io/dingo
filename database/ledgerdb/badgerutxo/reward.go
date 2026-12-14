@@ -327,10 +327,11 @@ func (s *Store) RewardEpochsAt(slot uint64) ([]uint64, error) {
 			if first == nil {
 				return nil
 			}
-			if len(first) < 9 {
-				return errors.New("badgerutxo: malformed reward epoch key")
+			ref, err := DecodeRewardEpochRowKey(first)
+			if err != nil {
+				return err
 			}
-			epoch := binary.BigEndian.Uint64(first[1:9])
+			epoch := ref.Epoch
 			out = append(out, epoch)
 			if epoch == ^uint64(0) {
 				return nil

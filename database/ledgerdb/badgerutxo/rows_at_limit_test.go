@@ -23,8 +23,8 @@ import (
 )
 
 // rewardEpochRows fills a store with rows epoch index rows for each of the
-// epochs 5, 6 and 7 at slot 10, adds epoch 8 at slot 30 and deletes epoch 5
-// at slot 40.
+// epochs 5, 6 and 7 at slot 10, adds epoch 8 at slot 30, deletes epoch 5 at
+// slot 40 and rewrites every row of epoch 7 at slot 50.
 func rewardEpochRows(t *testing.T, s *badgerutxo.Store, rows int) {
 	t.Helper()
 	key := func(epoch uint64, i int) []byte {
@@ -39,7 +39,7 @@ func rewardEpochRows(t *testing.T, s *badgerutxo.Store, rows int) {
 		for _, epoch := range epochs {
 			for i := range rows {
 				puts = append(puts, badgerutxo.RowPut{
-					Slot: slot, Key: key(epoch, i), Value: []byte{1},
+					Slot: slot, Key: key(epoch, i), Value: []byte{byte(slot)},
 					Delete: del,
 				})
 			}
@@ -51,6 +51,7 @@ func rewardEpochRows(t *testing.T, s *badgerutxo.Store, rows int) {
 	put(10, false, 5, 6, 7)
 	put(30, false, 8)
 	put(40, true, 5)
+	put(50, false, 7)
 }
 
 // A reader that wants the first rows of a prefix as of a past slot stops its
@@ -63,22 +64,32 @@ func TestRowsAtStopsReadingWhenItsCallbackStops(t *testing.T) {
 	const rows = 300
 	rewardEpochRows(t, s, rows)
 	stop := errors.New("stop")
-	for _, slot := range []uint64{20, 35, 45} {
-		var got int
-		before := s.RangeRowsVisited()
-		err := s.RowsAt(
-			badgerutxo.RewardEpochPrefix(6), slot,
-			func(_, _ []byte) error {
-				got++
-				if got == 3 {
-					return stop
-				}
-				return nil
-			})
-		require.ErrorIs(t, err, stop)
-		require.LessOrEqual(
-			t, s.RangeRowsVisited()-before, uint64(3), "as of slot %d", slot,
-		)
+	// Epoch 6 is unchanged since slot 10. Every row of epoch 7 is rewritten
+	// at slot 50, so as of an earlier slot each one comes from the journal.
+	for _, epoch := range []uint64{6, 7} {
+		for _, slot := range []uint64{20, 35, 45, 55} {
+			var got int
+			before := s.RangeRowsVisited()
+			err := s.RowsAt(
+				badgerutxo.RewardEpochPrefix(epoch), slot,
+				func(_, v []byte) error {
+					want := byte(10)
+					if epoch == 7 && slot >= 50 {
+						want = 50
+					}
+					require.Equal(t, []byte{want}, v)
+					got++
+					if got == 3 {
+						return stop
+					}
+					return nil
+				})
+			require.ErrorIs(t, err, stop)
+			require.LessOrEqual(
+				t, s.RangeRowsVisited()-before, uint64(3),
+				"epoch %d as of slot %d", epoch, slot,
+			)
+		}
 	}
 }
 
@@ -114,12 +125,19 @@ func TestRewardEpochsAtReadsARowPerEpoch(t *testing.T) {
 		got, err := s.RewardEpochsAt(slot)
 		require.NoError(t, err)
 		require.Equal(t, epochs, got, "as of slot %d", slot)
-		if slot >= 35 {
-			// Before slot 35 the walk steps over the rows of an epoch
-			// that did not exist yet.
-			require.LessOrEqual(
-				t, s.RangeRowsVisited()-before, uint64(4), "as of slot %d", slot,
-			)
+		// A row per epoch, and every row of an epoch the store holds now
+		// that did not exist yet as of the slot: epoch 8 before slot 30,
+		// and epochs 6 and 7 too before slot 10. Each such row has a
+		// journal entry the read has already walked.
+		bound := uint64(4)
+		if slot < 30 {
+			bound += rows
 		}
+		if slot < 10 {
+			bound += 2 * rows
+		}
+		require.LessOrEqual(
+			t, s.RangeRowsVisited()-before, bound, "as of slot %d", slot,
+		)
 	}
 }

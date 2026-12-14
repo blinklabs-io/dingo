@@ -728,11 +728,11 @@ func (s *Store) rowsWithJournal(
 		restored = append(restored, k)
 	}
 	slices.Sort(restored)
-	// restoredBelow calls fn with the restored rows not yet passed whose
-	// keys are below bound, or with all of them when bound is nil.
-	restoredBelow := func(bound []byte) error {
+	// restoredThrough calls fn with the restored rows not yet passed whose
+	// keys are at most bound, or with all of them when bound is nil.
+	restoredThrough := func(bound []byte) error {
 		for len(restored) > 0 &&
-			(bound == nil || restored[0] < string(bound)) {
+			(bound == nil || restored[0] <= string(bound)) {
 			k := restored[0]
 			restored = restored[1:]
 			if err := fn([]byte(k), j.restored[k].v); err != nil {
@@ -743,18 +743,20 @@ func (s *Store) rowsWithJournal(
 	}
 	err := eachBetween(txn, prefix, from, to, func(k, v []byte) error {
 		s.rangeRowsVisited.Add(1)
+		// A row the journal restores is passed here, under its own key, in
+		// place of the current one.
+		if err := restoredThrough(k); err != nil {
+			return err
+		}
 		if _, ok := j.restored[string(k)]; ok || j.tombstoned(k) {
 			return nil
-		}
-		if err := restoredBelow(k); err != nil {
-			return err
 		}
 		return fn(k, v)
 	})
 	if err != nil {
 		return err
 	}
-	return restoredBelow(nil)
+	return restoredThrough(nil)
 }
 
 // eachRowAt is rowsAt over every row under prefix without the key order: it
