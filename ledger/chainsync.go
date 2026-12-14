@@ -11919,6 +11919,13 @@ func (ls *LedgerState) handleEventBlockfetchBatchDone(
 	if err := ls.flushPendingBlockfetchBlocksDeferred(pending); err != nil {
 		ls.blockfetchRequestRangeCleanup()
 		ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
+
+		// If the range end's insert failed, then the batch ends with no
+		// continuation, and the flush is armed again for the headers it left
+		// queued, so that a batch starts for them without waiting for a new
+		// header: the flush armed at their admission was spent while the
+		// batch ran.
+		ls.armQueuedBlockfetchFlush()
 		return err
 	}
 	// The count that matters is blocks *applied*, not blocks received. A batch
