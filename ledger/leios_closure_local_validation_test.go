@@ -49,9 +49,9 @@ func pathWithdrawal(withdrawn uint64) pathTx {
 	}}
 }
 
-// leiosClosureSelectionVerdict is the verdict of the forger's selection pass
-// on tx: the real selection session on the parent state, seeded with the
-// closure's effects by the forger's own seeding.
+// leiosClosureSelectionVerdict validates tx in a real selection session on the
+// parent state, seeded with the overlays LeiosCertifiedClosureOverlays builds
+// from the closure. It does not run the forger's selection pass.
 func leiosClosureSelectionVerdict(
 	t *testing.T,
 	f *leiosCertApplyFixture,

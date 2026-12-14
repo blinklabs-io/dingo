@@ -5347,7 +5347,13 @@ func LeiosCertifiedClosureOverlays(txs []lcommon.Transaction) (
 	consumed = make(map[utxoref.Key]struct{}, len(txs)*2)
 	created = make(map[utxoref.Key]lcommon.Utxo, len(txs)*2)
 	accounts = utxoref.NewStateOverlay()
+	applied := make(map[lcommon.Blake2b256]struct{}, len(txs))
 	for _, tx := range txs {
+		// Closure application records a repeated transaction's effects once.
+		if _, repeated := applied[tx.Hash()]; repeated {
+			continue
+		}
+		applied[tx.Hash()] = struct{}{}
 		for _, input := range tx.Consumed() {
 			consumed[utxoref.ForInput(input)] = struct{}{}
 		}

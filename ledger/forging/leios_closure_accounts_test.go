@@ -105,11 +105,11 @@ func TestSelectValidLeiosTransactionsAppliesClosureAccountEffects(
 		CredType:   lcommon.CredentialTypeAddrKeyHash,
 		Credential: lcommon.NewBlake2b224(stakeKey),
 	}
-	base := mockledger.NewLedgerStateBuilder().
-		WithRewardAccountCredentialBalance(cred, 100).
-		Build()
 	withdraw100 := cbor.RawMessage(append(
 		[]byte{0xa1, 0x58, 0x1d, 0xe0}, append(stakeKey, 0x18, 0x64)...,
+	))
+	withdraw0 := cbor.RawMessage(append(
+		[]byte{0xa1, 0x58, 0x1d, 0xe0}, append(stakeKey, 0x00)...,
 	))
 	deregister := []any{[]any{
 		uint64(lcommon.CertificateTypeDeregistration),
@@ -117,17 +117,32 @@ func TestSelectValidLeiosTransactionsAppliesClosureAccountEffects(
 		uint64(0),
 	}}
 
-	for name, closureCbor := range map[string][]byte{
-		"closure withdraws the balance": accountTxCbor(
-			t, 0x11, withdraw100, nil,
-		),
-		"closure deregisters the account": accountTxCbor(
-			t, 0x12, nil, deregister,
-		),
+	// A credential can only deregister with no reward balance, so the
+	// deregistration closure runs on an empty account and the candidate
+	// withdraws nothing from it.
+	for name, tc := range map[string]struct {
+		balance     uint64
+		closureCbor []byte
+		candidate   cbor.RawMessage
+	}{
+		"closure withdraws the balance": {
+			balance:     100,
+			closureCbor: accountTxCbor(t, 0x11, withdraw100, nil),
+			candidate:   withdraw100,
+		},
+		"closure deregisters the account": {
+			balance:     0,
+			closureCbor: accountTxCbor(t, 0x12, nil, deregister),
+			candidate:   withdraw0,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			candidateCbor := accountTxCbor(t, 0x21, withdraw100, nil)
+			base := mockledger.NewLedgerStateBuilder().
+				WithRewardAccountCredentialBalance(cred, tc.balance).
+				Build()
+			closureCbor := tc.closureCbor
+			candidateCbor := accountTxCbor(t, 0x21, tc.candidate, nil)
 			candidateTx, err := conway.NewConwayTransactionFromCbor(
 				candidateCbor,
 			)
@@ -165,6 +180,42 @@ func TestSelectValidLeiosTransactionsAppliesClosureAccountEffects(
 			require.Empty(t, selected)
 		})
 	}
+}
+
+// A certified closure that lists a transaction twice applies it once, as the
+// ledger records a repeated endorser transaction's effects once. Applying it
+// twice would drain an account the closure withdraws from only once.
+func TestLeiosCertifiedClosureOverlaysApplyRepeatedTransactionOnce(
+	t *testing.T,
+) {
+	t.Parallel()
+	stakeKey := bytes.Repeat([]byte{0xa1}, lcommon.AddressHashSize)
+	cred := lcommon.Credential{
+		CredType:   lcommon.CredentialTypeAddrKeyHash,
+		Credential: lcommon.NewBlake2b224(stakeKey),
+	}
+	base := mockledger.NewLedgerStateBuilder().
+		WithRewardAccountCredentialBalance(cred, 200).
+		Build()
+	withdraw100 := cbor.RawMessage(append(
+		[]byte{0xa1, 0x58, 0x1d, 0xe0}, append(stakeKey, 0x18, 0x64)...,
+	))
+	closureTx, err := conway.NewConwayTransactionFromCbor(
+		accountTxCbor(t, 0x11, withdraw100, nil),
+	)
+	require.NoError(t, err)
+	candidateCbor := accountTxCbor(t, 0x21, withdraw100, nil)
+	candidateTx, err := conway.NewConwayTransactionFromCbor(candidateCbor)
+	require.NoError(t, err)
+
+	consumed, created, accounts := LeiosCertifiedClosureOverlays(
+		[]lcommon.Transaction{closureTx, closureTx},
+	)
+	require.Len(t, consumed, 1)
+	require.Len(t, created, 1)
+	require.NoError(t, (&accountsOverlayValidator{base: base}).
+		ValidateTxWithOverlay(candidateTx, consumed, created, accounts),
+		"the repeated closure transaction drained the account twice")
 }
 
 // The state the new endorser block extends holds the outputs the closure
