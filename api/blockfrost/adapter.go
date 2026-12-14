@@ -1534,16 +1534,16 @@ func (a *NodeAdapter) populateAssetOnchainMetadata(
 	ctx context.Context,
 	txn *database.Txn,
 	info *AssetInfo,
-	initialMintTxHash []byte,
+	metadataTxHash []byte,
 	policyID string,
 	assetName []byte,
 ) error {
 	metadataCbor, err := a.db().
-		GetTransactionMetadataByHash(ctx, initialMintTxHash, txn)
+		GetTransactionMetadataByHash(ctx, metadataTxHash, txn)
 	if err != nil {
 		return fmt.Errorf(
-			"get initial mint tx %x metadata for asset %s%x: %w",
-			initialMintTxHash,
+			"get metadata of CIP-25 mint tx %x for asset %s%x: %w",
+			metadataTxHash,
 			policyID,
 			assetName,
 			err,
@@ -1554,15 +1554,11 @@ func (a *NodeAdapter) populateAssetOnchainMetadata(
 	}
 	// A mint transaction without a CIP-25 (label 721) entry is normal; treat a
 	// missing label as "no on-chain metadata" rather than an error.
-	jsonValue, cborValue, err := labelcodec.RawValues(
-		metadataCbor,
-		metadataLabelCIP25,
-	)
+	cborValue, err := labelcodec.RawValue(metadataCbor, metadataLabelCIP25)
 	if err != nil {
 		return nil //nolint:nilerr // missing metadata label is not an error
 	}
 	metadata, standard, ok := parseCIP25Metadata(
-		string(jsonValue),
 		cborValue,
 		policyID,
 		assetName,

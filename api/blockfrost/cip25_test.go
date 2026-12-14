@@ -30,19 +30,19 @@ import (
 )
 
 // cip25Label encodes a label 721 value as a CBOR map of the given encoded
-// key/value pairs, and returns it with Dingo's JSON form of it.
-func cip25Label(t *testing.T, pairs ...[]byte) (string, []byte) {
+// key/value pairs, and returns the label's CBOR as stored metadata yields it.
+func cip25Label(t *testing.T, pairs ...[]byte) []byte {
 	t.Helper()
 	require.Zero(t, len(pairs)%2)
 	label := append([]byte{byte(0xa0 + len(pairs)/2)}, slices.Concat(pairs...)...)
 	encodedLabel, err := cbor.Encode(uint64(metadataLabelCIP25))
 	require.NoError(t, err)
-	jsonValue, cborValue, err := labelcodec.RawValues(
+	cborValue, err := labelcodec.RawValue(
 		slices.Concat([]byte{0xa1}, encodedLabel, label),
 		metadataLabelCIP25,
 	)
 	require.NoError(t, err)
-	return string(jsonValue), cborValue
+	return cborValue
 }
 
 func cborOf(t *testing.T, v any) []byte {
@@ -220,10 +220,8 @@ func TestParseCIP25Metadata(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			jsonValue, cborValue := cip25Label(t, tc.pairs...)
 			meta, standard, ok := parseCIP25Metadata(
-				jsonValue,
-				cborValue,
+				cip25Label(t, tc.pairs...),
 				policyID,
 				assetName,
 			)
@@ -240,7 +238,7 @@ func TestParseCIP25Metadata(t *testing.T) {
 
 	t.Run("empty", func(t *testing.T) {
 		t.Parallel()
-		_, _, ok := parseCIP25Metadata("", nil, policyID, assetName)
+		_, _, ok := parseCIP25Metadata(nil, policyID, assetName)
 		assert.False(t, ok)
 	})
 }
@@ -344,4 +342,81 @@ VALUES (?, ?, ?, ?, ?, ?, 0)`, tx.Hash, policy, name, []byte("fp"), slot, quanti
 	assert.True(t, has[policyHex+hex.EncodeToString(nft)])
 	assert.False(t, has[policyHex+hex.EncodeToString(late)])
 	assert.False(t, has[policyHex+hex.EncodeToString(plain)])
+}
+
+// A label whose JSON form is unavailable, here because a sibling asset's
+// text and byte-string keys render alike, still carries the metadata of an
+// asset it names; only an asset whose own value has no JSON form has none.
+func TestNodeAdapterAssetReadsCIP25LabelWithoutJSON(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	policy := bytes.Repeat([]byte{0x7b}, lcommon.AddressHashSize)
+	policyHex := hex.EncodeToString(policy)
+	nft, bad := []byte("nft"), []byte("bad")
+
+	cborMap := func(pairs ...[]byte) []byte {
+		return append([]byte{byte(0xa0 + len(pairs)/2)}, slices.Concat(pairs...)...)
+	}
+	// Text "6b" and the byte string "k" both render as the JSON key "6b".
+	colliding := cborMap(
+		cborOf(t, "6b"), cborOf(t, 1),
+		cborOf(t, []byte("k")), cborOf(t, 2),
+	)
+	label := cborMap(
+		cborOf(t, policyHex), cborMap(
+			cborOf(t, "nft"), cborOf(t, map[string]any{"name": "Kept"}),
+			cborOf(t, "bad"), colliding,
+			cborOf(t, "626f6f"), cborOf(t, 1),
+			cborOf(t, []byte("boo")), cborOf(t, 2),
+		),
+	)
+	_, _, err := labelcodec.RawValues(
+		slices.Concat([]byte{0xa1}, cborOf(t, uint64(metadataLabelCIP25)), label),
+		metadataLabelCIP25,
+	)
+	require.ErrorIs(t, err, labelcodec.ErrJSONUnavailable)
+
+	tx := &models.Transaction{
+		Hash:     fill32(0x41),
+		Slot:     5,
+		Valid:    true,
+		Metadata: slices.Concat([]byte{0xa1}, cborOf(t, uint64(metadataLabelCIP25)), label),
+	}
+	insertAdapterTransaction(t, raw, tx)
+	insertCIP25LabelRow(t, raw, tx)
+	for _, name := range [][]byte{nft, bad} {
+		_, err := raw.Exec(`
+INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
+VALUES (?, ?, ?, ?, ?, ?, 0)`, tx.Hash, policy, name, []byte("fp"), tx.Slot, "1")
+		require.NoError(t, err)
+	}
+	holder, _, _ := testKeyAddress(t, 0x7d, 0x7e)
+	seedAddressOutput(
+		t,
+		raw,
+		db,
+		holder,
+		fill32(0x42),
+		10,
+		2_000_000,
+		[]models.Asset{
+			{PolicyId: policy, Name: nft, Amount: 1},
+			{PolicyId: policy, Name: bad, Amount: 1},
+		},
+		nil,
+	)
+
+	info, err := adapter.Asset(t.Context(), policyHex, nft)
+	require.NoError(t, err)
+	require.NotNil(t, info.OnchainMetadata)
+	assertJSONMetadata(t, `{"name":"Kept"}`, *info.OnchainMetadata)
+	require.NotNil(t, info.OnchainMetadataStandard)
+	assert.Equal(t, onchainMetadataStandardCIP25v1, *info.OnchainMetadataStandard)
+
+	// As the transaction metadata endpoints do, a value JSON cannot carry
+	// is served as null.
+	info, err = adapter.Asset(t.Context(), policyHex, bad)
+	require.NoError(t, err)
+	assert.Nil(t, info.OnchainMetadata)
+	assert.Nil(t, info.OnchainMetadataStandard)
 }

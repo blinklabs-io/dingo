@@ -10651,10 +10651,14 @@ LIMIT 1;
 It loads that transaction's `applied_transaction.metadata` column (via
 `GetTransactionMetadataByHash`, which resolves that column's offset without
 preloading inputs/outputs/witnesses), extracts label `721`, and matches the
-policy/asset entry on the label's CBOR, because the JSON form renders text and
-byte-string keys alike. v1 keys the policy ID as text and the asset by its
-UTF-8 name as text; v2 keys both by their raw bytes. A key of the other type
-does not match. Off-chain `metadata` comes from the CIP-26 registry cache
+policy/asset entry on the label's CBOR, because the JSON form renders a
+byte-string key as its hex, which a text key holding that hex renders alike.
+Only a label whose `version` is the integer `2` is v2; any other value, or
+none, is v1. v1 keys the policy ID as text and the asset by its UTF-8 name as
+text; v2 keys both by their raw bytes. A key of the other type does not match.
+Only the matched asset's value is rendered as JSON, so a label with no JSON
+form still serves each asset it names; a matched value JSON cannot carry is
+served as `null`, as the transaction metadata endpoints serve one. Off-chain `metadata` comes from the CIP-26 registry cache
 (`token_registry_entry`).
 
 A CIP-68 user token (asset name label 222, 333 or 444) instead reports the

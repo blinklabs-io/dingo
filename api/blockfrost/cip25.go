@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"math/big"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -33,30 +34,28 @@ const (
 )
 
 // parseCIP25Metadata extracts the on-chain metadata object for a single asset
-// from a transaction's CIP-25 (label 721) metadata.
+// from a transaction's CIP-25 (label 721) metadata CBOR.
 //
 // The label 721 structure is:
 //
 //	{ <policy_id>: { <asset_name>: { ...metadata... } }, "version": 1|2 }
 //
 // CIP-25 v1 keys the policy id as text and the asset by its UTF-8 name as
-// text; v2 keys both by their raw bytes. Dingo's JSON form renders text and
-// byte-string keys alike as hex text, so keys are matched on the label's CBOR
-// and the JSON is only read for the matched value.
+// text; v2 keys both by their raw bytes. Keys are matched on the CBOR because
+// Dingo's JSON form renders a byte-string key as its hex text, which a text
+// key holding that hex renders alike. Only the matched value is rendered as
+// JSON: a label with no JSON form, such as one whose other entries have keys
+// that collide, still carries the metadata of each asset it names.
 //
 // It returns the metadata, the standard ("CIP25v1" or "CIP25v2"), and whether
-// metadata was found.
+// metadata was found. A matched value JSON cannot carry is not found, as the
+// transaction metadata endpoints serve such a value as null.
 func parseCIP25Metadata(
-	label721JSON string,
 	label721CBOR []byte,
 	policyIDHex string,
 	assetName []byte,
 ) (any, string, bool) {
-	if label721JSON == "" || len(label721CBOR) == 0 {
-		return nil, "", false
-	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(label721JSON), &top); err != nil {
+	if len(label721CBOR) == 0 {
 		return nil, "", false
 	}
 	decoded, err := lcommon.DecodeMetadatumRaw(label721CBOR)
@@ -68,46 +67,38 @@ func parseCIP25Metadata(
 		return nil, "", false
 	}
 
-	var assetKey, standard string
+	var (
+		policy   lcommon.MetaMap
+		assetKey lcommon.TransactionMetadatum
+		standard string
+	)
 	switch cip25Version(topMap) {
 	case 1:
-		policy, ok := cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
-		if !ok {
-			return nil, "", false
-		}
-		if _, ok := cip25Value(policy, lcommon.MetaText{Value: string(assetName)}); !ok {
-			return nil, "", false
-		}
-		assetKey = string(assetName)
+		policy, ok = cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
+		assetKey = lcommon.MetaText{Value: string(assetName)}
 		standard = onchainMetadataStandardCIP25v1
 	case 2:
 		policyIDBytes, err := hex.DecodeString(policyIDHex)
 		if err != nil {
 			return nil, "", false
 		}
-		policy, ok := cip25MapValue(topMap, lcommon.MetaBytes{Value: policyIDBytes})
-		if !ok {
-			return nil, "", false
-		}
-		if _, ok := cip25Value(policy, lcommon.MetaBytes{Value: assetName}); !ok {
-			return nil, "", false
-		}
-		assetKey = hex.EncodeToString(assetName)
+		policy, ok = cip25MapValue(topMap, lcommon.MetaBytes{Value: policyIDBytes})
+		assetKey = lcommon.MetaBytes{Value: assetName}
 		standard = onchainMetadataStandardCIP25v2
 	}
-
-	// Text and byte-string keys that render alike make the label's JSON
-	// unavailable, so the matched key is the only one with this rendering.
-	var byAsset map[string]json.RawMessage
-	if err := json.Unmarshal(top[policyIDHex], &byAsset); err != nil {
-		return nil, "", false
-	}
-	raw, ok := byAsset[assetKey]
 	if !ok {
 		return nil, "", false
 	}
+	value, ok := cip25Value(policy, assetKey)
+	if !ok {
+		return nil, "", false
+	}
+	jsonValue, err := labelcodec.MetadatumJSON(value)
+	if err != nil {
+		return nil, "", false
+	}
 	var metadata any
-	if err := json.Unmarshal(raw, &metadata); err != nil {
+	if err := json.Unmarshal([]byte(jsonValue), &metadata); err != nil {
 		return nil, "", false
 	}
 	return metadata, standard, true
