@@ -301,15 +301,20 @@ func TestBlockWithdrawalWaitsForARewardCreditCompactionTransaction(
 	finished := make(chan struct{})
 	locked := make(chan struct{})
 	locking := false
+	var unlockOnce sync.Once
+	unlockBlock := func() {
+		<-locked
+		unlockOnce.Do(ls.transactionEventMutex.Unlock)
+	}
 	// A failing test must let compaction and the block's lock end before the
-	// fixture closes the database under them.
+	// fixture closes the database under them. The block lets its lock go
+	// first: a fold after the one it waited for waits for the block.
 	defer func() {
 		resume()
-		<-finished
 		if locking {
-			<-locked
-			ls.transactionEventMutex.Unlock()
+			unlockBlock()
 		}
+		<-finished
 	}()
 	go func() {
 		defer close(finished)
@@ -331,12 +336,8 @@ func TestBlockWithdrawalWaitsForARewardCreditCompactionTransaction(
 		overlapped = true
 	case <-time.After(compactionOverlapWait):
 		resume()
-		require.NoError(t, testutil.RequireReceive(
-			t, compacted, testutil.AsyncWait,
-			"compaction did not end",
-		))
 		testutil.RequireReceive(t, locked, testutil.AsyncWait,
-			"the block did not get its lock once compaction ended")
+			"the block did not get its lock once the fold transaction ended")
 	}
 
 	blockTxn := dbadapter.New(f.db).Begin(ctx, true)
@@ -349,13 +350,14 @@ func TestBlockWithdrawalWaitsForARewardCreditCompactionTransaction(
 		database.BatchedTxIngestOpts{}, nil,
 	))
 	require.NoError(t, blockTxn.Commit())
-	if overlapped {
-		resume()
-		require.NoError(t, testutil.RequireReceive(
-			t, compacted, testutil.AsyncWait,
-			"compaction beside the block transaction did not end",
-		))
-	}
+	// The block lets its lock go after its commit, as block apply does, and
+	// compaction goes on to its end.
+	resume()
+	unlockBlock()
+	require.NoError(t, testutil.RequireReceive(
+		t, compacted, testutil.AsyncWait,
+		"compaction did not end once the block let its lock go",
+	))
 
 	requireCompactionOverlapBalance(t, f, key, 0)
 	require.False(t, overlapped,
