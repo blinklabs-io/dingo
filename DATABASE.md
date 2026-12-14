@@ -3438,9 +3438,31 @@ A state journal entry whose first value byte is `2` is a range tombstone
 entry's slot. Rows written under it with `RowPut.SkipJournal` carry no entry
 of their own, so one entry stands for a whole epoch-keyed prefix. A rollback
 past the entry deletes every row under the prefix, `RowAt` and `RowsAt` as of
-an earlier slot find none of them, and `RowKeysChangedAfter` lists the rows
-currently under it. `RowPut.WipePrefix` deletes every row under a prefix with
+an earlier slot find none of them except a row whose own entry is at an
+earlier slot than the tombstone, which a rollback restores after the
+tombstone is undone, and `RowKeysChangedAfter` lists the rows currently under
+it. `RowPut.WipePrefix` deletes every row under a prefix with
 no entry at all, which is how a prune drops rows a rollback must not restore.
+
+`RowPut.TombstoneIfEmpty` writes the tombstone only when no row is under the
+prefix and the journal holds no entry at the entry's slot for a row under it,
+such as a row deleted there, or keeps the one already at that slot, and
+otherwise writes nothing. A row written with `RowPut.UnlessTombstoned` names such a prefix and
+takes no entry of its own when the journal holds the prefix's tombstone at the
+row's slot, and an entry otherwise. The reward output rows use them for each
+epoch's index prefix (`F` + epoch): the first save that puts an epoch's
+outputs, at the slot they were captured at, tombstones the prefix, so the epoch boundary
+journals one entry for its index rows rather than one per output, and a save
+over rows from another slot journals each row. Rows changed at a later slot,
+such as folded outputs, are journaled as before.
+
+State journal keys are the slot followed by the row key, so the entries of one
+slot are in row key order. `RowAt`, `RowsAt` and `RowKeysChangedAfter` step
+over the entries after their slot, and in a slot with more entries than a
+small bound they seek within the slot instead: to each prefix of the key they
+read, where a tombstone covering it would be, then to the key and the keys
+under it, then to the next slot. A read of the rows under a prefix seeks past
+the current rows under a tombstone the journal after its slot holds.
 
 A batch whose `Rows`, `Accounts` and `RewardRecords` together are too many for
 one transaction writes them in transactions of their own (accounts, then rows,
