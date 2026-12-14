@@ -2002,6 +2002,9 @@ func (f *BlockForger) checkAndForgeProduction(
 	endLeiosPrepare := beginForgePhase(ctx, "block.forge.leios.prepare")
 	leiosState := forgeLeiosState{}
 	var leiosReceipt LeiosValidationReceipt
+	var leiosClosure *leiosCertifiedClosure
+	var leiosClosureEb lcommon.Blake2b256
+	var leiosClosureEbSlot uint64
 	if altBlockContext == nil {
 		parentRbHash, parentEbHash, parentKnown := f.leiosParentAnnouncement(
 			ctx,
@@ -2053,6 +2056,8 @@ func (f *BlockForger) checkAndForgeProduction(
 				canAnnounce = false
 			}
 			basis.closure = closure
+			leiosClosure = closure
+			leiosClosureEb, leiosClosureEbSlot = *embeddedEb, embeddedEbSlot
 		}
 		endRebase()
 		if canAnnounce {
@@ -2341,6 +2346,18 @@ func (f *BlockForger) checkAndForgeProduction(
 		announcementCtx := ctx
 		if leiosReceipt != nil && len(block.Transactions()) == 0 {
 			announcementCtx = WithLeiosValidationReceipt(ctx, leiosReceipt)
+		}
+		// The endorser block was selected on the parent state rebased onto
+		// the certified closure, so the announcement is validated on the
+		// same state, as a peer validates it after applying the closure.
+		// A rebuild that re-resolved the certificate leaves it behind.
+		if leiosClosure != nil && len(leiosClosure.raw) > 0 &&
+			len(block.Transactions()) == 0 && embeddedEb != nil &&
+			*embeddedEb == leiosClosureEb &&
+			embeddedEbSlot == leiosClosureEbSlot {
+			announcementCtx = WithLeiosCertifiedClosure(
+				announcementCtx, leiosClosure.raw,
+			)
 		}
 		err := f.leiosAnnouncementValidator(announcementCtx, block.Header())
 		endAnnouncement()
@@ -5153,7 +5170,7 @@ func selectValidLeiosTransactions(ctx context.Context,
 			stillCurrent func() bool,
 		) error {
 			consumed := basis.closure.consumedOverlay()
-			created := make(map[utxoref.Key]lcommon.Utxo)
+			created := basis.closure.createdOverlay()
 			accounts := basis.closure.accountsOverlay()
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
@@ -5269,6 +5286,7 @@ type leiosCertifiedClosure struct {
 	txIDs    map[string]struct{}
 	consumed map[utxoref.Key]struct{}
 	txs      []lcommon.Transaction
+	raw      [][]byte
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5279,6 +5297,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 	closure := &leiosCertifiedClosure{
 		txIDs:    make(map[string]struct{}, len(rawTxs)),
 		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
+		raw:      rawTxs,
 	}
 	for i, raw := range rawTxs {
 		tx, err := safedecode.DijkstraBlockTransaction(raw)
@@ -5316,6 +5335,22 @@ func (c *leiosCertifiedClosure) consumedOverlay() map[utxoref.Key]struct{} {
 	overlay := make(map[utxoref.Key]struct{}, len(c.consumed))
 	for key := range c.consumed {
 		overlay[key] = struct{}{}
+	}
+	return overlay
+}
+
+// createdOverlay returns a fresh created-output overlay holding the outputs
+// the closure produces, which the state the new endorser block extends
+// contains and the parent state does not.
+func (c *leiosCertifiedClosure) createdOverlay() map[utxoref.Key]lcommon.Utxo {
+	overlay := make(map[utxoref.Key]lcommon.Utxo)
+	if c == nil {
+		return overlay
+	}
+	for _, tx := range c.txs {
+		for _, utxo := range tx.Produced() {
+			overlay[utxoref.ForUtxo(utxo)] = utxo
+		}
 	}
 	return overlay
 }

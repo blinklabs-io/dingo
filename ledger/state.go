@@ -16910,10 +16910,13 @@ var errRollbackLedgerValidationSession = errors.New(
 // applied ledger tip. Peers and voters pass LeiosEndorserBlockBasisHash; a
 // forger checking its own announcement before the ranking block is adopted
 // passes LeiosValidationParentHash, which is equivalent only because a
-// locally built announcing block carries no transactions of its own and
-// excludes the transactions of the endorser block it certifies. It uses one
-// repeatable-read transaction and applies transaction effects in manifest
-// order so later transactions can spend earlier outputs.
+// locally built announcing block carries no transactions of its own and the
+// certified closure its local forger carries with
+// forging.WithLeiosCertifiedClosure is applied first, as the announcing block
+// applies it. The closure is honoured only for that parent basis, and only for
+// a header that certifies. It uses one repeatable-read transaction and applies
+// transaction effects in manifest order so later transactions can spend
+// earlier outputs.
 func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 	ctx context.Context,
 	header ledger.BlockHeader,
@@ -16950,7 +16953,16 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 		ctx = context.Background() //nolint:contextcheck // literal-nil fallback
 	}
 	slot := header.SlotNumber()
-	reuse := newLeiosValidationReuse(header, basis, txs)
+	closureTxs, err := leiosCertifiedClosureForValidation(ctx, header, basis)
+	if err != nil {
+		return err
+	}
+	// A verdict reached on closure-applied state must not seed, or be seeded
+	// from, a run on the bare basis, so closure runs never reuse a prefix.
+	var reuse *leiosValidationReuse
+	if len(closureTxs) == 0 {
+		reuse = newLeiosValidationReuse(header, basis, txs)
+	}
 	basisIsCurrentTip := func() bool {
 		_, currentTip := ls.loadStateSnapshots()
 		return bytes.Equal(currentTip.currentTip.Point.Hash, basis)
@@ -16984,6 +16996,38 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			}
 			consumed := make(map[utxoref.Key]struct{}, len(txs)*2)
 			created := make(map[utxoref.Key]lcommon.Utxo, len(txs)*4)
+			for i, closureTx := range closureTxs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !stillCurrent() {
+					if !basisIsCurrentTip() {
+						return ErrLeiosValidationParentSuperseded
+					}
+					return ErrLeiosValidationParentUnavailable
+				}
+				// The closure is certified, not validated here: it only
+				// establishes the state the endorser block extends.
+				if err := applyTx(
+					closureTx,
+					i,
+					ocommon.NewPoint(slot, header.Hash().Bytes()),
+					uint(header.Era().Id),
+					header.BlockNumber(),
+				); err != nil {
+					return fmt.Errorf(
+						"apply certified closure transaction %d: %w",
+						i,
+						err,
+					)
+				}
+				for _, utxo := range closureTx.Produced() {
+					created[utxoref.ForUtxo(utxo)] = utxo
+				}
+				for _, input := range closureTx.Consumed() {
+					consumed[utxoref.ForInput(input)] = struct{}{}
+				}
+			}
 			for i, txCbor := range txs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -17047,7 +17091,7 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 				// against all earlier ledger effects, not only earlier UTxOs.
 				applyErr := applyTx(
 					tx,
-					i,
+					len(closureTxs)+i,
 					ocommon.NewPoint(slot, header.Hash().Bytes()),
 					uint(header.Era().Id),
 					header.BlockNumber(),
@@ -17059,12 +17103,16 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 						applyErr,
 					)
 				}
+				reused := 0
+				if reuse != nil {
+					reused = reuse.reused
+				}
 				trace.SpanFromContext(ctx).SetAttributes(
 					attribute.Int(
 						"leios.validation.transactions_completed", i+1,
 					),
 					attribute.Int(
-						"leios.validation.transactions_reused", reuse.reused,
+						"leios.validation.transactions_reused", reused,
 					),
 				)
 				for _, utxo := range tx.Produced() {
@@ -17086,6 +17134,50 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			return nil
 		},
 	)
+}
+
+// leiosCertifiedClosureForValidation decodes the certified closure a local
+// announcement validation must apply before the endorser block, or nil when
+// the context carries none. A peer validates at the announcing block's own
+// state, which already holds the closure, so a closure is refused for any
+// basis other than the header's parent and for a header that certifies
+// nothing.
+func leiosCertifiedClosureForValidation(
+	ctx context.Context,
+	header ledger.BlockHeader,
+	basis []byte,
+) ([]ledger.Transaction, error) {
+	raw := forging.LeiosCertifiedClosureFromContext(ctx)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if !bytes.Equal(basis, LeiosValidationParentHash(header)) {
+		return nil, errors.New(
+			"leios certified closure supplied for a basis other than the parent",
+		)
+	}
+	certifier, ok := header.(interface{ LeiosCertified() (bool, bool) })
+	if !ok {
+		return nil, errors.New(
+			"leios certified closure supplied for a header without a certification flag",
+		)
+	}
+	if certified, present := certifier.LeiosCertified(); !present || !certified {
+		return nil, errors.New(
+			"leios certified closure supplied for a header that does not certify",
+		)
+	}
+	txs := make([]ledger.Transaction, len(raw))
+	for i, txCbor := range raw {
+		tx, err := safedecode.DijkstraBlockTransaction(txCbor)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"decode certified closure transaction %d: %w", i, err,
+			)
+		}
+		txs[i] = tx
+	}
+	return txs, nil
 }
 
 // validateTxCore is the shared validation flow for ValidateTx and

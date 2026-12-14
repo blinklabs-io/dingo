@@ -17,6 +17,8 @@ package forging
 import (
 	"bytes"
 	"context"
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -25,6 +27,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,6 +163,155 @@ func TestSelectValidLeiosTransactionsAppliesClosureAccountEffects(
 			)
 			require.NoError(t, err)
 			require.Empty(t, selected)
+		})
+	}
+}
+
+// The state the new endorser block extends holds the outputs the closure
+// creates, which the parent state does not, so a candidate spending one is
+// selectable.
+func TestSelectValidLeiosTransactionsSeesClosureCreatedOutputs(t *testing.T) {
+	t.Parallel()
+	closureCbor := makeMinimalTxCbor(t, 0x11, 0)
+	closureTx, err := conway.NewConwayTransactionFromCbor(closureCbor)
+	require.NoError(t, err)
+	candidateCbor := makeMinimalTxCborWithInput(
+		t, closureTx.Hash().Bytes(), 0,
+	)
+	candidateTx, err := conway.NewConwayTransactionFromCbor(candidateCbor)
+	require.NoError(t, err)
+	candidate := MempoolTransaction{
+		Hash: candidateTx.Hash().String(),
+		Cbor: candidateCbor,
+		Type: conway.TxTypeConway,
+	}
+	validator := &leiosOverlayValidator{
+		base: map[utxoref.Key]struct{}{
+			utxoref.ForInput(closureTx.Inputs()[0]): {},
+		},
+	}
+
+	selected, _, err := selectValidLeiosTransactions(
+		context.Background(),
+		[]MempoolTransaction{candidate},
+		validator,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{},
+	)
+	require.NoError(t, err)
+	require.Empty(t, selected, "the parent state lacks the closure's output")
+
+	closure, err := newLeiosCertifiedClosure(
+		[][]byte{blockTxFromMempool(t, closureCbor)},
+	)
+	require.NoError(t, err)
+	selected, _, err = selectValidLeiosTransactions(
+		context.Background(),
+		[]MempoolTransaction{candidate},
+		validator,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{closure: closure},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []MempoolTransaction{candidate}, selected)
+}
+
+// The forger validates its announcement on the parent state, so it hands the
+// validator the closure its ranking block certifies; a ranking block that
+// certifies nothing hands it none.
+func TestForgerAnnouncementValidatorReceivesCertifiedClosure(t *testing.T) {
+	t.Parallel()
+	closureTxCbor := makeMinimalTxCbor(t, 0x11, 0)
+	otherTxCbor := makeMinimalTxCbor(t, 0x22, 0)
+	for _, certifies := range []bool{true, false} {
+		name := "certifying"
+		if !certifies {
+			name = "not certifying"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			block := newForgerTestBlock(10, 2)
+			ebHash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x33}, 32))
+			rbHash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x44}, 32))
+			leiosCerts := &forgerTestLeiosCerts{
+				closureTxs: [][]byte{
+					blockTxFromMempool(t, closureTxCbor),
+				},
+				closureTxsOK: true,
+			}
+			parent := &forgerTestLeiosParentAnnouncement{}
+			if certifies {
+				leiosCerts.eligible = []LeiosCertifiedEndorserBlock{{
+					SlotNo:            9,
+					EndorserBlockHash: ebHash,
+					Certificate: &lcommon.LeiosEbCertificate{
+						SlotNo:            9,
+						EndorserBlockHash: ebHash,
+						Signers:           []byte{0x80},
+						AggregatedSignature: make(
+							[]byte, lcommon.LeiosBlsSignatureSize,
+						),
+					},
+					AnnouncingRbHash: rbHash,
+				}}
+				parent.rbHash, parent.hash, parent.ok = rbHash, ebHash, true
+			}
+			var got [][]byte
+			validated := false
+			forger, err := NewBlockForger(ForgerConfig{
+				Mode: ModeProduction,
+				Logger: slog.New(
+					slog.NewJSONHandler(io.Discard, nil),
+				),
+				Credentials:      setupTestCredentials(t),
+				LeaderChecker:    forgerTestLeader{},
+				BlockBuilder:     &forgerTestBuilder{block: block, cbor: block.cbor},
+				BlockBroadcaster: &forgerTestBroadcaster{},
+				SlotClock: forgerTestSlotClock{
+					currentSlot:       10,
+					chainTipSlot:      9,
+					slotsPerKESPeriod: 100,
+				},
+				LeiosCertificateProvider:        leiosCerts,
+				LeiosCertificationTimingChecker: forgerTestCertTiming{},
+				LeiosParentAnnouncementProvider: parent,
+				EraParams: &mockPParamsProvider{
+					pparams: &conway.ConwayProtocolParameters{},
+				},
+				LeiosProduceChecker: &forgerTestLeiosChecker{allowed: true},
+				LeiosEBBroadcaster:  &forgerTestLeiosCaster{},
+				LeiosTxValidator:    &mockTxValidator{},
+				LeiosAnnouncementValidator: func(
+					ctx context.Context,
+					_ lcommon.BlockHeader,
+				) error {
+					got = LeiosCertifiedClosureFromContext(ctx)
+					validated = true
+					return nil
+				},
+				LeiosMempool: forgerTestMempoolProvider{
+					txs: []MempoolTransaction{{
+						Hash: forgerTestTxID(t, otherTxCbor),
+						Cbor: otherTxCbor,
+						Type: conway.TxTypeConway,
+					}},
+				},
+				PromRegistry: prometheus.NewRegistry(),
+			})
+			require.NoError(t, err)
+			require.NoError(
+				t, forger.checkAndForgeProduction(context.Background()),
+			)
+			require.True(t, validated)
+			if certifies {
+				require.Equal(
+					t,
+					[][]byte{blockTxFromMempool(t, closureTxCbor)},
+					got,
+				)
+			} else {
+				require.Empty(t, got)
+			}
 		})
 	}
 }
