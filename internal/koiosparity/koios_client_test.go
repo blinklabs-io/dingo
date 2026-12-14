@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,7 +84,7 @@ func newTestKoiosClient(baseURL string) *KoiosClient {
 	return &KoiosClient{
 		baseURL:                baseURL,
 		apiKey:                 "testkey",
-		http:                   &http.Client{Timeout: 5 * time.Second},
+		http:                   &http.Client{Timeout: testutil.AsyncWait},
 		limiter:                newBurstLimiter(0, koiosBurstWindow),
 		koios408MaxRetries:     koios408MaxRetriesDefault,
 		koios408InitialBackoff: koios408InitialBackoffDefault,

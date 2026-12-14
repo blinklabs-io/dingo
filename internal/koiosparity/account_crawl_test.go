@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -392,6 +393,12 @@ func TestAccountUniverseCrawlDiscardsUnusableProgress(t *testing.T) {
 	}
 }
 
+// expiredClientTimeout is a general request timeout that has already elapsed
+// when any request starts, so a request routed through that client fails
+// whatever the server does, and one routed through the long-timeout client is
+// unaffected.
+const expiredClientTimeout = time.Nanosecond
+
 // TestAccountListUsesLongPageTimeout checks that /account_list pages get the
 // longer timeout: a deep offset page legitimately takes longer than the
 // general request bound, and failing it would leave the crawl unable to pass
@@ -401,17 +408,16 @@ func TestAccountListUsesLongPageTimeout(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, _ *http.Request) {
-			time.Sleep(300 * time.Millisecond)
 			_, _ = w.Write([]byte(`[{"stake_address":"stake1ua"}]`))
 		},
 	))
 	defer srv.Close()
 	k := newUniverseTestClient(srv)
 	k.http = &http.Client{
-		Timeout:   50 * time.Millisecond,
+		Timeout:   expiredClientTimeout,
 		Transport: &http.Transport{},
 	}
-	k.accountListHTTP = &http.Client{Timeout: 5 * time.Second}
+	k.accountListHTTP = &http.Client{Timeout: testutil.AsyncWait}
 
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
@@ -462,7 +468,7 @@ func TestAccountListHonoursWrappedTransport(t *testing.T) {
 	k := newUniverseTestClient(srv)
 	wrapped := &countingTransport{next: http.DefaultTransport}
 	k.http.Transport = wrapped
-	k.accountListHTTP = &http.Client{Timeout: 5 * time.Second}
+	k.accountListHTTP = &http.Client{Timeout: testutil.AsyncWait}
 
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
@@ -478,15 +484,14 @@ func TestAccountListWrappedTransportKeepsLongTimeout(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, _ *http.Request) {
-			time.Sleep(300 * time.Millisecond)
 			_, _ = w.Write([]byte(`[{"stake_address":"stake1ua"}]`))
 		},
 	))
 	defer srv.Close()
 	k := newUniverseTestClient(srv)
 	wrapped := &countingTransport{next: http.DefaultTransport}
-	k.http = &http.Client{Timeout: 50 * time.Millisecond, Transport: wrapped}
-	k.accountListHTTP = &http.Client{Timeout: 5 * time.Second}
+	k.http = &http.Client{Timeout: expiredClientTimeout, Transport: wrapped}
+	k.accountListHTTP = &http.Client{Timeout: testutil.AsyncWait}
 
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
@@ -508,7 +513,7 @@ func TestWalkAccountListAdvancesPastEmptyAddressRows(t *testing.T) {
 	fake.setAddrs(addrs)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	var got []string
 	var last accountListPosition
