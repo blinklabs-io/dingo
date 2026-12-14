@@ -36,11 +36,19 @@ func TestNewConnectionManagerDialsFromOutboundSourcePort(t *testing.T) {
 	reserve, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	sourcePort := reserve.Addr().(*net.TCPAddr).Port
-	require.NoError(t, reserve.Close())
+	// Hold the reservation until the target listener exists so the OS
+	// cannot hand the source port to the target.
+	reserveClosed := false
+	t.Cleanup(func() {
+		if !reserveClosed {
+			_ = reserve.Close()
+		}
+	})
 
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = target.Close() })
+	require.NotEqual(t, sourcePort, target.Addr().(*net.TCPAddr).Port)
 	accepted := make(chan *net.TCPAddr, 1)
 	go func() {
 		conn, err := target.Accept()
@@ -59,6 +67,9 @@ func TestNewConnectionManagerDialsFromOutboundSourcePort(t *testing.T) {
 	n.ouroborosRef.Store(&ouroborosPkg.Ouroboros{})
 	cm := n.newConnectionManager()
 	t.Cleanup(func() { _ = cm.Stop(context.Background()) })
+
+	require.NoError(t, reserve.Close())
+	reserveClosed = true
 
 	conn, err := cm.CreateOutboundConn(t.Context(), target.Addr().String())
 	if conn != nil {
