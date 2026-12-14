@@ -3428,6 +3428,25 @@ an earlier slot find none of them, and `RowKeysChangedAfter` lists the rows
 currently under it. `RowPut.WipePrefix` deletes every row under a prefix with
 no entry at all, which is how a prune drops rows a rollback must not restore.
 
+`RowPut.TombstoneIfEmpty` writes the tombstone only when no row is under the
+prefix, or keeps the one already at the entry's slot, and otherwise writes
+nothing. A row written with `RowPut.UnlessTombstoned` names such a prefix and
+takes no entry of its own when the journal holds the prefix's tombstone at the
+row's slot, and an entry otherwise. The reward output rows use them for each
+epoch's index prefix (`F` + epoch): the first save of an epoch's outputs, at
+the slot they were captured at, tombstones the prefix, so the epoch boundary
+journals one entry for its index rows rather than one per output, and a save
+over rows from another slot journals each row. Rows changed at a later slot,
+such as folded outputs, are journaled as before.
+
+State journal keys are the slot followed by the row key, so the entries of one
+slot are in row key order. `RowAt`, `RowsAt` and `RowKeysChangedAfter` step
+over the entries after their slot, and in a slot with more entries than a
+small bound they seek within the slot instead: to each prefix of the key they
+read, where a tombstone covering it would be, then to the key and the keys
+under it, then to the next slot. A read of the rows under a prefix seeks past
+the current rows under a tombstone the journal after its slot holds.
+
 A batch whose `Rows`, `Accounts` and `RewardRecords` together are too many for
 one transaction writes them in transactions of their own (accounts, then rows,
 then records) ahead of the transaction that carries the other writes and the

@@ -167,3 +167,52 @@ func TestPrefixReadsSeekWithinADenseSlot(t *testing.T) {
 	}
 }
 
+// A conditional range tombstone is not written over a prefix that already
+// holds rows, and the rows written under it then keep journal entries of
+// their own, so reads as of an earlier slot still see the older rows.
+func TestTombstoneIfEmptyKeepsAPrefixThatHoldsRows(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	prefix := badgerutxo.RewardEpochPrefix(7)
+	apply := func(slot uint64, value byte, rows ...int) {
+		t.Helper()
+		puts := []badgerutxo.RowPut{{
+			Slot: slot, Key: prefix, TombstoneIfEmpty: true,
+		}}
+		for _, i := range rows {
+			puts = append(puts, badgerutxo.RowPut{
+				Slot: slot, Key: denseEpochRowKey(7, i), Value: []byte{value},
+				UnlessTombstoned: prefix,
+			})
+		}
+		tip := point(slot, byte(slot))
+		_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{Rows: puts})
+		require.NoError(t, err)
+	}
+	apply(10, 10, 0, 1)
+	apply(20, 20, 1, 2)
+	for _, tc := range []struct {
+		slot uint64
+		row  int
+		want []byte
+	}{
+		{5, 0, nil}, {5, 1, nil},
+		{15, 0, []byte{10}}, {15, 1, []byte{10}}, {15, 2, nil},
+		{25, 1, []byte{20}}, {25, 2, []byte{20}},
+	} {
+		v, ok, err := s.RowAt(denseEpochRowKey(7, tc.row), tc.slot)
+		require.NoError(t, err)
+		require.Equal(t, tc.want != nil, ok, "row %d as of slot %d", tc.row, tc.slot)
+		if ok {
+			require.Equal(t, tc.want, v, "row %d as of slot %d", tc.row, tc.slot)
+		}
+	}
+	var got int
+	require.NoError(t, s.RowsAt(prefix, 15, func(_, _ []byte) error {
+		got++
+		return nil
+	}))
+	require.Equal(t, 2, got, "rows as of slot 15")
+}
