@@ -105,6 +105,9 @@ type Store struct {
 	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
 	// and before its deletion transaction. Only tests set it.
 	afterTxIndexBackfillOwnedScan func()
+	// late tells a write below an earlier prune from one at the tip; see
+	// lateslot.go.
+	late lateState
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,

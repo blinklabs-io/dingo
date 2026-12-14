@@ -3194,6 +3194,15 @@ changes over the set's committed state, as a SQLite read sees the
 transaction's own writes, so a multi-block commit can validate a block
 against the blocks before it.
 
+A transaction's batch reaches the set in a callback after its commit, and a
+write that starts in between reads the committed batches over the set in the
+order they began staging. The set takes them in that order too: a commit's
+apply first applies every earlier batch whose commit has published and that
+has not reached the set, so an earlier commit applied late never replaces the
+whole rows a later one wrote from its view. A change applied with no
+transaction, such as a tip recorded outside one, is applied after every
+committed batch.
+
 A read transaction pinned at a past commit, as the deferred ratification
 job's is right after its boundary commits, reads the set as of the pin.
 `badgerutxo.Store.Snapshot` returns a read-only `Store` over one Badger
@@ -3339,6 +3348,8 @@ UTxO changes. Their tags and markers are declared in
 | `maccountact` | set once account rows and their retained journal states carry the CIP-0163 activation membership and floor. A set opened over a v0.94.2 database loads the SQL membership; when the database no longer holds it, it reconstructs membership from the journal state immediately before the activation boundary and refuses an inexact reconstruction below the journal floor |
 | `mdrepexpiry` | set once the `4`, `5`, `6`, `%` and `^` rows agree with the account, stake sum and reward output rows they are derived from. A set without it, or one opened without the stake key codec, serves no maintained power; it is built from the accounts when the set opens, after a family load or a bootstrap dropped it, and when an import finishes. Until then the ledger sums the delegators. A set marked with the earlier `mdreppower`, whose contributions carry no expiration epoch, is rebuilt the same way and the old marker deleted |
 | `mjfloor` | the lowest slot whose later changes the state journal still holds, as a big-endian `uint64`: a computed row is exact as of slot `s` only when `s + 1` is at least this value. Journal pruning and every row load raise it before they drop journal entries |
+| `mprune` + family tag (`j`, `k`, `r` or `L`) | the prune cursor of the UTxO journal, the state journal, the reward records or the closure output effects: the highest key journal pruning has deleted from that family. A prune starts its scan just after it rather than at the start of the family, so it does not step over the delete markers earlier prunes left. It is written after the prune's deletes, and deleted by a bootstrap, an import and every load that drops or refills the family, whose rows may lie below it; a family with no cursor is scanned from its start |
+| `mlate` + family tag (`k` or `r`) + slot (8 bytes, big-endian) | a late slot marker: the state journal or the reward records got a row at this slot after a prune may have passed it, as folding a reward round does when it writes at the round's boundary slot. The write transaction sets it with the row. The next prune whose bound is above the slot deletes every row of the family at that slot, and then the marker unless a write set it again meanwhile. The value is an opaque token that differs per write transaction |
 | `mnonce2`, `mepoch2`, `mnet`, `mpparams` | set once the nonces, the epoch and snapshot rows, the network state and donation rows, or the protocol parameter rows are complete |
 | `E` + epoch (8 bytes, big-endian) + kind (1 byte) + pool key hash | kind 0: the blocks the pool minted in the epoch (8 bytes, big-endian). With kind 1 and no pool: the blocks counted in the epoch and the first slot a block may still be counted at (8 bytes each); kind 2: the fees the epoch collected (8 bytes). Opening an epoch deletes the rows of every epoch more than two below it, journaled at the opened epoch's first slot, so a rollback below that slot restores the performance epoch the re-crossed boundary's reward round reads |
 | `E` + epoch + kind 3 + pool key hash, `E` + epoch + kind 4 | the same counts as kinds 0 and 1 with the slots TPraos reserves for the overlay schedule counted too, which the epoch-boundary capture's per-pool block counts need |
@@ -3775,9 +3786,12 @@ wipes the epoch's rows, `ClaimPendingRewardCreditsForCredential` and
 puts the round and `AddPostSnapshotAccountRewardByCredential` puts the credit.
 Rollback follows the metadata store's rules through the `k` journal: a put is
 journaled at the output's captured slot (the store deletes outputs captured
-after the target), a compaction fold at the output's boundary slot, where its
-account credit is journaled (the store unfolds the outputs of rounds whose
-boundary is after the target), a withdrawal fold at the slot of the block that
+after the target), a compaction fold, with its account credit, at the highest
+of the set's tip, the tips of committed batches not yet applied and the newest
+credited round's boundary slot, so a rollback past an account write that
+preceded the fold restores the output and takes the credit back together (the
+store instead unfolds the outputs of rounds whose boundary is after the
+target), a withdrawal fold at the slot of the block that
 folds it, with its account credit and reward record, so a rollback past that
 block restores the output and takes the credit back together, a round at its
 boundary slot and a credit at its slot; a wipe

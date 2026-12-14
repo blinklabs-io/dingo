@@ -401,6 +401,16 @@ var (
 	// reclaimKey lists the key ranges a reclaim of pruned journal rows is
 	// dropping, from before it starts until it finishes. See reclaim.go.
 	reclaimKey = []byte("mdropping")
+	// pruneCursorPrefix starts the prune cursor of a pruned family: the
+	// prefix, then the family's tag. A cursor holds the highest key journal
+	// pruning has deleted from the family, after which its next scan
+	// starts. See prunecursor.go.
+	pruneCursorPrefix = []byte("mprune")
+	// lateSlotPrefix starts a late slot marker: the prefix, the tag of the
+	// state journal or the reward records, then a slot. It names a slot
+	// that got a row of the family after a prune may have passed it. See
+	// lateslot.go.
+	lateSlotPrefix = []byte("mlate")
 	// importKey marks a ledger-state import in progress. Its value is the
 	// snapshot point followed by one byte, set once the snapshot's outputs
 	// are all in the set. It is written before the import changes a row and
