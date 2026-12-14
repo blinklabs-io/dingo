@@ -36,6 +36,8 @@ var ErrOversizedRational = errors.New(
 
 const (
 	cborTagRational = 30
+	// cborTagSelfDescribe is the self-describe CBOR magic number.
+	cborTagSelfDescribe = 55799
 	// cborTagEncodedCbor marks a byte string holding another CBOR item, which
 	// is how transactions and bodies are wrapped on the wire.
 	cborTagEncodedCbor = 24
@@ -203,46 +205,83 @@ func (s scanner) rational(data []byte, pos int, depth int) (int, error) {
 		return s.item(data, start, depth+1)
 	}
 	pos = next
-	for range 2 {
-		if indefinite && (pos >= len(data) || data[pos] == 0xff) {
-			return s.item(data, start, depth+1)
+	if !indefinite {
+		for range 2 {
+			end, wide, err := s.component(data, pos, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			if wide {
+				return 0, ErrOversizedRational
+			}
+			pos = end
 		}
-		end, err := s.component(data, pos, depth+1)
+		return pos, nil
+	}
+	// The first two items are components. Any further item, or a break after
+	// fewer than two, makes the decoder refuse the array, so it is walked as
+	// ordinary data from where the components ended: starting over would scan
+	// each component twice, and a rational nested in a component would then be
+	// scanned twice per level. A wide component is only reported once the
+	// break shows the array holds exactly two items.
+	wide := false
+	for i := 0; ; i++ {
+		if pos >= len(data) {
+			return 0, errScanMalformed
+		}
+		if data[pos] == 0xff {
+			if wide && i == 2 {
+				return 0, ErrOversizedRational
+			}
+			return pos + 1, nil
+		}
+		var end int
+		if i < 2 {
+			var w bool
+			end, w, err = s.component(data, pos, depth+1)
+			wide = wide || w
+		} else {
+			end, err = s.item(data, pos, depth+1)
+		}
 		if err != nil {
 			return 0, err
 		}
 		pos = end
 	}
-	if indefinite {
-		if pos >= len(data) || data[pos] != 0xff {
-			return s.item(data, start, depth+1)
-		}
-		pos++
-	}
-	return pos, nil
 }
 
 // component walks one rational component. An integer always fits a
 // Word64's width; a bignum (tag 2 or 3) is measured by its significant bytes.
-func (s scanner) component(data []byte, pos int, depth int) (int, error) {
-	if pos >= len(data) || data[pos]>>5 != 6 {
-		return s.item(data, pos, depth)
+// The decoder strips any stack of self-describe tags from a component before
+// it reads the bignum, so the stack is skipped here and cannot hide a wide
+// magnitude. wide reports a bignum past the limit; the item is still walked to
+// its end so the caller decides whether the width matters.
+func (s scanner) component(
+	data []byte,
+	pos int,
+	depth int,
+) (int, bool, error) {
+	start := pos
+	for pos < len(data) && data[pos]>>5 == 6 {
+		tag, next, _, err := readHead(data, pos, data[pos]&0x1f)
+		if err != nil {
+			return 0, false, err
+		}
+		if tag == cborTagSelfDescribe {
+			pos = next
+			continue
+		}
+		if (tag != 2 && tag != 3) || next >= len(data) || data[next]>>5 != 2 {
+			break
+		}
+		significant, end, err := significantBytes(data, next)
+		if err != nil {
+			return 0, false, err
+		}
+		return end, significant > s.limit, nil
 	}
-	tag, next, _, err := readHead(data, pos, data[pos]&0x1f)
-	if err != nil {
-		return 0, err
-	}
-	if (tag != 2 && tag != 3) || next >= len(data) || data[next]>>5 != 2 {
-		return s.item(data, pos, depth)
-	}
-	significant, end, err := significantBytes(data, next)
-	if err != nil {
-		return 0, err
-	}
-	if significant > s.limit {
-		return 0, ErrOversizedRational
-	}
-	return end, nil
+	end, err := s.item(data, start, depth)
+	return end, false, err
 }
 
 // significantBytes returns the number of bytes in the byte string at pos once
