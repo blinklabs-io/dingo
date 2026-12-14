@@ -313,10 +313,11 @@ func (s *Store) RewardEpochsAt(slot uint64) ([]uint64, error) {
 		if err != nil {
 			return err
 		}
+		restored := s.presentRestored(j)
 		var from []byte
 		for {
 			var first []byte
-			err := s.rowsWithJournal(txn, prefix, from, nil, j,
+			err := s.rowsWithRestored(txn, prefix, from, nil, j, restored,
 				func(k, _ []byte) error {
 					first = k
 					return errFirstRow

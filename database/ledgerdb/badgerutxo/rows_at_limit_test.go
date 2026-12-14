@@ -122,9 +122,17 @@ func TestRewardEpochsAtReadsARowPerEpoch(t *testing.T) {
 			}))
 		require.Equal(t, epochs, all, "every row as of slot %d", slot)
 		before := s.RangeRowsVisited()
+		ordered := s.RestoredKeysOrderedForTest()
 		got, err := s.RewardEpochsAt(slot)
 		require.NoError(t, err)
 		require.Equal(t, epochs, got, "as of slot %d", slot)
+		// The restored rows are put in order once for the read, not once
+		// per epoch: every row of epochs 7 and 8, and of 5 from slot 40,
+		// is restored as of an earlier slot.
+		require.LessOrEqual(
+			t, s.RestoredKeysOrderedForTest()-ordered, uint64(4*rows),
+			"rows ordered as of slot %d", slot,
+		)
 		// A row per epoch, and every row of an epoch the store holds now
 		// that did not exist yet as of the slot: epoch 8 before slot 30,
 		// and epochs 6 and 7 too before slot 10. Each such row has a

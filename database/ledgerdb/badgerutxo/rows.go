@@ -718,16 +718,40 @@ func (s *Store) rowsWithJournal(
 	j journalAfter,
 	fn func(k, v []byte) error,
 ) error {
+	return s.rowsWithRestored(txn, prefix, from, to, j, s.presentRestored(j), fn)
+}
+
+// presentRestored returns the keys of the rows j restores as present, in key
+// order. A reader that walks several ranges of one journal orders them once.
+func (s *Store) presentRestored(j journalAfter) []string {
 	restored := make([]string, 0, len(j.restored))
 	for k, b := range j.restored {
-		if !b.present || j.tombstoned([]byte(k)) ||
-			(from != nil && k < string(from)) ||
-			(to != nil && k >= string(to)) {
-			continue
+		if b.present && !j.tombstoned([]byte(k)) {
+			restored = append(restored, k)
 		}
-		restored = append(restored, k)
 	}
 	slices.Sort(restored)
+	s.restoredKeysOrdered.Add(uint64(len(j.restored)))
+	return restored
+}
+
+// rowsWithRestored is rowsWithJournal with the keys presentRestored returns
+// for j, of which it passes those in [from, to).
+func (s *Store) rowsWithRestored(
+	txn *badger.Txn,
+	prefix, from, to []byte,
+	j journalAfter,
+	restored []string,
+	fn func(k, v []byte) error,
+) error {
+	if from != nil {
+		i, _ := slices.BinarySearch(restored, string(from))
+		restored = restored[i:]
+	}
+	if to != nil {
+		i, _ := slices.BinarySearch(restored, string(to))
+		restored = restored[:i]
+	}
 	// restoredThrough calls fn with the restored rows not yet passed whose
 	// keys are at most bound, or with all of them when bound is nil.
 	restoredThrough := func(bound []byte) error {
