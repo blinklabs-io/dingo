@@ -145,7 +145,7 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 		assetName []byte
 	)
 	if asset := r.PathValue("asset"); asset != lovelaceUnit {
-		policyID, assetName, ok = parseAssetOrWriteError(w, asset)
+		policyID, assetName, ok = parseAssetOrWriteError(w, asset, false)
 		if !ok {
 			return
 		}
@@ -168,6 +168,7 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 func parseAssetOrWriteError(
 	w http.ResponseWriter,
 	asset string,
+	oddLengthNotFound bool,
 ) (string, []byte, bool) {
 	policyID, assetName, err := parseAssetIdentifier(asset)
 	if errors.Is(err, errUpperCaseHex) {
@@ -175,12 +176,7 @@ func parseAssetOrWriteError(
 		return "", nil, false
 	}
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid or malformed asset format.",
-		)
+		writeAssetIdentifierError(w, err, oddLengthNotFound)
 		return "", nil, false
 	}
 	return policyID, assetName, true

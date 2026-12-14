@@ -150,7 +150,7 @@ func (b *Blockfrost) handleAssetHistory(
 	if !ok {
 		return
 	}
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
+	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"), true)
 	if !ok {
 		return
 	}
@@ -180,7 +180,7 @@ func (b *Blockfrost) handleAssetTransactions(
 	if !ok {
 		return
 	}
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
+	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"), false)
 	if !ok {
 		return
 	}
@@ -221,7 +221,7 @@ func (b *Blockfrost) handleAssetTransactionHashes(
 	if !ok {
 		return
 	}
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
+	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"), false)
 	if !ok {
 		return
 	}
@@ -254,7 +254,7 @@ func (b *Blockfrost) handleAssetUTXOs(
 	if !ok {
 		return
 	}
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
+	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"), false)
 	if !ok {
 		return
 	}
@@ -281,7 +281,7 @@ func (b *Blockfrost) handleSwaps(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
+	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"), false)
 	if !ok {
 		return
 	}
