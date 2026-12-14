@@ -3199,7 +3199,9 @@ write that starts in between reads the committed batches over the set in the
 order they began staging. The set takes them in that order too: a commit's
 apply first applies every earlier batch whose commit has published and that
 has not reached the set, so an earlier commit applied late never replaces the
-whole rows a later one wrote from its view.
+whole rows a later one wrote from its view. A change applied with no
+transaction, such as a tip recorded outside one, is applied after every
+committed batch.
 
 A read transaction pinned at a past commit, as the deferred ratification
 job's is right after its boundary commits, reads the set as of the pin.
