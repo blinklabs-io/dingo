@@ -166,9 +166,12 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		if len(rounds) <= rewardCreditRoundsKeptUnfolded {
 			return nil
 		}
-		foldSlot := ls.rewardCreditFoldSlot(
+		foldSlot, err := ls.rewardCreditFoldSlot(
 			txn, rounds[len(rounds)-1].BoundarySlot,
 		)
+		if err != nil {
+			return fmt.Errorf("reward credit fold slot: %w", err)
+		}
 		for _, round := range rounds[:len(rounds)-rewardCreditRoundsKeptUnfolded] {
 			outputs, err := ls.claimUnfoldedRewardCreditsAt( //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 				txn, round.SnapshotEpoch, limit, foldSlot,
@@ -207,10 +210,13 @@ func (ls *LedgerState) compactRewardCreditChunk(
 //   - newestBoundary, the boundary slot of the newest credited round: an epoch
 //     boundary writes accounts (POOLREAP) at its own slot, which no block has
 //     advanced the tip to yet.
+//
+// A tip that cannot be read fails the read: without it the slot could fall
+// below the set's writes.
 func (ls *LedgerState) rewardCreditFoldSlot(
 	txn ledgerdb.Txn,
 	newestBoundary uint64,
-) uint64 {
+) (uint64, error) {
 	slot := newestBoundary
 	ls.utxoSetApplyMu.RLock()
 	defer ls.utxoSetApplyMu.RUnlock()
@@ -224,11 +230,15 @@ func (ls *LedgerState) rewardCreditFoldSlot(
 		}
 	}
 	if tr, ok := ls.readSet(txn).(UtxoSetTipReader); ok {
-		if tip, has, err := tr.Tip(); err == nil && has {
+		tip, has, err := tr.Tip()
+		if err != nil {
+			return 0, fmt.Errorf("read the set tip: %w", err)
+		}
+		if has {
 			slot = max(slot, tip.Slot)
 		}
 	}
-	return slot
+	return slot, nil
 }
 
 // claimUnfoldedRewardCreditsAt claims up to limit unfolded credits of one

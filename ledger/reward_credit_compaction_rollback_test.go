@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -297,10 +298,37 @@ func TestRewardCreditFoldSlotCountsCommittedBatchNotYetApplied(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, c.before.Slot, tip.Slot,
 		"control: the set has not applied the committed block")
-	require.Equal(t, blockSlot, c.f.ls.rewardCreditFoldSlot(nil, c.boundary),
+	slot, err := c.f.ls.rewardCreditFoldSlot(nil, c.boundary)
+	require.NoError(t, err)
+	require.Equal(t, blockSlot, slot,
 		"the fold is journaled at the committed block's slot")
 
 	releaseApply()
 	require.NoError(t, <-done)
-	require.Equal(t, blockSlot, c.f.ls.rewardCreditFoldSlot(nil, c.boundary))
+	slot, err = c.f.ls.rewardCreditFoldSlot(nil, c.boundary)
+	require.NoError(t, err)
+	require.Equal(t, blockSlot, slot)
+}
+
+// tipFailingSet is a set whose tip cannot be read.
+type tipFailingSet struct {
+	UtxoSetWriter
+	err error
+}
+
+func (s tipFailingSet) Tip() (ocommon.Point, bool, error) {
+	return ocommon.Point{}, false, s.err
+}
+
+// TestRewardCreditFoldSlotFailsWhenTipUnreadable reads the fold slot from a
+// set whose tip read fails: the slot cannot be bounded below the set's writes,
+// so the read fails rather than fall back to the newest round's boundary.
+func TestRewardCreditFoldSlotFailsWhenTipUnreadable(t *testing.T) {
+	t.Parallel()
+	tipErr := errors.New("tip unreadable")
+	ls := &LedgerState{config: LedgerStateConfig{
+		UtxoSet: tipFailingSet{err: tipErr},
+	}}
+	_, err := ls.rewardCreditFoldSlot(nil, 5)
+	require.ErrorIs(t, err, tipErr)
 }
