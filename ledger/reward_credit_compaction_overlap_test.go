@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -365,7 +366,7 @@ func TestBlockWithdrawalWaitsForARewardCreditCompactionTransaction(
 // fold that waited on a block's transaction without regard to the ledger
 // closing would make Close wait for a block that outlived that bound.
 func TestClosingTheLedgerEndsACompactionWaitingForBlockApply(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: it reads the stacks of every goroutine in the process.
 	f := agedCreditedRound(t)
 	ls := f.ls
 	due := unfoldedCreditCount(t, f)
@@ -400,6 +401,11 @@ func TestClosingTheLedgerEndsACompactionWaitingForBlockApply(t *testing.T) {
 		t, closed, testutil.AsyncWait,
 		"Close waited for a fold that was waiting for an open block transaction",
 	))
+	// The block still holds its lock: nothing may still be waiting for it.
+	stacks := make([]byte, 1<<20)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	require.NotContains(t, string(stacks), "lockTransactionEventsUntilClosed",
+		"a wait for the block's lock outlived Close")
 	unlock()
 	require.Equal(t, due, unfoldedCreditCount(t, f),
 		"a fold that gave up its wait wrote nothing")

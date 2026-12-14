@@ -2277,8 +2277,9 @@ type LedgerState struct {
 	// Reward-credit compaction also holds it across each fold transaction,
 	// which writes account rows a block's transaction can write. A holder
 	// may wait for rewardPrecomputeWriteMu; nothing holding that waits for
-	// this. See lockRewardCreditFold.
-	transactionEventMutex sync.Mutex
+	// this. See lockRewardCreditFold, whose wait for it ends when the ledger
+	// begins to close.
+	transactionEventMutex closeAwareMutex
 	// untickedClosure holds unpublished Apply events until its certifying RB
 	// commits. Guarded by the LedgerState lock.
 	untickedClosure *pendingLeiosClosure

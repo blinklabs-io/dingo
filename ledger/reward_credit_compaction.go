@@ -334,24 +334,5 @@ func (ls *LedgerState) lockRewardCreditFold() (release func(), ok bool) {
 // job after its bounded wait for block apply, so the job must not wait on a
 // block transaction that outlived that bound.
 func (ls *LedgerState) lockTransactionEventsUntilClosed() bool {
-	if ls.transactionEventMutex.TryLock() {
-		return true
-	}
-	locked := make(chan struct{})
-	abandoned := make(chan struct{})
-	go func() {
-		ls.transactionEventMutex.Lock()
-		select {
-		case locked <- struct{}{}:
-		case <-abandoned:
-			ls.transactionEventMutex.Unlock()
-		}
-	}()
-	select {
-	case <-locked:
-		return true
-	case <-ls.closeCh():
-		close(abandoned)
-		return false
-	}
+	return ls.transactionEventMutex.LockUntil(ls.closeCh())
 }
