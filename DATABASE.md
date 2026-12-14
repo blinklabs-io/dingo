@@ -791,9 +791,11 @@ tables. Core mode keeps both disabled by default; enabling compression also
 requires a positive `blockCacheSize`.
 Stopping periodic value-log GC prevents a successful rewrite from starting a
 second pass. Badger does not expose cancellation for a rewrite already in
-flight, so that rewrite drains through a one-time background close while the
-provider returns the stop context error at its deadline. A later direct
-`Close` waits for that same cleanup instead of starting a competing close.
+flight, so that rewrite drains through a one-time background close. A direct
+`CloseContext` call returns the stop context error at its deadline while that
+close continues; a host stop, which registers the provider with `DurableClose`,
+ignores the deadline and waits for the close. A later direct `Close` waits for
+that same cleanup instead of starting a competing close.
 Live restore and truncate treat this deadline as an unconfirmed drain and
 request a supervised restart instead of reopening the same data directory
 while the background close may still own it. `LedgerState.Close` preserves an
