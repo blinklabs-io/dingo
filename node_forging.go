@@ -881,8 +881,9 @@ func (n *Node) newPoolForger(
 			// endorser block is checked on the parent state. A locally
 			// built announcing block carries no transactions, and its
 			// endorser block was selected on the parent state rebased onto
-			// the certified closure (closure transactions and every
-			// transaction spending their inputs excluded), so a selection
+			// the certified closure (closure transactions, every
+			// transaction spending their inputs, and every one the
+			// closure's account effects invalidate excluded), so a selection
 			// valid there is valid on the block's own state.
 			return classifyLeiosAnnouncementValidationError(
 				o.ValidateLeiosEndorserBlockForHeader(

@@ -5126,7 +5126,8 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 // ahead of the endorser block. Its transactions are already applied in the
 // state the endorser block extends, so they are never selected, and the inputs
 // they consume are seeded into the overlay so that no transaction conflicting
-// with them is selected either.
+// with them is selected either. Their account effects (withdrawals,
+// certificates) seed the account overlay the same way.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5153,7 +5154,7 @@ func selectValidLeiosTransactions(ctx context.Context,
 		) error {
 			consumed := basis.closure.consumedOverlay()
 			created := make(map[utxoref.Key]lcommon.Utxo)
-			accounts := utxoref.NewStateOverlay()
+			accounts := basis.closure.accountsOverlay()
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
 			preparation.expired = limits.expired
@@ -5260,10 +5261,14 @@ type leiosSelectionBasis struct {
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
-// selection: the ids of its transactions and every input they consume.
+// selection: the ids of its transactions, every input they consume, and the
+// transactions themselves in closure order, whose reward withdrawals,
+// certificates and other account effects are part of the state the new
+// endorser block extends.
 type leiosCertifiedClosure struct {
 	txIDs    map[string]struct{}
 	consumed map[utxoref.Key]struct{}
+	txs      []lcommon.Transaction
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5285,6 +5290,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 			)
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
+		closure.txs = append(closure.txs, tx)
 		for _, input := range tx.Consumed() {
 			closure.consumed[utxoref.ForInput(input)] = struct{}{}
 		}
@@ -5310,6 +5316,20 @@ func (c *leiosCertifiedClosure) consumedOverlay() map[utxoref.Key]struct{} {
 	overlay := make(map[utxoref.Key]struct{}, len(c.consumed))
 	for key := range c.consumed {
 		overlay[key] = struct{}{}
+	}
+	return overlay
+}
+
+// accountsOverlay returns a fresh account-state overlay holding the closure's
+// transactions in order, so candidates are validated against the reward
+// balances, registrations and delegations the closure leaves.
+func (c *leiosCertifiedClosure) accountsOverlay() *utxoref.StateOverlay {
+	overlay := utxoref.NewStateOverlay()
+	if c == nil {
+		return overlay
+	}
+	for _, tx := range c.txs {
+		overlay.Apply(tx)
 	}
 	return overlay
 }
