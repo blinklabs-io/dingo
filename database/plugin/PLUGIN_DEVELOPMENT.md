@@ -170,7 +170,8 @@ so their lifecycle adapters honor cancellation only at the boundary:
 interrupt a `Start` already in progress. The Badger provider is the exception:
 it threads the stop context into `CloseContext`, stops periodic value-log GC,
 and returns at the deadline while a non-cancelable in-flight rewrite drains
-through the same one-time close. If a store's own start/stop accepts a context,
+through the same one-time close. It is registered with `DurableClose`, so the
+host calls it with a context that ignores the deadline and waits for that close. If a store's own start/stop accepts a context,
 thread it through instead.
 
 Composition code must not treat a context-bounded storage `Stop` as proof that

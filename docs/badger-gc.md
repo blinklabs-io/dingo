@@ -242,7 +242,10 @@ For a running node, inspect:
 Badger cannot cancel an in-flight value-log rewrite. `CloseContext` stops new
 GC passes, waits for the current rewrite, and returns the caller's deadline
 error if that rewrite does not finish in time. Cleanup then closes the database
-after the rewrite drains. `TestProviderStopDeadlineDuringValueLogGC` injects a
-blocked rewrite and proves that the stop call returns at its deadline, then the
-store closes after the rewrite is released. The representative benchmark also
+after the rewrite drains. The provider is registered with `DurableClose`, so a
+host stop does not return at its deadline: it waits for that cleanup.
+`TestProviderStopWaitsForValueLogGCPastDeadline` holds an injected rewrite,
+stops the host with an expired context, and proves from the close's own events
+that the stop signals GC, waits for the rewrite, and closes Badger only after
+the rewrite is released. The representative benchmark also
 reports normal `shutdown-s` for every policy.
