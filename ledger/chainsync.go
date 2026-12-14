@@ -11005,6 +11005,17 @@ func (ls *LedgerState) selectTimeoutRetryBlockfetchConn(
 		BlockfetchMaxRangeBytes,
 	)
 	if available == 0 || len(end.Hash) == 0 {
+		// With no window there is nothing to retry, but the stall still
+		// costs the peer its place in the order, so the penalty is charged
+		// and any selection the callback returns is discarded.
+		if timeoutPenalty > 0 {
+			_, _, penaltyAvailable := ls.config.SelectBlockfetchRetryPeerFunc(
+				excluded,
+				ocommon.Point{},
+				timeoutPenalty,
+			)
+			return ouroboros.ConnectionId{}, false, penaltyAvailable
+		}
 		return ouroboros.ConnectionId{}, false, true
 	}
 	selected, ok, selectionAvailable := ls.config.SelectBlockfetchRetryPeerFunc(
