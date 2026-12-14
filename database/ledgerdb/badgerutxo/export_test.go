@@ -20,9 +20,22 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
+
+// WithRetryNotifyForTest observes the retry Open makes after an empty
+// memtable: afterFailedAttempt runs once the first attempt has released its
+// directory lock, lockBusy each time the wait then finds that lock held.
+func WithRetryNotifyForTest(afterFailedAttempt, lockBusy func()) Option {
+	return func(s *Store) {
+		s.retryNotify = badgermem.Notify{
+			AfterFailedAttempt: afterFailedAttempt,
+			LockBusy:           lockBusy,
+		}
+	}
+}
 
 // DecodeLegacyAccountForTest decodes r through the account encoding that
 // predates CIP-0163 activation provenance.

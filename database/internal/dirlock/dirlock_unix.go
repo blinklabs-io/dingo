@@ -41,6 +41,16 @@ const releasePoll = 2 * time.Millisecond
 // is most likely another process's, which no wait here can release; the next
 // open then reports it.
 func WaitRelease(dir string, timeout time.Duration) bool {
+	return WaitReleaseNotify(dir, timeout, nil)
+}
+
+// WaitReleaseNotify is WaitRelease that calls onBusy, when non-nil, each time
+// the probe finds the lock held and before it waits to probe again.
+func WaitReleaseNotify(
+	dir string,
+	timeout time.Duration,
+	onBusy func(),
+) bool {
 	f, err := os.Open(dir)
 	if err != nil {
 		return true
@@ -58,6 +68,9 @@ func WaitRelease(dir string, timeout time.Duration) bool {
 			errors.Is(err, unix.EINTR)
 		if !retry {
 			return true
+		}
+		if onBusy != nil {
+			onBusy()
 		}
 		if time.Now().After(deadline) {
 			return false

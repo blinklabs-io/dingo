@@ -21,3 +21,7 @@ import "time"
 // WaitRelease is a no-op on Windows: os/exec passes a child only the
 // handles it lists explicitly, so no child can inherit Badger's lock handle.
 func WaitRelease(string, time.Duration) bool { return true }
+
+// WaitReleaseNotify is WaitRelease; the lock is never busy, so onBusy is
+// never called.
+func WaitReleaseNotify(string, time.Duration, func()) bool { return true }

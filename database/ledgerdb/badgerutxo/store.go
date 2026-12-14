@@ -127,6 +127,9 @@ type Store struct {
 	stakeCodec StakeKeyCodec
 	// log receives the progress of long rebuilds; nil discards it.
 	log *slog.Logger
+	// retryNotify observes the retry of an open that met an empty memtable.
+	// Only tests set it.
+	retryNotify badgermem.Notify
 }
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
@@ -156,7 +159,7 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if s.blockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(s.blockCacheSize)
 	}
-	db, _, err := badgermem.Open(opts)
+	db, _, err := badgermem.OpenNotify(opts, s.retryNotify)
 	if err != nil {
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
