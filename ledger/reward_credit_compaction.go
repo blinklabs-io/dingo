@@ -32,7 +32,7 @@ import (
 const rewardCreditRoundsKeptUnfolded = 2
 
 // rewardCreditCompactionChunk bounds the credits each compaction transaction
-// writes, and with it how long the job holds the metadata write lock.
+// writes, and with it how long the job holds block apply off.
 const rewardCreditCompactionChunk = 1_000
 
 const (
@@ -137,6 +137,14 @@ func (ls *LedgerState) compactRewardCreditChunk(
 	ctx context.Context,
 	limit int,
 ) (bool, error) {
+	// A fold stages whole account rows from this transaction's view, as a
+	// block's transaction does, and the set applies both after commit with no
+	// conflict check: whichever commits last would undo the other's change to
+	// an account both wrote. Block apply holds transactionEventMutex across
+	// its transaction, so holding it here keeps the two apart. It is taken
+	// before rewardPrecomputeWriteMu, as a rollback holding it does.
+	ls.transactionEventMutex.Lock()
+	defer ls.transactionEventMutex.Unlock()
 	ls.rewardPrecomputeWriteMu.Lock()
 	defer ls.rewardPrecomputeWriteMu.Unlock()
 	if ls.rewardInputRollbackActive.Load() != 0 {

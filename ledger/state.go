@@ -2273,6 +2273,10 @@ type LedgerState struct {
 	// can observe a newly committed block before its AfterCommit callback has
 	// reached the ordered lane, publishing Undo before Apply. See
 	// submitBlockApplyDBTxn and rollbackChainAndStateDeferredDepthIf.
+	//
+	// Reward-credit compaction also holds it across each fold transaction,
+	// which writes account rows a block's transaction can write. A holder
+	// that needs rewardPrecomputeWriteMu takes it second.
 	transactionEventMutex sync.Mutex
 	// untickedClosure holds unpublished Apply events until its certifying RB
 	// commits. Guarded by the LedgerState lock.
