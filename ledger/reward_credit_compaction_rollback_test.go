@@ -100,6 +100,23 @@ func (c *compactionRollbackFixture) compact(t *testing.T) {
 	require.Zero(t, unfoldedCreditCount(t, c.f))
 }
 
+// compactBelowTip credits the newer rounds at the block before the tests'
+// account writes, which leaves the set's tip as the fold slot, and folds the
+// round.
+func (c *compactionRollbackFixture) compactBelowTip(t *testing.T) {
+	t.Helper()
+	for i := range uint64(rewardCreditRoundsKeptUnfolded) {
+		require.NoError(t, seedDB(t, c.f.db).AddAppliedRewardCreditRound(
+			models.RewardCreditRound{
+				SnapshotEpoch: 9 + i,
+				BoundarySlot:  c.before.Slot,
+			}, nil,
+		))
+	}
+	require.NoError(t, c.f.ls.compactRewardCreditRounds(context.Background()))
+	require.Zero(t, unfoldedCreditCount(t, c.f))
+}
+
 // TestRewardCreditCompactionRollbackAboveBoundaryKeepsBalances pins a
 // rollback that stays above the crediting boundary of a compacted round: a
 // block after that boundary writes some accounts at its own slot, as a later
@@ -167,10 +184,12 @@ func TestRewardCreditCompactionRollbackToAccountWriteSlot(t *testing.T) {
 	want := c.balances()
 	writeSlot := c.boundary + 2
 	c.touchAccounts(t, writeSlot)
-	c.compact(t)
+	c.compactBelowTip(t)
 
 	fxRollback(t, c.f.ls, fxPoint(writeSlot))
 	require.Equal(t, want, c.balances())
+	require.Zero(t, unfoldedCreditCount(t, c.f),
+		"a rollback to the fold slot keeps the fold")
 }
 
 // TestRewardCreditCompactionAtTipSlotAccountWrite folds while the newest
@@ -182,16 +201,20 @@ func TestRewardCreditCompactionAtTipSlotAccountWrite(t *testing.T) {
 	want := c.balances()
 	tipSlot := c.boundary + 2
 	c.touchAccounts(t, tipSlot)
-	c.compact(t)
+	c.compactBelowTip(t)
 	require.Equal(t, want, c.balances())
 
-	// The tip block itself stays applied.
+	// The tip block itself stays applied, and the fold with it.
 	fxRollback(t, c.f.ls, fxPoint(tipSlot))
 	require.Equal(t, want, c.balances())
+	require.Zero(t, unfoldedCreditCount(t, c.f),
+		"a rollback to the fold slot keeps the fold")
 
 	// Below it the write and the fold are undone together.
 	fxRollback(t, c.f.ls, c.before)
 	require.Equal(t, want, c.balances())
+	require.Positive(t, unfoldedCreditCount(t, c.f),
+		"a rollback below the fold slot undoes the fold")
 }
 
 // TestRewardCreditCompactionReplayAfterRollbackDoesNotDoubleCredit folds the
