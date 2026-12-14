@@ -1214,3 +1214,56 @@ func TestReplayBufferedHeaderEventsRejectsFencedPeer(t *testing.T) {
 
 	assert.Equal(t, []bool{false}, admissions)
 }
+
+func TestSelectTimeoutRetryChargesPenaltyWithoutHeaderWindow(t *testing.T) {
+	t.Parallel()
+
+	stalled := testChainsyncConnId(6000, 3001)
+	retry := testChainsyncConnId(6000, 3002)
+	tests := []struct {
+		name          string
+		penalty       time.Duration
+		available     bool
+		wantCalls     int
+		wantAvailable bool
+	}{
+		{"penalty charged", 5 * time.Second, true, 1, true},
+		{"zero penalty charges nothing", 0, true, 0, true},
+		{"contention reports unavailable", 5 * time.Second, false, 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var charged []time.Duration
+			ls := &LedgerState{
+				// No queued headers, so there is no window to retry.
+				chain: newHeaderQueueChain(t),
+				config: LedgerStateConfig{
+					Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+					SelectBlockfetchRetryPeerFunc: func(
+						excluded []ouroboros.ConnectionId,
+						_ ocommon.Point,
+						timeoutPenalty time.Duration,
+					) (ouroboros.ConnectionId, bool, bool) {
+						assert.Equal(t, []ouroboros.ConnectionId{stalled}, excluded)
+						charged = append(charged, timeoutPenalty)
+						return retry, true, tt.available
+					},
+				},
+			}
+
+			_, found, available := ls.selectTimeoutRetryBlockfetchConn(
+				tt.penalty,
+				stalled,
+			)
+
+			assert.Len(t, charged, tt.wantCalls)
+			if tt.wantCalls > 0 {
+				assert.Equal(t, []time.Duration{tt.penalty}, charged)
+			}
+			assert.False(t, found, "no window means no replacement search")
+			assert.Equal(t, tt.wantAvailable, available)
+		})
+	}
+}

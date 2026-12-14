@@ -226,21 +226,28 @@ func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 	var s *badgerutxo.Store
 	var before uint64
 	paused := false
-	s = storeWithMemtable(t, t.TempDir(), chunkMemtable, badgerutxo.WithAggregator(
-		func([]byte) ([]byte, uint64, bool) {
-			// The first chunk has committed, and the next one is
-			// building its Badger transaction but has not tried to commit.
-			if !paused && s.DurableVersionForTest() > before {
-				paused = true
-				close(betweenChunks)
-				<-resume
-			}
-			return nil, 0, false
-		},
-	))
+	s = storeWithMemtable(
+		t,
+		t.TempDir(),
+		chunkMemtable,
+		badgerutxo.WithAggregator(
+			func([]byte) ([]byte, uint64, bool) {
+				// The first chunk has committed, and the next one is
+				// building its Badger transaction but has not tried to commit.
+				if !paused && s.DurableVersionForTest() > before {
+					paused = true
+					close(betweenChunks)
+					<-resume
+				}
+				return nil, 0, false
+			},
+		),
+	)
 	defer s.Close()
 	bootstrap(t, s, point(0, 0))
 	before = s.DurableVersionForTest()
+	blocked := make(chan struct{})
+	s.OnReadBlockedForTest(func() { close(blocked) })
 	changes := bigChanges(chunkPoints, chunkPerPoint)
 	tip := changes[len(changes)-1].Point
 	applied := make(chan error, 1)
@@ -252,7 +259,7 @@ func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 	case <-betweenChunks:
 	case err := <-applied:
 		t.Fatalf("the batch ended before a second transaction: %v", err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		close(resume)
 		<-applied
 		t.Fatal("the batch did not reach the next transaction")
@@ -262,20 +269,26 @@ func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 		count uint64
 		err   error
 	}
-	started := make(chan struct{})
 	read := make(chan readResult, 1)
 	go func() {
-		close(started)
 		count, err := s.Count()
 		read <- readResult{count, err}
 	}()
-	<-started
+	// The read either waits for the batch, or runs to its end without one.
 	select {
+	case <-blocked:
 	case result := <-read:
 		close(resume)
 		require.NoError(t, <-applied)
-		t.Fatalf("a mid-batch read finished with %d outputs: %v", result.count, result.err)
-	case <-time.After(200 * time.Millisecond):
+		t.Fatalf(
+			"a mid-batch read finished with %d outputs: %v",
+			result.count,
+			result.err,
+		)
+	case <-time.After(testutil.AsyncWait):
+		close(resume)
+		<-applied
+		t.Fatal("the read neither waited for the batch nor finished")
 	}
 	close(resume)
 	require.NoError(t, <-applied)
@@ -283,7 +296,7 @@ func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 	case result := <-read:
 		require.NoError(t, result.err)
 		require.EqualValues(t, chunkPoints*chunkPerPoint, result.count)
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("the read did not complete once the batch ended")
 	}
 }

@@ -76,14 +76,40 @@ type ResourceSample struct {
 	Error          string          `json:"error,omitempty"`
 }
 
-// ReadResources brackets procfs reads with generation checks. Sampling latency,
+// samplingClock supplies the time base for the sampler's deadline and
+// interval checks. Kernel clock-quality and host-clock reads stay on the real
+// clocks because they report the host, not the sampling grid.
+type samplingClock interface {
+	Now() time.Time
+	// Wait blocks for d and reports whether ctx was cancelled meanwhile. A
+	// cancelled wait still runs to completion so the grid read stays on time.
+	Wait(ctx context.Context, d time.Duration) bool
+}
+
+type realSamplingClock struct{}
+
+func (realSamplingClock) Now() time.Time { return time.Now() }
+
+func (realSamplingClock) Wait(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		<-timer.C
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// readResources brackets procfs reads with generation checks. Sampling latency,
 // missed deadlines and inaccessible counters are retained as quality failures.
-func ReadResources(
+func readResources(
+	clock samplingClock,
 	p *Process,
 	scheduled, start time.Time,
 	previous *ResourceSample,
 ) (ResourceSample, error) {
-	begin := time.Now()
+	begin := clock.Now()
 	hostClock := ReadHostClockPair()
 	s := ResourceSample{
 		Identity:  p.Identity,
@@ -101,9 +127,9 @@ func ReadResources(
 		if err != nil {
 			return err
 		}
-		s.CounterStartNS = time.Since(start).Nanoseconds()
+		s.CounterStartNS = clock.Now().Sub(start).Nanoseconds()
 		defer func() {
-			end := time.Now()
+			end := clock.Now()
 			s.At = end.UTC()
 			s.ElapsedNS = end.Sub(start).Nanoseconds()
 			s.CounterEndNS = s.ElapsedNS
@@ -140,7 +166,7 @@ func ReadResources(
 			fmt.Errorf("paired host clock: %s", hostClock.Error),
 		)
 	}
-	s.ReadNS = time.Since(begin).Nanoseconds()
+	s.ReadNS = clock.Now().Sub(begin).Nanoseconds()
 	if begin.Sub(scheduled) < 0 ||
 		begin.Sub(scheduled) > 100*time.Millisecond ||
 		s.CounterEndNS-scheduled.Sub(start).
@@ -191,13 +217,26 @@ func SampleResources(
 	requireUTC bool,
 	maxUncertainty time.Duration,
 ) (resultErr error) {
-	start := time.Now()
+	return sampleResources(
+		realSamplingClock{}, ctx, p, j, requireUTC, maxUncertainty,
+	)
+}
+
+func sampleResources(
+	clock samplingClock,
+	ctx context.Context,
+	p *Process,
+	j *Journal,
+	requireUTC bool,
+	maxUncertainty time.Duration,
+) (resultErr error) {
+	start := clock.Now()
 	if err := j.Append(p.Spec.Name, p.Spec.Generation, "resource.sampler.start", start, map[string]any{"controller_elapsed_ns": start.Sub(j.start).Nanoseconds(), "period_ns": int64(time.Second), "tolerance_ns": int64(100 * time.Millisecond)}); err != nil {
 		return err
 	}
 	var samples uint64
 	defer func() {
-		stopped := time.Now()
+		stopped := clock.Now()
 		resultErr = errors.Join(
 			resultErr,
 			j.Append(
@@ -216,17 +255,11 @@ func SampleResources(
 	for n := int64(0); ; n++ {
 		scheduled := start.Add(time.Duration(n) * time.Second)
 		closing := false
-		if wait := time.Until(scheduled); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				closing = true
-				<-timer.C
-			case <-timer.C:
-			}
+		if wait := scheduled.Sub(clock.Now()); wait > 0 {
+			closing = clock.Wait(ctx, wait)
 		}
 		closing = closing || ctx.Err() != nil
-		s, err := ReadResources(p, scheduled, start, previous)
+		s, err := readResources(clock, p, scheduled, start, previous)
 		previous = &s
 		if requireUTC &&
 			(!s.Clock.Synchronized || s.Clock.UncertaintyNS <= 0 || maxUncertainty <= 0 || s.Clock.UncertaintyNS > int64(maxUncertainty)) {

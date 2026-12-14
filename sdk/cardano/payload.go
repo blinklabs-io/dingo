@@ -110,7 +110,8 @@ func NewBlock(b lcommon.Block) chain.Block {
 }
 
 // BlockOf returns the decoded block of p: the native value when p carries one,
-// and otherwise the block decoded from p's bytes.
+// and otherwise the block decoded from p's bytes. A Dijkstra block whose bytes
+// carry a rational component wider than a Word64 is refused before decoding.
 func BlockOf(p chain.Block) (lcommon.Block, error) {
 	if b, ok := chain.NativeOf[lcommon.Block](p); ok {
 		return b, nil
@@ -118,6 +119,13 @@ func BlockOf(p chain.Block) (lcommon.Block, error) {
 	raw, err := p.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotBlock, err)
+	}
+	// A Dijkstra block carries its transactions' rationals, which the
+	// decoder turns into big.Rat values before it checks their width.
+	if p.View().Type == gledger.BlockTypeDijkstra {
+		if err := rejectOversizedRationals(raw, word64Bytes); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrNotBlock, err)
+		}
 	}
 	b, err := gledger.NewBlockFromCbor(p.View().Type, raw)
 	if err != nil {
@@ -139,7 +147,9 @@ func NewTx(tx lcommon.Transaction) chain.Tx {
 }
 
 // TxOf returns the decoded transaction of p: the native value when p carries
-// one, and otherwise the transaction decoded from p's bytes.
+// one, and otherwise the transaction decoded from p's bytes. A Dijkstra
+// transaction carrying a rational component wider than a Word64 is refused
+// before decoding.
 func TxOf(p chain.Tx) (lcommon.Transaction, error) {
 	if tx, ok := chain.NativeOf[lcommon.Transaction](p); ok {
 		return tx, nil
@@ -147,6 +157,14 @@ func TxOf(p chain.Tx) (lcommon.Transaction, error) {
 	raw, err := p.Bytes()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotTx, err)
+	}
+	// Only the Dijkstra wire format carries the raw width rule; earlier eras
+	// bound the reduced rational and accept wider components. The decoder
+	// builds a big.Rat from each component before it checks the width.
+	if p.View().Type == gledger.TxTypeDijkstra {
+		if err := rejectOversizedRationals(raw, word64Bytes); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrNotTx, err)
+		}
 	}
 	tx, err := gledger.NewTransactionFromCbor(p.View().Type, raw)
 	if err != nil {
