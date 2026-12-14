@@ -15,6 +15,7 @@
 package badgerutxo
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/dgraph-io/badger/v4"
@@ -35,7 +36,7 @@ var prunedFamilies = []byte{
 
 // pruneCursorKey is the key of the prune cursor of the family under tag.
 func pruneCursorKey(tag byte) []byte {
-	return append([]byte("mprune"), tag)
+	return append(bytes.Clone(pruneCursorPrefix), tag)
 }
 
 // seekPruneStart places it, an iterator over the family under tag, on the

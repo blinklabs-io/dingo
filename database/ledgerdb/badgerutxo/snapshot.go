@@ -168,19 +168,30 @@ func (s *Store) update(fn func(txn *badger.Txn) error) error {
 		if err := checkBootstrapComplete(txn); err != nil {
 			return err
 		}
+		lt, err := s.beginLate(txn)
+		if err != nil {
+			return err
+		}
+		defer lateTxns.Delete(txn)
 		pt, err := s.beginPower(txn)
 		if err != nil {
 			return err
 		}
 		if pt == nil {
-			return fn(txn)
+			if err := fn(txn); err != nil {
+				return err
+			}
+			return lt.finish(txn)
 		}
 		powerTxns.Store(txn, pt)
 		defer powerTxns.Delete(txn)
 		if err := fn(txn); err != nil {
 			return err
 		}
-		return pt.finish(txn)
+		if err := pt.finish(txn); err != nil {
+			return err
+		}
+		return lt.finish(txn)
 	})
 }
 

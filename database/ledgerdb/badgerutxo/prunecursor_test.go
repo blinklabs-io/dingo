@@ -148,6 +148,11 @@ func TestPruneReachesJournalEntriesWrittenAfterABootstrap(t *testing.T) {
 	slots, err := s.FamilySlotsForTest(badgerutxo.StateJournalTag)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{40}, slots)
+	// The new journal numbers its records from the start again, below the
+	// ones the first prune deleted: only the record of slot 40 is left.
+	records, err := s.FamilySlotsForTest(badgerutxo.JournalTag)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
 	for _, tag := range []byte{
 		badgerutxo.JournalTag, badgerutxo.StateJournalTag,
 	} {
@@ -155,4 +160,125 @@ func TestPruneReachesJournalEntriesWrittenAfterABootstrap(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, n, "family %q", tag)
 	}
+}
+
+// A batch may write a journal entry or a reward record at a slot an earlier
+// prune has already passed. The next prune deletes it, and still does not step
+// over the earlier prunes' delete markers.
+func TestPruneReachesRowsWrittenBelowAnEarlierPrune(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := open(t, dir)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	write := func(tip, slot uint64, key byte) {
+		t.Helper()
+		p := point(tip, byte(tip))
+		_, err := s.ApplyLedgerBatch(&p, badgerutxo.LedgerBatch{
+			Accounts: []badgerutxo.AccountPut{
+				{Slot: slot, Row: acct(key, 'p', 0, true, tip)},
+			},
+			RewardRecords: []badgerutxo.RewardRecord{{
+				Slot: slot, Source: []byte{byte(tip)}, Tag: 0,
+				Key: []byte{key, 1}, Amount: tip,
+			}},
+		})
+		require.NoError(t, err)
+	}
+	check := func(floor uint64, want []uint64) {
+		t.Helper()
+		require.NoError(t, s.PruneJournal(floor))
+		for _, tag := range []byte{
+			badgerutxo.StateJournalTag, badgerutxo.RewardRecordTag,
+		} {
+			slots, err := s.FamilySlotsForTest(tag)
+			require.NoError(t, err)
+			require.Equal(t, want, slots, "family %q", tag)
+			n, err := s.DeleteMarkersBeforePruneStartForTest(tag)
+			require.NoError(t, err)
+			require.Zero(t, n, "family %q", tag)
+		}
+	}
+	marked := func(want ...uint64) {
+		t.Helper()
+		for _, tag := range []byte{
+			badgerutxo.StateJournalTag, badgerutxo.RewardRecordTag,
+		} {
+			slots, err := s.LateSlotsForTest(tag)
+			require.NoError(t, err)
+			require.Equal(t, want, slots, "family %q", tag)
+		}
+	}
+	for i := uint64(1); i <= 8; i++ {
+		write(i*10, i*10, 1)
+	}
+	check(55, []uint64{60, 70, 80})
+	// Slot 20 is below the prune; slot 57 is below its bound and above the
+	// last key it deleted.
+	write(90, 20, 2)
+	write(100, 57, 3)
+	marked(20)
+	check(75, []uint64{80})
+	marked()
+	// A row written below the bound of the next prune but not yet below it
+	// stays until a prune's bound passes it.
+	write(110, 30, 4)
+	write(120, 78, 5)
+	check(75, []uint64{78, 80})
+	check(79, []uint64{80})
+	// A marked slot at or after a prune's bound keeps its marker.
+	write(130, 76, 6)
+	check(76, []uint64{76, 80})
+	marked(76)
+	check(79, []uint64{80})
+	marked()
+	// A store that is opened again still knows where its prunes reached.
+	require.NoError(t, s.Close())
+	s = open(t, dir)
+	write(140, 40, 7)
+	marked(40)
+	check(79, []uint64{80})
+	marked()
+}
+
+// A prune drops a late slot marker after it deletes the slot's rows. A row
+// written at the slot between the two keeps the marker for the next prune.
+func TestPruneKeepsALateSlotMarkerSetSinceItsScan(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	write := func(tip, slot uint64, key byte) {
+		t.Helper()
+		p := point(tip, byte(tip))
+		_, err := s.ApplyLedgerBatch(&p, badgerutxo.LedgerBatch{
+			RewardRecords: []badgerutxo.RewardRecord{{
+				Slot: slot, Source: []byte{byte(tip)}, Tag: 0,
+				Key: []byte{key, 1}, Amount: tip,
+			}},
+		})
+		require.NoError(t, err)
+	}
+	slots := func() []uint64 {
+		t.Helper()
+		out, err := s.FamilySlotsForTest(badgerutxo.RewardRecordTag)
+		require.NoError(t, err)
+		return out
+	}
+	write(10, 10, 1)
+	write(25, 25, 1)
+	write(50, 50, 1)
+	// Slot 20 is below the last key the prune deletes, so only its marker
+	// leads a later prune to it.
+	require.NoError(t, s.PruneJournal(30))
+	write(60, 20, 2)
+	require.NoError(t, s.DropLateMarksAfterForTest(
+		badgerutxo.RewardRecordTag, func() { write(70, 20, 3) },
+	))
+	require.Equal(t, []uint64{20, 20, 50}, slots())
+	require.NoError(t, s.PruneJournal(30))
+	require.Equal(t, []uint64{50}, slots())
+	marks, err := s.LateSlotsForTest(badgerutxo.RewardRecordTag)
+	require.NoError(t, err)
+	require.Empty(t, marks)
 }

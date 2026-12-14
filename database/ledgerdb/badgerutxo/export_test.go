@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -862,4 +863,35 @@ func (s *Store) FamilySlotsForTest(tag byte) ([]uint64, error) {
 		return nil
 	})
 	return slots, err
+}
+
+// LateSlotsForTest returns the slots of the family under tag that hold a late
+// slot marker.
+func (s *Store) LateSlotsForTest(tag byte) ([]uint64, error) {
+	var slots []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		_, marks, err := scanLateSlots(txn, tag, math.MaxUint64)
+		for _, m := range marks {
+			slots = append(
+				slots, binary.BigEndian.Uint64(m.key[len(m.key)-8:]),
+			)
+		}
+		return err
+	})
+	return slots, err
+}
+
+// DropLateMarksAfterForTest reads the late slot markers of the family under
+// tag as a prune does, runs between, and then drops the markers read.
+func (s *Store) DropLateMarksAfterForTest(tag byte, between func()) error {
+	var marks []lateMark
+	if err := s.db.View(func(txn *badger.Txn) error {
+		var err error
+		_, marks, err = scanLateSlots(txn, tag, math.MaxUint64)
+		return err
+	}); err != nil {
+		return err
+	}
+	between()
+	return s.dropLateMarks(marks)
 }

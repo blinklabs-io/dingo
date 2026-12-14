@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -647,6 +648,7 @@ func putRewardRecords(txn *badger.Txn, records []RewardRecord) error {
 		if r.PostSnapshot {
 			flag = 1
 		}
+		noteSlotWrite(txn, RewardRecordTag, r.Slot)
 		if err := txn.Set(k, append(v, flag)); err != nil {
 			return err
 		}
@@ -692,7 +694,11 @@ func (s *Store) WithdrawnAt(slot uint64) (out map[string]uint64, ok bool, err er
 // pruneRewardRecords deletes the records before slot, which no rollback will
 // reach and no replay will repeat.
 func (s *Store) pruneRewardRecords(slot uint64) error {
-	var keys [][]byte
+	if err := s.raiseLateFloor(RewardRecordTag, slot); err != nil {
+		return fmt.Errorf("badgerutxo: scan reward records: %w", err)
+	}
+	var keys, late [][]byte
+	var marks []lateMark
 	if err := s.view(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
@@ -705,17 +711,19 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 		for ; it.Valid(); it.Next() {
 			k := it.Item().KeyCopy(nil)
 			if len(k) < 9 || binary.BigEndian.Uint64(k[1:9]) >= slot {
-				return nil
+				break
 			}
 			keys = append(keys, k)
 		}
-		return nil
+		var err error
+		late, marks, err = scanLateSlots(txn, RewardRecordTag, slot)
+		return err
 	}); err != nil {
 		return fmt.Errorf("badgerutxo: scan reward records: %w", err)
 	}
 	wb := s.newWriteBatch()
 	defer wb.Cancel()
-	for _, k := range keys {
+	for _, k := range slices.Concat(keys, late) {
 		if err := wb.Delete(k); err != nil {
 			return fmt.Errorf("badgerutxo: prune reward records: %w", err)
 		}
@@ -724,6 +732,9 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 		return err
 	}
 	if err := s.advancePruneCursor(RewardRecordTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune reward records: %w", err)
+	}
+	if err := s.dropLateMarks(marks); err != nil {
 		return fmt.Errorf("badgerutxo: prune reward records: %w", err)
 	}
 	return nil
