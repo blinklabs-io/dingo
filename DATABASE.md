@@ -3194,6 +3194,15 @@ changes over the set's committed state, as a SQLite read sees the
 transaction's own writes, so a multi-block commit can validate a block
 against the blocks before it.
 
+A transaction's batch reaches the set in a callback after its commit, and a
+write that starts in between reads the committed batches over the set in the
+order they began staging. The set takes them in that order too: a commit's
+apply first applies every earlier batch whose commit has published and that
+has not reached the set, so an earlier commit applied late never replaces the
+whole rows a later one wrote from its view. A change applied with no
+transaction, such as a tip recorded outside one, is applied after every
+committed batch.
+
 A read transaction pinned at a past commit, as the deferred ratification
 job's is right after its boundary commits, reads the set as of the pin.
 `badgerutxo.Store.Snapshot` returns a read-only `Store` over one Badger
