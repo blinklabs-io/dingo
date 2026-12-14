@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 )
 
 // rewardCreditRoundsKeptUnfolded is how many of the newest credited rounds
@@ -165,9 +166,12 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		if len(rounds) <= rewardCreditRoundsKeptUnfolded {
 			return nil
 		}
+		foldSlot := ls.rewardCreditFoldSlot(
+			txn, rounds[len(rounds)-1].BoundarySlot,
+		)
 		for _, round := range rounds[:len(rounds)-rewardCreditRoundsKeptUnfolded] {
-			outputs, err := ldb.ClaimUnfoldedRewardCredits(
-				round.SnapshotEpoch, limit, txn,
+			outputs, err := ls.claimUnfoldedRewardCreditsAt(
+				txn, round.SnapshotEpoch, limit, foldSlot,
 			)
 			if err != nil {
 				return err
@@ -176,7 +180,9 @@ func (ls *LedgerState) compactRewardCreditChunk(
 				continue
 			}
 			done = false
-			if err := ls.writeClaimedRewardCredits(ctx, txn, outputs); err != nil {
+			if err := ls.writeClaimedRewardCreditsAt(
+				ctx, txn, outputs, foldSlot,
+			); err != nil {
 				return fmt.Errorf(
 					"compact reward round %d: %w", round.SnapshotEpoch, err,
 				)
@@ -186,6 +192,57 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		return nil
 	})
 	return done, err
+}
+
+// rewardCreditFoldSlot is the slot a compaction fold is journaled at: the
+// highest slot the set holds or is about to hold rows at, as txn sees it. The
+// fold runs after those writes, so a rollback to or above that slot keeps it,
+// and a rollback below undoes it together with every account write journaled
+// above the target, whose pre-images lack the credit. Journaled lower, the
+// fold would stay below such a target while the account is restored without
+// the credit. That slot is the highest of
+//   - the set's tip;
+//   - the tip of a batch that has committed but not reached the set, which a
+//     block commit leaves between its commit and its apply; and
+//   - newestBoundary, the boundary slot of the newest credited round: an epoch
+//     boundary writes accounts (POOLREAP) at its own slot, which no block has
+//     advanced the tip to yet.
+func (ls *LedgerState) rewardCreditFoldSlot(
+	txn ledgerdb.Txn,
+	newestBoundary uint64,
+) uint64 {
+	slot := newestBoundary
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	var own *utxoSetBatch
+	ls.utxoSetMu.Lock()
+	own = ls.utxoSetBatches[txn]
+	ls.utxoSetMu.Unlock()
+	for _, b := range ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own) {
+		if b.tip != nil {
+			slot = max(slot, b.tip.Slot)
+		}
+	}
+	if tr, ok := ls.readSet(txn).(UtxoSetTipReader); ok {
+		if tip, has, err := tr.Tip(); err == nil && has {
+			slot = max(slot, tip.Slot)
+		}
+	}
+	return slot
+}
+
+// claimUnfoldedRewardCreditsAt claims up to limit unfolded credits of one
+// round, journaling the removal of their outputs at slot.
+func (ls *LedgerState) claimUnfoldedRewardCreditsAt(
+	txn ledgerdb.Txn,
+	snapshotEpoch uint64,
+	limit int,
+	slot uint64,
+) ([]*models.RewardAccountOutput, error) {
+	if s, ok := ls.ledgerDB().(stagingLedgerDB); ok {
+		return s.claimUnfoldedFromSetAt(txn, snapshotEpoch, limit, slot)
+	}
+	return ls.ledgerDB().ClaimUnfoldedRewardCredits(snapshotEpoch, limit, txn)
 }
 
 // utxoSetHolder is a set whose Close waits for the readers holding it open.
