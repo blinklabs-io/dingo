@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"runtime/debug"
 	"sync"
@@ -5344,9 +5345,7 @@ func (c *leiosCertifiedClosure) overlays() (
 		consumed[key] = struct{}{}
 	}
 	created := make(map[utxoref.Key]lcommon.Utxo, len(c.created))
-	for key, utxo := range c.created {
-		created[key] = utxo
-	}
+	maps.Copy(created, c.created)
 	return consumed, created
 }
 
