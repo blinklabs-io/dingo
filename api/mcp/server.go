@@ -25,7 +25,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
@@ -48,8 +47,21 @@ func sqliteFileURI(databasePath string) string {
 	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
+// pingOpened verifies the first connection of a freshly opened pool and closes
+// the pool when it fails. The wait is bounded only by ctx: a fixed deadline
+// here fails an open that is merely queued behind other work in the process,
+// and the node cancels ctx on shutdown while SQLite's busy timeout bounds lock
+// waits.
+func pingOpened(ctx context.Context, db *sql.DB) error {
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("open read-only SQLite: %w", err)
+	}
+	return nil
+}
+
 // OpenReadOnlySQLite opens a read-only SQLite connection pool with busy timeout
-// and query_only pragma, using ctx for the initial connection.
+// and query_only pragma. The initial connection waits as long as ctx allows.
 func OpenReadOnlySQLite(
 	ctx context.Context,
 	databasePath string,
@@ -69,11 +81,8 @@ func OpenReadOnlySQLite(
 		return nil, fmt.Errorf("open read-only SQLite: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("open read-only SQLite: %w", err)
+	if err := pingOpened(ctx, db); err != nil {
+		return nil, err
 	}
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(5)

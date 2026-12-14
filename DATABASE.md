@@ -791,9 +791,11 @@ tables. Core mode keeps both disabled by default; enabling compression also
 requires a positive `blockCacheSize`.
 Stopping periodic value-log GC prevents a successful rewrite from starting a
 second pass. Badger does not expose cancellation for a rewrite already in
-flight, so that rewrite drains through a one-time background close while the
-provider returns the stop context error at its deadline. A later direct
-`Close` waits for that same cleanup instead of starting a competing close.
+flight, so that rewrite drains through a one-time background close. A direct
+`CloseContext` call returns the stop context error at its deadline while that
+close continues; a host stop, which registers the provider with `DurableClose`,
+ignores the deadline and waits for the close. A later direct `Close` waits for
+that same cleanup instead of starting a competing close.
 Live restore and truncate treat this deadline as an unconfirmed drain and
 request a supervised restart instead of reopening the same data directory
 while the background close may still own it. `LedgerState.Close` preserves an
@@ -2689,7 +2691,10 @@ consume a growing SQL bind list. Historical reads include only rounds whose
 `ClaimUnfoldedRewardCredits` (up to a limit of one round's rows, in `id` order)
 select a credited round's unfolded rows, with `FOR UPDATE` on PostgreSQL and
 MySQL, set `folded` on them and return them for the caller to write to their
-accounts in the same transaction. `FoldPendingRewardAccountOutputs` sets
+accounts in the same transaction. On SQLite, a credential claim restricts
+credited-round membership to the bounded set of epochs that still hold
+unfolded credits, observed inside that write transaction; exceeding the bound
+keeps the complete credited set. `FoldPendingRewardAccountOutputs` sets
 `folded` on one credential's rows. Lookups of one stake credential's unfolded
 rows test the flag as `NOT folded`, so SQLite reads them on the credential
 index rather than the `(spendable, guarded, folded, epoch)` pending index,
@@ -3194,6 +3199,15 @@ changes over the set's committed state, as a SQLite read sees the
 transaction's own writes, so a multi-block commit can validate a block
 against the blocks before it.
 
+A transaction's batch reaches the set in a callback after its commit, and a
+write that starts in between reads the committed batches over the set in the
+order they began staging. The set takes them in that order too: a commit's
+apply first applies every earlier batch whose commit has published and that
+has not reached the set, so an earlier commit applied late never replaces the
+whole rows a later one wrote from its view. A change applied with no
+transaction, such as a tip recorded outside one, is applied after every
+committed batch.
+
 A read transaction pinned at a past commit, as the deferred ratification
 job's is right after its boundary commits, reads the set as of the pin.
 `badgerutxo.Store.Snapshot` returns a read-only `Store` over one Badger
@@ -3339,6 +3353,8 @@ UTxO changes. Their tags and markers are declared in
 | `maccountact` | set once account rows and their retained journal states carry the CIP-0163 activation membership and floor. A set opened over a v0.94.2 database loads the SQL membership; when the database no longer holds it, it reconstructs membership from the journal state immediately before the activation boundary and refuses an inexact reconstruction below the journal floor |
 | `mdrepexpiry` | set once the `4`, `5`, `6`, `%` and `^` rows agree with the account, stake sum and reward output rows they are derived from. A set without it, or one opened without the stake key codec, serves no maintained power; it is built from the accounts when the set opens, after a family load or a bootstrap dropped it, and when an import finishes. Until then the ledger sums the delegators. A set marked with the earlier `mdreppower`, whose contributions carry no expiration epoch, is rebuilt the same way and the old marker deleted |
 | `mjfloor` | the lowest slot whose later changes the state journal still holds, as a big-endian `uint64`: a computed row is exact as of slot `s` only when `s + 1` is at least this value. Journal pruning and every row load raise it before they drop journal entries |
+| `mprune` + family tag (`j`, `k`, `r` or `L`) | the prune cursor of the UTxO journal, the state journal, the reward records or the closure output effects: the highest key journal pruning has deleted from that family. A prune starts its scan just after it rather than at the start of the family, so it does not step over the delete markers earlier prunes left. It is written after the prune's deletes, and deleted by a bootstrap, an import and every load that drops or refills the family, whose rows may lie below it; a family with no cursor is scanned from its start |
+| `mlate` + family tag (`k` or `r`) + slot (8 bytes, big-endian) | a late slot marker: the state journal or the reward records got a row at this slot after a prune may have passed it, as folding a reward round does when it writes at the round's boundary slot. The write transaction sets it with the row. The next prune whose bound is above the slot deletes every row of the family at that slot, and then the marker unless a write set it again meanwhile. The value is an opaque token that differs per write transaction |
 | `mnonce2`, `mepoch2`, `mnet`, `mpparams` | set once the nonces, the epoch and snapshot rows, the network state and donation rows, or the protocol parameter rows are complete |
 | `E` + epoch (8 bytes, big-endian) + kind (1 byte) + pool key hash | kind 0: the blocks the pool minted in the epoch (8 bytes, big-endian). With kind 1 and no pool: the blocks counted in the epoch and the first slot a block may still be counted at (8 bytes each); kind 2: the fees the epoch collected (8 bytes). Opening an epoch deletes the rows of every epoch more than two below it, journaled at the opened epoch's first slot, so a rollback below that slot restores the performance epoch the re-crossed boundary's reward round reads |
 | `E` + epoch + kind 3 + pool key hash, `E` + epoch + kind 4 | the same counts as kinds 0 and 1 with the slots TPraos reserves for the overlay schedule counted too, which the epoch-boundary capture's per-pool block counts need |
@@ -3365,6 +3381,7 @@ UTxO changes. Their tags and markers are declared in
 | `mrbseq` | a big-endian `uint64` every rollback increments in the transaction that makes it; it differs from a value read earlier exactly when a rollback has run in between (a rollback that undoes several batches increments it several times) |
 | `mrbpend` | the point a rollback in more than one transaction is restoring, set before its first transaction that leaves the set between two states it held and cleared by its last. A store that starts with it finishes the rollback (`Store.ResumeRollback`, which `Set.Reconcile` calls before it rewinds a failure mark), and `ApplyLedgerBatch` refuses with `ErrRollbackPending` until then |
 | `mimport` | a ledger-state import in progress: the snapshot point, then a byte that is `1` once the snapshot's outputs are all in the set. It is written before the import changes a row and removed by the import's last write (`Store.EndImport`); a store that holds it refuses to be reconciled (`ErrImportPending`) or checkpointed |
+| `mdropping` | the key ranges that opening the store is dropping, each as a length byte and a key prefix. `PruneJournal` deletes the UTxO journal (`j`), the state journal (`k`), the reward records (`r`) and the closure output effects (`L`) from their lowest keys upward, and Badger keeps each delete marker and the version under it until a compaction rewrites their table, which a key range nothing writes to again never gets. `Open` therefore drops, with `DB.DropPrefix`, every range of those families that lies wholly below the family's lowest live key, a range being 65,536 slots, or 256 batches of the UTxO journal; a family with no live key is left alone. `DropPrefix` skips a prefix no live key carries, so each range gets a placeholder key, the bare prefix. This record is written before the first placeholder, the placeholders are written in transactions of at most half of Badger's batch count, and the record is deleted after the drop. `DropPrefix` reports success when its level 0 compaction fails, so a placeholder still live after the drop is deleted and its range is left for a later open. A store that stops in between drops the recorded ranges first when it next opens, before anything reads those families, so a placeholder is never read as a row. The key is absent from a store that is open. |
 | `mloadfloor` | the tip slot plus one at the last load that dropped a row family a rollback undoes through the state journal and whose load writes no entries or tombstones for the rows before the tip. It applies only while one of those families (delegations, genesis delegations, MIR certificates, witnesses, import baselines, stake and pool history, op-certs, accounts, DReps and their links, pools, committee, governance, protocol parameter updates, closure outputs) holds a row; the DRep dormancy counter, the reward block counts and the reward output rows are not among them. A rollback, `HasJournalPoint`, `PointBefore` and `JournalFloor` treat a point below it, other than the tip, as beyond the journal, so a rollback below it takes the journal walk to the nearest point the ledger can resume from; `mjfloor` is separate and still bounds only as-of reads |
 | `mlayout` | the current in-place layout-migration version |
 
@@ -3378,6 +3395,11 @@ finishes, so an interrupted migration resumes safely.
 
 Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
 transactions bounded by the store's batch size, so a large prefix uses several.
+
+`GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
+the transaction sees, without reading the epoch's other rows. Header
+verification makes that read for every header it checks, so its cost must not
+grow with the number of pools.
 
 **Stake input spans.** The epoch-boundary capture saves the epoch's complete
 stake set (`RewardInputChange.Complete`), and the set keeps it as the change
@@ -3419,9 +3441,31 @@ A state journal entry whose first value byte is `2` is a range tombstone
 entry's slot. Rows written under it with `RowPut.SkipJournal` carry no entry
 of their own, so one entry stands for a whole epoch-keyed prefix. A rollback
 past the entry deletes every row under the prefix, `RowAt` and `RowsAt` as of
-an earlier slot find none of them, and `RowKeysChangedAfter` lists the rows
-currently under it. `RowPut.WipePrefix` deletes every row under a prefix with
+an earlier slot find none of them except a row whose own entry is at an
+earlier slot than the tombstone, which a rollback restores after the
+tombstone is undone, and `RowKeysChangedAfter` lists the rows currently under
+it. `RowPut.WipePrefix` deletes every row under a prefix with
 no entry at all, which is how a prune drops rows a rollback must not restore.
+
+`RowPut.TombstoneIfEmpty` writes the tombstone only when no row is under the
+prefix and the journal holds no entry at the entry's slot for a row under it,
+such as a row deleted there, or keeps the one already at that slot, and
+otherwise writes nothing. A row written with `RowPut.UnlessTombstoned` names such a prefix and
+takes no entry of its own when the journal holds the prefix's tombstone at the
+row's slot, and an entry otherwise. The reward output rows use them for each
+epoch's index prefix (`F` + epoch): the first save that puts an epoch's
+outputs, at the slot they were captured at, tombstones the prefix, so the epoch boundary
+journals one entry for its index rows rather than one per output, and a save
+over rows from another slot journals each row. Rows changed at a later slot,
+such as folded outputs, are journaled as before.
+
+State journal keys are the slot followed by the row key, so the entries of one
+slot are in row key order. `RowAt`, `RowsAt` and `RowKeysChangedAfter` step
+over the entries after their slot, and in a slot with more entries than a
+small bound they seek within the slot instead: to each prefix of the key they
+read, where a tombstone covering it would be, then to the key and the keys
+under it, then to the next slot. A read of the rows under a prefix seeks past
+the current rows under a tombstone the journal after its slot holds.
 
 A batch whose `Rows`, `Accounts` and `RewardRecords` together are too many for
 one transaction writes them in transactions of their own (accounts, then rows,
@@ -3769,9 +3813,12 @@ wipes the epoch's rows, `ClaimPendingRewardCreditsForCredential` and
 puts the round and `AddPostSnapshotAccountRewardByCredential` puts the credit.
 Rollback follows the metadata store's rules through the `k` journal: a put is
 journaled at the output's captured slot (the store deletes outputs captured
-after the target), a compaction fold at the output's boundary slot, where its
-account credit is journaled (the store unfolds the outputs of rounds whose
-boundary is after the target), a withdrawal fold at the slot of the block that
+after the target), a compaction fold, with its account credit, at the highest
+of the set's tip, the tips of committed batches not yet applied and the newest
+credited round's boundary slot, so a rollback past an account write that
+preceded the fold restores the output and takes the credit back together (the
+store instead unfolds the outputs of rounds whose boundary is after the
+target), a withdrawal fold at the slot of the block that
 folds it, with its account credit and reward record, so a rollback past that
 block restores the output and takes the credit back together, a round at its
 boundary slot and a credit at its slot; a wipe
@@ -4463,7 +4510,7 @@ Readers outside the ledger's LedgerDB:
 | MCP tools | With a ledger state the tools read through its LedgerDB. On a node with an IndexerDB, `get_utxos` pages exact addresses from it; on a core node it pages them from the live UTxO set (`LedgerState.UtxosByAddressBoundedPage`). On a node with an IndexerDB, `get_epoch_summary` counts an epoch's blocks from the IndexerDB's `block_nonce` rows, which it keeps for every block it indexes; without one, or while it holds no epoch row, the count covers the ledger's retained window and says so. The SQL tools (`sqlite_query`, `sqlite_explain`) query the IndexerDB, every table of it, and on a node without one they report that an IndexerDB is needed. |
 | `internal/node` backfill | Runs on the IndexerDB. |
 | `internal/koiosparity` | `DatabaseSource` reads current ledger state through the ledger's LedgerDB, and the reward tables and transaction sample from the IndexerDB when the node has one. |
-| `api/blockfrost` | Reads the IndexerDB, and protocol parameters through `Database.GetPParamRows`. |
+| `api/blockfrost` | Reads the IndexerDB, and protocol parameters through `Database.GetPParamRows`. A pending mempool transaction is priced against the ledger at its tip: the refund of a legacy stake deregistration reads the credential's registration and recorded deposit through a pinned `LedgerView` (`LedgerState.NewPinnedView`), as validation does, because the ledger's database has no metadata store. A confirmed transaction's legacy stake deregistration refund reads the IndexerDB's registration rows and `account_import_baseline` as of the slot before it; for a credential with neither, it reads the snapshot import baseline in the LedgerDB set (`LedgerDB.GetAccountImportRegistrationByCredential`), which a snapshot import writes only there, and uses it when its slot is before the transaction's: a baseline at the transaction's own slot already holds the block's effects. That set keeps only the latest import's baseline, so a pre-transaction baseline a later import replaced is not recovered. |
 | `api/mesh` | Reads blocks, address UTxOs and transaction history from the IndexerDB through `mesh.MeshDatabase`, which the node builds over it. |
 | `api/utxorpc` | Reads through `utxorpc.QueryDatabase`. On an API node that is the IndexerDB, where `ReadUtxos`, `SearchUtxos`, `ReadData` and `ReadTx` each read their rows and `ledger_tip` from one snapshot. On a core node, a read snapshot pins the live UTxO set, inline datums and transaction locations at the same commit boundary as the ledger tip, as a LocalStateQuery view does. `ReadParams` takes the protocol parameters and its `ledger_tip` from one ledger snapshot publication. Without the optional plugin SDK indexes, `utxorpc.NewLedgerQueryDatabase` reads inline datums from that set and refuses transaction lookup with `ErrQueryNeedsAPIStorage`. With them, `utxorpc.NewFeatureLedgerQueryDatabase` reads datums from the `datum_index` IndexerDB profile and transaction locations from the LedgerDB `tx_history_backfill` index after each feature reports ready. A datum query checks the ledger tip and the index generation across the read. It refuses the result if either changes or the index loses readiness, even when a rollback and rebuild restore the same tip. Only hashes missing from the index require a live UTxO snapshot. |
 
@@ -4756,7 +4803,8 @@ Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
 times the set's size, and a write needs the free space of one more while it is
 in progress. `dingo_database_size_bytes{store="utxoset_checkpoint"}` reports
-the directory's size, sampled with the blob and metadata sizes.
+the directory's size, and `{store="utxoset"}` the set's own Badger LSM and
+value-log files, both sampled with the blob and metadata sizes.
 
 The set is a directory locked by its Badger handle. An offline `database
 snapshot` or `truncate` opens it from `<dataDir>/ledger/utxo` when it exists
@@ -6166,14 +6214,18 @@ the stored blocks as they age past the window, as it does on any node.
 
 A tombstoned block keeps its `bi`, `bh` and `bp` metadata, so its slot, hash,
 number, type and previous hash stay readable. `database.RetainedBlockBeforeSlot`,
-`Database.RetainedBlockByIndex` and `Chain.RetainedBlockBeforeSlot` return such a
+`database.RetainedFirstBlockAtOrAfterSlotTxn`, `Database.RetainedBlockByIndex`
+and `Chain.RetainedBlockBeforeSlot` return such a
 block with an empty `Cbor` instead of failing with `types.ErrHistoryExpired`,
 reading local data only. A tombstoned synthetic blob keeps its ID 0 metadata
 and is skipped like an unexpired one; a tombstone whose metadata is missing
 still fails. The epoch nonce computation uses them because it needs the last
 block's slot, hash and previous hash, and reads the nonce itself from
-`block_nonce`. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
-`BlockByPoint`) still fail on an expired body.
+`block_nonce`. The stake-reward replay decision at an epoch boundary uses
+`RetainedFirstBlockAtOrAfterSlotTxn` because it needs only the slot of the
+first block of an epoch, so a node that expires block bodies decides as one
+that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
+`BlockByPoint`, `FirstBlockAtOrAfterSlot`) still fail on an expired body.
 
 ### Transactions, UTxO, and API Indexes
 
@@ -8715,7 +8767,11 @@ retained block count and oldest retained slot from the checksummed
 ordered retained-block membership index before the database becomes available,
 scanning legacy block content once only when the record is absent. Block insert,
 delete, history-expiry tombstone, rollback, truncate, and orphan cleanup paths
-update both in the same blob transaction as the block mutation. Stores without
+update both in the same blob transaction as the block mutation. A history-expiry
+tombstone over a value that is already an expiry marker, which a later prune
+reaches when a wrapping archive proxy serves the expired body, leaves both
+unchanged, and `Database.PruneBlock` reports that it replaced no retained body,
+so the history expiry pruner does not count the block again. Stores without
 optimistic write-conflict detection serialize block-inventory mutations before
 opening backend transactions; conflict-detecting stores rely on backend write
 conflicts to prevent lost updates. Deleting or tombstoning the current oldest
@@ -9127,7 +9183,9 @@ On every node without history expiry, block bodies more than k blocks behind the
 tip move out of the blob store into cardano-node compatible chunk files.
 Local nodes keep them under `<dataDir>/immutable`; ephemeral nodes use a
 temporary directory, with no free-space check, and S3/GCS nodes use the
-selected object store. Only the body moves. A database written by a release without the ImmutableDB
+selected object store. `dingo_database_size_bytes{store="immutable"}`
+reports the chunk files in the local directory, which for S3/GCS holds only
+the files not yet released after upload. Only the body moves. A database written by a release without the ImmutableDB
 moves its block bodies the same way at startup; each step first checks the
 volume has the free space it needs (the blob store's size scaled by the share
 of blocks the step promotes, plus 64 MiB) and is refused with the figures when

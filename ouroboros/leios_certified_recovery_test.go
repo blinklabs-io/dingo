@@ -194,21 +194,43 @@ func leiosCertifiedRecoveryFixture(
 // before the relay answers does. Do not probe the slot here: the next request's
 // ErrRequestSlotAbandoned is what fails the connection, and the production path
 // under test must be the caller that observes and classifies it.
+//
+// mockDone must be the conversation channel of conn, whose last entry is the
+// unanswered BlockTxsRequest input. It closes once the mock has decoded that
+// request, so the cancellation below always abandons an in-flight request and
+// cannot preempt the send.
 func poisonLeiosFetchBlockTxsSlot(
 	t *testing.T,
 	conn *gouroboros.Connection,
+	mockDone <-chan error,
 	point ocommon.Point,
 	bitmap map[uint16]uint64,
 ) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		50*time.Millisecond,
-	)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	resp, err := conn.LeiosFetch().Client.BlockTxsRequest(ctx, point, bitmap)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Nil(t, resp)
+	type blockTxsResult struct {
+		resp protocol.Message
+		err  error
+	}
+	resultCh := make(chan blockTxsResult, 1)
+	go func() {
+		resp, err := conn.LeiosFetch().Client.BlockTxsRequest(
+			ctx,
+			point,
+			bitmap,
+		)
+		resultCh <- blockTxsResult{resp: resp, err: err}
+	}()
+	requireLeiosFetchConversationDone(t, mockDone)
+	cancel()
+	select {
+	case result := <-resultCh:
+		require.ErrorIs(t, result.err, context.Canceled)
+		require.Nil(t, result.resp)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("cancelled BlockTxsRequest did not return")
+	}
 }
 
 // TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver is the
@@ -321,7 +343,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 			leiosStoreAuthoritative,
 		),
 	)
-	poisonLeiosFetchBlockTxsSlot(t, deadConn, point, bitmap)
+	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	// Synchronize with the mock accepting the unanswered request. The slot is
 	// now abandoned, but the connection remains live until the production fetch
 	// below diagnoses it.
@@ -372,7 +394,9 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	// The remaining peer cannot serve the second, still-incomplete endorser
 	// block. It never answers, so its request slot is abandoned and the
 	// connection is diagnosed dead and recycled like deadConn.
-	poisonLeiosFetchBlockTxsSlot(t, healthyConn, point2, bitmap2)
+	poisonLeiosFetchBlockTxsSlot(
+		t, healthyConn, healthyDone, point2, bitmap2,
+	)
 
 	err := o.FetchEndorserBlockByPoint(
 		context.Background(),
@@ -468,7 +492,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 			leiosStoreAuthoritative,
 		),
 	)
-	poisonLeiosFetchBlockTxsSlot(t, deadConn, point, bitmap)
+	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	requireLeiosFetchConversationDone(t, deadDone)
 
 	err := o.FetchEndorserBlockByPoint(
@@ -1052,7 +1076,7 @@ func TestFetchEndorserBlockByPointBusyCandidateIsNotCooledDown(
 			leiosStoreAuthoritative,
 		),
 	)
-	poisonLeiosFetchBlockTxsSlot(t, deadConn, point, bitmap)
+	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	requireLeiosFetchConversationDone(t, deadDone)
 
 	busyGuard := o.leiosFetchGuardFor(busyConn.Id())

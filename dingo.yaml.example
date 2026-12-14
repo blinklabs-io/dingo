@@ -477,6 +477,28 @@
 # CLI: --bark-host
 # barkHost: ""
 
+# Optional: pin client certificates for Bark's database service (snapshot,
+# restore, truncate) or lifecycle service (stop, restart). Both serve anonymous
+# callers by default. Listing SHA-256 fingerprints for a service makes it
+# require mutual TLS with one of those certificates, and then
+# tlsCertFilePath/tlsKeyFilePath and a client CA bundle must be set too, or
+# Dingo refuses to start. The CA alone, which may be a public one, never
+# authorizes a caller: only a listed certificate does. The listener then serves
+# TLS and asks every client for a certificate, but only a service with
+# fingerprints requires one: ArchiveService and EventService still accept
+# anonymous callers. Bark is meant for private networks; to offer
+# ArchiveService publicly, put a proxy in front that forwards only it.
+# Can be overridden with DINGO_BARK_CLIENT_CA_FILE_PATH
+# CLI: --bark-client-ca-file-path
+# barkClientCaFilePath: ""
+# Hex SHA-256 of each client certificate's DER bytes, colons optional.
+# Can be overridden with DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-operator-certificate-fingerprints
+# barkOperatorCertificateFingerprints: []
+# Can be overridden with DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-lifecycle-operator-certificate-fingerprints
+# barkLifecycleOperatorCertificateFingerprints: []
+
 # Optional: maximum ArchiveService FetchBlock requests Bark serves at once. A
 # request over the limit is refused rather than queued. 0 (the default) is
 # unlimited.
@@ -501,8 +523,8 @@
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool
 # and connection events) to subscribers. Disabled by default. Requires a
-# non-zero barkPort. Bark does not authenticate callers, so Bark binds to
-# loopback unless barkHost says otherwise.
+# non-zero barkPort. Bark does not authenticate EventService callers, so Bark
+# binds to loopback unless barkHost says otherwise.
 # Can be overridden with DINGO_BARK_EVENT_ENABLED
 # CLI: --bark-event-enabled
 # barkEventEnabled: false

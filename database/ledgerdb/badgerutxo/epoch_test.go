@@ -91,6 +91,36 @@ func TestSnapshotOpsApplyInOrder(t *testing.T) {
 	require.Equal(t, []string{"2marka"}, snapshotEpochs(t, s, 1, 2))
 }
 
+// One pool's row is read by its key: the row of another pool, type or epoch
+// is not returned, and an absent row is nil.
+func TestSnapshotRowForReadsOneKey(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	applyEpochState(t, s, point(10, 0x10), nil,
+		snap(1, "mark", 'a'), snap(1, "mark", 'b'), snap(1, "set", 'c'),
+		snap(2, "mark", 'd'),
+	)
+	row, err := s.SnapshotRowFor(1, "mark", []byte{'b'})
+	require.NoError(t, err)
+	require.Equal(t, &badgerutxo.SnapshotRow{
+		Epoch: 1, Type: "mark", Pool: []byte{'b'}, Value: []byte{'b'},
+	}, row)
+	for _, miss := range []struct {
+		epoch uint64
+		typ   string
+		pool  byte
+	}{{1, "mark", 'c'}, {1, "set", 'a'}, {2, "mark", 'a'}, {3, "mark", 'd'}} {
+		row, err = s.SnapshotRowFor(miss.epoch, miss.typ, []byte{miss.pool})
+		require.NoError(t, err)
+		require.Nil(t, row)
+	}
+	row, err = s.SnapshotRowFor(1, "mark", nil)
+	require.NoError(t, err)
+	require.Nil(t, row)
+}
+
 // A rollback deletes the epochs that start after its point and the
 // snapshots of epochs after the newest epoch left, in both rollback paths.
 func TestRollbackUndoesEpochState(t *testing.T) {

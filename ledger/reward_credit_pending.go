@@ -158,19 +158,9 @@ func (ls *LedgerState) foldRewardCreditFor(
 	return ls.writeClaimedRewardCreditsAt(ctx, txn, outputs, slot)
 }
 
-// writeClaimedRewardCredits writes claimed credits to their accounts with the
-// journal rows the boundary would have written: each at its round's boundary
-// slot, under its source hash.
-func (ls *LedgerState) writeClaimedRewardCredits(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-	outputs []*models.RewardAccountOutput,
-) error {
-	return ls.writeClaimedRewardCreditsAt(ctx, txn, outputs, 0)
-}
-
-// writeClaimedRewardCreditsAt is writeClaimedRewardCredits with the credits
-// journaled at slot, or at each round's boundary slot when slot is 0.
+// writeClaimedRewardCreditsAt writes claimed credits to their accounts, each
+// under its source hash and journaled at slot, or at its round's boundary
+// slot when slot is 0.
 func (ls *LedgerState) writeClaimedRewardCreditsAt(
 	ctx context.Context,
 	txn ledgerdb.Txn,

@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"os"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,32 +30,48 @@ import (
 	"modernc.org/sqlite"
 )
 
-// sqliteHooks maps each SQL function registered by onSQLiteCall to the
-// callback of the test now using it.
-var sqliteHooks sync.Map
+// sqliteHookNames lists every SQL function a test hooks with onSQLiteCall.
+// A test that needs a new hook adds its name here.
+var sqliteHookNames = []string{
+	"qa_cancel_running_query",
+	"qa_expire_candidate_scan",
+}
+
+// sqliteHooks maps each name in sqliteHookNames to the callback of the test
+// now using it.
+var sqliteHooks = make(map[string]*atomic.Pointer[func()], len(sqliteHookNames))
+
+// The driver's function map is read by every connection open and
+// unsynchronised against a write, so the hooks are registered before any
+// test runs rather than when a test first asks for one.
+func init() {
+	for _, name := range sqliteHookNames {
+		callback := new(atomic.Pointer[func()])
+		sqliteHooks[name] = callback
+		if err := sqlite.RegisterScalarFunction(
+			name,
+			0,
+			func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+				if fn := callback.Load(); fn != nil {
+					(*fn)()
+				}
+				return int64(0), nil
+			},
+		); err != nil {
+			panic(err)
+		}
+	}
+}
 
 // onSQLiteCall makes the SQL function name, which takes no arguments and
 // returns 0, run fn each time a statement evaluates it, so a test acts at a
-// point it knows a statement has reached rather than after a delay. The
-// driver offers a function only to connections opened after it is first
-// registered, and registers a name once per process, so call this before
-// opening the database and give each test its own name.
+// point it knows a statement has reached rather than after a delay. name must
+// be listed in sqliteHookNames, and each test gives its own name.
 func onSQLiteCall(t *testing.T, name string, fn func()) {
 	t.Helper()
-	hook, loaded := sqliteHooks.LoadOrStore(name, new(atomic.Pointer[func()]))
-	callback := hook.(*atomic.Pointer[func()])
+	callback, ok := sqliteHooks[name]
+	require.Truef(t, ok, "SQL hook %q is not listed in sqliteHookNames", name)
 	callback.Store(&fn)
-	if loaded {
-		return
-	}
-	require.NoError(t, sqlite.RegisterScalarFunction(
-		name,
-		0,
-		func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
-			(*callback.Load())()
-			return int64(0), nil
-		},
-	))
 }
 
 func newFixtureDB(t *testing.T) *sql.DB {
@@ -235,7 +250,8 @@ func callTool(
 		&mcp.CallToolParams{Name: name, Arguments: args},
 	)
 	require.NoError(t, err)
-	require.Equal(t, wantError, result.IsError, "%v", result.Content)
 	require.NotEmpty(t, result.Content)
-	return result.Content[0].(*mcp.TextContent).Text
+	content := result.Content[0].(*mcp.TextContent)
+	require.Equal(t, wantError, result.IsError, "%s", content.Text)
+	return content.Text
 }

@@ -80,7 +80,7 @@ func TestRetainedBlockBeforeSlotOnForkReadsExpiredSharedPrefix(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, fork.persistent)
 	for _, block := range blocks {
-		_, err := db.PruneBlock(
+		_, _, err := db.PruneBlock(
 			ctx, block.SlotNumber(), block.Hash().Bytes(),
 		)
 		require.NoError(t, err)

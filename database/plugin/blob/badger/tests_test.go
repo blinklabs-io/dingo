@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/storagetest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	badgerdb "github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
@@ -110,7 +111,7 @@ func TestNewTransactionOnClosedStoreFailsFast(t *testing.T) {
 	var closedTxn types.Txn
 	select {
 	case closedTxn = <-got:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal(
 			"NewTransaction blocked on a closed store (see #3609)",
 		)
@@ -348,7 +349,7 @@ func measureGCPolicy(
 	armed.Store(true)
 	select {
 	case <-drained:
-	case <-time.After(2 * time.Minute):
+	case <-time.After(testutil.AsyncWait):
 		tb.Fatal("GC worker did not drain the fixture")
 	}
 	elapsed := time.Since(started)
