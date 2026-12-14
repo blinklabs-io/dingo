@@ -673,10 +673,17 @@ func TestLeiosNotifyRequestDuringInFlightSendServesNextEntry(t *testing.T) {
 		msg, err := o.leiosnotifyServerRequestNext(ctx)
 		next <- result{msg, err}
 	}()
-	testutil.RequireNoReceive(
+	// The request's only blocking point is its wait for the log to wake it,
+	// so once it parks there it has passed the reservation check without
+	// answering.
+	testutil.WaitForCondition(t, func() bool {
+		return len(next) > 0 || testutil.GoroutineParkedIn(
+			"[select", ".leiosnotifyServerRequestNext(", t.Name(),
+		)
+	}, testutil.AsyncWait, "second request to answer or wait for the log")
+	require.Empty(
 		t,
 		next,
-		50*time.Millisecond,
 		"a request must not be answered while the previous response is unreported",
 	)
 	o.leiosnotifyServerResponseSent(ctx, sent, nil)

@@ -17,6 +17,7 @@ package ouroboros
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -423,10 +424,23 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 		t,
 		o.FetchEndorserBlockByPoint(context.Background(), point.Slot, point.Hash),
 	)
-	testutil.RequireNoReceive(
+	// Recycle requests are published before the fetch returns, and one
+	// subscriber receives events in publication order, so the marker below
+	// arrives only after every request the three fetches published.
+	marker := ledger.ConnectionRecycleRequestedEvent{Reason: "test_marker"}
+	bus.Publish(
+		ledger.ConnectionRecycleRequestedEventType,
+		event.NewEvent(ledger.ConnectionRecycleRequestedEventType, marker),
+	)
+	require.Equal(
 		t,
-		recycled,
-		100*time.Millisecond,
+		marker,
+		testutil.RequireReceive(
+			t,
+			recycled,
+			testutil.AsyncWait,
+			"recycle marker was not delivered",
+		),
 		"recycle request repeated for an already-diagnosed connection",
 	)
 
@@ -750,6 +764,47 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 	require.False(t, guard.inCooldown(time.Now()))
 }
 
+// expirableDeadlineContext is a caller context whose deadline passes when the
+// test calls expire rather than when a timer fires. Deadline reports the time
+// it was given, so the fetch budgets against it as against a real deadline,
+// and the test decides when that deadline has passed.
+type expirableDeadlineContext struct {
+	context.Context
+
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newExpirableDeadlineContext(deadline time.Time) *expirableDeadlineContext {
+	return &expirableDeadlineContext{
+		Context:  context.Background(),
+		deadline: deadline,
+		done:     make(chan struct{}),
+	}
+}
+
+func (c *expirableDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func (c *expirableDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *expirableDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expirableDeadlineContext) expire() {
+	c.once.Do(func() { close(c.done) })
+}
+
 // TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer verifies that a
 // caller deadline is not mistaken for a peer failure. Ledger apply uses
 // deadline-bounded contexts, so this must be covered separately from explicit
@@ -794,8 +849,9 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 		EnableLeios: true,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	// The sole candidate is given the caller's whole budget, so its request
+	// derives from the caller's context and arms no timer of its own.
+	ctx := newExpirableDeadlineContext(time.Now().Add(testutil.AsyncWait))
 	done := make(chan error, 1)
 	go func() {
 		done <- o.FetchEndorserBlockByPoint(ctx, point.Slot, point.Hash)
@@ -806,15 +862,10 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 			data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 			return ok && !data.completeTxCache()
 		},
-		2*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch never reached the stalled transaction request",
 	)
-	testutil.RequireReceive(
-		t,
-		ctx.Done(),
-		testutil.AsyncWait,
-		"caller deadline did not expire",
-	)
+	ctx.expire()
 
 	err := testutil.RequireReceive(
 		t,
@@ -1186,15 +1237,15 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	// by simply preferring the serving one.
 	o.leiosFetchGuardFor(silentConn.Id()).markFetchOK()
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		500*time.Millisecond,
-	)
-	defer cancel()
+	// The caller's deadline passes only once the silent peer holds the
+	// request, so the fetch cannot give up before reaching it.
+	ctx := newExpirableDeadlineContext(time.Now().Add(testutil.AsyncWait))
 	done := make(chan error, 1)
 	go func() {
 		done <- o.FetchEndorserBlockByPoint(ctx, point.Slot, point.Hash)
 	}()
+	requireLeiosFetchConversationDone(t, silentDone)
+	ctx.expire()
 	err := testutil.RequireReceive(
 		t,
 		done,
@@ -1202,7 +1253,6 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 		"by-point fetch hung on a peer that never answers",
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	requireLeiosFetchConversationDone(t, silentDone)
 	_, ok := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
 	require.False(t, ok, "no peer served the endorser block yet")
 

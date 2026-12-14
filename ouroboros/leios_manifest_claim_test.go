@@ -1008,6 +1008,7 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	waiterGuard.inflight.Store(1)
 	unlockOwner := holdLeiosFetchWorker(t, ownerGuard)
 	unlockWaiter := holdLeiosFetchWorker(t, waiterGuard)
+	ownerDispatched := time.Now()
 	o.dispatchLeiosTxOfferFetch(
 		ownerGuard,
 		&leiosTxOfferTestRequester{txs: txs},
@@ -1027,6 +1028,12 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	require.NotNil(t, originalCtx, "the queued owner must have an attempt context")
 	deadline, hasDeadline := originalCtx.Deadline()
 	require.True(t, hasDeadline, "the budget must start before activation")
+	// The budget is one fixed attempt starting at dispatch, so its deadline
+	// is bounded by the clock reads on either side of that call.
+	require.False(t, deadline.Before(ownerDispatched.Add(leiosBackfillPerAttemptTimeout)),
+		"the owner's budget started before its dispatch")
+	require.False(t, deadline.After(time.Now().Add(leiosBackfillPerAttemptTimeout)),
+		"the owner's budget exceeds one attempt from its dispatch")
 	o.dispatchLeiosTxOfferFetch(
 		waiterGuard,
 		&leiosTxOfferTestRequester{txs: txs},
@@ -1061,6 +1068,12 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	require.True(t, hasDeadline)
 	require.True(t, nextDeadline.After(deadline),
 		"the waiter must receive its own fresh attempt budget")
+	// The waiter is promoted no earlier than the owner's deadline and no
+	// later than the read above observed it.
+	require.False(t, nextDeadline.Before(deadline.Add(leiosBackfillPerAttemptTimeout)),
+		"the waiter's budget started before its promotion")
+	require.False(t, nextDeadline.After(time.Now().Add(leiosBackfillPerAttemptTimeout)),
+		"the waiter's budget exceeds one attempt from its promotion")
 	testutil.RequireReceive(
 		t, waiterCtx.Done(), leiosBackfillPerAttemptTimeout+testutil.AsyncWait,
 		"queued waiter never expired",

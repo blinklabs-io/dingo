@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -263,10 +264,21 @@ func TestLeiosValidationNotRetriedByLedgerBlockEventBeforeApply(t *testing.T) {
 		ledger.BlockEventType,
 		ledger.BlockEvent{Action: ledger.BlockActionApply, Point: data.point},
 	))
-	testutil.RequireNoReceive(
+	// Unsubscribing waits for each ledger.block handler to drain the event,
+	// and a handler registers any validation it starts in the wait group
+	// before returning, so no attempt can follow these waits.
+	o.subscriptionsMu.Lock()
+	subs := slices.Clone(o.subscriptions)
+	o.subscriptionsMu.Unlock()
+	for _, sub := range subs {
+		if sub.eventType == ledger.BlockEventType {
+			bus.UnsubscribeAndWait(sub.eventType, sub.id)
+		}
+	}
+	o.leiosValidationWG.Wait()
+	require.Empty(
 		t,
 		attempts,
-		300*time.Millisecond,
 		"a ledger.block Apply event precedes the ledger apply",
 	)
 

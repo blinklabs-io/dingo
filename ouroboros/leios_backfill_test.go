@@ -442,13 +442,16 @@ func TestFetchEndorserBlockOnConnSkipsBusyConnection(t *testing.T) {
 	defer g.mu.Unlock()
 
 	errCh := make(chan error, 1)
+	// A fetch that waited for the guard would also report it busy once the
+	// attempt deadline passed. That deadline lies beyond the wait below, so
+	// only a fetch that skips the guard can answer within it.
 	go func() {
 		errCh <- o.fetchEndorserBlockOnConn(
 			context.Background(),
 			connId,
 			nil,
 			point,
-			time.Now().Add(leiosBackfillPerAttemptTimeout),
+			time.Now().Add(2*testutil.AsyncWait),
 		)
 	}()
 	err := testutil.RequireReceive(
