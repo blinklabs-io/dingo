@@ -69,17 +69,20 @@ func TestObserverAutomaticallyRecoversErrorEpochWithoutNewEvent(t *testing.T) {
 			} else {
 				// The result is emitted after its row commits, so the row is
 				// already PASS once the result is received; draining up to it
-				// also leaves the channel empty for the absence check below.
+				// also means its retry entry is already cleared.
 				feed.await(t, "automatic successful recheck", func(r *EpochCompareResult) bool { return r.Status == StatusPass })
 				statuses, e := o.cache.GetStatusSummary("preview")
 				require.NoError(t, e)
 				require.Len(t, statuses, 1)
 				require.Equal(t, StatusPass, statuses[0].Status)
-				select {
-				case unexpected := <-results:
-					t.Fatalf("healthy epoch retried without event: %s", unexpected.Status)
-				case <-time.After(3 * o.cfg.ErrorRetryDelay):
-				}
+				// scheduleErrorRetry runs before the result is emitted, so a
+				// PASS result means no retry entry can ever re-queue the epoch.
+				o.mu.Lock()
+				_, queued := o.retry[5]
+				_, pendingEpoch := o.pending[5]
+				o.mu.Unlock()
+				require.False(t, queued, "a settled epoch must not stay scheduled for retry")
+				require.False(t, pendingEpoch, "a settled epoch must not be queued again")
 			}
 			require.NoError(t, o.Stop(context.Background()))
 		})
