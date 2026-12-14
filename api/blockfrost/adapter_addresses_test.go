@@ -375,7 +375,7 @@ func TestNodeAdapterAddressExtended(t *testing.T) {
 	coin := []byte("coin")
 	plain := []byte("plain")
 
-	// The NFT's initial mint transaction carries CIP-25 metadata.
+	// The NFT's mint transaction carries CIP-25 metadata.
 	metadata, err := cbor.Encode(map[uint64]any{
 		721: map[string]any{
 			policyHex: map[string]any{"nft": map[string]any{"name": "NFT"}},
@@ -386,6 +386,7 @@ func TestNodeAdapterAddressExtended(t *testing.T) {
 		Hash: fill32(0x21), Slot: 5, Valid: true, Metadata: metadata,
 	}
 	insertAdapterTransaction(t, raw, mint)
+	insertCIP25LabelRow(t, raw, mint)
 	_, err = raw.Exec(`
 INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
 VALUES (?, ?, ?, ?, 5, '1', 0)`, mint.Hash, policy, nft, []byte("fp"))

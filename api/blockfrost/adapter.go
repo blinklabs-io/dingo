@@ -1493,16 +1493,32 @@ func (a *NodeAdapter) Asset(
 	}
 	// Blockfrost reads CIP-25 metadata only for an asset without valid
 	// CIP-68 metadata.
-	if len(initialMintTxHash) > 0 && !cip68 {
-		if err := a.populateAssetOnchainMetadata(
-			ctx,
-			txn,
-			&info,
-			initialMintTxHash,
-			policyID,
+	if !cip68 {
+		metadataTxHash, err := meta.GetAssetLatestMintTxWithMetadataLabel(
+			policyHash,
 			assetName,
-		); err != nil {
-			return AssetInfo{}, err
+			metadataLabelCIP25,
+			txn.Metadata(),
+		)
+		if err != nil {
+			return AssetInfo{}, fmt.Errorf(
+				"get asset CIP-25 mint tx by policy %s and name %x: %w",
+				policyID,
+				assetName,
+				err,
+			)
+		}
+		if len(metadataTxHash) > 0 {
+			if err := a.populateAssetOnchainMetadata(
+				ctx,
+				txn,
+				&info,
+				metadataTxHash,
+				policyID,
+				assetName,
+			); err != nil {
+				return AssetInfo{}, err
+			}
 		}
 	}
 	// The CIP-26 off-chain registry is independent of the mint transaction,
@@ -1519,7 +1535,7 @@ func (a *NodeAdapter) Asset(
 }
 
 // populateAssetOnchainMetadata resolves the CIP-25 on-chain metadata for an
-// asset from its initial mint transaction and fills the metadata fields on
+// asset from the given mint transaction and fills the metadata fields on
 // info. A mint transaction without (matching) metadata is not an error; the
 // fields are simply left unset. A non-nil txn is reused so the read does not
 // wait for a second pooled connection while the caller holds one.
@@ -1527,16 +1543,16 @@ func (a *NodeAdapter) populateAssetOnchainMetadata(
 	ctx context.Context,
 	txn *database.Txn,
 	info *AssetInfo,
-	initialMintTxHash []byte,
+	metadataTxHash []byte,
 	policyID string,
 	assetName []byte,
 ) error {
 	metadataCbor, err := a.db().
-		GetTransactionMetadataByHash(ctx, initialMintTxHash, txn)
+		GetTransactionMetadataByHash(ctx, metadataTxHash, txn)
 	if err != nil {
 		return fmt.Errorf(
-			"get initial mint tx %x metadata for asset %s%x: %w",
-			initialMintTxHash,
+			"get metadata of CIP-25 mint tx %x for asset %s%x: %w",
+			metadataTxHash,
 			policyID,
 			assetName,
 			err,
@@ -1547,12 +1563,12 @@ func (a *NodeAdapter) populateAssetOnchainMetadata(
 	}
 	// A mint transaction without a CIP-25 (label 721) entry is normal; treat a
 	// missing label as "no on-chain metadata" rather than an error.
-	jsonValue, _, err := labelcodec.RawValues(metadataCbor, metadataLabelCIP25)
+	cborValue, err := labelcodec.RawValue(metadataCbor, metadataLabelCIP25)
 	if err != nil {
 		return nil //nolint:nilerr // missing metadata label is not an error
 	}
 	metadata, standard, ok := parseCIP25Metadata(
-		string(jsonValue),
+		cborValue,
 		policyID,
 		assetName,
 	)
