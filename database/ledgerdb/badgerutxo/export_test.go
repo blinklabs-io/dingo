@@ -807,3 +807,65 @@ func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
 	}
 	return drepRef{typ: typ, drep: string(rest[1:])}, nil
 }
+
+// DeleteRawForTest deletes key.
+func (s *Store) DeleteRawForTest(key []byte) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return txn.Delete(key)
+	})
+}
+
+// StoredSlotsForTest returns the slot of every version Badger still stores
+// under tag, deleted or not, in key order.
+func (s *Store) StoredSlotsForTest(tag byte) ([]uint64, error) {
+	var out []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{tag}
+		opts.PrefetchValues = false
+		opts.AllVersions = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if len(k) < 9 {
+				// A key too short to hold a slot is not a row.
+				out = append(out, ^uint64(0))
+				continue
+			}
+			out = append(out, binary.BigEndian.Uint64(k[1:9]))
+		}
+		return nil
+	})
+	return out, err
+}
+
+// BeginReclaimForTest leaves the store as a reclaim of the ranges of tag
+// holding slots does when it stops before dropping them.
+func (s *Store) BeginReclaimForTest(tag byte, slots ...uint64) error {
+	f := reclaimedFamily{tag, reclaimSlotBits}
+	var prefixes [][]byte
+	for _, slot := range slots {
+		prefixes = append(prefixes, f.prefix(slot>>f.bits))
+	}
+	return s.db.Update(func(txn *badger.Txn) error {
+		for _, p := range prefixes {
+			if err := txn.Set(p, []byte{1}); err != nil {
+				return err
+			}
+		}
+		v, err := encodeReclaimPrefixes(prefixes)
+		if err != nil {
+			return err
+		}
+		return txn.Set(reclaimKey, v)
+	})
+}
+
+// ReclaimPendingForTest reports whether a reclaim is recorded as under way.
+func (s *Store) ReclaimPendingForTest() (bool, error) {
+	return s.HasKeyForTest(reclaimKey)
+}
+
+// ReclaimRangeSlotsForTest is the number of slots in one reclaimed range.
+const ReclaimRangeSlotsForTest = uint64(1) << reclaimSlotBits

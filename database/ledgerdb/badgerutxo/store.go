@@ -177,6 +177,12 @@ func Open(dir string, options ...Option) (*Store, error) {
 		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
+	// Before anything reads the journal families: a reclaim that stopped
+	// part way left keys in them that are not rows.
+	if err := s.reclaimPruned(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: reclaim %s: %w", dir, err)
+	}
 	if err := s.ensureAddressIndex(); err != nil {
 		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
