@@ -190,7 +190,10 @@ func collectorOf(ctx context.Context) *drepPowerCollector {
 // The call is all-or-nothing inside a caller-owned transaction: the writes
 // reach the collector before they are flushed, so an error after some of them
 // would otherwise leave rows whose power differences were dropped. A savepoint
-// restores every write fn and the flush made when either fails.
+// restores every write fn and the flush made when either fails. A read inside
+// fn can write the batch accumulator's queued rows through the read barrier,
+// so its in-memory state is restored with the savepoint, as sqlTxn.RollbackTo
+// does.
 func (s drepPowerOps) withDRepPowerBatch(
 	ctx context.Context,
 	db queryer,
@@ -203,6 +206,7 @@ func (s drepPowerOps) withDRepPowerBatch(
 	if _, err := db.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
 		return err
 	}
+	accumulator, before := checkpointUnflushed(db)
 	defer func() {
 		if err != nil {
 			_, rollbackErr := db.ExecContext(
@@ -210,6 +214,9 @@ func (s drepPowerOps) withDRepPowerBatch(
 				"ROLLBACK TO SAVEPOINT "+savepoint,
 			)
 			err = errors.Join(err, rollbackErr)
+			if rollbackErr == nil && accumulator != nil {
+				accumulator.restore(before)
+			}
 		}
 		_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
 		err = errors.Join(err, releaseErr)
@@ -225,6 +232,25 @@ func (s drepPowerOps) withDRepPowerBatch(
 		return err
 	}
 	return s.flushDRepPower(ctx, db, collector.batch)
+}
+
+// checkpointUnflushed checkpoints the batch accumulator db reads through, when
+// it holds rows a read would write. Nothing else can change the accumulator
+// inside a savepoint, so a clean one needs no checkpoint.
+func checkpointUnflushed(
+	db queryer,
+) (*transactionBatchAccumulator, transactionBatchCheckpoint) {
+	barrier, ok := db.(barrierQueryer)
+	if !ok {
+		return nil, transactionBatchCheckpoint{}
+	}
+	acc := barrier.accumulator
+	if acc.overlay == nil && !acc.replay.dirty() &&
+		!acc.replay.outputsDirty() && !acc.replay.edgesDirty() &&
+		!acc.replay.appliedDirty() {
+		return nil, transactionBatchCheckpoint{}
+	}
+	return acc, acc.checkpoint()
 }
 
 func (s *Store) withDRepPowerBatch(

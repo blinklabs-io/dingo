@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -323,4 +324,114 @@ FROM n CROSS JOIN account a LIMIT 100000`)
 			}
 		})
 	}
+}
+
+// queuedSpendFixture stores one UTxO and returns an accumulator, bound to
+// txn, whose replay queue holds an unwritten spend of it.
+func queuedSpendFixture(
+	t *testing.T,
+	store *Store,
+	txn types.Txn,
+) *transactionBatchAccumulator {
+	t.Helper()
+	require.NoError(t, store.ImportUtxos([]models.Utxo{{
+		TxId:       bytesRepeat(0x91, 32),
+		OutputIdx:  0,
+		AddedSlot:  5,
+		Amount:     types.Uint64(3_000_000),
+		StakingKey: bytesRepeat(0x92, 28),
+	}}, nil))
+	acc, ok := store.NewBatchAccumulator().(*transactionBatchAccumulator)
+	require.True(t, ok)
+	t.Cleanup(acc.Reset)
+	acc.replay = newReplayQueue()
+	staged, err := acc.replay.stageSpends(
+		[]models.UtxoId{{Hash: bytesRepeat(0x91, 32), Idx: 0}}, 6, 1, false,
+	)
+	require.NoError(t, err)
+	acc.replay.commit(nil, nil, staged)
+	require.True(t, acc.replay.dirty())
+	sqlTransaction, ok := txn.(*sqlTxn)
+	require.True(t, ok)
+	require.NoError(t, sqlTransaction.bindBatch(acc))
+	sqlTransaction.setOverlayAccumulator(acc)
+	return acc
+}
+
+// rawQueryer reads past the read barrier, which would write the queued rows
+// the test is counting.
+func rawQueryer(t *testing.T, db queryer) queryer {
+	t.Helper()
+	barrier, ok := db.(barrierQueryer)
+	require.True(t, ok)
+	return barrier.queryer
+}
+
+func TestDRepPowerBatchRollbackRestoresReplayQueue(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	txn := store.Transaction(t.Context())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	acc := queuedSpendFixture(t, store, txn)
+	db, ctx, err := store.dbFromTxn(txn)
+	require.NoError(t, err)
+
+	// The read drains the queued spend into SQL; the call then fails, so the
+	// savepoint must put both the row and the queue back.
+	failure := errors.New("injected failure")
+	err = store.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+		if err := overlayReadBarrierAll(ctx, db); err != nil {
+			return err
+		}
+		require.False(t, acc.replay.dirty(), "the barrier drains the queue")
+		return failure
+	})
+	require.ErrorIs(t, err, failure)
+
+	var spends int
+	require.NoError(t, rawQueryer(t, db).QueryRowContext(
+		ctx, "SELECT COUNT(*) FROM utxo_spend",
+	).Scan(&spends))
+	require.Zero(t, spends, "the failed call's spend row is rolled back")
+	require.True(
+		t, acc.replay.dirty(),
+		"the queued spend must return to the queue with its row",
+	)
+	require.Len(t, acc.replay.pending, 1)
+}
+
+func TestRewardCreditCallRestoresReplayQueueInKeptTransaction(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	store.dialect = rewardCreditSmallBatchDialect{store.dialect}
+	good := bytesRepeat(0x75, 28)
+	require.NoError(t, store.CreateAccount(
+		nil, &models.Account{StakingKey: good, Active: true},
+	))
+	txn := store.Transaction(t.Context())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	acc := queuedSpendFixture(t, store, txn)
+
+	credits := []models.AccountRewardCredit{
+		{StakingKey: good, SourceHash: []byte("a"), Amount: 5, Slot: 10},
+		{StakingKey: good, SourceHash: []byte("b"), Amount: 6, Slot: 10},
+		{
+			StakingKey: bytesRepeat(0x76, 28),
+			SourceHash: []byte("c"),
+			Amount:     7,
+			Slot:       10,
+		},
+	}
+	require.Error(t, store.AddAccountRewardsByCredential(credits, txn))
+
+	// The caller keeps the transaction, as a block batch does after a
+	// failed call, so the queue must still match the rows.
+	db, ctx, err := store.dbFromTxn(txn)
+	require.NoError(t, err)
+	var spends int
+	require.NoError(t, rawQueryer(t, db).QueryRowContext(
+		ctx, "SELECT COUNT(*) FROM utxo_spend",
+	).Scan(&spends))
+	require.Zero(t, spends)
+	require.True(t, acc.replay.dirty(), "the spend must still be queued")
 }
