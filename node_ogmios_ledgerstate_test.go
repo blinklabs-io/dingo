@@ -755,5 +755,44 @@ func TestOgmiosLedgerStateEraSummariesStayTheSameAcrossAReopen(t *testing.T) {
 	second, err := state.EraSummaries(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, first, second)
-	require.Len(t, backend.opened, 1, "no view was needed for the repeat")
+	require.Len(t, backend.opened, 2, "the lapsed state was reopened")
+
+	state.Close()
+	_, err = state.EraSummaries(t.Context())
+	require.ErrorIs(t, err, ledger.ErrQueryViewClosed)
+}
+
+// A state frozen at the origin whose chain has moved on is expired, even for
+// the era history it answered before.
+func TestOgmiosLedgerStateCachedEraSummariesExpireWithTheOrigin(
+	t *testing.T,
+) {
+	t.Parallel()
+	backend := newOgmiosTestBackend(map[string]any{
+		"point": ocommon.NewPoint(0, nil), "history": ogmiosEraHistory(),
+	})
+	acquired, err := ogmiosLedgerStates{
+		backend: backend, lifetime: time.Hour,
+	}.Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	state, ok := acquired.(*ogmiosLedgerState)
+	require.True(t, ok)
+	defer state.Close()
+	_, err = state.EraSummaries(t.Context())
+	require.NoError(t, err)
+
+	state.mu.Lock()
+	generation := state.generation
+	state.mu.Unlock()
+	state.expire(generation)
+	backend.mu.Lock()
+	backend.newView = func() *ogmiosTestView {
+		return &ogmiosTestView{replies: map[string]any{
+			"point":   ocommon.NewPoint(99, bytesOf(t, ogmiosTestHash)),
+			"history": ogmiosEraHistory(),
+		}}
+	}
+	backend.mu.Unlock()
+	_, err = state.EraSummaries(t.Context())
+	require.ErrorIs(t, err, ogmios.ErrLedgerStateExpired)
 }

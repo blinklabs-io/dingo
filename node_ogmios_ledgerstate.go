@@ -429,6 +429,11 @@ func (s *ogmiosLedgerState) EraSummaries(
 	cached := s.eraSummaries
 	s.mu.Unlock()
 	if cached != nil {
+		// The cache answers only for a state that could still answer: a
+		// closed one is refused, and a lapsed one reopens or expires first.
+		if _, err := s.openView(ctx); err != nil {
+			return nil, err
+		}
 		return slices.Clone(cached), nil
 	}
 	result, err := s.query(ctx, &olocalstatequery.BlockQuery{
