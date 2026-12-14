@@ -1850,7 +1850,7 @@ func (m *VoteManager) completeCommitteeComputation(
 	switch {
 	case err != nil:
 		// Not memoized; see the function comment.
-	case !entry.tauFinal:
+	case entry == nil || !entry.tauFinal:
 		// The epoch had not begun when the threshold was read, so the value is
 		// the one carried forward from the previous epoch, not the one the
 		// epoch enacts. Memoizing it would keep serving that threshold after
