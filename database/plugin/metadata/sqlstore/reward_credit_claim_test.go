@@ -609,6 +609,58 @@ func TestCredentialClaimSeesUncommittedRoundAndFold(t *testing.T) {
 	require.Empty(t, rounds)
 }
 
+func TestCredentialClaimRollbackPreservesCommittedCredits(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	key := bytesRepeat(0x54, 28)
+	txn := store.Transaction(t.Context())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	require.NoError(
+		t,
+		store.CreateAccount(
+			txn,
+			&models.Account{StakingKey: key, Active: true},
+		),
+	)
+	require.NoError(
+		t,
+		store.SaveRewardAccountOutputs([]*models.RewardAccountOutput{
+			{
+				Epoch:        1,
+				StakingKey:   key,
+				PoolKeyHash:  bytesRepeat(0x63, 28),
+				RewardType:   "member",
+				Amount:       11,
+				Spendable:    true,
+				BoundarySlot: 100,
+			},
+		}, txn),
+	)
+	require.NoError(
+		t,
+		store.SetPendingRewardCreditRounds([]models.RewardCreditRound{
+			{SnapshotEpoch: 1, BoundarySlot: 100},
+		}, txn),
+	)
+	require.NoError(t, txn.Commit())
+	txn = store.Transaction(t.Context())
+	claimed, err := store.ClaimPendingRewardCreditsForCredential(0, key, txn)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	again, err := store.ClaimPendingRewardCreditsForCredential(0, key, txn)
+	require.NoError(t, err)
+	require.Empty(t, again)
+	require.NoError(t, txn.Rollback())
+	rounds, err := store.GetPendingRewardCreditRounds(nil)
+	require.NoError(t, err)
+	require.Len(t, rounds, 1)
+	restored, err := store.ClaimPendingRewardCreditsForCredential(0, key, nil)
+	require.NoError(t, err)
+	require.Len(t, restored, 1)
+	require.Equal(t, claimed[0].ID, restored[0].ID)
+	require.Equal(t, claimed[0].Amount, restored[0].Amount)
+}
+
 func TestCredentialClaimRejectsMissingOutputTable(t *testing.T) {
 	t.Parallel()
 	store := newManagementTestStore(t)
