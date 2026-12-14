@@ -1956,6 +1956,32 @@ func (s *Store) AddAccountRewardsByCredential(
 	)
 }
 
+// rewardCreditPending is one credit of a batch with its journal key.
+type rewardCreditPending struct {
+	key    rewardCreditJournalKey
+	credit models.AccountRewardCredit
+}
+
+// rewardCreditTotal is what a batch credits one account.
+type rewardCreditTotal struct {
+	ref    models.StakeCredentialRef
+	amount uint64
+	// slot is the last credit's slot, which the live-stake refresh stamps
+	// as the one-at-a-time path's final refresh does.
+	slot uint64
+}
+
+// rewardCreditAccount is the account row a credit batch updates.
+type rewardCreditAccount struct {
+	id        int64
+	reward    uint64
+	pool      []byte
+	addedSlot sql.NullInt64
+	drep      drepPowerKey
+	counts    bool
+	exp       int64
+}
+
 // addAccountRewardCreditBatch is AddAccountRewardByCredential for a bounded
 // batch. Batches run in order, so a credential repeated across batches sees
 // the balance the earlier batch wrote.
@@ -1965,11 +1991,7 @@ func (s *Store) addAccountRewardCreditBatch(
 	credits []models.AccountRewardCredit,
 	txn types.Txn,
 ) error {
-	type pendingCredit struct {
-		key    rewardCreditJournalKey
-		credit models.AccountRewardCredit
-	}
-	pending := make([]pendingCredit, 0, len(credits))
+	pending := make([]rewardCreditPending, 0, len(credits))
 	seen := make(map[rewardCreditJournalKey]struct{}, len(credits))
 	for _, credit := range credits {
 		if credit.Amount == 0 {
@@ -1989,10 +2011,16 @@ func (s *Store) addAccountRewardCreditBatch(
 			continue
 		}
 		seen[key] = struct{}{}
-		pending = append(pending, pendingCredit{key: key, credit: credit})
+		pending = append(pending, rewardCreditPending{key: key, credit: credit})
 	}
 	if len(pending) == 0 {
 		return nil
+	}
+	if s.dialect.SupportsReturning() {
+		done, err := s.addReturningRewardCreditBatch(ctx, db, txn, pending)
+		if err != nil || done {
+			return err
+		}
 	}
 
 	candidates := make([]models.AccountRewardCredit, 0, len(pending))
@@ -2003,57 +2031,134 @@ func (s *Store) addAccountRewardCreditBatch(
 	if err != nil {
 		return fmt.Errorf("look up applied reward credits: %w", err)
 	}
-
-	type accountCredit struct {
-		ref    models.StakeCredentialRef
-		amount uint64
-		slot   uint64
-	}
-	byAccount := make(map[string]accountCredit)
-	order := make([]string, 0, len(pending))
-	fresh := pending[:0]
+	fresh := make([]rewardCreditPending, 0, len(pending))
 	for _, item := range pending {
-		if _, ok := applied[item.key]; ok {
-			continue
+		if _, ok := applied[item.key]; !ok {
+			fresh = append(fresh, item)
 		}
-		fresh = append(fresh, item)
-		ref := models.NewStakeCredentialRef(
-			item.credit.CredentialTag, item.credit.StakingKey,
-		)
-		entry, ok := byAccount[ref.MapKey()]
-		if !ok {
-			entry = accountCredit{ref: ref}
-			order = append(order, ref.MapKey())
-		}
-		if entry.amount > ^uint64(0)-item.credit.Amount {
-			return fmt.Errorf(
-				"account reward overflow for stake key %x",
-				item.credit.StakingKey,
-			)
-		}
-		entry.amount += item.credit.Amount
-		// The live-stake refresh stamps the last credit's slot, as the
-		// one-at-a-time path's final refresh does.
-		entry.slot = item.credit.Slot
-		byAccount[ref.MapKey()] = entry
 	}
 	if len(fresh) == 0 {
 		return nil
 	}
-
-	type accountRow struct {
-		id        int64
-		reward    uint64
-		pool      []byte
-		addedSlot sql.NullInt64
-		drep      drepPowerKey
-		counts    bool
-		exp       int64
+	totals, order, err := sumRewardCredits(fresh)
+	if err != nil {
+		return err
 	}
-	accounts := make(map[string]accountRow, len(order))
+	accounts, err := s.readRewardCreditAccounts(ctx, db, totals, order)
+	if err != nil {
+		return err
+	}
+	for _, mapKey := range order {
+		total := totals[mapKey]
+		account, ok := accounts[mapKey]
+		if !ok {
+			return models.ErrAccountNotFound
+		}
+		if account.reward > ^uint64(0)-total.amount {
+			return fmt.Errorf(
+				"account reward overflow for stake key %x", total.ref.Key,
+			)
+		}
+	}
+	if _, err := s.journalRewardCredits(ctx, db, fresh, false); err != nil {
+		return err
+	}
+	return s.applyRewardCreditTotals(ctx, db, txn, totals, order, accounts)
+}
+
+// addReturningRewardCreditBatch credits a batch without probing the journal
+// for applied credits first: the journal insert reports the rows it wrote,
+// and only those are credited. The probe and the insert would otherwise each
+// descend the journal's unique index once per credit.
+//
+// A failure after the insert would leave journal rows behind an error that
+// says nothing was written, and callers route an ErrAccountNotFound amount
+// elsewhere. So it writes only when every credited account exists and can
+// take every credit of the batch, applied or not, and otherwise reports false
+// without writing for the caller to probe first.
+func (s *Store) addReturningRewardCreditBatch(
+	ctx context.Context,
+	db queryer,
+	txn types.Txn,
+	pending []rewardCreditPending,
+) (bool, error) {
+	totals, order, err := sumRewardCredits(pending)
+	if err != nil {
+		return false, nil //nolint:nilerr // the probing path decides the overflow
+	}
+	accounts, err := s.readRewardCreditAccounts(ctx, db, totals, order)
+	if err != nil {
+		return false, err
+	}
+	for _, mapKey := range order {
+		account, ok := accounts[mapKey]
+		if !ok || account.reward > ^uint64(0)-totals[mapKey].amount {
+			return false, nil
+		}
+	}
+	inserted, err := s.journalRewardCredits(ctx, db, pending, true)
+	if err != nil {
+		return true, err
+	}
+	fresh := make([]rewardCreditPending, 0, len(inserted))
+	for _, item := range pending {
+		if _, ok := inserted[item.key]; ok {
+			fresh = append(fresh, item)
+		}
+	}
+	if len(fresh) == 0 {
+		return true, nil
+	}
+	// fresh is a subset of pending, so its sums fit as pending's did.
+	totals, order, err = sumRewardCredits(fresh)
+	if err != nil {
+		return true, err
+	}
+	return true, s.applyRewardCreditTotals(ctx, db, txn, totals, order, accounts)
+}
+
+// sumRewardCredits totals credits per account, in first-credit order.
+func sumRewardCredits(
+	credits []rewardCreditPending,
+) (map[string]rewardCreditTotal, []string, error) {
+	totals := make(map[string]rewardCreditTotal)
+	order := make([]string, 0, len(credits))
+	for _, item := range credits {
+		ref := models.NewStakeCredentialRef(
+			item.credit.CredentialTag, item.credit.StakingKey,
+		)
+		mapKey := ref.MapKey()
+		total, ok := totals[mapKey]
+		if !ok {
+			total = rewardCreditTotal{ref: ref}
+			order = append(order, mapKey)
+		}
+		if total.amount > ^uint64(0)-item.credit.Amount {
+			return nil, nil, fmt.Errorf(
+				"account reward overflow for stake key %x",
+				item.credit.StakingKey,
+			)
+		}
+		total.amount += item.credit.Amount
+		total.slot = item.credit.Slot
+		totals[mapKey] = total
+	}
+	return totals, order, nil
+}
+
+// readRewardCreditAccounts reads the active accounts of the credited
+// credentials, keyed by credential map key. A missing key has no active
+// account.
+func (s *Store) readRewardCreditAccounts(
+	ctx context.Context,
+	db queryer,
+	totals map[string]rewardCreditTotal,
+	order []string,
+) (map[string]rewardCreditAccount, error) {
+	accounts := make(map[string]rewardCreditAccount, len(order))
 	keysByTag := make(map[uint8][]any)
 	for _, mapKey := range order {
-		ref := byAccount[mapKey].ref
+		ref := totals[mapKey].ref
 		keysByTag[ref.Tag] = append(keysByTag[ref.Tag], ref.Key)
 	}
 	for tag, keys := range keysByTag {
@@ -2065,7 +2170,7 @@ WHERE credential_tag = ? AND active = TRUE
 			append([]any{tag}, keys...)...,
 		)
 		if err != nil {
-			return fmt.Errorf("look up credited accounts: %w", err)
+			return nil, fmt.Errorf("look up credited accounts: %w", err)
 		}
 		for accountRows.Next() {
 			var id int64
@@ -2081,15 +2186,15 @@ WHERE credential_tag = ? AND active = TRUE
 				&expiration,
 			); err != nil {
 				_ = accountRows.Close()
-				return fmt.Errorf("scan credited account: %w", err)
+				return nil, fmt.Errorf("scan credited account: %w", err)
 			}
 			current, err := parseNullUint64("account reward", reward)
 			if err != nil {
 				_ = accountRows.Close()
-				return err
+				return nil, err
 			}
 			mapKey := models.NewStakeCredentialRef(tag, key).MapKey()
-			row := accountRow{
+			row := rewardCreditAccount{
 				id: id, reward: current, pool: pool, addedSlot: addedSlot,
 				exp: expirationOf(expiration),
 			}
@@ -2100,31 +2205,30 @@ WHERE credential_tag = ? AND active = TRUE
 		}
 		if err := accountRows.Err(); err != nil {
 			_ = accountRows.Close()
-			return fmt.Errorf("iterate credited accounts: %w", err)
+			return nil, fmt.Errorf("iterate credited accounts: %w", err)
 		}
 		if err := accountRows.Close(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	for _, mapKey := range order {
-		entry := byAccount[mapKey]
-		account, ok := accounts[mapKey]
-		if !ok {
-			return models.ErrAccountNotFound
-		}
-		if account.reward > ^uint64(0)-entry.amount {
-			return fmt.Errorf(
-				"account reward overflow for stake key %x", entry.ref.Key,
-			)
-		}
-	}
+	return accounts, nil
+}
 
-	values := make([]string, len(fresh))
-	insertArgs := make([]any, 0, len(fresh)*5)
-	for index, item := range fresh {
+// journalRewardCredits inserts the credits' journal rows, skipping a row
+// whose key is already journaled. With returning it reports the keys it
+// inserted; the dialect must support RETURNING.
+func (s *Store) journalRewardCredits(
+	ctx context.Context,
+	db queryer,
+	credits []rewardCreditPending,
+	returning bool,
+) (map[rewardCreditJournalKey]struct{}, error) {
+	values := make([]string, len(credits))
+	insertArgs := make([]any, 0, len(credits)*rewardCreditJournalInsertArgsPerRow)
+	for index, item := range credits {
 		slot, err := checkedInt64(item.credit.Slot)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		values[index] = "(?, ?, ?, ?, NULL, ?, FALSE)"
 		insertArgs = append(
@@ -2136,30 +2240,75 @@ WHERE credential_tag = ? AND active = TRUE
 			slot,
 		)
 	}
-	if _, err := db.ExecContext(ctx, `
+	query := `
 INSERT INTO account_reward_delta (
     staking_key, credential_tag, tx_hash, amount, previous_reward,
     added_slot, withdrawal
-) VALUES `+strings.Join(values, ", ")+`
+) VALUES ` + strings.Join(values, ", ") + `
 ON CONFLICT (
     withdrawal, tx_hash, credential_tag, staking_key, added_slot
-) DO NOTHING`,
-		insertArgs...,
-	); err != nil {
-		return fmt.Errorf("journal reward credits: %w", err)
+) DO NOTHING`
+	if !returning {
+		if _, err := db.ExecContext(ctx, query, insertArgs...); err != nil {
+			return nil, fmt.Errorf("journal reward credits: %w", err)
+		}
+		return nil, nil
 	}
+	rows, err := db.QueryContext(
+		ctx,
+		query+`
+RETURNING tx_hash, credential_tag, staking_key, added_slot`,
+		insertArgs...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("journal reward credits: %w", err)
+	}
+	inserted := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	for rows.Next() {
+		var hash, key []byte
+		var tag, slot int64
+		if err := rows.Scan(&hash, &tag, &key, &slot); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan journaled reward credit: %w", err)
+		}
+		inserted[rewardCreditJournalKey{
+			sourceHash:    string(hash),
+			credentialTag: uint8(tag), //nolint:gosec // stored from uint8
+			stakingKey:    string(key),
+			slot:          uint64(slot), //nolint:gosec // stored from checkedInt64
+		}] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate journaled reward credits: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return inserted, nil
+}
+
+// applyRewardCreditTotals adds each total to its account's reward balance.
+func (s *Store) applyRewardCreditTotals(
+	ctx context.Context,
+	db queryer,
+	txn types.Txn,
+	totals map[string]rewardCreditTotal,
+	order []string,
+	accounts map[string]rewardCreditAccount,
+) error {
 	updates := make([]rewardCreditAccountUpdate, 0, len(order))
 	for _, mapKey := range order {
-		entry := byAccount[mapKey]
+		total := totals[mapKey]
 		account := accounts[mapKey]
 		updates = append(updates, rewardCreditAccountUpdate{
-			ref:       entry.ref,
+			ref:       total.ref,
 			id:        account.id,
-			reward:    account.reward + entry.amount,
-			slot:      entry.slot,
+			reward:    account.reward + total.amount,
+			slot:      total.slot,
 			pool:      account.pool,
 			addedSlot: account.addedSlot,
-			credited:  entry.amount,
+			credited:  total.amount,
 			drep:      account.drep,
 			counts:    account.counts,
 			exp:       account.exp,
