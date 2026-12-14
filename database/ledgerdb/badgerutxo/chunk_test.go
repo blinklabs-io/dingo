@@ -241,6 +241,8 @@ func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 	defer s.Close()
 	bootstrap(t, s, point(0, 0))
 	before = s.DurableVersionForTest()
+	blocked := make(chan struct{})
+	s.OnReadBlockedForTest(func() { close(blocked) })
 	changes := bigChanges(chunkPoints, chunkPerPoint)
 	tip := changes[len(changes)-1].Point
 	applied := make(chan error, 1)
@@ -262,20 +264,22 @@ func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 		count uint64
 		err   error
 	}
-	started := make(chan struct{})
 	read := make(chan readResult, 1)
 	go func() {
-		close(started)
 		count, err := s.Count()
 		read <- readResult{count, err}
 	}()
-	<-started
+	// The read either waits for the batch, or runs to its end without one.
 	select {
+	case <-blocked:
 	case result := <-read:
 		close(resume)
 		require.NoError(t, <-applied)
 		t.Fatalf("a mid-batch read finished with %d outputs: %v", result.count, result.err)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(10 * time.Second):
+		close(resume)
+		<-applied
+		t.Fatal("the read neither waited for the batch nor finished")
 	}
 	close(resume)
 	require.NoError(t, <-applied)

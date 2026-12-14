@@ -323,6 +323,20 @@ func (s *Store) RewriteOutputForTest(output Output) error {
 	})
 }
 
+// OnReadBlockedForTest sets f to run when a read must wait for a chunked
+// batch to end. Call it before any read starts.
+func (s *Store) OnReadBlockedForTest(f func()) {
+	s.onReadBlocked = f
+}
+
+// OnReleaseWaitForTest sets f to run when releasing a snapshot must wait for
+// a read in flight.
+func (s *Store) OnReleaseWaitForTest(f func()) {
+	s.snap.mu.Lock()
+	defer s.snap.mu.Unlock()
+	s.snap.onReleaseWait = f
+}
+
 // DurableVersionForTest reads Badger's last committed write version.
 func (s *Store) DurableVersionForTest() uint64 {
 	return s.db.MaxVersion()

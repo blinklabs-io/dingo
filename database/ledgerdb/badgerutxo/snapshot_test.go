@@ -15,12 +15,12 @@
 package badgerutxo_test
 
 import (
-	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -130,19 +130,27 @@ func TestSnapshotReleaseWaitsForReadsInFlight(t *testing.T) {
 			return nil
 		})
 	}()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(finish) }) }
+	defer release()
+	waiting := make(chan struct{}, 1)
+	snap.OnReleaseWaitForTest(func() { waiting <- struct{}{} })
 	<-inRead
 	closed := make(chan struct{})
 	go func() {
 		_ = snap.Close()
 		close(closed)
 	}()
+	// Close either reaches its wait for the read, or returns without one.
 	select {
+	case <-waiting:
 	case <-closed:
 		t.Fatal("Close returned while a read was iterating the snapshot")
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close neither waited for the read nor returned")
 	}
-	close(finish)
-	<-closed
+	release()
+	testutil.RequireReceive(t, closed, 10*time.Second, "Close after the read ended")
 	wg.Wait()
 	require.NoError(t, readErr)
 	require.Equal(t, 3, seen)
@@ -181,17 +189,19 @@ func TestSnapshotHistoricalViewPreservesItsParent(t *testing.T) {
 	held, err := snap.AsOf(point(10, 1))
 	require.NoError(t, err)
 	t.Cleanup(held.Close)
+	waiting := make(chan struct{}, 1)
+	snap.OnReleaseWaitForTest(func() { waiting <- struct{}{} })
 	closed := make(chan error, 1)
 	go func() { closed <- snap.Close() }()
-	require.Eventually(t, func() bool {
-		_, _, err := snap.Get(ref(1, 0))
-		return errors.Is(err, badgerutxo.ErrSnapshotReleased)
-	}, 5*time.Second, time.Millisecond, "parent enters its closing state")
 	select {
+	case <-waiting:
 	case <-closed:
 		t.Fatal("parent closed while a historical view still held its transaction")
-	default:
+	case <-time.After(10 * time.Second):
+		t.Fatal("parent neither waited for the historical view nor closed")
 	}
+	_, _, err = snap.Get(ref(1, 0))
+	require.ErrorIs(t, err, badgerutxo.ErrSnapshotReleased)
 	_, live, err = held.Get(ref(1, 0))
 	require.NoError(t, err)
 	require.True(t, live)

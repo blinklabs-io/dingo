@@ -99,6 +99,8 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// onReadBlocked runs when a read has to wait on gate. Only tests set it.
+	onReadBlocked func()
 	// txIndexBackfillMu serializes transaction-index backfill merges and a
 	// lineage reset, whose DropPrefix must not race a historical merge.
 	txIndexBackfillMu sync.Mutex

@@ -44,6 +44,9 @@ type snapshot struct {
 	idle   *sync.Cond
 	active int
 	closed bool
+	// onReleaseWait runs when release has to wait for a read in flight.
+	// Only tests set it.
+	onReleaseWait func()
 }
 
 func (sn *snapshot) acquire() (*badger.Txn, error) {
@@ -73,6 +76,9 @@ func (sn *snapshot) release() {
 	}
 	sn.closed = true
 	for sn.active > 0 {
+		if sn.onReleaseWait != nil {
+			sn.onReleaseWait()
+		}
 		sn.idle.Wait()
 	}
 	sn.txn.Discard()
@@ -155,7 +161,12 @@ func (s *Store) readTxn() (*badger.Txn, error) {
 // written. The transaction then reads its own version, so the wait covers
 // only its start.
 func (s *Store) beginRead() *badger.Txn {
-	s.gate.RLock()
+	if !s.gate.TryRLock() {
+		if s.onReadBlocked != nil {
+			s.onReadBlocked()
+		}
+		s.gate.RLock()
+	}
 	defer s.gate.RUnlock()
 	return s.db.NewTransaction(false)
 }
