@@ -16,7 +16,6 @@ package safedecode_test
 
 import (
 	"bytes"
-	"encoding/hex"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
@@ -88,6 +87,8 @@ func TestRejectOversizedRationals(t *testing.T) {
 	padded := append([]byte{0xc2, 0x58, 0x30}, make([]byte, 40)...)
 	padded = append(padded, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01)
 	padded[2] = byte(len(padded) - 3)
+	chunkedBignum := append(append([]byte{0xc2, 0x5f, 0x58, 0x20}, bytes.Repeat([]byte{1}, 32)...),
+		append([]byte{0x58, 0x20}, append(bytes.Repeat([]byte{1}, 32), 0xff)...)...)
 
 	tests := []struct {
 		name    string
@@ -122,14 +123,6 @@ func TestRejectOversizedRationals(t *testing.T) {
 		{"small rational inside a tag-24 byte string", nest(wrapped(rational(small, []byte{0x05}))), false},
 		{"oversized rational inside a tag-24 byte string", nest(wrapped(rational(small, pastLimit))), true},
 		{"tag-24 wrapper with malformed content", nest(wrapped([]byte{0x82, 0x01})), false},
-	}
-	chunkedBignum := append(append([]byte{0xc2, 0x5f, 0x58, 0x20}, bytes.Repeat([]byte{1}, 32)...),
-		append([]byte{0x58, 0x20}, append(bytes.Repeat([]byte{1}, 32), 0xff)...)...)
-	tests = append(tests, []struct {
-		name    string
-		data    []byte
-		oversze bool
-	}{
 		{"oversized numerator under self-describe", rational(selfDescribe(pastLimit), small), true},
 		{"oversized denominator under self-describe", rational(small, selfDescribe(pastLimit)), true},
 		{"oversized negative bignum under self-describe", rational(selfDescribe(negBignum(9)), small), true},
@@ -142,7 +135,7 @@ func TestRejectOversizedRationals(t *testing.T) {
 		{"small integer under self-describe", rational(selfDescribe(small), small), false},
 		{"wide bignum under self-describe outside a rational", nest(selfDescribe(bignum(200))), false},
 		{"oversized bignum in a third item of an indefinite array", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01, 0x01}, pastLimit...), 0xff), false},
-	}...)
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -253,9 +246,9 @@ func TestArrayFirstItemCopiesNothing(t *testing.T) {
 	require.Zero(t, allocs)
 }
 
-// The decoder strips self-describe tags from a rational's components, so a
-// wide magnitude hidden under one is a real rational that the scan must
-// refuse. The decoder is the oracle that these inputs are otherwise valid.
+// The decoder strips self-describe tags from a rational and from each of its
+// components, so a wide magnitude hidden under one is a real rational that the
+// scan must refuse. The decoder is the oracle that these inputs are otherwise valid.
 func TestSelfDescribeComponentsDecode(t *testing.T) {
 	t.Parallel()
 	wide := bignum(safedecode.Word64Bytes + 1)
@@ -263,7 +256,16 @@ func TestSelfDescribeComponentsDecode(t *testing.T) {
 		"numerator":   rational(selfDescribe(wide), []byte{0x01}),
 		"denominator": rational([]byte{0x01}, selfDescribe(wide)),
 		"stacked":     rational(selfDescribe(selfDescribe(wide)), []byte{0x01}),
-		"reported":    mustHex(t, "d81e82d9d9f7c24901000000000000000001"),
+		"indefinite array": append(
+			append([]byte{0xd8, 0x1e, 0x9f, 0x01}, selfDescribe(wide)...),
+			0xff,
+		),
+		// The tag is identified by its number, not its encoding.
+		"wide self-describe head": rational(
+			append([]byte{0xda, 0x00, 0x00, 0xd9, 0xf7}, wide...),
+			[]byte{0x01},
+		),
+		"over the rational": selfDescribe(rational(wide, []byte{0x01})),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -277,13 +279,6 @@ func TestSelfDescribeComponentsDecode(t *testing.T) {
 			)
 		})
 	}
-}
-
-func mustHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(s)
-	require.NoError(t, err)
-	return b
 }
 
 // nestedRationals builds depth levels of an indefinite array that a rational
