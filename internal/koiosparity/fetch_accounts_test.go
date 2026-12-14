@@ -61,6 +61,25 @@ func decodeAccountRewardHistoryRequest(
 	return body.StakeAddresses, body.EpochNo
 }
 
+// expiringTransport fails a request with context.DeadlineExceeded, the error
+// an elapsed http.Client timeout produces, without involving the server or the
+// clock.
+type expiringTransport struct {
+	next   http.RoundTripper
+	expire func(*http.Request) bool
+}
+
+func (e *expiringTransport) RoundTrip(
+	req *http.Request,
+) (*http.Response, error) {
+	if e.expire(req) {
+		ctx, cancel := context.WithDeadline(req.Context(), time.Unix(0, 0))
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
+	return e.next.RoundTrip(req)
+}
+
 func writeAccountRewardHistoryRows(w http.ResponseWriter, addrs []string) {
 	items := make([]KoiosAccountRewardHistoryItem, len(addrs))
 	for i, a := range addrs {
@@ -397,7 +416,7 @@ func TestFetchAccountRewardsForEpochDoesNotTrustEmptyCheckpointWithinGraceWindow
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -505,7 +524,7 @@ func TestFetchAccountRewardsForEpochRequiresEveryChunkCurrentBeforeComplete(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -574,7 +593,7 @@ func TestFetchAccountRewardsForEpochEmptyUniverseInvalidatesPriorCheckpointData(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -646,7 +665,7 @@ func TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -739,7 +758,7 @@ func TestFetchAccountRewardsForEpochFailedForceRefreshPreservesUntouchedCheckpoi
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 100 * time.Millisecond},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -845,7 +864,7 @@ func TestFetchAccountRewardsForEpochIncompleteCoverageAfterForceRefreshSelfHeals
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 100 * time.Millisecond},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -928,7 +947,7 @@ func TestFetchAccountRewardsForEpochForceRefreshDowngradesCoverageOnPostDispatch
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -1050,10 +1069,6 @@ func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 			recovered := phaseRecovered.Load()
 
 			switch role {
-			case roleTimeout:
-				if !recovered {
-					time.Sleep(300 * time.Millisecond)
-				}
 			case roleRateLimit:
 				if attempt == 1 {
 					w.Header().Set("Retry-After", "1")
@@ -1107,10 +1122,42 @@ func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 	)
 	defer srv.Close()
 
+	// The timeout chunk's request is expired by its context rather than by a
+	// slow handler racing a short client timeout, which every healthy chunk
+	// would also be subject to.
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 100 * time.Millisecond},
+		http: &http.Client{
+			Timeout: testutil.AsyncWait,
+			Transport: &expiringTransport{
+				next: http.DefaultTransport,
+				expire: func(req *http.Request) bool {
+					if phaseRecovered.Load() {
+						return false
+					}
+					body, err := req.GetBody()
+					if err != nil {
+						return false
+					}
+					defer body.Close() //nolint:errcheck
+					var decoded struct {
+						StakeAddresses []string `json:"_stake_addresses"`
+					}
+					if json.NewDecoder(body).Decode(&decoded) != nil ||
+						len(decoded.StakeAddresses) == 0 {
+						return false
+					}
+					role, special := roleForFirstAddr[decoded.StakeAddresses[0]]
+					return special && role == roleTimeout
+				},
+			},
+		},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
+		// Retry delays (the 429 Retry-After) are not waited for real, but a
+		// cancelled fetch still ends the wait as waitCtx would.
+		sleep: func(ctx context.Context, _ time.Duration) error {
+			return ctx.Err()
+		},
 	}
 
 	// First run: timeout/truncated/outage chunks fail; rate-limit recovers
@@ -1263,7 +1310,7 @@ func TestFetchAccountRewardsForEpochRequestBodyNeverExceedsConfiguredMaxBytes(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -1330,7 +1377,7 @@ func TestGetAccountRewardHistoryRejectsSuspiciouslyFullResponse(t *testing.T) {
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 
@@ -1918,12 +1965,12 @@ func TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError(
 
 	select {
 	case <-poisonSeen:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("poison chunk was never dispatched")
 	}
 	select {
 	case <-cancelled:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("fetchCtx was never cancelled after the poison chunk's error")
 	}
 	close(gate)
@@ -1931,7 +1978,7 @@ func TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError(
 	var fetchErr error
 	select {
 	case fetchErr = <-fetchDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal(
 			"FetchAccountRewardsForEpoch never returned after the gate opened",
 		)

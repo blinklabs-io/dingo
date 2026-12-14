@@ -335,7 +335,11 @@ type BlobStoreBadger struct {
 	gcTicker      *time.Ticker
 	gcStopCh      chan struct{}
 	runValueLogGC func(float64) error
-	dataDir       string
+	// gcWaitHook, when set, is called by CloseContext's cleanup in place of
+	// waiting for value-log GC directly and must call wait. A test uses it to
+	// observe that the cleanup is waiting on GC before it closes Badger.
+	gcWaitHook func(wait func())
+	dataDir    string
 	// subdir names the directory under dataDir that holds the badger files.
 	// Empty selects "blob".
 	subdir               string
@@ -679,7 +683,7 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 			close(d.gcStopCh)
 		}
 		go func() {
-			d.gcWg.Wait()
+			d.waitForGC()
 			if d.gcMetrics != nil && d.gcMetrics.cleanup != nil {
 				d.gcMetrics.cleanup()
 			}
@@ -709,6 +713,15 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// waitForGC blocks until every value-log GC goroutine has exited.
+func (d *BlobStoreBadger) waitForGC() {
+	if d.gcWaitHook != nil {
+		d.gcWaitHook(d.gcWg.Wait)
+		return
+	}
+	d.gcWg.Wait()
 }
 
 // Closed returns a channel that is closed once CloseContext's background

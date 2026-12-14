@@ -221,11 +221,23 @@ func TestGenesisPseudoBlockByHash(t *testing.T) {
 	requirePreviewGenesisBlock(t, info, first)
 	require.Equal(t, uint64(1), info.Confirmations)
 
-	upper, err := adapter.BlockByHashOrNumber(
-		ctx, strings.ToUpper(previewByronGenesisHash),
-	)
-	require.NoError(t, err)
-	require.Equal(t, info, upper)
+	// The API is case sensitive with lower-case hex, so the genesis hash in
+	// upper or mixed case names nothing, like any other block hash.
+	i := strings.IndexAny(previewByronGenesisHash, "abcdef")
+	require.GreaterOrEqual(t, i, 0)
+	for _, id := range []string{
+		strings.ToUpper(previewByronGenesisHash),
+		previewByronGenesisHash[:i] +
+			strings.ToUpper(previewByronGenesisHash[i:i+1]) +
+			previewByronGenesisHash[i+1:],
+	} {
+		_, err = adapter.BlockByHashOrNumber(ctx, id)
+		require.ErrorIs(t, err, ErrBlockNotFound, id)
+		_, _, err = adapter.BlockNext(ctx, id, PaginationParams{Count: 2, Page: 1})
+		require.ErrorIs(t, err, ErrBlockNotFound, id)
+		_, _, err = adapter.BlockPrevious(ctx, id, PaginationParams{Count: 2, Page: 1})
+		require.ErrorIs(t, err, ErrBlockNotFound, id)
+	}
 
 	infos, total, err := adapter.BlockPrevious(
 		ctx, previewByronGenesisHash, PaginationParams{Count: 2, Page: 1},
