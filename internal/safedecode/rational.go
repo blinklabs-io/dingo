@@ -36,6 +36,8 @@ var ErrOversizedRational = errors.New(
 
 const (
 	cborTagRational = 30
+	// cborTagSelfDescribe is the self-describe CBOR magic number.
+	cborTagSelfDescribe = 55799
 	// cborTagEncodedCbor marks a byte string holding another CBOR item, which
 	// is how transactions and bodies are wrapped on the wire.
 	cborTagEncodedCbor = 24
@@ -203,46 +205,69 @@ func (s scanner) rational(data []byte, pos int, depth int) (int, error) {
 		return s.item(data, start, depth+1)
 	}
 	pos = next
-	for range 2 {
-		if indefinite && (pos >= len(data) || data[pos] == 0xff) {
-			return s.item(data, start, depth+1)
+	if !indefinite {
+		for range 2 {
+			end, err := s.component(data, pos, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			pos = end
 		}
-		end, err := s.component(data, pos, depth+1)
+		return pos, nil
+	}
+	// The first two items are components. Any further item makes the decoder
+	// refuse the array, so it is walked as ordinary data from where the
+	// components ended: starting over would scan each component twice, and a
+	// rational nested in a component would then be scanned twice per level.
+	for i := 0; ; i++ {
+		if pos >= len(data) {
+			return 0, errScanMalformed
+		}
+		if data[pos] == 0xff {
+			return pos + 1, nil
+		}
+		var end int
+		if i < 2 {
+			end, err = s.component(data, pos, depth+1)
+		} else {
+			end, err = s.item(data, pos, depth+1)
+		}
 		if err != nil {
 			return 0, err
 		}
 		pos = end
 	}
-	if indefinite {
-		if pos >= len(data) || data[pos] != 0xff {
-			return s.item(data, start, depth+1)
-		}
-		pos++
-	}
-	return pos, nil
 }
 
 // component walks one rational component. An integer always fits a
 // Word64's width; a bignum (tag 2 or 3) is measured by its significant bytes.
+// The decoder strips any stack of self-describe tags from a component before
+// it reads the bignum, so the stack is skipped here and cannot hide a wide
+// magnitude.
 func (s scanner) component(data []byte, pos int, depth int) (int, error) {
-	if pos >= len(data) || data[pos]>>5 != 6 {
-		return s.item(data, pos, depth)
+	start := pos
+	for pos < len(data) && data[pos]>>5 == 6 {
+		tag, next, _, err := readHead(data, pos, data[pos]&0x1f)
+		if err != nil {
+			return 0, err
+		}
+		if tag == cborTagSelfDescribe {
+			pos = next
+			continue
+		}
+		if (tag != 2 && tag != 3) || next >= len(data) || data[next]>>5 != 2 {
+			break
+		}
+		significant, end, err := significantBytes(data, next)
+		if err != nil {
+			return 0, err
+		}
+		if significant > s.limit {
+			return 0, ErrOversizedRational
+		}
+		return end, nil
 	}
-	tag, next, _, err := readHead(data, pos, data[pos]&0x1f)
-	if err != nil {
-		return 0, err
-	}
-	if (tag != 2 && tag != 3) || next >= len(data) || data[next]>>5 != 2 {
-		return s.item(data, pos, depth)
-	}
-	significant, end, err := significantBytes(data, next)
-	if err != nil {
-		return 0, err
-	}
-	if significant > s.limit {
-		return 0, ErrOversizedRational
-	}
-	return end, nil
+	return s.item(data, start, depth)
 }
 
 // significantBytes returns the number of bytes in the byte string at pos once
