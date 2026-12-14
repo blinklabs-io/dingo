@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
@@ -1159,6 +1160,89 @@ func TestNodeAdapterMempoolTransactionDeregistrationRefund(t *testing.T) {
 			)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got.Tx.Deposit)
+		})
+	}
+}
+
+// A confirmed legacy stake deregistration of a credential the IndexerDB holds
+// no registration or baseline for refunds the deposit of the snapshot import
+// baseline the ledger's LedgerDB set holds, when the snapshot precedes the
+// transaction. A baseline established after it says nothing about the state
+// the transaction saw.
+func TestNodeAdapterTransactionDeregistrationRefundsLedgerImportBaseline(
+	t *testing.T,
+) {
+	t.Parallel()
+	credential := lcommon.Credential{
+		CredType:   lcommon.CredentialTypeAddrKeyHash,
+		Credential: lcommon.CredentialHash{0x01},
+	}
+	deregister := []lcommon.CertificateWrapper{{
+		Type: uint(lcommon.CertificateTypeStakeDeregistration),
+		Certificate: &lcommon.StakeDeregistrationCertificate{
+			CertType:        uint(lcommon.CertificateTypeStakeDeregistration),
+			StakeCredential: credential,
+		},
+	}}
+	tests := []struct {
+		name         string
+		baselineSlot uint64
+		want         string
+	}{
+		{name: "baseline before the transaction", baselineSlot: 50, want: "-1500000"},
+		{name: "baseline after the transaction", baselineSlot: 150, want: "0"},
+		// A snapshot at the transaction's slot already holds its block.
+		{name: "baseline at the transaction's slot", baselineSlot: 100, want: "0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+				cardano.EmbeddedConfigFS,
+				cardano.EmbeddedConfigPath("preview"),
+			)
+			require.NoError(t, err)
+			cfg.ShelleyGenesis().SystemStart = time.Unix(0, 0).UTC()
+			fx := newAdapterFixture(t, dbtest.IndexerOptions{}, cfg)
+			adapter, raw, db := fx.adapter, fx.raw, fx.indexerDB
+			seedEpochs(t, adapter, raw, 0, 1)
+			block, err := mockfixtures.NewBlockBuilder(
+				gledger.GetEraById(uint8(conway.EraIdConway)),
+			).
+				WithBlockNumber(1).
+				WithSlot(100).
+				WithTransactions(depositTestConwayTx(1, deregister)).
+				Build()
+			require.NoError(t, err)
+			hash := indexDepositTestBlock(
+				t, adapter, db, raw, block, conway.EraIdConway,
+			)
+			deposit := uint64(1_500_000)
+			require.NoError(t, fx.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+				ImportBaselines: []ledger.ImportBaselineChange{{
+					Slot: tc.baselineSlot,
+					Baseline: ledger.ImportBaseline{
+						Ref: models.NewStakeCredentialRef(
+							uint8(credential.CredType),
+							credential.Credential[:],
+						),
+						Active:    true,
+						AddedSlot: tc.baselineSlot,
+						Deposit:   &deposit,
+					},
+				}},
+			}))
+			pparams := mockledger.NewMockConwayProtocolParams()
+			pparams.KeyDeposit = depositTestKeyDeposit
+			ppCbor, err := cbor.Encode(&pparams)
+			require.NoError(t, err)
+			require.NoError(t, db.SetPParams(
+				ppCbor, block.SlotNumber(), 1, conway.EraIdConway, nil,
+			))
+
+			got, err := adapter.Transaction(context.Background(), hash)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Deposit)
 		})
 	}
 }

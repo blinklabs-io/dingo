@@ -36,6 +36,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
@@ -7292,13 +7293,16 @@ func (a *NodeAdapter) transactionDeposit(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	baselines := &ledgerImportBaselines{ls: a.ledgerState, ctx: ctx}
+	defer baselines.close()
 	return a.transactionDepositFrom(db, ctx, tx, eraID, slot, &poolStateBefore{
-		ctx:          ctx,
-		db:           db,
-		txn:          txn,
-		slot:         slot,
-		storedBefore: slot,
-		preceding:    bodiesAppliedBefore(earlierInBlock),
+		ctx:                  ctx,
+		db:                   db,
+		txn:                  txn,
+		slot:                 slot,
+		storedBefore:         slot,
+		preceding:            bodiesAppliedBefore(earlierInBlock),
+		ledgerImportBaseline: baselines.lookup,
 	})
 }
 
@@ -7558,7 +7562,8 @@ func (s *stakeDepositsBefore) held(cred lcommon.Credential) (uint64, error) {
 // stored reports whether cred is registered in the stored rows before
 // state.storedBefore, and the deposit its registration recorded, choosing
 // between the newest registration certificate and the snapshot import
-// baseline as ledger.stakeRegistrationAsOf does.
+// baseline as ledger.stakeRegistrationAsOf does. A credential the stored rows
+// hold nothing for falls back to the ledger's import baseline.
 func (s *stakeDepositsBefore) stored(
 	cred lcommon.Credential,
 ) (bool, *uint64, error) {
@@ -7594,6 +7599,25 @@ func (s *stakeDepositsBefore) stored(
 	case latest != nil && latest.Action == "registered":
 		return true, latest.Deposit, nil
 	}
+	if latest != nil || imported != nil ||
+		s.state.ledgerImportBaseline == nil {
+		return false, nil, nil
+	}
+	// A snapshot import writes its baselines only to the ledger's LedgerDB
+	// set. The set keeps one baseline per credential, the one the latest
+	// import wrote at its own slot, and certificates never change it, so a
+	// baseline before the transaction's slot is the state the transaction
+	// saw. One at or after it holds that block's effects or may have
+	// replaced an earlier baseline, and is not used.
+	baseline, err := s.state.ledgerImportBaseline(
+		credentialTag, cred.Credential[:],
+	)
+	if err != nil {
+		return false, nil, err
+	}
+	if baseline != nil && baseline.AddedSlot <= at {
+		return true, baseline.Deposit, nil
+	}
 	return false, nil, nil
 }
 
@@ -7626,6 +7650,43 @@ type poolStateBefore struct {
 	// recorded, in place of the stored registration rows: a database without
 	// a metadata store holds none.
 	stakeRegistration func(lcommon.Credential) (bool, *uint64, error)
+	// ledgerImportBaseline, when set, returns a credential's import baseline
+	// from the ledger's LedgerDB set, for a credential the stored rows hold
+	// nothing for.
+	ledgerImportBaseline func(
+		credentialTag uint8,
+		stakeKey []byte,
+	) (*models.AccountImportRegistration, error)
+}
+
+// ledgerImportBaselines reads import baselines from the ledger's LedgerDB
+// set, opening its read at the first lookup.
+type ledgerImportBaselines struct {
+	ls  *ledger.LedgerState
+	ctx context.Context
+	txn ledgerdb.Txn
+}
+
+func (l *ledgerImportBaselines) lookup(
+	credentialTag uint8,
+	stakeKey []byte,
+) (*models.AccountImportRegistration, error) {
+	ldb := l.ls.LedgerDB()
+	if l.txn == nil {
+		l.txn = ldb.BeginLedgerOnly(l.ctx, false)
+		if l.txn == nil {
+			return nil, errors.New("ledger transaction unavailable")
+		}
+	}
+	return ldb.GetAccountImportRegistrationByCredential(
+		l.ctx, credentialTag, stakeKey, l.txn,
+	)
+}
+
+func (l *ledgerImportBaselines) close() {
+	if l.txn != nil {
+		l.txn.Release()
+	}
 }
 
 // PoolCurrentState reports the pool's latest registration and the epoch of
