@@ -7562,6 +7562,9 @@ func (s *stakeDepositsBefore) held(cred lcommon.Credential) (uint64, error) {
 func (s *stakeDepositsBefore) stored(
 	cred lcommon.Credential,
 ) (bool, *uint64, error) {
+	if s.state.stakeRegistration != nil {
+		return s.state.stakeRegistration(cred)
+	}
 	if s.state.storedBefore == 0 {
 		return false, nil, nil
 	}
@@ -7618,6 +7621,11 @@ type poolStateBefore struct {
 	// preceding holds the bodies applied before the transaction's own body
 	// that are not among the stored rows before storedBefore.
 	preceding []lcommon.Transaction
+	// stakeRegistration, when set, reports whether a stake credential is
+	// registered before the transaction and the deposit its registration
+	// recorded, in place of the stored registration rows: a database without
+	// a metadata store holds none.
+	stakeRegistration func(lcommon.Credential) (bool, *uint64, error)
 }
 
 // PoolCurrentState reports the pool's latest registration and the epoch of

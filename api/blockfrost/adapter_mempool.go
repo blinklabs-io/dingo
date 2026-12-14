@@ -180,16 +180,67 @@ func (a *NodeAdapter) mempoolDeposit(
 	if epoch == nil {
 		return new(big.Int), nil
 	}
+	stake := &liveStakeRegistration{ls: a.ledgerState, ctx: ctx}
+	defer stake.close()
 	// Every stored row is at or before the tip, so all of them precede a
 	// transaction that has not been included yet.
 	return a.transactionDepositFrom(db, ctx, tx, epoch.EraId, slot, &poolStateBefore{
-		ctx:          ctx,
-		db:           db,
-		txn:          txn,
-		slot:         slot,
-		storedBefore: math.MaxUint64,
-		preceding:    nil,
+		ctx:               ctx,
+		db:                db,
+		txn:               txn,
+		slot:              slot,
+		storedBefore:      math.MaxUint64,
+		preceding:         nil,
+		stakeRegistration: stake.lookup,
 	})
+}
+
+// liveStakeRegistration reads stake registrations as the ledger validates a
+// pending transaction against them. The ledger keeps them in its LedgerDB
+// set, with the deposit each registration recorded or a snapshot import
+// carried; the ledger's database has no metadata store to read them from.
+// The view is opened at the first lookup, as most transactions have no legacy
+// stake deregistration to price.
+type liveStakeRegistration struct {
+	ls      *ledger.LedgerState
+	ctx     context.Context
+	view    *ledger.LedgerView
+	release func() error
+}
+
+func (l *liveStakeRegistration) lookup(
+	cred lcommon.Credential,
+) (bool, *uint64, error) {
+	if l.view == nil {
+		view, release, err := l.ls.NewPinnedView(l.ctx)
+		if err != nil {
+			return false, nil, err
+		}
+		l.view, l.release = view, release
+	}
+	// gouroboros' conwayValueConservationDeposits asks whether the credential
+	// is registered first: a nil deposit is a registration whose deposit was
+	// not recorded, not an unregistered credential.
+	registered := l.view.IsStakeCredentialRegistered(cred)
+	if err := l.view.StorageErr(); err != nil {
+		return false, nil, err
+	}
+	if !registered {
+		return false, nil, nil
+	}
+	deposit, err := l.view.StakeCredentialDeposit(cred)
+	if err != nil {
+		return false, nil, err
+	}
+	return true, deposit, nil
+}
+
+// close releases the view's read transaction. The read wrote nothing, so a
+// failed rollback loses nothing.
+func (l *liveStakeRegistration) close() {
+	if l.release != nil {
+		_ = l.release()
+	}
 }
 
 // outputAsUtxo carries the lovelace and native asset amounts of a decoded

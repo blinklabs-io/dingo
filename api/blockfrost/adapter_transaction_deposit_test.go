@@ -20,9 +20,14 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
+	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
@@ -1038,6 +1043,122 @@ func TestNodeAdapterTransactionDeregistrationRegistrationState(
 			got, err := adapter.Transaction(context.Background(), hash)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got.Deposit)
+		})
+	}
+}
+
+// newConwayPParamsAdapter is an adapter whose started ledger is in Conway
+// with key deposit depositTestKeyDeposit, and the ledger's live UTxO set.
+func newConwayPParamsAdapter(t *testing.T) (*NodeAdapter, *utxoset.Set) {
+	t.Helper()
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("devnet"),
+	)
+	require.NoError(t, err)
+	fx := newAdapterFixtureWithLedgerConfig(t, dbtest.IndexerOptions{},
+		ledger.LedgerStateConfig{
+			CardanoNodeConfig:     nodeConfig,
+			ManualBlockProcessing: true,
+		},
+	)
+	epochLength := nodeConfig.ShelleyGenesis().EpochLength
+	require.Positive(t, epochLength)
+	require.NoError(t, fx.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		Epochs: []models.Epoch{{
+			LengthInSlots: uint(epochLength),
+			SlotLength:    1000,
+			EraId:         conway.EraIdConway,
+		}},
+	}))
+	params := mockledger.NewMockConwayProtocolParams()
+	params.KeyDeposit = depositTestKeyDeposit
+	startAdapterLedgerWithPParams(t, fx.adapter, conway.EraIdConway, &params)
+	return fx.adapter, fx.utxoSet
+}
+
+// A pending legacy stake deregistration refunds the deposit the ledger holds
+// for the credential at the tip, which the ledger's own state records: the
+// node's consensus database has no metadata store to read it from.
+func TestNodeAdapterMempoolTransactionDeregistrationRefund(t *testing.T) {
+	t.Parallel()
+	const recorded = 1_500_000
+	deposit := uint64(recorded)
+	tests := []struct {
+		name string
+		// event is the credential's registration in the ledger, nil for a
+		// credential never registered.
+		event *ledger.StakeEvent
+		want  string
+	}{
+		{
+			name: "recorded deposit",
+			event: &ledger.StakeEvent{
+				Registered: true, Deposit: &deposit,
+				Class: ledger.StakeClassOther,
+			},
+			want: "-1500000",
+		},
+		{
+			name: "deposit not recorded",
+			event: &ledger.StakeEvent{
+				Registered: true, Class: ledger.StakeClassOther,
+			},
+			want: "-3000000",
+		},
+		{
+			name: "never registered",
+			want: "0",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter, set := newConwayPParamsAdapter(t)
+			credential := lcommon.Credential{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.CredentialHash{0x01},
+			}
+			if tc.event != nil {
+				ref := models.NewStakeCredentialRef(
+					uint8(credential.CredType), credential.Credential[:],
+				)
+				require.NoError(t, set.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+					Accounts: []ledger.AccountChange{{
+						Account: models.Account{
+							StakingKey:    ref.Key,
+							CredentialTag: ref.Tag,
+							Active:        true,
+						},
+					}},
+					StakeEvents: []ledger.StakeEventChange{{
+						Ref: ref, Event: *tc.event,
+					}},
+				}))
+			}
+			tx := depositTestConwayTx(1, []lcommon.CertificateWrapper{{
+				Type: uint(lcommon.CertificateTypeStakeDeregistration),
+				Certificate: &lcommon.StakeDeregistrationCertificate{
+					CertType: uint(
+						lcommon.CertificateTypeStakeDeregistration,
+					),
+					StakeCredential: credential,
+				},
+			}})
+			txCbor, err := cbor.Encode(tx)
+			require.NoError(t, err)
+			decoded, err := conway.NewConwayTransactionFromCbor(txCbor)
+			require.NoError(t, err)
+			adapter.mempool = &fakeMempool{txs: []mempool.MempoolTransaction{{
+				Hash: decoded.Hash().String(),
+				Cbor: txCbor,
+				Type: uint(decoded.Type()),
+			}}}
+
+			got, err := adapter.MempoolTransaction(
+				t.Context(), decoded.Hash().Bytes(),
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Tx.Deposit)
 		})
 	}
 }
