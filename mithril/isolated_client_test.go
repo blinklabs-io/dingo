@@ -16,6 +16,7 @@ package mithril
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -46,8 +47,36 @@ func TestInsecureClientIgnoresDefaultTransportClose(t *testing.T) {
 		c := NewClient(url, WithAllowInsecureHTTP())
 		client, err := secureMithrilHTTPClient(c.httpClient, true)
 		require.NoError(t, err)
+		t.Cleanup(client.CloseIdleConnections)
 		return client
 	})
+}
+
+// A process that replaces http.DefaultTransport with a RoundTripper that is
+// not an *http.Transport must still get a plain-HTTP client that does not
+// send through it: a nil Transport would fall back to the replacement.
+func TestInsecureClientOwnsTransportWhenDefaultIsReplaced(t *testing.T) {
+	// Not t.Parallel: replaces the process-global http.DefaultTransport.
+	original := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(
+		func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("sent through the replaced default")
+		},
+	)
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	client := newMithrilHTTPClient(0, true)
+
+	transport, ok := client.Transport.(*http.Transport)
+	require.True(t, ok, "client transport is %T, want *http.Transport",
+		client.Transport)
+	require.NotNil(t, transport)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func requireKeepsConnAcrossUnrelatedServerClose(

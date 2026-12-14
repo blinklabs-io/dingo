@@ -60,6 +60,10 @@ func newMithrilHTTPClient(
 		// drop a connection this client is about to hand a response on.
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			client.Transport = base.Clone()
+		} else {
+			client.Transport = &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+			}
 		}
 		client.CheckRedirect = mithrilRedirectPolicy(nil, true)
 		return client

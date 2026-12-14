@@ -42,6 +42,9 @@ type aggregatorFixture struct {
 	aggregator *Aggregator
 	url        string
 	client     *Client
+	// httpClient carries the fixture's raw requests over one transport that
+	// belongs to the test.
+	httpClient *http.Client
 	genesisPub ed25519.PublicKey
 	genesisKey ed25519.PrivateKey
 	ancPub     ed25519.PublicKey
@@ -117,6 +120,7 @@ func (f *aggregatorFixture) start() {
 	})
 	f.url = srv.URL
 	f.client = NewClient(srv.URL, WithAllowInsecureHTTP())
+	f.httpClient = newIsolatedTestClient(f.t)
 }
 
 // newSnapshot produces a snapshot of a database with the given number of
@@ -147,7 +151,7 @@ func (f *aggregatorFixture) post(path string, body any) (int, string) {
 	)
 	require.NoError(f.t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := newIsolatedTestClient(f.t).Do(req)
+	resp, err := f.httpClient.Do(req)
 	require.NoError(f.t, err)
 	t := f.t
 	t.Cleanup(func() { _ = resp.Body.Close() })
