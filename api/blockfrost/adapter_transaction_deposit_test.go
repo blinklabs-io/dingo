@@ -574,6 +574,24 @@ func TestNodeAdapterTransactionPoolDepositReplaysSubTransactions(
 			require.Equal(t, tc.want, got.String())
 		})
 	}
+
+	// A mempool transaction whose only deposit is in a sub-transaction is
+	// priced like the applied one.
+	t.Run("mempool, only a sub-transaction registers", func(t *testing.T) {
+		t.Parallel()
+		adapter := newDijkstraPParamsAdapter(t)
+		pparams, ok := adapter.ledgerState.GetCurrentPParams().(*dijkstra.DijkstraProtocolParameters)
+		require.True(t, ok)
+		require.Positive(t, pparams.PoolDeposit)
+
+		got, err := adapter.mempoolDeposit(
+			context.Background(), dijkstraTx(1, nil, registration),
+		)
+		require.NoError(t, err)
+		require.Equal(t,
+			strconv.FormatUint(uint64(pparams.PoolDeposit), 10), got.String(),
+		)
+	})
 }
 
 // depositTestConwayTx is a valid Conway transaction carrying certs; fee

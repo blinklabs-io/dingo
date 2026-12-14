@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -159,7 +160,13 @@ func (a *NodeAdapter) mempoolDeposit(
 	ctx context.Context,
 	tx lcommon.Transaction,
 ) (*big.Int, error) {
-	if len(tx.Certificates()) == 0 && len(tx.ProposalProcedures()) == 0 {
+	if !slices.ContainsFunc(
+		ledger.TransactionLevelsForApply(tx),
+		func(level lcommon.Transaction) bool {
+			return len(level.Certificates()) != 0 ||
+				len(level.ProposalProcedures()) != 0
+		},
+	) {
 		return new(big.Int), nil
 	}
 	db := a.ledgerDB()
