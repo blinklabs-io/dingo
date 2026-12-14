@@ -18,6 +18,7 @@ package badgerutxo_test
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -135,48 +136,84 @@ func TestFailedOpenWaitsForInheritedDirLock(t *testing.T) {
 
 // TestEmptyMemtableRetryWaitsForInheritedDirLock covers the retry inside Open,
 // which the other tests cannot reach: the first attempt fails and releases its
-// directory lock, and another holder of the flock, as a forked child is, still
-// has it when the second attempt starts. The test takes the lock once the
-// first attempt has released it and gives it up only when Open's wait has found
-// it held, so the second attempt meets the held lock on every run and an Open
-// that retried without waiting fails.
+// directory lock while a child process still holds an inherited descriptor
+// carrying a flock on the directory. Once the first attempt has released the
+// lock, the test locks the directory and hands the only copy of that
+// descriptor to a child, which keeps the lock until the test ends it. The
+// child is ended only when Open's wait finds the lock held a second time, so
+// the retry meets the held lock on every run, and an Open that retried without
+// waiting, or gave up after one probe, fails.
 func TestEmptyMemtableRetryWaitsForInheritedDirLock(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "00099.mem"), nil, 0o600))
+	require.NoError(
+		t,
+		os.WriteFile(filepath.Join(dir, "00099.mem"), nil, 0o600),
+	)
 
 	var (
-		held    *os.File
+		holder  *exec.Cmd
+		stdin   io.WriteCloser
 		holdErr error
-		release sync.Once
+		started bool
 		busy    int
 	)
-	// Blocking flock: another test's fork may briefly hold a copy of the
-	// first attempt's descriptor.
+	// The child exits at end of input, closing the last copy of the locked
+	// descriptor; Wait returns only once that has happened.
+	release := func() {
+		if holder == nil {
+			return
+		}
+		_ = stdin.Close()
+		_ = holder.Wait()
+		holder = nil
+	}
+	defer release()
 	hold := func() {
-		held, holdErr = os.Open(dir)
-		if holdErr == nil {
-			holdErr = unix.Flock(int(held.Fd()), unix.LOCK_EX)
+		f, err := os.Open(dir)
+		if err != nil {
+			holdErr = err
+			return
 		}
+		defer f.Close()
+		// Blocking: another test's fork may briefly hold a copy of the first
+		// attempt's descriptor.
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+			holdErr = err
+			return
+		}
+		cmd := exec.Command("cat")
+		cmd.ExtraFiles = []*os.File{f}
+		w, err := cmd.StdinPipe()
+		if err != nil {
+			holdErr = err
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			holdErr = err
+			return
+		}
+		holder, stdin, started = cmd, w, true
 	}
-	unlock := func() {
+	onBusy := func() {
 		busy++
-		release.Do(func() {
-			if held != nil {
-				_ = held.Close()
-			}
-		})
-	}
-	defer func() {
-		if held != nil {
-			_ = held.Close()
+		if busy == 2 {
+			release()
 		}
-	}()
+	}
 
-	s, err := badgerutxo.Open(dir, badgerutxo.WithRetryNotifyForTest(hold, unlock))
+	s, err := badgerutxo.Open(
+		dir,
+		badgerutxo.WithRetryNotifyForTest(hold, onBusy),
+	)
 	require.NoError(t, holdErr)
+	require.True(
+		t,
+		started,
+		"the first attempt did not fail on the empty memtable",
+	)
 	require.NoError(t, err, "open with an empty memtable")
 	require.NoError(t, s.Close())
-	require.Positive(t, busy, "Open did not wait for the held lock")
+	require.GreaterOrEqual(t, busy, 2, "Open did not probe the held lock again")
 }
