@@ -45,6 +45,21 @@ type LedgerState interface {
 	EraStart(ctx context.Context) (EraBound, error)
 	// EraSummaries lists every known era, oldest first.
 	EraSummaries(ctx context.Context) ([]EraSummary, error)
+	// ProtocolParameters are the parameters in force in the state's era. It
+	// returns ErrLedgerUnavailableInEra for an era that has none.
+	ProtocolParameters(ctx context.Context) (ProtocolParameters, error)
+	// TreasuryAndReserves are the balances of the two pots.
+	TreasuryAndReserves(ctx context.Context) (TreasuryAndReserves, error)
+	// Nonces are the values that feed the leader election.
+	Nonces(ctx context.Context) (Nonces, error)
+	// LiveStakeDistribution is each stake pool's share of the stake.
+	LiveStakeDistribution(ctx context.Context) ([]PoolStake, error)
+	// ProjectedRewards are the rewards the request's subjects can expect from
+	// each pool were the pools saturated.
+	ProjectedRewards(
+		ctx context.Context,
+		request ProjectedRewardsRequest,
+	) ([]ProjectedReward, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -132,6 +147,12 @@ func (l *ledgerState) register(
 		"queryLedgerState/epoch":        l.epoch,
 		"queryLedgerState/eraStart":     l.eraStart,
 		"queryLedgerState/eraSummaries": l.eraSummaries,
+
+		"queryLedgerState/protocolParameters":    l.protocolParameters,
+		"queryLedgerState/treasuryAndReserves":   l.treasuryAndReserves,
+		"queryLedgerState/nonces":                l.nonces,
+		"queryLedgerState/liveStakeDistribution": l.liveStakeDistribution,
+		"queryLedgerState/projectedRewards":      l.projectedRewards,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol
