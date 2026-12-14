@@ -182,7 +182,7 @@ func TestMigrationCheckpointBackgroundContention(t *testing.T) {
 		}
 	}()
 	<-ready
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		_, err = db.ExecContext(ctx, "INSERT INTO item(value) VALUES(zeroblob(16384))")
 		require.NoError(t, err)
 		require.NoError(t, reset(ctx))
