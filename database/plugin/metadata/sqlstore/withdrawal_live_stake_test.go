@@ -291,3 +291,107 @@ func TestPriorLiveStakeReadsEndedOverlayStake(t *testing.T) {
 	require.NoError(t, txn.Commit())
 	require.Equal(t, got, liveStakeOf(t, store, key))
 }
+
+func TestAccountRewardWithdrawalKeepsPendingUtxoStake(t *testing.T) {
+	t.Parallel()
+	for _, pending := range []bool{false, true} {
+		for _, missing := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("pending=%t/missing=%t", pending, missing),
+				func(t *testing.T) {
+					t.Parallel()
+					store := newAPIModeSQLiteStore(t, nil)
+					key := seedCreditedAccounts(t, store, 1, "5000", true)[0]
+					creditAccounts(t, store, [][]byte{key}, 5_000_000)
+					if missing {
+						_, err := store.writeDB.Exec(
+							`DELETE FROM reward_live_stake WHERE credential_tag=0 AND staking_key=?`,
+							key,
+						)
+						require.NoError(t, err)
+					}
+					var txn types.Txn
+					var acc types.MetadataBatchAccumulator
+					wantStake := "5000"
+					if pending {
+						txn = store.Transaction(t.Context())
+						t.Cleanup(func() { _ = txn.Rollback() })
+						acc = store.NewBatchAccumulator()
+						t.Cleanup(acc.Reset)
+						addr, err := lcommon.NewAddressFromParts(
+							lcommon.AddressTypeKeyKey,
+							lcommon.AddressNetworkTestnet,
+							bytesRepeat(0xA9, 28),
+							key,
+						)
+						require.NoError(t, err)
+						output, err := mockledger.NewTransactionOutputBuilder().
+							WithAddress(addr.String()).
+							WithLovelace(700).
+							Build()
+						require.NoError(t, err)
+						input, err := mockledger.NewTransactionInputBuilder().
+							WithTxId([]byte(fmt.Sprintf("%032d", 1))).
+							WithIndex(0).
+							Build()
+						require.NoError(t, err)
+						change := mockledger.NewTransactionBuilder()
+						change.WithId(bytesRepeat(0xB1, 32))
+						change.WithValid(true)
+						change.WithInputs(input)
+						change.WithOutputs(output)
+						point := ocommon.Point{
+							Slot: 300,
+							Hash: bytesRepeat(0xB2, 32),
+						}
+						require.NoError(
+							t,
+							store.SetTransactionBatchedHistorical(
+								change,
+								point,
+								0,
+								nil,
+								false,
+								true,
+								acc,
+								txn,
+								0,
+							),
+						)
+						wantStake = "700"
+					}
+					before := store.sumCredentialUtxoStakeCalls.Load()
+					require.NoError(
+						t,
+						store.ApplyAccountRewardWithdrawal(
+							0,
+							key,
+							5_000_000,
+							300,
+							bytesRepeat(0xB3, 32),
+							txn,
+						),
+					)
+					if pending {
+						require.NoError(t, store.FlushBatch(acc, txn))
+						require.NoError(t, txn.Commit())
+					}
+					wantScans := int64(0)
+					if missing {
+						wantScans = 1
+					}
+					require.Equal(
+						t,
+						wantScans,
+						store.sumCredentialUtxoStakeCalls.Load()-before,
+					)
+					require.Equal(
+						t,
+						creditedStake{wantStake, "0", wantStake},
+						liveStakeOf(t, store, key),
+					)
+				},
+			)
+		}
+	}
+}

@@ -2447,11 +2447,8 @@ ON CONFLICT (
 					if affected == 0 {
 						return nil
 					}
-					return s.refreshRewardLiveStakeAggregate(
-						ctx,
-						db,
-						models.NewStakeCredentialRef(credentialTag, stakeKey),
-						slot,
+					return s.refreshRewardLiveStakeAfterRewardChange(
+						ctx, db, txn, ref, slot, nil,
 					)
 				})
 		},
