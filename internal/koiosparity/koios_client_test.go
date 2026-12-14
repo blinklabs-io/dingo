@@ -471,9 +471,9 @@ func TestGetRetriesBurst429HonoringRetryAfter(t *testing.T) {
 
 	k := newTestKoiosClient(srv.URL)
 	var delays []time.Duration
-	k.sleep = func(_ context.Context, d time.Duration) error {
+	k.sleep = func(ctx context.Context, d time.Duration) error {
 		delays = append(delays, d)
-		return nil
+		return ctx.Err()
 	}
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
 	require.NoError(t, err)
