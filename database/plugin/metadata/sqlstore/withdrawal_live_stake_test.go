@@ -291,3 +291,43 @@ func TestPriorLiveStakeReadsEndedOverlayStake(t *testing.T) {
 	require.NoError(t, txn.Commit())
 	require.Equal(t, got, liveStakeOf(t, store, key))
 }
+
+func TestApplyAccountRewardWithdrawalKeepsRunningUtxoStake(t *testing.T) {
+	t.Parallel()
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+			t.Parallel()
+			store := newAPIModeSQLiteStore(t, nil)
+			key := seedCreditedAccounts(t, store, 1, "5000", true)[0]
+			creditAccounts(t, store, [][]byte{key}, 5_000_000)
+			if missing {
+				_, err := store.writeDB.Exec(
+					`DELETE FROM reward_live_stake WHERE credential_tag=0 AND staking_key=?`,
+					key,
+				)
+				require.NoError(t, err)
+			}
+
+			before := store.sumCredentialUtxoStakeCalls.Load()
+			require.NoError(t, store.ApplyAccountRewardWithdrawal(
+				0, key, 2_000_000, 300, bytesRepeat(0xA9, 32), nil,
+			))
+
+			// A stored running total makes the withdrawal scan nothing; a
+			// missing one is rebuilt with a single scan.
+			wantScans := int64(0)
+			if missing {
+				wantScans = 1
+			}
+			require.Equal(
+				t, wantScans, store.sumCredentialUtxoStakeCalls.Load()-before,
+			)
+			var got creditedStake
+			require.NoError(t, store.writeDB.QueryRow(
+				`SELECT utxo_stake,reward_stake,total_stake FROM reward_live_stake WHERE credential_tag=0 AND staking_key=?`,
+				key,
+			).Scan(&got.utxo, &got.reward, &got.total))
+			require.Equal(t, creditedStake{"5000", "0", "5000"}, got)
+		})
+	}
+}
