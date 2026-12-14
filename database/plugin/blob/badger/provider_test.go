@@ -388,19 +388,37 @@ func TestProviderStopWaitsForValueLogGCPastDeadline(t *testing.T) {
 	releaseGC := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseGC) }) }
-	defer func() {
+	var stopStarted atomic.Bool
+	// Cleanup never waits on a close the test body has already started: if
+	// that close is stuck, the body has reported why, and waiting here would
+	// only turn the failure into a hang.
+	t.Cleanup(func() {
 		release()
-		_ = store.Close()
-	}()
+		if stopStarted.Load() {
+			return
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- store.Close() }()
+		require.NoError(t, testutil.RequireReceive(
+			t, closed, testutil.AsyncWait, "store close did not finish",
+		))
+	})
 
 	var attempts atomic.Int32
+	var closedDuringGC atomic.Bool
 	store.runValueLogGC = func(float64) error {
 		if attempts.Add(1) == 1 {
 			close(gcStarted)
 			<-releaseGC
+			closedDuringGC.Store(store.DB().IsClosed())
 			return nil
 		}
 		return badgerdb.ErrNoRewrite
+	}
+	closeWaiting := make(chan struct{})
+	store.gcWaitHook = func(wait func()) {
+		close(closeWaiting)
+		wait()
 	}
 	gcTicks := make(chan time.Time, 1)
 	store.gcWg.Add(1)
@@ -411,36 +429,52 @@ func TestProviderStopWaitsForValueLogGCPastDeadline(t *testing.T) {
 		"value-log GC did not start",
 	)
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		50*time.Millisecond,
-	)
-	defer cancel()
+	// Stop starts with its context already expired, so only the durable
+	// close keeps it waiting for the in-flight value-log rewrite.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 	stopDone := make(chan error, 1)
+	stopStarted.Store(true)
 	go func() { stopDone <- host.Stop(ctx) }()
 
-	// The store close is durable: Stop must keep waiting for the in-flight
-	// value-log rewrite and the close after its context has expired. The
-	// non-arrival checks below can only fail early, never because of load.
-	<-ctx.Done()
-	_ = testutil.RequireReceive(
-		t, store.gcStopCh, testutil.AsyncWait,
-		"provider stop did not signal value-log GC to stop",
-	)
+	// The rewrite is held, so the close can only reach its wait for GC or,
+	// if it skipped that wait, finish without it.
+	select {
+	case <-closeWaiting:
+	case err := <-stopDone:
+		t.Fatalf(
+			"provider stop returned before waiting for value-log GC: %v",
+			err,
+		)
+	case <-store.Closed():
+		t.Fatal("store closed without waiting for value-log GC")
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("store close did not wait for value-log GC")
+	}
+	// The stop signal is sent before the close begins waiting, so it must
+	// already be visible here.
+	select {
+	case <-store.gcStopCh:
+	default:
+		t.Fatal("store close waited for value-log GC without stopping it")
+	}
 	select {
 	case err := <-stopDone:
-		t.Fatalf("provider stop abandoned the close at its deadline: %v", err)
+		t.Fatalf("provider stop returned while value-log GC ran: %v", err)
 	case <-store.Closed():
-		t.Fatal("store closed while the value-log GC was still running")
-	case <-time.After(100 * time.Millisecond):
+		t.Fatal("store closed while value-log GC ran")
+	default:
 	}
 	require.False(t, store.DB().IsClosed())
+
 	release()
 	require.NoError(t, testutil.RequireReceive(
 		t, stopDone, testutil.AsyncWait,
 		"provider stop did not finish after value-log GC drained",
 	))
 	require.Equal(t, int32(1), attempts.Load())
+	require.False(t, closedDuringGC.Load(),
+		"store closed before the value-log rewrite returned")
 	require.True(t, store.DB().IsClosed())
 	require.NoError(t, host.Stop(context.Background()))
 }
