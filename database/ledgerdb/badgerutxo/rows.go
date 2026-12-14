@@ -458,36 +458,52 @@ func (s *Store) rowAt(
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
-	var walked uint
-	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
-		if walked%journalCancelCheckEvery == 0 {
-			if err := done(); err != nil {
-				return nil, false, err
+	var (
+		walked  uint
+		found   bool
+		value   []byte
+		present bool
+	)
+	err := walkJournalPath(it, slot, pk,
+		func() error {
+			if walked%journalCancelCheckEvery == 0 {
+				if err := done(); err != nil {
+					return err
+				}
 			}
-		}
-		walked++
-		s.journalEntriesVisited.Add(1)
-		k := it.Item().Key()
-		if len(k) < 9 || !bytes.HasPrefix(pk, k[9:]) {
-			continue
-		}
-		v, err := it.Item().ValueCopy(nil)
-		if err != nil {
-			return nil, false, err
-		}
-		if len(v) < 1 {
-			return nil, false, errors.New(
-				"badgerutxo: malformed state journal entry",
-			)
-		}
-		if v[0] == tombstoneMark {
-			// The row is under a prefix that was empty before the entry.
-			return nil, false, nil
-		}
-		if !bytes.Equal(k[9:], pk) {
-			continue
-		}
-		return v[1:], v[0] == 1, nil
+			walked++
+			s.journalEntriesVisited.Add(1)
+			return nil
+		},
+		func(item *badger.Item) error {
+			k := item.Key()
+			if !bytes.HasPrefix(pk, k[9:]) {
+				return nil
+			}
+			v, err := item.ValueCopy(nil)
+			if err != nil {
+				return err
+			}
+			if len(v) < 1 {
+				return errors.New("badgerutxo: malformed state journal entry")
+			}
+			if v[0] == tombstoneMark {
+				// The row is under a prefix that was empty before the
+				// entry.
+				found = true
+				return errStopWalk
+			}
+			if !bytes.Equal(k[9:], pk) {
+				return nil
+			}
+			found, value, present = true, v[1:], v[0] == 1
+			return errStopWalk
+		})
+	if err != nil {
+		return nil, false, err
+	}
+	if found {
+		return value, present, nil
 	}
 	return getRow(txn, pk)
 }
@@ -533,33 +549,38 @@ func (s *Store) readJournalAfter(
 	opts.Prefix = []byte{StateJournalTag}
 	it := txn.NewIterator(opts)
 	defer it.Close()
-	for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
-		s.journalEntriesVisited.Add(1)
-		k := it.Item().Key()
-		if len(k) < 10 ||
-			(!bytes.HasPrefix(k[9:], prefix) && !bytes.HasPrefix(prefix, k[9:])) {
-			continue
-		}
-		v, err := it.Item().ValueCopy(nil)
-		if err != nil {
-			return journalAfter{}, err
-		}
-		if len(v) < 1 {
-			return journalAfter{}, errors.New(
-				"badgerutxo: malformed state journal entry",
-			)
-		}
-		if v[0] == tombstoneMark {
-			j.tombstones = append(j.tombstones, bytes.Clone(k[9:]))
-			continue
-		}
-		if !bytes.HasPrefix(k[9:], prefix) || !inRange(k[9:]) {
-			continue
-		}
-		if _, seen := j.restored[string(k[9:])]; seen {
-			continue
-		}
-		j.restored[string(k[9:])] = rowBefore{v[1:], v[0] == 1}
+	err := walkJournalPath(it, slot, prefix,
+		func() error {
+			s.journalEntriesVisited.Add(1)
+			return nil
+		},
+		func(item *badger.Item) error {
+			k := item.Key()
+			if len(k) < 10 {
+				return nil
+			}
+			v, err := item.ValueCopy(nil)
+			if err != nil {
+				return err
+			}
+			if len(v) < 1 {
+				return errors.New("badgerutxo: malformed state journal entry")
+			}
+			if v[0] == tombstoneMark {
+				j.tombstones = append(j.tombstones, bytes.Clone(k[9:]))
+				return nil
+			}
+			if !bytes.HasPrefix(k[9:], prefix) || !inRange(k[9:]) {
+				return nil
+			}
+			if _, seen := j.restored[string(k[9:])]; seen {
+				return nil
+			}
+			j.restored[string(k[9:])] = rowBefore{v[1:], v[0] == 1}
+			return nil
+		})
+	if err != nil {
+		return journalAfter{}, err
 	}
 	return j, nil
 }
@@ -869,29 +890,32 @@ func (s *Store) RowKeysChangedAfter(
 		opts.PrefetchValues = false
 		it := txn.NewIterator(opts)
 		var tombstones [][]byte
-		for it.Seek(slotKey(StateJournalTag, slot+1)); it.Valid(); it.Next() {
-			s.journalEntriesVisited.Add(1)
-			k := it.Item().Key()
-			if len(k) <= 9 {
-				continue
-			}
-			if bytes.HasPrefix(k[9:], prefix) {
-				seen[string(k[9:])] = struct{}{}
-			}
-			if !bytes.HasPrefix(k[9:], prefix) &&
-				!bytes.HasPrefix(prefix, k[9:]) {
-				continue
-			}
-			v, err := it.Item().ValueCopy(nil)
-			if err != nil {
-				it.Close()
-				return err
-			}
-			if len(v) > 0 && v[0] == tombstoneMark {
-				tombstones = append(tombstones, bytes.Clone(k[9:]))
-			}
-		}
+		err := walkJournalPath(it, slot, prefix,
+			func() error {
+				s.journalEntriesVisited.Add(1)
+				return nil
+			},
+			func(item *badger.Item) error {
+				k := item.Key()
+				if len(k) <= 9 {
+					return nil
+				}
+				if bytes.HasPrefix(k[9:], prefix) {
+					seen[string(k[9:])] = struct{}{}
+				}
+				v, err := item.ValueCopy(nil)
+				if err != nil {
+					return err
+				}
+				if len(v) > 0 && v[0] == tombstoneMark {
+					tombstones = append(tombstones, bytes.Clone(k[9:]))
+				}
+				return nil
+			})
 		it.Close()
+		if err != nil {
+			return err
+		}
 		// A tombstoned prefix stands for every row under it, none of which
 		// has a journal entry of its own.
 		for _, p := range tombstones {

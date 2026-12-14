@@ -1,0 +1,169 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package badgerutxo_test
+
+import (
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/stretchr/testify/require"
+)
+
+// denseRows is far more state journal entries than a walk steps over in one
+// slot before it seeks within the slot.
+const denseRows = 4000
+
+// denseEpochRowKey is the epoch index row key of output i of epoch.
+func denseEpochRowKey(epoch uint64, i int) []byte {
+	return badgerutxo.RewardEpochRowKey(badgerutxo.RewardOutputKey{
+		Tag: 0, Key: []byte{byte(i >> 8), byte(i)}, Epoch: epoch,
+		Pool: []byte{1}, Type: "member",
+	})
+}
+
+// denseSlotStore writes rows of epochs 12 and 14 at slot 10, then at slot 20
+// one batch that journals denseRows rows of epoch 9, rewrites the rows of
+// epoch 12, tombstones the empty epoch 13 and fills it without journal
+// entries, and rewrites the rows of epoch 14. Epochs 12, 13 and 14 sort after
+// the dense rows of epoch 9 in the slot's entries.
+func denseSlotStore(t *testing.T) *badgerutxo.Store {
+	t.Helper()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	apply := func(slot uint64, puts []badgerutxo.RowPut) {
+		t.Helper()
+		tip := point(slot, byte(slot))
+		_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{Rows: puts})
+		require.NoError(t, err)
+	}
+	var puts []badgerutxo.RowPut
+	for i := range 3 {
+		for _, epoch := range []uint64{12, 14} {
+			puts = append(puts, badgerutxo.RowPut{
+				Slot: 10, Key: denseEpochRowKey(epoch, i), Value: []byte{10},
+			})
+		}
+	}
+	apply(10, puts)
+	puts = nil
+	for i := range denseRows {
+		puts = append(puts, badgerutxo.RowPut{
+			Slot: 20, Key: denseEpochRowKey(9, i), Value: []byte{20},
+		})
+	}
+	for i := range 3 {
+		puts = append(puts, badgerutxo.RowPut{
+			Slot: 20, Key: denseEpochRowKey(12, i), Value: []byte{20},
+		})
+	}
+	puts = append(puts, badgerutxo.RowPut{
+		Slot: 20, Key: badgerutxo.RewardEpochPrefix(13), TombstonePrefix: true,
+	})
+	for i := range 3 {
+		puts = append(puts,
+			badgerutxo.RowPut{
+				Slot: 20, Key: denseEpochRowKey(13, i), Value: []byte{20},
+				SkipJournal: true,
+			},
+			badgerutxo.RowPut{
+				Slot: 20, Key: denseEpochRowKey(14, i), Value: []byte{20},
+			},
+		)
+	}
+	apply(20, puts)
+	return s
+}
+
+// walkBound is the most entries a walk for one key visits after slot 10 in
+// denseSlotStore: those it steps over before it seeks within the slot, a
+// seek to each prefix of the key, and the entries on its path.
+func walkBound(key []byte) uint64 {
+	return 256 + uint64(len(key)) + 8
+}
+
+// A row read as of a slot before a slot that journaled many rows seeks
+// within that slot to the row's entry rather than stepping over every entry,
+// and finds the same value.
+func TestRowAtSeeksWithinADenseSlot(t *testing.T) {
+	t.Parallel()
+	s := denseSlotStore(t)
+	for _, epoch := range []uint64{12, 14} {
+		key := denseEpochRowKey(epoch, 1)
+		before := s.JournalEntriesVisited()
+		v, ok, err := s.RowAt(key, 15)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte{10}, v, "epoch %d", epoch)
+		require.LessOrEqual(t, s.JournalEntriesVisited()-before, walkBound(key),
+			"epoch %d", epoch)
+		v, ok, err = s.RowAt(key, 25)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte{20}, v)
+	}
+	// A row of the dense slot itself did not exist before it.
+	_, ok, err := s.RowAt(denseEpochRowKey(9, denseRows-1), 15)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+// A range tombstone inside a dense slot still covers the rows under its
+// prefix: the seek within the slot visits each prefix of the key.
+func TestRowAtFindsATombstoneInADenseSlot(t *testing.T) {
+	t.Parallel()
+	s := denseSlotStore(t)
+	key := denseEpochRowKey(13, 2)
+	before := s.JournalEntriesVisited()
+	_, ok, err := s.RowAt(key, 15)
+	require.NoError(t, err)
+	require.False(t, ok, "the prefix was empty before slot 20")
+	require.LessOrEqual(t, s.JournalEntriesVisited()-before, walkBound(key))
+	v, ok, err := s.RowAt(key, 25)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []byte{20}, v)
+}
+
+// Reads of the rows under a prefix as of a slot before a dense slot seek
+// within it too.
+func TestPrefixReadsSeekWithinADenseSlot(t *testing.T) {
+	t.Parallel()
+	s := denseSlotStore(t)
+	for _, tc := range []struct {
+		epoch uint64
+		want  int
+	}{{12, 3}, {13, 0}, {14, 3}} {
+		prefix := badgerutxo.RewardEpochPrefix(tc.epoch)
+		before := s.JournalEntriesVisited()
+		var got int
+		require.NoError(t, s.RowsAt(prefix, 15, func(_, v []byte) error {
+			require.Equal(t, []byte{10}, v)
+			got++
+			return nil
+		}))
+		require.Equal(t, tc.want, got, "epoch %d", tc.epoch)
+		require.LessOrEqual(t, s.JournalEntriesVisited()-before,
+			walkBound(prefix), "rows of epoch %d", tc.epoch)
+
+		before = s.JournalEntriesVisited()
+		keys, err := s.RowKeysChangedAfter(prefix, 15)
+		require.NoError(t, err)
+		require.Len(t, keys, 3, "epoch %d", tc.epoch)
+		require.LessOrEqual(t, s.JournalEntriesVisited()-before,
+			walkBound(prefix), "changed keys of epoch %d", tc.epoch)
+	}
+}
+
