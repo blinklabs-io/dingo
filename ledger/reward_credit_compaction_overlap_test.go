@@ -360,3 +360,101 @@ func TestBlockWithdrawalWaitsForARewardCreditCompactionTransaction(
 	require.False(t, overlapped,
 		"a block transaction opened while a compaction transaction was open")
 }
+
+// Close waits for the compaction job after a bounded wait for block apply. A
+// fold that waited on a block's transaction without regard to the ledger
+// closing would make Close wait for a block that outlived that bound.
+func TestClosingTheLedgerEndsACompactionWaitingForBlockApply(t *testing.T) {
+	t.Parallel()
+	f := agedCreditedRound(t)
+	ls := f.ls
+	due := unfoldedCreditCount(t, f)
+	require.Positive(t, due, "control: the fixture has credits to fold")
+	ls.publishCtx, ls.publishCancel = context.WithCancel(context.Background())
+
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(ls.transactionEventMutex.Unlock) }
+	closed := make(chan error, 1)
+	finished := make(chan struct{})
+	// A failing test must let the fold and Close end before the fixture
+	// closes the database under them.
+	defer func() {
+		unlock()
+		<-finished
+	}()
+
+	// A block's transaction that stays open through Close.
+	ls.transactionEventMutex.Lock()
+	// The fold is tracked as queueRewardCreditCompaction tracks its job,
+	// without the job's check of the closed flag before its first fold.
+	ls.rewardCreditCompactionWG.Go(func() {
+		_, _ = ls.compactRewardCreditChunk(
+			context.Background(), rewardCreditCompactionChunk,
+		)
+	})
+	go func() {
+		defer close(finished)
+		closed <- ls.Close()
+	}()
+	require.NoError(t, testutil.RequireReceive(
+		t, closed, testutil.AsyncWait,
+		"Close waited for a fold that was waiting for an open block transaction",
+	))
+	unlock()
+	require.Equal(t, due, unfoldedCreditCount(t, f),
+		"a fold that gave up its wait wrote nothing")
+}
+
+// A reward or ratification writer holds rewardPrecomputeWriteMu across its
+// transaction. A fold waiting for it must not hold block apply off meanwhile.
+func TestBlockApplyRunsWhileCompactionWaitsForARewardWriter(t *testing.T) {
+	t.Parallel()
+	f := agedCreditedRound(t)
+	ls := f.ls
+	ctx := context.Background()
+
+	var writerOnce, blockOnce sync.Once
+	writerDone := func() { writerOnce.Do(ls.rewardPrecomputeWriteMu.Unlock) }
+	compacted := make(chan error, 1)
+	finished := make(chan struct{})
+	locked := make(chan struct{})
+	locking := false
+	// A failing test must let compaction and the block's lock end before the
+	// fixture closes the database under them.
+	defer func() {
+		writerDone()
+		<-finished
+		if locking {
+			<-locked
+			blockOnce.Do(ls.transactionEventMutex.Unlock)
+		}
+	}()
+
+	ls.rewardPrecomputeWriteMu.Lock()
+	go func() {
+		defer close(finished)
+		compacted <- ls.compactRewardCreditRounds(ctx)
+	}()
+	testutil.RequireNoReceive(t, compacted, compactionOverlapWait,
+		"compaction ran beside a reward writer")
+
+	locking = true
+	go func() {
+		ls.transactionEventMutex.Lock()
+		close(locked)
+	}()
+	testutil.RequireReceive(t, locked, testutil.AsyncWait,
+		"a block queued behind a fold waiting for a reward writer")
+	require.Positive(t, unfoldedCreditCount(t, f),
+		"nothing folded while the writer and then the block ran")
+
+	// The fold still runs once both are done, whichever ends first.
+	writerDone()
+	blockOnce.Do(ls.transactionEventMutex.Unlock)
+	require.NoError(t, testutil.RequireReceive(
+		t, compacted, testutil.AsyncWait,
+		"compaction did not run once the writer and the block ended",
+	))
+	require.Zero(t, unfoldedCreditCount(t, f),
+		"compaction folded every due credit")
+}
