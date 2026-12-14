@@ -543,6 +543,10 @@ func (b *Blockfrost) handleAsset(
 	policyID, assetName, err := parseAssetIdentifier(
 		r.PathValue("asset"),
 	)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return
+	}
 	if err != nil {
 		writeError(
 			w,
@@ -609,6 +613,10 @@ func (b *Blockfrost) handleAssetAddresses(
 	policyID, assetName, err := parseAssetIdentifier(
 		r.PathValue("asset"),
 	)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return
+	}
 	if err != nil {
 		writeError(
 			w,
@@ -1957,6 +1965,10 @@ func parseTransactionHashOrWriteError(
 		)
 		return nil, false
 	}
+	if hasUpperCaseHex(r.PathValue("hash")) {
+		writeComponentNotFound(w)
+		return nil, false
+	}
 	return hash, true
 }
 
@@ -2016,6 +2028,9 @@ func parseAssetIdentifier(
 	assetName, err := hex.DecodeString(assetNameHex)
 	if err != nil {
 		return "", nil, err
+	}
+	if hasUpperCaseHex(asset) {
+		return "", nil, errUpperCaseHex
 	}
 	return policyID, assetName, nil
 }

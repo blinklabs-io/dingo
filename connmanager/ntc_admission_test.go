@@ -157,11 +157,57 @@ func requireTrustedNtCAdmissionCount(
 	}, 2*time.Second, time.Millisecond, "unexpected trusted NtC admission count")
 }
 
-func TestTrustedLocalNtCIdleAfterHandshakeReleasesAdmissionSlot(t *testing.T) {
-	t.Parallel()
+// heldNtCListener holds a trusted NtC activity on every accepted connection
+// before the manager sees it, so the idle deadline cannot arm until the test
+// releases the activity.
+type heldNtCListener struct {
+	net.Listener
+	manager  atomic.Pointer[ConnectionManager]
+	releases chan func()
+}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+type fixedAddrConn struct {
+	net.Conn
+	local  net.Addr
+	remote net.Addr
+}
+
+func (c *fixedAddrConn) LocalAddr() net.Addr  { return c.local }
+func (c *fixedAddrConn) RemoteAddr() net.Addr { return c.remote }
+func (c *fixedAddrConn) Unwrap() net.Conn     { return c.Conn }
+
+func (l *heldNtCListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	held := &fixedAddrConn{
+		Conn:   conn,
+		local:  conn.LocalAddr(),
+		remote: conn.RemoteAddr(),
+	}
+	if manager := l.manager.Load(); manager != nil {
+		l.releases <- manager.BeginTrustedNtCOneWayActivity(
+			ouroboros.ConnectionId{
+				LocalAddr:  held.local,
+				RemoteAddr: held.remote,
+			},
+			0,
+		)
+	}
+	return held, nil
+}
+
+func startHeldTrustedNtCManager(
+	t *testing.T,
+) (*ConnectionManager, *heldNtCListener) {
+	t.Helper()
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	listener := &heldNtCListener{
+		Listener: inner,
+		releases: make(chan func(), 1),
+	}
 	t.Cleanup(func() { _ = listener.Close() })
 	manager := startNtCAdmissionManager(t, ConnectionManagerConfig{
 		MaxTrustedLocalNtCConns: 1,
@@ -176,13 +222,86 @@ func TestTrustedLocalNtCIdleAfterHandshakeReleasesAdmissionSlot(t *testing.T) {
 			},
 		}},
 	})
+	listener.manager.Store(manager)
+	return manager, listener
+}
 
-	connectNtCAdmissionClient(t, listener)
+// connectHeldNtCAdmissionClient connects a client whose server side stays in
+// the active state until the returned function is called.
+func connectHeldNtCAdmissionClient(
+	t *testing.T,
+	listener *heldNtCListener,
+) (*ouroboros.Connection, func()) {
+	t.Helper()
+	client := connectNtCAdmissionClient(t, listener)
+	select {
+	case release := <-listener.releases:
+		var once sync.Once
+		releaseOnce := func() { once.Do(release) }
+		t.Cleanup(releaseOnce)
+		return client, releaseOnce
+	case <-time.After(2 * time.Second):
+		t.Fatal("trusted NtC connection was not accepted")
+		return nil, nil
+	}
+}
+
+// requireTrustedNtCActivityHeld waits for the listener to register the
+// trusted NtC connection, then requires that its registered activity is still
+// active and that no idle deadline is armed on it. Registration arms the
+// deadline unless an activity is active, so this fails, rather than racing the
+// idle timer, when the hold is not in force.
+func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
+	t.Helper()
+	var active int
+	var deadline time.Time
+	require.Eventually(t, func() bool {
+		manager.trustedNtCActivityMutex.Lock()
+		defer manager.trustedNtCActivityMutex.Unlock()
+		if len(manager.trustedNtCActivityOwners) != 1 {
+			return false
+		}
+		for connID := range manager.trustedNtCActivityOwners {
+			activity := manager.trustedNtCActivities[connID]
+			if activity == nil {
+				return false
+			}
+			activity.mu.Lock()
+			defer activity.mu.Unlock()
+			if activity.conn == nil {
+				return false
+			}
+			active = activity.active
+			activity.conn.mu.Lock()
+			deadline = activity.conn.deadline
+			activity.conn.mu.Unlock()
+		}
+		return true
+	}, 2*time.Second, 5*time.Millisecond,
+		"trusted NtC connection was not registered")
+	require.Positive(t, active, "registered trusted NtC activity is not held")
+	require.True(
+		t,
+		deadline.IsZero(),
+		"idle deadline armed while trusted NtC activity is held",
+	)
+}
+
+func TestTrustedLocalNtCIdleAfterHandshakeReleasesAdmissionSlot(t *testing.T) {
+	t.Parallel()
+
+	manager, listener := startHeldTrustedNtCManager(t)
+
+	_, release := connectHeldNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
+	release()
 	requireTrustedNtCAdmissionCount(t, manager, 0)
 
-	connectNtCAdmissionClient(t, listener)
+	_, release = connectHeldNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
+	release()
 }
 
 func TestTrustedLocalNtCIdleAfterProtocolActivityReleasesAdmissionSlot(
@@ -190,30 +309,19 @@ func TestTrustedLocalNtCIdleAfterProtocolActivityReleasesAdmissionSlot(
 ) {
 	t.Parallel()
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-	manager := startNtCAdmissionManager(t, ConnectionManagerConfig{
-		MaxTrustedLocalNtCConns: 1,
-		TrustedNtCIdleTimeout:   50 * time.Millisecond,
-		Listeners: []ListenerConfig{{
-			Listener:     listener,
-			UseNtC:       true,
-			TrustedLocal: true,
-			ConnectionOpts: []ouroboros.ConnectionOptionFunc{
-				ouroboros.WithNetworkMagic(1),
-				ouroboros.WithMuxerSegmentReadTimeout(0),
-			},
-		}},
-	})
+	manager, listener := startHeldTrustedNtCManager(t)
 
-	client := connectNtCAdmissionClient(t, listener)
-	requireTrustedNtCAdmissionCount(t, manager, 1)
+	client, release := connectHeldNtCAdmissionClient(t, listener)
 	require.NoError(t, client.LocalTxSubmission().Client.Stop(t.Context()))
+	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
+	release()
 	requireTrustedNtCAdmissionCount(t, manager, 0)
 
-	connectNtCAdmissionClient(t, listener)
+	_, release = connectHeldNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
+	release()
 }
 
 func TestTrustedNtCLateActivityDoesNotRecreateClosedEntry(t *testing.T) {

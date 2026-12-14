@@ -47,9 +47,19 @@ func rewardOutputRef(o *models.RewardAccountOutput) badgerutxo.RewardOutputKey {
 
 // rewardRows converts a commit's reward output, round and post-snapshot
 // credit changes to journaled rows, in order.
+//
+// An epoch's outputs are saved at the slot they were captured at, the epoch
+// boundary, all of them at once. Rather than a journal entry for each of its
+// epoch index rows, the first save of an epoch puts a range tombstone on the
+// epoch's index prefix at that slot, and each index row changed at the
+// tombstone's slot takes no entry of its own. The store writes the tombstone
+// only for a prefix that holds no row yet, and skips a row's entry only where
+// the tombstone is, so a save over rows from another slot journals each row.
 func rewardRows(lc ledger.LedgerChanges) ([]badgerutxo.RowPut, error) {
 	out := make([]badgerutxo.RowPut, 0,
 		2*len(lc.RewardOutputs)+len(lc.RewardRounds)+len(lc.PostSnapshotCredits))
+	type epochAt struct{ epoch, slot uint64 }
+	tombstoned := map[epochAt]bool{}
 	for i := range lc.RewardOutputs {
 		c := &lc.RewardOutputs[i]
 		if c.Kind == ledger.RewardOutputWipe {
@@ -69,8 +79,17 @@ func rewardRows(lc ledger.LedgerChanges) ([]badgerutxo.RowPut, error) {
 		primary := badgerutxo.RowPut{
 			Slot: c.Slot, Key: badgerutxo.RewardOutputRowKey(ref),
 		}
+		epochPrefix := badgerutxo.RewardEpochPrefix(ref.Epoch)
 		index := badgerutxo.RowPut{
 			Slot: c.Slot, Key: badgerutxo.RewardEpochRowKey(ref),
+			UnlessTombstoned: epochPrefix,
+		}
+		if at := (epochAt{ref.Epoch, c.Slot}); c.Kind == ledger.RewardOutputPut &&
+			!tombstoned[at] {
+			tombstoned[at] = true
+			out = append(out, badgerutxo.RowPut{
+				Slot: c.Slot, Key: epochPrefix, TombstoneIfEmpty: true,
+			})
 		}
 		if c.Kind == ledger.RewardOutputDelete {
 			primary.Delete, index.Delete = true, true

@@ -170,6 +170,10 @@ func parseAssetOrWriteError(
 	asset string,
 ) (string, []byte, bool) {
 	policyID, assetName, err := parseAssetIdentifier(asset)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return "", nil, false
+	}
 	if err != nil {
 		writeError(
 			w,

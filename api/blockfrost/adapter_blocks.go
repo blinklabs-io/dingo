@@ -22,7 +22,6 @@ import (
 	"math"
 	"math/big"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -431,10 +430,12 @@ func (a *NodeAdapter) isChainFirstBlock(block models.Block) bool {
 
 // isGenesisHash reports whether id names the genesis pseudo-block by hash. No
 // stored block carries the Byron genesis hash, but db-sync stores the
-// pseudo-block under it and Blockfrost serves it by that hash.
+// pseudo-block under it and Blockfrost serves it by that hash. The match is
+// exact: the API is case sensitive with lower-case hex, so the hash in upper
+// or mixed case must fall through to resolveBlock and be not found.
 func (a *NodeAdapter) isGenesisHash(id string) bool {
 	hash := a.byronGenesisHash()
-	return len(id) == 64 && hash != "" && strings.EqualFold(id, hash)
+	return len(id) == 64 && hash != "" && id == hash
 }
 
 // genesisBlockByHash returns the genesis pseudo-block, linked to the chain's

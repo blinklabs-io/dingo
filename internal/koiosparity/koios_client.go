@@ -460,6 +460,10 @@ type KoiosClient struct {
 	koios408InitialBackoff time.Duration
 	koios408MaxBackoff     time.Duration
 
+	// sleep, when non-nil, replaces waitCtx for retry delays so tests can
+	// observe the requested delay without waiting.
+	sleep func(ctx context.Context, d time.Duration) error
+
 	// txInfoBatchSize and txInfoConcurrency are SetTxInfoLimits' values;
 	// zero means the package default.
 	txInfoBatchSize   int
@@ -932,6 +936,15 @@ func retryAfterDelay(resp *http.Response) time.Duration {
 	return koiosBurstCooldown
 }
 
+// wait blocks for a retry delay through the client's sleep seam, defaulting
+// to waitCtx.
+func (k *KoiosClient) wait(ctx context.Context, d time.Duration) error {
+	if k.sleep != nil {
+		return k.sleep(ctx, d)
+	}
+	return waitCtx(ctx, d)
+}
+
 func waitCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil
@@ -1063,7 +1076,7 @@ func (k *KoiosClient) getAttempts(
 	// by ctx cancellation — either way, the caller should return it as-is.
 	retryOrFail := func(attempt int, delay time.Duration, failFmt string, failArgs ...any) error {
 		if attempt < koiosMaxRetries-1 {
-			return waitCtx(ctx, delay)
+			return k.wait(ctx, delay)
 		}
 		return fmt.Errorf(failFmt, failArgs...)
 	}
@@ -1205,7 +1218,7 @@ func (k *KoiosClient) getAttempts(
 					"max_retries", k.koios408MaxRetries,
 					"backoff", delay,
 				)
-				if err := waitCtx(ctx, delay); err != nil {
+				if err := k.wait(ctx, delay); err != nil {
 					return nil, err
 				}
 				timeoutAttempt++
@@ -1286,7 +1299,7 @@ func (k *KoiosClient) postAttempts(
 	// See get()'s identical helper for the meaning of retryOrFail's return.
 	retryOrFail := func(attempt int, delay time.Duration, failFmt string, failArgs ...any) error {
 		if attempt < koiosMaxRetries-1 {
-			return waitCtx(ctx, delay)
+			return k.wait(ctx, delay)
 		}
 		return fmt.Errorf(failFmt, failArgs...)
 	}
@@ -1409,7 +1422,7 @@ func (k *KoiosClient) postAttempts(
 					"max_retries", k.koios408MaxRetries,
 					"backoff", delay,
 				)
-				if err := waitCtx(ctx, delay); err != nil {
+				if err := k.wait(ctx, delay); err != nil {
 					return nil, err
 				}
 				timeoutAttempt++

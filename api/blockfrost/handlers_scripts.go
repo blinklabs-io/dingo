@@ -26,15 +26,15 @@ const (
 )
 
 // decodeHashOrWriteError decodes a script or datum hash path value. Blockfrost
-// does not validate these: a value that is not a hash names nothing, so it is
-// not found rather than malformed.
+// does not validate these: a value that is not a lower-case hash names
+// nothing, so it is not found rather than malformed.
 func decodeHashOrWriteError(
 	w http.ResponseWriter,
 	value string,
 	hexLen int,
 ) ([]byte, bool) {
 	hash, err := hex.DecodeString(value)
-	if err != nil || len(value) != hexLen {
+	if err != nil || len(value) != hexLen || hasUpperCaseHex(value) {
 		writeError(
 			w,
 			http.StatusNotFound,

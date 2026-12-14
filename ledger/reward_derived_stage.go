@@ -281,6 +281,17 @@ func (s stagingLedgerDB) claimUnfoldedFromSet(
 	epoch uint64,
 	limit int,
 ) ([]*models.RewardAccountOutput, error) {
+	return s.claimUnfoldedFromSetAt(txn, epoch, limit, 0)
+}
+
+// claimUnfoldedFromSetAt is claimUnfoldedFromSet with the folds journaled at
+// slot, or at each round's boundary slot when slot is 0.
+func (s stagingLedgerDB) claimUnfoldedFromSetAt(
+	txn ledgerdb.Txn,
+	epoch uint64,
+	limit int,
+	slot uint64,
+) ([]*models.RewardAccountOutput, error) {
 	r, err := s.rewardOutputsServed(txn)
 	if err != nil {
 		return nil, err
@@ -310,7 +321,7 @@ func (s stagingLedgerDB) claimUnfoldedFromSet(
 			}
 		}
 	}
-	s.ls.stageRewardFolds(txn, out, 0)
+	s.ls.stageRewardFolds(txn, out, slot)
 	return out, nil
 }
 
