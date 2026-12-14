@@ -441,6 +441,14 @@ func (a *NodeAdapter) resolveBlock(
 				ErrInvalidBlockID,
 			)
 		}
+		if hasUpperCaseHex(id) {
+			return models.Block{}, fmt.Errorf(
+				"block %s: %w: %w",
+				id,
+				ErrBlockNotFound,
+				errUpperCaseHex,
+			)
+		}
 		block, err := a.ledgerState.BlockByHash(ctx, hash)
 		if err != nil {
 			if errors.Is(err, models.ErrBlockNotFound) {

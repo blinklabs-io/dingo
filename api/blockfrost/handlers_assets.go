@@ -125,6 +125,10 @@ func (b *Blockfrost) handleAssetsByPolicy(
 		)
 		return
 	}
+	if hasUpperCaseHex(policyID) {
+		writeComponentNotFound(w)
+		return
+	}
 	params, ok := parsePaginationOrWriteError(w, r)
 	if !ok {
 		return
