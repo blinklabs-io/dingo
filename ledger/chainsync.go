@@ -7970,10 +7970,16 @@ func (ls *LedgerState) startQueuedBlockfetchLockedWithWaitSignal(
 	)
 	if err != nil {
 		ls.chainsyncBlockfetchMutex.Lock()
-		if connIdKey(ls.blockfetchDiscardConnId) != "" &&
-			sameConnectionId(ls.blockfetchDiscardConnId, connId) {
-			ls.blockfetchDiscardConnId = ouroboros.ConnectionId{}
-			ls.blockfetchDiscardBatchesRemaining = 0
+		// If a restart latched this unsent request, then drain its one count
+		// here, so that the replacement batch is not dropped waiting for a
+		// terminal event that never comes. Any other count belongs to an
+		// earlier abandoned request whose late events must still be dropped.
+		if ls.failedSendLatchedLocked(connId, primaryRequestDone, batchReadyChan) {
+			ls.blockfetchDiscardBatchesRemaining--
+			if ls.blockfetchDiscardBatchesRemaining <= 0 {
+				ls.blockfetchDiscardConnId = ouroboros.ConnectionId{}
+				ls.blockfetchDiscardBatchesRemaining = 0
+			}
 		}
 		ls.endBlockfetchRequestLocked(connId, primaryRequestDone)
 		if ls.blockfetchPrimaryRequestGeneration == primaryRequestGeneration {
