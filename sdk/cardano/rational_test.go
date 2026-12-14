@@ -45,6 +45,11 @@ func negBignumOf(n int) []byte {
 	return out
 }
 
+// selfDescribe prefixes item with the self-describe tag.
+func selfDescribe(item []byte) []byte {
+	return append([]byte{0xd9, 0xd9, 0xf7}, item...)
+}
+
 func rationalFrom(numerator, denominator []byte) []byte {
 	out := []byte{0xd8, 0x1e, 0x82}
 	out = append(out, numerator...)
@@ -114,6 +119,18 @@ func TestRejectOversizedRationals(t *testing.T) {
 		{"small rational inside a tag-24 byte string", nestInTx(wrap24(rationalFrom(small, []byte{0x05}))), false},
 		{"oversized rational inside a tag-24 byte string", nestInTx(wrap24(rationalFrom(small, pastLimit))), true},
 		{"tag-24 wrapper with malformed content", nestInTx(wrap24([]byte{0x82, 0x01})), false},
+		{"oversized numerator under self-describe", rationalFrom(selfDescribe(pastLimit), small), true},
+		{"oversized denominator under self-describe", rationalFrom(small, selfDescribe(pastLimit)), true},
+		{"oversized negative bignum under self-describe", rationalFrom(selfDescribe(negBignumOf(9)), small), true},
+		{"oversized indefinite bignum under self-describe", rationalFrom(selfDescribe(chunkedBignum), small), true},
+		{"oversized bignum under stacked self-describe", rationalFrom(selfDescribe(selfDescribe(pastLimit)), small), true},
+		{"oversized rational under self-describe inside tag-24", nestInTx(wrap24(rationalFrom(small, selfDescribe(pastLimit)))), true},
+		{"oversized rational under self-describe in an indefinite array", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01}, selfDescribe(pastLimit)...), 0xff), true},
+		{"bignum at the limit under self-describe", rationalFrom(selfDescribe(atLimit), small), false},
+		{"padded bignum under self-describe", rationalFrom(selfDescribe(padded), small), false},
+		{"small integer under self-describe", rationalFrom(selfDescribe(small), small), false},
+		{"wide bignum under self-describe outside a rational", nestInTx(selfDescribe(bignumOf(200))), false},
+		{"oversized bignum in a third item of an indefinite array", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01, 0x01}, pastLimit...), 0xff), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -190,5 +207,62 @@ func TestRejectOversizedRationalsThroughDeepNesting(t *testing.T) {
 				t.Fatalf("error = %v; want errOversizedRational", err)
 			}
 		})
+	}
+}
+
+// The decoder strips self-describe tags from a rational's components, so a
+// wide magnitude hidden under one is a real rational that the scan must
+// refuse. The decoder is the oracle that these inputs are otherwise valid.
+func TestSelfDescribeComponentsDecode(t *testing.T) {
+	t.Parallel()
+	for name, data := range map[string][]byte{
+		"numerator":   rationalFrom(selfDescribe(bignumOf(word64Bytes+1)), []byte{0x01}),
+		"denominator": rationalFrom([]byte{0x01}, selfDescribe(bignumOf(word64Bytes+1))),
+		"stacked":     rationalFrom(selfDescribe(selfDescribe(bignumOf(word64Bytes+1))), []byte{0x01}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var r cbor.Rat
+			if _, err := cbor.Decode(data, &r); err != nil {
+				t.Fatalf("decode error = %v; want the decoder to accept it", err)
+			}
+		})
+	}
+}
+
+// nestedRationals builds depth levels of an indefinite array that a rational
+// scan reads as a two-item rational plus one extra item, each level holding
+// the one below as its first component. The innermost item is an
+// indefinite-length tag-24 wrapper, which the scan allocates for on every
+// visit, so allocations count visits.
+func nestedRationals(depth int) []byte {
+	out := []byte{0xd8, 0x18, 0x5f, 0x41, 0x01, 0xff}
+	for range depth {
+		next := []byte{0xd8, 0x1e, 0x9f}
+		next = append(next, out...)
+		out = append(next, 0x01, 0x01, 0xff)
+	}
+	return out
+}
+
+// Not t.Parallel: testing.AllocsPerRun is a process-wide measurement.
+func TestRejectOversizedRationalsVisitsEachItemOnce(t *testing.T) {
+	counts := map[int]float64{}
+	for _, depth := range []int{8, 16} {
+		data := nestedRationals(depth)
+		counts[depth] = testing.AllocsPerRun(1, func() {
+			if err := rejectOversizedRationals(data, word64Bytes); err != nil {
+				t.Fatalf("error = %v; want nil", err)
+			}
+		})
+	}
+	// Doubling the depth must roughly double the work. A scan that starts
+	// over on each level multiplies it by 2^8.
+	if counts[16] > 3*counts[8] {
+		t.Fatalf(
+			"allocations at depth 16 = %v, at depth 8 = %v; want linear growth",
+			counts[16],
+			counts[8],
+		)
 	}
 }
