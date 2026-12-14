@@ -306,24 +306,33 @@ func (ls *LedgerState) rewardCreditRoundDue(ctx context.Context) (bool, error) {
 // anything waits in stays the one a rollback uses: transactionEventMutex,
 // then rewardPrecomputeWriteMu.
 //
-// ok is false when the ledger began to close while a block's transaction
-// was still open; the caller must not fold.
+// ok is false when the ledger began to close before the fold held both
+// locks; the caller must not fold. Close waits for the job, which checks the
+// closed flag only between folds, so a fold that waited out a block or a
+// reward writer while Close began does not start another transaction.
 func (ls *LedgerState) lockRewardCreditFold() (release func(), ok bool) {
 	release = func() {
 		ls.rewardPrecomputeWriteMu.Unlock()
 		ls.transactionEventMutex.Unlock()
+	}
+	held := func() (func(), bool) {
+		if ls.closed.Load() {
+			release()
+			return nil, false
+		}
+		return release, true
 	}
 	for {
 		if !ls.lockTransactionEventsUntilClosed() {
 			return nil, false
 		}
 		if ls.rewardPrecomputeWriteMu.TryLock() {
-			return release, true
+			return held()
 		}
 		ls.transactionEventMutex.Unlock()
 		ls.rewardPrecomputeWriteMu.Lock()
 		if ls.transactionEventMutex.TryLock() {
-			return release, true
+			return held()
 		}
 		ls.rewardPrecomputeWriteMu.Unlock()
 	}
