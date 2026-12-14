@@ -3185,6 +3185,17 @@ type MetadataStore interface {
 		txn types.Txn,
 	) ([]models.AssetMintBurn, error)
 
+	// GetAssetLatestMintTxWithMetadataLabel returns the hash of the latest
+	// transaction, in chain order, that mints a positive quantity of the
+	// asset and carries the given metadata label, or nil if there is none.
+	// API storage mode only, like GetAssetMintBurnHistory.
+	GetAssetLatestMintTxWithMetadataLabel(
+		policyID lcommon.Blake2b224,
+		assetName []byte,
+		label uint64,
+		txn types.Txn,
+	) ([]byte, error)
+
 	// CountAssetMintBurnHistory returns the number of mint and burn events
 	// of one asset. API storage mode only: core mode records none and
 	// returns zero.
