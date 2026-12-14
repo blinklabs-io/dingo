@@ -682,7 +682,7 @@ func (s *Store) RowsAtPrefixes(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			err := rowsWithJournal(txn, p, nil, nil, journals[i],
+			err := s.rowsWithJournal(txn, p, nil, nil, journals[i],
 				func(k, v []byte) error { return fn(i, k, v) })
 			if err != nil {
 				return err
@@ -705,41 +705,56 @@ func (s *Store) rowsAt(
 	if err != nil {
 		return err
 	}
-	return rowsWithJournal(txn, prefix, from, to, j, fn)
+	return s.rowsWithJournal(txn, prefix, from, to, j, fn)
 }
 
-// rowsWithJournal is rowsAt with the journal after the slot already read.
-func rowsWithJournal(
+// rowsWithJournal is rowsAt with the journal after the slot already read. It
+// merges the rows the journal restores into the walk of the current ones, so
+// fn sees each row as the walk reaches it and an error from fn ends the read
+// there.
+func (s *Store) rowsWithJournal(
 	txn *badger.Txn,
 	prefix, from, to []byte,
 	j journalAfter,
 	fn func(k, v []byte) error,
 ) error {
-	type row struct{ k, v []byte }
-	rows := make([]row, 0, len(j.restored))
-	err := eachBetween(txn, prefix, from, to, func(k, v []byte) error {
-		if _, ok := j.restored[string(k)]; !ok && !j.tombstoned(k) {
-			rows = append(rows, row{k, v})
+	restored := make([]string, 0, len(j.restored))
+	for k, b := range j.restored {
+		if !b.present || j.tombstoned([]byte(k)) ||
+			(from != nil && k < string(from)) ||
+			(to != nil && k >= string(to)) {
+			continue
+		}
+		restored = append(restored, k)
+	}
+	slices.Sort(restored)
+	// restoredBelow calls fn with the restored rows not yet passed whose
+	// keys are below bound, or with all of them when bound is nil.
+	restoredBelow := func(bound []byte) error {
+		for len(restored) > 0 &&
+			(bound == nil || restored[0] < string(bound)) {
+			k := restored[0]
+			restored = restored[1:]
+			if err := fn([]byte(k), j.restored[k].v); err != nil {
+				return err
+			}
 		}
 		return nil
+	}
+	err := eachBetween(txn, prefix, from, to, func(k, v []byte) error {
+		s.rangeRowsVisited.Add(1)
+		if _, ok := j.restored[string(k)]; ok || j.tombstoned(k) {
+			return nil
+		}
+		if err := restoredBelow(k); err != nil {
+			return err
+		}
+		return fn(k, v)
 	})
 	if err != nil {
 		return err
 	}
-	for k, b := range j.restored {
-		if b.present && !j.tombstoned([]byte(k)) {
-			rows = append(rows, row{[]byte(k), b.v})
-		}
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		return bytes.Compare(rows[i].k, rows[j].k) < 0
-	})
-	for _, r := range rows {
-		if err := fn(r.k, r.v); err != nil {
-			return err
-		}
-	}
-	return nil
+	return restoredBelow(nil)
 }
 
 // eachRowAt is rowsAt over every row under prefix without the key order: it

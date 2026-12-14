@@ -361,18 +361,7 @@ func (s *Set) RewardOutputEpochs(ceiling *uint64) ([]uint64, error) {
 	if ceiling == nil {
 		return s.store.RewardEpochs()
 	}
-	var out []uint64
-	err := s.eachRewardRow([]byte{badgerutxo.RewardEpochTag}, ceiling, func(k, _ []byte) error {
-		ref, err := badgerutxo.DecodeRewardEpochRowKey(k)
-		if err != nil {
-			return err
-		}
-		if n := len(out); n == 0 || out[n-1] != ref.Epoch {
-			out = append(out, ref.Epoch)
-		}
-		return nil
-	})
-	return out, err
+	return s.store.RewardEpochsAt(*ceiling)
 }
 
 var errStopRewardScan = errors.New("utxoset: stop reward scan")
