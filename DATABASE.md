@@ -9881,9 +9881,13 @@ of one `AddAccountRewardByCredential` call per credit, in order: a credit whose
 row exists is skipped, a repeated credit in the batch counts once, every other
 credit is journaled and added to its account's `reward`, and each credited
 credential's `reward_live_stake` row is refreshed. Credits run in batches of
-200: one `tx_hash IN (...)` lookup of existing journal rows, one
-`staking_key IN (...)` lookup per credential tag of the active accounts, one
-multi-row journal insert, then one account update, one read of the stored
+200. On SQLite and PostgreSQL a batch reads the active accounts with one
+`staking_key IN (...)` lookup per credential tag, then one multi-row journal
+insert with `ON CONFLICT DO NOTHING RETURNING` reports the credits not yet
+journaled, and only those are credited. When an account is missing or a
+balance could overflow, and always on MySQL, the batch first looks up the
+existing journal rows by complete key, then the accounts of the remaining
+credits, then inserts. Either way it continues with one account update, one read of the stored
 live-stake rows per credential tag and one multi-row upsert of the refreshed
 rows, with the `pool_live_stake` and `drep_voting_power` differences of all
 the batches written once per call. A missing or inactive account fails the batch with
