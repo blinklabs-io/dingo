@@ -136,3 +136,30 @@ func TestRewardCreditBatchSkipsAppliedCreditOfInactiveAccount(t *testing.T) {
 	require.Equal(t, uint64(9), rewardOf(t, store, keys[1]))
 	require.Equal(t, 2, journalRows(t, store))
 }
+
+// Removing claimed credits from their pools reads the credentials' pools
+// together, not one query per credential.
+func TestClaimedPendingRewardReadsPoolsTogether(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	keys := seedCreditedAccounts(t, store, 4, "1000", true)
+	claimed := make([]*models.RewardAccountOutput, 0, len(keys))
+	for _, key := range keys {
+		claimed = append(claimed, &models.RewardAccountOutput{
+			StakingKey: key, Amount: 3,
+		})
+	}
+
+	var statements []string
+	db := statementLogQueryer{queryer: fx(store), statements: &statements}
+	require.NoError(t, store.removeClaimedPendingReward(
+		context.Background(), db, claimed,
+	))
+	reads := 0
+	for _, statement := range statements {
+		if strings.Contains(statement, "FROM reward_live_stake") {
+			reads++
+		}
+	}
+	require.Equal(t, 1, reads)
+}
