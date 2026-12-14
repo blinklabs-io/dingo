@@ -470,14 +470,16 @@ func TestGetRetriesBurst429HonoringRetryAfter(t *testing.T) {
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	start := time.Now()
+	var delays []time.Duration
+	k.sleep = func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
-	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.EqualValues(t, 2, attempts.Load())
-	// Must have waited at least the Retry-After second (not the old 2s keyed backoff).
-	require.GreaterOrEqual(t, elapsed, time.Second)
+	require.Equal(t, []time.Duration{time.Second}, delays)
 }
 
 func TestRetryAfterDelayFallsBackToBurstCooldown(t *testing.T) {

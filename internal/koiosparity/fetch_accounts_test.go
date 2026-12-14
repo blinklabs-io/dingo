@@ -1111,6 +1111,8 @@ func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 		baseURL: srv.URL,
 		http:    &http.Client{Timeout: 100 * time.Millisecond},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
+		// Retry delays (the 429 Retry-After) are not waited for real.
+		sleep: func(context.Context, time.Duration) error { return nil },
 	}
 
 	// First run: timeout/truncated/outage chunks fail; rate-limit recovers
