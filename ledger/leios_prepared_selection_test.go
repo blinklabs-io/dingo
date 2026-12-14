@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 
+	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/forging"
@@ -897,4 +898,138 @@ func TestParallelLeiosSelectionRejectsAnotherProvidersToken(t *testing.T) {
 	require.ErrorContains(t, err, "invalid prepared Leios transaction token")
 	require.Nil(t, receipt)
 	f.requireEndorserEffects(false)
+}
+
+// Under a certified closure the receipt never accepts an endorser block the
+// full validation path rejects. The closure's transaction spends the first
+// funded input; a mempool transaction spending the same input is valid on the
+// parent state, so only the closure's consumed inputs keep it out of the
+// selection, and a header carrying it falls back to full validation.
+func TestPreparedLeiosReceiptUnderClosureNeverExceedsFullValidation(
+	t *testing.T,
+) {
+	t.Parallel()
+	closureInput := []any{
+		bytes.Repeat([]byte{0x10}, lcommon.Blake2b256Size),
+		uint64(0),
+	}
+	conflictFields := pathDeposits(map[cbor.ByteString]uint64{
+		pathKeyAccount(0x42): leiosCertApplyDeposit,
+	})
+	conflictFields[0] = []any{closureInput}
+	f := newLeiosCertApplyFixtureWithTransactions(
+		t,
+		[]pathAccount{{key: 0x42, reward: leiosCertApplyInitialReward}},
+		0x42,
+		[]pathTx{
+			{},
+			{top: pathLevel{
+				fields: conflictFields,
+				funds:  leiosCertApplyDeposit,
+			}},
+			{},
+		},
+	)
+	require.Len(t, f.ebTxs, 3)
+	closureRaw, conflictRaw, independentRaw := bytes.Clone(f.ebTxs[0]),
+		bytes.Clone(f.ebTxs[1]), bytes.Clone(f.ebTxs[2])
+	closureTx, err := safedecode.DijkstraBlockTransaction(closureRaw)
+	require.NoError(t, err)
+	conflictTx, err := safedecode.DijkstraBlockTransaction(conflictRaw)
+	require.NoError(t, err)
+	require.Equal(t, closureTx.Inputs()[0], conflictTx.Inputs()[0])
+	require.NotEqual(t, closureTx.Hash(), conflictTx.Hash())
+
+	closureDigest := bytes.Repeat([]byte{0xc1}, 32)
+	withClosure := forging.WithLeiosCertifiedClosureDigest(
+		t.Context(), closureDigest,
+	)
+	var rejected []int
+	receipt, err := f.ls.WithPreparedLeiosSelection(
+		withClosure,
+		f.originHash,
+		leiosCertApplyAnnouncingSlot,
+		func(
+			validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+			_ forging.TxRefScriptSizeFunc,
+			admit func([]byte) error,
+			current func() bool,
+		) error {
+			// The forger seeds the overlay with the inputs the closure
+			// spends and never offers the closure's own transaction.
+			consumed := make(map[utxoref.Key]struct{})
+			for _, input := range closureTx.Consumed() {
+				consumed[utxoref.ForInput(input)] = struct{}{}
+			}
+			created := make(map[utxoref.Key]lcommon.Utxo)
+			for i, raw := range [][]byte{conflictRaw, independentRaw} {
+				tx, err := validate(raw, consumed, created)
+				if err != nil {
+					rejected = append(rejected, i)
+					continue
+				}
+				if err := admit(raw); err != nil {
+					return err
+				}
+				for _, input := range tx.Consumed() {
+					consumed[utxoref.ForInput(input)] = struct{}{}
+				}
+				for _, output := range tx.Produced() {
+					created[utxoref.ForUtxo(output)] = output
+				}
+			}
+			require.True(t, current())
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+	require.Equal(t, []int{0}, rejected, "the closure conflict is refused")
+
+	certifying, _ := f.block(
+		1, leiosCertApplyAnnouncingSlot, f.originHash, true, true,
+	)
+	header := certifying.Header()
+	reuse := func(txs ...[]byte) bool {
+		return ReusePreparedLeiosSelection(
+			forging.WithLeiosValidationReceipt(withClosure, receipt),
+			header,
+			f.originHash,
+			txs,
+		)
+	}
+	full := func(txs ...[]byte) error {
+		return f.ls.ValidateLeiosEndorserBlockTransactions(
+			t.Context(), header, f.originHash, txs,
+		)
+	}
+	for name, txs := range map[string][][]byte{
+		"selected":               {independentRaw},
+		"conflict":               {conflictRaw},
+		"selected then conflict": {independentRaw, conflictRaw},
+		"conflict then selected": {conflictRaw, independentRaw},
+		"closure transaction":    {closureRaw},
+		"closure and conflict":   {closureRaw, conflictRaw},
+	} {
+		if reuse(txs...) {
+			require.NoError(t, full(txs...), name)
+		}
+	}
+	require.True(t, reuse(independentRaw))
+	for _, txs := range [][][]byte{
+		{conflictRaw},
+		{independentRaw, conflictRaw},
+		{conflictRaw, independentRaw},
+		{closureRaw},
+	} {
+		require.False(t, reuse(txs...))
+	}
+	// Full validation at the parent state rejects two transactions spending
+	// one input, whichever closure the header certifies.
+	require.ErrorIs(
+		t,
+		full(closureRaw, conflictRaw),
+		ErrInvalidLeiosEndorserBlockTransactions,
+	)
+	require.NoError(t, full(independentRaw))
 }

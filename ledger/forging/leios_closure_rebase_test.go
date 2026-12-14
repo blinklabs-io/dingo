@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -555,4 +556,153 @@ func TestSelectParallelPreparedLeiosTransactionsHonoursClosure(t *testing.T) {
 	require.NotContains(t, provider.validated, fixture.mempool[0].Hash)
 	require.Equal(t, 1, provider.seededConsumed)
 	require.Equal(t, closure.digest, provider.digest)
+}
+
+// leiosBoundReceipt matches an announcement only under the certified closure
+// digest it was minted with, which is how the ledger's receipt binds one.
+type leiosBoundReceipt struct {
+	closure []byte
+}
+
+func (r *leiosBoundReceipt) MatchesLeiosAnnouncement(
+	ctx context.Context,
+	_ lcommon.BlockHeader,
+	_ []byte,
+	_ [][]byte,
+) bool {
+	return bytes.Equal(LeiosCertifiedClosureDigestFromContext(ctx), r.closure)
+}
+
+// leiosBindingProvider mints a leiosBoundReceipt under the closure digest the
+// selection context carries.
+type leiosBindingProvider struct {
+	*leiosClosureProvider
+	minted *leiosBoundReceipt
+}
+
+func (p *leiosBindingProvider) WithPreparedLeiosSelection(
+	ctx context.Context,
+	parent []byte,
+	slot uint64,
+	fn func(
+		func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		TxRefScriptSizeFunc,
+		func([]byte) error,
+		func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	if _, err := p.leiosClosureProvider.WithPreparedLeiosSelection(
+		ctx, parent, slot, fn,
+	); err != nil {
+		return nil, err
+	}
+	p.minted = &leiosBoundReceipt{
+		closure: bytes.Clone(LeiosCertifiedClosureDigestFromContext(ctx)),
+	}
+	return p.minted, nil
+}
+
+// A ranking block that certifies its parent's endorser block and announces a
+// new one hands its own announcement validator the selection receipt together
+// with the certified closure's digest, so the announcement is accepted from
+// the receipt and the full endorser-block validation is never reached.
+func TestCheckAndForgeProductionReusesReceiptForCertifyingAnnouncement(
+	t *testing.T,
+) {
+	fixture := newLeiosClosureRebaseFixture(t)
+	expectedClosure, err := newLeiosCertifiedClosure(fixture.closureRaw)
+	require.NoError(t, err)
+	creds := setupTestCredentials(t)
+	block := newForgerTestBlock(10, 2)
+	builder := &forgerTestBuilder{block: block, cbor: block.cbor}
+	broadcaster := &forgerTestBroadcaster{}
+	ebHash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x33}, 32))
+	rbHash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x44}, 32))
+	cert := &lcommon.LeiosEbCertificate{
+		SlotNo:              9,
+		EndorserBlockHash:   ebHash,
+		Signers:             []byte{0x80},
+		AggregatedSignature: make([]byte, lcommon.LeiosBlsSignatureSize),
+	}
+	provider := &leiosBindingProvider{
+		leiosClosureProvider: &leiosClosureProvider{
+			leiosOverlayValidator: fixture.validator,
+		},
+	}
+	caster := &forgerTestLeiosCaster{}
+	validations := 0
+	fullValidations := 0
+	var announcedClosure []byte
+	var announcedReceipt LeiosValidationReceipt
+	forger, err := NewBlockForger(ForgerConfig{
+		Mode:             ModeProduction,
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Credentials:      creds,
+		LeaderChecker:    forgerTestLeader{},
+		BlockBuilder:     builder,
+		BlockBroadcaster: broadcaster,
+		SlotClock: forgerTestSlotClock{
+			currentSlot:       10,
+			chainTipSlot:      9,
+			chainTipHash:      rbHash.Bytes(),
+			slotsPerKESPeriod: 100,
+		},
+		LeiosCertificateProvider: &forgerTestLeiosCerts{
+			closureTxs:   fixture.closureRaw,
+			closureTxsOK: true,
+			eligible: []LeiosCertifiedEndorserBlock{{
+				SlotNo:            9,
+				EndorserBlockHash: ebHash,
+				Certificate:       cert,
+				AnnouncingRbHash:  rbHash,
+			}},
+		},
+		LeiosCertificationTimingChecker: forgerTestCertTiming{},
+		LeiosParentAnnouncementProvider: &forgerTestLeiosParentAnnouncement{
+			rbHash: rbHash, hash: ebHash, ok: true,
+		},
+		EraParams: &mockPParamsProvider{
+			pparams: &conway.ConwayProtocolParameters{},
+		},
+		LeiosProduceChecker: &forgerTestLeiosChecker{allowed: true},
+		LeiosEBBroadcaster:  caster,
+		LeiosTxValidator:    provider,
+		// Stands in for the node's validator: a receipt that matches the
+		// announcement replaces full validation, anything else falls back.
+		LeiosAnnouncementValidator: func(
+			ctx context.Context,
+			header lcommon.BlockHeader,
+		) error {
+			validations++
+			announcedClosure = LeiosCertifiedClosureDigestFromContext(ctx)
+			announcedReceipt = LeiosValidationReceiptFromContext(ctx)
+			if announcedReceipt == nil ||
+				!announcedReceipt.MatchesLeiosAnnouncement(
+					ctx, header, header.PrevHash().Bytes(), caster.txBodies,
+				) {
+				fullValidations++
+			}
+			return nil
+		},
+		LeiosMempool: forgerTestMempoolProvider{txs: fixture.mempool},
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, forger.checkAndForgeProduction(t.Context()))
+
+	require.Same(t, cert, builder.leiosData.Certificate)
+	require.NotNil(t, builder.leiosData.Announcement)
+	require.Equal(
+		t,
+		[][]byte{blockTxFromMempool(t, fixture.unrelated.Cbor)},
+		caster.txBodies,
+	)
+	require.Equal(t, 1, provider.sessions)
+	require.Equal(t, expectedClosure.digest, provider.digest)
+	require.NotNil(t, provider.minted)
+	require.Equal(t, 1, validations)
+	require.Same(t, provider.minted, announcedReceipt)
+	require.Equal(t, expectedClosure.digest, announcedClosure)
+	require.Zero(t, fullValidations)
 }
