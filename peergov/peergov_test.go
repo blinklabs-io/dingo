@@ -8449,9 +8449,11 @@ func newInboundReplaceFixture(t *testing.T) *inboundReplaceFixture {
 	require.True(t, f.connMgr.AddConnection(
 		f.inbound, true, peerAddr.String(),
 	))
+	bus := newMockEventBus()
+	t.Cleanup(bus.Close)
 	f.pg = NewPeerGovernor(PeerGovernorConfig{
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		EventBus:     newMockEventBus(),
+		EventBus:     bus,
 		PromRegistry: prometheus.NewRegistry(),
 		ConnManager:  f.connMgr,
 	})
