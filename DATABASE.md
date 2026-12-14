@@ -4837,6 +4837,10 @@ rows uses `RowsAt`, `Store.RowsAtPrefixes` for the rows under several
 prefixes (no walk for no prefix), or `Store.AccountsAt` for every account,
 which walk it once; `Store.JournalEntriesVisited` counts the entries these
 reads and `RowKeysChangedAfter` step over.
+`RowsAt` calls back in key order as it walks the rows, so a callback that
+returns an error ends the read there; `Store.RewardEpochsAt` lists the epochs
+that have a reward output row as of a slot by reading the first row of each
+epoch and seeking to the next.
 `Store.StateReachesSlot(slot)` says whether that is exact: the UTxO journal
 reaches the slot, and `slot + 1` is at least `mjfloor`. A slot at or past the
 tip always is. The ledger checks it before and after reading, since pruning
