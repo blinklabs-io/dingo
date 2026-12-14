@@ -858,38 +858,80 @@ func (s *Store) rowsAt(
 	return s.rowsWithJournal(txn, prefix, from, to, j, fn)
 }
 
-// rowsWithJournal is rowsAt with the journal after the slot already read.
+// rowsWithJournal is rowsAt with the journal after the slot already read. It
+// merges the rows the journal restores into the walk of the current ones, so
+// fn sees each row as the walk reaches it and an error from fn ends the read
+// there.
 func (s *Store) rowsWithJournal(
 	txn *badger.Txn,
 	prefix, from, to []byte,
 	j journalAfter,
 	fn func(k, v []byte) error,
 ) error {
-	type row struct{ k, v []byte }
-	rows := make([]row, 0, len(j.restored))
-	err := s.eachBetweenUntombstoned(txn, prefix, from, to, j, func(k, v []byte) error {
-		if _, ok := j.restored[string(k)]; !ok {
-			rows = append(rows, row{k, v})
+	return s.rowsWithRestored(txn, prefix, from, to, j, s.presentRestored(j), fn)
+}
+
+// presentRestored returns the keys of the rows j restores as present, in key
+// order. A reader that walks several ranges of one journal orders them once.
+func (s *Store) presentRestored(j journalAfter) []string {
+	restored := make([]string, 0, len(j.restored))
+	for k, b := range j.restored {
+		if b.present && !j.hides([]byte(k), b) {
+			restored = append(restored, k)
+		}
+	}
+	slices.Sort(restored)
+	s.restoredKeysOrdered.Add(uint64(len(j.restored)))
+	return restored
+}
+
+// rowsWithRestored is rowsWithJournal with the keys presentRestored returns
+// for j, of which it passes those in [from, to).
+func (s *Store) rowsWithRestored(
+	txn *badger.Txn,
+	prefix, from, to []byte,
+	j journalAfter,
+	restored []string,
+	fn func(k, v []byte) error,
+) error {
+	if from != nil {
+		i, _ := slices.BinarySearch(restored, string(from))
+		restored = restored[i:]
+	}
+	if to != nil {
+		i, _ := slices.BinarySearch(restored, string(to))
+		restored = restored[:i]
+	}
+	// restoredThrough calls fn with the restored rows not yet passed whose
+	// keys are at most bound, or with all of them when bound is nil.
+	restoredThrough := func(bound []byte) error {
+		for len(restored) > 0 &&
+			(bound == nil || restored[0] <= string(bound)) {
+			k := restored[0]
+			restored = restored[1:]
+			if err := fn([]byte(k), j.restored[k].v); err != nil {
+				return err
+			}
 		}
 		return nil
+	}
+	// The walk seeks past the current rows under a tombstone, which are
+	// absent as of the slot unless the journal restores them.
+	err := s.eachBetweenUntombstoned(txn, prefix, from, to, j, func(k, v []byte) error {
+		// A row the journal restores is passed here, under its own key, in
+		// place of the current one.
+		if err := restoredThrough(k); err != nil {
+			return err
+		}
+		if _, ok := j.restored[string(k)]; ok {
+			return nil
+		}
+		return fn(k, v)
 	})
 	if err != nil {
 		return err
 	}
-	for k, b := range j.restored {
-		if b.present && !j.hides([]byte(k), b) {
-			rows = append(rows, row{[]byte(k), b.v})
-		}
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		return bytes.Compare(rows[i].k, rows[j].k) < 0
-	})
-	for _, r := range rows {
-		if err := fn(r.k, r.v); err != nil {
-			return err
-		}
-	}
-	return nil
+	return restoredThrough(nil)
 }
 
 // eachRowAt is rowsAt over every row under prefix without the key order: it

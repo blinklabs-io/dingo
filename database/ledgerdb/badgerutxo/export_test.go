@@ -824,6 +824,12 @@ func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
 	return drepRef{typ: typ, drep: string(rest[1:])}, nil
 }
 
+// RestoredKeysOrderedForTest returns how many journal-restored rows reads as
+// of a slot have put in key order.
+func (s *Store) RestoredKeysOrderedForTest() uint64 {
+	return s.restoredKeysOrdered.Load()
+}
+
 // DeleteRawForTest deletes key.
 func (s *Store) DeleteRawForTest(key []byte) error {
 	return s.db.Update(func(txn *badger.Txn) error {
