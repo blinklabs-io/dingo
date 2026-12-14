@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1355,4 +1356,160 @@ func TestBlockfetchSecondTeardownRecordsBoundAbandonedRequest(
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
+}
+
+// TestFailedPrimarySendKeepsAbandonedRequestDiscardCount covers a primary
+// dispatch that fails on a connection where an earlier, abandoned request
+// still owes the discard latch its terminal event. The failed send never
+// reached the peer and owns no part of that count, so the count must survive
+// it; cleared, the abandoned request's late events are no longer filtered.
+func TestFailedPrimarySendKeepsAbandonedRequestDiscardCount(t *testing.T) {
+	t.Parallel()
+
+	const abandonedRequestId = 7
+
+	testChain, hashes := buildDeepCatchupChain(t, 80)
+	connId := testChainsyncConnId(6309, 3001)
+	ls := &LedgerState{
+		chain:                        testChain,
+		activeBlockfetchConnId:       connId,
+		chainsyncBlockfetchReadyChan: make(chan struct{}),
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			BlockfetchRequestRangeFunc: func(
+				ouroboros.ConnectionId,
+				ocommon.Point,
+				ocommon.Point,
+			) (uint64, error) {
+				return 0, errors.New("failed to enqueue blockfetch request")
+			},
+		},
+	}
+	ls.publishSnapshotsLocked()
+
+	// A teardown abandons a bound pre-queued request still outstanding with
+	// the peer, so the latch owes one count to that request's terminal event.
+	ls.chainsyncBlockfetchMutex.Lock()
+	nextDone := ls.beginBlockfetchRequestLocked(connId)
+	ls.bindBlockfetchRequestIdLocked(connId, nextDone, abandonedRequestId)
+	ls.nextBlockfetchRequest = &queuedBlockfetchRequest{
+		connId:      connId,
+		requestId:   abandonedRequestId,
+		done:        nextDone,
+		headerStart: ocommon.NewPoint(51, hashes[50].Bytes()),
+		headerEnd:   ocommon.NewPoint(80, hashes[79].Bytes()),
+		headerCount: 30,
+	}
+	ls.blockfetchRequestRangeCleanup()
+	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
+	ls.chainsyncBlockfetchMutex.Unlock()
+
+	err := startQueuedBlockfetchForTest(ls, connId, nil)
+	require.Error(t, err)
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	discardConnId := ls.blockfetchDiscardConnId
+	discardRemaining := ls.blockfetchDiscardBatchesRemaining
+	ls.chainsyncBlockfetchMutex.Unlock()
+	assert.Equal(
+		t,
+		connId,
+		discardConnId,
+		"a failed send must not open the latch an abandoned request armed",
+	)
+	assert.Equal(
+		t,
+		1,
+		discardRemaining,
+		"a failed send must leave the abandoned request's count owed",
+	)
+
+	// The abandoned request's own late terminal event drains its count.
+	ls.chainsyncBlockfetchMutex.Lock()
+	err = ls.handleEventBlockfetchBatchDone(BlockfetchEvent{
+		ConnectionId: connId,
+		RequestId:    abandonedRequestId,
+		BatchDone:    true,
+	}, nil)
+	discardConnId = ls.blockfetchDiscardConnId
+	discardRemaining = ls.blockfetchDiscardBatchesRemaining
+	ls.chainsyncBlockfetchMutex.Unlock()
+	require.NoError(t, err)
+	assert.Equal(t, ouroboros.ConnectionId{}, discardConnId)
+	assert.Equal(t, 0, discardRemaining)
+}
+
+// TestFailedPrimarySendDrainsCountRestartLatched covers the count a failed
+// send does own: a same-connection fork restart abandons the batch while its
+// send is outside the mutex, latching one count for a request that never
+// reaches the peer. No terminal event will drain it, so the failed send must,
+// or the restart's replacement batch is dropped as the abandoned one.
+func TestFailedPrimarySendDrainsCountRestartLatched(t *testing.T) {
+	t.Parallel()
+
+	testChain, _ := buildDeepCatchupChain(t, 80)
+	connId := testChainsyncConnId(6310, 3001)
+	var (
+		ls         *LedgerState
+		sends      atomic.Int32
+		restartErr = make(chan error, 1)
+	)
+
+	// The first send restarts the batch on its own connection before failing;
+	// the restart then waits for that send's request to drain and sends again.
+	requestRange := func(
+		ouroboros.ConnectionId,
+		ocommon.Point,
+		ocommon.Point,
+	) (uint64, error) {
+		if sends.Add(1) > 1 {
+			return uint64(sends.Load()), nil
+		}
+
+		go func() {
+			restartErr <- restartQueuedBlockfetchAfterForkForTest(ls, connId, nil)
+		}()
+
+		require.Eventually(t, func() bool {
+			ls.chainsyncBlockfetchMutex.Lock()
+			defer ls.chainsyncBlockfetchMutex.Unlock()
+
+			return ls.chainsyncBlockfetchReadyChan == nil
+		}, 5*time.Second, 5*time.Millisecond)
+
+		return 0, errors.New("failed to enqueue blockfetch request")
+	}
+	ls = &LedgerState{
+		chain: testChain,
+		config: LedgerStateConfig{
+			Logger:                     slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			BlockfetchRequestRangeFunc: requestRange,
+		},
+	}
+	ls.publishSnapshotsLocked()
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	err := ls.startQueuedBlockfetchLocked(connId, nil)
+	ls.chainsyncBlockfetchMutex.Unlock()
+	require.NoError(t, err, "a send the restart superseded reports no error")
+	require.NoError(t, testutil.RequireReceive(
+		t,
+		restartErr,
+		5*time.Second,
+		"the restart must dispatch its replacement batch",
+	))
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	discardConnId := ls.blockfetchDiscardConnId
+	discardRemaining := ls.blockfetchDiscardBatchesRemaining
+	ls.blockfetchRequestRangeCleanup()
+	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
+	ls.chainsyncBlockfetchMutex.Unlock()
+	assert.Equal(
+		t,
+		ouroboros.ConnectionId{},
+		discardConnId,
+		"the failed send must drain the count the restart latched for it",
+	)
+	assert.Equal(t, 0, discardRemaining)
 }

@@ -599,9 +599,13 @@ func (s *Set) FailedAt() (uint64, bool, error) {
 // within the ledger's event bounds, and returns the leading groups apart from
 // the last. Changes without a tip, such as the genesis outputs, can together
 // exceed what one Badger transaction takes; the caller writes the leading
-// groups on their own and the last with the rest of the commit. A change with
-// a tip is one block's and is never split, which keeps the tip and its
-// changes atomic.
+// groups on their own and the last with the rest of the commit.
+//
+// A batch with a tip is one block's and is never cut here. The store writes an
+// oversized one in parts itself, and the tip moves only in the last part. The
+// failure mark, set in the first part and cleared in the last, has an
+// interrupted block rewound at the next start, and Store.gate holds readers
+// off until the last part is in, so the tip and its changes stay atomic.
 func splitTipless(
 	tip *ocommon.Point,
 	events []ledger.UtxoEvent,

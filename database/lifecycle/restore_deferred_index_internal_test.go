@@ -52,8 +52,8 @@ const cancelOnRestoreBlobProviderName = "cancel-on-restore-blob"
 // here, rather than depending on Badger's own on-disk directory lock
 // timing, isolates what this test proves -- restoreBlobStore's own
 // context handling -- from Badger's OS-level lock behavior, which
-// database/plugin/blob/badger's own tests (provider_test.go's
-// TestProviderStopDeadlineDuringValueLogGC) already cover.
+// database/plugin/blob/badger's own tests (tests_test.go's
+// TestCloseReleasesDirectoryLockDuringConcurrentExec) already cover.
 type cancelOnRestoreBlobStore struct {
 	*badger.BlobStoreBadger
 	cancelRestore context.CancelFunc

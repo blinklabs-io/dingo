@@ -101,7 +101,7 @@ func TestGCUsesConfiguredPolicy(t *testing.T) {
 	require.NoError(t, store.Start())
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	got := testutil.RequireReceive(
-		t, ratios, 30*time.Second, "GC did not run at the configured interval",
+		t, ratios, testutil.AsyncWait, "GC did not run at the configured interval",
 	)
 	require.InDelta(t, 0.25, got, 0)
 }

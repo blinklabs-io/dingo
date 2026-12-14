@@ -99,12 +99,17 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// onReadBlocked runs when a read has to wait on gate. Only tests set it.
+	onReadBlocked func()
 	// txIndexBackfillMu serializes transaction-index backfill merges and a
 	// lineage reset, whose DropPrefix must not race a historical merge.
 	txIndexBackfillMu sync.Mutex
 	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
 	// and before its deletion transaction. Only tests set it.
 	afterTxIndexBackfillOwnedScan func()
+	// late tells a write below an earlier prune from one at the tip; see
+	// lateslot.go.
+	late lateState
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
@@ -176,6 +181,12 @@ func Open(dir string, options ...Option) (*Store, error) {
 	}); err != nil {
 		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	}
+	// Before anything reads the journal families: a reclaim that stopped
+	// part way left keys in them that are not rows.
+	if err := s.reclaimPruned(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: reclaim %s: %w", dir, err)
 	}
 	if err := s.ensureAddressIndex(); err != nil {
 		_ = closeDB(db, s.logger())

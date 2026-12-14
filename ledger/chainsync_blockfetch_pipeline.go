@@ -154,6 +154,23 @@ func (ls *LedgerState) markBlockfetchRequestForDiscardLocked(
 	ls.blockfetchDiscardBatchesRemaining = 1
 }
 
+// failedSendLatchedLocked reports whether the discard latch holds a count for
+// done, a request on connId whose send failed, armed while the send was
+// outside the mutex. Only a same-connection fork restart latches an active
+// request and leaves it in flight, and it replaces the batch's ready channel
+// when it does; every other teardown releases the request without latching
+// it. The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) failedSendLatchedLocked(
+	connId ouroboros.ConnectionId,
+	done chan struct{},
+	batchReadyChan chan struct{},
+) bool {
+	return ls.chainsyncBlockfetchReadyChan != batchReadyChan &&
+		slices.Contains(ls.blockfetchRequestsInFlight[connIdKey(connId)], done) &&
+		connIdKey(ls.blockfetchDiscardConnId) != "" &&
+		sameConnectionId(ls.blockfetchDiscardConnId, connId)
+}
+
 // discardNextBlockfetchRequestLocked drops a pre-queued request unconditionally
 // rather than trying to preserve or migrate it (every disruption path --
 // rollback, fork restart, timeout, connection close -- makes the same

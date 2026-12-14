@@ -900,6 +900,7 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 	now := time.Now()
 
 	var selectionEvents []pendingEvent
+	var closes []deferredClose
 	p.mu.Lock()
 	peerIdx, topologyGroupID := p.resolveInboundIdentity(address, normalized)
 	history, hasHistory := p.inboundFlapHistory[normalized]
@@ -1008,6 +1009,21 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 			if !hadClientConnection || inboundIsClient {
 				// Preserve duplex-reuse semantics: a responder-only inbound
 				// must not replace an authoritative client-capable connection.
+				//
+				// A client-capable connection replaced here, such as an
+				// outbound dial to the same address, would stay open with
+				// its client protocols running and no peer holding it.
+				// Close it once p.mu is released, as the outbound attach
+				// does for the connection it supersedes.
+				if hadClientConnection && oldConn != nil &&
+					!sameConnectionId(oldConn.Id, e.ConnectionId) {
+					closes = p.deferCloseLocked(
+						closes,
+						oldConn.Id,
+						"inbound: error closing superseded connection",
+						address,
+					)
+				}
 				tmpPeer.setConnection(conn, false)
 				p.withholdDeniedUpstreamLocked(tmpPeer)
 				if tmpPeer.Connection != nil {
@@ -1049,6 +1065,7 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 	p.mu.Unlock()
 
 	p.publishPendingEvents(selectionEvents)
+	p.closeDeferred(closes)
 }
 
 // attachOutboundConnLocked records a newly established outbound connection
