@@ -548,3 +548,39 @@ func TestChunkedRewardPrecomputeKeepsZeroLeaderRewardsOfEmptyRound(
 		)
 	}
 }
+
+// The precompute validators accept the zero leader rows of a round with
+// nothing to distribute, which has no pool outputs, and still refuse a zero
+// row whose pool output is missing from a round that has pool outputs.
+func TestPrecomputedValidatorsAcceptEmptyRoundZeroLeaderRows(t *testing.T) {
+	t.Parallel()
+
+	pool, other := rewardCalcHash(0x31), rewardCalcHash(0x32)
+	row := &models.RewardAccountOutput{
+		PoolKeyHash: pool,
+		StakingKey:  rewardCalcHash(0x33),
+		RewardType:  string(rewards.RewardTypeLeader),
+	}
+	elsewhere := []*models.RewardPoolOutput{{PoolKeyHash: other}}
+	for _, tc := range []struct {
+		name        string
+		poolOutputs []*models.RewardPoolOutput
+		ok          bool
+	}{
+		{"round with no pool outputs", nil, true},
+		{"round with another pool's output", elsewhere, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ok, err := epochengine.PrecomputedRewardOutputsComplete(
+				tc.poolOutputs, []*models.RewardAccountOutput{row}, false,
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.ok, ok, "outputs complete")
+			require.Equal(t, tc.ok, epochengine.PrecomputedRewardAccountAmountsMatchInputs(
+				nil, tc.poolOutputs, nil,
+				[]*models.RewardAccountOutput{row}, rewards.Parameters{},
+			), "amounts match inputs")
+		})
+	}
+}

@@ -2105,6 +2105,9 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 		poolKey := string(output.PoolKeyHash)
 		poolOutput, ok := poolOutputByKey[poolKey]
 		if !ok {
+			if emptyRoundZeroLeader(output, len(poolOutputs)) {
+				continue
+			}
 			return false
 		}
 		switch reward.Type {
@@ -2391,6 +2394,9 @@ func PrecomputedRewardOutputsComplete(
 			return false, nil
 		}
 		seenAccountOutputs[identityKey] = struct{}{}
+		if emptyRoundZeroLeader(output, len(poolOutputs)) {
+			continue
+		}
 		amount := uint64(output.Amount)
 		// zeroLeaderRewards keeps a pool's zero leader reward as a row;
 		// PrecomputedRewardAccountAmountsMatchInputs ties it to the pool's
