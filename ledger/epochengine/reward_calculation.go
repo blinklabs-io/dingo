@@ -556,6 +556,17 @@ func (e *Engine) chunkedStakeRewardApplication(
 // recheckRoundEligibility re-reads registration for the credentials whose
 // outputs' Spendable flags may be stale, persists every corrected output and
 // pool output, and returns the corrected effective and unspendable totals.
+// emptyRoundZeroLeader reports a zero leader row of a round with nothing to
+// distribute: such a round has no pool outputs, and the row's flag moves no
+// total. In any other round a row without its pool output is corrupt.
+func emptyRoundZeroLeader(
+	output *models.RewardAccountOutput,
+	poolOutputs int,
+) bool {
+	return poolOutputs == 0 && output.Amount == 0 &&
+		rewards.RewardType(output.RewardType) == rewards.RewardTypeLeader
+}
+
 func (e *Engine) recheckRoundEligibility(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -653,9 +664,7 @@ func (e *Engine) recheckRoundEligibility(
 			}
 			amount := uint64(output.Amount)
 			pool := poolByKey[string(output.PoolKeyHash)]
-			// A round with nothing to distribute has no pool outputs, only
-			// zero leader rows, whose flag moves no total.
-			if pool == nil && amount == 0 {
+			if pool == nil && emptyRoundZeroLeader(output, len(poolByKey)) {
 				output.Spendable = spendable
 				changedOutputs = append(changedOutputs, output)
 				continue
