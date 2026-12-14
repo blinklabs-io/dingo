@@ -699,7 +699,10 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 		opts.Prefix = []byte{RewardRecordTag}
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		if err := seekPruneStart(txn, it, RewardRecordTag); err != nil {
+			return err
+		}
+		for ; it.Valid(); it.Next() {
 			k := it.Item().KeyCopy(nil)
 			if len(k) < 9 || binary.BigEndian.Uint64(k[1:9]) >= slot {
 				return nil
@@ -717,7 +720,13 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 			return fmt.Errorf("badgerutxo: prune reward records: %w", err)
 		}
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	if err := s.advancePruneCursor(RewardRecordTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune reward records: %w", err)
+	}
+	return nil
 }
 
 // LoadRewardRecords loads the metadata store's reward journal into a store
@@ -725,6 +734,10 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 func (s *Store) LoadRewardRecords(
 	feed func(put func(RewardRecord) error) error,
 ) error {
+	// The loaded records may lie below the ones a prune already deleted.
+	if err := s.clearPruneCursors([]byte{RewardRecordTag}); err != nil {
+		return fmt.Errorf("badgerutxo: load reward records: %w", err)
+	}
 	var batch []RewardRecord
 	flush := func() error {
 		if len(batch) == 0 {

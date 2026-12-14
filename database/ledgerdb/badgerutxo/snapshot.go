@@ -278,6 +278,9 @@ func (s *Store) dropPrefixAlways(prefixes ...[]byte) error {
 			break
 		}
 	}
+	if err := s.clearPruneCursors(prefixes...); err != nil {
+		return err
+	}
 	return s.db.DropPrefix(prefixes...)
 }
 
