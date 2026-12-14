@@ -34,12 +34,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A pool that made blocks but missed its pledge earns nothing, yet the ledger
-// still records its leader reward at zero and the account reward history
-// lists it. A pool without blocks records none, and a zero member reward is
-// never recorded. The zero row moves no balance or pot.
-func TestApplyStakeRewardsKeepsZeroLeaderReward(t *testing.T) {
-	t.Parallel()
+// applyZeroLeaderRound applies a round of three pools to a fresh ledger:
+// pool A made blocks and missed its pledge, pool B met its pledge and made no
+// block, and pool C made blocks and met its pledge. A's reward account is a
+// member of C.
+func applyZeroLeaderRound(
+	t *testing.T,
+	reserves uint64,
+) (*LedgerState, *database.Database) {
+	t.Helper()
 
 	ls, db := newRewardCalculationTestLedger(t)
 
@@ -50,9 +53,6 @@ func TestApplyStakeRewardsKeepsZeroLeaderReward(t *testing.T) {
 		potsEpoch           = uint64(3)
 		boundarySlot        = uint64(400)
 	)
-	// Pool A made blocks and missed its pledge; pool B met its pledge and
-	// made no block; pool C made blocks and met its pledge. A's reward
-	// account is a member of C.
 	poolA, poolB, poolC := rewardCalcHash(0x11), rewardCalcHash(0x44),
 		rewardCalcHash(0x66)
 	rewardA, rewardB, rewardC := rewardCalcHash(0x22), rewardCalcHash(0x55),
@@ -88,7 +88,7 @@ func TestApplyStakeRewardsKeepsZeroLeaderReward(t *testing.T) {
 	))
 	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
 		Epoch:        potsEpoch,
-		Reserves:     100_000_000,
+		Reserves:     types.Uint64(reserves),
 		CapturedSlot: 300,
 	}, nil))
 	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
@@ -177,6 +177,25 @@ func TestApplyStakeRewardsKeepsZeroLeaderReward(t *testing.T) {
 		)
 	}))
 	settleRewardCredits(t, ls)
+	return ls, db
+}
+
+// A pool that made blocks but missed its pledge earns nothing, yet the ledger
+// still records its leader reward at zero and the account reward history
+// lists it. A pool without blocks records none, and a zero member reward is
+// never recorded. The zero row moves no balance or pot.
+func TestApplyStakeRewardsKeepsZeroLeaderReward(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rewardSnapshotEpoch = uint64(1)
+		potsEpoch           = uint64(3)
+	)
+	poolA, poolC := rewardCalcHash(0x11), rewardCalcHash(0x66)
+	rewardA, rewardB, rewardC := rewardCalcHash(0x22), rewardCalcHash(0x55),
+		rewardCalcHash(0x77)
+	memberA := rewardCalcHash(0x33)
+	_, db := applyZeroLeaderRound(t, 100_000_000)
 
 	// Balances and pots are those of the positive rewards alone.
 	for key, want := range map[string]uint64{
@@ -240,6 +259,60 @@ func TestApplyStakeRewardsKeepsZeroLeaderReward(t *testing.T) {
 	require.Zero(t, uint64(history[0].Amount))
 	require.Equal(t, string(rewards.RewardTypeMember), history[1].RewardType)
 	require.Equal(t, poolC, history[1].PoolKeyHash)
+}
+
+// With empty reserves and no fees the round has nothing to distribute, and
+// the calculator returns no per-pool results. The ledger (mkPoolRewardInfo)
+// still records a leader reward of zero for every pool that made a block.
+func TestApplyStakeRewardsKeepsZeroLeaderRewardsOfEmptyRound(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rewardSnapshotEpoch = uint64(1)
+		potsEpoch           = uint64(3)
+	)
+	poolA, poolC := rewardCalcHash(0x11), rewardCalcHash(0x66)
+	rewardA, rewardB, rewardC := rewardCalcHash(0x22), rewardCalcHash(0x55),
+		rewardCalcHash(0x77)
+	memberA := rewardCalcHash(0x33)
+	_, db := applyZeroLeaderRound(t, 0)
+
+	for _, key := range [][]byte{rewardA, rewardB, rewardC, memberA} {
+		account, err := seedDB(t, db).GetAccountByCredential(
+			context.Background(), 0, key, false, nil,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Zero(t, uint64(account.Reward))
+	}
+	state, err := seedDB(t, db).GetNetworkState(nil)
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	require.Zero(t, uint64(state.Reserves))
+	require.Zero(t, uint64(state.Treasury))
+	pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
+	require.NoError(t, err)
+	require.NotNil(t, pots)
+	require.Zero(t, uint64(pots.Rewards))
+
+	outputs, err := seedDB(t, db).GetRewardAccountOutputs(
+		rewardSnapshotEpoch, nil,
+	)
+	require.NoError(t, err)
+	type outputKey struct{ account, pool, kind string }
+	got := make(map[outputKey]uint64, len(outputs))
+	for _, output := range outputs {
+		require.True(t, output.Spendable)
+		require.False(t, output.Guarded)
+		got[outputKey{
+			string(output.StakingKey), string(output.PoolKeyHash),
+			output.RewardType,
+		}] = uint64(output.Amount)
+	}
+	require.Equal(t, map[outputKey]uint64{
+		{string(rewardA), string(poolA), "leader"}: 0,
+		{string(rewardC), string(poolC), "leader"}: 0,
+	}, got)
 }
 
 // The chunked precompute keeps the zero leader reward as the monolithic
@@ -358,5 +431,120 @@ func TestPrecomputedRewardOutputsAcceptZeroLeaderRow(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.Equal(t, tc.ok, ok, tc.kind)
+	}
+}
+
+// The chunked precompute of a round with nothing to distribute, which visits
+// no pool, keeps the same zero leader rewards as the monolithic calculation.
+func TestChunkedRewardPrecomputeKeepsZeroLeaderRewardsOfEmptyRound(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const (
+		rewardSnapshotEpoch = uint64(1)
+		potsEpoch           = uint64(3)
+		newEpoch            = rewardSnapshotEpoch + 3
+		capturedSlot        = uint64(200)
+		boundarySlot        = uint64(1_200)
+		poolCount           = 3
+	)
+	seed := func() (*LedgerState, *database.Database) {
+		ls, db := seedMultiPoolRewardPrecomputeFixture(t, poolCount, 2, 7)
+		pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
+		require.NoError(t, err)
+		require.NotNil(t, pots)
+		pots.Reserves, pots.Fees = 0, 0
+		require.NoError(t, seedDB(t, db).SaveRewardAdaPots(pots, nil))
+		return ls, db
+	}
+	// Every fixture pool mints a block, so each reward account has exactly
+	// one zero leader row and nothing else.
+	requireZeroLeaders := func(db *database.Database) {
+		inputs, err := seedDB(t, db).GetRewardPoolInputs(
+			rewardSnapshotEpoch, nil,
+		)
+		require.NoError(t, err)
+		want := make(map[string]string, len(inputs))
+		for _, input := range inputs {
+			want[string(input.PoolKeyHash)] = string(input.RewardAccount)
+		}
+		outputs, err := seedDB(t, db).GetRewardAccountOutputs(
+			rewardSnapshotEpoch, nil,
+		)
+		require.NoError(t, err)
+		got := make(map[string]string, len(outputs))
+		for _, output := range outputs {
+			require.Equal(t, string(rewards.RewardTypeLeader), output.RewardType)
+			require.Zero(t, uint64(output.Amount))
+			require.True(t, output.Spendable)
+			got[string(output.PoolKeyHash)] = string(output.StakingKey)
+		}
+		require.Len(t, want, poolCount)
+		require.Equal(t, want, got)
+	}
+
+	monolithic, monolithicDB := seed()
+	writeTxn := monolithicDB.Transaction(context.Background(), true)
+	require.NoError(t, writeTxn.Do(func(txn *database.Txn) error {
+		app, ok, err := monolithic.engine().CalculateStakeRewardApplication(
+			context.Background(),
+			txn, newEpoch, capturedSlot, boundarySlot, true,
+		)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Zero(t, app.EffectiveRewards)
+		require.Zero(t, app.Unspendable)
+		return monolithic.engine().ApplyStakeRewardApplication(
+			context.Background(), txn, app, boundarySlot,
+		)
+	}))
+	requireZeroLeaders(monolithicDB)
+
+	chunked, chunkedDB := seed()
+	require.NoError(t, chunked.runChunkedStakeRewardPrecompute(
+		newEpoch, capturedSlot, boundarySlot,
+	))
+	requireZeroLeaders(chunkedDB)
+	require.Equal(t,
+		snapshotRewardPrecomputeOutputs(
+			t, monolithicDB, rewardSnapshotEpoch, potsEpoch,
+		),
+		snapshotRewardPrecomputeOutputs(
+			t, chunkedDB, rewardSnapshotEpoch, potsEpoch,
+		),
+	)
+
+	// A reward account deregistered before the boundary makes the boundary
+	// recheck its zero row, which has no pool output to correct.
+	inputs, err := seedDB(t, chunkedDB).GetRewardPoolInputs(
+		rewardSnapshotEpoch, nil,
+	)
+	require.NoError(t, err)
+	deregistered := inputs[0].RewardAccount
+	fxStakeCert(t, chunkedDB, 1, 0, deregistered, 500, false)
+	rewardCalcSetAccountActiveByCredential(t, chunkedDB, 0, deregistered, false)
+	boundaryTxn := chunked.ledgerDB().Begin(context.Background(), true)
+	require.NoError(t, chunked.ledgerDB().Run(boundaryTxn, func(txn ledgerdb.Txn) error {
+		app, ok, err := chunked.engine().BoundaryStakeRewardApplication(
+			chunked.lifecycleContext(), txn, newEpoch, boundarySlot,
+		)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Zero(t, app.EffectiveRewards)
+		require.Zero(t, app.Unspendable)
+		require.Equal(t, app.AvailableRewards, app.Undistributed)
+		return nil
+	}))
+
+	outputs, err := seedDB(t, chunkedDB).GetRewardAccountOutputs(
+		rewardSnapshotEpoch, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, outputs, poolCount)
+	for _, output := range outputs {
+		require.Equal(t,
+			!bytes.Equal(output.StakingKey, deregistered), output.Spendable,
+		)
 	}
 }

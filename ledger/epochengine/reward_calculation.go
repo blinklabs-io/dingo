@@ -653,6 +653,13 @@ func (e *Engine) recheckRoundEligibility(
 			}
 			amount := uint64(output.Amount)
 			pool := poolByKey[string(output.PoolKeyHash)]
+			// A round with nothing to distribute has no pool outputs, only
+			// zero leader rows, whose flag moves no total.
+			if pool == nil && amount == 0 {
+				output.Spendable = spendable
+				changedOutputs = append(changedOutputs, output)
+				continue
+			}
 			if pool == nil {
 				return 0, 0, fmt.Errorf(
 					"reward output for pool %x has no pool output",
@@ -1076,8 +1083,10 @@ func (e *Engine) CalculateStakeRewardApplication(
 	warmGenesis := genesisConfig != nil &&
 		genesisConfig.TestShelleyHardForkAtEpoch != nil &&
 		*genesisConfig.TestShelleyHardForkAtEpoch == 0
+	zeroLeaders := zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)
 	if epochs.Bootstrap && !warmGenesis {
 		SuppressBootstrapStakeRewards(result)
+		zeroLeaders = nil
 	}
 
 	poolOutputs := rewardPoolOutputs(
@@ -1090,10 +1099,7 @@ func (e *Engine) CalculateStakeRewardApplication(
 		rewardSnapshotEpoch,
 		capturedSlot,
 		boundarySlot,
-		append(
-			result.AccountRewards,
-			zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)...,
-		),
+		append(result.AccountRewards, zeroLeaders...),
 	)
 	cursor := RewardPrecomputeCursor{
 		FormatVersion: rewardPrecomputeCursorFormatVersion,
@@ -4796,12 +4802,19 @@ func rewardAccountOutputs(
 // pools, and a zero candidate could displace the one Calculate chose, so
 // those rounds keep no zero rows. A pool owed a negative leader reward is
 // not given one either: its reward is not zero.
+//
+// Empty poolRewards means a round with nothing to distribute (no available
+// rewards, active stake or circulation), for which the calculator returns no
+// per-pool results. The ledger has no such shortcut: with a zero pot, zero
+// sigma or zero apparent performance it still builds every block-producing
+// pool's reward info, with a leader reward of zero, so every such pool gets
+// a row here.
 func zeroLeaderRewards(
 	pools []rewards.Pool,
 	poolRewards []rewards.PoolReward,
 	params rewards.Parameters,
 ) []rewards.AccountReward {
-	if !params.SupportsPerPoolMemberRewards() || len(poolRewards) == 0 {
+	if !params.SupportsPerPoolMemberRewards() {
 		return nil
 	}
 	byPool := make(map[rewards.PoolID]rewards.PoolReward, len(poolRewards))
@@ -4811,7 +4824,7 @@ func zeroLeaderRewards(
 	var ret []rewards.AccountReward
 	for _, pool := range pools {
 		poolReward, ok := byPool[pool.ID]
-		if !ok || pool.BlocksProduced == 0 ||
+		if (!ok && len(poolRewards) != 0) || pool.BlocksProduced == 0 ||
 			poolReward.LeaderReward != 0 ||
 			poolReward.LeaderRewardDeficit != 0 {
 			continue
