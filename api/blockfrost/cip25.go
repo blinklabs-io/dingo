@@ -18,7 +18,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"math/big"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -67,30 +72,53 @@ func parseCIP25Metadata(
 		return nil, "", false
 	}
 
-	var (
-		policy   lcommon.MetaMap
-		assetKey lcommon.TransactionMetadatum
-		standard string
-	)
-	switch cip25Version(topMap) {
-	case 1:
-		policy, ok = cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
-		assetKey = lcommon.MetaText{Value: string(assetName)}
-		standard = onchainMetadataStandardCIP25v1
-	case 2:
-		policyIDBytes, err := hex.DecodeString(policyIDHex)
-		if err != nil {
-			return nil, "", false
-		}
-		policy, ok = cip25MapValue(topMap, lcommon.MetaBytes{Value: policyIDBytes})
-		assetKey = lcommon.MetaBytes{Value: assetName}
-		standard = onchainMetadataStandardCIP25v2
-	}
-	if !ok {
+	policyIDBytes, err := hex.DecodeString(policyIDHex)
+	if err != nil {
 		return nil, "", false
 	}
-	value, ok := cip25Value(policy, assetKey)
-	if !ok {
+	assetNameHex := hex.EncodeToString(assetName)
+
+	// Blockfrost's selection: v1 reads the text policy key and the UTF-8
+	// asset name, then the hex asset name as text; v2 reads the byte-string
+	// keys, then the v1 text keys with no standard.
+	var (
+		value    lcommon.TransactionMetadatum
+		standard string
+	)
+	switch cip25LabelVersion(topMap) {
+	case 1:
+		policy, ok := cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
+		if !ok {
+			return nil, "", false
+		}
+		if v, ok := cip25Value(policy, lcommon.MetaText{Value: string(assetName)}); ok {
+			value = v
+		} else if v, ok := cip25Value(policy, lcommon.MetaText{Value: assetNameHex}); ok &&
+			cip25Truthy(v) {
+			value = v
+		} else {
+			return nil, "", false
+		}
+		standard = onchainMetadataStandardCIP25v1
+	case 2:
+		if policy, ok := cip25MapValue(topMap, lcommon.MetaBytes{Value: policyIDBytes}); ok {
+			if v, ok := cip25Value(policy, lcommon.MetaBytes{Value: assetName}); ok &&
+				cip25Truthy(v) {
+				value = v
+				standard = onchainMetadataStandardCIP25v2
+				break
+			}
+		}
+		policy, ok := cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
+		if !ok {
+			return nil, "", false
+		}
+		v, ok := cip25Value(policy, lcommon.MetaText{Value: string(assetName)})
+		if !ok || !cip25Truthy(v) {
+			return nil, "", false
+		}
+		value = v
+	default:
 		return nil, "", false
 	}
 	jsonValue, err := labelcodec.MetadatumJSON(value)
@@ -138,17 +166,158 @@ func cip25MapValue(
 	return inner, ok
 }
 
-// cip25Version returns 2 when the label's "version" is the integer 2, the
-// value CIP-25 gives version 2, and 1 otherwise: version 1 is the default
-// and the standard defines no other version.
-func cip25Version(label lcommon.MetaMap) int {
+// cip25LabelVersion reads the label's "version" through its JSON form, as
+// Blockfrost reads it, for cip25Version.
+func cip25LabelVersion(label lcommon.MetaMap) float64 {
 	v, ok := cip25Value(label, lcommon.MetaText{Value: "version"})
 	if !ok {
+		return cip25Version(nil)
+	}
+	raw, err := labelcodec.MetadatumJSON(v)
+	if err != nil {
+		return 0
+	}
+	return cip25Version(json.RawMessage(raw))
+}
+
+func cip25Truthy(v lcommon.TransactionMetadatum) bool {
+	switch m := v.(type) {
+	case lcommon.MetaInt:
+		return m.Value != nil && m.Value.Sign() != 0
+	case lcommon.MetaText:
+		return m.Value != ""
+	default:
+		return true
+	}
+}
+
+// cip25Version reads a CIP-25 "version" value as Blockfrost's
+// getOnchainMetadataVersion does: a falsy value (missing, null, false, 0 or
+// "") is 1, and anything else is JavaScript Number(version). A truthy value
+// that converts to zero, such as "0" or [], stays 0 and so is neither version.
+// NaN is reported as 0 for the same reason.
+func cip25Version(raw json.RawMessage) float64 {
+	var value any
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
 		return 1
 	}
-	if n, ok := v.(lcommon.MetaInt); ok && n.Value != nil &&
-		n.Value.Cmp(big.NewInt(2)) == 0 {
-		return 2
+	switch v := value.(type) {
+	case nil:
+		return 1
+	case bool:
+		// Number(true) is 1; false is falsy.
+		return 1
+	case float64:
+		if v == 0 {
+			return 1
+		}
+		return v
+	case string:
+		if v == "" {
+			return 1
+		}
+		return jsNumberOrZero(jsStringToNumber(v))
+	case []any:
+		// Number(array) converts the array's string form: [] is "", a
+		// single element is that element's string form, and more than one
+		// element joins with a comma, which is never numeric.
+		s, ok := jsArrayElementString(v)
+		if !ok {
+			return 0
+		}
+		return jsNumberOrZero(jsStringToNumber(s))
+	default:
+		// Objects convert to "[object Object]", which is NaN.
+		return 0
 	}
-	return 1
+}
+
+func jsNumberOrZero(f float64) float64 {
+	if math.IsNaN(f) {
+		return 0
+	}
+	return f
+}
+
+// jsArrayElementString returns Array.prototype.toString for an array of at
+// most one element, and false for an array whose string form contains a comma
+// or is "[object Object]", neither of which Number() accepts.
+func jsArrayElementString(arr []any) (string, bool) {
+	switch len(arr) {
+	case 0:
+		return "", true
+	case 1:
+	default:
+		return "", false
+	}
+	switch e := arr[0].(type) {
+	case nil:
+		return "", true
+	case bool:
+		return strconv.FormatBool(e), true
+	case float64:
+		// Every number's JavaScript string form parses back to itself.
+		return strconv.FormatFloat(e, 'g', -1, 64), true
+	case string:
+		return e, true
+	case []any:
+		return jsArrayElementString(e)
+	default:
+		return "", false
+	}
+}
+
+var (
+	jsDecimalLiteral = regexp.MustCompile(
+		`^[+-]?(?:Infinity|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$`,
+	)
+	jsNonDecimalLiteral = regexp.MustCompile(
+		`^0(?:[xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)$`,
+	)
+)
+
+// jsStringToNumber implements ECMAScript StringToNumber. Go's
+// strconv.ParseFloat is not used on the raw string because it accepts
+// syntax JavaScript rejects (hex floats, underscores, "inf", "nan") and
+// rejects radix integers JavaScript accepts ("0x2").
+func jsStringToNumber(s string) float64 {
+	s = strings.TrimFunc(s, isECMAScriptWhitespace)
+	if s == "" {
+		return 0
+	}
+	if jsNonDecimalLiteral.MatchString(s) {
+		base := map[byte]int{'x': 16, 'o': 8, 'b': 2}[s[1]|0x20]
+		n, ok := new(big.Int).SetString(s[2:], base)
+		if !ok {
+			return math.NaN()
+		}
+		f, _ := new(big.Float).SetInt(n).Float64()
+		return f
+	}
+	if !jsDecimalLiteral.MatchString(s) {
+		return math.NaN()
+	}
+	switch strings.TrimLeft(s, "+-") {
+	case "Infinity":
+		if s[0] == '-' {
+			return math.Inf(-1)
+		}
+		return math.Inf(1)
+	}
+	// ParseFloat returns ±Inf with ErrRange on overflow, matching
+	// JavaScript, and the grammar was already checked above.
+	f, _ := strconv.ParseFloat(s, 64)
+	return f
+}
+
+// isECMAScriptWhitespace reports the WhiteSpace and LineTerminator code
+// points that StringToNumber trims. It differs from unicode.IsSpace, which
+// includes U+0085 and excludes U+FEFF.
+func isECMAScriptWhitespace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\ufeff',
+		'\u2028', '\u2029':
+		return true
+	}
+	return unicode.Is(unicode.Zs, r)
 }

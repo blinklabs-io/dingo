@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"math"
 	"slices"
 	"testing"
 
@@ -91,12 +93,14 @@ func TestParseCIP25Metadata(t *testing.T) {
 			// CIP-25 v1 keys the asset by its UTF-8 name. Preview's Ballot
 			// NFT keys it by the hex of its name, as text, which the
 			// standard does not define.
-			name: "v1 hex asset name as text key has no metadata",
+			name: "v1 reads the hex asset name as a text key",
 			pairs: [][]byte{textPolicy, assetMap(
 				hexTextName,
 				cborOf(t, map[string]any{"name": "Ballot", "Powered by": "x"}),
 			)},
-			wantOK: false,
+			wantStandard: onchainMetadataStandardCIP25v1,
+			wantOK:       true,
+			wantName:     "Ballot",
 		},
 		{
 			name: "v1 reads the utf8 key beside a hex key",
@@ -126,34 +130,36 @@ func TestParseCIP25Metadata(t *testing.T) {
 		{
 			// CIP-25 gives version 2 as the integer 2; any other value is
 			// the default, version 1.
-			name: "text version is v1",
+			name: "text version 2 with text keys has no standard",
 			pairs: [][]byte{
 				textPolicy, assetMap(textName, named("Str Ver")),
 				version, cborOf(t, "2"),
 			},
-			wantStandard: onchainMetadataStandardCIP25v1,
+			wantStandard: "",
 			wantOK:       true,
 			wantName:     "Str Ver",
 		},
 		{
 			// Preview's HelloNFT mint writes its version as "2.0" with a
 			// text policy key.
-			name: "decimal text version is v1",
+			name: "text version 2.0 with text keys has no standard",
 			pairs: [][]byte{
 				textPolicy, assetMap(textName, named("HelloNFT")),
 				version, cborOf(t, "2.0"),
 			},
-			wantStandard: onchainMetadataStandardCIP25v1,
+			wantStandard: "",
 			wantOK:       true,
 			wantName:     "HelloNFT",
 		},
 		{
-			name: "text version with byte-string keys has no metadata",
+			name: "text version 2.0 with byte-string keys is v2",
 			pairs: [][]byte{
 				bytesPolicy, assetMap(bytesName, named("HelloNFT")),
 				version, cborOf(t, "2.0"),
 			},
-			wantOK: false,
+			wantStandard: onchainMetadataStandardCIP25v2,
+			wantOK:       true,
+			wantName:     "HelloNFT",
 		},
 		{
 			// Preview's Tux 2 mint writes v2 with text keys and the hex
@@ -166,12 +172,14 @@ func TestParseCIP25Metadata(t *testing.T) {
 			wantOK: false,
 		},
 		{
-			name: "v2 text keys with the utf8 name have no metadata",
+			name: "v2 falls back to v1 text keys with no standard",
 			pairs: [][]byte{
 				textPolicy, assetMap(textName, named("Text")),
 				version, cborOf(t, 2),
 			},
-			wantOK: false,
+			wantStandard: "",
+			wantOK:       true,
+			wantName:     "Text",
 		},
 		{
 			name: "v2 byte-string policy with a text asset key has no metadata",
@@ -192,14 +200,12 @@ func TestParseCIP25Metadata(t *testing.T) {
 			wantName:     "Zero",
 		},
 		{
-			name: "unknown version is v1",
+			name: "unknown version has no metadata",
 			pairs: [][]byte{
 				textPolicy, assetMap(textName, named("Three")),
 				version, cborOf(t, 3),
 			},
-			wantStandard: onchainMetadataStandardCIP25v1,
-			wantOK:       true,
-			wantName:     "Three",
+			wantOK: false,
 		},
 		{
 			name: "policy not present",
@@ -419,4 +425,62 @@ VALUES (?, ?, ?, ?, ?, ?, 0)`, tx.Hash, policy, name, []byte("fp"), tx.Slot, "1"
 	require.NoError(t, err)
 	assert.Nil(t, info.OnchainMetadata)
 	assert.Nil(t, info.OnchainMetadataStandard)
+}
+
+// TestCIP25VersionMatchesBlockfrost pins cip25Version to Blockfrost's
+// getOnchainMetadataVersion: falsy is 1, otherwise JavaScript Number().
+func TestCIP25VersionMatchesBlockfrost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		raw  string
+		want float64
+	}{
+		{``, 1},
+		{`null`, 1},
+		{`false`, 1},
+		{`true`, 1},
+		{`0`, 1},
+		{`""`, 1},
+		{`2`, 2},
+		{`"2.0"`, 2},
+		{`" 2 "`, 2},
+		{"\"\u00a02\ufeff\"", 2},
+		{"\"\u20282\u3000\"", 2},
+		// Truthy values that Number() turns into 0 are neither version.
+		{`"0"`, 0},
+		{`"0.0"`, 0},
+		{`" "`, 0},
+		{`[]`, 0},
+		{`[null]`, 0},
+		{`{}`, 0},
+		// U+0085 is Go whitespace but not ECMAScript whitespace.
+		{"\"\u00852\"", 0},
+		{`"0x2"`, 2},
+		{`"0X2"`, 2},
+		{`"0o2"`, 2},
+		{`"0b10"`, 2},
+		{`[2]`, 2},
+		{`["2"]`, 2},
+		{`[[2]]`, 2},
+		{`[1,2]`, 0},
+		{`[true]`, 0},
+		// Go-only numeric syntax that Number() rejects.
+		{`"0x2p0"`, 0},
+		{`"0x1p1"`, 0},
+		{`"1_0"`, 0},
+		{`"inf"`, 0},
+		{`"NaN"`, 0},
+		{`"-0x2"`, 0},
+		{`"Infinity"`, math.Inf(1)},
+		{`"1e400"`, math.Inf(1)},
+		{`".2e1"`, 2},
+		{`"2."`, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, cip25Version(json.RawMessage(tc.raw)))
+		})
+	}
 }
