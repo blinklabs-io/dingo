@@ -26,13 +26,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"maps"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"strconv"
 	"strings"
@@ -1362,29 +1362,25 @@ func (c *gateProbeContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-// stopWarnHandler reports the warning Stop logs once its context has expired
-// and it is still waiting for the worker: the point at which Stop is known to
-// be committed to the wait.
-type stopWarnHandler struct {
-	warned chan struct{}
-	once   sync.Once
+// requireGoroutineBlocked blocks until goroutine id is parked in state, read
+// from a full stack dump. The state is how a goroutine that is waiting is told
+// apart from one that is merely still running toward the wait.
+func requireGoroutineBlocked(t *testing.T, id, state, msg string) {
+	t.Helper()
+	header := "goroutine " + id + " [" + state
+	testutil.WaitForCondition(t, func() bool {
+		buf := make([]byte, 1<<20)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+		return strings.Contains(string(buf), header)
+	}, testutil.AsyncWait, msg)
 }
-
-func (h *stopWarnHandler) Enabled(context.Context, slog.Level) bool {
-	return true
-}
-
-func (h *stopWarnHandler) Handle(_ context.Context, r slog.Record) error {
-	if r.Level == slog.LevelWarn &&
-		strings.Contains(r.Message, "stop context expired") {
-		h.once.Do(func() { close(h.warned) })
-	}
-	return nil
-}
-
-func (h *stopWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-
-func (h *stopWarnHandler) WithGroup(string) slog.Handler { return h }
 
 // startLabeled starts the worker under a pprof label unique to the test so the
 // goroutine it spawns inherits it and can be told apart from every other
@@ -1547,10 +1543,8 @@ func TestTokenRegistrySyncStopWaitsForWorkerAfterContextExpiry(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseWorker()
-	warnings := &stopWarnHandler{warned: make(chan struct{})}
 	sync := newTestSync(t, store, server.URL, func(c *TokenRegistryConfig) {
 		c.Interval = time.Hour
-		c.Logger = slog.New(warnings)
 	})
 	require.NoError(t, sync.Start(t.Context()))
 	testutil.RequireReceive(
@@ -1567,7 +1561,12 @@ func TestTokenRegistrySyncStopWaitsForWorkerAfterContextExpiry(t *testing.T) {
 		exited bool
 	}
 	stopped := make(chan stopResult, 1)
+	stopperID := make(chan string, 1)
 	go func() {
+		var buf [64]byte
+		line := string(buf[:runtime.Stack(buf[:], false)])
+		fields := strings.Fields(line)
+		stopperID <- fields[1]
 		err := sync.Stop(expired)
 		// Read at the instant Stop returns: the contract is that the worker
 		// has already exited, not merely been signaled.
@@ -1580,26 +1579,22 @@ func TestTokenRegistrySyncStopWaitsForWorkerAfterContextExpiry(t *testing.T) {
 		stopped <- stopResult{err: err, exited: exited}
 	}()
 
-	// Stop has seen the expired context and is committed to the wait; the
-	// worker is still parked in the store write, so it must not return yet.
-	select {
-	case <-warnings.warned:
-	case res := <-stopped:
-		t.Fatalf(
-			"Stop returned (%v) while the worker was still running",
-			res.err,
-		)
-	case <-time.After(testutil.AsyncWait):
-		t.Fatal("Stop did not report waiting on the worker")
-	}
-	select {
-	case res := <-stopped:
-		t.Fatalf(
-			"Stop returned (%v) while the worker was still running",
-			res.err,
-		)
-	default:
-	}
+	// The worker is still parked in the store write, so the only way Stop can
+	// be parked in a channel receive is the wait on the worker's done channel
+	// that follows the expired context: its other wait is a select. Seeing it
+	// there, rather than a timer expiring, proves Stop is blocked on the
+	// worker before the worker is released.
+	requireGoroutineBlocked(
+		t,
+		testutil.RequireReceive(
+			t,
+			stopperID,
+			testutil.AsyncWait,
+			"Stop goroutine did not start",
+		),
+		"chan receive",
+		"Stop did not block waiting for the worker to exit",
+	)
 
 	releaseWorker()
 	res := testutil.RequireReceive(
