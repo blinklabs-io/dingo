@@ -65,37 +65,44 @@ func TestHandleUpperCaseHexPathIsNotFound(t *testing.T) {
 		return n
 	}
 
+	// An upper-case proposal's votes and withdrawals are an empty list, so
+	// the lower-case answer must be the populated one: an empty list there
+	// would mean the identifier no longer resolves.
+	votes := `[{"tx_hash":"` + txHash + `","cert_index":0,"voter_role":"","voter":"","vote":"yes","counted":false}]`
+	withdrawals := `[{"stake_address":"stake_test1w","amount":"5"}]`
+
 	for _, tc := range []struct {
-		path string
-		body string
+		path  string
+		body  string
+		lower string
 	}{
-		{"/txs/" + strings.ToUpper(txHash), notFound},
-		{"/txs/" + mixed(txHash) + "/utxos", notFound},
-		{"/txs/" + upperTail(txHash) + "/metadata", notFound},
-		{"/txs/" + strings.ToUpper(txHash) + "/cbor", notFound},
-		{"/assets/" + strings.ToUpper(asset), notFound},
-		{"/assets/" + mixed(asset), notFound},
-		{"/assets/" + upperTail(asset), notFound},
-		{"/assets/" + strings.ToUpper(asset) + "/history", notFound},
-		{"/assets/" + mixed(asset) + "/txs", notFound},
-		{"/assets/" + upperTail(asset) + "/transactions", notFound},
-		{"/assets/" + strings.ToUpper(asset) + "/addresses", notFound},
-		{"/assets/" + mixed(asset) + "/utxos", notFound},
-		{"/assets/policy/" + strings.ToUpper(policy), notFound},
-		{"/assets/policy/" + mixed(policy), notFound},
-		{"/addresses/addr1/utxos/" + strings.ToUpper(asset), notFound},
-		{"/addresses/addr1/utxos/" + upperTail(asset), notFound},
-		{"/scripts/" + strings.ToUpper(testScriptHash), notFound},
-		{"/scripts/" + mixed(testScriptHash) + "/json", notFound},
-		{"/scripts/" + upperTail(testScriptHash) + "/cbor", notFound},
-		{"/scripts/" + strings.ToUpper(testScriptHash) + "/redeemers", notFound},
-		{"/scripts/" + strings.ToUpper(testScriptHash) + "/utxos", notFound},
-		{"/scripts/datum/" + strings.ToUpper(testDatumHash), notFound},
-		{"/scripts/datum/" + mixed(testDatumHash) + "/cbor", notFound},
-		{"/governance/proposals/" + strings.ToUpper(txHash) + "/0", notFound},
-		{"/governance/proposals/" + mixed(txHash) + "/0", notFound},
-		{"/governance/proposals/" + strings.ToUpper(txHash) + "/0/votes", `[]`},
-		{"/governance/proposals/" + strings.ToUpper(txHash) + "/0/withdrawals", `[]`},
+		{"/txs/" + strings.ToUpper(txHash), notFound, ""},
+		{"/txs/" + mixed(txHash) + "/utxos", notFound, ""},
+		{"/txs/" + upperTail(txHash) + "/metadata", notFound, ""},
+		{"/txs/" + strings.ToUpper(txHash) + "/cbor", notFound, ""},
+		{"/assets/" + strings.ToUpper(asset), notFound, ""},
+		{"/assets/" + mixed(asset), notFound, ""},
+		{"/assets/" + upperTail(asset), notFound, ""},
+		{"/assets/" + strings.ToUpper(asset) + "/history", notFound, ""},
+		{"/assets/" + mixed(asset) + "/txs", notFound, ""},
+		{"/assets/" + upperTail(asset) + "/transactions", notFound, ""},
+		{"/assets/" + strings.ToUpper(asset) + "/addresses", notFound, ""},
+		{"/assets/" + mixed(asset) + "/utxos", notFound, ""},
+		{"/assets/policy/" + strings.ToUpper(policy), notFound, ""},
+		{"/assets/policy/" + mixed(policy), notFound, ""},
+		{"/addresses/addr1/utxos/" + strings.ToUpper(asset), notFound, ""},
+		{"/addresses/addr1/utxos/" + upperTail(asset), notFound, ""},
+		{"/scripts/" + strings.ToUpper(testScriptHash), notFound, ""},
+		{"/scripts/" + mixed(testScriptHash) + "/json", notFound, ""},
+		{"/scripts/" + upperTail(testScriptHash) + "/cbor", notFound, ""},
+		{"/scripts/" + strings.ToUpper(testScriptHash) + "/redeemers", notFound, ""},
+		{"/scripts/" + strings.ToUpper(testScriptHash) + "/utxos", notFound, ""},
+		{"/scripts/datum/" + strings.ToUpper(testDatumHash), notFound, ""},
+		{"/scripts/datum/" + mixed(testDatumHash) + "/cbor", notFound, ""},
+		{"/governance/proposals/" + strings.ToUpper(txHash) + "/0", notFound, ""},
+		{"/governance/proposals/" + mixed(txHash) + "/0", notFound, ""},
+		{"/governance/proposals/" + strings.ToUpper(txHash) + "/0/votes", `[]`, votes},
+		{"/governance/proposals/" + strings.ToUpper(txHash) + "/0/withdrawals", `[]`, withdrawals},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			t.Parallel()
@@ -111,6 +118,9 @@ func TestHandleUpperCaseHexPathIsNotFound(t *testing.T) {
 			lower := strings.ToLower(tc.path)
 			w = serve(t, newNode(), "/api/v0"+lower)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			if tc.lower != "" {
+				assert.JSONEq(t, tc.lower, w.Body.String())
+			}
 		})
 	}
 }
