@@ -17,6 +17,7 @@ package forging
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/crypto/blake2b"
 )
 
 // errNoValidTxRefs is returned by buildLeiosEB when all mempool transactions
@@ -2002,6 +2004,7 @@ func (f *BlockForger) checkAndForgeProduction(
 	endLeiosPrepare := beginForgePhase(ctx, "block.forge.leios.prepare")
 	leiosState := forgeLeiosState{}
 	var leiosReceipt LeiosValidationReceipt
+	var leiosClosureDigest []byte
 	if altBlockContext == nil {
 		parentRbHash, parentEbHash, parentKnown := f.leiosParentAnnouncement(
 			ctx,
@@ -2053,6 +2056,9 @@ func (f *BlockForger) checkAndForgeProduction(
 				canAnnounce = false
 			}
 			basis.closure = closure
+			if closure != nil {
+				leiosClosureDigest = closure.digest
+			}
 		}
 		endRebase()
 		if canAnnounce {
@@ -2340,7 +2346,10 @@ func (f *BlockForger) checkAndForgeProduction(
 		)
 		announcementCtx := ctx
 		if leiosReceipt != nil && len(block.Transactions()) == 0 {
-			announcementCtx = WithLeiosValidationReceipt(ctx, leiosReceipt)
+			announcementCtx = WithLeiosValidationReceipt(
+				WithLeiosCertifiedClosureDigest(ctx, leiosClosureDigest),
+				leiosReceipt,
+			)
 		}
 		err := f.leiosAnnouncementValidator(announcementCtx, block.Header())
 		endAnnouncement()
@@ -4964,7 +4973,7 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
 		len(basis.parentHash) > 0 &&
-		basis.closure == nil {
+		(basis.closure == nil || len(basis.closure.digest) > 0) {
 		validatedTxs, truncated, *basis.receipt, err = selectPreparedLeiosTransactions(
 			ctx,
 			txs,
@@ -5264,6 +5273,9 @@ type leiosSelectionBasis struct {
 type leiosCertifiedClosure struct {
 	txIDs    map[string]struct{}
 	consumed map[utxoref.Key]struct{}
+	// digest identifies the closure's block_transaction bytes in order. A
+	// selection receipt is bound to it.
+	digest []byte
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5275,7 +5287,15 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 		txIDs:    make(map[string]struct{}, len(rawTxs)),
 		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
 	}
+	digest, err := blake2b.New256(nil)
+	if err != nil {
+		return nil, err
+	}
+	var length [8]byte
 	for i, raw := range rawTxs {
+		binary.BigEndian.PutUint64(length[:], uint64(len(raw)))
+		_, _ = digest.Write(length[:])
+		_, _ = digest.Write(raw)
 		tx, err := safedecode.DijkstraBlockTransaction(raw)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -5289,6 +5309,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 			closure.consumed[utxoref.ForInput(input)] = struct{}{}
 		}
 	}
+	closure.digest = digest.Sum(nil)
 	return closure, nil
 }
 

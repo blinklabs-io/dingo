@@ -15,6 +15,7 @@
 package forging
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -38,7 +39,10 @@ type LeiosValidationReceipt interface {
 // PreparedLeiosSelectionProvider validates candidates at the announcing slot,
 // staging full ledger effects only when admit is called. The session is rolled
 // back; its receipt is valid only while the ledger publication is unchanged.
-// This capability is used only for announcements without a certified closure.
+// When the announcing ranking block also certifies an endorser block, the
+// caller carries that closure's digest in the context
+// (WithLeiosCertifiedClosureDigest): selection then honours the closure and
+// the receipt is bound to it.
 type PreparedLeiosSelectionProvider interface {
 	WithPreparedLeiosSelection(context.Context, []byte, uint64, func(
 		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
@@ -88,6 +92,29 @@ func WithLeiosValidationReceipt(
 	return context.WithValue(ctx, leiosValidationReceiptKey{}, receipt)
 }
 
+type leiosClosureDigestKey struct{}
+
+// WithLeiosCertifiedClosureDigest names the certified closure a ranking block
+// applies. A receipt minted under a digest validates only a header certifying
+// that same closure; a receipt minted without one validates only a header
+// that certifies nothing.
+func WithLeiosCertifiedClosureDigest(
+	ctx context.Context,
+	digest []byte,
+) context.Context {
+	if len(digest) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, leiosClosureDigestKey{}, bytes.Clone(digest))
+}
+
+// LeiosCertifiedClosureDigestFromContext returns the digest set by
+// WithLeiosCertifiedClosureDigest, or nil when the context names none.
+func LeiosCertifiedClosureDigestFromContext(ctx context.Context) []byte {
+	digest, _ := ctx.Value(leiosClosureDigestKey{}).([]byte)
+	return digest
+}
+
 // LeiosValidationReceiptFromContext returns a local prepared selection result.
 func LeiosValidationReceiptFromContext(
 	ctx context.Context,
@@ -103,6 +130,7 @@ func selectPreparedLeiosTransactions(
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	ctx = withClosureBinding(ctx, basis)
 	selected := make([]MempoolTransaction, 0, len(txs))
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}
@@ -125,7 +153,7 @@ func selectPreparedLeiosTransactions(
 			admit func([]byte) error,
 			stillCurrent func() bool,
 		) error {
-			consumed := make(map[utxoref.Key]struct{})
+			consumed := basis.closure.consumedOverlay()
 			created := make(map[utxoref.Key]lcommon.Utxo)
 			for _, candidate := range txs {
 				if err := ctx.Err(); err != nil {
@@ -138,7 +166,8 @@ func selectPreparedLeiosTransactions(
 					truncated = true
 					break
 				}
-				if !validLeiosTransactionReference(candidate) {
+				if basis.closure.applies(candidate.Hash) ||
+					!validLeiosTransactionReference(candidate) {
 					continue
 				}
 				raw, err := leiosBlockTransactionCbor(candidate.Cbor)
@@ -192,6 +221,7 @@ func selectParallelPreparedLeiosTransactions(
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	ctx = withClosureBinding(ctx, basis)
 	selected := make([]MempoolTransaction, 0, len(txs))
 	bodies := make([][]byte, 0, len(txs))
 	truncated := false
@@ -230,7 +260,7 @@ func selectParallelPreparedLeiosTransactions(
 				}
 				return result
 			}
-			consumed := make(map[utxoref.Key]struct{})
+			consumed := basis.closure.consumedOverlay()
 			created := make(map[utxoref.Key]lcommon.Utxo)
 			for range txs {
 				if err := ctx.Err(); err != nil {
@@ -258,7 +288,8 @@ func selectParallelPreparedLeiosTransactions(
 					truncated = true
 					break
 				}
-				if candidate.err != nil {
+				if candidate.err != nil ||
+					basis.closure.applies(candidate.mempool.Hash) {
 					continue
 				}
 				tx, err := validate(candidate.prepared, consumed, created)
@@ -306,4 +337,16 @@ func selectParallelPreparedLeiosTransactions(
 		*basis.preparedBodies = bodies
 	}
 	return selected, truncated, receipt, err
+}
+
+// withClosureBinding makes the receipt minted by a selection carry the
+// certified closure the selection honoured.
+func withClosureBinding(
+	ctx context.Context,
+	basis leiosSelectionBasis,
+) context.Context {
+	if basis.closure == nil {
+		return ctx
+	}
+	return WithLeiosCertifiedClosureDigest(ctx, basis.closure.digest)
 }

@@ -39,6 +39,9 @@ type leiosSelectionReceipt struct {
 	slot         uint64
 	blockNumber  uint64
 	transactions lcommon.Blake2b256
+	// closure is the digest of the certified closure the selection honoured,
+	// or nil when the announcing block certifies nothing.
+	closure []byte
 }
 
 func leiosSelectionDigest(txs [][]byte) lcommon.Blake2b256 {
@@ -75,8 +78,15 @@ func (r *leiosSelectionReceipt) MatchesLeiosAnnouncement(
 		return false
 	}
 	certified, present := certifier.LeiosCertified()
-	return present && !certified &&
-		r.ls.txValidationSnapshotCurrent(r.generation)
+	// The receipt and the header must agree on the certified closure: a
+	// closure-free receipt validates only a header certifying nothing, and a
+	// closure receipt only a header certifying that same closure.
+	expected := forging.LeiosCertifiedClosureDigestFromContext(ctx)
+	if !present || !bytes.Equal(expected, r.closure) ||
+		certified != (len(r.closure) > 0) {
+		return false
+	}
+	return r.ls.txValidationSnapshotCurrent(r.generation)
 }
 
 func (r *leiosSelectionReceipt) StillValidForParent(
@@ -237,6 +247,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 		return nil, err
 	}
 	parentCtx := ctx
+	closure := bytes.Clone(forging.LeiosCertifiedClosureDigestFromContext(ctx))
 	ctx, release := ls.leiosSelectionContext(ctx)
 	defer release()
 	if len(parent) == 0 {
@@ -357,6 +368,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 		slot:         slot,
 		blockNumber:  snapshot.tip.BlockNumber + 1,
 		transactions: leiosSelectionDigest(selected),
+		closure:      closure,
 	}, nil
 }
 

@@ -39,8 +39,18 @@ func prepareFixtureEndorserBlock(
 	slot uint64,
 ) forging.LeiosValidationReceipt {
 	t.Helper()
+	return prepareFixtureEndorserBlockWith(t.Context(), t, f, slot)
+}
+
+func prepareFixtureEndorserBlockWith(
+	ctx context.Context,
+	t *testing.T,
+	f *leiosCertApplyFixture,
+	slot uint64,
+) forging.LeiosValidationReceipt {
+	t.Helper()
 	receipt, err := f.ls.WithPreparedLeiosSelection(
-		t.Context(),
+		ctx,
 		f.originHash,
 		slot,
 		func(
@@ -127,6 +137,119 @@ func TestPreparedLeiosSelectionMatchesFullValidation(t *testing.T) {
 	f.requireEndorserEffects(false)
 }
 
+// A receipt minted under a certified closure validates a header certifying
+// that closure and nothing else; every other context leaves the caller on
+// full validation (ReusePreparedLeiosSelection reports false).
+func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixture(t)
+	closureDigest := bytes.Repeat([]byte{0xc1}, 32)
+	otherDigest := bytes.Repeat([]byte{0xc2}, 32)
+	receipt := prepareFixtureEndorserBlockWith(
+		forging.WithLeiosCertifiedClosureDigest(t.Context(), closureDigest),
+		t,
+		f,
+		leiosCertApplyAnnouncingSlot,
+	)
+	freeReceipt := prepareFixtureEndorserBlock(
+		t, f, leiosCertApplyAnnouncingSlot,
+	)
+	txs := make([][]byte, len(f.ebTxs))
+	for i, raw := range f.ebTxs {
+		txs[i] = bytes.Clone(raw)
+	}
+	certifying, _ := f.block(
+		1, leiosCertApplyAnnouncingSlot, f.originHash, true, true,
+	)
+	plain, _ := f.block(
+		1, leiosCertApplyAnnouncingSlot, f.originHash, false, true,
+	)
+	reuse := func(
+		ctx context.Context,
+		receipt forging.LeiosValidationReceipt,
+
+		header lcommon.BlockHeader,
+		basis []byte,
+	) bool {
+		return ReusePreparedLeiosSelection(
+			forging.WithLeiosValidationReceipt(ctx, receipt),
+			header,
+			basis,
+			txs,
+		)
+	}
+	withDigest := func(d []byte) context.Context {
+		return forging.WithLeiosCertifiedClosureDigest(t.Context(), d)
+	}
+	require.True(
+		t,
+		reuse(withDigest(closureDigest), receipt, certifying.Header(), f.originHash),
+	)
+	// Same closure, but the validation context changed.
+	wrongParent, _ := f.block(
+		1, leiosCertApplyAnnouncingSlot, bytes.Repeat([]byte{0x51}, 32), true, true,
+	)
+	wrongSlot, _ := f.block(
+		1, leiosCertApplyAnnouncingSlot+1, f.originHash, true, true,
+	)
+	wrongNumber, _ := f.block(
+		2, leiosCertApplyAnnouncingSlot, f.originHash, true, true,
+	)
+	for name, header := range map[string]lcommon.BlockHeader{
+		"parent": wrongParent.Header(),
+		"slot":   wrongSlot.Header(),
+		"number": wrongNumber.Header(),
+	} {
+		require.False(
+			t,
+			reuse(withDigest(closureDigest), receipt, header, f.originHash),
+			name,
+		)
+	}
+	require.False(
+		t,
+		reuse(withDigest(otherDigest), receipt, certifying.Header(), f.originHash),
+		"a different closure",
+	)
+	require.False(
+		t,
+		reuse(t.Context(), receipt, certifying.Header(), f.originHash),
+		"a certifying header naming no closure",
+	)
+	require.False(
+		t,
+		reuse(withDigest(closureDigest), receipt, plain.Header(), f.originHash),
+		"a closure receipt cannot validate a header certifying nothing",
+	)
+	require.False(
+		t,
+		reuse(t.Context(), receipt, plain.Header(), f.originHash),
+		"a closure receipt cannot validate a header certifying nothing",
+	)
+	require.False(
+		t,
+		reuse(withDigest(closureDigest), freeReceipt, certifying.Header(), f.originHash),
+		"a closure-free receipt cannot validate a certifying header",
+	)
+	require.True(
+		t,
+		reuse(t.Context(), freeReceipt, plain.Header(), f.originHash),
+	)
+	// The fallback accepts the same transactions at the same context.
+	require.NoError(
+		t,
+		f.ls.ValidateLeiosEndorserBlockTransactions(
+			t.Context(), certifying.Header(), f.originHash, txs,
+		),
+	)
+	f.ls.publishSnapshotsLocked()
+	require.False(
+		t,
+		reuse(withDigest(closureDigest), receipt, certifying.Header(), f.originHash),
+		"a new publication",
+	)
+}
+
 func TestPreparedLeiosReceiptRejectsChangedContext(t *testing.T) {
 	t.Parallel()
 	f := newLeiosCertApplyFixture(t)
@@ -144,7 +267,7 @@ func TestPreparedLeiosReceiptRejectsChangedContext(t *testing.T) {
 		{"slot", 1, leiosCertApplyAnnouncingSlot + 1, f.originHash, false},
 		{"block number", 2, leiosCertApplyAnnouncingSlot, f.originHash, false},
 		{"parent", 1, leiosCertApplyAnnouncingSlot, bytes.Repeat([]byte{0x51}, 32), false},
-		{"certified closure", 1, leiosCertApplyAnnouncingSlot, f.originHash, true},
+		{"certified header without a closure", 1, leiosCertApplyAnnouncingSlot, f.originHash, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			block, _ := f.block(
