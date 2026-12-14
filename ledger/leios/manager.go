@@ -1625,6 +1625,28 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 func (m *VoteManager) committeeAndParamsForEpoch(
 	epoch uint64,
 ) (*epochEntry, error) {
+	// An epoch that begins after a computation read its threshold leaves that
+	// entry non-final: it carries the pre-enactment value, which must not
+	// reach a caller once the epoch is running. The epoch cannot un-begin
+	// short of a rollback, so the second pass reads a final entry; a third
+	// stale result means the chain is moving under the caller, which retries.
+	for range 2 {
+		entry, err := m.committeeAndParamsForEpochOnce(epoch)
+		if err != nil || entry == nil || entry.tauFinal ||
+			epoch > m.epochProvider.CurrentEpoch() {
+			return entry, err
+		}
+	}
+	return nil, fmt.Errorf(
+		"%w: epoch %d began while its quorum threshold was read",
+		ErrCommitteeComputationAborted,
+		epoch,
+	)
+}
+
+func (m *VoteManager) committeeAndParamsForEpochOnce(
+	epoch uint64,
+) (*epochEntry, error) {
 	m.mu.Lock()
 	if entry, ok := m.committees[epoch]; ok {
 		m.mu.Unlock()

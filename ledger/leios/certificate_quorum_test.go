@@ -354,3 +354,67 @@ func TestCertificateQuorumComputationStraddlingBoundaryIsNotMemoized(
 	require.ErrorIs(t, err, ErrQuorumNotMet)
 	require.ErrorContains(t, err, "threshold 3/4")
 }
+
+func TestCertificateQuorumValidationStraddlingBoundaryUsesEnactedThreshold(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	params := &fakeParamsProvider{tau: big.NewRat(11, 20)}
+	fixture := newQuorumCertificateFixture(t, params)
+	epoch := fixture.committee.committee.Epoch
+	epochs := &advancingEpochProvider{}
+	epochs.current.Store(epoch - 1)
+	fixture.mgr.epochProvider = epochs
+	parking := &parkingStakeProvider{
+		StakeDistributionProvider: fixture.mgr.stakeProvider,
+		entered:                   make(chan struct{}),
+		release:                   make(chan struct{}),
+	}
+	fixture.mgr.stakeProvider = parking
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(parking.release) }) }
+	defer release()
+
+	votes := fixture.committee.signVotes(
+		t,
+		fixture.msg,
+		quorumJustOver55Percent...,
+	)
+	cert, err := BuildEbCertificate(
+		77,
+		lcommon.NewBlake2b256([]byte("eb")),
+		fixture.committee.committee,
+		votes,
+	)
+	require.NoError(t, err)
+
+	// The validation reads the threshold carried forward from the previous
+	// epoch, then parks in the stake provider.
+	done := make(chan error, 1)
+	go func() {
+		done <- fixture.mgr.ValidateDijkstraCertificate(
+			epoch,
+			cert.Signers,
+			cert.AggregatedSignature,
+			fixture.msg,
+		)
+	}()
+	<-parking.entered
+
+	// The epoch begins and enacts a higher threshold while it is parked.
+	params.mu.Lock()
+	params.tauByEpoch = map[uint64]*big.Rat{epoch: big.NewRat(3, 4)}
+	params.mu.Unlock()
+	epochs.current.Store(epoch)
+	fixture.mgr.handleEpochTransition(event.EpochTransitionEvent{
+		PreviousEpoch: epoch - 1,
+		NewEpoch:      epoch,
+	})
+	release()
+
+	// 310 of 550 meets 11/20 but not 3/4.
+	err = <-done
+	require.ErrorIs(t, err, ErrQuorumNotMet)
+	require.ErrorContains(t, err, "threshold 3/4")
+}
