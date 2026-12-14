@@ -608,25 +608,50 @@ func (s *Store) rowAt(
 	return getRow(txn, pk)
 }
 
-// rowBefore is a row's value before its first change after a slot.
+// rowBefore is a row's value before its first change after a slot, and the
+// slot of that change.
 type rowBefore struct {
 	v       []byte
 	present bool
+	slot    uint64
 }
 
 // journalAfter is what the state journal records after a slot about the rows
 // under a prefix: the value each changed row had before its first change, and
-// the prefixes a range tombstone says were empty, every row under which is
-// absent as of the slot.
+// the prefixes a range tombstone says were empty, with the slot of each
+// prefix's first tombstone.
 type journalAfter struct {
-	restored   map[string]rowBefore
-	tombstones [][]byte
+	restored       map[string]rowBefore
+	tombstones     [][]byte
+	tombstoneSlots []uint64
 }
 
+// addTombstone records a tombstone for prefix at slot; the walk is in slot
+// order, so the first one for a prefix is the earliest.
+func addTombstone(j *journalAfter, prefix []byte, slot uint64) {
+	j.tombstones = append(j.tombstones, bytes.Clone(prefix))
+	j.tombstoneSlots = append(j.tombstoneSlots, slot)
+}
+
+// tombstoned reports whether a tombstone covers k: a row under it with no
+// journal entry of its own is absent as of the slot.
 func (j journalAfter) tombstoned(k []byte) bool {
 	return slices.ContainsFunc(j.tombstones, func(p []byte) bool {
 		return bytes.HasPrefix(k, p)
 	})
+}
+
+// hides reports whether a tombstone covering k comes at or before b's slot.
+// A rollback undoes the entries newest first and, within a slot, a row's
+// entry before its prefix's, so such a tombstone drops the row b restores,
+// and a later one does not.
+func (j journalAfter) hides(k []byte, b rowBefore) bool {
+	for i, p := range j.tombstones {
+		if j.tombstoneSlots[i] <= b.slot && bytes.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // readJournalAfter walks the state journal after slot once and collects what
@@ -667,7 +692,7 @@ func (s *Store) readJournalAfter(
 				return errors.New("badgerutxo: malformed state journal entry")
 			}
 			if v[0] == tombstoneMark {
-				j.tombstones = append(j.tombstones, bytes.Clone(k[9:]))
+				addTombstone(&j, k[9:], binary.BigEndian.Uint64(k[1:9]))
 				return nil
 			}
 			if !bytes.HasPrefix(k[9:], prefix) || !inRange(k[9:]) {
@@ -676,7 +701,9 @@ func (s *Store) readJournalAfter(
 			if _, seen := j.restored[string(k[9:])]; seen {
 				return nil
 			}
-			j.restored[string(k[9:])] = rowBefore{v[1:], v[0] == 1}
+			j.restored[string(k[9:])] = rowBefore{
+				v[1:], v[0] == 1, binary.BigEndian.Uint64(k[1:9]),
+			}
 			return nil
 		})
 	if err != nil {
@@ -759,9 +786,7 @@ func (s *Store) readJournalAfterPrefixes(
 			// readJournalAfter keeps a tombstone under or above its prefix.
 			for i, p := range prefixes {
 				if bytes.HasPrefix(pk, p) || bytes.HasPrefix(p, pk) {
-					out[i].tombstones = append(
-						out[i].tombstones, bytes.Clone(pk),
-					)
+					addTombstone(&out[i], pk, binary.BigEndian.Uint64(k[1:9]))
 				}
 			}
 			continue
@@ -770,7 +795,9 @@ func (s *Store) readJournalAfterPrefixes(
 			if _, seen := out[i].restored[string(pk)]; seen {
 				continue
 			}
-			out[i].restored[string(pk)] = rowBefore{v[1:], v[0] == 1}
+			out[i].restored[string(pk)] = rowBefore{
+				v[1:], v[0] == 1, binary.BigEndian.Uint64(k[1:9]),
+			}
 		}
 	}
 	return out, nil
@@ -848,7 +875,7 @@ func (s *Store) rowsWithJournal(
 		return err
 	}
 	for k, b := range j.restored {
-		if b.present && !j.tombstoned([]byte(k)) {
+		if b.present && !j.hides([]byte(k), b) {
 			rows = append(rows, row{[]byte(k), b.v})
 		}
 	}
@@ -877,15 +904,14 @@ func (s *Store) eachRowAt(
 		return err
 	}
 	err = eachPrefix(txn, prefix, func(k, v []byte) error {
-		if j.tombstoned(k) {
-			return nil
-		}
 		if b, ok := j.restored[string(k)]; ok {
 			delete(j.restored, string(k))
-			if !b.present {
+			if !b.present || j.hides(k, b) {
 				return nil
 			}
 			v = b.v
+		} else if j.tombstoned(k) {
+			return nil
 		}
 		return fn(k, v)
 	})
@@ -894,7 +920,7 @@ func (s *Store) eachRowAt(
 	}
 	// What remains are the rows deleted after slot.
 	for k, b := range j.restored {
-		if b.present && !j.tombstoned([]byte(k)) {
+		if b.present && !j.hides([]byte(k), b) {
 			if err := fn([]byte(k), b.v); err != nil {
 				return err
 			}

@@ -15,6 +15,7 @@
 package badgerutxo_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -263,4 +264,69 @@ func TestTombstoneIfEmptyKeepsARowDeletedAtItsSlot(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, ok, "split %v: the row put at slot 20 after a rollback to 10", split)
 	}
+}
+
+// TestRowsAtKeepsARowRestoredBeforeALaterTombstone checks that a read of the
+// rows under a prefix as of a slot returns a row whose first change after
+// the slot comes before a later tombstone on its prefix, as RowAt and a
+// rollback to the slot do.
+func TestRowsAtKeepsARowRestoredBeforeALaterTombstone(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	prefix := badgerutxo.RewardEpochPrefix(7)
+	apply := func(slot uint64, puts ...badgerutxo.RowPut) {
+		t.Helper()
+		tip := point(slot, byte(slot))
+		_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{Rows: puts})
+		require.NoError(t, err)
+	}
+	a, b := denseEpochRowKey(7, 0), denseEpochRowKey(7, 1)
+	apply(10, badgerutxo.RowPut{Slot: 10, Key: a, Value: []byte{10}})
+	apply(20, badgerutxo.RowPut{Slot: 20, Key: a, Delete: true})
+	apply(30,
+		badgerutxo.RowPut{Slot: 30, Key: prefix, TombstoneIfEmpty: true},
+		badgerutxo.RowPut{
+			Slot: 30, Key: b, Value: []byte{30}, UnlessTombstoned: prefix,
+		},
+	)
+	rowsAt := func(slot uint64) map[string][]byte {
+		t.Helper()
+		got := map[string][]byte{}
+		require.NoError(t, s.RowsAt(prefix, slot, func(k, v []byte) error {
+			got[string(k)] = bytes.Clone(v)
+			return nil
+		}))
+		// The read of several prefixes collects the journal in a walk of
+		// its own and returns the same rows.
+		each := map[string][]byte{}
+		require.NoError(t, s.RowsAtPrefixes(t.Context(), [][]byte{prefix}, slot,
+			func(_ int, k, v []byte) error {
+				each[string(k)] = bytes.Clone(v)
+				return nil
+			}))
+		require.Equal(t, got, each, "rows of several prefixes as of slot %d", slot)
+		return got
+	}
+	v, ok, err := s.RowAt(a, 15)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []byte{10}, v)
+	require.Equal(t, map[string][]byte{string(a): {10}}, rowsAt(15),
+		"rows as of slot 15")
+	require.Empty(t, rowsAt(25), "rows as of slot 25")
+	require.Equal(t, map[string][]byte{string(b): {30}}, rowsAt(35),
+		"rows as of slot 35")
+
+	// A tombstone at the slot of the row's entry drops the row, as a
+	// rollback that undoes the row's entry before its prefix's does.
+	apply(40,
+		badgerutxo.RowPut{Slot: 40, Key: b, Value: []byte{40}},
+		badgerutxo.RowPut{Slot: 40, Key: prefix, TombstonePrefix: true},
+	)
+	_, ok, err = s.RowAt(b, 35)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Empty(t, rowsAt(35), "rows as of slot 35 behind a tombstone at 40")
 }

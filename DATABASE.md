@@ -3424,8 +3424,10 @@ A state journal entry whose first value byte is `2` is a range tombstone
 entry's slot. Rows written under it with `RowPut.SkipJournal` carry no entry
 of their own, so one entry stands for a whole epoch-keyed prefix. A rollback
 past the entry deletes every row under the prefix, `RowAt` and `RowsAt` as of
-an earlier slot find none of them, and `RowKeysChangedAfter` lists the rows
-currently under it. `RowPut.WipePrefix` deletes every row under a prefix with
+an earlier slot find none of them except a row whose own entry is at an
+earlier slot than the tombstone, which a rollback restores after the
+tombstone is undone, and `RowKeysChangedAfter` lists the rows currently under
+it. `RowPut.WipePrefix` deletes every row under a prefix with
 no entry at all, which is how a prune drops rows a rollback must not restore.
 
 `RowPut.TombstoneIfEmpty` writes the tombstone only when no row is under the
