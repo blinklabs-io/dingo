@@ -334,8 +334,12 @@ WHERE epoch = 2 AND folded`,
 	)
 	// The pending-credit read first finds the epochs holding an unfolded
 	// credit, one seek of the pending-round index per epoch.
-	epochProbe := regexp.MustCompile(`^SELECT MIN\(epoch\) FROM reward_account_output`)
-	epochSeek := regexp.MustCompile(`idx_reward_account_output_pending_round .*epoch>\?`)
+	epochProbe := regexp.MustCompile(
+		`^SELECT MIN\(epoch\) FROM reward_account_output`,
+	)
+	epochSeek := regexp.MustCompile(
+		`idx_reward_account_output_pending_round .*epoch>\?`,
+	)
 	var idStatements, rowStatements, maintenanceStatements int
 	for _, statement := range claimSQL {
 		if !strings.Contains(statement, "reward_account_output") ||
@@ -364,7 +368,13 @@ WHERE epoch = 2 AND folded`,
 		case idFrom.MatchString(statement):
 			idStatements++
 			require.Regexp(t, idSeek, plan, "statement: %s", statement)
-			require.NotContains(t, plan, "TEMP B-TREE", "statement: %s", statement)
+			require.NotContains(
+				t,
+				plan,
+				"TEMP B-TREE",
+				"statement: %s",
+				statement,
+			)
 		case rowFrom.MatchString(statement):
 			rowStatements++
 			require.Regexp(t, rowSeek, plan, "statement: %s", statement)
@@ -406,9 +416,12 @@ func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
 		ids[i] = int64(i + 1)
 	}
 	query := store.claimUnfoldedRewardCreditsSQL(
-		store.claimByIDFrom(), "rao.id IN ("+bindPlaceholders(len(ids))+")",
+		store.claimByIDFrom(), "rao.id IN ("+bindPlaceholders(len(ids))+")", 0,
 	)
-	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, ids...)
+	rows, err := conn.QueryContext(
+		t.Context(),
+		"EXPLAIN QUERY PLAN "+query,
+		ids...)
 	require.NoError(t, err)
 	var plan []string
 	for rows.Next() {
@@ -422,4 +435,189 @@ func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
 	joined := strings.Join(plan, "; ")
 	require.Contains(t, joined, "SEARCH rao USING INTEGER PRIMARY KEY", joined)
 	require.NotContains(t, joined, "epoch_pool_cred_type", joined)
+}
+
+func TestCredentialClaimSeeksOnlyUnfoldedCreditedEpochs(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	key, pool := bytesRepeat(0x51, 28), bytesRepeat(0x61, 28)
+	require.NoError(t, store.CreateAccount(nil, &models.Account{
+		StakingKey: key, Active: true, Reward: types.Uint64(18),
+		DrepType: models.DrepTypeAlwaysAbstain,
+	}))
+	row := func(epoch uint64, credential []byte, kind string, spendable, guarded bool) *models.RewardAccountOutput {
+		return &models.RewardAccountOutput{
+			Epoch: epoch, StakingKey: credential, PoolKeyHash: pool,
+			RewardType: kind, Amount: 1, Spendable: spendable,
+			Guarded: guarded, BoundarySlot: epoch * 100,
+		}
+	}
+	var rounds []models.RewardCreditRound
+	var outputs []*models.RewardAccountOutput
+	for epoch := uint64(1); epoch <= 20; epoch++ {
+		rounds = append(rounds, models.RewardCreditRound{
+			SnapshotEpoch: epoch, BoundarySlot: epoch * 100,
+		})
+		outputs = append(outputs, row(epoch, key, "member", true, false))
+	}
+	outputs = append(outputs,
+		row(19, key, "leader", false, false),
+		row(20, key, "leader", true, true),
+		row(21, key, "member", true, false),
+		row(19, bytesRepeat(0x52, 28), "member", true, false),
+	)
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+	_, err := store.writeDB.Exec(
+		`UPDATE reward_account_output SET folded = TRUE WHERE epoch < 19`,
+	)
+	require.NoError(t, err)
+	require.NoError(t, store.SetPendingRewardCreditRounds(rounds, nil))
+	mark := len(recorder.executions())
+	claimed, err := store.ClaimPendingRewardCreditsForCredential(0, key, nil)
+	require.NoError(t, err)
+	require.Len(t, claimed, 2)
+	require.Equal(t, uint64(19), claimed[0].Epoch)
+	require.Equal(t, uint64(20), claimed[1].Epoch)
+	var claims int
+	for _, execution := range recorder.executions()[mark:] {
+		if !strings.Contains(
+			execution.query,
+			"FROM reward_account_output rao",
+		) ||
+			!strings.Contains(execution.query, "ORDER BY rao.id") {
+			continue
+		}
+		claims++
+		plan := queryPlan(t, store.writeDB, execution.query, execution.args...)
+		require.Contains(
+			t,
+			plan,
+			"idx_reward_account_output_credential_epoch",
+			plan,
+		)
+		// A full credited-round IN iterator probes folded history too. The
+		// claim must instead seek credited rows by the unfolded epochs.
+		require.Contains(
+			t,
+			plan,
+			"SEARCH reward_credit_round USING INTEGER PRIMARY KEY",
+			plan,
+		)
+	}
+	require.Equal(t, 1, claims, "the real credential claim must be observed")
+	again, err := store.ClaimPendingRewardCreditsForCredential(0, key, nil)
+	require.NoError(t, err)
+	require.Empty(
+		t,
+		again,
+		"guarded, unspendable and uncredited rows stay excluded",
+	)
+}
+
+func TestCredentialClaimUnfoldedEpochBound(t *testing.T) {
+	t.Parallel()
+	for _, count := range []int{0, maxUnfoldedCreditEpochs, maxUnfoldedCreditEpochs + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			t.Parallel()
+			store := newManagementTestStore(t)
+			key := bytesRepeat(0x53, 28)
+			require.NoError(
+				t,
+				store.CreateAccount(
+					nil,
+					&models.Account{StakingKey: key, Active: true},
+				),
+			)
+			var rounds []models.RewardCreditRound
+			var outputs []*models.RewardAccountOutput
+			for index := range count {
+				epoch := uint64(index + 1)
+				rounds = append(
+					rounds,
+					models.RewardCreditRound{
+						SnapshotEpoch: epoch,
+						BoundarySlot:  epoch * 100,
+					},
+				)
+				outputs = append(outputs, &models.RewardAccountOutput{
+					Epoch: epoch, StakingKey: key, PoolKeyHash: bytesRepeat(0x62, 28),
+					RewardType: "member", Amount: 1, Spendable: true, BoundarySlot: epoch * 100,
+				})
+			}
+			require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+			require.NoError(t, store.SetPendingRewardCreditRounds(rounds, nil))
+			claimed, err := store.ClaimPendingRewardCreditsForCredential(
+				0,
+				key,
+				nil,
+			)
+			require.NoError(t, err)
+			require.Len(t, claimed, count)
+			again, err := store.ClaimPendingRewardCreditsForCredential(
+				0,
+				key,
+				nil,
+			)
+			require.NoError(t, err)
+			require.Empty(t, again)
+		})
+	}
+}
+
+func TestCredentialClaimSeesUncommittedRoundAndFold(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	key := bytesRepeat(0x54, 28)
+	txn := store.Transaction(t.Context())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	require.NoError(
+		t,
+		store.CreateAccount(
+			txn,
+			&models.Account{StakingKey: key, Active: true},
+		),
+	)
+	require.NoError(
+		t,
+		store.SaveRewardAccountOutputs([]*models.RewardAccountOutput{
+			{
+				Epoch:        1,
+				StakingKey:   key,
+				PoolKeyHash:  bytesRepeat(0x63, 28),
+				RewardType:   "member",
+				Amount:       11,
+				Spendable:    true,
+				BoundarySlot: 100,
+			},
+		}, txn),
+	)
+	require.NoError(
+		t,
+		store.SetPendingRewardCreditRounds([]models.RewardCreditRound{
+			{SnapshotEpoch: 1, BoundarySlot: 100},
+		}, txn),
+	)
+	claimed, err := store.ClaimPendingRewardCreditsForCredential(0, key, txn)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	again, err := store.ClaimPendingRewardCreditsForCredential(0, key, txn)
+	require.NoError(t, err)
+	require.Empty(t, again)
+	require.NoError(t, txn.Rollback())
+	rounds, err := store.GetPendingRewardCreditRounds(nil)
+	require.NoError(t, err)
+	require.Empty(t, rounds)
+}
+
+func TestCredentialClaimRejectsMissingOutputTable(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	_, err := store.writeDB.Exec(`DROP TABLE reward_account_output`)
+	require.NoError(t, err)
+	_, err = store.ClaimPendingRewardCreditsForCredential(
+		0,
+		bytesRepeat(0x55, 28),
+		nil,
+	)
+	require.ErrorContains(t, err, "reward_account_output")
 }

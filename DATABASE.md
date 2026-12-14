@@ -2689,7 +2689,10 @@ consume a growing SQL bind list. Historical reads include only rounds whose
 `ClaimUnfoldedRewardCredits` (up to a limit of one round's rows, in `id` order)
 select a credited round's unfolded rows, with `FOR UPDATE` on PostgreSQL and
 MySQL, set `folded` on them and return them for the caller to write to their
-accounts in the same transaction. `FoldPendingRewardAccountOutputs` sets
+accounts in the same transaction. On SQLite, a credential claim restricts
+credited-round membership to the bounded set of epochs that still hold
+unfolded credits, observed inside that write transaction; exceeding the bound
+keeps the complete credited set. `FoldPendingRewardAccountOutputs` sets
 `folded` on one credential's rows. Lookups of one stake credential's unfolded
 rows test the flag as `NOT folded`, so SQLite reads them on the credential
 index rather than the `(spendable, guarded, folded, epoch)` pending index,
