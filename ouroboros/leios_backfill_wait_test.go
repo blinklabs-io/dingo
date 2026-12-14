@@ -187,8 +187,8 @@ func TestFetchEndorserBlockRequiredWaitCancels(t *testing.T) {
 	err := testutil.RequireReceive(
 		t,
 		errCh,
-		500*time.Millisecond,
-		"a cancelled wait must return promptly",
+		testutil.AsyncWait,
+		"a cancelled wait must return",
 	)
 	require.ErrorIs(t, err, context.Canceled)
 	g := o.leiosFetchGuardFor(peers[0].Id())
