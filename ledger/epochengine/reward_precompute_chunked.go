@@ -812,7 +812,11 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		)...)
 		accountOutputs = append(accountOutputs, rewardAccountOutputs(
 			round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
-			res.Rewards,
+			append(res.Rewards, zeroLeaderRewards(
+				[]rewards.Pool{pool},
+				[]rewards.PoolReward{poolReward},
+				round.Params,
+			)...),
 		)...)
 		cursor.LastPoolKeyHash = hex.EncodeToString(input.PoolKeyHash)
 		cursor.EffectiveRewards, err = addRewardTotalChecked(

@@ -1090,7 +1090,10 @@ func (e *Engine) CalculateStakeRewardApplication(
 		rewardSnapshotEpoch,
 		capturedSlot,
 		boundarySlot,
-		result.AccountRewards,
+		append(
+			result.AccountRewards,
+			zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)...,
+		),
 	)
 	cursor := RewardPrecomputeCursor{
 		FormatVersion: rewardPrecomputeCursorFormatVersion,
@@ -2374,7 +2377,11 @@ func PrecomputedRewardOutputsComplete(
 		}
 		seenAccountOutputs[identityKey] = struct{}{}
 		amount := uint64(output.Amount)
-		if amount == 0 {
+		// zeroLeaderRewards keeps a pool's zero leader reward as a row;
+		// PrecomputedRewardAccountAmountsMatchInputs ties it to the pool's
+		// stored leader reward. A zero member reward is never kept.
+		if amount == 0 &&
+			rewards.RewardType(output.RewardType) != rewards.RewardTypeLeader {
 			return false, nil
 		}
 		poolKey := string(output.PoolKeyHash)
@@ -4773,6 +4780,50 @@ func rewardAccountOutputs(
 			Spendable:     reward.Spendable,
 			CapturedSlot:  capturedSlot,
 			BoundarySlot:  boundarySlot,
+		})
+	}
+	return ret
+}
+
+// zeroLeaderRewards returns a zero-amount leader reward for every pool that
+// made a block but earned its reward account nothing, as when its pledge is
+// not met. The ledger (mkPoolRewardInfo) records a leader reward for every
+// pool with a block whatever its amount, and the account reward history lists
+// it, but the calculator drops it because it moves no lovelace. Saved as an
+// output it changes no balance or total: every credit and total adds its
+// amount. The prefilter and spendability decide it as they do a positive
+// leader reward. Before Allegra a credential keeps one reward chosen across
+// pools, and a zero candidate could displace the one Calculate chose, so
+// those rounds keep no zero rows. A pool owed a negative leader reward is
+// not given one either: its reward is not zero.
+func zeroLeaderRewards(
+	pools []rewards.Pool,
+	poolRewards []rewards.PoolReward,
+	params rewards.Parameters,
+) []rewards.AccountReward {
+	if !params.SupportsPerPoolMemberRewards() || len(poolRewards) == 0 {
+		return nil
+	}
+	byPool := make(map[rewards.PoolID]rewards.PoolReward, len(poolRewards))
+	for _, poolReward := range poolRewards {
+		byPool[poolReward.PoolID] = poolReward
+	}
+	var ret []rewards.AccountReward
+	for _, pool := range pools {
+		poolReward, ok := byPool[pool.ID]
+		if !ok || pool.BlocksProduced == 0 ||
+			poolReward.LeaderReward != 0 ||
+			poolReward.LeaderRewardDeficit != 0 {
+			continue
+		}
+		if params.RequiresRewardPrefilter() && !pool.RewardAccountRegistered {
+			continue
+		}
+		ret = append(ret, rewards.AccountReward{
+			Credential: pool.RewardAccount,
+			PoolID:     pool.ID,
+			Type:       rewards.RewardTypeLeader,
+			Spendable:  pool.RewardAccountEligible,
 		})
 	}
 	return ret
