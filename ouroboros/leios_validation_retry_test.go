@@ -101,7 +101,7 @@ func TestLeiosValidationRetryDuringPendingAttemptIsNotLost(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		firstStarted,
-		time.Second,
+		testutil.AsyncWait,
 		"first validation attempt start",
 	)
 	// The basis block becomes the ledger tip while the first attempt runs.
@@ -111,7 +111,7 @@ func TestLeiosValidationRetryDuringPendingAttemptIsNotLost(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		retried,
-		5*time.Second,
+		testutil.AsyncWait,
 		"validation retried after the pending attempt finished",
 	)
 	require.Eventually(t, func() bool {
@@ -119,7 +119,7 @@ func TestLeiosValidationRetryDuringPendingAttemptIsNotLost(t *testing.T) {
 		defer o.leiosMu.RUnlock()
 		return o.leiosEndorserBlocks[key].semanticValidationStatus ==
 			leiosEBValidationValid
-	}, 5*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 }
 
 // concurrentLeiosValidationLedger serves endorser-block validation from
@@ -279,7 +279,7 @@ func TestLeiosValidationNotRetriedByLedgerBlockEventBeforeApply(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		attempts,
-		5*time.Second,
+		testutil.AsyncWait,
 		"chain update retry before the ledger apply",
 	)
 
@@ -291,14 +291,14 @@ func TestLeiosValidationNotRetriedByLedgerBlockEventBeforeApply(t *testing.T) {
 		defer o.leiosMu.RUnlock()
 		return o.leiosEndorserBlocks[key].semanticValidationStatus ==
 			leiosEBValidationUnknown
-	}, 5*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 
 	applied.Store(true)
 	o.RetryLeiosEndorserBlockValidations()
 	testutil.RequireReceive(
 		t,
 		attempts,
-		5*time.Second,
+		testutil.AsyncWait,
 		"retry after the ledger apply",
 	)
 	require.Eventually(t, func() bool {
@@ -306,5 +306,5 @@ func TestLeiosValidationNotRetriedByLedgerBlockEventBeforeApply(t *testing.T) {
 		defer o.leiosMu.RUnlock()
 		return o.leiosEndorserBlocks[key].semanticValidationStatus ==
 			leiosEBValidationValid
-	}, 5*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 }

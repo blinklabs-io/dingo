@@ -79,7 +79,7 @@ func TestLeiosNotifyStartedUnregisteredConnectionCloses(t *testing.T) {
 	request, err := cbor.Encode(leiosnotify.NewMsgNotificationRequestNext())
 	require.NoError(t, err)
 	segment := muxer.NewSegment(leiosnotify.ProtocolId, request, false)
-	require.NoError(t, peer.SetWriteDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, peer.SetWriteDeadline(time.Now().Add(testutil.AsyncWait)))
 	require.NoError(
 		t,
 		binary.Write(peer, binary.BigEndian, segment.SegmentHeader),
@@ -92,17 +92,17 @@ func TestLeiosNotifyStartedUnregisteredConnectionCloses(t *testing.T) {
 		defer o.leiosEBLog.mu.Unlock()
 		_, waiting := o.leiosEBLog.cursors[key]
 		return waiting
-	}, 5*time.Second, "started callback to wait before manager publication")
+	}, testutil.AsyncWait, "started callback to wait before manager publication")
 	require.Nil(t, o.connManager.GetConnectionById(connID))
 	closeConnection()
 	server.Stop(context.Background())
 	testutil.RequireReceive(
 		t,
 		finished,
-		time.Second,
+		testutil.AsyncWait,
 		"connection closure must release the started callback without manager notification",
 	)
-	testutil.RequireReceive(t, server.DoneChan(), time.Second,
+	testutil.RequireReceive(t, server.DoneChan(), testutil.AsyncWait,
 		"protocol completion must follow callback return")
 	o.leiosEBLog.mu.Lock()
 	_, retained := o.leiosEBLog.cursors[key]
@@ -248,13 +248,13 @@ func TestLeiosNotifyClientStartBindsRealServerOwner(t *testing.T) {
 	clientResult := testutil.RequireReceive(
 		t,
 		clientCh,
-		5*time.Second,
+		testutil.AsyncWait,
 		"real LeiosNotify client handshake",
 	)
 	serverResult := testutil.RequireReceive(
 		t,
 		serverCh,
-		5*time.Second,
+		testutil.AsyncWait,
 		"real LeiosNotify server handshake",
 	)
 	require.NoError(t, clientResult.err)
@@ -328,10 +328,10 @@ func TestLeiosNotifyClientContinuesAfterFirstNotification(t *testing.T) {
 		serverCh <- result{conn: conn, err: err}
 	}()
 	clientResult := testutil.RequireReceive(
-		t, clientCh, 5*time.Second, "real LeiosNotify client handshake",
+		t, clientCh, testutil.AsyncWait, "real LeiosNotify client handshake",
 	)
 	serverResult := testutil.RequireReceive(
-		t, serverCh, 5*time.Second, "real LeiosNotify server handshake",
+		t, serverCh, testutil.AsyncWait, "real LeiosNotify server handshake",
 	)
 	require.NoError(t, clientResult.err)
 	require.NoError(t, serverResult.err)
@@ -346,7 +346,7 @@ func TestLeiosNotifyClientContinuesAfterFirstNotification(t *testing.T) {
 		defer sender.leiosEBLog.mu.Unlock()
 		_, registered := sender.leiosEBLog.cursors[serverKey]
 		return registered
-	}, time.Second, "notification request to register the server cursor")
+	}, testutil.AsyncWait, "notification request to register the server cursor")
 	markLeiosRbAnnounced(sender.leiosEBLog, serverKey, lcommon.Blake2b256{})
 
 	for voterID := range uint64(4) {
@@ -360,7 +360,7 @@ func TestLeiosNotifyClientContinuesAfterFirstNotification(t *testing.T) {
 		sender.leiosEBLog.mu.Lock()
 		defer sender.leiosEBLog.mu.Unlock()
 		return sender.leiosEBLog.base == 4 && len(sender.leiosEBLog.items) == 0
-	}, 2*time.Second, "client to consume notifications after the first response")
+	}, testutil.AsyncWait, "client to consume notifications after the first response")
 }
 
 func TestLeiosNotifyClosedOwnerCannotRecreateCursor(t *testing.T) {
@@ -422,13 +422,13 @@ func TestLeiosNotifyIdleRequestReleasedByDisconnect(t *testing.T) {
 		defer f.o.leiosEBLog.mu.Unlock()
 		_, ok := f.o.leiosEBLog.cursors[key]
 		return ok
-	}, 5*time.Second, "idle notification request to register its cursor")
+	}, testutil.AsyncWait, "idle notification request to register its cursor")
 	require.NoError(t, f.h.Disconnect())
 	close(connectionDone)
 	testutil.RequireReceive(
 		t,
 		finished,
-		5*time.Second,
+		testutil.AsyncWait,
 		"idle callback to exit on connection closure",
 	)
 	// Callback completion removes the owner-specific cursor.
@@ -437,7 +437,7 @@ func TestLeiosNotifyIdleRequestReleasedByDisconnect(t *testing.T) {
 		defer f.o.leiosEBLog.mu.Unlock()
 		_, retained := f.o.leiosEBLog.cursors[key]
 		return !retained
-	}, 5*time.Second, "closed connection cursor to be removed")
+	}, testutil.AsyncWait, "closed connection cursor to be removed")
 	select {
 	case <-server.DoneChan():
 		t.Fatal("test must not close protocol completion to release callback")
@@ -516,13 +516,13 @@ func TestLeiosNotifyOfferKeepsConnectionClosureObserver(t *testing.T) {
 		defer o.leiosEBLog.mu.Unlock()
 		_, registered := o.leiosEBLog.cursors[key]
 		return registered
-	}, time.Second, "request-next callback to register its cursor")
+	}, testutil.AsyncWait, "request-next callback to register its cursor")
 	point := ocommon.NewPoint(1, []byte{1})
 	o.leiosEBLog.append(leiosForgedEBEntry{point: &point})
 	got := testutil.RequireReceive(
 		t,
 		resultCh,
-		time.Second,
+		testutil.AsyncWait,
 		"request-next callback to return an offer",
 	)
 	require.NoError(t, got.err)
@@ -535,7 +535,7 @@ func TestLeiosNotifyOfferKeepsConnectionClosureObserver(t *testing.T) {
 		defer o.leiosEBLog.mu.Unlock()
 		_, retained := o.leiosEBLog.cursors[key]
 		return !retained
-	}, time.Second, "connection observer to remove returned offer cursor")
+	}, testutil.AsyncWait, "connection observer to remove returned offer cursor")
 }
 
 func TestLeiosNotifyCompletedProtocolReturnsWithoutCursor(t *testing.T) {
@@ -553,7 +553,7 @@ func TestLeiosNotifyCompletedProtocolReturnsWithoutCursor(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		finished,
-		time.Second,
+		testutil.AsyncWait,
 		"completed protocol callback to return",
 	)
 	require.Empty(t, o.leiosEBLog.cursors)
@@ -585,16 +585,23 @@ func TestLeiosNotifyUnregisteredConnectionWaitsForProtocolCompletion(
 		finished <- err
 	}()
 	t.Cleanup(func() { _ = server.Stop(context.Background()) })
-	testutil.RequireNoReceive(
-		t,
-		finished,
-		50*time.Millisecond,
-		"an unregistered connection must not be treated as a live-protocol disconnect",
-	)
+	// The owner is recorded under the log's lock just before the callback
+	// parks, and the callback only returns a nil error from before that
+	// point. Stopping any earlier would race the callback's entry check.
+	key := leiosConnectionIdString(gouroboros.ConnectionId{})
+	testutil.WaitForCondition(t, func() bool {
+		if len(finished) > 0 {
+			return true
+		}
+		o.leiosEBLog.mu.Lock()
+		defer o.leiosEBLog.mu.Unlock()
+		return o.leiosEBLog.owners[key] == server
+	}, testutil.AsyncWait, "callback to register as the connection owner")
 	server.Stop(context.Background())
-	err := testutil.RequireReceive(t, finished, time.Second,
+	err := testutil.RequireReceive(t, finished, testutil.AsyncWait,
 		"protocol completion must release the callback")
-	require.Error(t, err)
+	require.Error(t, err,
+		"an unregistered connection must not be treated as a live-protocol disconnect")
 }
 
 // next lets log-only tests reserve entries without a connection lifecycle.
@@ -676,7 +683,7 @@ func TestLeiosNotifyRequestDuringInFlightSendServesNextEntry(t *testing.T) {
 	got := testutil.RequireReceive(
 		t,
 		next,
-		2*time.Second,
+		testutil.AsyncWait,
 		"reporting the send must release the waiting request",
 	)
 	require.NoError(t, got.err)

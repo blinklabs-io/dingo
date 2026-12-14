@@ -301,7 +301,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	require.True(t, cm.AddConnection(deadConn, false, "dead"))
 	require.True(t, cm.AddConnection(healthyConn, false, "healthy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -368,7 +368,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	evt := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the dead leios-fetch connection",
 	)
 	require.Equal(t, deadConn.Id(), evt.ConnectionId)
@@ -386,7 +386,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	require.Eventually(
 		t,
 		func() bool { return cm.GetConnectionById(deadConn.Id()) == nil },
-		2*time.Second,
+		testutil.AsyncWait,
 		time.Millisecond,
 		"diagnosed connection was not removed",
 	)
@@ -409,7 +409,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	evt2 := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the second dead leios-fetch connection",
 	)
 	require.Equal(t, healthyConn.Id(), evt2.ConnectionId)
@@ -461,7 +461,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(deadConn, false, "dead"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -507,7 +507,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 	evt := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the sole dead leios-fetch connection",
 	)
 	require.Equal(t, deadConn.Id(), evt.ConnectionId)
@@ -529,7 +529,7 @@ func TestFetchEndorserBlockByPointReportsNoPeer(t *testing.T) {
 		connmanager.ConnectionManagerConfig{},
 	)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -553,7 +553,7 @@ func TestFetchEndorserBlockByPointReportsNoPeerAfterDisconnect(t *testing.T) {
 		connmanager.ConnectionManagerConfig{},
 	)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -625,7 +625,7 @@ func TestFetchEndorserBlockByPointPrefersExactOfferSource(t *testing.T) {
 	require.True(t, cm.AddConnection(wrongConn, false, "wrong"))
 	require.True(t, cm.AddConnection(offeredConn, false, "offered"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -709,7 +709,7 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(stalledConn, false, "stalled"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -733,7 +733,7 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 			data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 			return ok && !data.completeTxCache()
 		},
-		2*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch never reached the stalled transaction request",
 	)
 	cancel()
@@ -741,7 +741,7 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 	err := testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch ignored the cancelled caller context",
 	)
 	require.ErrorIs(t, err, context.Canceled)
@@ -784,7 +784,7 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(stalledConn, false, "stalled"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -812,14 +812,14 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		ctx.Done(),
-		3*time.Second,
+		testutil.AsyncWait,
 		"caller deadline did not expire",
 	)
 
 	err := testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch ignored the caller deadline",
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1058,7 +1058,7 @@ func TestFetchEndorserBlockByPointBusyCandidateIsNotCooledDown(
 	require.True(t, cm.AddConnection(deadConn, false, "dead"))
 	require.True(t, cm.AddConnection(busyConn, false, "busy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1149,7 +1149,7 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	require.True(t, cm.AddConnection(silentConn, false, "silent"))
 	require.True(t, cm.AddConnection(servingConn, false, "serving"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1198,7 +1198,7 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	err := testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch hung on a peer that never answers",
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1220,7 +1220,7 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	evt := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the connection that never answered",
 	)
 	require.Equal(t, silentConn.Id(), evt.ConnectionId)
