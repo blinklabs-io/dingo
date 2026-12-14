@@ -3429,12 +3429,13 @@ currently under it. `RowPut.WipePrefix` deletes every row under a prefix with
 no entry at all, which is how a prune drops rows a rollback must not restore.
 
 `RowPut.TombstoneIfEmpty` writes the tombstone only when no row is under the
-prefix, or keeps the one already at the entry's slot, and otherwise writes
-nothing. A row written with `RowPut.UnlessTombstoned` names such a prefix and
+prefix and the journal holds no entry at the entry's slot for a row under it,
+such as a row deleted there, or keeps the one already at that slot, and
+otherwise writes nothing. A row written with `RowPut.UnlessTombstoned` names such a prefix and
 takes no entry of its own when the journal holds the prefix's tombstone at the
 row's slot, and an entry otherwise. The reward output rows use them for each
-epoch's index prefix (`F` + epoch): the first save of an epoch's outputs, at
-the slot they were captured at, tombstones the prefix, so the epoch boundary
+epoch's index prefix (`F` + epoch): the first save that puts an epoch's
+outputs, at the slot they were captured at, tombstones the prefix, so the epoch boundary
 journals one entry for its index rows rather than one per output, and a save
 over rows from another slot journals each row. Rows changed at a later slot,
 such as folded outputs, are journaled as before.

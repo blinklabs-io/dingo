@@ -161,7 +161,11 @@ func TestPrefixReadsSeekWithinADenseSlot(t *testing.T) {
 		before = s.JournalEntriesVisited()
 		keys, err := s.RowKeysChangedAfter(prefix, 15)
 		require.NoError(t, err)
-		require.Len(t, keys, 3, "epoch %d", tc.epoch)
+		want := make([][]byte, 0, 3)
+		for i := range 3 {
+			want = append(want, denseEpochRowKey(tc.epoch, i))
+		}
+		require.ElementsMatch(t, want, keys, "epoch %d", tc.epoch)
 		require.LessOrEqual(t, s.JournalEntriesVisited()-before,
 			walkBound(prefix), "changed keys of epoch %d", tc.epoch)
 	}
@@ -215,4 +219,48 @@ func TestTombstoneIfEmptyKeepsAPrefixThatHoldsRows(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 2, got, "rows as of slot 15")
+}
+
+// TestTombstoneIfEmptyKeepsARowDeletedAtItsSlot checks that a conditional
+// tombstone is not written over a prefix whose last row was deleted at the
+// tombstone's slot, in the same batch or in an earlier one, so a rollback
+// past the slot restores the deleted row.
+func TestTombstoneIfEmptyKeepsARowDeletedAtItsSlot(t *testing.T) {
+	t.Parallel()
+	for _, split := range []bool{false, true} {
+		s := open(t, t.TempDir())
+		t.Cleanup(func() { require.NoError(t, s.Close()) })
+		bootstrap(t, s, point(1, 0x01))
+		prefix := badgerutxo.RewardEpochPrefix(7)
+		row := func(slot uint64, i int, del bool) badgerutxo.RowPut {
+			return badgerutxo.RowPut{
+				Slot: slot, Key: denseEpochRowKey(7, i), Value: []byte{byte(slot)},
+				Delete: del, UnlessTombstoned: prefix,
+			}
+		}
+		apply := func(tipSlot uint64, puts ...badgerutxo.RowPut) {
+			t.Helper()
+			tip := point(tipSlot, byte(tipSlot))
+			_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{Rows: puts})
+			require.NoError(t, err)
+		}
+		mark := badgerutxo.RowPut{Slot: 20, Key: prefix, TombstoneIfEmpty: true}
+		apply(10, badgerutxo.RowPut{Slot: 10, Key: prefix, TombstoneIfEmpty: true},
+			row(10, 0, false))
+		if split {
+			apply(20, row(20, 0, true))
+			apply(21, mark, row(20, 1, false))
+		} else {
+			apply(20, row(20, 0, true), mark, row(20, 1, false))
+		}
+		_, err := s.Rollback(point(10, 10))
+		require.NoError(t, err)
+		v, ok, err := s.RowAt(denseEpochRowKey(7, 0), 15)
+		require.NoError(t, err)
+		require.True(t, ok, "split %v: the row deleted at slot 20 after a rollback to 10", split)
+		require.Equal(t, []byte{10}, v)
+		_, ok, err = s.RowAt(denseEpochRowKey(7, 1), 15)
+		require.NoError(t, err)
+		require.False(t, ok, "split %v: the row put at slot 20 after a rollback to 10", split)
+	}
 }

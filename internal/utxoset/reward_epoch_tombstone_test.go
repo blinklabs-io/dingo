@@ -110,9 +110,13 @@ func TestRewardRowsAsOfBeforeTheirBoundary(t *testing.T) {
 	visited := set.JournalEntriesVisited() - before
 	require.Less(t, visited, uint64(boundaryOutputs),
 		"reads as of slot 9 walked %d journal entries", visited)
+	before = set.JournalEntriesVisited()
 	cred, err := set.CredentialRewardOutputs(0, boundaryKey(0), at(9))
 	require.NoError(t, err)
 	require.Empty(t, cred)
+	visited = set.JournalEntriesVisited() - before
+	require.Less(t, visited, uint64(boundaryOutputs),
+		"a credential's outputs as of slot 9 walked %d journal entries", visited)
 
 	for _, tc := range []struct {
 		slot   uint64

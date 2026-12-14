@@ -51,8 +51,9 @@ type RowPut struct {
 	// or before Slot: a rollback then drops the row with the prefix.
 	SkipJournal bool
 	// TombstoneIfEmpty is TombstonePrefix for a prefix that may already hold
-	// rows: the tombstone is written when no row is under Key, kept when the
-	// state journal holds one for Key at Slot, and otherwise not written.
+	// rows: the tombstone is kept when the state journal holds one for Key at
+	// Slot, written when no row is under Key and the journal holds no entry at
+	// Slot for a row under it, and otherwise not written.
 	TombstoneIfEmpty bool
 	// UnlessTombstoned, a prefix of Key, writes the row with no journal entry
 	// of its own when the state journal holds a range tombstone for that
@@ -187,6 +188,18 @@ func tombstonedAt(txn *badger.Txn, slot uint64, prefix []byte) (bool, error) {
 	return tomb, err
 }
 
+// journaledAt reports whether the state journal holds an entry at slot for
+// prefix or any row under it.
+func journaledAt(txn *badger.Txn, slot uint64, prefix []byte) bool {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = stateJournalKey(slot, prefix)
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Rewind()
+	return it.Valid()
+}
+
 // holdsRow reports whether any row is under prefix.
 func holdsRow(txn *badger.Txn, prefix []byte) bool {
 	opts := badger.DefaultIteratorOptions
@@ -224,7 +237,10 @@ func putRows(txn *badger.Txn, puts []RowPut) error {
 			if err != nil {
 				return err
 			}
-			if held || holdsRow(txn, p.Key) {
+			// A row under the prefix changed at Slot, such as one deleted
+			// there, may have been there before Slot, so a rollback past
+			// Slot must restore it rather than drop the prefix.
+			if held || holdsRow(txn, p.Key) || journaledAt(txn, p.Slot, p.Key) {
 				continue
 			}
 			if err := tombstonePrefix(txn, p.Slot, p.Key); err != nil {
