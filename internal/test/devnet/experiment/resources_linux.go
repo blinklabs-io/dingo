@@ -236,7 +236,7 @@ func sampleResources(
 	}
 	var samples uint64
 	defer func() {
-		stopped := time.Now()
+		stopped := clock.Now()
 		resultErr = errors.Join(
 			resultErr,
 			j.Append(

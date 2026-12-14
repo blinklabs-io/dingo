@@ -299,6 +299,7 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 	var sealed int
 	var resourceFinal int
 	var samplerAnchor, lastReadStart int64
+	var finalOccurrence time.Time
 	require.NoError(t, ReadJournal(&raw, func(r Record) error {
 		if r.Kind == "resource.sampler.start" {
 			var anchor struct {
@@ -318,8 +319,19 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 				Samples  int    `json:"samples"`
 				Complete bool   `json:"complete"`
 				Error    string `json:"error"`
+				// The injected clock runs seconds ahead of the real one,
+				// so a final stamped from the real clock falls short of
+				// the shutdown instant read from the injected clock.
+				ControllerNS int64 `json:"controller_elapsed_ns"`
 			}
 			require.NoError(t, json.Unmarshal(r.Data, &final))
+			require.GreaterOrEqual(
+				t,
+				final.ControllerNS,
+				shutdownNS,
+				"the final record must be stamped from the sampling clock",
+			)
+			finalOccurrence = r.Occurrence
 			require.Equal(t, samples, final.Samples)
 			require.True(t, final.Complete)
 			require.Empty(t, final.Error)
@@ -360,6 +372,11 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		"resource sampling must close the measurement window before daemon shutdown",
 	)
 	require.Equal(t, 1, resourceFinal)
+	require.False(
+		t,
+		finalOccurrence.Before(clock.current()),
+		"the final occurrence must come from the sampling clock",
+	)
 	require.Equal(t, 4, samples)
 	require.Equal(
 		t,
