@@ -32,6 +32,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -238,33 +239,37 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		changed.Alive(),
 		"a reused PID cannot match a different generation",
 	)
-	now := time.Now()
-	sample, err := ReadResources(p, now, now, nil)
+	clock := newFakeSamplingClock(time.Now())
+	now := clock.current()
+	sample, err := readResources(clock, p, now, now, nil)
 	require.NoError(t, err)
 	require.Equal(t, p.Identity.PID, sample.Identity.PID)
 	require.NotEqual(t, os.Getpid(), sample.Identity.PID)
 	require.Positive(t, sample.RSSBytes)
 	require.Positive(t, sample.OSThreads)
-	_, err = ReadResources(p, now.Add(-200*time.Millisecond), now, nil)
+	_, err = readResources(clock, p, now.Add(-200*time.Millisecond), now, nil)
 	require.ErrorContains(t, err, "deadline")
-	_, err = ReadResources(
+	_, err = readResources(
+		clock,
 		p,
-		time.Now(),
+		clock.current(),
 		now.Add(-2*time.Second),
 		&ResourceSample{},
 	)
 	require.ErrorContains(t, err, "interval")
 	sampling, cancelSampling := context.WithCancel(ctx)
+	defer cancelSampling()
+	clock = newFakeSamplingClock(time.Now())
 	result := make(chan error, 1)
-	go func() { result <- SampleResources(sampling, p, j, false, 0) }()
-	timer := time.NewTimer(2200 * time.Millisecond)
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-		timer.Stop()
-		t.Fatal(ctx.Err())
+	go func() {
+		result <- sampleResources(clock, sampling, p, j, false, 0)
+	}()
+	for range 2 {
+		clock.awaitWait(t, ctx, result)
+		clock.release <- struct{}{}
 	}
-	shutdownNS := time.Since(j.start).Nanoseconds()
+	clock.awaitWait(t, ctx, result)
+	shutdownNS := clock.current().Sub(j.start).Nanoseconds()
 	cancelSampling()
 	require.NoError(t, <-result)
 	require.NoError(t, p.Stop(ctx))
@@ -335,7 +340,7 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		"resource sampling must close the measurement window before daemon shutdown",
 	)
 	require.Equal(t, 1, resourceFinal)
-	require.GreaterOrEqual(t, samples, 3)
+	require.Equal(t, 4, samples)
 	require.Equal(
 		t,
 		2,
@@ -702,5 +707,71 @@ func TestOwnedIPv4EndpointOnIPv6Listeners(t *testing.T) {
 				require.NoError(t, err)
 			}
 		})
+	}
+}
+
+// fakeSamplingClock advances only when the sampler waits or reads it, so every
+// deadline and interval is a function of the scheduled grid.
+type fakeSamplingClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	waits   chan struct{}
+	release chan struct{}
+}
+
+func newFakeSamplingClock(base time.Time) *fakeSamplingClock {
+	return &fakeSamplingClock{
+		now:     base.Round(0),
+		waits:   make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (c *fakeSamplingClock) current() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeSamplingClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// Now charges each read one millisecond, standing in for read latency.
+func (c *fakeSamplingClock) Now() time.Time {
+	c.advance(time.Millisecond)
+	return c.current()
+}
+
+func (c *fakeSamplingClock) Wait(ctx context.Context, d time.Duration) bool {
+	cancelled := false
+	select {
+	case c.waits <- struct{}{}:
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			cancelled = true
+		}
+	case <-ctx.Done():
+		cancelled = true
+	}
+	c.advance(d)
+	return cancelled
+}
+
+func (c *fakeSamplingClock) awaitWait(
+	t *testing.T,
+	ctx context.Context,
+	result <-chan error,
+) {
+	t.Helper()
+	select {
+	case <-c.waits:
+	case err := <-result:
+		t.Fatalf("sampler stopped before the expected wait: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
