@@ -127,6 +127,36 @@ func TestRewardCreditCompactionRollbackAboveBoundaryKeepsBalances(t *testing.T) 
 		"a rollback above the boundary must keep every balance")
 }
 
+// TestRewardCreditCompactionRollbackBelowTipAboveNewestBoundary folds while
+// the set's tip is above the boundary of the newest credited round, as it is
+// once a block follows that boundary: a block writes some accounts at the
+// tip, and a rollback to the block before, still above every round's
+// boundary, must undo the fold together with that write.
+func TestRewardCreditCompactionRollbackBelowTipAboveNewestBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+	c := newCompactionRollbackFixture(t)
+	want := c.balances()
+	// The newer rounds were credited at or below the rollback target.
+	for i := range uint64(rewardCreditRoundsKeptUnfolded) {
+		require.NoError(t, seedDB(t, c.f.db).AddAppliedRewardCreditRound(
+			models.RewardCreditRound{
+				SnapshotEpoch: 9 + i,
+				BoundarySlot:  c.before.Slot,
+			}, nil,
+		))
+	}
+	c.touchAccounts(t, c.boundary+2)
+	require.NoError(t, c.f.ls.compactRewardCreditRounds(context.Background()))
+	require.Zero(t, unfoldedCreditCount(t, c.f))
+	require.Equal(t, want, c.balances(), "control: compaction moves no balance")
+
+	fxRollback(t, c.f.ls, c.before)
+	require.Equal(t, want, c.balances(),
+		"a rollback below the tip and above every boundary must keep every balance")
+}
+
 // TestRewardCreditCompactionRollbackToAccountWriteSlot rolls back to exactly
 // the slot of the account write that follows the boundary: the write stays,
 // and so does the fold, which is journaled no lower than that slot.

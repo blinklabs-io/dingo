@@ -170,7 +170,7 @@ func (ls *LedgerState) compactRewardCreditChunk(
 			txn, rounds[len(rounds)-1].BoundarySlot,
 		)
 		for _, round := range rounds[:len(rounds)-rewardCreditRoundsKeptUnfolded] {
-			outputs, err := ls.claimUnfoldedRewardCreditsAt(
+			outputs, err := ls.claimUnfoldedRewardCreditsAt( //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 				txn, round.SnapshotEpoch, limit, foldSlot,
 			)
 			if err != nil {
