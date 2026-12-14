@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math/big"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -276,5 +277,80 @@ func TestCertificateQuorumOutOfRangeThresholdIsRejected(t *testing.T) {
 		err := fixture.validate(t, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
 
 		require.ErrorIs(t, err, ErrInvalidQuorumStakeThreshold, "tau=%v", tau)
+
+		fixture.mgr.mu.Lock()
+		_, cached := fixture.mgr.committees[fixture.committee.committee.Epoch]
+		fixture.mgr.mu.Unlock()
+		require.False(
+			t,
+			cached,
+			"an unusable threshold must not seat the epoch, tau=%v",
+			tau,
+		)
 	}
+}
+
+// parkingStakeProvider blocks the first stake read until released, so a test
+// can hold a committee computation open across an epoch boundary.
+type parkingStakeProvider struct {
+	StakeDistributionProvider
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *parkingStakeProvider) GetStakeDistribution(
+	epoch uint64,
+) (map[string]uint64, uint64, error) {
+	p.once.Do(func() { close(p.entered) })
+	<-p.release
+	return p.StakeDistributionProvider.GetStakeDistribution(epoch)
+}
+
+func TestCertificateQuorumComputationStraddlingBoundaryIsNotMemoized(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	params := &fakeParamsProvider{tau: big.NewRat(11, 20)}
+	fixture := newQuorumCertificateFixture(t, params)
+	epoch := fixture.committee.committee.Epoch
+	epochs := &advancingEpochProvider{}
+	epochs.current.Store(epoch - 1)
+	fixture.mgr.epochProvider = epochs
+	parking := &parkingStakeProvider{
+		StakeDistributionProvider: fixture.mgr.stakeProvider,
+		entered:                   make(chan struct{}),
+		release:                   make(chan struct{}),
+	}
+	fixture.mgr.stakeProvider = parking
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(parking.release) }) }
+	defer release()
+
+	// The computation reads the threshold carried forward from the previous
+	// epoch, then parks in the stake provider.
+	done := make(chan error, 1)
+	go func() {
+		_, err := fixture.mgr.CommitteeForEpoch(epoch)
+		done <- err
+	}()
+	<-parking.entered
+
+	// The epoch begins and enacts a higher threshold while it is parked.
+	params.mu.Lock()
+	params.tauByEpoch = map[uint64]*big.Rat{epoch: big.NewRat(3, 4)}
+	params.mu.Unlock()
+	epochs.current.Store(epoch)
+	fixture.mgr.handleEpochTransition(event.EpochTransitionEvent{
+		PreviousEpoch: epoch - 1,
+		NewEpoch:      epoch,
+	})
+	release()
+	require.NoError(t, <-done)
+
+	// 310 of 550 meets 11/20 but not 3/4.
+	err := fixture.validate(t, quorumJustOver55Percent...)
+	require.ErrorIs(t, err, ErrQuorumNotMet)
+	require.ErrorContains(t, err, "threshold 3/4")
 }

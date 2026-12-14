@@ -534,7 +534,8 @@ type ebTally struct {
 //
 // tauFinal records that the entry was built once the epoch had begun, when its
 // parameters were enacted. An entry built for a future epoch carries the
-// threshold in force before enactment, so handleEpochTransition evicts it.
+// threshold in force before enactment and is never memoized, so every memoized
+// entry is final.
 type epochEntry struct {
 	committee   *Committee
 	tau         *big.Rat
@@ -1752,7 +1753,7 @@ func (m *VoteManager) computeCommitteeEntry(
 	// the epoch being validated, so a threshold change applies to an epoch
 	// whose committee was seated from an earlier snapshot.
 	// Read before the threshold: an epoch that begins after this read leaves
-	// the entry non-final, so the transition evicts it.
+	// the entry non-final, so it is not memoized.
 	tauFinal := epoch <= m.epochProvider.CurrentEpoch()
 	tau, err := m.paramsProvider.LeiosQuorumThreshold(epoch)
 	if err != nil {
@@ -1760,6 +1761,15 @@ func (m *VoteManager) computeCommitteeEntry(
 			"leios quorum threshold for epoch %d: %w",
 			epoch,
 			err,
+		)
+	}
+	// An unusable threshold must not seat the epoch: a memoized entry would
+	// make every later lookup yield a committee that refuses every quorum.
+	if !validQuorumThreshold(tau) {
+		return nil, snapshotEpoch, fmt.Errorf(
+			"leios quorum threshold for epoch %d: %w",
+			epoch,
+			ErrInvalidQuorumStakeThreshold,
 		)
 	}
 	poolStakes, totalActiveStake, err := m.stakeProvider.GetStakeDistribution(
@@ -1840,6 +1850,11 @@ func (m *VoteManager) completeCommitteeComputation(
 	switch {
 	case err != nil:
 		// Not memoized; see the function comment.
+	case !entry.tauFinal:
+		// The epoch had not begun when the threshold was read, so the value is
+		// the one carried forward from the previous epoch, not the one the
+		// epoch enacts. Memoizing it would keep serving that threshold after
+		// the epoch begins and before the transition event is handled.
 	case m.committeeGeneration != generation:
 		// A rollback cleared the memo while this computation was in flight,
 		// so its stake snapshot may be one the rollback invalidated.
@@ -4448,16 +4463,11 @@ func (m *VoteManager) handleEpochTransition(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prunePrototypeStateLocked(time.Now())
-	// An entry computed before its epoch began holds the previous epoch's
-	// carried-forward threshold, not the one enacted at this boundary. Bumping
-	// the generation also stops a computation that read the old threshold
-	// from installing after this eviction.
-	for epoch, entry := range m.committees {
-		if epoch < keepFrom || (!entry.tauFinal && epoch >= evt.NewEpoch) {
+	for epoch := range m.committees {
+		if epoch < keepFrom {
 			delete(m.committees, epoch)
 		}
 	}
-	m.committeeGeneration++
 	m.filterVotesLocked(func(sv *storedVote) bool {
 		return sv.epoch >= keepFrom
 	})
