@@ -1183,7 +1183,9 @@ PostgreSQL and MySQL). The expand phase creates both tables and
 `asset.id` ranges of 50,000: it inserts the range's distinct identities, then
 the holdings joined to `utxo` and `asset_identity`, and commits both with its
 cursor (`last_id`, `scanned`, `copied`, `orphans`, `merged`, `coalesced`, which
-the migration log prints after each batch). `amount` is copied verbatim as
+the migration log prints after each batch). SQLite keeps the legacy id range
+as the outer side of both joined queries; UTxOs, identities and existing
+holdings are then looked up by key. `amount` is copied verbatim as
 text, including `NULL` and text that is not a canonical decimal. The final
 batch fails the migration unless the cursor accounts for every legacy row and
 `asset_holding` holds exactly the rows copied, so the contract phase, which

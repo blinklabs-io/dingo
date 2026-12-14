@@ -76,6 +76,7 @@ func (c *captureConn) ExecContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Result, error) {
+	c.capture.record(query, args)
 	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
 }
 
@@ -175,7 +176,10 @@ VALUES (5, 100)`,
 	require.NoError(t, rows.Close())
 	var credentialSearch string
 	for _, detail := range plan {
-		if strings.Contains(detail, "idx_reward_account_output_credential_epoch") {
+		if strings.Contains(
+			detail,
+			"idx_reward_account_output_credential_epoch",
+		) {
 			credentialSearch = detail
 		}
 	}
