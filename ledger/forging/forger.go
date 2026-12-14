@@ -3456,7 +3456,10 @@ func (f *BlockForger) buildBlockForSlot(
 			!f.now().Before(selectionDeadline) {
 			return blockSelectionConstraints{}
 		}
-		return blockSelectionConstraints{deadline: selectionDeadline}
+		return blockSelectionConstraints{
+			deadline: selectionDeadline,
+			now:      f.now,
+		}
 	}
 	// lost is the end of the ladder for an attempt whose selection was
 	// aborted by the chain moving: try a transaction-free block before

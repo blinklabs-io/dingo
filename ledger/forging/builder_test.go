@@ -1530,7 +1530,6 @@ func TestSelectionStopsAtTheSlotDeadline(t *testing.T) {
 		selectionTestChainTip(),
 		validator,
 	)
-	builder.now = func() time.Time { return fakeNow }
 
 	generation := builder.creds.acquireCredentialGeneration()
 	defer generation.release()
@@ -1540,7 +1539,10 @@ func TestSelectionStopsAtTheSlotDeadline(t *testing.T) {
 		0,
 		LeiosBlockData{},
 		generation,
-		blockSelectionConstraints{deadline: start.Add(selectionTime)},
+		blockSelectionConstraints{
+			deadline: start.Add(selectionTime),
+			now:      func() time.Time { return fakeNow },
+		},
 		nil,
 	)
 	require.NoError(t, err)
@@ -1554,6 +1556,42 @@ func TestSelectionStopsAtTheSlotDeadline(t *testing.T) {
 		fakeNow.After(start.Add(selectionTime).Add(perTxCost)),
 		"selection must not run past the deadline by more than one candidate",
 	)
+}
+
+// TestSelectionDeadlineReadsTheConstraintClock pins the builder to the clock
+// the forge loop hands it. The fake time is decades away from the wall clock,
+// so a builder that compared the deadline against its own wall clock would
+// see the deadline as long past and stop before the first candidate.
+func TestSelectionDeadlineReadsTheConstraintClock(t *testing.T) {
+	t.Parallel()
+	const perTxCost = 10 * time.Millisecond
+	start := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fakeNow := start
+	validator := &sessionMockTxValidator{}
+	validator.onValidate = func(int) { fakeNow = fakeNow.Add(perTxCost) }
+	builder := newSelectionTestBuilder(
+		t,
+		mempoolOfSize(t, 10),
+		selectionTestChainTip(),
+		validator,
+	)
+
+	generation := builder.creds.acquireCredentialGeneration()
+	defer generation.release()
+	block, _, err := builder.buildBlockWithCredentialGeneration(
+		context.Background(),
+		1001,
+		0,
+		LeiosBlockData{},
+		generation,
+		blockSelectionConstraints{
+			deadline: start.Add(55 * time.Millisecond),
+			now:      func() time.Time { return fakeNow },
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, block.Transactions(), 6)
 }
 
 // TestSelectionAbortsAsSoonAsTheSnapshotChanges is the wasted-work half of

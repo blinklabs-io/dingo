@@ -3645,6 +3645,34 @@ func withSelectionDeadlineMargin(
 	}
 }
 
+// TestForgeHandsTheBuilderItsOwnClock pins that the selection deadline and
+// the clock it is judged against travel together. A builder comparing the
+// deadline against a wall clock of its own could disagree with the forger
+// about whether the slot budget is spent.
+func TestForgeHandsTheBuilderItsOwnClock(t *testing.T) {
+	t.Parallel()
+	block := newForgerTestBlock(10, 2)
+	builder := &constraintRecordingBuilder{block: block, cbor: block.cbor}
+	clock := &retryTestSlotClock{
+		currentSlot:       10,
+		chainTipSlot:      9,
+		slotsPerKESPeriod: 100,
+		slotEnd:           retryTestNow.Add(2 * time.Second),
+	}
+	forger := newRetryForger(
+		t, clock, builder, &forgerTestBroadcaster{},
+		withSelectionDeadlineMargin(250*time.Millisecond),
+	)
+	pinForgeClock(forger)
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+	require.Len(t, builder.constraints, 1)
+	constraints := builder.constraints[0]
+	require.Equal(t, retryTestNow.Add(1750*time.Millisecond), constraints.deadline)
+	require.NotNil(t, constraints.now, "the deadline needs the forger's clock")
+	require.Equal(t, retryTestNow, constraints.now())
+}
+
 // TestForgeRetriesSelectionWhenSnapshotChangesMidSlot is the regression for
 // the lost leader slot: a ledger publication landing during transaction
 // selection aborts the candidate, and before this the forger simply gave up
