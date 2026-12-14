@@ -435,3 +435,36 @@ func TestRewardCreditCallRestoresReplayQueueInKeptTransaction(t *testing.T) {
 	require.Zero(t, spends)
 	require.True(t, acc.replay.dirty(), "the spend must still be queued")
 }
+
+// requireDRepPowerBatchNeedsTransaction checks that the batch refuses the
+// autocommit pool without sending a statement, and runs in a transaction.
+func requireDRepPowerBatchNeedsTransaction(t *testing.T, store *Store) {
+	t.Helper()
+	db, ctx, err := store.dbFromTxn(nil)
+	require.NoError(t, err)
+	called := false
+	err = store.withDRepPowerBatch(ctx, db, func(context.Context) error {
+		called = true
+		return nil
+	})
+	require.ErrorIs(t, err, errDRepPowerBatchAutocommit)
+	require.False(t, called)
+
+	txn := store.Transaction(t.Context())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	txnDB, txnCtx, err := store.dbFromTxn(txn)
+	require.NoError(t, err)
+	called = false
+	require.NoError(t, store.withDRepPowerBatch(
+		txnCtx, txnDB, func(context.Context) error {
+			called = true
+			return nil
+		},
+	))
+	require.True(t, called)
+}
+
+func TestDRepPowerBatchNeedsTransaction(t *testing.T) {
+	t.Parallel()
+	requireDRepPowerBatchNeedsTransaction(t, newManagementTestStore(t))
+}

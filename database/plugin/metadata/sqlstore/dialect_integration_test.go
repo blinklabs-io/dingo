@@ -792,3 +792,19 @@ func TestMySQLMintedAssetSummary(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresDRepPowerBatchNeedsTransaction(t *testing.T) {
+	dsn, schema := newPostgresIntegrationSchema(t)
+	requireDRepPowerBatchNeedsTransaction(
+		t,
+		newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema),
+	)
+}
+
+func TestMySQLDRepPowerBatchNeedsTransaction(t *testing.T) {
+	dsn, database := newMySQLIntegrationDatabase(t)
+	requireDRepPowerBatchNeedsTransaction(
+		t,
+		newIntegrationSQLStore(t, "mysql", dsn, "mysql", database),
+	)
+}

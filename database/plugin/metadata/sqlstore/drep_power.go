@@ -194,6 +194,10 @@ func collectorOf(ctx context.Context) *drepPowerCollector {
 // fn can write the batch accumulator's queued rows through the read barrier,
 // so its in-memory state is restored with the savepoint, as sqlTxn.RollbackTo
 // does.
+//
+// db must belong to a transaction: PostgreSQL and MySQL reject a savepoint
+// outside one, so an autocommit handle is refused on every dialect rather than
+// only on those.
 func (s drepPowerOps) withDRepPowerBatch(
 	ctx context.Context,
 	db queryer,
@@ -201,6 +205,9 @@ func (s drepPowerOps) withDRepPowerBatch(
 ) (err error) {
 	if collectorOf(ctx) != nil {
 		return fn(ctx)
+	}
+	if isAutocommitQueryer(db) {
+		return errDRepPowerBatchAutocommit
 	}
 	const savepoint = "drep_power_batch"
 	if _, err := db.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
@@ -232,6 +239,29 @@ func (s drepPowerOps) withDRepPowerBatch(
 		return err
 	}
 	return s.flushDRepPower(ctx, db, collector.batch)
+}
+
+var errDRepPowerBatchAutocommit = errors.New(
+	"sqlstore: DRep power batch needs a transaction, not the autocommit pool",
+)
+
+// isAutocommitQueryer reports whether db is the connection pool, which
+// dbFromTxn returns for a nil transaction, rather than a transaction.
+func isAutocommitQueryer(db queryer) bool {
+	for {
+		switch v := db.(type) {
+		case barrierQueryer:
+			db = v.queryer
+		case countingQueryer:
+			db = v.queryer
+		case dialectQueryer:
+			db = v.queryer
+		case *sql.DB:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // checkpointUnflushed checkpoints the batch accumulator db reads through, when
