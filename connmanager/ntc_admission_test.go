@@ -174,6 +174,7 @@ type fixedAddrConn struct {
 
 func (c *fixedAddrConn) LocalAddr() net.Addr  { return c.local }
 func (c *fixedAddrConn) RemoteAddr() net.Addr { return c.remote }
+func (c *fixedAddrConn) Unwrap() net.Conn     { return c.Conn }
 
 func (l *heldNtCListener) Accept() (net.Conn, error) {
 	conn, err := l.Listener.Accept()
@@ -245,6 +246,47 @@ func connectHeldNtCAdmissionClient(
 	}
 }
 
+// requireTrustedNtCActivityHeld waits for the listener to register the
+// trusted NtC connection, then requires that its registered activity is still
+// active and that no idle deadline is armed on it. Registration arms the
+// deadline unless an activity is active, so this fails, rather than racing the
+// idle timer, when the hold is not in force.
+func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
+	t.Helper()
+	var active int
+	var deadline time.Time
+	require.Eventually(t, func() bool {
+		manager.trustedNtCActivityMutex.Lock()
+		defer manager.trustedNtCActivityMutex.Unlock()
+		if len(manager.trustedNtCActivityOwners) != 1 {
+			return false
+		}
+		for connID := range manager.trustedNtCActivityOwners {
+			activity := manager.trustedNtCActivities[connID]
+			if activity == nil {
+				return false
+			}
+			activity.mu.Lock()
+			defer activity.mu.Unlock()
+			if activity.conn == nil {
+				return false
+			}
+			active = activity.active
+			activity.conn.mu.Lock()
+			deadline = activity.conn.deadline
+			activity.conn.mu.Unlock()
+		}
+		return true
+	}, 2*time.Second, 5*time.Millisecond,
+		"trusted NtC connection was not registered")
+	require.Positive(t, active, "registered trusted NtC activity is not held")
+	require.True(
+		t,
+		deadline.IsZero(),
+		"idle deadline armed while trusted NtC activity is held",
+	)
+}
+
 func TestTrustedLocalNtCIdleAfterHandshakeReleasesAdmissionSlot(t *testing.T) {
 	t.Parallel()
 
@@ -252,11 +294,13 @@ func TestTrustedLocalNtCIdleAfterHandshakeReleasesAdmissionSlot(t *testing.T) {
 
 	_, release := connectHeldNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
 	release()
 	requireTrustedNtCAdmissionCount(t, manager, 0)
 
 	_, release = connectHeldNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
 	release()
 }
 
@@ -270,11 +314,13 @@ func TestTrustedLocalNtCIdleAfterProtocolActivityReleasesAdmissionSlot(
 	client, release := connectHeldNtCAdmissionClient(t, listener)
 	require.NoError(t, client.LocalTxSubmission().Client.Stop(t.Context()))
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
 	release()
 	requireTrustedNtCAdmissionCount(t, manager, 0)
 
 	_, release = connectHeldNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	requireTrustedNtCActivityHeld(t, manager)
 	release()
 }
 
