@@ -1682,7 +1682,7 @@ func TestBuildDingoForgeHandsTheSlotDeadlineToSelection(t *testing.T) {
 	const selectionMargin = 400 * time.Millisecond
 	block := newForgerTestBlock(10, 2)
 	builder := &constraintRecordingBuilder{block: block, cbor: block.cbor}
-	slotEnd := time.Now().Add(2 * time.Second)
+	slotEnd := retryTestNow.Add(2 * time.Second)
 	clock := &retryTestSlotClock{
 		currentSlot:       10,
 		chainTipSlot:      9,
@@ -1696,6 +1696,7 @@ func TestBuildDingoForgeHandsTheSlotDeadlineToSelection(t *testing.T) {
 		&forgerTestBroadcaster{},
 		withSelectionDeadlineMargin(selectionMargin),
 	)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Len(t, builder.constraints, 1)

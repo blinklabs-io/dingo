@@ -3408,6 +3408,17 @@ func TestForgeMarksTheReResolvedEndorserBlockSlot(t *testing.T) {
 	)
 }
 
+// retryTestNow is the instant a pinned forger reads as the wall clock, so a
+// slot end set relative to it is a fixed distance away however long the test
+// takes to run.
+var retryTestNow = time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// pinForgeClock fixes the forger's clock at retryTestNow. Slot-end and
+// retry-deadline arithmetic then depends on ordering alone.
+func pinForgeClock(f *BlockForger) {
+	f.now = func() time.Time { return retryTestNow }
+}
+
 // retryTestSlotClock is forgerTestSlotClock with a controllable slot-end
 // instant, so tests can put the forge either comfortably inside its slot or
 // past the end of it without sleeping.
@@ -3625,9 +3636,10 @@ func TestForgeRetriesSelectionWhenSnapshotChangesMidSlot(t *testing.T) {
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 	}
 	forger := newRetryForger(t, clock, builder, broadcaster)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, 2, builder.calls, "forger must re-select within the slot")
@@ -4024,7 +4036,7 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 	}
 	builder := &tipMovingBuilder{
 		block:          block,
@@ -4035,6 +4047,7 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 	}
 	broadcaster := &forgerTestBroadcaster{}
 	forger := newRetryForger(t, clock, builder, broadcaster)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(
@@ -4269,9 +4282,10 @@ func TestForgeCountsARetriedSlotOnlyAfterAdoption(t *testing.T) {
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 	}
 	forger := newRetryForger(t, clock, builder, broadcaster)
+	pinForgeClock(forger)
 
 	require.Error(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, 2, builder.calls)
@@ -4657,10 +4671,12 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 ) {
 	cases := map[string]struct {
 		slotEnd time.Time
+		// pinned fixes the forger's clock so a future slotEnd stays ahead.
+		pinned bool
 	}{
 		// Slot time left: the loop re-applies the gates before the second
 		// attempt.
-		"before the retry": {slotEnd: time.Now().Add(2 * time.Second)},
+		"before the retry": {slotEnd: retryTestNow.Add(2 * time.Second), pinned: true},
 		// No slot time left: the retry path is exhausted immediately and
 		// the fallback is the only thing that can reach a build.
 		"before the transaction-free fallback": {slotEnd: time.Now()},
@@ -4696,6 +4712,9 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 				broadcaster,
 				withSyncTolerance(3),
 			)
+			if tc.pinned {
+				pinForgeClock(forger)
+			}
 
 			require.NoError(
 				t,
@@ -5789,7 +5808,7 @@ func TestLeiosEBSelectionTruncationIsCounted(t *testing.T) {
 			currentSlot:       10,
 			chainTipSlot:      9,
 			slotsPerKESPeriod: 100,
-			slotEnd:           time.Now().Add(time.Second),
+			slotEnd:           retryTestNow.Add(time.Second),
 		},
 		validator,
 		caster,
@@ -5798,7 +5817,7 @@ func TestLeiosEBSelectionTruncationIsCounted(t *testing.T) {
 	)
 	// Every candidate consumes a tenth of a second of the budget, so the
 	// pass cannot get through all ten inside the slot.
-	start := time.Now()
+	start := retryTestNow
 	var elapsed atomic.Int64
 	forger.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
 	validator.onValidate = func(int) { elapsed.Add(int64(100 * time.Millisecond)) }

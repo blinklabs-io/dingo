@@ -3344,7 +3344,7 @@ func (f *BlockForger) slotEnd(slot uint64) (time.Time, bool) {
 		// NextSlotTime describes a later slot's boundary and would
 		// hand this forge a budget it does not have. Anchor to the
 		// slot actually being built for: none of it remains.
-		return time.Now(), true
+		return f.now(), true
 	}
 	slotEnd, err := f.slotClock.NextSlotTime()
 	if err != nil || slotEnd.IsZero() {
@@ -3453,7 +3453,7 @@ func (f *BlockForger) buildBlockForSlot(
 	// work a doomed pass can waste.
 	selectionConstraints := func() blockSelectionConstraints {
 		if !haveSelectionDeadline ||
-			!time.Now().Before(selectionDeadline) {
+			!f.now().Before(selectionDeadline) {
 			return blockSelectionConstraints{}
 		}
 		return blockSelectionConstraints{deadline: selectionDeadline}
@@ -3618,7 +3618,7 @@ func (f *BlockForger) buildBlockForSlot(
 			)
 			return lost(err)
 		}
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(f.now())
 		if remaining <= 0 {
 			f.logger.Warn(
 				"forge selection aborted with no slot time left to re-select",
