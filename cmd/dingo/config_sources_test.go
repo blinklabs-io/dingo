@@ -28,28 +28,33 @@ import (
 func TestMergeConfigSourcesNetworkMagic(t *testing.T) {
 	// Not t.Parallel: configuration and the environment are process-global.
 	for _, tc := range []struct {
-		name, yaml, env string
-		flags           []string
-		network         string
-		magic           uint32
+		name, yaml, env, envNetwork string
+		flags                       []string
+		network                     string
+		magic                       uint32
+		magicOnly                   bool
 	}{
 		{
 			name: "YAML", yaml: "networkMagic: 3311\n",
 			network: "prime-testnet", magic: 3311,
+			magicOnly: true,
 		},
 		{
 			name:    "empty Midnight override",
 			yaml:    "networkMagic: 3311\nmidnight:\n  cnightPolicyId: \"\"\n",
 			network: "prime-testnet", magic: 3311,
+			magicOnly: true,
 		},
 		{
 			name: "environment overrides YAML", yaml: "networkMagic: 3311\n",
 			env: "1", network: "preprod", magic: 1,
+			magicOnly: true,
 		},
 		{
 			name: "flag overrides environment", env: "1",
 			flags:   []string{"--network-magic=3311"},
 			network: "prime-testnet", magic: 3311,
+			magicOnly: true,
 		},
 		{
 			name: "explicit preview", yaml: "network: preview\n",
@@ -68,6 +73,34 @@ func TestMergeConfigSourcesNetworkMagic(t *testing.T) {
 		{
 			name: "unknown magic", yaml: "networkMagic: 9999\n",
 		},
+		{
+			name: "YAML magic of preprod", yaml: "networkMagic: 1\n",
+			network: "preprod", magic: 1,
+			magicOnly: true,
+		},
+		{
+			name: "name only", yaml: "network: preprod\n",
+			network: "preprod", magic: 1,
+		},
+		{
+			name:    "name and consistent magic",
+			yaml:    "network: preprod\nnetworkMagic: 1\n",
+			network: "preprod", magic: 1,
+		},
+		{
+			name:    "explicit name wins over conflicting magic",
+			yaml:    "network: preprod\nnetworkMagic: 3311\n",
+			network: "preprod", magic: 1,
+		},
+		{
+			name: "neither selects the default", yaml: "",
+			network: "preview", magic: 2,
+		},
+		{
+			name: "environment name wins over YAML magic",
+			yaml: "networkMagic: 3311\n", envNetwork: "preview",
+			network: "preview", magic: 2,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			previous := config.GetConfig()
@@ -82,6 +115,9 @@ func TestMergeConfigSourcesNetworkMagic(t *testing.T) {
 			}
 			if tc.env != "" {
 				t.Setenv("CARDANO_NETWORK_MAGIC", tc.env)
+			}
+			if tc.envNetwork != "" {
+				t.Setenv("CARDANO_NETWORK", tc.envNetwork)
 			}
 			path := filepath.Join(t.TempDir(), "dingo.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o600))
@@ -100,7 +136,7 @@ func TestMergeConfigSourcesNetworkMagic(t *testing.T) {
 			require.Equal(t, tc.magic, genesis.ShelleyGenesis().NetworkMagic)
 			require.Equal(t, tc.network, cfg.Network)
 			require.Equal(t, tc.network, config.GetConfig().Network)
-			if tc.network == "preprod" || tc.network == "prime-testnet" {
+			if tc.magicOnly {
 				require.False(t, cfg.Provenance().IsExplicit("Network"))
 				require.True(t, cfg.Provenance().IsExplicit("NetworkMagic"))
 				require.Empty(t, cfg.Midnight.CNightPolicyID)
