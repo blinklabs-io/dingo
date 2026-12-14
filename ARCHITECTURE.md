@@ -709,7 +709,9 @@ sync and ledger state acquisition are not served over HTTP, where the session
 ends with the response. The cursor serves a block only once the ledger has
 applied it. An acquired ledger state is a database snapshot pinned at one chain
 point; it is closed after the node-to-client view lifetime and reopened at the
-same point by the next query. Disconnecting or stopping the listener cancels
+same point by the next query, which is refused as expired if the point has been
+rolled back or has aged past a retention floor, and the client then releases and
+acquires again. Disconnecting or stopping the listener cancels
 in-flight requests and releases the session.
 
 ### API restrictions

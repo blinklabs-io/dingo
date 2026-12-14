@@ -261,8 +261,11 @@ func TestOgmiosLedgerStateAcquireAtTheTipOpensLiveAndPinsWhatItFroze(
 	require.NoError(t, err)
 	defer state.Close()
 	require.Equal(t, []uint64{42}, backend.pinned)
-	require.Equal(t, []ledger.QueryPoint{{}}, backend.opened,
-		"the view itself opens at the live tip")
+	require.Equal(t, []ledger.QueryPoint{
+		{},
+		{Slot: 42, Hash: bytesOf(t, ogmiosTestHash)},
+	}, backend.opened, "opens at the live tip, then again at what it froze")
+	require.Equal(t, 1, backend.view(0).closes(), "the first view is closed")
 
 	point, err := state.Point(t.Context())
 	require.NoError(t, err)
@@ -632,23 +635,27 @@ func TestOgmiosLedgerStateStaleLifetimeLeavesTheReopenedViewOpen(t *testing.T) {
 	point := ocommon.NewPoint(7, bytesOf(t, ogmiosTestHash))
 	backend := newOgmiosTestBackend(map[string]any{"point": point})
 	acquired, err := ogmiosLedgerStates{
-		backend: backend, lifetime: 20 * time.Millisecond,
+		backend: backend, lifetime: time.Hour,
 	}.Acquire(t.Context(), &ogmios.ChainPoint{Slot: 7, ID: ogmiosTestHash})
 	require.NoError(t, err)
 	state, ok := acquired.(*ogmiosLedgerState)
 	require.True(t, ok)
 	defer state.Close()
-	testutil.WaitForCondition(t, func() bool {
-		return backend.view(0).closes() == 1
-	}, 5*time.Second, "the lifetime closes the view")
+	state.mu.Lock()
+	first := state.generation
+	state.mu.Unlock()
+	state.expire(first)
+	require.Equal(
+		t,
+		1,
+		backend.view(0).closes(),
+		"the lifetime closes the view",
+	)
 
 	_, err = state.Point(t.Context())
 	require.NoError(t, err)
 	require.Len(t, backend.opened, 2)
-	state.mu.Lock()
-	current := state.generation
-	state.mu.Unlock()
-	state.expire(current - 1)
+	state.expire(first)
 	require.Zero(t, backend.view(1).closes(), "the reopened view stays open")
 }
 
@@ -681,4 +688,72 @@ func TestOgmiosLedgerStateReopensWhenTheLifetimeEndsMidQuery(t *testing.T) {
 	require.Equal(t, uint64(7), got.Slot)
 	require.Len(t, backend.opened, 2)
 	require.Equal(t, backend.opened[0], backend.opened[1])
+}
+
+// A state acquired on an empty chain froze the origin. Once the chain has a
+// block a reopened view would answer for it, so the state expires instead.
+func TestOgmiosLedgerStateFrozenAtTheOriginExpiresOnceTheChainMovesOn(
+	t *testing.T,
+) {
+	t.Parallel()
+	replies := map[string]any{"point": ocommon.NewPoint(0, nil)}
+	backend := newOgmiosTestBackend(replies)
+	acquired, err := ogmiosLedgerStates{
+		backend: backend, lifetime: time.Hour,
+	}.Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	state, ok := acquired.(*ogmiosLedgerState)
+	require.True(t, ok)
+	defer state.Close()
+	state.mu.Lock()
+	generation := state.generation
+	state.mu.Unlock()
+	state.expire(generation)
+
+	backend.mu.Lock()
+	backend.newView = func() *ogmiosTestView {
+		return &ogmiosTestView{replies: map[string]any{
+			"point": ocommon.NewPoint(99, bytesOf(t, ogmiosTestHash)),
+		}}
+	}
+	backend.mu.Unlock()
+	_, err = state.Point(t.Context())
+	require.ErrorIs(t, err, ogmios.ErrLedgerStateExpired)
+	require.Equal(t, 1, backend.view(1).closes(), "the stray view is closed")
+}
+
+// The era history a state answered first stays the answer, though a view
+// opened later forecasts differently.
+func TestOgmiosLedgerStateEraSummariesStayTheSameAcrossAReopen(t *testing.T) {
+	t.Parallel()
+	point := ocommon.NewPoint(7, bytesOf(t, ogmiosTestHash))
+	backend := newOgmiosTestBackend(map[string]any{
+		"point": point, "history": ogmiosEraHistory(),
+	})
+	acquired, err := ogmiosLedgerStates{
+		backend: backend, lifetime: time.Hour,
+	}.Acquire(t.Context(), &ogmios.ChainPoint{Slot: 7, ID: ogmiosTestHash})
+	require.NoError(t, err)
+	state, ok := acquired.(*ogmiosLedgerState)
+	require.True(t, ok)
+	defer state.Close()
+	first, err := state.EraSummaries(t.Context())
+	require.NoError(t, err)
+	require.Len(t, first, 2)
+
+	state.mu.Lock()
+	generation := state.generation
+	state.mu.Unlock()
+	state.expire(generation)
+	backend.mu.Lock()
+	backend.newView = func() *ogmiosTestView {
+		return &ogmiosTestView{replies: map[string]any{
+			"point": point, "history": ogmiosEraHistory()[:1],
+		}}
+	}
+	backend.mu.Unlock()
+	second, err := state.EraSummaries(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	require.Len(t, backend.opened, 1, "no view was needed for the repeat")
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -131,7 +132,20 @@ func (s ogmiosLedgerStates) Acquire(
 		}
 		state.at = tip
 		if len(tip.Hash) > 0 {
-			state.releasePin = s.backend.PinAcquiredPoint(tip.Slot)
+			// The first view skipped the retention checks a specific point
+			// gets, and pruning may have announced a floor past the tip
+			// before the pin landed. Opening the frozen point again, pinned,
+			// applies them, and that view is the one the state keeps.
+			releasePin := s.backend.PinAcquiredPoint(tip.Slot)
+			pinned, err := s.backend.AcquireQueryView(ctx, tip)
+			if err != nil {
+				releasePin()
+				view.Close()
+				return nil, mapAcquireError(true, err)
+			}
+			view.Close()
+			state.view = pinned
+			state.releasePin = releasePin
 		}
 	}
 	state.mu.Lock()
@@ -181,6 +195,10 @@ type ogmiosLedgerState struct {
 	// lapsed is set when the lifetime closed view, so the next query opens
 	// another at the same point.
 	lapsed bool
+	// eraSummaries is the first era history the state answered. A reopened
+	// view forecasts afresh, so later answers reuse it to stay the same for
+	// the whole acquisition.
+	eraSummaries []ogmios.EraSummary
 }
 
 // tipPoint reads the chain point a view at the tip froze. The origin, for a
@@ -188,7 +206,15 @@ type ogmiosLedgerState struct {
 func (s *ogmiosLedgerState) tipPoint(
 	ctx context.Context,
 ) (ledger.QueryPoint, error) {
-	result, err := s.view.Query(ctx, &olocalstatequery.ChainPointQuery{}, 0)
+	return viewTipPoint(ctx, s.view)
+}
+
+// viewTipPoint reads the chain point view answers for as the tip.
+func viewTipPoint(
+	ctx context.Context,
+	view ogmiosQueryView,
+) (ledger.QueryPoint, error) {
+	result, err := view.Query(ctx, &olocalstatequery.ChainPointQuery{}, 0)
 	if err != nil {
 		return ledger.QueryPoint{}, err
 	}
@@ -284,6 +310,21 @@ func (s *ogmiosLedgerState) openView(
 				)
 			}
 			return nil, err
+		}
+		// A state frozen at the origin has no point to reopen at, so a view
+		// that now answers for a later tip would answer for the wrong state.
+		if len(s.at.Hash) == 0 {
+			tip, err := viewTipPoint(ctx, view)
+			if err == nil && len(tip.Hash) > 0 {
+				err = fmt.Errorf(
+					"%w: the chain has moved past the origin this state froze",
+					ogmios.ErrLedgerStateExpired,
+				)
+			}
+			if err != nil {
+				view.Close()
+				return nil, err
+			}
 		}
 		s.view = view
 		s.lapsed = false
@@ -384,6 +425,12 @@ func (s *ogmiosLedgerState) EraStart(
 func (s *ogmiosLedgerState) EraSummaries(
 	ctx context.Context,
 ) ([]ogmios.EraSummary, error) {
+	s.mu.Lock()
+	cached := s.eraSummaries
+	s.mu.Unlock()
+	if cached != nil {
+		return slices.Clone(cached), nil
+	}
 	result, err := s.query(ctx, &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.HardForkQuery{
 			Query: &olocalstatequery.HardForkEraHistoryQuery{},
@@ -392,7 +439,17 @@ func (s *ogmiosLedgerState) EraSummaries(
 	if err != nil {
 		return nil, err
 	}
-	return ogmiosEraSummaries(result)
+	summaries, err := ogmiosEraSummaries(result)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.eraSummaries == nil {
+		s.eraSummaries = summaries
+	}
+	cached = s.eraSummaries
+	s.mu.Unlock()
+	return slices.Clone(cached), nil
 }
 
 // ogmiosEraSummaries reads the era history the ledger answers a
