@@ -951,6 +951,13 @@ Migrations with the same predecessor are ordered by stable version, and each
 predecessor is applied before its descendants. A database may already have one
 such sibling applied when another is added; the runner retains the completed
 migration and applies the missing sibling without replaying or reordering it.
+SQLite backfills retain the background PASSIVE checkpoint and attempt a
+size- and cadence-gated WAL reset between committed batches, using a dedicated
+nonblocking maintenance connection. The runner pauses before beginning its next
+transaction, allowing reset without borrowing its reserved writer connection.
+Pinned readers defer reset; maintenance errors stop startup with the batch data
+and cursor already committed and resumable.
+
 Stored versions are validated by identifier, checksum, and predecessor state;
 an incomplete migration requires its predecessor to be complete. Keep migration
 names unique and never change a released migration's name, version, predecessor,
