@@ -61,18 +61,21 @@ type lateState struct {
 	// a floor above the cursor only marks slots the scan would reach anyway.
 	floors [len(lateFamilies)]uint64
 	// token makes each marker a write transaction sets distinct, so a prune
-	// can tell a marker set since it scanned from the one it read.
+	// can tell a marker set since it scanned from the one it read. It only
+	// rises, and starts above the token of every marker the store held
+	// when it opened.
 	token uint64
 }
 
 // loadLateFloors reads the floors a store that has pruned before starts
-// from.
+// from, and the highest token its markers hold.
 func (s *Store) loadLateFloors() error {
 	s.late.mu.Lock()
 	defer s.late.mu.Unlock()
 	if s.late.loaded {
 		return nil
 	}
+	var token uint64
 	err := s.db.View(func(txn *badger.Txn) error {
 		for i, tag := range lateFamilies {
 			item, err := txn.Get(pruneCursorKey(tag))
@@ -93,11 +96,28 @@ func (s *Store) loadLateFloors() error {
 				return err
 			}
 		}
+		// A marker keeps its token across a restart, so the tokens of this
+		// run start above every one a marker holds.
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = lateSlotPrefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			if err := it.Item().Value(func(v []byte) error {
+				if len(v) == 8 {
+					token = max(token, binary.BigEndian.Uint64(v))
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
+	s.late.token = max(s.late.token, token)
 	s.late.loaded = true
 	return nil
 }

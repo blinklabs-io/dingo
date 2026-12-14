@@ -245,7 +245,8 @@ func TestPruneReachesRowsWrittenBelowAnEarlierPrune(t *testing.T) {
 // written at the slot between the two keeps the marker for the next prune.
 func TestPruneKeepsALateSlotMarkerSetSinceItsScan(t *testing.T) {
 	t.Parallel()
-	s := open(t, t.TempDir())
+	dir := t.TempDir()
+	s := open(t, dir)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	bootstrap(t, s, point(1, 0x01))
 	write := func(tip, slot uint64, key byte) {
@@ -281,4 +282,19 @@ func TestPruneKeepsALateSlotMarkerSetSinceItsScan(t *testing.T) {
 	marks, err := s.LateSlotsForTest(badgerutxo.RewardRecordTag)
 	require.NoError(t, err)
 	require.Empty(t, marks)
+
+	// The same holds when the marker the prune read was set before the
+	// store was last opened and the write after, each by the first write of
+	// its run: the two are still told apart.
+	require.NoError(t, s.Close())
+	s = open(t, dir)
+	write(80, 20, 4)
+	require.NoError(t, s.Close())
+	s = open(t, dir)
+	require.NoError(t, s.DropLateMarksAfterForTest(
+		badgerutxo.RewardRecordTag, func() { write(90, 20, 5) },
+	))
+	require.Equal(t, []uint64{20, 20, 50}, slots())
+	require.NoError(t, s.PruneJournal(30))
+	require.Equal(t, []uint64{50}, slots())
 }
