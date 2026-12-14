@@ -55,6 +55,12 @@ func newMithrilHTTPClient(
 ) *http.Client {
 	client := &http.Client{Timeout: timeout}
 	if allowPrivate {
+		// A transport of its own: anything that closes idle connections on
+		// http.DefaultTransport (httptest.Server.Close does) would otherwise
+		// drop a connection this client is about to hand a response on.
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			client.Transport = base.Clone()
+		}
 		client.CheckRedirect = mithrilRedirectPolicy(nil, true)
 		return client
 	}

@@ -33,6 +33,28 @@ import (
 // server cannot break its requests.
 func TestIsolatedTestClientIgnoresDefaultTransportClose(t *testing.T) {
 	t.Parallel()
+	requireKeepsConnAcrossUnrelatedServerClose(t, func(string) *http.Client {
+		return newIsolatedTestClient(t)
+	})
+}
+
+// The plain-HTTP escape hatch is what every test aggregator client uses, so
+// its client must not send through http.DefaultTransport either.
+func TestInsecureClientIgnoresDefaultTransportClose(t *testing.T) {
+	t.Parallel()
+	requireKeepsConnAcrossUnrelatedServerClose(t, func(url string) *http.Client {
+		c := NewClient(url, WithAllowInsecureHTTP())
+		client, err := secureMithrilHTTPClient(c.httpClient, true)
+		require.NoError(t, err)
+		return client
+	})
+}
+
+func requireKeepsConnAcrossUnrelatedServerClose(
+	t *testing.T,
+	newClient func(url string) *http.Client,
+) {
+	t.Helper()
 	var conns atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(
 		func(w http.ResponseWriter, _ *http.Request) {
@@ -47,14 +69,10 @@ func TestIsolatedTestClientIgnoresDefaultTransportClose(t *testing.T) {
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	client := newIsolatedTestClient(t)
-	pooled := make(chan struct{}, 1)
+	client := newClient(srv.URL)
+	pooled := make(chan error, 1)
 	trace := &httptrace.ClientTrace{
-		PutIdleConn: func(err error) {
-			if err == nil {
-				pooled <- struct{}{}
-			}
-		},
+		PutIdleConn: func(err error) { pooled <- err },
 	}
 	do := func(ctx context.Context) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
@@ -66,8 +84,10 @@ func TestIsolatedTestClientIgnoresDefaultTransportClose(t *testing.T) {
 		require.NoError(t, resp.Body.Close())
 	}
 
+	// The transport pools the connection before the body reader sees EOF,
+	// so the hook has run by the time do returns.
 	do(httptrace.WithClientTrace(t.Context(), trace))
-	<-pooled
+	require.NoError(t, <-pooled, "the first connection was not pooled")
 
 	other := httptest.NewServer(http.NotFoundHandler())
 	other.Close()
