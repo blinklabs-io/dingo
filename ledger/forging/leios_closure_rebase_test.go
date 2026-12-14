@@ -609,6 +609,7 @@ func (p *leiosBindingProvider) WithPreparedLeiosSelection(
 func TestCheckAndForgeProductionReusesReceiptForCertifyingAnnouncement(
 	t *testing.T,
 ) {
+	t.Parallel()
 	fixture := newLeiosClosureRebaseFixture(t)
 	expectedClosure, err := newLeiosCertifiedClosure(fixture.closureRaw)
 	require.NoError(t, err)
@@ -705,4 +706,97 @@ func TestCheckAndForgeProductionReusesReceiptForCertifyingAnnouncement(
 	require.Same(t, provider.minted, announcedReceipt)
 	require.Equal(t, expectedClosure.digest, announcedClosure)
 	require.Zero(t, fullValidations)
+}
+
+// spendTxCbor is a transaction spending one output and paying lovelace to a
+// fixed address, so two of them over one input differ only in the amount.
+func spendTxCbor(
+	t *testing.T,
+	input []byte,
+	index uint64,
+	lovelace uint64,
+) []byte {
+	t.Helper()
+	raw, err := cbor.Encode([]any{
+		map[uint]any{
+			0: cbor.Tag{
+				Number:  258,
+				Content: []any{[]any{input, index}},
+			},
+			1: []any{
+				[]any{append([]byte{0x61}, make([]byte, 28)...), lovelace},
+			},
+			2: uint64(200000),
+		},
+		map[uint]any{},
+		true,
+		nil,
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+// The state an endorser block extends holds the outputs its certified closure
+// creates and lacks those the closure spends again. A candidate spending an
+// output the closure leaves unspent is selectable, and one spending an output
+// a later closure transaction consumed is not, on every selection path.
+func TestSelectionSeesClosureCreatedOutputs(t *testing.T) {
+	t.Parallel()
+	first := makeMinimalTxCbor(t, 0x11, 0)
+	firstTx, err := conway.NewConwayTransactionFromCbor(first)
+	require.NoError(t, err)
+	second := spendTxCbor(t, firstTx.Hash().Bytes(), 0, 1000000)
+	secondTx, err := conway.NewConwayTransactionFromCbor(second)
+	require.NoError(t, err)
+	spendsSpent := MempoolTransaction{Type: conway.TxTypeConway}
+	spendsSpent.Cbor = spendTxCbor(t, firstTx.Hash().Bytes(), 0, 900000)
+	spendsLive := MempoolTransaction{Type: conway.TxTypeConway}
+	spendsLive.Cbor = spendTxCbor(t, secondTx.Hash().Bytes(), 0, 900000)
+	for _, candidate := range []*MempoolTransaction{&spendsSpent, &spendsLive} {
+		tx, err := conway.NewConwayTransactionFromCbor(candidate.Cbor)
+		require.NoError(t, err)
+		candidate.Hash = tx.Hash().String()
+	}
+	require.NotEqual(t, secondTx.Hash(), spendsSpent.Hash)
+	mempool := []MempoolTransaction{spendsSpent, spendsLive}
+	closure, err := newLeiosCertifiedClosure([][]byte{
+		blockTxFromMempool(t, first),
+		blockTxFromMempool(t, second),
+	})
+	require.NoError(t, err)
+	newValidator := func() *leiosOverlayValidator {
+		return &leiosOverlayValidator{base: map[utxoref.Key]struct{}{
+			utxoref.ForInput(firstTx.Inputs()[0]): {},
+		}}
+	}
+	basis := leiosSelectionBasis{closure: closure, parentHash: []byte{0x01}}
+
+	t.Run("validator", func(t *testing.T) {
+		t.Parallel()
+		selected, _, err := selectValidLeiosTransactions(
+			t.Context(), mempool, newValidator(), leiosSelectionLimits{}, basis,
+		)
+		require.NoError(t, err)
+		require.Equal(t, []MempoolTransaction{spendsLive}, selected)
+	})
+	t.Run("prepared", func(t *testing.T) {
+		t.Parallel()
+		provider := &leiosClosureProvider{leiosOverlayValidator: newValidator()}
+		selected, _, _, err := selectPreparedLeiosTransactions(
+			t.Context(), mempool, provider, leiosSelectionLimits{}, basis,
+		)
+		require.NoError(t, err)
+		require.Equal(t, []MempoolTransaction{spendsLive}, selected)
+	})
+	t.Run("parallel prepared", func(t *testing.T) {
+		t.Parallel()
+		provider := leiosClosureParallelProvider{
+			&leiosClosureProvider{leiosOverlayValidator: newValidator()},
+		}
+		selected, _, _, err := selectPreparedLeiosTransactions(
+			t.Context(), mempool, provider, leiosSelectionLimits{}, basis,
+		)
+		require.NoError(t, err)
+		require.Equal(t, []MempoolTransaction{spendsLive}, selected)
+	})
 }

@@ -153,8 +153,7 @@ func selectPreparedLeiosTransactions(
 			admit func([]byte) error,
 			stillCurrent func() bool,
 		) error {
-			consumed := basis.closure.consumedOverlay()
-			created := make(map[utxoref.Key]lcommon.Utxo)
+			consumed, created := basis.closure.overlays()
 			for _, candidate := range txs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -260,8 +259,7 @@ func selectParallelPreparedLeiosTransactions(
 				}
 				return result
 			}
-			consumed := basis.closure.consumedOverlay()
-			created := make(map[utxoref.Key]lcommon.Utxo)
+			consumed, created := basis.closure.overlays()
 			for range txs {
 				if err := ctx.Err(); err != nil {
 					return err

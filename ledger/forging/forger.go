@@ -5133,9 +5133,10 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 //
 // basis.closure is the certified closure the announcing ranking block applies
 // ahead of the endorser block. Its transactions are already applied in the
-// state the endorser block extends, so they are never selected, and the inputs
-// they consume are seeded into the overlay so that no transaction conflicting
-// with them is selected either.
+// state the endorser block extends, so they are never selected. The inputs
+// they consume and the outputs they create are seeded into the overlays: a
+// transaction conflicting with them is not selected, and one spending an
+// output they create is.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5160,8 +5161,7 @@ func selectValidLeiosTransactions(ctx context.Context,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
 		) error {
-			consumed := basis.closure.consumedOverlay()
-			created := make(map[utxoref.Key]lcommon.Utxo)
+			consumed, created := basis.closure.overlays()
 			accounts := utxoref.NewStateOverlay()
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
@@ -5269,10 +5269,12 @@ type leiosSelectionBasis struct {
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
-// selection: the ids of its transactions and every input they consume.
+// selection: the ids of its transactions, every input they consume and every
+// output they create.
 type leiosCertifiedClosure struct {
 	txIDs    map[string]struct{}
 	consumed map[utxoref.Key]struct{}
+	created  map[utxoref.Key]lcommon.Utxo
 	// digest identifies the closure's block_transaction bytes in order. A
 	// selection receipt is bound to it.
 	digest []byte
@@ -5286,6 +5288,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 	closure := &leiosCertifiedClosure{
 		txIDs:    make(map[string]struct{}, len(rawTxs)),
 		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
+		created:  make(map[utxoref.Key]lcommon.Utxo, len(rawTxs)*2),
 	}
 	digest, err := blake2b.New256(nil)
 	if err != nil {
@@ -5308,6 +5311,9 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 		for _, input := range tx.Consumed() {
 			closure.consumed[utxoref.ForInput(input)] = struct{}{}
 		}
+		for _, utxo := range tx.Produced() {
+			closure.created[utxoref.ForUtxo(utxo)] = utxo
+		}
 	}
 	closure.digest = digest.Sum(nil)
 	return closure, nil
@@ -5322,17 +5328,26 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	return ok
 }
 
-// consumedOverlay returns a fresh consumed-input overlay seeded with the
-// inputs the closure spends.
-func (c *leiosCertifiedClosure) consumedOverlay() map[utxoref.Key]struct{} {
+// overlays returns fresh selection overlays seeded with the closure's
+// effects: the inputs it spends and the outputs it creates. The endorser
+// block extends the state that holds them, which the parent state lacks.
+func (c *leiosCertifiedClosure) overlays() (
+	map[utxoref.Key]struct{},
+	map[utxoref.Key]lcommon.Utxo,
+) {
 	if c == nil {
-		return make(map[utxoref.Key]struct{})
+		return make(map[utxoref.Key]struct{}),
+			make(map[utxoref.Key]lcommon.Utxo)
 	}
-	overlay := make(map[utxoref.Key]struct{}, len(c.consumed))
+	consumed := make(map[utxoref.Key]struct{}, len(c.consumed))
 	for key := range c.consumed {
-		overlay[key] = struct{}{}
+		consumed[key] = struct{}{}
 	}
-	return overlay
+	created := make(map[utxoref.Key]lcommon.Utxo, len(c.created))
+	for key, utxo := range c.created {
+		created[key] = utxo
+	}
+	return consumed, created
 }
 
 // leiosEBTxMeasure measures tx against the aggregate bounds. It measures
