@@ -101,16 +101,8 @@ func (realSamplingClock) Wait(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// ReadResources brackets procfs reads with generation checks. Sampling latency,
+// readResources brackets procfs reads with generation checks. Sampling latency,
 // missed deadlines and inaccessible counters are retained as quality failures.
-func ReadResources(
-	p *Process,
-	scheduled, start time.Time,
-	previous *ResourceSample,
-) (ResourceSample, error) {
-	return readResources(realSamplingClock{}, p, scheduled, start, previous)
-}
-
 func readResources(
 	clock samplingClock,
 	p *Process,

@@ -257,6 +257,22 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		&ResourceSample{},
 	)
 	require.ErrorContains(t, err, "interval")
+	_, err = readResources(
+		clock,
+		p,
+		clock.current(),
+		now.Add(-2*time.Second),
+		&ResourceSample{
+			CounterStartNS: int64(1500 * time.Millisecond),
+			CounterEndNS:   int64(1500 * time.Millisecond),
+		},
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"interval",
+		"an observation closer than 900ms to the previous one is rejected",
+	)
 	sampling, cancelSampling := context.WithCancel(ctx)
 	defer cancelSampling()
 	clock = newFakeSamplingClock(time.Now())
@@ -266,7 +282,11 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 	}()
 	for range 2 {
 		clock.awaitWait(t, ctx, result)
-		clock.release <- struct{}{}
+		select {
+		case clock.release <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 	clock.awaitWait(t, ctx, result)
 	shutdownNS := clock.current().Sub(j.start).Nanoseconds()
