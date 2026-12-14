@@ -4260,7 +4260,7 @@ func (f *BlockForger) yieldSlotSafe(slot uint64) (yield bool, winner string) {
 func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if end, ok := f.slotEnd(slot); ok {
 		deadline := end.Add(-f.forgeSelectionRetryMargin)
-		if now := time.Now(); !deadline.After(now) {
+		if now := f.now(); !deadline.After(now) {
 			deadline = now.Add(end.Sub(now) / 2)
 		}
 		return deadline
@@ -4269,7 +4269,7 @@ func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	return time.Now().Add(wait)
+	return f.now().Add(wait)
 }
 
 // awaitWinnerSafe calls SlotArbiter.AwaitWinner, recovering a panic. A

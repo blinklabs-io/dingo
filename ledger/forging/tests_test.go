@@ -3602,6 +3602,38 @@ func withSyncTolerance(slots uint64) func(*ForgerConfig) {
 	}
 }
 
+// withLogs sends the forger's log to logs. A refusal looks the same from
+// outside whichever rung of the retry ladder took it, so a test that pins
+// one rung reads the log to tell them apart.
+func withLogs(logs *bytes.Buffer) func(*ForgerConfig) {
+	return func(cfg *ForgerConfig) {
+		cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
+	}
+}
+
+// requireRefusedOnTheRetry asserts that selection was re-attempted with slot
+// time left, so the refusal came from the gates the retry loop re-applies and
+// the transaction-free fallback was never reached.
+func requireRefusedOnTheRetry(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	require.Contains(t, logs.String(), "re-selecting",
+		"the slot must still have had time for a retry")
+	require.NotContains(
+		t,
+		logs.String(),
+		"before the transaction-free fallback",
+		"the refusal must come from the retry loop, not the fallback",
+	)
+}
+
+// requireRefusedAtTheFallback asserts the slot had no time left to retry, so
+// the refusal came from the gates the transaction-free fallback re-applies.
+func requireRefusedAtTheFallback(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	require.Contains(t, logs.String(), "no slot time left to re-select")
+	require.Contains(t, logs.String(), "before the transaction-free fallback")
+}
+
 // withSelectionDeadlineMargin turns the opt-in selection deadline on for a
 // test. It is off by default, so a test that means to exercise truncation
 // has to ask for it, exactly as an operator does.
@@ -4046,7 +4078,8 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 		selectErr:      errTxValidationSnapshotChanged,
 	}
 	broadcaster := &forgerTestBroadcaster{}
-	forger := newRetryForger(t, clock, builder, broadcaster)
+	var logs bytes.Buffer
+	forger := newRetryForger(t, clock, builder, broadcaster, withLogs(&logs))
 	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
@@ -4057,6 +4090,7 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 		"the retry must not re-enter the builder against the moved tip",
 	)
 	require.Equal(t, 0, builder.emptyCalls)
+	requireRefusedOnTheRetry(t, &logs)
 	require.Equal(t, 0, broadcaster.calls)
 	require.Equal(
 		t,
@@ -4379,7 +4413,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipReachesTheForgedSlot(
 	t *testing.T,
 ) {
 	block := newForgerTestBlock(10, 2)
-	clock := applyBacklogClock(10, 9, nil, time.Now().Add(2*time.Second))
+	clock := applyBacklogClock(10, 9, nil, retryTestNow.Add(2*time.Second))
 	builder := &tipMovingBuilder{
 		block: block,
 		cbor:  block.cbor,
@@ -4390,7 +4424,9 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipReachesTheForgedSlot(
 		selectErr: errTxValidationSnapshotChanged,
 	}
 	broadcaster := &forgerTestBroadcaster{}
-	forger := newRetryForger(t, clock, builder, broadcaster)
+	var logs bytes.Buffer
+	forger := newRetryForger(t, clock, builder, broadcaster, withLogs(&logs))
+	pinForgeClock(forger)
 
 	require.NoError(
 		t,
@@ -4404,6 +4440,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipReachesTheForgedSlot(
 		"the retry must not re-enter the builder against a primary tip at the forged slot",
 	)
 	require.Equal(t, 0, builder.emptyCalls)
+	requireRefusedOnTheRetry(t, &logs)
 	require.Equal(t, 0, broadcaster.calls)
 	requireNoFallbackCounted(t, forger)
 	require.Equal(
@@ -4469,7 +4506,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipIsReplacedAtTheAppliedSlot(
 	block := newForgerTestBlock(10, 2)
 	applied := bytes.Repeat([]byte{0xAA}, 32)
 	rival := bytes.Repeat([]byte{0xBB}, 32)
-	clock := applyBacklogClock(10, 9, applied, time.Now().Add(2*time.Second))
+	clock := applyBacklogClock(10, 9, applied, retryTestNow.Add(2*time.Second))
 	builder := &tipMovingBuilder{
 		block: block,
 		cbor:  block.cbor,
@@ -4480,7 +4517,9 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipIsReplacedAtTheAppliedSlot(
 		selectErr: errTxValidationSnapshotChanged,
 	}
 	broadcaster := &forgerTestBroadcaster{}
-	forger := newRetryForger(t, clock, builder, broadcaster)
+	var logs bytes.Buffer
+	forger := newRetryForger(t, clock, builder, broadcaster, withLogs(&logs))
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(
@@ -4490,6 +4529,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipIsReplacedAtTheAppliedSlot(
 		"the retry must not re-enter the builder against a replaced parent",
 	)
 	require.Equal(t, 0, builder.emptyCalls)
+	requireRefusedOnTheRetry(t, &logs)
 	require.Equal(t, 0, broadcaster.calls)
 	requireNoFallbackCounted(t, forger)
 	require.Equal(
@@ -4566,7 +4606,7 @@ func TestForgeRefusesTheRetryOnEveryStaleTipReason(t *testing.T) {
 				10,
 				tc.appliedSlot,
 				applied,
-				time.Now().Add(2*time.Second),
+				retryTestNow.Add(2*time.Second),
 			)
 			if tc.configure != nil {
 				tc.configure(clock)
@@ -4579,7 +4619,15 @@ func TestForgeRefusesTheRetryOnEveryStaleTipReason(t *testing.T) {
 				selectErr: errTxValidationSnapshotChanged,
 			}
 			broadcaster := &forgerTestBroadcaster{}
-			forger := newRetryForger(t, clock, builder, broadcaster)
+			var logs bytes.Buffer
+			forger := newRetryForger(
+				t,
+				clock,
+				builder,
+				broadcaster,
+				withLogs(&logs),
+			)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,
@@ -4587,6 +4635,7 @@ func TestForgeRefusesTheRetryOnEveryStaleTipReason(t *testing.T) {
 			)
 			require.Equal(t, 1, builder.calls)
 			require.Equal(t, 0, builder.emptyCalls)
+			requireRefusedOnTheRetry(t, &logs)
 			require.Equal(t, 0, broadcaster.calls)
 			requireNoFallbackCounted(t, forger)
 			requireStaleTipSkips(t, forger, map[string]float64{
@@ -4671,15 +4720,19 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 ) {
 	cases := map[string]struct {
 		slotEnd time.Time
-		// pinned fixes the forger's clock so a future slotEnd stays ahead.
-		pinned bool
+		// retry is whether the slot has time left for a retry, so the
+		// retry loop rather than the fallback refuses the build.
+		retry bool
 	}{
 		// Slot time left: the loop re-applies the gates before the second
 		// attempt.
-		"before the retry": {slotEnd: retryTestNow.Add(2 * time.Second), pinned: true},
+		"before the retry": {
+			slotEnd: retryTestNow.Add(2 * time.Second),
+			retry:   true,
+		},
 		// No slot time left: the retry path is exhausted immediately and
 		// the fallback is the only thing that can reach a build.
-		"before the transaction-free fallback": {slotEnd: time.Now()},
+		"before the transaction-free fallback": {slotEnd: retryTestNow},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -4705,16 +4758,16 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 				selectErr:      errTxValidationSnapshotChanged,
 			}
 			broadcaster := &forgerTestBroadcaster{}
+			var logs bytes.Buffer
 			forger := newRetryForger(
 				t,
 				clock,
 				builder,
 				broadcaster,
 				withSyncTolerance(3),
+				withLogs(&logs),
 			)
-			if tc.pinned {
-				pinForgeClock(forger)
-			}
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,
@@ -4733,6 +4786,11 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 				builder.emptyCalls,
 				"the transaction-free fallback is a build like any other and the gate refuses it too",
 			)
+			if tc.retry {
+				requireRefusedOnTheRetry(t, &logs)
+			} else {
+				requireRefusedAtTheFallback(t, &logs)
+			}
 			require.Equal(
 				t,
 				0,
@@ -4858,7 +4916,7 @@ func TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry(t *testing.T) {
 				10,
 				9,
 				applied,
-				time.Now().Add(2*time.Second),
+				retryTestNow.Add(2*time.Second),
 			)
 			// One network view for every reading: a live peer whose
 			// chain ends at slot 10. At entry the applied tip trails it
@@ -4874,13 +4932,16 @@ func TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry(t *testing.T) {
 				selectErr: errTxValidationSnapshotChanged,
 			}
 			broadcaster := &forgerTestBroadcaster{}
+			var logs bytes.Buffer
 			forger := newRetryForger(
 				t,
 				clock,
 				builder,
 				broadcaster,
 				withSyncTolerance(3),
+				withLogs(&logs),
 			)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,
@@ -4893,6 +4954,7 @@ func TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry(t *testing.T) {
 				"the retry must not re-enter the builder while a gate refuses the slot",
 			)
 			require.Equal(t, 0, builder.emptyCalls)
+			requireRefusedOnTheRetry(t, &logs)
 			require.Equal(t, 0, broadcaster.calls)
 			requireNoFallbackCounted(t, forger)
 			require.Equal(
