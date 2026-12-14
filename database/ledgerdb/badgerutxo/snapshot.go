@@ -161,10 +161,12 @@ func (s *Store) readTxn() (*badger.Txn, error) {
 // written. The transaction then reads its own version, so the wait covers
 // only its start.
 func (s *Store) beginRead() *badger.Txn {
-	if !s.gate.TryRLock() {
-		if s.onReadBlocked != nil {
-			s.onReadBlocked()
-		}
+	// Only a hooked read tries the lock first, so a read with no hook takes
+	// gate exactly as RLock alone does.
+	if hook := s.onReadBlocked; hook == nil {
+		s.gate.RLock()
+	} else if !s.gate.TryRLock() {
+		hook()
 		s.gate.RLock()
 	}
 	defer s.gate.RUnlock()

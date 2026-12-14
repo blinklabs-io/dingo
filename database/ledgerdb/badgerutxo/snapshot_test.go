@@ -133,24 +133,38 @@ func TestSnapshotReleaseWaitsForReadsInFlight(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(finish) }) }
 	defer release()
-	waiting := make(chan struct{}, 1)
-	snap.OnReleaseWaitForTest(func() { waiting <- struct{}{} })
+	waiting := make(chan struct{})
+	var waitOnce sync.Once
+	snap.OnReleaseWaitForTest(func() { waitOnce.Do(func() { close(waiting) }) })
 	<-inRead
-	closed := make(chan struct{})
+	// Badger panics when a transaction is discarded under an open iterator;
+	// the panic is carried back so it fails the assertion below.
+	closed := make(chan any, 1)
 	go func() {
+		defer func() { closed <- recover() }()
 		_ = snap.Close()
-		close(closed)
 	}()
 	// Close either reaches its wait for the read, or returns without one.
 	select {
 	case <-waiting:
-	case <-closed:
-		t.Fatal("Close returned while a read was iterating the snapshot")
-	case <-time.After(10 * time.Second):
+	case p := <-closed:
+		t.Fatalf(
+			"Close returned while a read was iterating the snapshot: %v",
+			p,
+		)
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("Close neither waited for the read nor returned")
 	}
 	release()
-	testutil.RequireReceive(t, closed, 10*time.Second, "Close after the read ended")
+	require.Nil(
+		t,
+		testutil.RequireReceive(
+			t,
+			closed,
+			testutil.AsyncWait,
+			"Close after the read ended",
+		),
+	)
 	wg.Wait()
 	require.NoError(t, readErr)
 	require.Equal(t, 3, seen)
@@ -189,15 +203,18 @@ func TestSnapshotHistoricalViewPreservesItsParent(t *testing.T) {
 	held, err := snap.AsOf(point(10, 1))
 	require.NoError(t, err)
 	t.Cleanup(held.Close)
-	waiting := make(chan struct{}, 1)
-	snap.OnReleaseWaitForTest(func() { waiting <- struct{}{} })
+	waiting := make(chan struct{})
+	var waitOnce sync.Once
+	snap.OnReleaseWaitForTest(func() { waitOnce.Do(func() { close(waiting) }) })
 	closed := make(chan error, 1)
 	go func() { closed <- snap.Close() }()
 	select {
 	case <-waiting:
 	case <-closed:
-		t.Fatal("parent closed while a historical view still held its transaction")
-	case <-time.After(10 * time.Second):
+		t.Fatal(
+			"parent closed while a historical view still held its transaction",
+		)
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("parent neither waited for the historical view nor closed")
 	}
 	_, _, err = snap.Get(ref(1, 0))
@@ -209,7 +226,7 @@ func TestSnapshotHistoricalViewPreservesItsParent(t *testing.T) {
 	select {
 	case err := <-closed:
 		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("historical view retained its parent after release or failure")
 	}
 	_, err = snap.AsOf(point(10, 1))
