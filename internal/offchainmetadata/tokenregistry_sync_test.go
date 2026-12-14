@@ -1562,36 +1562,58 @@ func TestTokenRegistrySyncStopWaitsForWorkerAfterContextExpiry(t *testing.T) {
 
 	expired, cancel := context.WithCancel(context.Background())
 	cancel()
-	stopped := make(chan error, 1)
-	go func() { stopped <- sync.Stop(expired) }()
+	type stopResult struct {
+		err    error
+		exited bool
+	}
+	stopped := make(chan stopResult, 1)
+	go func() {
+		err := sync.Stop(expired)
+		// Read at the instant Stop returns: the contract is that the worker
+		// has already exited, not merely been signaled.
+		var exited bool
+		select {
+		case <-sync.done:
+			exited = true
+		default:
+		}
+		stopped <- stopResult{err: err, exited: exited}
+	}()
 
 	// Stop has seen the expired context and is committed to the wait; the
 	// worker is still parked in the store write, so it must not return yet.
-	testutil.RequireReceive(
-		t,
-		warnings.warned,
-		testutil.AsyncWait,
-		"Stop did not report waiting on the worker",
-	)
 	select {
-	case err := <-stopped:
-		t.Fatalf("Stop returned (%v) while the worker was still running", err)
+	case <-warnings.warned:
+	case res := <-stopped:
+		t.Fatalf(
+			"Stop returned (%v) while the worker was still running",
+			res.err,
+		)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("Stop did not report waiting on the worker")
+	}
+	select {
+	case res := <-stopped:
+		t.Fatalf(
+			"Stop returned (%v) while the worker was still running",
+			res.err,
+		)
 	default:
 	}
 
 	releaseWorker()
-	require.NoError(t, testutil.RequireReceive(
+	res := testutil.RequireReceive(
 		t,
 		stopped,
 		testutil.AsyncWait,
 		"Stop did not return after the worker drained",
-	))
-	// The worker goroutine has actually exited, not merely been signaled.
-	select {
-	case <-sync.done:
-	default:
-		t.Fatal("worker goroutine still running after Stop returned")
-	}
+	)
+	require.NoError(t, res.err)
+	require.True(
+		t,
+		res.exited,
+		"Stop returned before the worker goroutine exited",
+	)
 }
 
 // TestTokenRegistrySyncRetiresSubjectsDroppedUpstream is the reconciliation
@@ -2377,7 +2399,14 @@ func TestTokenRegistrySyncSerializesConcurrentCalls(t *testing.T) {
 	require.NoError(t, testutil.RequireReceive(
 		t, firstDone, testutil.AsyncWait, "first sync did not finish",
 	))
-	_, err := sync.SyncOnce(t.Context())
+	// The deadline only turns a slot that was never released into a failure
+	// rather than a hang.
+	laterCtx, cancelLater := context.WithTimeout(
+		t.Context(),
+		testutil.AsyncWait,
+	)
+	defer cancelLater()
+	_, err := sync.SyncOnce(laterCtx)
 	require.NoError(t, err)
 	require.Contains(t, store.snapshot(), syncSubjectNut)
 }
