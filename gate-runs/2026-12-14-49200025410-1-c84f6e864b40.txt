@@ -1,0 +1,220 @@
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   34586	     37343 ns/op	   19344 B/op	     143 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     172	   7214682 ns/op	       100.0 blocks_processed	 2249956 B/op	   20285 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31942	     35953 ns/op	     27814 blocks/sec	   12412 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   51726	     21420 ns/op	     46685 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   51880	     21319 ns/op	     46907 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6421	    185119 ns/op	   18641 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   37359	     35292 ns/op	   19698 B/op	     144 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     169	   7333088 ns/op	       100.0 blocks_processed	 2255564 B/op	   20279 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31940	     35691 ns/op	     28018 blocks/sec	   12412 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   51508	     21350 ns/op	     46838 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   51800	     21296 ns/op	     46956 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6345	    187866 ns/op	   19688 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   37022	     35504 ns/op	   19723 B/op	     144 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     160	   7706316 ns/op	       100.0 blocks_processed	 2274419 B/op	   20269 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   29580	     39149 ns/op	     25543 blocks/sec	   12414 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   50438	     21653 ns/op	     46182 blocks/sec	    5033 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   50510	     21658 ns/op	     46173 blocks/sec	    5032 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6470	    184409 ns/op	   17614 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   34998	     35738 ns/op	   19899 B/op	     144 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     170	   7286834 ns/op	       100.0 blocks_processed	 2253942 B/op	   20281 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31905	     35999 ns/op	     27779 blocks/sec	   12412 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   51722	     21178 ns/op	     47218 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   52368	     21007 ns/op	     47602 blocks/sec	    5029 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6418	    185595 ns/op	   18009 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   34736	     36492 ns/op	   19375 B/op	     143 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     168	   7359235 ns/op	       100.0 blocks_processed	 2257699 B/op	   20280 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   32157	     36147 ns/op	     27665 blocks/sec	   12412 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   52438	     21273 ns/op	     47007 blocks/sec	    5029 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   51558	     21283 ns/op	     46986 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6415	    186049 ns/op	   17618 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   37557	     35816 ns/op	   19681 B/op	     144 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     171	   7209705 ns/op	       100.0 blocks_processed	 2251311 B/op	   20280 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31939	     35778 ns/op	     27950 blocks/sec	   12412 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   51901	     21223 ns/op	     47119 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   53716	     20979 ns/op	     47667 blocks/sec	    5028 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6412	    186212 ns/op	   18125 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   38676	     35582 ns/op	   19589 B/op	     145 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     170	   7262507 ns/op	       100.0 blocks_processed	 2254002 B/op	   20281 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   32449	     35904 ns/op	     27852 blocks/sec	   12413 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   52154	     21163 ns/op	     47252 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   53233	     21066 ns/op	     47469 blocks/sec	    5029 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6429	    186329 ns/op	   17988 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   33685	     36500 ns/op	   18788 B/op	     143 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     164	   7433428 ns/op	       100.0 blocks_processed	 2265391 B/op	   20272 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31474	     36305 ns/op	     27544 blocks/sec	   12413 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   53492	     21845 ns/op	     45778 blocks/sec	    5029 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   52580	     21373 ns/op	     46788 blocks/sec	    5029 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6447	    185387 ns/op	   18241 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   37452	     35565 ns/op	   19689 B/op	     144 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     166	   7372255 ns/op	       100.0 blocks_processed	 2261718 B/op	   20277 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31696	     36466 ns/op	     27423 blocks/sec	   12413 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   52040	     21430 ns/op	     46664 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   51022	     21387 ns/op	     46758 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6427	    185548 ns/op	   17233 B/op	     170 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/ledger
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkRealBlockProcessing-4                   	   34059	     35984 ns/op	   18761 B/op	     143 allocs/op
+BenchmarkChainSyncFromGenesis-4                  	     168	   7346907 ns/op	       100.0 blocks_processed	 2257890 B/op	   20280 allocs/op
+BenchmarkBlockProcessingThroughput-4             	   31621	     36303 ns/op	     27546 blocks/sec	   12412 B/op	     167 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughput-4
+    benchmark_test.go:2368: Loaded 4096 blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4         	   51937	     21160 ns/op	     47259 blocks/sec	    5030 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=off-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4   	   54142	     21059 ns/op	     47485 blocks/sec	    5028 B/op	     117 allocs/op
+--- BENCH: BenchmarkBlockProcessingThroughputPredecoded/tracing=unsampled-4
+    benchmark_test.go:2868: Loaded 4096 predecoded blocks for throughput testing
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/blinklabs-io/dingo/api/utxorpc
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkReadParamsRequest-4   	    6441	    185453 ns/op	   18259 B/op	     170 allocs/op
+PASS
