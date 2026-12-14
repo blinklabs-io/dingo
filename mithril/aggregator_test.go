@@ -147,7 +147,7 @@ func (f *aggregatorFixture) post(path string, body any) (int, string) {
 	)
 	require.NoError(f.t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newIsolatedTestClient(f.t).Do(req)
 	require.NoError(f.t, err)
 	t := f.t
 	t.Cleanup(func() { _ = resp.Body.Close() })
