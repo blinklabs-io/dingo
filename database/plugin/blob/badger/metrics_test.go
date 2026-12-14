@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
 	badgerdb "github.com/dgraph-io/badger/v4"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -118,11 +119,11 @@ func TestValueLogGCMetricsReportReclaimedBytes(t *testing.T) {
 	store.gcWg.Add(1)
 	go store.blobGc(ticks, stop)
 	var completedCycles float64
-	gcDeadline := time.Now().Add(time.Minute)
+	gcDeadline := time.Now().Add(dingotestutil.AsyncWait)
 	waitForNoRewrite := func(after float64) {
 		remaining := time.Until(gcDeadline)
 		if remaining <= 0 {
-			t.Fatal("Badger GC did not finish within one minute")
+			t.Fatal("Badger GC did not finish within the async wait")
 		}
 		require.Eventually(t, func() bool {
 			return testutil.ToFloat64(store.gcMetrics.noRewrite) > after
