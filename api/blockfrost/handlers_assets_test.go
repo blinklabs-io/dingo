@@ -359,6 +359,11 @@ func TestHandleAssetOddLengthIDIsNotFound(t *testing.T) {
 			t.Run(tc.route, func(t *testing.T) {
 				t.Parallel()
 				w := serve(t, &mockNode{}, "/api/v0"+tc.route)
+				want := http.StatusBadRequest
+				if tc.body == notFound {
+					want = http.StatusNotFound
+				}
+				assert.Equal(t, want, w.Code)
 				assert.JSONEq(t, tc.body, w.Body.String())
 			})
 		}
