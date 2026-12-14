@@ -132,6 +132,7 @@ func journalRow(txn *badger.Txn, slot uint64, pk []byte) error {
 	if had {
 		before = append([]byte{1}, old...)
 	}
+	noteSlotWrite(txn, StateJournalTag, slot)
 	return txn.Set(jk, before)
 }
 
@@ -208,6 +209,7 @@ func putRows(txn *badger.Txn, puts []RowPut) error {
 
 // tombstonePrefix records that nothing under prefix existed before slot.
 func tombstonePrefix(txn *badger.Txn, slot uint64, prefix []byte) error {
+	noteSlotWrite(txn, StateJournalTag, slot)
 	return txn.Set(stateJournalKey(slot, prefix), []byte{tombstoneMark})
 }
 
@@ -785,32 +787,50 @@ func (s *Store) eachRowAt(
 // pruneStateJournal deletes the journal entries of changes before slot,
 // which no rollback will reach.
 func (s *Store) pruneStateJournal(slot uint64) error {
-	var keys [][]byte
+	if err := s.raiseLateFloor(StateJournalTag, slot); err != nil {
+		return fmt.Errorf("badgerutxo: scan state journal: %w", err)
+	}
+	var keys, late [][]byte
+	var marks []lateMark
 	if err := s.view(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.Prefix = []byte{StateJournalTag}
 		opts.PrefetchValues = false
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		if err := seekPruneStart(txn, it, StateJournalTag); err != nil {
+			return err
+		}
+		for ; it.Valid(); it.Next() {
 			k := it.Item().KeyCopy(nil)
 			if len(k) < 9 || binary.BigEndian.Uint64(k[1:9]) >= slot {
-				return nil
+				break
 			}
 			keys = append(keys, k)
 		}
-		return nil
+		var err error
+		late, marks, err = scanLateSlots(txn, StateJournalTag, slot)
+		return err
 	}); err != nil {
 		return fmt.Errorf("badgerutxo: scan state journal: %w", err)
 	}
 	wb := s.newWriteBatch()
 	defer wb.Cancel()
-	for _, k := range keys {
+	for _, k := range slices.Concat(keys, late) {
 		if err := wb.Delete(k); err != nil {
 			return fmt.Errorf("badgerutxo: prune state journal: %w", err)
 		}
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	if err := s.advancePruneCursor(StateJournalTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune state journal: %w", err)
+	}
+	if err := s.dropLateMarks(marks); err != nil {
+		return fmt.Errorf("badgerutxo: prune state journal: %w", err)
+	}
+	return nil
 }
 
 // Row returns the value of the row under pk.

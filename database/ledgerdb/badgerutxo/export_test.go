@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -806,4 +807,91 @@ func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
 		return drepRef{}, errors.New("badgerutxo: malformed DRep power key")
 	}
 	return drepRef{typ: typ, drep: string(rest[1:])}, nil
+}
+
+// DeleteMarkersBeforePruneStartForTest returns how many deleted keys of the
+// family under tag a prune steps over before its first live key: the keys at
+// or after the place its scan starts whose newest version is a delete marker.
+func (s *Store) DeleteMarkersBeforePruneStartForTest(tag byte) (int, error) {
+	var n int
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{tag}
+		opts.PrefetchValues = false
+		opts.AllVersions = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		if err := seekPruneStart(txn, it, tag); err != nil {
+			return err
+		}
+		var last []byte
+		for ; it.Valid(); it.Next() {
+			k := it.Item().Key()
+			// Versions of a key come newest first; only the newest says
+			// whether the key is live.
+			if last != nil && string(k) == string(last) {
+				continue
+			}
+			if !it.Item().IsDeletedOrExpired() {
+				return nil
+			}
+			last = it.Item().KeyCopy(last[:0])
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
+// FamilySlotsForTest returns the slot in the key of every live row of the
+// family under tag, whose keys are the tag followed by a big-endian slot.
+func (s *Store) FamilySlotsForTest(tag byte) ([]uint64, error) {
+	var slots []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{tag}
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if len(k) < 9 {
+				return fmt.Errorf("badgerutxo: short key %x", k)
+			}
+			slots = append(slots, binary.BigEndian.Uint64(k[1:9]))
+		}
+		return nil
+	})
+	return slots, err
+}
+
+// LateSlotsForTest returns the slots of the family under tag that hold a late
+// slot marker.
+func (s *Store) LateSlotsForTest(tag byte) ([]uint64, error) {
+	var slots []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		_, marks, err := scanLateSlots(txn, tag, math.MaxUint64)
+		for _, m := range marks {
+			slots = append(
+				slots, binary.BigEndian.Uint64(m.key[len(m.key)-8:]),
+			)
+		}
+		return err
+	})
+	return slots, err
+}
+
+// DropLateMarksAfterForTest reads the late slot markers of the family under
+// tag as a prune does, runs between, and then drops the markers read.
+func (s *Store) DropLateMarksAfterForTest(tag byte, between func()) error {
+	var marks []lateMark
+	if err := s.db.View(func(txn *badger.Txn) error {
+		var err error
+		_, marks, err = scanLateSlots(txn, tag, math.MaxUint64)
+		return err
+	}); err != nil {
+		return err
+	}
+	between()
+	return s.dropLateMarks(marks)
 }
