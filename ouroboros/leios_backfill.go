@@ -848,6 +848,9 @@ func (g *leiosFetchGuard) lockUntil(
 	go func() {
 		<-acquired
 		g.mu.Unlock()
+		if g.abandonedWaitReleased != nil {
+			g.abandonedWaitReleased()
+		}
 	}()
 	return err
 }

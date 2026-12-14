@@ -1428,9 +1428,11 @@ type SelectBlockfetchPeerFunc func(
 
 // SelectBlockfetchRetryPeerFunc records the failed peer's timeout penalty and
 // returns another eligible connection that announced the range end. A zero
-// timeoutPenalty records nothing. Excluded connections are never valid
-// results. available is false when lifecycle contention prevented both the
-// penalty and selection.
+// timeoutPenalty records nothing. The penalty is charged on every stall
+// timeout that excludes a peer, including one with no queued headers beyond
+// the in-flight range; the caller then passes a zero rangeEnd and ignores the
+// selection. Excluded connections are never valid results. available is false
+// when lifecycle contention prevented both the penalty and selection.
 type SelectBlockfetchRetryPeerFunc func(
 	excluded []ouroboros.ConnectionId,
 	rangeEnd ocommon.Point,

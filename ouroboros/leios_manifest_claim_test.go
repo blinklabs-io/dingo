@@ -976,17 +976,25 @@ func TestLeiosTxsOfferQueuedOwnerDisconnectPromotesWaiterImmediately(t *testing.
 		ownerGuard, &leiosTxOfferTestRequester{txs: txs},
 		namedConnId("queued-owner"), "queued-owner", point, ownerDone,
 	)
+	key := leiosBlockKey(point.Slot, point.Hash)
+	o.leiosTxFetchClaimsMu.Lock()
+	ownerAttempt := o.leiosTxFetchClaims[key].owner.attemptCtx
+	o.leiosTxFetchClaimsMu.Unlock()
 	o.dispatchLeiosTxOfferFetch(
 		waiterGuard, &leiosTxOfferTestRequester{txs: txs},
 		namedConnId("queued-waiter"), "queued-waiter", point, nil,
 	)
 	close(ownerDone)
-	require.Eventually(t, func() bool {
+	testutil.WaitForCondition(t, func() bool {
 		o.leiosTxFetchClaimsMu.Lock()
 		defer o.leiosTxFetchClaimsMu.Unlock()
-		claim := o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)]
+		claim := o.leiosTxFetchClaims[key]
 		return claim != nil && claim.owner.connKey == "queued-waiter"
-	}, 500*time.Millisecond, 10*time.Millisecond,
+	}, testutil.AsyncWait, "canceled queued owner did not relinquish the claim")
+	// The owner's attempt also ends at its own deadline and would promote the
+	// waiter then. Cancelled rather than expired shows the promotion came
+	// from the owner's connection closing.
+	require.ErrorIs(t, ownerAttempt.Err(), context.Canceled,
 		"canceled queued owner did not immediately relinquish the claim")
 }
 

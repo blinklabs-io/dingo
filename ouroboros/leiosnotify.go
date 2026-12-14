@@ -2596,6 +2596,11 @@ type leiosFetchGuard struct {
 	// per fetch.
 	recycleRequested    atomic.Bool
 	recycleEventPending atomic.Bool
+	// abandonedWaitReleased, when non-nil, runs after an abandoned lockUntil
+	// wait's helper has taken mu and released it again. A test sets it before
+	// the wait starts, because no other event shows that the helper is done
+	// with mu: sync.Mutex lets a TryLock barge in ahead of a queued Lock.
+	abandonedWaitReleased func()
 }
 
 // markProtocolDead records that this connection's leios-fetch protocol can no
