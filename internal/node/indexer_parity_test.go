@@ -69,7 +69,9 @@ var legacyParityArchive = filepath.Join(
 
 // parityNode is a started node and the base URLs of its API servers.
 type parityNode struct {
-	name       string
+	name string
+	// client is the one HTTP client every request to this node uses.
+	client     *http.Client
 	blockfrost string
 	kupo       string
 	mesh       string
@@ -182,7 +184,7 @@ func startParityNode(
 	extra ...dingo.ConfigOptionFunc,
 ) parityNode {
 	t.Helper()
-	pn := parityNode{name: name}
+	pn := parityNode{name: name, client: testutil.NewHTTPClient(t)}
 	ports, listen := parityListeners(t)
 	blockfrostPort := ports["blockfrost"]
 	meshPort := ports["mesh"]
@@ -252,7 +254,7 @@ func startParityNode(
 		}
 	})
 	t.Cleanup(pn.stop)
-	client := testutil.NewHTTPClient(t)
+	client := pn.client
 	require.Eventually(t, func() bool {
 		select {
 		case err := <-runErr:
@@ -277,6 +279,7 @@ type apiResponse struct {
 
 func parityDo(
 	t *testing.T,
+	client *http.Client,
 	method, target, payload string,
 ) apiResponse {
 	t.Helper()
@@ -287,7 +290,7 @@ func parityDo(
 	if payload != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := testutil.NewHTTPClient(t).Do(req) //nolint:gosec
+	resp, err := client.Do(req) //nolint:gosec
 	require.NoError(t, err, target)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
@@ -403,7 +406,7 @@ func parityGenesisTxs(
 // getJSON decodes a successful GET from a node into v.
 func (p parityNode) getJSON(t *testing.T, path string, v any) bool {
 	t.Helper()
-	r := parityDo(t, http.MethodGet, p.blockfrost+path, "")
+	r := parityDo(t, p.client, http.MethodGet, p.blockfrost+path, "")
 	if r.status != http.StatusOK {
 		return false
 	}
@@ -440,6 +443,7 @@ func waitParityTip(t *testing.T, fresh, migrated parityNode) {
 		for _, p := range []parityNode{fresh, migrated} {
 			r := parityDo(
 				t,
+				p.client,
 				http.MethodGet,
 				p.blockfrost+"/api/v0/epochs/latest",
 				"",
@@ -506,7 +510,7 @@ func discoverParityIDs(t *testing.T, ref parityNode) parityIDs {
 	ids.latestSlot, ids.latestEpoch = latest.Slot, latest.Epoch
 	ids.earlyEpoch = 1
 	list := func(path, key string, limit int) []string {
-		r := parityDo(t, http.MethodGet, ref.blockfrost+path, "")
+		r := parityDo(t, ref.client, http.MethodGet, ref.blockfrost+path, "")
 		if r.status != http.StatusOK {
 			return nil
 		}
@@ -844,14 +848,14 @@ func requireNodesServeTheSame(
 		// An epoch the chain has not reached is an error both nodes answer,
 		// compared like any other answer.
 		if label == "blockfrost" && epochStakesPath.MatchString(path) &&
-			parityDo(t, method, aBase+path, payload).status == http.StatusOK {
+			parityDo(t, a.client, method, aBase+path, payload).status == http.StatusOK {
 			// The listing pages by row id, so which rows a page holds
 			// follows the order the rows were written in: the released
 			// version wrote a snapshot's stake rows as it captured them,
 			// and the IndexerDB writer copies them by key. Whole
 			// distributions are compared.
-			want := allPages(t, aBase+path)
-			got := allPages(t, bBase+path)
+			want := allPages(t, a.client, aBase+path)
+			got := allPages(t, b.client, bBase+path)
 			if !slices.Equal(want, got) {
 				missing, extra := diffLines(want, got)
 				diffs = append(diffs, fmt.Sprintf(
@@ -863,9 +867,9 @@ func requireNodesServeTheSame(
 			return
 		}
 		began := time.Now()
-		want := parityDo(t, method, aBase+path, payload)
+		want := parityDo(t, a.client, method, aBase+path, payload)
 		mid := time.Now()
-		got := parityDo(t, method, bBase+path, payload)
+		got := parityDo(t, b.client, method, bBase+path, payload)
 		timings = append(timings, fmt.Sprintf(
 			"%6dms fresh %6dms migrated %s %s", mid.Sub(began).Milliseconds(),
 			time.Since(mid).Milliseconds(), method, truncate(path, 90),
@@ -1006,7 +1010,7 @@ func (ids parityIDs) meshRequests(
 	ref parityNode,
 ) []parityRequest {
 	t.Helper()
-	list := parityDo(t, http.MethodPost, ref.mesh+"/network/list",
+	list := parityDo(t, ref.client, http.MethodPost, ref.mesh+"/network/list",
 		`{"metadata":{}}`)
 	require.Equal(t, http.StatusOK, list.status, list.body)
 	var networks struct {
@@ -1075,7 +1079,7 @@ func (ids parityIDs) utxorpcRequests(
 	for _, addr := range capList(ids.addresses, 4) {
 		out = append(out, parityRequest{svc + "SearchUtxos", search(addr)})
 	}
-	found := parityDo(t, http.MethodPost, ref.utxorpc+svc+"SearchUtxos",
+	found := parityDo(t, ref.client, http.MethodPost, ref.utxorpc+svc+"SearchUtxos",
 		parityUnfilteredSearch)
 	require.Equal(t, http.StatusOK, found.status, found.body)
 	var items struct {
@@ -1130,11 +1134,11 @@ func bech32ToBase64(t *testing.T, addr string) string {
 var epochStakesPath = regexp.MustCompile(`^/api/v0/epochs/\d+/stakes$`)
 
 // allPages lists every entry of a paged route, each as its JSON text, sorted.
-func allPages(t *testing.T, target string) []string {
+func allPages(t *testing.T, client *http.Client, target string) []string {
 	t.Helper()
 	var out []string
 	for page := 1; ; page++ {
-		r := parityDo(t, http.MethodGet,
+		r := parityDo(t, client, http.MethodGet,
 			fmt.Sprintf("%s?count=100&page=%d", target, page), "")
 		require.Equal(t, http.StatusOK, r.status, target)
 		var entries []json.RawMessage

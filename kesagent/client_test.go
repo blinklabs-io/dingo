@@ -1006,10 +1006,10 @@ func TestClient_SharedSignerAlreadySignedIsNotASignFailure(t *testing.T) {
 }
 
 // TestClient_SignTimeoutBounded proves a sign-mode round trip stops at
-// SignTimeout even when the agent never responds. The fake agent reads the
-// request and then holds the connection open until the test releases it after
-// Sign has returned, so Sign cannot have ended because the peer responded or
-// closed; the only remaining way out is its own deadline.
+// SignTimeout even when the agent never responds. The fake agent sends its
+// hello and never answers: it holds the connection open until the test
+// releases it after Sign has returned, so Sign cannot have ended because the
+// peer responded or closed; the only remaining way out is its own deadline.
 func TestClient_SignTimeoutBounded(t *testing.T) {
 	t.Parallel()
 

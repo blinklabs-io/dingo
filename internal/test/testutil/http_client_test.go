@@ -44,6 +44,7 @@ func TestNewHTTPClientSurvivesDefaultTransportIdleClose(t *testing.T) {
 	target.Start()
 	t.Cleanup(target.Close)
 	other := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(other.Close)
 
 	client := NewHTTPClient(t)
 	get := func() {

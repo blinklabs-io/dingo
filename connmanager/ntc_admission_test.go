@@ -632,9 +632,15 @@ func TestTrustedLocalNtCIdleTimeoutDisabledKeepsIdleClient(t *testing.T) {
 		return false
 	}, testutil.AsyncWait, 5*time.Millisecond,
 		"trusted NtC activity registered with an idle timeout or read deadline cap")
-	// No idle timeout and no read deadline cap are registered, so nothing can
-	// close the idle client; the slot must still be held.
-	requireTrustedNtCAdmissionCount(t, manager, 1)
+	// The idle client stays admitted for the whole window. Only a close
+	// arriving inside it can fail this, so load makes it more lenient, not
+	// flakier.
+	testutil.RequireNever(t, func() bool {
+		manager.ntcAdmissionMutex.Lock()
+		defer manager.ntcAdmissionMutex.Unlock()
+		return manager.trustedLocalNtCCount != 1
+	}, 300*time.Millisecond, 5*time.Millisecond,
+		"idle trusted NtC client was closed with the idle timeout disabled")
 }
 
 // TestNtCAdmissionLimitsBoundRemoteFlood pins the admission boundary an
