@@ -6088,7 +6088,20 @@ slot, and an output whose producer sits there was added there too, so it is
 removed with it. `GetUtxosWithHistory`, which serves Kupo matches, orders by
 the stored position through `idx_utxo_created_position`, so a creation bound,
 a page cursor and either direction read an index range in order and stop at
-the page limit.
+the page limit. Once the API-mode `utxo_address` backfill is complete the
+coordinated `Database` sets `UtxoHistoryQuery.ExactAddressIndexed` on a query
+with an exact-address pattern. When every pattern is a bare exact address the
+read drives from `utxo_address` instead: `idx_utxo_address_order` supplies the
+address's outputs in creation order (its `slot`, `block_index`, `output_idx`
+and `tx_id` copy the stored position, so the cursor and either direction are
+unchanged), SQLite fixes that loop order with `CROSS JOIN`, and `utxo` is read
+by primary key, so outputs of other addresses sharing the credentials, or of
+other Byron addresses, are never visited. A query mixing an exact address with
+credential patterns keeps the credential-driven read and tests the exact
+branch with a `utxo_address` primary-key probe. Before the backfill finishes
+no stored column holds the full address, so an exact pattern is narrowed by
+its credential columns and the coordinated `Database` completes the match from
+output CBOR.
 
 The Mithril sync cleanup of a rejected stored tail
 (`deleteBlobBlocksAboveSlotExcept`) is a rollback entry point of another kind:

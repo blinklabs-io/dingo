@@ -988,9 +988,11 @@ type UtxoStore interface {
 	// including their producing transaction position and producing/spending
 	// block hashes. Snapshot-imported outputs without a producing transaction
 	// retain AddedSlot as their position and have an empty producing block
-	// hash. Exact-address patterns are coarse-filtered here and completed by
-	// the coordinated Database after it resolves output CBOR. q must be
-	// non-nil.
+	// hash. Exact-address patterns are coarse-filtered here by credential
+	// and completed by the coordinated Database after it resolves output
+	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
+	// utxo_address index, which drives the read when every pattern is an
+	// exact address. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,
