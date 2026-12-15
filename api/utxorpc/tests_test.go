@@ -2700,7 +2700,7 @@ func TestUtxorpcAnonymousPlaintextTLSAndCORS(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			t.Cleanup(cancel)
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			u, addr := startOnFreePort(
 				t,
 				ctx,

@@ -123,7 +123,7 @@ func TestServeHealthProbeServesLiveAndNotReady(t *testing.T) {
 	})
 
 	client := testutil.NewHTTPClient(t)
-	client.Timeout = 5 * time.Second
+	client.Timeout = testutil.AsyncWait
 
 	resp, err := client.Get("http://" + server.addr + health.PathHealth)
 	require.NoError(t, err)

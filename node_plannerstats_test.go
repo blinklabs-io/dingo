@@ -111,7 +111,7 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 				entered: make(chan error, 1), release: make(chan struct{}),
 				inspect: func() error {
 					client := testutil.NewHTTPClient(t)
-					client.Timeout = 5 * time.Second
+					client.Timeout = testutil.AsyncWait
 					req, err := http.NewRequestWithContext(t.Context(),
 						http.MethodGet,
 						fmt.Sprintf("http://127.0.0.1:%d/health", apiPort), nil)

@@ -69,7 +69,7 @@ func TestAnonymousPlaintextTLSAndCORS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
 			srv, addr := startOnFreePort(t, ctx, Config{
