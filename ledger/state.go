@@ -16259,16 +16259,22 @@ func (ls *LedgerState) withMempoolTxValidationSession(ctx context.Context,
 }
 
 // WithLeiosSelectionSession is WithTxValidationSessionAtParent with the
-// reference-script measure endorser-block selection bounds by. An empty
-// parentHash leaves the session unpinned. The measure resolves inputs through
-// the session's UTxO overlay, so outputs created by earlier selected
-// transactions count.
+// reference-script measure endorser-block selection bounds by, and with
+// overlays seeded from closure, the certified closure the announcing ranking
+// block applies. Closure transactions the session's ledger state already
+// holds are left out of the overlays, and a repeated one is applied once:
+// applying either again would count its effects twice. An empty parentHash
+// leaves the session unpinned. The measure resolves inputs through the
+// session's UTxO overlay, so outputs created by earlier selected transactions
+// count.
 func (ls *LedgerState) WithLeiosSelectionSession(ctx context.Context,
 	parentHash []byte,
+	closure []lcommon.Transaction,
 	fn func(
 		validate forging.TxValidationFunc,
 		refScriptSize forging.TxRefScriptSizeFunc,
 		stillCurrent func() bool,
+		overlays forging.LeiosClosureOverlays,
 	) error,
 ) error {
 	var expectedParent []byte
@@ -16288,11 +16294,22 @@ func (ls *LedgerState) WithLeiosSelectionSession(ctx context.Context,
 			_ func(func() error) (bool, error),
 			_ txValidationApplyFunc,
 			_ txValidationResolveFunc,
-			_ txValidationAppliedFunc,
+			isApplied txValidationAppliedFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
 			_ lcommon.ProtocolParameters,
 		) error {
-			return fn(validate, refScriptSize, stillCurrent)
+			applying, err := closureTransactionsNotHeld(closure, isApplied)
+			if err != nil {
+				return fmt.Errorf(
+					"dedup certified closure transactions: %w", err,
+				)
+			}
+			return fn(
+				validate,
+				refScriptSize,
+				stillCurrent,
+				forging.NewLeiosClosureOverlays(applying),
+			)
 		},
 	)
 	if errors.Is(err, ErrLeiosValidationParentSuperseded) {

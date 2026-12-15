@@ -2334,3 +2334,24 @@ func (ls *LedgerState) persistCertifiedEndorserBlock(
 	}
 	return ls.db.SetLeiosEB(ebSlot, ebHash, manifestRaw, txs)
 }
+
+// closureTransactionsNotHeld returns the closure transactions the ledger does
+// not already hold: endorser block application skips those
+// (deduplicateEndorserBlockTransactionIndexes), so the state an endorser
+// block extends already carries their effects.
+func closureTransactionsNotHeld(
+	txs []lcommon.Transaction,
+	isApplied txValidationAppliedFunc,
+) ([]lcommon.Transaction, error) {
+	missing := make([]lcommon.Transaction, 0, len(txs))
+	for _, tx := range txs {
+		held, err := isApplied(tx.Hash().Bytes())
+		if err != nil {
+			return nil, err
+		}
+		if !held {
+			missing = append(missing, tx)
+		}
+	}
+	return missing, nil
+}

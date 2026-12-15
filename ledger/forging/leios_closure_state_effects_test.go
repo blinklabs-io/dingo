@@ -16,12 +16,15 @@ package forging
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -133,4 +136,149 @@ func TestCheckAndForgeLeiosEBRefusesReceiptUnderStateChangingClosure(
 				"a receipt was minted under a state-changing closure")
 		})
 	}
+}
+
+// withdrawalOverlayValidator checks a candidate's reward withdrawal against a
+// base ledger state folded with the selection's account overlay, as a ledger
+// session does.
+type withdrawalOverlayValidator struct {
+	base lcommon.LedgerState
+}
+
+func (v *withdrawalOverlayValidator) ValidateTx(tx lcommon.Transaction) error {
+	return v.ValidateTxWithOverlay(tx, nil, nil, nil)
+}
+
+func (v *withdrawalOverlayValidator) ValidateTxWithOverlay(
+	tx lcommon.Transaction,
+	_ map[utxoref.Key]struct{},
+	_ map[utxoref.Key]lcommon.Utxo,
+	accounts *utxoref.StateOverlay,
+) error {
+	view, err := accounts.View(v.base, nil, 1)
+	if err != nil {
+		return err
+	}
+	return shelley.UtxoValidateWithdrawals(
+		tx, 0, view, &shelley.ShelleyProtocolParameters{},
+	)
+}
+
+// A transaction repeating the withdrawal of a certified closure transaction,
+// on an input of its own, is refused by the state the endorser block extends:
+// the closure already drained the balance. Selection must refuse it too, or it
+// selects and announces a transaction every peer rejects.
+func TestSelectValidLeiosTransactionsRefusesRepeatedClosureWithdrawal(
+	t *testing.T,
+) {
+	t.Parallel()
+	stakeKey := bytes.Repeat([]byte{0xa1}, lcommon.AddressHashSize)
+	cred := lcommon.Credential{
+		CredType:   lcommon.CredentialTypeAddrKeyHash,
+		Credential: lcommon.NewBlake2b224(stakeKey),
+	}
+	withdraw10 := cbor.RawMessage(append(
+		[]byte{0xa1, 0x58, 0x1d, 0xe0}, append(stakeKey, 0x0a)...,
+	))
+	input := func(seed byte) []byte {
+		return bytes.Repeat([]byte{seed}, 32)
+	}
+	closureCbor := stateEffectTxCbor(t, input(0x11), 0, 5, withdraw10)
+	candidateCbor := stateEffectTxCbor(t, input(0x21), 0, 5, withdraw10)
+	candidateTx, err := conway.NewConwayTransactionFromCbor(candidateCbor)
+	require.NoError(t, err)
+	candidate := MempoolTransaction{
+		Hash: candidateTx.Hash().String(),
+		Cbor: candidateCbor,
+		Type: conway.TxTypeConway,
+	}
+	validator := &withdrawalOverlayValidator{
+		base: mockledger.NewLedgerStateBuilder().
+			WithRewardAccountCredentialBalance(cred, 10).
+			Build(),
+	}
+
+	selected, _, err := selectValidLeiosTransactions(
+		t.Context(),
+		[]MempoolTransaction{candidate},
+		validator,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []MempoolTransaction{candidate}, selected,
+		"control: the parent state holds the balance")
+
+	closure, err := newLeiosCertifiedClosure(
+		[][]byte{blockTxFromMempool(t, closureCbor)},
+	)
+	require.NoError(t, err)
+	selected, _, err = selectValidLeiosTransactions(
+		t.Context(),
+		[]MempoolTransaction{candidate},
+		validator,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{closure: closure},
+	)
+	require.NoError(t, err)
+	require.Empty(t, selected,
+		"the closure's withdrawal is not applied to the selection overlays")
+}
+
+// sessionClosureRecorder is a selection session provider that records the
+// closure transactions the forger hands it.
+type sessionClosureRecorder struct {
+	withdrawalOverlayValidator
+	closure []lcommon.Transaction
+}
+
+var _ LeiosSelectionSessionProvider = (*sessionClosureRecorder)(nil)
+
+func (v *sessionClosureRecorder) WithLeiosSelectionSession(
+	ctx context.Context,
+	_ []byte,
+	closure []lcommon.Transaction,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosClosureOverlays,
+	) error,
+) error {
+	v.closure = closure
+	return fn(
+		v.ValidateTxWithOverlay,
+		nil,
+		func() bool { return ctx.Err() == nil },
+		NewLeiosClosureOverlays(nil),
+	)
+}
+
+// The forger hands the session the certified closure's transactions, so the
+// ledger decides which of them the state already holds.
+func TestSelectValidLeiosTransactionsHandsClosureToSession(t *testing.T) {
+	t.Parallel()
+	closureCbor := makeMinimalTxCbor(t, 0x11, 0)
+	closureTx, err := conway.NewConwayTransactionFromCbor(closureCbor)
+	require.NoError(t, err)
+	closure, err := newLeiosCertifiedClosure(
+		[][]byte{blockTxFromMempool(t, closureCbor)},
+	)
+	require.NoError(t, err)
+	validator := &sessionClosureRecorder{
+		withdrawalOverlayValidator: withdrawalOverlayValidator{
+			base: mockledger.NewLedgerStateBuilder().Build(),
+		},
+	}
+
+	_, _, err = selectValidLeiosTransactions(
+		t.Context(),
+		[]MempoolTransaction{{Hash: "00", Cbor: []byte{0x80}}},
+		validator,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{closure: closure},
+	)
+	require.NoError(t, err)
+	require.Len(t, validator.closure, 1)
+	require.Equal(t, closureTx.Hash(), validator.closure[0].Hash())
 }

@@ -79,6 +79,7 @@ func TestWithLeiosSelectionSessionRequiresParentTip(t *testing.T) {
 		_ forging.TxValidationFunc,
 		refScriptSize forging.TxRefScriptSizeFunc,
 		_ func() bool,
+		_ forging.LeiosClosureOverlays,
 	) error {
 		require.NotNil(t, refScriptSize)
 		called++
@@ -86,18 +87,18 @@ func TestWithLeiosSelectionSessionRequiresParentTip(t *testing.T) {
 	}
 
 	other := bytes.Repeat([]byte{0x5b}, lcommon.Blake2b256Size)
-	err := ls.WithLeiosSelectionSession(t.Context(), other, session)
+	err := ls.WithLeiosSelectionSession(t.Context(), other, nil, session)
 	require.ErrorIs(t, err, forging.ErrTxValidationParentMismatch)
 	require.Zero(t, called)
 
 	require.NoError(
 		t,
-		ls.WithLeiosSelectionSession(t.Context(), tipHash, session),
+		ls.WithLeiosSelectionSession(t.Context(), tipHash, nil, session),
 	)
 	require.Equal(t, 1, called)
 
 	// An empty parent leaves the session unpinned.
-	require.NoError(t, ls.WithLeiosSelectionSession(t.Context(), nil, session))
+	require.NoError(t, ls.WithLeiosSelectionSession(t.Context(), nil, nil, session))
 	require.Equal(t, 2, called)
 }
 

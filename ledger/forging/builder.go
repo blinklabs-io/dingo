@@ -154,19 +154,60 @@ type TxRefScriptSizeFunc = func(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 ) (uint64, error)
 
+// LeiosClosureOverlays are the overlays an endorser-block selection pass
+// starts from: the UTxO and account effects of the certified closure the
+// announcing ranking block applies. The pass extends them with each
+// transaction it selects.
+type LeiosClosureOverlays struct {
+	Consumed map[utxoref.Key]struct{}
+	Created  map[utxoref.Key]lcommon.Utxo
+	Accounts *utxoref.StateOverlay
+}
+
+// NewLeiosClosureOverlays returns overlays holding the effects of txs, given
+// in closure order, each applied once: the inputs they consume, the outputs
+// they create, and their account effects (withdrawals, certificates,
+// deposits).
+func NewLeiosClosureOverlays(txs []lcommon.Transaction) LeiosClosureOverlays {
+	overlays := LeiosClosureOverlays{
+		Consumed: make(map[utxoref.Key]struct{}, len(txs)*2),
+		Created:  make(map[utxoref.Key]lcommon.Utxo, len(txs)*2),
+		Accounts: utxoref.NewStateOverlay(),
+	}
+	applied := make(map[lcommon.Blake2b256]struct{}, len(txs))
+	for _, tx := range txs {
+		if _, repeated := applied[tx.Hash()]; repeated {
+			continue
+		}
+		applied[tx.Hash()] = struct{}{}
+		for _, input := range tx.Consumed() {
+			overlays.Consumed[utxoref.ForInput(input)] = struct{}{}
+		}
+		for _, utxo := range tx.Produced() {
+			overlays.Created[utxoref.ForUtxo(utxo)] = utxo
+		}
+		overlays.Accounts.Apply(tx)
+	}
+	return overlays
+}
+
 // LeiosSelectionSessionProvider opens the validation session endorser-block
 // selection needs: transaction validation plus the reference-script measure
 // of the protocol's per-endorser-block bound. A non-empty parentHash pins the
-// session as ParentPinnedTxValidationSessionProvider does. LedgerState
-// implements it.
+// session as ParentPinnedTxValidationSessionProvider does. closure holds the
+// certified closure's transactions in closure order; fn receives overlays
+// seeded with the effects of those the session's ledger state does not
+// already hold, which is the set a peer applies. LedgerState implements it.
 type LeiosSelectionSessionProvider interface {
 	WithLeiosSelectionSession(
 		ctx context.Context,
 		parentHash []byte,
+		closure []lcommon.Transaction,
 		fn func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosClosureOverlays,
 		) error,
 	) error
 }
@@ -229,20 +270,30 @@ var errLeiosRefScriptMeasureUnavailable = errors.New(
 func withLeiosSelectionSession(ctx context.Context,
 	validator TxValidator,
 	parentHash []byte,
+	closure []lcommon.Transaction,
 	needMeasure bool,
-	fn func(TxValidationFunc, TxRefScriptSizeFunc, func() bool) error,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosClosureOverlays,
+	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if provider, ok := validator.(LeiosSelectionSessionProvider); ok {
-		return provider.WithLeiosSelectionSession(ctx, parentHash, fn)
+		return provider.WithLeiosSelectionSession(
+			ctx, parentHash, closure, fn,
+		)
 	}
 	if needMeasure {
 		return errLeiosRefScriptMeasureUnavailable
 	}
 	unmeasured := func(validate TxValidationFunc, current func() bool) error {
-		return fn(validate, nil, current)
+		// Without a ledger session there is no telling which closure
+		// transactions the ledger holds, so all of them apply.
+		return fn(validate, nil, current, NewLeiosClosureOverlays(closure))
 	}
 	if len(parentHash) > 0 {
 		if provider, ok := validator.(ParentPinnedTxValidationSessionProvider); ok {

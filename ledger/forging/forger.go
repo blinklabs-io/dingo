@@ -5134,10 +5134,12 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 //
 // basis.closure is the certified closure the announcing ranking block applies
 // ahead of the endorser block. Its transactions are already applied in the
-// state the endorser block extends, so they are never selected. The inputs
-// they consume and the outputs they create are seeded into the overlays: a
-// transaction conflicting with them is not selected, and one spending an
-// output they create is.
+// state the endorser block extends, so they are never selected. Their effects
+// seed the overlays: the inputs they consume and the outputs they create, and
+// their account effects (withdrawals, certificates, deposits). A candidate
+// conflicting with them is not selected, one spending an output they create
+// is, and one repeating a withdrawal they made is not. The session leaves out
+// the closure transactions the ledger already holds, as peers do.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5156,14 +5158,16 @@ func selectValidLeiosTransactions(ctx context.Context,
 	err := withLeiosSelectionSession(ctx,
 		validator,
 		basis.parentHash,
+		basis.closure.transactions(),
 		limits.caps.aggregateBounded,
 		func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosClosureOverlays,
 		) error {
-			consumed, created := basis.closure.overlays()
-			accounts := utxoref.NewStateOverlay()
+			consumed, created, accounts :=
+				overlays.Consumed, overlays.Created, overlays.Accounts
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
 			preparation.expired = limits.expired
@@ -5274,6 +5278,7 @@ type leiosSelectionBasis struct {
 // output they create.
 type leiosCertifiedClosure struct {
 	txIDs    map[string]struct{}
+	txs      []lcommon.Transaction
 	consumed map[utxoref.Key]struct{}
 	created  map[utxoref.Key]lcommon.Utxo
 	// digest identifies the closure's block_transaction bytes in order. A
@@ -5313,6 +5318,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 			)
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
+		closure.txs = append(closure.txs, tx)
 		if utxoref.ChangesState(tx) {
 			closure.stateChanging = true
 		}
@@ -5334,6 +5340,14 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	}
 	_, ok := c.txIDs[txID]
 	return ok
+}
+
+// transactions returns the closure's transactions in closure order.
+func (c *leiosCertifiedClosure) transactions() []lcommon.Transaction {
+	if c == nil {
+		return nil
+	}
+	return c.txs
 }
 
 // preparedEligible reports whether a prepared selection may honour the closure

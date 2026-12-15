@@ -92,10 +92,18 @@ func (v *leiosMeasuringValidator) ValidateTxWithOverlay(
 	return nil
 }
 
+var _ LeiosSelectionSessionProvider = (*leiosMeasuringValidator)(nil)
+
 func (v *leiosMeasuringValidator) WithLeiosSelectionSession(
 	ctx context.Context,
 	_ []byte,
-	fn func(TxValidationFunc, TxRefScriptSizeFunc, func() bool) error,
+	closure []lcommon.Transaction,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosClosureOverlays,
+	) error,
 ) error {
 	validate := func(
 		ledger.Transaction,
@@ -113,7 +121,12 @@ func (v *leiosMeasuringValidator) WithLeiosSelectionSession(
 		v.measured = append(v.measured, tx.Hash().String())
 		return v.refScriptBytes[tx.Hash().String()], nil
 	}
-	return fn(validate, measure, func() bool { return ctx.Err() == nil })
+	return fn(
+		validate,
+		measure,
+		func() bool { return ctx.Err() == nil },
+		NewLeiosClosureOverlays(closure),
+	)
 }
 
 func leiosAggregateCandidates(
