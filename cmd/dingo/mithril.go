@@ -26,6 +26,7 @@ import (
 
 	dingo "github.com/blinklabs-io/dingo"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/node"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
@@ -660,7 +661,8 @@ func runMithrilSyncWithRepair(
 
 // mithrilReplayLedger is the ledger rebuild a bootstrap falls back to when the
 // snapshot's ledger state cannot be imported: the replay `dingo load` does,
-// over the bootstrap's own database and its history-expiry setting.
+// over the bootstrap's own database and its history-expiry setting. It reads
+// the blocks from the bootstrap's verified ImmutableDB, not by pathname.
 //
 // The replay opens the live UTxO set at the database's path with the node's
 // checkpointing, so the bootstrap's set, which holds that directory, is
@@ -669,16 +671,21 @@ func mithrilReplayLedger(
 	cfg *config.Config,
 	logger *slog.Logger,
 	releaseUtxoSet func() error,
-) func(context.Context, *database.Database, string) error {
+) func(
+	context.Context, *database.Database, string, *immutable.ImmutableDb,
+) error {
 	return func(
 		ctx context.Context,
 		db *database.Database,
 		immutableDir string,
+		imm *immutable.ImmutableDb,
 	) error {
 		if err := releaseUtxoSet(); err != nil {
 			return fmt.Errorf("releasing the UTxO set for replay: %w", err)
 		}
-		return node.LoadWithDB(ctx, cfg, logger, immutableDir, db)
+		return node.LoadWithDB(
+			ctx, cfg, logger, immutableDir, db, node.WithLoadImmutableDB(imm),
+		)
 	}
 }
 

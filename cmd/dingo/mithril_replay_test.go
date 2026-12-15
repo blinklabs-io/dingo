@@ -38,6 +38,6 @@ func TestMithrilReplayLedgerReleasesTheUtxoSetFirst(t *testing.T) {
 		func() error { return failure },
 	)
 	// A nil database would fail the replay, so a pass means it never started.
-	err := replay(context.Background(), nil, t.TempDir())
+	err := replay(context.Background(), nil, t.TempDir(), nil)
 	require.ErrorIs(t, err, failure)
 }

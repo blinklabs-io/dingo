@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledgerstate"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -54,7 +55,10 @@ type replayFixtureOptions struct {
 	// without history expiry does.
 	keepChunks bool
 	replay     func(
-		ctx context.Context, db *database.Database, dir string,
+		ctx context.Context,
+		db *database.Database,
+		dir string,
+		imm *immutable.ImmutableDb,
 	) error
 }
 
@@ -99,9 +103,16 @@ func stubReplay(
 	calls *int,
 	dirs *[]string,
 	tipSlot uint64,
-) func(context.Context, *database.Database, string) error {
+) func(
+	context.Context, *database.Database, string, *immutable.ImmutableDb,
+) error {
 	_, certifiedHash := validImmutableFiles(t, 1000)
-	return func(_ context.Context, db *database.Database, dir string) error {
+	return func(
+		_ context.Context,
+		db *database.Database,
+		dir string,
+		_ *immutable.ImmutableDb,
+	) error {
 		*calls++
 		*dirs = append(*dirs, dir)
 		return db.SetTip(ochainsync.Tip{
@@ -189,7 +200,9 @@ func TestSyncReplayFailureLeavesTheSyncResumable(t *testing.T) {
 	failure := errors.New("replay failed")
 	cfg, _, err := syncOverRefusedState(t, replayFixtureOptions{
 		state: preConwayLedgerState(t),
-		replay: func(context.Context, *database.Database, string) error {
+		replay: func(
+			context.Context, *database.Database, string, *immutable.ImmutableDb,
+		) error {
 			return failure
 		},
 	})
@@ -198,6 +211,62 @@ func TestSyncReplayFailureLeavesTheSyncResumable(t *testing.T) {
 	status, err := db.GetChainState("sync_status", nil)
 	require.NoError(t, err)
 	require.Equal(t, syncStatusInProgress, status)
+}
+
+// TestSyncReplayResumesAfterAFailedReplay pins the log line's promise: a
+// re-run after a failed replay replays again and completes.
+func TestSyncReplayResumesAfterAFailedReplay(t *testing.T) {
+	t.Parallel()
+	failure := errors.New("replay failed")
+	cfg, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state: preConwayLedgerState(t),
+		replay: func(
+			context.Context, *database.Database, string, *immutable.ImmutableDb,
+		) error {
+			return failure
+		},
+	})
+	require.ErrorIs(t, err, failure)
+
+	var calls int
+	var dirs []string
+	cfg.ReplayLedger = stubReplay(t, &calls, &dirs, 1000)
+	result, err := Sync(context.Background(), cfg)
+	require.NoError(t, err, "a re-run after a failed replay must complete")
+	require.Equal(t, 1, calls)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
+}
+
+// TestSyncReplayReadsTheCertifiedImmutableDB pins that the replay is handed
+// the ImmutableDB the bootstrap verified, ending at the certified tip.
+func TestSyncReplayReadsTheCertifiedImmutableDB(t *testing.T) {
+	t.Parallel()
+	_, certifiedHash := validImmutableFiles(t, 1000)
+	var immTip *ocommon.Point
+	_, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state: preConwayLedgerState(t),
+		replay: func(
+			_ context.Context,
+			db *database.Database,
+			_ string,
+			imm *immutable.ImmutableDb,
+		) error {
+			require.NotNil(t, imm, "the replay must get the verified database")
+			tip, err := imm.GetTip()
+			if err != nil {
+				return err
+			}
+			immTip = tip
+			return db.SetTip(ochainsync.Tip{
+				Point:       ocommon.NewPoint(1000, certifiedHash),
+				BlockNumber: 2,
+			}, nil)
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, immTip)
+	require.Equal(t, uint64(1000), immTip.Slot)
+	require.Equal(t, certifiedHash, immTip.Hash)
 }
 
 func TestSyncReplayMustReachTheCertifiedTip(t *testing.T) {
@@ -221,7 +290,12 @@ func TestSyncReplayMustReachTheCertifiedBlock(t *testing.T) {
 	otherHash[0] = 0x01
 	cfg, _, err := syncOverRefusedState(t, replayFixtureOptions{
 		state: preConwayLedgerState(t),
-		replay: func(_ context.Context, db *database.Database, _ string) error {
+		replay: func(
+			_ context.Context,
+			db *database.Database,
+			_ string,
+			_ *immutable.ImmutableDb,
+		) error {
 			return db.SetTip(ochainsync.Tip{
 				Point:       ocommon.NewPoint(1000, otherHash),
 				BlockNumber: 2,
@@ -238,7 +312,9 @@ func TestSyncReplayMustReachTheCertifiedBlock(t *testing.T) {
 
 func TestReplaysLedgerOnlyForAFreshBootstrapOfAPreConwayState(t *testing.T) {
 	t.Parallel()
-	replay := func(context.Context, *database.Database, string) error {
+	replay := func(
+		context.Context, *database.Database, string, *immutable.ImmutableDb,
+	) error {
 		return nil
 	}
 	preConway := fmt.Errorf(

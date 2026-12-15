@@ -539,8 +539,11 @@ network execution continues. A partially imported set is marked and cannot
 be served as a completed ledger state. When the snapshot's ledger state
 cannot be imported because its era is before Conway, a fresh
 bootstrap rebuilds the ledger by replaying the snapshot's certified immutable
-files, as an ImmutableDB load does. That ledger trusts no snapshot state, so no
-trust boundary is recorded.
+files, as an ImmutableDB load does. The replay reads those files through the
+bootstrap's vetted directory handle, checked against their certified digests,
+and its tip must match the certified slot and hash, or the bootstrap fails and
+stays resumable. That ledger trusts no snapshot state, so no trust boundary is
+recorded.
 
 Certified stream catch-up and manual loading reuse the ledger's execution
 engine. External ingest pauses normal application and checks the expected

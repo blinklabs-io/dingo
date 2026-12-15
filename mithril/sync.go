@@ -517,8 +517,17 @@ type SyncConfig struct {
 	// the immutable copy, because the immutable files hold every block. Nil
 	// leaves that refusal a failure. The ledger it builds must end at the
 	// certified tip.
+	//
+	// imm is that ImmutableDB opened through the bootstrap's vetted directory
+	// handle and checked against the certified file digests. The replay must
+	// read its blocks from imm: immutableDir names the same directory, but a
+	// file renamed over a verified one after the download is read by a
+	// pathname open and refused only by imm.
 	ReplayLedger func(
-		ctx context.Context, db *database.Database, immutableDir string,
+		ctx context.Context,
+		db *database.Database,
+		immutableDir string,
+		imm *immutable.ImmutableDb,
 	) error
 }
 
@@ -1177,7 +1186,8 @@ func Sync(
 			"error", err,
 		)
 		return syncByLedgerReplay(
-			ctx, cfg, logger, db, bootstrapResult, *certifiedTip, resumePin,
+			ctx, cfg, logger, db, bootstrapResult, certifiedImmutable,
+			*certifiedTip, resumePin,
 		)
 	}
 	defer prepared.Close()
@@ -1691,6 +1701,7 @@ func syncByLedgerReplay(
 	logger *slog.Logger,
 	db *database.Database,
 	result *BootstrapResult,
+	certifiedImmutable *immutable.ImmutableDb,
 	certifiedTip ocommon.Point,
 	resumePin pinnedArtifact,
 ) (_ SyncResult, err error) {
@@ -1716,7 +1727,9 @@ func syncByLedgerReplay(
 		Phase: PhaseLedgerImport, Active: true,
 		Description: "replaying immutable files",
 	})
-	replayErr := cfg.ReplayLedger(ctx, db, result.ImmutableDir)
+	replayErr := cfg.ReplayLedger(
+		ctx, db, result.ImmutableDir, certifiedImmutable,
+	)
 	cfg.emit(SyncProgress{Phase: PhaseLedgerImport, Active: false})
 	if replayErr != nil {
 		return SyncResult{}, fmt.Errorf(
