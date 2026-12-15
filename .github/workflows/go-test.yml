@@ -206,7 +206,7 @@ jobs:
         # Vet rather than a 386 build target: go build skips _test.go files,
         # and a constant that overflows a 32-bit int there breaks the tree too.
         if: steps.detect.outputs.run-ci == 'true'
-        run: GOARCH=386 go vet -tags dingo_extra_plugins ./...
+        run: GOOS=linux GOARCH=386 go vet -tags dingo_extra_plugins ./...
       - name: sqlc-generation-drift
         if: steps.detect.outputs.run-ci == 'true'
         run: make sql-check
