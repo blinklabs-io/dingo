@@ -26,14 +26,14 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMigrationCheckpointAtCommittedBoundary(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
 	uri := sqliteFileURI(path)
@@ -153,7 +153,7 @@ func TestMigrationCheckpointPinnedReader(t *testing.T) {
 }
 
 func TestMigrationCheckpointBackgroundContention(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
 	uri := sqliteFileURI(path)
