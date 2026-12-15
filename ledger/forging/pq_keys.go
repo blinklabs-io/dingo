@@ -38,8 +38,9 @@ import (
 // post-quantum cold material.
 const pqOpCertFileType = "NodeOperationalCertificatePQ_EXPERIMENTAL"
 
-// pqKESStateSuffix names the file that keeps the evolved KES key beside the
-// key file it came from.
+// pqKESStateSuffix names the copy of an evolved KES key that earlier builds
+// kept beside the key file. It is still read, and removed once the key file
+// itself holds a newer key.
 const pqKESStateSuffix = ".evolved"
 
 type pqOpCertPayload struct {
@@ -110,8 +111,9 @@ func loadPQKESKey(path string) (*kes.SumSecretKey, error) {
 // LoadPQFromFiles loads a pool's post-quantum credentials from Bursa-format
 // key files: the LaV VRF seed, the Sum6KES-FN-DSA-512 key and the
 // post-quantum operational certificate. The KES key signs through an
-// in-process signer that evolves it ahead of need and persists the evolved
-// key; a KES agent is not used.
+// in-process signer that evolves it ahead of need and writes each evolved key
+// over kesSKeyPath before signing with it, so the key file must be writable
+// and the earlier keys do not survive on disk; a KES agent is not used.
 //
 // cfg must be enabled. It is shared by reference and must not be copied.
 func (pc *PoolCredentials) LoadPQFromFiles(
@@ -240,7 +242,7 @@ func newPQKESSigner(
 		start:     start,
 		key:       key,
 		persisted: key.Period,
-		statePath: keyPath + pqKESStateSuffix,
+		statePath: keyPath,
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -362,6 +364,11 @@ func (s *pqKESSigner) persistLocked() error {
 		)
 	}
 	s.persisted = s.key.Period
+	// A sidecar from an earlier build now holds an older key, which would let
+	// its reader sign periods this key has left behind.
+	if err := os.Remove(s.statePath + pqKESStateSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to remove superseded KES key copy: %w", err)
+	}
 	return nil
 }
 

@@ -427,10 +427,12 @@ server options. Pool identity under the setting is the hash of the cold key
 object, not the header's 32-byte issuer stand-in, so call sites read it
 through `internal/issuer`. Leader eligibility uses the 128-byte LaV output,
 which takes hundreds of milliseconds to seconds to prove, so the schedule
-proves an epoch's slots in parallel. A post-quantum producer signs from key
-files only: the KES key evolves in the background and each evolved key is
-written beside the key file, so a restart cannot resume from a spent period.
-The Tachys fast-path and live credential reload are classical only.
+proves an epoch's slots in parallel and keeps each leader slot's proof in
+memory for the block header. A post-quantum producer signs from key files
+only: the KES key evolves in the background and each evolved key durably
+replaces the key file before it signs, so a restart cannot resume from a spent
+period and no earlier key stays on disk. The Tachys fast-path and live
+credential reload are refused under the setting.
 
 Consensus provider identity is part of network and database compatibility.
 An alternative algorithm must use a distinct identity and prevent incompatible

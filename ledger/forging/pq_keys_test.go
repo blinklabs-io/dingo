@@ -256,6 +256,63 @@ func TestPQKESSignerRefusesToSignWhenEvolvedKeyIsNotPersisted(t *testing.T) {
 		"the key is on disk by the time the signature exists")
 }
 
+// KES forward security only holds on disk if an evolved key replaces the
+// earlier one: a copy of the period-0 key left anywhere would let whoever
+// reads it sign every period again.
+func TestPQKESSignerReplacesTheKeyFileWithTheEvolvedKey(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	sk, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	signer := newPQKESSigner(sk, 0, paths.kes)
+	t.Cleanup(func() { _ = signer.Close() })
+
+	_, err = signer.Sign(2, []byte("header body"))
+	require.NoError(t, err)
+
+	kf, err := readKeyEnvelope(paths.kes, true)
+	require.NoError(t, err)
+	period, data, err := bursa.ParsePQKESSigningKeyFile(kf)
+	require.NoError(t, err)
+	wipeCredentialBytes(data)
+	require.Equal(t, uint64(2), period, "the key file holds the evolved key")
+	_, err = os.Stat(paths.kes + pqKESStateSuffix)
+	require.ErrorIs(t, err, os.ErrNotExist, "no older copy is left beside the key file")
+	entries, err := os.ReadDir(filepath.Dir(paths.kes))
+	require.NoError(t, err)
+	for _, e := range entries {
+		require.NotContains(t, e.Name(), ".kes-evolved-", "no temporary key file is left behind")
+	}
+}
+
+// A sidecar written by an earlier build is adopted, then removed by the next
+// persist so it cannot outlive the key it copied.
+func TestPQKESSignerRemovesALegacyEvolvedCopy(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	sk, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	evolved, err := kes.Sum6FNDSA512.Update(sk)
+	require.NoError(t, err)
+	kf, err := bursa.PQKESSigningKeyFile(evolved)
+	require.NoError(t, err)
+	raw, err := json.Marshal(kf)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(paths.kes+pqKESStateSuffix, raw, 0o600))
+
+	resumed, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), resumed.Period, "the newer sidecar is adopted")
+	signer := newPQKESSigner(resumed, 0, paths.kes)
+	t.Cleanup(func() { _ = signer.Close() })
+	_, err = signer.Sign(2, []byte("header body"))
+	require.NoError(t, err)
+	_, err = os.Stat(paths.kes + pqKESStateSuffix)
+	require.ErrorIs(t, err, os.ErrNotExist, "the sidecar is removed once the key file is current")
+}
+
 type stubVRFSource struct {
 	proof, output []byte
 	ok            bool
