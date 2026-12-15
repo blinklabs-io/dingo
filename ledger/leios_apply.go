@@ -692,17 +692,37 @@ func (ls *LedgerState) deduplicateEndorserBlockTransactionIndexes(
 		}
 		skip[string(tx.Hash)] = struct{}{}
 	}
+	return endorserTransactionIndexesToApply(
+		txs,
+		func(hash []byte) (bool, error) {
+			_, found := skip[string(hash)]
+			return found, nil
+		},
+	)
+}
+
+// endorserTransactionIndexesToApply returns the indexes of the transactions
+// whose effects are recorded: the first occurrence of each hash that the
+// ledger does not already hold.
+func endorserTransactionIndexesToApply(
+	txs []lcommon.Transaction,
+	inLedger func(hash []byte) (bool, error),
+) ([]int, error) {
 	seen := make(map[string]struct{}, len(txs))
 	keepIndexes := make([]int, 0, len(txs))
 	for i, tx := range txs {
-		hashKey := string(tx.Hash().Bytes())
-		if _, dup := skip[hashKey]; dup {
+		hash := tx.Hash().Bytes()
+		if _, dup := seen[string(hash)]; dup {
 			continue
 		}
-		if _, dup := seen[hashKey]; dup {
+		seen[string(hash)] = struct{}{}
+		stored, err := inLedger(hash)
+		if err != nil {
+			return nil, err
+		}
+		if stored {
 			continue
 		}
-		seen[hashKey] = struct{}{}
 		keepIndexes = append(keepIndexes, i)
 	}
 	return keepIndexes, nil

@@ -229,3 +229,21 @@ func TestLeiosCertifiedClosureRefusedOffParentBasis(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "does not certify")
 }
+
+// The transactions an endorser block records are the first occurrence of each
+// hash the ledger does not already hold.
+func TestEndorserTransactionIndexesToApply(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixtureWithTransactions(
+		t, nil, pathSignerKey, []pathTx{{}, pathWithdrawal(0), pathWithdrawal(1)},
+	)
+	stored := f.txs[1].Hash().Bytes()
+	keep, err := endorserTransactionIndexesToApply(
+		[]lcommon.Transaction{f.txs[0], f.txs[1], f.txs[0], f.txs[2]},
+		func(hash []byte) (bool, error) {
+			return bytes.Equal(hash, stored), nil
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 3}, keep)
+}

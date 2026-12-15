@@ -16986,7 +16986,7 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			_ func(func() error) (bool, error),
 			applyTx txValidationApplyFunc,
 			_ txValidationResolveFunc,
-			_ txValidationAppliedFunc,
+			isApplied txValidationAppliedFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
 			pparams lcommon.ProtocolParameters,
 		) error {
@@ -16996,7 +16996,16 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			}
 			consumed := make(map[utxoref.Key]struct{}, len(txs)*2)
 			created := make(map[utxoref.Key]lcommon.Utxo, len(txs)*4)
-			for i, closureTx := range closureTxs {
+			// Closure application records a repeated transaction, or one the
+			// ledger already holds, once.
+			closureKeep, err := endorserTransactionIndexesToApply(
+				closureTxs, isApplied,
+			)
+			if err != nil {
+				return fmt.Errorf("dedup certified closure transactions: %w", err)
+			}
+			for _, i := range closureKeep {
+				closureTx := closureTxs[i]
 				if err := ctx.Err(); err != nil {
 					return err
 				}
