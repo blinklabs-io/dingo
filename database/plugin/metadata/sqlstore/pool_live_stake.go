@@ -400,29 +400,65 @@ func (s drepPowerOps) applyPoolExpiringDeltas(
 	return nil
 }
 
-// credentialLiveStakePool reads the pool a credential's reward_live_stake row
-// delegates to, nil when it has no row or delegates to none.
-func (s *Store) credentialLiveStakePool(
+// credentialLiveStakePools reads, in one query per chunk of credentials, the
+// pool each credential's reward_live_stake row delegates to. A credential
+// with no row, an unregistered one, or one that delegates to none has no
+// entry. Keys are models.StakeCredentialRef.MapKey.
+func (s *Store) credentialLiveStakePools(
 	ctx context.Context,
 	db queryer,
-	ref models.StakeCredentialRef,
-) ([]byte, error) {
-	var (
-		pool       []byte
-		registered sql.NullBool
-	)
-	err := db.QueryRowContext(ctx, s.dialect.Rebind(`
-SELECT pool_key_hash, registered FROM reward_live_stake
-WHERE credential_tag = ? AND staking_key = ?`), ref.Tag, ref.Key).Scan(
-		&pool, &registered,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	refs []models.StakeCredentialRef,
+) (map[string][]byte, error) {
+	pools := make(map[string][]byte, len(refs))
+	size := s.drepPower().credentialChunk()
+	for _, part := range chunkByTag(refs, size) {
+		predicate, args := paddedCredentialRefsPredicate(
+			"credential_tag", "staking_key", part, size,
+		)
+		if err := s.readLiveStakePools(ctx, db, predicate, args, pools); err != nil {
+			return nil, err
+		}
 	}
+	return pools, nil
+}
+
+// readLiveStakePools adds to out the pools of the reward_live_stake rows
+// matching predicate.
+func (s *Store) readLiveStakePools(
+	ctx context.Context,
+	db queryer,
+	predicate string,
+	args []any,
+	out map[string][]byte,
+) error {
+	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(`
+SELECT credential_tag, staking_key, pool_key_hash, registered
+FROM reward_live_stake
+WHERE `+predicate), args...)
 	if err != nil {
-		return nil, fmt.Errorf("read live stake pool: %w", err)
+		return fmt.Errorf("read live stake pools: %w", err)
 	}
-	return newLiveStakeShare(registered.Bool, pool, 0, 0).pool, nil
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			tag        int64
+			key, pool  []byte
+			registered sql.NullBool
+		)
+		if err := rows.Scan(&tag, &key, &pool, &registered); err != nil {
+			return fmt.Errorf("read live stake pools: %w", err)
+		}
+		share := newLiveStakeShare(registered.Bool, pool, 0, 0)
+		if share.pool == nil {
+			continue
+		}
+		ref := models.NewStakeCredentialRef(uint8(tag), key) //nolint:gosec // stored from uint8
+		out[ref.MapKey()] = share.pool
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read live stake pools: %w", err)
+	}
+	return rows.Close()
 }
 
 // removePendingReward subtracts credits that stopped being pending, a fold
@@ -435,15 +471,22 @@ func (s *Store) removePendingReward(
 	order []string,
 ) error {
 	var deltas poolLiveStakeDeltas
+	moved := make([]models.StakeCredentialRef, 0, len(order))
+	for _, key := range order {
+		if amounts[key] != 0 {
+			moved = append(moved, refs[key])
+		}
+	}
+	pools, err := s.credentialLiveStakePools(ctx, db, moved)
+	if err != nil {
+		return err
+	}
 	for _, key := range order {
 		amount := amounts[key]
 		if amount == 0 {
 			continue
 		}
-		pool, err := s.credentialLiveStakePool(ctx, db, refs[key])
-		if err != nil {
-			return err
-		}
+		pool := pools[key]
 		value, err := stakeInt64(amount)
 		if err != nil {
 			return err
