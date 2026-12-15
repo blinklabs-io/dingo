@@ -1916,6 +1916,7 @@ func (b *swapOnEOFBody) Read(p []byte) (int, error) {
 // fetchImmutableArchive returns, before trusting the swap actually
 // happened.
 type swapDirOnDownloadCompleteTransport struct {
+	base           http.RoundTripper
 	oldDir, newDir string
 	swapped        atomic.Bool
 	swapErr        error
@@ -1924,7 +1925,7 @@ type swapDirOnDownloadCompleteTransport struct {
 func (t *swapDirOnDownloadCompleteTransport) RoundTrip(
 	req *http.Request,
 ) (*http.Response, error) {
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
@@ -1992,6 +1993,7 @@ func TestFetchImmutableArchiveSurvivesArchiveDirSwapAfterDownload(
 	require.NoError(t, os.WriteFile(canaryPath, canaryContent, 0o640))
 
 	transport := &swapDirOnDownloadCompleteTransport{
+		base:   newIsolatedTestClient(t).Transport,
 		oldDir: archiveDir,
 		newDir: outsideDir,
 	}
@@ -2096,6 +2098,7 @@ func TestFetchImmutableArchiveCleansUpThroughRootOnExtractionFailure(
 	require.NoError(t, os.WriteFile(canaryPath, canaryContent, 0o640))
 
 	transport := &swapDirOnDownloadCompleteTransport{
+		base:   newIsolatedTestClient(t).Transport,
 		oldDir: archiveDir,
 		newDir: outsideDir,
 	}

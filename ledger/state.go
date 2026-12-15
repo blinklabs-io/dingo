@@ -1165,12 +1165,6 @@ type LedgerStateConfig struct {
 	// identity check cannot be met by a mainnet, preprod, preview or sancho
 	// configuration.
 	Praos2ChainDepState bool
-	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee) in
-	// basis points, [0, 10000] (150 = 1.5%); 0 disables it. It is a consensus-
-	// affecting operator setting (not derived from the network) that takes
-	// effect only in Dijkstra and later. Enable a nonzero value only on a
-	// network where every node also enables the same value.
-	MinPoolMargin uint
 	// PledgeLeverageEnabled enables the experimental pre-Dijkstra pledge
 	// leverage override. Dijkstra uses the enacted protocol parameter instead.
 	PledgeLeverageEnabled bool
@@ -2275,7 +2269,13 @@ type LedgerState struct {
 	// can observe a newly committed block before its AfterCommit callback has
 	// reached the ordered lane, publishing Undo before Apply. See
 	// submitBlockApplyDBTxn and rollbackChainAndStateDeferredDepthIf.
-	transactionEventMutex sync.Mutex
+	//
+	// Reward-credit compaction also holds it across each fold transaction,
+	// which writes account rows a block's transaction can write. A holder
+	// may wait for rewardPrecomputeWriteMu; nothing holding that waits for
+	// this. See lockRewardCreditFold, whose wait for it ends when the ledger
+	// begins to close.
+	transactionEventMutex closeAwareMutex
 	// untickedClosure holds unpublished Apply events until its certifying RB
 	// commits. Guarded by the LedgerState lock.
 	untickedClosure *pendingLeiosClosure

@@ -29,6 +29,11 @@ import (
 
 const sqlitePragmaRestoreTimeout = 5 * time.Second
 
+// LockTableName is the MySQL table holding the secret the migration lock name
+// derives from. It is migration bookkeeping, not schema: the runner does not
+// count it as a user table, and backup, restore and consensus copy ignore it.
+const LockTableName = "dingo_migration_lock"
+
 type Runner struct {
 	// BeforeUpgrade checks startup prerequisites under the migration lock,
 	// after compatibility validation and before any schema or state writes.
@@ -433,6 +438,7 @@ func (r *Runner) hasUserTables(
 	conn *sql.Conn,
 ) (bool, error) {
 	var query string
+	var args []any
 	switch r.Dialect {
 	case "sqlite":
 		query = "SELECT 1 FROM sqlite_master WHERE type = 'table' " +
@@ -443,12 +449,13 @@ func (r *Runner) hasUserTables(
 			"AND table_name <> 'schema_migrations' LIMIT 1"
 	case "mysql":
 		query = "SELECT 1 FROM information_schema.tables " +
-			"WHERE table_schema = DATABASE() AND table_name <> 'schema_migrations' LIMIT 1"
+			"WHERE table_schema = DATABASE() AND table_name NOT IN (?, ?) LIMIT 1"
+		args = []any{"schema_migrations", LockTableName}
 	default:
 		return false, fmt.Errorf("unsupported metadata dialect %q", r.Dialect)
 	}
 	var found int
-	err := conn.QueryRowContext(ctx, query).Scan(&found)
+	err := conn.QueryRowContext(ctx, query, args...).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

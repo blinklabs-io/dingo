@@ -1,4 +1,4 @@
-FROM ghcr.io/blinklabs-io/go:1.27.4-1@sha256:53a984fecb32c7da136bf0a9cf1d36f4cb4ee45f928cfb61bc9ef8623728537f AS build
+FROM ghcr.io/blinklabs-io/go:1.27.5-1@sha256:db1b40150532f37483a2526f39b1d06c101de713a00987b26ac5b6a6a61b648d AS build
 
 ARG VERSION
 ARG COMMIT_HASH

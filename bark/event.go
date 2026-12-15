@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -86,6 +87,8 @@ type eventHub struct {
 	// event. Its client learns that position only from the ready response;
 	// if the stream drops before the client reads it, the reconnect again
 	// carries no cursor and must resume here rather than at the new head.
+	// It never holds more entries than the ring has slots: a full map evicts
+	// its lowest position, and the evicted id rejoins at the head instead.
 	joinedAt map[string]uint64
 }
 
@@ -320,6 +323,19 @@ func (h *eventHub) joinPositionLocked(id string, head, oldest uint64) uint64 {
 	}
 	pos, ok := h.joinedAt[id]
 	if !ok {
+		// A position equal to head stays servable while the ring is quiet,
+		// so ids that never acknowledge are bounded by evicting the oldest
+		// position. An evicted id rejoins at the head, as a new id does.
+		if len(h.joinedAt) >= len(h.ring) {
+			var oldestID string
+			oldestPos := uint64(math.MaxUint64)
+			for other, p := range h.joinedAt {
+				if p < oldestPos {
+					oldestID, oldestPos = other, p
+				}
+			}
+			delete(h.joinedAt, oldestID)
+		}
 		pos = head
 		h.joinedAt[id] = pos
 	}

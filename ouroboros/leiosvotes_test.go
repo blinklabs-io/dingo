@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -186,7 +187,7 @@ func requireHandledEndorserBlock(
 		handler.mu.Lock()
 		defer handler.mu.Unlock()
 		return len(handler.ebs) == 1 && handler.ebs[0] == want
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 }
 
 func (f *fakeLeiosVoteHandler) RemoveConnection(connKey string) {
@@ -260,7 +261,7 @@ func TestLeiosVotesServerRequestNextCanceledByProtocolStop(t *testing.T) {
 	select {
 	case err := <-result:
 		require.Error(t, err)
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("vote request remained blocked after protocol stop")
 	}
 }
@@ -290,7 +291,7 @@ func TestLeiosVotesServerRequestNextCanceledOnConnectionClose(t *testing.T) {
 	select {
 	case err := <-result:
 		require.Error(t, err)
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("vote request remained blocked after connection close")
 	}
 }

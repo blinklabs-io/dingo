@@ -53,7 +53,7 @@ func TestLeiosDispatchConcurrentAdmissionBound(t *testing.T) {
 		unlock()
 		testutil.WaitForCondition(t, func() bool {
 			return guard.inflight.Load() == 0
-		}, 5*time.Second, "admitted dispatch workers must finish")
+		}, testutil.AsyncWait, "admitted dispatch workers must finish")
 		require.Equal(t, int32(leiosFetchMaxInflightPerConn), admitted,
 			"concurrent admission must respect the per-connection limit")
 		require.Equal(t, admitted, inflight)
@@ -63,11 +63,11 @@ func TestLeiosDispatchConcurrentAdmissionBound(t *testing.T) {
 		require.True(t, o.dispatchLeiosFetch(connID, func() { close(done) }))
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(testutil.AsyncWait):
 			t.Fatal("released dispatch capacity was not reusable")
 		}
 		testutil.WaitForCondition(t, func() bool {
 			return guard.inflight.Load() == 0
-		}, 5*time.Second, "reused dispatch worker must finish")
+		}, testutil.AsyncWait, "reused dispatch worker must finish")
 	}
 }

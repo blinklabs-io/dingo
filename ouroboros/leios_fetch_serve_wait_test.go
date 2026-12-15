@@ -60,7 +60,7 @@ func newPendingLeiosServePeer(
 	)
 	t.Cleanup(func() {
 		_ = o.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		_ = cm.Stop(ctx)
 	})
@@ -114,7 +114,7 @@ func waitPendingLeiosServe(t *testing.T, o *Ouroboros) {
 	testutil.WaitForCondition(
 		t,
 		func() bool { return o.leiosFetchServeWaiting.Load() == 1 },
-		5*time.Second,
+		testutil.AsyncWait,
 		"real LeiosFetch server to wait for admitted content",
 	)
 }
@@ -304,7 +304,7 @@ func TestLeiosFetchServingWaitIsBounded(t *testing.T) {
 		_, done, closeErr := o.connManager.GetConnectionWithDoneAndError(ctx.ConnectionId)
 		start := time.Now()
 		peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
-		testutil.RequireReceive(t, done, leiosFetchServeTimeout+time.Second,
+		testutil.RequireReceive(t, done, leiosFetchServeTimeout+testutil.AsyncWait,
 			"unfinished fetch exceeded server wait budget")
 		require.Equal(t, leiosFetchServeTimeout, time.Since(start))
 		require.ErrorIs(t, closeErr(), oleiosfetch.ErrBlockNotFound)
@@ -426,7 +426,7 @@ func TestLeiosFetchServingWaiterLimitAdmitsBelowLimit(t *testing.T) {
 			_, err := o.leiosfetchServerBlockRequest(ctx, point)
 			result <- err
 		}()
-		err := testutil.RequireReceive(t, result, leiosFetchServeTimeout+time.Second,
+		err := testutil.RequireReceive(t, result, leiosFetchServeTimeout+testutil.AsyncWait,
 			"request below the limit exceeded the server wait budget")
 		require.ErrorIs(t, err, oleiosfetch.ErrBlockNotFound)
 		require.Equal(t, leiosFetchServeTimeout, time.Since(start),

@@ -1415,24 +1415,15 @@ func evaluateConwayPlutusScript(
 	restrictive bool,
 	syntheticV2CostModel bool,
 ) (lcommon.ExUnits, error, error) {
-	// In restrictive mode, use the protocol transaction budget as the machine
-	// limit so intermediate slippage-batch flushes do not reject a script just
-	// because they temporarily exceed its declared redeemer budget. After
-	// execution we compare the complete consumed amount, including the final
-	// accumulated step batch, against the declared redeemer budget.
-	//
-	// In exact mode the caller-supplied budget argument is itself the machine
-	// limit, and no post-execution comparison is done. EvaluateTxConway uses
-	// that mode and passes the transaction-wide budget left after earlier
-	// redeemers, rather than any redeemer-declared budget.
+	// The caller-supplied budget is the machine limit in both modes, so a
+	// script is stopped when it exhausts it rather than being run to the
+	// protocol transaction limit and compared afterwards. Restrictive
+	// validation passes the redeemer's declared budget; EvaluateTxConway
+	// passes the transaction-wide budget left after earlier redeemers.
 	//
 	// On a script execution failure the returned units are those the script
 	// consumed before failing, so the caller can charge them to that shared
 	// budget.
-	evalBudget := budget
-	if restrictive {
-		evalBudget = pp.MaxTxExUnits
-	}
 	// Restrictive validation runs under the background context, so only an
 	// evaluation records its scripts' traces into a ScriptTraces.
 	machineCtx := context.Background()
@@ -1476,7 +1467,7 @@ func evaluateConwayPlutusScript(
 		usedBudget, logs, err := s.EvaluateContextWithLogs(
 			machineCtx,
 			ctx.ToPlutusData(),
-			evalBudget,
+			budget,
 			evalContext,
 		)
 		RecordScriptTraces(
@@ -1487,20 +1478,6 @@ func evaluateConwayPlutusScript(
 		if err != nil {
 			return usedBudget, newPlutusExecutionFailure(
 				err,
-				protocolMajorVersion(pp),
-				plutusLanguageV3,
-				[]byte(s),
-				data.Normalize(ctx.ToPlutusData()),
-				budget,
-				costModel,
-			), nil
-		}
-		if restrictive && (usedBudget.Steps > budget.Steps || usedBudget.Memory > budget.Memory) {
-			return usedBudget, newPlutusExecutionFailure(
-				fmt.Errorf(
-					"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
-				),
 				protocolMajorVersion(pp),
 				plutusLanguageV3,
 				[]byte(s),
@@ -1550,7 +1527,7 @@ func evaluateConwayPlutusScript(
 			datum,
 			redeemer.Data,
 			ctx.ToPlutusData(),
-			evalBudget,
+			budget,
 			evalContext,
 		)
 		RecordScriptTraces(
@@ -1561,20 +1538,6 @@ func evaluateConwayPlutusScript(
 		if err != nil {
 			return usedBudget, newPlutusExecutionFailure(
 				err,
-				protocolMajorVersion(pp),
-				plutusLanguageV2,
-				[]byte(s),
-				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				budget,
-				costModel,
-			), nil
-		}
-		if restrictive && (usedBudget.Steps > budget.Steps || usedBudget.Memory > budget.Memory) {
-			return usedBudget, newPlutusExecutionFailure(
-				fmt.Errorf(
-					"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
-				),
 				protocolMajorVersion(pp),
 				plutusLanguageV2,
 				[]byte(s),
@@ -1614,7 +1577,7 @@ func evaluateConwayPlutusScript(
 			datum,
 			redeemer.Data,
 			ctx.ToPlutusData(),
-			evalBudget,
+			budget,
 			evalContext,
 		)
 		RecordScriptTraces(
@@ -1625,20 +1588,6 @@ func evaluateConwayPlutusScript(
 		if err != nil {
 			return usedBudget, newPlutusExecutionFailure(
 				err,
-				protocolMajorVersion(pp),
-				plutusLanguageV1,
-				[]byte(s),
-				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
-				budget,
-				costModel,
-			), nil
-		}
-		if restrictive && (usedBudget.Steps > budget.Steps || usedBudget.Memory > budget.Memory) {
-			return usedBudget, newPlutusExecutionFailure(
-				fmt.Errorf(
-					"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-					usedBudget.Steps, usedBudget.Memory, budget.Steps, budget.Memory,
-				),
 				protocolMajorVersion(pp),
 				plutusLanguageV1,
 				[]byte(s),

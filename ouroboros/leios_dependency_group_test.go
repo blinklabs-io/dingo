@@ -26,6 +26,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -353,7 +354,7 @@ func TestLeiosDependencySlowLookupCannotSendAfterOwnerReplacement(
 	}()
 	select {
 	case <-store.started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("lookup did not enter blob store")
 	}
 	close(done)
@@ -364,7 +365,7 @@ func TestLeiosDependencySlowLookupCannotSendAfterOwnerReplacement(
 	select {
 	case result := <-finished:
 		require.Nil(t, result.msg)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("old callback did not finish")
 	}
 	o.leiosEBLog.mu.Lock()

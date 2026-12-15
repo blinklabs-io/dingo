@@ -5523,9 +5523,7 @@ func TestValidateTxDijkstraAllowsReuseOfSupersededFutureKey(
 	// must not fire. This deliberately minimal transaction (unresolvable
 	// input, no witnesses, mismatched network) trips other, unrelated
 	// Dijkstra UTxO validation rules; ValidateTxDijkstra joins all rule
-	// errors, and this test only asserts on the VRF-duplicate substring,
-	// the same pattern TestValidateTxDijkstraAcceptsAtOrAboveFloorPoolMarginThroughLedgerView
-	// uses for its own companion negative assertion.
+	// errors, and this test only asserts on the VRF-duplicate substring.
 	reuseTx := newUnwrittenDijkstraPoolRegistrationTx(t, 0x04, poolP, keyB)
 	err := eras.ValidateTxDijkstra(
 		reuseTx,
@@ -5766,23 +5764,6 @@ func TestLedgerStateEvaluateTxResolvesSuppliedUtxos(t *testing.T) {
 	require.ErrorIs(t, missingErr, database.ErrUtxoNotFound)
 
 	require.NoError(t, dbtest.CloseDatabase(db))
-}
-
-// TestLedgerViewMinPoolMargin guards the CIP-23 bridge: MinPoolMargin() must
-// forward from the LedgerState embedded via the named ls field, since Go does
-// not promote methods across a named (non-embedded) field. Without this
-// forwarding method, ls.(eras.MinPoolMarginProvider) in ledger/eras always fails
-// for the *LedgerView actually passed to ValidateTx*, silently disabling the
-// pool-margin-floor certificate rule.
-func TestLedgerViewMinPoolMargin(t *testing.T) {
-	t.Parallel()
-
-	ls := &LedgerState{}
-	lv := &LedgerView{ls: ls}
-	require.Nil(t, lv.MinPoolMargin())
-
-	ls.config.MinPoolMargin = 150
-	require.Zero(t, big.NewRat(150, 10_000).Cmp(lv.MinPoolMargin()))
 }
 
 func TestExtractCostModelsFromPParams_Nil(t *testing.T) {

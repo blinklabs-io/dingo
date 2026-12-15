@@ -1460,6 +1460,130 @@ func (d *Database) GetTransactionByHash(
 	return d.transactionStore().GetTransactionByHash(hash, txn.Metadata())
 }
 
+// GetTransactionByHashWithAddresses is GetTransactionByHash with the on-chain
+// address filled on every input, output, collateral and collateral-return
+// UTxO. The store's utxo rows carry credential columns only, which cannot
+// express Byron or pointer addresses, so the address comes from the API-mode
+// utxo_address index, or from the output CBOR for a row the index lacks.
+func (d *Database) GetTransactionByHashWithAddresses(
+	ctx context.Context,
+	hash []byte,
+	txn *Txn,
+) (*models.Transaction, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	tx, err := d.GetTransactionByHash(ctx, hash, txn)
+	if err != nil || tx == nil {
+		return tx, err
+	}
+	if err := d.fillTransactionAddresses(
+		[]*models.Transaction{tx}, txn,
+	); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
+// GetTransactionsByBlockHashWithAddresses is GetTransactionsByBlockHash with
+// the addresses filled as GetTransactionByHashWithAddresses does.
+func (d *Database) GetTransactionsByBlockHashWithAddresses(
+	ctx context.Context,
+	blockHash []byte,
+	txn *Txn,
+) ([]models.Transaction, error) {
+	if len(blockHash) == 0 {
+		return nil, nil
+	}
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	txs, err := d.GetTransactionsByBlockHash(ctx, blockHash, txn)
+	if err != nil {
+		return nil, err
+	}
+	ptrs := make([]*models.Transaction, len(txs))
+	for i := range txs {
+		ptrs[i] = &txs[i]
+	}
+	if err := d.fillTransactionAddresses(ptrs, txn); err != nil {
+		return nil, err
+	}
+	return txs, nil
+}
+
+// fillTransactionAddresses sets Address on each UTxO of txs that lacks one.
+// The utxo_address index keeps the address of spent outputs too, so a block
+// is answered with one indexed read and without the output CBOR, which history
+// expiry removes for spent outputs. A row the index lacks, as before the
+// API-mode backfill finishes, is decoded from its CBOR; one whose CBOR cannot
+// be resolved fails the read rather than reporting a reconstructed address.
+func (d *Database) fillTransactionAddresses(
+	txs []*models.Transaction,
+	txn *Txn,
+) error {
+	var pending []*models.Utxo
+	add := func(list []models.Utxo) {
+		for i := range list {
+			if len(list[i].Address) == 0 {
+				pending = append(pending, &list[i])
+			}
+		}
+	}
+	for _, tx := range txs {
+		add(tx.Inputs)
+		add(tx.Outputs)
+		add(tx.Collateral)
+		if tx.CollateralReturn != nil {
+			if len(tx.CollateralReturn.Address) == 0 {
+				pending = append(pending, tx.CollateralReturn)
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if d.StorageMode() == types.StorageModeAPI {
+		ids := make([]uint, 0, len(pending))
+		for _, u := range pending {
+			if u.ID != 0 {
+				ids = append(ids, u.ID)
+			}
+		}
+		addresses, err := d.utxoStore().GetUtxoAddresses(ids, txn.Metadata())
+		if err != nil {
+			return err
+		}
+		unresolved := pending[:0]
+		for _, u := range pending {
+			if address, ok := addresses[u.ID]; ok && len(address) > 0 {
+				u.Address = address
+				continue
+			}
+			unresolved = append(unresolved, u)
+		}
+		pending = unresolved
+	}
+	for _, u := range pending {
+		if err := loadCbor(u, txn); err != nil {
+			return fmt.Errorf(
+				"load UTxO %x#%d address: %w", u.TxId, u.OutputIdx, err,
+			)
+		}
+		output, err := u.Decode()
+		u.Cbor = nil
+		if err != nil {
+			return fmt.Errorf(
+				"decode UTxO %x#%d address: %w", u.TxId, u.OutputIdx, err,
+			)
+		}
+		u.Address = []byte(output.Address().String())
+	}
+	return nil
+}
+
 // GetTransactionSlotByHash returns the slot of the applied transaction with
 // hash. Identity-only transaction rows are not applied transactions.
 func (d *Database) GetTransactionSlotByHash(

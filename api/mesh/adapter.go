@@ -41,7 +41,7 @@ func NewMeshDatabase(db *database.Database) MeshDatabase {
 func (a *meshDatabaseAdapter) GetTransactionByHash(ctx context.Context,
 	hash []byte,
 ) (*models.Transaction, error) {
-	return a.db.GetTransactionByHash(ctx, hash, nil)
+	return a.db.GetTransactionByHashWithAddresses(ctx, hash, nil)
 }
 
 func (a *meshDatabaseAdapter) ScanUtxosByAddress(
@@ -152,7 +152,7 @@ func (s *meshSnapshot) GetTransactionsByBlockHash(
 	ctx context.Context,
 	hash []byte,
 ) ([]models.Transaction, error) {
-	return s.db.GetTransactionsByBlockHash(ctx, hash, s.txn)
+	return s.db.GetTransactionsByBlockHashWithAddresses(ctx, hash, s.txn)
 }
 
 func (s *meshSnapshot) UtxoBalanceByAddressAtSlot(

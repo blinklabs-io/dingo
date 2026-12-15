@@ -64,15 +64,23 @@ func (s *Store) applyRewardCreditUpdates(
 		if err := overlayReadBarrierAll(ctx, db); err != nil {
 			return err
 		}
-		if collector := collectorOf(ctx); collector != nil && untrackedDRepPower(ctx) {
+		if collector := collectorOf(ctx); collector != nil &&
+			untrackedDRepPower(ctx) {
 			for _, u := range updates {
 				if !u.counts {
 					continue
 				}
 				if u.credited > uint64(1)<<62 {
-					return fmt.Errorf("drep power amount out of range for %x", u.ref.Key)
+					return fmt.Errorf(
+						"drep power amount out of range for %x",
+						u.ref.Key,
+					)
 				}
-				collector.batch.add(u.drep, int64(u.credited), 0) //nolint:gosec // bounded above
+				collector.batch.add(
+					u.drep,
+					int64(u.credited),
+					0,
+				) //nolint:gosec // bounded above
 			}
 		}
 		if err := s.updateAccountRewards(ctx, db, updates); err != nil {
@@ -110,7 +118,7 @@ func (s *Store) updateAccountRewards(
 	return nil
 }
 
-// refreshRewardLiveStakeAfterCredits is refreshRewardLiveStakeAfterCredit for
+// refreshRewardLiveStakeAfterCredits is refreshRewardLiveStakeAfterRewardChange for
 // a batch. The credentials with a stored running UTxO total are written as
 // one set; the rest take the per-credential scan.
 func (s *Store) refreshRewardLiveStakeAfterCredits(
@@ -131,8 +139,8 @@ func (s *Store) refreshRewardLiveStakeAfterCredits(
 		}
 		prior, ok := priors[u.ref.MapKey()]
 		if !ok || !prior.hasTotal {
-			if err := s.refreshRewardLiveStakeAfterCredit(
-				ctx, db, txn, u.ref, u.slot,
+			if err := s.refreshRewardLiveStakeAfterRewardChange(
+				ctx, db, txn, u.ref, u.slot, nil,
 			); err != nil {
 				return err
 			}
@@ -166,9 +174,16 @@ func (s *Store) refreshRewardLiveStakeAfterCredits(
 		if collector := collectorOf(ctx); collector != nil && u.counts &&
 			!prior.current && untrackedDRepPower(ctx) {
 			if prior.utxo > uint64(1)<<62 {
-				return fmt.Errorf("drep power amount out of range for %x", u.ref.Key)
+				return fmt.Errorf(
+					"drep power amount out of range for %x",
+					u.ref.Key,
+				)
 			}
-			collector.batch.add(u.drep, int64(prior.utxo), -1) //nolint:gosec // bounded above
+			collector.batch.add(
+				u.drep,
+				int64(prior.utxo),
+				-1,
+			) //nolint:gosec // bounded above
 		}
 		if err := s.addShareChange(
 			ctx, db, u.ref, prior.share,
@@ -306,9 +321,10 @@ WHERE credential_tag = ? AND staking_key IN (`+
 			return fmt.Errorf("scan reward live stake row: %w", err)
 		}
 		prior := liveStakePrior{
-			exists:  true,
-			pool:    pool,
-			current: version.Valid && version.Int64 == int64(models.RewardStakeCalculationVersion),
+			exists: true,
+			pool:   pool,
+			current: version.Valid &&
+				version.Int64 == int64(models.RewardStakeCalculationVersion),
 		}
 		var storedReward uint64
 		if reward.Valid && reward.String != "" {
