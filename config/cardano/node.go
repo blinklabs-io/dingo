@@ -36,6 +36,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"gopkg.in/yaml.v3"
 )
 
@@ -48,6 +49,7 @@ type CardanoNodeConfig struct {
 	conwayGenesis                              *conway.ConwayGenesis
 	dijkstraGenesis                            *dijkstra.DijkstraGenesis
 	shelleyGenesis                             *shelley.ShelleyGenesis
+	pqConfig                                   *pqcrypto.Config
 	checkpoints                                map[uint64]string
 	path                                       string
 	AlonzoGenesisFile                          string `yaml:"AlonzoGenesisFile"`
@@ -558,6 +560,11 @@ func (c *CardanoNodeConfig) loadGenesisDocuments(
 			return err
 		}
 		c.shelleyGenesis = &genesis
+		pq, err := parsePQCryptoGenesis(data)
+		if err != nil {
+			return err
+		}
+		c.pqConfig = pq
 	}
 	if c.AlonzoGenesisFile != "" {
 		data, err := readHashedGenesis(
