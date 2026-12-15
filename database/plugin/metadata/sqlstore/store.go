@@ -1299,10 +1299,9 @@ type sqlTxn struct {
 
 	// calls counts every store call that can change what this transaction
 	// reads: each dbFromTxn, each savepoint statement, and each accumulator
-	// binding or overlay installation. A path that issues a statement on tx
-	// or queues work for it must count here too, or a credit may reuse a
-	// claim's stale reads; foldReads and foldReadsAt are explained at
-	// stashFoldReads.
+	// binding. A path that issues a statement on tx or queues work for it
+	// must count here too, or a credit may reuse a claim's stale reads;
+	// foldReads and foldReadsAt are explained at stashFoldReads.
 	calls       uint64
 	foldReads   *foldReads
 	foldReadsAt uint64
@@ -1474,12 +1473,15 @@ func (t *sqlTxn) bindBatch(accumulator *transactionBatchAccumulator) error {
 	return nil
 }
 
+// setOverlayAccumulator does not count as a call: every caller has already
+// bound the accumulator with bindBatch, which counts, and the overlay's
+// queued writes reach the database only through a later dbFromTxn. A caller
+// that installs an overlay without binding first must count here.
 func (t *sqlTxn) setOverlayAccumulator(
 	accumulator *transactionBatchAccumulator,
 ) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.calls++
 	t.overlayAccumulator = accumulator
 }
 

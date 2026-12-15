@@ -500,6 +500,26 @@ func TestFoldReadsAgainAfterTransactionState(t *testing.T) {
 	}
 }
 
+// TestFoldCreditReleasesReads requires the credit that used a claim's reads to
+// drop them, so a long transaction does not hold every claimed account until
+// it ends.
+func TestFoldCreditReleasesReads(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	seedFoldFixture(t, store, 40)
+	txn := store.Transaction(context.Background())
+	defer func() { _ = txn.Rollback() }()
+	claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, txn)
+	require.NoError(t, err)
+	require.NotEmpty(t, claimed)
+	sqlTx := txn.(*sqlTxn)
+	require.NotNil(t, sqlTx.foldReads, "the claim stashed its reads")
+	require.NoError(t, store.AddAccountRewardsByCredential(
+		foldCredits(claimed), txn,
+	))
+	require.Nil(t, sqlTx.foldReads, "the credit released the stash")
+}
+
 // TestFoldCreditAcrossBatchesSeesEarlierBatch credits one claimed credential
 // in two of the credit's batches. The second batch must start from the
 // balance and live stake row the first one wrote, not from the claim's reads.

@@ -96,10 +96,11 @@ func (r *foldReads) takePrior(key string) (prior *foldPrior, read bool) {
 // nothing.
 //
 // The guard is sqlTxn.calls, so the stash is sound only while every way of
-// changing what txn reads is counted there: dbFromTxn, execSavepoint,
-// bindBatch and setOverlayAccumulator. A rollback to a savepoint, a queued
-// accumulator write that a later read barrier flushes, and a write from any
-// other store method all pass through one of them. Writes by another
+// changing what txn reads is counted there: dbFromTxn, execSavepoint and
+// bindBatch, which every installation of an overlay accumulator follows. A
+// rollback to a savepoint, a queued accumulator write that a later read
+// barrier flushes, and a write from any other store method all pass through
+// one of them. Writes by another
 // transaction are outside the guard: neither the claim's reads nor the
 // credit's take a row lock on account or reward_live_stake.
 func (s *Store) stashFoldReads(txn types.Txn, reads *foldReads) {
