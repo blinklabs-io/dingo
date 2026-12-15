@@ -567,22 +567,40 @@ func TestClient_SignFailuresAreThrottled(t *testing.T) {
 		SocketPath: sockPath,
 		Mode:       ModeSign,
 		KESVKey:    vkey,
-		// The dial shares this deadline; the default 500ms times out on a
-		// loaded runner, and nothing here depends on the bound.
-		SignTimeout: 5 * time.Second,
+		// Only a failure bound: every exchange here completes or fails on
+		// the agent's answer.
+		SignTimeout: testutil.AsyncWait,
 	})
 	require.NoError(t, err)
 	defer c.Close()
+	// The throttle reads this clock, so the test moves it past each backoff
+	// instead of waiting the backoff out.
+	var clockMu sync.Mutex
+	clock := time.Now()
+	c.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clock
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clock = clock.Add(d)
+	}
 
 	message := []byte("header-bytes")
 	_, err = c.Sign(0, message)
 	require.Error(t, err)
 	first := c.currentBackoff()
 
-	// The backoff from the first failure has to be waited out, or the second
-	// call is refused by the throttle instead of reaching the agent -- which
-	// is the throttle working, and not what this half is measuring.
-	time.Sleep(first)
+	// Until the backoff has passed, a sign is refused without reaching the
+	// agent.
+	_, err = c.Sign(0, message)
+	require.ErrorContains(t, err, "reconnect backoff active")
+	require.Equal(t, int32(1), served.Load(), "throttled sign reached the agent")
+	require.Equal(t, first, c.currentBackoff(), "a refused sign is not a failure")
+
+	advance(first)
 	_, err = c.Sign(0, message)
 	require.Error(t, err)
 	second := c.currentBackoff()
@@ -591,7 +609,7 @@ func TestClient_SignFailuresAreThrottled(t *testing.T) {
 		"a second failed sign must extend the reconnect backoff",
 	)
 
-	time.Sleep(second)
+	advance(second)
 	sig, err := c.Sign(0, message)
 	require.NoError(t, err)
 	require.True(t, kes.VerifySignedKES(vkey, 0, message, sig))

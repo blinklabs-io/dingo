@@ -16,6 +16,7 @@ package kesagent
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -986,12 +987,14 @@ func TestRemoteClientRedialsAStaleSession(t *testing.T) {
 }
 
 // silentAgent accepts TCP connections and never speaks TLS, so a dial hangs
-// until its deadline.
-func silentAgent(t *testing.T) string {
+// in its handshake until release closes the connections.
+func silentAgent(t *testing.T) (addr string, release func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = ln.Close() })
+	var once sync.Once
+	release = func() { once.Do(func() { _ = ln.Close() }) }
+	t.Cleanup(release)
 	go func() {
 		var conns []net.Conn
 		defer func() {
@@ -1007,24 +1010,27 @@ func silentAgent(t *testing.T) string {
 			conns = append(conns, c)
 		}
 	}()
-	return ln.Addr().String()
+	return ln.Addr().String(), release
 }
 
 // A Prepare stuck dialing must not hold a sign past its own SignTimeout, nor
-// block a readiness check or Close.
+// block a readiness check or Close. The agent holds the dial and HelloTimeout
+// outlasts the test, so the dial ends only when the test releases the agent;
+// each call below must return before that.
 func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	t.Parallel()
 	_, vkey, opCert := testKESMaterial(t)
 	client := newTestCert(t, "node")
 	certFile, keyFile := client.writePEM(t)
+	addr, releaseAgent := silentAgent(t)
 	c, err := NewRemoteClient(RemoteConfig{
-		Address:          silentAgent(t),
+		Address:          addr,
 		ClientCertFile:   certFile,
 		ClientKeyFile:    keyFile,
 		ServerSPKISHA256: client.spki,
 		KESVKey:          vkey,
 		OpCert:           opCert,
-		HelloTimeout:     3 * time.Second,
+		HelloTimeout:     time.Hour,
 		SignTimeout:      300 * time.Millisecond,
 	})
 	require.NoError(t, err)
@@ -1033,29 +1039,42 @@ func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	prepared := make(chan error, 1)
 	go func() { prepared <- c.Prepare() }()
 	require.Eventually(t, func() bool { return len(c.turn) == 1 },
-		2*time.Second, 5*time.Millisecond, "Prepare never started dialing")
-
-	start := time.Now()
-	_, err = c.Sign(0, []byte("header"))
-	require.Error(t, err)
-	require.Less(t, time.Since(start), time.Second,
-		"Sign must give up within its SignTimeout while Prepare dials")
-
-	start = time.Now()
-	_ = c.CheckReady()
-	require.Less(t, time.Since(start), 100*time.Millisecond,
-		"CheckReady must not wait on a dial")
-
-	start = time.Now()
-	require.NoError(t, c.Close())
-	require.Less(t, time.Since(start), 100*time.Millisecond,
-		"Close must not wait on a dial")
-	select {
-	case err := <-prepared:
-		require.Error(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Prepare did not return")
+		testutil.AsyncWait, 5*time.Millisecond, "Prepare never started dialing")
+	requirePrepareDialing := func(after string) {
+		t.Helper()
+		select {
+		case err := <-prepared:
+			t.Fatalf("Prepare returned %v before the agent was released, after %s",
+				err, after)
+		default:
+		}
 	}
+
+	signed := make(chan error, 1)
+	go func() {
+		_, err := c.Sign(0, []byte("header"))
+		signed <- err
+	}()
+	err = testutil.RequireReceive(t, signed, testutil.AsyncWait,
+		"Sign must give up at its SignTimeout while Prepare dials")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	requirePrepareDialing("Sign")
+
+	checked := make(chan error, 1)
+	go func() { checked <- c.CheckReady() }()
+	testutil.RequireReceive(t, checked, testutil.AsyncWait,
+		"CheckReady must not wait on a dial")
+	requirePrepareDialing("CheckReady")
+
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	require.NoError(t, testutil.RequireReceive(t, closed, testutil.AsyncWait,
+		"Close must not wait on a dial"))
+	requirePrepareDialing("Close")
+
+	releaseAgent()
+	require.Error(t, testutil.RequireReceive(t, prepared, testutil.AsyncWait,
+		"Prepare did not return"))
 }
 
 // After a failed dial the backoff stops Prepare, but a sign at a leader slot
@@ -1176,8 +1195,13 @@ func TestRemoteClientOffersANewerOpCertForTheSamePool(t *testing.T) {
 				))
 				return
 			}
-			testutil.RequireNoReceive(t, offers, 20*time.Millisecond,
-				"a mismatch that cannot be a rotation is not offered")
+			// OnNewerOpCert runs inside Prepare, so an offer would already
+			// be queued.
+			select {
+			case b := <-offers:
+				t.Fatalf("a mismatch that cannot be a rotation was offered: %x", b)
+			default:
+			}
 		})
 	}
 }
