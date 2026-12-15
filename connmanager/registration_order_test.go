@@ -20,8 +20,8 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -36,6 +36,7 @@ type registrationLogGate struct {
 	release     chan struct{}
 	enterOnce   sync.Once
 	releaseOnce sync.Once
+	released    atomic.Bool
 }
 
 func (h *registrationLogGate) Enabled(
@@ -58,7 +59,39 @@ func (h *registrationLogGate) Handle(
 func (h *registrationLogGate) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *registrationLogGate) WithGroup(string) slog.Handler      { return h }
 func (h *registrationLogGate) unblock() {
-	h.releaseOnce.Do(func() { close(h.release) })
+	h.releaseOnce.Do(func() {
+		h.released.Store(true)
+		close(h.release)
+	})
+}
+
+// registrationReadSpy records whether the manager's side of the wire is being
+// read while registration is gated. Once the gate is entered only the muxer
+// reads the wire, and the muxer starts only after the connection is
+// registered, so a read in progress, or begun, before release marks the point
+// where a protocol callback could already have run.
+type registrationReadSpy struct {
+	net.Conn
+	gate           *registrationLogGate
+	reading        atomic.Int32
+	readWhileGated atomic.Bool
+}
+
+func (c *registrationReadSpy) Read(data []byte) (int, error) {
+	select {
+	case <-c.gate.entered:
+		if !c.gate.released.Load() {
+			c.readWhileGated.Store(true)
+		}
+	default:
+	}
+	c.reading.Add(1)
+	defer c.reading.Add(-1)
+	return c.Conn.Read(data)
+}
+
+func (c *registrationReadSpy) readActive() bool {
+	return c.reading.Load() > 0 || c.readWhileGated.Load()
 }
 
 type registrationRequestConn struct {
@@ -75,171 +108,179 @@ func (c *registrationRequestConn) Write(data []byte) (int, error) {
 	return c.Conn.Write(data)
 }
 
+// registrationOrderRuns repeats each direction. Whether the muxer is already
+// reading when the test samples the wire depends on goroutine scheduling, so a
+// single run can miss a muxer started too early; repeating makes that
+// vanishingly unlikely.
+const registrationOrderRuns = 8
+
 func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 	t.Parallel()
-	for _, outbound := range []bool{false, true} {
-		name := "inbound"
-		message := "listener: inbound connection"
-		if outbound {
-			name = "outbound"
-			message = "outbound connection established"
-		}
-		t.Run(name, func(t *testing.T) {
-			gate := &registrationLogGate{
-				message: message,
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-			}
-			managedWire, peerWire := net.Pipe()
-			requestWire := &registrationRequestConn{
-				Conn:    peerWire,
-				started: make(chan struct{}),
-			}
-			var cm *ConnectionManager
-			callbacks := make(chan bool, 2)
-			fetchConfig, err := blockfetch.NewConfig(
-				blockfetch.WithRequestRangeFunc(func(
-					ctx blockfetch.CallbackContext, _, _ pcommon.Point,
-				) error {
-					conn, done := cm.GetConnectionWithDone(ctx.ConnectionId)
-					callbacks <- conn != nil && done != nil
-					return ctx.Server.NoBlocks()
-				}),
-			)
-			require.NoError(t, err)
-			options := []ouroboros.ConnectionOptionFunc{
-				ouroboros.WithNetworkMagic(42),
-				ouroboros.WithNodeToNode(true),
-				ouroboros.WithFullDuplex(true),
-				ouroboros.WithBlockFetchConfig(fetchConfig),
-				ouroboros.WithDelayMuxerStart(false),
-			}
-			cfg := ConnectionManagerConfig{Logger: slog.New(gate)}
+	for range registrationOrderRuns {
+		for _, outbound := range []bool{false, true} {
+			name := "inbound"
+			message := "listener: inbound connection"
 			if outbound {
-				cfg.OutboundConnOpts = options
-				cfg.OutboundDialer = func(context.Context, string) (net.Conn, error) {
-					return managedWire, nil
+				name = "outbound"
+				message = "outbound connection established"
+			}
+			t.Run(name, func(t *testing.T) {
+				gate := &registrationLogGate{
+					message: message,
+					entered: make(chan struct{}),
+					release: make(chan struct{}),
 				}
-			} else {
-				listener := newToggleMockListener()
-				cfg.Listeners = []ListenerConfig{{Listener: listener, ConnectionOpts: options}}
-				listener.ProvideConnection(managedWire)
-			}
-			cm = NewConnectionManager(cfg)
-			t.Cleanup(func() {
-				gate.unblock()
-				_ = managedWire.Close()
-				_ = peerWire.Close()
-				ctx, cancel := context.WithTimeout(
-					context.Background(),
-					testutil.AsyncWait,
+				pipeWire, peerWire := net.Pipe()
+				managedWire := &registrationReadSpy{Conn: pipeWire, gate: gate}
+				requestWire := &registrationRequestConn{
+					Conn:    peerWire,
+					started: make(chan struct{}),
+				}
+				var cm *ConnectionManager
+				callbacks := make(chan bool, 2)
+				fetchConfig, err := blockfetch.NewConfig(
+					blockfetch.WithRequestRangeFunc(func(
+						ctx blockfetch.CallbackContext, _, _ pcommon.Point,
+					) error {
+						conn, done := cm.GetConnectionWithDone(ctx.ConnectionId)
+						callbacks <- conn != nil && done != nil
+						return ctx.Server.NoBlocks()
+					}),
 				)
-				defer cancel()
-				require.NoError(t, cm.Stop(ctx))
-			})
-			created := make(chan error, 1)
-			if outbound {
-				go func() {
-					_, err := cm.CreateOutboundConn(
-						context.Background(),
-						"peer:3001",
-					)
-					created <- err
-				}()
-			} else {
-				require.NoError(t, cm.Start(context.Background()))
-			}
-			type peerResult struct {
-				conn *ouroboros.Connection
-				err  error
-			}
-			peerCreated := make(chan peerResult, 1)
-			go func() {
-				conn, err := ouroboros.NewConnection(
-					ouroboros.WithConnection(requestWire),
+				require.NoError(t, err)
+				options := []ouroboros.ConnectionOptionFunc{
 					ouroboros.WithNetworkMagic(42),
 					ouroboros.WithNodeToNode(true),
-					ouroboros.WithServer(outbound),
 					ouroboros.WithFullDuplex(true),
+					ouroboros.WithBlockFetchConfig(fetchConfig),
+					ouroboros.WithDelayMuxerStart(false),
+				}
+				cfg := ConnectionManagerConfig{Logger: slog.New(gate)}
+				if outbound {
+					cfg.OutboundConnOpts = options
+					cfg.OutboundDialer = func(context.Context, string) (net.Conn, error) {
+						return managedWire, nil
+					}
+				} else {
+					listener := newToggleMockListener()
+					cfg.Listeners = []ListenerConfig{{Listener: listener, ConnectionOpts: options}}
+					listener.ProvideConnection(managedWire)
+				}
+				cm = NewConnectionManager(cfg)
+				t.Cleanup(func() {
+					gate.unblock()
+					_ = managedWire.Close()
+					_ = peerWire.Close()
+					ctx, cancel := context.WithTimeout(
+						context.Background(),
+						testutil.AsyncWait,
+					)
+					defer cancel()
+					require.NoError(t, cm.Stop(ctx))
+				})
+				created := make(chan error, 1)
+				if outbound {
+					go func() {
+						_, err := cm.CreateOutboundConn(
+							context.Background(),
+							"peer:3001",
+						)
+						created <- err
+					}()
+				} else {
+					require.NoError(t, cm.Start(context.Background()))
+				}
+				type peerResult struct {
+					conn *ouroboros.Connection
+					err  error
+				}
+				peerCreated := make(chan peerResult, 1)
+				go func() {
+					conn, err := ouroboros.NewConnection(
+						ouroboros.WithConnection(requestWire),
+						ouroboros.WithNetworkMagic(42),
+						ouroboros.WithNodeToNode(true),
+						ouroboros.WithServer(outbound),
+						ouroboros.WithFullDuplex(true),
+					)
+					peerCreated <- peerResult{conn: conn, err: err}
+				}()
+				peer := testutil.RequireReceive(
+					t,
+					peerCreated,
+					testutil.AsyncWait,
+					"peer handshake must finish",
 				)
-				peerCreated <- peerResult{conn: conn, err: err}
-			}()
-			peer := testutil.RequireReceive(
-				t,
-				peerCreated,
-				testutil.AsyncWait,
-				"peer handshake must finish",
-			)
-			require.NoError(t, peer.err)
-			require.NotNil(t, peer.conn)
-			t.Cleanup(func() {
+				require.NoError(t, peer.err)
+				require.NotNil(t, peer.conn)
+				t.Cleanup(func() {
+					gate.unblock()
+					_ = managedWire.Close()
+					_ = peerWire.Close()
+					ctx, cancel := context.WithTimeout(
+						context.Background(),
+						testutil.AsyncWait,
+					)
+					defer cancel()
+					require.NoError(t, peer.conn.Close(ctx))
+				})
+				testutil.RequireReceive(
+					t,
+					gate.entered,
+					testutil.AsyncWait,
+					"manager must reach pre-registration gate",
+				)
+				fetched := make(chan error, 1)
+				go func() {
+					_, err := peer.conn.BlockFetch().Client.GetBlock(
+						pcommon.NewPoint(1, make([]byte, 32)),
+					)
+					fetched <- err
+				}()
+				testutil.RequireReceive(
+					t,
+					requestWire.started,
+					testutil.AsyncWait,
+					"peer must attempt the request while registration is gated",
+				)
+				require.False(
+					t,
+					managedWire.readActive(),
+					"manager read the wire before registration",
+				)
 				gate.unblock()
-				_ = managedWire.Close()
-				_ = peerWire.Close()
-				ctx, cancel := context.WithTimeout(
-					context.Background(),
-					testutil.AsyncWait,
-				)
-				defer cancel()
-				require.NoError(t, peer.conn.Close(ctx))
-			})
-			testutil.RequireReceive(
-				t,
-				gate.entered,
-				testutil.AsyncWait,
-				"manager must reach pre-registration gate",
-			)
-			fetched := make(chan error, 1)
-			go func() {
-				_, err := peer.conn.BlockFetch().Client.GetBlock(
-					pcommon.NewPoint(1, make([]byte, 32)),
-				)
-				fetched <- err
-			}()
-			testutil.RequireReceive(
-				t,
-				requestWire.started,
-				testutil.AsyncWait,
-				"peer must attempt the request while registration is gated",
-			)
-			testutil.RequireNoReceive(
-				t,
-				callbacks,
-				100*time.Millisecond,
-				"protocol callback ran before manager registration",
-			)
-			gate.unblock()
-			require.True(
-				t,
-				testutil.RequireReceive(
-					t,
-					callbacks,
-					testutil.AsyncWait,
-					"registered connection must receive the pending request",
-				),
-				"callback must find its connection and close notification",
-			)
-			require.ErrorIs(
-				t,
-				testutil.RequireReceive(
-					t,
-					fetched,
-					testutil.AsyncWait,
-					"registered server must answer the request",
-				),
-				blockfetch.ErrNoBlocks,
-			)
-			if outbound {
-				require.NoError(
+				require.True(
 					t,
 					testutil.RequireReceive(
 						t,
-						created,
+						callbacks,
 						testutil.AsyncWait,
-						"outbound setup must finish",
+						"registered connection must receive the pending request",
 					),
+					"protocol callback ran before manager registration",
 				)
-			}
-		})
+				require.ErrorIs(
+					t,
+					testutil.RequireReceive(
+						t,
+						fetched,
+						testutil.AsyncWait,
+						"registered server must answer the request",
+					),
+					blockfetch.ErrNoBlocks,
+				)
+				if outbound {
+					require.NoError(
+						t,
+						testutil.RequireReceive(
+							t,
+							created,
+							testutil.AsyncWait,
+							"outbound setup must finish",
+						),
+					)
+				}
+			})
+		}
 	}
 }

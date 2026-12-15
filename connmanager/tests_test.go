@@ -223,6 +223,13 @@ func waitForConnectionManagerWatchers(
 	}
 }
 
+// closeOrderRuns is how many times the tests below repeat their scenario. They
+// close a stale connection and its replacement at once, and the two watcher
+// goroutines run in either order. Only the stale-first order lets a missing
+// stale-close guard show, so repeating makes that order all but certain to occur
+// instead of leaving it to the scheduler.
+const closeOrderRuns = 64
+
 // drainBuffered returns every value already queued on ch without waiting. It
 // observes completeness only when the producer has finished, such as after
 // waitForConnectionManagerWatchers: the close callbacks and event publishes
@@ -258,6 +265,14 @@ func TestAddConnectionRejectsInboundCollisionWithOutbound(t *testing.T) {
 
 func TestReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
 	t.Parallel()
+
+	for range closeOrderRuns {
+		runReplacedConnectionCloseDoesNotPublishStaleEvent(t)
+	}
+}
+
+func runReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
+	t.Helper()
 
 	bus := event.NewEventBus(nil, nil)
 	defer bus.Close()
@@ -307,6 +322,14 @@ func TestReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
 // released.
 func TestSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 	t.Parallel()
+
+	for range closeOrderRuns {
+		runSameDirectionCollisionNotifiesEvictedConnection(t)
+	}
+}
+
+func runSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
+	t.Helper()
 
 	type call struct {
 		isNtC bool
@@ -389,6 +412,14 @@ func TestConnectionClosedOwnerCallbackPreservesConnectionLifetime(t *testing.T) 
 
 func TestInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 	t.Parallel()
+
+	for range closeOrderRuns {
+		runInboundCollisionOwnerCallbackUsesEvictedConnection(t)
+	}
+}
+
+func runInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
+	t.Helper()
 
 	type call struct {
 		conn  *ouroboros.Connection

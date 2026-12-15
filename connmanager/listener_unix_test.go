@@ -74,7 +74,7 @@ func TestStartListener_UnixSocket_AppliesConfiguredMode(t *testing.T) {
 
 			stopCtx, cancel := context.WithTimeout(
 				context.Background(),
-				2*time.Second,
+				testutil.AsyncWait,
 			)
 			defer cancel()
 			require.NoError(t, cm.Stop(stopCtx))
@@ -160,7 +160,7 @@ func TestStartListener_UnixSocket_AcceptsStickyMutableParent(t *testing.T) {
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(
 			context.Background(),
-			2*time.Second,
+			testutil.AsyncWait,
 		)
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))
@@ -218,7 +218,7 @@ func TestStartListener_UnixSocket_ClosePreservesReplacement(t *testing.T) {
 	require.NoError(t, os.Remove(address))
 	require.NoError(t, os.WriteFile(address, []byte("replacement"), 0o600))
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, cm.Stop(stopCtx))
 	contents, err := os.ReadFile(address)
@@ -271,7 +271,7 @@ func TestStartListener_UnixSocket_RemovesStaleSocketFile(t *testing.T) {
 		"Start should succeed when stale socket file is removed",
 	)
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(stopCtx)
 	require.NoError(t, err)
@@ -406,7 +406,7 @@ func TestStartListener_UnixSocket_ErrorOnLiveSocket(t *testing.T) {
 	if err == nil {
 		stopCtx, cancel := context.WithTimeout(
 			context.Background(),
-			2*time.Second,
+			testutil.AsyncWait,
 		)
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))
@@ -481,7 +481,7 @@ func TestStartListener_UnixSocket_CloseSwapDuringTeardownPreservesReplacement(
 	}
 	t.Cleanup(func() { beforeUnixSocketQuarantine = nil })
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, cm.Stop(stopCtx))
 	contents, err := os.ReadFile(address)
@@ -610,7 +610,7 @@ func TestStartListener_UnixSocket_InboundEventReportsPublishedAddr(
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(
 			context.Background(),
-			2*time.Second,
+			testutil.AsyncWait,
 		)
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))

@@ -502,6 +502,31 @@ func TestAcceptLoopBackoffOnError(t *testing.T) {
 	require.NoError(t, cm.Stop(stopCtx))
 }
 
+// TestSleepContextReportsWhetherTheWaitCompleted covers the real sleep behind
+// the accept-retry backoff: a context that has already ended wins over a delay
+// that would otherwise outlast the test, and an elapsed delay reports
+// completion.
+func TestSleepContextReportsWhetherTheWaitCompleted(t *testing.T) {
+	t.Parallel()
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	results := make(chan bool, 2)
+	go func() { results <- sleepContext(cancelled, time.Hour) }()
+	require.False(t, testutil.RequireReceive(
+		t, results, testutil.AsyncWait,
+		"a cancelled context must end the backoff wait",
+	))
+
+	go func() {
+		results <- sleepContext(context.Background(), time.Nanosecond)
+	}()
+	require.True(t, testutil.RequireReceive(
+		t, results, testutil.AsyncWait,
+		"an elapsed delay must complete the backoff wait",
+	))
+}
+
 func TestTryReserveInboundSlot_Concurrent(t *testing.T) {
 	t.Parallel()
 
