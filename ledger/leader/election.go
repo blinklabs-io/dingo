@@ -1364,6 +1364,9 @@ func (e *Election) cacheSchedule(
 	if !e.running || generation != e.scheduleGeneration {
 		return false
 	}
+	// The epoch-boundary refresh swaps the precomputed schedule for its stored
+	// copy, which carries no VRF proofs.
+	schedule.inheritVRFProofs(e.schedules[epoch])
 	e.schedules[epoch] = schedule
 
 	// Prune old schedules to bound memory usage

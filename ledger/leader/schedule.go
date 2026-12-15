@@ -105,6 +105,30 @@ func (s *Schedule) PrecomputedVRF(
 	return bytes.Clone(p.Proof), bytes.Clone(p.Output), true
 }
 
+// inheritVRFProofs copies prev's proofs for the slots s also leads, unless s
+// already holds proofs. A lookup still checks the VRF input, so a proof for a
+// different nonce is never served.
+func (s *Schedule) inheritVRFProofs(prev *Schedule) {
+	if prev == nil || prev == s {
+		return
+	}
+	prev.mu.RLock()
+	defer prev.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.vrfProofs) > 0 || len(prev.vrfProofs) == 0 {
+		return
+	}
+	for _, slot := range s.LeaderSlots {
+		if p, ok := prev.vrfProofs[slot]; ok {
+			if s.vrfProofs == nil {
+				s.vrfProofs = make(map[uint64]PrecomputedVRF)
+			}
+			s.vrfProofs[slot] = p
+		}
+	}
+}
+
 func (s *Schedule) addVRFProof(slot uint64, p PrecomputedVRF) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
