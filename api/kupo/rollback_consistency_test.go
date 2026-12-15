@@ -18,11 +18,16 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	"github.com/blinklabs-io/dingo/database/types"
+	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/stretchr/testify/require"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -308,4 +313,85 @@ func TestMatchesChainChangedBeforeHeadersIsRetryable(t *testing.T) {
 	)
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	require.NotContains(t, rec.Body.String(), "internal server error")
+}
+
+// unpinnedBlocks reads the ledger's block store as a GCS or S3 store does: a
+// read sees the objects as they are when it runs, not as they were when its
+// transaction opened. after runs once a block index key has been read, which
+// lets a test commit a ledger change between two reads of one check.
+type unpinnedBlocks struct {
+	blob.BlobStore
+	after atomic.Pointer[func(key []byte)]
+}
+
+func (u *unpinnedBlocks) wrap(inner blob.BlobStore) blob.BlobStore {
+	u.BlobStore = inner
+	return u
+}
+
+func (u *unpinnedBlocks) Get(_ types.Txn, key []byte) ([]byte, error) {
+	txn := u.BlobStore.NewTransaction(false)
+	defer txn.Rollback() //nolint:errcheck
+	value, err := u.BlobStore.Get(txn, key)
+	if after := u.after.Load(); after != nil {
+		(*after)(key)
+	}
+	return value, err
+}
+
+func (u *unpinnedBlocks) GetBlock(
+	_ types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	txn := u.BlobStore.NewTransaction(false)
+	defer txn.Rollback() //nolint:errcheck
+	return u.BlobStore.GetBlock(txn, slot, hash)
+}
+
+// TestMatchStreamEndsWhenTheOriginalTipLeavesTheChainDuringTheCheck pins that
+// the check holds on a block store that does not pin a read version. The
+// ledger rolls the original tip off the chain after the check has found it
+// there and before it reads the new tip, and adopts a chain holding the new
+// tip. Each membership read alone is true of some chain state; only a read of
+// the original tip made after the new tip's tells they were not one state.
+func TestMatchStreamEndsWhenTheOriginalTipLeavesTheChainDuringTheCheck(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	enterprise := historyFixtureEnterprise(t)
+	blocks := &unpinnedBlocks{}
+	adapter, db, _ := newHistoryFixtureWithOptions(
+		t,
+		func(int) lcommon.Address { return enterprise },
+		dbtest.IndexerOptions{WrapBlocks: blocks.wrap},
+	)
+	createLedgerBlock(t, adapter, database.BlockInitialIndex,
+		historyFixtureSlots, 0xee)
+	iter := openMatchesAtPageBoundary(t, adapter)
+	setIndexerTip(t, adapter, db, indexerdb.Tip{
+		Slot:        historyFixtureSlots + 1,
+		BlockNumber: historyFixtureSlots + 1,
+		Hash:        bytes.Repeat([]byte{0xbb}, 32),
+	})
+
+	var switchChain sync.Once
+	originalTipIndex := types.BlockBlobIndexKey(database.BlockInitialIndex)
+	hook := func(key []byte) {
+		if !bytes.Equal(key, originalTipIndex) {
+			return
+		}
+		switchChain.Do(func() {
+			createLedgerBlock(t, adapter, database.BlockInitialIndex,
+				historyFixtureSlots, 0xdd)
+			createLedgerBlock(t, adapter, database.BlockInitialIndex+1,
+				historyFixtureSlots+1, 0xbb)
+		})
+	}
+	blocks.after.Store(&hook)
+
+	rows, err := drainMatches(iter)
+	require.ErrorIs(t, err, ErrChainChanged)
+	require.Zero(t, rows, "no row of the later pages may be served")
 }

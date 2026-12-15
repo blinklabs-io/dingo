@@ -78,13 +78,24 @@ func newHistoryFixture(
 	maxConnections int,
 ) (*NodeAdapter, *database.Database, []string) {
 	t.Helper()
+	return newHistoryFixtureWithOptions(
+		t, addrFor, dbtest.IndexerOptions{MaxConnections: maxConnections},
+	)
+}
+
+// newHistoryFixtureWithOptions is newHistoryFixture with the IndexerDB built
+// from opts.
+func newHistoryFixtureWithOptions(
+	t *testing.T,
+	addrFor func(row int) lcommon.Address,
+	opts dbtest.IndexerOptions,
+) (*NodeAdapter, *database.Database, []string) {
+	t.Helper()
 	consensus, err := dbtest.NewDatabase(
 		t, &database.Config{DataDir: t.TempDir()},
 	)
 	require.NoError(t, err)
-	db, err := dbtest.NewIndexerDatabase(t, consensus, dbtest.IndexerOptions{
-		MaxConnections: maxConnections,
-	})
+	db, err := dbtest.NewIndexerDatabase(t, consensus, opts)
 	require.NoError(t, err)
 	raw, err := dbtest.RawSQLiteMetadata(t, db)
 	require.NoError(t, err)

@@ -277,6 +277,15 @@ func (i *nodeMatchIterator) Next() (Match, bool, error) {
 // ledger has already left, and that fork need not contain the original tip.
 // Two points on one canonical chain are ordered by slot, so the original tip is
 // then an ancestor of the new one.
+//
+// A GCS or S3 block store does not pin a read version, so each membership read
+// sees the index as it is when it runs and a rollback can commit between two
+// of them. The original tip is therefore read again after the new tip: a
+// check passes wrongly only if the ledger leaves the original tip's chain
+// before the new tip is read and is back on it by the second read of the
+// original tip, two chain switches inside one check. Reads of two points
+// cannot be made atomic on such a store, and a store that pins its reads
+// closes the window.
 func (i *nodeMatchIterator) checkSameChain(current ocommon.Point) error {
 	want := i.tip
 	if want.HeaderHash == "" {
@@ -292,10 +301,8 @@ func (i *nodeMatchIterator) checkSameChain(current ocommon.Point) error {
 	if current.Slot <= want.SlotNo {
 		return ErrChainChanged
 	}
-	for _, point := range []ocommon.Point{
-		ocommon.NewPoint(want.SlotNo, wantHash),
-		current,
-	} {
+	original := ocommon.NewPoint(want.SlotNo, wantHash)
+	for _, point := range []ocommon.Point{original, current, original} {
 		canonical, err := i.ledgerIndexContains(point)
 		if err != nil {
 			return err
