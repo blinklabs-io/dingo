@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"runtime"
@@ -105,22 +106,28 @@ func (s *Schedule) PrecomputedVRF(
 	return bytes.Clone(p.Proof), bytes.Clone(p.Output), true
 }
 
-// inheritVRFProofs copies prev's proofs for the slots s also leads, unless s
-// already holds proofs. A lookup still checks the VRF input, so a proof for a
-// different nonce is never served.
-func (s *Schedule) inheritVRFProofs(prev *Schedule) {
-	if prev == nil || prev == s {
+// vrfProofsSnapshot returns a copy of the schedule's precomputed VRF proofs.
+func (s *Schedule) vrfProofsSnapshot() map[uint64]PrecomputedVRF {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.vrfProofs) == 0 {
+		return nil
+	}
+	out := make(map[uint64]PrecomputedVRF, len(s.vrfProofs))
+	maps.Copy(out, s.vrfProofs)
+	return out
+}
+
+// adoptVRFProofs takes the proofs for the slots s leads. A lookup still checks
+// the VRF input, so a proof computed under another nonce is never served.
+func (s *Schedule) adoptVRFProofs(proofs map[uint64]PrecomputedVRF) {
+	if len(proofs) == 0 {
 		return
 	}
-	prev.mu.RLock()
-	defer prev.mu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.vrfProofs) > 0 || len(prev.vrfProofs) == 0 {
-		return
-	}
 	for _, slot := range s.LeaderSlots {
-		if p, ok := prev.vrfProofs[slot]; ok {
+		if p, ok := proofs[slot]; ok {
 			if s.vrfProofs == nil {
 				s.vrfProofs = make(map[uint64]PrecomputedVRF)
 			}

@@ -55,3 +55,22 @@ func TestCacheScheduleDropsProofsForSlotsNoLongerLed(t *testing.T) {
 	_, _, ok := e.schedules[1].PrecomputedVRF(205, input)
 	require.False(t, ok, "a slot the new schedule does not lead keeps no proof")
 }
+
+// A rollback drops the cached future schedules before the stored copy is
+// reloaded, so the proofs must outlive the schedule that carried them.
+func TestCacheScheduleKeepsProofsAcrossInvalidation(t *testing.T) {
+	t.Parallel()
+	e := &Election{running: true, schedules: make(map[uint64]*Schedule)}
+	input := []byte("vrf input for slot 205")
+	computed := &Schedule{Epoch: 1, LeaderSlots: []uint64{205}}
+	computed.addVRFProof(205, PrecomputedVRF{Input: input, Proof: []byte("proof"), Output: []byte("output")})
+	require.True(t, e.cacheSchedule(1, computed, 0))
+
+	e.invalidatePraosFutureSchedules(0)
+	require.Nil(t, e.schedules[1])
+
+	loaded := &Schedule{Epoch: 1, LeaderSlots: []uint64{205}}
+	require.True(t, e.cacheSchedule(1, loaded, e.scheduleGeneration))
+	_, _, ok := e.schedules[1].PrecomputedVRF(205, input)
+	require.True(t, ok, "the proof survives the rollback invalidation")
+}

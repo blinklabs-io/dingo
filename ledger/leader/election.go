@@ -277,8 +277,13 @@ type Election struct {
 	logger        *slog.Logger
 	scheduleStore ScheduleStore
 
-	mu                 sync.RWMutex
-	schedules          map[uint64]*Schedule // epoch -> schedule
+	mu        sync.RWMutex
+	schedules map[uint64]*Schedule // epoch -> schedule
+	// vrfProofs keeps each epoch's precomputed post-quantum VRF proofs apart
+	// from schedules: invalidation drops a schedule, and the stored copy that
+	// replaces it carries no proofs. Lookups check the VRF input, so a proof
+	// for a nonce the rollback changed is never served.
+	vrfProofs          map[uint64]map[uint64]PrecomputedVRF
 	running            bool
 	cancel             context.CancelFunc
 	lifecycleCtx       context.Context
@@ -445,6 +450,7 @@ func (e *Election) Start(ctx context.Context) error {
 	e.lifecycleCtx = ctx
 	e.lifecycleDone = make(chan struct{})
 	e.schedules = make(map[uint64]*Schedule)
+	e.vrfProofs = nil
 	e.scheduleGeneration++
 	e.computeCh = make(chan uint64, 4)
 
@@ -1364,9 +1370,14 @@ func (e *Election) cacheSchedule(
 	if !e.running || generation != e.scheduleGeneration {
 		return false
 	}
-	// The epoch-boundary refresh swaps the precomputed schedule for its stored
-	// copy, which carries no VRF proofs.
-	schedule.inheritVRFProofs(e.schedules[epoch])
+	if proofs := schedule.vrfProofsSnapshot(); len(proofs) > 0 {
+		if e.vrfProofs == nil {
+			e.vrfProofs = make(map[uint64]map[uint64]PrecomputedVRF)
+		}
+		e.vrfProofs[epoch] = proofs
+	} else {
+		schedule.adoptVRFProofs(e.vrfProofs[epoch])
+	}
 	e.schedules[epoch] = schedule
 
 	// Prune old schedules to bound memory usage
@@ -1374,6 +1385,12 @@ func (e *Election) cacheSchedule(
 		if epoch >= maxCachedSchedules &&
 			ep < epoch-maxCachedSchedules+1 {
 			delete(e.schedules, ep)
+		}
+	}
+	for ep := range e.vrfProofs {
+		if epoch >= maxCachedSchedules &&
+			ep < epoch-maxCachedSchedules+1 {
+			delete(e.vrfProofs, ep)
 		}
 	}
 	return true
