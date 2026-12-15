@@ -410,7 +410,7 @@ func (s *Store) credentialLiveStakePools(
 	refs []models.StakeCredentialRef,
 ) (map[string][]byte, error) {
 	pools := make(map[string][]byte, len(refs))
-	size := s.drepPower().credentialChunk()
+	size := s.credentialChunk()
 	for _, part := range chunkByTag(refs, size) {
 		predicate, args := paddedCredentialRefsPredicate(
 			"credential_tag", "staking_key", part, size,
@@ -431,7 +431,7 @@ func (s *Store) readLiveStakePools(
 	args []any,
 	out map[string][]byte,
 ) error {
-	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(`
+	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(`-- name: GetRewardLiveStakePools :many
 SELECT credential_tag, staking_key, pool_key_hash, registered
 FROM reward_live_stake
 WHERE `+predicate), args...)
