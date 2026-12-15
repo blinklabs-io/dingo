@@ -130,7 +130,8 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 		done <- result{probes, err}
 	}()
 
-	client := http.Client{Timeout: 2 * time.Second}
+	client := testutil.NewHTTPClient(t)
+	client.Timeout = 2 * time.Second
 	get := func(path string) (int, error) {
 		resp, err := client.Get("http://" + addr + path)
 		if err != nil {

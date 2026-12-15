@@ -16,7 +16,6 @@ package bark
 
 import (
 	"context"
-	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +25,8 @@ import (
 	lifecycleconnect "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle/lifecyclev1alpha1connect"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 type shutdownCall struct {
@@ -79,9 +80,10 @@ func TestLifecycleServiceOverRealHTTP(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, b.Start(t.Context()))
 	defer func() { _ = b.Stop(context.Background()) }()
+	client := testutil.NewHTTPClient(t)
 	newClient := func() lifecycleconnect.LifecycleServiceClient {
 		return lifecycleconnect.NewLifecycleServiceClient(
-			http.DefaultClient,
+			client,
 			"http://"+b.Addr(),
 		)
 	}

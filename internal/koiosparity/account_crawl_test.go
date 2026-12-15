@@ -156,7 +156,7 @@ func TestAccountUniverseCrawlResumesAfterInterruption(t *testing.T) {
 	fake := newFakeAccountList(2*koiosPageSize + 500)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	epochEnd := time.Now().Add(-time.Hour)
 	path := interruptedCrawl(t, fake, koios, epochEnd)
 
@@ -202,7 +202,7 @@ func TestAccountUniverseCrawlDetectsDriftOnResume(t *testing.T) {
 	fake := newFakeAccountList(2*koiosPageSize + 500)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	epochEnd := time.Now().Add(-time.Hour)
 	path := interruptedCrawl(t, fake, koios, epochEnd)
 
@@ -245,7 +245,7 @@ func TestAccountUniversePartialCrawlIsNeverAUniverse(t *testing.T) {
 	fake := newFakeAccountList(2*koiosPageSize + 10)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	epochEnd := time.Now().Add(-time.Hour)
 	path := interruptedCrawl(t, fake, koios, epochEnd)
 	cache, err := openTestCache(path, nil)
@@ -271,7 +271,7 @@ func TestAccountUniversePartialCrawlIsNeverAUniverse(t *testing.T) {
 	))
 	defer failing.Close()
 	got, err := ResolveKoiosAccountUniverseCached(
-		context.Background(), newUniverseTestClient(failing), cache,
+		context.Background(), newUniverseTestClient(t, failing), cache,
 		"preview", epochEnd, slog.New(slog.DiscardHandler),
 	)
 	require.Error(t, err)
@@ -290,7 +290,7 @@ func TestAccountUniverseCrawlCompletionIsPersisted(t *testing.T) {
 	fake := newFakeAccountList(koiosPageSize + 1)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	path := filepath.Join(t.TempDir(), "cache.db")
 	logger := slog.New(slog.DiscardHandler)
 	epochEnd := time.Now().Add(-time.Hour)
@@ -337,7 +337,7 @@ func TestAccountUniverseCrawlEmptyList(t *testing.T) {
 	defer cache.Close() //nolint:errcheck
 
 	addrs, err := ResolveKoiosAccountUniverseCached(
-		context.Background(), newUniverseTestClient(srv), cache, "preview",
+		context.Background(), newUniverseTestClient(t, srv), cache, "preview",
 		time.Now().Add(-time.Hour), slog.New(slog.DiscardHandler),
 	)
 	require.NoError(t, err)
@@ -381,7 +381,7 @@ func TestAccountUniverseCrawlDiscardsUnusableProgress(t *testing.T) {
 			))
 
 			addrs, err := ResolveKoiosAccountUniverseCached(
-				context.Background(), newUniverseTestClient(srv), cache,
+				context.Background(), newUniverseTestClient(t, srv), cache,
 				"preview", time.Now().Add(-time.Hour),
 				slog.New(slog.DiscardHandler),
 			)
@@ -412,12 +412,12 @@ func TestAccountListUsesLongPageTimeout(t *testing.T) {
 		},
 	))
 	defer srv.Close()
-	k := newUniverseTestClient(srv)
+	k := newUniverseTestClient(t, srv)
 	k.http = &http.Client{
 		Timeout:   expiredClientTimeout,
 		Transport: &http.Transport{},
 	}
-	k.accountListHTTP = &http.Client{Timeout: testutil.AsyncWait}
+	k.accountListHTTP = newTestHTTPClient(t)
 
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
@@ -433,7 +433,7 @@ func TestWalkAccountListDetectsMisalignedOverlap(t *testing.T) {
 	fake := newFakeAccountList(50)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	err := newUniverseTestClient(srv).walkAccountList(
+	err := newUniverseTestClient(t, srv).walkAccountList(
 		context.Background(),
 		accountListPosition{Offset: 10, LastAddress: "stake1u-not-there"},
 		func([]string, accountListPosition, int) error {
@@ -465,10 +465,10 @@ func TestAccountListHonoursWrappedTransport(t *testing.T) {
 	fake := newFakeAccountList(3)
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
-	k := newUniverseTestClient(srv)
-	wrapped := &countingTransport{next: http.DefaultTransport}
+	k := newUniverseTestClient(t, srv)
+	wrapped := &countingTransport{next: testutil.NewHTTPClient(t).Transport}
 	k.http.Transport = wrapped
-	k.accountListHTTP = &http.Client{Timeout: testutil.AsyncWait}
+	k.accountListHTTP = newTestHTTPClient(t)
 
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
@@ -488,10 +488,10 @@ func TestAccountListWrappedTransportKeepsLongTimeout(t *testing.T) {
 		},
 	))
 	defer srv.Close()
-	k := newUniverseTestClient(srv)
-	wrapped := &countingTransport{next: http.DefaultTransport}
+	k := newUniverseTestClient(t, srv)
+	wrapped := &countingTransport{next: testutil.NewHTTPClient(t).Transport}
 	k.http = &http.Client{Timeout: expiredClientTimeout, Transport: wrapped}
-	k.accountListHTTP = &http.Client{Timeout: testutil.AsyncWait}
+	k.accountListHTTP = newTestHTTPClient(t)
 
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
@@ -517,7 +517,7 @@ func TestWalkAccountListAdvancesPastEmptyAddressRows(t *testing.T) {
 	defer cancel()
 	var got []string
 	var last accountListPosition
-	err := newUniverseTestClient(srv).walkAccountList(
+	err := newUniverseTestClient(t, srv).walkAccountList(
 		ctx, accountListPosition{},
 		func(page []string, next accountListPosition, _ int) error {
 			got = append(got, page...)

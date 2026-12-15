@@ -197,7 +197,7 @@ func TestServerServesRequests(t *testing.T) {
 
 	body, err := json.Marshal(MetadataRequest{})
 	require.NoError(t, err)
-	resp, err := http.Post(
+	resp, err := testutil.NewHTTPClient(t).Post(
 		baseURL+"/network/list",
 		"application/json",
 		bytes.NewReader(body),
@@ -442,7 +442,7 @@ func preflight(
 	require.NoError(t, err)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testutil.NewHTTPClient(t).Do(req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	return resp
@@ -629,7 +629,7 @@ func TestRequestBodyNormalRequestUnaffected(t *testing.T) {
 
 	raw, err := json.Marshal(MetadataRequest{})
 	require.NoError(t, err)
-	resp, err := http.Post(
+	resp, err := testutil.NewHTTPClient(t).Post(
 		baseURL+"/network/list",
 		"application/json",
 		bytes.NewReader(raw),
@@ -1423,7 +1423,7 @@ func TestMeshAnonymousPlaintextTLSAndCORS(t *testing.T) {
 		url  string
 		cli  *http.Client
 	}{
-		{"plaintext", apiconfig.EffectiveTLS{}, "http://", http.DefaultClient},
+		{"plaintext", apiconfig.EffectiveTLS{}, "http://", testutil.NewHTTPClient(t)},
 		{"tls", apiconfig.EffectiveTLS{Enabled: true, CertFilePath: cert, KeyFilePath: key}, "https://", testutil.InsecureHTTPClient()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

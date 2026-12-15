@@ -36,6 +36,8 @@ import (
 	lifecyclev1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle"
 	lifecycleconnect "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle/lifecyclev1alpha1connect"
 	"github.com/stretchr/testify/require"
+
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // TestStartChecksPinnedClientCertificateSettings pins that pinning a client
@@ -411,14 +413,14 @@ func TestUnpinnedServicesServeAnonymousPlaintext(t *testing.T) {
 	t.Cleanup(func() { _ = b.Stop(context.Background()) })
 
 	_, err = databaseconnect.NewDatabaseServiceClient(
-		http.DefaultClient, "http://"+b.Addr(),
+		testutil.NewHTTPClient(t), "http://"+b.Addr(),
 	).ListSnapshots(
 		t.Context(),
 		connect.NewRequest(&databasev1alpha1.ListSnapshotsRequest{}),
 	)
 	require.NoError(t, err)
 	_, err = lifecycleconnect.NewLifecycleServiceClient(
-		http.DefaultClient, "http://"+b.Addr(),
+		testutil.NewHTTPClient(t), "http://"+b.Addr(),
 	).GetStatus(
 		t.Context(),
 		connect.NewRequest(&lifecyclev1alpha1.GetStatusRequest{}),

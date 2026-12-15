@@ -252,13 +252,14 @@ func startParityNode(
 		}
 	})
 	t.Cleanup(pn.stop)
+	client := testutil.NewHTTPClient(t)
 	require.Eventually(t, func() bool {
 		select {
 		case err := <-runErr:
 			t.Fatalf("%s node run ended early: %v", name, err)
 		default:
 		}
-		resp, err := http.Get(pn.blockfrost + "/api/v0/health") //nolint:noctx
+		resp, err := client.Get(pn.blockfrost + "/api/v0/health") //nolint:noctx
 		if err != nil {
 			return false
 		}
@@ -286,7 +287,7 @@ func parityDo(
 	if payload != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := http.DefaultClient.Do(req) //nolint:gosec
+	resp, err := testutil.NewHTTPClient(t).Do(req) //nolint:gosec
 	require.NoError(t, err, target)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)

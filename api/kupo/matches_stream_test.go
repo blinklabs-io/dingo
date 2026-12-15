@@ -44,7 +44,7 @@ func TestMatchesStreamTheCompleteResult(t *testing.T) {
 	)
 	t.Cleanup(httpServer.Close)
 
-	resp, err := http.Get(httpServer.URL + "/matches") // #nosec G107 G704 -- local test server
+	resp, err := testutil.NewHTTPClient(t).Get(httpServer.URL + "/matches") // #nosec G107 G704 -- local test server
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -156,7 +156,7 @@ func TestStoredMatchesStreamTheCompleteResultInBothOrders(t *testing.T) {
 		if order == "most_recent_first" {
 			slices.Reverse(want)
 		}
-		resp, err := http.Get(httpServer.URL + "/matches?order=" + order) // #nosec G107 G704 -- local test server
+		resp, err := testutil.NewHTTPClient(t).Get(httpServer.URL + "/matches?order=" + order) // #nosec G107 G704 -- local test server
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		var rows []struct {

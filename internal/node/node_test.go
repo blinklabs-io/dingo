@@ -39,6 +39,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	"github.com/stretchr/testify/require"
 )
@@ -218,9 +219,10 @@ func reservedTCPListener(t *testing.T, host string) (net.Listener, uint) {
 
 func waitForListener(t *testing.T, url string) {
 	t.Helper()
+	client := testutil.NewHTTPClient(t)
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(url) //nolint:noctx
+		resp, err := client.Get(url) //nolint:noctx
 		if err == nil {
 			resp.Body.Close()
 			return
@@ -235,7 +237,7 @@ func getHealth(
 	url string,
 ) (int, healthProbeResponse) {
 	t.Helper()
-	resp, err := http.Get(url) //nolint:noctx
+	resp, err := testutil.NewHTTPClient(t).Get(url) //nolint:noctx
 	if err != nil {
 		t.Fatalf("GET %s: %s", url, err)
 	}

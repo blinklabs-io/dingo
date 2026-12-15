@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/protocol/localmessagenotification"
@@ -71,7 +72,7 @@ func (n nodeEnvironment) metricSum(
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, n.metrics, nil)
 	require.NoError(t, err)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testutil.NewHTTPClient(t).Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	var sum float64
