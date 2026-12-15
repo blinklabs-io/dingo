@@ -281,6 +281,17 @@ type blockSelectionConstraints struct {
 	// whole candidate. Truncating is safe: the transactions already
 	// selected were all validated against the same pinned snapshot.
 	deadline time.Time
+
+	// now reads the clock deadline is measured against. The forge loop
+	// supplies its own, so the loop and the builder never disagree about
+	// whether the slot budget is spent. Required when deadline is set.
+	now func() time.Time
+}
+
+// deadlineReached reports whether selection has run out of slot time. The
+// zero deadline never expires.
+func (c blockSelectionConstraints) deadlineReached() bool {
+	return !c.deadline.IsZero() && !c.now().Before(c.deadline)
 }
 
 func withTxValidationSession(ctx context.Context,
@@ -325,9 +336,6 @@ func withTxValidationSessionAtSlot(
 
 // DefaultBlockBuilder implements BlockBuilder using LedgerState components.
 type DefaultBlockBuilder struct {
-	// now reads the wall clock for the selection deadline. Overridden in
-	// tests so deadline behaviour is exercised without sleeping.
-	now             func() time.Time
 	logger          *slog.Logger
 	mempool         MempoolProvider
 	pparamsProvider ProtocolParamsProvider
@@ -395,7 +403,6 @@ func NewDefaultBlockBuilder(
 	}
 	return &DefaultBlockBuilder{
 		protocolMinor:   minor,
-		now:             time.Now,
 		logger:          cfg.Logger,
 		mempool:         cfg.Mempool,
 		pparamsProvider: cfg.PParamsProvider,
@@ -825,8 +832,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				// produced.
 				return errTxValidationSnapshotChanged
 			}
-			if !constraints.deadline.IsZero() &&
-				!b.now().Before(constraints.deadline) {
+			if constraints.deadlineReached() {
 				// Out of slot time. The transactions selected so far
 				// were all validated against the same pinned snapshot,
 				// so forging them is correct; continuing would produce

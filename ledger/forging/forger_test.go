@@ -2446,6 +2446,11 @@ type forgerTestSlotClock struct {
 	securityParam          int
 	stabilityWindow        uint64
 	slotsPerKESPeriod      uint64
+	// slotEnd, when set, is the instant NextSlotTime reports, so a test
+	// whose forger reads a pinned clock can place the slot boundary
+	// relative to it. Zero keeps the boundary a second ahead of the wall
+	// clock.
+	slotEnd time.Time
 }
 
 func (c forgerTestSlotClock) CurrentSlot() (uint64, error) {
@@ -2533,7 +2538,10 @@ func (c forgerTestSlotClock) PrimaryChainTipRelationAndHeader(
 // healthy clock reports for a leader forging inside its own slot. Handing
 // back the current instant would instead mean the slot has already closed,
 // and endorser-block production is skipped for a closed slot.
-func (forgerTestSlotClock) NextSlotTime() (time.Time, error) {
+func (c forgerTestSlotClock) NextSlotTime() (time.Time, error) {
+	if !c.slotEnd.IsZero() {
+		return c.slotEnd, nil
+	}
 	return time.Now().Add(time.Second), nil
 }
 
@@ -4089,6 +4097,7 @@ func TestCheckAndForgeProductionAdoptsUnavailableLeiosAnnouncement(
 		BlockBuilder:     builder,
 		BlockBroadcaster: broadcaster,
 		SlotClock: forgerTestSlotClock{
+			slotEnd:           retryTestNow.Add(time.Second),
 			currentSlot:       10,
 			chainTipSlot:      9,
 			slotsPerKESPeriod: 100,
@@ -4124,6 +4133,7 @@ func TestCheckAndForgeProductionAdoptsUnavailableLeiosAnnouncement(
 		PromRegistry: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 
@@ -4214,6 +4224,7 @@ func TestCheckAndForgeProductionRejectsLeiosAnnouncementValidationFailure(
 				BlockBuilder:     builder,
 				BlockBroadcaster: broadcaster,
 				SlotClock: forgerTestSlotClock{
+					slotEnd:           retryTestNow.Add(time.Second),
 					currentSlot:       10,
 					chainTipSlot:      9,
 					slotsPerKESPeriod: 100,
@@ -4250,6 +4261,7 @@ func TestCheckAndForgeProductionRejectsLeiosAnnouncementValidationFailure(
 				PromRegistry: prometheus.NewRegistry(),
 			})
 			require.NoError(t, err)
+			pinForgeClock(forger)
 
 			forgeErr := forger.checkAndForgeProduction(ctx)
 			require.ErrorIs(t, forgeErr, test.want)
@@ -4328,6 +4340,7 @@ func TestCheckAndForgeProductionCertifiesLeiosEBAfterAdoption(t *testing.T) {
 				BlockBuilder:     builder,
 				BlockBroadcaster: broadcaster,
 				SlotClock: forgerTestSlotClock{
+					slotEnd:           retryTestNow.Add(time.Second),
 					currentSlot:       10,
 					chainTipSlot:      9,
 					slotsPerKESPeriod: 100,
@@ -4363,6 +4376,7 @@ func TestCheckAndForgeProductionCertifiesLeiosEBAfterAdoption(t *testing.T) {
 				PromRegistry: prometheus.NewRegistry(),
 			})
 			require.NoError(t, err)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,

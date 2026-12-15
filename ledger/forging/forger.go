@@ -3344,7 +3344,7 @@ func (f *BlockForger) slotEnd(slot uint64) (time.Time, bool) {
 		// NextSlotTime describes a later slot's boundary and would
 		// hand this forge a budget it does not have. Anchor to the
 		// slot actually being built for: none of it remains.
-		return time.Now(), true
+		return f.now(), true
 	}
 	slotEnd, err := f.slotClock.NextSlotTime()
 	if err != nil || slotEnd.IsZero() {
@@ -3453,10 +3453,13 @@ func (f *BlockForger) buildBlockForSlot(
 	// work a doomed pass can waste.
 	selectionConstraints := func() blockSelectionConstraints {
 		if !haveSelectionDeadline ||
-			!time.Now().Before(selectionDeadline) {
+			!f.now().Before(selectionDeadline) {
 			return blockSelectionConstraints{}
 		}
-		return blockSelectionConstraints{deadline: selectionDeadline}
+		return blockSelectionConstraints{
+			deadline: selectionDeadline,
+			now:      f.now,
+		}
 	}
 	// lost is the end of the ladder for an attempt whose selection was
 	// aborted by the chain moving: try a transaction-free block before
@@ -3618,7 +3621,7 @@ func (f *BlockForger) buildBlockForSlot(
 			)
 			return lost(err)
 		}
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(f.now())
 		if remaining <= 0 {
 			f.logger.Warn(
 				"forge selection aborted with no slot time left to re-select",
@@ -4260,7 +4263,7 @@ func (f *BlockForger) yieldSlotSafe(slot uint64) (yield bool, winner string) {
 func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if end, ok := f.slotEnd(slot); ok {
 		deadline := end.Add(-f.forgeSelectionRetryMargin)
-		if now := time.Now(); !deadline.After(now) {
+		if now := f.now(); !deadline.After(now) {
 			deadline = now.Add(end.Sub(now) / 2)
 		}
 		return deadline
@@ -4269,7 +4272,7 @@ func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	return time.Now().Add(wait)
+	return f.now().Add(wait)
 }
 
 // awaitWinnerSafe calls SlotArbiter.AwaitWinner, recovering a panic. A
