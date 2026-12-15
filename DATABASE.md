@@ -194,9 +194,10 @@ does not bound preliminary B-tree counts. Databases of at most 4 MiB retain
 native analysis of the main schema under a write lock, with the byte cap
 rechecked after locking. Attached databases are not included.
 Larger databases instead copy a bounded sample per table into an in-memory
-database with the original table and index definitions: at most 1000 rows,
-or for a `WITHOUT ROWID` table sampled in windows up to 16 rows in each of
-at most 1000 windows, and approximately 16 MiB of values. A rowid table is
+database with the original table and index definitions: at most 1000 rows for
+a rowid table, and for a `WITHOUT ROWID` table sampled in windows up to 16 rows
+in each of at most 1000 windows, so up to 16,000 rows. Either way the sample
+stops at approximately 16 MiB of values. A rowid table is
 sampled in windows of its rowid range. A `WITHOUT ROWID` table, such as
 `asset_holding`, is sampled in windows of its leading primary key column when
 that column holds integers, each window taking every row of the key it lands
