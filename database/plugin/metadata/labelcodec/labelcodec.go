@@ -110,6 +110,21 @@ func RawValue(metadataCbor []byte, label uint64) ([]byte, error) {
 	return append([]byte(nil), rawValue...), nil
 }
 
+// MetadatumJSON returns the JSON form of one decoded metadata value, rendered
+// as RawValues renders a label. A value JSON cannot carry without losing
+// information reports ErrJSONUnavailable.
+func MetadatumJSON(md lcommon.TransactionMetadatum) (string, error) {
+	value, err := metadatumToJSONValue(md)
+	if err != nil {
+		return "", err
+	}
+	jsonBytes, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("%w: marshal metadatum json: %w", ErrJSONUnavailable, err)
+	}
+	return string(jsonBytes), nil
+}
+
 // EntriesFromCBOR returns all metadata labels from encoded transaction
 // metadata, ordered by label.
 func EntriesFromCBOR(

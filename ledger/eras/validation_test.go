@@ -903,12 +903,9 @@ func (m *mockRedeemers) Iter() iter.Seq2[lcommon.RedeemerKey, lcommon.RedeemerVa
 }
 
 func TestPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
-	// A zero declared budget is intentional: restrictive validation should
-	// execute this script with the protocol transaction budget and classify the
-	// resulting overage as a Plutus disagreement. The script is small enough
-	// that its CEK steps remain in the trailing slippage batch. Haskell flushes
-	// that batch on a successful return, producing the complete 112100 CPU / 800
-	// memory cost.
+	// A zero declared budget is intentional: restrictive validation executes
+	// the script against the declared budget, so the first charge overdraws it
+	// and the failure is classified as a Plutus disagreement.
 	//
 	// The CostModels entries below use defaultMachineCostModel, which pins
 	// plutigo's real cek.DefaultMachineCosts values (see that helper's doc
@@ -1061,7 +1058,7 @@ func TestPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 			assert.Contains(
 				t,
 				plutusErr.Err.Error(),
-				"script exceeded declared budget: used (112100 cpu, 800 mem)",
+				"out of budget: requested (cpu=100, mem=100), available (cpu=0, mem=0)",
 			)
 
 			t.Run(

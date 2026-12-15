@@ -17,6 +17,7 @@
 package dirlock
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -40,4 +41,17 @@ func TestWaitReleaseReportsTimeout(t *testing.T) {
 
 	require.NoError(t, unix.Flock(fd, unix.LOCK_UN))
 	require.True(t, WaitRelease(dir, time.Second))
+}
+
+// TestLockHeldIgnoresInterruptedProbe pins that only a refused flock counts as
+// a held lock: an interrupted probe proves nothing, and treating it as busy
+// lets a caller that releases on the busy signal release before the lock was
+// ever observed held.
+func TestLockHeldIgnoresInterruptedProbe(t *testing.T) {
+	t.Parallel()
+	require.True(t, lockHeld(unix.EWOULDBLOCK))
+	require.True(t, lockHeld(fmt.Errorf("flock: %w", unix.EWOULDBLOCK)))
+	require.False(t, lockHeld(unix.EINTR))
+	require.False(t, lockHeld(fmt.Errorf("flock: %w", unix.EINTR)))
+	require.False(t, lockHeld(unix.EBADF))
 }

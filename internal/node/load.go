@@ -236,7 +236,7 @@ func ensureDB(
 		BlobPlugin:     cfg.Plugins.Storage.Blob.Provider,
 		MetadataPlugin: cfg.Plugins.Storage.Metadata.Provider,
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
-			nil, cfg.CardanoConfig, cfg.Network,
+			nodeCfg, cfg.CardanoConfig, cfg.Network,
 		),
 	}
 	// A blob-only copy resolves no node config and so has no chunk geometry
@@ -502,6 +502,27 @@ func prepareLoadLedger(
 	return snapshotMgr, nil
 }
 
+// LoadOption customizes LoadWithDB behavior.
+type LoadOption func(*loadOptions)
+
+type loadOptions struct {
+	immutableDB    *immutable.ImmutableDb
+	immutableDBSet bool
+}
+
+// WithLoadImmutableDB supplies an already-open ImmutableDB to replay from,
+// instead of opening immutableDir by pathname. It is WithImmutableDB for
+// LoadWithDB, on the same terms: a caller that vetted the tree passes the
+// database it vetted, so a tree substituted in the meantime is not read in
+// its place, and a nil argument is an error rather than a fallback to the
+// pathname. The caller keeps ownership.
+func WithLoadImmutableDB(imm *immutable.ImmutableDb) LoadOption {
+	return func(opts *loadOptions) {
+		opts.immutableDB = imm
+		opts.immutableDBSet = true
+	}
+}
+
 // LoadWithDB loads immutable DB blocks into the chain. If db is nil,
 // a new database connection is opened (and closed on return).
 func LoadWithDB(
@@ -510,21 +531,35 @@ func LoadWithDB(
 	logger *slog.Logger,
 	immutableDir string,
 	db *database.Database,
+	options ...LoadOption,
 ) error {
+	opts := loadOptions{}
+	for _, option := range options {
+		if option != nil {
+			option(&opts)
+		}
+	}
+	if opts.immutableDBSet && opts.immutableDB == nil {
+		return errors.New(
+			"WithLoadImmutableDB was given no ImmutableDB; refusing to fall " +
+				"back to opening the directory by pathname",
+		)
+	}
 	remoteImmutable, err := classifyRemoteImmutableSource(immutableDir)
 	if err != nil {
 		return err
+	}
+	if remoteImmutable && opts.immutableDB != nil {
+		return errors.New(
+			"a supplied ImmutableDB cannot be combined with a remote " +
+				"ImmutableDB source",
+		)
 	}
 	if remoteImmutable && cfg.DatabasePath == "" {
 		return errors.New(
 			"loading from a remote ImmutableDB requires databasePath " +
 				"for its download cache",
 		)
-	}
-	// Derive default config path from cfg.Network when cfg.CardanoConfig is empty
-	network := cfg.Network
-	if cfg.CardanoConfig == "" && network == "" {
-		network = "preview"
 	}
 	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
@@ -536,13 +571,14 @@ func LoadWithDB(
 		if shelleyGenesis := nodeCfg.ShelleyGenesis(); shelleyGenesis != nil {
 			genesisNetworkMagic = shelleyGenesis.NetworkMagic
 		}
-		if network == "" && cfg.NetworkMagic == 0 && genesisNetworkMagic == 0 {
+		if cfg.Network == "" && cfg.NetworkMagic == 0 &&
+			genesisNetworkMagic == 0 {
 			return errors.New(
 				"fullPotRewardsEnabled requires a resolvable network identity",
 			)
 		}
 		if networkName, ok := config.FullPotRewardsStandardNetwork(
-			network,
+			cfg.Network,
 			cfg.NetworkMagic,
 		); ok {
 			return fmt.Errorf(
@@ -704,6 +740,10 @@ func LoadWithDB(
 				replayCtx, logger, immutableDir,
 				filepath.Join(cfg.DatabasePath, remoteImmutableCacheDir),
 				remoteLimits, c, replayBatches,
+			)
+		} else if opts.immutableDB != nil {
+			blocksCopied, immutableTipSlot, err = copyBlocksFromImmutable(
+				replayCtx, logger, opts.immutableDB, c, replayBatches,
 			)
 		} else {
 			blocksCopied, immutableTipSlot, err = copyBlocksDirect(
@@ -1080,6 +1120,18 @@ func copyBlocksDirect(
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB: %w", err)
 	}
+	return copyBlocksFromImmutable(ctx, logger, immDB, c, replayBatches)
+}
+
+// copyBlocksFromImmutable is copyBlocksDirect over an already-open
+// ImmutableDB, whose caller decided how its directory was resolved.
+func copyBlocksFromImmutable(
+	ctx context.Context,
+	logger *slog.Logger,
+	immDB *immutable.ImmutableDb,
+	c *chain.Chain,
+	replayBatches chan<- []gledger.Block,
+) (int, uint64, error) {
 	immutableTip, err := immDB.GetTip()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB tip: %w", err)

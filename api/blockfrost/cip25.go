@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"math"
@@ -23,6 +24,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 const (
@@ -35,68 +39,156 @@ const (
 )
 
 // parseCIP25Metadata extracts the on-chain metadata object for a single asset
-// from the JSON form of a transaction's CIP-25 (label 721) metadata.
+// from a transaction's CIP-25 (label 721) metadata CBOR.
 //
 // The label 721 structure is:
 //
-//	{ "<policy_id>": { "<asset_name>": { ...metadata... } }, "version": 1|2 }
+//	{ <policy_id>: { <asset_name>: { ...metadata... } }, "version": 1|2 }
 //
-// Dingo's metadata codec renders byte-string map keys as hex, so the policy id
-// key is always the hex policy id for both v1 (text hex) and v2 (bytes) forms.
-// The asset name key is the UTF-8 name in v1 and the hex name in v2. The key
-// format is chosen from the detected standard rather than trying both, so an
-// asset whose UTF-8 name happens to collide with another asset's hex name under
-// the same policy is not matched to the wrong entry.
+// CIP-25 v1 keys the policy id as text and the asset by its UTF-8 name as
+// text; v2 keys both by their raw bytes. Keys are matched on the CBOR because
+// Dingo's JSON form renders a byte-string key as its hex text, which a text
+// key holding that hex renders alike. Only the matched value is rendered as
+// JSON: a label with no JSON form, such as one whose other entries have keys
+// that collide, still carries the metadata of each asset it names.
 //
-// It returns the metadata object, the detected standard ("CIP25v1" or
-// "CIP25v2"), and whether a matching asset entry was found.
+// It returns the metadata, the standard ("CIP25v1" or "CIP25v2"), and whether
+// metadata was found. A matched value JSON cannot carry is not found, as the
+// transaction metadata endpoints serve such a value as null.
 func parseCIP25Metadata(
-	label721JSON string,
+	label721CBOR []byte,
 	policyIDHex string,
 	assetName []byte,
 ) (any, string, bool) {
-	if label721JSON == "" {
+	if len(label721CBOR) == 0 {
 		return nil, "", false
 	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(label721JSON), &top); err != nil {
+	decoded, err := lcommon.DecodeMetadatumRaw(label721CBOR)
+	if err != nil {
+		return nil, "", false
+	}
+	topMap, ok := decoded.(lcommon.MetaMap)
+	if !ok {
 		return nil, "", false
 	}
 
-	var standard string
-	switch cip25Version(top["version"]) {
+	policyIDBytes, err := hex.DecodeString(policyIDHex)
+	if err != nil {
+		return nil, "", false
+	}
+	assetNameHex := hex.EncodeToString(assetName)
+
+	// Blockfrost's selection: v1 reads the text policy key and the UTF-8
+	// asset name, then the hex asset name as text; v2 reads the byte-string
+	// keys, then the v1 text keys with no standard.
+	var (
+		value    lcommon.TransactionMetadatum
+		standard string
+	)
+	switch cip25LabelVersion(topMap) {
 	case 1:
+		policy, ok := cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
+		if !ok {
+			return nil, "", false
+		}
+		if v, ok := cip25Value(policy, lcommon.MetaText{Value: string(assetName)}); ok {
+			value = v
+		} else if v, ok := cip25Value(policy, lcommon.MetaText{Value: assetNameHex}); ok &&
+			cip25Truthy(v) {
+			value = v
+		} else {
+			return nil, "", false
+		}
 		standard = onchainMetadataStandardCIP25v1
 	case 2:
-		standard = onchainMetadataStandardCIP25v2
+		if policy, ok := cip25MapValue(topMap, lcommon.MetaBytes{Value: policyIDBytes}); ok {
+			if v, ok := cip25Value(policy, lcommon.MetaBytes{Value: assetName}); ok &&
+				cip25Truthy(v) {
+				value = v
+				standard = onchainMetadataStandardCIP25v2
+				break
+			}
+		}
+		policy, ok := cip25MapValue(topMap, lcommon.MetaText{Value: policyIDHex})
+		if !ok {
+			return nil, "", false
+		}
+		v, ok := cip25Value(policy, lcommon.MetaText{Value: string(assetName)})
+		if !ok || !cip25Truthy(v) {
+			return nil, "", false
+		}
+		value = v
 	default:
 		return nil, "", false
 	}
-
-	policyRaw, ok := top[policyIDHex]
-	if !ok {
-		return nil, "", false
-	}
-	var byAsset map[string]json.RawMessage
-	if err := json.Unmarshal(policyRaw, &byAsset); err != nil {
-		return nil, "", false
-	}
-
-	// v2 asset-name keys are byte strings (rendered as hex); v1 keys are the
-	// UTF-8 asset name.
-	key := string(assetName)
-	if standard == onchainMetadataStandardCIP25v2 {
-		key = hex.EncodeToString(assetName)
-	}
-	raw, ok := byAsset[key]
-	if !ok {
+	jsonValue, err := labelcodec.MetadatumJSON(value)
+	if err != nil {
 		return nil, "", false
 	}
 	var metadata any
-	if err := json.Unmarshal(raw, &metadata); err != nil {
+	if err := json.Unmarshal([]byte(jsonValue), &metadata); err != nil {
 		return nil, "", false
 	}
 	return metadata, standard, true
+}
+
+// cip25Value returns the value under a text or byte-string key; a key of the
+// other type with the same content does not match.
+func cip25Value(
+	m lcommon.MetaMap,
+	key lcommon.TransactionMetadatum,
+) (lcommon.TransactionMetadatum, bool) {
+	for _, pair := range m.Pairs {
+		switch k := pair.Key.(type) {
+		case lcommon.MetaText:
+			if want, ok := key.(lcommon.MetaText); ok && k.Value == want.Value {
+				return pair.Value, true
+			}
+		case lcommon.MetaBytes:
+			if want, ok := key.(lcommon.MetaBytes); ok &&
+				bytes.Equal(k.Value, want.Value) {
+				return pair.Value, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func cip25MapValue(
+	m lcommon.MetaMap,
+	key lcommon.TransactionMetadatum,
+) (lcommon.MetaMap, bool) {
+	v, ok := cip25Value(m, key)
+	if !ok {
+		return lcommon.MetaMap{}, false
+	}
+	inner, ok := v.(lcommon.MetaMap)
+	return inner, ok
+}
+
+// cip25LabelVersion reads the label's "version" through its JSON form, as
+// Blockfrost reads it, for cip25Version.
+func cip25LabelVersion(label lcommon.MetaMap) float64 {
+	v, ok := cip25Value(label, lcommon.MetaText{Value: "version"})
+	if !ok {
+		return cip25Version(nil)
+	}
+	raw, err := labelcodec.MetadatumJSON(v)
+	if err != nil {
+		return 0
+	}
+	return cip25Version(json.RawMessage(raw))
+}
+
+func cip25Truthy(v lcommon.TransactionMetadatum) bool {
+	switch m := v.(type) {
+	case lcommon.MetaInt:
+		return m.Value != nil && m.Value.Sign() != 0
+	case lcommon.MetaText:
+		return m.Value != ""
+	default:
+		return true
+	}
 }
 
 // cip25Version reads a CIP-25 "version" value as Blockfrost's

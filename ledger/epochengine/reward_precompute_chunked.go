@@ -606,6 +606,11 @@ func (e *Engine) StakeRewardPrecomputeChunksInTxn(ctx context.Context,
 	// A degenerate round has no per-pool results and nothing to split: Pass 1
 	// already returned the whole available pot to reserves.
 	if round.Totals.Degenerate {
+		if err := e.saveDegenerateZeroLeaderOutputs(
+			ctx, txn, round,
+		); err != nil {
+			return false, err
+		}
 		if err := e.finishStakeRewardPrecomputeLocked(
 			ldb, txn, round, cursor,
 		); err != nil {
@@ -812,7 +817,11 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		)...)
 		accountOutputs = append(accountOutputs, rewardAccountOutputs(
 			round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
-			res.Rewards,
+			append(res.Rewards, zeroLeaderRewards(
+				[]rewards.Pool{pool},
+				[]rewards.PoolReward{poolReward},
+				round.Params,
+			)...),
 		)...)
 		cursor.LastPoolKeyHash = hex.EncodeToString(input.PoolKeyHash)
 		cursor.EffectiveRewards, err = addRewardTotalChecked(
@@ -877,6 +886,87 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 	}
 
 	return endIndex, nil
+}
+
+// saveDegenerateZeroLeaderOutputs saves the zero leader rewards of a round
+// with nothing to distribute, whose pools Pass 2 never visits: one for every
+// pool that made a block, decided as stakeRewardPrecomputeChunk decides a
+// leader reward. Each row has amount zero, so no cursor total changes.
+func (e *Engine) saveDegenerateZeroLeaderOutputs(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	round *StakeRewardPrecomputeRound,
+) error {
+	if !round.Params.SupportsPerPoolMemberRewards() {
+		return nil
+	}
+	var producers []*models.RewardPoolInput
+	for _, input := range round.PoolInputs {
+		if round.BlockCounts[string(input.PoolKeyHash)] > 0 {
+			producers = append(producers, input)
+		}
+	}
+	if len(producers) == 0 {
+		return nil
+	}
+	ldb := e.ledgerDB()
+	activeAccounts, err := rewardActiveAccounts(ctx,
+		ldb, txn, producers, nil,
+	)
+	if err != nil {
+		return err
+	}
+	prefilterAccounts, err := RewardPrefilterAccounts(
+		ldb, txn, producers, nil,
+		round.PrefilterSlot, round.Params.RequiresRewardPrefilter(),
+		activeAccounts,
+	)
+	if err != nil {
+		return err
+	}
+	pools := make([]rewards.Pool, 0, len(producers))
+	for _, input := range producers {
+		pool, err := rewardPoolFromInput(
+			input, nil, activeAccounts, prefilterAccounts,
+			round.BlockCounts[string(input.PoolKeyHash)], round.TotalBlocks,
+		)
+		if err != nil {
+			return fmt.Errorf("build pool for zero leader reward: %w", err)
+		}
+		pools = append(pools, pool)
+	}
+	outputs := rewardAccountOutputs(
+		round.Epochs.Snapshot, round.CapturedSlot, round.BoundarySlot,
+		zeroLeaderRewards(pools, nil, round.Params),
+	)
+	if len(outputs) == 0 {
+		return nil
+	}
+	if e.config.DelegatorInactivityEnabled {
+		guarded, err := e.GuardedExpiredRewardCredentials(ctx,
+			txn,
+			&StakeRewardApplication{
+				AccountOutputs:       outputs,
+				Epochs:               round.Epochs,
+				SnapshotCapturedSlot: round.RewardSnapshot.CapturedSlot,
+			},
+		)
+		if err != nil {
+			return fmt.Errorf(
+				"resolve reward-credential guard for zero leader rewards: %w",
+				err,
+			)
+		}
+		for _, output := range outputs {
+			_, output.Guarded = guarded[models.NewStakeCredentialRef(
+				output.CredentialTag, output.StakingKey,
+			).MapKey()]
+		}
+	}
+	if err := ldb.SaveRewardAccountOutputs(outputs, txn); err != nil {
+		return fmt.Errorf("save zero leader reward outputs: %w", err)
+	}
+	return nil
 }
 
 // finishStakeRewardPrecomputeLocked runs once, when the last chunk of a

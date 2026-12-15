@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 )
 
 // CoreCopyCompleteKey is written after the consensus namespace holds every
@@ -61,10 +63,13 @@ var coreCopyAPITables = []string{
 }
 
 // coreCopyFixedExclusions are tables a consensus copy never carries: the
-// destination's own migration bookkeeping. Every other table of the schema
+// destination's own migration bookkeeping,
+// including the MySQL migration lock secret. Every other table of the schema
 // that is not API-only is copied, so a table a later release adds reaches the
 // consensus namespace by default.
-var coreCopyFixedExclusions = []string{"schema_migrations"}
+var coreCopyFixedExclusions = []string{
+	"schema_migrations", migrations.LockTableName,
+}
 
 type coreCopyCursor struct {
 	After string `json:"after"`

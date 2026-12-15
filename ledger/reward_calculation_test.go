@@ -2999,10 +2999,22 @@ func TestPrecomputedStakeRewardsFinalEligibilityDoesNotMergeCredentialTags(
 		nil,
 	)
 	require.NoError(t, err)
-	require.Len(t, accountOutputs, 1)
-	require.Equal(t, uint8(1), accountOutputs[0].CredentialTag)
-	require.Equal(t, sharedStakeHash, accountOutputs[0].StakingKey)
-	require.False(t, accountOutputs[0].Spendable)
+	// The pool made blocks with cost and margin zero, so its leader reward
+	// is a zero row beside the member reward.
+	require.Len(t, accountOutputs, 2)
+	var member *models.RewardAccountOutput
+	for _, output := range accountOutputs {
+		if output.RewardType == string(rewards.RewardTypeLeader) {
+			require.Equal(t, rewardCalcHash(0x5a), output.StakingKey)
+			require.Zero(t, uint64(output.Amount))
+			continue
+		}
+		member = output
+	}
+	require.NotNil(t, member)
+	require.Equal(t, uint8(1), member.CredentialTag)
+	require.Equal(t, sharedStakeHash, member.StakingKey)
+	require.False(t, member.Spendable)
 
 	poolOutputs, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
 	require.NoError(t, err)

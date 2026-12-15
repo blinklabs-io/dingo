@@ -249,22 +249,24 @@ func TestYieldWaitDeadlineStaysInsideTheSlot(t *testing.T) {
 
 	t.Run("slot longer than the retry margin", func(t *testing.T) {
 		t.Parallel()
-		end := time.Now().Add(time.Second)
+		end := retryTestNow.Add(time.Second)
 		f := &BlockForger{
 			slotClock:                 &retryTestSlotClock{currentSlot: 7, slotEnd: end},
 			forgeSelectionRetryMargin: margin,
 		}
+		pinForgeClock(f)
 		require.Equal(t, end.Add(-margin), f.yieldWaitDeadline(7))
 	})
 
 	t.Run("slot shorter than the retry margin", func(t *testing.T) {
 		t.Parallel()
-		before := time.Now()
+		before := retryTestNow
 		end := before.Add(100 * time.Millisecond)
 		f := &BlockForger{
 			slotClock:                 &retryTestSlotClock{currentSlot: 7, slotEnd: end},
 			forgeSelectionRetryMargin: margin,
 		}
+		pinForgeClock(f)
 		deadline := f.yieldWaitDeadline(7)
 		require.True(t, deadline.After(before),
 			"a short slot still waits for the winner")

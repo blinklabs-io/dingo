@@ -2275,7 +2275,13 @@ type LedgerState struct {
 	// can observe a newly committed block before its AfterCommit callback has
 	// reached the ordered lane, publishing Undo before Apply. See
 	// submitBlockApplyDBTxn and rollbackChainAndStateDeferredDepthIf.
-	transactionEventMutex sync.Mutex
+	//
+	// Reward-credit compaction also holds it across each fold transaction,
+	// which writes account rows a block's transaction can write. A holder
+	// may wait for rewardPrecomputeWriteMu; nothing holding that waits for
+	// this. See lockRewardCreditFold, whose wait for it ends when the ledger
+	// begins to close.
+	transactionEventMutex closeAwareMutex
 	// untickedClosure holds unpublished Apply events until its certifying RB
 	// commits. Guarded by the LedgerState lock.
 	untickedClosure *pendingLeiosClosure
@@ -15467,6 +15473,21 @@ func (ls *LedgerState) TransactionByHash(ctx context.Context,
 	hash []byte,
 ) (*models.Transaction, error) {
 	return ls.ledgerDB().GetTransactionByHash(ctx, hash, nil)
+}
+
+// TransactionByHashAtTip returns a transaction location and the tip of the
+// snapshot searched. If the transaction is absent, the location is nil.
+func (ls *LedgerState) TransactionByHashAtTip(
+	ctx context.Context,
+	hash []byte,
+) (*models.Transaction, ochainsync.Tip, error) {
+	var tx *models.Transaction
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		tx, err = ls.ledgerDB().GetTransactionByHash(ctx, hash, txn)
+		return err
+	})
+	return tx, tip, err
 }
 
 // ImportedLedgerStateBoundarySlot returns the slot of the ledger state this

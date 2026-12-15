@@ -16,9 +16,11 @@ package sqlstore
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"strconv"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -310,6 +312,45 @@ ORDER BY slot ` + dir + `, tx_index ` + dir + `, id ` + dir
 		return nil, fmt.Errorf("get asset mint burn history: %w", err)
 	}
 	return ret, nil
+}
+
+// GetAssetLatestMintTxWithMetadataLabel implements metadata.MetadataStore.
+// quantity is a signed decimal string, so a mint is a value that is neither
+// negative nor zero.
+func (s *Store) GetAssetLatestMintTxWithMetadataLabel(
+	policyID lcommon.Blake2b224,
+	assetName []byte,
+	label uint64,
+	txn types.Txn,
+) ([]byte, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	var hash []byte
+	err = db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(`
+SELECT amb.tx_hash
+FROM asset_mint_burn AS amb
+JOIN "transaction" AS t ON t.hash = amb.tx_hash
+JOIN transaction_metadata_label AS ml
+  ON ml.transaction_id = t.id AND ml.label = ?
+WHERE amb.policy_id = ? AND amb.name = ?
+  AND amb.quantity NOT LIKE '-%' AND amb.quantity <> '0'
+ORDER BY amb.slot DESC, amb.tx_index DESC, amb.id DESC
+LIMIT 1`),
+		strconv.FormatUint(label, 10),
+		policyID[:],
+		nonNilName(assetName),
+	).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get asset latest mint tx with label: %w", err)
+	}
+	return hash, nil
 }
 
 // CountAssetMintBurnHistory implements metadata.MetadataStore.
