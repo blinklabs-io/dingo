@@ -460,3 +460,101 @@ func TestFoldRewardCreditsStatementsDoNotGrowWithCredentials(t *testing.T) {
 	require.Equal(t, small, large,
 		"statements to fold 20 and 80 credentials")
 }
+
+// TestFoldReadsAgainAfterTransactionState requires a credit to read the rows
+// itself when a savepoint statement, or a call that only queues work in a
+// batch accumulator bound to the transaction, ran after the claim: a rollback
+// to the savepoint, or the accumulator's next flush or read barrier, may
+// write the rows the claim read.
+func TestFoldReadsAgainAfterTransactionState(t *testing.T) {
+	t.Parallel()
+	for name, between := range map[string]func(*testing.T, *Store, types.Txn){
+		"savepoint": func(t *testing.T, _ *Store, txn types.Txn) {
+			require.NoError(t, txn.(*sqlTxn).SavePoint("fold_between"))
+		},
+		"queued nonce": func(t *testing.T, store *Store, txn types.Txn) {
+			require.NoError(t, store.QueueBlockNonce(
+				models.BlockNonce{Hash: bytesRepeat(0xab, 32), Slot: 1},
+				store.NewBatchAccumulator(), txn,
+			))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store, recorder := newRecordingSQLiteStore(t)
+			seedFoldFixture(t, store, 40)
+			mark := len(recorder.executions())
+			txn := store.Transaction(context.Background())
+			defer func() { _ = txn.Rollback() }()
+			claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, txn)
+			require.NoError(t, err)
+			require.NotEmpty(t, claimed)
+			between(t, store, txn)
+			require.NoError(t, store.AddAccountRewardsByCredential(
+				foldCredits(claimed), txn,
+			))
+			accounts, liveStake := foldReadCounts(recorder, mark)
+			require.Equal(t, 2, accounts, "account reads: claim and credit")
+			require.Equal(t, 2, liveStake, "live stake reads: claim and credit")
+		})
+	}
+}
+
+// TestFoldCreditAcrossBatchesSeesEarlierBatch credits one claimed credential
+// in two of the credit's batches. The second batch must start from the
+// balance and live stake row the first one wrote, not from the claim's reads.
+func TestFoldCreditAcrossBatchesSeesEarlierBatch(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	seedFoldFixture(t, store, 40)
+	txn := store.Transaction(context.Background())
+	claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, txn)
+	require.NoError(t, err)
+	require.NotEmpty(t, claimed)
+	credits := foldCredits(claimed)
+	target := credits[0]
+	batch := min(
+		maxRewardCreditBatchSize,
+		store.dialect.ParameterLimit()/rewardCreditJournalInsertArgsPerRow,
+	)
+	for i := 0; len(credits) <= batch; i++ {
+		extra := target
+		extra.Amount = 1
+		extra.SourceHash = sha256.New().Sum(fmt.Appendf(nil, "extra-%d", i))
+		credits = append(credits, extra)
+	}
+	want := uint64(0)
+	for _, credit := range credits {
+		if credit.CredentialTag == target.CredentialTag &&
+			bytes.Equal(credit.StakingKey, target.StakingKey) {
+			want += credit.Amount
+		}
+	}
+	require.NoError(t, store.AddAccountRewardsByCredential(credits, txn))
+	require.NoError(t, txn.Commit())
+	var reward string
+	require.NoError(t, store.writeDB.QueryRow(
+		`SELECT reward FROM account WHERE credential_tag = ? AND staking_key = ?`,
+		target.CredentialTag, target.StakingKey,
+	).Scan(&reward))
+	require.Equal(t, fmt.Sprint(want), reward)
+	requirePoolLiveStakeMatchesRows(t, store)
+}
+
+// TestFoldRewardCreditsExecutionsDoNotGrowWithCredentials folds the same
+// round for four times as many credentials and requires the same number of
+// executed statements. Prepared statement texts alone do not show this: a
+// per-credential read padded to the chunk size prepares once.
+func TestFoldRewardCreditsExecutionsDoNotGrowWithCredentials(t *testing.T) {
+	t.Parallel()
+	count := func(creds int) int {
+		store, recorder := newRecordingSQLiteStore(t)
+		seedFoldFixture(t, store, creds)
+		mark := len(recorder.executions())
+		require.Equal(t, 1, foldRound(t, store, 1_000, true))
+		return len(recorder.executions()) - mark
+	}
+	small, large := count(20), count(80)
+	require.Equal(t, small, large,
+		"statements executed to fold 20 and 80 credentials")
+}

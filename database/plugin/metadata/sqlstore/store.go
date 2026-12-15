@@ -1297,8 +1297,12 @@ type sqlTxn struct {
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
 
-	// calls counts the store calls and savepoint statements issued on this
-	// transaction; foldReads and foldReadsAt are explained at stashFoldReads.
+	// calls counts every store call that can change what this transaction
+	// reads: each dbFromTxn, each savepoint statement, and each accumulator
+	// binding or overlay installation. A path that issues a statement on tx
+	// or queues work for it must count here too, or a credit may reuse a
+	// claim's stale reads; foldReads and foldReadsAt are explained at
+	// stashFoldReads.
 	calls       uint64
 	foldReads   *foldReads
 	foldReadsAt uint64
@@ -1451,6 +1455,10 @@ func (t *sqlTxn) bindBatch(accumulator *transactionBatchAccumulator) error {
 	if t.finished {
 		return types.ErrNilTxn
 	}
+	// Every call that queues work in an accumulator binds it first. The
+	// queued work reaches the database at a later flush or read barrier, not
+	// through dbFromTxn, so the binding counts as a call on txn.
+	t.calls++
 	if t.batchBefore == nil {
 		t.batchBefore = make(
 			map[*transactionBatchAccumulator]transactionBatchCheckpoint,
@@ -1471,6 +1479,7 @@ func (t *sqlTxn) setOverlayAccumulator(
 ) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.calls++
 	t.overlayAccumulator = accumulator
 }
 

@@ -91,9 +91,17 @@ func (r *foldReads) takePrior(key string) (prior *foldPrior, read bool) {
 
 // stashFoldReads keeps reads on txn for the next store call on it. A claim
 // stashes what it read; takeFoldReads hands it to a credit only when that
-// credit is the very next call, because any other call, or a savepoint
-// statement, may have written the rows reads describes. A transaction that is
-// not a store transaction keeps nothing.
+// credit is the very next call, because any other call may have written the
+// rows reads describes. A transaction that is not a store transaction keeps
+// nothing.
+//
+// The guard is sqlTxn.calls, so the stash is sound only while every way of
+// changing what txn reads is counted there: dbFromTxn, execSavepoint,
+// bindBatch and setOverlayAccumulator. A rollback to a savepoint, a queued
+// accumulator write that a later read barrier flushes, and a write from any
+// other store method all pass through one of them. Writes by another
+// transaction are outside the guard: neither the claim's reads nor the
+// credit's take a row lock on account or reward_live_stake.
 func (s *Store) stashFoldReads(txn types.Txn, reads *foldReads) {
 	t, ok := txn.(*sqlTxn)
 	if !ok || t.owner != s {
