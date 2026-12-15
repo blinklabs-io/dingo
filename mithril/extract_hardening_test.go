@@ -1284,8 +1284,9 @@ func TestLedgerDir(t *testing.T) {
 		require.NoError(t, os.WriteFile(
 			filepath.Join(dir, "theirs"), []byte("theirs"), 0o640,
 		))
-		// Relative, so the link stays inside the tree: os.Root follows such a
-		// link, which only the verified open refuses.
+		// Relative, so the link stays inside the tree and os.Root would
+		// follow it. The slot enumeration refuses it, because ReadDir reports
+		// the entry as a symlink rather than a state file.
 		requireSymlinkSupport(t,
 			filepath.Join("..", "theirs"), filepath.Join(dir, "ledger", "42"),
 		)
