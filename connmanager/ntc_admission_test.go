@@ -610,37 +610,50 @@ func TestTrustedLocalNtCIdleTimeoutDisabledKeepsIdleClient(t *testing.T) {
 
 	connectNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	var activity *trustedNtCActivity
 	require.Eventually(t, func() bool {
 		manager.trustedNtCActivityMutex.Lock()
 		defer manager.trustedNtCActivityMutex.Unlock()
 		if len(manager.trustedNtCActivities) != 1 {
 			return false
 		}
-		for _, activity := range manager.trustedNtCActivities {
-			activity.mu.Lock()
-			conn := activity.conn
-			timeout := activity.timeout
-			activity.mu.Unlock()
-			if conn == nil {
-				return false
+		for _, candidate := range manager.trustedNtCActivities {
+			candidate.mu.Lock()
+			attached := candidate.conn != nil
+			candidate.mu.Unlock()
+			if attached {
+				activity = candidate
 			}
-			conn.mu.Lock()
-			capped := !conn.deadline.IsZero()
-			conn.mu.Unlock()
-			return timeout == 0 && !capped
+			return attached
 		}
 		return false
 	}, testutil.AsyncWait, 5*time.Millisecond,
-		"trusted NtC activity registered with an idle timeout or read deadline cap")
-	// The idle client stays admitted for the whole window. Only a close
-	// arriving inside it can fail this, so load makes it more lenient, not
-	// flakier.
-	testutil.RequireNever(t, func() bool {
+		"trusted NtC activity was not registered")
+
+	// An idle close is a read deadline cap on the bearer, re-evaluated on
+	// every activity transition. Drive those transitions and require the cap
+	// to stay unset, instead of waiting out a window for a close.
+	requireNoIdleCap := func(stage string) {
+		t.Helper()
+		activity.mu.Lock()
+		conn := activity.conn
+		timeout := activity.timeout
+		activity.mu.Unlock()
+		conn.mu.Lock()
+		capped := !conn.deadline.IsZero()
+		conn.mu.Unlock()
+		require.Zero(t, timeout, "%s: idle timeout armed", stage)
+		require.False(t, capped, "%s: read deadline cap armed", stage)
 		manager.ntcAdmissionMutex.Lock()
-		defer manager.ntcAdmissionMutex.Unlock()
-		return manager.trustedLocalNtCCount != 1
-	}, 300*time.Millisecond, 5*time.Millisecond,
-		"idle trusted NtC client was closed with the idle timeout disabled")
+		trusted := manager.trustedLocalNtCCount
+		manager.ntcAdmissionMutex.Unlock()
+		require.Equal(t, 1, trusted, "%s: idle client was closed", stage)
+	}
+	requireNoIdleCap("registered")
+	activity.begin(0).end(false)
+	requireNoIdleCap("after request completes")
+	activity.readProgress()
+	requireNoIdleCap("after read progress")
 }
 
 // TestNtCAdmissionLimitsBoundRemoteFlood pins the admission boundary an

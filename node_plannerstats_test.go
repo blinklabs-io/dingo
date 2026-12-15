@@ -111,8 +111,8 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 				entered: make(chan error, 1), release: make(chan struct{}),
 				inspect: func() error {
 					client := testutil.NewHTTPClient(t)
-					// Shorter than the guard wait below, so a hung probe
-					// reports its own failure.
+					// Failure bound only: a hung probe fails here before the
+					// guard wait below expires.
 					client.Timeout = testutil.AsyncWait / 4
 					req, err := http.NewRequestWithContext(t.Context(),
 						http.MethodGet,
