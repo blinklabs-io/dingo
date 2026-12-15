@@ -236,7 +236,7 @@ func ensureDB(
 		BlobPlugin:     cfg.Plugins.Storage.Blob.Provider,
 		MetadataPlugin: cfg.Plugins.Storage.Metadata.Provider,
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
-			nil, cfg.CardanoConfig, cfg.Network,
+			nodeCfg, cfg.CardanoConfig, cfg.Network,
 		),
 	}
 	// A blob-only copy resolves no node config and so has no chunk geometry
@@ -521,11 +521,6 @@ func LoadWithDB(
 				"for its download cache",
 		)
 	}
-	// Derive default config path from cfg.Network when cfg.CardanoConfig is empty
-	network := cfg.Network
-	if cfg.CardanoConfig == "" && network == "" {
-		network = "preview"
-	}
 	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
 		return err
@@ -536,13 +531,14 @@ func LoadWithDB(
 		if shelleyGenesis := nodeCfg.ShelleyGenesis(); shelleyGenesis != nil {
 			genesisNetworkMagic = shelleyGenesis.NetworkMagic
 		}
-		if network == "" && cfg.NetworkMagic == 0 && genesisNetworkMagic == 0 {
+		if cfg.Network == "" && cfg.NetworkMagic == 0 &&
+			genesisNetworkMagic == 0 {
 			return errors.New(
 				"fullPotRewardsEnabled requires a resolvable network identity",
 			)
 		}
 		if networkName, ok := config.FullPotRewardsStandardNetwork(
-			network,
+			cfg.Network,
 			cfg.NetworkMagic,
 		); ok {
 			return fmt.Errorf(

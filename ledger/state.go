@@ -15469,6 +15469,21 @@ func (ls *LedgerState) TransactionByHash(ctx context.Context,
 	return ls.ledgerDB().GetTransactionByHash(ctx, hash, nil)
 }
 
+// TransactionByHashAtTip returns a transaction location and the tip of the
+// snapshot searched. If the transaction is absent, the location is nil.
+func (ls *LedgerState) TransactionByHashAtTip(
+	ctx context.Context,
+	hash []byte,
+) (*models.Transaction, ochainsync.Tip, error) {
+	var tx *models.Transaction
+	tip, err := ls.readLiveAtTip(ctx, func(txn ledgerdb.Txn) error {
+		var err error
+		tx, err = ls.ledgerDB().GetTransactionByHash(ctx, hash, txn)
+		return err
+	})
+	return tx, tip, err
+}
+
 // ImportedLedgerStateBoundarySlot returns the slot of the ledger state this
 // ledger was loaded from without replaying the blocks at or below it, or 0
 // when it replayed from genesis. The ledger applied no block at or below the
