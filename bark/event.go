@@ -87,7 +87,8 @@ type eventHub struct {
 	// event. Its client learns that position only from the ready response;
 	// if the stream drops before the client reads it, the reconnect again
 	// carries no cursor and must resume here rather than at the new head.
-	// It never holds more entries than the ring has slots.
+	// It never holds more entries than the ring has slots: a full map evicts
+	// its lowest position, and the evicted id rejoins at the head instead.
 	joinedAt map[string]uint64
 }
 
