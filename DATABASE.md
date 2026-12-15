@@ -6959,17 +6959,18 @@ retirement and expiry) is unchanged and still calls the original full-scan
 A batch accumulator (`SetTransactionBatched`) writes each transaction's
 `utxo` rows immediately but queues its stake delta until
 `FlushBatchStakeDeltas` or `FlushBatch`, so between the two the `utxo` table is
-ahead of the stored running total by exactly the queued delta. A full-scan
-refresh that runs in that window -- a non-zero reward withdrawal
-(`applyTransactionWithdrawals`) or a direct reward credit
-(`AddAccountRewardByCredential`) -- therefore stores the scanned total less
-the credential's queued delta (`refreshRewardLiveStakeAggregateNetOfPending`),
-summed over the accumulators bound to the write transaction and the
-accumulator of the write itself. A pending reward-round fold
-(`AddAccountRewardsByCredential`) moves no UTxO, so it keeps a credential's
-stored running total, which already excludes the queued delta, and rescans
-only a credential that has none (`refreshRewardLiveStakeAfterCredit`). A
-batch of up to 200 credits writes its account balances with one `UPDATE`,
+ahead of the stored running total by exactly the queued delta. A reward
+withdrawal or pending reward-round fold moves no UTxO. It keeps the stored
+running total, which already excludes the queued delta, and rescans only a
+credential that has none (`refreshRewardLiveStakeAfterRewardChange`). Before
+trusting the stored total, the batch overlay writes ended blocks' deltas;
+current-block deltas remain queued. A required scan stores its result less
+the credential's queued delta, summed over the accumulators bound to the
+write transaction and the accumulator of the write itself. Direct reward
+credits (`AddAccountRewardByCredential`) retain that full-scan path
+(`refreshRewardLiveStakeAggregateNetOfPending`).
+
+A batch of up to 200 credits writes its account balances with one `UPDATE`,
 reads the stored rows with one `SELECT` per credential tag, and upserts the
 rows of credentials that have a total as multi-row inserts, so its statement
 count does not grow with its accounts (`applyRewardCreditUpdates`). The flush then adds the delta once, and the
