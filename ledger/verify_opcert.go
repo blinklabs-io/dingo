@@ -18,9 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/dingo/internal/issuer"
-	"github.com/blinklabs-io/gouroboros/pqcrypto"
 
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
@@ -31,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 )
 
 // LeiosAnnouncementOCINStaleness reports whether an otherwise-valid dangling

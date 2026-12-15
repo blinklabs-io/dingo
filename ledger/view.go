@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"log/slog"
 	"math"
 	"math/big"
@@ -44,6 +43,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	gleios "github.com/blinklabs-io/gouroboros/ledger/leios"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 )
 
 // ErrNilDecodedOutput is returned when a decoded UTxO output is nil.
@@ -3545,5 +3545,7 @@ func (v *LedgerView) PQConfig() *pqcrypto.Config {
 	return v.ls.PQConfig()
 }
 
-var _ lcommon.PQConfigProvider = (*LedgerView)(nil)
-var _ lcommon.PQConfigProvider = (*LedgerState)(nil)
+var (
+	_ lcommon.PQConfigProvider = (*LedgerView)(nil)
+	_ lcommon.PQConfigProvider = (*LedgerState)(nil)
+)

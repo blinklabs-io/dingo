@@ -17,8 +17,6 @@ package dingo
 import (
 	"bytes"
 	"encoding/hex"
-	"github.com/blinklabs-io/dingo/internal/issuer"
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -26,7 +24,9 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"github.com/blinklabs-io/dingo/internal/promutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/prometheus/client_golang/prometheus"
 )
 

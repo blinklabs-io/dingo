@@ -17,7 +17,6 @@ package ledger
 import (
 	"context"
 	"errors"
-	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"runtime"
 	"sync"
 
@@ -25,6 +24,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/crypto/blake2b"
 )

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -353,14 +354,32 @@ func (c *Calculator) CalculateSchedule(
 		return schedule, nil
 	}
 
-	for slot := epochStartSlot; slot < epochEndSlot; slot++ {
-		vrfInput, err := vrfInputForMode(mode, slot, epochNonce)
+	// A post-quantum proof takes hundreds of milliseconds to seconds, so the
+	// slots are proved in parallel; a whole epoch done one slot at a time
+	// would outlast the epoch.
+	var outputs [][]byte
+	if c.PQ.Active() {
+		outputs, err = proveSlotsParallel(
+			prove, mode, epochStartSlot, epochEndSlot, epochNonce,
+		)
 		if err != nil {
-			return nil, fmt.Errorf("check slot %d: %w", slot, err)
+			return nil, err
 		}
-		output, err := prove(vrfInput)
-		if err != nil {
-			return nil, fmt.Errorf("check slot %d: %w", slot, err)
+	}
+
+	for slot := epochStartSlot; slot < epochEndSlot; slot++ {
+		var output []byte
+		if outputs != nil {
+			output = outputs[slot-epochStartSlot]
+		} else {
+			vrfInput, err := vrfInputForMode(mode, slot, epochNonce)
+			if err != nil {
+				return nil, fmt.Errorf("check slot %d: %w", slot, err)
+			}
+			output, err = prove(vrfInput)
+			if err != nil {
+				return nil, fmt.Errorf("check slot %d: %w", slot, err)
+			}
 		}
 		var eligible bool
 		if c.PQ.Active() {
@@ -377,6 +396,40 @@ func (c *Calculator) CalculateSchedule(
 	}
 
 	return schedule, nil
+}
+
+// proveSlotsParallel returns the VRF output of every slot in [start, end),
+// proving across the available CPUs. prove must be safe for concurrent use.
+func proveSlotsParallel(
+	prove func([]byte) ([]byte, error),
+	mode consensus.ConsensusMode,
+	start, end uint64,
+	epochNonce []byte,
+) ([][]byte, error) {
+	outputs := make([][]byte, end-start)
+	errs := make([]error, end-start)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	for slot := start; slot < end; slot++ {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			input, err := vrfInputForMode(mode, slot, epochNonce)
+			if err == nil {
+				outputs[slot-start], err = prove(input)
+			}
+			errs[slot-start] = err
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			return nil, fmt.Errorf("check slot %d: %w", start+uint64(i), err)
+		}
+	}
+	return outputs, nil
 }
 
 // vrfInputForMode constructs the era-correct VRF input bytes for slot
