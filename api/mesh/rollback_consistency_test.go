@@ -242,6 +242,57 @@ func TestMeshSnapshotRefusesBlocksWhileIndexerTipIsOffChain(t *testing.T) {
 	require.ErrorIs(t, byHash, errIndexerTipOffChain)
 }
 
+// A block store that does not pin a read version (GCS, S3) shows a rollback
+// that commits after the first lookup to the later lookups of the same
+// snapshot. Swapping the snapshot's transaction for one opened after the
+// rollback models that live read: the tip check of the first lookup must not
+// vouch for the second.
+func TestMeshSnapshotRechecksIndexerTipOnEachLookup(t *testing.T) {
+	t.Parallel()
+
+	db, _ := newAdapterDatabase(t)
+	ctx := context.Background()
+	for number := uint64(1); number <= 3; number++ {
+		var prev []byte
+		if number > 1 {
+			prev = testHash(byte(0x80 + number - 1))
+		}
+		require.NoError(t, db.BlockCreate(models.Block{
+			Hash: testHash(byte(0x80 + number)), PrevHash: prev,
+			Number: number, Slot: number * 10, Cbor: []byte{byte(number)},
+		}, nil))
+	}
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(30, testHash(0x83)),
+		BlockNumber: 3,
+	}
+	before, _, err := database.NewReadSnapshotContext(ctx, db)
+	require.NoError(t, err)
+	defer before.Release()
+	snap := &meshSnapshot{db: db, txn: before, tip: tip}
+	_, err = snap.BlockByIndex(ctx, 3)
+	require.NoError(t, err, "control: the tip block is served before the rollback")
+
+	old, err := database.BlockByHash(ctx, db, testHash(0x83))
+	require.NoError(t, err)
+	require.NoError(t, db.BlockBlobTxn().Do(func(txn *database.Txn) error {
+		return database.BlockRetireTxn(txn, old)
+	}))
+	require.NoError(t, db.BlockCreate(models.Block{
+		Hash: testHash(0x7c), PrevHash: testHash(0x82),
+		Number: 3, Slot: 25, Cbor: []byte{0x7c},
+	}, nil))
+	after, _, err := database.NewReadSnapshotContext(ctx, db)
+	require.NoError(t, err)
+	defer after.Release()
+	snap.txn = after
+
+	_, err = snap.BlockByIndex(ctx, 3)
+	require.ErrorIs(t, err, errIndexerTipOffChain)
+	_, err = snap.BlockByHash(ctx, testHash(0x7c))
+	require.ErrorIs(t, err, errIndexerTipOffChain)
+}
+
 // A block lookup refused because the IndexerDB has not caught up with a
 // rollback is a retriable condition, not a missing block.
 func TestBlockLookupWhileIndexerTipIsOffChainIsRetriable(t *testing.T) {

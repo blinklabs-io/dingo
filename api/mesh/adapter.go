@@ -79,9 +79,6 @@ type meshSnapshot struct {
 	db  *database.Database
 	txn *database.Txn
 	tip ochainsync.Tip
-	// tipChecked and tipErr cache onIndexerChain's result.
-	tipChecked bool
-	tipErr     error
 }
 
 func (s *meshSnapshot) Tip() ochainsync.Tip { return s.tip }
@@ -93,11 +90,13 @@ func (s *meshSnapshot) Tip() ochainsync.Tip { return s.tip }
 // the IndexerDB tip can name a block of the new chain while the IndexerDB rows
 // still describe the old one. Once the tip is back in the index, every block
 // the index holds at or below it is an ancestor of the tip.
+//
+// A block store transaction on GCS or S3 does not pin a read version, so a
+// rollback can commit between this check and a block read. Callers therefore
+// check after the read: a tip still in the index then proves the block read
+// before it belonged to the tip's chain. The check is not cached for that
+// reason.
 func (s *meshSnapshot) onIndexerChain() error {
-	if s.tipChecked {
-		return s.tipErr
-	}
-	s.tipChecked = true
 	if len(s.tip.Point.Hash) == 0 {
 		return nil
 	}
@@ -105,7 +104,6 @@ func (s *meshSnapshot) onIndexerChain() error {
 	if errors.Is(err, models.ErrBlockNotFound) {
 		err = errIndexerTipOffChain
 	}
-	s.tipErr = err
 	return err
 }
 
@@ -116,12 +114,12 @@ func (s *meshSnapshot) BlockByHash(
 	if err := ctx.Err(); err != nil {
 		return models.Block{}, err
 	}
-	if err := s.onIndexerChain(); err != nil {
-		return models.Block{}, err
-	}
 	block, err := database.BlockByHashTxn(s.txn, hash)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return models.Block{}, cancelErr
+	}
+	if tipErr := s.onIndexerChain(); tipErr != nil {
+		return models.Block{}, tipErr
 	}
 	return block, err
 }
@@ -140,12 +138,12 @@ func (s *meshSnapshot) BlockByIndex(
 	if err := ctx.Err(); err != nil {
 		return models.Block{}, err
 	}
-	if err := s.onIndexerChain(); err != nil {
-		return models.Block{}, err
-	}
 	block, err := database.BlockByNumberTxn(s.txn, height)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return models.Block{}, cancelErr
+	}
+	if tipErr := s.onIndexerChain(); tipErr != nil {
+		return models.Block{}, tipErr
 	}
 	return block, err
 }

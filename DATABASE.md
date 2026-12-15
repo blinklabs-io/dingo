@@ -5628,8 +5628,9 @@ historical `/account/balance` requests report, and reads the rows it pairs with
 it, in one IndexerDB read snapshot; a current-tip balance is scanned from its
 own snapshot and reports that snapshot's tip. The block index is written by the ledger's commits, which that snapshot does not hold
 off, so while a ledger rollback has removed the IndexerDB tip block from the
-block index, Mesh refuses block lookups with a retriable unavailable error
-rather than pair a block of the new chain with rows of the old one. A
+block index, Mesh refuses block lookups with a retriable unavailable error,
+checking the index again after every block read because a GCS or S3 block store
+does not pin a read version, rather than pair a block of the new chain with rows of the old one. A
 Blockfrost route that needs the IndexerDB or ledger tip block answers 503 with
 `Retry-After` while the block store no longer holds it. The UTxO RPC query service reads UTxOs, datums and transactions from the
 IndexerDB and answers `Unavailable` while it is not ready; sync, watch, submit
