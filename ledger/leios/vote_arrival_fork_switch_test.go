@@ -204,6 +204,78 @@ func TestVoteManagerKeepsArrivalAcrossForkSwitch(t *testing.T) {
 		})
 	})
 
+	// Only an authenticated arrival is kept. A time ObserveAnnouncement
+	// supplied carries no proof of the header, so after a discard the
+	// re-admission is timed from the re-admission, even when that time had
+	// undercut the authenticated admission.
+	for _, tc := range discards {
+		t.Run("an unauthenticated arrival is not kept after "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := time.Now()
+				fixture := newCIP164TimingFixture(t, base, 603)
+				rbHash := lcommon.NewBlake2b256([]byte("unauth-kept-rb"))
+				ebHash := lcommon.NewBlake2b256([]byte("unauth-kept-eb"))
+
+				time.Sleep(time.Until(base.Add(300 * time.Millisecond)))
+				fixture.mgr.ObserveAnnouncement(600, rbHash, ebHash)
+				time.Sleep(time.Until(base.Add(1700 * time.Millisecond)))
+				armFromChainHeader(fixture, rbHash, ebHash, 1, time.Now())
+				time.Sleep(time.Until(base.Add(1800 * time.Millisecond)))
+				tc.discard(fixture, rbHash)
+				fixture.mgr.mu.Lock()
+				_, kept := fixture.mgr.announcementArrivals[rbHash]
+				fixture.mgr.mu.Unlock()
+				assert.False(t, kept, "no stamp from an unauthenticated time")
+				time.Sleep(time.Until(base.Add(1900 * time.Millisecond)))
+				armFromChainHeader(fixture, rbHash, ebHash, 3, time.Now())
+				assert.Equal(
+					t, voteNotEmittedLateHeader,
+					announcementReadiness(t, fixture, rbHash),
+				)
+			})
+		})
+	}
+
+	// An authenticated report that lowers an announcement armed through
+	// ObserveAnnouncement makes its arrival an authenticated one, which is
+	// kept.
+	t.Run("an authenticated report lowering an unauthenticated arming is kept", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("auth-lowered-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("auth-lowered-eb"))
+
+			time.Sleep(time.Until(base.Add(500 * time.Millisecond)))
+			fixture.mgr.ObserveAnnouncement(600, rbHash, ebHash)
+			fixture.mgr.ObserveAnnouncementArrival(
+				600, rbHash, ebHash, base.Add(300*time.Millisecond),
+			)
+			discards[0].discard(fixture, rbHash)
+			time.Sleep(time.Until(base.Add(1900 * time.Millisecond)))
+			armFromChainHeader(fixture, rbHash, ebHash, 3, time.Now())
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
+		})
+	})
+
+	t.Run("an authenticated stamp consumed by an unauthenticated arming is kept", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			base := time.Now()
+			fixture := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("auth-consumed-rb"))
+			ebHash := lcommon.NewBlake2b256([]byte("auth-consumed-eb"))
+
+			time.Sleep(time.Until(base.Add(300 * time.Millisecond)))
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, time.Now())
+			time.Sleep(time.Until(base.Add(500 * time.Millisecond)))
+			fixture.mgr.ObserveAnnouncement(600, rbHash, ebHash)
+			discards[0].discard(fixture, rbHash)
+			time.Sleep(time.Until(base.Add(1900 * time.Millisecond)))
+			armFromChainHeader(fixture, rbHash, ebHash, 3, time.Now())
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
+		})
+	})
+
 	t.Run("kept arrivals are bounded", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			base := time.Now()

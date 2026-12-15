@@ -193,10 +193,6 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 		})
 	})
 
-	// The stamp is consumed when the chain arms the announcement, so a
-	// header invalidation drops the arrival time with the announcement, as
-	// it does for one armed from chainsync alone: a re-admission is timed
-	// from its own admission.
 	// A discarded header was authenticated when it arrived, so its
 	// re-admission keeps that arrival (blinklabs-io/dingo#7787).
 	t.Run("a header invalidation keeps the consumed arrival", func(t *testing.T) {

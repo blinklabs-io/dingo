@@ -437,6 +437,13 @@ type announcementRecord struct {
 	ebHash    lcommon.Blake2b256
 	seenAt    time.Time
 	arrivedAt time.Time
+	// arrivalAuthenticated is whether arrivedAt is the arrival of a header
+	// whose cryptography this node verified: chain header admission, block
+	// application, or an authenticated arrival stamp. It is false for a time
+	// ObserveAnnouncement supplied, which carries no proof of the header.
+	// Only an authenticated arrival outlives a discard; see
+	// retainDiscardedArrivalLocked.
+	arrivalAuthenticated bool
 	// headerSeq is the chain-mutation sequence number of the header
 	// admission that armed this announcement, or zero when it was armed
 	// from the apply-path backstop rather than the ordered header stream.
@@ -4299,6 +4306,7 @@ func (m *VoteManager) ObserveAnnouncementArrival(
 		if record.slot == slot && record.ebHash == ebHash &&
 			arrivedAt.Before(record.arrivedAt) {
 			record.arrivedAt = arrivedAt
+			record.arrivalAuthenticated = true
 			m.announcements[rbHash] = record
 		}
 		return
@@ -4326,21 +4334,23 @@ func (m *VoteManager) ObserveAnnouncementArrival(
 // This matches the Haskell node, where the L_hdr check (AnnouncedLate) reads
 // the announcement's age at first acceptance (Leios/AnnounceState.hs
 // acceptedAnnouncementAge), and the accepted set is pruned only at the
-// immutable tip, so a fork switch does not restart it. Every armed
-// announcement came from an authenticated header (handleChainHeaderAnnouncement,
-// handleChainBlock), and no discard reason says the header was not, so the
-// kept time stays an authenticated one. It only times the same header's own
-// endorser block, and expires with voteStoreTTL and is bounded like any other
-// stamp. Arming consumed any earlier stamp into record.arrivedAt, and a report
-// for an armed header lowers the record in place, so the record's time is the
-// earliest known one.
+// immutable tip, so a fork switch does not restart it; that set only ever
+// holds validated announcements. Only an authenticated arrival is kept
+// (record.arrivalAuthenticated): a time ObserveAnnouncement supplied proves
+// nothing about the header and is dropped with the announcement, so a
+// re-admission is then timed from the re-admission. No discard reason says
+// the header was unauthentic, so a kept time stays an authenticated one. It
+// only times the same header's own endorser block, and expires with
+// voteStoreTTL and is bounded like any other stamp. Arming consumed any
+// earlier stamp into record.arrivedAt, and a report for an armed header lowers
+// the record in place, so the record's time is the earliest known one.
 //
 // Callers must hold m.mu.
 func (m *VoteManager) retainDiscardedArrivalLocked(
 	rbHash lcommon.Blake2b256,
 	record announcementRecord,
 ) {
-	if record.arrivedAt.IsZero() {
+	if record.arrivedAt.IsZero() || !record.arrivalAuthenticated {
 		return
 	}
 	if _, ok := m.announcementArrivals[rbHash]; !ok &&
@@ -4356,7 +4366,9 @@ func (m *VoteManager) retainDiscardedArrivalLocked(
 
 // observeAnnouncement is ObserveAnnouncement with the chain-mutation sequence
 // number of the header admission that produced it. headerSeq is zero for
-// announcements that did not come from the ordered header stream.
+// announcements that did not come from the ordered header stream. Like
+// ObserveAnnouncement it carries no proof of the header, so arrivedAt is not
+// an authenticated arrival.
 func (m *VoteManager) observeAnnouncement(
 	slot uint64,
 	rbHash lcommon.Blake2b256,
@@ -4364,13 +4376,16 @@ func (m *VoteManager) observeAnnouncement(
 	headerSeq uint64,
 	arrivedAt time.Time,
 ) {
-	m.observeIssuedAnnouncement(
+	m.armAnnouncement(
 		slot, rbHash, ebHash, lcommon.PoolKeyHash{}, headerSeq, arrivedAt,
+		false,
 	)
 }
 
-// observeIssuedAnnouncement is observeAnnouncement with the announcing
-// header's issuer, which RB equivocation detection keys on.
+// observeIssuedAnnouncement arms an announcement from a header whose
+// cryptography the chain verified (header admission, block application), with
+// the header's issuer, which RB equivocation detection keys on. arrivedAt is
+// an authenticated arrival.
 func (m *VoteManager) observeIssuedAnnouncement(
 	slot uint64,
 	rbHash lcommon.Blake2b256,
@@ -4378,6 +4393,23 @@ func (m *VoteManager) observeIssuedAnnouncement(
 	issuer lcommon.PoolKeyHash,
 	headerSeq uint64,
 	arrivedAt time.Time,
+) {
+	m.armAnnouncement(
+		slot, rbHash, ebHash, issuer, headerSeq, arrivedAt, true,
+	)
+}
+
+// armAnnouncement arms the announcement; authenticated says whether
+// arrivedAt is the arrival of a crypto-verified header (see
+// announcementRecord.arrivalAuthenticated).
+func (m *VoteManager) armAnnouncement(
+	slot uint64,
+	rbHash lcommon.Blake2b256,
+	ebHash lcommon.Blake2b256,
+	issuer lcommon.PoolKeyHash,
+	headerSeq uint64,
+	arrivedAt time.Time,
+	authenticated bool,
 ) {
 	m.recordLatestRb(slot, rbHash, issuer, headerSeq)
 	epoch, err := m.epochProvider.EpochForSlot(slot)
@@ -4397,6 +4429,7 @@ func (m *VoteManager) observeIssuedAnnouncement(
 	record := announcementRecord{
 		slot: slot, epoch: epoch, issuer: issuer, ebHash: ebHash,
 		seenAt: seenAt, arrivedAt: arrivedAt, headerSeq: headerSeq,
+		arrivalAuthenticated: authenticated,
 	}
 	m.mu.Lock()
 	m.prunePrototypeStateLocked(record.seenAt)
@@ -4409,6 +4442,7 @@ func (m *VoteManager) observeIssuedAnnouncement(
 		delete(m.announcementArrivals, rbHash)
 		if stamp.ebHash == ebHash && stamp.arrivedAt.Before(record.arrivedAt) {
 			record.arrivedAt = stamp.arrivedAt
+			record.arrivalAuthenticated = true
 		}
 	}
 	// The apply-path backstop re-observes announcements the header stream
@@ -4420,6 +4454,7 @@ func (m *VoteManager) observeIssuedAnnouncement(
 		}
 		if existing.arrivedAt.Before(record.arrivedAt) {
 			record.arrivedAt = existing.arrivedAt
+			record.arrivalAuthenticated = existing.arrivalAuthenticated
 		}
 		if record.issuer == (lcommon.PoolKeyHash{}) {
 			record.issuer = existing.issuer
