@@ -157,27 +157,9 @@ func (l secretMigrationLocker) Acquire(
 	ctx context.Context,
 	conn *sql.Conn,
 ) (func() error, error) {
-	// The DDL commits implicitly, so it runs before the lock is taken and
-	// the lock is never held across a transaction boundary it cannot survive.
-	if _, err := conn.ExecContext(ctx, migrationLockTableDDL); err != nil {
-		return nil, fmt.Errorf("create migration lock table: %w", err)
-	}
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return nil, fmt.Errorf("generate migration lock secret: %w", err)
-	}
-	if _, err := conn.ExecContext(
-		ctx,
-		migrationLockInsert,
-		hex.EncodeToString(raw),
-	); err != nil {
-		return nil, fmt.Errorf("store migration lock secret: %w", err)
-	}
-	var secret string
-	if err := conn.QueryRowContext(ctx, migrationLockSelect).Scan(
-		&secret,
-	); err != nil {
-		return nil, fmt.Errorf("read migration lock secret: %w", err)
+	secret, err := l.secret(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
 	digest := sha256.Sum256([]byte(secret))
 	return migrations.NewAdvisoryLocker(
@@ -185,6 +167,51 @@ func (l secretMigrationLocker) Acquire(
 		int64(binary.BigEndian.Uint64(digest[:8])), //nolint:gosec // G115: any 64-bit value is a valid key; wraparound is intended
 		l.timeout,
 	).Acquire(ctx, conn)
+}
+
+// secret returns the stored lock secret, creating the table and row only when
+// they are absent. MySQL demands the CREATE privilege even for CREATE TABLE IF
+// NOT EXISTS, so probing first keeps an already-provisioned database startable
+// by a user holding only table and data privileges.
+func (secretMigrationLocker) secret(
+	ctx context.Context,
+	conn *sql.Conn,
+) (string, error) {
+	var secret string
+	err := conn.QueryRowContext(ctx, migrationLockSelect).Scan(&secret)
+	if err == nil {
+		return secret, nil
+	}
+	var mysqlErr *mysqldriver.MySQLError
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case errors.As(err, &mysqlErr) && mysqlErr.Number == 1146:
+		// The DDL commits implicitly, so it runs before the lock is taken
+		// and the lock is never held across a transaction boundary it
+		// cannot survive.
+		if _, err := conn.ExecContext(ctx, migrationLockTableDDL); err != nil {
+			return "", fmt.Errorf("create migration lock table: %w", err)
+		}
+	default:
+		return "", fmt.Errorf("read migration lock secret: %w", err)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate migration lock secret: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		migrationLockInsert,
+		hex.EncodeToString(raw),
+	); err != nil {
+		return "", fmt.Errorf("store migration lock secret: %w", err)
+	}
+	if err := conn.QueryRowContext(ctx, migrationLockSelect).Scan(
+		&secret,
+	); err != nil {
+		return "", fmt.Errorf("read migration lock secret: %w", err)
+	}
+	return secret, nil
 }
 
 // mysqlMigrationLockTimeout bounds how long a starting process waits for the

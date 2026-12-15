@@ -29,21 +29,27 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
 const lockFakeDriverName = "dingo-mysql-lock-fake"
 
 // lockFakeServer simulates the pieces of a MySQL server the migration locker
-// touches: per-database secret tables with INSERT IGNORE semantics and the
-// GET_LOCK names taken, keyed by connection name.
+// touches: per-database secret tables with INSERT IGNORE semantics, users
+// without the CREATE privilege, and the GET_LOCK names taken, keyed by
+// connection name.
 type lockFakeServer struct {
 	mu      sync.Mutex
+	tables  map[string]bool   // database -> lock table exists
+	noDDL   map[string]bool   // database -> user lacks CREATE
 	secrets map[string]string // database -> stored secret
 	locks   map[string]string // connection name -> GET_LOCK name
 }
 
 var lockFake = &lockFakeServer{
+	tables:  map[string]bool{},
+	noDDL:   map[string]bool{},
 	secrets: map[string]string{},
 	locks:   map[string]string{},
 }
@@ -73,9 +79,22 @@ func (c lockFakeConn) ExecContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Result, error) {
-	if strings.HasPrefix(query, "INSERT IGNORE INTO dingo_migration_lock") {
-		lockFake.mu.Lock()
-		defer lockFake.mu.Unlock()
+	lockFake.mu.Lock()
+	defer lockFake.mu.Unlock()
+	switch {
+	case strings.HasPrefix(query, "CREATE TABLE"):
+		// MySQL checks CREATE even when IF NOT EXISTS makes it a no-op.
+		if lockFake.noDDL[c.name] {
+			return nil, &mysqldriver.MySQLError{
+				Number:  1142,
+				Message: "CREATE command denied",
+			}
+		}
+		lockFake.tables[c.name] = true
+	case strings.HasPrefix(query, "INSERT IGNORE INTO dingo_migration_lock"):
+		if !lockFake.tables[c.name] {
+			return nil, &mysqldriver.MySQLError{Number: 1146}
+		}
 		if _, ok := lockFake.secrets[c.name]; !ok {
 			lockFake.secrets[c.name] = args[0].Value.(string)
 		}
@@ -92,10 +111,14 @@ func (c lockFakeConn) QueryContext(
 	defer lockFake.mu.Unlock()
 	switch query {
 	case migrationLockSelect:
-		return &lockFakeRows{
-			col: "secret",
-			val: lockFake.secrets[c.name],
-		}, nil
+		if !lockFake.tables[c.name] {
+			return nil, &mysqldriver.MySQLError{
+				Number:  1146,
+				Message: "Table doesn't exist",
+			}
+		}
+		secret, ok := lockFake.secrets[c.name]
+		return &lockFakeRows{col: "secret", val: secret, done: !ok}, nil
 	case "SELECT GET_LOCK(?, ?)":
 		lockFake.locks[c.name] = args[0].Value.(string)
 		return &lockFakeRows{col: "r", val: int64(1)}, nil
@@ -161,6 +184,32 @@ func TestMigrationLockNameIsNotComputableFromDatabaseName(t *testing.T) {
 	require.Equal(t, first, acquiredLockName(t, "dingo"))
 	// Another database gets its own lock.
 	require.NotEqual(t, first, acquiredLockName(t, "other"))
+}
+
+// A database migrated by a privileged user stays startable by a user holding
+// only table and data privileges: MySQL demands CREATE even for CREATE TABLE
+// IF NOT EXISTS, so the locker must not issue DDL for a table already present.
+func TestMigrationLockSkipsDDLWhenTableExists(t *testing.T) {
+	t.Parallel()
+	const stored = "0123456789abcdef0123456789abcdef" +
+		"0123456789abcdef0123456789abcdef"
+	withRow := t.Name() + "|withrow"
+	emptyTable := t.Name() + "|empty"
+	lockFake.mu.Lock()
+	lockFake.tables[withRow] = true
+	lockFake.secrets[withRow] = stored
+	lockFake.noDDL[withRow] = true
+	lockFake.tables[emptyTable] = true
+	lockFake.noDDL[emptyTable] = true
+	lockFake.mu.Unlock()
+
+	digest := sha256.Sum256([]byte(stored))
+	want := fmt.Sprintf(
+		"dingo-metadata-%d",
+		int64(binary.BigEndian.Uint64(digest[:8])), //nolint:gosec // test mirror of a wraparound key
+	)
+	require.Equal(t, want, acquiredLockName(t, "withrow"))
+	require.NotEmpty(t, acquiredLockName(t, "empty"))
 }
 
 // The lock table holds a row once any store has started, so restore and reset

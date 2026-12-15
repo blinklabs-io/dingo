@@ -1389,7 +1389,9 @@ advisory locks are connection-owned for the complete migration run. MySQL
 `GET_LOCK` names are shared by every database on the server, so the MySQL lock
 name derives from a random secret stored in the single-row
 `dingo_migration_lock` table (`id`, `secret`) of the migrated database. The
-locker creates that table before taking the lock; the runner's user-table check,
+locker reads the secret first and creates the table and row only when they are
+absent, before taking the lock, so once the table exists a user without the
+`CREATE` privilege can start the node; the runner's user-table check,
 the restore/reset data check, and the consensus copy all treat it as migration
 bookkeeping, and `mysqldump` backups leave it out, so a restored database
 generates its own secret on first start. A binary that used the previous name
