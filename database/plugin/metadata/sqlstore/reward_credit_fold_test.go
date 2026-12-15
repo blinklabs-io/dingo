@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -150,16 +151,16 @@ func foldCredits(claimed []*models.RewardAccountOutput) []models.AccountRewardCr
 			Amount:        uint64(o.Amount),
 			Slot:          o.BoundarySlot,
 			SourceHash: models.StakeRewardSourceHash(
-				o.Epoch, o.PoolKeyHash, 0, o.StakingKey, o.RewardType,
+				o.Epoch, o.PoolKeyHash, o.CredentialTag, o.StakingKey, o.RewardType,
 			),
 		})
 	}
 	return credits
 }
 
-// foldStateDigest digests every row, without its surrogate id, of the tables
-// a fold writes or a reader of its result consults.
-func foldStateDigest(t *testing.T, store *Store) string {
+// foldState returns the rows, without their surrogate ids, of the tables a
+// fold writes or a reader of its result consults, as sorted lines by table.
+func foldState(t *testing.T, store *Store) map[string][]string {
 	t.Helper()
 	var tables []string
 	rows, err := store.writeDB.Query(`
@@ -180,7 +181,7 @@ ORDER BY name`)
 	require.Contains(t, tables, "drep_voting_power")
 	require.Contains(t, tables, "pool_live_stake")
 
-	var lines []string
+	state := make(map[string][]string, len(tables))
 	for _, table := range tables {
 		data, err := store.writeDB.Query(`SELECT * FROM ` + table)
 		require.NoError(t, err)
@@ -206,17 +207,62 @@ ORDER BY name`)
 		require.NoError(t, data.Err())
 		require.NoError(t, data.Close())
 		slices.Sort(tableLines)
-		lines = append(lines, "== "+table)
-		lines = append(lines, tableLines...)
+		state[table] = tableLines
 	}
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
-	return hex.EncodeToString(sum[:])
+	return state
 }
 
-// foldDigest is foldStateDigest of the fixture after folding it in chunks of
-// 7 credits, recorded from the store as it was before a fold stopped reading
-// each credential's pool on its own.
-const foldDigest = "998161d19e4730adcf1d6eaaca58dfd65436e8122057577560214f45384edd5e"
+// foldTableDigests digests each table of state.
+func foldTableDigests(state map[string][]string) map[string]string {
+	digests := make(map[string]string, len(state))
+	for table, lines := range state {
+		sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+		digests[table] = hex.EncodeToString(sum[:])
+	}
+	return digests
+}
+
+// requireFoldState requires every table of the store to hold the rows that
+// want digests. A mismatch names the tables that differ and logs their rows.
+func requireFoldState(t *testing.T, store *Store, want map[string]string) {
+	t.Helper()
+	state := foldState(t, store)
+	got := foldTableDigests(state)
+	if maps.Equal(want, got) {
+		return
+	}
+	for _, table := range slices.Sorted(maps.Keys(got)) {
+		if want[table] != got[table] {
+			t.Logf("table %s differs; rows:\n%s", table,
+				strings.Join(state[table], "\n"))
+		}
+	}
+	require.Equal(t, want, got, "tables differ from the recorded state")
+}
+
+// foldDigests are the per-table digests of foldState for the fixture after
+// folding it in chunks of 7 credits, recorded from the store as it was before
+// a fold stopped reading each credential's pool on its own.
+var foldDigests = map[string]string{
+	"account":                      "7adaa0c5b3f3715a65e3b765194dafd1599d319e488704d844ed38cbe7458e39",
+	"account_reward_delta":         "2b1ccd97a77f6c1715d88497cd91d48c48cfd987302d012ad64262e455cb4237",
+	"drep_delegator":               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_dormancy_history":        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_dormancy_state":          "96bac604f10484d4a8c3529f91eb139992b239b83c8f9061969571b30fe5133f",
+	"drep_expiring_pending_credit": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_expiring_power":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_expiry_epoch_event":      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_expiry_history":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_pending_credit":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_stake_snapshot":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_voting_power":            "fac1ba8f6f4b307d2d571dfb583f57ab8276074b4020f51d36eacccade25314b",
+	"pool_expiring_stake":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"pool_live_stake":              "95c6c5c23f68b7f8c06d077c5cf49d68654c532e7a052702221a9eb2d9295b76",
+	"reward_account_output":        "1485798f4162d8908dc85e21c06900551437d701387fe2fa80c90450b16a3108",
+	"reward_credit_round":          "afdad3979d2bf10771fa2297ee7584981a3bb30e991f5c41ef27fd0cad5b7ec9",
+	"reward_live_stake":            "43b832c0cb96e1bc53f9e36168f879165a5892ae979dc4120f05781c2bafa6f1",
+	"reward_stake_dirty":           "b6998dd93f93ae6ada5efaf4c40db75827df719248cf75736efb290efaa5c724",
+}
 
 // TestFoldRewardCreditsMatchesRecordedState folds a round with credentials
 // that share pools, delegate to DReps, hold several credits and changed pool
@@ -232,15 +278,34 @@ func TestFoldRewardCreditsMatchesRecordedState(t *testing.T) {
 			seedFoldFixture(t, store, 40)
 			require.Equal(t, 8, foldRound(t, store, 7, inTxn))
 			requirePoolLiveStakeMatchesRows(t, store)
-			require.Equal(t, foldDigest, foldStateDigest(t, store))
+			requireFoldState(t, store, foldDigests)
 		})
 	}
 }
 
-// foldEdgeDigest is foldStateDigest after folding the fixture of
-// seedFoldEdgeFixture, recorded from the store as it was before a fold reused
-// the claim's reads.
-const foldEdgeDigest = "fe3ff845fdba9a827e3bb7943b4e5ac244390b7cc48f3017282e958305fa5399"
+// foldEdgeDigests are the per-table digests of foldState after folding the
+// fixture of seedFoldEdgeFixture, recorded from the store as it was before a
+// fold reused the claim's reads.
+var foldEdgeDigests = map[string]string{
+	"account":                      "7adaa0c5b3f3715a65e3b765194dafd1599d319e488704d844ed38cbe7458e39",
+	"account_reward_delta":         "2b1ccd97a77f6c1715d88497cd91d48c48cfd987302d012ad64262e455cb4237",
+	"drep_delegator":               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_dormancy_history":        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_dormancy_state":          "96bac604f10484d4a8c3529f91eb139992b239b83c8f9061969571b30fe5133f",
+	"drep_expiring_pending_credit": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_expiring_power":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_expiry_epoch_event":      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_expiry_history":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_pending_credit":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_stake_snapshot":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"drep_voting_power":            "fac1ba8f6f4b307d2d571dfb583f57ab8276074b4020f51d36eacccade25314b",
+	"pool_expiring_stake":          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"pool_live_stake":              "5c81fccecdcbb153f1535d9dd18f3e7d2a3f173d9609108224a094d0f64bd9b3",
+	"reward_account_output":        "1485798f4162d8908dc85e21c06900551437d701387fe2fa80c90450b16a3108",
+	"reward_credit_round":          "afdad3979d2bf10771fa2297ee7584981a3bb30e991f5c41ef27fd0cad5b7ec9",
+	"reward_live_stake":            "43b832c0cb96e1bc53f9e36168f879165a5892ae979dc4120f05781c2bafa6f1",
+	"reward_stake_dirty":           "b6998dd93f93ae6ada5efaf4c40db75827df719248cf75736efb290efaa5c724",
+}
 
 // seedFoldEdgeFixture is the fold fixture with credentials whose
 // reward_live_stake row does not match the usual shape: none, unregistered,
@@ -280,7 +345,7 @@ func TestFoldRewardCreditsEdgeCredentialsMatchRecordedState(t *testing.T) {
 			store := newMigratedSQLiteStore(t)
 			seedFoldEdgeFixture(t, store)
 			require.Equal(t, 8, foldRound(t, store, 7, inTxn))
-			require.Equal(t, foldEdgeDigest, foldStateDigest(t, store))
+			requireFoldState(t, store, foldEdgeDigests)
 		})
 	}
 }
