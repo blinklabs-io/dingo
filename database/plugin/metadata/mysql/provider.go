@@ -18,6 +18,8 @@ package mysql
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -122,8 +124,25 @@ func RegisterProvider(host *plugin.Host) error {
 	)
 }
 
+// mysqlMigrationLocker returns the migration lock for the database the DSN
+// selects. GET_LOCK names are shared by every database on the server, so the
+// name must carry the database or any user of the server can hold it and
+// stall unrelated stores.
+func mysqlMigrationLocker(dsn string) (migrations.Locker, error) {
+	parsed, err := parseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256([]byte(parsed.DBName))
+	return migrations.NewAdvisoryLocker(
+		"mysql",
+		int64(binary.BigEndian.Uint64(digest[:8])), //nolint:gosec // G115: any 64-bit value is a valid key; wraparound is intended
+		mysqlMigrationLockTimeout,
+	), nil
+}
+
 // mysqlMigrationLockTimeout bounds how long a starting process waits for the
-// server-wide migration lock another process holds. The schema migrations of
+// migration lock another process holds. The schema migrations of
 // a fresh database hold it for about half a minute against a containerised
 // MySQL, so a shorter wait makes a second process that starts alongside the
 // first fail for that reason alone.
@@ -330,6 +349,11 @@ func openStore(
 		_ = db.Close()
 		return nil, err
 	}
+	migrationLocker, err := mysqlMigrationLocker(dsn)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	store, err := sqlstore.New(sqlstore.Config{
 		GenesisStakingEmpty: deps.GenesisStakingEmpty,
 		ScratchDir:          deps.DataDir,
@@ -341,11 +365,7 @@ func openStore(
 		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
-		MigrationLocker: migrations.NewAdvisoryLocker(
-			"mysql",
-			0x64696e676f6d6574,
-			mysqlMigrationLockTimeout,
-		),
+		MigrationLocker:     migrationLocker,
 		BackupTo: func(ctx context.Context, dstPath string) error {
 			return backupMySQL(ctx, dsn, dstPath)
 		},
