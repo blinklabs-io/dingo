@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,45 +63,35 @@ func TestTxsubmissionFlowMetricsPreMaterialized(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	o := newOuroboros(OuroborosConfig{PromRegistry: reg})
 	m := o.protocolMetrics
-	for _, outcome := range txsubmissionBodyOutcomes {
-		require.Zero(t, txsubmissionCounter(m.txsubmissionBodies, outcome))
-	}
-	for _, reason := range txsubmissionRejectReasons {
-		require.Zero(
-			t,
-			txsubmissionCounter(m.txsubmissionRepliesRejected, reason),
-		)
-	}
-	for _, state := range txsubmissionOfferStates {
-		require.Zero(t, txsubmissionCounter(m.txsubmissionTxIdsOffered, state))
-	}
-	for _, message := range txsubmissionUnsolicitedReplies {
-		require.Zero(t, txsubmissionCounter(m.txsubmissionUnsolicited, message))
-	}
-	for _, outcome := range txsubmissionAdmissionOutcomes {
-		require.Zero(t, txsubmissionCounter(m.txsubmissionAdmissions, outcome))
-	}
-	for _, reason := range txsubmissionLoopExitReasons {
-		require.Zero(t, txsubmissionCounter(m.txsubmissionLoopExits, reason))
-	}
-	// A pre-materialized label value is exported, not merely readable.
-	for name, want := range map[string]int{
-		"dingo_txsubmission_txids_offered_total":       len(txsubmissionOfferStates),
-		"dingo_txsubmission_unsolicited_replies_total": len(txsubmissionUnsolicitedReplies),
-		"dingo_txsubmission_bodies_total":              len(txsubmissionBodyOutcomes),
-		"dingo_txsubmission_replies_rejected_total":    len(txsubmissionRejectReasons),
-		"dingo_txsubmission_admissions_total":          len(txsubmissionAdmissionOutcomes),
-		"dingo_txsubmission_server_loop_exits_total":   len(txsubmissionLoopExitReasons),
-	} {
-		families, err := reg.Gather()
-		require.NoError(t, err)
-		var got int
-		for _, family := range families {
-			if family.GetName() == name {
-				got = len(family.GetMetric())
+	// Gather before reading any child: WithLabelValues creates a missing
+	// series, which would hide a deleted pre-materialization loop.
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	exported := map[string]map[string]float64{}
+	for _, family := range families {
+		series := map[string]float64{}
+		for _, metric := range family.GetMetric() {
+			if len(metric.GetLabel()) != 1 {
+				continue
 			}
+			series[metric.GetLabel()[0].GetValue()] = metric.GetCounter().
+				GetValue()
 		}
-		require.Equal(t, want, got, name)
+		exported[family.GetName()] = series
+	}
+	for name, values := range map[string][]string{
+		"dingo_txsubmission_txids_offered_total":       txsubmissionOfferStates,
+		"dingo_txsubmission_unsolicited_replies_total": txsubmissionUnsolicitedReplies,
+		"dingo_txsubmission_bodies_total":              txsubmissionBodyOutcomes,
+		"dingo_txsubmission_replies_rejected_total":    txsubmissionRejectReasons,
+		"dingo_txsubmission_admissions_total":          txsubmissionAdmissionOutcomes,
+		"dingo_txsubmission_server_loop_exits_total":   txsubmissionLoopExitReasons,
+	} {
+		want := map[string]float64{}
+		for _, value := range values {
+			want[value] = 0
+		}
+		require.Equal(t, want, exported[name], name)
 	}
 
 	// Recording helpers ignore empty and negative counts.
@@ -231,6 +222,9 @@ func TestTxSubmissionFlowMetricsRelay(t *testing.T) {
 	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
 		promRegistryA: reg,
 	})
+	var closeOnce sync.Once
+	closeHarness := func() { closeOnce.Do(func() { h.close(t) }) }
+	t.Cleanup(closeHarness)
 	fixture := txsubmissionTestFixtures(t)[0]
 	addTxSubmissionTestFixtures(t, h.mB, fixture)
 	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
@@ -262,7 +256,7 @@ func TestTxSubmissionFlowMetricsRelay(t *testing.T) {
 	require.Zero(t, txsubmissionCounter(m.txsubmissionTxIdsOffered, txsubmissionOfferKnown))
 	require.Zero(t, txsubmissionCounter(m.txsubmissionLoopExits, txsubmissionLoopExitConnectionClosed))
 
-	h.close(t)
+	closeHarness()
 	requireTxsubmissionCounterEventually(
 		t, m.txsubmissionLoopExits, txsubmissionLoopExitConnectionClosed, 1,
 	)
@@ -617,5 +611,32 @@ func TestTxSubmissionFlowMetricsHeadroomUnavailable(t *testing.T) {
 		h.nodeA.protocolMetrics.txsubmissionLoopExits,
 		txsubmissionLoopExitHeadroomUnavailable,
 		1,
+	)
+}
+
+// TestTxSubmissionFlowMetricsTooLargeAdmission checks a body the mempool can
+// never hold is counted as too_large and does not stop intake of the next one.
+func TestTxSubmissionFlowMetricsTooLargeAdmission(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)[:2]
+	const capacity = int64(1024 * 1024)
+	reg := prometheus.NewRegistry()
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		promRegistryA:        reg,
+		capacityA:            capacity,
+		permanentFullBodyA:   fixtures[0].body,
+		permanentFullTxSizeA: int(capacity) + 1,
+	})
+	defer h.close(t)
+	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	m := h.nodeA.protocolMetrics
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionAdmissions, txsubmissionAdmissionTooLarge, 1,
+	)
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionAdmissions, txsubmissionAdmissionAccepted, 1,
 	)
 }

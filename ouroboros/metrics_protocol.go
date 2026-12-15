@@ -38,8 +38,9 @@ const (
 )
 
 // Outcomes for the txsubmission body counter. A body is counted once as
-// requested when the request is sent and once as returned or omitted when the
-// peer's reply arrives, whether or not the reply later validates.
+// requested when the request is sent and once as returned or omitted when
+// gouroboros hands back the peer's reply. A reply gouroboros itself rejects
+// returns no bodies, so its bodies are counted under neither outcome.
 const (
 	txsubmissionBodyRequested = "requested"
 	txsubmissionBodyReturned  = "returned"
@@ -48,7 +49,6 @@ const (
 	txsubmissionBodyOmitted = "omitted"
 )
 
-// Reasons for the txsubmission rejected-reply counter.
 const (
 	txsubmissionRejectCountExceeded = "count_exceeded"
 	txsubmissionRejectSizeMismatch  = "size_mismatch"
@@ -73,7 +73,6 @@ const (
 	txsubmissionUnsolicitedReplyTxs   = "reply_txs"
 )
 
-// Outcomes for the txsubmission admission counter.
 const (
 	txsubmissionAdmissionAccepted       = "accepted"
 	txsubmissionAdmissionAlreadyApplied = "already_applied"
@@ -83,7 +82,6 @@ const (
 	txsubmissionAdmissionTooLarge = "too_large"
 )
 
-// Reasons the per-peer txsubmission receive loop ended.
 const (
 	txsubmissionLoopExitConnectionClosed = "connection_closed"
 	// txsubmissionLoopExitHeadroomUnavailable is a wait for mempool admission
