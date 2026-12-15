@@ -15,10 +15,12 @@
 package sqlstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -35,7 +37,7 @@ const foldEpoch = uint64(1)
 // credit in the round, some hold a second one, some delegate to a DRep, and
 // some move to another pool after the credit. Pool and DRep assignments
 // depend only on the credential's index, so two stores get the same rows.
-func seedFoldFixture(t *testing.T, store *Store, creds int) {
+func seedFoldFixture(t *testing.T, store *Store, creds int) *stakeWorkload {
 	t.Helper()
 	w := newStakeWorkload(t, store, creds, 3)
 	for _, pool := range w.pools {
@@ -101,37 +103,58 @@ func seedFoldFixture(t *testing.T, store *Store, creds int) {
 			})
 		})
 	}
+	return w
 }
 
 // foldRound folds the credits of foldEpoch chunk at a time as the indexer's
-// compaction does: claim a chunk, then credit it to the accounts. It returns
-// the number of chunks.
-func foldRound(t *testing.T, store *Store, chunk int) (chunks int) {
+// compaction does: claim a chunk, then credit it to the accounts. With
+// inTxn the two run in one transaction per chunk, as a fold does in
+// production; otherwise each runs in a transaction of its own. It returns the
+// number of chunks.
+func foldRound(
+	t *testing.T,
+	store *Store,
+	chunk int,
+	inTxn bool,
+) (chunks int) {
 	t.Helper()
 	for {
-		claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, chunk, nil)
+		var txn types.Txn
+		if inTxn {
+			txn = store.Transaction(context.Background())
+		}
+		claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, chunk, txn)
 		require.NoError(t, err)
-		if len(claimed) == 0 {
-			return chunks
+		if len(claimed) > 0 {
+			chunks++
+			require.NoError(t, store.AddAccountRewardsByCredential(
+				foldCredits(claimed), txn,
+			))
 		}
-		chunks++
-		credits := make([]models.AccountRewardCredit, 0, len(claimed))
-		for _, o := range claimed {
-			credits = append(credits, models.AccountRewardCredit{
-				CredentialTag: o.CredentialTag,
-				StakingKey:    o.StakingKey,
-				Amount:        uint64(o.Amount),
-				Slot:          o.BoundarySlot,
-				SourceHash: models.StakeRewardSourceHash(
-					o.Epoch, o.PoolKeyHash, 0, o.StakingKey, o.RewardType,
-				),
-			})
+		if inTxn {
+			require.NoError(t, txn.Commit())
 		}
-		require.NoError(t, store.AddAccountRewardsByCredential(credits, nil))
 		if len(claimed) < chunk {
 			return chunks
 		}
 	}
+}
+
+// foldCredits are the credits a fold writes for claimed outputs.
+func foldCredits(claimed []*models.RewardAccountOutput) []models.AccountRewardCredit {
+	credits := make([]models.AccountRewardCredit, 0, len(claimed))
+	for _, o := range claimed {
+		credits = append(credits, models.AccountRewardCredit{
+			CredentialTag: o.CredentialTag,
+			StakingKey:    o.StakingKey,
+			Amount:        uint64(o.Amount),
+			Slot:          o.BoundarySlot,
+			SourceHash: models.StakeRewardSourceHash(
+				o.Epoch, o.PoolKeyHash, 0, o.StakingKey, o.RewardType,
+			),
+		})
+	}
+	return credits
 }
 
 // foldStateDigest digests every row, without its surrogate id, of the tables
@@ -198,15 +221,227 @@ const foldDigest = "998161d19e4730adcf1d6eaaca58dfd65436e8122057577560214f45384e
 // TestFoldRewardCreditsMatchesRecordedState folds a round with credentials
 // that share pools, delegate to DReps, hold several credits and changed pool
 // after the credit, across chunk boundaries, and requires every table the
-// fold touches to equal the state recorded from the per-credential path.
+// fold touches to equal the state recorded from the per-credential path,
+// whether the claim and the credit share a transaction or not.
 func TestFoldRewardCreditsMatchesRecordedState(t *testing.T) {
+	t.Parallel()
+	for _, inTxn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sharedTxn=%t", inTxn), func(t *testing.T) {
+			t.Parallel()
+			store := newMigratedSQLiteStore(t)
+			seedFoldFixture(t, store, 40)
+			require.Equal(t, 8, foldRound(t, store, 7, inTxn))
+			requirePoolLiveStakeMatchesRows(t, store)
+			require.Equal(t, foldDigest, foldStateDigest(t, store))
+		})
+	}
+}
+
+// foldEdgeDigest is foldStateDigest after folding the fixture of
+// seedFoldEdgeFixture, recorded from the store as it was before a fold reused
+// the claim's reads.
+const foldEdgeDigest = "fe3ff845fdba9a827e3bb7943b4e5ac244390b7cc48f3017282e958305fa5399"
+
+// seedFoldEdgeFixture is the fold fixture with credentials whose
+// reward_live_stake row does not match the usual shape: none, unregistered,
+// an empty pool, no pool, and a pool other than the account's.
+func seedFoldEdgeFixture(t *testing.T, store *Store) {
+	t.Helper()
+	w := seedFoldFixture(t, store, 40)
+	edit := func(i int, set string, args ...any) {
+		t.Helper()
+		args = append(args, w.creds[i].stake.Bytes())
+		_, err := store.writeDB.Exec(
+			`UPDATE reward_live_stake SET `+set+
+				` WHERE credential_tag = 0 AND staking_key = ?`, args...,
+		)
+		require.NoError(t, err)
+	}
+	_, err := store.writeDB.Exec(
+		`DELETE FROM reward_live_stake WHERE credential_tag = 0 AND staking_key = ?`,
+		w.creds[3].stake.Bytes(),
+	)
+	require.NoError(t, err)
+	edit(4, `registered = FALSE`)
+	edit(6, `pool_key_hash = x''`)
+	edit(7, `pool_key_hash = NULL`)
+	edit(8, `pool_key_hash = ?`, w.pools[(8+1)%3])
+}
+
+// TestFoldRewardCreditsEdgeCredentialsMatchRecordedState folds credentials
+// that have no live stake row, an unregistered one, an empty or missing pool,
+// and a row on another pool than their account, and requires the state
+// recorded from the per-credential path, in and out of a shared transaction.
+func TestFoldRewardCreditsEdgeCredentialsMatchRecordedState(t *testing.T) {
+	t.Parallel()
+	for _, inTxn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sharedTxn=%t", inTxn), func(t *testing.T) {
+			t.Parallel()
+			store := newMigratedSQLiteStore(t)
+			seedFoldEdgeFixture(t, store)
+			require.Equal(t, 8, foldRound(t, store, 7, inTxn))
+			require.Equal(t, foldEdgeDigest, foldStateDigest(t, store))
+		})
+	}
+}
+
+// foldReadCounts counts the statements a fold ran after mark that read the
+// account rows and the reward_live_stake rows of a set of credentials at once.
+// A credential with no running UTxO total takes a statement of its own, which
+// is not counted.
+func foldReadCounts(
+	recorder *statementRecorder,
+	mark int,
+) (accounts, liveStake int) {
+	accountRead := regexp.MustCompile(
+		`(?s)SELECT .*\bFROM account\s+WHERE .*staking_key IN`,
+	)
+	liveStakeRead := regexp.MustCompile(
+		`(?s)SELECT .*\bFROM reward_live_stake\s+WHERE .*staking_key IN`,
+	)
+	for _, e := range recorder.executions()[mark:] {
+		if accountRead.MatchString(e.query) {
+			accounts++
+		}
+		if liveStakeRead.MatchString(e.query) {
+			liveStake++
+		}
+	}
+	return accounts, liveStake
+}
+
+// TestFoldReadsEachCredentialRowOnce folds a round in one transaction per
+// chunk and requires one read of the account rows and one of the live stake
+// rows per chunk, where the claim and the credit each read both before. The
+// edge fixture holds credentials with no live stake row, which the credit must
+// not look for again.
+func TestFoldReadsEachCredentialRowOnce(t *testing.T) {
+	t.Parallel()
+	for name, seed := range map[string]func(*testing.T, *Store){
+		"usual": func(t *testing.T, store *Store) { seedFoldFixture(t, store, 40) },
+		"edge":  seedFoldEdgeFixture,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store, recorder := newRecordingSQLiteStore(t)
+			seed(t, store)
+			mark := len(recorder.executions())
+			chunks := foldRound(t, store, 1_000, true)
+			require.Equal(t, 1, chunks)
+			accounts, liveStake := foldReadCounts(recorder, mark)
+			require.Equal(t, chunks, accounts, "account reads per fold")
+			require.Equal(t, chunks, liveStake, "live stake reads per fold")
+		})
+	}
+}
+
+// TestFoldCreditWithoutActiveAccountFails requires a credit to a credential
+// whose account is gone or inactive to fail as it does when the claim and the
+// credit do not share a transaction.
+func TestFoldCreditWithoutActiveAccountFails(t *testing.T) {
+	t.Parallel()
+	for name, statement := range map[string]string{
+		"deleted":  `DELETE FROM account WHERE credential_tag = 0 AND staking_key = ?`,
+		"inactive": `UPDATE account SET active = FALSE WHERE credential_tag = 0 AND staking_key = ?`,
+	} {
+		for _, inTxn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/sharedTxn=%t", name, inTxn), func(t *testing.T) {
+				t.Parallel()
+				store := newMigratedSQLiteStore(t)
+				w := seedFoldFixture(t, store, 40)
+				_, err := store.writeDB.Exec(statement, w.creds[5].stake.Bytes())
+				require.NoError(t, err)
+				var txn types.Txn
+				if inTxn {
+					txn = store.Transaction(context.Background())
+					defer func() { _ = txn.Rollback() }()
+				}
+				claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, txn)
+				require.NoError(t, err)
+				require.ErrorIs(t, store.AddAccountRewardsByCredential(
+					foldCredits(claimed), txn,
+				), models.ErrAccountNotFound)
+			})
+		}
+	}
+}
+
+// TestFoldReadsAgainAfterAnotherCall requires a credit that does not follow
+// its claim directly to read the rows itself: a call in between may have
+// written them.
+func TestFoldReadsAgainAfterAnotherCall(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	seedFoldFixture(t, store, 40)
+	mark := len(recorder.executions())
+	txn := store.Transaction(context.Background())
+	claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, txn)
+	require.NoError(t, err)
+	require.NotEmpty(t, claimed)
+	_, err = store.GetPendingRewardCreditRounds(txn)
+	require.NoError(t, err)
+	require.NoError(t, store.AddAccountRewardsByCredential(
+		foldCredits(claimed), txn,
+	))
+	require.NoError(t, txn.Commit())
+	accounts, liveStake := foldReadCounts(recorder, mark)
+	require.Equal(t, 2, accounts, "account reads: claim and credit")
+	require.Equal(t, 2, liveStake, "live stake reads: claim and credit")
+}
+
+// TestFoldCreditSeesStakeChangedAfterClaim pays a claimed credential a UTxO
+// and moves it to another pool between the claim and the credit. The credit
+// must start from the row that write left, not from the one the claim read,
+// or the pool sums stop matching the rows.
+func TestFoldCreditSeesStakeChangedAfterClaim(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	w := seedFoldFixture(t, store, 40)
+	txn := store.Transaction(context.Background())
+	claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, txn)
+	require.NoError(t, err)
+	require.NotEmpty(t, claimed)
+	w.slot += 20
+	w.apply(txn, stakeTxSpec{
+		outputs:     []*stakeWorkloadCred{w.creds[1]},
+		delegate:    w.pools[(1+1)%3],
+		outputValue: 3_000_000,
+	})
+	require.NoError(t, store.AddAccountRewardsByCredential(
+		foldCredits(claimed), txn,
+	))
+	require.NoError(t, txn.Commit())
+	requirePoolLiveStakeMatchesRows(t, store)
+}
+
+// TestFoldSkipsCreditsAlreadyJournaled folds a round of which one credit was
+// already applied to its account while its output stayed unfolded. The fold
+// must not credit it a second time.
+func TestFoldSkipsCreditsAlreadyJournaled(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	seedFoldFixture(t, store, 40)
-	require.Equal(t, 8, foldRound(t, store, 7))
-	requirePoolLiveStakeMatchesRows(t, store)
-	got := foldStateDigest(t, store)
-	require.Equal(t, foldDigest, got)
+	probe := store.Transaction(context.Background())
+	claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 1_000, probe)
+	require.NoError(t, err)
+	require.NoError(t, probe.Rollback())
+	credits := foldCredits(claimed)
+	require.NoError(t, store.AddAccountRewardsByCredential(credits[:1], nil))
+
+	require.Equal(t, 1, foldRound(t, store, 1_000, true))
+	want := uint64(0)
+	for _, credit := range credits {
+		if credit.CredentialTag == credits[0].CredentialTag &&
+			bytes.Equal(credit.StakingKey, credits[0].StakingKey) {
+			want += credit.Amount
+		}
+	}
+	var reward string
+	require.NoError(t, store.writeDB.QueryRow(
+		`SELECT reward FROM account WHERE credential_tag = ? AND staking_key = ?`,
+		credits[0].CredentialTag, credits[0].StakingKey,
+	).Scan(&reward))
+	require.Equal(t, fmt.Sprint(want), reward)
 }
 
 // TestFoldRewardCreditsStatementsDoNotGrowWithCredentials folds the same
@@ -218,7 +453,7 @@ func TestFoldRewardCreditsStatementsDoNotGrowWithCredentials(t *testing.T) {
 		store, recorder := newRecordingSQLiteStore(t)
 		seedFoldFixture(t, store, creds)
 		mark := len(recorder.snapshot())
-		require.Equal(t, 1, foldRound(t, store, 1_000))
+		require.Equal(t, 1, foldRound(t, store, 1_000, true))
 		return len(recorder.snapshot()) - mark
 	}
 	small, large := count(20), count(80)

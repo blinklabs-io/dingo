@@ -25,24 +25,38 @@ import (
 func TestPostgresFoldRewardCredits(t *testing.T) {
 	dsn, schema := newPostgresIntegrationSchema(t)
 	requireFoldRewardCredits(
-		t, newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema),
+		t, newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema), false,
+	)
+}
+
+func TestPostgresFoldRewardCreditsSharedTxn(t *testing.T) {
+	dsn, schema := newPostgresIntegrationSchema(t)
+	requireFoldRewardCredits(
+		t, newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema), true,
 	)
 }
 
 func TestMySQLFoldRewardCredits(t *testing.T) {
 	dsn, database := newMySQLIntegrationDatabase(t)
 	requireFoldRewardCredits(
-		t, newIntegrationSQLStore(t, "mysql", dsn, "mysql", database),
+		t, newIntegrationSQLStore(t, "mysql", dsn, "mysql", database), false,
+	)
+}
+
+func TestMySQLFoldRewardCreditsSharedTxn(t *testing.T) {
+	dsn, database := newMySQLIntegrationDatabase(t)
+	requireFoldRewardCredits(
+		t, newIntegrationSQLStore(t, "mysql", dsn, "mysql", database), true,
 	)
 }
 
 // requireFoldRewardCredits folds the shared fixture and requires the pool
 // rows to equal the sums recomputed from the credential rows, no credit left
 // unfolded, and every credit in an account balance.
-func requireFoldRewardCredits(t *testing.T, store *Store) {
+func requireFoldRewardCredits(t *testing.T, store *Store, inTxn bool) {
 	t.Helper()
 	seedFoldFixture(t, store, 40)
-	require.Equal(t, 8, foldRound(t, store, 7))
+	require.Equal(t, 8, foldRound(t, store, 7, inTxn))
 	requirePoolLiveStakeMatchesRows(t, store)
 	var unfolded int
 	require.NoError(t, store.writeDB.QueryRow(store.dialect.Rebind(

@@ -519,11 +519,17 @@ func (s *Store) claimUnfoldedRewardCredits(
 					epochs = unfolded.list
 				}
 			}
+			reads := newFoldReads()
 			var err error
 			ret, err = s.claimUnfoldedRewardCreditsIn(
-				db, ctx, "reward_account_output rao", where, epochs, args...,
+				db, ctx, reads, "reward_account_output rao", where, epochs,
+				args...,
 			)
-			return err
+			if err != nil {
+				return err
+			}
+			s.stashFoldReads(txn, reads)
+			return nil
 		},
 	)
 	return ret, err
@@ -531,10 +537,13 @@ func (s *Store) claimUnfoldedRewardCredits(
 
 // claimUnfoldedRewardCreditsIn claims the unfolded credits of the credited
 // rounds that the where condition selects. from is the source the query reads
-// them from, reward_account_output under the alias rao.
+// them from, reward_account_output under the alias rao. The account and
+// reward_live_stake rows of the claimed credentials are read once and kept in
+// reads, for the credit that follows the claim.
 func (s *Store) claimUnfoldedRewardCreditsIn(
 	db queryer,
 	ctx context.Context,
+	reads *foldReads,
 	from string,
 	where string,
 	epochs []any,
@@ -570,7 +579,7 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 	// Folding writes reward_account_output only; the claimed amounts reach
 	// account.reward through the caller's own bracketed write.
 	err = s.drepPower().
-		trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
+		trackDRepPendingKeys(ctx, db, refs, s.foldAccountKeys(reads), func(ctx context.Context) error {
 			for start := 0; start < len(ret); start += chunk {
 				end := min(start+chunk, len(ret))
 				ids := make([]any, 0, end-start)
@@ -589,7 +598,7 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 	if err != nil {
 		return nil, err
 	}
-	if err := s.removeClaimedPendingReward(ctx, db, ret); err != nil {
+	if err := s.removeClaimedPendingReward(ctx, db, ret, reads); err != nil {
 		return nil, err
 	}
 	return ret, nil
@@ -646,10 +655,11 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 				return err
 			}
 			chunk := max(1, s.dialect.ParameterLimit())
+			reads := newFoldReads()
 			for start := 0; start < len(ids); start += chunk {
 				end := min(start+chunk, len(ids))
 				claimed, err := s.claimUnfoldedRewardCreditsIn(
-					db, ctx, s.claimByIDFrom(),
+					db, ctx, reads, s.claimByIDFrom(),
 					"rao.id IN ("+bindPlaceholders(end-start)+")", nil,
 					ids[start:end]...,
 				)
@@ -658,6 +668,7 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 				}
 				ret = append(ret, claimed...)
 			}
+			s.stashFoldReads(txn, reads)
 			return nil
 		},
 	)

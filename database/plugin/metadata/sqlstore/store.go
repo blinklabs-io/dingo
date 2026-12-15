@@ -1046,6 +1046,7 @@ func (s *Store) dbFromTxn(
 	if sqlTransaction.finished || sqlTransaction.tx == nil {
 		return nil, nil, types.ErrNilTxn
 	}
+	sqlTransaction.calls++
 	db := s.instrumentedQueryer(sqlTransaction.tx)
 	if acc := sqlTransaction.overlayAccumulator; acc != nil &&
 		(acc.overlay != nil || acc.replay != nil) {
@@ -1295,6 +1296,12 @@ type sqlTxn struct {
 	// offsets names the CBOR entries the rows are written with; see
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
+
+	// calls counts the store calls and savepoint statements issued on this
+	// transaction; foldReads and foldReadsAt are explained at stashFoldReads.
+	calls       uint64
+	foldReads   *foldReads
+	foldReadsAt uint64
 }
 
 func (t *sqlTxn) Commit() error {
@@ -1396,6 +1403,7 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 	// above and quoted by the dialect.
 	statement := operation + " " + //nolint:gosec
 		t.owner.dialect.QuoteIdentifier(name)
+	t.calls++
 	if _, err := t.tx.ExecContext(context.Background(), statement); err != nil {
 		return fmt.Errorf("%s: %w", operation, err)
 	}

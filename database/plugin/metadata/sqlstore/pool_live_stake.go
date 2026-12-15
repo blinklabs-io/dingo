@@ -400,75 +400,17 @@ func (s drepPowerOps) applyPoolExpiringDeltas(
 	return nil
 }
 
-// credentialLiveStakePools reads, in one query per chunk of credentials, the
-// pool each credential's reward_live_stake row delegates to. A credential
-// with no row, an unregistered one, or one that delegates to none has no
-// entry. Keys are models.StakeCredentialRef.MapKey.
-func (s *Store) credentialLiveStakePools(
-	ctx context.Context,
-	db queryer,
-	refs []models.StakeCredentialRef,
-) (map[string][]byte, error) {
-	pools := make(map[string][]byte, len(refs))
-	size := s.credentialChunk()
-	for _, part := range chunkByTag(refs, size) {
-		predicate, args := paddedCredentialRefsPredicate(
-			"credential_tag", "staking_key", part, size,
-		)
-		if err := s.readLiveStakePools(ctx, db, predicate, args, pools); err != nil {
-			return nil, err
-		}
-	}
-	return pools, nil
-}
-
-// readLiveStakePools adds to out the pools of the reward_live_stake rows
-// matching predicate.
-func (s *Store) readLiveStakePools(
-	ctx context.Context,
-	db queryer,
-	predicate string,
-	args []any,
-	out map[string][]byte,
-) error {
-	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(`-- name: GetRewardLiveStakePools :many
-SELECT credential_tag, staking_key, pool_key_hash, registered
-FROM reward_live_stake
-WHERE `+predicate), args...)
-	if err != nil {
-		return fmt.Errorf("read live stake pools: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			tag        int64
-			key, pool  []byte
-			registered sql.NullBool
-		)
-		if err := rows.Scan(&tag, &key, &pool, &registered); err != nil {
-			return fmt.Errorf("read live stake pools: %w", err)
-		}
-		share := newLiveStakeShare(registered.Bool, pool, 0, 0)
-		if share.pool == nil {
-			continue
-		}
-		ref := models.NewStakeCredentialRef(uint8(tag), key) //nolint:gosec // stored from uint8
-		out[ref.MapKey()] = share.pool
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read live stake pools: %w", err)
-	}
-	return rows.Close()
-}
-
 // removePendingReward subtracts credits that stopped being pending, a fold
-// or claim, from the pools their credentials delegate to.
+// or claim, from the pools their credentials delegate to. The pools come from
+// the credentials' reward_live_stake rows, one query per chunk of credentials
+// that reads has not read; reads collects what it reads.
 func (s *Store) removePendingReward(
 	ctx context.Context,
 	db queryer,
 	amounts map[string]uint64,
 	refs map[string]models.StakeCredentialRef,
 	order []string,
+	reads *foldReads,
 ) error {
 	var deltas poolLiveStakeDeltas
 	moved := make([]models.StakeCredentialRef, 0, len(order))
@@ -477,7 +419,7 @@ func (s *Store) removePendingReward(
 			moved = append(moved, refs[key])
 		}
 	}
-	pools, err := s.credentialLiveStakePools(ctx, db, moved)
+	pools, err := s.foldPools(ctx, db, moved, reads)
 	if err != nil {
 		return err
 	}
@@ -935,6 +877,7 @@ func (s *Store) removeCredentialPendingReward(
 		map[string]uint64{key: amount},
 		map[string]models.StakeCredentialRef{key: ref},
 		[]string{key},
+		newFoldReads(),
 	)
 }
 
@@ -944,6 +887,7 @@ func (s *Store) removeClaimedPendingReward(
 	ctx context.Context,
 	db queryer,
 	claimed []*models.RewardAccountOutput,
+	reads *foldReads,
 ) error {
 	amounts := make(map[string]uint64)
 	refs := make(map[string]models.StakeCredentialRef)
@@ -963,5 +907,5 @@ func (s *Store) removeClaimedPendingReward(
 		}
 		amounts[key] += amount
 	}
-	return s.removePendingReward(ctx, db, amounts, refs, order)
+	return s.removePendingReward(ctx, db, amounts, refs, order, reads)
 }
