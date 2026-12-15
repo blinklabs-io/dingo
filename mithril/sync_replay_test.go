@@ -1,0 +1,290 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mithril
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/ledgerstate"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/stretchr/testify/require"
+)
+
+// preConwayLedgerState is a ledger state whose current era is Babbage. The
+// import refuses it by era before decoding any era state, so the payload does
+// not need to be a real one.
+func preConwayLedgerState(t *testing.T) []byte {
+	t.Helper()
+	bound := []any{uint64(0), uint64(0), uint64(0)}
+	eraState := []any{uint64(0)}
+	telescope := []any{}
+	for range ledgerstate.EraBabbage {
+		telescope = append(telescope, []any{bound, bound})
+	}
+	telescope = append(telescope, []any{bound, eraState})
+	data, err := cbor.Encode([]any{telescope, []any{[]any{}, []any{}}})
+	require.NoError(t, err)
+	return data
+}
+
+type replayFixtureOptions struct {
+	state []byte
+	// keepChunks selects a database that adopts the chunk files, as a node
+	// without history expiry does.
+	keepChunks bool
+	replay     func(
+		ctx context.Context, db *database.Database, dir string,
+	) error
+}
+
+// syncOverRefusedState runs the real Sync over a verified snapshot whose
+// ancillary ledger state is state, with the given replay hook.
+func syncOverRefusedState(
+	t *testing.T,
+	opts replayFixtureOptions,
+) (SyncConfig, SyncResult, error) {
+	t.Helper()
+	fixture := newV2Fixture(t, v2FixtureOptions{
+		validImmutable:       true,
+		ancillaryLedgerState: opts.state,
+		ancillaryLedgerSlot:  1000,
+	})
+	cfg := SyncConfig{
+		UtxoSet: newSyncTestSet(t),
+		Network: "preprod",
+		DataDir: t.TempDir(),
+		CardanoNodeConfig: testNodeConfigWithMithrilKeys(
+			t, fixture.genesisVKey, fixture.ancillaryVKey,
+		),
+		Backend:           BackendV2,
+		AggregatorURL:     fixture.server.URL,
+		AllowInsecureHTTP: true,
+		VerifyCertChain:   true,
+		CleanupAfterLoad:  false,
+		KeepChunks:        opts.keepChunks,
+		StoragePlugins:    testStoragePlugins(),
+		DatabaseWorkers:   1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ReplayLedger:      opts.replay,
+	}
+	result, err := Sync(context.Background(), cfg)
+	return cfg, result, err
+}
+
+// stubReplay stands in for the ImmutableDB replay: it records its arguments
+// and leaves the ledger tip where a complete replay would.
+func stubReplay(
+	t *testing.T,
+	calls *int,
+	dirs *[]string,
+	tipSlot uint64,
+) func(context.Context, *database.Database, string) error {
+	_, certifiedHash := validImmutableFiles(t, 1000)
+	return func(_ context.Context, db *database.Database, dir string) error {
+		*calls++
+		*dirs = append(*dirs, dir)
+		return db.SetTip(ochainsync.Tip{
+			Point:       ocommon.NewPoint(tipSlot, certifiedHash),
+			BlockNumber: 2,
+		}, nil)
+	}
+}
+
+func openReplayedDB(t *testing.T, cfg SyncConfig) *database.Database {
+	t.Helper()
+	db, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: cfg.DataDir, StorageMode: "core", Logger: cfg.Logger,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbtest.CloseDatabase(db) })
+	return db
+}
+
+func TestSyncReplaysLedgerWhenStateIsPreConway(t *testing.T) {
+	t.Parallel()
+	for _, keepChunks := range []bool{false, true} {
+		name := "history expiry"
+		if keepChunks {
+			name = "chunk files kept"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls int
+			var dirs []string
+			cfg, result, err := syncOverRefusedState(t, replayFixtureOptions{
+				state:      preConwayLedgerState(t),
+				keepChunks: keepChunks,
+				replay:     stubReplay(t, &calls, &dirs, 1000),
+			})
+			require.NoError(t, err,
+				"a refused pre-Conway state must fall back to a replay")
+			require.Equal(t, 1, calls)
+			require.Equal(t, uint64(1000), result.LedgerSlot)
+			require.NotNil(t, result.Snapshot)
+			require.True(t, hasChunkFiles(dirs[0]),
+				"the replay must be given the verified immutable files")
+
+			if keepChunks {
+				return
+			}
+			db := openReplayedDB(t, cfg)
+			status, err := db.GetChainState("sync_status", nil)
+			require.NoError(t, err)
+			require.Empty(t, status, "a completed bootstrap clears sync_status")
+			boundary, err := db.MithrilTrustBoundarySlotStrict(nil)
+			require.NoError(t, err)
+			require.Zero(t, boundary,
+				"a replayed ledger trusts no snapshot state")
+			tip, err := db.GetTip(nil)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1000), tip.Point.Slot)
+		})
+	}
+}
+
+func TestSyncPreConwayStateStaysRefusedWithoutReplay(t *testing.T) {
+	t.Parallel()
+	_, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state: preConwayLedgerState(t),
+	})
+	require.ErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+}
+
+func TestSyncDoesNotReplayOtherLedgerStateFailures(t *testing.T) {
+	t.Parallel()
+	var calls int
+	var dirs []string
+	_, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:  []byte{0xff},
+		replay: stubReplay(t, &calls, &dirs, 1000),
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	require.Zero(t, calls, "only a pre-Conway state is replaced by a replay")
+}
+
+func TestSyncReplayFailureLeavesTheSyncResumable(t *testing.T) {
+	t.Parallel()
+	failure := errors.New("replay failed")
+	cfg, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state: preConwayLedgerState(t),
+		replay: func(context.Context, *database.Database, string) error {
+			return failure
+		},
+	})
+	require.ErrorIs(t, err, failure)
+	db := openReplayedDB(t, cfg)
+	status, err := db.GetChainState("sync_status", nil)
+	require.NoError(t, err)
+	require.Equal(t, syncStatusInProgress, status)
+}
+
+func TestSyncReplayMustReachTheCertifiedTip(t *testing.T) {
+	t.Parallel()
+	var calls int
+	var dirs []string
+	cfg, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:  preConwayLedgerState(t),
+		replay: stubReplay(t, &calls, &dirs, 999),
+	})
+	require.ErrorContains(t, err, "certified ImmutableDB tip")
+	db := openReplayedDB(t, cfg)
+	status, err := db.GetChainState("sync_status", nil)
+	require.NoError(t, err)
+	require.Equal(t, syncStatusInProgress, status)
+}
+
+func TestSyncReplayMustReachTheCertifiedBlock(t *testing.T) {
+	t.Parallel()
+	otherHash := make([]byte, 32)
+	otherHash[0] = 0x01
+	cfg, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state: preConwayLedgerState(t),
+		replay: func(_ context.Context, db *database.Database, _ string) error {
+			return db.SetTip(ochainsync.Tip{
+				Point:       ocommon.NewPoint(1000, otherHash),
+				BlockNumber: 2,
+			}, nil)
+		},
+	})
+	require.ErrorContains(t, err, "certified ImmutableDB tip",
+		"a replayed tip at the certified slot on another block must fail")
+	db := openReplayedDB(t, cfg)
+	status, err := db.GetChainState("sync_status", nil)
+	require.NoError(t, err)
+	require.Equal(t, syncStatusInProgress, status)
+}
+
+func TestReplaysLedgerOnlyForAFreshBootstrapOfAPreConwayState(t *testing.T) {
+	t.Parallel()
+	replay := func(context.Context, *database.Database, string) error {
+		return nil
+	}
+	preConway := fmt.Errorf(
+		"selecting ledger state: %w", ledgerstate.ErrPreConwaySnapshotUnsupported,
+	)
+	tests := []struct {
+		name    string
+		cfg     SyncConfig
+		catchUp bool
+		err     error
+		want    bool
+	}{
+		{
+			name: "fresh bootstrap of a pre-Conway state",
+			cfg:  SyncConfig{ReplayLedger: replay},
+			err:  preConway,
+			want: true,
+		},
+		{
+			name:    "catch-up",
+			cfg:     SyncConfig{ReplayLedger: replay},
+			catchUp: true,
+			err:     preConway,
+		},
+		{
+			name: "reward-state repair",
+			cfg: SyncConfig{
+				ReplayLedger:            replay,
+				RepairLegacyRewardState: true,
+			},
+			err: preConway,
+		},
+		{
+			name: "no replay configured",
+			err:  preConway,
+		},
+		{
+			name: "another import failure",
+			cfg:  SyncConfig{ReplayLedger: replay},
+			err:  errors.New("ancillary signature mismatch"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, tc.cfg.replaysLedger(tc.catchUp, tc.err))
+		})
+	}
+}
