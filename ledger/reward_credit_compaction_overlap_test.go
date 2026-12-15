@@ -16,7 +16,6 @@ package ledger
 
 import (
 	"context"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -380,11 +379,15 @@ func TestClosingTheLedgerEndsACompactionWaitingForBlockApply(t *testing.T) {
 	unlock := func() { unlockOnce.Do(ls.transactionEventMutex.Unlock) }
 	closed := make(chan error, 1)
 	finished := make(chan struct{})
+	closing := false
 	// A failing test must let the fold and Close end before the fixture
-	// closes the database under them.
+	// closes the database under them, and waits for Close only if it began.
 	defer func() {
 		unlock()
-		<-finished
+		if closing {
+			<-finished
+		}
+		ls.rewardCreditCompactionWG.Wait()
 	}()
 
 	// A block's transaction that stays open through Close.
@@ -402,6 +405,7 @@ func TestClosingTheLedgerEndsACompactionWaitingForBlockApply(t *testing.T) {
 			return strings.Contains(g, "lockTransactionEventsUntilClosed") &&
 				strings.Contains(g, "[select")
 		})
+	closing = true
 	go func() {
 		defer close(finished)
 		closed <- ls.Close()
@@ -411,10 +415,9 @@ func TestClosingTheLedgerEndsACompactionWaitingForBlockApply(t *testing.T) {
 		"Close waited for a fold that was waiting for an open block transaction",
 	))
 	// The block still holds its lock: nothing may still be waiting for it.
-	stacks := make([]byte, 1<<20)
-	stacks = stacks[:runtime.Stack(stacks, true)]
-	require.NotContains(t, string(stacks), "lockTransactionEventsUntilClosed",
-		"a wait for the block's lock outlived Close")
+	require.Zero(t, countGoroutines(func(g string) bool {
+		return strings.Contains(g, "lockTransactionEventsUntilClosed")
+	}), "a wait for the block's lock outlived Close")
 	unlock()
 	require.Equal(t, due, unfoldedCreditCount(t, f),
 		"a fold that gave up its wait wrote nothing")
@@ -491,9 +494,13 @@ func TestFoldAfterAWriterDoesNotStartOnceTheLedgerCloses(t *testing.T) {
 	writerDone := func() { writerOnce.Do(ls.rewardPrecomputeWriteMu.Unlock) }
 	closed := make(chan error, 1)
 	finished := make(chan struct{})
+	closing := false
 	defer func() {
 		writerDone()
-		<-finished
+		if closing {
+			<-finished
+		}
+		ls.rewardCreditCompactionWG.Wait()
 	}()
 
 	// A reward writer's transaction that is open when Close begins.
@@ -508,6 +515,7 @@ func TestFoldAfterAWriterDoesNotStartOnceTheLedgerCloses(t *testing.T) {
 			return strings.Contains(g, "lockRewardCreditFold") &&
 				strings.Contains(g, "[sync.Mutex.Lock")
 		})
+	closing = true
 	go func() {
 		defer close(finished)
 		closed <- ls.Close()
@@ -526,8 +534,6 @@ func TestFoldAfterAWriterDoesNotStartOnceTheLedgerCloses(t *testing.T) {
 func waitForGoroutine(t *testing.T, what string, match func(string) bool) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		buf := make([]byte, 1<<20)
-		buf = buf[:runtime.Stack(buf, true)]
-		return slices.ContainsFunc(strings.Split(string(buf), "\n\n"), match)
+		return countGoroutines(match) > 0
 	}, testutil.AsyncWait, 5*time.Millisecond, "waiting for %s", what)
 }
