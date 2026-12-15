@@ -31,7 +31,9 @@ const sqlitePragmaRestoreTimeout = 5 * time.Second
 
 type Runner struct {
 	// AfterBackfillCommit runs with the reserved connection idle, after data and
-	// cursor commit together. It must not borrow DB's reserved connection.
+	// cursor commit together, between batches only: the final batch is followed
+	// by the contract phase, so maintenance there could only fail a finished
+	// backfill. It must not borrow DB's reserved connection.
 	// An error stops the run with that batch already durably resumable.
 	AfterBackfillCommit func(context.Context) error
 	// BeforeUpgrade checks startup prerequisites under the migration lock,
@@ -352,7 +354,7 @@ func (r *Runner) runBackfill(
 			return cursor, err
 		}
 		cursor = result.Cursor
-		if r.AfterBackfillCommit != nil {
+		if r.AfterBackfillCommit != nil && !result.Done {
 			if err := r.AfterBackfillCommit(ctx); err != nil {
 				return cursor, fmt.Errorf("after backfill commit: %w", err)
 			}

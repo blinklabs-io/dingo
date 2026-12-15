@@ -952,11 +952,14 @@ predecessor is applied before its descendants. A database may already have one
 such sibling applied when another is added; the runner retains the completed
 migration and applies the missing sibling without replaying or reordering it.
 SQLite backfills retain the background PASSIVE checkpoint and attempt a
-size- and cadence-gated WAL reset between committed batches, using a dedicated
-nonblocking maintenance connection. The runner pauses before beginning its next
-transaction, allowing reset without borrowing its reserved writer connection.
-Pinned readers defer reset; maintenance errors stop startup with the batch data
-and cursor already committed and resumable.
+size- and cadence-gated WAL reset between committed batches (not after the
+final one), using a dedicated nonblocking maintenance connection. The reset
+runs at most every two seconds and only when the `-wal` file is at least 64 MiB.
+The runner pauses before beginning its next transaction, allowing reset without
+borrowing its reserved writer connection. Lock contention, such as a pinned
+reader or a running PASSIVE checkpoint, defers the reset silently. Any other
+maintenance error, and cancellation, stops startup with the batch data and
+cursor already committed and resumable.
 
 Stored versions are validated by identifier, checksum, and predecessor state;
 an incomplete migration requires its predecessor to be complete. Keep migration

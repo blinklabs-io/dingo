@@ -111,6 +111,10 @@ func TestMigrationCheckpointAtCommittedBoundary(t *testing.T) {
 	require.Equal(t, 7, committed)
 	// Re-enter the same runner: committed rows must not be copied again.
 	require.NoError(t, runner.Run(ctx))
+	// The hook does not run after the final batch (row 20), so the last
+	// observed commit is row 19.
+	require.Equal(t, 19, committed)
+	require.NoError(t, observer.QueryRowContext(ctx, "SELECT COUNT(*) FROM payload").Scan(&committed))
 	require.Equal(t, 20, committed)
 	require.Less(t, maximum, int64(256<<10))
 	var result string
