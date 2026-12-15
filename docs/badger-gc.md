@@ -136,7 +136,7 @@ Available environment controls are:
 ## Measured comparison and default decision
 
 The reference measurements used Linux/arm64, a 128-core Neoverse-N1 host,
-Go 1.26.9, an ext filesystem, and revision `ad0c4b9666d6` plus this benchmark.
+the `go1.26.9` toolchain, an ext filesystem, and revision `ad0c4b9666d6` plus this benchmark.
 Each table reports the median of three runs. CPU is the whole command's
 `/usr/bin/time -v` percentage; process I/O is the median per sub-benchmark.
 Cached reads commonly report zero physical read bytes. Throughput varied

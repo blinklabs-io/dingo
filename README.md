@@ -96,7 +96,7 @@ and extracted. If install scripts were disabled for a global installation,
 `npm test` checks the packed package and local, global and npx invocation using
 an isolated release archive fixture.
 
-Use Go 1.26 or later and `make`:
+Use Go 1.27 or later and `make`:
 
 ```sh
 make build

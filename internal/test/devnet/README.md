@@ -178,7 +178,7 @@ someone quietly speeds them up.
 ## Docker runtime prerequisites
 
 - Docker with the Compose plugin (`docker compose version` must work).
-- Go 1.26+ on the host (matching `go.mod`) to run the integration tests.
+- Go 1.27+ on the host (matching `go.mod`) to run the integration tests.
 - Outbound network access on first run to pull
   `ghcr.io/blinklabs-io/cardano-node:11.1.3-2` (conformance mode only) and to
   clone `cardano-foundation/testnet-generation-tool` inside the configurator
