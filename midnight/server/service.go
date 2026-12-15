@@ -451,6 +451,17 @@ func (s *service) GetStableBlock(
 		tip.Number-blk.Number < uint64(req.GetStabilityOffset()) {
 		return &midnight.StableBlockResponse{}, nil
 	}
+	// The hash lookup also finds blocks a rollback replaced, and the tip
+	// lookup is a separate read. Confirm blk is still the canonical block at
+	// its own index after the tip is known. A lookup by number would not do:
+	// a Byron epoch boundary block shares its number with the block before it.
+	canonical, err := s.db.IsCanonicalBlock(ctx, blk.Hash)
+	if err != nil {
+		return nil, s.internalError("check canonical block", err)
+	}
+	if !canonical {
+		return &midnight.StableBlockResponse{}, nil
+	}
 	pb, err := s.buildBlock(ctx, blk)
 	if err != nil {
 		return nil, s.internalError("build block", err)

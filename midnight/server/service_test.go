@@ -891,3 +891,89 @@ func TestGetStableBlock_AsOfTimestampOutOfDomain(t *testing.T) {
 	)
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }
+
+// TestGetStableBlock_ReplacedBlockIsNotStable verifies that a stored block
+// whose index entry a rollback handed to a replacement block yields an empty
+// response, even though it is still found by hash and the tip satisfies the
+// stability offset.
+func TestGetStableBlock_ReplacedBlockIsNotStable(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	retained := insertPlaceholderBlock(t, db, 10, 10, 0xAA)
+	replacement := insertPlaceholderBlock(t, db, 10, 11, 0xCC)
+	insertPlaceholderBlock(t, db, 30, 31, 0xBB)
+
+	addr := startTestServerWithConfig(
+		t,
+		server.Config{
+			Database:  server.NewDatabase(db),
+			SlotTimer: fakeSlotTimer{},
+		},
+	)
+	client := dialClient(t, addr)
+
+	resp, err := client.GetStableBlock(
+		callCtx(t),
+		&midnight.StableBlockRequest{
+			BlockHash:       retained.Hash,
+			StabilityOffset: 10,
+		},
+	)
+	require.NoError(t, err)
+	require.Nil(
+		t,
+		resp.GetBlock(),
+		"block replaced by a rollback must not be returned as stable",
+	)
+
+	resp, err = client.GetStableBlock(
+		callCtx(t),
+		&midnight.StableBlockRequest{
+			BlockHash:       replacement.Hash,
+			StabilityOffset: 10,
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetBlock(), "replacement block must be stable")
+	require.Equal(t, replacement.Slot, resp.GetBlock().GetSlotNumber())
+}
+
+// TestGetStableBlock_EpochBoundaryBlockIsStable verifies that a Byron epoch
+// boundary block, which shares its block number with the block before it,
+// is returned as stable. Looking the block up by number would find the
+// earlier block and reject the boundary block as non-canonical.
+func TestGetStableBlock_EpochBoundaryBlockIsStable(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	insertPlaceholderBlock(t, db, 10, 10, 0x01)
+	ebb := models.Block{
+		ID:     11 + database.BlockInitialIndex,
+		Number: 10,
+		Slot:   20,
+		Hash:   append([]byte{0x02}, make([]byte, 31)...),
+		Cbor:   []byte{0x01},
+		Type:   1,
+	}
+	createBlock(t, db, ebb)
+	insertPlaceholderBlock(t, db, 30, 40, 0x03)
+
+	addr := startTestServerWithConfig(
+		t,
+		server.Config{
+			Database:  server.NewDatabase(db),
+			SlotTimer: fakeSlotTimer{},
+		},
+	)
+	client := dialClient(t, addr)
+
+	resp, err := client.GetStableBlock(
+		callCtx(t),
+		&midnight.StableBlockRequest{
+			BlockHash:       ebb.Hash,
+			StabilityOffset: 10,
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetBlock(), "epoch boundary block must be stable")
+	require.Equal(t, ebb.Slot, resp.GetBlock().GetSlotNumber())
+}
