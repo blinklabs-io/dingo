@@ -76,16 +76,16 @@ func TestWithoutReportedBadInputs(t *testing.T) {
 		Err:   errors.New("not found"),
 	}
 
-	reportedPtr := fmt.Errorf("rule 34: %w", &lcommon.InputResolutionError{
+	reportedPtr := fmt.Errorf("rule 34: %w", error(&lcommon.InputResolutionError{
 		Input: unknown,
 		Err:   errors.New("not found"),
-	})
+	}))
 	reportedRefPtr := fmt.Errorf(
 		"fee: %w",
-		&lcommon.ReferenceInputResolutionError{
+		error(&lcommon.ReferenceInputResolutionError{
 			Input: unknown,
 			Err:   errors.New("not found"),
-		},
+		}),
 	)
 	unreportedPtr := &lcommon.InputResolutionError{
 		Input: other,

@@ -637,7 +637,7 @@ func TestLocalTxSubmissionRejectReason_InputSetEmptyIsStructured(t *testing.T) {
 				"value":           shelley.InputSetEmptyUtxoError{},
 				"pointer":         &shelley.InputSetEmptyUtxoError{},
 				"wrapped value":   fmt.Errorf("validate: %w", shelley.InputSetEmptyUtxoError{}),
-				"wrapped pointer": fmt.Errorf("validate: %w", &shelley.InputSetEmptyUtxoError{}),
+				"wrapped pointer": fmt.Errorf("validate: %w", error(&shelley.InputSetEmptyUtxoError{})),
 			} {
 				t.Run(name, func(t *testing.T) {
 					err := newLocalTxSubmissionRejectReason(era, cause)
