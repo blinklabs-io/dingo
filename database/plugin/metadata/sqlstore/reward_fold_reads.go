@@ -55,7 +55,8 @@ type foldPrior struct {
 
 // foldReads holds the account and reward_live_stake rows a claim read, by
 // credential MapKey. A nil entry records a credential read and found to have
-// no row, which the credit must not read again either.
+// no row: the credit's batched read skips it, and the per-credential refresh
+// it then takes reads that row itself.
 type foldReads struct {
 	accounts map[string]*creditedAccount
 	priors   map[string]*foldPrior

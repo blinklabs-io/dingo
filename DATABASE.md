@@ -6972,7 +6972,8 @@ credits (`AddAccountRewardByCredential`) retain that full-scan path
 
 A batch of up to 200 credits writes its account balances with one `UPDATE`,
 reads the stored rows with one `SELECT` per credential tag (none for the rows a
-claim directly before it read), and upserts the
+claim directly before it read, once each: a credential that a later batch of
+the call repeats is read again), and upserts the
 rows of credentials that have a total as multi-row inserts, so its statement
 count does not grow with its accounts (`applyRewardCreditUpdates`). The flush then adds the delta once, and the
 result equals the per-transaction path for any order of stake changes and

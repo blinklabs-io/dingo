@@ -141,7 +141,6 @@ func foldRound(
 	}
 }
 
-// foldCredits are the credits a fold writes for claimed outputs.
 func foldCredits(claimed []*models.RewardAccountOutput) []models.AccountRewardCredit {
 	credits := make([]models.AccountRewardCredit, 0, len(claimed))
 	for _, o := range claimed {
@@ -212,7 +211,6 @@ ORDER BY name`)
 	return state
 }
 
-// foldTableDigests digests each table of state.
 func foldTableDigests(state map[string][]string) map[string]string {
 	digests := make(map[string]string, len(state))
 	for table, lines := range state {
@@ -378,8 +376,8 @@ func foldReadCounts(
 // TestFoldReadsEachCredentialRowOnce folds a round in one transaction per
 // chunk and requires one read of the account rows and one of the live stake
 // rows per chunk, where the claim and the credit each read both before. The
-// edge fixture holds credentials with no live stake row, which the credit must
-// not look for again.
+// edge fixture holds credentials with no live stake row, which the credit's
+// batched read must not look for again; they take the per-credential refresh.
 func TestFoldReadsEachCredentialRowOnce(t *testing.T) {
 	t.Parallel()
 	for name, seed := range map[string]func(*testing.T, *Store){
@@ -398,6 +396,29 @@ func TestFoldReadsEachCredentialRowOnce(t *testing.T) {
 			require.Equal(t, chunks, liveStake, "live stake reads per fold")
 		})
 	}
+}
+
+// TestFoldPendingClaimReadsCredentialRowsOnce claims one credential's pending
+// credits and credits them in the same transaction, as a withdrawal does, and
+// requires one read of the account rows and one of the live stake rows.
+func TestFoldPendingClaimReadsCredentialRowsOnce(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	w := seedFoldFixture(t, store, 40)
+	mark := len(recorder.executions())
+	txn := store.Transaction(context.Background())
+	claimed, err := store.ClaimPendingRewardCreditsForCredential(
+		0, w.creds[1].stake.Bytes(), txn,
+	)
+	require.NoError(t, err)
+	require.NotEmpty(t, claimed)
+	require.NoError(t, store.AddAccountRewardsByCredential(
+		foldCredits(claimed), txn,
+	))
+	require.NoError(t, txn.Commit())
+	accounts, liveStake := foldReadCounts(recorder, mark)
+	require.Equal(t, 1, accounts, "account reads per pending fold")
+	require.Equal(t, 1, liveStake, "live stake reads per pending fold")
 }
 
 // TestFoldCreditWithoutActiveAccountFails requires a credit to a credential
