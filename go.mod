@@ -18,10 +18,10 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.10
 	github.com/aws/smithy-go v1.28.11
 	github.com/blinklabs-io/bark v0.6.0
-	github.com/blinklabs-io/bursa v0.30.0
+	github.com/blinklabs-io/bursa v0.31.1-0.20261215221157-fa4f7c0afa1f
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
-	github.com/blinklabs-io/gouroboros v0.225.6
+	github.com/blinklabs-io/gouroboros v0.225.7-0.20261215221003-d26ac593b9b6
 	github.com/blinklabs-io/ouroboros-mock v0.22.1
 	github.com/blinklabs-io/plutigo v0.13.2
 	github.com/blockfrost/blockfrost-go v0.5.0
@@ -60,17 +60,17 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.uber.org/automaxprocs v1.6.0
 	go.uber.org/goleak v1.3.0
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
 	google.golang.org/api v0.317.0
 	google.golang.org/grpc v1.87.0-dev
 	google.golang.org/grpc/cmd/protoc-gen-go-grpc v1.6.2
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 // XXX: uncomment when testing local changes to gouroboros
@@ -192,6 +192,7 @@ require (
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
+	github.com/pornin/go-fn-dsa v0.3.0 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect
@@ -223,8 +224,8 @@ require (
 	go.opentelemetry.io/proto/otlp v1.11.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto v0.0.0-20261012220534-4341edf3f941 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261118221215-c8830f628b3f // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972 // indirect
