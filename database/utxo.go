@@ -836,8 +836,10 @@ func (d *Database) UtxosByAddress(
 // producing and spending chain positions. The metadata store performs the
 // indexed coarse query; this coordinated layer resolves output CBOR and
 // completes exact-address matching, which cannot be done from credential
-// columns alone. For a bounded exact-address query, Limit applies to exact
-// matches rather than coarse SQL candidates.
+// columns alone. Once the API-mode address index is complete the store also
+// matches exact addresses on it, so outputs that only share an address's
+// credentials are neither read nor decoded. For a bounded exact-address
+// query, Limit applies to exact matches rather than coarse SQL candidates.
 func (d *Database) UtxosWithHistory(
 	q *models.UtxoHistoryQuery,
 	txn *Txn,
@@ -874,7 +876,26 @@ func (d *Database) utxosWithHistory(
 	}
 	requiresExact := !q.MatchAllAddresses &&
 		models.RequiresExactAddressFilter(q.AddressPatterns)
-	if !requiresExact || q.Limit <= 0 {
+	if requiresExact || q.ExactAddressIndexed {
+		indexed := false
+		if requiresExact {
+			var err error
+			indexed, err = d.ExactAddressIndexComplete(txn)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if indexed != q.ExactAddressIndexed {
+			indexedQuery := *q
+			indexedQuery.ExactAddressIndexed = indexed
+			q = &indexedQuery
+		}
+	}
+	// With the address index complete the store matches exact addresses in
+	// SQL, so every row it returns is a match and the requested limit bounds
+	// the read directly; the batched scan below exists only to skip rows that
+	// share credentials with a requested address.
+	if !requiresExact || q.Limit <= 0 || q.ExactAddressIndexed {
 		readQuery := q
 		if maxCandidates >= 0 &&
 			(q.Limit <= 0 || q.Limit > maxCandidates+1) {
