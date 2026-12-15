@@ -86,6 +86,13 @@ type ConnectionManager struct {
 	// acceptBackoffSleep waits out an accept-retry delay and reports whether
 	// the wait completed; false means the context ended it.
 	acceptBackoffSleep func(context.Context, time.Duration) bool
+	// startMuxer lets a registered connection's muxer dispatch protocol
+	// messages. Protocol callbacks look their connection up in the manager,
+	// so this must not run before the connection is registered.
+	startMuxer func(*ouroboros.Connection)
+	// connectionWatcherExited, when set, runs as a connection's close watcher
+	// exits, after every close event and callback for that connection.
+	connectionWatcherExited func(*ouroboros.Connection)
 	// resolveDeferredOnce guards the one-time evaluation of
 	// ListenersProvider/OutboundConnOptsProvider. Using sync.Once also
 	// supplies the happens-before edge that lets the resolved slices be read
@@ -227,6 +234,7 @@ func NewConnectionManager(cfg ConnectionManagerConfig) *ConnectionManager {
 	c := &ConnectionManager{
 		config:             cfg,
 		acceptBackoffSleep: sleepContext,
+		startMuxer:         startConnectionMuxer,
 		connections: make(
 			map[ouroboros.ConnectionId]*connectionInfo,
 		),
@@ -996,6 +1004,9 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 	c.updateConnectionMetrics()
 	go func() {
 		defer c.goroutineWg.Done()
+		if exited := c.connectionWatcherExited; exited != nil {
+			defer exited(conn)
+		}
 		if isNtC && trustedLocal {
 			defer func() {
 				c.unregisterTrustedNtCActivity(connId, conn)
@@ -1080,6 +1091,10 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 		}
 	}()
 	return true
+}
+
+func startConnectionMuxer(conn *ouroboros.Connection) {
+	conn.Muxer().Start()
 }
 
 // errConnectionReplaced is the error reported to ConnClosedFunc for a

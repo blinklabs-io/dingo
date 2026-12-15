@@ -223,18 +223,50 @@ func waitForConnectionManagerWatchers(
 	}
 }
 
-// closeOrderRuns is how many times the tests below repeat their scenario. They
-// close a stale connection and its replacement at once, and the two watcher
-// goroutines run in either order. Only the stale-first order lets a missing
-// stale-close guard show, so repeating makes that order all but certain to occur
-// instead of leaving it to the scheduler.
-const closeOrderRuns = 64
+// watchConnectionWatcherExits reports each connection whose close watcher has
+// exited. A test that closes an evicted connection waits for its watcher here
+// before closing the replacement, so the stale close is always handled while
+// the replacement is still registered: the only order in which a missing
+// stale-close guard can show.
+func watchConnectionWatcherExits(
+	cm *ConnectionManager,
+) <-chan *ouroboros.Connection {
+	exited := make(chan *ouroboros.Connection, 4)
+	cm.connectionWatcherExited = func(conn *ouroboros.Connection) {
+		exited <- conn
+	}
+	return exited
+}
+
+// requireStaleCloseHandled closes stale, which replacement evicted, and waits
+// for its watcher to finish handling that close. The replacement must still
+// be registered afterwards.
+func requireStaleCloseHandled(
+	t *testing.T,
+	cm *ConnectionManager,
+	exited <-chan *ouroboros.Connection,
+	stale *ouroboros.Connection,
+	replacement *ouroboros.Connection,
+	err error,
+) {
+	t.Helper()
+	stale.ErrorChan() <- err
+	require.Same(t, stale, testutil.RequireReceive(
+		t, exited, testutil.AsyncWait,
+		"evicted connection's watcher did not exit",
+	))
+	require.Same(
+		t,
+		replacement,
+		cm.GetConnectionById(replacement.Id()),
+		"evicted connection's close removed its replacement",
+	)
+}
 
 // drainBuffered returns every value already queued on ch without waiting. It
-// observes completeness only when the producer has finished, such as after
-// waitForConnectionManagerWatchers: the close callbacks and event publishes
-// run inside the watcher goroutines, so once those have exited an absent value
-// can no longer arrive.
+// observes completeness only when the producer has finished: the close
+// callbacks and event publishes run inside a connection's watcher goroutine,
+// so once that watcher has exited an absent value can no longer arrive.
 func drainBuffered[T any](ch <-chan T) []T {
 	var out []T
 	for {
@@ -266,34 +298,34 @@ func TestAddConnectionRejectsInboundCollisionWithOutbound(t *testing.T) {
 func TestReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
 	t.Parallel()
 
-	for range closeOrderRuns {
-		runReplacedConnectionCloseDoesNotPublishStaleEvent(t)
-	}
-}
-
-func runReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
-	t.Helper()
-
 	bus := event.NewEventBus(nil, nil)
 	defer bus.Close()
 	_, closeEvents := bus.Subscribe(ConnectionClosedEventType)
 
 	cm := NewConnectionManager(ConnectionManagerConfig{EventBus: bus})
+	exited := watchConnectionWatcherExits(cm)
 	inbound := newUnstartedConnection(t)
 	outbound := newUnstartedConnection(t)
-	staleErr := errors.New("stale connection closed")
 	liveErr := errors.New("live connection closed")
 
 	require.True(t, cm.AddConnection(inbound, true, "1.2.3.4:3001"))
 	require.True(t, cm.AddConnection(outbound, false, "1.2.3.4:3001"))
 	require.Same(t, outbound, cm.GetConnectionById(outbound.Id()))
 
-	inbound.ErrorChan() <- staleErr
-	outbound.ErrorChan() <- liveErr
-	// Both watchers have finished, so every event they would publish is
-	// already queued.
-	waitForConnectionManagerWatchers(t, cm)
+	requireStaleCloseHandled(
+		t, cm, exited, inbound, outbound,
+		errors.New("stale connection closed"),
+	)
+	// Publishing is synchronous in the watcher, so an event for the stale
+	// close would already be queued.
+	require.Empty(
+		t,
+		drainBuffered(closeEvents),
+		"stale connection close must not publish an event",
+	)
 
+	outbound.ErrorChan() <- liveErr
+	waitForConnectionManagerWatchers(t, cm)
 	evt := testutil.RequireReceive(
 		t,
 		closeEvents,
@@ -306,7 +338,7 @@ func runReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
 	require.Empty(
 		t,
 		drainBuffered(closeEvents),
-		"stale connection close must not publish an event",
+		"only the live connection's close may publish an event",
 	)
 }
 
@@ -323,14 +355,6 @@ func runReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
 func TestSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 	t.Parallel()
 
-	for range closeOrderRuns {
-		runSameDirectionCollisionNotifiesEvictedConnection(t)
-	}
-}
-
-func runSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
-	t.Helper()
-
 	type call struct {
 		isNtC bool
 		err   error
@@ -341,6 +365,7 @@ func runSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 			calls <- call{isNtC: isNtC, err: err}
 		},
 	})
+	exited := watchConnectionWatcherExits(cm)
 	first := newUnstartedConnection(t)
 	second := newUnstartedConnection(t)
 
@@ -364,19 +389,22 @@ func runSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 	require.ErrorIs(t, c.err, errConnectionReplaced)
 
 	// The evicted connection's own ErrorChan send must not produce a second,
-	// stale call once it is actually closed. The replacement's close is the
-	// only call that may follow.
-	first.ErrorChan() <- errors.New("evicted connection closed")
+	// stale call once it is actually closed.
+	requireStaleCloseHandled(
+		t, cm, exited, first, second,
+		errors.New("evicted connection closed"),
+	)
+	require.Empty(
+		t,
+		drainBuffered(calls),
+		"evicted connection's own close must not re-trigger ConnClosedFunc",
+	)
+
 	second.ErrorChan() <- nil
 	waitForConnectionManagerWatchers(t, cm)
 	remaining := drainBuffered(calls)
-	require.Len(
-		t,
-		remaining,
-		1,
-		"evicted connection's own close must not re-trigger ConnClosedFunc",
-	)
-	require.NoError(t, remaining[0].err, "only the replacement's close may follow")
+	require.Len(t, remaining, 1, "the replacement's close must be reported")
+	require.NoError(t, remaining[0].err)
 }
 
 func TestConnectionClosedOwnerCallbackPreservesConnectionLifetime(t *testing.T) {
@@ -413,14 +441,6 @@ func TestConnectionClosedOwnerCallbackPreservesConnectionLifetime(t *testing.T) 
 func TestInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 	t.Parallel()
 
-	for range closeOrderRuns {
-		runInboundCollisionOwnerCallbackUsesEvictedConnection(t)
-	}
-}
-
-func runInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
-	t.Helper()
-
 	type call struct {
 		conn  *ouroboros.Connection
 		isNtC bool
@@ -432,6 +452,7 @@ func runInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 			calls <- call{conn: conn, isNtC: isNtC, err: err}
 		},
 	})
+	exited := watchConnectionWatcherExits(cm)
 	inbound := newUnstartedConnection(t)
 	outbound := newUnstartedConnection(t)
 
@@ -456,7 +477,16 @@ func runInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 	// The evicted transport may report its own close after the synchronous
 	// collision notification, but that stale report must not invoke the owner
 	// callback again or remove the replacement's ownership.
-	inbound.ErrorChan() <- errors.New("late evicted close")
+	requireStaleCloseHandled(
+		t, cm, exited, inbound, outbound,
+		errors.New("late evicted close"),
+	)
+	require.Empty(
+		t,
+		drainBuffered(calls),
+		"evicted connection's late close must not trigger a duplicate callback",
+	)
+
 	outbound.ErrorChan() <- errors.New("live connection closed")
 	waitForConnectionManagerWatchers(t, cm)
 	closed := testutil.RequireReceive(
@@ -468,11 +498,7 @@ func runInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 	require.Same(t, outbound, closed.conn)
 	require.False(t, closed.isNtC)
 	require.EqualError(t, closed.err, "live connection closed")
-	require.Empty(
-		t,
-		drainBuffered(calls),
-		"evicted connection's late close must not trigger a duplicate callback",
-	)
+	require.Empty(t, drainBuffered(calls), "replacement closed more than once")
 }
 
 func requireNtCCleanupCounts(

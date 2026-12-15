@@ -100,7 +100,7 @@ func TestCreateUnixSocketListenerPreservesLinuxAbstractAddress(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 	require.Equal(t, address, listener.Addr().String())
 
-	conn, err := net.DialTimeout("unix", address, time.Second)
+	conn, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -165,7 +165,7 @@ func TestStartListener_UnixSocket_AcceptsStickyMutableParent(t *testing.T) {
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))
 	})
-	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	conn, err := net.DialTimeout("unix", socketPath, testutil.AsyncWait)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -414,7 +414,7 @@ func TestStartListener_UnixSocket_ErrorOnLiveSocket(t *testing.T) {
 	require.Error(t, err, "Start should fail when socket path is live")
 	assert.Contains(t, err.Error(), "live unix socket")
 
-	conn, dialErr := net.DialTimeout("unix", socketPath, time.Second)
+	conn, dialErr := net.DialTimeout("unix", socketPath, testutil.AsyncWait)
 	require.NoError(t, dialErr, "incumbent live socket should remain reachable")
 	require.NoError(t, conn.Close())
 }
@@ -551,7 +551,7 @@ func TestCreateUnixSocketListenerChecksAddressLength(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
-	conn, err := net.DialTimeout("unix", address, time.Second)
+	conn, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -568,7 +568,7 @@ func TestPublishedUnixListenerReportsPublishedLocalAddr(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 
-	client, err := net.DialTimeout("unix", address, time.Second)
+	client, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	defer client.Close()
 	accepted, err := listener.Accept()
@@ -616,10 +616,10 @@ func TestStartListener_UnixSocket_InboundEventReportsPublishedAddr(
 		require.NoError(t, cm.Stop(stopCtx))
 	})
 
-	conn, err := net.DialTimeout("unix", address, time.Second)
+	conn, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	defer conn.Close()
-	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetDeadline(time.Now().Add(testutil.AsyncWait)))
 	client, err := ouroboros.NewConnection(
 		ouroboros.WithConnection(conn),
 		ouroboros.WithNetworkMagic(1),

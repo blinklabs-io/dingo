@@ -318,7 +318,7 @@ func TestInboundConnectionLimit_RejectsOverLimit(t *testing.T) {
 	mockLn.ProvideConnection(rejected)
 
 	// Wait for the accept loop to process it and return to Accept()
-	entered := mockLn.WaitForAcceptEntered(5 * time.Second)
+	entered := mockLn.WaitForAcceptEntered(testutil.AsyncWait)
 	require.True(
 		t,
 		entered,
@@ -346,7 +346,7 @@ func TestInboundConnectionLimit_RejectsOverLimit(t *testing.T) {
 	cm.inboundCount = 0
 	cm.connectionsMutex.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(ctx)
 	require.NoError(t, err)
@@ -412,7 +412,7 @@ func TestInboundLimitRejectionUntracksPendingConnection(t *testing.T) {
 	t.Cleanup(cm.releaseInboundSlot)
 	require.NoError(t, cm.Start(context.Background()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})

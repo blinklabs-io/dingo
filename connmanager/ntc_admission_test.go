@@ -96,7 +96,7 @@ func startNtCAdmissionManager(
 	}
 	manager := NewConnectionManager(cfg)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, manager.Stop(ctx))
 	})
@@ -107,7 +107,7 @@ func startNtCAdmissionManager(
 func dialNtCAdmissionClient(t *testing.T, listener net.Listener) net.Conn {
 	t.Helper()
 	conn, err := net.DialTimeout(
-		listener.Addr().Network(), listener.Addr().String(), 2*time.Second,
+		listener.Addr().Network(), listener.Addr().String(), testutil.AsyncWait,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })

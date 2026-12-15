@@ -571,7 +571,7 @@ func (c *ConnectionManager) setupAcceptedConnection(
 		}
 	}
 
-	oConn.Muxer().Start()
+	c.startMuxer(oConn)
 
 	if c.config.EventBus != nil {
 		c.config.EventBus.Publish(
