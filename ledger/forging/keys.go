@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/blinklabs-io/gouroboros/vrf"
 )
 
@@ -70,6 +71,11 @@ type PoolCredentials struct {
 	// local *kes.SecretKey to read that off of in this mode.
 	remoteSigner    RemoteKESSigner
 	remoteKESPeriod uint64
+
+	// pq is the network's post-quantum setting once LoadPQFromFiles has run;
+	// nil for classical credentials. VRF proofs, the operational certificate
+	// check and the header encoding follow it.
+	pq *pqcrypto.Config
 
 	// Operational certificate linking KES to pool cold key
 	opCert *OpCert
@@ -118,6 +124,9 @@ type credentialGeneration struct {
 	// them alongside every other field.
 	remoteSigner    RemoteKESSigner
 	remoteKESPeriod uint64
+
+	// pq mirrors PoolCredentials.pq.
+	pq *pqcrypto.Config
 }
 
 type loadedPoolCredentials struct {
@@ -413,6 +422,7 @@ func (pc *PoolCredentials) ReplaceWith(next *PoolCredentials) error {
 	pc.kesVKey = next.kesVKey
 	pc.remoteSigner = next.remoteSigner
 	pc.remoteKESPeriod = next.remoteKESPeriod
+	pc.pq = next.pq
 	pc.opCert = next.opCert
 	pc.maxKESEvolutions = next.maxKESEvolutions
 	pc.opCertStartKES = next.opCertStartKES
@@ -955,6 +965,9 @@ func (pc *PoolCredentials) vrfProveUnsafe(
 		return nil, nil, errors.New("VRF key not loaded")
 	}
 
+	if pc.pq.Active() {
+		return pqVRFProve(pc.pq, pc.vrfSKey, alpha)
+	}
 	proof, output, err := vrf.Prove(pc.vrfSKey, alpha)
 	if err != nil {
 		return nil, nil, fmt.Errorf("VRFProve: %w", err)
@@ -1116,6 +1129,7 @@ func (pc *PoolCredentials) acquireCredentialGeneration() *credentialGeneration {
 		opCertValidated:  pc.opCertValidated,
 		remoteSigner:     pc.remoteSigner,
 		remoteKESPeriod:  pc.remoteKESPeriod,
+		pq:               pc.pq,
 	}
 	pc.kesMu.RUnlock()
 	pc.mu.RUnlock()
@@ -1346,6 +1360,9 @@ func (g *credentialGeneration) vrfProve(
 	if g.vrfSKey == nil {
 		return nil, nil, errors.New("VRF key not loaded")
 	}
+	if g.pq.Active() {
+		return pqVRFProve(g.pq, g.vrfSKey, alpha)
+	}
 	proof, output, err := vrf.Prove(g.vrfSKey, alpha)
 	if err != nil {
 		return nil, nil, fmt.Errorf("VRFProve: %w", err)
@@ -1460,12 +1477,12 @@ func (pc *PoolCredentials) validateOpCertUnsafe() error {
 	// public key with an all-zero S for any message, so verifying with it
 	// would let this node forge under a certificate every peer rejects.
 	// Field sizes are checked by VerifyOpCertSignature.
-	if err := ledger.VerifyOpCertSignature(&ledger.OpCert{
+	if err := ledger.VerifyOpCertSignatureWithConfig(&ledger.OpCert{
 		KesVkey:       pc.opCert.KESVKey,
 		IssueNumber:   pc.opCert.IssueNumber,
 		KesPeriod:     pc.opCert.KESPeriod,
 		ColdSignature: pc.opCert.Signature,
-	}, pc.opCert.ColdVKey); err != nil {
+	}, pc.opCert.ColdVKey, pc.pq); err != nil {
 		return fmt.Errorf("OpCert signature verification failed: %w", err)
 	}
 

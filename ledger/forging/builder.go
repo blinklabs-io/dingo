@@ -33,6 +33,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/vrf"
@@ -1279,7 +1280,14 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	if len(vrfVKey) == 0 {
 		return nil, nil, errors.New("VRF verification key not loaded")
 	}
-	if len(vrfVKey) != 32 {
+	postQuantum := credentials.pq.Active()
+	if postQuantum {
+		if limits.era.isTPraos() {
+			return nil, nil, errors.New(
+				"post-quantum cryptography requires a Praos era",
+			)
+		}
+	} else if len(vrfVKey) != 32 {
 		return nil, nil, fmt.Errorf(
 			"invalid VRF verification key size: got %d bytes, expected 32",
 			len(vrfVKey),
@@ -1378,14 +1386,19 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	// Get issuer vkey (cold vkey) from operational certificate.
 	// The IssuerVkey identifies the pool operator via their cold key.
 	issuerVKey := opCert.ColdVKey
-	if len(issuerVKey) != 32 {
+	if postQuantum {
+		if !pqcrypto.IsSignaturePublicKeyObject(issuerVKey) {
+			return nil, nil, errors.New(
+				"cold verification key is not a post-quantum object",
+			)
+		}
+	} else if len(issuerVKey) != 32 {
 		return nil, nil, fmt.Errorf(
 			"invalid cold verification key size: expected 32, got %d",
 			len(issuerVKey),
 		)
 	}
-	var issuerVKeyArray lcommon.IssuerVkey
-	copy(issuerVKeyArray[:], issuerVKey)
+	issuerVKeyArray := bytes.Clone(issuerVKey)
 
 	// Build header body with nullable PrevHash so the first block
 	// after genesis encodes prevHash as CBOR null (required by the
@@ -1413,7 +1426,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			BlockNumber:          nextBlockNumber,
 			Slot:                 slot,
 			PrevHash:             prevHash,
-			IssuerVkey:           issuerVKeyArray,
+			IssuerVkey:           lcommon.IssuerVkey(issuerVKeyArray),
 			VrfKey:               vrfVKey,
 			NonceVrf:             nonceVrf,
 			LeaderVrf:            leaderVrf,
@@ -1903,7 +1916,7 @@ type nullablePrevHashHeaderBody struct {
 	BlockNumber   uint64
 	Slot          uint64
 	PrevHash      *lcommon.Blake2b256
-	IssuerVkey    lcommon.IssuerVkey
+	IssuerVkey    []byte
 	VrfKey        []byte
 	VrfResult     lcommon.VrfResult
 	BlockBodySize uint64
@@ -1919,7 +1932,7 @@ type dijkstraLeiosHeaderBody struct {
 	BlockNumber       uint64
 	Slot              uint64
 	PrevHash          *lcommon.Blake2b256
-	IssuerVkey        lcommon.IssuerVkey
+	IssuerVkey        []byte
 	VrfKey            []byte
 	VrfResult         lcommon.VrfResult
 	BlockBodySize     uint64

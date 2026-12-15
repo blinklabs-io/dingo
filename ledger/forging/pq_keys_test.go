@@ -1,0 +1,227 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package forging
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/bursa"
+	"github.com/blinklabs-io/dingo/internal/issuer"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/kes"
+	"github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/stretchr/testify/require"
+)
+
+type pqKeyPaths struct {
+	vrf, kes, opCert string
+	vrfVkey          []byte
+	issuer           []byte
+}
+
+// writePQKeyFiles writes a pool's Bursa-format post-quantum key files and
+// operational certificate into a new directory.
+func writePQKeyFiles(
+	t *testing.T,
+	cfg *pqcrypto.Config,
+	kesPeriod uint64,
+) pqKeyPaths {
+	t.Helper()
+	dir := t.TempDir()
+	keys := testutil.NewPQKeys(t)
+	write := func(name string, kf bursa.KeyFile, perm os.FileMode) string {
+		data, err := json.Marshal(kf)
+		require.NoError(t, err)
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, data, perm))
+		return path
+	}
+	out := pqKeyPaths{vrfVkey: keys.VRFKey, issuer: keys.Issuer}
+	vrfKF, err := bursa.PQVRFSigningKeyFile(keys.VRFSeed[:])
+	require.NoError(t, err)
+	out.vrf = write("vrf.skey", vrfKF, 0o600)
+
+	// A fresh key per test: the signer evolves and persists the file it is
+	// given, so tests must not share one.
+	sk, vk, err := kes.Sum6FNDSA512.KeyGen(bytes.Repeat([]byte{0x11}, 32))
+	require.NoError(t, err)
+	kesKF, err := bursa.PQKESSigningKeyFile(sk)
+	require.NoError(t, err)
+	out.kes = write("kes.skey", kesKF, 0o600)
+
+	opCert, coldVkey, err := ledger.CreateOpCertPQ(
+		vk, 0, kesPeriod, pqcrypto.AlgFNDSA512, keys.ColdSeed,
+	)
+	require.NoError(t, err)
+	payload, err := cbor.Encode([]any{
+		[]any{
+			opCert.KesVkey, opCert.IssueNumber, opCert.KesPeriod,
+			opCert.ColdSignature,
+		},
+		coldVkey,
+	})
+	require.NoError(t, err)
+	out.opCert = write("opcert.cert", bursa.KeyFile{
+		Type:    pqOpCertFileType,
+		CborHex: hex.EncodeToString(payload),
+	}, 0o644)
+	return out
+}
+
+func TestLoadPQFromFilesSignsAndValidates(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadPQFromFiles(
+		cfg, paths.vrf, paths.kes, paths.opCert,
+	))
+	require.NoError(t, creds.ValidateOpCert())
+	require.Equal(
+		t,
+		lcommon.PoolId(lcommon.Blake2b224Hash(paths.issuer)),
+		creds.GetPoolID(),
+		"the pool ID hashes the cold key object",
+	)
+	require.Equal(t, paths.vrfVkey, creds.GetVRFVKey())
+
+	generation := creds.acquireCredentialGeneration()
+	defer generation.release()
+	proof, output, err := generation.vrfProve(bytes.Repeat([]byte{7}, 32))
+	require.NoError(t, err)
+	require.Len(t, output, pqcrypto.VRFOutputSize)
+	ok, err := cfg.VRFParams().Verify(
+		paths.vrfVkey, bytes.Repeat([]byte{7}, 32), output, proof,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestPQKESSignerEvolvesAndPersists(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	sk, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	vkey := sk.PublicKey()
+	signer := newPQKESSigner(sk, 0, paths.kes)
+	t.Cleanup(func() { _ = signer.Close() })
+
+	msg := []byte("header body")
+	sig, err := signer.Sign(3, msg)
+	require.NoError(t, err)
+	ok, err := pqcrypto.KESVerifyObject(vkey, 3, msg, sig)
+	require.NoError(t, err)
+	require.True(t, ok, "signature verifies at the evolved period")
+
+	// The evolved key reaches disk off the signing path, and a restart
+	// resumes from it instead of from period 0.
+	testutil.WaitForCondition(t, func() bool {
+		resumed, err := loadPQKESKey(paths.kes)
+		return err == nil && resumed.Period == 3
+	}, 30*time.Second, "evolved KES key is persisted at period 3")
+
+	_, err = signer.Sign(2, msg)
+	require.Error(t, err, "a spent period cannot be signed again")
+
+	sig, err = signer.Sign(4, msg)
+	require.NoError(t, err)
+	ok, err = pqcrypto.KESVerifyObject(vkey, 4, msg, sig)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestBuildBlockForgesPQBlockTheGatedValidatorAccepts(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadPQFromFiles(
+		cfg, paths.vrf, paths.kes, paths.opCert,
+	))
+	require.NoError(t, creds.ValidateKESPeriod(
+		synthGenesis(100, 62, time.Second, time.Unix(0, 0)), 0,
+	))
+
+	nonce := bytes.Repeat([]byte{0x44}, 32)
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        65536,
+			MaxBlockBodySize: 262144,
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: 62000000,
+				Steps:  20000000000,
+			},
+		},
+	}
+	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+		Mempool:         &mockMempool{transactions: []MempoolTransaction{}},
+		PParamsProvider: &mockPParamsProvider{pparams: pparams},
+		ChainTip: &mockChainTip{
+			tip: ochainsync.Tip{
+				Point:       ocommon.Point{Slot: 10, Hash: make([]byte, 32)},
+				BlockNumber: 5,
+			},
+		},
+		EpochNonce:  &mockEpochNonceProvider{epoch: 0, nonce: nonce},
+		Credentials: creds,
+	})
+	require.NoError(t, err)
+
+	block, _, err := builder.BuildBlock(context.Background(), 11, 0)
+	require.NoError(t, err)
+	require.Equal(t, paths.issuer, issuer.VkeyBytes(block))
+
+	verify := func(pq *pqcrypto.Config) error {
+		_, _, _, _, err := ledger.VerifyBlock(
+			block,
+			hex.EncodeToString(nonce),
+			100,
+			lcommon.VerifyConfig{
+				MaxKesEvolutions:          62,
+				SkipBodyHashValidation:    true,
+				SkipTransactionValidation: true,
+				SkipStakePoolValidation:   true,
+				SkipBlockLimitsValidation: true,
+				PQ:                        pq,
+			},
+		)
+		return err
+	}
+	require.NoError(t, verify(cfg), "the gated validator accepts the block")
+	require.ErrorIs(
+		t, verify(nil), pqcrypto.ErrNotEnabled,
+		"a classical network rejects it",
+	)
+}

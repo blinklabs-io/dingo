@@ -286,7 +286,7 @@ func (c *Calculator) CalculateSchedule(
 	}
 
 	// Create VRF signer from the pool's VRF secret key seed
-	prove := func([]byte) ([]byte, error) { return nil, nil }
+	var prove func([]byte) ([]byte, error)
 	if c.PQ.Active() {
 		if mode != consensus.ConsensusModeCPraos {
 			return nil, errors.New("post-quantum VRF requires CPraos")

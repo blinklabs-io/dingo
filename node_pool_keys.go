@@ -274,7 +274,23 @@ func (ks *poolKeySource) validateBlockProducerCredentialMaterial(
 	currentSlot uint64,
 ) (*forging.PoolCredentials, error) {
 	creds := forging.NewPoolCredentials()
-	if ks.kesAgentConfigured() {
+	if pq := ks.n.config.cardanoNodeConfig.PQConfig(); pq.Active() {
+		// The KES agent protocol carries classical KES material only, so a
+		// post-quantum network signs from key files.
+		if ks.kesAgentConfigured() {
+			return nil, errors.New(
+				"a KES agent is not supported with post-quantum cryptography",
+			)
+		}
+		if err := creds.LoadPQFromFiles(
+			pq,
+			ks.keys.vrfKey,
+			ks.keys.kesKey,
+			ks.keys.opCert,
+		); err != nil {
+			return nil, fmt.Errorf("load pool credentials: %w", err)
+		}
+	} else if ks.kesAgentConfigured() {
 		if err := ks.loadBlockProducerCredentialsFromAgent(creds,
 			currentSlot,
 		); err != nil {
