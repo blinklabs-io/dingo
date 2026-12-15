@@ -574,13 +574,16 @@ func (s *Store) GetDRepDelegatorStakes(
 	var orderBy string
 	switch {
 	case predefined != nil:
+		// The count reads only the drep_type index. It does not test a.drep,
+		// because a predefined DRep type never carries a credential, and it
+		// leaves out the stake, which is unique per credential and so cannot
+		// change the number of rows.
 		where := `
-WHERE a.drep_type = ? AND (a.drep IS NULL OR LENGTH(a.drep) = 0)
- AND a.active = TRUE`
+WHERE a.drep_type = ? AND a.active = TRUE`
 		stake := `
 LEFT JOIN reward_live_stake rls ON rls.credential_tag = a.credential_tag
  AND rls.staking_key = a.staking_key AND rls.registered = TRUE`
-		from = " FROM account a" + stake + where
+		from = " FROM account a" + where
 		args = []any{*predefined}
 		// Delegators are listed in the chain order of the vote delegation
 		// that put them on this DRep, as Blockfrost orders by
