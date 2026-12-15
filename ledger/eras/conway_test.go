@@ -821,10 +821,8 @@ func newBabbageInlineDatumOutput(
 // and so a three-argument program, whose cost nothing external pins.
 //
 // The declared budget is zero on purpose. Restrictive validation runs the
-// script against the protocol transaction budget and compares afterwards, so
-// the entire measured cost appears in the overage — including the trailing
-// batch the Haskell machine flushes on a successful return. Under-reporting
-// that batch lowers these figures and fails this test.
+// script against the declared budget, so the first charge overdraws it and
+// the machine reports a budget error before any further work is done.
 func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	program := &syn.Program[syn.DeBruijn]{
 		Version: lang.LanguageVersionV1,
@@ -914,7 +912,7 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	assert.Contains(
 		t,
 		plutusErr.Err.Error(),
-		"script exceeded declared budget: used (112100 cpu, 800 mem)",
+		"out of budget: requested (cpu=100, mem=100), available (cpu=0, mem=0)",
 	)
 	var reconstructor interface {
 		PlutusFailureReconstruction() ([]byte, error)
@@ -1123,7 +1121,7 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 		{
 			"declared budget exceeded",
 			lcommon.ExUnits{Memory: 3, Steps: 5},
-			"script exceeded declared budget",
+			"out of budget",
 			func(t *testing.T, version lang.LanguageVersion) []byte {
 				plutusScript, _ := newConwayOverlapMintScript(t, version)
 				return plutusScript.RawScriptBytes()
@@ -2547,11 +2545,9 @@ func TestEvaluateTxConwayPreprodSerialiseData(t *testing.T) {
 // script that evaluates to error is also rejected, but for a different reason,
 // and the two must not be conflated.
 //
-// The distinction is load-bearing because restrictive evaluation raises the
-// machine limit to MaxTxExUnits and compares the consumed amount against the
-// declared budget only *after* the script returns. A genuine evaluation error
-// returns before that comparison, so it must surface as the Plutus failure it
-// is. Reporting it as a budget overage would misattribute a script bug to the
+// The distinction is load-bearing because a script that exhausts its declared
+// budget fails with a budget error, while a genuine evaluation error must
+// surface as the Plutus failure it is. Reporting it as a budget overage would misattribute a script bug to the
 // fee the submitter declared, and would make an over-generous declared budget
 // look like the cause of a failure it cannot affect.
 //
