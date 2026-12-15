@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/ledger/forging"
@@ -50,8 +51,8 @@ func pathWithdrawal(withdrawn uint64) pathTx {
 }
 
 // leiosClosureSelectionVerdict validates tx in a real selection session on the
-// parent state, seeded with the overlays LeiosCertifiedClosureOverlays builds
-// from the closure. It does not run the forger's selection pass.
+// parent state, seeded with the overlays the session builds from the closure.
+// It does not run the forger's selection pass.
 func leiosClosureSelectionVerdict(
 	t *testing.T,
 	f *leiosCertApplyFixture,
@@ -64,15 +65,19 @@ func leiosClosureSelectionVerdict(
 	err := f.ls.WithLeiosSelectionSession(
 		context.Background(),
 		parent,
+		closure,
 		func(
 			validate forging.TxValidationFunc,
 			_ forging.TxRefScriptSizeFunc,
 			_ func() bool,
+			overlays forging.LeiosSelectionOverlays,
 		) error {
-			consumed, created, accounts := forging.LeiosCertifiedClosureOverlays(
-				closure,
-			)
-			valid = validate(candidate, consumed, created, accounts) == nil
+			valid = validate(
+				candidate,
+				overlays.Consumed,
+				overlays.Created,
+				overlays.Accounts,
+			) == nil
 			return nil
 		},
 	)
@@ -246,4 +251,66 @@ func TestEndorserTransactionIndexesToApply(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 3}, keep)
+}
+
+// A closure transaction the ledger already holds is not applied again: the
+// parent state already carries its effects. Selection and local validation
+// must agree with the peers that skip it, so a candidate repeating the
+// withdrawal of the balance it left is valid on all three.
+func TestLeiosSelectionSkipsClosureTransactionTheLedgerHolds(t *testing.T) {
+	t.Parallel()
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			t.Parallel()
+			f := newLeiosCertApplyFixtureWithTransactions(
+				t,
+				[]pathAccount{{key: pathSignerKey, reward: 10}},
+				pathSignerKey,
+				[]pathTx{pathWithdrawal(10), pathWithdrawal(10)},
+			)
+			closureTx, candidate := f.txs[0], f.txs[1]
+			require.NotEqual(t, closureTx.Hash(), candidate.Hash())
+			announced := [][]byte{f.ebTxs[1]}
+			closureRaw := [][]byte{f.ebTxs[0]}
+			f.ebTxs = f.ebTxs[:1]
+
+			parent := f.announce()
+			leiosBasisSetTip(f.ls, parent)
+			if held {
+				f.applyParentTip(parent)
+				w := f.backfillWriter()
+				guard, err := w.TxIndexBackfillGuard()
+				require.NoError(t, err)
+				require.NoError(t, w.MergeTxIndexBackfill(
+					[]TxIndexEntry{{
+						Hash:      closureTx.Hash().Bytes(),
+						BlockHash: parent.Hash().Bytes(),
+						Slot:      parent.SlotNumber(),
+						Type:      uint8(parent.Era().Id),
+						Valid:     true,
+					}},
+					TxIndexBackfillProgress{Cursor: 1},
+					guard.RollbackSeq,
+				))
+			}
+			certifier, _, _ := leiosBasisCertifier(f, parent)
+			header := certifier.Header()
+			basis := LeiosValidationParentHash(header)
+
+			// A held closure transaction leaves the balance the candidate
+			// withdraws; an unheld one withdraws it first.
+			want := held
+			require.Equal(t, want,
+				leiosClosureSelectionVerdict(
+					t, f, basis, []lcommon.Transaction{closureTx}, candidate,
+				),
+				"selection on the closure-applied state")
+			err := f.ls.ValidateLeiosEndorserBlockTransactions(
+				forging.WithLeiosCertifiedClosure(t.Context(), closureRaw),
+				header, basis, announced,
+			)
+			require.Equal(t, want, err == nil,
+				"local validation on the closure-applied state: %v", err)
+		})
+	}
 }

@@ -366,3 +366,75 @@ func TestForgerAnnouncementValidatorReceivesCertifiedClosure(t *testing.T) {
 		})
 	}
 }
+
+// closureRecordingValidator is a selection session provider that records the
+// closure the forger hands it and seeds no overlay from it, as a ledger that
+// already holds every closure transaction would.
+type closureRecordingValidator struct {
+	accountsOverlayValidator
+	closure []lcommon.Transaction
+}
+
+var _ LeiosSelectionSessionProvider = (*closureRecordingValidator)(nil)
+
+func (v *closureRecordingValidator) WithLeiosSelectionSession(
+	ctx context.Context,
+	_ []byte,
+	closure []lcommon.Transaction,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosSelectionOverlays,
+	) error,
+) error {
+	v.closure = closure
+	consumed, created, accounts := LeiosCertifiedClosureOverlays(nil)
+	return fn(
+		v.ValidateTxWithOverlay,
+		nil,
+		func() bool { return ctx.Err() == nil },
+		LeiosSelectionOverlays{
+			Consumed: consumed,
+			Created:  created,
+			Accounts: accounts,
+		},
+	)
+}
+
+// The forger hands the session the certified closure's transactions, so the
+// ledger decides which of them the state already holds.
+func TestSelectValidLeiosTransactionsHandsClosureToSession(t *testing.T) {
+	t.Parallel()
+	closureCbor := accountTxCbor(t, 0x11, nil, nil)
+	closureTx, err := conway.NewConwayTransactionFromCbor(closureCbor)
+	require.NoError(t, err)
+	closure, err := newLeiosCertifiedClosure(
+		[][]byte{blockTxFromMempool(t, closureCbor)},
+	)
+	require.NoError(t, err)
+	candidateCbor := accountTxCbor(t, 0x21, nil, nil)
+	candidateTx, err := conway.NewConwayTransactionFromCbor(candidateCbor)
+	require.NoError(t, err)
+	validator := &closureRecordingValidator{
+		accountsOverlayValidator: accountsOverlayValidator{
+			base: mockledger.NewLedgerStateBuilder().Build(),
+		},
+	}
+
+	selected, _, err := selectValidLeiosTransactions(
+		context.Background(),
+		[]MempoolTransaction{{
+			Hash: candidateTx.Hash().String(),
+			Cbor: candidateCbor,
+			Type: conway.TxTypeConway,
+		}},
+		validator,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{closure: closure},
+	)
+	require.NoError(t, err)
+	require.Len(t, selected, 1)
+	require.Len(t, validator.closure, 1)
+	require.Equal(t, closureTx.Hash(), validator.closure[0].Hash())
+}

@@ -5164,13 +5164,16 @@ func selectValidLeiosTransactions(ctx context.Context,
 	err := withLeiosSelectionSession(ctx,
 		validator,
 		basis.parentHash,
+		basis.closure.transactions(),
 		limits.caps.aggregateBounded,
 		func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosSelectionOverlays,
 		) error {
-			consumed, created, accounts := basis.closure.overlays()
+			consumed, created, accounts :=
+				overlays.Consumed, overlays.Created, overlays.Accounts
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
 			preparation.expired = limits.expired
@@ -5319,17 +5322,12 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	return ok
 }
 
-// overlays returns fresh selection overlays seeded with the closure's
-// effects; see LeiosCertifiedClosureOverlays.
-func (c *leiosCertifiedClosure) overlays() (
-	map[utxoref.Key]struct{},
-	map[utxoref.Key]lcommon.Utxo,
-	*utxoref.StateOverlay,
-) {
+// transactions returns the closure's transactions in closure order.
+func (c *leiosCertifiedClosure) transactions() []lcommon.Transaction {
 	if c == nil {
-		return LeiosCertifiedClosureOverlays(nil)
+		return nil
 	}
-	return LeiosCertifiedClosureOverlays(c.txs)
+	return c.txs
 }
 
 // LeiosCertifiedClosureOverlays returns fresh selection overlays holding the

@@ -90,10 +90,12 @@ func TestLeiosSelectionSessionMeasuresOverlayReferenceScripts(t *testing.T) {
 	require.NoError(t, provider.WithLeiosSelectionSession(
 		t.Context(),
 		nil,
+		nil,
 		func(
 			_ forging.TxValidationFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
 			_ func() bool,
+			_ forging.LeiosSelectionOverlays,
 		) error {
 			var err error
 			withScripts, err = refScriptSize(
@@ -191,10 +193,12 @@ func TestLeiosSelectionSessionMeasuresTopLevelReferenceScriptsOnly(
 	require.NoError(t, ls.WithLeiosSelectionSession(
 		t.Context(),
 		nil,
+		nil,
 		func(
 			_ forging.TxValidationFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
 			_ func() bool,
+			_ forging.LeiosSelectionOverlays,
 		) error {
 			var err error
 			size, err = refScriptSize(tx, map[utxoref.Key]struct{}{}, created)
@@ -242,10 +246,12 @@ func TestLeiosSelectionSessionMeasuresStoredReferenceScripts(t *testing.T) {
 	require.NoError(t, ls.WithLeiosSelectionSession(
 		t.Context(),
 		nil,
+		nil,
 		func(
 			_ forging.TxValidationFunc,
 			refScriptSize forging.TxRefScriptSizeFunc,
 			_ func() bool,
+			_ forging.LeiosSelectionOverlays,
 		) error {
 			var err error
 			stored, err = refScriptSize(tx, map[utxoref.Key]struct{}{}, nil)
