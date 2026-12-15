@@ -6637,8 +6637,9 @@ do not add a schema migration.
 Protocol validation reads the active account's current reward balance before
 transaction ingestion. Before Dijkstra, a withdrawal must equal that balance
 and drain the account. In Dijkstra, transactions that do not use Plutus V1-V3
-may withdraw only part of the balance; transactions using those legacy Plutus
-versions retain the exact-drain rule. No withdrawal may exceed the balance.
+may withdraw only part of the balance; a top-level withdrawal in a transaction
+using those legacy Plutus versions must equal the balance or be zero. No
+withdrawal may exceed the balance.
 
 For every accepted positive withdrawal in a phase-2-valid transaction,
 transaction ingestion independently checks the era-neutral upper bound,
