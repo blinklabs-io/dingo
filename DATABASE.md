@@ -6971,7 +6971,8 @@ credits (`AddAccountRewardByCredential`) retain that full-scan path
 (`refreshRewardLiveStakeAggregateNetOfPending`).
 
 A batch of up to 200 credits writes its account balances with one `UPDATE`,
-reads the stored rows with one `SELECT` per credential tag, and upserts the
+reads the stored rows with one `SELECT` per credential tag (none for the rows a
+claim directly before it read), and upserts the
 rows of credentials that have a total as multi-row inserts, so its statement
 count does not grow with its accounts (`applyRewardCreditUpdates`). The flush then adds the delta once, and the
 result equals the per-transaction path for any order of stake changes and
@@ -9920,7 +9921,11 @@ credential's `reward_live_stake` row is refreshed. Credits run in batches of
 multi-row journal insert, then one account update, one read of the stored
 live-stake rows per credential tag and one multi-row upsert of the refreshed
 rows, with the `pool_live_stake` and `drep_voting_power` differences of all
-the batches written once per call. A missing or inactive account fails the batch with
+the batches written once per call. When the call is the next store call on its
+transaction after `ClaimUnfoldedRewardCredits` or
+`ClaimPendingRewardCreditsForCredential`, the account and live-stake rows the
+claim read are used instead of read again, and the lookups cover only the
+other credentials. A missing or inactive account fails the batch with
 `models.ErrAccountNotFound` before anything is written. The epoch-boundary
 reward round credits through it when it writes account rows, and a withdrawal
 folds a credited round's credits through it.
