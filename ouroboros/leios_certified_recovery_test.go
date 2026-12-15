@@ -813,7 +813,7 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 	t.Parallel()
 
 	_, manifestRaw, point, _ := leiosCertifiedRecoveryFixture(t, 0x56, 376042)
-	stalledConn, _ := newLeiosFetchConversation(
+	stalledConn, stalledDone := newLeiosFetchConversation(
 		t,
 		append(
 			leiosFetchHandshake(),
@@ -865,6 +865,16 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 		testutil.AsyncWait,
 		"by-point fetch never reached the stalled transaction request",
 	)
+	// The mock closes its channel once it has accepted the final input, so
+	// the transaction request is in flight before the deadline passes.
+	if err := testutil.RequireReceive(
+		t,
+		stalledDone,
+		testutil.AsyncWait,
+		"mock never accepted the transaction request",
+	); err != nil {
+		t.Fatal(err)
+	}
 	ctx.expire()
 
 	err := testutil.RequireReceive(

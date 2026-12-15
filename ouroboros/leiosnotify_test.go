@@ -586,8 +586,8 @@ func TestLeiosNotifyUnregisteredConnectionWaitsForProtocolCompletion(
 	}()
 	t.Cleanup(func() { _ = server.Stop(context.Background()) })
 	// The owner is recorded under the log's lock just before the callback
-	// parks, and the callback only returns a nil error from before that
-	// point. Stopping any earlier would race the callback's entry check.
+	// parks. A callback that returns instead of parking makes finished ready,
+	// which also ends the wait and is then reported as a failure below.
 	key := leiosConnectionIdString(gouroboros.ConnectionId{})
 	testutil.WaitForCondition(t, func() bool {
 		if len(finished) > 0 {
@@ -597,6 +597,14 @@ func TestLeiosNotifyUnregisteredConnectionWaitsForProtocolCompletion(
 		defer o.leiosEBLog.mu.Unlock()
 		return o.leiosEBLog.owners[key] == server
 	}, testutil.AsyncWait, "callback to register as the connection owner")
+	select {
+	case err := <-finished:
+		t.Fatalf(
+			"callback returned (%v) before the protocol completed",
+			err,
+		)
+	default:
+	}
 	server.Stop(context.Background())
 	err := testutil.RequireReceive(t, finished, testutil.AsyncWait,
 		"protocol completion must release the callback")
