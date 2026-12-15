@@ -820,3 +820,59 @@ func TestParseSnapshotDataRefusesPreConwayEras(t *testing.T) {
 		}
 	}
 }
+
+// TestParseSnapshotEpochReadsPreConwayStates pins that the epoch of a Shelley
+// through Babbage state is read although the state is refused for import, and
+// that a Byron state and an unreadable one stay refused.
+func TestParseSnapshotEpochReadsPreConwayStates(t *testing.T) {
+	t.Parallel()
+	bound := []any{uint64(0), uint64(0), uint64(0)}
+	header := []any{[]any{}, []any{}}
+	emptyMap := map[uint64]uint64{}
+	nes := []any{uint64(77), emptyMap, emptyMap, []any{uint64(0)}}
+	tip := []any{[]any{uint64(1000), uint64(1), make([]byte, 32)}}
+	eraState := []any{tip, nes, []any{}}
+	for eraIndex := EraShelley; eraIndex < EraConway; eraIndex++ {
+		nested := any([]any{uint64(0), []any{bound, eraState}})
+		flat := []any{[]any{bound, eraState}}
+		for range eraIndex {
+			nested = []any{uint64(1), []any{bound, bound}, nested}
+			flat = append([]any{[]any{bound, bound}}, flat...)
+		}
+		for name, telescope := range map[string]any{
+			"nested": nested, "flat": flat,
+		} {
+			for _, utxoHD := range []bool{false, true} {
+				var outer any = []any{telescope, header}
+				if utxoHD {
+					outer = []any{uint64(1), outer}
+				}
+				data, err := cbor.Encode(outer)
+				require.NoError(t, err)
+				_, err = parseSnapshotData(data)
+				require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+				epoch, err := ParseSnapshotEpoch(data)
+				require.NoError(
+					t, err, "%s, era %d, UTxO-HD %v", name, eraIndex, utxoHD,
+				)
+				require.Equal(t, uint64(77), epoch)
+			}
+		}
+	}
+
+	byronState := []any{[]any{uint64(5)}, []any{uint64(1)}, uint64(0)}
+	byron, err := cbor.Encode([]any{
+		[]any{uint64(0), []any{bound, byronState}}, header,
+	})
+	require.NoError(t, err)
+	_, err = ParseSnapshotEpoch(byron)
+	require.ErrorIs(t, err, ErrByronSnapshotUnsupported)
+
+	for name, data := range map[string][]byte{
+		"empty":   {},
+		"garbage": {0xff},
+	} {
+		_, err = ParseSnapshotEpoch(data)
+		require.Error(t, err, name)
+	}
+}
