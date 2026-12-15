@@ -4974,7 +4974,7 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
 		len(basis.parentHash) > 0 &&
-		(basis.closure == nil || len(basis.closure.digest) > 0) {
+		(basis.closure == nil || basis.closure.preparedEligible()) {
 		validatedTxs, truncated, *basis.receipt, err = selectPreparedLeiosTransactions(
 			ctx,
 			txs,
@@ -5279,6 +5279,10 @@ type leiosCertifiedClosure struct {
 	// digest identifies the closure's block_transaction bytes in order. A
 	// selection receipt is bound to it.
 	digest []byte
+	// stateChanging is set when a closure transaction has effects beyond the
+	// UTxO set (withdrawals, certificates, proposals, direct deposits), which
+	// the selection overlays do not carry.
+	stateChanging bool
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5309,6 +5313,9 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 			)
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
+		if utxoref.ChangesState(tx) {
+			closure.stateChanging = true
+		}
 		for _, input := range tx.Consumed() {
 			closure.consumed[utxoref.ForInput(input)] = struct{}{}
 		}
@@ -5327,6 +5334,15 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	}
 	_, ok := c.txIDs[txID]
 	return ok
+}
+
+// preparedEligible reports whether a prepared selection may honour the closure
+// and mint a receipt for it. The overlays carry only the closure's UTxO
+// effects, so a closure with other ledger effects is validated in full: a
+// candidate that repeats one of them would otherwise be admitted and
+// certified.
+func (c *leiosCertifiedClosure) preparedEligible() bool {
+	return len(c.digest) > 0 && !c.stateChanging
 }
 
 // overlays returns fresh selection overlays seeded with the closure's

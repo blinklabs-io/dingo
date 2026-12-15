@@ -42,7 +42,8 @@ type LeiosValidationReceipt interface {
 // When the announcing ranking block also certifies an endorser block, the
 // caller carries that closure's digest in the context
 // (WithLeiosCertifiedClosureDigest): selection then honours the closure and
-// the receipt is bound to it.
+// the receipt is bound to it. A closure with ledger effects beyond the UTxO set
+// is never passed to a provider: the forger validates that selection in full.
 type PreparedLeiosSelectionProvider interface {
 	WithPreparedLeiosSelection(context.Context, []byte, uint64, func(
 		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
