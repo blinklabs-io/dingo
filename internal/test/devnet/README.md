@@ -993,3 +993,11 @@ docker network ls | grep dingo-devnet                # inspect leftover networks
   all, and needs two separately launched networks (leverage off, then
   `DEVNET_DINGO_PLEDGE_LEVERAGE_ENABLED=true`) to be meaningful; see Running
   the CIP-50 pledge-leverage scenario above.
+
+## Experimental post-quantum devnet
+
+`pqnet/` generates a separate Dingo-only network whose Shelley genesis carries
+a `pqCrypto` section, with deterministic post-quantum pool and faucet keys, and
+`pqnet/run.sh` runs three producers and a relay as local processes. It needs no
+Docker. Run `./pqnet/run.sh -p 4700 -t 300` and read the logs under the printed
+run directory; the nodes' metrics ports are the base port plus 40.

@@ -1,0 +1,308 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/blinklabs-io/bursa"
+	"github.com/blinklabs-io/bursa/bip32"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
+)
+
+// devnetMnemonic is a public test vector. Every key of the devnet derives
+// from it, so the network is reproducible and holds nothing of value.
+const devnetMnemonic = "abandon abandon abandon abandon abandon abandon " +
+	"abandon abandon abandon abandon abandon abandon abandon abandon " +
+	"abandon abandon abandon abandon abandon abandon abandon abandon " +
+	"abandon art"
+
+// vrfParamsSeedHex is the network's LaV public-setup seed.
+const vrfParamsSeedHex = "64696e676f2d70712d6465766e65742d6c61762d706172616d732d7631000000"
+
+// poolStakeLovelace and faucetLovelace fund the genesis stake of each pool
+// and the faucet.
+const (
+	poolStakeLovelace = 300_000_000_000
+	faucetLovelace    = 300_000_000_000
+)
+
+type config struct {
+	out               string
+	templates         string
+	pools             int
+	networkMagic      int
+	startDelaySeconds int
+	epochLength       int
+	slotsPerKESPeriod int
+	basePort          int
+}
+
+type poolKeys struct {
+	coldHash  []byte
+	vrfHash   []byte
+	stakeHash []byte
+	payHash   []byte
+}
+
+func generate(cfg config) error {
+	if cfg.pools < 1 {
+		return errors.New("-pools must be at least 1")
+	}
+	root, err := bursa.GetRootKeyFromMnemonic(devnetMnemonic, "")
+	if err != nil {
+		return err
+	}
+	var paramsSeed [pqcrypto.VRFSeedSize]byte
+	raw, err := hex.DecodeString(vrfParamsSeedHex)
+	if err != nil || len(raw) != pqcrypto.VRFSeedSize {
+		return errors.New("invalid VRF parameter seed")
+	}
+	copy(paramsSeed[:], raw)
+
+	funds := map[string]uint64{}
+	pools := map[string]any{}
+	stake := map[string]string{}
+	for i := 1; i <= cfg.pools; i++ {
+		dir := filepath.Join(cfg.out, "keys", fmt.Sprintf("pool%d", i))
+		pk, err := writePoolKeys(root, paramsSeed, uint32(i), dir)
+		if err != nil {
+			return fmt.Errorf("pool %d: %w", i, err)
+		}
+		addr, err := bursa.GetPQAddress(pk.payHash, pk.stakeHash, "testnet")
+		if err != nil {
+			return err
+		}
+		addrBytes, err := addr.Bytes()
+		if err != nil {
+			return err
+		}
+		funds[hex.EncodeToString(addrBytes)] = poolStakeLovelace
+		poolID := hex.EncodeToString(pk.coldHash)
+		pools[poolID] = map[string]any{
+			"cost":      0,
+			"margin":    0.0,
+			"metadata":  nil,
+			"owners":    []string{},
+			"pledge":    0,
+			"publicKey": poolID,
+			"relays":    []any{},
+			"rewardAccount": map[string]any{
+				"credential": map[string]any{
+					"key hash": hex.EncodeToString(pk.stakeHash),
+				},
+				"network": "Testnet",
+			},
+			"vrf": hex.EncodeToString(pk.vrfHash),
+		}
+		stake[hex.EncodeToString(pk.stakeHash)] = poolID
+	}
+
+	faucetAddr, err := writeFaucet(root, filepath.Join(cfg.out, "faucet"))
+	if err != nil {
+		return err
+	}
+	funds[faucetAddr] = faucetLovelace
+
+	start := time.Now().Add(time.Duration(cfg.startDelaySeconds) * time.Second)
+	if err := writeGenesis(cfg, start, funds, pools, stake); err != nil {
+		return err
+	}
+	return writeNodeFiles(cfg)
+}
+
+func writeKeyFile(path string, kf bursa.KeyFile) error {
+	data, err := json.MarshalIndent(kf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+func writePoolKeys(
+	root bip32.XPrv,
+	paramsSeed [pqcrypto.VRFSeedSize]byte,
+	account uint32,
+	dir string,
+) (*poolKeys, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	write := func(name string, kf bursa.KeyFile, err error) error {
+		if err != nil {
+			return err
+		}
+		return writeKeyFile(filepath.Join(dir, name), kf)
+	}
+	pk := &poolKeys{}
+
+	cold, err := bursa.NewPQKey(root, bursa.PQRolePoolCold, account, 0)
+	if err != nil {
+		return nil, err
+	}
+	kf, err := cold.SigningKeyFile()
+	if err := write("cold.skey", kf, err); err != nil {
+		return nil, err
+	}
+	kf, err = cold.VerificationKeyFile()
+	if err := write("cold.vkey", kf, err); err != nil {
+		return nil, err
+	}
+	coldObject, err := cold.VerificationKeyObject()
+	if err != nil {
+		return nil, err
+	}
+	pk.coldHash = bursa.PQVerificationKeyHash(coldObject)
+
+	vrfSeed, err := bursa.DerivePQSeed(root, bursa.PQRoleVRF, account, 0)
+	if err != nil {
+		return nil, err
+	}
+	kf, err = bursa.PQVRFSigningKeyFile(vrfSeed)
+	if err := write("vrf.skey", kf, err); err != nil {
+		return nil, err
+	}
+	vrfObject, err := bursa.PQVRFVerificationKeyObject(paramsSeed, vrfSeed)
+	if err != nil {
+		return nil, err
+	}
+	kf, err = bursa.PQVRFVerificationKeyFile(vrfObject)
+	if err := write("vrf.vkey", kf, err); err != nil {
+		return nil, err
+	}
+	pk.vrfHash = bursa.PQVRFKeyHash(vrfObject)
+
+	kesKey, kesVkey, err := bursa.DerivePQKES(root, account, 0)
+	if err != nil {
+		return nil, err
+	}
+	kf, err = bursa.PQKESSigningKeyFile(kesKey)
+	if err := write("kes.skey", kf, err); err != nil {
+		return nil, err
+	}
+	kf, err = bursa.PQKESVerificationKeyFile(kesVkey)
+	if err := write("kes.vkey", kf, err); err != nil {
+		return nil, err
+	}
+
+	opCert, coldVkey, err := ledger.CreateOpCertPQ(
+		kesVkey, 0, 0, pqcrypto.AlgFNDSA512, cold.Seed,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(coldVkey, coldObject) {
+		return nil, errors.New("opcert cold key differs from the cold vkey")
+	}
+	if err := writeOpCert(filepath.Join(dir, "opcert.cert"), opCert, coldVkey); err != nil {
+		return nil, err
+	}
+
+	stakeKey, err := bursa.NewPQKey(root, bursa.PQRoleStake, account, 0)
+	if err != nil {
+		return nil, err
+	}
+	pk.stakeHash = stakeKey.KeyHash()
+	payKey, err := bursa.NewPQKey(root, bursa.PQRolePayment, account, 0)
+	if err != nil {
+		return nil, err
+	}
+	pk.payHash = payKey.KeyHash()
+	for name, key := range map[string]*bursa.PQKey{
+		"stake": stakeKey, "payment": payKey,
+	} {
+		kf, err := key.SigningKeyFile()
+		if err := write(name+".skey", kf, err); err != nil {
+			return nil, err
+		}
+	}
+	return pk, nil
+}
+
+// writeOpCert writes the operational certificate in the layout of a
+// cardano-cli one, [[hot vkey, counter, period, signature], cold vkey], with
+// a post-quantum cold key and signature.
+func writeOpCert(path string, opCert *ledger.OpCert, coldVkey []byte) error {
+	payload, err := cbor.Encode([]any{
+		[]any{
+			opCert.KesVkey, opCert.IssueNumber, opCert.KesPeriod,
+			opCert.ColdSignature,
+		},
+		coldVkey,
+	})
+	if err != nil {
+		return err
+	}
+	kf := bursa.KeyFile{
+		Type:        "NodeOperationalCertificatePQ_EXPERIMENTAL",
+		Description: "Operational Certificate (post-quantum, experimental)",
+		CborHex:     hex.EncodeToString(payload),
+	}
+	data, err := json.MarshalIndent(kf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+// writeFaucet writes the faucet payment key and returns the hex of its
+// enterprise address, which genesis funds.
+func writeFaucet(root bip32.XPrv, dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	key, err := bursa.NewPQKey(root, bursa.PQRolePayment, 0, 0)
+	if err != nil {
+		return "", err
+	}
+	kf, err := key.SigningKeyFile()
+	if err != nil {
+		return "", err
+	}
+	if err := writeKeyFile(filepath.Join(dir, "payment.skey"), kf); err != nil {
+		return "", err
+	}
+	kf, err = key.VerificationKeyFile()
+	if err != nil {
+		return "", err
+	}
+	if err := writeKeyFile(filepath.Join(dir, "payment.vkey"), kf); err != nil {
+		return "", err
+	}
+	addr, err := bursa.GetPQEnterpriseAddress(key.KeyHash(), "testnet")
+	if err != nil {
+		return "", err
+	}
+	addrBytes, err := addr.Bytes()
+	if err != nil {
+		return "", err
+	}
+	addrHex := hex.EncodeToString(addrBytes)
+	if err := os.WriteFile(
+		filepath.Join(dir, "payment.addr"), []byte(addr.String()+"\n"), 0o600,
+	); err != nil {
+		return "", err
+	}
+	return addrHex, nil
+}

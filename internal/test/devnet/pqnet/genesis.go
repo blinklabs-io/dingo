@@ -1,0 +1,189 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+func readJSON(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return doc, nil
+}
+
+func writeJSON(path string, doc any) error {
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+// writeGenesis writes the genesis files and node configuration. The devnet
+// templates supply the Alonzo, Conway and Dijkstra genesis unchanged and the
+// base of the Byron and Shelley genesis.
+func writeGenesis(
+	cfg config,
+	start time.Time,
+	funds map[string]uint64,
+	pools map[string]any,
+	stake map[string]string,
+) error {
+	dir := filepath.Join(cfg.out, "config")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, name := range []string{
+		"alonzo-genesis.json", "conway-genesis.json", "dijkstra-genesis.json",
+	} {
+		doc, err := readJSON(filepath.Join(cfg.templates, name))
+		if err != nil {
+			return err
+		}
+		if err := writeJSON(filepath.Join(dir, name), doc); err != nil {
+			return err
+		}
+	}
+
+	byron, err := readJSON(filepath.Join(cfg.templates, "byron-genesis.json"))
+	if err != nil {
+		return err
+	}
+	byron["startTime"] = start.Unix()
+	consts, _ := byron["protocolConsts"].(map[string]any)
+	if consts == nil {
+		return errors.New("byron template has no protocolConsts")
+	}
+	consts["protocolMagic"] = cfg.networkMagic
+	consts["k"] = securityParam
+	if err := writeJSON(filepath.Join(dir, "byron-genesis.json"), byron); err != nil {
+		return err
+	}
+
+	shelley, err := readJSON(filepath.Join(cfg.templates, "shelley-genesis.json"))
+	if err != nil {
+		return err
+	}
+	shelley["systemStart"] = start.UTC().Format("2006-01-02T15:04:05Z")
+	shelley["networkMagic"] = cfg.networkMagic
+	shelley["epochLength"] = cfg.epochLength
+	shelley["slotLength"] = 1
+	shelley["activeSlotsCoeff"] = activeSlotsCoeff
+	shelley["securityParam"] = securityParam
+	shelley["slotsPerKESPeriod"] = cfg.slotsPerKESPeriod
+	shelley["maxKESEvolutions"] = 62
+	shelley["maxLovelaceSupply"] = 2_000_000_000_000
+	shelley["initialFunds"] = funds
+	shelley["staking"] = map[string]any{"pools": pools, "stake": stake}
+	params, _ := shelley["protocolParams"].(map[string]any)
+	if params == nil {
+		return errors.New("shelley template has no protocolParams")
+	}
+	// A post-quantum header is about 27.5 KB, so the classical limits cannot
+	// hold one, and a transaction carries a 1.3 KB signature per witness.
+	params["maxBlockHeaderSize"] = 32768
+	params["maxTxSize"] = 65536
+	params["maxBlockBodySize"] = 262144
+	params["protocolVersion"] = map[string]any{"major": 12, "minor": 0}
+	shelley["pqCrypto"] = map[string]any{
+		"enabled":       true,
+		"vrfParamsSeed": vrfParamsSeedHex,
+	}
+	if err := writeJSON(filepath.Join(dir, "shelley-genesis.json"), shelley); err != nil {
+		return err
+	}
+
+	node, err := readJSON(filepath.Join(cfg.templates, "config.json"))
+	if err != nil {
+		return err
+	}
+	node["TestDijkstraHardForkAtEpoch"] = 0
+	delete(node, "options")
+	return writeJSON(filepath.Join(dir, "config.json"), node)
+}
+
+// securityParam and activeSlotsCoeff keep blocks frequent enough to watch
+// without making every slot contested.
+const (
+	securityParam    = 10
+	activeSlotsCoeff = 0.3
+)
+
+type accessPoint struct {
+	Address string `json:"address"`
+	Port    int    `json:"port"`
+}
+
+type localRoot struct {
+	AccessPoints []accessPoint `json:"accessPoints"`
+	Advertise    bool          `json:"advertise"`
+	Trustable    bool          `json:"trustable"`
+	Valency      int           `json:"valency"`
+}
+
+type topology struct {
+	LocalRoots         []localRoot `json:"localRoots"`
+	PublicRoots        []any       `json:"publicRoots"`
+	UseLedgerAfterSlot int         `json:"useLedgerAfterSlot"`
+}
+
+// writeNodeFiles writes one topology per node: each producer peers with the
+// other producers and the relay peers with every producer.
+func writeNodeFiles(cfg config) error {
+	dir := filepath.Join(cfg.out, "topology")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	port := func(i int) int { return cfg.basePort + i }
+	for i := 1; i <= cfg.pools; i++ {
+		var peers []accessPoint
+		for j := 1; j <= cfg.pools; j++ {
+			if j != i {
+				peers = append(peers, accessPoint{"127.0.0.1", port(j)})
+			}
+		}
+		if err := writeTopology(filepath.Join(dir, fmt.Sprintf("pool%d.json", i)), peers); err != nil {
+			return err
+		}
+	}
+	var peers []accessPoint
+	for j := 1; j <= cfg.pools; j++ {
+		peers = append(peers, accessPoint{"127.0.0.1", port(j)})
+	}
+	return writeTopology(filepath.Join(dir, "relay.json"), peers)
+}
+
+func writeTopology(path string, peers []accessPoint) error {
+	return writeJSON(path, topology{
+		LocalRoots: []localRoot{{
+			AccessPoints: peers, Advertise: true, Trustable: true,
+			Valency: len(peers),
+		}},
+		PublicRoots:        []any{},
+		UseLedgerAfterSlot: -1,
+	})
+}

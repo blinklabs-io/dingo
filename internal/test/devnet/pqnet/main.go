@@ -1,0 +1,57 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command pqnet generates the files of an experimental post-quantum
+// Dingo-only devnet: genesis with the pqCrypto gate, node configuration,
+// topologies and deterministic pool and faucet keys.
+//
+// Keys derive from a fixed mnemonic through Bursa's experimental
+// post-quantum roles, so the network is reproducible and carries no value.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+)
+
+func main() {
+	var cfg config
+	flag.StringVar(&cfg.out, "out", "", "output directory (required)")
+	flag.StringVar(
+		&cfg.templates, "templates", "config/cardano/devnet",
+		"directory holding the devnet genesis files used as templates",
+	)
+	flag.IntVar(&cfg.pools, "pools", 3, "number of block-producing pools")
+	flag.IntVar(&cfg.networkMagic, "network-magic", 42, "network magic (42 is what CARDANO_NETWORK=devnet expects)")
+	flag.IntVar(
+		&cfg.startDelaySeconds, "start-delay", 30,
+		"seconds from now until the system start",
+	)
+	flag.IntVar(&cfg.epochLength, "epoch-length", 200, "slots per epoch")
+	flag.IntVar(
+		&cfg.slotsPerKESPeriod, "slots-per-kes-period", 100,
+		"slots per KES period",
+	)
+	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
+	flag.Parse()
+	if cfg.out == "" {
+		fmt.Fprintln(os.Stderr, "pqnet: -out is required")
+		os.Exit(2)
+	}
+	if err := generate(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "pqnet:", err)
+		os.Exit(1)
+	}
+}

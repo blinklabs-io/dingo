@@ -417,6 +417,21 @@ slot arbitration must prevent conflicting signing attempts and preserve
 shared KES state. A remote KES agent moves signing authority behind an
 explicit signing interface without moving block validation out of the node.
 
+Post-quantum cryptography is an experimental per-network setting. A
+`pqCrypto` object in the Shelley genesis (`enabled` and the hex
+`vrfParamsSeed` of the public LaV setup) switches it on; without the object
+the node behaves classically. `CardanoNodeConfig.PQConfig` is the one place
+the setting is read, and it is threaded to header and block verification,
+opcert checks, the leader schedule, transaction validation and the chainsync
+server options. Pool identity under the setting is the hash of the cold key
+object, not the header's 32-byte issuer stand-in, so call sites read it
+through `internal/issuer`. Leader eligibility uses the 128-byte LaV output,
+which takes hundreds of milliseconds to seconds to prove, so the schedule
+proves an epoch's slots in parallel. A post-quantum producer signs from key
+files only: the KES key evolves in the background and each evolved key is
+written beside the key file, so a restart cannot resume from a spent period.
+The Tachys fast-path and live credential reload are classical only.
+
 Consensus provider identity is part of network and database compatibility.
 An alternative algorithm must use a distinct identity and prevent incompatible
 peers or persisted schedules from being accepted as ordinary Praos state.
