@@ -9455,6 +9455,17 @@ func newGenesisRewardLedger(
 	early bool,
 ) (*LedgerState, *database.Database) {
 	t.Helper()
+	return newGenesisRewardLedgerInEra(t, early, eras.ConwayEraDesc)
+}
+
+// newGenesisRewardLedgerInEra is newGenesisRewardLedger with epoch 0 in
+// genesisEra, Babbage or Conway, over that era's parameters.
+func newGenesisRewardLedgerInEra(
+	t *testing.T,
+	early bool,
+	genesisEra eras.EraDesc,
+) (*LedgerState, *database.Database) {
+	t.Helper()
 	ls, db := newRewardCalculationTestLedger(t)
 	ls.config.EnableDijkstra = true
 	if early {
@@ -9463,7 +9474,7 @@ func newGenesisRewardLedger(
 	} else {
 		ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = nil
 	}
-	ls.currentEra = eras.ConwayEraDesc
+	ls.currentEra = genesisEra
 	require.NoError(t, completeTestShelleyGenesis(ls.config.CardanoNodeConfig).
 		LoadShelleyGenesisFromReader(strings.NewReader(`{
 		"activeSlotsCoeff": 0.4,
@@ -9473,21 +9484,33 @@ func newGenesisRewardLedger(
 		"slotLength": 1,
 		"systemStart": "2022-10-25T00:00:00Z"
 	}`)))
-	pp := mockledger.NewMockConwayProtocolParams()
-	pp.NOpt = 150
-	pp.A0 = rewardCalcRat(3, 10)
-	pp.Rho = rewardCalcRat(3, 1_000)
-	pp.Tau = rewardCalcRat(1, 5)
-	pp.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 10}
-	encoded, err := cbor.Encode(&pp)
+	var encoded []byte
+	var err error
+	if genesisEra.Id == eras.BabbageEraDesc.Id {
+		pp := mockledger.NewMockBabbageProtocolParams()
+		pp.NOpt = 150
+		pp.A0 = rewardCalcRat(3, 10)
+		pp.Rho = rewardCalcRat(3, 1_000)
+		pp.Tau = rewardCalcRat(1, 5)
+		pp.ProtocolMajor = 8
+		encoded, err = cbor.Encode(&pp)
+	} else {
+		pp := mockledger.NewMockConwayProtocolParams()
+		pp.NOpt = 150
+		pp.A0 = rewardCalcRat(3, 10)
+		pp.Rho = rewardCalcRat(3, 1_000)
+		pp.Tau = rewardCalcRat(1, 5)
+		pp.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 10}
+		encoded, err = cbor.Encode(&pp)
+	}
 	require.NoError(t, err)
 	for epoch := range uint64(3) {
 		require.NoError(t, seedDB(t, db).SetEpoch(
 			epoch*500, epoch, nil, nil, nil, nil,
-			eras.ConwayEraDesc.Id, 1, 500, nil,
+			genesisEra.Id, 1, 500, nil,
 		))
 		require.NoError(t, seedDB(t, db).SetPParams(
-			encoded, epoch*500, epoch, eras.ConwayEraDesc.Id, nil,
+			encoded, epoch*500, epoch, genesisEra.Id, nil,
 		))
 	}
 	require.NoError(t, seedDB(t, db).SetNetworkState(0, 2_000_000_000_000, 0, nil))
@@ -9562,6 +9585,40 @@ func TestStakeRewardsVersionTriggeredGenesisKeepsBootstrapEmpty(t *testing.T) {
 	require.True(t, ok)
 	assert.Empty(t, app.AccountOutputs,
 		"bootstrap rounds pay no stake rewards without genesis warming")
+}
+
+// A network that declares Shelley at epoch 0 but whose genesis era precedes
+// Conway keeps the empty genesis Go snapshot, as cardano-node 10.1.4 does:
+// the round applied at the boundary into epoch 2 reads the Go snapshot of
+// epoch 1, which holds no stake, so it pays no stake rewards.
+func TestStakeRewardsPreConwayShelleyAtZeroKeepsBootstrapEmpty(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGenesisRewardLedgerInEra(t, true, eras.BabbageEraDesc)
+
+	ended, err := seedDB(t, db).GetEpoch(0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, ended)
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		if err := ls.engine().ApplyStakeRewards(context.Background(), txn, 1, 500, false); err != nil {
+			return err
+		}
+		return ls.engine().SaveRewardAdaPotsForEpoch(txn, 1, *ended, 500)
+	}))
+
+	readTxn := db.Transaction(t.Context(), false)
+	app, ok, err := ls.engine().CalculateStakeRewardApplication(
+		context.Background(),
+		readTxn, 2, 1000, 1000, true,
+	)
+	require.NoError(t, readTxn.Rollback())
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Empty(t, app.AccountOutputs,
+		"a pre-Conway Shelley-at-zero network pays no stake rewards from the empty genesis Go snapshot")
+	assert.Zero(t, app.EffectiveRewards,
+		"nothing is distributed from the empty genesis Go snapshot")
 }
 
 // The first RUPD reads an empty nesBprev, not epoch 0's nesBcur.
