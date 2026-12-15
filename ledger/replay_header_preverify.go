@@ -17,6 +17,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"runtime"
 	"sync"
 
@@ -34,6 +35,7 @@ type replayHeaderVerification struct {
 	nonce         string
 	kesSlots      uint64
 	kesEvolutions uint64
+	pq            *pqcrypto.Config
 	done          chan struct{}
 	err           error
 	panicked      bool
@@ -132,6 +134,7 @@ func (ls *LedgerState) prepareReplayHeaders(
 			identity: identity, epoch: epoch.EpochId,
 			nonce:    ls.epochNonceHex(epoch.EpochId, epoch.Nonce),
 			kesSlots: kesSlots, kesEvolutions: kesEvolutions,
+			pq:   ls.PQConfig(),
 			done: make(chan struct{}),
 		}
 		pending <- idx
@@ -199,7 +202,7 @@ func verifyReplayHeader(block gledger.Block, result *replayHeaderVerification) {
 		}
 	}()
 	result.err = verifyHeaderCryptoParameters(
-		block, result.nonce, result.kesSlots, result.kesEvolutions,
+		block, result.nonce, result.kesSlots, result.kesEvolutions, result.pq,
 	)
 }
 

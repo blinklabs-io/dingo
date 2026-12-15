@@ -143,7 +143,7 @@ func TestVerifyOpCertColdSignature_RealCardanoCliCert(t *testing.T) {
 
 	require.NoError(
 		t,
-		verifyOpCertColdSignature(opCert, coldVkey),
+		verifyOpCertColdSignature(opCert, coldVkey, nil),
 		"real cardano-cli opcert must verify under the raw OCertSignable representation",
 	)
 
@@ -151,7 +151,7 @@ func TestVerifyOpCertColdSignature_RealCardanoCliCert(t *testing.T) {
 	bad := *opCert
 	bad.ColdSignature = append([]byte(nil), opCert.ColdSignature...)
 	bad.ColdSignature[0] ^= 0xFF
-	require.Error(t, verifyOpCertColdSignature(&bad, coldVkey))
+	require.Error(t, verifyOpCertColdSignature(&bad, coldVkey, nil))
 }
 
 // TestVerifyOpCertHeaderCrypto_Valid verifies a well-formed opcert passes the
@@ -165,6 +165,7 @@ func TestVerifyOpCertHeaderCrypto_Valid(t *testing.T) {
 		tb.block.SlotNumber(),
 		tb.slotsPerKesPeriod,
 		62,
+		nil,
 	)
 	require.NoError(t, err)
 }
@@ -181,6 +182,7 @@ func TestVerifyOpCertHeaderCrypto_TamperedColdSignature(t *testing.T) {
 		tb.block.SlotNumber(),
 		tb.slotsPerKesPeriod,
 		62,
+		nil,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cold-key signature")
@@ -200,6 +202,7 @@ func TestVerifyOpCertHeaderCrypto_ExpiredKESPeriod(t *testing.T) {
 		5*slotsPerKesPeriod,
 		slotsPerKesPeriod,
 		3,
+		nil,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "KES period")
@@ -223,6 +226,7 @@ func TestVerifyOpCertHeaderCrypto_MaxKESEvolutionsZeroFailsClosed(
 		5*slotsPerKesPeriod,
 		slotsPerKesPeriod,
 		0,
+		nil,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "maxKesEvolutions")
@@ -241,6 +245,7 @@ func TestVerifyOpCertHeaderCrypto_SlotsPerKesPeriodZeroFailsClosed(
 		tb.block.SlotNumber(),
 		0,
 		62,
+		nil,
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "slotsPerKesPeriod")

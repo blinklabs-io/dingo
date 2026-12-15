@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -288,6 +289,7 @@ type Election struct {
 	scheduleGeneration uint64
 	metrics            *electionMetrics
 	consensusIdentity  string
+	pq                 *pqcrypto.Config
 	tachysProvider     TachysDistributionProvider
 	// computeGate, when set, is a semaphore shared with the elections of the
 	// node's other pools, so an epoch boundary does not run every pool's
@@ -352,6 +354,14 @@ func NewElection(
 		logger:            logger,
 		consensusIdentity: nodeconsensus.PraosIdentity,
 	}
+}
+
+// SetPQConfig makes the election prove slots with the LaV VRF when cfg is
+// enabled. It must be called before Start.
+func (e *Election) SetPQConfig(cfg *pqcrypto.Config) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pq = cfg
 }
 
 // SetConsensusIdentity binds computed and persisted schedules to the selected
@@ -1142,6 +1152,9 @@ func (e *Election) computeSchedule(
 	}
 
 	calc := NewCalculator(e.epochProvider.ActiveSlotCoeff())
+	e.mu.RLock()
+	calc.PQ = e.pq
+	e.mu.RUnlock()
 	// Prefer the exact Shelley genesis rational over the float64 form; see
 	// ActiveSlotCoeffRatProvider.
 	if ratProvider, ok := e.epochProvider.(ActiveSlotCoeffRatProvider); ok {

@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"io"
 	"log/slog"
 	"math"
@@ -4204,7 +4205,7 @@ func (m *VoteManager) handleChainBlock(evt chain.ChainBlockEvent) {
 		return
 	}
 	rbHash := lcommon.NewBlake2b256(evt.Point.Hash)
-	issuer := lcommon.PoolKeyHash(header.IssuerVkey().Hash())
+	issuer := issuer.PoolKeyHash(header)
 	announcer, ok := header.(interface {
 		LeiosAnnouncement() (lcommon.Blake2b256, uint64, bool)
 	})

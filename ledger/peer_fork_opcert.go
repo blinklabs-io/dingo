@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"maps"
 	"slices"
 
@@ -114,7 +115,7 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 					header.SlotNumber(),
 				)
 			}
-			poolKeyHash := lcommon.PoolKeyHash(header.IssuerVkey().Hash())
+			poolKeyHash := issuer.PoolKeyHash(header)
 			stored, hasCounter := counters[poolKeyHash]
 			if !hasCounter {
 				stored, err = ls.peerForkAncestorOpCertCounter(
@@ -206,7 +207,7 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 	if err != nil {
 		return err
 	}
-	poolKeyHash := lcommon.PoolKeyHash(target.IssuerVkey().Hash())
+	poolKeyHash := issuer.PoolKeyHash(target)
 	counter, err := ls.peerForkAncestorOpCertCounter(
 		ctx,
 		poolKeyHash,
@@ -223,7 +224,7 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 	for _, header := range append(unapplied, queued...) {
 		headerCert, hasOpCert := opCertFromHeader(header)
 		if !hasOpCert ||
-			lcommon.PoolKeyHash(header.IssuerVkey().Hash()) != poolKeyHash {
+			issuer.PoolKeyHash(header) != poolKeyHash {
 			continue
 		}
 		if headerCert == nil {

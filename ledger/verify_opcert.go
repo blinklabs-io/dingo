@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -219,7 +221,7 @@ func (ls *LedgerState) leiosAnnouncementOCINStaleness(
 	if !found {
 		return LeiosAnnouncementStaleOCIN, nil
 	}
-	poolKeyHash := lcommon.PoolKeyHash(header.IssuerVkey().Hash())
+	poolKeyHash := issuer.PoolKeyHash(header)
 	stored, found, err := ls.ledgerDB().LatestPoolOpCertSequenceAtOrBefore(
 		context.Background(),
 		poolKeyHash,
@@ -256,8 +258,12 @@ func (ls *LedgerState) leiosAnnouncementOCINStaleness(
 // always true: gouroboros previously hashed a CBOR array
 // ([kes_vkey, issue_number, kes_period]) here, which does not match real
 // opcerts and would have rejected every inbound block.
-func verifyOpCertColdSignature(opCert *ledger.OpCert, coldVkey []byte) error {
-	return ledger.VerifyOpCertSignature(opCert, coldVkey)
+func verifyOpCertColdSignature(
+	opCert *ledger.OpCert,
+	coldVkey []byte,
+	pq *pqcrypto.Config,
+) error {
+	return ledger.VerifyOpCertSignatureWithConfig(opCert, coldVkey, pq)
 }
 
 // verifyOpCertHeaderCrypto performs the stateless inbound operational
@@ -278,13 +284,17 @@ func verifyOpCertHeaderCrypto(
 	slot uint64,
 	slotsPerKesPeriod uint64,
 	maxKesEvolutions uint64,
+	pq *pqcrypto.Config,
 ) error {
 	opCert, ok := opCertFromHeader(header)
 	if !ok {
 		return nil
 	}
-	coldVkey := header.IssuerVkey()
-	if err := verifyOpCertColdSignature(opCert, coldVkey[:]); err != nil {
+	if err := verifyOpCertColdSignature(
+		opCert,
+		issuer.VkeyBytes(header),
+		pq,
+	); err != nil {
 		return fmt.Errorf("opcert cold-key signature invalid: %w", err)
 	}
 	// KES expiry needs both genesis parameters. Unlike an absent opcert
@@ -326,6 +336,16 @@ func BlockOpCertCounter(
 			"block header reported an operational certificate but returned nil",
 		)
 	}
-	return lcommon.PoolKeyHash(block.IssuerVkey().Hash()), opCert.IssueNumber,
+	return issuer.PoolKeyHash(block), opCert.IssueNumber,
 		true, nil
+}
+
+// PQConfig returns the network's post-quantum setting from genesis, or nil
+// when the network is classical. It implements
+// lcommon.PQConfigProvider so transaction validation reads the same gate.
+func (ls *LedgerState) PQConfig() *pqcrypto.Config {
+	if ls == nil {
+		return nil
+	}
+	return ls.config.CardanoNodeConfig.PQConfig()
 }

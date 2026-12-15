@@ -2716,6 +2716,7 @@ func benchmarkVerifyBlockHeader(b *testing.B) {
 				epochNonceHex,
 				testBlocks[0].slotsPerKesPeriod,
 				testMaxKESEvolutions,
+				nil,
 			); err != nil {
 				b.Fatal(err)
 			}

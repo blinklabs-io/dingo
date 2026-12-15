@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"log/slog"
 	"math"
 	"math/big"
@@ -3561,7 +3562,7 @@ func (a *NodeAdapter) blockSlotLeader(
 	}
 	issuer := decoded.IssuerVkey()
 	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
-		return blockIssuer(issuer), nil
+		return blockIssuerPool(decoded), nil
 	}
 	active, ok := delegates[block.Slot]
 	if !ok {
@@ -3650,6 +3651,17 @@ func transactionUtxoCount(tx *models.Transaction) int {
 		return count
 	}
 	return len(tx.Inputs) + len(tx.Outputs)
+}
+
+// blockIssuerPool names the pool that issued a block. A post-quantum issuer
+// key does not fit IssuerVkey, so the pool ID is hashed from the key as it
+// appears on the wire.
+func blockIssuerPool(block gledger.Block) string {
+	vkey := issuer.VkeyBytes(block)
+	if len(vkey) != len(lcommon.IssuerVkey{}) {
+		return lcommon.PoolId(lcommon.Blake2b224Hash(vkey)).String()
+	}
+	return blockIssuer(block.IssuerVkey())
 }
 
 func blockIssuer(issuer lcommon.IssuerVkey) string {

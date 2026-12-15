@@ -24,6 +24,7 @@ package praos
 
 import (
 	"bytes"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
@@ -173,10 +174,9 @@ func GetPraosTiebreakerView(
 	if !ok {
 		return PraosTiebreakerView{}, false
 	}
-	issuer := header.IssuerVkey()
 	return PraosTiebreakerView{
 		Slot:              header.SlotNumber(),
-		Issuer:            cloneBytes(issuer[:]),
+		Issuer:            cloneBytes(issuer.VkeyBytes(header)),
 		IssueNo:           issueNo,
 		TieBreakVRF:       cloneBytes(GetVRFOutput(header)),
 		TiebreakerConfig:  praosTiebreakerConfigForHeader(header),

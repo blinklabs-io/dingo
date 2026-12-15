@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"math"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -498,9 +499,8 @@ func (ls *LedgerState) chainDepStateAnnouncement(
 			block.Slot,
 		)
 	}
-	vkey := header.IssuerVkey()
 	return &olocalstatequery.ChainDepStateAnnouncement{
-		Issuer: lcommon.Blake2b224Hash(vkey[:]),
+		Issuer: lcommon.Blake2b224(issuer.PoolKeyHash(&header)),
 		EbHash: ebHash,
 		EbSize: uint32(ebSize), // #nosec G115 -- bounded above
 	}, nil

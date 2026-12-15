@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"log/slog"
 	"math"
 	"math/big"
@@ -3536,3 +3537,13 @@ func (lv *LedgerView) GetCommitteeAuthorizedCount() (int, error) {
 	}
 	return count, nil
 }
+
+// PQConfig returns the network's post-quantum setting, so transaction
+// validation run against this view accepts only pqcrypto objects when the
+// gate is on. It implements lcommon.PQConfigProvider.
+func (v *LedgerView) PQConfig() *pqcrypto.Config {
+	return v.ls.PQConfig()
+}
+
+var _ lcommon.PQConfigProvider = (*LedgerView)(nil)
+var _ lcommon.PQConfigProvider = (*LedgerState)(nil)

@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"sync"
 	"sync/atomic"
 
@@ -271,7 +272,7 @@ func IssuerKeyHash(h lcommon.BlockHeader) []byte {
 	if h.Era().Id == 0 {
 		return nil
 	}
-	return h.IssuerVkey().Hash().Bytes()
+	return issuer.PoolKeyHash(h).Bytes()
 }
 
 // forcedSet remembers recent block hashes sampled only because of the pool

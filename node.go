@@ -769,6 +769,7 @@ func (n *Node) newOuroborosConfig(
 		IntersectPoints:                n.config.intersectPoints,
 		PromRegistry:                   n.retainedComponentPromRegistry(),
 		ChainsyncBlockTimeout:          n.config.chainsyncStallTimeout,
+		PostQuantum:                    n.config.cardanoNodeConfig.PQConfig().Active(),
 		EnableLeios:                    enableLeiosNetworking,
 		LeiosPersistenceRetentionSlots: n.config.leiosPersistenceRetentionSlots,
 		LeiosMinOfferLead:              n.config.cardanoNodeConfig.LeiosMinOfferLeadSlots(),

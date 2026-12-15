@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"io"
 	"log/slog"
 	"maps"
@@ -7692,6 +7693,7 @@ func (ls *LedgerState) decodeReadChainBatchWithError(
 				block.SlotNumber(),
 				ls.SlotsPerKESPeriod(),
 				ls.maxKESEvolutions(),
+				ls.PQConfig(),
 			); opCertErr != nil {
 				ls.config.Logger.Error(
 					"failed to validate block operational certificate",
@@ -10405,7 +10407,7 @@ func (ls *LedgerState) ledgerProcessBlock(
 			)
 		}
 		opCertIssueNumber = opCert.IssueNumber
-		opCertPoolKeyHash = lcommon.PoolKeyHash(block.IssuerVkey().Hash())
+		opCertPoolKeyHash = issuer.PoolKeyHash(block)
 		// Counter monotonicity is the stateful half of inbound opcert
 		// validation: read the pool's last-seen counter before processing this
 		// block, inside the same validation transaction. A backward counter

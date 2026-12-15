@@ -17,6 +17,8 @@ package dingo
 import (
 	"bytes"
 	"encoding/hex"
+	"github.com/blinklabs-io/dingo/internal/issuer"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -236,7 +238,7 @@ func blockPoolID(block models.Block) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return decoded.IssuerVkey().PoolId(), true
+	return lcommon.PoolId(issuer.PoolKeyHash(decoded)).String(), true
 }
 
 // subscribeEquivocationDetector feeds chain.update events to the detector. It

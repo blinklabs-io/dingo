@@ -567,6 +567,11 @@ type OuroborosConfig struct {
 	// block reply after a peer enters a server-agency state. Values below
 	// the protocol maximum are raised to the protocol maximum.
 	ChainsyncBlockTimeout time.Duration
+	// PostQuantum sizes node-to-node chain-sync ingress for post-quantum
+	// headers of about 27.5 KB, which the specification's budget cannot hold
+	// in a full pipeline. Set it when the network's genesis enables
+	// post-quantum cryptography.
+	PostQuantum bool
 	// MaxTxSubmissionsPerSecond is the maximum number of transaction
 	// submissions accepted per peer per second via the TxSubmission
 	// mini-protocol. A value of 0 disables rate limiting, which is the

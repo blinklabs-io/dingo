@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/consensus"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/blinklabs-io/gouroboros/vrf"
 )
 
@@ -180,6 +181,11 @@ type Calculator struct {
 	// For mainnet, f = 0.05 (5% of slots have blocks on average).
 	// Used only when ActiveSlotCoeffRat is nil.
 	ActiveSlotCoeff float64
+
+	// PQ is the network's post-quantum setting. When it is enabled the
+	// schedule proves each slot with the LaV VRF under PQ's public setup,
+	// and the pool's VRF seed is the 32-byte LaV seed.
+	PQ *pqcrypto.Config
 }
 
 // NewCalculator creates a calculator with the given protocol parameters.
@@ -280,9 +286,38 @@ func (c *Calculator) CalculateSchedule(
 	}
 
 	// Create VRF signer from the pool's VRF secret key seed
-	vrfSigner, err := consensus.NewSimpleVRFSigner(poolVrfSkey)
-	if err != nil {
-		return nil, fmt.Errorf("create VRF signer: %w", err)
+	prove := func([]byte) ([]byte, error) { return nil, nil }
+	if c.PQ.Active() {
+		if mode != consensus.ConsensusModeCPraos {
+			return nil, errors.New("post-quantum VRF requires CPraos")
+		}
+		if len(poolVrfSkey) != pqcrypto.VRFSeedSize {
+			return nil, fmt.Errorf(
+				"post-quantum VRF seed must be %d bytes, got %d",
+				pqcrypto.VRFSeedSize,
+				len(poolVrfSkey),
+			)
+		}
+		var seed [pqcrypto.VRFSeedSize]byte
+		copy(seed[:], poolVrfSkey)
+		defer clear(seed[:])
+		pqSigner, err := consensus.NewPQVRFSigner(c.PQ, seed)
+		if err != nil {
+			return nil, fmt.Errorf("create post-quantum VRF signer: %w", err)
+		}
+		prove = func(input []byte) ([]byte, error) {
+			_, output, err := pqSigner.Prove(input)
+			return output, err
+		}
+	} else {
+		vrfSigner, err := consensus.NewSimpleVRFSigner(poolVrfSkey)
+		if err != nil {
+			return nil, fmt.Errorf("create VRF signer: %w", err)
+		}
+		prove = func(input []byte) ([]byte, error) {
+			_, output, err := vrfSigner.Prove(input)
+			return output, err
+		}
 	}
 
 	schedule := NewSchedule(epoch, poolId, poolStake, totalStake, epochNonce)
@@ -323,11 +358,16 @@ func (c *Calculator) CalculateSchedule(
 		if err != nil {
 			return nil, fmt.Errorf("check slot %d: %w", slot, err)
 		}
-		_, output, err := vrfSigner.Prove(vrfInput)
+		output, err := prove(vrfInput)
 		if err != nil {
 			return nil, fmt.Errorf("check slot %d: %w", slot, err)
 		}
-		eligible, err := eligibility.CheckVRFOutput(output)
+		var eligible bool
+		if c.PQ.Active() {
+			eligible, err = eligibility.CheckLaVOutput(output)
+		} else {
+			eligible, err = eligibility.CheckVRFOutput(output)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("check VRF leader eligibility: %w", err)
 		}

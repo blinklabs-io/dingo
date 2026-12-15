@@ -80,6 +80,7 @@ func verifyBlockHeader(
 		hex.EncodeToString(epochNonce),
 		slotsPerKesPeriod,
 		62,
+		nil,
 	)
 }
 

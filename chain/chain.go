@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -950,7 +951,7 @@ func leiosHeaderEvent(
 		return event.Event{}, false
 	}
 	rbHash := lcommon.NewBlake2b256(headerHash.Bytes())
-	issuer := lcommon.PoolKeyHash(header.IssuerVkey().Hash())
+	issuer := issuer.PoolKeyHash(header)
 	ebHash, _, announces := announcer.LeiosAnnouncement()
 	if !announces {
 		return event.NewEvent(

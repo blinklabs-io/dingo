@@ -722,6 +722,7 @@ func (n *Node) newPoolForger(
 					n.eventBus,
 					n.config.logger,
 				)
+				election.SetPQConfig(n.config.cardanoNodeConfig.PQConfig())
 			case nodeconsensus.LeaderScheduleTachys:
 				election = leader.NewTachysElection(
 					poolKeyHash,

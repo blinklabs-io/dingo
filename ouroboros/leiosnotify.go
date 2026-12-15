@@ -32,6 +32,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/event"
+	issuerpkg "github.com/blinklabs-io/dingo/internal/issuer"
 	"github.com/blinklabs-io/dingo/internal/ratewindow"
 	"github.com/blinklabs-io/dingo/ledger"
 	dingleios "github.com/blinklabs-io/dingo/ledger/leios"
@@ -3940,10 +3941,9 @@ func (o *Ouroboros) recordLeiosAnnouncementLocked(
 		}
 		deferredExpiry = start.Add(leiosNotifyRelayAnnouncementAge)
 	}
-	issuer := header.IssuerVkey()
 	// An election belongs to its slot and issuer, not the relaying peer.
 	// Changing connections must not reset its distinct-announcement budget.
-	electionKey := fmt.Sprintf("%d:%x", slot, issuer)
+	electionKey := fmt.Sprintf("%d:%x", slot, issuerpkg.VkeyBytes(header))
 	electionAnnouncements := o.leiosAnnouncementElections[electionKey]
 	if electionAnnouncements == nil {
 		electionAnnouncements = make(map[string]struct{})

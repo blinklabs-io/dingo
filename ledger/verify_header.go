@@ -20,6 +20,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/issuer"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"hash/fnv"
 	"math/big"
 	"slices"
@@ -552,6 +554,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithEpochNonce(
 		hex.EncodeToString(epochNonce),
 		slotsPerKesPeriod,
 		ls.maxKESEvolutions(),
+		ls.PQConfig(),
 	); err != nil {
 		return err
 	}
@@ -563,6 +566,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithEpochNonce(
 		block.SlotNumber(),
 		slotsPerKesPeriod,
 		ls.maxKESEvolutions(),
+		ls.PQConfig(),
 	); err != nil {
 		return fmt.Errorf(
 			"block header verification failed at slot %d: %w",
@@ -683,6 +687,7 @@ func verifyBlockHeaderHex(
 	epochNonceHex string,
 	slotsPerKesPeriod uint64,
 	maxKesEvolutions uint64,
+	pq *pqcrypto.Config,
 ) error {
 	// Skip Byron-era blocks - they use PBFT consensus, not Praos,
 	// and do not have VRF/KES/OpCert fields
@@ -716,6 +721,7 @@ func verifyBlockHeaderHex(
 		SkipStakePoolValidation:   true,
 		SkipBlockLimitsValidation: true,
 		MaxKesEvolutions:          maxKesEvolutions,
+		PQ:                        pq,
 	}
 
 	header, err := normalizeHeaderVrfFieldsFromBodyCbor(block.Header())
@@ -890,7 +896,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithCache(
 		}
 	}
 	if err := verifyHeaderCryptoParameters(
-		block, nonce, slotsPerKesPeriod, maxEvolutions,
+		block, nonce, slotsPerKesPeriod, maxEvolutions, ls.PQConfig(),
 	); err != nil {
 		return models.Epoch{}, nil, err
 	}
@@ -901,12 +907,14 @@ func verifyHeaderCryptoParameters(
 	block ledger.Block,
 	nonce string,
 	slotsPerKesPeriod, maxEvolutions uint64,
+	pq *pqcrypto.Config,
 ) error {
 	if err := verifyBlockHeaderHex(
 		block,
 		nonce,
 		slotsPerKesPeriod,
 		maxEvolutions,
+		pq,
 	); err != nil {
 		return err
 	}
@@ -919,6 +927,7 @@ func verifyHeaderCryptoParameters(
 		block.SlotNumber(),
 		slotsPerKesPeriod,
 		maxEvolutions,
+		pq,
 	); err != nil {
 		return fmt.Errorf(
 			"block header verification failed at slot %d: %w",
@@ -1658,7 +1667,7 @@ func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
 		)
 	}
 
-	issuerHash := block.IssuerVkey().Hash()
+	issuerHash := issuer.PoolKeyHash(block)
 	if !bytes.Equal(issuerHash.Bytes(), genesisDeleg.delegateHash) {
 		return true, fmt.Errorf(
 			"block header verification rejected at slot %d: "+
@@ -2544,8 +2553,7 @@ func (ls *LedgerState) verifyBlockLeaderEligibilityFromSnapshot(
 	}
 
 	// Derive pool key hash from the block's issuer verification key.
-	issuerVkey := block.IssuerVkey()
-	poolKeyHash := lcommon.PoolKeyHash(issuerVkey.Hash())
+	poolKeyHash := issuer.PoolKeyHash(block)
 
 	poolStake, totalStake, snapshotEpoch, snapshotType, skipEligibility, err := ls.leaderEligibilityStakeFromSnapshot(
 		block,
@@ -2674,7 +2682,11 @@ func (ls *LedgerState) verifyBlockLeaderEligibilityFromSnapshot(
 			err,
 		)
 	}
-	eligible, err := eligibility.CheckVRFOutput(vrfResult.Output)
+	eligible, err := checkLeaderVRFOutput(
+		eligibility,
+		vrfResult.Output,
+		ls.PQConfig(),
+	)
 	if err != nil {
 		return fmt.Errorf(
 			"block header verification rejected at slot %d: "+
@@ -2844,7 +2856,7 @@ func (ls *LedgerState) resolveElectingSnapshotForBlock(
 	return ls.resolveElectingSnapshot(
 		block,
 		epochId,
-		lcommon.PoolKeyHash(block.IssuerVkey().Hash()),
+		issuer.PoolKeyHash(block),
 		epochCache,
 	)
 }
@@ -3440,8 +3452,7 @@ func (ls *LedgerState) verifyRegisteredVrfKeyFromSnapshot(
 	if block.Era().Id == byron.EraIdByron {
 		return nil
 	}
-	issuerVkey := block.IssuerVkey()
-	poolKeyHash := lcommon.PoolKeyHash(issuerVkey.Hash())
+	poolKeyHash := issuer.PoolKeyHash(block)
 	vrfKey, ok, err := headerVrfKeyFromBodyCbor(block.Header())
 	if err != nil {
 		return fmt.Errorf(
@@ -4368,4 +4379,18 @@ func ledgerEpochLagsCacheRow(
 	}
 	end := idx + 1
 	return ledgerEpochFromCache(cache[:end]) != epochID
+}
+
+// checkLeaderVRFOutput applies the leader rule to a header's VRF output. A
+// post-quantum network's output is the 128-byte LaV output, which the
+// 64-byte ECVRF rule rejects.
+func checkLeaderVRFOutput(
+	eligibility *consensus.LeaderEligibility,
+	output []byte,
+	pq *pqcrypto.Config,
+) (bool, error) {
+	if pq.Active() {
+		return eligibility.CheckLaVOutput(output)
+	}
+	return eligibility.CheckVRFOutput(output)
 }
