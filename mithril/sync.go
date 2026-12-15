@@ -1683,8 +1683,9 @@ func (cfg SyncConfig) keepsChunks(catchUp bool) bool {
 // signature, and the replay trusts nothing from the state. Any other
 // refusal (an unsafe path, a signature mismatch, a state past the ImmutableDB
 // tip that is not pre-Conway, no state at all) stays a failure, or planted
-// ancillary content could choose to skip its own verification. A catch-up or reward repair joins onto
-// a ledger that already exists, which a replay from genesis would not.
+// ancillary content could choose to skip its own verification. A catch-up or
+// reward repair joins onto a ledger that already exists, which a replay from
+// genesis would not.
 func (cfg SyncConfig) replaysLedger(catchUp bool, importErr error) bool {
 	return cfg.ReplayLedger != nil &&
 		!catchUp && !cfg.RepairLegacyRewardState &&
