@@ -28,7 +28,7 @@ import (
 // eraLedgerState is a ledger state whose current era is eraIndex and whose
 // NewEpochState carries epoch. Its era payload past the epoch is not a real
 // one, so only a reader that stops at the epoch can accept it.
-func eraLedgerState(t *testing.T, eraIndex int, epoch uint64) []byte {
+func eraLedgerState(t *testing.T, eraIndex int, epoch any) []byte {
 	t.Helper()
 	bound := []any{uint64(0), uint64(0), uint64(0)}
 	emptyMap := map[uint64]uint64{}
@@ -79,6 +79,10 @@ func TestCreateSnapshotRefusesUnreadableLedgerState(t *testing.T) {
 		"truncated":  byron[:len(byron)/2],
 		"no epoch":   preConwayLedgerState(t),
 		"empty file": {},
+		"null epoch": eraLedgerState(t, ledgerstate.EraBabbage, nil),
+		"undefined epoch": eraLedgerState(
+			t, ledgerstate.EraBabbage, cbor.RawMessage{0xf7},
+		),
 	}
 	for name, state := range cases {
 		t.Run(name, func(t *testing.T) {

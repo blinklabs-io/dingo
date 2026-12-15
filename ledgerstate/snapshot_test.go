@@ -878,4 +878,23 @@ func TestParseSnapshotEpochReadsPreConwayStates(t *testing.T) {
 
 	_, err = parseSnapshotEpoch(byron, int64(len(byron)-1))
 	require.ErrorIs(t, err, ErrLedgerStateSnapshotTooLarge)
+
+	// A CBOR null or undefined decodes into a uint64 without error, so
+	// only an explicit check keeps it from reading as epoch 0.
+	for name, epochItem := range map[string]any{
+		"null epoch":      nil,
+		"undefined epoch": cbor.RawMessage{0xf7},
+	} {
+		badNes := []any{epochItem, emptyMap, emptyMap, []any{uint64(0)}}
+		data, err := cbor.Encode([]any{
+			[]any{
+				[]any{bound, bound},
+				[]any{bound, []any{tip, badNes, []any{}}},
+			},
+			header,
+		})
+		require.NoError(t, err)
+		_, err = ParseSnapshotEpoch(data)
+		require.Error(t, err, name)
+	}
 }

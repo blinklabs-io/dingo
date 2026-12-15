@@ -1641,7 +1641,14 @@ func parseNewEpochStateHead(
 		)
 	}
 
-	// Decode epoch number
+	// Decode epoch number. A CBOR null or undefined decodes into a uint64
+	// without error and leaves it zero, so the item must be an unsigned
+	// integer (major type 0).
+	if len(nes[0]) == 0 || nes[0][0]>>5 != 0 {
+		return 0, 0, nil, nil, 0, errors.New(
+			"decoding epoch: not an unsigned integer",
+		)
+	}
 	var epoch uint64
 	if _, err := cbor.Decode(nes[0], &epoch); err != nil {
 		return 0, 0, nil, nil, 0, fmt.Errorf("decoding epoch: %w", err)
