@@ -4638,6 +4638,10 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 			return nil, 0, err
 		}
 	}
+	// Block hashes and output CBOR resolve through reads of their own; holding
+	// this snapshot's connection across them lets concurrent requests exhaust
+	// the read pool waiting on each other.
+	txn.Release()
 	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
