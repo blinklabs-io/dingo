@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -283,6 +284,27 @@ func TestBackupMySQLDumpArguments(t *testing.T) {
 	require.NotContains(t, gotArgs, "--databases")
 	require.Equal(t, "mydb", gotArgs[len(gotArgs)-2])
 	require.True(t, strings.HasPrefix(gotArgs[len(gotArgs)-1], "--result-file="))
+}
+
+// A dump that carried the lock secret would give every database restored from
+// it the same lock name, computable by anyone holding the dump.
+func TestBackupMySQLDumpSkipsMigrationLockTable(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "backup.sql")
+	testutil.InstallTestExecutable(t, "mysqldump")
+	record := filepath.Join(t.TempDir(), "args")
+	t.Setenv("DINGO_MYSQL_FIXTURE_ARGS", record)
+	require.NoError(t, backupMySQL(
+		context.Background(),
+		"alice@tcp(db.internal:3306)/mydb",
+		dst,
+	))
+	recorded, err := os.ReadFile(record)
+	require.NoError(t, err)
+	require.Contains(
+		t,
+		strings.Split(string(recorded), "\n"),
+		"--ignore-table=mydb."+migrations.LockTableName,
+	)
 }
 
 // TestBackupMySQLRequiresConfiguredDatabase validates that BackupTo
