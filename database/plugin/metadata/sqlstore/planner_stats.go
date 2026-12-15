@@ -317,23 +317,28 @@ func (s *Store) readTableSizes(
 }
 
 func (s *Store) sqliteRowidTables(ctx context.Context) ([]string, error) {
-	return sqliteListRowidTables(ctx, s.writeDB)
+	return sqliteListTables(ctx, s.writeDB, true)
 }
 
-// sqliteListRowidTables lists the main schema's ordinary rowid tables, the
-// ones a sampled pass analyzes.
-func sqliteListRowidTables(
+// sqliteListTables lists the main schema's ordinary tables, the ones a
+// sampled pass analyzes, or with rowidOnly only those with a rowid, the ones
+// whose size MAX(rowid) measures.
+func sqliteListTables(
 	ctx context.Context,
 	source interface {
 		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	},
+	rowidOnly bool,
 ) ([]string, error) {
 	rows, err := source.QueryContext(
 		ctx,
-		"SELECT name FROM main.sqlite_schema WHERE type = 'table' "+
-			"AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "+
-			"AND sql NOT LIKE 'CREATE VIRTUAL%' "+
-			"AND sql NOT LIKE '%WITHOUT ROWID%' ORDER BY name",
+		"SELECT s.name FROM main.sqlite_schema s WHERE s.type = 'table' "+
+			"AND s.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "+
+			"AND s.sql NOT LIKE 'CREATE VIRTUAL%' "+
+			"AND (NOT ? OR NOT EXISTS (SELECT 1 FROM pragma_table_list l "+
+			"WHERE l.schema = 'main' AND l.name = s.name AND l.wr)) "+
+			"ORDER BY s.name",
+		rowidOnly,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list tables: %w", err)
@@ -526,9 +531,12 @@ func sqliteRescaleStat1(
 	physical := make(map[string]int64)
 	var empty []string
 	for _, row := range stat1 {
-		top, ref := sizes[row.tbl], row.count
+		top, rowid := sizes[row.tbl]
+		ref := row.count
 		if row.count == 0 {
-			if top > 0 {
+			// sizes measures rowid tables only; analyzeEmptyStat1 reads a
+			// WITHOUT ROWID table's own B-tree to tell whether it filled.
+			if top > 0 || !rowid {
 				empty = append(empty, cmp.Or(row.idx, row.tbl))
 			}
 			continue

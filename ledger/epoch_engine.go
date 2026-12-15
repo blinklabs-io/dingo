@@ -41,7 +41,6 @@ func (ls *LedgerState) rewardPrecomputeEngine(
 		epochengine.Config{
 			Logger:                      ls.config.Logger,
 			CardanoNodeConfig:           ls.config.CardanoNodeConfig,
-			MinPoolMargin:               ls.config.MinPoolMargin,
 			PledgeLeverageEnabled:       ls.config.PledgeLeverageEnabled,
 			PledgeLeverage:              ls.config.PledgeLeverage,
 			FullPotRewardsEnabled:       ls.config.FullPotRewardsEnabled,

@@ -1164,7 +1164,7 @@ func buildDingoConfig(
 		dingo.WithStorageMode(storageMode),
 		dingo.WithIndexerWriterFactory(NewIndexerService),
 		dingo.WithIndexerMaxReadyLagBlocks(cfg.Indexer.MaxReadyLagBlocks),
-		// CIP-23 minimum pool margin (consensus-affecting)
+		// Persisted as a gate; the value no longer affects the ledger.
 		dingo.WithMinPoolMargin(cfg.MinPoolMargin),
 		dingo.WithCIP0203(cfg.CIP0203Enabled),
 		// CIP-50 pledge-leverage staking rewards (consensus-affecting)
