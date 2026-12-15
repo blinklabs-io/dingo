@@ -736,8 +736,12 @@ which is the order the ledger applied them.
 
 A filter on the voter kind alone (every committee cast that is not tombstoned
 and whose proposal is not deleted) matches most of the history, so `GetGovernanceVotesPage` reads it in slot order instead of through
-the voter index: the count scans `governance_vote_history` with `CROSS JOIN`
-fixing the join order in SQLite, and the page first walks the
+the voter index. The count does not join each cast to its vote: it counts
+every live cast in `governance_vote_history`, then subtracts the casts of the
+other voter kinds, read as two ranges of the voter index, and the casts on
+deleted proposals, reached from those proposals. Both subtracted sets are
+small, and the result is exact because no cast outlives its vote and no vote
+outlives its proposal row. The page first walks the
 `transition_slot` index to the slots of its first and last casts, then orders
 only the casts of those slots. A cold committee credential's casts select the
 votes whose hot credential is `IN` its `auth_committee_hot` rows, which probes
