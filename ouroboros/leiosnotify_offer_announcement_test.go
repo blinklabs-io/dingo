@@ -245,7 +245,7 @@ func TestLeiosRelayAnnouncementReloadingIntentOffersBehindIt(t *testing.T) {
 		recorded <- recordTestLeiosAnnouncementNoFail(o, headerRaw)
 	}()
 	require.NoError(t, testutil.RequireReceive(
-		t, recorded, 5*time.Second, "announcement recording deadlocked",
+		t, recorded, testutil.AsyncWait, "announcement recording deadlocked",
 	))
 	requireAnnouncementBeforeOffers(
 		t, fixture, drainRelaySends(o, "downstream"),
