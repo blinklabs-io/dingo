@@ -350,6 +350,7 @@ type Config struct {
 	genesisCorroborationPeers                                                           int
 	genesisChainSyncJumping                                                             bool
 	blockProducer                                                                       bool
+	services                                                                            []NodeService
 	shelleyVRFKey, shelleyKESKey, shelleyOperationalCertificate                         string
 	shelleyKESAgentSocket, shelleyKESAgentMode                                          string
 	shelleyKESAgentSignTimeout                                                          time.Duration

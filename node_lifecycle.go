@@ -124,6 +124,13 @@ type namedStop struct {
 // manager stops last.
 func (n *Node) quiesceComponentStops() []namedStop {
 	var stops []namedStop
+	// Services read the ledger, so they stop before it can be closed.
+	if len(n.serviceStops) > 0 {
+		stops = append(stops, namedStop{
+			name: "node services",
+			stop: func() error { n.stopNodeServices(); return nil },
+		})
+	}
 	// First: a Mithril run holds network ingest, pauses chain ingest and
 	// applies blocks to the ledger about to be closed.
 	if n.mithrilCoordinator != nil {
@@ -1473,6 +1480,10 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 		}},
 		{"API servers", n.reinitializeAPIServers},
 		{"block producer", n.reinitializeBlockProducer},
+		{"node services", func() error {
+			_, err := n.startNodeServices(n.ctx, nil)
+			return err
+		}},
 	}
 	for _, step := range steps {
 		if err := step.fn(); err != nil {

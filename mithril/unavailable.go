@@ -46,8 +46,8 @@ func isSourceUnavailable(err error) bool {
 	if err == nil || errors.Is(err, errPinnedArtifactNotServed) {
 		return false
 	}
-	if status, ok := errors.AsType[*aggregatorStatusError](err); ok {
-		code := status.code
+	if status, ok := errors.AsType[*HTTPStatusError](err); ok {
+		code := status.StatusCode
 		return code == http.StatusNotFound ||
 			code == http.StatusRequestTimeout ||
 			code == http.StatusTooManyRequests ||

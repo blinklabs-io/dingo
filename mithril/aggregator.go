@@ -138,7 +138,7 @@ type openMessage struct {
 	protocol      ProtocolMessage
 	signedMessage string
 	initiatedAt   time.Time
-	sigs          map[string]stmSingleSignature
+	sigs          map[string]STMSingleSignature
 }
 
 // NewAggregator validates cfg and restores the signer set and chain head a
@@ -626,7 +626,7 @@ func (a *Aggregator) newOpenMessage(
 		protocol:      protocol,
 		signedMessage: protocol.ComputeHash(),
 		initiatedAt:   a.now().UTC(),
-		sigs:          make(map[string]stmSingleSignature),
+		sigs:          make(map[string]STMSingleSignature),
 	}
 }
 
@@ -889,7 +889,7 @@ func (a *Aggregator) tryCertify(
 	ctx context.Context,
 	open *openMessage,
 ) error {
-	sigs := make([]stmSingleSignature, 0, len(open.sigs))
+	sigs := make([]STMSingleSignature, 0, len(open.sigs))
 	for _, s := range open.sigs {
 		sigs = append(sigs, s)
 	}

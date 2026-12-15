@@ -247,6 +247,8 @@ type Node struct {
 	shutdownErr     error
 	startedAt       time.Time
 	remoteLifecycle remoteLifecycle
+	// serviceStops stops the running NodeServices (see node_services.go).
+	serviceStops []func()
 	// startupLifecycleMu keeps the startup rollback and normal shutdown from
 	// operating on the same partially initialized component concurrently. Run
 	// holds it until startup has either completed or unwound its LIFO cleanup;
@@ -2272,6 +2274,12 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		if err != nil {
 			return fmt.Errorf("failed to start block producer: %w", err)
 		}
+	}
+
+	var servicesErr error
+	started, servicesErr = n.startNodeServices(n.ctx, started)
+	if servicesErr != nil {
+		return servicesErr
 	}
 
 	// The IndexerDB's planner maintenance starts only after every API

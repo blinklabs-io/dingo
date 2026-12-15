@@ -419,6 +419,16 @@ slot arbitration must prevent conflicting signing attempts and preserve
 shared KES state. A remote KES agent moves signing authority behind an
 explicit signing interface without moving block validation out of the node.
 
+A pool's Mithril signer registers an STM key bound to the pool by its KES key
+and signs each epoch's Mithril stake distribution for an aggregator. The
+message it signs commits to the next epoch's signer set, so the signer does
+not take that set from the aggregator on trust: each signer's key must carry
+its pool's operational certificate and KES signature, and each stake must
+equal the leader-election stake the node's own ledger gives the pool. The
+mithril packages depend on the node, so the command layer supplies the signer
+as a node service; services start after the block producer and stop before
+storage closes.
+
 Consensus provider identity is part of network and database compatibility.
 An alternative algorithm must use a distinct identity and prevent incompatible
 peers or persisted schedules from being accepted as ordinary Praos state.
