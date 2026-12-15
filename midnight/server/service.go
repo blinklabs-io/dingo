@@ -447,7 +447,9 @@ func (s *service) GetStableBlock(
 			return nil, s.internalError("resolve chain tip", err)
 		}
 	}
-	if tip.Number < blk.Number ||
+	// The slot comparison catches a Byron epoch boundary block after the tip:
+	// it shares the tip's number, so the number check alone passes it.
+	if tip.Slot < blk.Slot || tip.Number < blk.Number ||
 		tip.Number-blk.Number < uint64(req.GetStabilityOffset()) {
 		return &midnight.StableBlockResponse{}, nil
 	}

@@ -977,3 +977,43 @@ func TestGetStableBlock_EpochBoundaryBlockIsStable(t *testing.T) {
 	require.NotNil(t, resp.GetBlock(), "epoch boundary block must be stable")
 	require.Equal(t, ebb.Slot, resp.GetBlock().GetSlotNumber())
 }
+
+// TestGetStableBlock_EpochBoundaryBlockAfterAsOfTip verifies that a Byron
+// epoch boundary block after the as-of tip is not stable at offset 0. It
+// shares the tip's number, so only its slot shows it did not exist yet.
+func TestGetStableBlock_EpochBoundaryBlockAfterAsOfTip(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	insertPlaceholderBlock(t, db, 10, 10, 0x01)
+	ebb := models.Block{
+		ID:     11 + database.BlockInitialIndex,
+		Number: 10,
+		Slot:   20,
+		Hash:   append([]byte{0x02}, make([]byte, 31)...),
+		Cbor:   []byte{0x01},
+		Type:   1,
+	}
+	createBlock(t, db, ebb)
+	insertPlaceholderBlock(t, db, 30, 40, 0x03)
+
+	addr := startTestServerWithConfig(
+		t,
+		server.Config{
+			Database:  server.NewDatabase(db),
+			SlotTimer: fakeSlotTimer{},
+		},
+	)
+	client := dialClient(t, addr)
+
+	asOfMillis := uint64(time.Unix(fakeGenesisUnix+15, 0).UnixMilli())
+	resp, err := client.GetStableBlock(callCtx(t), &midnight.StableBlockRequest{
+		BlockHash:               ebb.Hash,
+		AsOfTimestampUnixMillis: asOfMillis,
+	})
+	require.NoError(t, err)
+	require.Nil(
+		t,
+		resp.GetBlock(),
+		"boundary block after the as-of tip must not be stable",
+	)
+}
