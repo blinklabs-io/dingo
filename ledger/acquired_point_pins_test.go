@@ -132,3 +132,30 @@ func TestVerifyPointQueryable_PoolSnapshotPruneAnnouncedBeforePin_IsRejected(
 		"a point whose snapshot is below an announced boundary must be "+
 			"refused at Acquire")
 }
+
+// An acquired point keeps the rollback journal its views reopen from, so the
+// journal prune stops at the oldest acquired slot until that pin goes.
+func TestCapUtxoJournalPruneFloor_PinLowersTheFloor(t *testing.T) {
+	t.Parallel()
+	var ls LedgerState
+	release := ls.PinAcquiredPoint(700)
+	require.Equal(t, uint64(700), ls.capUtxoJournalPruneFloor(900))
+	require.Equal(t, uint64(500), ls.capUtxoJournalPruneFloor(500))
+	release()
+	require.Equal(t, uint64(900), ls.capUtxoJournalPruneFloor(900))
+}
+
+// A journal prune that announced its floor before the pin landed is refused
+// at Acquire, where the protocol has a clean failure, not at a later reopen.
+func TestVerifyPointQueryable_UtxoJournalPruneAnnouncedBeforePin_IsRejected(
+	t *testing.T,
+) {
+	t.Parallel()
+	ls, at := newPinnedPointLedger(t)
+	ls.capUtxoJournalPruneFloor(at.Slot + 1)
+
+	release := ls.PinAcquiredPoint(at.Slot)
+	defer release()
+	err := ls.VerifyPointQueryable(context.Background(), nil, at)
+	require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
+}
