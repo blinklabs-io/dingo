@@ -199,6 +199,15 @@ type RemoteClient struct {
 
 	backoff       time.Duration
 	nextDialAfter time.Time
+
+	// admitClock stamps the moment a replacement's admission completes; it
+	// is time.Now outside tests.
+	admitClock func() time.Time
+	// swapWaiting, when set, is called by a replacement that finds the turn
+	// busy, just before it blocks for it. awaitingReplacement, when set, is
+	// called by a Prepare just before it blocks on a replacement in flight.
+	swapWaiting         func()
+	awaitingReplacement func()
 }
 
 // checkReadyDialInterval bounds how often CheckReady, which a readiness probe
@@ -280,6 +289,8 @@ func NewRemoteClient(cfg RemoteConfig) (*RemoteClient, error) {
 		logger: cfg.Logger,
 		pin:    pin,
 		turn:   make(chan struct{}, 1),
+
+		admitClock: time.Now,
 	}
 	if dec, err := bursa.DecodeOpCert(cfg.OpCert); err == nil {
 		c.localOpCert = dec
@@ -405,6 +416,9 @@ func (c *RemoteClient) Prepare() error {
 	}
 	c.release()
 	if plan == planAwait {
+		if c.awaitingReplacement != nil {
+			c.awaitingReplacement()
+		}
 		select {
 		case <-r.done:
 			return r.err
@@ -441,7 +455,7 @@ func (c *RemoteClient) replace(ctx context.Context, r *replacement) error {
 		close(r.done)
 	}()
 	conn, err := c.admit(ctx)
-	admitted := time.Now()
+	admitted := c.admitClock()
 	if err != nil {
 		// Recording a failure needs only c.mu, not the turn a sign may hold.
 		r.err = c.recordAdmitFailure(err)
@@ -454,7 +468,7 @@ func (c *RemoteClient) replace(ctx context.Context, r *replacement) error {
 		c.cfg.SignTimeout,
 	)
 	defer swapCancel()
-	if err := c.acquire(swapCtx); err != nil {
+	if err := c.acquireSwap(swapCtx); err != nil {
 		_ = conn.Close()
 		r.err = err
 		return err
@@ -462,6 +476,20 @@ func (c *RemoteClient) replace(ctx context.Context, r *replacement) error {
 	defer c.release()
 	r.err = c.installSession(conn, admitted)
 	return r.err
+}
+
+// acquireSwap takes the turn for a replacement's swap, which waits behind
+// whatever holds it.
+func (c *RemoteClient) acquireSwap(ctx context.Context) error {
+	if c.swapWaiting != nil {
+		select {
+		case c.turn <- struct{}{}:
+			return nil
+		default:
+			c.swapWaiting()
+		}
+	}
+	return c.acquire(ctx)
 }
 
 // CheckReady reports whether the agent was reachable and admitted this node

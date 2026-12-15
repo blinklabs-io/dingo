@@ -78,9 +78,9 @@ func TestObsoleteVoteValidationReleasesRequiredValidation(t *testing.T) {
 	o.leiosEndorserBlocks[key] = data
 	o.leiosMu.Unlock()
 	o.scheduleLeiosEndorserBlockValidation(point, data)
-	testutil.RequireReceive(t, started, 2*time.Second, "vote validation starts")
+	testutil.RequireReceive(t, started, testutil.AsyncWait, "vote validation starts")
 	cancel()
-	require.ErrorIs(t, testutil.RequireReceive(t, finished, 2*time.Second,
+	require.ErrorIs(t, testutil.RequireReceive(t, finished, testutil.AsyncWait,
 		"obsolete validation stops"), context.Canceled)
 	require.NoError(
 		t,
@@ -162,7 +162,7 @@ func TestVotingRoundAdmissionRetriesEarlierValidation(t *testing.T) {
 	bus.Publish(event.LeiosVotingRoundChangedEventType,
 		event.NewEvent(event.LeiosVotingRoundChangedEventType,
 			event.LeiosVotingRoundChangedEvent{Slot: data.point.Slot}))
-	testutil.RequireReceive(t, done, 2*time.Second,
+	testutil.RequireReceive(t, done, testutil.AsyncWait,
 		"round admission retries earlier speculative validation")
 }
 

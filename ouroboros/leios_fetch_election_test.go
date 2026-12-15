@@ -20,7 +20,6 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
@@ -302,7 +301,7 @@ func TestLeiosOfferReplayDoesNotBlockOnSaturatedConnection(t *testing.T) {
 	require.NoError(t, testutil.RequireReceive(
 		t,
 		recorded,
-		2*time.Second,
+		testutil.AsyncWait,
 		"recording an announcement blocked on a saturated offering connection",
 	))
 }

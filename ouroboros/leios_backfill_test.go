@@ -346,7 +346,7 @@ func TestLeiosBackfillPreferenceKeepsAnnouncingConnectionLifetime(
 	require.Same(t, replacement,
 		o.leiosBackfillCandidateConn(candidates[1], first, cm.GetConnectionById))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, cm.Stop(ctx))
 }
@@ -412,7 +412,7 @@ func newLeiosBackfillSelectorPeers(
 		peers = append(peers, conn)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -442,19 +442,22 @@ func TestFetchEndorserBlockOnConnSkipsBusyConnection(t *testing.T) {
 	defer g.mu.Unlock()
 
 	errCh := make(chan error, 1)
+	// A fetch that waited for the guard would also report it busy once the
+	// attempt deadline passed. That deadline lies beyond the wait below, so
+	// only a fetch that skips the guard can answer within it.
 	go func() {
 		errCh <- o.fetchEndorserBlockOnConn(
 			context.Background(),
 			connId,
 			nil,
 			point,
-			time.Now().Add(leiosBackfillPerAttemptTimeout),
+			time.Now().Add(2*testutil.AsyncWait),
 		)
 	}()
 	err := testutil.RequireReceive(
 		t,
 		errCh,
-		time.Second,
+		testutil.AsyncWait,
 		"busy leios-fetch connection should be skipped",
 	)
 	require.ErrorIs(t, err, errLeiosBackfillConnBusy)
@@ -684,7 +687,7 @@ func TestBackfillLoopTriesReplacementAtFallbackPosition(t *testing.T) {
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
 	require.True(t, cm.AddConnection(first, false, "active"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})

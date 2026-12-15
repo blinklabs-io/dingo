@@ -82,7 +82,7 @@ func newHeldManifestOfferPeers(
 	// Stop the protocols before unlocking so teardown cannot start a request
 	// for which the handshake-only conversations have no response.
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		err := cm.Stop(ctx)
 		firstGuard.mu.Unlock()
@@ -91,7 +91,7 @@ func newHeldManifestOfferPeers(
 		testutil.WaitForCondition(t, func() bool {
 			return firstGuard.inflight.Load() == 0 &&
 				secondGuard.inflight.Load() == 0
-		}, 5*time.Second, "all admitted manifest work must finish during cleanup")
+		}, testutil.AsyncWait, "all admitted manifest work must finish during cleanup")
 		claims := 0
 		o.leiosManifestFetchInProgress.Range(func(_, _ any) bool {
 			claims++
@@ -199,12 +199,12 @@ func holdLeiosOfferBeforeAdmission(
 		return testutil.GoroutineParkedIn(
 			"[sync.Mutex.Lock]", ".reserveLeiosFetch", t.Name(),
 		)
-	}, 5*time.Second, "offer did not reach the blocked reservation")
+	}, testutil.AsyncWait, "offer did not reach the blocked reservation")
 	return func() {
 		t.Helper()
 		unlock()
 		require.NoError(t, testutil.RequireReceive(
-			t, result, 5*time.Second, "full-peer offer did not finish",
+			t, result, testutil.AsyncWait, "full-peer offer did not finish",
 		))
 	}
 }
@@ -303,7 +303,7 @@ func TestLeiosTxsOfferRetriesAfterAdmissionReleases(t *testing.T) {
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
 	require.True(t, cm.AddConnection(conn, false, "peer"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -346,7 +346,7 @@ func TestLeiosTxsOfferRetriesAfterAdmissionReleases(t *testing.T) {
 	testutil.WaitForCondition(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.completeTxCache() && data.relayTransactionsOffered
-	}, 5*time.Second, "deferred transaction offer was not fetched and announced")
+	}, testutil.AsyncWait, "deferred transaction offer was not fetched and announced")
 	require.Equal(t, int32(1), requests.Load(),
 		"coalesced offers must issue exactly one body fetch")
 }
@@ -374,7 +374,7 @@ func TestLeiosTxsOfferCancellationClearsPendingRetry(t *testing.T) {
 		guard.pendingMu.Lock()
 		defer guard.pendingMu.Unlock()
 		return len(guard.pending) == 0
-	}, 5*time.Second, "connection cancellation must clear pending fetch work")
+	}, testutil.AsyncWait, "connection cancellation must clear pending fetch work")
 }
 
 func fillLeiosPendingFetches(
@@ -401,7 +401,7 @@ func TestLeiosTxsOfferPendingRetryUsesAdmissionOpenedBeforeQueue(t *testing.T) {
 	}))
 	select {
 	case <-dispatched:
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("offer was stranded after admission opened")
 	}
 	require.Equal(t, int32(leiosFetchMaxInflightPerConn), guard.inflight.Load())
@@ -420,7 +420,7 @@ func TestLeiosTxsOfferPendingBoundBlocksUntilSpace(t *testing.T) {
 		guard.pendingMu.Lock()
 		defer guard.pendingMu.Unlock()
 		return guard.pendingChanged != nil
-	}, 5*time.Second, "full pending queue did not apply backpressure")
+	}, testutil.AsyncWait, "full pending queue did not apply backpressure")
 	select {
 	case <-result:
 		t.Fatal("full pending queue returned before space opened")
@@ -448,14 +448,14 @@ func TestLeiosTxsOfferPendingBoundUnblocksOnCancellation(t *testing.T) {
 		guard.pendingMu.Lock()
 		defer guard.pendingMu.Unlock()
 		return guard.pendingChanged != nil
-	}, 5*time.Second, "full pending queue did not apply backpressure")
+	}, testutil.AsyncWait, "full pending queue did not apply backpressure")
 	close(done)
 	require.NoError(t, <-result)
 	testutil.WaitForCondition(t, func() bool {
 		guard.pendingMu.Lock()
 		defer guard.pendingMu.Unlock()
 		return len(guard.pending) == 0
-	}, 5*time.Second, "connection cancellation did not clear pending work")
+	}, testutil.AsyncWait, "connection cancellation did not clear pending work")
 }
 
 func TestLeiosTxsOfferHealthyPeerIsNotSuppressedByFailingPeer(t *testing.T) {
@@ -501,7 +501,7 @@ func TestLeiosTxsOfferHealthyPeerIsNotSuppressedByFailingPeer(t *testing.T) {
 	require.True(t, cm.AddConnection(first, false, "first"))
 	require.True(t, cm.AddConnection(healthy, false, "healthy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -541,13 +541,13 @@ func TestLeiosTxsOfferHealthyPeerIsNotSuppressedByFailingPeer(t *testing.T) {
 	requireLeiosFetchConversationDone(t, firstDone)
 	testutil.WaitForCondition(t, func() bool {
 		return firstGuard.inflight.Load() == 0
-	}, 5*time.Second, "failing peer fetch did not release admission")
+	}, testutil.AsyncWait, "failing peer fetch did not release admission")
 	unlockHealthy()
 	requireLeiosFetchConversationDone(t, healthyDone)
 	testutil.WaitForCondition(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.completeTxCache()
-	}, 5*time.Second, "healthy peer did not complete the transaction cache")
+	}, testutil.AsyncWait, "healthy peer did not complete the transaction cache")
 }
 
 func requireLeiosTxFetchClaim(
@@ -747,7 +747,7 @@ func TestLeiosTxsOfferHandsOffAcrossMultipleFailingPeers(t *testing.T) {
 		require.True(t, cm.AddConnection(conn, false, fmt.Sprintf("peer-%d", idx)))
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -788,7 +788,7 @@ func TestLeiosTxsOfferHandsOffAcrossMultipleFailingPeers(t *testing.T) {
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		claim := o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)]
 		return claim != nil && claim.owner.connId == second.Id()
-	}, 5*time.Second, "first failure did not hand off to the second peer")
+	}, testutil.AsyncWait, "first failure did not hand off to the second peer")
 	unlock[1].Do(guards[1].mu.Unlock)
 	requireLeiosFetchConversationDone(t, secondDone)
 	testutil.WaitForCondition(t, func() bool {
@@ -796,13 +796,13 @@ func TestLeiosTxsOfferHandsOffAcrossMultipleFailingPeers(t *testing.T) {
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		claim := o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)]
 		return claim != nil && claim.owner.connId == healthy.Id()
-	}, 5*time.Second, "second failure did not hand off to the healthy peer")
+	}, testutil.AsyncWait, "second failure did not hand off to the healthy peer")
 	unlock[2].Do(guards[2].mu.Unlock)
 	requireLeiosFetchConversationDone(t, healthyDone)
 	testutil.WaitForCondition(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.completeTxCache()
-	}, 5*time.Second, "healthy third peer did not complete the transaction cache")
+	}, testutil.AsyncWait, "healthy third peer did not complete the transaction cache")
 }
 
 func holdLeiosFetchWorker(t *testing.T, guard *leiosFetchGuard) func() {
@@ -842,13 +842,13 @@ func TestLeiosTxsOfferCancellationBeforeWorkerRuns(t *testing.T) {
 		o.leiosTxFetchClaimsMu.Lock()
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		return o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)] == nil
-	}, 5*time.Second, "canceled owner retained its claim behind the guard")
+	}, testutil.AsyncWait, "canceled owner retained its claim behind the guard")
 	require.Equal(t, int32(1), guard.inflight.Load(),
 		"the admitted worker still owns its reservation until it drains")
 	unlock()
 	testutil.WaitForCondition(t, func() bool {
 		return guard.inflight.Load() == 0
-	}, 5*time.Second, "canceled owner did not return its reservation")
+	}, testutil.AsyncWait, "canceled owner did not return its reservation")
 }
 
 func TestLeiosTxFetchLaunchChecksConnectionBeforeDispatch(t *testing.T) {
@@ -913,7 +913,7 @@ func TestLeiosTxsOfferOwnerDisconnectHandsOffToWaiter(t *testing.T) {
 	require.True(t, cm.AddConnection(owner, false, "owner"))
 	require.True(t, cm.AddConnection(healthy, false, "healthy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -947,17 +947,17 @@ func TestLeiosTxsOfferOwnerDisconnectHandsOffToWaiter(t *testing.T) {
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		claim := o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)]
 		return claim != nil && claim.owner.connId == healthy.Id()
-	}, 5*time.Second, "disconnected owner did not promote the waiter")
+	}, testutil.AsyncWait, "disconnected owner did not promote the waiter")
 	unlockHealthy()
 	testutil.WaitForCondition(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.completeTxCache()
-	}, 5*time.Second, "owner disconnect did not hand off to the healthy waiter")
+	}, testutil.AsyncWait, "owner disconnect did not hand off to the healthy waiter")
 	requireLeiosFetchConversationDone(t, healthyDone)
 	unlockOwner()
 	testutil.WaitForCondition(t, func() bool {
 		return ownerGuard.inflight.Load() == 0
-	}, 5*time.Second, "disconnected owner did not return its reservation")
+	}, testutil.AsyncWait, "disconnected owner did not return its reservation")
 }
 
 func TestLeiosTxsOfferQueuedOwnerDisconnectPromotesWaiterImmediately(t *testing.T) {
@@ -1008,6 +1008,7 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	waiterGuard.inflight.Store(1)
 	unlockOwner := holdLeiosFetchWorker(t, ownerGuard)
 	unlockWaiter := holdLeiosFetchWorker(t, waiterGuard)
+	ownerDispatched := time.Now()
 	o.dispatchLeiosTxOfferFetch(
 		ownerGuard,
 		&leiosTxOfferTestRequester{txs: txs},
@@ -1027,6 +1028,12 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	require.NotNil(t, originalCtx, "the queued owner must have an attempt context")
 	deadline, hasDeadline := originalCtx.Deadline()
 	require.True(t, hasDeadline, "the budget must start before activation")
+	// The budget is one fixed attempt starting at dispatch, so its deadline
+	// is bounded by the clock reads on either side of that call.
+	require.False(t, deadline.Before(ownerDispatched.Add(leiosBackfillPerAttemptTimeout)),
+		"the owner's budget started before its dispatch")
+	require.False(t, deadline.After(time.Now().Add(leiosBackfillPerAttemptTimeout)),
+		"the owner's budget exceeds one attempt from its dispatch")
 	o.dispatchLeiosTxOfferFetch(
 		waiterGuard,
 		&leiosTxOfferTestRequester{txs: txs},
@@ -1043,7 +1050,7 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 	o.leiosTxFetchClaimsMu.Unlock()
 	require.NotNil(t, waiter, "the second offer must queue behind the owner")
 	testutil.RequireReceive(
-		t, originalCtx.Done(), leiosBackfillPerAttemptTimeout+time.Second,
+		t, originalCtx.Done(), leiosBackfillPerAttemptTimeout+testutil.AsyncWait,
 		"queued time did not consume the owner's fixed attempt budget",
 	)
 	require.ErrorIs(t, originalCtx.Err(), context.DeadlineExceeded)
@@ -1056,13 +1063,19 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 		}
 		waiterCtx = waiter.attemptCtx
 		return waiterCtx != nil
-	}, 5*time.Second, "expired queued owner did not promote its waiter")
+	}, testutil.AsyncWait, "expired queued owner did not promote its waiter")
 	nextDeadline, hasDeadline := waiterCtx.Deadline()
 	require.True(t, hasDeadline)
 	require.True(t, nextDeadline.After(deadline),
 		"the waiter must receive its own fresh attempt budget")
+	// The waiter is promoted no earlier than the owner's deadline and no
+	// later than the read above observed it.
+	require.False(t, nextDeadline.Before(deadline.Add(leiosBackfillPerAttemptTimeout)),
+		"the waiter's budget started before its promotion")
+	require.False(t, nextDeadline.After(time.Now().Add(leiosBackfillPerAttemptTimeout)),
+		"the waiter's budget exceeds one attempt from its promotion")
 	testutil.RequireReceive(
-		t, waiterCtx.Done(), leiosBackfillPerAttemptTimeout+time.Second,
+		t, waiterCtx.Done(), leiosBackfillPerAttemptTimeout+testutil.AsyncWait,
 		"queued waiter never expired",
 	)
 	require.ErrorIs(t, waiterCtx.Err(), context.DeadlineExceeded)
@@ -1070,12 +1083,12 @@ func TestLeiosTxsOfferQueuedOwnerDeadlinePromotesWaiter(t *testing.T) {
 		o.leiosTxFetchClaimsMu.Lock()
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		return o.leiosTxFetchClaims[key] == nil
-	}, 5*time.Second, "both expired attempts must release the claim")
+	}, testutil.AsyncWait, "both expired attempts must release the claim")
 	unlockOwner()
 	unlockWaiter()
 	testutil.WaitForCondition(t, func() bool {
 		return ownerGuard.inflight.Load() == 0 && waiterGuard.inflight.Load() == 0
-	}, 5*time.Second, "both expired attempts must return their reservations")
+	}, testutil.AsyncWait, "both expired attempts must return their reservations")
 }
 
 func TestLeiosTxsOfferTransferredOwnerCannotFetchWhenDequeued(t *testing.T) {
@@ -1101,11 +1114,11 @@ func TestLeiosTxsOfferTransferredOwnerCannotFetchWhenDequeued(t *testing.T) {
 	require.Eventually(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.completeTxCache()
-	}, 2*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 	ownerGuard.mu.Unlock()
 	require.Eventually(t, func() bool {
 		return ownerGuard.inflight.Load() == 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 	require.Zero(t, stale.requests,
 		"a callback dequeued after ownership transfer must not fetch")
 	require.Equal(t, 2, healthy.requests, "one request per batch")
@@ -1141,7 +1154,7 @@ func TestLeiosTxsOfferOtherPathCompletionRelaysTransactionsOnce(t *testing.T) {
 	require.Eventually(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.relayTransactionsOffered && guard.inflight.Load() == 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 	o.leiosEBLog.mu.Lock()
 	defer o.leiosEBLog.mu.Unlock()
 	txOffers := 0
@@ -1167,7 +1180,7 @@ func TestLeiosTxsOfferCacheMissIntentSurvivesOwnerCancellation(t *testing.T) {
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
 	require.True(t, cm.AddConnection(conn, false, "cache-miss-owner"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1197,7 +1210,7 @@ func TestLeiosTxsOfferCacheMissIntentSurvivesOwnerCancellation(t *testing.T) {
 		o.leiosTxFetchClaimsMu.Lock()
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		return o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)] == nil
-	}, 2*time.Second, 10*time.Millisecond,
+	}, testutil.AsyncWait, 10*time.Millisecond,
 		"canceled owner must release the exact-point claim")
 	_, found := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.False(t, found, "relay intent alone must not appear as a manifest")
@@ -1208,7 +1221,7 @@ func TestLeiosTxsOfferCacheMissIntentSurvivesOwnerCancellation(t *testing.T) {
 	require.Eventually(t, func() bool {
 		data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 		return ok && data.relayTransactionsOffered && guard.inflight.Load() == 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, testutil.AsyncWait, 10*time.Millisecond)
 	o.leiosEBLog.mu.Lock()
 	defer o.leiosEBLog.mu.Unlock()
 	txOffers := 0
@@ -1481,7 +1494,7 @@ func TestLeiosTxsOfferDisconnectedWaiterIsRemoved(t *testing.T) {
 		claim := o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)]
 		return claim != nil && len(claim.waiters) == 0 &&
 			o.leiosFetchGuardFor(second.Id()).inflight.Load() == 0
-	}, 5*time.Second, "disconnected waiter remained eligible for handoff")
+	}, testutil.AsyncWait, "disconnected waiter remained eligible for handoff")
 	close(firstDone)
 	unlockFirst()
 	testutil.WaitForCondition(t, func() bool {
@@ -1489,7 +1502,7 @@ func TestLeiosTxsOfferDisconnectedWaiterIsRemoved(t *testing.T) {
 		defer o.leiosTxFetchClaimsMu.Unlock()
 		return firstGuard.inflight.Load() == 0 &&
 			o.leiosTxFetchClaims[leiosBlockKey(point.Slot, point.Hash)] == nil
-	}, 5*time.Second, "disconnected owner did not release the remaining claim")
+	}, testutil.AsyncWait, "disconnected owner did not release the remaining claim")
 }
 
 func TestLeiosManifestOfferClaimContentionReleasesAdmission(t *testing.T) {
@@ -1538,7 +1551,7 @@ func TestLeiosManifestOfferRechecksCacheAfterDispatch(t *testing.T) {
 		connmanager.ConnectionManagerConfig{},
 	)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1566,7 +1579,7 @@ func TestLeiosManifestOfferRechecksCacheAfterDispatch(t *testing.T) {
 	unlock()
 	testutil.WaitForCondition(t, func() bool {
 		return guard.inflight.Load() == 0
-	}, 5*time.Second, "queued manifest worker must finish")
+	}, testutil.AsyncWait, "queued manifest worker must finish")
 	require.Zero(
 		t,
 		requests.Load(),
@@ -1577,7 +1590,7 @@ func TestLeiosManifestOfferRechecksCacheAfterDispatch(t *testing.T) {
 	)
 	require.False(t, claimed, "cache-hit worker must release its claim")
 	// Positive control: the still-live mock must observe an actual request.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	_, err := conn.LeiosFetch().Client.BlockRequest(ctx, point)
 	require.NoError(t, err)
@@ -1603,7 +1616,7 @@ func TestLeiosManifestOfferReleasesClaimAfterSuccessfulFetch(t *testing.T) {
 		connmanager.ConnectionManagerConfig{},
 	)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1620,7 +1633,7 @@ func TestLeiosManifestOfferReleasesClaimAfterSuccessfulFetch(t *testing.T) {
 	guard := o.leiosFetchGuardFor(conn.Id())
 	testutil.WaitForCondition(t, func() bool {
 		return guard.inflight.Load() == 0
-	}, 5*time.Second, "successful manifest worker must finish")
+	}, testutil.AsyncWait, "successful manifest worker must finish")
 	cached, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(
 		t,

@@ -37,6 +37,8 @@ type sqliteStatsQueryer interface {
 // sqliteSampledAnalyze never analyzes a persisted data B-tree. SQLite's
 // analysis_limit bounds sampling but not the preliminary OP_Count, which
 // traverses every leaf page. Derive prefix estimates from a bounded copy.
+// WITHOUT ROWID tables are sampled too: with no statistics the planner takes
+// such a table for a small one and scans it to drive a join.
 func sqliteSampledAnalyze(
 	ctx context.Context,
 	exec Execer,
@@ -51,7 +53,7 @@ func sqliteSampledAnalyze(
 	}
 	rows, err := source.QueryContext(
 		ctx,
-		`SELECT name,sql FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' AND sql NOT LIKE 'CREATE VIRTUAL%' AND sql NOT LIKE '%WITHOUT ROWID%' AND (?='' OR name=? OR name=(SELECT tbl_name FROM main.sqlite_schema WHERE type='index' AND name=?)) ORDER BY name`,
+		`SELECT s.name,s.sql,COALESCE((SELECT l.wr FROM pragma_table_list l WHERE l.schema='main' AND l.name=s.name),0) FROM main.sqlite_schema s WHERE s.type='table' AND s.name NOT LIKE 'sqlite\_%' ESCAPE '\' AND s.sql NOT LIKE 'CREATE VIRTUAL%' AND (?='' OR s.name=? OR s.name=(SELECT tbl_name FROM main.sqlite_schema WHERE type='index' AND name=?)) ORDER BY s.name`,
 		target,
 		target,
 		target,
@@ -59,12 +61,15 @@ func sqliteSampledAnalyze(
 	if err != nil {
 		return err
 	}
-	type table struct{ name, schema string }
+	type table struct {
+		name, schema string
+		withoutRowid bool
+	}
 	var tables []table
 	defer rows.Close()
 	for rows.Next() {
 		var t table
-		if err = rows.Scan(&t.name, &t.schema); err != nil {
+		if err = rows.Scan(&t.name, &t.schema, &t.withoutRowid); err != nil {
 			rows.Close()
 			return err
 		}
@@ -109,7 +114,7 @@ func sqliteSampledAnalyze(
 		return err
 	}
 	for _, t := range tables {
-		if err = sqliteSampleTable(ctx, source, t.name, t.schema, limit, stat4 > 0); err != nil {
+		if err = sqliteSampleTable(ctx, source, t.name, t.schema, t.withoutRowid, limit, stat4 > 0); err != nil {
 			return fmt.Errorf("sample %s: %w", t.name, err)
 		}
 	}
@@ -123,19 +128,42 @@ func sqliteSampledAnalyze(
 	return nil
 }
 
+// sqliteSampleTable copies a bounded sample of table into a scratch database
+// and publishes statistics derived from it. A rowid table is sampled in
+// windows of its rowid range. A WITHOUT ROWID table has no rowid: it is
+// sampled in windows of its leading primary key column when that column holds
+// integers, and otherwise as the first rows in key order, since the range of
+// a text or blob key cannot be divided evenly. Its primary key's statistics
+// go under the table's own name, with no table-only row, as native ANALYZE
+// writes them.
 func sqliteSampleTable(
 	ctx context.Context,
 	source sqliteStatsQueryer,
 	table, schema string,
+	withoutRowid bool,
 	limit int,
 	hasStat4 bool,
 ) error {
 	quote := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
-	var maximum sql.NullInt64
-	if err := source.QueryRowContext(ctx, "SELECT MAX(rowid) FROM main."+quote(table)).Scan(&maximum); err != nil {
+	key, order, primary := "rowid", "rowid", ""
+	if withoutRowid {
+		var err error
+		primary, order, err = sqlitePrimaryKey(ctx, source, table)
+		if err != nil {
+			return err
+		}
+		key, _, _ = strings.Cut(order, ",")
+	}
+	// Separate statements: SQLite reads a lone MIN or MAX from one end of a
+	// B-tree, but scans the whole table for the two together.
+	var maximum, minimum any
+	if err := source.QueryRowContext(ctx, "SELECT MAX("+key+") FROM main."+quote(table)).Scan(&maximum); err != nil {
 		return err
 	}
-	if !maximum.Valid {
+	if err := source.QueryRowContext(ctx, "SELECT MIN("+key+") FROM main."+quote(table)).Scan(&minimum); err != nil {
+		return err
+	}
+	if maximum == nil {
 		if _, err := source.ExecContext(ctx, "DELETE FROM main.sqlite_stat1 WHERE tbl=?", table); err != nil {
 			return err
 		}
@@ -149,13 +177,11 @@ func sqliteSampleTable(
 		}
 		return nil
 	}
-	top := maximum.Int64
+	top, ranged := maximum.(int64)
+	bottom, ok := minimum.(int64)
+	ranged = ranged && ok
 	cardinality, exact, err := sqliteBtreeCardinality(ctx, source, table)
 	if err != nil {
-		return err
-	}
-	var bottom int64
-	if err = source.QueryRowContext(ctx, "SELECT MIN(rowid) FROM main."+quote(table)).Scan(&bottom); err != nil {
 		return err
 	}
 
@@ -217,25 +243,42 @@ func sqliteSampleTable(
 	random := rand.New(
 		rand.NewPCG(hash.Sum64(), hash.Sum64()^0x9e3779b97f4a7c15),
 	)
-	if exact && cardinality <= int64(limit) {
+	if !ranged || exact && cardinality <= int64(limit) {
 		windows = 1
 		perWindow = limit
 	}
+	// A WITHOUT ROWID window takes every row of the key it lands on, up to
+	// sqliteSampleClusterRows. Its first row alone is the one with the
+	// lowest second key column: for asset_holding, the lowest asset_id of
+	// each output, which is an early and widely held asset far more often
+	// than a random holding is, so the sample saw few distinct assets.
+	where := " WHERE " + key + ">=?"
+	if withoutRowid && windows > 1 {
+		perWindow = sqliteSampleClusterRows
+		where = " WHERE " + key + "=(SELECT " + key + " FROM main." +
+			quote(table) + " WHERE " + key + ">=? ORDER BY " + key +
+			" LIMIT 1)"
+	}
 	for window := 0; window < windows; window++ {
-		// Divide before multiplying to avoid overflowing near the rowid limit.
-		width := max(int64(1), (top-bottom+1)/int64(windows))
-		start := bottom + width*int64(window)
-		if windows > 1 {
-			start += random.Int64N(width)
+		start := minimum
+		if ranged {
+			// Divide before multiplying to avoid overflowing near the rowid
+			// limit.
+			width := max(int64(1), (top-bottom+1)/int64(windows))
+			offset := bottom + width*int64(window)
+			if windows > 1 {
+				offset += random.Int64N(width)
+			}
+			start = offset
 		}
 		sample, err := source.QueryContext(
 			ctx,
-			"SELECT rowid,"+strings.Join(
+			"SELECT "+key+","+strings.Join(
 				names,
 				",",
 			)+" FROM main."+quote(
 				table,
-			)+" WHERE rowid>=? ORDER BY rowid LIMIT ?",
+			)+where+" ORDER BY "+order+" LIMIT ?",
 			start,
 			perWindow,
 		)
@@ -243,8 +286,12 @@ func sqliteSampleTable(
 			return err
 		}
 		defer sample.Close()
+		// A window's rows are the first at or after its start, so two
+		// windows can land on one key. Only an integer range has more than
+		// one window.
+		landed, landedInteger := int64(0), false
 		for sample.Next() {
-			var id int64
+			var id any
 			values := make([]any, len(names))
 			dest := make([]any, len(names)+1)
 			dest[0] = &id
@@ -255,14 +302,15 @@ func sqliteSampleTable(
 				sample.Close()
 				return err
 			}
-			if _, exists := seen[id]; exists {
-				continue
+			number, integer := id.(int64)
+			if _, exists := seen[number]; integer && exists {
+				break
 			}
+			landed, landedInteger = number, integer
 			if _, err = stmt.ExecContext(ctx, values...); err != nil {
 				sample.Close()
 				return err
 			}
-			seen[id] = struct{}{}
 			for _, value := range values {
 				switch value := value.(type) {
 				case []byte:
@@ -281,6 +329,9 @@ func sqliteSampleTable(
 		sample.Close()
 		if err != nil {
 			return err
+		}
+		if landedInteger {
+			seen[landed] = struct{}{}
 		}
 		if sampledBytes >= sampleByteBudget {
 			break
@@ -342,7 +393,7 @@ func sqliteSampleTable(
 	}
 	var collected []stat
 	for _, index := range namesIndex {
-		value, err := sqliteSampleIndexStat(ctx, source, scratch, table, index)
+		value, err := sqliteSampleIndexStat(ctx, source, scratch, table, index, index, order)
 		if err != nil {
 			return err
 		}
@@ -356,10 +407,24 @@ func sqliteSampleTable(
 			)
 		}
 	}
-	collected = append(
-		collected,
-		stat{value: strconv.FormatInt(cardinality, 10)},
-	)
+	if withoutRowid {
+		value, err := sqliteSampleIndexStat(ctx, source, scratch, table, primary, table, order)
+		if err != nil {
+			return err
+		}
+		collected = append(
+			collected,
+			stat{
+				index: sql.NullString{String: table, Valid: true},
+				value: value,
+			},
+		)
+	} else {
+		collected = append(
+			collected,
+			stat{value: strconv.FormatInt(cardinality, 10)},
+		)
+	}
 	if _, err = source.ExecContext(ctx, "DELETE FROM main.sqlite_stat1 WHERE tbl=?", table); err != nil {
 		return err
 	}
@@ -385,13 +450,16 @@ func sqliteSampleTable(
 // doubleton frequencies (the bias-corrected Chao1 lower-bound estimator).
 // Merely scaling the native sample averages makes a key shared by thousands
 // of pools look unique when only a few of those pools repeat in the sample.
+// btree names the schema object that stores the index: the index itself, or
+// the table for a WITHOUT ROWID table's primary key, which has no schema row
+// of its own. order is the scratch table's row order.
 func sqliteSampleIndexStat(
 	ctx context.Context,
 	source sqliteStatsQueryer,
 	db *sql.DB,
-	table, index string,
+	table, index, btree, order string,
 ) (string, error) {
-	entries, _, err := sqliteBtreeCardinality(ctx, source, index)
+	entries, _, err := sqliteBtreeCardinality(ctx, source, btree)
 	if err != nil {
 		return "", err
 	}
@@ -433,8 +501,10 @@ func sqliteSampleIndexStat(
 		return sqliteExpressionSampleStat(ctx, db, index, entries, len(keys))
 	}
 	var definition sql.NullString
-	if err = db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=?", index).Scan(&definition); err != nil {
-		return "", err
+	if btree == index {
+		if err = db.QueryRowContext(ctx, "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=?", index).Scan(&definition); err != nil {
+			return "", err
+		}
 	}
 	predicate := sqliteIndexPredicate(definition.String)
 	var sampleEntries int64
@@ -466,19 +536,19 @@ func sqliteSampleIndexStat(
 		if estimated > 0 {
 			average = max(1, int64(math.Ceil(float64(entries)/estimated)))
 		}
-		refined, complete, err := sqliteRefinePrefix(
+		refined, resolved, err := sqliteRefinePrefix(
 			ctx,
 			source,
 			db,
 			table,
 			index,
-			predicate,
+			predicate, order,
 			keys[:prefix+1], sampleEntries,
 		)
 		if err != nil {
 			return "", err
 		}
-		if complete {
+		if resolved {
 			average = refined
 		} else {
 			average = max(average, refined)
@@ -529,12 +599,17 @@ func sqliteIndexPredicate(definition string) string {
 // Row sampling selects a key in proportion to its group size. The harmonic
 // mean of fully counted groups therefore estimates entries per distinct key.
 // Capping every covered-index seek prevents refinement from scanning a large
-// pool or category. Capped groups retain the sample's distinct-key estimate.
+// pool or category. A capped group adds at most 1/1024 to the harmonic sum,
+// which any fully counted group outweighs, so the mean stands once one group
+// is counted fully (resolved). Only when every group is capped does the
+// sample's distinct-key estimate stand instead: that estimate, from a
+// sample dominated by a few widely held keys, overstated the entries per
+// asset of asset_holding a thousandfold.
 func sqliteRefinePrefix(
 	ctx context.Context,
 	source sqliteStatsQueryer,
 	scratch *sql.DB,
-	table, index, predicate string,
+	table, index, predicate, order string,
 	keys []string,
 	sampleEntries int64,
 ) (int64, bool, error) {
@@ -574,7 +649,19 @@ func sqliteRefinePrefix(
 			return 0, false, e
 		}
 	}
-	for i := int64(0); i < min(int64(8), sampleEntries); i++ {
+	// The first probes, every fourth offset, spread over the whole sample;
+	// the rest are taken only when those first ones mix capped and fully
+	// counted groups. There the harmonic mean hinges on how many probes land
+	// on a widely held key, and eight left it off by half or more.
+	probes := min(sqliteRefineProbes, sampleEntries)
+	offsets := make([]int64, 0, probes)
+	for stride := range int64(4) {
+		for i := stride; i < probes; i += 4 {
+			offsets = append(offsets, i*sampleEntries/probes)
+		}
+	}
+	first := (probes + 3) / 4
+	for _, offset := range offsets {
 		values := make([]any, len(keys))
 		dest := make([]any, len(keys))
 		for j := range values {
@@ -585,8 +672,8 @@ func sqliteRefinePrefix(
 			",",
 		) + " FROM main." + quote(
 			table,
-		) + predicate + " ORDER BY rowid LIMIT 1 OFFSET ?"
-		if err = scratch.QueryRowContext(ctx, query, i*sampleEntries/min(int64(8), sampleEntries)).Scan(dest...); err != nil {
+		) + predicate + " ORDER BY " + order + " LIMIT 1 OFFSET ?"
+		if err = scratch.QueryRowContext(ctx, query, offset).Scan(dest...); err != nil {
 			return 0, false, err
 		}
 		samples = append(samples, values)
@@ -610,8 +697,13 @@ func sqliteRefinePrefix(
 		" AND ",
 	) + " LIMIT 1024)"
 	inverse := float64(0)
-	complete := true
-	for _, values := range samples {
+	resolved, capped := false, false
+	probed := 0
+	for i, values := range samples {
+		if sampleEntries > 0 && int64(i) == first && (!resolved || !capped) {
+			break
+		}
+		probed++
 		var count int64
 		if err = source.QueryRowContext(ctx, query, values...).Scan(&count); err != nil {
 			return 0, false, err
@@ -619,91 +711,180 @@ func sqliteRefinePrefix(
 		if count == 0 {
 			return 0, false, nil
 		}
-		if count == 1024 {
-			complete = false
+		if count < 1024 {
+			resolved = true
+		} else {
+			capped = true
 		}
 		inverse += 1 / float64(count)
 	}
 	if len(samples) == 0 {
 		return 0, false, nil
 	}
-	return int64(math.Ceil(float64(len(samples)) / inverse)), complete, nil
+	return int64(math.Ceil(float64(probed) / inverse)), resolved, nil
 }
 
-// sqliteBtreeCardinality follows SQLite's sqlite3BtreeRowCountEst: multiply
-// the first leaf's cell count by each ancestor's fanout. sqlite_dbpage reads
-// through SQLite's pager, including WAL and this connection's transaction.
-// Unlike MAX(rowid), this estimate does not count deleted or skipped IDs.
+// sqlitePrimaryKey returns the name of a WITHOUT ROWID table's primary key
+// index and its quoted key columns in key order, joined by commas.
+func sqlitePrimaryKey(
+	ctx context.Context,
+	source sqliteStatsQueryer,
+	table string,
+) (string, string, error) {
+	var index string
+	if err := source.QueryRowContext(ctx, "SELECT name FROM pragma_index_list(?, 'main') WHERE origin='pk'", table).Scan(&index); err != nil {
+		return "", "", fmt.Errorf("primary key of %s: %w", table, err)
+	}
+	rows, err := source.QueryContext(ctx, "SELECT name FROM pragma_index_xinfo(?, 'main') WHERE key=1 ORDER BY seqno", index)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return "", "", err
+		}
+		columns = append(columns, `"`+strings.ReplaceAll(name, `"`, `""`)+`"`)
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", err
+	}
+	if len(columns) == 0 {
+		return "", "", fmt.Errorf("primary key of %s has no columns", table)
+	}
+	return index, strings.Join(columns, ","), nil
+}
+
+// sqliteSampleClusterRows bounds the rows one window of a WITHOUT ROWID
+// table's sample takes from the key it lands on.
+const sqliteSampleClusterRows = 16
+
+// sqliteRefineProbes bounds the covered-index group probes per index prefix.
+const sqliteRefineProbes = 32
+
+// sqliteBtreeCardinalityPaths is how many root-to-leaf descents
+// sqliteBtreeCardinality averages.
+const sqliteBtreeCardinalityPaths = 16
+
+// sqliteBtreeCardinality estimates the entries of a B-tree from random
+// root-to-leaf descents (Knuth's estimator): each descent multiplies the
+// cells it meets by the fanouts above them, and their mean is unbiased. One
+// descent down the leftmost path, as sqlite3BtreeRowCountEst takes, is not:
+// keys are appended in order, so the first leaf holds the smallest varints
+// and packs the most cells per page, and on a large index it overstated the
+// count more than twofold. An index B-tree's interior cells are entries too;
+// a table B-tree's are only separators. sqlite_dbpage reads through SQLite's
+// pager, including WAL and this connection's transaction. Unlike MAX(rowid),
+// the estimate does not count deleted or skipped IDs. exact reports a
+// B-tree that is a single leaf, whose count is exact.
 func sqliteBtreeCardinality(
 	ctx context.Context,
 	source sqliteStatsQueryer,
 	name string,
 ) (int64, bool, error) {
-	var pageNumber uint32
-	if err := source.QueryRowContext(ctx, "SELECT rootpage FROM main.sqlite_schema WHERE name=? AND type IN ('table','index')", name).Scan(&pageNumber); err != nil {
+	var root uint32
+	if err := source.QueryRowContext(ctx, "SELECT rootpage FROM main.sqlite_schema WHERE name=? AND type IN ('table','index')", name).Scan(&root); err != nil {
 		return 0, false, err
 	}
-	factor := int64(1)
-	for depth := range 20 {
-		var page []byte
-		if err := source.QueryRowContext(ctx, "SELECT data FROM sqlite_dbpage('main') WHERE pgno=?", pageNumber).Scan(&page); err != nil {
-			return 0, false, err
+	type page struct {
+		kind     byte
+		cells    int64
+		children []uint32
+	}
+	pages := make(map[uint32]page)
+	read := func(number uint32) (page, error) {
+		if cached, ok := pages[number]; ok {
+			return cached, nil
+		}
+		var data []byte
+		if err := source.QueryRowContext(ctx, "SELECT data FROM sqlite_dbpage('main') WHERE pgno=?", number).Scan(&data); err != nil {
+			return page{}, err
 		}
 		offset := 0
-		if pageNumber == 1 {
+		if number == 1 {
 			offset = 100
 		}
-		if len(page) < offset+8 {
-			return 0, false, fmt.Errorf("short B-tree page for %s", name)
+		if len(data) < offset+8 {
+			return page{}, fmt.Errorf("short B-tree page for %s", name)
 		}
-		cells := int64(binary.BigEndian.Uint16(page[offset+3 : offset+5]))
-		switch page[offset] {
+		p := page{
+			kind:  data[offset],
+			cells: int64(binary.BigEndian.Uint16(data[offset+3 : offset+5])),
+		}
+		switch p.kind {
 		case 10, 13:
-			if cells > 0 && factor > math.MaxInt64/cells {
-				return 0, false, fmt.Errorf(
-					"b-tree cardinality overflow for %s",
-					name,
-				)
-			}
-			return cells * factor, depth == 0, nil
 		case 2, 5:
-			if factor > math.MaxInt64/(cells+1) {
-				return 0, false, fmt.Errorf(
-					"b-tree cardinality overflow for %s",
-					name,
-				)
-			}
-			factor *= cells + 1
-			if len(page) < offset+12 {
-				return 0, false, fmt.Errorf(
+			if len(data) < offset+12+2*int(p.cells) {
+				return page{}, fmt.Errorf(
 					"short B-tree interior page for %s",
 					name,
 				)
 			}
-			child := offset + 8
-			if cells > 0 {
-				if len(page) < offset+14 {
-					return 0, false, fmt.Errorf(
-						"short B-tree cell pointer for %s",
-						name,
-					)
+			for i := range int(p.cells) {
+				cell := int(binary.BigEndian.Uint16(
+					data[offset+12+2*i : offset+14+2*i],
+				))
+				if cell+4 > len(data) {
+					return page{}, fmt.Errorf("invalid B-tree child for %s", name)
 				}
-				child = int(
-					binary.BigEndian.Uint16(page[offset+12 : offset+14]),
+				p.children = append(
+					p.children,
+					binary.BigEndian.Uint32(data[cell:cell+4]),
 				)
 			}
-			if child < 0 || child+4 > len(page) {
-				return 0, false, fmt.Errorf("invalid B-tree child for %s", name)
-			}
-			pageNumber = binary.BigEndian.Uint32(page[child : child+4])
+			p.children = append(
+				p.children,
+				binary.BigEndian.Uint32(data[offset+8:offset+12]),
+			)
 		default:
-			return 0, false, fmt.Errorf("invalid B-tree page type for %s", name)
+			return page{}, fmt.Errorf("invalid B-tree page type for %s", name)
 		}
+		pages[number] = p
+		return p, nil
 	}
-	return 0, false, fmt.Errorf(
-		"b-tree depth exceeds SQLite's limit for %s",
-		name,
-	)
+	top, err := read(root)
+	if err != nil {
+		return 0, false, err
+	}
+	if top.kind == 10 || top.kind == 13 {
+		return top.cells, true, nil
+	}
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(name))
+	// #nosec G404 -- Reproducible statistical sampling, not a security boundary.
+	random := rand.New(rand.NewPCG(hash.Sum64(), hash.Sum64()^0x9e3779b97f4a7c15))
+	total := 0.0
+	for range sqliteBtreeCardinalityPaths {
+		current, factor, estimate := top, 1.0, 0.0
+		for depth := 0; ; depth++ {
+			if depth >= 20 {
+				return 0, false, fmt.Errorf(
+					"b-tree depth exceeds SQLite's limit for %s",
+					name,
+				)
+			}
+			if current.kind == 10 || current.kind == 13 {
+				estimate += factor * float64(current.cells)
+				break
+			}
+			if current.kind == 2 {
+				estimate += factor * float64(current.cells)
+			}
+			factor *= float64(len(current.children))
+			next := current.children[random.IntN(len(current.children))]
+			if current, err = read(next); err != nil {
+				return 0, false, err
+			}
+		}
+		total += estimate
+	}
+	mean := total / sqliteBtreeCardinalityPaths
+	if mean >= math.MaxInt64 {
+		return 0, false, fmt.Errorf("b-tree cardinality overflow for %s", name)
+	}
+	return int64(math.Round(mean)), false, nil
 }
 
 // sqliteFitsNativeAnalyze reports whether the main database is small enough,
