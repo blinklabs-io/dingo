@@ -269,10 +269,10 @@ func (s *Store) closeRewardStakeInputSpans(
 	lastEpoch int64,
 ) error {
 	// SQLite journals every page a statement inside a transaction changes, so
-	// that statement alone can be undone on error. Every caller runs inside a
-	// write transaction that an error aborts as a whole, so that undo is never
-	// used, and keeping it costs most of the close's CPU on a large set. OR FAIL
-	// skips the statement journal.
+	// that statement alone can be undone on error. A failed close can leave
+	// earlier chunks applied, so the caller must roll back its transaction on
+	// error, and that undo is never used. Keeping it costs most of the close's
+	// CPU on a large set. OR FAIL skips the statement journal.
 	update := "UPDATE "
 	if s.dialect.Name() == "sqlite" {
 		update = "UPDATE OR FAIL "
