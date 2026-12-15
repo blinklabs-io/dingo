@@ -2558,6 +2558,9 @@ func NewLedgerState(cfg LedgerStateConfig) (*LedgerState, error) {
 	if cfg.MaxConcurrentEvaluations > 0 {
 		ls.evalAdmission = newEvaluationLimiter(cfg.MaxConcurrentEvaluations)
 	}
+	if r, ok := cfg.UtxoSet.(UtxoJournalRetainer); ok {
+		r.RetainJournalFrom(ls.capUtxoJournalPruneFloor)
+	}
 	ls.publishCtx, ls.publishCancel = context.WithCancel(context.Background())
 	ls.timeConverter = ls.newTimeConverter()
 	ls.publishSnapshotsLocked()

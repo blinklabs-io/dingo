@@ -5835,10 +5835,16 @@ metadata for historical transaction queries.
 slot (`LedgerState.PinAcquiredPoint`, `ledger/acquired_point_pins.go`)
 *before* `VerifyPointQueryable` checks it. Pool-snapshot pruning caps its
 floor at the oldest pin and announces it before deleting (see the pool-stake
-snapshot retention notes). The live UTxO set's journal is not held back by a
-pin: `VerifyPointQueryable` opens the set's view of the point, and a point the
-journal no longer reaches is refused at Acquire, where the protocol has a
-clean `AcquireFailure`.
+snapshot retention notes). The live UTxO set's journal prune is held back the
+same way: the commit path hands the floor it would prune to, already clamped to
+the anchor, to `capUtxoJournalPruneFloor` (`utxoset.Set.RetainJournalFrom`),
+which lowers it to the oldest pinned slot and announces it, so a session that
+reopens a view of its point (the Ogmios ledger state does, after each view
+lifetime) still finds the journal there. `VerifyPointQueryable` refuses a point
+below the announced floor, and a point the journal no longer reaches, at
+Acquire, where the protocol has a clean `AcquireFailure`. The hold has no depth
+cap: the journal grows behind a pin for as long as the session keeps it, and a
+`Load*` rebuild still raises the floor past it.
 
 A pin lives in the connection's LocalStateQuery session and is released
 wherever that session's ledger snapshot is closed: Release, an Acquire of the

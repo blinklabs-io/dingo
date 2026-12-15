@@ -450,6 +450,15 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 	txn ledgerdb.Txn,
 	at QueryPoint,
 ) error {
+	if floor := ls.announcedUtxoJournalPruneFloor(); at.Slot < floor {
+		return fmt.Errorf(
+			"%w: pinned slot %d is below the UTxO journal prune floor "+
+				"(slot %d) a concurrent prune has already announced",
+			ErrHistoricalStateUnavailable,
+			at.Slot,
+			floor,
+		)
+	}
 	poolFloor := ls.announcedPoolSnapshotPruneFloor()
 	if poolFloor > 0 {
 		targetEpoch, found, err := ls.resolveAsOfEpoch(txn, at)

@@ -1694,6 +1694,12 @@ type UtxoSetHistory interface {
 	UtxoSetAt(point ocommon.Point) (UtxoSetView, error)
 }
 
+// UtxoJournalRetainer is a live UTxO set whose rollback journal pruning can be
+// held back, so an acquired point keeps the history its views read.
+type UtxoJournalRetainer interface {
+	RetainJournalFrom(fn func(floor uint64) uint64)
+}
+
 // UtxoSetView is a read-only view of a live UTxO set at one point, read from
 // one snapshot. Close releases it.
 type UtxoSetView interface {

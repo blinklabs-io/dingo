@@ -46,6 +46,7 @@ type acquiredPointPins struct {
 	// under mu before the corresponding delete, so a verify that runs after
 	// its own pin was registered can never miss one.
 	poolSnapshotFloorEpoch uint64
+	utxoJournalFloorSlot   uint64
 }
 
 // PinAcquiredPoint records slot as currently acquired and returns a function
@@ -119,4 +120,32 @@ func (ls *LedgerState) announcedPoolSnapshotPruneFloor() uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.poolSnapshotFloorEpoch
+}
+
+// capUtxoJournalPruneFloor lowers floor -- the slot below which the live UTxO
+// set prunes its rollback journal -- to the oldest acquired slot, so every
+// acquired point can open a view again, and announces the result.
+func (ls *LedgerState) capUtxoJournalPruneFloor(floor uint64) uint64 {
+	p := &ls.acquiredPins
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, slot := range p.pins {
+		if slot < floor {
+			floor = slot
+		}
+	}
+	if floor > p.utxoJournalFloorSlot {
+		p.utxoJournalFloorSlot = floor
+	}
+	return floor
+}
+
+// announcedUtxoJournalPruneFloor returns the slot UTxO journal pruning has
+// announced, read after a verify registers its pin for the same reason as
+// announcedPoolSnapshotPruneFloor.
+func (ls *LedgerState) announcedUtxoJournalPruneFloor() uint64 {
+	p := &ls.acquiredPins
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.utxoJournalFloorSlot
 }

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
@@ -50,6 +51,9 @@ type ProviderDependencies struct {
 	// Chain supplies chain cursors. Nil leaves chain synchronization
 	// answering an internal error.
 	Chain ChainSource
+	// LedgerState opens ledger states for the queryLedgerState methods. Nil
+	// leaves them answering an internal error.
+	LedgerState LedgerStateSource
 }
 
 // RegisterProvider registers the built-in Ogmios transport.
@@ -89,6 +93,7 @@ func RegisterProvider(host *plugin.Host) error {
 					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
 					deps.MempoolMonitor,
 					deps.Chain,
+					deps.LedgerState,
 				),
 			}
 			return server, server, nil
@@ -103,6 +108,7 @@ func newSessionFactory(
 	txs *txSubmission,
 	mempool MempoolMonitor,
 	chain ChainSource,
+	ledgerStates LedgerStateSource,
 ) func() session {
 	return func() session {
 		methods := make(map[string]rpcMethod)
@@ -112,16 +118,21 @@ func newSessionFactory(
 		monitor.register(methods, protocols)
 		sync := &chainSync{source: chain}
 		sync.register(methods, protocols)
+		states := &ledgerState{source: ledgerStates}
+		states.register(methods, protocols)
 		return session{
 			methods:   methods,
 			protocols: protocols,
 			release: func() {
 				monitor.release()
 				sync.release()
+				states.release()
 			},
-			admit:         sync.admit,
-			finished:      sync.finished,
-			websocketOnly: chainSyncMethods,
+			admit:    sync.admit,
+			finished: sync.finished,
+			websocketOnly: append(
+				slices.Clone(chainSyncMethods), ledgerStateHeldMethods...,
+			),
 		}
 	}
 }
