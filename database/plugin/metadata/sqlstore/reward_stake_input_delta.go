@@ -268,6 +268,15 @@ func (s *Store) closeRewardStakeInputSpans(
 	ids []int64,
 	lastEpoch int64,
 ) error {
+	// SQLite journals every page a statement inside a transaction changes, so
+	// that statement alone can be undone on error. Every caller runs inside a
+	// write transaction that an error aborts as a whole, so that undo is never
+	// used, and keeping it costs most of the close's CPU on a large set. OR FAIL
+	// skips the statement journal.
+	update := "UPDATE "
+	if s.dialect.Name() == "sqlite" {
+		update = "UPDATE OR FAIL "
+	}
 	chunkSize := max(1, s.dialect.ParameterLimit()-1)
 	for start := 0; start < len(ids); start += chunkSize {
 		chunk := ids[start:min(start+chunkSize, len(ids))]
@@ -278,7 +287,7 @@ func (s *Store) closeRewardStakeInputSpans(
 		}
 		if _, err := db.ExecContext(
 			ctx,
-			`UPDATE reward_stake_input_span SET last_epoch = ? WHERE id IN (`+
+			update+`reward_stake_input_span SET last_epoch = ? WHERE id IN (`+
 				strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)`,
 			args...,
 		); err != nil {
