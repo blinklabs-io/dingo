@@ -226,11 +226,11 @@ func (e *Engine) rewardEpochIsByron(
 // epoch 0 and epoch 0 is in Conway or later. The reward basis and the
 // stake-snapshot query both read it, so they cannot disagree.
 //
-// The era condition is Dingo's compatibility rule, not a ledger rule.
-// cardano-node 10.1.4 leaves Set/Go empty at genesis on every network, and a
-// canonical chain that starts before Conway depends on that: its round into
+// The era condition is Dingo's compatibility rule, not a ledger rule. A
+// canonical chain that starts before Conway was produced by nodes that leave
+// Set/Go empty at genesis, as cardano-node 10.1.4 does, so its round into
 // epoch 2 pays nothing. Conway-genesis test networks keep the seeded
-// snapshots their reference nodes produce.
+// snapshots of the reference nodes they are tested against.
 func (e *Engine) SeedsGenesisStakeSnapshots(txn ledgerdb.Txn) (bool, error) {
 	cfg := e.config.CardanoNodeConfig
 	if cfg == nil || cfg.TestShelleyHardForkAtEpoch == nil ||

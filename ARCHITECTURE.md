@@ -157,8 +157,8 @@ seeds its initial Set/Go snapshots from genesis staking. The first reward rounds
 read them, and the stake-snapshot query reports the stored genesis Mark for
 those positions until normal snapshot rotation replaces them. This applies
 independently of the runtime mode. Version-triggered networks and those that
-start before Conway keep empty bootstrap Set/Go snapshots, as cardano-node
-10.1.4 does, so their first reward rounds pay nothing.
+start before Conway keep empty bootstrap Set/Go snapshots, so their first reward
+rounds pay nothing.
 
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.

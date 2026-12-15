@@ -9486,13 +9486,15 @@ func newGenesisRewardLedgerInEra(
 	}`)))
 	var encoded []byte
 	var err error
+	protocolMajor := uint(10)
 	if genesisEra.Id == eras.BabbageEraDesc.Id {
+		protocolMajor = 8
 		pp := mockledger.NewMockBabbageProtocolParams()
 		pp.NOpt = 150
 		pp.A0 = rewardCalcRat(3, 10)
 		pp.Rho = rewardCalcRat(3, 1_000)
 		pp.Tau = rewardCalcRat(1, 5)
-		pp.ProtocolMajor = 8
+		pp.ProtocolMajor = protocolMajor
 		encoded, err = cbor.Encode(&pp)
 	} else {
 		pp := mockledger.NewMockConwayProtocolParams()
@@ -9518,7 +9520,7 @@ func newGenesisRewardLedgerInEra(
 		Epoch: 0, Reserves: 2_000_000_000_000,
 	}, nil))
 	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
-		Epoch: 0, SnapshotType: "mark", ProtocolVersion: 10,
+		Epoch: 0, SnapshotType: "mark", ProtocolVersion: protocolMajor,
 		TotalActiveStake: 2_000_000_000_000,
 		TotalPoolCount:   2, TotalDelegators: 2,
 	}, nil))
