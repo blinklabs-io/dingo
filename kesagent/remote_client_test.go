@@ -1030,8 +1030,11 @@ func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
-	// Registered after Close, so it runs first: a failing run ends the
-	// Prepare instead of leaving Close to wait out HelloTimeout behind it.
+	// Registered after Close, so it runs first. Stopping the agent closes the
+	// connection the pending Prepare is dialing, which ends that Prepare and
+	// releases its hold on the session; Close does not wait for it, so
+	// without this a failing run would leave the Prepare dialing until
+	// HelloTimeout.
 	t.Cleanup(stopAgent)
 
 	prepared := make(chan error, 1)
