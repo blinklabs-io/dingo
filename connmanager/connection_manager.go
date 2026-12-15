@@ -83,6 +83,9 @@ type ConnectionManager struct {
 	listeners        []net.Listener
 	pendingConns     map[net.Conn]struct{}
 	config           ConnectionManagerConfig
+	// acceptBackoffSleep waits out an accept-retry delay and reports whether
+	// the wait completed; false means the context ended it.
+	acceptBackoffSleep func(context.Context, time.Duration) bool
 	// resolveDeferredOnce guards the one-time evaluation of
 	// ListenersProvider/OutboundConnOptsProvider. Using sync.Once also
 	// supplies the happens-before edge that lets the resolved slices be read
@@ -222,7 +225,8 @@ func NewConnectionManager(cfg ConnectionManagerConfig) *ConnectionManager {
 		cfg.MaxConnectionsPerIP = DefaultMaxConnectionsPerIP
 	}
 	c := &ConnectionManager{
-		config: cfg,
+		config:             cfg,
+		acceptBackoffSleep: sleepContext,
 		connections: make(
 			map[ouroboros.ConnectionId]*connectionInfo,
 		),

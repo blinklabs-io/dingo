@@ -33,6 +33,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/securefs"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -633,7 +634,7 @@ func TestStartListener_UnixSocket_InboundEventReportsPublishedAddr(
 		require.True(t, ok)
 		require.Equal(t, address, inbound.LocalAddr.String())
 		require.Equal(t, address, inbound.ConnectionId.LocalAddr.String())
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("no inbound connection event")
 	}
 }

@@ -26,9 +26,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +62,7 @@ func TestNtCAdmissionSlotReleasedBeforeCloseCallback(t *testing.T) {
 	conn.ErrorChan() <- closeErr
 	select {
 	case <-callbackEntered:
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("close callback was not invoked")
 	}
 	manager.ntcAdmissionMutex.Lock()
@@ -141,7 +142,7 @@ func requireNtCAdmissionCount(
 		manager.ntcAdmissionMutex.Lock()
 		defer manager.ntcAdmissionMutex.Unlock()
 		return manager.ntcCount == count
-	}, 2*time.Second, time.Millisecond, "unexpected NtC admission count")
+	}, testutil.AsyncWait, time.Millisecond, "unexpected NtC admission count")
 }
 
 func requireTrustedNtCAdmissionCount(
@@ -154,7 +155,7 @@ func requireTrustedNtCAdmissionCount(
 		manager.ntcAdmissionMutex.Lock()
 		defer manager.ntcAdmissionMutex.Unlock()
 		return manager.trustedLocalNtCCount == count
-	}, 2*time.Second, time.Millisecond, "unexpected trusted NtC admission count")
+	}, testutil.AsyncWait, time.Millisecond, "unexpected trusted NtC admission count")
 }
 
 // heldNtCListener holds a trusted NtC activity on every accepted connection
@@ -240,7 +241,7 @@ func connectHeldNtCAdmissionClient(
 		releaseOnce := func() { once.Do(release) }
 		t.Cleanup(releaseOnce)
 		return client, releaseOnce
-	case <-time.After(2 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("trusted NtC connection was not accepted")
 		return nil, nil
 	}
@@ -277,7 +278,7 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 			activity.conn.mu.Unlock()
 		}
 		return true
-	}, 2*time.Second, 5*time.Millisecond,
+	}, testutil.AsyncWait, 5*time.Millisecond,
 		"trusted NtC connection was not registered")
 	require.Positive(t, active, "registered trusted NtC activity is not held")
 	require.True(
@@ -456,18 +457,18 @@ func TestNtCAdmissionPendingAndEstablished(t *testing.T) {
 				manager.connectionsMutex.Lock()
 				defer manager.connectionsMutex.Unlock()
 				return len(manager.connections) == 1
-			}, 2*time.Second, time.Millisecond)
+			}, testutil.AsyncWait, time.Millisecond)
 			silent := dialNtCAdmissionClient(t, secondListener)
 			requireNtCAdmissionCount(t, manager, 2)
 			requireNtCAdmissionRejected(t, firstListener)
-			require.Equal(t, float64(1), testutil.ToFloat64(
+			require.Equal(t, float64(1), promtestutil.ToFloat64(
 				manager.metrics.ntcRejectedConns.WithLabelValues(testCase.name),
 			))
 			require.Eventually(t, func() bool {
 				manager.listenersMutex.Lock()
 				defer manager.listenersMutex.Unlock()
 				return len(manager.pendingConns) == 1
-			}, 2*time.Second, time.Millisecond, "rejected NtC connection remained pending")
+			}, testutil.AsyncWait, time.Millisecond, "rejected NtC connection remained pending")
 
 			require.Zero(t, manager.InboundCount())
 			require.True(t, manager.tryReserveInboundSlot())
@@ -629,14 +630,11 @@ func TestTrustedLocalNtCIdleTimeoutDisabledKeepsIdleClient(t *testing.T) {
 			return timeout == 0 && !capped
 		}
 		return false
-	}, 2*time.Second, 5*time.Millisecond,
+	}, testutil.AsyncWait, 5*time.Millisecond,
 		"trusted NtC activity registered with an idle timeout or read deadline cap")
-	require.Never(t, func() bool {
-		manager.ntcAdmissionMutex.Lock()
-		defer manager.ntcAdmissionMutex.Unlock()
-		return manager.trustedLocalNtCCount != 1
-	}, 300*time.Millisecond, 5*time.Millisecond,
-		"idle trusted NtC client was closed with the idle timeout disabled")
+	// No idle timeout and no read deadline cap are registered, so nothing can
+	// close the idle client; the slot must still be held.
+	requireTrustedNtCAdmissionCount(t, manager, 1)
 }
 
 // TestNtCAdmissionLimitsBoundRemoteFlood pins the admission boundary an

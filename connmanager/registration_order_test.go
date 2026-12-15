@@ -132,7 +132,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				_ = peerWire.Close()
 				ctx, cancel := context.WithTimeout(
 					context.Background(),
-					5*time.Second,
+					testutil.AsyncWait,
 				)
 				defer cancel()
 				require.NoError(t, cm.Stop(ctx))
@@ -167,7 +167,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 			peer := testutil.RequireReceive(
 				t,
 				peerCreated,
-				5*time.Second,
+				testutil.AsyncWait,
 				"peer handshake must finish",
 			)
 			require.NoError(t, peer.err)
@@ -178,7 +178,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				_ = peerWire.Close()
 				ctx, cancel := context.WithTimeout(
 					context.Background(),
-					5*time.Second,
+					testutil.AsyncWait,
 				)
 				defer cancel()
 				require.NoError(t, peer.conn.Close(ctx))
@@ -186,7 +186,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 			testutil.RequireReceive(
 				t,
 				gate.entered,
-				5*time.Second,
+				testutil.AsyncWait,
 				"manager must reach pre-registration gate",
 			)
 			fetched := make(chan error, 1)
@@ -199,7 +199,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 			testutil.RequireReceive(
 				t,
 				requestWire.started,
-				5*time.Second,
+				testutil.AsyncWait,
 				"peer must attempt the request while registration is gated",
 			)
 			testutil.RequireNoReceive(
@@ -214,7 +214,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				testutil.RequireReceive(
 					t,
 					callbacks,
-					5*time.Second,
+					testutil.AsyncWait,
 					"registered connection must receive the pending request",
 				),
 				"callback must find its connection and close notification",
@@ -224,7 +224,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				testutil.RequireReceive(
 					t,
 					fetched,
-					5*time.Second,
+					testutil.AsyncWait,
 					"registered server must answer the request",
 				),
 				blockfetch.ErrNoBlocks,
@@ -235,7 +235,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 					testutil.RequireReceive(
 						t,
 						created,
-						5*time.Second,
+						testutil.AsyncWait,
 						"outbound setup must finish",
 					),
 				)

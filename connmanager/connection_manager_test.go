@@ -30,6 +30,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 func TestConnectionManagerConnError(t *testing.T) {
@@ -114,7 +115,7 @@ func TestConnectionManagerConnError(t *testing.T) {
 			t.Logf("warning: connection manager stop returned error: %s", err)
 		}
 		return
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatalf("did not receive error within timeout")
 	}
 }
@@ -171,7 +172,7 @@ func TestConnectionManagerConnClosed(t *testing.T) {
 			t.Logf("warning: connection manager stop returned error: %s", err)
 		}
 		return
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatalf("did not receive error within timeout")
 	}
 }
