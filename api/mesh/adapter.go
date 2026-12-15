@@ -71,13 +71,13 @@ func (a *meshDatabaseAdapter) BlockByIndex(ctx context.Context,
 func (a *meshDatabaseAdapter) GetTransactionByHash(ctx context.Context,
 	hash []byte,
 ) (*models.Transaction, error) {
-	return a.db.GetTransactionByHash(ctx, hash, nil)
+	return a.db.GetTransactionByHashWithAddresses(ctx, hash, nil)
 }
 
 func (a *meshDatabaseAdapter) GetTransactionsByBlockHash(ctx context.Context,
 	hash []byte,
 ) ([]models.Transaction, error) {
-	return a.db.GetTransactionsByBlockHash(ctx, hash, nil)
+	return a.db.GetTransactionsByBlockHashWithAddresses(ctx, hash, nil)
 }
 
 func (a *meshDatabaseAdapter) UtxosByAddress(

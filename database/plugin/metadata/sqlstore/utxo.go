@@ -3144,6 +3144,50 @@ ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address`, utxoID, address
 	)
 }
 
+func (s *Store) GetUtxoAddresses(
+	ids []uint,
+	txn types.Txn,
+) (map[uint][]byte, error) {
+	ret := make(map[uint][]byte, len(ids))
+	if len(ids) == 0 {
+		return ret, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	limit := s.dialect.ParameterLimit()
+	for start := 0; start < len(ids); start += limit {
+		end := min(start+limit, len(ids))
+		args := make([]any, 0, end-start)
+		for _, id := range ids[start:end] {
+			args = append(args, id)
+		}
+		if err := func() error {
+			rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+				`SELECT utxo_id, address FROM utxo_address WHERE utxo_id IN (`+
+					bindPlaceholders(end-start)+`)`,
+			), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id uint
+				var address []byte
+				if err := rows.Scan(&id, &address); err != nil {
+					return err
+				}
+				ret[id] = address
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, fmt.Errorf("get UTxO addresses: %w", err)
+		}
+	}
+	return ret, nil
+}
+
 func (s *Store) IterateLiveUtxos(
 	txn types.Txn,
 	fn func(*models.Utxo) error,
