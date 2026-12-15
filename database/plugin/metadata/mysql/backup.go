@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 )
 
 // runMysqldump writes the dump to the staging path.
@@ -444,7 +445,7 @@ func refuseIfTargetHasData(
 		return nil
 	}
 	for _, name := range tables {
-		if name == migrationsTableName {
+		if name == migrationsTableName || name == migrations.LockTableName {
 			continue
 		}
 		quoted := mysqlQuoteIdentifier(

@@ -143,14 +143,14 @@ type secretMigrationLocker struct {
 }
 
 const (
-	migrationLockTableDDL = "CREATE TABLE IF NOT EXISTS dingo_migration_lock (" +
+	migrationLockTableDDL = "CREATE TABLE IF NOT EXISTS " + migrations.LockTableName + " (" +
 		"id TINYINT NOT NULL PRIMARY KEY, " +
 		"secret CHAR(64) NOT NULL)"
 	// INSERT IGNORE on the fixed primary key makes concurrent starters
 	// converge on whichever secret was stored first.
-	migrationLockInsert = "INSERT IGNORE INTO dingo_migration_lock " +
+	migrationLockInsert = "INSERT IGNORE INTO " + migrations.LockTableName + " " +
 		"(id, secret) VALUES (1, ?)"
-	migrationLockSelect = "SELECT secret FROM dingo_migration_lock WHERE id = 1"
+	migrationLockSelect = "SELECT secret FROM " + migrations.LockTableName + " WHERE id = 1"
 )
 
 func (l secretMigrationLocker) Acquire(

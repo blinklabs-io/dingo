@@ -28,6 +28,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,4 +161,29 @@ func TestMigrationLockNameIsNotComputableFromDatabaseName(t *testing.T) {
 	require.Equal(t, first, acquiredLockName(t, "dingo"))
 	// Another database gets its own lock.
 	require.NotEqual(t, first, acquiredLockName(t, "other"))
+}
+
+// The lock table holds a row once any store has started, so restore and reset
+// must not read it as a live database's data.
+func TestRefuseIfTargetHasDataIgnoresMigrationLockTable(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open(lockFakeDriverName, t.Name()+"|dingo")
+	require.NoError(t, err)
+	defer db.Close()
+	// The fake reports a row for every EXISTS probe, so only a table the
+	// check skips can pass.
+	require.NoError(
+		t,
+		refuseIfTargetHasData(
+			context.Background(), db, "dingo",
+			[]string{"schema_migrations", migrations.LockTableName},
+		),
+	)
+	require.ErrorContains(
+		t,
+		refuseIfTargetHasData(
+			context.Background(), db, "dingo", []string{"account"},
+		),
+		"already contains data",
+	)
 }

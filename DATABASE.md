@@ -1385,7 +1385,14 @@ checksum drift, missing predecessors, unknown phases, inconsistent completion
 state, and a database newer than the binary are hard startup errors. File-backed
 SQLite uses a cross-process lock file and in-memory SQLite uses a process lock. Store
 readiness remains false until the locked, offline run succeeds. PostgreSQL/MySQL
-advisory locks are connection-owned for the complete migration run. Optional SQLite
+advisory locks are connection-owned for the complete migration run. MySQL
+`GET_LOCK` names are shared by every database on the server, so the MySQL lock
+name derives from a random secret stored in the single-row
+`dingo_migration_lock` table (`id`, `secret`) of the migrated database. The
+locker creates that table before taking the lock; the runner's user-table check,
+the restore/reset data check, and the consensus copy all treat it as migration
+bookkeeping. A binary that used the previous name does not exclude a binary
+that uses this one. Optional SQLite
 VACUUM receives the provider stop context. The SQLite driver requests
 `sqlite3_interrupt` when an `ExecContext` or `QueryContext` context is canceled.
 A progress callback retains cancellation observed before execution, so
@@ -1779,8 +1786,8 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   view sitting alongside dingo's own tables would either abort the reset or make
   an otherwise-empty database wrongly report "not empty" with no way to fix it.
   Before dropping anything, `resetDatabase` also calls `refuseIfTargetHasData`,
-  which checks every table besides the migrations bookkeeping table
-  (`schema_migrations`) for an actual row and refuses with a clear error if any
+  which checks every table besides the migrations bookkeeping tables
+  (`schema_migrations` and the MySQL `dingo_migration_lock`) for an actual row and refuses with a clear error if any
   has one: dingo's own migrations never insert into a domain table, so a
   database `restoreMetadataStore`'s brief resolve-and-start just finished
   migrating has zero rows in everything else, and a nonzero count anywhere means
