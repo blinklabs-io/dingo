@@ -234,3 +234,82 @@ func TestUtxoHistoryExactAddressReadsOnlyThatAddress(t *testing.T) {
 		})
 	}
 }
+
+// TestUtxoHistoryIndexedExactBranchRejectsSharedCredentials covers queries the
+// address index cannot drive alone. Address A shares every credential column
+// with A' on another network; C has its own payment key. With the index
+// complete, each exact branch must reject A' in SQL, whether it is combined
+// with a credential pattern or with another exact address.
+func TestUtxoHistoryIndexedExactBranchRejectsSharedCredentials(t *testing.T) {
+	t.Parallel()
+	payment := bytes.Repeat([]byte{0x51}, lcommon.AddressHashSize)
+	otherPayment := bytes.Repeat([]byte{0x53}, lcommon.AddressHashSize)
+	stake := bytes.Repeat([]byte{0x52}, lcommon.AddressHashSize)
+	newAddr := func(
+		kind uint8, network uint8, pay []byte, stk []byte,
+	) lcommon.Address {
+		addr, err := lcommon.NewAddressFromParts(kind, network, pay, stk)
+		require.NoError(t, err)
+		return addr
+	}
+	addrA := newAddr(
+		lcommon.AddressTypeKeyKey, lcommon.AddressNetworkTestnet, payment, stake,
+	)
+	addrShared := newAddr(
+		lcommon.AddressTypeKeyKey, lcommon.AddressNetworkMainnet, payment, stake,
+	)
+	addrC := newAddr(
+		lcommon.AddressTypeKeyNone, lcommon.AddressNetworkTestnet,
+		otherPayment, nil,
+	)
+	exactA, err := models.ExactUtxoAddressPattern(addrA)
+	require.NoError(t, err)
+	exactC, err := models.ExactUtxoAddressPattern(addrC)
+	require.NoError(t, err)
+	cases := map[string][]models.UtxoAddressPattern{
+		"exact and credential": {
+			exactA,
+			{PaymentPart: otherPayment},
+		},
+		"several exact": {exactA, exactC},
+	}
+	for name, patterns := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store, _ := newRecordingSQLiteStore(t)
+			addrs := []lcommon.Address{addrA, addrShared, addrC}
+			cursors := seedExactAddressHistory(
+				t, store, 30,
+				func(row int) lcommon.Address { return addrs[row%3] },
+			)
+			var want []string
+			for row, cursor := range cursors {
+				if row%3 != 1 {
+					want = append(want, fmt.Sprintf("%x", cursor.TxId))
+				}
+			}
+			for _, indexed := range []bool{true, false} {
+				rows, err := store.GetUtxosWithHistory(
+					&models.UtxoHistoryQuery{
+						AddressPatterns:     patterns,
+						ExactAddressIndexed: indexed,
+					},
+					nil,
+				)
+				require.NoError(t, err)
+				var got []string
+				for _, utxo := range rows {
+					got = append(got, fmt.Sprintf("%x", utxo.TxId))
+				}
+				if indexed {
+					require.Equal(t, want, got)
+					continue
+				}
+				// Without the index the store narrows only by credential
+				// and leaves A' for the CBOR match, which shows the seeded
+				// rows do share A's credential columns.
+				require.Len(t, got, len(cursors))
+			}
+		})
+	}
+}

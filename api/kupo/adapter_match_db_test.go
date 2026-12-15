@@ -222,8 +222,9 @@ INSERT INTO utxo_address (
 // history reads, which are the outputs whose CBOR the database then resolves.
 type historyRowRecorder struct {
 	metadata.MetadataStore
-	mu   sync.Mutex
-	keys []string
+	mu     sync.Mutex
+	keys   []string
+	limits []int
 }
 
 func (r *historyRowRecorder) GetUtxosWithHistory(
@@ -233,18 +234,21 @@ func (r *historyRowRecorder) GetUtxosWithHistory(
 	rows, err := r.MetadataStore.GetUtxosWithHistory(query, txn)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.limits = append(r.limits, query.Limit)
 	for _, row := range rows {
 		r.keys = append(r.keys, fmt.Sprintf("%x#%d", row.TxId, row.OutputIdx))
 	}
 	return rows, err
 }
 
-func (r *historyRowRecorder) take() []string {
+// take returns and clears the recorded output keys and the Limit of each
+// history read.
+func (r *historyRowRecorder) take() ([]string, []int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	keys := r.keys
-	r.keys = nil
-	return keys
+	keys, limits := r.keys, r.limits
+	r.keys, r.limits = nil, nil
+	return keys, limits
 }
 
 // RebuildAddressTransactionIndex forwards the capability an API-mode database
@@ -258,9 +262,11 @@ func (r *historyRowRecorder) RebuildAddressTransactionIndex(
 }
 
 // TestExactAddressMatchesReadOnlyThatAddress seeds one address among others
-// that share its credentials but serialize differently. An exact-address
-// match must return only that address's outputs, and the store must not hand
-// the others back for CBOR resolution and decoding.
+// that share its credentials but serialize differently, or among other Byron
+// addresses, which have no credential columns at all. An exact-address match
+// must return only that address's outputs, the store must not hand the others
+// back for CBOR resolution and decoding, and each read must be bounded by the
+// page rather than by a coarse candidate batch.
 func TestExactAddressMatchesReadOnlyThatAddress(t *testing.T) {
 	t.Parallel()
 
@@ -272,13 +278,43 @@ func TestExactAddressMatchesReadOnlyThatAddress(t *testing.T) {
 		require.NoError(t, err)
 		return addr
 	}
-	// The base addresses differ only in network id, so every utxo credential
-	// column matches; the enterprise address shares their payment key.
-	addrs := []lcommon.Address{
-		baseAddr(lcommon.AddressNetworkTestnet),
-		baseAddr(lcommon.AddressNetworkMainnet),
-		historyFixtureEnterprise(t),
+	byronAddr := func(value string) lcommon.Address {
+		addr, err := lcommon.NewAddress(value)
+		require.NoError(t, err)
+		return addr
 	}
+	cases := map[string]func() []lcommon.Address{
+		// The base addresses differ only in network id, so every utxo
+		// credential column matches; the enterprise address shares their
+		// payment key.
+		"shelley": func() []lcommon.Address {
+			return []lcommon.Address{
+				baseAddr(lcommon.AddressNetworkTestnet),
+				baseAddr(lcommon.AddressNetworkMainnet),
+				historyFixtureEnterprise(t),
+			}
+		},
+		"byron": func() []lcommon.Address {
+			return []lcommon.Address{
+				byronAddr(
+					"Ae2tdPwUPEZDoUnyXuAgqzhkjNXNJeiZ5nqwprg9sArZmRNjySfJ5uz4FjB",
+				),
+				byronAddr(
+					"Ae2tdPwUPEZKQuZh2UndEoTKEakMYHGNjJVYmNZgJk2qqgHouxDsA5oT83n",
+				),
+			}
+		},
+	}
+	for name, makeAddrs := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testExactAddressMatches(t, makeAddrs())
+		})
+	}
+}
+
+func testExactAddressMatches(t *testing.T, addrs []lcommon.Address) {
+	t.Helper()
 	recorder := &historyRowRecorder{}
 	adapter, db, keys := newHistoryFixtureWithOptions(
 		t,
@@ -334,12 +370,18 @@ func TestExactAddressMatchesReadOnlyThatAddress(t *testing.T) {
 			require.Equal(t, expected, got, label)
 			// A page boundary rereads a row, so compare membership, not
 			// counts.
-			read := recorder.take()
+			read, limits := recorder.take()
 			require.NotEmpty(t, read)
 			require.Subset(
 				t, want, read,
 				"store returned outputs of other addresses for %s", label,
 			)
+			for _, limit := range limits {
+				require.LessOrEqual(
+					t, limit, historyFixturePageSize+1,
+					"history read not bounded by the page for %s", label,
+				)
+			}
 		}
 	}
 }

@@ -223,29 +223,27 @@ func AppendUtxoAddressPatternOrBranch(
 	return nil
 }
 
-// IndexedUtxoAddresses returns the utxo_address keys (rendered addresses)
-// of patterns when every one is a bare exact address, the only shape a store
-// can answer from the address index alone. ok is false otherwise.
-func IndexedUtxoAddresses(
+// IndexedUtxoAddress returns the utxo_address key (rendered address) of
+// patterns when they are exactly one bare exact address, the only shape a
+// store reads from the address index alone. A single address keeps the read
+// one idx_utxo_address_order range already in creation order; several would
+// need a sort across ranges and one bind per address. ok is false otherwise.
+func IndexedUtxoAddress(
 	patterns []UtxoAddressPattern,
-) (addresses [][]byte, ok bool, err error) {
-	if len(patterns) == 0 {
+) (address []byte, ok bool, err error) {
+	if len(patterns) != 1 {
 		return nil, false, nil
 	}
-	addresses = make([][]byte, 0, len(patterns))
-	for i := range patterns {
-		p := patterns[i]
-		if len(p.ExactAddress) == 0 || len(p.PaymentPart) > 0 ||
-			len(p.DelegationPart) > 0 {
-			return nil, false, nil
-		}
-		rendered, err := renderedUtxoAddress(p.ExactAddress)
-		if err != nil {
-			return nil, false, err
-		}
-		addresses = append(addresses, rendered)
+	p := patterns[0]
+	if len(p.ExactAddress) == 0 || len(p.PaymentPart) > 0 ||
+		len(p.DelegationPart) > 0 {
+		return nil, false, nil
 	}
-	return addresses, true, nil
+	address, err = renderedUtxoAddress(p.ExactAddress)
+	if err != nil {
+		return nil, false, err
+	}
+	return address, true, nil
 }
 
 // renderedUtxoAddress is the utxo_address key of a serialized address: the
@@ -259,9 +257,9 @@ func renderedUtxoAddress(exact []byte) ([]byte, error) {
 }
 
 // AppendIndexedUtxoAddressPatternOrBranch is AppendUtxoAddressPatternOrBranch
-// for a store whose utxo_address index is complete, for a query that mixes an
-// exact address with credential patterns and so cannot be driven from the
-// address index (see IndexedUtxoAddresses). An exact pattern's branch also
+// for a store whose utxo_address index is complete, for a query the address
+// index cannot drive alone (see IndexedUtxoAddress): several exact addresses,
+// or exact addresses mixed with credential patterns. An exact pattern's branch also
 // requires the output's indexed rendered address, so outputs that share only
 // its credentials are rejected in SQL instead of after their CBOR is
 // resolved.
@@ -529,7 +527,7 @@ type UtxoHistoryQuery struct {
 	// ExactAddressIndexed tells the store that the API-mode utxo_address
 	// index is complete, so an ExactAddress pattern is matched on its
 	// rendered address in SQL rather than only coarsely by credential, and a
-	// query of only exact addresses is read from the address index. The
+	// query of a single exact address is read from the address index. The
 	// coordinated Database sets it; a store must not assume it otherwise,
 	// because an incomplete index would drop rows.
 	ExactAddressIndexed bool

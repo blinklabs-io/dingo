@@ -2506,21 +2506,20 @@ func (s *Store) GetUtxosWithHistory(
 	outputIdxExpr := "utxo.output_idx"
 	txIDExpr := "utxo.tx_id"
 	from := "utxo" + utxoSpendJoin
-	var indexedAddresses [][]byte
+	var indexedAddress []byte
 	if query.ExactAddressIndexed && !query.MatchAllAddresses {
-		indexedAddresses, _, err = models.IndexedUtxoAddresses(
+		indexedAddress, _, err = models.IndexedUtxoAddress(
 			query.AddressPatterns,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("GetUtxosWithHistory: %w", err)
 		}
 	}
-	if len(indexedAddresses) > 0 {
-		// Read only the addresses' own outputs from idx_utxo_address_order,
+	if len(indexedAddress) > 0 {
+		// Read only the address's own outputs from idx_utxo_address_order,
 		// whose (slot, block_index, output_idx, tx_id) copy the creation
-		// position, so one address's page is an index range in order and
-		// outputs of other addresses sharing its credentials are never
-		// visited. SQLite's CROSS JOIN keeps utxo_address the outer loop, as
+		// position, so the page is an index range in order and outputs of
+		// other addresses sharing its credentials are never visited. SQLite's CROSS JOIN keeps utxo_address the outer loop, as
 		// in utxoOrderingClauses.
 		join := "JOIN"
 		if s.dialect.Name() == "sqlite" {
@@ -2538,14 +2537,9 @@ func (s *Store) GetUtxosWithHistory(
 	args := []any{}
 	switch {
 	case query.MatchAllAddresses:
-	case len(indexedAddresses) > 0:
-		predicate += " AND utxo_address.address IN (" +
-			strings.TrimSuffix(
-				strings.Repeat("?, ", len(indexedAddresses)), ", ",
-			) + ")"
-		for _, address := range indexedAddresses {
-			args = append(args, address)
-		}
+	case len(indexedAddress) > 0:
+		predicate += " AND utxo_address.address = ?"
+		args = append(args, indexedAddress)
 	case len(query.AddressPatterns) == 0:
 		predicate += " AND 1 = 0"
 	default:

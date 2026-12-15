@@ -891,7 +891,11 @@ func (d *Database) utxosWithHistory(
 			q = &indexedQuery
 		}
 	}
-	if !requiresExact || q.Limit <= 0 {
+	// With the address index complete the store matches exact addresses in
+	// SQL, so every row it returns is a match and the requested limit bounds
+	// the read directly; the batched scan below exists only to skip rows that
+	// share credentials with a requested address.
+	if !requiresExact || q.Limit <= 0 || q.ExactAddressIndexed {
 		readQuery := q
 		if maxCandidates >= 0 &&
 			(q.Limit <= 0 || q.Limit > maxCandidates+1) {

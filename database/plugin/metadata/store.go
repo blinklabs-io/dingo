@@ -991,7 +991,7 @@ type UtxoStore interface {
 	// hash. Exact-address patterns are coarse-filtered here by credential
 	// and completed by the coordinated Database after it resolves output
 	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
-	// utxo_address index, which drives the read when every pattern is an
+	// utxo_address index, which drives the read when the query is a single
 	// exact address. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
