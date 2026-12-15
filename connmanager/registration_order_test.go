@@ -20,8 +20,8 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -36,6 +36,7 @@ type registrationLogGate struct {
 	release     chan struct{}
 	enterOnce   sync.Once
 	releaseOnce sync.Once
+	released    atomic.Bool
 }
 
 func (h *registrationLogGate) Enabled(
@@ -58,7 +59,41 @@ func (h *registrationLogGate) Handle(
 func (h *registrationLogGate) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *registrationLogGate) WithGroup(string) slog.Handler      { return h }
 func (h *registrationLogGate) unblock() {
-	h.releaseOnce.Do(func() { close(h.release) })
+	h.releaseOnce.Do(func() {
+		h.released.Store(true)
+		close(h.release)
+	})
+}
+
+// registrationReadSpy records whether the manager's side of the wire is being
+// read while registration is gated. A delayed-start muxer reads nothing past
+// the handshake before Start, so a read in progress, or begun, before release
+// means the muxer was started without the delay. Whether such a muxer has
+// reached its read by the time the test looks depends on scheduling, so this
+// check can miss it; the ordering of Start against registration is asserted
+// deterministically through startMuxer.
+type registrationReadSpy struct {
+	net.Conn
+	gate           *registrationLogGate
+	reading        atomic.Int32
+	readWhileGated atomic.Bool
+}
+
+func (c *registrationReadSpy) Read(data []byte) (int, error) {
+	select {
+	case <-c.gate.entered:
+		if !c.gate.released.Load() {
+			c.readWhileGated.Store(true)
+		}
+	default:
+	}
+	c.reading.Add(1)
+	defer c.reading.Add(-1)
+	return c.Conn.Read(data)
+}
+
+func (c *registrationReadSpy) readActive() bool {
+	return c.reading.Load() > 0 || c.readWhileGated.Load()
 }
 
 type registrationRequestConn struct {
@@ -90,7 +125,8 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				entered: make(chan struct{}),
 				release: make(chan struct{}),
 			}
-			managedWire, peerWire := net.Pipe()
+			pipeWire, peerWire := net.Pipe()
+			managedWire := &registrationReadSpy{Conn: pipeWire, gate: gate}
 			requestWire := &registrationRequestConn{
 				Conn:    peerWire,
 				started: make(chan struct{}),
@@ -126,13 +162,19 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				listener.ProvideConnection(managedWire)
 			}
 			cm = NewConnectionManager(cfg)
+			muxerStarts := make(chan bool, 1)
+			cm.startMuxer = func(conn *ouroboros.Connection) {
+				registered, done := cm.GetConnectionWithDone(conn.Id())
+				muxerStarts <- registered == conn && done != nil
+				startConnectionMuxer(conn)
+			}
 			t.Cleanup(func() {
 				gate.unblock()
 				_ = managedWire.Close()
 				_ = peerWire.Close()
 				ctx, cancel := context.WithTimeout(
 					context.Background(),
-					5*time.Second,
+					testutil.AsyncWait,
 				)
 				defer cancel()
 				require.NoError(t, cm.Stop(ctx))
@@ -167,7 +209,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 			peer := testutil.RequireReceive(
 				t,
 				peerCreated,
-				5*time.Second,
+				testutil.AsyncWait,
 				"peer handshake must finish",
 			)
 			require.NoError(t, peer.err)
@@ -178,7 +220,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 				_ = peerWire.Close()
 				ctx, cancel := context.WithTimeout(
 					context.Background(),
-					5*time.Second,
+					testutil.AsyncWait,
 				)
 				defer cancel()
 				require.NoError(t, peer.conn.Close(ctx))
@@ -186,7 +228,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 			testutil.RequireReceive(
 				t,
 				gate.entered,
-				5*time.Second,
+				testutil.AsyncWait,
 				"manager must reach pre-registration gate",
 			)
 			fetched := make(chan error, 1)
@@ -199,32 +241,41 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 			testutil.RequireReceive(
 				t,
 				requestWire.started,
-				5*time.Second,
+				testutil.AsyncWait,
 				"peer must attempt the request while registration is gated",
 			)
-			testutil.RequireNoReceive(
+			require.False(
 				t,
-				callbacks,
-				100*time.Millisecond,
-				"protocol callback ran before manager registration",
+				managedWire.readActive(),
+				"manager read the wire before registration",
 			)
 			gate.unblock()
 			require.True(
 				t,
 				testutil.RequireReceive(
 					t,
+					muxerStarts,
+					testutil.AsyncWait,
+					"manager must start the muxer",
+				),
+				"muxer started before manager registration",
+			)
+			require.True(
+				t,
+				testutil.RequireReceive(
+					t,
 					callbacks,
-					5*time.Second,
+					testutil.AsyncWait,
 					"registered connection must receive the pending request",
 				),
-				"callback must find its connection and close notification",
+				"protocol callback ran before manager registration",
 			)
 			require.ErrorIs(
 				t,
 				testutil.RequireReceive(
 					t,
 					fetched,
-					5*time.Second,
+					testutil.AsyncWait,
 					"registered server must answer the request",
 				),
 				blockfetch.ErrNoBlocks,
@@ -235,7 +286,7 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 					testutil.RequireReceive(
 						t,
 						created,
-						5*time.Second,
+						testutil.AsyncWait,
 						"outbound setup must finish",
 					),
 				)

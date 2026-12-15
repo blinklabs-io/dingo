@@ -2693,14 +2693,14 @@ func TestUtxorpcAnonymousPlaintextTLSAndCORS(t *testing.T) {
 		url  string
 		cli  *http.Client
 	}{
-		{"plaintext", apiconfig.EffectiveTLS{}, "http://", http.DefaultClient},
+		{"plaintext", apiconfig.EffectiveTLS{}, "http://", testutil.NewHTTPClient(t)},
 		{"tls", apiconfig.EffectiveTLS{Enabled: true, CertFilePath: cert, KeyFilePath: key}, "https://", testutil.InsecureHTTPClient()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			t.Cleanup(cancel)
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			u, addr := startOnFreePort(
 				t,
 				ctx,

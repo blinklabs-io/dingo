@@ -161,6 +161,8 @@ type Client struct {
 
 	backoff       time.Duration
 	nextDialAfter time.Time
+	// now reads the clock that places and checks nextDialAfter.
+	now func() time.Time
 }
 
 // NewClient validates cfg and returns a Client. It does not dial the socket;
@@ -208,7 +210,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Client{cfg: cfg, logger: cfg.Logger}, nil
+	return &Client{cfg: cfg, logger: cfg.Logger, now: time.Now}, nil
 }
 
 // CheckReady verifies the agent is currently serving the configured protocol
@@ -322,7 +324,7 @@ func (c *Client) connectLocked(ctx context.Context) error {
 	if c.conn != nil {
 		return nil
 	}
-	if !c.nextDialAfter.IsZero() && time.Now().Before(c.nextDialAfter) {
+	if !c.nextDialAfter.IsZero() && c.now().Before(c.nextDialAfter) {
 		return fmt.Errorf(
 			"kesagent: reconnect backoff active until %s",
 			c.nextDialAfter.Format(time.RFC3339),
@@ -423,7 +425,7 @@ func (c *Client) recordDialFailureLocked() {
 			c.backoff = maxReconnectBackoff
 		}
 	}
-	c.nextDialAfter = time.Now().Add(c.backoff)
+	c.nextDialAfter = c.now().Add(c.backoff)
 	c.cfg.Metrics.incReconnectFailures()
 }
 
