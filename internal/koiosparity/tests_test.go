@@ -34,6 +34,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -592,7 +593,7 @@ func newAccountListServer(
 func newUniverseTestClient(srv *httptest.Server) *KoiosClient {
 	return &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    &http.Client{Timeout: testutil.AsyncWait},
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,7 +84,7 @@ func newTestKoiosClient(baseURL string) *KoiosClient {
 	return &KoiosClient{
 		baseURL:                baseURL,
 		apiKey:                 "testkey",
-		http:                   &http.Client{Timeout: 5 * time.Second},
+		http:                   &http.Client{Timeout: testutil.AsyncWait},
 		limiter:                newBurstLimiter(0, koiosBurstWindow),
 		koios408MaxRetries:     koios408MaxRetriesDefault,
 		koios408InitialBackoff: koios408InitialBackoffDefault,
@@ -470,14 +471,16 @@ func TestGetRetriesBurst429HonoringRetryAfter(t *testing.T) {
 	defer srv.Close()
 
 	k := newTestKoiosClient(srv.URL)
-	start := time.Now()
+	var delays []time.Duration
+	k.sleep = func(ctx context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return ctx.Err()
+	}
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
-	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.EqualValues(t, 2, attempts.Load())
-	// Must have waited at least the Retry-After second (not the old 2s keyed backoff).
-	require.GreaterOrEqual(t, elapsed, time.Second)
+	require.Equal(t, []time.Duration{time.Second}, delays)
 }
 
 func TestRetryAfterDelayFallsBackToBurstCooldown(t *testing.T) {

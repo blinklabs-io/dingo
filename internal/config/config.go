@@ -1152,8 +1152,11 @@ type Config struct {
 	// all-interfaces "0.0.0.0" default; set explicitly to widen that on
 	// purpose.
 	BarkHost string `yaml:"barkHost"                                     envconfig:"DINGO_BARK_HOST"`
-	// BarkClientCAFilePath is a legacy configuration input with no effect.
-	// Dingo APIs do not authenticate or authorize callers.
+	// BarkClientCAFilePath is a PEM bundle of the CAs that may sign client
+	// certificates for Bark. It is required, along with
+	// tlsCertFilePath/tlsKeyFilePath, once certificate fingerprints are set
+	// for the database or lifecycle service. Every other Bark service
+	// accepts a client that presents no certificate.
 	BarkClientCAFilePath string `yaml:"barkClientCaFilePath"                         envconfig:"DINGO_BARK_CLIENT_CA_FILE_PATH"`
 	// BarkArchiveMaxConcurrentFetches optionally bounds how many
 	// ArchiveService FetchBlock requests Bark serves at once; a request over
@@ -1172,8 +1175,9 @@ type Config struct {
 	// allowance. Zero (the default) is unlimited; a negative value is
 	// rejected.
 	BarkArchiveCallerLookupsPerSecond int `yaml:"barkArchiveCallerLookupsPerSecond"            envconfig:"DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND"`
-	// BarkOperatorCertificateFingerprints is a legacy configuration input with no effect.
-	// Dingo APIs do not authenticate or authorize callers.
+	// BarkOperatorCertificateFingerprints pins the client certificates, as
+	// hex SHA-256 of their DER bytes, that may call Bark's database service.
+	// Empty (the default) leaves the service open to anonymous callers.
 	BarkOperatorCertificateFingerprints []string `yaml:"barkOperatorCertificateFingerprints"          envconfig:"DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	// BarkLifecycleEnabled explicitly mounts Bark's remote node lifecycle
 	// service. It defaults to false.
@@ -1203,8 +1207,10 @@ type Config struct {
 	// with dingo.WithBarkEventSources, is not read from the environment,
 	// and defaults to none.
 	BarkEventSources []BarkEventSource `yaml:"barkEventSources" ignored:"true"`
-	// BarkLifecycleOperatorCertificateFingerprints is a legacy configuration input with no effect.
-	// Dingo APIs do not authenticate or authorize callers.
+	// BarkLifecycleOperatorCertificateFingerprints pins the client
+	// certificates, as hex SHA-256 of their DER bytes, that may call Bark's
+	// lifecycle service. Empty (the default) leaves it open to anonymous
+	// callers.
 	BarkLifecycleOperatorCertificateFingerprints []string `yaml:"barkLifecycleOperatorCertificateFingerprints" envconfig:"DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	CORSAllowedOrigins                           []string `yaml:"corsAllowedOrigins"                           envconfig:"DINGO_CORS_ALLOWED_ORIGINS"`
 	// MetricsBindAddr is the interface used by the unauthenticated
@@ -2186,36 +2192,49 @@ func applyMidnightNetworkDefaults(cfg *Config) {
 	if !ok {
 		return
 	}
-	if cfg.Midnight.CNightPolicyID == "" {
-		cfg.Midnight.CNightPolicyID = defaults.CNightPolicyID
+	// A blank YAML value receives a default and must follow later network
+	// changes. Only nonempty overrides belong to the configured network.
+	apply := func(key string, field *string, value string) {
+		if *field == "" {
+			delete(cfg.midnightYAMLFields, key)
+			*field = value
+		}
 	}
-	if cfg.Midnight.CNightAssetName == "" {
-		cfg.Midnight.CNightAssetName = defaults.CNightAssetName
-	}
-	if cfg.Midnight.MappingValidatorAddress == "" {
-		cfg.Midnight.MappingValidatorAddress = defaults.MappingValidatorAddress
-	}
-	if cfg.Midnight.AuthTokenAssetName == "" {
-		cfg.Midnight.AuthTokenAssetName = defaults.AuthTokenAssetName
-	}
-	if cfg.Midnight.CommitteeCandidateAddress == "" {
-		cfg.Midnight.CommitteeCandidateAddress = defaults.CommitteeCandidateAddress
-	}
-	if cfg.Midnight.TechnicalCommitteeAddress == "" {
-		cfg.Midnight.TechnicalCommitteeAddress = defaults.TechnicalCommitteeAddress
-	}
-	if cfg.Midnight.TechnicalCommitteePolicyID == "" {
-		cfg.Midnight.TechnicalCommitteePolicyID = defaults.TechnicalCommitteePolicyID
-	}
-	if cfg.Midnight.CouncilAddress == "" {
-		cfg.Midnight.CouncilAddress = defaults.CouncilAddress
-	}
-	if cfg.Midnight.CouncilPolicyID == "" {
-		cfg.Midnight.CouncilPolicyID = defaults.CouncilPolicyID
-	}
-	if cfg.Midnight.PermissionedCandidatePolicy == "" {
-		cfg.Midnight.PermissionedCandidatePolicy = defaults.PermissionedCandidatePolicy
-	}
+	midnight := &cfg.Midnight
+	apply("cnightPolicyId", &midnight.CNightPolicyID, defaults.CNightPolicyID)
+	apply("cnightAssetName", &midnight.CNightAssetName, defaults.CNightAssetName)
+	apply(
+		"mappingValidatorAddress",
+		&midnight.MappingValidatorAddress,
+		defaults.MappingValidatorAddress,
+	)
+	apply(
+		"authTokenAssetName",
+		&midnight.AuthTokenAssetName,
+		defaults.AuthTokenAssetName,
+	)
+	apply(
+		"committeeCandidateAddress",
+		&midnight.CommitteeCandidateAddress,
+		defaults.CommitteeCandidateAddress,
+	)
+	apply(
+		"technicalCommitteeAddress",
+		&midnight.TechnicalCommitteeAddress,
+		defaults.TechnicalCommitteeAddress,
+	)
+	apply(
+		"technicalCommitteePolicyId",
+		&midnight.TechnicalCommitteePolicyID,
+		defaults.TechnicalCommitteePolicyID,
+	)
+	apply("councilAddress", &midnight.CouncilAddress, defaults.CouncilAddress)
+	apply("councilPolicyId", &midnight.CouncilPolicyID, defaults.CouncilPolicyID)
+	apply(
+		"permissionedCandidatePolicy",
+		&midnight.PermissionedCandidatePolicy,
+		defaults.PermissionedCandidatePolicy,
+	)
 }
 
 func clearMidnightNetworkDefaults(cfg *Config, network string) {

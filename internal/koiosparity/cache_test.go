@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	"modernc.org/sqlite"
 )
@@ -169,9 +170,9 @@ func TestOpenCacheLegacyColumnMigrationDoesNotDeadlock(t *testing.T) {
 				col[0], col[1],
 			)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal(
-			"OpenCache did not return within 30s against a cache.db carrying " +
+			"OpenCache did not return within the async bound against a cache.db carrying " +
 				"legacy columns: createCacheSchema's DROP COLUMN Exec is " +
 				"waiting for a second connection while its pragma_table_info " +
 				"rows still hold the only one",

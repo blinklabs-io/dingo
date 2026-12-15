@@ -17,6 +17,7 @@ package database
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 )
@@ -166,7 +168,7 @@ func TestPruneBlock_MaterializesLiveUtxoAndTombstonesBlock(t *testing.T) {
 	blobTxn.Release()
 
 	// Prune the block.
-	n, err := db.PruneBlock(context.Background(), slot, hash)
+	n, _, err := db.PruneBlock(context.Background(), slot, hash)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n, "exactly one live UTxO should be materialized")
 
@@ -235,7 +237,7 @@ func TestPruneBlock_ResolverReadsMaterializedUtxoAfterPrune(t *testing.T) {
 	})
 	seedUtxoMetadata(t, db, txId, 0, slot, 0)
 
-	_, err := db.PruneBlock(context.Background(), slot, hash)
+	_, _, err := db.PruneBlock(context.Background(), slot, hash)
 	require.NoError(t, err)
 
 	// Snapshot cold-extraction count to prove the resolver does NOT have to
@@ -283,7 +285,7 @@ func TestPruneBlock_LeavesChainIteratorAtHistoryExpired(t *testing.T) {
 	blockID := recent[0].ID
 	require.NotZero(t, blockID, "block id must be set before prune")
 
-	_, err = db.PruneBlock(context.Background(), slot, hash)
+	_, _, err = db.PruneBlock(context.Background(), slot, hash)
 	require.NoError(t, err)
 
 	// BlockByIndex is the path the chain iterator walks. After prune the
@@ -337,7 +339,7 @@ func TestPruneBlock_APIModeMaterializesSpentUtxos(t *testing.T) {
 	seedUtxoMetadata(t, db, txId, 0, slot, 0)
 	seedUtxoMetadata(t, db, txId, 1, slot, 150)
 
-	n, err := db.PruneBlock(context.Background(), slot, hash)
+	n, _, err := db.PruneBlock(context.Background(), slot, hash)
 	require.NoError(t, err)
 	assert.Equal(t, 2, n,
 		"API mode must materialize both live and retained spent UTxOs")
@@ -379,7 +381,7 @@ func TestPruneBlock_SkipsAlreadyMaterializedUtxo(t *testing.T) {
 	}))
 	seedUtxoMetadata(t, db, txId, 0, slot, 0)
 
-	n, err := db.PruneBlock(context.Background(), slot, hash)
+	n, _, err := db.PruneBlock(context.Background(), slot, hash)
 	require.NoError(t, err)
 	assert.Equal(t, 0, n,
 		"already-raw UTxO should not be counted as materialized")
@@ -408,7 +410,7 @@ func TestPruneBlockCancellationAfterMetadataReadPreservesBlob(t *testing.T) {
 	defer cancel()
 	original := db.metadata
 	db.metadata = cancelAfterPruneReadStore{MetadataStore: original, cancel: cancel}
-	n, err := db.PruneBlock(ctx, slot, hash)
+	n, _, err := db.PruneBlock(ctx, slot, hash)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, n)
 	txn := db.BlobTxn(false)
@@ -417,7 +419,7 @@ func TestPruneBlockCancellationAfterMetadataReadPreservesBlob(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, cbor, got)
 	db.metadata = original
-	n, err = db.PruneBlock(t.Context(), slot, hash)
+	n, _, err = db.PruneBlock(t.Context(), slot, hash)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 }
@@ -434,7 +436,7 @@ func pruneSeededBlocks(t *testing.T, db *Database, slots []uint64, pruned int) {
 		)
 	}
 	for i := range pruned {
-		_, err := db.PruneBlock(context.Background(), slots[i], hashes[i])
+		_, _, err := db.PruneBlock(context.Background(), slots[i], hashes[i])
 		require.NoError(t, err)
 	}
 }
@@ -534,7 +536,7 @@ func seedRetainedBoundBlocks(t *testing.T, db *Database) []models.Block {
 		}
 		require.NoError(t, db.BlockCreate(blocks[i], nil))
 	}
-	_, err := db.PruneBlock(t.Context(), blocks[0].Slot, blocks[0].Hash)
+	_, _, err := db.PruneBlock(t.Context(), blocks[0].Slot, blocks[0].Hash)
 	require.NoError(t, err)
 	require.NoError(t, db.SetChainState(HistoryExpiryCursorKey, "100", nil))
 	require.NoError(t, db.RefreshOldestRetainedSlot(t.Context()))
@@ -560,7 +562,7 @@ func TestOldestRetainedSlot_RemovedBlockClearsBound(t *testing.T) {
 		t.Parallel()
 		db := newTestDB(t)
 		blocks := seedRetainedBoundBlocks(t, db)
-		_, err := db.PruneBlock(t.Context(), blocks[1].Slot, blocks[1].Hash)
+		_, _, err := db.PruneBlock(t.Context(), blocks[1].Slot, blocks[1].Hash)
 		require.NoError(t, err)
 		_, ok := db.OldestRetainedSlot()
 		require.False(t, ok)
@@ -645,4 +647,70 @@ func TestOldestRetainedSlot_RemovalClearsAgainOnCommit(t *testing.T) {
 	require.NoError(t, txn.Commit())
 	_, ok = db.OldestRetainedSlot()
 	require.False(t, ok)
+}
+
+// archiveFallbackStore serves a body for a block the store reports expired or
+// missing, as an archive proxy wrapped around the local store does.
+type archiveFallbackStore struct {
+	blob.BlobStore
+}
+
+func (s *archiveFallbackStore) Unwrap() blob.BlobStore { return s.BlobStore }
+
+func (s *archiveFallbackStore) GetBlock(
+	txn types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	cbor, meta, err := s.BlobStore.GetBlock(txn, slot, hash)
+	if errors.Is(err, types.ErrHistoryExpired) ||
+		errors.Is(err, types.ErrBlobKeyNotFound) {
+		return []byte("archived"), meta, nil
+	}
+	return cbor, meta, err
+}
+
+// TestPruneBlock_ArchivedBodyLeavesInventory requires a block whose body
+// reads back from an archive after it expired to leave the block inventory
+// alone when it is pruned again: it was counted out at its first expiry.
+func TestPruneBlock_ArchivedBodyLeavesInventory(t *testing.T) {
+	t.Parallel()
+	db := newPruneTestDB(t, "")
+	pruned, _ := seedPrunableBlock(t, db, 100, randomHash(t), map[uint32][]byte{
+		0: []byte("payload"),
+	})
+	seedPrunableBlock(t, db, 200, randomHash(t), map[uint32][]byte{
+		0: []byte("payload"),
+	})
+	_, expired, err := db.PruneBlock(t.Context(), 100, pruned)
+	require.NoError(t, err)
+	require.True(t, expired)
+	inventoryCount := func() uint64 {
+		txn := db.BlobTxn(false)
+		defer txn.Release()
+		inv, err := readBlockInventory(rawBlobStore(txn.BlobStore()), txn.Blob())
+		require.NoError(t, err)
+		return inv.Count
+	}
+	before := inventoryCount()
+
+	store := &archiveFallbackStore{BlobStore: db.Blob()}
+	_, drain := db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := db.SetBlobStore(store.BlobStore)
+		drain()
+	})
+	_, expired, err = db.PruneBlock(t.Context(), 100, pruned)
+	require.NoError(t, err)
+	require.False(t, expired, "the archived body is not a local expiry")
+
+	require.Equal(t, before, inventoryCount())
+}
+
+// tombstoneBlock runs the history-expiry tombstone path for a test that does
+// not need to know whether a retained body was replaced.
+func tombstoneBlock(db *Database, txn *Txn, slot uint64, hash []byte) error {
+	_, err := db.tombstoneBlockTxn(txn, slot, hash)
+	return err
 }

@@ -70,10 +70,6 @@ type MeshSnapshot interface {
 		ctx context.Context,
 		hash []byte,
 	) ([]models.Transaction, error)
-	UtxosByAddress(
-		ctx context.Context,
-		addrs []lcommon.Address,
-	) ([]models.Utxo, error)
 	UtxoBalanceByAddressAtSlot(
 		ctx context.Context,
 		addr lcommon.Address,

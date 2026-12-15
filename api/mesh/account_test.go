@@ -72,7 +72,7 @@ func TestAccountBalance(t *testing.T) {
 		t, lcommon.AddressTypeKeyNone, paymentKey, nil,
 	)
 	tipHash := testHash(0x99)
-	deps.chain.tip = ochainsync.Tip{
+	deps.database.scanTip = ochainsync.Tip{
 		Point:       ocommon.NewPoint(500, tipHash),
 		BlockNumber: 25,
 	}
@@ -338,7 +338,7 @@ func TestAccountBalanceHistoricalEmptyIdentifier(t *testing.T) {
 	addr := testAddress(
 		t, lcommon.AddressTypeKeyNone, testKeyHash(0x36), nil,
 	)
-	deps.chain.tip = ochainsync.Tip{
+	deps.database.scanTip = ochainsync.Tip{
 		Point:       ocommon.NewPoint(70, testHash(0x37)),
 		BlockNumber: 7,
 	}
@@ -439,7 +439,10 @@ func TestAccountBalanceHistoricalLedgerError(t *testing.T) {
 	) ([]models.Utxo, error) {
 		return nil, errors.New("historical read failed")
 	}
-	h := newTestHandler(t, deps)
+	var logs bytes.Buffer
+	h := newTestHandler(t, deps, func(c *ServerConfig) {
+		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
 
 	req := balanceRequest(addr)
 	req.BlockIdentifier = byIndex(4)
@@ -449,6 +452,10 @@ func TestAccountBalanceHistoricalLedgerError(t *testing.T) {
 		t, rec, ErrInternal, http.StatusInternalServerError,
 	)
 	require.Nil(t, got.Details)
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+	require.Equal(t, true, entry["historical"])
+	require.Equal(t, float64(40), entry["slot"])
 }
 
 func TestAccountBalanceHistoricalBudgetErrorIsInvalidRequest(t *testing.T) {
@@ -517,8 +524,9 @@ func TestAccountBalanceInvalidAccount(t *testing.T) {
 	}
 }
 
-// A snapshot that cannot be opened is reported before the account is
-// validated, so the failure path must not assume the identifier is present.
+// A snapshot that cannot be opened for a pinned balance is reported before
+// the account is validated, so the failure path must not assume the
+// identifier is present.
 func TestAccountBalanceSnapshotOpenFailureWithoutAccount(t *testing.T) {
 	t.Parallel()
 
@@ -526,7 +534,9 @@ func TestAccountBalanceSnapshotOpenFailureWithoutAccount(t *testing.T) {
 	deps.database.snapshotErr = errors.New("snapshot unavailable")
 	h := newTestHandler(t, deps)
 
-	rec := postJSON(t, h, "/account/balance", balanceRequest(""))
+	req := balanceRequest("")
+	req.BlockIdentifier = byIndex(120)
+	rec := postJSON(t, h, "/account/balance", req)
 
 	requireMeshError(t, rec, ErrInternal, http.StatusInternalServerError)
 }
@@ -543,7 +553,10 @@ func TestAccountBalanceLedgerError(t *testing.T) {
 	) ([]models.Utxo, error) {
 		return nil, errors.New("ledger unavailable")
 	}
-	h := newTestHandler(t, deps)
+	var logs bytes.Buffer
+	h := newTestHandler(t, deps, func(c *ServerConfig) {
+		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
 
 	rec := postJSON(t, h, "/account/balance", balanceRequest(addr))
 
@@ -551,6 +564,10 @@ func TestAccountBalanceLedgerError(t *testing.T) {
 		t, rec, ErrInternal, http.StatusInternalServerError,
 	)
 	require.Nil(t, got.Details)
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+	require.Equal(t, false, entry["historical"])
+	require.NotContains(t, entry, "slot")
 }
 
 func TestAccountCoins(t *testing.T) {

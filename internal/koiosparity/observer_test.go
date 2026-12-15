@@ -474,6 +474,130 @@ func publishEpochTransition(eb *event.EventBus, previousEpoch uint64) {
 	)
 }
 
+// resultFeed collects the observer's OnResult emissions. OnResult runs after
+// the result's check has committed, so receiving it is the event that says the
+// state a test goes on to read is settled; the wait bound below only decides
+// when a missing event becomes a failure, never whether a present one is seen.
+// The buffer far exceeds any scenario here so the observer never blocks on a
+// slow test goroutine.
+type resultFeed struct {
+	ch chan *EpochCompareResult
+}
+
+func newResultFeed() *resultFeed {
+	return &resultFeed{ch: make(chan *EpochCompareResult, 256)}
+}
+
+func (f *resultFeed) onResult(r *EpochCompareResult) { f.ch <- r }
+
+// await blocks until a result satisfying match arrives, discarding earlier
+// ones.
+func (f *resultFeed) await(
+	t *testing.T,
+	msg string,
+	match func(*EpochCompareResult) bool,
+) *EpochCompareResult {
+	t.Helper()
+	deadline := time.After(testutil.AsyncWait)
+	for {
+		select {
+		case r := <-f.ch:
+			if match(r) {
+				return r
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", msg)
+		}
+	}
+}
+
+// awaitStatuses evaluates done against the cached status summary now and again
+// after every further result, which is every point at which the summary can
+// change, so it blocks on observer events rather than polling.
+func (f *resultFeed) awaitStatuses(
+	t *testing.T,
+	o *Observer,
+	msg string,
+	done func([]CheckEpochStatus) bool,
+) {
+	t.Helper()
+	deadline := time.After(testutil.AsyncWait)
+	for {
+		statuses, err := o.cache.GetStatusSummary("preview")
+		require.NoError(t, err)
+		if done(statuses) {
+			return
+		}
+		select {
+		case <-f.ch:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", msg)
+		}
+	}
+}
+
+// fatalSignal records FatalFunc calls and lets a test block on the first one.
+type fatalSignal struct {
+	count atomic.Int32
+	ch    chan error
+}
+
+func newFatalSignal() *fatalSignal {
+	return &fatalSignal{ch: make(chan error, 8)}
+}
+
+func (f *fatalSignal) fire(err error) {
+	f.count.Add(1)
+	f.ch <- err
+}
+
+func (f *fatalSignal) await(t *testing.T, msg string) error {
+	t.Helper()
+	return testutil.RequireReceive(t, f.ch, testutil.AsyncWait, msg)
+}
+
+// awaitQuotaRetryThenPass drives the quota-outage scenario shared by the
+// strict-mode quota tests: the observer must issue a second quota-rejected
+// request on its own (the scheduled retry) without firing FatalFunc, and must
+// then validate the epoch once the quota is released. Each step blocks on an
+// observer or server event.
+func awaitQuotaRetryThenPass(
+	t *testing.T,
+	o *Observer,
+	feed *resultFeed,
+	fatal *fatalSignal,
+	quotaHits <-chan struct{},
+	quotaExhausted *atomic.Bool,
+	epoch uint64,
+	retryMsg string,
+) {
+	t.Helper()
+	deadline := time.After(testutil.AsyncWait)
+	for range 2 {
+		select {
+		case <-quotaHits:
+		case err := <-fatal.ch:
+			t.Fatalf("quota exhaustion must not call FatalFunc in strict mode: %v", err)
+		case <-deadline:
+			t.Fatalf("timed out waiting: %s", retryMsg)
+		}
+	}
+
+	quotaExhausted.Store(false)
+	feed.awaitStatuses(
+		t, o, "epoch must validate once the quota is released",
+		func(statuses []CheckEpochStatus) bool {
+			for _, s := range statuses {
+				if s.Epoch == epoch && s.Status == StatusPass {
+					return true
+				}
+			}
+			return false
+		},
+	)
+	require.Equal(t, int32(0), fatal.count.Load())
+}
+
 func TestNewObserverRejectsNilSourceAndBadNetwork(t *testing.T) {
 	t.Parallel()
 
@@ -535,13 +659,13 @@ func TestObserverCommitVisibilityAndEventOrdering(t *testing.T) {
 	first := testutil.RequireReceive(
 		t,
 		results,
-		5*time.Second,
+		testutil.AsyncWait,
 		"epoch 5 result",
 	)
 	second := testutil.RequireReceive(
 		t,
 		results,
-		5*time.Second,
+		testutil.AsyncWait,
 		"epoch 6 result",
 	)
 	require.Equal(t, uint64(5), first.Epoch)
@@ -563,16 +687,11 @@ func TestObserverDuplicateEventsAreIdempotent(t *testing.T) {
 
 	srv := newFakeKoiosServer(t, map[uint64]*fakeEpochRef{
 		5: {activeStake: "1000000", treasury: "10", reserves: "20", fees: "30"},
+		6: {activeStake: "2000000", treasury: "11", reserves: "21", fees: "31"},
 	})
 
-	var resultCount atomic.Int32
-	o := newTestObserver(
-		t,
-		srv.URL,
-		source,
-		true,
-		func(r *EpochCompareResult) { resultCount.Add(1) },
-	)
+	feed := newResultFeed()
+	o := newTestObserver(t, srv.URL, source, true, feed.onResult)
 
 	eb := event.NewEventBus(nil, nil)
 	defer eb.Stop()
@@ -586,61 +705,29 @@ func TestObserverDuplicateEventsAreIdempotent(t *testing.T) {
 	// do, so only the two (duplicate) live events below drive processing.
 	require.NoError(t, o.Start(context.Background()))
 	seedDingoEpochAggregate(t, source, 5, 1_000_000, 10, 20, 30)
+	seedDingoEpochAggregate(t, source, 6, 2_000_000, 11, 21, 31)
 	publishEpochTransition(eb, 5)
 	publishEpochTransition(eb, 5)
-
-	testutil.WaitForCondition(t, func() bool {
-		statuses, err := o.cache.GetStatusSummary("preview")
-		return err == nil && len(statuses) == 1 &&
-			statuses[0].Status == StatusPass
-	}, 5*time.Second, "epoch 5 should settle to a single PASS status row")
+	// The bus delivers in publish order, so both duplicates are queued before
+	// epoch 6's event. A batch drains in epoch order, so epoch 6's result can
+	// only arrive after every pass over epoch 5: receiving it means the
+	// duplicates are fully processed.
+	publishEpochTransition(eb, 6)
+	sentinel := feed.await(t, "epoch 6 result after the duplicates",
+		func(r *EpochCompareResult) bool { return r.Epoch == 6 })
+	require.Equal(t, StatusPass, sentinel.Status)
 
 	statuses, err := o.cache.GetStatusSummary("preview")
 	require.NoError(t, err)
 	require.Len(
 		t,
 		statuses,
-		1,
+		2,
 		"duplicate events for the same epoch must not create duplicate status rows",
 	)
-
-	// processEpoch (observer.go) writes the CheckEpochStatus row via
-	// CheckEpoch *before* invoking OnResult, so the GetStatusSummary wait
-	// above can observe the settled PASS row and proceed before OnResult has
-	// actually been called -- resultCount.Load() would then legitimately
-	// still be 0 here. Wait for OnResult to have fired at least once before
-	// asserting the bounds below, rather than trusting the status-row wait
-	// to imply it already has.
-	testutil.WaitForCondition(t, func() bool {
-		return resultCount.Load() >= 1
-	}, 5*time.Second, "OnResult should have fired at least once for epoch 5")
-
-	// The two duplicate epoch.transition events collapse into a single
-	// o.pending[5] entry (see Observer.run's doc comment) only when run's
-	// batch-processing goroutine happens not to drain between the two
-	// EventBus dispatch-goroutine deliveries below -- nothing here
-	// synchronizes that race, and processEpoch re-invokes OnResult on every
-	// processing pass with no dedup guard, so an interleaved drain can
-	// legitimately still produce two OnResult calls for epoch 5 instead of
-	// one. Assert only what's guaranteed regardless of that interleaving:
-	// OnResult fired (proving the duplicate events were actually delivered
-	// and processed) and never more than once per event published. The
-	// actual idempotency guarantee this test exists to check -- a single,
-	// consistent PASS status row no matter how many times OnResult fires --
-	// is what the GetStatusSummary assertions above already verify.
-	count := resultCount.Load()
-	require.GreaterOrEqual(
-		t,
-		count,
-		int32(1),
-		"duplicate events for the same epoch must still invoke OnResult at least once",
-	)
-	require.LessOrEqual(
-		t,
-		count,
-		int32(2),
-		"only two epoch.transition events were published for epoch 5; OnResult must not fire more than that",
-	)
+	for _, s := range statuses {
+		require.Equal(t, StatusPass, s.Status, "epoch %d", s.Epoch)
+	}
 }
 
 // TestObserverRestartResumesBacklogWithoutReprocessingOrSkipping verifies
@@ -664,12 +751,14 @@ func TestObserverRestartResumesBacklogWithoutReprocessingOrSkipping(
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
 
+	feed1 := newResultFeed()
 	first, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
 		AllowPrivateAddresses: true,
 		Network:               "preview", CachePath: cachePath, Source: source, Strict: false,
-		Logger: slog.New(slog.DiscardHandler),
+		Logger:   slog.New(slog.DiscardHandler),
+		OnResult: feed1.onResult,
 	})
 	require.NoError(t, err)
 	eb1 := event.NewEventBus(nil, nil)
@@ -684,19 +773,12 @@ func TestObserverRestartResumesBacklogWithoutReprocessingOrSkipping(
 	require.NoError(t, first.Start(context.Background()))
 	seedDingoEpochAggregate(t, source, 5, 1_000_000, 10, 20, 30)
 	publishEpochTransition(eb1, 5)
-	testutil.WaitForCondition(t, func() bool {
-		status, err := first.cache.GetEpochInfo("preview", 5)
-		return err == nil && status != nil
-	}, 5*time.Second, "epoch 5's koios reference should be cached before restart")
-	testutil.WaitForCondition(t, func() bool {
-		statuses, err := first.cache.GetStatusSummary("preview")
-		for _, s := range statuses {
-			if s.Epoch == 5 {
-				return err == nil && s.Status == StatusPass
-			}
-		}
-		return false
-	}, 5*time.Second, "epoch 5 should pass before restart")
+	pass5 := feed1.await(t, "epoch 5 result before restart",
+		func(r *EpochCompareResult) bool { return r.Epoch == 5 })
+	require.Equal(t, StatusPass, pass5.Status)
+	info, err := first.cache.GetEpochInfo("preview", 5)
+	require.NoError(t, err)
+	require.NotNil(t, info, "epoch 5's koios reference should be cached before restart")
 	require.NoError(t, first.Stop(context.Background()))
 
 	// "Restart": epoch 6 is now closed on Dingo's side too. A second Observer
@@ -710,12 +792,14 @@ func TestObserverRestartResumesBacklogWithoutReprocessingOrSkipping(
 	// offset that makes it an approximate floor, not exact per-epoch
 	// tracking.)
 	seedDingoEpochAggregate(t, source, 6, 2_000_000, 11, 21, 31)
+	feed2 := newResultFeed()
 	second, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
 		AllowPrivateAddresses: true,
 		Network:               "preview", CachePath: cachePath, Source: source, Strict: false,
-		Logger: slog.New(slog.DiscardHandler),
+		Logger:   slog.New(slog.DiscardHandler),
+		OnResult: feed2.onResult,
 	})
 	require.NoError(t, err)
 	defer func() { _ = second.Stop(context.Background()) }()
@@ -728,17 +812,18 @@ func TestObserverRestartResumesBacklogWithoutReprocessingOrSkipping(
 	require.NoError(t, second.Start(context.Background()))
 	publishEpochTransition(eb2, 6)
 
-	testutil.WaitForCondition(t, func() bool {
-		statuses, err := second.cache.GetStatusSummary("preview")
-		if err != nil {
-			return false
-		}
-		byEpoch := map[uint64]string{}
-		for _, s := range statuses {
-			byEpoch[s.Epoch] = s.Status
-		}
-		return byEpoch[5] == StatusPass && byEpoch[6] == StatusPass
-	}, 5*time.Second, "restart should validate epoch 6 without losing epoch 5's result")
+	feed2.awaitStatuses(
+		t,
+		second,
+		"restart should validate epoch 6 without losing epoch 5's result",
+		func(statuses []CheckEpochStatus) bool {
+			byEpoch := map[uint64]string{}
+			for _, s := range statuses {
+				byEpoch[s.Epoch] = s.Status
+			}
+			return byEpoch[5] == StatusPass && byEpoch[6] == StatusPass
+		},
+	)
 }
 
 // TestObserverRollbackReChecksSameEpoch simulates a rollback+replay that
@@ -788,7 +873,7 @@ func TestObserverRollbackReChecksSameEpoch(t *testing.T) {
 	first := testutil.RequireReceive(
 		t,
 		results,
-		5*time.Second,
+		testutil.AsyncWait,
 		"first pass result",
 	)
 	require.Equal(t, StatusPass, first.Status)
@@ -800,7 +885,7 @@ func TestObserverRollbackReChecksSameEpoch(t *testing.T) {
 	second := testutil.RequireReceive(
 		t,
 		results,
-		5*time.Second,
+		testutil.AsyncWait,
 		"re-check after rollback",
 	)
 	require.Equal(
@@ -835,21 +920,14 @@ func TestObserverStrictModeCancelsOnFirstMismatch(t *testing.T) {
 		6: {activeStake: "2000000", treasury: "11", reserves: "21", fees: "31"},
 	})
 
-	var fatalCount atomic.Int32
-	var fatalErr error
-	var mu sync.Mutex
+	fatal := newFatalSignal()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
 		AllowPrivateAddresses: true,
 		Network:               "preview", CachePath: filepath.Join(t.TempDir(), "cache.db"),
 		Source: source, Strict: true, Logger: slog.New(slog.DiscardHandler),
-		FatalFunc: func(err error) {
-			fatalCount.Add(1)
-			mu.Lock()
-			fatalErr = err
-			mu.Unlock()
-		},
+		FatalFunc: fatal.fire,
 	})
 	require.NoError(t, err)
 	defer func() { _ = o.Stop(context.Background()) }()
@@ -869,17 +947,22 @@ func TestObserverStrictModeCancelsOnFirstMismatch(t *testing.T) {
 	publishEpochTransition(eb, 5)
 	publishEpochTransition(eb, 6)
 
-	testutil.WaitForCondition(t, func() bool {
-		return fatalCount.Load() == 1
-	}, 5*time.Second, "strict mode must call FatalFunc on the first mismatch")
-	mu.Lock()
-	require.Error(t, fatalErr)
-	mu.Unlock()
+	require.Error(t, fatal.await(
+		t, "strict mode must call FatalFunc on the first mismatch"))
 
-	// run()'s loop checks stopping() immediately after processEpoch returns
-	// and before moving to the next epoch in the same sorted batch — all in
-	// the same goroutine — so observing fatalCount == 1 above already
-	// guarantees epoch 6 was never reached; no additional wait is needed.
+	// run() checks stopping() right after processEpoch returns and exits
+	// instead of moving to epoch 6. Waiting for that exit makes the absence
+	// check below final; reading earlier would only see epoch 6 missing
+	// because it had not run yet.
+	runExited := make(chan struct{})
+	go func() {
+		o.wg.Wait()
+		close(runExited)
+	}()
+	testutil.RequireReceive(
+		t, runExited, testutil.AsyncWait,
+		"strict mode must stop the run loop after the first fatal mismatch",
+	)
 	statuses, err := o.cache.GetStatusSummary("preview")
 	require.NoError(t, err)
 	require.Len(
@@ -892,7 +975,7 @@ func TestObserverStrictModeCancelsOnFirstMismatch(t *testing.T) {
 	require.Equal(
 		t,
 		int32(1),
-		fatalCount.Load(),
+		fatal.count.Load(),
 		"FatalFunc must fire at most once",
 	)
 }
@@ -937,7 +1020,7 @@ func TestObserverStrictModeCancelsOnAccountMismatch(t *testing.T) {
 		},
 	})
 
-	var fatalCount atomic.Int32
+	fatal := newFatalSignal()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -948,7 +1031,7 @@ func TestObserverStrictModeCancelsOnAccountMismatch(t *testing.T) {
 		Strict:                true,
 		AccountsEnabled:       true,
 		Logger:                slog.New(slog.DiscardHandler),
-		FatalFunc:             func(error) { fatalCount.Add(1) },
+		FatalFunc:             fatal.fire,
 	})
 	require.NoError(t, err)
 	defer func() { _ = o.Stop(context.Background()) }()
@@ -976,9 +1059,8 @@ func TestObserverStrictModeCancelsOnAccountMismatch(t *testing.T) {
 
 	publishEpochTransition(eb, koiosEpoch)
 
-	testutil.WaitForCondition(t, func() bool {
-		return fatalCount.Load() == 1
-	}, 5*time.Second, "strict mode must call FatalFunc on an account-level mismatch")
+	require.Error(t, fatal.await(
+		t, "strict mode must call FatalFunc on an account-level mismatch"))
 }
 
 // TestObserverNonStrictModeContinuesAfterFailure confirms non-strict mode
@@ -1007,6 +1089,7 @@ func TestObserverNonStrictModeContinuesAfterFailure(t *testing.T) {
 	})
 
 	var fatalCount atomic.Int32
+	feed := newResultFeed()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -1014,6 +1097,7 @@ func TestObserverNonStrictModeContinuesAfterFailure(t *testing.T) {
 		Network:               "preview", CachePath: filepath.Join(t.TempDir(), "cache.db"),
 		Source: source, Strict: false, Logger: slog.New(slog.DiscardHandler),
 		FatalFunc: func(error) { fatalCount.Add(1) },
+		OnResult:  feed.onResult,
 	})
 	require.NoError(t, err)
 	defer func() { _ = o.Stop(context.Background()) }()
@@ -1029,10 +1113,10 @@ func TestObserverNonStrictModeContinuesAfterFailure(t *testing.T) {
 	publishEpochTransition(eb, 5)
 	publishEpochTransition(eb, 6)
 
-	testutil.WaitForCondition(t, func() bool {
-		statuses, err := o.cache.GetStatusSummary("preview")
-		return err == nil && len(statuses) == 2
-	}, 5*time.Second, "non-strict mode must still validate both epochs")
+	feed.awaitStatuses(
+		t, o, "non-strict mode must still validate both epochs",
+		func(statuses []CheckEpochStatus) bool { return len(statuses) == 2 },
+	)
 
 	statuses, err := o.cache.GetStatusSummary("preview")
 	require.NoError(t, err)
@@ -1074,32 +1158,41 @@ func TestObserverStrictModeDoesNotFatalOnReferenceLagOnly(t *testing.T) {
 	for _, accounts := range []bool{false, true} {
 		t.Run(fmt.Sprintf("accounts=%t", accounts), func(t *testing.T) {
 			t.Parallel()
-			fatalCount, o := runStrictUnseededEpoch5(
+			run := runStrictUnseededEpoch5(
 				t,
 				time.Now().Add(-time.Hour).Unix(),
 				accounts,
 			)
-			testutil.WaitForCondition(t, func() bool {
-				statuses, err := o.cache.GetStatusSummary("preview")
-				return err == nil && len(statuses) == 2
-			}, 5*time.Second,
-				"strict mode must still validate epoch 7 after epoch 5's "+
-					"reference_lag result")
+			fatalCount, o := run.fatalCount, run.o
+			// Each queue reports epochs 5 and 7 once, and processes them in
+			// that order, so receiving both of a queue's results proves it
+			// did not stop on epoch 5. The account queue is the second
+			// reporter only when accounts are enabled. Results are emitted
+			// after the check's commit, so the cache reads below need no
+			// polling.
+			wantResults := []uint64{5, 7}
 			if accounts {
-				// The account queue sorts 5 before 7, so an account phase
-				// for epoch 7 proves that queue did not stop on epoch 5.
-				testutil.WaitForCondition(t, func() bool {
-					statuses, err := o.cache.GetStatusSummary("preview")
-					if err != nil {
-						return false
+				wantResults = []uint64{5, 5, 7, 7}
+			}
+			gotResults := make([]uint64, 0, len(wantResults))
+			for range wantResults {
+				gotResults = append(gotResults, run.awaitResult(t).Epoch)
+			}
+			require.ElementsMatch(t, wantResults, gotResults)
+			if accounts {
+				statuses, err := o.cache.GetStatusSummary("preview")
+				require.NoError(t, err)
+				var accountPhase7 bool
+				for _, s := range statuses {
+					if s.Epoch == 7 && s.AccountStatus != "" {
+						accountPhase7 = true
 					}
-					for _, s := range statuses {
-						if s.Epoch == 7 && s.AccountStatus != "" {
-							return true
-						}
-					}
-					return false
-				}, 5*time.Second, "account queue must still validate epoch 7")
+				}
+				require.True(
+					t,
+					accountPhase7,
+					"account queue must still validate epoch 7",
+				)
 			}
 
 			statuses, err := o.cache.GetStatusSummary("preview")
@@ -1143,18 +1236,59 @@ func TestObserverStrictModeDoesNotFatalOnReferenceLagOnly(t *testing.T) {
 func TestObserverStrictModeFatalsOnDBMissingPastGrace(t *testing.T) {
 	t.Parallel()
 
-	fatalCount, o := runStrictUnseededEpoch5(t, 0, false)
-	testutil.WaitForCondition(t, func() bool {
-		return fatalCount.Load() == 1
-	}, 5*time.Second,
+	run := runStrictUnseededEpoch5(t, 0, false)
+	o, fatalCount := run.o, run.fatalCount
+	// No result is awaited because the fatal call is the event under test.
+	testutil.RequireReceive(
+		t,
+		run.fatal,
+		testutil.AsyncWait,
 		"strict mode must call FatalFunc on dingo_db_missing past the "+
-			"grace window")
+			"grace window",
+	)
+	require.Equal(
+		t,
+		int32(1),
+		fatalCount.Load(),
+		"strict mode must call FatalFunc on dingo_db_missing past the "+
+			"grace window",
+	)
 
 	mismatches, err := o.cache.GetMismatches("preview", 5, "")
 	require.NoError(t, err)
 	require.NotEmpty(t, mismatches)
 	for _, m := range mismatches {
 		require.Equal(t, CategoryDBMissing, m.Category, "field %s", m.Field)
+	}
+}
+
+// strictRun is a started strict observer from runStrictUnseededEpoch5 together
+// with the events it reports, so a test can block on them rather than poll the
+// cache against a deadline.
+type strictRun struct {
+	o          *Observer
+	fatalCount *atomic.Int32
+	// results receives every result the observer emits.
+	results chan *EpochCompareResult
+	// fatal receives once per FatalFunc call.
+	fatal chan error
+}
+
+// awaitResult blocks for the next emitted result. A FatalFunc call fails the
+// test at once, since the queues stop after it and no further result would
+// ever arrive. testutil.AsyncWait only turns a stuck observer into a named
+// failure; the receive is what makes the test pass.
+func (r *strictRun) awaitResult(t *testing.T) *EpochCompareResult {
+	t.Helper()
+	select {
+	case res := <-r.results:
+		return res
+	case err := <-r.fatal:
+		require.FailNow(t, "FatalFunc called", "%v", err)
+		return nil
+	case <-time.After(testutil.AsyncWait):
+		require.FailNow(t, "timeout waiting for an observer result")
+		return nil
 	}
 }
 
@@ -1166,7 +1300,7 @@ func runStrictUnseededEpoch5(
 	t *testing.T,
 	endTimeUnix int64,
 	accountsEnabled bool,
-) (*atomic.Int32, *Observer) {
+) *strictRun {
 	t.Helper()
 
 	db := newTestDatabaseSourceDB(t)
@@ -1185,6 +1319,8 @@ func runStrictUnseededEpoch5(
 	})
 
 	fatalCount := &atomic.Int32{}
+	results := make(chan *EpochCompareResult, 8)
+	fatal := make(chan error, 8)
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -1193,7 +1329,11 @@ func runStrictUnseededEpoch5(
 		Source: source, Strict: true, GraceHours: 24,
 		AccountsEnabled: accountsEnabled,
 		Logger:          slog.New(slog.DiscardHandler),
-		FatalFunc:       func(error) { fatalCount.Add(1) },
+		OnResult:        func(r *EpochCompareResult) { results <- r },
+		FatalFunc: func(err error) {
+			fatalCount.Add(1)
+			fatal <- err
+		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
@@ -1208,7 +1348,7 @@ func runStrictUnseededEpoch5(
 	seedDingoEpochAggregate(t, source, 7, 2_000_000, 11, 21, 31)
 	publishEpochTransition(eb, 5)
 	publishEpochTransition(eb, 7)
-	return fatalCount, o
+	return &strictRun{o: o, fatalCount: fatalCount, results: results, fatal: fatal}
 }
 
 // TestObserverCancellationStopsPromptly confirms cancelling the context
@@ -1241,13 +1381,13 @@ func TestObserverCancellationStopsPromptly(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"run() must exit promptly after ctx cancellation",
 	)
 
 	stopCtx, stopCancel := context.WithTimeout(
 		context.Background(),
-		2*time.Second,
+		testutil.AsyncWait,
 	)
 	defer stopCancel()
 	require.NoError(t, o.Stop(stopCtx))
@@ -1459,7 +1599,7 @@ func TestObserverStartSeedsBacklogForMissingAccountCoverage(t *testing.T) {
 		result = testutil.RequireReceive(
 			t,
 			results,
-			5*time.Second,
+			testutil.AsyncWait,
 			"epoch 5 should be picked up from Start's backlog purely due to missing account coverage",
 		)
 		if result.CoversScope(ScopeAccount) {
@@ -1685,6 +1825,7 @@ func TestObserverBackfillsParamsForAPreExistingCache(t *testing.T) {
 	}
 	require.NoError(t, cache.Close())
 
+	feed := newResultFeed()
 	db := newTestDatabaseSourceDB(t)
 	source, err := NewDatabaseSource(db)
 	require.NoError(t, err)
@@ -1702,22 +1843,18 @@ func TestObserverBackfillsParamsForAPreExistingCache(t *testing.T) {
 		Logger:                slog.New(slog.DiscardHandler),
 		FetchRetryAttempts:    2,
 		FetchRetryDelay:       time.Millisecond,
+		OnResult:              feed.onResult,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
 
 	require.NoError(t, o.Start(context.Background()))
 
-	require.Eventually(t, func() bool {
-		reopened, err := openTestCache(cachePath, slog.New(slog.DiscardHandler))
-		if err != nil {
-			return false
-		}
-		defer reopened.Close() //nolint:errcheck
-		got, err := reopened.GetEpochParams(network, epoch)
-		return err == nil && got != nil
-	}, 10*time.Second, 10*time.Millisecond,
-		"Start must queue the epoch whose parameter row is missing")
+	feed.await(t, "Start must queue the epoch whose parameter row is missing",
+		func(r *EpochCompareResult) bool { return r.Epoch == epoch })
+	got, err := o.cache.GetEpochParams(network, epoch)
+	require.NoError(t, err)
+	require.NotNil(t, got, "the backfilled epoch must gain a parameter row")
 
 	require.Equal(t, int32(1), paramsCalls.Load(),
 		"exactly the one epoch missing a parameter row is backfilled; the "+
@@ -1758,7 +1895,8 @@ func TestObserverAggregateCheckDoesNotWaitForSlowAccountFetch(t *testing.T) {
 	require.NoError(t, err)
 
 	blockAccountFetch := make(chan struct{})
-	var accountFetchStarted atomic.Bool
+	accountFetchStarted := make(chan struct{})
+	var accountFetchStartedOnce sync.Once
 
 	srv := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
@@ -1782,7 +1920,9 @@ func TestObserverAggregateCheckDoesNotWaitForSlowAccountFetch(t *testing.T) {
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				if body.EpochNo == slowEpoch {
-					accountFetchStarted.Store(true)
+					accountFetchStartedOnce.Do(
+						func() { close(accountFetchStarted) },
+					)
 					select {
 					case <-blockAccountFetch:
 					case <-r.Context().Done():
@@ -1838,9 +1978,7 @@ func TestObserverAggregateCheckDoesNotWaitForSlowAccountFetch(t *testing.T) {
 	// for in-flight handlers to return.
 	t.Cleanup(func() { close(blockAccountFetch) })
 
-	var fatalCount atomic.Int32
-	var fatalErr error
-	var mu sync.Mutex
+	fatal := newFatalSignal()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -1853,12 +1991,7 @@ func TestObserverAggregateCheckDoesNotWaitForSlowAccountFetch(t *testing.T) {
 		Logger:                slog.New(slog.DiscardHandler),
 		FetchRetryAttempts:    3,
 		FetchRetryDelay:       5 * time.Millisecond,
-		FatalFunc: func(err error) {
-			fatalCount.Add(1)
-			mu.Lock()
-			fatalErr = err
-			mu.Unlock()
-		},
+		FatalFunc:             fatal.fire,
 	})
 	require.NoError(t, err)
 	// Registered last (LIFO: runs before both cleanups above), which is safe
@@ -1884,19 +2017,16 @@ func TestObserverAggregateCheckDoesNotWaitForSlowAccountFetch(t *testing.T) {
 	publishEpochTransition(eb, slowEpoch)
 	publishEpochTransition(eb, mismatchEpoch)
 
-	testutil.WaitForCondition(t, func() bool {
-		return accountFetchStarted.Load()
-	}, 5*time.Second, "epoch 5's account fetch should have started and blocked")
+	testutil.RequireReceive(
+		t, accountFetchStarted, testutil.AsyncWait,
+		"epoch 5's account fetch should have started and blocked",
+	)
 
-	testutil.WaitForCondition(t, func() bool {
-		return fatalCount.Load() >= 1
-	}, 5*time.Second,
+	require.Error(t, fatal.await(
+		t,
 		"the fast aggregate check must detect epoch 6's mismatch and fire "+
 			"FatalFunc without waiting for epoch 5's still-blocked account fetch",
-	)
-	mu.Lock()
-	require.Error(t, fatalErr)
-	mu.Unlock()
+	))
 }
 
 // TestObserverSeedBacklogQueuesUncachedEpochsForAccountCheck pins the half of
@@ -1950,6 +2080,27 @@ func TestObserverSeedBacklogQueuesUncachedEpochsForAccountCheck(t *testing.T) {
 			"it for")
 }
 
+// queueEntrySource closes bothEntered once, after armed, two queues have each
+// finished their retention read for an epoch. That read is the last source
+// access before a queue calls fetchIfNeeded, so the window between the signal
+// and joining the shared fetch is a few instructions wide.
+type queueEntrySource struct {
+	*DatabaseSource
+	armed       atomic.Bool
+	calls       atomic.Int32
+	bothEntered chan struct{}
+}
+
+func (s *queueEntrySource) RewardStateRetainedFrom(
+	ctx context.Context,
+) (uint64, bool, error) {
+	epoch, bounded, err := s.DatabaseSource.RewardStateRetainedFrom(ctx)
+	if s.armed.Load() && s.calls.Add(1) == 2 {
+		close(s.bothEntered)
+	}
+	return epoch, bounded, err
+}
+
 // TestObserverFetchesAggregateReferenceOncePerEpochAcrossQueues pins the
 // Koios request cost of the queue split. Both queues need the same
 // pool/epoch-aggregate reference rows for an epoch, and both are woken by the
@@ -1959,17 +2110,23 @@ func TestObserverSeedBacklogQueuesUncachedEpochsForAccountCheck(t *testing.T) {
 // enabled. Koios quota is a bounded daily budget this observer is explicitly
 // designed around, so the second fetch must collapse into the first.
 //
-// /pool_list sleeps to hold the first fetch open long enough for the second
-// queue to reach the same epoch, which is what makes the doubled-cost failure
-// deterministic rather than timing-dependent.
+// /pool_list and /pool_updates are held open until both queues have entered
+// the epoch (each starts it with one retention read, see prunedEpochResult),
+// so the second queue is at the shared fetch while the first is still inside
+// it. Releasing on that event, not after a delay, keeps
+// the doubled-cost failure from depending on how fast either queue runs.
 func TestObserverFetchesAggregateReferenceOncePerEpochAcrossQueues(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	db := newTestDatabaseSourceDB(t)
-	source, err := NewDatabaseSource(db)
+	base, err := NewDatabaseSource(db)
 	require.NoError(t, err)
+	source := &queueEntrySource{
+		DatabaseSource: base,
+		bothEntered:    make(chan struct{}),
+	}
 
 	var mu sync.Mutex
 	counts := map[string]int{}
@@ -1991,7 +2148,11 @@ func TestObserverFetchesAggregateReferenceOncePerEpochAcrossQueues(
 			case "/tip":
 				_, _ = w.Write([]byte(`[{"epoch_no":999999}]`))
 			case "/pool_list", "/pool_updates":
-				time.Sleep(250 * time.Millisecond)
+				select {
+				case <-source.bothEntered:
+				case <-r.Context().Done():
+					return
+				}
 				_, _ = w.Write([]byte(`[]`))
 			case "/account_list", "/account_reward_history":
 				_, _ = w.Write([]byte(`[]`))
@@ -2025,7 +2186,7 @@ func TestObserverFetchesAggregateReferenceOncePerEpochAcrossQueues(
 	))
 	t.Cleanup(srv.Close)
 
-	var results atomic.Int32
+	feed := newResultFeed()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -2037,7 +2198,7 @@ func TestObserverFetchesAggregateReferenceOncePerEpochAcrossQueues(
 		Logger:                slog.New(slog.DiscardHandler),
 		FetchRetryAttempts:    3,
 		FetchRetryDelay:       5 * time.Millisecond,
-		OnResult:              func(*EpochCompareResult) { results.Add(1) },
+		OnResult:              feed.onResult,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
@@ -2052,14 +2213,16 @@ func TestObserverFetchesAggregateReferenceOncePerEpochAcrossQueues(
 		event.EpochTransitionEventType,
 		o.HandleEpochTransitionEvent,
 	)
-	seedDingoEpochAggregate(t, source, 5, 1_000_000, 10, 20, 30)
+	seedDingoEpochAggregate(t, base, 5, 1_000_000, 10, 20, 30)
+	source.armed.Store(true)
 	publishEpochTransition(eb, 5)
 
 	// One result from each queue: both have finished the epoch, so no further
 	// fetch can arrive after this point.
-	testutil.WaitForCondition(t, func() bool {
-		return results.Load() >= 2
-	}, 30*time.Second, "both queues should report a result for epoch 5")
+	for range 2 {
+		feed.await(t, "both queues should report a result for epoch 5",
+			func(*EpochCompareResult) bool { return true })
+	}
 
 	require.Equal(t, 1, countOf("/epoch_info"),
 		"the aggregate reference fetch must be issued once per epoch, not "+
@@ -2122,8 +2285,8 @@ func TestObserverFailureReportsSignificantMismatchCount(t *testing.T) {
 	})
 
 	var mu sync.Mutex
-	var fatalErr error
 	var results []EpochCompareResult
+	fatal := newFatalSignal()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -2139,11 +2302,7 @@ func TestObserverFailureReportsSignificantMismatchCount(t *testing.T) {
 			results = append(results, *r)
 			mu.Unlock()
 		},
-		FatalFunc: func(err error) {
-			mu.Lock()
-			fatalErr = err
-			mu.Unlock()
-		},
+		FatalFunc: fatal.fire,
 	})
 	require.NoError(t, err)
 	defer func() { _ = o.Stop(context.Background()) }()
@@ -2169,14 +2328,9 @@ func TestObserverFailureReportsSignificantMismatchCount(t *testing.T) {
 
 	publishEpochTransition(eb, koiosEpoch)
 
-	testutil.WaitForCondition(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return fatalErr != nil
-	}, 5*time.Second, "strict mode must report the epoch failure")
+	err = fatal.await(t, "strict mode must report the epoch failure")
 
 	mu.Lock()
-	err = fatalErr
 	got := slices.Clone(results)
 	mu.Unlock()
 
@@ -2506,11 +2660,14 @@ func TestObserverStrictModeSurvivesDailyQuotaExhaustion(t *testing.T) {
 
 			var quotaExhausted atomic.Bool
 			quotaExhausted.Store(true)
-			var quotaHits atomic.Int32
+			quotaHits := make(chan struct{}, 64)
 			srv := httptest.NewServer(http.HandlerFunc(
 				func(w http.ResponseWriter, r *http.Request) {
 					if quotaExhausted.Load() && r.URL.Path != "/tip" {
-						quotaHits.Add(1)
+						select {
+						case quotaHits <- struct{}{}:
+						default:
+						}
 						w.WriteHeader(http.StatusTooManyRequests)
 						_, _ = w.Write([]byte(
 							`{"message":"Exceeded Tier Limit, count was 5021"}`,
@@ -2522,7 +2679,8 @@ func TestObserverStrictModeSurvivesDailyQuotaExhaustion(t *testing.T) {
 			))
 			t.Cleanup(srv.Close)
 
-			fatalCount := &atomic.Int32{}
+			fatal := newFatalSignal()
+			feed := newResultFeed()
 			o, err := NewObserver(ObserverConfig{
 				BaseURL:               srv.URL,
 				AllowInsecureHTTP:     true,
@@ -2536,7 +2694,8 @@ func TestObserverStrictModeSurvivesDailyQuotaExhaustion(t *testing.T) {
 				FetchRetryAttempts:    1,
 				FetchRetryDelay:       5 * time.Millisecond,
 				ErrorRetryDelay:       20 * time.Millisecond,
-				FatalFunc:             func(error) { fatalCount.Add(1) },
+				FatalFunc:             fatal.fire,
+				OnResult:              feed.onResult,
 			})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = o.Stop(context.Background()) })
@@ -2551,30 +2710,10 @@ func TestObserverStrictModeSurvivesDailyQuotaExhaustion(t *testing.T) {
 			seedDingoEpochAggregate(t, source, 7, 2_000_000, 11, 21, 31)
 			publishEpochTransition(eb, 7)
 
-			testutil.WaitForCondition(t, func() bool {
-				return quotaHits.Load() >= 2 || fatalCount.Load() > 0
-			}, 5*time.Second, "observer must retry after the quota error")
-			require.Equal(
-				t,
-				int32(0),
-				fatalCount.Load(),
-				"quota exhaustion must not call FatalFunc in strict mode",
+			awaitQuotaRetryThenPass(
+				t, o, feed, fatal, quotaHits, &quotaExhausted, 7,
+				"observer must retry after the quota error",
 			)
-
-			quotaExhausted.Store(false)
-			testutil.WaitForCondition(t, func() bool {
-				statuses, err := o.cache.GetStatusSummary("preview")
-				if err != nil {
-					return false
-				}
-				for _, s := range statuses {
-					if s.Epoch == 7 && s.Status == StatusPass {
-						return true
-					}
-				}
-				return false
-			}, 10*time.Second, "epoch 7 must validate once the quota is released")
-			require.Equal(t, int32(0), fatalCount.Load())
 		})
 	}
 }
@@ -2600,7 +2739,7 @@ func TestObserverStrictModeSurvivesTxInfoQuotaExhaustion(t *testing.T) {
 
 	var quotaExhausted atomic.Bool
 	quotaExhausted.Store(true)
-	var quotaHits atomic.Int32
+	quotaHits := make(chan struct{}, 64)
 	srv := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/tx_info" {
@@ -2608,7 +2747,10 @@ func TestObserverStrictModeSurvivesTxInfoQuotaExhaustion(t *testing.T) {
 				return
 			}
 			if quotaExhausted.Load() {
-				quotaHits.Add(1)
+				select {
+				case quotaHits <- struct{}{}:
+				default:
+				}
 				w.WriteHeader(http.StatusTooManyRequests)
 				_, _ = w.Write([]byte(
 					`{"message":"Exceeded Tier Limit, count was 5021"}`,
@@ -2621,7 +2763,8 @@ func TestObserverStrictModeSurvivesTxInfoQuotaExhaustion(t *testing.T) {
 	))
 	t.Cleanup(srv.Close)
 
-	fatalCount := &atomic.Int32{}
+	fatal := newFatalSignal()
+	feed := newResultFeed()
 	o, err := NewObserver(ObserverConfig{
 		BaseURL:               srv.URL,
 		AllowInsecureHTTP:     true,
@@ -2637,7 +2780,8 @@ func TestObserverStrictModeSurvivesTxInfoQuotaExhaustion(t *testing.T) {
 		FetchRetryAttempts: 1,
 		FetchRetryDelay:    5 * time.Millisecond,
 		ErrorRetryDelay:    20 * time.Millisecond,
-		FatalFunc:          func(error) { fatalCount.Add(1) },
+		FatalFunc:          fatal.fire,
+		OnResult:           feed.onResult,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
@@ -2652,30 +2796,10 @@ func TestObserverStrictModeSurvivesTxInfoQuotaExhaustion(t *testing.T) {
 	seedDingoEpochAggregate(t, base, 7, 2_000_000, 11, 21, 31)
 	publishEpochTransition(eb, 7)
 
-	testutil.WaitForCondition(t, func() bool {
-		return quotaHits.Load() >= 2 || fatalCount.Load() > 0
-	}, 5*time.Second, "observer must retry after the tx_info quota error")
-	require.Equal(
-		t,
-		int32(0),
-		fatalCount.Load(),
-		"tx_info quota exhaustion must not call FatalFunc in strict mode",
+	awaitQuotaRetryThenPass(
+		t, o, feed, fatal, quotaHits, &quotaExhausted, 7,
+		"observer must retry after the tx_info quota error",
 	)
-
-	quotaExhausted.Store(false)
-	testutil.WaitForCondition(t, func() bool {
-		statuses, err := o.cache.GetStatusSummary("preview")
-		if err != nil {
-			return false
-		}
-		for _, s := range statuses {
-			if s.Epoch == 7 && s.Status == StatusPass {
-				return true
-			}
-		}
-		return false
-	}, 10*time.Second, "epoch 7 must validate once the quota is released")
-	require.Equal(t, int32(0), fatalCount.Load())
 }
 
 // TestObserverReportErrorQuotaStaysFatalWhenPersistFails pins that the quota

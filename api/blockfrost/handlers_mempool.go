@@ -112,7 +112,7 @@ func (b *Blockfrost) handleMempoolTransaction(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	hash, ok := parseTransactionHashOrWriteError(w, r)
+	hash, ok := parseMempoolHashOrWriteError(w, r)
 	if !ok {
 		return
 	}

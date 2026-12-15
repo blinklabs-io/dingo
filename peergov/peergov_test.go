@@ -8393,6 +8393,182 @@ func TestHandleInboundConnection_DuplexMarksEverConnected(t *testing.T) {
 		"inbound duplex connection must count as prior successful connectivity")
 }
 
+// inboundReplaceFixture is a governor whose connection manager holds an
+// outbound connection to a topology peer and a full-duplex inbound
+// connection from the same address, as when a cardano-node relay dials back
+// from its listening port while this node's dial to it is open.
+type inboundReplaceFixture struct {
+	pg         *PeerGovernor
+	connMgr    *connmanager.ConnectionManager
+	closed     chan ouroboros.ConnectionId
+	outbound   *ouroboros.Connection
+	outboundId ouroboros.ConnectionId
+	inbound    *ouroboros.Connection
+	inboundId  ouroboros.ConnectionId
+	arrival    event.Event
+}
+
+func newInboundReplaceFixture(t *testing.T) *inboundReplaceFixture {
+	t.Helper()
+	peerAddr := &net.TCPAddr{IP: net.ParseIP("44.0.2.1"), Port: 3001}
+	f := &inboundReplaceFixture{
+		closed: make(chan ouroboros.ConnectionId, 2),
+		outboundId: ouroboros.ConnectionId{
+			LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40123},
+			RemoteAddr: peerAddr,
+		},
+		inboundId: ouroboros.ConnectionId{
+			LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+			RemoteAddr: peerAddr,
+		},
+	}
+	f.connMgr = connmanager.NewConnectionManager(
+		connmanager.ConnectionManagerConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			ConnClosedFunc: func(
+				connId ouroboros.ConnectionId,
+				_ bool,
+				_ error,
+			) {
+				f.closed <- connId
+			},
+		},
+	)
+	t.Cleanup(func() { _ = f.connMgr.Stop(context.Background()) })
+	// This node is the client end of the outbound pair and the server
+	// end of the inbound pair.
+	_, f.outbound = newGovernorTestConnectionPair(t, ouroboros.ConnectionId{
+		LocalAddr:  f.outboundId.RemoteAddr,
+		RemoteAddr: f.outboundId.LocalAddr,
+	})
+	require.True(t, sameConnectionId(f.outbound.Id(), f.outboundId))
+	f.inbound, _ = newGovernorTestConnectionPair(t, f.inboundId)
+	require.True(t, f.connMgr.AddConnection(
+		f.outbound, false, peerAddr.String(),
+	))
+	require.True(t, f.connMgr.AddConnection(
+		f.inbound, true, peerAddr.String(),
+	))
+	bus := newMockEventBus()
+	t.Cleanup(bus.Close)
+	f.pg = NewPeerGovernor(PeerGovernorConfig{
+		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus:     bus,
+		PromRegistry: prometheus.NewRegistry(),
+		ConnManager:  f.connMgr,
+	})
+	normalized := connmanager.NormalizePeerAddr(peerAddr.String())
+	seedTopologyPeer(
+		f.pg, peerAddr.String(), normalized, "group-0",
+		PeerSourceTopologyLocalRoot,
+	)
+	f.arrival = event.Event{
+		Type: connmanager.InboundConnectionEventType,
+		Data: connmanager.InboundConnectionEvent{
+			ConnectionId:         f.inboundId,
+			LocalAddr:            f.inboundId.LocalAddr,
+			RemoteAddr:           f.inboundId.RemoteAddr,
+			NormalizedRemoteAddr: normalized,
+			IsDuplex:             true,
+		},
+	}
+	return f
+}
+
+func muxerStopped(conn *ouroboros.Connection) bool {
+	select {
+	case <-conn.Muxer().DoneChan():
+		return true
+	default:
+		return false
+	}
+}
+
+// A full-duplex inbound arrival from a peer that already holds a
+// client-capable outbound connection takes the peer over. The outbound
+// connection must be closed and leave the connection manager: no peer holds
+// it any more, so nothing else would ever close it, and its client
+// mini-protocols would keep running.
+func TestHandleInboundConnection_DuplexClosesReplacedOutbound(t *testing.T) {
+	t.Parallel()
+	f := newInboundReplaceFixture(t)
+	f.pg.mu.Lock()
+	f.pg.attachOutboundConnLocked(f.pg.peers[0], f.outbound, time.Now())
+	f.pg.mu.Unlock()
+
+	f.pg.handleInboundConnectionEvent(f.arrival)
+
+	peers := f.pg.GetPeers()
+	require.Len(t, peers, 1)
+	require.NotNil(t, peers[0].Connection)
+	require.True(t, sameConnectionId(peers[0].Connection.Id, f.inboundId),
+		"the duplex inbound connection must take over the peer")
+	// The close runs before the handler returns.
+	require.True(t, muxerStopped(f.outbound),
+		"the replaced outbound connection must be closed")
+	select {
+	case id := <-f.closed:
+		require.True(t, sameConnectionId(id, f.outboundId),
+			"only the replaced outbound connection may close")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced outbound connection never left the connection manager")
+	}
+	assert.Nil(t, f.connMgr.GetConnectionById(f.outboundId))
+	assert.Same(t, f.inbound, f.connMgr.GetConnectionById(f.inboundId))
+	assert.False(t, muxerStopped(f.inbound))
+}
+
+// Controls for the close above: a repeated arrival for the connection the
+// peer already holds, and an arrival on a peer that holds no connection,
+// close nothing.
+func TestHandleInboundConnection_DuplexClosesNothingWithoutReplacement(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		prior func(f *inboundReplaceFixture)
+	}{
+		{
+			name: "same connection id",
+			prior: func(f *inboundReplaceFixture) {
+				f.pg.peers[0].setConnection(f.inbound, false)
+			},
+		},
+		{
+			name:  "no prior connection",
+			prior: func(*inboundReplaceFixture) {},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newInboundReplaceFixture(t)
+			f.pg.mu.Lock()
+			tc.prior(f)
+			f.pg.mu.Unlock()
+
+			f.pg.handleInboundConnectionEvent(f.arrival)
+
+			peers := f.pg.GetPeers()
+			require.Len(t, peers, 1)
+			require.NotNil(t, peers[0].Connection)
+			require.True(t,
+				sameConnectionId(peers[0].Connection.Id, f.inboundId))
+			assert.False(t, muxerStopped(f.inbound))
+			assert.False(t, muxerStopped(f.outbound))
+			assert.Same(t, f.inbound, f.connMgr.GetConnectionById(f.inboundId))
+			assert.Same(t, f.outbound,
+				f.connMgr.GetConnectionById(f.outboundId))
+			select {
+			case id := <-f.closed:
+				t.Fatalf("connection %s closed", id.String())
+			default:
+			}
+		})
+	}
+}
+
 func TestCensusInboundCounts_DuplexRequiresLiveConnection(t *testing.T) {
 	t.Parallel()
 

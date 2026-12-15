@@ -556,6 +556,17 @@ func (e *Engine) chunkedStakeRewardApplication(
 // recheckRoundEligibility re-reads registration for the credentials whose
 // outputs' Spendable flags may be stale, persists every corrected output and
 // pool output, and returns the corrected effective and unspendable totals.
+// emptyRoundZeroLeader reports a zero leader row of a round with nothing to
+// distribute: such a round has no pool outputs, and the row's flag moves no
+// total. In any other round a row without its pool output is corrupt.
+func emptyRoundZeroLeader(
+	output *models.RewardAccountOutput,
+	poolOutputs int,
+) bool {
+	return poolOutputs == 0 && output.Amount == 0 &&
+		rewards.RewardType(output.RewardType) == rewards.RewardTypeLeader
+}
+
 func (e *Engine) recheckRoundEligibility(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -653,6 +664,11 @@ func (e *Engine) recheckRoundEligibility(
 			}
 			amount := uint64(output.Amount)
 			pool := poolByKey[string(output.PoolKeyHash)]
+			if pool == nil && emptyRoundZeroLeader(output, len(poolByKey)) {
+				output.Spendable = spendable
+				changedOutputs = append(changedOutputs, output)
+				continue
+			}
 			if pool == nil {
 				return 0, 0, fmt.Errorf(
 					"reward output for pool %x has no pool output",
@@ -1076,8 +1092,10 @@ func (e *Engine) CalculateStakeRewardApplication(
 	warmGenesis := genesisConfig != nil &&
 		genesisConfig.TestShelleyHardForkAtEpoch != nil &&
 		*genesisConfig.TestShelleyHardForkAtEpoch == 0
+	zeroLeaders := zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)
 	if epochs.Bootstrap && !warmGenesis {
 		SuppressBootstrapStakeRewards(result)
+		zeroLeaders = nil
 	}
 
 	poolOutputs := rewardPoolOutputs(
@@ -1090,7 +1108,7 @@ func (e *Engine) CalculateStakeRewardApplication(
 		rewardSnapshotEpoch,
 		capturedSlot,
 		boundarySlot,
-		result.AccountRewards,
+		append(result.AccountRewards, zeroLeaders...),
 	)
 	cursor := RewardPrecomputeCursor{
 		FormatVersion: rewardPrecomputeCursorFormatVersion,
@@ -2087,6 +2105,9 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 		poolKey := string(output.PoolKeyHash)
 		poolOutput, ok := poolOutputByKey[poolKey]
 		if !ok {
+			if emptyRoundZeroLeader(output, len(poolOutputs)) {
+				continue
+			}
 			return false
 		}
 		switch reward.Type {
@@ -2373,8 +2394,15 @@ func PrecomputedRewardOutputsComplete(
 			return false, nil
 		}
 		seenAccountOutputs[identityKey] = struct{}{}
+		if emptyRoundZeroLeader(output, len(poolOutputs)) {
+			continue
+		}
 		amount := uint64(output.Amount)
-		if amount == 0 {
+		// zeroLeaderRewards keeps a pool's zero leader reward as a row;
+		// PrecomputedRewardAccountAmountsMatchInputs ties it to the pool's
+		// stored leader reward. A zero member reward is never kept.
+		if amount == 0 &&
+			rewards.RewardType(output.RewardType) != rewards.RewardTypeLeader {
 			return false, nil
 		}
 		poolKey := string(output.PoolKeyHash)
@@ -4773,6 +4801,57 @@ func rewardAccountOutputs(
 			Spendable:     reward.Spendable,
 			CapturedSlot:  capturedSlot,
 			BoundarySlot:  boundarySlot,
+		})
+	}
+	return ret
+}
+
+// zeroLeaderRewards returns a zero-amount leader reward for every pool that
+// made a block but earned its reward account nothing, as when its pledge is
+// not met. The ledger (mkPoolRewardInfo) records a leader reward for every
+// pool with a block whatever its amount, and the account reward history lists
+// it, but the calculator drops it because it moves no lovelace. Saved as an
+// output it changes no balance or total: every credit and total adds its
+// amount. The prefilter and spendability decide it as they do a positive
+// leader reward. Before Allegra a credential keeps one reward chosen across
+// pools, and a zero candidate could displace the one Calculate chose, so
+// those rounds keep no zero rows. A pool owed a negative leader reward is
+// not given one either: its reward is not zero.
+//
+// Empty poolRewards means a round with nothing to distribute (no available
+// rewards, active stake or circulation), for which the calculator returns no
+// per-pool results. The ledger has no such shortcut: with a zero pot, zero
+// sigma or zero apparent performance it still builds every block-producing
+// pool's reward info, with a leader reward of zero, so every such pool gets
+// a row here.
+func zeroLeaderRewards(
+	pools []rewards.Pool,
+	poolRewards []rewards.PoolReward,
+	params rewards.Parameters,
+) []rewards.AccountReward {
+	if !params.SupportsPerPoolMemberRewards() {
+		return nil
+	}
+	byPool := make(map[rewards.PoolID]rewards.PoolReward, len(poolRewards))
+	for _, poolReward := range poolRewards {
+		byPool[poolReward.PoolID] = poolReward
+	}
+	var ret []rewards.AccountReward
+	for _, pool := range pools {
+		poolReward, ok := byPool[pool.ID]
+		if (!ok && len(poolRewards) != 0) || pool.BlocksProduced == 0 ||
+			poolReward.LeaderReward != 0 ||
+			poolReward.LeaderRewardDeficit != 0 {
+			continue
+		}
+		if params.RequiresRewardPrefilter() && !pool.RewardAccountRegistered {
+			continue
+		}
+		ret = append(ret, rewards.AccountReward{
+			Credential: pool.RewardAccount,
+			PoolID:     pool.ID,
+			Type:       rewards.RewardTypeLeader,
+			Spendable:  pool.RewardAccountEligible,
 		})
 	}
 	return ret

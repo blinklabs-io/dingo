@@ -119,6 +119,10 @@ var (
 // Reasons recorded by dingo_metrics_leios_votes_not_emitted_total. They
 // partition every path on which this node declines to emit its own vote for
 // an announcement it has both observed and acquired the endorser block for.
+// An announcement armed while its vote window was open, and that no emission
+// attempt decided by the window's end -- its endorser block has no
+// validation result -- is counted once when the window ends, as
+// not_validated unless an earlier check applies (see voteWindowRecord).
 //
 // The reason is first-match in the order the checks run, not the full set of
 // reasons that apply, and the order is chosen by cost: the cheap local checks
@@ -149,8 +153,15 @@ const (
 	// voteNotEmittedRbEquivocation: the announcing pool issued two RB
 	// headers for the slot.
 	voteNotEmittedRbEquivocation = "rb_equivocation"
-	// voteNotEmittedValidationDeadline: EB validation missed the vote deadline.
+	// voteNotEmittedValidationDeadline: EB validation finished, but after
+	// the vote deadline.
 	voteNotEmittedValidationDeadline = "validation_deadline"
+	// voteNotEmittedNotValidated: the vote window ended with no validation
+	// result for the EB -- it was not acquired, its validation was
+	// cancelled, found its parent unavailable or superseded, or it
+	// validated as invalid, which the validator does not report to this
+	// manager.
+	voteNotEmittedNotValidated = "not_validated"
 	// voteNotEmittedTooLate: the EB validated in time, but the vote deadline
 	// passed before this node could sign and commit its vote.
 	voteNotEmittedTooLate = "too_late"
@@ -178,7 +189,8 @@ const (
 	// (dedup or equivocation guard).
 	voteNotEmittedNotInserted = "not_inserted"
 	// voteNotEmittedSuperseded: the announcement was rolled back, or the
-	// manager stopped, between the decision to vote and its commit.
+	// manager stopped, between the decision to vote and its commit, or the
+	// announcement was rolled back before its window ended undecided.
 	voteNotEmittedSuperseded = "superseded"
 )
 
@@ -194,6 +206,7 @@ var voteNotEmittedReasons = []string{
 	voteNotEmittedLateHeader,
 	voteNotEmittedRbEquivocation,
 	voteNotEmittedValidationDeadline,
+	voteNotEmittedNotValidated,
 	voteNotEmittedTooLate,
 	voteNotEmittedNotLatestRb,
 	voteNotEmittedTimingUnavailable,
@@ -578,7 +591,11 @@ type VoteManager struct {
 	// scheduledVotes holds the timer of each announcement waiting for its
 	// vote window to open, guarded by mu. A timer fires at most once, and
 	// only while its entry is still present, so stopping clears the map.
-	scheduledVotes            map[lcommon.Blake2b256]scheduledVote
+	scheduledVotes map[lcommon.Blake2b256]scheduledVote
+	// voteWindows holds the window-end accounting of each announcement armed
+	// while its vote window was open, guarded by mu; see voteWindowRecord.
+	// Bounded by voteWindowMaxEntries and pruned with voteStoreTTL.
+	voteWindows               map[lcommon.Blake2b256]*voteWindowRecord
 	nextVoteTimer             uint64
 	voteVerificationBudget    *ratewindow.FixedWindow
 	voteVerificationsInFlight map[lcommon.LeiosVoteId]lcommon.Blake2b256
@@ -738,6 +755,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		keyProofDomain:         cfg.KeyProofDomain,
 		slotProvider:           cfg.SlotProvider,
 		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
+		voteWindows:            make(map[lcommon.Blake2b256]*voteWindowRecord),
 		certifyByDeadlineSlots: certifyByDeadlineSlots,
 		committees:             make(map[uint64]*epochEntry),
 		committeeInFlight:      make(map[uint64]*committeeComputation),
@@ -851,6 +869,7 @@ func (m *VoteManager) stopLocked() {
 		v.timer.Stop()
 	}
 	m.scheduledVotes = make(map[lcommon.Blake2b256]scheduledVote)
+	m.stopVoteWindowsLocked()
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
@@ -2451,6 +2470,7 @@ func (m *VoteManager) removePendingAnnouncementLocked(
 
 func (m *VoteManager) prunePrototypeStateLocked(now time.Time) {
 	cutoff := now.Add(-voteStoreTTL)
+	m.pruneVoteWindowsLocked(cutoff)
 	for rbHash, record := range m.announcements {
 		if record.seenAt.Before(cutoff) {
 			m.cancelLocalVoteTimerLocked(rbHash)
@@ -3300,6 +3320,12 @@ func (m *VoteManager) emitPrototypeVoteLocked(
 	record announcementRecord,
 	lifecycle uint64,
 ) {
+	if m.voteWindowCountedAtEnd(rbHash, record) {
+		// The window's end already counted this announcement's reason,
+		// and an attempt after it cannot vote.
+		return
+	}
+	defer m.decideVoteWindow(rbHash, record, lifecycle)
 	plan, ok := m.prepareLocalVote(rbHash, record, lifecycle)
 	if !ok {
 		return
@@ -3706,8 +3732,17 @@ func (m *VoteManager) runScheduledVote(
 	id uint64,
 ) {
 	if !m.takeScheduledVote(rbHash, id) {
-		// Cancelled by Stop, a rollback or pruning after it fired.
+		// Cancelled by Stop, a rollback or pruning after it fired. Hold
+		// localEmissionMu, as closeVoteWindow does, so the window cannot
+		// end between this count and the decision, and count nothing if
+		// it already ended with a counted reason.
+		m.localEmissionMu.Lock()
+		defer m.localEmissionMu.Unlock()
+		if m.voteWindowCountedAtEnd(rbHash, record) {
+			return
+		}
 		m.noteVoteNotEmitted(voteNotEmittedSuperseded)
+		m.decideVoteWindow(rbHash, record, lifecycle)
 		return
 	}
 	m.emitPrototypeVote(rbHash, record, lifecycle)
@@ -3727,9 +3762,10 @@ func (m *VoteManager) takeScheduledVote(rbHash lcommon.Blake2b256, id uint64) bo
 }
 
 // noteVoteNotEmitted counts one declined local vote emission. The reasons
-// partition every early return in emitPrototypeVoteLocked, so the sum of this
-// counter plus dingo_metrics_leios_votes_received_total's locally produced
-// votes accounts for every announcement this node considered voting on.
+// partition every early return in emitPrototypeVoteLocked, and closeVoteWindow
+// counts announcements emission never reached, so the sum of this counter plus
+// dingo_metrics_leios_votes_received_total's locally produced votes accounts
+// for every announcement this node considered voting on.
 func (m *VoteManager) noteVoteNotEmitted(reason string) {
 	if m.metrics == nil {
 		return
@@ -4338,6 +4374,7 @@ func (m *VoteManager) observeIssuedAnnouncement(
 	if arrivedAt.IsZero() {
 		arrivedAt = seenAt
 	}
+	window, windowOpen := m.resolveVoteWindow(slot, epoch, seenAt)
 	record := announcementRecord{
 		slot: slot, epoch: epoch, issuer: issuer, ebHash: ebHash,
 		seenAt: seenAt, arrivedAt: arrivedAt, headerSeq: headerSeq,
@@ -4370,6 +4407,9 @@ func (m *VoteManager) observeIssuedAnnouncement(
 		}
 	}
 	m.announcements[rbHash] = record
+	if windowOpen {
+		m.openVoteWindowLocked(rbHash, record, window)
+	}
 	validated, ok := m.validatedAnnouncements[rbHash]
 	ready := ok && validated.ebHash == ebHash
 	pendingMap := m.removePendingAnnouncementLocked(rbHash)

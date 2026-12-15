@@ -81,7 +81,7 @@ func newHistoryExpiryNonceFixture(
 		prev = hash
 	}
 	for _, slot := range expire {
-		_, err := db.PruneBlock(context.Background(), slot, hashes[slot])
+		_, _, err := db.PruneBlock(context.Background(), slot, hashes[slot])
 		require.NoError(t, err)
 		_, err = database.BlockByPoint(
 			context.Background(), db, ocommon.NewPoint(slot, hashes[slot]),
@@ -175,7 +175,7 @@ func TestEpochLabNonceUsesPrevHashOfExpiredBoundaryBlock(t *testing.T) {
 		require.NoError(t, primary.AddBlock(context.Background(), blk, nil))
 	}
 	for _, blk := range blocks {
-		_, err := db.PruneBlock(
+		_, _, err := db.PruneBlock(
 			context.Background(), blk.SlotNumber(), blk.Hash().Bytes(),
 		)
 		require.NoError(t, err)
@@ -224,7 +224,7 @@ func TestEpochLabNonceExpiredBoundaryBlockWithoutPrevHashFails(t *testing.T) {
 		Number: 1,
 		Type:   conway.BlockTypeConway,
 	}, nil))
-	_, err := db.PruneBlock(context.Background(), 1500, hash)
+	_, _, err := db.PruneBlock(context.Background(), 1500, hash)
 	require.NoError(t, err)
 	ls := &LedgerState{db: db}
 	attachTestLiveSet(t, ls)
@@ -251,7 +251,7 @@ func TestComputeCandidateNonceSkipsExpiredGenesisBlob(t *testing.T) {
 	ctx := context.Background()
 	genesis := bytes.Repeat([]byte{0x41}, 32)
 	require.NoError(t, db.SetGenesisCbor(0, genesis, []byte{0x80}, nil))
-	_, err := db.PruneBlock(ctx, 0, genesis)
+	_, _, err := db.PruneBlock(ctx, 0, genesis)
 	require.NoError(t, err)
 	hash := bytes.Repeat([]byte{0x42}, 32)
 	nonce := bytes.Repeat([]byte{0x43}, 32)

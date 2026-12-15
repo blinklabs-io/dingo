@@ -486,7 +486,7 @@ func TestReportProtocolConstrainedRollbackAtOriginDoesNotAlarm(t *testing.T) {
 // does, keeping the metadata and block index that record chain membership.
 func expirePrimaryChainBlock(t *testing.T, ls *LedgerState, point ocommon.Point) {
 	t.Helper()
-	_, err := ls.db.PruneBlock(context.Background(), point.Slot, point.Hash)
+	_, _, err := ls.db.PruneBlock(context.Background(), point.Slot, point.Hash)
 	require.NoError(t, err)
 	_, err = database.BlockByPoint(context.Background(), ls.db, point)
 	require.ErrorIs(t, err, dbtypes.ErrHistoryExpired)

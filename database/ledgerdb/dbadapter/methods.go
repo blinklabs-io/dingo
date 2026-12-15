@@ -2322,7 +2322,7 @@ func (a Adapter) BlockAtOrAfterIndex(
 	return a.db.BlockAtOrAfterIndex(blockIndex, dbTxn(txn))
 }
 
-func (a Adapter) FirstBlockAtOrAfterSlot(
+func (a Adapter) RetainedFirstBlockAtOrAfterSlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (models.Block, error) {
@@ -2331,7 +2331,7 @@ func (a Adapter) FirstBlockAtOrAfterSlot(
 		t = a.db.BlobTxn(false)
 		defer t.Rollback() //nolint:errcheck
 	}
-	return database.FirstBlockAtOrAfterSlotTxn(t, slot)
+	return database.RetainedFirstBlockAtOrAfterSlotTxn(t, slot)
 }
 
 func (a Adapter) BlockByIndex(

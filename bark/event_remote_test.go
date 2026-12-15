@@ -154,6 +154,36 @@ func TestNewRemoteEventsRejectsBadSources(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestNewRemoteEventsErrorOmitsSourceURL covers a rejected source whose URL
+// carries credentials: the error names the source, not its URL.
+func TestNewRemoteEventsErrorOmitsSourceURL(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	const (
+		user   = "SENTINEL-EVENT-USER"
+		secret = "SENTINEL-EVENT-SECRET"
+	)
+	for name, raw := range map[string]string{
+		"scheme":       "ftp://" + user + ":" + secret + "@host",
+		"schemeless":   user + ":" + secret + "@host/events",
+		"slash in pwd": "ftp://" + user + ":70000/x@host",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewRemoteEvents(RemoteEventsConfig{
+				EventBus: bus, NodeID: "n",
+				Sources: []RemoteEventSource{{Name: "a", URL: raw}},
+			})
+			require.Error(t, err)
+			message := strings.ToLower(err.Error())
+			require.NotContains(t, message, strings.ToLower(user))
+			require.NotContains(t, message, strings.ToLower(secret))
+			require.NotContains(t, message, "70000")
+		})
+	}
+}
+
 // gateTransport counts requests and can refuse them, which holds a
 // reconnecting subscriber off a node while its events pile up.
 type gateTransport struct {

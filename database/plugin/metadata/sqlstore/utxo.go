@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -662,15 +663,14 @@ ORDER BY i.policy_id, i.name`),
 					models.ErrAddressBalanceLimit,
 				)
 			}
-			asset.Amount = amount
+			asset.Amount = new(big.Int).SetUint64(amount)
 			assetIndexes[key] = len(ret.Assets)
 			ret.Assets = append(ret.Assets, asset)
 			continue
 		}
-		if ^uint64(0)-ret.Assets[idx].Amount < amount {
-			return ret, errors.New("asset balance overflow")
-		}
-		ret.Assets[idx].Amount += amount
+		total := ret.Assets[idx].Amount
+		var holding big.Int
+		total.Add(total, holding.SetUint64(amount))
 	}
 	return ret, rows.Err()
 }
@@ -797,15 +797,14 @@ WHERE ` + predicate
 		}
 		idx, ok := assetIndexes[key]
 		if !ok {
-			asset.Amount = amount
+			asset.Amount = new(big.Int).SetUint64(amount)
 			assetIndexes[key] = len(ret.Assets)
 			ret.Assets = append(ret.Assets, asset)
 			continue
 		}
-		if ^uint64(0)-ret.Assets[idx].Amount < amount {
-			return ret, errors.New("asset balance overflow")
-		}
-		ret.Assets[idx].Amount += amount
+		total := ret.Assets[idx].Amount
+		var holding big.Int
+		total.Add(total, holding.SetUint64(amount))
 	}
 	if err := rows.Err(); err != nil {
 		return ret, err

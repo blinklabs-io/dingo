@@ -820,15 +820,21 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 	if f.scan != nil {
 		return f.scan(ctx, q, maxCandidates, maxBytes, visit)
 	}
-	var (
-		utxos []models.Utxo
-		err   error
-	)
-	if f.utxosComplete != nil {
-		utxos, err = f.utxosComplete(ctx, nil)
-	} else {
-		utxos, err = f.UtxosByAddress(ctx, nil)
+	// A scan reads one snapshot: lookups replaced after it is anchored do
+	// not reach it.
+	frozen := *f
+	if f.afterAnchor != nil {
+		f.afterAnchor()
 	}
+	addrs := make([]lcommon.Address, 0, len(q.AddressPatterns))
+	for _, pattern := range q.AddressPatterns {
+		addr, err := lcommon.NewAddressFromBytes(pattern.ExactAddress)
+		if err != nil {
+			return ochainsync.Tip{}, err
+		}
+		addrs = append(addrs, addr)
+	}
+	utxos, err := frozen.UtxosByAddress(ctx, addrs)
 	if err != nil {
 		return ochainsync.Tip{}, err
 	}
@@ -845,7 +851,7 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 			return ochainsync.Tip{}, err
 		}
 	}
-	return f.scanTip, nil
+	return frozen.scanTip, nil
 }
 
 func (f *fakeDatabase) UtxosByAddressAtSlot(
@@ -888,9 +894,11 @@ func (f *fakeDatabase) UtxoBalanceByAddressAtSlot(
 				balance.Assets = append(balance.Assets, models.AssetBalance{
 					PolicyId: asset.PolicyId,
 					Name:     asset.Name,
+					Amount:   new(big.Int),
 				})
 			}
-			balance.Assets[idx].Amount += uint64(asset.Amount)
+			total := balance.Assets[idx].Amount
+			total.Add(total, new(big.Int).SetUint64(uint64(asset.Amount)))
 		}
 	}
 	return balance, nil

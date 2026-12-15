@@ -78,6 +78,11 @@ func TestRedactLocationURI(t *testing.T) {
 			want: "unparsable location",
 		},
 		{
+			name: "slash in password leaves credentials in host and path",
+			in:   "https://SENTINEL-USER:70000/secret@cdn.example.org/a",
+			want: "unparsable location",
+		},
+		{
 			name: "empty input",
 			in:   "",
 			want: "unparsable location",
@@ -88,6 +93,7 @@ func TestRedactLocationURI(t *testing.T) {
 			got := redactLocationURI(tc.in)
 			assert.Equal(t, tc.want, got)
 			assert.NotContains(t, got, "secret")
+			assert.NotContains(t, got, "SENTINEL-USER")
 			assert.NotContains(t, got, "deadbeef")
 		})
 	}

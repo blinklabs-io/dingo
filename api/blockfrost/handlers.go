@@ -546,13 +546,12 @@ func (b *Blockfrost) handleAsset(
 	policyID, assetName, err := parseAssetIdentifier(
 		r.PathValue("asset"),
 	)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return
+	}
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid or malformed asset format.",
-		)
+		writeAssetIdentifierError(w, err, true)
 		return
 	}
 
@@ -612,13 +611,12 @@ func (b *Blockfrost) handleAssetAddresses(
 	policyID, assetName, err := parseAssetIdentifier(
 		r.PathValue("asset"),
 	)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return
+	}
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid or malformed asset format.",
-		)
+		writeAssetIdentifierError(w, err, false)
 		return
 	}
 	holders, total, err := b.node.AssetAddresses(
@@ -1949,6 +1947,9 @@ func (b *Blockfrost) writeTransactionEndpointError(
 	)
 }
 
+// parseTransactionHashOrWriteError reads the hash of a /txs/{hash} route.
+// A value that is not 64 hex digits names no transaction, so it is not found
+// rather than malformed, as the script and datum hash routes answer.
 func parseTransactionHashOrWriteError(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1957,13 +1958,34 @@ func parseTransactionHashOrWriteError(
 	if err != nil || len(hash) != 32 {
 		writeError(
 			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid transaction hash.",
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
 		)
 		return nil, false
 	}
+	if hasUpperCaseHex(r.PathValue("hash")) {
+		writeComponentNotFound(w)
+		return nil, false
+	}
 	return hash, true
+}
+
+func parseMempoolHashOrWriteError(
+	w http.ResponseWriter,
+	r *http.Request,
+) ([]byte, bool) {
+	hash, err := hex.DecodeString(r.PathValue("hash"))
+	if err == nil && len(hash) == 32 {
+		return hash, true
+	}
+	writeError(
+		w,
+		http.StatusBadRequest,
+		"Bad Request",
+		"Invalid transaction hash.",
+	)
+	return nil, false
 }
 
 func parsePaginationOrWriteError(
@@ -1982,8 +2004,18 @@ func parseMetadataLabelOrWriteError(
 	w http.ResponseWriter,
 	r *http.Request,
 ) (uint64, bool) {
-	label, err := strconv.ParseUint(r.PathValue("label"), 10, 64)
+	value := r.PathValue("label")
+	label, err := strconv.ParseUint(value, 10, 64)
 	if err != nil {
+		if labelNamesNothing(value) {
+			writeError(
+				w,
+				http.StatusNotFound,
+				"Not Found",
+				"The requested component has not been found.",
+			)
+			return 0, false
+		}
 		writeError(
 			w,
 			http.StatusBadRequest,
@@ -1993,6 +2025,39 @@ func parseMetadataLabelOrWriteError(
 		return 0, false
 	}
 	return label, true
+}
+
+// labelNamesNothing reports a label path value that Blockfrost reads as an
+// integer but that no label is stored under: an integer below 2^63 written
+// with a sign or a 0x, 0o or 0b prefix rather than in plain decimal digits.
+// Any other value that is not plain decimal digits is malformed.
+func labelNamesNothing(value string) bool {
+	var digits string
+	base := 10
+	switch {
+	case len(value) > 2 && value[0] == '0' &&
+		strings.ContainsRune("xX", rune(value[1])):
+		digits, base = value[2:], 16
+	case len(value) > 2 && value[0] == '0' &&
+		strings.ContainsRune("oO", rune(value[1])):
+		digits, base = value[2:], 8
+	case len(value) > 2 && value[0] == '0' &&
+		strings.ContainsRune("bB", rune(value[1])):
+		digits, base = value[2:], 2
+	case len(value) > 1 && (value[0] == '+' || value[0] == '-'):
+		digits = value[1:]
+	default:
+		return false
+	}
+	if strings.ContainsAny(digits, "+-_") {
+		return false
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil || n >= 1<<63 {
+		return false
+	}
+	// A negative label other than zero is out of range.
+	return value[0] != '-' || n == 0
 }
 
 func parseAssetIdentifier(
@@ -2020,10 +2085,47 @@ func parseAssetIdentifier(
 		return "", nil, err
 	}
 	assetName, err := hex.DecodeString(assetNameHex)
+	if errors.Is(err, hex.ErrLength) {
+		return "", nil, errAssetIDOddLength
+	}
 	if err != nil {
 		return "", nil, err
 	}
+	if hasUpperCaseHex(asset) {
+		return "", nil, errUpperCaseHex
+	}
 	return policyID, assetName, nil
+}
+
+// errAssetIDOddLength marks an asset ID of hex digits whose asset name has
+// an odd number of them. The asset path value is a string with no defined
+// syntax, and no hex-encoded asset name has that length, so the ID names no
+// asset rather than being malformed.
+var errAssetIDOddLength = errors.New("asset ID has an odd number of hex digits")
+
+// writeAssetIdentifierError answers an asset path value parseAssetIdentifier
+// refused. Blockfrost answers an odd-length asset ID 404 on /assets/{asset}
+// and its history, and 400 on the asset's other routes.
+func writeAssetIdentifierError(
+	w http.ResponseWriter,
+	err error,
+	oddLengthNotFound bool,
+) {
+	if oddLengthNotFound && errors.Is(err, errAssetIDOddLength) {
+		writeError(
+			w,
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
+		)
+		return
+	}
+	writeError(
+		w,
+		http.StatusBadRequest,
+		"Bad Request",
+		"Invalid or malformed asset format.",
+	)
 }
 
 func parseDRepIdentifier(

@@ -39,7 +39,7 @@ func TestAccountBalanceTipIsOneSnapshotAcrossRollback(t *testing.T) {
 	deps := newTestDeps()
 	paymentKey := testKeyHash(0x61)
 	addr := testAddress(t, lcommon.AddressTypeKeyNone, paymentKey, nil)
-	deps.chain.tip = ochainsync.Tip{
+	deps.database.scanTip = ochainsync.Tip{
 		Point:       ocommon.NewPoint(500, testHash(0x62)),
 		BlockNumber: 25,
 	}
@@ -49,7 +49,7 @@ func TestAccountBalanceTipIsOneSnapshotAcrossRollback(t *testing.T) {
 		}, nil
 	}
 	rollback := func() {
-		deps.chain.tip = ochainsync.Tip{
+		deps.database.scanTip = ochainsync.Tip{
 			Point:       ocommon.NewPoint(400, testHash(0x64)),
 			BlockNumber: 24,
 		}
@@ -59,7 +59,6 @@ func TestAccountBalanceTipIsOneSnapshotAcrossRollback(t *testing.T) {
 			}, nil
 		}
 	}
-	deps.chain.afterTip = rollback
 	deps.database.afterAnchor = rollback
 	h := newTestHandler(t, deps)
 

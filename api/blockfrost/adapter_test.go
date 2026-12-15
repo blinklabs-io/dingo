@@ -1806,6 +1806,70 @@ func TestAccountRewardHistoryExcludesNonSpendableReward(t *testing.T) {
 	require.Equal(t, "1000000", rows[0].Amount)
 }
 
+// A pool that made blocks but earned nothing keeps a zero leader reward row,
+// which the history lists as db-sync does, before the same epoch's member
+// reward.
+func TestAccountRewardHistoryListsZeroLeaderReward(t *testing.T) {
+	t.Parallel()
+
+	adapter, _, db := newDBBackedAdapter(t)
+	stakingKey := bytes.Repeat([]byte{0x08}, 28)
+	leaderPool := bytes.Repeat([]byte{0xfe}, 28)
+	memberPool := bytes.Repeat([]byte{0x01}, 28)
+	require.NoError(
+		t,
+		db.CreateAccount(context.Background(), nil, &models.Account{
+			CredentialTag: 0,
+			StakingKey:    stakingKey,
+			Active:        true,
+		}),
+	)
+	require.NoError(
+		t,
+		db.Metadata().SaveRewardAccountOutputs([]*models.RewardAccountOutput{
+			{
+				Epoch:         889,
+				CredentialTag: 0,
+				StakingKey:    stakingKey,
+				PoolKeyHash:   memberPool,
+				RewardType:    "member",
+				Amount:        5,
+				Spendable:     true,
+			},
+			{
+				Epoch:         889,
+				CredentialTag: 0,
+				StakingKey:    stakingKey,
+				PoolKeyHash:   leaderPool,
+				RewardType:    "leader",
+				Amount:        0,
+				Spendable:     true,
+			},
+		}, nil),
+	)
+
+	rows, total, err := adapter.AccountRewardHistory(context.Background(),
+		newRewardHistoryStakeAddress(t, stakingKey),
+		PaginationParams{Count: 100, Page: 1, Order: "asc"},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Equal(t, []AccountRewardHistoryInfo{
+		{
+			Epoch:  890,
+			Amount: "0",
+			PoolID: lcommon.PoolId(lcommon.NewBlake2b224(leaderPool)).String(),
+			Type:   "leader",
+		},
+		{
+			Epoch:  890,
+			Amount: "5",
+			PoolID: lcommon.PoolId(lcommon.NewBlake2b224(memberPool)).String(),
+			Type:   "member",
+		},
+	}, rows)
+}
+
 // POOLREAP credits a retired pool's deposit to its reward account without a
 // reward calculation row. db-sync records it as a "refund" reward earned in
 // the retirement epoch, which Blockfrost lists as pool_deposit_refund; other

@@ -1241,6 +1241,29 @@ func TestBuildDingoConfigWiresForgeTolerances(t *testing.T) {
 	}
 }
 
+// RelayPort is also the outbound source port: buildDingoConfig passes it to
+// dingo.WithOutboundSourcePort, and the node's connection manager dials from
+// the outboundSourcePort field (dingo's newConnectionManager; the dial itself
+// is covered by TestNewConnectionManagerDialsFromOutboundSourcePort). Without
+// it the node dials from ephemeral ports, so a peer cannot reuse the
+// connection as full duplex and dials back in.
+func TestBuildDingoConfigWiresOutboundSourcePort(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{RelayPort: 3017}
+	logger := slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))
+	built := buildDingoConfig(
+		cfg, logger, nil, nil, false, dingo.StorageModeCore,
+		30*time.Second, chainsync.DefaultStallTimeout,
+		chainsync.HeaderSyncStrategyPrimary,
+	)
+	field := reflect.ValueOf(built).FieldByName("outboundSourcePort")
+	require.True(t, field.IsValid(),
+		"dingo.Config has no outboundSourcePort field; update this test")
+	require.Equal(t, uint64(3017), field.Uint(),
+		"the connection manager's source port must be the relay port")
+}
+
 // TestBuildDingoConfigForwardsScalarConfigFields is recurrence-prevention
 // coverage for the defect class of the block pipeline flags, not just the
 // single field it reported: buildDingoConfig hand-lists roughly 85 individual
@@ -1286,7 +1309,8 @@ func TestBuildDingoConfigWiresForgeTolerances(t *testing.T) {
 //     and Kind as dingo.Config's storageMode field, but resolved through the
 //     parameter, not a cfg passthrough) or match nothing anyway (PeerSharing
 //     is a *bool against a bool field; RelayPort forwards to a
-//     differently-named outboundSourcePort field).
+//     differently-named outboundSourcePort field, covered by
+//     TestBuildDingoConfigWiresOutboundSourcePort).
 //   - A cfg field with no same-named dingo.Config field is skipped
 //     silently rather than reported, so this mechanism cannot see a gap
 //     whose dingo.Config counterpart was renamed. The fields in that

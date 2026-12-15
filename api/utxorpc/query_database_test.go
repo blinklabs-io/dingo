@@ -117,16 +117,16 @@ type recordingQueryDB struct {
 
 func (d *recordingQueryDB) Datums(
 	context.Context, [][]byte,
-) ([]*models.Datum, error) {
+) ([]*models.Datum, ochainsync.Tip, error) {
 	d.datums++
-	return nil, errors.New("unexpected datum read")
+	return nil, d.tip, errors.New("unexpected datum read")
 }
 
 func (d *recordingQueryDB) TransactionByHash(
 	context.Context, []byte,
-) (*models.Transaction, error) {
+) (*models.Transaction, ochainsync.Tip, error) {
 	d.txs++
-	return nil, nil
+	return nil, d.tip, d.tipErr
 }
 
 func (d *recordingQueryDB) UtxosByRefsBounded(
@@ -165,6 +165,8 @@ type datumFallbackLedger struct {
 	datums       map[string]*models.Datum
 	requested    [][]byte
 	extraResults int
+	inlineReads  int
+	tip          func() ochainsync.Tip
 }
 
 func (*datumFallbackLedger) UtxosByRefsBounded(
@@ -184,19 +186,25 @@ func (*datumFallbackLedger) UtxosByAddressBoundedPageAtTip(
 	return models.UtxoAddressPage{}, ochainsync.Tip{}, nil
 }
 
-func (l *datumFallbackLedger) InlineDatums(
+func (l *datumFallbackLedger) InlineDatumsAtTip(
 	_ context.Context,
 	hashes [][]byte,
-) ([]*models.Datum, error) {
+) ([]*models.Datum, ochainsync.Tip, error) {
+	l.inlineReads++
 	out := make([]*models.Datum, len(hashes)+l.extraResults)
 	for i, hash := range hashes {
 		l.requested = append(l.requested, bytes.Clone(hash))
 		out[i] = l.datums[string(hash)]
 	}
-	return out, nil
+	return out, l.Tip(), nil
 }
 
-func (*datumFallbackLedger) Tip() ochainsync.Tip { return ochainsync.Tip{} }
+func (l *datumFallbackLedger) Tip() ochainsync.Tip {
+	if l.tip != nil {
+		return l.tip()
+	}
+	return ochainsync.Tip{}
+}
 
 func (d *featureRecordingQueryDB) ReadyFeature(
 	kind ReadinessKind,
@@ -214,18 +222,23 @@ func stubQueryDB(ls UtxorpcLedgerState) QueryDatabase {
 
 func (s stubQueryDatabase) Datums(
 	ctx context.Context, hashes [][]byte,
-) ([]*models.Datum, error) {
-	return s.ls.(interface {
+) ([]*models.Datum, ochainsync.Tip, error) {
+	datums, err := s.ls.(interface {
 		Datums(context.Context, [][]byte) ([]*models.Datum, error)
 	}).Datums(ctx, hashes)
+	return datums, s.ls.Tip(), err
 }
 
 func (s stubQueryDatabase) TransactionByHash(
 	ctx context.Context, hash []byte,
-) (*models.Transaction, error) {
-	return s.ls.(interface {
+) (*models.Transaction, ochainsync.Tip, error) {
+	tx, err := s.ls.(interface {
 		TransactionByHash(context.Context, []byte) (*models.Transaction, error)
 	}).TransactionByHash(ctx, hash)
+	if tx == nil || err != nil {
+		return nil, ochainsync.Tip{}, err
+	}
+	return tx, s.ls.Tip(), nil
 }
 
 func (s stubQueryDatabase) UtxosByRefsBounded(
@@ -429,6 +442,10 @@ func TestQueryServiceGatesDatumAndTransactionBackfillsIndependently(
 	require.Equal(t, 1, db.txs)
 }
 
+func stableDatumGeneration() (uint64, bool) {
+	return 1, true
+}
+
 func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
 	t.Parallel()
 	core, err := dbtest.NewDatabase(t, &database.Config{})
@@ -457,12 +474,12 @@ func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
 	db := NewFeatureLedgerQueryDatabase(
 		ledger,
 		datumDB,
-		true,
+		stableDatumGeneration,
 		false,
 		nil,
 	)
 
-	got, err := db.Datums(
+	got, _, err := db.Datums(
 		t.Context(),
 		[][]byte{indexedHash, liveHash, missingHash},
 	)
@@ -488,12 +505,12 @@ func TestFeatureQueryDatabaseRejectsMismatchedLiveDatumResults(t *testing.T) {
 	db := NewFeatureLedgerQueryDatabase(
 		ledger,
 		datumDB,
-		true,
+		stableDatumGeneration,
 		false,
 		nil,
 	)
 
-	_, err = db.Datums(
+	_, _, err = db.Datums(
 		t.Context(),
 		[][]byte{bytes.Repeat([]byte{0x01}, 32)},
 	)

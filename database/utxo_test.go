@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"strconv"
 	"testing"
 	"time"
@@ -685,7 +686,7 @@ VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 	require.Equal(t, []models.AssetBalance{{
 		PolicyId: bytes.Repeat([]byte{0x48}, 28),
 		Name:     []byte{0x01},
-		Amount:   5,
+		Amount:   big.NewInt(5),
 	}}, got.Assets)
 }
 

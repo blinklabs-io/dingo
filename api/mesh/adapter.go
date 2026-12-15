@@ -157,13 +157,6 @@ func (s *meshSnapshot) GetTransactionsByBlockHash(
 	return s.db.GetTransactionsByBlockHash(ctx, hash, s.txn)
 }
 
-func (s *meshSnapshot) UtxosByAddress(
-	ctx context.Context,
-	addrs []lcommon.Address,
-) ([]models.Utxo, error) {
-	return s.db.UtxosByAddress(ctx, addrs, 0, s.txn)
-}
-
 func (s *meshSnapshot) UtxoBalanceByAddressAtSlot(
 	ctx context.Context,
 	addr lcommon.Address,

@@ -56,7 +56,7 @@ var stagingPromoted = map[string]string{
 	"DeferredHeaderFloor":                    chainStore,
 	"DeleteDeferredHeaderMarker":             chainStore,
 	"EnsureBlockInventory":                   chainStore,
-	"FirstBlockAtOrAfterSlot":                chainStore,
+	"RetainedFirstBlockAtOrAfterSlot":        chainStore,
 	"GetDeferredHeaderMarkerValue":           chainStore,
 	"GetLeiosEBManifest":                     chainStore,
 	"GetLeiosEBTxs":                          chainStore,

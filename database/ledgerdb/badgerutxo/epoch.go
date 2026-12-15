@@ -444,6 +444,38 @@ func (s *Store) Snapshots(
 	return out, err
 }
 
+// SnapshotRowFor returns the snapshot row of epoch and typ for pool, or nil
+// when the store holds none. It reads that one key.
+func (s *Store) SnapshotRowFor(
+	epoch uint64,
+	typ string,
+	pool []byte,
+) (*SnapshotRow, error) {
+	var out *SnapshotRow
+	err := s.view(func(txn *badger.Txn) error {
+		item, err := txn.Get(snapshotKey(SnapshotRow{
+			Epoch: epoch, Type: typ, Pool: pool,
+		}))
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		v, err := item.ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		r, err := decodeSnapshotKey(item.KeyCopy(nil), v)
+		if err != nil {
+			return err
+		}
+		out = &r
+		return nil
+	})
+	return out, err
+}
+
 // EachSnapshot calls fn with the snapshot row of every epoch and type, in
 // key order, from one read transaction.
 func (s *Store) EachSnapshot(fn func(SnapshotRow) error) error {
