@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -472,6 +473,28 @@ func TestPeerNetworkSharesOnePortBetweenIPv4AndIPv6Wildcards(t *testing.T) {
 		},
 	}})
 	require.Len(t, stack.PeerListenAddrs(), 2)
+}
+
+// handOver is a listen that gives the stack the socket the test already holds
+// when it asks for that socket's address, once, and binds anything else
+// normally. The port is never released between choosing it and serving on it.
+func handOver(held net.Listener) func(
+	context.Context, string, string,
+) (net.Listener, error) {
+	var once sync.Once
+	return func(
+		ctx context.Context, network, address string,
+	) (net.Listener, error) {
+		if address == held.Addr().String() {
+			handed := false
+			once.Do(func() { handed = true })
+			if handed {
+				return held, nil
+			}
+		}
+		var lc net.ListenConfig
+		return lc.Listen(ctx, network, address)
+	}
 }
 
 // refuseTCP6 is a listen that fails for IPv6 the way a host without it does,

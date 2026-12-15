@@ -25,32 +25,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// startOnFreePort binds cfg to a free loopback port, retrying up to
-// testutil.BindAttempts times. testutil.FreePort can only report a port that
-// was free when it looked, so another process claiming it before Start binds
-// is an ordinary race rather than a failure of the code under test. This
-// mirrors api/blockfrost's helper of the same name.
+// startOnFreePort starts a server on a loopback socket that is already bound
+// and handed to it, so no other process can take the port first.
 func startOnFreePort(
 	t *testing.T,
 	ctx context.Context,
 	cfg Config,
 ) (*Server, string) {
 	t.Helper()
-	var lastErr error
-	for range testutil.BindAttempts {
-		addr := testutil.FreePort(t)
-		cfg.ListenAddress = addr
-		srv := New(cfg, &mockNode{}, nil)
-		attemptCtx, cancel := context.WithCancel(ctx)
-		lastErr = srv.Start(attemptCtx)
-		if lastErr == nil {
-			t.Cleanup(cancel)
-			return srv, addr
-		}
-		cancel()
-	}
-	t.Fatalf("could not start on a free loopback port: %v", lastErr)
-	return nil, ""
+	addr, listen := testutil.BoundLoopback(t)
+	cfg.ListenAddress = addr
+	cfg.Listen = listen
+	srv := New(cfg, &mockNode{}, nil)
+	startCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, srv.Start(startCtx))
+	return srv, addr
 }
 
 func TestAnonymousPlaintextTLSAndCORS(t *testing.T) {

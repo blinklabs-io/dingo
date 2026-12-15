@@ -314,14 +314,16 @@ func TestPeerManagerNeverExceedsMaxPeers(t *testing.T) {
 
 func TestPeerManagerDoesNotDialItself(t *testing.T) {
 	t.Parallel()
-	probe, err := net.Listen("tcp4", loopbackAny)
+	held, err := net.Listen("tcp4", loopbackAny)
 	require.NoError(t, err)
-	port := probe.Addr().(*net.TCPAddr).Port
-	require.NoError(t, probe.Close())
-	self := Peer{Host: "127.0.0.1", Port: uint(port)}
+	t.Cleanup(func() { _ = held.Close() })
+	self := Peer{
+		Host: "127.0.0.1", Port: uint(held.Addr().(*net.TCPAddr).Port),
+	}
 	other, _ := newListeningStack(t, PeerConfig{})
 
 	m, log, _ := managed(t, PeerConfig{
+		listen:      handOver(held),
 		ListenAddrs: []ListenAddr{{Address: self.Address()}},
 		Topology: &Topology{
 			LocalRoots: []RootGroup{group(2, self, listenPeer(t, other))},

@@ -1042,21 +1042,14 @@ func startOnFreePort(
 	cfg BlockfrostConfig,
 ) (*Blockfrost, string) {
 	t.Helper()
-	var lastErr error
-	for range testutil.BindAttempts {
-		addr := testutil.FreePort(t)
-		cfg.ListenAddress = addr
-		srv := New(cfg, &mockNode{}, nil)
-		attemptCtx, cancel := context.WithCancel(ctx)
-		lastErr = srv.Start(attemptCtx)
-		if lastErr == nil {
-			t.Cleanup(cancel)
-			return srv, addr
-		}
-		cancel()
-	}
-	t.Fatalf("could not start on a free loopback port: %v", lastErr)
-	return nil, ""
+	addr, listen := testutil.BoundLoopback(t)
+	cfg.ListenAddress = addr
+	cfg.Listen = listen
+	srv := New(cfg, &mockNode{}, nil)
+	startCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, srv.Start(startCtx))
+	return srv, addr
 }
 
 // stopNow shuts srv down under a bounded context, matching the package's

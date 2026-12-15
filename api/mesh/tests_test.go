@@ -122,18 +122,9 @@ func TestNewServerAddressNetworkFollowsMagic(t *testing.T) {
 
 // --- listener lifecycle -------------------------------------------------
 
-// startOnFreePort starts a server on a free loopback port, retrying on
-// a lost race for the port, and returns it with the address it bound.
-// The caller owns shutdown.
-//
-// Each attempt gets its own cancellable context. Start launches the
-// context-monitor goroutine before it binds, so a failed bind returns
-// an error while leaving that goroutine parked on the context; Stop
-// does not release it, because the goroutine waits on the context
-// rather than on server state. Cancelling the failed attempt's context
-// retires its goroutine immediately instead of holding one per retry
-// until the test ends. The surviving attempt's context stays a child of
-// the caller's, so cancelling that still shuts the server down.
+// startOnFreePort starts a server on a loopback socket that is already bound
+// and handed to it, so no other process can take the port first, and returns
+// it with the address it bound. The caller owns shutdown.
 func startOnFreePort(
 	t *testing.T,
 	ctx context.Context,
@@ -141,30 +132,18 @@ func startOnFreePort(
 	opts ...serverOption,
 ) (*Server, string) {
 	t.Helper()
-	var lastErr error
-	for range testutil.BindAttempts {
-		addr := testutil.FreePort(t)
-		attemptOpts := make([]serverOption, 0, len(opts)+1)
-		attemptOpts = append(attemptOpts, opts...)
-		attemptOpts = append(
-			attemptOpts,
-			func(c *ServerConfig) { c.ListenAddress = addr },
-		)
-		srv := newTestServer(t, deps, attemptOpts...)
-		attemptCtx, cancel := context.WithCancel(ctx)
-		if err := srv.Start(attemptCtx); err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		t.Cleanup(cancel)
-		return srv, addr
-	}
-	t.Fatalf(
-		"could not bind a free loopback port in %d attempts: %v",
-		testutil.BindAttempts, lastErr,
-	)
-	return nil, ""
+	addr, listen := testutil.BoundLoopback(t)
+	allOpts := make([]serverOption, 0, len(opts)+1)
+	allOpts = append(allOpts, opts...)
+	allOpts = append(allOpts, func(c *ServerConfig) {
+		c.ListenAddress = addr
+		c.Listen = listen
+	})
+	srv := newTestServer(t, deps, allOpts...)
+	startCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, srv.Start(startCtx))
+	return srv, addr
 }
 
 // startTestServer starts a server on a free port and stops it when the

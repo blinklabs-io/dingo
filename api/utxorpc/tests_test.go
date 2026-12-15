@@ -312,40 +312,29 @@ func startOnFreePort(
 	opts ...func(*UtxorpcConfig),
 ) (*Utxorpc, string) {
 	t.Helper()
-	var lastErr error
-	for range testutil.BindAttempts {
-		addr := testutil.FreePort(t)
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		portNum, err := strconv.ParseUint(port, 10, 16)
-		if err != nil {
-			t.Fatal(err)
-		}
-		bus := event.NewEventBus(nil, nil)
-		t.Cleanup(bus.Close)
-		cfg := UtxorpcConfig{
-			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
-			EventBus: bus,
-			Host:     host,
-			Port:     uint(portNum),
-			TLS:      tlsCfg,
-		}
-		for _, opt := range opts {
-			opt(&cfg)
-		}
-		u := NewUtxorpc(cfg)
-		attemptCtx, cancel := context.WithCancel(ctx)
-		lastErr = u.Start(attemptCtx)
-		if lastErr == nil {
-			t.Cleanup(cancel)
-			return u, addr
-		}
-		cancel()
+	addr, listen := testutil.BoundLoopback(t)
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	require.NoError(t, err)
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	cfg := UtxorpcConfig{
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus: bus,
+		Host:     host,
+		Port:     uint(portNum),
+		TLS:      tlsCfg,
+		Listen:   listen,
 	}
-	t.Fatalf("could not start on a free loopback port: %v", lastErr)
-	return nil, ""
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	u := NewUtxorpc(cfg)
+	startCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, u.Start(startCtx))
+	return u, addr
 }
 
 func stopUtxorpc(t *testing.T, u *Utxorpc) {

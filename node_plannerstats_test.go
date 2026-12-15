@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -74,8 +75,11 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 			t.Parallel()
 			cardanoCfg := newNodeTestCardanoNodeCfg(t)
 			var apiPort uint
+			var apiListen func(string, string) (net.Listener, error)
 			if mode.IsAPI() {
-				apiPort = freeLoopbackPort(t)
+				var ports []uint
+				ports, apiListen = reserveAPIListeners(t, 1)
+				apiPort = ports[0]
 			}
 			n, err := New(NewConfig(
 				WithIndexerWriterFactory(
@@ -92,6 +96,7 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 				WithPrometheusRegistry(prometheus.NewRegistry()),
 				WithNetwork("preview"),
 				WithStorageMode(mode),
+				WithAPIListenerFactory(apiListen),
 				WithListeners(ListenerConfig{
 					ListenNetwork: "tcp", ListenAddress: "127.0.0.1:0",
 				}),

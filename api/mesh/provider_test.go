@@ -51,9 +51,9 @@ func providerDeps(deps *testDeps) ProviderDependencies {
 	}
 }
 
-// freeLoopbackPort reserves and releases a loopback port, returning it.
-// The port can be claimed before the provider binds it, so callers that
-// expect resolution to succeed go through resolveOnFreePort.
+// freeLoopbackPort returns a loopback port number for configs that fail
+// validation before anything binds. A provider that must start goes through
+// resolveOnFreePort, which hands it a bound socket.
 func freeLoopbackPort(t *testing.T) uint {
 	t.Helper()
 	_, portStr, err := net.SplitHostPort(testutil.FreePort(t))
@@ -63,11 +63,9 @@ func freeLoopbackPort(t *testing.T) uint {
 	return uint(port)
 }
 
-// resolveOnFreePort resolves the Mesh provider on a free loopback port,
-// retrying on a lost race for the port. Resolve starts the instance, so
-// a port claimed between reservation and bind surfaces as a resolution
-// error rather than a test failure worth reporting. It is
-// resolveOnFreePortWithConfig with no extra config fields.
+// resolveOnFreePort resolves the Mesh provider on a loopback socket that is
+// already bound and handed to it. It is resolveOnFreePortWithConfig with no
+// extra config fields.
 func resolveOnFreePort(
 	t *testing.T,
 	host *plugin.Host,
@@ -86,29 +84,24 @@ func resolveOnFreePortWithConfig(
 	extra map[string]any,
 ) *Server {
 	t.Helper()
-	var lastErr error
-	for range testutil.BindAttempts {
-		cfg := map[string]any{"port": freeLoopbackPort(t)}
-		maps.Copy(cfg, extra)
-		srv, err := plugin.Resolve[*Server](
-			t.Context(),
-			host,
-			plugin.CapabilityAPIMesh,
-			"builtin",
-			cfg,
-			deps,
-		)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return srv
-	}
-	t.Fatalf(
-		"could not resolve the Mesh provider in %d attempts: %v",
-		testutil.BindAttempts, lastErr,
+	addr, listen := testutil.BoundLoopback(t)
+	_, portStr, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	require.NoError(t, err)
+	cfg := map[string]any{"port": uint(port)}
+	maps.Copy(cfg, extra)
+	deps.Listen = listen
+	srv, err := plugin.Resolve[*Server](
+		t.Context(),
+		host,
+		plugin.CapabilityAPIMesh,
+		"builtin",
+		cfg,
+		deps,
 	)
-	return nil
+	require.NoError(t, err)
+	return srv
 }
 
 // TestProviderBuildsListenAddress covers the host/port composition: the
