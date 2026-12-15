@@ -5396,8 +5396,11 @@ consensus namespace beside it, selected by every open of the node's own store
   on the database: no CREATEDB and no new `pg_hba.conf` entry. An existing
   schema of that name, and of a `dingo_indexer_` profile name, is used only
   when the connecting role owns it or is a member of its owner, superuser
-  status aside; otherwise startup is refused, because the predictable name
-  lets any role with CREATE on the database create the schema first.
+  status aside; a schema owned by `pg_database_owner` counts as owned when
+  the role is, or is a member of, the database's owner. Otherwise startup is
+  refused, because the predictable name lets any role with CREATE on the
+  database create the schema first. The check resolves names through
+  `pg_catalog` only, whatever the connection's `search_path`.
 - MySQL: a database on the same server, which needs CREATE and the table
   privileges on that database (`GRANT ALL PRIVILEGES ON <name>.* TO <user>`).
 
