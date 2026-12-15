@@ -879,11 +879,10 @@ func (n *Node) newPoolForger(
 			}
 			// Before adoption the forged block is not the tip, so its
 			// endorser block is checked on the parent state. A locally
-			// built announcing block carries no transactions, and its
-			// endorser block was selected on the parent state rebased onto
-			// the certified closure (closure transactions and every
-			// transaction spending their inputs excluded), so a selection
-			// valid there is valid on the block's own state.
+			// built announcing block carries no transactions; the forger
+			// passes the certified closure it applies in ctx, and the
+			// ledger applies it first, so the endorser block is judged on
+			// the state a peer validates it against.
 			return classifyLeiosAnnouncementValidationError(
 				o.ValidateLeiosEndorserBlockForHeader(
 					ctx,
