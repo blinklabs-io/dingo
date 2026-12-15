@@ -61,6 +61,16 @@ type foldReads struct {
 	priors   map[string]*foldPrior
 }
 
+// rowLockSuffix is the clause that makes a read lock the rows it returns until
+// the transaction ends. SQLite has none: its single write connection already
+// excludes every other writer for the whole transaction.
+func (s *Store) rowLockSuffix() string {
+	if s.dialect.Name() == "sqlite" {
+		return ""
+	}
+	return " FOR UPDATE"
+}
+
 func newFoldReads() *foldReads {
 	return &foldReads{
 		accounts: make(map[string]*creditedAccount),
@@ -100,9 +110,10 @@ func (r *foldReads) takePrior(key string) (prior *foldPrior, read bool) {
 // bindBatch, which every installation of an overlay accumulator follows. A
 // rollback to a savepoint, a queued accumulator write that a later read
 // barrier flushes, and a write from any other store method all pass through
-// one of them. Writes by another
-// transaction are outside the guard: neither the claim's reads nor the
-// credit's take a row lock on account or reward_live_stake.
+// one of them. Writes by another transaction are outside the guard, so the
+// claim's reads exclude them: on SQLite the write connection is held for the
+// whole transaction, and on PostgreSQL and MySQL the reads lock the rows they
+// return (rowLockSuffix) until the transaction ends.
 func (s *Store) stashFoldReads(txn types.Txn, reads *foldReads) {
 	t, ok := txn.(*sqlTxn)
 	if !ok || t.owner != s {
@@ -166,7 +177,9 @@ func (s *Store) foldAccountKeys(
 }
 
 // readFoldAccounts reads the active accounts of refs, which share a
-// credential tag, into reads.
+// credential tag, into reads. The rows are locked until the transaction ends
+// where the dialect has row locks, so nothing changes them before the credit
+// that reuses them.
 func (s *Store) readFoldAccounts(
 	ctx context.Context,
 	db queryer,
@@ -176,46 +189,20 @@ func (s *Store) readFoldAccounts(
 	predicate, args := paddedCredentialRefsPredicate(
 		"credential_tag", "staking_key", refs, s.credentialChunk(),
 	)
-	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(`
-SELECT id, staking_key, reward, pool, added_slot, drep, drep_type, expiration_epoch
-FROM account
-WHERE `+predicate+` AND active = TRUE`), args...)
+	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(
+		creditedAccountSelect+predicate+` AND active = TRUE
+ORDER BY id`+s.rowLockSuffix()), args...)
 	if err != nil {
 		return fmt.Errorf("read claimed accounts: %w", err)
 	}
-	defer rows.Close()
 	for _, ref := range refs {
 		reads.accounts[ref.MapKey()] = nil
 	}
-	for rows.Next() {
-		var (
-			id         int64
-			key, pool  []byte
-			reward     sql.NullString
-			addedSlot  sql.NullInt64
-			drep       []byte
-			drepType   sql.NullInt64
-			expiration sql.NullInt64
-		)
-		if err := rows.Scan(
-			&id, &key, &reward, &pool, &addedSlot, &drep, &drepType,
-			&expiration,
-		); err != nil {
-			return fmt.Errorf("scan claimed account: %w", err)
-		}
-		account := &creditedAccount{
-			id: id, reward: reward, pool: pool, addedSlot: addedSlot,
-			exp: expirationOf(expiration),
-		}
-		account.drep, account.counts = drepPowerKeyOf(
-			sql.NullBool{Bool: true, Valid: true}, drepType, drep, expiration,
-		)
-		reads.accounts[models.NewStakeCredentialRef(refs[0].Tag, key).MapKey()] = account
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read claimed accounts: %w", err)
-	}
-	return rows.Close()
+	return scanCreditedAccounts(rows, refs[0].Tag, func(
+		key string, account creditedAccount,
+	) {
+		reads.accounts[key] = &account
+	})
 }
 
 // foldPools returns the pool each of refs' reward_live_stake rows delegates
@@ -250,7 +237,7 @@ func (s *Store) foldPools(
 }
 
 // readFoldPriors reads the reward_live_stake rows of refs, which share a
-// credential tag, into reads.
+// credential tag, into reads, locked as readFoldAccounts locks its rows.
 func (s *Store) readFoldPriors(
 	ctx context.Context,
 	db queryer,
@@ -264,7 +251,8 @@ func (s *Store) readFoldPriors(
 	rows, err := s.queryBatch(ctx, db, s.dialect.Rebind(`-- name: GetRewardLiveStakePriors :many
 SELECT `+priorLiveStakeColumns+`
 FROM reward_live_stake
-WHERE `+predicate), args...)
+WHERE `+predicate+`
+ORDER BY staking_key`+s.rowLockSuffix()), args...)
 	if err != nil {
 		return fmt.Errorf("read live stake pools: %w", err)
 	}

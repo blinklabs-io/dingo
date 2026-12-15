@@ -215,8 +215,10 @@ func (s *Store) refreshRewardLiveStakeAfterCredits(
 }
 
 // priorLiveStakes reads the stored reward_live_stake rows of the updated
-// credentials, keyed as models.StakeCredentialRef.MapKey. A credential whose
-// row reads holds is not read again.
+// credentials, keyed as models.StakeCredentialRef.MapKey. priorLiveStakes
+// does not query a credential whose row reads holds, and gives it an entry
+// only if the claim found a row. A credential with no entry is then taken by
+// the caller's per-credential path, which reads the row itself.
 func (s *Store) priorLiveStakes(
 	ctx context.Context,
 	db queryer,
