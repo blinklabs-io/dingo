@@ -18,89 +18,146 @@ package mysql
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
+	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-const lockRecorderDriverName = "dingo-mysql-lock-recorder"
+const lockFakeDriverName = "dingo-mysql-lock-fake"
 
-// lockRecorded maps a recorder connection name to the GET_LOCK name it saw.
-var lockRecorded sync.Map
+// lockFakeServer simulates the pieces of a MySQL server the migration locker
+// touches: per-database secret tables with INSERT IGNORE semantics and the
+// GET_LOCK names taken, keyed by connection name.
+type lockFakeServer struct {
+	mu      sync.Mutex
+	secrets map[string]string // database -> stored secret
+	locks   map[string]string // connection name -> GET_LOCK name
+}
+
+var lockFake = &lockFakeServer{
+	secrets: map[string]string{},
+	locks:   map[string]string{},
+}
 
 func init() {
-	sql.Register(lockRecorderDriverName, lockRecorderDriver{})
+	sql.Register(lockFakeDriverName, lockFakeDriver{})
 }
 
-type lockRecorderDriver struct{}
+type lockFakeDriver struct{}
 
-func (lockRecorderDriver) Open(name string) (driver.Conn, error) {
-	return lockRecorderConn{name: name}, nil
+// Open treats the connection name as "<test>|<database>"; two names sharing a
+// test and database are the same schema, as on one server.
+func (lockFakeDriver) Open(name string) (driver.Conn, error) {
+	return lockFakeConn{name: name}, nil
 }
 
-type lockRecorderConn struct{ name string }
+type lockFakeConn struct{ name string }
 
-func (lockRecorderConn) Prepare(string) (driver.Stmt, error) {
+func (lockFakeConn) Prepare(string) (driver.Stmt, error) {
 	return nil, driver.ErrSkip
 }
-func (lockRecorderConn) Close() error              { return nil }
-func (lockRecorderConn) Begin() (driver.Tx, error) { return nil, driver.ErrSkip }
+func (lockFakeConn) Close() error              { return nil }
+func (lockFakeConn) Begin() (driver.Tx, error) { return nil, driver.ErrSkip }
 
-func (c lockRecorderConn) QueryContext(
+func (c lockFakeConn) ExecContext(
+	_ context.Context,
+	query string,
+	args []driver.NamedValue,
+) (driver.Result, error) {
+	if strings.HasPrefix(query, "INSERT IGNORE INTO dingo_migration_lock") {
+		lockFake.mu.Lock()
+		defer lockFake.mu.Unlock()
+		if _, ok := lockFake.secrets[c.name]; !ok {
+			lockFake.secrets[c.name] = args[0].Value.(string)
+		}
+	}
+	return driver.RowsAffected(0), nil
+}
+
+func (c lockFakeConn) QueryContext(
 	_ context.Context,
 	query string,
 	args []driver.NamedValue,
 ) (driver.Rows, error) {
-	if query == "SELECT GET_LOCK(?, ?)" {
-		lockRecorded.Store(c.name, args[0].Value.(string))
+	lockFake.mu.Lock()
+	defer lockFake.mu.Unlock()
+	switch query {
+	case migrationLockSelect:
+		return &lockFakeRows{
+			col: "secret",
+			val: lockFake.secrets[c.name],
+		}, nil
+	case "SELECT GET_LOCK(?, ?)":
+		lockFake.locks[c.name] = args[0].Value.(string)
+		return &lockFakeRows{col: "r", val: int64(1)}, nil
 	}
-	return &lockRecorderRows{}, nil
+	return &lockFakeRows{col: "r", val: int64(1)}, nil
 }
 
-type lockRecorderRows struct{ done bool }
+type lockFakeRows struct {
+	col  string
+	val  driver.Value
+	done bool
+}
 
-func (*lockRecorderRows) Columns() []string { return []string{"r"} }
-func (*lockRecorderRows) Close() error      { return nil }
-func (r *lockRecorderRows) Next(dest []driver.Value) error {
+func (r *lockFakeRows) Columns() []string { return []string{r.col} }
+func (*lockFakeRows) Close() error        { return nil }
+func (r *lockFakeRows) Next(dest []driver.Value) error {
 	if r.done {
 		return io.EOF
 	}
 	r.done = true
-	dest[0] = int64(1)
+	dest[0] = r.val
 	return nil
 }
 
-// acquiredLockName acquires the migration lock the provider would use for
-// dsn and returns the GET_LOCK name sent to the server.
-func acquiredLockName(t *testing.T, dsn string) string {
+// acquiredLockName acquires the migration lock on the fake schema identified
+// by schema and returns the GET_LOCK name sent to the server.
+func acquiredLockName(t *testing.T, schema string) string {
 	t.Helper()
-	locker, err := mysqlMigrationLocker(dsn)
-	require.NoError(t, err)
-	db, err := sql.Open(lockRecorderDriverName, t.Name()+"/"+dsn)
+	name := t.Name() + "|" + schema
+	db, err := sql.Open(lockFakeDriverName, name)
 	require.NoError(t, err)
 	defer db.Close()
 	conn, err := db.Conn(context.Background())
 	require.NoError(t, err)
 	defer conn.Close()
-	release, err := locker.Acquire(context.Background(), conn)
+	release, err := mysqlMigrationLocker().Acquire(context.Background(), conn)
 	require.NoError(t, err)
 	require.NoError(t, release())
-	name, ok := lockRecorded.Load(t.Name() + "/" + dsn)
+	lockFake.mu.Lock()
+	defer lockFake.mu.Unlock()
+	lock, ok := lockFake.locks[name]
 	require.True(t, ok, "GET_LOCK was not issued")
-	return name.(string)
+	return lock
 }
 
-func TestMigrationLockNameIsScopedToDatabase(t *testing.T) {
+// publicLockName is the lock name an outsider can compute from the database
+// name alone, as the unfixed derivation produced.
+func publicLockName(dbName string) string {
+	digest := sha256.Sum256([]byte(dbName))
+	return fmt.Sprintf(
+		"dingo-metadata-%d",
+		int64(binary.BigEndian.Uint64(digest[:8])), //nolint:gosec // test mirror of a wraparound key
+	)
+}
+
+func TestMigrationLockNameIsNotComputableFromDatabaseName(t *testing.T) {
 	t.Parallel()
-	a1 := acquiredLockName(t, "u:p@tcp(h:3306)/db_a")
-	a2 := acquiredLockName(t, "other:x@tcp(h2:3307)/db_a")
-	b := acquiredLockName(t, "u:p@tcp(h:3306)/db_b")
-	require.Equal(t, a1, a2, "same database must share one lock")
-	require.NotEqual(t, a1, b, "different databases must not share a lock")
+	first := acquiredLockName(t, "dingo")
+	require.NotEqual(t, publicLockName("dingo"), first)
 	// MySQL rejects lock names longer than 64 characters.
-	require.LessOrEqual(t, len(a1), 64)
+	require.LessOrEqual(t, len(first), 64)
+	// Re-acquiring in the same database reuses the stored secret.
+	require.Equal(t, first, acquiredLockName(t, "dingo"))
+	// Another database gets its own lock.
+	require.NotEqual(t, first, acquiredLockName(t, "other"))
 }

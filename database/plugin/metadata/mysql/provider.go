@@ -18,8 +18,11 @@ package mysql
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -124,21 +127,64 @@ func RegisterProvider(host *plugin.Host) error {
 	)
 }
 
-// mysqlMigrationLocker returns the migration lock for the database the DSN
-// selects. GET_LOCK names are shared by every database on the server, so the
-// name must carry the database or any user of the server can hold it and
-// stall unrelated stores.
-func mysqlMigrationLocker(dsn string) (migrations.Locker, error) {
-	parsed, err := parseDSN(dsn)
-	if err != nil {
-		return nil, err
+// mysqlMigrationLocker returns the migration lock for the database a store
+// is connected to.
+func mysqlMigrationLocker() migrations.Locker {
+	return secretMigrationLocker{timeout: mysqlMigrationLockTimeout}
+}
+
+// secretMigrationLocker takes the migration GET_LOCK under a name derived from
+// a random secret stored in the database being migrated. GET_LOCK names are
+// shared by every database on the server, so a name computable from public
+// information lets any user of the server hold it and stall startup; the
+// secret is readable only by users with access to this database.
+type secretMigrationLocker struct {
+	timeout time.Duration
+}
+
+const (
+	migrationLockTableDDL = "CREATE TABLE IF NOT EXISTS dingo_migration_lock (" +
+		"id TINYINT NOT NULL PRIMARY KEY, " +
+		"secret CHAR(64) NOT NULL)"
+	// INSERT IGNORE on the fixed primary key makes concurrent starters
+	// converge on whichever secret was stored first.
+	migrationLockInsert = "INSERT IGNORE INTO dingo_migration_lock " +
+		"(id, secret) VALUES (1, ?)"
+	migrationLockSelect = "SELECT secret FROM dingo_migration_lock WHERE id = 1"
+)
+
+func (l secretMigrationLocker) Acquire(
+	ctx context.Context,
+	conn *sql.Conn,
+) (func() error, error) {
+	// The DDL commits implicitly, so it runs before the lock is taken and
+	// the lock is never held across a transaction boundary it cannot survive.
+	if _, err := conn.ExecContext(ctx, migrationLockTableDDL); err != nil {
+		return nil, fmt.Errorf("create migration lock table: %w", err)
 	}
-	digest := sha256.Sum256([]byte(parsed.DBName))
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("generate migration lock secret: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		migrationLockInsert,
+		hex.EncodeToString(raw),
+	); err != nil {
+		return nil, fmt.Errorf("store migration lock secret: %w", err)
+	}
+	var secret string
+	if err := conn.QueryRowContext(ctx, migrationLockSelect).Scan(
+		&secret,
+	); err != nil {
+		return nil, fmt.Errorf("read migration lock secret: %w", err)
+	}
+	digest := sha256.Sum256([]byte(secret))
 	return migrations.NewAdvisoryLocker(
 		"mysql",
 		int64(binary.BigEndian.Uint64(digest[:8])), //nolint:gosec // G115: any 64-bit value is a valid key; wraparound is intended
-		mysqlMigrationLockTimeout,
-	), nil
+		l.timeout,
+	).Acquire(ctx, conn)
 }
 
 // mysqlMigrationLockTimeout bounds how long a starting process waits for the
@@ -349,11 +395,6 @@ func openStore(
 		_ = db.Close()
 		return nil, err
 	}
-	migrationLocker, err := mysqlMigrationLocker(dsn)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
 	store, err := sqlstore.New(sqlstore.Config{
 		GenesisStakingEmpty: deps.GenesisStakingEmpty,
 		ScratchDir:          deps.DataDir,
@@ -365,7 +406,7 @@ func openStore(
 		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
-		MigrationLocker:     migrationLocker,
+		MigrationLocker:     mysqlMigrationLocker(),
 		BackupTo: func(ctx context.Context, dstPath string) error {
 			return backupMySQL(ctx, dsn, dstPath)
 		},
