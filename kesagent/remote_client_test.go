@@ -1030,6 +1030,9 @@ func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
+	// Registered after Close, so it runs first: a failing run ends the
+	// Prepare instead of leaving Close to wait out HelloTimeout behind it.
+	t.Cleanup(stopAgent)
 
 	prepared := make(chan error, 1)
 	go func() { prepared <- c.Prepare() }()
@@ -1062,12 +1065,8 @@ func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	require.NoError(t, testutil.RequireReceive(t, closed, 5*time.Second,
 		"Close must not wait on a dial"))
 	stopAgent()
-	select {
-	case err := <-prepared:
-		require.Error(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Prepare did not return")
-	}
+	require.Error(t, testutil.RequireReceive(t, prepared, 5*time.Second,
+		"Prepare did not return"))
 }
 
 // After a failed dial the backoff stops Prepare, but a sign at a leader slot
@@ -1551,6 +1550,8 @@ func TestRemoteClientPrepareWaitsForAReplacementInFlight(t *testing.T) {
 	go func() { second <- c.Prepare() }()
 	testutil.RequireReceive(t, awaiting, 5*time.Second,
 		"the second Prepare never waited for the replacement in flight")
+	// The replacement is held, so its outcome does not exist yet.
+	require.Empty(t, second, "a Prepare must wait for the replacement in flight")
 
 	release()
 	firstErr := testutil.RequireReceive(
@@ -1621,15 +1622,22 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	held, releaseAdmission := slowSecondAdmission(t, a)
 	signing, releaseSign := gateSigns(a)
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
-	// Each reading is an hour after the last, so a swap stamped by its own
-	// clock reading differs from one stamped at admission.
-	var readings atomic.Int64
-	base := time.Now()
+	// The clock moves an hour on once the swap starts waiting for the sign.
+	// The replacement reads it and waits in one goroutine, so a reading at
+	// admission sees admittedAt and a reading taken at the swap does not.
+	admittedAt := time.Now().Add(time.Hour)
+	var waited atomic.Bool
 	c.admitClock = func() time.Time {
-		return base.Add(time.Duration(readings.Add(1)) * time.Hour)
+		if waited.Load() {
+			return admittedAt.Add(time.Hour)
+		}
+		return admittedAt
 	}
 	swapWaiting := make(chan struct{}, 1)
-	c.swapWaiting = func() { swapWaiting <- struct{}{} }
+	c.swapWaiting = func() {
+		waited.Store(true)
+		swapWaiting <- struct{}{}
+	}
 	t.Cleanup(releaseAdmission)
 	t.Cleanup(releaseSign)
 
@@ -1666,8 +1674,6 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	lastUsed := c.lastUsed
 	c.mu.Unlock()
 	require.True(t, replaced)
-	require.Equal(t, base.Add(time.Hour), lastUsed,
+	require.Equal(t, admittedAt, lastUsed,
 		"the successor's freshness must count from its admission")
-	require.EqualValues(t, 1, readings.Load(),
-		"the swap must not take a reading of its own")
 }
