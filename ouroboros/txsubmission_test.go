@@ -1312,6 +1312,9 @@ type txSubmissionRelayHarnessOpts struct {
 	// onBlockingNextTxB runs when node B's RequestTxIds callback starts a
 	// blocking NextTx on the consumer it found.
 	onBlockingNextTxB func()
+	// connClosedA receives node A's connection-close callback, which carries
+	// the error that ended the session.
+	connClosedA connmanager.ConnectionManagerConnClosedFunc
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1388,7 +1391,10 @@ func newTxSubmissionRelayHarnessWithOpts(
 	require.NoError(t, err)
 
 	cmA := connmanager.NewConnectionManager(
-		connmanager.ConnectionManagerConfig{Logger: logger},
+		connmanager.ConnectionManagerConfig{
+			Logger:         logger,
+			ConnClosedFunc: opts.connClosedA,
+		},
 	)
 	cmB := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{Logger: logger},

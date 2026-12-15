@@ -1477,6 +1477,9 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	if classifyKeepaliveTimeoutClose(e.Error) {
 		o.recordKeepaliveTimeout()
 	}
+	if message := classifyTxsubmissionUnsolicitedReply(e.Error); message != "" {
+		o.recordTxsubmissionUnsolicitedReply(message)
+	}
 
 	localRestart := e.Error == nil &&
 		event.IsLocalChainsyncResyncReason(e.LocalCloseReason)
