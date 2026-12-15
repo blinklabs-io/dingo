@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -346,6 +347,8 @@ func TestMigrationCheckpointProductionGates(t *testing.T) {
 	reset := migrationCheckpointWAL(uri, path, logger, migrationCheckpointInterval, migrationCheckpointMinWAL)
 	require.NoError(t, reset(t.Context()))
 	require.Equal(t, size, walSize(t, path), "a small WAL is below the production size gate")
-	require.Greater(t, migrationCheckpointMinWAL, int64(size))
-	require.Positive(t, migrationCheckpointInterval)
+	// The documented production gates: a reset at most every two seconds and
+	// only once the -wal file reaches 64 MiB.
+	require.Equal(t, 2*time.Second, migrationCheckpointInterval)
+	require.Equal(t, int64(64<<20), migrationCheckpointMinWAL)
 }
