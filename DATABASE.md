@@ -10352,6 +10352,14 @@ Historical Mesh balance uses the exact rendered address stored in
 assets in metadata storage. This avoids materializing a potentially large
 historical UTxO set in the API process.
 
+Mesh block and transaction operations read transactions with
+`GetTransactionByHashWithAddresses` and
+`GetTransactionsByBlockHashWithAddresses`. The `utxo` row carries credentials
+only, so these fill the `Address` of each input and output by resolving and
+decoding its output CBOR, which reports Byron and pointer addresses as they
+appear on chain. An output whose CBOR cannot be resolved fails the read rather
+than reporting a reconstructed address. No schema change.
+
 ### `GetUtxosByAddress`, `GetUtxosByAddressAsOf`, and `GetControlledAmountByCredential`
 
 `GetControlledAmountByCredential` sums live `utxo.amount` for the credential

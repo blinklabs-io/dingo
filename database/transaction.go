@@ -1460,6 +1460,88 @@ func (d *Database) GetTransactionByHash(
 	return d.transactionStore().GetTransactionByHash(hash, txn.Metadata())
 }
 
+// GetTransactionByHashWithAddresses is GetTransactionByHash with the on-chain
+// address filled on every input and output UTxO. The store's rows carry
+// credential columns only, which cannot express Byron or pointer addresses,
+// so the address is decoded from the output CBOR. Collateral is left as
+// loaded.
+func (d *Database) GetTransactionByHashWithAddresses(
+	ctx context.Context,
+	hash []byte,
+	txn *Txn,
+) (*models.Transaction, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	tx, err := d.GetTransactionByHash(ctx, hash, txn)
+	if err != nil || tx == nil {
+		return tx, err
+	}
+	if err := fillTransactionAddresses(tx, txn); err != nil {
+		return nil, err
+	}
+	return tx, nil
+}
+
+// GetTransactionsByBlockHashWithAddresses is GetTransactionsByBlockHash with
+// the addresses filled as GetTransactionByHashWithAddresses does.
+func (d *Database) GetTransactionsByBlockHashWithAddresses(
+	ctx context.Context,
+	blockHash []byte,
+	txn *Txn,
+) ([]models.Transaction, error) {
+	if len(blockHash) == 0 {
+		return nil, nil
+	}
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	txs, err := d.GetTransactionsByBlockHash(ctx, blockHash, txn)
+	if err != nil {
+		return nil, err
+	}
+	for i := range txs {
+		if err := fillTransactionAddresses(&txs[i], txn); err != nil {
+			return nil, err
+		}
+	}
+	return txs, nil
+}
+
+// fillTransactionAddresses sets Address on each input and output of tx that
+// lacks one by decoding its output CBOR. The CBOR is not kept on the row.
+func fillTransactionAddresses(tx *models.Transaction, txn *Txn) error {
+	fill := func(u *models.Utxo) error {
+		if len(u.Address) > 0 {
+			return nil
+		}
+		if err := loadCbor(u, txn); err != nil {
+			return fmt.Errorf(
+				"load UTxO %x#%d address: %w", u.TxId, u.OutputIdx, err,
+			)
+		}
+		output, err := u.Decode()
+		u.Cbor = nil
+		if err != nil {
+			return fmt.Errorf(
+				"decode UTxO %x#%d address: %w", u.TxId, u.OutputIdx, err,
+			)
+		}
+		u.Address = []byte(output.Address().String())
+		return nil
+	}
+	for _, list := range [][]models.Utxo{tx.Inputs, tx.Outputs} {
+		for i := range list {
+			if err := fill(&list[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // GetTransactionSlotByHash returns the slot of the applied transaction with
 // hash. Identity-only transaction rows are not applied transactions.
 func (d *Database) GetTransactionSlotByHash(
