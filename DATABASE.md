@@ -194,13 +194,28 @@ does not bound preliminary B-tree counts. Databases of at most 4 MiB retain
 native analysis of the main schema under a write lock, with the byte cap
 rechecked after locking. Attached databases are not included.
 Larger databases instead copy at most
-1000 rows (and approximately 16 MiB of values) per rowid table into an in-memory
-database with the original table and index definitions. Row counts use SQLite's
-physical B-tree estimate: the first leaf's cell count multiplied by ancestor
-fanout, read through `sqlite_dbpage` in at most 20 page lookups per object.
+1000 rows (and approximately 16 MiB of values) per table into an in-memory
+database with the original table and index definitions. A rowid table is
+sampled in windows of its rowid range. A `WITHOUT ROWID` table, such as
+`asset_holding`, is sampled in windows of its leading primary key column when
+that column holds integers, each window taking every row of the key it lands
+on (at most 16), and otherwise as its first rows in key order; its
+primary key's statistics are recorded under the table's own name, as native
+`ANALYZE` records them. Without them SQLite takes such a table for a small one:
+on a Preprod database indexed from genesis it scanned all of `asset_holding`
+for `GetAssetHoldingChange` instead of reading the slot range from
+`idx_utxo_added_slot`. Row counts use a
+physical B-tree estimate: the mean of 16 random root-to-leaf descents, each
+multiplying the cells it meets by the fanouts above them, read through
+`sqlite_dbpage` (at most 20 pages per descent). The first leaf alone, as
+SQLite's own estimate reads it, packs the smallest keys and overstated
+`asset_holding` 2.4-fold on Preprod.
 Skipped AUTOINCREMENT values and deleted rowids are not counted as rows.
 Prefix estimates combine sampled distinct-value frequencies with up to eight
-covered-index group probes per prefix, each limited to 1024 entries. A partial
+covered-index group probes per prefix, each limited to 1024 entries, and up
+to 32 when the first eight mix capped and fully counted groups. Their harmonic
+mean stands once any group is counted fully; only when every probe is capped
+does the sampled distinct-value estimate stand. A partial
 index missed by the table sample still receives its physical cardinality and
 bounded group probes; unresolved prefix counts remain conservative. Expression
 keys use native analysis of the bounded scratch rows, preserving expression
@@ -259,7 +274,8 @@ which were counted at the old size, and reloads the statistics on the write
 connection and the read pool. SQLite records a zero count for an index or table
 that was empty when analyzed, and a zero stays zero under any scale, so each
 zero entry of a table that now holds rows is analyzed again on its own, bounded
-like a full pass. The rescale and each of those analyzes commit before the
+like a full pass; for a `WITHOUT ROWID` table, which has no highest rowid,
+that is decided by the entry's own B-tree estimate. The rescale and each of those analyzes commit before the
 reload, so when a pass fails after any of them the reload stays due, and the
 next pass reloads even though it finds the counts already matching. Statistics taken when `transaction` held a few
 rows otherwise turn the writer's hash lookups (`GetTransactionIdentitiesByHash`,
