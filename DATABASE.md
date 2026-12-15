@@ -1385,8 +1385,18 @@ checksum drift, missing predecessors, unknown phases, inconsistent completion
 state, and a database newer than the binary are hard startup errors. File-backed
 SQLite uses a cross-process lock file and in-memory SQLite uses a process lock. Store
 readiness remains false until the locked, offline run succeeds. PostgreSQL/MySQL
-advisory locks are connection-owned for the complete migration run. Optional SQLite
-VACUUM receives the provider stop context. The SQLite driver requests
+advisory locks are connection-owned for the complete migration run. MySQL
+`GET_LOCK` names are shared by every database on the server, so the MySQL lock
+name derives from a random secret stored in the single-row
+`dingo_migration_lock` table (`id`, `secret`) of the migrated database. The
+locker reads the secret first and creates the table and row only when they are
+absent, before taking the lock, so once the table exists a user without the
+`CREATE` privilege can start the node; the runner's user-table check,
+the restore/reset data check, and the consensus copy all treat it as migration
+bookkeeping, and `mysqldump` backups leave it out, so a restored database
+generates its own secret on first start. A binary that used the previous name
+does not exclude a binary that uses this one. Optional SQLite VACUUM receives
+the provider stop context. The SQLite driver requests
 `sqlite3_interrupt` when an `ExecContext` or `QueryContext` context is canceled.
 A progress callback retains cancellation observed before execution, so
 cancellation during parameter binding is not lost when SQLite starts its first
@@ -1779,11 +1789,12 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   view sitting alongside dingo's own tables would either abort the reset or make
   an otherwise-empty database wrongly report "not empty" with no way to fix it.
   Before dropping anything, `resetDatabase` also calls `refuseIfTargetHasData`,
-  which checks every table besides the migrations bookkeeping table
-  (`schema_migrations`) for an actual row and refuses with a clear error if any
-  has one: dingo's own migrations never insert into a domain table, so a
-  database `restoreMetadataStore`'s brief resolve-and-start just finished
-  migrating has zero rows in everything else, and a nonzero count anywhere means
+  which checks every table besides the migrations bookkeeping tables
+  (`schema_migrations` and the MySQL `dingo_migration_lock`) for an actual row
+  and refuses with a clear error if any has one: dingo's own migrations never
+  insert into a domain table, so a database `restoreMetadataStore`'s brief
+  resolve-and-start just finished migrating has zero rows in everything else,
+  and a nonzero count anywhere means
   this target isn't that — most plausibly a live node's own database, reused or
   pointed at by a misconfigured DSN, whose real accumulated data `Reset`'s
   unconditional `DROP TABLE` would otherwise destroy with no way back. For
@@ -1891,7 +1902,9 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   also runs with `--single-transaction`, giving it one consistent InnoDB
   snapshot for the whole dump without blocking concurrent writers — without it,
   a node actively writing metadata during the dump could leave a backup mixing
-  rows from different points in time. Both backends refuse to restore when the
+  rows from different points in time. It also passes `--ignore-table` for
+  `dingo_migration_lock`, so a dump never carries the secret the source's
+  migration lock name derives from. Both backends refuse to restore when the
   target already has tables in the operation's schema or database scope — there
   is no fresh, never-created data directory to enforce this the way
   badger/sqlite's file-based contracts do, so it's checked explicitly instead of
