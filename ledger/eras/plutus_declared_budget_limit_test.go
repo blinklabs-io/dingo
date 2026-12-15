@@ -51,61 +51,103 @@ func TestPlutusPhase2LimitsExecutionToDeclaredBudget(t *testing.T) {
 	conwayPhase1UtxoValidationRules = nil
 
 	maxTx := lcommon.ExUnits{Steps: 10_000_000, Memory: 10_000_000}
+	// Full cost of the validity-outcome script under
+	// syntheticFullCostModel, trailing step batch included.
+	exactCost := lcommon.ExUnits{Steps: 800, Memory: 800}
 	tests := []struct {
 		name     string
 		version  lang.LanguageVersion
 		validate func(lcommon.Transaction) error
 	}{
-		{"alonzo Plutus V1", lang.LanguageVersionV1, func(tx lcommon.Transaction) error {
-			return ValidateTxAlonzo(tx, 0, newMockLedgerState(),
-				&alonzo.AlonzoProtocolParameters{
-					ProtocolMajor: 5,
-					MaxTxExUnits:  maxTx,
-					CostModels: map[uint][]int64{
-						0: syntheticFullCostModel(t, lang.LanguageVersionV1),
-					},
-				})
-		}},
-		{"babbage Plutus V1", lang.LanguageVersionV1, func(tx lcommon.Transaction) error {
-			return ValidateTxBabbage(tx, 0, newMockLedgerState(),
-				&babbage.BabbageProtocolParameters{
-					ProtocolMajor: 7,
-					MaxTxExUnits:  maxTx,
-					CostModels: map[uint][]int64{
-						0: syntheticFullCostModel(t, lang.LanguageVersionV1),
-					},
-				})
-		}},
-		{"babbage Plutus V2", lang.LanguageVersionV2, func(tx lcommon.Transaction) error {
-			return ValidateTxBabbage(tx, 0, newMockLedgerState(),
-				&babbage.BabbageProtocolParameters{
-					ProtocolMajor: 7,
-					MaxTxExUnits:  maxTx,
-					CostModels: map[uint][]int64{
-						1: syntheticFullCostModel(t, lang.LanguageVersionV2),
-					},
-				})
-		}},
-		{"conway Plutus V1", lang.LanguageVersionV1, func(tx lcommon.Transaction) error {
-			return ValidateTxConway(tx, 0, newMockLedgerState(),
-				&conway.ConwayProtocolParameters{
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{Major: 9},
-					MaxTxExUnits:    maxTx,
-					CostModels: map[uint][]int64{
-						0: syntheticFullCostModel(t, lang.LanguageVersionV1),
-					},
-				})
-		}},
-		{"conway Plutus V2", lang.LanguageVersionV2, func(tx lcommon.Transaction) error {
-			return ValidateTxConway(tx, 0, newMockLedgerState(),
-				&conway.ConwayProtocolParameters{
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{Major: 9},
-					MaxTxExUnits:    maxTx,
-					CostModels: map[uint][]int64{
-						1: syntheticFullCostModel(t, lang.LanguageVersionV2),
-					},
-				})
-		}},
+		{
+			"alonzo Plutus V1",
+			lang.LanguageVersionV1,
+			func(tx lcommon.Transaction) error {
+				return ValidateTxAlonzo(tx, 0, newMockLedgerState(),
+					&alonzo.AlonzoProtocolParameters{
+						ProtocolMajor: 5,
+						MaxTxExUnits:  maxTx,
+						CostModels: map[uint][]int64{
+							0: syntheticFullCostModel(
+								t,
+								lang.LanguageVersionV1,
+							),
+						},
+					})
+			},
+		},
+		{
+			"babbage Plutus V1",
+			lang.LanguageVersionV1,
+			func(tx lcommon.Transaction) error {
+				return ValidateTxBabbage(tx, 0, newMockLedgerState(),
+					&babbage.BabbageProtocolParameters{
+						ProtocolMajor: 7,
+						MaxTxExUnits:  maxTx,
+						CostModels: map[uint][]int64{
+							0: syntheticFullCostModel(
+								t,
+								lang.LanguageVersionV1,
+							),
+						},
+					})
+			},
+		},
+		{
+			"babbage Plutus V2",
+			lang.LanguageVersionV2,
+			func(tx lcommon.Transaction) error {
+				return ValidateTxBabbage(tx, 0, newMockLedgerState(),
+					&babbage.BabbageProtocolParameters{
+						ProtocolMajor: 7,
+						MaxTxExUnits:  maxTx,
+						CostModels: map[uint][]int64{
+							1: syntheticFullCostModel(
+								t,
+								lang.LanguageVersionV2,
+							),
+						},
+					})
+			},
+		},
+		{
+			"conway Plutus V1",
+			lang.LanguageVersionV1,
+			func(tx lcommon.Transaction) error {
+				return ValidateTxConway(tx, 0, newMockLedgerState(),
+					&conway.ConwayProtocolParameters{
+						ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+							Major: 9,
+						},
+						MaxTxExUnits: maxTx,
+						CostModels: map[uint][]int64{
+							0: syntheticFullCostModel(
+								t,
+								lang.LanguageVersionV1,
+							),
+						},
+					})
+			},
+		},
+		{
+			"conway Plutus V2",
+			lang.LanguageVersionV2,
+			func(tx lcommon.Transaction) error {
+				return ValidateTxConway(tx, 0, newMockLedgerState(),
+					&conway.ConwayProtocolParameters{
+						ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+							Major: 9,
+						},
+						MaxTxExUnits: maxTx,
+						CostModels: map[uint][]int64{
+							1: syntheticFullCostModel(
+								t,
+								lang.LanguageVersionV2,
+							),
+						},
+					})
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -125,11 +167,24 @@ func TestPlutusPhase2LimitsExecutionToDeclaredBudget(t *testing.T) {
 			)
 			require.Equal(t, cek.ErrCodeBudgetExhausted, budgetErr.Code)
 
-			// Control: a declared budget that covers the script still passes.
-			okTx := newConwayValidityOutcomeTx(
-				t, true, test.version, false, maxTx,
+			// The declared budget is the machine limit, not a margin: the
+			// script's exact cost passes, and one unit less in either
+			// dimension fails on the trailing step batch.
+			exactTx := newConwayValidityOutcomeTx(
+				t, true, test.version, false, exactCost,
 			)
-			require.NoError(t, test.validate(okTx))
+			require.NoError(t, test.validate(exactTx))
+			for _, short := range []lcommon.ExUnits{
+				{Steps: exactCost.Steps - 1, Memory: exactCost.Memory},
+				{Steps: exactCost.Steps, Memory: exactCost.Memory - 1},
+			} {
+				shortTx := newConwayValidityOutcomeTx(
+					t, true, test.version, false, short,
+				)
+				err := test.validate(shortTx)
+				require.ErrorAs(t, err, &scriptErr, "declared %+v", short)
+				require.ErrorAs(t, scriptErr.Err, &budgetErr)
+			}
 		})
 	}
 }
