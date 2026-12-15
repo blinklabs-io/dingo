@@ -201,7 +201,7 @@ func CalculateBaseRewards(
 			poolRewards[i].PoolReward = scaled[i]
 			leader, err := leaderRewardChecked(
 				scaled[i],
-				pools[i].Cost,
+				params.effectiveCost(pools[i].Cost),
 				params.effectiveMargin(pools[i].Margin),
 				pools[i].OwnerStake,
 				pools[i].DelegatedStake,
@@ -388,7 +388,7 @@ func ApplyPoolMemberRewards(
 		}
 		amount, err := memberRewardChecked(
 			poolReward.PoolReward,
-			pool.Cost,
+			params.effectiveCost(pool.Cost),
 			params.effectiveMargin(pool.Margin),
 			delegator.Stake,
 			pool.DelegatedStake,

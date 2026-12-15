@@ -34,14 +34,17 @@ import (
 )
 
 // dijkstraScopingState wraps the fixture ledger state with the committee
-// credential and pool-margin queries the governance and entity rules read, so
+// credential and pool VRF queries the governance and entity rules read, so
 // those rules have state to reject against when they run.
 type dijkstraScopingState struct {
 	*taggedCommitteeLedgerState
-	floor *big.Rat
 }
 
-func (s *dijkstraScopingState) MinPoolMargin() *big.Rat { return s.floor }
+func (*dijkstraScopingState) IsFutureVrfKeyInUse(
+	lcommon.Blake2b256,
+) (bool, lcommon.PoolKeyHash, error) {
+	return false, lcommon.PoolKeyHash{}, nil
+}
 
 // The scoping fixture has an authoritative empty elected committee.
 func (s *dijkstraScopingState) CommitteeHotCredentialColdCredentials(
@@ -71,39 +74,28 @@ func dijkstraScopingFailingV3Script(t *testing.T) lcommon.Script {
 	return lcommon.PlutusV3Script(scriptBytes)
 }
 
+// dijkstraScopingPassingV3Script is a Plutus V3 script that succeeds when
+// applied to its single script-context argument.
+func dijkstraScopingPassingV3Script(t *testing.T) lcommon.Script {
+	t.Helper()
+	program := &syn.Program[syn.DeBruijn]{
+		Version: lang.LanguageVersion{1, 1, 0},
+		Term: &syn.Lambda[syn.DeBruijn]{
+			Body: &syn.Constant{Con: &syn.Unit{}},
+		},
+	}
+	flat, err := syn.Encode(program)
+	require.NoError(t, err)
+	scriptBytes, err := cbor.Encode(flat)
+	require.NoError(t, err)
+	return lcommon.PlutusV3Script(scriptBytes)
+}
+
 func dijkstraScopingSignerHash() [28]byte {
 	seed := make([]byte, ed25519.SeedSize)
 	seed[0] = 0x77
 	publicKey := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
 	return lcommon.Blake2b224Hash(publicKey)
-}
-
-// dijkstraScopingPoolCert builds a pool registration at a 0.1% margin through
-// the wire decoder, which is the only way to populate the certificate's
-// reward-account metadata that its encoder requires.
-func dijkstraScopingPoolCert(
-	t *testing.T,
-	operator [28]byte,
-) *lcommon.PoolRegistrationCertificate {
-	t.Helper()
-	rewardAccount := append([]byte{0xe0}, operator[:]...)
-	raw, err := cbor.Encode([]any{
-		uint64(lcommon.CertificateTypePoolRegistration),
-		operator[:],
-		make([]byte, 32),
-		uint64(0),
-		uint64(0),
-		cbor.Rat{Rat: big.NewRat(1, 1000)},
-		rewardAccount,
-		[]any{operator[:]},
-		[]any{},
-		nil,
-	})
-	require.NoError(t, err)
-	var cert lcommon.PoolRegistrationCertificate
-	_, err = cbor.Decode(raw, &cert)
-	require.NoError(t, err)
-	return &cert
 }
 
 // newDijkstraScopingTx returns a transaction that passes every always-run rule
@@ -115,11 +107,21 @@ func newDijkstraScopingTx(
 	mutate func(*gdijkstra.DijkstraTransactionBody),
 ) (*gdijkstra.DijkstraTransaction, lcommon.LedgerState, *gdijkstra.DijkstraProtocolParameters) {
 	t.Helper()
-	tx, base, params := newDijkstraReferenceOverlapScriptTx(
-		t,
-		dijkstraScopingFailingV3Script(t),
-		valid,
+	return newDijkstraScopingTxWithScript(
+		t, dijkstraScopingFailingV3Script(t), valid, mutate,
 	)
+}
+
+// newDijkstraScopingTxWithScript is newDijkstraScopingTx with a chosen Plutus
+// script, so a declared-valid transaction can pass phase 2.
+func newDijkstraScopingTxWithScript(
+	t *testing.T,
+	script lcommon.Script,
+	valid bool,
+	mutate func(*gdijkstra.DijkstraTransactionBody),
+) (*gdijkstra.DijkstraTransaction, lcommon.LedgerState, *gdijkstra.DijkstraProtocolParameters) {
+	t.Helper()
+	tx, base, params := newDijkstraReferenceOverlapScriptTx(t, script, valid)
 	// Proposals and votes are rejected beside Plutus V1/V2 scripts for either
 	// declaration, and V3 rejects a reference input that is also spent.
 	tx.Body.TxReferenceInputs = cbor.SetType[shelley.ShelleyTransactionInput]{}
@@ -143,7 +145,6 @@ func newDijkstraScopingTx(
 			mockLedgerState: base,
 			available:       true,
 		},
-		floor: big.NewRat(150, 10_000),
 	}
 	return tx, state, params
 }
@@ -276,15 +277,19 @@ func TestValidateTxDijkstraScopesSemanticRulesToDeclaredValidity(t *testing.T) {
 			anyPhase: true,
 		},
 		{
-			name: "pool registration below the margin floor",
+			name: "pool registration with an oversized metadata hash",
 			mutate: func(t *testing.T, b *gdijkstra.DijkstraTransactionBody) {
 				b.TxCertificates = []lcommon.CertificateWrapper{{
-					Type:        uint(lcommon.CertificateTypePoolRegistration),
-					Certificate: dijkstraScopingPoolCert(t, signer),
+					Type: uint(lcommon.CertificateTypePoolRegistration),
+					Certificate: dijkstraPoolMinimaCert(
+						t, signer, 0, big.NewRat(1, 1000),
+						make([]byte, lcommon.Blake2b256Size+1),
+					),
 				}}
 			},
 			check: func(t *testing.T, err error) {
-				require.ErrorContains(t, err, "below minimum pool margin")
+				var e shelley.PoolMetadataHashTooBigError
+				require.ErrorAs(t, err, &e)
 			},
 		},
 		{

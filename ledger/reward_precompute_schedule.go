@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/big"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -409,13 +408,4 @@ func (ls *LedgerState) precomputeStakeRewardsSinglePass(
 			applicationBoundarySlot,
 		)
 	})
-}
-
-// MinPoolMargin returns the CIP-23 minimum pool margin as a rational in [0, 1],
-// or nil when disabled (config value 0). It satisfies the eras package
-// MinPoolMarginProvider interface used by the Dijkstra pool-margin-floor
-// certificate rule; the Dijkstra-only era gate is inherent because only
-// ValidateTxDijkstra consults it.
-func (ls *LedgerState) MinPoolMargin() *big.Rat {
-	return epochengine.MinPoolMarginRat(ls.config.MinPoolMargin)
 }
