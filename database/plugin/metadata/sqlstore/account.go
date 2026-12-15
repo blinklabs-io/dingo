@@ -2163,13 +2163,13 @@ func (s *Store) creditedAccounts(
 	db queryer,
 	refs []models.StakeCredentialRef,
 	reads *foldReads,
-) (map[string]*creditedAccount, error) {
-	accounts := make(map[string]*creditedAccount, len(refs))
+) (map[string]creditedAccount, error) {
+	accounts := make(map[string]creditedAccount, len(refs))
 	keysByTag := make(map[uint8][]any)
 	for _, ref := range refs {
 		if held, read := reads.takeAccount(ref.MapKey()); read {
 			if held != nil {
-				accounts[ref.MapKey()] = held
+				accounts[ref.MapKey()] = *held
 			}
 			continue
 		}
@@ -2202,7 +2202,7 @@ WHERE credential_tag = ? AND active = TRUE
 				_ = accountRows.Close()
 				return nil, fmt.Errorf("scan credited account: %w", err)
 			}
-			account := &creditedAccount{
+			account := creditedAccount{
 				id: id, reward: reward, pool: pool, addedSlot: addedSlot,
 				exp: expirationOf(expiration),
 			}
