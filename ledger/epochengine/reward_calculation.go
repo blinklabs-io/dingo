@@ -221,6 +221,29 @@ func (e *Engine) rewardEpochIsByron(
 	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
 }
 
+// SeedsGenesisStakeSnapshots reports whether the Set/Go stake snapshots of
+// the first epochs hold genesis staking: the network declares Shelley at
+// epoch 0 and epoch 0 is in Conway or later. The reward basis and the
+// stake-snapshot query both read it, so they cannot disagree.
+//
+// The era condition is Dingo's compatibility rule, not a ledger rule. A
+// canonical chain that starts before Conway was produced by nodes that leave
+// Set/Go empty at genesis, as cardano-node 10.1.4 does, so its round into
+// epoch 2 pays nothing. Conway-genesis test networks keep the seeded
+// snapshots of the reference nodes they are tested against.
+func (e *Engine) SeedsGenesisStakeSnapshots(txn ledgerdb.Txn) (bool, error) {
+	cfg := e.config.CardanoNodeConfig
+	if cfg == nil || cfg.TestShelleyHardForkAtEpoch == nil ||
+		*cfg.TestShelleyHardForkAtEpoch != 0 {
+		return false, nil
+	}
+	row, err := e.ledgerDB().GetEpoch(0, txn)
+	if err != nil {
+		return false, fmt.Errorf("get genesis epoch: %w", err)
+	}
+	return row != nil && row.EraId >= eras.ConwayEraDesc.Id, nil
+}
+
 // byronBasisRound reports whether the round applied at the boundary into
 // newEpoch has part of its basis in Byron, which has no pparams or stake
 // snapshot, and which Byron-derived round it is. It reads only epoch rows, so
@@ -1085,13 +1108,12 @@ func (e *Engine) CalculateStakeRewardApplication(
 		)
 	}
 
-	// An explicit Shelley-at-zero bootstrap seeds Set/Go from genesis Mark,
-	// as seedInitialStakeSnapshots does in the reference consensus node.
-	// Version-triggered networks retain the empty bootstrap Go snapshot.
-	genesisConfig := e.config.CardanoNodeConfig
-	warmGenesis := genesisConfig != nil &&
-		genesisConfig.TestShelleyHardForkAtEpoch != nil &&
-		*genesisConfig.TestShelleyHardForkAtEpoch == 0
+	// Without genesis-seeded Set/Go snapshots the bootstrap rounds read an
+	// empty Go snapshot and pay no stake rewards.
+	warmGenesis, err := e.SeedsGenesisStakeSnapshots(txn)
+	if err != nil {
+		return nil, false, err
+	}
 	zeroLeaders := zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)
 	if epochs.Bootstrap && !warmGenesis {
 		SuppressBootstrapStakeRewards(result)
