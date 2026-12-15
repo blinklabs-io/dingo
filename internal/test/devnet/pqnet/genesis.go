@@ -98,15 +98,16 @@ func writeGenesis(
 	shelley["securityParam"] = securityParam
 	shelley["slotsPerKESPeriod"] = cfg.slotsPerKESPeriod
 	shelley["maxKESEvolutions"] = 62
-	shelley["maxLovelaceSupply"] = 2_000_000_000_000
+	shelley["maxLovelaceSupply"] = int64(2_000_000_000_000)
 	shelley["initialFunds"] = funds
 	shelley["staking"] = map[string]any{"pools": pools, "stake": stake}
 	params, _ := shelley["protocolParams"].(map[string]any)
 	if params == nil {
 		return errors.New("shelley template has no protocolParams")
 	}
-	// A post-quantum header is about 27.5 KB, so the classical limits cannot
-	// hold one, and a transaction carries a 1.3 KB signature per witness.
+	// A post-quantum header carries a LaV proof of about 14 KB and a 2.8 KB
+	// KES signature, so the classical limits cannot hold one, and a
+	// transaction carries a 1.3 KB signature per witness.
 	params["maxBlockHeaderSize"] = 32768
 	params["maxTxSize"] = 65536
 	params["maxBlockBodySize"] = 262144
