@@ -130,16 +130,35 @@ func completeImportProgress(
 		return err
 	}
 	if err := db.BlobTxn(true).Do(func(txn *database.Txn) error {
-		for _, key := range importProgressKeys {
-			if err := db.DeleteChainState(key, txn); err != nil {
-				return fmt.Errorf("cleaning up import progress %q: %w", key, err)
-			}
+		if err := deleteImportProgress(db, txn); err != nil {
+			return err
 		}
 		return db.SetImportedLedgerStateBoundary(boundary, txn)
 	}); err != nil {
 		return err
 	}
 	return db.SyncChainState()
+}
+
+// completeReplayProgress clears the import's progress after the ledger was
+// rebuilt by replay. No boundary is recorded: the replay applied every block,
+// so no part of the ledger is trusted from a snapshot.
+func completeReplayProgress(db *database.Database) error {
+	if err := db.BlobTxn(true).Do(func(txn *database.Txn) error {
+		return deleteImportProgress(db, txn)
+	}); err != nil {
+		return err
+	}
+	return db.SyncChainState()
+}
+
+func deleteImportProgress(db *database.Database, txn *database.Txn) error {
+	for _, key := range importProgressKeys {
+		if err := db.DeleteChainState(key, txn); err != nil {
+			return fmt.Errorf("cleaning up import progress %q: %w", key, err)
+		}
+	}
+	return nil
 }
 
 // selectLedgerStateSnapshot searches result's ancillary tree for the newest

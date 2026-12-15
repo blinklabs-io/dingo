@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,4 +276,21 @@ func TestConsensusCopyBatchAndCursorAreAtomic(t *testing.T) {
 			Scan(&count),
 	)
 	require.Equal(t, 3, count)
+}
+
+// The MySQL migration lock table lives beside the schema in the destination;
+// copying the source's row over it would make two databases share a lock name.
+func TestCoreCopyPlanSkipsMigrationLockTable(t *testing.T) {
+	t.Parallel()
+	store, db := newManagementTestStoreWithRawDB(t)
+	ctx := t.Context()
+	_, err := db.ExecContext(
+		ctx,
+		"CREATE TABLE "+migrations.LockTableName+
+			" (id INTEGER PRIMARY KEY, secret TEXT NOT NULL)",
+	)
+	require.NoError(t, err)
+	copied, err := store.coreCopyTables(ctx)
+	require.NoError(t, err)
+	require.NotContains(t, copied, migrations.LockTableName)
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 )
 
 // runMysqldump writes the dump to the staging path.
@@ -222,7 +223,17 @@ func backupMySQL(ctx context.Context, dsn, dstPath string) error {
 	// transaction for the whole dump, giving a consistent snapshot without
 	// blocking concurrent writers (InnoDB-only; dingo's metadata schema is
 	// InnoDB throughout).
-	args = append(args, "--single-transaction", database)
+	//
+	// The migration lock table is left out: its secret is what keeps the
+	// lock name private to this database, and a dump that carried it would
+	// give every database restored from it the same, now known, name. A
+	// restored database gets a fresh secret when its store first starts.
+	args = append(
+		args,
+		"--single-transaction",
+		"--ignore-table="+database+"."+migrations.LockTableName,
+		database,
+	)
 	err = sqlstore.PublishBackupFile(dstPath, func(stagedPath string) error {
 		return runMysqldump(ctx, env, args, stagedPath)
 	})
@@ -444,7 +455,7 @@ func refuseIfTargetHasData(
 		return nil
 	}
 	for _, name := range tables {
-		if name == migrationsTableName {
+		if name == migrationsTableName || name == migrations.LockTableName {
 			continue
 		}
 		quoted := mysqlQuoteIdentifier(
