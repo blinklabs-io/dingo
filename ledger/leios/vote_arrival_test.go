@@ -197,7 +197,9 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 	// header invalidation drops the arrival time with the announcement, as
 	// it does for one armed from chainsync alone: a re-admission is timed
 	// from its own admission.
-	t.Run("a header invalidation drops the consumed arrival", func(t *testing.T) {
+	// A discarded header was authenticated when it arrived, so its
+	// re-admission keeps that arrival (blinklabs-io/dingo#7787).
+	t.Run("a header invalidation keeps the consumed arrival", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			base := time.Now()
 			onTime := base.Add(200 * time.Millisecond)
@@ -220,16 +222,13 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 			)
 			time.Sleep(time.Until(late))
 			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
-			assert.Equal(
-				t, voteNotEmittedLateHeader,
-				announcementReadiness(t, fixture, rbHash),
-			)
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
 		})
 	})
 
-	// A header the invalidation names was discarded, so a re-admission is
-	// timed from its own admission and must not reuse an old arrival.
-	t.Run("an invalidation drops a named header's stamp", func(t *testing.T) {
+	// A header the invalidation names before the chain armed it keeps its
+	// unconsumed stamp for the same reason.
+	t.Run("an invalidation keeps a named header's stamp", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			base := time.Now()
 			onTime := base.Add(200 * time.Millisecond)
@@ -249,10 +248,7 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 			})
 			time.Sleep(time.Until(late))
 			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
-			assert.Equal(
-				t, voteNotEmittedLateHeader,
-				announcementReadiness(t, fixture, rbHash),
-			)
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
 		})
 	})
 
@@ -394,13 +390,14 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 	})
 }
 
-// TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard covers an arrival
+// TestVoteManagerKeepsArrivalReportsFromBeforeADiscard covers an arrival
 // report that reaches the vote manager only after the chain discarded the
-// header it is for. A header the chain discarded is re-admitted timed from its
-// own admission, so a report of a reception from before the discard must not
-// stamp it again or lower it once re-armed. A reception after the discard is
-// a new arrival and still counts.
-func TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard(t *testing.T) {
+// header it is for. The report is still an authenticated arrival of that
+// header, and a re-admission is timed from the header's earliest
+// authenticated arrival as in the Haskell node (blinklabs-io/dingo#7787), so
+// the report stamps it, or lowers it once re-armed. A reception after the
+// discard counts too.
+func TestVoteManagerKeepsArrivalReportsFromBeforeADiscard(t *testing.T) {
 	t.Parallel()
 
 	named := func(reason string) func(*managerFixture, lcommon.Blake2b256) {
@@ -433,6 +430,7 @@ func TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard(t *testing.T) {
 	}{
 		{"a named invalidation", false, named(chain.HeaderInvalidationLocalBlock)},
 		{"a named rollback", true, named(chain.HeaderInvalidationRollback)},
+		{"a named queue clear", true, named(chain.HeaderInvalidationQueueCleared)},
 		{"a point invalidation", true, pointInvalidation},
 		{"a rollback", true, rollback},
 	} {
@@ -454,15 +452,12 @@ func TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard(t *testing.T) {
 				fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
 				time.Sleep(time.Until(late))
 				armFromChainHeader(fixture, rbHash, ebHash, 3, late)
-				assert.Equal(
-					t, voteNotEmittedLateHeader,
-					announcementReadiness(t, fixture, rbHash),
-				)
+				assert.Empty(t, announcementReadiness(t, fixture, rbHash))
 			})
 		})
 	}
 
-	t.Run("a delayed report does not lower a re-admission", func(t *testing.T) {
+	t.Run("a delayed report lowers a re-admission", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			base := time.Now()
 			onTime := base.Add(200 * time.Millisecond)
@@ -478,10 +473,7 @@ func TestVoteManagerIgnoresArrivalReportsFromBeforeADiscard(t *testing.T) {
 			time.Sleep(time.Until(late))
 			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
 			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-			assert.Equal(
-				t, voteNotEmittedLateHeader,
-				announcementReadiness(t, fixture, rbHash),
-			)
+			assert.Empty(t, announcementReadiness(t, fixture, rbHash))
 		})
 	})
 
