@@ -169,9 +169,12 @@ so their lifecycle adapters honor cancellation only at the boundary:
 `StartFunc` returns early on `ctx.Err()` before beginning work, but it cannot
 interrupt a `Start` already in progress. The Badger provider is the exception:
 it threads the stop context into `CloseContext`, stops periodic value-log GC,
-and returns at the deadline while a non-cancelable in-flight rewrite drains
-through the same one-time close. If a store's own start/stop accepts a context,
-thread it through instead.
+and drains a non-cancelable in-flight rewrite through a one-time close. A
+direct `CloseContext` call returns the context error at its deadline while that
+close continues in the background. The provider is registered with
+`DurableClose`, so the host calls it with a context that ignores the deadline
+and waits for the close to finish. If a store's own start/stop accepts a
+context, thread it through instead.
 
 Composition code must not treat a context-bounded storage `Stop` as proof that
 the resource has drained. A live replacement must either observe completed

@@ -64,7 +64,8 @@ func (n *Node) warnMainnetIndexerCapacity(
 	probe indexerCapacityProbe,
 ) {
 	if n.config.cfg == nil ||
-		n.config.cfg.NetworkMagic != ouroboros.NetworkCardanoMainnet.NetworkMagic {
+		n.config.cfg.NetworkMagic != ouroboros.NetworkCardanoMainnet.NetworkMagic ||
+		n.config.CardanoNodeConfig().IsPrimeMainnet() {
 		return
 	}
 	provider := n.storageSelections().Metadata.Provider

@@ -99,6 +99,8 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// onReadBlocked runs when a read has to wait on gate. Only tests set it.
+	onReadBlocked func()
 	// txIndexBackfillMu serializes transaction-index backfill merges and a
 	// lineage reset, whose DropPrefix must not race a historical merge.
 	txIndexBackfillMu sync.Mutex
@@ -113,6 +115,9 @@ type Store struct {
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
 	// and added-row readers stepped over.
 	rangeRowsVisited atomic.Uint64
+	// restoredKeysOrdered counts the restored rows put in key order for a
+	// read as of a slot, so tests can bound the ordering work.
+	restoredKeysOrdered atomic.Uint64
 	// journalEntriesVisited counts the state journal entries the readers of
 	// rows as of a past slot stepped over.
 	journalEntriesVisited atomic.Uint64
@@ -127,6 +132,9 @@ type Store struct {
 	stakeCodec StakeKeyCodec
 	// log receives the progress of long rebuilds; nil discards it.
 	log *slog.Logger
+	// retryNotify observes the retry of an open that met an empty memtable.
+	// Only tests set it.
+	retryNotify badgermem.Notify
 }
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
@@ -156,7 +164,7 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if s.blockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(s.blockCacheSize)
 	}
-	db, _, err := badgermem.Open(opts)
+	db, _, err := badgermem.OpenNotify(opts, s.retryNotify)
 	if err != nil {
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
@@ -179,6 +187,12 @@ func Open(dir string, options ...Option) (*Store, error) {
 	}); err != nil {
 		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	}
+	// Before anything reads the journal families: a reclaim that stopped
+	// part way left keys in them that are not rows.
+	if err := s.reclaimPruned(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: reclaim %s: %w", dir, err)
 	}
 	if err := s.ensureAddressIndex(); err != nil {
 		_ = closeDB(db, s.logger())

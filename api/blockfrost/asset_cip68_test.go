@@ -280,9 +280,10 @@ func TestNodeAdapterAssetFallsBackToCIP25OnInvalidCIP68(t *testing.T) {
 		return b
 	}
 
-	// CIP-25 v2 keys the asset by its name bytes, which Go maps cannot hold.
+	// CIP-25 v2 keys the policy and asset by their bytes, which Go maps
+	// cannot hold.
 	label721 := slices.Concat(
-		[]byte{0xa2}, encode(policyHex),
+		[]byte{0xa2}, encode(policy),
 		[]byte{0xa1}, encode(user), encode(map[string]any{"name": "OVO 78"}),
 		encode("version"), encode(2),
 	)
@@ -293,6 +294,7 @@ func TestNodeAdapterAssetFallsBackToCIP25OnInvalidCIP68(t *testing.T) {
 		Metadata: slices.Concat([]byte{0xa1}, encode(uint64(721)), label721),
 	}
 	insertAdapterTransaction(t, raw, mint)
+	insertCIP25LabelRow(t, raw, mint)
 	_, err := raw.Exec(`
 INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
 VALUES (?, ?, ?, ?, 9, '1', 0)`, mint.Hash, policy, user, []byte("fp"))

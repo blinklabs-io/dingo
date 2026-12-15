@@ -174,11 +174,11 @@ func newIdenticalBlockForger(
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 		upstreamLive:      true,
 	}}
 	land := landing{clock: clock, hash: tc.landHash, headerOnly: tc.headerOnly}
-	return newRetryForger(
+	forger := newRetryForger(
 		t,
 		clock.retryTestSlotClock,
 		&retryTestBuilder{
@@ -195,6 +195,8 @@ func newIdenticalBlockForger(
 			configure(cfg, land)
 		},
 	)
+	pinForgeClock(forger)
+	return forger
 }
 
 func requireIdenticalBlockOutcome(

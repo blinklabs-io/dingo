@@ -1531,7 +1531,7 @@ func TestStoreLeiosEndorserBlockRejectsMalformedCompleteBodyBeforePublication(
 				point.Hash,
 			)]) == 1
 		},
-		time.Second,
+		testutil.AsyncWait,
 		"closure waiter to register",
 	)
 
@@ -1542,12 +1542,13 @@ func TestStoreLeiosEndorserBlockRejectsMalformedCompleteBodyBeforePublication(
 		leiosStorePeerOffered,
 	)
 	require.ErrorContains(t, err, "decode endorser tx 0")
-	testutil.RequireNoReceive(
-		t,
-		ready,
-		100*time.Millisecond,
-		"malformed transaction must not signal closure readiness",
-	)
+	// Signalling closure readiness wakes and deregisters every waiter, so a
+	// waiter still registered after the store returned was never signalled.
+	o.leiosMu.RLock()
+	waiters := len(o.leiosClosureWaiters[leiosBlockKey(point.Slot, point.Hash)])
+	o.leiosMu.RUnlock()
+	require.Equal(t, 1, waiters,
+		"malformed transaction must not signal closure readiness")
 	data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
 	require.False(t, data.completeTxCache())
@@ -1558,7 +1559,7 @@ func TestStoreLeiosEndorserBlockRejectsMalformedCompleteBodyBeforePublication(
 	require.False(t, testutil.RequireReceive(
 		t,
 		ready,
-		time.Second,
+		testutil.AsyncWait,
 		"closure waiter cancellation",
 	))
 	_, err = o.leiosDatabase().GetLeiosEBTxs(point.Hash, point.Slot)
@@ -2063,12 +2064,11 @@ func TestWaitForLeiosEndorserClosureWakesOnStore(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
 	result := make(chan bool, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			2*time.Second,
+		result <- o.waitForLeiosEndorserClosure(
+			t.Context(),
+			point.Slot,
+			point.Hash,
 		)
-		defer cancel()
-		result <- o.waitForLeiosEndorserClosure(ctx, point.Slot, point.Hash)
 	}()
 
 	// Register the waiter before storing so the store exercises the
@@ -2082,7 +2082,7 @@ func TestWaitForLeiosEndorserClosureWakesOnStore(t *testing.T) {
 				o.leiosClosureWaiters[leiosBlockKey(point.Slot, point.Hash)],
 			) > 0
 		},
-		2*time.Second,
+		testutil.AsyncWait,
 		"closure waiter to register",
 	)
 
@@ -2101,7 +2101,7 @@ func TestWaitForLeiosEndorserClosureWakesOnStore(t *testing.T) {
 		testutil.RequireReceive(
 			t,
 			result,
-			3*time.Second,
+			testutil.AsyncWait,
 			"closure wait to resolve after store",
 		),
 	)
@@ -2248,23 +2248,23 @@ func TestValidateLeiosEndorserBlockForHeaderKeepsCallerValidationBudget(
 	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(headerRaw)
 	require.NoError(t, err)
 
-	const tailBudget = 20 * time.Millisecond
+	// The caller's context has no deadline, so a deadline here can only be
+	// the tail budget that bounds the closure wait.
 	validationLedger := &fakeLeiosAnnouncementLedger{
 		txValidationFunc: func(ctx context.Context, _ gledger.BlockHeader) error {
-			timer := time.NewTimer(2 * tailBudget)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			if deadline, ok := ctx.Deadline(); ok {
+				return fmt.Errorf(
+					"validation inherited the tail-budget deadline %v",
+					deadline,
+				)
 			}
+			return ctx.Err()
 		},
 	}
 	o := newOuroboros(OuroborosConfig{
 		EnableLeios:             true,
 		LeiosAnnouncementLedger: validationLedger,
-		LeiosTxFetchTailBudget:  tailBudget,
+		LeiosTxFetchTailBudget:  testutil.AsyncWait,
 	})
 	defer func() { require.NoError(t, o.Close()) }()
 	require.NoError(t, o.storeLeiosEndorserBlock(

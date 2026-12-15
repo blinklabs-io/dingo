@@ -41,6 +41,18 @@ const releasePoll = 2 * time.Millisecond
 // is most likely another process's, which no wait here can release; the next
 // open then reports it.
 func WaitRelease(dir string, timeout time.Duration) bool {
+	return WaitReleaseNotify(dir, timeout, nil)
+}
+
+// WaitReleaseNotify is WaitRelease that calls onBusy, when non-nil, each time
+// the probe finds the lock held and before it waits to probe again. An
+// interrupted probe says nothing about the lock, so it is retried without
+// calling onBusy.
+func WaitReleaseNotify(
+	dir string,
+	timeout time.Duration,
+	onBusy func(),
+) bool {
 	f, err := os.Open(dir)
 	if err != nil {
 		return true
@@ -54,14 +66,22 @@ func WaitRelease(dir string, timeout time.Duration) bool {
 			_ = unix.Flock(fd, unix.LOCK_UN)
 			return true
 		}
-		retry := errors.Is(err, unix.EWOULDBLOCK) ||
-			errors.Is(err, unix.EINTR)
-		if !retry {
+		held := lockHeld(err)
+		if !held && !errors.Is(err, unix.EINTR) {
 			return true
+		}
+		if held && onBusy != nil {
+			onBusy()
 		}
 		if time.Now().After(deadline) {
 			return false
 		}
 		time.Sleep(releasePoll)
 	}
+}
+
+// lockHeld reports whether a failed non-blocking flock proves that another
+// descriptor holds the lock.
+func lockHeld(err error) bool {
+	return errors.Is(err, unix.EWOULDBLOCK)
 }

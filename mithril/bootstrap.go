@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/immutable"
+	"github.com/blinklabs-io/dingo/ledgerstate"
 )
 
 // Mithril artifact backends.
@@ -886,7 +887,16 @@ func hasLedgerFilesIn(root *os.Root) bool {
 			return true
 		}
 	}
-	return false
+	// A legacy state is the single file ledger/<slot>, which the loop above
+	// cannot see. The search the importer and snapshot create use decides it,
+	// so the layouts accepted here are the ones those accept, and it refuses
+	// the same symlinks and substitutions.
+	files, _, err := ledgerstate.OpenNewestSnapshot(root)
+	if err != nil {
+		return false
+	}
+	files.Close()
+	return true
 }
 
 // truncateDigest safely truncates a digest to at most 16

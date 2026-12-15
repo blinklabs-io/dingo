@@ -484,14 +484,14 @@ func TestRunOnceSkipsFetchResultWhenCanceled(t *testing.T) {
 	testutil.RequireReceive(
 		t,
 		requestStarted,
-		time.Second,
+		testutil.AsyncWait,
 		"off-chain metadata request should start",
 	)
 	cancel()
 	testutil.RequireReceive(
 		t,
 		done,
-		time.Second,
+		testutil.AsyncWait,
 		"runOnce should return after parent context cancellation",
 	)
 	require.Empty(t, store.results)

@@ -131,3 +131,40 @@ VALUES (?, ?, 0, ?, ?, ?)`,
 	require.Equal(t, 1, total)
 	require.Equal(t, 1, count)
 }
+
+func TestNodeAdapterAddressAndAccountUTXOsReleaseSnapshotBeforeBlockHashes(
+	t *testing.T,
+) {
+	t.Parallel()
+	adapter, raw, db := newSingleReadConnAdapter(t)
+	addr, _, _ := testKeyAddress(t, 0xb2, 0)
+	seedAddressOutput(
+		t, raw, db, addr, fill32(0x61), 1, 1_000_000, nil, nil,
+	)
+	stakeAddr, _ := seedStakeCredentialUtxos(t, adapter, raw, db, 1)
+	setIndexerTip(t, adapter, ochainsync.Tip{BlockNumber: 1})
+
+	ctx := context.Background()
+	page := PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc}
+	var (
+		total int
+		count int
+		err   error
+	)
+	requireCompletes(t, "AddressUTXOs", func() {
+		var rows []AddressUTXOInfo
+		rows, total, err = adapter.AddressUTXOs(ctx, addr.String(), page)
+		count = len(rows)
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, 1, count)
+	requireCompletes(t, "AccountUTXOs", func() {
+		var rows []AccountUTXOInfo
+		rows, total, err = adapter.AccountUTXOs(ctx, stakeAddr, page)
+		count = len(rows)
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, 1, count)
+}
