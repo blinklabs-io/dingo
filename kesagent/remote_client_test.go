@@ -986,8 +986,8 @@ func TestRemoteClientRedialsAStaleSession(t *testing.T) {
 }
 
 // silentAgent accepts TCP connections and never speaks TLS, so a dial hangs
-// until its deadline.
-func silentAgent(t *testing.T) string {
+// until the returned stop closes its connections.
+func silentAgent(t *testing.T) (addr string, stop func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -1007,7 +1007,7 @@ func silentAgent(t *testing.T) string {
 			conns = append(conns, c)
 		}
 	}()
-	return ln.Addr().String()
+	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
 // A Prepare stuck dialing must not hold a sign past its own SignTimeout, nor
@@ -1017,45 +1017,59 @@ func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	_, vkey, opCert := testKESMaterial(t)
 	client := newTestCert(t, "node")
 	certFile, keyFile := client.writePEM(t)
+	agentAddr, stopAgent := silentAgent(t)
 	c, err := NewRemoteClient(RemoteConfig{
-		Address:          silentAgent(t),
+		Address:          agentAddr,
 		ClientCertFile:   certFile,
 		ClientKeyFile:    keyFile,
 		ServerSPKISHA256: client.spki,
 		KESVKey:          vkey,
 		OpCert:           opCert,
-		HelloTimeout:     3 * time.Second,
+		HelloTimeout:     time.Minute,
 		SignTimeout:      300 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
+	// Registered after Close, so it runs first. Stopping the agent closes the
+	// connection the pending Prepare is dialing, which ends that Prepare and
+	// releases its hold on the session; Close does not wait for it, so
+	// without this a failing run would leave the Prepare dialing until
+	// HelloTimeout.
+	t.Cleanup(stopAgent)
 
 	prepared := make(chan error, 1)
 	go func() { prepared <- c.Prepare() }()
 	require.Eventually(t, func() bool { return len(c.turn) == 1 },
 		2*time.Second, 5*time.Millisecond, "Prepare never started dialing")
 
-	start := time.Now()
-	_, err = c.Sign(0, []byte("header"))
-	require.Error(t, err)
-	require.Less(t, time.Since(start), time.Second,
-		"Sign must give up within its SignTimeout while Prepare dials")
+	// Each call below must return while the Prepare is still dialing: the
+	// agent never answers, so the Prepare ends only once stopAgent closes the
+	// connection.
+	signErr := make(chan error, 1)
+	go func() {
+		_, err := c.Sign(0, []byte("header"))
+		signErr <- err
+	}()
+	require.Error(t, testutil.RequireReceive(t, signErr, 5*time.Second,
+		"Sign must give up within its SignTimeout while Prepare dials"))
+	require.Empty(t, prepared, "Prepare must still be dialing")
 
-	start = time.Now()
-	_ = c.CheckReady()
-	require.Less(t, time.Since(start), 100*time.Millisecond,
+	checked := make(chan struct{})
+	go func() {
+		_ = c.CheckReady()
+		close(checked)
+	}()
+	testutil.RequireReceive(t, checked, 5*time.Second,
 		"CheckReady must not wait on a dial")
+	require.Empty(t, prepared, "Prepare must still be dialing")
 
-	start = time.Now()
-	require.NoError(t, c.Close())
-	require.Less(t, time.Since(start), 100*time.Millisecond,
-		"Close must not wait on a dial")
-	select {
-	case err := <-prepared:
-		require.Error(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Prepare did not return")
-	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	require.NoError(t, testutil.RequireReceive(t, closed, 5*time.Second,
+		"Close must not wait on a dial"))
+	stopAgent()
+	require.Error(t, testutil.RequireReceive(t, prepared, 5*time.Second,
+		"Prepare did not return"))
 }
 
 // After a failed dial the backoff stops Prepare, but a sign at a leader slot
@@ -1176,7 +1190,9 @@ func TestRemoteClientOffersANewerOpCertForTheSamePool(t *testing.T) {
 				))
 				return
 			}
-			testutil.RequireNoReceive(t, offers, 20*time.Millisecond,
+			// The offer is made synchronously within admission, so Prepare
+			// returning means it has been made or never will be.
+			require.Empty(t, offers,
 				"a mismatch that cannot be a rotation is not offered")
 		})
 	}
@@ -1429,6 +1445,8 @@ func TestRemoteClientReplacementWaitsForASignInFlight(t *testing.T) {
 		<-signGate
 	}
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	swapWaiting := make(chan struct{}, 1)
+	c.swapWaiting = func() { swapWaiting <- struct{}{} }
 	t.Cleanup(releaseAdmission)
 	t.Cleanup(releaseSign)
 
@@ -1451,11 +1469,10 @@ func TestRemoteClientReplacementWaitsForASignInFlight(t *testing.T) {
 		"agent never read the sign request")
 
 	releaseAdmission()
-	// Not arriving is the claim: Prepare has its replacement but must not
-	// swap while the sign holds the session.
-	require.Never(t, func() bool { return len(prepared) != 0 },
-		300*time.Millisecond, 10*time.Millisecond,
-		"the swap must wait for the sign in flight")
+	// The replacement is admitted and has found the turn busy: it is now
+	// blocked behind the sign, so the swap cannot have happened.
+	testutil.RequireReceive(t, swapWaiting, 5*time.Second,
+		"the replacement never waited for the sign in flight")
 	c.mu.Lock()
 	same := c.conn == old
 	c.mu.Unlock()
@@ -1519,6 +1536,8 @@ func TestRemoteClientPrepareWaitsForAReplacementInFlight(t *testing.T) {
 	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
 	held, release := failingSecondAdmission(t, a)
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	awaiting := make(chan struct{}, 1)
+	c.awaitingReplacement = func() { awaiting <- struct{}{} }
 	t.Cleanup(release)
 
 	require.NoError(t, c.Prepare())
@@ -1532,17 +1551,18 @@ func TestRemoteClientPrepareWaitsForAReplacementInFlight(t *testing.T) {
 		"replacement admission never started")
 	second := make(chan error, 1)
 	go func() { second <- c.Prepare() }()
-	// Not arriving is the claim: the replacement is still being admitted.
-	require.Never(t, func() bool { return len(second) != 0 },
-		300*time.Millisecond, 10*time.Millisecond,
-		"a Prepare must wait for the replacement in flight")
+	testutil.RequireReceive(t, awaiting, 5*time.Second,
+		"the second Prepare never waited for the replacement in flight")
+	// The replacement is held, so its outcome does not exist yet.
+	require.Empty(t, second, "a Prepare must wait for the replacement in flight")
 
 	release()
-	require.ErrorIs(t, testutil.RequireReceive(
-		t, first, 5*time.Second, "first Prepare returned"), ErrRemoteAdmission)
-	require.Error(t, testutil.RequireReceive(
+	firstErr := testutil.RequireReceive(
+		t, first, 5*time.Second, "first Prepare returned")
+	require.ErrorIs(t, firstErr, ErrRemoteAdmission)
+	require.Equal(t, firstErr, testutil.RequireReceive(
 		t, second, 5*time.Second, "second Prepare returned"),
-		"the waiting Prepare must report the failed replacement")
+		"the waiting Prepare must report the replacement's own outcome")
 	// The replacement's refusal is retried once without the KES vkey, so it
 	// is two admissions after the first; the waiter adds none.
 	require.Equal(t, int32(3), a.accepts.Load(),
@@ -1605,6 +1625,22 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	held, releaseAdmission := slowSecondAdmission(t, a)
 	signing, releaseSign := gateSigns(a)
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	// The clock moves an hour on once the swap starts waiting for the sign.
+	// The replacement reads it and waits in one goroutine, so a reading at
+	// admission sees admittedAt and a reading taken at the swap does not.
+	admittedAt := time.Now().Add(time.Hour)
+	var waited atomic.Bool
+	c.admitClock = func() time.Time {
+		if waited.Load() {
+			return admittedAt.Add(time.Hour)
+		}
+		return admittedAt
+	}
+	swapWaiting := make(chan struct{}, 1)
+	c.swapWaiting = func() {
+		waited.Store(true)
+		swapWaiting <- struct{}{}
+	}
 	t.Cleanup(releaseAdmission)
 	t.Cleanup(releaseSign)
 
@@ -1629,10 +1665,8 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	releaseAdmission()
 	// The admission completes while the sign holds the session, so the swap
 	// waits for the sign.
-	require.Never(t, func() bool { return len(prepared) != 0 },
-		500*time.Millisecond, 10*time.Millisecond,
-		"the swap must wait for the sign in flight")
-	beforeSwap := time.Now()
+	testutil.RequireReceive(t, swapWaiting, 5*time.Second,
+		"the replacement never waited for the sign in flight")
 	releaseSign()
 	require.NoError(t, testutil.RequireReceive(
 		t, signed, 5*time.Second, "Sign returned"))
@@ -1643,6 +1677,6 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	lastUsed := c.lastUsed
 	c.mu.Unlock()
 	require.True(t, replaced)
-	require.True(t, lastUsed.Before(beforeSwap),
+	require.Equal(t, admittedAt, lastUsed,
 		"the successor's freshness must count from its admission")
 }
