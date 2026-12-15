@@ -16,6 +16,7 @@ package database
 
 import (
 	"bytes"
+	"database/sql"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/types"
@@ -114,4 +115,101 @@ func TestGetTransactionWithAddressesReportsOnChainAddress(t *testing.T) {
 			t, enterprise.String(), string(txs[0].Outputs[0].Address),
 		)
 	})
+}
+
+// TestGetTransactionWithAddressesReadsIndexWithoutCbor asserts a spent input
+// whose output CBOR is gone, as history expiry leaves it, is reported with the
+// address the utxo_address index holds instead of failing the read.
+func TestGetTransactionWithAddressesReadsIndexWithoutCbor(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDBWithStorageMode(t, types.StorageModeAPI)
+	raw := rawSQLiteMetadataFixture(t, db)
+	payment := bytes.Repeat([]byte{0x72}, lcommon.AddressHashSize)
+	byron, err := lcommon.NewAddress(
+		"Ae2tdPwUPEZ5uzkzh1o2DHECiUi3iugvnnKHRisPgRRP3CTF4KCMvy54Xd3",
+	)
+	require.NoError(t, err)
+	enterprise, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone, lcommon.AddressNetworkTestnet, payment, nil,
+	)
+	require.NoError(t, err)
+
+	spent := seedExactAddressUtxo(t, db, raw, byron, 5, 0x15)
+	spender := seedExactAddressUtxo(t, db, raw, enterprise, 7, 0x17)
+	spendInput(t, raw, 5, 7, payment)
+	indexUtxoAddress(t, raw, 5, 0, byron)
+	require.NoError(t, db.BlobTxn(true).Do(func(txn *Txn) error {
+		return db.Blob().DeleteUtxo(txn.Blob(), spent.TxId, spent.OutputIdx)
+	}))
+
+	tx, err := db.GetTransactionByHashWithAddresses(
+		t.Context(), spender.TxId, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.Len(t, tx.Inputs, 1)
+	require.Equal(t, byron.String(), string(tx.Inputs[0].Address))
+}
+
+// TestGetTransactionWithAddressesFillsCollateral asserts the collateral input
+// and collateral return of a phase-2-invalid transaction, which Mesh reports
+// as its operations, carry their on-chain addresses.
+func TestGetTransactionWithAddressesFillsCollateral(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDBWithStorageMode(t, types.StorageModeAPI)
+	raw := rawSQLiteMetadataFixture(t, db)
+	payment := bytes.Repeat([]byte{0x73}, lcommon.AddressHashSize)
+	pointer := exactAddressTestPointer(t, payment, 0x02)
+	byron, err := lcommon.NewAddress(
+		"Ae2tdPwUPEZ5uzkzh1o2DHECiUi3iugvnnKHRisPgRRP3CTF4KCMvy54Xd3",
+	)
+	require.NoError(t, err)
+	enterprise, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone, lcommon.AddressNetworkTestnet, payment, nil,
+	)
+	require.NoError(t, err)
+
+	seedExactAddressUtxo(t, db, raw, byron, 5, 0x25)
+	spender := seedExactAddressUtxo(t, db, raw, enterprise, 7, 0x27)
+	addInputEdge(t, raw, "utxo_collateral_edge", 5, 7, payment)
+	_, err = raw.Exec(`UPDATE applied_transaction SET valid = FALSE WHERE tx_id = 7`)
+	require.NoError(t, err)
+	_, err = raw.Exec(`
+INSERT INTO utxo (
+    tx_id, collateral_return_for_tx_id, payment_key, added_slot, amount,
+    output_idx, payment_script
+) VALUES (7, 7, ?, 7, '1000000', 1, FALSE)`, payment)
+	require.NoError(t, err)
+	indexUtxoAddress(t, raw, 7, 1, pointer)
+
+	tx, err := db.GetTransactionByHashWithAddresses(
+		t.Context(), spender.TxId, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.False(t, tx.Valid)
+	require.Len(t, tx.Collateral, 1)
+	require.Equal(t, byron.String(), string(tx.Collateral[0].Address))
+	require.NotNil(t, tx.CollateralReturn)
+	require.Equal(t, pointer.String(), string(tx.CollateralReturn.Address))
+}
+
+// indexUtxoAddress writes the utxo_address row of the output of producer at
+// outputIdx.
+func indexUtxoAddress(
+	t *testing.T,
+	raw *sql.DB,
+	producer uint,
+	outputIdx uint32,
+	addr lcommon.Address,
+) {
+	t.Helper()
+	_, err := raw.Exec(
+		`INSERT INTO utxo_address (utxo_id, address)
+SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = ?`,
+		[]byte(addr.String()), producer, outputIdx,
+	)
+	require.NoError(t, err)
 }

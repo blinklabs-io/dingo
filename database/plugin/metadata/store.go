@@ -1023,6 +1023,10 @@ type UtxoStore interface {
 		types.Txn,
 	) ([]models.Utxo, error)
 	SetUtxoAddress(uint, []byte, types.Txn) error
+	// GetUtxoAddresses returns the rendered address the API-mode utxo_address
+	// index holds for each of the utxo row ids, keyed by id. An id without an
+	// index row is absent from the map.
+	GetUtxoAddresses([]uint, types.Txn) (map[uint][]byte, error)
 
 	// SetUtxoDeletedAtSlot marks a UTxO as deleted at the given slot
 	// and records the hash of the transaction that consumed it.

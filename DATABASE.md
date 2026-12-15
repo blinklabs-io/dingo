@@ -10355,10 +10355,15 @@ historical UTxO set in the API process.
 Mesh block and transaction operations read transactions with
 `GetTransactionByHashWithAddresses` and
 `GetTransactionsByBlockHashWithAddresses`. The `utxo` row carries credentials
-only, so these fill the `Address` of each input and output by resolving and
-decoding its output CBOR, which reports Byron and pointer addresses as they
-appear on chain. An output whose CBOR cannot be resolved fails the read rather
-than reporting a reconstructed address. No schema change.
+only, so these fill the `Address` of each input, output, collateral input and
+collateral return, which reports Byron and pointer addresses as they appear on
+chain. The addresses come from the `utxo_address` index in one
+`GetUtxoAddresses` read per call, keyed by `utxo_id` and chunked to the
+dialect's parameter limit. The index keeps spent outputs, so a spent input
+whose CBOR history expiry has removed is still answered. A row the index lacks,
+as before the API-mode backfill finishes, is decoded from its output CBOR, and
+one whose CBOR cannot be resolved fails the read rather than reporting a
+reconstructed address. No schema change.
 
 ### `GetUtxosByAddress`, `GetUtxosByAddressAsOf`, and `GetControlledAmountByCredential`
 
