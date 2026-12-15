@@ -536,12 +536,27 @@ func checkpointWALWith(
 	logger *slog.Logger,
 	checkpoint func(context.Context, string) (int, int, int, error),
 ) error {
+	return checkpointWALAt(ctx, logger, slog.LevelWarn, checkpoint)
+}
+
+// checkpointWALAt is checkpointWALWith reporting a blocked attempt at
+// blockedLevel. A caller that retries every few seconds for as long as a
+// reader stays pinned passes a level below Warn so the blockage is not logged
+// once per attempt.
+func checkpointWALAt(
+	ctx context.Context,
+	logger *slog.Logger,
+	blockedLevel slog.Level,
+	checkpoint func(context.Context, string) (int, int, int, error),
+) error {
 	busy, walLog, checkpointed, err := checkpoint(ctx, "PASSIVE")
 	if err != nil {
 		return fmt.Errorf("WAL checkpoint: %w", err)
 	}
 	if busy != 0 || walLog != checkpointed {
-		logger.Warn(
+		logger.Log(
+			ctx,
+			blockedLevel,
 			"WAL checkpoint could not fully complete "+
 				"(a database lock prevented draining the WAL); "+
 				"will retry next tick",
@@ -556,7 +571,9 @@ func checkpointWALWith(
 		return fmt.Errorf("WAL truncate: %w", err)
 	}
 	if busy != 0 {
-		logger.Warn(
+		logger.Log(
+			ctx,
+			blockedLevel,
 			"WAL checkpoint(TRUNCATE) could not fully complete; "+
 				"will retry next tick",
 			"wal_frames", walLog,
@@ -840,7 +857,8 @@ func openSQLStoreWithDialectProfile(
 		checkpoint = checkpointWAL(databaseURI, writeDB, checkpointLogger)
 		bulkCheckpoint = passiveCheckpointWAL(databaseURI, checkpointLogger)
 		migrationCheckpoint = migrationCheckpointWAL(
-			databaseURI, databasePath, checkpointLogger, 2*time.Second, 64<<20,
+			databaseURI, databasePath, checkpointLogger,
+			migrationCheckpointInterval, migrationCheckpointMinWAL,
 		)
 		backupTo = func(ctx context.Context, dstPath string) error {
 			return backupSQLite(ctx, databasePath, dataDir, dstPath)
@@ -1013,6 +1031,15 @@ func sqliteFileURI(databasePath string) string {
 	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
+const (
+	// migrationCheckpointInterval is the minimum spacing between WAL reset
+	// attempts during a backfill.
+	migrationCheckpointInterval = 2 * time.Second
+	// migrationCheckpointMinWAL is the -wal size below which a backfill does
+	// not attempt a reset.
+	migrationCheckpointMinWAL int64 = 64 << 20
+)
+
 // migrationCheckpointWAL cooperates with the backfill writer at its commit
 // boundary. A background PASSIVE checkpoint cannot force the next writer to
 // rewind the WAL when transactions are continuously queued.
@@ -1043,7 +1070,7 @@ func migrationCheckpointWAL(
 			return migrationCheckpointError(ctx, err)
 		}
 		defer func() { _ = db.Close() }()
-		err = checkpointWALWith(ctx, logger, func(ctx context.Context, mode string) (int, int, int, error) {
+		err = checkpointWALAt(ctx, logger, slog.LevelDebug, func(ctx context.Context, mode string) (int, int, int, error) {
 			var busy, log, copied int
 			err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &log, &copied)
 			return busy, log, copied, err

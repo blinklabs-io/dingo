@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,6 +34,7 @@ import (
 )
 
 func TestMigrationCheckpointAtCommittedBoundary(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
@@ -123,6 +125,7 @@ func TestMigrationCheckpointAtCommittedBoundary(t *testing.T) {
 }
 
 func TestMigrationCheckpointPinnedReader(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
 	uri := sqliteFileURI(path)
 	db, err := sql.Open("sqlite", uri+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)")
@@ -153,6 +156,7 @@ func TestMigrationCheckpointPinnedReader(t *testing.T) {
 }
 
 func TestMigrationCheckpointBackgroundContention(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
@@ -224,4 +228,124 @@ func TestMigrationCheckpointBackgroundContention(t *testing.T) {
 	require.ErrorIs(t, migrationCheckpointError(canceled, busyErr), context.Canceled)
 	storageErr := errors.New("storage failed")
 	require.ErrorIs(t, migrationCheckpointError(ctx, storageErr), storageErr)
+}
+
+// recordingHandler keeps every record it receives.
+type recordingHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r)
+	return nil
+}
+func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// walWithGrowth creates a WAL-mode database with an uncheckpointed WAL and
+// returns the connection, database path and URI.
+func walWithGrowth(t *testing.T) (*sql.DB, string, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "metadata.sqlite")
+	uri := sqliteFileURI(path)
+	db, err := sql.Open("sqlite", uri+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec("CREATE TABLE item(id INTEGER PRIMARY KEY, value BLOB)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO item(value) VALUES(zeroblob(16384))")
+	require.NoError(t, err)
+	return db, path, uri
+}
+
+func walSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path + "-wal")
+	require.NoError(t, err)
+	return info.Size()
+}
+
+func TestMigrationCheckpointBlockedAttemptsDoNotWarn(t *testing.T) {
+	t.Parallel()
+	db, path, uri := walWithGrowth(t)
+	reader, err := sql.Open("sqlite", uri+"?mode=ro")
+	require.NoError(t, err)
+	defer reader.Close()
+	tx, err := reader.Begin()
+	require.NoError(t, err)
+	defer tx.Rollback()
+	var count int
+	require.NoError(t, tx.QueryRow("SELECT COUNT(*) FROM item").Scan(&count))
+	// Frames written after the reader's snapshot cannot be fully checkpointed.
+	_, err = db.Exec("INSERT INTO item(value) VALUES(zeroblob(16384))")
+	require.NoError(t, err)
+
+	handler := &recordingHandler{}
+	logger := slog.New(handler)
+	reset := migrationCheckpointWAL(uri, path, logger, 0, 0)
+	for range 5 {
+		require.NoError(t, reset(t.Context()))
+	}
+	require.Positive(t, walSize(t, path), "pinned reader must keep the WAL")
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	for _, r := range handler.records {
+		require.Less(t, r.Level, slog.LevelWarn, "blocked attempt logged: %s", r.Message)
+	}
+
+	// Once the reader releases, the same path resets the WAL.
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, reset(t.Context()))
+	require.Zero(t, walSize(t, path))
+}
+
+func TestMigrationCheckpointIntervalGate(t *testing.T) {
+	t.Parallel()
+	db, path, uri := walWithGrowth(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// The zero time makes the first call eligible for any interval; every
+	// later call is inside it, whatever the clock reads.
+	reset := migrationCheckpointWAL(uri, path, logger, math.MaxInt64, 0)
+	require.NoError(t, reset(t.Context()))
+	require.Zero(t, walSize(t, path))
+	_, err := db.Exec("INSERT INTO item(value) VALUES(zeroblob(16384))")
+	require.NoError(t, err)
+	grown := walSize(t, path)
+	require.Positive(t, grown)
+	require.NoError(t, reset(t.Context()))
+	require.Equal(t, grown, walSize(t, path), "second call inside the interval must not reset")
+
+	// Control: the same WAL is reset when the interval does not apply.
+	require.NoError(t, migrationCheckpointWAL(uri, path, logger, 0, 0)(t.Context()))
+	require.Zero(t, walSize(t, path))
+}
+
+func TestMigrationCheckpointMinBytesGate(t *testing.T) {
+	t.Parallel()
+	_, path, uri := walWithGrowth(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	size := walSize(t, path)
+	require.Positive(t, size)
+	require.NoError(t, migrationCheckpointWAL(uri, path, logger, 0, size+1)(t.Context()))
+	require.Equal(t, size, walSize(t, path), "WAL below minBytes must be left alone")
+	// Boundary: a WAL exactly at minBytes is eligible.
+	require.NoError(t, migrationCheckpointWAL(uri, path, logger, 0, size)(t.Context()))
+	require.Zero(t, walSize(t, path))
+}
+
+func TestMigrationCheckpointProductionGates(t *testing.T) {
+	t.Parallel()
+	_, path, uri := walWithGrowth(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	size := walSize(t, path)
+	reset := migrationCheckpointWAL(uri, path, logger, migrationCheckpointInterval, migrationCheckpointMinWAL)
+	require.NoError(t, reset(t.Context()))
+	require.Equal(t, size, walSize(t, path), "a small WAL is below the production size gate")
+	require.Greater(t, migrationCheckpointMinWAL, int64(size))
+	require.Positive(t, migrationCheckpointInterval)
 }

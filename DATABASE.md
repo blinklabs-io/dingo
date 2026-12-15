@@ -959,7 +959,8 @@ final one), using a dedicated nonblocking maintenance connection. The reset
 runs at most every two seconds and only when the `-wal` file is at least 64 MiB.
 The runner pauses before beginning its next transaction, allowing reset without
 borrowing its reserved writer connection. Lock contention, such as a pinned
-reader or a running PASSIVE checkpoint, defers the reset silently. Any other
+reader or a running PASSIVE checkpoint, defers the reset without a Warn
+(each blocked attempt is logged at Debug). Any other
 maintenance error, and cancellation, stops startup with the batch data and
 cursor already committed and resumable.
 
