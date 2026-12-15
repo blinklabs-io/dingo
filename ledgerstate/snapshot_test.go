@@ -875,4 +875,7 @@ func TestParseSnapshotEpochReadsPreConwayStates(t *testing.T) {
 		_, err = ParseSnapshotEpoch(data)
 		require.Error(t, err, name)
 	}
+
+	_, err = parseSnapshotEpoch(byron, int64(len(byron)-1))
+	require.ErrorIs(t, err, ErrLedgerStateSnapshotTooLarge)
 }

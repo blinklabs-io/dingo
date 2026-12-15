@@ -134,15 +134,17 @@ func parseCurrentEra(
 	eraIndex int,
 	data []byte,
 ) (*RawLedgerState, error) {
-	eraBoundSlot, eraBoundEpoch, tip, nes, epoch, err := parseNewEpochStateHead(data)
+	eraBoundSlot, eraBoundEpoch, tip, nes, epoch, err := parseNewEpochStateHead(
+		data,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	// nesBprev and nesBcur. Both are mandatory strict fields of
-	// NewEpochState, so the length check above already guarantees they are
-	// present, and a map that will not decode means this is not a
-	// NewEpochState rather than a snapshot that omits them.
+	// NewEpochState, so the length check in parseNewEpochStateHead already
+	// guarantees they are present, and a map that will not decode means
+	// this is not a NewEpochState rather than a snapshot that omits them.
 	blocksPrev, err := parseBlocksMade(nes[1])
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1458,8 +1460,12 @@ func AggregatePoolStake(
 
 // parseSnapshotEpoch returns the epoch of the snapshot's ledger state without
 // decoding the era state past its NewEpochState epoch, so it accepts the
-// Shelley through Babbage states that parseSnapshotData refuses by era.
-func parseSnapshotEpoch(data []byte) (uint64, error) {
+// Shelley through Babbage states that parseSnapshotData refuses by era. Data
+// longer than maxBytes is refused before it is decoded.
+func parseSnapshotEpoch(data []byte, maxBytes int64) (uint64, error) {
+	if err := validateSnapshotSize(int64(len(data)), maxBytes); err != nil {
+		return 0, err
+	}
 	outer, _, err := decodeExtLedgerState(data)
 	if err != nil {
 		return 0, err

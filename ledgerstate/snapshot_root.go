@@ -636,12 +636,7 @@ func ParseSnapshotBytes(data []byte) (*RawLedgerState, error) {
 // ParseSnapshotBytes it accepts a Shelley through Babbage state, whose era
 // state is not otherwise decoded.
 func ParseSnapshotEpoch(data []byte) (uint64, error) {
-	if err := validateSnapshotSize(
-		int64(len(data)), MaxLedgerStateSnapshotBytes,
-	); err != nil {
-		return 0, err
-	}
-	return parseSnapshotEpoch(data)
+	return parseSnapshotEpoch(data, MaxLedgerStateSnapshotBytes)
 }
 
 func parseSnapshotBytes(data []byte, maxBytes int64) (*RawLedgerState, error) {
