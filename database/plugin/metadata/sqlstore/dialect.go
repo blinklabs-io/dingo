@@ -408,11 +408,11 @@ const sqliteAnalysisLimit = 1000
 // changing the behavior of an explicit full ANALYZE.
 //
 // On a *plannerStatsConn over a database too large for native analysis, each
-// rowid table is analyzed and published on its own, and the write connection
-// goes back to its pool between tables. Writers on a single-connection pool
-// then wait for one table rather than the whole pass, which on a large
-// IndexerDB lasts minutes. A small database is analyzed natively in one step:
-// that is quick, and covers WITHOUT ROWID tables the per-table sample skips.
+// table is analyzed and published on its own, and the write connection goes
+// back to its pool between tables. Writers on a single-connection pool then
+// wait for one table rather than the whole pass, which on a large IndexerDB
+// lasts minutes. A small database is analyzed natively in one step, which is
+// quick.
 func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
 	conn, ok := exec.(*plannerStatsConn)
 	if !ok {
@@ -425,7 +425,7 @@ func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
 	if small {
 		return sqliteBoundedAnalyzeTarget(ctx, conn, "")
 	}
-	tables, err := sqliteListRowidTables(ctx, conn)
+	tables, err := sqliteListTables(ctx, conn, false)
 	if err != nil {
 		return err
 	}

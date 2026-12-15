@@ -107,6 +107,10 @@ type MidnightDatabase interface {
 	BlockByNumber(ctx context.Context, number uint64) (models.Block, error)
 	BlocksRecent(ctx context.Context, count int) ([]models.Block, error)
 	BlockBeforeSlot(ctx context.Context, slot uint64) (models.Block, error)
+	// IsCanonicalBlock reports whether the block with the given hash is the
+	// primary-chain block at its own index. A block a rollback replaced or
+	// deleted is not canonical.
+	IsCanonicalBlock(ctx context.Context, hash []byte) (bool, error)
 }
 
 // Config holds the configuration for the Midnight gRPC server.

@@ -121,11 +121,16 @@ type Parameters struct {
 	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee).
 	// When non-nil, a pool's effective margin in the reward split is
 	// max(pool.Margin, MinPoolMargin), so a pool registered below the floor is
-	// paid out as if it registered at the floor. It is nil unless the operator
-	// sets a nonzero minPoolMargin AND the calculation is for Dijkstra or later;
-	// nil reproduces the pre-CIP-23 split byte-for-byte. Must be in [0, 1] when
-	// set.
+	// paid out as if it registered at the floor. It is the enacted parameter
+	// of a reward round at protocol major version 12 or later; nil (earlier,
+	// or unset) reproduces the pre-CIP-23 split byte-for-byte. Must be in
+	// [0, 1] when set.
 	MinPoolMargin *big.Rat
+	// MinPoolCost is the enacted minimum pool cost (minimum fixed fee). A
+	// pool's effective cost in the reward split is max(pool.Cost, MinPoolCost).
+	// Zero (before protocol major version 12) leaves every declared cost
+	// unchanged.
+	MinPoolCost uint64
 	// PledgeLeverageEnabled turns on the CIP-50 pledge-leverage cap. It is a
 	// consensus-affecting feature gate that defaults off; enable it only on a
 	// network where every node also enables it.
@@ -438,7 +443,7 @@ func Calculate(
 			poolRewards[i].PoolReward = scaled[i]
 			leader, err := leaderRewardChecked(
 				scaled[i],
-				pools[i].Cost,
+				params.effectiveCost(pools[i].Cost),
 				params.effectiveMargin(pools[i].Margin),
 				pools[i].OwnerStake,
 				pools[i].DelegatedStake,
@@ -492,7 +497,7 @@ func Calculate(
 			}
 			amount, err := memberRewardChecked(
 				poolReward.PoolReward,
-				pool.Cost,
+				params.effectiveCost(pool.Cost),
 				params.effectiveMargin(pool.Margin),
 				delegator.Stake,
 				pool.DelegatedStake,
@@ -1309,7 +1314,7 @@ func calculatePoolRewards(
 	ret.PoolReward = poolReward
 	leader, err := leaderRewardChecked(
 		ret.PoolReward,
-		pool.Cost,
+		params.effectiveCost(pool.Cost),
 		params.effectiveMargin(pool.Margin),
 		pool.OwnerStake,
 		pool.DelegatedStake,
@@ -1630,8 +1635,8 @@ func leaderRewardChecked(
 }
 
 // MemberRewardWithParameters computes a member reward using the same effective
-// pool margin as Calculate. In particular, it applies the CIP-23 minimum pool
-// margin from params when one is enabled. Callers that validate rewards produced
+// pool cost and margin as Calculate. In particular, it applies the minimum pool
+// cost and margin from params when set. Callers that validate rewards produced
 // by Calculate must use this form so their arithmetic cannot drift from the
 // authoritative reward split.
 func MemberRewardWithParameters(
@@ -1644,7 +1649,7 @@ func MemberRewardWithParameters(
 ) (uint64, error) {
 	return memberRewardChecked(
 		poolReward,
-		cost,
+		params.effectiveCost(cost),
 		params.effectiveMargin(margin),
 		memberStake,
 		poolStake,
@@ -1652,12 +1657,12 @@ func MemberRewardWithParameters(
 }
 
 // LeaderRewardWithParameters computes a leader reward using the same effective
-// pool margin as Calculate, applying the CIP-23 minimum pool margin from params
-// when one is enabled. It is the leader-side sibling of MemberRewardWithParameters.
+// pool cost and margin as Calculate, applying the minimum pool cost and margin
+// from params when set. It is the leader-side sibling of MemberRewardWithParameters.
 // Under CIP-0163 full-pot distribution the pool total is the apportioned reward
 // rather than the base reward, so the precompute-reuse validator computes the
-// leader split from the scaled total using the effective margin when both
-// CIP-23 and full-pot distribution are active.
+// leader split from the scaled total using the effective cost and margin when
+// both the pool minima and full-pot distribution are active.
 func LeaderRewardWithParameters(
 	poolReward uint64,
 	cost uint64,
@@ -1668,7 +1673,7 @@ func LeaderRewardWithParameters(
 ) (uint64, error) {
 	return leaderRewardChecked(
 		poolReward,
-		cost,
+		params.effectiveCost(cost),
 		params.effectiveMargin(margin),
 		ownerStake,
 		poolStake,
@@ -1763,6 +1768,12 @@ func (p Parameters) effectiveMargin(margin *big.Rat) *big.Rat {
 		return m
 	}
 	return maxRat(m, p.MinPoolMargin)
+}
+
+// effectiveCost returns the pool cost used in the reward split:
+// max(cost, MinPoolCost). With MinPoolCost zero it returns cost unchanged.
+func (p Parameters) effectiveCost(cost uint64) uint64 {
+	return max(cost, p.MinPoolCost)
 }
 
 func uintRat(v uint64) *big.Rat {

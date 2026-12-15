@@ -1262,6 +1262,48 @@ func TestLedgerDir(t *testing.T) {
 		assert.Nil(t, ledgerDir(t.TempDir()))
 	})
 
+	// cardano-node 10.1 writes ledger/<slot> as one file. snapshot create
+	// packages that layout, so the bootstrap must recognise it.
+	t.Run("accepts a legacy single-file state", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "ledger"), 0o750))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "ledger", "42"), []byte("ours"), 0o640,
+		))
+
+		found := ledgerDir(dir)
+		require.NotNil(t, found,
+			"a legacy ledger/<slot> state file is a ledger state")
+		t.Cleanup(found.Close)
+		assert.Equal(t, dir, found.Path())
+	})
+
+	t.Run("refuses a symlinked legacy state", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "ledger"), 0o750))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "theirs"), []byte("theirs"), 0o640,
+		))
+		// Relative, so the link stays inside the tree and os.Root would
+		// follow it. The slot enumeration refuses it, because ReadDir reports
+		// the entry as a symlink rather than a state file.
+		requireSymlinkSupport(t,
+			filepath.Join("..", "theirs"), filepath.Join(dir, "ledger", "42"),
+		)
+
+		assert.Nil(t, ledgerDir(dir))
+	})
+
+	t.Run("refuses a ledger directory with no state", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "ledger"), 0o750))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "ledger", "42.checksum"), []byte("x"), 0o640,
+		))
+
+		assert.Nil(t, ledgerDir(dir))
+	})
+
 	t.Run("refuses a symlinked directory", func(t *testing.T) {
 		parent := t.TempDir()
 		outside := filepath.Join(parent, "outside", "ledger", "42")

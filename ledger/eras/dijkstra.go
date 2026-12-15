@@ -468,17 +468,7 @@ func ValidateTxDijkstra(
 	if err != nil {
 		return semanticRuleValidationErrorFor(err)
 	}
-	// Pool registration is an ENTITIES transition, so its operator-configured
-	// margin floor applies only when the transaction's body effects are valid.
 	if tx.IsValid() {
-		for _, body := range levelBodies {
-			if err := checkPoolMarginFloor(
-				body.Certificates(),
-				minPoolMarginFromLedgerState(ls),
-			); err != nil {
-				errs = append(errs, semanticRuleValidationErrorFor(err))
-			}
-		}
 		if err := validateDijkstraPoolBlsKeyUniqueness(
 			levelBodies,
 			ls,
@@ -802,6 +792,7 @@ func buildDijkstraValidationRules() []indexedUtxoValidationRule {
 		lcommon.UtxoValidationRuleUnknownVoters,
 		lcommon.UtxoValidationRuleMaxTxSize,
 		lcommon.UtxoValidationRuleFeeTooSmall,
+		lcommon.UtxoValidationRulePoolCertificates,
 	}
 	descriptors := gdijkstra.UtxoValidationRuleDescriptors()
 	indexes := make([]int, len(skipRuleIds))
@@ -842,11 +833,44 @@ func buildDijkstraValidationRules() []indexedUtxoValidationRule {
 			index:          indexes[4],
 			validationFunc: validateDijkstraMinFee,
 		},
+		indexedUtxoValidationRule{
+			index:          indexes[5],
+			validationFunc: validateDijkstraPoolCertificates,
+		},
 	)
 	slices.SortFunc(ret, func(a, b indexedUtxoValidationRule) int {
 		return a.index - b.index
 	})
 	return ret
+}
+
+// validateDijkstraPoolCertificates applies the upstream pool certificate rule
+// without its minimum pool cost predicate. Dijkstra removed that predicate from
+// POOL (StakePoolCostTooLowPOOL), so a registration may declare any cost and
+// margin; the enacted minima only raise the values the reward split uses.
+// Upstream still reads minPoolCost, so the rule runs against a copy of the
+// parameters with it cleared.
+func validateDijkstraPoolCertificates(
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) error {
+	switch p := pp.(type) {
+	case *gdijkstra.DijkstraProtocolParameters:
+		if p != nil {
+			withoutMinCost := *p
+			withoutMinCost.MinPoolCost = 0
+			pp = &withoutMinCost
+		}
+	case *conway.ConwayProtocolParameters:
+		if p != nil {
+			withoutMinCost := *p
+			withoutMinCost.MinPoolCost = 0
+			pp = &withoutMinCost
+		}
+	}
+	return gdijkstra.UtxoValidatePoolCertificates(tx, slot, ls, pp)
 }
 
 // validateDijkstraMinFee applies the upstream Dijkstra minimum fee, which

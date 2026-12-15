@@ -16,6 +16,7 @@ package eras
 
 import (
 	"crypto/ed25519"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -94,7 +95,7 @@ func newDijkstraChildScopingTx(
 
 // TestValidateTxDijkstraAppliesLocalChecksToChildLevels drives the production
 // entry point with the offending content in a sub-transaction only. Child
-// levels apply their effects to ledger state, so the pool margin floor and the
+// levels apply their effects to ledger state, so the pool rules and the
 // protocol-version exclusion must cover them as they cover the enclosing body.
 func TestValidateTxDijkstraAppliesLocalChecksToChildLevels(t *testing.T) {
 	t.Parallel()
@@ -105,16 +106,19 @@ func TestValidateTxDijkstraAppliesLocalChecksToChildLevels(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "pool margin below floor",
+			name: "pool registration with an oversized metadata hash",
 			child: func(t *testing.T) gdijkstra.DijkstraSubTransactionBody {
 				return gdijkstra.DijkstraSubTransactionBody{
 					TxCertificates: []lcommon.CertificateWrapper{{
-						Type:        uint(lcommon.CertificateTypePoolRegistration),
-						Certificate: dijkstraScopingPoolCert(t, operator),
+						Type: uint(lcommon.CertificateTypePoolRegistration),
+						Certificate: dijkstraPoolMinimaCert(
+							t, operator, 0, big.NewRat(1, 1000),
+							make([]byte, lcommon.Blake2b256Size+1),
+						),
 					}},
 				}
 			},
-			wantErr: "below minimum pool margin",
+			wantErr: "metadata hash",
 		},
 		{
 			name: "parameter change sets protocol version",
@@ -149,18 +153,19 @@ func TestValidateTxDijkstraAppliesLocalChecksToChildLevels(t *testing.T) {
 	}
 }
 
-// TestValidateTxDijkstraSkipsChildMarginFloorWhenInvalid pins the validity
+// TestValidateTxDijkstraSkipsChildPoolRulesWhenInvalid pins the validity
 // scoping for child levels: a declared-invalid transaction applies only its
 // collateral, so its sub-transactions' pool registrations never reach the
-// ENTITIES transition and the margin floor must not reject them.
-func TestValidateTxDijkstraSkipsChildMarginFloorWhenInvalid(t *testing.T) {
+// ENTITIES transition and the pool rules must not reject them.
+func TestValidateTxDijkstraSkipsChildPoolRulesWhenInvalid(t *testing.T) {
 	t.Parallel()
 	tx, state, params := newDijkstraChildScopingTx(
 		t, false, gdijkstra.DijkstraSubTransactionBody{
 			TxCertificates: []lcommon.CertificateWrapper{{
 				Type: uint(lcommon.CertificateTypePoolRegistration),
-				Certificate: dijkstraScopingPoolCert(
-					t, dijkstraScopingSignerHash(),
+				Certificate: dijkstraPoolMinimaCert(
+					t, dijkstraScopingSignerHash(), 0, big.NewRat(1, 1000),
+					make([]byte, lcommon.Blake2b256Size+1),
 				),
 			}},
 		},

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -71,7 +72,7 @@ func TestLeiosFetchBlockRangeRequestIsDeclined(t *testing.T) {
 	case err := <-peer.errChan:
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "block range")
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal(
 			"leios-fetch BlockRangeRequest was left pending instead of declined",
 		)
@@ -101,7 +102,7 @@ func TestLeiosFetchUnavailableBlockTxsFailsBearer(t *testing.T) {
 	case err := <-peer.errChan:
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "endorser block")
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal(
 			"leios-fetch BlockTxsRequest for an unavailable endorser block " +
 				"was left pending instead of failing the bearer",
@@ -152,7 +153,7 @@ func TestLeiosFetchBlockRangeRequestTearsDownConnection(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	timeout := time.After(5 * time.Second)
+	timeout := time.After(testutil.AsyncWait)
 	select {
 	case err := <-conn.ErrorChan():
 		require.Error(t, err)

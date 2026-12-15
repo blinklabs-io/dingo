@@ -303,19 +303,6 @@ func (lv *LedgerView) SkipPhase2Validation() bool {
 	return lv.skipPhase2Validation
 }
 
-// MinPoolMargin forwards the CIP-23 minimum pool margin from the underlying
-// ledger state so that a *LedgerView (the value passed to ValidateTx*) satisfies
-// the eras.MinPoolMarginProvider interface. Without this, the Dijkstra
-// pool-margin-floor certificate rule would never see the configured floor.
-func (lv *LedgerView) MinPoolMargin() *big.Rat {
-	return lv.ls.MinPoolMargin()
-}
-
-// var _ eras.MinPoolMarginProvider = (*LedgerView)(nil) makes any future drift
-// in the MinPoolMarginProvider method signature a compile error instead of a
-// silent runtime no-op for the CIP-23 pool-margin-floor certificate rule.
-var _ eras.MinPoolMarginProvider = (*LedgerView)(nil)
-
 // SignatureResultCache forwards the underlying LedgerState's
 // SignatureResultCache, so a *LedgerView satisfies
 // eras.SignatureResultCacheProvider. Returns nil for a bare-constructed

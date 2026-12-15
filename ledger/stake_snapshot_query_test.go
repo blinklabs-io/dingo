@@ -423,14 +423,26 @@ func TestQueryStakeSnapshotAllPoolsPV11OmitsZeroStake(t *testing.T) {
 	)
 }
 
+// A Shelley-at-zero network seeds the Set/Go positions from genesis Mark only
+// when epoch 0 is in Conway or later, the rule the reward basis follows; a
+// network that starts before Conway reports them empty.
 func TestQueryStakeSnapshotsEpochZeroGenesisWarming(t *testing.T) {
 	t.Parallel()
-	for _, early := range []bool{false, true} {
+	for _, tc := range []struct {
+		genesisEra eras.EraDesc
+		early      bool
+	}{
+		{eras.ConwayEraDesc, false},
+		{eras.ConwayEraDesc, true},
+		{eras.BabbageEraDesc, true},
+	} {
+		genesisEra, early := tc.genesisEra, tc.early
 		for epoch := range uint64(3) {
 			for _, query := range []string{ssQueryOnePoolHex, ssQueryAllPoolsHex} {
 				t.Run(
 					fmt.Sprintf(
-						"early=%t/epoch=%d/query=%s",
+						"genesis=%s/early=%t/epoch=%d/query=%s",
+						genesisEra.Name,
 						early,
 						epoch,
 						query[len(query)-2:],
@@ -439,6 +451,10 @@ func TestQueryStakeSnapshotsEpochZeroGenesisWarming(t *testing.T) {
 						t.Parallel()
 						db := fxOpenDB(t)
 						for snapshotEpoch := range uint64(3) {
+							require.NoError(t, seedDB(t, db).SetEpoch(
+								snapshotEpoch*500, snapshotEpoch, nil, nil, nil, nil,
+								genesisEra.Id, 1, 500, nil,
+							))
 							stake := (2*snapshotEpoch + 1) * oneTrillion
 							require.NoError(
 								t,
@@ -473,14 +489,15 @@ func TestQueryStakeSnapshotsEpochZeroGenesisWarming(t *testing.T) {
 						var got olocalstatequery.StakeSnapshotsResult
 						_, err := cbor.Decode(inner, &got)
 						require.NoError(t, err)
+						seeded := early && genesisEra.Id >= eras.ConwayEraDesc.Id
 						mark := (2*epoch + 1) * oneTrillion
 						var set, goStake uint64
 						if epoch > 0 {
 							set = (2*epoch - 1) * oneTrillion
-						} else if early {
+						} else if seeded {
 							set = oneTrillion
 						}
-						if epoch >= 2 || early {
+						if epoch >= 2 || seeded {
 							goStake = oneTrillion
 						}
 						require.Len(t, got.PoolSnapshots, 1)

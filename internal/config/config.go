@@ -1557,11 +1557,10 @@ type Config struct {
 	// CIP0203Enabled adds the build version to forged block identifiers.
 	CIP0203Enabled bool `yaml:"cip0203Enabled" envconfig:"DINGO_CIP0203_ENABLED"`
 
-	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee) in
-	// basis points, [0, 10000] (150 = 1.5%); 0 disables it. Consensus-affecting
-	// and off by default; effective only in Dijkstra and later. Enable a nonzero
-	// value only where every node also enables the same value. See
-	// ledger/epochengine/reward_calculation.go.
+	// MinPoolMargin is accepted for compatibility. It is validated to
+	// [0, 10000] and persisted as a startup gate, but does not affect Dijkstra
+	// validation or rewards, which use the enacted minPoolMargin and
+	// minPoolCost protocol parameters.
 	MinPoolMargin uint `yaml:"minPoolMargin"                          envconfig:"DINGO_MIN_POOL_MARGIN"`
 	// Experimental pre-Dijkstra CIP-50 override. Dijkstra rewards use the
 	// enacted MaxPledgeLeverage protocol parameter instead. This setting is

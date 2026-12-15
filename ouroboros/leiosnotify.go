@@ -3353,9 +3353,9 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		announced()
 		// The header verified and this copy has the same bytes, so its
 		// reception is authenticated. It can be earlier than the time the
-		// verified copy reported, or, after the chain discarded the header,
-		// a new arrival; the vote manager keeps the earliest time and owns
-		// that discard boundary (ObserveAnnouncementArrival).
+		// verified copy reported; the vote manager keeps the earliest time,
+		// across the chain discarding the header too
+		// (ObserveAnnouncementArrival).
 		o.observeLeiosAnnouncementArrival(header, ebHash, receivedAt)
 		return nil
 	}
