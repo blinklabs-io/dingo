@@ -163,9 +163,9 @@ VALUES ('utxo', NULL, '44588544'),
 	}
 	require.NoError(t, reloadStatistics(ctx, conn))
 
-	for _, read := range []struct{ label, query string }{
-		{"added", assetHoldingAddedQuery},
-		{"spent", assetHoldingSpentQuery},
+	for _, read := range []struct{ label, query, index string }{
+		{"added", assetHoldingAddedQuery, "idx_utxo_added_slot"},
+		{"spent", assetHoldingSpentQuery, "idx_utxo_spend_slot"},
 	} {
 		plan := queryPlanConn(t, conn, read.query, 100, 200)
 		for _, line := range planLines(plan) {
@@ -173,6 +173,8 @@ VALUES ('utxo', NULL, '44588544'),
 			assert.False(t, strings.HasPrefix(step, "SCAN "),
 				"%s holdings read scans a table:\n%s", read.label, plan)
 		}
+		assert.Contains(t, plan, read.index,
+			"%s holdings read does not drive from its slot range", read.label)
 	}
 }
 
@@ -246,7 +248,7 @@ func TestOptimizePlannerStatsEstimatesClusteredHoldings(t *testing.T) {
 SELECT i, i, 0, 0, randomblob(28), i, '1' FROM n`,
 		`INSERT INTO asset_identity (id, policy_id, name)
 SELECT i, randomblob(28), CAST(printf('a%07d', i) AS BLOB) FROM n
-WHERE i <= 25010`,
+WHERE i <= 25011`,
 		`INSERT INTO asset_holding (utxo_id, asset_id, amount)
 SELECT i, i % 10 + 1, '7' FROM n WHERE i % 10 <> 0`,
 		`INSERT INTO asset_holding (utxo_id, asset_id, amount)
