@@ -640,3 +640,104 @@ func TestTxSubmissionFlowMetricsTooLargeAdmission(t *testing.T) {
 		t, m.txsubmissionAdmissions, txsubmissionAdmissionAccepted, 1,
 	)
 }
+
+// TestTxSubmissionFlowMetricsGouroborosRejectedReply sends node A replies
+// gouroboros rejects inside RequestTxs, which returns no bodies, and checks
+// each is counted as a rejected reply and ends the loop as a failed body
+// request. The replies are written to node B's muxer because its real client
+// refuses to send them.
+func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
+	t.Parallel()
+
+	fixture := txsubmissionTestFixtures(t)[0]
+	wanted := txsubmission.TxBody{
+		EraId:  fixture.txId.EraId,
+		TxBody: fixture.body,
+	}
+	for _, tc := range []struct {
+		name  string
+		reply []txsubmission.TxBody
+		want  string
+	}{
+		{
+			name: "body that does not match its id",
+			reply: []txsubmission.TxBody{{
+				EraId:  fixture.txId.EraId,
+				TxBody: append([]byte{}, fixture.body[:len(fixture.body)-1]...),
+			}},
+			want: txsubmissionRejectOther,
+		},
+		{
+			name:  "more bodies than requested",
+			reply: []txsubmission.TxBody{wanted, wanted},
+			want:  txsubmissionRejectCountExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			asked := make(chan struct{})
+			release := make(chan struct{})
+			h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+				promRegistryA: prometheus.NewRegistry(),
+				holdRequestTxsB: func([]txsubmission.TxId) {
+					close(asked)
+					<-release
+				},
+			})
+			defer h.close(t)
+			defer close(release)
+			addTxSubmissionTestFixtures(t, h.mB, fixture)
+			require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+			<-asked
+
+			payload, err := cbor.Encode(txsubmission.NewMsgReplyTxs(tc.reply))
+			require.NoError(t, err)
+			require.NoError(t, h.connB.Muxer().Send(&muxer.Segment{
+				SegmentHeader: muxer.SegmentHeader{
+					ProtocolId:    txsubmission.ProtocolId,
+					PayloadLength: uint16(len(payload)), // #nosec G115 -- small message
+				},
+				Payload: payload,
+			}))
+
+			m := h.nodeA.protocolMetrics
+			requireTxsubmissionCounterEventually(
+				t, m.txsubmissionRepliesRejected, tc.want, 1,
+			)
+			requireTxsubmissionCounterEventually(
+				t, m.txsubmissionLoopExits, txsubmissionLoopExitRequestTxs, 1,
+			)
+			require.Equal(t, float64(1), txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyRequested))
+			require.Zero(t, txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyReturned))
+			require.Zero(t, txsubmissionCounter(m.txsubmissionAdmissions, txsubmissionAdmissionAccepted))
+		})
+	}
+}
+
+// TestTxsubmissionRequestTxsRejection pins which RequestTxs errors count as a
+// rejected peer reply.
+func TestTxsubmissionRequestTxsRejection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		requested int
+		want      string
+		ok        bool
+	}{
+		{"extra bodies", fmt.Errorf("x: %w", protocol.ErrProtocolViolationRequestExceeded), 1, txsubmissionRejectCountExceeded, true},
+		{"request over local limit", protocol.ErrProtocolViolationRequestExceeded, txsubmission.MaxUnackedTxIds + 1, "", false},
+		{"invalid message", fmt.Errorf("x: %w", protocol.ErrProtocolViolationInvalidMessage), 1, txsubmissionRejectOther, true},
+		{"shutdown", protocol.ErrProtocolShuttingDown, 1, "", false},
+		{"transport", context.Canceled, 1, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := txsubmissionRequestTxsRejection(tc.err, tc.requested)
+			require.Equal(t, tc.ok, ok)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

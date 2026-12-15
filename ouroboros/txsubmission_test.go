@@ -1297,6 +1297,10 @@ type txSubmissionRelayHarnessOpts struct {
 	// transformReplyB runs after the real callback consumes requested cache
 	// entries, so a wire-order change cannot alter cache lookup semantics.
 	transformReplyB func([]txsubmission.TxBody)
+	// holdRequestTxsB runs when node B receives a body request, before it
+	// answers. The real client refuses to send a reply gouroboros would
+	// reject, so a test blocks here and writes its own reply to the muxer.
+	holdRequestTxsB func([]txsubmission.TxId)
 	// promRegistryA installs protocol metrics on node A, whose
 	// txsubmission server runs the relay pull loop under test.
 	promRegistryA prometheus.Registerer
@@ -1474,6 +1478,21 @@ func newTxSubmissionRelayHarnessWithOpts(
 						opts.transformReplyB(bodies)
 					}
 					return bodies, err
+				}),
+			),
+		)
+	}
+
+	if opts.holdRequestTxsB != nil {
+		nodeBClientOpts = append(
+			nodeBClientOpts,
+			txsubmission.WithRequestTxsFunc(
+				nodeB.instrumentTxsubmissionRequestTxs(func(
+					ctx txsubmission.CallbackContext,
+					ids []txsubmission.TxId,
+				) ([]txsubmission.TxBody, error) {
+					opts.holdRequestTxsB(ids)
+					return nodeB.txsubmissionClientRequestTxs(ctx, ids)
 				}),
 			),
 		)

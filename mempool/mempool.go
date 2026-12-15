@@ -150,6 +150,9 @@ type Consumer interface {
 type Service interface {
 	AddTransaction(context.Context, uint, []byte) error
 	GetTransaction(string) (MempoolTransaction, bool)
+	// HasTransaction reports whether the pool holds the transaction without
+	// copying it.
+	HasTransaction(string) bool
 	Transactions() []MempoolTransaction
 	TransactionsBounded(
 		maxItems int,
@@ -3176,6 +3179,14 @@ func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 		return MempoolTransaction{}, false
 	}
 	return *cloneMempoolTransaction(ret), true
+}
+
+// HasTransaction reports whether the pool holds the transaction. Unlike
+// GetTransaction it does not clone the transaction bytes.
+func (m *Mempool) HasTransaction(txHash string) bool {
+	m.RLock()
+	defer m.RUnlock()
+	return m.getTransaction(txHash) != nil
 }
 
 // PendingOutput returns the output txId#index produced by a pool

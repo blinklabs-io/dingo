@@ -105,6 +105,30 @@ func txsubmissionReplyRejectionReason(err error) string {
 	return txsubmissionRejectOther
 }
 
+// txsubmissionRequestTxsRejection reports whether a RequestTxs error is
+// gouroboros rejecting the peer's reply, and the rejected-reply reason to
+// count it under. gouroboros validates the reply before RequestTxs returns and
+// discards it on failure, with no typed reason, so only a reply carrying more
+// bodies than requested is told apart (count_exceeded). The other peer
+// violations are counted as other. A request this node sent within the limit
+// cannot fail the request-side checks, so a protocol violation error here is
+// the peer's. Transport and shutdown errors are not rejections.
+func txsubmissionRequestTxsRejection(
+	err error,
+	requested int,
+) (string, bool) {
+	switch {
+	case errors.Is(err, protocol.ErrProtocolViolationRequestExceeded):
+		if requested > txsubmission.MaxUnackedTxIds {
+			return "", false
+		}
+		return txsubmissionRejectCountExceeded, true
+	case errors.Is(err, protocol.ErrProtocolViolationInvalidMessage):
+		return txsubmissionRejectOther, true
+	}
+	return "", false
+}
+
 // classifyTxsubmissionUnsolicitedReply reports which reply a connection was
 // closed over when err says gouroboros received it in a state that does not
 // accept it, and "" for any other close. gouroboros has no typed error for
@@ -759,6 +783,13 @@ func (o *Ouroboros) txsubmissionServerInit(
 					exitReason = txsubmissionLoopExitRequestTxs
 					if errors.Is(err, protocol.ErrProtocolShuttingDown) {
 						exitReason = txsubmissionLoopExitConnectionClosed
+					} else if reason, ok := txsubmissionRequestTxsRejection(
+						err,
+						len(requestTxIds),
+					); ok {
+						o.recordTxsubmissionReplyRejected(
+							rejectTxsubmissionReply(reason, err),
+						)
 					}
 					endTxReply(replyObservation, len(txs), 0, "transport", err)
 					o.config.Logger.Error(
@@ -1040,9 +1071,9 @@ func (o *Ouroboros) recordTxsubmissionOffer(txIds []txsubmission.TxIdAndSize) {
 	}
 	var known int
 	for _, txId := range txIds {
-		if _, ok := o.mempool.GetTransaction(
+		if o.mempool.HasTransaction(
 			hex.EncodeToString(txId.TxId.TxId[:]),
-		); ok {
+		) {
 			known++
 		}
 	}
