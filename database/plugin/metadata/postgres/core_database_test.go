@@ -246,6 +246,155 @@ func TestCoreProviderNeedsOnlyCreateOnTheDatabase(t *testing.T) {
 	require.ErrorContains(t, err, "GRANT CONNECT ON DATABASE")
 }
 
+// TestCoreProviderRefusesASchemaOwnedByAnotherRole pre-creates each derived
+// schema as a different role that holds CREATE on the database, then grants
+// the provider's role full access to it. Existence plus access is not enough:
+// the provider must refuse a schema it does not own, and a superuser provider
+// must refuse it too, because superuser status makes pg_has_role report
+// membership in every role.
+func TestCoreProviderRefusesASchemaOwnedByAnotherRole(t *testing.T) {
+	if !isPostgresConfigured() {
+		t.Skip(
+			"PostgreSQL is not configured; CI services exercise namespace provisioning",
+		)
+	}
+	t.Parallel()
+	for _, attrs := range []string{"NOSUPERUSER", "SUPERUSER"} {
+		t.Run(attrs, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			sourceName, sourceDSN := newCoreTestDatabase(t)
+			admin, err := sql.Open("pgx", sourceDSN)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, admin.Close()) })
+			suffix := time.Now().UnixNano()
+			squatterRole := fmt.Sprintf("core_squatter_%d", suffix)
+			providerRole := fmt.Sprintf("core_provider_%d", suffix)
+			squatterDSN := newCoreTestRole(
+				t, admin, sourceDSN, sourceName, squatterRole, "NOSUPERUSER",
+			)
+			providerDSN := newCoreTestRole(
+				t, admin, sourceDSN, sourceName, providerRole, attrs,
+			)
+			squatter, err := sql.Open("pgx", squatterDSN)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, squatter.Close()) })
+			for _, name := range []string{
+				metadata.CoreNamespaceName(sourceName, "public"),
+				metadata.IndexerProfileNamespaceName(sourceName, "public", "squat"),
+			} {
+				_, err = squatter.ExecContext(
+					ctx,
+					"CREATE SCHEMA "+pgQuoteIdentifier(name),
+				)
+				require.NoError(t, err)
+				_, err = squatter.ExecContext(
+					ctx,
+					"GRANT ALL ON SCHEMA "+pgQuoteIdentifier(name)+" TO "+
+						pgQuoteIdentifier(providerRole),
+				)
+				require.NoError(t, err)
+			}
+
+			_, err = resolveCoreStoreErr(t, providerDSN)
+			require.ErrorContains(t, err, "is not owned by role")
+			require.ErrorContains(t, err, "consensus schema")
+
+			_, _, err = prepareIndexerProfileNamespace(
+				ctx,
+				Config{DSN: providerDSN},
+				"squat",
+			)
+			require.ErrorContains(t, err, "is not owned by role")
+			require.ErrorContains(t, err, "IndexerDB profile schema")
+		})
+	}
+}
+
+// TestCoreProviderAcceptsASchemaOwnedByItsGroupRole pre-creates each derived
+// schema owned by a group role the provider's role belongs to, which the
+// ownership check accepts as the provider's own.
+func TestCoreProviderAcceptsASchemaOwnedByItsGroupRole(t *testing.T) {
+	if !isPostgresConfigured() {
+		t.Skip(
+			"PostgreSQL is not configured; CI services exercise namespace provisioning",
+		)
+	}
+	t.Parallel()
+	ctx := context.Background()
+	sourceName, sourceDSN := newCoreTestDatabase(t)
+	admin, err := sql.Open("pgx", sourceDSN)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, admin.Close()) })
+	suffix := time.Now().UnixNano()
+	groupRole := fmt.Sprintf("core_group_%d", suffix)
+	providerRole := fmt.Sprintf("core_member_%d", suffix)
+	newCoreTestRole(t, admin, sourceDSN, sourceName, groupRole, "NOSUPERUSER")
+	providerDSN := newCoreTestRole(
+		t, admin, sourceDSN, sourceName, providerRole, "NOSUPERUSER",
+	)
+	_, err = admin.ExecContext(
+		ctx,
+		"GRANT "+pgQuoteIdentifier(groupRole)+" TO "+
+			pgQuoteIdentifier(providerRole),
+	)
+	require.NoError(t, err)
+	coreName := metadata.CoreNamespaceName(sourceName, "public")
+	profileName := metadata.IndexerProfileNamespaceName(
+		sourceName, "public", "group",
+	)
+	for _, name := range []string{coreName, profileName} {
+		_, err = admin.ExecContext(
+			ctx,
+			"CREATE SCHEMA "+pgQuoteIdentifier(name)+" AUTHORIZATION "+
+				pgQuoteIdentifier(groupRole),
+		)
+		require.NoError(t, err)
+	}
+
+	_, name, err := prepareCoreNamespace(ctx, Config{DSN: providerDSN})
+	require.NoError(t, err)
+	require.Equal(t, coreName, name)
+	_, name, err = prepareIndexerProfileNamespace(
+		ctx,
+		Config{DSN: providerDSN},
+		"group",
+	)
+	require.NoError(t, err)
+	require.Equal(t, profileName, name)
+}
+
+// newCoreTestRole creates a login role with attrs that holds CONNECT and
+// CREATE on database name and access to its public schema, and returns a DSN
+// that connects as it.
+func newCoreTestRole(
+	t *testing.T,
+	admin *sql.DB,
+	sourceDSN, name, role, attrs string,
+) string {
+	t.Helper()
+	ctx := context.Background()
+	quoted := pgQuoteIdentifier(role)
+	for _, stmt := range []string{
+		"CREATE ROLE " + quoted + " LOGIN NOCREATEDB " + attrs + " PASSWORD 'pw'",
+		"GRANT CONNECT, CREATE ON DATABASE " + pgQuoteIdentifier(name) +
+			" TO " + quoted,
+		"GRANT ALL ON SCHEMA public TO " + quoted,
+	} {
+		_, err := admin.ExecContext(ctx, stmt)
+		require.NoError(t, err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec("DROP OWNED BY " + quoted + " CASCADE")
+	})
+	cfg, err := pgx.ParseConfig(sourceDSN)
+	require.NoError(t, err)
+	return fmt.Sprintf(
+		"host=%s port=%d user=%s password=pw dbname=%s sslmode=disable",
+		cfg.Host, cfg.Port, role, name,
+	)
+}
+
 func newCoreTestDatabase(t *testing.T) (string, string) {
 	t.Helper()
 	ctx := context.Background()

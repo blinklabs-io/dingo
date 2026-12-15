@@ -18,6 +18,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -123,6 +124,9 @@ func prepareCoreNamespace(
 			}
 		}
 	}
+	if err := requireOwnedSchema(ctx, source, name, role, "consensus"); err != nil {
+		return Config{}, "", err
+	}
 	selected, err := coreDSN(dsn, name)
 	if err != nil {
 		return Config{}, "", err
@@ -212,6 +216,9 @@ func prepareIndexerProfileNamespace(
 			}
 		}
 	}
+	if err := requireOwnedSchema(ctx, source, name, role, "IndexerDB profile"); err != nil {
+		return Config{}, "", err
+	}
 	selected, err := coreDSN(dsn, name)
 	if err != nil {
 		return Config{}, "", err
@@ -252,4 +259,48 @@ func describeConnectError(err error, role, database string) error {
 		"resolve the API PostgreSQL database and schema of role %q: %w",
 		role, err,
 	)
+}
+
+// requireOwnedSchema fails unless role is, or is a member of, the owner of the
+// derived schema. The schema name is predictable, so another role with CREATE
+// on the database can create it first; an existing schema is not trusted
+// merely because it exists, and objects planted in it would be migrated into
+// and read as Dingo's own. Membership is walked through pg_auth_members rather
+// than read from pg_has_role, which reports a superuser as a member of every
+// role and would accept any schema for a superuser connection.
+func requireOwnedSchema(
+	ctx context.Context,
+	db *sql.DB,
+	name, role, kind string,
+) error {
+	var owned bool
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT EXISTS (
+	WITH RECURSIVE member_of(oid) AS (
+		SELECT oid FROM pg_roles WHERE rolname = current_user
+		UNION
+		SELECT a.roleid FROM pg_auth_members a JOIN member_of m ON a.member = m.oid
+	)
+	SELECT 1 FROM member_of WHERE member_of.oid = n.nspowner
+) FROM pg_namespace n WHERE n.nspname = $1`,
+		name,
+	).Scan(&owned); err != nil {
+		return fmt.Errorf(
+			"check owner of PostgreSQL %s schema %q: %w",
+			kind,
+			name,
+			err,
+		)
+	}
+	if !owned {
+		return fmt.Errorf(
+			"PostgreSQL %s schema %q exists but is not owned by role %q; it was created by another role, so it is not trusted: drop it or change its owner to %s and restart",
+			kind,
+			name,
+			role,
+			pgQuoteIdentifier(role),
+		)
+	}
+	return nil
 }
