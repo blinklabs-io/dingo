@@ -162,7 +162,7 @@ func TestClient_RunRecoversAfterTransientFailures(t *testing.T) {
 		)
 	}
 	cancel()
-	<-runErr
+	testutil.RequireReceive(t, runErr, testutil.AsyncWait, "Run must return after cancel")
 	require.GreaterOrEqual(t, int(accepts.Load()), failuresBeforeSuccess+1)
 }
 
@@ -394,7 +394,7 @@ func TestClient_InstalledKeyMaterialIsWipedAfterInstall(t *testing.T) {
 		t.Fatal("no key was installed")
 	}
 	cancel()
-	<-runErr
+	testutil.RequireReceive(t, runErr, testutil.AsyncWait, "Run must return after cancel")
 
 	require.NotEmpty(t, installedKey)
 	require.Equal(
@@ -642,7 +642,7 @@ func TestClient_ServeKeyAwaitPushedKeyValidatesAndReturns(t *testing.T) {
 	require.Equal(t, vkey, pk.KESVKey)
 	require.Equal(t, uint64(0), pk.OpCert.KESPeriod)
 
-	<-serverDone
+	testutil.RequireReceive(t, serverDone, testutil.AsyncWait, "fake agent exit")
 }
 
 func TestClient_ServeKeyRejectsCorruptedPush(t *testing.T) {
