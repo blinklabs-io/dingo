@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -77,6 +78,10 @@ type PoolCredentials struct {
 	// check and the header encoding follow it.
 	pq *pqcrypto.Config
 
+	// vrfProofs, when set, serves post-quantum VRF proofs computed ahead of
+	// their slot; see PrecomputedVRFSource.
+	vrfProofs PrecomputedVRFSource
+
 	// Operational certificate linking KES to pool cold key
 	opCert *OpCert
 	// Protocol lifetime loaded from the Shelley genesis that validated the
@@ -127,6 +132,9 @@ type credentialGeneration struct {
 
 	// pq mirrors PoolCredentials.pq.
 	pq *pqcrypto.Config
+
+	// vrfProofs mirrors PoolCredentials.vrfProofs.
+	vrfProofs PrecomputedVRFSource
 }
 
 type loadedPoolCredentials struct {
@@ -347,6 +355,22 @@ func (pc *PoolCredentials) clearUnsafe() {
 	pc.opCertStartKES = 0
 	pc.opCertExpiryKES = 0
 	pc.opCertValidated = false
+}
+
+// PrecomputedVRFSource serves post-quantum VRF proofs computed ahead of their
+// slot, such as the leader schedule's, so forging need not prove in-slot.
+type PrecomputedVRFSource interface {
+	// PrecomputedVRF returns the proof and output computed for exactly input
+	// at slot, if any.
+	PrecomputedVRF(slot uint64, input []byte) (proof, output []byte, ok bool)
+}
+
+// SetPrecomputedVRFSource installs the source of precomputed post-quantum VRF
+// proofs. It has no effect on classical credentials.
+func (pc *PoolCredentials) SetPrecomputedVRFSource(src PrecomputedVRFSource) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	pc.vrfProofs = src
 }
 
 // Close zeroizes the VRF seed and the KES secret key and leaves the
@@ -1130,6 +1154,7 @@ func (pc *PoolCredentials) acquireCredentialGeneration() *credentialGeneration {
 		remoteSigner:     pc.remoteSigner,
 		remoteKESPeriod:  pc.remoteKESPeriod,
 		pq:               pc.pq,
+		vrfProofs:        pc.vrfProofs,
 	}
 	pc.kesMu.RUnlock()
 	pc.mu.RUnlock()
@@ -1368,6 +1393,42 @@ func (g *credentialGeneration) vrfProve(
 		return nil, nil, fmt.Errorf("VRFProve: %w", err)
 	}
 	return proof, output, nil
+}
+
+// vrfProveForSlot returns the VRF proof and output for alpha at slot. A
+// post-quantum proof is slow enough to outlast the slot, so one precomputed
+// for exactly this input is used when it verifies under the loaded key; a
+// missing or invalid one is proved in-slot instead, which is logged.
+func (g *credentialGeneration) vrfProveForSlot(
+	slot uint64,
+	alpha []byte,
+	logger *slog.Logger,
+) ([]byte, []byte, error) {
+	if g.pq.Active() && g.vrfProofs != nil {
+		if proof, output, ok := g.vrfProofs.PrecomputedVRF(slot, alpha); ok {
+			valid, err := g.pq.VRFParams().Verify(
+				g.vrfVerification, alpha, output, proof,
+			)
+			if err == nil && valid {
+				return proof, output, nil
+			}
+			if logger != nil {
+				logger.Warn(
+					"precomputed post-quantum VRF proof rejected; proving in-slot",
+					"component", "forging",
+					"slot", slot,
+					"error", err,
+				)
+			}
+		} else if logger != nil {
+			logger.Warn(
+				"no precomputed post-quantum VRF proof; proving in-slot",
+				"component", "forging",
+				"slot", slot,
+			)
+		}
+	}
+	return g.vrfProve(alpha)
 }
 
 func (g *credentialGeneration) opCert() *OpCert {

@@ -603,3 +603,13 @@ func TestCredentialFileWatchSeesAChangeMadeBeforeItsFirstPoll(t *testing.T) {
 	testutil.RequireReceive(t, reloads, 2*time.Second,
 		"reload of a file changed before the first poll")
 }
+
+func TestReloadIsRefusedUnderThePostQuantumGate(t *testing.T) {
+	t.Parallel()
+	s := newReloadTestNode(t, 1)
+	s.rotateTo(t, 2, nil)
+	s.config.cardanoNodeConfig = postQuantumDevnetConfig(t)
+
+	require.ErrorIs(t, s.reload(nil), errPQCredentialReload)
+	s.requireLiveCounter(t, 1)
+}

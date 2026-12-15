@@ -211,8 +211,9 @@ func loadPQCredentialsFromFiles(
 // pqKESSigner is an in-process RemoteKESSigner for a Sum6KES-FN-DSA-512 key.
 // Evolving the key costs up to a few hundred milliseconds, so it computes the
 // next period's key in the background after each signature and swaps it in
-// when the period turns. Each evolved key is written beside the key file in
-// the background, so a restart resumes from it.
+// when the period turns. Each evolved key is made durable beside the key file
+// before it signs, so a restart can never resume from an earlier period than
+// one already signed.
 type pqKESSigner struct {
 	mu    sync.Mutex
 	cond  *sync.Cond
@@ -223,6 +224,9 @@ type pqKESSigner struct {
 	next      *kes.SumSecretKey
 	computing bool
 	statePath string
+	// persisted is the relative period of the newest key known to be durable
+	// on disk. The key never signs while key.Period is ahead of it.
+	persisted uint64
 	closed    bool
 	wg        sync.WaitGroup
 }
@@ -235,6 +239,7 @@ func newPQKESSigner(
 	s := &pqKESSigner{
 		start:     start,
 		key:       key,
+		persisted: key.Period,
 		statePath: keyPath + pqKESStateSuffix,
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -262,6 +267,9 @@ func (s *pqKESSigner) Sign(period uint64, message []byte) ([]byte, error) {
 		)
 	}
 	if err := s.evolveLocked(relative); err != nil {
+		return nil, err
+	}
+	if err := s.persistLocked(); err != nil {
 		return nil, err
 	}
 	sig, err := pqcrypto.KESSignObject(s.key, s.key.Period, message)
@@ -295,7 +303,6 @@ func (s *pqKESSigner) evolveLocked(relative uint64) error {
 			}
 			s.key = evolved
 		}
-		s.persistLocked()
 	}
 	return nil
 }
@@ -332,37 +339,68 @@ func (s *pqKESSigner) precomputeLocked() {
 	}()
 }
 
-// persistLocked writes the current key beside the key file from a goroutine.
-// Callers hold s.mu.
-func (s *pqKESSigner) persistLocked() {
+// persistLocked makes the current key durable beside the key file, unless it
+// already is. A failure leaves persisted behind key.Period, so every later
+// Sign retries before it signs. Callers hold s.mu.
+func (s *pqKESSigner) persistLocked() error {
+	if s.persisted >= s.key.Period {
+		return nil
+	}
 	kf, err := bursa.PQKESSigningKeyFile(s.key)
 	if err != nil {
-		return
+		return fmt.Errorf("failed to encode evolved KES key: %w", err)
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		data, err := json.Marshal(kf)
-		if err != nil {
-			return
-		}
-		defer wipeCredentialBytes(data)
-		writeFileAtomic(s.statePath, data)
-	}()
+	data, err := json.Marshal(kf)
+	if err != nil {
+		return fmt.Errorf("failed to encode evolved KES key: %w", err)
+	}
+	defer wipeCredentialBytes(data)
+	if err := writeFileDurable(s.statePath, data); err != nil {
+		return fmt.Errorf(
+			"refusing to sign: evolved KES key for period %d is not durable: %w",
+			s.key.Period+s.start, err,
+		)
+	}
+	s.persisted = s.key.Period
+	return nil
 }
 
-func writeFileAtomic(path string, data []byte) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".kes-evolved-*")
+// writeFileDurable replaces path with data so that after a crash the file
+// holds either the old or the new content, never a partial write.
+func writeFileDurable(path string, data []byte) (retErr error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".kes-evolved-*")
 	if err != nil {
-		return
+		return err
 	}
 	name := tmp.Name()
-	_, werr := tmp.Write(data)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil || os.Chmod(name, 0o600) != nil ||
-		os.Rename(name, path) != nil {
-		_ = os.Remove(name)
+	defer func() {
+		if retErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(name)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
 	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // Close erases the key. It waits for background work to finish.

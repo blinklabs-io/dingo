@@ -1439,6 +1439,28 @@ func (e *Election) ShouldProduceBlock(slot uint64) bool {
 	return isLeader
 }
 
+// PrecomputedVRF returns the VRF proof and output the cached schedule for
+// slot's epoch computed for exactly this VRF input, if it holds one.
+func (e *Election) PrecomputedVRF(
+	slot uint64,
+	input []byte,
+) (proof, output []byte, ok bool) {
+	epoch, err := e.epochProvider.EpochForSlot(slot)
+	if err != nil {
+		return nil, nil, false
+	}
+	e.mu.RLock()
+	var schedule *Schedule
+	if e.schedules != nil {
+		schedule = e.schedules[epoch]
+	}
+	e.mu.RUnlock()
+	if schedule == nil {
+		return nil, nil, false
+	}
+	return schedule.PrecomputedVRF(slot, input)
+}
+
 // CurrentSchedule returns the leader schedule for the current epoch, or nil.
 func (e *Election) CurrentSchedule() *Schedule {
 	e.mu.RLock()

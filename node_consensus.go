@@ -58,6 +58,12 @@ func validateConsensusConfiguration(
 	if cfg == nil {
 		return errors.New("tachys configuration is unavailable")
 	}
+	if nodeCfg := cfg.CardanoNodeConfig(); nodeCfg != nil &&
+		nodeCfg.PQConfig().Active() {
+		return errors.New(
+			"tachys does not support post-quantum cryptography",
+		)
+	}
 	if cfg.genesisBootstrap {
 		return errors.New("tachys does not support Genesis bootstrap")
 	}

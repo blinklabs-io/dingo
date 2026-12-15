@@ -35,7 +35,7 @@ func TestProveSlotsParallelRunsConcurrentlyAndKeepsSlotOrder(t *testing.T) {
 		waiting int
 		meet    = make(chan struct{})
 	)
-	prove := func(input []byte) ([]byte, error) {
+	prove := func(input []byte) ([]byte, []byte, error) {
 		// Two calls must be in flight at once for either to return.
 		mu.Lock()
 		waiting++
@@ -46,12 +46,12 @@ func TestProveSlotsParallelRunsConcurrentlyAndKeepsSlotOrder(t *testing.T) {
 		select {
 		case <-meet:
 		case <-time.After(30 * time.Second):
-			return nil, errNotConcurrent
+			return nil, nil, errNotConcurrent
 		}
-		return input, nil
+		return append([]byte{0xAA}, input...), input, nil
 	}
 	nonce := make([]byte, 32)
-	outputs, err := proveSlotsParallel(
+	outputs, proofs, inputs, err := proveSlotsParallel(
 		prove, consensus.ConsensusModeCPraos, 10, 14, nonce,
 	)
 	require.NoError(t, err)
@@ -60,6 +60,8 @@ func TestProveSlotsParallelRunsConcurrentlyAndKeepsSlotOrder(t *testing.T) {
 		want, err := vrfInputForMode(consensus.ConsensusModeCPraos, slot, nonce)
 		require.NoError(t, err)
 		require.Equal(t, want, outputs[slot-10], "slot %d output", slot)
+		require.Equal(t, want, inputs[slot-10], "slot %d input", slot)
+		require.Equal(t, append([]byte{0xAA}, want...), proofs[slot-10])
 	}
 }
 

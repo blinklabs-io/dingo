@@ -68,3 +68,47 @@ func TestCalculateSchedulePQMatchesLaVLeaderRule(t *testing.T) {
 	slices.Sort(got)
 	require.Equal(t, want, got)
 }
+
+func TestCalculateSchedulePQKeepsLeaderSlotProofs(t *testing.T) {
+	t.Parallel()
+	cfg := &pqcrypto.Config{Enabled: true}
+	copy(cfg.VRFSeed[:], bytes.Repeat([]byte{0x42}, 32))
+	seed := bytes.Repeat([]byte{0x33}, pqcrypto.VRFSeedSize)
+	nonce := bytes.Repeat([]byte{0x44}, 32)
+	const slots = 8
+
+	calc := &Calculator{ActiveSlotCoeffRat: big.NewRat(1, 2), PQ: cfg}
+	schedule, err := calc.CalculateSchedule(
+		0,
+		EpochSlotRange{StartSlot: 0, SlotCount: slots},
+		lcommon.PoolKeyHash{},
+		seed,
+		1,
+		1,
+		nonce,
+		consensus.ConsensusModeCPraos,
+	)
+	require.NoError(t, err)
+	leaderSlots := schedule.LeaderSlotsSnapshot()
+	require.NotEmpty(t, leaderSlots)
+
+	var vrfSeed [pqcrypto.VRFSeedSize]byte
+	copy(vrfSeed[:], seed)
+	vkey, err := cfg.VRFParams().PublicKeyObject(vrfSeed)
+	require.NoError(t, err)
+	for slot := range uint64(slots) {
+		input, err := vrfInputForMode(consensus.ConsensusModeCPraos, slot, nonce)
+		require.NoError(t, err)
+		proof, output, ok := schedule.PrecomputedVRF(slot, input)
+		if !slices.Contains(leaderSlots, slot) {
+			require.False(t, ok, "slot %d is not a leader slot", slot)
+			continue
+		}
+		require.True(t, ok, "leader slot %d keeps its proof", slot)
+		valid, err := cfg.VRFParams().Verify(vkey, input, output, proof)
+		require.NoError(t, err)
+		require.True(t, valid, "slot %d proof verifies", slot)
+		_, _, ok = schedule.PrecomputedVRF(slot, []byte("other input"))
+		require.False(t, ok, "a different VRF input is not served")
+	}
+}

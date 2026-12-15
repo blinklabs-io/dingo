@@ -178,6 +178,7 @@ func agentMaterialFromPushedKey(
 // In KES agent sign mode it re-reads the VRF key and the operational
 // certificate and moves signing to a client for the new certificate; in
 // serve-key mode it is refused, since the agent pushes each new key itself.
+// Under the post-quantum gate it is always refused.
 func (n *Node) ReloadBlockProducerCredentials() error {
 	// The reload reads n.ledgerState and the live credentials, both of which
 	// those operations replace, from its own goroutine. Holding the gates for
@@ -230,6 +231,9 @@ func (n *Node) reloadPoolCredentials(
 				n.countReloadFailure(live.GetPoolID().String())
 			}
 		}()
+	}
+	if n.config.cardanoNodeConfig.PQConfig().Active() {
+		return errPQCredentialReload
 	}
 	if ks.kesAgentConfigured() {
 		if !ks.kesAgentSignMode() {
@@ -723,6 +727,7 @@ func (n *Node) newPoolForger(
 					n.config.logger,
 				)
 				election.SetPQConfig(n.config.cardanoNodeConfig.PQConfig())
+				creds.SetPrecomputedVRFSource(election)
 			case nodeconsensus.LeaderScheduleTachys:
 				election = leader.NewTachysElection(
 					poolKeyHash,

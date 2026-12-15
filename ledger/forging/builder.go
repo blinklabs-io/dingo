@@ -1371,7 +1371,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create VRF input: %w", err)
 		}
-		vrfProof, vrfOutput, err := credentials.vrfProve(alpha)
+		vrfProof, vrfOutput, err := credentials.vrfProveForSlot(
+			slot, alpha, b.logger,
+		)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to generate VRF proof: %w", err)
 		}

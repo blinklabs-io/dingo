@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/internal/issuer"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -224,4 +225,125 @@ func TestBuildBlockForgesPQBlockTheGatedValidatorAccepts(t *testing.T) {
 		t, verify(nil), pqcrypto.ErrNotEnabled,
 		"a classical network rejects it",
 	)
+}
+
+func TestPQKESSignerRefusesToSignWhenEvolvedKeyIsNotPersisted(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	sk, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	signer := newPQKESSigner(sk, 0, paths.kes)
+	t.Cleanup(func() { _ = signer.Close() })
+
+	dir := filepath.Dir(paths.kes)
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	msg := []byte("header body")
+	_, err = signer.Sign(2, msg)
+	require.Error(t, err, "an unpersisted evolved key must not sign")
+	_, err = signer.Sign(2, msg)
+	require.Error(t, err, "a retry must not sign with the unpersisted key")
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	sig, err := signer.Sign(2, msg)
+	require.NoError(t, err, "signing resumes once the key can be persisted")
+	require.NotEmpty(t, sig)
+	resumed, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), resumed.Period,
+		"the key is on disk by the time the signature exists")
+}
+
+type stubVRFSource struct {
+	proof, output []byte
+	ok            bool
+}
+
+func (s stubVRFSource) PrecomputedVRF(
+	uint64, []byte,
+) ([]byte, []byte, bool) {
+	return s.proof, s.output, s.ok
+}
+
+func newPQTestBuilder(
+	t *testing.T,
+	creds *PoolCredentials,
+	nonce []byte,
+) *DefaultBlockBuilder {
+	t.Helper()
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        65536,
+			MaxBlockBodySize: 262144,
+			ProtocolVersion:  lcommon.ProtocolParametersProtocolVersion{Major: 12},
+			MaxBlockExUnits:  lcommon.ExUnits{Memory: 62000000, Steps: 20000000000},
+		},
+	}
+	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+		Mempool:         &mockMempool{transactions: []MempoolTransaction{}},
+		PParamsProvider: &mockPParamsProvider{pparams: pparams},
+		ChainTip: &mockChainTip{
+			tip: ochainsync.Tip{
+				Point:       ocommon.Point{Slot: 10, Hash: make([]byte, 32)},
+				BlockNumber: 5,
+			},
+		},
+		EpochNonce:  &mockEpochNonceProvider{epoch: 0, nonce: nonce},
+		Credentials: creds,
+	})
+	require.NoError(t, err)
+	return builder
+}
+
+func TestBuildBlockUsesPrecomputedPQVRFProof(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadPQFromFiles(
+		cfg, paths.vrf, paths.kes, paths.opCert,
+	))
+	require.NoError(t, creds.ValidateKESPeriod(
+		synthGenesis(100, 62, time.Second, time.Unix(0, 0)), 0,
+	))
+	nonce := bytes.Repeat([]byte{0x44}, 32)
+	builder := newPQTestBuilder(t, creds, nonce)
+
+	alpha, err := eras.VRFInputPraos(11, nonce)
+	require.NoError(t, err)
+	generation := creds.acquireCredentialGeneration()
+	cachedProof, cachedOutput, err := generation.vrfProve(alpha)
+	generation.release()
+	require.NoError(t, err)
+	vrfProof := func() []byte {
+		block, _, err := builder.BuildBlock(context.Background(), 11, 0)
+		require.NoError(t, err)
+		return block.Header().(*dijkstra.DijkstraBlockHeader).Body.VrfResult.Proof
+	}
+
+	// LaV proofs are randomised, so a proof equal to the cached one can only
+	// have come from the cache.
+	creds.SetPrecomputedVRFSource(stubVRFSource{
+		proof: cachedProof, output: cachedOutput, ok: true,
+	})
+	require.Equal(t, cachedProof, vrfProof(), "the cached proof is used")
+
+	creds.SetPrecomputedVRFSource(stubVRFSource{ok: false})
+	fresh := vrfProof()
+	require.NotEqual(t, cachedProof, fresh, "a missing proof is proved in-slot")
+
+	// A cached proof that does not verify is not trusted.
+	bad := bytes.Clone(cachedProof)
+	bad[len(bad)/2] ^= 0xFF
+	creds.SetPrecomputedVRFSource(stubVRFSource{
+		proof: bad, output: cachedOutput, ok: true,
+	})
+	got := vrfProof()
+	require.NotEqual(t, bad, got, "an invalid cached proof is replaced")
+	valid, err := cfg.VRFParams().Verify(paths.vrfVkey, alpha, cachedOutput, got)
+	require.NoError(t, err)
+	require.True(t, valid)
 }

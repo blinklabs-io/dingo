@@ -56,6 +56,14 @@ const agentOpCertRetryInterval = time.Minute
 // loaded; the reload succeeds without touching the live credentials.
 var errCredentialsUnchanged = errors.New("block producer credentials unchanged")
 
+// errPQCredentialReload refuses a reload on a post-quantum network. The live
+// post-quantum KES key belongs to a signer that evolves it and persists each
+// step beside the key file; a second signer built from that file by a reload
+// could sign a period the first has already signed.
+var errPQCredentialReload = errors.New(
+	"block producer credentials cannot be reloaded under the post-quantum gate; restart the node",
+)
+
 // keyReloadState carries the in-place credential reload's own state: the
 // first pool's agent offers of a newer operational certificate, the
 // background loops and the reload metrics. Every other pool keeps its offers

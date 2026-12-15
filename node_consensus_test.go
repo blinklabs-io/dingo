@@ -15,7 +15,11 @@
 package dingo
 
 import (
+	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -41,6 +45,37 @@ func tachysTestConfig(t *testing.T) Config {
 	return cfg
 }
 
+// postQuantumDevnetConfig loads the devnet configuration with the
+// post-quantum gate enabled in its Shelley genesis.
+func postQuantumDevnetConfig(t *testing.T) *cardano.CardanoNodeConfig {
+	t.Helper()
+	src := "config/cardano/devnet"
+	dst := t.TempDir()
+	entries, err := os.ReadDir(src)
+	require.NoError(t, err)
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(src, e.Name()))
+		require.NoError(t, err)
+		if e.Name() == "shelley-genesis.json" {
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(data, &doc))
+			doc["pqCrypto"] = map[string]any{
+				"enabled":       true,
+				"vrfParamsSeed": strings.Repeat("ab", 32),
+			}
+			data, err = json.Marshal(doc)
+			require.NoError(t, err)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dst, e.Name()), data, 0o600))
+	}
+	nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(dst, "config.json"),
+	)
+	require.NoError(t, err)
+	require.True(t, nodeCfg.PQConfig().Active())
+	return nodeCfg
+}
+
 func TestTachysConfigurationRequiresSupportedNetworkShape(t *testing.T) {
 	t.Parallel()
 
@@ -48,6 +83,18 @@ func TestTachysConfigurationRequiresSupportedNetworkShape(t *testing.T) {
 	t.Run("supported", func(t *testing.T) {
 		cfg := tachysTestConfig(t)
 		require.NoError(t, validateConsensusConfiguration(&cfg, provider))
+	})
+	t.Run("post-quantum gate", func(t *testing.T) {
+		nodeCfg := postQuantumDevnetConfig(t)
+		nodeCfg.ShelleyGenesis().ActiveSlotsCoeff.Rat = big.NewRat(1, 1)
+		cfg := NewConfig(WithCardanoNodeConfig(nodeCfg))
+		cfg.genesisBootstrap = false
+		cfg.cfg.Mithril.Enabled = false
+		require.ErrorContains(
+			t,
+			validateConsensusConfiguration(&cfg, provider),
+			"post-quantum",
+		)
 	})
 	t.Run("sparse slots", func(t *testing.T) {
 		cfg := tachysTestConfig(t)

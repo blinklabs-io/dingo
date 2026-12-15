@@ -18,6 +18,7 @@
 package leader
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -73,7 +74,44 @@ type Schedule struct {
 	DistributionCommitment []byte
 	LeaderSlots            []uint64 // Slots where pool is leader, ascending-sorted
 
+	// vrfProofs holds the post-quantum VRF proof of each leader slot, kept
+	// only in memory: a proof takes far longer to compute than a slot lasts,
+	// and the schedule computation has already produced every one. A schedule
+	// restored from the store has none.
+	vrfProofs map[uint64]PrecomputedVRF
+
 	mu sync.RWMutex
+}
+
+// PrecomputedVRF is a VRF proof and output computed ahead of its slot.
+type PrecomputedVRF struct {
+	Input  []byte
+	Proof  []byte
+	Output []byte
+}
+
+// PrecomputedVRF returns the proof computed while the schedule was built for
+// slot, if the schedule holds one for exactly this VRF input.
+func (s *Schedule) PrecomputedVRF(
+	slot uint64,
+	input []byte,
+) (proof, output []byte, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, found := s.vrfProofs[slot]
+	if !found || !bytes.Equal(p.Input, input) {
+		return nil, nil, false
+	}
+	return bytes.Clone(p.Proof), bytes.Clone(p.Output), true
+}
+
+func (s *Schedule) addVRFProof(slot uint64, p PrecomputedVRF) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.vrfProofs == nil {
+		s.vrfProofs = make(map[uint64]PrecomputedVRF)
+	}
+	s.vrfProofs[slot] = p
 }
 
 // LeaderSlots is maintained in ascending-sorted order so that
@@ -287,7 +325,7 @@ func (c *Calculator) CalculateSchedule(
 	}
 
 	// Create VRF signer from the pool's VRF secret key seed
-	var prove func([]byte) ([]byte, error)
+	var prove func([]byte) (proof, output []byte, err error)
 	if c.PQ.Active() {
 		if mode != consensus.ConsensusModeCPraos {
 			return nil, errors.New("post-quantum VRF requires CPraos")
@@ -306,19 +344,13 @@ func (c *Calculator) CalculateSchedule(
 		if err != nil {
 			return nil, fmt.Errorf("create post-quantum VRF signer: %w", err)
 		}
-		prove = func(input []byte) ([]byte, error) {
-			_, output, err := pqSigner.Prove(input)
-			return output, err
-		}
+		prove = pqSigner.Prove
 	} else {
 		vrfSigner, err := consensus.NewSimpleVRFSigner(poolVrfSkey)
 		if err != nil {
 			return nil, fmt.Errorf("create VRF signer: %w", err)
 		}
-		prove = func(input []byte) ([]byte, error) {
-			_, output, err := vrfSigner.Prove(input)
-			return output, err
-		}
+		prove = vrfSigner.Prove
 	}
 
 	schedule := NewSchedule(epoch, poolId, poolStake, totalStake, epochNonce)
@@ -357,9 +389,9 @@ func (c *Calculator) CalculateSchedule(
 	// A post-quantum proof takes hundreds of milliseconds to seconds, so the
 	// slots are proved in parallel; a whole epoch done one slot at a time
 	// would outlast the epoch.
-	var outputs [][]byte
+	var outputs, proofs, inputs [][]byte
 	if c.PQ.Active() {
-		outputs, err = proveSlotsParallel(
+		outputs, proofs, inputs, err = proveSlotsParallel(
 			prove, mode, epochStartSlot, epochEndSlot, epochNonce,
 		)
 		if err != nil {
@@ -376,7 +408,7 @@ func (c *Calculator) CalculateSchedule(
 			if err != nil {
 				return nil, fmt.Errorf("check slot %d: %w", slot, err)
 			}
-			output, err = prove(vrfInput)
+			_, output, err = prove(vrfInput)
 			if err != nil {
 				return nil, fmt.Errorf("check slot %d: %w", slot, err)
 			}
@@ -392,21 +424,31 @@ func (c *Calculator) CalculateSchedule(
 		}
 		if eligible {
 			schedule.AddLeaderSlot(slot)
+			if proofs != nil {
+				schedule.addVRFProof(slot, PrecomputedVRF{
+					Input:  inputs[slot-epochStartSlot],
+					Proof:  proofs[slot-epochStartSlot],
+					Output: output,
+				})
+			}
 		}
 	}
 
 	return schedule, nil
 }
 
-// proveSlotsParallel returns the VRF output of every slot in [start, end),
-// proving across the available CPUs. prove must be safe for concurrent use.
+// proveSlotsParallel returns the VRF output, proof and input of every slot in
+// [start, end), proving across the available CPUs. prove must be safe for
+// concurrent use.
 func proveSlotsParallel(
-	prove func([]byte) ([]byte, error),
+	prove func([]byte) ([]byte, []byte, error),
 	mode consensus.ConsensusMode,
 	start, end uint64,
 	epochNonce []byte,
-) ([][]byte, error) {
-	outputs := make([][]byte, end-start)
+) (outputs, proofs, inputs [][]byte, err error) {
+	outputs = make([][]byte, end-start)
+	proofs = make([][]byte, end-start)
+	inputs = make([][]byte, end-start)
 	errs := make([]error, end-start)
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
@@ -418,7 +460,8 @@ func proveSlotsParallel(
 			defer func() { <-sem }()
 			input, err := vrfInputForMode(mode, slot, epochNonce)
 			if err == nil {
-				outputs[slot-start], err = prove(input)
+				inputs[slot-start] = input
+				proofs[slot-start], outputs[slot-start], err = prove(input)
 			}
 			errs[slot-start] = err
 		}()
@@ -426,10 +469,12 @@ func proveSlotsParallel(
 	wg.Wait()
 	for i, err := range errs {
 		if err != nil {
-			return nil, fmt.Errorf("check slot %d: %w", start+uint64(i), err)
+			return nil, nil, nil, fmt.Errorf(
+				"check slot %d: %w", start+uint64(i), err,
+			)
 		}
 	}
-	return outputs, nil
+	return outputs, proofs, inputs, nil
 }
 
 // vrfInputForMode constructs the era-correct VRF input bytes for slot
