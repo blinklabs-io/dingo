@@ -190,4 +190,17 @@ INSERT INTO auth_committee_hot (
 			}
 		}
 	}
+
+	// With no filter at all, the total holds every kind's live casts: the
+	// committee's, both DRep casts but not the tombstone, and the SPO cast,
+	// and none on the dropped proposal.
+	rows, total, err := store.GetGovernanceVotesPage(
+		models.GovernanceVoteFilter{}, 100, 0, "asc", nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, len(all)+3, total)
+	require.Len(t, rows, total)
+	for _, row := range rows {
+		require.NotEqual(t, dropped.ID, row.Vote.ProposalID)
+	}
 }
