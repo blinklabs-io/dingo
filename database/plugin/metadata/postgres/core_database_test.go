@@ -188,6 +188,8 @@ func TestCoreProviderNeedsOnlyCreateOnTheDatabase(t *testing.T) {
 		_, _ = admin.Exec(
 			"DROP OWNED BY " + pgQuoteIdentifier(role) + " CASCADE",
 		)
+		_, err := admin.Exec("DROP ROLE " + pgQuoteIdentifier(role))
+		require.NoError(t, err)
 	})
 	for _, grant := range []string{
 		"GRANT CONNECT ON DATABASE " + pgQuoteIdentifier(sourceName) + " TO " + pgQuoteIdentifier(role),
@@ -386,6 +388,8 @@ func newCoreTestRole(
 	}
 	t.Cleanup(func() {
 		_, _ = admin.Exec("DROP OWNED BY " + quoted + " CASCADE")
+		_, err := admin.Exec("DROP ROLE " + quoted)
+		require.NoError(t, err)
 	})
 	cfg, err := pgx.ParseConfig(sourceDSN)
 	require.NoError(t, err)
