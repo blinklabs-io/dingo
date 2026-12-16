@@ -152,11 +152,13 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
-A test network that explicitly starts Shelley at epoch zero seeds its initial
-Set/Go snapshots from genesis staking. This applies independently of the runtime
-mode; version-triggered networks retain an empty bootstrap Go snapshot. The
-stake-snapshot query reads the stored genesis Mark for these seeded positions
-until normal snapshot rotation replaces them.
+A test network that explicitly starts Shelley at epoch zero in Conway or later
+seeds its initial Set/Go snapshots from genesis staking. The first reward rounds
+read them, and the stake-snapshot query reports the stored genesis Mark for
+those positions until normal snapshot rotation replaces them. This applies
+independently of the runtime mode. Version-triggered networks and those that
+start before Conway keep empty bootstrap Set/Go snapshots, so their first reward
+rounds pay nothing.
 
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
@@ -536,7 +538,14 @@ state rather than infer success from a directory's presence.
 Mithril bootstrap authenticates an imported ledger state and establishes a
 trust boundary. Imported state must be complete for the supported era before
 network execution continues. A partially imported set is marked and cannot
-be served as a completed ledger state.
+be served as a completed ledger state. When the snapshot's ledger state
+cannot be imported because its era is before Conway, a fresh
+bootstrap rebuilds the ledger by replaying the snapshot's certified immutable
+files, as an ImmutableDB load does. The replay reads those files through the
+bootstrap's vetted directory handle, checked against their certified digests,
+and its tip must match the certified slot and hash, or the bootstrap fails and
+stays resumable. That ledger trusts no snapshot state, so no trust boundary is
+recorded.
 
 Certified stream catch-up and manual loading reuse the ledger's execution
 engine. External ingest pauses normal application and checks the expected
@@ -703,10 +712,19 @@ input. The Ogmios transport gives each WebSocket connection its own protocol
 session and each HTTP POST a fresh session. A connection answers each
 mini-protocol's requests in order and different mini-protocols' requests
 independently, so a request that waits, such as an acquired mempool snapshot
-awaiting a change, does not stall the connection's other protocols. A session
-holds its own mempool snapshot and chain cursor, so chain sync is not served over
-HTTP, where the session ends with the response; the cursor serves a block only
-once the ledger has applied it. Disconnecting or stopping the listener cancels
+awaiting a change, does not stall the connection's other protocols. The
+reader never blocks on a busy protocol, so its queue is unbounded unless an
+operator sets a per-protocol count or byte bound, which closes a connection
+that exceeds it. A session
+holds its own mempool snapshot, chain cursor and acquired ledger state, so chain
+sync and ledger state acquisition are not served over HTTP, where the session
+ends with the response. The cursor serves a block only once the ledger has
+applied it. An acquired ledger state is a database snapshot pinned at one chain
+point; it is closed after the node-to-client view lifetime and reopened at the
+same point by the next query, which is refused as expired if the point has been
+rolled back or the ledger no longer holds its history, and the client then
+releases and
+acquires again. Disconnecting or stopping the listener cancels
 in-flight requests and releases the session.
 
 ### API restrictions
@@ -723,8 +741,13 @@ EventService always do.
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.
 Any supported operator limit is an explicit opt-in, with zero or unset
-meaning unlimited. Protocol correctness limits and node-to-node peer
-protections are separate concerns.
+meaning unlimited. The exception is the request body or message size limit
+of the Blockfrost, Kupo, Mesh, Ogmios, UTxO RPC and Bark servers. Each
+defaults to a value derived from protocol maxima (transaction, block and
+header sizes and the encoding each API applies) with headroom over any
+legitimate request, and an operator can raise it, lower it, or set 0 for
+unlimited. Protocol correctness limits and node-to-node peer protections
+are separate concerns.
 
 ### API security
 

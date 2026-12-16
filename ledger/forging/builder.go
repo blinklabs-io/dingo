@@ -154,50 +154,22 @@ type TxRefScriptSizeFunc = func(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 ) (uint64, error)
 
-// LeiosClosureOverlays are the overlays an endorser-block selection pass
-// starts from: the UTxO and account effects of the certified closure the
-// announcing ranking block applies. The pass extends them with each
-// transaction it selects.
-type LeiosClosureOverlays struct {
+// LeiosSelectionOverlays are the overlays an endorser-block selection pass
+// validates its candidates against and extends with each selected one.
+type LeiosSelectionOverlays struct {
 	Consumed map[utxoref.Key]struct{}
 	Created  map[utxoref.Key]lcommon.Utxo
 	Accounts *utxoref.StateOverlay
 }
 
-// NewLeiosClosureOverlays returns overlays holding the effects of txs, given
-// in closure order, each applied once: the inputs they consume, the outputs
-// they create, and their account effects (withdrawals, certificates,
-// deposits).
-func NewLeiosClosureOverlays(txs []lcommon.Transaction) LeiosClosureOverlays {
-	overlays := LeiosClosureOverlays{
-		Consumed: make(map[utxoref.Key]struct{}, len(txs)*2),
-		Created:  make(map[utxoref.Key]lcommon.Utxo, len(txs)*2),
-		Accounts: utxoref.NewStateOverlay(),
-	}
-	applied := make(map[lcommon.Blake2b256]struct{}, len(txs))
-	for _, tx := range txs {
-		if _, repeated := applied[tx.Hash()]; repeated {
-			continue
-		}
-		applied[tx.Hash()] = struct{}{}
-		for _, input := range tx.Consumed() {
-			overlays.Consumed[utxoref.ForInput(input)] = struct{}{}
-		}
-		for _, utxo := range tx.Produced() {
-			overlays.Created[utxoref.ForUtxo(utxo)] = utxo
-		}
-		overlays.Accounts.Apply(tx)
-	}
-	return overlays
-}
-
 // LeiosSelectionSessionProvider opens the validation session endorser-block
 // selection needs: transaction validation plus the reference-script measure
 // of the protocol's per-endorser-block bound. A non-empty parentHash pins the
-// session as ParentPinnedTxValidationSessionProvider does. closure holds the
-// certified closure's transactions in closure order; fn receives overlays
-// seeded with the effects of those the session's ledger state does not
-// already hold, which is the set a peer applies. LedgerState implements it.
+// session as ParentPinnedTxValidationSessionProvider does. closure is the
+// certified closure, in closure order, the announcing ranking block applies;
+// fn receives overlays seeded with the effects of those closure transactions
+// the session's ledger state does not already hold, the set a peer applies.
+// LedgerState implements it.
 type LeiosSelectionSessionProvider interface {
 	WithLeiosSelectionSession(
 		ctx context.Context,
@@ -207,7 +179,7 @@ type LeiosSelectionSessionProvider interface {
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
-			overlays LeiosClosureOverlays,
+			overlays LeiosSelectionOverlays,
 		) error,
 	) error
 }
@@ -276,7 +248,7 @@ func withLeiosSelectionSession(ctx context.Context,
 		TxValidationFunc,
 		TxRefScriptSizeFunc,
 		func() bool,
-		LeiosClosureOverlays,
+		LeiosSelectionOverlays,
 	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -291,9 +263,14 @@ func withLeiosSelectionSession(ctx context.Context,
 		return errLeiosRefScriptMeasureUnavailable
 	}
 	unmeasured := func(validate TxValidationFunc, current func() bool) error {
-		// Without a ledger session there is no telling which closure
-		// transactions the ledger holds, so all of them apply.
-		return fn(validate, nil, current, NewLeiosClosureOverlays(closure))
+		// A validator without a ledger session cannot tell which closure
+		// transactions the ledger holds, so it applies them all.
+		consumed, created, accounts := LeiosCertifiedClosureOverlays(closure)
+		return fn(validate, nil, current, LeiosSelectionOverlays{
+			Consumed: consumed,
+			Created:  created,
+			Accounts: accounts,
+		})
 	}
 	if len(parentHash) > 0 {
 		if provider, ok := validator.(ParentPinnedTxValidationSessionProvider); ok {
@@ -332,6 +309,17 @@ type blockSelectionConstraints struct {
 	// whole candidate. Truncating is safe: the transactions already
 	// selected were all validated against the same pinned snapshot.
 	deadline time.Time
+
+	// now reads the clock deadline is measured against. The forge loop
+	// supplies its own, so the loop and the builder never disagree about
+	// whether the slot budget is spent. Required when deadline is set.
+	now func() time.Time
+}
+
+// deadlineReached reports whether selection has run out of slot time. The
+// zero deadline never expires.
+func (c blockSelectionConstraints) deadlineReached() bool {
+	return !c.deadline.IsZero() && !c.now().Before(c.deadline)
 }
 
 func withTxValidationSession(ctx context.Context,
@@ -376,9 +364,6 @@ func withTxValidationSessionAtSlot(
 
 // DefaultBlockBuilder implements BlockBuilder using LedgerState components.
 type DefaultBlockBuilder struct {
-	// now reads the wall clock for the selection deadline. Overridden in
-	// tests so deadline behaviour is exercised without sleeping.
-	now             func() time.Time
 	logger          *slog.Logger
 	mempool         MempoolProvider
 	pparamsProvider ProtocolParamsProvider
@@ -446,7 +431,6 @@ func NewDefaultBlockBuilder(
 	}
 	return &DefaultBlockBuilder{
 		protocolMinor:   minor,
-		now:             time.Now,
 		logger:          cfg.Logger,
 		mempool:         cfg.Mempool,
 		pparamsProvider: cfg.PParamsProvider,
@@ -876,8 +860,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				// produced.
 				return errTxValidationSnapshotChanged
 			}
-			if !constraints.deadline.IsZero() &&
-				!b.now().Before(constraints.deadline) {
+			if constraints.deadlineReached() {
 				// Out of slot time. The transactions selected so far
 				// were all validated against the same pinned snapshot,
 				// so forging them is correct; continuing would produce

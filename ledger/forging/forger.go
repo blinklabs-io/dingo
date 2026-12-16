@@ -17,12 +17,10 @@ package forging
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"math"
 	"runtime/debug"
 	"sync"
@@ -41,7 +39,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/crypto/blake2b"
 )
 
 // errNoValidTxRefs is returned by buildLeiosEB when all mempool transactions
@@ -2005,7 +2002,9 @@ func (f *BlockForger) checkAndForgeProduction(
 	endLeiosPrepare := beginForgePhase(ctx, "block.forge.leios.prepare")
 	leiosState := forgeLeiosState{}
 	var leiosReceipt LeiosValidationReceipt
-	var leiosClosureDigest []byte
+	var leiosClosure *leiosCertifiedClosure
+	var leiosClosureEb lcommon.Blake2b256
+	var leiosClosureEbSlot uint64
 	if altBlockContext == nil {
 		parentRbHash, parentEbHash, parentKnown := f.leiosParentAnnouncement(
 			ctx,
@@ -2057,9 +2056,8 @@ func (f *BlockForger) checkAndForgeProduction(
 				canAnnounce = false
 			}
 			basis.closure = closure
-			if closure != nil {
-				leiosClosureDigest = closure.digest
-			}
+			leiosClosure = closure
+			leiosClosureEb, leiosClosureEbSlot = *embeddedEb, embeddedEbSlot
 		}
 		endRebase()
 		if canAnnounce {
@@ -2347,9 +2345,18 @@ func (f *BlockForger) checkAndForgeProduction(
 		)
 		announcementCtx := ctx
 		if leiosReceipt != nil && len(block.Transactions()) == 0 {
-			announcementCtx = WithLeiosValidationReceipt(
-				WithLeiosCertifiedClosureDigest(ctx, leiosClosureDigest),
-				leiosReceipt,
+			announcementCtx = WithLeiosValidationReceipt(ctx, leiosReceipt)
+		}
+		// The endorser block was selected on the parent state rebased onto
+		// the certified closure, so the announcement is validated on the
+		// same state, as a peer validates it after applying the closure.
+		// A rebuild that re-resolved the certificate leaves it behind.
+		if leiosClosure != nil && len(leiosClosure.raw) > 0 &&
+			len(block.Transactions()) == 0 && embeddedEb != nil &&
+			*embeddedEb == leiosClosureEb &&
+			embeddedEbSlot == leiosClosureEbSlot {
+			announcementCtx = WithLeiosCertifiedClosure(
+				announcementCtx, leiosClosure.raw,
 			)
 		}
 		err := f.leiosAnnouncementValidator(announcementCtx, block.Header())
@@ -3354,7 +3361,7 @@ func (f *BlockForger) slotEnd(slot uint64) (time.Time, bool) {
 		// NextSlotTime describes a later slot's boundary and would
 		// hand this forge a budget it does not have. Anchor to the
 		// slot actually being built for: none of it remains.
-		return time.Now(), true
+		return f.now(), true
 	}
 	slotEnd, err := f.slotClock.NextSlotTime()
 	if err != nil || slotEnd.IsZero() {
@@ -3463,10 +3470,13 @@ func (f *BlockForger) buildBlockForSlot(
 	// work a doomed pass can waste.
 	selectionConstraints := func() blockSelectionConstraints {
 		if !haveSelectionDeadline ||
-			!time.Now().Before(selectionDeadline) {
+			!f.now().Before(selectionDeadline) {
 			return blockSelectionConstraints{}
 		}
-		return blockSelectionConstraints{deadline: selectionDeadline}
+		return blockSelectionConstraints{
+			deadline: selectionDeadline,
+			now:      f.now,
+		}
 	}
 	// lost is the end of the ladder for an attempt whose selection was
 	// aborted by the chain moving: try a transaction-free block before
@@ -3628,7 +3638,7 @@ func (f *BlockForger) buildBlockForSlot(
 			)
 			return lost(err)
 		}
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(f.now())
 		if remaining <= 0 {
 			f.logger.Warn(
 				"forge selection aborted with no slot time left to re-select",
@@ -4270,7 +4280,7 @@ func (f *BlockForger) yieldSlotSafe(slot uint64) (yield bool, winner string) {
 func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if end, ok := f.slotEnd(slot); ok {
 		deadline := end.Add(-f.forgeSelectionRetryMargin)
-		if now := time.Now(); !deadline.After(now) {
+		if now := f.now(); !deadline.After(now) {
 			deadline = now.Add(end.Sub(now) / 2)
 		}
 		return deadline
@@ -4279,7 +4289,7 @@ func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	return time.Now().Add(wait)
+	return f.now().Add(wait)
 }
 
 // awaitWinnerSafe calls SlotArbiter.AwaitWinner, recovering a panic. A
@@ -4973,8 +4983,7 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 	var truncated bool
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
-		len(basis.parentHash) > 0 &&
-		(basis.closure == nil || basis.closure.preparedEligible()) {
+		len(basis.parentHash) > 0 {
 		validatedTxs, truncated, *basis.receipt, err = selectPreparedLeiosTransactions(
 			ctx,
 			txs,
@@ -5134,12 +5143,11 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 //
 // basis.closure is the certified closure the announcing ranking block applies
 // ahead of the endorser block. Its transactions are already applied in the
-// state the endorser block extends, so they are never selected. Their effects
-// seed the overlays: the inputs they consume and the outputs they create, and
-// their account effects (withdrawals, certificates, deposits). A candidate
-// conflicting with them is not selected, one spending an output they create
-// is, and one repeating a withdrawal they made is not. The session leaves out
-// the closure transactions the ledger already holds, as peers do.
+// state the endorser block extends, so they are never selected, and their
+// effects seed the selection overlays (LeiosCertifiedClosureOverlays): a
+// candidate conflicting with an input they consume is rejected, one spending
+// an output they create is admitted, and candidates see the account state
+// they leave.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5164,7 +5172,7 @@ func selectValidLeiosTransactions(ctx context.Context,
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
-			overlays LeiosClosureOverlays,
+			overlays LeiosSelectionOverlays,
 		) error {
 			consumed, created, accounts :=
 				overlays.Consumed, overlays.Created, overlays.Accounts
@@ -5274,20 +5282,13 @@ type leiosSelectionBasis struct {
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
-// selection: the ids of its transactions, every input they consume and every
-// output they create.
+// selection: the ids of its transactions, and the transactions themselves in
+// closure order, whose spent inputs, created outputs and account effects are
+// part of the state the new endorser block extends.
 type leiosCertifiedClosure struct {
-	txIDs    map[string]struct{}
-	txs      []lcommon.Transaction
-	consumed map[utxoref.Key]struct{}
-	created  map[utxoref.Key]lcommon.Utxo
-	// digest identifies the closure's block_transaction bytes in order. A
-	// selection receipt is bound to it.
-	digest []byte
-	// stateChanging is set when a closure transaction has effects beyond the
-	// UTxO set (withdrawals, certificates, proposals, direct deposits), which
-	// the selection overlays do not carry.
-	stateChanging bool
+	txIDs map[string]struct{}
+	txs   []lcommon.Transaction
+	raw   [][]byte
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5296,19 +5297,10 @@ type leiosCertifiedClosure struct {
 // taken from the decoded transactions, never from the manifest.
 func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 	closure := &leiosCertifiedClosure{
-		txIDs:    make(map[string]struct{}, len(rawTxs)),
-		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
-		created:  make(map[utxoref.Key]lcommon.Utxo, len(rawTxs)*2),
+		txIDs: make(map[string]struct{}, len(rawTxs)),
+		raw:   rawTxs,
 	}
-	digest, err := blake2b.New256(nil)
-	if err != nil {
-		return nil, err
-	}
-	var length [8]byte
 	for i, raw := range rawTxs {
-		binary.BigEndian.PutUint64(length[:], uint64(len(raw)))
-		_, _ = digest.Write(length[:])
-		_, _ = digest.Write(raw)
 		tx, err := safedecode.DijkstraBlockTransaction(raw)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -5319,17 +5311,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
 		closure.txs = append(closure.txs, tx)
-		if utxoref.ChangesState(tx) {
-			closure.stateChanging = true
-		}
-		for _, input := range tx.Consumed() {
-			closure.consumed[utxoref.ForInput(input)] = struct{}{}
-		}
-		for _, utxo := range tx.Produced() {
-			closure.created[utxoref.ForUtxo(utxo)] = utxo
-		}
 	}
-	closure.digest = digest.Sum(nil)
 	return closure, nil
 }
 
@@ -5350,33 +5332,37 @@ func (c *leiosCertifiedClosure) transactions() []lcommon.Transaction {
 	return c.txs
 }
 
-// preparedEligible reports whether a prepared selection may honour the closure
-// and mint a receipt for it. The overlays carry only the closure's UTxO
-// effects, so a closure with other ledger effects is validated in full: a
-// candidate that repeats one of them would otherwise be admitted and
-// certified.
-func (c *leiosCertifiedClosure) preparedEligible() bool {
-	return len(c.digest) > 0 && !c.stateChanging
-}
-
-// overlays returns fresh selection overlays seeded with the closure's
-// effects: the inputs it spends and the outputs it creates. The endorser
-// block extends the state that holds them, which the parent state lacks.
-func (c *leiosCertifiedClosure) overlays() (
-	map[utxoref.Key]struct{},
-	map[utxoref.Key]lcommon.Utxo,
+// LeiosCertifiedClosureOverlays returns fresh selection overlays holding the
+// effects of a certified closure's transactions, given in closure order: the
+// inputs they consume, the outputs they create, and their account effects
+// (reward withdrawals, certificates). An endorser block announced by the
+// ranking block that certifies the closure extends its parent's state with
+// these effects, so its candidates are validated against the parent state
+// folded with these overlays.
+func LeiosCertifiedClosureOverlays(txs []lcommon.Transaction) (
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+	accounts *utxoref.StateOverlay,
 ) {
-	if c == nil {
-		return make(map[utxoref.Key]struct{}),
-			make(map[utxoref.Key]lcommon.Utxo)
+	consumed = make(map[utxoref.Key]struct{}, len(txs)*2)
+	created = make(map[utxoref.Key]lcommon.Utxo, len(txs)*2)
+	accounts = utxoref.NewStateOverlay()
+	applied := make(map[lcommon.Blake2b256]struct{}, len(txs))
+	for _, tx := range txs {
+		// Closure application records a repeated transaction's effects once.
+		if _, repeated := applied[tx.Hash()]; repeated {
+			continue
+		}
+		applied[tx.Hash()] = struct{}{}
+		for _, input := range tx.Consumed() {
+			consumed[utxoref.ForInput(input)] = struct{}{}
+		}
+		for _, utxo := range tx.Produced() {
+			created[utxoref.ForUtxo(utxo)] = utxo
+		}
+		accounts.Apply(tx)
 	}
-	consumed := make(map[utxoref.Key]struct{}, len(c.consumed))
-	for key := range c.consumed {
-		consumed[key] = struct{}{}
-	}
-	created := make(map[utxoref.Key]lcommon.Utxo, len(c.created))
-	maps.Copy(created, c.created)
-	return consumed, created
+	return consumed, created, accounts
 }
 
 // leiosEBTxMeasure measures tx against the aggregate bounds. It measures

@@ -15,6 +15,7 @@
 package mithril
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -509,6 +510,25 @@ type SyncConfig struct {
 	// UtxoSet is the LedgerDB set that receives the ledger state's UTxO set
 	// and families; see ledgerstate.ImportConfig.UtxoSet.
 	UtxoSet ledgerstate.CatchUpLoader
+	// ReplayLedger rebuilds the ledger of db by replaying the blocks of the
+	// ImmutableDB in immutableDir from genesis, as an ImmutableDB load does.
+	// A fresh bootstrap whose ancillary ledger state is refused as
+	// ErrPreConwaySnapshotUnsupported calls it in place of the import and
+	// the immutable copy, because the immutable files hold every block. Nil
+	// leaves that refusal a failure. The ledger it builds must end at the
+	// certified tip.
+	//
+	// imm is that ImmutableDB opened through the bootstrap's vetted directory
+	// handle and checked against the certified file digests. The replay must
+	// read its blocks from imm: immutableDir names the same directory, but a
+	// file renamed over a verified one after the download is read by a
+	// pathname open and refused only by imm.
+	ReplayLedger func(
+		ctx context.Context,
+		db *database.Database,
+		immutableDir string,
+		imm *immutable.ImmutableDb,
+	) error
 }
 
 // StoragePlugins contains canonical storage provider selections used during
@@ -1156,7 +1176,19 @@ func Sync(
 		logger, bootstrapResult, immutableTip.Slot,
 	)
 	if err != nil {
-		return SyncResult{}, fmt.Errorf("preparing ledger state: %w", err)
+		if !cfg.replaysLedger(catchUp, err) {
+			return SyncResult{}, fmt.Errorf("preparing ledger state: %w", err)
+		}
+		logger.Warn(
+			"ancillary ledger state cannot be imported; rebuilding the "+
+				"ledger by replaying the snapshot's immutable files",
+			"component", "mithril",
+			"error", err,
+		)
+		return syncByLedgerReplay(
+			ctx, cfg, logger, db, bootstrapResult, certifiedImmutable,
+			*certifiedTip, resumePin,
+		)
 	}
 	defer prepared.Close()
 
@@ -1643,6 +1675,114 @@ func (cfg SyncConfig) immutableConfig() (database.ImmutableConfig, error) {
 // cannot be joined onto.
 func (cfg SyncConfig) keepsChunks(catchUp bool) bool {
 	return cfg.KeepChunks && !catchUp && !cfg.RepairLegacyRewardState
+}
+
+// replaysLedger reports whether a refused ledger-state import is replaced by a
+// ledger replay: only a pre-Conway state, which Dingo cannot import. The era
+// is read after the import's own preparation checked a signed tree's
+// signature, and the replay trusts nothing from the state. Any other
+// refusal (an unsafe path, a signature mismatch, a state past the ImmutableDB
+// tip that is not pre-Conway, no state at all) stays a failure, or planted
+// ancillary content could choose to skip its own verification. A catch-up or
+// reward repair joins onto a ledger that already exists, which a replay from
+// genesis would not.
+func (cfg SyncConfig) replaysLedger(catchUp bool, importErr error) bool {
+	return cfg.ReplayLedger != nil &&
+		!catchUp && !cfg.RepairLegacyRewardState &&
+		errors.Is(importErr, ledgerstate.ErrPreConwaySnapshotUnsupported)
+}
+
+// syncByLedgerReplay completes a bootstrap whose ledger state cannot be
+// imported. The ledger is rebuilt from the downloaded immutable files, which
+// also stores their blocks, so the database ends as one an ImmutableDB load
+// makes: no imported-state boundary, and a ledger tip at the certified tip.
+func syncByLedgerReplay(
+	ctx context.Context,
+	cfg SyncConfig,
+	logger *slog.Logger,
+	db *database.Database,
+	result *BootstrapResult,
+	certifiedImmutable *immutable.ImmutableDb,
+	certifiedTip ocommon.Point,
+	resumePin pinnedArtifact,
+) (_ SyncResult, err error) {
+	if err := markSyncInProgress(db, false); err != nil {
+		return SyncResult{}, err
+	}
+	defer func() {
+		if err != nil {
+			logger.Error(
+				"sync did not complete; "+
+					"re-run 'dingo mithril sync' to resume",
+				"component", "mithril", "error", err,
+			)
+		}
+	}()
+	if err := resumePin.verifyCertifiedTip(certifiedTip.Slot); err != nil {
+		return SyncResult{}, err
+	}
+	if err := recordPinnedCertifiedTip(db, certifiedTip.Slot); err != nil {
+		return SyncResult{}, err
+	}
+	cfg.emit(SyncProgress{
+		Phase: PhaseLedgerImport, Active: true,
+		Description: "replaying immutable files",
+	})
+	replayErr := cfg.ReplayLedger(
+		ctx, db, result.ImmutableDir, certifiedImmutable,
+	)
+	cfg.emit(SyncProgress{Phase: PhaseLedgerImport, Active: false})
+	if replayErr != nil {
+		return SyncResult{}, fmt.Errorf(
+			"replaying ledger from immutable files: %w", replayErr,
+		)
+	}
+	tip, err := db.GetTip(nil)
+	if err != nil {
+		return SyncResult{}, fmt.Errorf("reading replayed ledger tip: %w", err)
+	}
+	// The slot alone does not identify the block. The replay reads the
+	// immutable files again, and only the certified tip hash ties the chain
+	// it built, block by block, to the certified one.
+	if tip.Point.Slot != certifiedTip.Slot ||
+		!bytes.Equal(tip.Point.Hash, certifiedTip.Hash) {
+		return SyncResult{}, fmt.Errorf(
+			"replayed ledger tip is slot %d hash %x, not the certified "+
+				"ImmutableDB tip slot %d hash %x",
+			tip.Point.Slot, tip.Point.Hash,
+			certifiedTip.Slot, certifiedTip.Hash,
+		)
+	}
+	if err := completeReplayProgress(db); err != nil {
+		return SyncResult{}, err
+	}
+	if result.Snapshot != nil {
+		if markerErr := setImmutableImportMarker(
+			db, result.Snapshot.Beacon.ImmutableFileNumber,
+		); markerErr != nil {
+			logger.Warn(
+				"failed to record Mithril immutable-import marker",
+				"component", "mithril",
+				"error", markerErr,
+			)
+		}
+	}
+	cfg.emit(SyncProgress{Phase: PhaseComplete, Active: true})
+	if cfg.CleanupAfterLoad {
+		if serr := syncBlobBeforeCleanup(db); serr != nil {
+			return SyncResult{}, serr
+		}
+		result.Cleanup(logger)
+	}
+	logger.Info(
+		"Mithril bootstrap complete; ledger rebuilt by replay",
+		"component", "mithril",
+		"ledger_slot", tip.Point.Slot,
+	)
+	return SyncResult{
+		Snapshot:   result.Snapshot,
+		LedgerSlot: tip.Point.Slot,
+	}, nil
 }
 
 func openDatabase(

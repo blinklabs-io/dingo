@@ -33,9 +33,11 @@ const (
 	// client that has stopped reading. It is refreshed before every write, so
 	// a steadily read stream of any length is unaffected.
 	responseWriteTimeout = 2 * time.Minute
-	// maxRequestBodyBytes bounds a request body; pattern-mutation bodies are
-	// far smaller.
-	maxRequestBodyBytes int64 = 4 << 20
+	// DefaultMaxRequestBodyBytes is the default request body bound: 4 MiB.
+	// The only request bodies are pattern mutations, a JSON list of patterns
+	// of at most about 140 bytes each (a bech32 address is at most 103
+	// characters), so 4 MiB holds about 29000 patterns.
+	DefaultMaxRequestBodyBytes int64 = 4 << 20
 )
 
 // Server is a Kupo-compatible HTTP API backed by Dingo's complete index.
@@ -100,7 +102,10 @@ func (s *Server) handler() http.Handler {
 		},
 		mux,
 	)
-	limited := http.MaxBytesHandler(s.boundWrites(gated), maxRequestBodyBytes)
+	limited := s.boundWrites(gated)
+	if s.config.MaxRequestBodyBytes > 0 {
+		limited = http.MaxBytesHandler(limited, s.config.MaxRequestBodyBytes)
+	}
 	return apitracing.Handler(mux, httpcors.Handler(limited, httpcors.Config{
 		AllowedOrigins: s.config.CORSAllowedOrigins,
 		ExposeHeaders:  corsExposeHeaders,

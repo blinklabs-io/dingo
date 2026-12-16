@@ -102,7 +102,7 @@ func (v *leiosMeasuringValidator) WithLeiosSelectionSession(
 		TxValidationFunc,
 		TxRefScriptSizeFunc,
 		func() bool,
-		LeiosClosureOverlays,
+		LeiosSelectionOverlays,
 	) error,
 ) error {
 	validate := func(
@@ -121,12 +121,13 @@ func (v *leiosMeasuringValidator) WithLeiosSelectionSession(
 		v.measured = append(v.measured, tx.Hash().String())
 		return v.refScriptBytes[tx.Hash().String()], nil
 	}
-	return fn(
-		validate,
-		measure,
-		func() bool { return ctx.Err() == nil },
-		NewLeiosClosureOverlays(closure),
-	)
+	consumed, created, accounts := LeiosCertifiedClosureOverlays(closure)
+	return fn(validate, measure, func() bool { return ctx.Err() == nil },
+		LeiosSelectionOverlays{
+			Consumed: consumed,
+			Created:  created,
+			Accounts: accounts,
+		})
 }
 
 func leiosAggregateCandidates(

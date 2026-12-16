@@ -1597,8 +1597,7 @@ func (m *Mempool) processChainEvents(
 			return m.rebuildAfterChainUpdate(ctx)
 		},
 		func(err error) {
-			if errors.Is(err, errValidationSnapshotChanged) ||
-				errors.Is(err, ErrPendingStateMoved) {
+			if isLedgerSupersededError(err) {
 				m.logger.Debug(
 					"mempool overlay rebuild deferred after ledger update",
 					"component", "mempool",
@@ -1826,6 +1825,14 @@ func (m *Mempool) rebuildAfterChainUpdate(ctx context.Context) error {
 	return nil
 }
 
+// isLedgerSupersededError reports whether a rebuild failed because the ledger
+// moved under it, so a retry after the ledger settles can succeed.
+func isLedgerSupersededError(err error) bool {
+	return errors.Is(err, errValidationSnapshotChanged) ||
+		errors.Is(err, ErrPendingStateMoved) ||
+		isValidationSuperseded(err)
+}
+
 func isRetryableRolledBackAdmissionError(err error) bool {
 	return errors.Is(err, ErrPendingStateMoved) ||
 		errors.Is(err, ErrInputResolution) ||
@@ -1908,9 +1915,7 @@ func runChainUpdateWorker(
 			// a further publication and gives way to queued chain updates,
 			// so retries run no more often than the ledger publishes and no
 			// more often than chain updates would rebuild.
-			if settle != nil &&
-				(errors.Is(err, errValidationSnapshotChanged) ||
-					errors.Is(err, ErrPendingStateMoved)) {
+			if settle != nil && isLedgerSupersededError(err) {
 				settledChan = settle
 			} else {
 				retryTimer = time.NewTimer(revalidationInterval)
@@ -1934,6 +1939,21 @@ const maxAdmissionReconciles = 2
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
 )
+
+// validationSupersededError is implemented by a validator error that means
+// the ledger advanced past the state the validation read. Such an error is
+// transient: the pool retries when the ledger settles instead of treating it
+// as a fault or rejecting a submission. The ledger package implements it
+// without importing the mempool, which its architecture rules forbid.
+type validationSupersededError interface {
+	error
+	ValidationSuperseded() bool
+}
+
+func isValidationSuperseded(err error) bool {
+	var superseded validationSupersededError
+	return errors.As(err, &superseded) && superseded.ValidationSuperseded()
+}
 
 var errValidationSnapshotChanged = errors.New(
 	"mempool: ledger snapshot changed during revalidation",
@@ -2817,7 +2837,8 @@ func (m *Mempool) AddTransaction(
 			return fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
 		}
 		if err := m.reconcileOverlay(ctx, seen); err != nil {
-			if errors.Is(err, errValidationSnapshotChanged) {
+			if errors.Is(err, errValidationSnapshotChanged) ||
+				isValidationSuperseded(err) {
 				return fmt.Errorf(
 					"reconcile pending transactions: %w: %w",
 					ErrPendingStateMoved, err,
@@ -3165,6 +3186,11 @@ func (m *Mempool) addTransactionAttempt(
 		}
 		return nil
 	})
+	if isValidationSuperseded(err) {
+		// The session could not open because the ledger moved; a rebuilt
+		// pool on the settled ledger can admit the transaction.
+		err = fmt.Errorf("%w: %w", ErrPendingStateMoved, err)
+	}
 	return addEvent, evictedEvents, seen, err
 }
 

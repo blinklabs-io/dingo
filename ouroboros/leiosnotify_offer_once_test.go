@@ -18,7 +18,6 @@ import (
 	"context"
 	"net"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -168,10 +167,10 @@ func leiosNotifyPipe(
 		serverCh <- result{conn: conn, err: err}
 	}()
 	clientResult := testutil.RequireReceive(
-		t, clientCh, 5*time.Second, "LeiosNotify client handshake",
+		t, clientCh, testutil.AsyncWait, "LeiosNotify client handshake",
 	)
 	serverResult := testutil.RequireReceive(
-		t, serverCh, 5*time.Second, "LeiosNotify server handshake",
+		t, serverCh, testutil.AsyncWait, "LeiosNotify server handshake",
 	)
 	require.NoError(t, clientResult.err)
 	require.NoError(t, serverResult.err)
@@ -190,7 +189,7 @@ func leiosNotifyPipe(
 		defer sender.leiosEBLog.mu.Unlock()
 		_, registered := sender.leiosEBLog.cursors[serverKey]
 		return registered
-	}, 2*time.Second, "notification request to register the server cursor")
+	}, testutil.AsyncWait, "notification request to register the server cursor")
 	return client, server
 }
 
@@ -220,7 +219,7 @@ func TestLeiosInvalidOfferClosesOnlyItsLiveConnection(t *testing.T) {
 	// channel and removes the connection once it fails.
 	testutil.WaitForCondition(t, func() bool {
 		return receiverConnections.GetConnectionById(offenderClient.Id()) == nil
-	}, 5*time.Second, "the offending connection to close")
+	}, testutil.AsyncWait, "the offending connection to close")
 
 	bystanderKey := leiosConnectionIdString(bystanderServer.Id())
 	testutil.WaitForCondition(t, func() bool {
@@ -228,7 +227,7 @@ func TestLeiosInvalidOfferClosesOnlyItsLiveConnection(t *testing.T) {
 		defer bystander.leiosEBLog.mu.Unlock()
 		_, registered := bystander.leiosEBLog.cursors[bystanderKey]
 		return registered
-	}, time.Second, "the other connection's server cursor to register")
+	}, testutil.AsyncWait, "the other connection's server cursor to register")
 	markLeiosRbAnnounced(bystander.leiosEBLog, bystanderKey, lcommon.Blake2b256{})
 	for voterID := range uint64(2) {
 		bystander.EnqueueLeiosPrototypeVote(lcommon.LeiosPrototypeVote{
@@ -241,7 +240,7 @@ func TestLeiosInvalidOfferClosesOnlyItsLiveConnection(t *testing.T) {
 		defer bystander.leiosEBLog.mu.Unlock()
 		return bystander.leiosEBLog.base == 2 &&
 			len(bystander.leiosEBLog.items) == 0
-	}, 2*time.Second, "the other connection to keep consuming notifications")
+	}, testutil.AsyncWait, "the other connection to keep consuming notifications")
 	require.NotNil(
 		t,
 		receiverConnections.GetConnectionById(bystanderClient.Id()),

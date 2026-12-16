@@ -1042,6 +1042,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		"barkEventBufferSize":              c.BarkEventBufferSize,
 		"barkEventMaxSubscribers":          c.BarkEventMaxSubscribers,
 		"barkEventMaxSubscribersPerClient": c.BarkEventMaxSubscribersPerClient,
+		"barkMaxRequestBytes":              c.BarkMaxRequestBytes,
 	} {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf(
@@ -1450,6 +1451,14 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 				errs = append(errs, fmt.Errorf(
 					"invalid mithril.server.aggregator.phiF %v: must be in (0, 1]",
 					agg.PhiF,
+				))
+			}
+			if agg.CloseStakeFraction != 0 &&
+				!(agg.CloseStakeFraction > 0 && agg.CloseStakeFraction <= 1) {
+				errs = append(errs, fmt.Errorf(
+					"invalid mithril.server.aggregator.closeStakeFraction %v: "+
+						"must be in (0, 1], or 0 for the default 2/3",
+					agg.CloseStakeFraction,
 				))
 			}
 			if agg.GenesisSigningKeyFile == "" {

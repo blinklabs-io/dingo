@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/prometheus/client_golang/prometheus"
@@ -508,23 +509,7 @@ func Run(
 		fmt.Sprintf("topology: %+v", config.GetTopologyConfig()),
 		"component", "node",
 	)
-	// Derive default config path from cfg.Network when cfg.CardanoConfig is empty
-	cardanoConfigPath := cfg.CardanoConfig
-	network := cfg.Network
-	if cardanoConfigPath == "" {
-		if network == "" {
-			network = "preview"
-		}
-		cardanoConfigPath = cardano.EmbeddedConfigPath(network)
-	}
-
-	var nodeCfg *cardano.CardanoNodeConfig
-	var err error
-	nodeCfg, err = cardano.LoadCardanoNodeConfigWithFallback(
-		cardanoConfigPath,
-		network,
-		cardano.EmbeddedConfigFS,
-	)
+	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
 		return err
 	}
@@ -990,6 +975,7 @@ func buildDingoConfig(
 			cfg.BarkEventMaxSubscribers,
 			cfg.BarkEventMaxSubscribersPerClient,
 		),
+		dingo.WithBarkMaxRequestBytes(cfg.BarkMaxRequestBytes),
 		dingo.WithBarkEventNodeID(cfg.BarkEventNodeID),
 		dingo.WithBarkEventSources(cfg.BarkEventSources...),
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
@@ -1179,7 +1165,7 @@ func buildDingoConfig(
 		dingo.WithStorageMode(storageMode),
 		dingo.WithIndexerWriterFactory(NewIndexerService),
 		dingo.WithIndexerMaxReadyLagBlocks(cfg.Indexer.MaxReadyLagBlocks),
-		// CIP-23 minimum pool margin (consensus-affecting)
+		// Persisted as a gate; the value no longer affects the ledger.
 		dingo.WithMinPoolMargin(cfg.MinPoolMargin),
 		dingo.WithCIP0203(cfg.CIP0203Enabled),
 		// CIP-50 pledge-leverage staking rewards (consensus-affecting)

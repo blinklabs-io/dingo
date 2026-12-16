@@ -183,3 +183,53 @@ func TestProviderRejectsPoolListClientLimitAboveShared(t *testing.T) {
 		t, err, "maxConcurrentPoolListsPerClient must not exceed",
 	)
 }
+
+func TestProviderPropagatesMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+
+	host := newProviderHost(t)
+	srv := resolveOnFreePortWithConfig(t, host, map[string]any{
+		"maxRequestBodyBytes": 4096,
+	})
+
+	require.Equal(t, int64(4096), srv.config.MaxRequestBodyBytes)
+}
+
+func TestProviderMaxRequestBodyBytesDefaultAndExplicitValues(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  int64
+	}{
+		{"default", nil, DefaultMaxRequestBodyBytes},
+		{"explicit zero is unlimited", map[string]any{"maxRequestBodyBytes": 0}, 0},
+		{"larger than default", map[string]any{
+			"maxRequestBodyBytes": 4 * DefaultMaxRequestBodyBytes,
+		}, 4 * DefaultMaxRequestBodyBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := resolveOnFreePortWithConfig(t, newProviderHost(t), tc.extra)
+			require.Equal(t, tc.want, srv.config.MaxRequestBodyBytes)
+		})
+	}
+}
+
+func TestProviderRejectsNegativeMaxRequestBodyBytes(t *testing.T) {
+	t.Parallel()
+
+	_, err := plugin.Resolve[*Blockfrost](
+		t.Context(),
+		newProviderHost(t),
+		plugin.CapabilityAPIBlockfrost,
+		"builtin",
+		map[string]any{"port": freeLoopbackPort(t), "maxRequestBodyBytes": -1},
+		ProviderDependencies{Node: &mockNode{}, Host: "127.0.0.1"},
+	)
+
+	require.ErrorContains(
+		t, err, "plugins.api.blockfrost.config.maxRequestBodyBytes",
+	)
+}

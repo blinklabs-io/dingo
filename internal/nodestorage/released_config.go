@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/config"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
 // MigrateReleased returns the StorageDependencies.MigrateReleased of the
@@ -73,14 +74,35 @@ func MigrateReleased(
 	}
 }
 
-// LoadNodeConfig loads the Cardano node configuration cfg names, the
-// embedded one of its network (preview when none) when it names no file.
+// LoadNodeConfig loads the explicit Cardano configuration or selects the
+// embedded configuration by network name, then magic. Only a caller with
+// neither identity gets Preview.
+//
+// The default configuration seeds the network name with Preview, so a
+// Preview name no source supplied is only a placeholder: when a magic of
+// another network is set, the magic selects the configuration. A name an
+// operator supplied (see config.Provenance) is kept, even against a
+// conflicting magic; the node refuses that pairing when it compares the
+// configured magic with the genesis.
 func LoadNodeConfig(cfg *config.Config) (*cardano.CardanoNodeConfig, error) {
 	path := cfg.CardanoConfig
 	network := cfg.Network
 	if path == "" {
+		impliedPreview := network == ouroboros.NetworkCardanoPreview.Name &&
+			!cfg.Provenance().IsExplicit("Network") &&
+			cfg.NetworkMagic != ouroboros.NetworkCardanoPreview.NetworkMagic
+		if (network == "" || impliedPreview) && cfg.NetworkMagic != 0 {
+			known, ok := ouroboros.NetworkByNetworkMagic(cfg.NetworkMagic)
+			if !ok {
+				return nil, fmt.Errorf(
+					"no embedded configuration for network magic %d: set cardanoConfig",
+					cfg.NetworkMagic,
+				)
+			}
+			network = known.Name
+		}
 		if network == "" {
-			network = "preview"
+			network = ouroboros.NetworkCardanoPreview.Name
 		}
 		path = cardano.EmbeddedConfigPath(network)
 	}

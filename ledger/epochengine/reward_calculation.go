@@ -221,6 +221,29 @@ func (e *Engine) rewardEpochIsByron(
 	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
 }
 
+// SeedsGenesisStakeSnapshots reports whether the Set/Go stake snapshots of
+// the first epochs hold genesis staking: the network declares Shelley at
+// epoch 0 and epoch 0 is in Conway or later. The reward basis and the
+// stake-snapshot query both read it, so they cannot disagree.
+//
+// The era condition is Dingo's compatibility rule, not a ledger rule. A
+// canonical chain that starts before Conway was produced by nodes that leave
+// Set/Go empty at genesis, as cardano-node 10.1.4 does, so its round into
+// epoch 2 pays nothing. Conway-genesis test networks keep the seeded
+// snapshots of the reference nodes they are tested against.
+func (e *Engine) SeedsGenesisStakeSnapshots(txn ledgerdb.Txn) (bool, error) {
+	cfg := e.config.CardanoNodeConfig
+	if cfg == nil || cfg.TestShelleyHardForkAtEpoch == nil ||
+		*cfg.TestShelleyHardForkAtEpoch != 0 {
+		return false, nil
+	}
+	row, err := e.ledgerDB().GetEpoch(0, txn)
+	if err != nil {
+		return false, fmt.Errorf("get genesis epoch: %w", err)
+	}
+	return row != nil && row.EraId >= eras.ConwayEraDesc.Id, nil
+}
+
 // byronBasisRound reports whether the round applied at the boundary into
 // newEpoch has part of its basis in Byron, which has no pparams or stake
 // snapshot, and which Byron-derived round it is. It reads only epoch rows, so
@@ -556,6 +579,17 @@ func (e *Engine) chunkedStakeRewardApplication(
 // recheckRoundEligibility re-reads registration for the credentials whose
 // outputs' Spendable flags may be stale, persists every corrected output and
 // pool output, and returns the corrected effective and unspendable totals.
+// emptyRoundZeroLeader reports a zero leader row of a round with nothing to
+// distribute: such a round has no pool outputs, and the row's flag moves no
+// total. In any other round a row without its pool output is corrupt.
+func emptyRoundZeroLeader(
+	output *models.RewardAccountOutput,
+	poolOutputs int,
+) bool {
+	return poolOutputs == 0 && output.Amount == 0 &&
+		rewards.RewardType(output.RewardType) == rewards.RewardTypeLeader
+}
+
 func (e *Engine) recheckRoundEligibility(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -653,6 +687,11 @@ func (e *Engine) recheckRoundEligibility(
 			}
 			amount := uint64(output.Amount)
 			pool := poolByKey[string(output.PoolKeyHash)]
+			if pool == nil && emptyRoundZeroLeader(output, len(poolByKey)) {
+				output.Spendable = spendable
+				changedOutputs = append(changedOutputs, output)
+				continue
+			}
 			if pool == nil {
 				return 0, 0, fmt.Errorf(
 					"reward output for pool %x has no pool output",
@@ -1069,15 +1108,16 @@ func (e *Engine) CalculateStakeRewardApplication(
 		)
 	}
 
-	// An explicit Shelley-at-zero bootstrap seeds Set/Go from genesis Mark,
-	// as seedInitialStakeSnapshots does in the reference consensus node.
-	// Version-triggered networks retain the empty bootstrap Go snapshot.
-	genesisConfig := e.config.CardanoNodeConfig
-	warmGenesis := genesisConfig != nil &&
-		genesisConfig.TestShelleyHardForkAtEpoch != nil &&
-		*genesisConfig.TestShelleyHardForkAtEpoch == 0
+	// Without genesis-seeded Set/Go snapshots the bootstrap rounds read an
+	// empty Go snapshot and pay no stake rewards.
+	warmGenesis, err := e.SeedsGenesisStakeSnapshots(txn)
+	if err != nil {
+		return nil, false, err
+	}
+	zeroLeaders := zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)
 	if epochs.Bootstrap && !warmGenesis {
 		SuppressBootstrapStakeRewards(result)
+		zeroLeaders = nil
 	}
 
 	poolOutputs := rewardPoolOutputs(
@@ -1090,7 +1130,7 @@ func (e *Engine) CalculateStakeRewardApplication(
 		rewardSnapshotEpoch,
 		capturedSlot,
 		boundarySlot,
-		result.AccountRewards,
+		append(result.AccountRewards, zeroLeaders...),
 	)
 	cursor := RewardPrecomputeCursor{
 		FormatVersion: rewardPrecomputeCursorFormatVersion,
@@ -2087,6 +2127,9 @@ func PrecomputedRewardAccountAmountsMatchInputs(
 		poolKey := string(output.PoolKeyHash)
 		poolOutput, ok := poolOutputByKey[poolKey]
 		if !ok {
+			if emptyRoundZeroLeader(output, len(poolOutputs)) {
+				continue
+			}
 			return false
 		}
 		switch reward.Type {
@@ -2373,8 +2416,15 @@ func PrecomputedRewardOutputsComplete(
 			return false, nil
 		}
 		seenAccountOutputs[identityKey] = struct{}{}
+		if emptyRoundZeroLeader(output, len(poolOutputs)) {
+			continue
+		}
 		amount := uint64(output.Amount)
-		if amount == 0 {
+		// zeroLeaderRewards keeps a pool's zero leader reward as a row;
+		// PrecomputedRewardAccountAmountsMatchInputs ties it to the pool's
+		// stored leader reward. A zero member reward is never kept.
+		if amount == 0 &&
+			rewards.RewardType(output.RewardType) != rewards.RewardTypeLeader {
 			return false, nil
 		}
 		poolKey := string(output.PoolKeyHash)
@@ -3833,39 +3883,24 @@ func (e *Engine) SaveRewardAdaPotsForEpoch(
 	return nil
 }
 
-// MinPoolMarginRat converts a CIP-23 minPoolMargin basis-points value to a
-// rational in [0, 1], returning nil when the value is 0 (feature disabled).
-// 150 bp => 150/10000. Uses SetUint64 (not int64(basisPoints)) to avoid a
-// gosec G115 uint->int64 conversion finding.
-func MinPoolMarginRat(basisPoints uint) *big.Rat {
-	if basisPoints == 0 {
-		return nil
-	}
-	return new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(uint64(basisPoints)),
-		big.NewInt(10_000),
-	)
-}
-
-// ApplyMinPoolMarginConfig overlays the CIP-23 minimum pool margin operator
-// setting onto the reward parameters. It sets params.MinPoolMargin only when the
-// configured value is nonzero AND the calculation is for Dijkstra or later;
-// otherwise it leaves the field nil so pre-Dijkstra reward calculation stays
-// unchanged. This is the reward-path half of the whole-feature Dijkstra+ gate;
-// the certificate half is that checkPoolMarginFloor is wired only into
-// ValidateTxDijkstra.
-func ApplyMinPoolMarginConfig(
+// ApplyPoolMinimaPParams copies the enacted minimum pool margin and minimum
+// pool cost from the reward round's protocol parameters onto the reward
+// parameters, so the split pays each pool as if it declared
+// max(declared, minimum). The reference applies that clamp only when the
+// parameters' protocol major version is at least 12; Conway parameters
+// translated into Dijkstra keep their earlier version and leave both minima
+// unset, as do parameters from every earlier era.
+func ApplyPoolMinimaPParams(
 	params *rewards.Parameters,
-	cfg Config,
-	calculationEraID uint,
+	pparams lcommon.ProtocolParameters,
 ) {
-	if cfg.MinPoolMargin == 0 {
-		return
+	params.MinPoolMargin = nil
+	params.MinPoolCost = 0
+	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); ok &&
+		pp.ProtocolVersion.Major >= dijkstra.MinProtocolVersionDijkstra {
+		params.MinPoolMargin = CloneCBORRat(pp.MinPoolMargin)
+		params.MinPoolCost = pp.MinPoolCost
 	}
-	if calculationEraID < eras.DijkstraEraDesc.Id {
-		return
-	}
-	params.MinPoolMargin = MinPoolMarginRat(cfg.MinPoolMargin)
 }
 
 func (e *Engine) RewardParameters(
@@ -3973,13 +4008,11 @@ func (e *Engine) RewardParameters(
 	if calculationEpochRow.EraId >= eras.BabbageEraDesc.Id {
 		params.Decentralization = new(big.Rat)
 	}
-	// CIP-23: overlay the operator-configured minimum pool margin, gated to
-	// Dijkstra and later. Single chokepoint feeding both the boundary apply and
-	// the async precompute, so both agree.
 	// At the first Dijkstra reward round, the performance epoch still carries
 	// Conway parameters, while the reference's prevPParams has already been
-	// upgraded by Dijkstra enactment. Use the calculation epoch's enacted value
-	// for CIP-50 at that boundary; other reward inputs remain performance-era.
+	// translated to the Dijkstra shape (keeping Conway's protocol version).
+	// Use the calculation epoch's enacted value for CIP-50 at that boundary;
+	// other reward inputs remain performance-era.
 	pledgeLeveragePParams := performancePParams
 	calculationEraDesc, ok := e.host.EraByID(calculationEpochRow.EraId)
 	if !ok || calculationEraDesc == nil {
@@ -3988,7 +4021,6 @@ func (e *Engine) RewardParameters(
 			calculationEpochRow.EraId, calculationEpoch,
 		)
 	}
-	ApplyMinPoolMarginConfig(&params, e.config, calculationEraDesc.Id)
 	if calculationEraDesc.Id == eras.DijkstraEraDesc.Id &&
 		performanceEraDesc.Id != eras.DijkstraEraDesc.Id {
 		pledgeLeveragePParams, err = e.loadPersistedRewardProtocolParameters(
@@ -4010,6 +4042,11 @@ func (e *Engine) RewardParameters(
 	// Before Dijkstra, retain the experimental operator setting. In Dijkstra,
 	// the enacted chain value (including nil) is authoritative.
 	ApplyPledgeLeveragePParams(&params, pledgeLeveragePParams, e.config)
+	// The minima clamp reads prevPParams (startStep's pr) and is gated on its
+	// protocol version. At the first Dijkstra round prevPParams is translated
+	// but keeps Conway's version, so no clamp applies; the minima come from
+	// the performance epoch with no calculation-epoch override.
+	ApplyPoolMinimaPParams(&params, performancePParams)
 	// CIP-0163: overlay the operator-configured full-pot feature gate onto the
 	// on-chain-derived parameters. This is the single chokepoint feeding both
 	// the boundary apply and the async precompute path, so both agree.
@@ -4773,6 +4810,57 @@ func rewardAccountOutputs(
 			Spendable:     reward.Spendable,
 			CapturedSlot:  capturedSlot,
 			BoundarySlot:  boundarySlot,
+		})
+	}
+	return ret
+}
+
+// zeroLeaderRewards returns a zero-amount leader reward for every pool that
+// made a block but earned its reward account nothing, as when its pledge is
+// not met. The ledger (mkPoolRewardInfo) records a leader reward for every
+// pool with a block whatever its amount, and the account reward history lists
+// it, but the calculator drops it because it moves no lovelace. Saved as an
+// output it changes no balance or total: every credit and total adds its
+// amount. The prefilter and spendability decide it as they do a positive
+// leader reward. Before Allegra a credential keeps one reward chosen across
+// pools, and a zero candidate could displace the one Calculate chose, so
+// those rounds keep no zero rows. A pool owed a negative leader reward is
+// not given one either: its reward is not zero.
+//
+// Empty poolRewards means a round with nothing to distribute (no available
+// rewards, active stake or circulation), for which the calculator returns no
+// per-pool results. The ledger has no such shortcut: with a zero pot, zero
+// sigma or zero apparent performance it still builds every block-producing
+// pool's reward info, with a leader reward of zero, so every such pool gets
+// a row here.
+func zeroLeaderRewards(
+	pools []rewards.Pool,
+	poolRewards []rewards.PoolReward,
+	params rewards.Parameters,
+) []rewards.AccountReward {
+	if !params.SupportsPerPoolMemberRewards() {
+		return nil
+	}
+	byPool := make(map[rewards.PoolID]rewards.PoolReward, len(poolRewards))
+	for _, poolReward := range poolRewards {
+		byPool[poolReward.PoolID] = poolReward
+	}
+	var ret []rewards.AccountReward
+	for _, pool := range pools {
+		poolReward, ok := byPool[pool.ID]
+		if (!ok && len(poolRewards) != 0) || pool.BlocksProduced == 0 ||
+			poolReward.LeaderReward != 0 ||
+			poolReward.LeaderRewardDeficit != 0 {
+			continue
+		}
+		if params.RequiresRewardPrefilter() && !pool.RewardAccountRegistered {
+			continue
+		}
+		ret = append(ret, rewards.AccountReward{
+			Credential: pool.RewardAccount,
+			PoolID:     pool.ID,
+			Type:       rewards.RewardTypeLeader,
+			Spendable:  pool.RewardAccountEligible,
 		})
 	}
 	return ret

@@ -26,10 +26,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
 	"github.com/blinklabs-io/dingo/internal/node"
-	"github.com/stretchr/testify/require"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // heldHealthProbe binds a loopback port and returns a probe on the live
@@ -120,7 +122,8 @@ func TestServeHealthProbeServesLiveAndNotReady(t *testing.T) {
 		require.NoError(t, server.Shutdown(ctx))
 	})
 
-	client := http.Client{Timeout: 5 * time.Second}
+	client := testutil.NewHTTPClient(t)
+	client.Timeout = testutil.AsyncWait
 
 	resp, err := client.Get("http://" + server.addr + health.PathHealth)
 	require.NoError(t, err)

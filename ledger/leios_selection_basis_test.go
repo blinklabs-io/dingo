@@ -79,7 +79,7 @@ func TestWithLeiosSelectionSessionRequiresParentTip(t *testing.T) {
 		_ forging.TxValidationFunc,
 		refScriptSize forging.TxRefScriptSizeFunc,
 		_ func() bool,
-		_ forging.LeiosClosureOverlays,
+		_ forging.LeiosSelectionOverlays,
 	) error {
 		require.NotNil(t, refScriptSize)
 		called++

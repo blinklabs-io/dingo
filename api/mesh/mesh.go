@@ -80,8 +80,12 @@ type ServerConfig struct {
 	// Empty disables CORS.
 	CORSAllowedOrigins []string
 	TLS                apiconfig.EffectiveTLS
+	// MaxRequestBodyBytes bounds a request body. Zero or less is unlimited;
+	// the provider default is DefaultMaxRequestBodyBytes.
+	MaxRequestBodyBytes int64
 	// accountCoinsPageSize, accountCoinsPageCandidates and
-	// accountCoinsPageBytes bound one streamed /account/coins page. They are
+	// accountCoinsPageBytes bound one page of the current account UTxO
+	// scan for /account/coins and /account/balance. They are
 	// unexported so paging stays a server invariant rather than part of the
 	// Mesh wire contract.
 	accountCoinsPageSize       int
@@ -392,24 +396,41 @@ func writeError(w http.ResponseWriter, meshErr *Error) {
 }
 
 // decodeRequest decodes a JSON request body into dst, requiring the body to
-// hold exactly one JSON value.
+// hold exactly one JSON value. A trailing value is rejected at its first byte
+// rather than decoded, and the body is capped at MaxRequestBodyBytes when that
+// is set.
 func (s *Server) decodeRequest(
-	_ http.ResponseWriter,
+	w http.ResponseWriter,
 	r *http.Request,
 	dst any,
 ) error {
 	body := r.Body
+	if s.config.MaxRequestBodyBytes > 0 {
+		body = http.MaxBytesReader(w, r.Body, s.config.MaxRequestBodyBytes)
+	}
 	defer body.Close()
 	decoder := json.NewDecoder(body)
 	if err := decoder.Decode(dst); err != nil {
 		return err
 	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+	// One byte per read: a buffered reader would pull up to its buffer size
+	// of the rejected value off the connection before it is inspected.
+	rest := io.MultiReader(decoder.Buffered(), body)
+	var one [1]byte
+	for {
+		_, err := io.ReadFull(rest, one[:])
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		return errors.New("request body must contain only one JSON value")
+		switch one[0] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return errors.New(
+				"request body must contain only one JSON value",
+			)
+		}
 	}
-	return nil
 }

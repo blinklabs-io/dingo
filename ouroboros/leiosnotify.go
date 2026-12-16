@@ -2596,6 +2596,11 @@ type leiosFetchGuard struct {
 	// per fetch.
 	recycleRequested    atomic.Bool
 	recycleEventPending atomic.Bool
+	// abandonedWaitReleased, when non-nil, runs after an abandoned lockUntil
+	// wait's helper has taken mu and released it again. A test sets it before
+	// the wait starts, because no other event shows that the helper is done
+	// with mu: sync.Mutex lets a TryLock barge in ahead of a queued Lock.
+	abandonedWaitReleased func()
 }
 
 // markProtocolDead records that this connection's leios-fetch protocol can no
@@ -3347,9 +3352,9 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		announced()
 		// The header verified and this copy has the same bytes, so its
 		// reception is authenticated. It can be earlier than the time the
-		// verified copy reported, or, after the chain discarded the header,
-		// a new arrival; the vote manager keeps the earliest time and owns
-		// that discard boundary (ObserveAnnouncementArrival).
+		// verified copy reported; the vote manager keeps the earliest time,
+		// across the chain discarding the header too
+		// (ObserveAnnouncementArrival).
 		o.observeLeiosAnnouncementArrival(header, ebHash, receivedAt)
 		return nil
 	}

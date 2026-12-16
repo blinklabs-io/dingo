@@ -963,7 +963,7 @@ func TestBindUsesReservedListenerAndReleasesItOnStop(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	response, err := http.DefaultClient.Do(req)
+	response, err := testutil.NewHTTPClient(t).Do(req)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	require.NoError(t, l.Stop(t.Context(), Graceful))

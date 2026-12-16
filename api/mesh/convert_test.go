@@ -563,3 +563,37 @@ func TestDecodeTxCborErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestUtxoAddressPrefersOnChainAddress asserts the stored on-chain address
+// is reported verbatim, including Byron and pointer addresses that cannot
+// be rebuilt from the credential columns.
+func TestUtxoAddressPrefersOnChainAddress(t *testing.T) {
+	t.Parallel()
+
+	byron := "Ae2tdPwUPEZKmwoy3AU3cXb5Chnasj6mvVNxV1H11997q3VW5ihbSfQwGpm"
+	pointerAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyPointer,
+		lcommon.AddressNetworkTestnet,
+		testKeyHash(0x35),
+		[]byte{0x01, 0x02, 0x03},
+	)
+	require.NoError(t, err)
+
+	tests := map[string]models.Utxo{
+		"byron": {
+			TxId:    testHash(0x36),
+			Address: []byte(byron),
+		},
+		"pointer": {
+			TxId:       testHash(0x37),
+			PaymentKey: testKeyHash(0x35),
+			Address:    []byte(pointerAddr.String()),
+		},
+	}
+	for name, utxo := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := utxoAddress(&utxo, lcommon.AddressNetworkTestnet)
+			require.Equal(t, string(utxo.Address), got)
+		})
+	}
+}

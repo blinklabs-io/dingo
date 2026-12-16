@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 func TestRewriteVersionHandler(t *testing.T) {
@@ -116,7 +117,7 @@ func TestUtxorpc_StopForcesCloseOnUnboundedStream(t *testing.T) {
 	go server.Serve(ln) //nolint:errcheck // test server
 	t.Cleanup(func() { close(blockHandler) })
 
-	client := &http.Client{}
+	client := testutil.NewHTTPClient(t)
 	go func() {
 		resp, getErr := client.Get(
 			"http://" + ln.Addr().String() + "/",
@@ -165,7 +166,7 @@ func TestUtxorpc_StopObservesCtxCancellation(t *testing.T) {
 	go server.Serve(ln) //nolint:errcheck // test server
 	t.Cleanup(func() { close(blockHandler) })
 
-	client := &http.Client{}
+	client := testutil.NewHTTPClient(t)
 	go func() {
 		resp, getErr := client.Get(
 			"http://" + ln.Addr().String() + "/",

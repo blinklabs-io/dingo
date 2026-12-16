@@ -29,7 +29,18 @@ import (
 
 const sqlitePragmaRestoreTimeout = 5 * time.Second
 
+// LockTableName is the MySQL table holding the secret the migration lock name
+// derives from. It is migration bookkeeping, not schema: the runner does not
+// count it as a user table, and backup, restore and consensus copy ignore it.
+const LockTableName = "dingo_migration_lock"
+
 type Runner struct {
+	// AfterBackfillCommit runs with the reserved connection idle, after data and
+	// cursor commit together, between batches only: the final batch is followed
+	// by the contract phase, so maintenance there could only fail a finished
+	// backfill. It must not borrow DB's reserved connection.
+	// An error stops the run with that batch already durably resumable.
+	AfterBackfillCommit func(context.Context) error
 	// BeforeUpgrade checks startup prerequisites under the migration lock,
 	// after compatibility validation and before any schema or state writes.
 	BeforeUpgrade func(context.Context, *sql.Conn) error
@@ -348,6 +359,11 @@ func (r *Runner) runBackfill(
 			return cursor, err
 		}
 		cursor = result.Cursor
+		if r.AfterBackfillCommit != nil && !result.Done {
+			if err := r.AfterBackfillCommit(ctx); err != nil {
+				return cursor, fmt.Errorf("after backfill commit: %w", err)
+			}
+		}
 		r.Logger.Info(
 			"metadata migration backfill batch",
 			"version", migration.Version,
@@ -433,6 +449,7 @@ func (r *Runner) hasUserTables(
 	conn *sql.Conn,
 ) (bool, error) {
 	var query string
+	var args []any
 	switch r.Dialect {
 	case "sqlite":
 		query = "SELECT 1 FROM sqlite_master WHERE type = 'table' " +
@@ -443,12 +460,13 @@ func (r *Runner) hasUserTables(
 			"AND table_name <> 'schema_migrations' LIMIT 1"
 	case "mysql":
 		query = "SELECT 1 FROM information_schema.tables " +
-			"WHERE table_schema = DATABASE() AND table_name <> 'schema_migrations' LIMIT 1"
+			"WHERE table_schema = DATABASE() AND table_name NOT IN (?, ?) LIMIT 1"
+		args = []any{"schema_migrations", LockTableName}
 	default:
 		return false, fmt.Errorf("unsupported metadata dialect %q", r.Dialect)
 	}
 	var found int
-	err := conn.QueryRowContext(ctx, query).Scan(&found)
+	err := conn.QueryRowContext(ctx, query, args...).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

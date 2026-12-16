@@ -692,17 +692,37 @@ func (ls *LedgerState) deduplicateEndorserBlockTransactionIndexes(
 		}
 		skip[string(tx.Hash)] = struct{}{}
 	}
+	return endorserTransactionIndexesToApply(
+		txs,
+		func(hash []byte) (bool, error) {
+			_, found := skip[string(hash)]
+			return found, nil
+		},
+	)
+}
+
+// endorserTransactionIndexesToApply returns the indexes of the transactions
+// whose effects are recorded: the first occurrence of each hash that the
+// ledger does not already hold.
+func endorserTransactionIndexesToApply(
+	txs []lcommon.Transaction,
+	inLedger func(hash []byte) (bool, error),
+) ([]int, error) {
 	seen := make(map[string]struct{}, len(txs))
 	keepIndexes := make([]int, 0, len(txs))
 	for i, tx := range txs {
-		hashKey := string(tx.Hash().Bytes())
-		if _, dup := skip[hashKey]; dup {
+		hash := tx.Hash().Bytes()
+		if _, dup := seen[string(hash)]; dup {
 			continue
 		}
-		if _, dup := seen[hashKey]; dup {
+		seen[string(hash)] = struct{}{}
+		stored, err := inLedger(hash)
+		if err != nil {
+			return nil, err
+		}
+		if stored {
 			continue
 		}
-		seen[hashKey] = struct{}{}
 		keepIndexes = append(keepIndexes, i)
 	}
 	return keepIndexes, nil
@@ -2335,23 +2355,18 @@ func (ls *LedgerState) persistCertifiedEndorserBlock(
 	return ls.db.SetLeiosEB(ebSlot, ebHash, manifestRaw, txs)
 }
 
-// closureTransactionsNotHeld returns the closure transactions the ledger does
-// not already hold: endorser block application skips those
-// (deduplicateEndorserBlockTransactionIndexes), so the state an endorser
-// block extends already carries their effects.
-func closureTransactionsNotHeld(
-	txs []lcommon.Transaction,
-	isApplied txValidationAppliedFunc,
-) ([]lcommon.Transaction, error) {
-	missing := make([]lcommon.Transaction, 0, len(txs))
-	for _, tx := range txs {
-		held, err := isApplied(tx.Hash().Bytes())
+// decodeClosureBlockTransactions decodes the block_transaction bytes of a certified
+// closure, in closure order.
+func decodeClosureBlockTransactions(raw [][]byte) ([]lcommon.Transaction, error) {
+	txs := make([]lcommon.Transaction, len(raw))
+	for i, txCbor := range raw {
+		tx, err := safedecode.DijkstraBlockTransaction(txCbor)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf(
+				"decode certified closure transaction %d: %w", i, err,
+			)
 		}
-		if !held {
-			missing = append(missing, tx)
-		}
+		txs[i] = tx
 	}
-	return missing, nil
+	return txs, nil
 }

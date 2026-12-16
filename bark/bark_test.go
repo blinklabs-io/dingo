@@ -431,7 +431,7 @@ func TestStopDoesNotDeadlockWithInFlightAcquire(t *testing.T) {
 	reqDone := make(chan struct{})
 	go func() {
 		defer close(reqDone)
-		resp, getErr := http.Get(
+		resp, getErr := testutil.NewHTTPClient(t).Get(
 			"http://" + ln.Addr().String() + "/",
 		) //nolint:noctx,gosec // test-only request to a loopback test server
 		if getErr == nil {

@@ -15,7 +15,6 @@
 package forging
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -40,10 +39,10 @@ type LeiosValidationReceipt interface {
 // staging full ledger effects only when admit is called. The session is rolled
 // back; its receipt is valid only while the ledger publication is unchanged.
 // When the announcing ranking block also certifies an endorser block, the
-// caller carries that closure's digest in the context
-// (WithLeiosCertifiedClosureDigest): selection then honours the closure and
-// the receipt is bound to it. A closure with ledger effects beyond the UTxO set
-// is never passed to a provider: the forger validates that selection in full.
+// caller carries that closure in the context (WithLeiosCertifiedClosure): the
+// provider applies the closure transactions its ledger state does not already
+// hold, as the announcing block does, before selecting, and binds the receipt
+// to the closure.
 type PreparedLeiosSelectionProvider interface {
 	WithPreparedLeiosSelection(context.Context, []byte, uint64, func(
 		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
@@ -93,29 +92,6 @@ func WithLeiosValidationReceipt(
 	return context.WithValue(ctx, leiosValidationReceiptKey{}, receipt)
 }
 
-type leiosClosureDigestKey struct{}
-
-// WithLeiosCertifiedClosureDigest names the certified closure a ranking block
-// applies. A receipt minted under a digest validates only a header certifying
-// that same closure; a receipt minted without one validates only a header
-// that certifies nothing.
-func WithLeiosCertifiedClosureDigest(
-	ctx context.Context,
-	digest []byte,
-) context.Context {
-	if len(digest) == 0 {
-		return ctx
-	}
-	return context.WithValue(ctx, leiosClosureDigestKey{}, bytes.Clone(digest))
-}
-
-// LeiosCertifiedClosureDigestFromContext returns the digest set by
-// WithLeiosCertifiedClosureDigest, or nil when the context names none.
-func LeiosCertifiedClosureDigestFromContext(ctx context.Context) []byte {
-	digest, _ := ctx.Value(leiosClosureDigestKey{}).([]byte)
-	return digest
-}
-
 // LeiosValidationReceiptFromContext returns a local prepared selection result.
 func LeiosValidationReceiptFromContext(
 	ctx context.Context,
@@ -154,7 +130,8 @@ func selectPreparedLeiosTransactions(
 			admit func([]byte) error,
 			stillCurrent func() bool,
 		) error {
-			consumed, created := basis.closure.overlays()
+			consumed := make(map[utxoref.Key]struct{})
+			created := make(map[utxoref.Key]lcommon.Utxo)
 			for _, candidate := range txs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -260,7 +237,8 @@ func selectParallelPreparedLeiosTransactions(
 				}
 				return result
 			}
-			consumed, created := basis.closure.overlays()
+			consumed := make(map[utxoref.Key]struct{})
+			created := make(map[utxoref.Key]lcommon.Utxo)
 			for range txs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -338,8 +316,29 @@ func selectParallelPreparedLeiosTransactions(
 	return selected, truncated, receipt, err
 }
 
-// withClosureBinding makes the receipt minted by a selection carry the
-// certified closure the selection honoured.
+type leiosCertifiedClosureKey struct{}
+
+// WithLeiosCertifiedClosure carries the block_transaction bytes of the
+// endorser block a locally built announcing block certifies, in closure order,
+// to the announcement validator. The parent state a local announcement is
+// checked on lacks the closure's effects, which every peer's state contains.
+// Peer messages never supply this context value.
+func WithLeiosCertifiedClosure(
+	ctx context.Context,
+	closure [][]byte,
+) context.Context {
+	return context.WithValue(ctx, leiosCertifiedClosureKey{}, closure)
+}
+
+// LeiosCertifiedClosureFromContext returns the certified closure transactions
+// a local announcement validation must apply first, or nil.
+func LeiosCertifiedClosureFromContext(ctx context.Context) [][]byte {
+	closure, _ := ctx.Value(leiosCertifiedClosureKey{}).([][]byte)
+	return closure
+}
+
+// withClosureBinding hands the certified closure the selection honours to a
+// prepared selection provider, which applies it and binds its receipt to it.
 func withClosureBinding(
 	ctx context.Context,
 	basis leiosSelectionBasis,
@@ -347,5 +346,5 @@ func withClosureBinding(
 	if basis.closure == nil {
 		return ctx
 	}
-	return WithLeiosCertifiedClosureDigest(ctx, basis.closure.digest)
+	return WithLeiosCertifiedClosure(ctx, basis.closure.raw)
 }

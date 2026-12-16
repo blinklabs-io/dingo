@@ -20,7 +20,9 @@ import (
 	"log/slog"
 	"strconv"
 	"testing"
+	"time"
 
+	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/api/utxorpc"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
@@ -31,9 +33,11 @@ import (
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	"github.com/blinklabs-io/dingo/internal/test/leiosclosurefixture"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -196,9 +200,12 @@ func TestHistoryExpiryAdvancesFeatureFloorsWithoutReset(t *testing.T) {
 	require.Equal(t, strconv.FormatUint(last.Slot, 10), floor)
 	require.Equal(t, last.Slot, c.worker.datumFloor.Load())
 	require.Equal(t, last.Slot, c.worker.txFloor.Load())
-	// Each raised floor restarts a pass that holds the earlier one.
-	require.Equal(t, uint64(2), c.worker.datumGen.Load())
-	require.Equal(t, uint64(2), c.worker.txGen.Load())
+	// A raised floor is counted apart from the generations, which only a
+	// rollback or a reset changes.
+	require.Equal(t, uint64(2), c.worker.datumFloorRaises.Load())
+	require.Equal(t, uint64(2), c.worker.txFloorRaises.Load())
+	require.Zero(t, c.worker.datumGen.Load())
+	require.Zero(t, c.worker.txGen.Load())
 }
 
 func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
@@ -331,6 +338,14 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 
 	stored, err := c.node.utxoSet.TxIndexBackfillProgress()
 	require.NoError(t, err)
+	txFeature := plugin.StorageFeatureTxHistoryBackfill
+	txGen := c.worker.generation(txFeature)
+	require.True(t, c.worker.publishResult(txFeature, txGen, nil))
+	_, _, _, _, err = c.worker.txResume(t.Context(), stored)
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+	require.False(t, c.worker.txReady.Load())
+	require.Greater(t, c.worker.generation(txFeature), txGen)
+	require.Equal(t, gone, stored.Lineage.Index)
 	start, previous, floor, empty, err := c.worker.txResume(t.Context(), stored)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -352,6 +367,16 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 		datumIndexBackfillPhase, nil,
 	)
 	require.NoError(t, err)
+	// The worker can detect a fork before the rollback event arrives.
+	feature := plugin.StorageFeatureDatumIndex
+	generation := c.worker.generation(feature)
+	require.True(t, c.worker.publishResult(feature, generation, nil))
+	_, _, _, _, err = c.worker.datumResume(t.Context(), cp)
+	require.ErrorIs(t, err, errStorageFeatureBackfillReset)
+	after, ready := c.worker.datumReadGeneration()
+	require.False(t, ready)
+	require.Greater(t, after, generation)
+	require.Equal(t, gone, *cp.LastIndexID)
 	start, previous, floor, empty, err = c.worker.datumResume(t.Context(), cp)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -418,6 +443,75 @@ func TestStorageFeatureReadinessTracksRollbackLineage(t *testing.T) {
 	require.True(t, ready, "the rolled-back tip agrees with the indexed point")
 }
 
+type datumReadHook struct {
+	types.PayloadResolver
+	onRead func()
+}
+
+func (h datumReadHook) ResolvePayload(offset []byte) ([]byte, error) {
+	data, err := h.PayloadResolver.ResolvePayload(offset)
+	h.onRead()
+	return data, err
+}
+
+func TestDatumReadRejectsRebuiltIndexAtSameTip(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 2)
+	feature := plugin.StorageFeatureDatumIndex
+	c.node.config.storageFeatures = []plugin.StorageFeature{feature}
+	c.node.storageFeatureBackfill.Store(c.worker)
+	last := c.blocks[1]
+	c.worker.setTip(
+		feature,
+		ocommon.NewPoint(last.Slot, last.Hash),
+		last.Number,
+	)
+	generation := c.worker.generation(feature)
+	require.True(t, c.worker.publishResult(feature, generation, nil))
+
+	db := c.node.datumIndexDB
+	archive := testutil.NewPayloadArchive()
+	body := []byte{0x01}
+	keys := [][]byte{lcommon.Blake2b256Hash(body).Bytes()}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			txn.Metadata().(types.PayloadLocatorSetter).SetPayloadLocator(
+				archive,
+			)
+			return db.SetDatum(body, last.Slot, txn)
+		},
+	))
+	resolver := db.Metadata().(types.PayloadResolverSetter)
+	resolver.SetPayloadResolver(datumReadHook{archive, func() {
+		// The worker can finish a fresh pass before the reader checks
+		// readiness again. Both the ledger point and readiness match.
+		c.worker.invalidate(feature)
+		c.worker.publishResult(feature, c.worker.generation(feature), nil)
+	}})
+	q := c.node.utxorpcQueryDatabase()
+	rows, _, err := q.Datums(t.Context(), keys)
+	require.Greater(t, c.worker.generation(feature), generation)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Nil(t, rows)
+
+	resolver.SetPayloadResolver(datumReadHook{archive, func() {
+		gen := c.worker.generation(feature)
+		require.True(t, c.worker.publishResult(feature, gen, io.ErrUnexpectedEOF))
+		gen = c.worker.generation(feature)
+		require.True(t, c.worker.publishResult(feature, gen, nil))
+	}})
+	rows, _, err = q.Datums(t.Context(), keys)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Nil(t, rows)
+
+	resolver.SetPayloadResolver(archive)
+	rows, _, err = q.Datums(t.Context(), keys)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0])
+	require.Equal(t, body, rows[0].RawDatum)
+}
+
 func TestStorageFeatureReadinessDiscardsInvalidatedResults(t *testing.T) {
 	t.Parallel()
 	c := newFeatureChain(t, 2)
@@ -442,4 +536,138 @@ func TestStorageFeatureReadinessDiscardsInvalidatedResults(t *testing.T) {
 	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
 	require.NoError(t, err)
 	require.True(t, ready, "a new result can restore readiness")
+}
+
+// A raised floor leaves every indexed row valid, so it must not discard a pass
+// that started before it or a datum read that brackets it; only a rollback or
+// a reset does. Discarding them starved the workers while expiry ran, so a
+// feature stayed unready for as long as expiry kept deleting blocks.
+func TestHistoryExpiryFloorRaiseKeepsPassesAndReads(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 3)
+	first, second, last := c.blocks[0], c.blocks[1], c.blocks[2]
+	c.seedTxIndex(t)
+	setDatumFeatureProgress(t, c.node.datumIndexDB, last.ID, last.Slot, first.Slot, true)
+	txGen := c.worker.generation(plugin.StorageFeatureTxHistoryBackfill)
+	datumGen := c.worker.generation(plugin.StorageFeatureDatumIndex)
+
+	require.NoError(t, c.worker.prepareBlockExpiry(
+		t.Context(), first.Slot, first.Hash,
+	))
+	require.Equal(t, second.Slot, c.worker.txFloor.Load())
+	require.Equal(t, second.Slot, c.worker.datumFloor.Load())
+
+	gen, readable := c.worker.datumReadGeneration()
+	require.False(t, readable, "nothing has published the datum index yet")
+	require.Equal(t, datumGen, gen, "a datum read bracketing the raise is discarded")
+	require.True(t, c.worker.publishResult(
+		plugin.StorageFeatureTxHistoryBackfill, txGen, nil,
+	), "a transaction pass started before the raise is discarded")
+	require.True(t, c.worker.txReady.Load())
+	require.True(t, c.worker.publishResult(
+		plugin.StorageFeatureDatumIndex, datumGen, nil,
+	), "a datum pass started before the raise is discarded")
+	require.True(t, c.worker.datumReady.Load())
+
+	c.worker.invalidate(plugin.StorageFeatureTxHistoryBackfill)
+	require.False(t, c.worker.publishResult(
+		plugin.StorageFeatureTxHistoryBackfill, txGen, nil,
+	), "a rollback must still discard the pass")
+	require.False(t, c.worker.txReady.Load())
+}
+
+// A pass that history expiry overtakes keeps running, so it must take up the
+// raised floor before it writes progress again. Writing the floor it started
+// with would point the feature at an expired block, and the next resume would
+// throw the whole index away.
+func TestBackfillPassAdoptsFloorRaisedDuringIt(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 4)
+	b := c.blocks
+	for i := range 2 {
+		require.NoError(t, c.node.utxoSet.MergeTxIndexBackfill(
+			c.txEntries(t, i),
+			ledger.TxIndexBackfillProgress{
+				Cursor: b[i].ID + 1,
+				Floor:  b[0].Slot,
+				Lineage: &ledger.TxIndexBackfillLineage{
+					Index: b[i].ID, Slot: b[i].Slot, Hash: b[i].Hash,
+				},
+			},
+			0,
+		))
+	}
+	setDatumFeatureProgress(t, c.node.datumIndexDB, b[1].ID, b[1].Slot, b[0].Slot, false)
+	datumCP, err := c.node.datumIndexDB.Metadata().GetBackfillCheckpoint(
+		datumIndexBackfillPhase, nil,
+	)
+	require.NoError(t, err)
+	datumCP.LastBlockHash = b[1].Hash
+	txProgress, err := c.node.utxoSet.TxIndexBackfillProgress()
+	require.NoError(t, err)
+
+	// Both passes have read their progress when expiry overtakes them.
+	txGen, datumGen := c.worker.txGen.Load(), c.worker.datumGen.Load()
+	txRaisesAtStart := c.worker.txFloorRaises.Load()
+	datumRaisesAtStart := c.worker.datumFloorRaises.Load()
+	txRaises, datumRaises := txRaisesAtStart, datumRaisesAtStart
+	txFloor, datumFloor := b[0].Slot, b[0].Slot
+	txFloorSet, datumFloorSet := true, true
+	require.NoError(t, c.worker.prepareBlockExpiry(t.Context(), b[0].Slot, b[0].Hash))
+
+	previous := ocommon.NewPoint(b[1].Slot, b[1].Hash)
+	endSlot := b[3].Slot
+	iterate := func() *database.BlobBlockIterator {
+		it, err := c.node.db.CanonicalBlocksFromIndex(
+			t.Context(), b[2].ID, &previous, &endSlot,
+		)
+		require.NoError(t, err)
+		t.Cleanup(it.Close)
+		return it
+	}
+
+	txIt := iterate()
+	var scanned, indexed uint64
+	for {
+		done, err := c.worker.backfillTransactionStep(
+			t.Context(), txIt, &txProgress, &txFloor, &txFloorSet,
+			&txRaises, false, txGen, &scanned, &indexed,
+		)
+		require.NoError(t, err, "the raise restarted the transaction pass")
+		if done {
+			break
+		}
+		stored, err := c.node.utxoSet.TxIndexBackfillProgress()
+		require.NoError(t, err)
+		require.Equal(t, b[1].Slot, stored.Floor)
+	}
+	require.Equal(t, uint64(2), scanned)
+	// Finishing with what the pass held at its start, as a pass with nothing
+	// left to scan does, still writes the raised floor.
+	require.NoError(t, c.worker.finishTransactionBackfill(
+		txProgress, b[0].Slot, txRaisesAtStart, txGen, time.Now(), 0, scanned, indexed,
+	))
+	stored, err := c.node.utxoSet.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.True(t, stored.Complete)
+	require.Equal(t, b[1].Slot, stored.Floor)
+
+	datumIt := iterate()
+	for {
+		done, err := c.worker.backfillDatumStep(
+			t.Context(), datumIt, &datumCP, &datumFloor, &datumFloorSet,
+			&datumRaises, datumGen,
+		)
+		require.NoError(t, err, "the raise restarted the datum pass")
+		if done {
+			break
+		}
+		floor, err := c.node.datumIndexDB.Metadata().GetSyncState(datumIndexFloorKey, nil)
+		require.NoError(t, err)
+		require.Equal(t, strconv.FormatUint(b[1].Slot, 10), floor)
+	}
+	require.NoError(t, c.worker.finishDatumBackfill(
+		t.Context(), datumCP, b[0].Slot, datumRaisesAtStart, datumGen,
+	))
+	require.Equal(t, b[1].Slot, c.worker.datumFloor.Load())
 }

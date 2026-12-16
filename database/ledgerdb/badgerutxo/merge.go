@@ -56,6 +56,7 @@ var loadedMarkers = [][]byte{
 var utxoMarkers = [][]byte{
 	tipKey, countKey, seqKey, formatKey, failedKey, rollbackPendingKey,
 	loadFloorKey, addressIndexedKey, addressIndexAfterKey,
+	pruneCursorKey(JournalTag),
 }
 
 // valueMarkers hold values a full bootstrap resets with the rows they
@@ -63,6 +64,8 @@ var utxoMarkers = [][]byte{
 var valueMarkers = [][]byte{
 	eraSwitchKey, pparamsSeqKey, syntheticV2Key, syntheticV2ClearedKey,
 	governanceSeqKey, txIndexBackfillKey,
+	pruneCursorKey(StateJournalTag), pruneCursorKey(RewardRecordTag),
+	pruneCursorKey(ClosureUtxoTag),
 }
 
 var (

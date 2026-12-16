@@ -60,7 +60,7 @@ func TestOgmiosHTTPAndWebSocketTraceRequests(t *testing.T) {
 	)
 	require.NoError(t, err)
 	request.Header.Set("traceparent", parent)
-	response, err := http.DefaultClient.Do(request)
+	response, err := testutil.NewHTTPClient(t).Do(request)
 	require.NoError(t, err)
 	body, err := io.ReadAll(response.Body)
 	require.NoError(t, err)

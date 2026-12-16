@@ -104,7 +104,7 @@ func TestObserverReportsAPrunedEpochAsNotChecked(t *testing.T) {
 	results, fatalCount, o := startStrictObserver(t, source, reg)
 
 	result := testutil.RequireReceive(
-		t, results, 5*time.Second, "epoch 5 result",
+		t, results, testutil.AsyncWait, "epoch 5 result",
 	)
 	require.Equal(t, uint64(5), result.Epoch)
 	require.Equal(t, "NOT_CHECKED", result.Status)
@@ -191,7 +191,7 @@ func TestObserverValidatesAnEpochOutsideTheLedgerWindowFromTheIndexerDB(
 
 	results, fatalCount, _ := startStrictObserver(t, source, nil)
 	result := testutil.RequireReceive(
-		t, results, 5*time.Second, "epoch 5 result",
+		t, results, testutil.AsyncWait, "epoch 5 result",
 	)
 	require.Equal(t, uint64(5), result.Epoch)
 	require.Equal(t, StatusPass, result.Status, "%+v", result.Mismatches)

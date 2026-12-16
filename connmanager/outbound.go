@@ -122,6 +122,6 @@ func (c *ConnectionManager) CreateOutboundConn(
 		)
 		return nil, joinCloseErr(rejectErr, OuroborosCloser{Conn: oConn})
 	}
-	oConn.Muxer().Start()
+	c.startMuxer(oConn)
 	return oConn, nil
 }

@@ -4709,3 +4709,26 @@ func TestRunKeepsStorageOpenWhenLeiosPersistenceDrainIsUnconfirmed(
 	require.NoError(t, n.ouroboros().Close())
 	require.NoError(t, n.db.Close())
 }
+
+func TestConfigValidateRejectsMagicOutsideGenesis(t *testing.T) {
+	t.Parallel()
+	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview",
+		cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	listener := WithListeners(ListenerConfig{
+		ListenNetwork: "tcp", ListenAddress: "127.0.0.1:0",
+	})
+	n := &Node{config: NewConfig(
+		WithNetworkMagic(1), WithCardanoNodeConfig(nodeCfg), listener,
+	)}
+	require.ErrorContains(
+		t, n.configValidate(),
+		"network magic (1) doesn't match value from Shelley genesis (2)",
+	)
+	n = &Node{config: NewConfig(
+		WithNetworkMagic(2), WithCardanoNodeConfig(nodeCfg), listener,
+	)}
+	require.NoError(t, n.configValidate())
+}

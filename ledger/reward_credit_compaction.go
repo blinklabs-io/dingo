@@ -32,7 +32,7 @@ import (
 const rewardCreditRoundsKeptUnfolded = 2
 
 // rewardCreditCompactionChunk bounds the credits each compaction transaction
-// writes, and with it how long the job holds the metadata write lock.
+// writes, and with it how long the job holds block apply off.
 const rewardCreditCompactionChunk = 1_000
 
 const (
@@ -137,8 +137,16 @@ func (ls *LedgerState) compactRewardCreditChunk(
 	ctx context.Context,
 	limit int,
 ) (bool, error) {
-	ls.rewardPrecomputeWriteMu.Lock()
-	defer ls.rewardPrecomputeWriteMu.Unlock()
+	// A fold stages whole account rows from this transaction's view, as a
+	// block's transaction does, and the set applies both after commit with no
+	// conflict check: whichever commits last would undo the other's change to
+	// an account both wrote. Block apply holds transactionEventMutex across
+	// its transaction, so holding it here keeps the two apart.
+	unlock, ok := ls.lockRewardCreditFold()
+	if !ok {
+		return true, nil
+	}
+	defer unlock()
 	if ls.rewardInputRollbackActive.Load() != 0 {
 		return true, nil
 	}
@@ -287,4 +295,53 @@ func (ls *LedgerState) rewardCreditRoundDue(ctx context.Context) (bool, error) {
 		rounds[len(rounds)-rewardCreditRoundsKeptUnfolded-1].SnapshotEpoch,
 		txn,
 	)
+}
+
+// lockRewardCreditFold takes transactionEventMutex and
+// rewardPrecomputeWriteMu for one fold transaction and returns their release.
+// It waits for either only while holding neither. A reward or ratification
+// writer holds rewardPrecomputeWriteMu across its transaction, and a block
+// must not queue behind a fold that is waiting for that writer. Whichever
+// lock the wait did not take is taken with TryLock, so the only order
+// anything waits in stays the one a rollback uses: transactionEventMutex,
+// then rewardPrecomputeWriteMu.
+//
+// ok is false when the ledger began to close before the fold held both
+// locks; the caller must not fold. Close waits for the job, which checks the
+// closed flag only between folds, so a fold that waited out a block or a
+// reward writer while Close began does not start another transaction.
+func (ls *LedgerState) lockRewardCreditFold() (release func(), ok bool) {
+	release = func() {
+		ls.rewardPrecomputeWriteMu.Unlock()
+		ls.transactionEventMutex.Unlock()
+	}
+	held := func() (func(), bool) {
+		if ls.closed.Load() {
+			release()
+			return nil, false
+		}
+		return release, true
+	}
+	for {
+		if !ls.lockTransactionEventsUntilClosed() {
+			return nil, false
+		}
+		if ls.rewardPrecomputeWriteMu.TryLock() {
+			return held()
+		}
+		ls.transactionEventMutex.Unlock()
+		ls.rewardPrecomputeWriteMu.Lock()
+		if ls.transactionEventMutex.TryLock() {
+			return held()
+		}
+		ls.rewardPrecomputeWriteMu.Unlock()
+	}
+}
+
+// lockTransactionEventsUntilClosed takes transactionEventMutex, or reports
+// false when the ledger begins to close first. Close waits for the compaction
+// job after its bounded wait for block apply, so the job must not wait on a
+// block transaction that outlived that bound.
+func (ls *LedgerState) lockTransactionEventsUntilClosed() bool {
+	return ls.transactionEventMutex.LockUntil(ls.closeCh())
 }

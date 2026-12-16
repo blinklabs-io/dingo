@@ -143,11 +143,14 @@ func TestPreparedLeiosSelectionMatchesFullValidation(t *testing.T) {
 // full validation (ReusePreparedLeiosSelection reports false).
 func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
 	t.Parallel()
-	f := newLeiosCertApplyFixture(t)
-	closureDigest := bytes.Repeat([]byte{0xc1}, 32)
-	otherDigest := bytes.Repeat([]byte{0xc2}, 32)
+	f := newLeiosCertApplyFixtureWithTransactions(
+		t, nil, pathSignerKey, []pathTx{{}, {}, {}},
+	)
+	closure := [][]byte{bytes.Clone(f.ebTxs[0])}
+	otherClosure := [][]byte{bytes.Clone(f.ebTxs[1])}
+	f.ebTxs = f.ebTxs[2:]
 	receipt := prepareFixtureEndorserBlockWith(
-		forging.WithLeiosCertifiedClosureDigest(t.Context(), closureDigest),
+		forging.WithLeiosCertifiedClosure(t.Context(), closure),
 		t,
 		f,
 		leiosCertApplyAnnouncingSlot,
@@ -179,12 +182,12 @@ func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
 			txs,
 		)
 	}
-	withDigest := func(d []byte) context.Context {
-		return forging.WithLeiosCertifiedClosureDigest(t.Context(), d)
+	withDigest := func(c [][]byte) context.Context {
+		return forging.WithLeiosCertifiedClosure(t.Context(), c)
 	}
 	require.True(
 		t,
-		reuse(withDigest(closureDigest), receipt, certifying.Header(), f.originHash),
+		reuse(withDigest(closure), receipt, certifying.Header(), f.originHash),
 	)
 	// Same closure, but the validation context changed.
 	wrongParent, _ := f.block(
@@ -203,13 +206,13 @@ func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
 	} {
 		require.False(
 			t,
-			reuse(withDigest(closureDigest), receipt, header, f.originHash),
+			reuse(withDigest(closure), receipt, header, f.originHash),
 			name,
 		)
 	}
 	require.False(
 		t,
-		reuse(withDigest(otherDigest), receipt, certifying.Header(), f.originHash),
+		reuse(withDigest(otherClosure), receipt, certifying.Header(), f.originHash),
 		"a different closure",
 	)
 	require.False(
@@ -219,7 +222,7 @@ func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
 	)
 	require.False(
 		t,
-		reuse(withDigest(closureDigest), receipt, plain.Header(), f.originHash),
+		reuse(withDigest(closure), receipt, plain.Header(), f.originHash),
 		"a closure receipt cannot validate a header certifying nothing",
 	)
 	require.False(
@@ -229,7 +232,7 @@ func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
 	)
 	require.False(
 		t,
-		reuse(withDigest(closureDigest), freeReceipt, certifying.Header(), f.originHash),
+		reuse(withDigest(closure), freeReceipt, certifying.Header(), f.originHash),
 		"a closure-free receipt cannot validate a certifying header",
 	)
 	require.True(
@@ -246,7 +249,7 @@ func TestPreparedLeiosReceiptBindsCertifiedClosure(t *testing.T) {
 	f.ls.publishSnapshotsLocked()
 	require.False(
 		t,
-		reuse(withDigest(closureDigest), receipt, certifying.Header(), f.originHash),
+		reuse(withDigest(closure), receipt, certifying.Header(), f.originHash),
 		"a new publication",
 	)
 }
@@ -903,7 +906,7 @@ func TestParallelLeiosSelectionRejectsAnotherProvidersToken(t *testing.T) {
 // Under a certified closure the receipt never accepts an endorser block the
 // full validation path rejects. The closure's transaction spends the first
 // funded input; a mempool transaction spending the same input is valid on the
-// parent state, so only the closure's consumed inputs keep it out of the
+// parent state, so only the closure the ledger applies keeps it out of the
 // selection, and a header carrying it falls back to full validation.
 func TestPreparedLeiosReceiptUnderClosureNeverExceedsFullValidation(
 	t *testing.T,
@@ -940,9 +943,8 @@ func TestPreparedLeiosReceiptUnderClosureNeverExceedsFullValidation(
 	require.Equal(t, closureTx.Inputs()[0], conflictTx.Inputs()[0])
 	require.NotEqual(t, closureTx.Hash(), conflictTx.Hash())
 
-	closureDigest := bytes.Repeat([]byte{0xc1}, 32)
-	withClosure := forging.WithLeiosCertifiedClosureDigest(
-		t.Context(), closureDigest,
+	withClosure := forging.WithLeiosCertifiedClosure(
+		t.Context(), [][]byte{closureRaw},
 	)
 	var rejected []int
 	receipt, err := f.ls.WithPreparedLeiosSelection(
@@ -955,12 +957,9 @@ func TestPreparedLeiosReceiptUnderClosureNeverExceedsFullValidation(
 			admit func([]byte) error,
 			current func() bool,
 		) error {
-			// The forger seeds the overlay with the inputs the closure
-			// spends and never offers the closure's own transaction.
+			// The forger offers empty overlays and never the closure's own
+			// transaction: the ledger applies the closure itself.
 			consumed := make(map[utxoref.Key]struct{})
-			for _, input := range closureTx.Consumed() {
-				consumed[utxoref.ForInput(input)] = struct{}{}
-			}
 			created := make(map[utxoref.Key]lcommon.Utxo)
 			for i, raw := range [][]byte{conflictRaw, independentRaw} {
 				tx, err := validate(raw, consumed, created)

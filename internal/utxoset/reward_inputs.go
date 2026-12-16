@@ -659,6 +659,36 @@ func (b *rewardInputRows) stakes(c ledger.RewardInputChange) error {
 	return nil
 }
 
+// PruneRewardRowsBefore deletes the stake input rows and the derived reward
+// rows of every epoch below below, a prefix at a time in store transactions of
+// their own, without journal entries. It takes no ledger lock, so block
+// application and header reads run between the transactions. These are the
+// rows the prune of a commit deletes: that prune, applied afterwards, finds
+// the prefixes empty and only drops the marks and spans. A stop part way
+// leaves epochs below the window partly deleted, which the next call, or the
+// commit prune, finishes. It stops between prefixes once ctx is done.
+func (s *Set) PruneRewardRowsBefore(ctx context.Context, below uint64) error {
+	inputs, err := s.epochPrefixesBelow(
+		badgerutxo.RewardStakeInputTag, below,
+	)
+	if err != nil {
+		return err
+	}
+	derived, err := s.pruneDerived(below)
+	if err != nil {
+		return err
+	}
+	for _, p := range slices.Concat(inputs, derived) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.store.WipePrefixRows(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // prune drops the stake rows of every epoch below below, newest first,
 // without journal entries: a rollback does not bring them back. The pool and
 // snapshot rows stay, as the metadata store keeps them, so the stake rows of
@@ -667,37 +697,20 @@ func (b *rewardInputRows) prune(below uint64) error {
 	if below == 0 {
 		return nil
 	}
-	for _, tag := range []byte{badgerutxo.RewardStakeInputTag} {
-		limit := append(
-			binary.BigEndian.AppendUint64([]byte{tag}, below-1),
-			bytes.Repeat([]byte{0xff}, 80)...,
+	prefixes, err := b.s.epochPrefixesBelow(
+		badgerutxo.RewardStakeInputTag, below,
+	)
+	if err != nil {
+		return err
+	}
+	for _, prefix := range prefixes {
+		epoch := binary.BigEndian.Uint64(prefix[1:9])
+		b.rows = append(
+			b.rows,
+			badgerutxo.RowPut{Key: prefix, WipePrefix: true},
 		)
-		for {
-			k, ok, err := b.s.store.LastKeyAtOrBelow([]byte{tag}, limit)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			epoch := binary.BigEndian.Uint64(k[1:9])
-			prefix := binary.BigEndian.AppendUint64([]byte{tag}, epoch)
-			b.rows = append(
-				b.rows,
-				badgerutxo.RowPut{Key: prefix, WipePrefix: true},
-			)
-			if tag == badgerutxo.RewardStakeInputTag {
-				b.wiped[epoch] = true
-				delete(b.bulk, epoch)
-			}
-			if epoch == 0 {
-				break
-			}
-			limit = append(
-				binary.BigEndian.AppendUint64([]byte{tag}, epoch-1),
-				bytes.Repeat([]byte{0xff}, 80)...,
-			)
-		}
+		b.wiped[epoch] = true
+		delete(b.bulk, epoch)
 	}
 	return b.pruneSpans(below)
 }
@@ -1286,4 +1299,7 @@ func (s *Set) StaleStakeSnapshotEpochs(version uint) ([]uint64, error) {
 	return slices.Compact(stale), nil
 }
 
-var _ ledger.RewardInputsReader = (*Set)(nil)
+var (
+	_ ledger.RewardInputsReader = (*Set)(nil)
+	_ ledger.RewardRowPruner    = (*Set)(nil)
+)

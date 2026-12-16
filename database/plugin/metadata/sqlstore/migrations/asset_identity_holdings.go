@@ -65,6 +65,12 @@ func parseAssetIdentityHoldingsCursor(
 // The legacy table is dropped by the contract phase, so the last batch
 // reconciles the cursor against the tables themselves before it reports done.
 func assetIdentityHoldingsBackfill(dialect string) Backfill {
+	join := "JOIN"
+	if dialect == "sqlite" {
+		// SQLite preserves CROSS JOIN order. The bounded asset range must
+		// drive the copy and duplicate check, not a scan of the other tables.
+		join = "CROSS JOIN"
+	}
 	insertIdentity := `
 INSERT INTO asset_identity (policy_id, name)
 SELECT DISTINCT COALESCE(a.policy_id, ?), COALESCE(a.name, ?)
@@ -75,8 +81,8 @@ ON CONFLICT (policy_id, name) DO NOTHING`
 INSERT INTO asset_holding (utxo_id, asset_id, amount)
 SELECT a.utxo_id, i.id, a.amount
 FROM asset AS a
-JOIN utxo AS u ON u.id = a.utxo_id
-JOIN asset_identity AS i
+` + join + ` utxo AS u ON u.id = a.utxo_id
+` + join + ` asset_identity AS i
   ON i.policy_id = COALESCE(a.policy_id, ?)
  AND i.name = COALESCE(a.name, ?)
 WHERE a.id > ? AND a.id <= ?
@@ -127,7 +133,7 @@ FROM (SELECT id FROM asset WHERE id > ? ORDER BY id LIMIT ?) AS b`),
 		if count > 0 {
 			if err := copyAssetRange(
 				ctx, batch, &cursor, high.Int64, empty,
-				insertIdentity, insertHolding,
+				insertIdentity, insertHolding, join,
 			); err != nil {
 				return BatchResult{}, err
 			}
@@ -180,7 +186,7 @@ func copyAssetRange(
 	cursor *assetIdentityHoldingsCursor,
 	high int64,
 	empty []byte,
-	insertIdentity, insertHolding string,
+	insertIdentity, insertHolding, join string,
 ) error {
 	low := cursor.LastID
 	var scanned, coalesced, joined int64
@@ -214,11 +220,11 @@ WHERE a.id > ? AND a.id <= ?`), low, high,
 	if err := batch.Tx.QueryRowContext(ctx, batch.Rebind(`
 SELECT COUNT(*)
 FROM asset AS a
-JOIN utxo AS u ON u.id = a.utxo_id
-JOIN asset_identity AS i
+`+join+` utxo AS u ON u.id = a.utxo_id
+`+join+` asset_identity AS i
   ON i.policy_id = COALESCE(a.policy_id, ?)
  AND i.name = COALESCE(a.name, ?)
-JOIN asset_holding AS h ON h.utxo_id = a.utxo_id AND h.asset_id = i.id
+`+join+` asset_holding AS h ON h.utxo_id = a.utxo_id AND h.asset_id = i.id
 WHERE a.id > ? AND a.id <= ?
   AND ((h.amount IS NULL AND a.amount IS NOT NULL)
     OR (h.amount IS NOT NULL AND a.amount IS NULL)

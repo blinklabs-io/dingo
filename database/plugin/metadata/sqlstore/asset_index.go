@@ -16,9 +16,11 @@ package sqlstore
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"strconv"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -158,6 +160,25 @@ func (s *Store) CountMintedAssetsFirstIn(
 	return count, nil
 }
 
+// assetHoldingAddedQuery and assetHoldingSpentQuery are the two reads of
+// GetAssetHoldingChange: the holdings of outputs added in a slot range, and
+// of outputs spent in one.
+const (
+	assetHoldingAddedQuery = `SELECT i.policy_id, i.name, h.amount
+FROM utxo u
+JOIN asset_holding h ON h.utxo_id = u.id
+JOIN asset_identity i ON i.id = h.asset_id
+WHERE u.added_slot > ? AND u.added_slot <= ? AND h.amount IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM utxo_spend sp WHERE sp.utxo_id = u.id AND sp.slot IS NULL
+  )`
+	assetHoldingSpentQuery = `SELECT i.policy_id, i.name, h.amount
+FROM utxo_spend sp
+JOIN asset_holding h ON h.utxo_id = sp.utxo_id
+JOIN asset_identity i ON i.id = h.asset_id
+WHERE sp.slot > ? AND sp.slot <= ? AND h.amount IS NOT NULL`
+)
+
 // GetAssetHoldingChange implements metadata.MetadataStore. The outputs come
 // from idx_utxo_added_slot and the spends from idx_utxo_spend_slot, and each
 // output's holdings from the asset_holding primary key, so the read costs the
@@ -185,19 +206,8 @@ func (s *Store) GetAssetHoldingChange(
 		query string
 		sign  int
 	}{
-		{`SELECT i.policy_id, i.name, h.amount
-FROM utxo u
-JOIN asset_holding h ON h.utxo_id = u.id
-JOIN asset_identity i ON i.id = h.asset_id
-WHERE u.added_slot > ? AND u.added_slot <= ? AND h.amount IS NOT NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM utxo_spend sp WHERE sp.utxo_id = u.id AND sp.slot IS NULL
-  )`, 1},
-		{`SELECT i.policy_id, i.name, h.amount
-FROM utxo_spend sp
-JOIN asset_holding h ON h.utxo_id = sp.utxo_id
-JOIN asset_identity i ON i.id = h.asset_id
-WHERE sp.slot > ? AND sp.slot <= ? AND h.amount IS NOT NULL`, -1},
+		{assetHoldingAddedQuery, 1},
+		{assetHoldingSpentQuery, -1},
 	} {
 		if err := func() error {
 			rows, err := db.QueryContext(
@@ -310,6 +320,45 @@ ORDER BY slot ` + dir + `, tx_index ` + dir + `, id ` + dir
 		return nil, fmt.Errorf("get asset mint burn history: %w", err)
 	}
 	return ret, nil
+}
+
+// GetAssetLatestMintTxWithMetadataLabel implements metadata.MetadataStore.
+// quantity is a signed decimal string, so a mint is a value that is neither
+// negative nor zero.
+func (s *Store) GetAssetLatestMintTxWithMetadataLabel(
+	policyID lcommon.Blake2b224,
+	assetName []byte,
+	label uint64,
+	txn types.Txn,
+) ([]byte, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	var hash []byte
+	err = db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(`
+SELECT amb.tx_hash
+FROM asset_mint_burn AS amb
+JOIN "transaction" AS t ON t.hash = amb.tx_hash
+JOIN transaction_metadata_label AS ml
+  ON ml.transaction_id = t.id AND ml.label = ?
+WHERE amb.policy_id = ? AND amb.name = ?
+  AND amb.quantity NOT LIKE '-%' AND amb.quantity <> '0'
+ORDER BY amb.slot DESC, amb.tx_index DESC, amb.id DESC
+LIMIT 1`),
+		strconv.FormatUint(label, 10),
+		policyID[:],
+		nonNilName(assetName),
+	).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get asset latest mint tx with label: %w", err)
+	}
+	return hash, nil
 }
 
 // CountAssetMintBurnHistory implements metadata.MetadataStore.
