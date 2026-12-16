@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -280,6 +281,20 @@ func startTestServerWithLimit(
 	maxRequestBytes int64,
 ) (*Server, string) {
 	t.Helper()
+	return startTestServerWithQueue(
+		t, newSession, heartbeat, maxRequestBytes, 0, 0,
+	)
+}
+
+func startTestServerWithQueue(
+	t *testing.T,
+	newSession func() session,
+	heartbeat <-chan time.Time,
+	maxRequestBytes int64,
+	maxQueuedRequests int,
+	maxQueuedBytes int64,
+) (*Server, string) {
+	t.Helper()
 	var address string
 	listener := apilistener.NewWithListenerFactory(
 		"Ogmios API", nil, func(network, addr string) (net.Listener, error) {
@@ -297,7 +312,9 @@ func startTestServerWithLimit(
 		newSession: newSession,
 		heartbeat:  heartbeat,
 
-		maxRequestBytes: maxRequestBytes,
+		maxRequestBytes:   maxRequestBytes,
+		maxQueuedRequests: maxQueuedRequests,
+		maxQueuedBytes:    maxQueuedBytes,
 	}
 	require.NoError(t, server.Start(t.Context()))
 	t.Cleanup(func() {
@@ -605,5 +622,124 @@ func TestWebSocketDefaultMessageLimit(t *testing.T) {
 		if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok {
 			require.Equal(t, websocket.CloseMessageTooBig, closeErr.Code)
 		}
+	})
+}
+
+func TestWebSocketQueueLimit(t *testing.T) {
+	t.Parallel()
+	const prefix = `{"jsonrpc":"2.0","method":"test"}`
+	// newServer starts a server whose "test" method blocks until release is
+	// closed, so every request after the first waits in its lane's queue.
+	newServer := func(
+		t *testing.T, maxRequests int, maxBytes int64,
+	) (url string, entered <-chan struct{}, release func()) {
+		t.Helper()
+		enteredCh := make(chan struct{}, 1)
+		releaseCh := make(chan struct{})
+		var once sync.Once
+		release = func() { once.Do(func() { close(releaseCh) }) }
+		t.Cleanup(release)
+		newSession := func() session {
+			return session{methods: map[string]rpcMethod{
+				"test": func(ctx context.Context, _ json.RawMessage) (any, *rpcError) {
+					select {
+					case enteredCh <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseCh:
+					case <-ctx.Done():
+					}
+					return 1, nil
+				},
+			}}
+		}
+		_, url = startTestServerWithQueue(
+			t, newSession, nil, 0, maxRequests, maxBytes,
+		)
+		return url, enteredCh, release
+	}
+	requireShed := func(t *testing.T, conn *websocket.Conn) {
+		t.Helper()
+		_, _, err := conn.ReadMessage()
+		require.Error(t, err)
+		closeErr, ok := errors.AsType[*websocket.CloseError](err)
+		require.True(t, ok, "connection ended without a close frame: %v", err)
+		require.Equal(t, websocket.ClosePolicyViolation, closeErr.Code)
+	}
+
+	t.Run("requests up to the count limit are all answered", func(t *testing.T) {
+		t.Parallel()
+		url, entered, release := newServer(t, 3, 0)
+		conn := dialWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler entered")
+		for range 3 {
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		}
+		release()
+		for range 4 {
+			requireResponse(
+				t, conn, `{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
+			)
+		}
+	})
+
+	t.Run("unset bounds queue every request", func(t *testing.T) {
+		t.Parallel()
+		const queued = 2000
+		url, entered, release := newServer(t, 0, 0)
+		conn := dialWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler entered")
+		for range queued {
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		}
+		release()
+		for range queued + 1 {
+			requireResponse(
+				t, conn, `{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
+			)
+		}
+	})
+
+	t.Run("a request over the count limit closes the connection", func(t *testing.T) {
+		t.Parallel()
+		url, entered, _ := newServer(t, 3, 0)
+		conn := dialWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler entered")
+		for range 4 {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(prefix))
+		}
+		requireShed(t, conn)
+	})
+
+	t.Run("a request larger than the byte limit is held when none wait", func(t *testing.T) {
+		t.Parallel()
+		const large = `{"jsonrpc":"2.0","method":"test"        }`
+		url, entered, release := newServer(t, 0, int64(len(large))-1)
+		conn := dialWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler entered")
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(large)))
+		release()
+		for range 2 {
+			requireResponse(
+				t, conn, `{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
+			)
+		}
+	})
+
+	t.Run("a request over the byte limit closes the connection", func(t *testing.T) {
+		t.Parallel()
+		url, entered, _ := newServer(t, 0, 3*int64(len(prefix)))
+		conn := dialWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler entered")
+		for range 4 {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(prefix))
+		}
+		requireShed(t, conn)
 	})
 }
