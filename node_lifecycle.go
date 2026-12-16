@@ -125,7 +125,7 @@ type namedStop struct {
 func (n *Node) quiesceComponentStops() []namedStop {
 	var stops []namedStop
 	// Services read the ledger, so they stop before it can be closed.
-	if len(n.serviceStops) > 0 {
+	if n.hasNodeServices() {
 		stops = append(stops, namedStop{
 			name: "node services",
 			stop: func() error { n.stopNodeServices(); return nil },

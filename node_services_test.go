@@ -18,9 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,7 +100,7 @@ func TestStartNodeServicesStopsStartedServicesWhenALaterOneFails(
 	require.ErrorContains(t, err, "node service startup failed: no aggregator")
 	assert.Empty(t, started)
 	assert.Equal(t, 1, first.stops)
-	assert.Empty(t, n.serviceStops)
+	assert.False(t, n.hasNodeServices())
 }
 
 func TestStartNodeServicesRequiresLedgerState(t *testing.T) {
@@ -140,6 +143,47 @@ func TestNodeServicesStopWithTheLiveLifecycleQuiesce(t *testing.T) {
 	_, err = n.startNodeServices(t.Context(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, service.starts)
+}
+
+// A stop that outlives a live restore's deadline leaves the service running,
+// so the node must keep it on its drain list: a later shutdown has to wait
+// for it before closing storage the service reads.
+func TestNodeServiceStillDrainingAfterDeadlineStaysTracked(t *testing.T) {
+	t.Parallel()
+	n := newStartupCleanupProducerNode(t)
+	release := make(chan struct{})
+	stopping := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseStop := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseStop()
+	WithNodeService(func(
+		context.Context, NodeServiceEnv,
+	) (func(), error) {
+		return func() {
+			close(stopping)
+			<-release
+		}, nil
+	})(&n.config)
+	_, err := n.startNodeServices(t.Context(), nil)
+	require.NoError(t, err)
+
+	stops := n.quiesceComponentStops()
+	require.Equal(t, "node services", stops[0].name)
+	err = stopWithDeadline(0, stops[0].name, stops[0].stop)
+	require.ErrorIs(t, err, errStorageDrainUnconfirmed)
+	testutil.RequireReceive(t, stopping, 10*time.Second, "service stop begins")
+
+	stillTracked := n.quiesceComponentStops()
+	require.NotEmpty(t, stillTracked, "the unfinished stop must stay tracked")
+	require.Equal(t, "node services", stillTracked[0].name)
+
+	releaseStop()
+	testutil.WaitForCondition(
+		t,
+		func() bool { return len(n.quiesceComponentStops()) == 0 },
+		10*time.Second,
+		"service stop completes and is forgotten",
+	)
 }
 
 type fakeElectingStake struct {

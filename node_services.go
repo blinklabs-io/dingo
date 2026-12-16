@@ -53,7 +53,8 @@ type NodeServiceEnv struct {
 // stop function runs first at shutdown. It is supplied from outside this
 // package because the component's own package depends on it.
 //
-// The returned stop function must wait for the service to finish; it may be
+// The returned stop function must wait for the service to finish and may be
+// called again, concurrently, when an earlier call has not returned; it may be
 // nil when there is nothing to stop.
 type NodeService func(ctx context.Context, env NodeServiceEnv) (stop func(), err error)
 
@@ -97,20 +98,44 @@ func (n *Node) startNodeServices(
 			return started, fmt.Errorf("node service startup failed: %w", err)
 		}
 		if stop != nil {
+			n.serviceStopsMu.Lock()
 			n.serviceStops = append(n.serviceStops, stop)
+			n.serviceStopsMu.Unlock()
 		}
 	}
 	return append(started, n.stopNodeServices), nil
 }
 
-// stopNodeServices stops the running services, last started first. It is a
-// no-op when none are running.
+// stopNodeServices stops the running services, last started first. A
+// service stays on the node's list until its stop has returned, so a stop
+// that outlives a caller's deadline is still seen as running; a repeated call
+// waits for it again. It is a no-op when none are running.
 func (n *Node) stopNodeServices() {
-	stops := n.serviceStops
-	n.serviceStops = nil
-	for _, stop := range slices.Backward(stops) {
+	for {
+		n.serviceStopsMu.Lock()
+		depth := len(n.serviceStops)
+		if depth == 0 {
+			n.serviceStopsMu.Unlock()
+			return
+		}
+		stop := n.serviceStops[depth-1]
+		n.serviceStopsMu.Unlock()
+
 		stop()
+
+		n.serviceStopsMu.Lock()
+		if len(n.serviceStops) == depth {
+			n.serviceStops = n.serviceStops[:depth-1]
+		}
+		n.serviceStopsMu.Unlock()
 	}
+}
+
+// hasNodeServices reports whether any service is still running.
+func (n *Node) hasNodeServices() bool {
+	n.serviceStopsMu.Lock()
+	defer n.serviceStopsMu.Unlock()
+	return len(n.serviceStops) > 0
 }
 
 // electingStakeReader is the part of the ledger state ledgerPoolStakes reads.
