@@ -99,3 +99,61 @@ func TestProviderRejectsNegativeMaxRequestBytes(t *testing.T) {
 
 	require.ErrorContains(t, err, "plugins.api.ogmios.config.maxRequestBytes")
 }
+
+func TestProviderQueueBounds(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		config       map[string]any
+		wantRequests int
+		wantBytes    int64
+	}{
+		{"default is unlimited", nil, 0, 0},
+		{"explicit values", map[string]any{
+			"maxQueuedRequests": 16,
+			"maxQueuedBytes":    4096,
+		}, 16, 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := plugin.NewHost()
+			require.NoError(t, RegisterProvider(host))
+			t.Cleanup(func() {
+				require.NoError(t, host.Stop(context.Background()))
+			})
+
+			srv, err := plugin.Resolve[*Server](
+				t.Context(), host, plugin.CapabilityAPIOgmios, "builtin",
+				tc.config, ProviderDependencies{Host: "127.0.0.1"},
+			)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRequests, srv.maxQueuedRequests)
+			require.Equal(t, tc.wantBytes, srv.maxQueuedBytes)
+		})
+	}
+}
+
+func TestProviderRejectsNegativeQueueBounds(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{"maxQueuedRequests", "maxQueuedBytes"} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			host := plugin.NewHost()
+			require.NoError(t, RegisterProvider(host))
+			t.Cleanup(func() {
+				require.NoError(t, host.Stop(context.Background()))
+			})
+
+			_, err := plugin.Resolve[*Server](
+				t.Context(), host, plugin.CapabilityAPIOgmios, "builtin",
+				map[string]any{key: -1},
+				ProviderDependencies{Host: "127.0.0.1"},
+			)
+
+			require.ErrorContains(t, err, "plugins.api.ogmios.config."+key)
+		})
+	}
+}

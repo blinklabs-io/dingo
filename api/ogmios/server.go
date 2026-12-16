@@ -43,6 +43,10 @@ type Server struct {
 	// WebSocket message. Zero or less is unlimited; the provider default is
 	// DefaultMaxRequestBytes.
 	maxRequestBytes int64
+	// maxQueuedRequests and maxQueuedBytes bound the requests a WebSocket
+	// connection queues for one protocol worker. Zero is unlimited.
+	maxQueuedRequests int
+	maxQueuedBytes    int64
 }
 
 // Start binds the API socket and starts serving on the listener.
@@ -60,6 +64,9 @@ func (s *Server) Start(ctx context.Context) error {
 		newSession:      s.newSession,
 		heartbeat:       s.heartbeat,
 		maxRequestBytes: s.maxRequestBytes,
+
+		maxQueuedRequests: s.maxQueuedRequests,
+		maxQueuedBytes:    s.maxQueuedBytes,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", transport.serve)
@@ -102,6 +109,9 @@ type transport struct {
 	heartbeat  <-chan time.Time
 	// maxRequestBytes is Server.maxRequestBytes.
 	maxRequestBytes int64
+	// maxQueuedRequests and maxQueuedBytes are the Server fields.
+	maxQueuedRequests int
+	maxQueuedBytes    int64
 
 	mu      sync.Mutex
 	active  int

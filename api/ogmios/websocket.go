@@ -149,11 +149,27 @@ func (t *transport) runWebSocket(
 			protocol := s.protocols[method]
 			inbox := lanes[protocol]
 			if inbox == nil {
-				inbox = &requestQueue{ready: sync.NewCond(&sync.Mutex{})}
+				inbox = &requestQueue{
+					ready:       sync.NewCond(&sync.Mutex{}),
+					maxRequests: t.maxQueuedRequests,
+					maxBytes:    t.maxQueuedBytes,
+				}
 				lanes[protocol] = inbox
 				workers.Go(func() { serveLane(inbox) })
 			}
-			inbox.push(body)
+			if !inbox.push(body) {
+				// Shed the peer rather than stall the reader: a blocked
+				// reader stops observing disconnects and pongs, and cannot
+				// read the other protocol's request a waiting one needs.
+				_ = conn.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(
+						websocket.ClosePolicyViolation, "request queue full",
+					),
+					time.Now().Add(time.Second),
+				)
+				return
+			}
 		}
 	}()
 	pingDone := make(chan struct{})
@@ -193,18 +209,30 @@ func (t *transport) runWebSocket(
 }
 
 // requestQueue holds one protocol's requests for its worker, which takes
-// them in arrival order.
+// them in arrival order. It holds at most maxRequests requests and maxBytes
+// bytes of them; a bound of zero is unlimited.
 type requestQueue struct {
-	ready  *sync.Cond
-	fifo   [][]byte
-	closed bool
+	ready       *sync.Cond
+	fifo        [][]byte
+	queuedBytes int64
+	maxRequests int
+	maxBytes    int64
+	closed      bool
 }
 
-func (q *requestQueue) push(body []byte) {
+// push queues body and reports whether it fit within the bounds. A refused
+// body is not queued.
+func (q *requestQueue) push(body []byte) bool {
 	q.ready.L.Lock()
 	defer q.ready.L.Unlock()
+	if (q.maxRequests > 0 && len(q.fifo) >= q.maxRequests) ||
+		(q.maxBytes > 0 && q.queuedBytes+int64(len(body)) > q.maxBytes) {
+		return false
+	}
 	q.fifo = append(q.fifo, body)
+	q.queuedBytes += int64(len(body))
 	q.ready.Signal()
+	return true
 }
 
 func (q *requestQueue) pop() ([]byte, bool) {
@@ -217,6 +245,7 @@ func (q *requestQueue) pop() ([]byte, bool) {
 		return nil, false
 	}
 	body := q.fifo[0]
+	q.queuedBytes -= int64(len(body))
 	q.fifo[0] = nil
 	q.fifo = q.fifo[1:]
 	if len(q.fifo) == 0 {
@@ -230,5 +259,6 @@ func (q *requestQueue) close() {
 	defer q.ready.L.Unlock()
 	q.closed = true
 	q.fifo = nil
+	q.queuedBytes = 0
 	q.ready.Signal()
 }
