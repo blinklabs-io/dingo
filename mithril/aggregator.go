@@ -89,7 +89,7 @@ type AggregatorConfig struct {
 	// must hold before the signer set can be closed. Zero selects
 	// the default, exactly 2/3; any other value must be in
 	// (0, 1]. A non-zero value is taken as the exact binary value of the
-	// float64, so 0.9 is a hair under nine tenths; only the default is an
+	// float64, so 0.9 is a hair over nine tenths; only the default is an
 	// exact rational.
 	CloseStakeFraction float64
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
