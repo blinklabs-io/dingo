@@ -16,10 +16,12 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -810,4 +812,118 @@ func TestGetUtxoEvents_EndBlockHashNotFound(t *testing.T) {
 		EndBlockHash: hashForByte(9),
 	})
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
+// TestGetUtxoEvents_StaleStartPositionHashRejected verifies a cursor whose
+// block hash no longer resolves to its block number (the block was replaced
+// at the same height) is refused instead of being paged by number alone,
+// which would skip the replacement chain's events at or before tx_index.
+func TestGetUtxoEvents_StaleStartPositionHashRejected(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	// Replacement block 5 (hash 2) holds an event at tx index 0, which a
+	// cursor at (5, tx 1) from the replaced block (hash 1) would skip.
+	require.NoError(
+		t,
+		store.CreateMidnightAssetCreate(nil, &models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(7),
+			OutputIndex: 0,
+			BlockNumber: 5,
+			BlockHash:   hashForByte(2),
+			TxIndex:     0,
+		}),
+	)
+	canonical := map[string]uint64{string(hashForByte(2)): 5}
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			n, ok := canonical[string(hash)]
+			return n, ok, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+
+	// A cursor on the canonical block is still accepted.
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(2),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.NoError(t, err)
+	require.Empty(t, resp.GetEvents())
+}
+
+// TestGetUtxoEvents_StartPositionHashCheckedAfterRead verifies the cursor's
+// hash is checked after the page is read, not before. A rollback that lands
+// between an early check and the read would page the replacement chain by
+// number alone, skipping its events at or before the cursor's tx index.
+func TestGetUtxoEvents_StartPositionHashCheckedAfterRead(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	var once sync.Once
+	var replaceErr error
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(context.Context, []byte) (uint64, bool, error) {
+			// The cursor's block is canonical when resolved; the
+			// replacement of block 5, with events at tx 0 and tx 3, is
+			// indexed straight after.
+			once.Do(func() {
+				for i, txIndex := range []uint32{0, 3} {
+					replaceErr = errors.Join(
+						replaceErr,
+						store.CreateMidnightAssetCreate(
+							nil,
+							&models.MidnightAssetCreate{
+								Address:     []byte{0x01},
+								Quantity:    1,
+								TxHash:      hashForByte(byte(10 + i)),
+								OutputIndex: 0,
+								BlockNumber: 5,
+								BlockHash:   hashForByte(2),
+								TxIndex:     txIndex,
+							},
+						),
+					)
+				}
+			})
+			return 5, true, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.NoError(t, replaceErr)
+	require.NoError(t, err)
+	require.Empty(
+		t,
+		resp.GetEvents(),
+		"the page holds replacement-chain events read past a cursor checked against the replaced chain",
+	)
 }

@@ -6572,7 +6572,15 @@ cutting between them would silently drop the remainder. `end_block_hash` is
 resolved to a block number via the handler's configured block-hash resolver
 (`node.go` wires `database.BlockByHash`), not by scanning the fetched event
 rows, so the boundary is honored even when the target block carries no
-Midnight events of its own. Both `utxo_capacity` and `tx_capacity` default to
+Midnight events of its own. The same resolver checks a `start_position` that
+carries a `block_hash`: the `Find*From` methods page by
+`(block_number, tx_index)` alone, so a cursor from a block a rollback
+replaced at the same height would skip the replacement's earlier events. The
+handler resolves the hash after the four reads and fails the request with
+`FailedPrecondition` when the hash is not found or resolves to a different
+block number; resolving after the reads means a rollback that lands during the
+request cannot be missed, since the IndexerDB applies a rollback only after the
+chain has. Both `utxo_capacity` and `tx_capacity` default to
 a bounded page size when omitted (proto3 zero value) and are clamped to a
 maximum, rather than being forwarded to the store as an unbounded scan.
 

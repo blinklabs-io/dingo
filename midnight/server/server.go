@@ -127,8 +127,10 @@ type Config struct {
 	// canceled or timed-out request stops promptly.
 	// It backs GetUtxoEvents' end_block_hash boundary so that boundary is
 	// honored even when the target block has no Midnight events of its
-	// own (found=false for an unknown hash, not an error). Nil causes
-	// GetUtxoEvents to fail requests that set end_block_hash.
+	// own (found=false for an unknown hash, not an error), and rejects a
+	// start_position whose block_hash no longer resolves to its block
+	// number. Nil causes GetUtxoEvents to fail requests that set
+	// end_block_hash and leaves start_position.block_hash unchecked.
 	BlockNumberByHash func(ctx context.Context, hash []byte) (blockNumber uint64, found bool, err error)
 	// Host and Port are the gRPC listen address. Defaults to 127.0.0.1:50051.
 	Host string

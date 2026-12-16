@@ -348,6 +348,27 @@ func (s *service) GetUtxoEvents(
 		return nil, s.internalError("query deregistrations", err)
 	}
 
+	// The queries page by (block number, tx index) alone. A cursor from a
+	// block since replaced at the same height would skip the replacement
+	// chain's events at or before its tx index, so the cursor's hash must
+	// still resolve to its block number. The check runs after the reads:
+	// the IndexerDB applies a rollback only after the chain has, so a hash
+	// still canonical now means the reads above predate any replacement.
+	// Without a configured resolver the hash cannot be checked.
+	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 &&
+		s.blockNumberByHash != nil {
+		n, found, err := s.blockNumberByHash(ctx, hash)
+		if err != nil {
+			return nil, s.internalError("resolve start_position block", err)
+		}
+		if !found || n != startBlock {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"start_position block is not on the current chain",
+			)
+		}
+	}
+
 	items := make(
 		[]utxoEventMergeItem,
 		0,
