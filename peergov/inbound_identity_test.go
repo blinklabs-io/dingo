@@ -15,11 +15,13 @@
 package peergov
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -626,4 +628,92 @@ func TestInboundFromReresolvedTopologyNameKeepsTopologyIdentity(t *testing.T) {
 			))
 		})
 	}
+}
+
+// The topology re-resolution runs on the serial inbound event handler. A name
+// whose lookup hangs must cost that handler one lookup deadline per negative
+// cache period, not one per inbound arrival, and a governor that is shutting
+// down must not wait for the lookup at all.
+func TestInboundReresolveHungTopologyNameDoesNotStallEveryArrival(t *testing.T) {
+	newGovernor := func(t *testing.T) *PeerGovernor {
+		t.Helper()
+		pg := NewPeerGovernor(PeerGovernorConfig{
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			PromRegistry:    prometheus.NewRegistry(),
+			InboundCooldown: 5 * time.Minute,
+			DenyDuration:    time.Minute,
+		})
+		seedTopologyPeer(
+			pg, "relay.topology.test:3001", "44.0.0.1:3001",
+			"local-root-0", PeerSourceTopologyLocalRoot,
+		)
+		return pg
+	}
+	handled := func(pg *PeerGovernor, remote string) <-chan struct{} {
+		done := make(chan struct{})
+		evt := inboundArrival(t, remote)
+		go func() {
+			defer close(done)
+			pg.handleInboundConnectionEvent(evt)
+		}()
+		return done
+	}
+	requireDone := func(t *testing.T, done <-chan struct{}, msg string) {
+		t.Helper()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal(msg)
+		}
+	}
+
+	t.Run("failed lookup is negatively cached", func(t *testing.T) {
+		testPeerDNSWithClock(t, func(t *testing.T) {
+			started := blockPeerDNS(t)
+			pg := newGovernor(t)
+
+			first := handled(pg, "44.0.0.5:3001")
+			<-started
+			time.Sleep(dialDNSResolveTimeout)
+			requireDone(t, first, "the first lookup must end at its deadline")
+
+			second := handled(pg, "44.0.0.6:3001")
+			requireDone(t, second,
+				"a name that just failed to resolve must not be looked up again")
+		})
+	})
+
+	t.Run("fast lookup failure is retried on the next arrival", func(t *testing.T) {
+		dns := usePeerDNS(t)
+		pg := newGovernor(t)
+
+		// No record yet: the name fails to resolve without hanging.
+		<-handled(pg, "44.0.0.2:3001")
+		dns.setAddresses("relay.topology.test", net.ParseIP("44.0.0.2"))
+		<-handled(pg, "44.0.0.2:3001")
+
+		peers := pg.GetPeers()
+		require.NotEmpty(t, peers)
+		assert.Equal(t, "local-root-0", peers[0].InboundTopologyMatch,
+			"a name that briefly failed to resolve must still be matched")
+	})
+
+	t.Run("shutdown cancels the lookup", func(t *testing.T) {
+		testPeerDNSWithClock(t, func(t *testing.T) {
+			started := blockPeerDNS(t)
+			pg := newGovernor(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			pg.mu.Lock()
+			pg.ctx = ctx
+			pg.mu.Unlock()
+
+			done := handled(pg, "44.0.0.5:3001")
+			<-started
+			cancel()
+			requireDone(t, done, "a stopping governor must not wait for DNS")
+			assert.False(t, pg.negativeDNSCached("relay.topology.test"),
+				"a canceled lookup says nothing about the name")
+		})
+	})
 }

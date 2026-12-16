@@ -20,6 +20,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1029,7 +1030,10 @@ func (p *PeerGovernor) resolveInboundIdentityRebound(
 // configured by DNS name on the remote port and whose name now resolves to the
 // remote IP, though its load-time resolution did not match. The match is as
 // exact as a static one: same IP and same port. Lookups run concurrently
-// under one dialDNSResolveTimeout and never under p.mu.
+// under one dialDNSResolveTimeout and never under p.mu. This runs on the
+// serial inbound event handler, so a name whose lookup hung to the deadline
+// is skipped until its negative-cache entry expires, and a governor shutdown
+// ends the lookups.
 func (p *PeerGovernor) topologyNamesResolvingTo(
 	remoteAddr, normalizedRemoteAddr string,
 ) map[string]struct{} {
@@ -1058,26 +1062,37 @@ func (p *PeerGovernor) topologyNamesResolvingTo(
 			continue
 		}
 		seen[peer.Address] = struct{}{}
-		candidates = append(candidates, candidate{peer.Address, host})
+		candidates = append(
+			candidates,
+			candidate{peer.Address, strings.ToLower(host)},
+		)
 	}
+	parent := p.ctx
 	p.mu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	candidates = slices.DeleteFunc(candidates, func(c candidate) bool {
+		return p.negativeDNSCached(c.host)
+	})
 	if len(candidates) == 0 {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		dialDNSResolveTimeout,
-	)
+	ctx, cancel := context.WithTimeout(parent, dialDNSResolveTimeout)
 	defer cancel()
 	matches := make([]bool, len(candidates))
 	var wg sync.WaitGroup
 	for i, c := range candidates {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ips, err := lookupIPAddr(ctx, c.host)
-			if err != nil {
+			if err != nil || len(ips) == 0 {
+				// Only a lookup that hung to its own deadline is cached: a
+				// fast failure costs the handler nothing and may be a record
+				// mid-update, and a shutdown says nothing about the name.
+				if ctx.Err() != nil && parent.Err() == nil {
+					p.recordNegativeDNS(c.host)
+				}
 				return
 			}
 			for _, ip := range ips {
@@ -1088,7 +1103,7 @@ func (p *PeerGovernor) topologyNamesResolvingTo(
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	var rebound map[string]struct{}
