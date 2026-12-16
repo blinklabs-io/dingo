@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1249,4 +1250,44 @@ func TestNewAggregatorRestoresSealedSetBelowThreshold(t *testing.T) {
 	status, pc := f.pending()
 	require.Equal(t, http.StatusOK, status)
 	require.Len(t, pc.Signers, 1)
+}
+
+// TestAggregatorCloseRefusesStateTooLargeToRestore pins that a signer set whose
+// persisted state could not be decoded on the next start is refused before
+// anything is written.
+//
+// Not t.Parallel: it lowers the package-level maxAggregatorStateBytes, which
+// parallel aggregator tests read.
+func TestAggregatorCloseRefusesStateTooLargeToRestore(t *testing.T) {
+	prev := maxAggregatorStateBytes
+	maxAggregatorStateBytes = 1500
+	t.Cleanup(func() { maxAggregatorStateBytes = prev })
+
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 300
+	f.start()
+	f.newSnapshot(2)
+	f.registerAll([]*testSTMSigner{
+		newTestSTMSigner(1, 100), newTestSTMSigner(2, 100),
+		newTestSTMSigner(3, 100),
+	})
+
+	code, body := f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+	require.Contains(t, body, "byte limit")
+
+	_, err := f.store.Open(context.Background(), aggregatorStateKey)
+	require.ErrorIs(t, err, ErrArtifactNotFound,
+		"a refused close must not persist the state")
+	certs, err := filepath.Glob(
+		filepath.Join(f.dir, certificatesPrefix, "*"),
+	)
+	require.NoError(t, err)
+	require.Empty(t, certs, "a refused close must not persist a genesis")
+
+	f.start() // must not fail decoding a state sealed past the limit
+
+	code, body = f.register(newTestSTMSigner(4, 100))
+	require.Equal(t, http.StatusCreated, code,
+		"a refused close must leave registration open: %s", body)
 }

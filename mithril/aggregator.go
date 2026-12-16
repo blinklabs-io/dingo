@@ -34,6 +34,15 @@ import (
 	"time"
 )
 
+// maxAggregatorStateBytes bounds the persisted aggregator state, on both the
+// write that seals a signer set and the read that restores it. A persisted
+// signer is about 600 bytes (a party id of up to 64 characters, a 192-hex
+// verification key, a 192-hex proof of possession and the stake), so 16 MiB
+// holds roughly 28,000 signers, several times a mainnet roster. Writing and
+// reading must share one bound: a state sealed past it could not be decoded on
+// the next start. A variable so tests can lower it.
+var maxAggregatorStateBytes int64 = 16 << 20
+
 const (
 	aggregatorStateKey      = "aggregator.json"
 	certificateVersion      = "0.1.0"
@@ -387,7 +396,9 @@ func getJSON(
 		return false, err
 	}
 	defer r.Close()
-	if err := json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(v); err != nil {
+	if err := json.NewDecoder(
+		io.LimitReader(r, maxAggregatorStateBytes),
+	).Decode(v); err != nil {
 		return false, fmt.Errorf("decoding %s: %w", key, err)
 	}
 	return true, nil
@@ -734,10 +745,6 @@ func (a *Aggregator) seal(ctx context.Context) error {
 		a.sealed = nil
 		return err
 	}
-	if err := putJSON(ctx, a.cfg.Store, certificateKey(genesis.Hash), genesis); err != nil {
-		a.sealed = nil
-		return err
-	}
 	signers := make([]persistedSigner, len(a.sealed.ordered))
 	for i, s := range a.sealed.ordered {
 		signers[i] = persistedSigner{
@@ -755,7 +762,31 @@ func (a *Aggregator) seal(ctx context.Context) error {
 		GenesisCreatedAt:    genesis.Metadata.SealedAt,
 		LastCertificateHash: genesis.Hash,
 	}
-	if err := putJSON(ctx, a.cfg.Store, aggregatorStateKey, state); err != nil {
+	// The size is checked before anything is written: a state past the
+	// restore bound would commit and then keep the aggregator from starting.
+	// Certifying rewrites the state with only LastCertificateHash changed, a
+	// fixed-length hash, so every later write is the same size.
+	stateData, err := json.Marshal(state)
+	if err != nil {
+		a.sealed = nil
+		return fmt.Errorf("encoding %s: %w", aggregatorStateKey, err)
+	}
+	if int64(len(stateData)) > maxAggregatorStateBytes {
+		a.sealed = nil
+		// 409: the operator must shrink the stake distribution, and
+		// registration stays open meanwhile.
+		return conflict(fmt.Sprintf(
+			"signer set encodes to %d bytes, over the %d byte limit",
+			len(stateData), maxAggregatorStateBytes,
+		))
+	}
+	if err := putJSON(ctx, a.cfg.Store, certificateKey(genesis.Hash), genesis); err != nil {
+		a.sealed = nil
+		return err
+	}
+	if err := a.cfg.Store.Put(
+		ctx, aggregatorStateKey, bytes.NewReader(stateData),
+	); err != nil {
 		a.sealed = nil
 		return err
 	}
