@@ -57,7 +57,13 @@ type storageFeatureBackfill struct {
 	txFloor      atomic.Uint64
 	datumGen     atomic.Uint64
 	txGen        atomic.Uint64
-	expiryMu     sync.RWMutex
+	// datumFloorRaises and txFloorRaises count the floors history expiry
+	// raised under expiryMu. They are kept apart from the generations: a
+	// raised floor leaves every indexed row valid, so it must not discard a
+	// pass or a read the way a rollback does.
+	datumFloorRaises atomic.Uint64
+	txFloorRaises    atomic.Uint64
+	expiryMu         sync.RWMutex
 
 	mu       sync.Mutex
 	stopOnce sync.Once
@@ -335,7 +341,7 @@ func (m *storageFeatureBackfill) datumReadGeneration() (uint64, bool) {
 	return m.datumGen.Load(), m.datumReady.Load() && !m.stopping
 }
 
-// generation changes when a feature loses readiness or advances its floor.
+// generation changes when a feature loses readiness.
 func (m *storageFeatureBackfill) generation(
 	feature plugin.StorageFeature,
 ) uint64 {
@@ -364,10 +370,8 @@ func (m *storageFeatureBackfill) publishResult(
 	generation uint64,
 	err error,
 ) bool {
-	// Floor advances change the generation under expiryMu. Rollback and
-	// reset invalidation change it under mu, which also guards readiness.
-	m.expiryMu.RLock()
-	defer m.expiryMu.RUnlock()
+	// Rollback and reset invalidation change the generation under mu, which
+	// also guards readiness.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if errors.Is(err, errStorageFeatureBackfillReset) ||
@@ -619,9 +623,7 @@ func (m *storageFeatureBackfill) expireDatumBlock(
 			return fmt.Errorf("expire datum-index block: %w", err)
 		}
 		m.datumFloor.Store(next)
-		// A pass in flight holds the earlier floor; restarting it reads the
-		// raised one before it writes progress again.
-		m.datumGen.Add(1)
+		m.datumFloorRaises.Add(1)
 		return nil
 	}
 	m.invalidate(plugin.StorageFeatureDatumIndex)
@@ -662,7 +664,7 @@ func (m *storageFeatureBackfill) expireTxBlock(
 		}
 		if !beforeFloor {
 			m.txFloor.Store(next)
-			m.txGen.Add(1)
+			m.txFloorRaises.Add(1)
 		}
 		return nil
 	}
@@ -673,6 +675,22 @@ func (m *storageFeatureBackfill) expireTxBlock(
 	m.txFloor.Store(0)
 	m.setTip(plugin.StorageFeatureTxHistoryBackfill, ocommon.Point{}, 0)
 	return nil
+}
+
+// adoptRaisedFloor moves a pass to the floor history expiry raised since the
+// pass last looked, so the progress the pass writes next cannot lower the
+// floor back onto an expired block. The caller holds expiryMu for reading,
+// which orders the read after the raise that stored the floor.
+func adoptRaisedFloor(
+	floor *uint64,
+	seen *uint64,
+	raises *atomic.Uint64,
+	raised *atomic.Uint64,
+) {
+	if current := raises.Load(); current != *seen {
+		*seen = current
+		*floor = raised.Load()
+	}
 }
 
 func (n *Node) stopStorageFeatureBackfill(ctx context.Context) error {
@@ -736,6 +754,7 @@ func (m *storageFeatureBackfill) backfillDatums(ctx context.Context) error {
 		m.expiryMu.RUnlock()
 		return errStorageFeatureBackfillReset
 	}
+	raises := m.datumFloorRaises.Load()
 	var err error
 	cp, err = db.Metadata().GetBackfillCheckpoint(datumIndexBackfillPhase, nil)
 	if err == nil {
@@ -746,7 +765,7 @@ func (m *storageFeatureBackfill) backfillDatums(ctx context.Context) error {
 		return fmt.Errorf("load datum-index progress: %w", err)
 	}
 	if empty {
-		return m.finishDatumBackfill(ctx, cp, floor, generation)
+		return m.finishDatumBackfill(ctx, cp, floor, raises, generation)
 	}
 	floorSet := cp != nil && cp.LastIndexID != nil
 	endSlot := m.node.ledgerState.Tip().Point.Slot
@@ -762,7 +781,7 @@ func (m *storageFeatureBackfill) backfillDatums(ctx context.Context) error {
 	defer iterator.Close()
 	for {
 		done, err := m.backfillDatumStep(
-			ctx, iterator, &cp, &floor, &floorSet, generation,
+			ctx, iterator, &cp, &floor, &floorSet, &raises, generation,
 		)
 		if err != nil {
 			return err
@@ -771,7 +790,7 @@ func (m *storageFeatureBackfill) backfillDatums(ctx context.Context) error {
 			break
 		}
 	}
-	return m.finishDatumBackfill(ctx, cp, floor, generation)
+	return m.finishDatumBackfill(ctx, cp, floor, raises, generation)
 }
 
 func (m *storageFeatureBackfill) backfillDatumStep(
@@ -780,6 +799,7 @@ func (m *storageFeatureBackfill) backfillDatumStep(
 	cp **models.BackfillCheckpoint,
 	floor *uint64,
 	floorSet *bool,
+	raises *uint64,
 	generation uint64,
 ) (bool, error) {
 	m.expiryMu.RLock()
@@ -787,6 +807,7 @@ func (m *storageFeatureBackfill) backfillDatumStep(
 	if generation != m.datumGen.Load() {
 		return false, errStorageFeatureBackfillReset
 	}
+	adoptRaisedFloor(floor, raises, &m.datumFloorRaises, &m.datumFloor)
 	raw, err := iterator.NextRaw()
 	if err != nil {
 		return false, fmt.Errorf("iterate datum-index blocks: %w", err)
@@ -851,6 +872,7 @@ func (m *storageFeatureBackfill) finishDatumBackfill(
 	ctx context.Context,
 	cp *models.BackfillCheckpoint,
 	floor uint64,
+	raises uint64,
 	generation uint64,
 ) error {
 	m.expiryMu.RLock()
@@ -858,6 +880,7 @@ func (m *storageFeatureBackfill) finishDatumBackfill(
 	if generation != m.datumGen.Load() {
 		return errStorageFeatureBackfillReset
 	}
+	adoptRaisedFloor(&floor, &raises, &m.datumFloorRaises, &m.datumFloor)
 	if cp == nil {
 		cp = &models.BackfillCheckpoint{
 			Phase:     datumIndexBackfillPhase,
@@ -1078,6 +1101,7 @@ func (m *storageFeatureBackfill) backfillTransactions(
 		m.expiryMu.RUnlock()
 		return errStorageFeatureBackfillReset
 	}
+	raises := m.txFloorRaises.Load()
 	progress, err := m.node.utxoSet.TxIndexBackfillProgress()
 	if err == nil {
 		start, previous, floor, empty, err = m.txResume(ctx, progress)
@@ -1090,6 +1114,7 @@ func (m *storageFeatureBackfill) backfillTransactions(
 		return m.finishTransactionBackfill(
 			progress,
 			floor,
+			raises,
 			generation,
 			started,
 			bytesBefore,
@@ -1117,6 +1142,7 @@ func (m *storageFeatureBackfill) backfillTransactions(
 			&progress,
 			&floor,
 			&floorSet,
+			&raises,
 			wasComplete,
 			generation,
 			&blocksScanned,
@@ -1132,6 +1158,7 @@ func (m *storageFeatureBackfill) backfillTransactions(
 	return m.finishTransactionBackfill(
 		progress,
 		floor,
+		raises,
 		generation,
 		started,
 		bytesBefore,
@@ -1146,6 +1173,7 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 	progress **ledger.TxIndexBackfillProgress,
 	floor *uint64,
 	floorSet *bool,
+	raises *uint64,
 	wasComplete bool,
 	generation uint64,
 	blocksScanned *uint64,
@@ -1156,6 +1184,7 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 	if generation != m.txGen.Load() {
 		return false, errStorageFeatureBackfillReset
 	}
+	adoptRaisedFloor(floor, raises, &m.txFloorRaises, &m.txFloor)
 	// The guard is read before the block so that a rollback after it, which
 	// can take the block off the chain, makes the merge refuse its rows.
 	guard, err := m.node.utxoSet.TxIndexBackfillGuard()
@@ -1293,6 +1322,7 @@ func (m *storageFeatureBackfill) unindexedTxBackfillEntries(
 func (m *storageFeatureBackfill) finishTransactionBackfill(
 	progress *ledger.TxIndexBackfillProgress,
 	floor uint64,
+	raises uint64,
 	generation uint64,
 	started time.Time,
 	bytesBefore int64,
@@ -1304,6 +1334,7 @@ func (m *storageFeatureBackfill) finishTransactionBackfill(
 	if generation != m.txGen.Load() {
 		return errStorageFeatureBackfillReset
 	}
+	adoptRaisedFloor(&floor, &raises, &m.txFloorRaises, &m.txFloor)
 	if progress == nil || progress.Lineage == nil {
 		m.txFloor.Store(0)
 		m.setTip(plugin.StorageFeatureTxHistoryBackfill, ocommon.Point{}, 0)

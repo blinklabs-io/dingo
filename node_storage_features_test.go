@@ -477,6 +477,7 @@ func TestTransactionHistoryBackfillFinishesEmptyResetProgress(t *testing.T) {
 		&ledger.TxIndexBackfillProgress{},
 		0,
 		0,
+		0,
 		time.Now(),
 		set.DataBytes(),
 		0,
@@ -965,12 +966,13 @@ func newBackfillStepFixture(t *testing.T) (
 		progress            *ledger.TxIndexBackfillProgress
 		floor               uint64
 		floorSet            bool
+		raises              uint64
 		blocksScanned       uint64
 		transactionsIndexed uint64
 	)
 	step := func() (bool, error) {
 		return worker.backfillTransactionStep(
-			t.Context(), iterator, &progress, &floor, &floorSet,
+			t.Context(), iterator, &progress, &floor, &floorSet, &raises,
 			false, worker.txGen.Load(), &blocksScanned, &transactionsIndexed,
 		)
 	}

@@ -5731,6 +5731,9 @@ Each feature has its own readiness state. Enabling a feature on an existing
 database starts or resumes its background fill; disabling it stops writes and
 prevents stale feature rows from being read. Completion means complete from
 the recorded retained-history floor, which is logged as `earliest_slot`.
+Raising that floor leaves every indexed row valid, so it neither withdraws
+readiness nor discards a fill or a read in progress: a running fill adopts the
+raised floor before it writes progress again. Only a rollback or a reset does.
 
 ## Retained API closure UTxO batches
 
