@@ -469,6 +469,43 @@ func TestLeiosAnnouncementOCINStalenessPreKChainHasZeroBaseline(
 	require.Equal(t, LeiosAnnouncementFreshOCIN, got)
 }
 
+// An issuer's absence is a zero baseline only when the counter read answers.
+// A read that cannot be answered, such as a database restored before its
+// counter map was persisted, is an error and not an unknown counter, so the
+// announcement is neither fresh nor stale.
+func TestLeiosAnnouncementOCINStalenessPropagatesCounterReadFailure(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	cm, err := chain.NewManager(context.Background(), nil, nil)
+	require.NoError(t, err)
+	addLeiosOCINChainBlocks(t, cm.PrimaryChain(), 5)
+
+	cfg := newTestShelleyGenesisCfg(t)
+	cfg.ShelleyGenesis().SecurityParam = 2
+	ls := &LedgerState{
+		db:         db,
+		chain:      cm.PrimaryChain(),
+		currentEra: eras.DijkstraEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
+	}
+	fxAttachLedgerDB(t, ls)
+	ls.ldb = &blindStore{
+		LedgerDB: ls.ledgerDB(),
+		denied: map[string]bool{
+			"LatestPoolOpCertSequenceAtOrBefore": true,
+		},
+	}
+	var issuer lcommon.IssuerVkey
+	issuer[0] = 0xD4
+
+	_, err = ls.leiosAnnouncementOCINStaleness(leiosOCINHeader(issuer, 0))
+	require.ErrorIs(t, err, errStoreReadDenied)
+	require.ErrorContains(t, err, "read immutable-tip opcert counter")
+}
+
 func TestValidateLeiosAnnouncementHeaderRunsCryptoBeforeOCINClassification(
 	t *testing.T,
 ) {
