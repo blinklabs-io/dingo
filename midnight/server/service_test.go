@@ -488,6 +488,98 @@ func TestGetEpochCandidates_CandidatesAndStakeDistribution(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
+// TestGetEpochCandidates_WaitsForIndexedStakeDistribution covers a candidate
+// snapshot the Midnight indexer wrote before the IndexerDB writer reached its
+// block: the epoch's stake rows may not exist yet, so the answer is
+// Unavailable rather than candidates paired with an empty distribution. Once
+// the tip covers the snapshot block, an empty distribution is a real one.
+func TestGetEpochCandidates_WaitsForIndexedStakeDistribution(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	blob, err := cbor.Marshal([]candidateEntryCbor{
+		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
+	})
+	require.NoError(t, err)
+	for _, snapshot := range []models.MidnightEpochCandidates{
+		{Epoch: 7, BlockNumber: 700, CandidatesCbor: blob},
+		{Epoch: 8, BlockNumber: 800, CandidatesCbor: blob},
+	} {
+		require.NoError(
+			t,
+			midnightWriter(t, db).UpsertEpochCandidates(&snapshot),
+		)
+	}
+
+	var (
+		tipMu      sync.Mutex
+		tipNumber  uint64
+		tipIndexed bool
+	)
+	setTip := func(number uint64, indexed bool) {
+		tipMu.Lock()
+		defer tipMu.Unlock()
+		tipNumber, tipIndexed = number, indexed
+	}
+	addr := startTestServerWithConfig(
+		t,
+		server.Config{
+			Database: server.NewBoundedDatabase(
+				server.NewDatabase(db),
+				func(context.Context) (uint64, uint64, bool, error) {
+					tipMu.Lock()
+					defer tipMu.Unlock()
+					return tipNumber * 10, tipNumber, tipIndexed, nil
+				},
+			),
+			SlotTimer: fakeSlotTimer{},
+		},
+	)
+	client := dialClient(t, addr)
+	get := func(epoch uint64) (*midnight.EpochCandidatesResponse, error) {
+		return client.GetEpochCandidates(
+			callCtx(t),
+			&midnight.EpochCandidatesRequest{Epoch: epoch},
+		)
+	}
+
+	_, err = get(7)
+	require.Equal(t, codes.Unavailable, status.Code(err), "nothing indexed")
+
+	setTip(699, true)
+	_, err = get(7)
+	require.Equal(t, codes.Unavailable, status.Code(err), "tip below snapshot")
+
+	setTip(700, true)
+	resp, err := get(7)
+	require.NoError(t, err, "indexed and empty")
+	require.Len(t, resp.GetCandidates(), 1)
+	require.Empty(t, resp.GetStakeDistribution())
+
+	_, err = get(8)
+	require.Equal(t, codes.Unavailable, status.Code(err), "later epoch")
+
+	require.NoError(
+		t,
+		db.Metadata().SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{{
+			Epoch:          8,
+			SnapshotType:   models.PoolStakeSnapshotTypeMark,
+			PoolKeyHash:    []byte{0x01},
+			TotalStake:     100,
+			DelegatorCount: 1,
+			CapturedSlot:   1,
+		}}, nil),
+	)
+	setTip(800, true)
+	resp, err = get(8)
+	require.NoError(t, err, "indexed and populated")
+	require.Len(t, resp.GetCandidates(), 1)
+	require.Len(t, resp.GetStakeDistribution(), 1)
+	require.Equal(t, uint64(100), resp.GetStakeDistribution()[0].GetStake())
+
+	_, err = get(999)
+	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
 // TestGetEpochCandidates_MissingRegistrationLeavesProvenanceZero documents
 // the graceful-degradation path: a candidate present in the snapshot but
 // with no matching registration row (which should not happen given the

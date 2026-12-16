@@ -92,6 +92,43 @@ func (b *boundedDatabase) IsCanonicalBlock(
 	return b.MidnightDatabase.IsCanonicalBlock(ctx, hash)
 }
 
+// errCandidatesAboveTip marks a candidate snapshot taken at a block the
+// IndexerDB has not reached yet.
+var errCandidatesAboveTip = errors.New(
+	"candidate snapshot is beyond the indexed tip",
+)
+
+// GetMidnightEpochCandidatesByEpoch refuses a snapshot taken at a block above
+// the tip. The Midnight indexer writes the snapshot of epoch e at the first
+// block of a later epoch, independently of the IndexerDB writer, which
+// commits epoch e's stake distribution with its tip at the boundary into e.
+// A tip at or above the snapshot block therefore guarantees those stake rows
+// are visible to reads that follow; below it, an empty distribution would
+// mean "not indexed yet" rather than "no stake".
+func (b *boundedDatabase) GetMidnightEpochCandidatesByEpoch(
+	ctx context.Context,
+	epoch uint64,
+) (*models.MidnightEpochCandidates, error) {
+	snapshot, err := b.MidnightDatabase.GetMidnightEpochCandidatesByEpoch(
+		ctx,
+		epoch,
+	)
+	if err != nil || snapshot == nil {
+		return snapshot, err
+	}
+	_, number, ok, err := b.tip(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || snapshot.BlockNumber > number {
+		return nil, fmt.Errorf(
+			"epoch %d snapshot at block %d: %w",
+			epoch, snapshot.BlockNumber, errCandidatesAboveTip,
+		)
+	}
+	return snapshot, nil
+}
+
 // aboveTip compares the slot as well as the number: a Byron epoch boundary
 // block after the tip shares the tip's number.
 func aboveTip(block models.Block, slot, number uint64) bool {

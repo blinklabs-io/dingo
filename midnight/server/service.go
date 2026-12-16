@@ -204,7 +204,9 @@ func (s *service) GetEpochNonce(
 
 // GetEpochCandidates returns the committee-candidate snapshot for the
 // requested epoch along with the pool stake distribution captured at the
-// same epoch boundary.
+// same epoch boundary. It answers Unavailable while the IndexerDB has not
+// reached the block the snapshot was taken at, since that epoch's stake
+// distribution may not be written yet.
 func (s *service) GetEpochCandidates(
 	ctx context.Context,
 	req *midnight.EpochCandidatesRequest,
@@ -214,6 +216,12 @@ func (s *service) GetEpochCandidates(
 	}
 	epoch := req.GetEpoch()
 	snapshot, err := s.db.GetMidnightEpochCandidatesByEpoch(ctx, epoch)
+	if errors.Is(err, errCandidatesAboveTip) {
+		return nil, status.Error(
+			codes.Unavailable,
+			"stake distribution for the requested epoch is not indexed yet",
+		)
+	}
 	if err != nil {
 		return nil, s.internalError("get epoch candidates", err)
 	}
