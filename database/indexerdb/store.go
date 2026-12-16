@@ -52,7 +52,9 @@ func (t Tip) encode() string {
 		hex.EncodeToString(t.Hash)
 }
 
-func decodeTip(s string) (Tip, error) {
+// DecodeTip parses the value stored under TipSyncKey. An empty value is the
+// zero Tip.
+func DecodeTip(s string) (Tip, error) {
 	if s == "" {
 		return Tip{}, nil
 	}
@@ -190,7 +192,7 @@ func (s *Store) Checkpoints(txn *database.Txn) ([]Tip, error) {
 		if err != nil {
 			return nil, err
 		}
-		tip, err := decodeTip(v)
+		tip, err := DecodeTip(v)
 		if err != nil {
 			return nil, err
 		}
@@ -275,7 +277,7 @@ func (s *Store) Tip(txn *database.Txn) (Tip, error) {
 	if err != nil {
 		return Tip{}, err
 	}
-	return decodeTip(v)
+	return DecodeTip(v)
 }
 
 // SetTip records tip. Call it inside the transaction that writes the rows tip

@@ -15,14 +15,19 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
+	"errors"
 	"log/slog"
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
@@ -42,14 +47,23 @@ import (
 // full migration.
 func setupTestStore(t *testing.T) *dbtest.PayloadStore {
 	t.Helper()
+	return setupTestStoreWithConfig(t, sqlite.Config{})
+}
+
+func setupTestStoreWithConfig(
+	t *testing.T,
+	config sqlite.Config,
+) *dbtest.PayloadStore {
+	t.Helper()
 	// Seed the already-migrated metadata template: running the full schema
 	// migration per test dominates these tests' cost.
 	dataDir := t.TempDir()
 	template, err := dbtest.MetadataTemplateBytes()
 	require.NoError(t, err)
 	require.NoError(t, dbtest.SeedMetadataTemplateBytes(dataDir, template))
+	config.DataDir = dataDir
 	store, err := sqlite.NewSQLStore(
-		sqlite.Config{DataDir: dataDir},
+		config,
 		metadata.ProviderDependencies{
 			Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		},
@@ -65,6 +79,22 @@ func setupTestStore(t *testing.T) *dbtest.PayloadStore {
 func startTestServerWithMetadata(t *testing.T, md *dbtest.PayloadStore) string {
 	t.Helper()
 	return startTestServerConfig(t, server.Config{Metadata: md})
+}
+
+// startTestServerWithChain starts a server whose block resolver treats every
+// hashForByte(n) block as canonical at height n, so tests can resume from the
+// hashed cursors the server returns.
+func startTestServerWithChain(t *testing.T, md *dbtest.PayloadStore) string {
+	t.Helper()
+	return startTestServerConfig(t, server.Config{
+		Metadata: md,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			if len(hash) != 32 || !bytes.Equal(hash, hashForByte(hash[31])) {
+				return 0, false, nil
+			}
+			return uint64(hash[31]), true, nil
+		},
+	})
 }
 
 func hashForByte(b byte) []byte {
@@ -342,7 +372,7 @@ func TestGetUtxoEvents_CursorPagination(t *testing.T) {
 	)
 
 	client := midnight.NewMidnightStateClient(
-		dial(t, startTestServerWithMetadata(t, store)),
+		dial(t, startTestServerWithChain(t, store)),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -420,7 +450,7 @@ func TestGetUtxoEvents_TxCapacityDoesNotSplitTxGroup(t *testing.T) {
 	)
 
 	client := midnight.NewMidnightStateClient(
-		dial(t, startTestServerWithMetadata(t, store)),
+		dial(t, startTestServerWithChain(t, store)),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -476,6 +506,29 @@ func TestGetUtxoEvents_EndBlockHashRequiresResolver(t *testing.T) {
 	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
 		TxCapacity:   10,
 		EndBlockHash: hashForByte(1),
+	})
+	require.Error(t, err)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+// TestGetUtxoEvents_StartPositionHashRequiresResolver verifies a hashed
+// start_position fails clearly when no block resolver is configured, instead
+// of being trusted unchecked.
+func TestGetUtxoEvents_StartPositionHashRequiresResolver(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	client := midnight.NewMidnightStateClient(
+		dial(t, startTestServerWithMetadata(t, store)),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockNumber: 1,
+			BlockHash:   hashForByte(1),
+		},
 	})
 	require.Error(t, err)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
@@ -810,4 +863,222 @@ func TestGetUtxoEvents_EndBlockHashNotFound(t *testing.T) {
 		EndBlockHash: hashForByte(9),
 	})
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
+// TestGetUtxoEvents_StaleStartPositionHashRejected verifies a cursor whose
+// block hash no longer resolves to its block number (the block was replaced
+// at the same height) is refused instead of being paged by number alone,
+// which would skip the replacement chain's events at or before tx_index.
+func TestGetUtxoEvents_StaleStartPositionHashRejected(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	// Replacement block 5 (hash 2) holds an event at tx index 0, which a
+	// cursor at (5, tx 1) from the replaced block (hash 1) would skip.
+	require.NoError(
+		t,
+		store.CreateMidnightAssetCreate(nil, &models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(7),
+			OutputIndex: 0,
+			BlockNumber: 5,
+			BlockHash:   hashForByte(2),
+			TxIndex:     0,
+		}),
+	)
+	canonical := map[string]uint64{string(hashForByte(2)): 5}
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			n, ok := canonical[string(hash)]
+			return n, ok, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+
+	// A cursor on the canonical block is still accepted.
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(2),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.NoError(t, err)
+	require.Empty(t, resp.GetEvents())
+}
+
+// TestGetUtxoEvents_StartPositionHashCheckedAfterRead verifies the cursor's
+// hash is checked after the page is read, not before. A rollback that lands
+// between an early check and the read would page the replacement chain by
+// number alone, skipping its events at or before the cursor's tx index.
+func TestGetUtxoEvents_StartPositionHashCheckedAfterRead(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	var once sync.Once
+	var replaceErr error
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(context.Context, []byte) (uint64, bool, error) {
+			// The cursor's block is canonical when resolved; the
+			// replacement of block 5, with events at tx 0 and tx 3, is
+			// indexed straight after.
+			once.Do(func() {
+				for i, txIndex := range []uint32{0, 3} {
+					replaceErr = errors.Join(
+						replaceErr,
+						store.CreateMidnightAssetCreate(
+							nil,
+							&models.MidnightAssetCreate{
+								Address:     []byte{0x01},
+								Quantity:    1,
+								TxHash:      hashForByte(byte(10 + i)),
+								OutputIndex: 0,
+								BlockNumber: 5,
+								BlockHash:   hashForByte(2),
+								TxIndex:     txIndex,
+							},
+						),
+					)
+				}
+			})
+			return 5, true, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.NoError(t, replaceErr)
+	require.NoError(t, err)
+	require.Empty(
+		t,
+		resp.GetEvents(),
+		"the page holds replacement-chain events read past a cursor checked against the replaced chain",
+	)
+}
+
+// TestGetUtxoEvents_RejectsSnapshotOfReplacedChain verifies a hashed request
+// is refused when the chain tip its event reads were taken at is no longer
+// canonical. Block 5 was replaced by B and is canonical again (A to B to A),
+// so the cursor's own hash resolves, but the rows read belong to B.
+func TestGetUtxoEvents_RejectsSnapshotOfReplacedChain(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.CreateMidnightAssetCreate(
+		nil,
+		&models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(10),
+			BlockNumber: 5,
+			BlockHash:   hashForByte(2),
+			TxIndex:     3,
+		},
+	))
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(2)),
+		nil,
+	))
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			if bytes.Equal(hash, hashForByte(1)) {
+				return 5, true, nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"rows from the replaced chain were returned: %v", resp.GetEvents(),
+	)
+
+	// Control: with the snapshot tip canonical the same request succeeds.
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(1)),
+		nil,
+	))
+	resp, err = client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.GetEvents(), 1)
+}
+
+// TestGetUtxoEvents_ResolverReadsWithOneConnection verifies the handler
+// releases its read transaction before resolving block hashes. The production
+// resolver reads the IndexerDB tip through the same connection pool, so with
+// a single connection a resolver call under the open transaction never gets
+// one.
+func TestGetUtxoEvents_ResolverReadsWithOneConnection(t *testing.T) {
+	t.Parallel()
+	store := setupTestStoreWithConfig(t, sqlite.Config{MaxConnections: 1})
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(ctx context.Context, _ []byte) (uint64, bool, error) {
+			txn := store.ReadTransaction(ctx)
+			defer txn.Rollback() //nolint:errcheck
+			if _, err := store.FindMidnightAssetCreatesFrom(
+				0, 0, 1, txn,
+			); err != nil {
+				return 0, false, err
+			}
+			return 5, true, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+		EndBlockHash: hashForByte(1),
+	})
+	require.NoError(t, err)
 }
