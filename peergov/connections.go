@@ -1102,13 +1102,18 @@ func (p *PeerGovernor) handleConnectionClosedEvent(evt event.Event) {
 		)
 		return
 	}
-	// A close for a connection already replaced under the same
-	// ConnectionId must not clear the replacement's peer state.
-	if p.config.ConnManager.IsStaleClose(e) {
-		return
-	}
 	var selectionEvents []pendingEvent
 	p.mu.Lock()
+	// A close for a connection already replaced under the same
+	// ConnectionId must not clear the replacement's peer state. Checked
+	// under p.mu: a replacement is registered with the connection manager
+	// before it is attached to a peer under p.mu, so an attach that already
+	// happened is always seen here, and one that happens later overwrites
+	// what this handler clears.
+	if p.config.ConnManager.IsStaleClose(e) {
+		p.mu.Unlock()
+		return
+	}
 	if e.Error != nil {
 		closeMsg := fmt.Sprintf(
 			"unexpected connection failure: %s",
