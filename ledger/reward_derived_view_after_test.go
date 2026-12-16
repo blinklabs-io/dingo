@@ -30,13 +30,16 @@ type committedRewardRows struct {
 }
 
 func (c committedRewardRows) RewardAccountOutputRowsAfter(
-	_ uint64,
+	epoch uint64,
 	after *models.RewardAccountOutput,
 	limit int,
 	_ *uint64,
 ) ([]*models.RewardAccountOutput, error) {
 	var out []*models.RewardAccountOutput
 	for _, r := range c.rows {
+		if r.Epoch != epoch {
+			continue
+		}
 		if after == nil || accountOutputLess(r, after) > 0 {
 			out = append(out, r)
 			if len(out) == limit {
@@ -48,9 +51,15 @@ func (c committedRewardRows) RewardAccountOutputRowsAfter(
 }
 
 func (c committedRewardRows) RewardAccountOutputRows(
-	uint64, *uint64,
+	epoch uint64, _ *uint64,
 ) ([]*models.RewardAccountOutput, error) {
-	return c.rows, nil
+	var out []*models.RewardAccountOutput
+	for _, r := range c.rows {
+		if r.Epoch == epoch {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 func pagedRewardRow(i int, amount uint64) *models.RewardAccountOutput {
@@ -70,6 +79,12 @@ func TestRewardDerivedViewPagesCommittedAndStagedRows(t *testing.T) {
 	for i := 1; i <= 20; i += 2 {
 		committed = append(committed, pagedRewardRow(i, 1))
 	}
+	// Another epoch's committed row, inside the paged range.
+	committed = append(committed, &models.RewardAccountOutput{
+		Epoch: 8, StakingKey: []byte{6}, PoolKeyHash: []byte{1},
+		RewardType: "member",
+	})
+	slices.SortFunc(committed, accountOutputLess)
 	staged := []*models.RewardAccountOutput{
 		pagedRewardRow(3, 99),  // replaces a committed row
 		pagedRewardRow(4, 98),  // between committed rows
@@ -89,16 +104,19 @@ func TestRewardDerivedViewPagesCommittedAndStagedRows(t *testing.T) {
 	for _, limit := range []int{1, 2, 3, 5, 10, 11, 12, 13} {
 		var got []*models.RewardAccountOutput
 		var after *models.RewardAccountOutput
-		for {
+		ended := false
+		for range len(whole) + 1 {
 			page, err := v.accountsAfter(6, after, limit)
 			require.NoError(t, err)
 			if len(page) == 0 {
+				ended = true
 				break
 			}
 			require.True(t, slices.IsSortedFunc(page, accountOutputLess))
 			got = append(got, page...)
 			after = page[len(page)-1]
 		}
+		require.True(t, ended, "limit %d: paging did not end", limit)
 		require.Equal(t, whole, got, "limit %d", limit)
 	}
 }

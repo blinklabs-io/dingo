@@ -53,16 +53,19 @@ func TestRewardAccountOutputRowsAfterPagesTheEpoch(t *testing.T) {
 	for _, limit := range []int{1, 7, 49, 50, 51} {
 		var got []*models.RewardAccountOutput
 		var after *models.RewardAccountOutput
-		for {
+		ended := false
+		for range len(want) + 1 {
 			page, err := set.RewardAccountOutputRowsAfter(6, after, limit, nil)
 			require.NoError(t, err)
 			if len(page) == 0 {
+				ended = true
 				break
 			}
 			require.LessOrEqual(t, len(page), limit)
 			got = append(got, page...)
 			after = page[len(page)-1]
 		}
+		require.True(t, ended, "limit %d: paging did not end", limit)
 		require.Equal(t, want, got, "limit %d", limit)
 	}
 	none, err := set.RewardAccountOutputRowsAfter(6, nil, 0, nil)

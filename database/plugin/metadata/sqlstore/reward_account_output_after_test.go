@@ -59,18 +59,21 @@ func TestGetRewardAccountOutputsAfterPagesTheEpoch(t *testing.T) {
 	for _, limit := range []int{1, 3, 4, 43, 44, 45} {
 		var got []*models.RewardAccountOutput
 		var after *models.RewardAccountOutput
-		for {
+		ended := false
+		for range len(want) + 1 {
 			page, err := store.GetRewardAccountOutputsAfter(
 				3, after, limit, nil,
 			)
 			require.NoError(t, err)
 			if len(page) == 0 {
+				ended = true
 				break
 			}
 			require.LessOrEqual(t, len(page), limit)
 			got = append(got, page...)
 			after = page[len(page)-1]
 		}
+		require.True(t, ended, "limit %d: paging did not end", limit)
 		require.ElementsMatch(t, want, got, "limit %d", limit)
 		for i := 1; i < len(got); i++ {
 			require.True(t, outputBefore(got[i-1], got[i]), "limit %d", limit)
