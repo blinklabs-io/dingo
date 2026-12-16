@@ -1512,7 +1512,11 @@ func (o *Ouroboros) chainsyncServerRequestNextPeer(
 ) error {
 	err := o.chainsyncServerRequestNext(ctx, true, false)
 	if err == nil && ctx.Server != nil {
-		o.chainsyncServerSessions.Store(ctx.ConnectionId, ctx.Server.StopChan())
+		o.recordChainsyncServerSession(
+			ctx.ConnectionId,
+			ctx.Server.StopChan(),
+			ctx.ConnectionDoneChan,
+		)
 	}
 	return err
 }

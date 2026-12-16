@@ -16,12 +16,14 @@ package ouroboros
 
 import (
 	"encoding/hex"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	csmock "github.com/blinklabs-io/ouroboros-mock/chainsync"
 	"github.com/stretchr/testify/require"
 )
@@ -68,12 +70,69 @@ func TestRemoteFollowsChainTracksServerSession(t *testing.T) {
 	}, 5*time.Second, "a remote that follows again after MsgDone must count again")
 
 	// Closing the connection drops the session record.
+	require.NoError(t, f.conn.Close(t.Context()))
 	f.o.HandleConnClosedEvent(event.NewEvent(
 		connmanager.ConnectionClosedEventType,
 		connmanager.ConnectionClosedEvent{ConnectionId: connId},
 	))
 	_, recorded := f.o.chainsyncServerSessions.Load(connId)
 	require.False(t, recorded, "a closed connection must not keep a session record")
+}
+
+// TestRemoteFollowsChainKeepsSessionOnDelayedClose delivers a close event for
+// a connection id while a connection with that id is still open. That is the
+// order a listen-port-reusing peer can produce: the close of an earlier
+// connection is handled after a replacement with the same id has started
+// following. The live session must keep counting, and its own close event
+// must still remove it.
+func TestRemoteFollowsChainKeepsSessionOnDelayedClose(t *testing.T) {
+	t.Parallel()
+
+	f := newChainsyncServerFixture(t, csmock.ModeNtN)
+	connId := f.conn.Id()
+	closed := event.NewEvent(
+		connmanager.ConnectionClosedEventType,
+		connmanager.ConnectionClosedEvent{ConnectionId: connId},
+	)
+
+	require.NoError(t, f.h.FindIntersect(makeFindIntersectPoints(1)))
+	require.True(t, f.observe(t).IsIntersectFound())
+	require.NoError(t, f.h.RequestNext())
+	f.observe(t)
+	testutil.WaitForCondition(t, func() bool {
+		return f.o.RemoteFollowsChain(connId)
+	}, 5*time.Second, "an answered RequestNext must make the remote a follower")
+
+	f.o.HandleConnClosedEvent(closed)
+	require.True(t, f.o.RemoteFollowsChain(connId),
+		"a close event for an earlier connection must not end a live session")
+
+	require.NoError(t, f.conn.Close(t.Context()))
+	f.o.HandleConnClosedEvent(closed)
+	require.False(t, f.o.RemoteFollowsChain(connId))
+	_, recorded := f.o.chainsyncServerSessions.Load(connId)
+	require.False(t, recorded, "the session's own close must remove its record")
+}
+
+// TestTxsubmissionServerSessionEndKeepsNewerSession ends a pull loop's
+// session after a newer loop on the same connection has begun, as when a
+// remote sends MsgDone and then MsgInit before the old loop has returned.
+// The newer session must keep counting until it ends itself.
+func TestTxsubmissionServerSessionEndKeepsNewerSession(t *testing.T) {
+	t.Parallel()
+
+	o := &Ouroboros{}
+	connId := ouroboros.ConnectionId{
+		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 3001},
+	}
+	endOld := o.beginTxsubmissionServerSession(connId)
+	endNew := o.beginTxsubmissionServerSession(connId)
+	endOld()
+	require.True(t, o.RemoteSendsTxs(connId),
+		"the end of an earlier loop must not end the newer session")
+	endNew()
+	require.False(t, o.RemoteSendsTxs(connId))
 }
 
 // TestRemoteSendsTxsTracksServerSession runs the real tx-submission server

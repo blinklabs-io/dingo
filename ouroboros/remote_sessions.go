@@ -37,15 +37,69 @@ func (o *Ouroboros) RemoteFollowsChain(connId ouroboros.ConnectionId) bool {
 	if !ok {
 		return false
 	}
-	stop, ok := v.(<-chan struct{})
-	if !ok || stop == nil {
+	s, ok := v.(*chainsyncServerSession)
+	if !ok || s == nil || s.stop == nil {
+		return false
+	}
+	return !isClosed(s.stop) && !isClosed(s.connDone)
+}
+
+// chainsyncServerSession is the chain-sync server protocol instance that
+// answered a remote's RequestNext on one connection.
+type chainsyncServerSession struct {
+	// stop closes when the instance stops, as when the remote sends MsgDone.
+	stop <-chan struct{}
+	// connDone closes when the connection that owns the instance begins
+	// shutdown. It is nil when the instance has no owning connection.
+	connDone <-chan any
+}
+
+// recordChainsyncServerSession records that the server instance with the
+// given stop channel answered a RequestNext on connId.
+func (o *Ouroboros) recordChainsyncServerSession(
+	connId ouroboros.ConnectionId,
+	stop <-chan struct{},
+	connDone <-chan any,
+) {
+	if v, ok := o.chainsyncServerSessions.Load(connId); ok {
+		if s, ok := v.(*chainsyncServerSession); ok && s.stop == stop &&
+			s.connDone == connDone {
+			return
+		}
+	}
+	o.chainsyncServerSessions.Store(connId, &chainsyncServerSession{
+		stop:     stop,
+		connDone: connDone,
+	})
+}
+
+// forgetChainsyncServerSession removes the session record of a closed
+// connection. The close event is delivered asynchronously, and a peer that
+// reuses its listening port can open a replacement connection with the same
+// ConnectionId before the event is handled, so a record whose connection is
+// still open belongs to that replacement and is kept.
+func (o *Ouroboros) forgetChainsyncServerSession(connId ouroboros.ConnectionId) {
+	v, ok := o.chainsyncServerSessions.Load(connId)
+	if !ok {
+		return
+	}
+	if s, ok := v.(*chainsyncServerSession); ok && s != nil &&
+		s.connDone != nil && !isClosed(s.connDone) {
+		return
+	}
+	o.chainsyncServerSessions.CompareAndDelete(connId, v)
+}
+
+// isClosed reports whether ch is closed. A nil channel is never closed.
+func isClosed[T any](ch <-chan T) bool {
+	if ch == nil {
 		return false
 	}
 	select {
-	case <-stop:
-		return false
-	default:
+	case <-ch:
 		return true
+	default:
+		return false
 	}
 }
 
@@ -61,4 +115,20 @@ func (o *Ouroboros) RemoteSendsTxs(connId ouroboros.ConnectionId) bool {
 	}
 	_, ok := o.txsubmissionServerSessions.Load(connId)
 	return ok
+}
+
+// beginTxsubmissionServerSession records that a tx-submission server pull
+// loop runs for connId and returns the function that ends the record.
+//
+// A remote that sends MsgDone and then MsgInit on the same connection starts
+// a new loop before the old one has returned, so each loop owns its record
+// through a unique token and ends only that record.
+func (o *Ouroboros) beginTxsubmissionServerSession(
+	connId ouroboros.ConnectionId,
+) func() {
+	// A non-zero-size allocation: pointers to distinct zero-size values may
+	// compare equal.
+	token := new(byte)
+	o.txsubmissionServerSessions.Store(connId, token)
+	return func() { o.txsubmissionServerSessions.CompareAndDelete(connId, token) }
 }
