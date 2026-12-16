@@ -278,6 +278,7 @@ var logPlainConfigFields = []string{
 	"LedgerPrefetchAheadEnabled",
 	"LedgerUtxoCheckpointEpochs",
 	"LedgerUtxoCheckpointKeep",
+	"LeaderScheduleEndpoint",
 	"LedgerValidateAheadEnabled",
 	"LeiosVoteSigningKeyFile",
 	"LocalStateQueryViewMaxLifetime",

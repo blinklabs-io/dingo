@@ -1235,6 +1235,12 @@ type Config struct {
 	MetricsPort     uint   `yaml:"metricsPort"                                                                                                     split_words:"true"`
 	// MetricsAuthToken is ignored; metrics requests do not require authentication.
 	MetricsAuthToken string `yaml:"metricsAuthToken" envconfig:"DINGO_METRICS_AUTH_TOKEN"`
+	// LeaderScheduleEndpoint serves GET /leader/schedule on the metrics
+	// listener: the leader schedules this block producer has persisted for
+	// its pools, for the current epoch or ?epoch=N. Off by default. A future
+	// schedule tells anyone who can read it when the producer forges, so
+	// enable it only while the metrics listener stays private.
+	LeaderScheduleEndpoint bool `yaml:"leaderScheduleEndpoint" envconfig:"DINGO_LEADER_SCHEDULE_ENDPOINT"`
 	// DebugBindAddr is the interface used by the unauthenticated pprof
 	// listener. It defaults to loopback independently of BindAddr and
 	// PrivateBindAddr; operators must set this field explicitly to expose

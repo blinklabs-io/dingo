@@ -242,6 +242,11 @@ var flagSpecs = []flagSpec{
 		"metrics bind address (wildcard exposure requires an explicit override)",
 	),
 	uintFlag("MetricsPort", "metrics-port", "metrics port"),
+	boolFlag(
+		"LeaderScheduleEndpoint",
+		"leader-schedule-endpoint",
+		"serve this producer's persisted leader schedules at /leader/schedule on the metrics listener (sensitive: keep the metrics listener private)",
+	),
 	stringFlag(
 		"DebugBindAddr",
 		"debug-bind-addr",

@@ -17,6 +17,7 @@ package leader
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -148,7 +149,38 @@ func (s *chainStateScheduleStore) SaveSchedule(schedule *Schedule) error {
 	if s == nil || s.store == nil || schedule == nil {
 		return nil
 	}
-	record := chainStateScheduleRecord{
+	payload, err := json.Marshal(scheduleRecord(schedule))
+	if err != nil {
+		return fmt.Errorf(
+			"encode leader schedule for epoch %d: %w",
+			schedule.Epoch,
+			err,
+		)
+	}
+	key := chainStateScheduleKey(schedule.Epoch, schedule.PoolId)
+	if err := s.store.SetChainStateSynced(key, string(payload)); err != nil {
+		return fmt.Errorf("save schedule %q: %w", key, err)
+	}
+	return nil
+}
+
+// MarshalScheduleRecord encodes a schedule in the JSON form SaveSchedule
+// persists, except that leader_slots is always an array: a schedule with no
+// leader slots is stored as null, which readers of the record should not
+// have to special-case.
+func MarshalScheduleRecord(schedule *Schedule) (json.RawMessage, error) {
+	if schedule == nil {
+		return nil, errors.New("nil leader schedule")
+	}
+	record := scheduleRecord(schedule)
+	if record.LeaderSlots == nil {
+		record.LeaderSlots = []uint64{}
+	}
+	return json.Marshal(record)
+}
+
+func scheduleRecord(schedule *Schedule) chainStateScheduleRecord {
+	return chainStateScheduleRecord{
 		FormatVersion:     schedule.FormatVersion,
 		ConsensusIdentity: schedule.ConsensusIdentity,
 		Epoch:             schedule.Epoch,
@@ -164,19 +196,6 @@ func (s *chainStateScheduleStore) SaveSchedule(schedule *Schedule) error {
 		),
 		LeaderSlots: schedule.LeaderSlotsSnapshot(),
 	}
-	payload, err := json.Marshal(record)
-	if err != nil {
-		return fmt.Errorf(
-			"encode leader schedule for epoch %d: %w",
-			schedule.Epoch,
-			err,
-		)
-	}
-	key := chainStateScheduleKey(schedule.Epoch, schedule.PoolId)
-	if err := s.store.SetChainStateSynced(key, string(payload)); err != nil {
-		return fmt.Errorf("save schedule %q: %w", key, err)
-	}
-	return nil
 }
 
 func chainStateScheduleKey(

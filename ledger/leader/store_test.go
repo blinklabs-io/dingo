@@ -187,3 +187,44 @@ func hexEncode(b []byte) string {
 	}
 	return string(out)
 }
+
+// TestMarshalScheduleRecordMatchesPersistedRecord checks the endpoint form
+// is the persisted record, with an empty schedule's leader_slots an array
+// where the stored record has null.
+func TestMarshalScheduleRecordMatchesPersistedRecord(t *testing.T) {
+	t.Parallel()
+	poolId := lcommon.PoolKeyHash{}
+	copy(poolId[:], []byte("testpool1234567890123"))
+
+	backingStore := newMockSyncStateStore()
+	store := NewChainStateScheduleStore(backingStore)
+
+	schedule := NewSchedule(42, poolId, 1000, 10000, electionTestNonce)
+	schedule.AddLeaderSlot(420)
+	schedule.EpochStartSlot = 420
+	schedule.EpochSlotCount = 10
+	schedule.EraID = 6
+	require.NoError(t, store.SaveSchedule(schedule))
+
+	got, err := MarshalScheduleRecord(schedule)
+	require.NoError(t, err)
+	assert.JSONEq(
+		t,
+		backingStore.values[chainStateScheduleKey(42, poolId)],
+		string(got),
+	)
+
+	empty := NewSchedule(43, poolId, 1000, 10000, electionTestNonce)
+	require.NoError(t, store.SaveSchedule(empty))
+	assert.Contains(
+		t,
+		backingStore.values[chainStateScheduleKey(43, poolId)],
+		`"leader_slots":null`,
+	)
+	got, err = MarshalScheduleRecord(empty)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"leader_slots":[]`)
+
+	_, err = MarshalScheduleRecord(nil)
+	require.Error(t, err)
+}

@@ -317,6 +317,14 @@
 # CLI: --metrics-bind-addr  Env: DINGO_METRICS_BIND_ADDR
 # metricsBindAddr: "127.0.0.1"
 
+# Serve GET /leader/schedule on the metrics listener: the leader schedules this
+# block producer has already persisted for its pools, for the current epoch or
+# for ?epoch=N. It never computes a schedule. Disabled by default. A future
+# leader schedule tells anyone who can read it when the producer forges, so
+# enable it only while the metrics listener stays private. Needs metricsPort.
+# CLI: --leader-schedule-endpoint  Env: DINGO_LEADER_SCHEDULE_ENDPOINT
+# leaderScheduleEndpoint: false
+
 # TCP port for the liveness/readiness probe listener. 0 disables it.
 # Binds bindAddr, like the relay listener: a kubelet or
 # load-balancer probe reaches the container from
