@@ -912,6 +912,43 @@ func TestGetUtxoEvents_UnknownEndHashWinsOverStaleTip(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 }
 
+// TestGetUtxoEvents_UnknownEndHashWinsOverInvalidCursor verifies an unknown
+// end_block_hash is NotFound even when the start_position block hash is not
+// on the current chain, which on its own is FailedPrecondition.
+func TestGetUtxoEvents_UnknownEndHashWinsOverInvalidCursor(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(context.Context, []byte) (uint64, bool, error) {
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cursor := &midnight.CardanoPosition{
+		BlockHash:   hashForByte(1),
+		BlockNumber: 5,
+		TxIndex:     1,
+	}
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"the cursor should be invalid on its own: %v", err,
+	)
+	_, err = client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+		EndBlockHash:  hashForByte(9),
+	})
+	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
 // TestGetUtxoEvents_StaleStartPositionHashRejected verifies a cursor whose
 // block hash no longer resolves to its block number (the block was replaced
 // at the same height) is refused instead of being paged by number alone,
