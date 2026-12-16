@@ -70,6 +70,14 @@ func main() {
 		"config/cardano/musashi/dijkstra-genesis.json",
 		"Dijkstra genesis carrying the Leios parameters",
 	)
+	flag.Uint64Var(
+		&cfg.ebTxsSize, "eb-txs-size", 0,
+		"maxEndorserBlockTxsSize in bytes (0: keep the Leios Dijkstra genesis value)",
+	)
+	flag.Uint64Var(
+		&cfg.ebReferencesSize, "eb-references-size", 0,
+		"maxEndorserBlockReferencesSize in bytes (0: keep the Leios Dijkstra genesis value)",
+	)
 	flag.Parse()
 	if cfg.out == "" {
 		fmt.Fprintln(os.Stderr, "pqnet: -out is required")

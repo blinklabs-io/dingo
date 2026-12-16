@@ -19,7 +19,7 @@
 #
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-r RATE]
-#            [-f COEFF] [-k K] [-e SLOTS]
+#            [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -30,6 +30,11 @@
 #   -k K    security parameter (default 10; 3 with -l 1)
 #   -e SLOTS epoch length (default 200; 300 with -l 1). It must exceed 4k/f.
 #           The -l 1 defaults are the Docker Leios devnet's.
+#   -b BYTES maxEndorserBlockTxsSize with -l 1 (default 2500000; 0 keeps the
+#           genesis template's 260000)
+#   -m BYTES maxEndorserBlockReferencesSize with -l 1 (default 524288; 0 keeps
+#           the template's 40000). Each transaction takes about 34 bytes of it,
+#           so 40000 caps an endorser block at about 1,170 transactions.
 #
 # The script exits non-zero, stopping the rest, as soon as a node exits.
 #
@@ -60,10 +65,12 @@ RATE=0
 COEFF=""
 SECURITY_PARAM=""
 EPOCH_LENGTH=""
+EB_TXS_SIZE=""
+EB_REFERENCES_SIZE=""
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:r:f:k:e:" opt; do
+while getopts "d:p:t:q:l:r:f:k:e:b:m:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -74,16 +81,24 @@ while getopts "d:p:t:q:l:r:f:k:e:" opt; do
 	f) COEFF="${OPTARG}" ;;
 	k) SECURITY_PARAM="${OPTARG}" ;;
 	e) EPOCH_LENGTH="${OPTARG}" ;;
+	b) EB_TXS_SIZE="${OPTARG}" ;;
+	m) EB_REFERENCES_SIZE="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
 if [[ "${LEIOS}" == 1 ]]; then
 	: "${COEFF:=0.05}" "${SECURITY_PARAM:=3}" "${EPOCH_LENGTH:=300}"
+	: "${EB_TXS_SIZE:=2500000}" "${EB_REFERENCES_SIZE:=524288}"
 else
 	: "${COEFF:=0.3}" "${SECURITY_PARAM:=10}" "${EPOCH_LENGTH:=200}"
+	: "${EB_TXS_SIZE:=0}" "${EB_REFERENCES_SIZE:=0}"
 fi
 if [[ "${PQ}" != 0 && "${PQ}" != 1 ]] || [[ "${LEIOS}" != 0 && "${LEIOS}" != 1 ]]; then
 	echo "run.sh: -q and -l take 0 or 1" >&2
+	exit 2
+fi
+if ! [[ "${EB_TXS_SIZE}" =~ ^[0-9]+$ && "${EB_REFERENCES_SIZE}" =~ ^[0-9]+$ ]]; then
+	echo "run.sh: -b and -m take a size in bytes" >&2
 	exit 2
 fi
 if ! [[ "${RATE}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -120,7 +135,8 @@ trap cleanup EXIT INT TERM
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
-		-epoch-length "${EPOCH_LENGTH}")
+		-epoch-length "${EPOCH_LENGTH}" \
+		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}")
 
 start_node() {
 	local name="$1" index="$2" topology="$3" producer="$4"
@@ -183,6 +199,8 @@ write_run_json() {
   "active_slots_coeff": ${COEFF},
   "security_param": ${SECURITY_PARAM},
   "epoch_length": ${EPOCH_LENGTH},
+  "eb_txs_size": ${EB_TXS_SIZE},
+  "eb_references_size": ${EB_REFERENCES_SIZE},
   "base_port": ${BASE_PORT},
   "duration_seconds": ${DURATION},
   "scrape_interval_seconds": ${SCRAPE_INTERVAL},

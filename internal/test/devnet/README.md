@@ -1022,6 +1022,10 @@ every endorser block goes uncertified. With `-l 1`, `run.sh` therefore
 defaults to the Docker Leios devnet's f=0.05, k=3 and 300-slot epochs
 (`-f`, `-k`, `-e`); otherwise f=0.3, k=10 and 200-slot epochs. The epoch must
 exceed the randomness stabilisation window 4k/f, which the generator checks.
+The Musashi genesis limits an endorser block to 260000 bytes of transactions
+and a 40000-byte manifest, about 67 post-quantum or 1,170 classical
+transactions. With `-l 1`, `run.sh` raises them to 2500000 and 524288 bytes
+(`-b`, `-m`; 0 keeps the genesis values).
 `run.sh` exits non-zero as soon as any node exits. Until the split
 transaction reaches every node's ledger, the pump keeps every lane on the
 first node, whose mempool chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs

@@ -204,6 +204,36 @@ func TestGenerateWritesTheActiveSlotCoefficient(t *testing.T) {
 	require.Error(t, generate(cfg))
 }
 
+func TestGenerateWritesTheEndorserBlockSizeLimits(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	cfg := testConfig(out, false, true)
+	cfg.activeSlotsCoeff = 0.05
+	cfg.securityParam = 3
+	cfg.epochLength = 300
+	cfg.ebTxsSize = 2_500_000
+	cfg.ebReferencesSize = 524_288
+	require.NoError(t, generate(cfg))
+	dijkstra, err := readJSON(filepath.Join(out, "config", "dijkstra-genesis.json"))
+	require.NoError(t, err)
+	require.InDelta(t, 2_500_000, dijkstra["maxEndorserBlockTxsSize"], 0)
+	require.InDelta(t, 524_288, dijkstra["maxEndorserBlockReferencesSize"], 0)
+
+	// Zero keeps the template's limits.
+	out = t.TempDir()
+	cfg = testConfig(out, false, true)
+	cfg.activeSlotsCoeff = 0.05
+	cfg.securityParam = 3
+	cfg.epochLength = 300
+	require.NoError(t, generate(cfg))
+	template, err := readJSON(cfg.leiosDijkstraGenesis)
+	require.NoError(t, err)
+	dijkstra, err = readJSON(filepath.Join(out, "config", "dijkstra-genesis.json"))
+	require.NoError(t, err)
+	require.Equal(t, template["maxEndorserBlockTxsSize"], dijkstra["maxEndorserBlockTxsSize"])
+	require.Equal(t, template["maxEndorserBlockReferencesSize"], dijkstra["maxEndorserBlockReferencesSize"])
+}
+
 func TestGenerateRejectsAnEpochInsideTheStabilisationWindow(t *testing.T) {
 	t.Parallel()
 	// 4k/f = 4*10/0.05 = 800 slots, longer than the 200-slot epoch.

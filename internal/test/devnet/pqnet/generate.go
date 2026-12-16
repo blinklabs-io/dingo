@@ -75,6 +75,13 @@ type config struct {
 	// and the Dijkstra genesis carrying the Leios parameters.
 	leiosCredentials     string
 	leiosDijkstraGenesis string
+	// ebTxsSize and ebReferencesSize replace the Leios Dijkstra genesis's
+	// maxEndorserBlockTxsSize and maxEndorserBlockReferencesSize when
+	// non-zero. The references limit bounds the transaction count at about
+	// 34 bytes per transaction, so it must grow with the transactions limit
+	// for small transactions to fill an endorser block.
+	ebTxsSize        uint64
+	ebReferencesSize uint64
 }
 
 type poolKeys struct {

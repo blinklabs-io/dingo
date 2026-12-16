@@ -70,6 +70,14 @@ func writeGenesis(
 		if err != nil {
 			return err
 		}
+		if cfg.leios && name == "dijkstra-genesis.json" {
+			if cfg.ebTxsSize > 0 {
+				doc["maxEndorserBlockTxsSize"] = cfg.ebTxsSize
+			}
+			if cfg.ebReferencesSize > 0 {
+				doc["maxEndorserBlockReferencesSize"] = cfg.ebReferencesSize
+			}
+		}
 		if err := writeJSON(filepath.Join(dir, name), doc); err != nil {
 			return err
 		}
