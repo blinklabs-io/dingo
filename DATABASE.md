@@ -4855,6 +4855,26 @@ give that). A set with a failure mark is not checkpointed. The copy is
 otherwise concurrent with commits; a commit that lands after the transaction
 is opened is not in it.
 
+`ledgerUtxoBlockCacheSize` and `ledgerUtxoMemTableSize` (bytes; default 0,
+Badger's 256 MiB block cache and 64 MiB memtable) size the set's Badger store
+wherever it is opened: by the node, `dingo load`, a Mithril sync, a v0.94.2
+migration, a database truncate, snapshot, SCLS export or restore, a Bark
+snapshot verification, and the scratch stores of a checkpoint restore check
+and a re-import.
+Badger holds up to five memtables in memory. A non-zero memtable below 6990507
+bytes is refused, because Badger caps a transaction at 15% of the memtable and the
+store's value threshold is 1 MiB; a negative size is refused. Badger replays a
+memtable write-ahead file into an arena sized from the setting and ends the
+process when the replayed entries do not fit; an entry takes more arena than
+its record takes file. A clean shutdown flushes the memtable and leaves no
+file. After an unclean shutdown with a non-zero setting, when the largest file
+holds more than half the setting in data, the store first opens with the
+memtable at twice that data, replaying and flushing the files, and then opens
+at the configured size. That start takes longer by the replay, and while it
+runs each replayed file and the new memtable allocate an arena of about 2.6
+times the largest file's data. Dingo sets no Go memory limit; `GOMEMLIMIT`
+sets a soft limit on the Go runtime's memory.
+
 Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
 times the set's size, and a write needs the free space of one more while it is

@@ -1005,6 +1005,16 @@ var flagSpecs = []flagSpec{
 		"ledger-utxo-checkpoint-keep",
 		"how many live UTxO set checkpoints to retain (default 2)",
 	),
+	int64Flag(
+		"LedgerUtxoBlockCacheSize",
+		"ledger-utxo-block-cache-size",
+		"live UTxO set Badger block cache size in bytes; 0 keeps Badger's default of 256 MiB",
+	),
+	int64Flag(
+		"LedgerUtxoMemTableSize",
+		"ledger-utxo-mem-table-size",
+		"live UTxO set Badger memtable size in bytes, at least 6990507; 0 keeps Badger's default of 64 MiB",
+	),
 	boolFlag(
 		"LedgerValidateAheadEnabled",
 		"ledger-validate-ahead-enabled",

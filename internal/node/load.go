@@ -312,6 +312,8 @@ func openLoadUtxoSet(
 		Logger:            logger,
 		CardanoNodeConfig: nodeCfg,
 		CheckpointKeep:    cfg.LedgerUtxoCheckpointKeep,
+		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:      cfg.LedgerUtxoMemTableSize,
 	})
 	if err != nil {
 		return nil, "", nil, err

@@ -2316,10 +2316,15 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 // barkLifecycleService builds the DatabaseService Bark mounts. Its operations
 // delegate to n, but manifest verification reads the trust key from the
 // configuration it is given, so it must carry n's lifecycle configuration for
-// VerifySnapshot to check the same key Node.Snapshot signs with.
+// VerifySnapshot to check the same key Node.Snapshot signs with, and n's live
+// UTxO set sizes for the restore that verification runs.
 func (n *Node) barkLifecycleService() *dblifecycle.Service {
 	svc := dblifecycle.NewService(
-		&internalconfig.Config{DatabaseLifecycle: n.config.databaseLifecycle},
+		&internalconfig.Config{
+			DatabaseLifecycle:        n.config.databaseLifecycle,
+			LedgerUtxoBlockCacheSize: n.config.LedgerUtxoBlockCacheSize(),
+			LedgerUtxoMemTableSize:   n.config.LedgerUtxoMemTableSize(),
+		},
 		n.destinationRegistry,
 		n.config.logger,
 	)

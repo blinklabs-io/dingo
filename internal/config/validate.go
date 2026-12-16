@@ -47,7 +47,36 @@ const (
 	// slot-aligned forging loop, so it must finish before the next mainnet
 	// slot.
 	maxKESAgentSignTimeout = time.Second
+	// minLedgerUtxoMemTableSize is the smallest memtable the live UTxO set's
+	// Badger store opens with: Badger limits a transaction to 15% of the
+	// memtable and refuses a store whose value threshold, 1 MiB, exceeds that,
+	// so the memtable must be at least ceil(1 MiB / 0.15) bytes.
+	minLedgerUtxoMemTableSize = 6990507
 )
+
+// ValidateLedgerUtxoStorageSizes rejects a negative live UTxO set Badger
+// size, and a non-zero memtable smaller than the store opens with.
+func ValidateLedgerUtxoStorageSizes(
+	blockCacheSize, memTableSize int64,
+) []error {
+	var errs []error
+	if blockCacheSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoBlockCacheSize must not be negative",
+		))
+	}
+	if memTableSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoMemTableSize must not be negative",
+		))
+	} else if memTableSize != 0 && memTableSize < minLedgerUtxoMemTableSize {
+		errs = append(errs, fmt.Errorf(
+			"ledgerUtxoMemTableSize must be zero or at least %d bytes, got %d",
+			minLedgerUtxoMemTableSize, memTableSize,
+		))
+	}
+	return errs
+}
 
 // ValidateKESKeySources rejects a block producer that names both a local KES
 // signing key file and a KES agent socket: an operator's explicit choice of
@@ -757,6 +786,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			"ledgerUtxoCheckpointKeep must not be negative",
 		))
 	}
+	errs = append(errs, ValidateLedgerUtxoStorageSizes(
+		c.LedgerUtxoBlockCacheSize, c.LedgerUtxoMemTableSize,
+	)...)
 
 	if c.TrustedNtCIdleTimeout < 0 {
 		errs = append(errs, fmt.Errorf(
