@@ -79,6 +79,9 @@ func (s *Signer) round(ctx context.Context) error {
 // and the operational certificate that binds that key to the pool.
 func (s *Signer) registration() (mithril.AggregatorSigner, error) {
 	var none mithril.AggregatorSigner
+	if err := s.reloadCredentials(); err != nil {
+		return none, err
+	}
 	slot, err := s.cfg.Slot()
 	if err != nil {
 		return none, fmt.Errorf("compute current slot: %w", err)

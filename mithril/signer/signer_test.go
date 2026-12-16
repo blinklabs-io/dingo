@@ -1134,3 +1134,55 @@ func TestNewReturnsMetricsRegistrationError(t *testing.T) {
 		require.ErrorContains(t, err, "dingo_mithril_signer_rounds_total")
 	})
 }
+
+// An operator who rotates the operational certificate on disk expects the
+// next registration to use it, as the block producer does on reload.
+func TestRegisterUsesRotatedOperationalCertificate(t *testing.T) {
+	t.Parallel()
+	const rotatedStart, rotatedIssue = testOpCertStartPeriod + 60, 1
+	var calls atomic.Int32
+	s := newTestSigner(t, testOptions{
+		ownIsCurrent: true,
+		slot: func() (uint64, error) {
+			// Valid when the signer loads, past the first certificate's
+			// lifetime when it registers.
+			if calls.Add(1) == 1 {
+				return testSlot, nil
+			}
+			return (testOpCertStartPeriod + 62) * testSlotsPerKESPeriod, nil
+		},
+	})
+	coldKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	signable := binary.BigEndian.AppendUint64(
+		binary.BigEndian.AppendUint64(
+			slices.Clone(s.keys.kesVKey), rotatedIssue,
+		),
+		rotatedStart,
+	)
+	rotatedSignature := ed25519.Sign(coldKey, signable)
+	rawOpCert, err := cbor.Encode([]any{
+		[]any{
+			s.keys.kesVKey, uint64(rotatedIssue), uint64(rotatedStart),
+			rotatedSignature,
+		},
+		s.keys.coldVKeyBytes,
+	})
+	require.NoError(t, err)
+	data, err := json.Marshal(bursa.KeyFile{
+		Type:    "NodeOperationalCertificate",
+		CborHex: hex.EncodeToString(rawOpCert),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(s.keys.opCert, data, 0o600))
+	want, err := mithril.EncodeOperationalCertificate(
+		s.keys.kesVKey, rotatedIssue, rotatedStart, rotatedSignature,
+		s.keys.coldVKeyBytes,
+	)
+	require.NoError(t, err)
+
+	require.NoError(t, s.register(t.Context(), testEpoch))
+	got := testutil.RequireReceive(
+		t, s.stub.registrations, testWait, "registration",
+	)
+	assert.Equal(t, want, got["operational_certificate"])
+}

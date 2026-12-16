@@ -133,28 +133,9 @@ func newSigner(cfg Config, progress *roundProgress) (*Signer, error) {
 		progress = &roundProgress{}
 	}
 
-	creds := forging.NewPoolCredentials()
-	if err := creds.LoadKESFromFiles(
-		cfg.KESKeyPath,
-		cfg.OperationalCertPath,
-	); err != nil {
-		return nil, err
-	}
-	if err := creds.ValidateOpCert(); err != nil {
-		return nil, fmt.Errorf("validate operational certificate: %w", err)
-	}
-	opCert := creds.GetOpCert()
-	if opCert == nil {
-		return nil, errors.New("operational certificate not loaded")
-	}
-	coldKey, err := bursa.LoadKeyFromFile(cfg.ColdVKeyPath)
+	creds, opCert, err := loadPoolCredentials(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("load cold verification key: %w", err)
-	}
-	if !bytes.Equal(coldKey.VKey, opCert.ColdVKey) {
-		return nil, errors.New(
-			"cold verification key does not match the operational certificate",
-		)
+		return nil, err
 	}
 	stmKey, err := loadOrCreateSTMKey(cfg.STMKeyPath)
 	if err != nil {
@@ -182,6 +163,63 @@ func newSigner(cfg Config, progress *roundProgress) (*Signer, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// loadPoolCredentials reads the pool's KES key, operational certificate and
+// cold key from their files and checks that they belong together.
+func loadPoolCredentials(
+	cfg Config,
+) (*forging.PoolCredentials, *forging.OpCert, error) {
+	creds := forging.NewPoolCredentials()
+	if err := creds.LoadKESFromFiles(
+		cfg.KESKeyPath,
+		cfg.OperationalCertPath,
+	); err != nil {
+		return nil, nil, err
+	}
+	if err := creds.ValidateOpCert(); err != nil {
+		return nil, nil, fmt.Errorf(
+			"validate operational certificate: %w", err,
+		)
+	}
+	opCert := creds.GetOpCert()
+	if opCert == nil {
+		return nil, nil, errors.New("operational certificate not loaded")
+	}
+	coldKey, err := bursa.LoadKeyFromFile(cfg.ColdVKeyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load cold verification key: %w", err)
+	}
+	if !bytes.Equal(coldKey.VKey, opCert.ColdVKey) {
+		return nil, nil, errors.New(
+			"cold verification key does not match the operational certificate",
+		)
+	}
+	return creds, opCert, nil
+}
+
+// reloadCredentials re-reads the pool's key files, so an operator's KES key
+// and operational certificate rotation takes effect without a restart. The
+// reloaded credentials must belong to the same pool and pass the ledger's
+// counter check; otherwise the reload fails and nothing is replaced.
+func (s *Signer) reloadCredentials() error {
+	creds, opCert, err := loadPoolCredentials(s.cfg)
+	if err != nil {
+		return fmt.Errorf("reload pool credentials: %w", err)
+	}
+	if id := creds.GetPoolID().String(); id != s.partyID {
+		return fmt.Errorf(
+			"reload pool credentials: pool %s, signer registered as %s",
+			id, s.partyID,
+		)
+	}
+	if _, _, err := creds.ValidateAgainstLedger(s.cfg.Ledger); err != nil {
+		return fmt.Errorf(
+			"reload pool credentials: validate against ledger: %w", err,
+		)
+	}
+	s.creds, s.opCert = creds, opCert
+	return nil
 }
 
 // PartyID returns the signer's identity on the aggregator, its pool ID.
