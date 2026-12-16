@@ -390,18 +390,32 @@ func (s *service) GetUtxoEvents(
 	// while the rows are the replacement chain's. The checks run after the
 	// reads, since the IndexerDB applies a rollback only after the chain
 	// has, so a tip still canonical now means no replacement preceded the
-	// reads.
-	if hashed && s.blockNumberByHash != nil && !snapshotTip.IsZero() {
-		n, found, err := s.blockNumberByHash(ctx, snapshotTip.Hash)
-		if err != nil {
-			return nil, s.internalError("resolve indexer tip block", err)
-		}
-		if !found || n != snapshotTip.BlockNumber {
+	// reads. Both hashes are resolved before that check, never after it: a
+	// replacement between the check and a later resolution would pair the
+	// replacement chain's block with rows read from the replaced one.
+	var endBoundary uint64
+	var hasEnd bool
+	if endHash := req.GetEndBlockHash(); len(endHash) > 0 {
+		if s.blockNumberByHash == nil {
 			return nil, status.Error(
 				codes.FailedPrecondition,
-				"indexed chain was replaced during the request",
+				"end_block_hash requires a configured block resolver",
 			)
 		}
+		// Resolved independently of the fetched event rows: a block with no
+		// Midnight events of its own would never be found by scanning
+		// items, silently letting the response run past the boundary.
+		boundary, found, err := s.blockNumberByHash(ctx, endHash)
+		if err != nil {
+			return nil, s.internalError("resolve end_block_hash", err)
+		}
+		// A block above the IndexerDB tip resolves as not found, like the
+		// block RPCs: no cut would be applied, and the response would run
+		// to the tip instead of stopping at the requested block.
+		if !found {
+			return nil, status.Error(codes.NotFound, "block not found")
+		}
+		endBoundary, hasEnd = boundary, true
 	}
 	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 {
 		n, found, err := s.blockNumberByHash(ctx, hash)
@@ -416,6 +430,18 @@ func (s *service) GetUtxoEvents(
 		}
 	}
 
+	if hashed && s.blockNumberByHash != nil && !snapshotTip.IsZero() {
+		n, found, err := s.blockNumberByHash(ctx, snapshotTip.Hash)
+		if err != nil {
+			return nil, s.internalError("resolve indexer tip block", err)
+		}
+		if !found || n != snapshotTip.BlockNumber {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"indexed chain was replaced during the request",
+			)
+		}
+	}
 	items := make(
 		[]utxoEventMergeItem,
 		0,
@@ -510,29 +536,10 @@ func (s *service) GetUtxoEvents(
 		return items[i].kindOrder < items[j].kindOrder
 	})
 
-	if endHash := req.GetEndBlockHash(); len(endHash) > 0 {
-		if s.blockNumberByHash == nil {
-			return nil, status.Error(
-				codes.FailedPrecondition,
-				"end_block_hash requires a configured block resolver",
-			)
-		}
-		// Resolved independently of the fetched event rows: a block with no
-		// Midnight events of its own would never be found by scanning
-		// items, silently letting the response run past the boundary.
-		boundary, found, err := s.blockNumberByHash(ctx, endHash)
-		if err != nil {
-			return nil, s.internalError("resolve end_block_hash", err)
-		}
-		// A block above the IndexerDB tip resolves as not found, like the
-		// block RPCs: no cut would be applied, and the response would run
-		// to the tip instead of stopping at the requested block.
-		if !found {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
+	if hasEnd {
 		cut := len(items)
 		for i, item := range items {
-			if item.blockNumber > boundary {
+			if item.blockNumber > endBoundary {
 				cut = i
 				break
 			}

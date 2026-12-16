@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1081,4 +1082,60 @@ func TestGetUtxoEvents_ResolverReadsWithOneConnection(t *testing.T) {
 		EndBlockHash: hashForByte(1),
 	})
 	require.NoError(t, err)
+}
+
+// TestGetUtxoEvents_RejectsReplacementBetweenTipCheckAndBoundary verifies a
+// chain replacement that lands while the request resolves its hashes is
+// caught. The rows belong to the snapshot tip's chain; the end block resolves
+// on the replacement chain at the same height, so cutting the old rows by it
+// would return the replaced chain's events.
+func TestGetUtxoEvents_RejectsReplacementBetweenTipCheckAndBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.CreateMidnightAssetCreate(
+		nil,
+		&models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(10),
+			BlockNumber: 5,
+			BlockHash:   hashForByte(1),
+			TxIndex:     3,
+		},
+	))
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(1)),
+		nil,
+	))
+	var replaced atomic.Bool
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			switch {
+			case bytes.Equal(hash, hashForByte(2)):
+				// The replacement chain's block at height 5 is resolved,
+				// and the replacement lands with it.
+				replaced.Store(true)
+				return 5, true, nil
+			case bytes.Equal(hash, hashForByte(1)):
+				return 5, !replaced.Load(), nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:   10,
+		EndBlockHash: hashForByte(2),
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"rows from the replaced chain were returned: %v", resp.GetEvents(),
+	)
 }
