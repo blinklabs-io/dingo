@@ -117,12 +117,29 @@ func newMetrics(reg prometheus.Registerer, logger *slog.Logger) *metrics {
 	return m
 }
 
+// maxBlocksPerRound bounds the blocks one round expires. Each expiry holds
+// ExpireGuard exclusively, and a storage feature pass takes the same guard
+// shared for every block it scans, so while a round runs back to back such a
+// pass moves one block per expired block. Bounding the round, and pausing
+// after it while a backlog remains, lets a pass that a rollback moved back by
+// the security parameter rescan at full speed in the pause instead of at the
+// pruner's pace until the whole backlog is gone.
+const maxBlocksPerRound = 64
+
+// backlogRoundDelay is the pause after a round that stopped at the bound with
+// more due. A rewound pass needs well under a second of it; the rest of the
+// time the backlog keeps draining.
+const backlogRoundDelay = 10 * time.Second
+
 type Pruner struct {
 	config      PrunerConfig
 	logger      *slog.Logger
 	ledgerState LedgerWindow
 	db          *database.Database
 	metrics     *metrics
+
+	roundLimit   int
+	backlogDelay time.Duration
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
@@ -142,6 +159,9 @@ func NewPruner(cfg PrunerConfig) *Pruner {
 		ledgerState: cfg.LedgerState,
 		db:          cfg.DB,
 		metrics:     newMetrics(cfg.Registerer, cfg.Logger),
+
+		roundLimit:   maxBlocksPerRound,
+		backlogDelay: backlogRoundDelay,
 	}
 }
 
@@ -247,15 +267,18 @@ func (p *Pruner) loadHeld() ([]database.HeldBlock, bool) {
 
 // recheckHeld expires each held block whose payloads are no longer in use and
 // returns the blocks that stay held. A block that is already expired, or that
-// a rollback removed, needs no further expiry. It returns ok false when the
+// a rollback removed, needs no further expiry. Each expiry spends one unit of
+// budget. When a block is due with none left, it and the blocks after it stay
+// held for the next round and capped is true. It returns ok false when the
 // round must end.
 func (p *Pruner) recheckHeld(
 	ctx context.Context,
 	held []database.HeldBlock,
-) (kept []database.HeldBlock, ok bool) {
+	budget *int,
+) (kept []database.HeldBlock, ok bool, capped bool) {
 	for i, block := range held {
 		if ctx.Err() != nil {
-			return append(kept, held[i:]...), false
+			return append(kept, held[i:]...), false, false
 		}
 		inUse, err := p.config.Held(ctx, block.Slot, block.Hash)
 		if err != nil {
@@ -265,17 +288,21 @@ func (p *Pruner) recheckHeld(
 					"error", err,
 				)
 			}
-			return append(kept, held[i:]...), false
+			return append(kept, held[i:]...), false, false
 		}
 		if inUse {
 			kept = append(kept, block)
 			continue
 		}
+		if *budget == 0 {
+			return append(kept, held[i:]...), false, true
+		}
+		*budget--
 		err = p.pruneBlock(ctx, &database.BlobBlockResult{
 			Slot: block.Slot, Hash: block.Hash,
 		})
 		if errors.Is(err, errExpiryAboveCeiling) {
-			return append(kept, held[i:]...), false
+			return append(kept, held[i:]...), false, false
 		}
 		if err == nil ||
 			errors.Is(err, types.ErrHistoryExpired) ||
@@ -289,9 +316,9 @@ func (p *Pruner) recheckHeld(
 				"error", err,
 			)
 		}
-		return append(kept, held[i:]...), false
+		return append(kept, held[i:]...), false, false
 	}
-	return kept, true
+	return kept, true, false
 }
 
 // saveHeld records the held blocks and reports whether it did.
@@ -303,7 +330,9 @@ func (p *Pruner) saveHeld(held []database.HeldBlock) bool {
 	return true
 }
 
-func (p *Pruner) prune(ctx context.Context) {
+// prune runs one round, expiring at most roundLimit blocks. It reports whether
+// the round stopped at that bound with another block due.
+func (p *Pruner) prune(ctx context.Context) (more bool) {
 	currentSlot, err := p.ledgerState.CurrentSlot()
 	if err != nil {
 		p.logger.Error(
@@ -311,14 +340,14 @@ func (p *Pruner) prune(ctx context.Context) {
 			"error",
 			err,
 		)
-		return
+		return false
 	}
 
 	stabilityWindow := p.ledgerState.StabilityWindow()
 	if currentSlot <= stabilityWindow {
 		p.logger.Debug(
 			"history expiry: skipped because current slot is not high enough")
-		return
+		return false
 	}
 	end := currentSlot - stabilityWindow - 1
 	if p.config.Ceiling != nil {
@@ -330,12 +359,12 @@ func (p *Pruner) prune(ctx context.Context) {
 					"error", err,
 				)
 			}
-			return
+			return false
 		}
 		if !ok {
 			p.logger.Debug(
 				"history expiry: skipped because no block may be expired yet")
-			return
+			return false
 		}
 		end = min(end, ceiling)
 	}
@@ -354,7 +383,7 @@ func (p *Pruner) prune(ctx context.Context) {
 		var ok bool
 		held, ok = p.loadHeld()
 		if !ok {
-			return
+			return false
 		}
 	}
 	heldBefore := len(held)
@@ -370,12 +399,13 @@ func (p *Pruner) prune(ctx context.Context) {
 			p.saveCursor(cursor)
 		}
 	}()
+	budget := p.roundLimit
 	if len(held) > 0 {
-		kept, ok := p.recheckHeld(ctx, held)
+		kept, ok, capped := p.recheckHeld(ctx, held, &budget)
 		heldChanged = len(kept) != len(held)
 		held = kept
 		if !ok {
-			return
+			return capped
 		}
 	}
 	type blockKey struct {
@@ -392,12 +422,12 @@ func (p *Pruner) prune(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		default:
 			next, err := iter.NextRaw()
 			if err != nil {
 				if ctx.Err() != nil {
-					return
+					return false
 				}
 				if errors.Is(err, types.ErrHistoryExpired) {
 					cursor, _ = iter.Progress()
@@ -408,11 +438,11 @@ func (p *Pruner) prune(ctx context.Context) {
 					"error",
 					err,
 				)
-				return
+				return false
 			}
 			if next == nil {
 				p.logger.Debug("history expiry: completed round")
-				return
+				return false
 			}
 
 			if p.config.Held != nil {
@@ -424,13 +454,13 @@ func (p *Pruner) prune(ctx context.Context) {
 				inUse, err := p.config.Held(ctx, next.Slot, next.Hash)
 				if err != nil {
 					if ctx.Err() != nil {
-						return
+						return false
 					}
 					p.logger.Error(
 						"history expiry: failed to check block payloads",
 						"error", err,
 					)
-					return
+					return false
 				}
 				if inUse {
 					held = append(held, database.HeldBlock{
@@ -441,19 +471,23 @@ func (p *Pruner) prune(ctx context.Context) {
 					continue
 				}
 			}
+			if budget == 0 {
+				return true
+			}
+			budget--
 			if err := p.pruneBlock(ctx, next); err != nil {
 				if errors.Is(err, errExpiryAboveCeiling) {
-					return
+					return false
 				}
 				if ctx.Err() != nil {
-					return
+					return false
 				}
 				p.logger.Error(
 					"history expiry: failed to expire block",
 					"error",
 					err,
 				)
-				return
+				return false
 			}
 			cursor = next.Slot
 		}
@@ -464,15 +498,33 @@ func (p *Pruner) run(ctx context.Context) {
 	ticker := time.NewTicker(p.config.Frequency)
 	defer ticker.Stop()
 	p.refreshRetainedBound(ctx)
+	// backlog fires the round that follows one stopped at its bound. Any
+	// other round, including one an error ended, waits for the ticker.
+	var backlog <-chan time.Time
 	for {
 		select {
 		case <-ticker.C:
-			p.prune(ctx)
-			p.refreshRetainedBound(ctx)
+		case <-backlog:
 		case <-ctx.Done():
 			return
 		}
+		backlog = nil
+		if delay := p.round(ctx); delay > 0 {
+			backlog = time.After(delay)
+		}
 	}
+}
+
+// round runs one prune round. When the round stopped at its bound it returns
+// the backlog pause, never longer than the frequency; otherwise it returns 0
+// and the next round waits for the ticker.
+func (p *Pruner) round(ctx context.Context) time.Duration {
+	more := p.prune(ctx)
+	p.refreshRetainedBound(ctx)
+	if more {
+		return min(p.backlogDelay, p.config.Frequency)
+	}
+	return 0
 }
 
 func (p *Pruner) Start(ctx context.Context) error {
