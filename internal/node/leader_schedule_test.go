@@ -176,7 +176,7 @@ func TestLeaderScheduleEndpointCurrentEpoch(t *testing.T) {
 	source := &fakeLeaderScheduleSource{
 		currentEpoch: 10,
 		schedules: map[uint64][]*leader.Schedule{
-			10: {testSchedule(10, 1, 4320007, 4320003)},
+			10: {testSchedule(10, 1, 4320003, 4320007)},
 			11: {testSchedule(11, 1, 4752000)},
 		},
 	}
