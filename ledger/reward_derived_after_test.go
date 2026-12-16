@@ -129,7 +129,8 @@ func TestRewardAccountsAfterReadsEachStagedChangeOnce(t *testing.T) {
 // every staged change returns, over staged changes in several batches, a
 // staged rollback, a clear of the epoch, keys repeated across changes,
 // corrections staged between pages the way a recheck saves them, a batch that
-// appears between pages and a read of another epoch between pages.
+// appears or is replaced between pages and a read of another epoch between
+// pages.
 func TestRewardAfterIndexMatchesViewScan(t *testing.T) {
 	t.Parallel()
 	for seed := range uint64(300) {
@@ -217,7 +218,7 @@ func TestRewardAfterIndexMatchesViewScan(t *testing.T) {
 					fix.Accounts = append(fix.Accounts, &c)
 				}
 				grown := own
-				switch rng.IntN(8) {
+				switch rng.IntN(10) {
 				case 2:
 					// A rollback staged between pages.
 					own.rollbackTo = &ocommon.Point{Slot: uint64(rng.IntN(100))}
@@ -244,6 +245,16 @@ func TestRewardAfterIndexMatchesViewScan(t *testing.T) {
 				case 6:
 					// A read of another epoch between pages.
 					x.advance(8, nil, batches, opsOf())
+				case 7:
+					// A batch applied and another committed between pages.
+					for i, b := range batches {
+						if b != own {
+							batches[i] = &utxoSetBatch{rewardDerived: []RewardDerivedChange{
+								randomRewardChange(rng),
+							}}
+							break
+						}
+					}
 				}
 				grown.rewardDerived = append(grown.rewardDerived, fix)
 			}
