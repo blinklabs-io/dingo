@@ -19,7 +19,7 @@
 #
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-r RATE]
-#            [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
+#            [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES] [-B BINDIR]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -35,6 +35,10 @@
 #   -m BYTES maxEndorserBlockReferencesSize with -l 1 (default 524288; 0 keeps
 #           the template's 40000). Each transaction takes about 34 bytes of it,
 #           so 40000 caps an endorser block at about 1,170 transactions.
+#   -B BINDIR use prebuilt dingo, pqpump and pqnet binaries from BINDIR instead
+#           of building them, for a host without Go. BINDIR/build.env sets
+#           COMMIT, DIRTY and GO_VERSION for run.json. The generator still
+#           reads its templates relative to the repository root.
 #
 # The script exits non-zero, stopping the rest, as soon as a node exits.
 #
@@ -67,10 +71,11 @@ SECURITY_PARAM=""
 EPOCH_LENGTH=""
 EB_TXS_SIZE=""
 EB_REFERENCES_SIZE=""
+BIN_DIR=""
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:r:f:k:e:b:m:" opt; do
+while getopts "d:p:t:q:l:r:f:k:e:b:m:B:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -83,6 +88,7 @@ while getopts "d:p:t:q:l:r:f:k:e:b:m:" opt; do
 	e) EPOCH_LENGTH="${OPTARG}" ;;
 	b) EB_TXS_SIZE="${OPTARG}" ;;
 	m) EB_REFERENCES_SIZE="${OPTARG}" ;;
+	B) BIN_DIR="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -128,10 +134,24 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+if [[ -n "${BIN_DIR}" ]]; then
+	cp "${BIN_DIR}/dingo" "${BIN_DIR}/pqpump" "${BIN_DIR}/pqnet" "${RUN_DIR}/bin/"
+	# shellcheck source=/dev/null
+	. "${BIN_DIR}/build.env"
+else
+	(cd "${REPO_ROOT}" &&
+		go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/dingo" ./cmd/dingo &&
+		go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/pqpump" ./internal/test/devnet/pqnet/cmd/pqpump &&
+		go build -o "${RUN_DIR}/bin/pqnet" ./internal/test/devnet/pqnet)
+	COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+	DIRTY=false
+	if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)" ]]; then
+		DIRTY=true
+	fi
+	GO_VERSION="$(go env GOVERSION)"
+fi
 (cd "${REPO_ROOT}" &&
-	go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/dingo" ./cmd/dingo &&
-	go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/pqpump" ./internal/test/devnet/pqnet/cmd/pqpump &&
-	go run ./internal/test/devnet/pqnet \
+	"${RUN_DIR}/bin/pqnet" \
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
@@ -186,11 +206,6 @@ start_node() {
 
 write_run_json() {
 	local end_load="$1"
-	local commit dirty=false
-	commit="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
-	if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)" ]]; then
-		dirty=true
-	fi
 	cat >"${RUN_DIR}/run.json" <<EOF
 {
   "pq": $(as_bool "${PQ}"),
@@ -205,9 +220,9 @@ write_run_json() {
   "duration_seconds": ${DURATION},
   "scrape_interval_seconds": ${SCRAPE_INTERVAL},
   "sample_interval_seconds": ${SAMPLE_INTERVAL},
-  "dingo_commit": "${commit}",
-  "dingo_tree_dirty": ${dirty},
-  "go_version": "$(go env GOVERSION)",
+  "dingo_commit": "${COMMIT}",
+  "dingo_tree_dirty": ${DIRTY},
+  "go_version": "${GO_VERSION}",
   "nproc": $(nproc),
   "clock_ticks_per_second": $(getconf CLK_TCK),
   "loadavg_start": "${START_LOAD}",
