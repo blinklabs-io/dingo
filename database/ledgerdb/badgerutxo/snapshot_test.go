@@ -15,12 +15,12 @@
 package badgerutxo_test
 
 import (
-	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -130,19 +130,41 @@ func TestSnapshotReleaseWaitsForReadsInFlight(t *testing.T) {
 			return nil
 		})
 	}()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(finish) }) }
+	defer release()
+	waiting := make(chan struct{})
+	var waitOnce sync.Once
+	snap.OnReleaseWaitForTest(func() { waitOnce.Do(func() { close(waiting) }) })
 	<-inRead
-	closed := make(chan struct{})
+	// Badger panics when a transaction is discarded under an open iterator;
+	// the panic is carried back so it fails the assertion below.
+	closed := make(chan any, 1)
 	go func() {
+		defer func() { closed <- recover() }()
 		_ = snap.Close()
-		close(closed)
 	}()
+	// Close either reaches its wait for the read, or returns without one.
 	select {
-	case <-closed:
-		t.Fatal("Close returned while a read was iterating the snapshot")
-	case <-time.After(100 * time.Millisecond):
+	case <-waiting:
+	case p := <-closed:
+		t.Fatalf(
+			"Close returned while a read was iterating the snapshot: %v",
+			p,
+		)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("Close neither waited for the read nor returned")
 	}
-	close(finish)
-	<-closed
+	release()
+	require.Nil(
+		t,
+		testutil.RequireReceive(
+			t,
+			closed,
+			testutil.AsyncWait,
+			"Close after the read ended",
+		),
+	)
 	wg.Wait()
 	require.NoError(t, readErr)
 	require.Equal(t, 3, seen)
@@ -181,17 +203,22 @@ func TestSnapshotHistoricalViewPreservesItsParent(t *testing.T) {
 	held, err := snap.AsOf(point(10, 1))
 	require.NoError(t, err)
 	t.Cleanup(held.Close)
+	waiting := make(chan struct{})
+	var waitOnce sync.Once
+	snap.OnReleaseWaitForTest(func() { waitOnce.Do(func() { close(waiting) }) })
 	closed := make(chan error, 1)
 	go func() { closed <- snap.Close() }()
-	require.Eventually(t, func() bool {
-		_, _, err := snap.Get(ref(1, 0))
-		return errors.Is(err, badgerutxo.ErrSnapshotReleased)
-	}, 5*time.Second, time.Millisecond, "parent enters its closing state")
 	select {
+	case <-waiting:
 	case <-closed:
-		t.Fatal("parent closed while a historical view still held its transaction")
-	default:
+		t.Fatal(
+			"parent closed while a historical view still held its transaction",
+		)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("parent neither waited for the historical view nor closed")
 	}
+	_, _, err = snap.Get(ref(1, 0))
+	require.ErrorIs(t, err, badgerutxo.ErrSnapshotReleased)
 	_, live, err = held.Get(ref(1, 0))
 	require.NoError(t, err)
 	require.True(t, live)
@@ -199,7 +226,7 @@ func TestSnapshotHistoricalViewPreservesItsParent(t *testing.T) {
 	select {
 	case err := <-closed:
 		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("historical view retained its parent after release or failure")
 	}
 	_, err = snap.AsOf(point(10, 1))

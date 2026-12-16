@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/plugin"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // IndexerOptions configures NewIndexerDatabase. The zero value is a plain
@@ -39,6 +40,8 @@ type IndexerOptions struct {
 	// WrapBlocks, when set, receives the consensus database's block store
 	// before the IndexerDB reads blocks through it.
 	WrapBlocks func(blob.BlobStore) blob.BlobStore
+	// PromRegistry, when set, receives the database's metrics.
+	PromRegistry prometheus.Registerer
 }
 
 // NewIndexerDatabase composes an IndexerDB over consensus for a test, as a
@@ -99,11 +102,12 @@ func NewIndexerDatabase(
 	db, err := database.New(
 		context.Background(),
 		&database.Config{
-			DataDir:     dir,
-			Logger:      consensusConfig.Logger,
-			Role:        database.RoleIndexer,
-			StorageMode: types.StorageModeAPI,
-			Network:     consensusConfig.Network,
+			DataDir:      dir,
+			Logger:       consensusConfig.Logger,
+			Role:         database.RoleIndexer,
+			PromRegistry: opts.PromRegistry,
+			StorageMode:  types.StorageModeAPI,
+			Network:      consensusConfig.Network,
 			AlonzoLovelacePerUtxoWord: consensusConfig.
 				AlonzoLovelacePerUtxoWord,
 		},

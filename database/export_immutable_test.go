@@ -50,7 +50,7 @@ func RawBlobStoreForTest(store blob.BlobStore) blob.BlobStore {
 func TombstoneBlockForTest(db *Database, slot uint64, hash []byte) error {
 	txn := db.BlockBlobTxn()
 	defer txn.Rollback() //nolint:errcheck
-	if err := db.tombstoneBlockTxn(txn, slot, hash); err != nil {
+	if err := tombstoneBlock(db, txn, slot, hash); err != nil {
 		return err
 	}
 	return txn.Commit()

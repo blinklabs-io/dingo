@@ -15,13 +15,28 @@
 package badgerutxo
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
+	"github.com/blinklabs-io/dingo/database/internal/badgermem"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
+
+// WithRetryNotifyForTest observes the retry Open makes after an empty
+// memtable: afterFailedAttempt runs once the first attempt has released its
+// directory lock, lockBusy each time the wait then finds that lock held.
+func WithRetryNotifyForTest(afterFailedAttempt, lockBusy func()) Option {
+	return func(s *Store) {
+		s.retryNotify = badgermem.Notify{
+			AfterFailedAttempt: afterFailedAttempt,
+			LockBusy:           lockBusy,
+		}
+	}
+}
 
 // DecodeLegacyAccountForTest decodes r through the account encoding that
 // predates CIP-0163 activation provenance.
@@ -320,6 +335,20 @@ func (s *Store) RewriteOutputForTest(output Output) error {
 	return s.db.Update(func(txn *badger.Txn) error {
 		return txn.Set(utxoKey(output.Ref), output.Cbor)
 	})
+}
+
+// OnReadBlockedForTest sets f to run when a read must wait for a chunked
+// batch to end. Call it before any read starts.
+func (s *Store) OnReadBlockedForTest(f func()) {
+	s.onReadBlocked = f
+}
+
+// OnReleaseWaitForTest sets f to run when releasing a snapshot must wait for
+// a read in flight.
+func (s *Store) OnReleaseWaitForTest(f func()) {
+	s.snap.mu.Lock()
+	defer s.snap.mu.Unlock()
+	s.snap.onReleaseWait = f
 }
 
 // DurableVersionForTest reads Badger's last committed write version.
@@ -806,4 +835,196 @@ func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
 		return drepRef{}, errors.New("badgerutxo: malformed DRep power key")
 	}
 	return drepRef{typ: typ, drep: string(rest[1:])}, nil
+}
+
+// RestoredKeysOrderedForTest returns how many journal-restored rows reads as
+// of a slot have put in key order.
+func (s *Store) RestoredKeysOrderedForTest() uint64 {
+	return s.restoredKeysOrdered.Load()
+}
+
+// DeleteRawForTest deletes key.
+func (s *Store) DeleteRawForTest(key []byte) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return txn.Delete(key)
+	})
+}
+
+// StoredSlotsForTest returns the slot of every key Badger still stores a
+// version of under tag, deleted or not, in key order. A key too short to hold
+// a slot is reported as the largest slot.
+func (s *Store) StoredSlotsForTest(tag byte) ([]uint64, error) {
+	var out []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{tag}
+		opts.PrefetchValues = false
+		opts.AllVersions = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		var last []byte
+		for it.Rewind(); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if last != nil && bytes.Equal(k, last) {
+				continue
+			}
+			last = append(last[:0], k...)
+			if len(k) < 9 {
+				// A key too short to hold a slot is not a row.
+				out = append(out, ^uint64(0))
+				continue
+			}
+			out = append(out, binary.BigEndian.Uint64(k[1:9]))
+		}
+		return nil
+	})
+	return out, err
+}
+
+// BeginReclaimForTest leaves the store as a reclaim of the ranges of tag
+// holding positions does when it stops before dropping them.
+func (s *Store) BeginReclaimForTest(tag byte, positions ...uint64) error {
+	var f reclaimedFamily
+	for _, g := range reclaimedFamilies {
+		if g.tag == tag {
+			f = g
+		}
+	}
+	if f.tag != tag {
+		return fmt.Errorf("no reclaimed family %q", tag)
+	}
+	var prefixes [][]byte
+	for _, pos := range positions {
+		prefixes = append(prefixes, f.prefix(pos>>f.bits))
+	}
+	v, err := encodeReclaimPrefixes(prefixes)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(txn *badger.Txn) error {
+		for _, p := range prefixes {
+			if err := txn.Set(p, []byte{1}); err != nil {
+				return err
+			}
+		}
+		return txn.Set(reclaimKey, v)
+	})
+}
+
+// SkipDropPrefixForTest makes the reclaim's DropPrefix a no-op that reports
+// success, as badger's does when its level 0 compaction fails, until restore
+// is called.
+func SkipDropPrefixForTest() (restore func()) {
+	prev := dropPrefixes
+	dropPrefixes = func(*badger.DB, ...[]byte) error { return nil }
+	return func() { dropPrefixes = prev }
+}
+
+// ReclaimPrefixForTest is the placeholder key a reclaim writes for the range
+// of tag holding pos.
+func ReclaimPrefixForTest(tag byte, pos uint64) []byte {
+	for _, f := range reclaimedFamilies {
+		if f.tag == tag {
+			return f.prefix(pos >> f.bits)
+		}
+	}
+	return nil
+}
+
+// ReclaimPendingForTest reports whether a reclaim is recorded as under way.
+func (s *Store) ReclaimPendingForTest() (bool, error) {
+	return s.HasKeyForTest(reclaimKey)
+}
+
+// ReclaimRangeSlotsForTest is the number of slots in one reclaimed range.
+const ReclaimRangeSlotsForTest = uint64(1) << reclaimSlotBits
+
+// MaxBatchCountForTest is the most writes one badger transaction holds.
+func (s *Store) MaxBatchCountForTest() int64 { return s.db.MaxBatchCount() }
+
+// DeleteMarkersBeforePruneStartForTest returns how many deleted keys of the
+// family under tag a prune steps over before its first live key: the keys at
+// or after the place its scan starts whose newest version is a delete marker.
+func (s *Store) DeleteMarkersBeforePruneStartForTest(tag byte) (int, error) {
+	var n int
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{tag}
+		opts.PrefetchValues = false
+		opts.AllVersions = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		if err := seekPruneStart(txn, it, tag); err != nil {
+			return err
+		}
+		var last []byte
+		for ; it.Valid(); it.Next() {
+			k := it.Item().Key()
+			// Versions of a key come newest first; only the newest says
+			// whether the key is live.
+			if last != nil && string(k) == string(last) {
+				continue
+			}
+			if !it.Item().IsDeletedOrExpired() {
+				return nil
+			}
+			last = it.Item().KeyCopy(last[:0])
+			n++
+		}
+		return nil
+	})
+	return n, err
+}
+
+// FamilySlotsForTest returns the slot in the key of every live row of the
+// family under tag, whose keys are the tag followed by a big-endian slot.
+func (s *Store) FamilySlotsForTest(tag byte) ([]uint64, error) {
+	var slots []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{tag}
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			k := it.Item().Key()
+			if len(k) < 9 {
+				return fmt.Errorf("badgerutxo: short key %x", k)
+			}
+			slots = append(slots, binary.BigEndian.Uint64(k[1:9]))
+		}
+		return nil
+	})
+	return slots, err
+}
+
+// LateSlotsForTest returns the slots of the family under tag that hold a late
+// slot marker.
+func (s *Store) LateSlotsForTest(tag byte) ([]uint64, error) {
+	var slots []uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		_, marks, err := scanLateSlots(txn, tag, math.MaxUint64)
+		for _, m := range marks {
+			slots = append(
+				slots, binary.BigEndian.Uint64(m.key[len(m.key)-8:]),
+			)
+		}
+		return err
+	})
+	return slots, err
+}
+
+// DropLateMarksAfterForTest reads the late slot markers of the family under
+// tag as a prune does, runs between, and then drops the markers read.
+func (s *Store) DropLateMarksAfterForTest(tag byte, between func()) error {
+	var marks []lateMark
+	if err := s.db.View(func(txn *badger.Txn) error {
+		var err error
+		_, marks, err = scanLateSlots(txn, tag, math.MaxUint64)
+		return err
+	}); err != nil {
+		return err
+	}
+	between()
+	return s.dropLateMarks(marks)
 }

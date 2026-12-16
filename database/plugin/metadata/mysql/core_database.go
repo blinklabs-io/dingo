@@ -25,10 +25,35 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
-func coreDSN(dsn string) (string, string, error) {
+// dsnParseError reports a DSN the MySQL driver rejected without the
+// driver's message. The driver splits the database name off at the last '/'
+// and the parameters at the '?' after it, so an unencoded '/' in a password
+// moves the rest of the password into a database name or parameter value,
+// which the driver quotes when it rejects it. errors.Is and errors.As still
+// reach the driver's error.
+type dsnParseError struct {
+	err error
+}
+
+func (e *dsnParseError) Error() string {
+	return "parse MySQL DSN: the driver rejected the connection string"
+}
+
+func (e *dsnParseError) Unwrap() error { return e.err }
+
+// parseDSN parses dsn with the MySQL driver. Its error never quotes dsn.
+func parseDSN(dsn string) (*mysqldriver.Config, error) {
 	parsed, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
-		return "", "", fmt.Errorf("parse MySQL DSN: %w", err)
+		return nil, &dsnParseError{err: err}
+	}
+	return parsed, nil
+}
+
+func coreDSN(dsn string) (string, string, error) {
+	parsed, err := parseDSN(dsn)
+	if err != nil {
+		return "", "", err
 	}
 	if parsed.DBName == "" {
 		return "", "", errors.New(
@@ -40,9 +65,9 @@ func coreDSN(dsn string) (string, string, error) {
 }
 
 func indexerProfileDSN(dsn, profile string) (string, string, error) {
-	parsed, err := mysqldriver.ParseDSN(dsn)
+	parsed, err := parseDSN(dsn)
 	if err != nil {
-		return "", "", fmt.Errorf("parse MySQL DSN: %w", err)
+		return "", "", err
 	}
 	if parsed.DBName == "" {
 		return "", "", errors.New(

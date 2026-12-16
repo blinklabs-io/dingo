@@ -589,10 +589,10 @@ func newAccountListServer(
 	return srv
 }
 
-func newUniverseTestClient(srv *httptest.Server) *KoiosClient {
+func newUniverseTestClient(t testing.TB, srv *httptest.Server) *KoiosClient {
 	return &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: 2 * time.Second},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 }
@@ -609,7 +609,7 @@ func TestResolveKoiosAccountUniverseCachedReusesCrawlAcrossEpochs(
 
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a", "stake_test1b")
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -645,7 +645,7 @@ func TestResolveKoiosAccountUniverseCachedRefreshesForNewerEpoch(t *testing.T) {
 
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a")
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -725,7 +725,7 @@ func TestResolveKoiosAccountUniverseCachedWithEmptyCrawl(t *testing.T) {
 
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls)
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -752,7 +752,7 @@ func TestResolveKoiosAccountUniverseCachedRefusesUnboundedReuse(t *testing.T) {
 
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a")
-	koios := newUniverseTestClient(srv)
+	koios := newUniverseTestClient(t, srv)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -2267,7 +2267,7 @@ func TestGetTxInfosNamesOffendingTransactionOnDecodeFailure(t *testing.T) {
 	))
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.GetTxInfos(t.Context(), []string{"aaaa", "bbbb"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "bbbb",
@@ -2301,7 +2301,7 @@ func TestGetTxInfosDecodesRealCollateralChunk(t *testing.T) {
 	))
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	items, err := k.GetTxInfos(t.Context(), []string{"aaaa", "bbbb"})
 	require.NoError(t, err)
 	require.Len(t, items, 2)

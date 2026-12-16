@@ -1110,6 +1110,16 @@ func DefaultDMQConfig() DMQConfig {
 	}
 }
 
+// DefaultBarkMaxRequestBytes is the default bound on one Bark request
+// message: 16 MiB. Archive, database and lifecycle requests are small: a
+// FetchBlock reference is under 100 bytes, so 16 MiB holds over 160000 of
+// them. The largest legitimate message is an EventService PublishBatch. An
+// event carries at most one block, under 92 KiB (the mainnet maxBlockBodySize
+// of 90112 bytes plus a maxBlockHeaderSize of 1100), so 16 MiB holds a batch
+// of about 170 blocks; a publisher splits a larger batch. It equals the bound
+// a Bark client applies to each message it reads.
+const DefaultBarkMaxRequestBytes = 16 << 20
+
 type Config struct {
 	// ServerCoreNamespace is resolved from an adopted SQL server store at
 	// startup. It is internal state, not a YAML, environment or CLI setting.
@@ -1152,8 +1162,11 @@ type Config struct {
 	// all-interfaces "0.0.0.0" default; set explicitly to widen that on
 	// purpose.
 	BarkHost string `yaml:"barkHost"                                     envconfig:"DINGO_BARK_HOST"`
-	// BarkClientCAFilePath is a legacy configuration input with no effect.
-	// Dingo APIs do not authenticate or authorize callers.
+	// BarkClientCAFilePath is a PEM bundle of the CAs that may sign client
+	// certificates for Bark. It is required, along with
+	// tlsCertFilePath/tlsKeyFilePath, once certificate fingerprints are set
+	// for the database or lifecycle service. Every other Bark service
+	// accepts a client that presents no certificate.
 	BarkClientCAFilePath string `yaml:"barkClientCaFilePath"                         envconfig:"DINGO_BARK_CLIENT_CA_FILE_PATH"`
 	// BarkArchiveMaxConcurrentFetches optionally bounds how many
 	// ArchiveService FetchBlock requests Bark serves at once; a request over
@@ -1172,8 +1185,9 @@ type Config struct {
 	// allowance. Zero (the default) is unlimited; a negative value is
 	// rejected.
 	BarkArchiveCallerLookupsPerSecond int `yaml:"barkArchiveCallerLookupsPerSecond"            envconfig:"DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND"`
-	// BarkOperatorCertificateFingerprints is a legacy configuration input with no effect.
-	// Dingo APIs do not authenticate or authorize callers.
+	// BarkOperatorCertificateFingerprints pins the client certificates, as
+	// hex SHA-256 of their DER bytes, that may call Bark's database service.
+	// Empty (the default) leaves the service open to anonymous callers.
 	BarkOperatorCertificateFingerprints []string `yaml:"barkOperatorCertificateFingerprints"          envconfig:"DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	// BarkLifecycleEnabled explicitly mounts Bark's remote node lifecycle
 	// service. It defaults to false.
@@ -1184,6 +1198,10 @@ type Config struct {
 	// BarkEventPublishEnabled additionally lets EventService accept Publish
 	// and PublishBatch. It requires BarkEventEnabled and defaults to false.
 	BarkEventPublishEnabled bool `yaml:"barkEventPublishEnabled" envconfig:"DINGO_BARK_EVENT_PUBLISH_ENABLED"`
+	// BarkMaxRequestBytes bounds each Connect request message Bark reads,
+	// compressed and decompressed. The default is DefaultBarkMaxRequestBytes
+	// and zero is unlimited; a negative value is rejected.
+	BarkMaxRequestBytes int `yaml:"barkMaxRequestBytes" envconfig:"DINGO_BARK_MAX_REQUEST_BYTES"`
 	// BarkEventNodeID is the origin_node_id EventService puts on this
 	// node's events. Empty selects a random identifier for each process
 	// run, so no host or infrastructure name is published.
@@ -1203,8 +1221,10 @@ type Config struct {
 	// with dingo.WithBarkEventSources, is not read from the environment,
 	// and defaults to none.
 	BarkEventSources []BarkEventSource `yaml:"barkEventSources" ignored:"true"`
-	// BarkLifecycleOperatorCertificateFingerprints is a legacy configuration input with no effect.
-	// Dingo APIs do not authenticate or authorize callers.
+	// BarkLifecycleOperatorCertificateFingerprints pins the client
+	// certificates, as hex SHA-256 of their DER bytes, that may call Bark's
+	// lifecycle service. Empty (the default) leaves it open to anonymous
+	// callers.
 	BarkLifecycleOperatorCertificateFingerprints []string `yaml:"barkLifecycleOperatorCertificateFingerprints" envconfig:"DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	CORSAllowedOrigins                           []string `yaml:"corsAllowedOrigins"                           envconfig:"DINGO_CORS_ALLOWED_ORIGINS"`
 	// MetricsBindAddr is the interface used by the unauthenticated
@@ -1551,11 +1571,10 @@ type Config struct {
 	// CIP0203Enabled adds the build version to forged block identifiers.
 	CIP0203Enabled bool `yaml:"cip0203Enabled" envconfig:"DINGO_CIP0203_ENABLED"`
 
-	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee) in
-	// basis points, [0, 10000] (150 = 1.5%); 0 disables it. Consensus-affecting
-	// and off by default; effective only in Dijkstra and later. Enable a nonzero
-	// value only where every node also enables the same value. See
-	// ledger/epochengine/reward_calculation.go.
+	// MinPoolMargin is accepted for compatibility. It is validated to
+	// [0, 10000] and persisted as a startup gate, but does not affect Dijkstra
+	// validation or rewards, which use the enacted minPoolMargin and
+	// minPoolCost protocol parameters.
 	MinPoolMargin uint `yaml:"minPoolMargin"                          envconfig:"DINGO_MIN_POOL_MARGIN"`
 	// Experimental pre-Dijkstra CIP-50 override. Dijkstra rewards use the
 	// enacted MaxPledgeLeverage protocol parameter instead. This setting is
@@ -1628,11 +1647,13 @@ type Config struct {
 	DatabaseLifecycle DatabaseLifecycleConfig `yaml:"databaseLifecycle"`
 
 	// PlannerStatsRefreshEnabled runs SQLite's incremental planner-statistics
-	// maintenance (a bounded ANALYZE) when the node starts and after each
+	// maintenance when the node starts and after each
 	// epoch rollover once some table has grown enough since the
 	// last run. A database that never ran ANALYZE has no sqlite_stat1, and
 	// without it some queries scan most of a large table instead of seeking an
-	// index. Each run samples at most 1000 rows per index.
+	// index. Small databases use native ANALYZE under a byte cap. Large
+	// databases copy at most 1000 rows per table into a bounded scratch
+	// database, with additional bounded index-prefix probes.
 	// Enabled by default; this is an escape hatch, not a tuning knob. Other
 	// metadata backends are unaffected.
 	PlannerStatsRefreshEnabled bool `yaml:"plannerStatsRefreshEnabled" envconfig:"DINGO_PLANNER_STATS_REFRESH_ENABLED"`
@@ -2184,36 +2205,49 @@ func applyMidnightNetworkDefaults(cfg *Config) {
 	if !ok {
 		return
 	}
-	if cfg.Midnight.CNightPolicyID == "" {
-		cfg.Midnight.CNightPolicyID = defaults.CNightPolicyID
+	// A blank YAML value receives a default and must follow later network
+	// changes. Only nonempty overrides belong to the configured network.
+	apply := func(key string, field *string, value string) {
+		if *field == "" {
+			delete(cfg.midnightYAMLFields, key)
+			*field = value
+		}
 	}
-	if cfg.Midnight.CNightAssetName == "" {
-		cfg.Midnight.CNightAssetName = defaults.CNightAssetName
-	}
-	if cfg.Midnight.MappingValidatorAddress == "" {
-		cfg.Midnight.MappingValidatorAddress = defaults.MappingValidatorAddress
-	}
-	if cfg.Midnight.AuthTokenAssetName == "" {
-		cfg.Midnight.AuthTokenAssetName = defaults.AuthTokenAssetName
-	}
-	if cfg.Midnight.CommitteeCandidateAddress == "" {
-		cfg.Midnight.CommitteeCandidateAddress = defaults.CommitteeCandidateAddress
-	}
-	if cfg.Midnight.TechnicalCommitteeAddress == "" {
-		cfg.Midnight.TechnicalCommitteeAddress = defaults.TechnicalCommitteeAddress
-	}
-	if cfg.Midnight.TechnicalCommitteePolicyID == "" {
-		cfg.Midnight.TechnicalCommitteePolicyID = defaults.TechnicalCommitteePolicyID
-	}
-	if cfg.Midnight.CouncilAddress == "" {
-		cfg.Midnight.CouncilAddress = defaults.CouncilAddress
-	}
-	if cfg.Midnight.CouncilPolicyID == "" {
-		cfg.Midnight.CouncilPolicyID = defaults.CouncilPolicyID
-	}
-	if cfg.Midnight.PermissionedCandidatePolicy == "" {
-		cfg.Midnight.PermissionedCandidatePolicy = defaults.PermissionedCandidatePolicy
-	}
+	midnight := &cfg.Midnight
+	apply("cnightPolicyId", &midnight.CNightPolicyID, defaults.CNightPolicyID)
+	apply("cnightAssetName", &midnight.CNightAssetName, defaults.CNightAssetName)
+	apply(
+		"mappingValidatorAddress",
+		&midnight.MappingValidatorAddress,
+		defaults.MappingValidatorAddress,
+	)
+	apply(
+		"authTokenAssetName",
+		&midnight.AuthTokenAssetName,
+		defaults.AuthTokenAssetName,
+	)
+	apply(
+		"committeeCandidateAddress",
+		&midnight.CommitteeCandidateAddress,
+		defaults.CommitteeCandidateAddress,
+	)
+	apply(
+		"technicalCommitteeAddress",
+		&midnight.TechnicalCommitteeAddress,
+		defaults.TechnicalCommitteeAddress,
+	)
+	apply(
+		"technicalCommitteePolicyId",
+		&midnight.TechnicalCommitteePolicyID,
+		defaults.TechnicalCommitteePolicyID,
+	)
+	apply("councilAddress", &midnight.CouncilAddress, defaults.CouncilAddress)
+	apply("councilPolicyId", &midnight.CouncilPolicyID, defaults.CouncilPolicyID)
+	apply(
+		"permissionedCandidatePolicy",
+		&midnight.PermissionedCandidatePolicy,
+		defaults.PermissionedCandidatePolicy,
+	)
 }
 
 func clearMidnightNetworkDefaults(cfg *Config, network string) {
@@ -2408,6 +2442,10 @@ type MithrilAggregatorConfig struct {
 	// file, not from registration requests, and a signer can register only
 	// the key the file pins to its pool.
 	StakeDistributionFile string `yaml:"stakeDistributionFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_STAKE_DISTRIBUTION_FILE"`
+	// CloseStakeFraction is the share of the stake distribution's total that
+	// registered signers must hold before the signer set can be closed. Zero
+	// or unset means 2/3; otherwise it must be in (0, 1].
+	CloseStakeFraction float64 `yaml:"closeStakeFraction"    envconfig:"DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION"`
 	// OperatorTokenFile is a legacy configuration input with no effect.
 	// Dingo APIs do not authenticate or authorize callers.
 	OperatorTokenFile string `yaml:"operatorTokenFile"     envconfig:"DINGO_MITHRIL_AGGREGATOR_OPERATOR_TOKEN_FILE"`
@@ -2540,6 +2578,7 @@ func newDefaultConfig() *Config {
 		BarkClientCAFilePath:                "",
 		BarkOperatorCertificateFingerprints: nil,
 		BarkLifecycleEnabled:                false,
+		BarkMaxRequestBytes:                 DefaultBarkMaxRequestBytes,
 		BarkLifecycleOperatorCertificateFingerprints: nil,
 		CORSAllowedOrigins:                           []string{"*"},
 		Topology:                                     "",

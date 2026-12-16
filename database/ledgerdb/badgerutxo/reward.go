@@ -300,6 +300,49 @@ func (s *Store) RewardEpochs() ([]uint64, error) {
 	return out, err
 }
 
+// errFirstRow ends a read at the first row it reaches.
+var errFirstRow = errors.New("badgerutxo: first row")
+
+// RewardEpochsAt is RewardEpochs as a rollback to slot would leave the rows:
+// it reads the first row of each epoch and seeks to the next epoch.
+func (s *Store) RewardEpochsAt(slot uint64) ([]uint64, error) {
+	var out []uint64
+	prefix := []byte{RewardEpochTag}
+	err := s.view(func(txn *badger.Txn) error {
+		j, err := s.readJournalAfter(txn, prefix, nil, nil, slot)
+		if err != nil {
+			return err
+		}
+		restored := s.presentRestored(j)
+		var from []byte
+		for {
+			var first []byte
+			err := s.rowsWithRestored(txn, prefix, from, nil, j, restored,
+				func(k, _ []byte) error {
+					first = k
+					return errFirstRow
+				})
+			if err != nil && !errors.Is(err, errFirstRow) {
+				return err
+			}
+			if first == nil {
+				return nil
+			}
+			ref, err := DecodeRewardEpochRowKey(first)
+			if err != nil {
+				return err
+			}
+			epoch := ref.Epoch
+			out = append(out, epoch)
+			if epoch == ^uint64(0) {
+				return nil
+			}
+			from = RewardEpochPrefix(epoch + 1)
+		}
+	})
+	return out, err
+}
+
 // LoadRewardOutputs replaces the store's reward rows with the ones feed
 // supplies, each as a primary key and value, and marks them loaded, for a
 // store from before it kept them.

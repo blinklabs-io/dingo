@@ -17,6 +17,7 @@ package ouroboros
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -194,21 +195,43 @@ func leiosCertifiedRecoveryFixture(
 // before the relay answers does. Do not probe the slot here: the next request's
 // ErrRequestSlotAbandoned is what fails the connection, and the production path
 // under test must be the caller that observes and classifies it.
+//
+// mockDone must be the conversation channel of conn, whose last entry is the
+// unanswered BlockTxsRequest input. It closes once the mock has decoded that
+// request, so the cancellation below always abandons an in-flight request and
+// cannot preempt the send.
 func poisonLeiosFetchBlockTxsSlot(
 	t *testing.T,
 	conn *gouroboros.Connection,
+	mockDone <-chan error,
 	point ocommon.Point,
 	bitmap map[uint16]uint64,
 ) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		50*time.Millisecond,
-	)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	resp, err := conn.LeiosFetch().Client.BlockTxsRequest(ctx, point, bitmap)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Nil(t, resp)
+	type blockTxsResult struct {
+		resp protocol.Message
+		err  error
+	}
+	resultCh := make(chan blockTxsResult, 1)
+	go func() {
+		resp, err := conn.LeiosFetch().Client.BlockTxsRequest(
+			ctx,
+			point,
+			bitmap,
+		)
+		resultCh <- blockTxsResult{resp: resp, err: err}
+	}()
+	requireLeiosFetchConversationDone(t, mockDone)
+	cancel()
+	select {
+	case result := <-resultCh:
+		require.ErrorIs(t, result.err, context.Canceled)
+		require.Nil(t, result.resp)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("cancelled BlockTxsRequest did not return")
+	}
 }
 
 // TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver is the
@@ -279,7 +302,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	require.True(t, cm.AddConnection(deadConn, false, "dead"))
 	require.True(t, cm.AddConnection(healthyConn, false, "healthy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -321,7 +344,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 			leiosStoreAuthoritative,
 		),
 	)
-	poisonLeiosFetchBlockTxsSlot(t, deadConn, point, bitmap)
+	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	// Synchronize with the mock accepting the unanswered request. The slot is
 	// now abandoned, but the connection remains live until the production fetch
 	// below diagnoses it.
@@ -346,7 +369,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	evt := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the dead leios-fetch connection",
 	)
 	require.Equal(t, deadConn.Id(), evt.ConnectionId)
@@ -364,7 +387,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	require.Eventually(
 		t,
 		func() bool { return cm.GetConnectionById(deadConn.Id()) == nil },
-		2*time.Second,
+		testutil.AsyncWait,
 		time.Millisecond,
 		"diagnosed connection was not removed",
 	)
@@ -372,7 +395,9 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	// The remaining peer cannot serve the second, still-incomplete endorser
 	// block. It never answers, so its request slot is abandoned and the
 	// connection is diagnosed dead and recycled like deadConn.
-	poisonLeiosFetchBlockTxsSlot(t, healthyConn, point2, bitmap2)
+	poisonLeiosFetchBlockTxsSlot(
+		t, healthyConn, healthyDone, point2, bitmap2,
+	)
 
 	err := o.FetchEndorserBlockByPoint(
 		context.Background(),
@@ -385,7 +410,7 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 	evt2 := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the second dead leios-fetch connection",
 	)
 	require.Equal(t, healthyConn.Id(), evt2.ConnectionId)
@@ -399,10 +424,23 @@ func TestFetchEndorserBlockByPointRecyclesDeadConnectionAndFailsOver(
 		t,
 		o.FetchEndorserBlockByPoint(context.Background(), point.Slot, point.Hash),
 	)
-	testutil.RequireNoReceive(
+	// Recycle requests are published before the fetch returns, and one
+	// subscriber receives events in publication order, so the marker below
+	// arrives only after every request the three fetches published.
+	marker := ledger.ConnectionRecycleRequestedEvent{Reason: "test_marker"}
+	bus.Publish(
+		ledger.ConnectionRecycleRequestedEventType,
+		event.NewEvent(ledger.ConnectionRecycleRequestedEventType, marker),
+	)
+	require.Equal(
 		t,
-		recycled,
-		100*time.Millisecond,
+		marker,
+		testutil.RequireReceive(
+			t,
+			recycled,
+			testutil.AsyncWait,
+			"recycle marker was not delivered",
+		),
 		"recycle request repeated for an already-diagnosed connection",
 	)
 
@@ -437,7 +475,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(deadConn, false, "dead"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -468,7 +506,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 			leiosStoreAuthoritative,
 		),
 	)
-	poisonLeiosFetchBlockTxsSlot(t, deadConn, point, bitmap)
+	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	requireLeiosFetchConversationDone(t, deadDone)
 
 	err := o.FetchEndorserBlockByPoint(
@@ -483,7 +521,7 @@ func TestFetchEndorserBlockByPointFailsWhenSolePeerCannotAnswer(t *testing.T) {
 	evt := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the sole dead leios-fetch connection",
 	)
 	require.Equal(t, deadConn.Id(), evt.ConnectionId)
@@ -505,7 +543,7 @@ func TestFetchEndorserBlockByPointReportsNoPeer(t *testing.T) {
 		connmanager.ConnectionManagerConfig{},
 	)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -529,7 +567,7 @@ func TestFetchEndorserBlockByPointReportsNoPeerAfterDisconnect(t *testing.T) {
 		connmanager.ConnectionManagerConfig{},
 	)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -601,7 +639,7 @@ func TestFetchEndorserBlockByPointPrefersExactOfferSource(t *testing.T) {
 	require.True(t, cm.AddConnection(wrongConn, false, "wrong"))
 	require.True(t, cm.AddConnection(offeredConn, false, "offered"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -685,7 +723,7 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(stalledConn, false, "stalled"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -709,7 +747,7 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 			data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 			return ok && !data.completeTxCache()
 		},
-		2*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch never reached the stalled transaction request",
 	)
 	cancel()
@@ -717,13 +755,54 @@ func TestFetchEndorserBlockByPointHonoursCallerBudget(t *testing.T) {
 	err := testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch ignored the cancelled caller context",
 	)
 	require.ErrorIs(t, err, context.Canceled)
 	guard := o.leiosFetchGuardFor(stalledConn.Id())
 	require.Zero(t, guard.consecutiveFailures.Load())
 	require.False(t, guard.inCooldown(time.Now()))
+}
+
+// expirableDeadlineContext is a caller context whose deadline passes when the
+// test calls expire rather than when a timer fires. Deadline reports the time
+// it was given, so the fetch budgets against it as against a real deadline,
+// and the test decides when that deadline has passed.
+type expirableDeadlineContext struct {
+	context.Context
+
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newExpirableDeadlineContext(deadline time.Time) *expirableDeadlineContext {
+	return &expirableDeadlineContext{
+		Context:  context.Background(),
+		deadline: deadline,
+		done:     make(chan struct{}),
+	}
+}
+
+func (c *expirableDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func (c *expirableDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *expirableDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expirableDeadlineContext) expire() {
+	c.once.Do(func() { close(c.done) })
 }
 
 // TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer verifies that a
@@ -734,7 +813,7 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 	t.Parallel()
 
 	_, manifestRaw, point, _ := leiosCertifiedRecoveryFixture(t, 0x56, 376042)
-	stalledConn, _ := newLeiosFetchConversation(
+	stalledConn, stalledDone := newLeiosFetchConversation(
 		t,
 		append(
 			leiosFetchHandshake(),
@@ -760,7 +839,7 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(stalledConn, false, "stalled"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -770,8 +849,9 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 		EnableLeios: true,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	// The sole candidate is given the caller's whole budget, so its request
+	// derives from the caller's context and arms no timer of its own.
+	ctx := newExpirableDeadlineContext(time.Now().Add(testutil.AsyncWait))
 	done := make(chan error, 1)
 	go func() {
 		done <- o.FetchEndorserBlockByPoint(ctx, point.Slot, point.Hash)
@@ -782,20 +862,25 @@ func TestFetchEndorserBlockByPointDeadlineDoesNotCoolDownPeer(t *testing.T) {
 			data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 			return ok && !data.completeTxCache()
 		},
-		2*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch never reached the stalled transaction request",
 	)
-	testutil.RequireReceive(
+	// The mock closes its channel once it has accepted the final input, so
+	// the transaction request is in flight before the deadline passes.
+	if err := testutil.RequireReceive(
 		t,
-		ctx.Done(),
-		3*time.Second,
-		"caller deadline did not expire",
-	)
+		stalledDone,
+		testutil.AsyncWait,
+		"mock never accepted the transaction request",
+	); err != nil {
+		t.Fatal(err)
+	}
+	ctx.expire()
 
 	err := testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch ignored the caller deadline",
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1034,7 +1119,7 @@ func TestFetchEndorserBlockByPointBusyCandidateIsNotCooledDown(
 	require.True(t, cm.AddConnection(deadConn, false, "dead"))
 	require.True(t, cm.AddConnection(busyConn, false, "busy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1052,7 +1137,7 @@ func TestFetchEndorserBlockByPointBusyCandidateIsNotCooledDown(
 			leiosStoreAuthoritative,
 		),
 	)
-	poisonLeiosFetchBlockTxsSlot(t, deadConn, point, bitmap)
+	poisonLeiosFetchBlockTxsSlot(t, deadConn, deadDone, point, bitmap)
 	requireLeiosFetchConversationDone(t, deadDone)
 
 	busyGuard := o.leiosFetchGuardFor(busyConn.Id())
@@ -1125,7 +1210,7 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	require.True(t, cm.AddConnection(silentConn, false, "silent"))
 	require.True(t, cm.AddConnection(servingConn, false, "serving"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -1162,23 +1247,22 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	// by simply preferring the serving one.
 	o.leiosFetchGuardFor(silentConn.Id()).markFetchOK()
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		500*time.Millisecond,
-	)
-	defer cancel()
+	// The caller's deadline passes only once the silent peer holds the
+	// request, so the fetch cannot give up before reaching it.
+	ctx := newExpirableDeadlineContext(time.Now().Add(testutil.AsyncWait))
 	done := make(chan error, 1)
 	go func() {
 		done <- o.FetchEndorserBlockByPoint(ctx, point.Slot, point.Hash)
 	}()
+	requireLeiosFetchConversationDone(t, silentDone)
+	ctx.expire()
 	err := testutil.RequireReceive(
 		t,
 		done,
-		5*time.Second,
+		testutil.AsyncWait,
 		"by-point fetch hung on a peer that never answers",
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	requireLeiosFetchConversationDone(t, silentDone)
 	_, ok := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
 	require.False(t, ok, "no peer served the endorser block yet")
 
@@ -1196,7 +1280,7 @@ func TestFetchEndorserBlockByPointRotatesPastPeerThatNeverAnswers(
 	evt := testutil.RequireReceive(
 		t,
 		recycled,
-		2*time.Second,
+		testutil.AsyncWait,
 		"no recycle request for the connection that never answered",
 	)
 	require.Equal(t, silentConn.Id(), evt.ConnectionId)

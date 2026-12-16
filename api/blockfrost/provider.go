@@ -30,14 +30,18 @@ import (
 
 type ProviderConfig struct {
 	// AuthToken is ignored; API requests do not require authentication.
-	AuthToken                       string              `yaml:"authToken"`
-	Port                            uint                `yaml:"port"`
-	Host                            string              `yaml:"host"`
-	MaxConcurrentMutations          uint                `yaml:"maxConcurrentMutations"`
-	MaxConcurrentMutationsPerClient uint                `yaml:"maxConcurrentMutationsPerClient"`
-	MaxConcurrentPoolLists          uint                `yaml:"maxConcurrentPoolLists"`
-	MaxConcurrentPoolListsPerClient uint                `yaml:"maxConcurrentPoolListsPerClient"`
-	TLS                             apiconfig.TLSPolicy `yaml:"tls"`
+	AuthToken                       string `yaml:"authToken"`
+	Port                            uint   `yaml:"port"`
+	Host                            string `yaml:"host"`
+	MaxConcurrentMutations          uint   `yaml:"maxConcurrentMutations"`
+	MaxConcurrentMutationsPerClient uint   `yaml:"maxConcurrentMutationsPerClient"`
+	MaxConcurrentPoolLists          uint   `yaml:"maxConcurrentPoolLists"`
+	MaxConcurrentPoolListsPerClient uint   `yaml:"maxConcurrentPoolListsPerClient"`
+	// MaxRequestBodyBytes bounds a request body. The default is
+	// DefaultMaxRequestBodyBytes, zero is unlimited and a negative value is
+	// rejected.
+	MaxRequestBodyBytes int64               `yaml:"maxRequestBodyBytes"`
+	TLS                 apiconfig.TLSPolicy `yaml:"tls"`
 }
 
 type ProviderDependencies struct {
@@ -52,12 +56,27 @@ type ProviderDependencies struct {
 	Ready apiready.Check
 }
 
+// DefaultMaxRequestBodyBytes is the default request body bound: 128 MiB.
+// The largest legitimate body is an evaluation request whose
+// additionalUtxoSet describes every UTxO the transaction spends or
+// references. A transaction is at most 16384 bytes (the mainnet maxTxSize),
+// so at 36 bytes per input it names at most 455 UTxOs. Each of those outputs
+// was created by a transaction of at most 16384 bytes. Its value can hold
+// about 1500 assets within maxValSize and the ledger's compact value bound,
+// and the Ogmios v5 format repeats the 56-character policy ID in every asset
+// key, so the value alone takes about 95 KB of JSON; an inline datum fills
+// most of the rest of the output and doubles as hex. At about 117 KB per UTxO
+// an evaluation request reaches about 51 MiB, and the default is more than
+// twice that. Transaction submission is raw CBOR of at most 16 KiB.
+const DefaultMaxRequestBodyBytes int64 = 128 << 20
+
 // DefaultProviderConfig returns the secure defaults for the built-in
 // Blockfrost provider.
 func DefaultProviderConfig() ProviderConfig {
 	return ProviderConfig{
-		Port: 3000,
-		Host: defaultListenHost,
+		Port:                3000,
+		Host:                defaultListenHost,
+		MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
 	}
 }
 
@@ -77,6 +96,11 @@ func RegisterProvider(host *plugin.Host) error {
 		},
 		DefaultProviderConfig,
 		func(_ context.Context, cfg ProviderConfig, deps ProviderDependencies) (*Blockfrost, plugin.Instance, error) {
+			if cfg.MaxRequestBodyBytes < 0 {
+				return nil, nil, errors.New(
+					"blockfrost: plugins.api.blockfrost.config.maxRequestBodyBytes must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.blockfrost.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("blockfrost: %w", err)
@@ -110,6 +134,7 @@ func RegisterProvider(host *plugin.Host) error {
 				MaxConcurrentMutationsPerClient: cfg.MaxConcurrentMutationsPerClient,
 				MaxConcurrentPoolLists:          cfg.MaxConcurrentPoolLists,
 				MaxConcurrentPoolListsPerClient: cfg.MaxConcurrentPoolListsPerClient,
+				MaxRequestBodyBytes:             cfg.MaxRequestBodyBytes,
 				CORSAllowedOrigins:              deps.CORSAllowedOrigins,
 				TLS:                             tls,
 			}, deps.Node, deps.Logger)

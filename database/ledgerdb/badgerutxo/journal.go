@@ -942,7 +942,10 @@ func (s *Store) PruneJournal(slot uint64) error {
 		opts.Prefix = []byte{JournalTag}
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		if err := seekPruneStart(txn, it, JournalTag); err != nil {
+			return err
+		}
+		for ; it.Valid(); it.Next() {
 			v, err := it.Item().ValueCopy(nil)
 			if err != nil {
 				return err
@@ -965,6 +968,9 @@ func (s *Store) PruneJournal(slot uint64) error {
 	}
 	if err := wb.Flush(); err != nil {
 		return err
+	}
+	if err := s.advancePruneCursor(JournalTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune journal: %w", err)
 	}
 	if err := s.pruneStateJournal(slot); err != nil {
 		return err

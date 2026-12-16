@@ -17,14 +17,62 @@ package mcp
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"modernc.org/sqlite"
 )
+
+// sqliteHookNames lists every SQL function a test hooks with onSQLiteCall.
+// A test that needs a new hook adds its name here.
+var sqliteHookNames = []string{
+	"qa_cancel_running_query",
+	"qa_expire_candidate_scan",
+}
+
+// sqliteHooks maps each name in sqliteHookNames to the callback of the test
+// now using it.
+var sqliteHooks = make(map[string]*atomic.Pointer[func()], len(sqliteHookNames))
+
+// The driver's function map is read by every connection open and
+// unsynchronised against a write, so the hooks are registered before any
+// test runs rather than when a test first asks for one.
+func init() {
+	for _, name := range sqliteHookNames {
+		callback := new(atomic.Pointer[func()])
+		sqliteHooks[name] = callback
+		if err := sqlite.RegisterScalarFunction(
+			name,
+			0,
+			func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+				if fn := callback.Load(); fn != nil {
+					(*fn)()
+				}
+				return int64(0), nil
+			},
+		); err != nil {
+			panic(err)
+		}
+	}
+}
+
+// onSQLiteCall makes the SQL function name, which takes no arguments and
+// returns 0, run fn each time a statement evaluates it, so a test acts at a
+// point it knows a statement has reached rather than after a delay. name must
+// be listed in sqliteHookNames, and each test gives its own name.
+func onSQLiteCall(t *testing.T, name string, fn func()) {
+	t.Helper()
+	callback, ok := sqliteHooks[name]
+	require.Truef(t, ok, "SQL hook %q is not listed in sqliteHookNames", name)
+	callback.Store(&fn)
+}
 
 func newFixtureDB(t *testing.T) *sql.DB {
 	t.Helper()
@@ -142,7 +190,7 @@ func newToolSession(
 	nodeDB ...*database.Database,
 ) *mcp.ClientSession {
 	t.Helper()
-	return newToolSessionWithTimeout(t, db, maxRows, time.Second, nodeDB...)
+	return newToolSessionWithTimeout(t, db, maxRows, testutil.AsyncWait, nodeDB...)
 }
 
 func newToolSessionWithTimeout(
@@ -195,14 +243,15 @@ func callTool(
 	wantError bool,
 ) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	result, err := cs.CallTool(
 		ctx,
 		&mcp.CallToolParams{Name: name, Arguments: args},
 	)
 	require.NoError(t, err)
-	require.Equal(t, wantError, result.IsError, "%v", result.Content)
 	require.NotEmpty(t, result.Content)
-	return result.Content[0].(*mcp.TextContent).Text
+	content := result.Content[0].(*mcp.TextContent)
+	require.Equal(t, wantError, result.IsError, "%s", content.Text)
+	return content.Text
 }

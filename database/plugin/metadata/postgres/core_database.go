@@ -18,6 +18,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -42,7 +43,7 @@ func coreDSN(dsn, schema string) (string, error) {
 		strings.HasPrefix(dsn, "postgresql://") {
 		u, err := url.Parse(dsn)
 		if err != nil {
-			return "", err
+			return "", redactDSNError(err)
 		}
 		q := u.Query()
 		q.Set("search_path", schema)
@@ -89,7 +90,7 @@ func prepareCoreNamespace(
 	}
 	name := metadata.CoreNamespaceName(database, schema)
 	var exists bool
-	if err := source.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)", name).Scan(&exists); err != nil {
+	if err := source.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)", name).Scan(&exists); err != nil {
 		return Config{}, "", fmt.Errorf(
 			"check PostgreSQL consensus schema %q: %w",
 			name,
@@ -122,6 +123,9 @@ func prepareCoreNamespace(
 				)
 			}
 		}
+	}
+	if err := requireOwnedSchema(ctx, source, name, role, "consensus"); err != nil {
+		return Config{}, "", err
 	}
 	selected, err := coreDSN(dsn, name)
 	if err != nil {
@@ -173,7 +177,7 @@ func prepareIndexerProfileNamespace(
 	var exists bool
 	if err := source.QueryRowContext(
 		ctx,
-		"SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+		"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
 		name,
 	).Scan(&exists); err != nil {
 		return Config{}, "", fmt.Errorf(
@@ -211,6 +215,9 @@ func prepareIndexerProfileNamespace(
 				)
 			}
 		}
+	}
+	if err := requireOwnedSchema(ctx, source, name, role, "IndexerDB profile"); err != nil {
+		return Config{}, "", err
 	}
 	selected, err := coreDSN(dsn, name)
 	if err != nil {
@@ -252,4 +259,80 @@ func describeConnectError(err error, role, database string) error {
 		"resolve the API PostgreSQL database and schema of role %q: %w",
 		role, err,
 	)
+}
+
+// requireOwnedSchema fails unless role is, or is a member of, the owner of the
+// derived schema. The schema name is predictable, so another role with CREATE
+// on the database can create it first; an existing schema is not trusted
+// merely because it exists, and objects planted in it would be migrated into
+// and read as Dingo's own. Membership is walked through pg_auth_members rather
+// than read from pg_has_role, which reports a superuser as a member of every
+// role and would accept any schema for a superuser connection. The implicit
+// membership of pg_database_owner, which pg_auth_members does not record, is
+// granted only when the walk reaches the database's owner.
+//
+// The query runs with search_path set to pg_catalog alone: a DSN that lists a
+// writable schema before pg_catalog would otherwise let another role shadow
+// the catalog tables or the oid equality operator with its own.
+func requireOwnedSchema(
+	ctx context.Context,
+	db *sql.DB,
+	name, role, kind string,
+) error {
+	owned, err := schemaOwnedByCurrentUser(ctx, db, name)
+	if err != nil {
+		return fmt.Errorf(
+			"check owner of PostgreSQL %s schema %q: %w",
+			kind,
+			name,
+			err,
+		)
+	}
+	if !owned {
+		return fmt.Errorf(
+			"PostgreSQL %s schema %q exists but is not owned by role %q; it was created by another role, so it is not trusted: drop it or change its owner to %s and restart",
+			kind,
+			name,
+			role,
+			pgQuoteIdentifier(role),
+		)
+	}
+	return nil
+}
+
+func schemaOwnedByCurrentUser(
+	ctx context.Context,
+	db *sql.DB,
+	name string,
+) (bool, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "SET LOCAL search_path TO pg_catalog"); err != nil {
+		return false, err
+	}
+	var owned bool
+	if err := tx.QueryRowContext(
+		ctx,
+		`WITH RECURSIVE member_of(oid) AS (
+	SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user
+	UNION
+	SELECT a.roleid FROM pg_catalog.pg_auth_members a JOIN member_of m ON a.member = m.oid
+)
+SELECT EXISTS (
+	SELECT 1 FROM member_of
+	WHERE member_of.oid = n.nspowner
+		OR (member_of.oid = d.datdba AND n.nspowner = (
+			SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'pg_database_owner'
+		))
+)
+FROM pg_catalog.pg_namespace n, pg_catalog.pg_database d
+WHERE n.nspname = $1 AND d.datname = pg_catalog.current_database()`,
+		name,
+	).Scan(&owned); err != nil {
+		return false, err
+	}
+	return owned, tx.Commit()
 }

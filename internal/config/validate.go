@@ -313,7 +313,7 @@ func ValidateBarkEventSources(sources []BarkEventSource) []error {
 		if err != nil || u.Host == "" ||
 			(u.Scheme != "http" && u.Scheme != "https") {
 			errs = append(errs, fmt.Errorf(
-				"%s: url must be an http or https URL, got %q", key, src.URL,
+				"%s: url must be an http or https URL", key,
 			))
 		}
 	}
@@ -453,7 +453,10 @@ func ValidateKeyWatchInterval(interval time.Duration) error {
 func ValidateMithrilPublicBaseURL(value string) error {
 	u, err := url.Parse(value)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		// The *url.Error quotes value: a '/', '?' or '#' in a password
+		// ends the authority early, and the password is then reported as
+		// an invalid port.
+		return errors.New("invalid URL: malformed URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
@@ -1039,6 +1042,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		"barkEventBufferSize":              c.BarkEventBufferSize,
 		"barkEventMaxSubscribers":          c.BarkEventMaxSubscribers,
 		"barkEventMaxSubscribersPerClient": c.BarkEventMaxSubscribersPerClient,
+		"barkMaxRequestBytes":              c.BarkMaxRequestBytes,
 	} {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf(
@@ -1447,6 +1451,14 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 				errs = append(errs, fmt.Errorf(
 					"invalid mithril.server.aggregator.phiF %v: must be in (0, 1]",
 					agg.PhiF,
+				))
+			}
+			if agg.CloseStakeFraction != 0 &&
+				!(agg.CloseStakeFraction > 0 && agg.CloseStakeFraction <= 1) {
+				errs = append(errs, fmt.Errorf(
+					"invalid mithril.server.aggregator.closeStakeFraction %v: "+
+						"must be in (0, 1], or 0 for the default 2/3",
+					agg.CloseStakeFraction,
 				))
 			}
 			if agg.GenesisSigningKeyFile == "" {

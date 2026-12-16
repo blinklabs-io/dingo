@@ -16,7 +16,9 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
@@ -402,6 +404,70 @@ func TestReplaysPreviousStakeRewardRoundReadsBlocksInTransaction(
 		require.True(t, replay)
 		return nil
 	}))
+}
+
+// expireLateFirstBlockBlocks removes the bodies of the blocks seeded at slots,
+// as the history-expiry pruner does, leaving their index metadata.
+func expireLateFirstBlockBlocks(
+	t *testing.T,
+	db *database.Database,
+	slots ...uint64,
+) {
+	t.Helper()
+	for index := uint64(1); ; index++ {
+		block, err := db.BlockByIndex(index, nil)
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return
+		}
+		require.NoError(t, err)
+		if !slices.Contains(slots, block.Slot) {
+			continue
+		}
+		_, _, err = db.PruneBlock(context.Background(), block.Slot, block.Hash)
+		require.NoError(t, err)
+	}
+}
+
+// A node that expires block bodies must decide the replay exactly as one that
+// keeps them: the decision reads only the slots of the first blocks of the
+// ended epoch and the epoch before it.
+func TestReplaysPreviousStakeRewardRoundWithExpiredBlocks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		slots []uint64
+		want  bool
+	}{
+		{"late first block with prior blocks", []uint64{350, 450}, true},
+		{"early first block", []uint64{350, 430}, false},
+		{"previous epoch has no block", []uint64{250, 450}, false},
+		{"only blocks after the ended epoch", []uint64{350, 560}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, expire := range []bool{false, true} {
+				ls, db := newLateFirstBlockTestLedger(t)
+				for e := uint64(1); e <= 5; e++ {
+					require.NoError(t, seedDB(t, db).SetEpoch(
+						e*100, e, nil, nil, nil, nil,
+						eras.ShelleyEraDesc.Id, 1, 100, nil,
+					))
+				}
+				seedLateFirstBlockBlocks(t, db, tc.slots...)
+				if expire {
+					expireLateFirstBlockBlocks(t, db, tc.slots...)
+				}
+				txn := db.Transaction(context.Background(), false)
+				require.NoError(t, txn.Do(func(txn *database.Txn) error {
+					replay, err := ls.engine().
+						ReplaysPreviousStakeRewardRound(txn, 5)
+					require.NoError(t, err, "expired=%v", expire)
+					require.Equal(t, tc.want, replay, "expired=%v", expire)
+					return nil
+				}))
+			}
+		})
+	}
 }
 
 // On a network that starts in Byron, the late first block of the epoch after

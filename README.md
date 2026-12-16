@@ -43,8 +43,12 @@ provides pluggable storage and client interfaces.
   monitoring (`acquireMempool`, `nextTransaction`, `hasTransaction`,
   `sizeOfMempool`, `releaseMempool`) and chain synchronization
   (`findIntersection`, `nextBlock`, WebSocket only because a cursor needs a
-  connection to live in); the ledger-state query methods require their own
-  implementation.
+  connection to live in) and the first ledger-state queries
+  (`acquireLedgerState`, `releaseLedgerState`, `queryLedgerState/tip`,
+  `queryLedgerState/epoch`, `queryLedgerState/eraStart`,
+  `queryLedgerState/eraSummaries`). Acquiring a ledger state is WebSocket
+  only for the same reason, and a query without one reads the tip. The other
+  ledger-state query methods are not served yet.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin

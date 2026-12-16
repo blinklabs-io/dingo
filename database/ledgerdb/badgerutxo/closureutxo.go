@@ -60,7 +60,10 @@ func (s *Store) pruneClosureUtxoEffects(slot uint64) error {
 		opts.PrefetchValues = false
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		if err := seekPruneStart(txn, it, ClosureUtxoTag); err != nil {
+			return err
+		}
+		for ; it.Valid(); it.Next() {
 			k := it.Item().Key()
 			if len(k) < 9 || binary.BigEndian.Uint64(k[1:9]) >= slot {
 				return nil
@@ -78,7 +81,13 @@ func (s *Store) pruneClosureUtxoEffects(slot uint64) error {
 			return fmt.Errorf("badgerutxo: prune closure output effects: %w", err)
 		}
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	if err := s.advancePruneCursor(ClosureUtxoTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune closure output effects: %w", err)
+	}
+	return nil
 }
 
 // LoadClosureUtxoEffects replaces the store's closure output effects with the

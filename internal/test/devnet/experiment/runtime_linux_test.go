@@ -52,9 +52,8 @@ func TestGoRuntimeSamplerCapturesExactExpositionAndEnforcesHTTPBoundary(t *testi
 				MaximumBytes:  100,
 			}
 			require.NoError(t, plan.Validate())
-			client := &http.Client{
-				CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-			}
+			client := server.Client()
+			client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 			raw, err := readGoRuntime(t.Context(), client, plan)
 			require.Equal(t, []byte("raw metric\n"), raw)
 			if status == 200 {

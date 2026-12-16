@@ -383,46 +383,52 @@ func BlockDeleteTxn(txn *Txn, block models.Block) error {
 }
 
 // tombstoneBlockTxn expires retained block content and updates the maintained
-// block inventory in the same blob transaction.
+// block inventory in the same blob transaction. It reports whether a retained
+// body was replaced: an already expired or absent body, which a wrapping
+// store such as an archive proxy can still serve, was counted out of the
+// inventory before and is not counted again.
 func (d *Database) tombstoneBlockTxn(
 	txn *Txn,
 	slot uint64,
 	hash []byte,
-) error {
+) (bool, error) {
 	if txn == nil || txn.Blob() == nil {
-		return types.ErrNilTxn
+		return false, types.ErrNilTxn
 	}
 	store := txn.BlobStore()
 	if store == nil {
-		return types.ErrBlobStoreUnavailable
+		return false, types.ErrBlobStoreUnavailable
 	}
 	if err := txn.holdBlockInventory(); err != nil {
-		return err
+		return false, err
 	}
 	existing, existingErr := rawBlobStore(store).Get(
 		txn.Blob(), types.BlockBlobKey(slot, hash),
 	)
-	retained := existingErr == nil
 	if existingErr != nil &&
 		!errors.Is(existingErr, types.ErrBlobKeyNotFound) &&
 		!errors.Is(existingErr, types.ErrHistoryExpired) {
-		return fmt.Errorf("check tombstoned block for inventory: %w", existingErr)
+		return false, fmt.Errorf(
+			"check tombstoned block for inventory: %w", existingErr,
+		)
 	}
+	// The raw read returns an expiry marker as a value.
+	retained := existingErr == nil && !types.IsBlockTombstone(existing)
 	if retained && types.IsImmutableMarker(existing) {
 		// A promoted body lives in the chunk files; overwriting its marker
 		// would orphan those bytes and lose the block.
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"%w: block at slot %d is stored in the ImmutableDB",
 			ErrRollbackBelowImmutableTip, slot,
 		)
 	}
 	if err := store.TombstoneBlock(txn.Blob(), slot, hash); err != nil {
-		return err
+		return false, err
 	}
 	if retained {
-		return removeRetainedBlock(store, txn, slot, hash)
+		return true, removeRetainedBlock(store, txn, slot, hash)
 	}
-	return nil
+	return false, nil
 }
 
 func BlockByPoint(
@@ -971,6 +977,28 @@ func BlockByHash(
 	db *Database,
 	hash []byte,
 ) (models.Block, error) {
+	return blockByHash(ctx, db, hash, false)
+}
+
+// RetainedBlockByHash is BlockByHash for callers that read only the slot,
+// hash, number, type, and previous hash. A block whose body history expiry has
+// removed is returned from its retained metadata with an empty Cbor instead of
+// failing with types.ErrHistoryExpired. Callers that read the body must use
+// BlockByHash.
+func RetainedBlockByHash(
+	ctx context.Context,
+	db *Database,
+	hash []byte,
+) (models.Block, error) {
+	return blockByHash(ctx, db, hash, true)
+}
+
+func blockByHash(
+	ctx context.Context,
+	db *Database,
+	hash []byte,
+	retained bool,
+) (models.Block, error) {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return models.Block{}, err
@@ -983,7 +1011,7 @@ func BlockByHash(
 			return err
 		}
 		var err error
-		ret, err = BlockByHashTxn(txn, hash)
+		ret, err = blockByHashTxn(txn, hash, retained)
 		if err != nil {
 			return err
 		}
@@ -1651,6 +1679,14 @@ func BlockByPointTxn(txn *Txn, point ocommon.Point) (models.Block, error) {
 }
 
 func BlockByHashTxn(txn *Txn, hash []byte) (models.Block, error) {
+	return blockByHashTxn(txn, hash, false)
+}
+
+func blockByHashTxn(
+	txn *Txn,
+	hash []byte,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -1673,7 +1709,7 @@ func BlockByHashTxn(txn *Txn, hash []byte) (models.Block, error) {
 	hashIndexKey := types.BlockHashIndexKey(hash)
 	blockKey, err := blob.Get(blobTxn, hashIndexKey)
 	if err == nil && len(blockKey) > 0 {
-		block, err := blockByKey(txn, blockKey)
+		block, err := readBlockByKey(txn, blockKey, retained)
 		if err != nil {
 			return models.Block{}, err
 		}
@@ -1705,13 +1741,14 @@ func BlockByHashTxn(txn *Txn, hash []byte) (models.Block, error) {
 // IsCanonicalBlock reports whether the block is the primary-chain entry at its
 // own index. A block the database no longer stores, as after a rollback that
 // deleted it, is not canonical, and neither is a stored block with no index
-// entry.
+// entry. It reads retained metadata only, so a canonical block whose body
+// history expiry removed is still reported canonical.
 func IsCanonicalBlock(
 	ctx context.Context,
 	db *Database,
 	hash []byte,
 ) (bool, error) {
-	blk, err := BlockByHash(ctx, db, hash)
+	blk, err := RetainedBlockByHash(ctx, db, hash)
 	if errors.Is(err, models.ErrBlockNotFound) {
 		return false, nil
 	}
@@ -2308,6 +2345,28 @@ func FirstBlockAtOrAfterSlotTxn(
 	txn *Txn,
 	slotNumber uint64,
 ) (models.Block, error) {
+	return firstBlockAtOrAfterSlotTxn(txn, slotNumber, false)
+}
+
+// RetainedFirstBlockAtOrAfterSlotTxn is FirstBlockAtOrAfterSlotTxn for callers
+// that read only the slot, hash, number, type, and previous hash. A block whose
+// body history expiry has removed is returned from its retained metadata with
+// an empty Cbor instead of failing with types.ErrHistoryExpired, so the answer
+// is the one a node that keeps every body gives. A tombstoned synthetic blob is
+// skipped as an unexpired one is; a tombstone whose metadata is missing still
+// fails. Callers that read the body must use FirstBlockAtOrAfterSlotTxn.
+func RetainedFirstBlockAtOrAfterSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+) (models.Block, error) {
+	return firstBlockAtOrAfterSlotTxn(txn, slotNumber, true)
+}
+
+func firstBlockAtOrAfterSlotTxn(
+	txn *Txn,
+	slotNumber uint64,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -2338,7 +2397,13 @@ func FirstBlockAtOrAfterSlotTxn(
 			strings.HasSuffix(string(k), types.BlockBlobMetadataKeySuffix) {
 			continue
 		}
-		blk, err := blockByKey(txn, k)
+		var blk models.Block
+		var err error
+		if retained {
+			blk, err = retainedBlockByKey(txn, k)
+		} else {
+			blk, err = blockByKey(txn, k)
+		}
 		if err != nil {
 			return models.Block{}, err
 		}

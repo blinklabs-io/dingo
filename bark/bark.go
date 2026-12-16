@@ -71,6 +71,11 @@ type Bark struct {
 	archiveSlots chan struct{}
 	// archiveBudget rations the storage lookups FetchBlock performs.
 	archiveBudget *archiveBudget
+	// operatorFingerprints and lifecycleOperatorFingerprints pin the client
+	// certificates the database and lifecycle services accept. An empty set
+	// leaves that service anonymous.
+	operatorFingerprints          map[string]struct{}
+	lifecycleOperatorFingerprints map[string]struct{}
 }
 
 // lifecycleMutex keeps preflight and publication atomic while allowing Stop
@@ -157,7 +162,14 @@ type BarkConfig struct {
 	DestinationRegistry *lifecycle.DestinationRegistry
 	TlsCertFilePath     string
 	TlsKeyFilePath      string
-	// These legacy configuration inputs do not enforce client authentication.
+	// TlsClientCAFilePath is a PEM bundle of the CAs that may sign client
+	// certificates. OperatorCertificateFingerprints (database service) and
+	// LifecycleOperatorCertificateFingerprints (lifecycle service) are each
+	// a list of hex SHA-256 of a certificate's DER bytes. A service whose
+	// list is empty serves anonymous callers. A service whose list is set
+	// admits only a certificate the CA verified and the list names, and
+	// then needs the CA and a TLS key pair. Other services never require a
+	// certificate.
 	TlsClientCAFilePath                      string
 	OperatorCertificateFingerprints          []string
 	LifecycleOperatorCertificateFingerprints []string
@@ -188,6 +200,10 @@ type BarkConfig struct {
 	// an allowance. Zero, the default, is unlimited; a negative value is
 	// invalid.
 	ArchiveCallerLookupsPerSecond int
+	// MaxRequestBytes bounds each Connect request message, compressed and
+	// decompressed. Zero is unlimited; a negative value is invalid. The node
+	// supplies internal/config.DefaultBarkMaxRequestBytes by default.
+	MaxRequestBytes int
 	// EventBus, when set, mounts the EventService over the node's internal
 	// events. Leaving it nil keeps the service off.
 	EventBus *event.EventBus
@@ -330,16 +346,40 @@ func NewBark(cfg BarkConfig) (*Bark, error) {
 			"bark: ArchiveCallerLookupsPerSecond must not be negative",
 		)
 	}
+	if cfg.MaxRequestBytes < 0 {
+		return nil, errors.New(
+			"bark: MaxRequestBytes must not be negative",
+		)
+	}
 	if cfg.Host == "" {
 		cfg.Host = "0.0.0.0"
+	}
+	operatorFingerprints, err := normalizeOperatorCertificateFingerprints(
+		cfg.OperatorCertificateFingerprints,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"bark: invalid operator certificate fingerprint: %w", err,
+		)
+	}
+	lifecycleOperatorFingerprints, err := normalizeOperatorCertificateFingerprints(
+		cfg.LifecycleOperatorCertificateFingerprints,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"bark: invalid lifecycle operator certificate fingerprint: %w",
+			err,
+		)
 	}
 	var archiveSlots chan struct{}
 	if cfg.ArchiveMaxConcurrentFetches > 0 {
 		archiveSlots = make(chan struct{}, cfg.ArchiveMaxConcurrentFetches)
 	}
 	return &Bark{
-		config:       cfg,
-		archiveSlots: archiveSlots,
+		config:                        cfg,
+		archiveSlots:                  archiveSlots,
+		operatorFingerprints:          operatorFingerprints,
+		lifecycleOperatorFingerprints: lifecycleOperatorFingerprints,
 		archiveBudget: newArchiveBudget(
 			cfg.ArchiveLookupsPerSecond,
 			cfg.ArchiveCallerLookupsPerSecond,
@@ -360,11 +400,21 @@ func (b *Bark) Start(ctx context.Context) error {
 	if b.server != nil {
 		return errors.New("server already started")
 	}
+	if err := b.checkPinnedClientCertTLS(); err != nil {
+		return err
+	}
 
 	mux := http.NewServeMux()
-	commonHandlerOptions := connect.WithOptions(
+	handlerOptions := []connect.Option{
 		connect.WithCompressMinBytes(1024),
-	)
+	}
+	if b.config.MaxRequestBytes > 0 {
+		handlerOptions = append(
+			handlerOptions,
+			connect.WithReadMaxBytes(b.config.MaxRequestBytes),
+		)
+	}
+	commonHandlerOptions := connect.WithOptions(handlerOptions...)
 
 	serviceNames := []string{archiveconnect.ArchiveServiceName}
 
@@ -380,6 +430,9 @@ func (b *Bark) Start(ctx context.Context) error {
 			connect.WithOptions(
 				commonHandlerOptions,
 			),
+			connect.WithHandlerOptions(
+				b.pinnedClientCertOptions(b.operatorFingerprints)...,
+			),
 		)
 		mux.Handle(databasePath, databaseHandler)
 		serviceNames = append(serviceNames, databaseconnect.DatabaseServiceName)
@@ -390,6 +443,9 @@ func (b *Bark) Start(ctx context.Context) error {
 			&lifecycleServiceHandler{node: b.config.Node},
 			connect.WithOptions(
 				commonHandlerOptions,
+			),
+			connect.WithHandlerOptions(
+				b.pinnedClientCertOptions(b.lifecycleOperatorFingerprints)...,
 			),
 		)
 		mux.Handle(lifecyclePath, lifecycleHandler)
@@ -428,12 +484,12 @@ func (b *Bark) Start(ctx context.Context) error {
 		),
 	)
 
-	handler := apitracing.Handler(mux, httpcors.Handler(
+	handler := peerCertContextMiddleware(apitracing.Handler(mux, httpcors.Handler(
 		mux,
 		httpcors.Config{
 			AllowedOrigins: b.config.CORSAllowedOrigins,
 		},
-	), "bark")
+	), "bark"))
 	listenAddr := barkListenAddr(b.config.Host, b.config.Port)
 	var server *http.Server
 	if b.config.TlsCertFilePath != "" && b.config.TlsKeyFilePath != "" {
@@ -519,6 +575,14 @@ func (b *Bark) startServer(server *http.Server) error {
 		)
 	}
 	useTLS := b.config.TlsCertFilePath != "" && b.config.TlsKeyFilePath != ""
+	if b.config.TlsClientCAFilePath != "" && !useTLS {
+		// Without TLS no client can present a certificate. Fingerprints
+		// were refused above, so nothing depends on the CA here.
+		b.config.Logger.Warn(
+			"bark client CA is ignored without a TLS cert and key",
+			"component", "bark",
+		)
+	}
 	serverType := "non-TLS"
 	if useTLS {
 		serverType = "TLS"
@@ -546,6 +610,19 @@ func (b *Bark) startServer(server *http.Server) error {
 		// b.listenerAddr/b.server reporting a listener that is open but
 		// nobody is Accept-ing on.
 		server.TLSConfig.Certificates = []tls.Certificate{cert}
+		if b.config.TlsClientCAFilePath != "" {
+			pool, caErr := loadClientCAPool(b.config.TlsClientCAFilePath)
+			if caErr != nil {
+				return fmt.Errorf(
+					"failed to load client CA for bark gRPC %s server: %w",
+					serverType, caErr,
+				)
+			}
+			// A certificate is asked for but not required, so ArchiveService
+			// keeps serving anonymous clients on this listener.
+			server.TLSConfig.ClientCAs = pool
+			server.TLSConfig.ClientAuth = tls.VerifyClientCertIfGiven
+		}
 	}
 	ln, err := net.Listen("tcp", server.Addr)
 	if err != nil {

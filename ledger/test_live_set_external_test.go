@@ -33,6 +33,10 @@ func init() {
 		t.Helper()
 		return livesettest.OpenLedgerDB(t, db)
 	}
+	ledger.CountAccountLoadsForTest = func(set ledger.UtxoSetWriter) (ledger.UtxoSetWriter, *atomic.Uint64) {
+		loads := new(atomic.Uint64)
+		return &accountCountSet{Set: set.(*utxoset.Set), loads: loads}, loads
+	}
 	ledger.DRepSumForbiddenForTest = func(set ledger.UtxoSetWriter) ledger.UtxoSetWriter {
 		return &noDRepSumSet{Set: set.(*utxoset.Set)}
 	}
@@ -159,4 +163,34 @@ func (s *noDRepSumSet) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
 		return nil, nil, err
 	}
 	return &noDRepSumSet{Set: view.(*utxoset.Set)}, release, nil
+}
+
+// accountCountSet counts the account loads made through it and its views.
+type accountCountSet struct {
+	*utxoset.Set
+	loads *atomic.Uint64
+}
+
+func (s *accountCountSet) Inner() *utxoset.Set { return s.Set }
+
+func (s *accountCountSet) Account(
+	tag uint8, key []byte,
+) (*models.Account, error) {
+	s.loads.Add(1)
+	return s.Set.Account(tag, key)
+}
+
+func (s *accountCountSet) AccountAt(
+	tag uint8, key []byte, slot uint64,
+) (*models.Account, error) {
+	s.loads.Add(1)
+	return s.Set.AccountAt(tag, key, slot)
+}
+
+func (s *accountCountSet) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
+	view, release, err := s.Set.SnapshotUtxoSet()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &accountCountSet{Set: view.(*utxoset.Set), loads: s.loads}, release, nil
 }

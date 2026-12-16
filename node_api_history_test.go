@@ -123,9 +123,10 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		"Mesh historical account balance")
 
 	queryDB := n.utxorpcQueryDatabase()
-	tx, err := queryDB.TransactionByHash(ctx, txHashes[0])
+	tx, txTip, err := queryDB.TransactionByHash(ctx, txHashes[0])
 	require.NoError(t, err)
 	require.NotNil(t, tx, "UTxO RPC ReadTx")
+	require.Equal(t, lastHash, txTip.Point.Hash)
 	page, _, err := queryDB.UtxosByAddressBoundedPage(
 		ctx,
 		&models.UtxoWithOrderingQuery{

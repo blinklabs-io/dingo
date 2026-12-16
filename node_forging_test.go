@@ -370,6 +370,20 @@ func (s *sigmaRecaptureSet) PoolStakeSnapshots(
 	return rows, s.afterStakeRead()
 }
 
+func (s *sigmaRecaptureSet) PoolStakeSnapshot(
+	epoch uint64,
+	snapshotType string,
+	poolKeyHash []byte,
+) (*models.PoolStakeSnapshot, error) {
+	row, err := s.Set.PoolStakeSnapshot(epoch, snapshotType, poolKeyHash)
+	if err != nil || s.afterStakeRead == nil ||
+		epoch != sigmaDenomEpoch ||
+		snapshotType != models.PoolStakeSnapshotTypeMark {
+		return row, err
+	}
+	return row, s.afterStakeRead()
+}
+
 // TestStakeDistributionAdapterKeepsSigmaConsistentAcrossRecapture commits a
 // new generation between the numerator and denominator queries. The first
 // call must read both values from its pinned generation.

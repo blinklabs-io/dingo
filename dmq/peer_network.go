@@ -68,7 +68,9 @@ type PeerConfig struct {
 	LedgerPeers func(ctx context.Context) ([]Peer, error)
 	// MinPeers is how many outbound peer connections the stack tries to
 	// hold. Inbound connections are not counted: any source may open one, so
-	// they cannot stand in for the peers the stack chose to dial.
+	// they cannot stand in for the peers the stack chose to dial. A dialed
+	// connection that reaches the remote address of one the stack already
+	// holds under another name is closed, so names for one server count once.
 	MinPeers int
 	// MaxPeers is the most peer connections it holds, inbound ones included.
 	// A connection that would exceed it is refused. Required.

@@ -81,7 +81,7 @@ type monitorSession struct {
 }
 
 func newMonitorSession(t *testing.T, source MempoolMonitor) monitorSession {
-	return monitorSession{t, newSessionFactory(&txSubmission{}, source, nil)()}
+	return monitorSession{t, newSessionFactory(&txSubmission{}, source, nil, nil)()}
 }
 
 func (s monitorSession) call(method, params string) string {
@@ -231,7 +231,7 @@ func TestTxMonitorSessionsHoldSeparateSnapshots(t *testing.T) {
 		Slot:         5,
 		Transactions: []MempoolTransaction{tx},
 	}}
-	factory := newSessionFactory(&txSubmission{}, source, nil)
+	factory := newSessionFactory(&txSubmission{}, source, nil, nil)
 	first := monitorSession{t, factory()}
 	second := monitorSession{t, factory()}
 
@@ -406,7 +406,7 @@ func TestWebSocketWaitingProtocolLeavesOthersServed(t *testing.T) {
 			conn.WriteMessage(websocket.TextMessage, []byte(request)),
 		)
 	}
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.AsyncWait)))
 	// Waking the first request races with answering the second, so the two
 	// replies arrive in either order.
 	replies := map[string]string{}

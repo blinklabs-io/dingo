@@ -134,6 +134,31 @@ func TestCommitPathNeedsNoLedgerLock(t *testing.T) {
 	testutil.RequireReceive(t, updaterDone, 5*time.Second, "updater stuck")
 }
 
+// TestPruneKeepsWhatTheRetainerHolds requires the commit path to prune only to
+// the floor the retainer returns, so a reader holding an older point can still
+// open a view of it.
+func TestPruneKeepsWhatTheRetainerHolds(t *testing.T) {
+	t.Parallel()
+	set, err := Open(Config{Dir: t.TempDir(), HistorySlots: 10})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = set.Close() })
+	set.UpdateAnchor(
+		ocommon.NewPoint(pruneEvery+10, bytes.Repeat([]byte{1}, 32)),
+	)
+	var offered uint64
+	set.RetainJournalFrom(func(floor uint64) uint64 {
+		offered = floor
+		return 11
+	})
+	require.NoError(t, applyCommits(set, pruneEvery))
+	require.Equal(t, uint64(pruneEvery), offered)
+	reachable, err := set.JournalReaches(
+		ocommon.NewPoint(11, bytes.Repeat([]byte{1}, 32)),
+	)
+	require.NoError(t, err)
+	require.True(t, reachable, "the retained point must stay reachable")
+}
+
 func applyCommits(set *Set, n uint64) error {
 	for slot := uint64(1); slot <= n; slot++ {
 		tip := ocommon.NewPoint(slot+10, bytes.Repeat([]byte{1}, 32))

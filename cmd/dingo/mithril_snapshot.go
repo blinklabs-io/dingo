@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"net"
 	"net/http"
 	"os"
@@ -276,6 +277,10 @@ func newMithrilAggregator(
 	if err != nil {
 		return nil, err
 	}
+	totalStake, err := sumMithrilStake(signers)
+	if err != nil {
+		return nil, err
+	}
 	network := cfg.Network
 	if network == "" {
 		network = "preview"
@@ -286,13 +291,33 @@ func newMithrilAggregator(
 		Parameters: mithril.ProtocolParameters{
 			K: agg.K, M: agg.M, PhiF: agg.PhiF,
 		},
-		GenesisSigningKey: key,
-		Store:             store,
+		GenesisSigningKey:  key,
+		Store:              store,
+		TotalStake:         totalStake,
+		CloseStakeFraction: agg.CloseStakeFraction,
 		SignerOf: func(partyID string) (mithril.TrustedSigner, bool) {
 			signer, ok := signers[partyID]
 			return signer, ok
 		},
 	})
+}
+
+// sumMithrilStake returns the total stake of the distribution, and an error
+// when it does not fit in a uint64.
+func sumMithrilStake(
+	signers map[string]mithril.TrustedSigner,
+) (uint64, error) {
+	var total uint64
+	for party, signer := range signers {
+		sum, carry := bits.Add64(total, signer.Stake, 0)
+		if carry != 0 {
+			return 0, fmt.Errorf(
+				"stake distribution total overflows uint64 at party %q", party,
+			)
+		}
+		total = sum
+	}
+	return total, nil
 }
 
 func readMithrilStakeDistribution(

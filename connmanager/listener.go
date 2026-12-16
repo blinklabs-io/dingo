@@ -274,11 +274,7 @@ func (c *ConnectionManager) startListener(
 					),
 				)
 				// Backoff with cancellation awareness
-				timer := time.NewTimer(backoff)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
+				if !c.acceptBackoffSleep(ctx, backoff) {
 					return
 				}
 				continue
@@ -575,7 +571,7 @@ func (c *ConnectionManager) setupAcceptedConnection(
 		}
 	}
 
-	oConn.Muxer().Start()
+	c.startMuxer(oConn)
 
 	if c.config.EventBus != nil {
 		c.config.EventBus.Publish(
@@ -610,4 +606,17 @@ func (c *ConnectionManager) calculateAcceptBackoff(
 	// Calculate backoff: min * 2^exponent
 	backoff := min(acceptBackoffMin<<exponent, acceptBackoffMax)
 	return backoff
+}
+
+// sleepContext waits for d and reports whether the wait completed, returning
+// false as soon as ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

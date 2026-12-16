@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -467,17 +468,7 @@ func ValidateTxDijkstra(
 	if err != nil {
 		return semanticRuleValidationErrorFor(err)
 	}
-	// Pool registration is an ENTITIES transition, so its operator-configured
-	// margin floor applies only when the transaction's body effects are valid.
 	if tx.IsValid() {
-		for _, body := range levelBodies {
-			if err := checkPoolMarginFloor(
-				body.Certificates(),
-				minPoolMarginFromLedgerState(ls),
-			); err != nil {
-				errs = append(errs, semanticRuleValidationErrorFor(err))
-			}
-		}
 		if err := validateDijkstraPoolBlsKeyUniqueness(
 			levelBodies,
 			ls,
@@ -801,6 +792,7 @@ func buildDijkstraValidationRules() []indexedUtxoValidationRule {
 		lcommon.UtxoValidationRuleUnknownVoters,
 		lcommon.UtxoValidationRuleMaxTxSize,
 		lcommon.UtxoValidationRuleFeeTooSmall,
+		lcommon.UtxoValidationRulePoolCertificates,
 	}
 	descriptors := gdijkstra.UtxoValidationRuleDescriptors()
 	indexes := make([]int, len(skipRuleIds))
@@ -841,11 +833,44 @@ func buildDijkstraValidationRules() []indexedUtxoValidationRule {
 			index:          indexes[4],
 			validationFunc: validateDijkstraMinFee,
 		},
+		indexedUtxoValidationRule{
+			index:          indexes[5],
+			validationFunc: validateDijkstraPoolCertificates,
+		},
 	)
 	slices.SortFunc(ret, func(a, b indexedUtxoValidationRule) int {
 		return a.index - b.index
 	})
 	return ret
+}
+
+// validateDijkstraPoolCertificates applies the upstream pool certificate rule
+// without its minimum pool cost predicate. Dijkstra removed that predicate from
+// POOL (StakePoolCostTooLowPOOL), so a registration may declare any cost and
+// margin; the enacted minima only raise the values the reward split uses.
+// Upstream still reads minPoolCost, so the rule runs against a copy of the
+// parameters with it cleared.
+func validateDijkstraPoolCertificates(
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) error {
+	switch p := pp.(type) {
+	case *gdijkstra.DijkstraProtocolParameters:
+		if p != nil {
+			withoutMinCost := *p
+			withoutMinCost.MinPoolCost = 0
+			pp = &withoutMinCost
+		}
+	case *conway.ConwayProtocolParameters:
+		if p != nil {
+			withoutMinCost := *p
+			withoutMinCost.MinPoolCost = 0
+			pp = &withoutMinCost
+		}
+	}
+	return gdijkstra.UtxoValidatePoolCertificates(tx, slot, ls, pp)
 }
 
 // validateDijkstraMinFee applies the upstream Dijkstra minimum fee, which
@@ -1117,6 +1142,7 @@ func EvaluateTxDijkstra(
 		tmpPparams.MaxTxExUnits,
 	)
 	if err != nil {
+		recordDijkstraFailureTraces(evaluationContext(ls), results, err)
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	var total lcommon.ExUnits
@@ -1131,6 +1157,7 @@ func EvaluateTxDijkstra(
 		}
 		if result.SubTransactionIndex == nil {
 			redeemers[result.Key] = result.ExUnits
+			RecordScriptTraces(evaluationContext(ls), result.Key, result.Logs)
 		}
 	}
 	fee, err := dijkstraEvaluationFee(
@@ -1144,6 +1171,34 @@ func EvaluateTxDijkstra(
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	return fee, total, redeemers, nil
+}
+
+// recordDijkstraFailureTraces records the trace messages of a failed Dijkstra
+// evaluation: those of the top-level scripts that succeeded before the
+// failure, and the failing script's when it belongs to the top-level
+// transaction. A sub-transaction's redeemer keys can equal the top-level
+// transaction's, so its traces would be misattributed and are left out.
+func recordDijkstraFailureTraces(
+	ctx context.Context,
+	results []gdijkstra.PlutusRedeemerEvaluation,
+	err error,
+) {
+	for _, result := range results {
+		if result.SubTransactionIndex == nil {
+			RecordScriptTraces(ctx, result.Key, result.Logs)
+		}
+	}
+	level, ok := errors.AsType[gdijkstra.PlutusScriptLevelFailedError](err)
+	if !ok || level.SubTransactionIndex != nil {
+		return
+	}
+	if failure, ok := errors.AsType[lcommon.PlutusScriptFailedError](level.Err); ok {
+		RecordScriptTraces(
+			ctx,
+			lcommon.RedeemerKey{Tag: failure.Tag, Index: failure.Index},
+			failure.Logs,
+		)
+	}
 }
 
 // dijkstraEvaluationFee is the Dijkstra minimum fee for tx, sized as txSize,

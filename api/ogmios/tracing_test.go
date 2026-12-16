@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -59,7 +60,7 @@ func TestOgmiosHTTPAndWebSocketTraceRequests(t *testing.T) {
 	)
 	require.NoError(t, err)
 	request.Header.Set("traceparent", parent)
-	response, err := http.DefaultClient.Do(request)
+	response, err := testutil.NewHTTPClient(t).Do(request)
 	require.NoError(t, err)
 	body, err := io.ReadAll(response.Body)
 	require.NoError(t, err)
@@ -70,13 +71,13 @@ func TestOgmiosHTTPAndWebSocketTraceRequests(t *testing.T) {
 		string(body),
 	)
 
-	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+	dialer := websocket.Dialer{HandshakeTimeout: testutil.AsyncWait}
 	conn, _, err := dialer.DialContext(t.Context(), wsURL, http.Header{
 		"Origin":      {"https://wallet.example"},
 		"traceparent": {parent},
 	})
 	require.NoError(t, err)
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(testutil.AsyncWait)))
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(
 		`{"jsonrpc":"2.0","method":"count","id":2}`,
 	)))
@@ -85,8 +86,8 @@ func TestOgmiosHTTPAndWebSocketTraceRequests(t *testing.T) {
 	)
 	require.NoError(t, conn.Close())
 
-	require.Eventually(t, func() bool { return len(recorder.Ended()) == 4 },
-		5*time.Second, 10*time.Millisecond,
+	testutil.WaitForCondition(t, func() bool { return len(recorder.Ended()) == 4 },
+		testutil.AsyncWait, "spans end",
 	)
 	spans := recorder.Ended()
 	var httpSpan, wsSpan sdktrace.ReadOnlySpan

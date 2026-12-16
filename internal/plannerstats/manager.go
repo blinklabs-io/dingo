@@ -19,8 +19,8 @@
 // maintenance during startup and after each epoch rollover, and a cheaper
 // catch-up pass when the IndexerDB writer reports progress (RequestCatchUp).
 // There is no timer between rollovers: a full pass re-analyzes every table and
-// holds the only write connection, so it runs only when an event says the data
-// has moved on.
+// holds the only write connection while it analyzes each one, so it runs only
+// when an event says the data has moved on.
 package plannerstats
 
 import (
@@ -49,8 +49,9 @@ const CatchUpRequestInterval = time.Minute
 // Manager runs incremental planner-statistics maintenance. The epoch trigger
 // subscribes to event.EpochTransitionEventType, which the ledger publishes
 // only after the rollover transaction has committed, so a run never executes
-// inside that transaction. A run pauses SQLite writers for its duration, by
-// design: the write pool has one connection and the statement holds it.
+// inside that transaction. A run pauses SQLite writers while it analyzes a
+// table: the write pool has one connection, which a sampled run returns to
+// the pool between tables, so writers wait for one table, not the whole run.
 type Manager struct {
 	updater  metadata.IncrementalPlannerStatsUpdater
 	eventBus *event.EventBus

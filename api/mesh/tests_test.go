@@ -197,7 +197,7 @@ func TestServerServesRequests(t *testing.T) {
 
 	body, err := json.Marshal(MetadataRequest{})
 	require.NoError(t, err)
-	resp, err := http.Post(
+	resp, err := testutil.NewHTTPClient(t).Post(
 		baseURL+"/network/list",
 		"application/json",
 		bytes.NewReader(body),
@@ -442,7 +442,7 @@ func preflight(
 	require.NoError(t, err)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testutil.NewHTTPClient(t).Do(req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	return resp
@@ -629,7 +629,7 @@ func TestRequestBodyNormalRequestUnaffected(t *testing.T) {
 
 	raw, err := json.Marshal(MetadataRequest{})
 	require.NoError(t, err)
-	resp, err := http.Post(
+	resp, err := testutil.NewHTTPClient(t).Post(
 		baseURL+"/network/list",
 		"application/json",
 		bytes.NewReader(raw),
@@ -764,15 +764,15 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 	if f.scan != nil {
 		return f.scan(ctx, q, maxCandidates, maxBytes, visit)
 	}
-	var (
-		utxos []models.Utxo
-		err   error
-	)
-	if f.utxosComplete != nil {
-		utxos, err = f.utxosComplete(ctx, nil)
-	} else {
-		utxos, err = f.UtxosByAddress(ctx, nil)
+	addrs := make([]lcommon.Address, 0, len(q.AddressPatterns))
+	for _, pattern := range q.AddressPatterns {
+		addr, err := lcommon.NewAddressFromBytes(pattern.ExactAddress)
+		if err != nil {
+			return ochainsync.Tip{}, err
+		}
+		addrs = append(addrs, addr)
 	}
+	utxos, err := f.UtxosByAddress(ctx, addrs)
 	if err != nil {
 		return ochainsync.Tip{}, err
 	}
@@ -832,9 +832,11 @@ func (f *fakeDatabase) UtxoBalanceByAddressAtSlot(
 				balance.Assets = append(balance.Assets, models.AssetBalance{
 					PolicyId: asset.PolicyId,
 					Name:     asset.Name,
+					Amount:   new(big.Int),
 				})
 			}
-			balance.Assets[idx].Amount += uint64(asset.Amount)
+			total := balance.Assets[idx].Amount
+			total.Add(total, new(big.Int).SetUint64(uint64(asset.Amount)))
 		}
 	}
 	return balance, nil
@@ -1421,14 +1423,14 @@ func TestMeshAnonymousPlaintextTLSAndCORS(t *testing.T) {
 		url  string
 		cli  *http.Client
 	}{
-		{"plaintext", apiconfig.EffectiveTLS{}, "http://", http.DefaultClient},
+		{"plaintext", apiconfig.EffectiveTLS{}, "http://", testutil.NewHTTPClient(t)},
 		{"tls", apiconfig.EffectiveTLS{Enabled: true, CertFilePath: cert, KeyFilePath: key}, "https://", testutil.InsecureHTTPClient()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			t.Cleanup(cancel)
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			srv, addr := startOnFreePort(
 				t,
 				ctx,

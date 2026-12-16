@@ -297,14 +297,11 @@ func ValidateTxAlonzo(
 			if err != nil {
 				return fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.Evaluate(
+			_, err = s.Evaluate(
 				datum,
 				redeemer.Data,
 				sc.ToPlutusData(),
-				lcommon.ExUnits{
-					Steps:  tmpPparams.MaxTxExUnits.Steps,
-					Memory: tmpPparams.MaxTxExUnits.Memory,
-				},
+				redeemer.ExUnits,
 				evalContext,
 			)
 			if err != nil {
@@ -315,21 +312,6 @@ func ValidateTxAlonzo(
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
 						Err:        err,
-					},
-				)
-			}
-			if usedBudget.Steps > redeemer.ExUnits.Steps || usedBudget.Memory > redeemer.ExUnits.Memory {
-				return validatePlutusOutcome(
-					tx,
-					conway.PlutusScriptFailedError{
-						ScriptHash: tmpScript.Hash(),
-						Tag:        redeemer.Tag,
-						Index:      redeemer.Index,
-						Err: fmt.Errorf(
-							"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-							usedBudget.Steps, usedBudget.Memory,
-							redeemer.ExUnits.Steps, redeemer.ExUnits.Memory,
-						),
 					},
 				)
 			}
@@ -497,13 +479,18 @@ func EvaluateTxAlonzo(
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.EvaluateContext(
+			usedBudget, logs, err := s.EvaluateContextWithLogs(
 				evaluationContext(ls),
 				datum,
 				redeemer.Data,
 				sc.ToPlutusData(),
 				remainingExUnits(tmpPparams.MaxTxExUnits, retTotalExUnits),
 				evalContext,
+			)
+			RecordScriptTraces(
+				evaluationContext(ls),
+				lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+				logs,
 			)
 			if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 				return 0, lcommon.ExUnits{}, nil, cancelErr

@@ -46,6 +46,14 @@ func (*memSummarySet) PoolStakeSnapshots(
 	return nil, nil
 }
 
+func (*memSummarySet) PoolStakeSnapshot(
+	uint64,
+	string,
+	[]byte,
+) (*models.PoolStakeSnapshot, error) {
+	return nil, nil
+}
+
 func (*memSummarySet) PoolStakeSnapshotsCapturedIn(
 	uint64,
 	uint64,

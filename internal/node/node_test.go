@@ -39,6 +39,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	"github.com/stretchr/testify/require"
 )
@@ -218,9 +219,10 @@ func reservedTCPListener(t *testing.T, host string) (net.Listener, uint) {
 
 func waitForListener(t *testing.T, url string) {
 	t.Helper()
+	client := testutil.NewHTTPClient(t)
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(url) //nolint:noctx
+		resp, err := client.Get(url) //nolint:noctx
 		if err == nil {
 			resp.Body.Close()
 			return
@@ -235,7 +237,7 @@ func getHealth(
 	url string,
 ) (int, healthProbeResponse) {
 	t.Helper()
-	resp, err := http.Get(url) //nolint:noctx
+	resp, err := testutil.NewHTTPClient(t).Get(url) //nolint:noctx
 	if err != nil {
 		t.Fatalf("GET %s: %s", url, err)
 	}
@@ -917,6 +919,30 @@ func TestBuildDingoConfigForwardsBlockProducerPools(t *testing.T) {
 	}
 }
 
+// TestBuildDingoConfigWiresBarkMaxRequestBytes pins the loaded Bark request
+// size limit through to the root configuration, including an explicit zero
+// (unlimited), which must not fall back to the built-in default.
+func TestBuildDingoConfigWiresBarkMaxRequestBytes(t *testing.T) {
+	t.Parallel()
+
+	for _, want := range []int{4096, 0} {
+		built := buildDingoConfig(
+			&config.Config{BarkMaxRequestBytes: want},
+			slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+			nil,
+			nil,
+			false,
+			dingo.StorageModeCore,
+			30*time.Second,
+			chainsync.DefaultStallTimeout,
+			chainsync.HeaderSyncStrategyPrimary,
+		)
+		if got := built.BarkMaxRequestBytes(); got != want {
+			t.Fatalf("expected Bark max request bytes %d, got %d", want, got)
+		}
+	}
+}
+
 // TestBuildDingoConfigWiresBarkOperatorFingerprints pins the production
 // composition boundary between loaded YAML/env/CLI configuration and the root
 // configuration that Run passes to dingo.New and, in turn, Bark.
@@ -1241,6 +1267,29 @@ func TestBuildDingoConfigWiresForgeTolerances(t *testing.T) {
 	}
 }
 
+// RelayPort is also the outbound source port: buildDingoConfig passes it to
+// dingo.WithOutboundSourcePort, and the node's connection manager dials from
+// the outboundSourcePort field (dingo's newConnectionManager; the dial itself
+// is covered by TestNewConnectionManagerDialsFromOutboundSourcePort). Without
+// it the node dials from ephemeral ports, so a peer cannot reuse the
+// connection as full duplex and dials back in.
+func TestBuildDingoConfigWiresOutboundSourcePort(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{RelayPort: 3017}
+	logger := slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))
+	built := buildDingoConfig(
+		cfg, logger, nil, nil, false, dingo.StorageModeCore,
+		30*time.Second, chainsync.DefaultStallTimeout,
+		chainsync.HeaderSyncStrategyPrimary,
+	)
+	field := reflect.ValueOf(built).FieldByName("outboundSourcePort")
+	require.True(t, field.IsValid(),
+		"dingo.Config has no outboundSourcePort field; update this test")
+	require.Equal(t, uint64(3017), field.Uint(),
+		"the connection manager's source port must be the relay port")
+}
+
 // TestBuildDingoConfigForwardsScalarConfigFields is recurrence-prevention
 // coverage for the defect class of the block pipeline flags, not just the
 // single field it reported: buildDingoConfig hand-lists roughly 85 individual
@@ -1286,7 +1335,8 @@ func TestBuildDingoConfigWiresForgeTolerances(t *testing.T) {
 //     and Kind as dingo.Config's storageMode field, but resolved through the
 //     parameter, not a cfg passthrough) or match nothing anyway (PeerSharing
 //     is a *bool against a bool field; RelayPort forwards to a
-//     differently-named outboundSourcePort field).
+//     differently-named outboundSourcePort field, covered by
+//     TestBuildDingoConfigWiresOutboundSourcePort).
 //   - A cfg field with no same-named dingo.Config field is skipped
 //     silently rather than reported, so this mechanism cannot see a gap
 //     whose dingo.Config counterpart was renamed. The fields in that

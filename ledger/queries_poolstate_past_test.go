@@ -241,7 +241,10 @@ func newPastPoolStateLedger(
 		}, reg))
 		fxPoolDeposit(t, ls.db, pool, 5, 100)
 		later := uint64(300)
-		changed.Pools = append(changed.Pools, PoolChange{Slot: 150, State: PoolState{
+		// The changes are spread over slots 131 to 150, so the journal after
+		// slot 130 is long without any slot holding enough entries for a walk
+		// to seek within it.
+		changed.Pools = append(changed.Pools, PoolChange{Slot: 131 + uint64(i%20), State: PoolState{
 			Pool: pool, Params: CleanPoolRegistration(reg), DepositHeld: &later,
 		}})
 	}

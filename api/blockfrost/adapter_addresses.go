@@ -203,9 +203,10 @@ func (a *NodeAdapter) AddressExtended(
 	}, nil
 }
 
-// assetHasOnchainMetadata reports whether the initial mint transaction of an
-// asset carries CIP-25 metadata for it. An asset with no recorded mint, as in
-// a database populated by a snapshot import, has none.
+// assetHasOnchainMetadata reports whether the latest mint transaction of an
+// asset that carries CIP-25 (label 721) metadata has metadata for it. An
+// asset with no recorded mint, as in a database populated by a snapshot
+// import, has none.
 func (a *NodeAdapter) assetHasOnchainMetadata(
 	ctx context.Context,
 	txn *database.Txn,
@@ -217,11 +218,15 @@ func (a *NodeAdapter) assetHasOnchainMetadata(
 	if err != nil {
 		return false, fmt.Errorf("asset policy ID %q: %w", policyID, err)
 	}
-	mintTxHash, _, err := a.db().Metadata().
-		GetAssetMintBurnInfo(policyHash, assetName, txn.Metadata())
+	mintTxHash, err := a.db().Metadata().GetAssetLatestMintTxWithMetadataLabel(
+		policyHash,
+		assetName,
+		metadataLabelCIP25,
+		txn.Metadata(),
+	)
 	if err != nil {
 		return false, fmt.Errorf(
-			"get asset mint info for %s%x: %w",
+			"get latest CIP-25 mint tx for asset %s%x: %w",
 			policyID,
 			assetName,
 			err,

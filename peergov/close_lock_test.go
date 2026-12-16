@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -327,4 +328,79 @@ func TestGovernorPassesCloseConnectionsOutsideLock(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The inbound arrival that replaces a peer's client-capable connection must
+// close the replaced connection with p.mu released, as the governor passes
+// above do: its running callbacks may take p.mu.
+func TestHandleInboundConnection_ClosesReplacedConnectionOutsideLock(
+	t *testing.T,
+) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		pg := NewPeerGovernor(PeerGovernorConfig{
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus: newMockEventBus(),
+		})
+		bus := pg.config.EventBus
+		t.Cleanup(bus.Close)
+		_, events := bus.Subscribe(connmanager.ConnectionClosedEventType)
+		outboundId := closeLockConnId(11)
+		peerAddr := outboundId.RemoteAddr.String()
+		normalized := connmanager.NormalizePeerAddr(peerAddr)
+		seedTopologyPeer(
+			pg, peerAddr, normalized, "group-0", PeerSourceTopologyLocalRoot,
+		)
+		pg.peers[0].Connection = &PeerConnection{Id: outboundId, IsClient: true}
+		obs := registerCloseLockConnection(t, pg, outboundId)
+
+		inboundId := ouroboros.ConnectionId{
+			LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+			RemoteAddr: outboundId.RemoteAddr,
+		}
+		inbound, _ := newGovernorTestConnectionPair(t, inboundId)
+		require.True(t, pg.config.ConnManager.AddConnection(
+			inbound, true, peerAddr,
+		))
+
+		passDone := make(chan struct{})
+		go func() {
+			defer close(passDone)
+			pg.handleInboundConnectionEvent(event.Event{
+				Type: connmanager.InboundConnectionEventType,
+				Data: connmanager.InboundConnectionEvent{
+					ConnectionId:         inboundId,
+					LocalAddr:            inboundId.LocalAddr,
+					RemoteAddr:           inboundId.RemoteAddr,
+					NormalizedRemoteAddr: normalized,
+					IsDuplex:             true,
+				},
+			})
+		}()
+		testutil.RequireReceive(t, obs.beganShutdown, time.Second,
+			"the arrival must close the replaced connection")
+		require.False(t, obs.underLock.Load(), "Close ran with pg.mu held")
+
+		synctest.Wait()
+		select {
+		case <-passDone:
+			t.Fatal("the handler returned before the connection callback finished")
+		default:
+		}
+		obs.finishCallback()
+		testutil.RequireReceive(t, passDone, 10*time.Second,
+			"the handler must finish once the callback returns")
+		testutil.RequireReceive(t, obs.callbackDone, time.Second,
+			"Close must join the connection callback")
+		evt := testutil.RequireReceive(t, events, time.Second,
+			"the connection manager must publish closure")
+		data, ok := evt.Data.(connmanager.ConnectionClosedEvent)
+		require.True(t, ok)
+		require.True(t, sameConnectionId(data.ConnectionId, outboundId))
+
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		require.Equal(t, -1, pg.peerIndexByConnId(outboundId))
+		require.Equal(t, 0, pg.peerIndexByConnId(inboundId))
+	})
 }

@@ -268,6 +268,15 @@ func (s *Store) closeRewardStakeInputSpans(
 	ids []int64,
 	lastEpoch int64,
 ) error {
+	// SQLite journals every page a statement inside a transaction changes, so
+	// that statement alone can be undone on error. A failed close can leave
+	// earlier chunks applied, so the caller must roll back its transaction on
+	// error, and that undo is never used. Keeping it costs most of the close's
+	// CPU on a large set. OR FAIL skips the statement journal.
+	update := "UPDATE "
+	if s.dialect.Name() == "sqlite" {
+		update = "UPDATE OR FAIL "
+	}
 	chunkSize := max(1, s.dialect.ParameterLimit()-1)
 	for start := 0; start < len(ids); start += chunkSize {
 		chunk := ids[start:min(start+chunkSize, len(ids))]
@@ -278,7 +287,7 @@ func (s *Store) closeRewardStakeInputSpans(
 		}
 		if _, err := db.ExecContext(
 			ctx,
-			`UPDATE reward_stake_input_span SET last_epoch = ? WHERE id IN (`+
+			update+`reward_stake_input_span SET last_epoch = ? WHERE id IN (`+
 				strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)`,
 			args...,
 		); err != nil {
@@ -449,7 +458,12 @@ WHERE first_epoch <= ? AND `
 		return nil, fmt.Errorf("read reward stake input delta set: %w", err)
 	}
 	defer rows.Close()
-	ret := make([]*models.RewardStakeInput, 0, mark.rowCount)
+	capacity := mark.rowCount
+	if lo != nil || hi != nil {
+		// The epoch mark counts all pools; a range often contains only one pool.
+		capacity = min(capacity, 1024)
+	}
+	ret := make([]*models.RewardStakeInput, 0, capacity)
 	for rows.Next() {
 		var id, tag int64
 		var stake string

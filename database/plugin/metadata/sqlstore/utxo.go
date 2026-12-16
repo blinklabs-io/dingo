@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -662,15 +663,14 @@ ORDER BY i.policy_id, i.name`),
 					models.ErrAddressBalanceLimit,
 				)
 			}
-			asset.Amount = amount
+			asset.Amount = new(big.Int).SetUint64(amount)
 			assetIndexes[key] = len(ret.Assets)
 			ret.Assets = append(ret.Assets, asset)
 			continue
 		}
-		if ^uint64(0)-ret.Assets[idx].Amount < amount {
-			return ret, errors.New("asset balance overflow")
-		}
-		ret.Assets[idx].Amount += amount
+		total := ret.Assets[idx].Amount
+		var holding big.Int
+		total.Add(total, holding.SetUint64(amount))
 	}
 	return ret, rows.Err()
 }
@@ -797,15 +797,14 @@ WHERE ` + predicate
 		}
 		idx, ok := assetIndexes[key]
 		if !ok {
-			asset.Amount = amount
+			asset.Amount = new(big.Int).SetUint64(amount)
 			assetIndexes[key] = len(ret.Assets)
 			ret.Assets = append(ret.Assets, asset)
 			continue
 		}
-		if ^uint64(0)-ret.Assets[idx].Amount < amount {
-			return ret, errors.New("asset balance overflow")
-		}
-		ret.Assets[idx].Amount += amount
+		total := ret.Assets[idx].Amount
+		var holding big.Int
+		total.Add(total, holding.SetUint64(amount))
 	}
 	if err := rows.Err(); err != nil {
 		return ret, err
@@ -2504,17 +2503,53 @@ func (s *Store) GetUtxosWithHistory(
 	// index range in order and stop at the limit.
 	createdSlotExpr := `utxo.created_slot`
 	createdBlockIndexExpr := `utxo.created_block_index`
+	outputIdxExpr := "utxo.output_idx"
+	txIDExpr := "utxo.tx_id"
+	from := "utxo" + utxoSpendJoin
+	var indexedAddress []byte
+	if query.ExactAddressIndexed && !query.MatchAllAddresses {
+		indexedAddress, _, err = models.IndexedUtxoAddress(
+			query.AddressPatterns,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("GetUtxosWithHistory: %w", err)
+		}
+	}
+	if len(indexedAddress) > 0 {
+		// Read only the address's own outputs from idx_utxo_address_order,
+		// whose (slot, block_index, output_idx, tx_id) copy the creation
+		// position, so the page is an index range in order and outputs of
+		// other addresses sharing its credentials are never visited. SQLite's CROSS JOIN keeps utxo_address the outer loop, as
+		// in utxoOrderingClauses.
+		join := "JOIN"
+		if s.dialect.Name() == "sqlite" {
+			join = "CROSS JOIN"
+		}
+		from = "utxo_address " + join +
+			" utxo ON utxo.id = utxo_address.utxo_id" + utxoSpendJoin
+		createdSlotExpr = utxoAddressSlotExpr
+		createdBlockIndexExpr = utxoAddressBlockIndexExpr
+		outputIdxExpr = "utxo_address.output_idx"
+		txIDExpr = "utxo_address.tx_id"
+	}
 	var afterTxID any
 	predicate := "1 = 1"
 	args := []any{}
 	switch {
 	case query.MatchAllAddresses:
+	case len(indexedAddress) > 0:
+		predicate += " AND utxo_address.address = ?"
+		args = append(args, indexedAddress)
 	case len(query.AddressPatterns) == 0:
 		predicate += " AND 1 = 0"
 	default:
+		appendBranch := models.AppendUtxoAddressPatternOrBranch
+		if query.ExactAddressIndexed {
+			appendBranch = models.AppendIndexedUtxoAddressPatternOrBranch
+		}
 		branches := []string{}
 		for _, pattern := range query.AddressPatterns {
-			if err := models.AppendUtxoAddressPatternOrBranch(
+			if err := appendBranch(
 				&branches,
 				&args,
 				pattern,
@@ -2611,9 +2646,9 @@ func (s *Store) GetUtxosWithHistory(
      ` + createdSlotExpr + ` ` + comparison + ` ?
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` ` + comparison + ` ?)
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` = ?
-         AND utxo.output_idx ` + comparison + ` ?)
+         AND ` + outputIdxExpr + ` ` + comparison + ` ?)
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` = ?
-         AND utxo.output_idx = ? AND utxo.tx_id ` + comparison + ` ?)
+         AND ` + outputIdxExpr + ` = ? AND ` + txIDExpr + ` ` + comparison + ` ?)
  )`
 		args = append(
 			args,
@@ -2641,7 +2676,7 @@ SELECT ` + utxoRowColumns + `,
        ` + createdBlockIndexExpr + `,
        ` + appliedBlockHashSQL("created_transaction") + `,
        ` + appliedBlockHashSQL("spent_transaction") + `
-FROM utxo` + utxoSpendJoin + `
+FROM ` + from + `
 LEFT JOIN applied_transaction AS created_transaction
     ON created_transaction.tx_id = utxo.tx_id
 LEFT JOIN applied_transaction AS spent_transaction
@@ -2649,8 +2684,8 @@ LEFT JOIN applied_transaction AS spent_transaction
 WHERE ` + predicate + `
 ORDER BY ` + createdSlotExpr + ` ` + orderDirection + `,
          ` + createdBlockIndexExpr + ` ` + orderDirection + `,
-         utxo.output_idx ` + orderDirection + `,
-         utxo.tx_id ` + orderDirection
+         ` + outputIdxExpr + ` ` + orderDirection + `,
+         ` + txIDExpr + ` ` + orderDirection
 	statement, args = addLimitOffset(statement, args, query.Limit, 0)
 	rows, err := db.QueryContext(
 		ctx,
@@ -3143,6 +3178,50 @@ ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address`, utxoID, address
 			return fillUtxoAddressOrderByIDs(ctx, db, []int64{int64(utxoID)})
 		},
 	)
+}
+
+func (s *Store) GetUtxoAddresses(
+	ids []uint,
+	txn types.Txn,
+) (map[uint][]byte, error) {
+	ret := make(map[uint][]byte, len(ids))
+	if len(ids) == 0 {
+		return ret, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	limit := s.dialect.ParameterLimit()
+	for start := 0; start < len(ids); start += limit {
+		end := min(start+limit, len(ids))
+		args := make([]any, 0, end-start)
+		for _, id := range ids[start:end] {
+			args = append(args, id)
+		}
+		if err := func() error {
+			rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+				`SELECT utxo_id, address FROM utxo_address WHERE utxo_id IN (`+
+					bindPlaceholders(end-start)+`)`,
+			), args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id uint
+				var address []byte
+				if err := rows.Scan(&id, &address); err != nil {
+					return err
+				}
+				ret[id] = address
+			}
+			return rows.Err()
+		}(); err != nil {
+			return nil, fmt.Errorf("get UTxO addresses: %w", err)
+		}
+	}
+	return ret, nil
 }
 
 func (s *Store) IterateLiveUtxos(

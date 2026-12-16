@@ -87,15 +87,25 @@ func get(t *testing.T, url string, header ...string) *http.Response {
 	for i := 0; i+1 < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	client := newIsolatedTestClient(t)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	resp, err := client.Do(req)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
+}
+
+// newIsolatedTestClient returns a client with a transport of its own.
+// httptest.Server.Close calls CloseIdleConnections on http.DefaultTransport,
+// which breaks a request another parallel test has in flight on it, so a
+// parallel test must never send through the default transport.
+func newIsolatedTestClient(t *testing.T) *http.Client {
+	t.Helper()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport}
 }
 
 func getBody(t *testing.T, resp *http.Response) []byte {
@@ -624,4 +634,22 @@ func TestServerKeepsMultipartRangesOnLocalStores(t *testing.T) {
 	require.Equal(t, http.StatusPartialContent, resp.StatusCode)
 	assert.Contains(t, resp.Header.Get("Content-Type"), "multipart/byteranges")
 	_ = getBody(t, resp)
+}
+
+// TestParsePublicBaseURLErrorOmitsValue covers a value that does not parse:
+// url.Parse quotes its whole input, which may carry credentials.
+func TestParsePublicBaseURLErrorOmitsValue(t *testing.T) {
+	t.Parallel()
+
+	const (
+		user   = "SENTINEL-PUBLIC-USER"
+		secret = "SENTINEL-PUBLIC-SECRET"
+	)
+	_, err := parsePublicBaseURL(
+		"https://" + user + ":" + secret + "/x@snapshots.example.org",
+	)
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), user)
+	assert.NotContains(t, err.Error(), secret)
 }

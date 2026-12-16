@@ -242,6 +242,15 @@ type BlockNonceReader interface {
 	LatestBlockNonce() (models.BlockNonce, bool, error)
 }
 
+// RewardRowPruner is a live UTxO set that deletes the reward rows of every
+// epoch below the epoch below in store transactions of their own, without any
+// lock of the ledger. The prune of a commit applies under utxoSetApplyMu, which header
+// verification reads under, so the rows go first: the commit's prune then finds
+// them gone. A partial run is finished by the next.
+type RewardRowPruner interface {
+	PruneRewardRowsBefore(ctx context.Context, below uint64) error
+}
+
 // UtxoSetRollbacker rolls a live UTxO set back from its own history, since
 // the metadata store holds no utxo rows to supply a rollback's change. It
 // returns the net change as a rollback UtxoEvent.
@@ -566,6 +575,46 @@ func (ls *LedgerState) forgetUtxoSetBatch(batch *utxoSetBatch) {
 	}
 }
 
+// utxoSetBatchesDue returns the batches applying batch must apply, in seq
+// order: every batch with a lower seq whose transaction has committed, then
+// batch itself. Readers lay committed batches over the set in seq order, and
+// the set must take them in that order too: each stages whole rows built from
+// the view its transaction read, so an earlier commit applied late would
+// replace the rows of a later one. The later commit's callback therefore
+// applies the earlier batches itself instead of waiting for theirs, and a
+// batch an earlier callback already applied is no longer in the maps, which
+// leaves nothing due. A batch with no transaction is applied at once, after
+// every committed batch.
+//
+// Commit state is read with CommitPublished, which does not wait for a commit
+// in progress: the caller holds utxoSetApplyMu, which a snapshot anchor
+// holding the commit-phase barrier may be waiting for (see
+// utxoSetBatchesAtCommitAnchor). A batch whose commit had not been published
+// when batch's transaction read the set is not in its view, and its own
+// callback applies it.
+func (ls *LedgerState) utxoSetBatchesDue(batch *utxoSetBatch) []*utxoSetBatch {
+	ls.utxoSetMu.Lock()
+	if batch.txn != nil && ls.utxoSetBatches[batch.txn] != batch {
+		ls.utxoSetMu.Unlock()
+		return nil
+	}
+	var earlier []*utxoSetBatch
+	for _, b := range ls.utxoSetBatches {
+		if b != batch && (batch.txn == nil || b.seq < batch.seq) {
+			earlier = append(earlier, b)
+		}
+	}
+	ls.utxoSetMu.Unlock()
+	due := slices.DeleteFunc(earlier, func(b *utxoSetBatch) bool {
+		t := dbadapter.Unwrap(b.txn)
+		return t == nil || !t.CommitPublished()
+	})
+	slices.SortFunc(due, func(a, b *utxoSetBatch) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	return append(due, batch)
+}
+
 // utxoSetBatchesSeenBy returns the batches a reader sees over the set's
 // applied state, oldest first. A pinned reader (pin non-nil) sees the batches
 // that had committed at its pin and no others. Otherwise: own, the reader's
@@ -646,16 +695,32 @@ func (ls *LedgerState) stagedStake(
 // failure it applies nothing more, leaving the set at the last commit it
 // took for startup to resume from.
 func (ls *LedgerState) applyUtxoSet(batch *utxoSetBatch) {
-	if rolledBack := ls.applyAndForgetUtxoSet(batch); rolledBack != nil {
-		ls.publishUtxoEvent(ls.lifecycleContext(), *rolledBack) //nolint:contextcheck // the ledger lifecycle bounds an after-commit publish
+	for _, rolledBack := range ls.applyAndForgetUtxoSet(batch) {
+		ls.publishUtxoEvent(ls.lifecycleContext(), rolledBack) //nolint:contextcheck // the ledger lifecycle bounds an after-commit publish
 	}
 }
 
-// applyAndForgetUtxoSet applies batch and drops it from the maps as one step
-// for readers, which merge committed batches over the set.
-func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) *UtxoEvent {
+// applyAndForgetUtxoSet applies batch, after the earlier committed batches
+// utxoSetBatchesDue names, and drops each from the maps as one step for
+// readers, which merge committed batches over the set. It returns the changes
+// their rollbacks made.
+func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) []UtxoEvent {
 	ls.utxoSetApplyMu.Lock()
 	defer ls.utxoSetApplyMu.Unlock()
+	var rolledBack []UtxoEvent
+	for _, b := range ls.utxoSetBatchesDue(batch) {
+		if evt := ls.applyAndForgetUtxoSetLocked(b); evt != nil {
+			rolledBack = append(rolledBack, *evt)
+		}
+	}
+	return rolledBack
+}
+
+// applyAndForgetUtxoSetLocked applies one batch under utxoSetApplyMu and
+// drops it from the maps even if the apply panics.
+func (ls *LedgerState) applyAndForgetUtxoSetLocked(
+	batch *utxoSetBatch,
+) *UtxoEvent {
 	defer ls.forgetUtxoSetBatch(batch)
 	return ls.applyUtxoSetLocked(batch)
 }
@@ -1636,6 +1701,12 @@ var ErrUtxoAsOfUnavailable = errors.New(
 // ErrPointNotOnChain when point is not in its retained full-point lineage.
 type UtxoSetHistory interface {
 	UtxoSetAt(point ocommon.Point) (UtxoSetView, error)
+}
+
+// UtxoJournalRetainer is a live UTxO set whose rollback journal pruning can be
+// held back, so an acquired point keeps the history its views read.
+type UtxoJournalRetainer interface {
+	RetainJournalFrom(fn func(floor uint64) uint64)
 }
 
 // UtxoSetView is a read-only view of a live UTxO set at one point, read from

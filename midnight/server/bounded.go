@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -43,21 +44,58 @@ func (b *boundedDatabase) BlockByHash(
 	ctx context.Context,
 	hash []byte,
 ) (models.Block, error) {
-	_, number, ok, err := b.tip(ctx)
+	return b.blockByHash(ctx, hash, b.MidnightDatabase.BlockByHash)
+}
+
+func (b *boundedDatabase) RetainedBlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
+	return b.blockByHash(ctx, hash, b.MidnightDatabase.RetainedBlockByHash)
+}
+
+func (b *boundedDatabase) blockByHash(
+	ctx context.Context,
+	hash []byte,
+	lookup func(context.Context, []byte) (models.Block, error),
+) (models.Block, error) {
+	slot, number, ok, err := b.tip(ctx)
 	if err != nil {
 		return models.Block{}, err
 	}
 	if !ok {
 		return models.Block{}, models.ErrBlockNotFound
 	}
-	block, err := b.MidnightDatabase.BlockByHash(ctx, hash)
+	block, err := lookup(ctx, hash)
 	if err != nil {
 		return models.Block{}, err
 	}
-	if block.Number > number {
+	if aboveTip(block, slot, number) {
 		return models.Block{}, models.ErrBlockNotFound
 	}
 	return block, nil
+}
+
+// IsCanonicalBlock reports a block above the tip as not canonical. The
+// embedded method reads the shared block index, which can already hold
+// blocks the IndexerDB has not reached.
+func (b *boundedDatabase) IsCanonicalBlock(
+	ctx context.Context,
+	hash []byte,
+) (bool, error) {
+	if _, err := b.RetainedBlockByHash(ctx, hash); err != nil {
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return b.MidnightDatabase.IsCanonicalBlock(ctx, hash)
+}
+
+// aboveTip compares the slot as well as the number: a Byron epoch boundary
+// block after the tip shares the tip's number.
+func aboveTip(block models.Block, slot, number uint64) bool {
+	return block.Number > number || block.Slot > slot
 }
 
 func (b *boundedDatabase) BlockByNumber(

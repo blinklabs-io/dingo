@@ -90,7 +90,7 @@ func TestBlockInventoryInitializesOverBudgetLegacyStore(t *testing.T) {
 	// finds its successor through the index.
 	txn := db.BlockBlobTxn()
 	t.Cleanup(txn.Release)
-	require.NoError(t, db.tombstoneBlockTxn(txn, 1, overBudgetBlockHash(0)))
+	require.NoError(t, tombstoneBlock(db, txn, 1, overBudgetBlockHash(0)))
 	require.NoError(t, txn.Commit())
 	count, oldest, err = db.CountBlocksAndOldestSlot(nil)
 	require.NoError(t, err)

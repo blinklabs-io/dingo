@@ -42,6 +42,8 @@ import (
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // submitServiceServer implements the SubmitService API
@@ -228,28 +230,16 @@ func (s *submitServiceServer) waitForTx(
 	// commits during the lookup is queued by the event callback. Both paths use
 	// queueConfirmation so the same reference is emitted only once. Preserve
 	// first-request order for references that are already committed.
-	// All references are looked up in one read transaction, so a stream
-	// costs one database transaction however many references it carries.
-	if !isNilInterface(s.utxorpc.config.LedgerState) {
-		committed, err := s.utxorpc.config.LedgerState.ExistingTransactionHashes(
-			waitCtx,
-			uniqueRefs,
-		)
-		if err != nil {
-			if waitCtx.Err() != nil {
-				return waitForTxStopError(ctx, serverTimeout)
-			}
-			return fmt.Errorf("lookup committed transactions: %w", err)
+	found, err := s.utxorpc.committedTransactionHashes(waitCtx, uniqueRefs)
+	if err != nil {
+		if waitCtx.Err() != nil {
+			return waitForTxStopError(ctx, serverTimeout)
 		}
-		found := make(map[string]struct{}, len(committed))
-		for _, h := range committed {
-			found[hex.EncodeToString(h)] = struct{}{}
-		}
-		for _, r := range uniqueRefs {
-			hash := hex.EncodeToString(r)
-			if _, ok := found[hash]; ok {
-				queueConfirmation(hash)
-			}
+		return fmt.Errorf("lookup committed transactions: %w", err)
+	}
+	for _, r := range uniqueRefs {
+		if _, ok := found[string(r)]; ok {
+			queueConfirmation(hex.EncodeToString(r))
 		}
 	}
 
@@ -297,6 +287,62 @@ func (s *submitServiceServer) waitForTx(
 	return nil
 }
 
+// committedTransactionHashes returns, keyed by raw hash bytes, the refs
+// already applied on chain. Each store is read in one read transaction, so a
+// stream costs at most two however many references it carries.
+//
+// The ledger's transaction index starts where the ledger did: one loaded from
+// imported ledger state holds no transaction at or below the boundary, and in
+// api storage mode nothing backfills it. The IndexerDB holds that history, so
+// refs the ledger lacks are looked up there too, but only at or below the
+// boundary. Above it the ledger applied every block itself, so an IndexerDB
+// row the ledger's index lacks is from a block the ledger rolled back and the
+// indexer has not yet: confirming it would report a transaction that is not on
+// chain, and a confirmation cannot be withdrawn.
+func (u *Utxorpc) committedTransactionHashes(
+	ctx context.Context,
+	refs [][]byte,
+) (map[string]struct{}, error) {
+	found := make(map[string]struct{}, len(refs))
+	if isNilInterface(u.config.LedgerState) {
+		return found, nil
+	}
+	committed, err := u.config.LedgerState.ExistingTransactionHashes(
+		ctx,
+		refs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range committed {
+		found[string(h)] = struct{}{}
+	}
+	history, ok := u.queryDB().(committedTransactionLookup)
+	if !ok || len(found) == len(refs) {
+		return found, nil
+	}
+	boundary := u.config.LedgerState.ImportedLedgerStateBoundarySlot()
+	if boundary == 0 {
+		return found, nil
+	}
+	missing := make([][]byte, 0, len(refs)-len(found))
+	for _, r := range refs {
+		if _, ok := found[string(r)]; !ok {
+			missing = append(missing, r)
+		}
+	}
+	slots, err := history.CommittedTransactionSlots(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	for h, slot := range slots {
+		if slot <= boundary {
+			found[h] = struct{}{}
+		}
+	}
+	return found, nil
+}
+
 func validateWaitForTxReferenceCount(count, maxRefs int) error {
 	if maxRefs <= 0 || count <= maxRefs {
 		return nil
@@ -337,6 +383,11 @@ func (s *submitServiceServer) EvalTx(
 	resp := &submit.EvalTxResponse{}
 
 	txRawBytes := txRaw.GetRaw()
+	if err := mempool.CheckSubmittedTxSize(
+		s.utxorpc.config.Mempool, txRawBytes,
+	); err != nil {
+		return nil, fmt.Errorf("failed to evaluate tx: %w", err)
+	}
 	// Decode TX
 	txType, err := safedecode.TransactionType(txRawBytes)
 	if err != nil {
@@ -353,8 +404,11 @@ func (s *submitServiceServer) EvalTx(
 		return nil, errors.New("decoded transaction is nil")
 	}
 	// Evaluate TX
-	fee, totalExUnits, redeemerExUnits, err := s.utxorpc.config.LedgerState.EvaluateTxContext(
+	evalCtx, traces := eras.WithScriptTraces(
 		ledger.WithEvaluationSource(ctx, req.Peer().Addr),
+	)
+	fee, totalExUnits, redeemerExUnits, err := s.utxorpc.config.LedgerState.EvaluateTxContext(
+		evalCtx,
 		tx,
 	)
 	if errors.Is(err, ledger.ErrEvaluationBusy) {
@@ -378,12 +432,7 @@ func (s *submitServiceServer) EvalTx(
 	// the map alone would order them differently on every call.
 	redeemerKeys := slices.SortedFunc(
 		maps.Keys(redeemerExUnits),
-		func(a, b lcommon.RedeemerKey) int {
-			return cmp.Or(
-				cmp.Compare(a.Tag, b.Tag),
-				cmp.Compare(a.Index, b.Index),
-			)
-		},
+		compareRedeemerKeys,
 	)
 	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerKeys))
 	for _, key := range redeemerKeys {
@@ -427,6 +476,9 @@ func (s *submitServiceServer) EvalTx(
 		}
 		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
 		txEval.Errors = evalErrors
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	case err != nil:
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
@@ -435,8 +487,14 @@ func (s *submitServiceServer) EvalTx(
 				},
 			},
 		}
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	default:
 		txEval = evaluatedTxEval(fee, totalExUnits, tmpRedeemers)
+		if txEval.Traces, err = s.evalTraces(traces.Logs()); err != nil {
+			return nil, err
+		}
 	}
 	resp.Report = &submit.AnyChainEval{
 		Chain: &submit.AnyChainEval_Cardano{
@@ -500,6 +558,61 @@ func (s *submitServiceServer) redeemerEvalErrors(
 			}
 		}
 		ret = append(ret, evalErr)
+	}
+	return ret, nil
+}
+
+// compareRedeemerKeys orders redeemers by purpose, then index, as
+// cardano-node lists them.
+func compareRedeemerKeys(a, b lcommon.RedeemerKey) int {
+	return cmp.Or(
+		cmp.Compare(a.Tag, b.Tag),
+		cmp.Compare(a.Index, b.Index),
+	)
+}
+
+// evalTraceFieldNumber is the field number of TxEval's traces, which the
+// v1alpha and v1beta messages share.
+var evalTraceFieldNumber = (&cardano.TxEval{}).ProtoReflect().Descriptor().
+	Fields().ByName("traces").Number()
+
+// evalTraces lists the scripts' trace messages in redeemer order, each
+// redeemer's in emission order. The v1alpha EvalTrace has only a message; a
+// v1beta service also sets the trace's purpose and index, which a guarding
+// redeemer lacks, as redeemerEvalErrors does for errors. When MaxResponseBytes
+// is set, the list is cut before the first trace whose encoding within the
+// report would take it past that limit, so it stays an ordered prefix and
+// never drops a trace from the middle.
+func (s *submitServiceServer) evalTraces(
+	logs map[lcommon.RedeemerKey][]string,
+) ([]*cardano.EvalTrace, error) {
+	limit := s.utxorpc.responseByteLimit()
+	var ret []*cardano.EvalTrace
+	var used int64
+	for _, key := range slices.SortedFunc(maps.Keys(logs), compareRedeemerKeys) {
+		purpose, purposeErr := betaRedeemerPurpose(key.Tag)
+		for _, msg := range logs[key] {
+			trace := &cardano.EvalTrace{Msg: msg}
+			if s.version == wireV1Beta && purposeErr == nil {
+				if err := addUnknown(trace, &betacardano.EvalReport{
+					Purpose: purpose,
+					Index:   key.Index,
+				}); err != nil {
+					return nil, fmt.Errorf("v1beta eval trace fields: %w", err)
+				}
+			}
+			used += int64(protowire.SizeTag(evalTraceFieldNumber) +
+				protowire.SizeBytes(proto.Size(trace)))
+			if used > limit {
+				s.utxorpc.config.Logger.Warn(
+					"Truncated EvalTx script traces",
+					"returned", len(ret),
+					"limit_bytes", limit,
+				)
+				return ret, nil
+			}
+			ret = append(ret, trace)
+		}
 	}
 	return ret, nil
 }

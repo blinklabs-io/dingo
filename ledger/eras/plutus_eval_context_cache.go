@@ -71,8 +71,8 @@ func NewPlutusEvalContextCache() *PlutusEvalContextCache {
 // PlutusEvalContextCacheProvider is implemented by LedgerState implementations
 // that hold a PlutusEvalContextCache spanning many redeemer evaluations (see
 // ledger.LedgerView.PlutusEvalContextCache). Exported so implementers can
-// assert conformance at compile time, mirroring MinPoolMarginProvider and
-// CommitteeCredentialState above. A LedgerState that does not implement this
+// assert conformance at compile time, mirroring CommitteeCredentialState
+// above. A LedgerState that does not implement this
 // -- including most unit-test stand-ins -- simply gets an uncached
 // *cek.EvalContext per call via plutusEvalContext, identical to this cache's
 // absence.

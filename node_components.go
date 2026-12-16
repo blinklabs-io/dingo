@@ -150,6 +150,9 @@ func (n *Node) newHistoryExpiryPrunerConfig(
 		DB:          n.db,
 		Logger:      n.config.logger,
 		Frequency:   prunerFreq,
+		// The series outlive a live restore or truncate, which rebuilds the
+		// pruner, so the expired counter counts from node start.
+		Registerer: n.retainedComponentPromRegistry(),
 		Ceiling: func(ctx context.Context) (uint64, bool, error) {
 			return n.historyExpiryCeilingWithManager(ctx, backfill)
 		},
@@ -302,13 +305,21 @@ func (n *Node) midnightServerConfig() midnightserver.Config {
 	return midnightserver.Config{
 		Logger:   n.config.logger,
 		Metadata: n.indexerDB.Metadata(),
+		// The hash index still finds a block a rollback replaced, so a hash
+		// resolves only while its block is canonical. Neither lookup reads
+		// the body, so a block whose body history expiry removed still
+		// resolves.
 		BlockNumberByHash: func(ctx context.Context, hash []byte) (uint64, bool, error) {
-			block, err := midnightDB.BlockByHash(ctx, hash)
+			block, err := midnightDB.RetainedBlockByHash(ctx, hash)
 			if err != nil {
 				if errors.Is(err, models.ErrBlockNotFound) {
 					return 0, false, nil
 				}
 				// The Midnight server names the request step.
+				return 0, false, err
+			}
+			canonical, err := midnightDB.IsCanonicalBlock(ctx, hash)
+			if err != nil || !canonical {
 				return 0, false, err
 			}
 			return block.Number, true, nil

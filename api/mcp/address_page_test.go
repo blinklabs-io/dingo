@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,7 +100,7 @@ func TestExactAddressCursorBudgetAndResume(t *testing.T) {
 		return nil
 	}))
 	cs := newToolSessionWithLookup(
-		t, nil, 100, time.Minute,
+		t, nil, 100, testutil.AsyncWait,
 		func(
 			ctx context.Context,
 			q *models.UtxoWithOrderingQuery,
@@ -252,14 +253,20 @@ func TestExactAddressInterruptedPageResumes(t *testing.T) {
 			requestCtx, cancelRequest := context.WithCancel(t.Context())
 			defer cancelRequest()
 			queryCtx := requestCtx
+			expiring := &expiringContext{
+				Context: requestCtx,
+				done:    make(chan struct{}),
+			}
 			if deadline {
-				var cancel context.CancelFunc
-				queryCtx, cancel = context.WithTimeout(requestCtx, time.Second)
-				defer cancel()
+				queryCtx = expiring
 			}
 			original := db.Blob()
+			// The interruption lands once the first row is loaded, whatever
+			// the time.
 			paused := &pauseAddressBlob{BlobStore: original, onSecond: func() {
-				if !deadline {
+				if deadline {
+					expiring.expire()
+				} else {
 					cancelRequest()
 				}
 				<-queryCtx.Done()
@@ -318,6 +325,10 @@ func TestExactAddressInterruptedPageResumes(t *testing.T) {
 
 func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	t.Parallel()
+	// The deadline passes once the candidate scan is running, so it lands on
+	// that statement however slowly the host reaches it.
+	ctx := &expiringContext{Context: t.Context(), done: make(chan struct{})}
+	onSQLiteCall(t, "qa_expire_candidate_scan", ctx.expire)
 	consensus, err := dbtest.NewDatabase(
 		t, &database.Config{DataDir: t.TempDir()},
 	)
@@ -341,7 +352,8 @@ func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	_, err = raw.Exec(`ALTER TABLE utxo RENAME TO stored_utxo;
  CREATE VIEW utxo AS
  WITH RECURSIVE candidates(n) AS (
-  VALUES(1) UNION ALL SELECT n+1 FROM candidates WHERE n<1000000000
+  VALUES(1) UNION ALL
+  SELECT n+1+qa_expire_candidate_scan() FROM candidates WHERE n<1000000000
  )
  SELECT stored_utxo.*, candidates.n AS candidate FROM stored_utxo CROSS JOIN candidates;`)
 	require.NoError(t, err)
@@ -354,16 +366,36 @@ func TestExactAddressDeadlineInterruptsSQL(t *testing.T) {
 	require.NoError(t, err)
 	pattern, err := models.ExactUtxoAddressPattern(address)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
 	start := time.Now()
 	page, err := db.UtxosByAddressPage(ctx, &models.UtxoWithOrderingQuery{
 		AddressPatterns: []models.UtxoAddressPattern{pattern}, Limit: 100,
 	}, addressCandidateBudget)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Zero(t, page.Scanned)
-	require.Less(t, time.Since(start), 5*time.Second)
+	// Only a statement left running to completion takes this long.
+	require.Less(t, time.Since(start), testutil.AsyncWait)
 }
+
+// expiringContext reports context.DeadlineExceeded once expire is called, so
+// a test chooses the moment its deadline passes.
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expiringContext) expire() { c.once.Do(func() { close(c.done) }) }
 
 func TestExactAddressFiltersBeforePagination(t *testing.T) {
 	t.Parallel()

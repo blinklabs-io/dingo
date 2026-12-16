@@ -152,7 +152,7 @@ type UtxorpcConfig struct {
 	// MaxPoolFilter caps ReadState's pool_keyhashes filter length.
 	MaxPoolFilter int
 	// MaxRequestBody caps each Connect message, compressed and decompressed
-	// (0 = unlimited).
+	// (0 = unlimited; the provider default is DefaultMaxRequestBody).
 	MaxRequestBody int
 	// MaxMempoolWatchQueue cuts off a WatchMempool client that lets this many
 	// responses queue unread (0 = unbounded).

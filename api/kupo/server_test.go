@@ -930,19 +930,53 @@ func (w *deadlineRecorder) Write(p []byte) (int, error) {
 	return w.ResponseRecorder.Write(p)
 }
 
-func TestHandlerBoundsRequestBody(t *testing.T) {
-	t.Parallel()
+// putPatterns sends a pattern-mutation body of exactly size bytes, padded
+// with JSON whitespace, to a server with the given body limit.
+func putPatterns(t *testing.T, limit int64, size int) int {
+	t.Helper()
+	const prefix = `{"rollback_to":{"slot_no":1},"patterns":["*"]}`
+	body := prefix + strings.Repeat(" ", size-len(prefix))
+	server := New(
+		Config{ListenAddress: ":0", MaxRequestBodyBytes: limit},
+		&mockNode{}, nil,
+	)
+	w := httptest.NewRecorder()
+	server.handler().ServeHTTP(
+		w,
+		httptest.NewRequest(http.MethodPut, "/patterns", strings.NewReader(body)),
+	)
+	return w.Code
+}
 
-	put := func(size int) int {
-		body := `{"rollback_to":{"slot_no":1},"patterns":["*"` +
-			strings.Repeat(`,"*"`, size/4) + `]}`
-		w := httptest.NewRecorder()
-		newTestServer(&mockNode{}).handler().ServeHTTP(
-			w,
-			httptest.NewRequest(http.MethodPut, "/patterns", strings.NewReader(body)),
-		)
-		return w.Code
-	}
-	require.Equal(t, http.StatusOK, put(16))
-	require.Equal(t, http.StatusBadRequest, put(int(maxRequestBodyBytes)+8))
+// legitimatePatternsBytes is a pattern list of 25000 patterns of 140 bytes
+// each, the largest the derivation of DefaultMaxRequestBodyBytes covers.
+const legitimatePatternsBytes = 25000 * 140
+
+func TestDefaultRequestBodyLimit(t *testing.T) {
+	t.Parallel()
+	require.Less(t, int64(legitimatePatternsBytes), DefaultMaxRequestBodyBytes)
+
+	require.Equal(t, http.StatusOK, putPatterns(
+		t, DefaultMaxRequestBodyBytes, legitimatePatternsBytes,
+	))
+	require.Equal(t, http.StatusOK, putPatterns(
+		t, DefaultMaxRequestBodyBytes, int(DefaultMaxRequestBodyBytes),
+	))
+	require.Equal(t, http.StatusBadRequest, putPatterns(
+		t, DefaultMaxRequestBodyBytes, int(DefaultMaxRequestBodyBytes)+1,
+	))
+}
+
+func TestConfiguredRequestBodyLimit(t *testing.T) {
+	t.Parallel()
+	const smaller = 1 << 10
+	larger := DefaultMaxRequestBodyBytes + 1<<10
+	require.Equal(t, http.StatusOK, putPatterns(t, smaller, smaller))
+	require.Equal(t, http.StatusBadRequest, putPatterns(t, smaller, smaller+1))
+	require.Equal(t, http.StatusOK, putPatterns(t, larger, int(larger)))
+	require.Equal(t, http.StatusBadRequest, putPatterns(t, larger, int(larger)+1))
+	// Zero is unlimited.
+	require.Equal(t, http.StatusOK, putPatterns(
+		t, 0, int(DefaultMaxRequestBodyBytes)*2,
+	))
 }
