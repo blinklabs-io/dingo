@@ -2847,7 +2847,8 @@ expiry failure ends the current round before any later block is processed.
 A round expires at most 64 blocks, counting held blocks it expires, and saves
 the cursor where it stopped. While more blocks are due the next round starts
 10 seconds later, or after `historyExpiry.frequency` when that is shorter,
-instead of after the full frequency. Each expiry takes the expiry guard
+instead of at the next frequency tick; a round that an error ends waits for
+the tick. Each expiry takes the expiry guard
 exclusively and a storage feature pass takes it shared for each block it
 scans, so the pause is what lets a pass that a rollback moved back by the
 security parameter rescan at full speed while a backlog drains.

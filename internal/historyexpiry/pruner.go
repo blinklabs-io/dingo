@@ -495,28 +495,36 @@ func (p *Pruner) prune(ctx context.Context) (more bool) {
 }
 
 func (p *Pruner) run(ctx context.Context) {
-	timer := time.NewTimer(p.config.Frequency)
-	defer timer.Stop()
+	ticker := time.NewTicker(p.config.Frequency)
+	defer ticker.Stop()
 	p.refreshRetainedBound(ctx)
+	// backlog fires the round that follows one stopped at its bound. Any
+	// other round, including one an error ended, waits for the ticker.
+	var backlog <-chan time.Time
 	for {
 		select {
-		case <-timer.C:
-			timer.Reset(p.round(ctx))
+		case <-ticker.C:
+		case <-backlog:
 		case <-ctx.Done():
 			return
+		}
+		backlog = nil
+		if delay := p.round(ctx); delay > 0 {
+			backlog = time.After(delay)
 		}
 	}
 }
 
-// round runs one prune round and returns how long to wait before the next:
-// the frequency, or the backlog pause when the round stopped at its bound.
+// round runs one prune round. When the round stopped at its bound it returns
+// the backlog pause, never longer than the frequency; otherwise it returns 0
+// and the next round waits for the ticker.
 func (p *Pruner) round(ctx context.Context) time.Duration {
 	more := p.prune(ctx)
 	p.refreshRetainedBound(ctx)
 	if more {
 		return min(p.backlogDelay, p.config.Frequency)
 	}
-	return p.config.Frequency
+	return 0
 }
 
 func (p *Pruner) Start(ctx context.Context) error {

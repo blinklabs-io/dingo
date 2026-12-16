@@ -1062,7 +1062,7 @@ func TestPrunerBoundsHeldRechecksPerRound(t *testing.T) {
 }
 
 // After a round stopped at its bound the next starts after the backlog pause,
-// never later than the frequency; otherwise after the frequency.
+// never later than the frequency; otherwise it waits for the ticker.
 func TestPrunerRoundSchedulesNextRound(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
@@ -1074,7 +1074,7 @@ func TestPrunerRoundSchedulesNextRound(t *testing.T) {
 	pruner.backlogDelay = time.Second
 
 	assert.Equal(t, time.Second, pruner.round(context.Background()))
-	assert.Equal(t, time.Hour, pruner.round(context.Background()))
+	assert.Zero(t, pruner.round(context.Background()))
 
 	insertTestBlock(t, db, 4, 0x04)
 	insertTestBlock(t, db, 5, 0x05)
@@ -1140,4 +1140,22 @@ func TestPrunerBoundedRoundsPassExpiredBlocks(t *testing.T) {
 	}
 	assert.Equal(t, 3, rounds,
 		"blocks 1, 4 and 5 each end a round at the bound; 6 ends the last")
+}
+
+// A round an error ended is no backlog: the next waits for the ticker, as
+// before rounds were bounded.
+func TestPrunerFailedRoundWaitsForTicker(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	for slot := uint64(1); slot <= 3; slot++ {
+		insertTestBlock(t, db, slot, byte(slot))
+	}
+	pruner := newTestPruner(db, 20, 5)
+	pruner.roundLimit = 1
+	pruner.backlogDelay = time.Second
+	pruner.config.BeforeExpire = func(context.Context, uint64, []byte) error {
+		return errors.New("transient conflict")
+	}
+
+	assert.Zero(t, pruner.round(context.Background()))
 }
