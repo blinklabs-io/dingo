@@ -365,3 +365,57 @@ func TestLedgerPeerSourceReturnsTheSnapshotsOwnError(t *testing.T) {
 	require.ErrorIs(t, err, ErrChainStateUnavailable)
 	assert.Empty(t, resolver.asked)
 }
+
+// hostResolver adds host lookups to fakeSRV.
+type hostResolver struct {
+	*fakeSRV
+	hosts map[string][]string
+}
+
+func (h *hostResolver) LookupHost(
+	_ context.Context,
+	host string,
+) ([]string, error) {
+	addrs, ok := h.hosts[host]
+	if !ok {
+		return nil, &net.DNSError{Err: "no such host", Name: host}
+	}
+	return addrs, nil
+}
+
+func TestResolveLedgerPeersCollapsesAliasesOfOneEndpoint(t *testing.T) {
+	t.Parallel()
+	resolver := &hostResolver{
+		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+			testPrefix + ".a.example.com": {
+				{Target: "one.a.example.com.", Port: 3141, Priority: 1},
+				{Target: "alias.a.example.com.", Port: 3141, Priority: 2},
+				{Target: "other-port.a.example.com.", Port: 3142, Priority: 3},
+				{Target: "unresolved.a.example.com.", Port: 3141, Priority: 4},
+			},
+			testPrefix + ".b.example.com": {
+				{Target: "alias.b.example.com.", Port: 3141, Priority: 1},
+				{Target: "two.b.example.com.", Port: 3141, Priority: 2},
+			},
+		}},
+		hosts: map[string][]string{
+			"one.a.example.com":        {"192.0.2.1"},
+			"alias.a.example.com":      {"192.0.2.1"},
+			"other-port.a.example.com": {"192.0.2.1"},
+			"alias.b.example.com":      {"2001:db8::1", "192.0.2.1"},
+			"two.b.example.com":        {"192.0.2.2"},
+		},
+	}
+	peers, err := ResolveLedgerPeers(
+		context.Background(),
+		LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+		[]string{"a.example.com", "b.example.com"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []Peer{
+		{Host: "one.a.example.com", Port: 3141},
+		{Host: "other-port.a.example.com", Port: 3142},
+		{Host: "unresolved.a.example.com", Port: 3141},
+		{Host: "two.b.example.com", Port: 3141},
+	}, peers)
+}

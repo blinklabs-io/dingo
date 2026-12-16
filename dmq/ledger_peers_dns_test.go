@@ -88,9 +88,13 @@ func (s *dnsServer) serve() {
 			continue
 		}
 		name := q.Name.String()
-		s.mu.Lock()
-		s.queried = append(s.queried, name)
-		s.mu.Unlock()
+		// Only SRV questions are recorded: resolving a target's addresses
+		// for alias detection also reaches this server.
+		if q.Type == dnsmessage.TypeSRV {
+			s.mu.Lock()
+			s.queried = append(s.queried, name)
+			s.mu.Unlock()
+		}
 
 		records, known := s.answers[name]
 		rcode := dnsmessage.RCodeSuccess
