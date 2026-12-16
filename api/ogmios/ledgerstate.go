@@ -20,6 +20,8 @@ import (
 	"errors"
 	"math/big"
 	"strings"
+
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // LedgerStateSource opens the ledger states that the queryLedgerState methods
@@ -61,6 +63,20 @@ type LedgerState interface {
 		ctx context.Context,
 		request ProjectedRewardsRequest,
 	) ([]ProjectedReward, error)
+	// StakePools are the registered pools the request selects. It returns
+	// ErrLedgerUnavailableInEra when stake is asked for before Conway.
+	StakePools(
+		ctx context.Context,
+		request StakePoolsRequest,
+	) ([]StakePool, error)
+	// StakePoolsPerformances are the reward calculation's inputs for every
+	// pool.
+	StakePoolsPerformances(ctx context.Context) (StakePoolsPerformances, error)
+	// OperationalCertificates is the highest operational certificate counter
+	// the chain has accepted from each pool.
+	OperationalCertificates(
+		ctx context.Context,
+	) (map[lcommon.Blake2b224]uint64, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -154,6 +170,10 @@ func (l *ledgerState) register(
 		"queryLedgerState/nonces":                l.nonces,
 		"queryLedgerState/liveStakeDistribution": l.liveStakeDistribution,
 		"queryLedgerState/projectedRewards":      l.projectedRewards,
+
+		"queryLedgerState/stakePools":              l.stakePools,
+		"queryLedgerState/stakePoolsPerformances":  l.stakePoolsPerformances,
+		"queryLedgerState/operationalCertificates": l.operationalCertificates,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol
