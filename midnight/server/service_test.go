@@ -1080,11 +1080,17 @@ func TestGetEpochCandidates_ReadsOneSnapshot(t *testing.T) {
 	}
 	require.NoError(t, saveStake(100))
 
-	var replaceErr error
+	var (
+		replaceRan bool
+		replaceErr error
+	)
 	addr := startTestServerWithConfig(t, server.Config{
 		Database: &replayingDatabase{
 			MidnightDatabase: server.NewDatabase(db),
-			replace:          func() { replaceErr = saveStake(999) },
+			replace: func() {
+				replaceRan = true
+				replaceErr = saveStake(999)
+			},
 		},
 		SlotTimer: fakeSlotTimer{},
 	})
@@ -1093,7 +1099,15 @@ func TestGetEpochCandidates_ReadsOneSnapshot(t *testing.T) {
 		&midnight.EpochCandidatesRequest{Epoch: 7},
 	)
 	require.NoError(t, err)
+	require.True(t, replaceRan, "the replay never ran between the reads")
 	require.NoError(t, replaceErr)
+	committed, err := db.Metadata().GetPoolStakeSnapshotsByEpoch(
+		7, models.PoolStakeSnapshotTypeMark, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, committed, 1)
+	require.Equal(t, types.Uint64(999), committed[0].TotalStake,
+		"the replay did not commit")
 	require.Len(t, resp.GetCandidates(), 1)
 	require.Len(t, resp.GetStakeDistribution(), 1)
 	require.Equal(
