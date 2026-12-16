@@ -103,7 +103,7 @@
       "ByronGenesisFile": "byron-genesis.json",
       "ByronGenesisHash": "245e5b28a31c6bc3e8b78f1223294ae09e57b6d2543b51aba7cf9dadff161238",
       "ConwayGenesisFile": "conway-genesis.json",
-      "ConwayGenesisHash": "e18ab8efc363ad170142706723568f1520a57f0dc05354e1d458041da18a3704",
+      "ConwayGenesisHash": "936651ce6cfb3b25e6352ff5be409e9d60dc53a929adeb5b874d41956cb1b937",
       "RequiresNetworkMagic": "RequiresMagic",
       "ShelleyGenesisFile": "shelley-genesis.json",
       "ShelleyGenesisHash": "b47eb627b52bf9cfe5ffd865658b47b5747a088d150a9c27216de374e836c385"

@@ -2373,13 +2373,14 @@ func (ls *LedgerState) queryShelleyGenesisConfig(ctx context.Context, protocolVe
 	// #2258). The layout is set explicitly; Auto with no extra config would
 	// select the legacy 18-field protocol parameters.
 	//
-	// From version 24 the record keeps its sixteenth field. Neither
-	// gouroboros nor Dingo can negotiate version 24 yet, so that branch is
-	// dormant. Upstream's version 24 (ShelleyNodeToClientVersion16) writes the
-	// field as an empty StrictMaybe (0x80), because compactGenesis sets
-	// sgExtraConfig to SNothing; revisit this branch when version 24 exists.
+	// From version 24 the record keeps its sixteenth field. Upstream's
+	// compactGenesis clears sgExtraConfig, so ShelleyNodeToClientVersion16
+	// writes that field as an empty StrictMaybe (0x80).
 	if protocolVersion < 24+protocol.ProtocolVersionNtCOffset {
 		result.Layout = olocalstatequery.GenesisConfigLayoutNoExtraConfig
+		result.ExtraConfig = nil
+	} else {
+		result.Layout = olocalstatequery.GenesisConfigLayoutCurrent
 		result.ExtraConfig = nil
 	}
 	return []any{result}, nil

@@ -121,4 +121,26 @@ func TestGenesisConfigMatchesConsensusGoldenAtV21To23(t *testing.T) {
 			)
 		}
 	}
+
+	// Version 24 is the same compact genesis with a sixteenth sgExtraConfig
+	// field. compactGenesis sets it to SNothing, encoded as an empty list.
+	ntc := uint16(24 + protocol.ProtocolVersionNtCOffset)
+	direct, err := ls.queryShelleyGenesisConfig(t.Context(), ntc)
+	require.NoError(t, err)
+	viaQuery, err := ls.QueryWithProtocolVersion(
+		t.Context(), query, QueryPoint{}, ntc,
+	)
+	require.NoError(t, err)
+	want := "90" + genesisConfigNoExtraConfigGolden[2:] + "80"
+	for name, result := range map[string]any{
+		"direct": direct,
+		"query":  viaQuery,
+	} {
+		values, ok := result.([]any)
+		require.True(t, ok, "v24 %s", name)
+		require.Len(t, values, 1)
+		wire, err := cbor.Encode(values[0])
+		require.NoError(t, err)
+		require.Equal(t, want, hex.EncodeToString(wire), "v24 %s", name)
+	}
 }

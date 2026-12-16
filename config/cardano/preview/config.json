@@ -7,7 +7,7 @@
   "CheckpointsFileHash": "bb5056ff1ced9d68dd99720695789664f6bf6f0cb02a4010df09b813e225ac51",
   "ConsensusMode": "GenesisMode",
   "ConwayGenesisFile": "conway-genesis.json",
-  "ConwayGenesisHash": "9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793e1d2f3987ef",
+  "ConwayGenesisHash": "bc6cb085231ed83c97319512750e0e2be9db328a786bdb300cca58f6a0524f25",
   "ExperimentalHardForksEnabled": false,
   "ExperimentalProtocolsEnabled": false,
   "LastKnownBlockVersion-Alt": 0,
