@@ -390,9 +390,16 @@ func (s *service) GetUtxoEvents(
 	// while the rows are the replacement chain's. The checks run after the
 	// reads, since the IndexerDB applies a rollback only after the chain
 	// has, so a tip still canonical now means no replacement preceded the
-	// reads. Both hashes are resolved before that check, never after it: a
-	// replacement between the check and a later resolution would pair the
-	// replacement chain's block with rows read from the replaced one.
+	// reads.
+	//
+	// Each resolution is a separate read of the current chain, so a hash
+	// resolved before the tip check can belong to a chain the tip check no
+	// longer sees (B resolves, A is restored and its tip passes), and one
+	// resolved after it can belong to a chain that replaced the tip's. The
+	// hashes are therefore resolved before the tip check and resolved again
+	// after it, and the request fails unless the second pass agrees with
+	// the first. Success then needs each hash canonical on both sides of a
+	// moment at which the tip was canonical.
 	var endBoundary uint64
 	var hasEnd bool
 	if endHash := req.GetEndBlockHash(); len(endHash) > 0 {
@@ -417,8 +424,9 @@ func (s *service) GetUtxoEvents(
 		}
 		endBoundary, hasEnd = boundary, true
 	}
-	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 {
-		n, found, err := s.blockNumberByHash(ctx, hash)
+	cursorHash := req.GetStartPosition().GetBlockHash()
+	if len(cursorHash) > 0 {
+		n, found, err := s.blockNumberByHash(ctx, cursorHash)
 		if err != nil {
 			return nil, s.internalError("resolve start_position block", err)
 		}
@@ -436,6 +444,29 @@ func (s *service) GetUtxoEvents(
 			return nil, s.internalError("resolve indexer tip block", err)
 		}
 		if !found || n != snapshotTip.BlockNumber {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"indexed chain was replaced during the request",
+			)
+		}
+	}
+	for _, check := range []struct {
+		hash   []byte
+		number uint64
+		set    bool
+		op     string
+	}{
+		{req.GetEndBlockHash(), endBoundary, hasEnd, "recheck end_block_hash"},
+		{cursorHash, startBlock, len(cursorHash) > 0, "recheck start_position block"},
+	} {
+		if !check.set {
+			continue
+		}
+		n, found, err := s.blockNumberByHash(ctx, check.hash)
+		if err != nil {
+			return nil, s.internalError(check.op, err)
+		}
+		if !found || n != check.number {
 			return nil, status.Error(
 				codes.FailedPrecondition,
 				"indexed chain was replaced during the request",

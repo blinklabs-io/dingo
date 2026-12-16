@@ -1139,3 +1139,60 @@ func TestGetUtxoEvents_RejectsReplacementBetweenTipCheckAndBoundary(
 		"rows from the replaced chain were returned: %v", resp.GetEvents(),
 	)
 }
+
+// TestGetUtxoEvents_RejectsEndBlockFromOtherBranchOfSnapshot verifies the end
+// block belongs to the branch the rows were read from. The snapshot holds
+// branch A; the end hash resolves while branch B is canonical, and A is
+// restored before the tip check, so A's tip passes. Cutting A's rows by B's
+// height would return A's events for a B boundary.
+func TestGetUtxoEvents_RejectsEndBlockFromOtherBranchOfSnapshot(
+	t *testing.T,
+) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.CreateMidnightAssetCreate(
+		nil,
+		&models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(10),
+			BlockNumber: 5,
+			BlockHash:   hashForByte(1),
+			TxIndex:     3,
+		},
+	))
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(1)),
+		nil,
+	))
+	// Resolver calls are the clock: the first sees branch B canonical, every
+	// later one sees branch A restored.
+	var calls atomic.Int32
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			onB := calls.Add(1) == 1
+			switch {
+			case bytes.Equal(hash, hashForByte(2)):
+				return 5, onB, nil
+			case bytes.Equal(hash, hashForByte(1)):
+				return 5, !onB, nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:   10,
+		EndBlockHash: hashForByte(2),
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"branch A rows were returned for a branch B boundary: %v",
+		resp.GetEvents(),
+	)
+}
