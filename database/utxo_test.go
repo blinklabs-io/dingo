@@ -35,6 +35,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -688,6 +689,95 @@ VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 		Name:     []byte{0x01},
 		Amount:   big.NewInt(5),
 	}}, got.Assets)
+}
+
+func TestCurrentAddressBalanceAggregatesIndexedLiveOutputs(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDBWithStorageMode(t, types.StorageModeAPI)
+	raw := rawSQLiteMetadataFixture(t, db)
+	payment := bytes.Repeat([]byte{0x52}, lcommon.AddressHashSize)
+	enterprise, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		payment,
+		nil,
+	)
+	require.NoError(t, err)
+	base, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyKey,
+		lcommon.AddressNetworkTestnet,
+		payment,
+		bytes.Repeat([]byte{0x53}, lcommon.AddressHashSize),
+	)
+	require.NoError(t, err)
+	policy := bytes.Repeat([]byte{0x54}, 28)
+	// Rows carry no output CBOR, so only a metadata aggregate can answer.
+	insert := func(hash byte, addr lcommon.Address, amount, asset string) int64 {
+		result, err := raw.Exec(`
+INSERT INTO utxo (tx_id, payment_key, added_slot, amount, output_idx, payment_script)
+VALUES (?, ?, 1, ?, 0, FALSE)`,
+			testutil.TransactionID(t, raw, bytes.Repeat([]byte{hash}, 32)),
+			payment, amount)
+		require.NoError(t, err)
+		utxoID, err := result.LastInsertId()
+		require.NoError(t, err)
+		_, err = raw.Exec(
+			`INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
+			utxoID, []byte(addr.String()),
+		)
+		require.NoError(t, err)
+		testutil.InsertAssetHolding(t, raw, utxoID, policy, []byte{0x01}, asset)
+		return utxoID
+	}
+	insert(0x55, enterprise, "4", "18446744073709551615")
+	insert(0x56, enterprise, "6", "18446744073709551615")
+	spent := insert(0x57, enterprise, "1000", "1")
+	_, err = raw.Exec(
+		`INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, 2)`, spent,
+	)
+	require.NoError(t, err)
+	insert(0x58, base, "2000", "1")
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(77, bytes.Repeat([]byte{0x59}, 32)),
+		BlockNumber: 7,
+	}
+	require.NoError(t, db.SetTip(tip, nil))
+
+	require.NoError(t, db.SetSyncState(utxoAddressBackfillSyncKey, "", nil))
+	_, _, err = db.UtxoBalanceByExactAddress(t.Context(), enterprise)
+	require.ErrorIs(
+		t, err, models.ErrExactAddressIndexIncomplete,
+		"an unfinished backfill leaves outputs the index cannot match",
+	)
+
+	require.NoError(t, db.SetSyncState(utxoAddressBackfillSyncKey, "true", nil))
+	got, gotTip, err := db.UtxoBalanceByExactAddress(t.Context(), enterprise)
+	require.NoError(t, err)
+	require.Equal(t, tip, gotTip)
+	require.EqualValues(t, 2, got.UtxoCount)
+	require.EqualValues(t, 10, got.Lovelace)
+	wantAsset, ok := new(big.Int).SetString("36893488147419103230", 10)
+	require.True(t, ok)
+	require.Equal(t, []models.AssetBalance{{
+		PolicyId: policy, Name: []byte{0x01}, Amount: wantAsset,
+	}}, got.Assets)
+}
+
+func TestCurrentAddressBalanceRequiresAddressIndex(t *testing.T) {
+	t.Parallel()
+
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x5a}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+
+	_, _, err = db.UtxoBalanceByExactAddress(t.Context(), addr)
+	require.ErrorIs(t, err, models.ErrExactAddressIndexIncomplete)
 }
 
 func TestHistoricalAddressBalanceEnforcesAssetRowLimit(t *testing.T) {

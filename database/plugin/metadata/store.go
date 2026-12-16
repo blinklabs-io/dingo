@@ -955,6 +955,16 @@ type UtxoStore interface {
 		models.AddressBalanceLimits,
 		types.Txn,
 	) (models.AddressBalance, error)
+	// GetUtxoBalanceByExactAddress aggregates the lovelace, per-asset
+	// balances (ordered by policy id then name) and count of the live
+	// outputs whose utxo_address row holds the given rendered address. It
+	// reads amount columns and asset_holding rows only, never output CBOR,
+	// so it is exact only while utxo_address covers every output; see
+	// Database.UtxoBalanceByExactAddress.
+	GetUtxoBalanceByExactAddress(
+		[]byte,
+		types.Txn,
+	) (models.AddressBalance, error)
 	// GetUtxoBalanceByAddressAtSlot aggregates an exact address balance from
 	// retained UTxOs that existed at the requested slot. It returns
 	// models.ErrTooManyUtxoResults when more than maxResults UTxOs match.

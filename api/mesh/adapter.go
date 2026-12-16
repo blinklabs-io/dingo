@@ -80,13 +80,6 @@ func (a *meshDatabaseAdapter) GetTransactionsByBlockHash(ctx context.Context,
 	return a.db.GetTransactionsByBlockHashWithAddresses(ctx, hash, nil)
 }
 
-func (a *meshDatabaseAdapter) UtxosByAddress(
-	ctx context.Context,
-	addrs []lcommon.Address,
-) ([]models.Utxo, error) {
-	return a.db.UtxosByAddress(ctx, addrs, 0, nil)
-}
-
 func (a *meshDatabaseAdapter) ScanUtxosByAddress(
 	ctx context.Context,
 	q *models.UtxoWithOrderingQuery,
@@ -95,6 +88,13 @@ func (a *meshDatabaseAdapter) ScanUtxosByAddress(
 	visit func([]models.UtxoWithOrdering) error,
 ) (ochainsync.Tip, error) {
 	return a.db.ScanUtxosByAddress(ctx, q, maxCandidates, maxBytes, visit)
+}
+
+func (a *meshDatabaseAdapter) UtxoBalanceByAddress(
+	ctx context.Context,
+	addr lcommon.Address,
+) (models.AddressBalance, ochainsync.Tip, error) {
+	return a.db.UtxoBalanceByExactAddress(ctx, addr)
 }
 
 func (a *meshDatabaseAdapter) UtxoBalanceByAddressAtSlot(

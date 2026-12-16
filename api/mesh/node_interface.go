@@ -42,10 +42,6 @@ type MeshDatabase interface {
 	BlockByIndex(ctx context.Context, height uint64) (models.Block, error)
 	GetTransactionByHash(ctx context.Context, hash []byte) (*models.Transaction, error)
 	GetTransactionsByBlockHash(ctx context.Context, hash []byte) ([]models.Transaction, error)
-	UtxosByAddress(
-		ctx context.Context,
-		addrs []lcommon.Address,
-	) ([]models.Utxo, error)
 	// ScanUtxosByAddress visits every UTxO matching q's exact address
 	// patterns in bounded pages from one snapshot and returns the tip stored
 	// in that snapshot.
@@ -56,6 +52,16 @@ type MeshDatabase interface {
 		maxBytes int64,
 		visit func([]models.UtxoWithOrdering) error,
 	) (ochainsync.Tip, error)
+	// UtxoBalanceByAddress aggregates the live balance held at exactly addr
+	// without materializing its UTxOs or reading their CBOR, and returns the
+	// tip stored in the snapshot it read. It returns
+	// models.ErrExactAddressIndexIncomplete when the exact-address index
+	// that aggregate relies on is unavailable; ScanUtxosByAddress still
+	// answers then.
+	UtxoBalanceByAddress(
+		ctx context.Context,
+		addr lcommon.Address,
+	) (models.AddressBalance, ochainsync.Tip, error)
 	// UtxoBalanceByAddressAtSlot aggregates balances for outputs held at a
 	// historical point without materializing the matching UTxOs.
 	UtxoBalanceByAddressAtSlot(

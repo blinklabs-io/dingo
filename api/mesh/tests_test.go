@@ -693,7 +693,13 @@ type fakeDatabase struct {
 		maxBytes int64,
 		visit func([]models.UtxoWithOrdering) error,
 	) (ochainsync.Tip, error)
-	scanTip     ochainsync.Tip
+	scanTip ochainsync.Tip
+	// balance supplies the current-tip aggregate; nil reports the exact
+	// address index incomplete, so the balance is read by scanning.
+	balance func(
+		ctx context.Context,
+		addr lcommon.Address,
+	) (models.AddressBalance, ochainsync.Tip, error)
 	utxosAtSlot func(
 		addr lcommon.Address,
 		slot uint64,
@@ -790,6 +796,17 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 		}
 	}
 	return f.scanTip, nil
+}
+
+func (f *fakeDatabase) UtxoBalanceByAddress(
+	ctx context.Context,
+	addr lcommon.Address,
+) (models.AddressBalance, ochainsync.Tip, error) {
+	if f.balance == nil {
+		return models.AddressBalance{}, ochainsync.Tip{},
+			models.ErrExactAddressIndexIncomplete
+	}
+	return f.balance(ctx, addr)
 }
 
 func (f *fakeDatabase) UtxosByAddressAtSlot(
