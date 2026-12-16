@@ -384,8 +384,8 @@ func endpointKey(conn net.Conn) string {
 		return ""
 	}
 	if tcp, ok := addr.(*net.TCPAddr); ok {
-		if ip, ok := netip.AddrFromSlice(tcp.IP); ok {
-			return netip.AddrPortFrom(ip.Unmap(), uint16(tcp.Port)).String() // #nosec G115 -- a port fits uint16
+		if ap := tcp.AddrPort(); ap.Addr().IsValid() {
+			return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
 		}
 	}
 	return addr.String()
