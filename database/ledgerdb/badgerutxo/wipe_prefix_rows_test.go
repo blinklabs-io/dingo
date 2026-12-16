@@ -15,6 +15,8 @@
 package badgerutxo_test
 
 import (
+	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -43,18 +45,34 @@ func TestWipePrefixRowsTakesOnlyOneRewardRowEpoch(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	for _, refused := range [][]byte{
+	refusals := [][]byte{
 		nil,
-		{badgerutxo.AccountTag},
-		{badgerutxo.AggTag},
-		{badgerutxo.RewardOutputTag},
 		{badgerutxo.RewardStakeInputTag},
-		{badgerutxo.RewardStakeSpanTag},
-		{badgerutxo.PoolStakeTag},
-		{badgerutxo.DRepPowerTag},
-	} {
-		require.Error(t, s.WipePrefixRows(refused), "prefix %q", refused)
+		// Part of one epoch of an accepted family.
+		append(slices.Clone(stake), 0x01),
+		append(slices.Clone(derived), 0x01),
+		append(slices.Clone(cursor), 0x01),
 	}
+	for _, tag := range []byte{
+		badgerutxo.AccountTag,
+		badgerutxo.AggTag,
+		badgerutxo.RewardOutputTag,
+		badgerutxo.RewardStakeSpanTag,
+		badgerutxo.PoolStakeTag,
+		badgerutxo.DRepPowerTag,
+	} {
+		// The tag alone and a whole epoch of a family kept beside a wipe.
+		refusals = append(refusals,
+			[]byte{tag},
+			binary.BigEndian.AppendUint64([]byte{tag}, 3),
+		)
+	}
+	for _, refused := range refusals {
+		require.Error(t, s.WipePrefixRows(refused), "prefix %x", refused)
+	}
+	var left int
+	require.NoError(t, s.Rows(stake, func(_, _ []byte) error { left++; return nil }))
+	require.Equal(t, 1, left, "a refused wipe deletes nothing")
 
 	for _, p := range [][]byte{stake, derived, cursor} {
 		require.NoError(t, s.WipePrefixRows(p))

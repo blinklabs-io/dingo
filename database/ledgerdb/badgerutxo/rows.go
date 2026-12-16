@@ -373,11 +373,12 @@ func (s *Store) deletePrefixes(prefixes [][]byte) error {
 // wipe does not run inside one. A stop part way leaves the prefix partly
 // deleted, and a second call finishes it.
 //
-// prefix must be one epoch of the reward stake input, derived reward or
-// reward cursor rows: no other family is maintained alongside those, so a
-// wipe of one needs no lock the batch writers hold.
+// prefix must be one whole epoch, the tag and the 8-byte epoch, of the reward
+// stake input, derived reward or reward cursor rows: no other family is
+// maintained alongside those, so a wipe of one needs no lock the batch writers
+// hold. A longer prefix would delete part of an epoch and is refused.
 func (s *Store) WipePrefixRows(prefix []byte) error {
-	if len(prefix) < 9 || (prefix[0] != RewardStakeInputTag &&
+	if len(prefix) != 9 || (prefix[0] != RewardStakeInputTag &&
 		prefix[0] != RewardDerivedTag && prefix[0] != RewardCursorTag) {
 		return errors.New(
 			"badgerutxo: a prefix wipe needs one epoch of the reward stake " +
