@@ -607,3 +607,92 @@ func TestChainsyncClientRollForwardKeepsEligibleClientWhosePeerTipIsFarBehind(
 		"a header from a peer behind on the chain still reaches chain selection",
 	)
 }
+
+func (f forecastHorizonFixture) noWorkAdmission() {
+	f.o.chainsyncHeaderAdmission = func(
+		context.Context,
+		ledger.ChainsyncEvent,
+	) (bool, error) {
+		return false, fmt.Errorf(
+			"wait for forecast horizon: %w",
+			ledger.ErrChainsyncHeaderNeedsResync,
+		)
+	}
+}
+
+// requireNextResyncReason delivers header and returns the reason of the resync
+// it publishes. The scheduled-resync marker stays set until the resync handler
+// clears it, so it is cleared here as the handler does.
+func (f forecastHorizonFixture) requireNextResyncReason(
+	t *testing.T,
+	resyncCh <-chan event.Event,
+	header gledger.BlockHeader,
+) string {
+	t.Helper()
+	f.rollForward(t, header)
+	evt := testutil.RequireReceive(
+		t,
+		resyncCh,
+		testutil.AsyncWait,
+		"a forecast wait with no local block work must publish a resync",
+	)
+	f.o.cancelFutureHeaderResync(f.conn)
+	data, ok := evt.Data.(event.ChainsyncResyncEvent)
+	require.True(t, ok)
+	require.Equal(t, f.conn, data.ConnectionId)
+	return data.Reason
+}
+
+// A peer whose headers keep hitting the forecast horizon at the same block is
+// not making progress however often it is replayed, so after a bounded number
+// of identical resyncs the peer is denied instead of re-intersected again.
+func TestChainsyncForecastHorizonResyncDeniesPeerWithoutProgress(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newForecastHorizonFixture(t, "10.0.0.25:3001")
+	_, resyncCh := f.o.eventBus.Subscribe(event.ChainsyncResyncEventType)
+	f.noWorkAdmission()
+
+	for range chainsyncForecastNoWorkMaxRepeats + 1 {
+		require.Equal(
+			t,
+			event.ChainsyncResyncReasonForecastHorizonNoWork,
+			f.requireNextResyncReason(
+				t, resyncCh, newTestBlockHeader(400, 7, 0xa6),
+			),
+		)
+	}
+	reason := f.requireNextResyncReason(
+		t, resyncCh, newTestBlockHeader(400, 7, 0xa6),
+	)
+	require.Equal(
+		t,
+		event.ChainsyncResyncReasonForecastHorizonNoProgress,
+		reason,
+	)
+	require.True(t, chainsyncResyncDeniesPeer(reason))
+	require.False(t, chainsyncResyncReintersects(reason))
+}
+
+// A resync that lets the blocked header advance is progress: the peer is
+// replayed promptly every time and never denied.
+func TestChainsyncForecastHorizonResyncProgressIsNotDenied(t *testing.T) {
+	t.Parallel()
+
+	f := newForecastHorizonFixture(t, "10.0.0.26:3001")
+	_, resyncCh := f.o.eventBus.Subscribe(event.ChainsyncResyncEventType)
+	f.noWorkAdmission()
+
+	for block := uint64(1); block <= 3*chainsyncForecastNoWorkMaxRepeats; block++ {
+		require.Equal(
+			t,
+			event.ChainsyncResyncReasonForecastHorizonNoWork,
+			f.requireNextResyncReason(
+				t, resyncCh, newTestBlockHeader(400+block, block, 0xa7),
+			),
+			"block %d", block,
+		)
+	}
+}

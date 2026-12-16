@@ -97,6 +97,12 @@ const (
 	// the forecast horizon. It is not a peer-fault signal and does not impose
 	// a peer cooldown.
 	ChainsyncResyncReasonForecastHorizonNoWork = "forecast horizon has no local block work"
+	// ChainsyncResyncReasonForecastHorizonNoProgress ends a peer's replay
+	// loop: the same forecast-horizon resync repeated while the header that
+	// hit the horizon never moved forward. Replaying cannot change that
+	// outcome, which is what a chain that forks from ours beyond the security
+	// parameter K looks like, so the connection is closed and the peer denied.
+	ChainsyncResyncReasonForecastHorizonNoProgress = "forecast horizon resync made no progress"
 	// ChainsyncResyncReasonHeaderPastForecastHorizon replays a header when
 	// ledger admission finds its local forecast no longer covers that point.
 	// This restart does not establish a peer or transport failure.

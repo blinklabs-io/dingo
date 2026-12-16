@@ -324,6 +324,9 @@ type Ouroboros struct {
 	// chainsyncCursorEpochs counts the in-place re-intersects of each
 	// connection, guarded by chainsyncReintersectMu.
 	chainsyncCursorEpochs map[ouroboros.ConnectionId]uint64
+	// chainsyncForecastNoWork tracks each connection's forecast-horizon
+	// resyncs, guarded by chainsyncReintersectMu.
+	chainsyncForecastNoWork map[ouroboros.ConnectionId]forecastNoWorkRun
 	// chainsyncLostCursorReintersects records when each connection was last
 	// re-intersected for a lost cursor, guarded by chainsyncReintersectMu.
 	chainsyncLostCursorReintersects map[ouroboros.ConnectionId]time.Time
@@ -989,6 +992,9 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		chainsyncLostCursorReintersects: make(
 			map[ouroboros.ConnectionId]time.Time,
 		),
+		chainsyncForecastNoWork: make(
+			map[ouroboros.ConnectionId]forecastNoWorkRun,
+		),
 		futureHeaderResyncCtx:    futureHeaderResyncCtx,
 		futureHeaderResyncCancel: futureHeaderResyncCancel,
 		blockDecodeCache: newDecodeCacheWithByteLimit[gledger.Block](
@@ -1471,6 +1477,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	o.chainsyncReintersectMu.Lock()
 	delete(o.chainsyncCursorEpochs, connId)
 	delete(o.chainsyncLostCursorReintersects, connId)
+	delete(o.chainsyncForecastNoWork, connId)
 	o.chainsyncReintersectMu.Unlock()
 
 	// Counts keep-alive pong timeouts.

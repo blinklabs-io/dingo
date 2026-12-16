@@ -100,6 +100,12 @@ const (
 	// rollback we cannot safely follow. This prevents full-duplex reconnects
 	// from immediately re-entering the same rollback loop.
 	chainsyncDivergentPeerCooldown = 2 * time.Minute
+
+	// chainsyncForecastNoWorkMaxRepeats is how many forecast-horizon resyncs
+	// in a row may stop at a header no further along than the previous one
+	// before the peer is denied. An honest peer's replay moves the stopping
+	// header forward, so this only bounds a replay that cannot.
+	chainsyncForecastNoWorkMaxRepeats = 3
 )
 
 type chainsyncHeaderAdmissionFunc func(
@@ -1163,6 +1169,7 @@ func chainsyncResyncDeniesPeer(reason string) bool {
 		event.ChainsyncResyncReasonForkResolutionExceedsK,
 		event.ChainsyncResyncReasonRollbackExceedsMithril,
 		event.ChainsyncResyncReasonDeferredHeaderValidationFailure,
+		event.ChainsyncResyncReasonForecastHorizonNoProgress,
 		event.ChainsyncResyncReasonPeerTipBehindMithril:
 		return true
 	default:
@@ -3730,11 +3737,14 @@ func (o *Ouroboros) admitChainsyncHeader(
 			"slot", blockSlot,
 			"connection_id", ctx.ConnectionId.String(),
 		)
-		o.scheduleHeaderResync(
+		reason := event.ChainsyncResyncReasonForecastHorizonNoWork
+		if o.forecastNoWorkStalled(
 			ctx.ConnectionId,
-			time.Now(),
-			event.ChainsyncResyncReasonForecastHorizonNoWork,
-		)
+			e.BlockHeader.BlockNumber(),
+		) {
+			reason = event.ChainsyncResyncReasonForecastHorizonNoProgress
+		}
+		o.scheduleHeaderResync(ctx.ConnectionId, time.Now(), reason)
 		return false, nil
 	}
 	if errors.Is(err, ledger.ErrChainsyncHeaderDisconnected) {
@@ -3795,6 +3805,42 @@ func (o *Ouroboros) admitChainsyncHeader(
 		return false, nil
 	}
 	return true, nil
+}
+
+// forecastNoWorkStalled records that connId's header at blockNumber hit the
+// forecast horizon with no local work to advance it, and reports whether this
+// is a replay loop. Each such resync re-intersects the peer at a local point
+// and replays its headers, so the stopping header is the same block again
+// unless the replay made progress. A peer whose chain forks from ours deeper
+// than k can never be adopted, so no number of replays moves that header.
+func (o *Ouroboros) forecastNoWorkStalled(
+	connId ouroboros.ConnectionId,
+	blockNumber uint64,
+) bool {
+	o.chainsyncReintersectMu.Lock()
+	defer o.chainsyncReintersectMu.Unlock()
+	run, ok := o.chainsyncForecastNoWork[connId]
+	if !ok || blockNumber > run.blockNumber {
+		o.chainsyncForecastNoWork[connId] = forecastNoWorkRun{
+			blockNumber: blockNumber,
+		}
+		return false
+	}
+	run.repeats++
+	if run.repeats > chainsyncForecastNoWorkMaxRepeats {
+		delete(o.chainsyncForecastNoWork, connId)
+		return true
+	}
+	o.chainsyncForecastNoWork[connId] = run
+	return false
+}
+
+// forecastNoWorkRun is a connection's forecast-horizon resync history: the
+// highest block that stopped a replay and how many replays since have stopped
+// at no higher one.
+type forecastNoWorkRun struct {
+	blockNumber uint64
+	repeats     int
 }
 
 // shouldPublishChainsyncToLedger reports whether headers from connId should
