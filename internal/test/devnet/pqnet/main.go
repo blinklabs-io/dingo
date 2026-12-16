@@ -65,6 +65,10 @@ func main() {
 		"register Leios BLS keys and write Leios vote keys",
 	)
 	flag.StringVar(
+		&cfg.leiosVotes, "leios-votes", "",
+		`Leios vote scheme under -pq -leios: empty keeps BLS votes, "fn-dsa-512" signs votes with FN-DSA-512 and certifies with the list of votes`,
+	)
+	flag.StringVar(
 		&cfg.leiosCredentials, "leios-credentials",
 		"internal/test/devnet/testdata/leios-credentials.json",
 		"test-only Leios BLS keys, one per pool",

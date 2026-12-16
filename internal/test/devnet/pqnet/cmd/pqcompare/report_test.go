@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -237,4 +238,89 @@ func TestReportCountsEmbeddedCertificatesAndMasksHashes(t *testing.T) {
 	requireRow(t, out.String(),
 		"| certificates put into forged ranking blocks (log, sum over nodes) |", "2")
 	requireRow(t, out.String(), "| ERROR bad tx <hash> at slot=<n> |", "2")
+}
+
+// writeLeiosVoteRun is a Leios run of the given vote scheme whose nodes
+// report the vote and certificate figures the report reads.
+func writeLeiosVoteRun(t *testing.T, votes string, certBytes ...int) string {
+	t.Helper()
+	dir := writeRun(t, true, 14000)
+	meta, err := json.Marshal(map[string]any{
+		"pq": true, "leios": true, "leios_votes": votes,
+		"duration_seconds": 60, "clock_ticks_per_second": 100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "run.json"), meta, 0o644))
+	var lines string
+	for i, size := range certBytes {
+		lines += `{"time":"x","level":"INFO","msg":"` + quorumMessage +
+			`","slot":` + strconv.Itoa(i+1) + `,"certificate_bytes":` +
+			strconv.Itoa(size) + `}` + "\n"
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "logs", "pool1.out"), os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteString(lines)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "metrics"), 0o755))
+	// Two nodes' scrapes; the report sums them.
+	prom := "# scrape 1\n" +
+		"dingo_metrics_leios_vote_bytes_sum 1400\n" +
+		"dingo_metrics_leios_vote_bytes_count 2\n" +
+		"dingo_metrics_leios_vote_received_bytes_total 700\n" +
+		"dingo_metrics_leios_vote_emitted_bytes_total 700\n" +
+		"dingo_leios_votes_sent_bytes_total 2100\n" +
+		"dingo_metrics_leios_vote_sign_seconds_sum 0.004\n" +
+		"dingo_metrics_leios_vote_sign_seconds_count 2\n" +
+		"dingo_metrics_leios_vote_verify_seconds_sum 0.0003\n" +
+		"dingo_metrics_leios_vote_verify_seconds_count 3\n" +
+		"dingo_metrics_leios_certificate_verify_seconds_sum 0.006\n" +
+		"dingo_metrics_leios_certificate_verify_seconds_count 2\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "metrics", "pool1.prom"), []byte(prom), 0o644))
+	return dir
+}
+
+func TestReportLeiosVoteAndCertificateRows(t *testing.T) {
+	t.Parallel()
+	fndsa, err := loadRun(writeLeiosVoteRun(t, "fn-dsa-512", 2000, 4000))
+	require.NoError(t, err)
+	bls, err := loadRun(writeLeiosVoteRun(t, "bls"))
+	require.NoError(t, err)
+	var out bytes.Buffer
+	writeReport(&out, []*run{fndsa, bls})
+	report := out.String()
+
+	require.Contains(t, report, "|  | PQ + Leios (FN-DSA votes) | PQ + Leios (BLS votes) |")
+	requireRow(t, report, "| vote size (bytes, metric mean) |", "700 over 2")
+	requireRow(t, report, "| vote bytes received from peers (metric, sum over nodes) |", "700")
+	requireRow(t, report, "| vote bytes emitted locally (metric, sum over nodes) |", "700")
+	requireRow(t, report, "| vote bytes sent to peers (metric, sum over nodes) |", "2100")
+	requireRow(t, report, "| vote signing (ms, metric mean) |", "2 over 2")
+	requireRow(t, report, "| vote verification (ms, metric mean) |", "0.10 over 3")
+	requireRow(t, report, "| certificate verification (ms, metric mean) |", "3 over 2")
+	requireRow(t, report, "| certificate size (bytes) |",
+		"mean 3000 / p50 2000 / p95 4000 / max 4000 (n=2)")
+}
+
+func TestSummaryReportsLeiosVoteAndCertificateFigures(t *testing.T) {
+	t.Parallel()
+	r, err := loadRun(writeLeiosVoteRun(t, "fn-dsa-512", 2000, 4000))
+	require.NoError(t, err)
+	got := map[string]metric{}
+	for _, m := range headline(collect(r)) {
+		got[m.name] = m
+	}
+	for name, want := range map[string]float64{
+		"Leios vote size (B)":                 700,
+		"Leios certificate size, mean (B)":    3000,
+		"Leios certificate size, max (B)":     4000,
+		"Leios vote signing (ms)":             2,
+		"Leios vote verification (ms)":        0.1,
+		"Leios certificate verification (ms)": 3,
+	} {
+		m, ok := got[name]
+		require.True(t, ok, "no %q row", name)
+		require.True(t, m.ok, "%q has no value", name)
+		require.InDelta(t, want, m.value, 1e-9, name)
+	}
 }

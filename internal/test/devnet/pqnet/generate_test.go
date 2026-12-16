@@ -17,6 +17,8 @@
 package main
 
 import (
+	"encoding/base64"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,6 +26,8 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger/forging"
+	"github.com/blinklabs-io/dingo/ledger/leios"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -330,4 +334,71 @@ func TestGenerateWritesRotationCredentialsUnderTheSamePool(t *testing.T) {
 		require.EqualValues(t, 1, second.GetOpCert().IssueNumber, "pq=%v", pq)
 		require.EqualValues(t, 40, second.GetOpCert().KESPeriod, "pq=%v", pq)
 	}
+}
+
+func TestGenerateFNDSALeiosVotesRegistersDerivedVoteKeys(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	cfg := testConfig(out, true, true)
+	cfg.leiosVotes = leiosVotesFNDSA512
+	// BLS test credentials cover three pools; derived keys do not.
+	cfg.pools = 5
+	require.NoError(t, generate(cfg))
+
+	shelley, _ := shelleyParams(t, out)
+	pqCrypto, ok := shelley["pqCrypto"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, leiosVotesFNDSA512, pqCrypto["leiosVotes"])
+	pools := shelley["staking"].(map[string]any)["pools"].(map[string]any)
+	require.Len(t, pools, 5)
+	registeredKeys := map[string]bool{}
+	for poolID, pool := range pools {
+		registered, ok := pool.(map[string]any)["leiosKey"].(map[string]any)
+		require.True(t, ok, "pool %s has no leiosKey", poolID)
+		pub, err := base64.StdEncoding.DecodeString(
+			registered["publicKey"].(string),
+		)
+		require.NoError(t, err)
+		proof, err := base64.StdEncoding.DecodeString(
+			registered["possessionProof"].(string),
+		)
+		require.NoError(t, err)
+		require.True(t, pqcrypto.IsSignaturePublicKeyObject(pub))
+		require.True(t, pqcrypto.IsSignatureObject(proof))
+		registeredKeys[string(pub)] = true
+	}
+	require.Len(t, registeredKeys, 5, "vote keys are distinct")
+
+	// Each pool's key file is the secret of one registration.
+	for i := 1; i <= 5; i++ {
+		keys, err := leios.LoadVoteSigningKeysFile(filepath.Join(
+			out, "keys", fmt.Sprintf("pool%d", i), "leios-vote.skey",
+		))
+		require.NoError(t, err)
+		require.Len(t, keys, 1)
+		require.True(t, keys[0].IsPQ())
+		require.True(t, registeredKeys[string(keys[0].PublicKeyBytes())])
+	}
+}
+
+func TestGenerateWithoutLeiosVotesKeepsBLS(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	require.NoError(t, generate(testConfig(out, true, true)))
+	shelley, _ := shelleyParams(t, out)
+	pqCrypto := shelley["pqCrypto"].(map[string]any)
+	require.NotContains(t, pqCrypto, "leiosVotes")
+}
+
+func TestGenerateRejectsAnUnsupportedLeiosVotesSetting(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t.TempDir(), true, true)
+	cfg.leiosVotes = "ml-dsa-44"
+	require.ErrorContains(t, generate(cfg), "-leios-votes")
+	cfg = testConfig(t.TempDir(), true, false)
+	cfg.leiosVotes = leiosVotesFNDSA512
+	require.ErrorContains(t, generate(cfg), "-leios")
+	cfg = testConfig(t.TempDir(), false, true)
+	cfg.leiosVotes = leiosVotesFNDSA512
+	require.ErrorContains(t, generate(cfg), "-pq")
 }

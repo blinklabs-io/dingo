@@ -33,8 +33,11 @@ import (
 )
 
 type runMeta struct {
-	PQ           bool    `json:"pq"`
-	Leios        bool    `json:"leios"`
+	PQ    bool `json:"pq"`
+	Leios bool `json:"leios"`
+	// LeiosVotes is "bls" or "fn-dsa-512"; empty in a run recorded before
+	// the vote scheme was.
+	LeiosVotes   string  `json:"leios_votes"`
 	TxRate       float64 `json:"tx_rate"`
 	Duration     int     `json:"duration_seconds"`
 	Commit       string  `json:"dingo_commit"`
@@ -72,6 +75,9 @@ type node struct {
 	// quorums maps an endorser block's slot to when this node saw its votes
 	// reach quorum.
 	quorums map[string]time.Time
+	// certBytes is the CBOR size of every certificate this node built when
+	// its votes reached quorum.
+	certBytes []float64
 	// finalize is the observation.finalize span, nil when the node did not
 	// shut down gracefully.
 	finalize *span
@@ -122,6 +128,12 @@ func (r *run) label() string {
 		pq = "PQ"
 	}
 	if r.meta.Leios {
+		switch r.meta.LeiosVotes {
+		case "bls":
+			return pq + " + Leios (BLS votes)"
+		case "fn-dsa-512":
+			return pq + " + Leios (FN-DSA votes)"
+		}
 		return pq + " + Leios"
 	}
 	return pq
@@ -192,6 +204,8 @@ type record struct {
 	Time  string `json:"time"`
 	Slot  any    `json:"slot"`
 	EbTxs any    `json:"eb_txs"`
+	// CertificateBytes is on the quorum log line.
+	CertificateBytes any `json:"certificate_bytes"`
 }
 
 // quorumMessage is the log line a node writes when an endorser block's votes
@@ -275,6 +289,11 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 				t, err := time.Parse(time.RFC3339Nano, rec.Time)
 				if _, dup := n.quorums[slot]; !dup && err == nil {
 					n.quorums[slot] = t
+				}
+				if rec.CertificateBytes != nil {
+					if v, err := strconv.ParseFloat(attrString(rec.CertificateBytes), 64); err == nil && v > 0 {
+						n.certBytes = append(n.certBytes, v)
+					}
 				}
 			}
 			if rec.Msg == certEmbeddedMessage {

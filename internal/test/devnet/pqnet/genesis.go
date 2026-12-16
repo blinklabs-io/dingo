@@ -128,10 +128,14 @@ func writeGenesis(
 		params["maxBlockHeaderSize"] = 32768
 		params["maxTxSize"] = 65536
 		params["maxBlockBodySize"] = 262144
-		shelley["pqCrypto"] = map[string]any{
+		gate := map[string]any{
 			"enabled":       true,
 			"vrfParamsSeed": vrfParamsSeedHex,
 		}
+		if cfg.leiosVotes != "" {
+			gate["leiosVotes"] = cfg.leiosVotes
+		}
+		shelley["pqCrypto"] = gate
 	} else {
 		delete(shelley, "pqCrypto")
 	}

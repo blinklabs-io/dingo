@@ -105,6 +105,11 @@ func collect(r *run) *stats {
 		perNode:    map[string]*nodeStats{},
 		confirmed:  map[string]bool{},
 	}
+	for _, n := range r.nodes {
+		for _, size := range n.certBytes {
+			st.add("certificate size (bytes)", size)
+		}
+	}
 	// An endorser block is first validated, and so first votable, when the
 	// earliest node finishes validating it; a certificate follows when a
 	// node's votes reach quorum. Both are keyed by slot.
@@ -248,6 +253,16 @@ func (st *stats) sum(metric string) float64 {
 	return total
 }
 
+// hasMetric reports whether any node's last scrape carried the series.
+func (st *stats) hasMetric(metric string) bool {
+	for _, n := range st.run.nodes {
+		if _, ok := n.metrics[metric]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (st *stats) maxMetric(metric string) float64 {
 	var m float64
 	for _, n := range st.run.nodes {
@@ -353,6 +368,12 @@ func writeReport(w io.Writer, runs []*run) {
 		row(t, "directory", func(st *stats) string { return "`" + st.run.dir + "`" })
 		row(t, "post-quantum", func(st *stats) string { return strconv.FormatBool(st.run.meta.PQ) })
 		row(t, "Leios", func(st *stats) string { return strconv.FormatBool(st.run.meta.Leios) })
+		row(t, "Leios votes", func(st *stats) string {
+			if !st.run.meta.Leios || st.run.meta.LeiosVotes == "" {
+				return "-"
+			}
+			return st.run.meta.LeiosVotes
+		})
 		row(t, "duration (s)", func(st *stats) string { return strconv.Itoa(st.run.meta.Duration) })
 		row(t, "dingo commit", func(st *stats) string {
 			c := st.run.meta.Commit
@@ -535,6 +556,36 @@ func writeReport(w io.Writer, runs []*run) {
 					return fmt.Sprintf("%s over %s", num(st.sum(h.metric+"_sum")/count), num(count))
 				})
 			}
+			for _, h := range []struct {
+				label, metric string
+				scale         float64
+			}{
+				{"vote size (bytes, metric mean)", "dingo_metrics_leios_vote_bytes", 1},
+				{"vote signing (ms, metric mean)", "dingo_metrics_leios_vote_sign_seconds", 1000},
+				{"vote verification (ms, metric mean)", "dingo_metrics_leios_vote_verify_seconds", 1000},
+				{"certificate verification (ms, metric mean)", "dingo_metrics_leios_certificate_verify_seconds", 1000},
+			} {
+				row(t, h.label, func(st *stats) string {
+					count := st.sum(h.metric + "_count")
+					if !st.run.meta.Leios || count == 0 {
+						return "-"
+					}
+					return fmt.Sprintf("%s over %s", num(h.scale*st.sum(h.metric+"_sum")/count), num(count))
+				})
+			}
+			for _, m := range []struct{ label, metric string }{
+				{"vote bytes received from peers", "dingo_metrics_leios_vote_received_bytes_total"},
+				{"vote bytes emitted locally", "dingo_metrics_leios_vote_emitted_bytes_total"},
+				{"vote bytes sent to peers", "dingo_leios_votes_sent_bytes_total"},
+			} {
+				row(t, m.label+" (metric, sum over nodes)", func(st *stats) string {
+					if !st.run.meta.Leios || !st.hasMetric(m.metric) {
+						return "-"
+					}
+					return num(st.sum(m.metric))
+				})
+			}
+			rowSummary(t, "certificate size (bytes)", "certificate size (bytes)")
 			rowSummary(t, "endorser block first validated to stake quorum, per node (ms)",
 				"endorser block validated to quorum (ms)")
 			names := map[string]bool{}
@@ -612,6 +663,14 @@ func writeReport(w io.Writer, runs []*run) {
   count, so transactions per block is the unique included transactions over
   the blocks forged. Transactions are counted from the pump only for runs
   that had one.
+- Vote and certificate figures: vote size, signing and verification time,
+  certificate verification time and the vote byte counters come from the
+  `+"`dingo_metrics_leios_vote_*`"+` and `+"`dingo_metrics_leios_certificate_verify_seconds`"+`
+  metrics, certificate size from the `+"`certificate_bytes`"+` field of the quorum log
+  line; a run of an earlier build carries none and shows "-". Vote bytes sent
+  counts each offer to a peer, so it is traffic, not distinct votes. Certificate
+  verification time is the whole quorum and signature check; no span
+  separates a certificate's receipt from its verification.
 - Vote to certificate latency: no span or metric timestamps individual votes
   or certificates. The Leios table instead gives the time from the earliest
   node finishing validation of an endorser block (the `+"`leios.vote_validation`"+`

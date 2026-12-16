@@ -997,7 +997,7 @@ docker network ls | grep dingo-devnet                # inspect leftover networks
 ## Experimental post-quantum devnet
 
 `pqnet/` generates a separate Dingo-only network and `pqnet/run.sh` runs three
-producers and a relay as local processes. It needs no Docker. Four networks
+producers and a relay as local processes. It needs no Docker. Five networks
 share pools, stake, timing, seed and topology and differ only in the crypto and
 the Leios setting:
 
@@ -1007,6 +1007,7 @@ the Leios setting:
 | Classical | `-q 0 -l 0` | no `pqCrypto`, Ed25519 cold key, Praos VRF, Sum6 KES, template size limits |
 | Leios | `-q 0 -l 1` | classical keys plus a BLS key per pool, Dijkstra genesis with Leios parameters, `leios` run mode |
 | PQ Leios | `-q 1 -l 1` | PQ headers with BLS votes |
+| PQ Leios, FN-DSA votes | `-q 1 -l 1 -V 1` | PQ headers, FN-DSA-512 votes and vote-list certificates |
 
 Leios is active from epoch 0, as is Dijkstra on every pqnet network. A Leios
 node forges an endorser block only from a non-empty mempool, so a Leios run
@@ -1028,9 +1029,25 @@ transactions. With `-l 1`, `run.sh` raises them to 2500000 and 524288 bytes
 (`-b`, `-m`; 0 keeps the genesis values).
 `run.sh` exits non-zero as soon as any node exits. Until the split
 transaction reaches every node's ledger, the pump keeps every lane on the
-first node, whose mempool chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
+first node, whose mempool chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so BLS Leios runs
 support at most three pools. The Dijkstra genesis is the Musashi one the Docker
 Leios scenario uses.
+
+`-V 1` selects FN-DSA-512 Leios votes, as the genesis `pqCrypto.leiosVotes`
+setting `fn-dsa-512` (generator flag `-leios-votes`); it needs `-q 1 -l 1`, and
+the default `-V 0` keeps BLS votes. A vote is a CIP-0206 FN-DSA-512 signature
+object over the announcing ranking block hash, with a vote-specific domain
+prefix. Each pool registers an FN-DSA-512 vote public key object, with a
+signature object over it as proof of possession, in place of the BLS key. The
+key is the pool-cold derivation of the devnet mnemonic at index 1, a seed
+distinct from the cold key at index 0, so pools are not limited to the three
+test-only BLS keys. A certificate keeps the signers bitfield and carries as its
+signature a vote-list object (algorithm `0xF301`): one entry per signer in
+voter order, each the voter id and the signature object length as big-endian
+uint16, then the signature object. Every vote is verified against the voter's
+registered key, and the signers' stake must meet the quorum threshold. Committee
+seats are persistent, taken from the stake snapshot, so a vote carries no
+eligibility proof and the voter's key is never carried in a vote or certificate.
 
 ```sh
 ./pqnet/run.sh -d /path/run-pq -p 4700 -t 1800 -q 1 -l 0 -r 5
@@ -1054,7 +1071,7 @@ with size, witness bytes and fee) and `logs/pump.log`.
 
 Each node runs with complete tracing exported to stdout. Stdout also carries
 the JSON log, so `logs/NODE.out` holds both and the comparison tool separates
-them by shape. A run directory contains `run.json` (flags, Dingo commit, Go
+them by shape. A run directory contains `run.json` (flags, the Leios vote scheme `leios_votes`, Dingo commit, Go
 version, `nproc`, load average at start and end), `logs/NODE.out` and
 `logs/NODE.err`, `metrics/NODE.prom` (a Prometheus scrape every 10 s, each
 led by a `# scrape UNIXTIME` line), and `resources.csv` (CPU ticks and RSS of
@@ -1067,7 +1084,9 @@ go run ./pqnet/cmd/pqcompare /path/run-pq /path/run-classical
 
 prints one Markdown table per run, side by side, including transaction
 throughput, size, mempool-to-block latency and, for Leios runs, endorser block,
-vote, certificate and quorum-latency rows. Rows the traces and metrics do
+vote, certificate and quorum-latency rows, including vote and certificate
+size, vote signing and verification time, certificate verification time and
+the vote bytes sent and received. Rows the traces and metrics do
 not carry are listed under the tables rather than estimated.
 
 `-B BINDIR` runs prebuilt `dingo`, `pqpump` and `pqnet` binaries, with

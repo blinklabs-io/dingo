@@ -184,6 +184,27 @@ func headline(st *stats) []metric {
 		add("Endorser blocks applied through a certificate", applied, true)
 		v, ok = pct(st.rows["endorser block validated to quorum (ms)"], 50)
 		add("Validation to quorum, p50 (s)", v/1000, ok)
+		histMean := func(name, metric string, scale float64) {
+			count := st.sum(metric + "_count")
+			add(name, scale*st.sum(metric+"_sum")/count, count > 0)
+		}
+		histMean("Leios vote size (B)", "dingo_metrics_leios_vote_bytes", 1)
+		v, ok = mean(st.rows["certificate size (bytes)"])
+		add("Leios certificate size, mean (B)", v, ok)
+		var largestCert float64
+		for _, size := range st.rows["certificate size (bytes)"] {
+			largestCert = max(largestCert, size)
+		}
+		add("Leios certificate size, max (B)", largestCert, largestCert > 0)
+		histMean("Leios vote signing (ms)", "dingo_metrics_leios_vote_sign_seconds", 1000)
+		histMean("Leios vote verification (ms)", "dingo_metrics_leios_vote_verify_seconds", 1000)
+		histMean("Leios certificate verification (ms)", "dingo_metrics_leios_certificate_verify_seconds", 1000)
+		add("Leios vote bytes sent to peers, all nodes (KB)",
+			st.sum("dingo_leios_votes_sent_bytes_total")/1000,
+			st.hasMetric("dingo_leios_votes_sent_bytes_total"))
+		add("Leios vote bytes received from peers, all nodes (KB)",
+			st.sum("dingo_metrics_leios_vote_received_bytes_total")/1000,
+			st.hasMetric("dingo_metrics_leios_vote_received_bytes_total"))
 	}
 
 	if r.meta.RotateKESPeriod > 0 {

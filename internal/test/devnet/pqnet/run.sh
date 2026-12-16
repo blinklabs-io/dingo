@@ -18,12 +18,17 @@
 # producers and one relay, all Dingo, in a run-owned directory.
 #
 # Usage:
-#   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-r RATE]
-#            [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES] [-B BINDIR]
-#            [-K SLOTS] [-R PERIOD]
+#   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
+#            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
+#            [-B BINDIR] [-K SLOTS] [-R PERIOD]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
+#   -V 0|1  Leios votes: BLS votes aggregated into one signature (default 0)
+#           or FN-DSA-512 votes certified by the list of votes. 1 needs -q 1
+#           -l 1, and registers FN-DSA keys derived from the devnet mnemonic
+#           in place of the test-only BLS keys, so it is not limited to three
+#           pools.
 #   -r RATE transactions per second submitted by pqpump (default 0: none)
 #   -f COEFF active slot coefficient (default 0.3; 0.05 with -l 1). Leios
 #           certifies an endorser block only if the next ranking block comes
@@ -76,6 +81,7 @@ BASE_PORT=4100
 DURATION=120
 PQ=1
 LEIOS=0
+LEIOS_VOTES=0
 RATE=0
 COEFF=""
 SECURITY_PARAM=""
@@ -88,13 +94,14 @@ ROTATE_KES_PERIOD=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:r:f:k:e:b:m:B:K:R:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
 	t) DURATION="${OPTARG}" ;;
 	q) PQ="${OPTARG}" ;;
 	l) LEIOS="${OPTARG}" ;;
+	V) LEIOS_VOTES="${OPTARG}" ;;
 	r) RATE="${OPTARG}" ;;
 	f) COEFF="${OPTARG}" ;;
 	k) SECURITY_PARAM="${OPTARG}" ;;
@@ -117,6 +124,20 @@ fi
 if [[ "${PQ}" != 0 && "${PQ}" != 1 ]] || [[ "${LEIOS}" != 0 && "${LEIOS}" != 1 ]]; then
 	echo "run.sh: -q and -l take 0 or 1" >&2
 	exit 2
+fi
+if [[ "${LEIOS_VOTES}" != 0 && "${LEIOS_VOTES}" != 1 ]]; then
+	echo "run.sh: -V takes 0 or 1" >&2
+	exit 2
+fi
+if [[ "${LEIOS_VOTES}" == 1 && ( "${PQ}" != 1 || "${LEIOS}" != 1 ) ]]; then
+	echo "run.sh: -V 1 needs -q 1 and -l 1" >&2
+	exit 2
+fi
+LEIOS_VOTES_NAME=bls
+LEIOS_VOTES_FLAG=""
+if [[ "${LEIOS_VOTES}" == 1 ]]; then
+	LEIOS_VOTES_NAME=fn-dsa-512
+	LEIOS_VOTES_FLAG=fn-dsa-512
 fi
 if ! [[ "${EB_TXS_SIZE}" =~ ^[0-9]+$ && "${EB_REFERENCES_SIZE}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: -b and -m take a size in bytes" >&2
@@ -176,6 +197,7 @@ fi
 	"${RUN_DIR}/bin/pqnet" \
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
+		-leios-votes="${LEIOS_VOTES_FLAG}" \
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
 		-epoch-length "${EPOCH_LENGTH}" \
 		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
@@ -241,6 +263,7 @@ write_run_json() {
 {
   "pq": $(as_bool "${PQ}"),
   "leios": $(as_bool "${LEIOS}"),
+  "leios_votes": "${LEIOS_VOTES_NAME}",
   "tx_rate": ${RATE},
   "active_slots_coeff": ${COEFF},
   "security_param": ${SECURITY_PARAM},

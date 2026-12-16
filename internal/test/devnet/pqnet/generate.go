@@ -71,6 +71,10 @@ type config struct {
 	// leios registers a Leios BLS key for every pool and enables the Leios
 	// runtime on the nodes.
 	leios bool
+	// leiosVotes selects the Leios vote scheme under the pq gate: empty for
+	// BLS votes with the test-only credentials, leiosVotesFNDSA512 for
+	// FN-DSA-512 votes whose keys derive from the devnet mnemonic.
+	leiosVotes string
 	// leiosCredentials and leiosDijkstraGenesis are the test-only BLS keys
 	// and the Dijkstra genesis carrying the Leios parameters.
 	leiosCredentials     string
@@ -87,6 +91,10 @@ type config struct {
 	// KES period, under keys/POOL/rotate, for a run to swap in and reload.
 	rotateKESPeriod uint64
 }
+
+// leiosVotesFNDSA512 is the -leios-votes value, and the genesis
+// pqCrypto.leiosVotes value, that selects FN-DSA-512 Leios votes.
+const leiosVotesFNDSA512 = "fn-dsa-512"
 
 type poolKeys struct {
 	coldHash  []byte
@@ -124,8 +132,23 @@ func generate(cfg config) error {
 	}
 	copy(paramsSeed[:], raw)
 
+	switch cfg.leiosVotes {
+	case "":
+	case leiosVotesFNDSA512:
+		if !cfg.leios {
+			return errors.New("-leios-votes needs -leios")
+		}
+		if !cfg.pq {
+			return errors.New("-leios-votes needs -pq: the vote scheme is part of the pqCrypto genesis gate")
+		}
+	default:
+		return fmt.Errorf(
+			"-leios-votes %q is not supported, want %q",
+			cfg.leiosVotes, leiosVotesFNDSA512,
+		)
+	}
 	var leiosKeys []leiosCredential
-	if cfg.leios {
+	if cfg.leios && cfg.leiosVotes == "" {
 		leiosKeys, err = readLeiosCredentials(cfg.leiosCredentials)
 		if err != nil {
 			return err
@@ -174,6 +197,13 @@ func generate(cfg config) error {
 			if err := writeLeiosVoteKey(dir, leiosKeys[i-1].SigningKey); err != nil {
 				return fmt.Errorf("pool %d: %w", i, err)
 			}
+		}
+		if cfg.leiosVotes == leiosVotesFNDSA512 {
+			registration, err := writePQLeiosVoteKey(root, uint32(i), dir)
+			if err != nil {
+				return fmt.Errorf("pool %d: %w", i, err)
+			}
+			pool["leiosKey"] = registration
 		}
 		pools[poolID] = pool
 		stake[hex.EncodeToString(pk.stakeHash)] = poolID

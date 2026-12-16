@@ -18,6 +18,7 @@ package main
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/bursa/bip32"
+	"github.com/blinklabs-io/dingo/ledger/leios"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -266,4 +268,43 @@ func writeLeiosVoteKey(dir, signingKeyHex string) error {
 		Description: "Leios BLS signing key",
 		CborHex:     hex.EncodeToString(payload),
 	})
+}
+
+// writePQLeiosVoteKey derives the pool's FN-DSA-512 Leios vote key, writes it
+// as a text envelope and returns the registration genesis records for the
+// pool. The seed is the pool-cold derivation at index 1, a key distinct from
+// the cold key at index 0, so a vote key never signs anything else.
+func writePQLeiosVoteKey(
+	root bip32.XPrv,
+	account uint32,
+	dir string,
+) (map[string]any, error) {
+	seed, err := bursa.DerivePQSeed(root, bursa.PQRolePoolCold, account, 1)
+	if err != nil {
+		return nil, err
+	}
+	key, err := leios.NewPQVoteSigningKey(seed)
+	if err != nil {
+		return nil, err
+	}
+	registration, err := key.PQRegistration()
+	if err != nil {
+		return nil, err
+	}
+	payload, err := cbor.Encode(seed)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeKeyFile(filepath.Join(dir, "leios-vote.skey"), bursa.KeyFile{
+		Type:        "FN-DSA-512 Leios Signing Key",
+		Description: "Leios FN-DSA-512 vote signing key",
+		CborHex:     hex.EncodeToString(payload),
+	}); err != nil {
+		return nil, err
+	}
+	// Genesis decodes the key's byte strings as base64.
+	return map[string]any{
+		"publicKey":       base64.StdEncoding.EncodeToString(registration.PublicKey),
+		"possessionProof": base64.StdEncoding.EncodeToString(registration.PossessionProof),
+	}, nil
 }
