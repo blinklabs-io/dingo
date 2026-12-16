@@ -4850,12 +4850,13 @@ is opened is not in it.
 `ledgerUtxoBlockCacheSize` and `ledgerUtxoMemTableSize` (bytes; default 0,
 Badger's 256 MiB block cache and 64 MiB memtable) size the set's Badger store
 wherever it is opened: by the node, `dingo load`, a Mithril sync, a v0.94.2
-migration, a database truncate, snapshot or restore, and the scratch stores
-of a checkpoint restore check and a re-import.
-Badger holds up to five memtables in memory. A memtable below 6990507
+migration, a database truncate, snapshot, SCLS export or restore, a Bark
+snapshot verification, and the scratch stores of a checkpoint restore check
+and a re-import.
+Badger holds up to five memtables in memory. A non-zero memtable below 6990507
 bytes is refused, because Badger caps a transaction at 15% of the memtable and the
 store's value threshold is 1 MiB; a negative size is refused. Dingo sets no Go
-memory limit: use `GOMEMLIMIT` to bound the process.
+memory limit; `GOMEMLIMIT` sets a soft limit on the Go runtime's memory.
 
 Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many

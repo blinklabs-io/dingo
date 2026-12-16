@@ -51,6 +51,8 @@ func TestLedgerUtxoStorageSizesEnvAndFlagOverride(t *testing.T) {
 	resetGlobalConfig()
 	t.Cleanup(resetGlobalConfig)
 	t.Setenv("HOME", t.TempDir())
+	unsetEnv(t, "CARDANO_DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE")
+	unsetEnv(t, "CARDANO_DINGO_LEDGER_UTXO_MEM_TABLE_SIZE")
 	t.Setenv("DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE", "1048576")
 	t.Setenv("DINGO_LEDGER_UTXO_MEM_TABLE_SIZE", "8388608")
 	path := filepath.Join(t.TempDir(), "dingo.yaml")

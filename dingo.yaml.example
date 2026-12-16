@@ -1153,9 +1153,9 @@
 
 # Badger memtable size, in bytes, of the live UTxO set's store. 0 keeps
 # Badger's default of 64 MiB (default: 0). Badger holds up to five memtables in
-# memory, and refuses a value below 6990507. To bound the whole
-# process, also set the GOMEMLIMIT environment variable: Go does not read a
-# container or cgroup memory limit.
+# memory. A non-zero value below 6990507 is refused. Dingo sets no Go memory
+# limit, and Go does not read a container or cgroup memory limit; the
+# GOMEMLIMIT environment variable sets a soft limit on the Go runtime's memory.
 #
 # Can be overridden with the DINGO_LEDGER_UTXO_MEM_TABLE_SIZE environment
 # variable

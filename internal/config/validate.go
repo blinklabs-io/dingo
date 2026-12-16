@@ -54,6 +54,30 @@ const (
 	minLedgerUtxoMemTableSize = 6990507
 )
 
+// ValidateLedgerUtxoStorageSizes rejects a negative live UTxO set Badger
+// size, and a non-zero memtable smaller than the store opens with.
+func ValidateLedgerUtxoStorageSizes(
+	blockCacheSize, memTableSize int64,
+) []error {
+	var errs []error
+	if blockCacheSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoBlockCacheSize must not be negative",
+		))
+	}
+	if memTableSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoMemTableSize must not be negative",
+		))
+	} else if memTableSize != 0 && memTableSize < minLedgerUtxoMemTableSize {
+		errs = append(errs, fmt.Errorf(
+			"ledgerUtxoMemTableSize must be zero or at least %d bytes, got %d",
+			minLedgerUtxoMemTableSize, memTableSize,
+		))
+	}
+	return errs
+}
+
 // ValidateKESKeySources rejects a block producer that names both a local KES
 // signing key file and a KES agent socket: an operator's explicit choice of
 // key source should never be silently discarded in favor of the other.
@@ -762,22 +786,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			"ledgerUtxoCheckpointKeep must not be negative",
 		))
 	}
-	if c.LedgerUtxoBlockCacheSize < 0 {
-		errs = append(errs, errors.New(
-			"ledgerUtxoBlockCacheSize must not be negative",
-		))
-	}
-	if c.LedgerUtxoMemTableSize < 0 {
-		errs = append(errs, errors.New(
-			"ledgerUtxoMemTableSize must not be negative",
-		))
-	} else if c.LedgerUtxoMemTableSize != 0 &&
-		c.LedgerUtxoMemTableSize < minLedgerUtxoMemTableSize {
-		errs = append(errs, fmt.Errorf(
-			"ledgerUtxoMemTableSize must be zero or at least %d bytes, got %d",
-			minLedgerUtxoMemTableSize, c.LedgerUtxoMemTableSize,
-		))
-	}
+	errs = append(errs, ValidateLedgerUtxoStorageSizes(
+		c.LedgerUtxoBlockCacheSize, c.LedgerUtxoMemTableSize,
+	)...)
 
 	if c.TrustedNtCIdleTimeout < 0 {
 		errs = append(errs, fmt.Errorf(

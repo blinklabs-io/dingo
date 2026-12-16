@@ -750,6 +750,12 @@ func (n *Node) configValidate() error {
 	); len(errs) > 0 {
 		return errors.Join(errs...)
 	}
+	if errs := internalconfig.ValidateLedgerUtxoStorageSizes(
+		n.config.cfg.LedgerUtxoBlockCacheSize,
+		n.config.cfg.LedgerUtxoMemTableSize,
+	); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	if n.config.cfg.MinPoolMargin > 10_000 {
 		return fmt.Errorf(
 			"min pool margin (%d) must be in [0, 10000] basis points",
