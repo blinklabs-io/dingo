@@ -67,3 +67,18 @@ func (s *Set) StoreSizesForTest() (memTable, blockCache int64) {
 func (s *Set) NewScratchForTest(ctx context.Context) (*Set, error) {
 	return s.newScratch(ctx)
 }
+
+// SetStoreSizesForTest changes the Badger sizes the set's scratch stores open
+// with.
+func (s *Set) SetStoreSizesForTest(memTable, blockCache int64) {
+	s.memTableSize, s.blockCacheSize = memTable, blockCache
+}
+
+// ValidateCheckpointForTest runs the check a recovery makes of cp before
+// restoring it.
+func (s *Set) ValidateCheckpointForTest(
+	ctx context.Context,
+	cp Checkpoint,
+) (ocommon.Point, error) {
+	return s.validateCheckpoint(ctx, cp)
+}

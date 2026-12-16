@@ -95,3 +95,20 @@ func TestScratchSetOpensWithTheLiveSetSizes(t *testing.T) {
 	require.Equal(t, int64(12<<20), memTable)
 	require.Equal(t, int64(5<<20), blockCache)
 }
+
+// A checkpoint check loads the checkpoint into a scratch store opened with
+// the set's sizes: a memtable Badger refuses fails the check.
+func TestCheckpointCheckOpensWithTheSetSizes(t *testing.T) {
+	t.Parallel()
+	set := openCheckpointSet(t, utxoset.Config{})
+	applyRange(t, set, 2, 2)
+	cp, err := set.WriteCheckpoint(t.Context())
+	require.NoError(t, err)
+	tip, err := set.ValidateCheckpointForTest(t.Context(), cp)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), tip.Slot)
+
+	set.SetStoreSizesForTest(6990506, 0)
+	_, err = set.ValidateCheckpointForTest(t.Context(), cp)
+	require.ErrorContains(t, err, "Valuethreshold")
+}
