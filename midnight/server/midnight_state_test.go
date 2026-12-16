@@ -17,6 +17,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"math"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
@@ -975,6 +977,73 @@ func TestGetUtxoEvents_StartPositionHashCheckedAfterRead(t *testing.T) {
 		resp.GetEvents(),
 		"the page holds replacement-chain events read past a cursor checked against the replaced chain",
 	)
+}
+
+// TestGetUtxoEvents_RejectsSnapshotOfReplacedChain verifies a hashed request
+// is refused when the chain tip its event reads were taken at is no longer
+// canonical. Block 5 was replaced by B and is canonical again (A to B to A),
+// so the cursor's own hash resolves, but the rows read belong to B.
+func TestGetUtxoEvents_RejectsSnapshotOfReplacedChain(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.CreateMidnightAssetCreate(
+		nil,
+		&models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(10),
+			BlockNumber: 5,
+			BlockHash:   hashForByte(2),
+			TxIndex:     3,
+		},
+	))
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(2)),
+		nil,
+	))
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			if bytes.Equal(hash, hashForByte(1)) {
+				return 5, true, nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"rows from the replaced chain were returned: %v", resp.GetEvents(),
+	)
+
+	// Control: with the snapshot tip canonical the same request succeeds.
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(1)),
+		nil,
+	))
+	resp, err = client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.GetEvents(), 1)
 }
 
 // TestGetUtxoEvents_ResolverReadsWithOneConnection verifies the handler
