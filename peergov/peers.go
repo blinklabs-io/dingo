@@ -635,15 +635,7 @@ func (p *PeerGovernor) resolveLedgerDiscoveryAddresses(
 func (p *PeerGovernor) negativeDNSCached(host string) bool {
 	p.negativeDNSMu.Lock()
 	defer p.negativeDNSMu.Unlock()
-	expiry, ok := p.negativeDNS[host]
-	if !ok {
-		return false
-	}
-	if time.Now().Before(expiry) {
-		return true
-	}
-	delete(p.negativeDNS, host)
-	return false
+	return negativeDNSCachedLocked(p.negativeDNS, host)
 }
 
 // recordNegativeDNS caches a resolution failure for host. The cache is
@@ -651,28 +643,60 @@ func (p *PeerGovernor) negativeDNSCached(host string) bool {
 // the entry closest to expiry is evicted, so untrusted on-chain relay
 // hostnames cannot grow the map without limit.
 func (p *PeerGovernor) recordNegativeDNS(host string) {
-	now := time.Now()
 	p.negativeDNSMu.Lock()
 	defer p.negativeDNSMu.Unlock()
-	if _, ok := p.negativeDNS[host]; !ok &&
-		len(p.negativeDNS) >= negativeDNSCacheMaxEntries {
-		for cached, expiry := range p.negativeDNS {
+	recordNegativeDNSLocked(p.negativeDNS, host)
+}
+
+// topologyNegativeDNSCached is negativeDNSCached for the inbound topology
+// re-resolution cache.
+func (p *PeerGovernor) topologyNegativeDNSCached(host string) bool {
+	p.negativeDNSMu.Lock()
+	defer p.negativeDNSMu.Unlock()
+	return negativeDNSCachedLocked(p.topologyNegativeDNS, host)
+}
+
+// recordTopologyNegativeDNS is recordNegativeDNS for the inbound topology
+// re-resolution cache.
+func (p *PeerGovernor) recordTopologyNegativeDNS(host string) {
+	p.negativeDNSMu.Lock()
+	defer p.negativeDNSMu.Unlock()
+	recordNegativeDNSLocked(p.topologyNegativeDNS, host)
+}
+
+func negativeDNSCachedLocked(cache map[string]time.Time, host string) bool {
+	expiry, ok := cache[host]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(expiry) {
+		return true
+	}
+	delete(cache, host)
+	return false
+}
+
+func recordNegativeDNSLocked(cache map[string]time.Time, host string) {
+	now := time.Now()
+	if _, ok := cache[host]; !ok &&
+		len(cache) >= negativeDNSCacheMaxEntries {
+		for cached, expiry := range cache {
 			if !now.Before(expiry) {
-				delete(p.negativeDNS, cached)
+				delete(cache, cached)
 			}
 		}
-		if len(p.negativeDNS) >= negativeDNSCacheMaxEntries {
+		if len(cache) >= negativeDNSCacheMaxEntries {
 			var oldestHost string
 			var oldestExpiry time.Time
-			for cached, expiry := range p.negativeDNS {
+			for cached, expiry := range cache {
 				if oldestHost == "" || expiry.Before(oldestExpiry) {
 					oldestHost, oldestExpiry = cached, expiry
 				}
 			}
-			delete(p.negativeDNS, oldestHost)
+			delete(cache, oldestHost)
 		}
 	}
-	p.negativeDNS[host] = now.Add(negativeDNSCacheTTL)
+	cache[host] = now.Add(negativeDNSCacheTTL)
 }
 
 // resolveDialAddress returns the concrete transport target to dial for an
@@ -992,7 +1016,7 @@ func addressHost(address string) string {
 // nodes can share a NAT gateway or proxy. An unmatched arrival therefore
 // receives a fresh PeerSourceInboundConn entry from the caller.
 //
-// The second return value is the GroupID when the exact match is a topology
+// The second return value is the GroupID when the matched peer is a topology
 // peer. Empty when the matched peer is not topology-sourced.
 func (p *PeerGovernor) resolveInboundIdentity(
 	remoteAddr, normalizedRemoteAddr string,
@@ -1004,26 +1028,40 @@ func (p *PeerGovernor) resolveInboundIdentity(
 
 // resolveInboundIdentityRebound is resolveInboundIdentity that also matches a
 // topology peer whose configured Address appears in rebound, the names
-// topologyNamesResolvingTo found to resolve to the remote address now.
+// topologyNamesResolvingTo found to resolve to the remote address now. It
+// must be called with p.mu held.
+//
+// Precedence, each pass over the whole peer list: an exact match on a
+// topology peer, then a rebound topology peer, then an exact match on any
+// other peer. A name that converges on another topology peer's address
+// cannot take its arrivals, and an inbound-only record left at the address
+// before the name moved there cannot keep the topology peer's.
 func (p *PeerGovernor) resolveInboundIdentityRebound(
 	remoteAddr, normalizedRemoteAddr string,
 	rebound map[string]struct{},
 ) (idx int, topologyGroupID string) {
+	fallback := -1
 	for i, peer := range p.peers {
-		if peer == nil {
+		if peer == nil || (peer.Address != remoteAddr &&
+			peer.NormalizedAddress != normalizedRemoteAddr) {
 			continue
 		}
-		_, isRebound := rebound[peer.Address]
-		if peer.Address == remoteAddr ||
-			peer.NormalizedAddress == normalizedRemoteAddr ||
-			(isRebound && p.isTopologyPeer(peer.Source)) {
-			if p.isTopologyPeer(peer.Source) {
-				return i, peer.GroupID
-			}
-			return i, ""
+		if p.isTopologyPeer(peer.Source) {
+			return i, peer.GroupID
+		}
+		if fallback == -1 {
+			fallback = i
 		}
 	}
-	return -1, ""
+	for i, peer := range p.peers {
+		if peer == nil || !p.isTopologyPeer(peer.Source) {
+			continue
+		}
+		if _, ok := rebound[peer.Address]; ok {
+			return i, peer.GroupID
+		}
+	}
+	return fallback, ""
 }
 
 // topologyNamesResolvingTo returns the Address of each topology peer that is
@@ -1031,9 +1069,10 @@ func (p *PeerGovernor) resolveInboundIdentityRebound(
 // remote IP, though its load-time resolution did not match. The match is as
 // exact as a static one: same IP and same port. Lookups run concurrently
 // under one dialDNSResolveTimeout and never under p.mu. This runs on the
-// serial inbound event handler, so a name whose lookup hung to the deadline
-// is skipped until its negative-cache entry expires, and a governor shutdown
-// ends the lookups.
+// serial inbound event handler, so it looks nothing up when the remote
+// already matches a topology peer exactly, a name whose lookup hung to the
+// deadline is skipped until its topologyNegativeDNS entry expires, and a
+// governor shutdown ends the lookups.
 func (p *PeerGovernor) topologyNamesResolvingTo(
 	remoteAddr, normalizedRemoteAddr string,
 ) map[string]struct{} {
@@ -1046,10 +1085,15 @@ func (p *PeerGovernor) topologyNamesResolvingTo(
 	seen := make(map[string]struct{})
 	p.mu.Lock()
 	for _, peer := range p.peers {
-		if peer == nil || !p.isTopologyPeer(peer.Source) ||
-			peer.Address == remoteAddr ||
-			peer.NormalizedAddress == normalizedRemoteAddr {
+		if peer == nil || !p.isTopologyPeer(peer.Source) {
 			continue
+		}
+		if peer.Address == remoteAddr ||
+			peer.NormalizedAddress == normalizedRemoteAddr {
+			// An exact topology match takes precedence over any rebound
+			// one, so no lookup can change the identity.
+			p.mu.Unlock()
+			return nil
 		}
 		host, port, err := net.SplitHostPort(peer.Address)
 		if err != nil || port != remotePort {
@@ -1073,7 +1117,7 @@ func (p *PeerGovernor) topologyNamesResolvingTo(
 		parent = context.Background()
 	}
 	candidates = slices.DeleteFunc(candidates, func(c candidate) bool {
-		return p.negativeDNSCached(c.host)
+		return p.topologyNegativeDNSCached(c.host)
 	})
 	if len(candidates) == 0 {
 		return nil
@@ -1091,7 +1135,7 @@ func (p *PeerGovernor) topologyNamesResolvingTo(
 				// fast failure costs the handler nothing and may be a record
 				// mid-update, and a shutdown says nothing about the name.
 				if ctx.Err() != nil && parent.Err() == nil {
-					p.recordNegativeDNS(c.host)
+					p.recordTopologyNegativeDNS(c.host)
 				}
 				return
 			}
