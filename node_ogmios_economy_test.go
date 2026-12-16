@@ -491,5 +491,18 @@ func TestOgmiosProjectedRewardsAskForTheRequestedKeysOnce(t *testing.T) {
 		}
 	}
 	require.NotNil(t, asked)
-	require.Len(t, asked.Stakes.Items(), 2, "one coin and one credential")
+	// The fake backend answers whatever was asked, so compare the keys
+	// themselves: the credential must carry the requested hash unchanged.
+	coinKey, err := olocalstatequery.NewNonMyopicCoinKey(1000000).MarshalCBOR()
+	require.NoError(t, err)
+	credentialKey, err := olocalstatequery.NewNonMyopicCredentialKey(
+		olocalstatequery.StakeCredential{Tag: 0, Bytes: key},
+	).MarshalCBOR()
+	require.NoError(t, err)
+	require.ElementsMatch(
+		t,
+		[]cbor.RawMessage{coinKey, credentialKey},
+		asked.Stakes.Items(),
+		"one coin and one credential key, each asked once",
+	)
 }

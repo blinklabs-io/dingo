@@ -421,9 +421,8 @@ func decodeAdaOnly(raw json.RawMessage) (uint64, *rpcError) {
 	decoder.UseNumber()
 	var number json.Number
 	if decoder.Decode(&number) == nil {
-		if n, ok := new(big.Int).SetString(number.String(), 10); ok &&
-			n.IsUint64() {
-			return n.Uint64(), nil
+		if n, ok := word64Of(number.String()); ok {
+			return n, nil
 		}
 		if f, err := number.Float64(); err == nil {
 			return 0, paramsRejected(

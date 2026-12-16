@@ -360,3 +360,24 @@ func TestProjectedRewardsRejectsWhatItCannotRead(t *testing.T) {
 	}
 	require.Empty(t, source.state(0).requests, "nothing reached the ledger")
 }
+
+// Ogmios reads lovelace as a Word64 from any JSON number with an integral
+// value, so a decimal point or exponent that leaves no fraction is accepted.
+func TestProjectedRewardsAcceptsIntegralNumberForms(t *testing.T) {
+	t.Parallel()
+	source := &fakeLedger{}
+	s := newLedgerSession(t, source)
+	require.NoError(t, s.acquire(t))
+	for _, literal := range []string{"5", "5.0", "5e0", "0.5e1", "50e-1"} {
+		reply := s.call(
+			"queryLedgerState/projectedRewards",
+			`{"stake":[{"ada":{"lovelace":`+literal+`}}]}`,
+		)
+		require.NotContains(t, reply, `"error"`, literal)
+	}
+	requests := source.state(0).requests
+	require.Len(t, requests, 5)
+	for _, request := range requests {
+		require.Equal(t, []uint64{5}, request.Stake)
+	}
+}

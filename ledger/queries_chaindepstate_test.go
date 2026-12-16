@@ -1762,6 +1762,15 @@ func TestChainDepNoncesMatchTheWireReply(t *testing.T) {
 			assert.Equal(t, nonces.Epoch, *decoded.EpochNonce)
 			assert.Equal(t, nonces.Evolving, decoded.EvolvingNonce)
 			assert.Equal(t, nonces.Candidate, decoded.CandidateNonce)
+			// The fourth nonce sits in a different field per layout: Praos
+			// names it the last epoch block nonce, TPraos carries it as the
+			// tick state's previous-hash nonce.
+			lastAncestor := decoded.LastEpochBlockNonce
+			if name == "tpraos" {
+				lastAncestor = decoded.PreviousEpochNonce
+			}
+			require.NotNil(t, lastAncestor)
+			assert.Equal(t, nonces.LastEpochLastAncestor, *lastAncestor)
 		})
 	}
 }
