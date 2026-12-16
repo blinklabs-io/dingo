@@ -866,6 +866,52 @@ func TestGetUtxoEvents_EndBlockHashNotFound(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 }
 
+// TestGetUtxoEvents_UnknownEndHashWinsOverStaleTip verifies an unknown
+// end_block_hash is NotFound even when the snapshot's tip is no longer
+// canonical, which on its own fails a hashed request with
+// FailedPrecondition.
+func TestGetUtxoEvents_UnknownEndHashWinsOverStaleTip(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(2)),
+		nil,
+	))
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			if bytes.Equal(hash, hashForByte(1)) {
+				return 5, true, nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cursor := &midnight.CardanoPosition{
+		BlockHash:   hashForByte(1),
+		BlockNumber: 5,
+		TxIndex:     1,
+	}
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"the snapshot tip should be stale on its own: %v", err,
+	)
+	_, err = client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+		EndBlockHash:  hashForByte(9),
+	})
+	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
 // TestGetUtxoEvents_StaleStartPositionHashRejected verifies a cursor whose
 // block hash no longer resolves to its block number (the block was replaced
 // at the same height) is refused instead of being paged by number alone,
