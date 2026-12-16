@@ -236,6 +236,14 @@
         # (32 MiB), is more than twice the largest legitimate evaluation
         # request. 0 is unlimited.
         # maxRequestBytes: 33554432
+        # Requests one WebSocket connection may queue for one mini-protocol
+        # while its worker is busy, by count and by total bytes. A connection
+        # over either bound is closed (status 1008). A request that finds
+        # none waiting is always queued, so one request larger than
+        # maxQueuedBytes is bounded only by maxRequestBytes. 0, the default,
+        # is unlimited.
+        # maxQueuedRequests: 0
+        # maxQueuedBytes: 0
 
 # Shared optional TLS default for every selected plugins.api.* provider
 # (Blockfrost, Kupo, Mesh, UTxO RPC, MCP, Ogmios). Each field resolves independently:

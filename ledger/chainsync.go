@@ -205,6 +205,11 @@ const (
 	rollbackLoopThreshold = 2               // number of rollbacks to same slot before breaking loop
 	rollbackLoopWindow    = 5 * time.Minute // time window for rollback loop detection
 	maxRollbackHistory    = 64              // cap on retained rollback records
+	// Cap on distinct points tracked for loop counting, across all
+	// connections. A peer can present unbounded distinct rollback points
+	// inside the window, and every new rollback scans this map under
+	// rollbackHistoryMu.
+	maxRollbackCounts = 4 * maxRollbackHistory
 
 	// chainsyncResyncCoalesceWindow is how long repeated resync requests for
 	// one connection are treated as the same divergence episode.
@@ -3722,10 +3727,62 @@ func (ls *LedgerState) recordRollback(
 	}
 	record := addRollbackOccurrence(ls.rollbackCounts[key], now)
 	ls.rollbackCounts[key] = record
+	for len(ls.rollbackCounts) > maxRollbackCounts {
+		evictOldestRollbackCount(ls.rollbackCounts, key)
+	}
 	if record.second.IsZero() {
 		return 1
 	}
 	return 2
+}
+
+// evictOldestRollbackCount deletes the oldest entry, by latest occurrence,
+// of the connection holding the most entries, never the entry named by keep.
+// Choosing the victim from the largest connection stops one peer that
+// presents many distinct points from flushing other peers' loop counts.
+// Single-occurrence entries go first: evicting an entry that has reached
+// the loop threshold would let a peer reset its own loop count by
+// presenting other distinct points. When every candidate has reached the
+// threshold the oldest still goes, so the map stays bounded.
+func evictOldestRollbackCount(
+	counts map[rollbackCountKey]rollbackCountRecord,
+	keep rollbackCountKey,
+) {
+	perConn := make(map[string]int)
+	for key := range counts {
+		if key != keep {
+			perConn[key.connKey]++
+		}
+	}
+	victimConn := keep.connKey
+	for connKey, n := range perConn {
+		if n > perConn[victimConn] {
+			victimConn = connKey
+		}
+	}
+	var oldestKey rollbackCountKey
+	var oldest time.Time
+	found, foundSingle := false, false
+	for key, record := range counts {
+		if key == keep || key.connKey != victimConn {
+			continue
+		}
+		single := record.second.IsZero()
+		latest := record.first
+		if !single {
+			latest = record.second
+		}
+		if foundSingle && !single {
+			continue
+		}
+		if !found || (single && !foundSingle) || latest.Before(oldest) {
+			oldestKey, oldest = key, latest
+			found, foundSingle = true, single
+		}
+	}
+	if found {
+		delete(counts, oldestKey)
+	}
 }
 
 func addRollbackOccurrence(

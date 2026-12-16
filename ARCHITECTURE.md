@@ -712,7 +712,10 @@ input. The Ogmios transport gives each WebSocket connection its own protocol
 session and each HTTP POST a fresh session. A connection answers each
 mini-protocol's requests in order and different mini-protocols' requests
 independently, so a request that waits, such as an acquired mempool snapshot
-awaiting a change, does not stall the connection's other protocols. A session
+awaiting a change, does not stall the connection's other protocols. The
+reader never blocks on a busy protocol, so its queue is unbounded unless an
+operator sets a per-protocol count or byte bound, which closes a connection
+that exceeds it. A session
 holds its own mempool snapshot, chain cursor and acquired ledger state, so chain
 sync and ledger state acquisition are not served over HTTP, where the session
 ends with the response. The cursor serves a block only once the ledger has

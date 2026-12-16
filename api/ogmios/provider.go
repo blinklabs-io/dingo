@@ -36,6 +36,15 @@ type ProviderConfig struct {
 	// message. The default is DefaultMaxRequestBytes, zero is unlimited and a
 	// negative value is rejected.
 	MaxRequestBytes int64 `yaml:"maxRequestBytes"`
+	// MaxQueuedRequests and MaxQueuedBytes bound the requests a WebSocket
+	// connection holds for one mini-protocol while that protocol's worker is
+	// busy, by count and by total size. A connection that exceeds either
+	// bound is closed with status 1008. A request that finds none waiting is
+	// always held, so a single request larger than MaxQueuedBytes is bounded
+	// only by MaxRequestBytes. Zero, the default, is unlimited and a negative
+	// value is rejected.
+	MaxQueuedRequests int   `yaml:"maxQueuedRequests"`
+	MaxQueuedBytes    int64 `yaml:"maxQueuedBytes"`
 }
 
 // DefaultMaxRequestBytes is the default request bound: 32 MiB. The largest
@@ -98,6 +107,16 @@ func RegisterProvider(host *plugin.Host) error {
 					"ogmios: plugins.api.ogmios.config.maxRequestBytes must not be negative",
 				)
 			}
+			if cfg.MaxQueuedRequests < 0 {
+				return nil, nil, errors.New(
+					"ogmios: plugins.api.ogmios.config.maxQueuedRequests must not be negative",
+				)
+			}
+			if cfg.MaxQueuedBytes < 0 {
+				return nil, nil, errors.New(
+					"ogmios: plugins.api.ogmios.config.maxQueuedBytes must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.ogmios.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("ogmios: %w", err)
@@ -110,9 +129,11 @@ func RegisterProvider(host *plugin.Host) error {
 					deps.Host,
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
-				tls:             tls,
-				origins:         deps.CORSAllowedOrigins,
-				maxRequestBytes: cfg.MaxRequestBytes,
+				tls:               tls,
+				origins:           deps.CORSAllowedOrigins,
+				maxRequestBytes:   cfg.MaxRequestBytes,
+				maxQueuedRequests: cfg.MaxQueuedRequests,
+				maxQueuedBytes:    cfg.MaxQueuedBytes,
 				newSession: newSessionFactory(
 					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
 					deps.MempoolMonitor,

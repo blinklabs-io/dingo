@@ -82,3 +82,14 @@ func (s *Set) ValidateCheckpointForTest(
 ) (ocommon.Point, error) {
 	return s.validateCheckpoint(ctx, cp)
 }
+
+// StoreKeysForTest returns the key of every row the set's store holds, in key
+// order.
+func (s *Set) StoreKeysForTest() ([]string, error) {
+	var keys []string
+	err := s.store.Keys(nil, func(k []byte) error {
+		keys = append(keys, string(k))
+		return nil
+	})
+	return keys, err
+}

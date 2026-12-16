@@ -37,6 +37,13 @@ func (chainDB) BlockByHash(_ context.Context, h []byte) (models.Block, error) {
 	return models.Block{}, models.ErrBlockNotFound
 }
 
+func (d chainDB) RetainedBlockByHash(
+	ctx context.Context,
+	h []byte,
+) (models.Block, error) {
+	return d.BlockByHash(ctx, h)
+}
+
 func (chainDB) BlockByNumber(
 	_ context.Context,
 	n uint64,
@@ -129,6 +136,13 @@ func (d ebbChainDB) BlockByHash(
 		return ebbBlock, nil
 	}
 	return d.chainDB.BlockByHash(ctx, h)
+}
+
+func (d ebbChainDB) RetainedBlockByHash(
+	ctx context.Context,
+	h []byte,
+) (models.Block, error) {
+	return d.BlockByHash(ctx, h)
 }
 
 func (d ebbChainDB) IsCanonicalBlock(

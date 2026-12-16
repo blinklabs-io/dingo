@@ -6590,9 +6590,31 @@ the same reason the per-table `Find*From` methods extend a page: a single tx
 can write rows of more than one kind (e.g. a create and a registration), and
 cutting between them would silently drop the remainder. `end_block_hash` is
 resolved to a block number via the handler's configured block-hash resolver
-(`node.go` wires `database.BlockByHash`), not by scanning the fetched event
+(`node_components.go` wires `RetainedBlockByHash` and `IsCanonicalBlock`,
+so a hash resolves only while its block is canonical and without reading a
+block body history expiry may have removed), not by scanning the fetched event
 rows, so the boundary is honored even when the target block carries no
-Midnight events of its own. Both `utxo_capacity` and `tx_capacity` default to
+Midnight events of its own. The same resolver checks a `start_position` that
+carries a `block_hash`: the `Find*From` methods page by
+`(block_number, tx_index)` alone, so a cursor from a block a rollback
+replaced at the same height would skip the replacement's earlier events. The
+handler reads the IndexerDB tip (`indexer_tip` sync state, written in the
+same transaction as the rows it covers) in the read transaction that serves the
+four reads, then releases the transaction and resolves, after the reads, both
+that tip and the cursor's hash. It fails the request with `FailedPrecondition`
+when the cursor hash is not found or resolves to a different block number, or
+when the snapshot's tip is no longer canonical: every row the snapshot holds is
+an ancestor of that tip, so a tip still canonical means the rows are on the
+current chain, while a same-height A to B to A reorg leaves the cursor block
+canonical again but the tip (and the rows) on the replaced chain. The same tip
+check covers `end_block_hash`. Resolving after the reads means a rollback that
+lands during the request cannot be missed, since the IndexerDB applies a
+rollback only after the chain has. The resolver reads the IndexerDB tip
+through the same connection pool, so the handler releases its read transaction
+before calling it.
+Without a configured resolver, a request that sets `end_block_hash` or a
+`start_position` `block_hash` fails with `FailedPrecondition` instead of
+trusting an unchecked hash. Both `utxo_capacity` and `tx_capacity` default to
 a bounded page size when omitted (proto3 zero value) and are clamped to a
 maximum, rather than being forwarded to the store as an unbounded scan.
 
@@ -7702,6 +7724,19 @@ the connection between batches. Cancelling the caller's context stops the prune
 before its next batch; the predicate is monotone in epoch and every batch is
 idempotent, so an interrupted prune is completed at the next boundary. Inside a
 caller-supplied transaction the prune is a single statement.
+
+With the live UTxO set the ledger stages the reward prune, and a staged batch
+applies under `utxoSetApplyMu`, which header verification reads pool stake
+under. So `DeleteRewardStateBeforeEpoch` with no transaction first has the set
+delete the `I`, `U` and `Z` rows of every epoch below the cutoff
+(`PruneRewardRowsBefore`), one epoch prefix at a time in store transactions of
+their own, holding no ledger lock; block application and header reads run
+between them. The staged prune that follows lists the prefixes again when it
+applies, finds them empty, and drops the marks and closed spans. Rows a batch
+writes below the cutoff in between are deleted by that prune. A read of an
+epoch below the cutoff can see it partly deleted until the prune finishes.
+Cancelling the context stops the delete before its next prefix and skips the
+staged prune; the next boundary finishes both.
 
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
@@ -8838,7 +8873,10 @@ blob store; no SQL transaction is acquired. Callers needing coordinated
 SQL/blob state still use the explicit coordinated snapshot helpers. The
 wrapper checks cancellation before opening and around the read, normalizes a
 nil context, and keeps `Txn.Do` for panic conversion, cleanup errors, and
-blob-store lifetime release.
+blob-store lifetime release. `RetainedBlockByHash` is the same lookup without
+the body read: a block whose body history expiry removed is returned from its
+retained metadata with an empty `Cbor`. `IsCanonicalBlock` uses it, so a
+canonical block stays canonical after its body expires.
 
 Persistent `Chain.HoldsPoint` reads that metadata ID and its active `bi` point
 from one blob-only snapshot. Both slot and hash must match, and the ID must
