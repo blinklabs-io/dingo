@@ -20,12 +20,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +33,7 @@ import (
 // engine, migrated through the whole registry.
 func newAssetIntegrationStore(t *testing.T, engine string) *Store {
 	t.Helper()
-	name := fmt.Sprintf("assets_%d", time.Now().UnixNano())
+	name := testutil.UniqueName("assets")
 	var (
 		driver, dsn string
 		dialect     Dialect
