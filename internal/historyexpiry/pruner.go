@@ -268,8 +268,9 @@ func (p *Pruner) loadHeld() ([]database.HeldBlock, bool) {
 // recheckHeld expires each held block whose payloads are no longer in use and
 // returns the blocks that stay held. A block that is already expired, or that
 // a rollback removed, needs no further expiry. Each expiry spends one unit of
-// budget, and the blocks left when it runs out stay held for the next round
-// with capped true. It returns ok false when the round must end.
+// budget. When a block is due with none left, it and the blocks after it stay
+// held for the next round and capped is true. It returns ok false when the
+// round must end.
 func (p *Pruner) recheckHeld(
 	ctx context.Context,
 	held []database.HeldBlock,
@@ -278,9 +279,6 @@ func (p *Pruner) recheckHeld(
 	for i, block := range held {
 		if ctx.Err() != nil {
 			return append(kept, held[i:]...), false, false
-		}
-		if *budget == 0 {
-			return append(kept, held[i:]...), false, true
 		}
 		inUse, err := p.config.Held(ctx, block.Slot, block.Hash)
 		if err != nil {
@@ -295,6 +293,9 @@ func (p *Pruner) recheckHeld(
 		if inUse {
 			kept = append(kept, block)
 			continue
+		}
+		if *budget == 0 {
+			return append(kept, held[i:]...), false, true
 		}
 		*budget--
 		err = p.pruneBlock(ctx, &database.BlobBlockResult{

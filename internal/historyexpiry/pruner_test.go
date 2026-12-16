@@ -1083,3 +1083,61 @@ func TestPrunerRoundSchedulesNextRound(t *testing.T) {
 	assert.Equal(t, time.Millisecond, pruner.round(context.Background()),
 		"the backlog pause never exceeds the frequency")
 }
+
+// A held block still in use after the budget ran out is no reason for an
+// early round: only a block that would be expired is.
+func TestPrunerHeldInUseAfterBudgetIsNotBacklog(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	freed := insertTestBlock(t, db, 1, 0x01)
+	stillHeld := insertTestBlock(t, db, 2, 0x02)
+	require.NoError(t, db.SetHistoryExpiryHeld([]database.HeldBlock{
+		{Slot: 1, Hash: freed},
+		{Slot: 2, Hash: stillHeld},
+	}))
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryCursorKey, "3", nil,
+	))
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Held: func(_ context.Context, slot uint64, _ []byte) (bool, error) {
+			return slot == 2, nil
+		},
+	})
+	pruner.roundLimit = 1
+
+	assert.False(t, pruner.prune(context.Background()))
+	assert.True(t, blockIsExpired(t, db, 1, freed))
+	assert.False(t, blockIsExpired(t, db, 2, stillHeld))
+}
+
+// Blocks that already expired do not move the cursor, so a bounded round
+// rescans the ones after the last block it expired; every round still expires
+// up to its bound, so the backlog drains.
+func TestPrunerBoundedRoundsPassExpiredBlocks(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hashes := make(map[uint64][]byte)
+	for slot := uint64(1); slot <= 6; slot++ {
+		hashes[slot] = insertTestBlock(t, db, slot, byte(slot))
+	}
+	for _, slot := range []uint64{2, 3} {
+		_, _, err := db.PruneBlock(context.Background(), slot, hashes[slot])
+		require.NoError(t, err)
+	}
+	pruner := newTestPruner(db, 20, 5)
+	pruner.roundLimit = 1
+
+	rounds := 0
+	for pruner.prune(context.Background()) {
+		rounds++
+		require.Less(t, rounds, 10, "the backlog must drain")
+	}
+	for slot := uint64(1); slot <= 6; slot++ {
+		assert.True(t, blockIsExpired(t, db, slot, hashes[slot]), slot)
+	}
+	assert.Equal(t, 3, rounds,
+		"blocks 1, 4 and 5 each end a round at the bound; 6 ends the last")
+}
