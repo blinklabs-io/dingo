@@ -1016,9 +1016,10 @@ certificates. With `-r`, Leios nodes forge endorser blocks, vote and build
 certificates, but the Musashi genesis sets the announcement, vote and
 diffusion periods to 1000, 4000 and 7000 slots, so a certificate cannot enter
 a ranking block until 12000 slots after its announcement. Ranking-block
-snapshots of the mempool are empty meanwhile, so no pumped transaction is
-included in a block during a short Leios run, and the pump then keeps every
-lane on the first node, whose mempool chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
+snapshots of the mempool are mostly empty meanwhile, so a short Leios run
+includes few or no pumped transactions in blocks (see the Transactions table of
+`pqcompare`). The pump then keeps every lane on the first node, whose mempool
+chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
 support at most three pools. The Dijkstra genesis is the Musashi one the Docker
 Leios scenario uses.
 
