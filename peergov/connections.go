@@ -899,10 +899,16 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 	}
 	now := time.Now()
 
+	// Topology names are resolved only at load, so a name that now resolves
+	// to the connecting address is matched here, before taking the lock.
+	reresolved := p.topologyNamesResolvingTo(address, normalized)
+
 	var selectionEvents []pendingEvent
 	var closes []deferredClose
 	p.mu.Lock()
-	peerIdx, topologyGroupID := p.resolveInboundIdentity(address, normalized)
+	peerIdx, topologyGroupID := p.resolveInboundIdentityRebound(
+		address, normalized, reresolved,
+	)
 	history, hasHistory := p.inboundFlapHistory[normalized]
 	if hasHistory && !now.Before(history.expiresAt) {
 		delete(p.inboundFlapHistory, normalized)

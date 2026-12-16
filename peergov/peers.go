@@ -22,8 +22,10 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
@@ -994,12 +996,26 @@ func addressHost(address string) string {
 func (p *PeerGovernor) resolveInboundIdentity(
 	remoteAddr, normalizedRemoteAddr string,
 ) (idx int, topologyGroupID string) {
+	return p.resolveInboundIdentityRebound(
+		remoteAddr, normalizedRemoteAddr, nil,
+	)
+}
+
+// resolveInboundIdentityRebound is resolveInboundIdentity that also matches a
+// topology peer whose configured Address appears in rebound, the names
+// topologyNamesResolvingTo found to resolve to the remote address now.
+func (p *PeerGovernor) resolveInboundIdentityRebound(
+	remoteAddr, normalizedRemoteAddr string,
+	rebound map[string]struct{},
+) (idx int, topologyGroupID string) {
 	for i, peer := range p.peers {
 		if peer == nil {
 			continue
 		}
+		_, isRebound := rebound[peer.Address]
 		if peer.Address == remoteAddr ||
-			peer.NormalizedAddress == normalizedRemoteAddr {
+			peer.NormalizedAddress == normalizedRemoteAddr ||
+			(isRebound && p.isTopologyPeer(peer.Source)) {
 			if p.isTopologyPeer(peer.Source) {
 				return i, peer.GroupID
 			}
@@ -1007,6 +1023,84 @@ func (p *PeerGovernor) resolveInboundIdentity(
 		}
 	}
 	return -1, ""
+}
+
+// topologyNamesResolvingTo returns the Address of each topology peer that is
+// configured by DNS name on the remote port and whose name now resolves to the
+// remote IP, though its load-time resolution did not match. The match is as
+// exact as a static one: same IP and same port. Lookups run concurrently
+// under one dialDNSResolveTimeout and never under p.mu.
+func (p *PeerGovernor) topologyNamesResolvingTo(
+	remoteAddr, normalizedRemoteAddr string,
+) map[string]struct{} {
+	_, remotePort, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return nil
+	}
+	type candidate struct{ address, host string }
+	var candidates []candidate
+	seen := make(map[string]struct{})
+	p.mu.Lock()
+	for _, peer := range p.peers {
+		if peer == nil || !p.isTopologyPeer(peer.Source) ||
+			peer.Address == remoteAddr ||
+			peer.NormalizedAddress == normalizedRemoteAddr {
+			continue
+		}
+		host, port, err := net.SplitHostPort(peer.Address)
+		if err != nil || port != remotePort {
+			continue
+		}
+		if _, _, isIP := parseIPLiteral(host); isIP {
+			continue
+		}
+		if _, dup := seen[peer.Address]; dup {
+			continue
+		}
+		seen[peer.Address] = struct{}{}
+		candidates = append(candidates, candidate{peer.Address, host})
+	}
+	p.mu.Unlock()
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		dialDNSResolveTimeout,
+	)
+	defer cancel()
+	matches := make([]bool, len(candidates))
+	var wg sync.WaitGroup
+	for i, c := range candidates {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ips, err := lookupIPAddr(ctx, c.host)
+			if err != nil {
+				return
+			}
+			for _, ip := range ips {
+				if connmanager.NormalizePeerAddr(
+					net.JoinHostPort(ip.String(), remotePort),
+				) == normalizedRemoteAddr {
+					matches[i] = true
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	var rebound map[string]struct{}
+	for i, c := range candidates {
+		if matches[i] {
+			if rebound == nil {
+				rebound = make(map[string]struct{})
+			}
+			rebound[c.address] = struct{}{}
+		}
+	}
+	return rebound
 }
 
 func (p *PeerGovernor) peerIndexByConnId(connId ouroboros.ConnectionId) int {

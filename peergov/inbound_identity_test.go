@@ -577,3 +577,53 @@ func TestStalePortDenialDoesNotDenyUnrelatedPeerOnSharedHost(t *testing.T) {
 	assert.True(t, pg.IsChainSelectionEligible(bad))
 	assert.True(t, pg.IsChainSelectionEligible(unrelated))
 }
+
+// A topology peer configured by DNS name is resolved once at load. When the
+// name later resolves to a different address, an inbound connection from that
+// address must still be attributed to the topology peer, not recorded as an
+// unsolicited inbound peer that chain selection ignores.
+//
+// Not t.Parallel: usePeerDNS replaces the process-wide net.DefaultResolver.
+func TestInboundFromReresolvedTopologyNameKeepsTopologyIdentity(t *testing.T) {
+	const name = "relay.topology.test:3001"
+	tests := []struct {
+		name      string
+		resolveTo string
+		remote    string
+		matched   bool
+	}{
+		{"name now resolves to the connecting address", "44.0.0.2", "44.0.0.2:3001", true},
+		{"name resolves elsewhere", "44.0.0.3", "44.0.0.2:3001", false},
+		{"port differs from the configured port", "44.0.0.2", "44.0.0.2:51000", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dns := usePeerDNS(t)
+			dns.setAddresses("relay.topology.test", net.ParseIP(tc.resolveTo))
+			pg := newInboundIdentityGovernor(t)
+			// Resolved to 44.0.0.1 when the topology was loaded.
+			seedTopologyPeer(
+				pg, name, "44.0.0.1:3001",
+				"local-root-0", PeerSourceTopologyLocalRoot,
+			)
+
+			pg.handleInboundConnectionEvent(inboundArrival(t, tc.remote))
+
+			peers := pg.GetPeers()
+			if !tc.matched {
+				require.Len(t, peers, 2)
+				assert.EqualValues(t, PeerSourceInboundConn, peers[1].Source)
+				assert.Empty(t, peers[0].InboundTopologyMatch)
+				return
+			}
+			require.Len(t, peers, 1,
+				"the inbound must not create a second, inbound-only peer")
+			assert.EqualValues(t, PeerSourceTopologyLocalRoot, peers[0].Source)
+			assert.Equal(t, "local-root-0", peers[0].InboundTopologyMatch)
+			assert.False(t, peers[0].InboundConnectedAt.IsZero())
+			assert.True(t, chainSelectionEligible(
+				peers[0].Source, &PeerConnection{IsClient: true},
+			))
+		})
+	}
+}
