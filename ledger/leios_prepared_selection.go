@@ -327,6 +327,12 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 			validatePrepared := func(token forging.PreparedLeiosTransaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error) {
 				validated = nil
 				if !seeded {
+					if consumed == nil || created == nil {
+						fault = errors.New(
+							"leios selection overlays must be non-nil",
+						)
+						return nil, fault
+					}
 					maps.Copy(consumed, closureConsumed)
 					maps.Copy(created, closureCreated)
 					seeded = true

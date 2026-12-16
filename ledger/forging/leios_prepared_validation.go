@@ -42,7 +42,10 @@ type LeiosValidationReceipt interface {
 // caller carries that closure in the context (WithLeiosCertifiedClosure): the
 // provider applies the closure transactions its ledger state does not already
 // hold, as the announcing block does, before selecting, and binds the receipt
-// to the closure.
+// to the closure. The provider seeds the closure's UTxO effects into the
+// caller's consumed and created maps on the first validation, so the caller
+// must pass non-nil maps and reuse the same maps for every validation of the
+// session.
 type PreparedLeiosSelectionProvider interface {
 	WithPreparedLeiosSelection(context.Context, []byte, uint64, func(
 		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
@@ -62,7 +65,10 @@ type PreparedLeiosTransaction interface {
 // ParallelLeiosSelectionProvider separates pure decoding from ordered ledger
 // work. prepare may be called by concurrent workers; every other callback must
 // be called serially, and admit accepts only the last successfully validated
-// token. Providers reject tokens they did not prepare themselves.
+// token. Providers reject tokens they did not prepare themselves. As with
+// PreparedLeiosSelectionProvider, the certified closure in the context seeds
+// the caller's consumed and created maps on the first validation: they must be
+// non-nil and the same maps for every validation of the session.
 type ParallelLeiosSelectionProvider interface {
 	WithParallelLeiosSelection(context.Context, []byte, uint64, func(
 		prepare func([]byte) (PreparedLeiosTransaction, error),

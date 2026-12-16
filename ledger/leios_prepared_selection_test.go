@@ -999,7 +999,7 @@ func TestPreparedLeiosReceiptUnderClosureNeverExceedsFullValidation(
 	}
 	full := func(txs ...[]byte) error {
 		return f.ls.ValidateLeiosEndorserBlockTransactions(
-			t.Context(), header, f.originHash, txs,
+			withClosure, header, f.originHash, txs,
 		)
 	}
 	for name, txs := range map[string][][]byte{
@@ -1023,8 +1023,13 @@ func TestPreparedLeiosReceiptUnderClosureNeverExceedsFullValidation(
 	} {
 		require.False(t, reuse(txs...))
 	}
-	// Full validation at the parent state rejects two transactions spending
-	// one input, whichever closure the header certifies.
+	// Full validation on the closure-applied state rejects the conflict alone
+	// and two transactions spending one input.
+	require.ErrorIs(
+		t,
+		full(conflictRaw),
+		ErrInvalidLeiosEndorserBlockTransactions,
+	)
 	require.ErrorIs(
 		t,
 		full(closureRaw, conflictRaw),
