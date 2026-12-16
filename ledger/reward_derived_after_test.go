@@ -56,10 +56,80 @@ func randomRewardChange(rng *rand.Rand) RewardDerivedChange {
 	}
 }
 
+// Paging through a transaction's batch reads each staged change once: the
+// pages after the first read only the changes staged since the page before.
+// Staged changes are only ever appended to, so the test rewrites one the index
+// has already read; a page that scanned the staged changes again would return
+// the rewritten output, where one that reads each once returns the original.
+func TestRewardAccountsAfterReadsEachStagedChangeOnce(t *testing.T) {
+	t.Parallel()
+	var committedRows []*models.RewardAccountOutput
+	for i := 1; i <= 20; i++ {
+		committedRows = append(committedRows, pagedRewardRow(i, 1))
+	}
+	committed := committedRewardRows{rows: committedRows}
+	ahead := RewardDerivedChange{Kind: RewardDerivedAccounts, Epoch: 6}
+	for i := 30; i < 40; i++ {
+		ahead.Accounts = append(ahead.Accounts, pagedRewardRow(i, 5))
+	}
+	ownTxn := &overlayTxn{}
+	own := &utxoSetBatch{
+		txn: ownTxn, seq: 2, rewardDerived: []RewardDerivedChange{ahead},
+	}
+	ls := overlayLedger(&utxoSetBatch{
+		rewardDerived: []RewardDerivedChange{{
+			Kind: RewardDerivedAccounts, Epoch: 6,
+			Accounts: []*models.RewardAccountOutput{pagedRewardRow(25, 7)},
+		}},
+	})
+	ls.utxoSetBatches[ownTxn] = own
+
+	amounts := map[byte]uint64{}
+	var after *models.RewardAccountOutput
+	for page := 0; ; page++ {
+		require.Less(t, page, 40, "paging does not end")
+		out, err := ls.rewardAccountsAfter(committed, ownTxn, 6, after, 4)
+		require.NoError(t, err)
+		if len(out) == 0 {
+			break
+		}
+		fix := RewardDerivedChange{Kind: RewardDerivedAccounts, Epoch: 6}
+		for _, o := range out {
+			_, dup := amounts[o.StakingKey[0]]
+			require.False(t, dup, "output %d returned twice", o.StakingKey[0])
+			amounts[o.StakingKey[0]] = uint64(o.Amount)
+			c := cloneRewardOutput(o)
+			c.Amount++
+			fix.Accounts = append(fix.Accounts, &c)
+		}
+		own.rewardDerived = append(own.rewardDerived, fix)
+		after = out[len(out)-1]
+		if page == 0 {
+			own.rewardDerived[0].Accounts[0] = pagedRewardRow(30, 999)
+			// Control: a scan of every staged change sees the rewrite.
+			st := rewardDerivedStagedOf([]epochStateOps{epochStateOpsOf(own)})
+			scan, err := rewardDerivedView{r: committed, st: st}.accountsAfter(
+				6, after, 100,
+			)
+			require.NoError(t, err)
+			i := slices.IndexFunc(scan, func(o *models.RewardAccountOutput) bool {
+				return o.StakingKey[0] == 30
+			})
+			require.GreaterOrEqual(t, i, 0)
+			require.Equal(t, uint64(999), uint64(scan[i].Amount))
+		}
+	}
+	require.Len(t, amounts, 31)
+	require.Equal(t, uint64(7), amounts[25])
+	require.Equal(t, uint64(5), amounts[30],
+		"a page read the staged output the first page had already indexed")
+}
+
 // The staged output index returns, page for page, what the view's scan of
 // every staged change returns, over staged changes in several batches, a
-// staged rollback, a clear of the epoch, keys repeated across changes and
-// corrections staged between pages the way a recheck saves them.
+// staged rollback, a clear of the epoch, keys repeated across changes,
+// corrections staged between pages the way a recheck saves them, a batch that
+// appears between pages and a read of another epoch between pages.
 func TestRewardAfterIndexMatchesViewScan(t *testing.T) {
 	t.Parallel()
 	for seed := range uint64(300) {
@@ -166,6 +236,14 @@ func TestRewardAfterIndexMatchesViewScan(t *testing.T) {
 				case 1:
 					own.rewardDerived = append(own.rewardDerived,
 						RewardDerivedChange{Kind: RewardDerivedReplace, Epoch: 6})
+				case 5:
+					// A batch committed after the last page appears.
+					batches = append(batches, &utxoSetBatch{
+						rewardDerived: []RewardDerivedChange{randomRewardChange(rng)},
+					})
+				case 6:
+					// A read of another epoch between pages.
+					x.advance(8, nil, batches, opsOf())
 				}
 				grown.rewardDerived = append(grown.rewardDerived, fix)
 			}

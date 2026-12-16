@@ -16,9 +16,7 @@ package ledger_test
 
 import (
 	"bytes"
-	"encoding/binary"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
@@ -480,85 +478,4 @@ func TestRewardAccountOutputPagesInsideAStagedRollback(t *testing.T) {
 			}
 		}
 	})
-}
-
-// pageRewardOutputsWithStaged pages an epoch's committed account outputs,
-// saving a correction for each page as the round recheck does, inside a
-// transaction that stages a rollback and bulk outputs of another epoch. It
-// returns the time the paging took.
-func pageRewardOutputsWithStaged(t *testing.T, bulk int) time.Duration {
-	t.Helper()
-	h := newRewardOutputHarness(t, nil)
-	const epoch = uint64(11)
-	const committed = 400
-	boundary := h.round(epoch).BoundarySlot
-	keyOf := func(i int) models.StakeCredentialRef {
-		key := make([]byte, 28)
-		binary.BigEndian.PutUint32(key, uint32(i))
-		return models.NewStakeCredentialRef(0, key)
-	}
-	var stored []*models.RewardAccountOutput
-	for i := range committed {
-		stored = append(stored, h.output(keyOf(i), epoch, 1, h.base, boundary))
-	}
-	h.write(t, func(ldb ledgerdb.LedgerDB, txn ledgerdb.Txn) {
-		require.NoError(t, ldb.SaveRewardAccountOutputs(stored, txn))
-	})
-	var elapsed time.Duration
-	h.scenario.RewardViewsInsideRollback(h.deleg, h.start, func(
-		ldb ledgerdb.LedgerDB, txn ledgerdb.Txn,
-	) {
-		var other []*models.RewardAccountOutput
-		for i := range bulk {
-			other = append(other, h.output(
-				keyOf(committed+i), epoch+1, 1, h.base, boundary,
-			))
-		}
-		require.NoError(t, ldb.SaveRewardAccountOutputs(other, txn))
-
-		start := time.Now()
-		var after *models.RewardAccountOutput
-		seen := 0
-		for {
-			page, err := ldb.GetRewardAccountOutputsAfter(epoch, after, 2, txn)
-			require.NoError(t, err)
-			if len(page) == 0 {
-				break
-			}
-			seen += len(page)
-			corrections := make([]*models.RewardAccountOutput, len(page))
-			for i, o := range page {
-				c := *o
-				c.Amount++
-				corrections[i] = &c
-			}
-			require.NoError(t, ldb.SaveRewardAccountOutputs(corrections, txn))
-			after = page[len(page)-1]
-		}
-		elapsed = time.Since(start)
-		require.Equal(t, committed, seen)
-	})
-	return elapsed
-}
-
-// Paging an epoch of outputs must not revisit every staged output on every
-// page: the staged outputs of another epoch, and the corrections the pages
-// before have saved, cost the paging the same as if they were not there. The
-// control pages the same committed rows with none staged, in the same
-// process; an output visited on every page makes the paging with them
-// several times slower, not slightly.
-func TestRewardAccountOutputPagingDoesNotRescanStagedOutputs(t *testing.T) {
-	t.Parallel()
-	// Control and loaded runs alternate and the fastest of each stands for
-	// it, so that load from other tests falls on both and one slow run does
-	// not decide the comparison.
-	control := pageRewardOutputsWithStaged(t, 0)
-	loaded := pageRewardOutputsWithStaged(t, 200_000)
-	for range 4 {
-		control = min(control, pageRewardOutputsWithStaged(t, 0))
-		loaded = min(loaded, pageRewardOutputsWithStaged(t, 200_000))
-	}
-	require.Less(t, float64(loaded), 4*float64(control),
-		"paging with 200000 staged outputs took %s, %s without",
-		loaded, control)
 }
