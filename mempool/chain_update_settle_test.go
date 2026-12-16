@@ -315,7 +315,7 @@ func TestChainUpdateWorkerRetriesValidationSupersededOnSettle(t *testing.T) {
 			func() error {
 				attempts <- struct{}{}
 				if calls.Add(1) == 1 {
-					return fmt.Errorf("rebuild: %w", ErrValidationSuperseded)
+					return fmt.Errorf("rebuild: %w", supersededErr{})
 				}
 				return nil
 			},

@@ -427,7 +427,7 @@ func TestChainUpdateLogsSupersededValidationAsDeferred(t *testing.T) {
 	t.Parallel()
 	logs := &lockedBuffer{}
 	v := &changingSessionValidator{}
-	v.sessionErr = fmt.Errorf("validate: %w", ErrValidationSuperseded)
+	v.sessionErr = fmt.Errorf("validate: %w", supersededErr{})
 	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger: slog.New(slog.NewTextHandler(
 			logs, &slog.HandlerOptions{Level: slog.LevelDebug},

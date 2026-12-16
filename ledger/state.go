@@ -57,7 +57,6 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
-	dingomempool "github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/utxoref"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -15930,10 +15929,20 @@ var ErrLeiosValidationParentUnavailable = errors.New(
 	"leios announcement parent is not the current ledger tip",
 )
 
-var ErrLeiosValidationParentSuperseded = fmt.Errorf(
-	"%w: leios announcing parent is no longer the current ledger tip",
-	dingomempool.ErrValidationSuperseded,
-)
+var ErrLeiosValidationParentSuperseded error = validationSupersededError{
+	msg: "leios announcing parent is no longer the current ledger tip",
+}
+
+// validationSupersededError is a transient validation failure caused by the
+// ledger advancing past the state the validation read. Callers recognise it by
+// the ValidationSuperseded method, so the mempool can retry without importing
+// this package.
+type validationSupersededError struct{ msg string }
+
+func (e validationSupersededError) Error() string { return e.msg }
+
+// ValidationSuperseded reports that the failure is transient.
+func (validationSupersededError) ValidationSuperseded() bool { return true }
 
 // ErrInvalidLeiosEndorserBlockTransactions marks a deterministic transaction
 // verdict for an endorser block. Other validation errors describe local state

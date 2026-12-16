@@ -1830,7 +1830,7 @@ func (m *Mempool) rebuildAfterChainUpdate(ctx context.Context) error {
 func isLedgerSupersededError(err error) bool {
 	return errors.Is(err, errValidationSnapshotChanged) ||
 		errors.Is(err, ErrPendingStateMoved) ||
-		errors.Is(err, ErrValidationSuperseded)
+		isValidationSuperseded(err)
 }
 
 func isRetryableRolledBackAdmissionError(err error) bool {
@@ -1940,13 +1940,20 @@ var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
 )
 
-// ErrValidationSuperseded marks a validation failure caused by the ledger
-// advancing past the state the validation read. Errors wrapping it are
-// transient: the mempool retries the rebuild when the ledger settles instead
-// of treating it as a fault.
-var ErrValidationSuperseded = errors.New(
-	"mempool: validation superseded by ledger update",
-)
+// validationSupersededError is implemented by a validator error that means
+// the ledger advanced past the state the validation read. Such an error is
+// transient: the pool retries when the ledger settles instead of treating it
+// as a fault or rejecting a submission. The ledger package implements it
+// without importing the mempool, which its architecture rules forbid.
+type validationSupersededError interface {
+	error
+	ValidationSuperseded() bool
+}
+
+func isValidationSuperseded(err error) bool {
+	var superseded validationSupersededError
+	return errors.As(err, &superseded) && superseded.ValidationSuperseded()
+}
 
 var errValidationSnapshotChanged = errors.New(
 	"mempool: ledger snapshot changed during revalidation",
@@ -2830,7 +2837,8 @@ func (m *Mempool) AddTransaction(
 			return fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
 		}
 		if err := m.reconcileOverlay(ctx, seen); err != nil {
-			if errors.Is(err, errValidationSnapshotChanged) {
+			if errors.Is(err, errValidationSnapshotChanged) ||
+				isValidationSuperseded(err) {
 				return fmt.Errorf(
 					"reconcile pending transactions: %w: %w",
 					ErrPendingStateMoved, err,
@@ -3178,6 +3186,11 @@ func (m *Mempool) addTransactionAttempt(
 		}
 		return nil
 	})
+	if isValidationSuperseded(err) {
+		// The session could not open because the ledger moved; a rebuilt
+		// pool on the settled ledger can admit the transaction.
+		err = fmt.Errorf("%w: %w", ErrPendingStateMoved, err)
+	}
 	return addEvent, evictedEvents, seen, err
 }
 

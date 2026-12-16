@@ -3828,3 +3828,11 @@ func TestAddTransactionCancelledWhileQueuedSkipsValidation(t *testing.T) {
 		"a cancelled caller must not reach validation")
 	require.Empty(t, m.Transactions())
 }
+
+// supersededErr stands in for a validator error that reports the ledger moved
+// past the state it read.
+type supersededErr struct{}
+
+func (supersededErr) Error() string { return "validation superseded" }
+
+func (supersededErr) ValidationSuperseded() bool { return true }
