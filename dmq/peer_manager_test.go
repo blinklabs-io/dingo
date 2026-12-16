@@ -822,3 +822,58 @@ func connectedCount(m *peerManager) int {
 	}
 	return n
 }
+
+// Two names for one server are one outbound peer: the second connection is
+// to a socket already counted, so it must not stand in for another peer.
+func TestPeerManagerCountsOneServerOnceAcrossRootNames(t *testing.T) {
+	t.Parallel()
+	remote, _ := newListeningStack(t, PeerConfig{})
+	real := listenPeer(t, remote).Address()
+	aliasA := Peer{Host: "a.pool.example.com", Port: 3001}
+	aliasB := Peer{Host: "b.pool.example.com", Port: 3001}
+	m, _, _ := managed(t, PeerConfig{
+		MinPeers: 2,
+		Topology: &Topology{PublicRoots: []RootGroup{group(0, aliasA, aliasB)}},
+		dialPlain: func(
+			ctx context.Context, address string,
+		) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", real)
+		},
+	})
+	waitFor(t, "one peer", func() bool { return m.PeerCount() >= 1 })
+	for range 5 {
+		settle(t, m)
+	}
+	assert.Equal(t, 1, m.PeerCount(),
+		"two names for one server count as one outbound peer")
+}
+
+// A ledger peer whose name leads to a server already connected through a
+// topology root is not a further peer, even though the names differ.
+func TestPeerManagerCountsALedgerAliasOfARootOnce(t *testing.T) {
+	t.Parallel()
+	remote, _ := newListeningStack(t, PeerConfig{})
+	real := listenPeer(t, remote).Address()
+	m, _, _ := managed(t, PeerConfig{
+		MinPeers: 2,
+		Topology: &Topology{PublicRoots: []RootGroup{
+			group(0, Peer{Host: "root.pool.example.com", Port: 3001}),
+		}},
+		LedgerPeers: func(context.Context) ([]Peer, error) {
+			return []Peer{{Host: "93.184.216.34", Port: 4001}}, nil
+		},
+		dialPlain: func(
+			ctx context.Context, address string,
+		) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", real)
+		},
+	}, map[string]string{"93.184.216.34:4001": real})
+	waitFor(t, "one peer", func() bool { return m.PeerCount() >= 1 })
+	for range 5 {
+		settle(t, m)
+	}
+	assert.Equal(t, 1, m.PeerCount(),
+		"a ledger name for a connected server is not another peer")
+}
