@@ -51,6 +51,8 @@ func TestAccountDRepDelegationPositionBackfill(t *testing.T) {
 	// its newer delegation to always-abstain (2) is not on its current DRep.
 	// Account 2 is on 3 by certificate 3, account 3 on 2 by certificate 2,
 	// account 4 on 3 with no certificate, and account 5 on a key DRep.
+	// Account 6 has three certificates to 3 in slot 100; certificate 4 is
+	// newest by block and certificate index, and is not the first row.
 	for _, statement := range []string{
 		`INSERT INTO "transaction" (id, hash) VALUES (1, x'01'), (2, x'02')`,
 		`INSERT INTO applied_transaction (tx_id, slot, block_index)
@@ -60,9 +62,10 @@ VALUES (1, 1, 100, 0), (2, 1, 100, 1), (3, 2, 100, 0), (4, 2, 100, 1)`,
 		`INSERT INTO account (id, staking_key, credential_tag, drep_type, active, added_slot)
 VALUES (1, x'01', 0, 3, TRUE, 100), (2, x'02', 0, 3, TRUE, 100),
        (3, x'03', 0, 2, TRUE, 100), (4, x'04', 0, 3, TRUE, 10),
-       (5, x'05', 0, 0, TRUE, 100)`,
+       (5, x'05', 0, 0, TRUE, 100), (6, x'06', 0, 3, TRUE, 100)`,
 		`INSERT INTO vote_delegation (staking_key, credential_tag, drep_type, certificate_id, added_slot)
-VALUES (x'01', 0, 3, 1, 100), (x'01', 0, 2, 4, 100), (x'05', 0, 0, 4, 100)`,
+VALUES (x'01', 0, 3, 1, 100), (x'01', 0, 2, 4, 100), (x'05', 0, 0, 4, 100),
+       (x'06', 0, 3, 2, 100), (x'06', 0, 3, 4, 100), (x'06', 0, 3, 1, 100)`,
 		`INSERT INTO stake_vote_delegation (staking_key, credential_tag, drep_type, certificate_id, added_slot)
 VALUES (x'01', 0, 3, NULL, 50)`,
 		`INSERT INTO stake_vote_registration_delegation (staking_key, credential_tag, drep_type, certificate_id, added_slot)
@@ -102,6 +105,7 @@ FROM account ORDER BY id`)
 		{3, 100, 0, 1},
 		{4, 0, 0, 0},
 		{5, 0, 0, 0},
+		{6, 100, 1, 1},
 	}, got)
 
 }

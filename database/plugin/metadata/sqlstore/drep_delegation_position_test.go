@@ -99,7 +99,7 @@ func requirePredefinedDelegatorOrderMatchesHistory(
 			want := predefinedDelegatorOrderFromHistory(t, store, drepType, order)
 			// Pages of two exercise the offset as well as the order.
 			var got [][]byte
-			for offset := 0; ; offset += 2 {
+			for offset := 0; offset <= len(want); offset += 2 {
 				rows, total, err := store.GetDRepDelegatorStakes(
 					0, nil, &drepType, 2, offset, order, nil,
 				)
@@ -195,4 +195,26 @@ func TestPredefinedDelegatorPositionMatchesDelegationHistory(t *testing.T) {
 	require.NoError(t, store.DeleteCertificatesAfterSlot(250, nil))
 	require.NoError(t, store.RestoreAccountStateAtSlot(250, nil))
 	requirePredefinedDelegatorOrderMatchesHistory(t, store, "rolled back")
+	// The rollback restores the slot-200 state: keys[1] back on
+	// always-abstain and keys[3] registered again.
+	for _, test := range []struct {
+		drepType uint64
+		want     [][]byte
+	}{
+		{
+			models.DrepTypeAlwaysNoConfidence,
+			[][]byte{keys[5], keys[2], keys[0], keys[3]},
+		},
+		{models.DrepTypeAlwaysAbstain, [][]byte{keys[4], keys[1]}},
+	} {
+		rows, _, err := store.GetDRepDelegatorStakes(
+			0, nil, &test.drepType, 10, 0, "asc", nil,
+		)
+		require.NoError(t, err)
+		got := make([][]byte, 0, len(rows))
+		for _, row := range rows {
+			got = append(got, row.StakingKey)
+		}
+		require.Equal(t, test.want, got, "rolled back: drep type %d", test.drepType)
+	}
 }

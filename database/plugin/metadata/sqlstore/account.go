@@ -67,10 +67,12 @@ func (s *Store) CreateAccount(
 					}
 					account.ID = uint(id)
 					account.Active = params.Active.Bool
-					if err := s.refreshDRepDelegationPositions(
-						ctx, db, []models.StakeCredentialRef{ref},
-					); err != nil {
-						return err
+					if isPredefinedDRepType(account.DrepType) {
+						if err := s.refreshDRepDelegationPositions(
+							ctx, db, []models.StakeCredentialRef{ref},
+						); err != nil {
+							return err
+						}
 					}
 					return s.refreshRewardLiveStakeAggregate(
 						ctx, db, ref, account.AddedSlot,
@@ -116,6 +118,9 @@ func (s *Store) ImportAccount(
 						return fmt.Errorf("import account: %w", err)
 					}
 					account.ID = uint(id)
+					if !isPredefinedDRepType(account.DrepType) {
+						return nil
+					}
 					return s.refreshDRepDelegationPositions(
 						ctx, db, []models.StakeCredentialRef{ref},
 					)
