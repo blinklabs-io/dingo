@@ -146,6 +146,48 @@ func startOnFreePort(
 	return srv, addr
 }
 
+// startOnReleasablePort starts a server on a port FreePort drew from below the
+// host's ephemeral range, retrying on a lost race for it, and returns it with
+// the address it bound. Tests that stop or cancel the server and then rebind or
+// probe the same address use it: a port-0 socket from BoundLoopback returns to
+// the pool every process draws outgoing connections and port-0 listeners from
+// once released, and could be taken before the test looks again. The caller
+// owns shutdown.
+func startOnReleasablePort(
+	t *testing.T,
+	ctx context.Context,
+	deps *testDeps,
+	opts ...serverOption,
+) (*Server, string) {
+	t.Helper()
+	var lastErr error
+	for range testutil.BindAttempts {
+		addr := testutil.FreePort(t)
+		attemptOpts := make([]serverOption, 0, len(opts)+1)
+		attemptOpts = append(attemptOpts, opts...)
+		attemptOpts = append(
+			attemptOpts,
+			func(c *ServerConfig) { c.ListenAddress = addr },
+		)
+		srv := newTestServer(t, deps, attemptOpts...)
+		// A failed Start leaves its context monitor parked on the context;
+		// cancelling the attempt's context retires it.
+		attemptCtx, cancel := context.WithCancel(ctx)
+		if err := srv.Start(attemptCtx); err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		t.Cleanup(cancel)
+		return srv, addr
+	}
+	t.Fatalf(
+		"could not bind a free loopback port in %d attempts: %v",
+		testutil.BindAttempts, lastErr,
+	)
+	return nil, ""
+}
+
 // startTestServer starts a server on a free port and stops it when the
 // test ends, returning the base URL.
 func startTestServer(
@@ -252,7 +294,7 @@ func TestServerStopIsIdempotent(t *testing.T) {
 func TestServerGracefulShutdown(t *testing.T) {
 	t.Parallel()
 
-	srv, addr := startOnFreePort(
+	srv, addr := startOnReleasablePort(
 		t, t.Context(), newTestDeps(),
 	)
 
@@ -327,7 +369,7 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	_, addr := startOnFreePort(t, ctx, newTestDeps())
+	_, addr := startOnReleasablePort(t, ctx, newTestDeps())
 
 	cancel()
 

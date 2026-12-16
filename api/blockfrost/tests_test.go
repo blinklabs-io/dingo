@@ -1052,6 +1052,36 @@ func startOnFreePort(
 	return srv, addr
 }
 
+// startOnReleasablePort starts a server on a port FreePort drew from below the
+// host's ephemeral range, retrying on a lost race for it, and returns it with
+// the address it bound. Tests that stop or cancel the server and then rebind or
+// probe the same address use it: a port-0 socket from BoundLoopback returns to
+// the pool every process draws outgoing connections and port-0 listeners from
+// once released, and could be taken before the test looks again. The caller
+// owns shutdown.
+func startOnReleasablePort(
+	t *testing.T,
+	ctx context.Context,
+	cfg BlockfrostConfig,
+) (*Blockfrost, string) {
+	t.Helper()
+	var lastErr error
+	for range testutil.BindAttempts {
+		addr := testutil.FreePort(t)
+		cfg.ListenAddress = addr
+		srv := New(cfg, &mockNode{}, nil)
+		attemptCtx, cancel := context.WithCancel(ctx)
+		lastErr = srv.Start(attemptCtx)
+		if lastErr == nil {
+			t.Cleanup(cancel)
+			return srv, addr
+		}
+		cancel()
+	}
+	t.Fatalf("could not start on a free loopback port: %v", lastErr)
+	return nil, ""
+}
+
 // stopNow shuts srv down under a bounded context, matching the package's
 // existing convention (tls_auth_test.go): a hang in the teardown path should
 // fail the test rather than stall the suite until go test's own timeout.
@@ -1080,7 +1110,7 @@ func stopNow(t *testing.T, srv *Blockfrost) error {
 func TestServerRebindsAfterStop(t *testing.T) {
 	t.Parallel()
 
-	srv, addr := startOnFreePort(t, t.Context(), BlockfrostConfig{})
+	srv, addr := startOnReleasablePort(t, t.Context(), BlockfrostConfig{})
 	require.NoError(t, stopNow(t, srv))
 
 	restarted := New(
@@ -1137,7 +1167,7 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	_, addr := startOnFreePort(t, ctx, BlockfrostConfig{})
+	_, addr := startOnReleasablePort(t, ctx, BlockfrostConfig{})
 
 	cancel()
 
