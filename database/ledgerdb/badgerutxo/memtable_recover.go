@@ -93,12 +93,14 @@ func largestWALData(dir string) (int64, error) {
 //
 // Badger replays each file into an arena sized from the memtable setting and
 // ends the process with "Arena too small" when the replayed entries do not
-// fit. An entry takes more arena than file: its skiplist node, for a short
-// row about 1.5 times its write-ahead record. A replay also truncates the
-// file to its records, so a file is not always larger than its data. The
-// store is opened once with the memtable at twice the largest file's data,
-// whose arena holds it, and closed, which flushes the replayed memtables and
-// deletes the files; the caller then opens it at opts.
+// fit. An entry takes more arena than file because of its skiplist node: on
+// average up to about 2.3 times its write-ahead record, for a one-byte key
+// and an empty value. Badger's arena is 1.3 times the memtable, so a memtable
+// of twice the data holds 2.6 times it. A replay also truncates the file to
+// its records, so a file is not always larger than its data. The store is
+// opened once with the memtable at twice the largest file's data and closed,
+// which flushes the replayed memtables and deletes the files; the caller then
+// opens it at opts.
 func recoverMemTables(
 	opts badger.Options,
 	notify badgermem.Notify,
@@ -113,7 +115,7 @@ func recoverMemTables(
 		return nil
 	}
 	log.Info(
-		"replaying memtable write-ahead files before opening at a smaller memtable",
+		"replaying memtable write-ahead files for a smaller memtable",
 		"dir", opts.Dir,
 		"wal_data_bytes", data,
 		"recovery_memtable_bytes", size,
