@@ -460,6 +460,8 @@ func (o *Ouroboros) txsubmissionServerInit(
 		if conn == nil {
 			return
 		}
+		o.txsubmissionServerSessions.Store(ctx.ConnectionId, struct{}{})
+		defer o.txsubmissionServerSessions.Delete(ctx.ConnectionId)
 		validationCtx, cancelValidation := context.WithCancel(context.Background())
 		defer cancelValidation()
 		validationCtx = mempool.WithPeerSubmission(validationCtx)

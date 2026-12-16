@@ -147,6 +147,15 @@ type Ouroboros struct {
 	// (servedActivityKey -> *atomic.Int64 nanoseconds since
 	// servedActivityClockBase of the last report).
 	servedActivityLast sync.Map
+	// chainsyncServerSessions holds, for each node-to-node connection this
+	// node has answered a chain-sync RequestNext on, the stop channel of the
+	// server protocol instance that answered it (ouroboros.ConnectionId ->
+	// <-chan struct{}). A remote that sends MsgDone restarts the instance and
+	// closes that channel while the connection stays open.
+	chainsyncServerSessions sync.Map
+	// txsubmissionServerSessions holds the connections whose tx-submission
+	// server pull loop is running (ouroboros.ConnectionId -> struct{}).
+	txsubmissionServerSessions sync.Map
 	// leiosAnnouncementLedger is the narrow synchronous ledger view used by
 	// LeiosNotify. It returns validation facts only; this package owns peer,
 	// publication, and relay semantics.
@@ -1467,6 +1476,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	o.deferredHeaderRecoveryMu.Unlock()
 	o.forgetAcceptedHeaderTip(connId)
 	o.forgetServedActivity(connId)
+	o.chainsyncServerSessions.Delete(connId)
 	o.forgetLeiosPeerOfferStates()
 	o.chainsyncReintersectMu.Lock()
 	delete(o.chainsyncCursorEpochs, connId)

@@ -277,10 +277,14 @@ type PeerGovernorConfig struct {
 	// topology valencies and ledger stake. Nil supplies no additional identities.
 	ControlGroups []topology.PeerControlGroup
 
-	PromRegistry                 prometheus.Registerer
-	Logger                       *slog.Logger
-	EventBus                     *event.EventBus
-	ConnManager                  *connmanager.ConnectionManager
+	PromRegistry prometheus.Registerer
+	Logger       *slog.Logger
+	EventBus     *event.EventBus
+	ConnManager  *connmanager.ConnectionManager
+	// RemoteSessions reports which protocol sessions remotes run against this
+	// node. Nil reports none, so the connection usage metrics count no
+	// follower and no transaction source.
+	RemoteSessions               RemoteSessionProvider
 	PeerRequestFunc              func(peer *Peer) []string
 	PeerTestFunc                 func(address string) error // Custom peer test function
 	ReconcileInterval            time.Duration
