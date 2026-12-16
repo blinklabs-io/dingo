@@ -210,3 +210,31 @@ func TestReportQuorumLatency(t *testing.T) {
 		"| endorser block first validated to stake quorum, per node (ms) |",
 		"mean 3000 / p50 3000 / p95 3000 / max 3000 (n=1)")
 }
+
+func TestReportCountsEmbeddedCertificatesAndMasksHashes(t *testing.T) {
+	t.Parallel()
+	dir := writeRun(t, true, 14000)
+	meta, err := json.Marshal(map[string]any{
+		"pq": true, "leios": true, "duration_seconds": 60, "clock_ticks_per_second": 100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "run.json"), meta, 0o644))
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+	content := `{"time":"x","level":"INFO","msg":"` + certEmbeddedMessage + `"}` + "\n" +
+		`{"time":"x","level":"INFO","msg":"` + certEmbeddedMessage + `"}` + "\n" +
+		`{"time":"x","level":"ERROR","msg":"bad tx ` + hashA + ` at slot=5"}` + "\n" +
+		`{"time":"x","level":"ERROR","msg":"bad tx ` + hashB + ` at slot=9"}` + "\n"
+	f, err := os.OpenFile(filepath.Join(dir, "logs", "pool1.out"), os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteString(content)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	r, err := loadRun(dir)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	writeReport(&out, []*run{r})
+	requireRow(t, out.String(),
+		"| certificates put into forged ranking blocks (log, sum over nodes) |", "2")
+	requireRow(t, out.String(), "| ERROR bad tx <hash> at slot=<n> |", "2")
+}

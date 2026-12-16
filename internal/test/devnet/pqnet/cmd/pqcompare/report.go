@@ -512,6 +512,16 @@ func writeReport(w io.Writer, runs []*run) {
 					return num(st.sum(m.metric))
 				})
 			}
+			row(t, "certificates put into forged ranking blocks (log, sum over nodes)", func(st *stats) string {
+				if !st.run.meta.Leios {
+					return "-"
+				}
+				total := 0
+				for _, n := range st.run.nodes {
+					total += n.certsEmbedded
+				}
+				return strconv.Itoa(total)
+			})
 			for _, h := range []struct{ label, metric string }{
 				{"vote validation (s)", "dingo_leios_vote_validation_seconds"},
 				{"endorser block arrival delay (s)", "dingo_leios_eb_arrival_delay_seconds"},

@@ -25,6 +25,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,8 +58,12 @@ func (s span) duration() time.Duration { return s.end.Sub(s.start) }
 type node struct {
 	name  string
 	spans map[string][]span
-	// logs counts WARN and ERROR lines by "LEVEL message".
+	// logs counts WARN and ERROR lines by "LEVEL message", with hashes and
+	// slot numbers masked so one cause is one row.
 	logs map[string]int
+	// certsEmbedded counts the certificates this node put into a ranking
+	// block it forged.
+	certsEmbedded int
 	// quorums maps an endorser block's slot to when this node saw its votes
 	// reach quorum.
 	quorums map[string]time.Time
@@ -149,6 +154,20 @@ type record struct {
 // reach the stake quorum, which is the moment its certificate can be built.
 const quorumMessage = "leios endorser block reached stake quorum"
 
+// certEmbeddedMessage is the log line a forger writes when it puts an
+// endorser block's certificate into the ranking block it is building; the
+// metrics only count certificates built, not ones that reached the chain.
+const certEmbeddedMessage = "leios endorser block certificate selected for ranking block"
+
+var (
+	hashPattern = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
+	slotPattern = regexp.MustCompile(`\bslot=[0-9]+\b`)
+)
+
+func maskMessage(msg string) string {
+	return slotPattern.ReplaceAllString(hashPattern.ReplaceAllString(msg, "<hash>"), "slot=<n>")
+}
+
 // keptSpans are the span names the report reads, besides every leios.* one.
 var keptSpans = map[string]bool{
 	"block.forge": true, "block.forge.self_adopted": true,
@@ -213,8 +232,11 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 					n.quorums[slot] = t
 				}
 			}
+			if rec.Msg == certEmbeddedMessage {
+				n.certsEmbedded++
+			}
 			if rec.Level == "WARN" || rec.Level == "ERROR" {
-				n.logs[rec.Level+" "+rec.Msg]++
+				n.logs[rec.Level+" "+maskMessage(rec.Msg)]++
 			}
 			continue
 		}
