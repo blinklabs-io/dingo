@@ -277,9 +277,13 @@ func TestLeiosDevnetOfferLeadFitsBlockSpacing(t *testing.T) {
 	require.NotZero(t, k, "no securityParam in testnet-dingo-leios.yaml")
 	require.Greater(t, f, 0.0)
 
-	// Block arrivals are Poisson with rate f per slot, so the span of k
-	// blocks is Erlang(k, f): P(span < lead) = 1 - e^{-x} * sum_{i<k} x^i/i!
-	// with x = f*lead.
+	// Praos elects per slot with probability f, so the exact span of k
+	// blocks is negative-binomial. Approximating arrivals as Poisson with
+	// rate f per slot makes the span Erlang(k, f):
+	// P(span < lead) ~= 1 - e^{-x} * sum_{i<k} x^i/i! with x = f*lead.
+	// At the configured values the Poisson tail is the larger (about 0.36%
+	// against an exact 0.22% at k=3, f=0.05, lead=6), so the bound below
+	// stays conservative.
 	x := f * float64(lead)
 	term, sum := 1.0, 1.0
 	for i := 1; i < k; i++ {
