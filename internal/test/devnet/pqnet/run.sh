@@ -19,7 +19,7 @@
 #
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-r RATE]
-#            [-f COEFF]
+#            [-f COEFF] [-k K] [-e SLOTS]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -27,6 +27,11 @@
 #   -f COEFF active slot coefficient (default 0.3; 0.05 with -l 1). Leios
 #           certifies an endorser block only if the next ranking block comes
 #           14 or more slots after the announcing one, which f=0.3 rarely allows.
+#   -k K    security parameter (default 10; 3 with -l 1)
+#   -e SLOTS epoch length (default 200; 300 with -l 1). It must exceed 4k/f.
+#           The -l 1 defaults are the Docker Leios devnet's.
+#
+# The script exits non-zero, stopping the rest, as soon as a node exits.
 #
 # The dingo binary must be built with the post-quantum libraries available.
 # The script runs until interrupted or until the -t duration passes (default
@@ -53,10 +58,12 @@ PQ=1
 LEIOS=0
 RATE=0
 COEFF=""
+SECURITY_PARAM=""
+EPOCH_LENGTH=""
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:r:f:" opt; do
+while getopts "d:p:t:q:l:r:f:k:e:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -65,14 +72,15 @@ while getopts "d:p:t:q:l:r:f:" opt; do
 	l) LEIOS="${OPTARG}" ;;
 	r) RATE="${OPTARG}" ;;
 	f) COEFF="${OPTARG}" ;;
+	k) SECURITY_PARAM="${OPTARG}" ;;
+	e) EPOCH_LENGTH="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
-if [[ -z "${COEFF}" ]]; then
-	COEFF=0.3
-	if [[ "${LEIOS}" == 1 ]]; then
-		COEFF=0.05
-	fi
+if [[ "${LEIOS}" == 1 ]]; then
+	: "${COEFF:=0.05}" "${SECURITY_PARAM:=3}" "${EPOCH_LENGTH:=300}"
+else
+	: "${COEFF:=0.3}" "${SECURITY_PARAM:=10}" "${EPOCH_LENGTH:=200}"
 fi
 if [[ "${PQ}" != 0 && "${PQ}" != 1 ]] || [[ "${LEIOS}" != 0 && "${LEIOS}" != 1 ]]; then
 	echo "run.sh: -q and -l take 0 or 1" >&2
@@ -111,7 +119,8 @@ trap cleanup EXIT INT TERM
 	go run ./internal/test/devnet/pqnet \
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
-		-active-slots-coeff "${COEFF}")
+		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
+		-epoch-length "${EPOCH_LENGTH}")
 
 start_node() {
 	local name="$1" index="$2" topology="$3" producer="$4"
@@ -172,6 +181,8 @@ write_run_json() {
   "leios": $(as_bool "${LEIOS}"),
   "tx_rate": ${RATE},
   "active_slots_coeff": ${COEFF},
+  "security_param": ${SECURITY_PARAM},
+  "epoch_length": ${EPOCH_LENGTH},
   "base_port": ${BASE_PORT},
   "duration_seconds": ${DURATION},
   "scrape_interval_seconds": ${SCRAPE_INTERVAL},
@@ -242,7 +253,22 @@ if [[ "${RATE}" != 0 && "${RATE}" != 0.0 ]]; then
 	PUMP_PID="$!"
 	helpers+=("${PUMP_PID}")
 fi
-sleep "${DURATION}"
+# A node that exits early (a refused genesis, a crash) invalidates the run,
+# so watch them for the whole duration rather than sleeping through it.
+FAILED=""
+deadline=$(($(date +%s) + DURATION))
+while (($(date +%s) < deadline)); do
+	for i in "${!pids[@]}"; do
+		if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+			FAILED="${names[$i]%%:*}"
+			break 2
+		fi
+	done
+	sleep 1
+done
+if [[ -n "${FAILED}" ]]; then
+	echo "node ${FAILED} exited early; see ${RUN_DIR}/logs/${FAILED}.err and .out" >&2
+fi
 
 # Stop the pump first so the nodes shut down with an empty submission queue.
 if [[ -n "${PUMP_PID}" ]]; then
@@ -260,3 +286,6 @@ for pid in "${pids[@]}"; do
 done
 pids=()
 write_run_json "$(cut -d' ' -f1-3 /proc/loadavg)"
+if [[ -n "${FAILED}" ]]; then
+	exit 1
+fi

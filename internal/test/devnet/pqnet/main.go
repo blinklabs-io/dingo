@@ -47,6 +47,7 @@ func main() {
 		"slots per KES period",
 	)
 	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
+	flag.IntVar(&cfg.securityParam, "security-param", 10, "genesis security parameter k")
 	flag.Float64Var(
 		&cfg.activeSlotsCoeff, "active-slots-coeff", 0.3,
 		"genesis active slot coefficient f",

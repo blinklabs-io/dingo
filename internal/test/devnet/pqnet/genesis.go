@@ -85,7 +85,7 @@ func writeGenesis(
 		return errors.New("byron template has no protocolConsts")
 	}
 	consts["protocolMagic"] = cfg.networkMagic
-	consts["k"] = securityParam
+	consts["k"] = cfg.securityParam
 	if err := writeJSON(filepath.Join(dir, "byron-genesis.json"), byron); err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func writeGenesis(
 	shelley["epochLength"] = cfg.epochLength
 	shelley["slotLength"] = 1
 	shelley["activeSlotsCoeff"] = cfg.activeSlotsCoeff
-	shelley["securityParam"] = securityParam
+	shelley["securityParam"] = cfg.securityParam
 	shelley["slotsPerKESPeriod"] = cfg.slotsPerKESPeriod
 	shelley["maxKESEvolutions"] = 62
 	shelley["maxLovelaceSupply"] = int64(2_000_000_000_000)
@@ -146,9 +146,6 @@ func writeGenesis(
 	delete(node, "options")
 	return writeJSON(filepath.Join(dir, "config.json"), node)
 }
-
-// securityParam keeps the stability window short enough to watch.
-const securityParam = 10
 
 type accessPoint struct {
 	Address string `json:"address"`

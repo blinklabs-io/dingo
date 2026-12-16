@@ -38,6 +38,7 @@ func testConfig(out string, pq, leios bool) config {
 		slotsPerKESPeriod: 100,
 		basePort:          4100,
 		activeSlotsCoeff:  0.3,
+		securityParam:     10,
 		pq:                pq,
 		leios:             leios,
 		leiosCredentials: filepath.Join(
@@ -190,6 +191,8 @@ func TestGenerateWritesTheActiveSlotCoefficient(t *testing.T) {
 	out := t.TempDir()
 	cfg := testConfig(out, false, false)
 	cfg.activeSlotsCoeff = 0.05
+	cfg.securityParam = 3
+	cfg.epochLength = 300
 	require.NoError(t, generate(cfg))
 	shelley, err := readJSON(filepath.Join(out, "config", "shelley-genesis.json"))
 	require.NoError(t, err)
@@ -198,4 +201,18 @@ func TestGenerateWritesTheActiveSlotCoefficient(t *testing.T) {
 	cfg = testConfig(t.TempDir(), false, false)
 	cfg.activeSlotsCoeff = 0
 	require.Error(t, generate(cfg))
+}
+
+func TestGenerateRejectsAnEpochInsideTheStabilisationWindow(t *testing.T) {
+	t.Parallel()
+	// 4k/f = 4*10/0.05 = 800 slots, longer than the 200-slot epoch.
+	cfg := testConfig(t.TempDir(), false, true)
+	cfg.activeSlotsCoeff = 0.05
+	require.ErrorContains(t, generate(cfg), "randomness stabilisation window")
+
+	cfg = testConfig(t.TempDir(), false, true)
+	cfg.activeSlotsCoeff = 0.05
+	cfg.securityParam = 3
+	cfg.epochLength = 300
+	require.NoError(t, generate(cfg))
 }

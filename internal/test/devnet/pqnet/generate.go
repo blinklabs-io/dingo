@@ -64,6 +64,7 @@ type config struct {
 	// certification gap (14 slots here) later, so a high f leaves almost
 	// every endorser block uncertified.
 	activeSlotsCoeff float64
+	securityParam    int
 	// pq selects post-quantum VRF, KES and operational-certificate keys and
 	// the pqCrypto genesis gate; false generates the classical equivalents.
 	pq bool
@@ -89,6 +90,17 @@ func generate(cfg config) error {
 	}
 	if cfg.activeSlotsCoeff <= 0 || cfg.activeSlotsCoeff > 1 {
 		return errors.New("-active-slots-coeff must be in (0, 1]")
+	}
+	if cfg.securityParam < 1 {
+		return errors.New("-security-param must be at least 1")
+	}
+	// Dingo refuses a genesis whose epoch does not exceed the randomness
+	// stabilisation window 4k/f, so fail here instead of at node start.
+	if window := 4 * float64(cfg.securityParam) / cfg.activeSlotsCoeff; float64(cfg.epochLength) <= window {
+		return fmt.Errorf(
+			"-epoch-length %d must exceed the randomness stabilisation window 4k/f = %.0f slots",
+			cfg.epochLength, window,
+		)
 	}
 	root, err := bursa.GetRootKeyFromMnemonic(devnetMnemonic, "")
 	if err != nil {

@@ -1018,8 +1018,11 @@ next ranking block certifies it, and that block must come at least the
 certification gap after the announcement. The Musashi announcement, vote and
 diffusion periods are 1000, 4000 and 7000 ms, a gap of 14 one-second slots. At
 f=0.3 the next ranking block waits that long about 1% of the time, so almost
-every endorser block goes uncertified, so `run.sh` defaults to `-f 0.05` with
-`-l 1` (the Docker Leios devnet's f) and `-f 0.3` otherwise. Until the split
+every endorser block goes uncertified. With `-l 1`, `run.sh` therefore
+defaults to the Docker Leios devnet's f=0.05, k=3 and 300-slot epochs
+(`-f`, `-k`, `-e`); otherwise f=0.3, k=10 and 200-slot epochs. The epoch must
+exceed the randomness stabilisation window 4k/f, which the generator checks.
+`run.sh` exits non-zero as soon as any node exits. Until the split
 transaction reaches every node's ledger, the pump keeps every lane on the
 first node, whose mempool chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
 support at most three pools. The Dijkstra genesis is the Musashi one the Docker
