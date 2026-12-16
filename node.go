@@ -2618,7 +2618,7 @@ func (n *Node) subscribeConnectionEvents() {
 		connmanager.ConnectionClosedEventType,
 		func(evt event.Event) {
 			e, ok := evt.Data.(connmanager.ConnectionClosedEvent)
-			if !ok {
+			if !ok || n.connManager.IsStaleClose(e) {
 				return
 			}
 			n.eventBus.Publish(
@@ -2961,7 +2961,7 @@ func (n *Node) subscribeChainSelectorEvents() {
 		connmanager.ConnectionClosedEventType,
 		func(evt event.Event) {
 			e, ok := evt.Data.(connmanager.ConnectionClosedEvent)
-			if !ok {
+			if !ok || n.connManager.IsStaleClose(e) {
 				return
 			}
 			n.chainSelector.RemovePeer(e.ConnectionId)
