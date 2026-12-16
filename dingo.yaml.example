@@ -628,6 +628,8 @@
   # Can be overridden with DINGO_HISTORY_EXPIRY_ENABLED
   # CLI: --history-expiry-enabled
   # enabled: false
+  # Time between expiry rounds. A round expires at most 64 blocks; while a
+  # backlog remains the next round starts after 10s (or this, if shorter).
   # Can be overridden with DINGO_HISTORY_EXPIRY_FREQUENCY
   # CLI: --history-expiry-frequency
   # frequency: 1h
