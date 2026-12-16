@@ -94,8 +94,13 @@ type Node struct {
 		ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
 	) (uint64, error)]
 	connManager *connmanager.ConnectionManager
-	peerGovMu   sync.RWMutex
-	peerGov     *peergov.PeerGovernor
+	// liveConnManager mirrors connManager for event subscribers. They run on
+	// event-bus goroutines while a live Restore/Truncate stops the old
+	// manager (publishing its connections' closes) and assigns a new one, so
+	// they cannot read the plain field. setConnManager keeps them in step.
+	liveConnManager atomic.Pointer[connmanager.ConnectionManager]
+	peerGovMu       sync.RWMutex
+	peerGov         *peergov.PeerGovernor
 	// networkingCoreMu keeps actions that must use peerGov and connManager as
 	// one generation from landing between live lifecycle quiesce and rebuild.
 	// Restore and Truncate hold it for their complete operation; shutdown does
@@ -922,6 +927,11 @@ func (n *Node) ouroboros() *ouroborosPkg.Ouroboros {
 	return n.ouroborosRef.Load()
 }
 
+func (n *Node) setConnManager(cm *connmanager.ConnectionManager) {
+	n.connManager = cm
+	n.liveConnManager.Store(cm)
+}
+
 // Run wires *ledger.LedgerState in as the mempool's TxValidator, and the
 // mempool discovers the optional validation-session capability on it with a
 // runtime type assertion, silently falling back to unpinned per-transaction
@@ -1740,7 +1750,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// because it needs this ConnectionManager — so they are supplied as
 	// providers, resolved on first use at Start, by which point ouroboros is
 	// built.
-	n.connManager = n.newConnectionManager()
+	n.setConnManager(n.newConnectionManager())
 	// Wire connection-manager and inbound/outbound connection events.
 	n.subscribeConnectionEvents()
 	// Configure peer governor before opening listeners so topology-driven
@@ -2618,7 +2628,7 @@ func (n *Node) subscribeConnectionEvents() {
 		connmanager.ConnectionClosedEventType,
 		func(evt event.Event) {
 			e, ok := evt.Data.(connmanager.ConnectionClosedEvent)
-			if !ok || n.connManager.IsStaleClose(e) {
+			if !ok || n.liveConnManager.Load().IsStaleClose(e) {
 				return
 			}
 			n.eventBus.Publish(
@@ -2961,7 +2971,7 @@ func (n *Node) subscribeChainSelectorEvents() {
 		connmanager.ConnectionClosedEventType,
 		func(evt event.Event) {
 			e, ok := evt.Data.(connmanager.ConnectionClosedEvent)
-			if !ok || n.connManager.IsStaleClose(e) {
+			if !ok || n.liveConnManager.Load().IsStaleClose(e) {
 				return
 			}
 			n.chainSelector.RemovePeer(e.ConnectionId)
