@@ -6554,7 +6554,12 @@ rebuilding. `MidnightState.GetEpochCandidates` treats a missing registration
 row for a decoded snapshot entry as a legitimate (if unexpected) partial
 result: it returns that candidate's `full_datum`/`utxo_tx_hash`/`utxo_index`
 with `block_number`/`slot_number`/`tx_index`/`tx_inputs` left at their zero
-values, rather than failing the whole response.
+values, rather than failing the whole response. The handler reads the
+candidate snapshot, its registration rows, and the epoch's `mark` pool stake
+snapshot rows in one read transaction, so a rollback and replay that commits
+between those reads cannot pair candidates from one fork with stake from
+another. That transaction holds a read-pool connection, so nothing inside it
+calls back into the database.
 
 The MidnightState `GetUtxoEvents` RPC has no dedicated store method: the
 `midnight/server` handler calls the four `Find*From` methods above with the
