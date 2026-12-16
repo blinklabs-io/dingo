@@ -3740,6 +3740,10 @@ func (ls *LedgerState) recordRollback(
 // of the connection holding the most entries, never the entry named by keep.
 // Choosing the victim from the largest connection stops one peer that
 // presents many distinct points from flushing other peers' loop counts.
+// Single-occurrence entries go first: evicting an entry that has reached
+// the loop threshold would let a peer reset its own loop count by
+// presenting other distinct points. When every candidate has reached the
+// threshold the oldest still goes, so the map stays bounded.
 func evictOldestRollbackCount(
 	counts map[rollbackCountKey]rollbackCountRecord,
 	keep rollbackCountKey,
@@ -3758,17 +3762,22 @@ func evictOldestRollbackCount(
 	}
 	var oldestKey rollbackCountKey
 	var oldest time.Time
-	found := false
+	found, foundSingle := false, false
 	for key, record := range counts {
 		if key == keep || key.connKey != victimConn {
 			continue
 		}
+		single := record.second.IsZero()
 		latest := record.first
-		if !record.second.IsZero() {
+		if !single {
 			latest = record.second
 		}
-		if !found || latest.Before(oldest) {
-			oldestKey, oldest, found = key, latest, true
+		if foundSingle && !single {
+			continue
+		}
+		if !found || (single && !foundSingle) || latest.Before(oldest) {
+			oldestKey, oldest = key, latest
+			found, foundSingle = true, single
 		}
 	}
 	if found {

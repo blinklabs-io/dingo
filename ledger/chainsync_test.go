@@ -21319,6 +21319,57 @@ func TestRecordRollbackCountCapEvictsChurningConnection(t *testing.T) {
 	)
 }
 
+func TestRecordRollbackCountCapKeepsLoopingPointOfChurningConnection(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	now := time.Now()
+	point := ocommon.NewPoint(7, []byte("loop"))
+
+	assert.Equal(t, 1, ls.recordRollback("churn", point, now))
+	assert.Equal(t, 2, ls.recordRollback("churn", point, now))
+	for i := range 4 * maxRollbackCounts {
+		ls.recordRollback(
+			"churn",
+			ocommon.NewPoint(
+				uint64(100+i),
+				[]byte{byte(i), byte(i >> 8)},
+			),
+			now.Add(time.Duration(i+1)*time.Millisecond),
+		)
+	}
+	assert.LessOrEqual(t, len(ls.rollbackCounts), maxRollbackCounts)
+	assert.Equal(
+		t,
+		2,
+		ls.recordRollback(
+			"churn",
+			point,
+			now.Add(time.Duration(4*maxRollbackCounts+1)*time.Millisecond),
+		),
+		"distinct points must not reset a looping point's count",
+	)
+}
+
+func TestRecordRollbackCountCapBoundsRepeatedPoints(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	now := time.Now()
+	for i := range 2 * maxRollbackCounts {
+		point := ocommon.NewPoint(
+			uint64(i),
+			[]byte{byte(i), byte(i >> 8)},
+		)
+		at := now.Add(time.Duration(i) * time.Millisecond)
+		ls.recordRollback("conn", point, at)
+		ls.recordRollback("conn", point, at)
+	}
+	assert.LessOrEqual(t, len(ls.rollbackCounts), maxRollbackCounts)
+}
+
 func TestRecordRollbackCountsRepeatAfterHistoryEviction(t *testing.T) {
 	t.Parallel()
 	ls := &LedgerState{}
