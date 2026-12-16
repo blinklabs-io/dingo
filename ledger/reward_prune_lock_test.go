@@ -36,6 +36,10 @@ type prunableSet struct {
 	pieces     int
 	blocked    int
 	pruneCalls []uint64
+	// stagedBelow records each prune the commit applies and stagedPieces
+	// the pieces those prunes deleted.
+	stagedBelow  []uint64
+	stagedPieces int
 }
 
 func (*prunableSet) ApplyUtxoChanges(*ocommon.Point, []UtxoEvent) error {
@@ -75,15 +79,28 @@ func (s *prunableSet) ApplyLedgerChanges(
 ) error {
 	for _, c := range lc.RewardInputs {
 		if c.Kind == RewardInputPrune {
-			s.deleteBelow(c.PruneBelow)
+			s.stagedPrune(c.PruneBelow)
 		}
 	}
 	for _, c := range lc.RewardDerived {
 		if c.Kind == RewardDerivedPrune {
-			s.deleteBelow(c.PruneBelow)
+			s.stagedPrune(c.PruneBelow)
 		}
 	}
 	return nil
+}
+
+// stagedPrune applies a prune of the commit, recording it and the pieces it
+// deleted.
+func (s *prunableSet) stagedPrune(below uint64) {
+	s.mu.Lock()
+	s.stagedBelow = append(s.stagedBelow, below)
+	before := s.pieces
+	s.mu.Unlock()
+	s.deleteBelow(below)
+	s.mu.Lock()
+	s.stagedPieces += s.pieces - before
+	s.mu.Unlock()
 }
 
 // PruneRewardRowsBefore is the set's own prune, which takes no ledger lock.
@@ -130,5 +147,14 @@ func TestRewardStatePruneDoesNotHoldApplyLockAcrossRowDeletion(t *testing.T) {
 		map[uint64]int{1: 0, 2: 0, 3: 0, 4: 9, 5: 4},
 		set.rows,
 		"rows below the prune epoch go and the retention window stays",
+	)
+	require.Equal(t, []uint64{4}, set.pruneCalls)
+	require.Equal(
+		t, []uint64{4, 4}, set.stagedBelow,
+		"the commit's prune of the stake inputs and derived rows applies",
+	)
+	require.Zero(
+		t, set.stagedPieces,
+		"the commit's prune finds the rows already gone",
 	)
 }
