@@ -15,6 +15,8 @@
 package utxoset
 
 import (
+	"context"
+
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
@@ -53,4 +55,15 @@ func (s *Set) PutSnapshotRowForTest(
 // and then reconcile it past origin.
 func (s *Set) StartEmptyForTest() error {
 	return s.store.LoadMissingFamiliesEmpty()
+}
+
+// StoreSizesForTest returns the Badger memtable and block cache sizes the set
+// opened its store with; zero is Badger's default.
+func (s *Set) StoreSizesForTest() (memTable, blockCache int64) {
+	return s.memTableSize, s.blockCacheSize
+}
+
+// NewScratchForTest opens the scratch copy a re-import builds.
+func (s *Set) NewScratchForTest(ctx context.Context) (*Set, error) {
+	return s.newScratch(ctx)
 }

@@ -348,6 +348,20 @@ func mithrilSyncRunE(
 	)
 }
 
+// openMithrilUtxoSet opens the live UTxO set at the database path, sized as
+// the node sizes it.
+func openMithrilUtxoSet(
+	cfg *config.Config,
+	logger *slog.Logger,
+) (*utxoset.Set, error) {
+	return utxoset.Open(utxoset.Config{
+		Dir:            utxoset.DirFor(cfg.DatabasePath),
+		Logger:         logger,
+		MemTableSize:   cfg.LedgerUtxoMemTableSize,
+		BlockCacheSize: cfg.LedgerUtxoBlockCacheSize,
+	})
+}
+
 // startStandaloneTracing traces a Mithril bootstrap that runs before, or
 // without, a Node, which is otherwise what installs the tracer. A tracing
 // failure never stops the bootstrap. The returned function flushes it.
@@ -606,10 +620,7 @@ func runMithrilSyncWithRepair(
 	if cfg.DatabasePath == "" {
 		return errors.New("mithril sync needs databasePath")
 	}
-	utxoSet, err := utxoset.Open(utxoset.Config{
-		Dir:    utxoset.DirFor(cfg.DatabasePath),
-		Logger: logger,
-	})
+	utxoSet, err := openMithrilUtxoSet(cfg, logger)
 	if err != nil {
 		return fmt.Errorf("open live UTxO set: %w", err)
 	}

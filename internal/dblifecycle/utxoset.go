@@ -34,8 +34,12 @@ import (
 // node that never kept the set is unaffected. The directory is locked by a
 // running node, which makes the open fail instead of sharing it. The set is
 // opened with the aggregator and indexer the node keeps, so a rollback here
-// restores the running sums and the output index with the outputs.
-func OpenUtxoSet(dataDir string) (*badgerutxo.Store, error) {
+// restores the running sums and the output index with the outputs. opts
+// follow those, so UtxoSetSizes sizes the store as the node sizes it.
+func OpenUtxoSet(
+	dataDir string,
+	opts ...badgerutxo.Option,
+) (*badgerutxo.Store, error) {
 	dir := badgerutxo.DirFor(dataDir)
 	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -45,14 +49,26 @@ func OpenUtxoSet(dataDir string) (*badgerutxo.Store, error) {
 	}
 	store, err := badgerutxo.Open(
 		dir,
-		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
-		badgerutxo.WithStakeKeyCodec(utxoset.StakeKeyCodec),
-		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
+		append([]badgerutxo.Option{
+			badgerutxo.WithAggregator(ledger.UtxoStakeOf),
+			badgerutxo.WithStakeKeyCodec(utxoset.StakeKeyCodec),
+			badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
+		}, opts...)...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("open live UTxO set: %w", err)
 	}
 	return store, nil
+}
+
+// UtxoSetSizes returns the options that open the live UTxO set with the
+// Badger block cache and memtable sizes in bytes; zero keeps Badger's default
+// for that size.
+func UtxoSetSizes(blockCacheSize, memTableSize int64) []badgerutxo.Option {
+	return []badgerutxo.Option{
+		badgerutxo.WithBlockCacheSize(blockCacheSize),
+		badgerutxo.WithMemTableSize(memTableSize),
+	}
 }
 
 // TruncateUtxoSet adapts a live UTxO set store to lifecycle.TruncateUtxoSet.
@@ -191,11 +207,13 @@ func (s TruncateUtxoSet) SyncMarker(name string) (string, bool, error) {
 
 // TruncateOptions returns the options that make a truncate of the database
 // under dataDir roll its live UTxO set back too, and the function that closes
-// the set. With no set directory it returns no options.
+// the set. With no set directory it returns no options. opts are passed to
+// OpenUtxoSet.
 func TruncateOptions(
 	dataDir string,
+	opts ...badgerutxo.Option,
 ) ([]lifecycle.TruncateOption, func() error, error) {
-	store, err := OpenUtxoSet(dataDir)
+	store, err := OpenUtxoSet(dataDir, opts...)
 	if err != nil || store == nil {
 		return nil, func() error { return nil }, err
 	}
@@ -211,11 +229,13 @@ func TruncateOptions(
 
 // SnapshotOptions returns the option that makes an offline snapshot of the
 // database under dataDir include its live UTxO set, and the function that
-// closes the set. With no set directory it returns no options.
+// closes the set. With no set directory it returns no options. opts are
+// passed to OpenUtxoSet.
 func SnapshotOptions(
 	dataDir string,
+	opts ...badgerutxo.Option,
 ) ([]lifecycle.ManifestOption, func() error, error) {
-	store, err := OpenUtxoSet(dataDir)
+	store, err := OpenUtxoSet(dataDir, opts...)
 	if err != nil || store == nil {
 		return nil, func() error { return nil }, err
 	}

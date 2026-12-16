@@ -2380,6 +2380,15 @@ func WithLedgerUtxoCheckpoint(epochs, keep int) ConfigOptionFunc {
 	}
 }
 
+// WithLedgerUtxoStorage sets the live UTxO set's Badger block cache and
+// memtable sizes in bytes; zero keeps Badger's default for that size.
+func WithLedgerUtxoStorage(blockCacheSize, memTableSize int64) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.LedgerUtxoBlockCacheSize = blockCacheSize
+		c.cfg.LedgerUtxoMemTableSize = memTableSize
+	}
+}
+
 // WithLedgerValidateAheadEnabled verifies the witness signatures of the
 // validated blocks of a block-apply chunk on worker goroutines while earlier
 // blocks of the chunk validate and write. Not consensus-affecting; on by
@@ -3555,6 +3564,18 @@ func (c *Config) LedgerUtxoCheckpointEpochs() int {
 // retained.
 func (c *Config) LedgerUtxoCheckpointKeep() int {
 	return c.cfg.LedgerUtxoCheckpointKeep
+}
+
+// LedgerUtxoBlockCacheSize returns the live UTxO set's Badger block cache size
+// in bytes; zero keeps Badger's default.
+func (c *Config) LedgerUtxoBlockCacheSize() int64 {
+	return c.cfg.LedgerUtxoBlockCacheSize
+}
+
+// LedgerUtxoMemTableSize returns the live UTxO set's Badger memtable size in
+// bytes; zero keeps Badger's default.
+func (c *Config) LedgerUtxoMemTableSize() int64 {
+	return c.cfg.LedgerUtxoMemTableSize
 }
 
 // LedgerValidateAheadEnabled returns whether state-independent validation

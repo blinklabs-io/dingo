@@ -238,3 +238,24 @@ func TestUtxoSetSizeIsReported(t *testing.T) {
 	require.Equal(t, float64(set.DataBytes()), got["utxoset"])
 	require.Positive(t, got["utxoset"])
 }
+
+func TestUtxoSetConfigCarriesTheStorageSizes(t *testing.T) {
+	t.Parallel()
+	cfg := NewConfig(WithLedgerUtxoStorage(5<<20, 12<<20))
+	n := &Node{config: cfg}
+	got := n.utxoSetConfig()
+	require.Equal(t, int64(5<<20), got.BlockCacheSize)
+	require.Equal(t, int64(12<<20), got.MemTableSize)
+
+	unset := (&Node{config: NewConfig()}).utxoSetConfig()
+	require.Zero(t, unset.BlockCacheSize)
+	require.Zero(t, unset.MemTableSize)
+}
+
+func TestRestoreStorageConfigCarriesTheStorageSizes(t *testing.T) {
+	t.Parallel()
+	n := &Node{config: NewConfig(WithLedgerUtxoStorage(5<<20, 12<<20))}
+	got := n.restoreStorageConfig()
+	require.Equal(t, int64(5<<20), got.UtxoSetBlockCacheSize)
+	require.Equal(t, int64(12<<20), got.UtxoSetMemTableSize)
+}
