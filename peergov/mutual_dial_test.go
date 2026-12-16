@@ -43,7 +43,9 @@ type mutualDialNode struct {
 	// local is this node's listening address and remote the peer's, as the
 	// peer's dial to this node reports them.
 	local, remote *net.TCPAddr
-	serverConn    *ouroboros.Connection
+	// dialPort is the local port of this node's own dials.
+	dialPort   int
+	serverConn *ouroboros.Connection
 }
 
 // newMutualDialNode builds a governor with the peer as a local root.
@@ -55,7 +57,10 @@ func newMutualDialNode(
 	local, remote *net.TCPAddr,
 ) *mutualDialNode {
 	t.Helper()
-	n := &mutualDialNode{local: local, remote: remote}
+	n := &mutualDialNode{local: local, remote: remote, dialPort: int(sourcePort)}
+	if sourcePort == 0 {
+		n.dialPort = mutualDialEphemeralPort
+	}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	n.connMgr = connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{
@@ -90,22 +95,43 @@ func newMutualDialNode(
 	return n
 }
 
+// topologyPeerLocked returns the peer's topology entry. Callers must hold
+// n.pg.mu.
+func (n *mutualDialNode) topologyPeerLocked(t *testing.T) *Peer {
+	t.Helper()
+	idx := n.pg.peerIndexByAddress(
+		connmanager.NormalizePeerAddr(n.remote.String()),
+	)
+	if idx == -1 || n.pg.peers[idx].Source != PeerSourceTopologyLocalRoot {
+		n.pg.mu.Unlock()
+		t.Fatal("the topology entry of the peer is missing")
+	}
+	return n.pg.peers[idx]
+}
+
 // peerDials has the peer's dial from its listening address arrive as a
 // full-duplex inbound connection.
 func (n *mutualDialNode) peerDials(t *testing.T) {
 	t.Helper()
-	id := ouroboros.ConnectionId{LocalAddr: n.local, RemoteAddr: n.remote}
+	n.peerDialsFrom(t, n.remote)
+}
+
+// peerDialsFrom has the peer's dial from remote arrive as a full-duplex
+// inbound connection.
+func (n *mutualDialNode) peerDialsFrom(t *testing.T, remote *net.TCPAddr) {
+	t.Helper()
+	id := ouroboros.ConnectionId{LocalAddr: n.local, RemoteAddr: remote}
 	server, _ := newGovernorTestConnectionPair(t, id)
 	n.serverConn = server
-	require.True(t, n.connMgr.AddConnection(server, true, n.remote.String()))
+	require.True(t, n.connMgr.AddConnection(server, true, remote.String()))
 	n.pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
 			ConnectionId: id,
 			LocalAddr:    n.local,
-			RemoteAddr:   n.remote,
+			RemoteAddr:   remote,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
-				n.remote.String(),
+				remote.String(),
 			),
 			IsDuplex: true,
 		},
@@ -113,14 +139,18 @@ func (n *mutualDialNode) peerDials(t *testing.T) {
 }
 
 // dialsPeer has this node's own dial reach the peer as a full-duplex
-// outbound connection that has been up long enough to count as stable.
+// outbound connection that has been up long enough to count as stable. The
+// dial leaves from dialPort.
 func (n *mutualDialNode) dialsPeer(t *testing.T) {
 	t.Helper()
-	id := ouroboros.ConnectionId{LocalAddr: n.local, RemoteAddr: n.remote}
+	id := ouroboros.ConnectionId{
+		LocalAddr:  &net.TCPAddr{IP: n.local.IP, Port: n.dialPort},
+		RemoteAddr: n.remote,
+	}
 	server, _ := newGovernorTestConnectionPair(t, id)
 	n.serverConn = server
 	n.pg.mu.Lock()
-	n.pg.peers[0].recordOutboundConnected(
+	n.topologyPeerLocked(t).recordOutboundConnected(
 		server, time.Now().Add(-time.Hour),
 	)
 	n.pg.mu.Unlock()
@@ -141,8 +171,14 @@ func mutualAddrs() (a, b *net.TCPAddr) {
 		&net.TCPAddr{IP: net.ParseIP("44.0.3.2"), Port: 3001}
 }
 
+// mutualDialEphemeralPort is the local port of a dial that does not leave
+// from the listening port.
+const mutualDialEphemeralPort = 40123
+
 // mutualDialShapes are the dial-port shapes of a node: the OutboundSourcePort
-// of its connection manager, zero meaning an ephemeral port.
+// of its connection manager, zero meaning an ephemeral port. The shape sets
+// whether the connection manager tracks inbound peer addresses and the local
+// port of the connection ids of this node's own dials.
 var mutualDialShapes = map[string]uint{
 	"ephemeral-port-dial": 0,
 	"listening-port-dial": 3001,
@@ -362,5 +398,30 @@ func TestMutualDial_GraceRestartsOnASecondPeerDialedClose(t *testing.T) {
 		synctest.Wait()
 		assert.Positive(t, n.dials.Load(),
 			"the worker dials once the later grace period has passed")
+	})
+}
+
+// A dial from an ephemeral port of the peer's host is not the topology
+// peer's connection: the peer does not hold it as a redial it will repeat,
+// so its close leaves this node redialing the topology peer at once.
+func TestMutualDial_EphemeralPortPeerDialDoesNotYield(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		a, b := mutualAddrs()
+		n := newMutualDialNode(t, 3001, a, b)
+		ephemeral := &net.TCPAddr{IP: b.IP, Port: mutualDialEphemeralPort}
+		n.peerDialsFrom(t, ephemeral)
+		n.connectionCloses()
+		n.pg.mu.Lock()
+		yields := n.pg.yieldsDialToPeerLocked(n.topologyPeerLocked(t))
+		n.pg.mu.Unlock()
+		assert.False(t, yields,
+			"a dial from another port of the host is not the peer's redial")
+
+		n.dialsPeer(t)
+		n.connectionCloses()
+		synctest.Wait()
+		assert.Positive(t, n.dials.Load(),
+			"the node redials its own closed dial at once")
 	})
 }
