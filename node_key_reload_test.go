@@ -15,9 +15,11 @@
 package dingo
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +37,10 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/kesagent"
 	"github.com/blinklabs-io/dingo/ledger/forging"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/kes"
+	"github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/blinklabs-io/gouroboros/vrf"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -604,12 +610,113 @@ func TestCredentialFileWatchSeesAChangeMadeBeforeItsFirstPoll(t *testing.T) {
 		"reload of a file changed before the first poll")
 }
 
-func TestReloadIsRefusedUnderThePostQuantumGate(t *testing.T) {
-	t.Parallel()
-	s := newReloadTestNode(t, 1)
-	s.rotateTo(t, 2, nil)
-	s.config.cardanoNodeConfig = postQuantumDevnetConfig(t)
+// pqReloadNode is a block producer on a post-quantum network whose KES key
+// and operational certificate files the test can rotate in place.
+type pqReloadNode struct {
+	*Node
+	keys     *testutil.PQKeys
+	kesPath  string
+	certPath string
+	live     *forging.PoolCredentials
+}
 
-	require.ErrorIs(t, s.reload(nil), errPQCredentialReload)
-	s.requireLiveCounter(t, 1)
+func newPQReloadNode(t *testing.T) *pqReloadNode {
+	t.Helper()
+	keys := testutil.NewPQKeys(t)
+	dir := t.TempDir()
+	vrfKF, err := bursa.PQVRFSigningKeyFile(keys.VRFSeed[:])
+	require.NoError(t, err)
+	vrfData, err := json.Marshal(vrfKF)
+	require.NoError(t, err)
+	vrfPath := filepath.Join(dir, "vrf.skey")
+	require.NoError(t, os.WriteFile(vrfPath, vrfData, 0o600))
+	r := &pqReloadNode{
+		keys:     keys,
+		kesPath:  filepath.Join(dir, "kes.skey"),
+		certPath: filepath.Join(dir, "opcert.cert"),
+	}
+	r.Node = newTestNodeForBP(
+		t, true, vrfPath, r.kesPath, r.certPath, postQuantumDevnetConfig(t),
+	)
+	r.rotateTo(t, 0x11, 1)
+	live, err := r.validateBlockProducerStartupAtSlot(0)
+	require.NoError(t, err)
+	t.Cleanup(live.Close)
+	r.live = live
+	r.blockProducerCreds.Store(live)
+	return r
+}
+
+// rotateTo replaces the KES key file with a key generated from seedByte and
+// the certificate file with one for it carrying issueNumber.
+func (r *pqReloadNode) rotateTo(t *testing.T, seedByte byte, issueNumber uint64) []byte {
+	t.Helper()
+	sk, vk, err := kes.Sum6FNDSA512.KeyGen(bytes.Repeat([]byte{seedByte}, 32))
+	require.NoError(t, err)
+	kesKF, err := bursa.PQKESSigningKeyFile(sk)
+	require.NoError(t, err)
+	data, err := json.Marshal(kesKF)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(r.kesPath, data, 0o600))
+	opCert, coldVkey, err := ledger.CreateOpCertPQ(
+		vk, issueNumber, 0, pqcrypto.AlgFNDSA512, r.keys.ColdSeed,
+	)
+	require.NoError(t, err)
+	payload, err := cbor.Encode([]any{
+		[]any{
+			opCert.KesVkey, opCert.IssueNumber, opCert.KesPeriod,
+			opCert.ColdSignature,
+		},
+		coldVkey,
+	})
+	require.NoError(t, err)
+	data, err = json.Marshal(bursa.KeyFile{
+		Type:    "NodeOperationalCertificatePQ_EXPERIMENTAL",
+		CborHex: hex.EncodeToString(payload),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(r.certPath, data, 0o644))
+	return vk
+}
+
+func (r *pqReloadNode) reload() error {
+	return r.reloadBlockProducerCredentials(
+		0, true, func(*forging.PoolCredentials) error { return nil },
+	)
+}
+
+func TestReloadUnderThePostQuantumGateRotatesTheKESKey(t *testing.T) {
+	t.Parallel()
+	r := newPQReloadNode(t)
+	oldVkey := r.live.GetKESVKey()
+	newVkey := r.rotateTo(t, 0x55, 2)
+
+	require.NoError(t, r.reload())
+
+	require.Equal(t, uint64(2), r.live.GetOpCert().IssueNumber)
+	require.Equal(t, newVkey, r.live.GetKESVKey())
+	require.NotEqual(t, oldVkey, r.live.GetKESVKey())
+	require.NotZero(t, r.live.OpCertExpiryPeriod())
+}
+
+func TestReloadUnderThePostQuantumGateRefusesTheSameKESKey(t *testing.T) {
+	t.Parallel()
+	r := newPQReloadNode(t)
+	oldVkey := r.live.GetKESVKey()
+	// The same key under a higher issue number: only the certificate changed.
+	r.rotateTo(t, 0x11, 2)
+
+	require.ErrorIs(t, r.reload(), errPQCredentialReload)
+	require.Equal(t, uint64(1), r.live.GetOpCert().IssueNumber)
+	require.Equal(t, oldVkey, r.live.GetKESVKey())
+}
+
+func TestReloadUnderThePostQuantumGateRefusesALowerIssueNumber(t *testing.T) {
+	t.Parallel()
+	r := newPQReloadNode(t)
+	oldVkey := r.live.GetKESVKey()
+	r.rotateTo(t, 0x55, 1)
+
+	require.ErrorIs(t, r.reload(), errPQCredentialReload)
+	require.Equal(t, oldVkey, r.live.GetKESVKey())
 }

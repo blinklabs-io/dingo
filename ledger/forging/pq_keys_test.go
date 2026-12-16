@@ -67,17 +67,34 @@ func writePQKeyFiles(
 	vrfKF, err := bursa.PQVRFSigningKeyFile(keys.VRFSeed[:])
 	require.NoError(t, err)
 	out.vrf = write("vrf.skey", vrfKF, 0o600)
+	out.kes = filepath.Join(dir, "kes.skey")
+	out.opCert = filepath.Join(dir, "opcert.cert")
+	rotatePQKESKey(t, out, 0x11, 0, kesPeriod)
+	return out
+}
 
-	// A fresh key per test: the signer evolves and persists the file it is
-	// given, so tests must not share one.
-	sk, vk, err := kes.Sum6FNDSA512.KeyGen(bytes.Repeat([]byte{0x11}, 32))
+// rotatePQKESKey replaces the KES key file and operational certificate of
+// paths in place with a key generated from seedByte and a certificate with
+// issueNumber, the way an operator rotates a pool's hot key. It returns the
+// new key's verification key.
+func rotatePQKESKey(
+	t *testing.T,
+	paths pqKeyPaths,
+	seedByte byte,
+	issueNumber, kesPeriod uint64,
+) []byte {
+	t.Helper()
+	keys := testutil.NewPQKeys(t)
+	sk, vk, err := kes.Sum6FNDSA512.KeyGen(bytes.Repeat([]byte{seedByte}, 32))
 	require.NoError(t, err)
 	kesKF, err := bursa.PQKESSigningKeyFile(sk)
 	require.NoError(t, err)
-	out.kes = write("kes.skey", kesKF, 0o600)
+	data, err := json.Marshal(kesKF)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(paths.kes, data, 0o600))
 
 	opCert, coldVkey, err := ledger.CreateOpCertPQ(
-		vk, 0, kesPeriod, pqcrypto.AlgFNDSA512, keys.ColdSeed,
+		vk, issueNumber, kesPeriod, pqcrypto.AlgFNDSA512, keys.ColdSeed,
 	)
 	require.NoError(t, err)
 	payload, err := cbor.Encode([]any{
@@ -88,11 +105,41 @@ func writePQKeyFiles(
 		coldVkey,
 	})
 	require.NoError(t, err)
-	out.opCert = write("opcert.cert", bursa.KeyFile{
+	data, err = json.Marshal(bursa.KeyFile{
 		Type:    pqOpCertFileType,
 		CborHex: hex.EncodeToString(payload),
-	}, 0o644)
-	return out
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(paths.opCert, data, 0o644))
+	return vk
+}
+
+// loadValidatedPQCredentials loads and validates a post-quantum pool's
+// credentials from paths for KES period 0.
+func loadValidatedPQCredentials(
+	t *testing.T,
+	cfg *pqcrypto.Config,
+	paths pqKeyPaths,
+) *PoolCredentials {
+	t.Helper()
+	creds := NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadPQFromFiles(
+		cfg, paths.vrf, paths.kes, paths.opCert,
+	))
+	require.NoError(t, creds.ValidateOpCert())
+	require.NoError(t, creds.ValidateKESPeriod(
+		synthGenesis(100, 62, time.Second, time.Unix(0, 0)), 0,
+	))
+	return creds
+}
+
+func readPQKESKeyFile(t *testing.T, path string) (period uint64, vkey []byte) {
+	t.Helper()
+	sk, err := loadPQKESKey(path)
+	require.NoError(t, err)
+	defer sk.Zeroize()
+	return sk.Period, bytes.Clone(sk.PublicKey())
 }
 
 func TestLoadPQFromFilesSignsAndValidates(t *testing.T) {
@@ -403,4 +450,75 @@ func TestBuildBlockUsesPrecomputedPQVRFProof(t *testing.T) {
 	valid, err := cfg.VRFParams().Verify(paths.vrfVkey, alpha, cachedOutput, got)
 	require.NoError(t, err)
 	require.True(t, valid)
+}
+
+func TestPQKESSignerRefusesToPersistOverAReplacedKeyFile(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	sk, err := loadPQKESKey(paths.kes)
+	require.NoError(t, err)
+	signer := newPQKESSigner(sk, 0, paths.kes)
+	t.Cleanup(func() { _ = signer.Close() })
+
+	newVkey := rotatePQKESKey(t, paths, 0x55, 1, 0)
+
+	_, err = signer.Sign(2, []byte("header body"))
+	require.Error(t, err, "a key whose file was replaced must not persist")
+	period, vkey := readPQKESKeyFile(t, paths.kes)
+	require.Equal(t, newVkey, vkey, "the replacement key file is untouched")
+	require.Zero(t, period)
+}
+
+func TestReplaceWithRotatesPQKESKey(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	live := loadValidatedPQCredentials(t, cfg, paths)
+	oldVkey := live.GetKESVKey()
+
+	newVkey := rotatePQKESKey(t, paths, 0x55, 1, 0)
+	next := loadValidatedPQCredentials(t, cfg, paths)
+	require.NoError(t, live.ReplaceWith(next))
+
+	require.Equal(t, newVkey, live.GetKESVKey())
+	require.NotEqual(t, oldVkey, live.GetKESVKey())
+	require.Equal(t, uint64(1), live.GetOpCert().IssueNumber)
+
+	generation := live.acquireCredentialGeneration()
+	defer generation.release()
+	msg := []byte("header body")
+	sig, err := generation.kesSign(3, msg)
+	require.NoError(t, err)
+	ok, err := pqcrypto.KESVerifyObject(newVkey, 3, msg, sig)
+	require.NoError(t, err)
+	require.True(t, ok, "signs with the new key evolved to the period")
+	ok, err = pqcrypto.KESVerifyObject(oldVkey, 3, msg, sig)
+	require.NoError(t, err)
+	require.False(t, ok, "does not sign with the retired key")
+}
+
+// An attempt that selected its credentials before a rotation still holds the
+// outgoing signer. The key file now belongs to the new key, so that signer
+// must not write its evolved key over it.
+func TestRetiredPQKESSignerDoesNotOverwriteTheNewKeyFile(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	live := loadValidatedPQCredentials(t, cfg, paths)
+	inFlight := live.acquireCredentialGeneration()
+	defer inFlight.release()
+
+	newVkey := rotatePQKESKey(t, paths, 0x55, 1, 0)
+	next := loadValidatedPQCredentials(t, cfg, paths)
+	require.NoError(t, live.ReplaceWith(next))
+
+	msg := []byte("header body")
+	_, err := inFlight.kesSign(0, msg)
+	require.NoError(t, err, "the slot it was selected for is still signed")
+	_, err = inFlight.kesSign(2, msg)
+	require.Error(t, err, "the retired signer cannot evolve past its file")
+	period, vkey := readPQKESKeyFile(t, paths.kes)
+	require.Equal(t, newVkey, vkey, "the new key file is untouched")
+	require.Zero(t, period)
 }

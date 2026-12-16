@@ -348,6 +348,9 @@ func (s *pqKESSigner) persistLocked() error {
 	if s.persisted >= s.key.Period {
 		return nil
 	}
+	if err := s.checkKeyFileOwnedLocked(); err != nil {
+		return err
+	}
 	kf, err := bursa.PQKESSigningKeyFile(s.key)
 	if err != nil {
 		return fmt.Errorf("failed to encode evolved KES key: %w", err)
@@ -368,6 +371,38 @@ func (s *pqKESSigner) persistLocked() error {
 	// its reader sign periods this key has left behind.
 	if err := os.Remove(s.statePath + pqKESStateSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("failed to remove superseded KES key copy: %w", err)
+	}
+	return nil
+}
+
+// checkKeyFileOwnedLocked refuses a write when the key file no longer holds
+// this signer's key. An operator rotation replaces that file with the new
+// key, and a signer that outlives the rotation (an attempt that selected its
+// credentials earlier) would otherwise write its evolved key over the new one,
+// leaving a restart to resume the retired key. A file that cannot be read is
+// refused too. Callers hold s.mu.
+func (s *pqKESSigner) checkKeyFileOwnedLocked() error {
+	kf, err := readKeyEnvelope(s.statePath, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
+	}
+	period, data, err := bursa.ParsePQKESSigningKeyFile(kf)
+	if err != nil {
+		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
+	}
+	defer wipeCredentialBytes(data)
+	onDisk, err := kes.Sum6FNDSA512.SecretKeyFromBytes(period, data)
+	if err != nil {
+		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
+	}
+	defer onDisk.Zeroize()
+	if !bytes.Equal(onDisk.PublicKey(), s.key.PublicKey()) {
+		return errors.New(
+			"refusing to sign: the KES key file holds a different key than the one in use; reload the credentials",
+		)
 	}
 	return nil
 }
@@ -413,6 +448,10 @@ func writeFileDurable(path string, data []byte) (retErr error) {
 // Close erases the key. It waits for background work to finish.
 func (s *pqKESSigner) Close() error {
 	s.mu.Lock()
+	if s.key == nil {
+		s.mu.Unlock()
+		return nil
+	}
 	s.closed = true
 	for s.computing {
 		s.cond.Wait()

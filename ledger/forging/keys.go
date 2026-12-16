@@ -379,10 +379,17 @@ func (pc *PoolCredentials) SetPrecomputedVRFSource(src PrecomputedVRFSource) {
 // abandoned, and it is safe to call more than once.
 func (pc *PoolCredentials) Close() {
 	pc.mu.Lock()
-	defer pc.mu.Unlock()
+	signer, _ := pc.remoteSigner.(*pqKESSigner)
 	pc.generation++
 	pc.closed = true
 	pc.clearUnsafe()
+	pc.mu.Unlock()
+	// The in-process post-quantum signer holds the evolving KES key; unlike an
+	// agent client nothing else closes it. It waits for its background work,
+	// so it runs without the credential lock.
+	if signer != nil {
+		_ = signer.Close()
+	}
 }
 
 var errCredentialsClosed = errors.New("pool credentials are closed")

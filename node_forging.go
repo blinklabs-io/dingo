@@ -15,6 +15,7 @@
 package dingo
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -178,7 +179,8 @@ func agentMaterialFromPushedKey(
 // In KES agent sign mode it re-reads the VRF key and the operational
 // certificate and moves signing to a client for the new certificate; in
 // serve-key mode it is refused, since the agent pushes each new key itself.
-// Under the post-quantum gate it is always refused.
+// Under the post-quantum gate it is refused unless the replacement carries a
+// different KES key and a higher operational certificate issue number.
 func (n *Node) ReloadBlockProducerCredentials() error {
 	// The reload reads n.ledgerState and the live credentials, both of which
 	// those operations replace, from its own goroutine. Holding the gates for
@@ -232,8 +234,11 @@ func (n *Node) reloadPoolCredentials(
 			}
 		}()
 	}
-	if n.config.cardanoNodeConfig.PQConfig().Active() {
-		return errPQCredentialReload
+	if n.config.cardanoNodeConfig.PQConfig().Active() &&
+		ks.kesAgentConfigured() {
+		return errors.New(
+			"a KES agent is not supported with post-quantum cryptography",
+		)
 	}
 	if ks.kesAgentConfigured() {
 		if !ks.kesAgentSignMode() {
@@ -262,6 +267,11 @@ func (n *Node) reloadPoolCredentials(
 	// ReplaceWith empties next on success, so this only wipes a replacement
 	// that was refused.
 	defer next.Close()
+	if n.config.cardanoNodeConfig.PQConfig().Active() {
+		if err := checkPQKESRotation(live, next); err != nil {
+			return err
+		}
+	}
 	if err := ledgerCheck(next); err != nil {
 		return fmt.Errorf("reloaded credentials failed ledger check: %w", err)
 	}
@@ -280,6 +290,27 @@ func (n *Node) reloadPoolCredentials(
 		"new_opcert_kes_period", newKESPeriod,
 		"opcert_expiry_period", live.OpCertExpiryPeriod(),
 	)
+	return nil
+}
+
+// checkPQKESRotation accepts next only when it replaces live's KES key and
+// carries a strictly higher operational certificate issue number.
+func checkPQKESRotation(live, next *forging.PoolCredentials) error {
+	liveCert, nextCert := live.GetOpCert(), next.GetOpCert()
+	if liveCert == nil || nextCert == nil {
+		return errPQCredentialReload
+	}
+	if bytes.Equal(live.GetKESVKey(), next.GetKESVKey()) {
+		return fmt.Errorf("%w: the KES key is unchanged", errPQCredentialReload)
+	}
+	if nextCert.IssueNumber <= liveCert.IssueNumber {
+		return fmt.Errorf(
+			"%w: operational certificate issue number %d is not above the loaded %d",
+			errPQCredentialReload,
+			nextCert.IssueNumber,
+			liveCert.IssueNumber,
+		)
+	}
 	return nil
 }
 
