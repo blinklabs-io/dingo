@@ -188,6 +188,7 @@ var logPlainConfigFields = []string{
 	"BarkHost",
 	"BarkLifecycleEnabled",
 	"BarkLifecycleOperatorCertificateFingerprints",
+	"BarkMaxRequestBytes",
 	"BarkOperatorCertificateFingerprints",
 	"BarkPort",
 	"AdvertiseAddress",

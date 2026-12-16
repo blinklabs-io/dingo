@@ -595,6 +595,11 @@ var flagSpecs = []flagSpec{
 		"bark-archive-caller-lookups-per-second",
 		"sustained Bark ArchiveService block lookups per second for one caller address or IPv6 /64 (0 = unlimited)",
 	),
+	intFlag(
+		"BarkMaxRequestBytes",
+		"bark-max-request-bytes",
+		"largest Bark request message in bytes, compressed and decompressed (0 = unlimited)",
+	),
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",

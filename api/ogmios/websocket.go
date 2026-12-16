@@ -63,6 +63,9 @@ func (t *transport) runWebSocket(
 	if s.release != nil {
 		defer s.release()
 	}
+	if t.maxRequestBytes > 0 {
+		conn.SetReadLimit(t.maxRequestBytes)
+	}
 	// Any frame from the peer, including a pong, clears the count of pings
 	// sent since the peer last spoke, so a silently dead connection is
 	// dropped once missedHeartbeats pings have gone unanswered and its

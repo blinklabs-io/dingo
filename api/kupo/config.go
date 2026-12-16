@@ -28,4 +28,7 @@ type Config struct {
 	ListenAddress      string
 	CORSAllowedOrigins []string
 	TLS                apiconfig.EffectiveTLS
+	// MaxRequestBodyBytes bounds a request body. Zero or less is unlimited;
+	// the provider default is DefaultMaxRequestBodyBytes.
+	MaxRequestBodyBytes int64
 }
