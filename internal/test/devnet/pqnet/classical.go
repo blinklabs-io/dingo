@@ -50,8 +50,9 @@ func writeClassicalPoolKeys(
 	root bip32.XPrv,
 	account uint32,
 	dir string,
+	rotateKESPeriod uint64,
 ) (*poolKeys, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "rotate"), 0o700); err != nil {
 		return nil, err
 	}
 	write := func(name string, kf bursa.KeyFile, err error) error {
@@ -124,6 +125,32 @@ func writeClassicalPoolKeys(
 		opCert, coldVkey,
 	); err != nil {
 		return nil, err
+	}
+	if rotateKESPeriod > 0 {
+		// Any 32-byte seed makes a Sum6 key; hashing the first seed keeps
+		// the second key deterministic and distinct from it.
+		kesKey, kesVkey, err := bursa.GetKESKeyPair(
+			lcommon.Blake2b256Hash(append(kesSeed, 'r')).Bytes(),
+		)
+		if err != nil {
+			return nil, err
+		}
+		kf, err = bursa.GetKESSKey(kesKey)
+		if err := write("rotate/kes.skey", kf, err); err != nil {
+			return nil, err
+		}
+		opCert, err := ledger.CreateOpCert(kesVkey, 1, rotateKESPeriod, coldSeed)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeOpCert(
+			filepath.Join(dir, "rotate", "opcert.cert"),
+			"NodeOperationalCertificate",
+			"Operational Certificate",
+			opCert, coldVkey,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	acct, err := bursa.GetAccountKey(root, account)

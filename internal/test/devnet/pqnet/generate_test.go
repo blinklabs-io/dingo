@@ -291,3 +291,43 @@ func TestGenerateLeiosOfferLeadRarelyWithholdsAnEndorserBlock(t *testing.T) {
 		)
 	}
 }
+
+func TestGenerateWritesRotationCredentialsUnderTheSamePool(t *testing.T) {
+	t.Parallel()
+	for _, pq := range []bool{true, false} {
+		out := t.TempDir()
+		cfg := testConfig(out, pq, false)
+		cfg.rotateKESPeriod = 40
+		require.NoError(t, generate(cfg))
+
+		nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
+			filepath.Join(out, "config", "config.json"),
+		)
+		require.NoError(t, err)
+		keys := filepath.Join(out, "keys", "pool1")
+		load := func(kes, opcert string) *forging.PoolCredentials {
+			creds := forging.NewPoolCredentials()
+			t.Cleanup(creds.Close)
+			if pq {
+				require.NoError(t, creds.LoadPQFromFiles(
+					nodeCfg.PQConfig(), filepath.Join(keys, "vrf.skey"), kes, opcert,
+				))
+			} else {
+				require.NoError(t, creds.LoadFromFiles(
+					filepath.Join(keys, "vrf.skey"), kes, opcert,
+				))
+			}
+			require.NoError(t, creds.ValidateOpCert(), "pq=%v", pq)
+			return creds
+		}
+		first := load(filepath.Join(keys, "kes.skey"), filepath.Join(keys, "opcert.cert"))
+		second := load(
+			filepath.Join(keys, "rotate", "kes.skey"),
+			filepath.Join(keys, "rotate", "opcert.cert"),
+		)
+		require.Equal(t, first.GetPoolID(), second.GetPoolID(), "pq=%v", pq)
+		require.NotEqual(t, first.GetKESVKey(), second.GetKESVKey(), "pq=%v", pq)
+		require.EqualValues(t, 1, second.GetOpCert().IssueNumber, "pq=%v", pq)
+		require.EqualValues(t, 40, second.GetOpCert().KESPeriod, "pq=%v", pq)
+	}
+}

@@ -82,6 +82,10 @@ type config struct {
 	// for small transactions to fill an endorser block.
 	ebTxsSize        uint64
 	ebReferencesSize uint64
+	// rotateKESPeriod, when non-zero, also writes each pool a second KES key
+	// and an operational certificate with issue number 1 starting at this
+	// KES period, under keys/POOL/rotate, for a run to swap in and reload.
+	rotateKESPeriod uint64
 }
 
 type poolKeys struct {
@@ -210,9 +214,9 @@ func writeModePoolKeys(
 	dir string,
 ) (*poolKeys, error) {
 	if cfg.pq {
-		return writePoolKeys(root, paramsSeed, account, dir)
+		return writePoolKeys(root, paramsSeed, account, dir, cfg.rotateKESPeriod)
 	}
-	return writeClassicalPoolKeys(root, account, dir)
+	return writeClassicalPoolKeys(root, account, dir, cfg.rotateKESPeriod)
 }
 
 func writePoolKeys(
@@ -220,8 +224,9 @@ func writePoolKeys(
 	paramsSeed [pqcrypto.VRFSeedSize]byte,
 	account uint32,
 	dir string,
+	rotateKESPeriod uint64,
 ) (*poolKeys, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "rotate"), 0o700); err != nil {
 		return nil, err
 	}
 	write := func(name string, kf bursa.KeyFile, err error) error {
@@ -297,6 +302,30 @@ func writePoolKeys(
 		opCert, coldVkey,
 	); err != nil {
 		return nil, err
+	}
+	if rotateKESPeriod > 0 {
+		kesKey, kesVkey, err := bursa.DerivePQKES(root, account, 1)
+		if err != nil {
+			return nil, err
+		}
+		kf, err = bursa.PQKESSigningKeyFile(kesKey)
+		if err := write("rotate/kes.skey", kf, err); err != nil {
+			return nil, err
+		}
+		opCert, coldVkey, err := ledger.CreateOpCertPQ(
+			kesVkey, 1, rotateKESPeriod, pqcrypto.AlgFNDSA512, cold.Seed,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeOpCert(
+			filepath.Join(dir, "rotate", "opcert.cert"),
+			"NodeOperationalCertificatePQ_EXPERIMENTAL",
+			"Operational Certificate (post-quantum, experimental)",
+			opCert, coldVkey,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	stakeKey, err := bursa.NewPQKey(root, bursa.PQRoleStake, account, 0)

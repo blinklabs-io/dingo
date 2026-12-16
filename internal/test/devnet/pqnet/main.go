@@ -46,6 +46,10 @@ func main() {
 		&cfg.slotsPerKESPeriod, "slots-per-kes-period", 100,
 		"slots per KES period",
 	)
+	flag.Uint64Var(
+		&cfg.rotateKESPeriod, "rotate-kes-period", 0,
+		"also write each pool a second KES key and an issue-1 operational certificate starting at this KES period (0: none)",
+	)
 	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
 	flag.IntVar(&cfg.securityParam, "security-param", 10, "genesis security parameter k")
 	flag.Float64Var(
