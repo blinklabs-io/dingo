@@ -204,11 +204,14 @@ func dropAliasedPeers(
 				dup = true
 			}
 		}
-		if dup {
-			continue
-		}
+		// A dropped alias's addresses are recorded too: a multi-homed alias
+		// links its other addresses to the kept peer's server, so a later
+		// name resolving only to one of them is the same server.
 		for _, k := range keys {
 			seen[k] = struct{}{}
+		}
+		if dup {
+			continue
 		}
 		kept = append(kept, p)
 	}

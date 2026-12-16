@@ -455,3 +455,30 @@ func TestResolveLedgerPeersCollapsesAliasesWrittenDifferently(t *testing.T) {
 		{Host: "other-zone.a.example.com", Port: 3141},
 	}, peers)
 }
+
+func TestResolveLedgerPeersCollapsesAliasesThroughDroppedMultiHomedAlias(t *testing.T) {
+	t.Parallel()
+	resolver := &hostResolver{
+		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+			testPrefix + ".a.example.com": {
+				{Target: "one.a.example.com.", Port: 3141, Priority: 1},
+				{Target: "multi.a.example.com.", Port: 3141, Priority: 2},
+				{Target: "second.a.example.com.", Port: 3141, Priority: 3},
+			},
+		}},
+		hosts: map[string][]string{
+			"one.a.example.com":    {"192.0.2.1"},
+			"multi.a.example.com":  {"192.0.2.1", "192.0.2.9"},
+			"second.a.example.com": {"192.0.2.9"},
+		},
+	}
+	peers, err := ResolveLedgerPeers(
+		context.Background(),
+		LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+		[]string{"a.example.com"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []Peer{
+		{Host: "one.a.example.com", Port: 3141},
+	}, peers)
+}
