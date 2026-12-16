@@ -2378,7 +2378,10 @@ type LedgerState struct {
 	rollbackHistory   []rollbackRecord // bounded recent rollback records
 	// rollbackCounts preserves exact per-connection/point loop counts across
 	// rollbackHistory's event cap. Each entry keeps only the two timestamps
-	// needed by the loop threshold and is pruned by rollbackLoopWindow.
+	// needed by the loop threshold and is pruned by rollbackLoopWindow. It
+	// holds at most maxRollbackCounts entries; over the cap, the connection
+	// with the most entries loses its oldest one, preferring entries that
+	// have not reached the loop threshold.
 	rollbackCounts map[rollbackCountKey]rollbackCountRecord
 	// resyncCoalesce records the last resync request published per
 	// connection, so one divergence episode publishes a single request.
