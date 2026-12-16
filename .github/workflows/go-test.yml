@@ -382,7 +382,7 @@ jobs:
     runs-on: ubuntu-26.04
     # Backstop only, replacing GitHub's 360-minute default; the per-step
     # -timeout values are the diagnostics. The slow steps serialize:
-    # db-integration (10m), live-lifecycle (20m) and the service-backed
+    # db-integration (25m), live-lifecycle (20m) and the service-backed
     # packages (60m). internal/docsparity's
     # TestPackageTimeoutsStayUnderJobBackstops keeps that ordering.
     timeout-minutes: 120
