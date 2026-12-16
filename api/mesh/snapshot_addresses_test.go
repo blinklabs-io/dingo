@@ -21,19 +21,21 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
-// A block's transactions read through a snapshot carry the on-chain address
-// of their outputs. A pointer address has the same credential columns as an
-// enterprise address, so only the address index tells them apart.
-func TestMeshSnapshotBlockTransactionsReportOnChainAddress(t *testing.T) {
-	t.Parallel()
-
-	_, indexerDB := newAdapterDatabase(t)
+// seedPointerOutputTx inserts a block holding one transaction whose only
+// output is paid to a pointer address. A pointer address has the same
+// credential columns as an enterprise address, so only the address index
+// tells them apart.
+func seedPointerOutputTx(
+	t *testing.T,
+) (indexerDB *database.Database, pointer lcommon.Address, blockHash, txHash []byte) {
+	t.Helper()
+	_, indexerDB = newAdapterDatabase(t)
 	raw, err := sql.Open(
 		"sqlite",
 		"file:"+filepath.Join(indexerDB.DataDir(), "metadata.sqlite")+
@@ -51,11 +53,11 @@ func TestMeshSnapshotBlockTransactionsReportOnChainAddress(t *testing.T) {
 		payment...,
 	)
 	pointerBytes = append(pointerBytes, 0x01, 0x00, 0x00)
-	pointer, err := lcommon.NewAddressFromBytes(pointerBytes)
+	pointer, err = lcommon.NewAddressFromBytes(pointerBytes)
 	require.NoError(t, err)
 
-	blockHash := testHash(0x5e)
-	txHash := testHash(0x5f)
+	blockHash = testHash(0x5e)
+	txHash = testHash(0x5f)
 	_, err = raw.Exec(
 		`INSERT INTO block_identity (id, hash) VALUES (1, ?)`, blockHash,
 	)
@@ -77,12 +79,19 @@ INSERT INTO utxo_address (utxo_id, address)
 SELECT id, ? FROM utxo WHERE tx_id = 7 AND output_idx = 0`,
 		[]byte(pointer.String()))
 	require.NoError(t, err)
+	return indexerDB, pointer, blockHash, txHash
+}
 
+// A block's transactions read through a snapshot carry the on-chain address
+// of their outputs.
+func TestMeshSnapshotBlockTransactionsReportOnChainAddress(t *testing.T) {
+	t.Parallel()
+
+	indexerDB, pointer, blockHash, _ := seedPointerOutputTx(t)
 	require.NoError(t, NewMeshDatabase(indexerDB).ReadSnapshot(
 		context.Background(),
 		func(ctx context.Context, snap MeshSnapshot) error {
-			var txs []models.Transaction
-			txs, err = snap.GetTransactionsByBlockHash(ctx, blockHash)
+			txs, err := snap.GetTransactionsByBlockHash(ctx, blockHash)
 			require.NoError(t, err)
 			require.Len(t, txs, 1)
 			require.Len(t, txs[0].Outputs, 1)
@@ -92,4 +101,18 @@ SELECT id, ? FROM utxo WHERE tx_id = 7 AND output_idx = 0`,
 			return nil
 		},
 	))
+}
+
+// A transaction read by hash carries the on-chain address of its outputs.
+func TestMeshGetTransactionByHashReportsOnChainAddress(t *testing.T) {
+	t.Parallel()
+
+	indexerDB, pointer, _, txHash := seedPointerOutputTx(t)
+	tx, err := NewMeshDatabase(indexerDB).GetTransactionByHash(
+		context.Background(), txHash,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+	require.Len(t, tx.Outputs, 1)
+	require.Equal(t, pointer.String(), string(tx.Outputs[0].Address))
 }
