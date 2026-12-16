@@ -51,6 +51,10 @@ type supersededSessionValidator struct {
 	// recovers, unless unbounded is set.
 	failuresLeft atomic.Int32
 	unbounded    bool
+	// staleCommit makes the next commit report that the ledger moved and
+	// then fails every later session, as a ledger that moved under an
+	// admission and is still mid-transition when the pool rebuilds.
+	staleCommit atomic.Bool
 }
 
 func (v *supersededSessionValidator) ValidateTx(gledger.Transaction) error {
@@ -99,7 +103,13 @@ func (v *supersededSessionValidator) WithTxValidationSession(
 			return nil
 		},
 		current,
-		func(commit func() error) (bool, error) { return true, commit() },
+		func(commit func() error) (bool, error) {
+			if v.staleCommit.CompareAndSwap(true, false) {
+				v.failing.Store(true)
+				return false, nil
+			}
+			return true, commit()
+		},
 	)
 }
 
@@ -195,4 +205,25 @@ func TestMempoolAdmissionRetriesLedgerSupersededParent(t *testing.T) {
 	))
 	require.Equal(t, int32(1), v.failures.Load())
 	require.Len(t, pool.Transactions(), 1)
+}
+
+// A submission whose ledger moved under it, and whose rebuild then meets the
+// superseded-parent error, reports the pending state as moved rather than
+// rejecting the transaction.
+func TestMempoolAdmissionReconcileSupersededReportsPendingStateMoved(
+	t *testing.T,
+) {
+	t.Parallel()
+	txBytes, err := hex.DecodeString(supersededTestTxHex)
+	require.NoError(t, err)
+	v := &supersededSessionValidator{unbounded: true}
+	v.staleCommit.Store(true)
+	pool, _ := newSupersededTestMempool(t, v, &supersededLogBuffer{})
+	err = pool.AddTransaction(
+		context.Background(), uint(conway.EraIdConway), txBytes,
+	)
+	require.ErrorIs(t, err, mempool.ErrPendingStateMoved)
+	require.ErrorIs(t, err, ledger.ErrLeiosValidationParentSuperseded)
+	require.Positive(t, v.failures.Load())
+	require.Empty(t, pool.Transactions())
 }
