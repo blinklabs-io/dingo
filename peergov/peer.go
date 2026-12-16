@@ -151,6 +151,11 @@ type Peer struct {
 	WarmValency uint
 	// GroupID identifies the topology group this peer belongs to (for valency tracking)
 	GroupID string
+	// localRootAccessPoints lists every configured local root (group, access
+	// point) pair that the last topology load merged into this peer. Access
+	// points that resolve to one endpoint share a peer, whose Address and
+	// GroupID keep only the last of them.
+	localRootAccessPoints []localRootAccessPoint
 
 	// StakeLovelace is the delegated stake, in lovelace, of the pool this
 	// peer was discovered from. StakeKnown distinguishes a known zero from
