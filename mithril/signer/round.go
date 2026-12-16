@@ -43,31 +43,35 @@ func (s *Signer) round(ctx context.Context) error {
 		return err
 	}
 	epoch := settings.Epoch
+	// A failed registration is for the next epoch's signing; it must not
+	// keep the signer from signing this one.
+	var registerErr error
 	if !s.progress.isRegistered(epoch) {
-		if err := s.register(ctx, epoch); err != nil {
-			if errors.Is(err, errRegistrationWindowClosed) {
-				s.cfg.Logger.Warn(
-					"mithril signer registration window closed",
-					"component", "mithril-signer",
-					"epoch", epoch,
-				)
-			} else {
-				return err
-			}
+		switch err := s.register(ctx, epoch); {
+		case err == nil:
+			s.progress.markRegistered(epoch)
+		case errors.Is(err, errRegistrationWindowClosed):
+			s.cfg.Logger.Warn(
+				"mithril signer registration window closed",
+				"component", "mithril-signer",
+				"epoch", epoch,
+			)
+			s.progress.markRegistered(epoch)
+		default:
+			registerErr = err
 		}
-		s.progress.markRegistered(epoch)
 	}
 	if s.progress.isSigned(epoch) {
-		return nil
+		return registerErr
 	}
 	done, err := s.signStakeDistribution(ctx, settings)
 	if err != nil {
-		return err
+		return errors.Join(registerErr, err)
 	}
 	if done {
 		s.progress.markSigned(epoch)
 	}
-	return nil
+	return registerErr
 }
 
 // registration is the signer's registration at the current KES period: its
@@ -212,6 +216,9 @@ func (s *Signer) signStakeDistribution(
 	if err != nil {
 		return false, err
 	}
+	if err := nextParams.ProtocolParameters.Validate(); err != nil {
+		return false, fmt.Errorf("next protocol parameters: %w", err)
+	}
 	message := mithril.ProtocolMessage{MessageParts: map[string]string{
 		"next_aggregate_verification_key": nextAVK,
 		"next_protocol_parameters":        nextParams.ProtocolParameters.ComputeHash(),
@@ -289,6 +296,13 @@ func (s *Signer) closeRegistration(
 	registered, err := s.cfg.Client.GetRegisteredSigners(ctx, registeredAt)
 	if err != nil {
 		return nil, err
+	}
+	if registered.RegisteredAt != registeredAt {
+		return nil, fmt.Errorf(
+			"signers requested for registration epoch %d registered at epoch %d",
+			registeredAt,
+			registered.RegisteredAt,
+		)
 	}
 	if registered.SigningAt != signingAt {
 		return nil, fmt.Errorf(

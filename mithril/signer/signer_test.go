@@ -182,6 +182,11 @@ type stubAggregator struct {
 	current, next []mithril.AggregatorSigner
 	stakes        map[string]uint64
 
+	// nextParams, when set, replaces the next epoch's protocol parameters;
+	// registeredAtShift offsets the registered_at the stub reports.
+	nextParams        *mithril.ProtocolParameters
+	registeredAtShift uint64
+
 	// failEpochSettings is the number of epoch-settings requests to fail.
 	failEpochSettings atomic.Int32
 	// signatureStatus is the status returned for the next signature
@@ -232,6 +237,10 @@ func newStubAggregator(t *testing.T) *stubAggregator {
 				"/protocol-configuration/" + strconv.Itoa(testEpoch):   testParams,
 				"/protocol-configuration/" + strconv.Itoa(testEpoch+1): testNextParams,
 			}
+			if stub.nextParams != nil {
+				params["/protocol-configuration/"+strconv.Itoa(testEpoch+1)] =
+					*stub.nextParams
+			}
 			p, ok := params[r.URL.Path]
 			if !ok {
 				http.NotFound(w, r)
@@ -260,7 +269,7 @@ func newStubAggregator(t *testing.T) *stubAggregator {
 				strings.TrimPrefix(r.URL.Path, "/signers/registered/"), 10, 64,
 			)
 			out := mithril.RegisteredSigners{
-				RegisteredAt: registeredAt,
+				RegisteredAt: registeredAt + stub.registeredAtShift,
 				SigningAt:    registeredAt + 2,
 			}
 			for _, signer := range signers {
@@ -1053,4 +1062,75 @@ func TestRoundRefusesShortStakeAnswer(t *testing.T) {
 	err := s.round(t.Context())
 	require.ErrorContains(t, err, "ledger returned 0 stakes")
 	assert.Empty(t, s.stub.signatures)
+}
+
+// A failed registration for the next epoch does not stop the signer from
+// signing the current one.
+func TestRoundSignsWhenRegistrationFails(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{ownIsCurrent: true})
+	s.stub.registerStatuses <- 550
+
+	err := s.round(t.Context())
+	require.Error(t, err, "the failed registration is still reported")
+	assert.Len(t, s.stub.registrations, 1)
+	assert.Len(t, s.stub.signatures, 1)
+
+	// Signing is final for the epoch; only the registration is retried.
+	require.NoError(t, s.round(t.Context()))
+	assert.Len(t, s.stub.registrations, 2)
+	assert.Len(t, s.stub.signatures, 1)
+}
+
+// Next-epoch parameters that cannot drive a lottery are never hashed into a
+// message the signer certifies.
+func TestRoundRefusesInvalidNextProtocolParameters(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{ownIsCurrent: true})
+	s.stub.nextParams = &mithril.ProtocolParameters{K: 1, M: 0, PhiF: 0.5}
+
+	err := s.round(t.Context())
+	require.ErrorContains(t, err, "next protocol parameters")
+	assert.Empty(t, s.stub.signatures)
+}
+
+// A registered-signers answer for another registration epoch is refused even
+// when its signing epoch matches.
+func TestRoundRefusesRegisteredSignersOfAnotherEpoch(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{ownIsCurrent: true})
+	s.stub.registeredAtShift = 1
+
+	err := s.round(t.Context())
+	require.ErrorContains(t, err, "registered at epoch")
+	assert.Empty(t, s.stub.signatures)
+}
+
+func TestNewReturnsMetricsRegistrationError(t *testing.T) {
+	t.Parallel()
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "dingo_mithril_signer_rounds_total",
+			Help: "A different collector under the same name.",
+		},
+	)))
+	keys := newPoolKeys(t, testOpCertStartPeriod)
+	stub := newStubAggregator(t)
+
+	require.NotPanics(t, func() {
+		_, err := New(Config{
+			KESKeyPath:          keys.kes,
+			OperationalCertPath: keys.opCert,
+			ColdVKeyPath:        keys.coldVKey,
+			STMKeyPath:          keys.stmKey,
+			Genesis:             testGenesis(),
+			Client:              mithril.NewClient(stub.srv.URL),
+			Slot:                func() (uint64, error) { return testSlot, nil },
+			Ledger:              fakeLedger{},
+			PoolStakes:          stub.ledgerStakes,
+			PromRegistry:        registry,
+		})
+		require.ErrorContains(t, err, "dingo_mithril_signer_rounds_total")
+	})
 }

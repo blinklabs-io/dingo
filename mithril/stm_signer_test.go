@@ -286,3 +286,32 @@ func TestSTMSigningKeyBytes(t *testing.T) {
 	_, err = STMSigningKeyFromBytes(over)
 	require.Error(t, err)
 }
+
+// A verification key listed under two parties would let one pool's key
+// stand in for another's in the committed registration.
+func TestNewSTMClosedRegistrationRejectsDuplicateKeys(t *testing.T) {
+	t.Parallel()
+	fx := loadSignerFixture(t)
+	require.GreaterOrEqual(t, len(fx.CurrentSigners), 1)
+	first := fx.CurrentSigners[0]
+	parties := append(
+		slices.Clone(fx.CurrentSigners),
+		MithrilStakeDistributionParty{
+			PartyID:         "copycat",
+			Stake:           first.Stake,
+			VerificationKey: first.VerificationKey,
+		},
+	)
+
+	_, err := NewSTMClosedRegistration(parties)
+	require.ErrorContains(t, err, "copycat")
+	require.ErrorContains(t, err, "verification key")
+}
+
+func TestProtocolParametersValidate(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, ProtocolParameters{K: 1, M: 1, PhiF: 0.5}.Validate())
+	require.ErrorContains(
+		t, ProtocolParameters{K: 1, M: 0, PhiF: 0.5}.Validate(), "M=0",
+	)
+}

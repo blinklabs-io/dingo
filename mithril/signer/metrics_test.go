@@ -25,8 +25,10 @@ import (
 func TestNewMetricsReusesRegisteredCollectors(t *testing.T) {
 	t.Parallel()
 	registry := prometheus.NewRegistry()
-	first := newMetrics(registry)
-	second := newMetrics(registry)
+	first, err := newMetrics(registry)
+	require.NoError(t, err)
+	second, err := newMetrics(registry)
+	require.NoError(t, err)
 
 	first.rounds.Inc()
 	require.Equal(t, float64(1), testutil.ToFloat64(second.rounds))

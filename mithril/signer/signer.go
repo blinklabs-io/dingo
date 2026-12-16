@@ -164,6 +164,10 @@ func newSigner(cfg Config, progress *roundProgress) (*Signer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive STM verification key: %w", err)
 	}
+	m, err := newMetrics(cfg.PromRegistry)
+	if err != nil {
+		return nil, err
+	}
 	s := &Signer{
 		cfg:      cfg,
 		creds:    creds,
@@ -171,7 +175,7 @@ func newSigner(cfg Config, progress *roundProgress) (*Signer, error) {
 		stmKey:   stmKey,
 		stmVK:    stmVK,
 		partyID:  creds.GetPoolID().String(),
-		metrics:  newMetrics(cfg.PromRegistry),
+		metrics:  m,
 		progress: progress,
 	}
 	if err := s.validateCredentials(); err != nil {

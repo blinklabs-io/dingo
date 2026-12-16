@@ -147,6 +147,7 @@ func NewSTMClosedRegistration(
 	reg := &STMClosedRegistration{
 		entries: make([]stmClosedRegistrationEntry, 0, len(parties)),
 	}
+	seen := make(map[string]string, len(parties))
 	for _, party := range parties {
 		vk, err := parseSTMSignerVerificationKey(party.VerificationKey)
 		if err != nil {
@@ -156,6 +157,14 @@ func NewSTMClosedRegistration(
 				err,
 			)
 		}
+		if other, dup := seen[string(vk)]; dup {
+			return nil, fmt.Errorf(
+				"signer %q verification key duplicates that of signer %q",
+				party.PartyID,
+				other,
+			)
+		}
+		seen[string(vk)] = party.PartyID
 		if reg.totalStake+party.Stake < reg.totalStake {
 			return nil, errors.New("total stake overflows uint64")
 		}

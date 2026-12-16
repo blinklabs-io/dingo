@@ -164,6 +164,11 @@ type ProtocolParameters struct {
 	PhiF float64 `json:"phi_f"`
 }
 
+// Validate reports whether the parameters can drive a signing lottery.
+func (p ProtocolParameters) Validate() error {
+	return validateSTMParameters(p)
+}
+
 // ComputeHash matches the upstream Mithril protocol-parameters hash.
 func (p ProtocolParameters) ComputeHash() string {
 	hasher := sha256.New()
