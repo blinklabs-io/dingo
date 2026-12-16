@@ -18,10 +18,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"github.com/blinklabs-io/dingo/internal/issuer"
 	"sync"
 	"sync/atomic"
 
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"

@@ -109,8 +109,10 @@ func PQBlock(t testing.TB, k *PQKeys, slot uint64) ledger.Block {
 		uint64(0), slot, make([]byte, 32), k.Issuer, k.VRFKey,
 		[]any{out, proof},
 		uint64(len(body)), bodyHash[:],
-		[]any{k.HotVkey, k.OpCert.IssueNumber, k.OpCert.KesPeriod,
-			k.OpCert.ColdSignature},
+		[]any{
+			k.HotVkey, k.OpCert.IssueNumber, k.OpCert.KesPeriod,
+			k.OpCert.ColdSignature,
+		},
 		[]any{uint64(dijkstra.MinProtocolVersionDijkstra), uint64(0)},
 		false, nil,
 	})

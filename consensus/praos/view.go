@@ -24,8 +24,8 @@ package praos
 
 import (
 	"bytes"
-	"github.com/blinklabs-io/dingo/internal/issuer"
 
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
