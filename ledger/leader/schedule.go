@@ -455,7 +455,7 @@ func (c *Calculator) CalculateSchedule(
 		}
 		if eligible {
 			schedule.AddLeaderSlot(slot)
-			if proofs != nil {
+			if proofs != nil && inputs != nil {
 				schedule.addVRFProof(slot, PrecomputedVRF{
 					Input:  inputs[slot-epochStartSlot],
 					Proof:  proofs[slot-epochStartSlot],
