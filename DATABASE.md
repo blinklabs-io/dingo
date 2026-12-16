@@ -6580,18 +6580,20 @@ carries a `block_hash`: the `Find*From` methods page by
 replaced at the same height would skip the replacement's earlier events. The
 handler reads the IndexerDB tip (`indexer_tip` sync state, written in the
 same transaction as the rows it covers) in the read transaction that serves the
-four reads, then releases the transaction and resolves, after the reads, both
-that tip and the cursor's hash. It fails the request with `FailedPrecondition`
-when the cursor hash is not found or resolves to a different block number, or
-when the snapshot's tip is no longer canonical: every row the snapshot holds is
-an ancestor of that tip, so a tip still canonical means the rows are on the
-current chain, while a same-height A to B to A reorg leaves the cursor block
-canonical again but the tip (and the rows) on the replaced chain. The same tip
-check covers `end_block_hash`. Resolving after the reads means a rollback that
-lands during the request cannot be missed, since the IndexerDB applies a
-rollback only after the chain has. The resolver reads the IndexerDB tip
-through the same connection pool, so the handler releases its read transaction
-before calling it.
+four reads, then releases the transaction and resolves, after the reads, the
+cursor's hash, the `end_block_hash`, and last that tip. It fails the request
+with `FailedPrecondition` when the cursor hash is not found or resolves to a
+different block number, or when the snapshot's tip is no longer canonical:
+every row the snapshot holds is an ancestor of that tip, so a tip still
+canonical means the rows are on the current chain, while a same-height A to B
+to A reorg leaves the cursor block canonical again but the tip (and the rows)
+on the replaced chain. The same tip check covers `end_block_hash`. The tip
+resolves after both hashes: a replacement landing between a tip check and a
+later hash resolution would cut rows of the replaced chain by a block of the
+replacement chain. Resolving after the reads means a rollback that lands during
+the request cannot be missed, since the IndexerDB applies a rollback only after
+the chain has. The resolver reads the IndexerDB tip through the same connection
+pool, so the handler releases its read transaction before calling it.
 Without a configured resolver, a request that sets `end_block_hash` or a
 `start_position` `block_hash` fails with `FailedPrecondition` instead of
 trusting an unchecked hash. Both `utxo_capacity` and `tx_capacity` default to
