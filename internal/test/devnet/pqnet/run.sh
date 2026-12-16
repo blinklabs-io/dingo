@@ -18,11 +18,21 @@
 # producers and one relay, all Dingo, in a run-owned directory.
 #
 # Usage:
-#   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS]
+#   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1]
+#
+#   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
+#   -l 0|1  Leios off (default 0) or on
 #
 # The dingo binary must be built with the post-quantum libraries available.
 # The script runs until interrupted or until the -t duration passes (default
-# 120), then stops the nodes it started. Logs are DIR/logs/*.log.
+# 120), then stops the nodes it started with SIGTERM and waits for them, so
+# complete tracing writes its final records. Per run it records:
+#   DIR/run.json            configuration, commit, host, load average
+#   DIR/logs/NODE.out       stdout: JSON log lines and stdout trace spans
+#   DIR/logs/NODE.err       stderr
+#   DIR/metrics/NODE.prom   Prometheus scrapes, each led by "# scrape UNIXTIME"
+#   DIR/resources.csv       per-process CPU ticks and RSS samples
+# Compare runs with: go run ./internal/test/devnet/pqnet/cmd/pqcompare DIR...
 
 set -euo pipefail
 
@@ -31,26 +41,43 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 RUN_DIR=""
 BASE_PORT=4100
 DURATION=120
+PQ=1
+LEIOS=0
+SCRAPE_INTERVAL=10
+SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:" opt; do
+while getopts "d:p:t:q:l:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
 	t) DURATION="${OPTARG}" ;;
+	q) PQ="${OPTARG}" ;;
+	l) LEIOS="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
+if [[ "${PQ}" != 0 && "${PQ}" != 1 ]] || [[ "${LEIOS}" != 0 && "${LEIOS}" != 1 ]]; then
+	echo "run.sh: -q and -l take 0 or 1" >&2
+	exit 2
+fi
 if [[ -z "${RUN_DIR}" ]]; then
 	RUN_DIR="$(mktemp -d -t dingo-pqnet.XXXXXX)"
 fi
-mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/bin"
+mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/bin" "${RUN_DIR}/metrics"
 # Dingo refuses a socket whose parent directory others can write.
 mkdir -m 700 -p "${RUN_DIR}/sock"
 
+as_bool() { if [[ "$1" == 1 ]]; then echo true; else echo false; fi; }
+
 pids=()
+names=()
+helpers=()
 cleanup() {
-	for pid in "${pids[@]}"; do
+	for pid in "${helpers[@]}"; do
 		kill "${pid}" 2>/dev/null || true
+	done
+	for pid in "${pids[@]}"; do
+		kill -TERM "${pid}" 2>/dev/null || true
 	done
 	wait 2>/dev/null || true
 }
@@ -59,7 +86,8 @@ trap cleanup EXIT INT TERM
 (cd "${REPO_ROOT}" &&
 	go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/dingo" ./cmd/dingo &&
 	go run ./internal/test/devnet/pqnet \
-		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}")
+		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
+		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")")
 
 start_node() {
 	local name="$1" index="$2" topology="$3" producer="$4"
@@ -73,7 +101,16 @@ start_node() {
 		DINGO_GENESIS_BOOTSTRAP_CORROBORATION_PEERS=0
 		DINGO_DEBUG=1
 		DINGO_UTXORPC_PORT="$((BASE_PORT + 80 + index))"
+		# Stdout carries both the log lines and the trace spans; JSON logs
+		# let the comparison tool tell the two apart.
+		DINGO_LOGGING_FORMAT=json
+		DINGO_TRACING_ENABLED=true
+		DINGO_TRACING_COMPLETE=true
+		DINGO_TRACING_STDOUT=true
 	)
+	if [[ "${LEIOS}" == 1 ]]; then
+		env_args+=(DINGO_RUN_MODE=leios)
+	fi
 	if [[ "${producer}" == "true" ]]; then
 		local keys="${RUN_DIR}/net/keys/${name}"
 		env_args+=(
@@ -81,6 +118,9 @@ start_node() {
 			CARDANO_SHELLEY_KES_KEY="${keys}/kes.skey"
 			CARDANO_SHELLEY_OPERATIONAL_CERTIFICATE="${keys}/opcert.cert"
 		)
+		if [[ "${LEIOS}" == 1 ]]; then
+			env_args+=(DINGO_LEIOS_VOTE_SIGNING_KEY_FILE="${keys}/leios-vote.skey")
+		fi
 	fi
 	mkdir -p "${RUN_DIR}/db/${name}"
 	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" serve \
@@ -90,9 +130,75 @@ start_node() {
 		--metrics-port "$((BASE_PORT + 40 + index))" \
 		--health-port "$((BASE_PORT + 60 + index))" \
 		--socket-path "${RUN_DIR}/sock/${name}.socket" \
-		>"${RUN_DIR}/logs/${name}.log" 2>&1 &
+		>"${RUN_DIR}/logs/${name}.out" 2>"${RUN_DIR}/logs/${name}.err" &
 	pids+=("$!")
+	names+=("${name}:${index}")
 }
+
+write_run_json() {
+	local end_load="$1"
+	local commit dirty=false
+	commit="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+	if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)" ]]; then
+		dirty=true
+	fi
+	cat >"${RUN_DIR}/run.json" <<EOF
+{
+  "pq": $(as_bool "${PQ}"),
+  "leios": $(as_bool "${LEIOS}"),
+  "base_port": ${BASE_PORT},
+  "duration_seconds": ${DURATION},
+  "scrape_interval_seconds": ${SCRAPE_INTERVAL},
+  "sample_interval_seconds": ${SAMPLE_INTERVAL},
+  "dingo_commit": "${commit}",
+  "dingo_tree_dirty": ${dirty},
+  "go_version": "$(go env GOVERSION)",
+  "nproc": $(nproc),
+  "clock_ticks_per_second": $(getconf CLK_TCK),
+  "loadavg_start": "${START_LOAD}",
+  "loadavg_end": "${end_load}"
+}
+EOF
+}
+
+# Appends "unix_time,node,cpu_ticks,rss_kb" every SAMPLE_INTERVAL seconds and
+# scrapes each node's metrics every SCRAPE_INTERVAL seconds.
+sampler() {
+	local tick=0 entry name index pid now stat rss
+	echo "unix_time,node,cpu_ticks,rss_kb" >"${RUN_DIR}/resources.csv"
+	while true; do
+		now="$(date +%s)"
+		for i in "${!pids[@]}"; do
+			name="${names[$i]%%:*}"
+			pid="${pids[$i]}"
+			if [[ -r "/proc/${pid}/stat" ]]; then
+				# Strip through the parenthesised command name; utime and stime
+				# are then the 12th and 13th fields.
+				stat="$(sed 's/^.*) //' "/proc/${pid}/stat" 2>/dev/null || true)"
+				rss="$(awk '/^VmRSS:/ {print $2}' "/proc/${pid}/status" 2>/dev/null || true)"
+				if [[ -n "${stat}" ]]; then
+					echo "${now},${name},$(awk '{print $12 + $13}' <<<"${stat}"),${rss:-0}" \
+						>>"${RUN_DIR}/resources.csv"
+				fi
+			fi
+		done
+		if ((tick % (SCRAPE_INTERVAL / SAMPLE_INTERVAL) == 0)); then
+			for entry in "${names[@]}"; do
+				name="${entry%%:*}"
+				index="${entry##*:}"
+				{
+					echo "# scrape ${now}"
+					curl -s --max-time 3 "http://127.0.0.1:$((BASE_PORT + 40 + index))/metrics" || true
+				} >>"${RUN_DIR}/metrics/${name}.prom"
+			done
+		fi
+		tick=$((tick + 1))
+		sleep "${SAMPLE_INTERVAL}"
+	done
+}
+
+START_LOAD="$(cut -d' ' -f1-3 /proc/loadavg)"
+write_run_json ""
 
 start_node pool1 1 pool1 true
 start_node pool2 2 pool2 true
@@ -100,4 +206,18 @@ start_node pool3 3 pool3 true
 start_node relay 0 relay false
 
 echo "run directory: ${RUN_DIR}"
+sampler &
+helpers+=("$!")
 sleep "${DURATION}"
+
+kill "${helpers[@]}" 2>/dev/null || true
+# Complete tracing writes its final records during a graceful shutdown, so
+# stop the nodes with SIGTERM and wait for each to exit.
+for pid in "${pids[@]}"; do
+	kill -TERM "${pid}" 2>/dev/null || true
+done
+for pid in "${pids[@]}"; do
+	wait "${pid}" 2>/dev/null || true
+done
+pids=()
+write_run_json "$(cut -d' ' -f1-3 /proc/loadavg)"

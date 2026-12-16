@@ -996,8 +996,42 @@ docker network ls | grep dingo-devnet                # inspect leftover networks
 
 ## Experimental post-quantum devnet
 
-`pqnet/` generates a separate Dingo-only network whose Shelley genesis carries
-a `pqCrypto` section, with deterministic post-quantum pool and faucet keys, and
-`pqnet/run.sh` runs three producers and a relay as local processes. It needs no
-Docker. Run `./pqnet/run.sh -p 4700 -t 300` and read the logs under the printed
-run directory; the nodes' metrics ports are the base port plus 40.
+`pqnet/` generates a separate Dingo-only network and `pqnet/run.sh` runs three
+producers and a relay as local processes. It needs no Docker. Four networks
+share pools, stake, timing, seed and topology and differ only in the crypto and
+the Leios setting:
+
+| Network | `run.sh` flags | Genesis and keys |
+|---|---|---|
+| PQ | `-q 1 -l 0` (default) | `pqCrypto` gate, PQ VRF, KES and OpCert, raised header, body and transaction limits |
+| Classical | `-q 0 -l 0` | no `pqCrypto`, Ed25519 cold key, Praos VRF, Sum6 KES, template size limits |
+| Leios | `-q 0 -l 1` | classical keys plus a BLS key per pool, Dijkstra genesis with Leios parameters, `leios` run mode |
+| PQ Leios | `-q 1 -l 1` | PQ headers with BLS votes |
+
+Leios is active from epoch 0, as is Dijkstra on every pqnet network. A Leios
+node forges an endorser block only from a non-empty mempool and the harness
+submits no transactions, so an idle run forges none and records skipped forges
+with reason `no_transactions`; votes and certificates need transaction traffic. The BLS
+keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
+support at most three pools. The Dijkstra genesis is the Musashi one the Docker
+Leios scenario uses.
+
+```sh
+./pqnet/run.sh -d /path/run-pq -p 4700 -t 1800 -q 1 -l 0
+```
+
+Each node runs with complete tracing exported to stdout. Stdout also carries
+the JSON log, so `logs/NODE.out` holds both and the comparison tool separates
+them by shape. A run directory contains `run.json` (flags, Dingo commit, Go
+version, `nproc`, load average at start and end), `logs/NODE.out` and
+`logs/NODE.err`, `metrics/NODE.prom` (a Prometheus scrape every 10 s, each
+led by a `# scrape UNIXTIME` line), and `resources.csv` (CPU ticks and RSS of
+every node every 5 s). The script stops the nodes with SIGTERM and waits, so
+the final tracing records are written; do not kill the script with SIGKILL.
+
+```sh
+go run ./pqnet/cmd/pqcompare /path/run-pq /path/run-classical
+```
+
+prints one Markdown table per run, side by side. Rows the traces and metrics do
+not carry are listed under the tables rather than estimated.

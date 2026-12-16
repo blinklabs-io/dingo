@@ -26,19 +26,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGenerateProducesAPostQuantumNetworkNodesCanLoad(t *testing.T) {
-	t.Parallel()
-	out := t.TempDir()
-	require.NoError(t, generate(config{
+func testConfig(out string, pq, leios bool) config {
+	repo := filepath.Join("..", "..", "..", "..")
+	return config{
 		out:               out,
-		templates:         filepath.Join("..", "..", "..", "..", "config", "cardano", "devnet"),
+		templates:         filepath.Join(repo, "config", "cardano", "devnet"),
 		pools:             2,
 		networkMagic:      42,
 		startDelaySeconds: 30,
 		epochLength:       200,
 		slotsPerKESPeriod: 100,
 		basePort:          4100,
-	}))
+		pq:                pq,
+		leios:             leios,
+		leiosCredentials: filepath.Join(
+			repo, "internal", "test", "devnet", "testdata", "leios-credentials.json",
+		),
+		leiosDijkstraGenesis: filepath.Join(
+			repo, "config", "cardano", "musashi", "dijkstra-genesis.json",
+		),
+	}
+}
+
+func shelleyParams(t *testing.T, out string) (map[string]any, map[string]any) {
+	t.Helper()
+	shelley, err := readJSON(filepath.Join(out, "config", "shelley-genesis.json"))
+	require.NoError(t, err)
+	params, ok := shelley["protocolParams"].(map[string]any)
+	require.True(t, ok)
+	return shelley, params
+}
+
+func TestGenerateProducesAPostQuantumNetworkNodesCanLoad(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	require.NoError(t, generate(testConfig(out, true, false)))
 
 	nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
 		filepath.Join(out, "config", "config.json"),
@@ -61,4 +83,103 @@ func TestGenerateProducesAPostQuantumNetworkNodesCanLoad(t *testing.T) {
 	info, err := os.Stat(filepath.Join(keys, "kes.skey"))
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestGenerateClassicalNetworkHasNoPQGateAndClassicalLimits(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	cfg := testConfig(out, false, false)
+	require.NoError(t, generate(cfg))
+
+	template, err := readJSON(filepath.Join(cfg.templates, "shelley-genesis.json"))
+	require.NoError(t, err)
+	templateParams, ok := template["protocolParams"].(map[string]any)
+	require.True(t, ok)
+	shelley, params := shelleyParams(t, out)
+	require.NotContains(t, shelley, "pqCrypto")
+	for _, name := range []string{
+		"maxBlockHeaderSize", "maxTxSize", "maxBlockBodySize",
+	} {
+		require.Equal(t, templateParams[name], params[name], name)
+	}
+
+	nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(out, "config", "config.json"),
+	)
+	require.NoError(t, err)
+	require.False(t, nodeCfg.PQConfig().Active())
+
+	keys := filepath.Join(out, "keys", "pool1")
+	creds := forging.NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadFromFiles(
+		filepath.Join(keys, "vrf.skey"),
+		filepath.Join(keys, "kes.skey"),
+		filepath.Join(keys, "opcert.cert"),
+	))
+	require.NoError(t, creds.ValidateOpCert())
+	require.Len(t, creds.GetVRFVKey(), 32, "classical VRF key")
+	require.Len(t, creds.GetKESVKey(), 32)
+	require.Len(t, creds.GetOpCert().Signature, 64, "Ed25519 cold signature")
+}
+
+func TestGenerateNetworksDifferOnlyInTheEnabledFeatures(t *testing.T) {
+	t.Parallel()
+	pqOut, classicalOut, leiosOut := t.TempDir(), t.TempDir(), t.TempDir()
+	require.NoError(t, generate(testConfig(pqOut, true, false)))
+	require.NoError(t, generate(testConfig(classicalOut, false, false)))
+	require.NoError(t, generate(testConfig(leiosOut, false, true)))
+
+	pqShelley, _ := shelleyParams(t, pqOut)
+	classicalShelley, _ := shelleyParams(t, classicalOut)
+	require.Equal(t, pqShelley["slotLength"], classicalShelley["slotLength"])
+	require.Equal(t, pqShelley["epochLength"], classicalShelley["epochLength"])
+	require.Equal(t, pqShelley["activeSlotsCoeff"], classicalShelley["activeSlotsCoeff"])
+	pqPools := pqShelley["staking"].(map[string]any)["pools"].(map[string]any)
+	classicalPools := classicalShelley["staking"].(map[string]any)["pools"].(map[string]any)
+	require.Len(t, classicalPools, len(pqPools))
+	for id := range pqPools {
+		require.NotContains(t, classicalPools, id, "classical pool IDs are new keys")
+	}
+
+	// Leios changes the Dijkstra genesis and the node configuration, and
+	// registers one BLS key per pool; the Shelley timing stays identical.
+	leiosShelley, _ := shelleyParams(t, leiosOut)
+	require.Equal(t, classicalShelley["slotLength"], leiosShelley["slotLength"])
+	require.NotContains(t, leiosShelley, "pqCrypto")
+	for _, pool := range leiosShelley["staking"].(map[string]any)["pools"].(map[string]any) {
+		leiosKey, ok := pool.(map[string]any)["leiosKey"].(map[string]any)
+		require.True(t, ok, "every pool carries a Leios key")
+		require.NotEmpty(t, leiosKey["publicKey"])
+		require.NotEmpty(t, leiosKey["possessionProof"])
+	}
+	for _, pool := range classicalPools {
+		require.NotContains(t, pool, "leiosKey")
+	}
+	for _, pool := range []string{"pool1", "pool2"} {
+		require.FileExists(t, filepath.Join(leiosOut, "keys", pool, "leios-vote.skey"))
+		require.NoFileExists(t, filepath.Join(classicalOut, "keys", pool, "leios-vote.skey"))
+	}
+
+	leiosDijkstra, err := readJSON(filepath.Join(leiosOut, "config", "dijkstra-genesis.json"))
+	require.NoError(t, err)
+	require.Contains(t, leiosDijkstra, "leiosCommitteeSize")
+	classicalDijkstra, err := readJSON(filepath.Join(classicalOut, "config", "dijkstra-genesis.json"))
+	require.NoError(t, err)
+	require.NotContains(t, classicalDijkstra, "leiosCommitteeSize")
+
+	leiosNode, err := readJSON(filepath.Join(leiosOut, "config", "config.json"))
+	require.NoError(t, err)
+	require.EqualValues(t, 30, leiosNode["LeiosMinOfferLead"])
+	classicalNode, err := readJSON(filepath.Join(classicalOut, "config", "config.json"))
+	require.NoError(t, err)
+	require.NotContains(t, classicalNode, "LeiosMinOfferLead")
+}
+
+func TestGenerateLeiosNeedsAKeyPerPool(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t.TempDir(), true, true)
+	cfg.pools = 4
+	err := generate(cfg)
+	require.ErrorContains(t, err, "Leios keys for 4 pools")
 }

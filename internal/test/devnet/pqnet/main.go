@@ -47,6 +47,24 @@ func main() {
 		"slots per KES period",
 	)
 	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
+	flag.BoolVar(
+		&cfg.pq, "pq", true,
+		"post-quantum VRF, KES and operational certificates; false generates the classical ones",
+	)
+	flag.BoolVar(
+		&cfg.leios, "leios", false,
+		"register Leios BLS keys and write Leios vote keys",
+	)
+	flag.StringVar(
+		&cfg.leiosCredentials, "leios-credentials",
+		"internal/test/devnet/testdata/leios-credentials.json",
+		"test-only Leios BLS keys, one per pool",
+	)
+	flag.StringVar(
+		&cfg.leiosDijkstraGenesis, "leios-dijkstra-genesis",
+		"config/cardano/musashi/dijkstra-genesis.json",
+		"Dijkstra genesis carrying the Leios parameters",
+	)
 	flag.Parse()
 	if cfg.out == "" {
 		fmt.Fprintln(os.Stderr, "pqnet: -out is required")

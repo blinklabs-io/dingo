@@ -59,6 +59,16 @@ type config struct {
 	epochLength       int
 	slotsPerKESPeriod int
 	basePort          int
+	// pq selects post-quantum VRF, KES and operational-certificate keys and
+	// the pqCrypto genesis gate; false generates the classical equivalents.
+	pq bool
+	// leios registers a Leios BLS key for every pool and enables the Leios
+	// runtime on the nodes.
+	leios bool
+	// leiosCredentials and leiosDijkstraGenesis are the test-only BLS keys
+	// and the Dijkstra genesis carrying the Leios parameters.
+	leiosCredentials     string
+	leiosDijkstraGenesis string
 }
 
 type poolKeys struct {
@@ -83,26 +93,41 @@ func generate(cfg config) error {
 	}
 	copy(paramsSeed[:], raw)
 
+	var leiosKeys []leiosCredential
+	if cfg.leios {
+		leiosKeys, err = readLeiosCredentials(cfg.leiosCredentials)
+		if err != nil {
+			return err
+		}
+		if len(leiosKeys) < cfg.pools {
+			return fmt.Errorf(
+				"%s holds %d Leios keys for %d pools",
+				cfg.leiosCredentials, len(leiosKeys), cfg.pools,
+			)
+		}
+	}
+
 	funds := map[string]uint64{}
 	pools := map[string]any{}
 	stake := map[string]string{}
 	for i := 1; i <= cfg.pools; i++ {
 		dir := filepath.Join(cfg.out, "keys", fmt.Sprintf("pool%d", i))
-		pk, err := writePoolKeys(root, paramsSeed, uint32(i), dir)
+		var pk *poolKeys
+		if cfg.pq {
+			pk, err = writePoolKeys(root, paramsSeed, uint32(i), dir)
+		} else {
+			pk, err = writeClassicalPoolKeys(root, uint32(i), dir)
+		}
 		if err != nil {
 			return fmt.Errorf("pool %d: %w", i, err)
 		}
-		addr, err := bursa.GetPQAddress(pk.payHash, pk.stakeHash, "testnet")
-		if err != nil {
-			return err
-		}
-		addrBytes, err := addr.Bytes()
+		addrBytes, err := poolAddress(cfg, pk)
 		if err != nil {
 			return err
 		}
 		funds[hex.EncodeToString(addrBytes)] = poolStakeLovelace
 		poolID := hex.EncodeToString(pk.coldHash)
-		pools[poolID] = map[string]any{
+		pool := map[string]any{
 			"cost":      0,
 			"margin":    0.0,
 			"metadata":  nil,
@@ -118,10 +143,21 @@ func generate(cfg config) error {
 			},
 			"vrf": hex.EncodeToString(pk.vrfHash),
 		}
+		if cfg.leios {
+			pool["leiosKey"] = leiosKeys[i-1].Registration
+			if err := writeLeiosVoteKey(dir, leiosKeys[i-1].SigningKey); err != nil {
+				return fmt.Errorf("pool %d: %w", i, err)
+			}
+		}
+		pools[poolID] = pool
 		stake[hex.EncodeToString(pk.stakeHash)] = poolID
 	}
 
-	faucetAddr, err := writeFaucet(root, filepath.Join(cfg.out, "faucet"))
+	writeFaucetKeys := writeFaucet
+	if !cfg.pq {
+		writeFaucetKeys = writeClassicalFaucet
+	}
+	faucetAddr, err := writeFaucetKeys(root, filepath.Join(cfg.out, "faucet"))
 	if err != nil {
 		return err
 	}
@@ -217,7 +253,12 @@ func writePoolKeys(
 	if !bytes.Equal(coldVkey, coldObject) {
 		return nil, errors.New("opcert cold key differs from the cold vkey")
 	}
-	if err := writeOpCert(filepath.Join(dir, "opcert.cert"), opCert, coldVkey); err != nil {
+	if err := writeOpCert(
+		filepath.Join(dir, "opcert.cert"),
+		"NodeOperationalCertificatePQ_EXPERIMENTAL",
+		"Operational Certificate (post-quantum, experimental)",
+		opCert, coldVkey,
+	); err != nil {
 		return nil, err
 	}
 
@@ -245,7 +286,11 @@ func writePoolKeys(
 // writeOpCert writes the operational certificate in the layout of a
 // cardano-cli one, [[hot vkey, counter, period, signature], cold vkey], with
 // a post-quantum cold key and signature.
-func writeOpCert(path string, opCert *ledger.OpCert, coldVkey []byte) error {
+func writeOpCert(
+	path, fileType, description string,
+	opCert *ledger.OpCert,
+	coldVkey []byte,
+) error {
 	payload, err := cbor.Encode([]any{
 		[]any{
 			opCert.KesVkey, opCert.IssueNumber, opCert.KesPeriod,
@@ -257,8 +302,8 @@ func writeOpCert(path string, opCert *ledger.OpCert, coldVkey []byte) error {
 		return err
 	}
 	kf := bursa.KeyFile{
-		Type:        "NodeOperationalCertificatePQ_EXPERIMENTAL",
-		Description: "Operational Certificate (post-quantum, experimental)",
+		Type:        fileType,
+		Description: description,
 		CborHex:     hex.EncodeToString(payload),
 	}
 	data, err := json.MarshalIndent(kf, "", "  ")

@@ -1,0 +1,130 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func spanJSON(
+	t *testing.T, name string, start time.Time, dur time.Duration,
+	attrs map[string]any,
+) string {
+	t.Helper()
+	var list []map[string]any
+	for k, v := range attrs {
+		list = append(list, map[string]any{
+			"Key": k, "Value": map[string]any{"Type": "STRING", "Value": v},
+		})
+	}
+	data, err := json.MarshalIndent(map[string]any{
+		"Name":       name,
+		"StartTime":  start.Format(time.RFC3339Nano),
+		"EndTime":    start.Add(dur).Format(time.RFC3339Nano),
+		"Attributes": list,
+	}, "", "\t")
+	require.NoError(t, err)
+	return string(data) + "\n"
+}
+
+func writeRun(t *testing.T, pq bool, headerSize int) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "logs"), 0o755))
+	meta, err := json.Marshal(map[string]any{
+		"pq": pq, "leios": false, "duration_seconds": 60,
+		"clock_ticks_per_second": 100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "run.json"), meta, 0o644))
+
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const hash = "aa"
+	// A pretty-printed span, an slog line and a second span share one
+	// stream, as they do on a node's stdout.
+	pool := spanJSON(t, "block.forge", t0.Add(-100*time.Millisecond), 100*time.Millisecond, nil) +
+		spanJSON(t, "block.forge.self_adopted", t0, 0, map[string]any{"block.hash": hash}) +
+		`{"time":"x","level":"WARN","msg":"slot battle detected","name":"not-a-span"}` + "\n"
+	relay := spanJSON(t, "block.header.decode", t0.Add(10*time.Millisecond), time.Millisecond,
+		map[string]any{"block.hash": hash, "header.size": headerSize}) +
+		spanJSON(t, "block.commit", t0.Add(40*time.Millisecond), 10*time.Millisecond,
+			map[string]any{"block.hash": hash, "block.outcome": "adopted"}) +
+		spanJSON(t, "observation.finalize", t0.Add(time.Minute), 0, map[string]any{
+			"observation.complete": "true", "observation.recording_failures": "0",
+			"observation.export_failures": "0",
+		})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "logs", "pool1.out"), []byte(pool), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "logs", "relay.out"), []byte(relay), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "resources.csv"),
+		[]byte("unix_time,node,cpu_ticks,rss_kb\n1,pool1,100,2048\n2,pool1,350,4096\n"), 0o644))
+	return dir
+}
+
+func TestReportComparesRunsSideBySide(t *testing.T) {
+	t.Parallel()
+	pq, err := loadRun(writeRun(t, true, 14000))
+	require.NoError(t, err)
+	classical, err := loadRun(writeRun(t, false, 800))
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	writeReport(&out, []*run{pq, classical})
+	report := out.String()
+
+	require.Contains(t, report, "|  | PQ | classical |")
+	requireRow(t, report, "| header size (bytes) |",
+		"mean 14000 / p50 14000 / p95 14000 / max 14000 (n=1)", "mean 800 / p50 800")
+	// Adoption on the relay is 50 ms after the producer adopted the block.
+	requireRow(t, report, "| propagation: adopted on another node, from producer adoption |",
+		"mean 50 / p50 50 / p95 50 / max 50 (n=1)")
+	requireRow(t, report, "| forge, whole `block.forge` span |", "mean 100 / p50 100")
+	requireRow(t, report, "| blocks forged (all pools) |", "| 1 | 1 |")
+	// The slog line carries a "name" attribute and must stay a log.
+	requireRow(t, report, "| WARN slot battle detected |", "| 1 | 1 |")
+	requireRow(t, report, "| nodes with a final tracing record |", "1 of 2")
+	// 250 ticks at 100 per second.
+	require.Contains(t, report, "| pool1 | 1 | 0 | 2.50 | 4 |")
+}
+
+func requireRow(t *testing.T, report, prefix string, contains ...string) {
+	t.Helper()
+	for _, line := range strings.Split(report, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			for _, want := range contains {
+				require.Contains(t, line, want)
+			}
+			return
+		}
+	}
+	require.Failf(t, "row not found", "%q in\n%s", prefix, report)
+}
+
+func TestPercentileUsesNearestRank(t *testing.T) {
+	t.Parallel()
+	sorted := []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	require.InDelta(t, 5, percentile(sorted, 50), 0)
+	require.InDelta(t, 10, percentile(sorted, 95), 0)
+	require.InDelta(t, 1, percentile(sorted, 0), 0)
+}

@@ -62,7 +62,11 @@ func writeGenesis(
 	for _, name := range []string{
 		"alonzo-genesis.json", "conway-genesis.json", "dijkstra-genesis.json",
 	} {
-		doc, err := readJSON(filepath.Join(cfg.templates, name))
+		src := filepath.Join(cfg.templates, name)
+		if cfg.leios && name == "dijkstra-genesis.json" {
+			src = cfg.leiosDijkstraGenesis
+		}
+		doc, err := readJSON(src)
 		if err != nil {
 			return err
 		}
@@ -105,16 +109,23 @@ func writeGenesis(
 	if params == nil {
 		return errors.New("shelley template has no protocolParams")
 	}
-	// A post-quantum header carries a LaV proof of about 14 KB and a 2.8 KB
-	// KES signature, so the classical limits cannot hold one, and a
-	// transaction carries a 1.3 KB signature per witness.
-	params["maxBlockHeaderSize"] = 32768
-	params["maxTxSize"] = 65536
-	params["maxBlockBodySize"] = 262144
+	// Dijkstra is active from epoch 0, so both networks run the same
+	// protocol version and the PQ gate alone separates them.
 	params["protocolVersion"] = map[string]any{"major": 12, "minor": 0}
-	shelley["pqCrypto"] = map[string]any{
-		"enabled":       true,
-		"vrfParamsSeed": vrfParamsSeedHex,
+	if cfg.pq {
+		// A post-quantum header carries a LaV proof of about 14 KB and a
+		// 2.8 KB KES signature, so the classical limits cannot hold one, and
+		// a transaction carries a 1.3 KB signature per witness. The classical
+		// network keeps the template limits.
+		params["maxBlockHeaderSize"] = 32768
+		params["maxTxSize"] = 65536
+		params["maxBlockBodySize"] = 262144
+		shelley["pqCrypto"] = map[string]any{
+			"enabled":       true,
+			"vrfParamsSeed": vrfParamsSeedHex,
+		}
+	} else {
+		delete(shelley, "pqCrypto")
 	}
 	if err := writeJSON(filepath.Join(dir, "shelley-genesis.json"), shelley); err != nil {
 		return err
@@ -125,6 +136,13 @@ func writeGenesis(
 		return err
 	}
 	node["TestDijkstraHardForkAtEpoch"] = 0
+	if cfg.leios {
+		// With k=10 the immutable tip trails the tip by far fewer slots than
+		// the default offer lead of 3600, which would hold back every
+		// endorser block offer.
+		node["LeiosMinOfferLead"] = 30
+		node["LeiosAdaptiveEndorsements"] = map[string]any{"Enabled": true}
+	}
 	delete(node, "options")
 	return writeJSON(filepath.Join(dir, "config.json"), node)
 }

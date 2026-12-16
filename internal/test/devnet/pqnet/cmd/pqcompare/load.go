@@ -1,0 +1,289 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type runMeta struct {
+	PQ           bool   `json:"pq"`
+	Leios        bool   `json:"leios"`
+	Duration     int    `json:"duration_seconds"`
+	Commit       string `json:"dingo_commit"`
+	Dirty        bool   `json:"dingo_tree_dirty"`
+	GoVersion    string `json:"go_version"`
+	Nproc        int    `json:"nproc"`
+	ClockTicks   int    `json:"clock_ticks_per_second"`
+	LoadAvgStart string `json:"loadavg_start"`
+	LoadAvgEnd   string `json:"loadavg_end"`
+}
+
+// span holds the fields of one exported trace span the report uses.
+type span struct {
+	name       string
+	start, end time.Time
+	attrs      map[string]string
+}
+
+func (s span) duration() time.Duration { return s.end.Sub(s.start) }
+
+type node struct {
+	name  string
+	spans map[string][]span
+	// logs counts WARN and ERROR lines by "LEVEL message".
+	logs map[string]int
+	// finalize is the observation.finalize span, nil when the node did not
+	// shut down gracefully.
+	finalize *span
+	// cpuSeconds and peakRSSKB come from resources.csv.
+	cpuSeconds float64
+	peakRSSKB  float64
+	// metrics holds the last scrape's series, summed over their labels.
+	metrics map[string]float64
+}
+
+type run struct {
+	dir   string
+	meta  runMeta
+	nodes []*node
+}
+
+func (r *run) label() string {
+	pq := "classical"
+	if r.meta.PQ {
+		pq = "PQ"
+	}
+	if r.meta.Leios {
+		return pq + " + Leios"
+	}
+	return pq
+}
+
+func loadRun(dir string) (*run, error) {
+	r := &run{dir: dir}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	data, err := root.ReadFile("run.json")
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &r.meta); err != nil {
+		return nil, fmt.Errorf("run.json: %w", err)
+	}
+	outs, err := fs.Glob(root.FS(), "logs/*.out")
+	if err != nil {
+		return nil, err
+	}
+	if len(outs) == 0 {
+		return nil, errors.New("no logs/*.out files")
+	}
+	sort.Strings(outs)
+	for _, path := range outs {
+		name := strings.TrimSuffix(filepath.Base(path), ".out")
+		n, err := loadNode(root, name, path)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		n.metrics = lastScrape(root, "metrics/"+name+".prom")
+		r.nodes = append(r.nodes, n)
+	}
+	loadResources(root, "resources.csv", r)
+	return r, nil
+}
+
+// record is one JSON value of a node's stdout: either a trace span (Name) or
+// a slog line (msg).
+type record struct {
+	Name       string    `json:"Name"`
+	StartTime  time.Time `json:"StartTime"`
+	EndTime    time.Time `json:"EndTime"`
+	Attributes []struct {
+		Key   string `json:"Key"`
+		Value struct {
+			Value any `json:"Value"`
+		} `json:"Value"`
+	} `json:"Attributes"`
+	Msg   string `json:"msg"`
+	Level string `json:"level"`
+}
+
+// keptSpans are the span names the report reads, besides every leios.* one.
+var keptSpans = map[string]bool{
+	"block.forge": true, "block.forge.self_adopted": true,
+	"block.forge.leader_check": true, "block.forge.pre_build": true,
+	"block.forge.build": true, "block.forge.sign": true,
+	"block.forge.validate": true, "block.forge.adopt": true,
+	"block.forge.attempt": true,
+	"block.header.decode": true, "block.header_received": true,
+	"block.header_validated": true, "block.body_received": true,
+	"block.body.send_call": true, "block.apply": true, "block.commit": true,
+	"block.rollback.send_call": true, "ledger.rollback.attempt": true,
+	"observation.finalize": true,
+}
+
+func attrString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func loadNode(root *os.Root, name, path string) (*node, error) {
+	f, err := root.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	n := &node{
+		name:    name,
+		spans:   map[string][]span{},
+		logs:    map[string]int{},
+		metrics: map[string]float64{},
+	}
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<20))
+	for {
+		var rec record
+		if err := dec.Decode(&rec); err != nil {
+			if errors.Is(err, io.EOF) {
+				return n, nil
+			}
+			// A node killed mid-write leaves a torn last value; everything
+			// before it is still valid.
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return n, nil
+			}
+			return nil, err
+		}
+		// A log attribute named "name" also fills Name, but only logs carry
+		// a message.
+		if rec.Msg != "" || rec.Name == "" {
+			if rec.Level == "WARN" || rec.Level == "ERROR" {
+				n.logs[rec.Level+" "+rec.Msg]++
+			}
+			continue
+		}
+		if !keptSpans[rec.Name] && !strings.HasPrefix(rec.Name, "leios") {
+			continue
+		}
+		s := span{
+			name: rec.Name, start: rec.StartTime, end: rec.EndTime,
+			attrs: make(map[string]string, len(rec.Attributes)),
+		}
+		for _, a := range rec.Attributes {
+			s.attrs[a.Key] = attrString(a.Value.Value)
+		}
+		if rec.Name == "observation.finalize" {
+			n.finalize = &s
+			continue
+		}
+		n.spans[rec.Name] = append(n.spans[rec.Name], s)
+	}
+}
+
+func loadResources(root *os.Root, path string, r *run) {
+	f, err := root.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	ticks := float64(r.meta.ClockTicks)
+	if ticks <= 0 {
+		ticks = 100
+	}
+	first := map[string]float64{}
+	last := map[string]float64{}
+	peak := map[string]float64{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), ",")
+		if len(parts) != 4 || parts[0] == "unix_time" {
+			continue
+		}
+		cpu, err1 := strconv.ParseFloat(parts[2], 64)
+		rss, err2 := strconv.ParseFloat(parts[3], 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if _, ok := first[parts[1]]; !ok {
+			first[parts[1]] = cpu
+		}
+		last[parts[1]] = cpu
+		peak[parts[1]] = max(peak[parts[1]], rss)
+	}
+	for _, n := range r.nodes {
+		n.cpuSeconds = (last[n.name] - first[n.name]) / ticks
+		n.peakRSSKB = peak[n.name]
+	}
+}
+
+// lastScrape parses the final "# scrape" block of a metrics file. Series that
+// differ only in labels are summed; histogram buckets are skipped.
+func lastScrape(root *os.Root, path string) map[string]float64 {
+	out := map[string]float64{}
+	f, err := root.Open(path)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "# scrape") {
+			out = map[string]float64{}
+			continue
+		}
+		if line == "" || line[0] == '#' || strings.Contains(line, "_bucket") {
+			continue
+		}
+		cut := strings.LastIndexByte(line, ' ')
+		if cut < 0 {
+			continue
+		}
+		v, err := strconv.ParseFloat(line[cut+1:], 64)
+		if err != nil {
+			continue
+		}
+		name := line[:cut]
+		if i := strings.IndexByte(name, '{'); i >= 0 {
+			name = name[:i]
+		}
+		out[name] += v
+	}
+	return out
+}
