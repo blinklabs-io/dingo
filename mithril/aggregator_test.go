@@ -1291,3 +1291,45 @@ func TestAggregatorCloseRefusesStateTooLargeToRestore(t *testing.T) {
 	require.Equal(t, http.StatusCreated, code,
 		"a refused close must leave registration open: %s", body)
 }
+
+// TestAggregatorCloseRefusesMoreSignersThanClientsAccept pins that a signer
+// set larger than the cap clients enforce on certificate metadata is refused
+// before anything is written, leaving registration open.
+//
+// Not t.Parallel: it lowers the package-level maxSealedSigners, which parallel
+// aggregator tests read.
+func TestAggregatorCloseRefusesMoreSignersThanClientsAccept(t *testing.T) {
+	prev := maxSealedSigners
+	maxSealedSigners = 2
+	t.Cleanup(func() { maxSealedSigners = prev })
+
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 300
+	f.start()
+	f.newSnapshot(2)
+	f.registerAll([]*testSTMSigner{
+		newTestSTMSigner(1, 100), newTestSTMSigner(2, 100),
+		newTestSTMSigner(3, 100),
+	})
+
+	code, body := f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+	require.Contains(t, body, "3 signers")
+
+	_, err := f.store.Open(context.Background(), aggregatorStateKey)
+	require.ErrorIs(t, err, ErrArtifactNotFound,
+		"a refused close must not persist the state")
+	certs, err := filepath.Glob(
+		filepath.Join(f.dir, certificatesPrefix, "*"),
+	)
+	require.NoError(t, err)
+	require.Empty(t, certs, "a refused close must not persist a genesis")
+
+	f.start() // a fresh start over the store must succeed
+
+	code, body = f.register(newTestSTMSigner(4, 100))
+	require.Equal(t, http.StatusCreated, code,
+		"a refused close must leave registration open: %s", body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+}

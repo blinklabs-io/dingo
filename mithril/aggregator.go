@@ -43,6 +43,12 @@ import (
 // the next start. A variable so tests can lower it.
 var maxAggregatorStateBytes int64 = 16 << 20
 
+// maxSealedSigners bounds the signers a close may seal. Clients reject
+// certificate metadata listing more than stmMaxSigners signers, so a larger
+// set would seal and then yield only certificates no client can decode. A
+// variable so tests can lower it.
+var maxSealedSigners = stmMaxSigners
+
 const (
 	aggregatorStateKey      = "aggregator.json"
 	certificateVersion      = "0.1.0"
@@ -735,6 +741,14 @@ func (a *Aggregator) protocolMessage(
 // seal closes registration, persists the signer set and issues the genesis
 // certificate at the previous epoch, whose next-epoch key is the closed set's.
 func (a *Aggregator) seal(ctx context.Context) error {
+	// 409, as for an oversize state: the operator must shrink the signer
+	// set, and registration stays open meanwhile.
+	if len(a.regs) > maxSealedSigners {
+		return conflict(fmt.Sprintf(
+			"%d signers registered, over the %d signer limit clients accept",
+			len(a.regs), maxSealedSigners,
+		))
+	}
 	regs := make([]stmRegistration, 0, len(a.regs))
 	for _, r := range a.regs {
 		regs = append(regs, r)
