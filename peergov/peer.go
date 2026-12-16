@@ -199,6 +199,9 @@ type Peer struct {
 	// connection of this peer that closed was dialed by the peer. It is
 	// overwritten on every such close.
 	lastClosedInbound bool
+	// clientCloses counts the closes that set lastClosedInbound, so a
+	// redial worker already running sees a close it did not start from.
+	clientCloses uint64
 }
 
 func (p *Peer) setConnection(conn *ouroboros.Connection, outbound bool) {

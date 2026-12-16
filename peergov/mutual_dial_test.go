@@ -290,3 +290,77 @@ func TestMutualDial_OnlyTheDialerRedialsWhenSharedConnectionCloses(
 			"B holds A's new connection and must not dial")
 	})
 }
+
+// A redial worker that is already waiting when another connection of the
+// peer closes follows that close. The peer's dial arrives and closes while
+// the worker of an earlier close of this node's own dial waits out a failed
+// dial's backoff, so the peer redials and the worker must yield to it rather
+// than dial on the old direction.
+func TestMutualDial_WaitingRedialFollowsALaterPeerDialedClose(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		a, b := mutualAddrs()
+		n := newMutualDialNode(t, 3001, a, b)
+		n.dialsPeer(t)
+		n.connectionCloses()
+		synctest.Wait()
+		require.Equal(t, int32(1), n.dials.Load(),
+			"the dialing side redials at once")
+
+		// The worker now waits initialReconnectDelay after its failed dial.
+		n.peerDials(t)
+		n.connectionCloses()
+		n.pg.mu.Lock()
+		reconnecting := n.pg.peers[0].Reconnecting
+		n.pg.mu.Unlock()
+		require.True(t, reconnecting,
+			"the close must find the first worker still waiting")
+
+		time.Sleep(initialReconnectDelay + mutualDialGrace/2)
+		synctest.Wait()
+		assert.Equal(t, int32(1), n.dials.Load(),
+			"the worker must leave the redial to the peer")
+
+		time.Sleep(initialReconnectDelay + mutualDialGrace)
+		synctest.Wait()
+		assert.Greater(t, n.dials.Load(), int32(1),
+			"the worker dials once the peer has had its chance")
+	})
+}
+
+// Two closes of the peer's dial during one worker's wait: the grace period
+// runs from the later close, so the worker does not dial on the deadline of
+// the first while the peer redials after the second.
+func TestMutualDial_GraceRestartsOnASecondPeerDialedClose(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		a, b := mutualAddrs()
+		n := newMutualDialNode(t, 3001, a, b)
+		n.peerDials(t)
+		n.connectionCloses()
+		synctest.Wait()
+		require.Zero(t, n.dials.Load())
+
+		// The peer's next dial arrives and closes between two polls of the
+		// wait, so the worker never sees it held.
+		time.Sleep(mutualDialGrace/2 + mutualDialPoll/2)
+		n.peerDials(t)
+		n.connectionCloses()
+		n.pg.mu.Lock()
+		reconnecting := n.pg.peers[0].Reconnecting
+		n.pg.mu.Unlock()
+		require.True(t, reconnecting,
+			"the close must find the first worker still waiting")
+
+		// Past the first close's deadline, inside the second's.
+		time.Sleep(mutualDialGrace/2 + mutualDialPoll)
+		synctest.Wait()
+		assert.Zero(t, n.dials.Load(),
+			"the grace period runs from the later close")
+
+		time.Sleep(mutualDialGrace)
+		synctest.Wait()
+		assert.Positive(t, n.dials.Load(),
+			"the worker dials once the later grace period has passed")
+	})
+}
