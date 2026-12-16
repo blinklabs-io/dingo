@@ -2761,10 +2761,8 @@ func TestValidateAcceptsMithrilAggregatorCloseStakeFraction(t *testing.T) {
 		cfg := validTestConfig()
 		cfg.Mithril.Server.Aggregator = validMithrilAggregator()
 		cfg.Mithril.Server.Aggregator.CloseStakeFraction = fraction
-		err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
-		if err != nil {
-			assert.NotContains(t, err.Error(), "closeStakeFraction",
-				"fraction %v", fraction)
-		}
+		assert.NoError(t,
+			cfg.validate(RunModeMithrilServe, minUnprivilegedPort),
+			"fraction %v", fraction)
 	}
 }

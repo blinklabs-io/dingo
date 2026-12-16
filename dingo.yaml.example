@@ -1603,6 +1603,7 @@
       # hold before the signer set can be closed, in (0, 1]; closing below it
       # returns 409 and leaves registration open. 0 or unset means 2/3.
       # CLI: --mithril-aggregator-close-stake-fraction
+      # Env: DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION
       # closeStakeFraction: 0
 
 
