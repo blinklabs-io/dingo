@@ -4164,6 +4164,68 @@ func TestVoteManagerPendingPrototypeVotesFairAtCapacity(t *testing.T) {
 		"the new peer displaces the oldest vote from the busiest peer")
 }
 
+func TestVoteManagerDuplicatePendingPrototypeVoteSkipsPrune(t *testing.T) {
+	t.Parallel()
+
+	fixture := newManagerFixture(t)
+	rbHash := lcommon.NewBlake2b256([]byte("unknown-rb"))
+	vote := fixture.makePrototypeVote(t, 2, rbHash)
+	require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+
+	// An expired entry that any prune pass removes, so its survival shows
+	// whether the resubmission paid for a scan of retained state.
+	staleRb := lcommon.NewBlake2b256([]byte("stale-rb"))
+	fixture.mgr.mu.Lock()
+	expired := time.Now().Add(-2 * voteStoreTTL)
+	fixture.mgr.announcementArrivals[staleRb] = announcementArrivalRecord{
+		arrivedAt: expired,
+		seenAt:    expired,
+	}
+	fixture.mgr.mu.Unlock()
+
+	for range 3 {
+		require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+	}
+	fixture.mgr.mu.Lock()
+	assert.Contains(t, fixture.mgr.announcementArrivals, staleRb,
+		"a duplicate of a queued vote must not trigger pruning")
+	assert.Equal(t, 1, fixture.mgr.pendingVoteCount)
+	assert.Len(t, fixture.mgr.pendingVotes[rbHash][vote.VoterId], 1)
+	fixture.mgr.mu.Unlock()
+
+	require.NoError(t, fixture.mgr.HandlePrototypeVote(
+		"peer", fixture.makePrototypeVote(t, 3, rbHash),
+	))
+	fixture.mgr.mu.Lock()
+	defer fixture.mgr.mu.Unlock()
+	assert.NotContains(t, fixture.mgr.announcementArrivals, staleRb,
+		"a newly queued vote still prunes expired state")
+	assert.Equal(t, 2, fixture.mgr.pendingVoteCount)
+}
+
+func TestVoteManagerExpiredPendingPrototypeVoteRequeues(t *testing.T) {
+	t.Parallel()
+
+	fixture := newManagerFixture(t)
+	rbHash := lcommon.NewBlake2b256([]byte("unknown-rb"))
+	vote := fixture.makePrototypeVote(t, 2, rbHash)
+	require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+	expired := time.Now().Add(-2 * voteStoreTTL)
+	fixture.mgr.mu.Lock()
+	fixture.mgr.pendingVotes[rbHash][vote.VoterId][0].seenAt = expired
+	fixture.mgr.mu.Unlock()
+
+	require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+	fixture.mgr.mu.Lock()
+	defer fixture.mgr.mu.Unlock()
+	candidates := fixture.mgr.pendingVotes[rbHash][vote.VoterId]
+	require.Len(t, candidates, 1)
+	assert.True(t, candidates[0].seenAt.After(expired),
+		"a copy of an expired pending vote is queued afresh")
+	assert.Equal(t, 1, fixture.mgr.pendingVoteCount)
+	assert.Equal(t, 1, fixture.mgr.pendingVoteCountByConn["peer"])
+}
+
 func TestVoteManagerPrototypeQuorumPreservesSigningContext(t *testing.T) {
 	t.Parallel()
 

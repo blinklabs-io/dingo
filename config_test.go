@@ -1500,3 +1500,17 @@ func TestConfigValidateAcceptsSharedKESSignMode(t *testing.T) {
 		require.NoError(t, n.configValidate())
 	}
 }
+
+func TestNewConfigBarkMaxRequestBytes(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(
+		t,
+		internalconfig.DefaultBarkMaxRequestBytes,
+		NewConfig().cfg.BarkMaxRequestBytes,
+	)
+	require.Zero(t, NewConfig(WithBarkMaxRequestBytes(0)).cfg.BarkMaxRequestBytes)
+	require.Equal(
+		t, 4096, NewConfig(WithBarkMaxRequestBytes(4096)).cfg.BarkMaxRequestBytes,
+	)
+}

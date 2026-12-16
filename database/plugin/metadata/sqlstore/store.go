@@ -110,8 +110,11 @@ type Config struct {
 	// throughout. SQLite uses it for a PASSIVE checkpoint, because its write
 	// connection never checkpoints at commit and an upgrade would otherwise
 	// leave its whole write set in the WAL.
-	BulkCheckpoint     func(context.Context) error
-	CheckpointInterval time.Duration
+	BulkCheckpoint func(context.Context) error
+	// MigrationCheckpoint runs between committed backfill batches. It must use
+	// a dedicated connection because Runner reserves the sole writer connection.
+	MigrationCheckpoint func(context.Context) error
+	CheckpointInterval  time.Duration
 	// BackupTo and RestoreFrom are optional provider-owned lifecycle hooks.
 	// SQLite supplies them for its file-backed store; other dialects may leave
 	// them unset until a native snapshot mechanism is available.
@@ -244,15 +247,16 @@ type Store struct {
 	// checkpoint/checkpointEvery back an independent ticker from
 	// maintenance/maintenanceEvery -- see Config.Checkpoint's doc comment for
 	// why WAL checkpointing needs a much shorter cadence than VACUUM.
-	checkpoint       func(context.Context) error
-	bulkCheckpoint   func(context.Context) error
-	checkpointEvery  time.Duration
-	checkpointCancel context.CancelFunc
-	checkpointDone   chan struct{}
-	checkpointState  atomic.Uint32
-	ready            atomic.Bool
-	closed           atomic.Bool
-	startMu          sync.Mutex
+	checkpoint          func(context.Context) error
+	bulkCheckpoint      func(context.Context) error
+	migrationCheckpoint func(context.Context) error
+	checkpointEvery     time.Duration
+	checkpointCancel    context.CancelFunc
+	checkpointDone      chan struct{}
+	checkpointState     atomic.Uint32
+	ready               atomic.Bool
+	closed              atomic.Bool
+	startMu             sync.Mutex
 	// plannerStatsMu is held for a whole planner-statistics pass, so two
 	// passes never run at once.
 	plannerStatsMu sync.Mutex
@@ -391,6 +395,7 @@ func New(config Config) (*Store, error) {
 		vacuumEvery:                 config.VacuumInterval,
 		checkpoint:                  config.Checkpoint,
 		bulkCheckpoint:              config.BulkCheckpoint,
+		migrationCheckpoint:         config.MigrationCheckpoint,
 		checkpointEvery:             config.CheckpointInterval,
 		backupTo:                    config.BackupTo,
 		restoreFrom:                 config.RestoreFrom,
@@ -550,13 +555,14 @@ func (s *Store) Start(ctx context.Context) error {
 	}
 	if len(s.migrations) > 0 {
 		runner := migrations.Runner{
-			BeforeUpgrade: s.beforeUpgrade,
-			DB:            s.writeDB,
-			Dialect:       s.dialect.Name(),
-			Registry:      s.migrations,
-			Locker:        s.migrationLocker,
-			Logger:        s.logger,
-			Rebind:        s.dialect.Rebind,
+			BeforeUpgrade:       s.beforeUpgrade,
+			AfterBackfillCommit: s.migrationCheckpoint,
+			DB:                  s.writeDB,
+			Dialect:             s.dialect.Name(),
+			Registry:            s.migrations,
+			Locker:              s.migrationLocker,
+			Logger:              s.logger,
+			Rebind:              s.dialect.Rebind,
 		}
 		stopCheckpoint := s.startMigrationCheckpoint(ctx)
 		err := runner.Run(ctx)

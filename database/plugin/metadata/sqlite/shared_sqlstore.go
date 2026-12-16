@@ -536,12 +536,27 @@ func checkpointWALWith(
 	logger *slog.Logger,
 	checkpoint func(context.Context, string) (int, int, int, error),
 ) error {
+	return checkpointWALAt(ctx, logger, slog.LevelWarn, checkpoint)
+}
+
+// checkpointWALAt is checkpointWALWith reporting a blocked attempt at
+// blockedLevel. A caller that retries every few seconds for as long as a
+// reader stays pinned passes a level below Warn so the blockage is not logged
+// once per attempt.
+func checkpointWALAt(
+	ctx context.Context,
+	logger *slog.Logger,
+	blockedLevel slog.Level,
+	checkpoint func(context.Context, string) (int, int, int, error),
+) error {
 	busy, walLog, checkpointed, err := checkpoint(ctx, "PASSIVE")
 	if err != nil {
 		return fmt.Errorf("WAL checkpoint: %w", err)
 	}
 	if busy != 0 || walLog != checkpointed {
-		logger.Warn(
+		logger.Log(
+			ctx,
+			blockedLevel,
 			"WAL checkpoint could not fully complete "+
 				"(a database lock prevented draining the WAL); "+
 				"will retry next tick",
@@ -556,7 +571,9 @@ func checkpointWALWith(
 		return fmt.Errorf("WAL truncate: %w", err)
 	}
 	if busy != 0 {
-		logger.Warn(
+		logger.Log(
+			ctx,
+			blockedLevel,
 			"WAL checkpoint(TRUNCATE) could not fully complete; "+
 				"will retry next tick",
 			"wal_frames", walLog,
@@ -738,19 +755,20 @@ func openSQLStoreWithDialectProfile(
 	}
 
 	var (
-		writeDB        *sql.DB
-		readDB         *sql.DB
-		locker         migrations.Locker
-		prepare        func(context.Context) error
-		diskSizeFunc   func() (int64, error)
-		maintenance    func(context.Context) error
-		vacuum         func(context.Context) error
-		vacuumInterval time.Duration
-		checkpoint     func(context.Context) error
-		bulkCheckpoint func(context.Context) error
-		backupTo       func(context.Context, string) error
-		restoreFrom    func(context.Context, string) error
-		databasePath   string
+		writeDB             *sql.DB
+		readDB              *sql.DB
+		locker              migrations.Locker
+		prepare             func(context.Context) error
+		diskSizeFunc        func() (int64, error)
+		maintenance         func(context.Context) error
+		vacuum              func(context.Context) error
+		vacuumInterval      time.Duration
+		checkpoint          func(context.Context) error
+		bulkCheckpoint      func(context.Context) error
+		migrationCheckpoint func(context.Context) error
+		backupTo            func(context.Context, string) error
+		restoreFrom         func(context.Context, string) error
+		databasePath        string
 	)
 	if dataDir == "" {
 		dsn := fmt.Sprintf(
@@ -838,6 +856,10 @@ func openSQLStoreWithDialectProfile(
 		}
 		checkpoint = checkpointWAL(databaseURI, writeDB, checkpointLogger)
 		bulkCheckpoint = passiveCheckpointWAL(databaseURI, checkpointLogger)
+		migrationCheckpoint = migrationCheckpointWAL(
+			databaseURI, databasePath, checkpointLogger,
+			migrationCheckpointInterval, migrationCheckpointMinWAL,
+		)
 		backupTo = func(ctx context.Context, dstPath string) error {
 			return backupSQLite(ctx, databasePath, dataDir, dstPath)
 		}
@@ -867,6 +889,7 @@ func openSQLStoreWithDialectProfile(
 		VacuumInterval:          vacuumInterval,
 		Checkpoint:              checkpoint,
 		BulkCheckpoint:          bulkCheckpoint,
+		MigrationCheckpoint:     migrationCheckpoint,
 		CheckpointInterval:      checkpointInterval,
 		BackupTo:                backupTo,
 		RestoreFrom:             restoreFrom,
@@ -1006,4 +1029,67 @@ func sqliteFileURI(databasePath string) string {
 		path = "/" + path
 	}
 	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
+const (
+	// migrationCheckpointInterval is the minimum spacing between WAL reset
+	// attempts during a backfill.
+	migrationCheckpointInterval = 2 * time.Second
+	// migrationCheckpointMinWAL is the -wal size below which a backfill does
+	// not attempt a reset.
+	migrationCheckpointMinWAL int64 = 64 << 20
+)
+
+// migrationCheckpointWAL cooperates with the backfill writer at its commit
+// boundary. A background PASSIVE checkpoint cannot force the next writer to
+// rewind the WAL when transactions are continuously queued.
+func migrationCheckpointWAL(
+	databaseURI, databasePath string,
+	logger *slog.Logger,
+	interval time.Duration,
+	minBytes int64,
+) func(context.Context) error {
+	var last time.Time
+	return func(ctx context.Context) error {
+		if time.Since(last) < interval {
+			return nil
+		}
+		last = time.Now()
+		info, err := os.Stat(databasePath + "-wal")
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("stat migration WAL: %w", err)
+		}
+		if info.Size() < minBytes {
+			return nil
+		}
+		db, err := openMaintenanceDB(databaseURI, 0)
+		if err != nil {
+			return migrationCheckpointError(ctx, err)
+		}
+		defer func() { _ = db.Close() }()
+		err = checkpointWALAt(ctx, logger, slog.LevelDebug, func(ctx context.Context, mode string) (int, int, int, error) {
+			var busy, log, copied int
+			err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &log, &copied)
+			return busy, log, copied, err
+		})
+		return migrationCheckpointError(ctx, err)
+	}
+}
+
+// Background PASSIVE work may already own the checkpoint lock. Contention is
+// best-effort maintenance, whereas cancellation and storage errors stop startup.
+func migrationCheckpointError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if isSQLiteBusy(err) {
+		return nil
+	}
+	return err
 }

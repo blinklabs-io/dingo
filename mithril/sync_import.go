@@ -174,7 +174,9 @@ func deleteImportProgress(db *database.Database, txn *database.Txn) error {
 // A state later than immutableTipSlot is passed over for an older one, and
 // when the tree holds no older one the error is ErrLedgerStateTooRecent. The
 // ancillary signature does not change that: a state is loaded only where the
-// blocks behind it are in the ImmutableDB.
+// blocks behind it are in the ImmutableDB. When the newest state is a
+// pre-Conway one the error also wraps ErrPreConwaySnapshotUnsupported, since
+// a fresh bootstrap replaces that state by a replay wherever it lies.
 func selectLedgerStateSnapshot(
 	logger *slog.Logger,
 	result *BootstrapResult,
@@ -237,7 +239,19 @@ func selectLedgerStateSnapshot(
 			immutableTipSlot, result.AncillaryDir, findErr,
 		)
 	}
-	newest.Close()
+	defer newest.Close()
+	// A pre-Conway state is never imported: the bootstrap replays the
+	// immutable files instead, so its position past the tip is irrelevant.
+	// The era is read from the signature-checked bytes, and the error then
+	// carries both facts so only a fresh bootstrap replays it.
+	if isPreConwayState(newest, result.AncillaryDigests) {
+		return nil, "", nil, fmt.Errorf(
+			"%w: %w: state slot %d, ImmutableDB tip slot %d in %s",
+			ledgerstate.ErrPreConwaySnapshotUnsupported,
+			ErrLedgerStateTooRecent, newestSlot, immutableTipSlot,
+			result.AncillaryDir,
+		)
+	}
 	logger.Warn(
 		"discarding ancillary ledger state later than the ImmutableDB tip",
 		"component", "mithril",
@@ -249,6 +263,27 @@ func selectLedgerStateSnapshot(
 		"%w: state slot %d, ImmutableDB tip slot %d: %w",
 		ErrLedgerStateTooRecent, newestSlot, immutableTipSlot, findErr,
 	)
+}
+
+// isPreConwayState reports whether newest, the state later than the
+// ImmutableDB tip, is a pre-Conway one. A state that cannot be read, fails its
+// manifest digest, or is any other era reports false, which leaves the caller's
+// ErrLedgerStateTooRecent in place. A signed tree's state is checked against
+// the manifest before its era is trusted.
+func isPreConwayState(
+	newest *ledgerstate.SnapshotFiles,
+	signedBy map[string]string,
+) bool {
+	stateBytes, err := ledgerstate.ReadSnapshotFile(newest.State)
+	if err != nil {
+		return false
+	}
+	if signedBy != nil &&
+		verifySignedState(newest.StatePath, stateBytes, signedBy) != nil {
+		return false
+	}
+	_, err = ledgerstate.ParseSnapshotBytes(stateBytes)
+	return errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported)
 }
 
 // importLedgerState finds, parses, and imports the ledger state

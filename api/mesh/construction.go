@@ -40,6 +40,33 @@ const (
 	avgTxSize = 300
 )
 
+const (
+	// submitEnvelopeBytes is the room a /construction/submit body has around
+	// its signed transaction for the network identifier and JSON framing.
+	submitEnvelopeBytes = 64 << 10
+	// txFramingBytes bounds how far a transaction's CBOR length can exceed
+	// the ledger size MaxTxSize limits, which leaves out the outer array
+	// header (at most 9 bytes), an indefinite-length break and is_valid.
+	txFramingBytes = 16
+)
+
+// submitBodyLimit returns the largest /construction/submit body that can hold
+// a transaction within the current MaxTxSize as hex, so a larger one is
+// refused before its transaction is read or decoded. The ledger's MaxTxSize
+// rule stays authoritative for everything this admits. It reports false when
+// the ledger does not report a MaxTxSize.
+func (s *Server) submitBodyLimit() (int64, bool) {
+	provider, ok := s.config.LedgerState.(mempool.CurrentTxSizeLimitProvider)
+	if !ok {
+		return 0, false
+	}
+	_, maxSize, known := provider.CurrentTxSizeLimit()
+	if !known || maxSize > math.MaxUint32 {
+		return 0, false
+	}
+	return 2*(int64(maxSize)+txFramingBytes) + submitEnvelopeBytes, true
+}
+
 // handleConstructionDerive derives an account identifier
 // (address) from a public key.
 func (s *Server) handleConstructionDerive(
@@ -923,6 +950,9 @@ func (s *Server) handleConstructionSubmit(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
+	if limit, ok := s.submitBodyLimit(); ok {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
 	var req ConstructionSubmitRequest
 	if meshErr := s.decodeAndValidate(
 		w, r, &req,

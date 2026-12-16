@@ -429,20 +429,16 @@ func requireOgmiosVersion(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// readEvaluationBody reads the whole evaluation request body without a size cap, writing
-// the error response itself when the body cannot be used.
+// readEvaluationBody reads the evaluation request body up to
+// MaxRequestBodyBytes when set, writing the error response itself when the body cannot
+// be used.
 func (b *Blockfrost) readEvaluationBody(
 	w http.ResponseWriter,
 	r *http.Request,
 ) ([]byte, bool) {
-	body, err := readRequestBody(r)
+	body, err := b.readRequestBody(w, r)
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"failed to read transaction body",
-		)
+		writeBodyReadError(w, err)
 		return nil, false
 	}
 	if len(body) == 0 {

@@ -16,6 +16,7 @@ package kupo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -30,6 +31,10 @@ import (
 type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	// MaxRequestBodyBytes bounds a request body. The default is
+	// DefaultMaxRequestBodyBytes, zero is unlimited and a negative value is
+	// rejected.
+	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
 // ProviderDependencies are supplied by node composition.
@@ -58,12 +63,22 @@ func RegisterProvider(host *plugin.Host) error {
 				Features: []plugin.StorageFeature{plugin.StorageFeatureKupo},
 			},
 		},
-		func() ProviderConfig { return ProviderConfig{Port: 1442} },
+		func() ProviderConfig {
+			return ProviderConfig{
+				Port:                1442,
+				MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
+			}
+		},
 		func(
 			_ context.Context,
 			cfg ProviderConfig,
 			deps ProviderDependencies,
 		) (*Server, plugin.Instance, error) {
+			if cfg.MaxRequestBodyBytes < 0 {
+				return nil, nil, errors.New(
+					"kupo: plugins.api.kupo.config.maxRequestBodyBytes must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.kupo.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("kupo: %w", err)
@@ -74,8 +89,9 @@ func RegisterProvider(host *plugin.Host) error {
 					deps.Host,
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
-				CORSAllowedOrigins: deps.CORSAllowedOrigins,
-				TLS:                tls,
+				CORSAllowedOrigins:  deps.CORSAllowedOrigins,
+				TLS:                 tls,
+				MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			}, deps.Node, deps.Logger)
 			server.ready = deps.Ready
 			return server, server, nil

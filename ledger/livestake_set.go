@@ -104,7 +104,7 @@ func (src liveStakeSource) stake(a *models.Account) (utxo, total uint64, err err
 
 // stagedAccountRefs appends to refs, which seen indexes, the accounts the
 // batches txn sees may have changed and refs lacks. A caller confirms each
-// with accountView.
+// with accountView or an accountOverlay.
 func (src accountSource) stagedAccountRefs(
 	refs []models.StakeCredentialRef,
 	seen map[string]struct{},
@@ -116,7 +116,7 @@ func (src accountSource) stagedAccountRefs(
 // set's indexes may not list for txn's view and refs lacks: those a visible
 // batch staged, and, when a visible batch staged a rollback, those the
 // rollback restores, which the indexes of the committed rows do not name. A
-// caller confirms each with accountView.
+// caller confirms each with accountView or an accountOverlay.
 func (ls *LedgerState) accountCandidates(
 	ar AccountReader,
 	txn ledgerdb.Txn,

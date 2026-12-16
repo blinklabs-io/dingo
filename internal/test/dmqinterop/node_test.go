@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/protocol/localmessagenotification"
@@ -45,6 +46,9 @@ type nodeEnvironment struct {
 	socket string
 	// metrics is the node's Prometheus endpoint.
 	metrics string
+	// client is shared by every metrics poll so a long retry loop reuses one
+	// connection.
+	client *http.Client
 }
 
 func loadNodeEnvironment(t *testing.T) nodeEnvironment {
@@ -52,6 +56,7 @@ func loadNodeEnvironment(t *testing.T) nodeEnvironment {
 	node := nodeEnvironment{
 		socket:  os.Getenv("DMQ_INTEROP_NODE_SOCKET"),
 		metrics: os.Getenv("DMQ_INTEROP_NODE_METRICS"),
+		client:  testutil.NewHTTPClient(t),
 	}
 	if node.socket == "" || node.metrics == "" {
 		t.Skip("DMQ_INTEROP_NODE_* is not set; run run.sh with " +
@@ -71,7 +76,7 @@ func (n nodeEnvironment) metricSum(
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, n.metrics, nil)
 	require.NoError(t, err)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := n.client.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	var sum float64

@@ -63,7 +63,7 @@ func TestPostRejectsOversizedResponseAsPermanentNeverRetried(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.GetAccountRewardHistory(
 		context.Background(), []string{"stake1x"}, 100,
 	)
@@ -80,11 +80,11 @@ func TestPostRejectsOversizedResponseAsPermanentNeverRetried(t *testing.T) {
 
 // newTestKoiosClient builds a client pointed at a test server. The burst
 // limiter is disabled (limit 0) so retries are not slowed by the sliding window.
-func newTestKoiosClient(baseURL string) *KoiosClient {
+func newTestKoiosClient(t testing.TB, baseURL string) *KoiosClient {
 	return &KoiosClient{
 		baseURL:                baseURL,
 		apiKey:                 "testkey",
-		http:                   &http.Client{Timeout: testutil.AsyncWait},
+		http:                   newTestHTTPClient(t),
 		limiter:                newBurstLimiter(0, koiosBurstWindow),
 		koios408MaxRetries:     koios408MaxRetriesDefault,
 		koios408InitialBackoff: koios408InitialBackoffDefault,
@@ -134,8 +134,8 @@ func TestKoiosTransportErrorsRedactURLUserinfo(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			k := newTestKoiosClient(
-				"https://" + secretUsername + ":" + secretPassword +
+			k := newTestKoiosClient(t,
+				"https://"+secretUsername+":"+secretPassword+
 					"@koios.example/api/v1",
 			)
 			k.http.Transport = roundTripFunc(
@@ -160,8 +160,8 @@ func TestKoiosRequestBuildErrorsRedactURLUserinfo(t *testing.T) {
 		secretPassword = "SENTINEL-BUILD-PASSWORD"
 	)
 
-	k := newTestKoiosClient(
-		"https://" + secretUsername + ":" + secretPassword +
+	k := newTestKoiosClient(t,
+		"https://"+secretUsername+":"+secretPassword+
 			"@koios.example/api/v1",
 	)
 	_, err := k.GetPoolEpochHistory(
@@ -319,7 +319,7 @@ func TestGetRetriesOn503ThenSucceeds(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -349,7 +349,7 @@ func TestGetRetriesOnBodyReadFailure(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -370,7 +370,7 @@ func TestGetFailsAfterExhausting503Retries(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.get(context.Background(), "/tip", -1, -1)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "server error")
@@ -390,7 +390,7 @@ func TestGetDoesNotRetryOnDailyQuotaExceeded(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.get(context.Background(), "/tip", -1, -1)
 	require.Error(t, err)
 	require.True(t, strings.Contains(err.Error(), "daily tier quota exceeded"))
@@ -421,7 +421,7 @@ func TestGetDoesNotRetryOnAuthFailure(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.get(context.Background(), "/tip", -1, -1)
 	require.Error(t, err)
 	require.EqualValues(t, 1, attempts.Load(), "a 401 must not be retried")
@@ -442,7 +442,7 @@ func TestGetExhausted503IsNotPermanent(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.get(context.Background(), "/tip", -1, -1)
 	require.Error(t, err)
 	require.False(
@@ -470,7 +470,7 @@ func TestGetRetriesBurst429HonoringRetryAfter(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	var delays []time.Duration
 	k.sleep = func(ctx context.Context, d time.Duration) error {
 		delays = append(delays, d)
@@ -513,7 +513,7 @@ func TestGetPoolFirstActiveEpochsTakesMinAcrossUpdates(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	first, err := k.GetPoolFirstActiveEpochs(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), first["pool1re-registered"])
@@ -571,7 +571,7 @@ func TestFilteredKoiosResponsesRequireRequestedEpoch(t *testing.T) {
 			)
 			defer srv.Close()
 
-			err := test.call(newTestKoiosClient(srv.URL))
+			err := test.call(newTestKoiosClient(t, srv.URL))
 			require.ErrorContains(t, err, "requested epoch 10")
 		})
 	}
@@ -588,7 +588,7 @@ func TestFilteredKoiosResponsesRejectMultipleRows(t *testing.T) {
 	)
 	defer srv.Close()
 
-	_, err := newTestKoiosClient(srv.URL).GetEpochInfo(context.Background(), 10)
+	_, err := newTestKoiosClient(t, srv.URL).GetEpochInfo(context.Background(), 10)
 	require.ErrorContains(t, err, "got 2 row(s)")
 }
 
@@ -622,7 +622,7 @@ func TestPostRetriesOn503ThenSucceeds(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	resp, err := k.post(
 		context.Background(),
 		"/account_reward_history",
@@ -649,7 +649,7 @@ func TestPostDoesNotRetryOnAuthFailure(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.post(
 		context.Background(),
 		"/account_reward_history",
@@ -673,7 +673,7 @@ func TestPostDoesNotRetryOnDailyQuotaExceeded(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.post(
 		context.Background(),
 		"/account_reward_history",
@@ -711,7 +711,7 @@ func TestGetAllAccountAddressesPaginates(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	addrs, err := k.GetAllAccountAddresses(context.Background())
 	require.NoError(t, err)
 	require.Len(t, reqs, 2)
@@ -731,7 +731,7 @@ func TestGetAccountRewardHistoryEmptyAddressesNoRequest(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	items, err := k.GetAccountRewardHistory(context.Background(), nil, 100)
 	require.NoError(t, err)
 	require.Nil(t, items)
@@ -758,7 +758,7 @@ func TestGetTxInfosReturnsResultsInRequestOrder(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	items, err := k.GetTxInfos(context.Background(), []string{"aaa", "bbb"})
 	require.NoError(t, err)
 	require.Len(t, items, 2)
@@ -798,7 +798,7 @@ func TestGetTxInfosBatchesBySetTxInfoLimits(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	require.NoError(t, k.SetTxInfoLimits(3, 2))
 	hashes := []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7"}
 	items, err := k.GetTxInfos(context.Background(), hashes)
@@ -812,7 +812,7 @@ func TestGetTxInfosBatchesBySetTxInfoLimits(t *testing.T) {
 func TestSetTxInfoLimitsBounds(t *testing.T) {
 	t.Parallel()
 
-	k := newTestKoiosClient("http://127.0.0.1:1")
+	k := newTestKoiosClient(t, "http://127.0.0.1:1")
 	require.Equal(t, KoiosTxInfoBatchSize, k.TxInfoBatchSize())
 	require.Equal(t, KoiosTxInfoConcurrency, k.TxInfoConcurrency())
 
@@ -852,7 +852,7 @@ func TestGetTxInfosErrorsOnIncompleteResponse(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.GetTxInfos(context.Background(), []string{"aaa", "bbb"})
 	require.ErrorIs(t, err, ErrTxInfoMissing,
 		"the caller fetches a missing hash again, so it must be identifiable")
@@ -876,7 +876,7 @@ func TestGetTxInfosErrorsOnDuplicateResult(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.GetTxInfos(context.Background(), []string{"aaa"})
 	require.Error(t, err)
 	require.ErrorContains(t, err, "duplicate")
@@ -934,8 +934,8 @@ func TestNewKoiosTransportIgnoresAmbientTLSNextProto(t *testing.T) {
 	assert.Nil(t, transport.TLSNextProto)
 }
 
-func newTestKoiosClientFast408(baseURL string, maxRetries int) *KoiosClient {
-	k := newTestKoiosClient(baseURL)
+func newTestKoiosClientFast408(t testing.TB, baseURL string, maxRetries int) *KoiosClient {
+	k := newTestKoiosClient(t, baseURL)
 	k.koios408MaxRetries = maxRetries
 	k.koios408InitialBackoff = time.Millisecond
 	k.koios408MaxBackoff = 5 * time.Millisecond
@@ -963,7 +963,7 @@ func TestGetRetries408ThenSucceeds(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClientFast408(srv.URL, 5)
+	k := newTestKoiosClientFast408(t, srv.URL, 5)
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -987,7 +987,7 @@ func TestGetFailsAfterExhausting408RetriesReturnsPermanent(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClientFast408(srv.URL, 4)
+	k := newTestKoiosClientFast408(t, srv.URL, 4)
 	_, err := k.get(context.Background(), "/tip", -1, -1)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, ErrKoiosPermanent))
@@ -1013,7 +1013,7 @@ func TestGet408RetriesDoNotConsumeThe5xxBudget(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClientFast408(srv.URL, 16)
+	k := newTestKoiosClientFast408(t, srv.URL, 16)
 	resp, err := k.get(context.Background(), "/tip", -1, -1)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -1033,7 +1033,7 @@ func TestGetDoesNotRetryOn404(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	_, err := k.get(context.Background(), "/tip", -1, -1)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, ErrKoiosPermanent))
@@ -1062,7 +1062,7 @@ func TestPostRetries408ThenSucceeds(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClientFast408(srv.URL, 5)
+	k := newTestKoiosClientFast408(t, srv.URL, 5)
 	resp, err := k.post(
 		context.Background(),
 		"/account_reward_history",
@@ -1093,7 +1093,7 @@ func TestPostFailsAfterExhausting408RetriesReturnsPermanent(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClientFast408(srv.URL, 4)
+	k := newTestKoiosClientFast408(t, srv.URL, 4)
 	_, err := k.post(
 		context.Background(),
 		"/account_reward_history",
@@ -1123,7 +1123,7 @@ func TestPost408RetriesDoNotConsumeThe5xxBudget(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClientFast408(srv.URL, 16)
+	k := newTestKoiosClientFast408(t, srv.URL, 16)
 	resp, err := k.post(
 		context.Background(),
 		"/account_reward_history",
@@ -1132,4 +1132,13 @@ func TestPost408RetriesDoNotConsumeThe5xxBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.EqualValues(t, 4, attempts.Load())
+}
+
+// newTestHTTPClient returns a client with a transport of its own, so closing
+// one test's server cannot close idle connections another test is using.
+func newTestHTTPClient(t testing.TB) *http.Client {
+	t.Helper()
+	client := testutil.NewHTTPClient(t)
+	client.Timeout = testutil.AsyncWait
+	return client
 }

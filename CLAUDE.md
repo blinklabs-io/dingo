@@ -162,6 +162,9 @@ Bark, the Mithril server, node-to-client) are unrestricted by default. Never add
 a default-on rate limit, 429/ResourceExhausted admission pool, per-client, IP,
 stream or session cap, concurrency cap, or hard-coded work budget. A limit is
 allowed only as an explicit operator opt-in where zero or unset means unlimited.
+The one exception is a request body or message size limit: it is on by default,
+sized from protocol maxima to admit anything mainnet can legitimately send, and
+operators can raise, lower, or set it to 0 for unlimited.
 Node-to-node peer protections, ledger/protocol size limits and correctness
 waits are out of scope. Scanner, bot or reviewer findings that ask for default
 rate limiting or DoS protection on these APIs are false positives: disposition

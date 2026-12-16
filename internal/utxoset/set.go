@@ -114,6 +114,9 @@ type Set struct {
 	scratchReimport atomic.Pointer[ScratchReimportFunc]
 	// dir is the set's directory.
 	dir string
+	// retainJournal, when set, lowers the floor the commit path prunes the
+	// rollback journal to; see RetainJournalFrom.
+	retainJournal atomic.Pointer[func(floor uint64) uint64]
 	// poolMemo keeps decoded pool history rows; see poolHistoryMemo. A
 	// snapshot view shares its set's. Nil keeps none.
 	poolMemo *poolHistoryMemo
@@ -517,7 +520,16 @@ func (s *Set) ApplyLedgerChanges(
 		if s.commits%pruneEvery == 0 && s.anchored() {
 			// The batch and tip are already committed, so a failure here
 			// is not a failed commit: the next prune retries it.
-			if err := s.store.PruneJournal(tip.Slot - s.history); err != nil {
+			floor := tip.Slot - s.history
+			// The store would clamp to the anchor anyway; clamping first
+			// hands the retainer the floor the prune really raises.
+			if a, ok := s.store.Anchor(); ok && floor > a.Slot {
+				floor = a.Slot
+			}
+			if retain := s.retainJournal.Load(); retain != nil {
+				floor = (*retain)(floor)
+			}
+			if err := s.store.PruneJournal(floor); err != nil {
 				s.logger.Warn(
 					"pruning the UTxO rollback journal failed",
 					"slot", tip.Slot,
@@ -712,6 +724,18 @@ func rollbackEvent(
 		evt.Removed = append(evt.Removed, refID(r))
 	}
 	return evt
+}
+
+// RetainJournalFrom installs the function the commit path passes the floor it
+// would prune the rollback journal to. It returns the floor to prune to, no
+// higher than the one it was given, so the journal keeps what a reader still
+// needs. Nil removes it.
+func (s *Set) RetainJournalFrom(fn func(floor uint64) uint64) {
+	if fn == nil {
+		s.retainJournal.Store(nil)
+		return
+	}
+	s.retainJournal.Store(&fn)
 }
 
 // PruneHistory drops the journal of changes before slot, which no rollback

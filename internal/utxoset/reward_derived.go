@@ -211,35 +211,47 @@ func rewardDerivedPuts(
 
 // pruneDerived lists the epoch prefixes of derived rows below below.
 func (s *Set) pruneDerived(below uint64) ([][]byte, error) {
-	if below == 0 {
-		return nil, nil
-	}
 	var out [][]byte
 	for _, tag := range []byte{
 		badgerutxo.RewardDerivedTag, badgerutxo.RewardCursorTag,
 	} {
-		limit := append(
-			binary.BigEndian.AppendUint64([]byte{tag}, below-1),
+		prefixes, err := s.epochPrefixesBelow(tag, below)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, prefixes...)
+	}
+	return out, nil
+}
+
+// epochPrefixesBelow lists the tag and epoch prefix of every epoch below
+// below that holds a row under tag, newest first.
+func (s *Set) epochPrefixesBelow(tag byte, below uint64) ([][]byte, error) {
+	if below == 0 {
+		return nil, nil
+	}
+	var out [][]byte
+	limit := append(
+		binary.BigEndian.AppendUint64([]byte{tag}, below-1),
+		bytes.Repeat([]byte{0xff}, 80)...,
+	)
+	for {
+		k, ok, err := s.store.LastKeyAtOrBelow([]byte{tag}, limit)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		epoch := binary.BigEndian.Uint64(k[1:9])
+		out = append(out, binary.BigEndian.AppendUint64([]byte{tag}, epoch))
+		if epoch == 0 {
+			break
+		}
+		limit = append(
+			binary.BigEndian.AppendUint64([]byte{tag}, epoch-1),
 			bytes.Repeat([]byte{0xff}, 80)...,
 		)
-		for {
-			k, ok, err := s.store.LastKeyAtOrBelow([]byte{tag}, limit)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				break
-			}
-			epoch := binary.BigEndian.Uint64(k[1:9])
-			out = append(out, binary.BigEndian.AppendUint64([]byte{tag}, epoch))
-			if epoch == 0 {
-				break
-			}
-			limit = append(
-				binary.BigEndian.AppendUint64([]byte{tag}, epoch-1),
-				bytes.Repeat([]byte{0xff}, 80)...,
-			)
-		}
 	}
 	return out, nil
 }

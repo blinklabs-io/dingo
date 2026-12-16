@@ -1354,10 +1354,11 @@ func (m *Manager) cleanupOldSnapshots(
 
 	// Reward-state pruning: unchanged currentEpoch-3 window, outside the
 	// retention guard and outside any transaction of this function's own.
-	// The store prunes in bounded batches, each committed on its own, so
+	// A SQL store prunes in bounded batches, each committed on its own, so
 	// the write connection is free for block application between them; a
 	// single enclosing transaction would hold it for the whole prune, which
-	// on mainnet is minutes.
+	// on mainnet is minutes. The live UTxO set deletes the rows a prefix at
+	// a time outside the ledger's apply lock before the staged prune applies.
 	ldb := m.db
 
 	if err := ldb.DeleteRewardStateBeforeEpoch(
