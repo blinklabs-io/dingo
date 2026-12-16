@@ -69,11 +69,11 @@ const consensusGenesisJSON = `{
 	"staking": {"pools": {}, "stake": {}}
 }`
 
-// TestGenesisConfigMatchesConsensusGoldenAtV21To23 requires the whole reply,
-// all 15 fields, to equal the consensus golden's bytes for node-to-client
-// versions 21 to 23, from a genesis holding the golden's values, through both
-// the handler and the query entry point.
-func TestGenesisConfigMatchesConsensusGoldenAtV21To23(t *testing.T) {
+// TestGenesisConfigMatchesConsensusGoldenAtV21To24 requires the whole reply to
+// equal the consensus golden's bytes, from a genesis holding the golden's
+// values, through both the handler and the query entry point. Versions 21 to
+// 23 reply with all 15 fields; version 24 adds a sixteenth, empty sgExtraConfig.
+func TestGenesisConfigMatchesConsensusGoldenAtV21To24(t *testing.T) {
 	t.Parallel()
 
 	cfg := &cardano.CardanoNodeConfig{}
