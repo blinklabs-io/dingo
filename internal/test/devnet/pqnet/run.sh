@@ -117,6 +117,8 @@ fi
 mkdir -p "${RUN_DIR}/logs" "${RUN_DIR}/bin" "${RUN_DIR}/metrics"
 # Dingo refuses a socket whose parent directory others can write.
 mkdir -m 700 -p "${RUN_DIR}/sock"
+# The generator runs from the repository root, so a relative path would move.
+RUN_DIR="$(cd "${RUN_DIR}" && pwd)"
 
 as_bool() { if [[ "$1" == 1 ]]; then echo true; else echo false; fi; }
 
