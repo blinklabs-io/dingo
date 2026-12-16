@@ -51,6 +51,8 @@ const voterPoolKeyHashSize = 28
 type VoteSigningKey struct {
 	sk  *big.Int
 	pub bls12381.G2Affine
+	// pq is set instead of sk and pub for a post-quantum key.
+	pq *pqVoteKey
 }
 
 // PublicKey returns the G2 public key for this signing key.
@@ -58,8 +60,12 @@ func (k *VoteSigningKey) PublicKey() *bls12381.G2Affine {
 	return &k.pub
 }
 
-// PublicKeyBytes returns the 96-byte compressed G2 public key.
+// PublicKeyBytes returns the 96-byte compressed G2 public key, or for a
+// post-quantum key its CIP-0206 public key object.
 func (k *VoteSigningKey) PublicKeyBytes() []byte {
+	if k.pq != nil {
+		return k.pq.pub
+	}
 	pubBytes := k.pub.Bytes()
 	return pubBytes[:]
 }
@@ -198,6 +204,9 @@ func voteSigningKeyFromEnvelope(
 	envelope voteSigningKeyEnvelope,
 ) (*VoteSigningKey, error) {
 	keyType := strings.ToLower(envelope.Type)
+	if strings.Contains(keyType, "fn-dsa") {
+		return pqVoteSigningKeyFromEnvelope(envelope)
+	}
 	if !strings.Contains(keyType, "bls") &&
 		!strings.Contains(keyType, "leios") {
 		return nil, fmt.Errorf(
@@ -251,4 +260,27 @@ func ParseVoterPublicKey(hexStr string) (*bls12381.G2Affine, error) {
 		)
 	}
 	return &point, nil
+}
+
+// pqVoteSigningKeyFromEnvelope reads a post-quantum vote key: the 32-byte
+// seed as CBOR in cborHex, under a type naming FN-DSA.
+func pqVoteSigningKeyFromEnvelope(
+	envelope voteSigningKeyEnvelope,
+) (*VoteSigningKey, error) {
+	cborBytes, err := hex.DecodeString(envelope.CborHex)
+	if err != nil {
+		return nil, fmt.Errorf("decode Cardano signing key cborHex: %w", err)
+	}
+	var seed []byte
+	read, err := cbor.Decode(cborBytes, &seed)
+	if err != nil {
+		return nil, fmt.Errorf("decode Cardano signing key cborHex: %w", err)
+	}
+	if read != len(cborBytes) {
+		return nil, fmt.Errorf(
+			"%w: trailing bytes after Cardano signing key CBOR value",
+			ErrInvalidSigningKey,
+		)
+	}
+	return NewPQVoteSigningKey(seed)
 }

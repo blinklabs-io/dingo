@@ -29,7 +29,19 @@ type voteManagerMetrics struct {
 	certificatesBuiltTotal       prometheus.Counter
 	committeeSize                prometheus.Gauge
 	voteRecordsCount             prometheus.Gauge
+	// voteBytes observes the CBOR size of every vote received from a peer
+	// or emitted locally; the two byte counters split the same bytes.
+	voteBytes                prometheus.Histogram
+	voteReceivedBytesTotal   prometheus.Counter
+	voteEmittedBytesTotal    prometheus.Counter
+	voteSignSeconds          prometheus.Histogram
+	voteVerifySeconds        prometheus.Histogram
+	certificateVerifySeconds prometheus.Histogram
 }
+
+// signatureSecondsBuckets spans a BLS pairing check and a lattice signature,
+// from tens of microseconds to a second.
+var signatureSecondsBuckets = prometheus.ExponentialBuckets(0.00001, 2.5, 12)
 
 func initVoteManagerMetrics(reg prometheus.Registerer) *voteManagerMetrics {
 	factory := promauto.With(reg)
@@ -69,6 +81,34 @@ func initVoteManagerMetrics(reg prometheus.Registerer) *voteManagerMetrics {
 		voteRecordsCount: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "dingo_metrics_leios_vote_records_int",
 			Help: "current size of the vote dedup record ledger",
+		}),
+		voteBytes: factory.NewHistogram(prometheus.HistogramOpts{
+			Name:    "dingo_metrics_leios_vote_bytes",
+			Help:    "CBOR size in bytes of leios votes received from peers or emitted locally",
+			Buckets: prometheus.ExponentialBuckets(64, 2, 10),
+		}),
+		voteReceivedBytesTotal: factory.NewCounter(prometheus.CounterOpts{
+			Name: "dingo_metrics_leios_vote_received_bytes_total",
+			Help: "CBOR bytes of leios votes received from peers",
+		}),
+		voteEmittedBytesTotal: factory.NewCounter(prometheus.CounterOpts{
+			Name: "dingo_metrics_leios_vote_emitted_bytes_total",
+			Help: "CBOR bytes of leios votes emitted locally",
+		}),
+		voteSignSeconds: factory.NewHistogram(prometheus.HistogramOpts{
+			Name:    "dingo_metrics_leios_vote_sign_seconds",
+			Help:    "time to sign one local leios vote",
+			Buckets: signatureSecondsBuckets,
+		}),
+		voteVerifySeconds: factory.NewHistogram(prometheus.HistogramOpts{
+			Name:    "dingo_metrics_leios_vote_verify_seconds",
+			Help:    "time to verify the signature of one received leios vote",
+			Buckets: signatureSecondsBuckets,
+		}),
+		certificateVerifySeconds: factory.NewHistogram(prometheus.HistogramOpts{
+			Name:    "dingo_metrics_leios_certificate_verify_seconds",
+			Help:    "time to check the stake quorum and signatures of one leios certificate",
+			Buckets: prometheus.ExponentialBuckets(0.0001, 2.5, 12),
 		}),
 	}
 	// Materialize every reason label so rate()/increase() have a series

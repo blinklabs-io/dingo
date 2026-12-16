@@ -37,8 +37,8 @@ const (
 // (96 bytes).
 const VotePublicKeySize = 96
 
-// ErrInvalidSignature is returned when a BLS signature fails verification.
-var ErrInvalidSignature = errors.New("invalid BLS signature")
+// ErrInvalidSignature is returned when a vote signature fails verification.
+var ErrInvalidSignature = errors.New("invalid Leios vote signature")
 
 // negG2Gen is the negated G2 generator, precomputed for pairing checks:
 // e(sig, G2gen) == e(H(msg), pk) iff
@@ -90,8 +90,12 @@ func VoteMessageBytes(slotNo uint64, ebHash lcommon.Blake2b256) []byte {
 }
 
 // SignVote signs a vote message with the MinSig scheme and returns the
-// 48-byte compressed G1 signature.
+// 48-byte compressed G1 signature. A post-quantum key signs with FN-DSA and
+// returns the signature object.
 func SignVote(key *VoteSigningKey, msg []byte) ([]byte, error) {
+	if key.IsPQ() {
+		return signPQVote(key, msg)
+	}
 	return signWithDST(key, msg, LeiosVoteDST)
 }
 

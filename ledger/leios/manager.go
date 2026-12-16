@@ -15,6 +15,7 @@
 package leios
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/ratewindow"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	oleiosvotes "github.com/blinklabs-io/gouroboros/protocol/leiosvotes"
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
@@ -357,6 +359,10 @@ type VoteManagerConfig struct {
 	// KeyProvider is required and supplies on-chain registered BLS keys.
 	// A key absent from its proof-verified result is a keyless seat.
 	KeyProvider LeiosKeyProvider
+	// PQVoteAlg selects post-quantum votes: when non-zero, votes are
+	// signatures of this scheme and a certificate lists them. Zero keeps
+	// BLS votes with one aggregated signature.
+	PQVoteAlg pqcrypto.AlgID
 	// KeyProofDomain selects the single domain under which registered key
 	// proofs of possession are verified. The zero value is the IETF BLS_POP
 	// domain.
@@ -552,6 +558,42 @@ type epochEntry struct {
 	committee   *Committee
 	tau         *big.Rat
 	onChainKeys map[string]*bls12381.G2Affine
+	// onChainPQKeys holds the same for a post-quantum network: proof-verified
+	// public key objects. Exactly one of the two maps is used, by scheme.
+	onChainPQKeys map[string][]byte
+}
+
+// voterKey is a committee member's proof-verified registered voting key, a
+// BLS point or a post-quantum public key object by the network's scheme.
+type voterKey struct {
+	bls *bls12381.G2Affine
+	pq  []byte
+}
+
+// matches reports whether key is the secret of this registered key.
+func (k voterKey) matches(key *VoteSigningKey) bool {
+	if key.IsPQ() {
+		return k.pq != nil && bytes.Equal(k.pq, key.PublicKeyBytes())
+	}
+	return k.bls != nil && k.bls.Equal(key.PublicKey())
+}
+
+// identity returns the bytes that name the key, for matching a configured
+// key to a seat.
+func (k voterKey) identity() []byte {
+	if k.pq != nil {
+		return k.pq
+	}
+	raw := k.bls.Bytes()
+	return raw[:]
+}
+
+// verify checks a vote signature over msg.
+func (k voterKey) verify(msg, sig []byte) error {
+	if k.pq != nil {
+		return VerifyPQVoteSignature(k.pq, msg, sig)
+	}
+	return VerifyVoteSignature(k.bls, msg, sig)
 }
 
 // committeeComputation is one epoch's in-flight committee computation. Waiters park
@@ -592,6 +634,7 @@ type VoteManager struct {
 	votingParamsProvider   VotingParamsProvider
 	keyProvider            LeiosKeyProvider
 	keyProofDomain         lcommon.DijkstraBlsProofDomain
+	pqVoteAlg              pqcrypto.AlgID
 	slotProvider           SlotProvider
 	// certifyByDeadlineSlots is the past bound for peer vote acceptance.
 	// Relayed votes remain useful after local vote production closes, while
@@ -740,6 +783,12 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 	if _, err := keyProofDST(cfg.KeyProofDomain); err != nil {
 		return nil, fmt.Errorf("leios vote manager: %w", err)
 	}
+	if cfg.PQVoteAlg != 0 && cfg.PQVoteAlg != pqcrypto.AlgFNDSA512 {
+		return nil, fmt.Errorf(
+			"leios vote manager: unsupported post-quantum vote scheme %s",
+			cfg.PQVoteAlg,
+		)
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -758,6 +807,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		votingParamsProvider:   cfg.VotingParamsProvider,
 		keyProvider:            cfg.KeyProvider,
 		keyProofDomain:         cfg.KeyProofDomain,
+		pqVoteAlg:              cfg.PQVoteAlg,
 		slotProvider:           cfg.SlotProvider,
 		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
 		voteWindows:            make(map[lcommon.Blake2b256]*voteWindowRecord),
@@ -957,7 +1007,7 @@ func (m *VoteManager) EnableVoting(
 			poolKeyHash.String(),
 		)
 	}
-	if !onChain.Equal(key.PublicKey()) {
+	if !onChain.matches(key) {
 		return fmt.Errorf(
 			"configured leios voting key does not match the on-chain registered key for pool %s",
 			poolKeyHash.String(),
@@ -1125,7 +1175,7 @@ func (m *VoteManager) ConfigureVoting(
 		}
 		return VotingConfigurationAwaitingKey, nil
 	}
-	if !registered.Equal(key.PublicKey()) {
+	if !registered.matches(key) {
 		if !m.clearDeferredVoting(
 			poolKeyHash[:],
 			key,
@@ -1383,7 +1433,7 @@ func (m *VoteManager) retryDeferredVoting(currentEpoch uint64) {
 		)
 		return
 	}
-	if !registered.Equal(key.PublicKey()) {
+	if !registered.matches(key) {
 		m.logger.Error(
 			"configured leios voting key does not match the on-chain registered key; voting remains disabled",
 			"pool",
@@ -1447,7 +1497,7 @@ func (m *VoteManager) ValidateVotingKey(
 			poolKeyHash.Bytes(),
 		)
 	}
-	if !registered.Equal(key.PublicKey()) {
+	if !registered.matches(key) {
 		return fmt.Errorf(
 			"configured leios voting key does not match the resolved public key for pool %x",
 			poolKeyHash.Bytes(),
@@ -1511,10 +1561,8 @@ func (m *VoteManager) CommitteeSeatsForEpoch(
 				new(big.Int).SetUint64(committee.TotalActiveStake),
 			),
 		}
-		if pub, ok := m.resolveVoterKey(entry, member.PoolKeyHash); ok &&
-			pub != nil {
-			key := pub.Bytes()
-			seat.PublicKey = key[:]
+		if pub, ok := m.resolveVoterKey(entry, member.PoolKeyHash); ok {
+			seat.PublicKey = pub.identity()
 		}
 		seats = append(seats, seat)
 	}
@@ -1555,6 +1603,17 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 	if err := lcommon.ValidateLeiosSignerBitfield(signers, entry.committee.Size()); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidCertificate, err)
 	}
+	if m.metrics != nil {
+		started := time.Now()
+		defer func() {
+			m.metrics.certificateVerifySeconds.Observe(
+				time.Since(started).Seconds(),
+			)
+		}()
+	}
+	if m.pqVoteAlg != 0 {
+		return m.validatePQCertificate(entry, signers, aggregatedSignature, messages)
+	}
 	var signerStake uint64
 	signerPubs := make([]*bls12381.G2Affine, 0, len(entry.committee.Members))
 	for _, member := range entry.committee.Members {
@@ -1576,7 +1635,7 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 			return errors.New("leios certificate signer stake overflows uint64")
 		}
 		signerStake += member.Stake
-		signerPubs = append(signerPubs, pub)
+		signerPubs = append(signerPubs, pub.bls)
 	}
 	quorumMet, err := MeetsStakeQuorum(
 		signerStake,
@@ -1605,6 +1664,85 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 		ErrInvalidCertificate,
 		verifyErr,
 	)
+}
+
+// validatePQCertificate checks a post-quantum certificate: its vote list
+// matches the signers bitfield, every listed seat has a registered key, the
+// signers' stake meets the quorum, and each vote verifies against its
+// signer's key. Stake is tallied before any signature is verified, so a
+// certificate below quorum costs no signature checks.
+func (m *VoteManager) validatePQCertificate(
+	entry *epochEntry,
+	signers []byte,
+	list []byte,
+	messages [][]byte,
+) error {
+	votes, err := decodePQVoteList(signers, list, entry.committee.Size())
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidCertificate, err)
+	}
+	var signerStake uint64
+	keys := make([]voterKey, len(votes))
+	for i, vote := range votes {
+		member, ok := entry.committee.Member(vote.voterId)
+		if !ok {
+			return fmt.Errorf(
+				"%w: signer %d is not a committee member",
+				ErrInvalidCertificate,
+				vote.voterId,
+			)
+		}
+		keys[i], ok = m.resolveVoterKey(entry, member.PoolKeyHash)
+		if !ok {
+			return fmt.Errorf(
+				"%w: signer %d has no usable key",
+				ErrInvalidCertificate,
+				vote.voterId,
+			)
+		}
+		if ^uint64(0)-signerStake < member.Stake {
+			return errors.New("leios certificate signer stake overflows uint64")
+		}
+		signerStake += member.Stake
+	}
+	quorumMet, err := MeetsStakeQuorum(
+		signerStake,
+		entry.committee.TotalActiveStake,
+		entry.tau,
+	)
+	if err != nil {
+		return err
+	}
+	if !quorumMet {
+		return fmt.Errorf("%w: %w", ErrInvalidCertificate, ErrQuorumNotMet)
+	}
+	var verifyErr error
+	for _, message := range messages {
+		verifyErr = verifyPQVotes(votes, keys, message)
+		if verifyErr == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"%w: verify vote signatures: %w",
+		ErrInvalidCertificate,
+		verifyErr,
+	)
+}
+
+// verifyPQVotes verifies every listed vote over msg, in parallel, and
+// returns the failure of the lowest-numbered vote.
+func verifyPQVotes(votes []pqCertVote, keys []voterKey, msg []byte) error {
+	errs := make([]error, len(votes))
+	parallelFor(len(votes), func(i int) {
+		errs[i] = keys[i].verify(msg, votes[i].signature)
+	})
+	for i, err := range errs {
+		if err != nil {
+			return fmt.Errorf("voter %d: %w", votes[i].voterId, err)
+		}
+	}
+	return nil
 }
 
 // committeeAndParamsForEpoch returns the memoized epochEntry (committee,
@@ -1793,6 +1931,20 @@ func (m *VoteManager) computeCommitteeEntry(
 	// restarts or a rollback clears the memo, even after the underlying
 	// store recovers from what may be a transient failure. Returning the
 	// error instead means the next call retries from scratch.
+	if m.pqVoteAlg != 0 {
+		onChainPQKeys, err := m.resolveOnChainPQKeys(
+			snapshotEpoch,
+			poolKeyHashes,
+		)
+		if err != nil {
+			return nil, snapshotEpoch, err
+		}
+		return &epochEntry{
+			committee:     committee,
+			tau:           tau,
+			onChainPQKeys: onChainPQKeys,
+		}, snapshotEpoch, nil
+	}
 	onChainKeys, err := m.resolveOnChainKeys(snapshotEpoch, poolKeyHashes)
 	if err != nil {
 		return nil, snapshotEpoch, err
@@ -1917,7 +2069,7 @@ func (m *VoteManager) resolveOnChainKeys(
 // and both block voting.
 func (m *VoteManager) resolveOnChainKeyForPool(
 	poolKeyHash []byte,
-) (*bls12381.G2Affine, bool, error) {
+) (voterKey, bool, error) {
 	return m.resolveOnChainKeyForPoolAtEpoch(
 		poolKeyHash,
 		m.epochProvider.CurrentEpoch(),
@@ -1927,27 +2079,75 @@ func (m *VoteManager) resolveOnChainKeyForPool(
 func (m *VoteManager) resolveOnChainKeyForPoolAtEpoch(
 	poolKeyHash []byte,
 	currentEpoch uint64,
-) (*bls12381.G2Affine, bool, error) {
+) (voterKey, bool, error) {
 	poolHashHex := hex.EncodeToString(poolKeyHash)
 	snapshotEpoch := m.committeeSnapshotEpoch(currentEpoch)
+	if m.pqVoteAlg != 0 {
+		keys, err := m.resolveOnChainPQKeys(
+			snapshotEpoch,
+			[]string{poolHashHex},
+		)
+		if err != nil {
+			return voterKey{}, false, err
+		}
+		pub, ok := keys[poolHashHex]
+		return voterKey{pq: pub}, ok, nil
+	}
 	keys, err := m.resolveOnChainKeys(snapshotEpoch, []string{poolHashHex})
 	if err != nil {
-		return nil, false, err
+		return voterKey{}, false, err
 	}
 	pub, ok := keys[poolHashHex]
-	return pub, ok, nil
+	return voterKey{bls: pub}, ok, nil
 }
 
 // resolveVoterKey resolves a committee member's proof-verified key.
 func (m *VoteManager) resolveVoterKey(
 	entry *epochEntry,
 	poolKeyHash []byte,
-) (*bls12381.G2Affine, bool) {
+) (voterKey, bool) {
 	if entry == nil {
-		return nil, false
+		return voterKey{}, false
 	}
-	key, ok := entry.onChainKeys[hex.EncodeToString(poolKeyHash)]
-	return key, ok
+	hashHex := hex.EncodeToString(poolKeyHash)
+	if m.pqVoteAlg != 0 {
+		key, ok := entry.onChainPQKeys[hashHex]
+		return voterKey{pq: key}, ok
+	}
+	key, ok := entry.onChainKeys[hashHex]
+	return voterKey{bls: key}, ok && key != nil
+}
+
+// resolveOnChainPQKeys is resolveOnChainKeys for a post-quantum network:
+// the registered keys whose proof of possession verifies.
+func (m *VoteManager) resolveOnChainPQKeys(
+	snapshotEpoch uint64,
+	poolKeyHashes []string,
+) (map[string][]byte, error) {
+	raw, err := m.keyProvider.GetLeiosKeys(snapshotEpoch, poolKeyHashes)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"resolve on-chain leios keys for snapshot epoch %d: %w",
+			snapshotEpoch,
+			err,
+		)
+	}
+	verified := make(map[string][]byte, len(raw))
+	for poolHashHex, key := range raw {
+		pub, err := verifiedPQLeiosKey(key)
+		if err != nil {
+			m.logger.Warn(
+				"registered leios key failed proof of possession, treating as absent",
+				"pool",
+				poolHashHex,
+				"error",
+				err,
+			)
+			continue
+		}
+		verified[poolHashHex] = pub
+	}
+	return verified, nil
 }
 
 // slotWindowCheck reports whether a vote slot falls within the supplied past
@@ -2184,7 +2384,7 @@ func (m *VoteManager) HandleLegacyVote(
 	if !ok {
 		return m.rejectKeylessSeatVote(connKey, vote)
 	}
-	if err := VerifyVoteSignature(
+	if err := m.verifyVote(
 		pub,
 		VoteMessageBytes(vote.slotNo, vote.ebHash),
 		vote.signature,
@@ -2206,6 +2406,31 @@ func (m *VoteManager) HandleLegacyVote(
 	return nil
 }
 
+// verifyVote verifies one received vote and records how long it took.
+func (m *VoteManager) verifyVote(pub voterKey, msg, sig []byte) error {
+	started := time.Now()
+	err := pub.verify(msg, sig)
+	if m.metrics != nil {
+		m.metrics.voteVerifySeconds.Observe(time.Since(started).Seconds())
+	}
+	return err
+}
+
+// observeVoteBytes records the wire size of a vote. An encoding failure is
+// not a reason to refuse the vote, so it records nothing.
+func observeVoteBytes(
+	m *voteManagerMetrics,
+	vote lcommon.LeiosPrototypeVote,
+	bytesTotal prometheus.Counter,
+) {
+	raw, err := cbor.Encode(vote)
+	if err != nil {
+		return
+	}
+	m.voteBytes.Observe(float64(len(raw)))
+	bytesTotal.Add(float64(len(raw)))
+}
+
 // HandlePrototypeVote validates the current three-field prototype vote after
 // resolving its announcing ranking block to the slot and EB identity.
 func (m *VoteManager) HandlePrototypeVote(
@@ -2214,6 +2439,7 @@ func (m *VoteManager) HandlePrototypeVote(
 ) error {
 	if m.metrics != nil {
 		m.metrics.votesReceivedTotal.Inc()
+		observeVoteBytes(m.metrics, vote, m.metrics.voteReceivedBytesTotal)
 	}
 	if err := vote.Validate(); err != nil {
 		return m.rejectIncomingVote(
@@ -2295,7 +2521,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	if !ok {
 		return m.rejectKeylessSeatVote(connKey, resolved)
 	}
-	if err := VerifyVoteSignature(
+	if err := m.verifyVote(
 		pub,
 		PrototypeVoteMessageBytes(vote.AnnouncingRbHash),
 		vote.VoteSignature,
@@ -2772,6 +2998,7 @@ func (m *VoteManager) insertVote(
 		m.logger.Info(
 			"leios endorser block reached stake quorum",
 			"slot", quorumEvt.SlotNo,
+			"certificate_bytes", certificateBytes(quorumEvt.Certificate),
 			"endorser_block_hash", quorumEvt.EndorserBlockHash.String(),
 			"verified_stake", quorumEvt.VerifiedStake,
 			"observed_stake", quorumEvt.ObservedStake,
@@ -2864,7 +3091,11 @@ func (m *VoteManager) evaluateQuorumLocked(
 		}
 		return nil
 	}
-	cert, err := BuildEbCertificate(
+	buildCertificate := BuildEbCertificate
+	if m.pqVoteAlg != 0 {
+		buildCertificate = BuildPQEbCertificate
+	}
+	cert, err := buildCertificate(
 		key.slotNo,
 		key.ebHash,
 		committee,
@@ -3465,7 +3696,7 @@ func (m *VoteManager) poolBoundVoteCandidate(
 	// rotation) would let this node certify a vote no honest peer's
 	// signature check would accept.
 	resolved, resolvedOK := m.resolveVoterKey(entry, member.PoolKeyHash)
-	if !resolvedOK || !resolved.Equal(votingKey.PublicKey()) {
+	if !resolvedOK || !resolved.matches(votingKey) {
 		m.noteVoteNotEmitted(voteNotEmittedKeyMismatch)
 		m.logger.Error(
 			"configured leios voting key no longer matches the resolved public key for this pool, not voting",
@@ -3499,11 +3730,10 @@ func (m *VoteManager) keySetVoteCandidates(
 	seats := make(map[string]CommitteeMember, len(entry.committee.Members))
 	for _, member := range entry.committee.Members {
 		pub, ok := m.resolveVoterKey(entry, member.PoolKeyHash)
-		if !ok || pub == nil {
+		if !ok {
 			continue
 		}
-		raw := pub.Bytes()
-		id := string(raw[:])
+		id := string(pub.identity())
 		if held, dup := seats[id]; dup && held.VoterId <= member.VoterId {
 			continue
 		}
@@ -3598,7 +3828,11 @@ func (m *VoteManager) signLocalVote(
 		}
 	}
 	msg := PrototypeVoteMessageBytes(plan.rbHash)
+	signStarted := time.Now()
 	sig, err := SignVote(candidate.key, msg)
+	if err == nil && m.metrics != nil {
+		m.metrics.voteSignSeconds.Observe(time.Since(signStarted).Seconds())
+	}
 	if err != nil {
 		m.noteVoteNotEmitted(voteNotEmittedSigningFailed)
 		m.logger.Error(
@@ -3643,6 +3877,15 @@ func (m *VoteManager) commitLocalVote(
 	if inserted {
 		if m.metrics != nil {
 			m.metrics.votesReceivedTotal.Inc()
+			observeVoteBytes(
+				m.metrics,
+				lcommon.LeiosPrototypeVote{
+					AnnouncingRbHash: plan.rbHash,
+					VoterId:          voterId,
+					VoteSignature:    sig,
+				},
+				m.metrics.voteEmittedBytesTotal,
+			)
 		}
 		m.logger.Info(
 			"emitting leios vote",
@@ -4691,4 +4934,17 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 		"rollback_slot", evt.Point.Slot,
 		"retained_votes", len(m.voteLog),
 	)
+}
+
+// certificateBytes returns the CBOR size of a certificate, or zero when it
+// cannot be encoded.
+func certificateBytes(cert *lcommon.LeiosEbCertificate) int {
+	if cert == nil {
+		return 0
+	}
+	raw, err := cert.MarshalCBOR()
+	if err != nil {
+		return 0
+	}
+	return len(raw)
 }

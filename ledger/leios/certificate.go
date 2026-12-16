@@ -36,7 +36,7 @@ var ErrInvalidCertificate = errors.New("invalid Dijkstra Leios certificate")
 // cryptographically verified, for aggregation into a certificate.
 type VerifiedVote struct {
 	VoterId   uint64
-	Signature []byte // 48-byte compressed G1 vote signature
+	Signature []byte // 48-byte compressed G1 BLS vote signature, or an FN-DSA signature object
 }
 
 // BuildEbCertificate aggregates verified votes for one endorser block into

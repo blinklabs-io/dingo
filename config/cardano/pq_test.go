@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,4 +97,55 @@ func TestPQConfigRejectsBadSeed(t *testing.T) {
 			require.ErrorContains(t, err, "vrfParamsSeed")
 		})
 	}
+}
+
+func pqGenesisWithLeiosVotes(votes any, enabled bool) map[string]any {
+	seed := make([]byte, 32)
+	return map[string]any{
+		"pqCrypto": map[string]any{
+			"enabled":       enabled,
+			"vrfParamsSeed": hex.EncodeToString(seed),
+			"leiosVotes":    votes,
+		},
+	}
+}
+
+func TestPQLeiosVotesDefaultToBLS(t *testing.T) {
+	t.Parallel()
+	cfg, err := loadConfigWithShelleyOverrides(t, nil)
+	require.NoError(t, err)
+	require.Equal(t, pqcrypto.AlgID(0), cfg.PQLeiosVoteAlg())
+
+	cfg, err = loadConfigWithShelleyOverrides(
+		t, pqGenesisWithLeiosVotes("", true),
+	)
+	require.NoError(t, err)
+	require.True(t, cfg.PQConfig().Active())
+	require.Equal(t, pqcrypto.AlgID(0), cfg.PQLeiosVoteAlg())
+}
+
+func TestPQLeiosVotesReadFromShelleyGenesis(t *testing.T) {
+	t.Parallel()
+	cfg, err := loadConfigWithShelleyOverrides(
+		t, pqGenesisWithLeiosVotes("fn-dsa-512", true),
+	)
+	require.NoError(t, err)
+	require.Equal(t, pqcrypto.AlgFNDSA512, cfg.PQLeiosVoteAlg())
+}
+
+func TestPQLeiosVotesRequirePQGate(t *testing.T) {
+	t.Parallel()
+	cfg, err := loadConfigWithShelleyOverrides(
+		t, pqGenesisWithLeiosVotes("fn-dsa-512", false),
+	)
+	require.NoError(t, err)
+	require.Equal(t, pqcrypto.AlgID(0), cfg.PQLeiosVoteAlg())
+}
+
+func TestPQLeiosVotesRejectUnknownScheme(t *testing.T) {
+	t.Parallel()
+	_, err := loadConfigWithShelleyOverrides(
+		t, pqGenesisWithLeiosVotes("ml-dsa-44", true),
+	)
+	require.ErrorContains(t, err, "leiosVotes")
 }

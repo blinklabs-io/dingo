@@ -335,6 +335,7 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 		KeyProvider: &leiosKeyProviderAdapter{
 			ledgerState: n.ledgerState,
 		},
+		PQVoteAlg: n.config.cardanoNodeConfig.PQLeiosVoteAlg(),
 		KeyProofDomain: cardano.DijkstraPoolBlsProofDomain(
 			n.config.cardanoNodeConfig,
 			n.config.network,

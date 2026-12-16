@@ -77,8 +77,8 @@ func (m *VoteManager) CommitteeCanReachQuorum(
 	return CommitteeKeysReachQuorum(
 		entry.committee,
 		func(poolKeyHash []byte) bool {
-			pub, ok := m.resolveVoterKey(entry, poolKeyHash)
-			return ok && pub != nil
+			_, ok := m.resolveVoterKey(entry, poolKeyHash)
+			return ok
 		},
 		tau,
 	)

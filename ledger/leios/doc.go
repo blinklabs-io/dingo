@@ -31,6 +31,12 @@
 // (tau) times total active stake. Quorum produces a certificate of the
 // signers bitfield plus one aggregated BLS signature.
 //
+// A network whose genesis selects post-quantum votes uses FN-DSA-512
+// signatures as CIP-0206 objects instead. They do not aggregate, so a
+// certificate carries the signers bitfield and the list of the signers' vote
+// signatures, and each is verified against its voter's registered key. Seats
+// are persistent, so a vote needs no eligibility proof. See pq.go.
+//
 // A manager retains the newest election it emitted a local vote in, its
 // announcing ranking-block hash and voted seats. This bounded signing
 // history survives rollback and TTL cleanup: the manager never emits a

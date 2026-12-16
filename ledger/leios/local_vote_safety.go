@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 	"github.com/blinklabs-io/dingo/keystore"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -96,7 +97,8 @@ func (s *FileLocalVoteSafety) ReserveBatch(
 ) (retErr error) {
 	identities := make(map[string][sha256.Size]byte, len(publicKeys))
 	for _, key := range publicKeys {
-		if len(key) != 96 {
+		if len(key) != VotePublicKeySize &&
+			!pqcrypto.IsSignaturePublicKeyObject(key) {
 			return errors.New("invalid local leios voting public key length")
 		}
 		identity := sha256.Sum256(append(bytes.Clone(s.network), key...))

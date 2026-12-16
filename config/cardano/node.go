@@ -50,6 +50,7 @@ type CardanoNodeConfig struct {
 	dijkstraGenesis                            *dijkstra.DijkstraGenesis
 	shelleyGenesis                             *shelley.ShelleyGenesis
 	pqConfig                                   *pqcrypto.Config
+	pqLeiosVoteAlg                             pqcrypto.AlgID
 	checkpoints                                map[uint64]string
 	path                                       string
 	AlonzoGenesisFile                          string `yaml:"AlonzoGenesisFile"`
@@ -565,6 +566,11 @@ func (c *CardanoNodeConfig) loadGenesisDocuments(
 			return err
 		}
 		c.pqConfig = pq
+		votes, err := parsePQLeiosVotes(data)
+		if err != nil {
+			return err
+		}
+		c.pqLeiosVoteAlg = votes
 	}
 	if c.AlonzoGenesisFile != "" {
 		data, err := readHashedGenesis(

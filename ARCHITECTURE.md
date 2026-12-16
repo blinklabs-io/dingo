@@ -479,6 +479,16 @@ remains attached under backpressure until networking closes. Its context ends on
 deadline. Certificate and ledger-application validation keep their independent
 caller-owned lifecycles, including validation of expired cached closures.
 
+Votes are BLS signatures by default. A network whose genesis sets
+`pqCrypto.leiosVotes` to `fn-dsa-512` uses FN-DSA-512 votes instead, selected
+once at startup and not per vote. FN-DSA signatures do not aggregate, so the
+certificate keeps the signers bitfield and carries a vote list of every
+signer's signature, which the manager decodes against the bitfield, tallies
+for quorum and verifies against each voter's registered key. Seats are
+persistent, so a vote needs no eligibility proof. A pool registers its
+FN-DSA-512 vote key, with a proof of possession, only through genesis; the
+transaction certificate rules still require BLS keys.
+
 Leios storage and committee state have their own ownership, but transaction
 execution still uses the ledger's ordered state transition path. Protocol
 construction and voting rules belong with [the Leios implementation](ledger/leios/doc.go).

@@ -28,6 +28,37 @@ import (
 type pqCryptoGenesis struct {
 	Enabled       bool   `json:"enabled"`
 	VRFParamsSeed string `json:"vrfParamsSeed"`
+	// LeiosVotes names the Leios vote signature scheme. Empty keeps BLS.
+	LeiosVotes string `json:"leiosVotes"`
+}
+
+// pqLeiosVotesFNDSA512 selects FN-DSA-512 Leios votes in the genesis.
+const pqLeiosVotesFNDSA512 = "fn-dsa-512"
+
+// parsePQLeiosVotes reads the Leios vote scheme from Shelley genesis bytes.
+// It is zero, BLS votes, unless the post-quantum gate is enabled.
+func parsePQLeiosVotes(data []byte) (pqcrypto.AlgID, error) {
+	var doc struct {
+		PQCrypto *pqCryptoGenesis `json:"pqCrypto"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return 0, fmt.Errorf("parse pqCrypto genesis: %w", err)
+	}
+	if doc.PQCrypto == nil || !doc.PQCrypto.Enabled {
+		return 0, nil
+	}
+	switch doc.PQCrypto.LeiosVotes {
+	case "":
+		return 0, nil
+	case pqLeiosVotesFNDSA512:
+		return pqcrypto.AlgFNDSA512, nil
+	default:
+		return 0, fmt.Errorf(
+			"pqCrypto leiosVotes %q is not supported, want %q",
+			doc.PQCrypto.LeiosVotes,
+			pqLeiosVotesFNDSA512,
+		)
+	}
 }
 
 // parsePQCryptoGenesis reads the post-quantum setting from Shelley genesis
@@ -62,4 +93,15 @@ func (c *CardanoNodeConfig) PQConfig() *pqcrypto.Config {
 		return nil
 	}
 	return c.pqConfig
+}
+
+// PQLeiosVoteAlg returns the signature scheme of Leios votes on this
+// network, or zero when votes are BLS signatures aggregated into a
+// certificate. It is read from "leiosVotes" in the Shelley genesis
+// "pqCrypto" object and is zero unless the post-quantum gate is enabled.
+func (c *CardanoNodeConfig) PQLeiosVoteAlg() pqcrypto.AlgID {
+	if c == nil {
+		return 0
+	}
+	return c.pqLeiosVoteAlg
 }
