@@ -230,24 +230,41 @@ func (s *ogmiosLedgerState) ProjectedRewards(
 			"non-myopic member rewards query answered %T", reply,
 		)
 	}
-	projected := make([]ogmios.ProjectedReward, 0, len(rewards))
+	type entry struct {
+		reward ogmios.ProjectedReward
+		keyed  bool
+	}
+	entries := make([]entry, 0, len(rewards))
 	for key, byPool := range rewards {
-		reward := ogmios.ProjectedReward{
+		e := entry{reward: ogmios.ProjectedReward{
 			Pools: make(map[string]uint64, len(byPool)),
-		}
+		}}
 		if key.IsCredential {
-			reward.Key = hex.EncodeToString(key.Credential.Bytes[:])
+			e.reward.Key = hex.EncodeToString(key.Credential.Bytes[:])
+			e.keyed = key.Credential.Tag == 0
 		} else {
-			reward.Key = strconv.FormatUint(key.Coin, 10)
+			e.reward.Key = strconv.FormatUint(key.Coin, 10)
 		}
 		for pool, lovelace := range byPool {
-			reward.Pools[lcommon.PoolId(pool).String()] = lovelace
+			e.reward.Pools[lcommon.PoolId(pool).String()] = lovelace
 		}
-		projected = append(projected, reward)
+		entries = append(entries, e)
 	}
-	sort.Slice(projected, func(i, j int) bool {
-		return projected[i].Key < projected[j].Key
+	// A hash asked as both a key and a script gives two entries under one
+	// name. The ledger orders a script credential before a key credential,
+	// and Ogmios writes its map in that order, so a client reading the reply
+	// keeps the key's rewards. Keep the same order so the last one wins here
+	// too, rather than whichever the map iteration happened to visit last.
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].reward.Key != entries[j].reward.Key {
+			return entries[i].reward.Key < entries[j].reward.Key
+		}
+		return !entries[i].keyed && entries[j].keyed
 	})
+	projected := make([]ogmios.ProjectedReward, len(entries))
+	for i, e := range entries {
+		projected[i] = e.reward
+	}
 	return projected, nil
 }
 

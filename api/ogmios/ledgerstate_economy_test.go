@@ -323,6 +323,10 @@ func TestProjectedRewardsFailuresAreWordedAsOgmiosWordsThem(t *testing.T) {
 		`{"stake":[{"ada":{"lovelace":-1}}]}`: "Error in $.params.lovelace: " +
 			"parsing Word64 failed, value is either floating or will cause " +
 			"over or underflow -1.0.",
+		`{"stake":[{"ada":{"lovelace":"5"}}]}`: "Error in $.params.lovelace: " +
+			"parsing Word64 failed, expected Number, but encountered String.",
+		`{"stake":[{"ada":{"lovelace":null}}]}`: "Error in $.params.lovelace: " +
+			"parsing Word64 failed, expected Number, but encountered Null.",
 	} {
 		reply := s.call("queryLedgerState/projectedRewards", params)
 		var decoded struct {
@@ -347,6 +351,8 @@ func TestProjectedRewardsRejectsWhatItCannotRead(t *testing.T) {
 		"negative stake":   `{"stake":[{"ada":{"lovelace":-1}}]}`,
 		"stake too big":    `{"stake":[{"ada":{"lovelace":18446744073709551616}}]}`,
 		"fractional":       `{"stake":[{"ada":{"lovelace":1.5}}]}`,
+		"null stake":       `{"stake":[{"ada":{"lovelace":null}}]}`,
+		"quoted stake":     `{"stake":[{"ada":{"lovelace":"5"}}]}`,
 		"short hash":       `{"keys":["abcd"]}`,
 		"long hash":        `{"keys":["` + long + `"]}`,
 		"not a credential": `{"keys":["nonsense"]}`,

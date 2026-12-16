@@ -453,13 +453,18 @@ func TestOgmiosProjectedRewardsAskForTheRequestedKeysOnce(t *testing.T) {
 	key[0] = 7
 	var pool lcommon.Blake2b224
 	pool[0] = 9
+	keyCredential := olocalstatequery.StakeCredential{Tag: 0, Bytes: key}
+	scriptCredential := olocalstatequery.StakeCredential{Tag: 1, Bytes: key}
 	state, backend := acquireTip(t, map[string]any{
 		"era": eras.ConwayEraDesc.Id,
 		"nonmyopic": []any{olocalstatequery.NonMyopicMemberRewardsResult{
 			olocalstatequery.NewNonMyopicCoinKey(1000000): {pool: 688},
 			olocalstatequery.NewNonMyopicCredentialKey(
-				olocalstatequery.StakeCredential{Tag: 0, Bytes: key},
-			): {pool: 0},
+				keyCredential,
+			): {pool: 5},
+			olocalstatequery.NewNonMyopicCredentialKey(
+				scriptCredential,
+			): {pool: 11},
 		}},
 	})
 	var hash [28]byte
@@ -468,41 +473,78 @@ func TestOgmiosProjectedRewardsAskForTheRequestedKeysOnce(t *testing.T) {
 		t.Context(),
 		ogmios.ProjectedRewardsRequest{
 			// The ledger takes a set, so a repeated subject is asked once.
-			Stake:       []uint64{1000000, 1000000},
-			Credentials: []ogmios.StakeCredential{{Hash: hash}, {Hash: hash}},
+			Stake: []uint64{1000000, 1000000},
+			Credentials: []ogmios.StakeCredential{
+				{Hash: hash}, {Hash: hash}, {Hash: hash, Script: true},
+			},
 		},
 	)
 	require.NoError(t, err)
+	poolID := lcommon.PoolId(pool).String()
+	// The key and the script share a name, and the key's rewards come last
+	// so that they are the ones the reply keeps, as in Ogmios's reply.
 	require.Equal(t, []ogmios.ProjectedReward{
-		{Key: hex.EncodeToString(key[:]), Pools: map[string]uint64{
-			lcommon.PoolId(pool).String(): 0,
-		}},
-		{Key: "1000000", Pools: map[string]uint64{
-			lcommon.PoolId(pool).String(): 688,
-		}},
+		{Key: hex.EncodeToString(key[:]), Pools: map[string]uint64{poolID: 11}},
+		{Key: hex.EncodeToString(key[:]), Pools: map[string]uint64{poolID: 5}},
+		{Key: "1000000", Pools: map[string]uint64{poolID: 688}},
 	}, got)
 
-	var asked *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery
+	var asked []*olocalstatequery.ShelleyNonMyopicMemberRewardsQuery
 	for _, query := range backend.view(0).asked {
 		if ogmiosQueryName(query) == "nonmyopic" {
-			asked = query.(*olocalstatequery.BlockQuery).
+			asked = append(asked, query.(*olocalstatequery.BlockQuery).
 				Query.(*olocalstatequery.ShelleyQuery).
-				Query.(*olocalstatequery.ShelleyNonMyopicMemberRewardsQuery)
+				Query.(*olocalstatequery.ShelleyNonMyopicMemberRewardsQuery))
 		}
 	}
-	require.NotNil(t, asked)
+	require.Len(t, asked, 1)
 	// The fake backend answers whatever was asked, so compare the keys
-	// themselves: the credential must carry the requested hash unchanged.
-	coinKey, err := olocalstatequery.NewNonMyopicCoinKey(1000000).MarshalCBOR()
-	require.NoError(t, err)
-	credentialKey, err := olocalstatequery.NewNonMyopicCredentialKey(
-		olocalstatequery.StakeCredential{Tag: 0, Bytes: key},
-	).MarshalCBOR()
-	require.NoError(t, err)
-	require.ElementsMatch(
-		t,
-		[]cbor.RawMessage{coinKey, credentialKey},
-		asked.Stakes.Items(),
-		"one coin and one credential key, each asked once",
-	)
+	// themselves: each credential must carry the requested hash unchanged
+	// under its own tag.
+	var want []cbor.RawMessage
+	for _, k := range []olocalstatequery.NonMyopicMemberRewardsKey{
+		olocalstatequery.NewNonMyopicCoinKey(1000000),
+		olocalstatequery.NewNonMyopicCredentialKey(keyCredential),
+		olocalstatequery.NewNonMyopicCredentialKey(scriptCredential),
+	} {
+		encoded, err := k.MarshalCBOR()
+		require.NoError(t, err)
+		want = append(want, encoded)
+	}
+	require.ElementsMatch(t, want, asked[0].Stakes.Items())
+}
+
+// The reply is built from a map, so a shared name must still come out in the
+// same order on every call.
+func TestOgmiosProjectedRewardsOrderASharedNameTheSameEveryTime(t *testing.T) {
+	t.Parallel()
+	var key lcommon.Blake2b224
+	key[0] = 7
+	var pool lcommon.Blake2b224
+	pool[0] = 9
+	state, _ := acquireTip(t, map[string]any{
+		"era": eras.ConwayEraDesc.Id,
+		"nonmyopic": []any{olocalstatequery.NonMyopicMemberRewardsResult{
+			olocalstatequery.NewNonMyopicCredentialKey(
+				olocalstatequery.StakeCredential{Tag: 0, Bytes: key},
+			): {pool: 5},
+			olocalstatequery.NewNonMyopicCredentialKey(
+				olocalstatequery.StakeCredential{Tag: 1, Bytes: key},
+			): {pool: 11},
+		}},
+	})
+	var hash [28]byte
+	copy(hash[:], key[:])
+	request := ogmios.ProjectedRewardsRequest{
+		Credentials: []ogmios.StakeCredential{
+			{Hash: hash}, {Hash: hash, Script: true},
+		},
+	}
+	poolID := lcommon.PoolId(pool).String()
+	for range 50 {
+		got, err := state.ProjectedRewards(t.Context(), request)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Equal(t, uint64(5), got[1].Pools[poolID], "the key comes last")
+	}
 }

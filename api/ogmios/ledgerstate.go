@@ -55,7 +55,8 @@ type LedgerState interface {
 	// LiveStakeDistribution is each stake pool's share of the stake.
 	LiveStakeDistribution(ctx context.Context) ([]PoolStake, error)
 	// ProjectedRewards are the rewards the request's subjects can expect from
-	// each pool were the pools saturated.
+	// each pool were the pools saturated. When two entries share a Key, the
+	// later one is what the reply carries.
 	ProjectedRewards(
 		ctx context.Context,
 		request ProjectedRewardsRequest,

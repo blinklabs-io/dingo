@@ -417,10 +417,15 @@ func decodeAdaOnly(raw json.RawMessage) (uint64, *rpcError) {
 			"Error in $.params.ada: key \"lovelace\" not found",
 		)
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(lovelace)))
+	// json.Number also takes a quoted string or null, which Ogmios refuses
+	// as not a Number, so look at the token itself first.
+	token := strings.TrimLeft(string(lovelace), " \t\r\n")
+	decoder := json.NewDecoder(strings.NewReader(token))
 	decoder.UseNumber()
 	var number json.Number
-	if decoder.Decode(&number) == nil {
+	if token != "" &&
+		(token[0] == '-' || (token[0] >= '0' && token[0] <= '9')) &&
+		decoder.Decode(&number) == nil {
 		if n, ok := word64Of(number.String()); ok {
 			return n, nil
 		}
