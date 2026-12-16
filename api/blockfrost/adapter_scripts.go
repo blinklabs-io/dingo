@@ -441,18 +441,22 @@ func (a *NodeAdapter) ScriptUTXOs(
 	if err != nil {
 		return nil, 0, fmt.Errorf("get script UTxOs: %w", err)
 	}
-	// Block hashes and output CBOR resolve through reads of their own; holding
-	// this snapshot's connection across them lets concurrent requests exhaust
-	// the read pool waiting on each other.
-	txn.Release()
 	page := make([]models.UtxoWithOrdering, 0, len(utxos))
 	for _, utxo := range utxos {
 		page = append(page, models.UtxoWithOrdering{Utxo: utxo})
 	}
-	blockHashes, err := a.addressUtxoBlockHashes(ctx, page)
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	// Block hashes are read in this snapshot so a rollback cannot leave a row
+	// without one. Output CBOR resolves through reads of its own; holding the
+	// snapshot's connection across them lets concurrent requests exhaust the
+	// read pool waiting on each other.
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf("get block hashes for script UTxOs: %w", err)
 	}
+	txn.Release()
 	outputCbor, err := a.addressUtxoCbor(page)
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve CBOR for script UTxOs: %w", err)

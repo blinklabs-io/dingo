@@ -384,14 +384,14 @@ func (a *NodeAdapter) AssetUTXOs(
 			return nil, 0, err
 		}
 	}
-	if a.afterAssetUTXOPage != nil {
-		a.afterAssetUTXOPage()
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
 	}
 	// Block hashes are read in this snapshot so a rollback cannot leave a
 	// row without one. Output CBOR is resolved through reads of its own;
 	// holding the snapshot's connection across them lets concurrent
 	// requests exhaust the read pool waiting on each other.
-	blockHashes, err := a.addressUtxoBlockHashesAt(ctx, page, txn)
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get block hashes for asset UTxOs: %w", err,
@@ -551,10 +551,10 @@ func (a *NodeAdapter) assetSwapUTXOs(
 			})
 		}
 	}
-	if a.afterAssetUTXOPage != nil {
-		a.afterAssetUTXOPage()
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
 	}
-	blockHashes, err := a.addressUtxoBlockHashesAt(ctx, page, txn)
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get block hashes for asset UTxOs: %w", err,

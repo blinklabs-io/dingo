@@ -977,7 +977,7 @@ func TestNodeAdapterAssetUTXOsBlockHashSurvivesRollback(t *testing.T) {
 	})
 	storePointerOutputCbor(t, db, tx.Hash, 0, addr, 1_000_000)
 
-	adapter.afterAssetUTXOPage = func() {
+	adapter.afterUTXOPage = func() {
 		_, err := raw.Exec(
 			`DELETE FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
 			tx.Hash,
