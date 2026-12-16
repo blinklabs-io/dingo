@@ -114,6 +114,9 @@ func (b *Blockfrost) writeBlockQueryError(
 	what string,
 	attrs ...any,
 ) {
+	if b.writeTipUnavailable(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, ErrInvalidBlockID):
 		writeBadRequest(w, invalidBlockIDMessage(id))
