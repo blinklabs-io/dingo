@@ -606,8 +606,7 @@ func TestRunSubmitsStakeDistributionSignature(t *testing.T) {
 		[]byte(wantMessage), registration(s.stub.current), testParams,
 	)
 	require.NoError(t, err)
-	wantEncoded, err := wantSignature.Encode()
-	require.NoError(t, err)
+	wantEncoded := wantSignature.Encode()
 
 	assert.Equal(t, map[string]any{
 		"entity_type": map[string]any{

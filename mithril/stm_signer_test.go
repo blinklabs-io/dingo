@@ -15,6 +15,7 @@
 package mithril
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"os"
@@ -226,13 +227,16 @@ func TestSTMSignProducesVerifiableSignature(t *testing.T) {
 		)
 	}
 
-	encoded, err := sig.Encode()
+	encoded := sig.Encode()
+	// The aggregator hex-decodes the field and reads the binary layout.
+	raw, err := hex.DecodeString(encoded)
 	require.NoError(t, err)
-	raw, ok := decodePrimaryEncodedBytes(encoded)
-	require.True(t, ok)
-	var decoded STMSingleSignature
-	require.NoError(t, json.Unmarshal(raw, &decoded))
-	assert.Equal(t, *sig, decoded)
+	decoded, err := parseSTMSingleSignatureBytes(
+		raw, uint64(stmMaxLotteryIndices),
+	)
+	require.NoError(t, err, "submitted signature must parse as binary")
+	assert.Equal(t, *sig, *decoded)
+	assert.Len(t, raw, len(encodeSTMSingleSignature(*decoded)))
 }
 
 func TestSTMSignRejectsInvalidInput(t *testing.T) {

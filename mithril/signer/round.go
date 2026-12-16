@@ -235,10 +235,7 @@ func (s *Signer) signStakeDistribution(
 		)
 		return true, nil
 	}
-	encodedSignature, err := signature.Encode()
-	if err != nil {
-		return false, err
-	}
+	encodedSignature := signature.Encode()
 	err = s.cfg.Client.RegisterSingleSignature(
 		ctx,
 		mithril.SingleSignatureRegistration{

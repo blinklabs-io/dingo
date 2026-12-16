@@ -268,17 +268,11 @@ func stmWonIndexes(
 	return won
 }
 
-// Encode returns the aggregator wire form of the signature.
-func (s *STMSingleSignature) Encode() (string, error) {
-	indexes := s.Indexes
-	if indexes == nil {
-		indexes = []uint64{}
-	}
-	return encodeSTMJSON(struct {
-		Sigma       jsonByteArray `json:"sigma"`
-		Indexes     []uint64      `json:"indexes"`
-		SignerIndex uint64        `json:"signer_index"`
-	}{Sigma: s.Sigma, Indexes: indexes, SignerIndex: s.SignerIndex})
+// Encode returns the aggregator wire form of the signature: hex of the
+// binary layout the aggregator parses (index count, indexes, sigma, signer
+// index), not the JSON form used for verification keys.
+func (s *STMSingleSignature) Encode() string {
+	return hex.EncodeToString(encodeSTMSingleSignature(*s))
 }
 
 // jsonByteArray marshals as an array of numbers, the form the reference
