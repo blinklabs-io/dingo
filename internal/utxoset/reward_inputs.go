@@ -659,39 +659,6 @@ func (b *rewardInputRows) stakes(c ledger.RewardInputChange) error {
 	return nil
 }
 
-// stakeInputPrunePrefixes lists the epoch prefixes of stake rows below below,
-// newest first.
-func (s *Set) stakeInputPrunePrefixes(below uint64) ([][]byte, error) {
-	if below == 0 {
-		return nil, nil
-	}
-	var out [][]byte
-	tag := byte(badgerutxo.RewardStakeInputTag)
-	limit := append(
-		binary.BigEndian.AppendUint64([]byte{tag}, below-1),
-		bytes.Repeat([]byte{0xff}, 80)...,
-	)
-	for {
-		k, ok, err := s.store.LastKeyAtOrBelow([]byte{tag}, limit)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			break
-		}
-		epoch := binary.BigEndian.Uint64(k[1:9])
-		out = append(out, binary.BigEndian.AppendUint64([]byte{tag}, epoch))
-		if epoch == 0 {
-			break
-		}
-		limit = append(
-			binary.BigEndian.AppendUint64([]byte{tag}, epoch-1),
-			bytes.Repeat([]byte{0xff}, 80)...,
-		)
-	}
-	return out, nil
-}
-
 // PruneRewardRowsBefore deletes the stake input rows and the derived reward
 // rows of every epoch below below, a prefix at a time in store transactions of
 // their own, without journal entries. It takes no ledger lock, so block
@@ -701,7 +668,9 @@ func (s *Set) stakeInputPrunePrefixes(below uint64) ([][]byte, error) {
 // leaves epochs below the window partly deleted, which the next call, or the
 // commit prune, finishes. It stops between prefixes once ctx is done.
 func (s *Set) PruneRewardRowsBefore(ctx context.Context, below uint64) error {
-	inputs, err := s.stakeInputPrunePrefixes(below)
+	inputs, err := s.epochPrefixesBelow(
+		badgerutxo.RewardStakeInputTag, below,
+	)
 	if err != nil {
 		return err
 	}
@@ -728,7 +697,9 @@ func (b *rewardInputRows) prune(below uint64) error {
 	if below == 0 {
 		return nil
 	}
-	prefixes, err := b.s.stakeInputPrunePrefixes(below)
+	prefixes, err := b.s.epochPrefixesBelow(
+		badgerutxo.RewardStakeInputTag, below,
+	)
 	if err != nil {
 		return err
 	}
