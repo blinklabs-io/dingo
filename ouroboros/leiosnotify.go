@@ -4259,6 +4259,7 @@ func (o *Ouroboros) leiosnotifyServerRequestNext(
 				continue
 			}
 			if msg := leiosForgedEBOffer(entry); msg != nil {
+				o.countLeiosVoteSent(entry)
 				return msg, nil
 			}
 		}

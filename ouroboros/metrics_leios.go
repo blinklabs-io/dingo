@@ -17,6 +17,7 @@ package ouroboros
 import (
 	"time"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -49,6 +50,9 @@ type leiosMetrics struct {
 	// locally; see recordLeiosEbArrival.
 	ebArrivalDelay   prometheus.Histogram
 	recentEbArrivals *recentEbArrivals
+	// votesSentBytes counts the CBOR bytes of votes offered to peers, once
+	// per peer, so it is the vote traffic this node sends.
+	votesSentBytes prometheus.Counter
 }
 
 func (o *Ouroboros) initLeiosMetrics() {
@@ -106,6 +110,10 @@ func (o *Ouroboros) initLeiosMetrics() {
 			},
 		}),
 		recentEbArrivals: newRecentEbArrivals(),
+		votesSentBytes: factory.NewCounter(prometheus.CounterOpts{
+			Name: "dingo_leios_votes_sent_bytes_total",
+			Help: "CBOR bytes of leios votes offered to peers, counted once per peer",
+		}),
 	}
 	o.registerer.MustRegister(o.leiosMetrics.recentEbArrivals)
 }
@@ -127,4 +135,17 @@ func (o *Ouroboros) recordLeiosCertRbWait(outcome string, dur time.Duration) {
 	}
 	o.leiosMetrics.certRbWaitSeconds.WithLabelValues(outcome).
 		Observe(dur.Seconds())
+}
+
+// countLeiosVoteSent adds the size of a queued vote to the sent-bytes
+// counter. Entries that are not votes add nothing.
+func (o *Ouroboros) countLeiosVoteSent(entry *leiosForgedEBEntry) {
+	if o.leiosMetrics == nil || entry == nil || entry.vote == nil {
+		return
+	}
+	raw, err := cbor.Encode(*entry.vote)
+	if err != nil {
+		return
+	}
+	o.leiosMetrics.votesSentBytes.Add(float64(len(raw)))
 }
