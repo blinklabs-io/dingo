@@ -203,10 +203,10 @@ func TestClientStartFailedOnClosedConn(t *testing.T) {
 	)
 	fault := errors.New("intersect lookup failed")
 
-	require.False(t, o.clientStartFailedOnClosedConn(connId, conn, fault),
+	require.False(t, o.clientStartFailedOnClosedConn(connId, fault),
 		"a failure on a held, open connection is a fault")
 	require.True(t, o.clientStartFailedOnClosedConn(
-		connId, conn,
+		connId,
 		fmt.Errorf("sync chainsync client: %w",
 			oprotocol.ErrProtocolShuttingDown),
 	), "a protocol shutting down is not a fault")
@@ -215,8 +215,44 @@ func TestClientStartFailedOnClosedConn(t *testing.T) {
 	require.Eventually(t,
 		func() bool { return connManager.GetConnectionById(connId) == nil },
 		2*time.Second, 20*time.Millisecond)
-	require.True(t, o.clientStartFailedOnClosedConn(connId, conn, fault),
+	require.True(t, o.clientStartFailedOnClosedConn(connId, fault),
 		"a failure on a connection no longer held is not a fault")
+}
+
+// A connection that replaced the started one under the same id, as a
+// redial from the same source port does, may be the one the start ran on: a
+// failure there is a fault, not the end of the closed connection.
+func TestClientStartFailureOnReplacementConnIsAFault(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.DiscardHandler)
+	bus := event.NewEventBus(nil, logger)
+	defer bus.Close()
+	o, connManager, _ := newOutboundStartTestOuroboros(t, logger, bus)
+	peerId := ouroboros.ConnectionId{
+		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
+	}
+	reversed := ouroboros.ConnectionId{
+		LocalAddr: peerId.RemoteAddr, RemoteAddr: peerId.LocalAddr,
+	}
+	_, started := newDuplexConnectionPair(t, reversed)
+	connId := started.Id()
+	require.True(t, connManager.AddConnection(
+		started, false, peerId.RemoteAddr.String(),
+	))
+	require.NoError(t, connmanager.OuroborosCloser{Conn: started}.Close())
+	require.Eventually(t,
+		func() bool { return connManager.GetConnectionById(connId) == nil },
+		2*time.Second, 20*time.Millisecond)
+	_, replacement := newDuplexConnectionPair(t, reversed)
+	require.Equal(t, connId, replacement.Id())
+	require.True(t, connManager.AddConnection(
+		replacement, false, peerId.RemoteAddr.String(),
+	))
+
+	require.False(t, o.clientStartFailedOnClosedConn(
+		connId, errors.New("intersect lookup failed"),
+	), "a failure while a replacement holds the id is a fault")
 }
 
 type addressedPipeConn struct {

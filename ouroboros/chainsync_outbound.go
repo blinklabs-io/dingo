@@ -183,7 +183,7 @@ func (o *Ouroboros) startOutboundChainsync(
 	if err := o.chainsyncClientStart(connId); err != nil {
 		o.chainsyncState.RemoveClientConnId(connId)
 		o.csjForget(connId)
-		o.clientStartFailureLog(o.config.Logger.Error, connId, conn, err)(
+		o.clientStartFailureLog(o.config.Logger.Error, connId, err)(
 			"failed to start chainsync client, closing outbound connection",
 			"component", "network",
 			"connection_id", connId.String(),
