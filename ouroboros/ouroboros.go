@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1628,18 +1629,29 @@ func (o *Ouroboros) HandleOutboundConnEvent(evt event.Event) {
 	// txsubmission -- the connection is unusable if chainsync fails because
 	// the Ouroboros handshake/protocol negotiation has already failed and the
 	// peer will reject further mini-protocol starts on this connection.
-	if o.chainsyncState != nil {
-		// The connection the start runs on: the failure path closes this
-		// one, not a reconnect that reused the id meanwhile.
-		startedConn := o.connManager.GetConnectionById(connId)
-		if startedConn != nil &&
-			!o.startOutboundChainsyncLocked(connId, startedConn) {
-			return
-		}
+	//
+	// The connection the starts run on: the failure path closes this one,
+	// not a reconnect that reused the id meanwhile. Peer governance may
+	// already have closed it, as when two nodes that dial each other close
+	// the spare connection, and nothing can start on a closed connection.
+	startedConn := o.connManager.GetConnectionById(connId)
+	if startedConn == nil {
+		o.config.Logger.Debug(
+			"outbound connection not found, skipping client start",
+			"component", "network",
+			"connection_id", connId.String(),
+		)
+		return
+	}
+	if o.chainsyncState != nil &&
+		!o.startOutboundChainsyncLocked(connId, startedConn) {
+		return
 	}
 	// Start txsubmission client
 	if err := o.txsubmissionClientStart(connId); err != nil {
-		o.config.Logger.Error(
+		o.clientStartFailureLog(
+			o.config.Logger.Error, connId, startedConn, err,
+		)(
 			"failed to start txsubmission client",
 			"error",
 			err,
@@ -1649,7 +1661,9 @@ func (o *Ouroboros) HandleOutboundConnEvent(evt event.Event) {
 	// Start leiosnotify client
 	if o.config.EnableLeios {
 		if err := o.leiosnotifyClientStart(connId); err != nil {
-			o.config.Logger.Error(
+			o.clientStartFailureLog(
+				o.config.Logger.Error, connId, startedConn, err,
+			)(
 				"failed to start leiosnotify client",
 				"error",
 				err,
@@ -1662,7 +1676,9 @@ func (o *Ouroboros) HandleOutboundConnEvent(evt event.Event) {
 		// there, votes arrive inline over leios-notify instead.
 		if o.config.EnableLeiosVotes {
 			if err := o.leiosvotesClientStart(connId); err != nil {
-				o.config.Logger.Error(
+				o.clientStartFailureLog(
+					o.config.Logger.Error, connId, startedConn, err,
+				)(
 					"failed to start leiosvotes client",
 					"error",
 					err,
@@ -1714,6 +1730,36 @@ func (o *Ouroboros) closeOutboundConnAfterChainsyncFailure(
 			"error", closeErr,
 		)
 	}
+}
+
+// clientStartFailedOnClosedConn reports whether a client protocol start on
+// conn failed only because conn is closing or already closed: the protocol
+// is shutting down, or the connection manager no longer holds conn under
+// connId. The peer or peer governance closed the connection, as when two
+// nodes that dial each other close the spare connection; that is not a fault.
+func (o *Ouroboros) clientStartFailedOnClosedConn(
+	connId ouroboros.ConnectionId,
+	conn *ouroboros.Connection,
+	err error,
+) bool {
+	if errors.Is(err, oprotocol.ErrProtocolShuttingDown) {
+		return true
+	}
+	return o.connManager.GetConnectionById(connId) != conn
+}
+
+// clientStartFailureLog returns the logger for a failed client protocol
+// start: fault, or debug when the start failed on a closed connection.
+func (o *Ouroboros) clientStartFailureLog(
+	fault func(string, ...any),
+	connId ouroboros.ConnectionId,
+	conn *ouroboros.Connection,
+	err error,
+) func(string, ...any) {
+	if o.clientStartFailedOnClosedConn(connId, conn, err) {
+		return o.config.Logger.Debug
+	}
+	return fault
 }
 
 // HandleInboundConnEvent starts client-side mini-protocols on full-duplex
@@ -1798,7 +1844,9 @@ func (o *Ouroboros) HandleInboundConnEvent(evt event.Event) {
 		if o.registerTrackedChainsyncClient(connId, ingressEligible, false) {
 			if err := o.chainsyncClientStart(connId); err != nil {
 				o.chainsyncState.RemoveClientConnId(connId)
-				o.config.Logger.Warn(
+				o.clientStartFailureLog(
+					o.config.Logger.Warn, connId, conn, err,
+				)(
 					"chainsync client failed on inbound connection, closing to free per-IP slot",
 					"error",
 					err,
@@ -1829,7 +1877,9 @@ func (o *Ouroboros) HandleInboundConnEvent(evt event.Event) {
 	// registered by the time our InboundConnectionEvent fires.
 	if o.mempool != nil {
 		if err := o.txsubmissionClientStart(connId); err != nil {
-			o.config.Logger.Warn(
+			o.clientStartFailureLog(
+				o.config.Logger.Warn, connId, conn, err,
+			)(
 				"txsubmission client failed on inbound connection",
 				"error", err,
 				"connection_id", connId.String(),
@@ -1845,7 +1895,9 @@ func (o *Ouroboros) HandleInboundConnEvent(evt event.Event) {
 	}
 	if o.config.EnableLeios {
 		if err := o.leiosnotifyClientStart(connId); err != nil {
-			o.config.Logger.Warn(
+			o.clientStartFailureLog(
+				o.config.Logger.Warn, connId, conn, err,
+			)(
 				"leiosnotify client failed on inbound connection",
 				"error", err,
 				"connection_id", connId.String(),
@@ -1858,7 +1910,9 @@ func (o *Ouroboros) HandleInboundConnEvent(evt event.Event) {
 		}
 		if o.config.EnableLeiosVotes {
 			if err := o.leiosvotesClientStart(connId); err != nil {
-				o.config.Logger.Warn(
+				o.clientStartFailureLog(
+					o.config.Logger.Warn, connId, conn, err,
+				)(
 					"leiosvotes client failed on inbound connection",
 					"error", err,
 					"connection_id", connId.String(),

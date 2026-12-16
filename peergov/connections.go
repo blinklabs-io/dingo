@@ -349,6 +349,7 @@ func (p *PeerGovernor) createOutboundConnection(
 	currentPeer.ReconnectDelay = 0
 	currentPeer.Reconnecting = true
 	reconnectPeer := currentPeer
+	yieldDial := p.yieldsDialToPeerLocked(currentPeer)
 	p.mu.Unlock()
 	// released records, under p.mu, that this worker already gave up its
 	// reservation; a successor may hold Reconnecting by the time it exits.
@@ -375,6 +376,10 @@ func (p *PeerGovernor) createOutboundConnection(
 			return
 		case <-time.After(preDelay):
 		}
+	}
+	var yieldUntil time.Time
+	if yieldDial {
+		yieldUntil = time.Now().Add(mutualDialGrace)
 	}
 	for {
 		// Check if PeerGovernor is stopping
@@ -455,6 +460,19 @@ func (p *PeerGovernor) createOutboundConnection(
 			case <-stopCh:
 				return
 			case <-time.After(demotedFor):
+			}
+			continue
+		}
+
+		// Leave the redial to a peer that dials this node from its own
+		// listening address. The loop's checks above end the wait when the
+		// peer's connection arrives; once the grace period is over the
+		// node dials itself.
+		if remaining := time.Until(yieldUntil); remaining > 0 {
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(min(remaining, mutualDialPoll)):
 			}
 			continue
 		}
@@ -1161,6 +1179,9 @@ func (p *PeerGovernor) handleConnectionClosedEvent(evt event.Event) {
 			peer.LastInboundDisconnect = connClosedAt
 			peer.InboundConnectedAt = time.Time{}
 			peer.inboundFlapHistoryCarried = false
+		}
+		if peer.Connection != nil && peer.Connection.IsClient {
+			peer.lastClosedInbound = peer.Connection.Inbound
 		}
 		peer.Connection = nil
 		p.recordPeerStateChange(peer.State, PeerStateCold)
