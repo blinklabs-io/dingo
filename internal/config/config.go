@@ -636,7 +636,8 @@ type GenesisBootstrapConfig struct {
 type HistoryExpiryConfig struct {
 	// Enabled starts the background expiry worker when true.
 	Enabled bool `yaml:"enabled"   envconfig:"DINGO_HISTORY_EXPIRY_ENABLED"`
-	// Frequency controls how often the worker scans for expired block CBOR.
+	// Frequency is the time between expiry rounds. A round that stops at its
+	// block bound with more due is followed sooner, after at most this long.
 	Frequency time.Duration `yaml:"frequency" envconfig:"DINGO_HISTORY_EXPIRY_FREQUENCY"`
 }
 

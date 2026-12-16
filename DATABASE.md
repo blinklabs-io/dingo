@@ -2844,6 +2844,13 @@ their transaction, or in a blob transaction of its own when the transaction
 carries none, since replay stores blocks only above it; a cursor already at or below the point
 is left alone, so a routine rollback does not restart the scan at slot 0. An
 expiry failure ends the current round before any later block is processed.
+A round expires at most 64 blocks, counting held blocks it expires, and saves
+the cursor where it stopped. While more blocks are due the next round starts
+10 seconds later, or after `historyExpiry.frequency` when that is shorter,
+instead of after the full frequency. Each expiry takes the expiry guard
+exclusively and a storage feature pass takes it shared for each block it
+scans, so the pause is what lets a pass that a rollback moved back by the
+security parameter rescan at full speed while a backlog drains.
 A block a payload in use still names (`BlockHoldsActivePayloads`) is not
 expired, and the cursor moves past it: the pruner records it in the
 `history_expiry_held` chain state (`Database.HistoryExpiryHeld`, slot and hash
