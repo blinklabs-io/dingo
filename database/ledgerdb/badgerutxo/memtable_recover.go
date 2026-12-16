@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
@@ -53,8 +54,8 @@ func walDataEnd(path string) (int64, error) {
 		if _, err := f.ReadAt(chunk, start); err != nil {
 			return 0, err
 		}
-		for i := len(chunk) - 1; i >= 0; i-- {
-			if chunk[i] != 0 {
+		for i, b := range slices.Backward(chunk) {
+			if b != 0 {
 				return start + int64(i) + 1, nil
 			}
 		}

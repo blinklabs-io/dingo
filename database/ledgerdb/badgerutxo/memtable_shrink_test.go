@@ -151,8 +151,7 @@ func runCrashChild(t *testing.T, test, dir, phase string) (string, int) {
 		memTableCrashPhaseEnv+"="+phase,
 	)
 	out, err := cmd.CombinedOutput()
-	var exited *exec.ExitError
-	if errors.As(err, &exited) {
+	if exited, ok := errors.AsType[*exec.ExitError](err); ok {
 		return string(out), exited.ExitCode()
 	}
 	require.NoError(t, err, "%s", out)
