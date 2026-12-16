@@ -47,6 +47,10 @@ func main() {
 		"slots per KES period",
 	)
 	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
+	flag.Float64Var(
+		&cfg.activeSlotsCoeff, "active-slots-coeff", 0.3,
+		"genesis active slot coefficient f",
+	)
 	flag.BoolVar(
 		&cfg.pq, "pq", true,
 		"post-quantum VRF, KES and operational certificates; false generates the classical ones",

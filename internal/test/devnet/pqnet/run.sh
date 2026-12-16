@@ -19,10 +19,14 @@
 #
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-r RATE]
+#            [-f COEFF]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
 #   -r RATE transactions per second submitted by pqpump (default 0: none)
+#   -f COEFF active slot coefficient (default 0.3; 0.05 with -l 1). Leios
+#           certifies an endorser block only if the next ranking block comes
+#           14 or more slots after the announcing one, which f=0.3 rarely allows.
 #
 # The dingo binary must be built with the post-quantum libraries available.
 # The script runs until interrupted or until the -t duration passes (default
@@ -48,10 +52,11 @@ DURATION=120
 PQ=1
 LEIOS=0
 RATE=0
+COEFF=""
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:r:" opt; do
+while getopts "d:p:t:q:l:r:f:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -59,9 +64,16 @@ while getopts "d:p:t:q:l:r:" opt; do
 	q) PQ="${OPTARG}" ;;
 	l) LEIOS="${OPTARG}" ;;
 	r) RATE="${OPTARG}" ;;
+	f) COEFF="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
+if [[ -z "${COEFF}" ]]; then
+	COEFF=0.3
+	if [[ "${LEIOS}" == 1 ]]; then
+		COEFF=0.05
+	fi
+fi
 if [[ "${PQ}" != 0 && "${PQ}" != 1 ]] || [[ "${LEIOS}" != 0 && "${LEIOS}" != 1 ]]; then
 	echo "run.sh: -q and -l take 0 or 1" >&2
 	exit 2
@@ -98,7 +110,8 @@ trap cleanup EXIT INT TERM
 	go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/pqpump" ./internal/test/devnet/pqnet/cmd/pqpump &&
 	go run ./internal/test/devnet/pqnet \
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
-		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")")
+		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
+		-active-slots-coeff "${COEFF}")
 
 start_node() {
 	local name="$1" index="$2" topology="$3" producer="$4"
@@ -158,6 +171,7 @@ write_run_json() {
   "pq": $(as_bool "${PQ}"),
   "leios": $(as_bool "${LEIOS}"),
   "tx_rate": ${RATE},
+  "active_slots_coeff": ${COEFF},
   "base_port": ${BASE_PORT},
   "duration_seconds": ${DURATION},
   "scrape_interval_seconds": ${SCRAPE_INTERVAL},

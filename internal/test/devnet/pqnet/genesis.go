@@ -98,7 +98,7 @@ func writeGenesis(
 	shelley["networkMagic"] = cfg.networkMagic
 	shelley["epochLength"] = cfg.epochLength
 	shelley["slotLength"] = 1
-	shelley["activeSlotsCoeff"] = activeSlotsCoeff
+	shelley["activeSlotsCoeff"] = cfg.activeSlotsCoeff
 	shelley["securityParam"] = securityParam
 	shelley["slotsPerKESPeriod"] = cfg.slotsPerKESPeriod
 	shelley["maxKESEvolutions"] = 62
@@ -147,12 +147,8 @@ func writeGenesis(
 	return writeJSON(filepath.Join(dir, "config.json"), node)
 }
 
-// securityParam and activeSlotsCoeff keep blocks frequent enough to watch
-// without making every slot contested.
-const (
-	securityParam    = 10
-	activeSlotsCoeff = 0.3
-)
+// securityParam keeps the stability window short enough to watch.
+const securityParam = 10
 
 type accessPoint struct {
 	Address string `json:"address"`

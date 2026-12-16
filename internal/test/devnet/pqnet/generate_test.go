@@ -37,6 +37,7 @@ func testConfig(out string, pq, leios bool) config {
 		epochLength:       200,
 		slotsPerKESPeriod: 100,
 		basePort:          4100,
+		activeSlotsCoeff:  0.3,
 		pq:                pq,
 		leios:             leios,
 		leiosCredentials: filepath.Join(
@@ -182,4 +183,19 @@ func TestGenerateLeiosNeedsAKeyPerPool(t *testing.T) {
 	cfg.pools = 4
 	err := generate(cfg)
 	require.ErrorContains(t, err, "Leios keys for 4 pools")
+}
+
+func TestGenerateWritesTheActiveSlotCoefficient(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	cfg := testConfig(out, false, false)
+	cfg.activeSlotsCoeff = 0.05
+	require.NoError(t, generate(cfg))
+	shelley, err := readJSON(filepath.Join(out, "config", "shelley-genesis.json"))
+	require.NoError(t, err)
+	require.InDelta(t, 0.05, shelley["activeSlotsCoeff"], 1e-9)
+
+	cfg = testConfig(t.TempDir(), false, false)
+	cfg.activeSlotsCoeff = 0
+	require.Error(t, generate(cfg))
 }

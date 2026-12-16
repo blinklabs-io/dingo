@@ -59,6 +59,11 @@ type config struct {
 	epochLength       int
 	slotsPerKESPeriod int
 	basePort          int
+	// activeSlotsCoeff is the genesis f. Leios certifies an endorser block
+	// only when the ranking block after the announcing one comes at least the
+	// certification gap (14 slots here) later, so a high f leaves almost
+	// every endorser block uncertified.
+	activeSlotsCoeff float64
 	// pq selects post-quantum VRF, KES and operational-certificate keys and
 	// the pqCrypto genesis gate; false generates the classical equivalents.
 	pq bool
@@ -81,6 +86,9 @@ type poolKeys struct {
 func generate(cfg config) error {
 	if cfg.pools < 1 {
 		return errors.New("-pools must be at least 1")
+	}
+	if cfg.activeSlotsCoeff <= 0 || cfg.activeSlotsCoeff > 1 {
+		return errors.New("-active-slots-coeff must be in (0, 1]")
 	}
 	root, err := bursa.GetRootKeyFromMnemonic(devnetMnemonic, "")
 	if err != nil {
