@@ -193,27 +193,44 @@ func dropAliasedPeers(
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("dmq: resolve ledger peers: %w", err)
 	}
-	seen := make(map[string]struct{})
+	// Peers sharing any resolved endpoint are one server, and so is every
+	// peer linked to it through a chain of shared endpoints: a multi-homed
+	// name can join two peers that resolved to different addresses, even
+	// when it comes after both. Union-find over the peers groups them, and
+	// the first peer of each group is kept.
+	parent := make([]int, len(peers))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	owner := make(map[string]int)
+	for i, p := range peers {
+		for _, a := range addrs[i] {
+			key := hostPortKey(a, p.Port)
+			if j, ok := owner[key]; ok {
+				ri, rj := find(i), find(j)
+				// The earlier peer stays the root, so it is the one kept.
+				if ri < rj {
+					parent[rj] = ri
+				} else if rj < ri {
+					parent[ri] = rj
+				}
+				continue
+			}
+			owner[key] = i
+		}
+	}
 	kept := make([]Peer, 0, len(peers))
 	for i, p := range peers {
-		keys := make([]string, len(addrs[i]))
-		dup := false
-		for j, a := range addrs[i] {
-			keys[j] = hostPortKey(a, p.Port)
-			if _, ok := seen[keys[j]]; ok {
-				dup = true
-			}
+		if find(i) == i {
+			kept = append(kept, p)
 		}
-		// A dropped alias's addresses are recorded too: a multi-homed alias
-		// links its other addresses to the kept peer's server, so a later
-		// name resolving only to one of them is the same server.
-		for _, k := range keys {
-			seen[k] = struct{}{}
-		}
-		if dup {
-			continue
-		}
-		kept = append(kept, p)
 	}
 	return kept, nil
 }

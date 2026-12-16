@@ -482,3 +482,33 @@ func TestResolveLedgerPeersCollapsesAliasesThroughDroppedMultiHomedAlias(t *test
 		{Host: "one.a.example.com", Port: 3141},
 	}, peers)
 }
+
+func TestResolveLedgerPeersCollapsesKeptPeersBridgedByLaterAlias(t *testing.T) {
+	t.Parallel()
+	resolver := &hostResolver{
+		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+			testPrefix + ".a.example.com": {
+				{Target: "one.a.example.com.", Port: 3141, Priority: 1},
+				{Target: "second.a.example.com.", Port: 3141, Priority: 2},
+				{Target: "bridge.a.example.com.", Port: 3141, Priority: 3},
+				{Target: "elsewhere.a.example.com.", Port: 3141, Priority: 4},
+			},
+		}},
+		hosts: map[string][]string{
+			"one.a.example.com":       {"192.0.2.1"},
+			"second.a.example.com":    {"192.0.2.9"},
+			"bridge.a.example.com":    {"192.0.2.1", "192.0.2.9"},
+			"elsewhere.a.example.com": {"192.0.2.20"},
+		},
+	}
+	peers, err := ResolveLedgerPeers(
+		context.Background(),
+		LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+		[]string{"a.example.com"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []Peer{
+		{Host: "one.a.example.com", Port: 3141},
+		{Host: "elsewhere.a.example.com", Port: 3141},
+	}, peers)
+}
