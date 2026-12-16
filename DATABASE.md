@@ -6570,7 +6570,9 @@ the same reason the per-table `Find*From` methods extend a page: a single tx
 can write rows of more than one kind (e.g. a create and a registration), and
 cutting between them would silently drop the remainder. `end_block_hash` is
 resolved to a block number via the handler's configured block-hash resolver
-(`node.go` wires `database.BlockByHash`), not by scanning the fetched event
+(`node_components.go` wires `RetainedBlockByHash` and `IsCanonicalBlock`,
+so a hash resolves only while its block is canonical and without reading a
+block body history expiry may have removed), not by scanning the fetched event
 rows, so the boundary is honored even when the target block carries no
 Midnight events of its own. The same resolver checks a `start_position` that
 carries a `block_hash`: the `Find*From` methods page by
@@ -6580,7 +6582,8 @@ handler resolves the hash after the four reads and fails the request with
 `FailedPrecondition` when the hash is not found or resolves to a different
 block number; resolving after the reads means a rollback that lands during the
 request cannot be missed, since the IndexerDB applies a rollback only after the
-chain has. Both `utxo_capacity` and `tx_capacity` default to
+chain has. The handler releases its read transaction before calling the
+resolver, which reads the IndexerDB tip through the same connection pool. Both `utxo_capacity` and `tx_capacity` default to
 a bounded page size when omitted (proto3 zero value) and are clamped to a
 maximum, rather than being forwarded to the store as an unbounded scan.
 
@@ -8826,7 +8829,10 @@ blob store; no SQL transaction is acquired. Callers needing coordinated
 SQL/blob state still use the explicit coordinated snapshot helpers. The
 wrapper checks cancellation before opening and around the read, normalizes a
 nil context, and keeps `Txn.Do` for panic conversion, cleanup errors, and
-blob-store lifetime release.
+blob-store lifetime release. `RetainedBlockByHash` is the same lookup without
+the body read: a block whose body history expiry removed is returned from its
+retained metadata with an empty `Cbor`. `IsCanonicalBlock` uses it, so a
+canonical block stays canonical after its body expires.
 
 Persistent `Chain.HoldsPoint` reads that metadata ID and its active `bi` point
 from one blob-only snapshot. Both slot and hash must match, and the ID must

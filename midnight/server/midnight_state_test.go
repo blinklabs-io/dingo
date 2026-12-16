@@ -44,14 +44,23 @@ import (
 // full migration.
 func setupTestStore(t *testing.T) *dbtest.PayloadStore {
 	t.Helper()
+	return setupTestStoreWithConfig(t, sqlite.Config{})
+}
+
+func setupTestStoreWithConfig(
+	t *testing.T,
+	config sqlite.Config,
+) *dbtest.PayloadStore {
+	t.Helper()
 	// Seed the already-migrated metadata template: running the full schema
 	// migration per test dominates these tests' cost.
 	dataDir := t.TempDir()
 	template, err := dbtest.MetadataTemplateBytes()
 	require.NoError(t, err)
 	require.NoError(t, dbtest.SeedMetadataTemplateBytes(dataDir, template))
+	config.DataDir = dataDir
 	store, err := sqlite.NewSQLStore(
-		sqlite.Config{DataDir: dataDir},
+		config,
 		metadata.ProviderDependencies{
 			Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		},
@@ -926,4 +935,41 @@ func TestGetUtxoEvents_StartPositionHashCheckedAfterRead(t *testing.T) {
 		resp.GetEvents(),
 		"the page holds replacement-chain events read past a cursor checked against the replaced chain",
 	)
+}
+
+// TestGetUtxoEvents_ResolverReadsWithOneConnection verifies the handler
+// releases its read transaction before resolving block hashes. The production
+// resolver reads the IndexerDB tip through the same connection pool, so with
+// a single connection a resolver call under the open transaction never gets
+// one.
+func TestGetUtxoEvents_ResolverReadsWithOneConnection(t *testing.T) {
+	t.Parallel()
+	store := setupTestStoreWithConfig(t, sqlite.Config{MaxConnections: 1})
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(ctx context.Context, _ []byte) (uint64, bool, error) {
+			txn := store.ReadTransaction(ctx)
+			defer txn.Rollback() //nolint:errcheck
+			if _, err := store.FindMidnightAssetCreatesFrom(
+				0, 0, 1, txn,
+			); err != nil {
+				return 0, false, err
+			}
+			return 5, true, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockHash:   hashForByte(1),
+			BlockNumber: 5,
+			TxIndex:     1,
+		},
+		EndBlockHash: hashForByte(1),
+	})
+	require.NoError(t, err)
 }

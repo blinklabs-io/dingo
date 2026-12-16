@@ -347,6 +347,11 @@ func (s *service) GetUtxoEvents(
 	if err != nil {
 		return nil, s.internalError("query deregistrations", err)
 	}
+	// The block-hash resolver reads the IndexerDB tip through the same
+	// connection pool. Holding this transaction while it waits would
+	// deadlock a pool of one connection, or a full pool under concurrent
+	// requests.
+	txn.Rollback() //nolint:errcheck
 
 	// The queries page by (block number, tx index) alone. A cursor from a
 	// block since replaced at the same height would skip the replacement

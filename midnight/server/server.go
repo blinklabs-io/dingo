@@ -102,6 +102,10 @@ type MidnightDatabase interface {
 	GetEpoch(ctx context.Context, epochId uint64) (*models.Epoch, error)
 	GetEpochBySlot(ctx context.Context, slot uint64) (*models.Epoch, error)
 	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
+	// RetainedBlockByHash is BlockByHash for callers that read only the
+	// slot, hash, and number: a block whose body history expiry removed is
+	// returned from its retained metadata with an empty Cbor.
+	RetainedBlockByHash(ctx context.Context, hash []byte) (models.Block, error)
 	// BlockByNumber returns the block at the given 0-based consensus block
 	// number, translating to the blob store's internal 1-based index.
 	BlockByNumber(ctx context.Context, number uint64) (models.Block, error)
@@ -122,9 +126,12 @@ type Config struct {
 	// unimplemented. Any metadata.MetadataStore implementation satisfies
 	// this narrower interface structurally.
 	Metadata eventStore
-	// BlockNumberByHash resolves a Cardano block hash to its block number.
-	// It receives the RPC's context and must stop when it is done, so a
-	// canceled or timed-out request stops promptly.
+	// BlockNumberByHash resolves a Cardano block hash to its block number,
+	// reporting found=false for a block that is not canonical, such as one
+	// a rollback replaced. It receives the RPC's context and must stop when
+	// it is done, so a canceled or timed-out request stops promptly.
+	// GetUtxoEvents calls it after releasing its read transaction, so it may
+	// read the same metadata store.
 	// It backs GetUtxoEvents' end_block_hash boundary so that boundary is
 	// honored even when the target block has no Midnight events of its
 	// own (found=false for an unknown hash, not an error), and rejects a

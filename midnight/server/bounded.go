@@ -44,6 +44,21 @@ func (b *boundedDatabase) BlockByHash(
 	ctx context.Context,
 	hash []byte,
 ) (models.Block, error) {
+	return b.blockByHash(ctx, hash, b.MidnightDatabase.BlockByHash)
+}
+
+func (b *boundedDatabase) RetainedBlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
+	return b.blockByHash(ctx, hash, b.MidnightDatabase.RetainedBlockByHash)
+}
+
+func (b *boundedDatabase) blockByHash(
+	ctx context.Context,
+	hash []byte,
+	lookup func(context.Context, []byte) (models.Block, error),
+) (models.Block, error) {
 	slot, number, ok, err := b.tip(ctx)
 	if err != nil {
 		return models.Block{}, err
@@ -51,7 +66,7 @@ func (b *boundedDatabase) BlockByHash(
 	if !ok {
 		return models.Block{}, models.ErrBlockNotFound
 	}
-	block, err := b.MidnightDatabase.BlockByHash(ctx, hash)
+	block, err := lookup(ctx, hash)
 	if err != nil {
 		return models.Block{}, err
 	}
@@ -68,7 +83,7 @@ func (b *boundedDatabase) IsCanonicalBlock(
 	ctx context.Context,
 	hash []byte,
 ) (bool, error) {
-	if _, err := b.BlockByHash(ctx, hash); err != nil {
+	if _, err := b.RetainedBlockByHash(ctx, hash); err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
 			return false, nil
 		}
