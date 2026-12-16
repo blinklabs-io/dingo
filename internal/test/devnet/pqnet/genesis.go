@@ -137,14 +137,26 @@ func writeGenesis(
 	}
 	node["TestDijkstraHardForkAtEpoch"] = 0
 	if cfg.leios {
-		// With k=10 the immutable tip trails the tip by far fewer slots than
-		// the default offer lead of 3600, which would hold back every
-		// endorser block offer.
-		node["LeiosMinOfferLead"] = 30
+		node["LeiosMinOfferLead"] = leiosMinOfferLead(
+			cfg.securityParam,
+			cfg.activeSlotsCoeff,
+		)
 		node["LeiosAdaptiveEndorsements"] = map[string]any{"Enabled": true}
 	}
 	delete(node, "options")
 	return writeJSON(filepath.Join(dir, "config.json"), node)
+}
+
+// leiosMinOfferLead returns the LeiosMinOfferLead for a network with security
+// parameter k and active slot coefficient f: a tenth of the k/f slots the
+// immutable tip trails the tip by on average. A node offers an endorser block
+// only when its slot is at least the lead above the immutable tip, and
+// refuses it for good otherwise, so a lead near k/f withholds every endorser
+// block announced after k blocks that came close together. The reference
+// default of 3600 slots holds back every offer on a small-k network, and a
+// fixed 30 still withholds about one in five at k=3 and f=0.05.
+func leiosMinOfferLead(securityParam int, activeSlotsCoeff float64) uint64 {
+	return uint64(float64(securityParam) / (10 * activeSlotsCoeff))
 }
 
 type accessPoint struct {

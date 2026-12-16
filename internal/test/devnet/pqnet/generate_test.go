@@ -17,6 +17,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -172,7 +173,7 @@ func TestGenerateNetworksDifferOnlyInTheEnabledFeatures(t *testing.T) {
 
 	leiosNode, err := readJSON(filepath.Join(leiosOut, "config", "config.json"))
 	require.NoError(t, err)
-	require.EqualValues(t, 30, leiosNode["LeiosMinOfferLead"])
+	require.Contains(t, leiosNode, "LeiosMinOfferLead")
 	classicalNode, err := readJSON(filepath.Join(classicalOut, "config", "config.json"))
 	require.NoError(t, err)
 	require.NotContains(t, classicalNode, "LeiosMinOfferLead")
@@ -215,4 +216,48 @@ func TestGenerateRejectsAnEpochInsideTheStabilisationWindow(t *testing.T) {
 	cfg.securityParam = 3
 	cfg.epochLength = 300
 	require.NoError(t, generate(cfg))
+}
+
+// offerRefusalProbability is the chance that a node refuses to offer the
+// endorser block its newest ranking block announces. The node offers it only
+// when its slot is at least lead slots above the immutable tip, which is the
+// ranking block k blocks earlier. The k gaps between them are approximately
+// independent exponentials with rate f per slot, so their sum is Erlang(k, f)
+// and the refusal probability is the Erlang CDF at lead.
+func offerRefusalProbability(k int, f float64, lead float64) float64 {
+	lambda := lead * f
+	term, sum := 1.0, 1.0
+	for i := 1; i < k; i++ {
+		term *= lambda / float64(i)
+		sum += term
+	}
+	return 1 - math.Exp(-lambda)*sum
+}
+
+func TestGenerateLeiosOfferLeadRarelyWithholdsAnEndorserBlock(t *testing.T) {
+	t.Parallel()
+	// The run script's Leios network (k=3, f=0.05) and the generator's
+	// defaults (k=10, f=0.3). A withheld endorser block is never fetched,
+	// validated or voted on, so it can never be certified.
+	for _, tc := range []struct {
+		k int
+		f float64
+	}{{3, 0.05}, {10, 0.3}} {
+		out := t.TempDir()
+		cfg := testConfig(out, true, true)
+		cfg.securityParam = tc.k
+		cfg.activeSlotsCoeff = tc.f
+		cfg.epochLength = 300
+		require.NoError(t, generate(cfg))
+		node, err := readJSON(filepath.Join(out, "config", "config.json"))
+		require.NoError(t, err)
+		lead, ok := node["LeiosMinOfferLead"].(float64)
+		require.True(t, ok, "k=%d f=%v: LeiosMinOfferLead is set", tc.k, tc.f)
+		require.LessOrEqual(
+			t,
+			offerRefusalProbability(tc.k, tc.f, lead),
+			0.01,
+			"k=%d f=%v lead=%v", tc.k, tc.f, lead,
+		)
+	}
 }
