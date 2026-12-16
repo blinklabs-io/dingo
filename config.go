@@ -3575,12 +3575,18 @@ func (c *Config) LedgerUtxoCheckpointKeep() int {
 // LedgerUtxoBlockCacheSize returns the live UTxO set's Badger block cache size
 // in bytes; zero keeps Badger's default.
 func (c *Config) LedgerUtxoBlockCacheSize() int64 {
+	if c.cfg == nil {
+		return 0
+	}
 	return c.cfg.LedgerUtxoBlockCacheSize
 }
 
 // LedgerUtxoMemTableSize returns the live UTxO set's Badger memtable size in
 // bytes; zero keeps Badger's default.
 func (c *Config) LedgerUtxoMemTableSize() int64 {
+	if c.cfg == nil {
+		return 0
+	}
 	return c.cfg.LedgerUtxoMemTableSize
 }
 
