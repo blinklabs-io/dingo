@@ -4857,13 +4857,15 @@ Badger holds up to five memtables in memory. A non-zero memtable below 6990507
 bytes is refused, because Badger caps a transaction at 15% of the memtable and the
 store's value threshold is 1 MiB; a negative size is refused. Badger replays a
 memtable write-ahead file into an arena sized from the setting and ends the
-process when the file holds more than the arena. A clean shutdown flushes the
-memtable and leaves no file. Badger sizes each file at twice the memtable, so
-after an unclean shutdown with a non-zero setting the file is larger than the
-setting: the store first opens at the file's size, replaying and flushing it,
-and then opens at the configured size. That start takes longer by the replay
-and briefly uses up to twice the memtable's memory. Dingo sets no Go
-memory limit; `GOMEMLIMIT` sets a soft limit on the Go runtime's memory.
+process when the replayed entries do not fit; an entry takes more arena than
+its record takes file. A clean shutdown flushes the memtable and leaves no
+file. After an unclean shutdown with a non-zero setting, when the largest file
+holds more than half the setting in data, the store first opens with the
+memtable at twice that data, replaying and flushing the files, and then opens
+at the configured size. That start takes longer by the replay, and while it
+runs each replayed file and the new memtable allocate an arena of about 2.6
+times the largest file's data. Dingo sets no Go memory limit; `GOMEMLIMIT`
+sets a soft limit on the Go runtime's memory.
 
 Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
