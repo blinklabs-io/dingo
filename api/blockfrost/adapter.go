@@ -186,6 +186,10 @@ type NodeAdapter struct {
 	// address index, which the address endpoint reports as
 	// ErrMempoolUnavailable.
 	mempoolAddresses mempoolAddressReader
+	// afterAssetUTXOPage, when set, runs once an asset UTxO page has been
+	// read and before its rows are enriched; tests use it to commit a
+	// rollback in that window.
+	afterAssetUTXOPage func()
 	// summaryLimits overrides the address summary read budget. The zero
 	// value selects the defaults.
 	summaryLimits addressSummaryLimits
@@ -6614,6 +6618,17 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 	ctx context.Context,
 	utxos []models.UtxoWithOrdering,
 ) (map[string]string, error) {
+	return a.addressUtxoBlockHashesAt(ctx, utxos, nil)
+}
+
+// addressUtxoBlockHashesAt maps the producing transactions of utxos to their
+// block hashes, reading in txn when it is non-nil so the hashes come from the
+// snapshot the rows were read in.
+func (a *NodeAdapter) addressUtxoBlockHashesAt(
+	ctx context.Context,
+	utxos []models.UtxoWithOrdering,
+	txn *database.Txn,
+) (map[string]string, error) {
 	ret := make(map[string]string, len(utxos))
 	if len(utxos) == 0 {
 		return ret, nil
@@ -6630,7 +6645,7 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 		hashes = append(hashes, utxo.TxId)
 	}
 
-	blockHashes, err := a.db().GetTransactionBlockHashes(ctx, hashes, nil)
+	blockHashes, err := a.db().GetTransactionBlockHashes(ctx, hashes, txn)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"get transaction block hashes for address UTxO block mapping: %w",
