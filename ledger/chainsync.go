@@ -10195,38 +10195,51 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	if ls.config.CardanoNodeConfig != nil {
 		conwayGenesis = ls.config.CardanoNodeConfig.ConwayGenesis()
 	}
-	// ApplyEpochDonations credits these after governance; RATIFY still
-	// counts them, as Conway's EPOCH rule does before seeding RATIFY.
-	pendingDonations, err := ls.ledgerDB().SumNetworkDonationsForEpoch(
-		currentEpoch.EpochId, txn,
-	)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"sum donations for epoch %d: %w", currentEpoch.EpochId, err,
-		)
-	}
 	// GetGovState answers with the DRep registrations and the votes the
 	// pulser captured for the whole epoch, but the UTxO set's journal stops
 	// reaching the slot before the boundary k blocks in, so they are read
 	// now, before governance extends the dormant expiries or removes a
 	// vote.
 	var (
-		pulserDReps olocalstatequery.DRepStateResult
-		pulserVotes []models.GovernanceBoundaryProposalVotes
+		pendingDonations uint64
+		pulserDReps      olocalstatequery.DRepStateResult
+		pulserVotes      []models.GovernanceBoundaryProposalVotes
 	)
-	if (!validationOnly || replay != nil) &&
-		currentEra.Id >= eras.ConwayEraDesc.Id {
-		reply, err := ls.queryShelleyDRepState(ctx, nil, QueryPoint{}, txn)
-		if err == nil {
-			pulserDReps, err = drepStateFromReply(reply)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read boundary DRep state: %w", err)
-		}
-		pulserVotes, err = ls.boundaryProposalVotes(ctx, txn)
-		if err != nil {
-			return nil, fmt.Errorf("read boundary votes: %w", err)
-		}
+	if err := timePhase(
+		currentEpoch.EpochId+1, "boundary_state_read", func() error {
+			var err error
+			// ApplyEpochDonations credits these after governance; RATIFY
+			// still counts them, as Conway's EPOCH rule does before
+			// seeding RATIFY.
+			pendingDonations, err = ls.ledgerDB().SumNetworkDonationsForEpoch(
+				currentEpoch.EpochId, txn,
+			)
+			if err != nil {
+				return fmt.Errorf(
+					"sum donations for epoch %d: %w",
+					currentEpoch.EpochId, err,
+				)
+			}
+			if (!validationOnly || replay != nil) &&
+				currentEra.Id >= eras.ConwayEraDesc.Id {
+				reply, err := ls.queryShelleyDRepState(
+					ctx, nil, QueryPoint{}, txn,
+				)
+				if err == nil {
+					pulserDReps, err = drepStateFromReply(reply)
+				}
+				if err != nil {
+					return fmt.Errorf("read boundary DRep state: %w", err)
+				}
+				pulserVotes, err = ls.boundaryProposalVotes(ctx, txn)
+				if err != nil {
+					return fmt.Errorf("read boundary votes: %w", err)
+				}
+			}
+			return nil
+		},
+	); err != nil {
+		return nil, err
 	}
 	var govOut *governance.EpochOutput
 	if err := timePhase(
