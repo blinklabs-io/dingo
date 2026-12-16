@@ -210,7 +210,9 @@ func (t *transport) runWebSocket(
 
 // requestQueue holds one protocol's requests for its worker, which takes
 // them in arrival order. It holds at most maxRequests requests and maxBytes
-// bytes of them; a bound of zero is unlimited.
+// bytes of them, except that an empty queue always takes a request, so one
+// request larger than maxBytes is bounded only by the read limit. A bound of
+// zero is unlimited.
 type requestQueue struct {
 	ready       *sync.Cond
 	fifo        [][]byte
@@ -226,7 +228,8 @@ func (q *requestQueue) push(body []byte) bool {
 	q.ready.L.Lock()
 	defer q.ready.L.Unlock()
 	if (q.maxRequests > 0 && len(q.fifo) >= q.maxRequests) ||
-		(q.maxBytes > 0 && q.queuedBytes+int64(len(body)) > q.maxBytes) {
+		(q.maxBytes > 0 && len(q.fifo) > 0 &&
+			q.queuedBytes+int64(len(body)) > q.maxBytes) {
 		return false
 	}
 	q.fifo = append(q.fifo, body)

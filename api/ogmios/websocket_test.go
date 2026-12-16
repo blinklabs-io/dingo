@@ -663,12 +663,9 @@ func TestWebSocketQueueLimit(t *testing.T) {
 		t.Helper()
 		_, _, err := conn.ReadMessage()
 		require.Error(t, err)
-		if netErr, ok := errors.AsType[net.Error](err); ok {
-			require.False(t, netErr.Timeout(), "connection stayed open: %v", err)
-		}
-		if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok {
-			require.Equal(t, websocket.ClosePolicyViolation, closeErr.Code)
-		}
+		closeErr, ok := errors.AsType[*websocket.CloseError](err)
+		require.True(t, ok, "connection ended without a close frame: %v", err)
+		require.Equal(t, websocket.ClosePolicyViolation, closeErr.Code)
 	}
 
 	t.Run("requests up to the count limit are all answered", func(t *testing.T) {
@@ -716,6 +713,22 @@ func TestWebSocketQueueLimit(t *testing.T) {
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(prefix))
 		}
 		requireShed(t, conn)
+	})
+
+	t.Run("a request larger than the byte limit is held when none wait", func(t *testing.T) {
+		t.Parallel()
+		const large = `{"jsonrpc":"2.0","method":"test"        }`
+		url, entered, release := newServer(t, 0, int64(len(large))-1)
+		conn := dialWebSocket(t, url)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(prefix)))
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler entered")
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(large)))
+		release()
+		for range 2 {
+			requireResponse(
+				t, conn, `{"jsonrpc":"2.0","method":"test","result":1,"id":null}`,
+			)
+		}
 	})
 
 	t.Run("a request over the byte limit closes the connection", func(t *testing.T) {

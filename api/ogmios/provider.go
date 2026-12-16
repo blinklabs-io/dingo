@@ -39,8 +39,10 @@ type ProviderConfig struct {
 	// MaxQueuedRequests and MaxQueuedBytes bound the requests a WebSocket
 	// connection holds for one mini-protocol while that protocol's worker is
 	// busy, by count and by total size. A connection that exceeds either
-	// bound is closed with status 1008. Zero, the default, is unlimited and a
-	// negative value is rejected.
+	// bound is closed with status 1008. A request that finds none waiting is
+	// always held, so a single request larger than MaxQueuedBytes is bounded
+	// only by MaxRequestBytes. Zero, the default, is unlimited and a negative
+	// value is rejected.
 	MaxQueuedRequests int   `yaml:"maxQueuedRequests"`
 	MaxQueuedBytes    int64 `yaml:"maxQueuedBytes"`
 }
