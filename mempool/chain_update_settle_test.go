@@ -17,6 +17,7 @@ package mempool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -290,4 +291,44 @@ func TestChainUpdateWorkerSettleRetryYieldsToQueuedUpdates(t *testing.T) {
 		"the last queued update rebuilds")
 	testutil.RequireNoReceive(t, attempts, 200*time.Millisecond,
 		"no extra rebuild from the settle retry")
+}
+
+// A rebuild whose validation was superseded by the ledger, as a Leios
+// announcement whose parent went stale, is retried on ledger publication.
+func TestChainUpdateWorkerRetriesValidationSupersededOnSettle(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	updates := make(chan event.Event, 1)
+	attempts := make(chan struct{}, 4)
+	settled := make(chan struct{})
+	var calls atomic.Int64
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		runChainUpdateWorker(
+			ctx,
+			nil,
+			updates,
+			time.Hour,
+			func() <-chan struct{} { return settled },
+			nil,
+			func() error {
+				attempts <- struct{}{}
+				if calls.Add(1) == 1 {
+					return fmt.Errorf("rebuild: %w", ErrValidationSuperseded)
+				}
+				return nil
+			},
+			func(error) {},
+		)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-workerDone
+	})
+	updates <- event.Event{}
+	testutil.RequireReceive(t, attempts, 2*time.Second, "first rebuild")
+	close(settled)
+	testutil.RequireReceive(t, attempts, 2*time.Second,
+		"superseded validation retried on ledger publication")
 }

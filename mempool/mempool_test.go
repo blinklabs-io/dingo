@@ -83,6 +83,9 @@ type blockingSessionValidator struct {
 type changingSessionValidator struct {
 	sessions atomic.Int32
 	stale    atomic.Bool
+	// sessionErr, set before the mempool starts, is returned by a session
+	// opened while stale.
+	sessionErr error
 }
 
 func testCommitIfCurrent(
@@ -124,6 +127,9 @@ func (v *changingSessionValidator) WithTxValidationSession(ctx context.Context,
 	stale := v.stale.Load()
 	if stale {
 		v.sessions.Add(1)
+		if v.sessionErr != nil {
+			return v.sessionErr
+		}
 	}
 	stillCurrent := func() bool { return !stale }
 	return fn(

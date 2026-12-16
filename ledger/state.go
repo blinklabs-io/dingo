@@ -57,6 +57,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
+	dingomempool "github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/utxoref"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -15929,8 +15930,9 @@ var ErrLeiosValidationParentUnavailable = errors.New(
 	"leios announcement parent is not the current ledger tip",
 )
 
-var ErrLeiosValidationParentSuperseded = errors.New(
-	"leios announcing parent is no longer the current ledger tip",
+var ErrLeiosValidationParentSuperseded = fmt.Errorf(
+	"%w: leios announcing parent is no longer the current ledger tip",
+	dingomempool.ErrValidationSuperseded,
 )
 
 // ErrInvalidLeiosEndorserBlockTransactions marks a deterministic transaction

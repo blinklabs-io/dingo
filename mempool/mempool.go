@@ -1597,8 +1597,7 @@ func (m *Mempool) processChainEvents(
 			return m.rebuildAfterChainUpdate(ctx)
 		},
 		func(err error) {
-			if errors.Is(err, errValidationSnapshotChanged) ||
-				errors.Is(err, ErrPendingStateMoved) {
+			if isLedgerSupersededError(err) {
 				m.logger.Debug(
 					"mempool overlay rebuild deferred after ledger update",
 					"component", "mempool",
@@ -1826,6 +1825,14 @@ func (m *Mempool) rebuildAfterChainUpdate(ctx context.Context) error {
 	return nil
 }
 
+// isLedgerSupersededError reports whether a rebuild failed because the ledger
+// moved under it, so a retry after the ledger settles can succeed.
+func isLedgerSupersededError(err error) bool {
+	return errors.Is(err, errValidationSnapshotChanged) ||
+		errors.Is(err, ErrPendingStateMoved) ||
+		errors.Is(err, ErrValidationSuperseded)
+}
+
 func isRetryableRolledBackAdmissionError(err error) bool {
 	return errors.Is(err, ErrPendingStateMoved) ||
 		errors.Is(err, ErrInputResolution) ||
@@ -1908,9 +1915,7 @@ func runChainUpdateWorker(
 			// a further publication and gives way to queued chain updates,
 			// so retries run no more often than the ledger publishes and no
 			// more often than chain updates would rebuild.
-			if settle != nil &&
-				(errors.Is(err, errValidationSnapshotChanged) ||
-					errors.Is(err, ErrPendingStateMoved)) {
+			if settle != nil && isLedgerSupersededError(err) {
 				settledChan = settle
 			} else {
 				retryTimer = time.NewTimer(revalidationInterval)
@@ -1933,6 +1938,14 @@ const maxAdmissionReconciles = 2
 // once the ledger settles.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
+)
+
+// ErrValidationSuperseded marks a validation failure caused by the ledger
+// advancing past the state the validation read. Errors wrapping it are
+// transient: the mempool retries the rebuild when the ledger settles instead
+// of treating it as a fault.
+var ErrValidationSuperseded = errors.New(
+	"mempool: validation superseded by ledger update",
 )
 
 var errValidationSnapshotChanged = errors.New(
