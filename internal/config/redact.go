@@ -339,6 +339,7 @@ var logPlainConfigFields = []string{
 	"Mithril.DownloadMaxIdleRetries",
 	"Mithril.Enabled",
 	"Mithril.PinnedDigest",
+	"Mithril.Server.Aggregator.CloseStakeFraction",
 	"Mithril.Server.Aggregator.Enabled",
 	"Mithril.Server.Aggregator.Epoch",
 	"Mithril.Server.Aggregator.GenesisSigningKeyFile",

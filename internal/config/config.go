@@ -2442,6 +2442,10 @@ type MithrilAggregatorConfig struct {
 	// file, not from registration requests, and a signer can register only
 	// the key the file pins to its pool.
 	StakeDistributionFile string `yaml:"stakeDistributionFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_STAKE_DISTRIBUTION_FILE"`
+	// CloseStakeFraction is the share of the stake distribution's total that
+	// registered signers must hold before the signer set can be closed. Zero
+	// or unset means 2/3; otherwise it must be in (0, 1].
+	CloseStakeFraction float64 `yaml:"closeStakeFraction"    envconfig:"DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION"`
 	// OperatorTokenFile is a legacy configuration input with no effect.
 	// Dingo APIs do not authenticate or authorize callers.
 	OperatorTokenFile string `yaml:"operatorTokenFile"     envconfig:"DINGO_MITHRIL_AGGREGATOR_OPERATOR_TOKEN_FILE"`

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"path"
 	"regexp"
@@ -80,6 +81,17 @@ type AggregatorConfig struct {
 	// choose the stake that certificates are checked against; and a party
 	// can register only the verification key its entry pins.
 	SignerOf func(partyID string) (TrustedSigner, bool)
+	// TotalStake is the sum of every stake in the trusted distribution, in
+	// lovelace. It must be positive; closing the signer set requires the
+	// registered stake to reach CloseStakeFraction of it.
+	TotalStake uint64
+	// CloseStakeFraction is the share of TotalStake that registered signers
+	// must hold before the signer set can be closed. Zero selects
+	// the default, exactly 2/3; any other value must be in
+	// (0, 1]. A non-zero value is taken as the exact binary value of the
+	// float64, so 0.9 is a hair under nine tenths; only the default is an
+	// exact rational.
+	CloseStakeFraction float64
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
 	OperatorToken string
 }
@@ -91,6 +103,9 @@ type AggregatorConfig struct {
 // key and issues the genesis certificate.
 type Aggregator struct {
 	cfg AggregatorConfig
+	// closeFraction is the exact fraction of cfg.TotalStake that registered
+	// stake must reach (inclusive) before closing.
+	closeFraction *big.Rat
 
 	mu      sync.Mutex
 	regs    map[string]stmRegistration
@@ -152,6 +167,8 @@ func NewAggregator(
 		return nil, errors.New("aggregator requires an artifact store")
 	case cfg.SignerOf == nil:
 		return nil, errors.New("aggregator requires a stake distribution")
+	case cfg.TotalStake == 0:
+		return nil, errors.New("aggregator total stake must be positive")
 	case !networkNamePattern.MatchString(cfg.Network):
 		return nil, fmt.Errorf("invalid network name %q", cfg.Network)
 	case cfg.Epoch == 0:
@@ -169,11 +186,16 @@ func NewAggregator(
 			cfg.Parameters.PhiF,
 		)
 	}
+	closeFraction, err := closeStakeFraction(cfg.CloseStakeFraction)
+	if err != nil {
+		return nil, err
+	}
 	a := &Aggregator{
-		cfg:     cfg,
-		regs:    make(map[string]stmRegistration),
-		now:     time.Now,
-		catalog: newSnapshotCatalog(cfg.Store),
+		cfg:           cfg,
+		closeFraction: closeFraction,
+		regs:          make(map[string]stmRegistration),
+		now:           time.Now,
+		catalog:       newSnapshotCatalog(cfg.Store),
 	}
 	found, err := getJSON(ctx, cfg.Store, aggregatorStateKey, &a.state)
 	if err != nil {
@@ -226,6 +248,20 @@ func NewAggregator(
 	}
 	a.sealed = closeRegistrations(regs)
 	return a, nil
+}
+
+// closeStakeFraction returns the exact fraction for a configured value, with
+// zero meaning the default 2/3.
+func closeStakeFraction(v float64) (*big.Rat, error) {
+	if v == 0 {
+		return big.NewRat(2, 3), nil
+	}
+	if !(v > 0 && v <= 1) {
+		return nil, fmt.Errorf(
+			"aggregator close stake fraction %v must be in (0, 1]", v,
+		)
+	}
+	return new(big.Rat).SetFloat64(v), nil
 }
 
 func closeRegistrations(regs []stmRegistration) *sealedRegistration {
@@ -606,6 +642,9 @@ func (a *Aggregator) closeRegistrations(
 	if len(a.regs) == 0 {
 		return conflict("no signers are registered")
 	}
+	if err := a.checkStakeThreshold(); err != nil {
+		return err
+	}
 	snapshot := a.oldestUncertified(snapshots)
 	if snapshot == nil {
 		return conflict("no snapshot is awaiting a certificate")
@@ -615,6 +654,28 @@ func (a *Aggregator) closeRegistrations(
 	}
 	a.open = a.newOpenMessage(*snapshot)
 	return nil
+}
+
+// checkStakeThreshold refuses to close while the registered stake is below
+// the configured share of the trusted total. The comparison is exact and
+// inclusive, so registered stake exactly at the threshold may close.
+func (a *Aggregator) checkStakeThreshold() error {
+	registered := new(big.Int)
+	for _, r := range a.regs {
+		registered.Add(registered, new(big.Int).SetUint64(r.Stake))
+	}
+	required := new(big.Rat).Mul(
+		a.closeFraction,
+		new(big.Rat).SetInt(new(big.Int).SetUint64(a.cfg.TotalStake)),
+	)
+	if new(big.Rat).SetInt(registered).Cmp(required) >= 0 {
+		return nil
+	}
+	return conflict(fmt.Sprintf(
+		"registered stake %s is below the close threshold: total stake %d, "+
+			"required fraction %s",
+		registered, a.cfg.TotalStake, a.closeFraction.FloatString(6),
+	))
 }
 
 func (a *Aggregator) newOpenMessage(
