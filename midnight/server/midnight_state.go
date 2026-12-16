@@ -20,6 +20,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/midnight"
@@ -101,6 +102,9 @@ type eventStore interface {
 	// new block between them, each table then reflecting a different "as
 	// of" point and corrupting the merged next_position cursor.
 	ReadTransaction(ctx context.Context) types.Txn
+	// GetSyncState reads a sync-state value inside txn. GetUtxoEvents reads
+	// the IndexerDB tip with it, from the same snapshot as the event rows.
+	GetSyncState(key string, txn types.Txn) (string, error)
 }
 
 // GetAssetCreates returns cNIGHT UTxO creations starting strictly after
@@ -300,6 +304,15 @@ func (s *service) GetUtxoEvents(
 		startTxIndex = pos.GetTxIndex()
 	}
 	limit := effectivePageSize(req.GetTxCapacity())
+	// A stale cursor can only be told apart by its hash, so a hashed cursor
+	// is refused rather than trusted when there is no resolver to check it.
+	if len(req.GetStartPosition().GetBlockHash()) > 0 &&
+		s.blockNumberByHash == nil {
+		return nil, status.Error(
+			codes.FailedPrecondition,
+			"start_position block_hash requires a configured block resolver",
+		)
+	}
 
 	// One shared read transaction for all four tables: without it, each
 	// Find*From call would independently see whatever the live indexer had
@@ -346,6 +359,61 @@ func (s *service) GetUtxoEvents(
 	)
 	if err != nil {
 		return nil, s.internalError("query deregistrations", err)
+	}
+	// The IndexerDB writes its rows and its tip in one transaction, so the
+	// tip read here is the chain tip the rows above belong to.
+	var snapshotTip indexerdb.Tip
+	hashed := len(req.GetStartPosition().GetBlockHash()) > 0 ||
+		len(req.GetEndBlockHash()) > 0
+	if hashed {
+		tipValue, err := s.metadata.GetSyncState(indexerdb.TipSyncKey, txn)
+		if err != nil {
+			return nil, s.internalError("read indexer tip", err)
+		}
+		snapshotTip, err = indexerdb.DecodeTip(tipValue)
+		if err != nil {
+			return nil, s.internalError("decode indexer tip", err)
+		}
+	}
+	// The block-hash resolver reads the IndexerDB tip through the same
+	// connection pool. Holding this transaction while it waits would
+	// deadlock a pool of one connection, or a full pool under concurrent
+	// requests.
+	txn.Rollback() //nolint:errcheck
+
+	// The queries page by (block number, tx index) alone, and a hash is
+	// only resolved against the chain as it is now, which can differ from
+	// the chain the reads saw (a same-height A to B to A reorg). The reads
+	// are on the current chain only while the tip of their snapshot still
+	// is: every row the snapshot holds is an ancestor of that tip. Checking
+	// the cursor alone would pass a cursor block that is canonical again
+	// while the rows are the replacement chain's. The checks run after the
+	// reads, since the IndexerDB applies a rollback only after the chain
+	// has, so a tip still canonical now means no replacement preceded the
+	// reads.
+	if hashed && s.blockNumberByHash != nil && !snapshotTip.IsZero() {
+		n, found, err := s.blockNumberByHash(ctx, snapshotTip.Hash)
+		if err != nil {
+			return nil, s.internalError("resolve indexer tip block", err)
+		}
+		if !found || n != snapshotTip.BlockNumber {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"indexed chain was replaced during the request",
+			)
+		}
+	}
+	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 {
+		n, found, err := s.blockNumberByHash(ctx, hash)
+		if err != nil {
+			return nil, s.internalError("resolve start_position block", err)
+		}
+		if !found || n != startBlock {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"start_position block is not on the current chain",
+			)
+		}
 	}
 
 	items := make(

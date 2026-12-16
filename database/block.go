@@ -977,6 +977,28 @@ func BlockByHash(
 	db *Database,
 	hash []byte,
 ) (models.Block, error) {
+	return blockByHash(ctx, db, hash, false)
+}
+
+// RetainedBlockByHash is BlockByHash for callers that read only the slot,
+// hash, number, type, and previous hash. A block whose body history expiry has
+// removed is returned from its retained metadata with an empty Cbor instead of
+// failing with types.ErrHistoryExpired. Callers that read the body must use
+// BlockByHash.
+func RetainedBlockByHash(
+	ctx context.Context,
+	db *Database,
+	hash []byte,
+) (models.Block, error) {
+	return blockByHash(ctx, db, hash, true)
+}
+
+func blockByHash(
+	ctx context.Context,
+	db *Database,
+	hash []byte,
+	retained bool,
+) (models.Block, error) {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return models.Block{}, err
@@ -989,7 +1011,7 @@ func BlockByHash(
 			return err
 		}
 		var err error
-		ret, err = BlockByHashTxn(txn, hash)
+		ret, err = blockByHashTxn(txn, hash, retained)
 		if err != nil {
 			return err
 		}
@@ -1657,6 +1679,14 @@ func BlockByPointTxn(txn *Txn, point ocommon.Point) (models.Block, error) {
 }
 
 func BlockByHashTxn(txn *Txn, hash []byte) (models.Block, error) {
+	return blockByHashTxn(txn, hash, false)
+}
+
+func blockByHashTxn(
+	txn *Txn,
+	hash []byte,
+	retained bool,
+) (models.Block, error) {
 	if txn == nil {
 		return models.Block{}, types.ErrNilTxn
 	}
@@ -1679,7 +1709,7 @@ func BlockByHashTxn(txn *Txn, hash []byte) (models.Block, error) {
 	hashIndexKey := types.BlockHashIndexKey(hash)
 	blockKey, err := blob.Get(blobTxn, hashIndexKey)
 	if err == nil && len(blockKey) > 0 {
-		block, err := blockByKey(txn, blockKey)
+		block, err := readBlockByKey(txn, blockKey, retained)
 		if err != nil {
 			return models.Block{}, err
 		}
@@ -1711,13 +1741,14 @@ func BlockByHashTxn(txn *Txn, hash []byte) (models.Block, error) {
 // IsCanonicalBlock reports whether the block is the primary-chain entry at its
 // own index. A block the database no longer stores, as after a rollback that
 // deleted it, is not canonical, and neither is a stored block with no index
-// entry.
+// entry. It reads retained metadata only, so a canonical block whose body
+// history expiry removed is still reported canonical.
 func IsCanonicalBlock(
 	ctx context.Context,
 	db *Database,
 	hash []byte,
 ) (bool, error) {
-	blk, err := BlockByHash(ctx, db, hash)
+	blk, err := RetainedBlockByHash(ctx, db, hash)
 	if errors.Is(err, models.ErrBlockNotFound) {
 		return false, nil
 	}
