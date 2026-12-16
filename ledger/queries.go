@@ -450,6 +450,15 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 	txn ledgerdb.Txn,
 	at QueryPoint,
 ) error {
+	if floor := ls.announcedUtxoJournalPruneFloor(); at.Slot < floor {
+		return fmt.Errorf(
+			"%w: pinned slot %d is below the UTxO journal prune floor "+
+				"(slot %d) a concurrent prune has already announced",
+			ErrHistoricalStateUnavailable,
+			at.Slot,
+			floor,
+		)
+	}
 	poolFloor := ls.announcedPoolSnapshotPruneFloor()
 	if poolFloor > 0 {
 		targetEpoch, found, err := ls.resolveAsOfEpoch(txn, at)
@@ -2758,11 +2767,12 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 	return *recorded, nil
 }
 
-// allDRepDelegators loads active accounts in batches and groups their voting
-// delegations by DRep. This preserves the unrestricted empty GetDRepState form
-// without issuing one database query for every active DRep.
-// allDRepDelegatorsBatchSize bounds how many active account refs are
-// hydrated into full Account rows at once. GetAccountsByCredential's result
+// allDRepDelegators groups the voting delegations of the active accounts by
+// DRep. When the set serves accounts it reads each account once; otherwise it
+// loads them in batches. This preserves the unrestricted empty GetDRepState
+// form without issuing one database query for every active DRep.
+// allDRepDelegatorsBatchSize bounds how many active account refs the batched
+// path hydrates into full Account rows at once. GetAccountsByCredential's result
 // map retains every hydrated row even though only Drep/DrepType are read
 // here, so folding each batch down before hydrating the next caps retained
 // memory at this batch size instead of growing with the active-account
@@ -2795,11 +2805,27 @@ func (ls *LedgerState) allDRepDelegatorsBatched(
 	}
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
+	ret := make(map[string][]olocalstatequery.StakeCredential)
+	if _, ok := ls.ledgerDB().(stagingLedgerDB); ok {
+		if src, ok := ls.accountListSource(txn); ok {
+			// The set answers from its accounts and the staged changes in
+			// one pass, loading each account once.
+			err := src.eachActiveAccount(
+				func(ref models.StakeCredentialRef, a *models.Account) error {
+					return addDRepDelegator(ret, ref, a)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			sortDRepDelegators(ret)
+			return ret, nil
+		}
+	}
 	refs, err := ls.ledgerDB().GetActiveAccountCredentials(txn)
 	if err != nil {
 		return nil, err
 	}
-	ret := make(map[string][]olocalstatequery.StakeCredential)
 	for start := 0; start < len(refs); start += batchSize {
 		end := min(start+batchSize, len(refs))
 		batch := refs[start:end]
@@ -2809,28 +2835,51 @@ func (ls *LedgerState) allDRepDelegatorsBatched(
 			return nil, err
 		}
 		for _, ref := range batch {
-			account := accounts[ref.MapKey()]
-			if account == nil || len(account.Drep) == 0 ||
-				account.DrepType > models.DrepTypeScriptHash {
-				continue
+			if err := addDRepDelegator(
+				ret, ref, accounts[ref.MapKey()],
+			); err != nil {
+				return nil, err
 			}
-			drepKey := models.StakeCredentialRef{
-				Tag: uint8(account.DrepType),
-				Key: account.Drep,
-			}.MapKey()
-			credential, err := lcommon.NewBlake2b224Checked(ref.Key)
-			if err != nil {
-				return nil, fmt.Errorf("drep delegator: %w", err)
-			}
-			ret[drepKey] = append(
-				ret[drepKey],
-				olocalstatequery.StakeCredential{
-					Tag:   uint64(ref.Tag),
-					Bytes: credential,
-				},
-			)
 		}
 	}
+	sortDRepDelegators(ret)
+	return ret, nil
+}
+
+// addDRepDelegator records account, the active account of ref, under the DRep
+// it delegates its vote to. An account with no DRep credential adds nothing.
+func addDRepDelegator(
+	ret map[string][]olocalstatequery.StakeCredential,
+	ref models.StakeCredentialRef,
+	account *models.Account,
+) error {
+	if account == nil || len(account.Drep) == 0 ||
+		account.DrepType > models.DrepTypeScriptHash {
+		return nil
+	}
+	drepKey := models.StakeCredentialRef{
+		Tag: uint8(account.DrepType),
+		Key: account.Drep,
+	}.MapKey()
+	credential, err := lcommon.NewBlake2b224Checked(ref.Key)
+	if err != nil {
+		return fmt.Errorf("drep delegator: %w", err)
+	}
+	ret[drepKey] = append(
+		ret[drepKey],
+		olocalstatequery.StakeCredential{
+			Tag:   uint64(ref.Tag),
+			Bytes: credential,
+		},
+	)
+	return nil
+}
+
+// sortDRepDelegators orders each DRep's delegators by credential tag, then
+// hash.
+func sortDRepDelegators(
+	ret map[string][]olocalstatequery.StakeCredential,
+) {
 	for key := range ret {
 		slices.SortFunc(
 			ret[key],
@@ -2845,7 +2894,6 @@ func (ls *LedgerState) allDRepDelegatorsBatched(
 			},
 		)
 	}
-	return ret, nil
 }
 
 // queryShelleyAccountState answers GetAccountState: the chain's treasury and

@@ -26,9 +26,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +62,7 @@ func TestNtCAdmissionSlotReleasedBeforeCloseCallback(t *testing.T) {
 	conn.ErrorChan() <- closeErr
 	select {
 	case <-callbackEntered:
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("close callback was not invoked")
 	}
 	manager.ntcAdmissionMutex.Lock()
@@ -95,7 +96,7 @@ func startNtCAdmissionManager(
 	}
 	manager := NewConnectionManager(cfg)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, manager.Stop(ctx))
 	})
@@ -106,7 +107,7 @@ func startNtCAdmissionManager(
 func dialNtCAdmissionClient(t *testing.T, listener net.Listener) net.Conn {
 	t.Helper()
 	conn, err := net.DialTimeout(
-		listener.Addr().Network(), listener.Addr().String(), 2*time.Second,
+		listener.Addr().Network(), listener.Addr().String(), testutil.AsyncWait,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -141,7 +142,7 @@ func requireNtCAdmissionCount(
 		manager.ntcAdmissionMutex.Lock()
 		defer manager.ntcAdmissionMutex.Unlock()
 		return manager.ntcCount == count
-	}, 2*time.Second, time.Millisecond, "unexpected NtC admission count")
+	}, testutil.AsyncWait, time.Millisecond, "unexpected NtC admission count")
 }
 
 func requireTrustedNtCAdmissionCount(
@@ -154,7 +155,7 @@ func requireTrustedNtCAdmissionCount(
 		manager.ntcAdmissionMutex.Lock()
 		defer manager.ntcAdmissionMutex.Unlock()
 		return manager.trustedLocalNtCCount == count
-	}, 2*time.Second, time.Millisecond, "unexpected trusted NtC admission count")
+	}, testutil.AsyncWait, time.Millisecond, "unexpected trusted NtC admission count")
 }
 
 // heldNtCListener holds a trusted NtC activity on every accepted connection
@@ -240,7 +241,7 @@ func connectHeldNtCAdmissionClient(
 		releaseOnce := func() { once.Do(release) }
 		t.Cleanup(releaseOnce)
 		return client, releaseOnce
-	case <-time.After(2 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("trusted NtC connection was not accepted")
 		return nil, nil
 	}
@@ -277,7 +278,7 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 			activity.conn.mu.Unlock()
 		}
 		return true
-	}, 2*time.Second, 5*time.Millisecond,
+	}, testutil.AsyncWait, 5*time.Millisecond,
 		"trusted NtC connection was not registered")
 	require.Positive(t, active, "registered trusted NtC activity is not held")
 	require.True(
@@ -456,18 +457,18 @@ func TestNtCAdmissionPendingAndEstablished(t *testing.T) {
 				manager.connectionsMutex.Lock()
 				defer manager.connectionsMutex.Unlock()
 				return len(manager.connections) == 1
-			}, 2*time.Second, time.Millisecond)
+			}, testutil.AsyncWait, time.Millisecond)
 			silent := dialNtCAdmissionClient(t, secondListener)
 			requireNtCAdmissionCount(t, manager, 2)
 			requireNtCAdmissionRejected(t, firstListener)
-			require.Equal(t, float64(1), testutil.ToFloat64(
+			require.Equal(t, float64(1), promtestutil.ToFloat64(
 				manager.metrics.ntcRejectedConns.WithLabelValues(testCase.name),
 			))
 			require.Eventually(t, func() bool {
 				manager.listenersMutex.Lock()
 				defer manager.listenersMutex.Unlock()
 				return len(manager.pendingConns) == 1
-			}, 2*time.Second, time.Millisecond, "rejected NtC connection remained pending")
+			}, testutil.AsyncWait, time.Millisecond, "rejected NtC connection remained pending")
 
 			require.Zero(t, manager.InboundCount())
 			require.True(t, manager.tryReserveInboundSlot())
@@ -609,34 +610,50 @@ func TestTrustedLocalNtCIdleTimeoutDisabledKeepsIdleClient(t *testing.T) {
 
 	connectNtCAdmissionClient(t, listener)
 	requireTrustedNtCAdmissionCount(t, manager, 1)
+	var activity *trustedNtCActivity
 	require.Eventually(t, func() bool {
 		manager.trustedNtCActivityMutex.Lock()
 		defer manager.trustedNtCActivityMutex.Unlock()
 		if len(manager.trustedNtCActivities) != 1 {
 			return false
 		}
-		for _, activity := range manager.trustedNtCActivities {
-			activity.mu.Lock()
-			conn := activity.conn
-			timeout := activity.timeout
-			activity.mu.Unlock()
-			if conn == nil {
-				return false
+		for _, candidate := range manager.trustedNtCActivities {
+			candidate.mu.Lock()
+			attached := candidate.conn != nil
+			candidate.mu.Unlock()
+			if attached {
+				activity = candidate
 			}
-			conn.mu.Lock()
-			capped := !conn.deadline.IsZero()
-			conn.mu.Unlock()
-			return timeout == 0 && !capped
+			return attached
 		}
 		return false
-	}, 2*time.Second, 5*time.Millisecond,
-		"trusted NtC activity registered with an idle timeout or read deadline cap")
-	require.Never(t, func() bool {
+	}, testutil.AsyncWait, 5*time.Millisecond,
+		"trusted NtC activity was not registered")
+
+	// An idle close is a read deadline cap on the bearer, re-evaluated on
+	// every activity transition. Drive those transitions and require the cap
+	// to stay unset, instead of waiting out a window for a close.
+	requireNoIdleCap := func(stage string) {
+		t.Helper()
+		activity.mu.Lock()
+		conn := activity.conn
+		timeout := activity.timeout
+		activity.mu.Unlock()
+		conn.mu.Lock()
+		capped := !conn.deadline.IsZero()
+		conn.mu.Unlock()
+		require.Zero(t, timeout, "%s: idle timeout armed", stage)
+		require.False(t, capped, "%s: read deadline cap armed", stage)
 		manager.ntcAdmissionMutex.Lock()
-		defer manager.ntcAdmissionMutex.Unlock()
-		return manager.trustedLocalNtCCount != 1
-	}, 300*time.Millisecond, 5*time.Millisecond,
-		"idle trusted NtC client was closed with the idle timeout disabled")
+		trusted := manager.trustedLocalNtCCount
+		manager.ntcAdmissionMutex.Unlock()
+		require.Equal(t, 1, trusted, "%s: idle client was closed", stage)
+	}
+	requireNoIdleCap("registered")
+	activity.begin(0).end(false)
+	requireNoIdleCap("after request completes")
+	activity.readProgress()
+	requireNoIdleCap("after read progress")
 }
 
 // TestNtCAdmissionLimitsBoundRemoteFlood pins the admission boundary an

@@ -15,12 +15,15 @@
 package connmanager
 
 import (
+	"context"
 	"net"
 	"testing"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 func TestUpdateConnectionMetricsRebuildsState(t *testing.T) {
@@ -97,5 +100,106 @@ func connectionIDForMetricsTest(i int) ouroboros.ConnectionId {
 			IP:   net.IPv4(198, 51, 100, byte(i+1)),
 			Port: 4000 + i,
 		},
+	}
+}
+
+// negotiatedConnForMetricsTest completes a node-to-node handshake over an
+// in-memory pipe and returns the dialing side's connection. The negotiated
+// diffusion mode is InitiatorAndResponder when fullDuplex is true and
+// InitiatorOnly otherwise.
+func negotiatedConnForMetricsTest(
+	t *testing.T,
+	fullDuplex bool,
+) *ouroboros.Connection {
+	t.Helper()
+	clientWire, serverWire := net.Pipe()
+	type result struct {
+		conn *ouroboros.Connection
+		err  error
+	}
+	serverDone := make(chan result, 1)
+	go func() {
+		conn, err := ouroboros.NewConnection(
+			ouroboros.WithConnection(serverWire),
+			ouroboros.WithNetworkMagic(42),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithServer(true),
+			ouroboros.WithFullDuplex(true),
+		)
+		serverDone <- result{conn: conn, err: err}
+	}()
+	client, err := ouroboros.NewConnection(
+		ouroboros.WithConnection(clientWire),
+		ouroboros.WithNetworkMagic(42),
+		ouroboros.WithNodeToNode(true),
+		ouroboros.WithFullDuplex(fullDuplex),
+	)
+	if err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	server := dingotestutil.RequireReceive(
+		t,
+		serverDone,
+		dingotestutil.AsyncWait,
+		"server handshake must finish",
+	)
+	if server.err != nil {
+		t.Fatalf("server handshake: %v", server.err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			dingotestutil.AsyncWait,
+		)
+		defer cancel()
+		_ = client.Close(ctx)
+		_ = server.conn.Close(ctx)
+	})
+	return client
+}
+
+func TestFullDuplexConnsCountsBothDirections(t *testing.T) {
+	t.Parallel()
+
+	duplexConn := negotiatedConnForMetricsTest(t, true)
+	onewayConn := negotiatedConnForMetricsTest(t, false)
+	if !connectionIsDuplex(duplexConn) || connectionIsDuplex(onewayConn) {
+		t.Fatal("handshake did not negotiate the expected diffusion modes")
+	}
+
+	cm := NewConnectionManager(ConnectionManagerConfig{
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	infos := []*connectionInfo{
+		{conn: duplexConn, peerAddr: "198.51.100.20:3001", isInbound: true},
+		{conn: duplexConn, peerAddr: "198.51.100.21:3001", isInbound: false},
+		{conn: onewayConn, peerAddr: "198.51.100.22:3001", isInbound: true},
+		{conn: onewayConn, peerAddr: "198.51.100.23:3001", isInbound: false},
+	}
+	// Incremental add path: two full-duplex connections, one per direction.
+	for i, info := range infos {
+		cm.connections[connectionIDForMetricsTest(10+i)] = info
+		cm.updateConnectionMetricsLocked(info, true)
+	}
+	cm.updateConnectionMetrics()
+	if got := testutil.ToFloat64(cm.metrics.fullDuplexConns); got != 2 {
+		t.Fatalf("fullDuplexConns after add = %v, want 2 (inbound and outbound)", got)
+	}
+
+	// Rebuild path must agree with the incremental path.
+	cm.trackedConnCount = -1
+	cm.updateConnectionMetrics()
+	if got := testutil.ToFloat64(cm.metrics.fullDuplexConns); got != 2 {
+		t.Fatalf("fullDuplexConns after rebuild = %v, want 2", got)
+	}
+
+	// Removal must be symmetric.
+	for i, info := range infos {
+		delete(cm.connections, connectionIDForMetricsTest(10+i))
+		cm.updateConnectionMetricsLocked(info, false)
+	}
+	cm.updateConnectionMetrics()
+	if got := testutil.ToFloat64(cm.metrics.fullDuplexConns); got != 0 {
+		t.Fatalf("fullDuplexConns after remove = %v, want 0", got)
 	}
 }

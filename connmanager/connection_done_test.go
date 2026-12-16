@@ -18,7 +18,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -63,10 +62,10 @@ func TestConnectionDoneReleasesHandlersWhileManagerKeepsErrorValue(
 
 	handlersDone := make(chan struct{})
 	go func() { released.Wait(); close(handlersDone) }()
-	testutil.RequireReceive(t, handlersDone, 5*time.Second,
+	testutil.RequireReceive(t, handlersDone, testutil.AsyncWait,
 		"handlers waiting on done were not released")
 	require.ErrorIs(t,
-		testutil.RequireReceive(t, closedErr, 5*time.Second,
+		testutil.RequireReceive(t, closedErr, testutil.AsyncWait,
 			"manager never reported the connection error"),
 		injected,
 		"the manager must receive the error value itself",
@@ -86,7 +85,7 @@ func TestConnectionDoneClosesWhenErrorChannelCloses(t *testing.T) {
 
 	close(conn.ErrorChan())
 
-	testutil.RequireReceive(t, done, 5*time.Second,
+	testutil.RequireReceive(t, done, testutil.AsyncWait,
 		"done not closed by error channel closure")
 	waitForConnectionManagerWatchers(t, cm)
 }
@@ -112,12 +111,12 @@ func TestConnectionDoneOfReplacedConnectionClosesIndependently(t *testing.T) {
 	_, outboundDone := cm.GetConnectionWithDone(outbound.Id())
 
 	inbound.ErrorChan() <- errors.New("evicted connection closed")
-	testutil.RequireReceive(t, inboundDone, 5*time.Second,
+	testutil.RequireReceive(t, inboundDone, testutil.AsyncWait,
 		"evicted connection's done not closed")
 	requireOpen(t, outboundDone, "replacement's done closed by the evicted connection's error")
 
 	outbound.ErrorChan() <- nil
-	testutil.RequireReceive(t, outboundDone, 5*time.Second,
+	testutil.RequireReceive(t, outboundDone, testutil.AsyncWait,
 		"replacement's done not closed")
 	waitForConnectionManagerWatchers(t, cm)
 }

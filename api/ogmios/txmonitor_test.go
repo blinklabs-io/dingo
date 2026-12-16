@@ -81,7 +81,7 @@ type monitorSession struct {
 }
 
 func newMonitorSession(t *testing.T, source MempoolMonitor) monitorSession {
-	return monitorSession{t, newSessionFactory(&txSubmission{}, source, nil)()}
+	return monitorSession{t, newSessionFactory(&txSubmission{}, source, nil, nil)()}
 }
 
 func (s monitorSession) call(method, params string) string {
@@ -231,7 +231,7 @@ func TestTxMonitorSessionsHoldSeparateSnapshots(t *testing.T) {
 		Slot:         5,
 		Transactions: []MempoolTransaction{tx},
 	}}
-	factory := newSessionFactory(&txSubmission{}, source, nil)
+	factory := newSessionFactory(&txSubmission{}, source, nil, nil)
 	first := monitorSession{t, factory()}
 	second := monitorSession{t, factory()}
 

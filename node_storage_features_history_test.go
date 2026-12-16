@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"strconv"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/api/utxorpc"
@@ -199,9 +200,12 @@ func TestHistoryExpiryAdvancesFeatureFloorsWithoutReset(t *testing.T) {
 	require.Equal(t, strconv.FormatUint(last.Slot, 10), floor)
 	require.Equal(t, last.Slot, c.worker.datumFloor.Load())
 	require.Equal(t, last.Slot, c.worker.txFloor.Load())
-	// Each raised floor restarts a pass that holds the earlier one.
-	require.Equal(t, uint64(2), c.worker.datumGen.Load())
-	require.Equal(t, uint64(2), c.worker.txGen.Load())
+	// A raised floor is counted apart from the generations, which only a
+	// rollback or a reset changes.
+	require.Equal(t, uint64(2), c.worker.datumFloorRaises.Load())
+	require.Equal(t, uint64(2), c.worker.txFloorRaises.Load())
+	require.Zero(t, c.worker.datumGen.Load())
+	require.Zero(t, c.worker.txGen.Load())
 }
 
 func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
@@ -532,4 +536,138 @@ func TestStorageFeatureReadinessDiscardsInvalidatedResults(t *testing.T) {
 	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
 	require.NoError(t, err)
 	require.True(t, ready, "a new result can restore readiness")
+}
+
+// A raised floor leaves every indexed row valid, so it must not discard a pass
+// that started before it or a datum read that brackets it; only a rollback or
+// a reset does. Discarding them starved the workers while expiry ran, so a
+// feature stayed unready for as long as expiry kept deleting blocks.
+func TestHistoryExpiryFloorRaiseKeepsPassesAndReads(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 3)
+	first, second, last := c.blocks[0], c.blocks[1], c.blocks[2]
+	c.seedTxIndex(t)
+	setDatumFeatureProgress(t, c.node.datumIndexDB, last.ID, last.Slot, first.Slot, true)
+	txGen := c.worker.generation(plugin.StorageFeatureTxHistoryBackfill)
+	datumGen := c.worker.generation(plugin.StorageFeatureDatumIndex)
+
+	require.NoError(t, c.worker.prepareBlockExpiry(
+		t.Context(), first.Slot, first.Hash,
+	))
+	require.Equal(t, second.Slot, c.worker.txFloor.Load())
+	require.Equal(t, second.Slot, c.worker.datumFloor.Load())
+
+	gen, readable := c.worker.datumReadGeneration()
+	require.False(t, readable, "nothing has published the datum index yet")
+	require.Equal(t, datumGen, gen, "a datum read bracketing the raise is discarded")
+	require.True(t, c.worker.publishResult(
+		plugin.StorageFeatureTxHistoryBackfill, txGen, nil,
+	), "a transaction pass started before the raise is discarded")
+	require.True(t, c.worker.txReady.Load())
+	require.True(t, c.worker.publishResult(
+		plugin.StorageFeatureDatumIndex, datumGen, nil,
+	), "a datum pass started before the raise is discarded")
+	require.True(t, c.worker.datumReady.Load())
+
+	c.worker.invalidate(plugin.StorageFeatureTxHistoryBackfill)
+	require.False(t, c.worker.publishResult(
+		plugin.StorageFeatureTxHistoryBackfill, txGen, nil,
+	), "a rollback must still discard the pass")
+	require.False(t, c.worker.txReady.Load())
+}
+
+// A pass that history expiry overtakes keeps running, so it must take up the
+// raised floor before it writes progress again. Writing the floor it started
+// with would point the feature at an expired block, and the next resume would
+// throw the whole index away.
+func TestBackfillPassAdoptsFloorRaisedDuringIt(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 4)
+	b := c.blocks
+	for i := range 2 {
+		require.NoError(t, c.node.utxoSet.MergeTxIndexBackfill(
+			c.txEntries(t, i),
+			ledger.TxIndexBackfillProgress{
+				Cursor: b[i].ID + 1,
+				Floor:  b[0].Slot,
+				Lineage: &ledger.TxIndexBackfillLineage{
+					Index: b[i].ID, Slot: b[i].Slot, Hash: b[i].Hash,
+				},
+			},
+			0,
+		))
+	}
+	setDatumFeatureProgress(t, c.node.datumIndexDB, b[1].ID, b[1].Slot, b[0].Slot, false)
+	datumCP, err := c.node.datumIndexDB.Metadata().GetBackfillCheckpoint(
+		datumIndexBackfillPhase, nil,
+	)
+	require.NoError(t, err)
+	datumCP.LastBlockHash = b[1].Hash
+	txProgress, err := c.node.utxoSet.TxIndexBackfillProgress()
+	require.NoError(t, err)
+
+	// Both passes have read their progress when expiry overtakes them.
+	txGen, datumGen := c.worker.txGen.Load(), c.worker.datumGen.Load()
+	txRaisesAtStart := c.worker.txFloorRaises.Load()
+	datumRaisesAtStart := c.worker.datumFloorRaises.Load()
+	txRaises, datumRaises := txRaisesAtStart, datumRaisesAtStart
+	txFloor, datumFloor := b[0].Slot, b[0].Slot
+	txFloorSet, datumFloorSet := true, true
+	require.NoError(t, c.worker.prepareBlockExpiry(t.Context(), b[0].Slot, b[0].Hash))
+
+	previous := ocommon.NewPoint(b[1].Slot, b[1].Hash)
+	endSlot := b[3].Slot
+	iterate := func() *database.BlobBlockIterator {
+		it, err := c.node.db.CanonicalBlocksFromIndex(
+			t.Context(), b[2].ID, &previous, &endSlot,
+		)
+		require.NoError(t, err)
+		t.Cleanup(it.Close)
+		return it
+	}
+
+	txIt := iterate()
+	var scanned, indexed uint64
+	for {
+		done, err := c.worker.backfillTransactionStep(
+			t.Context(), txIt, &txProgress, &txFloor, &txFloorSet,
+			&txRaises, false, txGen, &scanned, &indexed,
+		)
+		require.NoError(t, err, "the raise restarted the transaction pass")
+		if done {
+			break
+		}
+		stored, err := c.node.utxoSet.TxIndexBackfillProgress()
+		require.NoError(t, err)
+		require.Equal(t, b[1].Slot, stored.Floor)
+	}
+	require.Equal(t, uint64(2), scanned)
+	// Finishing with what the pass held at its start, as a pass with nothing
+	// left to scan does, still writes the raised floor.
+	require.NoError(t, c.worker.finishTransactionBackfill(
+		txProgress, b[0].Slot, txRaisesAtStart, txGen, time.Now(), 0, scanned, indexed,
+	))
+	stored, err := c.node.utxoSet.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.True(t, stored.Complete)
+	require.Equal(t, b[1].Slot, stored.Floor)
+
+	datumIt := iterate()
+	for {
+		done, err := c.worker.backfillDatumStep(
+			t.Context(), datumIt, &datumCP, &datumFloor, &datumFloorSet,
+			&datumRaises, datumGen,
+		)
+		require.NoError(t, err, "the raise restarted the datum pass")
+		if done {
+			break
+		}
+		floor, err := c.node.datumIndexDB.Metadata().GetSyncState(datumIndexFloorKey, nil)
+		require.NoError(t, err)
+		require.Equal(t, strconv.FormatUint(b[1].Slot, 10), floor)
+	}
+	require.NoError(t, c.worker.finishDatumBackfill(
+		t.Context(), datumCP, b[0].Slot, datumRaisesAtStart, datumGen,
+	))
+	require.Equal(t, b[1].Slot, c.worker.datumFloor.Load())
 }

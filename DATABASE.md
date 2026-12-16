@@ -736,8 +736,12 @@ which is the order the ledger applied them.
 
 A filter on the voter kind alone (every committee cast that is not tombstoned
 and whose proposal is not deleted) matches most of the history, so `GetGovernanceVotesPage` reads it in slot order instead of through
-the voter index: the count scans `governance_vote_history` with `CROSS JOIN`
-fixing the join order in SQLite, and the page first walks the
+the voter index. The count does not join each cast to its vote: it counts
+every live cast in `governance_vote_history`, then subtracts the casts of the
+other voter kinds, read as two ranges of the voter index, and the casts on
+deleted proposals, reached from those proposals. Both subtracted sets are
+small, and the result is exact because no cast outlives its vote and no vote
+outlives its proposal row. The page first walks the
 `transition_slot` index to the slots of its first and last casts, then orders
 only the casts of those slots. A cold committee credential's casts select the
 votes whose hot credential is `IN` its `auth_committee_hot` rows, which probes
@@ -971,6 +975,17 @@ Migrations with the same predecessor are ordered by stable version, and each
 predecessor is applied before its descendants. A database may already have one
 such sibling applied when another is added; the runner retains the completed
 migration and applies the missing sibling without replaying or reordering it.
+SQLite backfills retain the background PASSIVE checkpoint and attempt a
+size- and cadence-gated WAL reset between committed batches (not after the
+final one), using a dedicated nonblocking maintenance connection. The reset
+runs at most every two seconds and only when the `-wal` file is at least 64 MiB.
+The runner pauses before beginning its next transaction, allowing reset without
+borrowing its reserved writer connection. Lock contention, such as a pinned
+reader or a running PASSIVE checkpoint, defers the reset without a Warn
+(each blocked attempt is logged at Debug). Any other
+maintenance error, and cancellation, stops startup with the batch data and
+cursor already committed and resumable.
+
 Stored versions are validated by identifier, checksum, and predecessor state;
 an incomplete migration requires its predecessor to be complete. Keep migration
 names unique and never change a released migration's name, version, predecessor,
@@ -5716,6 +5731,9 @@ Each feature has its own readiness state. Enabling a feature on an existing
 database starts or resumes its background fill; disabling it stops writes and
 prevents stale feature rows from being read. Completion means complete from
 the recorded retained-history floor, which is logged as `earliest_slot`.
+Raising that floor leaves every indexed row valid, so unlike a rollback or a
+reset it neither withdraws readiness nor discards a fill or a read in progress:
+a running fill adopts the raised floor before it writes progress again.
 
 ## Retained API closure UTxO batches
 
@@ -5824,10 +5842,16 @@ metadata for historical transaction queries.
 slot (`LedgerState.PinAcquiredPoint`, `ledger/acquired_point_pins.go`)
 *before* `VerifyPointQueryable` checks it. Pool-snapshot pruning caps its
 floor at the oldest pin and announces it before deleting (see the pool-stake
-snapshot retention notes). The live UTxO set's journal is not held back by a
-pin: `VerifyPointQueryable` opens the set's view of the point, and a point the
-journal no longer reaches is refused at Acquire, where the protocol has a
-clean `AcquireFailure`.
+snapshot retention notes). The live UTxO set's journal prune is held back the
+same way: the commit path hands the floor it would prune to, already clamped to
+the anchor, to `capUtxoJournalPruneFloor` (`utxoset.Set.RetainJournalFrom`),
+which lowers it to the oldest pinned slot and announces it, so a session that
+reopens a view of its point (the Ogmios ledger state does, after each view
+lifetime) still finds the journal there. `VerifyPointQueryable` refuses a point
+below the announced floor, and a point the journal no longer reaches, at
+Acquire, where the protocol has a clean `AcquireFailure`. The hold has no depth
+cap: the journal grows behind a pin for as long as the session keeps it, and a
+`Load*` rebuild still raises the floor past it.
 
 A pin lives in the connection's LocalStateQuery session and is released
 wherever that session's ledger snapshot is closed: Release, an Acquire of the
@@ -6113,7 +6137,23 @@ slot, and an output whose producer sits there was added there too, so it is
 removed with it. `GetUtxosWithHistory`, which serves Kupo matches, orders by
 the stored position through `idx_utxo_created_position`, so a creation bound,
 a page cursor and either direction read an index range in order and stop at
-the page limit.
+the page limit. Once the API-mode `utxo_address` backfill is complete the
+coordinated `Database` sets `UtxoHistoryQuery.ExactAddressIndexed` on a query
+with an exact-address pattern. When the query is one bare exact address the
+read drives from `utxo_address` instead: `idx_utxo_address_order` supplies the
+address's outputs in creation order (its `slot`, `block_index`, `output_idx`
+and `tx_id` copy the stored position, so the cursor and either direction are
+unchanged), SQLite fixes that loop order with `CROSS JOIN`, and `utxo` is read
+by primary key, so outputs of other addresses sharing the credentials, or of
+other Byron addresses, are never visited. Several exact addresses, or exact
+addresses mixed with credential patterns, keep the credential-driven read and
+test each exact branch with a `utxo_address` primary-key probe; one address
+range is already ordered, while several would need a sort across ranges. In
+both cases SQL returns only matching rows, so the page limit bounds the read
+directly. Until the backfill finishes `utxo_address` does not cover every
+output, so it cannot answer an exact match: the pattern is narrowed by its
+credential columns and the coordinated `Database` scans candidates in bounded
+batches, completing the match from output CBOR.
 
 The Mithril sync cleanup of a rejected stored tail
 (`deleteBlobBlocksAboveSlotExcept`) is a rollback entry point of another kind:
@@ -7642,6 +7682,19 @@ the connection between batches. Cancelling the caller's context stops the prune
 before its next batch; the predicate is monotone in epoch and every batch is
 idempotent, so an interrupted prune is completed at the next boundary. Inside a
 caller-supplied transaction the prune is a single statement.
+
+With the live UTxO set the ledger stages the reward prune, and a staged batch
+applies under `utxoSetApplyMu`, which header verification reads pool stake
+under. So `DeleteRewardStateBeforeEpoch` with no transaction first has the set
+delete the `I`, `U` and `Z` rows of every epoch below the cutoff
+(`PruneRewardRowsBefore`), one epoch prefix at a time in store transactions of
+their own, holding no ledger lock; block application and header reads run
+between them. The staged prune that follows lists the prefixes again when it
+applies, finds them empty, and drops the marks and closed spans. Rows a batch
+writes below the cutoff in between are deleted by that prune. A read of an
+epoch below the cutoff can see it partly deleted until the prune finishes.
+Cancelling the context stops the delete before its next prefix and skips the
+staged prune; the next boundary finishes both.
 
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"path"
 	"regexp"
@@ -32,6 +33,21 @@ import (
 	"sync"
 	"time"
 )
+
+// maxAggregatorStateBytes bounds the persisted aggregator state, on both the
+// write that seals a signer set and the read that restores it. A persisted
+// signer is about 600 bytes (a party id of up to 64 characters, a 192-hex
+// verification key, a 192-hex proof of possession and the stake), so 16 MiB
+// holds roughly 28,000 signers, several times a mainnet roster. Writing and
+// reading must share one bound: a state sealed past it could not be decoded on
+// the next start. A variable so tests can lower it.
+var maxAggregatorStateBytes int64 = 16 << 20
+
+// maxSealedSigners bounds the signers a close may seal. Clients reject
+// certificate metadata listing more than stmMaxSigners signers, so a larger
+// set would seal and then yield only certificates no client can decode. A
+// variable so tests can lower it.
+var maxSealedSigners = stmMaxSigners
 
 const (
 	aggregatorStateKey      = "aggregator.json"
@@ -80,6 +96,17 @@ type AggregatorConfig struct {
 	// choose the stake that certificates are checked against; and a party
 	// can register only the verification key its entry pins.
 	SignerOf func(partyID string) (TrustedSigner, bool)
+	// TotalStake is the sum of every stake in the trusted distribution, in
+	// lovelace. It must be positive; closing the signer set requires the
+	// registered stake to reach CloseStakeFraction of it.
+	TotalStake uint64
+	// CloseStakeFraction is the share of TotalStake that registered signers
+	// must hold before the signer set can be closed. Zero selects
+	// the default, exactly 2/3; any other value must be in
+	// (0, 1]. A non-zero value is taken as the exact binary value of the
+	// float64, so 0.9 is a hair over nine tenths; only the default is an
+	// exact rational.
+	CloseStakeFraction float64
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
 	OperatorToken string
 }
@@ -91,6 +118,9 @@ type AggregatorConfig struct {
 // key and issues the genesis certificate.
 type Aggregator struct {
 	cfg AggregatorConfig
+	// closeFraction is the exact fraction of cfg.TotalStake that registered
+	// stake must reach (inclusive) before closing.
+	closeFraction *big.Rat
 
 	mu      sync.Mutex
 	regs    map[string]stmRegistration
@@ -152,6 +182,8 @@ func NewAggregator(
 		return nil, errors.New("aggregator requires an artifact store")
 	case cfg.SignerOf == nil:
 		return nil, errors.New("aggregator requires a stake distribution")
+	case cfg.TotalStake == 0:
+		return nil, errors.New("aggregator total stake must be positive")
 	case !networkNamePattern.MatchString(cfg.Network):
 		return nil, fmt.Errorf("invalid network name %q", cfg.Network)
 	case cfg.Epoch == 0:
@@ -175,11 +207,16 @@ func NewAggregator(
 			cfg.Parameters.PhiF,
 		)
 	}
+	closeFraction, err := closeStakeFraction(cfg.CloseStakeFraction)
+	if err != nil {
+		return nil, err
+	}
 	a := &Aggregator{
-		cfg:     cfg,
-		regs:    make(map[string]stmRegistration),
-		now:     time.Now,
-		catalog: newSnapshotCatalog(cfg.Store),
+		cfg:           cfg,
+		closeFraction: closeFraction,
+		regs:          make(map[string]stmRegistration),
+		now:           time.Now,
+		catalog:       newSnapshotCatalog(cfg.Store),
 	}
 	found, err := getJSON(ctx, cfg.Store, aggregatorStateKey, &a.state)
 	if err != nil {
@@ -232,6 +269,20 @@ func NewAggregator(
 	}
 	a.sealed = closeRegistrations(regs)
 	return a, nil
+}
+
+// closeStakeFraction returns the exact fraction for a configured value, with
+// zero meaning the default 2/3.
+func closeStakeFraction(v float64) (*big.Rat, error) {
+	if v == 0 {
+		return big.NewRat(2, 3), nil
+	}
+	if !(v > 0 && v <= 1) {
+		return nil, fmt.Errorf(
+			"aggregator close stake fraction %v must be in (0, 1]", v,
+		)
+	}
+	return new(big.Rat).SetFloat64(v), nil
 }
 
 func closeRegistrations(regs []stmRegistration) *sealedRegistration {
@@ -357,7 +408,9 @@ func getJSON(
 		return false, err
 	}
 	defer r.Close()
-	if err := json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(v); err != nil {
+	if err := json.NewDecoder(
+		io.LimitReader(r, maxAggregatorStateBytes),
+	).Decode(v); err != nil {
 		return false, fmt.Errorf("decoding %s: %w", key, err)
 	}
 	return true, nil
@@ -612,6 +665,9 @@ func (a *Aggregator) closeRegistrations(
 	if len(a.regs) == 0 {
 		return conflict("no signers are registered")
 	}
+	if err := a.checkStakeThreshold(); err != nil {
+		return err
+	}
 	snapshot := a.oldestUncertified(snapshots)
 	if snapshot == nil {
 		return conflict("no snapshot is awaiting a certificate")
@@ -621,6 +677,28 @@ func (a *Aggregator) closeRegistrations(
 	}
 	a.open = a.newOpenMessage(*snapshot)
 	return nil
+}
+
+// checkStakeThreshold refuses to close while the registered stake is below
+// the configured share of the trusted total. The comparison is exact and
+// inclusive, so registered stake exactly at the threshold may close.
+func (a *Aggregator) checkStakeThreshold() error {
+	registered := new(big.Int)
+	for _, r := range a.regs {
+		registered.Add(registered, new(big.Int).SetUint64(r.Stake))
+	}
+	required := new(big.Rat).Mul(
+		a.closeFraction,
+		new(big.Rat).SetInt(new(big.Int).SetUint64(a.cfg.TotalStake)),
+	)
+	if new(big.Rat).SetInt(registered).Cmp(required) >= 0 {
+		return nil
+	}
+	return conflict(fmt.Sprintf(
+		"registered stake %s is below the close threshold: total stake %d, "+
+			"required fraction %s",
+		registered, a.cfg.TotalStake, a.closeFraction.FloatString(6),
+	))
 }
 
 func (a *Aggregator) newOpenMessage(
@@ -669,6 +747,14 @@ func (a *Aggregator) protocolMessage(
 // seal closes registration, persists the signer set and issues the genesis
 // certificate at the previous epoch, whose next-epoch key is the closed set's.
 func (a *Aggregator) seal(ctx context.Context) error {
+	// 409, as for an oversize state: the operator must shrink the signer
+	// set, and registration stays open meanwhile.
+	if len(a.regs) > maxSealedSigners {
+		return conflict(fmt.Sprintf(
+			"%d signers registered, over the %d signer limit clients accept",
+			len(a.regs), maxSealedSigners,
+		))
+	}
 	regs := make([]stmRegistration, 0, len(a.regs))
 	for _, r := range a.regs {
 		regs = append(regs, r)
@@ -676,10 +762,6 @@ func (a *Aggregator) seal(ctx context.Context) error {
 	a.sealed = closeRegistrations(regs)
 	genesis, err := a.newGenesisCertificate()
 	if err != nil {
-		a.sealed = nil
-		return err
-	}
-	if err := putJSON(ctx, a.cfg.Store, certificateKey(genesis.Hash), genesis); err != nil {
 		a.sealed = nil
 		return err
 	}
@@ -700,7 +782,31 @@ func (a *Aggregator) seal(ctx context.Context) error {
 		GenesisCreatedAt:    genesis.Metadata.SealedAt,
 		LastCertificateHash: genesis.Hash,
 	}
-	if err := putJSON(ctx, a.cfg.Store, aggregatorStateKey, state); err != nil {
+	// The size is checked before anything is written: a state past the
+	// restore bound would commit and then keep the aggregator from starting.
+	// Certifying rewrites the state with only LastCertificateHash changed, a
+	// fixed-length hash, so every later write is the same size.
+	stateData, err := json.Marshal(state)
+	if err != nil {
+		a.sealed = nil
+		return fmt.Errorf("encoding %s: %w", aggregatorStateKey, err)
+	}
+	if int64(len(stateData)) > maxAggregatorStateBytes {
+		a.sealed = nil
+		// 409: the operator must shrink the stake distribution, and
+		// registration stays open meanwhile.
+		return conflict(fmt.Sprintf(
+			"signer set encodes to %d bytes, over the %d byte limit",
+			len(stateData), maxAggregatorStateBytes,
+		))
+	}
+	if err := putJSON(ctx, a.cfg.Store, certificateKey(genesis.Hash), genesis); err != nil {
+		a.sealed = nil
+		return err
+	}
+	if err := a.cfg.Store.Put(
+		ctx, aggregatorStateKey, bytes.NewReader(stateData),
+	); err != nil {
 		a.sealed = nil
 		return err
 	}
