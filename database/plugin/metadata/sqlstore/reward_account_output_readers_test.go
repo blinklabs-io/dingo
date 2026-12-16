@@ -79,6 +79,14 @@ func TestRewardAccountOutputReadersUseIndexes(t *testing.T) {
 					_, err := store.GetRewardAccountOutputs(2, nil)
 					return err
 				}},
+				{"GetRewardAccountOutputsAfter", func() error {
+					after := &models.RewardAccountOutput{
+						StakingKey: key, PoolKeyHash: pool, RewardType: "member",
+					}
+					_, err := store.GetRewardAccountOutputsAfter(
+						2, after, 10, nil)
+					return err
+				}},
 				{"GetRewardAccountOutputsByCredential", func() error {
 					_, err := store.GetRewardAccountOutputsByCredential(
 						0, key, 10, 0, "desc", nil)
