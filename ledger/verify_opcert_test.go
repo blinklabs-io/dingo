@@ -511,6 +511,41 @@ func TestValidateLeiosAnnouncementHeaderRunsCryptoBeforeOCINClassification(
 	)
 }
 
+// The zero baseline for an issuer with no immutable-tip counter is safe only
+// because header validation has already required a registered, staked pool.
+func TestValidateLeiosAnnouncementHeaderZeroBaselineRequiresRegisteredPool(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	tb := createTestBlock(t, [32]byte{0xE6}, 0, tamperNone)
+	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+	seedBlockPoolRegistration(t, db, tb.block)
+	pkh := lcommon.PoolKeyHash(tb.block.IssuerVkey().Hash())
+	seedPoolStakeSnapshot(t, db, 4, pkh.Bytes(), 1_000_000_000)
+
+	cm, err := chain.NewManager(context.Background(), nil, nil)
+	require.NoError(t, err)
+	addLeiosOCINChainBlocks(t, cm.PrimaryChain(), 5)
+	ls.chain = cm.PrimaryChain()
+	ls.currentEra = eras.BabbageEraDesc
+	ls.config.CardanoNodeConfig.ShelleyGenesis().SecurityParam = 2
+	ls.publishSnapshotsLocked()
+
+	staleness, err := ls.ValidateLeiosAnnouncementHeader(tb.block.Header())
+	require.NoError(t, err)
+	require.Equal(t, LeiosAnnouncementFreshOCIN, staleness)
+
+	unregistered := createTestBlock(t, [32]byte{0xE7}, 0, tamperNone)
+	_, err = ls.ValidateLeiosAnnouncementHeader(unregistered.block.Header())
+	require.ErrorContains(
+		t,
+		err,
+		"registration lookup failed: pool not found",
+		"an issuer that is not a registered pool must be rejected before the OCIN baseline applies",
+	)
+}
+
 // TestOpCertNoGapRuleApplies pins the TPraos→Praos boundary: the opcert no-gap
 // rule is off through Alonzo (TPraos) and on from Babbage onward (Praos).
 func TestOpCertNoGapRuleApplies(t *testing.T) {
