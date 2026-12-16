@@ -193,8 +193,13 @@ func TestKoiosParityObserverLeavesTheLedgerDBRewardWindowAlone(t *testing.T) {
 	)
 	retainedFrom := uint64(currentEpoch - 3)
 	testutil.WaitForCondition(t, func() bool {
-		rows, err := ldb.GetRewardAccountOutputs(retainedFrom-1, nil)
-		return err == nil && len(rows) == 0
+		for epoch := range retainedFrom {
+			rows, err := ldb.GetRewardAccountOutputs(epoch, nil)
+			if err != nil || len(rows) != 0 {
+				return false
+			}
+		}
+		return true
 	}, 5*time.Second,
 		"the LedgerDB must prune reward outputs below the window with the "+
 			"observer enabled")
