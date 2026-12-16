@@ -41,25 +41,72 @@ func (ls *LedgerState) accountListSource(
 
 // activeRefs returns the credential of every active account.
 func (src accountSource) activeRefs() ([]models.StakeCredentialRef, error) {
-	refs, err := src.ar.ActiveAccountRefs()
+	out := make([]models.StakeCredentialRef, 0)
+	err := src.eachActiveAccount(
+		func(ref models.StakeCredentialRef, _ *models.Account) error {
+			out = append(out, ref)
+			return nil
+		},
+	)
 	if err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// activeAccountChunk is how many accounts eachActiveAccount reads under one
+// hold of utxoSetApplyMu.
+const activeAccountChunk = 10_000
+
+// eachActiveAccount calls fn with every active account of txn's view and its
+// credential, loading each account from the set once. fn must not take
+// utxoSetApplyMu.
+//
+// A chunk of accounts is read under one read hold of utxoSetApplyMu, with
+// the staged changes folded again for each chunk. That is the consistency
+// accountView gives each account, at chunk grain, and the lock is released
+// between chunks so a waiting applier does not hold back other readers for
+// the whole pass.
+func (src accountSource) eachActiveAccount(
+	fn func(models.StakeCredentialRef, *models.Account) error,
+) error {
+	refs, err := src.ar.ActiveAccountRefs()
+	if err != nil {
+		return err
 	}
 	refs, err = src.stagedAccountRefs(refs, refSet(refs))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	out := make([]models.StakeCredentialRef, 0, len(refs))
+	for start := 0; start < len(refs); start += activeAccountChunk {
+		chunk := refs[start:min(start+activeAccountChunk, len(refs))]
+		if err := src.eachActiveInChunk(chunk, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (src accountSource) eachActiveInChunk(
+	refs []models.StakeCredentialRef,
+	fn func(models.StakeCredentialRef, *models.Account) error,
+) error {
+	src.ls.utxoSetApplyMu.RLock()
+	defer src.ls.utxoSetApplyMu.RUnlock()
+	overlay := src.ls.newAccountOverlay(src.txn)
 	for _, ref := range refs {
-		a, err := src.ls.accountView(src.ar, src.txn, ref.Tag, ref.Key)
+		a, err := overlay.get(src.ar, ref.Tag, ref.Key)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if a != nil && a.Active {
-			out = append(out, ref)
+		if a == nil || !a.Active {
+			continue
+		}
+		if err := fn(ref, a); err != nil {
+			return err
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // poolDelegators returns the credentials of the active accounts delegating

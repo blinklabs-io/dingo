@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -325,3 +326,8 @@ var (
 	SeedImportPoolForTest    = seedImportPool
 	SeedCreateDrepForTest    = seedCreateDrep
 )
+
+// CountAccountLoadsForTest is installed by the external tests. It returns a
+// set whose account reads, and those of the views of it a transaction pins,
+// are counted, and the counter.
+var CountAccountLoadsForTest func(UtxoSetWriter) (UtxoSetWriter, *atomic.Uint64)
