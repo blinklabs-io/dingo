@@ -318,7 +318,7 @@ func TestInboundConnectionLimit_RejectsOverLimit(t *testing.T) {
 	mockLn.ProvideConnection(rejected)
 
 	// Wait for the accept loop to process it and return to Accept()
-	entered := mockLn.WaitForAcceptEntered(5 * time.Second)
+	entered := mockLn.WaitForAcceptEntered(testutil.AsyncWait)
 	require.True(
 		t,
 		entered,
@@ -328,7 +328,7 @@ func TestInboundConnectionLimit_RejectsOverLimit(t *testing.T) {
 	// The rejected connection should have been closed
 	require.Eventually(t, func() bool {
 		return rejected.WasClosed()
-	}, 2*time.Second, 5*time.Millisecond,
+	}, testutil.AsyncWait, 5*time.Millisecond,
 		"connection over limit should be closed")
 
 	// The connection should NOT have been added to the connections map
@@ -346,7 +346,7 @@ func TestInboundConnectionLimit_RejectsOverLimit(t *testing.T) {
 	cm.inboundCount = 0
 	cm.connectionsMutex.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(ctx)
 	require.NoError(t, err)
@@ -373,14 +373,14 @@ func TestAcceptLoopDoesNotBlockOnSilentHandshake(t *testing.T) {
 	require.NoError(t, cm.Start(ctx))
 	// Consume the signal for the initial Accept call. The next signal must
 	// come after the silent peer has been accepted and setup was dispatched.
-	require.True(t, mockLn.WaitForAcceptEntered(2*time.Second))
+	require.True(t, mockLn.WaitForAcceptEntered(testutil.AsyncWait))
 
 	silent, peer := net.Pipe()
 	defer peer.Close()
 	mockLn.ProvideConnection(silent)
 	require.True(
 		t,
-		mockLn.WaitForAcceptEntered(2*time.Second),
+		mockLn.WaitForAcceptEntered(testutil.AsyncWait),
 		"silent handshake must not serialize the listener accept loop",
 	)
 
@@ -412,18 +412,18 @@ func TestInboundLimitRejectionUntracksPendingConnection(t *testing.T) {
 	t.Cleanup(cm.releaseInboundSlot)
 	require.NoError(t, cm.Start(context.Background()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
-	require.True(t, mockLn.WaitForAcceptEntered(2*time.Second))
+	require.True(t, mockLn.WaitForAcceptEntered(testutil.AsyncWait))
 
 	rejected, peer := net.Pipe()
 	t.Cleanup(func() { _ = peer.Close() })
 	mockLn.ProvideConnection(rejected)
 	require.True(
 		t,
-		mockLn.WaitForAcceptEntered(2*time.Second),
+		mockLn.WaitForAcceptEntered(testutil.AsyncWait),
 		"accept loop must continue after the inbound limit rejection",
 	)
 
@@ -437,66 +437,94 @@ func TestInboundLimitRejectionUntracksPendingConnection(t *testing.T) {
 	)
 }
 
+// TestAcceptLoopBackoffOnError records the delays the accept loop asks for
+// between failed Accept calls. The injected sleep returns immediately for the
+// first retries and then parks until the loop's context ends, so the sequence
+// is observed in order rather than inferred from elapsed time.
 func TestAcceptLoopBackoffOnError(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Parallel()
 
-	// Create a mock listener that always returns an error
 	mockLn := newMockListener()
 	mockLn.acceptErr = errors.New("simulated accept error")
 
-	cfg := ConnectionManagerConfig{
+	cm := NewConnectionManager(ConnectionManagerConfig{
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		PromRegistry: prometheus.NewRegistry(),
-		Listeners: []ListenerConfig{
-			{
-				Listener: mockLn,
-			},
-		},
+		Listeners:    []ListenerConfig{{Listener: mockLn}},
+	})
+
+	want := []time.Duration{
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+		160 * time.Millisecond,
+		320 * time.Millisecond,
+		640 * time.Millisecond,
+		// The exponent is capped, so the delay stops growing here.
+		640 * time.Millisecond,
+	}
+	requested := make(chan time.Duration, len(want)+1)
+	var calls atomic.Int32
+	cm.acceptBackoffSleep = func(ctx context.Context, d time.Duration) bool {
+		requested <- d
+		if int(calls.Add(1)) < len(want) {
+			return true
+		}
+		<-ctx.Done()
+		return false
 	}
 
-	start := time.Now()
-	cm := NewConnectionManager(cfg)
-	err := cm.Start(context.Background())
-	require.NoError(t, err)
-
-	// Wait for at least one accept call before measuring backoff behavior
-	require.Eventually(t, func() bool {
-		return mockLn.AcceptCount() >= 1
-	}, 2*time.Second, 5*time.Millisecond, "accept should be called at least once")
-
-	// Reaching the fourth Accept takes at least the first three backoffs
-	// (10ms + 20ms + 40ms); a tight retry loop would get there immediately.
-	// Load can only lengthen the wait, so the lower bound cannot flake.
-	testutil.WaitForCondition(t, func() bool {
-		return mockLn.AcceptCount() >= 4
-	}, 5*time.Second, "accept should be retried with backoff")
-	assert.GreaterOrEqual(
-		t,
-		time.Since(start),
-		50*time.Millisecond,
-		"retries should be spaced by the exponential backoff",
-	)
-
-	// Stop the connection manager
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err = cm.Stop(ctx)
-	require.NoError(t, err)
+	require.NoError(t, cm.Start(ctx))
 
-	// Verify backoff worked - should have far fewer than 1000 calls
-	// Without backoff, a tight loop would have many more
-	acceptCount := mockLn.AcceptCount()
-	t.Logf("Accept was called %d times", acceptCount)
+	got := make([]time.Duration, 0, len(want))
+	for range want {
+		got = append(got, testutil.RequireReceive(
+			t,
+			requested,
+			testutil.AsyncWait,
+			"accept loop must back off after a failed Accept",
+		))
+	}
+	require.Equal(t, want, got)
+	// Each delay follows one failed Accept, and the next Accept waits for the
+	// delay to return, so the loop is parked in the last sleep.
+	require.Equal(t, len(want), mockLn.AcceptCount())
 
-	// The loop is stopped right after the fourth Accept, so a few more calls
-	// at most; a tight loop would have run far past this bound by then.
-	assert.Less(t, acceptCount, 20, "backoff should limit accept calls")
-	assert.Greater(
-		t,
-		acceptCount,
-		0,
-		"accept should have been called at least once",
+	cancel()
+	stopCtx, stopCancel := context.WithTimeout(
+		context.Background(),
+		testutil.AsyncWait,
 	)
+	defer stopCancel()
+	require.NoError(t, cm.Stop(stopCtx))
+}
+
+// TestSleepContextReportsWhetherTheWaitCompleted covers the real sleep behind
+// the accept-retry backoff: a context that has already ended wins over a delay
+// that would otherwise outlast the test, and an elapsed delay reports
+// completion.
+func TestSleepContextReportsWhetherTheWaitCompleted(t *testing.T) {
+	t.Parallel()
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	results := make(chan bool, 2)
+	go func() { results <- sleepContext(cancelled, time.Hour) }()
+	require.False(t, testutil.RequireReceive(
+		t, results, testutil.AsyncWait,
+		"a cancelled context must end the backoff wait",
+	))
+
+	go func() {
+		results <- sleepContext(context.Background(), time.Nanosecond)
+	}()
+	require.True(t, testutil.RequireReceive(
+		t, results, testutil.AsyncWait,
+		"an elapsed delay must complete the backoff wait",
+	))
 }
 
 func TestTryReserveInboundSlot_Concurrent(t *testing.T) {

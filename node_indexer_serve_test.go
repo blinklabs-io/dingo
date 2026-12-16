@@ -222,6 +222,7 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 
 	// do retries until the listener accepts, then returns the response; a
 	// Run that ended early fails with its own error.
+	client := testutil.NewHTTPClient(t)
 	do := func(method, url, contentType, payload string) (int, string) {
 		t.Helper()
 		deadline := time.Now().Add(30 * time.Second)
@@ -238,7 +239,7 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 			if contentType != "" {
 				req.Header.Set("Content-Type", contentType)
 			}
-			resp, err := http.DefaultClient.Do(req) //nolint:gosec
+			resp, err := client.Do(req) //nolint:gosec
 			if err == nil {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()

@@ -17,9 +17,9 @@ package ouroboros
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -64,7 +64,7 @@ func TestLeiosNotifyBlockOfferFetchesSameHashAtDifferentSlot(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(conn, false, "peer"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -133,7 +133,7 @@ func TestLeiosNotifyBlockTxsOfferFetchesSameHashAtDifferentSlot(t *testing.T) {
 	)
 	require.True(t, cm.AddConnection(conn, false, "peer"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})

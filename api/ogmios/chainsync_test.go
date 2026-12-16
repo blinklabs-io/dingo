@@ -24,7 +24,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
@@ -564,7 +563,7 @@ func TestServerStopClosesAWaitingCursor(t *testing.T) {
 		t, newSessionFactory(&txSubmission{}, nil, source, nil),
 	)
 	_ = waitingNextBlock(t, source, url)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, server.Stop(ctx))
 	require.True(

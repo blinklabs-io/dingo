@@ -176,6 +176,11 @@ func openOwnedRestoreDir(path string) (*ownedRestoreDir, error) {
 		_ = parent.Close()
 		return nil, err
 	}
+	if err := requireTrustedRestoreDirOwner(path, dir.info); err != nil {
+		_ = dir.closeRoot()
+		_ = parent.Close()
+		return nil, fmt.Errorf("restore directory ownership: %w", err)
+	}
 	return &ownedRestoreDir{dir: dir, parent: parent}, nil
 }
 

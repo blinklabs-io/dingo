@@ -21,7 +21,6 @@ import (
 	"math"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -112,26 +111,55 @@ func TestQASchemaReservedIdentifier(t *testing.T) {
 
 func TestQASQLCancellationRestoresConnection(t *testing.T) {
 	t.Parallel()
+	// The query's deadline passes once the query is running, so the
+	// cancellation lands on the running statement after the connection is
+	// set up, however slowly the host runs.
+	var expiring *expiringContext
+	onSQLiteCall(t, "qa_cancel_running_query", func() { expiring.expire() })
 	db, err := sql.Open("sqlite", ":memory:")
 	require.NoError(t, err)
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	cs := newToolSessionWithTimeout(t, db, 10, 20*time.Millisecond)
+	cfg := DefaultProviderConfig()
+	cfg.QueryTimeout = testutil.AsyncWait
+	cfg.MaxRows = 10
+	server := newTestMCPServer(t, cfg, ProviderDependencies{
+		SQLDB:   db,
+		Network: "preview",
+	})
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(
+			ctx context.Context,
+			method string,
+			req mcp.Request,
+		) (mcp.Result, error) {
+			if method != "tools/call" {
+				return next(ctx, method, req)
+			}
+			expiring = &expiringContext{Context: ctx, done: make(chan struct{})}
+			return next(expiring, method, req)
+		}
+	})
 	result := callTool(
 		t,
-		cs,
+		reviewSession(t, server),
 		"sqlite_query",
 		map[string]any{
-			"query": "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x) SELECT sum(n) FROM x",
+			"query": "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1+qa_cancel_running_query() FROM x) SELECT sum(n) FROM x",
 		},
 		true,
 	)
 	require.Contains(t, result, "context deadline exceeded")
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	// With one connection, this blocks until the cancelled query releases it.
+	// The bound only turns a leaked connection into a failure instead of a
+	// hang; a restored connection returns at once.
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
 	_, err = db.ExecContext(ctx, "CREATE TABLE after_cancel(n INTEGER)")
 	require.NoError(t, err)
-	callTool(t, cs, "sqlite_query", map[string]any{"query": "SELECT 42"}, false)
+	// Recovery must not inherit the intentionally short cancellation deadline.
+	recovered := newToolSession(t, db, 10)
+	callTool(t, recovered, "sqlite_query", map[string]any{"query": "SELECT 42"}, false)
 }
 
 func TestQAQueryLengthBoundary(t *testing.T) {

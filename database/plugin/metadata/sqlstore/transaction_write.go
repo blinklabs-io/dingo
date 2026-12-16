@@ -436,7 +436,13 @@ func (s *Store) repairConflictedUtxo(
 		return err
 	}
 	utxo.ID = uint(id)
-	return s.persistUtxoRelationsWithAddressRows(ctx, db, utxo, uint(id), addressRows)
+	return s.persistUtxoRelationsWithAddressRows(
+		ctx,
+		db,
+		utxo,
+		uint(id),
+		addressRows,
+	)
 }
 
 // A no-op conflict retains the preceding last-insert ID. Check the affected
@@ -1338,7 +1344,11 @@ func (s *Store) setTransactionWithAccumulator(
 					insert = func(
 						ctx context.Context, db queryer, args ...any,
 					) (uint, bool, error) {
-						return batched.queueTransaction(ctx, db, replay, args...)
+						return batched.queueTransaction(
+							ctx,
+							db,
+							replay,
+							args...)
 					}
 				}
 				id, transactionIsNew, err = insert(ctx, db,
@@ -1492,7 +1502,12 @@ func (s *Store) setTransactionWithAccumulator(
 				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil, false); err != nil {
 					return err
 				}
-				return staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit())
+				return staged.flushExceptClosureAPIRows(
+					ctx,
+					db,
+					s,
+					s.dialect.ParameterLimit(),
+				)
 			}
 			producedModelPtrs := make([]*models.Utxo, len(producedModels))
 			for i := range producedModels {
@@ -1519,10 +1534,14 @@ func (s *Store) setTransactionWithAccumulator(
 				return fmt.Errorf("create transaction outputs: %w", err)
 			}
 			producedForBatch, producedInBatch = producedModels, producedInserted
-			if batchedAccumulator != nil && s.storageMode == types.StorageModeAPI {
+			if batchedAccumulator != nil &&
+				s.storageMode == types.StorageModeAPI {
 				for i, created := range producedInserted {
 					if !created {
-						repairedUtxoIDs = append(repairedUtxoIDs, int64(producedModels[i].ID))
+						repairedUtxoIDs = append(
+							repairedUtxoIDs,
+							int64(producedModels[i].ID),
+						)
 					}
 				}
 			}
@@ -2173,7 +2192,11 @@ func (s *Store) persistUtxoRelations(
 }
 
 func (s *Store) persistUtxoRelationsWithAddressRows(
-	ctx context.Context, db queryer, utxo *models.Utxo, id uint, addressRows *rowBatch,
+	ctx context.Context,
+	db queryer,
+	utxo *models.Utxo,
+	id uint,
+	addressRows *rowBatch,
 ) error {
 	if err := s.persistUtxoRelationsWithoutAssets(
 		ctx, db, utxo, id, addressRows,
@@ -2196,7 +2219,11 @@ func (s *Store) persistUtxoRelationsWithAddressRows(
 // persistUtxoRelationsWithoutAssets writes the address, pointer, and
 // reference-script rows of an existing output.
 func (s *Store) persistUtxoRelationsWithoutAssets(
-	ctx context.Context, db queryer, utxo *models.Utxo, id uint, addressRows *rowBatch,
+	ctx context.Context,
+	db queryer,
+	utxo *models.Utxo,
+	id uint,
+	addressRows *rowBatch,
 ) error {
 	utxo.ID = id
 	if addressRows != nil && s.storageMode == types.StorageModeAPI {
@@ -2516,14 +2543,8 @@ func (s *Store) applyTransactionWithdrawals(
 				}
 				if debit {
 					ref := withdrawalRef
-					pending, err := pendingUtxoStakeDelta(
-						ctx, db, txn, batchedAccumulator, ref,
-					)
-					if err != nil {
-						return err
-					}
-					if err := s.refreshRewardLiveStakeAggregateNetOfPending(
-						ctx, db, ref, slot, pending,
+					if err := s.refreshRewardLiveStakeAfterRewardChange(
+						ctx, db, txn, ref, slot, batchedAccumulator,
 					); err != nil {
 						return err
 					}

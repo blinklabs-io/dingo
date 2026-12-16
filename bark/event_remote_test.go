@@ -32,8 +32,10 @@ import (
 	"connectrpc.com/connect"
 	eventv1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/event"
 	eventconnect "github.com/blinklabs-io/bark/proto/v1alpha1/event/eventv1alpha1connect"
-	"github.com/blinklabs-io/dingo/event"
 	"github.com/stretchr/testify/require"
+
+	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // remoteCollector records the RemoteEvents that reach a node's EventBus.
@@ -152,6 +154,36 @@ func TestNewRemoteEventsRejectsBadSources(t *testing.T) {
 		EventBus: bus, NodeID: "n", Sources: []RemoteEventSource{good},
 	})
 	require.NoError(t, err)
+}
+
+// TestNewRemoteEventsErrorOmitsSourceURL covers a rejected source whose URL
+// carries credentials: the error names the source, not its URL.
+func TestNewRemoteEventsErrorOmitsSourceURL(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	const (
+		user   = "SENTINEL-EVENT-USER"
+		secret = "SENTINEL-EVENT-SECRET"
+	)
+	for name, raw := range map[string]string{
+		"scheme":       "ftp://" + user + ":" + secret + "@host",
+		"schemeless":   user + ":" + secret + "@host/events",
+		"slash in pwd": "ftp://" + user + ":70000/x@host",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewRemoteEvents(RemoteEventsConfig{
+				EventBus: bus, NodeID: "n",
+				Sources: []RemoteEventSource{{Name: "a", URL: raw}},
+			})
+			require.Error(t, err)
+			message := strings.ToLower(err.Error())
+			require.NotContains(t, message, strings.ToLower(user))
+			require.NotContains(t, message, strings.ToLower(secret))
+			require.NotContains(t, message, "70000")
+		})
+	}
 }
 
 // gateTransport counts requests and can refuse them, which holds a
@@ -565,7 +597,9 @@ func TestRemoteEventsKeepRedirectsOnSourceOrigin(t *testing.T) {
 	require.True(t, ok)
 	// The default client speaks h2c to plaintext sources; the test servers
 	// speak HTTP/1.1, so only the redirect policy is kept.
-	client = &http.Client{CheckRedirect: client.CheckRedirect}
+	redirects := client.CheckRedirect
+	client = testutil.NewHTTPClient(t)
+	client.CheckRedirect = redirects
 
 	resp, err := client.Get(source.URL + "/to-same")
 	require.NoError(t, err)

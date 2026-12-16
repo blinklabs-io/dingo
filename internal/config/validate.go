@@ -313,7 +313,7 @@ func ValidateBarkEventSources(sources []BarkEventSource) []error {
 		if err != nil || u.Host == "" ||
 			(u.Scheme != "http" && u.Scheme != "https") {
 			errs = append(errs, fmt.Errorf(
-				"%s: url must be an http or https URL, got %q", key, src.URL,
+				"%s: url must be an http or https URL", key,
 			))
 		}
 	}
@@ -453,7 +453,10 @@ func ValidateKeyWatchInterval(interval time.Duration) error {
 func ValidateMithrilPublicBaseURL(value string) error {
 	u, err := url.Parse(value)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		// The *url.Error quotes value: a '/', '?' or '#' in a password
+		// ends the authority early, and the password is then reported as
+		// an invalid port.
+		return errors.New("invalid URL: malformed URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {

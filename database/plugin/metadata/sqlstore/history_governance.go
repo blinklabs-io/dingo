@@ -158,9 +158,13 @@ AND p.deleted_slot IS NULL`
 	// transaction hash is unique and applied_transaction is keyed by it, so
 	// neither changes the number of rows, and probing them per cast is most
 	// of the count's cost.
+	countQuery, countArgs := "SELECT COUNT(*)"+from+where, args
+	if wide {
+		countQuery, countArgs = wideGovernanceVoteCount(filter.VoterType)
+	}
 	var total int
 	if err := db.QueryRowContext(
-		ctx, "SELECT COUNT(*)"+from+where, args...,
+		ctx, countQuery, countArgs...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count governance votes: %w", err)
 	}
@@ -261,6 +265,41 @@ LEFT JOIN applied_transaction cast_at ON cast_at.tx_id = cast_tx.id`+
 		return nil, 0, err
 	}
 	return ret, total, nil
+}
+
+// wideGovernanceVoteCount counts the casts that the voter kind filter, or no
+// filter, matches on live proposals by subtraction: every live cast, less
+// those of the other voter kinds and those on deleted proposals. Counting
+// the matches directly joins each cast to its vote, and the kind filtered
+// alone holds nearly every cast, so the subtracted sets are the small ones.
+// The other kinds are two index ranges rather than a <> test, which SQLite
+// answers by reading the whole voter index.
+//
+// The subtraction is exact because no cast outlives its vote, and no vote
+// outlives its proposal row: a rollback removes a proposal only together
+// with the votes added after it, and history goes with its vote.
+func wideGovernanceVoteCount(voterType *uint8) (string, []any) {
+	query := `SELECT (SELECT COUNT(*) FROM governance_vote_history
+ WHERE deleted = false)`
+	var args []any
+	kind := ""
+	if voterType != nil {
+		query += ` - (SELECT COUNT(*) FROM governance_vote v
+CROSS JOIN governance_vote_history h
+WHERE (v.voter_type < ? OR v.voter_type > ?)
+AND h.vote_id = v.id AND h.deleted = false)`
+		args = append(args, *voterType, *voterType)
+		kind = " AND v.voter_type = ?"
+	}
+	query += ` - (SELECT COUNT(*) FROM governance_proposal p
+CROSS JOIN governance_vote v
+CROSS JOIN governance_vote_history h
+WHERE p.deleted_slot IS NOT NULL AND v.proposal_id = p.id` + kind + `
+AND h.vote_id = v.id AND h.deleted = false)`
+	if voterType != nil {
+		args = append(args, *voterType)
+	}
+	return query, args
 }
 
 // governanceVoteWindow bounds a page of casts to the slots it spans.

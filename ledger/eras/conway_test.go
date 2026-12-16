@@ -43,6 +43,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/blinklabs-io/plutigo/builtin"
+	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/blinklabs-io/plutigo/syn"
@@ -821,10 +822,8 @@ func newBabbageInlineDatumOutput(
 // and so a three-argument program, whose cost nothing external pins.
 //
 // The declared budget is zero on purpose. Restrictive validation runs the
-// script against the protocol transaction budget and compares afterwards, so
-// the entire measured cost appears in the overage — including the trailing
-// batch the Haskell machine flushes on a successful return. Under-reporting
-// that batch lowers these figures and fails this test.
+// script against the declared budget, so the first charge overdraws it and
+// the machine reports a budget error before any further work is done.
 func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	program := &syn.Program[syn.DeBruijn]{
 		Version: lang.LanguageVersionV1,
@@ -914,7 +913,7 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	assert.Contains(
 		t,
 		plutusErr.Err.Error(),
-		"script exceeded declared budget: used (112100 cpu, 800 mem)",
+		"out of budget: requested (cpu=100, mem=100), available (cpu=0, mem=0)",
 	)
 	var reconstructor interface {
 		PlutusFailureReconstruction() ([]byte, error)
@@ -1050,7 +1049,7 @@ func (m *mockProducedValidityTx) IsValid() bool {
 // Plutus script encoding, [language, bytes], and the redeemer's declared ex
 // units, so a node-to-client client can decode and replay it under the same
 // budget. Both failure paths are covered for every language: a script that
-// errors, and one that succeeds but exceeds its declared budget. The declared
+// errors, and one that exhausts its declared budget. The declared
 // memory and steps differ, and both differ from the protocol maximum, so a
 // swapped or maximum budget is visible.
 //
@@ -1123,7 +1122,7 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 		{
 			"declared budget exceeded",
 			lcommon.ExUnits{Memory: 3, Steps: 5},
-			"script exceeded declared budget",
+			"out of budget",
 			func(t *testing.T, version lang.LanguageVersion) []byte {
 				plutusScript, _ := newConwayOverlapMintScript(t, version)
 				return plutusScript.RawScriptBytes()
@@ -2542,18 +2541,17 @@ func TestEvaluateTxConwayPreprodSerialiseData(t *testing.T) {
 // discriminator between the two ways phase-2 can reject a Conway transaction.
 //
 // TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch pins the overage
-// arm: a script that succeeds but costs more than its redeemer declares is
-// rejected with "script exceeded declared budget". This is the other arm. A
+// arm: a script that costs more than its redeemer declares is stopped by the
+// machine with a budget error. This is the other arm. A
 // script that evaluates to error is also rejected, but for a different reason,
 // and the two must not be conflated.
 //
-// The distinction is load-bearing because restrictive evaluation raises the
-// machine limit to MaxTxExUnits and compares the consumed amount against the
-// declared budget only *after* the script returns. A genuine evaluation error
-// returns before that comparison, so it must surface as the Plutus failure it
-// is. Reporting it as a budget overage would misattribute a script bug to the
-// fee the submitter declared, and would make an over-generous declared budget
-// look like the cause of a failure it cannot affect.
+// The distinction is load-bearing because a script that exhausts its declared
+// budget fails with a budget error, while a genuine evaluation error must
+// surface as the Plutus failure it is. Reporting it as a budget overage would
+// misattribute a script bug to the fee the submitter declared, and would make
+// an over-generous declared budget look like the cause of a failure it cannot
+// affect.
 //
 // The script is a V1 minting script applied to two arguments, redeemer and
 // script context, matching the shape the overage test uses so both arms
@@ -2658,10 +2656,11 @@ func TestConwayPhase2RejectsGenuineScriptFailureNotAsBudgetOverage(
 	// nil here is itself a defect; assert it rather than panicking on the
 	// dereference below.
 	require.NotNil(t, plutusErr.Err)
-	assert.NotContains(
+	var budgetErr *cek.BudgetError
+	assert.NotErrorAs(
 		t,
-		plutusErr.Err.Error(),
-		"script exceeded declared budget",
+		plutusErr.Err,
+		&budgetErr,
 		"a genuine script failure must not be reported as a budget overage",
 	)
 }

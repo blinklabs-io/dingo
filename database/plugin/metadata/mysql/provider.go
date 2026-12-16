@@ -18,6 +18,11 @@ package mysql
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -122,8 +127,95 @@ func RegisterProvider(host *plugin.Host) error {
 	)
 }
 
+// mysqlMigrationLocker returns the migration lock for the database a store
+// is connected to.
+func mysqlMigrationLocker() migrations.Locker {
+	return secretMigrationLocker{timeout: mysqlMigrationLockTimeout}
+}
+
+// secretMigrationLocker takes the migration GET_LOCK under a name derived from
+// a random secret stored in the database being migrated. GET_LOCK names are
+// shared by every database on the server, so a name computable from public
+// information lets any user of the server hold it and stall startup; the
+// secret is readable only by users with access to this database.
+type secretMigrationLocker struct {
+	timeout time.Duration
+}
+
+const (
+	migrationLockTableDDL = "CREATE TABLE IF NOT EXISTS " + migrations.LockTableName + " (" +
+		"id TINYINT NOT NULL PRIMARY KEY, " +
+		"secret CHAR(64) NOT NULL)"
+	// INSERT IGNORE on the fixed primary key makes concurrent starters
+	// converge on whichever secret was stored first.
+	migrationLockInsert = "INSERT IGNORE INTO " + migrations.LockTableName + " " +
+		"(id, secret) VALUES (1, ?)"
+	migrationLockSelect = "SELECT secret FROM " + migrations.LockTableName + " WHERE id = 1"
+)
+
+func (l secretMigrationLocker) Acquire(
+	ctx context.Context,
+	conn *sql.Conn,
+) (func() error, error) {
+	secret, err := l.secret(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256([]byte(secret))
+	return migrations.NewAdvisoryLocker(
+		"mysql",
+		int64(binary.BigEndian.Uint64(digest[:8])), //nolint:gosec // G115: any 64-bit value is a valid key; wraparound is intended
+		l.timeout,
+	).Acquire(ctx, conn)
+}
+
+// secret returns the stored lock secret, creating the table and row only when
+// they are absent. MySQL demands the CREATE privilege even for CREATE TABLE IF
+// NOT EXISTS, so probing first keeps an already-provisioned database startable
+// by a user holding only table and data privileges.
+func (secretMigrationLocker) secret(
+	ctx context.Context,
+	conn *sql.Conn,
+) (string, error) {
+	var secret string
+	err := conn.QueryRowContext(ctx, migrationLockSelect).Scan(&secret)
+	if err == nil {
+		return secret, nil
+	}
+	var mysqlErr *mysqldriver.MySQLError
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case errors.As(err, &mysqlErr) && mysqlErr.Number == 1146:
+		// The DDL commits implicitly, so it runs before the lock is taken
+		// and the lock is never held across a transaction boundary it
+		// cannot survive.
+		if _, err := conn.ExecContext(ctx, migrationLockTableDDL); err != nil {
+			return "", fmt.Errorf("create migration lock table: %w", err)
+		}
+	default:
+		return "", fmt.Errorf("read migration lock secret: %w", err)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate migration lock secret: %w", err)
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		migrationLockInsert,
+		hex.EncodeToString(raw),
+	); err != nil {
+		return "", fmt.Errorf("store migration lock secret: %w", err)
+	}
+	if err := conn.QueryRowContext(ctx, migrationLockSelect).Scan(
+		&secret,
+	); err != nil {
+		return "", fmt.Errorf("read migration lock secret: %w", err)
+	}
+	return secret, nil
+}
+
 // mysqlMigrationLockTimeout bounds how long a starting process waits for the
-// server-wide migration lock another process holds. The schema migrations of
+// migration lock another process holds. The schema migrations of
 // a fresh database hold it for about half a minute against a containerised
 // MySQL, so a shorter wait makes a second process that starts alongside the
 // first fail for that reason alone.
@@ -264,9 +356,9 @@ func openStore(
 	// configured database can be created before Store.Start pings it.
 	provisionDatabase := cfg.DSN == ""
 	if cfg.DSN != "" {
-		parsed, parseErr := mysqldriver.ParseDSN(dsn)
+		parsed, parseErr := parseDSN(dsn)
 		if parseErr != nil {
-			return nil, fmt.Errorf("parse MySQL DSN: %w", parseErr)
+			return nil, parseErr
 		}
 		// An explicit schema in the DSN is authoritative and should be
 		// provisioned. A DSN without a schema is intentionally left alone;
@@ -341,11 +433,7 @@ func openStore(
 		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
-		MigrationLocker: migrations.NewAdvisoryLocker(
-			"mysql",
-			0x64696e676f6d6574,
-			mysqlMigrationLockTimeout,
-		),
+		MigrationLocker:     mysqlMigrationLocker(),
 		BackupTo: func(ctx context.Context, dstPath string) error {
 			return backupMySQL(ctx, dsn, dstPath)
 		},
@@ -391,9 +479,9 @@ func ensureDatabaseExists(
 	ctx context.Context,
 	dsn, configuredName string,
 ) error {
-	driverConfig, err := mysqldriver.ParseDSN(dsn)
+	driverConfig, err := parseDSN(dsn)
 	if err != nil {
-		return fmt.Errorf("parse MySQL DSN: %w", err)
+		return err
 	}
 	// An explicit DSN is authoritative for the schema name. Provider config
 	// carries a default database (currently "dingo"), so preferring it here

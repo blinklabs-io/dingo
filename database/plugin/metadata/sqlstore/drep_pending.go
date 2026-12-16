@@ -94,15 +94,25 @@ func (s drepPowerOps) readUnfoldedCreditEpochs(
 	ctx context.Context,
 	db queryer,
 ) (unfoldedCreditEpochs, error) {
+	out, err := s.scanUnfoldedCreditEpochs(ctx, db)
+	if err != nil && missingTable(err) {
+		return out, nil
+	}
+	return out, err
+}
+
+// scanUnfoldedCreditEpochs requires the output table to exist. Only the
+// compatibility reader above tolerates its absence, not a credit claim.
+func (s drepPowerOps) scanUnfoldedCreditEpochs(
+	ctx context.Context,
+	db queryer,
+) (unfoldedCreditEpochs, error) {
 	var out unfoldedCreditEpochs
 	query := s.dialect.Rebind(unfoldedEpochProbeSQL)
 	after := int64(-1)
 	for {
 		next, err := s.nextUnfoldedCreditEpoch(ctx, db, query, after)
 		if err != nil {
-			if missingTable(err) {
-				return out, nil
-			}
 			return out, fmt.Errorf("read unfolded credit epochs: %w", err)
 		}
 		if !next.Valid {
@@ -221,7 +231,9 @@ func (s drepPowerOps) readPendingByEpoch(
 		if err := rows.Scan(&tag, &stakeKey, &epoch, &amount); err != nil {
 			return err
 		}
-		k := models.NewStakeCredentialRef(uint8(tag), stakeKey).MapKey() //nolint:gosec // stored from uint8
+		//nolint:gosec // stored from uint8
+		k := models.NewStakeCredentialRef(uint8(tag), stakeKey).
+			MapKey()
 		power, ok := out[k]
 		if !ok {
 			continue
@@ -278,14 +290,22 @@ func (s drepPowerOps) flushDRepPendingTotals(
 	for start := 0; start < len(keys); start += rowsPerStatement {
 		end := min(start+rowsPerStatement, len(keys))
 		var sb strings.Builder
-		sb.WriteString("INSERT INTO drep_pending_credit (epoch, drep_type, drep, amount) VALUES ")
+		sb.WriteString(
+			"INSERT INTO drep_pending_credit (epoch, drep_type, drep, amount) VALUES ",
+		)
 		args := make([]any, 0, (end-start)*columns)
 		for i, key := range keys[start:end] {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
 			sb.WriteString("(?, ?, ?, ?)")
-			args = append(args, key.epoch, key.key.typ, []byte(key.key.drep), batch[key])
+			args = append(
+				args,
+				key.epoch,
+				key.key.typ,
+				[]byte(key.key.drep),
+				batch[key],
+			)
 		}
 		if s.dialect.Name() == "mysql" {
 			sb.WriteString(" AS n ON DUPLICATE KEY UPDATE " +
@@ -407,7 +427,10 @@ func (s drepPowerOps) rebuildDRepPendingEpochs(
 		}
 		statements := append(
 			migrations.DRepPendingCreditRebuildSQL(s.dialect.Name(), len(part)),
-			migrations.DRepExpiringPendingRebuildSQL(s.dialect.Name(), len(part))...,
+			migrations.DRepExpiringPendingRebuildSQL(
+				s.dialect.Name(),
+				len(part),
+			)...,
 		)
 		for _, statement := range statements {
 			if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement), args...); err != nil {
@@ -463,7 +486,10 @@ func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 }
 
 // rebuildDRepPendingAll recomputes every epoch.
-func (s drepPowerOps) rebuildDRepPendingAll(ctx context.Context, db queryer) error {
+func (s drepPowerOps) rebuildDRepPendingAll(
+	ctx context.Context,
+	db queryer,
+) error {
 	for _, statement := range migrations.DRepPendingCreditRebuildSQL(s.dialect.Name(), 0) {
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement)); err != nil {
 			if missingTable(err) {
@@ -477,7 +503,10 @@ func (s drepPowerOps) rebuildDRepPendingAll(ctx context.Context, db queryer) err
 
 // rebuildDRepExpiringPendingAll recomputes every epoch of
 // drep_expiring_pending_credit.
-func (s drepPowerOps) rebuildDRepExpiringPendingAll(ctx context.Context, db queryer) error {
+func (s drepPowerOps) rebuildDRepExpiringPendingAll(
+	ctx context.Context,
+	db queryer,
+) error {
 	for _, statement := range migrations.DRepExpiringPendingRebuildSQL(s.dialect.Name(), 0) {
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement)); err != nil {
 			if missingTable(err) {

@@ -328,3 +328,47 @@ func TestHandleSwaps(t *testing.T) {
 	w = serve(t, node, "/api/v0/swaps/"+strings.Repeat("0", 64)+"?order_by=price")
 	require.Equal(t, http.StatusNotFound, w.Code)
 }
+
+// An asset ID of hex digits whose asset name has an odd number of them names
+// no asset on /assets/{asset} and its history, and is malformed on the
+// asset's other routes; one that is not hex is malformed.
+func TestHandleAssetOddLengthIDIsNotFound(t *testing.T) {
+	t.Parallel()
+	const (
+		notFound  = `{"status_code":404,"error":"Not Found","message":"The requested component has not been found."}`
+		malformed = `{"status_code":400,"error":"Bad Request","message":"Invalid or malformed asset format."}`
+		asset     = "f6f49b186751e61f1fb8c64e7504e771f968cea9f4d11f5222b169e3744d494e"
+	)
+	for _, id := range []string{
+		asset + "a",
+		asset[:len(asset)-1],
+		asset[:57],
+	} {
+		for _, tc := range []struct {
+			route string
+			body  string
+		}{
+			{"/assets/" + id, notFound},
+			{"/assets/" + id + "/history", notFound},
+			{"/assets/" + id + "/txs", malformed},
+			{"/assets/" + id + "/transactions", malformed},
+			{"/assets/" + id + "/addresses", malformed},
+			{"/assets/" + id + "/utxos", malformed},
+			{"/addresses/addr1/utxos/" + id, malformed},
+		} {
+			t.Run(tc.route, func(t *testing.T) {
+				t.Parallel()
+				w := serve(t, &mockNode{}, "/api/v0"+tc.route)
+				want := http.StatusBadRequest
+				if tc.body == notFound {
+					want = http.StatusNotFound
+				}
+				assert.Equal(t, want, w.Code)
+				assert.JSONEq(t, tc.body, w.Body.String())
+			})
+		}
+	}
+	w := serve(t, &mockNode{}, "/api/v0/assets/"+asset[:56]+"zz")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.JSONEq(t, malformed, w.Body.String())
+}

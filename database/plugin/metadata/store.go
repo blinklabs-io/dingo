@@ -988,9 +988,11 @@ type UtxoStore interface {
 	// including their producing transaction position and producing/spending
 	// block hashes. Snapshot-imported outputs without a producing transaction
 	// retain AddedSlot as their position and have an empty producing block
-	// hash. Exact-address patterns are coarse-filtered here and completed by
-	// the coordinated Database after it resolves output CBOR. q must be
-	// non-nil.
+	// hash. Exact-address patterns are coarse-filtered here by credential
+	// and completed by the coordinated Database after it resolves output
+	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
+	// utxo_address index, which drives the read when the query is a single
+	// exact address. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,
@@ -1023,6 +1025,10 @@ type UtxoStore interface {
 		types.Txn,
 	) ([]models.Utxo, error)
 	SetUtxoAddress(uint, []byte, types.Txn) error
+	// GetUtxoAddresses returns the rendered address the API-mode utxo_address
+	// index holds for each of the utxo row ids, keyed by id. An id without an
+	// index row is absent from the map.
+	GetUtxoAddresses([]uint, types.Txn) (map[uint][]byte, error)
 
 	// SetUtxoDeletedAtSlot marks a UTxO as deleted at the given slot
 	// and records the hash of the transaction that consumed it.
@@ -3184,6 +3190,17 @@ type MetadataStore interface {
 		descending bool,
 		txn types.Txn,
 	) ([]models.AssetMintBurn, error)
+
+	// GetAssetLatestMintTxWithMetadataLabel returns the hash of the latest
+	// transaction, in chain order, that mints a positive quantity of the
+	// asset and carries the given metadata label, or nil if there is none.
+	// API storage mode only, like GetAssetMintBurnHistory.
+	GetAssetLatestMintTxWithMetadataLabel(
+		policyID lcommon.Blake2b224,
+		assetName []byte,
+		label uint64,
+		txn types.Txn,
+	) ([]byte, error)
 
 	// CountAssetMintBurnHistory returns the number of mint and burn events
 	// of one asset. API storage mode only: core mode records none and

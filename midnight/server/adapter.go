@@ -170,6 +170,13 @@ func (a *databaseAdapter) BlocksRecent(ctx context.Context, count int) ([]models
 	return database.BlocksRecent(ctx, a.db, count)
 }
 
+func (a *databaseAdapter) IsCanonicalBlock(
+	ctx context.Context,
+	hash []byte,
+) (bool, error) {
+	return database.IsCanonicalBlock(ctx, a.db, hash)
+}
+
 func (a *databaseAdapter) BlockBeforeSlot(ctx context.Context, slot uint64) (models.Block, error) {
 	return database.BlockBeforeSlot(ctx, a.db, slot)
 }

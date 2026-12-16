@@ -201,7 +201,6 @@ func (n *Node) buildIndexerWriter(
 		MaxReadyLagBlocks:          n.config.indexerMaxReadyLagBlocks,
 		DelegatorInactivityEnabled: n.config.delegatorInactivityEnabled,
 		DelegatorInactivity:        n.config.delegatorInactivity,
-		MinPoolMargin:              n.config.minPoolMargin,
 		PledgeLeverageEnabled:      n.config.pledgeLeverageEnabled,
 		PledgeLeverage:             n.config.pledgeLeverage,
 		FullPotRewardsEnabled:      n.config.fullPotRewardsEnabled,
@@ -386,6 +385,10 @@ func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 			return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
 		}
 		backfill := n.storageFeatureBackfill.Load()
+		var datumGeneration func() (uint64, bool)
+		if datumEnabled {
+			datumGeneration = backfill.datumReadGeneration
+		}
 		ready := func(kind utxorpc.ReadinessKind) (bool, error) {
 			if backfill == nil {
 				return false, nil
@@ -395,7 +398,7 @@ func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 		return utxorpc.NewFeatureLedgerQueryDatabase(
 			n.ledgerState,
 			n.datumIndexDB,
-			datumEnabled,
+			datumGeneration,
 			txEnabled,
 			ready,
 		)

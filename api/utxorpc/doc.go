@@ -65,6 +65,12 @@
 // submitted with. A failure no redeemer caused, such as an unresolvable input,
 // is one error with no purpose, fee or execution units.
 //
+// The report also carries the messages each redeemer's script traced, a
+// failed script's included, in (purpose, index) order and then in emission
+// order; a v1beta trace carries its redeemer's purpose and index. When
+// MaxResponseBytes is set, the traces are the longest ordered prefix whose
+// encoding in the report fits within it; otherwise every trace is returned.
+//
 // # Field masks
 //
 // A request's field_mask prunes the response with standard FieldMask

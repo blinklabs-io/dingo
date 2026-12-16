@@ -154,19 +154,32 @@ type TxRefScriptSizeFunc = func(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 ) (uint64, error)
 
+// LeiosSelectionOverlays are the overlays an endorser-block selection pass
+// validates its candidates against and extends with each selected one.
+type LeiosSelectionOverlays struct {
+	Consumed map[utxoref.Key]struct{}
+	Created  map[utxoref.Key]lcommon.Utxo
+	Accounts *utxoref.StateOverlay
+}
+
 // LeiosSelectionSessionProvider opens the validation session endorser-block
 // selection needs: transaction validation plus the reference-script measure
 // of the protocol's per-endorser-block bound. A non-empty parentHash pins the
-// session as ParentPinnedTxValidationSessionProvider does. LedgerState
-// implements it.
+// session as ParentPinnedTxValidationSessionProvider does. closure is the
+// certified closure, in closure order, the announcing ranking block applies;
+// fn receives overlays seeded with the effects of those closure transactions
+// the session's ledger state does not already hold, the set a peer applies.
+// LedgerState implements it.
 type LeiosSelectionSessionProvider interface {
 	WithLeiosSelectionSession(
 		ctx context.Context,
 		parentHash []byte,
+		closure []lcommon.Transaction,
 		fn func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosSelectionOverlays,
 		) error,
 	) error
 }
@@ -229,20 +242,35 @@ var errLeiosRefScriptMeasureUnavailable = errors.New(
 func withLeiosSelectionSession(ctx context.Context,
 	validator TxValidator,
 	parentHash []byte,
+	closure []lcommon.Transaction,
 	needMeasure bool,
-	fn func(TxValidationFunc, TxRefScriptSizeFunc, func() bool) error,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosSelectionOverlays,
+	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if provider, ok := validator.(LeiosSelectionSessionProvider); ok {
-		return provider.WithLeiosSelectionSession(ctx, parentHash, fn)
+		return provider.WithLeiosSelectionSession(
+			ctx, parentHash, closure, fn,
+		)
 	}
 	if needMeasure {
 		return errLeiosRefScriptMeasureUnavailable
 	}
 	unmeasured := func(validate TxValidationFunc, current func() bool) error {
-		return fn(validate, nil, current)
+		// A validator without a ledger session cannot tell which closure
+		// transactions the ledger holds, so it applies them all.
+		consumed, created, accounts := LeiosCertifiedClosureOverlays(closure)
+		return fn(validate, nil, current, LeiosSelectionOverlays{
+			Consumed: consumed,
+			Created:  created,
+			Accounts: accounts,
+		})
 	}
 	if len(parentHash) > 0 {
 		if provider, ok := validator.(ParentPinnedTxValidationSessionProvider); ok {
@@ -281,6 +309,17 @@ type blockSelectionConstraints struct {
 	// whole candidate. Truncating is safe: the transactions already
 	// selected were all validated against the same pinned snapshot.
 	deadline time.Time
+
+	// now reads the clock deadline is measured against. The forge loop
+	// supplies its own, so the loop and the builder never disagree about
+	// whether the slot budget is spent. Required when deadline is set.
+	now func() time.Time
+}
+
+// deadlineReached reports whether selection has run out of slot time. The
+// zero deadline never expires.
+func (c blockSelectionConstraints) deadlineReached() bool {
+	return !c.deadline.IsZero() && !c.now().Before(c.deadline)
 }
 
 func withTxValidationSession(ctx context.Context,
@@ -325,9 +364,6 @@ func withTxValidationSessionAtSlot(
 
 // DefaultBlockBuilder implements BlockBuilder using LedgerState components.
 type DefaultBlockBuilder struct {
-	// now reads the wall clock for the selection deadline. Overridden in
-	// tests so deadline behaviour is exercised without sleeping.
-	now             func() time.Time
 	logger          *slog.Logger
 	mempool         MempoolProvider
 	pparamsProvider ProtocolParamsProvider
@@ -395,7 +431,6 @@ func NewDefaultBlockBuilder(
 	}
 	return &DefaultBlockBuilder{
 		protocolMinor:   minor,
-		now:             time.Now,
 		logger:          cfg.Logger,
 		mempool:         cfg.Mempool,
 		pparamsProvider: cfg.PParamsProvider,
@@ -825,8 +860,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				// produced.
 				return errTxValidationSnapshotChanged
 			}
-			if !constraints.deadline.IsZero() &&
-				!b.now().Before(constraints.deadline) {
+			if constraints.deadlineReached() {
 				// Out of slot time. The transactions selected so far
 				// were all validated against the same pinned snapshot,
 				// so forging them is correct; continuing would produce

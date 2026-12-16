@@ -477,6 +477,28 @@
 # CLI: --bark-host
 # barkHost: ""
 
+# Optional: pin client certificates for Bark's database service (snapshot,
+# restore, truncate) or lifecycle service (stop, restart). Both serve anonymous
+# callers by default. Listing SHA-256 fingerprints for a service makes it
+# require mutual TLS with one of those certificates, and then
+# tlsCertFilePath/tlsKeyFilePath and a client CA bundle must be set too, or
+# Dingo refuses to start. The CA alone, which may be a public one, never
+# authorizes a caller: only a listed certificate does. The listener then serves
+# TLS and asks every client for a certificate, but only a service with
+# fingerprints requires one: ArchiveService and EventService still accept
+# anonymous callers. Bark is meant for private networks; to offer
+# ArchiveService publicly, put a proxy in front that forwards only it.
+# Can be overridden with DINGO_BARK_CLIENT_CA_FILE_PATH
+# CLI: --bark-client-ca-file-path
+# barkClientCaFilePath: ""
+# Hex SHA-256 of each client certificate's DER bytes, colons optional.
+# Can be overridden with DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-operator-certificate-fingerprints
+# barkOperatorCertificateFingerprints: []
+# Can be overridden with DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-lifecycle-operator-certificate-fingerprints
+# barkLifecycleOperatorCertificateFingerprints: []
+
 # Optional: maximum ArchiveService FetchBlock requests Bark serves at once. A
 # request over the limit is refused rather than queued. 0 (the default) is
 # unlimited.
@@ -501,8 +523,8 @@
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool
 # and connection events) to subscribers. Disabled by default. Requires a
-# non-zero barkPort. Bark does not authenticate callers, so Bark binds to
-# loopback unless barkHost says otherwise.
+# non-zero barkPort. Bark does not authenticate EventService callers, so Bark
+# binds to loopback unless barkHost says otherwise.
 # Can be overridden with DINGO_BARK_EVENT_ENABLED
 # CLI: --bark-event-enabled
 # barkEventEnabled: false
@@ -1548,20 +1570,15 @@
 
 
 # ---
-# CIP-23 minimum pool margin / minimum variable fee (experimental, consensus-affecting)
+# Minimum pool margin (accepted for compatibility; no effect on ledger rules)
 #
-# Sets a floor on the pool margin (variable fee): a pool's effective margin in
-# the staking-reward split becomes max(pool.margin, minPoolMargin), and pool
-# registration certificates below the floor are rejected. Reward-account
-# registration and eligibility still apply: some or all of a pool allocation
-# can return to reserves when omitted by the reward prefilter, or go to treasury
-# when calculated for an account that cannot receive it. Expressed in basis
-# points (150 = 1.5%), range 0..10000. This changes the ledger reward calculation
-# and certificate validation, so it MUST only be enabled (nonzero) on a network
-# where every node also enables the same value (a devnet or custom network).
-# Enabling it off-consensus, e.g. on mainnet or the public testnets, will fork
-# this node. It takes effect only in the Dijkstra era and later. Disabled by
-# default.
+# Dijkstra reward calculation uses the minPoolMargin and minPoolCost protocol
+# parameters enacted on chain, so this setting affects neither validation nor
+# rewards. A pool registration is never rejected for a margin or cost below
+# the minimums. From protocol major version 12 the reward split uses
+# max(declared, minimum) for both; the first Dijkstra round, whose previous
+# parameters are still Conway's, applies neither. The value is still persisted
+# as a startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin
 # Env: DINGO_MIN_POOL_MARGIN

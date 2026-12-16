@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -577,7 +578,7 @@ var flagSpecs = []flagSpec{
 		"BarkClientCAFilePath",
 		"bark-client-ca-file-path",
 		"",
-		"legacy compatibility setting; ignored",
+		"PEM CA bundle for client certificates of the Bark database and lifecycle services; needed when fingerprints are set",
 	),
 	intFlag(
 		"BarkArchiveMaxConcurrentFetches",
@@ -597,7 +598,7 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
-		"legacy compatibility setting; ignored",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark database service; empty allows anonymous callers",
 	),
 	boolFlag(
 		"BarkLifecycleEnabled",
@@ -638,7 +639,7 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkLifecycleOperatorCertificateFingerprints",
 		"bark-lifecycle-operator-certificate-fingerprints",
-		"legacy compatibility setting; ignored",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service; empty allows anonymous callers",
 	),
 
 	// History expiry
@@ -1171,11 +1172,11 @@ var flagSpecs = []flagSpec{
 		"include the build version in forged block headers (CIP-0203)",
 	),
 
-	// CIP-23 minimum pool margin / minimum variable fee (consensus-affecting; default 0 = off)
+	// Accepted for compatibility; Dijkstra uses the enacted protocol parameters.
 	uintFlag(
 		"MinPoolMargin",
 		"min-pool-margin",
-		"CIP-23 minimum pool margin in basis points [0,10000] (150 = 1.5%); 0 disables (enable only where every node also enables it)",
+		"no effect on validation or rewards (Dijkstra uses the enacted minPoolMargin and minPoolCost protocol parameters); still a startup gate, so changing it on an existing database fails startup",
 	),
 	// CIP-0163 full-pot reward distribution (consensus-affecting; default off)
 	boolFlag(
@@ -1509,10 +1510,18 @@ func applyChangedFlags(flags *pflag.FlagSet, cfg *Config) error {
 	if err := applySecretFileFlags(flags, cfg); err != nil {
 		return err
 	}
-	if cfg.Network != previousNetwork {
-		clearMidnightNetworkDefaults(cfg, previousNetwork)
+	// Preview is only a default. Resolve a supplied magic after merging
+	// all sources, before topology and genesis use the name. Leave its
+	// provenance implicit so an existing database can still supply it.
+	if cfg.Network == ouroboros.NetworkCardanoPreview.Name &&
+		!cfg.provenance.IsExplicit("Network") &&
+		cfg.provenance.IsExplicit("NetworkMagic") && cfg.NetworkMagic != 0 {
+		cfg.Network = ""
+		if known, ok := ouroboros.NetworkByNetworkMagic(cfg.NetworkMagic); ok {
+			cfg.Network = known.Name
+		}
 	}
-	applyMidnightNetworkDefaults(cfg)
+	ReapplyMidnightNetworkDefaults(cfg, previousNetwork)
 	return nil
 }
 

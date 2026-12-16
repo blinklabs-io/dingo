@@ -44,6 +44,9 @@ type snapshot struct {
 	idle   *sync.Cond
 	active int
 	closed bool
+	// onReleaseWait runs when release has to wait for a read in flight.
+	// Only tests set it.
+	onReleaseWait func()
 }
 
 func (sn *snapshot) acquire() (*badger.Txn, error) {
@@ -73,6 +76,9 @@ func (sn *snapshot) release() {
 	}
 	sn.closed = true
 	for sn.active > 0 {
+		if sn.onReleaseWait != nil {
+			sn.onReleaseWait()
+		}
 		sn.idle.Wait()
 	}
 	sn.txn.Discard()
@@ -155,7 +161,14 @@ func (s *Store) readTxn() (*badger.Txn, error) {
 // written. The transaction then reads its own version, so the wait covers
 // only its start.
 func (s *Store) beginRead() *badger.Txn {
-	s.gate.RLock()
+	// Only a hooked read tries the lock first, so a read with no hook takes
+	// gate exactly as RLock alone does.
+	if hook := s.onReadBlocked; hook == nil {
+		s.gate.RLock()
+	} else if !s.gate.TryRLock() {
+		hook()
+		s.gate.RLock()
+	}
 	defer s.gate.RUnlock()
 	return s.db.NewTransaction(false)
 }
@@ -168,19 +181,30 @@ func (s *Store) update(fn func(txn *badger.Txn) error) error {
 		if err := checkBootstrapComplete(txn); err != nil {
 			return err
 		}
+		lt, err := s.beginLate(txn)
+		if err != nil {
+			return err
+		}
+		defer lateTxns.Delete(txn)
 		pt, err := s.beginPower(txn)
 		if err != nil {
 			return err
 		}
 		if pt == nil {
-			return fn(txn)
+			if err := fn(txn); err != nil {
+				return err
+			}
+			return lt.finish(txn)
 		}
 		powerTxns.Store(txn, pt)
 		defer powerTxns.Delete(txn)
 		if err := fn(txn); err != nil {
 			return err
 		}
-		return pt.finish(txn)
+		if err := pt.finish(txn); err != nil {
+			return err
+		}
+		return lt.finish(txn)
 	})
 }
 
@@ -277,6 +301,9 @@ func (s *Store) dropPrefixAlways(prefixes ...[]byte) error {
 			}
 			break
 		}
+	}
+	if err := s.clearPruneCursors(prefixes...); err != nil {
+		return err
 	}
 	return s.db.DropPrefix(prefixes...)
 }

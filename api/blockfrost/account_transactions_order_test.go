@@ -38,7 +38,7 @@ func TestNodeAdapterAccountTransactionsOrderAddressesByFirstSeen(t *testing.T) {
 	t.Parallel()
 	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
 		cardano.EmbeddedConfigFS,
-		cardano.EmbeddedConfigPath("mainnet"),
+		cardano.EmbeddedConfigPath("preview"),
 	)
 	require.NoError(t, err)
 	adapter, raw, _ := newDBBackedAdapter(t, nodeConfig)
@@ -168,7 +168,7 @@ func TestNodeAdapterAccountTransactionsKeepKeyAndScriptCredentialsApart(t *testi
 	t.Parallel()
 	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
 		cardano.EmbeddedConfigFS,
-		cardano.EmbeddedConfigPath("mainnet"),
+		cardano.EmbeddedConfigPath("preview"),
 	)
 	require.NoError(t, err)
 	adapter, raw, _ := newDBBackedAdapter(t, nodeConfig)

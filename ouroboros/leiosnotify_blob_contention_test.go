@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	databaseTypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -96,7 +97,7 @@ func TestLeiosAnnouncementBlobReadDoesNotBlockOtherAnnouncements(
 	go func() { slow <- record(42, 0xa1, true) }()
 	select {
 	case <-store.started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("announcement never reached the blob store")
 	}
 
@@ -105,7 +106,7 @@ func TestLeiosAnnouncementBlobReadDoesNotBlockOtherAnnouncements(
 	select {
 	case err := <-fast:
 		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("announcement admission stalled behind a blob read")
 	}
 

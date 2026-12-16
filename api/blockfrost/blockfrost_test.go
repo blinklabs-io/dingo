@@ -2575,24 +2575,31 @@ func TestHandleTransaction(t *testing.T) {
 	assert.Equal(t, "200", *resp.InvalidHereafter)
 }
 
+// A /txs/{hash} value that is not 64 hex digits names no transaction.
 func TestHandleTransactionInvalidHash(t *testing.T) {
 	t.Parallel()
 
-	b := newTestBlockfrost(&mockNode{})
-	req := httptest.NewRequest(
-		http.MethodGet,
-		"/api/v0/txs/not-a-hash",
-		nil,
-	)
-	req.SetPathValue("hash", "not-a-hash")
-	w := httptest.NewRecorder()
-	b.handleTransaction(w, req)
-
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp ErrorResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.Equal(t, "Invalid transaction hash.", resp.Message)
+	const notFound = `{"status_code":404,"error":"Not Found","message":"The requested component has not been found."}`
+	zeros := strings.Repeat("0", 64)
+	for _, hash := range []string{
+		"not-a-hash",
+		zeros[:63],
+		zeros + "0",
+		"zz" + zeros[2:],
+	} {
+		for _, suffix := range []string{
+			"", "/utxos", "/cbor", "/metadata", "/metadata/cbor",
+			"/redeemers", "/required_signers", "/withdrawals",
+		} {
+			path := "/api/v0/txs/" + hash + suffix
+			t.Run(path, func(t *testing.T) {
+				t.Parallel()
+				w := serve(t, &mockNode{}, path)
+				assert.Equal(t, http.StatusNotFound, w.Code)
+				assert.JSONEq(t, notFound, w.Body.String())
+			})
+		}
+	}
 }
 
 func TestHandleTransactionNotFound(t *testing.T) {
@@ -2681,12 +2688,59 @@ func TestHandleTransactionSubmitErrors(t *testing.T) {
 		wantMessage string
 	}{
 		{
-			name:        "unsupported content type",
+			name:        "no content type",
+			body:        "invalid CBOR",
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantError:   "Unsupported Media Type",
+			wantMessage: "Unsupported Media Type",
+		},
+		{
+			name:        "text/plain names the type",
+			contentType: "text/plain",
+			body:        "invalid CBOR",
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantError:   "Unsupported Media Type",
+			wantMessage: "Unsupported Media Type: text/plain",
+		},
+		{
+			name:        "named type is the bare lower-case media type",
+			contentType: "Text/Plain; charset=utf-8",
+			body:        "invalid CBOR",
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantError:   "Unsupported Media Type",
+			wantMessage: "Unsupported Media Type: text/plain",
+		},
+		{
+			name:        "application/json names the type",
 			contentType: "application/json",
 			body:        "\x84\x00",
 			wantStatus:  http.StatusUnsupportedMediaType,
 			wantError:   "Unsupported Media Type",
-			wantMessage: "Content-Type must be application/cbor.",
+			wantMessage: "Unsupported Media Type: application/json",
+		},
+		{
+			name:        "multipart/form-data names the type",
+			contentType: "multipart/form-data",
+			body:        "invalid CBOR",
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantError:   "Unsupported Media Type",
+			wantMessage: "Unsupported Media Type: multipart/form-data",
+		},
+		{
+			name:        "application/octet-stream",
+			contentType: "application/octet-stream",
+			body:        "invalid CBOR",
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantError:   "Unsupported Media Type",
+			wantMessage: "Unsupported Media Type",
+		},
+		{
+			name:        "unparseable content type",
+			contentType: "garbage",
+			body:        "invalid CBOR",
+			wantStatus:  http.StatusUnsupportedMediaType,
+			wantError:   "Unsupported Media Type",
+			wantMessage: "Unsupported Media Type",
 		},
 		{
 			name:        "empty body",
@@ -3514,20 +3568,52 @@ func TestHandleMetadataTransactionsInvalidLabel(t *testing.T) {
 	t.Parallel()
 
 	b := newTestBlockfrost(&mockNode{})
-	req := httptest.NewRequest(
-		http.MethodGet,
-		"/api/v0/metadata/txs/labels/not-a-number",
-		nil,
-	)
-	req.SetPathValue("label", "not-a-number")
-	w := httptest.NewRecorder()
-	b.handleMetadataTransactions(w, req)
+	for _, tc := range []struct {
+		label   string
+		status  int
+		message string
+	}{
+		// An integer written other than in decimal digits names nothing.
+		{"+5", http.StatusNotFound, "The requested component has not been found."},
+		{"-0", http.StatusNotFound, "The requested component has not been found."},
+		{"0x10", http.StatusNotFound, "The requested component has not been found."},
+		{"0X10", http.StatusNotFound, "The requested component has not been found."},
+		{"0o20", http.StatusNotFound, "The requested component has not been found."},
+		{"0b10000", http.StatusNotFound, "The requested component has not been found."},
+		// Not an integer, negative, or out of range.
+		{"not-a-number", http.StatusBadRequest, "Missing, out of range or malformed label."},
+		{"1.5", http.StatusBadRequest, "Missing, out of range or malformed label."},
+		{"1e3", http.StatusBadRequest, "Missing, out of range or malformed label."},
+		{"-1", http.StatusBadRequest, "Missing, out of range or malformed label."},
+		{"0x", http.StatusBadRequest, "Missing, out of range or malformed label."},
+		{"0x8000000000000000", http.StatusBadRequest, "Missing, out of range or malformed label."},
+		{"18446744073709551616", http.StatusBadRequest, "Missing, out of range or malformed label."},
+	} {
+		for _, handler := range []struct {
+			suffix string
+			serve  http.HandlerFunc
+		}{
+			{"", b.handleMetadataTransactions},
+			{"/cbor", b.handleMetadataTransactionsCBOR},
+		} {
+			t.Run(tc.label+handler.suffix, func(t *testing.T) {
+				t.Parallel()
+				req := httptest.NewRequest(
+					http.MethodGet,
+					"/api/v0/metadata/txs/labels/"+tc.label+handler.suffix,
+					nil,
+				)
+				req.SetPathValue("label", tc.label)
+				w := httptest.NewRecorder()
+				handler.serve(w, req)
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var resp ErrorResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.Equal(t, "Missing, out of range or malformed label.", resp.Message)
+				assert.Equal(t, tc.status, w.Code)
+				var resp ErrorResponse
+				require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+				assert.Equal(t, tc.message, resp.Message)
+			})
+		}
+	}
 }
 
 func TestHandleAddressTransactionsRange(t *testing.T) {

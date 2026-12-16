@@ -505,6 +505,15 @@ func getBlobContext(
 	return value, nil
 }
 
+// ErrCanonicalBlockRemoved reports that a canonical index key the iterator
+// scanned into its batch was gone when its value was read. The scan
+// enumerated the key, so the entry existed: a rollback removed the block
+// between the scan and the read. It is not corruption, and a fresh iterator
+// no longer lists the key.
+var ErrCanonicalBlockRemoved = errors.New(
+	"canonical block index entry removed during iteration",
+)
+
 // fetchCanonicalBlock reads and validates one canonical index value when its
 // block is requested, then reads the body in the same transaction. Keeping
 // value reads out of fetchBatch prevents a remote store from issuing a full
@@ -530,6 +539,12 @@ func (it *BlobBlockIterator) fetchCanonicalBlock(
 	blockKey, err := getBlobContext(
 		ctx, store, txn, entry.key, int64(types.BlockBlobKeySize),
 	)
+	if errors.Is(err, types.ErrBlobKeyNotFound) {
+		return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+			"reading canonical block index %d: %w: %w",
+			entry.index, ErrCanonicalBlockRemoved, err,
+		)
+	}
 	if err != nil {
 		return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
 			"reading canonical block index %d: %w", entry.index, err,

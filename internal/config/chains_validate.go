@@ -604,6 +604,27 @@ func snapshotCloudDestinationKey(
 	}, "\x00"), true, nil
 }
 
+// snapshotCloudDestinationsOverlap reports whether two keys from
+// snapshotCloudDestinationKey name the same bucket and one object prefix
+// equals or contains the other on a path-segment boundary. Deleting a
+// snapshot removes every object beneath its prefix, so a nested destination
+// would lose its objects with the containing one.
+func snapshotCloudDestinationsOverlap(a, b string) bool {
+	aParts := strings.SplitN(a, "\x00", 3)
+	bParts := strings.SplitN(b, "\x00", 3)
+	if len(aParts) != 3 || len(bParts) != 3 ||
+		aParts[0] != bParts[0] || aParts[1] != bParts[1] {
+		return false
+	}
+	aPath := aParts[2]
+	bPath := bParts[2]
+	if aPath == bPath || aPath == "" || bPath == "" {
+		return true
+	}
+	return strings.HasPrefix(aPath, bPath+"/") ||
+		strings.HasPrefix(bPath, aPath+"/")
+}
+
 func chainNetworkIdentity(cfg *Config) string {
 	if cfg.NetworkMagic != 0 {
 		return "magic:" + strconv.FormatUint(uint64(cfg.NetworkMagic), 10)
@@ -653,7 +674,11 @@ func ValidateChainResources(
 		remoteBlobDestination
 	}
 	blobOwners := make([]blobOwner, 0, len(chains))
-	snapshotCloudOwners := make(map[string]string)
+	type snapshotOwner struct {
+		chain string
+		key   string
+	}
+	var snapshotCloudOwners []snapshotOwner
 	producerOwners := make(map[string]struct {
 		chain   string
 		setting string
@@ -800,15 +825,24 @@ func ValidateChainResources(
 			(chain.Config.BarkPort > 0 &&
 				chain.Config.DatabaseLifecycle.SnapshotDir != "")
 		if configured && uploads {
-			if owner, exists := snapshotCloudOwners[snapshotDestination]; exists &&
-				owner != chain.Name {
+			for _, owner := range snapshotCloudOwners {
+				if owner.chain == chain.Name ||
+					!snapshotCloudDestinationsOverlap(
+						owner.key,
+						snapshotDestination,
+					) {
+					continue
+				}
 				return fmt.Errorf(
-					"chains %q and %q use the same snapshot cloud destination",
-					owner,
+					"chains %q and %q use overlapping snapshot cloud destinations",
+					owner.chain,
 					chain.Name,
 				)
 			}
-			snapshotCloudOwners[snapshotDestination] = chain.Name
+			snapshotCloudOwners = append(snapshotCloudOwners, snapshotOwner{
+				chain: chain.Name,
+				key:   snapshotDestination,
+			})
 		}
 		for i, pool := range chainProducerPools(chain.Config) {
 			for _, identity := range []struct {

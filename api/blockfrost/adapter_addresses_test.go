@@ -375,7 +375,7 @@ func TestNodeAdapterAddressExtended(t *testing.T) {
 	coin := []byte("coin")
 	plain := []byte("plain")
 
-	// The NFT's initial mint transaction carries CIP-25 metadata.
+	// The NFT's mint transaction carries CIP-25 metadata.
 	metadata, err := cbor.Encode(map[uint64]any{
 		721: map[string]any{
 			policyHex: map[string]any{"nft": map[string]any{"name": "NFT"}},
@@ -386,6 +386,7 @@ func TestNodeAdapterAddressExtended(t *testing.T) {
 		Hash: fill32(0x21), Slot: 5, Valid: true, Metadata: metadata,
 	}
 	insertAdapterTransaction(t, raw, mint)
+	insertCIP25LabelRow(t, raw, mint)
 	_, err = raw.Exec(`
 INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
 VALUES (?, ?, ?, ?, 5, '1', 0)`, mint.Hash, policy, nft, []byte("fp"))
@@ -641,9 +642,9 @@ func TestNodeAdapterAddressStopsOnCancelledContext(t *testing.T) {
 	require.Equal(t, "4000000", info.Amount[0].Quantity)
 }
 
-// Batches smaller than the UTxO set must give the totals one unbounded read
-// would, including sums past the int64 range and the (policy id, name)
-// asset order, and must not count outputs at sibling address forms.
+// Batching must preserve exact totals and (policy ID, name) order. A full
+// address excludes sibling addresses, while addr_vkh includes all addresses
+// that share its payment credential.
 func TestNodeAdapterAddressBatchedBalanceIsExact(t *testing.T) {
 	t.Parallel()
 	adapter, raw, db := newDBBackedAdapter(t)
@@ -681,6 +682,12 @@ func TestNodeAdapterAddressBatchedBalanceIsExact(t *testing.T) {
 			Quantity: "18446744073709551616",
 		},
 	}, got.Amount)
+
+	cred := testBech32(t, "addr_vkh", addr.PaymentKeyHash().Bytes())
+	byCred, err := adapter.Address(t.Context(), cred)
+	require.NoError(t, err)
+	require.Equal(t, "19000000", byCred.Amount[0].Quantity)
+	require.Equal(t, got.Amount[1:], byCred.Amount[1:])
 }
 
 func TestNodeAdapterAddressReadBudget(t *testing.T) {

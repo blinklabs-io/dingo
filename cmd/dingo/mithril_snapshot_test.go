@@ -230,12 +230,13 @@ func TestServeMithrilServesSnapshotsUntilCancelled(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- serveMithril(ctx, srv, ln, false, "", "") }()
 
+	client := testutil.NewHTTPClient(t)
 	req, err := http.NewRequestWithContext(
 		t.Context(), http.MethodGet,
 		"http://"+ln.Addr().String()+"/artifact/cardano-database", nil,
 	)
 	require.NoError(t, err)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, resp.Body.Close())
@@ -255,7 +256,7 @@ func TestServeMithrilServesSnapshotsUntilCancelled(t *testing.T) {
 		"http://"+ln.Addr().String()+"/artifact/cardano-database", nil,
 	)
 	require.NoError(t, err)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err == nil {
 		_ = resp.Body.Close()
 	}

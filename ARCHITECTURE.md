@@ -152,11 +152,13 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
-A test network that explicitly starts Shelley at epoch zero seeds its initial
-Set/Go snapshots from genesis staking. This applies independently of the runtime
-mode; version-triggered networks retain an empty bootstrap Go snapshot. The
-stake-snapshot query reads the stored genesis Mark for these seeded positions
-until normal snapshot rotation replaces them.
+A test network that explicitly starts Shelley at epoch zero in Conway or later
+seeds its initial Set/Go snapshots from genesis staking. The first reward rounds
+read them, and the stake-snapshot query reports the stored genesis Mark for
+those positions until normal snapshot rotation replaces them. This applies
+independently of the runtime mode. Version-triggered networks and those that
+start before Conway keep empty bootstrap Set/Go snapshots, so their first reward
+rounds pay nothing.
 
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
@@ -536,7 +538,14 @@ state rather than infer success from a directory's presence.
 Mithril bootstrap authenticates an imported ledger state and establishes a
 trust boundary. Imported state must be complete for the supported era before
 network execution continues. A partially imported set is marked and cannot
-be served as a completed ledger state.
+be served as a completed ledger state. When the snapshot's ledger state
+cannot be imported because its era is before Conway, a fresh
+bootstrap rebuilds the ledger by replaying the snapshot's certified immutable
+files, as an ImmutableDB load does. The replay reads those files through the
+bootstrap's vetted directory handle, checked against their certified digests,
+and its tip must match the certified slot and hash, or the bootstrap fails and
+stays resumable. That ledger trusts no snapshot state, so no trust boundary is
+recorded.
 
 Certified stream catch-up and manual loading reuse the ledger's execution
 engine. External ingest pauses normal application and checks the expected
@@ -719,7 +728,12 @@ in-flight requests and releases the session.
 
 Dingo implements upstream API contracts. Client-facing APIs support anonymous
 requests over plaintext HTTP and retain their wildcard/all-interface binding
-behavior. TLS remains optional.
+behavior. TLS remains optional. An operator may pin client certificates for
+Bark's database or lifecycle service, which control the node: a service with
+a non-empty fingerprint list then requires mutual TLS with one of those
+certificates, and the Bark listener serves TLS. With no fingerprint set, the
+default, both services accept anonymous callers, as ArchiveService and
+EventService always do.
 
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.
