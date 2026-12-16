@@ -414,14 +414,14 @@ func TestLeiosAnnouncementOCINStalenessUsesImmutableTip(t *testing.T) {
 			want:      LeiosAnnouncementFreshOCIN,
 		},
 		{
-			name: "unknown issuer is stale",
+			name: "issuer with no immutable counter has baseline zero",
 			issuer: func() lcommon.IssuerVkey {
 				var unknown lcommon.IssuerVkey
 				unknown[0] = 0xB2
 				return unknown
 			}(),
 			candidate: 0,
-			want:      LeiosAnnouncementStaleOCIN,
+			want:      LeiosAnnouncementFreshOCIN,
 		},
 	}
 	for _, tt := range tests {
@@ -435,7 +435,7 @@ func TestLeiosAnnouncementOCINStalenessUsesImmutableTip(t *testing.T) {
 	}
 }
 
-func TestLeiosAnnouncementOCINStalenessTreatsPreKChainAsOrigin(
+func TestLeiosAnnouncementOCINStalenessPreKChainHasZeroBaseline(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -466,7 +466,7 @@ func TestLeiosAnnouncementOCINStalenessTreatsPreKChainAsOrigin(
 		leiosOCINHeader(issuer, 0),
 	)
 	require.NoError(t, err)
-	require.Equal(t, LeiosAnnouncementStaleOCIN, got)
+	require.Equal(t, LeiosAnnouncementFreshOCIN, got)
 }
 
 func TestValidateLeiosAnnouncementHeaderRunsCryptoBeforeOCINClassification(
