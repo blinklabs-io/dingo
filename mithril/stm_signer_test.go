@@ -157,6 +157,9 @@ func TestValidateSTMParameters(t *testing.T) {
 		K: 1, M: MaxSTMLotteryCount + 1, PhiF: 1,
 	}), "maximum")
 	require.ErrorContains(t, validateSTMParameters(ProtocolParameters{
+		K: 3, M: 2, PhiF: 1,
+	}), "K=3 > M=2")
+	require.ErrorContains(t, validateSTMParameters(ProtocolParameters{
 		K: 1, M: 1, PhiF: math.NaN(),
 	}), "phi_f")
 }

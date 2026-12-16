@@ -30,7 +30,8 @@ import (
 // registered its STM verification key: the operational certificate is signed
 // by a cold key that hashes to the pool ID, and the certificate's KES key
 // signed the verification key and its proof of possession at the published
-// KES period. It returns the pool's key hash.
+// KES period, and the proof of possession is valid for the key. It returns
+// the pool's key hash.
 //
 // An aggregator publishes the signers whose keys make up the next epoch's
 // aggregate verification key. A signer that trusted the list unverified could
@@ -75,6 +76,11 @@ func VerifySignerRegistration(
 	if len(vk.VK) != stmVerificationKeyBytes ||
 		len(vk.Pop) != stmVerificationKeyBytes {
 		return none, errors.New("verification key or its proof has the wrong length")
+	}
+	// A key whose holder cannot prove possession would let a rogue key
+	// cancel honest keys out of the next aggregate verification key.
+	if err := verifySTMProofOfPossession(vk.VK, vk.Pop); err != nil {
+		return none, fmt.Errorf("verification key proof of possession: %w", err)
 	}
 	message := append(append([]byte(nil), vk.VK...), vk.Pop...)
 	if !kes.VerifySignedKES(

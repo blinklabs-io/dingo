@@ -17,8 +17,11 @@ package dingo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -137,4 +140,47 @@ func TestNodeServicesStopWithTheLiveLifecycleQuiesce(t *testing.T) {
 	_, err = n.startNodeServices(t.Context(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, service.starts)
+}
+
+type fakeElectingStake struct {
+	epochs []models.Epoch
+	stake  map[uint64]uint64
+}
+
+func (f fakeElectingStake) GetEpochs() ([]models.Epoch, error) {
+	return f.epochs, nil
+}
+
+func (f fakeElectingStake) ElectingPoolStake(
+	slot uint64,
+	_ lcommon.PoolKeyHash,
+) (uint64, error) {
+	stake, ok := f.stake[slot]
+	if !ok {
+		return 0, fmt.Errorf("no distribution elects slot %d", slot)
+	}
+	return stake, nil
+}
+
+// A pool's stake in an epoch is the distribution electing that epoch's first
+// slot, not the one electing any other epoch.
+func TestLedgerPoolStakesReadsTheEpochsElectingDistribution(t *testing.T) {
+	t.Parallel()
+	reader := fakeElectingStake{
+		epochs: []models.Epoch{
+			{EpochId: 10, StartSlot: 1000},
+			{EpochId: 11, StartSlot: 2000},
+			{EpochId: 12, StartSlot: 3000},
+		},
+		stake: map[uint64]uint64{1000: 1, 2000: 2, 3000: 3},
+	}
+	stakes := ledgerPoolStakes(reader)
+	pools := []lcommon.PoolKeyHash{{1}, {2}}
+
+	got, err := stakes(11, pools)
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{2, 2}, got)
+
+	_, err = stakes(13, pools)
+	require.ErrorContains(t, err, "epoch 13 is not in the ledger")
 }

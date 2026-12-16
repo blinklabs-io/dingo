@@ -163,6 +163,12 @@ func NewAggregator(
 		return nil, errors.New(
 			"aggregator parameters k and m must be positive and k must not exceed m",
 		)
+	case cfg.Parameters.M > MaxSTMLotteryCount:
+		return nil, fmt.Errorf(
+			"aggregator parameter m=%d exceeds the maximum %d",
+			cfg.Parameters.M,
+			MaxSTMLotteryCount,
+		)
 	case !(cfg.Parameters.PhiF > 0 && cfg.Parameters.PhiF <= 1):
 		return nil, fmt.Errorf(
 			"aggregator parameter phi_f=%v must be in (0, 1]",

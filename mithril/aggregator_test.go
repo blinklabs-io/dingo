@@ -897,6 +897,9 @@ func TestNewAggregatorValidatesConfig(t *testing.T) {
 		"k greater than m": func(c *AggregatorConfig) {
 			c.Parameters.K = c.Parameters.M + 1
 		},
+		"m above the lottery maximum": func(c *AggregatorConfig) {
+			c.Parameters.M = MaxSTMLotteryCount + 1
+		},
 		"bad phi":  func(c *AggregatorConfig) { c.Parameters.PhiF = 1.5 },
 		"no store": func(c *AggregatorConfig) { c.Store = nil },
 		"no stake distribution": func(c *AggregatorConfig) {

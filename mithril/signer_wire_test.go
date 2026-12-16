@@ -15,8 +15,12 @@
 package mithril
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/kes"
@@ -169,4 +173,60 @@ func TestVerifySignerRegistrationRejectsUnboundKeys(t *testing.T) {
 	otherPeriod.KESPeriod++
 	_, err = VerifySignerRegistration(otherPeriod)
 	require.ErrorContains(t, err, "KES signature")
+}
+
+// boundRegistration builds a registration a pool's signer would publish for
+// vk: a fresh cold key and KES key, the operational certificate binding them,
+// and a KES signature at period 0 over the key and its proof.
+func boundRegistration(t *testing.T, vk *STMVerificationKey) AggregatorSigner {
+	t.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	_, err := rand.Read(seed)
+	require.NoError(t, err)
+	coldKey := ed25519.NewKeyFromSeed(seed)
+	coldVKey := []byte(coldKey.Public().(ed25519.PublicKey))
+	kesSecret, kesVKey, err := kes.KeyGen(kes.CardanoKesDepth, seed)
+	require.NoError(t, err)
+	signable := binary.BigEndian.AppendUint64(
+		binary.BigEndian.AppendUint64(slices.Clone(kesVKey), 0),
+		0,
+	)
+	opCert, err := EncodeOperationalCertificate(
+		kesVKey, 0, 0, ed25519.Sign(coldKey, signable), coldVKey,
+	)
+	require.NoError(t, err)
+	encodedVK, err := vk.Encode()
+	require.NoError(t, err)
+	rawSignature, err := kes.Sign(kesSecret, 0, vk.Bytes())
+	require.NoError(t, err)
+	signature, err := EncodeKESSignature(rawSignature)
+	require.NoError(t, err)
+	return AggregatorSigner{
+		PartyID: lcommon.PoolId(
+			lcommon.Blake2b224Hash(coldVKey),
+		).String(),
+		VerificationKey:          encodedVK,
+		VerificationKeySignature: signature,
+		OperationalCertificate:   opCert,
+	}
+}
+
+// A pool can KES-sign a verification key whose proof of possession belongs to
+// another key; the binding holds, but the key must still be refused.
+func TestVerifySignerRegistrationRejectsForeignProofOfPossession(t *testing.T) {
+	t.Parallel()
+	newVK := func() *STMVerificationKey {
+		key, err := NewSTMSigningKey()
+		require.NoError(t, err)
+		vk, err := key.VerificationKey()
+		require.NoError(t, err)
+		return vk
+	}
+	honest := newVK()
+	_, err := VerifySignerRegistration(boundRegistration(t, honest))
+	require.NoError(t, err)
+
+	forged := &STMVerificationKey{VK: honest.VK, PoP: newVK().PoP}
+	_, err = VerifySignerRegistration(boundRegistration(t, forged))
+	require.ErrorContains(t, err, "proof of possession")
 }

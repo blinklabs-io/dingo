@@ -736,6 +736,13 @@ func validateSTMParameters(params ProtocolParameters) error {
 	if params.M == 0 {
 		return errors.New("invalid protocol parameter M=0")
 	}
+	if params.K > params.M {
+		return fmt.Errorf(
+			"invalid protocol parameters K=%d > M=%d",
+			params.K,
+			params.M,
+		)
+	}
 	if params.M > MaxSTMLotteryCount {
 		return fmt.Errorf(
 			"invalid protocol parameter M=%d (maximum %d)",

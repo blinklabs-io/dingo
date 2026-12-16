@@ -2865,6 +2865,83 @@ func TestValidateMithrilSigner(t *testing.T) {
 				c.ShelleyKESKey = "/other/kes.skey"
 			},
 		},
+		{
+			name: "key path is a directory",
+			modify: func(c *Config) {
+				c.Mithril.Signer.ColdVKey = dir
+			},
+			wantErr: "invalid mithril.signer.coldVkey",
+		},
+		{
+			name: "bootstrap aggregator used by the signer must use https",
+			modify: func(c *Config) {
+				c.Mithril.AggregatorURL = "http://aggregator.example"
+			},
+			wantErr: "invalid mithril.aggregatorUrl: must use https",
+		},
+		{
+			name: "bootstrap aggregator used by the signer rejects a query",
+			modify: func(c *Config) {
+				c.Mithril.AggregatorURL = "https://aggregator.example?x=1"
+			},
+			wantErr: "invalid mithril.aggregatorUrl: must not include",
+		},
+		{
+			name: "signer endpoint takes precedence over bootstrap aggregator",
+			modify: func(c *Config) {
+				c.Mithril.AggregatorURL = "http://aggregator.example"
+				c.Mithril.Signer.AggregatorEndpoint = "https://aggregator.example"
+			},
+		},
+		{
+			name: "block producer pools include the signer's pool",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{
+					{
+						ShelleyVRFKey:                 "vrf1.skey",
+						ShelleyKESKey:                 "/other/kes.skey",
+						ShelleyOperationalCertificate: "/other/op.cert",
+					},
+					{
+						ShelleyVRFKey:                 "vrf2.skey",
+						ShelleyKESKey:                 kesKey,
+						ShelleyOperationalCertificate: opCert,
+					},
+				}
+			},
+		},
+		{
+			name: "block producer pools without the signer's pool",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{{
+					ShelleyVRFKey:                 "vrf1.skey",
+					ShelleyKESKey:                 "/other/kes.skey",
+					ShelleyOperationalCertificate: "/other/op.cert",
+				}}
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "signer key and certificate from two different pools",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{
+					{
+						ShelleyVRFKey:                 "vrf1.skey",
+						ShelleyKESKey:                 kesKey,
+						ShelleyOperationalCertificate: "/other/op.cert",
+					},
+					{
+						ShelleyVRFKey:                 "vrf2.skey",
+						ShelleyKESKey:                 "/other/kes.skey",
+						ShelleyOperationalCertificate: opCert,
+					},
+				}
+			},
+			wantErr: "one block producer pool",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2888,4 +2965,23 @@ func TestSameFilePathResolvesRelativePaths(t *testing.T) {
 	cwd, err := os.Getwd()
 	require.NoError(t, err)
 	require.True(t, sameFilePath("validate.go", filepath.Join(cwd, "validate.go")))
+}
+
+// Only a serving node runs the signer, so a one-shot command sharing the
+// configuration does not fail on signer settings it never loads.
+func TestValidateMithrilSignerOnlyWhenServing(t *testing.T) {
+	t.Parallel()
+	cfg := validTestConfig()
+	cfg.Mithril.Signer = MithrilSignerConfig{Enabled: true}
+	require.ErrorContains(
+		t,
+		cfg.validate(RunModeServe, minUnprivilegedPort),
+		"mithril.signer enabled but missing required settings",
+	)
+	cfg = validTestConfig()
+	cfg.Mithril.Signer = MithrilSignerConfig{Enabled: true}
+	err := cfg.validate(RunModeMithril, minUnprivilegedPort)
+	if err != nil {
+		assert.NotContains(t, err.Error(), "mithril.signer")
+	}
 }

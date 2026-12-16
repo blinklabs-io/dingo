@@ -297,7 +297,7 @@ func (m *epochMark) mark(epoch uint64) { m.epoch, m.set = epoch, true }
 // loadOrCreateSTMKey reads the hex-encoded STM signing key at path, creating
 // it with owner-only permissions when absent.
 func loadOrCreateSTMKey(path string) (*mithril.STMSigningKey, error) {
-	f, err := os.Open(path) // #nosec G304 -- operator-configured key path
+	f, err := keystore.OpenRegularFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return createSTMKey(path)

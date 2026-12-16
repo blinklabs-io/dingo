@@ -1519,7 +1519,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.Mithril.DownloadMaxBytes,
 		))
 	}
-	if c.Mithril.Signer.Enabled {
+	// Only a serving node runs the signer; one-shot commands sharing the
+	// configuration never load its settings.
+	if c.Mithril.Signer.Enabled && effectiveMode.RequiresListeners() {
 		errs = append(errs, c.validateMithrilSigner()...)
 	}
 
@@ -1980,55 +1982,74 @@ func (c *Config) validateMithrilSigner() []error {
 		if setting.value == "" {
 			continue
 		}
-		if _, err := os.Stat(setting.value); err != nil {
+		info, err := os.Stat(setting.value)
+		switch {
+		case err != nil:
 			errs = append(errs, fmt.Errorf(
 				"invalid mithril.signer.%s: %w", setting.name, err,
 			))
+		case !info.Mode().IsRegular():
+			errs = append(errs, fmt.Errorf(
+				"invalid mithril.signer.%s: %q is not a regular file",
+				setting.name, setting.value,
+			))
 		}
 	}
-	if endpoint := signer.AggregatorEndpoint; endpoint != "" {
+	// The signer falls back to the bootstrap aggregator, so that URL meets
+	// the signer's rules too when it is the one used.
+	setting := "mithril.signer.aggregatorEndpoint"
+	endpoint := signer.AggregatorEndpoint
+	if endpoint == "" {
+		setting = "mithril.aggregatorUrl"
+		endpoint = c.Mithril.AggregatorURL
+	}
+	if endpoint != "" {
 		parsed, err := url.Parse(endpoint)
 		switch {
 		case err != nil || parsed.Hostname() == "":
-			errs = append(errs, errors.New(
-				"invalid mithril.signer.aggregatorEndpoint: "+
-					"must be a URL with a host",
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must be a URL with a host", setting,
 			))
 		case parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" ||
 			parsed.Fragment != "" || strings.Contains(endpoint, "#"):
-			errs = append(errs, errors.New(
-				"invalid mithril.signer.aggregatorEndpoint: "+
-					"must not include userinfo, query, or fragment",
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must not include userinfo, query, or fragment",
+				setting,
 			))
 		case parsed.Scheme != "https" &&
 			(parsed.Scheme != "http" || !c.Mithril.AllowInsecureHTTP):
-			errs = append(errs, errors.New(
-				"invalid mithril.signer.aggregatorEndpoint: "+
-					"must use https unless mithril.allowInsecureHttp is set",
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must use https unless "+
+					"mithril.allowInsecureHttp is set",
+				setting,
 			))
 		}
 	}
-	if c.BlockProducer {
-		for _, shared := range []struct{ name, signer, producer string }{
-			{"kesKey", signer.KESKey, c.ShelleyKESKey},
-			{
-				"operationalCert",
-				signer.OperationalCert,
-				c.ShelleyOperationalCertificate,
-			},
-		} {
-			// An unset producer path is reported by the block producer's
-			// own validation, and a KES agent keeps its key off disk.
-			if shared.signer == "" || shared.producer == "" {
-				continue
-			}
-			if !sameFilePath(shared.signer, shared.producer) {
-				errs = append(errs, fmt.Errorf(
-					"mithril.signer.%s %q must match the block producer's %q",
-					shared.name, shared.signer, shared.producer,
-				))
-			}
+	// The signer evolves the KES key it shares with the block producer, so it
+	// must use the key and certificate of one pool the node forges for. An
+	// agent-backed pool keeps its key off disk and cannot be shared; a pool
+	// missing its paths is reported by the block producer's own validation.
+	var onDisk, matched bool
+	for _, pool := range chainProducerPools(c) {
+		if pool.ShelleyKESKey == "" || pool.ShelleyOperationalCertificate == "" {
+			continue
 		}
+		onDisk = true
+		if sameFilePath(signer.KESKey, pool.ShelleyKESKey) &&
+			sameFilePath(
+				signer.OperationalCert,
+				pool.ShelleyOperationalCertificate,
+			) {
+			matched = true
+		}
+	}
+	if onDisk && !matched && signer.KESKey != "" &&
+		signer.OperationalCert != "" {
+		errs = append(errs, errors.New(
+			"mithril.signer.kesKey and mithril.signer.operationalCert must "+
+				"be the shelleyKesKey and shelleyOperationalCertificate of "+
+				"one block producer pool",
+		))
 	}
 	return errs
 }

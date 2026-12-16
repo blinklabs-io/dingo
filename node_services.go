@@ -22,7 +22,6 @@ import (
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -50,7 +49,7 @@ type NodeServiceEnv struct {
 }
 
 // NodeService is a component that runs for the lifetime of the node. It
-// starts after every built-in component, so a failure stops the node, and its
+// starts after the block producer, so a failure stops the node, and its
 // stop function runs first at shutdown. It is supplied from outside this
 // package because the component's own package depends on it.
 //
@@ -114,10 +113,16 @@ func (n *Node) stopNodeServices() {
 	}
 }
 
+// electingStakeReader is the part of the ledger state ledgerPoolStakes reads.
+type electingStakeReader interface {
+	GetEpochs() ([]models.Epoch, error)
+	ElectingPoolStake(slot uint64, pool lcommon.PoolKeyHash) (uint64, error)
+}
+
 // ledgerPoolStakes reads pools' leader-election stake in an epoch from the
 // stake snapshot that elects that epoch's leaders.
 func ledgerPoolStakes(
-	ls *ledger.LedgerState,
+	ls electingStakeReader,
 ) func(uint64, []lcommon.PoolKeyHash) ([]uint64, error) {
 	return func(epoch uint64, pools []lcommon.PoolKeyHash) ([]uint64, error) {
 		epochs, err := ls.GetEpochs()

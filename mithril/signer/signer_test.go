@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -394,14 +395,34 @@ func boundSigner(t *testing.T) mithril.AggregatorSigner {
 }
 
 // ledgerStakes answers PoolStakes from the stakes the stub publishes, the
-// agreement an honest aggregator and a synced ledger reach.
+// agreement an honest aggregator and a synced ledger reach. Like a ledger, it
+// answers for an epoch only about the pools registered the epoch before, so a
+// stake read for the wrong epoch fails.
 func (s *stubAggregator) ledgerStakes(
-	_ uint64,
+	epoch uint64,
 	pools []lcommon.PoolKeyHash,
 ) ([]uint64, error) {
+	var registered []mithril.AggregatorSigner
+	switch epoch {
+	case testEpoch - 1:
+		registered = s.current
+	case testEpoch:
+		registered = s.next
+	default:
+		return nil, fmt.Errorf("no stake distribution for epoch %d", epoch)
+	}
 	out := make([]uint64, len(pools))
 	for i, pool := range pools {
-		out[i] = s.stakes[lcommon.PoolId(pool).String()]
+		id := lcommon.PoolId(pool).String()
+		if !slices.ContainsFunc(
+			registered,
+			func(r mithril.AggregatorSigner) bool { return r.PartyID == id },
+		) {
+			return nil, fmt.Errorf(
+				"pool %s has no stake for epoch %d", id, epoch,
+			)
+		}
+		out[i] = s.stakes[id]
 	}
 	return out, nil
 }
@@ -989,8 +1010,11 @@ func TestRoundRefusesStakeTheLedgerDoesNotGive(t *testing.T) {
 			pools []lcommon.PoolKeyHash,
 		) ([]uint64, error) {
 			stakes, err := stub.ledgerStakes(epoch, pools)
+			if err != nil {
+				return nil, err
+			}
 			stakes[len(stakes)-1]--
-			return stakes, err
+			return stakes, nil
 		},
 	})
 	stub = s.stub
@@ -1011,5 +1035,23 @@ func TestRoundRefusesKeyThePoolDidNotRegister(t *testing.T) {
 
 	err := s.round(t.Context())
 	require.ErrorContains(t, err, "KES signature over the verification key")
+	assert.Empty(t, s.stub.signatures)
+}
+
+// A ledger answering with fewer stakes than signers fails the round rather
+// than indexing past the result.
+func TestRoundRefusesShortStakeAnswer(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{
+		ownIsCurrent: true,
+		poolStakes: func(
+			uint64, []lcommon.PoolKeyHash,
+		) ([]uint64, error) {
+			return nil, nil
+		},
+	})
+
+	err := s.round(t.Context())
+	require.ErrorContains(t, err, "ledger returned 0 stakes")
 	assert.Empty(t, s.stub.signatures)
 }

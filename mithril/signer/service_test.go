@@ -262,18 +262,31 @@ func TestNodeRunsTheSigner(t *testing.T) {
 	)
 }
 
-func TestServiceForChainsRunsOnlyEnabledChains(t *testing.T) {
+func TestServiceForChainsRunsEachChainsOwnSigner(t *testing.T) {
 	t.Parallel()
-	disabled := &config.Config{}
+	srv, registrations := registrationAggregator(t)
 	service := ServiceForChains([]config.NamedChainConfig{
-		{Name: "off", Config: disabled},
+		{Name: "off", Config: &config.Config{}},
 		{Name: "missing", Config: nil},
+		{
+			Name:   "on",
+			Config: serviceConfig(newPoolKeys(t, testOpCertStartPeriod), srv.URL),
+		},
 	})
+	slot := func() (uint64, bool, error) { return testSlot, true, nil }
 	for _, name := range []string{"off", "missing", "unknown"} {
-		env := serviceEnv(func() (uint64, bool, error) { return 0, true, nil })
+		env := serviceEnv(slot)
 		env.ChainName = name
 		stop, err := service(t.Context(), env)
 		require.NoError(t, err, name)
 		assert.Nil(t, stop, name)
 	}
+
+	env := serviceEnv(slot)
+	env.ChainName = "on"
+	stop, err := service(t.Context(), env)
+	require.NoError(t, err)
+	require.NotNil(t, stop)
+	defer stop()
+	testutil.RequireReceive(t, registrations, testWait, "registration")
 }

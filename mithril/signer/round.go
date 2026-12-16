@@ -333,6 +333,12 @@ func (s *Signer) closeRegistration(
 			registeredAt, err,
 		)
 	}
+	if len(stakes) != len(pools) {
+		return nil, fmt.Errorf(
+			"ledger returned %d stakes for %d signers registered at epoch %d",
+			len(stakes), len(pools), registeredAt,
+		)
+	}
 	parties := make([]mithril.MithrilStakeDistributionParty, 0, len(signers))
 	for i, signer := range signers {
 		stake, ok := published[signer.PartyID]
