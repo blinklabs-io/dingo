@@ -11248,6 +11248,13 @@ vote power. The snapshot manager supplies the snapshot slot, epoch, and period;
 the historical `Calculator.CalculateStakeDistributionInTxn` path leaves the
 gate off.
 
+The SQL boundary pool-key enumeration reads distinct non-NULL keys from the
+historical active-credential relation before joining output stake. A credential
+without UTxOs still contributes its pool key; pointer stake adds only rows for
+credentials already in that relation. Registration history and pool reaps use
+the same temporal rules as the stake query, while expiry and inactivity remain
+the later stake fetch's responsibility.
+
 These historical, per-credential reads serve a stake distribution at an
 arbitrary slot, and the boundary falls back to them when it has no live
 SNAP-point read. The gated epoch boundary itself, where the tip is the
