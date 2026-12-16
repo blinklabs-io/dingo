@@ -112,6 +112,25 @@ INSERT INTO auth_committee_hot (
 	vote(first, models.VoterTypeDRep, 0, bytes.Repeat([]byte{0x01}, 28), 105)
 	vote(first, models.VoterTypeSPO, 0, bytes.Repeat([]byte{0x02}, 28), 125)
 	vote(dropped, models.VoterTypeCC, 0, bytes.Repeat([]byte{0x03}, 28), 115)
+	// The committee total subtracts the excluded casts, not votes, and a
+	// tombstone is not a cast: recast the DRep vote and then delete it with
+	// a deregistration, and recast the vote on the dropped proposal.
+	recast := func(p *models.GovernanceProposal, voterType uint8, cred []byte, added, slot uint64) {
+		require.NoError(t, store.SetGovernanceVote(&models.GovernanceVote{
+			ProposalID:      p.ID,
+			VoterType:       voterType,
+			VoterCredential: cred,
+			Vote:            models.VoteNo,
+			AddedSlot:       added,
+			VoteUpdatedSlot: &slot,
+		}, nil))
+	}
+	recast(first, models.VoterTypeDRep, bytes.Repeat([]byte{0x01}, 28), 105, 135)
+	_, err = store.DeleteGovernanceVotesForDrep(
+		0, bytes.Repeat([]byte{0x01}, 28), 1, 140, nil,
+	)
+	require.NoError(t, err)
+	recast(dropped, models.VoterTypeCC, bytes.Repeat([]byte{0x03}, 28), 115, 118)
 	// Cast 2 votes under a key credential; a script one of its hash is
 	// authorized.
 	authorize(1, bytes.Repeat([]byte{0x42}, 28), 99)
@@ -170,5 +189,18 @@ INSERT INTO auth_committee_hot (
 				}
 			}
 		}
+	}
+
+	// With no filter at all, the total holds every kind's live casts: the
+	// committee's, both DRep casts but not the tombstone, and the SPO cast,
+	// and none on the dropped proposal.
+	rows, total, err := store.GetGovernanceVotesPage(
+		models.GovernanceVoteFilter{}, 100, 0, "asc", nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, len(all)+3, total)
+	require.Len(t, rows, total)
+	for _, row := range rows {
+		require.NotEqual(t, dropped.ID, row.Vote.ProposalID)
 	}
 }

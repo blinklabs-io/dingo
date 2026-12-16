@@ -27,12 +27,12 @@ func TestDecodeTipRejectsPositionsBeyondInt64(t *testing.T) {
 	tooBig := strconv.FormatUint(math.MaxInt64+1, 10)
 	maxOK := strconv.FormatUint(math.MaxInt64, 10)
 
-	tip, err := decodeTip(maxOK + ":" + maxOK + ":ab")
+	tip, err := DecodeTip(maxOK + ":" + maxOK + ":ab")
 	require.NoError(t, err)
 	require.Equal(t, uint64(math.MaxInt64), tip.BlockNumber)
 
-	_, err = decodeTip("1:" + tooBig + ":ab")
+	_, err = DecodeTip("1:" + tooBig + ":ab")
 	require.Error(t, err, "block number above int64")
-	_, err = decodeTip(tooBig + ":1:ab")
+	_, err = DecodeTip(tooBig + ":1:ab")
 	require.Error(t, err, "slot above int64")
 }

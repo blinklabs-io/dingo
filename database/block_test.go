@@ -670,6 +670,43 @@ func TestRetainedBlockBeforeSlotReturnsExpiredBlockMetadata(t *testing.T) {
 	require.ErrorIs(t, err, types.ErrHistoryExpired)
 }
 
+// TestRetainedBlockByHashAfterHistoryExpiry verifies a block whose body
+// history expiry removed still resolves by hash from its retained metadata
+// and is still reported canonical, while BlockByHash keeps reporting the
+// expiry.
+func TestRetainedBlockByHashAfterHistoryExpiry(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	expired := models.Block{
+		ID: 8, Slot: 200, Hash: bytes.Repeat([]byte{0xac}, 32),
+		PrevHash: bytes.Repeat([]byte{0xbb}, 32), Cbor: []byte{0x80},
+		Number: 8, Type: 6,
+	}
+	require.NoError(t, db.BlockCreate(expired, nil))
+	_, _, err := db.PruneBlock(ctx, expired.Slot, expired.Hash)
+	require.NoError(t, err)
+
+	_, err = BlockByHash(ctx, db, expired.Hash)
+	require.ErrorIs(t, err, types.ErrHistoryExpired,
+		"callers that read the body must still see the expiry")
+
+	got, err := RetainedBlockByHash(ctx, db, expired.Hash)
+	require.NoError(t, err)
+	require.Equal(t, expired.Slot, got.Slot)
+	require.Equal(t, expired.Number, got.Number)
+	require.Equal(t, expired.ID, got.ID)
+	require.Empty(t, got.Cbor)
+
+	canonical, err := IsCanonicalBlock(ctx, db, expired.Hash)
+	require.NoError(t, err)
+	require.True(t, canonical)
+
+	_, err = RetainedBlockByHash(ctx, db, bytes.Repeat([]byte{0xad}, 32))
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+}
+
 // TestRetainedBlockBeforeSlotExpiredWithoutMetadataFails verifies an expired
 // entry whose metadata is missing is an error rather than being skipped as a
 // synthetic blob: skipping it would name an earlier block as the last one.

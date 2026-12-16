@@ -595,6 +595,11 @@ var flagSpecs = []flagSpec{
 		"bark-archive-caller-lookups-per-second",
 		"sustained Bark ArchiveService block lookups per second for one caller address or IPv6 /64 (0 = unlimited)",
 	),
+	intFlag(
+		"BarkMaxRequestBytes",
+		"bark-max-request-bytes",
+		"largest Bark request message in bytes, compressed and decompressed (0 = unlimited)",
+	),
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
@@ -1392,6 +1397,11 @@ var flagSpecs = []flagSpec{
 		"mithril-aggregator-stake-distribution-file",
 		"",
 		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
+	),
+	float64Flag(
+		"Mithril.Server.Aggregator.CloseStakeFraction",
+		"mithril-aggregator-close-stake-fraction",
+		"share of total stake that must be registered before closing the signer set, in (0, 1] (0 means 2/3)",
 	),
 	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",

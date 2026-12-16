@@ -61,7 +61,7 @@ func serveBody(t *testing.T, body string) *KoiosClient {
 		},
 	))
 	t.Cleanup(srv.Close)
-	return newTestKoiosClient(srv.URL)
+	return newTestKoiosClient(t, srv.URL)
 }
 
 // TestGetTxInfosDecodesValuesNestedPastJSONLimit reproduces the preprod

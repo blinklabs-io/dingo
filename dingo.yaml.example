@@ -174,6 +174,11 @@
       # provider: "builtin"
       # config:
         # port: 3000
+        # Largest accepted request body in bytes (transaction submission and
+        # evaluation); larger bodies get 413. The default, 134217728 (128 MiB),
+        # is more than twice the largest legitimate evaluation request. 0 is
+        # unlimited.
+        # maxRequestBodyBytes: 134217728
         # Per-provider override of the shared api.tls default below
         # (uncomment to use). Any field left unset here inherits the
         # corresponding api.tls field; mode: disabled explicitly keeps this
@@ -186,14 +191,28 @@
       # provider: "builtin"
       # config:
         # port: 1442
+        # Largest accepted request body in bytes (pattern changes); larger
+        # bodies are refused. The default is 4194304 (4 MiB), about 29000
+        # patterns. 0 is unlimited.
+        # maxRequestBodyBytes: 4194304
     # mesh:
       # provider: "builtin"
       # config:
         # port: 8080
+        # Largest accepted request body in bytes. The default, 16777216
+        # (16 MiB), is far above the largest legitimate construction request.
+        # 0 is unlimited. Transaction submission is also refused, before the
+        # transaction is decoded, once its body is too large to hold a
+        # transaction within the current maxTxSize.
+        # maxRequestBodyBytes: 16777216
     # utxorpc:
       # provider: "builtin"
       # config:
         # port: 9090
+        # Largest accepted request message in bytes, compressed and
+        # decompressed; larger messages get ResourceExhausted. The default,
+        # 8388608 (8 MiB), holds about 190000 ReadUtxos keys. 0 is unlimited.
+        # maxRequestBody: 8388608
         # Persist a datum-only IndexerDB profile for ReadData. In core mode,
         # false keeps datum reads on the live UTxO set and opens no profile
         # database; API mode reads the full IndexerDB either way.
@@ -212,6 +231,19 @@
       # provider: "builtin"
       # config:
         # port: 0
+        # Largest accepted request in bytes, an HTTP body (413) or a
+        # WebSocket message (connection closed). The default, 33554432
+        # (32 MiB), is more than twice the largest legitimate evaluation
+        # request. 0 is unlimited.
+        # maxRequestBytes: 33554432
+        # Requests one WebSocket connection may queue for one mini-protocol
+        # while its worker is busy, by count and by total bytes. A connection
+        # over either bound is closed (status 1008). A request that finds
+        # none waiting is always queued, so one request larger than
+        # maxQueuedBytes is bounded only by maxRequestBytes. 0, the default,
+        # is unlimited.
+        # maxQueuedRequests: 0
+        # maxQueuedBytes: 0
 
 # Shared optional TLS default for every selected plugins.api.* provider
 # (Blockfrost, Kupo, Mesh, UTxO RPC, MCP, Ogmios). Each field resolves independently:
@@ -519,6 +551,13 @@
 # Can be overridden with DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND
 # CLI: --bark-archive-caller-lookups-per-second
 # barkArchiveCallerLookupsPerSecond: 0
+
+# Largest Bark request message in bytes, compressed and decompressed; a larger
+# message is refused with RESOURCE_EXHAUSTED. The default, 16777216 (16 MiB),
+# holds an EventService PublishBatch of about 170 blocks. 0 is unlimited.
+# Can be overridden with DINGO_BARK_MAX_REQUEST_BYTES
+# CLI: --bark-max-request-bytes
+# barkMaxRequestBytes: 16777216
 
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool
@@ -1514,7 +1553,8 @@
   # Snapshot production and serving: 'dingo mithril snapshot create --db-dir
   # <cardano-node db>' writes a Mithril snapshot artifact to artifactStore, and
   # 'dingo mithril serve' serves those artifacts on bindAddr and server.port.
-  # All endpoints, including aggregator registration and closure, accept anonymous HTTP.
+  # All endpoints, including aggregator registration and closure, accept anonymous HTTP;
+  # closing the signer set also requires the registered stake threshold below.
   # A public origin is required by 'dingo mithril serve' and is embedded in
   # snapshot download locations. HTTP and HTTPS origins are supported.
   # server:
@@ -1567,6 +1607,12 @@
       # other key, cannot register. Required when the aggregator is enabled.
       # CLI: --mithril-aggregator-stake-distribution-file
       # stakeDistributionFile: ""
+      # Share of the stake distribution's total that registered signers must
+      # hold before the signer set can be closed, in (0, 1]; closing below it
+      # returns 409 and leaves registration open. 0 or unset means 2/3.
+      # CLI: --mithril-aggregator-close-stake-fraction
+      # Env: DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION
+      # closeStakeFraction: 0
 
 
 # ---

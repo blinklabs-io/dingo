@@ -203,7 +203,7 @@ func TestFetchAccountRewardsForEpochResumesOnlyUndoneChunksAfterRestart(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -306,7 +306,7 @@ func TestFetchAccountRewardsForEpochInvalidatesOnlyChangedChunksOnUniverseChange
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -416,7 +416,7 @@ func TestFetchAccountRewardsForEpochDoesNotTrustEmptyCheckpointWithinGraceWindow
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -524,7 +524,7 @@ func TestFetchAccountRewardsForEpochRequiresEveryChunkCurrentBeforeComplete(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -593,7 +593,7 @@ func TestFetchAccountRewardsForEpochEmptyUniverseInvalidatesPriorCheckpointData(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -665,7 +665,7 @@ func TestFetchAccountRewardsForEpochForceRefreshBypassesRetainedCheckpoints(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -758,7 +758,7 @@ func TestFetchAccountRewardsForEpochFailedForceRefreshPreservesUntouchedCheckpoi
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -864,7 +864,7 @@ func TestFetchAccountRewardsForEpochIncompleteCoverageAfterForceRefreshSelfHeals
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -947,7 +947,7 @@ func TestFetchAccountRewardsForEpochForceRefreshDowngradesCoverageOnPostDispatch
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -1130,7 +1130,7 @@ func TestFetchAccountRewardsForEpochMegaScenario(t *testing.T) {
 		http: &http.Client{
 			Timeout: testutil.AsyncWait,
 			Transport: &expiringTransport{
-				next: http.DefaultTransport,
+				next: testutil.NewHTTPClient(t).Transport,
 				expire: func(req *http.Request) bool {
 					if phaseRecovered.Load() {
 						return false
@@ -1310,7 +1310,7 @@ func TestFetchAccountRewardsForEpochRequestBodyNeverExceedsConfiguredMaxBytes(
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
@@ -1377,7 +1377,7 @@ func TestGetAccountRewardHistoryRejectsSuspiciouslyFullResponse(t *testing.T) {
 
 	k := &KoiosClient{
 		baseURL: srv.URL,
-		http:    &http.Client{Timeout: testutil.AsyncWait},
+		http:    newTestHTTPClient(t),
 		limiter: newBurstLimiter(0, koiosBurstWindow),
 	}
 
@@ -1439,7 +1439,7 @@ func TestFetchAccountRewardsForEpochChunksAndCommits(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1486,7 +1486,7 @@ func TestFetchAccountRewardsForEpochEmptyUniverseCommitsComplete(t *testing.T) {
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
-	k := newTestKoiosClient("http://unused.invalid")
+	k := newTestKoiosClient(t, "http://unused.invalid")
 	fetched, err := FetchAccountRewardsForEpoch(
 		context.Background(),
 		k,
@@ -1523,7 +1523,7 @@ func TestFetchAccountRewardsForEpochTransientChunkFailureCommitsNothing(
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1562,7 +1562,7 @@ func TestFetchAccountRewardsForEpochPermanentErrorAbortsImmediately(
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1603,7 +1603,7 @@ func TestFetchAccountRewardsForEpochZeroRowsWithinGraceLeavesIncomplete(
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1648,7 +1648,7 @@ func TestFetchAccountRewardsForEpochZeroRowsPastGraceMarksComplete(
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1693,7 +1693,7 @@ func TestFetchAccountRewardsForEpochZeroRowsGraceDisabledMarksComplete(
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1732,7 +1732,7 @@ func TestFetchEpochAccountsWithAddrsLooksUpEpochEndTimeFromCache(t *testing.T) {
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
@@ -1936,7 +1936,7 @@ func TestFetchAccountRewardsForEpochStopsDispatchingAfterFirstChunkError(
 	)
 	defer srv.Close()
 
-	k := newTestKoiosClient(srv.URL)
+	k := newTestKoiosClient(t, srv.URL)
 	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck

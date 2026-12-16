@@ -115,7 +115,10 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 			guard := &plannerStartupGuard{
 				entered: make(chan error, 1), release: make(chan struct{}),
 				inspect: func() error {
-					client := &http.Client{Timeout: 5 * time.Second}
+					client := testutil.NewHTTPClient(t)
+					// Failure bound only: a hung probe fails here before the
+					// guard wait below expires.
+					client.Timeout = testutil.AsyncWait / 4
 					req, err := http.NewRequestWithContext(t.Context(),
 						http.MethodGet,
 						fmt.Sprintf("http://127.0.0.1:%d/health", apiPort), nil)

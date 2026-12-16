@@ -2332,6 +2332,19 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	vote lcommon.LeiosPrototypeVote,
 ) {
 	now := time.Now()
+	// Reject a resubmission before pruning: pruning scans all retained
+	// state, so doing it first lets repeated copies of one queued vote buy
+	// work proportional to that state. Only an unexpired match counts; an
+	// expired one is about to be pruned and the copy queued afresh. Every
+	// candidate pruning keeps is unexpired, so no second check is needed.
+	cutoff := now.Add(-voteStoreTTL)
+	queued := m.pendingVotes[vote.AnnouncingRbHash][vote.VoterId]
+	for _, candidate := range queued {
+		if !candidate.seenAt.Before(cutoff) &&
+			slices.Equal(candidate.vote.VoteSignature, vote.VoteSignature) {
+			return
+		}
+	}
 	m.prunePrototypeStateLocked(now)
 	byVoter := m.pendingVotes[vote.AnnouncingRbHash]
 	if byVoter == nil {
@@ -2339,11 +2352,6 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 		m.pendingVotes[vote.AnnouncingRbHash] = byVoter
 	}
 	candidates := byVoter[vote.VoterId]
-	for _, candidate := range candidates {
-		if slices.Equal(candidate.vote.VoteSignature, vote.VoteSignature) {
-			return
-		}
-	}
 	if len(candidates) >= maxPendingPrototypeCandidatesPerVoter {
 		// Prefer recent alternatives over permanently reserving this voter id
 		// for the first unverified arrivals. Verification is impossible until
