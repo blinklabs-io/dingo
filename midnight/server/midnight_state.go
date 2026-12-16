@@ -300,6 +300,15 @@ func (s *service) GetUtxoEvents(
 		startTxIndex = pos.GetTxIndex()
 	}
 	limit := effectivePageSize(req.GetTxCapacity())
+	// A stale cursor can only be told apart by its hash, so a hashed cursor
+	// is refused rather than trusted when there is no resolver to check it.
+	if len(req.GetStartPosition().GetBlockHash()) > 0 &&
+		s.blockNumberByHash == nil {
+		return nil, status.Error(
+			codes.FailedPrecondition,
+			"start_position block_hash requires a configured block resolver",
+		)
+	}
 
 	// One shared read transaction for all four tables: without it, each
 	// Find*From call would independently see whatever the live indexer had
@@ -359,9 +368,7 @@ func (s *service) GetUtxoEvents(
 	// still resolve to its block number. The check runs after the reads:
 	// the IndexerDB applies a rollback only after the chain has, so a hash
 	// still canonical now means the reads above predate any replacement.
-	// Without a configured resolver the hash cannot be checked.
-	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 &&
-		s.blockNumberByHash != nil {
+	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 {
 		n, found, err := s.blockNumberByHash(ctx, hash)
 		if err != nil {
 			return nil, s.internalError("resolve start_position block", err)

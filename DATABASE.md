@@ -6583,7 +6583,10 @@ handler resolves the hash after the four reads and fails the request with
 block number; resolving after the reads means a rollback that lands during the
 request cannot be missed, since the IndexerDB applies a rollback only after the
 chain has. The handler releases its read transaction before calling the
-resolver, which reads the IndexerDB tip through the same connection pool. Both `utxo_capacity` and `tx_capacity` default to
+resolver, which reads the IndexerDB tip through the same connection pool.
+Without a configured resolver, a request that sets `end_block_hash` or a
+`start_position` `block_hash` fails with `FailedPrecondition` instead of
+trusting an unchecked hash. Both `utxo_capacity` and `tx_capacity` default to
 a bounded page size when omitted (proto3 zero value) and are clamped to a
 maximum, rather than being forwarded to the store as an unbounded scan.
 

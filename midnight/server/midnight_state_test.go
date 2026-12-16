@@ -15,6 +15,7 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -76,6 +77,22 @@ func setupTestStoreWithConfig(
 func startTestServerWithMetadata(t *testing.T, md *dbtest.PayloadStore) string {
 	t.Helper()
 	return startTestServerConfig(t, server.Config{Metadata: md})
+}
+
+// startTestServerWithChain starts a server whose block resolver treats every
+// hashForByte(n) block as canonical at height n, so tests can resume from the
+// hashed cursors the server returns.
+func startTestServerWithChain(t *testing.T, md *dbtest.PayloadStore) string {
+	t.Helper()
+	return startTestServerConfig(t, server.Config{
+		Metadata: md,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			if len(hash) != 32 || !bytes.Equal(hash, hashForByte(hash[31])) {
+				return 0, false, nil
+			}
+			return uint64(hash[31]), true, nil
+		},
+	})
 }
 
 func hashForByte(b byte) []byte {
@@ -353,7 +370,7 @@ func TestGetUtxoEvents_CursorPagination(t *testing.T) {
 	)
 
 	client := midnight.NewMidnightStateClient(
-		dial(t, startTestServerWithMetadata(t, store)),
+		dial(t, startTestServerWithChain(t, store)),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -431,7 +448,7 @@ func TestGetUtxoEvents_TxCapacityDoesNotSplitTxGroup(t *testing.T) {
 	)
 
 	client := midnight.NewMidnightStateClient(
-		dial(t, startTestServerWithMetadata(t, store)),
+		dial(t, startTestServerWithChain(t, store)),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -487,6 +504,29 @@ func TestGetUtxoEvents_EndBlockHashRequiresResolver(t *testing.T) {
 	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
 		TxCapacity:   10,
 		EndBlockHash: hashForByte(1),
+	})
+	require.Error(t, err)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+// TestGetUtxoEvents_StartPositionHashRequiresResolver verifies a hashed
+// start_position fails clearly when no block resolver is configured, instead
+// of being trusted unchecked.
+func TestGetUtxoEvents_StartPositionHashRequiresResolver(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	client := midnight.NewMidnightStateClient(
+		dial(t, startTestServerWithMetadata(t, store)),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity: 10,
+		StartPosition: &midnight.CardanoPosition{
+			BlockNumber: 1,
+			BlockHash:   hashForByte(1),
+		},
 	})
 	require.Error(t, err)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
