@@ -35,7 +35,7 @@ import (
 // poolAddress returns the base address that holds a pool's genesis stake. An
 // address is only credential hashes, so the helper that builds it serves the
 // classical keys as well.
-func poolAddress(_ config, pk *poolKeys) ([]byte, error) {
+func poolAddress(pk *poolKeys) ([]byte, error) {
 	addr, err := bursa.GetPQAddress(pk.payHash, pk.stakeHash, "testnet")
 	if err != nil {
 		return nil, err

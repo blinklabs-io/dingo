@@ -479,6 +479,9 @@ func writeReport(w io.Writer, runs []*run) {
 				ba = append(ba, ms(s.duration()))
 			}
 			ns := st.perNode[n.name]
+			if ns == nil {
+				ns = &nodeStats{}
+			}
 			t.add(
 				n.name, strconv.Itoa(ns.forged), strconv.Itoa(ns.adopted),
 				num(n.cpuSeconds), num(n.peakRSSKB/1024), hv.String(), ba.String(),

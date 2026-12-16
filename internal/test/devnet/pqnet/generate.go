@@ -112,16 +112,11 @@ func generate(cfg config) error {
 	stake := map[string]string{}
 	for i := 1; i <= cfg.pools; i++ {
 		dir := filepath.Join(cfg.out, "keys", fmt.Sprintf("pool%d", i))
-		var pk *poolKeys
-		if cfg.pq {
-			pk, err = writePoolKeys(root, paramsSeed, uint32(i), dir)
-		} else {
-			pk, err = writeClassicalPoolKeys(root, uint32(i), dir)
-		}
+		pk, err := writeModePoolKeys(cfg, root, paramsSeed, uint32(i), dir)
 		if err != nil {
 			return fmt.Errorf("pool %d: %w", i, err)
 		}
-		addrBytes, err := poolAddress(cfg, pk)
+		addrBytes, err := poolAddress(pk)
 		if err != nil {
 			return err
 		}
@@ -143,7 +138,7 @@ func generate(cfg config) error {
 			},
 			"vrf": hex.EncodeToString(pk.vrfHash),
 		}
-		if cfg.leios {
+		if i <= len(leiosKeys) {
 			pool["leiosKey"] = leiosKeys[i-1].Registration
 			if err := writeLeiosVoteKey(dir, leiosKeys[i-1].SigningKey); err != nil {
 				return fmt.Errorf("pool %d: %w", i, err)
@@ -176,6 +171,21 @@ func writeKeyFile(path string, kf bursa.KeyFile) error {
 		return err
 	}
 	return os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+// writeModePoolKeys writes the post-quantum or the classical key set of a
+// pool, as the configuration selects.
+func writeModePoolKeys(
+	cfg config,
+	root bip32.XPrv,
+	paramsSeed [pqcrypto.VRFSeedSize]byte,
+	account uint32,
+	dir string,
+) (*poolKeys, error) {
+	if cfg.pq {
+		return writePoolKeys(root, paramsSeed, account, dir)
+	}
+	return writeClassicalPoolKeys(root, account, dir)
 }
 
 func writePoolKeys(
