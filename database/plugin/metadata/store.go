@@ -3596,6 +3596,16 @@ type MetadataStore interface {
 		types.Txn,
 	) ([]*models.RewardAccountOutput, error)
 
+	// GetRewardAccountOutputsAfter returns up to limit of an epoch's reward
+	// account outputs that follow the given one in credential tag, staking
+	// key, pool key hash and reward type order; nil starts at the first.
+	GetRewardAccountOutputsAfter(
+		epoch uint64,
+		after *models.RewardAccountOutput,
+		limit int,
+		txn types.Txn,
+	) ([]*models.RewardAccountOutput, error)
+
 	// SaveRewardStakeInputs saves per-credential reward snapshot inputs.
 	SaveRewardStakeInputs([]*models.RewardStakeInput, types.Txn) error
 

@@ -418,6 +418,50 @@ func (s *Set) RewardAccountOutputRows(
 	)
 }
 
+// errStopRewardRows ends a row scan once a page is full.
+var errStopRewardRows = errors.New("utxoset: reward row page full")
+
+// RewardAccountOutputRowsAfter returns up to limit of the epoch's account
+// outputs that follow after in key order; nil starts at the first.
+func (s *Set) RewardAccountOutputRowsAfter(
+	epoch uint64, after *models.RewardAccountOutput, limit int,
+	asOf *uint64,
+) ([]*models.RewardAccountOutput, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var from []byte
+	if after != nil {
+		// The smallest key that sorts after the position's own.
+		from = append(badgerutxo.RewardAccountOutputKey(
+			badgerutxo.RewardOutputKey{
+				Tag: after.CredentialTag, Key: after.StakingKey,
+				Epoch: epoch, Pool: after.PoolKeyHash,
+				Type: after.RewardType,
+			},
+		), 0)
+	}
+	var out []*models.RewardAccountOutput
+	err := s.rewardRowsBetween(
+		badgerutxo.RewardAccountOutputPrefix(epoch), from, nil, asOf,
+		func(k, v []byte) error {
+			a, err := decodeAccountOutput(k, v)
+			if err != nil {
+				return err
+			}
+			out = append(out, a)
+			if len(out) >= limit {
+				return errStopRewardRows
+			}
+			return nil
+		},
+	)
+	if err != nil && !errors.Is(err, errStopRewardRows) {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RewardCredentialOutputRows returns one credential's outputs of epoch.
 func (s *Set) RewardCredentialOutputRows(
 	epoch uint64, tag uint8, key []byte, asOf *uint64,

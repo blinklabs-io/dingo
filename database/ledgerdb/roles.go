@@ -484,6 +484,16 @@ type RewardStore interface {
 		epoch uint64,
 		txn Txn,
 	) ([]*models.RewardAccountOutput, error)
+	// GetRewardAccountOutputsAfter returns up to limit of an epoch's reward
+	// account outputs that follow the given one in credential tag, staking
+	// key, pool key hash and reward type order; nil starts at the first. An
+	// empty answer means no output follows.
+	GetRewardAccountOutputsAfter(
+		epoch uint64,
+		after *models.RewardAccountOutput,
+		limit int,
+		txn Txn,
+	) ([]*models.RewardAccountOutput, error)
 	// GetRewardAccountOutputsForEligibility returns one credential's unfolded
 	// outputs in the given snapshot epochs, including outputs currently marked
 	// nonspendable so the boundary can recheck registration changes.
