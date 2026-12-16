@@ -1545,7 +1545,8 @@
   # Snapshot production and serving: 'dingo mithril snapshot create --db-dir
   # <cardano-node db>' writes a Mithril snapshot artifact to artifactStore, and
   # 'dingo mithril serve' serves those artifacts on bindAddr and server.port.
-  # All endpoints, including aggregator registration and closure, accept anonymous HTTP.
+  # All endpoints, including aggregator registration and closure, accept anonymous HTTP;
+  # closing the signer set also requires the registered stake threshold below.
   # A public origin is required by 'dingo mithril serve' and is embedded in
   # snapshot download locations. HTTP and HTTPS origins are supported.
   # server:
@@ -1598,6 +1599,12 @@
       # other key, cannot register. Required when the aggregator is enabled.
       # CLI: --mithril-aggregator-stake-distribution-file
       # stakeDistributionFile: ""
+      # Share of the stake distribution's total that registered signers must
+      # hold before the signer set can be closed, in (0, 1]; closing below it
+      # returns 409 and leaves registration open. 0 or unset means 2/3.
+      # CLI: --mithril-aggregator-close-stake-fraction
+      # Env: DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION
+      # closeStakeFraction: 0
 
 
 # ---

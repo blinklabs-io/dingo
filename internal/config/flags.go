@@ -1398,6 +1398,11 @@ var flagSpecs = []flagSpec{
 		"",
 		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
 	),
+	float64Flag(
+		"Mithril.Server.Aggregator.CloseStakeFraction",
+		"mithril-aggregator-close-stake-fraction",
+		"share of total stake that must be registered before closing the signer set, in (0, 1] (0 means 2/3)",
+	),
 	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",
 		"mithril-aggregator-operator-token-file",

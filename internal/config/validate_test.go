@@ -1382,6 +1382,30 @@ func TestValidateMithrilServer(t *testing.T) {
 			wantErr: "invalid mithril.server.aggregator.phiF",
 		},
 		{
+			name: "enabled mithril aggregator closeStakeFraction negative",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.CloseStakeFraction = -0.5
+			},
+			wantErr: "invalid mithril.server.aggregator.closeStakeFraction",
+		},
+		{
+			name: "enabled mithril aggregator closeStakeFraction above one",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.CloseStakeFraction = 1.5
+			},
+			wantErr: "invalid mithril.server.aggregator.closeStakeFraction",
+		},
+		{
+			name: "enabled mithril aggregator closeStakeFraction NaN",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.CloseStakeFraction = math.NaN()
+			},
+			wantErr: "invalid mithril.server.aggregator.closeStakeFraction",
+		},
+		{
 			name: "enabled mithril aggregator needs a genesis key",
 			modify: func(c *Config) {
 				c.Mithril.Server.Aggregator = validMithrilAggregator()
@@ -2729,4 +2753,16 @@ func TestValidateRefusesOneShotMithrilSyncWithExpiredAPIHistory(t *testing.T) {
 	require.ErrorContains(
 		t, cfg.validate(RunModeSync, minUnprivilegedPort), "historyExpiry",
 	)
+}
+
+func TestValidateAcceptsMithrilAggregatorCloseStakeFraction(t *testing.T) {
+	t.Parallel()
+	for _, fraction := range []float64{0, 0.5, 1} {
+		cfg := validTestConfig()
+		cfg.Mithril.Server.Aggregator = validMithrilAggregator()
+		cfg.Mithril.Server.Aggregator.CloseStakeFraction = fraction
+		assert.NoError(t,
+			cfg.validate(RunModeMithrilServe, minUnprivilegedPort),
+			"fraction %v", fraction)
+	}
 }
