@@ -23,7 +23,6 @@ import (
 	"net"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -197,19 +196,19 @@ func dropAliasedPeers(
 	seen := make(map[string]struct{})
 	kept := make([]Peer, 0, len(peers))
 	for i, p := range peers {
-		port := strconv.FormatUint(uint64(p.Port), 10)
+		keys := make([]string, len(addrs[i]))
 		dup := false
-		for _, a := range addrs[i] {
-			if _, ok := seen[net.JoinHostPort(a, port)]; ok {
+		for j, a := range addrs[i] {
+			keys[j] = hostPortKey(a, p.Port)
+			if _, ok := seen[keys[j]]; ok {
 				dup = true
-				break
 			}
 		}
 		if dup {
 			continue
 		}
-		for _, a := range addrs[i] {
-			seen[net.JoinHostPort(a, port)] = struct{}{}
+		for _, k := range keys {
+			seen[k] = struct{}{}
 		}
 		kept = append(kept, p)
 	}

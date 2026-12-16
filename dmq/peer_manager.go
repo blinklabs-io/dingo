@@ -385,7 +385,7 @@ func endpointKey(conn net.Conn) string {
 	}
 	if tcp, ok := addr.(*net.TCPAddr); ok {
 		if ap := tcp.AddrPort(); ap.Addr().IsValid() {
-			return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+			return addrPortKey(ap.Addr(), uint(ap.Port()))
 		}
 	}
 	return addr.String()

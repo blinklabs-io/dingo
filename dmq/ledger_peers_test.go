@@ -419,3 +419,39 @@ func TestResolveLedgerPeersCollapsesAliasesOfOneEndpoint(t *testing.T) {
 		{Host: "two.b.example.com", Port: 3141},
 	}, peers)
 }
+
+func TestResolveLedgerPeersCollapsesAliasesWrittenDifferently(t *testing.T) {
+	t.Parallel()
+	resolver := &hostResolver{
+		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+			testPrefix + ".a.example.com": {
+				{Target: "v4.a.example.com.", Port: 3141, Priority: 1},
+				{Target: "mapped.a.example.com.", Port: 3141, Priority: 2},
+				{Target: "v6.a.example.com.", Port: 3141, Priority: 3},
+				{Target: "v6-long.a.example.com.", Port: 3141, Priority: 4},
+				{Target: "zoned.a.example.com.", Port: 3141, Priority: 5},
+				{Target: "other-zone.a.example.com.", Port: 3141, Priority: 6},
+			},
+		}},
+		hosts: map[string][]string{
+			"v4.a.example.com":         {"192.0.2.1"},
+			"mapped.a.example.com":     {"::ffff:192.0.2.1"},
+			"v6.a.example.com":         {"2001:db8::1"},
+			"v6-long.a.example.com":    {"2001:DB8:0:0::1"},
+			"zoned.a.example.com":      {"fe80::1%eth0"},
+			"other-zone.a.example.com": {"fe80::1%eth1"},
+		},
+	}
+	peers, err := ResolveLedgerPeers(
+		context.Background(),
+		LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+		[]string{"a.example.com"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []Peer{
+		{Host: "v4.a.example.com", Port: 3141},
+		{Host: "v6.a.example.com", Port: 3141},
+		{Host: "zoned.a.example.com", Port: 3141},
+		{Host: "other-zone.a.example.com", Port: 3141},
+	}, peers)
+}
