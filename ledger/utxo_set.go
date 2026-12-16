@@ -242,6 +242,15 @@ type BlockNonceReader interface {
 	LatestBlockNonce() (models.BlockNonce, bool, error)
 }
 
+// RewardRowPruner is a live UTxO set that deletes the reward rows of the
+// epochs below one in store transactions of their own, without any lock of the
+// ledger. The prune of a commit applies under utxoSetApplyMu, which header
+// verification reads under, so the rows go first: the commit's prune then finds
+// them gone. A partial run is finished by the next.
+type RewardRowPruner interface {
+	PruneRewardRowsBefore(ctx context.Context, below uint64) error
+}
+
 // UtxoSetRollbacker rolls a live UTxO set back from its own history, since
 // the metadata store holds no utxo rows to supply a rollback's change. It
 // returns the net change as a rollback UtxoEvent.

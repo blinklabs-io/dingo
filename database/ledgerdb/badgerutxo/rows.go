@@ -367,6 +367,18 @@ func (s *Store) deletePrefixes(prefixes [][]byte) error {
 	return nil
 }
 
+// WipePrefixRows deletes every row under prefix without journal entries, as
+// RowPut.WipePrefix does, in as many transactions as it takes. It is for a
+// caller that wipes ahead of a batch, outside any lock of its own, so a large
+// wipe does not run inside one. A stop part way leaves the prefix partly
+// deleted, and a second call finishes it.
+func (s *Store) WipePrefixRows(prefix []byte) error {
+	if len(prefix) == 0 || prefix[0] == AccountTag {
+		return errors.New("badgerutxo: a prefix wipe needs a non-account prefix")
+	}
+	return s.deletePrefixRows(prefix)
+}
+
 // deletePrefixRows deletes every row under prefix in as many transactions as
 // it takes.
 func (s *Store) deletePrefixRows(prefix []byte) error {
