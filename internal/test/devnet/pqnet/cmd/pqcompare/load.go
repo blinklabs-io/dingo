@@ -43,7 +43,12 @@ type runMeta struct {
 	Nproc        int     `json:"nproc"`
 	ClockTicks   int     `json:"clock_ticks_per_second"`
 	LoadAvgStart string  `json:"loadavg_start"`
-	LoadAvgEnd   string  `json:"loadavg_end"`
+	// RotateKESPeriod is the KES period at which run.sh swapped in each
+	// pool's second KES key and certificate; zero when it did not.
+	RotateKESPeriod uint64 `json:"rotate_kes_period"`
+	SlotsPerKES     uint64 `json:"slots_per_kes_period"`
+	SystemStart     int64  `json:"system_start"`
+	LoadAvgEnd      string `json:"loadavg_end"`
 }
 
 // span holds the fields of one exported trace span the report uses.
@@ -75,7 +80,30 @@ type node struct {
 	peakRSSKB  float64
 	// metrics holds the last scrape's series, summed over their labels.
 	metrics map[string]float64
+	// watched counts log lines of any level whose message is in
+	// watchedMessages.
+	watched map[string]int
+	// ebTxs is the transaction count of every endorser block this node
+	// applied through a certificate.
+	ebTxs []float64
+	// dbBytes is the size of the node's database directory after shutdown,
+	// from db-sizes.csv; zero when the run did not record it.
+	dbBytes float64
 }
+
+// watchedMessages are the log lines the summary checks a run's health and
+// credential rotation with, whatever their level.
+var watchedMessages = map[string]bool{
+	"rejecting rollback that exceeds security parameter K":                                  true,
+	"chain selection stalled: no selectable peer":                                           true,
+	"outbound: inbound from same peer address exists before negotiation completes, waiting": true,
+	"block producer credentials reloaded":                                                   true,
+	"block producer credential reload failed; keeping the loaded credentials":               true,
+}
+
+// ebAppliedMessage is the log line a node writes when a certifying ranking
+// block brings an endorser block's transactions into its ledger.
+const ebAppliedMessage = "applied Leios endorser block transactions"
 
 type run struct {
 	dir   string
@@ -83,6 +111,9 @@ type run struct {
 	nodes []*node
 	// pump is nil when the run had no transaction pump.
 	pump *pumpData
+	// rotatedAt is when run.sh swapped in the second credentials (the
+	// earliest rotation.log entry); zero when it did not.
+	rotatedAt time.Time
 }
 
 func (r *run) label() string {
@@ -129,6 +160,18 @@ func loadRun(dir string) (*run, error) {
 	}
 	loadResources(root, "resources.csv", r)
 	r.pump = loadPump(root)
+	sizes := readNameValues(root, "db-sizes.csv")
+	for _, n := range r.nodes {
+		n.dbBytes = sizes[n.name]
+	}
+	if data, err := root.ReadFile("rotation.log"); err == nil {
+		for line := range strings.Lines(string(data)) {
+			unix, err := strconv.ParseInt(strings.Fields(line + " ")[0], 10, 64)
+			if err == nil && (r.rotatedAt.IsZero() || unix < r.rotatedAt.Unix()) {
+				r.rotatedAt = time.Unix(unix, 0)
+			}
+		}
+	}
 	return r, nil
 }
 
@@ -148,6 +191,7 @@ type record struct {
 	Level string `json:"level"`
 	Time  string `json:"time"`
 	Slot  any    `json:"slot"`
+	EbTxs any    `json:"eb_txs"`
 }
 
 // quorumMessage is the log line a node writes when an endorser block's votes
@@ -174,7 +218,7 @@ var keptSpans = map[string]bool{
 	"block.forge.leader_check": true, "block.forge.pre_build": true,
 	"block.forge.build": true, "block.forge.sign": true,
 	"block.forge.validate": true, "block.forge.adopt": true,
-	"block.forge.attempt": true,
+	"block.forge.attempt": true, "block.forge.kes_advance": true,
 	"block.header.decode": true, "block.header_received": true,
 	"block.header_validated": true, "block.body_received": true,
 	"block.body.send_call": true, "block.apply": true, "block.commit": true,
@@ -207,6 +251,7 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 		logs:    map[string]int{},
 		metrics: map[string]float64{},
 		quorums: map[string]time.Time{},
+		watched: map[string]int{},
 	}
 	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<20))
 	for {
@@ -234,6 +279,14 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 			}
 			if rec.Msg == certEmbeddedMessage {
 				n.certsEmbedded++
+			}
+			if watchedMessages[rec.Msg] {
+				n.watched[rec.Msg]++
+			}
+			if rec.Msg == ebAppliedMessage && rec.EbTxs != nil {
+				if v, err := strconv.ParseFloat(attrString(rec.EbTxs), 64); err == nil {
+					n.ebTxs = append(n.ebTxs, v)
+				}
 			}
 			if rec.Level == "WARN" || rec.Level == "ERROR" {
 				n.logs[rec.Level+" "+maskMessage(rec.Msg)]++
@@ -416,4 +469,21 @@ func loadPump(root *os.Root) *pumpData {
 // idList parses a string-slice attribute as attrString renders it.
 func idList(v string) []string {
 	return strings.Fields(strings.Trim(v, "[]"))
+}
+
+// readNameValues reads "name,value" lines; a missing file or a malformed line
+// contributes nothing.
+func readNameValues(root *os.Root, path string) map[string]float64 {
+	out := map[string]float64{}
+	data, err := root.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for line := range strings.Lines(string(data)) {
+		name, value, ok := strings.Cut(strings.TrimSpace(line), ",")
+		if v, err := strconv.ParseFloat(value, 64); ok && err == nil {
+			out[name] = v
+		}
+	}
+	return out
 }

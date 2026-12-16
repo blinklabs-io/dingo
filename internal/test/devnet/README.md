@@ -1069,3 +1069,32 @@ prints one Markdown table per run, side by side, including transaction
 throughput, size, mempool-to-block latency and, for Leios runs, endorser block,
 vote, certificate and quorum-latency rows. Rows the traces and metrics do
 not carry are listed under the tables rather than estimated.
+
+`-B BINDIR` runs prebuilt `dingo`, `pqpump` and `pqnet` binaries, with
+`BINDIR/build.env` setting `COMMIT`, `DIRTY` and `GO_VERSION`, for a
+measurement host without Go. `-K SLOTS` sets the KES period length (default
+100). `-R PERIOD` rotates every pool's credentials when KES period PERIOD
+begins: the generator writes each pool a second KES key and an operational
+certificate with issue number 1 starting at PERIOD under `keys/POOL/rotate`,
+and the script renames them over the live files and sends the pools SIGHUP,
+recording each swap in `rotation.log`. PERIOD must be below the genesis
+`maxKESEvolutions` (62), when the first certificate expires. For example,
+`-t 1800 -K 20 -R 40` evolves the first key to period 40 and the second to
+relative period 50, so both cross the Sum6 midpoint at period 32. After
+shutdown the script writes `db-sizes.csv`, each node's database size.
+
+```sh
+go run ./pqnet/cmd/pqcompare -summary -json all.json \
+  praos-pq=/runs/a/praos-q1,/runs/b/praos-q1,/runs/c/praos-q1 \
+  praos-classical=/runs/a/praos-q0,/runs/b/praos-q0,/runs/c/praos-q0
+```
+
+averages repeated runs instead: each argument is a scenario, and the report
+gives the mean and the range of every headline figure over the scenario's
+valid runs. A run is invalid when a node's trace is incomplete, when any node
+rejected a rollback for exceeding k (a partition), when nodes waited on an
+unregistered peer connection four or more times, when a paced run submitted no
+transactions, or, for a rotation run, when a pool did not reload its rotated
+credentials, its issue-1 certificate never reached the chain, or a KES
+evolution failed. The first table lists every run with the reasons it is
+invalid; `-json` writes every run's figures, valid or not.

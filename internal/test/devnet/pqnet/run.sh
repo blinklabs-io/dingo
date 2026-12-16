@@ -64,6 +64,7 @@
 #   DIR/pump-txs.csv        one row per submitted transaction (-r)
 #   DIR/logs/pump.log       pump output (-r)
 #   DIR/rotation.log        when each pool's credentials were swapped (-R)
+#   DIR/db-sizes.csv        each node's database size in bytes after shutdown
 # Compare runs with: go run ./internal/test/devnet/pqnet/cmd/pqcompare DIR...
 
 set -euo pipefail
@@ -372,6 +373,10 @@ for pid in "${pids[@]}"; do
 	wait "${pid}" 2>/dev/null || true
 done
 pids=()
+for entry in "${names[@]}"; do
+	name="${entry%%:*}"
+	echo "${name},$(du -sb "${RUN_DIR}/db/${name}" | cut -f1)"
+done >"${RUN_DIR}/db-sizes.csv"
 write_run_json "$(cut -d' ' -f1-3 /proc/loadavg)"
 if [[ -n "${FAILED}" ]]; then
 	exit 1
