@@ -302,8 +302,9 @@ func (v rewardDerivedView) accounts(
 
 // accountsAfter returns the epoch's account outputs that follow after in
 // accountOutputLess order, as txn sees them: the committed page of at most
-// limit rows with the staged rows up to its last. An empty answer means none
-// follow.
+// limit rows with the staged rows up to its last, or with every staged row
+// that follows when fewer than limit committed rows do, so the answer can be
+// longer than limit. An empty answer means none follow.
 func (v rewardDerivedView) accountsAfter(
 	epoch uint64,
 	after *models.RewardAccountOutput,

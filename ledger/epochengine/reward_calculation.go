@@ -735,6 +735,38 @@ func (e *Engine) recheckRoundEligibility(
 			return 0, 0, err
 		}
 	}
+	// recheckBatch rechecks a batch of outputs read from the round, skipping
+	// the credentials the registration events listed, which are done.
+	recheckBatch := func(batch []*models.RewardAccountOutput) error {
+		outputs := make([]*models.RewardAccountOutput, 0, len(batch))
+		batchRefs := make([]models.StakeCredentialRef, 0, len(batch))
+		inBatch := make(map[string]struct{}, len(batch))
+		for _, o := range batch {
+			ref := models.NewStakeCredentialRef(
+				o.CredentialTag, o.StakingKey,
+			)
+			if _, ok := seen[ref.MapKey()]; ok {
+				continue
+			}
+			outputs = append(outputs, o)
+			if _, ok := inBatch[ref.MapKey()]; !ok {
+				inBatch[ref.MapKey()] = struct{}{}
+				batchRefs = append(batchRefs, ref)
+			}
+		}
+		if len(outputs) == 0 {
+			return nil
+		}
+		active, err := registered(batchRefs)
+		if err != nil {
+			return err
+		}
+		changedOutputs, err := recheck(outputs, active)
+		if err != nil {
+			return err
+		}
+		return save(changedOutputs)
+	}
 	if seq != cursorSeq {
 		var after *models.RewardAccountOutput
 		for {
@@ -748,36 +780,15 @@ func (e *Engine) recheckRoundEligibility(
 				break
 			}
 			after = page[len(page)-1]
-			// The credentials the registration events listed are done.
-			outputs := make([]*models.RewardAccountOutput, 0, len(page))
-			pageRefs := make([]models.StakeCredentialRef, 0, len(page))
-			inPage := make(map[string]struct{}, len(page))
-			for _, o := range page {
-				ref := models.NewStakeCredentialRef(
-					o.CredentialTag, o.StakingKey,
-				)
-				if _, ok := seen[ref.MapKey()]; ok {
-					continue
+			// A page holds more than a batch when the transaction staged
+			// outputs past the stored ones, as when the round's last pools
+			// ran at this boundary.
+			for start := 0; start < len(page); start += rewardRecheckBatch {
+				if err := recheckBatch(
+					page[start:min(start+rewardRecheckBatch, len(page))],
+				); err != nil {
+					return 0, 0, err
 				}
-				outputs = append(outputs, o)
-				if _, ok := inPage[ref.MapKey()]; !ok {
-					inPage[ref.MapKey()] = struct{}{}
-					pageRefs = append(pageRefs, ref)
-				}
-			}
-			if len(outputs) == 0 {
-				continue
-			}
-			active, err := registered(pageRefs)
-			if err != nil {
-				return 0, 0, err
-			}
-			changedOutputs, err := recheck(outputs, active)
-			if err != nil {
-				return 0, 0, err
-			}
-			if err := save(changedOutputs); err != nil {
-				return 0, 0, err
 			}
 		}
 	}

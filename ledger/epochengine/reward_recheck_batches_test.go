@@ -52,6 +52,8 @@ type batchRecheckDB struct {
 	pageReads       atomic.Int64
 	largestPage     atomic.Int64
 	largestAccounts atomic.Int64
+	// pageExtra lengthens every output page past the limit asked for.
+	pageExtra int
 }
 
 func (d *batchRecheckDB) GetRewardAccountOutputs(
@@ -69,7 +71,7 @@ func (d *batchRecheckDB) GetRewardAccountOutputsAfter(
 	txn ledgerdb.Txn,
 ) ([]*models.RewardAccountOutput, error) {
 	rows, err := d.LedgerDB.GetRewardAccountOutputsAfter(
-		epoch, after, limit, txn,
+		epoch, after, limit+d.pageExtra, txn,
 	)
 	d.pageReads.Add(1)
 	if n := int64(len(rows)); n > d.largestPage.Load() {
@@ -97,6 +99,19 @@ func (d *batchRecheckDB) GetAccountsByCredential(
 // among the batches, is made spendable, and no other output changes.
 func TestRecheckAfterARollbackReadsInBatches(t *testing.T) {
 	t.Parallel()
+	requireRecheckInBatches(t, 0)
+}
+
+// A page of outputs can be longer than a batch, as the live set's is when
+// the transaction staged outputs past its stored ones. The recheck still
+// reads the accounts a batch at a time.
+func TestRecheckAfterARollbackSplitsALongPage(t *testing.T) {
+	t.Parallel()
+	requireRecheckInBatches(t, rewardRecheckBatch+5)
+}
+
+func requireRecheckInBatches(t *testing.T, pageExtra int) {
+	t.Helper()
 	const epoch = uint64(7)
 	total := 2*rewardRecheckBatch + 37
 	restored := map[int]bool{
@@ -118,7 +133,7 @@ func TestRecheckAfterARollbackReadsInBatches(t *testing.T) {
 	idx, err := dbtest.NewIndexerDatabase(t, db, dbtest.IndexerOptions{})
 	require.NoError(t, err)
 	base := dbadapter.New(idx)
-	ldb := &batchRecheckDB{LedgerDB: base}
+	ldb := &batchRecheckDB{LedgerDB: base, pageExtra: pageExtra}
 	eng := New(
 		Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		batchRecheckHost{ldb: ldb},
@@ -177,7 +192,7 @@ func TestRecheckAfterARollbackReadsInBatches(t *testing.T) {
 		"the recheck read every output of the round at once",
 	)
 	require.LessOrEqual(
-		t, ldb.largestPage.Load(), int64(rewardRecheckBatch),
+		t, ldb.largestPage.Load(), int64(rewardRecheckBatch+pageExtra),
 		"an output read returned more than one batch",
 	)
 	require.GreaterOrEqual(
