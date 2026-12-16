@@ -170,66 +170,6 @@ func TestAccountBalanceAggregatesWithoutReadingUtxos(t *testing.T) {
 	)
 }
 
-// TestAccountBalanceUsesAggregateInsteadOfScan pins the current-tip read to
-// the aggregate and its snapshot tip whenever the store offers it.
-func TestAccountBalanceUsesAggregateInsteadOfScan(t *testing.T) {
-	t.Parallel()
-
-	deps := newTestDeps()
-	payment := testKeyHash(0x07)
-	addr := testAddress(t, lcommon.AddressTypeKeyNone, payment, nil)
-	tipHash := testHash(0x42)
-	policy := testKeyHash(0xcc)
-	deps.database.balance = func(
-		_ context.Context,
-		got lcommon.Address,
-	) (models.AddressBalance, ochainsync.Tip, error) {
-		require.Equal(t, addr, got.String())
-		return models.AddressBalance{
-				Lovelace:  7_000_000,
-				UtxoCount: 3,
-				Assets: []models.AssetBalance{{
-					PolicyId: policy,
-					Name:     []byte("coin"),
-					Amount:   big.NewInt(12),
-				}},
-			}, ochainsync.Tip{
-				Point:       ocommon.NewPoint(800, tipHash),
-				BlockNumber: 40,
-			}, nil
-	}
-	deps.database.scan = func(
-		context.Context,
-		*models.UtxoWithOrderingQuery,
-		int,
-		int64,
-		func([]models.UtxoWithOrdering) error,
-	) (ochainsync.Tip, error) {
-		t.Error("a current balance must not scan the address's UTxOs")
-		return ochainsync.Tip{}, errors.New("scan called")
-	}
-	h := newTestHandler(t, deps)
-
-	resp := decodeResponse[AccountBalanceResponse](
-		t, postJSON(t, h, "/account/balance", balanceRequest(addr)),
-	)
-
-	require.Equal(
-		t,
-		&BlockIdentifier{Index: 40, Hash: hexString(tipHash)},
-		resp.BlockIdentifier,
-	)
-	require.Equal(t, []*Amount{
-		convertAmount(7_000_000),
-		{
-			Value: "12",
-			Currency: nativeAssetCurrency(
-				hexString(policy), hexString([]byte("coin")),
-			),
-		},
-	}, resp.Balances)
-}
-
 // TestAccountBalanceAggregateErrorDoesNotFallBack keeps a failed aggregate
 // from being retried as a full scan: only a missing exact-address index
 // falls back.
