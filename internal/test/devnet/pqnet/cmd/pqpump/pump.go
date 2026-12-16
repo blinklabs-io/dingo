@@ -67,8 +67,8 @@ type pump struct {
 	resync atomic.Bool
 	// chained is true when the lanes were spread over every node because
 	// each node's ledger held the split. When it is false the split is still
-	// unconfirmed, so every lane lives in the first node's mempool and the
-	// ledger cannot be used to rebuild them.
+	// unconfirmed, so every lane lives on the first node, and a rebuild from
+	// the ledger keeps them there.
 	chained bool
 
 	logMu   sync.Mutex
@@ -343,7 +343,7 @@ func (p *pump) resyncLoop(ctx context.Context) {
 			return
 		case <-time.After(5 * time.Second):
 		}
-		if !p.resync.Swap(false) || !p.chained {
+		if !p.resync.Swap(false) {
 			continue
 		}
 		us, err := conn.utxosAt(ctx, p.net.addr)
@@ -355,15 +355,26 @@ func (p *pump) resyncLoop(ctx context.Context) {
 			continue
 		}
 		p.mu.Lock()
-		for i := range p.lanes {
-			p.lanes[i] = nil
-		}
-		for i, u := range us {
-			p.lanes[i%len(p.lanes)] = append(p.lanes[i%len(p.lanes)], u)
-		}
+		p.lanes = distributeLanes(us, len(p.lanes), p.chained)
 		p.mu.Unlock()
 		fmt.Printf("pump: resynced %d outputs from the ledger\n", len(us))
 	}
+}
+
+// distributeLanes spreads outputs read from the ledger over nodes lanes.
+// Without chaining only the first node's worker runs, so every output goes
+// to its lane: an output on another lane would never be spent, and a lane
+// whose input was refused would stay empty for the rest of the run.
+func distributeLanes(us []utxo, nodes int, chained bool) [][]utxo {
+	lanes := make([][]utxo, nodes)
+	for i, u := range us {
+		lane := 0
+		if chained {
+			lane = i % nodes
+		}
+		lanes[lane] = append(lanes[lane], u)
+	}
+	return lanes
 }
 
 // sample prints the first occurrence of each distinct message.
