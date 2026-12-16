@@ -4855,7 +4855,14 @@ snapshot verification, and the scratch stores of a checkpoint restore check
 and a re-import.
 Badger holds up to five memtables in memory. A non-zero memtable below 6990507
 bytes is refused, because Badger caps a transaction at 15% of the memtable and the
-store's value threshold is 1 MiB; a negative size is refused. Dingo sets no Go
+store's value threshold is 1 MiB; a negative size is refused. Badger replays a
+memtable write-ahead file into an arena sized from the setting and ends the
+process when the file holds more than the arena. A clean shutdown flushes the
+memtable and leaves no file. Badger sizes each file at twice the memtable, so
+after an unclean shutdown with a non-zero setting the file is larger than the
+setting: the store first opens at the file's size, replaying and flushing it,
+and then opens at the configured size. That start takes longer by the replay
+and briefly uses up to twice the memtable's memory. Dingo sets no Go
 memory limit; `GOMEMLIMIT` sets a soft limit on the Go runtime's memory.
 
 Disk: each checkpoint is about the size of the set's Badger data, so
