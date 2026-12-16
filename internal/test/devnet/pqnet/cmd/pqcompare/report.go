@@ -82,6 +82,9 @@ type stats struct {
 	perNode    map[string]*nodeStats
 	headerRecv float64
 	bodyRecv   float64
+	// confirmed is the set of transactions some node's mempool dropped as
+	// included in a block.
+	confirmed map[string]bool
 }
 
 type nodeStats struct {
@@ -100,8 +103,50 @@ func collect(r *run) *stats {
 		blockSize:  map[string]float64{},
 		rows:       map[string]summary{},
 		perNode:    map[string]*nodeStats{},
+		confirmed:  map[string]bool{},
+	}
+	// An endorser block is first validated, and so first votable, when the
+	// earliest node finishes validating it; a certificate follows when a
+	// node's votes reach quorum. Both are keyed by slot.
+	firstValidated := map[string]time.Time{}
+	for _, n := range r.nodes {
+		for _, s := range n.spans["leios.vote_validation"] {
+			slot := s.attrs["block.slot"]
+			if t, ok := firstValidated[slot]; !ok || s.end.Before(t) {
+				firstValidated[slot] = s.end
+			}
+		}
 	}
 	for _, n := range r.nodes {
+		for slot, q := range n.quorums {
+			if t0, ok := firstValidated[slot]; ok {
+				st.add("endorser block validated to quorum (ms)", ms(q.Sub(t0)))
+			}
+		}
+	}
+	for _, n := range r.nodes {
+		// Mempool-to-block latency: the same node's mempool admitting a
+		// transaction, then dropping it as included in a block.
+		admitted := map[string]time.Time{}
+		for _, s := range n.spans["mempool.mutation"] {
+			ids := idList(s.attrs["mempool.mutation.tx_ids"])
+			switch s.attrs["mempool.mutation.cause"] {
+			case "admitted":
+				for _, id := range ids {
+					if _, dup := admitted[id]; !dup {
+						admitted[id] = s.start
+					}
+				}
+			case "included":
+				for _, id := range ids {
+					st.confirmed[id] = true
+					if t0, ok := admitted[id]; ok {
+						st.add("mempool to block (ms)", ms(s.start.Sub(t0)))
+						delete(admitted, id)
+					}
+				}
+			}
+		}
 		st.perNode[n.name] = &nodeStats{}
 		st.adoptedAt[n.name] = map[string]time.Time{}
 		for _, s := range n.spans["block.forge.self_adopted"] {
@@ -343,6 +388,60 @@ func writeReport(w io.Writer, runs []*run) {
 			return num(st.sum("dingo_forge_slot_battle_outcomes_total"))
 		})
 	})
+	section("Transactions", func(t *table) {
+		pump := func(f func(*pumpData) string) func(*stats) string {
+			return func(st *stats) string {
+				if st.run.pump == nil {
+					return "-"
+				}
+				return f(st.run.pump)
+			}
+		}
+		row(t, "pump rate (tx/s)", func(st *stats) string {
+			if st.run.pump == nil {
+				return "-"
+			}
+			return num(st.run.meta.TxRate)
+		})
+		row(t, "submitted", pump(func(p *pumpData) string { return num(p.submitted) }))
+		row(t, "achieved submit rate (tx/s)", pump(func(p *pumpData) string {
+			if p.last <= p.first {
+				return "-"
+			}
+			return num(p.submitted / float64(p.last-p.first))
+		}))
+		row(t, "accepted by a node", pump(func(p *pumpData) string { return num(p.accepted) }))
+		row(t, "rejected", pump(func(p *pumpData) string {
+			var out strings.Builder
+			out.WriteString(num(p.rejected))
+			for _, k := range slices.Sorted(maps.Keys(p.rejectedBy)) {
+				if p.rejectedBy[k] > 0 {
+					fmt.Fprintf(&out, " (%s %s)", k, num(p.rejectedBy[k]))
+				}
+			}
+			return out.String()
+		}))
+		row(t, "connection errors", pump(func(p *pumpData) string { return num(p.connErrors) }))
+		row(t, "included in a block (unique, seen in a mempool)", func(st *stats) string {
+			return strconv.Itoa(len(st.confirmed))
+		})
+		row(t, "included per forged block", func(st *stats) string {
+			if len(st.forgedBy) == 0 {
+				return "-"
+			}
+			return num(float64(len(st.confirmed)) / float64(len(st.forgedBy)))
+		})
+		rowSummary(t, "mempool to block, same node (ms)", "mempool to block (ms)")
+		row(t, "accepted tx size (bytes)", pump(func(p *pumpData) string { return p.txSize.String() }))
+		row(t, "accepted tx witness bytes", pump(func(p *pumpData) string { return p.witnessBytes.String() }))
+		row(t, "witness share of tx bytes", pump(func(p *pumpData) string {
+			if p.sizeTotal == 0 {
+				return "-"
+			}
+			return fmt.Sprintf("%.1f%%", 100*p.witnessTotal/p.sizeTotal)
+		}))
+		row(t, "fee (lovelace)", pump(func(p *pumpData) string { return p.fees.String() }))
+	})
 	section("Sizes", func(t *table) {
 		rowSummary(t, "header size (bytes)", "header size (bytes)")
 		rowSummary(t, "block size (bytes)", "block size (bytes)")
@@ -423,6 +522,8 @@ func writeReport(w io.Writer, runs []*run) {
 					return fmt.Sprintf("%s over %s", num(st.sum(h.metric+"_sum")/count), num(count))
 				})
 			}
+			rowSummary(t, "endorser block first validated to stake quorum, per node (ms)",
+				"endorser block validated to quorum (ms)")
 			names := map[string]bool{}
 			for _, st := range all {
 				for name := range st.leiosSpanRows() {
@@ -489,12 +590,19 @@ func writeReport(w io.Writer, runs []*run) {
   host; it is not a network latency.
 - CPU seconds are process user plus system time between the first and last
   sample, so a node's startup before the first sample is excluded.
-- An endorser block is forged only when the mempool holds transactions, and
-  the harness has no transaction source: an idle Leios run reports skipped
-  forges (reason `+"`no_transactions`"+`) and no endorser blocks, votes or
-  certificates.
-- Vote to certificate latency needs a per-endorser-block vote and certificate
-  timestamp; it is shown only through the Leios span rows when the traces
-  carry such spans.
+- An endorser block is forged only when the mempool holds transactions, so a
+  Leios run without a pump (`+"`-r 0`"+`) reports skipped forges (reason
+  `+"`no_transactions`"+`) and no endorser blocks, votes or certificates.
+- Mempool-to-block latency pairs, on one node, the `+"`admitted`"+` and
+  `+"`included`"+` mempool mutations of a transaction. It misses transactions
+  that node never admitted, and the traces carry no per-block transaction
+  count, so transactions per block is the unique included transactions over
+  the blocks forged. Transactions are counted from the pump only for runs
+  that had one.
+- Vote to certificate latency: no span or metric timestamps individual votes
+  or certificates. The Leios table instead gives the time from the earliest
+  node finishing validation of an endorser block (the `+"`leios.vote_validation`"+`
+  span, which precedes voting) to each node's quorum log line for the same
+  slot, which bounds vote-to-certificate latency from above.
 `)
 }

@@ -18,10 +18,11 @@
 # producers and one relay, all Dingo, in a run-owned directory.
 #
 # Usage:
-#   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1]
+#   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-r RATE]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
+#   -r RATE transactions per second submitted by pqpump (default 0: none)
 #
 # The dingo binary must be built with the post-quantum libraries available.
 # The script runs until interrupted or until the -t duration passes (default
@@ -32,6 +33,9 @@
 #   DIR/logs/NODE.err       stderr
 #   DIR/metrics/NODE.prom   Prometheus scrapes, each led by "# scrape UNIXTIME"
 #   DIR/resources.csv       per-process CPU ticks and RSS samples
+#   DIR/pump.csv            cumulative pump tallies, once per second (-r)
+#   DIR/pump-txs.csv        one row per submitted transaction (-r)
+#   DIR/logs/pump.log       pump output (-r)
 # Compare runs with: go run ./internal/test/devnet/pqnet/cmd/pqcompare DIR...
 
 set -euo pipefail
@@ -43,21 +47,27 @@ BASE_PORT=4100
 DURATION=120
 PQ=1
 LEIOS=0
+RATE=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:" opt; do
+while getopts "d:p:t:q:l:r:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
 	t) DURATION="${OPTARG}" ;;
 	q) PQ="${OPTARG}" ;;
 	l) LEIOS="${OPTARG}" ;;
+	r) RATE="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
 if [[ "${PQ}" != 0 && "${PQ}" != 1 ]] || [[ "${LEIOS}" != 0 && "${LEIOS}" != 1 ]]; then
 	echo "run.sh: -q and -l take 0 or 1" >&2
+	exit 2
+fi
+if ! [[ "${RATE}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+	echo "run.sh: -r takes a rate in transactions per second" >&2
 	exit 2
 fi
 if [[ -z "${RUN_DIR}" ]]; then
@@ -85,6 +95,7 @@ trap cleanup EXIT INT TERM
 
 (cd "${REPO_ROOT}" &&
 	go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/dingo" ./cmd/dingo &&
+	go build -tags dingo_extra_plugins -o "${RUN_DIR}/bin/pqpump" ./internal/test/devnet/pqnet/cmd/pqpump &&
 	go run ./internal/test/devnet/pqnet \
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")")
@@ -146,6 +157,7 @@ write_run_json() {
 {
   "pq": $(as_bool "${PQ}"),
   "leios": $(as_bool "${LEIOS}"),
+  "tx_rate": ${RATE},
   "base_port": ${BASE_PORT},
   "duration_seconds": ${DURATION},
   "scrape_interval_seconds": ${SCRAPE_INTERVAL},
@@ -208,8 +220,21 @@ start_node relay 0 relay false
 echo "run directory: ${RUN_DIR}"
 sampler &
 helpers+=("$!")
+PUMP_PID=""
+if [[ "${RATE}" != 0 && "${RATE}" != 0.0 ]]; then
+	# The pump waits for the first block itself, so start it with the nodes.
+	"${RUN_DIR}/bin/pqpump" -dir "${RUN_DIR}" -rate "${RATE}" \
+		>"${RUN_DIR}/logs/pump.log" 2>&1 &
+	PUMP_PID="$!"
+	helpers+=("${PUMP_PID}")
+fi
 sleep "${DURATION}"
 
+# Stop the pump first so the nodes shut down with an empty submission queue.
+if [[ -n "${PUMP_PID}" ]]; then
+	kill -TERM "${PUMP_PID}" 2>/dev/null || true
+	wait "${PUMP_PID}" 2>/dev/null || true
+fi
 kill "${helpers[@]}" 2>/dev/null || true
 # Complete tracing writes its final records during a graceful shutdown, so
 # stop the nodes with SIGTERM and wait for each to exit.

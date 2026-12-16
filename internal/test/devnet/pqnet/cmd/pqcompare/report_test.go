@@ -128,3 +128,85 @@ func TestPercentileUsesNearestRank(t *testing.T) {
 	require.InDelta(t, 10, percentile(sorted, 95), 0)
 	require.InDelta(t, 1, percentile(sorted, 0), 0)
 }
+
+func TestReportTransactions(t *testing.T) {
+	t.Parallel()
+	dir := writeRun(t, true, 14000)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// The relay admits two transactions, then drops one as included 2 s
+	// later and the other 4 s later. Identifiers arrive as the JSON arrays
+	// the tracer exports.
+	mutations := spanJSON(t, "mempool.mutation", t0, 0, map[string]any{
+		"mempool.mutation.cause": "admitted", "mempool.mutation.tx_ids": []string{"t1", "t2"},
+	}) + spanJSON(t, "mempool.mutation", t0.Add(2*time.Second), 0, map[string]any{
+		"mempool.mutation.cause": "included", "mempool.mutation.tx_ids": []string{"t1"},
+	}) + spanJSON(t, "mempool.mutation", t0.Add(4*time.Second), 0, map[string]any{
+		"mempool.mutation.cause": "included", "mempool.mutation.tx_ids": []string{"t2"},
+	})
+	f, err := os.OpenFile(filepath.Join(dir, "logs", "relay.out"), os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteString(mutations)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pump.csv"), []byte(
+		"unix_time,submitted,accepted,rejected,conn_errors,rej_inputs,rej_other\n"+
+			"100,5,5,0,0,0,0\n110,50,48,2,0,2,0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pump-txs.csv"), []byte(
+		"unix_ms,node,tx_id,size_bytes,witness_bytes,fee,result\n"+
+			"1,relay,t1,4000,3800,300000,accepted\n"+
+			"2,relay,t2,2000,1800,200000,accepted\n"+
+			"3,relay,t3,2000,1800,200000,rejected_inputs\n"), 0o644))
+
+	r, err := loadRun(dir)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	writeReport(&out, []*run{r})
+	report := out.String()
+
+	requireRow(t, report, "| submitted |", "| 50 |")
+	requireRow(t, report, "| accepted by a node |", "| 48 |")
+	requireRow(t, report, "| rejected |", "2 (inputs 2)")
+	requireRow(t, report, "| achieved submit rate (tx/s) |", "| 5 |")
+	requireRow(t, report, "| included in a block (unique, seen in a mempool) |", "| 2 |")
+	requireRow(t, report, "| mempool to block, same node (ms) |",
+		"mean 3000 / p50 2000 / p95 4000 / max 4000 (n=2)")
+	requireRow(t, report, "| accepted tx size (bytes) |", "mean 3000 / p50 2000 / p95 4000")
+	// 5600 witness bytes of 6000 accepted transaction bytes.
+	requireRow(t, report, "| witness share of tx bytes |", "93.3%")
+}
+
+func TestReportQuorumLatency(t *testing.T) {
+	t.Parallel()
+	dir := writeRun(t, true, 14000)
+	meta, err := json.Marshal(map[string]any{
+		"pq": true, "leios": true, "duration_seconds": 60, "clock_ticks_per_second": 100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "run.json"), meta, 0o644))
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Slot 7 is validated first at t0+1s and later at t0+2s elsewhere; the
+	// relay's quorum line lands 3 s after the first validation. Slot 8 has a
+	// quorum line but no validation span and must not produce a sample.
+	pool := spanJSON(t, "leios.vote_validation", t0, time.Second,
+		map[string]any{"block.slot": "7"})
+	relay := spanJSON(t, "leios.vote_validation", t0, 2*time.Second,
+		map[string]any{"block.slot": "7"}) +
+		`{"time":"` + t0.Add(4*time.Second).Format(time.RFC3339Nano) +
+		`","level":"INFO","msg":"` + quorumMessage + `","slot":7}` + "\n" +
+		`{"time":"` + t0.Add(5*time.Second).Format(time.RFC3339Nano) +
+		`","level":"INFO","msg":"` + quorumMessage + `","slot":8}` + "\n"
+	for name, content := range map[string]string{"pool1.out": pool, "relay.out": relay} {
+		f, err := os.OpenFile(filepath.Join(dir, "logs", name), os.O_APPEND|os.O_WRONLY, 0o644)
+		require.NoError(t, err)
+		_, err = f.WriteString(content)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+	r, err := loadRun(dir)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	writeReport(&out, []*run{r})
+	requireRow(t, out.String(),
+		"| endorser block first validated to stake quorum, per node (ms) |",
+		"mean 3000 / p50 3000 / p95 3000 / max 3000 (n=1)")
+}

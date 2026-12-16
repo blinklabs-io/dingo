@@ -32,16 +32,17 @@ import (
 )
 
 type runMeta struct {
-	PQ           bool   `json:"pq"`
-	Leios        bool   `json:"leios"`
-	Duration     int    `json:"duration_seconds"`
-	Commit       string `json:"dingo_commit"`
-	Dirty        bool   `json:"dingo_tree_dirty"`
-	GoVersion    string `json:"go_version"`
-	Nproc        int    `json:"nproc"`
-	ClockTicks   int    `json:"clock_ticks_per_second"`
-	LoadAvgStart string `json:"loadavg_start"`
-	LoadAvgEnd   string `json:"loadavg_end"`
+	PQ           bool    `json:"pq"`
+	Leios        bool    `json:"leios"`
+	TxRate       float64 `json:"tx_rate"`
+	Duration     int     `json:"duration_seconds"`
+	Commit       string  `json:"dingo_commit"`
+	Dirty        bool    `json:"dingo_tree_dirty"`
+	GoVersion    string  `json:"go_version"`
+	Nproc        int     `json:"nproc"`
+	ClockTicks   int     `json:"clock_ticks_per_second"`
+	LoadAvgStart string  `json:"loadavg_start"`
+	LoadAvgEnd   string  `json:"loadavg_end"`
 }
 
 // span holds the fields of one exported trace span the report uses.
@@ -58,6 +59,9 @@ type node struct {
 	spans map[string][]span
 	// logs counts WARN and ERROR lines by "LEVEL message".
 	logs map[string]int
+	// quorums maps an endorser block's slot to when this node saw its votes
+	// reach quorum.
+	quorums map[string]time.Time
 	// finalize is the observation.finalize span, nil when the node did not
 	// shut down gracefully.
 	finalize *span
@@ -72,6 +76,8 @@ type run struct {
 	dir   string
 	meta  runMeta
 	nodes []*node
+	// pump is nil when the run had no transaction pump.
+	pump *pumpData
 }
 
 func (r *run) label() string {
@@ -117,6 +123,7 @@ func loadRun(dir string) (*run, error) {
 		r.nodes = append(r.nodes, n)
 	}
 	loadResources(root, "resources.csv", r)
+	r.pump = loadPump(root)
 	return r, nil
 }
 
@@ -134,7 +141,13 @@ type record struct {
 	} `json:"Attributes"`
 	Msg   string `json:"msg"`
 	Level string `json:"level"`
+	Time  string `json:"time"`
+	Slot  any    `json:"slot"`
 }
+
+// quorumMessage is the log line a node writes when an endorser block's votes
+// reach the stake quorum, which is the moment its certificate can be built.
+const quorumMessage = "leios endorser block reached stake quorum"
 
 // keptSpans are the span names the report reads, besides every leios.* one.
 var keptSpans = map[string]bool{
@@ -147,7 +160,7 @@ var keptSpans = map[string]bool{
 	"block.header_validated": true, "block.body_received": true,
 	"block.body.send_call": true, "block.apply": true, "block.commit": true,
 	"block.rollback.send_call": true, "ledger.rollback.attempt": true,
-	"observation.finalize": true,
+	"observation.finalize": true, "mempool.mutation": true,
 }
 
 func attrString(v any) string {
@@ -174,6 +187,7 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 		spans:   map[string][]span{},
 		logs:    map[string]int{},
 		metrics: map[string]float64{},
+		quorums: map[string]time.Time{},
 	}
 	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<20))
 	for {
@@ -192,6 +206,13 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 		// A log attribute named "name" also fills Name, but only logs carry
 		// a message.
 		if rec.Msg != "" || rec.Name == "" {
+			if rec.Msg == quorumMessage && rec.Slot != nil {
+				slot := attrString(rec.Slot)
+				t, err := time.Parse(time.RFC3339Nano, rec.Time)
+				if _, dup := n.quorums[slot]; !dup && err == nil {
+					n.quorums[slot] = t
+				}
+			}
 			if rec.Level == "WARN" || rec.Level == "ERROR" {
 				n.logs[rec.Level+" "+rec.Msg]++
 			}
@@ -286,4 +307,91 @@ func lastScrape(root *os.Root, path string) map[string]float64 {
 		out[name] += v
 	}
 	return out
+}
+
+// pumpData is what pqpump recorded.
+type pumpData struct {
+	// first and last are the unix times of the first and last tally row.
+	first, last                int64
+	submitted, accepted        float64
+	rejected, connErrors       float64
+	rejectedBy                 map[string]float64
+	txSize, witnessBytes, fees summary
+	witnessTotal, sizeTotal    float64
+}
+
+// loadPump reads pump.csv and pump-txs.csv; it returns nil without them.
+func loadPump(root *os.Root) *pumpData {
+	f, err := root.Open("pump.csv")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	p := &pumpData{rejectedBy: map[string]float64{}}
+	var header []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), ",")
+		if header == nil {
+			header = parts
+			continue
+		}
+		if len(parts) != len(header) {
+			continue
+		}
+		vals := make([]float64, len(parts))
+		for i, v := range parts {
+			vals[i], _ = strconv.ParseFloat(v, 64)
+		}
+		if p.first == 0 {
+			p.first = int64(vals[0])
+		}
+		p.last = int64(vals[0])
+		// Rows are cumulative, so the last one holds the totals.
+		for i, name := range header {
+			switch name {
+			case "submitted":
+				p.submitted = vals[i]
+			case "accepted":
+				p.accepted = vals[i]
+			case "rejected":
+				p.rejected = vals[i]
+			case "conn_errors":
+				p.connErrors = vals[i]
+			default:
+				if kind, ok := strings.CutPrefix(name, "rej_"); ok {
+					p.rejectedBy[kind] = vals[i]
+				}
+			}
+		}
+	}
+	txs, err := root.Open("pump-txs.csv")
+	if err != nil {
+		return p
+	}
+	defer txs.Close()
+	sc = bufio.NewScanner(txs)
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), ",")
+		if len(parts) != 7 || parts[0] == "unix_ms" || parts[6] != "accepted" {
+			continue
+		}
+		size, err1 := strconv.ParseFloat(parts[3], 64)
+		wit, err2 := strconv.ParseFloat(parts[4], 64)
+		fee, err3 := strconv.ParseFloat(parts[5], 64)
+		if err1 != nil || err2 != nil || err3 != nil {
+			continue
+		}
+		p.txSize = append(p.txSize, size)
+		p.witnessBytes = append(p.witnessBytes, wit)
+		p.fees = append(p.fees, fee)
+		p.sizeTotal += size
+		p.witnessTotal += wit
+	}
+	return p
+}
+
+// idList parses a string-slice attribute as attrString renders it.
+func idList(v string) []string {
+	return strings.Fields(strings.Trim(v, "[]"))
 }

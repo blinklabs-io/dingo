@@ -1,0 +1,382 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// rejectKinds are the columns of pump.csv that count rejections by cause.
+var rejectKinds = []string{"inputs", "fee", "witness", "full", "other"}
+
+func classify(err error) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "fee"):
+		return "fee"
+	// Dingo reports a transaction whose inputs are all spent, which is what
+	// an output lost to a rollback produces, as a Dijkstra failure of type 3
+	// that the client cannot decode further.
+	case strings.Contains(msg, "input") || strings.Contains(msg, "failuretype 3"):
+		return "inputs"
+	case strings.Contains(msg, "witness") || strings.Contains(msg, "signature"):
+		return "witness"
+	case strings.Contains(msg, "full") || strings.Contains(msg, "capacity"):
+		return "full"
+	}
+	return "other"
+}
+
+type stats struct {
+	submitted, accepted, rejected, connErrors atomic.Uint64
+	byKind                                    [5]atomic.Uint64
+}
+
+type pump struct {
+	cfg   pumpConfig
+	net   *network
+	conns []*nodeConn
+	names []string
+
+	mu    sync.Mutex
+	lanes [][]utxo
+	stats stats
+
+	resync atomic.Bool
+	// chained is true when the lanes were spread over every node because
+	// each node's ledger held the split. When it is false the split is still
+	// unconfirmed, so every lane lives in the first node's mempool and the
+	// ledger cannot be used to rebuild them.
+	chained bool
+
+	logMu   sync.Mutex
+	txs     *bufio.Writer
+	samples map[string]bool
+}
+
+func run(ctx context.Context, cfg pumpConfig) error {
+	n, err := loadNetwork(cfg.dir)
+	if err != nil {
+		return err
+	}
+	p := &pump{cfg: cfg, net: n, samples: map[string]bool{}}
+	for name := range strings.SplitSeq(cfg.nodes, ",") {
+		p.names = append(p.names, name)
+		p.conns = append(p.conns, &nodeConn{
+			socket: filepath.Join(cfg.dir, "sock", name+".socket"),
+			magic:  n.magic,
+		})
+	}
+	p.lanes = make([][]utxo, len(p.conns))
+	defer func() {
+		for _, c := range p.conns {
+			c.close(ctx)
+		}
+	}()
+
+	txs, err := os.Create(filepath.Join(cfg.dir, "pump-txs.csv"))
+	if err != nil {
+		return err
+	}
+	defer txs.Close()
+	p.txs = bufio.NewWriter(txs)
+	fmt.Fprintln(p.txs, "unix_ms,node,tx_id,size_bytes,witness_bytes,fee,result")
+	defer p.txs.Flush()
+
+	mode := "classical"
+	if n.pq {
+		mode = "post-quantum"
+	}
+	fmt.Printf("pump: %s network, %.2f tx/s, %d lanes, %d payload bytes, nodes %s\n",
+		mode, cfg.rate, cfg.lanes, cfg.payload, cfg.nodes)
+
+	if err := p.waitForChain(ctx); err != nil {
+		return err
+	}
+	if err := p.split(ctx); err != nil {
+		return err
+	}
+
+	csv, err := os.Create(filepath.Join(cfg.dir, "pump.csv"))
+	if err != nil {
+		return err
+	}
+	defer csv.Close()
+	fmt.Fprintf(csv, "unix_time,submitted,accepted,rejected,conn_errors,rej_%s\n",
+		strings.Join(rejectKinds, ",rej_"))
+
+	if cfg.duration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.duration)
+		defer cancel()
+	}
+	var wg sync.WaitGroup
+	for i := range p.conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.worker(ctx, i)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.resyncLoop(ctx)
+	}()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case <-tick.C:
+			p.row(csv)
+			p.txs.Flush()
+		}
+	}
+	wg.Wait()
+	p.row(csv)
+	fmt.Printf("pump: submitted %d, accepted %d, rejected %d, connection errors %d\n",
+		p.stats.submitted.Load(), p.stats.accepted.Load(),
+		p.stats.rejected.Load(), p.stats.connErrors.Load())
+	return nil
+}
+
+func (p *pump) row(w *os.File) {
+	fmt.Fprintf(w, "%d,%d,%d,%d,%d", time.Now().Unix(),
+		p.stats.submitted.Load(), p.stats.accepted.Load(),
+		p.stats.rejected.Load(), p.stats.connErrors.Load())
+	for i := range rejectKinds {
+		fmt.Fprintf(w, ",%d", p.stats.byKind[i].Load())
+	}
+	fmt.Fprintln(w)
+}
+
+// waitForChain blocks until the first node reports a block, which means the
+// nodes are past genesis and accepting transactions.
+func (p *pump) waitForChain(ctx context.Context) error {
+	deadline := time.Now().Add(p.cfg.wait)
+	for {
+		if no, err := p.conns[0].blockNo(ctx); err == nil && no >= 1 {
+			fmt.Printf("pump: chain at block %d\n", no)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("no block before the wait elapsed")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// split turns the faucet's genesis output into one output per lane. Lanes
+// chain on these outputs, and a node can only chain on an output its mempool
+// or ledger holds, so the pump waits for the split to reach every node's
+// ledger and gives up after splitWait. Then every lane stays on the first
+// node, whose mempool holds the split.
+func (p *pump) split(ctx context.Context) error {
+	var lastErr error
+	for range 20 {
+		tx, err := buildSpend(
+			p.net.signer, p.net.fee, p.net.funds, p.net.addrRaw, p.cfg.lanes, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if _, err := p.conns[0].submit(ctx, tx.cbor); err != nil {
+			lastErr = err
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+			continue
+		}
+		fmt.Printf("pump: split submitted as %x\n", tx.id)
+		p.chained = p.waitForSplit(ctx, tx.id)
+		for i, u := range tx.outputs {
+			node := 0
+			if p.chained {
+				node = i % len(p.lanes)
+			}
+			p.lanes[node] = append(p.lanes[node], u)
+		}
+		if !p.chained {
+			fmt.Printf("pump: split not on every ledger after %s; every lane stays on %s\n",
+				p.cfg.splitWait, p.names[0])
+		}
+		return nil
+	}
+	return fmt.Errorf("split rejected: %w", lastErr)
+}
+
+func (p *pump) waitForSplit(ctx context.Context, id [32]byte) bool {
+	deadline := time.Now().Add(p.cfg.splitWait)
+	for _, c := range p.conns {
+		for {
+			if found, err := c.hasOutput(ctx, p.net.addr, id); err == nil && found {
+				break
+			}
+			if time.Now().After(deadline) || ctx.Err() != nil {
+				return false
+			}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	return true
+}
+
+func (p *pump) worker(ctx context.Context, idx int) {
+	// Each node carries an equal share of the rate, unless the lanes all sit
+	// on the first node.
+	workers := float64(len(p.conns))
+	if !p.chained {
+		if idx != 0 {
+			return
+		}
+		workers = 1
+	}
+	interval := time.Duration(float64(time.Second) * workers / p.cfg.rate)
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	conn := p.conns[idx]
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		p.mu.Lock()
+		if len(p.lanes[idx]) == 0 {
+			p.mu.Unlock()
+			continue
+		}
+		in := p.lanes[idx][0]
+		p.lanes[idx] = p.lanes[idx][1:]
+		p.mu.Unlock()
+
+		tx, err := buildSpend(
+			p.net.signer, p.net.fee, in, p.net.addrRaw, 1, p.cfg.payload,
+		)
+		if err != nil {
+			p.sample("build", err)
+			continue
+		}
+		p.stats.submitted.Add(1)
+		rejected, err := conn.submit(ctx, tx.cbor)
+		result := "accepted"
+		switch {
+		case err == nil:
+			p.stats.accepted.Add(1)
+			p.mu.Lock()
+			p.lanes[idx] = append(p.lanes[idx], tx.outputs[0])
+			p.mu.Unlock()
+		case rejected:
+			kind := classify(err)
+			result = "rejected_" + kind
+			p.stats.rejected.Add(1)
+			for i, k := range rejectKinds {
+				if k == kind {
+					p.stats.byKind[i].Add(1)
+				}
+			}
+			p.sample(kind, err)
+			if kind == "inputs" {
+				p.resync.Store(true)
+			} else {
+				p.mu.Lock()
+				p.lanes[idx] = append(p.lanes[idx], in)
+				p.mu.Unlock()
+			}
+		default:
+			result = "connection_error"
+			p.stats.connErrors.Add(1)
+			p.sample("connection", err)
+			p.mu.Lock()
+			p.lanes[idx] = append(p.lanes[idx], in)
+			p.mu.Unlock()
+		}
+		p.logMu.Lock()
+		fmt.Fprintf(p.txs, "%d,%s,%s,%d,%d,%d,%s\n", time.Now().UnixMilli(),
+			p.names[idx], hex.EncodeToString(tx.id[:]), len(tx.cbor),
+			tx.witnessBytes, tx.fee, result)
+		p.logMu.Unlock()
+	}
+}
+
+// resyncLoop rebuilds the lanes from the ledger after an input was refused,
+// which means the pump's own view of the outputs drifted from the chain.
+func (p *pump) resyncLoop(ctx context.Context) {
+	conn := &nodeConn{socket: p.conns[0].socket, magic: p.net.magic}
+	defer conn.close(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+		if !p.resync.Swap(false) || !p.chained {
+			continue
+		}
+		us, err := conn.utxosAt(ctx, p.net.addr)
+		if err == nil && len(us) == 0 {
+			err = errors.New("the ledger holds no outputs")
+		}
+		if err != nil {
+			p.sample("resync", err)
+			continue
+		}
+		p.mu.Lock()
+		for i := range p.lanes {
+			p.lanes[i] = nil
+		}
+		for i, u := range us {
+			p.lanes[i%len(p.lanes)] = append(p.lanes[i%len(p.lanes)], u)
+		}
+		p.mu.Unlock()
+		fmt.Printf("pump: resynced %d outputs from the ledger\n", len(us))
+	}
+}
+
+// sample prints the first occurrence of each distinct message.
+func (p *pump) sample(kind string, err error) {
+	msg := err.Error()
+	if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	key := kind + msg
+	if len(p.samples) < 40 && !p.samples[key] {
+		p.samples[key] = true
+		fmt.Printf("pump: %s: %s\n", kind, msg)
+	}
+}

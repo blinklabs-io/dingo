@@ -1009,16 +1009,38 @@ the Leios setting:
 | PQ Leios | `-q 1 -l 1` | PQ headers with BLS votes |
 
 Leios is active from epoch 0, as is Dijkstra on every pqnet network. A Leios
-node forges an endorser block only from a non-empty mempool and the harness
-submits no transactions, so an idle run forges none and records skipped forges
-with reason `no_transactions`; votes and certificates need transaction traffic. The BLS
-keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
+node forges an endorser block only from a non-empty mempool, so a Leios run
+needs transaction traffic: without `-r`, an idle run forges none and records
+skipped forges with reason `no_transactions`, and there are no votes or
+certificates. With `-r`, Leios nodes forge endorser blocks, vote and build
+certificates, but the Musashi genesis sets the announcement, vote and
+diffusion periods to 1000, 4000 and 7000 slots, so a certificate cannot enter
+a ranking block until 12000 slots after its announcement. Ranking-block
+snapshots of the mempool are empty meanwhile, so no pumped transaction is
+included in a block during a short Leios run, and the pump then keeps every
+lane on the first node, whose mempool chains the unconfirmed outputs. The BLS keys are the test-only ones in `testdata/leios-credentials.json`, so Leios runs
 support at most three pools. The Dijkstra genesis is the Musashi one the Docker
 Leios scenario uses.
 
 ```sh
-./pqnet/run.sh -d /path/run-pq -p 4700 -t 1800 -q 1 -l 0
+./pqnet/run.sh -d /path/run-pq -p 4700 -t 1800 -q 1 -l 0 -r 5
 ```
+
+`-r RATE` starts `pqnet/cmd/pqpump`, which submits RATE payment transactions
+per second to all four nodes over node-to-client LocalTxSubmission. It reads the
+network directory, detects the crypto from the genesis `pqCrypto` gate, and
+signs with the faucet key as Ed25519 or post-quantum witnesses. It first splits
+the faucet's genesis output into `-lanes` outputs (default 32) and waits until
+every node's ledger holds them; each tick then spends the next lane's output,
+paying the faucet address back, and chains the new output so no query is needed
+per transaction. A rejection of an input rebuilds the lanes from a
+LocalStateQuery of the faucet address. The fee is the linear minimum
+`minFeeA * size + minFeeB` of the Shelley genesis; Dijkstra adds no other
+component to a transaction with no scripts. `-payload BYTES` adds metadata to
+vary the transaction size. Without `-r` (the default, `0`) no transactions are
+sent. The pump writes `pump.csv` (cumulative submitted, accepted, rejected and
+rejections by cause, once per second), `pump-txs.csv` (one row per submission
+with size, witness bytes and fee) and `logs/pump.log`.
 
 Each node runs with complete tracing exported to stdout. Stdout also carries
 the JSON log, so `logs/NODE.out` holds both and the comparison tool separates
@@ -1026,12 +1048,14 @@ them by shape. A run directory contains `run.json` (flags, Dingo commit, Go
 version, `nproc`, load average at start and end), `logs/NODE.out` and
 `logs/NODE.err`, `metrics/NODE.prom` (a Prometheus scrape every 10 s, each
 led by a `# scrape UNIXTIME` line), and `resources.csv` (CPU ticks and RSS of
-every node every 5 s). The script stops the nodes with SIGTERM and waits, so
+every node every 5 s), and with `-r` the pump files. The script stops the nodes with SIGTERM and waits, so
 the final tracing records are written; do not kill the script with SIGKILL.
 
 ```sh
 go run ./pqnet/cmd/pqcompare /path/run-pq /path/run-classical
 ```
 
-prints one Markdown table per run, side by side. Rows the traces and metrics do
+prints one Markdown table per run, side by side, including transaction
+throughput, size, mempool-to-block latency and, for Leios runs, endorser block,
+vote, certificate and quorum-latency rows. Rows the traces and metrics do
 not carry are listed under the tables rather than estimated.
