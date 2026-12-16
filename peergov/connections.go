@@ -1102,6 +1102,11 @@ func (p *PeerGovernor) handleConnectionClosedEvent(evt event.Event) {
 		)
 		return
 	}
+	// A close for a connection already replaced under the same
+	// ConnectionId must not clear the replacement's peer state.
+	if p.config.ConnManager.IsStaleClose(e) {
+		return
+	}
 	var selectionEvents []pendingEvent
 	p.mu.Lock()
 	if e.Error != nil {

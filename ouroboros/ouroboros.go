@@ -1459,6 +1459,13 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 		)
 		return
 	}
+	// A reconnect reuses the ConnectionId and this event is delivered
+	// asynchronously, so a close for a replaced connection can arrive
+	// while its replacement is live. Everything below is keyed by
+	// ConnectionId and would tear the replacement down.
+	if o.connManager.IsStaleClose(e) {
+		return
+	}
 	connId := e.ConnectionId
 	o.cancelFutureHeaderResync(connId)
 	o.clearDeferredHeaderRecovery(connId)

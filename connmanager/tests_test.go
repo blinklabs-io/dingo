@@ -1041,3 +1041,54 @@ func TestRecycleRequestPublishesLocalCloseReason(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectionClosedEventIdentifiesClosedConnection(t *testing.T) {
+	t.Parallel()
+
+	cm, closeEvents := newConnManagerWithCloseEvents(t)
+	conn := newUnstartedConnection(t)
+	require.True(
+		t,
+		cm.addConnectionImpl(conn, false, false, "127.0.0.1:3002", "", nil),
+	)
+
+	conn.ErrorChan() <- errors.New("peer reset")
+	evt := testutil.RequireReceive(
+		t, closeEvents, testutil.AsyncWait, "no connection closed event",
+	)
+	closed, ok := evt.Data.(ConnectionClosedEvent)
+	require.True(t, ok)
+	require.Same(t, conn, closed.Connection)
+	require.False(t, cm.IsStaleClose(closed), "no live connection remains")
+}
+
+func TestIsStaleCloseDistinguishesReplacedConnection(t *testing.T) {
+	t.Parallel()
+
+	cm := NewConnectionManager(ConnectionManagerConfig{})
+	first := newUnstartedConnection(t)
+	second := newUnstartedConnection(t)
+	require.Equal(t, first.Id(), second.Id())
+	require.True(
+		t,
+		cm.addConnectionImpl(first, false, false, "127.0.0.1:3002", "", nil),
+	)
+	require.True(
+		t,
+		cm.addConnectionImpl(second, false, false, "127.0.0.1:3002", "", nil),
+	)
+	require.Same(t, second, cm.GetConnectionById(second.Id()))
+
+	id := second.Id()
+	require.True(t, cm.IsStaleClose(
+		ConnectionClosedEvent{ConnectionId: id, Connection: first},
+	))
+	require.False(t, cm.IsStaleClose(
+		ConnectionClosedEvent{ConnectionId: id, Connection: second},
+	))
+	require.False(t, cm.IsStaleClose(ConnectionClosedEvent{ConnectionId: id}))
+	var none *ConnectionManager
+	require.False(t, none.IsStaleClose(
+		ConnectionClosedEvent{ConnectionId: id, Connection: first},
+	))
+}

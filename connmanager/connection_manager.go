@@ -1076,6 +1076,7 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 					ConnectionClosedEventType,
 					ConnectionClosedEvent{
 						ConnectionId:     connId,
+						Connection:       conn,
 						Error:            err,
 						LocalCloseReason: localCloseReason,
 					},
@@ -1241,6 +1242,18 @@ func (c *ConnectionManager) GetConnectionById(
 		return info.conn
 	}
 	return nil // nil indicates connection not found
+}
+
+// IsStaleClose reports whether e describes a connection that has already been
+// replaced by a live connection with the same ConnectionId. Such a close must
+// not tear down state belonging to the replacement. An event with no
+// Connection, or one for an id with no live connection, is not stale.
+func (c *ConnectionManager) IsStaleClose(e ConnectionClosedEvent) bool {
+	if c == nil || e.Connection == nil {
+		return false
+	}
+	current := c.GetConnectionById(e.ConnectionId)
+	return current != nil && current != e.Connection
 }
 
 // GetConnectionWithDone returns the connection and a channel closed once the
