@@ -450,10 +450,16 @@ func TestActiveRefsFoldsStagedBatchesOncePerChunk(t *testing.T) {
 		require.Len(t, refs, accounts+2)
 		return asked.Load()
 	}
-	few, many := folds(3), folds(60)
+	// The two staged accounts join the listed ones, so activeAccountChunk-2
+	// listed accounts fill one chunk and one more starts a second.
+	few := folds(3)
+	oneChunk := folds(activeAccountChunk - 2)
+	twoChunks := folds(activeAccountChunk - 1)
 	require.Positive(t, few, "the fold was not observed")
-	require.Equal(t, few, many,
+	require.Equal(t, few, oneChunk,
 		"the staged batches are folded once per chunk, not once per account")
+	require.Greater(t, twoChunks, oneChunk,
+		"a second chunk folds the staged batches again")
 }
 
 // A writer waiting for utxoSetApplyMu gets it during a long read, not after

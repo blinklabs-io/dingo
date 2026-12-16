@@ -41,8 +41,13 @@ func (ls *LedgerState) accountListSource(
 
 // activeRefs returns the credential of every active account.
 func (src accountSource) activeRefs() ([]models.StakeCredentialRef, error) {
-	out := make([]models.StakeCredentialRef, 0)
-	err := src.eachActiveAccount(
+	refs, err := src.activeCandidates()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.StakeCredentialRef, 0, len(refs))
+	err = src.eachActiveOf(
+		refs,
 		func(ref models.StakeCredentialRef, _ *models.Account) error {
 			out = append(out, ref)
 			return nil
@@ -70,14 +75,32 @@ const activeAccountChunk = 10_000
 func (src accountSource) eachActiveAccount(
 	fn func(models.StakeCredentialRef, *models.Account) error,
 ) error {
+	refs, err := src.activeCandidates()
+	if err != nil {
+		return err
+	}
+	return src.eachActiveOf(refs, fn)
+}
+
+// activeCandidates returns the credentials the set lists as active and those
+// the batches txn sees may have changed. eachActiveOf confirms each.
+func (src accountSource) activeCandidates() (
+	[]models.StakeCredentialRef,
+	error,
+) {
 	refs, err := src.ar.ActiveAccountRefs()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	refs, err = src.stagedAccountRefs(refs, refSet(refs))
-	if err != nil {
-		return err
-	}
+	return src.stagedAccountRefs(refs, refSet(refs))
+}
+
+// eachActiveOf is eachActiveAccount over refs, the credentials
+// activeCandidates returned.
+func (src accountSource) eachActiveOf(
+	refs []models.StakeCredentialRef,
+	fn func(models.StakeCredentialRef, *models.Account) error,
+) error {
 	for start := 0; start < len(refs); start += activeAccountChunk {
 		chunk := refs[start:min(start+activeAccountChunk, len(refs))]
 		if err := src.eachActiveInChunk(chunk, fn); err != nil {
