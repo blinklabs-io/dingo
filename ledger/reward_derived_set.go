@@ -126,8 +126,13 @@ type rewardDerivedStaged struct {
 func (ls *LedgerState) rewardDerivedStagedOps(
 	txn ledgerdb.Txn,
 ) rewardDerivedStaged {
+	return rewardDerivedStagedOf(ls.stagedEpochStateOps(txn))
+}
+
+// rewardDerivedStagedOf folds the staged batches' derived changes in order.
+func rewardDerivedStagedOf(ops []epochStateOps) rewardDerivedStaged {
 	var st rewardDerivedStaged
-	for _, o := range ls.stagedEpochStateOps(txn) {
+	for _, o := range ops {
 		if o.rollbackTo != nil {
 			to := *o.rollbackTo
 			if st.ceiling == nil || to < *st.ceiling {

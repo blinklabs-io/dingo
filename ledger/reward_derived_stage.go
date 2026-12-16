@@ -152,11 +152,11 @@ func (s stagingLedgerDB) GetRewardAccountOutputsAfter(
 	if limit <= 0 {
 		return nil, nil
 	}
-	v, err := s.derivedServed(txn)
-	if err != nil {
-		return nil, err
+	r := s.ls.rewardDerivedServing(txn)
+	if r == nil {
+		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyRewardOutputs)
 	}
-	return v.accountsAfter(epoch, after, limit)
+	return s.ls.rewardAccountsAfter(r, txn, epoch, after, limit)
 }
 
 // GetRewardAccountOutputsForEligibility returns every output of the

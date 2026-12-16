@@ -322,6 +322,9 @@ type utxoSetBatch struct {
 	rewardBlocks  []RewardBlockChange
 	rewardInputs  []RewardInputChange
 	rewardDerived []RewardDerivedChange
+	// rewardAfter pages the staged account outputs for the batch's
+	// transaction (see rewardAfterIndex).
+	rewardAfter   *rewardAfterIndex
 	committee     []CommitteeChange
 	proposals     []ProposalChange
 	votes         []VoteChange
