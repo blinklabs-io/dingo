@@ -68,45 +68,45 @@ func (a *databaseAdapter) GetMidnightAriadneParamsAtOrBeforeEpoch(
 	)
 }
 
-func (a *databaseAdapter) GetMidnightEpochCandidatesByEpoch(
+func (a *databaseAdapter) ReadEpochCandidates(
 	ctx context.Context,
+	fn func(EpochCandidatesReader) error,
+) error {
+	txn, err := a.readTransaction(ctx)
+	if err != nil {
+		return err
+	}
+	defer txn.Release()
+	return fn(&epochCandidatesReader{db: a.db, txn: txn})
+}
+
+// epochCandidatesReader reads every row through one transaction.
+type epochCandidatesReader struct {
+	db  *database.Database
+	txn *database.Txn
+}
+
+func (r *epochCandidatesReader) GetMidnightEpochCandidatesByEpoch(
 	epoch uint64,
 ) (*models.MidnightEpochCandidates, error) {
-	txn, err := a.readTransaction(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer txn.Release()
-	return a.db.Metadata().GetMidnightEpochCandidatesByEpoch(
-		epoch, txn.Metadata(),
+	return r.db.Metadata().GetMidnightEpochCandidatesByEpoch(
+		epoch, r.txn.Metadata(),
 	)
 }
 
-func (a *databaseAdapter) GetMidnightCommitteeCandidateRegistrationsByTxHashes(
-	ctx context.Context,
+func (r *epochCandidatesReader) GetMidnightCommitteeCandidateRegistrationsByTxHashes(
 	txHashes [][]byte,
 ) ([]models.MidnightCommitteeCandidateRegistration, error) {
-	txn, err := a.readTransaction(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer txn.Release()
-	return a.db.Metadata().GetMidnightCommitteeCandidateRegistrationsByTxHashes(
-		txHashes, txn.Metadata(),
+	return r.db.Metadata().GetMidnightCommitteeCandidateRegistrationsByTxHashes(
+		txHashes, r.txn.Metadata(),
 	)
 }
 
-func (a *databaseAdapter) GetPoolStakeSnapshotsByEpoch(
-	ctx context.Context,
+func (r *epochCandidatesReader) GetPoolStakeSnapshotsByEpoch(
 	epoch uint64,
 	snapshotType string,
 ) ([]*models.PoolStakeSnapshot, error) {
-	txn, err := a.readTransaction(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer txn.Release()
-	return a.db.GetPoolStakeSnapshotsByEpoch(epoch, snapshotType, txn)
+	return r.db.GetPoolStakeSnapshotsByEpoch(epoch, snapshotType, r.txn)
 }
 
 func (a *databaseAdapter) GetEpoch(

@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/midnight"
 	"github.com/blinklabs-io/dingo/midnight/server"
@@ -1015,5 +1016,90 @@ func TestGetStableBlock_EpochBoundaryBlockAfterAsOfTip(t *testing.T) {
 		t,
 		resp.GetBlock(),
 		"boundary block after the as-of tip must not be stable",
+	)
+}
+
+// replayingDatabase runs replace once, right after the candidate snapshot row
+// is read, standing in for an epoch-boundary rollback and replay that commits
+// between the reads of one GetEpochCandidates response.
+type replayingDatabase struct {
+	server.MidnightDatabase
+	replace func()
+}
+
+func (d *replayingDatabase) ReadEpochCandidates(
+	ctx context.Context,
+	fn func(server.EpochCandidatesReader) error,
+) error {
+	return d.MidnightDatabase.ReadEpochCandidates(
+		ctx,
+		func(r server.EpochCandidatesReader) error {
+			return fn(&replayingReader{EpochCandidatesReader: r, replace: d.replace})
+		},
+	)
+}
+
+type replayingReader struct {
+	server.EpochCandidatesReader
+	replace func()
+	once    sync.Once
+}
+
+func (r *replayingReader) GetMidnightEpochCandidatesByEpoch(
+	epoch uint64,
+) (*models.MidnightEpochCandidates, error) {
+	snapshot, err := r.EpochCandidatesReader.GetMidnightEpochCandidatesByEpoch(epoch)
+	r.once.Do(r.replace)
+	return snapshot, err
+}
+
+// TestGetEpochCandidates_ReadsOneSnapshot verifies a replay that commits
+// between the candidate read and the stake read does not reach the response:
+// the stake distribution must come from the same snapshot as the candidates.
+func TestGetEpochCandidates_ReadsOneSnapshot(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	blob, err := cbor.Marshal([]candidateEntryCbor{
+		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
+	})
+	require.NoError(t, err)
+	require.NoError(t, midnightWriter(t, db).UpsertEpochCandidates(
+		&models.MidnightEpochCandidates{
+			Epoch: 7, BlockNumber: 700, CandidatesCbor: blob,
+		},
+	))
+	saveStake := func(stake uint64) error {
+		return db.Metadata().SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{{
+			Epoch:          7,
+			SnapshotType:   models.PoolStakeSnapshotTypeMark,
+			PoolKeyHash:    []byte{0x01},
+			TotalStake:     types.Uint64(stake),
+			DelegatorCount: 1,
+			CapturedSlot:   1,
+		}}, nil)
+	}
+	require.NoError(t, saveStake(100))
+
+	var replaceErr error
+	addr := startTestServerWithConfig(t, server.Config{
+		Database: &replayingDatabase{
+			MidnightDatabase: server.NewDatabase(db),
+			replace:          func() { replaceErr = saveStake(999) },
+		},
+		SlotTimer: fakeSlotTimer{},
+	})
+	resp, err := dialClient(t, addr).GetEpochCandidates(
+		callCtx(t),
+		&midnight.EpochCandidatesRequest{Epoch: 7},
+	)
+	require.NoError(t, err)
+	require.NoError(t, replaceErr)
+	require.Len(t, resp.GetCandidates(), 1)
+	require.Len(t, resp.GetStakeDistribution(), 1)
+	require.Equal(
+		t,
+		uint64(100),
+		resp.GetStakeDistribution()[0].GetStake(),
+		"stake distribution came from a later snapshot than the candidates",
 	)
 }

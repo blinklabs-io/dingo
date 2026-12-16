@@ -81,24 +81,15 @@ type MidnightDatabase interface {
 		ctx context.Context,
 		epoch uint64,
 	) (*models.MidnightAriadneParams, error)
-	GetMidnightEpochCandidatesByEpoch(
+	// ReadEpochCandidates runs fn against one read snapshot of the candidate
+	// snapshot, registration, and stake snapshot rows, so a response composed
+	// from them cannot mix data from before and after a rollback and replay.
+	// fn must not call back into the database: the snapshot holds a pool
+	// connection until fn returns.
+	ReadEpochCandidates(
 		ctx context.Context,
-		epoch uint64,
-	) (*models.MidnightEpochCandidates, error)
-	// GetMidnightCommitteeCandidateRegistrationsByTxHashes returns the
-	// on-chain provenance (block/slot/tx-index/tx-inputs) for candidate
-	// UTxOs whose creating tx hash is in txHashes, for GetEpochCandidates to
-	// join against the (tx_hash, output_index, datum) membership decoded
-	// from a MidnightEpochCandidates snapshot.
-	GetMidnightCommitteeCandidateRegistrationsByTxHashes(
-		ctx context.Context,
-		txHashes [][]byte,
-	) ([]models.MidnightCommitteeCandidateRegistration, error)
-	GetPoolStakeSnapshotsByEpoch(
-		ctx context.Context,
-		epoch uint64,
-		snapshotType string,
-	) ([]*models.PoolStakeSnapshot, error)
+		fn func(EpochCandidatesReader) error,
+	) error
 	GetEpoch(ctx context.Context, epochId uint64) (*models.Epoch, error)
 	GetEpochBySlot(ctx context.Context, slot uint64) (*models.Epoch, error)
 	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
@@ -115,6 +106,26 @@ type MidnightDatabase interface {
 	// primary-chain block at its own index. A block a rollback replaced or
 	// deleted is not canonical.
 	IsCanonicalBlock(ctx context.Context, hash []byte) (bool, error)
+}
+
+// EpochCandidatesReader reads the rows behind GetEpochCandidates from the
+// single snapshot opened by MidnightDatabase.ReadEpochCandidates.
+type EpochCandidatesReader interface {
+	GetMidnightEpochCandidatesByEpoch(
+		epoch uint64,
+	) (*models.MidnightEpochCandidates, error)
+	// GetMidnightCommitteeCandidateRegistrationsByTxHashes returns the
+	// on-chain provenance (block/slot/tx-index/tx-inputs) for candidate
+	// UTxOs whose creating tx hash is in txHashes, to join against the
+	// (tx_hash, output_index, datum) membership decoded from a
+	// MidnightEpochCandidates snapshot.
+	GetMidnightCommitteeCandidateRegistrationsByTxHashes(
+		txHashes [][]byte,
+	) ([]models.MidnightCommitteeCandidateRegistration, error)
+	GetPoolStakeSnapshotsByEpoch(
+		epoch uint64,
+		snapshotType string,
+	) ([]*models.PoolStakeSnapshot, error)
 }
 
 // Config holds the configuration for the Midnight gRPC server.
