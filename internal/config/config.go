@@ -2468,7 +2468,8 @@ type MithrilSignerConfig struct {
 	ColdVKey string `yaml:"coldVkey"           envconfig:"DINGO_MITHRIL_SIGNER_COLD_VKEY"`
 	// STMKey is the file holding the signer's own Mithril signing key. It is
 	// created on first start and must be kept, since the aggregator knows the
-	// matching public key.
+	// matching public key. It must lie outside databasePath, which a
+	// database restore empties.
 	STMKey string `yaml:"stmKey"             envconfig:"DINGO_MITHRIL_SIGNER_STM_KEY"`
 	// AggregatorEndpoint is the aggregator the signer registers and submits
 	// to. If empty, mithril.aggregatorUrl is used, then the network default.

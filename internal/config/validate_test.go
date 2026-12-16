@@ -2798,6 +2798,26 @@ func TestValidateMithrilSigner(t *testing.T) {
 			wantErr: "missing required settings: [kesKey stmKey]",
 		},
 		{
+			name: "stm key inside the database path",
+			modify: func(c *Config) {
+				c.DatabasePath = dir
+			},
+			wantErr: "mithril.signer.stmKey must not be inside databasePath",
+		},
+		{
+			name: "kes key inside the database path",
+			modify: func(c *Config) {
+				c.DatabasePath = filepath.Dir(dir)
+			},
+			wantErr: "mithril.signer.kesKey must not be inside databasePath",
+		},
+		{
+			name: "key files beside the database path",
+			modify: func(c *Config) {
+				c.DatabasePath = filepath.Join(dir, "db")
+			},
+		},
+		{
 			name: "key file does not exist",
 			modify: func(c *Config) {
 				c.Mithril.Signer.ColdVKey = filepath.Join(dir, "absent")

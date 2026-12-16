@@ -1880,17 +1880,32 @@ func sameFilePath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	resolve := func(path string) string {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return filepath.Clean(path)
-		}
-		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
-			return resolved
-		}
-		return filepath.Clean(absolute)
+	return resolveFilePath(a) == resolveFilePath(b)
+}
+
+// resolveFilePath returns path made absolute with symbolic links resolved as
+// far as the path exists.
+func resolveFilePath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
 	}
-	return resolve(a) == resolve(b)
+	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+		return resolved
+	}
+	return filepath.Clean(absolute)
+}
+
+// pathInside reports whether path is dir or lies under it.
+func pathInside(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(resolveFilePath(dir), resolveFilePath(path))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // validateDMQTopologyFile checks that a configured DMQ topology file is a
@@ -2031,6 +2046,22 @@ func (c *Config) validateMithrilSigner() []error {
 				"invalid %s: must use https unless "+
 					"mithril.allowInsecureHttp is set",
 				setting,
+			))
+		}
+	}
+	// A live restore empties the database directory, so a key kept there is
+	// lost, and the STM key cannot be recreated under the same registration.
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+		{"stmKey", signer.STMKey},
+	} {
+		if pathInside(setting.value, c.DatabasePath) {
+			errs = append(errs, fmt.Errorf(
+				"mithril.signer.%s must not be inside databasePath: "+
+					"a database restore deletes it",
+				setting.name,
 			))
 		}
 	}
