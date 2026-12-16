@@ -98,9 +98,10 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 	txs, err := meshDB.GetTransactionsByBlockHash(ctx, lastHash)
 	require.NoError(t, err)
 	require.Len(t, txs, len(txHashes))
-	utxos, err := meshDB.UtxosByAddress(ctx, addrs[:1])
+	current, currentTip, err := meshDB.UtxoBalanceByAddress(ctx, addrs[0])
 	require.NoError(t, err)
-	require.NotEmpty(t, utxos, "Mesh account balance")
+	require.NotZero(t, current.UtxoCount, "Mesh account balance")
+	require.Equal(t, lastHash, currentTip.Point.Hash)
 	scanned := 0
 	_, err = meshDB.ScanUtxosByAddress(
 		ctx,
@@ -116,10 +117,10 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.Equal(t, len(utxos), scanned, "Mesh account coins")
+	require.EqualValues(t, current.UtxoCount, scanned, "Mesh account coins")
 	balance, err := meshDB.UtxoBalanceByAddressAtSlot(ctx, addrs[0], lastSlot)
 	require.NoError(t, err)
-	require.EqualValues(t, len(utxos), balance.UtxoCount,
+	require.Equal(t, current.UtxoCount, balance.UtxoCount,
 		"Mesh historical account balance")
 
 	queryDB := n.utxorpcQueryDatabase()
@@ -137,7 +138,7 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		1<<20,
 	)
 	require.NoError(t, err)
-	require.Len(t, page.Utxos, len(utxos), "UTxO RPC SearchUtxos")
+	require.Len(t, page.Utxos, scanned, "UTxO RPC SearchUtxos")
 	tip, err := queryDB.Tip()
 	require.NoError(t, err)
 	require.Equal(t, lastSlot, tip.Point.Slot)
