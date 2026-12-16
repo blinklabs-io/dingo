@@ -410,8 +410,10 @@ func connectionSummaryTotals(summary peerConnectionSummary) (int, int, int) {
 	return duplexCount, unidirectionalCount, prunableCount
 }
 
+// hasFullDuplex reports whether an NtN connection, inbound or outbound,
+// negotiated InitiatorAndResponder mode.
 func (c *ConnectionManager) hasFullDuplex(info *connectionInfo) bool {
-	if info == nil || !info.isInbound || info.isNtC || info.conn == nil {
+	if info == nil || info.isNtC || info.conn == nil {
 		return false
 	}
 	return connectionIsDuplex(info.conn)
@@ -486,21 +488,21 @@ func (c *ConnectionManager) updateConnectionMetricsLocked(
 	if add {
 		if info.isInbound {
 			c.inboundCount++
-			if c.hasFullDuplex(info) {
-				c.fullDuplexCount++
-			}
 		} else {
 			c.outboundCount++
+		}
+		if c.hasFullDuplex(info) {
+			c.fullDuplexCount++
 		}
 		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
 	} else {
 		if info.isInbound {
 			c.inboundCount--
-			if c.hasFullDuplex(info) {
-				c.fullDuplexCount--
-			}
 		} else {
 			c.outboundCount--
+		}
+		if c.hasFullDuplex(info) {
+			c.fullDuplexCount--
 		}
 		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, false)
 	}
@@ -521,11 +523,11 @@ func (c *ConnectionManager) rebuildConnectionMetricsLocked() {
 		}
 		if info.isInbound {
 			c.inboundCount++
-			if c.hasFullDuplex(info) {
-				c.fullDuplexCount++
-			}
 		} else {
 			c.outboundCount++
+		}
+		if c.hasFullDuplex(info) {
+			c.fullDuplexCount++
 		}
 		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
 	}
