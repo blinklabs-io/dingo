@@ -18,6 +18,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -576,8 +577,53 @@ func TestGetEpochCandidates_WaitsForIndexedStakeDistribution(t *testing.T) {
 	require.Len(t, resp.GetStakeDistribution(), 1)
 	require.Equal(t, uint64(100), resp.GetStakeDistribution()[0].GetStake())
 
+	setTip(799, true)
+	_, err = get(8)
+	require.Equal(t, codes.Unavailable, status.Code(err), "tip rolled back")
+
 	_, err = get(999)
 	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
+// TestGetEpochCandidates_RollbackDuringRequestIsUnavailable covers a rollback
+// that commits after the tip check and before the stake rows are read: the
+// tip seen by the first read covers the snapshot block, the one seen after
+// the stake read does not, so the stake rows may belong to the rolled-back
+// view.
+func TestGetEpochCandidates_RollbackDuringRequestIsUnavailable(t *testing.T) {
+	t.Parallel()
+	db := newTestDatabase(t)
+	blob, err := cbor.Marshal([]candidateEntryCbor{
+		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
+	})
+	require.NoError(t, err)
+	require.NoError(t, midnightWriter(t, db).UpsertEpochCandidates(
+		&models.MidnightEpochCandidates{
+			Epoch: 8, BlockNumber: 800, CandidatesCbor: blob,
+		},
+	))
+	var tipReads atomic.Int64
+	addr := startTestServerWithConfig(
+		t,
+		server.Config{
+			Database: server.NewBoundedDatabase(
+				server.NewDatabase(db),
+				func(context.Context) (uint64, uint64, bool, error) {
+					if tipReads.Add(1) == 1 {
+						return 8000, 800, true, nil
+					}
+					return 7990, 799, true, nil
+				},
+			),
+			SlotTimer: fakeSlotTimer{},
+		},
+	)
+	_, err = dialClient(t, addr).GetEpochCandidates(
+		callCtx(t),
+		&midnight.EpochCandidatesRequest{Epoch: 8},
+	)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.EqualValues(t, 2, tipReads.Load())
 }
 
 // TestGetEpochCandidates_MissingRegistrationLeavesProvenanceZero documents
