@@ -93,3 +93,32 @@ func TestSummaryRequiresEveryPoolToReloadRotatedCredentials(t *testing.T) {
 	ok.nodes[0].metrics["dingo_forge_opcert_counter_onchain"] = 1
 	require.Empty(t, problems(collect(ok)))
 }
+
+func TestSummaryCountsIncludedTransactionsAndThroughput(t *testing.T) {
+	t.Parallel()
+	r := writeSummaryRun(t, 1000)
+	t0 := time.Now()
+	mutations := spanJSON(t, "mempool.mutation", t0, 0, map[string]any{
+		"mempool.mutation.cause": "admitted", "mempool.mutation.tx_ids": []string{"t1", "t2", "t3"},
+	}) + spanJSON(t, "mempool.mutation", t0.Add(2*time.Second), 0, map[string]any{
+		"mempool.mutation.cause": "included", "mempool.mutation.tx_ids": []string{"t1", "t2", "t3"},
+	})
+	f, err := os.OpenFile(filepath.Join(r.dir, "logs", "relay.out"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteString(mutations)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.NoError(t, os.WriteFile(filepath.Join(r.dir, "pump.csv"), []byte(
+		"unix_time,submitted,accepted,rejected,conn_errors,rej_inputs,rejected_other\n"+
+			"100,6,6,0,0,0,0\n"), 0o644))
+	r, err = loadRun(r.dir)
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	require.NoError(t, writeSummary(&out, []group{{label: "praos", runs: []*run{r}}}, nil))
+	report := out.String()
+	requireRow(t, report, "| Transactions included |", "| 3.00 |")
+	requireRow(t, report, "| Transactions included (%) |", "| 50.0 |")
+	// 3 transactions over the fixture's 60-second run.
+	requireRow(t, report, "| Included throughput (tx/s) |", "| 0.05 |")
+}

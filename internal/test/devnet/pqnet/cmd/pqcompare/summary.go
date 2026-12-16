@@ -132,7 +132,9 @@ func headline(st *stats) []metric {
 	add("Forged blocks nobody adopted (%)", 100*float64(st.orphaned())/forged, forged > 0)
 	if p := r.pump; p != nil {
 		add("Transactions submitted", p.submitted, true)
+		add("Transactions included", float64(len(st.confirmed)), true)
 		add("Transactions included (%)", 100*float64(len(st.confirmed))/p.submitted, p.submitted > 0)
+		add("Included throughput (tx/s)", float64(len(st.confirmed))/float64(r.meta.Duration), r.meta.Duration > 0)
 	}
 	v, ok = pct(st.rows["mempool to block (ms)"], 50)
 	add("Mempool to block, p50 (s)", v/1000, ok)
