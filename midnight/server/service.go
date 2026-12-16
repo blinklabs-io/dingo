@@ -258,8 +258,7 @@ func (s *service) GetEpochCandidates(
 				"no candidate snapshot for the requested epoch",
 			)
 		}
-		var readErr epochReadError
-		if errors.As(err, &readErr) {
+		if readErr, ok := errors.AsType[epochReadError](err); ok {
 			return nil, s.internalError(readErr.op, readErr.err)
 		}
 		return nil, s.internalError("read epoch candidates", err)
