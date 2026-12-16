@@ -15,6 +15,8 @@
 package peergov
 
 import (
+	"slices"
+
 	"github.com/blinklabs-io/dingo/connmanager"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
@@ -185,6 +187,13 @@ type connectionCountKey struct {
 	source, direction, mode string
 }
 
+// localRootAccessPoint is one configured local root access point: the group
+// it is listed in and its address as configured.
+type localRootAccessPoint struct {
+	group   string
+	address string
+}
+
 type localRootUsage struct {
 	group       string
 	accessPoint string
@@ -210,6 +219,8 @@ type usagePeer struct {
 	source      string
 	group       string
 	isLocalRoot bool
+	// localRoots are the configured local root pairs merged into the peer.
+	localRoots []localRootAccessPoint
 }
 
 // connectionUsage computes the connection usage metrics. It must be called
@@ -227,6 +238,7 @@ func (p *PeerGovernor) connectionUsage() connectionUsage {
 			source:      peer.Source.String(),
 			group:       peer.GroupID,
 			isLocalRoot: peer.Source == PeerSourceTopologyLocalRoot,
+			localRoots:  slices.Clone(peer.localRootAccessPoints),
 		}
 		if peer.Connection != nil {
 			up.connId = peer.Connection.Id
@@ -270,23 +282,28 @@ func (p *PeerGovernor) connectionUsage() connectionUsage {
 	}
 	// One state per (group, access point): a duplicate label pair would make
 	// the whole scrape fail, and a re-resolved address can briefly leave two
-	// peers carrying the same configured access point.
-	type rootKey struct{ group, accessPoint string }
-	rootByKey := make(map[rootKey]*localRootUsage)
+	// peers carrying the same configured access point. A peer reports every
+	// configured pair merged into it, or else its own group and address.
+	rootByKey := make(map[localRootAccessPoint]*localRootUsage)
 	var rootOrder []*localRootUsage
-	rootState := make(map[int]*localRootUsage)
+	rootState := make(map[int][]*localRootUsage)
 	for i, up := range peers {
 		if !up.isLocalRoot {
 			continue
 		}
-		key := rootKey{up.group, up.address}
-		root, ok := rootByKey[key]
-		if !ok {
-			root = &localRootUsage{group: up.group, accessPoint: up.address}
-			rootByKey[key] = root
-			rootOrder = append(rootOrder, root)
+		keys := up.localRoots
+		if len(keys) == 0 {
+			keys = []localRootAccessPoint{{group: up.group, address: up.address}}
 		}
-		rootState[i] = root
+		for _, key := range keys {
+			root, ok := rootByKey[key]
+			if !ok {
+				root = &localRootUsage{group: key.group, accessPoint: key.address}
+				rootByKey[key] = root
+				rootOrder = append(rootOrder, root)
+			}
+			rootState[i] = append(rootState[i], root)
+		}
 	}
 	for _, ci := range conns {
 		idx, ok := byConn[connectionKey(ci.Id)]
@@ -317,7 +334,10 @@ func (p *PeerGovernor) connectionUsage() connectionUsage {
 		if sends {
 			u.sending[source]++
 		}
-		if root := rootState[idx]; ok && root != nil {
+		if !ok {
+			continue
+		}
+		for _, root := range rootState[idx] {
 			root.connected = true
 			root.following = root.following || follows
 			root.sending = root.sending || sends

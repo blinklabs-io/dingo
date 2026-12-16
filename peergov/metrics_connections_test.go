@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -365,5 +366,68 @@ func TestConnectionUsageDuplicateAccessPointIsReportedOnce(t *testing.T) {
 
 	_, err := f.reg.Gather()
 	require.NoError(t, err, "a duplicate label pair must not fail the scrape")
+	require.Equal(t, 1, f.seriesCount(t, usageMetricRootConn))
+}
+
+// Topology loading merges access points that resolve to one endpoint into one
+// peer, and an access point listed in two groups is one peer too. Every
+// configured (group, access_point) pair keeps its own series and reports the
+// state of the peer it merged into.
+func TestConnectionUsageLocalRootsMergedByTopologyKeepEverySeries(t *testing.T) {
+	t.Parallel()
+	f := newUsageFixture(t)
+
+	const (
+		spelled = "[2001:db8:0:0::1]:3001" // resolves to merged
+		merged  = "[2001:db8::1]:3001"
+		shared  = "44.0.6.1:3001" // listed in both groups
+	)
+	ap := func(addr string) topology.TopologyConfigP2PAccessPoint {
+		return topology.TopologyConfigP2PAccessPoint{Address: addr, Port: 3001}
+	}
+	f.pg.LoadTopologyConfig(&topology.TopologyConfig{
+		LocalRoots: []topology.TopologyConfigP2PLocalRoot{
+			{
+				AccessPoints: []topology.TopologyConfigP2PAccessPoint{
+					ap("2001:db8:0:0::1"), ap("2001:db8::1"), ap("44.0.6.1"),
+				},
+				Valency: 3,
+			},
+			{
+				AccessPoints: []topology.TopologyConfigP2PAccessPoint{
+					ap("44.0.6.1"),
+				},
+				Valency: 1,
+			},
+		},
+	})
+	conn := f.addConn(t, merged, false, false)
+	f.attach(merged, conn)
+	f.sessions.set(conn, true, false)
+
+	labels := func(group, ap string) map[string]string {
+		return map[string]string{"group": group, "access_point": ap}
+	}
+	for _, accessPoint := range []string{spelled, merged} {
+		f.requireValue(t, 1, usageMetricRootConn, labels("local-root-0", accessPoint))
+		f.requireValue(t, 1, usageMetricRootFollow, labels("local-root-0", accessPoint))
+		f.requireValue(t, 0, usageMetricRootSend, labels("local-root-0", accessPoint))
+	}
+	for _, group := range []string{"local-root-0", "local-root-1"} {
+		f.requireValue(t, 0, usageMetricRootConn, labels(group, shared))
+	}
+	require.Equal(t, 4, f.seriesCount(t, usageMetricRootConn),
+		"one series per configured (group, access_point) pair")
+
+	// A reload replaces the configured pairs.
+	f.pg.LoadTopologyConfig(&topology.TopologyConfig{
+		LocalRoots: []topology.TopologyConfigP2PLocalRoot{{
+			AccessPoints: []topology.TopologyConfigP2PAccessPoint{
+				ap("2001:db8::1"),
+			},
+			Valency: 1,
+		}},
+	})
+	f.requireValue(t, 1, usageMetricRootConn, labels("local-root-0", merged))
 	require.Equal(t, 1, f.seriesCount(t, usageMetricRootConn))
 }
