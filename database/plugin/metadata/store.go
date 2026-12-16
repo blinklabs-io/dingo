@@ -3597,8 +3597,8 @@ type MetadataStore interface {
 	) ([]*models.RewardAccountOutput, error)
 
 	// GetRewardAccountOutputsAfter returns up to limit of an epoch's reward
-	// account outputs that follow the given one in credential tag, staking
-	// key, pool key hash and reward type order; nil starts at the first.
+	// account outputs that follow the given one in pool key hash, credential
+	// tag, staking key and reward type order; nil starts at the first.
 	GetRewardAccountOutputsAfter(
 		epoch uint64,
 		after *models.RewardAccountOutput,

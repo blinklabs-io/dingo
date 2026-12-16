@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -23,11 +24,12 @@ import (
 )
 
 // Reading an epoch's account outputs after a position, a page at a time,
-// returns the rows GetRewardAccountOutputs does, in its order, with a
-// credential's outputs split across pages and no other epoch's rows.
+// returns the rows GetRewardAccountOutputs does, in pool order, with a pool's
+// outputs split across pages and no other epoch's rows. Each page seeks the
+// epoch-and-pool index from the position, with no sort of the epoch's rows.
 func TestGetRewardAccountOutputsAfterPagesTheEpoch(t *testing.T) {
 	t.Parallel()
-	store, _ := newRecordingSQLiteStore(t)
+	store, recorder := newRecordingSQLiteStore(t)
 	var outputs []*models.RewardAccountOutput
 	for epoch := uint64(3); epoch <= 4; epoch++ {
 		for i := range 11 {
@@ -52,6 +54,7 @@ func TestGetRewardAccountOutputsAfterPagesTheEpoch(t *testing.T) {
 	want, err := store.GetRewardAccountOutputs(3, nil)
 	require.NoError(t, err)
 	require.Len(t, want, 44)
+	mark := len(recorder.snapshot())
 
 	for _, limit := range []int{1, 3, 4, 43, 44, 45} {
 		var got []*models.RewardAccountOutput
@@ -73,6 +76,21 @@ func TestGetRewardAccountOutputsAfterPagesTheEpoch(t *testing.T) {
 			require.True(t, outputBefore(got[i-1], got[i]), "limit %d", limit)
 		}
 	}
+	var paged int
+	for _, statement := range recorder.snapshot()[mark:] {
+		if !strings.Contains(statement, "FROM reward_account_output") {
+			continue
+		}
+		paged++
+		args := make([]any, strings.Count(statement, "?"))
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		require.Contains(t, plan,
+			"SEARCH reward_account_output USING INDEX "+
+				"idx_reward_account_output_epoch_pool_cred_type",
+			"statement: %s", statement)
+		require.NotContains(t, plan, "TEMP B-TREE", "statement: %s", statement)
+	}
+	require.Positive(t, paged)
 	none, err := store.GetRewardAccountOutputsAfter(3, nil, 0, nil)
 	require.NoError(t, err)
 	require.Empty(t, none)
@@ -82,14 +100,14 @@ func TestGetRewardAccountOutputsAfterPagesTheEpoch(t *testing.T) {
 }
 
 func outputBefore(a, b *models.RewardAccountOutput) bool {
+	if string(a.PoolKeyHash) != string(b.PoolKeyHash) {
+		return string(a.PoolKeyHash) < string(b.PoolKeyHash)
+	}
 	if a.CredentialTag != b.CredentialTag {
 		return a.CredentialTag < b.CredentialTag
 	}
 	if string(a.StakingKey) != string(b.StakingKey) {
 		return string(a.StakingKey) < string(b.StakingKey)
-	}
-	if string(a.PoolKeyHash) != string(b.PoolKeyHash) {
-		return string(a.PoolKeyHash) < string(b.PoolKeyHash)
 	}
 	return a.RewardType < b.RewardType
 }

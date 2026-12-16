@@ -1059,8 +1059,10 @@ ORDER BY pool_key_hash, credential_tag, staking_key, reward_type`),
 }
 
 // GetRewardAccountOutputsAfter returns up to limit of the epoch's reward
-// account outputs that follow after in credential tag, staking key, pool key
-// hash and reward type order; a nil after starts at the first.
+// account outputs that follow after in pool key hash, credential tag, staking
+// key and reward type order; a nil after starts at the first. The order is
+// that of idx_reward_account_output_epoch_pool_cred_type, so each page seeks
+// the index from after instead of sorting the rest of the epoch.
 func (s *Store) GetRewardAccountOutputsAfter(
 	epoch uint64,
 	after *models.RewardAccountOutput,
@@ -1078,21 +1080,25 @@ func (s *Store) GetRewardAccountOutputsAfter(
 	if err != nil {
 		return nil, err
 	}
+	table := "reward_account_output"
+	if s.dialect.Name() == "sqlite" {
+		table += " INDEXED BY idx_reward_account_output_epoch_pool_cred_type"
+	}
 	query := `
 SELECT ` + rewardAccountOutputColumns + `
-FROM reward_account_output
+FROM ` + table + `
 WHERE epoch = ?`
 	args := []any{sqlEpoch}
 	if after != nil {
-		query += ` AND (credential_tag, staking_key, pool_key_hash,
+		query += ` AND (pool_key_hash, credential_tag, staking_key,
     reward_type) > (?, ?, ?, ?)`
 		args = append(
-			args, after.CredentialTag, after.StakingKey, after.PoolKeyHash,
+			args, after.PoolKeyHash, after.CredentialTag, after.StakingKey,
 			after.RewardType,
 		)
 	}
 	query += `
-ORDER BY credential_tag, staking_key, pool_key_hash, reward_type
+ORDER BY pool_key_hash, credential_tag, staking_key, reward_type
 LIMIT ?`
 	args = append(args, limit)
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
