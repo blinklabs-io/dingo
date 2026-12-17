@@ -14,7 +14,13 @@
 
 package ouroboros
 
-import "time"
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/blinklabs-io/dingo/mempool"
+)
 
 const (
 	// txsubmissionPeerScoreRejectPenalty is added to a peer's score for each
@@ -36,6 +42,8 @@ const (
 // loop and is not safe for concurrent use.
 type txsubmissionPeerScore struct {
 	score float64
+	// threshold overrides txsubmissionPeerScoreDelayThreshold when non-zero.
+	threshold float64
 }
 
 // observeBatch folds the admission outcomes of one reply into the score.
@@ -59,10 +67,33 @@ func (s *txsubmissionPeerScore) observeBatch(accepted, rejected int) {
 // whose offers keep being rejected is polled later than peers whose offers
 // are accepted.
 func (s *txsubmissionPeerScore) claimDelay() time.Duration {
-	if s.score < txsubmissionPeerScoreDelayThreshold {
+	threshold := s.threshold
+	if threshold == 0 {
+		threshold = txsubmissionPeerScoreDelayThreshold
+	}
+	if s.score < threshold {
 		return 0
 	}
-	return txsubmissionBackoffDuration(
-		int(s.score-txsubmissionPeerScoreDelayThreshold) + 1,
-	)
+	return txsubmissionBackoffDuration(int(s.score-threshold) + 1)
+}
+
+// txsubmissionRejectionCountsAgainstPeer reports whether a failed admission is
+// attributable to the offered transaction. Cancellation, a stopped or missing
+// mempool or validator, a failed input read and a moved pending state say
+// nothing about the peer, so they must not lower its priority.
+func txsubmissionRejectionCountsAgainstPeer(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, errTxsubmissionAdmissionStopped) &&
+		!errors.Is(err, errTxsubmissionAdmissionRetriesExhausted) &&
+		!errors.Is(err, errTxsubmissionMempoolUnavailable) &&
+		!errors.Is(err, errLocalTxSubmissionMempoolUnavailable) &&
+		!errors.Is(err, mempool.ErrMempoolStopped) &&
+		!errors.Is(err, mempool.ErrInputResolution) &&
+		!errors.Is(err, mempool.ErrNilValidator) &&
+		!errors.Is(err, mempool.ErrPendingStateMoved) &&
+		!errors.Is(err, mempool.ErrTransactionAlreadyApplied)
 }

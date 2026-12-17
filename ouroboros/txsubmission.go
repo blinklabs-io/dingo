@@ -481,7 +481,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 		var rateLimitTotal int
 		var consecutiveImpossibleOffers int
 		var consecutiveReplyMismatches int
-		var peerScore txsubmissionPeerScore
+		peerScore := txsubmissionPeerScore{threshold: o.txsubmissionPeerScoreThreshold}
 		backoffTimer := time.NewTimer(0)
 		backoffTimer.Stop()
 		defer backoffTimer.Stop()
@@ -887,7 +887,9 @@ func (o *Ouroboros) txsubmissionServerInit(
 						continue
 					}
 					if err != nil {
-						rejectedTxs++
+						if txsubmissionRejectionCountsAgainstPeer(err) {
+							rejectedTxs++
+						}
 						o.config.Logger.Error(
 							fmt.Sprintf(
 								"failed to add tx %x to mempool: %s",

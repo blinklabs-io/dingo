@@ -15,9 +15,19 @@
 package ouroboros
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/blinklabs-io/dingo/mempool"
+	"github.com/blinklabs-io/dingo/utxoref"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTxsubmissionPeerScoreAcceptedReducesBeforeRejectedPenalty(t *testing.T) {
@@ -55,4 +65,87 @@ func TestTxsubmissionPeerScoreClaimDelay(t *testing.T) {
 	assert.Equal(t, txsubmissionMaxBackoff, s.claimDelay())
 	s.observeBatch(1000, 0)
 	assert.Zero(t, s.claimDelay(), "accepted transactions restore priority")
+}
+
+func TestTxsubmissionRejectionCountsAgainstPeer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"validation failure", errors.New("bad tx"), true},
+		{"wrapped validation failure", fmt.Errorf("wrap: %w", errors.New("bad tx")), true},
+		{"nil", nil, false},
+		{"cancelled", context.Canceled, false},
+		{"deadline", fmt.Errorf("wrap: %w", context.DeadlineExceeded), false},
+		{"admission stopped", errTxsubmissionAdmissionStopped, false},
+		{"retries exhausted", errTxsubmissionAdmissionRetriesExhausted, false},
+		{"mempool unavailable", errTxsubmissionMempoolUnavailable, false},
+		{"local mempool unavailable", errLocalTxSubmissionMempoolUnavailable, false},
+		{"mempool stopped", mempool.ErrMempoolStopped, false},
+		{"input resolution", fmt.Errorf("wrap: %w", mempool.ErrInputResolution), false},
+		{"nil validator", mempool.ErrNilValidator, false},
+		{"pending state moved", mempool.ErrPendingStateMoved, false},
+		{"already applied", mempool.ErrTransactionAlreadyApplied, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, txsubmissionRejectionCountsAgainstPeer(tc.err))
+		})
+	}
+}
+
+// TestTxSubmissionServerInitDelaysPeerWithRejectedOffers drives the pull loop
+// over a real session: once enough of the peer's offers are rejected, node A
+// must wait before its next RequestTxIds.
+func TestTxSubmissionServerInitDelaysPeerWithRejectedOffers(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)
+	var (
+		mu       sync.Mutex
+		requests []time.Time
+	)
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		validatorA:          txsubmissionRejectAllValidator{},
+		peerScoreThresholdA: 2,
+		onBlockingNextTxB: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			requests = append(requests, time.Now())
+		},
+	})
+	defer h.close(t)
+
+	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	// Two rejected offers reach the threshold, so the third request is the
+	// first one the delay applies to.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(requests) >= 3
+	}, 10*time.Second, 10*time.Millisecond)
+	mu.Lock()
+	gap := requests[2].Sub(requests[1])
+	mu.Unlock()
+	assert.GreaterOrEqual(t, gap, txsubmissionBaseBackoff,
+		"third request must wait out the claim delay")
+}
+
+type txsubmissionRejectAllValidator struct{}
+
+func (txsubmissionRejectAllValidator) ValidateTx(gledger.Transaction) error {
+	return errors.New("txsubmissionRejectAllValidator: rejected")
+}
+
+func (v txsubmissionRejectAllValidator) ValidateTxWithOverlay(
+	tx gledger.Transaction,
+	_ map[utxoref.Key]struct{},
+	_ map[utxoref.Key]lcommon.Utxo,
+	_ *utxoref.StateOverlay,
+) error {
+	return v.ValidateTx(tx)
 }

@@ -370,6 +370,9 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionPeerScoreThreshold overrides the score at which a peer's
+	// claim priority starts to drop; zero keeps the default. Tests only.
+	txsubmissionPeerScoreThreshold float64
 	// Pending headers share the announcement admission/expiry bounds. leiosMu
 	// protects their ordered publication once the manifest can be served.
 	leiosRelayPendingAnnouncements map[string][]leiosPendingRelayAnnouncement
