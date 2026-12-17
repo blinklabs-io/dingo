@@ -690,6 +690,33 @@ VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 	}}, got.Assets)
 }
 
+// TestCurrentAddressBalanceRequiresAddressIndex covers the gate that keeps the
+// current balance off utxo_address while that index does not hold every
+// output: a core-mode store, and an API-mode store whose backfill has not
+// finished.
+func TestCurrentAddressBalanceRequiresAddressIndex(t *testing.T) {
+	t.Parallel()
+
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x5a}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+
+	core := openTestDBWithStorageMode(t, types.StorageModeCore)
+	_, _, err = core.UtxoBalanceByExactAddress(t.Context(), addr)
+	require.ErrorIs(t, err, models.ErrExactAddressIndexIncomplete, "core")
+
+	api := openTestDBWithStorageMode(t, types.StorageModeAPI)
+	require.NoError(t, api.SetSyncState(utxoAddressBackfillSyncKey, "", nil))
+	_, _, err = api.UtxoBalanceByExactAddress(t.Context(), addr)
+	require.ErrorIs(
+		t, err, models.ErrExactAddressIndexIncomplete, "backfill unfinished",
+	)
+}
+
 func TestHistoricalAddressBalanceEnforcesAssetRowLimit(t *testing.T) {
 	t.Parallel()
 

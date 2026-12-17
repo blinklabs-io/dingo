@@ -114,7 +114,12 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		return err
 	}))
 	require.Len(t, txs, len(txHashes))
+	current, currentTip, err := meshDB.UtxoBalanceByAddress(ctx, addrs[0])
+	require.NoError(t, err)
+	require.NotZero(t, current.UtxoCount, "Mesh account balance")
+	require.Equal(t, lastHash, currentTip.Point.Hash)
 	scanned := 0
+	var scannedLovelace uint64
 	_, err = meshDB.ScanUtxosByAddress(
 		ctx,
 		&models.UtxoWithOrderingQuery{
@@ -125,12 +130,16 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		1<<20,
 		func(page []models.UtxoWithOrdering) error {
 			scanned += len(page)
+			for i := range page {
+				scannedLovelace += uint64(page[i].Amount)
+			}
 			return nil
 		},
 	)
 	require.NoError(t, err)
-	require.NotZero(t, scanned, "Mesh account coins")
-	require.EqualValues(t, scanned, balance.UtxoCount,
+	require.EqualValues(t, current.UtxoCount, scanned, "Mesh account coins")
+	require.Equal(t, scannedLovelace, current.Lovelace, "Mesh account balance")
+	require.Equal(t, current.UtxoCount, balance.UtxoCount,
 		"Mesh historical account balance")
 
 	queryDB := n.utxorpcQueryDatabase()
