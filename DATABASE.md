@@ -12990,6 +12990,14 @@ exactly one value must reach `updateQuorum`, with the result keeping
 `maxTxSize + maxBlockHeaderSize < maxBlockBodySize`. Otherwise nothing is
 enacted.
 
+Before Conway, `GetGovState` reads the same rows with `$1` set to the epoch
+after the query point's: rows for the point's epoch are its current
+proposals and rows for the next epoch its future ones, limited at a pinned
+point to rows added by its slot. `ClassicProposals` holds one row per genesis
+key from each set under the rules above. A row added before the epoch began,
+when that epoch is the first of a new era, is translated to the new era's
+update before it is decoded.
+
 ```sql
 SELECT *
 FROM tip

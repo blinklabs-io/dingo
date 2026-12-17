@@ -59,6 +59,22 @@ func (ls *LedgerState) queryShelleyGovState(
 	if err != nil {
 		return nil, err
 	}
+	// Before Conway the governance state is the Shelley one, which holds no
+	// committee, constitution or DRep state.
+	eraID, err := ls.queryHardFork(
+		ctx,
+		&olocalstatequery.HardForkQuery{
+			Query: &olocalstatequery.HardForkCurrentEraQuery{},
+		},
+		at,
+		txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if id, ok := eraID.(uint); ok && isClassicGovStateEra(id) {
+		return ls.queryClassicGovState(ctx, at, txn, id)
+	}
 	epoch, snapshot, err := ls.epochBoundarySnapshot(txn, at, "GetGovState")
 	if err != nil {
 		return nil, err
@@ -224,6 +240,20 @@ func (ls *LedgerState) govStateFuturePParams(
 			predicted = pparams
 		}
 	}
+	return ls.govStateFuturePParamsReply(txn, at, epoch, predicted)
+}
+
+// govStateFuturePParamsReply encodes the reference's FuturePParams for the
+// parameters the next boundary is predicted to adopt, nil when none: [0] when
+// there is no update, [1, pp] when an update is definite, [2, [] | [pp]] when
+// it is only potential. An update is definite from two stability windows
+// before the next epoch, the slot of no return.
+func (ls *LedgerState) govStateFuturePParamsReply(
+	txn ledgerdb.Txn,
+	at QueryPoint,
+	epoch models.Epoch,
+	predicted cbor.RawMessage,
+) (cbor.RawMessage, error) {
 	var cfg *cardano.CardanoNodeConfig
 	if cfg = ls.config.CardanoNodeConfig; cfg == nil {
 		return nil, queryNotAnswered("GetGovState", missingStabilityWindow)

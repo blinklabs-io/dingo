@@ -1627,7 +1627,10 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // through the set's state journal (readSetAsOf), and a point the journal no
 // longer reaches is refused with ErrHistoricalStateUnavailable. The proposals
 // are read from their lifecycle slots and the votes as GetProposals reads
-// them. At the current tip the live state answers. ShelleyGetLedgerPeerSnapshotQuery
+// them. At the current tip the live state answers. Before Conway,
+// ShelleyGovStateQuery answers the Shelley governance state instead
+// (queryClassicGovState), read from the stored update proposals and the
+// protocol parameters at the point. ShelleyGetLedgerPeerSnapshotQuery
 // (queryLedgerPeerSnapshot) reports at with the pools active at at.Slot, their
 // registrations effective there and the pool distribution of at's epoch.
 //
