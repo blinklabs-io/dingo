@@ -1588,6 +1588,28 @@ func chainSelectionState(
 	}
 }
 
+// appendAttachSelectionEventsLocked is appendChainSelectionEventsLocked for a
+// connection just attached to peer. When oldConn is a record under the same
+// ConnectionId, the connection it describes has already left the connection
+// manager, and the node removed its chain selector state before the new
+// connection could register under that id. The selector holds nothing to
+// diff against, so the full state is restated.
+func (p *PeerGovernor) appendAttachSelectionEventsLocked(
+	events []pendingEvent,
+	oldBootstrapExited bool,
+	oldSource PeerSource,
+	oldConn *PeerConnection,
+	peer *Peer,
+) []pendingEvent {
+	if oldConn != nil && peer != nil && peer.Connection != nil &&
+		sameConnectionId(oldConn.Id, peer.Connection.Id) {
+		oldConn = nil
+	}
+	return p.appendChainSelectionEventsLocked(
+		events, oldBootstrapExited, oldSource, oldConn, peer,
+	)
+}
+
 func (p *PeerGovernor) appendChainSelectionEventsLocked(
 	events []pendingEvent,
 	oldBootstrapExited bool,
