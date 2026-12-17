@@ -1468,7 +1468,9 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 	if queryEra.Id != ledgerEra.Id {
 		return eraMismatchResult(queryEra, ledgerEra), nil
 	}
-	return ls.queryShelleyLeaf(ctx, query.Query, at, txn, protocolVersion)
+	return ls.queryShelleyLeaf(
+		withQueryEra(ctx, ledgerEra), query.Query, at, txn, protocolVersion,
+	)
 }
 
 // errNoLedgerEra is queryLedgerEra's error for a ledger that has published no

@@ -333,3 +333,18 @@ func TestQueryRationals_PointFollowsItsEra(t *testing.T) {
 		})
 	}
 }
+
+// TestQueryRationals_FollowTheCheckedEra covers a handler reached through
+// the era check: it encodes in the era the check accepted, carried in the
+// query context, and does not read the era again, so a ledger whose era moved
+// after the check still answers in the era the query was asked in.
+func TestQueryRationals_FollowTheCheckedEra(t *testing.T) {
+	t.Parallel()
+	ls := rationalLedger(t, eras.ConwayEraDesc, 9)
+	ctx := withQueryEra(t.Context(), &eras.BabbageEraDesc)
+	got, err := ls.queryShelleyRewardProvenance(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	require.Equal(
+		t, rewardProvenanceReply(plainZero), encodedQueryReply(t, got),
+	)
+}

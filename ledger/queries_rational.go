@@ -89,14 +89,18 @@ func (e poolFractionEntry) MarshalCBOR() ([]byte, error) {
 // the tag 30. The reply is encoded at the lowest protocol version of the
 // ledger's era at at, the era the query was asked and checked in, so the tag
 // is present from Conway on and absent before it, whatever the protocol
-// parameters in force. A ledger that has published no state has no era and
-// keeps the tagged form; the era check refuses a query to such a ledger, so
-// only a handler called without it gets there.
+// parameters in force. A query that passed the era check uses the era the
+// check accepted, so an era transition after the check cannot change the
+// encoding. A handler called without the check reads the era itself; a ledger
+// that has published no state has none and keeps the tagged form.
 func (ls *LedgerState) queryRatioTagged(
 	ctx context.Context,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (bool, error) {
+	if era, ok := ctx.Value(queryEraKey{}).(*eras.EraDesc); ok {
+		return era.Id >= eras.ConwayEraDesc.Id, nil
+	}
 	era, err := ls.queryLedgerEra(ctx, at, txn)
 	if errors.Is(err, errNoLedgerEra) {
 		return true, nil
@@ -105,4 +109,14 @@ func (ls *LedgerState) queryRatioTagged(
 		return false, err
 	}
 	return era.Id >= eras.ConwayEraDesc.Id, nil
+}
+
+// queryEraKey is the context key for the era a Shelley-based query was
+// checked in.
+type queryEraKey struct{}
+
+// withQueryEra returns ctx carrying era, the era queryShelley checked the
+// query in, for the handler that answers it.
+func withQueryEra(ctx context.Context, era *eras.EraDesc) context.Context {
+	return context.WithValue(ctx, queryEraKey{}, era)
 }
