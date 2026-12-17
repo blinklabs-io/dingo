@@ -867,7 +867,7 @@ func (o *Ouroboros) chainsyncServerConnOpts(
 	if activityEnabled {
 		requestNext = o.chainsyncServerRequestNextTrustedLocal
 	}
-	return []ochainsync.ChainSyncOptionFunc{
+	opts := []ochainsync.ChainSyncOptionFunc{
 		ochainsync.WithFindIntersectFunc(
 			o.instrumentChainsyncFindIntersect(
 				func(
@@ -898,6 +898,10 @@ func (o *Ouroboros) chainsyncServerConnOpts(
 		ochainsync.WithIdleTimeout(1 * time.Hour),
 		ochainsync.WithBlockTimeout(o.config.ChainsyncBlockTimeout),
 	}
+	if o.config.PostQuantum {
+		opts = append(opts, ochainsync.WithPostQuantum())
+	}
+	return opts
 }
 
 func (o *Ouroboros) chainsyncClientConnOpts() []ochainsync.ChainSyncOptionFunc {
