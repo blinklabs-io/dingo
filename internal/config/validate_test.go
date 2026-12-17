@@ -3079,3 +3079,17 @@ func TestValidateAcceptsMithrilAggregatorCloseStakeFraction(t *testing.T) {
 			"fraction %v", fraction)
 	}
 }
+
+func TestPathInsideResolvesMissingFileBelowSymlinkedDirectory(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o750))
+	linkDir := filepath.Join(root, "link")
+	require.NoError(t, os.Symlink(realDir, linkDir))
+	missing := filepath.Join(linkDir, "not-created-yet.key")
+
+	assert.True(t, pathInside(missing, realDir))
+	assert.True(t, sameFilePath(missing, filepath.Join(realDir, "not-created-yet.key")))
+	assert.False(t, pathInside(missing, filepath.Join(root, "elsewhere")))
+}

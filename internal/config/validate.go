@@ -1890,10 +1890,23 @@ func resolveFilePath(path string) string {
 	if err != nil {
 		return filepath.Clean(path)
 	}
-	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
-		return resolved
+	// A path that does not exist yet still lies below directories that do, so
+	// resolve the deepest existing ancestor and re-attach the missing tail.
+	// Otherwise a file reached through a symlinked directory compares unequal
+	// to the same file named by the directory's real path.
+	missing := ""
+	current := absolute
+	for {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			return filepath.Join(resolved, missing)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(absolute)
+		}
+		missing = filepath.Join(filepath.Base(current), missing)
+		current = parent
 	}
-	return filepath.Clean(absolute)
 }
 
 // pathInside reports whether path is dir or lies under it.
