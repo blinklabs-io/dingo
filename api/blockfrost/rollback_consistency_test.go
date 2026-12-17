@@ -155,6 +155,66 @@ INSERT INTO address_transaction (
 	require.Len(t, rows, 1)
 }
 
+// TestAddressTransactionsRangeFailsWhenARollbackOverlapsTheRead pins that a
+// block-range listing whose reads overlapped a rollback is not served: on a
+// block store without snapshot reads the bounds and the rows can come from
+// different chains. The rollback begins and finishes between the first block
+// read and the end of the request.
+func TestAddressTransactionsRangeFailsWhenARollbackOverlapsTheRead(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("mainnet"),
+	)
+	require.NoError(t, err)
+	adapter, _, db := newDBBackedAdapter(t, nodeConfig)
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkMainnet,
+		bytes.Repeat([]byte{0x31}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	const blockHeight, blockSlot = 3, 30
+	blockHash := fill32(0x43)
+	require.NoError(t, adapter.ledgerState.Database().BlockCreate(models.Block{
+		Hash: blockHash, Slot: blockSlot, Number: blockHeight,
+		ID:   blockHeight + database.BlockInitialIndex,
+		Type: 0, Cbor: []byte{blockHeight},
+	}, nil))
+	setIndexerTip(t, adapter, ochainsync.Tip{
+		Point:       ocommon.NewPoint(blockSlot, blockHash),
+		BlockNumber: blockHeight,
+	})
+
+	var rollbacks int
+	db.SetBlobStore(&afterFirstBlockRead{
+		BlobStore: db.Blob(),
+		hook: func() {
+			rollbacks++
+			db.BeginDestructiveTransition()()
+		},
+	})
+
+	rows, _, err := adapter.AddressTransactions(
+		context.Background(),
+		addr.String(),
+		TransactionRangeParams{
+			Pagination: PaginationParams{
+				Count: 10, Page: 1, Order: PaginationOrderAsc,
+			},
+			To: &BlockRangePosition{Block: blockHeight},
+		},
+	)
+	require.Equal(t, 1, rollbacks, "the rollback must have run in the request")
+	require.ErrorIs(t, err, ErrTipBlockUnavailable)
+	require.ErrorIs(t, err, database.ErrDestructiveTransition)
+	require.Empty(t, rows)
+}
+
 // afterBlockTxnOpened runs hook once, right after the first read transaction
 // it opens on the block store. A transaction that opens the block store before
 // the metadata store runs the hook before its metadata view exists; one that

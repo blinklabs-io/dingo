@@ -243,7 +243,7 @@ func (a *NodeAdapter) AccountWithdrawals(ctx context.Context,
 func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	stakeAddress string,
 	params TransactionRangeParams,
-) ([]AccountTransactionInfo, int, error) {
+) (_ []AccountTransactionInfo, _ int, err error) {
 	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
@@ -261,6 +261,7 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 		return nil, 0, err
 	}
 	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	if _, err := a.accountByCredential(
 		ctx, credentialTag, stakeKey, txn,
 	); err != nil {
@@ -409,7 +410,9 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 //     A bound beyond the latest block resolves to the latest block.
 //
 // The lookup runs in txn, which the caller also uses for the row queries the
-// bound filters, so both see one chain state across a rollback. A rollback
+// bound filters, so both see one chain state across a rollback on a block
+// store with snapshot reads; otherwise the caller's finishRangeRead discards
+// a result that a rollback overlapped. A rollback
 // removes a block's metadata with its block index entry, so while the
 // IndexerDB tip names a block the ledger rolled back, the tip lookup fails
 // rather than resolving the bound on another chain.
@@ -487,8 +490,10 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 }
 
 // openRangeSnapshot opens the read snapshot a block-range listing resolves its
-// bounds and reads its rows in. The block store and the metadata store views
-// are fixed together, so a commit cannot land between them.
+// bounds and reads its rows in. A block store with snapshot reads has its
+// view fixed together with the metadata view, so a commit cannot land between
+// them. A store without them (S3, GCS) serves each block read live; the
+// listing closes that gap with finishRangeRead.
 func (a *NodeAdapter) openRangeSnapshot(
 	ctx context.Context,
 ) (*database.Txn, error) {
@@ -497,4 +502,17 @@ func (a *NodeAdapter) openRangeSnapshot(
 		return nil, fmt.Errorf("open block range snapshot: %w", err)
 	}
 	return txn, nil
+}
+
+// finishRangeRead runs after the last read of a block-range listing and
+// replaces its outcome with a retryable ErrTipBlockUnavailable when a rollback
+// began or finished since the snapshot opened, because the bounds and rows may
+// then come from different chains. A cancelled request keeps its own error.
+func finishRangeRead(ctx context.Context, txn *database.Txn, errp *error) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := txn.CheckNoDestructiveTransition(); err != nil {
+		*errp = fmt.Errorf("%w: %w", ErrTipBlockUnavailable, err)
+	}
 }

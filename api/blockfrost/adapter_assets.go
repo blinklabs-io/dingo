@@ -256,7 +256,7 @@ func (a *NodeAdapter) AssetTransactions(
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
-) ([]AssetTransactionInfo, int, error) {
+) (_ []AssetTransactionInfo, _ int, err error) {
 	policy, err := decodePolicyID(policyID)
 	if err != nil {
 		return nil, 0, err
@@ -267,6 +267,7 @@ func (a *NodeAdapter) AssetTransactions(
 		return nil, 0, err
 	}
 	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
 		ctx, txn, params.From, true,
 	)
@@ -350,13 +351,14 @@ func (a *NodeAdapter) AssetUTXOs(
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
-) ([]AssetUTXOInfo, int, error) {
+) (_ []AssetUTXOInfo, _ int, err error) {
 	db := a.db()
 	txn, err := a.openRangeSnapshot(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	query, policy, satisfiable, err := a.assetUTXOQuery(
 		ctx, txn, policyID, assetName, params,
 	)
@@ -433,13 +435,14 @@ func (a *NodeAdapter) assetSwapUTXOs(
 	assetName []byte,
 	params TransactionRangeParams,
 	batch int,
-) ([]AssetUTXOInfo, int, error) {
+) (_ []AssetUTXOInfo, _ int, err error) {
 	db := a.db()
 	txn, err := a.openRangeSnapshot(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	query, policy, satisfiable, err := a.assetUTXOQuery(
 		ctx, txn, policyID, assetName, params,
 	)

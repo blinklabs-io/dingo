@@ -280,12 +280,11 @@ func (i *nodeMatchIterator) Next() (Match, bool, error) {
 //
 // A GCS or S3 block store does not pin a read version, so each membership read
 // sees the index as it is when it runs and a rollback can commit between two
-// of them. The original tip is therefore read again after the new tip: a
-// check passes wrongly only if the ledger leaves the original tip's chain
-// before the new tip is read and is back on it by the second read of the
-// original tip, two chain switches inside one check. Reads of two points
-// cannot be made atomic on such a store, and a store that pins its reads
-// closes the window.
+// of them. The original tip is therefore read again after the new tip, which
+// catches a switch away from the original tip's chain. A switch that leaves
+// every membership read true, or lands between the ID and index reads of one,
+// is caught by loadPage, which fails the page when a destructive transition
+// began or finished at any point after the snapshot was opened.
 func (i *nodeMatchIterator) checkSameChain(current ocommon.Point) error {
 	want := i.tip
 	if want.HeaderHash == "" {
@@ -421,6 +420,13 @@ func (i *nodeMatchIterator) loadPage() error {
 			match.SpentAt.Redeemer = redeemer
 		}
 		matches = append(matches, match)
+	}
+	// A block store without snapshot reads serves the membership and row
+	// reads above from the live store, so a rollback committed during them
+	// leaves rows of a chain the check did not see. Nothing of the page has
+	// reached the client yet, so it is discarded.
+	if err := i.txn.CheckNoDestructiveTransition(); err != nil {
+		return fmt.Errorf("%w: %w", ErrChainChanged, err)
 	}
 	i.matches = matches
 	i.matchIndex = 0

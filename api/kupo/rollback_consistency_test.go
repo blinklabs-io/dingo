@@ -395,3 +395,46 @@ func TestMatchStreamEndsWhenTheOriginalTipLeavesTheChainDuringTheCheck(
 	require.ErrorIs(t, err, ErrChainChanged)
 	require.Zero(t, rows, "no row of the later pages may be served")
 }
+
+// TestMatchStreamEndsWhenARollbackOverlapsThePageRead pins that a page read
+// overlapped by a rollback is discarded even when every membership read of
+// the check names the same chain. Each read of an unpinned block store sees a
+// consistent index, so the check cannot tell that the rows that follow it come
+// from a chain it did not observe; the rollback is detected instead.
+func TestMatchStreamEndsWhenARollbackOverlapsThePageRead(t *testing.T) {
+	t.Parallel()
+
+	enterprise := historyFixtureEnterprise(t)
+	blocks := &unpinnedBlocks{}
+	adapter, db, _ := newHistoryFixtureWithOptions(
+		t,
+		func(int) lcommon.Address { return enterprise },
+		dbtest.IndexerOptions{WrapBlocks: blocks.wrap},
+	)
+	createLedgerBlock(t, adapter, database.BlockInitialIndex,
+		historyFixtureSlots, 0xee)
+	createLedgerBlock(t, adapter, database.BlockInitialIndex+1,
+		historyFixtureSlots+1, 0xbb)
+	iter := openMatchesAtPageBoundary(t, adapter)
+	setIndexerTip(t, adapter, db, indexerdb.Tip{
+		Slot:        historyFixtureSlots + 1,
+		BlockNumber: historyFixtureSlots + 1,
+		Hash:        bytes.Repeat([]byte{0xbb}, 32),
+	})
+
+	var rollbacks atomic.Int32
+	originalTipIndex := types.BlockBlobIndexKey(database.BlockInitialIndex)
+	hook := func(key []byte) {
+		if bytes.Equal(key, originalTipIndex) &&
+			rollbacks.CompareAndSwap(0, 1) {
+			db.BeginDestructiveTransition()()
+		}
+	}
+	blocks.after.Store(&hook)
+
+	rows, err := drainMatches(iter)
+	require.Equal(t, int32(1), rollbacks.Load(), "the check must have run")
+	require.ErrorIs(t, err, ErrChainChanged)
+	require.ErrorIs(t, err, database.ErrDestructiveTransition)
+	require.Zero(t, rows, "no row of the later pages may be served")
+}

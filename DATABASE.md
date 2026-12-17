@@ -5713,7 +5713,17 @@ block index, Mesh refuses block lookups with a retriable unavailable error,
 checking the index again after every block read because a GCS or S3 block store
 does not pin a read version, rather than pair a block of the new chain with rows of the old one. A
 Blockfrost route that needs the IndexerDB or ledger tip block answers 503 with
-`Retry-After` while the block store no longer holds it. The UTxO RPC query service reads UTxOs, datums and transactions from the
+`Retry-After` while the block store no longer holds it. A read snapshot pins the
+metadata view on every store but pins the block view only on a block store with
+snapshot reads; GCS and S3 serve each block read from the live objects. The
+database therefore counts destructive transitions (primary-chain rollbacks)
+and `Txn.CheckNoDestructiveTransition` reports whether one began or finished
+since a snapshot opened. Kupo checks it after each page's membership and row
+reads and ends the stream with `chain changed during response`; the Blockfrost
+block-range listings (account, address and asset transactions, asset UTxOs)
+check it after their bound lookups and row queries and answer 503 with
+`Retry-After`. Either discards what was read rather than serve rows of two
+chains. The UTxO RPC query service reads UTxOs, datums and transactions from the
 IndexerDB and answers `Unavailable` while it is not ready; sync, watch, submit
 and evaluation read the ledger.
 

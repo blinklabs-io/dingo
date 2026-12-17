@@ -4967,7 +4967,7 @@ func (a *NodeAdapter) AddressTransactions(
 	ctx context.Context,
 	address string,
 	params TransactionRangeParams,
-) ([]AddressTransactionInfo, int, error) {
+) (_ []AddressTransactionInfo, _ int, err error) {
 	// A bare payment credential lists the transactions of every address
 	// carrying it, as Blockfrost's paymentCred does.
 	addr, isPaymentCred, err := a.parseQueryAddress(address)
@@ -4980,6 +4980,7 @@ func (a *NodeAdapter) AddressTransactions(
 		return nil, 0, err
 	}
 	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
 		ctx, txn, params.From, true,
 	)

@@ -132,6 +132,40 @@ type Txn struct {
 	// barrierHeld records whether this Txn holds the shared side of
 	// db.commitBarrier (see acquireCommitBarrier). Guarded by lock.
 	barrierHeld bool
+
+	// transitionEpochSampled and transitionEpoch record
+	// db.destructiveTransitionEpoch as a coordinated read snapshot fixed its
+	// views. Written once during construction, before the Txn is shared.
+	transitionEpochSampled bool
+	transitionEpoch        uint64
+}
+
+// ErrDestructiveTransition reports that a destructive transition, a primary
+// chain rollback, began or finished while a read snapshot was open.
+var ErrDestructiveTransition = errors.New(
+	"chain rolled back while a read snapshot was open",
+)
+
+// CheckNoDestructiveTransition returns ErrDestructiveTransition if a
+// destructive transition began or finished since this read snapshot fixed its
+// views, and nil otherwise or for a Txn that is not a coordinated read
+// snapshot.
+//
+// The snapshot pins its metadata view, but a block store without snapshot
+// reads (S3, GCS) serves each read from the live store, so a rollback
+// committed between two reads of one request leaves the request with rows of
+// two chains. Reads that depend on one another's chain state call this after
+// the last of them, and discard what they read on error. The epoch is sampled
+// under the barrier that keeps transitions out of snapshot construction, so
+// any change since then is a transition that overlapped the reads.
+func (t *Txn) CheckNoDestructiveTransition() error {
+	if !t.transitionEpochSampled {
+		return nil
+	}
+	if t.db.destructiveTransitionEpoch.Load() != t.transitionEpoch {
+		return ErrDestructiveTransition
+	}
+	return nil
 }
 
 type blockMutationMode uint8
@@ -476,6 +510,8 @@ func NewReadSnapshotWithAnchorContext(
 	defer resume()
 
 	t := &Txn{db: db}
+	t.transitionEpoch = db.destructiveTransitionEpoch.Load()
+	t.transitionEpochSampled = true
 	returned := false
 	defer func() {
 		if !returned {
