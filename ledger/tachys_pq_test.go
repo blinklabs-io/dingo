@@ -110,3 +110,22 @@ func TestHeaderStateVerificationAppliesTheTachysSchedule(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "not the scheduled Tachys leader")
 }
+
+// A header under operational certificate reuse carries the pool key hash and
+// no cold key, so the schedule must resolve its pool from the header rather
+// than from the issuer stand-in.
+func TestTachysAuthorizesAnAuthlessReuseHeader(t *testing.T) {
+	t.Parallel()
+
+	const epochID = uint64(3)
+	k := testutil.NewPQKeys(t)
+	block := testutil.PQReuseBlockVRFFree(t, k, k.OpCert, 300, nil, false)
+	poolID := k.PoolKeyHash()
+	ls := tachysPQLedger(t, epochID, hex.EncodeToString(poolID[:]))
+
+	err := ls.verifyTachysLeaderEligibility(
+		t.Context(), block, epochID, ls.epochCacheSnapshot(),
+		electingSnapshot{}, make([]byte, common.Blake2b256Size),
+	)
+	require.NoError(t, err)
+}

@@ -209,6 +209,32 @@ func PQReuseBlock(
 	introduce bool,
 ) ledger.Block {
 	t.Helper()
+	return pqReuseBlock(t, k, cert, slot, prevHash, introduce, false)
+}
+
+// PQReuseBlockVRFFree is PQReuseBlock with an empty VRF key, output and proof.
+func PQReuseBlockVRFFree(
+	t testing.TB,
+	k *PQKeys,
+	cert *ledger.OpCert,
+	slot uint64,
+	prevHash []byte,
+	introduce bool,
+) ledger.Block {
+	t.Helper()
+	return pqReuseBlock(t, k, cert, slot, prevHash, introduce, true)
+}
+
+func pqReuseBlock(
+	t testing.TB,
+	k *PQKeys,
+	cert *ledger.OpCert,
+	slot uint64,
+	prevHash []byte,
+	introduce bool,
+	vrfFree bool,
+) ledger.Block {
+	t.Helper()
 	body, err := cbor.Encode(dijkstra.DijkstraBlockBody{})
 	require.NoError(t, err)
 	nonce := lcommon.Nonce{Type: lcommon.NonceTypeNonce}
@@ -217,6 +243,10 @@ func PQReuseBlock(
 	require.NoError(t, err)
 	out, proof, err := k.Config.VRFParams().Prove(k.VRFSeed, msg)
 	require.NoError(t, err)
+	vrfKey := k.VRFKey
+	if vrfFree {
+		vrfKey, out, proof = []byte{}, []byte{}, []byte{}
+	}
 	bodyHash := lcommon.Blake2b256Hash(body)
 	pool := k.PoolKeyHash()
 	auth := []any{}
@@ -227,7 +257,7 @@ func PQReuseBlock(
 		prevHash = make([]byte, 32)
 	}
 	headerBody, err := cbor.Encode([]any{
-		uint64(0), slot, prevHash, pool.Bytes(), k.VRFKey,
+		uint64(0), slot, prevHash, pool.Bytes(), vrfKey,
 		[]any{out, proof},
 		uint64(len(body)), bodyHash[:],
 		[]any{k.HotVkey, cert.IssueNumber, cert.KesPeriod, auth},

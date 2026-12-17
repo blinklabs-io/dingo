@@ -166,7 +166,7 @@ func TestVerifyHeaderCryptoVRFFreeAcceptsOnlyEmptyCertificate(t *testing.T) {
 	verify := func(block ledger.Block, vrfFree bool) error {
 		return verifyHeaderCryptoParameters(
 			block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62,
-			k.Config, vrfFree,
+			k.Config, nil, vrfFree,
 		)
 	}
 

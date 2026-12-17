@@ -222,7 +222,7 @@ func reuseVerify(
 	k := testutil.NewPQKeys(t)
 	return verifyHeaderCryptoParameters(
 		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62,
-		k.ReuseConfig(), reuse,
+		k.ReuseConfig(), reuse, false,
 	)
 }
 
@@ -300,7 +300,7 @@ func TestVerifyHeaderCryptoOpCertReuse(t *testing.T) {
 	t.Run("a network without reuse rejects the form", func(t *testing.T) {
 		t.Parallel()
 		err := verifyHeaderCryptoParameters(
-			intro, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, k.Config, nil,
+			intro, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, k.Config, nil, false,
 		)
 		require.ErrorContains(t, err, "reuse setting")
 	})
@@ -364,4 +364,30 @@ func TestReplayPreverifyLeavesAReusedCertificateToTheOrderedCheck(t *testing.T) 
 	)
 	require.NoError(t, err)
 	require.Nil(t, results[0], "a worker cannot see the ancestry")
+}
+
+// A header that is both under operational certificate reuse and without a
+// VRF certificate must meet both rules: the ancestor lookup decides the
+// auth-less certificate, and the empty VRF is accepted only when the
+// provider drops it.
+func TestVerifyHeaderCryptoOpCertReuseWithoutVRF(t *testing.T) {
+	t.Parallel()
+	k := testutil.NewPQKeys(t)
+	intro := testutil.PQReuseBlockVRFFree(t, k, k.OpCert, 10, nil, true)
+	introHash := intro.Header().Hash().Bytes()
+	introAnc, ok := opCertAncestorOf(intro.Header())
+	require.True(t, ok)
+	c := newChainOf()
+	c.add(string(introHash), introAnc)
+	reuse := testutil.PQReuseBlockVRFFree(t, k, k.OpCert, 11, introHash, false)
+
+	verify := func(lookup *opCertReuseLookup, vrfFree bool) error {
+		return verifyHeaderCryptoParameters(
+			reuse, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62,
+			k.ReuseConfig(), lookup, vrfFree,
+		)
+	}
+	require.NoError(t, verify(reuseLookup(c, introHash), true))
+	require.ErrorContains(t, verify(nil, true), "no ancestor lookup")
+	require.Error(t, verify(reuseLookup(c, introHash), false))
 }
