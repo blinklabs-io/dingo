@@ -1059,7 +1059,9 @@ func TestConnectionClosedEventIdentifiesClosedConnection(t *testing.T) {
 	closed, ok := evt.Data.(ConnectionClosedEvent)
 	require.True(t, ok)
 	require.Same(t, conn, closed.Connection)
+	require.Nil(t, cm.GetConnectionById(conn.Id()), "closed connection is still registered")
 	require.False(t, cm.IsStaleClose(closed), "no live connection remains")
+	waitForConnectionManagerWatchers(t, cm)
 }
 
 func TestIsStaleCloseDistinguishesReplacedConnection(t *testing.T) {
