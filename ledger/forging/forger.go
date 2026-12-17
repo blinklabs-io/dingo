@@ -2350,6 +2350,7 @@ func (f *BlockForger) checkAndForgeProduction(
 		)
 	}
 	if leiosState.data.Announcement != nil &&
+		blockMayAnnounceLeiosEndorserBlock(block.Header()) &&
 		f.leiosAnnouncementValidator != nil {
 		endAnnouncement := beginForgePhase(
 			ctx,
@@ -3807,6 +3808,20 @@ func blockMatchesPreparedRankingTransactions(
 		}
 	}
 	return true
+}
+
+func blockMayAnnounceLeiosEndorserBlock(header ledger.BlockHeader) bool {
+	announcer, ok := header.(interface {
+		LeiosAnnouncement() (lcommon.Blake2b256, uint64, bool)
+	})
+	if !ok {
+		// Custom builders may use an opaque header while supplying their own
+		// announcement validator. Preserve that contract; only a header that
+		// can explicitly report omission suppresses validation.
+		return true
+	}
+	_, _, announced := announcer.LeiosAnnouncement()
+	return announced
 }
 
 // incCouldNotForge increments Forge_could_not_forge. Safe to call

@@ -1233,6 +1233,43 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 	rankingTx, err := dijkstra.NewDijkstraTransactionFromCbor(rankingTxCbor)
 	require.NoError(t, err)
 	assert.Equal(t, rankingTx.Hash(), block.Transactions()[0].Hash())
+
+	generation := builder.creds.acquireCredentialGeneration()
+	defer generation.release()
+	start := time.Now()
+	block, _, err = builder.buildBlockWithCredentialGeneration(
+		context.Background(),
+		1001,
+		0,
+		LeiosBlockData{
+			Announcement: &LeiosEndorserBlockAnnouncement{
+				Hash: lcommon.NewBlake2b256(
+					make([]byte, lcommon.Blake2b256Size),
+				),
+				Size: 1234,
+			},
+			rankingTransactions: []MempoolTransaction{{
+				Hash: "ranking-tx",
+				Cbor: rankingTxCbor,
+				Type: dijkstra.TxTypeDijkstra,
+			}},
+		},
+		generation,
+		blockSelectionConstraints{
+			deadline: start,
+			now:      func() time.Time { return start },
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Empty(t, block.Transactions())
+	_, _, announced := block.(*dijkstra.DijkstraBlock).
+		BlockHeader.LeiosAnnouncement()
+	assert.False(
+		t,
+		announced,
+		"a truncated ranking prefix must not retain its announcement",
+	)
 }
 
 func TestBuildBlockDijkstraRejectsOversizeLeiosAnnouncement(t *testing.T) {

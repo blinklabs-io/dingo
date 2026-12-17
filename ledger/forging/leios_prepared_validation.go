@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -155,16 +156,28 @@ func selectPreparedLeiosTransactions(
 				if err != nil || !validLeiosTransactionSize(len(raw)) {
 					continue
 				}
-				if limits.ranking != nil &&
+				if selectingRanking && limits.ranking != nil &&
 					uint64(len(candidate.Cbor)) > limits.ranking.maxTxSize {
-					continue
+					selectingRanking = false
 				}
 				tx, err := validate(raw, consumed, created)
 				if err != nil {
 					continue
 				}
 				if selectingRanking {
-					fits, measureErr := rankingCapacity.admit(raw, tx)
+					refScriptBytes, measureErr := measure(
+						tx,
+						consumed,
+						created,
+					)
+					if measureErr != nil {
+						continue
+					}
+					fits, measureErr := rankingCapacity.admit(
+						raw,
+						tx,
+						refScriptBytes,
+					)
 					if measureErr != nil {
 						continue
 					}
@@ -302,20 +315,29 @@ func selectParallelPreparedLeiosTransactions(
 				if candidate.err != nil {
 					continue
 				}
-				if limits.ranking != nil &&
+				if selectingRanking && limits.ranking != nil &&
 					uint64(
 						len(candidate.mempool.Cbor),
 					) > limits.ranking.maxTxSize {
-					continue
+					selectingRanking = false
 				}
 				tx, err := validate(candidate.prepared, consumed, created)
 				if err != nil {
 					continue
 				}
 				if selectingRanking {
+					refScriptBytes, measureErr := measure(
+						tx,
+						consumed,
+						created,
+					)
+					if measureErr != nil {
+						continue
+					}
 					fits, measureErr := rankingCapacity.admit(
 						candidate.blockTx,
 						tx,
+						refScriptBytes,
 					)
 					if measureErr != nil {
 						continue
@@ -378,9 +400,10 @@ func selectParallelPreparedLeiosTransactions(
 }
 
 type dijkstraRankingBlockCapacity struct {
-	limits       pparamsLimits
-	transactions []cbor.RawMessage
-	exUnits      lcommon.ExUnits
+	limits         pparamsLimits
+	transactions   []cbor.RawMessage
+	exUnits        lcommon.ExUnits
+	refScriptBytes uint64
 }
 
 func newDijkstraRankingBlockCapacity(
@@ -397,12 +420,14 @@ func newDijkstraRankingBlockCapacity(
 	return &dijkstraRankingBlockCapacity{limits: *limits}, nil
 }
 
-// admit mirrors the Dijkstra builder's block-body and execution-unit limits.
-// A false result ends the ranking prefix; the same candidate is then offered
-// to the endorser-block capacity as the first transaction of the remainder.
+// admit mirrors the Dijkstra builder's block-body, execution-unit, and
+// aggregate reference-script limits. A false result ends the ranking prefix;
+// the same candidate is then offered to the endorser-block capacity as the
+// first transaction of the remainder.
 func (c *dijkstraRankingBlockCapacity) admit(
 	raw []byte,
 	tx lcommon.Transaction,
+	refScriptBytes uint64,
 ) (bool, error) {
 	exUnits, err := eras.DeclaredExUnits(tx)
 	if err != nil {
@@ -417,6 +442,10 @@ func (c *dijkstraRankingBlockCapacity) admit(
 	}
 	if candidateExUnits.Memory > c.limits.maxExUnits.Memory ||
 		candidateExUnits.Steps > c.limits.maxExUnits.Steps {
+		return false, nil
+	}
+	if refScriptBytes > math.MaxUint64-c.refScriptBytes ||
+		c.refScriptBytes+refScriptBytes > c.limits.maxRefScriptSize {
 		return false, nil
 	}
 	candidateTransactions := make(
@@ -435,6 +464,7 @@ func (c *dijkstraRankingBlockCapacity) admit(
 	}
 	c.transactions = candidateTransactions
 	c.exUnits = candidateExUnits
+	c.refScriptBytes += refScriptBytes
 	return true, nil
 }
 

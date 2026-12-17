@@ -1237,6 +1237,24 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			selectErr,
 		)
 	}
+	if leios.Announcement != nil && leios.rankingTransactions != nil &&
+		!preparedRankingPrefixMatches(
+			transactions,
+			leios.rankingTransactions,
+		) {
+		// The announced endorser block was selected after applying the
+		// complete prepared ranking prefix. A deadline or a changed limit may
+		// shorten that prefix during the final build; in that case the header
+		// must not announce an endorser block whose prerequisite state it does
+		// not carry.
+		b.logger.Warn(
+			"dropping Leios announcement because its ranking prefix was not retained",
+			"component", "forging",
+			"selected_tx_count", len(transactions),
+			"prepared_tx_count", len(leios.rankingTransactions),
+		)
+		leios.Announcement = nil
+	}
 	if err := b.checkAppliedTipRelation(
 		currentTip,
 		parentPoint,
@@ -2066,6 +2084,22 @@ func dijkstraLeiosCertificateForBlock(
 		return nil, fmt.Errorf("validate Dijkstra Leios certificate: %w", err)
 	}
 	return &decoded, nil
+}
+
+func preparedRankingPrefixMatches(
+	selected []cbor.RawMessage,
+	prepared []MempoolTransaction,
+) bool {
+	if len(selected) != len(prepared) {
+		return false
+	}
+	for i := range prepared {
+		expected, err := leiosBlockTransactionCbor(prepared[i].Cbor)
+		if err != nil || !bytes.Equal(selected[i], expected) {
+			return false
+		}
+	}
+	return true
 }
 
 func dijkstraLeiosAnnouncementForHeader(

@@ -181,6 +181,39 @@ func TestPreparedLeiosReceiptMatchesRankingAndEndorserPartition(t *testing.T) {
 	))
 }
 
+func TestLeiosValidationAppliesRankingPrefixBeforeEndorserBlock(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixtureWithTransactions(
+		t,
+		nil,
+		pathSignerKey,
+		[]pathTx{{}, leiosBasisSpend(leiosBasisFirstTxHash(t))},
+	)
+	block, _ := f.block(
+		1,
+		leiosCertApplyAnnouncingSlot,
+		f.originHash,
+		false,
+		true,
+	)
+	endorser := [][]byte{f.ebTxs[1]}
+	require.ErrorIs(t, f.ls.ValidateLeiosEndorserBlockTransactions(
+		t.Context(),
+		block.Header(),
+		f.originHash,
+		endorser,
+	), ErrInvalidLeiosEndorserBlockTransactions)
+	require.NoError(t, f.ls.ValidateLeiosEndorserBlockTransactions(
+		forging.WithLeiosRankingBlockTransactions(
+			t.Context(),
+			[][]byte{f.ebTxs[0]},
+		),
+		block.Header(),
+		f.originHash,
+		endorser,
+	))
+}
+
 func TestPreparedLeiosReceiptRejectsChangedContext(t *testing.T) {
 	t.Parallel()
 	f := newLeiosCertApplyFixture(t)
