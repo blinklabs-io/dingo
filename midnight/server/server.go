@@ -126,6 +126,9 @@ type EpochCandidatesReader interface {
 		epoch uint64,
 		snapshotType string,
 	) ([]*models.PoolStakeSnapshot, error)
+	// IndexedBlockNumber returns the block number of the IndexerDB tip in
+	// this snapshot. ok is false before any block is indexed.
+	IndexedBlockNumber() (number uint64, ok bool, err error)
 }
 
 // Config holds the configuration for the Midnight gRPC server.

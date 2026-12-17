@@ -6597,10 +6597,12 @@ snapshot rows in one read transaction, so a rollback and replay that commits
 between those reads cannot pair candidates from one fork with stake from
 another. That transaction holds a read-pool connection, so nothing inside it
 calls back into the database. The handler answers `Unavailable` while the
-IndexerDB tip, read before that transaction opens and again after it, is below
-the block the candidate snapshot was taken at: the epoch's stake rows commit
-with the tip that reaches the epoch boundary, so below that block an empty
-distribution may only mean they are not indexed yet.
+IndexerDB tip (`indexer_tip` sync state), read in that same transaction, is
+below the block the candidate snapshot was taken at: the epoch's stake rows
+commit with the tip that reaches the epoch boundary, so below that block an
+empty distribution may only mean they are not indexed yet. A tip read outside
+the transaction cannot stand in for it, since a rollback and replay can
+restore the same height while the transaction holds the rolled-back rows.
 
 The MidnightState `GetUtxoEvents` RPC has no dedicated store method: the
 `midnight/server` handler calls the four `Find*From` methods above with the

@@ -16,14 +16,17 @@ package server_test
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"math"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/immutable"
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -490,6 +493,69 @@ func TestGetEpochCandidates_CandidatesAndStakeDistribution(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
+// setIndexerTip records an IndexerDB tip at block number in db.
+func setIndexerTip(t *testing.T, db *database.Database, number uint64) {
+	t.Helper()
+	require.NoError(t, writeIndexerTip(db, number))
+}
+
+func writeIndexerTip(db *database.Database, number uint64) error {
+	return db.SetSyncState(
+		indexerdb.TipSyncKey,
+		fmt.Sprintf(
+			"%d:%d:%s",
+			number*10,
+			number,
+			hex.EncodeToString(hashForByte(byte(number))),
+		),
+		nil,
+	)
+}
+
+// indexerTipFunc reads db's IndexerDB tip outside any transaction, as the
+// node's bounded database does.
+func indexerTipFunc(db *database.Database) server.TipFunc {
+	return func(context.Context) (uint64, uint64, bool, error) {
+		value, err := db.GetSyncState(indexerdb.TipSyncKey, nil)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		tip, err := indexerdb.DecodeTip(value)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		return tip.Slot, tip.BlockNumber, !tip.IsZero(), nil
+	}
+}
+
+func saveEpochStake(db *database.Database, epoch, stake uint64) error {
+	return db.Metadata().SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{{
+		Epoch:          epoch,
+		SnapshotType:   models.PoolStakeSnapshotTypeMark,
+		PoolKeyHash:    []byte{0x01},
+		TotalStake:     types.Uint64(stake),
+		DelegatorCount: 1,
+		CapturedSlot:   1,
+	}}, nil)
+}
+
+func upsertCandidateSnapshot(
+	t *testing.T,
+	db *database.Database,
+	epoch, blockNumber uint64,
+) {
+	t.Helper()
+	blob, err := cbor.Marshal([]candidateEntryCbor{
+		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
+	})
+	require.NoError(t, err)
+	require.NoError(t, midnightWriter(t, db).UpsertEpochCandidates(
+		&models.MidnightEpochCandidates{
+			Epoch: epoch, BlockNumber: blockNumber, CandidatesCbor: blob,
+		},
+	))
+}
+
 // TestGetEpochCandidates_WaitsForIndexedStakeDistribution covers a candidate
 // snapshot the Midnight indexer wrote before the IndexerDB writer reached its
 // block: the epoch's stake rows may not exist yet, so the answer is
@@ -498,40 +564,14 @@ func TestGetEpochCandidates_CandidatesAndStakeDistribution(t *testing.T) {
 func TestGetEpochCandidates_WaitsForIndexedStakeDistribution(t *testing.T) {
 	t.Parallel()
 	db := newTestDatabase(t)
-	blob, err := cbor.Marshal([]candidateEntryCbor{
-		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
-	})
-	require.NoError(t, err)
-	for _, snapshot := range []models.MidnightEpochCandidates{
-		{Epoch: 7, BlockNumber: 700, CandidatesCbor: blob},
-		{Epoch: 8, BlockNumber: 800, CandidatesCbor: blob},
-	} {
-		require.NoError(
-			t,
-			midnightWriter(t, db).UpsertEpochCandidates(&snapshot),
-		)
-	}
-
-	var (
-		tipMu      sync.Mutex
-		tipNumber  uint64
-		tipIndexed bool
-	)
-	setTip := func(number uint64, indexed bool) {
-		tipMu.Lock()
-		defer tipMu.Unlock()
-		tipNumber, tipIndexed = number, indexed
-	}
+	upsertCandidateSnapshot(t, db, 7, 700)
+	upsertCandidateSnapshot(t, db, 8, 800)
 	addr := startTestServerWithConfig(
 		t,
 		server.Config{
 			Database: server.NewBoundedDatabase(
 				server.NewDatabase(db),
-				func(context.Context) (uint64, uint64, bool, error) {
-					tipMu.Lock()
-					defer tipMu.Unlock()
-					return tipNumber * 10, tipNumber, tipIndexed, nil
-				},
+				indexerTipFunc(db),
 			),
 			SlotTimer: fakeSlotTimer{},
 		},
@@ -544,14 +584,14 @@ func TestGetEpochCandidates_WaitsForIndexedStakeDistribution(t *testing.T) {
 		)
 	}
 
-	_, err = get(7)
+	_, err := get(7)
 	require.Equal(t, codes.Unavailable, status.Code(err), "nothing indexed")
 
-	setTip(699, true)
+	setIndexerTip(t, db, 699)
 	_, err = get(7)
 	require.Equal(t, codes.Unavailable, status.Code(err), "tip below snapshot")
 
-	setTip(700, true)
+	setIndexerTip(t, db, 700)
 	resp, err := get(7)
 	require.NoError(t, err, "indexed and empty")
 	require.Len(t, resp.GetCandidates(), 1)
@@ -560,25 +600,15 @@ func TestGetEpochCandidates_WaitsForIndexedStakeDistribution(t *testing.T) {
 	_, err = get(8)
 	require.Equal(t, codes.Unavailable, status.Code(err), "later epoch")
 
-	require.NoError(
-		t,
-		db.Metadata().SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{{
-			Epoch:          8,
-			SnapshotType:   models.PoolStakeSnapshotTypeMark,
-			PoolKeyHash:    []byte{0x01},
-			TotalStake:     100,
-			DelegatorCount: 1,
-			CapturedSlot:   1,
-		}}, nil),
-	)
-	setTip(800, true)
+	require.NoError(t, saveEpochStake(db, 8, 100))
+	setIndexerTip(t, db, 800)
 	resp, err = get(8)
 	require.NoError(t, err, "indexed and populated")
 	require.Len(t, resp.GetCandidates(), 1)
 	require.Len(t, resp.GetStakeDistribution(), 1)
 	require.Equal(t, uint64(100), resp.GetStakeDistribution()[0].GetStake())
 
-	setTip(799, true)
+	setIndexerTip(t, db, 799)
 	_, err = get(8)
 	require.Equal(t, codes.Unavailable, status.Code(err), "tip rolled back")
 
@@ -586,45 +616,58 @@ func TestGetEpochCandidates_WaitsForIndexedStakeDistribution(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
-// TestGetEpochCandidates_RollbackDuringRequestIsUnavailable covers a rollback
-// that commits after the tip check and before the stake rows are read: the
-// tip seen by the first read covers the snapshot block, the one seen after
-// the stake read does not, so the stake rows may belong to the rolled-back
-// view.
-func TestGetEpochCandidates_RollbackDuringRequestIsUnavailable(t *testing.T) {
+// TestGetEpochCandidates_RollbackAndReplayDuringRequestIsUnavailable covers a
+// rollback below the snapshot block that commits before the read snapshot
+// opens, and a replay back to the same tip that commits during the read. The
+// tip outside the snapshot is the same before and after the request, but the
+// snapshot holds the rolled-back state without the epoch's stake rows.
+func TestGetEpochCandidates_RollbackAndReplayDuringRequestIsUnavailable(
+	t *testing.T,
+) {
 	t.Parallel()
 	db := newTestDatabase(t)
-	blob, err := cbor.Marshal([]candidateEntryCbor{
-		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
-	})
-	require.NoError(t, err)
-	require.NoError(t, midnightWriter(t, db).UpsertEpochCandidates(
-		&models.MidnightEpochCandidates{
-			Epoch: 8, BlockNumber: 800, CandidatesCbor: blob,
-		},
-	))
-	var tipReads atomic.Int64
-	addr := startTestServerWithConfig(
-		t,
-		server.Config{
-			Database: server.NewBoundedDatabase(
-				server.NewDatabase(db),
-				func(context.Context) (uint64, uint64, bool, error) {
-					if tipReads.Add(1) == 1 {
-						return 8000, 800, true, nil
-					}
-					return 7990, 799, true, nil
-				},
-			),
-			SlotTimer: fakeSlotTimer{},
-		},
+	upsertCandidateSnapshot(t, db, 8, 800)
+	require.NoError(t, saveEpochStake(db, 8, 100))
+	setIndexerTip(t, db, 800)
+	var (
+		rolledBack, replayed bool
+		hookErr              error
 	)
-	_, err = dialClient(t, addr).GetEpochCandidates(
+	addr := startTestServerWithConfig(t, server.Config{
+		Database: server.NewBoundedDatabase(
+			&replayingDatabase{
+				MidnightDatabase: server.NewDatabase(db),
+				before: func() {
+					rolledBack = true
+					hookErr = errors.Join(
+						hookErr,
+						db.Metadata().DeletePoolStakeSnapshotsForEpoch(
+							8, models.PoolStakeSnapshotTypeMark, nil,
+						),
+						writeIndexerTip(db, 799),
+					)
+				},
+				replace: func() {
+					replayed = true
+					hookErr = errors.Join(
+						hookErr,
+						saveEpochStake(db, 8, 100),
+						writeIndexerTip(db, 800),
+					)
+				},
+			},
+			indexerTipFunc(db),
+		),
+		SlotTimer: fakeSlotTimer{},
+	})
+	_, err := dialClient(t, addr).GetEpochCandidates(
 		callCtx(t),
 		&midnight.EpochCandidatesRequest{Epoch: 8},
 	)
+	require.True(t, rolledBack, "the rollback never ran")
+	require.True(t, replayed, "the replay never ran")
+	require.NoError(t, hookErr)
 	require.Equal(t, codes.Unavailable, status.Code(err))
-	require.EqualValues(t, 2, tipReads.Load())
 }
 
 // TestGetEpochCandidates_TipReachedDuringRequestIsUnavailable covers a tip
@@ -634,35 +677,34 @@ func TestGetEpochCandidates_RollbackDuringRequestIsUnavailable(t *testing.T) {
 func TestGetEpochCandidates_TipReachedDuringRequestIsUnavailable(t *testing.T) {
 	t.Parallel()
 	db := newTestDatabase(t)
-	blob, err := cbor.Marshal([]candidateEntryCbor{
-		{TxHash: []byte{0xAA}, OutputIndex: 0, Datum: []byte("candidate-a")},
-	})
-	require.NoError(t, err)
-	require.NoError(t, midnightWriter(t, db).UpsertEpochCandidates(
-		&models.MidnightEpochCandidates{
-			Epoch: 8, BlockNumber: 800, CandidatesCbor: blob,
-		},
-	))
-	var tipReads atomic.Int64
-	addr := startTestServerWithConfig(
-		t,
-		server.Config{
-			Database: server.NewBoundedDatabase(
-				server.NewDatabase(db),
-				func(context.Context) (uint64, uint64, bool, error) {
-					if tipReads.Add(1) == 1 {
-						return 7990, 799, true, nil
-					}
-					return 8000, 800, true, nil
-				},
-			),
-			SlotTimer: fakeSlotTimer{},
-		},
+	upsertCandidateSnapshot(t, db, 8, 800)
+	setIndexerTip(t, db, 799)
+	var (
+		replayed bool
+		hookErr  error
 	)
-	_, err = dialClient(t, addr).GetEpochCandidates(
+	addr := startTestServerWithConfig(t, server.Config{
+		Database: server.NewBoundedDatabase(
+			&replayingDatabase{
+				MidnightDatabase: server.NewDatabase(db),
+				replace: func() {
+					replayed = true
+					hookErr = errors.Join(
+						saveEpochStake(db, 8, 100),
+						writeIndexerTip(db, 800),
+					)
+				},
+			},
+			indexerTipFunc(db),
+		),
+		SlotTimer: fakeSlotTimer{},
+	})
+	_, err := dialClient(t, addr).GetEpochCandidates(
 		callCtx(t),
 		&midnight.EpochCandidatesRequest{Epoch: 8},
 	)
+	require.True(t, replayed, "the replay never ran")
+	require.NoError(t, hookErr)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
@@ -1197,10 +1239,13 @@ func TestGetStableBlock_EpochBoundaryBlockAfterAsOfTip(t *testing.T) {
 }
 
 // replayingDatabase runs replace once, right after the candidate snapshot row
-// is read, standing in for an epoch-boundary rollback and replay that commits
-// between the reads of one GetEpochCandidates response.
+// is read, and before, if set, ahead of the read snapshot, standing in for an
+// epoch-boundary rollback and replay that commits around and between the reads
+// of one GetEpochCandidates response.
 type replayingDatabase struct {
 	server.MidnightDatabase
+	// before, when set, runs before the read snapshot opens.
+	before  func()
 	replace func()
 }
 
@@ -1208,6 +1253,9 @@ func (d *replayingDatabase) ReadEpochCandidates(
 	ctx context.Context,
 	fn func(server.EpochCandidatesReader) error,
 ) error {
+	if d.before != nil {
+		d.before()
+	}
 	return d.MidnightDatabase.ReadEpochCandidates(
 		ctx,
 		func(r server.EpochCandidatesReader) error {

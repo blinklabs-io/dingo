@@ -20,6 +20,7 @@ import (
 	"math"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 )
@@ -107,6 +108,18 @@ func (r *epochCandidatesReader) GetPoolStakeSnapshotsByEpoch(
 	snapshotType string,
 ) ([]*models.PoolStakeSnapshot, error) {
 	return r.db.GetPoolStakeSnapshotsByEpoch(epoch, snapshotType, r.txn)
+}
+
+func (r *epochCandidatesReader) IndexedBlockNumber() (uint64, bool, error) {
+	value, err := r.db.GetSyncState(indexerdb.TipSyncKey, r.txn)
+	if err != nil {
+		return 0, false, err
+	}
+	tip, err := indexerdb.DecodeTip(value)
+	if err != nil {
+		return 0, false, err
+	}
+	return tip.BlockNumber, !tip.IsZero(), nil
 }
 
 func (a *databaseAdapter) GetEpoch(
