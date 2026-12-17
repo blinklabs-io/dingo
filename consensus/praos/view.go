@@ -176,7 +176,7 @@ func GetPraosTiebreakerView(
 	}
 	return PraosTiebreakerView{
 		Slot:              header.SlotNumber(),
-		Issuer:            cloneBytes(issuer.VkeyBytes(header)),
+		Issuer:            cloneBytes(issuer.Identity(header)),
 		IssueNo:           issueNo,
 		TieBreakVRF:       cloneBytes(GetVRFOutput(header)),
 		TiebreakerConfig:  praosTiebreakerConfigForHeader(header),

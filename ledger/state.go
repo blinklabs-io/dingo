@@ -1936,6 +1936,9 @@ type LedgerState struct {
 	// queued child's opcert check, guarded by unappliedHeadersMutex.
 	unappliedHeadersMutex sync.Mutex
 	unappliedHeaders      unappliedHeaderWalk
+	// opCertAncestors memoizes the blocks an operational certificate reuse
+	// check walks through.
+	opCertAncestors opCertAncestorMemo
 	// blockfetchContinuationPending prevents a chainsync handler from starting
 	// a competing batch in the short interval after the blockfetch subscriber
 	// schedules its next request on a worker. The worker must run outside the

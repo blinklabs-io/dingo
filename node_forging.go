@@ -708,6 +708,7 @@ func (n *Node) newPoolForger(
 		Credentials:     creds,
 		CIP0203Enabled:  n.config.cip0203Enabled,
 		TxValidator:     n.ledgerState,
+		OpCertChain:     n.ledgerState,
 		// The 12-field prototype header body belongs to Leios networks only.
 		LeiosHeaderExtension: n.config.leiosForgingEnabled(),
 	})

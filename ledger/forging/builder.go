@@ -348,6 +348,22 @@ type DefaultBlockBuilder struct {
 	// every ranking block, not only those carrying Leios data.
 	leiosHeaderExtension bool
 	protocolMinor        uint64
+	opCertChain          OpCertIntroductionChecker
+}
+
+// OpCertIntroductionChecker tells the forger whether the chain ending at
+// parentHash already holds an introduction of an operational certificate,
+// which lets a header under operational certificate reuse omit the cold key
+// and signature. It must apply the rule validators apply to a header that
+// omits them.
+type OpCertIntroductionChecker interface {
+	OpCertIntroducedOnChain(
+		ctx context.Context,
+		parentHash []byte,
+		pool lcommon.PoolKeyHash,
+		hot []byte,
+		seq, period uint64,
+	) (bool, error)
 }
 
 // BlockBuilderConfig holds configuration for the DefaultBlockBuilder.
@@ -373,6 +389,10 @@ type BlockBuilderConfig struct {
 	LeiosHeaderExtension bool
 	// CIP0203Enabled includes the linker-populated Dingo release version.
 	CIP0203Enabled bool
+	// OpCertChain decides, under operational certificate reuse, whether the
+	// selected chain already holds the pool's certificate. Without it every
+	// header carries the cold key and signature, which is always valid.
+	OpCertChain OpCertIntroductionChecker
 }
 
 // NewDefaultBlockBuilder creates a new DefaultBlockBuilder.
@@ -413,6 +433,7 @@ func NewDefaultBlockBuilder(
 		txValidator:     cfg.TxValidator,
 
 		leiosHeaderExtension: cfg.LeiosHeaderExtension,
+		opCertChain:          cfg.OpCertChain,
 	}, nil
 }
 
@@ -1401,6 +1422,21 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		)
 	}
 	issuerVKeyArray := bytes.Clone(issuerVKey)
+	issuerWire := issuerVKeyArray
+	opCertWire := praosOpCert{
+		HotVkey:        opCert.KESVKey,
+		SequenceNumber: opCert.IssueNumber,
+		KesPeriod:      opCert.KESPeriod,
+		Signature:      opCert.Signature,
+	}
+	if postQuantum && credentials.pq.OpCertReuseActive() {
+		var poolHash lcommon.PoolKeyHash
+		issuerWire, opCertWire, poolHash = opCertReuseWire(opCert)
+		if !b.opCertIntroduced(ctx, parentPoint.Hash, isGenesis, poolHash, opCert) {
+			opCertWire.ColdVkey = issuerVKeyArray
+			opCertWire.Signature = opCert.Signature
+		}
+	}
 
 	// Build header body with nullable PrevHash so the first block
 	// after genesis encodes prevHash as CBOR null (required by the
@@ -1451,17 +1487,12 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			BlockNumber:   nextBlockNumber,
 			Slot:          slot,
 			PrevHash:      prevHash,
-			IssuerVkey:    issuerVKeyArray,
+			IssuerVkey:    issuerWire,
 			VrfKey:        vrfVKey,
 			VrfResult:     praosVrf,
 			BlockBodySize: actualBlockBodySize,
 			BlockBodyHash: bodyHash,
-			OpCert: praosOpCert{
-				HotVkey:        opCert.KESVKey,
-				SequenceNumber: opCert.IssueNumber,
-				KesPeriod:      opCert.KESPeriod,
-				Signature:      opCert.Signature,
-			},
+			OpCert:        opCertWire,
 			ProtoVersion: babbage.BabbageProtoVersion{
 				Major: limits.protoMajor,
 				Minor: b.protocolMinor,
@@ -1474,17 +1505,12 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			BlockNumber:   nextBlockNumber,
 			Slot:          slot,
 			PrevHash:      prevHash,
-			IssuerVkey:    issuerVKeyArray,
+			IssuerVkey:    issuerWire,
 			VrfKey:        vrfVKey,
 			VrfResult:     praosVrf,
 			BlockBodySize: actualBlockBodySize,
 			BlockBodyHash: bodyHash,
-			OpCert: praosOpCert{
-				HotVkey:        opCert.KESVKey,
-				SequenceNumber: opCert.IssueNumber,
-				KesPeriod:      opCert.KESPeriod,
-				Signature:      opCert.Signature,
-			},
+			OpCert:        opCertWire,
 			ProtoVersion: babbage.BabbageProtoVersion{
 				Major: limits.protoMajor,
 				Minor: b.protocolMinor,
@@ -1908,6 +1934,87 @@ type praosOpCert struct {
 	SequenceNumber uint64
 	KesPeriod      uint64
 	Signature      []byte
+	// Compact selects the operational certificate reuse form, whose fourth
+	// element is auth = [? [issuer_vkey, sigma]]: ColdVkey and Signature
+	// when the header introduces the certificate, both nil when it reuses
+	// one.
+	Compact  bool
+	ColdVkey []byte
+}
+
+type praosOpCertClassic struct {
+	cbor.StructAsArray
+	HotVkey        []byte
+	SequenceNumber uint64
+	KesPeriod      uint64
+	Signature      []byte
+}
+
+func (o praosOpCert) MarshalCBOR() ([]byte, error) {
+	if !o.Compact {
+		return cbor.Encode(&praosOpCertClassic{
+			HotVkey:        o.HotVkey,
+			SequenceNumber: o.SequenceNumber,
+			KesPeriod:      o.KesPeriod,
+			Signature:      o.Signature,
+		})
+	}
+	auth := []any{}
+	if o.ColdVkey != nil {
+		auth = append(auth, []any{o.ColdVkey, o.Signature})
+	}
+	return cbor.Encode([]any{
+		o.HotVkey, o.SequenceNumber, o.KesPeriod, auth,
+	})
+}
+
+// opCertReuseWire returns the issuer field and the operational certificate of
+// a header under operational certificate reuse: the pool key hash in place of
+// the key, and an empty auth. The caller fills the auth in when the header
+// must introduce the certificate.
+func opCertReuseWire(
+	opCert *OpCert,
+) ([]byte, praosOpCert, lcommon.PoolKeyHash) {
+	pool := lcommon.PoolKeyHash(lcommon.Blake2b224Hash(opCert.ColdVKey))
+	return bytes.Clone(pool.Bytes()), praosOpCert{
+		HotVkey:        opCert.KESVKey,
+		SequenceNumber: opCert.IssueNumber,
+		KesPeriod:      opCert.KESPeriod,
+		Compact:        true,
+	}, pool
+}
+
+// opCertIntroduced reports whether the chain the block extends already holds
+// an introduction of opCert, so the header may omit its auth. Anything short
+// of a positive answer, including the first block of a chain, a failed
+// lookup and a missing checker, reports false: a header with auth is valid
+// whatever the chain holds.
+func (b *DefaultBlockBuilder) opCertIntroduced(
+	ctx context.Context,
+	parentHash []byte,
+	isGenesis bool,
+	pool lcommon.PoolKeyHash,
+	opCert *OpCert,
+) bool {
+	if b.opCertChain == nil || isGenesis {
+		return false
+	}
+	introduced, err := b.opCertChain.OpCertIntroducedOnChain(
+		ctx,
+		parentHash,
+		pool,
+		opCert.KESVKey,
+		opCert.IssueNumber,
+		opCert.KESPeriod,
+	)
+	if err != nil {
+		b.logger.Debug(
+			"operational certificate introduction lookup failed; including auth",
+			"error", err,
+		)
+		return false
+	}
+	return introduced
 }
 
 // nullablePrevHashHeaderBody mirrors BabbageBlockHeaderBody but uses a

@@ -53,8 +53,59 @@ func VkeyBytes(v interface{ IssuerVkey() lcommon.IssuerVkey }) []byte {
 
 // PoolKeyHash returns the issuer's pool key hash, the Blake2b-224 hash of
 // the key as it appears on the wire.
+type poolKeyHashProvider interface {
+	PoolKeyHash() lcommon.Blake2b224
+}
+
+// PoolKeyHash returns the pool that issued v. A header in the operational
+// certificate reuse form names the pool directly and may carry no key, so
+// the header's own answer is preferred over hashing a key.
 func PoolKeyHash(
 	v interface{ IssuerVkey() lcommon.IssuerVkey },
 ) lcommon.PoolKeyHash {
+	if p, ok := v.(poolKeyHashProvider); ok {
+		return lcommon.PoolKeyHash(p.PoolKeyHash())
+	}
+	if b, ok := v.(headerProvider); ok {
+		if h := b.Header(); h != nil {
+			if p, ok := h.(poolKeyHashProvider); ok {
+				return lcommon.PoolKeyHash(p.PoolKeyHash())
+			}
+		}
+	}
 	return lcommon.PoolKeyHash(lcommon.Blake2b224Hash(VkeyBytes(v)))
+}
+
+type compactIssuerProvider interface {
+	CompactIssuerKeyHash() []byte
+}
+
+// Compact returns the pool key hash a header carries in the issuer position
+// under operational certificate reuse. It accepts a block header or a block,
+// and reports false for a header in the classic form.
+func Compact(v interface{ IssuerVkey() lcommon.IssuerVkey }) ([]byte, bool) {
+	if p, ok := v.(compactIssuerProvider); ok {
+		h := p.CompactIssuerKeyHash()
+		return h, h != nil
+	}
+	if b, ok := v.(headerProvider); ok {
+		if h := b.Header(); h != nil {
+			if p, ok := h.(compactIssuerProvider); ok {
+				hash := p.CompactIssuerKeyHash()
+				return hash, hash != nil
+			}
+		}
+	}
+	return nil, false
+}
+
+// Identity returns bytes that identify the issuing pool and are the same for
+// every header the pool issues: the pool key hash under operational
+// certificate reuse, where a header may carry no key, and the verification
+// key otherwise.
+func Identity(v interface{ IssuerVkey() lcommon.IssuerVkey }) []byte {
+	if hash, ok := Compact(v); ok {
+		return hash
+	}
+	return VkeyBytes(v)
 }

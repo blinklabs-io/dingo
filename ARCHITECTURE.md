@@ -436,6 +436,15 @@ replaces the key file before it signs, so a restart cannot resume from a spent
 period and no earlier key stays on disk. The Tachys fast-path and live
 credential reload are refused under the setting.
 
+`pqCrypto.opcertReuse` makes a header carry the cold key and signature of its
+operational certificate only when it introduces the certificate on its chain.
+A header that omits them is authorized by its own ancestry, the nearest block
+of the same pool reached from the header's previous-block hash, so the check
+holds no state a rollback must unwind and is rebuilt from stored blocks after a
+restart. Every header verification path hands gOuroboros a lookup into that
+ancestry, and the block forger asks the same lookup before omitting the
+signature.
+
 Consensus provider identity is part of network and database compatibility.
 An alternative algorithm must use a distinct identity and prevent incompatible
 peers or persisted schedules from being accepted as ordinary Praos state.

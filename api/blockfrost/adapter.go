@@ -3657,6 +3657,9 @@ func transactionUtxoCount(tx *models.Transaction) int {
 // key does not fit IssuerVkey, so the pool ID is hashed from the key as it
 // appears on the wire.
 func blockIssuerPool(block gledger.Block) string {
+	if hash, ok := issuer.Compact(block); ok {
+		return lcommon.PoolId(lcommon.Blake2b224(hash)).String()
+	}
 	vkey := issuer.VkeyBytes(block)
 	if len(vkey) != len(lcommon.IssuerVkey{}) {
 		return lcommon.PoolId(lcommon.Blake2b224Hash(vkey)).String()

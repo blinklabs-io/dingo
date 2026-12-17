@@ -188,3 +188,35 @@ func TestPQKESSchemeRejectsUnknownScheme(t *testing.T) {
 	_, err := loadConfigWithShelleyOverrides(t, pqGenesisWithKES("sum7"))
 	require.ErrorContains(t, err, "pqCrypto kes")
 }
+
+func TestPQConfigOpCertReuseIsOptIn(t *testing.T) {
+	t.Parallel()
+	seed := hex.EncodeToString(make([]byte, 32))
+	for name, tc := range map[string]struct {
+		gate map[string]any
+		want bool
+	}{
+		"absent": {
+			map[string]any{"enabled": true, "vrfParamsSeed": seed}, false,
+		},
+		"false": {
+			map[string]any{
+				"enabled": true, "vrfParamsSeed": seed, "opcertReuse": false,
+			}, false,
+		},
+		"true": {
+			map[string]any{
+				"enabled": true, "vrfParamsSeed": seed, "opcertReuse": true,
+			}, true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := loadConfigWithShelleyOverrides(
+				t, map[string]any{"pqCrypto": tc.gate},
+			)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.PQConfig().OpCertReuseActive())
+		})
+	}
+}

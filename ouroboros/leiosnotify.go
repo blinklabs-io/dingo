@@ -3943,7 +3943,7 @@ func (o *Ouroboros) recordLeiosAnnouncementLocked(
 	}
 	// An election belongs to its slot and issuer, not the relaying peer.
 	// Changing connections must not reset its distinct-announcement budget.
-	electionKey := fmt.Sprintf("%d:%x", slot, issuerpkg.VkeyBytes(header))
+	electionKey := fmt.Sprintf("%d:%x", slot, issuerpkg.Identity(header))
 	electionAnnouncements := o.leiosAnnouncementElections[electionKey]
 	if electionAnnouncements == nil {
 		electionAnnouncements = make(map[string]struct{})

@@ -33,6 +33,8 @@ type pqCryptoGenesis struct {
 	// KES names the KES scheme of block headers. Empty keeps
 	// Sum6KES-FN-DSA-512.
 	KES string `json:"kes"`
+	// OpCertReuse selects the operational certificate reuse header form.
+	OpCertReuse bool `json:"opcertReuse"`
 }
 
 // Values of "pqCrypto.kes" in the Shelley genesis.
@@ -109,7 +111,11 @@ func parsePQCryptoGenesis(data []byte) (*pqcrypto.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &pqcrypto.Config{Enabled: true, KES: kesAlg}
+	cfg := &pqcrypto.Config{
+		Enabled:     true,
+		KES:         kesAlg,
+		OpCertReuse: doc.PQCrypto.OpCertReuse,
+	}
 	copy(cfg.VRFSeed[:], seed)
 	return cfg, nil
 }

@@ -58,3 +58,33 @@ func TestPoolKeyHashOfClassicalHeaderHashesTheKey(t *testing.T) {
 	require.Equal(t, want, issuer.PoolKeyHash(decoded.Header()))
 	require.Equal(t, want, issuer.PoolKeyHash(decoded))
 }
+
+func TestCompactHeadersIdentifyThePoolWithOrWithoutAuth(t *testing.T) {
+	t.Parallel()
+	k := testutil.NewPQKeys(t)
+	pool := k.PoolKeyHash()
+	var identities [][]byte
+	for _, introduce := range []bool{true, false} {
+		block := testutil.PQReuseBlock(t, k, k.OpCert, 10, nil, introduce)
+		hash, ok := issuer.Compact(block.Header())
+		require.True(t, ok)
+		require.Equal(t, pool.Bytes(), hash)
+		_, ok = issuer.Compact(block)
+		require.True(t, ok, "a block answers as its header does")
+
+		require.Equal(t, pool, issuer.PoolKeyHash(block.Header()))
+		require.Equal(t, pool, issuer.PoolKeyHash(block))
+		identities = append(identities, issuer.Identity(block.Header()))
+	}
+	require.Equal(t, identities[0], identities[1])
+	require.Equal(t, pool.Bytes(), identities[0])
+}
+
+func TestClassicHeaderIdentityIsTheKey(t *testing.T) {
+	t.Parallel()
+	k := testutil.NewPQKeys(t)
+	block := testutil.PQBlock(t, k, 10)
+	_, ok := issuer.Compact(block.Header())
+	require.False(t, ok)
+	require.Equal(t, k.Issuer, issuer.Identity(block.Header()))
+}

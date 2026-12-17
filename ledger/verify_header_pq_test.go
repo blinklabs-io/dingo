@@ -42,7 +42,7 @@ func TestVerifyHeaderCryptoPQGateOnAcceptsPQHeader(t *testing.T) {
 	k := testutil.NewPQKeys(t)
 	block := testutil.PQBlock(t, k, 10)
 	require.NoError(t, verifyHeaderCryptoParameters(
-		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, k.Config,
+		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, k.Config, nil,
 	))
 }
 
@@ -51,7 +51,7 @@ func TestVerifyHeaderCryptoPQGateOffRejectsPQHeader(t *testing.T) {
 	k := testutil.NewPQKeys(t)
 	block := testutil.PQBlock(t, k, 10)
 	err := verifyHeaderCryptoParameters(
-		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, nil,
+		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, nil, nil,
 	)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, pqcrypto.ErrNotEnabled), "got: %v", err)
@@ -67,6 +67,7 @@ func TestVerifyHeaderCryptoPQGateOnRejectsEd25519Header(t *testing.T) {
 		tb.slotsPerKesPeriod,
 		62,
 		k.Config,
+		nil,
 	)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, pqcrypto.ErrLegacyRejected), "got: %v", err)

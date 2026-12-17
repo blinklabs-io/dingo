@@ -124,6 +124,8 @@ func babbageOpCert(oc babbage.BabbageOpCert) *ledger.OpCert {
 		IssueNumber:   uint64(oc.SequenceNumber),
 		KesPeriod:     uint64(oc.KesPeriod),
 		ColdSignature: oc.Signature,
+		Compact:       oc.Compact,
+		ColdVkey:      oc.ColdVkey,
 	}
 }
 
@@ -290,7 +292,17 @@ func verifyOpCertHeaderCrypto(
 	if !ok {
 		return nil
 	}
-	if err := verifyOpCertColdSignature(
+	if opCert.Compact || pq.OpCertReuseActive() {
+		// An empty auth is authorized against the ancestry by the caller's
+		// VerifyBlock lookup, not here.
+		if _, err := ledger.VerifyOpCertAuth(
+			opCert,
+			lcommon.Blake2b224(issuer.PoolKeyHash(header)),
+			pq,
+		); err != nil {
+			return fmt.Errorf("opcert cold-key signature invalid: %w", err)
+		}
+	} else if err := verifyOpCertColdSignature(
 		opCert,
 		issuer.VkeyBytes(header),
 		pq,

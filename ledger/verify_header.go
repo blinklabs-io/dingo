@@ -555,6 +555,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithEpochNonce(
 		slotsPerKesPeriod,
 		ls.maxKESEvolutions(),
 		ls.PQConfig(),
+		ls.opCertReuseLookupFor(ctx, block.Header()),
 	); err != nil {
 		return err
 	}
@@ -574,6 +575,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithEpochNonce(
 			err,
 		)
 	}
+	ls.recordOpCertAncestor(block.Header())
 	ls.statelessHeaderVerdicts.add(identity, epochNonce)
 	return nil
 }
@@ -688,6 +690,7 @@ func verifyBlockHeaderHex(
 	slotsPerKesPeriod uint64,
 	maxKesEvolutions uint64,
 	pq *pqcrypto.Config,
+	reuse *opCertReuseLookup,
 ) error {
 	// Skip Byron-era blocks - they use PBFT consensus, not Praos,
 	// and do not have VRF/KES/OpCert fields
@@ -723,6 +726,9 @@ func verifyBlockHeaderHex(
 		MaxKesEvolutions:          maxKesEvolutions,
 		PQ:                        pq,
 	}
+	if reuse != nil {
+		config.LookupIntroducedOpCert = reuse.lookup
+	}
 
 	header, err := normalizeHeaderVrfFieldsFromBodyCbor(block.Header())
 	if err != nil {
@@ -748,7 +754,7 @@ func verifyBlockHeaderHex(
 		return fmt.Errorf(
 			"block header verification failed at slot %d: %w",
 			block.SlotNumber(),
-			err,
+			reuse.verdictError(err),
 		)
 	}
 	if !isValid {
@@ -897,9 +903,11 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithCache(
 	}
 	if err := verifyHeaderCryptoParameters(
 		block, nonce, slotsPerKesPeriod, maxEvolutions, ls.PQConfig(),
+		ls.opCertReuseLookupFor(ctx, block.Header()),
 	); err != nil {
 		return models.Epoch{}, nil, err
 	}
+	ls.recordOpCertAncestor(block.Header())
 	return epoch, epochCache, nil
 }
 
@@ -908,6 +916,7 @@ func verifyHeaderCryptoParameters(
 	nonce string,
 	slotsPerKesPeriod, maxEvolutions uint64,
 	pq *pqcrypto.Config,
+	reuse *opCertReuseLookup,
 ) error {
 	if err := verifyBlockHeaderHex(
 		block,
@@ -915,6 +924,7 @@ func verifyHeaderCryptoParameters(
 		slotsPerKesPeriod,
 		maxEvolutions,
 		pq,
+		reuse,
 	); err != nil {
 		return err
 	}

@@ -81,6 +81,7 @@ func verifyBlockHeader(
 		slotsPerKesPeriod,
 		62,
 		nil,
+		nil,
 	)
 }
 

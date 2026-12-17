@@ -123,6 +123,13 @@ func (ls *LedgerState) prepareReplayHeaders(
 		if err != nil || len(epoch.Nonce) == 0 {
 			continue
 		}
+		// A reused operational certificate is authorized by an ancestor, which
+		// a worker cannot see while the batch is unapplied; the ordered check
+		// reads it from the chain.
+		if opCert, ok := opCertFromHeader(block.Header()); ok &&
+			opCert != nil && !opCert.HasAuth() {
+			continue
+		}
 		identity, err := replayHeaderIdentity(block)
 		if err != nil {
 			continue
@@ -203,6 +210,7 @@ func verifyReplayHeader(block gledger.Block, result *replayHeaderVerification) {
 	}()
 	result.err = verifyHeaderCryptoParameters(
 		block, result.nonce, result.kesSlots, result.kesEvolutions, result.pq,
+		nil,
 	)
 }
 
