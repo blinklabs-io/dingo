@@ -69,6 +69,13 @@ type RewardDerivedReader interface {
 	RewardAccountOutputRows(
 		epoch uint64, asOf *uint64,
 	) ([]*models.RewardAccountOutput, error)
+	// RewardAccountOutputRowsAfter returns up to limit of the epoch's
+	// account outputs that follow after in the same order; nil starts at
+	// the first.
+	RewardAccountOutputRowsAfter(
+		epoch uint64, after *models.RewardAccountOutput, limit int,
+		asOf *uint64,
+	) ([]*models.RewardAccountOutput, error)
 	// RewardCredentialOutputRows returns one credential's outputs of epoch,
 	// ordered by pool and type.
 	RewardCredentialOutputRows(
@@ -119,8 +126,13 @@ type rewardDerivedStaged struct {
 func (ls *LedgerState) rewardDerivedStagedOps(
 	txn ledgerdb.Txn,
 ) rewardDerivedStaged {
+	return rewardDerivedStagedOf(ls.stagedEpochStateOps(txn))
+}
+
+// rewardDerivedStagedOf folds the staged batches' derived changes in order.
+func rewardDerivedStagedOf(ops []epochStateOps) rewardDerivedStaged {
 	var st rewardDerivedStaged
-	for _, o := range ls.stagedEpochStateOps(txn) {
+	for _, o := range ops {
 		if o.rollbackTo != nil {
 			to := *o.rollbackTo
 			if st.ceiling == nil || to < *st.ceiling {
@@ -279,6 +291,53 @@ func (v rewardDerivedView) accounts(
 			if a.Epoch != epoch || (credential != nil &&
 				(a.CredentialTag != credential.Tag ||
 					!bytes.Equal(a.StakingKey, credential.Key))) {
+				continue
+			}
+			cp := cloneRewardOutput(a)
+			rows[accountOutputID(&cp)] = &cp
+		}
+	}
+	out := make([]*models.RewardAccountOutput, 0, len(rows))
+	for _, a := range rows {
+		out = append(out, a)
+	}
+	slices.SortFunc(out, accountOutputLess)
+	return out, nil
+}
+
+// accountsAfter returns the epoch's account outputs that follow after in
+// accountOutputLess order, as txn sees them: the committed page of at most
+// limit rows with the staged rows up to its last, or with every staged row
+// that follows when fewer than limit committed rows do, so the answer can be
+// longer than limit. An empty answer means none follow.
+func (v rewardDerivedView) accountsAfter(
+	epoch uint64,
+	after *models.RewardAccountOutput,
+	limit int,
+) ([]*models.RewardAccountOutput, error) {
+	cleared, changes := v.cleared(epoch)
+	rows := map[string]*models.RewardAccountOutput{}
+	var bound *models.RewardAccountOutput
+	if !cleared {
+		got, err := v.r.RewardAccountOutputRowsAfter(epoch, after, limit, v.at)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range got {
+			rows[accountOutputID(a)] = a
+		}
+		if len(got) >= limit {
+			bound = got[len(got)-1]
+		}
+	}
+	for _, c := range changes {
+		if c.Kind != RewardDerivedAccounts {
+			continue
+		}
+		for _, a := range c.Accounts {
+			if a.Epoch != epoch ||
+				(after != nil && accountOutputLess(a, after) <= 0) ||
+				(bound != nil && accountOutputLess(a, bound) > 0) {
 				continue
 			}
 			cp := cloneRewardOutput(a)

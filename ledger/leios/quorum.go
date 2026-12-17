@@ -30,6 +30,11 @@ var (
 	ErrZeroTotalActiveStake = errors.New("total active stake is zero")
 )
 
+// validQuorumThreshold reports whether tau is a ratio in [0, 1].
+func validQuorumThreshold(tau *big.Rat) bool {
+	return tau != nil && tau.Sign() >= 0 && tau.Cmp(big.NewRat(1, 1)) <= 0
+}
+
 // MeetsStakeQuorum reports whether votedStake represents at least
 // quorumStakeThreshold (tau) of totalActiveStake. The comparison is exact:
 // votedStake * tau.Denom() >= tau.Num() * totalActiveStake evaluated in
@@ -40,10 +45,7 @@ func MeetsStakeQuorum(
 	totalActiveStake uint64,
 	quorumStakeThreshold *big.Rat,
 ) (bool, error) {
-	one := big.NewRat(1, 1)
-	if quorumStakeThreshold == nil ||
-		quorumStakeThreshold.Sign() < 0 ||
-		quorumStakeThreshold.Cmp(one) > 0 {
+	if !validQuorumThreshold(quorumStakeThreshold) {
 		return false, ErrInvalidQuorumStakeThreshold
 	}
 	if totalActiveStake == 0 {

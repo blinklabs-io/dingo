@@ -79,6 +79,41 @@
 // low-quality peers from backpressuring the primary chainsync
 // stream.
 //
+// # Connection usage metrics
+//
+// A connection can be open and full duplex while the remote never uses it.
+// A forged block leaves this node only when the remote runs chain-sync
+// against it, and a transaction arrives only when the remote runs
+// tx-submission toward it. The governor therefore exports, at scrape time:
+//
+//   - dingo_metrics_peerSelection_connections_by_source{source,direction,mode}:
+//     connections by peer source (the source values of
+//     dingo_metrics_peerSelection_peers_by_source), by who dialed (direction
+//     "outbound": this node, "inbound": the peer) and by negotiated mode
+//     ("full_duplex" or "initiator_only").
+//   - dingo_metrics_peerSelection_connections_following_chain_by_source{source}:
+//     connections whose remote runs an active chain-sync server session
+//     against this node, meaning this node has answered the remote's first
+//     MsgRequestNext and the remote has neither sent MsgDone nor closed the
+//     connection. A remote that stops following sends MsgDone and keeps the
+//     connection, so it stops counting here while still counting as connected.
+//   - dingo_metrics_peerSelection_connections_sending_txs_by_source{source}:
+//     connections whose remote has initialised tx-submission toward this node
+//     while this node's pull loop for it is still running.
+//   - dingo_metrics_peerSelection_local_root_connected,
+//     dingo_metrics_peerSelection_local_root_following_chain and
+//     dingo_metrics_peerSelection_local_root_sending_txs, each labeled
+//     {group,access_point} and set to 1 or 0 for every configured local root
+//     access point, so the series count is bounded by the topology.
+//
+// A connection is credited to the peer that holds it or, failing that, to the
+// peer with the same remote address, so a connection a peer opened toward this
+// node counts for that peer when the address matches. That match needs the
+// remote to dial from its listening port, as this node does when it dials. A
+// remote that dials from an ephemeral port is attributed to the "inbound"
+// source, not to the configured peer, so a configured local root that follows
+// this node only over such a connection reports as not following.
+//
 // # Inbound vs outbound governance
 //
 // Outbound governance is proactive: the governor selects candidates from

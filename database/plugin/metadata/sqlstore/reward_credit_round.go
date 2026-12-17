@@ -1058,6 +1058,58 @@ ORDER BY pool_key_hash, credential_tag, staking_key, reward_type`),
 	return scanRewardAccountOutputRows(rows)
 }
 
+// GetRewardAccountOutputsAfter returns up to limit of the epoch's reward
+// account outputs that follow after in pool key hash, credential tag, staking
+// key and reward type order; a nil after starts at the first. The order is
+// that of idx_reward_account_output_epoch_pool_cred_type, so each page seeks
+// the index from after instead of sorting the rest of the epoch.
+func (s *Store) GetRewardAccountOutputsAfter(
+	epoch uint64,
+	after *models.RewardAccountOutput,
+	limit int,
+	txn types.Txn,
+) ([]*models.RewardAccountOutput, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return nil, err
+	}
+	table := "reward_account_output"
+	if s.dialect.Name() == "sqlite" {
+		table += " INDEXED BY idx_reward_account_output_epoch_pool_cred_type"
+	}
+	query := `
+SELECT ` + rewardAccountOutputColumns + `
+FROM ` + table + `
+WHERE epoch = ?`
+	args := []any{sqlEpoch}
+	if after != nil {
+		query += ` AND (pool_key_hash, credential_tag, staking_key,
+    reward_type) > (?, ?, ?, ?)`
+		args = append(
+			args, after.PoolKeyHash, after.CredentialTag, after.StakingKey,
+			after.RewardType,
+		)
+	}
+	query += `
+ORDER BY pool_key_hash, credential_tag, staking_key, reward_type
+LIMIT ?`
+	args = append(args, limit)
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get reward account outputs after position: %w", err,
+		)
+	}
+	return scanRewardAccountOutputRows(rows)
+}
+
 // pendingDRepCreditsFor totals the credited rounds' spendable, unguarded,
 // unfolded outputs by the DRep the credited account's active delegation
 // counts toward, for accounts whose filterCol (drep or drep_type) is one of
