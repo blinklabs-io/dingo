@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -37,7 +38,7 @@ type TxValue struct {
 	Assets *lcommon.MultiAsset[lcommon.MultiAssetTypeOutput]
 }
 
-// ValueNotConservedError is a Conway value-conservation failure carrying the
+// ValueNotConservedError is a value-conservation failure carrying the
 // complete consumed and produced values, which cardano-node reports to
 // local transaction submission clients. Err is the rule's own failure.
 type ValueNotConservedError struct {
@@ -56,7 +57,7 @@ type OutputMinCoin struct {
 	MinCoin uint64
 }
 
-// OutputTooSmallError is a Conway minimum-output failure carrying each
+// OutputTooSmallError is a minimum-output failure carrying each
 // offending output with its required minimum, in transaction order with the
 // collateral return last. Err is the rule's own failure.
 type OutputTooSmallError struct {
@@ -67,7 +68,7 @@ type OutputTooSmallError struct {
 func (e *OutputTooSmallError) Error() string { return e.Err.Error() }
 func (e *OutputTooSmallError) Unwrap() error { return e.Err }
 
-// OutsideValidityIntervalError is a Conway validity-interval failure carrying
+// OutsideValidityIntervalError is a validity-interval failure carrying
 // the transaction's whole interval and the slot it was checked at. A nil
 // bound is absent from the transaction body. Err is the rule's own failure.
 type OutsideValidityIntervalError struct {
@@ -80,7 +81,7 @@ type OutsideValidityIntervalError struct {
 func (e *OutsideValidityIntervalError) Error() string { return e.Err.Error() }
 func (e *OutsideValidityIntervalError) Unwrap() error { return e.Err }
 
-// MissingVKeyWitnessesError is a Conway witness failure carrying every key
+// MissingVKeyWitnessesError is a witness failure carrying every key
 // hash the transaction needs a witness for and does not have, in ascending
 // byte order. Err is the rule's own failure.
 type MissingVKeyWitnessesError struct {
@@ -91,7 +92,7 @@ type MissingVKeyWitnessesError struct {
 func (e *MissingVKeyWitnessesError) Error() string { return e.Err.Error() }
 func (e *MissingVKeyWitnessesError) Unwrap() error { return e.Err }
 
-// ScriptIntegrityHashMismatchError is a Conway script integrity hash failure
+// ScriptIntegrityHashMismatchError is a script integrity hash failure
 // carrying the major protocol version it was checked under, the hash the
 // transaction body supplies and the hash the ledger expects, and the script
 // integrity preimage whose hash is the expected value. A nil Supplied or
@@ -135,7 +136,7 @@ type IncompleteWithdrawal struct {
 	Balance uint64
 }
 
-// WithdrawalsError is a Conway withdrawal failure carrying every withdrawal
+// WithdrawalsError is a withdrawal failure carrying every withdrawal
 // the ledger rejects: Missing ones name an account that is not registered on
 // the ledger's network, Incomplete ones do not drain their account, and
 // NotDelegated holds, in no particular order, the key-hash accounts whose
@@ -191,8 +192,10 @@ func conwayRuleFailureDetail(
 	if isMissingVKeyWitnessFailure(err) {
 		return missingVKeyWitnessesDetail(err, tx, ls)
 	}
-	if isScriptIntegrityFailure(err) {
-		return scriptIntegrityDetail(err, tx, ls, pp)
+	if pp != nil && isScriptIntegrityFailure(err) {
+		return scriptIntegrityDetail(
+			err, tx, ls, pp.ProtocolVersion.Major, pp.CostModels,
+		)
 	}
 	if pp != nil && isWithdrawalFailure(err) {
 		return withdrawalsDetail(err, tx, ls, pp.ProtocolVersion.Major)
@@ -200,8 +203,10 @@ func conwayRuleFailureDetail(
 	if pp != nil && isCertificateDepositFailure(err) {
 		return &ProtocolVersionError{Major: pp.ProtocolVersion.Major, Err: err}
 	}
-	if _, ok := errors.AsType[lcommon.MissingCostModelError](err); ok {
-		return noCostModelDetail(err, tx, ls, pp)
+	if _, ok := errors.AsType[lcommon.MissingCostModelError](err); ok && pp != nil {
+		return noCostModelDetail(
+			err, tx, ls, pp.ProtocolVersion.Major, pp.CostModels,
+		)
 	}
 	if pp != nil && isTranslationFailure(err) {
 		return translationDetail(err, tx, ls, pp)
@@ -249,23 +254,22 @@ func isScriptIntegrityFailure(err error) bool {
 // checkScriptIntegrityHash (Alonzo Rules/Utxow.hs) expects. gouroboros
 // decides whether a hash is needed from the redeemers and witness datums
 // alone, so for a missing or unneeded hash the expected side is rebuilt here
-// with the languages in use counted too. It returns err unchanged when that
-// cannot be done, and nil when the ledger would find no mismatch.
+// with the languages in use counted too, from the protocol major version and
+// cost models the transaction is judged under. It returns err unchanged when
+// that cannot be done, and nil when the ledger would find no mismatch.
 func scriptIntegrityDetail(
 	err error,
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
+	protocolMajor uint,
+	costModels map[uint][]int64,
 ) error {
-	if pp == nil {
-		return err
-	}
 	detail := &ScriptIntegrityHashMismatchError{
-		ProtocolMajor: pp.ProtocolVersion.Major,
+		ProtocolMajor: protocolMajor,
 		Supplied:      tx.ScriptDataHash(),
 		Err:           err,
 	}
-	preimage, ok := scriptIntegrityPreimage(tx, ls, pp)
+	preimage, ok := scriptIntegrityPreimage(tx, ls, costModels)
 	if e, isMismatch := errors.AsType[lcommon.ScriptDataHashMismatchError](err); isMismatch {
 		detail.Supplied = &e.Declared
 		detail.Expected = &e.Computed
@@ -302,36 +306,57 @@ func scriptIntegrityDetail(
 func scriptIntegrityPreimage(
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
+	costModels map[uint][]int64,
 ) ([]byte, bool) {
-	conwayTx, ok := tx.(*conway.ConwayTransaction)
-	if !ok || pp == nil {
+	var (
+		redeemers     []byte
+		redeemerCount int
+		datums        []byte
+		datumCount    int
+		// The encoding of no redeemers: Conway's map form, or the array
+		// earlier eras use.
+		noRedeemers = []byte{0x80}
+	)
+	switch t := tx.(type) {
+	case *conway.ConwayTransaction:
+		redeemers = t.WitnessSet.WsRedeemers.Cbor()
+		redeemerCount = t.WitnessSet.WsRedeemers.Len()
+		datums = t.WitnessSet.WsPlutusData.Cbor()
+		datumCount = len(t.WitnessSet.WsPlutusData.Items())
+		noRedeemers = []byte{0xa0}
+	case *babbage.BabbageTransaction:
+		redeemers = t.WitnessSet.WsRedeemers.Cbor()
+		redeemerCount = len(t.WitnessSet.WsRedeemers.Redeemers)
+		datums = t.WitnessSet.WsPlutusData.Cbor()
+		datumCount = len(t.WitnessSet.WsPlutusData.Items)
+	case *alonzo.AlonzoTransaction:
+		redeemers = t.WitnessSet.WsRedeemers.Cbor()
+		redeemerCount = len(t.WitnessSet.WsRedeemers.Redeemers)
+		datums = t.WitnessSet.WsPlutusData.Cbor()
+		datumCount = len(t.WitnessSet.WsPlutusData.Items)
+	default:
 		return nil, false
 	}
-	wits := &conwayTx.WitnessSet
-	redeemers := wits.WsRedeemers.Cbor()
 	if len(redeemers) == 0 {
-		if wits.WsRedeemers.Len() != 0 {
+		if redeemerCount != 0 {
 			return nil, false
 		}
-		redeemers = []byte{0xa0}
+		redeemers = noRedeemers
 	}
-	var datums []byte
-	if len(wits.WsPlutusData.Items()) > 0 {
-		datums = wits.WsPlutusData.Cbor()
-		if len(datums) == 0 {
-			return nil, false
-		}
+	if datumCount == 0 {
+		datums = nil
+	} else if len(datums) == 0 {
+		return nil, false
 	}
 	view, err := script.NewTxScriptView(tx, ls)
 	if err != nil {
 		return nil, false
 	}
 	languages := view.UsedPlutusVersions()
-	if wits.WsRedeemers.Len() == 0 && datums == nil && len(languages) == 0 {
+	if redeemerCount == 0 && datums == nil && len(languages) == 0 {
 		return nil, true
 	}
-	langViews, err := lcommon.EncodeLangViews(languages, pp.CostModels)
+	langViews, err := lcommon.EncodeLangViews(languages, costModels)
 	if err != nil {
 		return nil, false
 	}

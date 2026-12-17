@@ -183,7 +183,10 @@ func ValidateTxAlonzo(
 	tx = normalizedTx
 	errs := []error{}
 	for _, validationRule := range alonzoUtxoValidationRules {
-		err = validationRule.validationFunc(tx, slot, ls, pp)
+		err = preConwayRuleFailureDetail(
+			validationRule.validationFunc(tx, slot, ls, pp),
+			tx, slot, ls, pp,
+		)
 		if err != nil {
 			errs = append(
 				errs,
@@ -192,7 +195,7 @@ func ValidateTxAlonzo(
 		}
 	}
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return errors.Join(preConwayCollectFailures(errs)...)
 	}
 	// The max-size and minimum-fee rules, the latter including declared
 	// execution units, run from alonzoUtxoValidationRules on TxSizeForFee.
@@ -311,7 +314,17 @@ func ValidateTxAlonzo(
 						ScriptHash: tmpScript.Hash(),
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
-						Err:        err,
+						Err: newPlutusExecutionFailure(
+							err,
+							tmpPparams.ProtocolMajor,
+							plutusLanguageV1,
+							[]byte(s),
+							legacyPlutusArguments(
+								datum, redeemer.Data, sc.ToPlutusData(),
+							),
+							redeemer.ExUnits,
+							costModel,
+						),
 					},
 				)
 			}
