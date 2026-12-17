@@ -140,6 +140,16 @@ func ogmiosQueryName(query any) string {
 				return "deposits"
 			case *olocalstatequery.ShelleyFilteredVoteDelegateesQuery:
 				return "votedelegatees"
+			case *olocalstatequery.ShelleyStakePoolsQuery:
+				return "stakepools"
+			case *olocalstatequery.ShelleyStakePoolParamsQuery:
+				return "poolparams"
+			case *olocalstatequery.ShelleySPOStakeDistrQuery:
+				return "spodistr"
+			case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
+				return "rewardinfo"
+			case *olocalstatequery.ShelleyDebugChainDepStateQuery:
+				return "chaindep"
 			}
 			return "epoch"
 		}

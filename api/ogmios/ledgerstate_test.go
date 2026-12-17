@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -46,6 +47,11 @@ type fakeLedgerState struct {
 	accounts   RewardAccounts
 	accAsks    [][]StakeCredential
 	provenance RewardsProvenance
+
+	pools        []StakePool
+	poolRequests []StakePoolsRequest
+	performances StakePoolsPerformances
+	opcerts      map[lcommon.Blake2b224]uint64
 
 	mu     sync.Mutex
 	closed int
@@ -146,6 +152,28 @@ func (f *fakeLedgerState) RewardsProvenance(
 	context.Context,
 ) (RewardsProvenance, error) {
 	return f.provenance, f.failed
+}
+
+func (f *fakeLedgerState) StakePools(
+	_ context.Context,
+	request StakePoolsRequest,
+) ([]StakePool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.poolRequests = append(f.poolRequests, request)
+	return f.pools, f.failed
+}
+
+func (f *fakeLedgerState) StakePoolsPerformances(
+	context.Context,
+) (StakePoolsPerformances, error) {
+	return f.performances, f.failed
+}
+
+func (f *fakeLedgerState) OperationalCertificates(
+	context.Context,
+) (map[lcommon.Blake2b224]uint64, error) {
+	return f.opcerts, f.failed
 }
 
 func (f *fakeLedgerState) Close() {

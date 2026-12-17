@@ -20,6 +20,8 @@ import (
 	"errors"
 	"math/big"
 	"strings"
+
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // LedgerStateSource opens the ledger states that the queryLedgerState methods
@@ -71,6 +73,20 @@ type LedgerState interface {
 	// RewardsProvenance is the reward calculation carried out during the
 	// state's epoch.
 	RewardsProvenance(ctx context.Context) (RewardsProvenance, error)
+	// StakePools are the registered pools the request selects. It returns
+	// ErrLedgerUnavailableInEra when stake is asked for before Conway.
+	StakePools(
+		ctx context.Context,
+		request StakePoolsRequest,
+	) ([]StakePool, error)
+	// StakePoolsPerformances are the reward calculation's inputs for every
+	// pool.
+	StakePoolsPerformances(ctx context.Context) (StakePoolsPerformances, error)
+	// OperationalCertificates is the highest operational certificate counter
+	// the chain has accepted from each pool.
+	OperationalCertificates(
+		ctx context.Context,
+	) (map[lcommon.Blake2b224]uint64, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -159,11 +175,16 @@ func (l *ledgerState) register(
 		"queryLedgerState/eraStart":     l.eraStart,
 		"queryLedgerState/eraSummaries": l.eraSummaries,
 
-		"queryLedgerState/protocolParameters":     l.protocolParameters,
-		"queryLedgerState/treasuryAndReserves":    l.treasuryAndReserves,
-		"queryLedgerState/nonces":                 l.nonces,
-		"queryLedgerState/liveStakeDistribution":  l.liveStakeDistribution,
-		"queryLedgerState/projectedRewards":       l.projectedRewards,
+		"queryLedgerState/protocolParameters":    l.protocolParameters,
+		"queryLedgerState/treasuryAndReserves":   l.treasuryAndReserves,
+		"queryLedgerState/nonces":                l.nonces,
+		"queryLedgerState/liveStakeDistribution": l.liveStakeDistribution,
+		"queryLedgerState/projectedRewards":      l.projectedRewards,
+
+		"queryLedgerState/stakePools":              l.stakePools,
+		"queryLedgerState/stakePoolsPerformances":  l.stakePoolsPerformances,
+		"queryLedgerState/operationalCertificates": l.operationalCertificates,
+
 		"queryLedgerState/utxo":                   l.utxo,
 		"queryLedgerState/rewardAccountSummaries": l.rewardAccountSummaries,
 		"queryLedgerState/rewardsProvenance":      l.rewardsProvenance,

@@ -675,6 +675,23 @@ ORDER BY i.policy_id, i.name`),
 	return ret, rows.Err()
 }
 
+func (s *Store) GetUtxoBalanceByExactAddress(
+	address []byte,
+	txn types.Txn,
+) (models.AddressBalance, error) {
+	if len(address) == 0 {
+		return models.AddressBalance{}, errors.New(
+			"UTxO address must not be empty",
+		)
+	}
+	// Liveness is tested on utxo_address.utxo_id so the spend probe runs from
+	// the address index entry, before the utxo row of a spent output is read.
+	return s.getUtxoBalanceByPredicate(
+		"utxo_address.address = ? AND "+liveUtxoOf("utxo_address.utxo_id"),
+		[]any{address}, 0, txn,
+	)
+}
+
 func (s *Store) GetUtxoBalanceByAddressAtSlot(
 	address []byte,
 	slot uint64,

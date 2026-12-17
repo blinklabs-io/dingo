@@ -753,8 +753,8 @@ Migration `v48` (`governance-vote-cast`) adds the nullable `tx_hash` and
 entries written before it leave both `NULL`.
 
 Blockfrost asset-holder pages aggregate live quantities in metadata storage,
-and historical Mesh balances aggregate address balances without materializing
-the matching UTxOs. Blockfrost address-list pages use the exact address index
+and current and historical Mesh balances aggregate address balances without
+materializing the matching UTxOs. Blockfrost address-list pages use the exact address index
 for SQL ordering and offset after API-mode startup backfill, avoiding CBOR scans
 of earlier outputs on deep pages. The same read sums an exact address's balance.
 It tests liveness on `utxo_address.utxo_id`, so SQLite probes `utxo_spend` from
@@ -10527,11 +10527,21 @@ arbitrary-precision parsing. Step and inverse operations share those rules.
 SQL branches into a single query, mirroring `GetUtxosByAddressWithOrdering`. The
 coordinated `Database.UtxosByAddress` builds one exact-address pattern per input
 address and applies the same exact-address CBOR filtering as the single-address
-case. Mesh reads current balances and coins with
-`MeshDatabase.ScanUtxosByAddress`. The scan takes the outputs and block
-identifier from one IndexerDB snapshot and visits the outputs in pages.
-A balance pinned to an earlier block reads that block and its balance through
-one `MeshSnapshot`.
+case. Mesh reads current coins with `MeshDatabase.ScanUtxosByAddress`. The
+scan takes the outputs and block identifier from one IndexerDB snapshot and
+visits the outputs in pages. A balance pinned to an earlier block reads that
+block and its balance through one `MeshSnapshot`. A current Mesh balance
+instead calls `Database.UtxoBalanceByExactAddress`, which reads the stored tip
+and then `GetUtxoBalanceByExactAddress` in one read transaction. That store
+method joins `utxo_address` on the rendered address to `utxo` and
+`asset_holding`, tests liveness on `utxo_address.utxo_id`, and sums lovelace
+and per-asset quantities from the amount columns, so no output is materialized
+and no output CBOR is resolved or decoded; outputs at other addresses that
+share the account's credentials are excluded. It applies no row bound. Outside
+API mode, or before the `utxo_address` backfill has finished, the method
+returns `models.ErrExactAddressIndexIncomplete` and Mesh sums the balance from
+the paged scan instead, which still matches exact addresses against output
+CBOR. No schema change.
 
 `GetUtxosByAddress` (and `Database.UtxosByAddress`) take an optional
 `maxResults` bound for a caller that cannot afford an unbounded result: a

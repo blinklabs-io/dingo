@@ -50,8 +50,10 @@ provides pluggable storage and client interfaces.
   queries (`queryLedgerState/protocolParameters`,
   `queryLedgerState/treasuryAndReserves`, `queryLedgerState/nonces`,
   `queryLedgerState/liveStakeDistribution`,
-  `queryLedgerState/projectedRewards`), and UTxO and reward account queries
-  (`queryLedgerState/utxo`, `queryLedgerState/rewardAccountSummaries`,
+  `queryLedgerState/projectedRewards`), the stake pool queries
+  (`queryLedgerState/stakePools`, `queryLedgerState/stakePoolsPerformances`,
+  `queryLedgerState/operationalCertificates`), and the UTxO and reward account
+  queries (`queryLedgerState/utxo`, `queryLedgerState/rewardAccountSummaries`,
   `queryLedgerState/rewardsProvenance`). Acquiring a ledger state is WebSocket
   only for the same reason, and a query without one reads the tip. The other
   ledger-state query methods are not served yet.
