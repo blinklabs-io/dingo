@@ -36,6 +36,7 @@ const withholdTestNetworkMagic = 764824073
 // full-duplex inbound connection from a seeded topology peer.
 type withholdFixture struct {
 	pg      *PeerGovernor
+	bus     *event.EventBus
 	eventCh <-chan event.Event
 	connId  ouroboros.ConnectionId
 	arrival event.Event
@@ -45,6 +46,19 @@ func newWithholdFixture(
 	t *testing.T,
 	source PeerSource,
 ) *withholdFixture {
+	t.Helper()
+	return newWithholdFixtureForConnection(
+		t, source, newInboundServerConn(t, true),
+	)
+}
+
+// newInboundServerConn returns the accepting side of a real handshake. With
+// fullDuplex false the peer negotiates initiator-only, so this node holds a
+// responder-only connection.
+func newInboundServerConn(
+	t *testing.T,
+	fullDuplex bool,
+) *ouroboros.Connection {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -66,7 +80,7 @@ func newWithholdFixture(
 			ouroboros.WithServer(true),
 			ouroboros.WithNetworkMagic(withholdTestNetworkMagic),
 			ouroboros.WithNodeToNode(true),
-			ouroboros.WithFullDuplex(true),
+			ouroboros.WithFullDuplex(fullDuplex),
 		)
 		serverCh <- result{conn: conn, err: err}
 	}()
@@ -76,7 +90,7 @@ func newWithholdFixture(
 		ouroboros.WithConnection(raw),
 		ouroboros.WithNetworkMagic(withholdTestNetworkMagic),
 		ouroboros.WithNodeToNode(true),
-		ouroboros.WithFullDuplex(true),
+		ouroboros.WithFullDuplex(fullDuplex),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close(context.Background()) })
@@ -89,7 +103,7 @@ func newWithholdFixture(
 	require.NoError(t, server.err)
 	t.Cleanup(func() { _ = server.conn.Close(context.Background()) })
 
-	return newWithholdFixtureForConnection(t, source, server.conn)
+	return server.conn
 }
 
 func newWithholdFixtureForConnection(
@@ -126,6 +140,7 @@ func newWithholdFixtureForConnection(
 	id := conn.Id()
 	return &withholdFixture{
 		pg:      pg,
+		bus:     eventBus,
 		eventCh: eventCh,
 		connId:  id,
 		arrival: event.Event{
