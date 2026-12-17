@@ -15,12 +15,16 @@
 package ogmios
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 	"strings"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -32,6 +36,7 @@ import (
 type StakePoolsRequest struct {
 	// Filter says the request named its pools in IDs; without it every
 	// registered pool is listed. A filter naming no pool is still a filter.
+	// IDs are sorted by hash and hold each pool once.
 	Filter bool
 	IDs    []lcommon.Blake2b224
 	// IncludeStake asks for each pool's stake as well, which only Conway and
@@ -163,8 +168,11 @@ func decodeStakePoolsParams(
 	}
 	request.Filter = true
 	request.IDs = make([]lcommon.Blake2b224, 0, len(items))
-	// Ogmios decodes the list without descending into it, so a failure
-	// inside an entry names $.params rather than its place in the list.
+	// Ogmios reads the list into a set of JSON values and decodes that set
+	// without descending into it: a failure names $.params rather than a
+	// place in the list, and of several bad entries the first in Aeson's
+	// Value order is the one reported.
+	slices.SortStableFunc(items, compareJSON)
 	for _, item := range items {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(item, &object) != nil || object == nil {
@@ -192,7 +200,97 @@ func decodeStakePoolsParams(
 		}
 		request.IDs = append(request.IDs, id)
 	}
+	slices.SortFunc(request.IDs, func(a, b lcommon.Blake2b224) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	request.IDs = slices.Compact(request.IDs)
 	return request, nil
+}
+
+// compareJSON orders JSON values as Aeson's derived Ord on Value does:
+// objects, arrays, strings, numbers, booleans and null, in that order; objects
+// by their ascending key-value pairs, arrays element by element, strings by
+// code point and numbers by value.
+func compareJSON(a, b json.RawMessage) int {
+	return compareJSONValue(decodeJSONValue(a), decodeJSONValue(b))
+}
+
+func decodeJSONValue(raw json.RawMessage) any {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	_ = decoder.Decode(&value)
+	return value
+}
+
+func jsonRank(value any) int {
+	switch value.(type) {
+	case map[string]any:
+		return 0
+	case []any:
+		return 1
+	case string:
+		return 2
+	case json.Number:
+		return 3
+	case bool:
+		return 4
+	default:
+		return 5
+	}
+}
+
+func compareJSONValue(a, b any) int {
+	if c := cmp.Compare(jsonRank(a), jsonRank(b)); c != 0 {
+		return c
+	}
+	switch a := a.(type) {
+	case map[string]any:
+		b := b.(map[string]any)
+		aKeys := slices.Sorted(maps.Keys(a))
+		bKeys := slices.Sorted(maps.Keys(b))
+		for i := range min(len(aKeys), len(bKeys)) {
+			if c := strings.Compare(aKeys[i], bKeys[i]); c != 0 {
+				return c
+			}
+			if c := compareJSONValue(a[aKeys[i]], b[bKeys[i]]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(len(aKeys), len(bKeys))
+	case []any:
+		b := b.([]any)
+		for i, x := range a {
+			if i == len(b) {
+				return 1
+			}
+			if c := compareJSONValue(x, b[i]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(len(a), len(b))
+	case string:
+		return strings.Compare(a, b.(string))
+	case json.Number:
+		x, xok := new(big.Rat).SetString(string(a))
+		y, yok := new(big.Rat).SetString(string(b.(json.Number)))
+		if !xok || !yok {
+			return strings.Compare(string(a), string(b.(json.Number)))
+		}
+		return x.Cmp(y)
+	case bool:
+		bb := b.(bool)
+		switch {
+		case a == bb:
+			return 0
+		case !a:
+			return -1
+		default:
+			return 1
+		}
+	default:
+		return 0
+	}
 }
 
 // decodePoolID reads a pool id as Ogmios does: bech32 under any prefix, then
@@ -212,8 +310,7 @@ func decodePoolID(text string) (lcommon.Blake2b224, string) {
 		return id, "invalid bytestring size"
 	}
 	payload, err := hex.DecodeString(text)
-	var invalid hex.InvalidByteError
-	if errors.As(err, &invalid) {
+	if invalid, ok := errors.AsType[hex.InvalidByteError](err); ok {
 		return id, fmt.Sprintf(
 			"invalid character at offset: %d",
 			strings.IndexByte(text, byte(invalid)),

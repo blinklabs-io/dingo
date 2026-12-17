@@ -93,6 +93,15 @@ func TestStakePoolsRejectsWhatItCannotRead(t *testing.T) {
 			"character at offset: 3",
 		`{"includeStake":"x","stakePools":[{}]}`: "Error in " +
 			"$.params.includeStake: expected Bool, but encountered String",
+		// Ogmios orders the entries as a set before decoding them, so of
+		// several bad entries it reports the first in that order.
+		`{"stakePools":[{"id":"zz"},{}]}`: `Error in $.params: key ` +
+			`\"id\" not found`,
+		`{"stakePools":[5,{}]}`: `Error in $.params: key \"id\" not found`,
+		`{"stakePools":[{"id":"zz"},{"id":"abc"},{"id":"abaz"}]}`: "Error " +
+			"in $.params: invalid character at offset: 3",
+		`{"stakePools":[true,"x",2]}`: "Error in $.params: parsing " +
+			"StakePoolId failed, expected Object, but encountered String",
 	} {
 		reply := s.call("queryLedgerState/stakePools", params)
 		require.Contains(t, reply, `"code":-32600`, params)
