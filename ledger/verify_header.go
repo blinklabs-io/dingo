@@ -1320,8 +1320,7 @@ func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 	epochCache []models.Epoch,
 	allowStateDefer bool,
 ) error {
-	if ls.config.Consensus != nil &&
-		ls.config.Consensus.Name() == nodeconsensus.TachysProviderName {
+	if nodeconsensus.IsTachys(ls.config.Consensus) {
 		// A cache without the epoch leaves the nonce nil, which the Tachys
 		// authorization defers on rather than falling back to Praos.
 		var epochNonce []byte
@@ -1359,24 +1358,6 @@ func (ls *LedgerState) verifyBlockHeaderStateInView(
 	allowStateDefer bool,
 	view headerLedgerView,
 ) error {
-	if nodeconsensus.IsTachys(ls.config.Consensus) {
-		// Blockfetch reaches header state verification here rather than
-		// through the provider, so the public schedule is applied at this
-		// point too.
-		for i := range epochCache {
-			if epochCache[i].EpochId == epochId {
-				return ls.verifyTachysHeaderStateWithCache(
-					ctx,
-					block,
-					epochId,
-					epochCache,
-					allowStateDefer,
-					epochCache[i].Nonce,
-					view,
-				)
-			}
-		}
-	}
 	return ls.verifyBlockHeaderStateWithAuthorization(
 		ctx,
 		block,
