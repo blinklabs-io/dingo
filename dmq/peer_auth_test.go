@@ -33,17 +33,15 @@ import (
 // signs DMQ messages that pass CIP-0137 authentication at KES period 0.
 type dmqSigner struct {
 	coldVKey []byte
-	kesSKey  *kes.SecretKey
+	kesSeed  []byte
 	opCert   ocommon.OperationalCertificate
 }
 
 func newDMQSigner(t *testing.T, seed byte) *dmqSigner {
 	t.Helper()
 	cold := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
-	kesSKey, kesVKey, err := kes.KeyGen(
-		kes.CardanoKesDepth,
-		bytes.Repeat([]byte{seed + 1}, 32),
-	)
+	kesSeed := bytes.Repeat([]byte{seed + 1}, 32)
+	_, kesVKey, err := kes.KeyGen(kes.CardanoKesDepth, kesSeed)
 	require.NoError(t, err)
 	const issueNumber, certPeriod = 1, 0
 	// The cold key signs cardano-node's raw OCertSignable bytes.
@@ -53,7 +51,7 @@ func newDMQSigner(t *testing.T, seed byte) *dmqSigner {
 	signable = binary.BigEndian.AppendUint64(signable, certPeriod)
 	return &dmqSigner{
 		coldVKey: cold.Public().(ed25519.PublicKey),
-		kesSKey:  kesSKey,
+		kesSeed:  kesSeed,
 		opCert: ocommon.OperationalCertificate{
 			KESVerificationKey: kesVKey,
 			IssueNumber:        issueNumber,
@@ -69,13 +67,33 @@ func (s *dmqSigner) pool() ocommon.PoolKeyHash {
 
 func (s *dmqSigner) message(t *testing.T, body string) ocommon.DmqMessage {
 	t.Helper()
+	return s.messageAtKESPeriod(t, body, 0)
+}
+
+// messageAtKESPeriod signs a message that claims the given KES period. The
+// operational certificate starts at period 0.
+func (s *dmqSigner) messageAtKESPeriod(
+	t *testing.T,
+	body string,
+	claimed uint64,
+) ocommon.DmqMessage {
+	t.Helper()
 	payload := ocommon.DmqMessagePayload{
 		MessageBody: testBody(body),
+		KESPeriod:   claimed,
 		ExpiresAt:   soonExpiry(),
 	}
 	payloadCbor, err := cbor.Encode(payload)
 	require.NoError(t, err)
-	sig, err := kes.Sign(s.kesSKey, 0, payloadCbor)
+	// The key is derived afresh and evolved to the period, so every message
+	// is signed from its own state.
+	sk, _, err := kes.KeyGen(kes.CardanoKesDepth, s.kesSeed)
+	require.NoError(t, err)
+	for range claimed {
+		sk, err = kes.Update(sk)
+		require.NoError(t, err)
+	}
+	sig, err := kes.Sign(sk, claimed, payloadCbor)
 	require.NoError(t, err)
 	msg := ocommon.DmqMessage{
 		Payload:                payload,
@@ -290,6 +308,77 @@ func TestStackAcceptFromPeerResolvesTheKESPeriodOncePerReply(t *testing.T) {
 			if tc.err != nil {
 				require.Zero(t, lookups.stakeCalls.Load())
 			}
+		})
+	}
+}
+
+// A message's claimed KES period is checked against its own operational
+// certificate's window, not against the node's current period, as dmq-node
+// does. A certificate whose window has ended by the current period is refused
+// as expired, which drops the message without ending the peer connection. The
+// certificate starts at period 0.
+func TestStackChecksKESPeriodAgainstItsCertificate(t *testing.T) {
+	t.Parallel()
+	const maxEvolutions = ocommon.DefaultMaxKESEvolutions
+	for _, tc := range []struct {
+		name    string
+		current uint64
+		claimed uint64
+		want    ocommon.RejectReason
+	}{
+		{name: "claimed ahead of the current period", claimed: 5},
+		{
+			name:    "last period of the window",
+			current: maxEvolutions - 1,
+			claimed: maxEvolutions - 1,
+		},
+		{
+			name:    "claimed past the window",
+			claimed: maxEvolutions,
+			want:    ocommon.InvalidReason{},
+		},
+		{
+			name:    "certificate window ended",
+			current: maxEvolutions,
+			claimed: 5,
+			want:    ocommon.ExpiredReason{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			signer := newDMQSigner(t, 6)
+			cfg := func() StackConfig {
+				return StackConfig{
+					Authenticator: stakedLookups(signer).authenticator(t),
+					CurrentKESPeriod: func() (uint64, error) {
+						return tc.current, nil
+					},
+				}
+			}
+
+			s, _ := newTestStack(t, cfg())
+			reason := submitter(t, s)(
+				signer.messageAtKESPeriod(t, "local", tc.claimed),
+			)
+			peer, _ := newTestStack(t, cfg())
+			err := peer.acceptFromPeer([]ocommon.DmqMessage{
+				signer.messageAtKESPeriod(t, "peer", tc.claimed),
+			})
+			switch tc.want.(type) {
+			case nil:
+				require.Nil(t, reason)
+				require.Equal(t, 1, s.Mempool().Len())
+				require.NoError(t, err)
+				require.Equal(t, 1, peer.pool.Len())
+				return
+			case ocommon.InvalidReason:
+				require.Error(t, err)
+			default:
+				require.NoError(t, err)
+			}
+			require.IsType(t, tc.want, reason)
+			require.Zero(t, s.Mempool().Len())
+			require.Zero(t, peer.pool.Len())
 		})
 	}
 }
