@@ -24,7 +24,6 @@ import (
 	"slices"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/btcsuite/btcd/btcutil/base58"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
@@ -225,30 +224,35 @@ func decodeAddresses(raw json.RawMessage) ([]lcommon.Address, bool) {
 
 // decodeAddress reads an address as Ogmios does: bech32 under any prefix,
 // then base58, then base16, each decoded with the ledger's lenient rule. A
-// reward account is not an address the UTxO can hold, so it is refused.
+// reward account is not an address the UTxO can hold, so it is refused. A
+// later encoding is decoded only when the earlier ones yield no address.
 func decodeAddress(text string) (lcommon.Address, bool) {
-	candidates := make([][]byte, 0, 3)
 	if _, data, err := bech32.DecodeNoLimit(text); err == nil {
 		if payload, err := bech32.ConvertBits(data, 5, 8, false); err == nil {
-			candidates = append(candidates, payload)
+			if addr, ok := utxoAddress(payload); ok {
+				return addr, true
+			}
 		}
 	}
-	if payload := base58.Decode(text); len(payload) > 0 {
-		candidates = append(candidates, payload)
+	if payload, ok := decodeBase58(text); ok {
+		if addr, ok := utxoAddress(payload); ok {
+			return addr, true
+		}
 	}
 	if payload, err := hex.DecodeString(text); err == nil {
-		candidates = append(candidates, payload)
-	}
-	for _, payload := range candidates {
-		addr, err := lcommon.NewAddressFromBytesLenient(payload)
-		if err != nil {
-			continue
-		}
-		switch addr.Type() {
-		case lcommon.AddressTypeNoneKey, lcommon.AddressTypeNoneScript:
-			continue
-		}
-		return addr, true
+		return utxoAddress(payload)
 	}
 	return lcommon.Address{}, false
+}
+
+func utxoAddress(payload []byte) (lcommon.Address, bool) {
+	addr, err := lcommon.NewAddressFromBytesLenient(payload)
+	if err != nil {
+		return lcommon.Address{}, false
+	}
+	switch addr.Type() {
+	case lcommon.AddressTypeNoneKey, lcommon.AddressTypeNoneScript:
+		return lcommon.Address{}, false
+	}
+	return addr, true
 }
