@@ -1149,6 +1149,132 @@ func TestChainsyncResyncInboundReintersectOutlastsWatchdog(t *testing.T) {
 	})
 }
 
+// A recovery caused by a local verification-context change comes while the
+// peer is healthy, and its client is parked at the peer's tip until the next
+// block. An outbound connection must outlast block gaps longer than the
+// watchdog there too; the peer's own timers bound a peer that never answers.
+func TestChainsyncRecoveryOutboundReintersectOutlastsWatchdog(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{
+		event.ChainsyncResyncReasonHeaderValidationRecovery,
+		event.ChainsyncResyncReasonHeaderAuthorizationChanged,
+		event.ChainsyncResyncReasonForecastCorroborationRecovery,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			requireOutboundRecoveryReintersectOutlastsWatchdog(t, reason)
+		})
+	}
+}
+
+func requireOutboundRecoveryReintersectOutlastsWatchdog(
+	t *testing.T,
+	reason string,
+) {
+	t.Helper()
+	const watchdog = 200 * time.Millisecond
+	f := newReintersectFixture(t, watchdog)
+	outbound, tracked := f.state.ClientStartedAsOutbound(f.connId)
+	require.True(t, tracked)
+	require.True(t, outbound)
+	conn := f.cm.GetConnectionById(f.connId)
+	require.NotNil(t, conn)
+	f.await.Store(true)
+	testutil.WaitForCondition(
+		t,
+		func() bool { return f.awaitReplies.Load() > 0 },
+		5*time.Second,
+		"the peer never parked the client in MustReply",
+	)
+	rollbacksBefore := f.rollBackwards.Load()
+
+	f.publish(reason)
+
+	testutil.RequireNever(
+		t,
+		func() bool { return f.cm.GetConnectionById(f.connId) != conn },
+		5*watchdog,
+		10*time.Millisecond,
+		"a healthy outbound connection must not be closed while its "+
+			"recovery re-intersect waits for the peer's next block",
+	)
+	require.EqualValues(t, 1, f.findIntersects.Load(),
+		"no FindIntersect may be sent while a reply is outstanding")
+
+	f.answerParked(t)
+
+	testutil.WaitForCondition(
+		t,
+		func() bool { return f.findIntersects.Load() == 2 },
+		5*time.Second,
+		"the re-intersect must send FindIntersect once the reply drains",
+	)
+	forwardsAtIntersect := f.rollForwards.Load()
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			return f.rollBackwards.Load() > rollbacksBefore &&
+				f.rollForwards.Load() > forwardsAtIntersect
+		},
+		5*time.Second,
+		"the re-intersected sync must roll back to the intersection and stream on",
+	)
+	require.Same(t, conn, f.cm.GetConnectionById(f.connId),
+		"the outbound connection must survive the re-intersect")
+}
+
+// A recovery that keeps the replies outlasts the watchdog only while it keeps
+// them. An absorbed resync whose reason drops the replies leaves the drain
+// with nothing to deliver, so an outbound connection falls back to the close
+// as that resync alone would, even when the watchdog has already expired.
+func TestOutboundRecoveryReintersectAbsorbingCursorResyncFallsBackToClose(
+	t *testing.T,
+) {
+	t.Parallel()
+	const watchdog = 200 * time.Millisecond
+	f := newReintersectFixture(t, watchdog)
+	outbound, tracked := f.state.ClientStartedAsOutbound(f.connId)
+	require.True(t, tracked)
+	require.True(t, outbound)
+	f.await.Store(true)
+	testutil.WaitForCondition(
+		t,
+		func() bool { return f.awaitReplies.Load() > 0 },
+		5*time.Second,
+		"the peer never parked the client in MustReply",
+	)
+
+	f.publish(event.ChainsyncResyncReasonHeaderValidationRecovery)
+	testutil.RequireNever(
+		t,
+		func() bool { return !f.connected() },
+		3*watchdog,
+		10*time.Millisecond,
+		"the recovery re-intersect must outlast the watchdog",
+	)
+	f.publish(event.ChainsyncResyncReasonIngressPromotion)
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			f.o.chainsyncReintersectMu.Lock()
+			defer f.o.chainsyncReintersectMu.Unlock()
+			run := f.o.chainsyncReintersecting[f.connId]
+			return run == nil || run.absorbed
+		},
+		5*time.Second,
+		"the running re-intersect must absorb the cursor resync",
+	)
+
+	testutil.WaitForCondition(
+		t,
+		func() bool { return !f.connected() },
+		10*time.Second,
+		"a drain that no longer keeps its replies must close the connection",
+	)
+	require.EqualValues(t, 1, f.findIntersects.Load(),
+		"no FindIntersect may be sent while a reply is outstanding")
+}
+
 // On an inbound connection the watchdog still bounds building the intersect
 // points, a ledger read: one that never returns falls back to the close.
 func TestLocalRollbackInboundReintersectWatchdogBoundsPointBuild(
