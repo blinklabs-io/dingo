@@ -122,7 +122,7 @@ func writeGenesis(
 	params["protocolVersion"] = map[string]any{"major": 12, "minor": 0}
 	if cfg.pq {
 		// A post-quantum header carries a LaV proof of about 14 KB and a
-		// 2.8 KB KES signature, so the classical limits cannot hold one, and
+		// KES signature of up to 2.8 KB, so the classical limits cannot hold one, and
 		// a transaction carries a 1.3 KB signature per witness. The classical
 		// network keeps the template limits.
 		params["maxBlockHeaderSize"] = 32768
@@ -134,6 +134,9 @@ func writeGenesis(
 		}
 		if cfg.leiosVotes != "" {
 			gate["leiosVotes"] = cfg.leiosVotes
+		}
+		if cfg.kesScheme != "" {
+			gate["kes"] = cfg.kesScheme
 		}
 		shelley["pqCrypto"] = gate
 	} else {

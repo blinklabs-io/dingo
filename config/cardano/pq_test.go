@@ -149,3 +149,42 @@ func TestPQLeiosVotesRejectUnknownScheme(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "leiosVotes")
 }
+
+func pqGenesisWithKES(kesScheme string) map[string]any {
+	gate := map[string]any{
+		"enabled":       true,
+		"vrfParamsSeed": hex.EncodeToString(make([]byte, 32)),
+	}
+	if kesScheme != "" {
+		gate["kes"] = kesScheme
+	}
+	return map[string]any{"pqCrypto": gate}
+}
+
+func TestPQKESSchemeDefaultsToSum6(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"", "sum6-fn-dsa-512"} {
+		cfg, err := loadConfigWithShelleyOverrides(t, pqGenesisWithKES(name))
+		require.NoError(t, err, name)
+		require.Equal(t, pqcrypto.AlgSum6KESFNDSA512, cfg.PQConfig().KESAlgorithm())
+	}
+}
+
+func TestPQKESSchemeReadFromShelleyGenesis(t *testing.T) {
+	t.Parallel()
+	cfg, err := loadConfigWithShelleyOverrides(
+		t, pqGenesisWithKES("hashed-compact-sum6-fn-dsa-512"),
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		pqcrypto.AlgHashedCompactSum6KESFNDSA512,
+		cfg.PQConfig().KESAlgorithm(),
+	)
+}
+
+func TestPQKESSchemeRejectsUnknownScheme(t *testing.T) {
+	t.Parallel()
+	_, err := loadConfigWithShelleyOverrides(t, pqGenesisWithKES("sum7"))
+	require.ErrorContains(t, err, "pqCrypto kes")
+}

@@ -30,6 +30,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/blinklabs-io/gouroboros/kes"
 )
 
 type runMeta struct {
@@ -37,7 +39,10 @@ type runMeta struct {
 	Leios bool `json:"leios"`
 	// LeiosVotes is "bls" or "fn-dsa-512"; empty in a run recorded before
 	// the vote scheme was.
-	LeiosVotes   string  `json:"leios_votes"`
+	LeiosVotes string `json:"leios_votes"`
+	// KESScheme is the genesis pqCrypto.kes name of a post-quantum run; empty
+	// is Sum6KES-FN-DSA-512, including in a run recorded before it existed.
+	KESScheme    string  `json:"kes_scheme"`
 	TxRate       float64 `json:"tx_rate"`
 	Duration     int     `json:"duration_seconds"`
 	Commit       string  `json:"dingo_commit"`
@@ -120,6 +125,18 @@ type run struct {
 	// rotatedAt is when run.sh swapped in the second credentials (the
 	// earliest rotation.log entry); zero when it did not.
 	rotatedAt time.Time
+}
+
+// kesScheme returns the name and signature size of the run's KES scheme.
+func (m runMeta) kesScheme() (string, int) {
+	switch {
+	case !m.PQ:
+		return "Sum6KES-Ed25519", kes.CardanoKesSignatureSize
+	case m.KESScheme == "hashed-compact-sum6-fn-dsa-512":
+		return "HashedCompactSum6KES-FN-DSA-512", kes.HashedCompactSum6FNDSA512.SignatureSize()
+	default:
+		return "Sum6KES-FN-DSA-512", kes.Sum6FNDSA512.SignatureSize()
+	}
 }
 
 func (r *run) label() string {

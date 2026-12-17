@@ -50,6 +50,10 @@ func main() {
 		&cfg.rotateKESPeriod, "rotate-kes-period", 0,
 		"also write each pool a second KES key and an issue-1 operational certificate starting at this KES period (0: none)",
 	)
+	flag.StringVar(
+		&cfg.kesScheme, "kes", "",
+		`KES scheme under -pq: empty keeps Sum6KES-FN-DSA-512 (2780-byte signature), "hashed-compact-sum6-fn-dsa-512" shrinks the signature to 1755 bytes`,
+	)
 	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
 	flag.IntVar(&cfg.securityParam, "security-param", 10, "genesis security parameter k")
 	flag.Float64Var(

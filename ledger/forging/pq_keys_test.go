@@ -41,6 +41,7 @@ import (
 )
 
 type pqKeyPaths struct {
+	scheme           kes.SumScheme
 	vrf, kes, opCert string
 	vrfVkey          []byte
 	issuer           []byte
@@ -63,7 +64,11 @@ func writePQKeyFiles(
 		require.NoError(t, os.WriteFile(path, data, perm))
 		return path
 	}
-	out := pqKeyPaths{vrfVkey: keys.VRFKey, issuer: keys.Issuer}
+	out := pqKeyPaths{
+		scheme:  cfg.KESScheme(),
+		vrfVkey: keys.VRFKey,
+		issuer:  keys.Issuer,
+	}
 	vrfKF, err := bursa.PQVRFSigningKeyFile(keys.VRFSeed[:])
 	require.NoError(t, err)
 	out.vrf = write("vrf.skey", vrfKF, 0o600)
@@ -85,7 +90,7 @@ func rotatePQKESKey(
 ) []byte {
 	t.Helper()
 	keys := testutil.NewPQKeys(t)
-	sk, vk, err := kes.Sum6FNDSA512.KeyGen(bytes.Repeat([]byte{seedByte}, 32))
+	sk, vk, err := paths.scheme.KeyGen(bytes.Repeat([]byte{seedByte}, 32))
 	require.NoError(t, err)
 	kesKF, err := bursa.PQKESSigningKeyFile(sk)
 	require.NoError(t, err)
@@ -134,9 +139,13 @@ func loadValidatedPQCredentials(
 	return creds
 }
 
-func readPQKESKeyFile(t *testing.T, path string) (period uint64, vkey []byte) {
+func readPQKESKeyFile(
+	t *testing.T,
+	scheme kes.SumScheme,
+	path string,
+) (period uint64, vkey []byte) {
 	t.Helper()
-	sk, err := loadPQKESKey(path)
+	sk, err := loadPQKESKey(path, scheme)
 	require.NoError(t, err)
 	defer sk.Zeroize()
 	return sk.Period, bytes.Clone(sk.PublicKey())
@@ -176,7 +185,7 @@ func TestPQKESSignerEvolvesAndPersists(t *testing.T) {
 	t.Parallel()
 	cfg := testutil.NewPQKeys(t).Config
 	paths := writePQKeyFiles(t, cfg, 0)
-	sk, err := loadPQKESKey(paths.kes)
+	sk, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	vkey := sk.PublicKey()
 	signer := newPQKESSigner(sk, 0, paths.kes)
@@ -192,7 +201,7 @@ func TestPQKESSignerEvolvesAndPersists(t *testing.T) {
 	// The evolved key reaches disk off the signing path, and a restart
 	// resumes from it instead of from period 0.
 	testutil.WaitForCondition(t, func() bool {
-		resumed, err := loadPQKESKey(paths.kes)
+		resumed, err := loadPQKESKey(paths.kes, paths.scheme)
 		return err == nil && resumed.Period == 3
 	}, 30*time.Second, "evolved KES key is persisted at period 3")
 
@@ -278,7 +287,7 @@ func TestPQKESSignerRefusesToSignWhenEvolvedKeyIsNotPersisted(t *testing.T) {
 	t.Parallel()
 	cfg := testutil.NewPQKeys(t).Config
 	paths := writePQKeyFiles(t, cfg, 0)
-	sk, err := loadPQKESKey(paths.kes)
+	sk, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	signer := newPQKESSigner(sk, 0, paths.kes)
 	t.Cleanup(func() { _ = signer.Close() })
@@ -297,7 +306,7 @@ func TestPQKESSignerRefusesToSignWhenEvolvedKeyIsNotPersisted(t *testing.T) {
 	sig, err := signer.Sign(2, msg)
 	require.NoError(t, err, "signing resumes once the key can be persisted")
 	require.NotEmpty(t, sig)
-	resumed, err := loadPQKESKey(paths.kes)
+	resumed, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), resumed.Period,
 		"the key is on disk by the time the signature exists")
@@ -310,7 +319,7 @@ func TestPQKESSignerReplacesTheKeyFileWithTheEvolvedKey(t *testing.T) {
 	t.Parallel()
 	cfg := testutil.NewPQKeys(t).Config
 	paths := writePQKeyFiles(t, cfg, 0)
-	sk, err := loadPQKESKey(paths.kes)
+	sk, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	signer := newPQKESSigner(sk, 0, paths.kes)
 	t.Cleanup(func() { _ = signer.Close() })
@@ -339,7 +348,7 @@ func TestPQKESSignerRemovesALegacyEvolvedCopy(t *testing.T) {
 	t.Parallel()
 	cfg := testutil.NewPQKeys(t).Config
 	paths := writePQKeyFiles(t, cfg, 0)
-	sk, err := loadPQKESKey(paths.kes)
+	sk, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	evolved, err := kes.Sum6FNDSA512.Update(sk)
 	require.NoError(t, err)
@@ -349,7 +358,7 @@ func TestPQKESSignerRemovesALegacyEvolvedCopy(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(paths.kes+pqKESStateSuffix, raw, 0o600))
 
-	resumed, err := loadPQKESKey(paths.kes)
+	resumed, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), resumed.Period, "the newer sidecar is adopted")
 	signer := newPQKESSigner(resumed, 0, paths.kes)
@@ -456,7 +465,7 @@ func TestPQKESSignerRefusesToPersistOverAReplacedKeyFile(t *testing.T) {
 	t.Parallel()
 	cfg := testutil.NewPQKeys(t).Config
 	paths := writePQKeyFiles(t, cfg, 0)
-	sk, err := loadPQKESKey(paths.kes)
+	sk, err := loadPQKESKey(paths.kes, paths.scheme)
 	require.NoError(t, err)
 	signer := newPQKESSigner(sk, 0, paths.kes)
 	t.Cleanup(func() { _ = signer.Close() })
@@ -465,7 +474,7 @@ func TestPQKESSignerRefusesToPersistOverAReplacedKeyFile(t *testing.T) {
 
 	_, err = signer.Sign(2, []byte("header body"))
 	require.Error(t, err, "a key whose file was replaced must not persist")
-	period, vkey := readPQKESKeyFile(t, paths.kes)
+	period, vkey := readPQKESKeyFile(t, paths.scheme, paths.kes)
 	require.Equal(t, newVkey, vkey, "the replacement key file is untouched")
 	require.Zero(t, period)
 }
@@ -518,7 +527,7 @@ func TestRetiredPQKESSignerDoesNotOverwriteTheNewKeyFile(t *testing.T) {
 	require.NoError(t, err, "the slot it was selected for is still signed")
 	_, err = inFlight.kesSign(2, msg)
 	require.Error(t, err, "the retired signer cannot evolve past its file")
-	period, vkey := readPQKESKeyFile(t, paths.kes)
+	period, vkey := readPQKESKeyFile(t, paths.scheme, paths.kes)
 	require.Equal(t, newVkey, vkey, "the new key file is untouched")
 	require.Zero(t, period)
 }

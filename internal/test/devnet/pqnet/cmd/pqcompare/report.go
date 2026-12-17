@@ -374,6 +374,14 @@ func writeReport(w io.Writer, runs []*run) {
 			}
 			return st.run.meta.LeiosVotes
 		})
+		row(t, "KES scheme", func(st *stats) string {
+			name, _ := st.run.meta.kesScheme()
+			return name
+		})
+		row(t, "KES signature (bytes)", func(st *stats) string {
+			_, size := st.run.meta.kesScheme()
+			return strconv.Itoa(size)
+		})
 		row(t, "duration (s)", func(st *stats) string { return strconv.Itoa(st.run.meta.Duration) })
 		row(t, "dingo commit", func(st *stats) string {
 			c := st.run.meta.Commit

@@ -1102,6 +1102,20 @@ recording each swap in `rotation.log`. PERIOD must be below the genesis
 relative period 50, so both cross the Sum6 midpoint at period 32. After
 shutdown the script writes `db-sizes.csv`, each node's database size.
 
+`-C 1` selects the hashed compact KES scheme on a PQ network (default 0,
+Sum6KES over FN-DSA-512). Every subtree key becomes a BLAKE2b-256 hash, the
+leaf key's hash under prefix `0x00` and an inner node's under `0x01`, and a
+signature carries only the signing leaf's key and one sibling hash per level:
+the 666-byte leaf signature, the 897-byte leaf key and six 32-byte hashes,
+1755 bytes against 2780 for the plain scheme. The root key an operational
+certificate carries stays 32 bytes. The generator writes `"kes":
+"hashed-compact-sum6-fn-dsa-512"` into the genesis `pqCrypto` object, which
+every node reads, and generates each pool's KES key, including the `-R`
+rotation key, in that scheme; a header signed under the other scheme is
+rejected. Without the flag the genesis has no `kes` field and headers are
+unchanged. `run.json` records the scheme as `kes_scheme`, and `pqcompare`
+reports it with the signature size.
+
 ```sh
 go run ./pqnet/cmd/pqcompare -summary -json all.json \
   praos-pq=/runs/a/praos-q1,/runs/b/praos-q1,/runs/c/praos-q1 \

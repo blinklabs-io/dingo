@@ -76,9 +76,9 @@ func readKeyEnvelope(path string, secret bool) (bursa.KeyFile, error) {
 	return kf, nil
 }
 
-// loadPQKESKey reads a Sum6KES-FN-DSA-512 key file, or the evolved copy beside
-// it when that is further along.
-func loadPQKESKey(path string) (*kes.SumSecretKey, error) {
+// loadPQKESKey reads a KES key file of the network's scheme, or the evolved
+// copy beside it when that is further along.
+func loadPQKESKey(path string, scheme kes.SumScheme) (*kes.SumSecretKey, error) {
 	load := func(p string) (*kes.SumSecretKey, error) {
 		kf, err := readKeyEnvelope(p, true)
 		if err != nil {
@@ -89,7 +89,7 @@ func loadPQKESKey(path string) (*kes.SumSecretKey, error) {
 			return nil, err
 		}
 		defer wipeCredentialBytes(data)
-		return kes.Sum6FNDSA512.SecretKeyFromBytes(period, data)
+		return scheme.SecretKeyFromBytes(period, data)
 	}
 	sk, err := load(path)
 	if err != nil {
@@ -109,7 +109,7 @@ func loadPQKESKey(path string) (*kes.SumSecretKey, error) {
 }
 
 // LoadPQFromFiles loads a pool's post-quantum credentials from Bursa-format
-// key files: the LaV VRF seed, the Sum6KES-FN-DSA-512 key and the
+// key files: the LaV VRF seed, the KES key of the scheme cfg selects and the
 // post-quantum operational certificate. The KES key signs through an
 // in-process signer that evolves it ahead of need and writes each evolved key
 // over kesSKeyPath before signing with it, so the key file must be writable
@@ -196,7 +196,7 @@ func loadPQCredentialsFromFiles(
 	}
 	loaded.poolID = lcommon.PoolId(lcommon.Blake2b224Hash(payload.ColdVkey))
 
-	sk, err := loadPQKESKey(kesSKeyPath)
+	sk, err := loadPQKESKey(kesSKeyPath, cfg.KESScheme())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -210,7 +210,8 @@ func loadPQCredentialsFromFiles(
 	return loaded, signer, nil
 }
 
-// pqKESSigner is an in-process RemoteKESSigner for a Sum6KES-FN-DSA-512 key.
+// pqKESSigner is an in-process RemoteKESSigner for a post-quantum KES key of
+// either scheme.
 // Evolving the key costs up to a few hundred milliseconds, so it computes the
 // next period's key in the background after each signature and swaps it in
 // when the period turns. Each evolved key is made durable beside the key file
@@ -299,7 +300,7 @@ func (s *pqKESSigner) evolveLocked(relative uint64) error {
 		} else {
 			// Update consumes the key it is given.
 			s.next = nil
-			evolved, err := kes.Sum6FNDSA512.Update(s.key)
+			evolved, err := s.key.Scheme().Update(s.key)
 			if err != nil {
 				return fmt.Errorf("failed to evolve KES key: %w", err)
 			}
@@ -313,20 +314,20 @@ func (s *pqKESSigner) evolveLocked(relative uint64) error {
 // one, in the background. Callers hold s.mu.
 func (s *pqKESSigner) precomputeLocked() {
 	if s.closed || s.computing || s.next != nil ||
-		s.key.Period+1 >= kes.Sum6FNDSA512.MaxPeriod() {
+		s.key.Period+1 >= s.key.Scheme().MaxPeriod() {
 		return
 	}
-	period, data := s.key.Period, bytes.Clone(s.key.Data)
+	period, data, scheme := s.key.Period, bytes.Clone(s.key.Data), s.key.Scheme()
 	s.computing = true
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer wipeCredentialBytes(data)
 		var evolved *kes.SumSecretKey
-		clone, err := kes.Sum6FNDSA512.SecretKeyFromBytes(period, data)
+		clone, err := scheme.SecretKeyFromBytes(period, data)
 		if err == nil {
 			// Update consumes clone.
-			evolved, err = kes.Sum6FNDSA512.Update(clone)
+			evolved, err = scheme.Update(clone)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -394,7 +395,7 @@ func (s *pqKESSigner) checkKeyFileOwnedLocked() error {
 		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
 	}
 	defer wipeCredentialBytes(data)
-	onDisk, err := kes.Sum6FNDSA512.SecretKeyFromBytes(period, data)
+	onDisk, err := s.key.Scheme().SecretKeyFromBytes(period, data)
 	if err != nil {
 		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
 	}

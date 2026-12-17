@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/bursa/bip32"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/pqcrypto"
 )
@@ -86,11 +87,19 @@ type config struct {
 	// for small transactions to fill an endorser block.
 	ebTxsSize        uint64
 	ebReferencesSize uint64
+	// kesScheme selects the KES scheme of the pools' hot keys and headers:
+	// empty for Sum6KES-FN-DSA-512, kesHashedCompact for the hashed compact
+	// variant. It needs pq.
+	kesScheme string
 	// rotateKESPeriod, when non-zero, also writes each pool a second KES key
 	// and an operational certificate with issue number 1 starting at this
 	// KES period, under keys/POOL/rotate, for a run to swap in and reload.
 	rotateKESPeriod uint64
 }
+
+// kesHashedCompact is the -kes value, and the genesis pqCrypto.kes value, that
+// selects the hashed compact KES scheme.
+const kesHashedCompact = "hashed-compact-sum6-fn-dsa-512"
 
 // leiosVotesFNDSA512 is the -leios-votes value, and the genesis
 // pqCrypto.leiosVotes value, that selects FN-DSA-512 Leios votes.
@@ -106,6 +115,12 @@ type poolKeys struct {
 func generate(cfg config) error {
 	if cfg.pools < 1 {
 		return errors.New("-pools must be at least 1")
+	}
+	if cfg.kesScheme != "" && cfg.kesScheme != kesHashedCompact {
+		return fmt.Errorf("-kes %q is not supported", cfg.kesScheme)
+	}
+	if cfg.kesScheme != "" && !cfg.pq {
+		return errors.New("-kes needs -pq")
 	}
 	if cfg.activeSlotsCoeff <= 0 || cfg.activeSlotsCoeff > 1 {
 		return errors.New("-active-slots-coeff must be in (0, 1]")
@@ -244,7 +259,13 @@ func writeModePoolKeys(
 	dir string,
 ) (*poolKeys, error) {
 	if cfg.pq {
-		return writePoolKeys(root, paramsSeed, account, dir, cfg.rotateKESPeriod)
+		scheme := kes.Sum6FNDSA512
+		if cfg.kesScheme == kesHashedCompact {
+			scheme = kes.HashedCompactSum6FNDSA512
+		}
+		return writePoolKeys(
+			root, paramsSeed, scheme, account, dir, cfg.rotateKESPeriod,
+		)
 	}
 	return writeClassicalPoolKeys(root, account, dir, cfg.rotateKESPeriod)
 }
@@ -252,6 +273,7 @@ func writeModePoolKeys(
 func writePoolKeys(
 	root bip32.XPrv,
 	paramsSeed [pqcrypto.VRFSeedSize]byte,
+	scheme kes.SumScheme,
 	account uint32,
 	dir string,
 	rotateKESPeriod uint64,
@@ -303,7 +325,7 @@ func writePoolKeys(
 	}
 	pk.vrfHash = bursa.PQVRFKeyHash(vrfObject)
 
-	kesKey, kesVkey, err := bursa.DerivePQKES(root, account, 0)
+	kesKey, kesVkey, err := bursa.DerivePQKESWith(scheme, root, account, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +356,7 @@ func writePoolKeys(
 		return nil, err
 	}
 	if rotateKESPeriod > 0 {
-		kesKey, kesVkey, err := bursa.DerivePQKES(root, account, 1)
+		kesKey, kesVkey, err := bursa.DerivePQKESWith(scheme, root, account, 1)
 		if err != nil {
 			return nil, err
 		}

@@ -30,6 +30,31 @@ type pqCryptoGenesis struct {
 	VRFParamsSeed string `json:"vrfParamsSeed"`
 	// LeiosVotes names the Leios vote signature scheme. Empty keeps BLS.
 	LeiosVotes string `json:"leiosVotes"`
+	// KES names the KES scheme of block headers. Empty keeps
+	// Sum6KES-FN-DSA-512.
+	KES string `json:"kes"`
+}
+
+// Values of "pqCrypto.kes" in the Shelley genesis.
+const (
+	pqKESSum6FNDSA512        = "sum6-fn-dsa-512"
+	pqKESHashedCompactSum6FN = "hashed-compact-sum6-fn-dsa-512"
+)
+
+func parsePQKES(name string) (pqcrypto.AlgID, error) {
+	switch name {
+	case "", pqKESSum6FNDSA512:
+		return pqcrypto.AlgSum6KESFNDSA512, nil
+	case pqKESHashedCompactSum6FN:
+		return pqcrypto.AlgHashedCompactSum6KESFNDSA512, nil
+	default:
+		return 0, fmt.Errorf(
+			"pqCrypto kes %q is not supported, want %q or %q",
+			name,
+			pqKESSum6FNDSA512,
+			pqKESHashedCompactSum6FN,
+		)
+	}
 }
 
 // pqLeiosVotesFNDSA512 selects FN-DSA-512 Leios votes in the genesis.
@@ -80,7 +105,11 @@ func parsePQCryptoGenesis(data []byte) (*pqcrypto.Config, error) {
 			pqcrypto.VRFSeedSize,
 		)
 	}
-	cfg := &pqcrypto.Config{Enabled: true}
+	kesAlg, err := parsePQKES(doc.PQCrypto.KES)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &pqcrypto.Config{Enabled: true, KES: kesAlg}
 	copy(cfg.VRFSeed[:], seed)
 	return cfg, nil
 }

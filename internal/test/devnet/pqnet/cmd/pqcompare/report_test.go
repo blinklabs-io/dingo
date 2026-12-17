@@ -324,3 +324,39 @@ func TestSummaryReportsLeiosVoteAndCertificateFigures(t *testing.T) {
 		require.InDelta(t, want, m.value, 1e-9, name)
 	}
 }
+
+func writeKESRun(t *testing.T, pq bool, scheme string) string {
+	t.Helper()
+	dir := writeRun(t, pq, 14000)
+	meta, err := json.Marshal(map[string]any{
+		"pq": pq, "leios": false, "kes_scheme": scheme,
+		"duration_seconds": 60, "clock_ticks_per_second": 100,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "run.json"), meta, 0o644))
+	return dir
+}
+
+func TestReportShowsTheKESSchemeAndSignatureSize(t *testing.T) {
+	t.Parallel()
+	var runs []*run
+	for _, tc := range []struct {
+		pq     bool
+		scheme string
+	}{
+		{false, ""},
+		{true, ""},
+		{true, "sum6-fn-dsa-512"},
+		{true, "hashed-compact-sum6-fn-dsa-512"},
+	} {
+		r, err := loadRun(writeKESRun(t, tc.pq, tc.scheme))
+		require.NoError(t, err)
+		runs = append(runs, r)
+	}
+	var out bytes.Buffer
+	writeReport(&out, runs)
+	report := out.String()
+	requireRow(t, report, "| KES scheme |",
+		"| Sum6KES-Ed25519 | Sum6KES-FN-DSA-512 | Sum6KES-FN-DSA-512 | HashedCompactSum6KES-FN-DSA-512 |")
+	requireRow(t, report, "| KES signature (bytes) |", "| 448 | 2780 | 2780 | 1755 |")
+}

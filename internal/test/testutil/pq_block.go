@@ -30,7 +30,8 @@ import (
 )
 
 // PQKeys is a deterministic post-quantum pool: FN-DSA-512 cold key,
-// Sum6KES-FN-DSA-512 hot key and a LaV VRF key under a shared public setup.
+// KES hot key (Sum6KES-FN-DSA-512 unless Config selects another scheme) and a
+// LaV VRF key under a shared public setup.
 type PQKeys struct {
 	// Config is the gate with its VRF public-setup seed. Shared by
 	// reference; do not copy.
@@ -58,26 +59,43 @@ var (
 	pqKeysOnce sync.Once
 	pqKeysVal  *PQKeys
 	pqKeysErr  error
+
+	hashedPQKeysOnce sync.Once
+	hashedPQKeysVal  *PQKeys
+	hashedPQKeysErr  error
 )
 
 // NewPQKeys returns the shared deterministic post-quantum pool. Key
 // generation is slow, so it runs once per process.
 func NewPQKeys(t testing.TB) *PQKeys {
 	t.Helper()
-	pqKeysOnce.Do(func() { pqKeysVal, pqKeysErr = buildPQKeys() })
+	pqKeysOnce.Do(func() { pqKeysVal, pqKeysErr = buildPQKeys(0) })
 	require.NoError(t, pqKeysErr)
 	return pqKeysVal
 }
 
-func buildPQKeys() (*PQKeys, error) {
+// NewHashedCompactPQKeys is NewPQKeys for a network whose KES scheme is the
+// hashed compact one.
+func NewHashedCompactPQKeys(t testing.TB) *PQKeys {
+	t.Helper()
+	hashedPQKeysOnce.Do(func() {
+		hashedPQKeysVal, hashedPQKeysErr = buildPQKeys(
+			pqcrypto.AlgHashedCompactSum6KESFNDSA512,
+		)
+	})
+	require.NoError(t, hashedPQKeysErr)
+	return hashedPQKeysVal
+}
+
+func buildPQKeys(kesAlg pqcrypto.AlgID) (*PQKeys, error) {
 	k := &PQKeys{
-		Config:   &pqcrypto.Config{Enabled: true},
+		Config:   &pqcrypto.Config{Enabled: true, KES: kesAlg},
 		ColdSeed: bytes.Repeat([]byte{0x22}, 32),
 		KESSeed:  bytes.Repeat([]byte{0x11}, 32),
 	}
 	copy(k.Config.VRFSeed[:], bytes.Repeat([]byte{0x42}, 32))
 	copy(k.VRFSeed[:], bytes.Repeat([]byte{0x33}, 32))
-	sk, vk, err := kes.Sum6FNDSA512.KeyGen(k.KESSeed)
+	sk, vk, err := k.Config.KESScheme().KeyGen(k.KESSeed)
 	if err != nil {
 		return nil, err
 	}

@@ -402,3 +402,58 @@ func TestGenerateRejectsAnUnsupportedLeiosVotesSetting(t *testing.T) {
 	cfg.leiosVotes = leiosVotesFNDSA512
 	require.ErrorContains(t, generate(cfg), "-pq")
 }
+
+func TestGenerateDefaultKESSchemeLeavesTheGenesisUnchanged(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	require.NoError(t, generate(testConfig(out, true, false)))
+	shelley, _ := shelleyParams(t, out)
+	gate, ok := shelley["pqCrypto"].(map[string]any)
+	require.True(t, ok)
+	require.NotContains(t, gate, "kes")
+}
+
+func TestGenerateHashedCompactKESWritesGenesisAndKeysNodesCanLoad(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	cfg := testConfig(out, true, false)
+	cfg.kesScheme = kesHashedCompact
+	cfg.rotateKESPeriod = 40
+	require.NoError(t, generate(cfg))
+
+	shelley, _ := shelleyParams(t, out)
+	gate, ok := shelley["pqCrypto"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, kesHashedCompact, gate["kes"])
+
+	nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(out, "config", "config.json"),
+	)
+	require.NoError(t, err)
+	pq := nodeCfg.PQConfig()
+	require.Equal(t, pqcrypto.AlgHashedCompactSum6KESFNDSA512, pq.KESAlgorithm())
+
+	keys := filepath.Join(out, "keys", "pool1")
+	for _, dir := range []string{keys, filepath.Join(keys, "rotate")} {
+		creds := forging.NewPoolCredentials()
+		t.Cleanup(creds.Close)
+		require.NoError(t, creds.LoadPQFromFiles(
+			pq,
+			filepath.Join(keys, "vrf.skey"),
+			filepath.Join(dir, "kes.skey"),
+			filepath.Join(dir, "opcert.cert"),
+		), dir)
+		require.NoError(t, creds.ValidateOpCert(), dir)
+	}
+}
+
+func TestGenerateRejectsAnUnusableKESScheme(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t.TempDir(), true, false)
+	cfg.kesScheme = "sum7"
+	require.ErrorContains(t, generate(cfg), "-kes")
+
+	cfg = testConfig(t.TempDir(), false, false)
+	cfg.kesScheme = kesHashedCompact
+	require.ErrorContains(t, generate(cfg), "-kes")
+}

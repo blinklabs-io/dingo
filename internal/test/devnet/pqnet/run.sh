@@ -20,7 +20,7 @@
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
-#            [-B BINDIR] [-K SLOTS] [-R PERIOD]
+#            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -53,6 +53,10 @@
 #           SIGHUP, which makes Dingo reload its credentials. PERIOD must be
 #           below the genesis maxKESEvolutions (62), when the first
 #           certificate expires.
+#   -C 0|1  KES signature scheme: Sum6KES-FN-DSA-512 (default 0, 2780-byte
+#           signature) or the hashed compact variant (1, 1755 bytes), which
+#           the genesis selects for every pool, the forged headers and the
+#           rotation keys. 1 needs -q 1.
 #
 # The script exits non-zero, stopping the rest, as soon as a node exits.
 #
@@ -91,10 +95,11 @@ EB_REFERENCES_SIZE=""
 BIN_DIR=""
 SLOTS_PER_KES_PERIOD=100
 ROTATE_KES_PERIOD=0
+COMPACT_KES=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -111,6 +116,7 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:" opt; do
 	B) BIN_DIR="${OPTARG}" ;;
 	K) SLOTS_PER_KES_PERIOD="${OPTARG}" ;;
 	R) ROTATE_KES_PERIOD="${OPTARG}" ;;
+	C) COMPACT_KES="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -132,6 +138,20 @@ fi
 if [[ "${LEIOS_VOTES}" == 1 && ( "${PQ}" != 1 || "${LEIOS}" != 1 ) ]]; then
 	echo "run.sh: -V 1 needs -q 1 and -l 1" >&2
 	exit 2
+fi
+if [[ "${COMPACT_KES}" != 0 && "${COMPACT_KES}" != 1 ]]; then
+	echo "run.sh: -C takes 0 or 1" >&2
+	exit 2
+fi
+if [[ "${COMPACT_KES}" == 1 && "${PQ}" != 1 ]]; then
+	echo "run.sh: -C 1 needs -q 1" >&2
+	exit 2
+fi
+KES_SCHEME_NAME=sum6-fn-dsa-512
+KES_SCHEME_FLAG=""
+if [[ "${COMPACT_KES}" == 1 ]]; then
+	KES_SCHEME_NAME=hashed-compact-sum6-fn-dsa-512
+	KES_SCHEME_FLAG=hashed-compact-sum6-fn-dsa-512
 fi
 LEIOS_VOTES_NAME=bls
 LEIOS_VOTES_FLAG=""
@@ -197,7 +217,7 @@ fi
 	"${RUN_DIR}/bin/pqnet" \
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
-		-leios-votes="${LEIOS_VOTES_FLAG}" \
+		-leios-votes="${LEIOS_VOTES_FLAG}" -kes="${KES_SCHEME_FLAG}" \
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
 		-epoch-length "${EPOCH_LENGTH}" \
 		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
@@ -264,6 +284,7 @@ write_run_json() {
   "pq": $(as_bool "${PQ}"),
   "leios": $(as_bool "${LEIOS}"),
   "leios_votes": "${LEIOS_VOTES_NAME}",
+  "kes_scheme": "${KES_SCHEME_NAME}",
   "tx_rate": ${RATE},
   "active_slots_coeff": ${COEFF},
   "security_param": ${SECURITY_PARAM},
