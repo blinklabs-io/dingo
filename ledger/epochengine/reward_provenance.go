@@ -29,8 +29,11 @@ var ErrRewardProvenanceUnavailable = errors.New(
 	"reward calculation inputs unavailable",
 )
 
-// RewardProvenance is the reward calculation carried out during an epoch,
-// the one the boundary into the next epoch applies, and what it ran on.
+// RewardProvenance is the reward calculation carried out during an epoch, as
+// a reader of the ledger's epoch state derives it, and what it ran on. Past
+// the first two rounds it is the calculation the boundary into the next epoch
+// applies; for those two it runs on the epoch state's empty go snapshot,
+// where the boundary pays from the genesis distribution.
 type RewardProvenance struct {
 	Params   rewards.Parameters
 	Pots     rewards.Pots
@@ -60,6 +63,60 @@ func (e *Engine) RewardProvenance(
 			ErrRewardProvenanceUnavailable, epoch,
 		)
 	}
+	ldb := e.ledgerDB()
+	pots, err := ldb.GetRewardAdaPots(epochs.Pots, txn)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get reward ADA pots for epoch %d: %w", epochs.Pots, err,
+		)
+	}
+	if pots == nil {
+		return nil, fmt.Errorf(
+			"%w: no ADA pots for epoch %d",
+			ErrRewardProvenanceUnavailable, epochs.Pots,
+		)
+	}
+	ret := &RewardProvenance{
+		Pots: rewards.Pots{
+			Reserves: uint64(pots.Reserves),
+			Treasury: uint64(pots.Treasury),
+			Fees:     uint64(pots.Fees),
+		},
+	}
+	_, params, err := e.RewardParameters(
+		txn, epochs.Performance, epochs.Pots, pots,
+	)
+	if errors.Is(err, ErrRewardParametersMissing) {
+		return nil, fmt.Errorf("%w: %w", ErrRewardProvenanceUnavailable, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	params.MaxLovelaceSupply = maxLovelaceSupply
+	ret.Params = params
+	// The first two rounds of a network that starts in Shelley or later run
+	// on the genesis distribution, which the ledger gives them directly: its
+	// epoch state's go snapshot is still empty then, and that snapshot is
+	// what a reader of the epoch state sees. So those rounds report no pools,
+	// with the blocks the epoch counted.
+	if epochs.Bootstrap {
+		if newEpoch > 1 {
+			_, total, known, err := e.host.RewardBlockCounts(
+				txn, epochs.Performance, nil,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if !known {
+				return nil, fmt.Errorf(
+					"%w: no block counts for epoch %d",
+					ErrRewardProvenanceUnavailable, epochs.Performance,
+				)
+			}
+			ret.Snapshot.TotalBlocks = total
+		}
+		return e.calculateRewardProvenance(ret, epochs)
+	}
 	if err := e.EnsureRewardStakeInputsReady(txn, epochs.Snapshot); err != nil {
 		if errors.Is(err, ErrRewardStakeInputsNotReady) ||
 			errors.Is(err, ErrRewardStakeInputsUnrecoverable) {
@@ -69,23 +126,16 @@ func (e *Engine) RewardProvenance(
 		}
 		return nil, err
 	}
-	ldb := e.ledgerDB()
-	pots, err := ldb.GetRewardAdaPots(epochs.Pots, txn)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"get reward ADA pots for epoch %d: %w", epochs.Pots, err,
-		)
-	}
 	snapshotRow, err := ldb.GetRewardSnapshot(epochs.Snapshot, "mark", txn)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"get reward snapshot for epoch %d: %w", epochs.Snapshot, err,
 		)
 	}
-	if pots == nil || snapshotRow == nil {
+	if snapshotRow == nil {
 		return nil, fmt.Errorf(
-			"%w: no ADA pots or reward snapshot for epoch %d",
-			ErrRewardProvenanceUnavailable, epoch,
+			"%w: no reward snapshot for epoch %d",
+			ErrRewardProvenanceUnavailable, epochs.Snapshot,
 		)
 	}
 	poolInputs, err := ldb.GetRewardPoolInputs(epochs.Snapshot, txn)
@@ -121,13 +171,6 @@ func (e *Engine) RewardProvenance(
 			)
 		}
 	}
-	_, params, err := e.RewardParameters(
-		txn, epochs.Performance, epochs.Pots, pots,
-	)
-	if err != nil {
-		return nil, err
-	}
-	params.MaxLovelaceSupply = maxLovelaceSupply
 	var blockCounts map[string]uint64
 	var totalBlocks uint64
 	// The calculation carried out during epoch 0 reads genesis's empty
@@ -147,23 +190,22 @@ func (e *Engine) RewardProvenance(
 			)
 		}
 	}
-	snapshot, err := e.rewardCalculatorSnapshot(ctx,
+	ret.Snapshot, err = e.rewardCalculatorSnapshot(ctx,
 		ldb, txn, snapshotRow, poolInputs, stakeInputs,
 		blockCounts, totalBlocks, 0, false,
 	)
 	if err != nil {
 		return nil, err
 	}
-	ret := &RewardProvenance{
-		Params: params,
-		Pots: rewards.Pots{
-			Reserves: uint64(pots.Reserves),
-			Treasury: uint64(pots.Treasury),
-			Fees:     uint64(pots.Fees),
-		},
-		Snapshot: snapshot,
-	}
-	ret.Result, err = rewards.Calculate(ret.Pots, snapshot, params)
+	return e.calculateRewardProvenance(ret, epochs)
+}
+
+func (e *Engine) calculateRewardProvenance(
+	ret *RewardProvenance,
+	epochs StakeRewardEpochs,
+) (*RewardProvenance, error) {
+	var err error
+	ret.Result, err = rewards.Calculate(ret.Pots, ret.Snapshot, ret.Params)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"calculate stake rewards for snapshot epoch %d: %w",

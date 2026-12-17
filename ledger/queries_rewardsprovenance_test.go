@@ -17,7 +17,11 @@ package ledger
 import (
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,5 +95,53 @@ func TestRewardsProvenanceQueryIsNotAnsweredWithoutItsInputs(t *testing.T) {
 		QueryPoint{},
 	)
 	require.ErrorIs(t, err, ErrQueryNotAnswered)
-	require.ErrorContains(t, err, "no ADA pots or reward snapshot")
+	require.ErrorContains(t, err, "no ADA pots for epoch")
+}
+
+func TestRewardProvenanceWithoutItsEpochRowsIsUnavailable(t *testing.T) {
+	t.Parallel()
+	ls, db := newRewardCalculationTestLedger(t)
+	// Epoch 5 calculates from epoch 3's snapshot, epoch 4's blocks and
+	// parameters, and epoch 5's pots. The pots and the snapshot are held, but
+	// no epoch row says what epoch 4 was.
+	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
+		Epoch: 5, Reserves: 100_000_000, CapturedSlot: 500,
+	}, nil))
+	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
+		Epoch: 3, SnapshotType: "mark", CapturedSlot: 300, BoundarySlot: 300,
+		ProtocolVersion: 7,
+	}, nil))
+	_, err := rewardProvenanceAt(t, ls, 5, 100_010_000)
+	require.ErrorIs(t, err, epochengine.ErrRewardProvenanceUnavailable)
+	require.ErrorIs(t, err, epochengine.ErrRewardParametersMissing)
+}
+
+func TestRewardProvenanceOfABootstrapRoundHasNoPools(t *testing.T) {
+	t.Parallel()
+	ls, db := newRewardCalculationTestLedger(t)
+	pparams, err := cbor.Encode(&shelley.ShelleyProtocolParameters{
+		NOpt: 10, A0: rewardCalcRat(1, 2), Rho: rewardCalcRat(1, 100),
+		Tau: rewardCalcRat(0, 1), Decentralization: rewardCalcRat(0, 1),
+		ProtocolMajor: 7,
+	})
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ShelleyEraDesc.Id, 1, 100, nil,
+	))
+	require.NoError(t, seedDB(t, db).SetPParams(
+		pparams, 0, 0, eras.ShelleyEraDesc.Id, nil,
+	))
+	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
+		Epoch: 0, Reserves: 100_000_000,
+	}, nil))
+	// The genesis distribution the boundary pays the round from.
+	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
+		Epoch: 0, SnapshotType: "mark", TotalActiveStake: 1_000,
+		ProtocolVersion: 7,
+	}, nil))
+	provenance, err := rewardProvenanceAt(t, ls, 0, 100_010_000)
+	require.NoError(t, err)
+	require.Empty(t, provenance.Snapshot.Pools)
+	require.Zero(t, provenance.Snapshot.TotalActiveStake)
+	require.Equal(t, uint64(100_000_000), provenance.Pots.Reserves)
 }

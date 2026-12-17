@@ -34,9 +34,11 @@ type RewardsProvenanceQuery struct {
 }
 
 // queryRewardsProvenance answers RewardsProvenanceQuery for the epoch at's
-// point is in. The calculation's inputs are fixed when that epoch begins and
-// removed only by rollback, so any point in it reads the same answer. It
-// fails with ErrQueryNotAnswered when the inputs are not all held.
+// point is in. The calculation's inputs are fixed when that epoch begins, so
+// any point in it reads the same answer. Rollback removes them, and retention
+// pruning removes the per-credential stake rows, which are rebuilt on demand
+// as the boundary rebuilds them. It fails with ErrQueryNotAnswered when an
+// input is not held or cannot be rebuilt.
 func (ls *LedgerState) queryRewardsProvenance(
 	ctx context.Context,
 	q *RewardsProvenanceQuery,
