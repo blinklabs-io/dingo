@@ -1027,4 +1027,8 @@ func TestIsStaleCloseDistinguishesReplacedConnection(t *testing.T) {
 	require.False(t, none.IsStaleClose(
 		ConnectionClosedEvent{ConnectionId: id, Connection: first},
 	))
+
+	first.ErrorChan() <- errors.New("test done")
+	second.ErrorChan() <- errors.New("test done")
+	waitForConnectionManagerWatchers(t, cm)
 }

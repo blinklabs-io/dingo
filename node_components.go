@@ -87,6 +87,7 @@ func (n *Node) newConnectionManager() *connmanager.ConnectionManager {
 			MaxTrustedLocalNtCConns: n.config.maxTrustedLocalNtCConns,
 			TrustedNtCIdleTimeout:   n.config.trustedNtCIdleTimeout,
 			ConnClosedOwnerFunc:     n.handleConnManagerClosedOwner,
+			ConnTeardownFunc:        n.handleConnManagerTeardown,
 		},
 	)
 }

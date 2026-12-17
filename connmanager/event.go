@@ -50,8 +50,11 @@ type ConnectionClosedEvent struct {
 	ConnectionId ouroboros.ConnectionId
 	// Connection is the instance that closed. A reconnect reuses the same
 	// ConnectionId, and the event is delivered asynchronously, so it can
-	// arrive after a replacement is registered; use
-	// ConnectionManager.IsStaleClose before acting on ConnectionId alone.
+	// arrive after a replacement is registered. State that must be released
+	// before a replacement can acquire it belongs in
+	// ConnectionManagerConfig.ConnTeardownFunc; a subscriber that acts on
+	// ConnectionId alone checks ConnectionManager.IsStaleClose under the
+	// lock that guards the replacement's state.
 	Connection *ouroboros.Connection
 	Error      error
 	// LocalCloseReason identifies an owner-requested close. An empty reason

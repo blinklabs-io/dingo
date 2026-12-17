@@ -2170,7 +2170,6 @@ type LedgerState struct {
 	blockfetchSubID          event.EventSubscriberId
 	chainUpdateSubID         event.EventSubscriberId
 	chainSwitchSubID         event.EventSubscriberId
-	connClosedSubID          event.EventSubscriberId
 	rewardPrecomputeSubID    event.EventSubscriberId
 
 	// processBlocksCancel stops the ledgerProcessBlocks goroutine Start
@@ -3161,17 +3160,6 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 			chainselection.ChainSwitchEventType,
 			ls.handleChainSwitchEvent,
 		)
-		// A connection close is a one-shot transition with no replay: a
-		// detached subscriber would drop every later close, leaving dead
-		// peers selected for blockfetch and their requests unreleased. The
-		// handler takes chainsyncMutex, so nothing that holds or waits on
-		// it may publish on a path that waits for this subscriber.
-		ls.connClosedSubID = ls.config.EventBus.SubscribeFuncWithBufferPolicy(
-			ConnectionClosedEventType,
-			event.DefaultSubscriberBuffer,
-			event.SubscriberBackpressureBlock,
-			ls.handleConnectionClosedEvent,
-		)
 		ls.rewardPrecomputeSubID = ls.config.EventBus.SubscribeFunc(
 			event.EpochTransitionEventType,
 			ls.handleRewardPrecomputeEpochTransition,
@@ -3746,10 +3734,6 @@ func (ls *LedgerState) Close() (retErr error) {
 		ls.config.EventBus.UnsubscribeAndWait(
 			chainselection.ChainSwitchEventType,
 			ls.chainSwitchSubID,
-		)
-		ls.config.EventBus.UnsubscribeAndWait(
-			ConnectionClosedEventType,
-			ls.connClosedSubID,
 		)
 		ls.config.EventBus.UnsubscribeAndWait(
 			event.EpochTransitionEventType,
