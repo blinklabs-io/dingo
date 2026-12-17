@@ -17323,17 +17323,7 @@ func leiosCertifiedClosureForValidation(
 			"leios certified closure supplied for a header that does not certify",
 		)
 	}
-	txs := make([]ledger.Transaction, len(raw))
-	for i, txCbor := range raw {
-		tx, err := safedecode.DijkstraBlockTransaction(txCbor)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"decode certified closure transaction %d: %w", i, err,
-			)
-		}
-		txs[i] = tx
-	}
-	return txs, nil
+	return decodeClosureBlockTransactions(raw)
 }
 
 // validateTxCore is the shared validation flow for ValidateTx and

@@ -41,7 +41,14 @@ type LeiosValidationReceipt interface {
 // PreparedLeiosSelectionProvider validates candidates at the announcing slot,
 // staging full ledger effects only when admit is called. The session is rolled
 // back; its receipt is valid only while the ledger publication is unchanged.
-// This capability is used only for announcements without a certified closure.
+// When the announcing ranking block also certifies an endorser block, the
+// caller carries that closure in the context (WithLeiosCertifiedClosure): the
+// provider applies the closure transactions its ledger state does not already
+// hold, as the announcing block does, before selecting, and binds the receipt
+// to the closure. The provider seeds the closure's UTxO effects into the
+// caller's consumed and created maps on the first validation, so the caller
+// must pass non-nil maps and reuse the same maps for every validation of the
+// session.
 type PreparedLeiosSelectionProvider interface {
 	WithPreparedLeiosSelection(context.Context, []byte, uint64, func(
 		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
@@ -61,7 +68,10 @@ type PreparedLeiosTransaction interface {
 // ParallelLeiosSelectionProvider separates pure decoding from ordered ledger
 // work. prepare may be called by concurrent workers; every other callback must
 // be called serially, and admit accepts only the last successfully validated
-// token. Providers reject tokens they did not prepare themselves.
+// token. Providers reject tokens they did not prepare themselves. As with
+// PreparedLeiosSelectionProvider, the certified closure in the context seeds
+// the caller's consumed and created maps on the first validation: they must be
+// non-nil and the same maps for every validation of the session.
 type ParallelLeiosSelectionProvider interface {
 	WithParallelLeiosSelection(context.Context, []byte, uint64, func(
 		prepare func([]byte) (PreparedLeiosTransaction, error),
@@ -106,6 +116,7 @@ func selectPreparedLeiosTransactions(
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	ctx = withClosureBinding(ctx, basis)
 	if parallel, ok := provider.(ParallelLeiosSelectionProvider); ok {
 		return selectParallelPreparedLeiosTransactions(
 			ctx,
@@ -149,7 +160,8 @@ func selectPreparedLeiosTransactions(
 					truncated = true
 					break
 				}
-				if !validLeiosTransactionReference(candidate) {
+				if basis.closure.applies(candidate.Hash) ||
+					!validLeiosTransactionReference(candidate) {
 					continue
 				}
 				raw, err := leiosBlockTransactionCbor(candidate.Cbor)
@@ -239,6 +251,7 @@ func selectParallelPreparedLeiosTransactions(
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	ctx = withClosureBinding(ctx, basis)
 	ranking := make([]MempoolTransaction, 0, len(txs))
 	selected := make([]MempoolTransaction, 0, len(txs))
 	rankingBodies := make([][]byte, 0, len(txs))
@@ -312,7 +325,8 @@ func selectParallelPreparedLeiosTransactions(
 					truncated = true
 					break
 				}
-				if candidate.err != nil {
+				if candidate.err != nil ||
+					basis.closure.applies(candidate.mempool.Hash) {
 					continue
 				}
 				if selectingRanking && limits.ranking != nil &&
@@ -519,4 +533,16 @@ func WithLeiosRankingBlockTransactions(
 func LeiosRankingBlockTransactionsFromContext(ctx context.Context) [][]byte {
 	txs, _ := ctx.Value(leiosRankingBlockTransactionsKey{}).([][]byte)
 	return txs
+}
+
+// withClosureBinding hands the certified closure the selection honours to a
+// prepared selection provider, which applies it and binds its receipt to it.
+func withClosureBinding(
+	ctx context.Context,
+	basis leiosSelectionBasis,
+) context.Context {
+	if basis.closure == nil {
+		return ctx
+	}
+	return WithLeiosCertifiedClosure(ctx, basis.closure.raw)
 }
