@@ -95,7 +95,9 @@ type LedgerPeerLookup struct {
 // result is the same for the same DNS answers. A domain whose lookup fails or
 // has no usable record is skipped and logged, because a pool that registered
 // an SRV relay need not run a DMQ node. An SRV record whose target is "." says
-// the service is unavailable and is skipped, as is a record with port 0.
+// the service is unavailable and is skipped, as is a record with port 0. When
+// the resolver also has LookupHost, a peer whose name resolves to an address
+// and port an earlier peer already has is dropped as an alias.
 //
 // It returns an error only when ctx ends before the lookups finish.
 func ResolveLedgerPeers(
@@ -143,7 +145,94 @@ func ResolveLedgerPeers(
 	for _, peers := range found {
 		topo.PublicRoots = append(topo.PublicRoots, RootGroup{Peers: peers})
 	}
-	return topo.Peers(), nil
+	return dropAliasedPeers(ctx, lookup, timeout, topo.Peers())
+}
+
+// hostLookuper resolves a hostname to its addresses. *net.Resolver satisfies
+// it.
+type hostLookuper interface {
+	LookupHost(ctx context.Context, host string) ([]string, error)
+}
+
+// dropAliasedPeers removes a peer when an earlier one has the same port and
+// shares a resolved address, so two names for one server count as one peer.
+// A resolver without host lookups, and a name that does not resolve, leave
+// the peer in place: dropping on a failed lookup could discard a reachable
+// peer.
+func dropAliasedPeers(
+	ctx context.Context,
+	lookup LedgerPeerLookup,
+	timeout time.Duration,
+	peers []Peer,
+) ([]Peer, error) {
+	hr, ok := lookup.Resolver.(hostLookuper)
+	if !ok || len(peers) < 2 {
+		return peers, nil
+	}
+	addrs := make([][]string, len(peers))
+	slots := make(chan struct{}, ledgerLookupConcurrency)
+	var wg sync.WaitGroup
+	for i, p := range peers {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			lctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			if found, err := hr.LookupHost(lctx, p.Host); err == nil {
+				addrs[i] = found
+			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("dmq: resolve ledger peers: %w", err)
+	}
+	// Peers sharing any resolved endpoint are one server, and so is every
+	// peer linked to it through a chain of shared endpoints: a multi-homed
+	// name can join two peers that resolved to different addresses, even
+	// when it comes after both. Union-find over the peers groups them, and
+	// the first peer of each group is kept.
+	parent := make([]int, len(peers))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	owner := make(map[string]int)
+	for i, p := range peers {
+		for _, a := range addrs[i] {
+			key := hostPortKey(a, p.Port)
+			if j, ok := owner[key]; ok {
+				ri, rj := find(i), find(j)
+				// The earlier peer stays the root, so it is the one kept.
+				if ri < rj {
+					parent[rj] = ri
+				} else if rj < ri {
+					parent[ri] = rj
+				}
+				continue
+			}
+			owner[key] = i
+		}
+	}
+	kept := make([]Peer, 0, len(peers))
+	for i, p := range peers {
+		if find(i) == i {
+			kept = append(kept, p)
+		}
+	}
+	return kept, nil
 }
 
 // LedgerPeerSource returns a function for PeerConfig.LedgerPeers. Each call

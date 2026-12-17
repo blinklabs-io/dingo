@@ -15,11 +15,13 @@
 package peergov
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -29,6 +31,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func newInboundIdentityGovernor(t *testing.T) *PeerGovernor {
@@ -576,4 +579,335 @@ func TestStalePortDenialDoesNotDenyUnrelatedPeerOnSharedHost(t *testing.T) {
 
 	assert.True(t, pg.IsChainSelectionEligible(bad))
 	assert.True(t, pg.IsChainSelectionEligible(unrelated))
+}
+
+// A topology peer configured by DNS name is resolved once at load. When the
+// name later resolves to a different address, an inbound connection from that
+// address must still be attributed to the topology peer, not recorded as an
+// unsolicited inbound peer that chain selection ignores.
+//
+// Not t.Parallel: usePeerDNS replaces the process-wide net.DefaultResolver.
+func TestInboundFromReresolvedTopologyNameKeepsTopologyIdentity(t *testing.T) {
+	const name = "relay.topology.test:3001"
+	tests := []struct {
+		name      string
+		resolveTo string
+		remote    string
+		matched   bool
+	}{
+		{"name now resolves to the connecting address", "44.0.0.2", "44.0.0.2:3001", true},
+		{"name resolves elsewhere", "44.0.0.3", "44.0.0.2:3001", false},
+		{"port differs from the configured port", "44.0.0.2", "44.0.0.2:51000", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dns := usePeerDNS(t)
+			dns.setAddresses("relay.topology.test", net.ParseIP(tc.resolveTo))
+			pg := newInboundIdentityGovernor(t)
+			// Resolved to 44.0.0.1 when the topology was loaded.
+			seedTopologyPeer(
+				pg, name, "44.0.0.1:3001",
+				"local-root-0", PeerSourceTopologyLocalRoot,
+			)
+
+			pg.handleInboundConnectionEvent(inboundArrival(t, tc.remote))
+
+			peers := pg.GetPeers()
+			if !tc.matched {
+				require.Len(t, peers, 2)
+				assert.EqualValues(t, PeerSourceInboundConn, peers[1].Source)
+				assert.Empty(t, peers[0].InboundTopologyMatch)
+				return
+			}
+			require.Len(t, peers, 1,
+				"the inbound must not create a second, inbound-only peer")
+			assert.EqualValues(t, PeerSourceTopologyLocalRoot, peers[0].Source)
+			assert.Equal(t, "local-root-0", peers[0].InboundTopologyMatch)
+			assert.False(t, peers[0].InboundConnectedAt.IsZero())
+			assert.True(t, chainSelectionEligible(
+				peers[0].Source, &PeerConnection{IsClient: true},
+			))
+		})
+	}
+}
+
+// The topology re-resolution runs on the serial inbound event handler. A name
+// whose lookup hangs must cost that handler one lookup deadline per negative
+// cache period, not one per inbound arrival, and a governor that is shutting
+// down must not wait for the lookup at all.
+func TestInboundReresolveHungTopologyNameDoesNotStallEveryArrival(t *testing.T) {
+	newGovernor := func(t *testing.T) *PeerGovernor {
+		t.Helper()
+		pg := NewPeerGovernor(PeerGovernorConfig{
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			PromRegistry:    prometheus.NewRegistry(),
+			InboundCooldown: 5 * time.Minute,
+			DenyDuration:    time.Minute,
+		})
+		seedTopologyPeer(
+			pg, "relay.topology.test:3001", "44.0.0.1:3001",
+			"local-root-0", PeerSourceTopologyLocalRoot,
+		)
+		return pg
+	}
+	handled := func(pg *PeerGovernor, remote string) <-chan struct{} {
+		done := make(chan struct{})
+		evt := inboundArrival(t, remote)
+		go func() {
+			defer close(done)
+			pg.handleInboundConnectionEvent(evt)
+		}()
+		return done
+	}
+	requireDone := func(t *testing.T, done <-chan struct{}, msg string) {
+		t.Helper()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal(msg)
+		}
+	}
+
+	t.Run("failed lookup is negatively cached", func(t *testing.T) {
+		testPeerDNSWithClock(t, func(t *testing.T) {
+			started := blockPeerDNS(t)
+			pg := newGovernor(t)
+
+			first := handled(pg, "44.0.0.5:3001")
+			<-started
+			time.Sleep(dialDNSResolveTimeout)
+			requireDone(t, first, "the first lookup must end at its deadline")
+
+			second := handled(pg, "44.0.0.6:3001")
+			requireDone(t, second,
+				"a name that just failed to resolve must not be looked up again")
+		})
+	})
+
+	t.Run("fast lookup failure is retried on the next arrival", func(t *testing.T) {
+		dns := usePeerDNS(t)
+		pg := newGovernor(t)
+
+		// No record yet: the name fails to resolve without hanging.
+		<-handled(pg, "44.0.0.2:3001")
+		dns.setAddresses("relay.topology.test", net.ParseIP("44.0.0.2"))
+		<-handled(pg, "44.0.0.2:3001")
+
+		peers := pg.GetPeers()
+		require.NotEmpty(t, peers)
+		assert.Equal(t, "local-root-0", peers[0].InboundTopologyMatch,
+			"a name that briefly failed to resolve must still be matched")
+	})
+
+	t.Run("shutdown cancels the lookup", func(t *testing.T) {
+		testPeerDNSWithClock(t, func(t *testing.T) {
+			started := blockPeerDNS(t)
+			pg := newGovernor(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			pg.mu.Lock()
+			pg.ctx = ctx
+			pg.mu.Unlock()
+
+			done := handled(pg, "44.0.0.5:3001")
+			<-started
+			cancel()
+			requireDone(t, done, "a stopping governor must not wait for DNS")
+			assert.False(t, pg.topologyNegativeDNSCached("relay.topology.test"),
+				"a canceled lookup says nothing about the name")
+		})
+	})
+}
+
+// An arrival that exactly matches a topology peer already has its identity.
+// The serial inbound handler must not wait on lookups of other topology names
+// configured on the same port.
+//
+// Not t.Parallel: usePeerDNS replaces the process-wide net.DefaultResolver.
+func TestInboundExactTopologyMatchSkipsReresolution(t *testing.T) {
+	dns := usePeerDNS(t)
+	dns.setAddresses("relay.topology.test", net.ParseIP("44.0.0.7"))
+	pg := newInboundIdentityGovernor(t)
+	seedTopologyPeer(
+		pg, "44.0.0.2:3001", "44.0.0.2:3001",
+		"local-root-0", PeerSourceTopologyLocalRoot,
+	)
+	seedTopologyPeer(
+		pg, "relay.topology.test:3001", "44.0.0.1:3001",
+		"local-root-1", PeerSourceTopologyLocalRoot,
+	)
+
+	pg.handleInboundConnectionEvent(inboundArrival(t, "44.0.0.2:3001"))
+
+	assert.Zero(t, dns.count(dnsmessage.TypeA, "relay.topology.test"),
+		"an exact topology match must not trigger topology re-resolution")
+	peers := pg.GetPeers()
+	require.Len(t, peers, 2)
+	assert.Equal(t, "local-root-0", peers[0].InboundTopologyMatch)
+}
+
+// Identity precedence: an exact topology match, then a topology peer whose
+// name re-resolves to the remote, then an exact match on any other peer.
+func TestResolveInboundIdentityReboundPrecedence(t *testing.T) {
+	t.Parallel()
+	const (
+		name   = "relay.topology.test:3001"
+		remote = "44.0.0.2:3001"
+	)
+	rebound := map[string]struct{}{name: {}}
+	tests := []struct {
+		name      string
+		seed      func(pg *PeerGovernor)
+		rebound   map[string]struct{}
+		wantIdx   int
+		wantGroup string
+	}{
+		{
+			name: "exact topology match beats an earlier rebound match",
+			seed: func(pg *PeerGovernor) {
+				seedTopologyPeer(pg, name, "44.0.0.1:3001",
+					"local-root-0", PeerSourceTopologyLocalRoot)
+				seedTopologyPeer(pg, remote, remote,
+					"local-root-1", PeerSourceTopologyLocalRoot)
+			},
+			rebound:   rebound,
+			wantIdx:   1,
+			wantGroup: "local-root-1",
+		},
+		{
+			name: "rebound topology match beats an earlier inbound-only record",
+			seed: func(pg *PeerGovernor) {
+				seedTopologyPeer(pg, remote, remote, "", PeerSourceInboundConn)
+				seedTopologyPeer(pg, name, "44.0.0.1:3001",
+					"local-root-0", PeerSourceTopologyLocalRoot)
+			},
+			rebound:   rebound,
+			wantIdx:   1,
+			wantGroup: "local-root-0",
+		},
+		{
+			name: "exact inbound-only record is the fallback",
+			seed: func(pg *PeerGovernor) {
+				seedTopologyPeer(pg, name, "44.0.0.1:3001",
+					"local-root-0", PeerSourceTopologyLocalRoot)
+				seedTopologyPeer(pg, remote, remote, "", PeerSourceInboundConn)
+			},
+			wantIdx:   1,
+			wantGroup: "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pg := newInboundIdentityGovernor(t)
+			tc.seed(pg)
+			pg.mu.Lock()
+			idx, group := pg.resolveInboundIdentityRebound(
+				remote, remote, tc.rebound,
+			)
+			pg.mu.Unlock()
+			assert.Equal(t, tc.wantIdx, idx)
+			assert.Equal(t, tc.wantGroup, group)
+		})
+	}
+}
+
+// A topology peer that connected from its new address before its DNS record
+// changed leaves an inbound-only record at that address. Once the name
+// resolves there, a later arrival belongs to the topology peer.
+//
+// Not t.Parallel: usePeerDNS replaces the process-wide net.DefaultResolver.
+func TestInboundReresolvedTopologyBeatsEarlierInboundOnlyRecord(t *testing.T) {
+	dns := usePeerDNS(t)
+	dns.setAddresses("relay.topology.test", net.ParseIP("44.0.0.2"))
+	pg := newInboundIdentityGovernor(t)
+	seedTopologyPeer(pg, "44.0.0.2:3001", "44.0.0.2:3001", "",
+		PeerSourceInboundConn)
+	seedTopologyPeer(
+		pg, "relay.topology.test:3001", "44.0.0.1:3001",
+		"local-root-0", PeerSourceTopologyLocalRoot,
+	)
+
+	pg.handleInboundConnectionEvent(inboundArrival(t, "44.0.0.2:3001"))
+
+	peers := pg.GetPeers()
+	require.Len(t, peers, 2)
+	assert.True(t, peers[0].InboundConnectedAt.IsZero(),
+		"the inbound-only record must not take the arrival")
+	assert.False(t, peers[1].InboundConnectedAt.IsZero())
+	assert.Equal(t, "local-root-0", peers[1].InboundTopologyMatch)
+}
+
+// Topology re-resolution and ledger relay discovery keep separate negative
+// caches: a failure cached by either path must not suppress the other.
+//
+// Not t.Parallel: the DNS fixtures replace the process-wide resolver.
+func TestInboundReresolveNegativeCacheIsSeparateFromLedger(t *testing.T) {
+	t.Run("ledger failure does not suppress topology re-resolution", func(t *testing.T) {
+		dns := usePeerDNS(t)
+		pg := newInboundIdentityGovernor(t)
+		seedTopologyPeer(
+			pg, "relay.topology.test:3001", "44.0.0.1:3001",
+			"local-root-0", PeerSourceTopologyLocalRoot,
+		)
+		// Ledger discovery fails fast on the same hostname and caches it.
+		pg.resolveLedgerDiscoveryAddress(
+			context.Background(), "relay.topology.test:3001",
+		)
+		require.True(t, pg.negativeDNSCached("relay.topology.test"))
+		dns.setAddresses("relay.topology.test", net.ParseIP("44.0.0.2"))
+
+		pg.handleInboundConnectionEvent(inboundArrival(t, "44.0.0.2:3001"))
+
+		peers := pg.GetPeers()
+		require.Len(t, peers, 1)
+		assert.Equal(t, "local-root-0", peers[0].InboundTopologyMatch)
+	})
+
+	t.Run("topology timeout does not suppress ledger resolution", func(t *testing.T) {
+		testPeerDNSWithClock(t, func(t *testing.T) {
+			started := blockPeerDNS(t)
+			// No event bus: its workers would outlive the synctest bubble.
+			pg := NewPeerGovernor(PeerGovernorConfig{
+				Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				PromRegistry:    prometheus.NewRegistry(),
+				InboundCooldown: 5 * time.Minute,
+				DenyDuration:    time.Minute,
+			})
+			seedTopologyPeer(
+				pg, "relay.topology.test:3001", "44.0.0.1:3001",
+				"local-root-0", PeerSourceTopologyLocalRoot,
+			)
+			inbound := make(chan struct{})
+			evt := inboundArrival(t, "44.0.0.5:3001")
+			go func() {
+				defer close(inbound)
+				pg.handleInboundConnectionEvent(evt)
+			}()
+			<-started
+			time.Sleep(dialDNSResolveTimeout)
+			synctest.Wait()
+			select {
+			case <-inbound:
+			default:
+				t.Fatal("the inbound lookup must end at its deadline")
+			}
+
+			ledger := make(chan struct{})
+			go func() {
+				defer close(ledger)
+				pg.resolveLedgerDiscoveryAddress(
+					context.Background(), "relay.topology.test:3001",
+				)
+			}()
+			synctest.Wait()
+			select {
+			case <-ledger:
+				t.Error("ledger discovery must look the name up itself")
+			default:
+			}
+			time.Sleep(dialDNSResolveTimeout)
+			<-ledger
+		})
+	})
 }

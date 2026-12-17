@@ -2378,7 +2378,10 @@ type LedgerState struct {
 	rollbackHistory   []rollbackRecord // bounded recent rollback records
 	// rollbackCounts preserves exact per-connection/point loop counts across
 	// rollbackHistory's event cap. Each entry keeps only the two timestamps
-	// needed by the loop threshold and is pruned by rollbackLoopWindow.
+	// needed by the loop threshold and is pruned by rollbackLoopWindow. It
+	// holds at most maxRollbackCounts entries; over the cap, the connection
+	// with the most entries loses its oldest one, preferring entries that
+	// have not reached the loop threshold.
 	rollbackCounts map[rollbackCountKey]rollbackCountRecord
 	// resyncCoalesce records the last resync request published per
 	// connection, so one divergence episode publishes a single request.
@@ -15929,9 +15932,20 @@ var ErrLeiosValidationParentUnavailable = errors.New(
 	"leios announcement parent is not the current ledger tip",
 )
 
-var ErrLeiosValidationParentSuperseded = errors.New(
-	"leios announcing parent is no longer the current ledger tip",
-)
+var ErrLeiosValidationParentSuperseded error = validationSupersededError{
+	msg: "leios announcing parent is no longer the current ledger tip",
+}
+
+// validationSupersededError is a transient validation failure caused by the
+// ledger advancing past the state the validation read. Callers recognise it by
+// the ValidationSuperseded method, so the mempool can retry without importing
+// this package.
+type validationSupersededError struct{ msg string }
+
+func (e validationSupersededError) Error() string { return e.msg }
+
+// ValidationSuperseded reports that the failure is transient.
+func (validationSupersededError) ValidationSuperseded() bool { return true }
 
 // ErrInvalidLeiosEndorserBlockTransactions marks a deterministic transaction
 // verdict for an endorser block. Other validation errors describe local state
